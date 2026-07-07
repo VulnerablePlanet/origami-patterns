@@ -35,7 +35,7 @@ inverso genérico (forma arbitraria → CP): eso es investigación abierta.
 - [x] 0.1 Esqueleto del workspace, tipos núcleo (`cp.rs`), firmas stub de los
       validadores, fixtures (Miura 3x3, vértice único, negativos) y contrato
       de tests `#[ignore]`.
-- [ ] 0.2 `kawasaki_check` — [ ] 0.3 `maekawa_check` — [ ] 0.4 `moller_intersect`
+- [x] 0.2 `kawasaki_check` — [x] 0.3 `maekawa_check` — [ ] 0.4 `moller_intersect`
 - [ ] 0.5 `bar_hinge_solve` — [ ] 0.6 refinar fixture Miura con relación analítica
 - [ ] 0.7 `validate_crease_pattern` — [ ] 0.8 property tests (proptest)
 

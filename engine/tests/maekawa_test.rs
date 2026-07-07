@@ -1,4 +1,4 @@
-//! Tests del validador de Maekawa. Contrato de la tarea 0.3 (#1).
+//! Tests del validador de Maekawa (tarea 0.3 de #1).
 
 use engine::cp::CreasePattern;
 use engine::maekawa::maekawa_check;
@@ -15,7 +15,6 @@ fn maekawa_violation_fixture_loads() {
 
 /// Miura-ori: cada vértice interior tiene 3M/1V (o 1M/3V) → pasa.
 #[test]
-#[ignore = "Fase 0 (0.3): pendiente maekawa_check"]
 fn miura_passes_maekawa() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     assert!(maekawa_check(&cp).is_ok());
@@ -23,7 +22,6 @@ fn miura_passes_maekawa() {
 
 /// Vértice 2M/2V: falla reportando los conteos exactos.
 #[test]
-#[ignore = "Fase 0 (0.3): pendiente maekawa_check"]
 fn two_two_assignment_fails_with_exact_counts() {
     let cp = CreasePattern::from_json_str(MAEKAWA_VIOLATION).unwrap();
     let violations = maekawa_check(&cp).unwrap_err();
@@ -32,10 +30,40 @@ fn two_two_assignment_fails_with_exact_counts() {
     assert_eq!((violations[0].mountains, violations[0].valleys), (2, 2));
 }
 
-/// Las aristas Border y Flat no cuentan en el conteo M/V.
+/// Las aristas Border y Flat no cuentan en el conteo M/V: un vértice Miura
+/// válido (3M/1V) sigue pasando con una arista Flat auxiliar incidente.
 #[test]
-#[ignore = "Fase 0 (0.3): pendiente maekawa_check"]
 fn border_and_flat_edges_do_not_count() {
-    // TODO(Fase 0): añadir fixture con arista Flat de triangulación incidente
-    // al vértice interior; el conteo M/V no debe cambiar.
+    let json = r#"{
+      "vertices": [
+        { "position": [0.0, 0.0], "is_boundary": false },
+        { "position": [1.0, 0.0], "is_boundary": true },
+        { "position": [-0.3, 1.0], "is_boundary": true },
+        { "position": [-1.0, 0.0], "is_boundary": true },
+        { "position": [-0.3, -1.0], "is_boundary": true },
+        { "position": [0.5, 0.5], "is_boundary": true }
+      ],
+      "creases": [
+        { "v0": 0, "v1": 1, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+        { "v0": 0, "v1": 2, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+        { "v0": 0, "v1": 3, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+        { "v0": 0, "v1": 4, "assignment": "Valley", "target_fold_angle": 1.5707963267948966 },
+        { "v0": 0, "v1": 5, "assignment": "Flat", "target_fold_angle": 0.0 },
+        { "v0": 1, "v1": 2, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 2, "v1": 3, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 3, "v1": 4, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 4, "v1": 1, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 5, "v1": 1, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 5, "v1": 2, "assignment": "Border", "target_fold_angle": 0.0 }
+      ],
+      "faces": [
+        { "vertices": [0, 1, 5] },
+        { "vertices": [0, 5, 2] },
+        { "vertices": [0, 2, 3] },
+        { "vertices": [0, 3, 4] },
+        { "vertices": [0, 4, 1] }
+      ]
+    }"#;
+    let cp = CreasePattern::from_json_str(json).unwrap();
+    assert!(maekawa_check(&cp).is_ok());
 }

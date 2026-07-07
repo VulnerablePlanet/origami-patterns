@@ -5,7 +5,7 @@
 //! plegado PLANO; para CPs rígidos no planos se reporta como advertencia salvo
 //! que `ValidationConfig.strict_flat_foldability` sea true.
 
-use crate::cp::{CreasePattern, VertexId};
+use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MaekawaViolation {
@@ -18,9 +18,31 @@ pub struct MaekawaViolation {
 ///
 /// Solo cuentan las creases con `CreaseAssignment::is_fold()` == true;
 /// las aristas `Border` y `Flat` (triangulación auxiliar) se ignoran.
-///
-/// TODO(Fase 0, tarea 0.3 de #1): implementar el conteo M/V por vértice.
 pub fn maekawa_check(cp: &CreasePattern) -> Result<(), Vec<MaekawaViolation>> {
-    let _ = cp;
-    todo!("Fase 0: maekawa_check pendiente de implementación")
+    let mut violations = Vec::new();
+    for v in cp.interior_vertices() {
+        let mut mountains = 0usize;
+        let mut valleys = 0usize;
+        for c in &cp.creases {
+            if c.v0 == v || c.v1 == v {
+                match c.assignment {
+                    CreaseAssignment::Mountain => mountains += 1,
+                    CreaseAssignment::Valley => valleys += 1,
+                    CreaseAssignment::Border | CreaseAssignment::Flat => {}
+                }
+            }
+        }
+        if mountains.abs_diff(valleys) != 2 {
+            violations.push(MaekawaViolation {
+                vertex: v,
+                mountains,
+                valleys,
+            });
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
 }

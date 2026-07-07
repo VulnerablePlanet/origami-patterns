@@ -16,16 +16,37 @@ pub struct KawasakiViolation {
 /// Comprueba Kawasaki en todos los vértices interiores.
 ///
 /// - Vértices de borde: se ignoran SIEMPRE (no aplica el teorema).
+/// - Aristas `Flat` (triangulación auxiliar): no dividen sectores; se usan
+///   los sectores de `fold_sector_angles`.
+/// - La paridad del punto de arranque del sumatorio solo cambia el signo,
+///   por eso el residuo se reporta en valor absoluto.
+/// - Un vértice interior con número impar de pliegues no puede satisfacer
+///   Kawasaki y se reporta con su residuo natural.
 /// - `tolerance`: 1e-9 rad recomendado para fixtures exactos; configurable
 ///   para la salida del VAE.
-///
-/// TODO(Fase 0, tarea 0.2 de #1): implementar usando
-/// `CreasePattern::sector_angles`; la paridad del sumatorio es irrelevante
-/// para el valor absoluto del residuo.
 pub fn kawasaki_check(
     cp: &CreasePattern,
     tolerance: f64,
 ) -> Result<(), Vec<KawasakiViolation>> {
-    let _ = (cp, tolerance);
-    todo!("Fase 0: kawasaki_check pendiente de implementación")
+    let mut violations = Vec::new();
+    for v in cp.interior_vertices() {
+        let sectors = cp.fold_sector_angles(v);
+        let mut alternating = 0.0;
+        for (i, s) in sectors.iter().enumerate() {
+            if i % 2 == 0 {
+                alternating += s;
+            } else {
+                alternating -= s;
+            }
+        }
+        let residual = alternating.abs();
+        if residual > tolerance {
+            violations.push(KawasakiViolation { vertex: v, residual });
+        }
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
 }

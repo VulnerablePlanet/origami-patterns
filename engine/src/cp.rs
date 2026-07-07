@@ -131,19 +131,41 @@ impl CreasePattern {
     }
 
     /// Ángulos sectoriales alrededor de `v` (entre creases consecutivas, en
-    /// radianes). El orden corresponde a `vertex_star(v)`.
+    /// radianes), considerando TODAS las aristas incidentes.
     pub fn sector_angles(&self, v: VertexId) -> Vec<f64> {
+        self.sector_angles_where(v, |_| true)
+    }
+
+    /// Ángulos sectoriales alrededor de `v` ignorando aristas `Flat` de
+    /// triangulación: una arista auxiliar no divide un sector real. Es la
+    /// entrada correcta para Kawasaki.
+    pub fn fold_sector_angles(&self, v: VertexId) -> Vec<f64> {
+        self.sector_angles_where(v, |c| c.assignment != CreaseAssignment::Flat)
+    }
+
+    fn sector_angles_where(
+        &self,
+        v: VertexId,
+        include: impl Fn(&Crease) -> bool,
+    ) -> Vec<f64> {
         use std::f64::consts::TAU;
-        let star = self.vertex_star(v);
-        let angles: Vec<f64> = star
+        let mut angles: Vec<f64> = self
+            .creases
             .iter()
-            .map(|&ci| {
-                let c = &self.creases[ci];
-                let other = if c.v0 == v { c.v1 } else { c.v0 };
+            .filter(|c| include(c))
+            .filter_map(|c| {
+                let other = if c.v0 == v {
+                    Some(c.v1)
+                } else if c.v1 == v {
+                    Some(c.v0)
+                } else {
+                    None
+                }?;
                 let d = self.vertices[other].position - self.vertices[v].position;
-                d.y.atan2(d.x)
+                Some(d.y.atan2(d.x))
             })
             .collect();
+        angles.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let n = angles.len();
         (0..n)
             .map(|i| {

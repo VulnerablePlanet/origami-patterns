@@ -1,6 +1,4 @@
-//! Tests del validador de Kawasaki contra patrones conocidos.
-//! Los tests #[ignore] definen el contrato de la tarea 0.2 (#1): se activan
-//! al implementar `kawasaki_check`.
+//! Tests del validador de Kawasaki contra patrones conocidos (tarea 0.2 de #1).
 
 use approx::assert_relative_eq;
 use engine::cp::CreasePattern;
@@ -52,7 +50,6 @@ fn kawasaki_violation_fixture_has_expected_sectors() {
 
 /// El Miura-ori satisface Kawasaki en su vértice interior.
 #[test]
-#[ignore = "Fase 0 (0.2): pendiente kawasaki_check"]
 fn miura_passes_kawasaki() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     assert!(kawasaki_check(&cp, TOL).is_ok());
@@ -60,7 +57,6 @@ fn miura_passes_kawasaki() {
 
 /// El vértice Miura aislado también satisface Kawasaki.
 #[test]
-#[ignore = "Fase 0 (0.2): pendiente kawasaki_check"]
 fn single_vertex_miura_passes_kawasaki() {
     let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
     assert!(kawasaki_check(&cp, TOL).is_ok());
@@ -69,7 +65,6 @@ fn single_vertex_miura_passes_kawasaki() {
 /// Vértice con sectores 80°/100°/90°/90°: falla con residuo EXACTO de 20°
 /// (0.349066 rad). Se verifica el valor, no solo el fallo.
 #[test]
-#[ignore = "Fase 0 (0.2): pendiente kawasaki_check"]
 fn known_violation_fails_with_exact_residual() {
     let cp = CreasePattern::from_json_str(KAWASAKI_VIOLATION).unwrap();
     let violations = kawasaki_check(&cp, TOL).unwrap_err();
@@ -81,7 +76,6 @@ fn known_violation_fails_with_exact_residual() {
 /// Los vértices de borde NUNCA se reportan como violaciones, aunque sus
 /// ángulos no sumen 2π.
 #[test]
-#[ignore = "Fase 0 (0.2): pendiente kawasaki_check"]
 fn boundary_vertices_are_excluded() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     if let Err(violations) = kawasaki_check(&cp, TOL) {
