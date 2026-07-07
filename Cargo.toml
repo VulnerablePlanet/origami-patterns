@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["engine"]
+# Futuros miembros: "client" (Bevy/WASM), herramientas de /data en Rust.

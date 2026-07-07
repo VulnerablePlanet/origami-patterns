@@ -1,0 +1,15 @@
+//! Motor de geometría y validación física para crease patterns rígidamente plegables.
+//!
+//! Fase 0 del plan de implementación (ver `docs/plan.md`). Garantía central del
+//! proyecto: toda salida del modelo generativo DEBE pasar por
+//! [`validate::validate_crease_pattern`] antes de mostrarse al usuario; nunca se
+//! confía ciegamente en la salida del modelo de IA.
+
+pub mod bar_hinge;
+pub mod collision;
+pub mod cp;
+pub mod fold_state;
+pub mod kawasaki;
+pub mod maekawa;
+pub mod projection;
+pub mod validate;

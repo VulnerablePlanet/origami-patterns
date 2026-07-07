@@ -1,0 +1,33 @@
+{
+  "vertices": [
+    { "position": [0.0, 0.0], "is_boundary": true },
+    { "position": [1.0, 0.0], "is_boundary": true },
+    { "position": [2.0, 0.0], "is_boundary": true },
+    { "position": [0.3, 1.0], "is_boundary": true },
+    { "position": [1.3, 1.0], "is_boundary": false },
+    { "position": [2.3, 1.0], "is_boundary": true },
+    { "position": [0.0, 2.0], "is_boundary": true },
+    { "position": [1.0, 2.0], "is_boundary": true },
+    { "position": [2.0, 2.0], "is_boundary": true }
+  ],
+  "creases": [
+    { "v0": 3, "v1": 4, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+    { "v0": 4, "v1": 5, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+    { "v0": 1, "v1": 4, "assignment": "Valley", "target_fold_angle": 1.5707963267948966 },
+    { "v0": 4, "v1": 7, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+    { "v0": 0, "v1": 1, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 1, "v1": 2, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 2, "v1": 5, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 5, "v1": 8, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 8, "v1": 7, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 7, "v1": 6, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 6, "v1": 3, "assignment": "Border", "target_fold_angle": 0.0 },
+    { "v0": 3, "v1": 0, "assignment": "Border", "target_fold_angle": 0.0 }
+  ],
+  "faces": [
+    { "vertices": [0, 1, 4, 3] },
+    { "vertices": [1, 2, 5, 4] },
+    { "vertices": [3, 4, 7, 6] },
+    { "vertices": [4, 5, 8, 7] }
+  ]
+}
