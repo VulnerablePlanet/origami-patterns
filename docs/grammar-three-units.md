@@ -180,30 +180,46 @@ Restricciones que la gramática garantiza por CONSTRUCCIÓN (no dependen del aza
    un parámetro libre por fila sin romper Kawasaki: la altura es un único escalar
    (`scale`). Esta es una restricción REAL del tipo de vértice elegido, no una
    simplificación arbitraria.
-3. **1-GDL topológico.** Para `R = C = 2` hay un único vértice interior → 1 GDL
-   garantizado (topología de `miura_3x3.json`). Para mallas mayores el Miura
-   generalizado con `beta_slope` moderado es genéricamente 1-GDL, pero NO está
-   garantizado analíticamente aquí: lo decide `bar_hinge_solve` (ver sección 7).
+3. **1-GDL fiable solo en TIRAS.** Hallazgo empírico contra el validador real
+   (`bar_hinge_solve` de la Fase 0):
+   - **Vértice único** (`R = C = 2`, topología de `miura_3x3.json`) → 1 GDL
+     siempre.
+   - **Tiras** — una única FILA interior (`R = 2`, `C` cualquiera) o una única
+     COLUMNA interior (`C = 2`, `R` cualquiera): 1 GDL fiable, validadas ~100 %.
+     Son arrays 1-D del gadget de grado 4, genuinamente de un grado de libertad.
+   - **Mallas 2-D densas** (ambas dimensiones ≥ 3, p. ej. `3×3`, `4×4`): el
+     detector de rango del Jacobiano de restricciones de `bar_hinge_solve`
+     (evaluado por diferencias finitas en la semilla ligeramente plegada) NO
+     resuelve de forma robusta el mecanismo de 1 GDL a medida que crece el número
+     de vértices interiores acoplados; casi todas fallan como
+     `NotSingleDof` o `LoopClosureDiverged`. Es un LÍMITE DEL GATE de la Fase 0
+     (que no se puede modificar desde `/data`), no un error de la gramática.
 
-## 7. Por qué la mayoría es válida pero NO el 100%
+## 7. Estrategia de muestreo y por qué la mayoría es válida pero NO el 100%
 
-El diseño concentra masa de probabilidad en la región rígidamente plegable, pero
-deja fuera un porcentaje deliberado. Fuentes de invalidez:
+El ESPACIO de parámetros abarca la grilla completa `{2,3,4}²`, pero el MUESTREO
+del generador (`GrammarParams::sample`) concentra masa donde el gate de la Fase 0
+es fiable: con probabilidad `0.85` produce una TIRA (fila o columna interior
+única) y con `0.15` una malla 2-D densa. Así el dataset queda dominado por
+patrones válidos sin dejar de contener infactibles reales.
 
-- **Colisiones (Möller).** Plegados profundos (`rho_drive` alto) en mallas densas
-  (`4×4`) auto-intersectan paneles no adyacentes en algún frame intermedio. Es la
-  fuente principal del residuo inválido y CRECE con `rho_drive` y con el tamaño.
-- **GDL ≠ 1.** Con `beta_slope` no nulo la malla generalizada puede, en
-  configuraciones límite, exponer un modo adicional o rigidizarse; el detector de
-  rango de `bar_hinge_solve` (`RANK_TOL = 1e-6`) lo marca como fallo.
-- **No convergencia del cierre de lazos.** Con más creases libres el
-  Newton-mínimos-cuadrados puede no converger dentro de `max_newton_iterations`.
+Fuentes de invalidez, en orden de frecuencia OBSERVADA (seed 42, 200 muestras):
+
+- **Rigid-foldability en mallas 2-D densas (fuente dominante).** Los límites del
+  detector de 1-GDL / cierre de lazos descritos en 6.3 hacen que casi todas las
+  muestras 2-D densas fallen. Son la práctica totalidad del ~13 % inválido.
+- **Colisiones (Möller) en plegado profundo (fuente secundaria).** Con
+  `rho_drive` cerca del máximo y tiras largas puede haber auto-intersección de
+  paneles no adyacentes en frames intermedios. Es rara en el rango calibrado
+  (aparece si se amplía `rho_drive`), pero es una fuente estructural del residuo.
+- **GDL ≠ 1 por `beta_slope`.** En configuraciones límite el Miura generalizado
+  puede rigidizarse o exponer un modo extra; el detector lo marca como fallo.
 
 Estos inválidos SE PERSISTEN igualmente (principio del plan: valor como dataset
-futuro y como señal para el VAE). El objetivo de diseño es ≥ 70 % de validez sin
-post-procesado; los rangos de la sección 8 están calibrados empíricamente contra
-el validador real para cumplirlo (si no se cumpliera, se ajustan los RANGOS,
-NUNCA los validadores).
+futuro y como señal para el VAE — action-masking reimplementado en Rust). El
+objetivo de la DoD es ≥ 70 % de validez sin post-procesado; con los rangos y el
+sesgo de muestreo de este documento se alcanza ~86 % medido contra el validador
+real. Si no se cumpliera, se ajustan los RANGOS o el sesgo, NUNCA los validadores.
 
 ## 8. Vector de parámetros normalizado (contrato con el VAE)
 

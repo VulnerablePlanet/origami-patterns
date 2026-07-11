@@ -1,4 +1,4 @@
 [workspace]
 resolver = "2"
-members = ["engine", "ai-service"]
-# Futuros miembros: "client" (Bevy/WASM), herramientas de /data en Rust.
+members = ["engine", "data", "ai-service"]
+# Futuros miembros: "client" (Bevy/WASM).
