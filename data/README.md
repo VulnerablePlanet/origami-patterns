@@ -13,6 +13,10 @@ crease patterns que alimenta al VAE, validado contra el gate de la Fase 0
 - `dataset` — `DatasetSample` (serde) y proyección del `ValidationReport` a
   cadenas por etapa.
 - `bin/generate` — CLI del generador (RNG Rust puro `StdRng` con semilla).
+- `bin/evaluate` — métrica end-to-end de la Fase 1 (tarea 1.4): lee las
+  decodificaciones del VAE (`{"params": [...]}`, salida de `sample` de
+  `/ai-service`), expande y valida contra Fase 0 SIN post-procesado, y reporta
+  el % que pasa con desglose de fallos por etapa.
 
 ## Uso
 
@@ -60,6 +64,26 @@ inválido proviene íntegramente de mallas 2-D densas que exceden la región que
 detector de 1-GDL de `bar_hinge_solve` resuelve de forma fiable (ver
 `docs/grammar-three-units.md` §6.3 y §7). El muestreo sesga hacia TIRAS (fila o
 columna interior única), que son 1-GDL fiables.
+
+## Métrica Fase 1 (pipeline completo, reproducible)
+
+```bash
+# 1. Dataset de entrenamiento (855/1000 = 85.5 % válidas)
+cargo run --release -p data --bin generate -- --seed 42 --count 1000 --out dataset.jsonl
+# 2. Entrenar el VAE (solo muestras válidas; β=0.01 evita el colapso posterior)
+cargo run --release -p ai-service --bin train -- --data dataset.jsonl --epochs 200 --batch-size 64 --latent-dim 8 --seed 42 --beta 0.01 --out ckpt
+# 3. Muestrear 200 decodificaciones del prior N(0, I)
+cargo run --release -p ai-service --bin sample -- --checkpoint ckpt --count 200 --seed 7 --out samples.jsonl
+# 4. Métrica: % de decodificaciones que pasan Fase 0 sin post-procesado
+cargo run --release -p data --bin evaluate -- --in samples.jsonl
+```
+
+Resultado medido (2026-07-11): **200/200 = 100 %** con β=0.01 (recon val
+0.016, KL ≈ 3.7 — latente informativo, sin colapso) y diversidad real: 5
+tamaños de grilla distintos, sd(`rho_drive`) = 0.19, signo de plegado 50/50.
+El VAE aprende a evitar la región de mallas densas (~100 % inválida) porque
+entrena solo con muestras válidas. Con β=0.05 (cerca de la transición de
+colapso) la métrica cae al 65 %: la elección de β importa.
 
 ## Tests
 

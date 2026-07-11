@@ -47,12 +47,30 @@ cazados por los propios tests: signo del diédrico por lado de cara en la
 reconstrucción BFS, y BUG-001 (selección de rama con kernel contaminado,
 corregido proyectando la semilla a la variedad de restricciones).
 
-## Fase 1 — Gramática generativa + dataset sintético + VAE → issue #2
+## Fase 1 — Gramática generativa + dataset sintético + VAE (COMPLETADA) → issue #2
 Gramática "principle of three units" documentada ANTES de generar; dataset de
 CPs 1-GDL; VAE sobre el dataset; métrica: % de decodificaciones que pasan
 Fase 0 sin post-procesado. Candidatos inválidos también se persisten (dataset
 futuro). Inspiración de action-masking de RoriEnv reimplementada en Rust,
 nunca como dependencia Python en el hot path.
+
+- [x] 1.1 Gramática documentada (`docs/grammar-three-units.md`): vector de
+      parámetros de dimensión FIJA 8 normalizado a `[0,1]`, decodificación
+      total (todo punto del cubo unidad produce un CP bien formado).
+- [x] 1.2 Crate `/data`: `expand` determinista params→CP, generador CLI,
+      fixture `dataset_seed42_n200.jsonl` (86.5 % válidas; piso DoD 70 %).
+- [x] 1.3 Crate `/ai-service`: VAE MLP en Candle 0.9.2 (CPU Windows, sin
+      fallback Python), entrenamiento + muestreo + safetensors.
+- [x] 1.4 Métrica end-to-end (`data --bin evaluate`): con dataset seed 42
+      n=1000 (85.5 % válidas) y β=0.01, **200/200 = 100 %** de las
+      decodificaciones del prior pasan Fase 0 sin post-procesado, con
+      diversidad real (5 grillas, sd(rho_drive)=0.19, signo 50/50). Con
+      β=0.05 la métrica cae al 65 % (colapso posterior cerca de β≈0.1).
+
+DoD CUMPLIDO: pipeline reproducible documentado en `data/README.md`;
+hallazgo clave: `bar_hinge_solve` solo certifica 1-GDL en tiras (fila o
+columna interior única) — las mallas densas son el residuo inválido del
+dataset y el VAE aprende a evitarlas (ver `docs/grammar-three-units.md` §6.3).
 
 ## Fase 2 — Cliente Bevy/WASM + interacción 3D constraint-based → issue #3
 Adenda de interacción mapeada como tareas 2.0–2.8 en el issue:
