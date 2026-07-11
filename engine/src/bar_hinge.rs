@@ -9,7 +9,9 @@
 //! Simulator de Tachi. Implementación 100% propia en Rust.
 
 use crate::cp::{CreasePattern, VertexId};
-use crate::fold_state::FoldFrame;
+use crate::fold_state::{FoldFrame, FoldState};
+use nalgebra::{DMatrix, DVector, Matrix3, Point3, Rotation3, Unit, Vector3};
+use std::collections::VecDeque;
 use thiserror::Error;
 
 #[derive(Debug, Clone)]
@@ -25,7 +27,10 @@ impl Default for BarHingeConfig {
     fn default() -> Self {
         Self {
             continuation_steps: 100,
-            newton_tolerance: 1e-9,
+            // Se converge muy por debajo de 1e-9 para que el residuo geométrico
+            // de cierre de lazos y de longitudes de barra quede con margen frente
+            // al umbral duro de los tests (< 1e-9).
+            newton_tolerance: 1e-12,
             max_newton_iterations: 50,
         }
     }
@@ -50,18 +55,400 @@ pub enum RigidFoldError {
     Singular { step: usize },
 }
 
+// ---------------------------------------------------------------------------
+// Constantes numéricas
+// ---------------------------------------------------------------------------
+
+/// Ángulo de la semilla ligeramente plegada. El estado plano (t=0) es un punto
+/// de bifurcación con Jacobiano singular; el rango y el modo de mecanismo se
+/// evalúan en este estado semilla para elegir la rama correcta.
+const SEED_FOLD: f64 = 0.1;
+/// Umbral de valor singular para decidir el rango del Jacobiano de restricciones.
+const RANK_TOL: f64 = 1e-6;
+/// Paso de diferencias finitas centrales para el Jacobiano.
+const FD_EPS: f64 = 1e-7;
+
 /// Invariantes duros que los tests verifican en cada frame aceptado:
 /// 1. Producto de rotaciones alrededor de cada vértice interior = identidad
 ///    (residuo de matriz < 1e-9).
 /// 2. Longitudes de barra conservadas (< 1e-9 relativo).
 ///
-/// TODO(Fase 0, tarea 0.5 de #1): Newton-Raphson + continuación + Lagrange.
-/// Empezar por el caso de un solo vértice grado 4 con solución analítica
-/// (fixture `single_vertex_miura.json`) antes de generalizar a lazos múltiples.
+/// # Enfoque numérico
+///
+/// El estado se parametriza por los ángulos diédricos de las creases plegables
+/// (Mountain/Valley). Para cada vértice interior se impone el cierre de lazo:
+/// el producto ordenado de rotaciones `Rx(ρ_i)·Rz(α_i)` alrededor del vértice
+/// (fold diédrico + sector plano) debe ser la identidad. La parte antisimétrica
+/// de esa matriz da un residuo de 3 escalares por vértice.
+///
+/// El solver:
+/// 1. Detecta los GDL como `n_pliegues − rango(J)` evaluando el Jacobiano de
+///    restricciones en un estado ligeramente plegado (evita la singularidad del
+///    estado plano). Exige exactamente 1 GDL.
+/// 2. Elige una crease conductora (la de mayor componente en el modo de
+///    mecanismo, con el SIGNO tomado de `target_fold_angle` para seleccionar la
+///    rama) y CONDUCE su ángulo por continuación de 0 al objetivo.
+/// 3. En cada paso resuelve por Newton-Raphson (mínimos cuadrados) los ángulos
+///    libres para cerrar todos los lazos, arrancando desde el modo de mecanismo.
+/// 4. Reconstruye las posiciones 3D por BFS sobre el grafo de caras aplicando
+///    las rotaciones diédricas; así las longitudes de barra se conservan por
+///    construcción y el cierre de lazos es la única restricción a resolver.
+///
+/// Los `target_fold_angle` de las creases NO conductoras se usan solo como guía
+/// de signo/rama, no como restricción dura frame a frame (ver `docs/cp-format.md`).
 pub fn bar_hinge_solve(
     cp: &CreasePattern,
     config: &BarHingeConfig,
 ) -> Result<FoldTrajectory, RigidFoldError> {
-    let _ = (cp, config);
-    todo!("Fase 0: bar_hinge_solve pendiente de implementación")
+    let interior: Vec<VertexId> = cp.interior_vertices().collect();
+    let n_creases = cp.creases.len();
+    // Variables: ángulos diédricos de las creases plegables (Mountain/Valley).
+    let fold_creases: Vec<usize> = cp
+        .creases
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.assignment.is_fold())
+        .map(|(i, _)| i)
+        .collect();
+    let p = fold_creases.len();
+
+    // Semilla ligeramente plegada usando los signos de los objetivos: elige la
+    // rama de plegado y aleja del punto de bifurcación plano.
+    let mut seed = vec![0.0; n_creases];
+    for &c in &fold_creases {
+        seed[c] = SEED_FOLD * branch_sign(cp.creases[c].target_fold_angle);
+    }
+
+    // Detección de GDL: rango del Jacobiano de restricciones en la semilla.
+    // Se usa J^T·J (p×p) para poder recuperar TAMBIÉN el vector del núcleo
+    // (modo de mecanismo), que un SVD reducido de J (3n×p, con 3n<p) no expone.
+    let j_seed = constraint_jacobian(cp, &interior, &seed, &fold_creases);
+    let gram = j_seed.transpose() * &j_seed;
+    let svd = gram.clone().svd(true, true);
+    let sv = &svd.singular_values;
+    // Los valores singulares de J^T·J son los cuadrados de los de J.
+    let rank = sv.iter().filter(|&&s| s.sqrt() > RANK_TOL).count();
+    let dof = p.saturating_sub(rank);
+    if dof != 1 {
+        return Err(RigidFoldError::NotSingleDof { detected: dof });
+    }
+
+    // Modo de mecanismo: vector singular derecho del menor valor singular.
+    let v_t = svd
+        .v_t
+        .as_ref()
+        .expect("SVD calculado con vectores singulares");
+    let mut kernel = vec![0.0; n_creases];
+    for (idx, &c) in fold_creases.iter().enumerate() {
+        kernel[c] = v_t[(p - 1, idx)];
+    }
+
+    // Crease conductora: la de mayor amplitud en el modo de mecanismo.
+    let driver = *fold_creases
+        .iter()
+        .max_by(|&&a, &&b| kernel[a].abs().partial_cmp(&kernel[b].abs()).unwrap())
+        .expect("existe al menos una crease plegable");
+    let driver_target = cp.creases[driver].target_fold_angle;
+    let driver_sign = branch_sign(driver_target);
+    // Orienta el modo de mecanismo para plegar en la dirección del objetivo.
+    if kernel[driver].signum() * driver_sign < 0.0 {
+        for &c in &fold_creases {
+            kernel[c] = -kernel[c];
+        }
+    }
+    // Objetivo del parámetro de continuación (ángulo de la conductora). Si el
+    // objetivo provisional es 0, se usa π/2 con el signo de la rama.
+    let target_drive = if driver_target != 0.0 {
+        driver_target
+    } else {
+        driver_sign * std::f64::consts::FRAC_PI_2
+    };
+
+    let free: Vec<usize> = fold_creases
+        .iter()
+        .copied()
+        .filter(|&c| c != driver)
+        .collect();
+
+    let n = config.continuation_steps.max(1);
+    let tol = config.newton_tolerance;
+
+    // Arranque desde el modo de mecanismo escalado al primer paso: excelente
+    // aproximación inicial que evita la singularidad del estado plano.
+    let mut fold_angles = vec![0.0; n_creases];
+    let scale = (target_drive / n as f64) / kernel[driver];
+    for &c in &fold_creases {
+        fold_angles[c] = scale * kernel[c];
+    }
+
+    let mut frames = Vec::with_capacity(n + 1);
+    // Frame plano (t=0): cierra trivialmente y conserva longitudes.
+    frames.push(build_frame(cp, &vec![0.0; n_creases]));
+
+    for k in 1..=n {
+        let dk = (k as f64 / n as f64) * target_drive;
+        fold_angles[driver] = dk;
+
+        // Newton-Raphson (mínimos cuadrados) sobre los ángulos libres.
+        let mut converged = false;
+        for _ in 0..config.max_newton_iterations.max(1) {
+            let g = constraints(cp, &interior, &fold_angles);
+            if g.norm() < tol {
+                converged = true;
+                break;
+            }
+            let j = constraint_jacobian(cp, &interior, &fold_angles, &free);
+            let delta = least_squares_step(&j, &g);
+            if !delta.iter().all(|x| x.is_finite()) {
+                break;
+            }
+            for (idx, &c) in free.iter().enumerate() {
+                fold_angles[c] += delta[idx];
+            }
+        }
+
+        if !converged {
+            // El lazo no cierra: patrón no rígidamente plegable en este estado.
+            let worst = interior
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    vertex_loop_closure_residual(cp, a, &fold_angles)
+                        .partial_cmp(&vertex_loop_closure_residual(cp, b, &fold_angles))
+                        .unwrap()
+                })
+                .unwrap_or(0);
+            return Err(RigidFoldError::LoopClosureDiverged {
+                vertex: worst,
+                step: k,
+            });
+        }
+
+        frames.push(build_frame(cp, &fold_angles));
+    }
+
+    Ok(FoldTrajectory { frames, dof })
+}
+
+/// Residuo de cierre de lazo en un vértice interior: `‖M − I‖` donde `M` es el
+/// producto ordenado de rotaciones (fold diédrico + sector plano) alrededor del
+/// vértice. Público para que los tests verifiquen el invariante duro (=identidad)
+/// de forma independiente al solver.
+pub fn vertex_loop_closure_residual(cp: &CreasePattern, v: VertexId, fold_angles: &[f64]) -> f64 {
+    (loop_matrix(cp, v, fold_angles) - Matrix3::identity()).norm()
+}
+
+// ---------------------------------------------------------------------------
+// Cierre de lazos (linkage esférico alrededor de cada vértice interior)
+// ---------------------------------------------------------------------------
+
+/// Matriz de holonomía del lazo alrededor de `v`: `∏ Rx(ρ_i)·Rz(α_i)` recorriendo
+/// las creases incidentes en orden polar (`vertex_star`) con sus sectores
+/// (`sector_angles`). Es la identidad si y solo si el vértice cierra rígidamente.
+fn loop_matrix(cp: &CreasePattern, v: VertexId, fold_angles: &[f64]) -> Matrix3<f64> {
+    let star = cp.vertex_star(v);
+    let sectors = cp.sector_angles(v);
+    let mut m = Matrix3::identity();
+    for (i, &crease) in star.iter().enumerate() {
+        m *= rot_x(fold_angles[crease]) * rot_z(sectors[i]);
+    }
+    m
+}
+
+/// Parte antisimétrica de `M` como vector (aproxima el vector de rotación). Es
+/// cero exactamente cuando `M` es la identidad en el entorno de continuación.
+fn skew_residual(m: &Matrix3<f64>) -> Vector3<f64> {
+    Vector3::new(
+        0.5 * (m[(2, 1)] - m[(1, 2)]),
+        0.5 * (m[(0, 2)] - m[(2, 0)]),
+        0.5 * (m[(1, 0)] - m[(0, 1)]),
+    )
+}
+
+/// Vector de restricciones apiladas: 3 residuos por vértice interior.
+fn constraints(cp: &CreasePattern, interior: &[VertexId], fold_angles: &[f64]) -> DVector<f64> {
+    let mut g = DVector::zeros(3 * interior.len());
+    for (k, &v) in interior.iter().enumerate() {
+        let r = skew_residual(&loop_matrix(cp, v, fold_angles));
+        g[3 * k] = r.x;
+        g[3 * k + 1] = r.y;
+        g[3 * k + 2] = r.z;
+    }
+    g
+}
+
+/// Jacobiano de las restricciones respecto a las creases de `vars`, por
+/// diferencias finitas centrales.
+fn constraint_jacobian(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_angles: &[f64],
+    vars: &[usize],
+) -> DMatrix<f64> {
+    let rows = 3 * interior.len();
+    let mut j = DMatrix::zeros(rows, vars.len());
+    let mut fa = fold_angles.to_vec();
+    for (col, &c) in vars.iter().enumerate() {
+        let orig = fa[c];
+        fa[c] = orig + FD_EPS;
+        let gp = constraints(cp, interior, &fa);
+        fa[c] = orig - FD_EPS;
+        let gm = constraints(cp, interior, &fa);
+        fa[c] = orig;
+        let d = (gp - gm) / (2.0 * FD_EPS);
+        for r in 0..rows {
+            j[(r, col)] = d[r];
+        }
+    }
+    j
+}
+
+/// Paso de Newton por mínimos cuadrados: `Δ = −J⁺·g` (pseudo-inversa vía SVD).
+fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<f64> {
+    let svd = j.clone().svd(true, true);
+    match svd.pseudo_inverse(1e-12) {
+        Ok(pinv) => -(pinv * g),
+        Err(_) => DVector::zeros(j.ncols()),
+    }
+}
+
+fn branch_sign(target: f64) -> f64 {
+    if target > 0.0 {
+        1.0
+    } else if target < 0.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+fn rot_x(a: f64) -> Matrix3<f64> {
+    let (s, c) = a.sin_cos();
+    Matrix3::new(1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c)
+}
+
+fn rot_z(a: f64) -> Matrix3<f64> {
+    let (s, c) = a.sin_cos();
+    Matrix3::new(c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// Reconstrucción de posiciones 3D (BFS sobre el grafo de caras)
+// ---------------------------------------------------------------------------
+
+fn build_frame(cp: &CreasePattern, fold_angles: &[f64]) -> FoldFrame {
+    FoldFrame {
+        state: FoldState {
+            fold_angles: fold_angles.to_vec(),
+        },
+        positions: reconstruct_positions(cp, fold_angles),
+    }
+}
+
+/// Recorre el grafo de adyacencia de caras (BFS desde la cara 0) aplicando la
+/// rotación diédrica de cada crease compartida. Cada cara se coloca por un
+/// isometría rígida, por lo que las longitudes de barra se conservan por
+/// construcción; el cierre de lazos (resuelto por Newton) garantiza que los
+/// vértices compartidos por caras no arbóreas coincidan.
+fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Point3<f64>> {
+    let n_faces = cp.faces.len();
+
+    // Caras incidentes a cada crease (comparten sus dos extremos como arista).
+    let mut crease_faces: Vec<Vec<usize>> = vec![Vec::new(); cp.creases.len()];
+    for (fi, face) in cp.faces.iter().enumerate() {
+        for (ci, cr) in cp.creases.iter().enumerate() {
+            if face.vertices.contains(&cr.v0) && face.vertices.contains(&cr.v1) {
+                crease_faces[ci].push(fi);
+            }
+        }
+    }
+
+    // Isometría por cara: p ↦ R·p + t (sobre coordenadas de papel con z = 0).
+    let mut rot: Vec<Option<Matrix3<f64>>> = vec![None; n_faces];
+    let mut trans: Vec<Option<Vector3<f64>>> = vec![None; n_faces];
+    let mut positions: Vec<Option<Point3<f64>>> = vec![None; cp.vertices.len()];
+
+    if n_faces == 0 {
+        return cp
+            .vertices
+            .iter()
+            .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
+            .collect();
+    }
+
+    let mut queue = VecDeque::new();
+    rot[0] = Some(Matrix3::identity());
+    trans[0] = Some(Vector3::zeros());
+    place_face(cp, 0, &Matrix3::identity(), &Vector3::zeros(), &mut positions);
+    queue.push_back(0);
+
+    while let Some(fa) = queue.pop_front() {
+        let ra = rot[fa].unwrap();
+        let ta = trans[fa].unwrap();
+        for (ci, cr) in cp.creases.iter().enumerate() {
+            let is_edge_of_fa = cp.faces[fa].vertices.contains(&cr.v0)
+                && cp.faces[fa].vertices.contains(&cr.v1);
+            if !is_edge_of_fa {
+                continue;
+            }
+            for &fb in &crease_faces[ci] {
+                if fb == fa || rot[fb].is_some() {
+                    continue;
+                }
+                // Eje de plegado = posición 3D actual de la crease compartida.
+                let q0 = paper_point(cp, cr.v0);
+                let q1 = paper_point(cp, cr.v1);
+                let a0 = ra * q0 + ta;
+                let a1 = ra * q1 + ta;
+                let axis = a1 - a0;
+                let fold = if axis.norm() > 1e-12 {
+                    *Rotation3::from_axis_angle(&Unit::new_normalize(axis), fold_angles[ci])
+                        .matrix()
+                } else {
+                    Matrix3::identity()
+                };
+                // Compone la rotación diédrica con la isometría de la cara padre.
+                let rb = fold * ra;
+                let tb = fold * (ta - a0) + a0;
+                rot[fb] = Some(rb);
+                trans[fb] = Some(tb);
+                place_face(cp, fb, &rb, &tb, &mut positions);
+                queue.push_back(fb);
+            }
+        }
+    }
+
+    // Vértices no alcanzados (aislados): se dejan en su posición plana.
+    positions
+        .into_iter()
+        .enumerate()
+        .map(|(i, p)| {
+            p.unwrap_or_else(|| {
+                Point3::new(cp.vertices[i].position.x, cp.vertices[i].position.y, 0.0)
+            })
+        })
+        .collect()
+}
+
+/// Coordenada de papel del vértice `v` embebida en 3D (z = 0).
+fn paper_point(cp: &CreasePattern, v: VertexId) -> Vector3<f64> {
+    Vector3::new(cp.vertices[v].position.x, cp.vertices[v].position.y, 0.0)
+}
+
+/// Fija la posición 3D de los vértices de una cara (la primera colocación gana,
+/// de modo que cada vértice tiene una única posición y las barras compartidas
+/// conservan longitud).
+fn place_face(
+    cp: &CreasePattern,
+    fi: usize,
+    r: &Matrix3<f64>,
+    t: &Vector3<f64>,
+    positions: &mut [Option<Point3<f64>>],
+) {
+    for &vi in &cp.faces[fi].vertices {
+        if positions[vi].is_none() {
+            let p = r * paper_point(cp, vi) + t;
+            positions[vi] = Some(Point3::from(p));
+        }
+    }
 }
