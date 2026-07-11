@@ -294,7 +294,14 @@ fn skew_residual(m: &Matrix3<f64>) -> Vector3<f64> {
 }
 
 /// Vector de restricciones apiladas: 3 residuos por vértice interior.
-fn constraints(cp: &CreasePattern, interior: &[VertexId], fold_angles: &[f64]) -> DVector<f64> {
+///
+/// `pub(crate)` para que el proyector de Fase 2.0 (`projection`) reutilice el
+/// mismo residuo de cierre de lazos sin reimplementarlo.
+pub(crate) fn constraints(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_angles: &[f64],
+) -> DVector<f64> {
     let mut g = DVector::zeros(3 * interior.len());
     for (k, &v) in interior.iter().enumerate() {
         let r = skew_residual(&loop_matrix(cp, v, fold_angles));
@@ -307,7 +314,10 @@ fn constraints(cp: &CreasePattern, interior: &[VertexId], fold_angles: &[f64]) -
 
 /// Jacobiano de las restricciones respecto a las creases de `vars`, por
 /// diferencias finitas centrales.
-fn constraint_jacobian(
+///
+/// `pub(crate)`: el proyector de Fase 2.0 linealiza el cierre de lazos con este
+/// mismo Jacobiano para extraer las direcciones factibles (núcleo).
+pub(crate) fn constraint_jacobian(
     cp: &CreasePattern,
     interior: &[VertexId],
     fold_angles: &[f64],
@@ -332,7 +342,9 @@ fn constraint_jacobian(
 }
 
 /// Paso de Newton por mínimos cuadrados: `Δ = −J⁺·g` (pseudo-inversa vía SVD).
-fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<f64> {
+///
+/// `pub(crate)`: reutilizado por la reproyección de Newton del proyector 2.0.
+pub(crate) fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<f64> {
     let svd = j.clone().svd(true, true);
     match svd.pseudo_inverse(1e-12) {
         Ok(pinv) => -(pinv * g),
@@ -378,7 +390,13 @@ fn build_frame(cp: &CreasePattern, fold_angles: &[f64]) -> FoldFrame {
 /// isometría rígida, por lo que las longitudes de barra se conservan por
 /// construcción; el cierre de lazos (resuelto por Newton) garantiza que los
 /// vértices compartidos por caras no arbóreas coincidan.
-fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Point3<f64>> {
+///
+/// `pub`: reconstrucción pública `FoldState → posiciones 3D`. El proyector de
+/// Fase 2.0 la usa para el Jacobiano de posición del vértice arrastrado y el
+/// barrido Möller; el cliente de Fase 2 la necesita para renderizar cualquier
+/// estado plegado, y los tests para verificar la conservación de longitudes de
+/// barra (garantizada por construcción: cada cara se coloca por una isometría).
+pub fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Point3<f64>> {
     let n_faces = cp.faces.len();
 
     // Caras incidentes a cada crease (comparten sus dos extremos como arista).
