@@ -69,7 +69,6 @@ fn classify_star(
 /// - las dos colineales cumplen `tan(rho_col/2) = ±cos(beta)·tan(rho_zig/2)`
 ///   con magnitudes iguales y signos opuestos.
 #[test]
-#[ignore = "integración 0.5+0.6: requiere bar_hinge_solve"]
 fn single_vertex_matches_analytic_relation() {
     let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
     let v = cp.interior_vertices().next().expect("un vértice interior");
@@ -130,6 +129,37 @@ fn bar_lengths_are_conserved() {
             let len = (frame.positions[crease.v1] - frame.positions[crease.v0]).norm();
             assert!(((len - rest) / rest).abs() < 1e-9);
         }
+    }
+}
+
+/// Regresión: la conservación de longitudes debe cumplirse en AMBAS ramas de
+/// plegado (fixture y su espejo con todos los targets negados). La rama espejo
+/// detectó un bug de signo en la reconstrucción BFS: el ángulo diédrico
+/// aplicado depende del lado de la cara hija respecto a la crease dirigida.
+#[test]
+fn both_branches_conserve_bar_lengths() {
+    let max_error = |cp: &CreasePattern| -> f64 {
+        let traj = bar_hinge_solve(cp, &BarHingeConfig::default()).unwrap();
+        let mut worst = 0.0f64;
+        for frame in &traj.frames {
+            for crease in &cp.creases {
+                let rest =
+                    (cp.vertices[crease.v1].position - cp.vertices[crease.v0].position).norm();
+                let len = (frame.positions[crease.v1] - frame.positions[crease.v0]).norm();
+                worst = worst.max(((len - rest) / rest).abs());
+            }
+        }
+        worst
+    };
+    for (name, json) in [("miura_3x3", MIURA_3X3), ("single_vertex", SINGLE_VERTEX_MIURA)] {
+        let cp = CreasePattern::from_json_str(json).unwrap();
+        let mut mirror = cp.clone();
+        for c in &mut mirror.creases {
+            c.target_fold_angle = -c.target_fold_angle;
+        }
+        let (e_direct, e_mirror) = (max_error(&cp), max_error(&mirror));
+        assert!(e_direct < 1e-9, "{name} rama directa: {e_direct:e}");
+        assert!(e_mirror < 1e-9, "{name} rama espejo: {e_mirror:e}");
     }
 }
 

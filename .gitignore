@@ -1,2 +1,5 @@
 /target
 **/*.rs.bk
+
+# Worktrees de agentes y artefactos locales de Claude Code
+.claude/worktrees/

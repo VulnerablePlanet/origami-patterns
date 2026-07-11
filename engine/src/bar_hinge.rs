@@ -401,9 +401,28 @@ fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Point3<
                 let a0 = ra * q0 + ta;
                 let a1 = ra * q1 + ta;
                 let axis = a1 - a0;
+                // El signo del ángulo aplicado depende del LADO (en coordenadas
+                // de papel, invariante) en que queda la cara hija respecto a la
+                // crease dirigida v0→v1: izquierda ⇒ +ρ, derecha ⇒ −ρ. Se toma
+                // el vértice de la hija con mayor brazo para robustez numérica.
+                let u = cp.vertices[cr.v1].position - cp.vertices[cr.v0].position;
+                let side = cp.faces[fb]
+                    .vertices
+                    .iter()
+                    .filter(|&&w| w != cr.v0 && w != cr.v1)
+                    .map(|&w| {
+                        let d = cp.vertices[w].position - cp.vertices[cr.v0].position;
+                        u.x * d.y - u.y * d.x
+                    })
+                    .max_by(|a, b| a.abs().partial_cmp(&b.abs()).unwrap())
+                    .unwrap_or(1.0)
+                    .signum();
                 let fold = if axis.norm() > 1e-12 {
-                    *Rotation3::from_axis_angle(&Unit::new_normalize(axis), fold_angles[ci])
-                        .matrix()
+                    *Rotation3::from_axis_angle(
+                        &Unit::new_normalize(axis),
+                        side * fold_angles[ci],
+                    )
+                    .matrix()
                 } else {
                     Matrix3::identity()
                 };
