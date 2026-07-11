@@ -1,0 +1,38 @@
+[package]
+name = "client"
+version = "0.1.0"
+edition = "2021"
+description = "Cliente Bevy: visor 3D interactivo de crease patterns rígidamente plegables"
+
+[dependencies]
+engine = { path = "../engine" }
+# Misma versión que el engine: el cliente consume sus Point3<f64> directamente.
+nalgebra = "0.33"
+
+# Bevy con features MÍNIMAS para acortar la compilación: ventana + render 3D
+# (PBR) + gizmos. Sin audio, sin glTF, sin animación, sin UI (la UI llega en 2.4).
+#
+# Diseño WASM-compatible: ninguna dependencia native-only en las rutas núcleo
+# (el fixture se embebe con include_str!, no se lee del filesystem). Para el
+# build nativo en Linux habría que añadir la feature "x11" o "wayland"; el
+# deploy WASM (Fase 3) usará las features "webgl2"/"webgpu".
+# Bevy 0.18 y no 0.19: la 0.19 exige rustc ≥ 1.95 y la toolchain del proyecto
+# es 1.94.1; 0.18 es la última estable compatible.
+[dependencies.bevy]
+version = "0.18"
+default-features = false
+features = [
+    "std",
+    "multi_threaded",
+    "bevy_asset",
+    "bevy_window",
+    "bevy_winit",
+    "bevy_core_pipeline",
+    "bevy_pbr",
+    "bevy_gizmos",
+    "bevy_log",
+    "tonemapping_luts",
+    # Backend zstd que exige tonemapping_luts (LUTs en KTX2 comprimido):
+    # el backend Rust puro es el WASM-compatible (zstd_c enlaza C nativo).
+    "zstd_rust",
+]

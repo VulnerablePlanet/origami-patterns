@@ -1,0 +1,159 @@
+//! Presets de esquema de input (Blender / Maya / CAD) como funciones PURAS.
+//!
+//! El mapeo de cada preset (LMB/MMB/RMB = botón izquierdo/medio/derecho):
+//!
+//! | Acción             | Blender                    | Maya                  | CAD (estilo Fusion 360) |
+//! |--------------------|----------------------------|-----------------------|-------------------------|
+//! | Orbit              | MMB · Alt+LMB              | Alt+LMB               | Shift+MMB               |
+//! | Pan                | Shift+MMB · Alt+Shift+LMB  | Alt+MMB · Shift+MMB   | MMB                     |
+//! | Zoom (rueda)       | rueda → al cursor          | rueda → al cursor     | rueda → al cursor       |
+//! | Zoom (arrastre)    | —                          | Alt+RMB (vertical)    | —                       |
+//! | Frame selección    | F                          | F                     | F                       |
+//! | Seleccionar        | LMB (sin Alt)              | LMB (sin Alt)         | LMB (sin Alt)           |
+//! | Multiselección     | Shift+LMB                  | Shift+LMB             | Shift+LMB               |
+//! | Cambiar preset     | F1 / F2 / F3               | F1 / F2 / F3          | F1 / F2 / F3            |
+//!
+//! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
+//! de botones/modificadores y preguntan a este módulo qué acción de cámara
+//! corresponde; así la semántica de cada preset es testeable headless.
+
+/// Esquema de input activo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputPreset {
+    #[default]
+    Blender,
+    Maya,
+    Cad,
+}
+
+/// Foto instantánea de los botones del ratón y modificadores de teclado.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointerState {
+    pub left: bool,
+    pub middle: bool,
+    pub right: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+/// Acción de cámara asociada a un arrastre del ratón.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CameraDragAction {
+    Orbit,
+    Pan,
+    /// Zoom por arrastre vertical (solo Maya: Alt+RMB).
+    ZoomDrag,
+    None,
+}
+
+/// Resuelve la acción de cámara para el preset y el estado de puntero dados.
+/// Las combinaciones con más modificadores se comprueban primero para que
+/// Shift+MMB no quede sombreada por MMB, etc.
+pub fn drag_action(preset: InputPreset, p: PointerState) -> CameraDragAction {
+    match preset {
+        InputPreset::Blender => {
+            if p.middle && p.shift {
+                CameraDragAction::Pan
+            } else if p.middle {
+                CameraDragAction::Orbit
+            } else if p.left && p.alt && p.shift {
+                CameraDragAction::Pan
+            } else if p.left && p.alt {
+                CameraDragAction::Orbit
+            } else {
+                CameraDragAction::None
+            }
+        }
+        InputPreset::Maya => {
+            if p.alt && p.left {
+                CameraDragAction::Orbit
+            } else if (p.alt || p.shift) && p.middle {
+                CameraDragAction::Pan
+            } else if p.alt && p.right {
+                CameraDragAction::ZoomDrag
+            } else {
+                CameraDragAction::None
+            }
+        }
+        InputPreset::Cad => {
+            if p.middle && p.shift {
+                CameraDragAction::Orbit
+            } else if p.middle {
+                CameraDragAction::Pan
+            } else {
+                CameraDragAction::None
+            }
+        }
+    }
+}
+
+/// Indica si un click izquierdo debe interpretarse como selección con este
+/// preset (y no como parte de un gesto de cámara). En todos los presets la
+/// selección es LMB sin Alt (Alt+LMB orbita en Blender/Maya) y sin MMB activo.
+pub fn selection_click_allowed(preset: InputPreset, p: PointerState) -> bool {
+    let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
+    p.left && !p.alt && !p.middle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pointer(left: bool, middle: bool, right: bool, shift: bool, alt: bool) -> PointerState {
+        PointerState { left, middle, right, shift, alt, ctrl: false }
+    }
+
+    /// GARANTIZA: el mapeo documentado del preset Blender (MMB orbita,
+    /// Shift+MMB panea, Alt+LMB orbita, Alt+Shift+LMB panea).
+    #[test]
+    fn blender_mapping() {
+        let p = InputPreset::Blender;
+        assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(true, false, false, true, true)), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+    }
+
+    /// GARANTIZA: el mapeo documentado del preset Maya (Alt+LMB orbita,
+    /// Alt+MMB y Shift+MMB panean, Alt+RMB hace zoom por arrastre).
+    #[test]
+    fn maya_mapping() {
+        let p = InputPreset::Maya;
+        assert_eq!(drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(false, true, false, false, true)), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(false, false, true, false, true)), CameraDragAction::ZoomDrag);
+        assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::None);
+    }
+
+    /// GARANTIZA: el mapeo documentado del preset CAD estilo Fusion 360
+    /// (MMB panea, Shift+MMB orbita).
+    #[test]
+    fn cad_mapping() {
+        let p = InputPreset::Cad;
+        assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+    }
+
+    /// GARANTIZA: un click izquierdo "limpio" nunca es acción de cámara en
+    /// ningún preset (la selección y la cámara no compiten), y Alt+LMB o un
+    /// LMB durante un gesto con MMB NO seleccionan.
+    #[test]
+    fn selection_click_never_conflicts_with_camera() {
+        for preset in [InputPreset::Blender, InputPreset::Maya, InputPreset::Cad] {
+            let plain_left = pointer(true, false, false, false, false);
+            assert_eq!(drag_action(preset, plain_left), CameraDragAction::None);
+            assert!(selection_click_allowed(preset, plain_left));
+            // Shift+LMB (multiselección) tampoco es cámara.
+            let shift_left = pointer(true, false, false, true, false);
+            assert_eq!(drag_action(preset, shift_left), CameraDragAction::None);
+            assert!(selection_click_allowed(preset, shift_left));
+            // Alt+LMB y LMB+MMB no deben seleccionar.
+            assert!(!selection_click_allowed(preset, pointer(true, false, false, false, true)));
+            assert!(!selection_click_allowed(preset, pointer(true, true, false, false, false)));
+        }
+    }
+}
