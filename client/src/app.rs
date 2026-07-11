@@ -14,6 +14,8 @@ use bevy::window::PrimaryWindow;
 use crate::camera_controller::OrbitState;
 use crate::fold_model::{self, FoldModel, MeshBuffers};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
+use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
+use crate::selection::SelectionState;
 
 /// Sensibilidad de la órbita en radianes por píxel.
 const ORBIT_SENSITIVITY: f32 = 0.005;
@@ -23,6 +25,9 @@ const ZOOM_SPEED: f32 = 0.15;
 const PIXELS_PER_LINE: f32 = 60.0;
 /// Radio de las esferas de los vértices en los gizmos.
 const VERTEX_GIZMO_RADIUS: f32 = 0.03;
+/// Radios de captura del picking en unidades de mundo (el Miura 3×3 mide
+/// ~2.3 de lado: un vértice se "pesca" a 0.06 y una crease a 0.04).
+const PICK_RADII: PickRadii = PickRadii { vertex: 0.06, crease: 0.04 };
 /// Fov/aspect de reserva si la proyección no es perspectiva (no ocurre hoy).
 const FALLBACK_FOV: f32 = std::f32::consts::FRAC_PI_4;
 const FALLBACK_ASPECT: f32 = 16.0 / 9.0;
@@ -42,19 +47,27 @@ pub struct PresetRes(pub InputPreset);
 #[derive(Resource)]
 pub struct PaperMesh(pub Handle<Mesh>);
 
+/// Selección/hover actual (estado puro en `selection`, wrapper para el ECS).
+#[derive(Resource, Default)]
+pub struct SelectionRes(pub SelectionState);
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup).add_systems(
+        // `chain()`: orden determinista input → cámara → picking → overlay,
+        // para que el hover se calcule y se dibuje en el mismo frame.
+        app.init_resource::<SelectionRes>().add_systems(Startup, setup).add_systems(
             Update,
             (
                 switch_preset,
                 step_frame,
                 camera_input,
-                sync_camera_transform.after(camera_input),
+                sync_camera_transform,
+                update_picking,
                 draw_overlay,
-            ),
+            )
+                .chain(),
         );
     }
 }
@@ -185,6 +198,7 @@ fn camera_input(
     camera: Single<(&Camera, &GlobalTransform, &Projection)>,
     mut orbit: ResMut<OrbitRes>,
     model: Res<FoldModelRes>,
+    selection: Res<SelectionRes>,
 ) {
     let (camera, camera_transform, projection) = *camera;
     let (fov_y, aspect) = perspective_params(projection);
@@ -204,47 +218,97 @@ fn camera_input(
         }
     }
 
-    // Rueda: zoom-to-cursor. El anchor es el punto bajo el cursor sobre el
-    // plano perpendicular a la vista que pasa por el target (2.2 lo refina
-    // con el raycast contra la malla cuando hay impacto).
+    // Rueda: zoom-to-cursor. El anchor es el impacto del rayo del cursor
+    // contra la malla (Möller–Trumbore) y, si no hay impacto, el punto bajo
+    // el cursor sobre el plano perpendicular a la vista que pasa por el target.
     if scroll.delta.y != 0.0 {
         let lines = match scroll.unit {
             MouseScrollUnit::Line => scroll.delta.y,
             MouseScrollUnit::Pixel => scroll.delta.y / PIXELS_PER_LINE,
         };
-        let anchor = zoom_anchor(&orbit.0, camera, camera_transform, &window);
+        let anchor = cursor_pick_ray(camera, camera_transform, &window)
+            .and_then(|ray| surface_hit(&ray, &model.0))
+            .unwrap_or_else(|| plane_anchor(&orbit.0, camera, camera_transform, &window));
         orbit.0.zoom_about(anchor, lines, ZOOM_SPEED);
     }
 
-    // F: encuadra el modelo completo (2.2 prioriza la selección si existe).
+    // F: encuadra la selección si existe; si no, el modelo completo.
     if keys.just_pressed(KeyCode::KeyF) {
-        let points = model.0.current_positions();
+        let positions = model.0.current_positions();
+        let selected: Vec<Vec3> = selection_points(&selection.0, &model.0.cp, &positions);
+        let points = if selected.is_empty() { positions } else { selected };
         orbit.0.frame_points(&points, fov_y, aspect, 0.5);
     }
 }
 
+/// Rayo de picking bajo el cursor, en espacio mundo.
+fn cursor_pick_ray(
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    window: &Window,
+) -> Option<PickRay> {
+    let cursor = window.cursor_position()?;
+    let ray = camera.viewport_to_world(camera_transform, cursor).ok()?;
+    Some(PickRay { origin: ray.origin, dir: *ray.direction })
+}
+
+/// Impacto más cercano del rayo contra la malla del papel, si existe.
+fn surface_hit(ray: &PickRay, model: &FoldModel) -> Option<Vec3> {
+    let positions = model.current_positions();
+    fold_model::triangulate_fan(&model.cp)
+        .iter()
+        .filter_map(|tri| {
+            picking::moller_trumbore(
+                ray,
+                positions[tri[0]],
+                positions[tri[1]],
+                positions[tri[2]],
+            )
+        })
+        .map(|hit| hit.t)
+        .min_by(f32::total_cmp)
+        .map(|t| ray.origin + ray.dir * t)
+}
+
+/// Puntos de mundo de la selección actual (vértices + extremos de creases).
+fn selection_points(
+    selection: &SelectionState,
+    cp: &engine::cp::CreasePattern,
+    positions: &[Vec3],
+) -> Vec<Vec3> {
+    let mut points = Vec::new();
+    for target in selection.iter() {
+        match target {
+            PickTarget::Vertex(v) => points.push(positions[v]),
+            PickTarget::Crease(c) => {
+                let crease = &cp.creases[c];
+                points.push(positions[crease.v0]);
+                points.push(positions[crease.v1]);
+            }
+        }
+    }
+    points
+}
+
 /// Punto de mundo bajo el cursor a la profundidad del target (fallback del
-/// zoom-to-cursor cuando no hay impacto contra la malla).
-fn zoom_anchor(
+/// zoom-to-cursor cuando el rayo no impacta la malla).
+fn plane_anchor(
     orbit: &OrbitState,
     camera: &Camera,
     camera_transform: &GlobalTransform,
     window: &Window,
 ) -> Vec3 {
-    let Some(cursor) = window.cursor_position() else {
-        return orbit.target;
-    };
-    let Ok(ray) = camera.viewport_to_world(camera_transform, cursor) else {
+    let Some(ray) = cursor_pick_ray(camera, camera_transform, window) else {
         return orbit.target;
     };
     let forward = camera_transform.forward();
-    let denom = ray.direction.dot(*forward);
+    let denom = ray.dir.dot(*forward);
     if denom.abs() < 1e-6 {
         return orbit.target;
     }
     let t = (orbit.target - ray.origin).dot(*forward) / denom;
     if t.is_finite() && t > 0.0 {
-        ray.origin + *ray.direction * t
+        ray.origin + ray.dir * t
     } else {
         orbit.target
     }
@@ -260,16 +324,73 @@ fn sync_camera_transform(
     }
 }
 
-/// Dibuja creases (montaña/valle/borde con colores distintos) y vértices.
-fn draw_overlay(model: Res<FoldModelRes>, mut gizmos: Gizmos) {
+/// Actualiza el hover con el rayo del cursor y aplica los clicks de selección
+/// (Shift = multiselección; click en vacío deselecciona). Toda la semántica
+/// vive en `picking`/`selection`; aquí solo se traduce el input.
+fn update_picking(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    preset: Res<PresetRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    model: Res<FoldModelRes>,
+    mut selection: ResMut<SelectionRes>,
+) {
+    let (camera, camera_transform) = *camera;
+    let target = cursor_pick_ray(camera, camera_transform, &window).and_then(|ray| {
+        let positions = model.0.current_positions();
+        let creases = model.0.foldable_creases();
+        let triangles = fold_model::triangulate_fan(&model.0.cp);
+        let scene =
+            PickScene { positions: &positions, creases: &creases, triangles: &triangles };
+        picking::pick(&ray, &scene, PICK_RADII)
+    });
+    selection.0.set_hover(target);
+
+    let pointer = pointer_state(&buttons, &keys);
+    if buttons.just_pressed(MouseButton::Left)
+        && input_map::selection_click_allowed(preset.0, pointer)
+    {
+        selection.0.click(target, pointer.shift);
+    }
+}
+
+/// Color de una crease según su estado de interacción.
+fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
+    if hovered {
+        Color::srgb(1.0, 0.9, 0.2)
+    } else if selected {
+        Color::srgb(1.0, 0.55, 0.1)
+    } else {
+        Color::srgb(base[0], base[1], base[2])
+    }
+}
+
+/// Dibuja creases (montaña/valle/borde con colores distintos) y vértices,
+/// con highlight de hover (amarillo) y selección (naranja).
+fn draw_overlay(model: Res<FoldModelRes>, selection: Res<SelectionRes>, mut gizmos: Gizmos) {
     let positions = model.0.current_positions();
-    for crease in &model.0.cp.creases {
-        let Some([r, g, b]) = fold_model::crease_base_color(crease.assignment) else {
+    for (i, crease) in model.0.cp.creases.iter().enumerate() {
+        let Some(base) = fold_model::crease_base_color(crease.assignment) else {
             continue;
         };
-        gizmos.line(positions[crease.v0], positions[crease.v1], Color::srgb(r, g, b));
+        let target = PickTarget::Crease(i);
+        let hovered = selection.0.hovered() == Some(target);
+        let selected = selection.0.is_selected(target);
+        let color = crease_color(base, hovered, selected);
+        gizmos.line(positions[crease.v0], positions[crease.v1], color);
     }
-    for p in &positions {
-        gizmos.sphere(*p, VERTEX_GIZMO_RADIUS, Color::srgb(0.15, 0.15, 0.15));
+    for (i, p) in positions.iter().enumerate() {
+        let target = PickTarget::Vertex(i);
+        let hovered = selection.0.hovered() == Some(target);
+        let selected = selection.0.is_selected(target);
+        let (radius, color) = if hovered {
+            (VERTEX_GIZMO_RADIUS * 1.8, Color::srgb(1.0, 0.9, 0.2))
+        } else if selected {
+            (VERTEX_GIZMO_RADIUS * 1.5, Color::srgb(1.0, 0.55, 0.1))
+        } else {
+            (VERTEX_GIZMO_RADIUS, Color::srgb(0.15, 0.15, 0.15))
+        };
+        gizmos.sphere(*p, radius, color);
     }
 }
