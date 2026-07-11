@@ -5,6 +5,7 @@
 //! [`validate::validate_crease_pattern`] antes de mostrarse al usuario; nunca se
 //! confía ciegamente en la salida del modelo de IA.
 
+pub mod analytic;
 pub mod bar_hinge;
 pub mod collision;
 pub mod cp;

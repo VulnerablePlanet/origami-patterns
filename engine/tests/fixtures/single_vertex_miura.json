@@ -7,10 +7,10 @@
     { "position": [-0.3, -1.0], "is_boundary": true }
   ],
   "creases": [
-    { "v0": 0, "v1": 1, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
+    { "v0": 0, "v1": 1, "assignment": "Mountain", "target_fold_angle": -0.55961863142497825 },
     { "v0": 0, "v1": 2, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
-    { "v0": 0, "v1": 3, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
-    { "v0": 0, "v1": 4, "assignment": "Valley", "target_fold_angle": 1.5707963267948966 },
+    { "v0": 0, "v1": 3, "assignment": "Valley", "target_fold_angle": 0.55961863142497825 },
+    { "v0": 0, "v1": 4, "assignment": "Mountain", "target_fold_angle": -1.5707963267948966 },
     { "v0": 1, "v1": 2, "assignment": "Border", "target_fold_angle": 0.0 },
     { "v0": 2, "v1": 3, "assignment": "Border", "target_fold_angle": 0.0 },
     { "v0": 3, "v1": 4, "assignment": "Border", "target_fold_angle": 0.0 },

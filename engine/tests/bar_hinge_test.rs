@@ -2,11 +2,15 @@
 //! tareas 0.5 y 0.6 (#1). Invariantes duros: cierre de lazos = identidad y
 //! conservación de longitudes de barra en TODOS los frames aceptados.
 
-use engine::bar_hinge::{bar_hinge_solve, vertex_loop_closure_residual, BarHingeConfig, RigidFoldError};
-use engine::cp::CreasePattern;
+use engine::analytic::collinear_from_zigzag;
+use engine::bar_hinge::{
+    bar_hinge_solve, vertex_loop_closure_residual, BarHingeConfig, RigidFoldError,
+};
+use engine::cp::{CreaseId, CreasePattern, VertexId};
 
 const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
 const NON_RIGID: &str = include_str!("fixtures/non_rigid.json");
+const SINGLE_VERTEX_MIURA: &str = include_str!("fixtures/single_vertex_miura.json");
 
 /// El Miura-ori es rígidamente plegable con exactamente 1 GDL: el solver
 /// completa la trayectoria de plano a plegado y reporta dof == 1.
@@ -19,16 +23,79 @@ fn miura_folds_rigidly_with_single_dof() {
     assert!(traj.frames.len() >= 2);
 }
 
-/// Relación analítica del vértice grado 4 (Huffman): comparar los ángulos
-/// diédricos de la trayectoria contra la fórmula cerrada, frame a frame,
-/// con tolerancia 1e-6. Usa single_vertex_miura.json.
+/// Clasifica las creases de pliegue incidentes al vértice `v` en colineales
+/// (con pareja antipodal) y zigzag, devolviendo además el ángulo sectorial
+/// pequeño `beta`. Espeja la geometría del módulo `analytic`.
+fn classify_star(
+    cp: &CreasePattern,
+    v: VertexId,
+) -> (f64, Vec<CreaseId>, Vec<CreaseId>) {
+    let beta = cp
+        .sector_angles(v)
+        .iter()
+        .cloned()
+        .fold(f64::INFINITY, f64::min);
+    let star = cp.vertex_star(v);
+    let dir = |c: CreaseId| {
+        let crease = &cp.creases[c];
+        let other = if crease.v0 == v { crease.v1 } else { crease.v0 };
+        (cp.vertices[other].position - cp.vertices[v].position).normalize()
+    };
+    let fold_star: Vec<CreaseId> = star
+        .iter()
+        .cloned()
+        .filter(|&c| cp.creases[c].assignment.is_fold())
+        .collect();
+    let mut collinear = Vec::new();
+    let mut zigzag = Vec::new();
+    for &c in &fold_star {
+        let dc = dir(c);
+        let has_antipode = fold_star.iter().any(|&e| e != c && dc.dot(&dir(e)) < -1.0 + 1e-9);
+        if has_antipode {
+            collinear.push(c);
+        } else {
+            zigzag.push(c);
+        }
+    }
+    (beta, collinear, zigzag)
+}
+
+/// Relación analítica del vértice grado 4 (Huffman/Tachi): comparar los ángulos
+/// diédricos de la trayectoria contra la fórmula cerrada, frame a frame, con
+/// tolerancia 1e-6. Usa single_vertex_miura.json.
+///
+/// En cada frame, tomando el ángulo de una crease zigzag como conductor:
+/// - la otra zigzag comparte valor exacto;
+/// - las dos colineales cumplen `tan(rho_col/2) = ±cos(beta)·tan(rho_zig/2)`
+///   con magnitudes iguales y signos opuestos.
 #[test]
-#[ignore = "Fase 0 (0.6): pendiente bar_hinge_solve + derivación analítica"]
+#[ignore = "integración 0.5+0.6: requiere bar_hinge_solve"]
 fn single_vertex_matches_analytic_relation() {
-    // TODO(Fase 0): implementar la relación cerrada entre el ángulo diédrico
-    // de las creases colineales y el de las creases en zigzag en función del
-    // ángulo sectorial β, y comparar frame a frame. Refinar con esto los
-    // target_fold_angle provisionales de las fixtures (ver docs/cp-format.md).
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let v = cp.interior_vertices().next().expect("un vértice interior");
+    let (beta, collinear, zigzag) = classify_star(&cp, v);
+    assert_eq!(collinear.len(), 2, "un par colineal");
+    assert_eq!(zigzag.len(), 2, "un par zigzag");
+
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default())
+        .expect("vértice grado 4 rígidamente plegable");
+
+    const TOL: f64 = 1e-6;
+    for frame in &traj.frames {
+        let angle = |c: CreaseId| frame.state.fold_angles[c];
+        let rho_zig = angle(zigzag[0]);
+
+        // Las dos creases zigzag comparten valor.
+        assert!((angle(zigzag[1]) - rho_zig).abs() < TOL);
+
+        // Magnitud colineal esperada por la relación cerrada.
+        let rho_col = collinear_from_zigzag(beta, rho_zig);
+        let (c0, c1) = (angle(collinear[0]), angle(collinear[1]));
+        // Igual magnitud, signo opuesto.
+        assert!((c0.abs() - rho_col.abs()).abs() < TOL);
+        assert!((c1.abs() - rho_col.abs()).abs() < TOL);
+        assert!((c0 + c1).abs() < TOL);
+    }
 }
 
 /// Invariante duro: producto de rotaciones alrededor de cada vértice interior

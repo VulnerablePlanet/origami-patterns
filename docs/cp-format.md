@@ -35,7 +35,16 @@ implementación de referencia es `engine/src/cp.rs` (`CreasePattern::from_json_s
 - Ángulos en radianes; longitudes adimensionales.
 
 ## Nota sobre fixtures
-Los `target_fold_angle` de las fixtures Miura (±π/2) son PROVISIONALES: se
-refinarán con la relación analítica del vértice grado 4 al implementar
-`bar_hinge_solve` (tarea 0.6 del issue #1). Un conjunto de targets
-inconsistente entre creases debe hacer fallar el solver, no aceptarse.
+Los `target_fold_angle` de las fixtures Miura (`single_vertex_miura.json` y
+`miura_3x3.json`) son AHORA ANALÍTICOS: se calcularon con la relación cerrada
+del vértice grado 4 (`tan(ρ_col/2) = cos β · tan(ρ_zig/2)`), fijando la crease
+zigzag conductora en −π/2 y derivando las colineales en ±0.559618631424978.
+Ver la derivación completa en `docs/analytic-degree4.md` y la implementación en
+`engine/src/analytic.rs`.
+
+Al refinarlos se corrigió también la asignación montaña/valle: el patrón
+provisional (par colineal del mismo tipo + par zigzag opuesto) NO es
+rígidamente plegable con `|ρ_col| < π`; la única rama rígida suave tiene el par
+colineal con signos OPUESTOS (una montaña, una valle) y el par zigzag del mismo
+tipo. Un conjunto de targets con la estructura de signos incorrecta debe hacer
+fallar el solver, no aceptarse.
