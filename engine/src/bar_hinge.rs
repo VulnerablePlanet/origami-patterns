@@ -119,6 +119,35 @@ pub fn bar_hinge_solve(
         seed[c] = SEED_FOLD * branch_sign(cp.creases[c].target_fold_angle);
     }
 
+    // BUG-001: la semilla cruda está FUERA de la variedad de restricciones y
+    // el núcleo de J^T·J medido ahí sale contaminado por el segundo modo de la
+    // bifurcación plana, lo que puede elegir una conductora de la rama de
+    // pliegue simple. Se proyecta la semilla a la variedad (Newton en mínimos
+    // cuadrados sobre TODAS las creases plegables) antes de medir el Jacobiano;
+    // los signos de la semilla preservan la rama elegida por los targets.
+    let raw_seed = seed.clone();
+    let tol = config.newton_tolerance;
+    for _ in 0..config.max_newton_iterations.max(1) {
+        let g = constraints(cp, &interior, &seed);
+        if g.norm() < tol {
+            break;
+        }
+        let j = constraint_jacobian(cp, &interior, &seed, &fold_creases);
+        let delta = least_squares_step(&j, &g);
+        if !delta.iter().all(|x| x.is_finite()) {
+            break;
+        }
+        for (idx, &c) in fold_creases.iter().enumerate() {
+            seed[c] += delta[idx];
+        }
+    }
+    // Si la proyección colapsó hacia el estado plano (donde el rango degenera),
+    // se recupera la semilla cruda: mejor un núcleo contaminado que uno vacío.
+    let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
+    if seed_amplitude < SEED_FOLD * 0.1 {
+        seed = raw_seed;
+    }
+
     // Detección de GDL: rango del Jacobiano de restricciones en la semilla.
     // Se usa J^T·J (p×p) para poder recuperar TAMBIÉN el vector del núcleo
     // (modo de mecanismo), que un SVD reducido de J (3n×p, con 3n<p) no expone.
@@ -171,7 +200,6 @@ pub fn bar_hinge_solve(
         .collect();
 
     let n = config.continuation_steps.max(1);
-    let tol = config.newton_tolerance;
 
     // Arranque desde el modo de mecanismo escalado al primer paso: excelente
     // aproximación inicial que evita la singularidad del estado plano.

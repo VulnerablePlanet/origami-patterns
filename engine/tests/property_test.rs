@@ -14,8 +14,8 @@
 //!    y cierre de holonomía del vértice construido con la relación cerrada.
 //! 5. Solver barra-bisagra: un vértice grado 4 flat-foldable aleatorio converge
 //!    con dof == 1, cierra lazos y conserva longitudes en todos los frames
-//!    (activo). El alcance de la RAMA/targets analíticos queda IGNORADO por un
-//!    defecto real del solver (BUG-001, ver el comentario del test
+//!    (activo), y alcanza la RAMA y los targets analíticos (regresión de
+//!    BUG-001, corregido en `bar_hinge_solve`: ver el comentario del test
 //!    `bar_hinge_reaches_analytic_branch_and_targets`).
 
 use engine::analytic::{collinear_from_zigzag, zigzag_from_collinear};
@@ -483,21 +483,18 @@ proptest! {
     /// el resto lo determina el cierre de lazos). Junto con el alcance del
     /// target zigzag, esto equivale a `ángulos finales == targets` (1e-6).
     ///
-    /// BUG-001 (defecto REAL en `bar_hinge_solve`, NO parchear desde el test):
-    /// la selección de rama/conductor es frágil en geometrías grado 4
-    /// generalizadas. El kernel de J^T·J se evalúa en una semilla FUERA de la
-    /// variedad de restricciones (`SEED_FOLD` uniforme ±0.1) y sale contaminado
-    /// por el segundo modo de la bifurcación plana (pliegue simple a lo largo
-    /// de la recta colineal, `[ρ, 0, ρ, 0]`). Ejemplo β = 1.20: kernel ≈
-    /// [−0.155, +0.569, −0.571, +0.571] = rama Miura [cosβ, 1, −cosβ, 1] +
-    /// (−0.64)·rama simple [1, 0, 1, 0]. El conductor por máx |kernel| cae en
-    /// la crease colineal 2 por ruido numérico (0.5709 vs 0.5707) y Newton
-    /// converge a la rama simple: el solver reporta ÉXITO con una trayectoria
-    /// que contradice el signo de los targets no conductores.
+    /// Regresión de BUG-001 (corregido): la selección de rama/conductor era
+    /// frágil en geometrías grado 4 generalizadas porque el kernel de J^T·J se
+    /// evaluaba en una semilla FUERA de la variedad de restricciones y salía
+    /// contaminado por el segundo modo de la bifurcación plana (pliegue simple
+    /// `[ρ, 0, ρ, 0]`); el conductor por máx |kernel| caía en una crease
+    /// colineal por ruido numérico y Newton convergía a la rama simple. Fix:
+    /// la semilla se proyecta a la variedad (Newton en mínimos cuadrados)
+    /// antes de medir el Jacobiano, de modo que el modo de mecanismo es el de
+    /// la rama real seleccionada por los signos de los targets.
     ///
     /// Repro mínimo determinista: `bug_001_minimal_repro` (abajo).
     #[test]
-    #[ignore = "BUG-001: bar_hinge_solve converge a la rama de pliegue simple en vértices grado 4 generalizados (β≈1.2); selección de conductor/rama contaminada por el segundo modo de la bifurcación plana"]
     fn bar_hinge_reaches_analytic_branch_and_targets(
         beta in 0.7f64..1.2,
         magnitude in 0.4f64..1.3,
@@ -524,13 +521,12 @@ proptest! {
     }
 }
 
-/// Repro mínimo determinista de BUG-001. Targets de la rama Miura
-/// `[+0.14664648, +0.4, −0.14664648, +0.4]` (β = 1.2, ρ_zig = 0.4); el solver
-/// devuelve `Ok` con dof == 1 pero su estado final es
-/// `[−0.14664648, ~0, −0.14664648, ~0]`: la rama de pliegue simple, que
-/// contradice el signo del target de la crease 0 y los targets zigzag.
+/// Repro mínimo determinista de BUG-001 (corregido; queda como regresión).
+/// Targets de la rama Miura `[+0.14664648, +0.4, −0.14664648, +0.4]`
+/// (β = 1.2, ρ_zig = 0.4); el solver defectuoso devolvía `Ok` con dof == 1
+/// pero estado final `[−0.14664648, ~0, −0.14664648, ~0]`: la rama de pliegue
+/// simple, que contradice el signo del target de la crease 0 y los zigzag.
 #[test]
-#[ignore = "BUG-001: bar_hinge_solve converge a la rama de pliegue simple en vértices grado 4 generalizados (β≈1.2); selección de conductor/rama contaminada por el segundo modo de la bifurcación plana"]
 fn bug_001_minimal_repro() {
     let beta = 1.2;
     let rho_zig = 0.4;

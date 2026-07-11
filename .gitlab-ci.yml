@@ -13,13 +13,3 @@ engine:test:
       - .cargo/registry/
   script:
     - cargo test --workspace
-
-# Contrato pendiente de Fase 0: ejecuta también los tests #[ignore].
-# allow_failure hasta completar las tareas 0.2-0.8 del issue #1; al terminar,
-# se quitan los #[ignore] y este job se elimina.
-engine:contrato-pendiente:
-  stage: test
-  image: rust:latest
-  allow_failure: true
-  script:
-    - cargo test --workspace -- --include-ignored

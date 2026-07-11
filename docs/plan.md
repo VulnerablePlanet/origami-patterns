@@ -31,16 +31,21 @@ inverso genérico (forma arbitraria → CP): eso es investigación abierta.
 - `/db` — esquema PostgreSQL (shapes, crease_patterns, generation_sessions).
 - `/docs` — formato de CP (cp-format.md), ADRs, este plan.
 
-## Fase 0 — Fundaciones (EN CURSO) → issue #1
+## Fase 0 — Fundaciones (COMPLETADA) → issue #1
 - [x] 0.1 Esqueleto del workspace, tipos núcleo (`cp.rs`), firmas stub de los
       validadores, fixtures (Miura 3x3, vértice único, negativos) y contrato
       de tests `#[ignore]`.
 - [x] 0.2 `kawasaki_check` — [x] 0.3 `maekawa_check` — [x] 0.4 `moller_intersect`
-- [ ] 0.5 `bar_hinge_solve` — [ ] 0.6 refinar fixture Miura con relación analítica
-- [ ] 0.7 `validate_crease_pattern` — [ ] 0.8 property tests (proptest)
+- [x] 0.5 `bar_hinge_solve` — [x] 0.6 refinar fixture Miura con relación analítica
+      (derivación en `docs/analytic-degree4.md`)
+- [x] 0.7 `validate_crease_pattern` — [x] 0.8 property tests (proptest)
 
-DoD: todos los tests de `engine/tests/` pasan sin `#[ignore]`; se elimina el
-job `engine:contrato-pendiente` del CI.
+DoD CUMPLIDO: 45 tests de `engine/tests/` en verde sin `#[ignore]` de Fase 0
+(los 5 `#[ignore]` de `projection_test.rs` pertenecen a la precondición 2.0);
+job `engine:contrato-pendiente` eliminado del CI. Incluye dos defectos reales
+cazados por los propios tests: signo del diédrico por lado de cara en la
+reconstrucción BFS, y BUG-001 (selección de rama con kernel contaminado,
+corregido proyectando la semilla a la variedad de restricciones).
 
 ## Fase 1 — Gramática generativa + dataset sintético + VAE → issue #2
 Gramática "principle of three units" documentada ANTES de generar; dataset de
