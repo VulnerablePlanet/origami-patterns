@@ -1421,6 +1421,7 @@ dependencies = [
  "bevy",
  "engine",
  "nalgebra",
+ "serde_json",
 ]
 
 [[package]]
