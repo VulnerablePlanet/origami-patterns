@@ -15,12 +15,14 @@ use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
+use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
+use crate::presets;
 use crate::selection::SelectionState;
 use crate::view_transition::{self, ViewTransition};
 use engine::projection::ProjectionConfig;
@@ -136,6 +138,13 @@ pub struct HistoryRes(pub History<FoldSnapshot>);
 #[derive(Resource)]
 pub struct CandidatesRes(pub CandidateSet);
 
+/// Animación de plegado (3.3): máquina de estados pura en `fold_animation`.
+/// Las teclas `1`/`2` cargan un preset domo/puente (documento nuevo, camino
+/// de 2.8); Space alterna play/pausa. Cada frame se conduce la fracción de
+/// `FoldModel` con la posición de la animación (nunca al revés).
+#[derive(Resource, Default)]
+pub struct FoldAnimationRes(pub FoldAnimation);
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
@@ -149,6 +158,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<CollisionHighlightRes>()
             .init_resource::<ViewTransitionRes>()
             .init_resource::<SavedOrbitRes>()
+            .init_resource::<FoldAnimationRes>()
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
@@ -158,6 +168,9 @@ impl Plugin for ClientPlugin {
                     step_frame,
                     undo_redo,
                     cycle_candidates,
+                    select_predefined_shape,
+                    fold_animation_input,
+                    animate_fold,
                     interaction_input,
                     camera_input,
                     sync_camera_transform,
@@ -425,6 +438,118 @@ fn cycle_candidates(
             model.0 = new_model;
         }
         Err(err) => warn!("el candidato no resolvió trayectoria: {err}"),
+    }
+}
+
+/// Teclas `1`/`2` cargan la forma predefinida domo/puente (3.3):
+/// `presets::load_preset` → `FoldModel::from_cp` — el MISMO camino de
+/// "documento nuevo" que `cycle_candidates` (2.8): trayectoria recalculada,
+/// plegado arranca plano, selección/hover/feedback/historial limpios,
+/// reencuadre de cámara y la animación de plegado se reinicia detenida en
+/// el origen. Bloqueado durante un gesto o fuera de la vista 3D asentada,
+/// igual que `cycle_candidates`.
+///
+/// Los presets son curados y están garantizados válidos por los tests de
+/// `presets` (defensa en profundidad: si algún día dejaran de validar, aquí
+/// se descarta sin panic, igual que un candidato del VAE inválido en 2.8).
+#[allow(clippy::too_many_arguments)]
+fn select_predefined_shape(
+    keys: Res<ButtonInput<KeyCode>>,
+    transition: Res<ViewTransitionRes>,
+    gesture: Res<GestureRes>,
+    camera: Single<&Projection, With<Camera3d>>,
+    mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+    mut selection: ResMut<SelectionRes>,
+    mut feedback: ResMut<DragFeedbackRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
+    mut orbit: ResMut<OrbitRes>,
+    mut anim: ResMut<FoldAnimationRes>,
+) {
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    let Some(shape) = input_map::predefined_shape_key(
+        keys.just_pressed(KeyCode::Digit1),
+        keys.just_pressed(KeyCode::Digit2),
+    ) else {
+        return;
+    };
+    let document = presets::load_preset(shape);
+    if !document.report.is_valid {
+        // No debería ocurrir (los vectores curados están testeados), pero se
+        // descarta defensivamente en vez de mostrar un CP no válido.
+        warn!("el preset {} no validó: {:?}", shape.display_name(), document.report);
+        return;
+    }
+    match FoldModel::from_cp(document.cp) {
+        Ok(new_model) => {
+            info!("forma predefinida activa: {}", shape.display_name());
+            // Documento nuevo: estado de interacción, historial y animación
+            // desde cero (mismo criterio que `cycle_candidates`).
+            selection.0 = SelectionState::default();
+            feedback.0 = None;
+            highlight.0.clear();
+            history.0 = History::new(new_model.snapshot(), DEFAULT_CAPACITY);
+            anim.0 = FoldAnimation::default();
+            let (fov_y, aspect) = perspective_params(&camera);
+            orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
+            model.0 = new_model;
+        }
+        Err(err) => warn!("el preset {} no resolvió trayectoria: {err}", shape.display_name()),
+    }
+}
+
+/// Space alterna play/pausa de la animación de plegado (3.3). Bloqueado
+/// durante un gesto de interacción o fuera de la vista 3D asentada (mismo
+/// gate que el resto de la entrada de teclado de plegado). Una pausa MANUAL
+/// (el usuario detiene una reproducción en curso) cuenta como gesto
+/// completado a efectos de historial, igual que soltar el slider o el gizmo.
+fn fold_animation_input(
+    keys: Res<ButtonInput<KeyCode>>,
+    transition: Res<ViewTransitionRes>,
+    gesture: Res<GestureRes>,
+    mut anim: ResMut<FoldAnimationRes>,
+    model: Res<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+) {
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    if !keys.just_pressed(KeyCode::Space) {
+        return;
+    }
+    let was_playing = anim.0.is_playing();
+    anim.0.toggle();
+    if was_playing && !anim.0.is_playing() {
+        history.0.push_if_changed(model.0.snapshot());
+    }
+}
+
+/// Conduce la fracción de `FoldModel` con la posición de la animación de
+/// plegado (3.3): SOLO mientras se reproduce, y nunca compite con un gesto de
+/// interacción manual (arco, slider, drag de vértice) ni con la vista 2D o
+/// una transición en curso. Al llegar a un extremo la animación se autopausa
+/// (`FoldAnimation::tick`) y ESE frame cuenta como gesto de historial
+/// completado (igual que una pausa manual).
+fn animate_fold(
+    time: Res<Time>,
+    transition: Res<ViewTransitionRes>,
+    gesture: Res<GestureRes>,
+    mut anim: ResMut<FoldAnimationRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+) {
+    if !transition.0.is_settled_3d() || !matches!(gesture.0, ActiveGesture::None) {
+        return;
+    }
+    if !anim.0.is_playing() {
+        return;
+    }
+    let position = anim.0.tick(time.delta_secs_f64());
+    model.0.set_fraction(position);
+    if !anim.0.is_playing() {
+        history.0.push_if_changed(model.0.snapshot());
     }
 }
 

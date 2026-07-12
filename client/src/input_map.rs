@@ -13,15 +13,22 @@
 //! | Multiselección     | Shift+LMB                  | Shift+LMB             | Shift+LMB               |
 //! | Cambiar preset     | F1 / F2 / F3               | F1 / F2 / F3          | F1 / F2 / F3            |
 //! | Candidato ant/sig  | PageUp / PageDown          | PageUp / PageDown     | PageUp / PageDown       |
+//! | Forma domo/puente  | 1 / 2                      | 1 / 2                 | 1 / 2                   |
+//! | Play/pausa anim.   | Space                      | Space                 | Space                   |
 //!
 //! Otras teclas globales (fuera de los presets): Tab conmuta la vista 3D↔2D
-//! (2.6), ←/→ recorren la trayectoria, Ctrl+Z / Ctrl+Y deshacen/rehacen (2.7)
-//! y PageUp/PageDown ciclan los candidatos validados del ai-service (2.8) —
-//! elegidas precisamente por no colisionar con nada de lo anterior.
+//! (2.6), ←/→ recorren la trayectoria, Ctrl+Z / Ctrl+Y deshacen/rehacen (2.7),
+//! PageUp/PageDown ciclan los candidatos validados del ai-service (2.8) y,
+//! desde 3.3, `1`/`2` cargan las formas predefinidas domo/puente
+//! (`presets::PredefinedShape`) y Space alterna play/pausa de la animación de
+//! plegado (`fold_animation::FoldAnimation`) — elegidas precisamente por no
+//! colisionar con nada de lo anterior.
 //!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
 //! de botones/modificadores y preguntan a este módulo qué acción de cámara
 //! corresponde; así la semántica de cada preset es testeable headless.
+
+use crate::presets::PredefinedShape;
 
 /// Esquema de input activo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -109,6 +116,17 @@ pub fn candidate_cycle_delta(prev_pressed: bool, next_pressed: bool) -> isize {
     isize::from(next_pressed) - isize::from(prev_pressed)
 }
 
+/// Forma predefinida asociada a las teclas `1` (Domo) / `2` (Puente) (3.3).
+/// `None` si no se pulsó ninguna, o si se pulsaron ambas en el mismo frame
+/// (sin dirección preferente, igual criterio que `candidate_cycle_delta`).
+pub fn predefined_shape_key(key_1_pressed: bool, key_2_pressed: bool) -> Option<PredefinedShape> {
+    match (key_1_pressed, key_2_pressed) {
+        (true, false) => Some(PredefinedShape::Dome),
+        (false, true) => Some(PredefinedShape::Bridge),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -159,6 +177,17 @@ mod tests {
         assert_eq!(candidate_cycle_delta(false, true), 1);
         assert_eq!(candidate_cycle_delta(true, false), -1);
         assert_eq!(candidate_cycle_delta(true, true), 0, "ambas teclas se anulan");
+    }
+
+    /// GARANTIZA (3.3): la tecla `1` selecciona el Domo, `2` el Puente, sin
+    /// pulsación es `None`, y pulsar ambas en el mismo frame también lo es
+    /// (sin dirección preferente, mismo criterio que el ciclado de candidatos).
+    #[test]
+    fn predefined_shape_key_mapping() {
+        assert_eq!(predefined_shape_key(false, false), None);
+        assert_eq!(predefined_shape_key(true, false), Some(PredefinedShape::Dome));
+        assert_eq!(predefined_shape_key(false, true), Some(PredefinedShape::Bridge));
+        assert_eq!(predefined_shape_key(true, true), None, "ambas teclas a la vez se anulan");
     }
 
     /// GARANTIZA: un click izquierdo "limpio" nunca es acción de cámara en

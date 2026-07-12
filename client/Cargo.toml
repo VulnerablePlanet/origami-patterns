@@ -6,6 +6,11 @@ description = "Cliente Bevy: visor 3D interactivo de crease patterns rígidament
 
 [dependencies]
 engine = { path = "../engine" }
+# Gramática Miura-ori 1-GDL (Fase 3.3): mapea vectores de parámetros curados a
+# los CP de las formas predefinidas domo/puente. Su lib es Rust puro
+# WASM-compatible (solo sus binarios `generate`/`evaluate` usan fs/clap, que
+# no se compilan como dependencia de librería).
+data = { path = "../data" }
 # Misma versión que el engine: el cliente consume sus Point3<f64> directamente.
 nalgebra = "0.33"
 # Parseo del JSONL de candidatos del ai-service (2.8). Solo serde_json: cada
