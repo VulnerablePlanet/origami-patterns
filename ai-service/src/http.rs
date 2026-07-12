@@ -24,6 +24,7 @@ use candle_core::Device;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
+use tower_http::cors::CorsLayer;
 
 use crate::vae::{load, Reparam, Vae};
 
@@ -148,10 +149,17 @@ async fn infer_handler(
 
 /// Construye el router completo a partir de un `ParamSampler` inyectado.
 /// En producción se pasa un `Arc<VaeSampler>`; en tests, un doble determinista.
+///
+/// Lleva una capa CORS permisiva (Fase 3.5): el cliente WASM vive en otro
+/// origen y el navegador bloquearía el `fetch` sin las cabeceras
+/// `Access-Control-Allow-*`. El endpoint no expone datos sensibles ni
+/// autenticación (solo params generados que el cliente RE-VALIDA localmente),
+/// por lo que permitir cualquier origen es aceptable para este MVP.
 pub fn router(sampler: Arc<dyn ParamSampler>) -> Router {
     let state = AppState { sampler };
     Router::new()
         .route("/health", get(health_handler))
         .route("/infer", post(infer_handler))
         .with_state(state)
+        .layer(CorsLayer::permissive())
 }

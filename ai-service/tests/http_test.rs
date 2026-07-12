@@ -127,3 +127,56 @@ async fn infer_rejects_excessive_count() {
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn cors_allows_cross_origin_requests() {
+    // Petición con `Origin`, como la haría el navegador desde la página WASM
+    // servida en otro origen (Fase 3.5). La capa CORS permisiva debe devolver
+    // `Access-Control-Allow-Origin: *`; sin ella el navegador bloquea el fetch.
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .header("origin", "http://localhost:1234")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("access-control-allow-origin")
+            .expect("la respuesta debe llevar cabecera CORS de origen permitido"),
+        "*",
+    );
+}
+
+#[tokio::test]
+async fn cors_preflight_is_allowed() {
+    // El navegador envía un preflight OPTIONS antes del POST /infer real
+    // (content-type application/json lo convierte en petición "no simple").
+    let response = test_app()
+        .oneshot(
+            Request::builder()
+                .method("OPTIONS")
+                .uri("/infer")
+                .header("origin", "http://localhost:1234")
+                .header("access-control-request-method", "POST")
+                .header("access-control-request-headers", "content-type")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response
+            .headers()
+            .contains_key("access-control-allow-origin"),
+        "el preflight debe responder con las cabeceras Access-Control-Allow-*"
+    );
+}

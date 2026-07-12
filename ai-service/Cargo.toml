@@ -20,6 +20,11 @@ clap = { version = "4", features = ["derive"] }
 # para el listener TCP.
 axum = "0.8"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+# CORS (Fase 3.5): el cliente WASM se sirve como página estática desde otro
+# origen que el ai-service, así que el navegador exige cabeceras CORS para
+# permitir el `fetch` a /infer. Endpoint sin autenticación ni datos sensibles
+# (solo devuelve params generados) → política permisiva es aceptable aquí.
+tower-http = { version = "0.6", features = ["cors"] }
 
 [dev-dependencies]
 approx = "0.5"
