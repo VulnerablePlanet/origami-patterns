@@ -13,6 +13,7 @@ use bevy::window::PrimaryWindow;
 
 use crate::camera_controller::OrbitState;
 use crate::fold_model::{self, FoldModel, MeshBuffers};
+use crate::gizmo_arc::{self, HingeArc};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::selection::SelectionState;
@@ -31,6 +32,14 @@ const PICK_RADII: PickRadii = PickRadii { vertex: 0.06, crease: 0.04 };
 /// Fov/aspect de reserva si la proyección no es perspectiva (no ocurre hoy).
 const FALLBACK_FOV: f32 = std::f32::consts::FRAC_PI_4;
 const FALLBACK_ASPECT: f32 = 16.0 / 9.0;
+/// Radio del anillo del gizmo de rotación relativo a la longitud de la crease.
+const ARC_RADIUS_FACTOR: f32 = 0.45;
+/// Radio mínimo del anillo (creases muy cortas seguirían siendo agarrables).
+const ARC_MIN_RADIUS: f32 = 0.15;
+/// Segmentos de la polilínea del anillo (render y hit-test).
+const ARC_SEGMENTS: usize = 64;
+/// Distancia rayo-anillo (unidades de mundo) que cuenta como agarre del gizmo.
+const ARC_PICK_TOLERANCE: f32 = 0.06;
 
 /// Recursos: wrappers `Resource` sobre los tipos puros (los módulos puros no
 /// derivan nada de Bevy ECS para seguir siendo testeables sin `App`).
@@ -51,24 +60,46 @@ pub struct PaperMesh(pub Handle<Mesh>);
 #[derive(Resource, Default)]
 pub struct SelectionRes(pub SelectionState);
 
+/// Gesto de interacción en curso (arrastre con LMB). Mientras hay un gesto
+/// activo, los clicks NO cambian la selección y los arrastres NO orbitan.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum ActiveGesture {
+    #[default]
+    None,
+    /// Arrastre sobre el anillo del gizmo de rotación (2.3): acumula el ángulo
+    /// diédrico OBJETIVO de la crease y lo materializa vía lookup inverso en
+    /// la trayectoria 1-GDL. `last_hit` es el último impacto sobre el plano
+    /// del anillo (el δángulo se mide entre impactos sucesivos).
+    Arc { crease: usize, target_angle: f64, last_hit: Vec3 },
+}
+
+#[derive(Resource, Default)]
+pub struct GestureRes(pub ActiveGesture);
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
     fn build(&self, app: &mut App) {
-        // `chain()`: orden determinista input → cámara → picking → overlay,
-        // para que el hover se calcule y se dibuje en el mismo frame.
-        app.init_resource::<SelectionRes>().add_systems(Startup, setup).add_systems(
-            Update,
-            (
-                switch_preset,
-                step_frame,
-                camera_input,
-                sync_camera_transform,
-                update_picking,
-                draw_overlay,
-            )
-                .chain(),
-        );
+        // `chain()`: orden determinista input → gestos → cámara → picking →
+        // malla → overlay, para que el hover y los gestos se calculen y se
+        // dibujen en el mismo frame.
+        app.init_resource::<SelectionRes>()
+            .init_resource::<GestureRes>()
+            .add_systems(Startup, setup)
+            .add_systems(
+                Update,
+                (
+                    switch_preset,
+                    step_frame,
+                    interaction_input,
+                    camera_input,
+                    sync_camera_transform,
+                    update_picking,
+                    sync_paper_mesh,
+                    draw_overlay,
+                )
+                    .chain(),
+            );
     }
 }
 
@@ -140,13 +171,9 @@ fn switch_preset(keys: Res<ButtonInput<KeyCode>>, mut preset: ResMut<PresetRes>)
     }
 }
 
-/// ←/→ retroceden/avanzan un frame de la trayectoria y reescriben la malla.
-fn step_frame(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut model: ResMut<FoldModelRes>,
-    paper: Res<PaperMesh>,
-    mut meshes: ResMut<Assets<Mesh>>,
-) {
+/// ←/→ retroceden/avanzan un frame de la trayectoria (desde una posición
+/// fraccional del gizmo/slider re-alinean con la rejilla; ver `fold_fraction`).
+fn step_frame(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<FoldModelRes>) {
     let mut delta = 0isize;
     if keys.just_pressed(KeyCode::ArrowRight) {
         delta += 1;
@@ -158,11 +185,120 @@ fn step_frame(
         return;
     }
     model.0.step(delta);
+}
+
+/// Reescribe la malla del papel cuando el modelo cambió (flechas, gizmo de
+/// arco, slider o drag proyectado): ÚNICO punto que vuelca `FoldModel` en el
+/// asset de render.
+fn sync_paper_mesh(
+    model: Res<FoldModelRes>,
+    paper: Res<PaperMesh>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    if !model.is_changed() {
+        return;
+    }
     let triangles = fold_model::triangulate_fan(&model.0.cp);
     let buffers = fold_model::build_mesh_buffers(&triangles, &model.0.current_positions());
     if let Some(mesh) = meshes.get_mut(&paper.0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
+    }
+}
+
+/// Anillo del gizmo de rotación de la crease seleccionada (si la selección es
+/// exactamente una crease plegable y su geometría actual no es degenerada).
+fn selected_hinge_arc(
+    model: &FoldModel,
+    selection: &SelectionState,
+    positions: &[Vec3],
+) -> Option<(usize, HingeArc)> {
+    let crease = selection.single_selected_crease()?;
+    let c = &model.cp.creases[crease];
+    if !c.assignment.is_fold() {
+        return None;
+    }
+    let (p0, p1) = (positions[c.v0], positions[c.v1]);
+    let radius = ((p1 - p0).length() * ARC_RADIUS_FACTOR).max(ARC_MIN_RADIUS);
+    gizmo_arc::hinge_arc(p0, p1, radius).map(|arc| (crease, arc))
+}
+
+/// Gestos de interacción con LMB (por ahora: arrastre del gizmo de arco).
+/// Semántica: el press agarra el anillo si el rayo lo roza; mientras dura el
+/// arrastre, cada impacto sobre el plano del anillo aporta un δángulo firmado
+/// que acumula el ángulo diédrico OBJETIVO de la crease; el objetivo se acota
+/// al rango de la trayectoria y se materializa vía lookup inverso + estado
+/// interpolado (NUNCA rotaciones libres sobre transforms).
+#[allow(clippy::too_many_arguments)]
+fn interaction_input(
+    preset: Res<PresetRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    mut model: ResMut<FoldModelRes>,
+    selection: Res<SelectionRes>,
+    mut gesture: ResMut<GestureRes>,
+) {
+    if buttons.just_released(MouseButton::Left) {
+        if !matches!(gesture.0, ActiveGesture::None) {
+            gesture.0 = ActiveGesture::None;
+        }
+        return;
+    }
+    let (camera, camera_transform) = *camera;
+    let Some(ray) = cursor_pick_ray(camera, camera_transform, &window) else {
+        return;
+    };
+    let pointer = pointer_state(&buttons, &keys);
+
+    // Inicio de gesto: mismo gate que la selección (LMB sin Alt ni MMB) para
+    // no competir con los gestos de cámara de ningún preset.
+    if buttons.just_pressed(MouseButton::Left)
+        && input_map::selection_click_allowed(preset.0, pointer)
+    {
+        let positions = model.0.current_positions();
+        if let Some((crease, arc)) = selected_hinge_arc(&model.0, &selection.0, &positions) {
+            if gizmo_arc::ring_pick_distance(&ray, &arc, ARC_SEGMENTS) <= ARC_PICK_TOLERANCE {
+                if let Some(hit) = gizmo_arc::ray_plane_hit(&ray, arc.center, arc.axis) {
+                    gesture.0 = ActiveGesture::Arc {
+                        crease,
+                        target_angle: model.0.current_fold_state().fold_angles[crease],
+                        last_hit: hit,
+                    };
+                }
+            }
+        }
+        return;
+    }
+
+    // Continuación del gesto de arco.
+    if buttons.pressed(MouseButton::Left) {
+        if let ActiveGesture::Arc { crease, target_angle, last_hit } = gesture.0 {
+            let positions = model.0.current_positions();
+            let c = &model.0.cp.creases[crease];
+            let (p0, p1) = (positions[c.v0], positions[c.v1]);
+            let radius = ((p1 - p0).length() * ARC_RADIUS_FACTOR).max(ARC_MIN_RADIUS);
+            let Some(arc) = gizmo_arc::hinge_arc(p0, p1, radius) else {
+                return;
+            };
+            let Some(hit) = gizmo_arc::ray_plane_hit(&ray, arc.center, arc.axis) else {
+                return;
+            };
+            let delta = gizmo_arc::drag_delta_angle(arc.axis, arc.center, last_hit, hit) as f64;
+            let (new_target, new_position) = {
+                let frames = &model.0.trajectory.frames;
+                let dir = gizmo_arc::fold_direction_sign(frames, crease);
+                let (lo, hi) = gizmo_arc::crease_angle_range(frames, crease);
+                let target = (target_angle + dir * delta).clamp(lo, hi);
+                (target, gizmo_arc::position_for_crease_angle(frames, crease, target))
+            };
+            if (new_position - model.0.position()).abs() > 1e-12 {
+                model.0.set_position(new_position);
+            }
+            gesture.0 =
+                ActiveGesture::Arc { crease, target_angle: new_target, last_hit: hit };
+        }
     }
 }
 
@@ -199,13 +335,15 @@ fn camera_input(
     mut orbit: ResMut<OrbitRes>,
     model: Res<FoldModelRes>,
     selection: Res<SelectionRes>,
+    gesture: Res<GestureRes>,
 ) {
     let (camera, camera_transform, projection) = *camera;
     let (fov_y, aspect) = perspective_params(projection);
     let pointer = pointer_state(&buttons, &keys);
 
-    // Arrastres según el preset activo.
-    if motion.delta != Vec2::ZERO {
+    // Arrastres según el preset activo (suspendidos durante un gesto de
+    // interacción: mover la cámara bajo un arrastre del gizmo lo rompería).
+    if motion.delta != Vec2::ZERO && matches!(gesture.0, ActiveGesture::None) {
         match input_map::drag_action(preset.0, pointer) {
             CameraDragAction::Orbit => orbit.0.orbit(motion.delta, ORBIT_SENSITIVITY),
             CameraDragAction::Pan => orbit.0.pan(motion.delta, window.height(), fov_y),
@@ -327,6 +465,7 @@ fn sync_camera_transform(
 /// Actualiza el hover con el rayo del cursor y aplica los clicks de selección
 /// (Shift = multiselección; click en vacío deselecciona). Toda la semántica
 /// vive en `picking`/`selection`; aquí solo se traduce el input.
+#[allow(clippy::too_many_arguments)]
 fn update_picking(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -335,7 +474,16 @@ fn update_picking(
     camera: Single<(&Camera, &GlobalTransform)>,
     model: Res<FoldModelRes>,
     mut selection: ResMut<SelectionRes>,
+    gesture: Res<GestureRes>,
 ) {
+    // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
+    // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
+    if !matches!(gesture.0, ActiveGesture::None) {
+        if selection.0.hovered().is_some() {
+            selection.0.set_hover(None);
+        }
+        return;
+    }
     let (camera, camera_transform) = *camera;
     let target = cursor_pick_ray(camera, camera_transform, &window).and_then(|ray| {
         let positions = model.0.current_positions();
@@ -367,8 +515,14 @@ fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
 }
 
 /// Dibuja creases (montaña/valle/borde con colores distintos) y vértices,
-/// con highlight de hover (amarillo) y selección (naranja).
-fn draw_overlay(model: Res<FoldModelRes>, selection: Res<SelectionRes>, mut gizmos: Gizmos) {
+/// con highlight de hover (amarillo) y selección (naranja), más el anillo del
+/// gizmo de rotación de la crease seleccionada (2.3).
+fn draw_overlay(
+    model: Res<FoldModelRes>,
+    selection: Res<SelectionRes>,
+    gesture: Res<GestureRes>,
+    mut gizmos: Gizmos,
+) {
     let positions = model.0.current_positions();
     for (i, crease) in model.0.cp.creases.iter().enumerate() {
         let Some(base) = fold_model::crease_base_color(crease.assignment) else {
@@ -392,5 +546,17 @@ fn draw_overlay(model: Res<FoldModelRes>, selection: Res<SelectionRes>, mut gizm
             (VERTEX_GIZMO_RADIUS, Color::srgb(0.15, 0.15, 0.15))
         };
         gizmos.sphere(*p, radius, color);
+    }
+
+    // Gizmo de rotación restringido al eje de la bisagra: anillo perpendicular
+    // a la crease seleccionada, resaltado mientras se arrastra.
+    if let Some((crease, arc)) = selected_hinge_arc(&model.0, &selection.0, &positions) {
+        let active = matches!(gesture.0, ActiveGesture::Arc { crease: c, .. } if c == crease);
+        let color = if active {
+            Color::srgb(1.0, 0.85, 0.15)
+        } else {
+            Color::srgb(0.25, 0.8, 0.8)
+        };
+        gizmos.linestrip(gizmo_arc::ring_points(&arc, ARC_SEGMENTS), color);
     }
 }

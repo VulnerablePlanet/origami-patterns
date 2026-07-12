@@ -59,6 +59,17 @@ impl SelectionState {
     pub fn iter(&self) -> impl Iterator<Item = PickTarget> + '_ {
         self.selected.iter().copied()
     }
+
+    /// Índice de la crease seleccionada si la selección es EXACTAMENTE una
+    /// crease (condición de visibilidad del gizmo de rotación de 2.3; con
+    /// multiselección o con un vértice seleccionado no hay bisagra unívoca).
+    pub fn single_selected_crease(&self) -> Option<usize> {
+        let mut iter = self.selected.iter();
+        match (iter.next(), iter.next()) {
+            (Some(&PickTarget::Crease(c)), None) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -106,6 +117,21 @@ mod tests {
         assert_eq!(s.iter().count(), 2, "Shift+click en vacío no debe tocar la selección");
         s.click(None, false);
         assert!(s.is_empty(), "click en vacío debe deseleccionar todo");
+    }
+
+    /// GARANTIZA: `single_selected_crease` solo responde cuando la selección
+    /// es exactamente una crease — nunca con un vértice, con multiselección
+    /// ni con la selección vacía (condición de visibilidad del gizmo 2.3).
+    #[test]
+    fn single_selected_crease_requires_exactly_one_crease() {
+        let mut s = SelectionState::default();
+        assert_eq!(s.single_selected_crease(), None, "selección vacía");
+        s.click(Some(V0), false);
+        assert_eq!(s.single_selected_crease(), None, "un vértice no es bisagra");
+        s.click(Some(C2), false);
+        assert_eq!(s.single_selected_crease(), Some(2));
+        s.click(Some(V0), true);
+        assert_eq!(s.single_selected_crease(), None, "multiselección ⇒ sin gizmo");
     }
 
     /// GARANTIZA: el hover es independiente de la selección (moverse sobre

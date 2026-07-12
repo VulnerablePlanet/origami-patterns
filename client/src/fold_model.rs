@@ -1,13 +1,23 @@
 //! Modelo de plegado del cliente: crease pattern + trayectoria resuelta +
-//! índice de frame, más la construcción PURA de buffers de malla.
+//! posición fraccional sobre ella, más la construcción PURA de buffers de malla.
 //!
-//! El estado de verdad es siempre `FoldState` + índice de frame (preparando el
-//! undo/redo de 2.7); las posiciones 3D salen de
-//! `engine::bar_hinge::reconstruct_positions` (vía los frames de la
-//! trayectoria) y los transforms de Bevy son SOLO salida de render.
+//! El estado de verdad es siempre `FoldState` + posición en la trayectoria
+//! (preparando el undo/redo de 2.7); las posiciones 3D salen de
+//! `engine::bar_hinge::reconstruct_positions` y los transforms de Bevy son
+//! SOLO salida de render.
+//!
+//! Procedencia del estado: un estado puede ser (a) un frame EXACTO de la
+//! trayectoria, (b) una interpolación lineal entre frames (scrubbing del
+//! gizmo/slider; aproximación de render, ligeramente fuera de la variedad) o
+//! (c) el resultado de `project_to_valid_configuration` (válido < 1e-9). El
+//! flag `interpolated` distingue (b), porque el engine RECHAZA estados de
+//! partida con residuo > 1e-9: antes de un drag de vértice hay que hacer snap
+//! al frame exacto más cercano (`ensure_exact_drag_start`).
 
+use crate::fold_fraction;
+use crate::gizmo_arc;
 use bevy::math::Vec3;
-use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig, FoldTrajectory};
+use engine::bar_hinge::{bar_hinge_solve, reconstruct_positions, BarHingeConfig, FoldTrajectory};
 use engine::cp::{CreaseAssignment, CreasePattern};
 use engine::fold_state::FoldState;
 use nalgebra::Point3;
@@ -23,13 +33,22 @@ pub fn engine_to_render(p: &Point3<f64>) -> Vec3 {
     Vec3::new(p.x as f32, p.z as f32, p.y as f32)
 }
 
-/// Modelo cargado: patrón, trayectoria de plegado y frame actual.
+/// Modelo cargado: patrón, trayectoria de plegado y estado actual.
 pub struct FoldModel {
     pub cp: CreasePattern,
     pub trajectory: FoldTrajectory,
-    /// Índice del frame actual dentro de `trajectory.frames` (el estado de
-    /// verdad junto con el `FoldState` de ese frame).
-    pub frame_index: usize,
+    /// Posición fraccional sobre la trayectoria, en `[0, frames−1]`. Junto con
+    /// `state` es el estado de verdad (los transforms de Bevy nunca lo son).
+    position: f64,
+    /// Estado de verdad físico actual (ver la nota de procedencia del módulo).
+    state: FoldState,
+    /// `true` si `state` proviene de interpolación lineal entre frames (no
+    /// exactamente sobre la variedad de cierre de lazos).
+    interpolated: bool,
+    /// Crease de mayor recorrido angular en la trayectoria: parametriza el
+    /// lookup inverso posición↔ángulo tras una proyección (es monótona por
+    /// construcción: el solver la conduce por continuación).
+    driving_crease: usize,
 }
 
 impl FoldModel {
@@ -41,31 +60,91 @@ impl FoldModel {
         if trajectory.frames.is_empty() {
             return Err("la trayectoria no contiene frames".into());
         }
-        Ok(Self { cp, trajectory, frame_index: 0 })
+        let driving_crease = driving_crease_of(&trajectory);
+        let state = trajectory.frames[0].state.clone();
+        Ok(Self { cp, trajectory, position: 0.0, state, interpolated: false, driving_crease })
     }
 
     pub fn frame_count(&self) -> usize {
         self.trajectory.frames.len()
     }
 
-    /// Avanza (`+`) o retrocede (`−`) el frame actual, saturando en los extremos.
+    fn last_index(&self) -> usize {
+        self.frame_count() - 1
+    }
+
+    /// Posición fraccional actual sobre la trayectoria.
+    pub fn position(&self) -> f64 {
+        self.position
+    }
+
+    /// Índice de la crease conductora (la de mayor recorrido angular).
+    pub fn driving_crease(&self) -> usize {
+        self.driving_crease
+    }
+
+    /// Coloca el modelo en una posición fraccional de la trayectoria: frame
+    /// exacto si `position` es (casi) entera, interpolación lineal si no.
+    pub fn set_position(&mut self, position: f64) {
+        let p = fold_fraction::clamp_position(position, self.last_index());
+        let nearest = p.round();
+        if (p - nearest).abs() < fold_fraction::INTEGER_SNAP_EPS {
+            self.position = nearest;
+            self.state = self.trajectory.frames[nearest as usize].state.clone();
+            self.interpolated = false;
+        } else {
+            self.position = p;
+            self.state = FoldState {
+                fold_angles: fold_fraction::interpolate_fold_angles(&self.trajectory.frames, p),
+            };
+            self.interpolated = true;
+        }
+    }
+
+    /// Avanza (`+`) o retrocede (`−`) frames enteros, saturando en los extremos
+    /// (desde una posición fraccional re-alinea con la rejilla de frames).
     pub fn step(&mut self, delta: isize) {
-        let last = self.frame_count() as isize - 1;
-        self.frame_index = (self.frame_index as isize + delta).clamp(0, last) as usize;
+        self.set_position(fold_fraction::step_position(self.position, delta, self.last_index()));
     }
 
-    /// `FoldState` del frame actual (la fuente de verdad física).
+    /// `FoldState` del estado actual (la fuente de verdad física).
     pub fn current_fold_state(&self) -> &FoldState {
-        &self.trajectory.frames[self.frame_index].state
+        &self.state
     }
 
-    /// Posiciones de los vértices del frame actual, ya en coordenadas de render.
+    /// Posiciones de los vértices del estado actual, ya en coordenadas de
+    /// render. Siempre reconstruidas desde `state` (mismo gauge — cara 0
+    /// anclada — que los frames de la trayectoria, que el solver construye con
+    /// la misma `reconstruct_positions`).
     pub fn current_positions(&self) -> Vec<Vec3> {
-        self.trajectory.frames[self.frame_index]
-            .positions
+        reconstruct_positions(&self.cp, &self.state.fold_angles)
             .iter()
             .map(engine_to_render)
             .collect()
+    }
+
+    /// Adopta un estado devuelto por `project_to_valid_configuration` (válido
+    /// sobre la variedad) y re-sincroniza la posición fraccional vía lookup
+    /// inverso del ángulo de la crease conductora (mantiene coherentes las
+    /// flechas ←/→ y el slider tras un drag).
+    pub fn adopt_projected_state(&mut self, state: FoldState) {
+        self.position = gizmo_arc::position_for_crease_angle(
+            &self.trajectory.frames,
+            self.driving_crease,
+            state.fold_angles[self.driving_crease],
+        );
+        self.state = state;
+        self.interpolated = false;
+    }
+
+    /// Garantiza un estado de partida VÁLIDO para un drag de vértice: si el
+    /// estado actual proviene de interpolación (fuera de la variedad), hace
+    /// snap al frame exacto más cercano. Los frames exactos y los estados
+    /// proyectados ya son válidos y no se tocan.
+    pub fn ensure_exact_drag_start(&mut self) {
+        if self.interpolated {
+            self.set_position(self.position.round());
+        }
     }
 
     /// Pares (v0, v1) de las creases PLEGABLES (montaña/valle), con su índice
@@ -79,6 +158,19 @@ impl FoldModel {
             .map(|(i, c)| (i, (c.v0, c.v1)))
             .collect()
     }
+}
+
+/// Crease plegable con mayor recorrido angular entre el primer y último frame.
+fn driving_crease_of(trajectory: &FoldTrajectory) -> usize {
+    let first = &trajectory.frames[0].state.fold_angles;
+    let last = &trajectory.frames[trajectory.frames.len() - 1].state.fold_angles;
+    (0..first.len())
+        .max_by(|&a, &b| {
+            let da = (last[a] - first[a]).abs();
+            let db = (last[b] - first[b]).abs();
+            da.total_cmp(&db)
+        })
+        .unwrap_or(0)
 }
 
 /// Triangulación en abanico de las caras (los polígonos del CP son convexos y
@@ -143,16 +235,54 @@ mod tests {
     fn fixture_loads_solves_and_step_saturates() {
         let mut model = FoldModel::from_json(MIURA_3X3_JSON).expect("el fixture debe resolver");
         assert!(model.frame_count() > 1, "se esperan varios frames de continuación");
-        assert_eq!(model.frame_index, 0);
+        assert_eq!(model.position(), 0.0);
         model.step(-5);
-        assert_eq!(model.frame_index, 0, "debe saturar en el frame 0");
+        assert_eq!(model.position(), 0.0, "debe saturar en el frame 0");
         model.step(3);
-        assert_eq!(model.frame_index, 3);
+        assert_eq!(model.position(), 3.0);
         model.step(isize::MAX - 10);
-        assert_eq!(model.frame_index, model.frame_count() - 1, "debe saturar en el último frame");
-        // El estado de verdad acompaña al índice: en el último frame los
+        assert_eq!(
+            model.position(),
+            (model.frame_count() - 1) as f64,
+            "debe saturar en el último frame"
+        );
+        // El estado de verdad acompaña a la posición: en el último frame los
         // ángulos de pliegue no son todos cero.
         assert!(model.current_fold_state().fold_angles.iter().any(|a| a.abs() > 1e-3));
+    }
+
+    /// GARANTIZA: en posiciones fraccionales el estado es la interpolación
+    /// entre frames adyacentes; en posiciones enteras es EXACTAMENTE el frame
+    /// almacenado; y `ensure_exact_drag_start` hace snap del estado
+    /// interpolado al frame más cercano (política de inicio de drag válido).
+    #[test]
+    fn fractional_positions_interpolate_and_snap_for_drag() {
+        let mut model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        let crease = model.driving_crease();
+
+        model.set_position(10.0);
+        assert_eq!(
+            model.current_fold_state().fold_angles,
+            model.trajectory.frames[10].state.fold_angles,
+            "posición entera ⇒ frame exacto"
+        );
+        model.ensure_exact_drag_start();
+        assert_eq!(model.position(), 10.0, "un frame exacto no se toca");
+
+        model.set_position(10.6);
+        let a10 = model.trajectory.frames[10].state.fold_angles[crease];
+        let a11 = model.trajectory.frames[11].state.fold_angles[crease];
+        let expected = a10 + (a11 - a10) * 0.6;
+        let got = model.current_fold_state().fold_angles[crease];
+        assert!((got - expected).abs() < 1e-12, "interpolación lineal: {expected} vs {got}");
+
+        model.ensure_exact_drag_start();
+        assert_eq!(model.position(), 11.0, "snap al frame más cercano");
+        assert_eq!(
+            model.current_fold_state().fold_angles,
+            model.trajectory.frames[11].state.fold_angles,
+            "tras el snap el estado es EXACTAMENTE el del frame"
+        );
     }
 
     /// GARANTIZA: los buffers de malla son consistentes — un vértice por
@@ -181,5 +311,20 @@ mod tests {
     fn engine_to_render_swaps_up_axis() {
         let p = Point3::new(1.0, 2.0, 3.0);
         assert_eq!(engine_to_render(&p), Vec3::new(1.0, 3.0, 2.0));
+    }
+
+    /// GARANTIZA: `current_positions` reconstruidas desde el estado coinciden
+    /// con las posiciones almacenadas del frame (mismo gauge, cara 0 anclada):
+    /// no hay salto visual al pasar de frames a estados reconstruidos.
+    #[test]
+    fn reconstructed_positions_match_stored_frames() {
+        let mut model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        model.set_position(25.0);
+        let reconstructed = model.current_positions();
+        let stored: Vec<Vec3> =
+            model.trajectory.frames[25].positions.iter().map(engine_to_render).collect();
+        for (a, b) in reconstructed.iter().zip(&stored) {
+            assert!((*a - *b).length() < 1e-6, "gauge distinto: {a} vs {b}");
+        }
     }
 }
