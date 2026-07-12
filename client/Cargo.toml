@@ -13,10 +13,20 @@ engine = { path = "../engine" }
 data = { path = "../data" }
 # Misma versión que el engine: el cliente consume sus Point3<f64> directamente.
 nalgebra = "0.33"
-# Parseo del JSONL de candidatos del ai-service (2.8). Solo serde_json: cada
-# línea se lee como `Value` y el CP pasa por la puerta de integridad del
-# engine (`CreasePattern::from_json_str`); no hace falta serde con derive.
+# Parseo del JSONL de candidatos del ai-service (2.8) y de la respuesta JSON
+# del endpoint `/infer` en vivo (3.5). Solo serde_json: cada línea/candidato
+# se lee como `Value` y el CP pasa por la puerta de integridad del engine
+# (`CreasePattern::from_json_str` o `GrammarParams::from_vector` + `expand`);
+# no hace falta serde con derive.
 serde_json = "1"
+# Cliente HTTP mínimo cross-platform (3.5): en wasm32 usa `fetch` del
+# navegador (vía web-sys/wasm-bindgen, ya en el árbol de deps de Bevy con
+# `webgl2`); en nativo usa `ureq` sobre un hilo real. Sin runtime async
+# (tokio/reqwest): un solo callback no bloqueante por petición, entregado a
+# la ECS por canal (ver `app.rs::InferenceChannelRes`). `default-features =
+# false`: no se activan "json" (ya tenemos serde_json arriba), "multipart"
+# (arrastra rand/getrandom) ni "native-async" (no usamos async en nativo).
+ehttp = { version = "0.7", default-features = false }
 
 # Bevy con features MÍNIMAS para acortar la compilación: ventana + render 3D
 # (PBR) + gizmos. Sin audio, sin glTF, sin animación, sin UI (la UI llega en 2.4).

@@ -15,13 +15,16 @@
 //! | Candidato ant/sig  | PageUp / PageDown          | PageUp / PageDown     | PageUp / PageDown       |
 //! | Forma domo/puente  | 1 / 2                      | 1 / 2                 | 1 / 2                   |
 //! | Play/pausa anim.   | Space                      | Space                 | Space                   |
+//! | Generar (VAE, red) | G                          | G                     | G                       |
 //!
 //! Otras teclas globales (fuera de los presets): Tab conmuta la vista 3D↔2D
 //! (2.6), ←/→ recorren la trayectoria, Ctrl+Z / Ctrl+Y deshacen/rehacen (2.7),
-//! PageUp/PageDown ciclan los candidatos validados del ai-service (2.8) y,
-//! desde 3.3, `1`/`2` cargan las formas predefinidas domo/puente
+//! PageUp/PageDown ciclan los candidatos validados del ai-service (2.8),
+//! desde 3.3 `1`/`2` cargan las formas predefinidas domo/puente
 //! (`presets::PredefinedShape`) y Space alterna play/pausa de la animación de
-//! plegado (`fold_animation::FoldAnimation`) — elegidas precisamente por no
+//! plegado (`fold_animation::FoldAnimation`), y desde 3.5 `G` dispara una
+//! petición EN VIVO de generación de candidatos al endpoint `/infer` del
+//! ai-service (`app::request_inference`) — todas elegidas precisamente por no
 //! colisionar con nada de lo anterior.
 //!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
@@ -127,6 +130,14 @@ pub fn predefined_shape_key(key_1_pressed: bool, key_2_pressed: bool) -> Option<
     }
 }
 
+/// Tecla `G` (Fase 3.5): dispara una nueva petición de inferencia EN VIVO al
+/// ai-service SOLO si no hay ya una en curso. Puro para poder testear la
+/// política de "no duplicar peticiones" (no encolar un segundo `fetch` sobre
+/// uno en vuelo) sin ECS ni red de por medio.
+pub fn generate_requested(key_g_pressed: bool, already_loading: bool) -> bool {
+    key_g_pressed && !already_loading
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +199,17 @@ mod tests {
         assert_eq!(predefined_shape_key(true, false), Some(PredefinedShape::Dome));
         assert_eq!(predefined_shape_key(false, true), Some(PredefinedShape::Bridge));
         assert_eq!(predefined_shape_key(true, true), None, "ambas teclas a la vez se anulan");
+    }
+
+    /// GARANTIZA (3.5): `G` dispara la petición si no hay ninguna en curso;
+    /// si ya hay una `Loading`, `G` es no-op (no se encola un segundo
+    /// `fetch` sobre uno en vuelo); sin pulsación tampoco dispara nada.
+    #[test]
+    fn generate_requested_blocks_while_already_loading() {
+        assert!(generate_requested(true, false), "G libre debe disparar la petición");
+        assert!(!generate_requested(true, true), "G con una petición en curso es no-op");
+        assert!(!generate_requested(false, false), "sin pulsación no hay petición");
+        assert!(!generate_requested(false, true), "sin pulsación no hay petición, en curso o no");
     }
 
     /// GARANTIZA: un click izquierdo "limpio" nunca es acción de cámara en

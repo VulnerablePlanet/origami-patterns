@@ -49,6 +49,14 @@ const ARC_MIN_RADIUS: f32 = 0.15;
 const ARC_SEGMENTS: usize = 64;
 /// Distancia rayo-anillo (unidades de mundo) que cuenta como agarre del gizmo.
 const ARC_PICK_TOLERANCE: f32 = 0.06;
+/// Endpoint del ai-service (Fase 3.2/3.5). Puerto de desarrollo por defecto;
+/// en producción se sirve desde el mismo origen (o una URL inyectada en
+/// tiempo de build) — el cliente solo necesita que responda el contrato de
+/// `ai-service/src/http.rs` (`POST /infer`).
+const INFERENCE_ENDPOINT: &str = "http://127.0.0.1:8080/infer";
+/// Candidatos pedidos por petición de generación en vivo (tecla `G`): pequeño
+/// y sensato para no saturar la UI de ciclado ni el `MAX_COUNT` del servicio.
+const INFERENCE_COUNT: usize = 12;
 /// Profundidad (a lo largo del rayo de cámara) a la que se dibuja el slider:
 /// delante del near plane y de la escena en condiciones normales.
 const SLIDER_VIEW_DEPTH: f32 = 1.0;
@@ -145,6 +153,59 @@ pub struct CandidatesRes(pub CandidateSet);
 #[derive(Resource, Default)]
 pub struct FoldAnimationRes(pub FoldAnimation);
 
+/// Estado de la petición de inferencia EN VIVO al ai-service (Fase 3.5). Puro
+/// (sin nada de Bevy dentro): `request_inference` lo pone en `Loading` justo
+/// antes de disparar `ehttp::fetch` y `consume_inference_response` lo resuelve
+/// a `Loaded`/`Error` cuando el canal entrega un resultado. `input_map::
+/// generate_requested` usa `Loading` para no encolar una segunda petición
+/// mientras la primera sigue en vuelo.
+#[derive(Debug, Clone, Default)]
+pub enum InferenceState {
+    #[default]
+    Idle,
+    Loading,
+    Loaded,
+    Error(String),
+}
+
+#[derive(Resource, Default)]
+pub struct InferenceStateRes(pub InferenceState);
+
+/// Semilla de la PRÓXIMA petición de inferencia: incrementa en cada disparo
+/// para que peticiones sucesivas muestreen decodificaciones distintas del
+/// prior del VAE (Fase 3.5).
+#[derive(Resource, Default)]
+pub struct InferenceSeedRes(pub u64);
+
+/// Canal de entrega del cuerpo de la respuesta de `/infer` desde el callback
+/// de `ehttp` hacia la ECS (Fase 3.5).
+///
+/// `ehttp::fetch` no bloquea: en nativo el callback corre en OTRO hilo (pool
+/// interno de `ureq`), en wasm corre en la cola de microtareas del navegador
+/// tras el `fetch` de JS — en ningún caso es el hilo/frame de Bevy. Escribir
+/// un `ResMut` directamente desde ahí sería una condición de carrera (o, en
+/// wasm, directamente imposible: no hay forma de "empujar" al scheduler de
+/// Bevy desde fuera de un frame). El canal MPSC es la única frontera segura:
+/// el callback SOLO envía por el `Sender` (clonado, `Send + Sync` de
+/// fábrica), y `consume_inference_response` es el ÚNICO system que drena el
+/// `Receiver` con `try_recv` (no bloqueante). El `Mutex` alrededor del
+/// `Receiver` NO es para excluir hilos concurrentes entre sí (solo un system
+/// lo toca) sino porque `Resource: Send + Sync + 'static` lo exige y
+/// `mpsc::Receiver` es `Send` pero NO `Sync` — el `Mutex` cierra ese hueco
+/// sin cambiar la semántica de un único consumidor.
+#[derive(Resource)]
+pub struct InferenceChannelRes {
+    sender: std::sync::mpsc::Sender<Result<String, String>>,
+    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<Result<String, String>>>,
+}
+
+impl Default for InferenceChannelRes {
+    fn default() -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Self { sender, receiver: std::sync::Mutex::new(receiver) }
+    }
+}
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
@@ -159,6 +220,9 @@ impl Plugin for ClientPlugin {
             .init_resource::<ViewTransitionRes>()
             .init_resource::<SavedOrbitRes>()
             .init_resource::<FoldAnimationRes>()
+            .init_resource::<InferenceStateRes>()
+            .init_resource::<InferenceSeedRes>()
+            .init_resource::<InferenceChannelRes>()
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
@@ -169,6 +233,8 @@ impl Plugin for ClientPlugin {
                     undo_redo,
                     cycle_candidates,
                     select_predefined_shape,
+                    request_inference,
+                    consume_inference_response,
                     fold_animation_input,
                     animate_fold,
                     interaction_input,
@@ -497,6 +563,127 @@ fn select_predefined_shape(
             model.0 = new_model;
         }
         Err(err) => warn!("el preset {} no resolvió trayectoria: {err}", shape.display_name()),
+    }
+}
+
+/// Tecla `G` (Fase 3.5): dispara una petición EN VIVO de generación de
+/// candidatos contra `POST /infer` del ai-service, si no hay ya una en
+/// curso (`input_map::generate_requested`). Adaptador DELGADO: construye el
+/// body, marca `Loading` y delega el transporte a `ehttp::fetch`, que NO
+/// bloquea — el resultado viaja por `InferenceChannelRes` (ver su doc) hasta
+/// `consume_inference_response`. Ningún panic posible aquí: los únicos
+/// fallos (red, HTTP, parseo) se resuelven del lado del canal.
+fn request_inference(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut state: ResMut<InferenceStateRes>,
+    mut seed: ResMut<InferenceSeedRes>,
+    channel: Res<InferenceChannelRes>,
+) {
+    let already_loading = matches!(state.0, InferenceState::Loading);
+    if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG), already_loading) {
+        return;
+    }
+    let request_seed = seed.0;
+    seed.0 = seed.0.wrapping_add(1);
+
+    let body = serde_json::json!({ "count": INFERENCE_COUNT, "seed": request_seed }).to_string();
+    let request = ehttp::Request::new(
+        ehttp::Method::POST,
+        INFERENCE_ENDPOINT,
+        &[("Accept", "application/json"), ("Content-Type", "application/json")],
+    )
+    .with_body(body.into_bytes());
+    info!("inferencia: pidiendo {INFERENCE_COUNT} candidatos (seed {request_seed})");
+    state.0 = InferenceState::Loading;
+
+    let sender = channel.sender.clone();
+    ehttp::fetch(request, move |result| {
+        let outcome = match result {
+            Ok(response) if response.ok => response
+                .text()
+                .map(str::to_owned)
+                .ok_or_else(|| "cuerpo de /infer no es UTF-8 válido".to_string()),
+            Ok(response) => Err(format!("HTTP {} {}", response.status, response.status_text)),
+            Err(err) => Err(err),
+        };
+        // El receptor puede haberse liberado (app cerrada entre el disparo y
+        // la respuesta); ignorar el error de envío es correcto aquí.
+        let _ = sender.send(outcome);
+    });
+}
+
+/// Drena el canal de `ehttp` y, si llegó un body, construye el `CandidateSet`
+/// con el parser PURO (`CandidateSet::from_infer_response`, frontera de
+/// confianza) y hace el cambio de documento REUTILIZANDO exactamente el
+/// camino de `cycle_candidates`/`select_predefined_shape`. Bloqueado durante
+/// un gesto o fuera de la vista 3D asentada (mismo gate): el mensaje NO se
+/// pierde si se aplaza, queda en el canal hasta que sea seguro aplicarlo.
+#[allow(clippy::too_many_arguments)]
+fn consume_inference_response(
+    transition: Res<ViewTransitionRes>,
+    gesture: Res<GestureRes>,
+    channel: Res<InferenceChannelRes>,
+    camera: Single<&Projection, With<Camera3d>>,
+    mut state: ResMut<InferenceStateRes>,
+    mut candidates: ResMut<CandidatesRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+    mut selection: ResMut<SelectionRes>,
+    mut feedback: ResMut<DragFeedbackRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
+    mut orbit: ResMut<OrbitRes>,
+) {
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    let outcome = {
+        // `lock()` nunca contiende de verdad (único system consumidor, ver
+        // la doc de `InferenceChannelRes`); el `Mutex` existe solo para
+        // satisfacer `Resource: Sync`, no como mecanismo de exclusión real.
+        let receiver = channel.receiver.lock().expect("el Mutex del canal nunca se envenena");
+        receiver.try_recv()
+    };
+    let Ok(outcome) = outcome else {
+        return; // Nada nuevo este frame (o el canal se cerró: no-op).
+    };
+    let body = match outcome {
+        Ok(body) => body,
+        Err(err) => {
+            warn!("inferencia: fallo de red/HTTP al llamar a /infer: {err}");
+            state.0 = InferenceState::Error(err);
+            return;
+        }
+    };
+    let new_candidates = CandidateSet::from_infer_response(&body);
+    info!(
+        "inferencia: {} candidatos validados, {} descartados ({} malformados, {} inválidos)",
+        new_candidates.len(),
+        new_candidates.discarded_total(),
+        new_candidates.discarded_malformed(),
+        new_candidates.discarded_invalid(),
+    );
+    let Some(cp) = new_candidates.active_cp() else {
+        warn!("inferencia: ningún candidato del VAE validó localmente");
+        state.0 = InferenceState::Error("ningún candidato validó localmente".to_string());
+        return;
+    };
+    match FoldModel::from_cp(cp.clone()) {
+        Ok(new_model) => {
+            // Documento nuevo: mismo criterio que cycle_candidates/select_predefined_shape.
+            selection.0 = SelectionState::default();
+            feedback.0 = None;
+            highlight.0.clear();
+            history.0 = History::new(new_model.snapshot(), DEFAULT_CAPACITY);
+            let (fov_y, aspect) = perspective_params(&camera);
+            orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
+            model.0 = new_model;
+            candidates.0 = new_candidates;
+            state.0 = InferenceState::Loaded;
+        }
+        Err(err) => {
+            warn!("inferencia: el candidato activo no resolvió trayectoria: {err}");
+            state.0 = InferenceState::Error(err);
+        }
     }
 }
 

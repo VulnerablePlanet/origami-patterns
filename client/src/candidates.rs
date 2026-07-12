@@ -8,9 +8,6 @@
 //! los CPs que fallan la matemática dura se descartan y se CUENTAN, nunca
 //! panic. La validación ocurre UNA vez, al cargar (setup), no por frame.
 //!
-//! El endpoint HTTP de inferencia queda diferido a la Fase 3: hoy los
-//! candidatos llegan como fixture embebido (`include_str!`, WASM-ready).
-//!
 //! El fixture [`CANDIDATES_JSONL`] se regenera con el pipeline de la Fase 1
 //! (ver `data/README.md` § Métrica Fase 1) fijando el muestreo en 24
 //! candidatos; los artefactos intermedios NO se versionan, solo el fixture:
@@ -24,7 +21,19 @@
 //! cargo run --release -p data --bin evaluate -- --in samples.jsonl \
 //!     --out client/fixtures/candidates_vae_seed7_n24.jsonl
 //! ```
+//!
+//! Fase 3.5: el endpoint HTTP real de inferencia (`POST /infer`,
+//! `ai-service/src/http.rs`) ya está en vivo — ver
+//! [`CandidateSet::from_infer_response`]. Es la MISMA regla de la frontera de
+//! confianza de arriba, ahora sobre una fuente en RED en vez de un fixture: el
+//! endpoint es UNTRUSTED por diseño (devuelve vectores de parámetros crudos
+//! del decoder del VAE, sin expandir ni validar — esa responsabilidad es
+//! EXCLUSIVA del cliente). El fixture JSONL y el endpoint conviven: el
+//! primero sigue siendo el candidato "de fábrica" que carga `setup` al
+//! arrancar, el segundo alimenta la generación en vivo con la tecla `G`
+//! (ver `app.rs`).
 
+use data::grammar;
 use engine::cp::CreasePattern;
 use engine::validate::{validate_crease_pattern, ValidationConfig};
 
@@ -67,6 +76,92 @@ impl CandidateSet {
         set.admit_cp_json(builtin_cp_json, &config);
         set.admit_jsonl(jsonl, &config);
         set
+    }
+
+    /// Carga la respuesta JSON de `POST /infer` (Fase 3.5, contrato de
+    /// `ai-service/src/http.rs`): `{"candidates":[{"params":[f64; PARAM_DIM]}, ...]}`.
+    ///
+    /// FRONTERA DE CONFIANZA (idéntica a la de 2.8, ahora sobre una fuente en
+    /// RED): el endpoint es UNTRUSTED por diseño — solo entrega vectores de
+    /// parámetros crudos del decoder del VAE, sin garantía alguna de que
+    /// expandan a un patrón plegable físicamente válido. Cada candidato pasa
+    /// por el MISMO camino que un preset curado (`presets::load_preset`):
+    /// `GrammarParams::from_vector` → `expand` → `validate_crease_pattern`.
+    /// Nunca hace panic ante JSON arbitrario: un body roto, un `candidates`
+    /// ausente o mal tipado, o un `params` que no sea un array de EXACTAMENTE
+    /// `PARAM_DIM` (8) números se cuentan como MALFORMADOS; un vector bien
+    /// formado que expande a un CP matemáticamente inválido se cuenta como
+    /// INVÁLIDO — la fuente "en vivo" no relaja la regla ni un poco.
+    pub fn from_infer_response(json: &str) -> Self {
+        let mut set =
+            Self { cps: Vec::new(), active: 0, discarded_malformed: 0, discarded_invalid: 0 };
+        let config = ValidationConfig::default();
+        set.admit_infer_response(json, &config);
+        set
+    }
+
+    fn admit_infer_response(&mut self, json: &str, config: &ValidationConfig) {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+            self.discarded_malformed += 1;
+            return;
+        };
+        let Some(candidates) = value.get("candidates").and_then(serde_json::Value::as_array)
+        else {
+            self.discarded_malformed += 1;
+            return;
+        };
+        for candidate in candidates {
+            self.admit_infer_candidate(candidate, config);
+        }
+    }
+
+    /// Puerta de integridad ESTRUCTURAL de un candidato crudo: exige un array
+    /// `params` de EXACTAMENTE [`grammar::PARAM_DIM`] números finitos. Lo que
+    /// no cumpla esta forma se cuenta como malformado sin panic — el modelo
+    /// generativo (o un atacante en el transporte) puede alucinar cualquier
+    /// JSON.
+    fn admit_infer_candidate(&mut self, candidate: &serde_json::Value, config: &ValidationConfig) {
+        let Some(params_value) = candidate.get("params").and_then(serde_json::Value::as_array)
+        else {
+            self.discarded_malformed += 1;
+            return;
+        };
+        if params_value.len() != grammar::PARAM_DIM {
+            self.discarded_malformed += 1;
+            return;
+        }
+        let mut params = [0.0_f64; grammar::PARAM_DIM];
+        for (slot, v) in params.iter_mut().zip(params_value) {
+            let Some(f) = v.as_f64() else {
+                self.discarded_malformed += 1;
+                return;
+            };
+            *slot = f;
+        }
+        self.admit_params_vector(&params, config);
+    }
+
+    /// Segunda mitad de la puerta: `from_vector` → `expand` → validación
+    /// matemática (misma secuencia que `presets::load_preset`). La dimensión
+    /// ya se verificó en el llamador, así que `from_vector` no debería fallar
+    /// aquí; un fallo de `expand` (geometría degenerada) se trata como
+    /// malformado (fallo de CONSTRUCCIÓN, no de física) y solo un CP
+    /// CONSTRUIDO que no pasa `validate_crease_pattern` cuenta como inválido.
+    fn admit_params_vector(&mut self, params: &[f64], config: &ValidationConfig) {
+        let Ok(params) = grammar::GrammarParams::from_vector(params) else {
+            self.discarded_malformed += 1;
+            return;
+        };
+        match grammar::expand(&params) {
+            Ok(cp) => {
+                if validate_crease_pattern(&cp, config).is_valid {
+                    self.cps.push(cp);
+                } else {
+                    self.discarded_invalid += 1;
+                }
+            }
+            Err(_) => self.discarded_malformed += 1,
+        }
     }
 
     fn admit_jsonl(&mut self, jsonl: &str, config: &ValidationConfig) {
@@ -349,5 +444,109 @@ mod tests {
         assert!(!history.can_undo());
         assert!(!history.can_redo());
         assert!(selection.is_empty(), "la selección se limpia");
+    }
+
+    /// Cuerpo JSON de `/infer` a partir de vectores de parámetros crudos
+    /// (formato EXACTO de `ai-service/src/http.rs::InferResponse`).
+    fn infer_response_json(param_vectors: &[[f64; 8]]) -> String {
+        let candidates: Vec<serde_json::Value> = param_vectors
+            .iter()
+            .map(|p| serde_json::json!({ "params": p.to_vec() }))
+            .collect();
+        serde_json::json!({ "candidates": candidates }).to_string()
+    }
+
+    /// GARANTIZA: una respuesta con N candidatos bien formados y
+    /// matemáticamente válidos expone exactamente N CPs, y `next`/`prev`
+    /// ciclan sobre ellos con wrap (misma maquinaria que el resto del módulo).
+    #[test]
+    fn infer_response_with_n_valid_candidates_yields_n_cps_and_cycles() {
+        use crate::presets::PredefinedShape;
+
+        let json = infer_response_json(&[
+            PredefinedShape::Dome.params(),
+            PredefinedShape::Bridge.params(),
+        ]);
+        let mut set = CandidateSet::from_infer_response(&json);
+        assert_eq!(set.len(), 2, "ambos presets curados deben validar");
+        assert_eq!(set.discarded_total(), 0);
+        assert_eq!(set.active_index(), 0);
+
+        assert!(set.next().is_some());
+        assert_eq!(set.active_index(), 1);
+        assert!(set.next().is_some());
+        assert_eq!(set.active_index(), 0, "wrap al frente tras el último");
+        assert!(set.prev().is_some());
+        assert_eq!(set.active_index(), 1, "wrap al final desde el primero");
+    }
+
+    /// GARANTIZA: cada forma de candidato malformado (params de longitud
+    /// distinta de 8, elemento no numérico, `params` ausente, `candidates`
+    /// ausente en el nivel superior, JSON roto) se cuenta como malformado SIN
+    /// panic, nunca como inválido.
+    #[test]
+    fn malformed_infer_candidates_are_counted_never_panic() {
+        // JSON roto de raíz.
+        let broken = CandidateSet::from_infer_response("esto no es json");
+        assert_eq!(broken.discarded_malformed(), 1);
+        assert_eq!(broken.len(), 0);
+
+        // `candidates` ausente del todo.
+        let no_candidates = CandidateSet::from_infer_response(r#"{"other": []}"#);
+        assert_eq!(no_candidates.discarded_malformed(), 1);
+
+        // Varias formas de candidato malo en una sola respuesta:
+        // longitud 7 (falta un elemento), elemento no numérico, `params`
+        // ausente, y un candidato de longitud 9 (sobra un elemento).
+        let json = serde_json::json!({
+            "candidates": [
+                { "params": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7] },
+                { "params": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, "no-numérico"] },
+                { "no_params_field": true },
+                { "params": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9] },
+            ]
+        })
+        .to_string();
+        let set = CandidateSet::from_infer_response(&json);
+        assert_eq!(set.discarded_malformed(), 4, "las cuatro formas malas deben contarse");
+        assert_eq!(set.discarded_invalid(), 0);
+        assert_eq!(set.len(), 0);
+    }
+
+    /// FRONTERA DE CONFIANZA (test clave, Fase 3.5): un vector de parámetros
+    /// BIEN FORMADO (longitud 8, todos numéricos) que expande a un CP
+    /// matemáticamente INVÁLIDO se DESCARTA y se cuenta en
+    /// `discarded_invalid`, aunque venga del endpoint "de confianza" — el
+    /// mismo criterio que 2.8 aplicaba al fixture, ahora sobre la red. Se usa
+    /// una grilla DENSA (4×4 paneles interiores), documentada en
+    /// `presets.rs` como sistemáticamente inválida para el detector de 1-GDL.
+    #[test]
+    fn well_formed_params_that_expand_invalid_are_discarded_as_invalid() {
+        let dense = grammar::GrammarParams {
+            n_cols_faces: 4,
+            n_rows_faces: 4,
+            beta_base: 1.2,
+            beta_slope: 0.0,
+            rho_drive: 0.6,
+            scale: 1.0,
+            width_ratio: 1.0,
+            drive_sign: 1.0,
+        };
+        let vector: [f64; 8] =
+            dense.to_vector().try_into().expect("to_vector produce PARAM_DIM elementos");
+
+        // Autoverificación del fixture: si esto validara, el test mediría aire.
+        let cp = grammar::expand(&grammar::GrammarParams::from_vector(&vector).unwrap())
+            .expect("la grilla densa construye estructuralmente, solo falla la física 1-GDL");
+        assert!(
+            !validate_crease_pattern(&cp, &ValidationConfig::default()).is_valid,
+            "la grilla densa 4x4 debe ser matemáticamente inválida (autoverificación)"
+        );
+
+        let json = infer_response_json(&[vector]);
+        let set = CandidateSet::from_infer_response(&json);
+        assert_eq!(set.len(), 0, "el CP inválido NUNCA se expone, venga de donde venga");
+        assert_eq!(set.discarded_invalid(), 1, "se cuenta como inválido, no como malformado");
+        assert_eq!(set.discarded_malformed(), 0);
     }
 }
