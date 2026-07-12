@@ -12,11 +12,14 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::camera_controller::OrbitState;
+use crate::drag::{self, DragFeedback};
+use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, MeshBuffers};
 use crate::gizmo_arc::{self, HingeArc};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::selection::SelectionState;
+use engine::projection::ProjectionConfig;
 
 /// Sensibilidad de la órbita en radianes por píxel.
 const ORBIT_SENSITIVITY: f32 = 0.005;
@@ -40,6 +43,16 @@ const ARC_MIN_RADIUS: f32 = 0.15;
 const ARC_SEGMENTS: usize = 64;
 /// Distancia rayo-anillo (unidades de mundo) que cuenta como agarre del gizmo.
 const ARC_PICK_TOLERANCE: f32 = 0.06;
+/// Profundidad (a lo largo del rayo de cámara) a la que se dibuja el slider:
+/// delante del near plane y de la escena en condiciones normales.
+const SLIDER_VIEW_DEPTH: f32 = 1.0;
+/// Radio del handle del slider, en píxeles (se convierte a mundo a la
+/// profundidad del slider).
+const SLIDER_HANDLE_PX: f32 = 7.0;
+/// Longitud (unidades de mundo) de la barra de feedback de `achieved_ratio`.
+const RATIO_BAR_LENGTH: f32 = 0.3;
+/// Movimiento mínimo del cursor (px) que dispara un paso de drag proyectado.
+const DRAG_MIN_CURSOR_PX: f32 = 0.5;
 
 /// Recursos: wrappers `Resource` sobre los tipos puros (los módulos puros no
 /// derivan nada de Bevy ECS para seguir siendo testeables sin `App`).
@@ -71,10 +84,21 @@ pub enum ActiveGesture {
     /// la trayectoria 1-GDL. `last_hit` es el último impacto sobre el plano
     /// del anillo (el δángulo se mide entre impactos sucesivos).
     Arc { crease: usize, target_angle: f64, last_hit: Vec3 },
+    /// Arrastre del slider de % de plegado (2.4).
+    Slider,
+    /// Drag proyectado de un vértice seleccionado (2.4): cada movimiento del
+    /// cursor pasa por `project_to_valid_configuration`. `collided` recuerda
+    /// si ya se advirtió el frenado por colisión en este gesto.
+    VertexDrag { vertex: usize, last_cursor: Vec2, collided: bool },
 }
 
 #[derive(Resource, Default)]
 pub struct GestureRes(pub ActiveGesture);
+
+/// Último feedback del drag proyectado (achieved_ratio, colisión), para el
+/// overlay; el resaltado de caras en colisión es 2.5 y NO se dibuja aquí.
+#[derive(Resource, Default)]
+pub struct DragFeedbackRes(pub Option<DragFeedback>);
 
 pub struct ClientPlugin;
 
@@ -85,6 +109,7 @@ impl Plugin for ClientPlugin {
         // dibujen en el mismo frame.
         app.init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
+            .init_resource::<DragFeedbackRes>()
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
@@ -223,12 +248,26 @@ fn selected_hinge_arc(
     gizmo_arc::hinge_arc(p0, p1, radius).map(|arc| (crease, arc))
 }
 
-/// Gestos de interacción con LMB (por ahora: arrastre del gizmo de arco).
-/// Semántica: el press agarra el anillo si el rayo lo roza; mientras dura el
-/// arrastre, cada impacto sobre el plano del anillo aporta un δángulo firmado
-/// que acumula el ángulo diédrico OBJETIVO de la crease; el objetivo se acota
-/// al rango de la trayectoria y se materializa vía lookup inverso + estado
-/// interpolado (NUNCA rotaciones libres sobre transforms).
+/// Elemento pickable bajo un rayo (misma escena que usa la selección).
+fn pick_under_cursor(ray: &PickRay, model: &FoldModel) -> Option<PickTarget> {
+    let positions = model.current_positions();
+    let creases = model.foldable_creases();
+    let triangles = fold_model::triangulate_fan(&model.cp);
+    let scene = PickScene { positions: &positions, creases: &creases, triangles: &triangles };
+    picking::pick(ray, &scene, PICK_RADII)
+}
+
+/// Gestos de interacción con LMB. Prioridad de captura en el press:
+/// slider → anillo del gizmo → vértice seleccionado. Semántica:
+/// - Slider (2.4): la x del cursor fija la fracción de plegado (posición en
+///   la trayectoria validada, interpolando entre frames).
+/// - Arco (2.3): cada impacto sobre el plano del anillo aporta un δángulo
+///   firmado que acumula el ángulo diédrico OBJETIVO de la crease, acotado al
+///   rango de la trayectoria y materializado vía lookup inverso (NUNCA
+///   rotaciones libres sobre transforms).
+/// - Vértice (2.4): el delta del cursor se convierte a delta 3D en el plano
+///   de vista y pasa por `project_to_valid_configuration`; el estado devuelto
+///   (garantizado válido, con frenado por colisión ya aplicado) se adopta.
 #[allow(clippy::too_many_arguments)]
 fn interaction_input(
     preset: Res<PresetRes>,
@@ -239,6 +278,7 @@ fn interaction_input(
     mut model: ResMut<FoldModelRes>,
     selection: Res<SelectionRes>,
     mut gesture: ResMut<GestureRes>,
+    mut feedback: ResMut<DragFeedbackRes>,
 ) {
     if buttons.just_released(MouseButton::Left) {
         if !matches!(gesture.0, ActiveGesture::None) {
@@ -247,7 +287,10 @@ fn interaction_input(
         return;
     }
     let (camera, camera_transform) = *camera;
-    let Some(ray) = cursor_pick_ray(camera, camera_transform, &window) else {
+    let Some(cursor) = window.cursor_position() else {
+        return;
+    };
+    let Some(ray) = pick_ray_at(camera, camera_transform, cursor) else {
         return;
     };
     let pointer = pointer_state(&buttons, &keys);
@@ -257,6 +300,15 @@ fn interaction_input(
     if buttons.just_pressed(MouseButton::Left)
         && input_map::selection_click_allowed(preset.0, pointer)
     {
+        // 1. Slider de % de plegado.
+        let track = fold_fraction::slider_track(window.width(), window.height());
+        if let Some(fraction) = fold_fraction::slider_grab_fraction(&track, cursor) {
+            model.0.set_fraction(fraction);
+            gesture.0 = ActiveGesture::Slider;
+            feedback.0 = None;
+            return;
+        }
+        // 2. Anillo del gizmo de rotación de la crease seleccionada.
         let positions = model.0.current_positions();
         if let Some((crease, arc)) = selected_hinge_arc(&model.0, &selection.0, &positions) {
             if gizmo_arc::ring_pick_distance(&ray, &arc, ARC_SEGMENTS) <= ARC_PICK_TOLERANCE {
@@ -266,15 +318,39 @@ fn interaction_input(
                         target_angle: model.0.current_fold_state().fold_angles[crease],
                         last_hit: hit,
                     };
+                    feedback.0 = None;
+                    return;
                 }
+            }
+        }
+        // 3. Vértice YA seleccionado bajo el cursor: drag proyectado. El
+        //    estado de partida debe estar sobre la variedad: snap del
+        //    scrubbing interpolado al frame exacto más cercano.
+        if let Some(PickTarget::Vertex(v)) = pick_under_cursor(&ray, &model.0) {
+            if selection.0.is_selected(PickTarget::Vertex(v)) {
+                model.0.ensure_exact_drag_start();
+                gesture.0 =
+                    ActiveGesture::VertexDrag { vertex: v, last_cursor: cursor, collided: false };
+                feedback.0 = None;
             }
         }
         return;
     }
 
-    // Continuación del gesto de arco.
-    if buttons.pressed(MouseButton::Left) {
-        if let ActiveGesture::Arc { crease, target_angle, last_hit } = gesture.0 {
+    // Continuación del gesto activo.
+    if !buttons.pressed(MouseButton::Left) {
+        return;
+    }
+    match gesture.0 {
+        ActiveGesture::None => {}
+        ActiveGesture::Slider => {
+            let track = fold_fraction::slider_track(window.width(), window.height());
+            let fraction = fold_fraction::slider_drag_fraction(&track, cursor.x);
+            if (fraction - model.0.fraction()).abs() > 1e-9 {
+                model.0.set_fraction(fraction);
+            }
+        }
+        ActiveGesture::Arc { crease, target_angle, last_hit } => {
             let positions = model.0.current_positions();
             let c = &model.0.cp.creases[crease];
             let (p0, p1) = (positions[c.v0], positions[c.v1]);
@@ -296,8 +372,56 @@ fn interaction_input(
             if (new_position - model.0.position()).abs() > 1e-12 {
                 model.0.set_position(new_position);
             }
-            gesture.0 =
-                ActiveGesture::Arc { crease, target_angle: new_target, last_hit: hit };
+            gesture.0 = ActiveGesture::Arc { crease, target_angle: new_target, last_hit: hit };
+        }
+        ActiveGesture::VertexDrag { vertex, last_cursor, collided } => {
+            if cursor.distance(last_cursor) < DRAG_MIN_CURSOR_PX {
+                return;
+            }
+            let Some(prev_ray) = pick_ray_at(camera, camera_transform, last_cursor) else {
+                return;
+            };
+            let forward = *camera_transform.forward();
+            let anchor = model.0.current_positions()[vertex];
+            let Some(delta) = drag::view_plane_delta(&prev_ray, &ray, anchor, forward) else {
+                gesture.0 = ActiveGesture::VertexDrag { vertex, last_cursor: cursor, collided };
+                return;
+            };
+            match drag::apply_vertex_drag(
+                &mut model.0,
+                vertex,
+                delta,
+                &ProjectionConfig::default(),
+            ) {
+                Ok(outcome) => {
+                    let mut collided_now = collided;
+                    if let Some(fb) = outcome {
+                        debug!(
+                            "drag proyectado: achieved_ratio {:.3}, residuo {:.2e}",
+                            fb.achieved_ratio, fb.loop_residual
+                        );
+                        if let Some((a, b)) = fb.collision {
+                            // El frenado ya viene aplicado del engine; aquí
+                            // solo se avisa (una vez por gesto), sin empujar
+                            // más allá.
+                            if !collided_now {
+                                warn!("frenado por colisión inminente entre las caras {a} y {b}");
+                            }
+                            collided_now = true;
+                        }
+                        feedback.0 = Some(fb);
+                    }
+                    gesture.0 = ActiveGesture::VertexDrag {
+                        vertex,
+                        last_cursor: cursor,
+                        collided: collided_now,
+                    };
+                }
+                Err(err) => {
+                    warn!("proyección rechazada: {err}");
+                    gesture.0 = ActiveGesture::None;
+                }
+            }
         }
     }
 }
@@ -379,15 +503,23 @@ fn camera_input(
     }
 }
 
+/// Rayo de picking que pasa por una posición de ventana, en espacio mundo.
+fn pick_ray_at(
+    camera: &Camera,
+    camera_transform: &GlobalTransform,
+    position: Vec2,
+) -> Option<PickRay> {
+    let ray = camera.viewport_to_world(camera_transform, position).ok()?;
+    Some(PickRay { origin: ray.origin, dir: *ray.direction })
+}
+
 /// Rayo de picking bajo el cursor, en espacio mundo.
 fn cursor_pick_ray(
     camera: &Camera,
     camera_transform: &GlobalTransform,
     window: &Window,
 ) -> Option<PickRay> {
-    let cursor = window.cursor_position()?;
-    let ray = camera.viewport_to_world(camera_transform, cursor).ok()?;
-    Some(PickRay { origin: ray.origin, dir: *ray.direction })
+    pick_ray_at(camera, camera_transform, window.cursor_position()?)
 }
 
 /// Impacto más cercano del rayo contra la malla del papel, si existe.
@@ -485,14 +617,8 @@ fn update_picking(
         return;
     }
     let (camera, camera_transform) = *camera;
-    let target = cursor_pick_ray(camera, camera_transform, &window).and_then(|ray| {
-        let positions = model.0.current_positions();
-        let creases = model.0.foldable_creases();
-        let triangles = fold_model::triangulate_fan(&model.0.cp);
-        let scene =
-            PickScene { positions: &positions, creases: &creases, triangles: &triangles };
-        picking::pick(&ray, &scene, PICK_RADII)
-    });
+    let target = cursor_pick_ray(camera, camera_transform, &window)
+        .and_then(|ray| pick_under_cursor(&ray, &model.0));
     selection.0.set_hover(target);
 
     let pointer = pointer_state(&buttons, &keys);
@@ -516,11 +642,16 @@ fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
 
 /// Dibuja creases (montaña/valle/borde con colores distintos) y vértices,
 /// con highlight de hover (amarillo) y selección (naranja), más el anillo del
-/// gizmo de rotación de la crease seleccionada (2.3).
+/// gizmo de rotación de la crease seleccionada (2.3), el slider de % de
+/// plegado y la barra de feedback de `achieved_ratio` del drag (2.4).
+#[allow(clippy::too_many_arguments)]
 fn draw_overlay(
     model: Res<FoldModelRes>,
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
+    feedback: Res<DragFeedbackRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform, &Projection)>,
     mut gizmos: Gizmos,
 ) {
     let positions = model.0.current_positions();
@@ -558,5 +689,48 @@ fn draw_overlay(
             Color::srgb(0.25, 0.8, 0.8)
         };
         gizmos.linestrip(gizmo_arc::ring_points(&arc, ARC_SEGMENTS), color);
+    }
+
+    // Slider de % de plegado (0 % plano, 100 % target), "pegado" a la
+    // pantalla: sus puntos en píxeles se llevan a mundo a profundidad fija
+    // delante de la cámara, así que se ve constante bajo cualquier vista.
+    let (camera, camera_transform, projection) = *camera;
+    let track = fold_fraction::slider_track(window.width(), window.height());
+    let to_world = |px: Vec2| -> Option<Vec3> {
+        let ray = camera.viewport_to_world(camera_transform, px).ok()?;
+        Some(ray.origin + *ray.direction * SLIDER_VIEW_DEPTH)
+    };
+    let handle_px = fold_fraction::slider_handle(&track, model.0.fraction());
+    if let (Some(a), Some(b), Some(h)) =
+        (to_world(track.start), to_world(track.end), to_world(handle_px))
+    {
+        let (fov_y, _) = perspective_params(projection);
+        let px_to_world = 2.0 * SLIDER_VIEW_DEPTH * (fov_y * 0.5).tan() / window.height();
+        gizmos.line(a, b, Color::srgb(0.35, 0.35, 0.38));
+        gizmos.line(a, h, Color::srgb(1.0, 0.55, 0.1));
+        let handle_color = if matches!(gesture.0, ActiveGesture::Slider) {
+            Color::srgb(1.0, 0.85, 0.15)
+        } else {
+            Color::srgb(0.9, 0.9, 0.92)
+        };
+        gizmos.sphere(h, SLIDER_HANDLE_PX * px_to_world, handle_color);
+    }
+
+    // Feedback del drag proyectado: barra vertical sobre el vértice arrastrado
+    // cuya longitud es el achieved_ratio (verde = delta factible, rojo =
+    // infactible) y marca roja si el engine frenó por colisión inminente.
+    if let (ActiveGesture::VertexDrag { vertex, .. }, Some(fb)) = (gesture.0, feedback.0) {
+        let p = positions[vertex];
+        let ratio = fb.achieved_ratio as f32;
+        let base = p + Vec3::Y * (VERTEX_GIZMO_RADIUS * 3.0);
+        gizmos.line(base, base + Vec3::Y * RATIO_BAR_LENGTH, Color::srgb(0.3, 0.3, 0.3));
+        gizmos.line(
+            base,
+            base + Vec3::Y * (RATIO_BAR_LENGTH * ratio),
+            Color::srgb(1.0 - ratio, ratio, 0.15),
+        );
+        if fb.collision.is_some() {
+            gizmos.sphere(p, VERTEX_GIZMO_RADIUS * 2.5, Color::srgb(1.0, 0.1, 0.1));
+        }
     }
 }

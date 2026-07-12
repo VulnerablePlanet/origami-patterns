@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod camera_controller;
+pub mod drag;
 pub mod fold_fraction;
 pub mod fold_model;
 pub mod gizmo_arc;

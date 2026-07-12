@@ -83,6 +83,18 @@ impl FoldModel {
         self.driving_crease
     }
 
+    /// Fracción de plegado actual en [0, 1]: 0 = plano, 1 = target (slider 2.4).
+    pub fn fraction(&self) -> f64 {
+        fold_fraction::position_to_fraction(self.position, self.last_index())
+    }
+
+    /// Coloca el modelo en una fracción de plegado (0 = plano, 1 = target),
+    /// saturando fuera de rango. Coherente con ←/→: ambos mutan la MISMA
+    /// posición fraccional subyacente.
+    pub fn set_fraction(&mut self, fraction: f64) {
+        self.set_position(fold_fraction::fraction_to_position(fraction, self.last_index()));
+    }
+
     /// Coloca el modelo en una posición fraccional de la trayectoria: frame
     /// exacto si `position` es (casi) entera, interpolación lineal si no.
     pub fn set_position(&mut self, position: f64) {
@@ -283,6 +295,37 @@ mod tests {
             model.trajectory.frames[11].state.fold_angles,
             "tras el snap el estado es EXACTAMENTE el del frame"
         );
+    }
+
+    /// GARANTIZA: el slider (%) y las flechas ←/→ mutan la MISMA posición
+    /// fraccional y quedan coherentes: fijar la fracción mueve la posición
+    /// proporcionalmente, un paso de flecha re-alinea con la rejilla sin
+    /// retroceder, y los extremos saturan (0 % = plano, 100 % = target).
+    #[test]
+    fn fraction_and_arrow_keys_stay_coherent() {
+        let mut model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        let last = (model.frame_count() - 1) as f64;
+
+        model.set_fraction(0.5);
+        assert!((model.fraction() - 0.5).abs() < 1e-9, "round-trip del 50 %");
+        assert!((model.position() - last * 0.5).abs() < 1e-9);
+
+        let before = model.fraction();
+        model.step(1);
+        assert!(model.fraction() >= before, "→ nunca retrocede la fracción");
+        assert!(
+            (model.position() - model.position().round()).abs() < 1e-9,
+            "→ re-alinea con la rejilla de frames"
+        );
+
+        model.set_fraction(7.0);
+        assert_eq!(model.fraction(), 1.0, "satura en el 100 %");
+        assert_eq!(model.position(), last);
+        model.step(3);
+        assert_eq!(model.position(), last, "→ satura en el último frame");
+        model.set_fraction(-2.0);
+        assert_eq!(model.fraction(), 0.0, "satura en el 0 %");
+        assert_eq!(model.position(), 0.0);
     }
 
     /// GARANTIZA: los buffers de malla son consistentes — un vértice por
