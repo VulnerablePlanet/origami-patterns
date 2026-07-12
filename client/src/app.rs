@@ -20,6 +20,7 @@ use crate::gizmo_arc::{self, HingeArc};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::selection::SelectionState;
+use crate::view_transition::{self, ViewTransition};
 use engine::projection::ProjectionConfig;
 
 /// Sensibilidad de la órbita en radianes por píxel.
@@ -106,6 +107,19 @@ pub struct DragFeedbackRes(pub Option<DragFeedback>);
 #[derive(Resource, Default)]
 pub struct CollisionHighlightRes(pub CollisionHighlight);
 
+/// Transición de vista 3D↔2D (2.6): máquina de estados pura en
+/// `view_transition`. Tab conmuta; el blend mezcla SOLO posiciones de render
+/// (el estado de verdad — FoldState, posición fraccional, selección,
+/// historial — no participa). La interacción 3D (gestos, picking, cámara,
+/// flechas) solo está activa ASENTADO en 3D; la vista 2D es de solo lectura.
+#[derive(Resource, Default)]
+pub struct ViewTransitionRes(pub ViewTransition);
+
+/// Cámara 3D guardada al salir hacia la vista 2D, para restaurarla EXACTA
+/// (bit a bit) al volver. `None` mientras se está asentado en 3D.
+#[derive(Resource, Default)]
+pub struct SavedOrbitRes(pub Option<OrbitState>);
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
@@ -117,11 +131,14 @@ impl Plugin for ClientPlugin {
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()
             .init_resource::<CollisionHighlightRes>()
+            .init_resource::<ViewTransitionRes>()
+            .init_resource::<SavedOrbitRes>()
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
                 (
                     switch_preset,
+                    view_toggle,
                     step_frame,
                     interaction_input,
                     camera_input,
@@ -192,6 +209,56 @@ fn mesh_from_buffers(buffers: &MeshBuffers) -> Mesh {
         .with_inserted_indices(Indices::U32(buffers.indices.clone()))
 }
 
+/// Tab conmuta la vista 3D plegada ↔ 2D del patrón (2.6) con transición
+/// interpolada. Este system es el ÚNICO que avanza la máquina de estados y
+/// el único que mueve la cámara durante la transición: al salir de 3D guarda
+/// la cámara orbital y anima hacia la vista cenital que encuadra el patrón;
+/// al asentarse de vuelta en 3D la restaura EXACTA. El modelo, la selección y
+/// el historial no se tocan (la mezcla ocurre solo en posiciones de render).
+#[allow(clippy::too_many_arguments)]
+fn view_toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    camera: Single<&Projection, With<Camera3d>>,
+    model: Res<FoldModelRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+    mut orbit: ResMut<OrbitRes>,
+    mut saved: ResMut<SavedOrbitRes>,
+    mut gesture: ResMut<GestureRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
+) {
+    if keys.just_pressed(KeyCode::Tab) {
+        // La cámara 3D se guarda UNA vez por excursión a 2D (conmutar a mitad
+        // de transición no debe sobreescribirla con un estado mezclado).
+        if saved.0.is_none() {
+            saved.0 = Some(orbit.0);
+        }
+        transition.0.toggle();
+        // Un gesto en curso muere con el cambio de vista (la 2D es de solo
+        // lectura); su advertencia de colisión también.
+        if !matches!(gesture.0, ActiveGesture::None) {
+            gesture.0 = ActiveGesture::None;
+            highlight.0.clear();
+        }
+    }
+    if transition.0.is_transitioning() {
+        transition.0.advance(time.delta_secs_f64());
+    }
+    let Some(saved_orbit) = saved.0 else {
+        return; // Reposo en 3D sin excursión pendiente: nada que animar.
+    };
+    if transition.0.is_settled_3d() {
+        // Fin del ciclo: restauración EXACTA de la cámara 3D.
+        orbit.0 = saved_orbit;
+        saved.0 = None;
+    } else {
+        let (fov_y, aspect) = perspective_params(&camera);
+        let layout = view_transition::flat_layout_positions(&model.0.cp);
+        let top = view_transition::top_down_orbit(&layout, saved_orbit.yaw, fov_y, aspect);
+        orbit.0 = view_transition::blend_orbit(&saved_orbit, &top, transition.0.blend());
+    }
+}
+
 /// F1/F2/F3 conmutan el preset de input (ver tabla en `input_map`).
 fn switch_preset(keys: Res<ButtonInput<KeyCode>>, mut preset: ResMut<PresetRes>) {
     if keys.just_pressed(KeyCode::F1) {
@@ -205,7 +272,15 @@ fn switch_preset(keys: Res<ButtonInput<KeyCode>>, mut preset: ResMut<PresetRes>)
 
 /// ←/→ retroceden/avanzan un frame de la trayectoria (desde una posición
 /// fraccional del gizmo/slider re-alinean con la rejilla; ver `fold_fraction`).
-fn step_frame(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<FoldModelRes>) {
+/// Inactivo fuera de la vista 3D asentada (la 2D es de solo lectura).
+fn step_frame(
+    keys: Res<ButtonInput<KeyCode>>,
+    transition: Res<ViewTransitionRes>,
+    mut model: ResMut<FoldModelRes>,
+) {
+    if !transition.0.is_settled_3d() {
+        return;
+    }
     let mut delta = 0isize;
     if keys.just_pressed(KeyCode::ArrowRight) {
         delta += 1;
@@ -219,19 +294,37 @@ fn step_frame(keys: Res<ButtonInput<KeyCode>>, mut model: ResMut<FoldModelRes>) 
     model.0.step(delta);
 }
 
+/// Posiciones de RENDER de este frame: las del estado de plegado, mezcladas
+/// con el layout 2D del patrón según el blend de la transición de vista (2.6).
+/// El estado de verdad no participa: es solo salida visual.
+fn display_positions(model: &FoldModel, transition: &ViewTransition) -> Vec<Vec3> {
+    let three_d = model.current_positions();
+    let blend = transition.blend();
+    if blend <= 0.0 {
+        return three_d;
+    }
+    view_transition::blend_positions(
+        &three_d,
+        &view_transition::flat_layout_positions(&model.cp),
+        blend,
+    )
+}
+
 /// Reescribe la malla del papel cuando el modelo cambió (flechas, gizmo de
-/// arco, slider o drag proyectado): ÚNICO punto que vuelca `FoldModel` en el
-/// asset de render.
+/// arco, slider o drag proyectado) o la transición de vista avanzó: ÚNICO
+/// punto que vuelca `FoldModel` en el asset de render.
 fn sync_paper_mesh(
     model: Res<FoldModelRes>,
+    transition: Res<ViewTransitionRes>,
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    if !model.is_changed() {
+    if !model.is_changed() && !transition.is_changed() {
         return;
     }
     let triangles = fold_model::triangulate_fan(&model.0.cp);
-    let buffers = fold_model::build_mesh_buffers(&triangles, &model.0.current_positions());
+    let positions = display_positions(&model.0, &transition.0);
+    let buffers = fold_model::build_mesh_buffers(&triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
@@ -287,7 +380,12 @@ fn interaction_input(
     mut gesture: ResMut<GestureRes>,
     mut feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
+    transition: Res<ViewTransitionRes>,
 ) {
+    // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
+    if !transition.0.is_settled_3d() {
+        return;
+    }
     if buttons.just_released(MouseButton::Left) {
         if !matches!(gesture.0, ActiveGesture::None) {
             gesture.0 = ActiveGesture::None;
@@ -474,7 +572,13 @@ fn camera_input(
     model: Res<FoldModelRes>,
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
+    transition: Res<ViewTransitionRes>,
 ) {
+    // Fuera de la vista 3D asentada la cámara la conduce `view_toggle`
+    // (cenital fija en 2D, interpolada durante la transición).
+    if !transition.0.is_settled_3d() {
+        return;
+    }
     let (camera, camera_transform, projection) = *camera;
     let (fov_y, aspect) = perspective_params(projection);
     let pointer = pointer_state(&buttons, &keys);
@@ -621,10 +725,13 @@ fn update_picking(
     model: Res<FoldModelRes>,
     mut selection: ResMut<SelectionRes>,
     gesture: Res<GestureRes>,
+    transition: Res<ViewTransitionRes>,
 ) {
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
-    if !matches!(gesture.0, ActiveGesture::None) {
+    // En vista 2D o transición tampoco hay picking (solo lectura), pero la
+    // SELECCIÓN existente se conserva intacta.
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         if selection.0.hovered().is_some() {
             selection.0.set_hover(None);
         }
@@ -658,7 +765,9 @@ fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
 /// con highlight de hover (amarillo) y selección (naranja), más el anillo del
 /// gizmo de rotación de la crease seleccionada (2.3), el slider de % de
 /// plegado, la barra de feedback de `achieved_ratio` del drag (2.4) y el
-/// resaltado rojo de las caras en colisión inminente (2.5).
+/// resaltado rojo de las caras en colisión inminente (2.5). Con la vista 2D
+/// activa (2.6) dibuja el patrón plano con la MISMA convención de colores
+/// montaña/valle y oculta los controles de plegado (gizmo, slider, barra).
 #[allow(clippy::too_many_arguments)]
 fn draw_overlay(
     model: Res<FoldModelRes>,
@@ -666,11 +775,16 @@ fn draw_overlay(
     gesture: Res<GestureRes>,
     feedback: Res<DragFeedbackRes>,
     highlight: Res<CollisionHighlightRes>,
+    transition: Res<ViewTransitionRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform, &Projection)>,
     mut gizmos: Gizmos,
 ) {
-    let positions = model.0.current_positions();
+    // Posiciones de RENDER: mezcladas con el layout 2D durante la transición.
+    let positions = display_positions(&model.0, &transition.0);
+    // Los controles de plegado solo existen asentado en 3D (la vista 2D es de
+    // solo lectura y durante la transición no hay interacción que reflejar).
+    let controls_visible = transition.0.is_settled_3d();
     for (i, crease) in model.0.cp.creases.iter().enumerate() {
         let Some(base) = fold_model::crease_base_color(crease.assignment) else {
             continue;
@@ -697,6 +811,9 @@ fn draw_overlay(
 
     // Gizmo de rotación restringido al eje de la bisagra: anillo perpendicular
     // a la crease seleccionada, resaltado mientras se arrastra.
+    if !controls_visible {
+        return;
+    }
     if let Some((crease, arc)) = selected_hinge_arc(&model.0, &selection.0, &positions) {
         let active = matches!(gesture.0, ActiveGesture::Arc { crease: c, .. } if c == crease);
         let color = if active {

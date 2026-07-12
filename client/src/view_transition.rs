@@ -1,0 +1,351 @@
+//! Vista dual 2D/3D con transición interpolada (Fase 2.6): máquina de estados
+//! PURA de la conmutación 3D↔2D, easing y mezcla de posiciones/cámara.
+//!
+//! Principios:
+//! - La transición NUNCA toca el estado de verdad (`FoldState` + posición
+//!   fraccional, selección, historial): solo produce un parámetro de mezcla
+//!   `blend ∈ [0, 1]` (0 = 3D plegado, 1 = layout 2D del patrón) con el que
+//!   los systems mezclan las posiciones de RENDER. Al volver a 3D todo es
+//!   EXACTAMENTE lo que era.
+//! - La vista 2D es de SOLO LECTURA del patrón: el layout plano son las
+//!   coordenadas de papel de `cp.vertices[].position` (la edición 2D no está
+//!   en el alcance de esta fase).
+//! - Conmutar a mitad de transición simplemente invierte el objetivo: el
+//!   avance continúa desde el punto actual, sin saltos ni corrupción del
+//!   destino.
+//!
+//! Puro: sin ECS ni ventana, testeable headless.
+
+use crate::camera_controller::{OrbitState, MAX_PITCH};
+use bevy::math::Vec3;
+use engine::cp::CreasePattern;
+
+/// Duración por defecto de la transición completa 3D↔2D, en segundos.
+pub const DEFAULT_DURATION: f64 = 0.35;
+
+/// Vista lógica del visor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    /// Vista 3D plegada (interactiva: cámara, gestos, undo/redo).
+    ThreeD,
+    /// Vista 2D del patrón (solo lectura, cámara cenital).
+    TwoD,
+}
+
+impl ViewMode {
+    fn other(self) -> Self {
+        match self {
+            ViewMode::ThreeD => ViewMode::TwoD,
+            ViewMode::TwoD => ViewMode::ThreeD,
+        }
+    }
+
+    /// Valor del parámetro crudo en el que esta vista está "asentada".
+    fn goal(self) -> f64 {
+        match self {
+            ViewMode::ThreeD => 0.0,
+            ViewMode::TwoD => 1.0,
+        }
+    }
+}
+
+/// Máquina de estados de la transición 3D↔2D: un parámetro crudo `raw` que
+/// avanza hacia el objetivo (`target`) a velocidad `1/duration`; el `blend`
+/// visible aplica easing sobre `raw`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewTransition {
+    target: ViewMode,
+    /// Parámetro crudo SIN easing: 0 = 3D, 1 = 2D.
+    raw: f64,
+    /// Duración de la transición completa, en segundos (> 0).
+    duration: f64,
+}
+
+impl Default for ViewTransition {
+    fn default() -> Self {
+        Self::new(DEFAULT_DURATION)
+    }
+}
+
+impl ViewTransition {
+    /// Arranca asentada en 3D. `duration` ≤ 0 conmuta instantáneamente.
+    pub fn new(duration: f64) -> Self {
+        Self { target: ViewMode::ThreeD, raw: 0.0, duration }
+    }
+
+    /// Vista objetivo actual (hacia la que avanza — o en la que descansa —
+    /// la transición).
+    pub fn target(&self) -> ViewMode {
+        self.target
+    }
+
+    /// Conmuta el objetivo (tecla Tab). A mitad de transición invierte el
+    /// destino y el avance continúa desde el punto actual (sin saltos).
+    pub fn toggle(&mut self) {
+        self.target = self.target.other();
+    }
+
+    /// Avanza la transición `dt` segundos hacia el objetivo.
+    pub fn advance(&mut self, dt: f64) {
+        let goal = self.target.goal();
+        if self.duration <= 0.0 {
+            self.raw = goal;
+            return;
+        }
+        let step = (dt / self.duration).max(0.0);
+        if self.raw < goal {
+            self.raw = (self.raw + step).min(goal);
+        } else if self.raw > goal {
+            self.raw = (self.raw - step).max(goal);
+        }
+    }
+
+    /// `true` si está ASENTADA en la vista 3D (única situación en la que la
+    /// interacción 3D — gestos, picking, cámara, undo/redo — está activa).
+    pub fn is_settled_3d(&self) -> bool {
+        self.target == ViewMode::ThreeD && self.raw == 0.0
+    }
+
+    /// `true` si está asentada en la vista 2D.
+    pub fn is_settled_2d(&self) -> bool {
+        self.target == ViewMode::TwoD && self.raw == 1.0
+    }
+
+    /// `true` si hay una transición en curso (ni asentada en 3D ni en 2D).
+    pub fn is_transitioning(&self) -> bool {
+        !self.is_settled_3d() && !self.is_settled_2d()
+    }
+
+    /// Factor de mezcla CON easing: 0 = posiciones 3D actuales, 1 = layout 2D.
+    pub fn blend(&self) -> f64 {
+        ease_smoothstep(self.raw)
+    }
+}
+
+/// Easing smoothstep `3t² − 2t³`: monótono en [0, 1], con arranque y llegada
+/// suaves; fija los extremos (`ease(0) = 0`, `ease(1) = 1`).
+pub fn ease_smoothstep(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Layout 2D del patrón: las coordenadas de PAPEL de `cp.vertices[].position`
+/// llevadas al convenio de render (papel sobre el "suelo" XZ de Bevy, misma
+/// permutación que `fold_model::engine_to_render` con z = 0).
+pub fn flat_layout_positions(cp: &CreasePattern) -> Vec<Vec3> {
+    cp.vertices.iter().map(|v| Vec3::new(v.position.x as f32, 0.0, v.position.y as f32)).collect()
+}
+
+/// Mezcla las posiciones de render entre el 3D actual y el layout 2D.
+/// En los extremos devuelve EXACTAMENTE la fuente correspondiente (sin error
+/// de redondeo del lerp): al terminar la transición no hay deriva visual.
+pub fn blend_positions(three_d: &[Vec3], two_d: &[Vec3], blend: f64) -> Vec<Vec3> {
+    debug_assert_eq!(three_d.len(), two_d.len());
+    if blend <= 0.0 {
+        return three_d.to_vec();
+    }
+    if blend >= 1.0 {
+        return two_d.to_vec();
+    }
+    let t = blend as f32;
+    three_d.iter().zip(two_d).map(|(a, b)| a.lerp(*b, t)).collect()
+}
+
+/// Cámara cenital que encuadra el layout 2D (equivalente top-down: pitch en
+/// el tope, mirando el papel desde arriba), conservando el yaw dado para que
+/// la transición no dé un giro innecesario.
+pub fn top_down_orbit(layout: &[Vec3], yaw: f32, fov_y: f32, aspect: f32) -> OrbitState {
+    let mut orbit = OrbitState { yaw, pitch: -MAX_PITCH, ..OrbitState::default() };
+    orbit.frame_points(layout, fov_y, aspect, 0.5);
+    orbit
+}
+
+/// Mezcla dos estados de cámara orbital con el mismo contrato de extremos
+/// exactos que `blend_positions` (blend 0 ⇒ `a` EXACTO, blend 1 ⇒ `b` EXACTO:
+/// al volver a 3D la cámara se restaura bit a bit).
+pub fn blend_orbit(a: &OrbitState, b: &OrbitState, blend: f64) -> OrbitState {
+    if blend <= 0.0 {
+        return *a;
+    }
+    if blend >= 1.0 {
+        return *b;
+    }
+    let t = blend as f32;
+    OrbitState {
+        target: a.target.lerp(b.target, t),
+        yaw: a.yaw + (b.yaw - a.yaw) * t,
+        pitch: a.pitch + (b.pitch - a.pitch) * t,
+        distance: a.distance + (b.distance - a.distance) * t,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fold_model::{FoldModel, MIURA_3X3_JSON};
+    use crate::picking::PickTarget;
+    use crate::selection::SelectionState;
+
+    /// GARANTIZA: blend 0 y blend 1 reproducen EXACTAMENTE los extremos (las
+    /// posiciones 3D actuales y el layout 2D, sin error de redondeo), y en
+    /// puntos intermedios la mezcla queda entre ambos.
+    #[test]
+    fn blend_endpoints_are_exact() {
+        let three = vec![Vec3::new(0.3, 0.7, -0.2), Vec3::new(-1.1, 0.0, 2.4)];
+        let two = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(-1.0, 0.0, 2.0)];
+        assert_eq!(blend_positions(&three, &two, 0.0), three, "blend 0 ⇒ 3D exacto");
+        assert_eq!(blend_positions(&three, &two, 1.0), two, "blend 1 ⇒ 2D exacto");
+        let mid = blend_positions(&three, &two, 0.5);
+        for ((a, b), m) in three.iter().zip(&two).zip(&mid) {
+            assert!((*m - (*a + *b) * 0.5).length() < 1e-6);
+        }
+        // El mismo contrato para la cámara.
+        let a = OrbitState { yaw: 0.7, pitch: -0.4, distance: 6.0, ..OrbitState::default() };
+        let b = OrbitState { yaw: 0.0, pitch: -MAX_PITCH, distance: 4.0, ..OrbitState::default() };
+        assert_eq!(blend_orbit(&a, &b, 0.0), a, "la cámara 3D se restaura bit a bit");
+        assert_eq!(blend_orbit(&a, &b, 1.0), b);
+    }
+
+    /// GARANTIZA: el easing es MONÓTONO no decreciente en [0, 1], fija los
+    /// extremos y satura fuera de rango.
+    #[test]
+    fn easing_is_monotone_with_fixed_endpoints() {
+        assert_eq!(ease_smoothstep(0.0), 0.0);
+        assert_eq!(ease_smoothstep(1.0), 1.0);
+        assert_eq!(ease_smoothstep(-2.0), 0.0, "satura por debajo");
+        assert_eq!(ease_smoothstep(3.0), 1.0, "satura por encima");
+        let mut prev = 0.0;
+        for i in 0..=100 {
+            let e = ease_smoothstep(i as f64 / 100.0);
+            assert!(e >= prev, "easing no monótono en t = {}", i as f64 / 100.0);
+            prev = e;
+        }
+    }
+
+    /// GARANTIZA: la máquina de estados — arranca asentada en 3D, Tab inicia
+    /// la transición hacia 2D, avanza hasta asentarse en 2D (blend = 1) y el
+    /// ciclo inverso vuelve a asentarse en 3D (blend = 0).
+    #[test]
+    fn state_machine_full_cycle() {
+        let mut t = ViewTransition::new(0.3);
+        assert!(t.is_settled_3d() && !t.is_transitioning());
+        assert_eq!(t.blend(), 0.0);
+
+        t.toggle();
+        assert_eq!(t.target(), ViewMode::TwoD);
+        t.advance(0.1);
+        assert!(t.is_transitioning());
+        assert!(t.blend() > 0.0 && t.blend() < 1.0);
+        for _ in 0..10 {
+            t.advance(0.1);
+        }
+        assert!(t.is_settled_2d(), "duración cumplida ⇒ asentada en 2D");
+        assert_eq!(t.blend(), 1.0);
+        t.advance(1.0);
+        assert!(t.is_settled_2d(), "asentada: avanzar más no la mueve");
+
+        t.toggle();
+        for _ in 0..10 {
+            t.advance(0.1);
+        }
+        assert!(t.is_settled_3d(), "el ciclo inverso vuelve a 3D");
+        assert_eq!(t.blend(), 0.0);
+    }
+
+    /// GARANTIZA: conmutar A MITAD de transición no corrompe el destino — el
+    /// avance se invierte desde el punto actual (sin saltos: el blend queda
+    /// donde estaba) y termina asentado en la vista original.
+    #[test]
+    fn toggle_mid_transition_reverses_without_jump() {
+        let mut t = ViewTransition::new(1.0);
+        t.toggle(); // 3D → 2D
+        t.advance(0.4);
+        let blend_before = t.blend();
+        assert!(blend_before > 0.0 && blend_before < 1.0);
+
+        t.toggle(); // invierte a mitad: 2D → 3D
+        assert_eq!(t.blend(), blend_before, "invertir no salta el blend");
+        t.advance(0.1);
+        assert!(t.blend() < blend_before, "ahora retrocede hacia 3D");
+        for _ in 0..10 {
+            t.advance(0.2);
+        }
+        assert!(t.is_settled_3d(), "termina asentada en 3D, no en un destino corrupto");
+        assert_eq!(t.blend(), 0.0);
+        // Duración no positiva: conmutación instantánea sin NaN.
+        let mut instant = ViewTransition::new(0.0);
+        instant.toggle();
+        instant.advance(0.0);
+        assert!(instant.is_settled_2d());
+    }
+
+    /// GARANTIZA: el estado de verdad SOBREVIVE un ciclo completo 3D→2D→3D —
+    /// la transición no toca el modelo (posición fraccional y FoldState
+    /// idénticos) ni la selección/hover, y el blend final reproduce las
+    /// posiciones 3D exactas.
+    #[test]
+    fn full_cycle_preserves_selection_and_fold_state() {
+        let mut model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        model.set_fraction(0.37);
+        let fraction = model.fraction();
+        let position = model.position();
+        let angles = model.current_fold_state().fold_angles.clone();
+        let positions_3d = model.current_positions();
+
+        let mut selection = SelectionState::default();
+        selection.click(Some(PickTarget::Vertex(4)), false);
+        selection.click(Some(PickTarget::Crease(2)), true);
+        selection.set_hover(Some(PickTarget::Vertex(1)));
+        let selection_before = selection.clone();
+
+        // Ciclo completo 3D→2D→3D: la transición SOLO produce blends; ni el
+        // modelo ni la selección participan.
+        let mut t = ViewTransition::new(0.2);
+        t.toggle();
+        while !t.is_settled_2d() {
+            t.advance(0.05);
+            let _ = blend_positions(
+                &model.current_positions(),
+                &flat_layout_positions(&model.cp),
+                t.blend(),
+            );
+        }
+        // En 2D el render es el layout de papel, de solo lectura.
+        let layout = flat_layout_positions(&model.cp);
+        assert_eq!(
+            blend_positions(&model.current_positions(), &layout, t.blend()),
+            layout,
+            "asentada en 2D ⇒ layout de papel exacto"
+        );
+        assert!(layout.iter().all(|p| p.y == 0.0), "el patrón 2D vive en el plano del papel");
+        t.toggle();
+        while !t.is_settled_3d() {
+            t.advance(0.05);
+        }
+
+        assert_eq!(model.fraction(), fraction, "la posición fraccional sobrevive");
+        assert_eq!(model.position(), position);
+        assert_eq!(model.current_fold_state().fold_angles, angles, "FoldState intacto");
+        assert_eq!(
+            blend_positions(&model.current_positions(), &layout, t.blend()),
+            positions_3d,
+            "de vuelta en 3D las posiciones son EXACTAMENTE las de antes"
+        );
+        assert_eq!(selection, selection_before, "selección y hover intactos");
+    }
+
+    /// GARANTIZA: la cámara cenital encuadra el layout 2D mirando desde
+    /// arriba (pitch en el tope) y conserva el yaw pedido.
+    #[test]
+    fn top_down_orbit_frames_layout() {
+        let model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        let layout = flat_layout_positions(&model.cp);
+        let orbit = top_down_orbit(&layout, 0.6, std::f32::consts::FRAC_PI_4, 16.0 / 9.0);
+        assert_eq!(orbit.pitch, -MAX_PITCH, "vista cenital");
+        assert_eq!(orbit.yaw, 0.6, "conserva el yaw para no girar de más");
+        let (min, max) = crate::camera_controller::aabb(&layout).unwrap();
+        let center = (min + max) * 0.5;
+        assert!((orbit.target - center).length() < 1e-5, "encuadra el centro del patrón");
+        assert!(orbit.eye().y > 0.0, "la cámara queda por encima del papel");
+    }
+}
