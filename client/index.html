@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Origami Patterns — visor 3D</title>
+
+    <!--
+      Fase 3.4: glue de Trunk para el binario wasm de `client`. `data-trunk`
+      + `rel="rust"` le dice a Trunk que compile el Cargo.toml de este
+      directorio a wasm32-unknown-unknown, genere el JS de wasm-bindgen y lo
+      inyecte aquí. No se declara `data-bin`: el crate solo tiene un target
+      binario (`client/src/main.rs`), así que Trunk lo detecta solo.
+    -->
+    <link data-trunk rel="rust" href="Cargo.toml" />
+
+    <style>
+      :root {
+        color-scheme: light dark;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #101014;
+      }
+
+      /*
+        Bevy (bevy_winit, feature "webgl2") crea su propio <canvas> en tiempo
+        de ejecución y lo añade al <body> si no se configura un selector
+        explícito en el WindowPlugin — por eso no hay un <canvas> declarado
+        a mano aquí. Esta regla lo estira a pantalla completa en cuanto
+        aparece.
+      */
+      canvas {
+        display: block;
+        width: 100vw;
+        height: 100vh;
+      }
+    </style>
+  </head>
+  <body></body>
+</html>

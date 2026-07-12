@@ -1,0 +1,102 @@
+# client — visor 3D (Bevy)
+
+Visor 3D interactivo de crease patterns rígidamente plegables (Bevy 0.18,
+`default-features = false`). Arquitectura y módulos: ver el doc-comment de
+[`src/lib.rs`](src/lib.rs).
+
+## Build nativo (desarrollo/tests)
+
+```sh
+cargo run -p client      # ventana nativa
+cargo test -p client     # 84 tests, lógica pura sin ventana
+```
+
+## Deploy web estático (WASM) — Fase 3.4
+
+El crate compila a `wasm32-unknown-unknown` para desplegarse como sitio
+estático (sin backend propio; el `ai-service` se consume aparte vía HTTP).
+El bundling lo hace [Trunk](https://trunkrs.dev/), que compila el crate a
+wasm, genera el glue de `wasm-bindgen` e inyecta ambos en `index.html`.
+
+### Requisitos (una vez)
+
+```sh
+rustup target add wasm32-unknown-unknown   # si no está ya instalado
+cargo install trunk
+```
+
+### Servir en local (con recarga en caliente)
+
+Desde `client/` (donde viven `index.html` y `Trunk.toml`):
+
+```sh
+cd client
+trunk serve
+```
+
+Sirve en `http://127.0.0.1:8080` y reconstruye al detectar cambios en
+`src/`.
+
+### Build de deploy
+
+```sh
+cd client
+trunk build --release
+```
+
+Genera `client/dist/`: `index.html` + el `.wasm` optimizado + el JS de
+`wasm-bindgen`. Ese directorio `dist/` es el artefacto a desplegar en
+cualquier hosting estático (GitLab Pages, Netlify, S3+CloudFront, nginx
+sirviendo un directorio, etc.) — no requiere servidor con estado ni
+runtime de Node/Rust en producción.
+
+### Notas de la portabilidad WASM (Fase 3.4)
+
+- **Features de Bevy por target**: `client/Cargo.toml` bifurca las features
+  de Bevy. La tabla `[dependencies.bevy]` (sin condición de target) trae el
+  set común; `multi_threaded` se añade SOLO en nativo
+  (`cfg(not(target_arch = "wasm32"))`, pools de hilos vía `std::thread` +
+  atomics, no soportado en `wasm32-unknown-unknown` sin atomics) y
+  `webgl2` SOLO en wasm (`cfg(target_arch = "wasm32")`, backend de render
+  WebGL2 — imprescindible para pintar en el navegador).
+  IMPORTANTE: la tabla base de `bevy` en `[dependencies]` no es cosmética —
+  los derive macros de Bevy (`#[derive(Resource)]`, etc.) detectan la ruta
+  del crate (`bevy::ecs` vs. `bevy_ecs` crudo) inspeccionando en tiempo de
+  compilación únicamente las tablas `[dependencies]`/`[dev-dependencies]`
+  del `Cargo.toml` (`BevyManifest` en `bevy_macro_utils`). Si `bevy`
+  viviera solo en tablas `[target.'cfg(...)'.dependencies]`, esa detección
+  falla y el build revienta con "unresolved module or unlinked crate
+  `bevy_ecs`" en cualquier target, incluido el nativo.
+- **`getrandom` en wasm**: `data` arrastra `rand 0.8` → `getrandom 0.2`, que
+  en `wasm32-unknown-unknown` no compila sin un backend explícito. Se
+  declara `getrandom = { version = "0.2", features = ["js"] }` solo para el
+  target wasm (delega en `crypto.getRandomValues` del navegador).
+- **Fixtures**: se embeben con `include_str!` — no hay lectura de
+  filesystem en runtime, así que no necesitan tratamiento especial en wasm.
+- **Entry point**: `client/src/main.rs` ya existía como binario nativo
+  (`App::new().add_plugins(DefaultPlugins...).add_plugins(ClientPlugin).run()`);
+  se reutiliza tal cual para wasm — Bevy (vía `bevy_winit` + `webgl2`)
+  crea el `<canvas>` en el navegador y maneja el bucle de eventos sin
+  necesidad de un `main` diferenciado por target.
+
+## CI (propuesta)
+
+Puerta ligera que valida SOLO que el crate compila a wasm (no requiere
+`trunk` ni genera artefactos de deploy — eso queda para un pipeline de
+deploy aparte). Pensada para añadirse como job nuevo en `.gitlab-ci.yml`,
+en el stage `test` junto a `engine:test`:
+
+```yaml
+client:wasm-build:
+  stage: test
+  image: rust:latest
+  cache:
+    key: cargo-cache
+    paths:
+      - target/
+      - .cargo/registry/
+  before_script:
+    - rustup target add wasm32-unknown-unknown
+  script:
+    - cargo build --target wasm32-unknown-unknown -p client
+```

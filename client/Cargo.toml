@@ -27,12 +27,29 @@ serde_json = "1"
 # deploy WASM (Fase 3) usará las features "webgl2"/"webgpu".
 # Bevy 0.18 y no 0.19: la 0.19 exige rustc ≥ 1.95 y la toolchain del proyecto
 # es 1.94.1; 0.18 es la última estable compatible.
+#
+# Fase 3.4: el set de features se bifurca por target, PERO la entrada base
+# de `bevy` en `[dependencies]` (features comunes a ambos targets) debe
+# seguir existiendo aquí sin condición de target. Motivo NO obvio: los
+# derive macros de Bevy (`#[derive(Resource)]`, etc.) resuelven la ruta del
+# crate (`bevy::ecs` vs `bevy_ecs` crudo) inspeccionando en tiempo de
+# compilación las tablas `[dependencies]`/`[dev-dependencies]` del propio
+# Cargo.toml (`BevyManifest::maybe_get_path` en `bevy_macro_utils`) — SOLO
+# esas dos tablas, nunca `[target.'cfg(...)'.dependencies]`. Si `bevy`
+# viviera ÚNICAMENTE en tablas target-specific, esa detección falla, el
+# macro genera `::bevy_ecs` (ruta cruda) y el build revienta con "unresolved
+# module or unlinked crate `bevy_ecs`" en TODOS los `#[derive(Resource)]`,
+# incluso en el target nativo. Por eso: base común aquí, y las tablas
+# target-specific de abajo solo AÑADEN la feature diferencial vía
+# unificación de features de Cargo (mismo paquete, mismo `version`,
+# `default-features = false` en las tres declaraciones — no hay fuga de
+# features entre targets, solo unión aditiva de la lista declarada en cada
+# tabla que aplique al target activo).
 [dependencies.bevy]
 version = "0.18"
 default-features = false
 features = [
     "std",
-    "multi_threaded",
     "bevy_asset",
     "bevy_window",
     "bevy_winit",
@@ -45,3 +62,25 @@ features = [
     # el backend Rust puro es el WASM-compatible (zstd_c enlaza C nativo).
     "zstd_rust",
 ]
+
+# Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
+# sin atomics — por eso NO va en la tabla común de arriba.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies.bevy]
+version = "0.18"
+default-features = false
+features = ["multi_threaded"]
+
+# WASM: backend de render WebGL2, imprescindible para pintar en el navegador
+# (sin backend de render wasm no dibuja nada). No lleva `multi_threaded`.
+[target.'cfg(target_arch = "wasm32")'.dependencies.bevy]
+version = "0.18"
+default-features = false
+features = ["webgl2"]
+
+# `data` arrastra `rand 0.8` → `getrandom 0.2`, que en wasm32-unknown-unknown
+# no compila sin declarar backend explícito. El feature "js" delega en
+# `crypto.getRandomValues` del navegador; es una dep transitiva de
+# compilación (getrandom no se usa directamente en /client), no afecta al
+# build nativo.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

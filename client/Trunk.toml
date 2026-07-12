@@ -1,0 +1,21 @@
+# Fase 3.4: config de Trunk para el deploy web estático del visor 3D.
+# Se ejecuta desde `client/` (mismo directorio que `index.html` y
+# `Cargo.toml`), así que Trunk resuelve el crate `client` directamente sin
+# necesidad de `--config` ni rutas relativas adicionales.
+
+[build]
+target = "index.html"
+dist = "dist"
+# El release de deploy usa --release (ver README); aquí se deja el default
+# (dev) para que `trunk serve` sin flags siga siendo rápido en iteración.
+release = false
+
+[watch]
+# No re-triggerear el build por artefactos de compilación ni por el propio
+# dist generado.
+ignore = ["../target", "dist"]
+
+[serve]
+address = "127.0.0.1"
+port = 8080
+open = false
