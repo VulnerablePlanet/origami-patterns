@@ -140,3 +140,17 @@ sistemáticamente; por eso ambos presets son tiras o la grilla mínima 2×2.
 Pendiente (no bloqueante) para deploy real: validar el bundle de `trunk`
 end-to-end (la compilación WASM sí está verificada; `trunk` no está en el
 entorno de desarrollo).
+
+- [x] 3.5 Integración EN VIVO cliente WASM ↔ ai-service: el cliente llama
+      `POST /infer` (tecla `G`), re-valida LOCALMENTE cada candidato del VAE
+      contra el engine (misma frontera de confianza que 2.8, ahora sobre red:
+      un params que expande a un CP inválido se descarta aunque venga del
+      endpoint) y muestra el resultado reutilizando el camino de documento-nuevo.
+      Fetch cross-platform con `ehttp` (nativo + WASM); resultado async→ECS vía
+      canal `mpsc` (único system consumidor). CORS permisivo (`tower-http`) en el
+      `/infer` para el fetch cross-origin del navegador. Cierra el lazo del MVP
+      (IA genera → validación dura local → visualización). 88 tests de `client`
+      + 7 de `ai-service` en verde; `cargo build --target wasm32 -p client`
+      compila con `ehttp`. `INFERENCE_ENDPOINT` es constante fija (deploy real:
+      mismo-origen o URL inyectada). PostgreSQL sigue sin conectarse (persistir
+      sesiones/candidatos queda como siguiente eje de integración).
