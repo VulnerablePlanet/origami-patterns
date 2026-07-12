@@ -15,9 +15,18 @@ thiserror = "2"
 rand = "0.8"
 rand_chacha = "0.3"
 clap = { version = "4", features = ["derive"] }
+# Endpoint HTTP de inferencia (Fase 3.2). Features mínimas de tokio: runtime
+# multi-hilo para servir, macros para `#[tokio::main]`/`#[tokio::test]`, net
+# para el listener TCP.
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
 approx = "0.5"
+# `oneshot` para tests de integración del router sin abrir puertos reales.
+tower = { version = "0.5", features = ["util"] }
+# Lectura del body de las respuestas en los tests HTTP.
+http-body-util = "0.1"
 
 [[bin]]
 name = "train"
@@ -26,3 +35,7 @@ path = "src/bin/train.rs"
 [[bin]]
 name = "sample"
 path = "src/bin/sample.rs"
+
+[[bin]]
+name = "serve"
+path = "src/bin/serve.rs"

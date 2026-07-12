@@ -4,4 +4,5 @@
 // runtime). La expansión a CP y la validación de Fase 0 pertenecen al motor.
 
 pub mod dataset;
+pub mod http;
 pub mod vae;
