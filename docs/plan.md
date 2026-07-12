@@ -103,6 +103,40 @@ Pendiente conocido para Fase 3: exponer `engine::loop_residual(cp, state)`
 para asserts directos de clientes (hoy se certifica indirectamente vía el
 gate de `project_to_valid_configuration`).
 
-## Fase 3 — MVP web deployable → issue #4
+## Fase 3 — MVP web deployable (COMPLETADA) → issue #4
 Selección de domo/puente predefinidos → CP validado + animación de plegado;
 mesh custom después. Deploy: WASM estático + ai-service + PostgreSQL.
+- [x] 3.0 (REFACTOR) `engine::loop_residual(cp, state) -> f64` público: extrae el
+      residuo de cierre de lazos que ya usaba `project_to_valid_configuration`
+      para que los clientes CERTIFIQUEN un `FoldState` directamente (pendiente
+      conocido de Fase 2). Invariante testeado: coincide con el gate
+      `InvalidStartState` del proyector.
+- [x] 3.1 Esquema PostgreSQL en `/db` (shapes, crease_patterns,
+      generation_sessions): migraciones up/down + seed idempotente. CHECK de
+      dominio (`session_requires_vae`, params JSONB longitud 8, cp con
+      vertices/creases/faces). Verificado contra PostgreSQL 18 real.
+- [x] 3.2 Endpoint HTTP de inferencia en `/ai-service` (axum): `GET /health`,
+      `POST /infer` → vectores de params del VAE. UNTRUSTED por diseño: devuelve
+      SOLO params, NO expande ni valida (sin dependencia de `engine`/`data`); la
+      frontera de confianza vive en el cliente. Trait `ParamSampler` inyectable
+      → tests headless con `tower::oneshot`.
+- [x] 3.3 Selección domo/puente en `/client`: vectores de la gramática CURADOS
+      y DERIVADOS empíricamente (huella plegada medida — puente alargado x/y≈2.9,
+      domo compacto x/y≈1.1, ambos validados y con `loop_residual ≤ 1e-9`) +
+      animación de plegado (`fold_animation.rs`, máquina pura estilo 2.6, produce
+      solo la fracción; extremos bit-exactos). HONESTO: formas Miura curadas, no
+      aproximación de superficie (diseño inverso genérico fuera de alcance).
+- [x] 3.4 Empaquetado WASM del cliente: `client` compila a
+      `wasm32-unknown-unknown` (features de Bevy por target — `webgl2` en wasm
+      sin `multi_threaded`; `getrandom` js) sin regresión nativa; `index.html` +
+      `Trunk.toml` para deploy estático.
+
+DoD CUMPLIDO: `cargo test --workspace` en verde (~156 tests), clippy
+`-D warnings` limpio, y `cargo build --target wasm32-unknown-unknown -p client`
+compila. CI ampliado con `client:wasm-build` (puerta de compatibilidad WASM) y
+`db:migrate` (migraciones contra `postgres:16`). Descubrimiento reafirmado en
+código real: las mallas 2-D densas (≥3×3 interiores) fallan `rigid_foldability`
+sistemáticamente; por eso ambos presets son tiras o la grilla mínima 2×2.
+Pendiente (no bloqueante) para deploy real: validar el bundle de `trunk`
+end-to-end (la compilación WASM sí está verificada; `trunk` no está en el
+entorno de desarrollo).

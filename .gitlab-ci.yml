@@ -13,3 +13,46 @@ engine:test:
       - .cargo/registry/
   script:
     - cargo test --workspace
+
+# Fase 3.4: puerta de compatibilidad WASM del cliente. Valida SOLO que el crate
+# `client` compila a wasm32-unknown-unknown (deploy estático del visor 3D); no
+# requiere `trunk` ni genera artefactos de deploy — eso es un pipeline aparte.
+client:wasm-build:
+  stage: test
+  image: rust:latest
+  cache:
+    key: cargo-cache
+    paths:
+      - target/
+      - .cargo/registry/
+  before_script:
+    - rustup target add wasm32-unknown-unknown
+  script:
+    - cargo build --target wasm32-unknown-unknown -p client
+
+# Fase 3.1: aplica las migraciones y el seed de `/db` contra un PostgreSQL
+# efímero y falla si algún `psql` retorna error. `ON_ERROR_STOP=1` convierte
+# cualquier error de SQL en fallo de job; también corre la migración `down`
+# como prueba de que la reversa es simétrica. Solo se dispara si cambia `db/`.
+db:migrate:
+  stage: test
+  image: postgres:16
+  services:
+    - postgres:16
+  variables:
+    POSTGRES_DB: origami_ci
+    POSTGRES_USER: origami
+    POSTGRES_PASSWORD: origami
+    # En jobs de GitLab CI el hostname del service es el nombre del servicio.
+    PGHOST: postgres
+    PGUSER: origami
+    PGPASSWORD: origami
+    PGDATABASE: origami_ci
+  script:
+    - until pg_isready -h "$PGHOST" -U "$PGUSER"; do sleep 1; done
+    - psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.up.sql
+    - psql -v ON_ERROR_STOP=1 -f db/seed.sql
+    - psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql
+  rules:
+    - changes:
+        - db/**/*
