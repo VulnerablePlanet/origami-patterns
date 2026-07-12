@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::camera_controller::OrbitState;
+use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, MeshBuffers};
@@ -96,9 +97,14 @@ pub enum ActiveGesture {
 pub struct GestureRes(pub ActiveGesture);
 
 /// Último feedback del drag proyectado (achieved_ratio, colisión), para el
-/// overlay; el resaltado de caras en colisión es 2.5 y NO se dibuja aquí.
+/// overlay de la barra de ratio.
 #[derive(Resource, Default)]
 pub struct DragFeedbackRes(pub Option<DragFeedback>);
+
+/// Resaltado de las caras en colisión inminente (2.5): estado puro en
+/// `collision_feedback`, alimentado con los `collision_warning` del gesto.
+#[derive(Resource, Default)]
+pub struct CollisionHighlightRes(pub CollisionHighlight);
 
 pub struct ClientPlugin;
 
@@ -110,6 +116,7 @@ impl Plugin for ClientPlugin {
         app.init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()
+            .init_resource::<CollisionHighlightRes>()
             .add_systems(Startup, setup)
             .add_systems(
                 Update,
@@ -279,10 +286,13 @@ fn interaction_input(
     selection: Res<SelectionRes>,
     mut gesture: ResMut<GestureRes>,
     mut feedback: ResMut<DragFeedbackRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
 ) {
     if buttons.just_released(MouseButton::Left) {
         if !matches!(gesture.0, ActiveGesture::None) {
             gesture.0 = ActiveGesture::None;
+            // Fin del gesto: la advertencia de colisión muere con él (2.5).
+            highlight.0.clear();
         }
         return;
     }
@@ -400,6 +410,9 @@ fn interaction_input(
                             "drag proyectado: achieved_ratio {:.3}, residuo {:.2e}",
                             fb.achieved_ratio, fb.loop_residual
                         );
+                        // 2.5: alimenta el resaltado de caras con la
+                        // advertencia (o su ausencia) de ESTE paso.
+                        highlight.0.observe(fb.collision);
                         if let Some((a, b)) = fb.collision {
                             // El frenado ya viene aplicado del engine; aquí
                             // solo se avisa (una vez por gesto), sin empujar
@@ -420,6 +433,7 @@ fn interaction_input(
                 Err(err) => {
                     warn!("proyección rechazada: {err}");
                     gesture.0 = ActiveGesture::None;
+                    highlight.0.clear();
                 }
             }
         }
@@ -643,13 +657,15 @@ fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
 /// Dibuja creases (montaña/valle/borde con colores distintos) y vértices,
 /// con highlight de hover (amarillo) y selección (naranja), más el anillo del
 /// gizmo de rotación de la crease seleccionada (2.3), el slider de % de
-/// plegado y la barra de feedback de `achieved_ratio` del drag (2.4).
+/// plegado, la barra de feedback de `achieved_ratio` del drag (2.4) y el
+/// resaltado rojo de las caras en colisión inminente (2.5).
 #[allow(clippy::too_many_arguments)]
 fn draw_overlay(
     model: Res<FoldModelRes>,
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
     feedback: Res<DragFeedbackRes>,
+    highlight: Res<CollisionHighlightRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform, &Projection)>,
     mut gizmos: Gizmos,
@@ -718,7 +734,7 @@ fn draw_overlay(
 
     // Feedback del drag proyectado: barra vertical sobre el vértice arrastrado
     // cuya longitud es el achieved_ratio (verde = delta factible, rojo =
-    // infactible) y marca roja si el engine frenó por colisión inminente.
+    // infactible).
     if let (ActiveGesture::VertexDrag { vertex, .. }, Some(fb)) = (gesture.0, feedback.0) {
         let p = positions[vertex];
         let ratio = fb.achieved_ratio as f32;
@@ -729,8 +745,28 @@ fn draw_overlay(
             base + Vec3::Y * (RATIO_BAR_LENGTH * ratio),
             Color::srgb(1.0 - ratio, ratio, 0.15),
         );
-        if fb.collision.is_some() {
-            gizmos.sphere(p, VERTEX_GIZMO_RADIUS * 2.5, Color::srgb(1.0, 0.1, 0.1));
+    }
+
+    // 2.5: resaltado en rojo de las DOS caras en colisión inminente mientras
+    // el engine mantenga la advertencia (el frenado ya viene aplicado del
+    // engine; esto solo lo visualiza). Contorno + diagonales al centroide,
+    // distinguible desde cualquier ángulo.
+    if let Some((face_a, face_b)) = highlight.0.highlighted() {
+        let red = Color::srgb(1.0, 0.1, 0.1);
+        for face in [face_a, face_b] {
+            let Some(f) = model.0.cp.faces.get(face) else {
+                continue;
+            };
+            let outline = collision_feedback::face_outline(&f.vertices, &positions);
+            if outline.len() < 2 {
+                continue;
+            }
+            let centroid =
+                outline[..outline.len() - 1].iter().sum::<Vec3>() / (outline.len() - 1) as f32;
+            for p in &outline[..outline.len() - 1] {
+                gizmos.line(*p, centroid, red);
+            }
+            gizmos.linestrip(outline, red);
         }
     }
 }
