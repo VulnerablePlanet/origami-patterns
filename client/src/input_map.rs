@@ -12,6 +12,12 @@
 //! | Seleccionar        | LMB (sin Alt)              | LMB (sin Alt)         | LMB (sin Alt)           |
 //! | Multiselección     | Shift+LMB                  | Shift+LMB             | Shift+LMB               |
 //! | Cambiar preset     | F1 / F2 / F3               | F1 / F2 / F3          | F1 / F2 / F3            |
+//! | Candidato ant/sig  | PageUp / PageDown          | PageUp / PageDown     | PageUp / PageDown       |
+//!
+//! Otras teclas globales (fuera de los presets): Tab conmuta la vista 3D↔2D
+//! (2.6), ←/→ recorren la trayectoria, Ctrl+Z / Ctrl+Y deshacen/rehacen (2.7)
+//! y PageUp/PageDown ciclan los candidatos validados del ai-service (2.8) —
+//! elegidas precisamente por no colisionar con nada de lo anterior.
 //!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
 //! de botones/modificadores y preguntan a este módulo qué acción de cámara
@@ -96,6 +102,13 @@ pub fn selection_click_allowed(preset: InputPreset, p: PointerState) -> bool {
     p.left && !p.alt && !p.middle
 }
 
+/// Delta de índice del ciclado de candidatos (2.8): PageUp = anterior (−1),
+/// PageDown = siguiente (+1). Pulsar ambas en el mismo frame se anula (0):
+/// no hay dirección preferente.
+pub fn candidate_cycle_delta(prev_pressed: bool, next_pressed: bool) -> isize {
+    isize::from(next_pressed) - isize::from(prev_pressed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,6 +149,16 @@ mod tests {
         assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Pan);
         assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Orbit);
         assert_eq!(drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+    }
+
+    /// GARANTIZA: el ciclado de candidatos es puro y sin dirección preferente
+    /// (PageDown avanza, PageUp retrocede, ambas a la vez se anulan).
+    #[test]
+    fn candidate_cycle_delta_mapping() {
+        assert_eq!(candidate_cycle_delta(false, false), 0);
+        assert_eq!(candidate_cycle_delta(false, true), 1);
+        assert_eq!(candidate_cycle_delta(true, false), -1);
+        assert_eq!(candidate_cycle_delta(true, true), 0, "ambas teclas se anulan");
     }
 
     /// GARANTIZA: un click izquierdo "limpio" nunca es acción de cámara en

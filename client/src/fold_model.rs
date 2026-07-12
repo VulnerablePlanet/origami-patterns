@@ -77,6 +77,13 @@ impl FoldModel {
     /// Carga un CP desde JSON y resuelve su trayectoria de plegado completa.
     pub fn from_json(json: &str) -> Result<Self, String> {
         let cp = CreasePattern::from_json_str(json).map_err(|e| e.to_string())?;
+        Self::from_cp(cp)
+    }
+
+    /// Monta el modelo desde un CP ya parseado (candidatos de 2.8: llegan
+    /// validados de `candidates`), resolviendo su trayectoria completa. Un
+    /// documento nuevo SIEMPRE arranca plano (posición 0 de la trayectoria).
+    pub fn from_cp(cp: CreasePattern) -> Result<Self, String> {
         let trajectory =
             bar_hinge_solve(&cp, &BarHingeConfig::default()).map_err(|e| e.to_string())?;
         if trajectory.frames.is_empty() {

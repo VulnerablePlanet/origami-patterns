@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
 use crate::camera_controller::OrbitState;
+use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
 use crate::fold_fraction;
@@ -129,6 +130,12 @@ pub struct SavedOrbitRes(pub Option<OrbitState>);
 #[derive(Resource)]
 pub struct HistoryRes(pub History<FoldSnapshot>);
 
+/// Candidatos del ai-service (2.8): conjunto puro en `candidates`, validado
+/// UNA vez en `setup` (nunca por frame). Solo contiene CPs que pasaron la
+/// validación local del engine; PageUp/PageDown ciclan el activo.
+#[derive(Resource)]
+pub struct CandidatesRes(pub CandidateSet);
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
@@ -150,6 +157,7 @@ impl Plugin for ClientPlugin {
                     view_toggle,
                     step_frame,
                     undo_redo,
+                    cycle_candidates,
                     interaction_input,
                     camera_input,
                     sync_camera_transform,
@@ -162,14 +170,30 @@ impl Plugin for ClientPlugin {
     }
 }
 
-/// Carga el fixture, resuelve la trayectoria y monta escena + cámara + luces.
+/// Carga y valida los candidatos (2.8), resuelve la trayectoria del activo y
+/// monta escena + cámara + luces. La validación local OBLIGATORIA de cada
+/// candidato ocurre aquí, UNA sola vez — nunca en el bucle de frames.
 fn setup(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
-    let model = FoldModel::from_json(fold_model::MIURA_3X3_JSON)
-        .expect("el fixture miura_3x3 debe cargar y resolver");
+    // Miura 3×3 como candidato 0 "de fábrica" + los 24 del VAE. TODOS pasan
+    // por `validate_crease_pattern`; lo descartado solo se loguea.
+    let candidates =
+        CandidateSet::with_builtin(fold_model::MIURA_3X3_JSON, candidates::CANDIDATES_JSONL);
+    info!(
+        "candidatos: {} validados, {} descartados ({} malformados, {} inválidos)",
+        candidates.len(),
+        candidates.discarded_total(),
+        candidates.discarded_malformed(),
+        candidates.discarded_invalid(),
+    );
+    let cp = candidates
+        .active_cp()
+        .expect("al menos el candidato de fábrica (Miura 3×3) debe validar")
+        .clone();
+    let model = FoldModel::from_cp(cp).expect("un candidato validado debe resolver trayectoria");
 
     let positions = model.current_positions();
     let triangles = fold_model::triangulate_fan(&model.cp);
@@ -209,6 +233,7 @@ fn setup(
     // Historial sembrado con el estado inicial (siempre hay un "actual").
     commands.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
     commands.insert_resource(FoldModelRes(model));
+    commands.insert_resource(CandidatesRes(candidates));
     commands.insert_resource(PaperMesh(mesh_handle));
     commands.insert_resource(PresetRes(InputPreset::default()));
 }
@@ -345,6 +370,64 @@ fn undo_redo(
     }
 }
 
+/// PageUp/PageDown ciclan (con wrap) entre los candidatos VALIDADOS (2.8).
+/// Cambiar de candidato es un DOCUMENTO NUEVO: la trayectoria se recalcula
+/// (`bar_hinge_solve` dentro de `FoldModel::from_cp`), el plegado arranca
+/// plano, y selección, hover, feedback de colisión e historial se limpian.
+/// Política ante estado transitorio: el cambio se BLOQUEA durante un gesto o
+/// fuera de la vista 3D asentada (mismo gate que `step_frame`/`undo_redo`) —
+/// la opción más simple y sin estados a medio morir.
+#[allow(clippy::too_many_arguments)]
+fn cycle_candidates(
+    keys: Res<ButtonInput<KeyCode>>,
+    transition: Res<ViewTransitionRes>,
+    gesture: Res<GestureRes>,
+    camera: Single<&Projection, With<Camera3d>>,
+    mut candidates: ResMut<CandidatesRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+    mut selection: ResMut<SelectionRes>,
+    mut feedback: ResMut<DragFeedbackRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
+    mut orbit: ResMut<OrbitRes>,
+) {
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    let delta = input_map::candidate_cycle_delta(
+        keys.just_pressed(KeyCode::PageUp),
+        keys.just_pressed(KeyCode::PageDown),
+    );
+    if delta == 0 {
+        return;
+    }
+    let cp = if delta > 0 { candidates.0.next() } else { candidates.0.prev() };
+    let Some(cp) = cp else {
+        return; // Conjunto vacío: no hay nada entre lo que ciclar.
+    };
+    // Ya validado en setup; solo puede fallar la resolución de trayectoria y
+    // esa la garantizó la propia validación (defensivo, no debería ocurrir).
+    match FoldModel::from_cp(cp.clone()) {
+        Ok(new_model) => {
+            info!(
+                "candidato {}/{} activo",
+                candidates.0.active_index() + 1,
+                candidates.0.len()
+            );
+            // Documento nuevo: estado de interacción e historial desde cero.
+            selection.0 = SelectionState::default();
+            feedback.0 = None;
+            highlight.0.clear();
+            history.0 = History::new(new_model.snapshot(), DEFAULT_CAPACITY);
+            // Reencuadre: el nuevo CP puede tener otro tamaño de grilla.
+            let (fov_y, aspect) = perspective_params(&camera);
+            orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
+            model.0 = new_model;
+        }
+        Err(err) => warn!("el candidato no resolvió trayectoria: {err}"),
+    }
+}
+
 /// Posiciones de RENDER de este frame: las del estado de plegado, mezcladas
 /// con el layout 2D del patrón según el blend de la transición de vista (2.6).
 /// El estado de verdad no participa: es solo salida visual.
@@ -362,8 +445,10 @@ fn display_positions(model: &FoldModel, transition: &ViewTransition) -> Vec<Vec3
 }
 
 /// Reescribe la malla del papel cuando el modelo cambió (flechas, gizmo de
-/// arco, slider o drag proyectado) o la transición de vista avanzó: ÚNICO
-/// punto que vuelca `FoldModel` en el asset de render.
+/// arco, slider, drag proyectado o CAMBIO de candidato) o la transición de
+/// vista avanzó: ÚNICO punto que vuelca `FoldModel` en el asset de render.
+/// Los índices también se reescriben: un candidato nuevo (2.8) puede tener
+/// otra topología (número de vértices y triángulos distinto).
 fn sync_paper_mesh(
     model: Res<FoldModelRes>,
     transition: Res<ViewTransitionRes>,
@@ -379,6 +464,7 @@ fn sync_paper_mesh(
     if let Some(mesh) = meshes.get_mut(&paper.0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
+        mesh.insert_indices(Indices::U32(buffers.indices));
     }
 }
 

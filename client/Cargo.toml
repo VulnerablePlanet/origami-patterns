@@ -8,6 +8,10 @@ description = "Cliente Bevy: visor 3D interactivo de crease patterns rígidament
 engine = { path = "../engine" }
 # Misma versión que el engine: el cliente consume sus Point3<f64> directamente.
 nalgebra = "0.33"
+# Parseo del JSONL de candidatos del ai-service (2.8). Solo serde_json: cada
+# línea se lee como `Value` y el CP pasa por la puerta de integridad del
+# engine (`CreasePattern::from_json_str`); no hace falta serde con derive.
+serde_json = "1"
 
 # Bevy con features MÍNIMAS para acortar la compilación: ventana + render 3D
 # (PBR) + gizmos. Sin audio, sin glTF, sin animación, sin UI (la UI llega en 2.4).
