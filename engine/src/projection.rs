@@ -260,6 +260,23 @@ pub fn project_to_valid_configuration(
     })
 }
 
+/// Residuo de cierre de lazos del estado `state` sobre el patrón `cp`: norma
+/// euclídea del vector de restricciones de holonomía (3 residuos por vértice
+/// interior) que ya usa internamente [`project_to_valid_configuration`].
+///
+/// Un estado rígidamente plegable EXACTO tiene residuo ≤
+/// [`ProjectionConfig::loop_residual_tolerance`] (1e-9 por defecto): es la misma
+/// cota que el gate de partida del proyector. Se expone para que los clientes
+/// CERTIFIQUEN DIRECTAMENTE la validez de un `FoldState` (candidato del VAE,
+/// endpoint de shape predefinida, snapshot de undo/redo) sin tener que provocar
+/// un `project_to_valid_configuration` y leer su rechazo por estado de partida.
+///
+/// Un CP sin vértices interiores no tiene restricciones de lazo: residuo 0.
+pub fn loop_residual(cp: &CreasePattern, state: &FoldState) -> f64 {
+    let interior: Vec<VertexId> = cp.interior_vertices().collect();
+    constraints(cp, &interior, &state.fold_angles).norm()
+}
+
 // ---------------------------------------------------------------------------
 // Núcleo factible del Jacobiano de cierre de lazos
 // ---------------------------------------------------------------------------

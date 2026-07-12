@@ -6,7 +6,9 @@
 use engine::bar_hinge::{bar_hinge_solve, reconstruct_positions, BarHingeConfig};
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::fold_state::FoldState;
-use engine::projection::{project_to_valid_configuration, DragRequest, ProjectionConfig};
+use engine::projection::{
+    loop_residual, project_to_valid_configuration, DragRequest, ProjectionConfig, ProjectionError,
+};
 use nalgebra::{Matrix3, Point2, Point3, Vector3};
 use proptest::prelude::*;
 
@@ -205,6 +207,93 @@ fn near_collision_produces_soft_braking() {
         let rest = (cp.vertices[crease.v1].position - cp.vertices[crease.v0].position).norm();
         let length = (positions[crease.v1] - positions[crease.v0]).norm();
         assert!(((length - rest) / rest).abs() < 1e-9);
+    }
+}
+
+/// (6) `loop_residual` certifica DIRECTAMENTE la validez de un estado: cada
+/// frame real de la trayectoria de `bar_hinge_solve` (rígidamente plegable por
+/// construcción) queda por debajo del gate 1e-9.
+#[test]
+fn loop_residual_below_gate_for_trajectory_frames() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let gate = ProjectionConfig::default().loop_residual_tolerance;
+    for frame in &traj.frames {
+        let state = FoldState {
+            fold_angles: frame.state.fold_angles.clone(),
+        };
+        let r = loop_residual(&cp, &state);
+        assert!(r <= gate, "frame válido con residuo {r:e} > gate {gate:e}");
+    }
+}
+
+/// (7) `loop_residual` DELATA un estado que no cierra los lazos: mover un único
+/// ángulo diédrico interior fuera de la trayectoria 1-GDL rompe la holonomía del
+/// vértice de grado 4 y el residuo sube muy por encima del gate.
+#[test]
+fn loop_residual_flags_invalid_state() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let mut angles = traj.frames[30].state.fold_angles.clone();
+    // Índice de la primera crease plegable: perturbarla sola saca al estado de la
+    // variedad de cierre de lazos (los otros ángulos ya no la compensan).
+    let fold_idx = cp
+        .creases
+        .iter()
+        .position(|c| c.assignment.is_fold())
+        .expect("el Miura tiene creases plegables");
+    angles[fold_idx] += 0.3;
+    let state = FoldState { fold_angles: angles };
+    let r = loop_residual(&cp, &state);
+    assert!(r > 1e-3, "estado inválido con residuo {r:e} demasiado bajo");
+}
+
+/// (8) Un CP sin vértices interiores no tiene restricciones de lazo: el residuo
+/// es 0 para CUALQUIER configuración de ángulos (el acordeón es 1-GDL sin lazos).
+#[test]
+fn loop_residual_zero_without_interior_vertices() {
+    let cp = accordion();
+    let state = FoldState {
+        fold_angles: vec![1.4, -0.7, 0.9, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+    };
+    assert_eq!(state.fold_angles.len(), cp.creases.len());
+    assert_eq!(loop_residual(&cp, &state), 0.0);
+}
+
+/// (9) Coherencia con el gate interno del proyector: `loop_residual` es la MISMA
+/// medida que decide `InvalidStartState`. Un estado aceptado como partida tiene
+/// residuo ≤ tolerancia; uno rechazado reporta EXACTAMENTE ese residuo.
+#[test]
+fn loop_residual_agrees_with_projector_start_gate() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let config = ProjectionConfig::default();
+    let probe = DragRequest {
+        vertex: 4,
+        desired_delta: Vector3::zeros(),
+    };
+
+    // Estado válido: aceptado como partida ⇒ residuo por debajo de la tolerancia.
+    let valid = flat_state(&cp);
+    assert!(loop_residual(&cp, &valid) <= config.loop_residual_tolerance);
+    assert!(project_to_valid_configuration(&cp, &valid, &probe, &config).is_ok());
+
+    // Estado inválido: el proyector lo rechaza y el residuo que reporta coincide
+    // con el que devuelve la API pública.
+    let mut angles = flat_state(&cp).fold_angles;
+    let fold_idx = cp
+        .creases
+        .iter()
+        .position(|c| c.assignment.is_fold())
+        .unwrap();
+    angles[fold_idx] = 0.5;
+    let invalid = FoldState { fold_angles: angles };
+    let residual = loop_residual(&cp, &invalid);
+    assert!(residual > config.loop_residual_tolerance);
+    match project_to_valid_configuration(&cp, &invalid, &probe, &config) {
+        Err(ProjectionError::InvalidStartState { residual: reported }) => {
+            assert!((reported - residual).abs() < 1e-15, "{reported:e} vs {residual:e}");
+        }
+        other => panic!("se esperaba InvalidStartState, se obtuvo {other:?}"),
     }
 }
 
