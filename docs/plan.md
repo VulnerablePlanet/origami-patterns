@@ -72,19 +72,36 @@ hallazgo clave: `bar_hinge_solve` solo certifica 1-GDL en tiras (fila o
 columna interior única) — las mallas densas son el residuo inválido del
 dataset y el VAE aprende a evitarlas (ver `docs/grammar-three-units.md` §6.3).
 
-## Fase 2 — Cliente Bevy/WASM + interacción 3D constraint-based → issue #3
+## Fase 2 — Cliente Bevy/WASM + interacción 3D constraint-based (COMPLETADA) → issue #3
 Adenda de interacción mapeada como tareas 2.0–2.8 en el issue:
-- 2.0 (PRECONDICIÓN) `project_to_valid_configuration` en `/engine`, validada
-  con `engine/tests/projection_test.rs` ANTES de cualquier gizmo/UI.
-- 2.1 Cámara estándar de industria: orbit (botón medio / Alt+izq), pan
-  (Shift+medio), zoom-to-cursor, frame selection; presets Blender/Maya/CAD.
-- 2.2 Picking con hover highlight; multiselección Shift+click.
-- 2.3 Gizmo de rotación restringido al eje de la bisagra (nunca gizmo libre).
-- 2.4 Drag por mínimos cuadrados sobre el Jacobiano + slider de % de plegado.
-- 2.5 Feedback Möller en tiempo real: resaltado + frenado suave.
-- 2.6 Vista dual 2D/3D con transición interpolada sin perder estado.
-- 2.7 Undo/redo sobre `FoldState`, nunca sobre transforms de Bevy.
-- 2.8 Integración con ai-service (validación local obligatoria).
+- [x] 2.0 (PRECONDICIÓN) `project_to_valid_configuration` en `/engine`, validada
+      con `engine/tests/projection_test.rs` ANTES de cualquier gizmo/UI.
+      Gauge de Kabsch + marcha predictor-corrector (holonomía π espuria).
+- [x] 2.1 Cámara estándar de industria: orbit (botón medio / Alt+izq), pan
+      (Shift+medio), zoom-to-cursor, frame selection; presets Blender/Maya/CAD.
+- [x] 2.2 Picking con hover highlight; multiselección Shift+click.
+- [x] 2.3 Gizmo de rotación restringido al eje de la bisagra (nunca gizmo
+      libre): lookup inverso sobre la trayectoria 1-GDL de `bar_hinge_solve`.
+- [x] 2.4 Drag por mínimos cuadrados sobre el Jacobiano + slider de % de
+      plegado; posición fraccional con procedencia y snap al gate 1e-9.
+- [x] 2.5 Feedback Möller en tiempo real: resaltado + frenado suave.
+- [x] 2.6 Vista dual 2D/3D con transición interpolada sin perder estado (la
+      transición solo produce posiciones de render; `FoldState` no participa).
+- [x] 2.7 Undo/redo sobre `FoldState`, nunca sobre transforms de Bevy
+      (snapshots con procedencia, granularidad de gesto, límite 100).
+- [x] 2.8 Integración con ai-service (validación local obligatoria): fixture
+      de 24 candidatos del VAE (pipeline reproducible de Fase 1.4) re-validados
+      TODOS localmente con `validate_crease_pattern` en el arranque — el flag
+      `valid` del archivo se ignora; ciclado PageUp/PageDown = documento nuevo.
+      Endpoint HTTP de inferencia diferido a Fase 3.
+
+DoD CUMPLIDO: 136 tests del workspace en verde (`cargo test --workspace`),
+clippy `-D warnings` limpio. Cliente con módulos puros headless-testables
+(sistemas Bevy como adaptadores delgados); el estado de verdad es
+`FoldState` + posición fraccional de la trayectoria, nunca transforms.
+Pendiente conocido para Fase 3: exponer `engine::loop_residual(cp, state)`
+para asserts directos de clientes (hoy se certifica indirectamente vía el
+gate de `project_to_valid_configuration`).
 
 ## Fase 3 — MVP web deployable → issue #4
 Selección de domo/puente predefinidos → CP validado + animación de plegado;
