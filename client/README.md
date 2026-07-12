@@ -41,8 +41,17 @@ Sirve en `http://127.0.0.1:8080` y reconstruye al detectar cambios en
 
 ```sh
 cd client
-trunk build --release
+# La URL del endpoint /infer del ai-service se fija en tiempo de build.
+# En un deploy mismo-origen (WASM y ai-service tras el mismo host/proxy):
+ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 ```
+
+`ORIGAMI_INFERENCE_ENDPOINT` (Fase 3.5) configura a qué URL llama la tecla `G`
+para pedir candidatos del VAE. Si se omite, el build usa el default de
+desarrollo (`http://127.0.0.1:8080/infer`). Se resuelve con `option_env!`, así
+que omitirla nunca rompe el build. Para producción, apúntala a la URL real del
+`ai-service` (típicamente `/infer` mismo-origen tras un reverse proxy, evitando
+así incluso el preflight CORS).
 
 Genera `client/dist/`: `index.html` + el `.wasm` optimizado + el JS de
 `wasm-bindgen`. Ese directorio `dist/` es el artefacto a desplegar en

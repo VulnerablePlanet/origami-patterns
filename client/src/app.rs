@@ -49,11 +49,17 @@ const ARC_MIN_RADIUS: f32 = 0.15;
 const ARC_SEGMENTS: usize = 64;
 /// Distancia rayo-anillo (unidades de mundo) que cuenta como agarre del gizmo.
 const ARC_PICK_TOLERANCE: f32 = 0.06;
-/// Endpoint del ai-service (Fase 3.2/3.5). Puerto de desarrollo por defecto;
-/// en producción se sirve desde el mismo origen (o una URL inyectada en
-/// tiempo de build) — el cliente solo necesita que responda el contrato de
-/// `ai-service/src/http.rs` (`POST /infer`).
-const INFERENCE_ENDPOINT: &str = "http://127.0.0.1:8080/infer";
+/// Endpoint del ai-service (Fase 3.2/3.5). Configurable en tiempo de BUILD vía
+/// la variable de entorno `ORIGAMI_INFERENCE_ENDPOINT` (p. ej. el deploy la
+/// fija a su URL mismo-origen: `ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build
+/// --release`); si no está definida, cae al puerto de desarrollo por defecto.
+/// El cliente solo necesita que responda el contrato de
+/// `ai-service/src/http.rs` (`POST /infer`). Se resuelve con `option_env!` (no
+/// `env!`) para que la ausencia de la variable NO rompa el build de desarrollo.
+const INFERENCE_ENDPOINT: &str = match option_env!("ORIGAMI_INFERENCE_ENDPOINT") {
+    Some(url) => url,
+    None => "http://127.0.0.1:8080/infer",
+};
 /// Candidatos pedidos por petición de generación en vivo (tecla `G`): pequeño
 /// y sensato para no saturar la UI de ciclado ni el `MAX_COUNT` del servicio.
 const INFERENCE_COUNT: usize = 12;
