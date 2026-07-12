@@ -15,8 +15,9 @@ use crate::camera_controller::OrbitState;
 use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
 use crate::fold_fraction;
-use crate::fold_model::{self, FoldModel, MeshBuffers};
+use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
 use crate::gizmo_arc::{self, HingeArc};
+use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::selection::SelectionState;
@@ -120,6 +121,14 @@ pub struct ViewTransitionRes(pub ViewTransition);
 #[derive(Resource, Default)]
 pub struct SavedOrbitRes(pub Option<OrbitState>);
 
+/// Historial de undo/redo (2.7) sobre snapshots de `FoldState` + posición
+/// fraccional + procedencia (NUNCA transforms de Bevy). Granularidad de
+/// GESTO: una entrada por gesto completado — drag de vértice, arrastre del
+/// gizmo, arrastre del slider o pulsación de flecha —, límite de
+/// [`DEFAULT_CAPACITY`] entradas.
+#[derive(Resource)]
+pub struct HistoryRes(pub History<FoldSnapshot>);
+
 pub struct ClientPlugin;
 
 impl Plugin for ClientPlugin {
@@ -140,6 +149,7 @@ impl Plugin for ClientPlugin {
                     switch_preset,
                     view_toggle,
                     step_frame,
+                    undo_redo,
                     interaction_input,
                     camera_input,
                     sync_camera_transform,
@@ -196,6 +206,8 @@ fn setup(
     commands.spawn((Camera3d::default(), Transform::default()));
 
     commands.insert_resource(OrbitRes(orbit));
+    // Historial sembrado con el estado inicial (siempre hay un "actual").
+    commands.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
     commands.insert_resource(FoldModelRes(model));
     commands.insert_resource(PaperMesh(mesh_handle));
     commands.insert_resource(PresetRes(InputPreset::default()));
@@ -226,6 +238,7 @@ fn view_toggle(
     mut saved: ResMut<SavedOrbitRes>,
     mut gesture: ResMut<GestureRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
+    mut history: ResMut<HistoryRes>,
 ) {
     if keys.just_pressed(KeyCode::Tab) {
         // La cámara 3D se guarda UNA vez por excursión a 2D (conmutar a mitad
@@ -235,10 +248,12 @@ fn view_toggle(
         }
         transition.0.toggle();
         // Un gesto en curso muere con el cambio de vista (la 2D es de solo
-        // lectura); su advertencia de colisión también.
+        // lectura); su advertencia de colisión también, y lo avanzado cuenta
+        // como gesto completado en el historial (2.7).
         if !matches!(gesture.0, ActiveGesture::None) {
             gesture.0 = ActiveGesture::None;
             highlight.0.clear();
+            history.0.push_if_changed(model.0.snapshot());
         }
     }
     if transition.0.is_transitioning() {
@@ -272,11 +287,13 @@ fn switch_preset(keys: Res<ButtonInput<KeyCode>>, mut preset: ResMut<PresetRes>)
 
 /// ←/→ retroceden/avanzan un frame de la trayectoria (desde una posición
 /// fraccional del gizmo/slider re-alinean con la rejilla; ver `fold_fraction`).
-/// Inactivo fuera de la vista 3D asentada (la 2D es de solo lectura).
+/// Inactivo fuera de la vista 3D asentada (la 2D es de solo lectura). Cada
+/// pulsación es un GESTO: registra una entrada de historial (2.7).
 fn step_frame(
     keys: Res<ButtonInput<KeyCode>>,
     transition: Res<ViewTransitionRes>,
     mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
 ) {
     if !transition.0.is_settled_3d() {
         return;
@@ -292,6 +309,40 @@ fn step_frame(
         return;
     }
     model.0.step(delta);
+    history.0.push_if_changed(model.0.snapshot());
+}
+
+/// Ctrl+Z deshace y Ctrl+Y (o Ctrl+Shift+Z) rehace (2.7), restaurando
+/// snapshots EXACTOS de `FoldState` + posición fraccional — nunca transforms.
+/// La granularidad de gesto la aportan quienes REGISTRAN (`step_frame`,
+/// `interaction_input`); aquí solo se navega. Inactivo durante un gesto o
+/// fuera de la vista 3D asentada.
+fn undo_redo(
+    keys: Res<ButtonInput<KeyCode>>,
+    gesture: Res<GestureRes>,
+    transition: Res<ViewTransitionRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+) {
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if !ctrl {
+        return;
+    }
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let z = keys.just_pressed(KeyCode::KeyZ);
+    let y = keys.just_pressed(KeyCode::KeyY);
+    if z && !shift {
+        if let Some(snapshot) = history.0.undo() {
+            model.0.restore(snapshot);
+        }
+    } else if y || (z && shift) {
+        if let Some(snapshot) = history.0.redo() {
+            model.0.restore(snapshot);
+        }
+    }
 }
 
 /// Posiciones de RENDER de este frame: las del estado de plegado, mezcladas
@@ -381,6 +432,7 @@ fn interaction_input(
     mut feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
+    mut history: ResMut<HistoryRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
     if !transition.0.is_settled_3d() {
@@ -389,8 +441,10 @@ fn interaction_input(
     if buttons.just_released(MouseButton::Left) {
         if !matches!(gesture.0, ActiveGesture::None) {
             gesture.0 = ActiveGesture::None;
-            // Fin del gesto: la advertencia de colisión muere con él (2.5).
+            // Fin del gesto: la advertencia de colisión muere con él (2.5) y
+            // el gesto COMPLETADO registra UNA entrada de historial (2.7).
             highlight.0.clear();
+            history.0.push_if_changed(model.0.snapshot());
         }
         return;
     }
@@ -530,8 +584,11 @@ fn interaction_input(
                 }
                 Err(err) => {
                     warn!("proyección rechazada: {err}");
+                    // El gesto termina abortado: lo avanzado hasta aquí es un
+                    // gesto completado a efectos de historial.
                     gesture.0 = ActiveGesture::None;
                     highlight.0.clear();
+                    history.0.push_if_changed(model.0.snapshot());
                 }
             }
         }

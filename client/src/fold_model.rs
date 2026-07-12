@@ -45,10 +45,32 @@ pub struct FoldModel {
     /// `true` si `state` proviene de interpolación lineal entre frames (no
     /// exactamente sobre la variedad de cierre de lazos).
     interpolated: bool,
+    /// `true` si `state` proviene de `project_to_valid_configuration` (válido
+    /// sobre la variedad, pero NO derivable de la posición fraccional): su
+    /// snapshot debe guardar los ángulos exactos (ver [`FoldSnapshot`]).
+    projected: bool,
     /// Crease de mayor recorrido angular en la trayectoria: parametriza el
     /// lookup inverso posición↔ángulo tras una proyección (es monótona por
     /// construcción: el solver la conduce por continuación).
     driving_crease: usize,
+}
+
+/// Instantánea EXACTA del estado de plegado para el undo/redo de 2.7 (siempre
+/// sobre `FoldState` + posición fraccional, NUNCA sobre transforms de Bevy).
+///
+/// Política de snapshots (la misma política de snap del inicio de drag): los
+/// estados de trayectoria/scrubbing NO guardan ángulos interpolados crudos —
+/// violarían el gate 1e-9 del engine como estado de partida — sino la posición
+/// fraccional, y la restauración los re-deriva por el MISMO camino validado
+/// (`set_position`), preservando la procedencia exacto/interpolado. Los
+/// estados proyectados se guardan con sus ángulos EXACTOS (ya válidos < 1e-9).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FoldSnapshot {
+    /// Estado derivable de la trayectoria (frame exacto o scrubbing).
+    Trajectory { position: f64 },
+    /// Estado proyectado por el engine: ángulos exactos + posición fraccional
+    /// re-sincronizada (la que dejó `adopt_projected_state`).
+    Projected { state: FoldState, position: f64 },
 }
 
 impl FoldModel {
@@ -62,7 +84,15 @@ impl FoldModel {
         }
         let driving_crease = driving_crease_of(&trajectory);
         let state = trajectory.frames[0].state.clone();
-        Ok(Self { cp, trajectory, position: 0.0, state, interpolated: false, driving_crease })
+        Ok(Self {
+            cp,
+            trajectory,
+            position: 0.0,
+            state,
+            interpolated: false,
+            projected: false,
+            driving_crease,
+        })
     }
 
     pub fn frame_count(&self) -> usize {
@@ -111,6 +141,7 @@ impl FoldModel {
             };
             self.interpolated = true;
         }
+        self.projected = false;
     }
 
     /// Avanza (`+`) o retrocede (`−`) frames enteros, saturando en los extremos
@@ -147,6 +178,33 @@ impl FoldModel {
         );
         self.state = state;
         self.interpolated = false;
+        self.projected = true;
+    }
+
+    /// Instantánea del estado actual para el historial (2.7), según la
+    /// política de procedencia de [`FoldSnapshot`].
+    pub fn snapshot(&self) -> FoldSnapshot {
+        if self.projected {
+            FoldSnapshot::Projected { state: self.state.clone(), position: self.position }
+        } else {
+            FoldSnapshot::Trajectory { position: self.position }
+        }
+    }
+
+    /// Restaura una instantánea del historial: los snapshots de trayectoria se
+    /// re-derivan por `set_position` (misma procedencia exacto/interpolado);
+    /// los proyectados recuperan sus ángulos EXACTOS y su posición, sin pasar
+    /// otra vez por el lookup inverso (restauración bit a bit).
+    pub fn restore(&mut self, snapshot: &FoldSnapshot) {
+        match snapshot {
+            FoldSnapshot::Trajectory { position } => self.set_position(*position),
+            FoldSnapshot::Projected { state, position } => {
+                self.state = state.clone();
+                self.position = *position;
+                self.interpolated = false;
+                self.projected = true;
+            }
+        }
     }
 
     /// Garantiza un estado de partida VÁLIDO para un drag de vértice: si el
