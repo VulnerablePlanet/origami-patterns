@@ -24,6 +24,8 @@ use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
 use crate::selection::SelectionState;
+use crate::ui::{self, UiActionMsg};
+use crate::ui_panel::UiAction;
 use crate::view_transition::{self, ViewTransition};
 use engine::projection::ProjectionConfig;
 
@@ -229,10 +231,15 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceStateRes>()
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
-            .add_systems(Startup, setup)
+            .init_resource::<ui::HelpOverlayRes>()
+            .add_message::<UiActionMsg>()
+            .add_systems(Startup, (setup, ui::spawn_ui))
             .add_systems(
                 Update,
                 (
+                    // Los botones emiten sus mensajes ANTES de los systems que
+                    // los consumen: entrega en el mismo frame que la pulsación.
+                    ui::emit_button_actions,
                     switch_preset,
                     view_toggle,
                     step_frame,
@@ -249,6 +256,8 @@ impl Plugin for ClientPlugin {
                     update_picking,
                     sync_paper_mesh,
                     draw_overlay,
+                    ui::toggle_help,
+                    ui::button_visuals,
                 )
                     .chain(),
             );
@@ -465,6 +474,7 @@ fn undo_redo(
 #[allow(clippy::too_many_arguments)]
 fn cycle_candidates(
     keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
     transition: Res<ViewTransitionRes>,
     gesture: Res<GestureRes>,
     camera: Single<&Projection, With<Camera3d>>,
@@ -476,12 +486,24 @@ fn cycle_candidates(
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
 ) {
+    // Botón y tecla son la MISMA entrada (4.4): el reader se drena ANTES de
+    // los gates para que un click durante un gesto se descarte igual que una
+    // pulsación (el cursor avanza aunque este frame no se aplique nada).
+    let mut button_prev = false;
+    let mut button_next = false;
+    for msg in actions.read() {
+        match msg.0 {
+            UiAction::CandidatePrev => button_prev = true,
+            UiAction::CandidateNext => button_next = true,
+            _ => {}
+        }
+    }
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
     }
     let delta = input_map::candidate_cycle_delta(
-        keys.just_pressed(KeyCode::PageUp),
-        keys.just_pressed(KeyCode::PageDown),
+        keys.just_pressed(KeyCode::PageUp) || button_prev,
+        keys.just_pressed(KeyCode::PageDown) || button_next,
     );
     if delta == 0 {
         return;
@@ -527,6 +549,7 @@ fn cycle_candidates(
 #[allow(clippy::too_many_arguments)]
 fn select_predefined_shape(
     keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
     transition: Res<ViewTransitionRes>,
     gesture: Res<GestureRes>,
     camera: Single<&Projection, With<Camera3d>>,
@@ -538,12 +561,23 @@ fn select_predefined_shape(
     mut orbit: ResMut<OrbitRes>,
     mut anim: ResMut<FoldAnimationRes>,
 ) {
+    // Botón y tecla son la MISMA entrada (4.4); drenado antes de los gates,
+    // igual que en `cycle_candidates`.
+    let mut button_dome = false;
+    let mut button_bridge = false;
+    for msg in actions.read() {
+        match msg.0 {
+            UiAction::LoadDome => button_dome = true,
+            UiAction::LoadBridge => button_bridge = true,
+            _ => {}
+        }
+    }
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
     }
     let Some(shape) = input_map::predefined_shape_key(
-        keys.just_pressed(KeyCode::Digit1),
-        keys.just_pressed(KeyCode::Digit2),
+        keys.just_pressed(KeyCode::Digit1) || button_dome,
+        keys.just_pressed(KeyCode::Digit2) || button_bridge,
     ) else {
         return;
     };
@@ -581,12 +615,19 @@ fn select_predefined_shape(
 /// fallos (red, HTTP, parseo) se resuelven del lado del canal.
 fn request_inference(
     keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
     mut state: ResMut<InferenceStateRes>,
     mut seed: ResMut<InferenceSeedRes>,
     channel: Res<InferenceChannelRes>,
 ) {
+    // Botón "Generar" y tecla `G` son la MISMA entrada (4.4): ambas pasan por
+    // `generate_requested`. El emisor del botón ya filtró con el mismo
+    // predicado (botón deshabilitado en vuelo); esto es defensa doble, no
+    // lógica duplicada — la definición vive solo en `input_map`.
+    let button = actions.read().any(|msg| msg.0 == UiAction::Generate);
     let already_loading = matches!(state.0, InferenceState::Loading);
-    if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG), already_loading) {
+    if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG) || button, already_loading)
+    {
         return;
     }
     let request_seed = seed.0;
@@ -700,16 +741,20 @@ fn consume_inference_response(
 /// completado a efectos de historial, igual que soltar el slider o el gizmo.
 fn fold_animation_input(
     keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
     transition: Res<ViewTransitionRes>,
     gesture: Res<GestureRes>,
     mut anim: ResMut<FoldAnimationRes>,
     model: Res<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
 ) {
+    // Botón "Plegar/Pausar" y Espacio son la MISMA entrada (4.4); drenado
+    // antes de los gates, igual que en `cycle_candidates`.
+    let button = actions.read().any(|msg| msg.0 == UiAction::ToggleFoldPlayback);
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
     }
-    if !keys.just_pressed(KeyCode::Space) {
+    if !(keys.just_pressed(KeyCode::Space) || button) {
         return;
     }
     let was_playing = anim.0.is_playing();
@@ -828,6 +873,7 @@ fn interaction_input(
     preset: Res<PresetRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
+    ui_buttons: Query<&Interaction, With<Button>>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     mut model: ResMut<FoldModelRes>,
@@ -862,9 +908,12 @@ fn interaction_input(
     let pointer = pointer_state(&buttons, &keys);
 
     // Inicio de gesto: mismo gate que la selección (LMB sin Alt ni MMB) para
-    // no competir con los gestos de cámara de ningún preset.
+    // no competir con los gestos de cámara de ningún preset. Un click sobre
+    // un botón del panel (4.4) es del botón: no inicia gestos en la escena
+    // que queda detrás (el picking 3D es propio y no ve los nodos de UI).
     if buttons.just_pressed(MouseButton::Left)
         && input_map::selection_click_allowed(preset.0, pointer)
+        && !ui::pointer_over_ui(&ui_buttons)
     {
         // 1. Slider de % de plegado.
         let track = fold_fraction::slider_track(window.width(), window.height());
@@ -1181,6 +1230,7 @@ fn update_picking(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     preset: Res<PresetRes>,
+    ui_buttons: Query<&Interaction, With<Button>>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     model: Res<FoldModelRes>,
@@ -1191,8 +1241,13 @@ fn update_picking(
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
     // En vista 2D o transición tampoco hay picking (solo lectura), pero la
-    // SELECCIÓN existente se conserva intacta.
-    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+    // SELECCIÓN existente se conserva intacta. Con el cursor sobre un botón
+    // del panel (4.4) tampoco: ese click y ese hover son de la UI, no de la
+    // escena que queda detrás.
+    if !matches!(gesture.0, ActiveGesture::None)
+        || !transition.0.is_settled_3d()
+        || ui::pointer_over_ui(&ui_buttons)
+    {
         if selection.0.hovered().is_some() {
             selection.0.set_hover(None);
         }

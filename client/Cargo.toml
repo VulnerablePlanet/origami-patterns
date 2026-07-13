@@ -29,7 +29,7 @@ serde_json = "1"
 ehttp = { version = "0.7", default-features = false }
 
 # Bevy con features MÍNIMAS para acortar la compilación: ventana + render 3D
-# (PBR) + gizmos. Sin audio, sin glTF, sin animación, sin UI (la UI llega en 2.4).
+# (PBR) + gizmos + UI con texto (4.4). Sin audio, sin glTF, sin animación.
 #
 # Diseño WASM-compatible: ninguna dependencia native-only en las rutas núcleo
 # (el fixture se embebe con include_str!, no se lee del filesystem). Para el
@@ -67,6 +67,16 @@ features = [
     "bevy_pbr",
     "bevy_gizmos",
     "bevy_log",
+    # Fase 4.4: panel de botones on-screen + overlay de ayuda. OJO: desde Bevy
+    # 0.17 `bevy_ui` calcula layout e interacción pero NO pinta nada — el
+    # render de UI vive en el crate/feature aparte `bevy_ui_render` (que
+    # arrastra bevy_ui → bevy_text → bevy_sprite y bevy_sprite_render).
+    # `default_font` embebe el subset de Fira Mono para no gestionar assets de
+    # fuente a mano (solo cubre ASCII: las etiquetas evitan flechas/acentos).
+    # Van en esta tabla BASE y no en las de target por el motivo de arriba
+    # (`BevyManifest` solo inspecciona `[dependencies]`/`[dev-dependencies]`).
+    "bevy_ui_render",
+    "default_font",
     "tonemapping_luts",
     # Backend zstd que exige tonemapping_luts (LUTs en KTX2 comprimido):
     # el backend Rust puro es el WASM-compatible (zstd_c enlaza C nativo).

@@ -22,10 +22,14 @@
 //! PageUp/PageDown ciclan los candidatos validados del ai-service (2.8),
 //! desde 3.3 `1`/`2` cargan las formas predefinidas domo/puente
 //! (`presets::PredefinedShape`) y Space alterna play/pausa de la animación de
-//! plegado (`fold_animation::FoldAnimation`), y desde 3.5 `G` dispara una
+//! plegado (`fold_animation::FoldAnimation`), desde 3.5 `G` dispara una
 //! petición EN VIVO de generación de candidatos al endpoint `/infer` del
 //! ai-service (`app::request_inference`) — todas elegidas precisamente por no
-//! colisionar con nada de lo anterior.
+//! colisionar con nada de lo anterior — y desde 4.4 `H` alterna el overlay de
+//! ayuda con el mapa completo. Además, cada acción de IA/presets tiene un
+//! botón on-screen (`ui_panel::PANEL_BUTTONS`) que dispara EXACTAMENTE el
+//! mismo camino que su atajo: el system consumidor funde tecla O botón y pasa
+//! el resultado por el mismo predicado puro de este módulo.
 //!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
 //! de botones/modificadores y preguntan a este módulo qué acción de cámara
