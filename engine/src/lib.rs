@@ -12,5 +12,6 @@ pub mod cp;
 pub mod fold_state;
 pub mod kawasaki;
 pub mod maekawa;
+pub mod planar;
 pub mod projection;
 pub mod validate;

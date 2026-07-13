@@ -1,0 +1,825 @@
+//! Del trazado del editor al `CreasePattern`: planarización del arreglo de
+//! segmentos y extracción de caras (Fase 4.0, ver `docs/plan.md`).
+//!
+//! El editor manual entrega segmentos crudos montaña/valle dibujados sobre el
+//! papel; este módulo los convierte en un `CreasePattern` estructuralmente
+//! bien formado: vértices deduplicados por rejilla, TODAS las intersecciones
+//! (incluidas T-junctions y extremos sobre el interior de otro segmento)
+//! convertidas en vértices que parten ambos segmentos, contorno del papel como
+//! creases `Border` subdivididas por esquinas y puntos de contacto, y caras
+//! extraídas por recorrido de semiaristas con orden angular CCW.
+//!
+//! PRINCIPIO NO NEGOCIABLE del proyecto: la entrada procede del usuario, así
+//! que este módulo NUNCA hace panic — toda entrada patológica termina en un
+//! [`PlanarError`] explicable en el editor (segmento fuera del papel, pliegue
+//! colgante, montaña dibujada sobre valle, trazado desconectado…).
+//!
+//! DETERMINISMO: la misma entrada (incluso permutada, o con los extremos de
+//! cada segmento intercambiados) produce EXACTAMENTE el mismo `CreasePattern`.
+//! Todo punto se cuantiza a una rejilla de paso `RELATIVE_EPSILON · escala`,
+//! los vértices se ordenan lexicográficamente por coordenadas de rejilla, las
+//! creases por sus índices de vértice y las caras por su ciclo canónico.
+//!
+//! El papel del editor es el cuadrado `[0, paper_size]²` ([`planarize`]); el
+//! núcleo del pipeline ([`planarize_with_border`]) trabaja sobre un polígono
+//! simple arbitrario porque los papeles reales del proyecto no siempre son
+//! cuadrados (el fixture Miura 3x3 es un hexágono CÓNCAVO — sus columnas se
+//! cizallan alternadamente — y el roundtrip de tests lo reconstruye entero).
+
+use crate::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
+use nalgebra::{Point2, Vector2};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use thiserror::Error;
+
+// ---------------------------------------------------------------------------
+// Constantes numéricas
+// ---------------------------------------------------------------------------
+
+/// Tolerancia RELATIVA de la rejilla de cuantización (paso = extensión del
+/// papel × esta constante). Dos puntos que caen en la misma celda colapsan al
+/// mismo vértice.
+///
+/// Elección de 1e-12 (y no el 1e-9 "natural"): la cuantización PERTURBA cada
+/// posición hasta medio paso de rejilla, y aguas abajo el pipeline valida con
+/// tolerancias angulares de 1e-9 rad (`kawasaki_tolerance`, residuo de cierre
+/// de lazos). Con rejilla relativa 1e-9 el error angular inducido en un
+/// vértice con aristas de longitud ~1 es del MISMO orden que esas tolerancias
+/// y un CP exacto podría dejar de validar tras planarizar; con 1e-12 queda
+/// tres órdenes de magnitud por debajo, y sigue ~4 órdenes por encima del
+/// ruido de la aritmética f64 (~1e-16 relativo), que es lo único que la
+/// rejilla debe colapsar. Los extremos "casi iguales" a escala humana no son
+/// problema de esta tolerancia: los unifica la rejilla de snap del editor
+/// (Fase 4.1) antes de llegar aquí.
+pub const RELATIVE_EPSILON: f64 = 1e-12;
+
+/// Umbral de |sin θ| bajo el cual dos segmentos se tratan como paralelos (y
+/// solo interactúan si además son colineales dentro de la tolerancia). Por
+/// debajo de este ángulo el punto de cruce está tan mal condicionado que no
+/// tiene sentido calcularlo.
+const PARALLEL_SIN_EPS: f64 = 1e-12;
+
+/// Cota de |coordenada| / extensión del borde: protege la cuantización de
+/// papeles desproporcionadamente lejos del origen (las claves de rejilla se
+/// saldrían del rango útil de i64 y la geometría perdería precisión).
+const MAX_OFFSET_RATIO: f64 = 1e6;
+
+/// Magnitud del ángulo objetivo por defecto de las creases del editor. El
+/// SIGNO lo fija la asignación (valle +, montaña −, ver `docs/cp-format.md`);
+/// la magnitud solo determina hasta dónde conduce `bar_hinge_solve` la crease
+/// conductora por defecto (los objetivos de las no conductoras son solo guía
+/// de signo/rama). π/2 coincide con la conductora del fixture Miura y deja
+/// margen antes del plegado plano; la Fase 4.3 pliega interactivamente con la
+/// rueda, así que este valor no limita al usuario.
+const DEFAULT_TARGET_MAGNITUDE: f64 = std::f64::consts::FRAC_PI_2;
+
+// ---------------------------------------------------------------------------
+// Tipos de entrada y error
+// ---------------------------------------------------------------------------
+
+/// Asignación de un trazo del editor. Solo montaña/valle: el borde del papel
+/// lo aporta el propio módulo y las aristas `Flat` de triangulación no
+/// existen a este nivel (son internas del engine).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentAssignment {
+    /// Línea roja del editor: pliegue hacia arriba, ángulo objetivo negativo.
+    Mountain,
+    /// Línea azul del editor: pliegue hacia abajo, ángulo objetivo positivo.
+    Valley,
+}
+
+impl SegmentAssignment {
+    fn as_crease(self) -> CreaseAssignment {
+        match self {
+            SegmentAssignment::Mountain => CreaseAssignment::Mountain,
+            SegmentAssignment::Valley => CreaseAssignment::Valley,
+        }
+    }
+}
+
+/// Trazo crudo del editor: un segmento con asignación montaña/valle.
+#[derive(Debug, Clone, Copy)]
+pub struct Segment {
+    pub p1: (f64, f64),
+    pub p2: (f64, f64),
+    pub assignment: SegmentAssignment,
+}
+
+impl Segment {
+    pub fn mountain(p1: (f64, f64), p2: (f64, f64)) -> Self {
+        Segment { p1, p2, assignment: SegmentAssignment::Mountain }
+    }
+
+    pub fn valley(p1: (f64, f64), p2: (f64, f64)) -> Self {
+        Segment { p1, p2, assignment: SegmentAssignment::Valley }
+    }
+}
+
+/// Errores estructurados del pipeline. Cada variante es explicable en el
+/// editor en términos del trazado del usuario; `Internal` señala invariantes
+/// del algoritmo que no deberían romperse jamás (se devuelve como error en
+/// vez de assert para respetar el principio de "nunca panic").
+#[derive(Debug, Error)]
+pub enum PlanarError {
+    #[error("tamaño de papel inválido: {0} (debe ser finito y > 0)")]
+    InvalidPaperSize(f64),
+    #[error("borde de papel inválido: {0}")]
+    InvalidBorder(&'static str),
+    #[error("el segmento {segment} tiene coordenadas no finitas")]
+    NonFiniteCoordinate { segment: usize },
+    #[error("el segmento {segment} se sale del papel")]
+    OutOfPaper { segment: usize },
+    #[error("el segmento {segment} es degenerado (longitud menor que la tolerancia)")]
+    DegenerateSegment { segment: usize },
+    #[error(
+        "asignaciones en conflicto ({a:?} sobre {b:?}) en el tramo cercano a ({x}, {y}): \
+         un mismo tramo no puede ser montaña y valle a la vez, ni pisar el borde del papel"
+    )]
+    ConflictingOverlap { a: CreaseAssignment, b: CreaseAssignment, x: f64, y: f64 },
+    #[error(
+        "pliegue colgante cerca de ({x}, {y}): cada extremo debe terminar \
+         en otro pliegue o en el borde del papel"
+    )]
+    DanglingCrease { x: f64, y: f64 },
+    #[error(
+        "cara no simple cerca de ({x}, {y}): un pliegue puente o un vértice \
+         de pellizco no delimita paneles válidos"
+    )]
+    NonSimpleFace { x: f64, y: f64 },
+    #[error("el trazado tiene partes desconectadas del borde del papel")]
+    Disconnected,
+    #[error("inconsistencia interna del arreglo plano: {0}")]
+    Internal(&'static str),
+}
+
+// ---------------------------------------------------------------------------
+// Cuantización
+// ---------------------------------------------------------------------------
+
+/// Celda de rejilla de un punto. El orden lexicográfico (x, luego y) de estas
+/// claves es el criterio estable de ordenación de vértices.
+type Key = (i64, i64);
+
+/// Rejilla de cuantización: toda coordenada del arreglo final es un múltiplo
+/// exacto del paso, lo que hace el dedupe y la comparación de puntos EXACTOS
+/// (claves enteras) en vez de aproximados (f64 con tolerancia).
+#[derive(Clone, Copy)]
+struct Quantizer {
+    step: f64,
+}
+
+impl Quantizer {
+    fn key(&self, p: &Point2<f64>) -> Key {
+        // El cast satura en Rust (no hay UB); las cotas de dominio validadas
+        // aguas arriba garantizan que nunca se llega ni cerca del límite.
+        ((p.x / self.step).round() as i64, (p.y / self.step).round() as i64)
+    }
+
+    fn pos_of(&self, k: Key) -> Point2<f64> {
+        Point2::new(k.0 as f64 * self.step, k.1 as f64 * self.step)
+    }
+
+    fn snap(&self, p: &Point2<f64>) -> Point2<f64> {
+        self.pos_of(self.key(p))
+    }
+}
+
+/// Segmento interno ya cuantizado, con la asignación final de crease y el
+/// índice del segmento de entrada del que procede (None: borde del papel),
+/// para reportar errores con el índice que el editor conoce.
+struct RawSeg {
+    a: Point2<f64>,
+    b: Point2<f64>,
+    assignment: CreaseAssignment,
+    origin: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------
+// API pública
+// ---------------------------------------------------------------------------
+
+/// Convierte el trazado del editor sobre el papel cuadrado `[0, paper_size]²`
+/// en un `CreasePattern` bien formado. Ver el doc-comment del módulo para el
+/// pipeline completo y las garantías (determinismo, nunca panic).
+pub fn planarize(paper_size: f64, segments: &[Segment]) -> Result<CreasePattern, PlanarError> {
+    if !paper_size.is_finite() || paper_size <= 0.0 {
+        return Err(PlanarError::InvalidPaperSize(paper_size));
+    }
+    let border = [
+        (0.0, 0.0),
+        (paper_size, 0.0),
+        (paper_size, paper_size),
+        (0.0, paper_size),
+    ];
+    planarize_with_border(&border, segments)
+}
+
+/// Núcleo del pipeline sobre un polígono de borde arbitrario (esquinas en
+/// orden CCW o CW; se normaliza a CCW). El polígono debe ser SIMPLE (sin
+/// autointersecciones): esa precondición es del llamador y no se valida — el
+/// editor solo pasa el cuadrado; los tests usan el hexágono cóncavo del
+/// fixture Miura. Puede ser cóncavo: un segmento que cruce por fuera del
+/// papel (posible solo con borde cóncavo) se rechaza con `OutOfPaper`.
+pub fn planarize_with_border(
+    border_corners: &[(f64, f64)],
+    segments: &[Segment],
+) -> Result<CreasePattern, PlanarError> {
+    let (corners, quant, eps) = prepare_border(border_corners)?;
+    let raw = collect_raw_segments(&corners, segments, &quant, eps)?;
+    let edges = split_and_dedupe(&raw, &corners, &quant, eps)?;
+    build_crease_pattern(&edges, &quant)
+}
+
+// ---------------------------------------------------------------------------
+// 0. Borde del papel: validación, cuantización y orientación canónica
+// ---------------------------------------------------------------------------
+
+fn prepare_border(
+    border_corners: &[(f64, f64)],
+) -> Result<(Vec<Point2<f64>>, Quantizer, f64), PlanarError> {
+    if border_corners.len() < 3 {
+        return Err(PlanarError::InvalidBorder("se requieren al menos tres esquinas"));
+    }
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    let mut far = 0.0_f64;
+    for &(x, y) in border_corners {
+        if !x.is_finite() || !y.is_finite() {
+            return Err(PlanarError::InvalidBorder("esquina con coordenada no finita"));
+        }
+        xmin = xmin.min(x);
+        xmax = xmax.max(x);
+        ymin = ymin.min(y);
+        ymax = ymax.max(y);
+        far = far.max(x.abs()).max(y.abs());
+    }
+    // La ESCALA geométrica del problema es la extensión del papel: de ella
+    // derivan el paso de rejilla y todas las tolerancias absolutas.
+    let extent = (xmax - xmin).max(ymax - ymin);
+    if extent <= 0.0 {
+        return Err(PlanarError::InvalidBorder("borde degenerado (extensión nula)"));
+    }
+    if far > extent * MAX_OFFSET_RATIO {
+        return Err(PlanarError::InvalidBorder(
+            "el borde está desproporcionadamente lejos del origen",
+        ));
+    }
+    let eps = extent * RELATIVE_EPSILON;
+    let quant = Quantizer { step: eps };
+
+    // Esquinas cuantizadas, sin repetidos consecutivos ni cierre duplicado.
+    let mut corners: Vec<Point2<f64>> = Vec::with_capacity(border_corners.len());
+    for &(x, y) in border_corners {
+        let p = quant.snap(&Point2::new(x, y));
+        if corners.last().map(|l| quant.key(l)) == Some(quant.key(&p)) {
+            continue;
+        }
+        corners.push(p);
+    }
+    while corners.len() > 1
+        && corners.first().map(|f| quant.key(f)) == corners.last().map(|l| quant.key(l))
+    {
+        corners.pop();
+    }
+    if corners.len() < 3 {
+        return Err(PlanarError::InvalidBorder("borde degenerado tras cuantizar"));
+    }
+    let area2 = shoelace2(&corners);
+    if area2.abs() < eps * extent {
+        return Err(PlanarError::InvalidBorder("borde con área nula"));
+    }
+    // Orientación canónica CCW: coherente con la convención de caras del
+    // formato y con la clasificación exterior/interior por signo de área.
+    if area2 < 0.0 {
+        corners.reverse();
+    }
+    Ok((corners, quant, eps))
+}
+
+// ---------------------------------------------------------------------------
+// 1. Segmentos del usuario: validación de dominio y cuantización
+// ---------------------------------------------------------------------------
+
+fn collect_raw_segments(
+    corners: &[Point2<f64>],
+    segments: &[Segment],
+    quant: &Quantizer,
+    eps: f64,
+) -> Result<Vec<RawSeg>, PlanarError> {
+    let mut xmin = f64::INFINITY;
+    let mut xmax = f64::NEG_INFINITY;
+    let mut ymin = f64::INFINITY;
+    let mut ymax = f64::NEG_INFINITY;
+    for c in corners {
+        xmin = xmin.min(c.x);
+        xmax = xmax.max(c.x);
+        ymin = ymin.min(c.y);
+        ymax = ymax.max(c.y);
+    }
+
+    let mut raw: Vec<RawSeg> = Vec::with_capacity(segments.len() + corners.len());
+    for (idx, seg) in segments.iter().enumerate() {
+        let ends = [
+            Point2::new(seg.p1.0, seg.p1.1),
+            Point2::new(seg.p2.0, seg.p2.1),
+        ];
+        for p in &ends {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return Err(PlanarError::NonFiniteCoordinate { segment: idx });
+            }
+            // Pre-chequeo de caja: además de dar el error obvio, protege la
+            // cuantización de coordenadas arbitrariamente grandes.
+            if p.x < xmin - eps || p.x > xmax + eps || p.y < ymin - eps || p.y > ymax + eps {
+                return Err(PlanarError::OutOfPaper { segment: idx });
+            }
+        }
+        // Los extremos a menos de eps del contorno se proyectan SOBRE él:
+        // así un punto "en el borde" queda exactamente en la línea del borde
+        // y su vértice subdivide el contorno sin dejar micro-huecos.
+        let a = snap_to_border(&quant.snap(&ends[0]), corners, quant, eps);
+        let b = snap_to_border(&quant.snap(&ends[1]), corners, quant, eps);
+        if !point_in_polygon(&a, corners, eps) || !point_in_polygon(&b, corners, eps) {
+            return Err(PlanarError::OutOfPaper { segment: idx });
+        }
+        if quant.key(&a) == quant.key(&b) || (b - a).norm() < eps {
+            return Err(PlanarError::DegenerateSegment { segment: idx });
+        }
+        raw.push(RawSeg { a, b, assignment: seg.assignment.as_crease(), origin: Some(idx) });
+    }
+
+    // El contorno entra al MISMO pipeline de partición que los trazos del
+    // usuario: las esquinas y los puntos de contacto lo subdividen solos, y
+    // un trazo dibujado ENCIMA del borde acaba en conflicto de asignaciones
+    // (Border vs Mountain/Valley) sin lógica especial.
+    let nc = corners.len();
+    for i in 0..nc {
+        raw.push(RawSeg {
+            a: corners[i],
+            b: corners[(i + 1) % nc],
+            assignment: CreaseAssignment::Border,
+            origin: None,
+        });
+    }
+    Ok(raw)
+}
+
+// ---------------------------------------------------------------------------
+// 2 + 3. Planarización completa y dedupe de aristas
+// ---------------------------------------------------------------------------
+
+/// Parte todos los segmentos en TODAS sus intersecciones mutuas y devuelve el
+/// arreglo plano como aristas entre celdas de rejilla, deduplicadas.
+///
+/// Semántica de colineales solapados (la más simple de explicar al usuario):
+/// los extremos de cada segmento parten al otro, y los tramos duplicados que
+/// resultan se FUSIONAN si tienen la misma asignación; si tienen asignaciones
+/// distintas (montaña sobre valle, o un trazo sobre el borde del papel) el
+/// solape es un error `ConflictingOverlap` — no hay regla de prioridad tácita.
+fn split_and_dedupe(
+    raw: &[RawSeg],
+    corners: &[Point2<f64>],
+    quant: &Quantizer,
+    eps: f64,
+) -> Result<BTreeMap<(Key, Key), CreaseAssignment>, PlanarError> {
+    let n = raw.len();
+    // Puntos de corte por segmento. Cada intersección se calcula UNA vez por
+    // par no ordenado y se comparte tal cual entre ambos segmentos: el mismo
+    // valor f64 cae siempre en la misma celda, lo que elimina de raíz las
+    // asimetrías numéricas entre "el corte visto desde i" y "visto desde j".
+    let mut splits: Vec<Vec<Point2<f64>>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (on_i, on_j) = pair_split_points(&raw[i], &raw[j], eps);
+            splits[i].extend(on_i);
+            splits[j].extend(on_j);
+        }
+    }
+
+    let mut edges: BTreeMap<(Key, Key), CreaseAssignment> = BTreeMap::new();
+    for (i, seg) in raw.iter().enumerate() {
+        let dir = seg.b - seg.a;
+        let len2 = dir.norm_squared();
+        let mut pts: Vec<(f64, Point2<f64>)> = Vec::with_capacity(splits[i].len() + 2);
+        pts.push((0.0, seg.a));
+        pts.push((1.0, seg.b));
+        for p in &splits[i] {
+            pts.push(((p - seg.a).dot(&dir) / len2, *p));
+        }
+        pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let keys: Vec<Key> = pts.iter().map(|(_, p)| quant.key(p)).collect();
+        for w in 0..keys.len().saturating_sub(1) {
+            let (ka, kb) = (keys[w], keys[w + 1]);
+            if ka == kb {
+                // Tramo más corto que la rejilla: colapsa (dedupe de vértices).
+                continue;
+            }
+            if let Some(origin) = seg.origin {
+                // Con borde CÓNCAVO un segmento con ambos extremos dentro
+                // puede cruzar por fuera del papel. Las aristas del borde ya
+                // lo partieron en los cruces, así que cada tramo está entero
+                // dentro o fuera: basta clasificar su punto medio.
+                let m = mid(&quant.pos_of(ka), &quant.pos_of(kb));
+                if !point_in_polygon(&m, corners, eps) {
+                    return Err(PlanarError::OutOfPaper { segment: origin });
+                }
+            }
+            let ekey = if ka <= kb { (ka, kb) } else { (kb, ka) };
+            match edges.entry(ekey) {
+                Entry::Vacant(e) => {
+                    e.insert(seg.assignment);
+                }
+                Entry::Occupied(e) => {
+                    if *e.get() != seg.assignment {
+                        let m = mid(&quant.pos_of(ka), &quant.pos_of(kb));
+                        return Err(PlanarError::ConflictingOverlap {
+                            a: *e.get(),
+                            b: seg.assignment,
+                            x: m.x,
+                            y: m.y,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(edges)
+}
+
+/// Puntos de corte que el par de segmentos induce el uno sobre el otro.
+/// Devuelve (puntos sobre el primero, puntos sobre el segundo).
+///
+/// Casos cubiertos: cruce propio (un punto compartido), T-junction (el
+/// extremo de uno cae en el interior del otro: se reutiliza el EXTREMO exacto
+/// como punto de corte, evitando cualquier deriva numérica), y colineales
+/// solapados (los extremos de cada uno parten al otro; la fusión de los
+/// tramos duplicados ocurre después en el dedupe de aristas).
+fn pair_split_points(
+    si: &RawSeg,
+    sj: &RawSeg,
+    eps: f64,
+) -> (Vec<Point2<f64>>, Vec<Point2<f64>>) {
+    let p = si.a;
+    let r = si.b - si.a;
+    let q = sj.a;
+    let s = sj.b - sj.a;
+    let lr = r.norm();
+    let ls = s.norm();
+    let mut on_i = Vec::new();
+    let mut on_j = Vec::new();
+
+    let cross_rs = cross2(&r, &s);
+    if (cross_rs / (lr * ls)).abs() < PARALLEL_SIN_EPS {
+        // Paralelos: solo interactúan si son colineales dentro de eps.
+        let d = point_line_distance(&sj.a, &p, &r, lr)
+            .max(point_line_distance(&sj.b, &p, &r, lr));
+        if d <= eps {
+            for e in [sj.a, sj.b] {
+                let t = (e - p).dot(&r) / (lr * lr);
+                if t > 0.0 && t < 1.0 {
+                    on_i.push(e);
+                }
+            }
+            for e in [si.a, si.b] {
+                let u = (e - q).dot(&s) / (ls * ls);
+                if u > 0.0 && u < 1.0 {
+                    on_j.push(e);
+                }
+            }
+        }
+        return (on_i, on_j);
+    }
+
+    let pq = q - p;
+    let t = cross2(&pq, &s) / cross_rs;
+    let u = cross2(&pq, &r) / cross_rs;
+    // Tolerancias en el espacio del parámetro: eps geométrico sobre cada longitud.
+    let te = eps / lr;
+    let ue = eps / ls;
+    if t < -te || t > 1.0 + te || u < -ue || u > 1.0 + ue {
+        return (on_i, on_j);
+    }
+    let point = if u <= ue {
+        sj.a
+    } else if u >= 1.0 - ue {
+        sj.b
+    } else if t <= te {
+        si.a
+    } else if t >= 1.0 - te {
+        si.b
+    } else {
+        p + r * t
+    };
+    on_i.push(point);
+    on_j.push(point);
+    (on_i, on_j)
+}
+
+// ---------------------------------------------------------------------------
+// 4 + 5. Grafo plano, chequeos estructurales y extracción de caras
+// ---------------------------------------------------------------------------
+
+fn build_crease_pattern(
+    edges: &BTreeMap<(Key, Key), CreaseAssignment>,
+    quant: &Quantizer,
+) -> Result<CreasePattern, PlanarError> {
+    // Vértices en orden lexicográfico de rejilla (x, luego y): el criterio
+    // estable que garantiza el determinismo de los índices de salida.
+    let vkeys: BTreeSet<Key> = edges.keys().flat_map(|&(a, b)| [a, b]).collect();
+    let vlist: Vec<Key> = vkeys.into_iter().collect();
+    let vid: HashMap<Key, usize> = vlist.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+    let positions: Vec<Point2<f64>> = vlist.iter().map(|&k| quant.pos_of(k)).collect();
+    let nv = positions.len();
+    if nv == 0 {
+        // Imposible: el borde siempre aporta al menos un triángulo de aristas.
+        return Err(PlanarError::Internal("arreglo sin vértices"));
+    }
+
+    // Las claves del BTreeMap están ordenadas y la asignación de ids respeta
+    // el orden de claves, así que edge_list sale ordenada por (v0, v1) con
+    // v0 < v1: exactamente el orden canónico de las creases de salida.
+    let mut edge_list: Vec<(usize, usize, CreaseAssignment)> = Vec::with_capacity(edges.len());
+    for (&(ka, kb), &assignment) in edges {
+        let (Some(&a), Some(&b)) = (vid.get(&ka), vid.get(&kb)) else {
+            return Err(PlanarError::Internal("arista con vértice no internado"));
+        };
+        edge_list.push((a, b, assignment));
+    }
+
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for &(a, b, _) in &edge_list {
+        adj[a].push(b);
+        adj[b].push(a);
+    }
+
+    // Pliegues colgantes: un vértice de grado 1 no puede delimitar caras (el
+    // recorrido pasaría dos veces por la misma arista dentro de una cara).
+    // Se reporta el de menor índice para que el error sea determinista.
+    for (v, ns) in adj.iter().enumerate() {
+        if ns.len() < 2 {
+            return Err(PlanarError::DanglingCrease {
+                x: positions[v].x,
+                y: positions[v].y,
+            });
+        }
+    }
+
+    // Conectividad: un componente flotante (una isla de pliegues que no toca
+    // el borde ni otros pliegues) crearía una cara con agujero, que el
+    // formato de caras (un solo ciclo) no puede representar.
+    let mut seen = vec![false; nv];
+    seen[0] = true;
+    let mut reached = 1usize;
+    let mut queue = VecDeque::from([0usize]);
+    while let Some(v) = queue.pop_front() {
+        for &u in &adj[v] {
+            if !seen[u] {
+                seen[u] = true;
+                reached += 1;
+                queue.push_back(u);
+            }
+        }
+    }
+    if reached < nv {
+        return Err(PlanarError::Disconnected);
+    }
+
+    // Orden angular CCW de los vecinos de cada vértice. El desempate por
+    // índice de vértice hace la ordenación total incluso ante ángulos
+    // exactamente iguales (posible solo en configuraciones degeneradas).
+    let mut order: Vec<Vec<usize>> = Vec::with_capacity(nv);
+    for (v, ns) in adj.iter().enumerate() {
+        let mut sorted = ns.clone();
+        sorted.sort_by(|&x, &y| {
+            let ax = angle_of(&positions[v], &positions[x]);
+            let ay = angle_of(&positions[v], &positions[y]);
+            ax.total_cmp(&ay).then(x.cmp(&y))
+        });
+        order.push(sorted);
+    }
+    let mut pos_in_order: HashMap<(usize, usize), usize> = HashMap::new();
+    for (v, ns) in order.iter().enumerate() {
+        for (i, &u) in ns.iter().enumerate() {
+            pos_in_order.insert((v, u), i);
+        }
+    }
+
+    // Recorrido de semiaristas con la regla "anterior en orden CCW": al
+    // llegar a v desde u, la siguiente semiarista sale por el vecino
+    // inmediatamente ANTERIOR a u en el orden angular CCW alrededor de v.
+    // Con esta regla cada cara acotada se recorre CCW (interior a la
+    // izquierda) y la cara exterior —única, porque el grafo es conexo— se
+    // recorre CW, por lo que se identifica por su área con signo negativa.
+    let total_half = 2 * edge_list.len();
+    let mut visited: HashSet<(usize, usize)> = HashSet::with_capacity(total_half);
+    let mut bounded: Vec<Vec<usize>> = Vec::new();
+    let mut outer_count = 0usize;
+    for &(a, b, _) in &edge_list {
+        for start in [(a, b), (b, a)] {
+            if visited.contains(&start) {
+                continue;
+            }
+            let mut cycle: Vec<usize> = Vec::new();
+            let mut cur = start;
+            loop {
+                visited.insert(cur);
+                cycle.push(cur.0);
+                let (u, v) = cur;
+                let Some(&k) = pos_in_order.get(&(v, u)) else {
+                    return Err(PlanarError::Internal("semiarista sin posición angular"));
+                };
+                let m = order[v].len();
+                cur = (v, order[v][(k + m - 1) % m]);
+                if cur == start {
+                    break;
+                }
+                if cycle.len() > total_half {
+                    return Err(PlanarError::Internal("el recorrido de caras no cerró"));
+                }
+            }
+            let area2 = shoelace2_ids(&cycle, &positions);
+            if area2 < 0.0 {
+                outer_count += 1;
+                continue;
+            }
+            // Cara acotada: debe ser un polígono SIMPLE. Un vértice repetido
+            // delata un pliegue puente (la cara recorre la misma arista dos
+            // veces) o un vértice de pellizco (dos regiones unidas por un
+            // punto): geometrías que los paneles del engine no representan.
+            let mut seen_v: HashSet<usize> = HashSet::with_capacity(cycle.len());
+            for &v in &cycle {
+                if !seen_v.insert(v) {
+                    return Err(PlanarError::NonSimpleFace {
+                        x: positions[v].x,
+                        y: positions[v].y,
+                    });
+                }
+            }
+            if area2 <= 0.0 {
+                return Err(PlanarError::Internal("cara acotada con área nula"));
+            }
+            bounded.push(canonical_cycle(cycle));
+        }
+    }
+    if outer_count != 1 {
+        return Err(PlanarError::Internal("se esperaba exactamente una cara exterior"));
+    }
+    bounded.sort();
+
+    // --- 6. Ensamblado canónico del CreasePattern.
+    let boundary: HashSet<usize> = edge_list
+        .iter()
+        .filter(|&&(_, _, a)| a == CreaseAssignment::Border)
+        .flat_map(|&(u, v, _)| [u, v])
+        .collect();
+    let vertices: Vec<Vertex> = positions
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Vertex { position: *p, is_boundary: boundary.contains(&i) })
+        .collect();
+    let creases: Vec<Crease> = edge_list
+        .iter()
+        .map(|&(v0, v1, assignment)| Crease {
+            v0,
+            v1,
+            assignment,
+            // Convención de signo del formato: valle +, montaña −, borde 0.
+            target_fold_angle: match assignment {
+                CreaseAssignment::Mountain => -DEFAULT_TARGET_MAGNITUDE,
+                CreaseAssignment::Valley => DEFAULT_TARGET_MAGNITUDE,
+                _ => 0.0,
+            },
+        })
+        .collect();
+    let faces: Vec<Face> = bounded.into_iter().map(|vs| Face { vertices: vs }).collect();
+    Ok(CreasePattern { vertices, creases, faces })
+}
+
+// ---------------------------------------------------------------------------
+// Geometría auxiliar
+// ---------------------------------------------------------------------------
+
+fn cross2(a: &Vector2<f64>, b: &Vector2<f64>) -> f64 {
+    a.x * b.y - a.y * b.x
+}
+
+fn angle_of(from: &Point2<f64>, to: &Point2<f64>) -> f64 {
+    let d = to - from;
+    d.y.atan2(d.x)
+}
+
+fn mid(a: &Point2<f64>, b: &Point2<f64>) -> Point2<f64> {
+    Point2::from((a.coords + b.coords) * 0.5)
+}
+
+/// Doble del área con signo del polígono (shoelace). Positivo si es CCW.
+fn shoelace2(poly: &[Point2<f64>]) -> f64 {
+    let n = poly.len();
+    let mut s = 0.0;
+    for i in 0..n {
+        let a = &poly[i];
+        let b = &poly[(i + 1) % n];
+        s += a.x * b.y - b.x * a.y;
+    }
+    s
+}
+
+fn shoelace2_ids(cycle: &[usize], positions: &[Point2<f64>]) -> f64 {
+    let n = cycle.len();
+    let mut s = 0.0;
+    for i in 0..n {
+        let a = &positions[cycle[i]];
+        let b = &positions[cycle[(i + 1) % n]];
+        s += a.x * b.y - b.x * a.y;
+    }
+    s
+}
+
+/// Rotación canónica de un ciclo: empieza en su vértice de menor índice
+/// (único porque los ciclos de cara son simples). Conserva la orientación.
+fn canonical_cycle(mut cycle: Vec<usize>) -> Vec<usize> {
+    if let Some(k) = cycle
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &v)| v)
+        .map(|(i, _)| i)
+    {
+        cycle.rotate_left(k);
+    }
+    cycle
+}
+
+/// Distancia de `p` a la RECTA que pasa por `a` con dirección `dir` (`len` =
+/// |dir| precalculado por el llamador).
+fn point_line_distance(p: &Point2<f64>, a: &Point2<f64>, dir: &Vector2<f64>, len: f64) -> f64 {
+    (cross2(dir, &(p - a)) / len).abs()
+}
+
+/// Distancia de `p` al segmento cerrado `[a, b]` y punto más cercano.
+fn point_segment_projection(
+    p: &Point2<f64>,
+    a: &Point2<f64>,
+    b: &Point2<f64>,
+) -> (f64, Point2<f64>) {
+    let d = b - a;
+    let l2 = d.norm_squared();
+    if l2 == 0.0 {
+        return ((p - a).norm(), *a);
+    }
+    let t = ((p - a).dot(&d) / l2).clamp(0.0, 1.0);
+    let proj = a + d * t;
+    ((p - proj).norm(), proj)
+}
+
+/// Proyecta `p` sobre el contorno si está a menos de `eps` de alguna de sus
+/// aristas; si no, lo devuelve intacto.
+fn snap_to_border(
+    p: &Point2<f64>,
+    corners: &[Point2<f64>],
+    quant: &Quantizer,
+    eps: f64,
+) -> Point2<f64> {
+    let n = corners.len();
+    let mut best_d = f64::INFINITY;
+    let mut best_p = *p;
+    for i in 0..n {
+        let (d, proj) = point_segment_projection(p, &corners[i], &corners[(i + 1) % n]);
+        if d < best_d {
+            best_d = d;
+            best_p = proj;
+        }
+    }
+    if best_d <= eps {
+        quant.snap(&best_p)
+    } else {
+        *p
+    }
+}
+
+/// ¿Está `p` dentro del polígono (o a menos de `eps` de su contorno)?
+///
+/// Primero se comprueba el contorno con tolerancia (los puntos "en el borde"
+/// cuentan como dentro); lejos del contorno el ray-casting par/impar estándar
+/// no tiene casos límite que temer.
+fn point_in_polygon(p: &Point2<f64>, corners: &[Point2<f64>], eps: f64) -> bool {
+    let n = corners.len();
+    for i in 0..n {
+        let (d, _) = point_segment_projection(p, &corners[i], &corners[(i + 1) % n]);
+        if d <= eps {
+            return true;
+        }
+    }
+    let mut inside = false;
+    for i in 0..n {
+        let a = &corners[i];
+        let b = &corners[(i + 1) % n];
+        if (a.y > p.y) != (b.y > p.y) {
+            let xi = a.x + (p.y - a.y) * (b.x - a.x) / (b.y - a.y);
+            if p.x < xi {
+                inside = !inside;
+            }
+        }
+    }
+    inside
+}
