@@ -8,6 +8,7 @@ use ai_service::http::{router, ParamSampler};
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
+use persistence::NoopRecorder;
 use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -34,7 +35,10 @@ impl ParamSampler for FakeSampler {
 }
 
 fn test_app() -> axum::Router {
-    router(Arc::new(FakeSampler))
+    // NoopRecorder: los 7 tests de este módulo ejercitan el router SIN
+    // Postgres (ver `persistence/tests/pg_test.rs` para los tests reales de
+    // persistencia contra una BD efímera).
+    router(Arc::new(FakeSampler), Arc::new(NoopRecorder))
 }
 
 async fn body_json(response: axum::response::Response) -> Value {

@@ -14,6 +14,14 @@
 // desacoplada de axum. Los tests de integración (`tests/http_test.rs`) inyectan
 // un sampler falso determinista y ejercitan el router completo con
 // `tower::ServiceExt::oneshot`, sin checkpoint, sin red y sin ficheros.
+//
+// Persistencia (Fase 3.6): tras muestrear, el handler dispara
+// `CandidateRecorder::record` como EFECTO SECUNDARIO best-effort — nunca
+// bloquea ni puede hacer fallar la respuesta de `/infer`, y no cambia el
+// contrato de red (sigue devolviendo solo params crudos). El expand+validate
+// para persistir vive en el crate `persistence` (que sí depende de
+// `engine`+`data`), no aquí: este archivo solo conoce el trait `CandidateRecorder`,
+// nunca `engine`/`data` directamente.
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -21,6 +29,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use candle_core::Device;
+use persistence::CandidateRecorder;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Arc;
@@ -80,11 +89,12 @@ impl ParamSampler for VaeSampler {
     }
 }
 
-/// Estado compartido del router: el sampler es dinámico para poder sustituirlo
-/// por un doble de test.
+/// Estado compartido del router: el sampler y el recorder son dinámicos para
+/// poder sustituirlos por dobles de test (`FakeSampler` + `NoopRecorder`).
 #[derive(Clone)]
 pub struct AppState {
     sampler: Arc<dyn ParamSampler>,
+    recorder: Arc<dyn CandidateRecorder>,
 }
 
 #[derive(Debug, Serialize)]
@@ -143,20 +153,29 @@ async fn infer_handler(
     }
 
     let rows = state.sampler.sample(payload.count, payload.seed);
+
+    // Efecto secundario best-effort (Fase 3.6): registra la corrida y sus
+    // candidatos crudos para dataset futuro. NO se espera (`.await`) nada
+    // aquí y ningún error de esta llamada puede alterar la respuesta HTTP —
+    // ver contrato de `CandidateRecorder::record` en `persistence`.
+    state.recorder.record(payload.seed, payload.count, rows.clone());
+
     let candidates = rows.into_iter().map(|params| Candidate { params }).collect();
     Ok(Json(InferResponse { candidates }))
 }
 
-/// Construye el router completo a partir de un `ParamSampler` inyectado.
-/// En producción se pasa un `Arc<VaeSampler>`; en tests, un doble determinista.
+/// Construye el router completo a partir de un `ParamSampler` y un
+/// `CandidateRecorder` inyectados. En producción se pasa `Arc<VaeSampler>` +
+/// `Arc<PgRecorder>` (o `Arc<NoopRecorder>` sin `DATABASE_URL`); en tests,
+/// dobles deterministas (`FakeSampler` + `NoopRecorder`).
 ///
 /// Lleva una capa CORS permisiva (Fase 3.5): el cliente WASM vive en otro
 /// origen y el navegador bloquearía el `fetch` sin las cabeceras
 /// `Access-Control-Allow-*`. El endpoint no expone datos sensibles ni
 /// autenticación (solo params generados que el cliente RE-VALIDA localmente),
 /// por lo que permitir cualquier origen es aceptable para este MVP.
-pub fn router(sampler: Arc<dyn ParamSampler>) -> Router {
-    let state = AppState { sampler };
+pub fn router(sampler: Arc<dyn ParamSampler>, recorder: Arc<dyn CandidateRecorder>) -> Router {
+    let state = AppState { sampler, recorder };
     Router::new()
         .route("/health", get(health_handler))
         .route("/infer", post(infer_handler))

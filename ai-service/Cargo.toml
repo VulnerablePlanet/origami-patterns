@@ -8,6 +8,10 @@ description = "VAE en Candle sobre el vector de parámetros de la gramática gen
 # Candle en CPU: sin features de CUDA/Metal para portabilidad (Windows incluido).
 candle-core = "0.9"
 candle-nn = "0.9"
+# Persistencia best-effort de sesiones de generación (Fase 3.6): efecto
+# secundario del servidor, NUNCA parte del contrato de red de /infer (ver
+# comentario de módulo en `src/http.rs` y `persistence/src/lib.rs`).
+persistence = { path = "../persistence" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

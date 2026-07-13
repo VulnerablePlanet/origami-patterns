@@ -1,0 +1,31 @@
+[package]
+name = "persistence"
+version = "0.1.0"
+edition = "2021"
+description = "Persistencia PostgreSQL best-effort de sesiones de generación del VAE y sus crease patterns (Fase 3.6): efecto secundario del servidor, NUNCA parte del contrato de red de /infer."
+
+[dependencies]
+data = { path = "../data" }
+engine = { path = "../engine" }
+serde_json = "1"
+thiserror = "2"
+# Runtime tokio + rustls (ring): evita depender de OpenSSL/native-tls, que no
+# siempre está disponible como toolchain de compilación en Windows. La
+# conexión real (localhost, sin TLS) no usa esta rama de código, pero sqlx
+# exige seleccionar un backend TLS en tiempo de compilación aunque no se
+# negocie TLS en runtime.
+#
+# SOLO queries en runtime: `sqlx::query`/`sqlx::query_as` con `.bind(...)`.
+# Deliberadamente SIN la feature `macros` (que trae `query!`/`query_as!`,
+# los macros verificados en tiempo de compilación contra una BD real): esos
+# romperían cualquier build/CI que no tenga Postgres disponible en build-time.
+sqlx = { version = "0.8", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls",
+    "postgres",
+    "json",
+] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
