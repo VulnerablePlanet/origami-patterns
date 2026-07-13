@@ -171,3 +171,42 @@ entorno de desarrollo).
       build (`option_env!`) y bundle de `trunk build` validado end-to-end
       (genera `dist/` con wasm + glue de wasm-bindgen; `/client/dist/` al
       .gitignore).
+
+## Fase 4 — Editor manual de crease patterns 2D → 3D (EN CURSO)
+Replanteamiento de producto (decisión del usuario tras el E2E local): la
+herramienta creativa fundamental es el EDITOR MANUAL — dibujar el diagrama
+sobre un papel cuadrado con líneas rojas (montaña, pliegue hacia arriba) y
+azules (valle, hacia abajo) — y la IA pasa a ser asistencia opcional
+relegada a botones/atajos. El principio 1 no cambia: NADA se muestra plegado
+en 3D sin validar contra el motor; el editor convierte esa validación en
+feedback en vivo mientras se dibuja (dibujar líneas arbitrarias casi nunca
+cumple Kawasaki/Maekawa — el editor debe ENSEÑAR qué vértice viola qué).
+
+Evaluado y DESCARTADO: "estructura 4D" para patrones complejos. El papel
+físico es 3D; lo genuinamente multidimensional es el espacio de
+configuraciones (ángulos de pliegue), que el motor YA modela (bar-hinge +
+trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
+
+- [ ] 4.0 `engine::planar` — del trazado del editor al `CreasePattern`:
+      planarización del arreglo de segmentos (dedupe de vértices con
+      tolerancia, partición en TODAS las intersecciones), borde del papel
+      como creases Border, extracción de caras por recorrido de semiaristas
+      (orden angular, cara exterior descartada), salida determinista y
+      `Result` estructural (nunca panic). Tests: roundtrip Miura 3x3 desde
+      sus segmentos, propiedad de Euler V−E+F=2, proptest sin panics.
+- [ ] 4.1 Editor 2D en `/client`: modo edición sobre la vista 2D (papel
+      cuadrado con medidas y rejilla de snap configurables), dibujar/borrar
+      segmentos, asignar montaña (rojo)/valle (azul), undo/redo integrado en
+      el historial existente. Estado puro headless-testable; Bevy solo adapta.
+- [ ] 4.2 Validación en vivo: overlay por vértice (Kawasaki/Maekawa) durante
+      el dibujo + veredicto completo (`validate_crease_pattern`) al pasar a
+      3D. No bloquea el dibujo; explica. HONESTO con el límite conocido: el
+      detector 1-GDL solo certifica tiras — un patrón plano-plegable denso
+      puede no tener trayectoria rígida y el editor debe decirlo claro.
+- [ ] 4.3 Generar 3D + plegado con scroll: patrón válido → trayectoria
+      1-GDL (`bar_hinge_solve`) → la RUEDA pliega/despliega según las líneas
+      rojas/azules (zoom pasa a Ctrl+scroll — tradeoff aceptado: el plegado
+      es la interacción primaria pedida); mouse orbita como hoy.
+- [ ] 4.4 IA relegada a UI explícita: botones on-screen (generar candidatos,
+      ciclar, presets domo/puente, plegar) + overlay de ayuda con el mapa de
+      teclas; mismos caminos de código que los atajos (un solo `input_map`).
