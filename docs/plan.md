@@ -154,3 +154,20 @@ entorno de desarrollo).
       compila con `ehttp`. `INFERENCE_ENDPOINT` es constante fija (deploy real:
       mismo-origen o URL inyectada). PostgreSQL sigue sin conectarse (persistir
       sesiones/candidatos queda como siguiente eje de integración).
+
+- [x] 3.6 Persistencia PostgreSQL conectada (crate `/persistence`): tras cada
+      `POST /infer`, el servidor registra la corrida (`generation_sessions`) y
+      TODOS sus candidatos expandidos+validados (`crease_patterns`, válidos e
+      inválidos — dataset futuro, Fase 1) como efecto secundario best-effort
+      (`tokio::spawn`): un fallo de BD NUNCA bloquea ni altera la respuesta de
+      `/infer`, cuyo contrato de red no cambia (solo params crudos; el cliente
+      sigue re-validando localmente). Trait `CandidateRecorder` inyectable:
+      `NoopRecorder` en tests y sin `DATABASE_URL`; `PgRecorder` (sqlx, queries
+      en runtime — el build no necesita BD) si `DATABASE_URL`/`--database-url`.
+      3 tests de integración contra PostgreSQL real (BD efímera + migración de
+      producción; saltan en verde sin `DATABASE_URL`), verificados contra
+      PostgreSQL 18.4; job `persistence:test` en CI (service `postgres:16`).
+      Cierres menores de 3.4/3.5: `ORIGAMI_INFERENCE_ENDPOINT` configurable en
+      build (`option_env!`) y bundle de `trunk build` validado end-to-end
+      (genera `dist/` con wasm + glue de wasm-bindgen; `/client/dist/` al
+      .gitignore).

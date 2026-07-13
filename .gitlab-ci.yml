@@ -30,6 +30,30 @@ client:wasm-build:
   script:
     - cargo build --target wasm32-unknown-unknown -p client
 
+# Fase 3.6: tests de integración de la persistencia contra un PostgreSQL REAL.
+# `engine:test` ya compila y corre `persistence`, pero ahí sus tests de
+# integración SALTAN (sin `DATABASE_URL`); este job los ejercita de verdad:
+# cada test crea una BD efímera, le aplica la migración real de
+# `db/migrations/` y verifica los INSERTs contra el DDL (CHECKs incluidos).
+persistence:test:
+  stage: test
+  image: rust:latest
+  services:
+    - postgres:16
+  variables:
+    POSTGRES_DB: origami_ci
+    POSTGRES_USER: origami
+    POSTGRES_PASSWORD: origami
+    # En jobs de GitLab CI el hostname del service es el nombre del servicio.
+    DATABASE_URL: postgres://origami:origami@postgres:5432/origami_ci
+  cache:
+    key: cargo-cache
+    paths:
+      - target/
+      - .cargo/registry/
+  script:
+    - cargo test -p persistence
+
 # Fase 3.1: aplica las migraciones y el seed de `/db` contra un PostgreSQL
 # efímero y falla si algún `psql` retorna error. `ON_ERROR_STOP=1` convierte
 # cualquier error de SQL en fallo de job; también corre la migración `down`

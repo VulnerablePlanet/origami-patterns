@@ -1,5 +1,9 @@
 /target
 **/*.rs.bk
 
+# Bundle de deploy del cliente generado por `trunk build` (Fase 3.4/3.6):
+# artefacto de build, nunca se versiona.
+/client/dist/
+
 # Worktrees de agentes y artefactos locales de Claude Code
 .claude/worktrees/
