@@ -3,11 +3,23 @@
 stages:
   - test
 
+# La imagen oficial `rust` fija CARGO_HOME=/usr/local/cargo, FUERA de
+# $CI_PROJECT_DIR — y la cache de GitLab solo admite rutas bajo el project
+# dir, así que cachear `.cargo/registry/` sin esto no captura NADA (el
+# registry se re-descargaba en cada job). Redirigir CARGO_HOME al workspace
+# hace que la ruta cacheada sea la que cargo escribe de verdad.
+variables:
+  CARGO_HOME: $CI_PROJECT_DIR/.cargo
+
+# Cache POR JOB (key con $CI_JOB_NAME): los tres jobs Rust producen target/
+# incompatibles entre sí (tests nativos, wasm, persistence) y una key
+# compartida es last-writer-wins — cada pipeline descargaría el target/ de
+# otro job y recompilaría igual, pagando además el zip/unzip de varios GB.
 engine:test:
   stage: test
   image: rust:latest
   cache:
-    key: cargo-cache
+    key: cargo-$CI_JOB_NAME
     paths:
       - target/
       - .cargo/registry/
@@ -21,7 +33,7 @@ client:wasm-build:
   stage: test
   image: rust:latest
   cache:
-    key: cargo-cache
+    key: cargo-$CI_JOB_NAME
     paths:
       - target/
       - .cargo/registry/
@@ -47,7 +59,7 @@ persistence:test:
     # En jobs de GitLab CI el hostname del service es el nombre del servicio.
     DATABASE_URL: postgres://origami:origami@postgres:5432/origami_ci
   cache:
-    key: cargo-cache
+    key: cargo-$CI_JOB_NAME
     paths:
       - target/
       - .cargo/registry/
