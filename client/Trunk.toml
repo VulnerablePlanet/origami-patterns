@@ -17,5 +17,9 @@ ignore = ["../target", "dist"]
 
 [serve]
 address = "127.0.0.1"
-port = 8080
+# 8081 y no 8080: el ai-service escucha en 8080 (que es donde el
+# INFERENCE_ENDPOINT por defecto del cliente busca /infer). Con ambos en
+# 8080 colisionan al levantar la pila local completa; el fetch cross-origin
+# 8081 → 8080 funciona gracias al CORS permisivo del /infer (Fase 3.5).
+port = 8081
 open = false

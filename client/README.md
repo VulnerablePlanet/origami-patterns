@@ -34,8 +34,9 @@ cd client
 trunk serve
 ```
 
-Sirve en `http://127.0.0.1:8080` y reconstruye al detectar cambios en
-`src/`.
+Sirve en `http://127.0.0.1:8081` y reconstruye al detectar cambios en
+`src/` (8081 y no 8080 para no colisionar con el `ai-service`, que escucha
+en 8080 — donde el `INFERENCE_ENDPOINT` por defecto busca `/infer`).
 
 ### Build de deploy
 

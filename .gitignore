@@ -7,3 +7,6 @@
 
 # Worktrees de agentes y artefactos locales de Claude Code
 .claude/worktrees/
+
+# Artefactos locales de desarrollo (checkpoint del VAE, datasets regenerados)
+/.local/
