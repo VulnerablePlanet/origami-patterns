@@ -187,13 +187,22 @@ físico es 3D; lo genuinamente multidimensional es el espacio de
 configuraciones (ángulos de pliegue), que el motor YA modela (bar-hinge +
 trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
 
-- [ ] 4.0 `engine::planar` — del trazado del editor al `CreasePattern`:
+- [x] 4.0 `engine::planar` — del trazado del editor al `CreasePattern`:
       planarización del arreglo de segmentos (dedupe de vértices con
       tolerancia, partición en TODAS las intersecciones), borde del papel
       como creases Border, extracción de caras por recorrido de semiaristas
       (orden angular, cara exterior descartada), salida determinista y
       `Result` estructural (nunca panic). Tests: roundtrip Miura 3x3 desde
       sus segmentos, propiedad de Euler V−E+F=2, proptest sin panics.
+      HECHO (20 tests nuevos, 74 en engine). Núcleo real:
+      `planarize_with_border(polígono simple)` — el fixture Miura NO es un
+      papel cuadrado (contorno hexagonal cóncavo) — con `planarize(lado)`
+      como caso cuadrado del editor. Epsilon 1e-12 relativo (3 órdenes bajo
+      las tolerancias de validación aguas abajo); colineales solapados con
+      asignaciones distintas → `ConflictingOverlap` explícito; colgantes,
+      islas y caras no simples → error explicable (precondición de la
+      triangulación en abanico). Límites honestos: O(n²) por pares (escala
+      de editor), polígono de borde debe ser simple.
 - [ ] 4.1 Editor 2D en `/client`: modo edición sobre la vista 2D (papel
       cuadrado con medidas y rejilla de snap configurables), dibujar/borrar
       segmentos, asignar montaña (rojo)/valle (azul), undo/redo integrado en
@@ -207,6 +216,11 @@ trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
       1-GDL (`bar_hinge_solve`) → la RUEDA pliega/despliega según las líneas
       rojas/azules (zoom pasa a Ctrl+scroll — tradeoff aceptado: el plegado
       es la interacción primaria pedida); mouse orbita como hoy.
-- [ ] 4.4 IA relegada a UI explícita: botones on-screen (generar candidatos,
+- [x] 4.4 IA relegada a UI explícita: botones on-screen (generar candidatos,
       ciclar, presets domo/puente, plegar) + overlay de ayuda con el mapa de
       teclas; mismos caminos de código que los atajos (un solo `input_map`).
+      HECHO (93 tests de client, 5 nuevos): catálogo puro `ui_panel.rs` +
+      adaptador `ui.rs`; los systems funden tecla O botón sobre el mismo
+      predicado (botón Generar deshabilitado con petición en vuelo, mismo
+      `generate_requested`). Features Bevy en tabla BASE: `bevy_ui_render`
+      (desde 0.17 `bevy_ui` no pinta) y `default_font` (ASCII puro).
