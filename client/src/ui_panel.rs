@@ -34,6 +34,11 @@ pub enum UiAction {
     LoadBridge,
     /// Play/pausa de la animación de plegado (Espacio).
     ToggleFoldPlayback,
+    /// Entrar/salir del modo editor 2D de crease patterns (tecla `E`, 4.1).
+    ToggleEditor,
+    /// Construir el 3D desde el sketch del editor (tecla Enter, 4.1):
+    /// planarizar → validar → documento nuevo.
+    BuildFromSketch,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -41,13 +46,15 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 7] = [
+    pub const ALL: [UiAction; 9] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
         UiAction::LoadDome,
         UiAction::LoadBridge,
         UiAction::ToggleFoldPlayback,
+        UiAction::ToggleEditor,
+        UiAction::BuildFromSketch,
         UiAction::ToggleHelp,
     ];
 }
@@ -66,6 +73,10 @@ pub struct ButtonSpec {
 /// de Fira Mono) no cubre flechas (◀/▶) ni acentos, y un glifo ausente se
 /// pinta como hueco — "< Candidato" es menos bonito pero siempre legible.
 pub const PANEL_BUTTONS: &[ButtonSpec] = &[
+    // El editor manual es el flujo PRINCIPAL desde el pivot de Fase 4: sus
+    // dos acciones encabezan el panel; la IA y los presets quedan debajo.
+    ButtonSpec { label: "Editor (E)", action: UiAction::ToggleEditor },
+    ButtonSpec { label: "Construir 3D (Enter)", action: UiAction::BuildFromSketch },
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev },
     ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext },
@@ -89,6 +100,14 @@ pub fn generate_button_enabled(inference_loading: bool) -> bool {
 /// referencia técnica sigue siendo la tabla del doc-comment de `input_map`.
 pub const HELP_LINES: &[&str] = &[
     "Atajos de teclado",
+    "",
+    "E             Modo editor 2D: dibujar el crease pattern",
+    "  Arrastrar   BIzq dibuja un trazo (snap a la rejilla)",
+    "  BDer        Borra el trazo cercano al cursor",
+    "  M / V       Pluma montana (rojo) / valle (azul)",
+    "  C           Cambia montana<->valle del trazo cercano",
+    "  Enter       Construir 3D (valida y carga el patron)",
+    "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
     "",
     "G             Generar candidatos (IA, ai-service)",
     "RePag/AvPag   Candidato anterior / siguiente",
@@ -206,6 +225,8 @@ mod tests {
         for needle in [
             "G", "RePag", "AvPag", "1 / 2", "Espacio", "Tab", "Izq/Der", "Ctrl+Z", "F1/F2/F3",
             "H", "Blender", "Maya", "CAD", "Rueda",
+            // Modo editor 2D (4.1).
+            "E ", "M / V", "Enter", "BDer", "montana",
         ] {
             assert!(joined.contains(needle), "falta {needle:?} en la ayuda");
         }

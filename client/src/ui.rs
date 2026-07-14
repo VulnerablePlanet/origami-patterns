@@ -13,6 +13,7 @@
 use bevy::prelude::*;
 
 use crate::app::{InferenceState, InferenceStateRes};
+use crate::editor_ui::EditorFeedbackRes;
 use crate::ui_panel::{self, HelpOverlay, UiAction};
 
 /// Tamaño de fuente de las etiquetas de los botones (panel discreto).
@@ -24,6 +25,10 @@ const BUTTON_BG: Color = Color::srgba(0.13, 0.13, 0.16, 0.92);
 const BUTTON_BG_HOVER: Color = Color::srgba(0.24, 0.24, 0.30, 0.95);
 const BUTTON_BG_PRESSED: Color = Color::srgba(0.36, 0.33, 0.18, 0.95);
 const BUTTON_BG_DISABLED: Color = Color::srgba(0.10, 0.10, 0.11, 0.55);
+/// Fondo del botón "Construir 3D" cuando el último intento fue RECHAZADO
+/// (4.1: feedback mínimo — el motivo completo queda consultable en
+/// `EditorFeedbackRes` y en el log; la 4.2 pintará el feedback fino).
+const BUTTON_BG_ERROR: Color = Color::srgba(0.45, 0.12, 0.10, 0.95);
 /// Color del texto de los botones y su variante deshabilitada.
 const BUTTON_TEXT: Color = Color::srgb(0.92, 0.92, 0.94);
 const BUTTON_TEXT_DISABLED: Color = Color::srgb(0.55, 0.55, 0.58);
@@ -51,6 +56,12 @@ pub struct ActionButton(pub UiAction);
 /// la inferencia (deshabilitado mientras hay una petición en vuelo).
 #[derive(Component)]
 pub struct GenerateButton;
+
+/// Marcador del botón "Construir 3D" (4.1): su fondo refleja el veredicto del
+/// último intento de construcción (rojo si fue rechazado) — el estado de
+/// verdad es `EditorFeedbackRes` (puro en `editor`), nunca el color.
+#[derive(Component)]
+pub struct BuildButton;
 
 /// Marcador del nodo raíz del overlay de ayuda (su `Visibility` refleja el
 /// estado puro de [`HelpOverlayRes`], nunca al revés).
@@ -99,6 +110,9 @@ pub fn spawn_ui(mut commands: Commands) {
                 });
                 if spec.action == UiAction::Generate {
                     button.insert(GenerateButton);
+                }
+                if spec.action == UiAction::BuildFromSketch {
+                    button.insert(BuildButton);
                 }
             }
         });
@@ -153,22 +167,35 @@ pub fn emit_button_actions(
 /// bloquea la tecla `G`, vía el predicado compartido. Recorre ~7 botones por
 /// frame (más barato que afinar filtros de cambio) pero solo ESCRIBE si el
 /// color difiere, para no invalidar el render de UI en frames quietos.
+/// Datos de query de un botón del panel para [`button_visuals`] (alias:
+/// clippy `type_complexity`, y da nombre al patrón "botón con marcadores
+/// opcionales de política visual").
+type ButtonVisualQuery = (
+    &'static Interaction,
+    &'static mut BackgroundColor,
+    Option<&'static GenerateButton>,
+    Option<&'static BuildButton>,
+    &'static Children,
+);
+
 pub fn button_visuals(
     inference: Res<InferenceStateRes>,
-    mut buttons: Query<(
-        &Interaction,
-        &mut BackgroundColor,
-        Option<&GenerateButton>,
-        &Children,
-    )>,
+    editor_feedback: Res<EditorFeedbackRes>,
+    mut buttons: Query<ButtonVisualQuery>,
     mut texts: Query<&mut TextColor>,
 ) {
     let generate_enabled =
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
-    for (interaction, mut bg, generate, children) in &mut buttons {
+    let build_rejected = editor_feedback.0.is_rejected();
+    for (interaction, mut bg, generate, build, children) in &mut buttons {
         let disabled = generate.is_some() && !generate_enabled;
         let target_bg = if disabled {
             BUTTON_BG_DISABLED
+        } else if build.is_some() && build_rejected {
+            // 4.1: el último "Construir 3D" fue rechazado — feedback mínimo
+            // visible; se limpia solo al editar el sketch (el veredicto viejo
+            // ya no describe el dibujo) o al construir con éxito.
+            BUTTON_BG_ERROR
         } else {
             match interaction {
                 Interaction::Pressed => BUTTON_BG_PRESSED,

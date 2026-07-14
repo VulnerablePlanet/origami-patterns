@@ -15,6 +15,7 @@ use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
+use crate::editor_ui::{self, EditorModeRes};
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
@@ -90,6 +91,12 @@ pub struct PresetRes(pub InputPreset);
 /// Handle de la malla del papel, para reescribir sus atributos al cambiar de frame.
 #[derive(Resource)]
 pub struct PaperMesh(pub Handle<Mesh>);
+
+/// Marcador de la ENTIDAD de la malla del papel plegable: el modo editor
+/// (4.1) la oculta mientras dibuja (la escena del editor es el papel del
+/// sketch, no el CP del documento) y la restaura al salir.
+#[derive(Component)]
+pub struct PaperSurface;
 
 /// Selección/hover actual (estado puro en `selection`, wrapper para el ECS).
 #[derive(Resource, Default)]
@@ -232,32 +239,62 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
             .init_resource::<ui::HelpOverlayRes>()
+            .init_resource::<EditorModeRes>()
+            .init_resource::<editor_ui::EditorSketchRes>()
+            .init_resource::<editor_ui::EditorHistoryRes>()
+            .init_resource::<editor_ui::EditorGestureRes>()
+            .init_resource::<editor_ui::EditorPenRes>()
+            .init_resource::<editor_ui::EditorFeedbackRes>()
             .add_message::<UiActionMsg>()
             .add_systems(Startup, (setup, ui::spawn_ui))
             .add_systems(
                 Update,
+                // Grupos anidados (un tuple de systems admite 20 elementos
+                // como máximo) con `chain()` en cada nivel: el orden TOTAL
+                // sigue siendo determinista, exactamente el textual.
                 (
-                    // Los botones emiten sus mensajes ANTES de los systems que
-                    // los consumen: entrega en el mismo frame que la pulsación.
-                    ui::emit_button_actions,
-                    switch_preset,
-                    view_toggle,
-                    step_frame,
-                    undo_redo,
-                    cycle_candidates,
-                    select_predefined_shape,
-                    request_inference,
-                    consume_inference_response,
-                    fold_animation_input,
-                    animate_fold,
-                    interaction_input,
-                    camera_input,
-                    sync_camera_transform,
-                    update_picking,
-                    sync_paper_mesh,
-                    draw_overlay,
-                    ui::toggle_help,
-                    ui::button_visuals,
+                    (
+                        // Los botones emiten sus mensajes ANTES de los systems
+                        // que los consumen: entrega en el mismo frame que la
+                        // pulsación.
+                        ui::emit_button_actions,
+                        switch_preset,
+                        // El editor conmuta ANTES de `view_toggle` para que la
+                        // transición de vista que fuerza arranque este frame.
+                        editor_ui::editor_toggle,
+                        view_toggle,
+                        // Sobreescribe la órbita de `view_toggle` mientras el
+                        // editor está activo (encuadra el papel, no el CP).
+                        editor_ui::editor_camera,
+                        step_frame,
+                        undo_redo,
+                        editor_ui::editor_undo_redo,
+                        cycle_candidates,
+                        select_predefined_shape,
+                    )
+                        .chain(),
+                    (
+                        request_inference,
+                        consume_inference_response,
+                        fold_animation_input,
+                        animate_fold,
+                        interaction_input,
+                        editor_ui::editor_draw_input,
+                        editor_ui::editor_build,
+                        camera_input,
+                        sync_camera_transform,
+                        update_picking,
+                    )
+                        .chain(),
+                    (
+                        sync_paper_mesh,
+                        editor_ui::editor_visibility,
+                        draw_overlay,
+                        editor_ui::draw_editor,
+                        ui::toggle_help,
+                        ui::button_visuals,
+                    )
+                        .chain(),
                 )
                     .chain(),
             );
@@ -296,6 +333,7 @@ fn setup(
 
     // Papel: material doble cara (un CP plegado se ve por ambos lados).
     commands.spawn((
+        PaperSurface,
         Mesh3d(mesh_handle.clone()),
         MeshMaterial3d(materials.add(StandardMaterial {
             base_color: Color::srgb(0.93, 0.91, 0.86),
@@ -352,6 +390,7 @@ fn view_toggle(
     time: Res<Time>,
     camera: Single<&Projection, With<Camera3d>>,
     model: Res<FoldModelRes>,
+    editor_mode: Res<EditorModeRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut orbit: ResMut<OrbitRes>,
     mut saved: ResMut<SavedOrbitRes>,
@@ -359,7 +398,10 @@ fn view_toggle(
     mut highlight: ResMut<CollisionHighlightRes>,
     mut history: ResMut<HistoryRes>,
 ) {
-    if keys.just_pressed(KeyCode::Tab) {
+    // Con el MODO EDITOR activo (4.1) Tab se ignora: la vista es del editor
+    // (la conduce `editor_toggle`/`editor_camera`), no del documento plegable.
+    // El avance de la transición y la cámara de la excursión siguen aquí.
+    if keys.just_pressed(KeyCode::Tab) && !editor_mode.0 {
         // La cámara 3D se guarda UNA vez por excursión a 2D (conmutar a mitad
         // de transición no debe sobreescribirla con un estado mezclado).
         if saved.0.is_none() {
@@ -1060,8 +1102,9 @@ fn pointer_state(buttons: &ButtonInput<MouseButton>, keys: &ButtonInput<KeyCode>
     }
 }
 
-/// (fov_y, aspecto) de la proyección de la cámara.
-fn perspective_params(projection: &Projection) -> (f32, f32) {
+/// (fov_y, aspecto) de la proyección de la cámara. `pub(crate)`: lo reutiliza
+/// el adaptador del editor (4.1) para encuadrar su cámara cenital.
+pub(crate) fn perspective_params(projection: &Projection) -> (f32, f32) {
     match projection {
         Projection::Perspective(p) => (p.fov, p.aspect_ratio),
         _ => (FALLBACK_FOV, FALLBACK_ASPECT),
@@ -1132,7 +1175,9 @@ fn camera_input(
 }
 
 /// Rayo de picking que pasa por una posición de ventana, en espacio mundo.
-fn pick_ray_at(
+/// `pub(crate)`: lo reutiliza el editor (4.1) para proyectar el cursor sobre
+/// el plano del papel.
+pub(crate) fn pick_ray_at(
     camera: &Camera,
     camera_transform: &GlobalTransform,
     position: Vec2,
@@ -1292,10 +1337,17 @@ fn draw_overlay(
     feedback: Res<DragFeedbackRes>,
     highlight: Res<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
+    editor_mode: Res<EditorModeRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform, &Projection)>,
     mut gizmos: Gizmos,
 ) {
+    // Con el MODO EDITOR activo (4.1) el overlay del documento plegable se
+    // suprime entero (creases, vértices, slider): la escena es la del editor
+    // (`editor_ui::draw_editor` — papel del sketch, rejilla y trazos).
+    if editor_mode.0 {
+        return;
+    }
     // Posiciones de RENDER: mezcladas con el layout 2D durante la transición.
     let positions = display_positions(&model.0, &transition.0);
     // Los controles de plegado solo existen asentado en 3D (la vista 2D es de
