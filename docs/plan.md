@@ -203,19 +203,35 @@ trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
       islas y caras no simples → error explicable (precondición de la
       triangulación en abanico). Límites honestos: O(n²) por pares (escala
       de editor), polígono de borde debe ser simple.
-- [ ] 4.1 Editor 2D en `/client`: modo edición sobre la vista 2D (papel
+- [x] 4.1 Editor 2D en `/client`: modo edición sobre la vista 2D (papel
       cuadrado con medidas y rejilla de snap configurables), dibujar/borrar
       segmentos, asignar montaña (rojo)/valle (azul), undo/redo integrado en
       el historial existente. Estado puro headless-testable; Bevy solo adapta.
+      HECHO (103 tests de client, 10 nuevos): `editor.rs` puro
+      (`EditorSketch`: snap al añadir = recorte + cuantización a rejilla n×n,
+      IDs estables, borrar/reasignar por proximidad, `to_crease_pattern`
+      delega ÍNTEGRO en `engine::planar`) + adaptador `editor_ui.rs` (tecla
+      `E`, arrastre LMB dibuja, RMB borra, plumas M/V, C reasigna, Enter
+      construye con `validate_crease_pattern` OBLIGATORIO por el camino de
+      documento-nuevo; rechazo deja el sketch intacto y el motivo consultable
+      en `BuildFeedback`). Historial del sketch SEPARADO del de plegado
+      (decisión documentada en `editor.rs`). Medidas/config finas de papel → 4.2.
 - [ ] 4.2 Validación en vivo: overlay por vértice (Kawasaki/Maekawa) durante
       el dibujo + veredicto completo (`validate_crease_pattern`) al pasar a
       3D. No bloquea el dibujo; explica. HONESTO con el límite conocido: el
       detector 1-GDL solo certifica tiras — un patrón plano-plegable denso
       puede no tener trayectoria rígida y el editor debe decirlo claro.
-- [ ] 4.3 Generar 3D + plegado con scroll: patrón válido → trayectoria
+- [x] 4.3 Generar 3D + plegado con scroll: patrón válido → trayectoria
       1-GDL (`bar_hinge_solve`) → la RUEDA pliega/despliega según las líneas
       rojas/azules (zoom pasa a Ctrl+scroll — tradeoff aceptado: el plegado
       es la interacción primaria pedida); mouse orbita como hoy.
+      HECHO (97 tests de client, 4 nuevos): decisión rueda→acción con UNA
+      definición pura (`input_map::scroll_action`, común a los 3 presets);
+      una línea de rueda = un frame (misma unidad y mismo camino que ←/→:
+      `FoldModel::step`, mismo clamp y re-alineación con la rejilla);
+      fracciones de trackpad acumuladas como residuo firmado sin pérdida
+      (`fold_scroll_steps`); un tick de rueda PAUSA la animación en curso
+      (`FoldAnimation::interrupt_for_manual_control` — el manual manda).
 - [x] 4.4 IA relegada a UI explícita: botones on-screen (generar candidatos,
       ciclar, presets domo/puente, plegar) + overlay de ayuda con el mapa de
       teclas; mismos caminos de código que los atajos (un solo `input_map`).
