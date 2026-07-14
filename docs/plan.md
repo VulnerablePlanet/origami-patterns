@@ -216,11 +216,21 @@ trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
       documento-nuevo; rechazo deja el sketch intacto y el motivo consultable
       en `BuildFeedback`). Historial del sketch SEPARADO del de plegado
       (decisión documentada en `editor.rs`). Medidas/config finas de papel → 4.2.
-- [ ] 4.2 Validación en vivo: overlay por vértice (Kawasaki/Maekawa) durante
+- [x] 4.2 Validación en vivo: overlay por vértice (Kawasaki/Maekawa) durante
       el dibujo + veredicto completo (`validate_crease_pattern`) al pasar a
       3D. No bloquea el dibujo; explica. HONESTO con el límite conocido: el
       detector 1-GDL solo certifica tiras — un patrón plano-plegable denso
       puede no tener trayectoria rígida y el editor debe decirlo claro.
+      HECHO (114 tests de client, 7 nuevos): `editor_validation.rs` puro —
+      SIN API nueva en el engine (`kawasaki_check`/`maekawa_check` ya
+      devuelven violaciones por vértice; el client solo cruza conjuntos,
+      cero matemática reimplementada). Marcadores en modo editor: verde =
+      checks locales OK, rojo = viola Kawasaki (fallo duro), naranja =
+      viola Maekawa (Warning, ADR-0001); borde ámbar si no planariza (un
+      dibujo a medias está colgante casi siempre — no bloquea). Recalcula
+      SOLO al cambiar el sketch (cache por igualdad). El tipo se llama
+      `LiveValidation::local_checks_pass`, nunca "is_valid" — mismo
+      tolerance que el veredicto de Enter; el límite 1-GDL está en la ayuda.
 - [x] 4.3 Generar 3D + plegado con scroll: patrón válido → trayectoria
       1-GDL (`bar_hinge_solve`) → la RUEDA pliega/despliega según las líneas
       rojas/azules (zoom pasa a Ctrl+scroll — tradeoff aceptado: el plegado
