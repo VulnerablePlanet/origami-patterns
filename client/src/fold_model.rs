@@ -393,6 +393,36 @@ mod tests {
         assert_eq!(model.position(), 0.0);
     }
 
+    /// GARANTIZA (4.3): el plegado por RUEDA comparte camino con las flechas —
+    /// las líneas acumuladas se convierten en pasos enteros
+    /// (`input_map::fold_scroll_steps`) que van por `step`, con idénticos
+    /// invariantes: una línea = un frame, clamp en ambos extremos de la
+    /// trayectoria y re-alineación con la rejilla desde una posición
+    /// fraccional del slider/gizmo.
+    #[test]
+    fn wheel_steps_share_arrow_invariants() {
+        let mut model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        let last = (model.frame_count() - 1) as f64;
+        // Desplegar desde plano: satura en el frame 0.
+        let (steps, _) = crate::input_map::fold_scroll_steps(-3.0);
+        model.step(steps);
+        assert_eq!(model.position(), 0.0, "la rueda satura en el frame 0");
+        // Una línea de rueda = exactamente un frame.
+        let (steps, _) = crate::input_map::fold_scroll_steps(1.0);
+        model.step(steps);
+        assert_eq!(model.position(), 1.0);
+        // Desde una posición fraccional, el tick re-alinea con la rejilla
+        // (misma semántica de scrubbing que ←/→).
+        model.set_position(1.4);
+        let (steps, _) = crate::input_map::fold_scroll_steps(1.0);
+        model.step(steps);
+        assert_eq!(model.position(), 2.0, "re-alineación con la rejilla de frames");
+        // Un giro enorme hacia plegar satura en el último frame.
+        let (steps, _) = crate::input_map::fold_scroll_steps(1e6);
+        model.step(steps);
+        assert_eq!(model.position(), last, "la rueda satura en el último frame");
+    }
+
     /// GARANTIZA: los buffers de malla son consistentes — un vértice por
     /// esquina de triángulo, normales unitarias y todos los índices en rango.
     #[test]

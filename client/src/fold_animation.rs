@@ -116,6 +116,18 @@ impl FoldAnimation {
         }
     }
 
+    /// Política 4.3 (el control MANUAL manda): un tick de rueda de plegado
+    /// durante la reproducción PAUSA la animación en su posición actual — el
+    /// scroll y la animación nunca compiten por la fracción. Devuelve `true`
+    /// si la animación estaba reproduciéndose (el llamador registra entonces
+    /// el gesto en el historial, igual que una pausa manual con Espacio).
+    /// Posición, dirección y velocidad no se tocan; ya en pausa es no-op.
+    pub fn interrupt_for_manual_control(&mut self) -> bool {
+        let was_playing = self.playing;
+        self.playing = false;
+        was_playing
+    }
+
     /// Invierte la dirección de reproducción (conserva el estado play/pause y
     /// la posición actual: sin saltos, igual que `ViewTransition::toggle`).
     pub fn reverse(&mut self) {
@@ -230,6 +242,26 @@ mod tests {
         assert_eq!(anim.position(), 1.0);
         anim.play();
         assert!(!anim.is_playing(), "ya en el objetivo: play() no reproduce");
+    }
+
+    /// GARANTIZA (4.3): el control manual manda — interrumpir DURANTE la
+    /// reproducción pausa la animación y devuelve `true` (el llamador
+    /// registra el gesto en el historial); interrumpir ya en pausa es no-op
+    /// y devuelve `false`; posición y dirección quedan intactas en ambos
+    /// casos.
+    #[test]
+    fn manual_interrupt_pauses_and_reports_only_when_playing() {
+        let mut anim = FoldAnimation::new(1.0);
+        anim.play();
+        anim.tick(0.3);
+        let pos = anim.position();
+        assert!(anim.interrupt_for_manual_control(), "reproduciendo: la interrupción pausa");
+        assert!(!anim.is_playing());
+        assert_eq!(anim.position(), pos, "la posición no salta al pausar");
+        assert_eq!(anim.direction(), Direction::Forward, "la dirección no cambia");
+        assert!(!anim.interrupt_for_manual_control(), "ya en pausa: no-op, sin gesto");
+        assert!(!anim.is_playing());
+        assert_eq!(anim.position(), pos);
     }
 
     /// GARANTIZA: `reset()` vuelve a 0.0 sin tocar `playing` ni `direction`,

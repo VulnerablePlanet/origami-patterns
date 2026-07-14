@@ -113,6 +113,7 @@ pub const HELP_LINES: &[&str] = &[
     "RePag/AvPag   Candidato anterior / siguiente",
     "1 / 2         Forma predefinida: domo / puente",
     "Espacio       Play/pausa de la animacion de plegado",
+    "Rueda         Plegar / desplegar (un frame por linea)",
     "Tab           Vista 3D <-> patron 2D",
     "Izq/Der       Retroceder / avanzar un frame",
     "Ctrl+Z / Y    Deshacer / rehacer",
@@ -124,7 +125,7 @@ pub const HELP_LINES: &[&str] = &[
     "  Blender   orbita BCen (o Alt+BIzq), panea Shift+BCen",
     "  Maya      orbita Alt+BIzq, panea Alt/Shift+BCen, zoom Alt+BDer",
     "  CAD       orbita Shift+BCen, panea BCen",
-    "  Rueda     zoom al cursor (todos los presets)",
+    "  Ctrl+Rueda  zoom al cursor (todos los presets)",
 ];
 
 /// Estado puro de visibilidad del overlay de ayuda. Nace oculto (la ayuda es
@@ -224,7 +225,7 @@ mod tests {
         let joined = HELP_LINES.join("\n");
         for needle in [
             "G", "RePag", "AvPag", "1 / 2", "Espacio", "Tab", "Izq/Der", "Ctrl+Z", "F1/F2/F3",
-            "H", "Blender", "Maya", "CAD", "Rueda",
+            "H", "Blender", "Maya", "CAD", "Rueda", "Ctrl+Rueda",
             // Modo editor 2D (4.1).
             "E ", "M / V", "Enter", "BDer", "montana",
         ] {

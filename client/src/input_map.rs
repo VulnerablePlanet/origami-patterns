@@ -6,7 +6,8 @@
 //! |--------------------|----------------------------|-----------------------|-------------------------|
 //! | Orbit              | MMB · Alt+LMB              | Alt+LMB               | Shift+MMB               |
 //! | Pan                | Shift+MMB · Alt+Shift+LMB  | Alt+MMB · Shift+MMB   | MMB                     |
-//! | Zoom (rueda)       | rueda → al cursor          | rueda → al cursor     | rueda → al cursor       |
+//! | Plegar (rueda)     | rueda → pliega/despliega   | rueda → pliega/despl. | rueda → pliega/despl.   |
+//! | Zoom (rueda)       | Ctrl+rueda → al cursor     | Ctrl+rueda → al cursor| Ctrl+rueda → al cursor  |
 //! | Zoom (arrastre)    | —                          | Alt+RMB (vertical)    | —                       |
 //! | Frame selección    | F                          | F                     | F                       |
 //! | Seleccionar        | LMB (sin Alt)              | LMB (sin Alt)         | LMB (sin Alt)           |
@@ -36,6 +37,15 @@
 //! botón on-screen (`ui_panel::PANEL_BUTTONS`) que dispara EXACTAMENTE el
 //! mismo camino que su atajo: el system consumidor funde tecla O botón y pasa
 //! el resultado por el mismo predicado puro de este módulo.
+//!
+//! Desde 4.3 el plegado es la interacción PRIMARIA de la vista 3D: la rueda
+//! sin modificadores pliega/despliega el papel a lo largo de la trayectoria
+//! 1-GDL (una línea de rueda = un frame, la misma unidad que ←/→; ver
+//! [`fold_scroll_steps`]) y el zoom-to-cursor pasa a Ctrl+rueda en los TRES
+//! presets — ninguno usaba Ctrl+rueda para otra cosa, así que la tabla de
+//! arriba queda sin ambigüedad y es la referencia canónica. Si la animación
+//! de plegado (Espacio) está reproduciéndose, un tick de rueda la PAUSA y el
+//! control manual manda (`FoldAnimation::interrupt_for_manual_control`).
 //!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
 //! de botones/modificadores y preguntan a este módulo qué acción de cámara
@@ -114,6 +124,48 @@ pub fn drag_action(preset: InputPreset, p: PointerState) -> CameraDragAction {
     }
 }
 
+/// Acción asociada al movimiento de la RUEDA del ratón (Fase 4.3).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScrollAction {
+    /// Plegar/desplegar `lines` líneas de rueda a lo largo de la trayectoria
+    /// 1-GDL (positivo = plegar hacia el target, negativo = desplegar hacia
+    /// el papel plano). Ver [`fold_scroll_steps`] para la conversión a frames.
+    Fold(f32),
+    /// Zoom-to-cursor clásico (desde 4.3, con Ctrl), con las mismas líneas
+    /// firmadas de siempre (positivo acerca).
+    Zoom(f32),
+    /// Rueda quieta: nada que hacer.
+    None,
+}
+
+/// Decide la acción de la rueda para el preset y los modificadores dados:
+/// SIN Ctrl la rueda pliega/despliega (la interacción primaria del editor);
+/// CON Ctrl conserva el zoom-to-cursor. La regla es común a los tres presets
+/// — ninguno usaba Ctrl+rueda para otra cosa (ver la tabla del módulo) — y el
+/// parámetro `preset` fija el contrato, igual que en `selection_click_allowed`.
+pub fn scroll_action(preset: InputPreset, p: PointerState, lines: f32) -> ScrollAction {
+    let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
+    if lines == 0.0 {
+        ScrollAction::None
+    } else if p.ctrl {
+        ScrollAction::Zoom(lines)
+    } else {
+        ScrollAction::Fold(lines)
+    }
+}
+
+/// Sensibilidad del plegado por rueda (4.3): UNA línea de rueda = UN frame de
+/// la trayectoria — la MISMA unidad que las flechas ←/→ (`FoldModel::step`),
+/// para que ambos caminos re-alineen igual con la rejilla de frames y el
+/// clamp a los extremos sea el ya testeado. Los trackpads reportan fracciones
+/// de línea: el llamador acumula y esta función convierte solo las líneas
+/// COMPLETAS en pasos enteros, devolviendo el residuo pendiente para el
+/// siguiente tick (así ningún desplazamiento se pierde ni se redondea doble).
+pub fn fold_scroll_steps(accumulated_lines: f32) -> (isize, f32) {
+    let whole = accumulated_lines.trunc();
+    (whole as isize, accumulated_lines - whole)
+}
+
 /// Indica si un click izquierdo debe interpretarse como selección con este
 /// preset (y no como parte de un gesto de cámara). En todos los presets la
 /// selección es LMB sin Alt (Alt+LMB orbita en Blender/Maya) y sin MMB activo.
@@ -188,6 +240,54 @@ mod tests {
         assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Pan);
         assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Orbit);
         assert_eq!(drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+    }
+
+    /// GARANTIZA (4.3): en TODOS los presets la rueda sin Ctrl PLIEGA y con
+    /// Ctrl hace ZOOM, conservando la magnitud firmada; los demás
+    /// modificadores (Shift/Alt) no cambian la decisión; y la rueda quieta no
+    /// hace nada, con o sin Ctrl.
+    #[test]
+    fn scroll_folds_without_ctrl_and_zooms_with_ctrl() {
+        for preset in [InputPreset::Blender, InputPreset::Maya, InputPreset::Cad] {
+            let plain = PointerState::default();
+            let ctrl = PointerState { ctrl: true, ..Default::default() };
+            assert_eq!(scroll_action(preset, plain, 1.0), ScrollAction::Fold(1.0));
+            assert_eq!(scroll_action(preset, plain, -2.5), ScrollAction::Fold(-2.5));
+            assert_eq!(scroll_action(preset, ctrl, 1.0), ScrollAction::Zoom(1.0));
+            assert_eq!(scroll_action(preset, ctrl, -2.5), ScrollAction::Zoom(-2.5));
+            // Shift/Alt no participan en la decisión de la rueda.
+            let shift_alt = PointerState { shift: true, alt: true, ..Default::default() };
+            assert_eq!(scroll_action(preset, shift_alt, 1.0), ScrollAction::Fold(1.0));
+            // Rueda quieta: nada, con o sin Ctrl.
+            assert_eq!(scroll_action(preset, plain, 0.0), ScrollAction::None);
+            assert_eq!(scroll_action(preset, ctrl, 0.0), ScrollAction::None);
+        }
+    }
+
+    /// GARANTIZA (4.3): una línea completa de rueda es EXACTAMENTE un frame
+    /// (misma unidad que ←/→), las fracciones de trackpad no producen paso
+    /// hasta completar la línea (quedan como residuo firmado) y la
+    /// acumulación residuo+delta alcanza el paso sin perder desplazamiento.
+    #[test]
+    fn fold_scroll_steps_accumulates_trackpad_fractions() {
+        assert_eq!(fold_scroll_steps(1.0), (1, 0.0));
+        assert_eq!(fold_scroll_steps(-1.0), (-1, 0.0));
+        assert_eq!(fold_scroll_steps(3.0), (3, 0.0));
+
+        let (steps, rest) = fold_scroll_steps(2.5);
+        assert_eq!(steps, 2);
+        assert!((rest - 0.5).abs() < 1e-6);
+
+        let (steps, rest) = fold_scroll_steps(-0.4);
+        assert_eq!(steps, 0, "una fracción no completa la línea");
+        assert!((rest + 0.4).abs() < 1e-6, "el residuo conserva el signo");
+
+        // Acumulación entre ticks: 0.6 + 0.6 completa una línea y deja ~0.2.
+        let (steps, rest) = fold_scroll_steps(0.6);
+        assert_eq!(steps, 0);
+        let (steps, rest) = fold_scroll_steps(rest + 0.6);
+        assert_eq!(steps, 1);
+        assert!((rest - 0.2).abs() < 1e-6);
     }
 
     /// GARANTIZA: el ciclado de candidatos es puro y sin dirección preferente

@@ -277,6 +277,9 @@ impl Plugin for ClientPlugin {
                         request_inference,
                         consume_inference_response,
                         fold_animation_input,
+                        // La rueda pliega (4.3) ANTES de `animate_fold`: si
+                        // pausa la animación, el manual manda este mismo frame.
+                        fold_scroll,
                         animate_fold,
                         interaction_input,
                         editor_ui::editor_draw_input,
@@ -806,6 +809,55 @@ fn fold_animation_input(
     }
 }
 
+/// La RUEDA del ratón pliega/despliega (4.3): la interacción primaria de la
+/// vista 3D. Cada línea de rueda avanza/retrocede UN frame de la trayectoria
+/// 1-GDL por el MISMO camino que las flechas ←/→ (`FoldModel::step`: mismo
+/// clamp a los extremos y misma re-alineación con la rejilla); las fracciones
+/// de línea de los trackpads se acumulan en un `Local` hasta completar líneas
+/// enteras (`input_map::fold_scroll_steps`). La decisión rueda→acción tiene
+/// UNA definición (`input_map::scroll_action`), compartida con el zoom de
+/// Ctrl+rueda en `camera_input`. Gates: solo asentado en 3D y sin gesto
+/// activo (mismo criterio que `cycle_candidates`); al bloquearse, el residuo
+/// acumulado muere con el contexto. Si la animación (Espacio) está
+/// reproduciéndose, un tick de rueda la PAUSA y el control manual manda
+/// (`FoldAnimation::interrupt_for_manual_control`); esa pausa cuenta como
+/// gesto de historial, igual que una pausa manual. Cada lote de pasos
+/// aplicado en un frame registra UNA entrada de historial (misma granularidad
+/// que una pulsación de flecha).
+#[allow(clippy::too_many_arguments)]
+fn fold_scroll(
+    preset: Res<PresetRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    scroll: Res<AccumulatedMouseScroll>,
+    transition: Res<ViewTransitionRes>,
+    gesture: Res<GestureRes>,
+    mut residual: Local<f32>,
+    mut anim: ResMut<FoldAnimationRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history: ResMut<HistoryRes>,
+) {
+    if !transition.0.is_settled_3d() || !matches!(gesture.0, ActiveGesture::None) {
+        *residual = 0.0;
+        return;
+    }
+    let pointer = pointer_state(&buttons, &keys);
+    let action = input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll));
+    let input_map::ScrollAction::Fold(lines) = action else {
+        return; // Zoom (Ctrl+rueda) lo atiende `camera_input`; quieta, nadie.
+    };
+    // Política 4.3: el scroll manual pausa una reproducción en curso.
+    let was_playing = anim.0.interrupt_for_manual_control();
+    let (steps, rest) = input_map::fold_scroll_steps(*residual + lines);
+    *residual = rest;
+    if steps != 0 {
+        model.0.step(steps);
+    }
+    if steps != 0 || was_playing {
+        history.0.push_if_changed(model.0.snapshot());
+    }
+}
+
 /// Conduce la fracción de `FoldModel` con la posición de la animación de
 /// plegado (3.3): SOLO mientras se reproduce, y nunca compite con un gesto de
 /// interacción manual (arco, slider, drag de vértice) ni con la vista 2D o
@@ -1090,6 +1142,16 @@ fn interaction_input(
     }
 }
 
+/// Normaliza el delta vertical de la rueda a "líneas" (los trackpads
+/// reportan píxeles; ver [`PIXELS_PER_LINE`]). Única conversión, compartida
+/// por el plegado por rueda (4.3) y el zoom de Ctrl+rueda.
+fn scroll_lines(scroll: &AccumulatedMouseScroll) -> f32 {
+    match scroll.unit {
+        MouseScrollUnit::Line => scroll.delta.y,
+        MouseScrollUnit::Pixel => scroll.delta.y / PIXELS_PER_LINE,
+    }
+}
+
 /// Lee el estado real de botones/modificadores para `input_map`.
 fn pointer_state(buttons: &ButtonInput<MouseButton>, keys: &ButtonInput<KeyCode>) -> PointerState {
     PointerState {
@@ -1151,14 +1213,15 @@ fn camera_input(
         }
     }
 
-    // Rueda: zoom-to-cursor. El anchor es el impacto del rayo del cursor
-    // contra la malla (Möller–Trumbore) y, si no hay impacto, el punto bajo
-    // el cursor sobre el plano perpendicular a la vista que pasa por el target.
-    if scroll.delta.y != 0.0 {
-        let lines = match scroll.unit {
-            MouseScrollUnit::Line => scroll.delta.y,
-            MouseScrollUnit::Pixel => scroll.delta.y / PIXELS_PER_LINE,
-        };
+    // Rueda: desde 4.3 la rueda "a secas" pliega (`fold_scroll`); aquí solo
+    // se atiende la variante Zoom (Ctrl+rueda), con el zoom-to-cursor intacto
+    // por dentro: el anchor es el impacto del rayo del cursor contra la malla
+    // (Möller–Trumbore) y, si no hay impacto, el punto bajo el cursor sobre
+    // el plano perpendicular a la vista que pasa por el target. La decisión
+    // rueda→acción tiene UNA definición (`input_map::scroll_action`).
+    if let input_map::ScrollAction::Zoom(lines) =
+        input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll))
+    {
         let anchor = cursor_pick_ray(camera, camera_transform, &window)
             .and_then(|ray| surface_hit(&ray, &model.0))
             .unwrap_or_else(|| plane_anchor(&orbit.0, camera, camera_transform, &window));
