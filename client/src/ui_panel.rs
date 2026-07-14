@@ -108,6 +108,11 @@ pub const HELP_LINES: &[&str] = &[
     "  C           Cambia montana<->valle del trazo cercano",
     "  Enter       Construir 3D (valida y carga el patron)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
+    "  (en vivo)   Vertice verde: Kawasaki y Maekawa OK (local);",
+    "              rojo: viola Kawasaki; naranja: viola Maekawa.",
+    "              Borde ambar: al trazado le falta cerrar (colgante).",
+    "              OJO: verde local NO garantiza plegado rigido 1-GDL",
+    "              (solo tiras lo certifican); Enter da el veredicto.",
     "",
     "G             Generar candidatos (IA, ai-service)",
     "RePag/AvPag   Candidato anterior / siguiente",
@@ -228,6 +233,9 @@ mod tests {
             "H", "Blender", "Maya", "CAD", "Rueda", "Ctrl+Rueda",
             // Modo editor 2D (4.1).
             "E ", "M / V", "Enter", "BDer", "montana",
+            // Validación en vivo (4.2): el overlay y su límite honesto deben
+            // estar explicados en la ayuda.
+            "Kawasaki", "Maekawa", "1-GDL",
         ] {
             assert!(joined.contains(needle), "falta {needle:?} en la ayuda");
         }

@@ -6,7 +6,8 @@
 //! [`fold_fraction`], [`gizmo_arc`], [`picking`], [`selection`],
 //! [`collision_feedback`], [`view_transition`], [`history`],
 //! [`candidates`], [`presets`], [`fold_animation`], [`ui_panel`],
-//! [`editor`]); los systems de Bevy ([`app`], [`ui`], [`editor_ui`]) son
+//! [`editor`], [`editor_validation`]); los systems de Bevy ([`app`], [`ui`],
+//! [`editor_ui`]) son
 //! adaptadores finos sobre ellos. El estado de verdad del plegado es
 //! `FoldState` + posición fraccional en la trayectoria — nunca los transforms
 //! de Bevy — y el undo/redo de 2.7 opera sobre snapshots de ese estado con
@@ -26,6 +27,7 @@
 pub mod app;
 pub mod editor;
 pub mod editor_ui;
+pub mod editor_validation;
 pub mod camera_controller;
 pub mod candidates;
 pub mod collision_feedback;

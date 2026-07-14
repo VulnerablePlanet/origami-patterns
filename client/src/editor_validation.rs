@@ -1,0 +1,269 @@
+//! Validación EN VIVO por vértice del sketch del editor (Fase 4.2), pura.
+//!
+//! Mientras el usuario dibuja, el editor debe ENSEÑAR qué vértice viola qué
+//! teorema local (dibujar líneas arbitrarias casi nunca cumple
+//! Kawasaki/Maekawa). Este módulo produce ese estado a partir del
+//! [`EditorSketch`]: planariza con `engine::planar` (vía
+//! `EditorSketch::to_crease_pattern`) y, si hay `CreasePattern`, evalúa en
+//! cada vértice INTERIOR los dos checks locales REUTILIZANDO los validadores
+//! del engine (`kawasaki_check`, `maekawa_check` — principio nº 2: la
+//! matemática de validación vive en `/engine`, el client solo consume sus
+//! veredictos por vértice). Los vértices de borde no llevan marcador: los
+//! teoremas no aplican ahí, y esa ausencia también enseña.
+//!
+//! LÍMITE HONESTO (documentado en el plan, tarea 4.2): "checks locales OK" NO
+//! significa "patrón construible". Kawasaki y Maekawa son condiciones locales
+//! (y Maekawa solo de plegado PLANO, ADR-0001: en el pipeline por defecto es
+//! Warning, no fallo duro); NO garantizan una trayectoria rígida 1-GDL — el
+//! detector barra-bisagra solo certifica tiras, y un patrón plano-plegable
+//! denso puede no tener trayectoria. El veredicto COMPLETO
+//! (`validate_crease_pattern` + trayectoria) sigue siendo el de
+//! `editor_build` (Enter). Por eso el tipo se llama [`LiveValidation`] y su
+//! método [`LiveValidation::local_checks_pass`], nunca "is_valid".
+//!
+//! Si el sketch NO planariza (trazo colgante, isla, solape conflictivo…), el
+//! estado es el error de `planar` tal cual (explicable en términos del
+//! trazado) y NO bloquea seguir dibujando: un dibujo a medias está colgante
+//! casi siempre y eso es normal, no un error del usuario.
+//!
+//! Puro: sin ECS ni ventana, testeable headless.
+
+use crate::editor::EditorSketch;
+use engine::kawasaki::kawasaki_check;
+use engine::maekawa::maekawa_check;
+use engine::validate::ValidationConfig;
+
+/// Veredicto local de UN vértice interior del CP planarizado, con su posición
+/// en el papel (coordenadas del engine) para que el adaptador lo pinte donde
+/// corresponde.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VertexMarker {
+    /// Posición del vértice en el papel (mismo sistema que el sketch).
+    pub position: (f64, f64),
+    /// Kawasaki local: suma alternada de ángulos sectoriales ≈ 0. Su
+    /// violación es fallo DURO también en el veredicto completo.
+    pub kawasaki_ok: bool,
+    /// Maekawa local: |montañas − valles| = 2. En el pipeline por defecto es
+    /// AVISO (ADR-0001: condición de plegado plano), no fallo duro.
+    pub maekawa_ok: bool,
+}
+
+impl VertexMarker {
+    /// Ambos checks locales pasan. Ver el límite honesto del módulo: esto NO
+    /// certifica que el patrón sea construible.
+    pub fn passes_local_checks(&self) -> bool {
+        self.kawasaki_ok && self.maekawa_ok
+    }
+}
+
+/// Estado de la validación en vivo del sketch completo.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LiveValidation {
+    /// El sketch planariza: un marcador por vértice INTERIOR del CP (los de
+    /// borde quedan fuera porque los teoremas no aplican). Puede estar vacío
+    /// (papel sin cruces interiores, p. ej. una sola diagonal).
+    Planar { markers: Vec<VertexMarker> },
+    /// El sketch no planariza: el motivo es el error de `engine::planar`,
+    /// explicable en términos del trazado. No hay marcadores por vértice
+    /// (no existe CP del que sacarlos) y NO bloquea seguir dibujando.
+    NotPlanar { reason: String },
+}
+
+impl Default for LiveValidation {
+    /// El sketch vacío planariza (el papel entero es una cara, sin vértices
+    /// interiores), así que el estado neutro es `Planar` sin marcadores.
+    fn default() -> Self {
+        LiveValidation::Planar { markers: Vec::new() }
+    }
+}
+
+impl LiveValidation {
+    /// `true` si el sketch planariza Y todos los vértices interiores pasan
+    /// ambos checks locales. OJO (límite honesto del módulo): esto NO implica
+    /// "patrón construible" — el veredicto completo es el de Enter
+    /// (`validate_crease_pattern` + trayectoria 1-GDL).
+    pub fn local_checks_pass(&self) -> bool {
+        match self {
+            LiveValidation::Planar { markers } => {
+                markers.iter().all(VertexMarker::passes_local_checks)
+            }
+            LiveValidation::NotPlanar { .. } => false,
+        }
+    }
+
+    /// Marcadores por vértice, vacío si el sketch no planariza.
+    pub fn markers(&self) -> &[VertexMarker] {
+        match self {
+            LiveValidation::Planar { markers } => markers,
+            LiveValidation::NotPlanar { .. } => &[],
+        }
+    }
+}
+
+/// Calcula el estado de validación en vivo de un sketch. Nunca panic: los
+/// errores estructurales del trazado viajan como [`LiveValidation::NotPlanar`].
+///
+/// La tolerancia de Kawasaki es LA MISMA que usará el veredicto completo
+/// (`ValidationConfig::default().kawasaki_tolerance`): un vértice verde aquí
+/// jamás se vuelve violación de Kawasaki al pulsar Enter por una tolerancia
+/// distinta.
+pub fn live_validation(sketch: &EditorSketch) -> LiveValidation {
+    let cp = match sketch.to_crease_pattern() {
+        Ok(cp) => cp,
+        Err(err) => return LiveValidation::NotPlanar { reason: err.to_string() },
+    };
+    let tolerance = ValidationConfig::default().kawasaki_tolerance;
+    // Los validadores del engine ya son "por vértice": devuelven la lista de
+    // vértices que violan cada teorema. Aquí solo se cruza esa lista con los
+    // vértices interiores (a escala de editor, la búsqueda lineal basta).
+    let kawasaki_bad: Vec<usize> = match kawasaki_check(&cp, tolerance) {
+        Ok(()) => Vec::new(),
+        Err(violations) => violations.into_iter().map(|v| v.vertex).collect(),
+    };
+    let maekawa_bad: Vec<usize> = match maekawa_check(&cp) {
+        Ok(()) => Vec::new(),
+        Err(violations) => violations.into_iter().map(|v| v.vertex).collect(),
+    };
+    let markers = cp
+        .interior_vertices()
+        .map(|v| VertexMarker {
+            position: (cp.vertices[v].position.x, cp.vertices[v].position.y),
+            kawasaki_ok: !kawasaki_bad.contains(&v),
+            maekawa_ok: !maekawa_bad.contains(&v),
+        })
+        .collect();
+    LiveValidation::Planar { markers }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::planar::SegmentAssignment;
+    use engine::validate::validate_crease_pattern;
+
+    fn sketch() -> EditorSketch {
+        EditorSketch::new(2.0, 8).expect("configuración válida")
+    }
+
+    /// GARANTIZA el estado neutro: el sketch vacío planariza (una sola cara)
+    /// y no tiene vértices interiores — sin marcadores, checks locales OK
+    /// (vacuamente) y coincide con el `Default` del tipo.
+    #[test]
+    fn empty_sketch_is_planar_without_markers() {
+        let state = live_validation(&sketch());
+        assert_eq!(state, LiveValidation::default());
+        assert!(state.markers().is_empty());
+        assert!(state.local_checks_pass());
+    }
+
+    /// GARANTIZA el caso del enunciado de 4.2: en la cruz montaña/valle el
+    /// vértice central tiene 2M+2V (|M−V| = 0 ≠ 2) — VIOLA Maekawa y debe
+    /// marcarse — pero PASA Kawasaki (4 sectores de 90°, suma alternada 0).
+    #[test]
+    fn cross_center_violates_maekawa_but_not_kawasaki() {
+        let mut s = sketch();
+        s.add_stroke((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let state = live_validation(&s);
+        let markers = state.markers();
+        assert_eq!(markers.len(), 1, "el cruce es el único vértice interior");
+        let m = &markers[0];
+        assert_eq!(m.position, (1.0, 1.0), "el marcador vive donde el vértice");
+        assert!(m.kawasaki_ok, "4 sectores de 90 grados satisfacen Kawasaki");
+        assert!(!m.maekawa_ok, "2M+2V viola Maekawa");
+        assert!(!m.passes_local_checks());
+        assert!(!state.local_checks_pass());
+    }
+
+    /// GARANTIZA que Kawasaki también se reporta por vértice: la cruz OBLICUA
+    /// (diagonal + vertical) produce sectores 45/135/45/135 cuya suma
+    /// alternada es 180° — el centro viola Kawasaki.
+    #[test]
+    fn skew_cross_center_violates_kawasaki() {
+        let mut s = sketch();
+        s.add_stroke((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Valley).unwrap();
+        let state = live_validation(&s);
+        let markers = state.markers();
+        assert_eq!(markers.len(), 1);
+        assert!(!markers[0].kawasaki_ok, "45-135+45-135 = -180 != 0");
+        assert!(!state.local_checks_pass());
+    }
+
+    /// GARANTIZA el marcador VERDE: el "plus" 3M+1V desde el centro a los
+    /// puntos medios de los bordes pasa Kawasaki (4×90°) y Maekawa
+    /// (|3−1| = 2). Y GARANTIZA el límite honesto en el nombre del método:
+    /// `local_checks_pass` habla de checks locales, no de construibilidad.
+    #[test]
+    fn plus_three_mountains_one_valley_passes_local_checks() {
+        let mut s = sketch();
+        s.add_stroke((1.0, 1.0), (1.0, 0.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (0.0, 1.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let state = live_validation(&s);
+        let markers = state.markers();
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0].kawasaki_ok);
+        assert!(markers[0].maekawa_ok);
+        assert!(state.local_checks_pass());
+    }
+
+    /// GARANTIZA: una diagonal simple no tiene vértices interiores — estado
+    /// `Planar` sin marcadores (nada que enseñar por vértice).
+    #[test]
+    fn diagonal_has_no_interior_vertices() {
+        let mut s = sketch();
+        s.add_stroke((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        let state = live_validation(&s);
+        assert!(matches!(&state, LiveValidation::Planar { markers } if markers.is_empty()));
+        assert!(state.local_checks_pass());
+    }
+
+    /// GARANTIZA: un trazo colgante da `NotPlanar` con el motivo del engine,
+    /// SIN panic, y `local_checks_pass` es false (no hay CP que certificar).
+    #[test]
+    fn dangling_stroke_reports_planar_error_without_panic() {
+        let mut s = sketch();
+        s.add_stroke((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap();
+        let state = live_validation(&s);
+        match &state {
+            LiveValidation::NotPlanar { reason } => {
+                assert!(!reason.is_empty(), "el motivo debe ser explicable");
+            }
+            other => panic!("un colgante debe ser NotPlanar, no {other:?}"),
+        }
+        assert!(state.markers().is_empty());
+        assert!(!state.local_checks_pass());
+    }
+
+    /// GARANTIZA la coherencia con el veredicto completo de Enter: los
+    /// vértices que este módulo marca como violación de Maekawa son
+    /// EXACTAMENTE los del informe de `validate_crease_pattern` (misma
+    /// función del engine por debajo — no hay dos matemáticas).
+    #[test]
+    fn verdicts_match_full_validation_report() {
+        let mut s = sketch();
+        s.add_stroke((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let cp = s.to_crease_pattern().unwrap();
+        let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+        let state = live_validation(&s);
+        let live_maekawa_bad: Vec<(f64, f64)> = state
+            .markers()
+            .iter()
+            .filter(|m| !m.maekawa_ok)
+            .map(|m| m.position)
+            .collect();
+        let report_maekawa_bad: Vec<(f64, f64)> = report
+            .maekawa_violations
+            .iter()
+            .map(|v| (cp.vertices[v.vertex].position.x, cp.vertices[v.vertex].position.y))
+            .collect();
+        assert_eq!(live_maekawa_bad, report_maekawa_bad);
+        assert!(
+            report.kawasaki_violations.is_empty(),
+            "la cruz recta no viola Kawasaki tampoco en el informe completo"
+        );
+    }
+}

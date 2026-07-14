@@ -36,6 +36,14 @@
 //!   sketch queda INTACTO y el motivo queda consultable en
 //!   [`EditorFeedbackRes`] (log + color del botón en 4.1; feedback fino en
 //!   4.2).
+//!
+//! Validación EN VIVO (4.2): overlay por vértice SIEMPRE activo en modo
+//! editor, sin tecla propia (no hay acción nueva que mapear, así que el
+//! contrato de 4.4 no cambia). El estado puro vive en `editor_validation`;
+//! aquí solo se recalcula al cambiar el sketch ([`editor_live_validation`],
+//! caché por comparación exacta) y se pinta en [`draw_editor`]. El límite
+//! honesto (checks locales OK ≠ patrón construible: el detector 1-GDL solo
+//! certifica tiras) está documentado en `editor_validation` y en la ayuda.
 
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
@@ -46,6 +54,7 @@ use crate::app::{
     ViewTransitionRes,
 };
 use crate::editor::{self, BuildFeedback, EditorSketch};
+use crate::editor_validation::{self, LiveValidation};
 use crate::fold_animation::FoldAnimation;
 use crate::fold_model::FoldModel;
 use crate::gizmo_arc;
@@ -67,6 +76,27 @@ const MOUNTAIN_COLOR: Color = Color::srgb(0.85, 0.25, 0.20);
 const VALLEY_COLOR: Color = Color::srgb(0.20, 0.45, 0.90);
 const MOUNTAIN_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.55, 0.50);
 const VALLEY_PREVIEW_COLOR: Color = Color::srgb(0.55, 0.72, 1.0);
+
+/// Colores del overlay de validación en vivo (4.2). Rojo = viola Kawasaki
+/// (fallo DURO también en el veredicto completo); naranja = viola solo
+/// Maekawa (AVISO según ADR-0001: condición de plegado plano, no invalida en
+/// el pipeline por defecto); verde discreto = ambos checks locales pasan.
+/// Si un vértice viola ambos, manda el rojo (la severidad mayor).
+const VERTEX_KAWASAKI_COLOR: Color = Color::srgb(0.95, 0.15, 0.10);
+const VERTEX_MAEKAWA_COLOR: Color = Color::srgb(1.0, 0.60, 0.10);
+const VERTEX_LOCAL_OK_COLOR: Color = Color::srgb(0.25, 0.72, 0.35);
+/// Contorno del papel cuando el sketch NO planariza (colgantes, islas…):
+/// indicador simple y no intrusivo de "trazado incompleto" — un dibujo a
+/// medias está colgante casi siempre, así que es ámbar informativo, nunca un
+/// bloqueo (decisión de UX documentada; el motivo textual llega por
+/// `BuildFeedback` al intentar construir).
+const PAPER_OUTLINE_NOT_PLANAR_COLOR: Color = Color::srgb(0.85, 0.62, 0.22);
+
+/// Radios de los marcadores por vértice, en unidades de mundo (misma escala
+/// que `VERTEX_GIZMO_RADIUS` del overlay 3D). La violación es mayor que el
+/// OK: lo que hay que corregir debe dominar visualmente.
+const MARKER_VIOLATION_RADIUS: f32 = 0.045;
+const MARKER_OK_RADIUS: f32 = 0.02;
 
 /// `true` mientras el MODO EDITOR está activo (tecla `E` / botón). Estado
 /// mínimo sin semántica propia: toda la lógica del documento vive en
@@ -115,6 +145,42 @@ impl Default for EditorPenRes {
 /// Veredicto del último "Construir 3D", consultable (puro en `editor`).
 #[derive(Resource, Default)]
 pub struct EditorFeedbackRes(pub BuildFeedback);
+
+/// Estado de la validación EN VIVO (4.2), cacheado junto al sketch para el
+/// que se calculó: [`editor_live_validation`] solo recalcula cuando el
+/// documento cambia de verdad (comparación exacta contra la copia — un
+/// `DerefMut` sin cambio real, p. ej. un gesto degenerado, no recalcula ni
+/// invalida nada), NUNCA por frame.
+#[derive(Resource, Default)]
+pub struct EditorLiveValidationRes {
+    /// Copia del sketch para el que `state` es válido (`None` = nunca
+    /// calculado).
+    computed_for: Option<EditorSketch>,
+    /// Estado puro (ver el límite honesto documentado en `editor_validation`:
+    /// checks locales OK NO significa patrón construible).
+    pub state: LiveValidation,
+}
+
+/// Recalcula la validación en vivo SOLO cuando el sketch difiere de la copia
+/// cacheada (la comparación por frame es O(trazos), trivial a escala de
+/// editor; el recálculo — planarizar + checks — solo ocurre al mutar el
+/// documento: dibujar, borrar, reasignar, undo/redo). Con el editor inactivo
+/// no hace nada: el overlay solo se pinta en modo editor y la caché sigue
+/// siendo válida al volver.
+pub fn editor_live_validation(
+    mode: Res<EditorModeRes>,
+    sketch: Res<EditorSketchRes>,
+    mut live: ResMut<EditorLiveValidationRes>,
+) {
+    if !mode.0 {
+        return;
+    }
+    if live.computed_for.as_ref() == Some(&sketch.0) {
+        return;
+    }
+    live.state = editor_validation::live_validation(&sketch.0);
+    live.computed_for = Some(sketch.0.clone());
+}
 
 /// Tecla `E` (o botón "Editor") alterna el modo editor. Entrar fuerza la
 /// vista 2D reutilizando la MISMA máquina de estados que Tab (guardando la
@@ -429,13 +495,21 @@ pub fn editor_visibility(
 
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
 /// del CP): contorno del papel, rejilla de snap tenue, trazos guardados con
-/// los colores montaña/valle canónicos y preview snapeado del trazo en curso
-/// (aclarado con el color de la pluma; ausente si soltarlo sería degenerado).
+/// los colores montaña/valle canónicos, preview snapeado del trazo en curso
+/// (aclarado con el color de la pluma; ausente si soltarlo sería degenerado)
+/// y el overlay de validación EN VIVO (4.2), SIEMPRE activo en modo editor
+/// (decisión de UX: sin tecla nueva — el overlay es la razón de ser del
+/// editor, apagarlo solo escondería información; el contrato de 4.4 de "un
+/// camino por acción" no se toca porque no hay acción nueva): un marcador
+/// esférico por vértice interior (verde discreto = checks locales OK, rojo =
+/// viola Kawasaki, naranja = viola Maekawa) y contorno ámbar si el trazado no
+/// planariza todavía.
 pub fn draw_editor(
     mode: Res<EditorModeRes>,
     sketch: Res<EditorSketchRes>,
     gesture: Res<EditorGestureRes>,
     pen: Res<EditorPenRes>,
+    live: Res<EditorLiveValidationRes>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
@@ -446,10 +520,27 @@ pub fn draw_editor(
     for (a, b) in editor::grid_lines_layout(size, sketch.0.grid_divisions()) {
         gizmos.line(a, b, GRID_COLOR);
     }
-    // Contorno del papel.
+    // Contorno del papel: ámbar informativo si el trazado aún no planariza
+    // (ver la decisión documentada en los colores del módulo).
+    let outline = match live.state {
+        LiveValidation::NotPlanar { .. } => PAPER_OUTLINE_NOT_PLANAR_COLOR,
+        LiveValidation::Planar { .. } => PAPER_OUTLINE_COLOR,
+    };
     let corners = editor::paper_corners_layout(size);
     for i in 0..4 {
-        gizmos.line(corners[i], corners[(i + 1) % 4], PAPER_OUTLINE_COLOR);
+        gizmos.line(corners[i], corners[(i + 1) % 4], outline);
+    }
+    // Overlay por vértice interior (los de borde no llevan marcador: los
+    // teoremas no aplican ahí). Si viola ambos, manda el rojo de Kawasaki.
+    for marker in live.state.markers() {
+        let (radius, color) = if !marker.kawasaki_ok {
+            (MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR)
+        } else if !marker.maekawa_ok {
+            (MARKER_VIOLATION_RADIUS, VERTEX_MAEKAWA_COLOR)
+        } else {
+            (MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR)
+        };
+        gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
     }
     // Trazos guardados.
     for stroke in sketch.0.strokes() {

@@ -245,6 +245,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
+            .init_resource::<editor_ui::EditorLiveValidationRes>()
             .add_message::<UiActionMsg>()
             .add_systems(Startup, (setup, ui::spawn_ui))
             .add_systems(
@@ -293,6 +294,10 @@ impl Plugin for ClientPlugin {
                         sync_paper_mesh,
                         editor_ui::editor_visibility,
                         draw_overlay,
+                        // La validación en vivo (4.2) se recalcula DESPUÉS de
+                        // toda mutación del sketch del frame (dibujo, borrado,
+                        // undo/redo — grupos anteriores) y ANTES de pintarla.
+                        editor_ui::editor_live_validation,
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         ui::button_visuals,
