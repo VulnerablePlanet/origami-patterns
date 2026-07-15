@@ -172,7 +172,112 @@ entorno de desarrollo).
       (genera `dist/` con wasm + glue de wasm-bindgen; `/client/dist/` al
       .gitignore).
 
-## Fase 4 — Editor manual de crease patterns 2D → 3D (EN CURSO)
+## Fase 5 — Motor de origami computacional (EN CURSO)
+Petición del usuario: un motor de origami computacional "de nivel de
+investigación" con las capacidades de TreeMaker, Origamizer, ORIPA y Freeform
+Origami — tree theory, circle packing, universal molecule, box pleating,
+straight skeleton, mesh parameterization, optimización no lineal,
+flat-foldability, layer ordering, rigid origami, simulación física,
+colisiones, diseño inverso, IA (GNN/RL/transformers/diffusion) — con la IA
+COMPLEMENTANDO los algoritmos geométricos, nunca sustituyéndolos.
+
+### Triaje honesto (leer antes de tocar nada)
+Esa lista no es un backlog: es el temario de un campo entero. TreeMaker le
+costó a Robert Lang más de una década; Origamizer es la tesis de Tomohiro
+Tachi y su universalidad no se demostró (con Demaine) hasta 2017. Prometer
+"todo implementado" sería mentir. Lo que SÍ es serio es esto: la lista tiene
+un ORDEN DE DEPENDENCIAS, y este repo ya tiene construida más base de la que
+parece. El plan de abajo respeta ese orden y etiqueta cada pieza con su coste
+real.
+
+**Lo que la petición ya daba por hacer (y está hecho):**
+- *"La IA complementa, nunca sustituye"* — es el PRINCIPIO 1 de este plan
+  desde la Fase 0, y ya es código: el ai-service propone vectores, el engine
+  valida, y nada llega a pantalla sin veredicto (`validate_crease_pattern`).
+- *"Papel como grafo geométrico: vértices = intersecciones, aristas =
+  pliegues, caras = regiones, atributos = tipo/ángulo/estado"* — es `cp.rs`
+  (`Vertex`/`Crease`/`Face`, `CreaseAssignment`, `target_fold_angle` con
+  signo) desde la Fase 0, y `engine::planar` (4.0) ya construye ese grafo
+  desde trazos crudos (partición en intersecciones, caras por semiaristas).
+- *"Separa geometría / física / optimización / IA / renderizado / editor con
+  APIs independientes"* — es la estructura de crates del workspace
+  (`/engine`, `/ai-service`, `/data`, `/client`, `/persistence`), y dentro de
+  `/client` la regla módulo-puro + adaptador-Bevy fino.
+- Colisiones (Möller 1997), rigid origami 1-GDL (barra-bisagra con cierre de
+  lazos), Kawasaki/Maekawa por vértice, y arrastre proyectado al subespacio
+  válido: Fases 0–2.
+
+**Los muros teóricos (no son pereza, son teoremas):**
+- Decidir flat-foldability GLOBAL de un crease pattern es NP-hard, y asignar
+  montaña/valle para que sea plano-plegable también (Bern & Hayes, SODA'96 —
+  el mismo trabajo refutó la conjetura de Hull de que bastaba Kawasaki +
+  bipartición). Layer ordering hereda esa dureza.
+- Decidir rigid foldability es NP-hard (Akitaya, Demaine, Horiyama, Hull, Ku,
+  Tachi, JoCG 2020), incluso partiendo de plano y sin autointersección.
+- Consecuencia de diseño, NO negociable: cualquier módulo que "resuelva" algo
+  de esto es **exacto en instancias pequeñas o heurístico con el límite
+  declarado en el tipo**. Nada se llamará `is_valid` si solo es
+  `local_checks_pass` (la lección de 4.2). Un motor que promete certificar lo
+  incertificable es peor que no tenerlo.
+
+**Por qué la geometría va ANTES que la IA (y la habilita):**
+La recompensa multiobjetivo del RL que pide el usuario —plegabilidad,
+colisiones, tensión, simetría, eficiencia del papel— ES un conjunto de
+funciones del engine. Sin ellas no hay reward, ni dataset, ni validador: el
+VAE de la Fase 1 se entrena hoy con 1000 muestras de una gramática sintética
+porque no hay nada mejor que generar. Construir el motor geométrico no retrasa
+la IA: es literalmente construir su función de recompensa y su generador de
+datos. Y el camino imagen → CP correcto es el de TreeMaker: imagen → árbol
+(stick figure) → empaquetado → molécula → CP. El único eslabón donde la IA
+aporta de verdad hoy es inferir el ÁRBOL (percepción); del árbol al CP es
+matemática determinista y verificable. Por eso 5.3–5.5 van antes que la IA
+avanzada: primero el camino determinista, después la IA que propone su
+entrada.
+
+- [x] 5.0 Herramienta MANO: el arrastre con botón izquierdo mueve el modelo 3D
+      en todas las direcciones (tecla `P` o botón "Mano: mover"), con cursor
+      en manita abierta/cerrada. Existe porque el pan de los tres presets
+      exige botón central (o Alt+Shift+LMB): en un trackpad era inalcanzable.
+      HECHO (117 tests de client, 3 nuevos): contrato en `input_map` con UNA
+      definición — la mano NUNCA pisa un gesto del preset (solo reclama el
+      arrastre izquierdo que el preset deja libre) y la selección cede el
+      botón mientras está activa (un gesto, una acción). Dos de los tests
+      barren las 64 combinaciones de puntero × 3 presets. Reutiliza
+      `OrbitState::pan`: cero geometría nueva.
+- [ ] 5.1 `engine::flat_fold` — teoría local COMPLETA de un vértice:
+      Big-Little-Big (Hull) + algoritmo de crimp recursivo para decidir y
+      CONTAR las asignaciones M/V plano-plegables de un vértice. Cierra lo que
+      hoy está a medias: Kawasaki + Maekawa son NECESARIOS pero no
+      suficientes, y el editor (4.2) ya pinta por vértice — este módulo hace
+      que ese verde signifique de verdad "este vértice pliega plano", no "pasó
+      dos tests". Debe documentar el salto local→global (Bern & Hayes) en el
+      propio tipo. Pura, sin API nueva en el client.
+- [ ] 5.2 `engine::skeleton` — straight skeleton de un polígono simple
+      (Aichholzer–Aurenhammer): el esqueleto es el andamio de la universal
+      molecule de Lang y de la reducción de Origamizer. Salida determinista,
+      eventos de arista y de división, `Result` estructural (nunca panic).
+- [ ] 5.3 `engine::tree` — tree theory (Lang): árbol con longitudes, condición
+      de árbol (para todo par de hojas, distancia en el papel ≥ longitud del
+      camino) y base uniaxial. Es la ENTRADA del diseño inverso.
+- [ ] 5.4 `engine::packing` — circle/river packing como optimización no lineal
+      con restricciones sobre las condiciones de árbol. Aquí entra el
+      optimizador (no hay atajo: es un programa no convexo).
+- [ ] 5.5 `engine::molecule` — universal molecule sobre el polígono empaquetado
+      (usa 5.2 + 5.3): del empaquetado al CP. Cierra el camino TreeMaker.
+- [ ] 5.6 Layer ordering — exacto en instancias pequeñas, heurístico con
+      límite declarado en el resto (NP-hard, ver arriba).
+- [ ] 5.7 Box pleating / grid CP — caso particular de 5.3–5.5 sobre rejilla,
+      el más útil para el editor manual que ya existe.
+
+Fases posteriores (esbozo, NO comprometidas): simulación física del papel
+(desarrollabilidad, flexión, elasticidad limitada, autocolisión continua) →
+Freeform Origami; después IA avanzada (GNN sobre el grafo del CP, RL con la
+recompensa multiobjetivo que 5.1–5.6 hacen computable, difusión para
+completar patrones) con entrenamiento OFFLINE y despliegue solo tras superar
+métricas — nunca modificando el modelo en producción en vivo, como pidió el
+usuario. La "estructura 4D" sigue descartada por lo dicho en la Fase 4.
+
+## Fase 4 — Editor manual de crease patterns 2D → 3D (COMPLETADA)
 Replanteamiento de producto (decisión del usuario tras el E2E local): la
 herramienta creativa fundamental es el EDITOR MANUAL — dibujar el diagrama
 sobre un papel cuadrado con líneas rojas (montaña, pliegue hacia arriba) y
