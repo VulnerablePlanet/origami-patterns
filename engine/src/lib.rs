@@ -9,6 +9,7 @@ pub mod analytic;
 pub mod bar_hinge;
 pub mod collision;
 pub mod cp;
+pub mod flat_fold;
 pub mod fold_state;
 pub mod kawasaki;
 pub mod maekawa;
