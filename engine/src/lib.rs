@@ -12,6 +12,7 @@ pub mod cp;
 pub mod flat_fold;
 pub mod fold_state;
 pub mod kawasaki;
+pub mod layer_ordering;
 pub mod maekawa;
 pub mod molecule;
 pub mod packing;
