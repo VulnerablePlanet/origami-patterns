@@ -13,6 +13,7 @@ pub mod flat_fold;
 pub mod fold_state;
 pub mod kawasaki;
 pub mod maekawa;
+pub mod packing;
 pub mod planar;
 pub mod projection;
 pub mod skeleton;
