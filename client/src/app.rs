@@ -88,12 +88,27 @@ pub struct OrbitRes(pub OrbitState);
 #[derive(Resource)]
 pub struct PresetRes(pub InputPreset);
 
-/// Herramienta MANO activa (5.0, tecla `P` o su botón): mientras lo está, el
-/// arrastre con el botón izquierdo mueve el modelo en todas las direcciones
-/// (ver `input_map::drag_action`). Nace apagada: el click izquierdo es de la
-/// selección hasta que el usuario pida la mano explícitamente.
+/// Recorrido ACUMULADO del puntero, en píxeles, desde que se pulsó el botón
+/// izquierdo (5.8). Es lo que distingue un CLICK de un ARRASTRE.
+///
+/// Acumula la longitud de cada delta, NO la distancia entre pulsar y soltar: ir
+/// y volver al punto de partida deja la distancia en ~0 pero es inequívocamente
+/// un arrastre, porque la cámara ya giró por el camino. Ver
+/// `input_map::click_selects`.
 #[derive(Resource, Default)]
-pub struct HandToolRes(pub bool);
+pub struct LeftDragRes {
+    /// Píxeles recorridos desde la última pulsación.
+    pub travel: f32,
+    /// `true` si esta pulsación agarró un gesto de interacción (gizmo, slider).
+    ///
+    /// POR QUÉ hace falta, y no basta con mirar `GestureRes`: `interaction_input`
+    /// corre ANTES que `update_picking` en la cadena y LIMPIA el gesto en el
+    /// frame del `just_released`. Para cuando el picking mira, el gesto ya no
+    /// está, así que un toque sobre el slider (recorrido bajo el umbral) se
+    /// colaría como click y seleccionaría lo que hubiera detrás. Esta marca
+    /// sobrevive a esa limpieza porque solo la reinicia la PULSACIÓN siguiente.
+    pub claimed_by_gesture: bool,
+}
 
 /// Handle de la malla del papel, para reescribir sus atributos al cambiar de frame.
 #[derive(Resource)]
@@ -246,7 +261,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
             .init_resource::<ui::HelpOverlayRes>()
-            .init_resource::<HandToolRes>()
+            .init_resource::<LeftDragRes>()
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorSketchRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
@@ -268,11 +283,13 @@ impl Plugin for ClientPlugin {
                         // pulsación.
                         ui::emit_button_actions,
                         switch_preset,
-                        // La mano (5.0) se arma ANTES de los systems que la
-                        // consultan (`camera_input`, `interaction_input`,
-                        // `update_picking`): la tecla surte efecto el mismo
-                        // frame en que se pulsa.
-                        hand_tool_toggle,
+                        // El recorrido del puntero (5.8) se acumula ANTES de
+                        // los systems que lo consultan (`interaction_input`
+                        // marca la pulsacion que agarra un gesto,
+                        // `update_picking` decide si fue click). Si corriera
+                        // despues, el reinicio de la pulsacion borraria la
+                        // marca del gesto del mismo frame.
+                        accumulate_left_drag,
                         // El editor conmuta ANTES de `view_toggle` para que la
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
@@ -315,7 +332,7 @@ impl Plugin for ClientPlugin {
                         ui::toggle_help,
                         ui::button_visuals,
                         // El cursor refleja el estado YA resuelto de este frame.
-                        hand_tool_cursor,
+                        drag_cursor,
                     )
                         .chain(),
                 )
@@ -829,43 +846,75 @@ fn fold_animation_input(
     }
 }
 
-/// `P` (o su botón) alterna la herramienta MANO (5.0). A diferencia del resto
-/// de la entrada de plegado, NO se bloquea fuera de la vista 3D asentada: la
-/// mano es un modo de navegación, no una acción sobre el modelo, y poder
-/// armarla mientras el editor está abierto (para que ya esté lista al volver
-/// al 3D) no rompe nada — solo actúa donde `camera_input` la consulta.
-fn hand_tool_toggle(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut actions: MessageReader<UiActionMsg>,
-    mut hand: ResMut<HandToolRes>,
+/// Acumula el recorrido del puntero mientras el botón izquierdo está pulsado
+/// (5.8): es lo que decide si el gesto fue un CLICK (selecciona) o un ARRASTRE
+/// (giró la cámara).
+///
+/// Corre SIEMPRE, sin gate de vista: es contabilidad del puntero, no una acción
+/// sobre el modelo. Si se bloqueara fuera de la vista 3D, un arrastre que empieza
+/// durante una transición llegaría al final con recorrido 0 y se colaría como
+/// click.
+///
+/// Se reinicia al PULSAR y no al soltar: así el valor sobrevive intacto al frame
+/// del `just_released`, que es justo cuando `update_picking` lo lee para decidir
+/// si aquello fue un click.
+/// Usa `AccumulatedMouseMotion` (el MISMO recurso que lee `camera_input`) y no
+/// un `MessageReader<MouseMotion>`: el recurso se puede leer desde varios
+/// systems sin que ninguno consuma los mensajes del otro, y así el recorrido que
+/// se contabiliza aquí es EXACTAMENTE el que hizo girar la cámara allí. Con dos
+/// fuentes distintas podrían discrepar y el umbral decidiría sobre un movimiento
+/// que la cámara no vio.
+fn accumulate_left_drag(
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    mut drag: ResMut<LeftDragRes>,
 ) {
-    // Botón y tecla son la MISMA entrada; drenado antes de cualquier gate.
-    let button = actions.read().any(|msg| msg.0 == UiAction::ToggleHandTool);
-    if keys.just_pressed(KeyCode::KeyP) || button {
-        hand.0 = !hand.0;
+    if buttons.just_pressed(MouseButton::Left) {
+        drag.travel = 0.0;
+        drag.claimed_by_gesture = false;
+    }
+    if buttons.pressed(MouseButton::Left) {
+        drag.travel += motion.delta.length();
     }
 }
 
-/// Cursor de la ventana según la mano (5.0): manita ABIERTA cuando la
-/// herramienta está armada y puede actuar, manita CERRADA mientras se arrastra
-/// — el feedback que hace evidente que la escena está "agarrada", y la razón
-/// de que el usuario lo llame "manito". Fuera de la vista 3D asentada (editor
-/// o transición) la mano no actúa, así que el cursor vuelve a la flecha: no
-/// mentimos sobre lo que ese arrastre va a hacer.
-fn hand_tool_cursor(
-    hand: Res<HandToolRes>,
+/// Cursor de la ventana (5.8): manita CERRADA mientras el arrastre está de
+/// verdad girando o paneando la escena; flecha el resto del tiempo.
+///
+/// Qué cambió respecto de 5.0, y por qué importa: antes el cursor reflejaba un
+/// MODO ("la mano está armada"), y por eso mostraba la manita abierta sin que
+/// pasara nada. Ahora refleja un HECHO ("estás moviendo la escena AHORA MISMO"),
+/// que es lo único que el cursor puede prometer sin mentir. No se muestra la
+/// manita abierta en reposo a propósito: en reposo el click SELECCIONA, y
+/// anunciar una mano sobre un gesto que va a seleccionar sería exactamente la
+/// clase de promesa falsa que este proyecto no admite.
+///
+/// La condición es la MISMA que la de `camera_input` (vista 3D asentada, sin
+/// gesto de interacción activo, arrastre que la cámara acepta) más el umbral: por
+/// debajo de él el gesto todavía puede acabar siendo un click, así que aún no se
+/// promete nada.
+#[allow(clippy::too_many_arguments)]
+fn drag_cursor(
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    preset: Res<PresetRes>,
+    drag: Res<LeftDragRes>,
+    gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     window: Single<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
     mut commands: Commands,
 ) {
     let (entity, current) = *window;
-    let icon = if hand.0 && transition.0.is_settled_3d() {
-        if buttons.pressed(MouseButton::Left) {
-            SystemCursorIcon::Grabbing
-        } else {
-            SystemCursorIcon::Grab
-        }
+    let pointer = pointer_state(&buttons, &keys);
+    let moving_camera = transition.0.is_settled_3d()
+        && matches!(gesture.0, ActiveGesture::None)
+        && !matches!(
+            input_map::drag_action(preset.0, pointer),
+            CameraDragAction::None
+        )
+        && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
+    let icon = if moving_camera {
+        SystemCursorIcon::Grabbing
     } else {
         SystemCursorIcon::Default
     };
@@ -1046,7 +1095,7 @@ fn interaction_input(
     mut highlight: ResMut<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
     mut history: ResMut<HistoryRes>,
-    hand: Res<HandToolRes>,
+    mut drag: ResMut<LeftDragRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
     if !transition.0.is_settled_3d() {
@@ -1076,7 +1125,7 @@ fn interaction_input(
     // un botón del panel (4.4) es del botón: no inicia gestos en la escena
     // que queda detrás (el picking 3D es propio y no ve los nodos de UI).
     if buttons.just_pressed(MouseButton::Left)
-        && input_map::selection_click_allowed(preset.0, pointer, hand.0)
+        && input_map::gesture_start_allowed(preset.0, pointer)
         && !ui::pointer_over_ui(&ui_buttons)
     {
         // 1. Slider de % de plegado.
@@ -1084,6 +1133,9 @@ fn interaction_input(
         if let Some(fraction) = fold_fraction::slider_grab_fraction(&track, cursor) {
             model.0.set_fraction(fraction);
             gesture.0 = ActiveGesture::Slider;
+            // Esta pulsación ya tiene dueño: al soltar NO debe seleccionar,
+            // aunque no se haya movido ni un píxel (5.8). Ver `LeftDragRes`.
+            drag.claimed_by_gesture = true;
             feedback.0 = None;
             return;
         }
@@ -1097,6 +1149,7 @@ fn interaction_input(
                         target_angle: model.0.current_fold_state().fold_angles[crease],
                         last_hit: hit,
                     };
+                    drag.claimed_by_gesture = true;
                     feedback.0 = None;
                     return;
                 }
@@ -1110,6 +1163,7 @@ fn interaction_input(
                 model.0.ensure_exact_drag_start();
                 gesture.0 =
                     ActiveGesture::VertexDrag { vertex: v, last_cursor: cursor, collided: false };
+                drag.claimed_by_gesture = true;
                 feedback.0 = None;
             }
         }
@@ -1258,7 +1312,6 @@ fn camera_input(
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
-    hand: Res<HandToolRes>,
 ) {
     // Fuera de la vista 3D asentada la cámara la conduce `view_toggle`
     // (cenital fija en 2D, interpolada durante la transición).
@@ -1272,7 +1325,7 @@ fn camera_input(
     // Arrastres según el preset activo (suspendidos durante un gesto de
     // interacción: mover la cámara bajo un arrastre del gizmo lo rompería).
     if motion.delta != Vec2::ZERO && matches!(gesture.0, ActiveGesture::None) {
-        match input_map::drag_action(preset.0, pointer, hand.0) {
+        match input_map::drag_action(preset.0, pointer) {
             CameraDragAction::Orbit => orbit.0.orbit(motion.delta, ORBIT_SENSITIVITY),
             CameraDragAction::Pan => orbit.0.pan(motion.delta, window.height(), fov_y),
             CameraDragAction::ZoomDrag => {
@@ -1416,7 +1469,7 @@ fn update_picking(
     mut selection: ResMut<SelectionRes>,
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
-    hand: Res<HandToolRes>,
+    drag: Res<LeftDragRes>,
 ) {
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
@@ -1438,11 +1491,18 @@ fn update_picking(
         .and_then(|ray| pick_under_cursor(&ray, &model.0));
     selection.0.set_hover(target);
 
+    // La selección ocurre al SOLTAR, no al pulsar (5.8): hasta que el botón no
+    // se suelta no se sabe si el gesto fue un click o un arrastre, y un arrastre
+    // ya giró la cámara y no puede además seleccionar. El precio es unos
+    // milisegundos de latencia —imperceptibles— y a cambio el botón izquierdo
+    // sirve para las dos cosas sin ningún modo que armar.
     let pointer = pointer_state(&buttons, &keys);
-    if buttons.just_pressed(MouseButton::Left)
-        && input_map::selection_click_allowed(preset.0, pointer, hand.0)
+    if buttons.just_released(MouseButton::Left)
+        && !drag.claimed_by_gesture
+        && input_map::click_selects(preset.0, pointer, drag.travel)
     {
-        selection.0.click(target, pointer.shift);
+        // Multiselección con Ctrl, no con Shift: Shift+arrastre panea desde 5.8.
+        selection.0.click(target, pointer.ctrl);
     }
 }
 

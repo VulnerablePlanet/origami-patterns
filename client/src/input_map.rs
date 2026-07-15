@@ -4,15 +4,16 @@
 //!
 //! | Acción             | Blender                    | Maya                  | CAD (estilo Fusion 360) |
 //! |--------------------|----------------------------|-----------------------|-------------------------|
-//! | Orbit              | MMB · Alt+LMB              | Alt+LMB               | Shift+MMB               |
-//! | Pan                | Shift+MMB · Alt+Shift+LMB  | Alt+MMB · Shift+MMB   | MMB                     |
-//! | Pan (mano, `P`)    | LMB                        | LMB                   | LMB                     |
+//! | **Orbit (3D)**     | **arrastre LMB**           | **arrastre LMB**      | **arrastre LMB**        |
+//! | **Pan**            | **Shift+arrastre LMB**     | **Shift+arrastre LMB**| **Shift+arrastre LMB**  |
+//! | Orbit (preset)     | MMB · Alt+LMB              | Alt+LMB               | Shift+MMB               |
+//! | Pan (preset)       | Shift+MMB · Alt+Shift+LMB  | Alt+MMB · Shift+MMB   | MMB                     |
 //! | Plegar (rueda)     | rueda → pliega/despliega   | rueda → pliega/despl. | rueda → pliega/despl.   |
 //! | Zoom (rueda)       | Ctrl+rueda → al cursor     | Ctrl+rueda → al cursor| Ctrl+rueda → al cursor  |
 //! | Zoom (arrastre)    | —                          | Alt+RMB (vertical)    | —                       |
 //! | Frame selección    | F                          | F                     | F                       |
-//! | Seleccionar        | LMB (sin Alt)              | LMB (sin Alt)         | LMB (sin Alt)           |
-//! | Multiselección     | Shift+LMB                  | Shift+LMB             | Shift+LMB               |
+//! | Seleccionar        | CLICK LMB (sin arrastrar)  | CLICK LMB             | CLICK LMB               |
+//! | Multiselección     | Ctrl+click LMB             | Ctrl+click LMB        | Ctrl+click LMB          |
 //! | Cambiar preset     | F1 / F2 / F3               | F1 / F2 / F3          | F1 / F2 / F3            |
 //! | Candidato ant/sig  | PageUp / PageDown          | PageUp / PageDown     | PageUp / PageDown       |
 //! | Forma domo/puente  | 1 / 2                      | 1 / 2                 | 1 / 2                   |
@@ -48,15 +49,59 @@
 //! de plegado (Espacio) está reproduciéndose, un tick de rueda la PAUSA y el
 //! control manual manda (`FoldAnimation::interrupt_for_manual_control`).
 //!
-//! Desde 5.0 existe la herramienta MANO (tecla `P` o su botón): un MODO, no un
-//! modificador — mientras está activa, el arrastre con el botón izquierdo
-//! agarra la escena y la mueve en todas las direcciones, como la manita de un
-//! visor de PDF. Existe porque el pan de los tres presets exige botón central
-//! (o Alt+Shift), y en un trackpad o un ratón sin rueda-botón eso es
-//! sencillamente inalcanzable. Su contrato está en [`drag_action`]: la mano
-//! NUNCA pisa un gesto del preset, solo reclama el arrastre izquierdo que el
-//! preset deja libre; y mientras está activa la selección cede el botón
-//! izquierdo ([`selection_click_allowed`]) — un gesto, una acción.
+//! # 5.8: el arrastre izquierdo GIRA el modelo, y no hay ningún modo que armar
+//!
+//! Desde 5.8 el arrastre con el botón izquierdo ORBITA en los tres presets, sin
+//! tecla previa, sin modificador y sin modo. Es la interacción primaria de la
+//! vista 3D: agarras el papel y lo giras hacia donde quieras. `Shift`+arrastre
+//! PANEA. Ambos gestos son alcanzables con un solo botón, así que un trackpad
+//! basta.
+//!
+//! ## Qué había antes, y por qué era un error (vale la pena que quede escrito)
+//!
+//! La 5.0 tenía una herramienta MANO tras la tecla `P`: un MODO que, mientras
+//! estaba armado, hacía que el arrastre izquierdo PANEARA "como la manita de un
+//! visor de PDF". Tenía dos fallos, y el segundo es el de fondo:
+//!
+//! 1. Era un MODO. Un visor 3D no pide permiso para girar el modelo.
+//! 2. Hacía PAN, que es TRASLACIÓN: desliza el papel por la pantalla y lo deja
+//!    visto desde el MISMO ángulo, siempre. Lo que se pedía era girarlo y verlo
+//!    por todos lados, que es ORBIT.
+//!
+//! El error nació de tomarse la metáfora al pie de la letra. La mano de un visor
+//! de PDF traslada porque un PDF **no tiene otro lado que enseñar**. Un modelo 3D
+//! sí lo tiene, y ahí la metáfora se rompe: "moverlo con la mano hacia todos los
+//! lados" en 3D significa GIRARLO. Se tradujo la palabra en vez de entender la
+//! intención.
+//!
+//! ## Cómo conviven girar y seleccionar en el mismo botón: CLICK vs ARRASTRE
+//!
+//! El botón izquierdo hace dos cosas, y las distingue el MOVIMIENTO, no un modo:
+//!
+//! ```text
+//!     pulsar → soltar sin mover (≤ CLICK_TRAVEL_THRESHOLD_PX)  →  SELECCIONA
+//!     pulsar → mover más que eso                               →  GIRA
+//! ```
+//!
+//! Es el estándar de cualquier visor 3D (Sketchfab, Google Earth, model-viewer),
+//! y la razón de que funcione es que los dos gestos son físicamente distintos:
+//! seleccionar es un toque, girar es un arrastre. La consecuencia que hay que
+//! aceptar a cambio, y se acepta a propósito: **la selección ocurre al SOLTAR**,
+//! no al pulsar, porque hasta que no sueltas no se sabe si el gesto fue un click
+//! o un arrastre. Ver [`click_selects`].
+//!
+//! La multiselección se va a `Ctrl`+click porque `Shift`+arrastre pasa a ser el
+//! pan. Un mismo modificador no puede significar dos cosas sobre el mismo botón.
+//!
+//! ## La regla de convivencia con los presets, en una frase
+//!
+//! **El arrastre izquierdo por defecto solo reclama lo que el preset deja
+//! libre.** Si el preset ya asigna una acción a esa combinación (Alt+LMB orbita
+//! en Blender y Maya, Alt+Shift+LMB panea en Blender), MANDA EL PRESET — la
+//! tabla de arriba no puede volverse mentirosa. Y como resulta que el preset
+//! asigna a esas variantes con Alt exactamente lo MISMO que el defecto nuevo
+//! asigna sin Alt (Alt+LMB → orbit / Alt+Shift+LMB → pan), el resultado no es un
+//! parche: es que el defecto y los presets coinciden. Ver [`drag_action`].
 //!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
 //! de botones/modificadores y preguntan a este módulo qué acción de cámara
@@ -94,23 +139,46 @@ pub enum CameraDragAction {
     None,
 }
 
-/// Resuelve la acción de cámara para el preset y el estado de puntero dados,
-/// con la herramienta MANO (5.0) activa o no.
+/// Distancia en píxeles que el puntero puede recorrer con el botón pulsado sin
+/// que el gesto deje de ser un CLICK.
 ///
-/// Regla de convivencia, en UNA frase: **la mano solo reclama el arrastre
-/// izquierdo que el preset deja libre**. Si el preset ya asigna una acción a
-/// esa combinación (Alt+LMB orbita en Blender y Maya, Alt+Shift+LMB panea en
-/// Blender), MANDA EL PRESET — la mano no puede robar un gesto documentado ni
-/// volver mentirosa la tabla de arriba. Y como el arrastre izquierdo limpio no
-/// es cámara en ningún preset (invariante ya testeado por
-/// `selection_click_never_conflicts_with_camera`), la mano tiene siempre ese
-/// hueco garantizado en los tres.
-pub fn drag_action(preset: InputPreset, p: PointerState, hand_tool: bool) -> CameraDragAction {
+/// POR QUÉ no es cero: un click humano con ratón mueve el cursor uno o dos
+/// píxeles entre pulsar y soltar, y con trackpad más. Un umbral de cero haría
+/// que seleccionar fuese cuestión de pulso. POR QUÉ 5 y no 50: por encima de
+/// unos pocos píxeles el giro ya es visible en pantalla, y un gesto que ya movió
+/// la cámara no puede además seleccionar — sería un gesto con dos significados.
+pub const CLICK_TRAVEL_THRESHOLD_PX: f32 = 5.0;
+
+/// Resuelve la acción de cámara para el preset y el estado de puntero dados.
+///
+/// Regla de convivencia, en UNA frase: **el defecto solo reclama el arrastre
+/// izquierdo que el preset deja libre**. Si el preset ya asigna una acción a esa
+/// combinación (Alt+LMB orbita en Blender y Maya, Alt+Shift+LMB panea en
+/// Blender), MANDA EL PRESET — el defecto no puede robar un gesto documentado ni
+/// volver mentirosa la tabla del módulo.
+///
+/// Sobre el hueco libre (arrastre izquierdo sin Alt, que no es cámara en ningún
+/// preset) el defecto de 5.8 pone lo que un visor 3D pone ahí: `Shift` PANEA, y
+/// sin `Shift` ORBITA.
+///
+/// Esta función NO sabe nada del umbral de click: decide qué significa el
+/// arrastre, no si hubo arrastre. Quien tiene el recorrido es el llamador, y con
+/// él pregunta a [`click_selects`]. Separarlo así mantiene las dos preguntas
+/// —"¿qué hace este arrastre?" y "¿esto fue un click?"— independientes y
+/// testeables por separado.
+pub fn drag_action(preset: InputPreset, p: PointerState) -> CameraDragAction {
     let from_preset = preset_drag_action(preset, p);
-    if hand_tool && p.left && matches!(from_preset, CameraDragAction::None) {
-        CameraDragAction::Pan
+    if !matches!(from_preset, CameraDragAction::None) {
+        return from_preset;
+    }
+    if p.left && !p.alt {
+        if p.shift {
+            CameraDragAction::Pan
+        } else {
+            CameraDragAction::Orbit
+        }
     } else {
-        from_preset
+        CameraDragAction::None
     }
 }
 
@@ -197,17 +265,46 @@ pub fn fold_scroll_steps(accumulated_lines: f32) -> (isize, f32) {
     (whole as isize, accumulated_lines - whole)
 }
 
-/// Indica si un click izquierdo debe interpretarse como selección con este
-/// preset (y no como parte de un gesto de cámara). En todos los presets la
-/// selección es LMB sin Alt (Alt+LMB orbita en Blender/Maya) y sin MMB activo.
+/// Indica si una PULSACIÓN del botón izquierdo puede iniciar un gesto de
+/// interacción con el modelo (agarrar el gizmo de una crease, el slider de
+/// plegado…).
 ///
-/// Con la MANO activa (5.0) la selección CEDE el botón izquierdo: ese arrastre
-/// es de la mano y un mismo gesto no puede significar dos cosas (igual que el
-/// hand tool de Photoshop suspende la selección mientras está elegido). Salir
-/// de la mano — tecla `P` o su botón — devuelve el click a la selección.
-pub fn selection_click_allowed(preset: InputPreset, p: PointerState, hand_tool: bool) -> bool {
+/// Se decide al PULSAR, y tiene que ser así: un gesto agarra un objeto concreto
+/// bajo el cursor, y eso solo se sabe en el instante de pulsar. Regla común a
+/// los tres presets: LMB sin Alt (Alt+LMB orbita en Blender/Maya) y sin MMB.
+///
+/// Por qué esto NO compite con el orbit de 5.8: si la pulsación agarra algo, el
+/// gesto queda activo y el sistema de cámara se inhibe mientras dure (ver
+/// `app::camera_input`, que exige `ActiveGesture::None`). Si no agarra nada, no
+/// hay gesto y el arrastre es de la cámara. Un gesto, una acción.
+pub fn gesture_start_allowed(preset: InputPreset, p: PointerState) -> bool {
     let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
-    !hand_tool && p.left && !p.alt && !p.middle
+    p.left && !p.alt && !p.middle
+}
+
+/// Indica si soltar el botón izquierdo tras recorrer `travel_px` píxeles debe
+/// interpretarse como una SELECCIÓN.
+///
+/// Es la mitad de [`drag_action`] que mira el recorrido: un toque selecciona, un
+/// arrastre ya giró la cámara y no puede además seleccionar. El umbral es
+/// [`CLICK_TRAVEL_THRESHOLD_PX`].
+///
+/// `travel_px` es el recorrido ACUMULADO desde la pulsación, no la distancia
+/// entre pulsar y soltar. La diferencia importa: ir y volver al punto de partida
+/// deja la distancia en ~0 pero es inequívocamente un arrastre —la cámara ya
+/// giró—, y con la distancia se colaría como click, seleccionando algo que el
+/// usuario nunca quiso.
+///
+/// Con `Alt` o con MMB no hay selección (son gestos de cámara del preset), igual
+/// que antes de 5.8. La MULTISELECCIÓN es `Ctrl`+click, no `Shift`+click:
+/// `Shift`+arrastre pasó a ser el pan y un modificador no puede significar dos
+/// cosas sobre el mismo botón.
+pub fn click_selects(preset: InputPreset, p: PointerState, travel_px: f32) -> bool {
+    let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
+    // `is_nan` explícito: `NaN <= x` es FALSO, así que un recorrido NaN se
+    // colaría como arrastre en vez de como click. No debería llegar nunca un
+    // NaN aquí, pero un imposible no justifica dejar la decisión al azar.
+    !p.alt && !p.middle && !travel_px.is_nan() && travel_px <= CLICK_TRAVEL_THRESHOLD_PX
 }
 
 /// Delta de índice del ciclado de candidatos (2.8): PageUp = anterior (−1),
@@ -260,102 +357,218 @@ mod tests {
 
     const PRESETS: [InputPreset; 3] = [InputPreset::Blender, InputPreset::Maya, InputPreset::Cad];
 
-    /// GARANTIZA: el mapeo documentado del preset Blender (MMB orbita,
-    /// Shift+MMB panea, Alt+LMB orbita, Alt+Shift+LMB panea).
+    /// GARANTIZA la tabla CRUDA del preset Blender: MMB orbita, Shift+MMB panea,
+    /// Alt+LMB orbita, Alt+Shift+LMB panea.
+    ///
+    /// Mide `preset_drag_action`, SIN el defecto de 5.8 encima. Por eso aquí el
+    /// arrastre izquierdo limpio sigue siendo `None`: a este nivel el preset no
+    /// le asigna nada, y ese hueco es justo el que 5.8 ocupa sin pisar a nadie.
+    /// Que el hueco siga existiendo es lo que hace legítimo el defecto, así que
+    /// este test lo custodia.
     #[test]
     fn blender_mapping() {
         let p = InputPreset::Blender;
-        let hand = false;
-        assert_eq!(drag_action(p, pointer(false, true, false, false, false), hand), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(false, true, false, true, false), hand), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(true, false, false, false, true), hand), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(true, false, false, true, true), hand), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(true, false, false, false, false), hand), CameraDragAction::None);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Orbit);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
+        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
+        assert_eq!(preset_drag_action(p, pointer(true, false, false, true, true)), CameraDragAction::Pan);
+        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
     }
 
-    /// GARANTIZA: el mapeo documentado del preset Maya (Alt+LMB orbita,
-    /// Alt+MMB y Shift+MMB panean, Alt+RMB hace zoom por arrastre).
+    /// GARANTIZA la tabla CRUDA del preset Maya (`preset_drag_action`, sin el
+    /// defecto de 5.8 encima): Alt+LMB orbita, Alt+MMB y Shift+MMB panean,
+    /// Alt+RMB hace zoom por arrastre.
     #[test]
     fn maya_mapping() {
         let p = InputPreset::Maya;
-        let hand = false;
-        assert_eq!(drag_action(p, pointer(true, false, false, false, true), hand), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(false, true, false, false, true), hand), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(false, true, false, true, false), hand), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(false, false, true, false, true), hand), CameraDragAction::ZoomDrag);
-        assert_eq!(drag_action(p, pointer(false, true, false, false, false), hand), CameraDragAction::None);
+        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, true)), CameraDragAction::Pan);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
+        assert_eq!(preset_drag_action(p, pointer(false, false, true, false, true)), CameraDragAction::ZoomDrag);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::None);
     }
 
-    /// GARANTIZA: el mapeo documentado del preset CAD estilo Fusion 360
-    /// (MMB panea, Shift+MMB orbita).
+    /// GARANTIZA la tabla CRUDA del preset CAD estilo Fusion 360
+    /// (`preset_drag_action`, sin el defecto de 5.8 encima): MMB panea,
+    /// Shift+MMB orbita.
     #[test]
     fn cad_mapping() {
         let p = InputPreset::Cad;
-        let hand = false;
-        assert_eq!(drag_action(p, pointer(false, true, false, false, false), hand), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(false, true, false, true, false), hand), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(true, false, false, false, false), hand), CameraDragAction::None);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Pan);
+        assert_eq!(preset_drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Orbit);
+        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
     }
 
-    /// GARANTIZA (5.0): con la MANO activa, el arrastre izquierdo limpio PANEA
-    /// en los TRES presets — es el gesto que el usuario pidió ("mover el papel
-    /// con el ratón, como con una manito, para todos los lados") y el único
-    /// pan alcanzable sin botón central (trackpads).
+    /// EL TEST DE 5.8 — el arrastre izquierdo LIMPIO ORBITA en los TRES
+    /// presets, sin modo, sin tecla y sin modificador.
+    ///
+    /// Es literalmente lo que se pidió: "el modelo 3D se debe poder mover con el
+    /// click apretado hacia cualquier lado, de forma 3D". ORBIT, no Pan: Pan
+    /// traslada y deja el papel visto desde el mismo ángulo siempre; solo Orbit
+    /// enseña los otros lados. Y sin `P` de por medio: no hay modo que armar.
     #[test]
-    fn hand_tool_pans_with_plain_left_drag_in_every_preset() {
+    fn plain_left_drag_orbits_in_every_preset_with_no_mode_to_arm() {
         for preset in PRESETS {
             let plain_left = pointer(true, false, false, false, false);
             assert_eq!(
-                drag_action(preset, plain_left, true),
-                CameraDragAction::Pan,
-                "la mano debe panear con LMB en {preset:?}"
+                drag_action(preset, plain_left),
+                CameraDragAction::Orbit,
+                "el arrastre izquierdo limpio debe GIRAR en {preset:?}"
             );
-            // Y sin la mano ese mismo gesto sigue siendo NO-cámara (selección).
-            assert_eq!(drag_action(preset, plain_left, false), CameraDragAction::None);
         }
     }
 
-    /// GARANTIZA (5.0) el invariante de convivencia: la mano NUNCA pisa un
-    /// gesto del preset. Barrido de las 64 combinaciones × 3 presets: allí
-    /// donde el preset ya decide algo, activar la mano no cambia NADA; solo
-    /// puede convertir en `Pan` un `None` que involucre el botón izquierdo.
-    /// Sin este test, "añadir la mano" podría romper en silencio Alt+LMB
-    /// (orbitar en Blender/Maya) y volver mentirosa la tabla del módulo.
+    /// GARANTIZA (5.8): `Shift`+arrastre izquierdo PANEA en los tres presets.
+    ///
+    /// Es el reemplazo honesto de la mano de 5.0: conserva la traslación sin
+    /// botón central (la razón real por la que la mano existía, y que en
+    /// trackpad seguía siendo inalcanzable de otro modo) pero sin gastar un modo
+    /// en ella.
     #[test]
-    fn hand_tool_never_overrides_a_preset_gesture() {
+    fn shift_left_drag_pans_in_every_preset() {
+        for preset in PRESETS {
+            let shift_left = pointer(true, false, false, true, false);
+            assert_eq!(
+                drag_action(preset, shift_left),
+                CameraDragAction::Pan,
+                "Shift+arrastre debe TRASLADAR en {preset:?}"
+            );
+        }
+    }
+
+    /// GARANTIZA (5.8) el invariante de convivencia: el defecto NUNCA pisa un
+    /// gesto del preset. Barrido de las 64 combinaciones × 3 presets.
+    ///
+    /// Donde el preset ya decide algo, decide él. Donde deja `None`, el defecto
+    /// solo puede reclamarlo si hay LMB sin Alt. Sin este test, "poner orbit en
+    /// el arrastre izquierdo" podría romper en silencio Alt+LMB (orbitar en
+    /// Blender/Maya) o Alt+Shift+LMB (panear en Blender) y volver mentirosa la
+    /// tabla del módulo.
+    #[test]
+    fn the_default_left_drag_never_overrides_a_preset_gesture() {
         for preset in PRESETS {
             for p in all_pointer_states() {
-                let without = drag_action(preset, p, false);
-                let with = drag_action(preset, p, true);
-                if !matches!(without, CameraDragAction::None) {
-                    assert_eq!(with, without, "la mano pisó un gesto del preset {preset:?} en {p:?}");
-                } else if p.left {
-                    assert_eq!(with, CameraDragAction::Pan, "la mano debe tomar el LMB libre en {p:?}");
+                let from_preset = preset_drag_action(preset, p);
+                let actual = drag_action(preset, p);
+                if !matches!(from_preset, CameraDragAction::None) {
+                    assert_eq!(
+                        actual, from_preset,
+                        "el defecto pisó un gesto del preset {preset:?} en {p:?}"
+                    );
+                } else if p.left && !p.alt {
+                    let expected = if p.shift {
+                        CameraDragAction::Pan
+                    } else {
+                        CameraDragAction::Orbit
+                    };
+                    assert_eq!(actual, expected, "el defecto debe tomar el LMB libre en {p:?}");
                 } else {
-                    assert_eq!(with, CameraDragAction::None, "sin LMB la mano no hace nada en {p:?}");
+                    assert_eq!(
+                        actual,
+                        CameraDragAction::None,
+                        "sin LMB libre el defecto no hace nada en {p:?}"
+                    );
                 }
             }
         }
     }
 
-    /// GARANTIZA (5.0): con la mano activa la selección CEDE el botón
-    /// izquierdo en TODAS las combinaciones y presets — un mismo gesto no
-    /// puede significar dos cosas (panear y seleccionar a la vez). Al soltar
-    /// la mano, la selección vuelve exactamente a su regla de siempre.
+    /// GARANTIZA (5.8) que el defecto COINCIDE con lo que los presets ya
+    /// asignaban a sus variantes con Alt, en vez de contradecirlas.
+    ///
+    /// Es lo que hace que 5.8 no sea un parche pegado encima: Blender y Maya ya
+    /// decían "Alt+LMB orbita", y Blender ya decía "Alt+Shift+LMB panea". El
+    /// defecto nuevo dice exactamente lo mismo SIN Alt. Si alguien cambiara el
+    /// defecto a otra cosa (pan con arrastre limpio, por ejemplo), este test lo
+    /// cazaría: la tabla del módulo dejaría de ser coherente consigo misma.
     #[test]
-    fn hand_tool_suspends_selection() {
+    fn the_default_agrees_with_what_the_presets_already_said_with_alt() {
+        for preset in [InputPreset::Blender, InputPreset::Maya] {
+            assert_eq!(
+                drag_action(preset, pointer(true, false, false, false, true)),
+                drag_action(preset, pointer(true, false, false, false, false)),
+                "Alt+LMB y LMB deben ORBITAR igual en {preset:?}"
+            );
+        }
+        assert_eq!(
+            drag_action(InputPreset::Blender, pointer(true, false, false, true, true)),
+            drag_action(InputPreset::Blender, pointer(true, false, false, true, false)),
+            "Alt+Shift+LMB y Shift+LMB deben PANEAR igual en Blender"
+        );
+    }
+
+    /// EL OTRO TEST DE 5.8 — click y arrastre se reparten el botón izquierdo
+    /// por el MOVIMIENTO, no por un modo.
+    ///
+    /// Un toque (recorrido bajo el umbral) selecciona; en cuanto el recorrido lo
+    /// supera, el gesto es un arrastre y ya NO selecciona: la cámara ya giró, y
+    /// un gesto no puede significar dos cosas. El umbral es inclusivo por abajo
+    /// (justo en el umbral todavía es click) y este test fija esa frontera.
+    #[test]
+    fn a_touch_selects_and_a_drag_does_not() {
         for preset in PRESETS {
-            for p in all_pointer_states() {
+            let plain_left = pointer(true, false, false, false, false);
+            assert!(click_selects(preset, plain_left, 0.0), "un toque exacto selecciona");
+            assert!(
+                click_selects(preset, plain_left, CLICK_TRAVEL_THRESHOLD_PX),
+                "justo EN el umbral todavía es click"
+            );
+            assert!(
+                !click_selects(preset, plain_left, CLICK_TRAVEL_THRESHOLD_PX + 0.001),
+                "pasado el umbral es arrastre y NO selecciona"
+            );
+            assert!(
+                !click_selects(preset, plain_left, 500.0),
+                "un arrastre largo jamás selecciona"
+            );
+        }
+    }
+
+    /// GARANTIZA (5.8): un recorrido NaN NO se cuela como click.
+    ///
+    /// `NaN <= umbral` es FALSO, así que la comparación sola ya lo trataría como
+    /// arrastre; el `is_nan` explícito está para que eso sea una DECISIÓN escrita
+    /// y no un accidente del orden de los operandos. Que nadie lo "simplifique".
+    #[test]
+    fn a_nan_travel_is_never_a_click() {
+        for preset in PRESETS {
+            assert!(!click_selects(preset, pointer(true, false, false, false, false), f32::NAN));
+        }
+    }
+
+    /// GARANTIZA (5.8): los gestos del preset siguen sin seleccionar (Alt+LMB
+    /// orbita, LMB+MMB es un gesto de cámara), con cualquier recorrido.
+    #[test]
+    fn preset_camera_gestures_never_select_however_short() {
+        for preset in PRESETS {
+            for travel in [0.0f32, 1.0, CLICK_TRAVEL_THRESHOLD_PX, 100.0] {
                 assert!(
-                    !selection_click_allowed(preset, p, true),
-                    "con la mano activa no debe seleccionarse nunca ({preset:?}, {p:?})"
+                    !click_selects(preset, pointer(true, false, false, false, true), travel),
+                    "Alt+LMB no selecciona ({preset:?}, recorrido {travel})"
+                );
+                assert!(
+                    !click_selects(preset, pointer(true, true, false, false, false), travel),
+                    "LMB+MMB no selecciona ({preset:?}, recorrido {travel})"
                 );
             }
-            let plain_left = pointer(true, false, false, false, false);
-            assert!(
-                selection_click_allowed(preset, plain_left, false),
-                "al soltar la mano vuelve la selección de siempre"
-            );
+        }
+    }
+
+    /// GARANTIZA (5.8): una PULSACIÓN izquierda limpia puede iniciar un gesto de
+    /// interacción (agarrar el gizmo) en los tres presets, y Alt+LMB o LMB+MMB
+    /// no — son cámara.
+    ///
+    /// El gesto se decide al PULSAR y la selección al SOLTAR, y eso NO es una
+    /// incoherencia: agarrar el gizmo exige saber qué hay bajo el cursor en el
+    /// instante de pulsar, mientras que distinguir click de arrastre exige
+    /// esperar a soltar. Son dos preguntas distintas en dos momentos distintos.
+    #[test]
+    fn a_plain_left_press_can_start_a_gesture_but_a_camera_gesture_cannot() {
+        for preset in PRESETS {
+            assert!(gesture_start_allowed(preset, pointer(true, false, false, false, false)));
+            assert!(!gesture_start_allowed(preset, pointer(true, false, false, false, true)));
+            assert!(!gesture_start_allowed(preset, pointer(true, true, false, false, false)));
+            assert!(!gesture_start_allowed(preset, pointer(false, false, false, false, false)));
         }
     }
 
@@ -439,22 +652,34 @@ mod tests {
         assert!(!generate_requested(false, true), "sin pulsación no hay petición, en curso o no");
     }
 
-    /// GARANTIZA: un click izquierdo "limpio" nunca es acción de cámara en
-    /// ningún preset (la selección y la cámara no compiten), y Alt+LMB o un
-    /// LMB durante un gesto con MMB NO seleccionan.
+    /// GARANTIZA (5.8): selección y cámara comparten el botón izquierdo sin
+    /// competir, porque los separa el TIEMPO y el MOVIMIENTO, no el botón.
+    ///
+    /// Este test sustituye a `selection_click_never_conflicts_with_camera`, que
+    /// afirmaba que el arrastre izquierdo limpio NO es cámara en ningún preset.
+    /// Eso era cierto hasta 5.7 y deja de serlo a propósito en 5.8: ahora ese
+    /// arrastre ORBITA. El invariante que sobrevive —y que es el que de verdad
+    /// importaba— es que **un gesto nunca significa dos cosas a la vez**: si
+    /// giró, no selecciona; si seleccionó, no giró.
+    ///
+    /// No hay ninguna combinación de puntero ni ningún recorrido en la que el
+    /// mismo gesto haga cámara Y selección. Se comprueba barriendo las 64
+    /// combinaciones × 3 presets × recorridos a ambos lados del umbral, en vez
+    /// de fiarse de los casos que se nos ocurran.
     #[test]
-    fn selection_click_never_conflicts_with_camera() {
+    fn a_gesture_never_means_two_things_at_once() {
         for preset in PRESETS {
-            let plain_left = pointer(true, false, false, false, false);
-            assert_eq!(drag_action(preset, plain_left, false), CameraDragAction::None);
-            assert!(selection_click_allowed(preset, plain_left, false));
-            // Shift+LMB (multiselección) tampoco es cámara.
-            let shift_left = pointer(true, false, false, true, false);
-            assert_eq!(drag_action(preset, shift_left, false), CameraDragAction::None);
-            assert!(selection_click_allowed(preset, shift_left, false));
-            // Alt+LMB y LMB+MMB no deben seleccionar.
-            assert!(!selection_click_allowed(preset, pointer(true, false, false, false, true), false));
-            assert!(!selection_click_allowed(preset, pointer(true, true, false, false, false), false));
+            for p in all_pointer_states() {
+                for travel in [0.0f32, CLICK_TRAVEL_THRESHOLD_PX, 200.0] {
+                    let moves_camera = !matches!(drag_action(preset, p), CameraDragAction::None)
+                        && travel > CLICK_TRAVEL_THRESHOLD_PX;
+                    let selects = click_selects(preset, p, travel) && p.left;
+                    assert!(
+                        !(moves_camera && selects),
+                        "el gesto {p:?} con recorrido {travel} hace cámara Y selección en {preset:?}"
+                    );
+                }
+            }
         }
     }
 }

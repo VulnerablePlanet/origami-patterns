@@ -39,9 +39,6 @@ pub enum UiAction {
     /// Construir el 3D desde el sketch del editor (tecla Enter, 4.1):
     /// planarizar → validar → documento nuevo.
     BuildFromSketch,
-    /// Entrar/salir de la herramienta MANO (tecla `P`, 5.0): arrastrar con el
-    /// botón izquierdo mueve el modelo 3D en todas las direcciones.
-    ToggleHandTool,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -49,7 +46,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 10] = [
+    pub const ALL: [UiAction; 9] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -58,7 +55,6 @@ impl UiAction {
         UiAction::ToggleFoldPlayback,
         UiAction::ToggleEditor,
         UiAction::BuildFromSketch,
-        UiAction::ToggleHandTool,
         UiAction::ToggleHelp,
     ];
 }
@@ -81,9 +77,6 @@ pub const PANEL_BUTTONS: &[ButtonSpec] = &[
     // dos acciones encabezan el panel; la IA y los presets quedan debajo.
     ButtonSpec { label: "Editor (E)", action: UiAction::ToggleEditor },
     ButtonSpec { label: "Construir 3D (Enter)", action: UiAction::BuildFromSketch },
-    // La mano es la navegación 3D descubrible: el pan de los presets exige
-    // botón central, que un trackpad no tiene.
-    ButtonSpec { label: "Mano: mover (P)", action: UiAction::ToggleHandTool },
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev },
     ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext },
@@ -125,9 +118,11 @@ pub const HELP_LINES: &[&str] = &[
     "              es NP-hard), ni que exista plegado rigido 1-GDL (solo",
     "              tiras lo certifican). Enter da el veredicto completo.",
     "",
-    "P             Mano: arrastra con BIzq y mueve el modelo 3D",
-    "              a cualquier lado (el cursor pasa a manita).",
-    "              Mientras esta activa no se selecciona; P la suelta.",
+    "ARRASTRA BIzq GIRA el modelo 3D hacia cualquier lado.",
+    "              Sin modos y sin teclas: agarras y giras.",
+    "Shift+BIzq    TRASLADA el modelo (pan).",
+    "CLICK BIzq    Selecciona (pulsar y soltar SIN arrastrar).",
+    "Ctrl+click    Anadir/quitar de la seleccion.",
     "",
     "G             Generar candidatos (IA, ai-service)",
     "RePag/AvPag   Candidato anterior / siguiente",
@@ -141,7 +136,8 @@ pub const HELP_LINES: &[&str] = &[
     "F1/F2/F3      Preset de input: Blender/Maya/CAD",
     "H             Mostrar/ocultar esta ayuda",
     "",
-    "Camara segun preset (BIzq/BCen/BDer = boton del raton)",
+    "Camara: los presets NO se han tocado y siguen valiendo",
+    "(BIzq/BCen/BDer = boton del raton)",
     "  Blender   orbita BCen (o Alt+BIzq), panea Shift+BCen",
     "  Maya      orbita Alt+BIzq, panea Alt/Shift+BCen, zoom Alt+BDer",
     "  CAD       orbita Shift+BCen, panea BCen",
@@ -248,8 +244,13 @@ mod tests {
             "H", "Blender", "Maya", "CAD", "Rueda", "Ctrl+Rueda",
             // Modo editor 2D (4.1).
             "E ", "M / V", "Enter", "BDer", "montana",
-            // Herramienta mano (5.0).
-            "P ", "manita",
+            // Navegación 3D (5.8): el arrastre izquierdo GIRA, Shift traslada y
+            // el click selecciona. Ya no se busca "P " ni "manita": la
+            // herramienta mano se retiró porque paneaba (traslación) cuando lo
+            // que se pedía era girar en 3D, y encima detrás de un modo. Lo que
+            // la ayuda DEBE explicar ahora es cómo un mismo botón hace las dos
+            // cosas sin modo, que es lo único no evidente del esquema nuevo.
+            "GIRA", "Shift+BIzq", "CLICK BIzq", "Ctrl+click",
             // Validación en vivo (4.2): el overlay y su límite honesto deben
             // estar explicados en la ayuda.
             "Kawasaki", "Maekawa", "1-GDL",
