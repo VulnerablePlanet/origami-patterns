@@ -1,12 +1,14 @@
 //! Orquestador de validación: ÚNICO punto de entrada del pipeline de IA.
 //!
-//! Orden: Kawasaki → Maekawa → bar_hinge_solve → Möller sobre cada frame.
-//! Falla rápido pero devuelve informe completo para persistir en PostgreSQL:
-//! los CPs inválidos también tienen valor como dataset futuro.
+//! Orden: Kawasaki → Maekawa → plano-plegabilidad LOCAL → bar_hinge_solve →
+//! Möller sobre cada frame. Falla rápido pero devuelve informe completo para
+//! persistir en PostgreSQL: los CPs inválidos también tienen valor como dataset
+//! futuro.
 
 use crate::bar_hinge::{bar_hinge_solve, BarHingeConfig};
 use crate::collision::{moller_intersect, IntersectResult, Triangle3};
 use crate::cp::{CreasePattern, Face, VertexId};
+use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
 use crate::fold_state::FoldFrame;
 use crate::kawasaki::{kawasaki_check, KawasakiViolation};
 use crate::maekawa::{maekawa_check, MaekawaViolation};
@@ -14,9 +16,10 @@ use crate::maekawa::{maekawa_check, MaekawaViolation};
 #[derive(Debug, Clone)]
 pub struct ValidationConfig {
     pub kawasaki_tolerance: f64,
-    /// Ver ADR-0001: si es false, una violación de Maekawa es Warning (los CPs
-    /// rígidos no planos del MVP no requieren plegado plano); si es true, es
-    /// fallo duro.
+    /// Gobierna las DOS etapas que solo hablan de plegado PLANO: Maekawa y
+    /// plano-plegabilidad local. Ver ADR-0001: si es false, sus violaciones son
+    /// Warning (los CPs rígidos no planos del MVP no requieren plegado plano);
+    /// si es true, son fallo duro.
     pub strict_flat_foldability: bool,
     pub collision_epsilon: f64,
     pub bar_hinge: BarHingeConfig,
@@ -48,6 +51,17 @@ pub struct ValidationReport {
     pub kawasaki_violations: Vec<KawasakiViolation>,
     pub maekawa: StageStatus,
     pub maekawa_violations: Vec<MaekawaViolation>,
+    /// Plano-plegabilidad LOCAL, vértice a vértice
+    /// (`engine::flat_fold::local_flat_foldability_check`): Kawasaki,
+    /// Big-Little-Big y la recursión de crimp sobre la asignación M/V ACTUAL.
+    ///
+    /// El nombre dice LOCAL porque eso es lo que certifica: `Passed` significa
+    /// "todos los vértices interiores pliegan plano POR SEPARADO", jamás "el
+    /// patrón pliega plano" (eso es NP-hard; ver el doc de `flat_fold`).
+    /// Estrictamente más fuerte que `maekawa`: hay vértices que pasan Kawasaki
+    /// y Maekawa y no pliegan plano.
+    pub local_flat_foldability: StageStatus,
+    pub flat_fold_violations: Vec<FlatFoldViolation>,
     pub rigid_foldability: StageStatus,
     pub collision_free: StageStatus,
     /// true solo si todas las etapas obligatorias pasan. Un CP con
@@ -55,17 +69,25 @@ pub struct ValidationReport {
     pub is_valid: bool,
 }
 
-/// Encadena los cuatro validadores respetando `ValidationConfig` y el ADR-0001.
+/// Encadena los cinco validadores respetando `ValidationConfig` y el ADR-0001.
 ///
 /// Semántica de estados:
 /// - Un fallo DURO corta el pipeline: las etapas posteriores quedan `Skipped`
 ///   (el informe se devuelve completo igualmente, para persistirlo).
-/// - Maekawa con `strict_flat_foldability == false` (default del MVP) reporta
-///   `Warning` ante violaciones y NO corta el pipeline ni invalida el CP
-///   (ADR-0001: Maekawa solo es condición necesaria de plegado PLANO). Con
-///   `true` es fallo duro como cualquier otra etapa.
-/// - `is_valid` exige `Passed` en Kawasaki, rigid-foldability y colisiones;
-///   en Maekawa admite `Passed` o `Warning`.
+/// - Maekawa y plano-plegabilidad local con `strict_flat_foldability == false`
+///   (default del MVP) reportan `Warning` ante violaciones y NO cortan el
+///   pipeline ni invalidan el CP (ADR-0001: ambas son condiciones de plegado
+///   PLANO, y este proyecto pide plegado RÍGIDO). Con `true` son fallo duro
+///   como cualquier otra etapa.
+/// - `is_valid` exige `Passed` en Kawasaki, rigid-foldability y colisiones; en
+///   Maekawa y plano-plegabilidad local admite `Passed` o `Warning`.
+///
+/// Por qué `local_flat_foldability` va DESPUÉS de Maekawa aunque lo subsume:
+/// las dos etapas se reportan por separado porque el informe se persiste como
+/// dataset, y "falla Maekawa" (cuenta de M/V) y "pasa Maekawa pero no pliega
+/// plano" (Big-Little-Big o crimp) son señales distintas para el pipeline
+/// generativo. Un CP que viola Maekawa viola también la etapa local; el informe
+/// lo dice dos veces a propósito.
 pub fn validate_crease_pattern(
     cp: &CreasePattern,
     config: &ValidationConfig,
@@ -82,6 +104,8 @@ pub fn validate_crease_pattern(
             kawasaki_violations,
             maekawa: StageStatus::Skipped,
             maekawa_violations: Vec::new(),
+            local_flat_foldability: StageStatus::Skipped,
+            flat_fold_violations: Vec::new(),
             rigid_foldability: StageStatus::Skipped,
             collision_free: StageStatus::Skipped,
             is_valid: false,
@@ -102,13 +126,38 @@ pub fn validate_crease_pattern(
             kawasaki_violations,
             maekawa,
             maekawa_violations,
+            local_flat_foldability: StageStatus::Skipped,
+            flat_fold_violations: Vec::new(),
             rigid_foldability: StageStatus::Skipped,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
     }
 
-    // Etapa 3: plegabilidad rígida (barra-bisagra). Fallo duro SIEMPRE.
+    // Etapa 3: plano-plegabilidad LOCAL (Warning o fallo duro según ADR-0001,
+    // igual que Maekawa: las dos hablan solo de plegado PLANO). Usa la misma
+    // tolerancia angular que Kawasaki porque decide sobre los mismos sectores.
+    let (local_flat_foldability, flat_fold_violations) =
+        match local_flat_foldability_check(cp, config.kawasaki_tolerance) {
+            Ok(()) => (StageStatus::Passed, Vec::new()),
+            Err(v) if config.strict_flat_foldability => (StageStatus::Failed, v),
+            Err(v) => (StageStatus::Warning, v),
+        };
+    if local_flat_foldability == StageStatus::Failed {
+        return ValidationReport {
+            kawasaki,
+            kawasaki_violations,
+            maekawa,
+            maekawa_violations,
+            local_flat_foldability,
+            flat_fold_violations,
+            rigid_foldability: StageStatus::Skipped,
+            collision_free: StageStatus::Skipped,
+            is_valid: false,
+        };
+    }
+
+    // Etapa 4: plegabilidad rígida (barra-bisagra). Fallo duro SIEMPRE.
     let trajectory = match bar_hinge_solve(cp, &config.bar_hinge) {
         Ok(t) => t,
         Err(_) => {
@@ -117,6 +166,8 @@ pub fn validate_crease_pattern(
                 kawasaki_violations,
                 maekawa,
                 maekawa_violations,
+                local_flat_foldability,
+                flat_fold_violations,
                 rigid_foldability: StageStatus::Failed,
                 collision_free: StageStatus::Skipped,
                 is_valid: false,
@@ -124,7 +175,7 @@ pub fn validate_crease_pattern(
         }
     };
 
-    // Etapa 4: Möller sobre cada frame de la trayectoria (las colisiones
+    // Etapa 5: Möller sobre cada frame de la trayectoria (las colisiones
     // intermedias invalidan aunque el estado final sea limpio). Fallo duro.
     let penetration = trajectory
         .frames
@@ -136,7 +187,8 @@ pub fn validate_crease_pattern(
         StageStatus::Passed
     };
 
-    // Un Warning de Maekawa NO invalida (ADR-0001).
+    // Un Warning de Maekawa o de plano-plegabilidad local NO invalida
+    // (ADR-0001).
     let is_valid = collision_free == StageStatus::Passed;
 
     ValidationReport {
@@ -144,6 +196,8 @@ pub fn validate_crease_pattern(
         kawasaki_violations,
         maekawa,
         maekawa_violations,
+        local_flat_foldability,
+        flat_fold_violations,
         rigid_foldability: StageStatus::Passed,
         collision_free,
         is_valid,

@@ -61,9 +61,11 @@ struct Stats {
     expand_error: usize,
     kawasaki_failed: usize,
     maekawa_failed: usize,
+    flat_fold_failed: usize,
     rigid_failed: usize,
     collision_failed: usize,
     maekawa_warning: usize,
+    flat_fold_warning: usize,
 }
 
 impl Stats {
@@ -79,6 +81,12 @@ impl Stats {
         }
         if report.maekawa == StageStatus::Warning {
             self.maekawa_warning += 1;
+        }
+        if report.local_flat_foldability == StageStatus::Failed {
+            self.flat_fold_failed += 1;
+        }
+        if report.local_flat_foldability == StageStatus::Warning {
+            self.flat_fold_warning += 1;
         }
         if report.rigid_foldability == StageStatus::Failed {
             self.rigid_failed += 1;
@@ -102,12 +110,17 @@ impl Stats {
         println!("expand (geometría)     : {}", self.expand_error);
         println!("Kawasaki (fallo)       : {}", self.kawasaki_failed);
         println!("Maekawa (fallo duro)   : {}", self.maekawa_failed);
+        println!("Plano-plegado local    : {}", self.flat_fold_failed);
         println!("Rigid-foldability      : {}", self.rigid_failed);
         println!("Colisiones (Möller)    : {}", self.collision_failed);
         println!("--- Informativo ---");
         println!(
             "Maekawa (advertencia, no invalida): {}",
             self.maekawa_warning
+        );
+        println!(
+            "Plano-plegado local (advertencia, no invalida): {}",
+            self.flat_fold_warning
         );
     }
 }

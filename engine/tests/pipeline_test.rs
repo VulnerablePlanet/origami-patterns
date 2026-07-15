@@ -2,6 +2,8 @@
 //! contrato del formato JSON (docs/cp-format.md).
 
 use engine::cp::{CpError, CreasePattern};
+use engine::flat_fold::FlatFoldViolationKind;
+use engine::planar::{planarize, Segment};
 use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig};
 
 const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
@@ -29,7 +31,13 @@ fn out_of_range_vertex_index_is_rejected() {
     assert!(matches!(err, CpError::VertexOutOfRange { .. }));
 }
 
-/// End-to-end: el Miura 3x3 pasa las cuatro etapas del pipeline.
+/// End-to-end: el Miura 3x3 pasa las cinco etapas del pipeline.
+///
+/// Vale la pena decir por qué el Miura pasa la etapa de plano-plegabilidad
+/// local y no es casualidad: sus vértices tienen ángulos `[β, β, π−β, π−β]`, sin
+/// ningún mínimo estricto, así que el Big-Little-Big clásico ni siquiera se
+/// activa; quien los decide es la recursión de crimp (ver el doc de
+/// `engine::flat_fold`).
 #[test]
 fn miura_passes_full_pipeline() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
@@ -60,6 +68,7 @@ fn negative_fixtures_fail_at_expected_stage() {
     assert_eq!(report.kawasaki, StageStatus::Failed);
     assert!(!report.kawasaki_violations.is_empty());
     assert_eq!(report.maekawa, StageStatus::Skipped);
+    assert_eq!(report.local_flat_foldability, StageStatus::Skipped);
     assert_eq!(report.rigid_foldability, StageStatus::Skipped);
     assert_eq!(report.collision_free, StageStatus::Skipped);
     assert!(!report.is_valid);
@@ -74,6 +83,11 @@ fn negative_fixtures_fail_at_expected_stage() {
     assert_eq!(report.maekawa_violations.len(), 1);
     assert_eq!(report.maekawa_violations[0].mountains, 2);
     assert_eq!(report.maekawa_violations[0].valleys, 2);
+    // La etapa local SUBSUME Maekawa: quien viola Maekawa no pliega plano, y el
+    // informe lo dice también aquí (a propósito: son dos señales distintas para
+    // el dataset).
+    assert_eq!(report.local_flat_foldability, StageStatus::Warning);
+    assert!(!report.flat_fold_violations.is_empty());
     // El pipeline CONTINUÓ: las etapas posteriores se ejecutaron y pasan
     // (la fixture es rígidamente plegable y sin colisiones, ver doc-comment).
     assert_eq!(report.rigid_foldability, StageStatus::Passed);
@@ -90,7 +104,88 @@ fn negative_fixtures_fail_at_expected_stage() {
     assert_eq!(report.kawasaki, StageStatus::Passed);
     assert_eq!(report.maekawa, StageStatus::Failed);
     assert!(!report.maekawa_violations.is_empty());
+    assert_eq!(report.local_flat_foldability, StageStatus::Skipped);
     assert_eq!(report.rigid_foldability, StageStatus::Skipped);
     assert_eq!(report.collision_free, StageStatus::Skipped);
     assert!(!report.is_valid);
+}
+
+/// El test que justifica que la etapa exista: un CP que pasa Kawasaki Y Maekawa
+/// y aun así NO pliega plano. Sin este caso, la etapa sería redundante.
+///
+/// La estrella de grado 4 en (1,1) sobre papel 2x2, con rayos a (2,1),
+/// (2,1.75), (1,2) [Montaña] y (0.25,0) [Valle]. Sea `a = atan(3/4) ≈ 36.87°`:
+/// los sectores son `a`, `90° − a`, `180° − a`, `90° + a`. La suma alternada
+/// `a − (90° − a) + (180° − a) − (90° + a)` CANCELA los cuatro `a` y da
+/// exactamente 0: Kawasaki se cumple de forma ANALÍTICA, no por tolerancia.
+/// Maekawa también: 3M + 1V → `|3 − 1| = 2`. Pero el sector `a ≈ 36.87°` es un
+/// mínimo ESTRICTO entre `90° + a ≈ 126.87°` y `90° − a ≈ 53.13°`, y las dos
+/// creases que lo delimitan son AMBAS Montaña → Big-Little-Big violado.
+///
+/// Los cuatro extremos caen en la rejilla de 0.25 del editor (papel 2.0, 8
+/// divisiones), así que este vértice es alcanzable DIBUJANDO: no es una
+/// curiosidad de test, es lo que un usuario puede trazar.
+#[test]
+fn a_cp_passing_kawasaki_and_maekawa_can_still_fail_local_flat_foldability() {
+    let cp = planarize(
+        2.0,
+        &[
+            Segment::mountain((1.0, 1.0), (2.0, 1.0)),
+            Segment::mountain((1.0, 1.0), (2.0, 1.75)),
+            Segment::mountain((1.0, 1.0), (1.0, 2.0)),
+            Segment::valley((1.0, 1.0), (0.25, 0.0)),
+        ],
+    )
+    .unwrap();
+
+    // Default (strict_flat_foldability: false): Warning que NO corta el
+    // pipeline ni invalida el CP, exactamente como Maekawa (ADR-0001).
+    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+    assert_eq!(report.kawasaki, StageStatus::Passed);
+    assert_eq!(report.maekawa, StageStatus::Passed);
+    assert_eq!(report.local_flat_foldability, StageStatus::Warning);
+    assert_eq!(report.flat_fold_violations.len(), 1);
+    assert!(matches!(
+        report.flat_fold_violations[0].kind,
+        FlatFoldViolationKind::BigLittleBig { .. }
+    ));
+    // El pipeline CONTINUÓ: la etapa siguiente se ejecutó (pase o falle, lo que
+    // se afirma aquí es que un Warning no corta).
+    assert_ne!(report.rigid_foldability, StageStatus::Skipped);
+
+    // Con strict_flat_foldability: true, la MISMA geometría es fallo duro y
+    // corta el pipeline. Este es el contraste que hace útil al flag.
+    let strict = ValidationConfig {
+        strict_flat_foldability: true,
+        ..ValidationConfig::default()
+    };
+    let report = validate_crease_pattern(&cp, &strict);
+    assert_eq!(report.maekawa, StageStatus::Passed);
+    assert_eq!(report.local_flat_foldability, StageStatus::Failed);
+    assert_eq!(report.rigid_foldability, StageStatus::Skipped);
+    assert_eq!(report.collision_free, StageStatus::Skipped);
+    assert!(!report.is_valid);
+}
+
+/// Gemelo del anterior: la MISMA geometría pliega plano si la crease que rompe
+/// el Big-Little-Big cambia de asignación. Sin este test, la etapa podría estar
+/// rechazando por la geometría en vez de por las M/V, y nadie se enteraría.
+#[test]
+fn the_same_star_passes_the_local_stage_once_the_blb_crease_flips() {
+    let cp = planarize(
+        2.0,
+        &[
+            Segment::mountain((1.0, 1.0), (2.0, 1.0)),
+            Segment::valley((1.0, 1.0), (2.0, 1.75)),
+            Segment::mountain((1.0, 1.0), (1.0, 2.0)),
+            Segment::mountain((1.0, 1.0), (0.25, 0.0)),
+        ],
+    )
+    .unwrap();
+
+    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+    assert_eq!(report.kawasaki, StageStatus::Passed);
+    assert_eq!(report.maekawa, StageStatus::Passed);
+    assert_eq!(report.local_flat_foldability, StageStatus::Passed);
+    assert!(report.flat_fold_violations.is_empty());
 }

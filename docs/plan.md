@@ -272,15 +272,25 @@ entrada.
       atan(3/4), 90°−atan(3/4), 180°−atan(3/4), 90°+atan(3/4) cumple Kawasaki
       EXACTO (los atan se cancelan), cumple Maekawa (3M+1V) y NO pliega plano;
       sus cuatro extremos caen en la rejilla de 0.25, así que es alcanzable
-      DIBUJANDO. Pendiente decidido por el orquestador: `validate_crease_pattern`
-      NO lo usa todavía (ver 5.1b).
-- [ ] 5.1b Decisión pendiente: enganchar `local_flat_foldability_check` en
-      `validate_crease_pattern` detrás del flag `strict_flat_foldability` que
-      YA existe (ADR-0001, default `false`), en la misma posición que Maekawa
-      → `Warning` por defecto. Motivo de no meterlo como fallo duro: los CPs
-      de este proyecto son rígidamente plegables, no necesariamente
-      plano-plegados; hacerlo duro invalidaría CPs válidos del MVP. El
-      ADR-0001 existe exactamente para esta tensión.
+      DIBUJANDO.
+- [x] 5.1b `local_flat_foldability_check` enganchado en
+      `validate_crease_pattern` como quinta etapa, detrás del flag
+      `strict_flat_foldability` que YA existía (ADR-0001, default `false`), en
+      la misma posición que Maekawa → `Warning` por defecto. Motivo de no
+      meterlo como fallo duro: los CPs de este proyecto son rígidamente
+      plegables, no necesariamente plano-plegados; hacerlo duro invalidaría CPs
+      válidos del MVP. El ADR-0001 existe exactamente para esta tensión.
+      HECHO. La etapa se llama `local_flat_foldability` en el informe, no
+      `flat_foldability`, por la misma razón que el check: certifica VÉRTICES,
+      no PATRONES. Se reporta por separado de Maekawa aunque lo subsume, porque
+      "falla la cuenta M/V" y "pasa la cuenta pero no pliega plano" son señales
+      DISTINTAS para el pipeline generativo, y el informe se persiste como
+      dataset. Alcance real del enganche: el informe (`engine`), el JSON de
+      `crease_patterns.stages` (`persistence`), el JSONL del dataset y los
+      contadores de `generate`/`evaluate` (`data`). En el JSONL el campo es
+      `Option` con `#[serde(default)]`: `None` significa "muestra anterior a la
+      etapa", que NO es lo mismo que `"Skipped"` — los datasets ya generados se
+      releen sin mentir sobre ellos.
 - [x] 5.2 `engine::skeleton` — straight skeleton de un polígono simple
       (Aichholzer–Aurenhammer): el andamio de la universal molecule de Lang y
       de la reducción de Origamizer.

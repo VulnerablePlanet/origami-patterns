@@ -13,6 +13,13 @@ use serde::{Deserialize, Serialize};
 pub struct StageReport {
     pub kawasaki: String,
     pub maekawa: String,
+    /// `None` significa "muestra generada ANTES de que la etapa existiera
+    /// (Fase 5.1b)", no "no se ejecutó" — para eso está `"Skipped"`. Es
+    /// `Option` para poder releer los datasets ya generados sin mentir sobre
+    /// ellos: un `#[serde(default)]` a `"Skipped"` los marcaría como si la
+    /// etapa se hubiese saltado, que es falso.
+    #[serde(default)]
+    pub local_flat_foldability: Option<String>,
     pub rigid_foldability: String,
     pub collision_free: String,
 }
@@ -23,6 +30,9 @@ impl StageReport {
         Self {
             kawasaki: stage_name(report.kawasaki).to_string(),
             maekawa: stage_name(report.maekawa).to_string(),
+            local_flat_foldability: Some(
+                stage_name(report.local_flat_foldability).to_string(),
+            ),
             rigid_foldability: stage_name(report.rigid_foldability).to_string(),
             collision_free: stage_name(report.collision_free).to_string(),
         }
