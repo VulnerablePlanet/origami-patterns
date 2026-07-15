@@ -347,9 +347,48 @@ entrada.
       LÍMITES: sin agujeros (con agujeros el esqueleto NO es un árbol — si 5.4
       empaqueta ríos que los produzcan, es trabajo real, no un ajuste); vertex
       events resueltos conservadoramente, sin demostración general.
-- [ ] 5.3 `engine::tree` — tree theory (Lang): árbol con longitudes, condición
-      de árbol (para todo par de hojas, distancia en el papel ≥ longitud del
-      camino) y base uniaxial. Es la ENTRADA del diseño inverso.
+- [x] 5.3 `engine::tree` — tree theory (Lang): árbol con longitudes y condición
+      de árbol (para todo par de hojas, distancia en el papel ≥ escala ×
+      longitud del camino). Es la ENTRADA del diseño inverso.
+      CORRECCIÓN al enunciado original de esta tarea, que decía "y base
+      uniaxial": construir una base uniaxial NO es 5.3 y no puede serlo. Hace
+      falta la molécula (5.5); el árbol solo da la PROYECCIÓN de la base. El
+      enunciado prometía de más y por eso está corregido aquí.
+      HECHO (159 tests en engine, 32 nuevos). Fuente primaria: Robert J. Lang,
+      "A Computational Algorithm for Origami Design", SoCG '96, pp. 98-105.
+      EL MATIZ QUE DECIDE EL NOMBRE DE LA API: la condición es NECESARIA y eso
+      está demostrado (Teorema 2). Sobre la suficiencia hay que tener cuidado:
+      Lang AFIRMA en §3.2 que "the tree conditions are by themselves sufficient",
+      pero lo que DEMUESTRA (Teorema 4) es más estrecho — "any ACTIVE POLYGON
+      that satisfies the tree conditions... can be folded into a uniaxial base".
+      La hipótesis es polígono activo, y satisfacer las desigualdades no te la
+      da: con escala pequeña no hay NINGÚN camino activo, luego no hay polígonos
+      activos (el propio Lang lo asume como premisa en §6.1). Y la molécula
+      universal necesita CONVEXIDAD (Bowers & Streinu, Annals of Math. and AI
+      74(3), 2015); si el polígono activo no es convexo, Lang lo FRACTURA (§5.2),
+      que es otro algoritmo. Por eso `tree_condition_check` se llama así y NO
+      `is_packable`: su `Ok(())` certifica DESIGUALDADES, no plegabilidad.
+      EL ORÁCULO: la distancia de camino es una MÉTRICA DE ÁRBOL, caracterizada
+      por la condición de los cuatro puntos (Buneman 1971): para cualesquiera
+      cuatro nodos, de las tres sumas de distancias emparejadas, LAS DOS MAYORES
+      SON IGUALES. El enunciado no menciona aristas ni caminos ni recorridos —
+      es una relación entre seis distancias — así que caza cualquier métrica
+      falsa sin reimplementar nada. Se comprueba sobre TODOS los nodos, no solo
+      las hojas: es estrictamente más fuerte, y además un árbol aleatorio
+      pequeño a menudo tiene menos de 4 hojas (un camino tiene 2), con lo que
+      filtrar agotaría el presupuesto de rechazos de proptest.
+      DETERMINISMO (lección de 5.1c aplicada por adelantado): aquí el punto de
+      fuga no es el orden de salida sino la SUMA — `a+b+c` no es asociativo en
+      f64. `path_length` ordena las longitudes por `total_cmp` ANTES de sumar,
+      así que el resultado es función solo del MULTICONJUNTO de longitudes:
+      invariante bit a bit bajo permutación de aristas, intercambio de extremos
+      Y reetiquetado de nodos. Canonicalizar por `(min, max)` habría dado lo
+      primero pero no lo último.
+      LÍMITES DECLARADOS para 5.4: no hay ríos (aristas con anchura); no se
+      comprueba que las hojas caigan dentro del papel (5.4 conoce el dominio,
+      este módulo no); la convexidad de los polígonos activos NO se verifica.
+      `max_scale` es la función objetivo de 5.4; `leaf_path_lengths` son sus
+      constantes; `active_paths` son sus restricciones activas.
 - [ ] 5.4 `engine::packing` — circle/river packing como optimización no lineal
       con restricciones sobre las condiciones de árbol. Aquí entra el
       optimizador (no hay atajo: es un programa no convexo).
