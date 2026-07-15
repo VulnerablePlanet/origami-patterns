@@ -389,11 +389,101 @@ entrada.
       este módulo no); la convexidad de los polígonos activos NO se verifica.
       `max_scale` es la función objetivo de 5.4; `leaf_path_lengths` son sus
       constantes; `active_paths` son sus restricciones activas.
-- [ ] 5.4 `engine::packing` — circle/river packing como optimización no lineal
-      con restricciones sobre las condiciones de árbol. Aquí entra el
-      optimizador (no hay atajo: es un programa no convexo).
-- [ ] 5.5 `engine::molecule` — universal molecule sobre el polígono empaquetado
-      (usa 5.2 + 5.3): del empaquetado al CP. Cierra el camino TreeMaker.
+- [x] 5.4 `engine::packing` — empaquetado de Lang como optimización no lineal
+      sobre las condiciones de árbol. `packing_search` devuelve un
+      `FeasiblePacking` cuyo `best_found_scale` es una COTA INFERIOR del óptimo,
+      NUNCA el óptimo: el problema es NP-hard (Demaine, Fekete y Lang, "Circle
+      Packing for Origami Design Is Hard", *Origami⁵*, 2011, pp. 609–626,
+      arXiv:1008.1224, literal: "The general tree method optimization problem is
+      NP-hard"; la prueba reduce 3-Partition). El nombre ES el contrato:
+      `packing_search` y no `optimal_packing`, `FeasiblePacking` y no
+      `OptimalPacking`. El programa es NO CONVEXO y no hay atajo: la restricción
+      `|p_u − p_v| ≥ c` es el COMPLEMENTO de un disco, así que la región factible
+      es una intersección de complementos de discos, llena de agujeros.
+      MÉTODO: ascenso de subgradiente proyectado sobre `f(P) = tree::max_scale`,
+      MONÓTONO (un paso solo se acepta si `f` mejora ESTRICTAMENTE → el resultado
+      nunca es peor que el arranque, y no hace falta ninguna tolerancia para
+      decidir si un paso va bien). Softmin con RECOCIDO de temperatura: ningún τ
+      fijo ganaba en todos los casos (medido — frío es preciso pero zigzaguea,
+      caliente fluye pero sesga), así que se resuelve el problema suave y se
+      enfría. Multiarranque con semilla EXPLÍCITA; el arranque 0 es una rejilla
+      determinista (para 4 hojas, las 4 esquinas). PRNG SplitMix64 propio y
+      congelado: `rand` no promete estabilidad de valores entre versiones, y
+      apoyarse en él haría que un `cargo update` rompiera en silencio la promesa
+      de reproducibilidad.
+      DOS ORÁCULOS INDEPENDIENTES: (1) la 5.3 tiene la última palabra — todo lo
+      que sale se certifica con `tree_condition_check` a tolerancia CERO, no del
+      código que lo produjo; (2) la LITERATURA — sobre árboles estrella el
+      problema colapsa EXACTAMENTE en *spreading points* (óptimos demostrados
+      desde Schaer y Meir, *Canad. Math. Bull.* 8, 1965): `d₂=√2`, `d₃=√6−√2`,
+      `d₄=1`, `d₅=√2/2`, `d₆=√13/6`. Superarlos sería imposible; el test lo fija.
+      LÍMITES DECLARADOS: no hay ríos (para árboles con espina esto es una
+      RELAJACIÓN del TreeMaker completo y su escala puede ser optimista); solo
+      papel cuadrado; `MAX_LEAVES = 64` en el tipo (sin tope no da error, se
+      CUELGA — doctrina de `flat_fold::DegreeTooLarge`); determinismo bit a bit
+      bajo permutación de aristas e intercambio de extremos, NO bajo reetiquetado
+      de nodos (el estado ES el vector de posiciones, no hay multiconjunto que
+      canonicalizar como en `tree`); y `n=3` es el ÚNICO caso conocido que no
+      alcanza el óptimo demostrado (0.99957, y NO es cuestión de presupuesto:
+      medido con 200 arranques × 50000 iteraciones, todos se estancan en un
+      máximo muy plano). Declarado, no escondido bajo una tolerancia generosa.
+- [x] 5.5 `engine::molecule` — la molécula, con la asignación M/V ACOTADA donde
+      toca. Entrega DOS cosas separadas a propósito: `active_polygon_check`
+      certifica la HIPÓTESIS del Teorema 4 de Lang para CUALQUIER número de
+      lados, y `rabbit_ear_molecule` entrega la CONCLUSIÓN (el CP) SOLO para el
+      TRIÁNGULO. Por eso NO se llama `universal_molecule`.
+      POR QUÉ SE PARA AHÍ, y es la parte que importa: la barrera es de la
+      LITERATURA, no de las ganas. La geometría de orden superior es accesible;
+      lo que no existe es la ASIGNACIÓN M/V. Lang, §5.3, literal: "a complete
+      algorithm for crease assignment is still not yet known. As a practical
+      matter, I find that once I know the location of all of the creases, I can
+      find a valid crease assignment by empirical means." Detrás está Bern y
+      Hayes (SODA '96): decidir si un CP admite asignación plano-plegable es
+      NP-completo — el mismo teorema por el que `flat_fold` lleva `local`. El
+      triángulo se libra porque su asignación es clásica y cerrada (Lang §5.1).
+      HALLAZGO REAL: de las TRES perpendiculares que describe Lang solo UNA se
+      pliega. Las tres darían grado 6 con 3M/3V, y `|3 − 3| = 0 ≠ 2` incumple
+      MAEKAWA. No es errata suya: es su propio "most of these creases are in fact
+      uncreased" (§5.3). Cuál de ellas es la libertad de orientación de las
+      solapas, y va EXPLÍCITA en `ear_edge` en vez de elegirse en silencio.
+      ORÁCULO: el CP se valida con `kawasaki_check`, `maekawa_check` y
+      `local_flat_foldability_check` — otras fases, que no saben nada de
+      moléculas. No hay nada reimplementado contra lo que compararse.
+- [ ] 5.5b Molécula universal para polígonos de orden superior — BLOQUEADA por lo
+      de arriba: la geometría se puede construir, la asignación M/V no. Camino
+      viable cuando toque: apoyarse en `flat_fold` para BUSCAR una asignación
+      válida sobre la geometría ya construida (exacto en instancias pequeñas,
+      con el límite declarado en el tipo), que es exactamente lo que Lang hace
+      "by empirical means". Requiere además la fractura de Lang (§5.2) para los
+      polígonos no convexos, que es otro algoritmo, no un caso de este.
+- [ ] 5.6 Layer ordering — exacto en instancias pequeñas, heurístico con
+      límite declarado en el resto (NP-hard, ver arriba).
+- [ ] 5.7 Box pleating / grid CP — caso particular de 5.3–5.5 sobre rejilla,
+      el más útil para el editor manual que ya existe.
+
+### Lección de 5.5: no le preguntes a la coma flotante lo que ya sabes
+
+La proptest de la molécula cazó un CP rechazado por "pliegue colgante" en un
+triángulo astilla (lados 0.759, 5.496, 6.116). El pie `P` de la perpendicular
+está sobre el lado por CONSTRUCCIÓN —distancia exactamente 0—, pero se pasaba a
+`planar` el triángulo pelado, obligándole a REDESCUBRIR `P` intersectando el
+valle `I→P` con el lado. Esa intersección tiene tolerancia `te = eps/|I→P|`, y
+el valle mide el INRADIO: diminuto frente al lado, así que la palanca amplifica
+el error. Cuantizar los cuatro puntos desplazaba la intersección algo más de un
+paso de rejilla, el parámetro se salía de `[0, 1+te]` y `planar` concluía
+—correctamente, según su propia aritmética— que no había corte. El lado no se
+partía, `P` quedaba de grado 1 y el CP se rechazaba.
+
+El arreglo NO fue aflojar la tolerancia de `planar`: fue pasar `P` como esquina
+EXPLÍCITA del borde. Los lados `C→P` y `P→A` pasan a existir por construcción y
+`P` tiene grado 3 SIEMPRE, sin tolerancia de por medio.
+
+La lección, que es más grande que el bug: cuando un módulo YA SABE un hecho
+exacto, hacer que otro lo deduzca por geometría numérica no es reutilizar código,
+es convertir una certeza en una pregunta con tolerancia. Y toda tolerancia tiene
+un caso que la rompe — aquí, la astilla. Hermana de la lección de 5.1c: allí un
+comentario prometía una garantía que no se sostenía; aquí la garantía estaba
+disponible gratis y se estaba tirando a la basura.
 - [ ] 5.6 Layer ordering — exacto en instancias pequeñas, heurístico con
       límite declarado en el resto (NP-hard, ver arriba).
 - [ ] 5.7 Box pleating / grid CP — caso particular de 5.3–5.5 sobre rejilla,
