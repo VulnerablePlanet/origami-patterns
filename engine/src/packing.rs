@@ -191,15 +191,47 @@ const STEP_GROWTH: f64 = 1.3;
 /// Factor de reducción del paso tras un paso RECHAZADO.
 const STEP_SHRINK: f64 = 0.5;
 
-/// Un par empuja si su cociente `d/l` está por debajo de `f · ACTIVE_BAND`.
+/// Anchura de la ventana del softmin, como fracción del objetivo actual.
 ///
-/// POR QUÉ una banda y no solo el mínimo exacto: el objetivo `f` es el MÍNIMO de
-/// los cocientes, así que su subgradiente solo mira a los pares que alcanzan ese
-/// mínimo. Empujar únicamente al par mínimo produce el zigzag clásico de los
-/// métodos de subgradiente sobre un max-min (se separa un par, otro pasa a ser el
-/// mínimo, se deshace lo anterior). Incluir a los CASI activos aproxima el
-/// subgradiente del máximo del conjunto activo y avanza en línea recta.
-const ACTIVE_BAND: f64 = 1.05;
+/// POR QUÉ un softmin y no el mínimo pelado: el objetivo `f` es el MÍNIMO de los
+/// cocientes, así que su subgradiente solo mira a los pares que alcanzan ese
+/// mínimo. Empujar solo al par mínimo produce el zigzag clásico de los métodos de
+/// subgradiente sobre un max-min: se separa un par, otro pasa a ser el mínimo, y
+/// el paso siguiente deshace el anterior. El softmin
+///
+/// ```text
+///     f_τ(P) = −τ · log Σ exp(−r_k / τ)
+/// ```
+///
+/// es una aproximación SUAVE del mínimo que tiende a él cuando `τ → 0`, y su
+/// gradiente pondera cada par por `exp(−(r_k − f)/τ)`: 1 para los que alcanzan el
+/// mínimo, y decayendo suave para los casi activos. Así la dirección tiene en
+/// cuenta a los pares que están a punto de convertirse en el cuello de botella
+/// ANTES de que lo sean, que es justo lo que evita el zigzag.
+///
+/// POR QUÉ es un CALENDARIO y no una constante: `τ` es una temperatura con un
+/// compromiso REAL medido, no ajustado a ojo. Con `τ` fijo, sobre estrellas de
+/// `n` hojas en el cuadrado unidad (cuyo óptimo se conoce, ver `packing_test.rs`)
+/// la fracción del óptimo alcanzada era:
+///
+/// ```text
+///     τ        n=3        n=5        n=6
+///     0.002    0.99989    0.93327    0.99557      ← frío: preciso pero se atasca
+///     0.020    0.99817    1.00000    0.99991      ← caliente: fluye pero sesga
+/// ```
+///
+/// Frío aproxima mejor al mínimo verdadero pero recupera el zigzag; caliente
+/// fluye pero su óptimo no es el del problema. Ningún valor fijo gana en los dos.
+/// La salida es un método de CONTINUACIÓN: se resuelve el problema suave (caliente),
+/// y se usa su solución como arranque del siguiente, más frío. Cada etapa corre
+/// hasta estancarse y reinicia el paso. Así el calor mueve el problema a la cuenca
+/// correcta y el frío lo remata.
+const SOFTMIN_SCHEDULE: [f64; 5] = [0.05, 0.02, 0.01, 0.005, 0.002];
+
+/// Un par se ignora si su cociente supera al mínimo en más de `SOFTMIN_CUTOFF`
+/// veces `τ`. Con 8, el peso descartado es `exp(−8) ≈ 3·10⁻⁴`: numéricamente
+/// irrelevante y ahorra recorrer pares que no dicen nada.
+const SOFTMIN_CUTOFF: f64 = 8.0;
 
 /// Cuántos ULPs se admite bajar la escala para CERTIFICARLA con tolerancia cero.
 ///
@@ -572,7 +604,10 @@ fn certify_scale(tree: &Tree, positions: &[Point2<f64>]) -> Result<f64, PackingE
 /// restarle uno a los bits de `0.0` sería un desbordamiento, y un imposible no
 /// justifica dejar un panic latente.
 fn next_below(x: f64) -> f64 {
-    if !(x > 0.0) || !x.is_finite() {
+    // El NaN lo caza `!is_finite()`, no la comparación: `NaN <= 0.0` es FALSO.
+    // Por eso el orden de las cláusulas no es intercambiable con un `!(x > 0.0)`
+    // suelto, que sí atrapaba el NaN pero escondía dónde.
+    if x <= 0.0 || !x.is_finite() {
         return 0.0;
     }
     f64::from_bits(x.to_bits() - 1)
@@ -610,7 +645,10 @@ impl PairTable {
                 // luego dos hojas distintas están unidas por un camino de longitud
                 // > 0. Si eso fallara, la división de abajo daría infinito y la
                 // búsqueda perseguiría un espejismo.
-                if !(l > 0.0) {
+                // El `is_nan` es explícito porque `NaN <= 0.0` es FALSO: sin él,
+                // una longitud NaN se colaría y la división de abajo envenenaría
+                // la búsqueda entera en silencio.
+                if l.is_nan() || l <= 0.0 {
                     return Err(PackingError::Internal(
                         "longitud de camino no positiva entre dos hojas distintas",
                     ));
@@ -644,19 +682,77 @@ struct AscentOutcome {
     termination: SearchTermination,
 }
 
-/// Ascenso de subgradiente proyectado con paso adaptativo, MONÓTONO.
+/// Ascenso con RECOCIDO de la temperatura del softmin: resuelve el problema
+/// suave y va enfriando, usando cada solución como arranque de la siguiente.
 ///
-/// Un paso se acepta solo si `f` mejora ESTRICTAMENTE; si no, el paso se parte
-/// por la mitad. De ahí que `f` no pueda decrecer nunca y que el resultado sea
-/// siempre al menos tan bueno como el arranque. La proyección sobre el papel es
-/// un simple recorte a `[0, size]`, que para una caja ES la proyección euclídea
-/// exacta — no una aproximación.
+/// El presupuesto de iteraciones es COMPARTIDO por las etapas: `max_iterations`
+/// acota el trabajo total del arranque, no el de cada etapa, para que el contrato
+/// de [`SearchOptions::max_iterations`] siga siendo "tope de iteraciones por
+/// arranque" y no dependa de cuántas etapas tenga el calendario.
 fn ascend(
     table: &PairTable,
     positions: &mut [Point2<f64>],
     size: f64,
     max_iterations: usize,
 ) -> AscentOutcome {
+    let mut used = 0usize;
+    let mut last = AscentOutcome {
+        score: score(table, positions),
+        termination: SearchTermination::LocallyStalled { iterations: 0 },
+    };
+    for &tau_ratio in SOFTMIN_SCHEDULE.iter() {
+        if used >= max_iterations {
+            return AscentOutcome {
+                score: last.score,
+                termination: SearchTermination::IterationBudgetExhausted {
+                    iterations: max_iterations,
+                },
+            };
+        }
+        let stage = ascend_at_temperature(
+            table,
+            positions,
+            size,
+            tau_ratio,
+            max_iterations - used,
+            &mut used,
+        );
+        last = stage;
+        if matches!(
+            last.termination,
+            SearchTermination::IterationBudgetExhausted { .. }
+        ) {
+            return AscentOutcome {
+                score: last.score,
+                termination: SearchTermination::IterationBudgetExhausted {
+                    iterations: max_iterations,
+                },
+            };
+        }
+    }
+    AscentOutcome {
+        score: last.score,
+        termination: SearchTermination::LocallyStalled { iterations: used },
+    }
+}
+
+/// Ascenso de subgradiente proyectado con paso adaptativo, MONÓTONO, a
+/// temperatura FIJA. Corre hasta estancarse o hasta agotar `budget`.
+///
+/// Un paso se acepta solo si `f` mejora ESTRICTAMENTE; si no, el paso se parte
+/// por la mitad. De ahí que `f` no pueda decrecer nunca y que el resultado sea
+/// siempre al menos tan bueno como el arranque. La proyección sobre el papel es
+/// un simple recorte a `[0, size]`, que para una caja ES la proyección euclídea
+/// exacta — no una aproximación.
+fn ascend_at_temperature(
+    table: &PairTable,
+    positions: &mut [Point2<f64>],
+    size: f64,
+    tau_ratio: f64,
+    budget: usize,
+    used: &mut usize,
+) -> AscentOutcome {
+    let max_iterations = budget;
     let mut current = score(table, positions);
     let mut step = size * INITIAL_STEP_RATIO;
     let min_step = size * MIN_STEP_RATIO;
@@ -665,6 +761,7 @@ fn ascend(
 
     for iteration in 0..max_iterations {
         if step < min_step {
+            *used += iteration;
             return AscentOutcome {
                 score: current,
                 termination: SearchTermination::LocallyStalled {
@@ -676,34 +773,65 @@ fn ascend(
         for g in gradient.iter_mut() {
             *g = Vector2::zeros();
         }
-        // Banda de pares CASI activos. El término absoluto cubre el caso
-        // degenerado `current == 0` (dos hojas en el mismo punto): sin él la
-        // banda sería {0} y solo empujarían los pares exactamente coincidentes.
-        let band = current * ACTIVE_BAND + size * 1e-12;
+        // Ventana del softmin. El `max` con un absoluto cubre el caso degenerado
+        // `current == 0` (dos hojas en el mismo punto): con `τ = 0` los pesos
+        // serían `exp(-inf)` y la dirección se perdería.
+        let tau = current.max(size * 1e-9) * tau_ratio;
+        let cutoff = current + tau * SOFTMIN_CUTOFF;
         for (k, &(i, j)) in table.pairs.iter().enumerate() {
             let delta = positions[j] - positions[i];
             let distance = delta.norm();
-            if distance / table.lengths[k] > band {
+            let ratio = distance / table.lengths[k];
+            if ratio > cutoff {
                 continue;
             }
             let direction = if distance > 0.0 {
                 delta / distance
             } else {
                 // Dos hojas EXACTAMENTE en el mismo punto: no hay dirección de
-                // separación definida. Se usa uno determinista derivado de los
+                // separación definida. Se usa una determinista derivada de los
                 // índices — cualquier dirección separa, y el determinismo no se
                 // negocia.
                 degenerate_direction(i, j)
             };
+            // Peso del softmin: 1 en los pares que alcanzan el mínimo (`current`),
+            // decayendo hacia 0 en los casi activos. `ratio >= current` siempre
+            // (current ES el mínimo), luego el exponente es ≤ 0 y no desborda.
+            let weight = ((current - ratio) / tau).exp() / table.lengths[k];
             // ∂/∂p_j de (|p_j − p_i| / l) es `direction / l`; en p_i, su opuesto.
-            let weight = 1.0 / table.lengths[k];
             gradient[i] -= direction * weight;
             gradient[j] += direction * weight;
         }
 
+        // PROYECCIÓN del gradiente sobre las direcciones factibles. Sin esto, una
+        // hoja pegada al borde y empujada hacia FUERA conserva un gradiente
+        // enorme que jamás se puede seguir (el recorte lo anula), y como el paso
+        // se normaliza por el gradiente MAYOR, esa hoja atascada encoge el paso
+        // de todas las demás hasta dejarlas inmóviles. El resultado era un
+        // "estancamiento" en configuraciones que no son óptimos locales de nada:
+        // simplemente tenían un punto contra la pared. Anular la componente
+        // saliente es la proyección del gradiente sobre el cono tangente de la
+        // caja, y deja que la hoja DESLICE por el borde en vez de empotrarse.
+        for (idx, g) in gradient.iter_mut().enumerate() {
+            let p = positions[idx];
+            if (p.x <= 0.0 && g.x < 0.0) || (p.x >= size && g.x > 0.0) {
+                g.x = 0.0;
+            }
+            if (p.y <= 0.0 && g.y < 0.0) || (p.y >= size && g.y > 0.0) {
+                g.y = 0.0;
+            }
+        }
+
         let largest = gradient.iter().map(|g| g.norm()).fold(0.0f64, f64::max);
-        if !(largest > 0.0) {
-            // Todas las fuerzas se cancelan: este arranque no sabe hacia dónde ir.
+        // `is_nan` explícito por la misma razón que en `PairTable::build`. Aquí
+        // `largest` sale de `fold(0.0, f64::max)`, que descarta los NaN y por
+        // tanto nunca los propaga; se comprueba igual porque la seguridad de este
+        // corte no debe depender de un detalle de `f64::max` a distancia.
+        if largest.is_nan() || largest <= 0.0 {
+            // Ninguna hoja puede moverse en ninguna dirección que mejore: o las
+            // fuerzas se cancelan, o todas están contra el borde empujando hacia
+            // fuera. Esta etapa no sabe hacia dónde ir.
+            *used += iteration;
             return AscentOutcome {
                 score: current,
                 termination: SearchTermination::LocallyStalled {
@@ -730,6 +858,7 @@ fn ascend(
         }
     }
 
+    *used += max_iterations;
     AscentOutcome {
         score: current,
         termination: SearchTermination::IterationBudgetExhausted {
