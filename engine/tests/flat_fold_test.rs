@@ -517,8 +517,86 @@ fn kawasaki_sectors(n: usize) -> impl Strategy<Value = Vec<f64>> {
     })
 }
 
+// ---------------------------------------------------------------------------
+// Decisor de REFERENCIA (solo tests)
+// ---------------------------------------------------------------------------
+
+/// Recursión de crimp de referencia, con un espacio de búsqueda ESTRICTAMENTE
+/// MAYOR que el del módulo: crimpa en TODO mínimo no estricto
+/// (`α_{i-1} ≥ α_i ≤ α_{i+1}`), no solo en los mínimos GLOBALES.
+///
+/// Existe para auditar la única decisión de diseño delicada del módulo: que
+/// baste con mirar los mínimos globales. Un crimp es físicamente realizable
+/// siempre que la solapa quepa (`α_{i-1} ≥ α_i ≤ α_{i+1}`) y las creases sean
+/// opuestas, así que este decisor es SANO; si además acepta algo que el módulo
+/// rechaza, el módulo estaría perdiendo soluciones. No comparte una sola línea
+/// con la implementación: si ambos coinciden, no es por construcción.
+fn reference_foldable(sectors: &[f64], mv: &[bool], tol: f64) -> bool {
+    let d = sectors.len();
+    if d == 0 || !d.is_multiple_of(2) {
+        return false;
+    }
+    if d == 2 {
+        return (sectors[0] - sectors[1]).abs() <= tol && mv[0] == mv[1];
+    }
+    for i in 0..d {
+        let prev = sectors[(i + d - 1) % d];
+        let next = sectors[(i + 1) % d];
+        // Mínimo NO estricto: la solapa cabe por ambos lados.
+        if prev - sectors[i] < -tol || next - sectors[i] < -tol {
+            continue;
+        }
+        if mv[i] == mv[(i + 1) % d] {
+            continue;
+        }
+        let (p, n) = ((i + d - 1) % d, (i + 1) % d);
+        let merged = sectors[p] - sectors[i] + sectors[n];
+        let mut rs = vec![merged];
+        let mut rmv = vec![mv[p]];
+        let mut j = (n + 1) % d;
+        while j != p {
+            rs.push(sectors[j]);
+            rmv.push(mv[j]);
+            j = (j + 1) % d;
+        }
+        if reference_foldable(&rs, &rmv, tol) {
+            return true;
+        }
+    }
+    false
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 200, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// GARANTIZA: restringir los crimps a los mínimos GLOBALES no pierde ninguna
+    /// solución. El decisor de referencia explora un superconjunto (todo mínimo
+    /// no estricto) y coincide asignación a asignación con el módulo.
+    ///
+    /// De paso audita `blb_scan`: el módulo aplica Big-Little-Big (clásico y
+    /// generalizado) ANTES de la recursión, y la referencia no lo aplica en
+    /// absoluto. Si el BLB estuviera mal implementado y rechazara de más, esta
+    /// propiedad lo cazaría.
+    #[test]
+    fn restricting_crimps_to_global_minima_loses_no_solution(
+        sectors in (1usize..=4).prop_flat_map(kawasaki_sectors)
+    ) {
+        let d = sectors.len();
+        for mask in 0u32..(1u32 << d) {
+            let mountain: Vec<bool> = (0..d).map(|i| mask & (1 << i) != 0).collect();
+            let mv: Vec<CreaseAssignment> = mountain
+                .iter()
+                .map(|m| if *m { Mountain } else { Valley })
+                .collect();
+            let module = vertex_flat_foldable(&star_from_sectors(&sectors, &mv), 0, 1e-9).is_ok();
+            let reference = reference_foldable(&sectors, &mountain, 1e-9);
+            prop_assert_eq!(
+                module, reference,
+                "discrepancia en {:?} con {:?}: módulo={}, referencia={}",
+                sectors, mv, module, reference
+            );
+        }
+    }
 
     /// GARANTIZA (Kawasaki-Justin): la suma alternada = 0 es NECESARIA Y
     /// SUFICIENTE para que EXISTA alguna asignación M/V plano-plegable. El
