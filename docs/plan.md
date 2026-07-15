@@ -291,6 +291,32 @@ entrada.
       `Option` con `#[serde(default)]`: `None` significa "muestra anterior a la
       etapa", que NO es lo mismo que `"Skipped"` — los datasets ya generados se
       releen sin mentir sobre ellos.
+- [x] 5.1c Consolidación: bug REAL de determinismo en `engine::planar`, cazado
+      por el proptest `deterministic_under_permutation` al consolidar. No lo
+      introdujo la Fase 5: llevaba dormido porque proptest es aleatorio, y solo
+      ahora salió el caso que lo despierta. Ya no puede volver a dormirse: el
+      caso está versionado en `planar_test.proptest-regressions`.
+      QUÉ ERA: el punto de cruce se calculaba como `p + r·t` DESDE el primer
+      segmento del par, y "el primero" lo decidía la posición en el vector de
+      entrada. Al permutar la entrada (o al invertir los extremos de un trazo)
+      el mismo cruce se calculaba desde el otro lado: mismo punto matemático,
+      distinto por UN ULP. Con la rejilla de cuantización de paso 1e-12, un
+      valor en la FRONTERA de una celda caía entonces a un lado o al otro, y el
+      CP salía distinto.
+      LA LECCIÓN: el código ya tenía un comentario afirmando que compartir el
+      punto entre ambos segmentos "elimina de raíz las asimetrías". Era cierto
+      DENTRO de una corrida e insuficiente entre permutaciones. Un comentario
+      que afirma una garantía que no se sostiene es tan peligroso como un
+      `is_valid` mentiroso: el siguiente lector deja de mirar ahí. Ordenar la
+      SALIDA no basta para prometer determinismo; hay que canonicalizar también
+      la ARITMÉTICA que la produce.
+      ARREGLO: cada `RawSeg` se orienta canónicamente al construirlo y cada par
+      se evalúa siempre en su orden geométrico canónico, así que los puntos de
+      corte son función SOLO del conjunto geométrico. Sin tocar el test (el
+      test tenía razón; el código estaba mal) y sin relajar tolerancias.
+      LÍMITES DECLARADOS: la garantía cubre el `CreasePattern` de una
+      planarización con ÉXITO. Los errores identifican el trazo culpable por su
+      índice de entrada, que la permutación cambia por definición.
 - [x] 5.2 `engine::skeleton` — straight skeleton de un polígono simple
       (Aichholzer–Aurenhammer): el andamio de la universal molecule de Lang y
       de la reducción de Origamizer.
