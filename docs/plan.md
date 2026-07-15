@@ -244,18 +244,73 @@ entrada.
       botón mientras está activa (un gesto, una acción). Dos de los tests
       barren las 64 combinaciones de puntero × 3 presets. Reutiliza
       `OrbitState::pan`: cero geometría nueva.
-- [ ] 5.1 `engine::flat_fold` — teoría local COMPLETA de un vértice:
+- [x] 5.1 `engine::flat_fold` — teoría local COMPLETA de un vértice:
       Big-Little-Big (Hull) + algoritmo de crimp recursivo para decidir y
-      CONTAR las asignaciones M/V plano-plegables de un vértice. Cierra lo que
-      hoy está a medias: Kawasaki + Maekawa son NECESARIOS pero no
-      suficientes, y el editor (4.2) ya pinta por vértice — este módulo hace
-      que ese verde signifique de verdad "este vértice pliega plano", no "pasó
-      dos tests". Debe documentar el salto local→global (Bern & Hayes) en el
-      propio tipo. Pura, sin API nueva en el client.
-- [ ] 5.2 `engine::skeleton` — straight skeleton de un polígono simple
-      (Aichholzer–Aurenhammer): el esqueleto es el andamio de la universal
-      molecule de Lang y de la reducción de Origamizer. Salida determinista,
-      eventos de arista y de división, `Result` estructural (nunca panic).
+      CONTAR las asignaciones M/V plano-plegables de un vértice.
+      HECHO (99 tests en engine, 25 nuevos; +2 en client al enchufarlo).
+      El check por CP se llama `local_flat_foldability_check`, NO
+      `flat_fold_check`: su `Ok(())` certifica que cada vértice pliega plano
+      POR SEPARADO, que es estrictamente más débil que "el patrón pliega
+      plano" (NP-hard, Bern & Hayes). El nombre es load-bearing.
+      `count_flat_foldable_assignments` devuelve `Result` con tope de grado
+      (enumera 2^d: sin tope, un grado grande CUELGA el proceso, y colgarse
+      no es "nunca panic"). Hallazgo que cambió el diseño: el vértice Miura
+      `[β, β, π−β, π−β]` NO tiene ningún mínimo estricto → el BLB clásico es
+      VACÍO en el vértice canónico del proyecto; el caso de ángulos iguales
+      no es un borde, es EL caso, y exige mínimos no estrictos + BLB
+      generalizado. Dos expectativas tumbadas por los tests: el Miura tiene 6
+      asignaciones plano-plegables (no 4; progresión genérico 4 → Miura 6 →
+      equiángulo 8: más simetría = menos mínimos estrictos = menos ataduras
+      del BLB), y los dos sectores `π−β` no son bit-idénticos (~1e-16), así
+      que la igualdad de ángulos solo tiene sentido CON tolerancia. Los
+      oráculos de las proptests son teoremas INDEPENDIENTES (Kawasaki ⟺
+      count > 0, Maekawa y BLB necesarias), no el propio algoritmo.
+      ENCHUFADO en el editor (4.2): `VertexMarker::flat_fold_ok` — el verde
+      significa ya "este vértice PLIEGA PLANO", no "pasó dos condiciones
+      necesarias", y el ámbar cubre Maekawa O Big-Little-Big (misma noticia,
+      mismo Warning del ADR-0001). Test del salto: una estrella con sectores
+      atan(3/4), 90°−atan(3/4), 180°−atan(3/4), 90°+atan(3/4) cumple Kawasaki
+      EXACTO (los atan se cancelan), cumple Maekawa (3M+1V) y NO pliega plano;
+      sus cuatro extremos caen en la rejilla de 0.25, así que es alcanzable
+      DIBUJANDO. Pendiente decidido por el orquestador: `validate_crease_pattern`
+      NO lo usa todavía (ver 5.1b).
+- [ ] 5.1b Decisión pendiente: enganchar `local_flat_foldability_check` en
+      `validate_crease_pattern` detrás del flag `strict_flat_foldability` que
+      YA existe (ADR-0001, default `false`), en la misma posición que Maekawa
+      → `Warning` por defecto. Motivo de no meterlo como fallo duro: los CPs
+      de este proyecto son rígidamente plegables, no necesariamente
+      plano-plegados; hacerlo duro invalidaría CPs válidos del MVP. El
+      ADR-0001 existe exactamente para esta tensión.
+- [x] 5.2 `engine::skeleton` — straight skeleton de un polígono simple
+      (Aichholzer–Aurenhammer): el andamio de la universal molecule de Lang y
+      de la reducción de Origamizer.
+      HECHO (120 tests en engine, 21 nuevos). Split events COMPLETOS. El
+      punto que casi todo el mundo confunde y que aquí está bien: el
+      wavefront avanza a velocidad unidad pero los VÉRTICES no — cada vértice
+      viaja por su bisectriz a la velocidad que mantiene distancia `t` a AMBAS
+      rectas soporte (`b·n_prev = 1`, `b·n_next = 1`, resuelto exacto por
+      Cramer, NO normalizado); en un reflejo esa velocidad es > 1, y
+      normalizar la bisectriz es el error clásico que parece correcto hasta
+      que aparece el primer reflejo. `SkeletonNode` lleva `time` y
+      `generating_edges`: sin las segundas el invariante definitorio solo se
+      testea por aproximación ("distancia al borde más cercano"), que es FALSA
+      en polígonos reflejos. `offset_at` vive aquí y no en 5.5: el wavefront
+      no es un subproducto del esqueleto, es su DEFINICIÓN. Oráculo global
+      (teorema de Aichholzer et al.): el esqueleto de un polígono simple es un
+      ÁRBOL cuyas hojas son EXACTAMENTE los vértices — casi imposible de
+      aprobar por accidente (un split que falta deja un ciclo; uno que sobra
+      desconecta el grafo); verificado sobre peines de 12 reflejos, ranuras
+      0.1×9.9, escaleras, estrellas y 4400 polígonos aleatorios. Dos epsilon
+      SEPARADOS a propósito (`planar::RELATIVE_EPSILON` 1e-12 para
+      degeneración; `EVENT_RELATIVE_EPSILON` 1e-9 solo para simultaneidad de
+      eventos, que salen de cadenas de resoluciones 2×2): un `const assert!`
+      falla en compilación si alguien los "unifica". Los eventos simultáneos
+      son el caso NORMAL (todo polígono regular). O(n³) por recálculo total de
+      eventos en vez de cola con invalidación perezosa: mismo intercambio que
+      `planar`, elimina de raíz la clase de bug de eventos obsoletos.
+      LÍMITES: sin agujeros (con agujeros el esqueleto NO es un árbol — si 5.4
+      empaqueta ríos que los produzcan, es trabajo real, no un ajuste); vertex
+      events resueltos conservadoramente, sin demostración general.
 - [ ] 5.3 `engine::tree` — tree theory (Lang): árbol con longitudes, condición
       de árbol (para todo par de hojas, distancia en el papel ≥ longitud del
       camino) y base uniaxial. Es la ENTRADA del diseño inverso.

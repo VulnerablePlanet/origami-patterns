@@ -83,7 +83,11 @@ const VALLEY_PREVIEW_COLOR: Color = Color::srgb(0.55, 0.72, 1.0);
 /// el pipeline por defecto); verde discreto = ambos checks locales pasan.
 /// Si un vértice viola ambos, manda el rojo (la severidad mayor).
 const VERTEX_KAWASAKI_COLOR: Color = Color::srgb(0.95, 0.15, 0.10);
-const VERTEX_MAEKAWA_COLOR: Color = Color::srgb(1.0, 0.60, 0.10);
+/// Ámbar: el vértice pasa Kawasaki pero su asignación M/V NO pliega plano —
+/// por Maekawa o por Big-Little-Big/crimp (5.1). Es AVISO, no fallo duro
+/// (ADR-0001: los CPs de este proyecto son rígidamente plegables, no
+/// necesariamente plano-plegados), y por eso no comparte el rojo de Kawasaki.
+const VERTEX_NOT_FLAT_COLOR: Color = Color::srgb(1.0, 0.60, 0.10);
 const VERTEX_LOCAL_OK_COLOR: Color = Color::srgb(0.25, 0.72, 0.35);
 /// Contorno del papel cuando el sketch NO planariza (colgantes, islas…):
 /// indicador simple y no intrusivo de "trazado incompleto" — un dibujo a
@@ -531,12 +535,15 @@ pub fn draw_editor(
         gizmos.line(corners[i], corners[(i + 1) % 4], outline);
     }
     // Overlay por vértice interior (los de borde no llevan marcador: los
-    // teoremas no aplican ahí). Si viola ambos, manda el rojo de Kawasaki.
+    // teoremas no aplican ahí). Rojo primero: Kawasaki es el fallo DURO y
+    // manda sobre cualquier otro. Ámbar cubre "no pliega plano con esta
+    // asignación", sea por Maekawa o por Big-Little-Big/crimp (5.1): ambos
+    // son la misma noticia para el usuario y el mismo Warning del ADR-0001.
     for marker in live.state.markers() {
         let (radius, color) = if !marker.kawasaki_ok {
             (MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR)
-        } else if !marker.maekawa_ok {
-            (MARKER_VIOLATION_RADIUS, VERTEX_MAEKAWA_COLOR)
+        } else if !marker.maekawa_ok || !marker.flat_fold_ok {
+            (MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR)
         } else {
             (MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR)
         };

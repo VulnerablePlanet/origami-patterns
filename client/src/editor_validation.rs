@@ -5,18 +5,25 @@
 //! Kawasaki/Maekawa). Este módulo produce ese estado a partir del
 //! [`EditorSketch`]: planariza con `engine::planar` (vía
 //! `EditorSketch::to_crease_pattern`) y, si hay `CreasePattern`, evalúa en
-//! cada vértice INTERIOR los dos checks locales REUTILIZANDO los validadores
-//! del engine (`kawasaki_check`, `maekawa_check` — principio nº 2: la
-//! matemática de validación vive en `/engine`, el client solo consume sus
-//! veredictos por vértice). Los vértices de borde no llevan marcador: los
-//! teoremas no aplican ahí, y esa ausencia también enseña.
+//! cada vértice INTERIOR los checks locales REUTILIZANDO los validadores del
+//! engine (`kawasaki_check`, `maekawa_check` y, desde 5.1,
+//! `local_flat_foldability_check` — principio nº 2: la matemática de
+//! validación vive en `/engine`, el client solo consume sus veredictos por
+//! vértice). Los vértices de borde no llevan marcador: los teoremas no
+//! aplican ahí, y esa ausencia también enseña.
 //!
-//! LÍMITE HONESTO (documentado en el plan, tarea 4.2): "checks locales OK" NO
-//! significa "patrón construible". Kawasaki y Maekawa son condiciones locales
-//! (y Maekawa solo de plegado PLANO, ADR-0001: en el pipeline por defecto es
-//! Warning, no fallo duro); NO garantizan una trayectoria rígida 1-GDL — el
-//! detector barra-bisagra solo certifica tiras, y un patrón plano-plegable
-//! denso puede no tener trayectoria. El veredicto COMPLETO
+//! Desde 5.1 el verde significa de verdad "este vértice PLIEGA PLANO con su
+//! asignación actual" y no solo "pasó dos condiciones necesarias": el engine
+//! añadió la teoría local completa (Big-Little-Big + recursión de crimp), que
+//! es estrictamente más fuerte que Kawasaki + Maekawa juntos — hay vértices
+//! que pasan ambos y no pliegan plano.
+//!
+//! LÍMITE HONESTO (documentado en el plan, tareas 4.2 y 5.1): "checks locales
+//! OK" NO significa "patrón construible", y el salto no es un detalle: es un
+//! muro de complejidad. Los tres checks son LOCALES, por vértice; decidir la
+//! plano-plegabilidad GLOBAL de un patrón es NP-hard (Bern & Hayes, SODA'96),
+//! y además el plegado plano no implica trayectoria rígida 1-GDL — el
+//! detector barra-bisagra solo certifica tiras. El veredicto COMPLETO
 //! (`validate_crease_pattern` + trayectoria) sigue siendo el de
 //! `editor_build` (Enter). Por eso el tipo se llama [`LiveValidation`] y su
 //! método [`LiveValidation::local_checks_pass`], nunca "is_valid".
@@ -29,6 +36,7 @@
 //! Puro: sin ECS ni ventana, testeable headless.
 
 use crate::editor::EditorSketch;
+use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
 use engine::validate::ValidationConfig;
@@ -46,13 +54,24 @@ pub struct VertexMarker {
     /// Maekawa local: |montañas − valles| = 2. En el pipeline por defecto es
     /// AVISO (ADR-0001: condición de plegado plano), no fallo duro.
     pub maekawa_ok: bool,
+    /// Plano-plegabilidad LOCAL completa (5.1): la asignación M/V ACTUAL de
+    /// este vértice admite un plegado plano de su entorno, según
+    /// `engine::flat_fold::vertex_flat_foldable` (Kawasaki, Big-Little-Big y
+    /// la recursión de crimp). ESTRICTAMENTE más fuerte que
+    /// `kawasaki_ok && maekawa_ok`: hay vértices que pasan los dos y no
+    /// pliegan plano. Como Maekawa, es AVISO y no fallo duro (ADR-0001: los
+    /// CPs de este proyecto son rígidamente plegables, no necesariamente
+    /// plano-plegados).
+    pub flat_fold_ok: bool,
 }
 
 impl VertexMarker {
-    /// Ambos checks locales pasan. Ver el límite honesto del módulo: esto NO
-    /// certifica que el patrón sea construible.
+    /// Los checks locales pasan. Desde 5.1 esto significa de verdad "este
+    /// vértice pliega plano con su asignación actual", no solo "pasó dos
+    /// tests necesarios". Ver el límite honesto del módulo: sigue SIN
+    /// certificar que el patrón sea construible (eso es global, y NP-hard).
     pub fn passes_local_checks(&self) -> bool {
-        self.kawasaki_ok && self.maekawa_ok
+        self.kawasaki_ok && self.maekawa_ok && self.flat_fold_ok
     }
 }
 
@@ -124,12 +143,21 @@ pub fn live_validation(sketch: &EditorSketch) -> LiveValidation {
         Ok(()) => Vec::new(),
         Err(violations) => violations.into_iter().map(|v| v.vertex).collect(),
     };
+    // 5.1: la teoría local COMPLETA. Mismo patrón que los dos de arriba —
+    // el engine ya devuelve las violaciones por vértice y el client solo
+    // cruza conjuntos; aquí tampoco se reimplementa ni una línea de
+    // matemática (principio nº 2).
+    let flat_fold_bad: Vec<usize> = match local_flat_foldability_check(&cp, tolerance) {
+        Ok(()) => Vec::new(),
+        Err(violations) => violations.into_iter().map(|v| v.vertex).collect(),
+    };
     let markers = cp
         .interior_vertices()
         .map(|v| VertexMarker {
             position: (cp.vertices[v].position.x, cp.vertices[v].position.y),
             kawasaki_ok: !kawasaki_bad.contains(&v),
             maekawa_ok: !maekawa_bad.contains(&v),
+            flat_fold_ok: !flat_fold_bad.contains(&v),
         })
         .collect();
     LiveValidation::Planar { markers }
@@ -206,6 +234,62 @@ mod tests {
         assert_eq!(markers.len(), 1);
         assert!(markers[0].kawasaki_ok);
         assert!(markers[0].maekawa_ok);
+        assert!(state.local_checks_pass());
+    }
+
+    /// GARANTIZA (5.1) el salto de calidad del marcador: un vértice que pasa
+    /// Kawasaki Y Maekawa puede AUN ASÍ no plegar plano, y el editor ya lo
+    /// enseña. Antes de 5.1 este vértice se pintaba VERDE mintiendo.
+    ///
+    /// La estrella: creases a 0°, atan(3/4)≈36.87°, 90° y 180+atan(4/3)≈233.13°
+    /// desde el centro. Sectores atan(3/4), 90−atan(3/4), 180−atan(3/4),
+    /// 90+atan(3/4): la suma alternada CANCELA los atan y da 0 EXACTO, así que
+    /// Kawasaki se cumple analíticamente (no por tolerancia). Los cuatro
+    /// extremos —(2,1), (2,1.75), (1,2), (0.25,0)— caen en la rejilla de 0.25,
+    /// que es lo que hace este contraejemplo alcanzable DIBUJANDO: el snap no
+    /// lo distorsiona.
+    ///
+    /// El sector menor (36.87°) queda entre 126.87° y 53.13° → es un mínimo
+    /// ESTRICTO, y sus dos creases delimitadoras son ambas montaña → viola
+    /// Big-Little-Big. Ni Kawasaki ni Maekawa lo ven.
+    #[test]
+    fn vertex_passing_kawasaki_and_maekawa_can_still_fail_flat_foldability() {
+        let mut s = sketch();
+        s.add_stroke((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (2.0, 1.75), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (0.25, 0.0), SegmentAssignment::Valley).unwrap();
+        let state = live_validation(&s);
+        let markers = state.markers();
+        assert_eq!(markers.len(), 1, "solo el centro es vértice interior");
+        let m = &markers[0];
+        assert!(m.kawasaki_ok, "la suma alternada es 0 exacto");
+        assert!(m.maekawa_ok, "3 montañas y 1 valle: |M − V| = 2");
+        assert!(
+            !m.flat_fold_ok,
+            "el sector menor está entre dos mayores con sus dos creases en montaña: viola \
+             Big-Little-Big y NO pliega plano"
+        );
+        assert!(!m.passes_local_checks(), "el verde ya no se regala");
+        assert!(!state.local_checks_pass());
+    }
+
+    /// GARANTIZA (5.1) que el check nuevo no es un "rechaza todo": la MISMA
+    /// estrella, cambiando a valle la crease que comparte el mínimo estricto,
+    /// respeta Big-Little-Big y SÍ pliega plano — verde legítimo.
+    #[test]
+    fn same_star_folds_flat_once_the_blb_crease_flips() {
+        let mut s = sketch();
+        s.add_stroke((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (2.0, 1.75), SegmentAssignment::Valley).unwrap();
+        s.add_stroke((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        s.add_stroke((1.0, 1.0), (0.25, 0.0), SegmentAssignment::Mountain).unwrap();
+        let state = live_validation(&s);
+        let markers = state.markers();
+        assert_eq!(markers.len(), 1);
+        assert!(markers[0].kawasaki_ok);
+        assert!(markers[0].maekawa_ok);
+        assert!(markers[0].flat_fold_ok, "con las creases del mínimo opuestas, pliega plano");
         assert!(state.local_checks_pass());
     }
 
