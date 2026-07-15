@@ -18,7 +18,17 @@
 //! cada segmento intercambiados) produce EXACTAMENTE el mismo `CreasePattern`.
 //! Todo punto se cuantiza a una rejilla de paso `RELATIVE_EPSILON · escala`,
 //! los vértices se ordenan lexicográficamente por coordenadas de rejilla, las
-//! creases por sus índices de vértice y las caras por su ciclo canónico.
+//! creases por sus índices de vértice y las caras por su ciclo canónico. Y la
+//! garantía llega hasta la ARITMÉTICA, no solo hasta la ordenación: cada punto
+//! de corte se calcula en un orden canónico derivado de la geometría del par
+//! que lo produce (ver [`ordered_pair_split_points`]), porque un mismo cruce
+//! calculado desde el otro segmento difiere en ULPs y un valor en la frontera
+//! de una celda de rejilla caería entonces a un lado o al otro.
+//!
+//! Alcance exacto de esa garantía: cubre el `CreasePattern` de una planarización
+//! con éxito. Los ERRORES no son invariantes bajo permutación, y deben no serlo:
+//! identifican el trazo culpable por su índice en la entrada (`segment: usize`),
+//! que es justo el índice que el editor conoce y que la permutación cambia.
 //!
 //! El papel del editor es el cuadrado `[0, paper_size]²` ([`planarize`]); el
 //! núcleo del pipeline ([`planarize_with_border`]) trabaja sobre un polígono
@@ -28,6 +38,7 @@
 
 use crate::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use nalgebra::{Point2, Vector2};
+use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use thiserror::Error;
@@ -184,14 +195,57 @@ impl Quantizer {
     }
 }
 
+/// Orden lexicográfico TOTAL sobre puntos (x, luego y) vía `total_cmp`: total
+/// de verdad sobre todo `f64` (incluidos NaN y ceros con signo), así que sirve
+/// de criterio canónico sin depender de que el llamador haya validado nada.
+fn point_cmp(p: &Point2<f64>, q: &Point2<f64>) -> Ordering {
+    p.x.total_cmp(&q.x).then_with(|| p.y.total_cmp(&q.y))
+}
+
 /// Segmento interno ya cuantizado, con la asignación final de crease y el
 /// índice del segmento de entrada del que procede (None: borde del papel),
 /// para reportar errores con el índice que el editor conoce.
+///
+/// La ORIENTACIÓN es canónica (`a <= b` en [`point_cmp`]), no la que dibujó el
+/// usuario: ver [`RawSeg::new`].
 struct RawSeg {
     a: Point2<f64>,
     b: Point2<f64>,
     assignment: CreaseAssignment,
     origin: Option<usize>,
+}
+
+impl RawSeg {
+    /// Construye el segmento ORIENTÁNDOLO canónicamente: `a` es siempre el
+    /// extremo menor en [`point_cmp`]. La orientación de un `RawSeg` no
+    /// significa nada aguas abajo (los tramos se emiten como aristas no
+    /// dirigidas, `ekey` las normaliza, y el chequeo de "tramo fuera del papel"
+    /// mira el punto medio), pero SÍ entra en la aritmética del cruce: el punto
+    /// se calcula como `a + (b − a)·t`, y con los extremos intercambiados el
+    /// mismo cruce sale desplazado un ULP. Fijar la orientación aquí es lo que
+    /// hace que dibujar el trazo "al revés" dé el mismo arreglo bit a bit.
+    fn new(
+        a: Point2<f64>,
+        b: Point2<f64>,
+        assignment: CreaseAssignment,
+        origin: Option<usize>,
+    ) -> Self {
+        if point_cmp(&a, &b) == Ordering::Greater {
+            RawSeg { a: b, b: a, assignment, origin }
+        } else {
+            RawSeg { a, b, assignment, origin }
+        }
+    }
+
+    /// Orden total sobre la GEOMETRÍA del segmento (sus cuatro escalares, ya
+    /// orientados). Ignora `assignment` y `origin` a propósito: lo que debe
+    /// canonicalizar es el cálculo del cruce, que solo depende de la geometría.
+    ///
+    /// `Equal` implica que los cuatro `f64` son idénticos bit a bit (`total_cmp`
+    /// no iguala valores distintos), es decir: el MISMO segmento geométrico.
+    fn geom_cmp(&self, other: &RawSeg) -> Ordering {
+        point_cmp(&self.a, &other.a).then_with(|| point_cmp(&self.b, &other.b))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -346,21 +400,26 @@ fn collect_raw_segments(
         if quant.key(&a) == quant.key(&b) || (b - a).norm() < eps {
             return Err(PlanarError::DegenerateSegment { segment: idx });
         }
-        raw.push(RawSeg { a, b, assignment: seg.assignment.as_crease(), origin: Some(idx) });
+        raw.push(RawSeg::new(a, b, seg.assignment.as_crease(), Some(idx)));
     }
 
     // El contorno entra al MISMO pipeline de partición que los trazos del
     // usuario: las esquinas y los puntos de contacto lo subdividen solos, y
     // un trazo dibujado ENCIMA del borde acaba en conflicto de asignaciones
-    // (Border vs Mountain/Valley) sin lógica especial.
+    // (Border vs Mountain/Valley) sin lógica especial. También se orienta
+    // canónicamente: el recorrido CCW de `corners` fija la dirección de cada
+    // lado, y esa dirección la decide el sentido de giro con el que llegó el
+    // borde — otra dependencia del orden de entrada que no debe filtrarse a la
+    // aritmética. `corners` conserva aparte su recorrido CCW, que sí importa
+    // (clasificación dentro/fuera por ray-casting).
     let nc = corners.len();
     for i in 0..nc {
-        raw.push(RawSeg {
-            a: corners[i],
-            b: corners[(i + 1) % nc],
-            assignment: CreaseAssignment::Border,
-            origin: None,
-        });
+        raw.push(RawSeg::new(
+            corners[i],
+            corners[(i + 1) % nc],
+            CreaseAssignment::Border,
+            None,
+        ));
     }
     Ok(raw)
 }
@@ -386,12 +445,22 @@ fn split_and_dedupe(
     let n = raw.len();
     // Puntos de corte por segmento. Cada intersección se calcula UNA vez por
     // par no ordenado y se comparte tal cual entre ambos segmentos: el mismo
-    // valor f64 cae siempre en la misma celda, lo que elimina de raíz las
-    // asimetrías numéricas entre "el corte visto desde i" y "visto desde j".
+    // valor f64 cae siempre en la misma celda, lo que elimina la asimetría
+    // entre "el corte visto desde i" y "visto desde j" DENTRO de una corrida.
+    //
+    // Pero eso NO basta para el determinismo que promete el módulo: `i` y `j`
+    // son posiciones en `raw`, o sea el orden en que el usuario dibujó. Al
+    // permutar la entrada el mismo par geométrico llega como (j, i) y el cruce
+    // se calcularía desde el otro segmento — mismo punto matemático, distinto
+    // por ULPs, y un valor en la FRONTERA de una celda de rejilla cae entonces
+    // a un lado o al otro. Por eso el par se pasa siempre en su orden canónico
+    // (ver `ordered_pair_split_points`), y cada `RawSeg` llega ya orientado
+    // canónicamente (ver `RawSeg::new`): juntos hacen que estos puntos sean
+    // función SOLO del conjunto geométrico de segmentos.
     let mut splits: Vec<Vec<Point2<f64>>> = vec![Vec::new(); n];
     for i in 0..n {
         for j in (i + 1)..n {
-            let (on_i, on_j) = pair_split_points(&raw[i], &raw[j], eps);
+            let (on_i, on_j) = ordered_pair_split_points(&raw[i], &raw[j], eps);
             splits[i].extend(on_i);
             splits[j].extend(on_j);
         }
@@ -407,7 +476,13 @@ fn split_and_dedupe(
         for p in &splits[i] {
             pts.push(((p - seg.a).dot(&dir) / len2, *p));
         }
-        pts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        // Orden TOTAL, no solo por el parámetro: `splits[i]` llega en el orden
+        // en que se recorrieron los pares, o sea el orden de entrada. Sin el
+        // desempate por coordenadas, dos puntos con el mismo `t` quedarían en
+        // el orden de inserción (`sort_by` es estable) y podrían emitir tramos
+        // distintos. Empatar también en coordenadas implica el mismo punto bit
+        // a bit, y entonces la misma celda: el orden ya da igual de verdad.
+        pts.sort_by(|x, y| x.0.total_cmp(&y.0).then_with(|| point_cmp(&x.1, &y.1)));
         let keys: Vec<Key> = pts.iter().map(|(_, p)| quant.key(p)).collect();
         for w in 0..keys.len().saturating_sub(1) {
             let (ka, kb) = (keys[w], keys[w + 1]);
@@ -447,6 +522,50 @@ fn split_and_dedupe(
     Ok(edges)
 }
 
+/// Como [`pair_split_points`], pero evaluando el par SIEMPRE en su orden
+/// geométrico canónico y devolviendo los vectores en el orden de los
+/// argumentos. Esta es la pieza que hace la planarización independiente del
+/// orden de la entrada.
+///
+/// [`pair_split_points`] es asimétrica en sus dos argumentos, por dos motivos
+/// que conviene tener a la vista:
+///
+/// 1. calcula el cruce interior como `p + r·t` DESDE el primero, así que desde
+///    el segundo (`q + s·u`) saldría el mismo punto matemático con otros ULPs;
+/// 2. al hacer snap a un extremo mira `u` (el segundo) ANTES que `t` (el
+///    primero), luego si los dos extremos casi coinciden elige el del segundo.
+///
+/// Ninguna de las dos es un problema mientras un mismo par geométrico se
+/// evalúe siempre con los argumentos en el mismo orden — que es exactamente lo
+/// que esta función garantiza, y por eso se razonan aquí en vez de intentar
+/// simetrizar la fórmula (imposible: `p + r·t` y `q + s·u` no coinciden bit a
+/// bit ni deben hacerlo).
+///
+/// Si los dos segmentos comparan `Equal` son el MISMO segmento bit a bit (un
+/// duplicado del trazado) y no se intercambian, pero el orden da igual: con
+/// argumentos de idéntico valor la llamada es literalmente la misma, así que
+/// devuelve lo mismo se pida como se pida.
+///
+/// (Un duplicado NO aporta dos vectores vacíos, aunque lo parezca: en la rama
+/// de colineales el parámetro del extremo lejano sale como `dot(r, r) / (lr·lr)`
+/// con `lr = |r|`, y esa raíz redondeada al cuadrado no reconstruye `dot(r, r)`
+/// exactamente — da 1 − 1 ULP, que pasa el test de interior estricto. Así que
+/// el gemelo se parte a sí mismo por su propio extremo. Es inocuo: el punto
+/// insertado es el extremo EXACTO, cae en la misma celda de rejilla que él y el
+/// tramo de longitud cero muere en el `ka == kb` del dedupe.)
+fn ordered_pair_split_points(
+    si: &RawSeg,
+    sj: &RawSeg,
+    eps: f64,
+) -> (Vec<Point2<f64>>, Vec<Point2<f64>>) {
+    if si.geom_cmp(sj) == Ordering::Greater {
+        let (on_j, on_i) = pair_split_points(sj, si, eps);
+        (on_i, on_j)
+    } else {
+        pair_split_points(si, sj, eps)
+    }
+}
+
 /// Puntos de corte que el par de segmentos induce el uno sobre el otro.
 /// Devuelve (puntos sobre el primero, puntos sobre el segundo).
 ///
@@ -455,6 +574,9 @@ fn split_and_dedupe(
 /// como punto de corte, evitando cualquier deriva numérica), y colineales
 /// solapados (los extremos de cada uno parten al otro; la fusión de los
 /// tramos duplicados ocurre después en el dedupe de aristas).
+///
+/// ASIMÉTRICA en sus dos argumentos a propósito: los llamadores deben pasar por
+/// [`ordered_pair_split_points`], que fija el orden y con él el resultado.
 fn pair_split_points(
     si: &RawSeg,
     sj: &RawSeg,
@@ -822,4 +944,108 @@ fn point_in_polygon(p: &Point2<f64>, corners: &[Point2<f64>], eps: f64) -> bool 
         }
     }
     inside
+}
+
+// ---------------------------------------------------------------------------
+// Tests de la canonicalización
+// ---------------------------------------------------------------------------
+//
+// El determinismo end-to-end lo cubre `engine/tests/planar_test.rs`
+// (`deterministic_under_permutation`, con su caso de regresión guardado). Lo
+// que se prueba AQUÍ es la pieza concreta que lo sostiene, con la aritmética
+// desnuda y comparando BIT A BIT: el fallo original era de un solo ULP, así
+// que cualquier comparación con tolerancia lo dejaría pasar sin enterarse.
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Geometría del caso mínimo que proptest encontró y dejó guardado en
+    /// `engine/tests/planar_test.proptest-regressions`: dos montañas que se
+    /// cruzan en y ≈ 0.909434601413, a un ULP de la frontera de una celda.
+    const A1: (f64, f64) = (0.33600396312782815, 0.0);
+    const A2: (f64, f64) = (0.8222111866085551, 1.0);
+    const B1: (f64, f64) = (0.09186100563586667, 0.0);
+    const B2: (f64, f64) = (0.8465239895560955, 1.0);
+
+    const EPS: f64 = RELATIVE_EPSILON;
+
+    fn pt(p: (f64, f64)) -> Point2<f64> {
+        Point2::new(p.0, p.1)
+    }
+
+    fn seg(a: (f64, f64), b: (f64, f64)) -> RawSeg {
+        RawSeg::new(pt(a), pt(b), CreaseAssignment::Mountain, Some(0))
+    }
+
+    /// Comparación BIT A BIT: `==` sobre f64 bastaría aquí, pero deja el
+    /// contrato explícito (y no trata +0.0 y −0.0 como iguales).
+    fn bits(pts: &[Point2<f64>]) -> Vec<(u64, u64)> {
+        pts.iter().map(|p| (p.x.to_bits(), p.y.to_bits())).collect()
+    }
+
+    #[test]
+    fn raw_seg_se_orienta_canonicamente() {
+        let directo = seg(A1, A2);
+        let invertido = seg(A2, A1);
+        assert_eq!(bits(&[directo.a, directo.b]), bits(&[invertido.a, invertido.b]));
+        // Y la orientación elegida es la lexicográfica, no "la primera que llegó".
+        assert_eq!(point_cmp(&directo.a, &directo.b), Ordering::Less);
+    }
+
+    /// El orden de los segmentos en la entrada no puede cambiar los puntos de
+    /// corte. Con el código viejo (llamada directa a `pair_split_points`) el
+    /// cruce se calcula desde el otro segmento y difiere en un ULP.
+    #[test]
+    fn el_orden_del_par_no_altera_los_puntos_de_corte() {
+        let (si, sj) = (seg(A1, A2), seg(B1, B2));
+        let (on_i, on_j) = ordered_pair_split_points(&si, &sj, EPS);
+        let (on_j_rev, on_i_rev) = ordered_pair_split_points(&sj, &si, EPS);
+        assert_eq!(bits(&on_i), bits(&on_i_rev));
+        assert_eq!(bits(&on_j), bits(&on_j_rev));
+        assert!(!on_i.is_empty(), "las dos montañas SÍ se cruzan dentro del papel");
+    }
+
+    /// Invertir los extremos de un segmento tampoco puede alterarlos: es lo que
+    /// hace el caso de regresión guardado, y lo que rompía `p + r·t` con `r`
+    /// negado. Falla con el código viejo (que construía `RawSeg` literal, sin
+    /// orientar).
+    #[test]
+    fn invertir_los_extremos_no_altera_los_puntos_de_corte() {
+        let (on_i, on_j) = ordered_pair_split_points(&seg(A1, A2), &seg(B1, B2), EPS);
+        let (on_i_flip, on_j_flip) =
+            ordered_pair_split_points(&seg(A2, A1), &seg(B2, B1), EPS);
+        assert_eq!(bits(&on_i), bits(&on_i_flip));
+        assert_eq!(bits(&on_j), bits(&on_j_flip));
+    }
+
+    /// La trampa de los duplicados: dos `RawSeg` geométricamente idénticos
+    /// comparan `Equal`, así que `ordered_pair_split_points` NO los intercambia.
+    /// Debe dar igual, y da igual: con argumentos del mismo valor la llamada es
+    /// la misma. Se prueba también invirtiendo los extremos de uno de los dos,
+    /// que es como un duplicado llega de verdad desde el editor.
+    #[test]
+    fn segmentos_duplicados_no_dependen_del_orden() {
+        let (si, sj) = (seg(A1, A2), seg(A2, A1));
+        assert_eq!(si.geom_cmp(&sj), Ordering::Equal, "orientar los vuelve idénticos");
+        let (on_i, on_j) = ordered_pair_split_points(&si, &sj, EPS);
+        let (on_j_rev, on_i_rev) = ordered_pair_split_points(&sj, &si, EPS);
+        assert_eq!(bits(&on_i), bits(&on_i_rev));
+        assert_eq!(bits(&on_j), bits(&on_j_rev));
+    }
+
+    /// Documenta con precisión lo que un duplicado SÍ hace, porque es
+    /// contraintuitivo y es fácil "corregirlo" mal: se parte a sí mismo por su
+    /// extremo lejano, porque `dot(r, r) / (lr·lr)` da 1 − 1 ULP en vez de 1 y
+    /// pasa el test de interior estricto de la rama de colineales. Es inocuo
+    /// porque el punto es el extremo EXACTO: cuantiza a su misma celda y el
+    /// tramo de longitud cero se descarta en el dedupe.
+    #[test]
+    fn el_duplicado_se_parte_por_su_extremo_exacto_y_el_tramo_colapsa() {
+        let (si, sj) = (seg(A1, A2), seg(A1, A2));
+        let (on_i, _) = ordered_pair_split_points(&si, &sj, EPS);
+        assert_eq!(bits(&on_i), bits(&[si.b]), "el corte es el extremo, bit a bit");
+        let quant = Quantizer { step: EPS };
+        assert_eq!(quant.key(&on_i[0]), quant.key(&si.b), "y cae en su misma celda");
+    }
 }
