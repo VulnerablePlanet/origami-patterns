@@ -15,4 +15,5 @@ pub mod kawasaki;
 pub mod maekawa;
 pub mod planar;
 pub mod projection;
+pub mod skeleton;
 pub mod validate;

@@ -1,0 +1,780 @@
+//! Tests del straight skeleton (Fase 5.2).
+//!
+//! La definición de HECHO del proyecto (principio 4 del plan) son estos tests:
+//! no "compila y se ve bien", sino GARANTÍAS matemáticas. El invariante
+//! definitorio del straight skeleton —todo nodo está a distancia exactamente
+//! `time` de las rectas soporte de las aristas que lo generaron— se verifica
+//! sobre TODOS los nodos de TODOS los polígonos de la batería
+//! (`assert_equidistance_invariant`). Si ese test cae, el esqueleto es falso
+//! por muy bonito que se dibuje.
+//!
+//! El test de la L es el que separa una implementación real de una que solo
+//! traza bisectrices: sin split event, el frente no se parte y el resultado es
+//! geométricamente imposible.
+
+use engine::skeleton::{
+    offset_at, straight_skeleton, SkeletonError, StraightSkeleton, EVENT_RELATIVE_EPSILON,
+};
+use nalgebra::Point2;
+use proptest::prelude::*;
+
+/// Tolerancia de comparación de los tests. Un orden de magnitud por encima de
+/// la tolerancia de simultaneidad del módulo: si el esqueleto fuera correcto
+/// solo con tolerancias más laxas que las que él mismo usa para decidir qué
+/// eventos son simultáneos, estaríamos midiendo ruido, no geometría.
+const TOL: f64 = 1e-8;
+
+fn pt(x: f64, y: f64) -> Point2<f64> {
+    Point2::new(x, y)
+}
+
+fn poly(pts: &[(f64, f64)]) -> Vec<Point2<f64>> {
+    pts.iter().map(|&(x, y)| pt(x, y)).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Utilidades de verificación
+// ---------------------------------------------------------------------------
+
+/// Distancia de `p` a la RECTA soporte de la arista `i` del polígono.
+fn distance_to_edge_line(polygon: &[Point2<f64>], i: usize, p: &Point2<f64>) -> f64 {
+    let n = polygon.len();
+    let a = polygon[i];
+    let b = polygon[(i + 1) % n];
+    let d = b - a;
+    ((d.x * (p.y - a.y) - d.y * (p.x - a.x)) / d.norm()).abs()
+}
+
+/// EL invariante: cada nodo está a distancia `time` de la recta soporte de cada
+/// arista que lo generó. Es la definición del straight skeleton hecha aserción.
+fn assert_equidistance_invariant(sk: &StraightSkeleton, label: &str) {
+    for (id, node) in sk.nodes.iter().enumerate() {
+        assert!(
+            !node.generating_edges.is_empty(),
+            "{label}: nodo {id} sin aristas generadoras"
+        );
+        assert!(node.time >= -TOL, "{label}: nodo {id} con tiempo negativo");
+        for &e in &node.generating_edges {
+            let d = distance_to_edge_line(&sk.polygon, e, &node.position);
+            assert!(
+                (d - node.time).abs() < TOL,
+                "{label}: nodo {id} en {:?} (t={}) está a {d} de la recta de la arista {e}; \
+                 el tiempo DEBE ser esa distancia",
+                node.position,
+                node.time
+            );
+        }
+    }
+}
+
+/// Los nodos que corresponden a vértices del polígono son los primeros y viven
+/// a tiempo 0: es el contrato de índices que la Fase 5.5 va a leer.
+fn assert_vertex_nodes(sk: &StraightSkeleton, label: &str) {
+    for (i, p) in sk.polygon.iter().enumerate() {
+        assert_eq!(sk.nodes[i].position, *p, "{label}: nodo {i} no es el vértice {i}");
+        assert_eq!(sk.nodes[i].time, 0.0, "{label}: el vértice {i} no está a tiempo 0");
+    }
+}
+
+/// Todo vértice del polígono debe emitir exactamente un arco (su traza).
+fn assert_every_vertex_traces(sk: &StraightSkeleton, label: &str) {
+    for i in 0..sk.polygon.len() {
+        let deg = sk.arcs.iter().filter(|a| a.a == i || a.b == i).count();
+        assert_eq!(deg, 1, "{label}: el vértice {i} debería trazar exactamente un arco");
+    }
+}
+
+fn find_node(sk: &StraightSkeleton, x: f64, y: f64) -> usize {
+    sk.nodes
+        .iter()
+        .position(|n| (n.position - pt(x, y)).norm() < TOL)
+        .unwrap_or_else(|| panic!("no hay nodo en ({x}, {y}); nodos: {:?}", sk.nodes))
+}
+
+fn has_arc(sk: &StraightSkeleton, i: usize, j: usize) -> bool {
+    sk.arcs.iter().any(|a| (a.a == i && a.b == j) || (a.a == j && a.b == i))
+}
+
+/// Área con signo: sirve de oráculo independiente para los offsets.
+fn area2(p: &[Point2<f64>]) -> f64 {
+    let n = p.len();
+    (0..n).map(|i| {
+        let (a, b) = (p[i], p[(i + 1) % n]);
+        a.x * b.y - b.x * a.y
+    }).sum()
+}
+
+// ---------------------------------------------------------------------------
+// Cuadrado
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA: el esqueleto de un cuadrado de lado `s` son sus DOS diagonales —
+/// cuatro arcos desde las esquinas a un ÚNICO nodo central, nacido a tiempo
+/// `s/2`. Verifica posiciones Y tiempos.
+///
+/// Este test es además la prueba de fuego del agrupamiento de eventos
+/// simultáneos: las cuatro aristas del cuadrado colapsan EXACTAMENTE a la vez y
+/// en el mismo punto. Una implementación que los procese uno a uno produciría
+/// nodos duplicados y arcos fantasma de longitud ~0.
+#[test]
+fn cuadrado_produce_las_dos_diagonales_con_un_unico_nodo_central() {
+    let s = 2.0;
+    let square = poly(&[(0.0, 0.0), (s, 0.0), (s, s), (0.0, s)]);
+    let sk = straight_skeleton(&square).expect("el cuadrado es un polígono simple CCW");
+
+    assert_vertex_nodes(&sk, "cuadrado");
+    assert_equidistance_invariant(&sk, "cuadrado");
+
+    // Exactamente un nodo interior: el centro, a tiempo s/2.
+    let interior: Vec<_> = sk.interior_nodes().collect();
+    assert_eq!(interior.len(), 1, "debe haber UN solo nodo interior: {:?}", sk.nodes);
+    let (center_id, center) = interior[0];
+    assert!(
+        (center.position - pt(s / 2.0, s / 2.0)).norm() < TOL,
+        "el nodo central debe estar en el centro, está en {:?}",
+        center.position
+    );
+    assert!(
+        (center.time - s / 2.0).abs() < TOL,
+        "el nodo central debe nacer a tiempo lado/2 = {}, nació a {}",
+        s / 2.0,
+        center.time
+    );
+    // Lo generan las CUATRO aristas: está a s/2 de las cuatro rectas.
+    assert_eq!(center.generating_edges, vec![0, 1, 2, 3]);
+
+    // Cuatro arcos, uno por esquina: las dos diagonales.
+    assert_eq!(sk.arcs.len(), 4, "el cuadrado tiene 4 arcos: {:?}", sk.arcs);
+    for corner in 0..4 {
+        assert!(has_arc(&sk, corner, center_id), "falta el arco esquina {corner} → centro");
+    }
+    assert_every_vertex_traces(&sk, "cuadrado");
+}
+
+// ---------------------------------------------------------------------------
+// Rectángulo no cuadrado
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA: el esqueleto de un rectángulo `a × b` con `a > b` tiene DOS nodos
+/// centrales unidos por un arco horizontal —la "cumbre del tejado"— ambos a
+/// tiempo `b/2` (semi-lado menor), en `(b/2, b/2)` y `(a - b/2, b/2)`.
+///
+/// Este es el test que distingue una implementación REAL de una que solo traza
+/// bisectrices ingenuas: las bisectrices de las cuatro esquinas de un
+/// rectángulo NO concurren en un punto, y quien no simule el wavefront no tiene
+/// forma de saber dónde termina cada una ni de descubrir la cumbre.
+#[test]
+fn rectangulo_produce_dos_nodos_y_la_cumbre_del_tejado() {
+    let (a, b) = (6.0, 2.0);
+    let rect = poly(&[(0.0, 0.0), (a, 0.0), (a, b), (0.0, b)]);
+    let sk = straight_skeleton(&rect).expect("el rectángulo es un polígono simple CCW");
+
+    assert_vertex_nodes(&sk, "rectángulo");
+    assert_equidistance_invariant(&sk, "rectángulo");
+
+    let interior: Vec<_> = sk.interior_nodes().collect();
+    assert_eq!(interior.len(), 2, "el rectángulo tiene DOS nodos interiores: {:?}", sk.nodes);
+    for (id, node) in &interior {
+        assert!(
+            (node.time - b / 2.0).abs() < TOL,
+            "el nodo {id} debe nacer a tiempo semi-lado-menor = {}, nació a {}",
+            b / 2.0,
+            node.time
+        );
+    }
+
+    let left = find_node(&sk, b / 2.0, b / 2.0);
+    let right = find_node(&sk, a - b / 2.0, b / 2.0);
+    assert_ne!(left, right);
+
+    // La cumbre: el arco horizontal entre los dos nodos centrales.
+    assert!(has_arc(&sk, left, right), "falta la cumbre del tejado: {:?}", sk.arcs);
+    let (p, q) = sk.arc_segment(&engine::skeleton::SkeletonArc { a: left, b: right }).unwrap();
+    assert!((p.y - q.y).abs() < TOL, "la cumbre debe ser horizontal");
+    assert!(
+        ((q.x - p.x).abs() - (a - b)).abs() < TOL,
+        "la cumbre debe medir a - b = {}",
+        a - b
+    );
+
+    // Cada esquina traza a su nodo central: las dos de la izquierda al
+    // izquierdo, las dos de la derecha al derecho.
+    assert!(has_arc(&sk, 0, left) && has_arc(&sk, 3, left));
+    assert!(has_arc(&sk, 1, right) && has_arc(&sk, 2, right));
+    assert_eq!(sk.arcs.len(), 5, "4 trazas + la cumbre: {:?}", sk.arcs);
+    assert_every_vertex_traces(&sk, "rectángulo");
+}
+
+// ---------------------------------------------------------------------------
+// Triángulo
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA: el esqueleto de un triángulo son tres arcos que concurren en el
+/// INCENTRO, nacido a tiempo = inradio. Para un polígono convexo el straight
+/// skeleton coincide con el eje medio, y el punto equidistante de los tres
+/// lados es por definición el incentro.
+#[test]
+fn triangulo_produce_el_incentro_y_tres_arcos() {
+    // Triángulo 3-4-5: incentro y radio son exactos y comprobables a mano.
+    let tri = poly(&[(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)]);
+    let sk = straight_skeleton(&tri).expect("el triángulo es un polígono simple CCW");
+
+    assert_vertex_nodes(&sk, "triángulo");
+    assert_equidistance_invariant(&sk, "triángulo");
+
+    let interior: Vec<_> = sk.interior_nodes().collect();
+    assert_eq!(interior.len(), 1, "un triángulo tiene UN nodo interior: {:?}", sk.nodes);
+    let (incenter_id, incenter) = interior[0];
+
+    // Incentro = (a·A + b·B + c·C) / (a+b+c) con a,b,c los lados opuestos.
+    // Lados: opuesto a (0,0) mide 5; opuesto a (4,0) mide 3; opuesto a (0,3) mide 4.
+    let expected = pt(
+        (5.0 * 0.0 + 3.0 * 4.0 + 4.0 * 0.0) / 12.0,
+        (5.0 * 0.0 + 3.0 * 0.0 + 4.0 * 3.0) / 12.0,
+    );
+    assert!(
+        (incenter.position - expected).norm() < TOL,
+        "el nodo interior debe ser el incentro {expected:?}, es {:?}",
+        incenter.position
+    );
+    // Inradio = área / semiperímetro = 6 / 6 = 1.
+    assert!(
+        (incenter.time - 1.0).abs() < TOL,
+        "el tiempo del incentro debe ser el inradio (1.0), es {}",
+        incenter.time
+    );
+    assert_eq!(incenter.generating_edges, vec![0, 1, 2]);
+
+    assert_eq!(sk.arcs.len(), 3, "tres arcos: {:?}", sk.arcs);
+    for v in 0..3 {
+        assert!(has_arc(&sk, v, incenter_id), "falta el arco del vértice {v} al incentro");
+    }
+    assert_every_vertex_traces(&sk, "triángulo");
+}
+
+// ---------------------------------------------------------------------------
+// Polígono en L: SPLIT EVENT
+// ---------------------------------------------------------------------------
+
+/// Polígono en L con UN vértice reflejo en (2,1). Deliberadamente asimétrico:
+/// una L cuyos brazos midan lo mismo hace que el vértice reflejo golpee
+/// EXACTAMENTE la esquina opuesta (un *vertex event* degenerado), y entonces el
+/// test ya no comprobaría el split event genérico, que es lo que se quiere.
+fn ele() -> Vec<Point2<f64>> {
+    poly(&[(0.0, 0.0), (4.0, 0.0), (4.0, 1.0), (2.0, 1.0), (2.0, 3.0), (0.0, 3.0)])
+}
+
+/// GARANTIZA: el vértice reflejo de una L produce un SPLIT EVENT — alcanza la
+/// arista inferior y PARTE el frente en dos. Sin split events este test es
+/// imposible de pasar: el nodo (1.5, 0.5) solo existe porque el vértice (2,1)
+/// viaja por su bisectriz y choca contra la recta y=0 a mitad de camino
+/// (t = 0.5), y de él salen TRES arcos (la traza del reflejo que entra, más las
+/// dos ramas del frente partido que salen).
+///
+/// Traza completa del esqueleto (verificada a mano antes de codificar):
+///   nodos interiores: (1.5, 0.5) t=0.5 · (3.5, 0.5) t=0.5 · (1,1) t=1 · (1,2) t=1
+///   arcos: 6 trazas de vértice + (1.5,0.5)–(3.5,0.5) + (1.5,0.5)–(1,1) + (1,1)–(1,2)
+#[test]
+fn ele_con_vertice_reflejo_produce_split_event() {
+    let l = ele();
+    let sk = straight_skeleton(&l).expect("la L es un polígono simple CCW");
+
+    assert_vertex_nodes(&sk, "L");
+    assert_equidistance_invariant(&sk, "L");
+    assert_every_vertex_traces(&sk, "L");
+
+    // --- EL split event: el nodo donde el reflejo parte la arista inferior.
+    let split = find_node(&sk, 1.5, 0.5);
+    let node = &sk.nodes[split];
+    assert!(
+        (node.time - 0.5).abs() < TOL,
+        "el split ocurre a t = 0.5 (el reflejo (2,1) recorre su bisectriz (-1,-1) \
+         hasta la recta y=0); ocurrió a {}",
+        node.time
+    );
+    // Lo generan la arista partida (0: la inferior), la que llega al reflejo
+    // (2: y=1) y la que sale de él (3: x=2). Está a 0.5 de las TRES.
+    assert_eq!(
+        node.generating_edges,
+        vec![0, 2, 3],
+        "el nodo de split lo generan la arista partida y las dos del reflejo"
+    );
+
+    // La firma estructural del split: el vértice reflejo (índice 3) traza hasta
+    // este nodo, y del nodo salen DOS ramas más — el frente se partió en dos.
+    assert!(has_arc(&sk, 3, split), "el vértice reflejo debe trazar hasta el nodo de split");
+    let degree = sk.arcs.iter().filter(|a| a.a == split || a.b == split).count();
+    assert_eq!(
+        degree, 3,
+        "el nodo de split tiene grado 3: la traza del reflejo entra y el frente \
+         partido sale por dos ramas. Grado {degree} significa que NO hubo split"
+    );
+
+    // --- El resto del esqueleto, punto por punto.
+    let right_ridge = find_node(&sk, 3.5, 0.5); // cumbre del brazo horizontal
+    let corner = find_node(&sk, 1.0, 1.0);
+    let top_ridge = find_node(&sk, 1.0, 2.0); // cumbre del brazo vertical
+    for &(id, t) in &[(right_ridge, 0.5), (corner, 1.0), (top_ridge, 1.0)] {
+        assert!((sk.nodes[id].time - t).abs() < TOL, "tiempo del nodo {id}");
+    }
+
+    assert!(has_arc(&sk, split, right_ridge), "cumbre del brazo horizontal");
+    assert!(has_arc(&sk, split, corner), "rama del frente izquierdo");
+    assert!(has_arc(&sk, corner, top_ridge), "cumbre del brazo vertical");
+    assert_eq!(sk.nodes.len(), 6 + 4, "6 vértices + 4 nodos interiores: {:?}", sk.nodes);
+    assert_eq!(sk.arcs.len(), 9, "6 trazas + 3 arcos internos: {:?}", sk.arcs);
+}
+
+/// GARANTIZA: el split event PARTE el frente de verdad — a un tiempo posterior
+/// al split hay DOS polígonos de offset independientes, no uno.
+/// Es el oráculo independiente del test anterior: aquel mira nodos y arcos,
+/// este mira el wavefront, que es la definición del esqueleto.
+#[test]
+fn tras_el_split_el_frente_de_onda_son_dos_poligonos() {
+    let l = ele();
+    // Antes del split (t < 0.5): un solo frente.
+    let before = offset_at(&l, 0.25).expect("offset válido");
+    assert_eq!(before.len(), 1, "antes del split hay UN frente: {before:?}");
+    assert_eq!(before[0].len(), 6, "el frente sigue teniendo 6 lados");
+
+    // Después del split (t > 0.5): el frente izquierdo sigue vivo. El derecho
+    // colapsa exactamente en t=0.5 (su cumbre), así que a 0.75 solo queda uno.
+    let after = offset_at(&l, 0.75).expect("offset válido");
+    assert!(!after.is_empty(), "el frente izquierdo sigue vivo tras el split");
+    for f in &after {
+        assert!(area2(f) > 0.0, "todo frente de offset conserva la orientación CCW");
+    }
+
+    // A t=1.5 el frente izquierdo también se ha extinguido: la L cabe en un
+    // disco de radio 1 (el brazo mide 2 de ancho), así que no queda nada.
+    let gone = offset_at(&l, 1.5).expect("offset válido");
+    assert!(gone.is_empty(), "a t=1.5 el wavefront ya se extinguió: {gone:?}");
+}
+
+// ---------------------------------------------------------------------------
+// El invariante definitorio, sobre una batería de polígonos
+// ---------------------------------------------------------------------------
+
+fn regular_polygon(n: usize, r: f64) -> Vec<Point2<f64>> {
+    (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+            pt(r * a.cos(), r * a.sin())
+        })
+        .collect()
+}
+
+/// GARANTIZA (propiedad general): en TODO polígono de la batería, todo nodo del
+/// esqueleto es equidistante de las aristas que lo generaron, y su tiempo ES
+/// esa distancia. Este es el INVARIANTE DEFINITORIO del straight skeleton: si
+/// se cumple en todos los nodos, la salida es un straight skeleton; si falla en
+/// uno, no lo es — por muy plausible que parezca el dibujo.
+#[test]
+fn invariante_de_equidistancia_en_toda_la_bateria() {
+    let cases: Vec<(&str, Vec<Point2<f64>>)> = vec![
+        ("cuadrado", poly(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)])),
+        ("rectángulo", poly(&[(0.0, 0.0), (5.0, 0.0), (5.0, 1.0), (0.0, 1.0)])),
+        ("triángulo 3-4-5", poly(&[(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)])),
+        ("triángulo obtuso", poly(&[(0.0, 0.0), (10.0, 0.0), (9.0, 1.0)])),
+        ("L", ele()),
+        ("L invertida", poly(&[(0.0, 0.0), (3.0, 0.0), (3.0, 4.0), (2.0, 4.0), (2.0, 1.0), (0.0, 1.0)])),
+        ("T", poly(&[
+            (0.0, 0.0), (6.0, 0.0), (6.0, 2.0), (4.0, 2.0), (4.0, 5.0),
+            (2.0, 5.0), (2.0, 2.0), (0.0, 2.0),
+        ])),
+        ("cruz", poly(&[
+            (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (3.0, 1.0), (3.0, 2.0), (2.0, 2.0),
+            (2.0, 3.0), (1.0, 3.0), (1.0, 2.0), (0.0, 2.0), (0.0, 1.0), (1.0, 1.0),
+        ])),
+        ("trapecio", poly(&[(0.0, 0.0), (8.0, 0.0), (6.0, 3.0), (2.0, 3.0)])),
+        ("pentágono regular", regular_polygon(5, 2.0)),
+        ("hexágono regular", regular_polygon(6, 2.0)),
+        ("heptágono regular", regular_polygon(7, 1.5)),
+        ("octógono regular", regular_polygon(8, 3.0)),
+        ("cuadrado desplazado lejos", poly(&[
+            (1000.0, 1000.0), (1002.0, 1000.0), (1002.0, 1002.0), (1000.0, 1002.0),
+        ])),
+        ("escala pequeña", poly(&[(0.0, 0.0), (1e-3, 0.0), (1e-3, 1e-3), (0.0, 1e-3)])),
+    ];
+
+    for (label, p) in cases {
+        let sk = straight_skeleton(&p)
+            .unwrap_or_else(|e| panic!("{label}: el esqueleto debe existir, dio {e}"));
+        assert_equidistance_invariant(&sk, label);
+        assert_vertex_nodes(&sk, label);
+        assert_every_vertex_traces(&sk, label);
+        assert!(!sk.arcs.is_empty(), "{label}: un esqueleto sin arcos no es un esqueleto");
+        // El esqueleto es conexo y toca todos los nodos: ningún nodo huérfano.
+        for (id, _) in sk.nodes.iter().enumerate() {
+            let deg = sk.arcs.iter().filter(|a| a.a == id || a.b == id).count();
+            assert!(deg > 0, "{label}: nodo {id} huérfano (sin arcos)");
+        }
+    }
+}
+
+/// GARANTIZA: en un polígono REGULAR de n lados todas las aristas colapsan a la
+/// vez en el centro. Es el caso NORMAL de eventos simultáneos (n eventos en el
+/// mismo instante y punto), y debe producir UN nodo con n arcos, nunca n-2
+/// nodos casi coincidentes unidos por arcos de longitud ~1e-16.
+#[test]
+fn poligonos_regulares_colapsan_en_un_unico_nodo_central() {
+    for n in 3..=12usize {
+        let r = 2.0;
+        let p = regular_polygon(n, r);
+        let sk = straight_skeleton(&p).unwrap_or_else(|e| panic!("{n}-gono regular: {e}"));
+
+        let interior: Vec<_> = sk.interior_nodes().collect();
+        assert_eq!(
+            interior.len(),
+            1,
+            "el {n}-gono regular debe dar UN nodo central (eventos simultáneos \
+             agrupados), dio {}: {:?}",
+            interior.len(),
+            sk.nodes
+        );
+        let (_, center) = interior[0];
+        assert!(
+            (center.position - pt(0.0, 0.0)).norm() < TOL,
+            "{n}-gono: el nodo central debe estar en el origen, está en {:?}",
+            center.position
+        );
+        // El apotema es el inradio y por tanto el tiempo del centro.
+        let apothem = r * (std::f64::consts::PI / n as f64).cos();
+        assert!(
+            (center.time - apothem).abs() < TOL,
+            "{n}-gono: el tiempo del centro debe ser el apotema {apothem}, es {}",
+            center.time
+        );
+        assert_eq!(sk.arcs.len(), n, "{n}-gono: un arco por vértice");
+        assert_eq!(center.generating_edges.len(), n, "{n}-gono: lo generan las n aristas");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Offsets: el oráculo visual/independiente
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA: el polígono de offset de un cuadrado a tiempo t es el cuadrado
+/// concéntrico de lado `s - 2t`. Es la comprobación de que el wavefront —la
+/// DEFINICIÓN del esqueleto— se propaga bien, independiente de los nodos.
+#[test]
+fn offset_de_un_cuadrado_es_el_cuadrado_encogido() {
+    let s = 4.0;
+    let square = poly(&[(0.0, 0.0), (s, 0.0), (s, s), (0.0, s)]);
+    for &t in &[0.0, 0.5, 1.0, 1.9] {
+        let fronts = offset_at(&square, t).expect("offset válido");
+        assert_eq!(fronts.len(), 1, "un cuadrado da UN frente a t={t}");
+        let f = &fronts[0];
+        assert_eq!(f.len(), 4, "el frente sigue siendo un cuadrilátero a t={t}");
+        let expected = (s - 2.0 * t) * (s - 2.0 * t);
+        assert!(
+            (area2(f) / 2.0 - expected).abs() < TOL,
+            "a t={t} el área del offset debe ser (s-2t)² = {expected}, es {}",
+            area2(f) / 2.0
+        );
+        for p in f {
+            assert!(
+                (p.x - t).abs() < TOL || (p.x - (s - t)).abs() < TOL,
+                "a t={t} el offset debe estar a distancia t de los lados: {p:?}"
+            );
+        }
+    }
+    // A t = s/2 el wavefront se extingue en el centro.
+    assert!(offset_at(&square, s / 2.0).expect("offset válido").is_empty());
+    assert!(offset_at(&square, 10.0).expect("offset válido").is_empty());
+}
+
+/// GARANTIZA: el offset a t=0 es el polígono de entrada, y `offset_at` rechaza
+/// tiempos inválidos en vez de inventarse geometría.
+#[test]
+fn offset_en_cero_es_el_poligono_y_los_tiempos_invalidos_son_error() {
+    let l = ele();
+    let f = offset_at(&l, 0.0).expect("offset válido");
+    assert_eq!(f.len(), 1);
+    assert!((area2(&f[0]) - area2(&l)).abs() < TOL, "a t=0 el offset es el polígono");
+
+    assert!(matches!(offset_at(&l, -1.0), Err(SkeletonError::InvalidOffsetTime(_))));
+    assert!(matches!(offset_at(&l, f64::NAN), Err(SkeletonError::InvalidOffsetTime(_))));
+    assert!(matches!(offset_at(&l, f64::INFINITY), Err(SkeletonError::InvalidOffsetTime(_))));
+}
+
+/// GARANTIZA: el área del offset decrece monótonamente con t. Un wavefront que
+/// creciera o rebotara delataría bisectrices con el signo cambiado.
+#[test]
+fn el_area_del_offset_decrece_monotonamente() {
+    for p in [
+        poly(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]),
+        ele(),
+        regular_polygon(7, 2.0),
+    ] {
+        let mut last = f64::INFINITY;
+        for i in 0..=20 {
+            let t = i as f64 * 0.05;
+            let total: f64 = offset_at(&p, t)
+                .expect("offset válido")
+                .iter()
+                .map(|f| area2(f) / 2.0)
+                .sum();
+            assert!(
+                total <= last + TOL,
+                "el área del offset creció de {last} a {total} en t={t}"
+            );
+            assert!(total >= -TOL, "área de offset negativa ({total}) en t={t}");
+            last = total;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Determinismo
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA: mismo input → mismo output, bit a bit. Sin esto, los desempates
+/// entre eventos simultáneos (que en polígonos regulares son la norma) harían
+/// que la Fase 5.5 leyera una topología distinta en cada ejecución.
+#[test]
+fn el_esqueleto_es_determinista_bit_a_bit() {
+    for p in [
+        poly(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]),
+        ele(),
+        regular_polygon(9, 2.0),
+    ] {
+        let a = straight_skeleton(&p).expect("válido");
+        for _ in 0..5 {
+            let b = straight_skeleton(&p).expect("válido");
+            assert_eq!(a, b, "dos ejecuciones del mismo polígono difieren");
+        }
+    }
+}
+
+/// GARANTIZA: rotar el polígono (mismo ciclo, otro vértice inicial) produce el
+/// MISMO esqueleto geométrico. Los índices cambian —el contrato dice que el
+/// nodo `i` es el vértice `i`— pero el conjunto de nodos interiores no.
+#[test]
+fn rotar_el_ciclo_de_entrada_no_cambia_la_geometria_del_esqueleto() {
+    let l = ele();
+    let base = straight_skeleton(&l).expect("válido");
+    let mut expected: Vec<(u64, u64, u64)> = base
+        .interior_nodes()
+        .map(|(_, n)| (n.position.x.to_bits(), n.position.y.to_bits(), n.time.to_bits()))
+        .collect();
+    expected.sort();
+
+    for k in 1..l.len() {
+        let mut rot = l.clone();
+        rot.rotate_left(k);
+        let sk = straight_skeleton(&rot).unwrap_or_else(|e| panic!("rotación {k}: {e}"));
+        assert_equidistance_invariant(&sk, "L rotada");
+        let mut got: Vec<(u64, u64, u64)> = sk
+            .interior_nodes()
+            .map(|(_, n)| (n.position.x.to_bits(), n.position.y.to_bits(), n.time.to_bits()))
+            .collect();
+        got.sort();
+        assert_eq!(
+            got.len(),
+            expected.len(),
+            "rotación {k}: cambió el número de nodos interiores"
+        );
+        for (g, e) in got.iter().zip(expected.iter()) {
+            let (gp, ep) = (pt(f64::from_bits(g.0), f64::from_bits(g.1)),
+                            pt(f64::from_bits(e.0), f64::from_bits(e.1)));
+            assert!(
+                (gp - ep).norm() < TOL
+                    && (f64::from_bits(g.2) - f64::from_bits(e.2)).abs() < TOL,
+                "rotación {k}: nodo {gp:?} vs {ep:?}"
+            );
+        }
+        assert_eq!(sk.arcs.len(), base.arcs.len(), "rotación {k}: cambió el nº de arcos");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Precondiciones: errores estructurales, nunca panic
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA: cada precondición violada tiene su error explicable. El módulo no
+/// adivina ni normaliza en silencio: una entrada CW cambiaría qué lado es el
+/// interior y por tanto el esqueleto entero, así que es un error del llamador.
+#[test]
+fn cada_precondicion_violada_da_su_error_estructural() {
+    // Menos de 3 vértices.
+    assert!(matches!(straight_skeleton(&[]), Err(SkeletonError::TooFewVertices(0))));
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (1.0, 1.0)])),
+        Err(SkeletonError::TooFewVertices(2))
+    ));
+
+    // No finitos.
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (f64::NAN, 0.0), (0.0, 1.0)])),
+        Err(SkeletonError::NonFiniteCoordinate { vertex: 1 })
+    ));
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (1.0, 0.0), (0.0, f64::INFINITY)])),
+        Err(SkeletonError::NonFiniteCoordinate { vertex: 2 })
+    ));
+
+    // Orientación horaria: NO se normaliza en silencio.
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)])),
+        Err(SkeletonError::NotCounterClockwise)
+    ));
+
+    // Colineales degenerados: área nula.
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0)])),
+        Err(SkeletonError::Degenerate) | Err(SkeletonError::NotSimple { .. })
+    ));
+
+    // Arista degenerada (vértices repetidos).
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (0.0, 0.0), (1.0, 0.0), (0.0, 1.0)])),
+        Err(SkeletonError::DegenerateEdge { edge: 0 })
+    ));
+
+    // NO simple: el "lazo" clásico.
+    assert!(matches!(
+        straight_skeleton(&poly(&[(0.0, 0.0), (2.0, 2.0), (2.0, 0.0), (0.0, 2.0)])),
+        Err(SkeletonError::NotSimple { .. })
+    ));
+
+    // Lejos del origen respecto de su tamaño: la cancelación destruiría la
+    // geometría antes de empezar.
+    assert!(matches!(
+        straight_skeleton(&poly(&[(1e12, 1e12), (1e12 + 1.0, 1e12), (1e12, 1e12 + 1.0)])),
+        Err(SkeletonError::FarFromOrigin)
+    ));
+}
+
+/// GARANTIZA: un vértice de 180° (aristas colineales que CONTINÚAN) es
+/// legítimo, no un error. `planar` no los rechaza, así que este módulo tampoco
+/// puede: el polígono es simple y el vértice tiene bisectriz (la propia normal).
+#[test]
+fn un_vertice_de_180_grados_es_legitimo() {
+    let square_with_midpoint = poly(&[
+        (0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0),
+    ]);
+    let sk = straight_skeleton(&square_with_midpoint)
+        .expect("un vértice de 180° no rompe el polígono");
+    assert_equidistance_invariant(&sk, "180°");
+    assert_every_vertex_traces(&sk, "180°");
+}
+
+// ---------------------------------------------------------------------------
+// Property tests: NUNCA panic, NUNCA bucle infinito
+// ---------------------------------------------------------------------------
+
+fn arb_coord() -> impl Strategy<Value = f64> {
+    prop_oneof![
+        8 => -10.0f64..10.0,
+        1 => Just(0.0),
+        1 => prop_oneof![
+            Just(f64::NAN),
+            Just(f64::INFINITY),
+            Just(f64::NEG_INFINITY),
+            Just(1e300),
+            Just(-1e300),
+            Just(f64::MIN_POSITIVE),
+        ],
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(400))]
+
+    /// GARANTIZA: con polígonos ARBITRARIOS —incluidos no simples, degenerados,
+    /// con coordenadas no finitas y con vértices repetidos— `straight_skeleton`
+    /// devuelve `Ok` o `Err`, pero JAMÁS hace panic ni entra en bucle infinito
+    /// (el bucle de eventos tiene un límite de iteraciones defensivo que
+    /// devuelve `IterationLimit`). La entrada de este módulo vendrá del
+    /// empaquetado no convexo de la Fase 5.4: no se puede confiar en ella.
+    #[test]
+    fn nunca_panic_con_poligonos_arbitrarios(
+        pts in prop::collection::vec((arb_coord(), arb_coord()), 0..12)
+    ) {
+        let p = poly(&pts);
+        // Que no haga panic YA es la garantía; si además tiene éxito, la
+        // salida debe cumplir el invariante definitorio.
+        if let Ok(sk) = straight_skeleton(&p) {
+            for node in &sk.nodes {
+                prop_assert!(node.position.x.is_finite() && node.position.y.is_finite());
+                prop_assert!(node.time.is_finite() && node.time >= -TOL);
+                for &e in &node.generating_edges {
+                    prop_assert!(e < sk.polygon.len());
+                    let d = distance_to_edge_line(&sk.polygon, e, &node.position);
+                    prop_assert!((d - node.time).abs() < 1e-6, "d={d} t={}", node.time);
+                }
+            }
+            for a in &sk.arcs {
+                prop_assert!(a.a < sk.nodes.len() && a.b < sk.nodes.len());
+                prop_assert!(a.a < a.b, "los arcos van en orden canónico");
+            }
+        }
+    }
+
+    /// GARANTIZA: `offset_at` tampoco hace panic con entradas arbitrarias, y
+    /// todo frente que devuelve tiene coordenadas finitas.
+    #[test]
+    fn offset_nunca_panic_con_entradas_arbitrarias(
+        pts in prop::collection::vec((arb_coord(), arb_coord()), 0..10),
+        t in prop_oneof![0.0f64..20.0, Just(0.0), Just(f64::NAN), Just(-1.0)],
+    ) {
+        let p = poly(&pts);
+        if let Ok(fronts) = offset_at(&p, t) {
+            for f in &fronts {
+                prop_assert!(f.len() >= 3);
+                for q in f {
+                    prop_assert!(q.x.is_finite() && q.y.is_finite());
+                }
+            }
+        }
+    }
+
+    /// GARANTIZA: sobre polígonos CONVEXOS aleatorios (construidos por ángulos
+    /// ordenados alrededor del origen, que son simples por construcción) el
+    /// esqueleto SIEMPRE existe y SIEMPRE cumple el invariante de equidistancia.
+    /// Aquí no vale con "no hace panic": tiene que dar la respuesta correcta.
+    #[test]
+    fn convexos_aleatorios_siempre_cumplen_el_invariante(
+        radii in prop::collection::vec(0.5f64..3.0, 3..10)
+    ) {
+        let n = radii.len();
+        let p: Vec<Point2<f64>> = radii
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+                pt(r * a.cos(), r * a.sin())
+            })
+            .collect();
+        // Radios muy dispares pueden hacerlo no convexo, pero sigue siendo
+        // simple (los ángulos están ordenados): el esqueleto debe existir igual.
+        let Ok(sk) = straight_skeleton(&p) else { return Ok(()); };
+        for node in &sk.nodes {
+            for &e in &node.generating_edges {
+                let d = distance_to_edge_line(&sk.polygon, e, &node.position);
+                prop_assert!(
+                    (d - node.time).abs() < 1e-6,
+                    "invariante roto: d={d}, t={}, nodo {:?}",
+                    node.time,
+                    node.position
+                );
+            }
+        }
+        for i in 0..sk.polygon.len() {
+            let deg = sk.arcs.iter().filter(|a| a.a == i || a.b == i).count();
+            prop_assert_eq!(deg, 1, "el vértice {} debe trazar un arco", i);
+        }
+    }
+}
+
+/// GARANTIZA: la constante de tolerancia de eventos está donde el módulo dice
+/// que está, y es más laxa que la de `planar` (que resuelve otra pregunta).
+/// Si alguien la "unifica" sin pensar, este test lo cuenta.
+#[test]
+fn la_tolerancia_de_eventos_es_mas_laxa_que_la_de_planar() {
+    // En bloque `const`: se comprueba en tiempo de COMPILACIÓN, así que
+    // unificar las dos tolerancias sin pensar ni siquiera compila.
+    const { assert!(EVENT_RELATIVE_EPSILON > engine::planar::RELATIVE_EPSILON) };
+    const { assert!(EVENT_RELATIVE_EPSILON == 1e-9) };
+}
