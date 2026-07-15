@@ -9,7 +9,7 @@ use bevy::asset::RenderAssetUsages;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 
 use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
@@ -87,6 +87,13 @@ pub struct OrbitRes(pub OrbitState);
 
 #[derive(Resource)]
 pub struct PresetRes(pub InputPreset);
+
+/// Herramienta MANO activa (5.0, tecla `P` o su botón): mientras lo está, el
+/// arrastre con el botón izquierdo mueve el modelo en todas las direcciones
+/// (ver `input_map::drag_action`). Nace apagada: el click izquierdo es de la
+/// selección hasta que el usuario pida la mano explícitamente.
+#[derive(Resource, Default)]
+pub struct HandToolRes(pub bool);
 
 /// Handle de la malla del papel, para reescribir sus atributos al cambiar de frame.
 #[derive(Resource)]
@@ -239,6 +246,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
             .init_resource::<ui::HelpOverlayRes>()
+            .init_resource::<HandToolRes>()
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorSketchRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
@@ -260,6 +268,11 @@ impl Plugin for ClientPlugin {
                         // pulsación.
                         ui::emit_button_actions,
                         switch_preset,
+                        // La mano (5.0) se arma ANTES de los systems que la
+                        // consultan (`camera_input`, `interaction_input`,
+                        // `update_picking`): la tecla surte efecto el mismo
+                        // frame en que se pulsa.
+                        hand_tool_toggle,
                         // El editor conmuta ANTES de `view_toggle` para que la
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
@@ -301,6 +314,8 @@ impl Plugin for ClientPlugin {
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         ui::button_visuals,
+                        // El cursor refleja el estado YA resuelto de este frame.
+                        hand_tool_cursor,
                     )
                         .chain(),
                 )
@@ -814,6 +829,55 @@ fn fold_animation_input(
     }
 }
 
+/// `P` (o su botón) alterna la herramienta MANO (5.0). A diferencia del resto
+/// de la entrada de plegado, NO se bloquea fuera de la vista 3D asentada: la
+/// mano es un modo de navegación, no una acción sobre el modelo, y poder
+/// armarla mientras el editor está abierto (para que ya esté lista al volver
+/// al 3D) no rompe nada — solo actúa donde `camera_input` la consulta.
+fn hand_tool_toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
+    mut hand: ResMut<HandToolRes>,
+) {
+    // Botón y tecla son la MISMA entrada; drenado antes de cualquier gate.
+    let button = actions.read().any(|msg| msg.0 == UiAction::ToggleHandTool);
+    if keys.just_pressed(KeyCode::KeyP) || button {
+        hand.0 = !hand.0;
+    }
+}
+
+/// Cursor de la ventana según la mano (5.0): manita ABIERTA cuando la
+/// herramienta está armada y puede actuar, manita CERRADA mientras se arrastra
+/// — el feedback que hace evidente que la escena está "agarrada", y la razón
+/// de que el usuario lo llame "manito". Fuera de la vista 3D asentada (editor
+/// o transición) la mano no actúa, así que el cursor vuelve a la flecha: no
+/// mentimos sobre lo que ese arrastre va a hacer.
+fn hand_tool_cursor(
+    hand: Res<HandToolRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    transition: Res<ViewTransitionRes>,
+    window: Single<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
+    mut commands: Commands,
+) {
+    let (entity, current) = *window;
+    let icon = if hand.0 && transition.0.is_settled_3d() {
+        if buttons.pressed(MouseButton::Left) {
+            SystemCursorIcon::Grabbing
+        } else {
+            SystemCursorIcon::Grab
+        }
+    } else {
+        SystemCursorIcon::Default
+    };
+    let wanted = CursorIcon::System(icon);
+    // Solo se escribe si CAMBIA: `CursorIcon` se consume por `Changed`, y
+    // reinsertarlo cada frame dispararía una llamada al backend de ventana en
+    // cada frame (misma regla de la casa que con transforms/resources).
+    if current != Some(&wanted) {
+        commands.entity(entity).insert(wanted);
+    }
+}
+
 /// La RUEDA del ratón pliega/despliega (4.3): la interacción primaria de la
 /// vista 3D. Cada línea de rueda avanza/retrocede UN frame de la trayectoria
 /// 1-GDL por el MISMO camino que las flechas ←/→ (`FoldModel::step`: mismo
@@ -982,6 +1046,7 @@ fn interaction_input(
     mut highlight: ResMut<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
     mut history: ResMut<HistoryRes>,
+    hand: Res<HandToolRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
     if !transition.0.is_settled_3d() {
@@ -1011,7 +1076,7 @@ fn interaction_input(
     // un botón del panel (4.4) es del botón: no inicia gestos en la escena
     // que queda detrás (el picking 3D es propio y no ve los nodos de UI).
     if buttons.just_pressed(MouseButton::Left)
-        && input_map::selection_click_allowed(preset.0, pointer)
+        && input_map::selection_click_allowed(preset.0, pointer, hand.0)
         && !ui::pointer_over_ui(&ui_buttons)
     {
         // 1. Slider de % de plegado.
@@ -1193,6 +1258,7 @@ fn camera_input(
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
+    hand: Res<HandToolRes>,
 ) {
     // Fuera de la vista 3D asentada la cámara la conduce `view_toggle`
     // (cenital fija en 2D, interpolada durante la transición).
@@ -1206,7 +1272,7 @@ fn camera_input(
     // Arrastres según el preset activo (suspendidos durante un gesto de
     // interacción: mover la cámara bajo un arrastre del gizmo lo rompería).
     if motion.delta != Vec2::ZERO && matches!(gesture.0, ActiveGesture::None) {
-        match input_map::drag_action(preset.0, pointer) {
+        match input_map::drag_action(preset.0, pointer, hand.0) {
             CameraDragAction::Orbit => orbit.0.orbit(motion.delta, ORBIT_SENSITIVITY),
             CameraDragAction::Pan => orbit.0.pan(motion.delta, window.height(), fov_y),
             CameraDragAction::ZoomDrag => {
@@ -1350,6 +1416,7 @@ fn update_picking(
     mut selection: ResMut<SelectionRes>,
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
+    hand: Res<HandToolRes>,
 ) {
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
@@ -1373,7 +1440,7 @@ fn update_picking(
 
     let pointer = pointer_state(&buttons, &keys);
     if buttons.just_pressed(MouseButton::Left)
-        && input_map::selection_click_allowed(preset.0, pointer)
+        && input_map::selection_click_allowed(preset.0, pointer, hand.0)
     {
         selection.0.click(target, pointer.shift);
     }

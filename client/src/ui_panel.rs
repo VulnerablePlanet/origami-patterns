@@ -39,6 +39,9 @@ pub enum UiAction {
     /// Construir el 3D desde el sketch del editor (tecla Enter, 4.1):
     /// planarizar → validar → documento nuevo.
     BuildFromSketch,
+    /// Entrar/salir de la herramienta MANO (tecla `P`, 5.0): arrastrar con el
+    /// botón izquierdo mueve el modelo 3D en todas las direcciones.
+    ToggleHandTool,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -46,7 +49,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 9] = [
+    pub const ALL: [UiAction; 10] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -55,6 +58,7 @@ impl UiAction {
         UiAction::ToggleFoldPlayback,
         UiAction::ToggleEditor,
         UiAction::BuildFromSketch,
+        UiAction::ToggleHandTool,
         UiAction::ToggleHelp,
     ];
 }
@@ -77,6 +81,9 @@ pub const PANEL_BUTTONS: &[ButtonSpec] = &[
     // dos acciones encabezan el panel; la IA y los presets quedan debajo.
     ButtonSpec { label: "Editor (E)", action: UiAction::ToggleEditor },
     ButtonSpec { label: "Construir 3D (Enter)", action: UiAction::BuildFromSketch },
+    // La mano es la navegación 3D descubrible: el pan de los presets exige
+    // botón central, que un trackpad no tiene.
+    ButtonSpec { label: "Mano: mover (P)", action: UiAction::ToggleHandTool },
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev },
     ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext },
@@ -113,6 +120,10 @@ pub const HELP_LINES: &[&str] = &[
     "              Borde ambar: al trazado le falta cerrar (colgante).",
     "              OJO: verde local NO garantiza plegado rigido 1-GDL",
     "              (solo tiras lo certifican); Enter da el veredicto.",
+    "",
+    "P             Mano: arrastra con BIzq y mueve el modelo 3D",
+    "              a cualquier lado (el cursor pasa a manita).",
+    "              Mientras esta activa no se selecciona; P la suelta.",
     "",
     "G             Generar candidatos (IA, ai-service)",
     "RePag/AvPag   Candidato anterior / siguiente",
@@ -233,6 +244,8 @@ mod tests {
             "H", "Blender", "Maya", "CAD", "Rueda", "Ctrl+Rueda",
             // Modo editor 2D (4.1).
             "E ", "M / V", "Enter", "BDer", "montana",
+            // Herramienta mano (5.0).
+            "P ", "manita",
             // Validación en vivo (4.2): el overlay y su límite honesto deben
             // estar explicados en la ayuda.
             "Kawasaki", "Maekawa", "1-GDL",

@@ -6,6 +6,7 @@
 //! |--------------------|----------------------------|-----------------------|-------------------------|
 //! | Orbit              | MMB · Alt+LMB              | Alt+LMB               | Shift+MMB               |
 //! | Pan                | Shift+MMB · Alt+Shift+LMB  | Alt+MMB · Shift+MMB   | MMB                     |
+//! | Pan (mano, `P`)    | LMB                        | LMB                   | LMB                     |
 //! | Plegar (rueda)     | rueda → pliega/despliega   | rueda → pliega/despl. | rueda → pliega/despl.   |
 //! | Zoom (rueda)       | Ctrl+rueda → al cursor     | Ctrl+rueda → al cursor| Ctrl+rueda → al cursor  |
 //! | Zoom (arrastre)    | —                          | Alt+RMB (vertical)    | —                       |
@@ -47,6 +48,16 @@
 //! de plegado (Espacio) está reproduciéndose, un tick de rueda la PAUSA y el
 //! control manual manda (`FoldAnimation::interrupt_for_manual_control`).
 //!
+//! Desde 5.0 existe la herramienta MANO (tecla `P` o su botón): un MODO, no un
+//! modificador — mientras está activa, el arrastre con el botón izquierdo
+//! agarra la escena y la mueve en todas las direcciones, como la manita de un
+//! visor de PDF. Existe porque el pan de los tres presets exige botón central
+//! (o Alt+Shift), y en un trackpad o un ratón sin rueda-botón eso es
+//! sencillamente inalcanzable. Su contrato está en [`drag_action`]: la mano
+//! NUNCA pisa un gesto del preset, solo reclama el arrastre izquierdo que el
+//! preset deja libre; y mientras está activa la selección cede el botón
+//! izquierdo ([`selection_click_allowed`]) — un gesto, una acción.
+//!
 //! Los systems de Bevy solo construyen un [`PointerState`] con el estado real
 //! de botones/modificadores y preguntan a este módulo qué acción de cámara
 //! corresponde; así la semántica de cada preset es testeable headless.
@@ -83,10 +94,30 @@ pub enum CameraDragAction {
     None,
 }
 
-/// Resuelve la acción de cámara para el preset y el estado de puntero dados.
+/// Resuelve la acción de cámara para el preset y el estado de puntero dados,
+/// con la herramienta MANO (5.0) activa o no.
+///
+/// Regla de convivencia, en UNA frase: **la mano solo reclama el arrastre
+/// izquierdo que el preset deja libre**. Si el preset ya asigna una acción a
+/// esa combinación (Alt+LMB orbita en Blender y Maya, Alt+Shift+LMB panea en
+/// Blender), MANDA EL PRESET — la mano no puede robar un gesto documentado ni
+/// volver mentirosa la tabla de arriba. Y como el arrastre izquierdo limpio no
+/// es cámara en ningún preset (invariante ya testeado por
+/// `selection_click_never_conflicts_with_camera`), la mano tiene siempre ese
+/// hueco garantizado en los tres.
+pub fn drag_action(preset: InputPreset, p: PointerState, hand_tool: bool) -> CameraDragAction {
+    let from_preset = preset_drag_action(preset, p);
+    if hand_tool && p.left && matches!(from_preset, CameraDragAction::None) {
+        CameraDragAction::Pan
+    } else {
+        from_preset
+    }
+}
+
+/// Mapeo CRUDO del preset (la tabla del doc del módulo), sin la mano.
 /// Las combinaciones con más modificadores se comprueban primero para que
 /// Shift+MMB no quede sombreada por MMB, etc.
-pub fn drag_action(preset: InputPreset, p: PointerState) -> CameraDragAction {
+fn preset_drag_action(preset: InputPreset, p: PointerState) -> CameraDragAction {
     match preset {
         InputPreset::Blender => {
             if p.middle && p.shift {
@@ -169,9 +200,14 @@ pub fn fold_scroll_steps(accumulated_lines: f32) -> (isize, f32) {
 /// Indica si un click izquierdo debe interpretarse como selección con este
 /// preset (y no como parte de un gesto de cámara). En todos los presets la
 /// selección es LMB sin Alt (Alt+LMB orbita en Blender/Maya) y sin MMB activo.
-pub fn selection_click_allowed(preset: InputPreset, p: PointerState) -> bool {
+///
+/// Con la MANO activa (5.0) la selección CEDE el botón izquierdo: ese arrastre
+/// es de la mano y un mismo gesto no puede significar dos cosas (igual que el
+/// hand tool de Photoshop suspende la selección mientras está elegido). Salir
+/// de la mano — tecla `P` o su botón — devuelve el click a la selección.
+pub fn selection_click_allowed(preset: InputPreset, p: PointerState, hand_tool: bool) -> bool {
     let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
-    p.left && !p.alt && !p.middle
+    !hand_tool && p.left && !p.alt && !p.middle
 }
 
 /// Delta de índice del ciclado de candidatos (2.8): PageUp = anterior (−1),
@@ -208,16 +244,33 @@ mod tests {
         PointerState { left, middle, right, shift, alt, ctrl: false }
     }
 
+    /// Las 64 combinaciones de botones/modificadores: para barrer el espacio
+    /// COMPLETO de estados de puntero en los invariantes de la mano (5.0), en
+    /// vez de fiarse de los casos que se nos ocurran a mano.
+    fn all_pointer_states() -> impl Iterator<Item = PointerState> {
+        (0..64u8).map(|bits| PointerState {
+            left: bits & 1 != 0,
+            middle: bits & 2 != 0,
+            right: bits & 4 != 0,
+            shift: bits & 8 != 0,
+            alt: bits & 16 != 0,
+            ctrl: bits & 32 != 0,
+        })
+    }
+
+    const PRESETS: [InputPreset; 3] = [InputPreset::Blender, InputPreset::Maya, InputPreset::Cad];
+
     /// GARANTIZA: el mapeo documentado del preset Blender (MMB orbita,
     /// Shift+MMB panea, Alt+LMB orbita, Alt+Shift+LMB panea).
     #[test]
     fn blender_mapping() {
         let p = InputPreset::Blender;
-        assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(true, false, false, true, true)), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+        let hand = false;
+        assert_eq!(drag_action(p, pointer(false, true, false, false, false), hand), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(false, true, false, true, false), hand), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(true, false, false, false, true), hand), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(true, false, false, true, true), hand), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(true, false, false, false, false), hand), CameraDragAction::None);
     }
 
     /// GARANTIZA: el mapeo documentado del preset Maya (Alt+LMB orbita,
@@ -225,11 +278,12 @@ mod tests {
     #[test]
     fn maya_mapping() {
         let p = InputPreset::Maya;
-        assert_eq!(drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(false, true, false, false, true)), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(false, false, true, false, true)), CameraDragAction::ZoomDrag);
-        assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::None);
+        let hand = false;
+        assert_eq!(drag_action(p, pointer(true, false, false, false, true), hand), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(false, true, false, false, true), hand), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(false, true, false, true, false), hand), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(false, false, true, false, true), hand), CameraDragAction::ZoomDrag);
+        assert_eq!(drag_action(p, pointer(false, true, false, false, false), hand), CameraDragAction::None);
     }
 
     /// GARANTIZA: el mapeo documentado del preset CAD estilo Fusion 360
@@ -237,9 +291,72 @@ mod tests {
     #[test]
     fn cad_mapping() {
         let p = InputPreset::Cad;
-        assert_eq!(drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Pan);
-        assert_eq!(drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Orbit);
-        assert_eq!(drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+        let hand = false;
+        assert_eq!(drag_action(p, pointer(false, true, false, false, false), hand), CameraDragAction::Pan);
+        assert_eq!(drag_action(p, pointer(false, true, false, true, false), hand), CameraDragAction::Orbit);
+        assert_eq!(drag_action(p, pointer(true, false, false, false, false), hand), CameraDragAction::None);
+    }
+
+    /// GARANTIZA (5.0): con la MANO activa, el arrastre izquierdo limpio PANEA
+    /// en los TRES presets — es el gesto que el usuario pidió ("mover el papel
+    /// con el ratón, como con una manito, para todos los lados") y el único
+    /// pan alcanzable sin botón central (trackpads).
+    #[test]
+    fn hand_tool_pans_with_plain_left_drag_in_every_preset() {
+        for preset in PRESETS {
+            let plain_left = pointer(true, false, false, false, false);
+            assert_eq!(
+                drag_action(preset, plain_left, true),
+                CameraDragAction::Pan,
+                "la mano debe panear con LMB en {preset:?}"
+            );
+            // Y sin la mano ese mismo gesto sigue siendo NO-cámara (selección).
+            assert_eq!(drag_action(preset, plain_left, false), CameraDragAction::None);
+        }
+    }
+
+    /// GARANTIZA (5.0) el invariante de convivencia: la mano NUNCA pisa un
+    /// gesto del preset. Barrido de las 64 combinaciones × 3 presets: allí
+    /// donde el preset ya decide algo, activar la mano no cambia NADA; solo
+    /// puede convertir en `Pan` un `None` que involucre el botón izquierdo.
+    /// Sin este test, "añadir la mano" podría romper en silencio Alt+LMB
+    /// (orbitar en Blender/Maya) y volver mentirosa la tabla del módulo.
+    #[test]
+    fn hand_tool_never_overrides_a_preset_gesture() {
+        for preset in PRESETS {
+            for p in all_pointer_states() {
+                let without = drag_action(preset, p, false);
+                let with = drag_action(preset, p, true);
+                if !matches!(without, CameraDragAction::None) {
+                    assert_eq!(with, without, "la mano pisó un gesto del preset {preset:?} en {p:?}");
+                } else if p.left {
+                    assert_eq!(with, CameraDragAction::Pan, "la mano debe tomar el LMB libre en {p:?}");
+                } else {
+                    assert_eq!(with, CameraDragAction::None, "sin LMB la mano no hace nada en {p:?}");
+                }
+            }
+        }
+    }
+
+    /// GARANTIZA (5.0): con la mano activa la selección CEDE el botón
+    /// izquierdo en TODAS las combinaciones y presets — un mismo gesto no
+    /// puede significar dos cosas (panear y seleccionar a la vez). Al soltar
+    /// la mano, la selección vuelve exactamente a su regla de siempre.
+    #[test]
+    fn hand_tool_suspends_selection() {
+        for preset in PRESETS {
+            for p in all_pointer_states() {
+                assert!(
+                    !selection_click_allowed(preset, p, true),
+                    "con la mano activa no debe seleccionarse nunca ({preset:?}, {p:?})"
+                );
+            }
+            let plain_left = pointer(true, false, false, false, false);
+            assert!(
+                selection_click_allowed(preset, plain_left, false),
+                "al soltar la mano vuelve la selección de siempre"
+            );
+        }
     }
 
     /// GARANTIZA (4.3): en TODOS los presets la rueda sin Ctrl PLIEGA y con
@@ -327,17 +444,17 @@ mod tests {
     /// LMB durante un gesto con MMB NO seleccionan.
     #[test]
     fn selection_click_never_conflicts_with_camera() {
-        for preset in [InputPreset::Blender, InputPreset::Maya, InputPreset::Cad] {
+        for preset in PRESETS {
             let plain_left = pointer(true, false, false, false, false);
-            assert_eq!(drag_action(preset, plain_left), CameraDragAction::None);
-            assert!(selection_click_allowed(preset, plain_left));
+            assert_eq!(drag_action(preset, plain_left, false), CameraDragAction::None);
+            assert!(selection_click_allowed(preset, plain_left, false));
             // Shift+LMB (multiselección) tampoco es cámara.
             let shift_left = pointer(true, false, false, true, false);
-            assert_eq!(drag_action(preset, shift_left), CameraDragAction::None);
-            assert!(selection_click_allowed(preset, shift_left));
+            assert_eq!(drag_action(preset, shift_left, false), CameraDragAction::None);
+            assert!(selection_click_allowed(preset, shift_left, false));
             // Alt+LMB y LMB+MMB no deben seleccionar.
-            assert!(!selection_click_allowed(preset, pointer(true, false, false, false, true)));
-            assert!(!selection_click_allowed(preset, pointer(true, true, false, false, false)));
+            assert!(!selection_click_allowed(preset, pointer(true, false, false, false, true), false));
+            assert!(!selection_click_allowed(preset, pointer(true, true, false, false, false), false));
         }
     }
 }
