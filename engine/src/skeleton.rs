@@ -41,6 +41,35 @@
 //! este módulo NUNCA hace panic. Toda entrada patológica termina en un
 //! [`SkeletonError`] explicable, incluido el caso defensivo de que el bucle de
 //! eventos no converja ([`SkeletonError::IterationLimit`]).
+//!
+//! # Límites conocidos (léelos antes de construir la Fase 5.5 encima)
+//!
+//! 1. SOLO polígonos simples SIN AGUJEROS. El straight skeleton está definido
+//!    también para polígonos con agujeros (y entonces no es un árbol, tiene
+//!    ciclos), pero ni el algoritmo ni los tests de aquí lo cubren: un agujero
+//!    entra como `NotSimple`. Si 5.4 llega a empaquetar ríos que produzcan
+//!    agujeros, esto hay que ampliarlo — no es un ajuste, es trabajo real.
+//! 2. Coste O(n³) por la decisión de recalcular eventos (ver [`Wavefront::run`]).
+//!    Correcto y determinista a escala de editor/empaquetado; no es un motor
+//!    para mallas de millones de aristas.
+//! 3. Los *vertex events* (un vértice reflejo que alcanza EXACTAMENTE un
+//!    vértice del wavefront, no el interior de una arista) se resuelven de
+//!    forma conservadora: se procesan antes los edge events y el split se
+//!    recalcula contra el frente ya fusionado. Funciona en los casos probados
+//!    (la T de la batería ES exactamente esto, con TODO el wavefront degenerando
+//!    en el mismo instante), pero no hay demostración de que la regla sea
+//!    correcta para toda configuración degenerada imaginable.
+//! 4. `offset_at` no cachea: cada llamada resimula desde t=0.
+//!
+//! # Evidencia de que los split events están completos
+//!
+//! No basta con "pasa el test de la L" (un solo vértice reflejo demuestra poco).
+//! `skeleton_test.rs` verifica, sobre peines de hasta 12 vértices reflejos
+//! enfrentados, ranuras de anchura 0.1 y profundidad 9.9, escaleras, estrellas
+//! afiladas y polígonos aleatorios, el TEOREMA de Aichholzer et al.: el straight
+//! skeleton de un polígono simple es un ÁRBOL cuyas hojas son exactamente los
+//! vértices del polígono. Un split que falte deja un ciclo; uno que sobre
+//! desconecta el grafo. Es la red de seguridad estructural del módulo.
 
 use crate::planar::RELATIVE_EPSILON;
 use nalgebra::{Point2, Vector2};

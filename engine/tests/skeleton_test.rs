@@ -398,30 +398,101 @@ fn ele_con_vertice_reflejo_produce_split_event() {
     assert_eq!(sk.arcs.len(), 9, "6 trazas + 3 arcos internos: {:?}", sk.arcs);
 }
 
-/// GARANTIZA: el split event PARTE el frente de verdad — a un tiempo posterior
-/// al split hay DOS polígonos de offset independientes, no uno.
-/// Es el oráculo independiente del test anterior: aquel mira nodos y arcos,
-/// este mira el wavefront, que es la definición del esqueleto.
+/// U con una ranura ancha y profunda: DOS vértices reflejos en (4,2) y (8,2).
+/// A diferencia de la L, aquí los dos frentes que nacen del split SOBREVIVEN un
+/// buen rato (los brazos miden 4 de ancho y no se extinguen hasta t=2), así que
+/// se pueden observar los dos a la vez. En la L el brazo derecho colapsa en el
+/// mismo instante del split y no habría nada que ver.
+fn u_shape() -> Vec<Point2<f64>> {
+    poly(&[
+        (0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (8.0, 10.0),
+        (8.0, 2.0), (4.0, 2.0), (4.0, 10.0), (0.0, 10.0),
+    ])
+}
+
+/// GARANTIZA: el split event PARTE el frente de verdad — tras él hay DOS
+/// polígonos de offset independientes donde antes había uno.
+///
+/// Es el oráculo INDEPENDIENTE del test de la L: aquel mira nodos y arcos, este
+/// mira el wavefront, que es la DEFINICIÓN del esqueleto. Un módulo que trazara
+/// bisectrices sin partir el frente devolvería aquí un único polígono
+/// autointersecado para siempre.
 #[test]
 fn tras_el_split_el_frente_de_onda_son_dos_poligonos() {
-    let l = ele();
-    // Antes del split (t < 0.5): un solo frente.
-    let before = offset_at(&l, 0.25).expect("offset válido");
-    assert_eq!(before.len(), 1, "antes del split hay UN frente: {before:?}");
-    assert_eq!(before[0].len(), 6, "el frente sigue teniendo 6 lados");
+    let u = u_shape();
 
-    // Después del split (t > 0.5): el frente izquierdo sigue vivo. El derecho
-    // colapsa exactamente en t=0.5 (su cumbre), así que a 0.75 solo queda uno.
-    let after = offset_at(&l, 0.75).expect("offset válido");
-    assert!(!after.is_empty(), "el frente izquierdo sigue vivo tras el split");
-    for f in &after {
-        assert!(area2(f) > 0.0, "todo frente de offset conserva la orientación CCW");
+    // Antes de los splits (t < 1): UN frente, con los 8 lados del original.
+    for &t in &[0.0, 0.25, 0.5, 0.75] {
+        let f = offset_at(&u, t).expect("offset válido");
+        assert_eq!(f.len(), 1, "a t={t} el frente aún no se ha partido: {f:?}");
+        assert_eq!(f[0].len(), 8, "a t={t} el frente conserva los 8 lados");
     }
 
-    // A t=1.5 el frente izquierdo también se ha extinguido: la L cabe en un
-    // disco de radio 1 (el brazo mide 2 de ancho), así que no queda nada.
-    let gone = offset_at(&l, 1.5).expect("offset válido");
-    assert!(gone.is_empty(), "a t=1.5 el wavefront ya se extinguió: {gone:?}");
+    // Los dos vértices reflejos alcanzan la arista inferior a t=1 (están a
+    // altura 2 y su bisectriz es (∓1,-1)): el frente se parte en los dos brazos.
+    for &t in &[1.0, 1.25, 1.5, 1.75] {
+        let f = offset_at(&u, t).expect("offset válido");
+        assert_eq!(f.len(), 2, "a t={t} el frente DEBE estar partido en dos: {f:?}");
+        for arm in &f {
+            assert_eq!(arm.len(), 4, "a t={t} cada brazo es un cuadrilátero");
+            assert!(area2(arm) > 0.0, "a t={t} cada brazo conserva la orientación CCW");
+        }
+        // Los brazos son disjuntos y simétricos respecto de x=6.
+        let (a0, a1) = (area2(&f[0]) / 2.0, area2(&f[1]) / 2.0);
+        assert!((a0 - a1).abs() < TOL, "a t={t} los brazos de una U simétrica miden igual");
+        let xs: Vec<f64> = f.iter().map(|arm| arm.iter().map(|p| p.x).sum::<f64>() / 4.0).collect();
+        assert!(xs[0] < 6.0 && xs[1] > 6.0, "a t={t} un brazo a cada lado del eje");
+        // ORÁCULO EXACTO: cada brazo encoge como lo haría el rectángulo 4×10
+        // que lo contiene — área (4-2t)(10-2t). Que salga el área del
+        // rectángulo no es casualidad: tras el split, el brazo queda limitado
+        // por las rectas x=0, x=4 e y=10, y las dos aristas que el split
+        // engendró abajo avanzan a 45°, aportando exactamente lo mismo que
+        // aportaría el lado y=0 del rectángulo.
+        let expected = (4.0 - 2.0 * t) * (10.0 - 2.0 * t);
+        assert!(
+            (a0 - expected).abs() < TOL,
+            "a t={t} el área de cada brazo debe ser (4-2t)(10-2t) = {expected}, es {a0}"
+        );
+    }
+
+    // Los brazos miden 4 de ancho: a t=2 se han extinguido los dos.
+    assert!(offset_at(&u, 2.0).expect("offset válido").is_empty());
+    assert!(offset_at(&u, 5.0).expect("offset válido").is_empty());
+
+    // Y la L, con un solo reflejo, también parte su frente (aunque el brazo
+    // derecho colapse en el acto): antes del split, un frente de 6 lados.
+    let before = offset_at(&ele(), 0.25).expect("offset válido");
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].len(), 6);
+}
+
+/// GARANTIZA: el esqueleto de la U es el que se dibuja a mano — dos nodos de
+/// split a t=1 y la cumbre de cada brazo entre t=2. Comprueba TIEMPOS y
+/// aristas generadoras de un caso con DOS vértices reflejos.
+#[test]
+fn la_u_produce_dos_splits_y_la_cumbre_de_cada_brazo() {
+    let u = u_shape();
+    let sk = straight_skeleton(&u).expect("la U es un polígono simple CCW");
+    assert_equidistance_invariant(&sk, "U");
+    assert_is_tree_with_polygon_leaves(&sk, "U");
+
+    // Los dos splits, simétricos respecto de x=6, a t=1.
+    for &(x, gen) in &[(3.0, [0usize, 4, 5]), (9.0, [0, 3, 4])] {
+        let id = find_node(&sk, x, 1.0);
+        assert!((sk.nodes[id].time - 1.0).abs() < TOL, "el split en x={x} ocurre a t=1");
+        assert_eq!(sk.nodes[id].generating_edges, gen.to_vec());
+        let deg = sk.arcs.iter().filter(|a| a.a == id || a.b == id).count();
+        assert_eq!(deg, 3, "el nodo de split en x={x} tiene grado 3");
+    }
+    // La cumbre de cada brazo: x=2 y x=10, de y=2 a y=8, toda a t=2 (los brazos
+    // miden 4 de ancho).
+    for &x in &[2.0, 10.0] {
+        let lo = find_node(&sk, x, 2.0);
+        let hi = find_node(&sk, x, 8.0);
+        assert!((sk.nodes[lo].time - 2.0).abs() < TOL);
+        assert!((sk.nodes[hi].time - 2.0).abs() < TOL);
+        assert!(has_arc(&sk, lo, hi), "falta la cumbre del brazo x={x}");
+    }
 }
 
 // ---------------------------------------------------------------------------
