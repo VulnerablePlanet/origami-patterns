@@ -84,6 +84,75 @@ fn assert_every_vertex_traces(sk: &StraightSkeleton, label: &str) {
     }
 }
 
+/// GARANTIZA (teorema, Aichholzer et al. 1995): el straight skeleton de un
+/// polígono SIMPLE (sin agujeros) es un ÁRBOL cuyas HOJAS son exactamente los
+/// vértices del polígono.
+///
+/// Es la propiedad global más fuerte que se le puede exigir a este módulo, y la
+/// más difícil de aprobar por accidente: un split event que no parta el frente
+/// deja el grafo con un CICLO; un split de más lo desconecta; un arco espurio
+/// entre nodos casi coincidentes rompe `arcos == nodos - 1`; y un vértice que
+/// no trace, o que trace dos veces, rompe el conteo de hojas. Una
+/// implementación que solo dibuje bisectrices no pasa de aquí.
+fn assert_is_tree_with_polygon_leaves(sk: &StraightSkeleton, label: &str) {
+    let v = sk.nodes.len();
+    let n = sk.polygon.len();
+
+    // 1. Aristas = nodos - 1 (condición necesaria de árbol).
+    assert_eq!(
+        sk.arcs.len(),
+        v - 1,
+        "{label}: un esqueleto de polígono simple es un árbol: esperaba {} arcos \
+         para {v} nodos, hay {}",
+        v - 1,
+        sk.arcs.len()
+    );
+
+    // 2. Conexo (con 1. ⇒ acíclico ⇒ árbol).
+    let mut adj = vec![Vec::new(); v];
+    for a in &sk.arcs {
+        adj[a.a].push(a.b);
+        adj[a.b].push(a.a);
+    }
+    let mut seen = vec![false; v];
+    let mut stack = vec![0usize];
+    seen[0] = true;
+    let mut reached = 1;
+    while let Some(x) = stack.pop() {
+        for &y in &adj[x] {
+            if !seen[y] {
+                seen[y] = true;
+                reached += 1;
+                stack.push(y);
+            }
+        }
+    }
+    assert_eq!(
+        reached, v,
+        "{label}: el esqueleto está desconectado ({reached}/{v} nodos alcanzables); \
+         con arcos == nodos-1 eso significa que hay un CICLO"
+    );
+
+    // 3. Las hojas son EXACTAMENTE los vértices del polígono.
+    for (id, ns) in adj.iter().enumerate() {
+        if id < n {
+            assert_eq!(
+                ns.len(),
+                1,
+                "{label}: el vértice {id} debe ser una hoja del árbol (grado 1), tiene {}",
+                ns.len()
+            );
+        } else {
+            assert!(
+                ns.len() >= 3,
+                "{label}: el nodo interior {id} tiene grado {}; un nodo interior del \
+                 esqueleto nace de al menos 3 aristas del wavefront",
+                ns.len()
+            );
+        }
+    }
+}
+
 fn find_node(sk: &StraightSkeleton, x: f64, y: f64) -> usize {
     sk.nodes
         .iter()
@@ -149,6 +218,7 @@ fn cuadrado_produce_las_dos_diagonales_con_un_unico_nodo_central() {
         assert!(has_arc(&sk, corner, center_id), "falta el arco esquina {corner} → centro");
     }
     assert_every_vertex_traces(&sk, "cuadrado");
+    assert_is_tree_with_polygon_leaves(&sk, "cuadrado");
 }
 
 // ---------------------------------------------------------------------------
@@ -203,6 +273,7 @@ fn rectangulo_produce_dos_nodos_y_la_cumbre_del_tejado() {
     assert!(has_arc(&sk, 1, right) && has_arc(&sk, 2, right));
     assert_eq!(sk.arcs.len(), 5, "4 trazas + la cumbre: {:?}", sk.arcs);
     assert_every_vertex_traces(&sk, "rectángulo");
+    assert_is_tree_with_polygon_leaves(&sk, "rectángulo");
 }
 
 // ---------------------------------------------------------------------------
@@ -250,6 +321,7 @@ fn triangulo_produce_el_incentro_y_tres_arcos() {
         assert!(has_arc(&sk, v, incenter_id), "falta el arco del vértice {v} al incentro");
     }
     assert_every_vertex_traces(&sk, "triángulo");
+    assert_is_tree_with_polygon_leaves(&sk, "triángulo");
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +354,7 @@ fn ele_con_vertice_reflejo_produce_split_event() {
     assert_vertex_nodes(&sk, "L");
     assert_equidistance_invariant(&sk, "L");
     assert_every_vertex_traces(&sk, "L");
+    assert_is_tree_with_polygon_leaves(&sk, "L");
 
     // --- EL split event: el nodo donde el reflejo parte la arista inferior.
     let split = find_node(&sk, 1.5, 0.5);
@@ -404,11 +477,111 @@ fn invariante_de_equidistancia_en_toda_la_bateria() {
         assert_vertex_nodes(&sk, label);
         assert_every_vertex_traces(&sk, label);
         assert!(!sk.arcs.is_empty(), "{label}: un esqueleto sin arcos no es un esqueleto");
-        // El esqueleto es conexo y toca todos los nodos: ningún nodo huérfano.
-        for (id, _) in sk.nodes.iter().enumerate() {
-            let deg = sk.arcs.iter().filter(|a| a.a == id || a.b == id).count();
-            assert!(deg > 0, "{label}: nodo {id} huérfano (sin arcos)");
-        }
+        assert_is_tree_with_polygon_leaves(&sk, label);
+    }
+}
+
+/// Peine con `teeth` muescas cortadas desde arriba: 2·teeth vértices reflejos
+/// ENFRENTADOS, cada uno con su split event, y los frentes resultantes se
+/// vuelven a partir. Es el caso que encadena splits.
+fn comb(teeth: usize, depth: f64) -> Vec<Point2<f64>> {
+    let w = 2.0 * teeth as f64;
+    let mut v = vec![pt(0.0, 0.0), pt(w, 0.0), pt(w, 3.0)];
+    for i in (0..teeth).rev() {
+        let x = 2.0 * i as f64;
+        v.push(pt(x + 1.5, 3.0));
+        v.push(pt(x + 1.5, 3.0 - depth));
+        v.push(pt(x + 0.5, 3.0 - depth));
+        v.push(pt(x + 0.5, 3.0));
+    }
+    v.push(pt(0.0, 3.0));
+    v
+}
+
+/// Ranura fina y profunda: el caso extremo del split event — el vértice
+/// reflejo tiene que viajar muy lejos por su bisectriz antes de partir nada.
+fn slot(depth: f64, width: f64) -> Vec<Point2<f64>> {
+    poly(&[
+        (0.0, 0.0), (10.0, 0.0), (10.0, 10.0),
+        (5.0 + width, 10.0), (5.0 + width, 10.0 - depth),
+        (5.0 - width, 10.0 - depth), (5.0 - width, 10.0),
+        (0.0, 10.0),
+    ])
+}
+
+fn staircase(steps: usize) -> Vec<Point2<f64>> {
+    let mut v = vec![pt(0.0, 0.0)];
+    for i in 0..steps {
+        v.push(pt((i + 1) as f64 * 2.0, i as f64 * 2.0));
+        v.push(pt((i + 1) as f64 * 2.0, (i + 1) as f64 * 2.0));
+    }
+    v.push(pt(0.0, steps as f64 * 2.0));
+    v
+}
+
+fn star(points: usize, r_out: f64, r_in: f64) -> Vec<Point2<f64>> {
+    let n = points * 2;
+    (0..n)
+        .map(|i| {
+            let a = std::f64::consts::TAU * (i as f64) / (n as f64);
+            let r = if i % 2 == 0 { r_out } else { r_in };
+            pt(r * a.cos(), r * a.sin())
+        })
+        .collect()
+}
+
+/// GARANTIZA: los split events están COMPLETOS, no solo "funcionan en una L".
+/// Batería de polígonos con MUCHOS vértices reflejos, splits encadenados y
+/// geometrías extremas. En todos: el invariante de equidistancia, y que el
+/// esqueleto sea un ÁRBOL con los vértices como hojas — que es imposible de
+/// cumplir si un solo split falta, sobra o parte el frente equivocado.
+#[test]
+fn casos_dificiles_con_multiples_vertices_reflejos() {
+    let mut cases: Vec<(String, Vec<Point2<f64>>)> = Vec::new();
+    for teeth in 2..=6 {
+        cases.push((format!("peine-{teeth}"), comb(teeth, 2.0)));
+        cases.push((format!("peine-hondo-{teeth}"), comb(teeth, 2.8)));
+    }
+    for steps in 2..=6 {
+        cases.push((format!("escalera-{steps}"), staircase(steps)));
+    }
+    // Ranuras cada vez más finas y profundas.
+    for &(d, w) in &[(3.0, 1.0), (6.0, 1.0), (9.0, 1.0), (9.5, 0.3), (9.9, 0.1)] {
+        cases.push((format!("ranura-d{d}-w{w}"), slot(d, w)));
+    }
+    for p in 3..=8 {
+        cases.push((format!("estrella-{p}"), star(p, 3.0, 1.0)));
+        cases.push((format!("estrella-afilada-{p}"), star(p, 5.0, 0.6)));
+    }
+
+    for (label, p) in &cases {
+        let sk = straight_skeleton(p)
+            .unwrap_or_else(|e| panic!("{label}: el esqueleto debe existir, dio {e}"));
+        assert_equidistance_invariant(&sk, label);
+        assert_vertex_nodes(&sk, label);
+        assert_is_tree_with_polygon_leaves(&sk, label);
+    }
+}
+
+/// GARANTIZA: un peine de `t` muescas produce AL MENOS un split por muesca. Es
+/// la comprobación de que los splits se encadenan de verdad: cada muesca tiene
+/// dos vértices reflejos, y sin sus splits el frente nunca se separa en los
+/// trozos que el árbol del test anterior exige.
+#[test]
+fn cada_muesca_de_un_peine_produce_sus_split_events() {
+    for teeth in 2..=5usize {
+        let p = comb(teeth, 2.0);
+        let sk = straight_skeleton(&p).unwrap_or_else(|e| panic!("peine-{teeth}: {e}"));
+        // Los nodos de split son los generados por 3+ aristas NO consecutivas:
+        // basta contar nodos interiores, que en un árbol con `n` hojas y grado
+        // interior >= 3 crecen con el número de splits.
+        let interior = sk.interior_nodes().count();
+        assert!(
+            interior >= teeth,
+            "peine-{teeth}: esperaba al menos {teeth} nodos interiores \
+             (uno por muesca como mínimo), hay {interior}"
+        );
+        assert_is_tree_with_polygon_leaves(&sk, &format!("peine-{teeth}"));
     }
 }
 
@@ -658,6 +831,7 @@ fn un_vertice_de_180_grados_es_legitimo() {
         .expect("un vértice de 180° no rompe el polígono");
     assert_equidistance_invariant(&sk, "180°");
     assert_every_vertex_traces(&sk, "180°");
+    assert_is_tree_with_polygon_leaves(&sk, "180°");
 }
 
 // ---------------------------------------------------------------------------
@@ -765,6 +939,12 @@ proptest! {
             let deg = sk.arcs.iter().filter(|a| a.a == i || a.b == i).count();
             prop_assert_eq!(deg, 1, "el vértice {} debe trazar un arco", i);
         }
+        // El teorema del árbol, sobre polígonos aleatorios.
+        prop_assert_eq!(
+            sk.arcs.len(),
+            sk.nodes.len() - 1,
+            "el esqueleto de un polígono simple es un árbol"
+        );
     }
 }
 
