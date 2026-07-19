@@ -456,11 +456,6 @@ entrada.
       con el límite declarado en el tipo), que es exactamente lo que Lang hace
       "by empirical means". Requiere además la fractura de Lang (§5.2) para los
       polígonos no convexos, que es otro algoritmo, no un caso de este.
-- [ ] 5.6 Layer ordering — exacto en instancias pequeñas, heurístico con
-      límite declarado en el resto (NP-hard, ver arriba).
-- [ ] 5.7 Box pleating / grid CP — caso particular de 5.3–5.5 sobre rejilla,
-      el más útil para el editor manual que ya existe.
-
 ### Lección de 5.5: no le preguntes a la coma flotante lo que ya sabes
 
 La proptest de la molécula cazó un CP rechazado por "pliegue colgante" en un
@@ -484,10 +479,54 @@ es convertir una certeza en una pregunta con tolerancia. Y toda tolerancia tiene
 un caso que la rompe — aquí, la astilla. Hermana de la lección de 5.1c: allí un
 comentario prometía una garantía que no se sostenía; aquí la garantía estaba
 disponible gratis y se estaba tirando a la basura.
-- [ ] 5.6 Layer ordering — exacto en instancias pequeñas, heurístico con
-      límite declarado en el resto (NP-hard, ver arriba).
+- [x] 5.6 `engine::layer_order` — orden de capas de un estado plano-plegado:
+      aproximado SIEMPRE, exacto SOLO en instancias pequeñas y con
+      certificado (NP-hard, ver arriba). Tres piezas con contratos DISTINTOS
+      y los nombres son el contrato: `approximate_layer_order` (orden del
+      pintor por profundidad media — funciona con CUALQUIER frame, no
+      certifica NADA, para render/picking); `flat_state_check` (puerta de
+      PRECONDICIÓN: coplanaridad + condiciones locales; produce el token
+      `FlatState` y es su ÚNICO constructor — se llama `flat_state_check` y
+      NO `flat_foldability_check` porque no decide plano-plegabilidad
+      global); y `exact_layer_order` (backtracking sobre las condiciones de
+      no-cruce, SOLO acepta `FlatState`: el contrato "nunca un frame
+      arbitrario al solver exacto" no es un check en runtime, es el SISTEMA
+      DE TIPOS). `MAX_FACES_EXACT = 10` declarado en el tipo de error
+      (doctrina `MAX_COUNT_DEGREE`/`MAX_LEAVES`: colgarse no es "nunca
+      panic"). HECHO (211 tests en engine, 14 nuevos).
+      LAS CONDICIONES, verificadas contra la literatura: formalización λ de
+      Justin (1997); exposición en Hull & Zakharevich, "Flat origami is
+      Turing complete" (arXiv:2309.07932) y Demaine & O'Rourke cap. 11.
+      Sobre un orden TOTAL de caras, consistencia por par y transitividad
+      salen gratis POR REPRESENTACIÓN; lo que se comprueba es "nadie
+      atraviesa una crease" (cubre taco-tortilla y los cruces transversales)
+      más las tres reglas COLINEALES (taco-taco anidados-o-disjuntos,
+      taco-tortilla, tortilla-tortilla). DECISIÓN que evita el error fácil:
+      plegada/no-plegada se decide por GEOMETRÍA del estado (mismo lado /
+      lados opuestos de la recta de la crease), NO por asignación M/V — una
+      M/V a ángulo 0 es tortilla en ESE estado.
+      ORÁCULO EXTERNO: los conteos del solver flat-folder de Jason Ku
+      (github.com/origamimagiro/flat-folder) — taco-taco 16/64,
+      taco-tortilla 4/8, tortilla-tortilla 2/4 — reproducidos EXACTOS por
+      enumeración en los tests unitarios (16 de 24 órdenes, 4 de 6, 12 de
+      24); y el fixture físico: una tira enrollada con paneles de anchos
+      DISTINTOS (con anchos iguales nada se solapa estrictamente y ninguna
+      condición dispara) tiene EXACTAMENTE 2 órdenes válidos — el apilado
+      del enrollado y su volteo — y `count_valid_layer_orders` da 2.
+      SIN SAT/ILP a propósito: una dependencia de solver hoy repetiría el
+      riesgo de determinismo por el que `packing` congeló su propio PRNG;
+      queda como extensión futura EXPLÍCITA si algún caso real supera el
+      tope. LÍMITES DECLARADOS: certificado solo hasta `MAX_FACES_EXACT`;
+      los disparadores geométricos comparten el epsilon de la coplanaridad
+      (compromiso heredado de `collision`, declarado en la cabecera).
 - [ ] 5.7 Box pleating / grid CP — caso particular de 5.3–5.5 sobre rejilla,
       el más útil para el editor manual que ya existe.
+- [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
+      previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
+      multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se
+      ELIMINA: era un modo innecesario que además hacía pan en vez de orbit.
+      (Commit 7ea9f17; esta entrada existe porque un commit que dice "Fase
+      5.8" sin entrada en el plan es un plan que miente por omisión.)
 
 Fases posteriores (esbozo, NO comprometidas): simulación física del papel
 (desarrollabilidad, flexión, elasticidad limitada, autocolisión continua) →
