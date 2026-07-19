@@ -598,8 +598,30 @@ disponible gratis y se estaba tirando a la basura.
       el cruce de chevrones M=(3s,3s) exige anchura PAR para caer en
       rejilla. 7 caras: siempre certificable. Conteo 4 con doble
       derivación (mano + engine corregido — fue este gadget el que destapó
-      el bug de 5.6, ver arriba). Pendiente: clause (NAE) de la reducción
-      y composición acotada. (234 tests, 13 de gadgets.)
+      el bug de 5.6, ver arriba). Gadget 4 (`pleat_clause`): la cláusula
+      NAE — tres pliegues (diagonal por la esquina, horizontal, vertical)
+      unidos en el núcleo L-X-M; pliega ⟺ NO todas las variables iguales
+      (Lemma 5, verificado en el PDF; 6 de 8 estados — la negación exacta
+      del split). HALLAZGO CENTRAL del gadget: ese teorema es INVISIBLE
+      para el check local — el estado all-equal admite una asignación del
+      núcleo que pasa el crimp COMPLETO en L, X y M (derivado a mano por
+      crimping, confirmado por el engine): la contradicción del paper es
+      λ cíclica entre las tres caras grandes, global por naturaleza. Eso
+      motivó el PUENTE de 5.6 que faltaba entre los dos certificados
+      parciales: `enumerate_valid_layer_orders` (la enumeración ES el
+      conteo) + `induced_assignment` (la asignación M/V que cada orden
+      REALIZA: una crease plegada es valle si su cara boca arriba queda
+      debajo — solo la pareja {asignación, negación} es intrínseca, como
+      en el papel real). Con el puente, el teorema se OBSERVA: 8 órdenes
+      → 8 asignaciones distintas cerradas bajo negación = 6 estados NAE
+      (exactamente todos menos los 2 all-equal; la Fig. 4 canónica es uno
+      de los inducidos) + 2 plegados WRAP (diagonal y horizontal en
+      espiral: legítimos del CP suelto, fuera de la codificación de
+      variables del paper). Cada asignación inducida pasa el check local:
+      los certificados parciales son coherentes. La variable diagonal mide
+      √2·w — el factor √2 del Teorema 2 del paper, visible como
+      conservación del desplazamiento. Pendiente: composición acotada de
+      gadgets. (242 tests: 18 de gadgets, 3 del puente.)
 - [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
       previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
       multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se

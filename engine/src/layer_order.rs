@@ -26,6 +26,17 @@
 //!   (mismo tope). Existe por lo mismo que
 //!   `flat_fold::count_flat_foldable_assignments`: los conteos son lo que
 //!   los tests pueden contrastar contra la literatura.
+//! - [`enumerate_valid_layer_orders`] — los órdenes en sí (mismo tope y
+//!   mismas condiciones). El conteo dice CUÁNTOS plegados admite la
+//!   isometría; para leer QUÉ hace cada uno hacen falta los órdenes.
+//! - [`induced_assignment`] — la asignación M/V que un orden REALIZA. Es
+//!   el puente declarado entre los dos certificados parciales: el
+//!   certificado de capas es ciego a M/V (avala la isometría) y el check
+//!   local es ciego a las capas (avala la asignación); leer la asignación
+//!   inducida por cada orden válido es la única composición honesta de
+//!   ambos que este módulo ofrece. La motivó el gadget clause de 5.7b: su
+//!   teorema NAE es INVISIBLE para el check local (el estado all-equal
+//!   pasa crimp en los tres vértices) y solo se observa aquí.
 //!
 //! Decidir plano-plegabilidad GLOBAL es NP-hard (Bern & Hayes, "The
 //! complexity of flat origami", SODA '96) y el orden de capas hereda esa
@@ -160,6 +171,12 @@ pub enum LayerOrderError {
     /// con la geometría dada. No es un fallo del solver: es el veredicto.
     #[error("ningún orden de capas satisface las condiciones de no-cruce")]
     NoValidOrder,
+    /// El certificado no es de este CP: `layer_of_face` no cuadra con el
+    /// número de caras. Un certificado del CP correcto pero de OTRO estado
+    /// plano no es detectable — el contrato de [`induced_assignment`] lo
+    /// declara.
+    #[error("certificado de otro CP: {layers} capas para {faces} caras")]
+    CertificateMismatch { layers: usize, faces: usize },
 }
 
 /// Por qué el frame no es un estado plano. Datos para EXPLICAR, no un
@@ -463,6 +480,172 @@ pub fn count_valid_layer_orders(
     Ok(count_orders(&geometry, &mut stack, &mut used, n))
 }
 
+/// Enumera TODOS los órdenes totales de capas válidos del estado plano.
+///
+/// Mismo tope y mismas condiciones que [`count_valid_layer_orders`] (la
+/// longitud del resultado ES ese conteo); recorre el mismo árbol podado,
+/// así que el coste en tiempo es el del contador y la memoria queda
+/// acotada por `count · n_caras` (con el tope de caras declarado). El
+/// orden de la lista es determinista: lexicográfico por `FaceId` de abajo
+/// hacia arriba, con el testigo de [`exact_layer_order`] siempre primero.
+///
+/// El conjunto es cerrado bajo inversión (leer el modelo desde el otro
+/// lado del papel también es un plegado); la asignación inducida del orden
+/// invertido es la negación M↔V — ver [`induced_assignment`].
+pub fn enumerate_valid_layer_orders(
+    cp: &CreasePattern,
+    flat: &FlatState,
+) -> Result<Vec<LayerCertificate>, LayerOrderError> {
+    let n = cp.faces.len();
+    if n > MAX_FACES_EXACT {
+        return Err(LayerOrderError::TooManyFaces {
+            count: n,
+            limit: MAX_FACES_EXACT,
+        });
+    }
+    if n == 0 {
+        return Ok(vec![LayerCertificate {
+            layer_of_face: Vec::new(),
+        }]);
+    }
+    let geometry = ConstraintSet::build(cp, flat);
+    let mut stack: Vec<FaceId> = Vec::with_capacity(n);
+    let mut used = vec![false; n];
+    let mut out = Vec::new();
+    collect_orders(&geometry, &mut stack, &mut used, n, &mut out);
+    Ok(out)
+}
+
+/// Asignación M/V INDUCIDA por un orden de capas sobre un estado plano.
+///
+/// El puente entre los dos certificados parciales de la fase: el
+/// certificado de capas avala la ISOMETRÍA y es ciego a M/V; el check
+/// local avala la asignación y es ciego a las capas. Esta función lee del
+/// orden la única asignación que ese plegado realiza físicamente: una
+/// crease plegada (taco) es VALLE si su cara boca arriba (la que conserva
+/// la orientación CCW en la proyección del estado) queda DEBAJO de la
+/// otra, y MONTAÑA si queda encima. "Arriba" es el lado positivo del plano
+/// que ajustó [`flat_state_check`]: mirar el modelo desde el otro lado
+/// invierte el orden Y niega la asignación a la vez — solo la pareja
+/// {asignación, negación} es intrínseca, igual que en el papel real.
+///
+/// Salida posicional con `cp.creases`. `Border` queda `Border`. Queda
+/// `Flat` lo que este estado NO pliega: crease con las dos caras a lados
+/// opuestos de su recta (tortilla — una M/V a ángulo 0 cae aquí),
+/// degenerada en la proyección (sin área que leer) o sin exactamente dos
+/// caras adyacentes; fingir una M/V ahí sería mentir.
+///
+/// El único error detectable es un certificado de otro CP (longitud). Un
+/// certificado del CP correcto pero inválido para ESTE estado produce una
+/// lectura consistente pero sin significado físico: la función confía en
+/// que el certificado venga de [`exact_layer_order`] o de
+/// [`enumerate_valid_layer_orders`] sobre el mismo estado.
+pub fn induced_assignment(
+    cp: &CreasePattern,
+    flat: &FlatState,
+    cert: &LayerCertificate,
+) -> Result<Vec<CreaseAssignment>, LayerOrderError> {
+    if cert.layer_of_face.len() != cp.faces.len() {
+        return Err(LayerOrderError::CertificateMismatch {
+            layers: cert.layer_of_face.len(),
+            faces: cp.faces.len(),
+        });
+    }
+    let eps = flat.tolerance;
+    let induced = cp
+        .creases
+        .iter()
+        .map(|crease| {
+            if crease.assignment == CreaseAssignment::Border {
+                return CreaseAssignment::Border;
+            }
+            let adjacent = faces_adjacent_to_edge(cp, crease.v0, crease.v1);
+            let [a, b] = adjacent[..] else {
+                return CreaseAssignment::Flat;
+            };
+            let s0 = flat.positions_2d[crease.v0];
+            let s1 = flat.positions_2d[crease.v1];
+            let da = dominant_side(cp, flat, a, &s0, &s1);
+            let db = dominant_side(cp, flat, b, &s0, &s1);
+            if da.abs() <= eps || db.abs() <= eps || da.signum() != db.signum() {
+                return CreaseAssignment::Flat;
+            }
+            let (oa, ob) = (
+                folded_signed_area(cp, flat, a),
+                folded_signed_area(cp, flat, b),
+            );
+            if oa == 0.0 || ob == 0.0 || oa.signum() == ob.signum() {
+                // Dos caras del mismo lado de la crease con la MISMA
+                // orientación no salen de ninguna reflexión: geometría que
+                // un estado plano de verdad no produce.
+                return CreaseAssignment::Flat;
+            }
+            let (up, down) = if oa > 0.0 { (a, b) } else { (b, a) };
+            if cert.layer_of_face[up] < cert.layer_of_face[down] {
+                CreaseAssignment::Valley
+            } else {
+                CreaseAssignment::Mountain
+            }
+        })
+        .collect();
+    Ok(induced)
+}
+
+/// Área con signo del polígono de la cara en la proyección del estado:
+/// positiva = conserva la orientación CCW del CP (cara boca arriba en la
+/// proyección), negativa = la cara quedó volteada por un número impar de
+/// reflexiones.
+fn folded_signed_area(cp: &CreasePattern, flat: &FlatState, face: FaceId) -> f64 {
+    let vs = &cp.faces[face].vertices;
+    let mut acc = 0.0;
+    for k in 0..vs.len() {
+        let a = flat.positions_2d[vs[k]];
+        let b = flat.positions_2d[vs[(k + 1) % vs.len()]];
+        acc += a.x * b.y - a.y * b.x;
+    }
+    acc / 2.0
+}
+
+/// Caras que tienen el segmento `v0`-`v1` como arista (en cualquier
+/// sentido). Criterio compartido por [`ConstraintSet::build`] y
+/// [`induced_assignment`]: la adyacencia es del CP, no del estado.
+fn faces_adjacent_to_edge(cp: &CreasePattern, v0: VertexId, v1: VertexId) -> Vec<FaceId> {
+    let mut adjacent = Vec::new();
+    for (fi, face) in cp.faces.iter().enumerate() {
+        let vs = &face.vertices;
+        let has_edge = (0..vs.len()).any(|k| {
+            let a = vs[k];
+            let b = vs[(k + 1) % vs.len()];
+            (a == v0 && b == v1) || (a == v1 && b == v0)
+        });
+        if has_edge {
+            adjacent.push(fi);
+        }
+    }
+    adjacent
+}
+
+/// Lado de la cara respecto de la recta orientada `s0 → s1` en la
+/// proyección: el voto lo da su vértice de mayor |distancia con signo|
+/// (los vértices sobre la crease no votan). |resultado| ≤ eps ⇒ la cara es
+/// degenerada respecto de esa recta.
+fn dominant_side(
+    cp: &CreasePattern,
+    flat: &FlatState,
+    face: FaceId,
+    s0: &Point2<f64>,
+    s1: &Point2<f64>,
+) -> f64 {
+    let mut best = 0.0f64;
+    for &v in &cp.faces[face].vertices {
+        let d = orient2(s0, s1, &flat.positions_2d[v]);
+        if d.abs() > best.abs() {
+            best = d;
+        }
+    }
+    best
+}
+
 fn find_order(g: &ConstraintSet, stack: &mut Vec<FaceId>, used: &mut [bool], n: usize) -> bool {
     if stack.len() == n {
         return true;
@@ -500,6 +683,35 @@ fn count_orders(g: &ConstraintSet, stack: &mut Vec<FaceId>, used: &mut [bool], n
         stack.pop();
     }
     total
+}
+
+fn collect_orders(
+    g: &ConstraintSet,
+    stack: &mut Vec<FaceId>,
+    used: &mut [bool],
+    n: usize,
+    out: &mut Vec<LayerCertificate>,
+) {
+    if stack.len() == n {
+        let mut layer_of_face = vec![0usize; n];
+        for (layer, &f) in stack.iter().enumerate() {
+            layer_of_face[f] = layer;
+        }
+        out.push(LayerCertificate { layer_of_face });
+        return;
+    }
+    for f in 0..n {
+        if used[f] {
+            continue;
+        }
+        stack.push(f);
+        used[f] = true;
+        if prefix_consistent(g, stack) {
+            collect_orders(g, stack, used, n, out);
+        }
+        used[f] = false;
+        stack.pop();
+    }
 }
 
 /// Comprueba las condiciones que la ÚLTIMA cara colocada puede haber roto.
@@ -616,40 +828,19 @@ impl ConstraintSet {
         // signo| a la recta (los vértices sobre la crease no votan);
         // todo |d| ≤ eps → degenerada, se ignora (sin área no hay
         // condición que imponer).
-        let side_of = |face: FaceId, s0: &Point2<f64>, s1: &Point2<f64>| -> f64 {
-            let mut best = 0.0f64;
-            for &v in &cp.faces[face].vertices {
-                let d = orient2(s0, s1, &flat.positions_2d[v]);
-                if d.abs() > best.abs() {
-                    best = d;
-                }
-            }
-            best
-        };
         let mut state_creases: Vec<StateCrease> = Vec::new();
         for (ci, crease) in cp.creases.iter().enumerate() {
             if crease.assignment == CreaseAssignment::Border {
                 continue;
             }
-            let mut adjacent: Vec<FaceId> = Vec::new();
-            for (fi, face) in cp.faces.iter().enumerate() {
-                let vs = &face.vertices;
-                let has_edge = (0..vs.len()).any(|k| {
-                    let a = vs[k];
-                    let b = vs[(k + 1) % vs.len()];
-                    (a == crease.v0 && b == crease.v1) || (a == crease.v1 && b == crease.v0)
-                });
-                if has_edge {
-                    adjacent.push(fi);
-                }
-            }
+            let adjacent = faces_adjacent_to_edge(cp, crease.v0, crease.v1);
             if adjacent.len() != 2 {
                 continue;
             }
             let s0 = flat.positions_2d[crease.v0];
             let s1 = flat.positions_2d[crease.v1];
-            let da = side_of(adjacent[0], &s0, &s1);
-            let db = side_of(adjacent[1], &s0, &s1);
+            let da = dominant_side(cp, flat, adjacent[0], &s0, &s1);
+            let db = dominant_side(cp, flat, adjacent[1], &s0, &s1);
             if da.abs() <= eps || db.abs() <= eps {
                 continue;
             }
@@ -709,8 +900,8 @@ impl ConstraintSet {
                         // Mismo lado → tacos anidados o disjuntos. Lado del
                         // taco: signo de cualquiera de sus caras respecto a
                         // la recta común (la de `a`).
-                        let sa = side_of(a.face_plus, &p0, &p1);
-                        let sb = side_of(b.face_plus, &p0, &p1);
+                        let sa = dominant_side(cp, flat, a.face_plus, &p0, &p1);
+                        let sb = dominant_side(cp, flat, b.face_plus, &p0, &p1);
                         if sa.signum() == sb.signum() {
                             taco_taco.push((a.face_plus, a.face_minus, b.face_plus, b.face_minus));
                         }
@@ -720,9 +911,11 @@ impl ConstraintSet {
                         // La cara de la tortilla al lado del taco no puede
                         // quedar entre las dos caras del taco.
                         let (taco, tort) = if a.folded { (a, b) } else { (b, a) };
-                        let taco_side = side_of(taco.face_plus, &p0, &p1);
+                        let taco_side = dominant_side(cp, flat, taco.face_plus, &p0, &p1);
                         let tort_face_on_taco_side =
-                            if side_of(tort.face_plus, &p0, &p1).signum() == taco_side.signum() {
+                            if dominant_side(cp, flat, tort.face_plus, &p0, &p1).signum()
+                                == taco_side.signum()
+                            {
                                 tort.face_plus
                             } else {
                                 tort.face_minus
@@ -732,7 +925,7 @@ impl ConstraintSet {
                     (false, false) => {
                         // Hojas continuas: emparejar por lado RESPECTO A LA
                         // MISMA recta orientada (la de `a`).
-                        let (bp, bm) = if side_of(b.face_plus, &p0, &p1) > 0.0 {
+                        let (bp, bm) = if dominant_side(cp, flat, b.face_plus, &p0, &p1) > 0.0 {
                             (b.face_plus, b.face_minus)
                         } else {
                             (b.face_minus, b.face_plus)
@@ -899,6 +1092,133 @@ fn orient2(a: &Point2<f64>, b: &Point2<f64>, c: &Point2<f64>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cp::{Crease, Face, Vertex};
+    use crate::fold_state::FoldState;
+
+    /// Pliegue de libro: papel [0,2]×[0,1] con una crease vertical en x=1,
+    /// la mitad derecha plegada sobre la izquierda. Sin vértices
+    /// interiores: la puerta local es trivial y el fixture aísla el
+    /// contrato de capas.
+    fn book_fold() -> (CreasePattern, FoldFrame) {
+        let v = |x: f64, y: f64| Vertex {
+            position: Point2::new(x, y),
+            is_boundary: true,
+        };
+        let vertices = vec![
+            v(0.0, 0.0),
+            v(1.0, 0.0),
+            v(2.0, 0.0),
+            v(0.0, 1.0),
+            v(1.0, 1.0),
+            v(2.0, 1.0),
+        ];
+        let crease = |v0: usize, v1: usize, assignment: CreaseAssignment| Crease {
+            v0,
+            v1,
+            assignment,
+            target_fold_angle: 0.0,
+        };
+        let mut creases = vec![crease(1, 4, CreaseAssignment::Valley)];
+        for (v0, v1) in [(0, 1), (1, 2), (2, 5), (5, 4), (4, 3), (3, 0)] {
+            creases.push(crease(v0, v1, CreaseAssignment::Border));
+        }
+        let faces = vec![
+            Face {
+                vertices: vec![0, 1, 4, 3],
+            },
+            Face {
+                vertices: vec![1, 2, 5, 4],
+            },
+        ];
+        let fold_angles = creases.iter().map(|_| 0.0).collect();
+        // Plegado: la mitad derecha refleja sobre x=1 (x' = 2 - x).
+        let folded = [
+            (0.0, 0.0),
+            (1.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 1.0),
+            (1.0, 1.0),
+            (0.0, 1.0),
+        ];
+        let positions = folded
+            .iter()
+            .map(|&(x, y)| Point3::new(x, y, 0.0))
+            .collect();
+        (
+            CreasePattern {
+                vertices,
+                creases,
+                faces,
+            },
+            FoldFrame {
+                state: FoldState { fold_angles },
+                positions,
+            },
+        )
+    }
+
+    /// La enumeración ES el conteo, con el testigo del solver el primero:
+    /// el pliegue de libro admite exactamente los 2 órdenes (f1 encima o
+    /// debajo de f0).
+    #[test]
+    fn enumerate_matches_count_and_contains_witness() {
+        let (cp, frame) = book_fold();
+        let flat = flat_state_check(&cp, &frame, 1e-9).expect("estado plano");
+        let orders = enumerate_valid_layer_orders(&cp, &flat).expect("bajo el tope");
+        assert_eq!(
+            orders.len(),
+            count_valid_layer_orders(&cp, &flat).expect("bajo el tope")
+        );
+        assert_eq!(orders.len(), 2);
+        let witness = exact_layer_order(&cp, &flat).expect("hay orden");
+        assert_eq!(orders[0], witness);
+    }
+
+    /// El puente orden → asignación: un orden induce el valle (cara boca
+    /// arriba debajo), el orden invertido induce la negación (montaña), y
+    /// las Border quedan Border. Que la pareja {V, M} aparezca completa es
+    /// lo intrínseco; cuál es cuál depende del lado desde el que se mira.
+    #[test]
+    fn induced_assignment_reads_book_fold_as_valley_and_mountain() {
+        let (cp, frame) = book_fold();
+        let flat = flat_state_check(&cp, &frame, 1e-9).expect("estado plano");
+        let orders = enumerate_valid_layer_orders(&cp, &flat).expect("bajo el tope");
+        let induced: Vec<CreaseAssignment> = orders
+            .iter()
+            .map(|cert| induced_assignment(&cp, &flat, cert).expect("mismo CP")[0])
+            .collect();
+        let mut sorted = induced.clone();
+        sorted.sort_by_key(|a| format!("{a:?}"));
+        assert_eq!(
+            sorted,
+            vec![CreaseAssignment::Mountain, CreaseAssignment::Valley]
+        );
+        for cert in &orders {
+            let full = induced_assignment(&cp, &flat, cert).expect("mismo CP");
+            for (crease, assignment) in cp.creases.iter().zip(&full).skip(1) {
+                assert_eq!(crease.assignment, CreaseAssignment::Border);
+                assert_eq!(*assignment, CreaseAssignment::Border);
+            }
+        }
+    }
+
+    /// Un certificado de otro CP se detecta por longitud; es el ÚNICO caso
+    /// detectable y el contrato lo declara.
+    #[test]
+    fn induced_assignment_rejects_foreign_certificate() {
+        let (cp, frame) = book_fold();
+        let flat = flat_state_check(&cp, &frame, 1e-9).expect("estado plano");
+        let foreign = LayerCertificate {
+            layer_of_face: vec![0, 1, 2],
+        };
+        assert!(matches!(
+            induced_assignment(&cp, &flat, &foreign),
+            Err(LayerOrderError::CertificateMismatch {
+                layers: 3,
+                faces: 2
+            })
+        ));
+    }
 
     /// Regresión del bug destapado por el gadget split (5.7b): un segmento
     /// COLINEAL con la costura del abanico está dentro del polígono, pero

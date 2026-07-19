@@ -620,6 +620,187 @@ pub fn pleat_split(
     ))
 }
 
+// ===========================================================================
+// 5.7b — Gadget 4 del catálogo: clause (NAE, la negación exacta del split)
+// ===========================================================================
+
+/// Error de construcción del gadget clause.
+#[derive(Debug, Error)]
+pub enum ClauseGadgetError {
+    /// `width` 0: sin anchura no hay pliegues que unir.
+    #[error("width 0: los pliegues de la cláusula no existen")]
+    ZeroWidth,
+    /// `pitch` no finito o ≤ 0 (mismo criterio que el check de clase).
+    #[error("pitch de rejilla inutilizable: {pitch}")]
+    InvalidPitch { pitch: f64 },
+}
+
+/// CP + estado plano-plegado de una CLÁUSULA: tres pliegues — diagonal
+/// entrando por la esquina `(0,0)`, horizontal saliendo por la derecha,
+/// vertical saliendo por arriba — unidos en un núcleo con triángulo
+/// `L-X-M`. Es el gadget NAE (not-all-equal) de la reducción NAE3-SAT de
+/// Akitaya et al. (JCDCGG 2015, Fig. 4), transcrito de la figura (colores:
+/// azul ↦ valle, rojo ↦ montaña; la figura se lee con el eje y del motor,
+/// y la validez es invariante bajo esa reflexión: plegar desde el reverso
+/// niega y refleja a la vez) y verificado por derivación completa del mapa
+/// de plegado: los ciclos alrededor de `L`, `X` y `M` cierran.
+///
+/// El teorema del clause (Lemma 5 del paper, verificado sobre el PDF):
+/// pliega plano SI Y SOLO SI sus tres variables NO son todas iguales — 6
+/// de las 8 combinaciones, la negación exacta del split. Y aquí está el
+/// hallazgo que este gadget deja en el catálogo: ese teorema es INVISIBLE
+/// para el check local. El estado all-equal admite una asignación de las
+/// creases del núcleo que pasa la caracterización completa por vértice
+/// (crimp) en `L`, `X` y `M` — derivado a mano por crimping y confirmado
+/// por el engine en tests. La prueba del paper usa consistencia,
+/// transitividad y antisimetría de λ entre las TRES caras grandes, que se
+/// solapan mutuamente plegadas: all-equal = orden cíclico = contradicción
+/// GLOBAL de capas acoplada a M/V, que ningún vértice ve por sí solo.
+///
+/// Por eso el teorema se OBSERVA con el puente de 5.6 que este gadget
+/// motivó: `enumerate_valid_layer_orders` + `induced_assignment`. La
+/// isometría admite exactamente 8 órdenes, que inducen 8 asignaciones
+/// distintas cerradas bajo negación: 6 con las tres variables en forma de
+/// pliegue (M/V opuestas) que proyectan sobre EXACTAMENTE los 6 estados
+/// NAE — los 2 all-equal no los induce ningún orden, aunque el check
+/// local los acepte — y 2 plegados WRAP (diagonal y horizontal enrollan
+/// en espiral en vez de zigzag): plegados legítimos del CP suelto, fuera
+/// de la codificación de variables del paper (allí la forma de pliegue la
+/// imponen los gadgets variable vecinos). Dos certificados parciales, y
+/// la única composición honesta pasa por leer los órdenes.
+///
+/// Geometría (unidades de rejilla, `w = width`): papel `[0,4w]²`; unión
+/// `L=(w,w)`, `X=(3w,w)`, `M=(2w,2w)`; los pliegues horizontal y vertical
+/// tienen anchura `w` y el diagonal `√2·w` — el factor `√2` con el que el
+/// Teorema 2 del paper conecta variables de cláusulas, visible aquí como
+/// conservación del desplazamiento: el horizontal desplaza `(0,2w)`, el
+/// vertical `(2w,0)` y el diagonal la diferencia `(−2w,2w)`, de módulo
+/// `2·√2·w`. 7 caras ≤ `MAX_FACES_EXACT`: siempre alcanza certificado.
+pub fn pleat_clause(
+    width: u32,
+    pitch: f64,
+) -> Result<(CreasePattern, FoldFrame), ClauseGadgetError> {
+    if width == 0 {
+        return Err(ClauseGadgetError::ZeroWidth);
+    }
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return Err(ClauseGadgetError::InvalidPitch { pitch });
+    }
+    let s = width as f64 * pitch;
+    // Vértices en orden fila-mayor por (y, x). Interiores: L(3), X(4), M(6).
+    let raw = [
+        (0.0, 0.0, true),  // 0  esquina: entrada diagonal
+        (2.0, 0.0, true),  // 1  diagonal interior
+        (4.0, 0.0, true),  // 2
+        (1.0, 1.0, false), // 3  L
+        (3.0, 1.0, false), // 4  X
+        (4.0, 1.0, true),  // 5  salida H inferior
+        (2.0, 2.0, false), // 6  M
+        (4.0, 2.0, true),  // 7  salida H superior
+        (0.0, 4.0, true),  // 8
+        (1.0, 4.0, true),  // 9  salida V izquierda
+        (2.0, 4.0, true),  // 10 salida V derecha
+        (4.0, 4.0, true),  // 11
+    ];
+    let vertices: Vec<Vertex> = raw
+        .iter()
+        .map(|&(x, y, boundary)| Vertex {
+            position: Point2::new(x * s, y * s),
+            is_boundary: boundary,
+        })
+        .collect();
+    use CreaseAssignment::{Border, Mountain, Valley};
+    // Interiores primero (colores de la Fig. 4), borde después.
+    let interior: [(usize, usize, CreaseAssignment); 9] = [
+        (0, 3, Valley),   // 0 variable diagonal, crease exterior (esquina)
+        (1, 4, Mountain), // 1 variable diagonal, crease interior
+        (3, 4, Valley),   // 2 L-X: techo del triángulo
+        (4, 5, Mountain), // 3 variable horizontal, crease inferior
+        (3, 6, Valley),   // 4 chevrón L-M
+        (4, 6, Mountain), // 5 chevrón X-M
+        (6, 7, Valley),   // 6 variable horizontal, crease superior
+        (3, 9, Mountain), // 7 variable vertical, crease izquierda
+        (6, 10, Valley),  // 8 variable vertical, crease derecha
+    ];
+    let border: [(usize, usize); 9] = [
+        (0, 1),
+        (1, 2),
+        (2, 5),
+        (5, 7),
+        (7, 11),
+        (11, 10),
+        (10, 9),
+        (9, 8),
+        (8, 0),
+    ];
+    let mut creases: Vec<Crease> = interior
+        .iter()
+        .map(|&(v0, v1, assignment)| Crease {
+            v0,
+            v1,
+            assignment,
+            target_fold_angle: match assignment {
+                Valley => PI,
+                Mountain => -PI,
+                _ => 0.0,
+            },
+        })
+        .collect();
+    creases.extend(border.iter().map(|&(v0, v1)| Crease {
+        v0,
+        v1,
+        assignment: Border,
+        target_fold_angle: 0.0,
+    }));
+    // Caras CCW: oeste, pliegue diagonal, sur, triángulo, este, norte, NE.
+    let faces = [
+        vec![0, 3, 9, 8],
+        vec![0, 1, 4, 3],
+        vec![1, 2, 5, 4],
+        vec![3, 4, 6],
+        vec![4, 5, 7, 6],
+        vec![3, 6, 10, 9],
+        vec![6, 7, 11, 10],
+    ]
+    .into_iter()
+    .map(|vertices| Face { vertices })
+    .collect();
+    let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
+    // Posiciones plegadas del mapa por caras (F_NE identidad; oeste
+    // traslada (2w,0), sur (0,2w), este refleja en y=2w, norte en x=2w,
+    // triángulo (x,y) ↦ (4w−y,x), diagonal (x,y) ↦ (2w+y,x)). Los ciclos
+    // alrededor de L, X y M cierran — y `flat_state_check` lo re-verifica.
+    let folded = [
+        (2.0, 0.0), // 0
+        (2.0, 2.0), // 1  cae sobre M
+        (4.0, 2.0), // 2  cae sobre v7
+        (3.0, 1.0), // 3  L
+        (3.0, 3.0), // 4  X
+        (4.0, 3.0), // 5
+        (2.0, 2.0), // 6  M (fijo)
+        (4.0, 2.0), // 7  (fijo)
+        (2.0, 4.0), // 8  cae sobre v10
+        (3.0, 4.0), // 9
+        (2.0, 4.0), // 10 (fijo)
+        (4.0, 4.0), // 11 (fijo)
+    ];
+    let positions: Vec<Point3<f64>> = folded
+        .iter()
+        .map(|&(x, y)| Point3::new(x * s, y * s, 0.0))
+        .collect();
+    Ok((
+        CreasePattern {
+            vertices,
+            creases,
+            faces,
+        },
+        FoldFrame {
+            state: FoldState { fold_angles },
+            positions,
+        },
+    ))
+}
+
 /// Comprueba la pertenencia del CP a la clase box pleating sobre la
 /// rejilla de paso `pitch`.
 ///

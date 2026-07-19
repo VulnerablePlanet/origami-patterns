@@ -9,13 +9,15 @@
 //! toda afirmación pasa por los validadores de las otras fases.
 
 use engine::box_pleating::{
-    accordion_strip, box_pleating_check, pleat_crossover, pleat_split, BoxPleatingError,
-    BoxPleatingViolation, CrossoverGadgetError, SplitGadgetError, StripGadgetError,
+    accordion_strip, box_pleating_check, pleat_clause, pleat_crossover, pleat_split,
+    BoxPleatingError, BoxPleatingViolation, ClauseGadgetError, CrossoverGadgetError,
+    SplitGadgetError, StripGadgetError,
 };
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::flat_fold::local_flat_foldability_check;
 use engine::layer_order::{
-    count_valid_layer_orders, exact_layer_order, flat_state_check, LayerOrderError, MAX_FACES_EXACT,
+    count_valid_layer_orders, enumerate_valid_layer_orders, exact_layer_order, flat_state_check,
+    induced_assignment, LayerOrderError, MAX_FACES_EXACT,
 };
 use nalgebra::Point2;
 
@@ -539,4 +541,224 @@ fn accordion_strip_rejects_degenerate_inputs() {
         accordion_strip(&[1], 1, f64::NAN),
         Err(StripGadgetError::InvalidPitch { .. })
     ));
+}
+
+// ===========================================================================
+// 5.7b — Gadget 4: clause (NAE)
+// ===========================================================================
+
+/// Índices posicionales de las creases interiores del clause, para leer
+/// los tests: [D1, D2, techo L-X, H inferior, chevrón L-M, chevrón X-M,
+/// H superior, V izquierda, V derecha]. Las variables son las parejas
+/// diagonal (0,1), horizontal (3,6) y vertical (7,8); el resto es el
+/// núcleo de la unión.
+const CLAUSE_DIAG: (usize, usize) = (0, 1);
+const CLAUSE_HORIZ: (usize, usize) = (3, 6);
+const CLAUSE_VERT: (usize, usize) = (7, 8);
+
+/// El clause pasa TODOS los validadores de las otras fases: clase box
+/// pleating, condiciones locales, estado plano y certificado de capas. El
+/// conteo es 8 y su estructura completa (6 estados NAE + 2 wraps, cerrada
+/// bajo negación) la certifica el test del teorema; aquí queda el número
+/// y el testigo determinista del solver.
+#[test]
+fn clause_is_certified_by_the_other_phases() {
+    let (cp, frame) = pleat_clause(1, 0.5).expect("clause 1×0.5 construye");
+    box_pleating_check(&cp, 0.5, TOL).expect("el clause es box pleating por construcción");
+    local_flat_foldability_check(&cp, TOL).expect("asignación canónica localmente plegable");
+    let flat = flat_state_check(&cp, &frame, TOL).expect("el estado plegado es plano");
+    assert_eq!(
+        count_valid_layer_orders(&cp, &flat).expect("7 caras ≤ tope"),
+        8
+    );
+    let cert = exact_layer_order(&cp, &flat).expect("hay orden válido");
+    assert_eq!(cert.layer_of_face, vec![0, 3, 4, 2, 5, 1, 6]);
+}
+
+/// El teorema NAE del clause (Lemma 5 de Akitaya et al.), OBSERVADO con el
+/// puente de 5.6: los 8 órdenes válidos inducen 8 asignaciones distintas y
+/// cerradas bajo negación; las 6 con forma de pliegue en las tres
+/// variables proyectan sobre EXACTAMENTE los 6 estados not-all-equal, y
+/// las 2 restantes son la pareja wrap (diagonal y horizontal enrollan en
+/// espiral — plegados legítimos del CP suelto, fuera de la codificación de
+/// variables). Cada asignación inducida pasa además el check local: los
+/// dos certificados parciales son coherentes entre sí.
+///
+/// La calibración de "all-equal" no es la letra ingenua de la primera
+/// crease: leyendo λ entre las tres caras grandes (que se solapan
+/// mutuamente plegadas), los dos estados cíclicos — los all-equal del
+/// paper — caen en (D1, H_inf, V_izq) = (M, M, V) y (V, V, M). Son
+/// exactamente los dos que ningún orden induce.
+#[test]
+fn clause_theorem_orders_induce_exactly_the_six_nae_states() {
+    let (cp, frame) = pleat_clause(1, 1.0).expect("construye");
+    let flat = flat_state_check(&cp, &frame, TOL).expect("estado plano");
+    let orders = enumerate_valid_layer_orders(&cp, &flat).expect("7 caras ≤ tope");
+    assert_eq!(orders.len(), 8);
+
+    let induced: Vec<Vec<CreaseAssignment>> = orders
+        .iter()
+        .map(|cert| induced_assignment(&cp, &flat, cert).expect("certificado propio"))
+        .collect();
+
+    // Coherencia entre certificados parciales: la asignación que REALIZA
+    // cada orden válido pasa el check local al escribirla en el CP.
+    for assignment in &induced {
+        let mut realized = cp.clone();
+        for (crease, &a) in realized.creases.iter_mut().zip(assignment) {
+            crease.assignment = a;
+        }
+        local_flat_foldability_check(&realized, TOL)
+            .expect("toda asignación inducida es localmente plegable");
+    }
+
+    // Cerrado bajo negación: leer el modelo desde el otro lado del papel.
+    let negate = |a: &Vec<CreaseAssignment>| -> Vec<CreaseAssignment> {
+        a.iter()
+            .map(|&x| match x {
+                CreaseAssignment::Mountain => CreaseAssignment::Valley,
+                CreaseAssignment::Valley => CreaseAssignment::Mountain,
+                other => other,
+            })
+            .collect()
+    };
+    for assignment in &induced {
+        assert!(
+            induced.contains(&negate(assignment)),
+            "falta la negación de {assignment:?}"
+        );
+    }
+
+    // Partición: pliegue propio (M/V opuestas en las tres variables) o wrap.
+    let is_pleat = |a: &Vec<CreaseAssignment>, (lo, hi): (usize, usize)| a[lo] != a[hi];
+    let (pleats, wraps): (Vec<_>, Vec<_>) = induced.iter().partition(|a| {
+        is_pleat(a, CLAUSE_DIAG) && is_pleat(a, CLAUSE_HORIZ) && is_pleat(a, CLAUSE_VERT)
+    });
+    assert_eq!(pleats.len(), 6);
+    assert_eq!(wraps.len(), 2);
+
+    // Los 6 estados con forma de pliegue son todos DISTINTOS y son todas
+    // las combinaciones salvo los dos all-equal.
+    let mut states: Vec<(CreaseAssignment, CreaseAssignment, CreaseAssignment)> = pleats
+        .iter()
+        .map(|a| (a[CLAUSE_DIAG.0], a[CLAUSE_HORIZ.0], a[CLAUSE_VERT.0]))
+        .collect();
+    states.sort_by_key(|s| format!("{s:?}"));
+    states.dedup();
+    assert_eq!(
+        states.len(),
+        6,
+        "cada estado NAE aparece exactamente una vez"
+    );
+    use CreaseAssignment::{Mountain as M, Valley as V};
+    for all_equal in [(M, M, V), (V, V, M)] {
+        assert!(
+            !states.contains(&all_equal),
+            "el estado all-equal {all_equal:?} no debe ser realizable"
+        );
+    }
+
+    // La pareja wrap: diagonal y horizontal enrolladas, vertical en pliegue.
+    for a in &wraps {
+        assert!(!is_pleat(a, CLAUSE_DIAG) && !is_pleat(a, CLAUSE_HORIZ));
+        assert!(is_pleat(a, CLAUSE_VERT));
+    }
+
+    // La asignación canónica del constructor (los colores de la Fig. 4) es
+    // una de las inducidas: la figura del paper está entre los 8 plegados.
+    let canonical: Vec<CreaseAssignment> = cp.creases.iter().map(|c| c.assignment).collect();
+    assert!(induced.contains(&canonical));
+}
+
+/// El hallazgo que el clause deja en el catálogo: el estado all-equal es
+/// INVISIBLE para el check local. Con (D1, H_inf, V_izq) = (M, M, V),
+/// Maekawa en los tres vértices interiores fuerza el núcleo (techo,
+/// chevrón L-M, chevrón X-M) = (M, M, M) como única opción, y esa
+/// asignación pasa la caracterización local COMPLETA (crimp) en L, X y M
+/// — derivado a mano por crimping y confirmado aquí. Pero ningún orden de
+/// capas la induce: la contradicción del Lemma 5 es global (λ cíclica
+/// entre las tres caras grandes), invisible vértice a vértice. Esto
+/// justifica el puente de 5.6: sin leer los órdenes, ningún validador
+/// nuestro refuta el all-equal.
+#[test]
+fn clause_lemma_all_equal_passes_local_but_no_order_realizes_it() {
+    let (cp, frame) = pleat_clause(1, 1.0).expect("construye");
+    let flat = flat_state_check(&cp, &frame, TOL).expect("estado plano");
+    let induced: Vec<Vec<CreaseAssignment>> = enumerate_valid_layer_orders(&cp, &flat)
+        .expect("7 caras ≤ tope")
+        .iter()
+        .map(|cert| induced_assignment(&cp, &flat, cert).expect("certificado propio"))
+        .collect();
+
+    use CreaseAssignment::{Border, Mountain as M, Valley as V};
+    // [D1, D2, techo, H_inf, chevrón L-M, chevrón X-M, H_sup, V_izq, V_der]
+    let all_equal_interior = [M, V, M, M, M, M, V, V, M];
+    for interior in [
+        all_equal_interior,
+        all_equal_interior.map(|a| match a {
+            M => V,
+            V => M,
+            other => other,
+        }),
+    ] {
+        let mut cursed = cp.clone();
+        for (crease, &a) in cursed.creases.iter_mut().zip(interior.iter()) {
+            crease.assignment = a;
+            crease.target_fold_angle = match a {
+                V => std::f64::consts::PI,
+                M => -std::f64::consts::PI,
+                _ => 0.0,
+            };
+        }
+        local_flat_foldability_check(&cursed, TOL)
+            .expect("el all-equal PASA el check local: el teorema no es local");
+        let full: Vec<CreaseAssignment> = cursed
+            .creases
+            .iter()
+            .map(|c| {
+                if c.assignment == Border {
+                    Border
+                } else {
+                    c.assignment
+                }
+            })
+            .collect();
+        assert!(
+            !induced.contains(&full),
+            "ningún orden de capas realiza el all-equal {interior:?}"
+        );
+    }
+}
+
+/// Contrato posicional de `fold_angles` con `creases`, como en el resto
+/// del catálogo: ±π según asignación y 0.0 en las Border.
+#[test]
+fn clause_fold_angles_follow_creases() {
+    let (cp, frame) = pleat_clause(2, 0.25).expect("construye");
+    assert_eq!(frame.state.fold_angles.len(), cp.creases.len());
+    for (crease, &angle) in cp.creases.iter().zip(&frame.state.fold_angles) {
+        let expected = match crease.assignment {
+            CreaseAssignment::Valley => std::f64::consts::PI,
+            CreaseAssignment::Mountain => -std::f64::consts::PI,
+            _ => 0.0,
+        };
+        assert_eq!(angle, expected);
+        assert_eq!(crease.target_fold_angle, expected);
+    }
+}
+
+/// Entradas degeneradas: anchura cero y pitch inutilizable, con el error
+/// tipado de cada caso.
+#[test]
+fn clause_rejects_degenerate_inputs() {
+    assert!(matches!(
+        pleat_clause(0, 1.0),
+        Err(ClauseGadgetError::ZeroWidth)
+    ));
+    for bad_pitch in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            pleat_clause(1, bad_pitch),
+            Err(ClauseGadgetError::InvalidPitch { .. })
+        ));
+    }
 }
