@@ -9,7 +9,8 @@
 //! toda afirmación pasa por los validadores de las otras fases.
 
 use engine::box_pleating::{
-    accordion_strip, box_pleating_check, BoxPleatingError, BoxPleatingViolation, StripGadgetError,
+    accordion_strip, box_pleating_check, pleat_crossover, BoxPleatingError, BoxPleatingViolation,
+    CrossoverGadgetError, StripGadgetError,
 };
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::flat_fold::local_flat_foldability_check;
@@ -289,6 +290,112 @@ fn accordion_beyond_exact_limit_builds_but_gets_no_layer_certificate() {
         }
         other => panic!("esperaba TooManyFaces, llegó {other:?}"),
     }
+}
+
+// ===========================================================================
+// 5.7b — Gadget 2: crossover. Primer gadget con vértices interiores: el
+// check local trabaja de verdad, y el teorema del cruce de Akitaya et al.
+// (señal conservada ⟺ pliega plano) se OBSERVA en Maekawa, no se cita.
+// ===========================================================================
+
+#[test]
+fn crossover_is_certified_by_the_other_phases() {
+    // [2,1,3]×[2,1,3] a pitch 0.5: cada eje reproduce el acordeón de la
+    // espiral de 5.6 (anchuras distintas → solapes estrictos). 9 caras,
+    // 4 vértices interiores de grado 4 con sectores de 90°.
+    let (cp, frame) = pleat_crossover([2, 1, 3], [2, 1, 3], 0.5).expect("entrada válida");
+    assert_eq!(
+        cp.vertices.iter().filter(|v| !v.is_boundary).count(),
+        4,
+        "los 4 cruces son interiores: aquí el check local no pasa gratis"
+    );
+
+    box_pleating_check(&cp, 0.5, TOL).expect("el crossover vive en la rejilla 0.5");
+    local_flat_foldability_check(&cp, TOL)
+        .expect("asignación canónica: 3–1 en cada cruce de 4×90°");
+
+    let flat = flat_state_check(&cp, &frame, TOL).expect("el frame del gadget ES plano");
+    // El conteo tiene justificación FÍSICA, no es fe en el engine:
+    // 2 (qué pliegue agrupa: x-primero o y-primero) × 2 (volteo del
+    // acordeón x) × 2 (volteo del acordeón y) = 8. Un candidato fuera de
+    // esas 8 (fila central sin invertir) viola el taco-taco colineal de
+    // las creases horizontales: intervalos (0,3) y (1,4) entrelazados.
+    assert_eq!(count_valid_layer_orders(&cp, &flat).unwrap(), 8);
+    // El certificado determinista es el apilado x-primero (derivado a mano
+    // plegando: filas 1,2,3 de abajo arriba, fila central invertida
+    // A1B1C1 | C2B2A2 | A3B3C3), con caras en orden fila-mayor.
+    let cert = exact_layer_order(&cp, &flat).expect("existe orden válido");
+    assert_eq!(cert.layer_of_face, vec![0, 1, 2, 5, 4, 3, 6, 7, 8]);
+}
+
+#[test]
+fn crossover_signal_break_fails_maekawa_at_the_crossing() {
+    // El teorema del cruce, observado: si la crease horizontal SALE del
+    // cruce con asignación distinta a la que entró (señal no conservada),
+    // el vértice del cruce queda con 4 creases del mismo tipo y Maekawa
+    // (|M−V|=2) es imposible. La crease 8 es el segmento de columna C de
+    // la horizontal y=y1 (V canónica); invertirla deja 4 M en el vértice 6
+    // (cruce x2,y1) — y SOLO en ese.
+    let (mut cp, _) = pleat_crossover([2, 1, 3], [2, 1, 3], 0.5).expect("entrada válida");
+    assert_eq!(cp.creases[8].assignment, CreaseAssignment::Valley);
+    cp.creases[8].assignment = CreaseAssignment::Mountain;
+    cp.creases[8].target_fold_angle = -std::f64::consts::PI;
+    match local_flat_foldability_check(&cp, TOL) {
+        Err(violations) => {
+            assert_eq!(
+                violations.iter().map(|v| v.vertex).collect::<Vec<_>>(),
+                vec![6],
+                "falla el cruce (x2,y1) y NINGÚN otro vértice: {violations:?}"
+            );
+        }
+        Ok(()) => panic!("una señal rota debe romper Maekawa en el cruce"),
+    }
+}
+
+#[test]
+fn crossover_fold_angles_honor_the_positional_contract() {
+    let (cp, frame) = pleat_crossover([1, 2, 1], [2, 1, 3], 1.0).expect("entrada válida");
+    assert_eq!(frame.state.fold_angles.len(), cp.creases.len());
+    for (crease, &angle) in cp.creases.iter().zip(&frame.state.fold_angles) {
+        match crease.assignment {
+            CreaseAssignment::Valley => assert!(angle > 0.0, "valle es +"),
+            CreaseAssignment::Mountain => assert!(angle < 0.0, "montaña es −"),
+            _ => assert_eq!(angle, 0.0, "Border/Flat no pliegan"),
+        }
+    }
+    // La firma de la asignación canónica: verticales UNIFORMES por columna
+    // (V,V,V / M,M,M), horizontales con el centro INVERTIDO (V,M,V / M,V,M).
+    use CreaseAssignment::{Mountain, Valley};
+    let interior: Vec<_> = cp.creases[..12].iter().map(|c| c.assignment).collect();
+    assert_eq!(
+        interior,
+        vec![
+            Valley, Valley, Valley, // x = x1, filas 1..3
+            Mountain, Mountain, Mountain, // x = x2
+            Valley, Mountain, Valley, // y = y1, columnas A,B,C
+            Mountain, Valley, Mountain, // y = y2
+        ]
+    );
+}
+
+#[test]
+fn crossover_rejects_degenerate_inputs() {
+    assert!(matches!(
+        pleat_crossover([2, 0, 1], [1, 1, 1], 0.5),
+        Err(CrossoverGadgetError::ZeroWidthColumn { index: 1 })
+    ));
+    assert!(matches!(
+        pleat_crossover([1, 1, 1], [1, 1, 0], 0.5),
+        Err(CrossoverGadgetError::ZeroWidthRow { index: 2 })
+    ));
+    assert!(matches!(
+        pleat_crossover([1, 1, 1], [1, 1, 1], -1.0),
+        Err(CrossoverGadgetError::InvalidPitch { .. })
+    ));
+    assert!(matches!(
+        pleat_crossover([1, 1, 1], [1, 1, 1], f64::NAN),
+        Err(CrossoverGadgetError::InvalidPitch { .. })
+    ));
 }
 
 #[test]

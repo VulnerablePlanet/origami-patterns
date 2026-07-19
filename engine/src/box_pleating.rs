@@ -259,6 +259,190 @@ pub fn accordion_strip(
     ))
 }
 
+// ===========================================================================
+// 5.7b — Gadget 2 del catálogo: crossover (cruce de dos pliegues)
+// ===========================================================================
+
+/// Error de construcción del gadget crossover.
+#[derive(Debug, Error)]
+pub enum CrossoverGadgetError {
+    /// Columna de anchura 0: el pliegue vertical degenera.
+    #[error("columna {index} con anchura 0")]
+    ZeroWidthColumn { index: usize },
+    /// Fila de altura 0: el pliegue horizontal degenera.
+    #[error("fila {index} con altura 0")]
+    ZeroWidthRow { index: usize },
+    /// `pitch` no finito o ≤ 0 (mismo criterio que el check de clase).
+    #[error("pitch de rejilla inutilizable: {pitch}")]
+    InvalidPitch { pitch: f64 },
+}
+
+/// CP + estado plano-plegado de un CROSSOVER: un pliegue vertical (pleat de
+/// 2 creases) y uno horizontal que se CRUZAN. Es el gadget de "cruce de
+/// cables" de la reducción NAE3-SAT de Akitaya et al. (JCDCGG 2015), y el
+/// primero del catálogo con VÉRTICES INTERIORES: aquí
+/// `local_flat_foldability_check` deja de pasar trivialmente y empieza a
+/// trabajar.
+///
+/// El teorema del cruce (Akitaya et al. — probado, no empírico): el
+/// crossover pliega plano SI Y SOLO SI cada crease conserva su asignación
+/// M/V al otro lado del cruce (la señal entra y sale igual). En este
+/// engine el teorema no se cita: se OBSERVA — romper la conservación deja
+/// 4 creases del mismo tipo en un vértice de 4×90° y Maekawa (|M−V|=2)
+/// falla en `local_flat_foldability_check`. El test negativo del gadget es
+/// exactamente eso.
+///
+/// La asignación canónica sale del plegado físico (vertical primero,
+/// horizontal a través de las 3 capas): las creases verticales son
+/// UNIFORMES (V,V,V y M,M,M por segmento de fila), y las horizontales
+/// INVIERTEN su segmento central (V,M,V y M,V,M) porque la columna central
+/// queda boca abajo en la pila — la inversión central ES la conservación
+/// de la señal vista desde el papel.
+///
+/// Qué certifica cada validador sobre la salida — declarado, porque no es
+/// lo mismo: `box_pleating_check` la clase; `local_flat_foldability_check`
+/// la asignación M/V en los 4 vértices interiores (Maekawa/Kawasaki/crimp);
+/// `flat_state_check` + `exact_layer_order` que la GEOMETRÍA plegada admite
+/// un orden de capas sin autointersección. Este último es CIEGO a M/V
+/// (`layer_order` solo usa la asignación para filtrar `Border`): el
+/// certificado de capas avala la isometría, no la asignación — la
+/// asignación la avala el check local. Decir que "el gadget está
+/// demostrado" sería sumar dos certificados parciales en uno total que
+/// ningún módulo emite; aquí se declaran los dos por separado.
+///
+/// `x_widths`/`y_widths` en UNIDADES DE REJILLA, longitud 3 EN EL TIPO: un
+/// crossover es exactamente 3×3 paneles (9 caras ≤ `MAX_FACES_EXACT`), así
+/// que este gadget SIEMPRE alcanza certificado de capas. Anchuras
+/// DISTINTAS producen solapes estrictos (la lección de la espiral de 5.6:
+/// con anchuras iguales nada se solapa en interior y el certificado sale
+/// gratis, que es no testear nada). Determinista: misma entrada, mismo CP
+/// y mismo frame.
+pub fn pleat_crossover(
+    x_widths: [u32; 3],
+    y_widths: [u32; 3],
+    pitch: f64,
+) -> Result<(CreasePattern, FoldFrame), CrossoverGadgetError> {
+    if let Some(index) = x_widths.iter().position(|&w| w == 0) {
+        return Err(CrossoverGadgetError::ZeroWidthColumn { index });
+    }
+    if let Some(index) = y_widths.iter().position(|&w| w == 0) {
+        return Err(CrossoverGadgetError::ZeroWidthRow { index });
+    }
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return Err(CrossoverGadgetError::InvalidPitch { pitch });
+    }
+    // Abscisas/ordenadas de la rejilla 4×4 de vértices (fronteras de panel).
+    let cuts = |widths: [u32; 3]| -> [f64; 4] {
+        let mut out = [0.0f64; 4];
+        for i in 0..3 {
+            out[i + 1] = out[i] + widths[i] as f64 * pitch;
+        }
+        out
+    };
+    let xs = cuts(x_widths);
+    let ys = cuts(y_widths);
+    let vid = |r: usize, c: usize| 4 * r + c;
+    let mut vertices = Vec::with_capacity(16);
+    for (r, &y) in ys.iter().enumerate() {
+        for (c, &x) in xs.iter().enumerate() {
+            vertices.push(Vertex {
+                position: Point2::new(x, y),
+                is_boundary: r == 0 || r == 3 || c == 0 || c == 3,
+            });
+        }
+    }
+    let fold = |assignment: CreaseAssignment| match assignment {
+        CreaseAssignment::Valley => PI,
+        CreaseAssignment::Mountain => -PI,
+        _ => 0.0,
+    };
+    let mut creases = Vec::with_capacity(24);
+    // Interiores verticales: columna c, segmento de fila j. Uniformes por
+    // columna (la asignación canónica derivada arriba).
+    for (c, assignment) in [
+        (1, CreaseAssignment::Valley),
+        (2, CreaseAssignment::Mountain),
+    ] {
+        for j in 0..3 {
+            creases.push(Crease {
+                v0: vid(j, c),
+                v1: vid(j + 1, c),
+                assignment,
+                target_fold_angle: fold(assignment),
+            });
+        }
+    }
+    // Interiores horizontales: fila r, segmento de columna i. El segmento
+    // central (i == 1) va INVERTIDO: conservación de la señal.
+    use CreaseAssignment::{Mountain, Valley};
+    for (r, per_column) in [
+        (1, [Valley, Mountain, Valley]),
+        (2, [Mountain, Valley, Mountain]),
+    ] {
+        for (i, &assignment) in per_column.iter().enumerate() {
+            creases.push(Crease {
+                v0: vid(r, i),
+                v1: vid(r, i + 1),
+                assignment,
+                target_fold_angle: fold(assignment),
+            });
+        }
+    }
+    // Borde del papel: inferior, superior, izquierdo, derecho.
+    for i in 0..3 {
+        for (v0, v1) in [
+            (vid(0, i), vid(0, i + 1)),
+            (vid(3, i), vid(3, i + 1)),
+            (vid(i, 0), vid(i + 1, 0)),
+            (vid(i, 3), vid(i + 1, 3)),
+        ] {
+            creases.push(Crease {
+                v0,
+                v1,
+                assignment: CreaseAssignment::Border,
+                target_fold_angle: 0.0,
+            });
+        }
+    }
+    // Caras 3×3 en orden fila-mayor (id = 3*fila + columna), CCW.
+    let faces = (0..3)
+        .flat_map(|j| {
+            (0..3).map(move |i| Face {
+                vertices: vec![vid(j, i), vid(j, i + 1), vid(j + 1, i + 1), vid(j + 1, i)],
+            })
+        })
+        .collect();
+    // Un ángulo por crease, MISMO orden que `creases` (contrato posicional).
+    let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
+    // Plegado plano: producto de los dos acordeones 1D (f(x,y) = (g(x),h(y));
+    // cada cara compone ≤ 2 reflexiones ortogonales — isometría por trozos).
+    let folded = |widths: [u32; 3]| -> [f64; 4] {
+        let mut out = [0.0f64; 4];
+        let mut dir = 1.0f64;
+        for i in 0..3 {
+            out[i + 1] = out[i] + dir * (widths[i] as f64 * pitch);
+            dir = -dir;
+        }
+        out
+    };
+    let fx = folded(x_widths);
+    let fy = folded(y_widths);
+    let positions: Vec<Point3<f64>> = (0..16)
+        .map(|v| Point3::new(fx[v % 4], fy[v / 4], 0.0))
+        .collect();
+    Ok((
+        CreasePattern {
+            vertices,
+            creases,
+            faces,
+        },
+        FoldFrame {
+            state: FoldState { fold_angles },
+            positions,
+        },
+    ))
+}
+
 /// Comprueba la pertenencia del CP a la clase box pleating sobre la
 /// rejilla de paso `pitch`.
 ///

@@ -556,9 +556,21 @@ disponible gratis y se estaba tirando a la basura.
       su oráculo físico es la espiral de 5.6, cuya geometría el acordeón
       [2,1,3] reproduce exactamente). FRONTERA DECLARADA: más de
       `MAX_FACES_EXACT` caras construyen y pertenecen a la clase, pero sin
-      certificado de capas (`TooManyFaces`, no promesa rota). Pendiente:
-      gadgets con vértices interiores (crossover/split de la reducción de
-      Akitaya et al.) y composición acotada. (222 tests, 4 nuevos.)
+      certificado de capas (`TooManyFaces`, no promesa rota). Gadget 2
+      (`pleat_crossover`): cruce de dos pliegues, el PRIMERO con vértices
+      interiores — `local_flat_foldability_check` deja de pasar gratis. El
+      teorema del cruce de Akitaya et al. (señal conservada ⟺ pliega
+      plano) se OBSERVA, no se cita: romper la conservación deja 4 creases
+      iguales en un cruce de 4×90° y Maekawa falla en el vértice exacto.
+      Asignación canónica derivada del plegado físico (verticales
+      uniformes, horizontales con centro INVERTIDO — la inversión central
+      ES la conservación de la señal). Conteo con justificación física: 8
+      = 2 (eje que agrupa) × 2 × 2 (volteos); el 9º candidato viola el
+      taco-taco colineal a mano. DECLARADO: el certificado de capas es
+      CIEGO a M/V (`layer_order` solo filtra `Border`); la asignación la
+      certifica el check local — dos certificados parciales, nunca sumados
+      en uno total que nadie emite. Pendiente: split/clause de la
+      reducción NAE3-SAT y composición acotada. (226 tests, 8 de gadgets.)
 - [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
       previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
       multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se
