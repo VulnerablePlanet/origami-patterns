@@ -593,21 +593,17 @@ impl ConstraintSet {
     fn build(cp: &CreasePattern, flat: &FlatState) -> Self {
         let eps = flat.tolerance;
 
-        // Triangulación en abanico por cara (misma convención que
-        // projection/bar_hinge) sobre la proyección 2D del estado.
-        let face_tris: Vec<Vec<[Point2<f64>; 3]>> = cp
+        // Polígono plegado por cara (la triangulación en abanico se hace
+        // DENTRO del test de solape: testear triángulos sueltos dejaba
+        // ciegos los segmentos sobre la costura del abanico — el bug que
+        // destapó el gadget split de 5.7b).
+        let face_polys: Vec<Vec<Point2<f64>>> = cp
             .faces
             .iter()
             .map(|face| {
-                let v = &face.vertices;
-                (1..v.len().saturating_sub(1))
-                    .map(|i| {
-                        [
-                            flat.positions_2d[v[0]],
-                            flat.positions_2d[v[i]],
-                            flat.positions_2d[v[i + 1]],
-                        ]
-                    })
+                face.vertices
+                    .iter()
+                    .map(|&v| flat.positions_2d[v])
                     .collect()
             })
             .collect();
@@ -683,11 +679,11 @@ impl ConstraintSet {
         for sc in &state_creases {
             let s0 = flat.positions_2d[cp.creases[sc.crease].v0];
             let s1 = flat.positions_2d[cp.creases[sc.crease].v1];
-            for (c, tris) in face_tris.iter().enumerate() {
+            for (c, poly) in face_polys.iter().enumerate() {
                 if c == sc.face_plus || c == sc.face_minus {
                     continue;
                 }
-                if segment_overlaps_face(&s0, &s1, tris, eps) {
+                if segment_overlaps_face(&s0, &s1, poly, eps) {
                     not_between.push((sc.face_plus, sc.face_minus, c));
                 }
             }
@@ -754,26 +750,118 @@ impl ConstraintSet {
     }
 }
 
-/// ¿El segmento (s0, s1) atraviesa el INTERIOR de la cara (triangulada)?
-/// Cruce propio con alguna arista, o punto medio estrictamente dentro.
+/// ¿El segmento (s0, s1) atraviesa el INTERIOR del polígono de la cara?
+///
+/// Algoritmo por CORTES, no por muestreo ingenuo: se recogen los
+/// parámetros `t` donde el segmento cruza la recta de alguna arista del
+/// polígono (o donde un vértice del polígono cae sobre el segmento, que
+/// cubre los tramos colineales), se ordena, y se testea el punto medio de
+/// cada subtramo con longitud real contra el polígono. Historia: la
+/// versión anterior testeaba "punto medio estrictamente dentro de algún
+/// TRIÁNGULO del abanico o cruce propio con sus aristas", y tenía dos
+/// puntos ciegos que el gadget split de 5.7b destapó — (1) un segmento
+/// COLINEAL con la costura del abanico está dentro del polígono pero no
+/// es estrictamente interior a ningún triángulo; (2) un segmento con un
+/// extremo estrictamente dentro que sale por un VÉRTICE no produce cruce
+/// propio y su punto medio puede caer fuera. Ambos dejaban de generar
+/// instancias `not_between` y `count_valid_layer_orders` aceptaba órdenes
+/// con papel atravesando papel.
 fn segment_overlaps_face(
     s0: &Point2<f64>,
     s1: &Point2<f64>,
-    tris: &[[Point2<f64>; 3]],
+    poly: &[Point2<f64>],
     eps: f64,
 ) -> bool {
-    let mid = Point2::new((s0.x + s1.x) / 2.0, (s0.y + s1.y) / 2.0);
-    for t in tris {
-        if point_in_tri_strict(&mid, t, eps) {
-            return true;
+    let dx = s1.x - s0.x;
+    let dy = s1.y - s0.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= eps * eps {
+        return false;
+    }
+    let n = poly.len();
+    let mut ts = vec![0.0f64, 1.0];
+    for i in 0..n {
+        let a = &poly[i];
+        let b = &poly[(i + 1) % n];
+        // Cruce del segmento con la RECTA de la arista (si no son ~paralelas).
+        let d0 = orient2(a, b, s0);
+        let d1 = orient2(a, b, s1);
+        if (d0 - d1).abs() > eps {
+            let t = d0 / (d0 - d1);
+            if t > 0.0 && t < 1.0 {
+                ts.push(t);
+            }
         }
-        for k in 0..3 {
-            if segments_cross_proper(s0, s1, &t[k], &t[(k + 1) % 3], eps) {
-                return true;
+        // Vértice del polígono sobre la recta del segmento: cubre aristas
+        // colineales (los cortes son los extremos de la arista).
+        if orient2(s0, s1, a).abs() <= eps {
+            let t = ((a.x - s0.x) * dx + (a.y - s0.y) * dy) / len2;
+            if t > 0.0 && t < 1.0 {
+                ts.push(t);
             }
         }
     }
+    ts.sort_by(f64::total_cmp);
+    let len = len2.sqrt();
+    for w in ts.windows(2) {
+        // Subtramos sin longitud real no aportan solape.
+        if (w[1] - w[0]) * len <= eps {
+            continue;
+        }
+        let tm = (w[0] + w[1]) / 2.0;
+        let mid = Point2::new(s0.x + dx * tm, s0.y + dy * tm);
+        if point_in_face_strict(&mid, poly, eps) {
+            return true;
+        }
+    }
     false
+}
+
+/// ¿El punto está ESTRICTAMENTE dentro del polígono de la cara?
+///
+/// Dos condiciones: dentro (no estricto) de algún triángulo del abanico —
+/// lo que incluye estar sobre una costura interna, que SÍ es interior del
+/// polígono — y a distancia > `eps` de toda arista EXTERIOR. La convención
+/// del abanico es la de siempre (cara en estrella desde su primer
+/// vértice, como `projection`/`bar_hinge`). Epsilon con dos lecturas
+/// declaradas: área para los `orient2`, longitud para la distancia al
+/// borde (el mismo compromiso heredado de `collision`).
+fn point_in_face_strict(p: &Point2<f64>, poly: &[Point2<f64>], eps: f64) -> bool {
+    let n = poly.len();
+    let mut inside = false;
+    for i in 1..n.saturating_sub(1) {
+        let d0 = orient2(&poly[0], &poly[i], p);
+        let d1 = orient2(&poly[i], &poly[i + 1], p);
+        let d2 = orient2(&poly[i + 1], &poly[0], p);
+        if (d0 >= -eps && d1 >= -eps && d2 >= -eps) || (d0 <= eps && d1 <= eps && d2 <= eps) {
+            inside = true;
+            break;
+        }
+    }
+    if !inside {
+        return false;
+    }
+    for i in 0..n {
+        if dist_point_segment(p, &poly[i], &poly[(i + 1) % n]) <= eps {
+            return false;
+        }
+    }
+    true
+}
+
+/// Distancia del punto al SEGMENTO (no a la recta).
+fn dist_point_segment(p: &Point2<f64>, a: &Point2<f64>, b: &Point2<f64>) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = a.x + t * dx - p.x;
+    let cy = a.y + t * dy - p.y;
+    (cx * cx + cy * cy).sqrt()
 }
 
 /// ¿Los dos segmentos son COLINEALES y se solapan con longitud > eps?
@@ -808,33 +896,73 @@ fn orient2(a: &Point2<f64>, b: &Point2<f64>, c: &Point2<f64>) -> f64 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
 
-/// Dentro estricto con orientación LIBRE del triángulo: mismo signo
-/// estricto respecto a los tres lados.
-fn point_in_tri_strict(p: &Point2<f64>, t: &[Point2<f64>; 3], eps: f64) -> bool {
-    let d0 = orient2(&t[0], &t[1], p);
-    let d1 = orient2(&t[1], &t[2], p);
-    let d2 = orient2(&t[2], &t[0], p);
-    (d0 > eps && d1 > eps && d2 > eps) || (d0 < -eps && d1 < -eps && d2 < -eps)
-}
-
-fn segments_cross_proper(
-    a: &Point2<f64>,
-    b: &Point2<f64>,
-    c: &Point2<f64>,
-    d: &Point2<f64>,
-    eps: f64,
-) -> bool {
-    let d1 = orient2(c, d, a);
-    let d2 = orient2(c, d, b);
-    let d3 = orient2(a, b, c);
-    let d4 = orient2(a, b, d);
-    ((d1 > eps && d2 < -eps) || (d1 < -eps && d2 > eps))
-        && ((d3 > eps && d4 < -eps) || (d3 < -eps && d4 > eps))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regresión del bug destapado por el gadget split (5.7b): un segmento
+    /// COLINEAL con la costura del abanico está dentro del polígono, pero
+    /// la versión por-triángulos de `segment_overlaps_face` no lo veía y
+    /// `count_valid_layer_orders` aceptaba órdenes con papel atravesando
+    /// papel. Cuadrado [0,2]² con abanico desde (0,2): costura (0,2)-(2,0).
+    #[test]
+    fn segment_on_fan_seam_overlaps_face() {
+        let poly = vec![
+            Point2::new(0.0, 2.0),
+            Point2::new(2.0, 2.0),
+            Point2::new(2.0, 0.0),
+            Point2::new(0.0, 0.0),
+        ];
+        assert!(segment_overlaps_face(
+            &Point2::new(1.5, 0.5),
+            &Point2::new(0.5, 1.5),
+            &poly,
+            1e-9,
+        ));
+    }
+
+    /// Regresión del segundo punto ciego: extremo del segmento
+    /// estrictamente DENTRO de la cara, saliendo por un vértice — sin
+    /// cruce propio y con el punto medio global fuera.
+    #[test]
+    fn segment_from_interior_through_vertex_overlaps_face() {
+        let poly = vec![
+            Point2::new(0.0, 2.0),
+            Point2::new(2.0, 2.0),
+            Point2::new(2.0, 0.0),
+            Point2::new(0.0, 0.0),
+        ];
+        assert!(segment_overlaps_face(
+            &Point2::new(1.0, 1.0),
+            &Point2::new(4.0, 4.0),
+            &poly,
+            1e-9,
+        ));
+    }
+
+    /// El contrato negativo sigue en pie: correr POR el borde o por fuera
+    /// no es solapar el interior.
+    #[test]
+    fn segment_along_border_or_outside_does_not_overlap() {
+        let poly = vec![
+            Point2::new(0.0, 2.0),
+            Point2::new(2.0, 2.0),
+            Point2::new(2.0, 0.0),
+            Point2::new(0.0, 0.0),
+        ];
+        assert!(!segment_overlaps_face(
+            &Point2::new(0.0, 0.0),
+            &Point2::new(2.0, 0.0),
+            &poly,
+            1e-9,
+        ));
+        assert!(!segment_overlaps_face(
+            &Point2::new(3.0, 0.0),
+            &Point2::new(3.0, 2.0),
+            &poly,
+            1e-9,
+        ));
+    }
 
     /// Tres instancias cíclicas de "no entre": en cualquier orden de tres
     /// caras alguien queda en medio, así que NINGÚN orden es válido. Es el

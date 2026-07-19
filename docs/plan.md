@@ -519,6 +519,20 @@ disponible gratis y se estaba tirando a la basura.
       tope. LÍMITES DECLARADOS: certificado solo hasta `MAX_FACES_EXACT`;
       los disparadores geométricos comparten el epsilon de la coplanaridad
       (compromiso heredado de `collision`, declarado en la cabecera).
+      CORRECCIÓN DE SOLIDEZ (destapada por el gadget split de 5.7b):
+      `segment_overlaps_face` testeaba punto-medio-en-triángulo + cruce
+      propio y tenía DOS puntos ciegos — (1) crease colineal con la
+      costura del abanico (dentro del polígono, interior de ningún
+      triángulo) y (2) extremo plegado estrictamente dentro de una cara
+      saliendo por un vértice (sin cruce propio, punto medio fuera). Le
+      faltaban 5 instancias `not_between` en el split y aceptaba 2 órdenes
+      con papel atravesando papel (6 en vez de 4). Arreglo: algoritmo por
+      CORTES (parámetros de intersección + punto medio de cada subtramo
+      contra el POLÍGONO). Doble derivación como oráculo: restricciones
+      físicas a mano + fuerza bruta = 4 = engine corregido. La espiral (2)
+      y el crossover (8) sobreviven intactos — sus geometrías (rectángulos
+      + creases axiales) no podían pisar los puntos ciegos. Regresión
+      directa en los tests unitarios del módulo.
 - [x] 5.7 `engine::box_pleating` — certificador de CLASE box pleating:
       vértices en rejilla de paso `pitch` y creases a 0°/45°/90°. El
       enunciado original ("caso particular de 5.3–5.5 sobre rejilla")
@@ -569,8 +583,23 @@ disponible gratis y se estaba tirando a la basura.
       taco-taco colineal a mano. DECLARADO: el certificado de capas es
       CIEGO a M/V (`layer_order` solo filtra `Border`); la asignación la
       certifica el check local — dos certificados parciales, nunca sumados
-      en uno total que nadie emite. Pendiente: split/clause de la
-      reducción NAE3-SAT y composición acotada. (226 tests, 8 de gadgets.)
+      en uno total que nadie emite. Gadget 3 (`pleat_split`): bifurcación
+      de un pliegue horizontal en dos diagonales (Fig. 4 del paper,
+      transcrita del PDF y verificada re-derivando el mapa de plegado
+      completo: los ciclos alrededor de U y M cierran, y el desplazamiento
+      vertical 2w del entrante se reparte en dos diagonales w·(∓1,1)).
+      PRIMER gadget con diagonales (el brazo de 45° del check de clase
+      trabaja) y con sectores mixtos 135/90/45/90 donde BLB dispara: la
+      vertical del triángulo y el chevrón DEBEN ser opuestos. El teorema
+      all-equal (Lemma 4, verificado en el PDF) se OBSERVA: invertir UNA
+      variable rompe Maekawa en exactamente sus dos cruces (entrante →
+      {L,U}, NE → {U,M}, SE → {L,M}); invertir las tres es el segundo
+      estado. `half_width` en el tipo: la anchura del pliegue es 2s porque
+      el cruce de chevrones M=(3s,3s) exige anchura PAR para caer en
+      rejilla. 7 caras: siempre certificable. Conteo 4 con doble
+      derivación (mano + engine corregido — fue este gadget el que destapó
+      el bug de 5.6, ver arriba). Pendiente: clause (NAE) de la reducción
+      y composición acotada. (234 tests, 13 de gadgets.)
 - [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
       previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
       multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se

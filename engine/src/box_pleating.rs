@@ -443,6 +443,183 @@ pub fn pleat_crossover(
     ))
 }
 
+// ===========================================================================
+// 5.7b — Gadget 3 del catálogo: split (bifurcación de un pliegue)
+// ===========================================================================
+
+/// Error de construcción del gadget split.
+#[derive(Debug, Error)]
+pub enum SplitGadgetError {
+    /// `half_width` 0: sin anchura no hay pliegue que bifurcar.
+    #[error("half_width 0: el pliegue entrante no existe")]
+    ZeroHalfWidth,
+    /// `pitch` no finito o ≤ 0 (mismo criterio que el check de clase).
+    #[error("pitch de rejilla inutilizable: {pitch}")]
+    InvalidPitch { pitch: f64 },
+}
+
+/// CP + estado plano-plegado de un SPLIT: un pliegue horizontal entra por
+/// la izquierda y se BIFURCA en dos pliegues diagonales a 45° que salen
+/// hacia arriba-derecha y abajo-derecha. Es el gadget de grado 3 de la
+/// reducción NAE3-SAT de Akitaya et al. (JCDCGG 2015, Fig. 4),
+/// transcrito de la figura del paper y verificado aquí por derivación
+/// completa del mapa de plegado (los ciclos alrededor de los vértices
+/// interiores cierran con la misma isometría por ambos caminos).
+///
+/// Primer gadget del catálogo con DIAGONALES: ejercita el brazo de 45° de
+/// `box_pleating_check`, y sus vértices interiores tienen sectores mixtos
+/// (135°/90°/45°/90° en `U` y `L`) donde Big-Little-Big dispara de
+/// verdad: el sector de 45° obliga a que la crease vertical del triángulo
+/// y el chevrón adyacente tengan asignación OPUESTA — una restricción que
+/// el crossover (todo sectores de 90°) nunca ejercitó.
+///
+/// El teorema del split (Lemma 4 del paper, verificado sobre el PDF):
+/// pliega plano SI Y SOLO SI sus tres variables (pliegue entrante y dos
+/// salientes) son IGUALES. Como en el crossover, aquí el teorema se
+/// OBSERVA: invertir UNA variable rompe Maekawa en exactamente los dos
+/// vértices interiores donde esa variable toca el núcleo (entrante →
+/// {L,U}, NE → {U,M}, SE → {L,M}); invertir las TRES a la vez (con las
+/// creases internas) da el segundo estado válido — los DOS estados
+/// all-equal del teorema.
+///
+/// Geometría (en unidades de rejilla, `s = half_width`): papel `[0,6s]²`;
+/// la anchura del pliegue es `2s` — SIEMPRE PAR, porque el cruce de los
+/// chevrones cae en `M = (3s,3s)` y con anchura impar caería fuera de la
+/// rejilla; el tipo lo impone en vez de documentarlo. Unión: `L=(2s,2s)`,
+/// `U=(2s,4s)`, triángulo `L-U-M`. La física de la bifurcación, derivada
+/// y comprobada: el pliegue entrante desplaza `(0,−4s)` y los salientes
+/// `(±2s,∓...)` — la suma de los desplazamientos diagonales reproduce el
+/// vertical (conservación de señal en forma de isometría). 7 caras ≤
+/// `MAX_FACES_EXACT`: el split SIEMPRE alcanza certificado de capas.
+///
+/// La asignación canónica transcribe los colores de la Fig. 4 del paper
+/// (azul ↦ valle, rojo ↦ montaña). Vale lo declarado en
+/// [`pleat_crossover`]: el certificado de capas avala la ISOMETRÍA (es
+/// ciego a M/V) y la asignación la avala el check local — dos
+/// certificados parciales, nunca uno total.
+pub fn pleat_split(
+    half_width: u32,
+    pitch: f64,
+) -> Result<(CreasePattern, FoldFrame), SplitGadgetError> {
+    if half_width == 0 {
+        return Err(SplitGadgetError::ZeroHalfWidth);
+    }
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return Err(SplitGadgetError::InvalidPitch { pitch });
+    }
+    let s = half_width as f64 * pitch;
+    let p2 = |x: f64, y: f64| Point2::new(x, y);
+    // Vértices en orden fila-mayor por (y, x). Interiores: L(4), M(5), U(7).
+    let raw = [
+        (0.0, 0.0, true),  // 0
+        (4.0, 0.0, true),  // 1  salida SE exterior
+        (6.0, 0.0, true),  // 2  esquina: salida SE interior
+        (0.0, 2.0, true),  // 3  entrada H inferior
+        (2.0, 2.0, false), // 4  L
+        (3.0, 3.0, false), // 5  M (cruce de chevrones)
+        (0.0, 4.0, true),  // 6  entrada H superior
+        (2.0, 4.0, false), // 7  U
+        (0.0, 6.0, true),  // 8
+        (4.0, 6.0, true),  // 9  salida NE exterior
+        (6.0, 6.0, true),  // 10 esquina: salida NE interior
+    ];
+    let vertices: Vec<Vertex> = raw
+        .iter()
+        .map(|&(x, y, boundary)| Vertex {
+            position: p2(x * s, y * s),
+            is_boundary: boundary,
+        })
+        .collect();
+    use CreaseAssignment::{Border, Mountain, Valley};
+    // Interiores primero (la Fig. 4 del paper: azul=V, rojo=M), borde después.
+    let interior: [(usize, usize, CreaseAssignment); 9] = [
+        (6, 7, Valley),    // 0 H superior (variable entrante)
+        (3, 4, Mountain),  // 1 H inferior (variable entrante)
+        (4, 7, Valley),    // 2 L-U: lado vertical del triángulo
+        (7, 5, Mountain),  // 3 chevrón U-M
+        (4, 5, Mountain),  // 4 chevrón L-M
+        (7, 9, Valley),    // 5 variable NE, crease exterior
+        (5, 10, Mountain), // 6 variable NE, crease interior
+        (4, 1, Mountain),  // 7 variable SE, crease exterior
+        (5, 2, Valley),    // 8 variable SE, crease interior
+    ];
+    let border: [(usize, usize); 8] = [
+        (0, 1),
+        (1, 2),
+        (2, 10),
+        (8, 9),
+        (9, 10),
+        (0, 3),
+        (3, 6),
+        (6, 8),
+    ];
+    let mut creases: Vec<Crease> = interior
+        .iter()
+        .map(|&(v0, v1, assignment)| Crease {
+            v0,
+            v1,
+            assignment,
+            target_fold_angle: match assignment {
+                Valley => PI,
+                Mountain => -PI,
+                _ => 0.0,
+            },
+        })
+        .collect();
+    creases.extend(border.iter().map(|&(v0, v1)| Crease {
+        v0,
+        v1,
+        assignment: Border,
+        target_fold_angle: 0.0,
+    }));
+    // Caras CCW: b, pleat, a, triángulo, NE, SE, cuña este (c).
+    let faces = [
+        vec![0, 1, 4, 3],
+        vec![3, 4, 7, 6],
+        vec![6, 7, 9, 8],
+        vec![4, 5, 7],
+        vec![7, 5, 10, 9],
+        vec![4, 1, 2, 5],
+        vec![5, 2, 10],
+    ]
+    .into_iter()
+    .map(|vertices| Face { vertices })
+    .collect();
+    let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
+    // Posiciones plegadas: derivadas del mapa por caras (F_b identidad;
+    // cada vecina compone la reflexión de su crease). Los ciclos alrededor
+    // de U y M cierran — verificado en la derivación, y `flat_state_check`
+    // lo re-verifica sin fiarse.
+    let folded = [
+        (0.0, 0.0),  // 0
+        (4.0, 0.0),  // 1
+        (4.0, -2.0), // 2  la solapa SE sobresale bajo el papel
+        (0.0, 2.0),  // 3
+        (2.0, 2.0),  // 4  L (fijo)
+        (1.0, 1.0),  // 5  M
+        (0.0, 0.0),  // 6  cae sobre v0
+        (2.0, 0.0),  // 7  U
+        (0.0, 2.0),  // 8  cae sobre v3
+        (4.0, 2.0),  // 9
+        (4.0, 4.0),  // 10
+    ];
+    let positions: Vec<Point3<f64>> = folded
+        .iter()
+        .map(|&(x, y)| Point3::new(x * s, y * s, 0.0))
+        .collect();
+    Ok((
+        CreasePattern {
+            vertices,
+            creases,
+            faces,
+        },
+        FoldFrame {
+            state: FoldState { fold_angles },
+            positions,
+        },
+    ))
+}
+
 /// Comprueba la pertenencia del CP a la clase box pleating sobre la
 /// rejilla de paso `pitch`.
 ///
