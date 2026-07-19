@@ -38,8 +38,10 @@
 //! el papel deja de ser O(1), separar los dos epsilon es trabajo real, no
 //! un ajuste (misma advertencia que `collision` hace con sus predicados).
 
-use crate::cp::{CreaseId, CreasePattern, VertexId};
-use nalgebra::Point2;
+use crate::cp::{Crease, CreaseAssignment, CreaseId, CreasePattern, Face, Vertex, VertexId};
+use crate::fold_state::{FoldFrame, FoldState};
+use nalgebra::{Point2, Point3};
+use std::f64::consts::PI;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -85,6 +87,176 @@ pub enum BoxPleatingViolation {
         /// editor ("esta línea va a 26.6°").
         angle_degrees: f64,
     },
+}
+
+// ===========================================================================
+// 5.7b — Gadget 1 del catálogo: acordeón (pleat strip)
+// ===========================================================================
+
+/// Error de construcción del gadget acordeón. El límite va en el tipo,
+/// como siempre.
+#[derive(Debug, Error)]
+pub enum StripGadgetError {
+    /// Sin paneles no hay tira.
+    #[error("el acordeón necesita al menos 1 panel")]
+    NoPanels,
+    /// Un panel de anchura 0 no es un panel.
+    #[error("panel {index} con anchura 0")]
+    ZeroWidthPanel { index: usize },
+    /// Altura 0: la tira no tiene papel.
+    #[error("altura 0")]
+    ZeroHeight,
+    /// `pitch` no finito o ≤ 0 (mismo criterio que el check de clase).
+    #[error("pitch de rejilla inutilizable: {pitch}")]
+    InvalidPitch { pitch: f64 },
+}
+
+/// CP + estado plano-plegado de un ACORDEÓN: tira de `widths.len()`
+/// paneles con pliegues verticales alternos V/M/V/… empezando en valle.
+///
+/// Es el GADGET 1 del catálogo de 5.7b, y fija el contrato de todo el
+/// catálogo: el gadget es correcto POR CONSTRUCCIÓN, pero la prueba no es
+/// este módulo — son los validadores de las OTRAS fases, que no saben nada
+/// de gadgets. Sus tests exigen de la salida: `box_pleating_check` en la
+/// rejilla `pitch` (invariante de clase), `local_flat_foldability_check`,
+/// y `flat_state_check` + `exact_layer_order` sobre el frame devuelto
+/// (certificado de capas REAL, no prometido). La lección de la
+/// verificación de Lang & Demaine (OSME 2006) manda aquí: su algoritmo de
+/// facet ordering para bases uniaxiales está testeado pero NO demostrado
+/// ("we have not proven that the ROG satisfies the Justin conditions",
+/// Discussion) — así que ningún gadget de este catálogo hereda garantías
+/// de la literatura; las capas se certifican SIEMPRE con `layer_order`
+/// (que solo alcanza hasta `layer_order::MAX_FACES_EXACT` caras: para
+/// tiras más largas el gadget se construye igual pero SIN certificado de
+/// capas, y esa frontera es del que llama, declarada aquí).
+///
+/// `widths` en UNIDADES DE REJILLA (u32 ≥ 1): la pertenencia a la clase es
+/// por construcción, no por redondeo. El plegado plano deja el panel 0
+/// fijo en `[0, w0]` y refleja cada crease alternadamente (el acordeón
+/// clásico). Determinista: misma entrada, mismo CP y mismo frame.
+pub fn accordion_strip(
+    widths: &[u32],
+    height: u32,
+    pitch: f64,
+) -> Result<(CreasePattern, FoldFrame), StripGadgetError> {
+    if widths.is_empty() {
+        return Err(StripGadgetError::NoPanels);
+    }
+    if let Some(index) = widths.iter().position(|&w| w == 0) {
+        return Err(StripGadgetError::ZeroWidthPanel { index });
+    }
+    if height == 0 {
+        return Err(StripGadgetError::ZeroHeight);
+    }
+    if !pitch.is_finite() || pitch <= 0.0 {
+        return Err(StripGadgetError::InvalidPitch { pitch });
+    }
+    let n = widths.len();
+    let h = height as f64 * pitch;
+    // Abscisas de las fronteras de panel en el papel: x_0 = 0 .. x_n.
+    let mut xs = Vec::with_capacity(n + 1);
+    let mut acc = 0.0f64;
+    xs.push(0.0);
+    for &w in widths {
+        acc += w as f64 * pitch;
+        xs.push(acc);
+    }
+    // Filas de vértices: inferior (y=0) v_0..v_n, superior (y=h) v_{n+1}..
+    let mut vertices = Vec::with_capacity(2 * (n + 1));
+    for &x in &xs {
+        vertices.push(Vertex {
+            position: Point2::new(x, 0.0),
+            is_boundary: true,
+        });
+    }
+    for &x in &xs {
+        vertices.push(Vertex {
+            position: Point2::new(x, h),
+            is_boundary: true,
+        });
+    }
+    let top = n + 1;
+    // Pliegues interiores verticales, alternos empezando en valle. La
+    // convención de signo es la del engine: valle +, montaña −.
+    let mut creases = Vec::new();
+    for j in 1..n {
+        let (assignment, angle) = if j % 2 == 1 {
+            (CreaseAssignment::Valley, PI)
+        } else {
+            (CreaseAssignment::Mountain, -PI)
+        };
+        creases.push(Crease {
+            v0: j,
+            v1: top + j,
+            assignment,
+            target_fold_angle: angle,
+        });
+    }
+    // Borde del papel: inferior, superior y los dos costados.
+    for j in 0..n {
+        creases.push(Crease {
+            v0: j,
+            v1: j + 1,
+            assignment: CreaseAssignment::Border,
+            target_fold_angle: 0.0,
+        });
+        creases.push(Crease {
+            v0: top + j,
+            v1: top + j + 1,
+            assignment: CreaseAssignment::Border,
+            target_fold_angle: 0.0,
+        });
+    }
+    creases.push(Crease {
+        v0: 0,
+        v1: top,
+        assignment: CreaseAssignment::Border,
+        target_fold_angle: 0.0,
+    });
+    creases.push(Crease {
+        v0: n,
+        v1: top + n,
+        assignment: CreaseAssignment::Border,
+        target_fold_angle: 0.0,
+    });
+    let faces = (0..n)
+        .map(|j| Face {
+            vertices: vec![j, j + 1, top + j + 1, top + j],
+        })
+        .collect();
+    // Un ángulo por crease, MISMO orden que `creases` (Border = 0.0): el
+    // contrato de `FoldState` es posicional, no "solo los pliegues".
+    let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
+    // Plegado plano del acordeón: isometría por trozos sobre x. El panel 0
+    // queda fijo; cada crease refleja lo que viene detrás. `f(x)` se
+    // construye llevando (origen plegado, dirección) panel a panel.
+    let mut folded_at = Vec::with_capacity(n + 1);
+    let mut fx = 0.0f64;
+    let mut dir = 1.0f64;
+    folded_at.push(fx);
+    for &w in widths {
+        fx += dir * (w as f64 * pitch);
+        folded_at.push(fx);
+        dir = -dir;
+    }
+    let positions: Vec<Point3<f64>> = (0..2 * (n + 1))
+        .map(|v| {
+            let j = v % (n + 1);
+            let y = if v < n + 1 { 0.0 } else { h };
+            Point3::new(folded_at[j], y, 0.0)
+        })
+        .collect();
+    Ok((
+        CreasePattern {
+            vertices,
+            creases,
+            faces,
+        },
+        FoldFrame {
+            state: FoldState { fold_angles },
+            positions,
+        },
+    ))
 }
 
 /// Comprueba la pertenencia del CP a la clase box pleating sobre la

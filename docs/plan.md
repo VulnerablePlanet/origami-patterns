@@ -540,14 +540,25 @@ disponible gratis y se estaba tirando a la basura.
       detecta, este check sí. NEGATIVO de referencia: el fixture Miura 3×3
       del proyecto (CP válido del MVP cuyas diagonales no van a 45°) NO
       pertenece a la clase y el test exige que falle por DIRECCIÓN.
-- [ ] 5.7b Diseño generativo sobre rejilla (gadgets de box pleating:
-      tiras/uniaxial sobre rejilla estilo TreeMaker-discreto). BLOQUEADO en
-      su forma "resolver plegabilidad": NP-hard dentro de la clase (arriba).
-      Camino viable cuando toque, mismo patrón que 5.5b: gadgets CORRECTOS
-      POR CONSTRUCCIÓN (cada gadget trae su asignación M/V demostrada y su
-      test contra los validadores de otras fases), composición acotada, y
-      `box_pleating_check` como invariante de salida. Pendiente de la
-      investigación registrada en memoria (prompt de investigación 5.7b).
+- [~] 5.7b Diseño generativo sobre rejilla — EN CURSO: catálogo de gadgets
+      INICIADO, no completo. La investigación (research/) desbloqueó el
+      camino y una verificación directa del PDF de Lang & Demaine (OSME
+      2006) lo AJUSTÓ: su algoritmo de facet ordering para bases uniaxiales
+      está testeado pero NO demostrado ("we have not proven that the ROG
+      satisfies the Justin conditions", Discussion) — así que ningún gadget
+      hereda garantías de la literatura. Contrato del catálogo, fijado por
+      el Gadget 1 (`accordion_strip`): el constructor devuelve
+      `(CreasePattern, FoldFrame)` con anchuras en UNIDADES DE REJILLA
+      (clase por construcción, no por redondeo), y los tests certifican la
+      salida con los validadores de las OTRAS fases — `box_pleating_check`
+      (invariante de clase), `local_flat_foldability_check`, y
+      `flat_state_check` + `exact_layer_order` (certificado de capas REAL;
+      su oráculo físico es la espiral de 5.6, cuya geometría el acordeón
+      [2,1,3] reproduce exactamente). FRONTERA DECLARADA: más de
+      `MAX_FACES_EXACT` caras construyen y pertenecen a la clase, pero sin
+      certificado de capas (`TooManyFaces`, no promesa rota). Pendiente:
+      gadgets con vértices interiores (crossover/split de la reducción de
+      Akitaya et al.) y composición acotada. (222 tests, 4 nuevos.)
 - [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
       previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
       multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se

@@ -3,11 +3,19 @@
 //! El oráculo de referencia es el fixture Miura 3×3 del proyecto: NO es box
 //! pleating (sus diagonales no van a 45°) y el check debe decirlo. El
 //! positivo canónico es el waterbomb/diagonal sobre rejilla. Ningún test
-//! afirma nada de PLEGABILIDAD: la clase es sintáctica (Akitaya et al.,
-//! JCDCGG 2015 — la rejilla no hace tratable la plano-plegabilidad).
+//! del CHECK afirma nada de plegabilidad: la clase es sintáctica (Akitaya
+//! et al., JCDCGG 2015 — la rejilla no hace tratable la plano-plegabilidad).
+//! Los tests del GADGET (5.7b) sí certifican plegado, pero nunca por fe:
+//! toda afirmación pasa por los validadores de las otras fases.
 
-use engine::box_pleating::{box_pleating_check, BoxPleatingError, BoxPleatingViolation};
+use engine::box_pleating::{
+    accordion_strip, box_pleating_check, BoxPleatingError, BoxPleatingViolation, StripGadgetError,
+};
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
+use engine::flat_fold::local_flat_foldability_check;
+use engine::layer_order::{
+    count_valid_layer_orders, exact_layer_order, flat_state_check, LayerOrderError, MAX_FACES_EXACT,
+};
 use nalgebra::Point2;
 
 const TOL: f64 = 1e-9;
@@ -198,4 +206,111 @@ fn degenerate_crease_between_coincident_vertices_is_reported() {
         }
         other => panic!("esperaba NotBoxPleated, llegó {other:?}"),
     }
+}
+
+// ===========================================================================
+// 5.7b — Gadget 1: acordeón. El contrato del catálogo: el gadget construye,
+// las OTRAS fases certifican. Nada de lo que sigue confía en el gadget.
+// ===========================================================================
+
+#[test]
+fn accordion_strip_is_certified_by_the_other_phases() {
+    // [2,1,3] a pitch 0.5 reproduce EXACTAMENTE la geometría de la espiral
+    // de 5.6 (paneles [0,1],[1,1.5],[1.5,3], plegado en [0,1]/[0.5,1]/
+    // [0.5,2]): su oráculo físico aplica — 2 órdenes y certificado [0,1,2].
+    let (cp, frame) = accordion_strip(&[2, 1, 3], 2, 0.5).expect("entrada válida");
+
+    // Invariante de clase: lo que el gadget promete por construcción,
+    // verificado por el certificador que no sabe de gadgets.
+    box_pleating_check(&cp, 0.5, TOL).expect("el acordeón vive en la rejilla 0.5");
+
+    // Condiciones locales (la tira no tiene vértices interiores: pasan
+    // trivialmente, igual que en la espiral de 5.6 — se exige igualmente
+    // para que un futuro gadget CON vértices interiores no relaje esto).
+    local_flat_foldability_check(&cp, TOL).expect("sin vértices interiores que violar");
+
+    // Certificado de capas REAL: puerta de estado plano + orden exacto.
+    let flat = flat_state_check(&cp, &frame, TOL).expect("el frame del gadget ES plano");
+    assert_eq!(
+        count_valid_layer_orders(&cp, &flat).unwrap(),
+        2,
+        "el apilado del acordeón y su volteo, nada más"
+    );
+    let cert = exact_layer_order(&cp, &flat).expect("existe orden válido");
+    assert_eq!(cert.layer_of_face, vec![0, 1, 2]);
+}
+
+#[test]
+fn accordion_fold_angles_honor_the_positional_contract() {
+    // `FoldState::fold_angles` es POSICIONAL respecto a `creases` (Border
+    // incluido, con 0.0). Este test es la regresión del bug de construcción:
+    // los ángulos se calcularon una vez ANTES de añadir los bordes.
+    let (cp, frame) = accordion_strip(&[1, 1, 1, 1], 1, 1.0).expect("entrada válida");
+    assert_eq!(frame.state.fold_angles.len(), cp.creases.len());
+    for (crease, &angle) in cp.creases.iter().zip(&frame.state.fold_angles) {
+        match crease.assignment {
+            CreaseAssignment::Valley => assert!(angle > 0.0, "valle es +"),
+            CreaseAssignment::Mountain => assert!(angle < 0.0, "montaña es −"),
+            _ => assert_eq!(angle, 0.0, "Border/Flat no pliegan"),
+        }
+    }
+    // Y la alternancia V/M/V… empezando en valle, que es lo que hace
+    // acordeón al acordeón.
+    let interior: Vec<_> = cp
+        .creases
+        .iter()
+        .filter(|c| c.assignment.is_fold())
+        .map(|c| c.assignment)
+        .collect();
+    assert_eq!(
+        interior,
+        vec![
+            CreaseAssignment::Valley,
+            CreaseAssignment::Mountain,
+            CreaseAssignment::Valley,
+        ]
+    );
+}
+
+#[test]
+fn accordion_beyond_exact_limit_builds_but_gets_no_layer_certificate() {
+    // La frontera declarada en el doc del gadget: tiras más largas que
+    // `MAX_FACES_EXACT` se construyen y pertenecen a la clase, pero el
+    // certificado de capas NO existe — el error es del solicitante, no un
+    // cuelgue ni una promesa rota.
+    let widths = vec![1u32; MAX_FACES_EXACT + 1];
+    let (cp, frame) = accordion_strip(&widths, 1, 1.0).expect("construir siempre construye");
+    box_pleating_check(&cp, 1.0, TOL).expect("la clase no depende del tamaño");
+    let flat = flat_state_check(&cp, &frame, TOL).expect("el frame sigue siendo plano");
+    match exact_layer_order(&cp, &flat) {
+        Err(LayerOrderError::TooManyFaces { count, limit }) => {
+            assert_eq!(count, MAX_FACES_EXACT + 1);
+            assert_eq!(limit, MAX_FACES_EXACT);
+        }
+        other => panic!("esperaba TooManyFaces, llegó {other:?}"),
+    }
+}
+
+#[test]
+fn accordion_strip_rejects_degenerate_inputs() {
+    assert!(matches!(
+        accordion_strip(&[], 2, 0.5),
+        Err(StripGadgetError::NoPanels)
+    ));
+    assert!(matches!(
+        accordion_strip(&[2, 0, 1], 2, 0.5),
+        Err(StripGadgetError::ZeroWidthPanel { index: 1 })
+    ));
+    assert!(matches!(
+        accordion_strip(&[1], 0, 0.5),
+        Err(StripGadgetError::ZeroHeight)
+    ));
+    assert!(matches!(
+        accordion_strip(&[1], 1, 0.0),
+        Err(StripGadgetError::InvalidPitch { .. })
+    ));
+    assert!(matches!(
+        accordion_strip(&[1], 1, f64::NAN),
+        Err(StripGadgetError::InvalidPitch { .. })
+    ));
 }
