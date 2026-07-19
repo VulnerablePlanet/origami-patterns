@@ -519,8 +519,35 @@ disponible gratis y se estaba tirando a la basura.
       tope. LÍMITES DECLARADOS: certificado solo hasta `MAX_FACES_EXACT`;
       los disparadores geométricos comparten el epsilon de la coplanaridad
       (compromiso heredado de `collision`, declarado en la cabecera).
-- [ ] 5.7 Box pleating / grid CP — caso particular de 5.3–5.5 sobre rejilla,
-      el más útil para el editor manual que ya existe.
+- [x] 5.7 `engine::box_pleating` — certificador de CLASE box pleating:
+      vértices en rejilla de paso `pitch` y creases a 0°/45°/90°. El
+      enunciado original ("caso particular de 5.3–5.5 sobre rejilla")
+      prometía GENERACIÓN; eso es 5.7b y está separado a propósito, porque
+      la mitad certificable HOY es la pertenencia a la clase — un predicado
+      SINTÁCTICO, barato, sin teoría — y la mitad generativa arrastra la
+      dureza de siempre. La advertencia es de la LITERATURA: "Box Pleating
+      is Hard" (Akitaya, Cheung, Demaine, Horiyama, Hull, Ku, Tachi,
+      Uehara — JCDCGG 2015): restringir a rejilla y 45° NO hace tratable la
+      plano-plegabilidad global. Por eso NO existe `box_pleating_foldable`:
+      la plegabilidad se pregunta donde siempre (locales, pipeline,
+      `layer_order` acotado). HECHO (218 tests en engine, 7 nuevos).
+      Violaciones con datos (la convención del engine): `VertexOffGrid`
+      lleva el punto de rejilla MÁS CERCANO (el editor puede ofrecer el
+      snap), `CreaseOffAxes` lleva el ángulo en grados ("esta línea va a
+      26.6°"). NaN explícito, nunca aprobación silenciosa (lección 5.4:
+      `NaN > tol` es `false`). El caso que motiva el check direccional:
+      extremos EN rejilla con pendiente 1/2 — el snap del editor no lo
+      detecta, este check sí. NEGATIVO de referencia: el fixture Miura 3×3
+      del proyecto (CP válido del MVP cuyas diagonales no van a 45°) NO
+      pertenece a la clase y el test exige que falle por DIRECCIÓN.
+- [ ] 5.7b Diseño generativo sobre rejilla (gadgets de box pleating:
+      tiras/uniaxial sobre rejilla estilo TreeMaker-discreto). BLOQUEADO en
+      su forma "resolver plegabilidad": NP-hard dentro de la clase (arriba).
+      Camino viable cuando toque, mismo patrón que 5.5b: gadgets CORRECTOS
+      POR CONSTRUCCIÓN (cada gadget trae su asignación M/V demostrada y su
+      test contra los validadores de otras fases), composición acotada, y
+      `box_pleating_check` como invariante de salida. Pendiente de la
+      investigación registrada en memoria (prompt de investigación 5.7b).
 - [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
       previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
       multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se
