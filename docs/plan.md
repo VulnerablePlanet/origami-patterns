@@ -449,13 +449,54 @@ entrada.
       ORÁCULO: el CP se valida con `kawasaki_check`, `maekawa_check` y
       `local_flat_foldability_check` — otras fases, que no saben nada de
       moléculas. No hay nada reimplementado contra lo que compararse.
-- [ ] 5.5b Molécula universal para polígonos de orden superior — BLOQUEADA por lo
-      de arriba: la geometría se puede construir, la asignación M/V no. Camino
-      viable cuando toque: apoyarse en `flat_fold` para BUSCAR una asignación
-      válida sobre la geometría ya construida (exacto en instancias pequeñas,
-      con el límite declarado en el tipo), que es exactamente lo que Lang hace
-      "by empirical means". Requiere además la fractura de Lang (§5.2) para los
-      polígonos no convexos, que es otro algoritmo, no un caso de este.
+- [~] 5.5b Molécula universal para polígonos de orden superior — EN CURSO,
+      DESBLOQUEADA (2026-07-19) por la investigación (research/) más la
+      verificación de fuentes primarias, y por las herramientas que 5.6/5.7b
+      construyeron después de escribir el bloqueo. LO VERIFICADO: (1) Lang '96
+      §5.3 SÍ da la asignación del esqueleto de la molécula — "the angle
+      bisectors that cross the ring become mountain folds", "active reduced
+      paths that cross the core become valley folds", y las perpendiculares
+      "may be mountain, valley, or flat, depending on the desired orientation
+      of the flaps" (la misma libertad que `ear_edge` hace explícita en el
+      triángulo); lo que no existe es el algoritmo COMPLETO (perpendiculares
+      + interacción entre moléculas), NP-completo por Bern–Hayes. OJO: el
+      resumen de la investigación traía la nomenclatura invertida
+      (ridge=valley, gusset=mountain) — contrastado contra el PDF, es al
+      revés: bisectrices/ridges = MOUNTAIN, caminos reducidos activos
+      (gussets) = VALLEY. (2) Bowers & Streinu (AMAI 74:371–400, 2015; PDF
+      recuperado de Wayback) DEMUESTRAN el Main Theorem: la superficie de
+      Lang construida sobre T e isométrica al polígono existe Y ES ÚNICA syss
+      el polígono es de Lang — corrección formal del algoritmo, O(n³) directo
+      y O(n²·log n) en SYNASC'13; y en ADG'12 demuestran que el plegado
+      RÍGIDO continuo puede no existir (hay moléculas cuyo estado plano es
+      completamente rígido). El plegado plano CONTINUO queda abierto — la
+      certificación nuestra es del ESTADO, como siempre, así que no nos
+      bloquea. PLAN: (a) `reflected_fold_frame` ✔; (b) el sweep de la
+      molécula (inset h + dos eventos: contracción de arista / camino
+      reducido activo → partición recursiva) con asignación del esqueleto
+      según §5.3; (c) certificación con los validadores de las otras fases +
+      el frame derivado + certificado de capas en instancias pequeñas — la
+      búsqueda "by empirical means" de Lang hecha exacta y con certificado
+      vía el puente de 5.6. Límites declarados: solo polígonos CONVEXOS (la
+      fractura de §5.2 es otro algoritmo; en Bowers–Streinu la no-convexidad
+      sigue ABIERTA como problema), y capas solo hasta `MAX_FACES_EXACT`.
+      HECHO (a): `fold_state::reflected_fold_frame(cp, tolerance)` — el
+      estado plano que una ASIGNACIÓN implica, desarrollando caras por
+      reflexiones (cara 0 = identidad, BFS determinista). La molécula no
+      trae frame a mano como los gadgets de 5.7b, y sin frame no hay
+      `flat_state_check` ni capas. Garantiza CIERRE (la relación de plegado
+      verificada como MAPAS en todas las creases compartidas —
+      `FoldMismatch` con crease y desviación), NO plegabilidad (el frame
+      puede autointersecar; lo juzgan los validadores). HALLAZGO de su
+      test: verificar solo VÉRTICES deja pasar cierres falsos — en el
+      waterbomb con un pliegue quitado, las dos mitades de cada diagonal
+      comparten recta y existe un desarrollo cuyos vértices cierran todos
+      (el pliegue simple por la diagonal entera) con la crease discrepante
+      sin plegar; la verificación por mapas lo caza. ORÁCULO: el catálogo
+      entero de 5.7b — el desarrollo reproduce el frame físico de los 4
+      gadgets salvo isometría global (matriz completa de distancias por
+      pares) y sus conteos certificados (2, 8, 4, 8) con el frame derivado.
+      (251 tests.)
 ### Lección de 5.5: no le preguntes a la coma flotante lo que ya sabes
 
 La proptest de la molécula cazó un CP rechazado por "pliegue colgante" en un
