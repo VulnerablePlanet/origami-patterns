@@ -472,12 +472,11 @@ entrada.
       completamente rígido). El plegado plano CONTINUO queda abierto — la
       certificación nuestra es del ESTADO, como siempre, así que no nos
       bloquea. PLAN: (a) `reflected_fold_frame` ✔; (b) el sweep de la
-      molécula (inset h + dos eventos: contracción de arista / camino
-      reducido activo → partición recursiva) con asignación del esqueleto
-      según §5.3; (c) certificación con los validadores de las otras fases +
-      el frame derivado + certificado de capas en instancias pequeñas — la
-      búsqueda "by empirical means" de Lang hecha exacta y con certificado
-      vía el puente de 5.6. Límites declarados: solo polígonos CONVEXOS (la
+      molécula ✔ (sin gusset — ver PENDIENTE); (c) certificación con los
+      validadores de las otras fases + el frame derivado + certificado de
+      capas ✔ — la búsqueda "by empirical means" de Lang hecha exacta y con
+      certificado vía el puente de 5.6. Límites declarados: solo polígonos
+      CONVEXOS (la
       fractura de §5.2 es otro algoritmo; en Bowers–Streinu la no-convexidad
       sigue ABIERTA como problema), y capas solo hasta `MAX_FACES_EXACT`.
       HECHO (a): `fold_state::reflected_fold_frame(cp, tolerance)` — el
@@ -496,7 +495,40 @@ entrada.
       entero de 5.7b — el desarrollo reproduce el frame físico de los 4
       gadgets salvo isometría global (matriz completa de distancias por
       pares) y sus conteos certificados (2, 8, 4, 8) con el frame derivado.
-      (251 tests.)
+      HECHO (b)+(c): `molecule::universal_molecule(polygon, tree, nodes,
+      scale, tolerance)` — el barrido de Lang §5.1 con la asignación
+      canónica del esqueleto y un GATE a la salida. La cinemática evita
+      normalizar sumas casi nulas: con las normales interiores unitarias,
+      `1 + n_izq·n_der = 2·sin²(α/2)` y `vel = (n_izq+n_der)/eso` da la
+      bisectriz con módulo `1/sin(α/2)` exacto; la reducción del árbol es la
+      ec. (3) (`l' = l − h·(cot+cot)`) sobre una matriz por pares. Eventos:
+      contracción (fusión de esquinas en el incentro del triángulo virtual
+      → hereda la Kawasaki de la rabbit ear; `j+1` ridges M + `j` perps V,
+      `|M−V|=2` ✓), terminal de PUNTO (k ridges M + k−2 perps V, elección
+      canónica = saltar los dos lados de índice más bajo — en el triángulo
+      reproduce `rabbit_ear(ear_edge=2)`, y el test lo exige) y terminal de
+      SEGMENTO (la espina M, que es un camino reducido activo — el tronco
+      del árbol). El gusset NO se construye: activación estricta antes de
+      toda contracción → error tipado `ReducedPathActive{corner, other,
+      height}`. DOBLES DERIVACIONES en runtime: cada lado del frente sigue
+      activo (geometría vs árbol), los constituyentes de una fusión
+      coinciden en sus longitudes reducidas (media canónica ordenada →
+      determinismo bit a bit, testeado rotando la entrada), terminal de
+      punto exige árbol exhausto y el de segmento exige espina = camino
+      reducido. GATE: como Kawasaki en terminales de grado alto no tiene
+      teorema aquí, la salida pasa por `local_flat_foldability_check` o se
+      devuelve `CanonicalAssignmentDoesNotFold` — nunca un CP inválido en
+      silencio. FIXTURES a mano: Husimi (cuadrado 2 + estrella: centro
+      (1,1), 4M/2V/6B, sectores 45×4+90×2, Kawasaki 0 ✓), Maekawa
+      (rectángulo 4×2 + árbol en H: espina (1,1)–(3,1) = tronco 4–5,
+      5M/2V, la diagonal se activa EXACTAMENTE en h=1 — tangencia,
+      discriminante 0, no gusset), y el trapecio tangencial w=1+√5 cuyo
+      gusset dispara a h = (3+√5)/20 EXACTO (raíz verificada sustituyendo
+      en la cuadrática a mano). Cada CP certificado con la cadena completa:
+      validadores + `reflected_fold_frame` + `flat_state_check` +
+      `exact_layer_order`. PENDIENTE: el gusset quad (partir el polígono
+      por el camino activo — ambos trozos son de Lang por el Main Theorem —
+      y derivar SU asignación con la misma disciplina). (257 tests.)
 ### Lección de 5.5: no le preguntes a la coma flotante lo que ya sabes
 
 La proptest de la molécula cazó un CP rechazado por "pliegue colgante" en un

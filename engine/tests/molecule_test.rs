@@ -22,9 +22,13 @@
 
 use engine::cp::{CreaseAssignment, CreasePattern, VertexId};
 use engine::flat_fold::local_flat_foldability_check;
+use engine::fold_state::reflected_fold_frame;
 use engine::kawasaki::kawasaki_check;
+use engine::layer_order::{exact_layer_order, flat_state_check};
 use engine::maekawa::maekawa_check;
-use engine::molecule::{active_polygon_check, rabbit_ear_molecule, MoleculeError};
+use engine::molecule::{
+    active_polygon_check, rabbit_ear_molecule, universal_molecule, MoleculeError,
+};
 use engine::tree::{Tree, TreeEdge};
 use nalgebra::Point2;
 use proptest::prelude::*;
@@ -86,15 +90,8 @@ fn star_345() -> Tree {
 
 /// La molécula del fixture, con la oreja en el lado `AB` (arista 0).
 fn molecule_345() -> CreasePattern {
-    rabbit_ear_molecule(
-        &triangle_345(),
-        &star_345(),
-        &[0, 1, 2],
-        1.0,
-        0,
-        ACTIVE_TOL,
-    )
-    .expect("el 3-4-5 con su estrella es un polígono activo triangular válido")
+    rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, 0, ACTIVE_TOL)
+        .expect("el 3-4-5 con su estrella es un polígono activo triangular válido")
 }
 
 // ---------------------------------------------------------------------------
@@ -113,11 +110,7 @@ fn find_vertex(cp: &CreasePattern, x: f64, y: f64) -> VertexId {
 }
 
 /// Asignación de la crease entre dos vértices, o `None` si no hay arista.
-fn assignment_between(
-    cp: &CreasePattern,
-    a: VertexId,
-    b: VertexId,
-) -> Option<CreaseAssignment> {
+fn assignment_between(cp: &CreasePattern, a: VertexId, b: VertexId) -> Option<CreaseAssignment> {
     cp.creases
         .iter()
         .find(|c| (c.v0 == a && c.v1 == b) || (c.v0 == b && c.v1 == a))
@@ -211,7 +204,11 @@ fn la_rabbit_ear_del_3_4_5_pone_el_incentro_en_1_1_y_sus_cuatro_sectores_salen_a
     let cp = molecule_345();
 
     // --- Los cinco vértices, y solo cinco.
-    assert_eq!(cp.vertices.len(), 5, "A, B, C, el incentro y el pie de la oreja");
+    assert_eq!(
+        cp.vertices.len(),
+        5,
+        "A, B, C, el incentro y el pie de la oreja"
+    );
     let a = find_vertex(&cp, 0.0, 0.0);
     let b = find_vertex(&cp, 4.0, 0.0);
     let c = find_vertex(&cp, 0.0, 3.0);
@@ -263,7 +260,11 @@ fn la_rabbit_ear_del_3_4_5_pone_el_incentro_en_1_1_y_sus_cuatro_sectores_salen_a
     );
 
     // --- Ocho aristas: 3 bisectrices + 1 oreja + 4 tramos de borde.
-    assert_eq!(cp.creases.len(), 8, "3 bisectrices + 1 oreja + 4 tramos de borde");
+    assert_eq!(
+        cp.creases.len(),
+        8,
+        "3 bisectrices + 1 oreja + 4 tramos de borde"
+    );
 
     // --- Los cuatro sectores del incentro, contra las cuentas a mano.
     let sectors = cp.fold_sector_angles(i);
@@ -283,7 +284,10 @@ fn la_rabbit_ear_del_3_4_5_pone_el_incentro_en_1_1_y_sus_cuatro_sectores_salen_a
 
     // --- Y los números redondos, por si la fórmula de arriba se torciera:
     // 45° y 135° son exactos en este triángulo.
-    assert!((sectors[0] - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "45°");
+    assert!(
+        (sectors[0] - std::f64::consts::FRAC_PI_4).abs() < 1e-12,
+        "45°"
+    );
     assert!(
         (sectors[2] - 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-12,
         "135°"
@@ -351,12 +355,10 @@ fn las_tres_elecciones_de_oreja_producen_un_cp_valido() {
         assert_eq!(cp.creases.len(), 8, "oreja {ear}");
     }
     let a = canonical_json(
-        &rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, 0, ACTIVE_TOL)
-            .unwrap(),
+        &rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, 0, ACTIVE_TOL).unwrap(),
     );
     let b = canonical_json(
-        &rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, 1, ACTIVE_TOL)
-            .unwrap(),
+        &rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, 1, ACTIVE_TOL).unwrap(),
     );
     assert_ne!(a, b, "dos orejas distintas no pueden dar el mismo CP");
 }
@@ -403,7 +405,10 @@ fn la_geometria_de_la_molecula_realiza_las_longitudes_de_solapa_del_arbol() {
     let s = (a + b + c) / 2.0;
     let area = (s * (s - a) * (s - b) * (s - c)).sqrt();
     let r = area / s;
-    assert!((r - 1.0).abs() < 1e-12, "el inradio del 3-4-5 es 1, salió {r}");
+    assert!(
+        (r - 1.0).abs() < 1e-12,
+        "el inradio del 3-4-5 es 1, salió {r}"
+    );
 
     for k in 0..3 {
         let d = point_line_distance(&i_pos, &tri[k], &tri[(k + 1) % 3]);
@@ -421,7 +426,11 @@ fn la_geometria_de_la_molecula_realiza_las_longitudes_de_solapa_del_arbol() {
     let flap_by_tree: Vec<f64> = (0..3)
         .map(|u| tree.path_length(u, median).expect("nodos del árbol"))
         .collect();
-    assert_eq!(flap_by_tree, vec![1.0, 3.0, 2.0], "l_A = 1, l_B = 3, l_C = 2");
+    assert_eq!(
+        flap_by_tree,
+        vec![1.0, 3.0, 2.0],
+        "l_A = 1, l_B = 3, l_C = 2"
+    );
 
     // Longitud de solapa medida sobre el PAPEL: la tangente desde cada vértice.
     // La identidad clásica de la mediana de un árbol, d(u,m) = (l_uv + l_uw −
@@ -474,9 +483,8 @@ fn rotar_los_vertices_de_entrada_da_el_mismo_cp_bit_a_bit() {
 
     // (polígono, nodos, arista de la oreja) — las tres son la misma molécula:
     // triángulo 3-4-5 con la oreja en el lado AB.
-    let base = canonical_json(
-        &rabbit_ear_molecule(&tri, &tree, &[0, 1, 2], 1.0, 0, ACTIVE_TOL).unwrap(),
-    );
+    let base =
+        canonical_json(&rabbit_ear_molecule(&tri, &tree, &[0, 1, 2], 1.0, 0, ACTIVE_TOL).unwrap());
 
     let rot1 = canonical_json(
         &rabbit_ear_molecule(
@@ -501,8 +509,14 @@ fn rotar_los_vertices_de_entrada_da_el_mismo_cp_bit_a_bit() {
         .unwrap(),
     );
 
-    assert_eq!(base, rot1, "rotar [A,B,C] → [B,C,A] no puede mover ni un ULP");
-    assert_eq!(base, rot2, "rotar [A,B,C] → [C,A,B] no puede mover ni un ULP");
+    assert_eq!(
+        base, rot1,
+        "rotar [A,B,C] → [B,C,A] no puede mover ni un ULP"
+    );
+    assert_eq!(
+        base, rot2,
+        "rotar [A,B,C] → [C,A,B] no puede mover ni un ULP"
+    );
 }
 
 /// Determinismo puro: la misma llamada, dos veces, bit a bit.
@@ -568,7 +582,10 @@ fn un_vertice_colineal_se_rechaza_por_no_ser_convexo_estricto() {
     match err {
         MoleculeError::NotConvex { vertex, turn } => {
             assert_eq!(vertex, 1);
-            assert!(turn.abs() < 1e-9, "el giro de un vértice colineal es ~0: {turn}");
+            assert!(
+                turn.abs() < 1e-9,
+                "el giro de un vértice colineal es ~0: {turn}"
+            );
         }
         otro => panic!("se esperaba NotConvex, salió {otro:?}"),
     }
@@ -638,7 +655,10 @@ fn un_lado_con_holgura_no_es_un_camino_activo_y_se_rechaza_con_su_residuo() {
         } => {
             assert_eq!(edge, 0, "el lado AB es la arista 0");
             assert!((paper_distance - 4.0).abs() < 1e-12, "|AB| = 4");
-            assert!((required - 3.5).abs() < 1e-12, "el árbol pide 1 + 2.5 = 3.5");
+            assert!(
+                (required - 3.5).abs() < 1e-12,
+                "el árbol pide 1 + 2.5 = 3.5"
+            );
             assert!((residual - 0.5).abs() < 1e-12, "sobra 0.5 de papel");
         }
         otro => panic!("se esperaba BoundaryPathNotActive, salió {otro:?}"),
@@ -684,8 +704,8 @@ fn un_triangulo_horario_se_rechaza_por_la_orientacion_y_no_por_la_convexidad() {
         Point2::new(0.0, 3.0),
         Point2::new(4.0, 0.0),
     ];
-    let err = active_polygon_check(&cw, &star_345(), &[0, 1, 2], 1.0, ACTIVE_TOL)
-        .expect_err("horario");
+    let err =
+        active_polygon_check(&cw, &star_345(), &[0, 1, 2], 1.0, ACTIVE_TOL).expect_err("horario");
     assert_eq!(err, MoleculeError::NotCounterClockwise);
 }
 
@@ -991,4 +1011,378 @@ proptest! {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// LA MOLÉCULA UNIVERSAL (Fase 5.5b): el barrido, verificado a mano
+// ---------------------------------------------------------------------------
+//
+// Misma estrategia de oráculos que la rabbit ear, más un escalón: cada CP se
+// CERTIFICA con la cadena completa de las otras fases — `reflected_fold_frame`
+// (5.5b-a: el estado plano que la asignación implica, por reflexiones),
+// `flat_state_check` (5.6: el token de estado plano) y `exact_layer_order`
+// (5.6: existe un orden de capas exacto). Ninguno de los tres sabe nada del
+// barrido; si la molécula miente, la cadena la caza.
+
+/// Certificación completa de una molécula universal: los tres validadores
+/// locales, el frame derivado de la asignación y un orden de capas exacto.
+fn certify_molecule(cp: &CreasePattern, context: &str) {
+    kawasaki_check(cp, ANGLE_TOL).unwrap_or_else(|e| panic!("{context}: Kawasaki falla: {e:?}"));
+    maekawa_check(cp).unwrap_or_else(|e| panic!("{context}: Maekawa falla: {e:?}"));
+    local_flat_foldability_check(cp, ANGLE_TOL)
+        .unwrap_or_else(|e| panic!("{context}: plano-plegabilidad local falla: {e:?}"));
+    let frame = reflected_fold_frame(cp, ANGLE_TOL)
+        .unwrap_or_else(|e| panic!("{context}: la asignación no desarrolla un frame: {e:?}"));
+    let flat = flat_state_check(cp, &frame, ANGLE_TOL)
+        .unwrap_or_else(|e| panic!("{context}: el frame derivado no es un estado plano: {e:?}"));
+    exact_layer_order(cp, &flat)
+        .unwrap_or_else(|e| panic!("{context}: no existe orden de capas exacto: {e:?}"));
+}
+
+/// El caso n = 3 del barrido debe reproducir la rabbit ear — no por decreto,
+/// sino porque en un triángulo activo los tres lados se contraen A LA VEZ en
+/// h = r (la identidad `l_i = r·cot(α_i/2)` de las tangentes) y el terminal de
+/// punto con la elección canónica (saltar los DOS lados de índice más bajo)
+/// pliega exactamente la perpendicular del lado 2, que es `ear_edge = 2`.
+///
+/// La comparación es GEOMÉTRICA con tolerancia, no bit a bit: las dos
+/// construcciones llegan al incentro por aritmética distinta (fórmula ponderada
+/// vs media canónica de esquinas barridas) y exigir igualdad de ULPs sería
+/// exigir una coincidencia que ninguna identidad matemática promete.
+#[test]
+fn la_molecula_universal_del_triangulo_es_la_rabbit_ear() {
+    let um = universal_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, ACTIVE_TOL)
+        .expect("el 3-4-5 es un polígono activo válido para el barrido");
+    let ear = rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, 2, ACTIVE_TOL)
+        .expect("la rabbit ear con oreja en el lado 2");
+
+    assert_eq!(um.vertices.len(), ear.vertices.len());
+    assert_eq!(um.creases.len(), ear.creases.len());
+    // Cada vértice de la rabbit ear existe en la molécula universal (ambos
+    // salen de `planar` en orden canónico por posición, así que emparejar por
+    // posición es emparejar de verdad)...
+    for v in &ear.vertices {
+        find_vertex(&um, v.position.x, v.position.y);
+    }
+    // ...y cada crease lleva la MISMA asignación entre los mismos puntos.
+    for c in &ear.creases {
+        let p0 = &ear.vertices[c.v0].position;
+        let p1 = &ear.vertices[c.v1].position;
+        let a = find_vertex(&um, p0.x, p0.y);
+        let b = find_vertex(&um, p1.x, p1.y);
+        assert_eq!(
+            assignment_between(&um, a, b),
+            Some(c.assignment),
+            "la crease ({p0:?} – {p1:?}) difiere entre el barrido y la rabbit ear"
+        );
+    }
+    certify_molecule(&um, "triángulo 3-4-5");
+}
+
+/// La molécula de HUSIMI: el cuadrado de lado 2 con la estrella de 4 puntas de
+/// longitud 1. TODO sale a mano:
+///
+/// ```text
+///     Los cuatro lados son activos (1 + 1 = 2) y las diagonales tienen holgura
+///     (2√2 ≈ 2.83 ≥ 2). Cada esquina es de 90°, así que cot(45°) = 1 y cada
+///     lado se contrae a h = 2/(1+1) = 1: TERMINAL DE PUNTO en el centro (1,1),
+///     a la vez que los caminos reducidos l(h) = 2 − 2h se anulan (árbol
+///     exhausto ✓ — la coincidencia no es casual, es el Main Theorem).
+///
+///     Ridges: las 4 diagonales esquina → centro, MONTAÑA.
+///     Perpendiculares: lados {0,1,2,3}, se saltan los DOS más bajos → valles
+///     del centro al lado 2 (pie (1,2)) y al lado 3 (pie (0,1)).
+///
+///     Kawasaki en el centro (direcciones 45°, 90°, 135°, 180°, 225°, 315°):
+///     sectores 45, 45, 45, 45, 90, 90 → 45 − 45 + 45 − 45 + 90 − 90 = 0 ✓
+///     Maekawa: |4M − 2V| = 2 ✓
+/// ```
+#[test]
+fn la_molecula_de_husimi_colapsa_el_cuadrado_en_su_centro_y_sale_a_mano() {
+    let square = [
+        Point2::new(0.0, 0.0),
+        Point2::new(2.0, 0.0),
+        Point2::new(2.0, 2.0),
+        Point2::new(0.0, 2.0),
+    ];
+    let star4 = Tree::new(
+        5,
+        &[
+            TreeEdge::new(4, 0, 1.0),
+            TreeEdge::new(4, 1, 1.0),
+            TreeEdge::new(4, 2, 1.0),
+            TreeEdge::new(4, 3, 1.0),
+        ],
+    )
+    .unwrap();
+    let cp = universal_molecule(&square, &star4, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect("el cuadrado de Husimi es un polígono activo válido");
+
+    // La geometría, punto a punto.
+    let center = find_vertex(&cp, 1.0, 1.0);
+    assert!(!cp.vertices[center].is_boundary);
+    assert_eq!(cp.vertices.len(), 7); // 4 esquinas + centro + 2 pies
+
+    for corner in [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)] {
+        let v = find_vertex(&cp, corner.0, corner.1);
+        assert_eq!(
+            assignment_between(&cp, v, center),
+            Some(CreaseAssignment::Mountain),
+            "el ridge de {corner:?} al centro debe ser montaña"
+        );
+    }
+    for foot in [(1.0, 2.0), (0.0, 1.0)] {
+        let v = find_vertex(&cp, foot.0, foot.1);
+        assert_eq!(
+            assignment_between(&cp, v, center),
+            Some(CreaseAssignment::Valley),
+            "la perpendicular del centro a {foot:?} debe ser valle"
+        );
+    }
+
+    // Los conteos, derivados arriba (segunda derivación: la enumeración
+    // geométrica del doc, no el algoritmo).
+    let m = cp
+        .creases
+        .iter()
+        .filter(|c| c.assignment == CreaseAssignment::Mountain)
+        .count();
+    let v = cp
+        .creases
+        .iter()
+        .filter(|c| c.assignment == CreaseAssignment::Valley)
+        .count();
+    let b = cp
+        .creases
+        .iter()
+        .filter(|c| c.assignment == CreaseAssignment::Border)
+        .count();
+    assert_eq!((m, v, b), (4, 2, 6));
+
+    certify_molecule(&cp, "cuadrado de Husimi");
+}
+
+/// La molécula de MAEKAWA: el rectángulo 4×2 con el árbol en H — el primer
+/// fixture con TERMINAL DE SEGMENTO (espina). A mano:
+///
+/// ```text
+///     Árbol: nodos internos 4–5 a distancia 2; hojas 0,3 en el 4 y 1,2 en el
+///     5, todas de longitud 1. Lados: 4 = 1+2+1 ✓ y 2 = 1+1 ✓ activos;
+///     diagonales √20 ≈ 4.47 ≥ 4 ✓.
+///
+///     Esquinas de 90° (cot 45° = 1): los lados cortos (longitud 2, ritmo 2)
+///     mueren a h = 1; los largos (4/2 = 2) sobreviven. Dos fusiones
+///     simultáneas: (v1,v2) → (3,1) y (v3,v0) → (1,1). Quedan 2 esquinas:
+///     TERMINAL DE SEGMENTO con espina (1,1)–(3,1), cuyo camino reducido vale
+///     4 − 1·2 = 2 = |PQ| ✓ (la espina ES el tronco 4–5 del árbol).
+///
+///     Cada nodo: 2 ridges M + 1 perpendicular V al lado corto + espina M
+///     → grado 4, |3M − 1V| = 2 ✓. Kawasaki en (1,1) (direcciones 0°, 135°,
+///     180°, 225°): 135 − 45 + 45 − 135 = 0 ✓.
+///
+///     El camino reducido (0,2) NO parte la molécula: su activación cae
+///     exactamente en h = 1 (discriminante cero, tangencia), que es la
+///     coincidencia del terminal, no un gusset temprano.
+/// ```
+#[test]
+fn la_molecula_de_maekawa_pliega_el_rectangulo_a_su_espina() {
+    let rect = [
+        Point2::new(0.0, 0.0),
+        Point2::new(4.0, 0.0),
+        Point2::new(4.0, 2.0),
+        Point2::new(0.0, 2.0),
+    ];
+    let htree = Tree::new(
+        6,
+        &[
+            TreeEdge::new(4, 5, 2.0),
+            TreeEdge::new(4, 0, 1.0),
+            TreeEdge::new(5, 1, 1.0),
+            TreeEdge::new(5, 2, 1.0),
+            TreeEdge::new(4, 3, 1.0),
+        ],
+    )
+    .unwrap();
+    let cp = universal_molecule(&rect, &htree, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect("el rectángulo de Maekawa es un polígono activo válido");
+
+    let left = find_vertex(&cp, 1.0, 1.0);
+    let right = find_vertex(&cp, 3.0, 1.0);
+    assert!(!cp.vertices[left].is_boundary);
+    assert!(!cp.vertices[right].is_boundary);
+    assert_eq!(cp.vertices.len(), 8); // 4 esquinas + 2 nodos + 2 pies
+
+    // La espina.
+    assert_eq!(
+        assignment_between(&cp, left, right),
+        Some(CreaseAssignment::Mountain),
+        "la espina es la montaña central de la base"
+    );
+    // Los ridges de cada nodo.
+    for (corner, node) in [
+        ((0.0, 0.0), left),
+        ((0.0, 2.0), left),
+        ((4.0, 0.0), right),
+        ((4.0, 2.0), right),
+    ] {
+        let v = find_vertex(&cp, corner.0, corner.1);
+        assert_eq!(
+            assignment_between(&cp, v, node),
+            Some(CreaseAssignment::Mountain),
+            "el ridge de {corner:?} debe ser montaña"
+        );
+    }
+    // Las perpendiculares a los lados cortos.
+    for (foot, node) in [((0.0, 1.0), left), ((4.0, 1.0), right)] {
+        let v = find_vertex(&cp, foot.0, foot.1);
+        assert_eq!(
+            assignment_between(&cp, v, node),
+            Some(CreaseAssignment::Valley),
+            "la perpendicular a {foot:?} debe ser valle"
+        );
+    }
+
+    let m = cp
+        .creases
+        .iter()
+        .filter(|c| c.assignment == CreaseAssignment::Mountain)
+        .count();
+    let v = cp
+        .creases
+        .iter()
+        .filter(|c| c.assignment == CreaseAssignment::Valley)
+        .count();
+    assert_eq!((m, v), (5, 2)); // 4 ridges + espina, 2 perpendiculares
+
+    certify_molecule(&cp, "rectángulo de Maekawa");
+}
+
+/// El GUSSET es la frontera declarada: un camino reducido que se activa
+/// ESTRICTAMENTE antes de toda contracción debe partir la molécula (Lang §5.1)
+/// y el barrido lo dice con el error tipado y la altura EXACTA. A mano:
+///
+/// ```text
+///     Trapecio isósceles con w = 1+√5: (0,0), (w,0), (w−1,2), (1,2), estrella
+///     de 4 puntas con ℓ = [1.9, √5−0.9, 0.9, √5−1.9]. Los cuatro lados son
+///     activos por construcción (cada ℓᵢ+ℓⱼ es la longitud del lado) y el
+///     trapecio es TANGENCIAL (inradio 1), así que sin gusset TODO se
+///     contraería a la vez en h = 1.
+///
+///     Pero la diagonal (0,2): |ΔP| = 3, L = 1.9 + 0.9 = 2.8 — holgura 0.2.
+///     Con cot(α₀/2) = φ = (1+√5)/2 y cot(α₂/2) = φ−1, el ritmo es
+///     rate = √5 y las velocidades dan |Δv|² = 9. La ecuación de activación
+///     4h² + (5.6√5 − 18)h + 1.16 = 0 tiene raíz menor h = (3+√5)/20
+///     (verificado sustituyendo: 4h² = 0.14+0.06√5, (5.6√5−18)h = −1.3−0.06√5,
+///     y 0.14+0.06√5 − 1.3 − 0.06√5 + 1.16 = 0 ✓), o sea h ≈ 0.2618 < 1.
+/// ```
+///
+/// El par (1,3), en cambio, NUNCA se activa: su árbol se consume antes (las
+/// raíces de su ecuación caen donde L − h·rate < 0, la rama espuria). El error
+/// debe nombrar al par (0,2), no al primero que se miró.
+#[test]
+fn un_camino_reducido_activo_antes_de_tiempo_es_frontera_declarada_con_su_altura_exacta() {
+    let w = 1.0 + 5.0_f64.sqrt();
+    let trap = [
+        Point2::new(0.0, 0.0),
+        Point2::new(w, 0.0),
+        Point2::new(w - 1.0, 2.0),
+        Point2::new(1.0, 2.0),
+    ];
+    let s5 = 5.0_f64.sqrt();
+    let star = Tree::new(
+        5,
+        &[
+            TreeEdge::new(4, 0, 1.9),
+            TreeEdge::new(4, 1, s5 - 0.9),
+            TreeEdge::new(4, 2, 0.9),
+            TreeEdge::new(4, 3, s5 - 1.9),
+        ],
+    )
+    .unwrap();
+
+    let err = universal_molecule(&trap, &star, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect_err("la diagonal (0,2) se activa a h ≈ 0.26, antes de toda contracción");
+    match err {
+        MoleculeError::ReducedPathActive {
+            corner,
+            other,
+            height,
+        } => {
+            assert_eq!((corner, other), (0, 2));
+            let expected = (3.0 + s5) / 20.0;
+            assert!(
+                (height - expected).abs() <= 1e-9,
+                "altura {height}, esperada (3+√5)/20 = {expected}"
+            );
+        }
+        other => panic!("se esperaba ReducedPathActive, llegó {other:?}"),
+    }
+}
+
+/// Determinismo del barrido: rotar los vértices de entrada (mismo polígono,
+/// mismos nodos) da el MISMO CP bit a bit. La garantía llega a la aritmética:
+/// nodos de fusión y longitudes canónicas se suman en orden lexicográfico, no
+/// en orden de llegada. Se usa el rectángulo de Maekawa porque ejercita las dos
+/// clases de evento (fusión y terminal de segmento).
+#[test]
+fn rotar_la_entrada_de_la_molecula_universal_da_el_mismo_cp_bit_a_bit() {
+    let rect = [
+        Point2::new(0.0, 0.0),
+        Point2::new(4.0, 0.0),
+        Point2::new(4.0, 2.0),
+        Point2::new(0.0, 2.0),
+    ];
+    let htree = Tree::new(
+        6,
+        &[
+            TreeEdge::new(4, 5, 2.0),
+            TreeEdge::new(4, 0, 1.0),
+            TreeEdge::new(5, 1, 1.0),
+            TreeEdge::new(5, 2, 1.0),
+            TreeEdge::new(4, 3, 1.0),
+        ],
+    )
+    .unwrap();
+
+    let base = universal_molecule(&rect, &htree, &[0, 1, 2, 3], 1.0, ACTIVE_TOL).unwrap();
+    for shift in 1..4 {
+        let poly: Vec<Point2<f64>> = (0..4).map(|i| rect[(i + shift) % 4]).collect();
+        let nodes: Vec<usize> = (0..4).map(|i| (i + shift) % 4).collect();
+        let rotated = universal_molecule(&poly, &htree, &nodes, 1.0, ACTIVE_TOL).unwrap();
+        assert_eq!(
+            canonical_json(&base),
+            canonical_json(&rotated),
+            "la rotación {shift} cambió la molécula"
+        );
+    }
+}
+
+/// La hipótesis se comprueba ENTERA antes de construir nada: un lado con
+/// holgura llega como `BoundaryPathNotActive`, exactamente igual que en
+/// `active_polygon_check`. El barrido no tiene una puerta trasera.
+#[test]
+fn la_molecula_universal_rechaza_un_poligono_no_activo_con_el_error_de_la_hipotesis() {
+    let square = [
+        Point2::new(0.0, 0.0),
+        Point2::new(2.0, 0.0),
+        Point2::new(2.0, 2.0),
+        Point2::new(0.0, 2.0),
+    ];
+    // Estrella demasiado corta: el lado 0 mide 2 pero el árbol exige 1.8.
+    let short = Tree::new(
+        5,
+        &[
+            TreeEdge::new(4, 0, 0.9),
+            TreeEdge::new(4, 1, 0.9),
+            TreeEdge::new(4, 2, 0.9),
+            TreeEdge::new(4, 3, 0.9),
+        ],
+    )
+    .unwrap();
+    let err = universal_molecule(&square, &short, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect_err("un lado con holgura no es un camino activo");
+    assert!(
+        matches!(err, MoleculeError::BoundaryPathNotActive { edge: 0, .. }),
+        "se esperaba BoundaryPathNotActive en el lado 0, llegó {err:?}"
+    );
 }
