@@ -554,8 +554,8 @@ disponible gratis y se estaba tirando a la basura.
       detecta, este check sí. NEGATIVO de referencia: el fixture Miura 3×3
       del proyecto (CP válido del MVP cuyas diagonales no van a 45°) NO
       pertenece a la clase y el test exige que falle por DIRECCIÓN.
-- [~] 5.7b Diseño generativo sobre rejilla — EN CURSO: catálogo de gadgets
-      INICIADO, no completo. La investigación (research/) desbloqueó el
+- [x] 5.7b Diseño generativo sobre rejilla — catálogo de gadgets
+      COMPLETO con composición acotada. La investigación (research/) desbloqueó el
       camino y una verificación directa del PDF de Lang & Demaine (OSME
       2006) lo AJUSTÓ: su algoritmo de facet ordering para bases uniaxiales
       está testeado pero NO demostrado ("we have not proven that the ROG
@@ -620,8 +620,37 @@ disponible gratis y se estaba tirando a la basura.
       variables del paper). Cada asignación inducida pasa el check local:
       los certificados parciales son coherentes. La variable diagonal mide
       √2·w — el factor √2 del Teorema 2 del paper, visible como
-      conservación del desplazamiento. Pendiente: composición acotada de
-      gadgets. (242 tests: 18 de gadgets, 3 del puente.)
+      conservación del desplazamiento. CIERRE: composición acotada
+      (`glue_gadgets(a, b, side, tolerance)`): pega B al este/norte de A
+      por una costura de eje completo. Garantiza ESTRUCTURA con errores
+      tipados (bordes que calcan vértice a vértice y tramo a tramo, o
+      `SeamVertexMismatch`/`SeamSegmentMismatch`/`EmptySeam` con la
+      posición exacta; tramos de costura → creases `Flat`, papel continuo;
+      frame de B CONJUGADO con la isometría que continúa el plegado de A a
+      través del primer tramo — G = iso_A ∘ T ∘ iso_B⁻¹ reconstruida de
+      las caras adyacentes — y verificado vértice a vértice, o
+      `SeamFoldMismatch`). NO garantiza plegabilidad: la CONTINUIDAD DE
+      SEÑAL — el contrato de conexión de la reducción de Akitaya et al. —
+      la observa `local_flat_foldability_check` sobre el compuesto (M
+      continuando como V rompe el crimp d=2 exactamente en sus vértices de
+      costura, {5,7} en el test), y la clase la conserva la traslación.
+      La dureza queda DONDE EL PAPER LA PONE: componer SUMA caras — clause
+      + tira de variable de 3 paneles = 10 = `MAX_FACES_EXACT`, el mayor
+      compuesto certificable, con 960 órdenes (= 8 del clause × C(10,3)
+      intercalados; el orden relativo de la tira lo fuerzan las
+      tortilla-tortilla de la costura) y la señal observada en TODOS: la
+      asignación inducida de cada pliegue de la tira coincide con la del
+      pliegue del clause que continúa. Dos clauses espejados = 14 caras →
+      `TooManyFaces`: la NP-hardness hecha frontera de tipo — los gadgets
+      sueltos se certifican exactos, la composición es donde la dureza
+      empieza. LIMITACIÓN DECLARADA: los pliegues diagonales no continúan
+      rectos entre gadgets apilados (la diagonal del split sale a +1 y
+      entra a −1: refleja) — la conjugación lo detecta como
+      `SeamFoldMismatch`; encaminar diagonales exige gadgets de
+      giro/espejo, trabajo futuro no prometido. El espejo en el plano
+      (x → w−x con etiquetas conservadas y winding revertido) SÍ es un
+      plegado válido y el test del tope lo usa. (247 tests: 23 de
+      gadgets y composición, 3 del puente.)
 - [x] 5.8 Interacción 3D directa: el arrastre izquierdo orbita SIN modo
       previo; click selecciona al soltar (≤5px), Shift+arrastre panea,
       multiselección pasa a Ctrl+click. El modo mano (tecla P, 5.0) se

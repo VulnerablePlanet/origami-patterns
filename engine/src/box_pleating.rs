@@ -38,7 +38,9 @@
 //! el papel deja de ser O(1), separar los dos epsilon es trabajo real, no
 //! un ajuste (misma advertencia que `collision` hace con sus predicados).
 
-use crate::cp::{Crease, CreaseAssignment, CreaseId, CreasePattern, Face, Vertex, VertexId};
+use crate::cp::{
+    Crease, CreaseAssignment, CreaseId, CreasePattern, Face, FaceId, Vertex, VertexId,
+};
 use crate::fold_state::{FoldFrame, FoldState};
 use nalgebra::{Point2, Point3};
 use std::f64::consts::PI;
@@ -788,6 +790,432 @@ pub fn pleat_clause(
         .iter()
         .map(|&(x, y)| Point3::new(x * s, y * s, 0.0))
         .collect();
+    Ok((
+        CreasePattern {
+            vertices,
+            creases,
+            faces,
+        },
+        FoldFrame {
+            state: FoldState { fold_angles },
+            positions,
+        },
+    ))
+}
+
+// ===========================================================================
+// 5.7b — Composición acotada: pegar dos gadgets por una costura de eje
+// ===========================================================================
+
+/// Lado de `A` al que se pega `B`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlueSide {
+    /// `B` al este de `A`: el borde x-máximo de `A` contra el x-mínimo de `B`.
+    East,
+    /// `B` al norte de `A`: el borde y-máximo de `A` contra el y-mínimo de `B`.
+    North,
+}
+
+/// Error de composición. Todos son ESTRUCTURALES o geométricos de la
+/// costura: la plegabilidad del resultado nunca fue promesa del pegado.
+#[derive(Debug, Error)]
+pub enum GlueGadgetError {
+    /// `tolerance` no finita o negativa.
+    #[error("tolerancia inutilizable: {tolerance}")]
+    InvalidTolerance { tolerance: f64 },
+    /// Un frame no cuadra con su CP: no hay posición por vértice.
+    #[error("frame de otro CP: {positions} posiciones para {vertices} vértices")]
+    FrameMismatch { positions: usize, vertices: usize },
+    /// Una posición plegada sale del plano z=0 en el que trabaja el pegado
+    /// (los gadgets del catálogo pliegan todos en ese plano). Se comprueba
+    /// primero `A` y después `B`; el índice es del CP correspondiente.
+    #[error("frame fuera del plano z=0 en el vértice {vertex}: z = {z}")]
+    FrameNotFlat { vertex: VertexId, z: f64 },
+    /// Un vértice sobre la costura no tiene pareja en el otro papel (la
+    /// posición es en coordenadas del compuesto). Sin pareja no hay
+    /// continuidad que construir: los bordes deben coincidir vértice a
+    /// vértice.
+    #[error("vértice de costura sin pareja en ({}, {})", .position.x, .position.y)]
+    SeamVertexMismatch { position: Point2<f64> },
+    /// Un tramo de borde sobre la costura existe en un papel y no en el
+    /// otro (extremos en coordenadas del compuesto).
+    #[error("tramo de costura sin pareja de ({}, {}) a ({}, {})", .from.x, .from.y, .to.x, .to.y)]
+    SeamSegmentMismatch { from: Point2<f64>, to: Point2<f64> },
+    /// Ningún tramo de borde compartido: los papeles se tocan como mucho
+    /// en un punto y no hay costura que pegar.
+    #[error("sin costura: ningún tramo de borde compartido")]
+    EmptySeam,
+    /// La cara junto al primer tramo de costura no permite reconstruir su
+    /// isometría (sin tres vértices no colineales).
+    #[error("cara de costura degenerada junto al tramo ({}, {})-({}, {})", .from.x, .from.y, .to.x, .to.y)]
+    DegenerateSeamFace { from: Point2<f64>, to: Point2<f64> },
+    /// Los dos estados plegados no son compatibles a lo largo de la
+    /// costura: conjugado el frame de `B` para continuar el de `A` en el
+    /// primer tramo, otro vértice de costura no coincide. Es el veredicto
+    /// para señales que QUIEBRAN en la costura — un pliegue diagonal que
+    /// llega a 45° y "sigue" a 135° no continúa: refleja. Conectar
+    /// señales diagonales exige espejar un gadget o encaminar con giros;
+    /// el pegado no lo hace por su cuenta.
+    #[error("estados plegados incompatibles en la costura, vértice en ({}, {}): distancia {distance}", .position.x, .position.y)]
+    SeamFoldMismatch {
+        position: Point2<f64>,
+        distance: f64,
+    },
+}
+
+/// Isometría plana reconstruida de una cara: `q = m·p + t`.
+struct Iso2 {
+    m: [[f64; 2]; 2],
+    t: (f64, f64),
+}
+
+impl Iso2 {
+    fn apply(&self, p: (f64, f64)) -> (f64, f64) {
+        (
+            self.m[0][0] * p.0 + self.m[0][1] * p.1 + self.t.0,
+            self.m[1][0] * p.0 + self.m[1][1] * p.1 + self.t.1,
+        )
+    }
+
+    fn inverse(&self) -> Iso2 {
+        let det = self.m[0][0] * self.m[1][1] - self.m[0][1] * self.m[1][0];
+        let m = [
+            [self.m[1][1] / det, -self.m[0][1] / det],
+            [-self.m[1][0] / det, self.m[0][0] / det],
+        ];
+        let t = (
+            -(m[0][0] * self.t.0 + m[0][1] * self.t.1),
+            -(m[1][0] * self.t.0 + m[1][1] * self.t.1),
+        );
+        Iso2 { m, t }
+    }
+
+    /// De las correspondencias original → plegado de una cara: tres
+    /// vértices no colineales determinan la isometría. `None` si la cara
+    /// es degenerada (colineal dentro de `eps` de área).
+    fn from_face(cp: &CreasePattern, frame: &FoldFrame, face: FaceId, eps: f64) -> Option<Iso2> {
+        let vs = &cp.faces[face].vertices;
+        let p = |v: usize| {
+            let q = cp.vertices[vs[v]].position;
+            (q.x, q.y)
+        };
+        let f = |v: usize| {
+            let q = frame.positions[vs[v]];
+            (q.x, q.y)
+        };
+        for i in 1..vs.len() {
+            for j in (i + 1)..vs.len() {
+                let u1 = (p(i).0 - p(0).0, p(i).1 - p(0).1);
+                let u2 = (p(j).0 - p(0).0, p(j).1 - p(0).1);
+                let det = u1.0 * u2.1 - u1.1 * u2.0;
+                if det.abs() <= eps {
+                    continue;
+                }
+                let f1 = (f(i).0 - f(0).0, f(i).1 - f(0).1);
+                let f2 = (f(j).0 - f(0).0, f(j).1 - f(0).1);
+                // m = [f1 f2] · [u1 u2]⁻¹
+                let inv = [[u2.1 / det, -u2.0 / det], [-u1.1 / det, u1.0 / det]];
+                let m = [
+                    [
+                        f1.0 * inv[0][0] + f2.0 * inv[1][0],
+                        f1.0 * inv[0][1] + f2.0 * inv[1][1],
+                    ],
+                    [
+                        f1.1 * inv[0][0] + f2.1 * inv[1][0],
+                        f1.1 * inv[0][1] + f2.1 * inv[1][1],
+                    ],
+                ];
+                let t = (
+                    f(0).0 - (m[0][0] * p(0).0 + m[0][1] * p(0).1),
+                    f(0).1 - (m[1][0] * p(0).0 + m[1][1] * p(0).1),
+                );
+                return Some(Iso2 { m, t });
+            }
+        }
+        None
+    }
+}
+
+/// Pega el gadget `B` al lado `side` del gadget `A` por una costura de
+/// eje completo, devolviendo el CP compuesto y su estado plegado.
+///
+/// ES la "composición acotada" de 5.7b, y el nombre de cada garantía es
+/// exacto:
+///
+/// - **Garantiza ESTRUCTURA**: `B` se traslada para que su borde opuesto
+///   coincida con el borde de `A` vértice a vértice y tramo a tramo (si
+///   no coinciden, error tipado con la posición exacta). Los tramos de
+///   borde compartidos pasan a creases `Flat`: papel continuo, no
+///   pliegue. Los vértices interiores de la costura dejan de ser
+///   frontera. El frame de `B` se CONJUGA con la isometría que continúa
+///   el estado plegado de `A` a través del primer tramo (reconstruida de
+///   las caras adyacentes), y se verifica que TODOS los vértices de
+///   costura coincidan plegados — dos estados que quiebran en la costura
+///   son [`GlueGadgetError::SeamFoldMismatch`], no un compuesto roto en
+///   silencio.
+/// - **NO garantiza plegabilidad**: la continuidad de la SEÑAL (misma
+///   asignación a ambos lados de cada pliegue que cruza la costura) la
+///   certifica `local_flat_foldability_check` sobre el compuesto — un
+///   pliegue M que continúa V rompe Maekawa exactamente en su vértice de
+///   costura, y ese es el contrato de conexión de la reducción de
+///   Akitaya et al. observado por los validadores, no impuesto por fe
+///   aquí. La clase la certifica `box_pleating_check` (la traslación
+///   conserva la rejilla si ambos gadgets están en ella).
+/// - **La dureza queda donde toca**: componer SUMA caras. Un compuesto
+///   que cabe en `layer_order::MAX_FACES_EXACT` alcanza certificado de
+///   capas exacto (clause + variable de 3 caras = 10: justo el tope);
+///   el siguiente ya recibe `TooManyFaces` — la NP-hardness de "Box
+///   Pleating is Hard" hecha frontera de tipo: los gadgets sueltos se
+///   certifican exactos, la composición es donde la dureza empieza.
+pub fn glue_gadgets(
+    a: (&CreasePattern, &FoldFrame),
+    b: (&CreasePattern, &FoldFrame),
+    side: GlueSide,
+    tolerance: f64,
+) -> Result<(CreasePattern, FoldFrame), GlueGadgetError> {
+    let (cp_a, frame_a) = a;
+    let (cp_b, frame_b) = b;
+    if !tolerance.is_finite() || tolerance < 0.0 {
+        return Err(GlueGadgetError::InvalidTolerance { tolerance });
+    }
+    for (cp, frame) in [(cp_a, frame_a), (cp_b, frame_b)] {
+        if frame.positions.len() != cp.vertices.len() {
+            return Err(GlueGadgetError::FrameMismatch {
+                positions: frame.positions.len(),
+                vertices: cp.vertices.len(),
+            });
+        }
+        for (v, p) in frame.positions.iter().enumerate() {
+            if !(p.x.is_finite() && p.y.is_finite()) || p.z.abs() > tolerance {
+                return Err(GlueGadgetError::FrameNotFlat { vertex: v, z: p.z });
+            }
+        }
+    }
+    // Eje de la costura: `main` es la coordenada perpendicular al borde.
+    let main = |p: &Point2<f64>| match side {
+        GlueSide::East => p.x,
+        GlueSide::North => p.y,
+    };
+    let cross = |p: &Point2<f64>| match side {
+        GlueSide::East => p.y,
+        GlueSide::North => p.x,
+    };
+    let seam = cp_a
+        .vertices
+        .iter()
+        .map(|v| main(&v.position))
+        .fold(f64::NEG_INFINITY, f64::max);
+    let b_min = cp_b
+        .vertices
+        .iter()
+        .map(|v| main(&v.position))
+        .fold(f64::INFINITY, f64::min);
+    let shift = seam - b_min;
+    let t = match side {
+        GlueSide::East => (shift, 0.0),
+        GlueSide::North => (0.0, shift),
+    };
+    let translate = |p: &Point2<f64>| Point2::new(p.x + t.0, p.y + t.1);
+
+    // Correspondencia vértice a vértice sobre la costura (biyección o error).
+    let a_seam: Vec<VertexId> = (0..cp_a.vertices.len())
+        .filter(|&v| (main(&cp_a.vertices[v].position) - seam).abs() <= tolerance)
+        .collect();
+    let b_seam: Vec<VertexId> = (0..cp_b.vertices.len())
+        .filter(|&v| (main(&cp_b.vertices[v].position) - b_min).abs() <= tolerance)
+        .collect();
+    let mut b_to_a: Vec<Option<VertexId>> = vec![None; cp_b.vertices.len()];
+    let mut a_matched = vec![false; cp_a.vertices.len()];
+    for &bv in &b_seam {
+        let pos = translate(&cp_b.vertices[bv].position);
+        let hit = a_seam.iter().copied().find(|&av| {
+            let q = cp_a.vertices[av].position;
+            ((q.x - pos.x).powi(2) + (q.y - pos.y).powi(2)).sqrt() <= tolerance
+        });
+        match hit {
+            Some(av) => {
+                b_to_a[bv] = Some(av);
+                a_matched[av] = true;
+            }
+            None => return Err(GlueGadgetError::SeamVertexMismatch { position: pos }),
+        }
+    }
+    if let Some(&av) = a_seam.iter().find(|&&av| !a_matched[av]) {
+        return Err(GlueGadgetError::SeamVertexMismatch {
+            position: cp_a.vertices[av].position,
+        });
+    }
+
+    // Tramos de borde sobre la costura: deben existir POR PAREJAS.
+    let seam_key = |v0: VertexId, v1: VertexId| (v0.min(v1), v0.max(v1));
+    let a_seam_borders: Vec<(usize, VertexId, VertexId)> = cp_a
+        .creases
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.assignment == CreaseAssignment::Border
+                && a_seam.contains(&c.v0)
+                && a_seam.contains(&c.v1)
+        })
+        .map(|(i, c)| (i, c.v0, c.v1))
+        .collect();
+    let b_seam_borders: Vec<(usize, VertexId, VertexId)> = cp_b
+        .creases
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.assignment == CreaseAssignment::Border
+                && b_to_a[c.v0].is_some()
+                && b_to_a[c.v1].is_some()
+        })
+        .map(|(i, c)| (i, c.v0, c.v1))
+        .collect();
+    let a_keys: Vec<(VertexId, VertexId)> = a_seam_borders
+        .iter()
+        .map(|&(_, v0, v1)| seam_key(v0, v1))
+        .collect();
+    let b_keys: Vec<(VertexId, VertexId)> = b_seam_borders
+        .iter()
+        .map(|&(_, v0, v1)| seam_key(b_to_a[v0].unwrap(), b_to_a[v1].unwrap()))
+        .collect();
+    for (keys, other, cp) in [
+        (&a_keys, &b_keys, cp_a),
+        (&b_keys, &a_keys, cp_a), // las claves de B ya están en vértices de A
+    ] {
+        if let Some(key) = keys.iter().find(|k| !other.contains(k)) {
+            return Err(GlueGadgetError::SeamSegmentMismatch {
+                from: cp.vertices[key.0].position,
+                to: cp.vertices[key.1].position,
+            });
+        }
+    }
+    if a_seam_borders.is_empty() {
+        return Err(GlueGadgetError::EmptySeam);
+    }
+
+    // Conjugación del frame de B: la isometría G = iso_A ∘ T ∘ iso_B⁻¹
+    // del PRIMER tramo continúa el plegado de A a través de la costura;
+    // el resto de la costura debe salir gratis (misma pareja de mapas a
+    // ambos lados de cada pliegue que la cruza) y se VERIFICA abajo.
+    let (first_idx, fv0, fv1) = a_seam_borders[0];
+    let seg_err = || {
+        let c = &cp_a.creases[first_idx];
+        (cp_a.vertices[c.v0].position, cp_a.vertices[c.v1].position)
+    };
+    let face_with_edge = |cp: &CreasePattern, v0: VertexId, v1: VertexId| -> Option<FaceId> {
+        cp.faces.iter().position(|face| {
+            let vs = &face.vertices;
+            (0..vs.len()).any(|k| {
+                let a = vs[k];
+                let b = vs[(k + 1) % vs.len()];
+                (a == v0 && b == v1) || (a == v1 && b == v0)
+            })
+        })
+    };
+    let a_face = face_with_edge(cp_a, fv0, fv1).ok_or_else(|| {
+        let (from, to) = seg_err();
+        GlueGadgetError::DegenerateSeamFace { from, to }
+    })?;
+    let a_key = seam_key(fv0, fv1);
+    let &(_, bv0, bv1) = b_seam_borders
+        .iter()
+        .find(|&&(_, v0, v1)| seam_key(b_to_a[v0].unwrap(), b_to_a[v1].unwrap()) == a_key)
+        .expect("comprobado arriba: cada tramo de A tiene pareja en B");
+    let b_face = face_with_edge(cp_b, bv0, bv1).ok_or_else(|| {
+        let (from, to) = seg_err();
+        GlueGadgetError::DegenerateSeamFace { from, to }
+    })?;
+    let iso_a = Iso2::from_face(cp_a, frame_a, a_face, tolerance).ok_or_else(|| {
+        let (from, to) = seg_err();
+        GlueGadgetError::DegenerateSeamFace { from, to }
+    })?;
+    let iso_b = Iso2::from_face(cp_b, frame_b, b_face, tolerance).ok_or_else(|| {
+        let (from, to) = seg_err();
+        GlueGadgetError::DegenerateSeamFace { from, to }
+    })?;
+    let iso_b_inv = iso_b.inverse();
+    let conjugate = |q: &Point3<f64>| -> (f64, f64) {
+        let own = iso_b_inv.apply((q.x, q.y));
+        iso_a.apply((own.0 + t.0, own.1 + t.1))
+    };
+    for &bv in &b_seam {
+        let av = b_to_a[bv].unwrap();
+        let folded = conjugate(&frame_b.positions[bv]);
+        let expect = &frame_a.positions[av];
+        let distance = ((folded.0 - expect.x).powi(2) + (folded.1 - expect.y).powi(2)).sqrt();
+        if distance > tolerance {
+            return Err(GlueGadgetError::SeamFoldMismatch {
+                position: cp_a.vertices[av].position,
+                distance,
+            });
+        }
+    }
+
+    // Ensamblado. Vértices: los de A (los interiores de costura dejan de
+    // ser frontera), después los de B no pegados, trasladados.
+    let seam_cross: Vec<f64> = a_seam
+        .iter()
+        .map(|&v| cross(&cp_a.vertices[v].position))
+        .collect();
+    let cross_min = seam_cross.iter().copied().fold(f64::INFINITY, f64::min);
+    let cross_max = seam_cross.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let mut vertices: Vec<Vertex> = cp_a.vertices.clone();
+    for &av in &a_seam {
+        let c = cross(&cp_a.vertices[av].position);
+        if (c - cross_min).abs() > tolerance && (c - cross_max).abs() > tolerance {
+            vertices[av].is_boundary = false;
+        }
+    }
+    let mut b_map: Vec<VertexId> = vec![usize::MAX; cp_b.vertices.len()];
+    for (bv, vert) in cp_b.vertices.iter().enumerate() {
+        match b_to_a[bv] {
+            Some(av) => b_map[bv] = av,
+            None => {
+                b_map[bv] = vertices.len();
+                vertices.push(Vertex {
+                    position: translate(&vert.position),
+                    is_boundary: vert.is_boundary,
+                });
+            }
+        }
+    }
+    // Creases: las de A (tramos de costura pasan a Flat), las de B menos
+    // sus tramos de costura (ya representados), remapeadas.
+    let mut creases: Vec<Crease> = cp_a.creases.clone();
+    for &(i, _, _) in &a_seam_borders {
+        creases[i].assignment = CreaseAssignment::Flat;
+        creases[i].target_fold_angle = 0.0;
+    }
+    let b_border_ids: Vec<usize> = b_seam_borders.iter().map(|&(i, _, _)| i).collect();
+    for (i, c) in cp_b.creases.iter().enumerate() {
+        if b_border_ids.contains(&i) {
+            continue;
+        }
+        creases.push(Crease {
+            v0: b_map[c.v0],
+            v1: b_map[c.v1],
+            assignment: c.assignment,
+            target_fold_angle: c.target_fold_angle,
+        });
+    }
+    let faces: Vec<Face> = cp_a
+        .faces
+        .iter()
+        .cloned()
+        .chain(cp_b.faces.iter().map(|f| Face {
+            vertices: f.vertices.iter().map(|&v| b_map[v]).collect(),
+        }))
+        .collect();
+    // Frame: A intacto; B conjugado (los vértices pegados ya verificados
+    // quedan con la posición de A).
+    let mut positions: Vec<Point3<f64>> = frame_a.positions.clone();
+    for (bv, q) in frame_b.positions.iter().enumerate() {
+        if b_to_a[bv].is_none() {
+            let (x, y) = conjugate(q);
+            positions.push(Point3::new(x, y, 0.0));
+        }
+    }
+    let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
     Ok((
         CreasePattern {
             vertices,

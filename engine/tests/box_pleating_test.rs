@@ -9,17 +9,18 @@
 //! toda afirmación pasa por los validadores de las otras fases.
 
 use engine::box_pleating::{
-    accordion_strip, box_pleating_check, pleat_clause, pleat_crossover, pleat_split,
+    accordion_strip, box_pleating_check, glue_gadgets, pleat_clause, pleat_crossover, pleat_split,
     BoxPleatingError, BoxPleatingViolation, ClauseGadgetError, CrossoverGadgetError,
-    SplitGadgetError, StripGadgetError,
+    GlueGadgetError, GlueSide, SplitGadgetError, StripGadgetError,
 };
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::flat_fold::local_flat_foldability_check;
+use engine::fold_state::{FoldFrame, FoldState};
 use engine::layer_order::{
     count_valid_layer_orders, enumerate_valid_layer_orders, exact_layer_order, flat_state_check,
     induced_assignment, LayerOrderError, MAX_FACES_EXACT,
 };
-use nalgebra::Point2;
+use nalgebra::{Point2, Point3};
 
 const TOL: f64 = 1e-9;
 
@@ -761,4 +762,332 @@ fn clause_rejects_degenerate_inputs() {
             Err(ClauseGadgetError::InvalidPitch { .. })
         ));
     }
+}
+
+// ===========================================================================
+// 5.7b — Composición acotada: `glue_gadgets`. El pegado garantiza
+// ESTRUCTURA (costura vértice a vértice, frame de B conjugado y
+// verificado); la señal y la clase del compuesto las certifican los
+// validadores de siempre; y la dureza aparece exactamente donde el paper
+// la pone: al COMPONER, no en el gadget suelto.
+// ===========================================================================
+
+/// Tira de variable de 3 paneles [0,2]×[0,4] en rejilla 1: dos pliegues
+/// horizontales (M en y=1, V en y=2) que CONTINÚAN las señales H_inf y
+/// H_sup del clause al pegarla a su este. Su borde oeste calca el borde
+/// este del clause(1, 1.0): vértices en y = 0, 1, 2, 4.
+fn variable_strip() -> (CreasePattern, FoldFrame) {
+    let cp = CreasePattern {
+        vertices: vec![
+            vertex(0.0, 0.0, true),
+            vertex(2.0, 0.0, true),
+            vertex(0.0, 1.0, true),
+            vertex(2.0, 1.0, true),
+            vertex(0.0, 2.0, true),
+            vertex(2.0, 2.0, true),
+            vertex(0.0, 4.0, true),
+            vertex(2.0, 4.0, true),
+        ],
+        creases: vec![
+            Crease {
+                v0: 2,
+                v1: 3,
+                assignment: CreaseAssignment::Mountain,
+                target_fold_angle: -std::f64::consts::PI,
+            },
+            Crease {
+                v0: 4,
+                v1: 5,
+                assignment: CreaseAssignment::Valley,
+                target_fold_angle: std::f64::consts::PI,
+            },
+            crease(0, 1, CreaseAssignment::Border),
+            crease(1, 3, CreaseAssignment::Border),
+            crease(3, 5, CreaseAssignment::Border),
+            crease(5, 7, CreaseAssignment::Border),
+            crease(7, 6, CreaseAssignment::Border),
+            crease(6, 4, CreaseAssignment::Border),
+            crease(4, 2, CreaseAssignment::Border),
+            crease(2, 0, CreaseAssignment::Border),
+        ],
+        faces: vec![
+            Face {
+                vertices: vec![0, 1, 3, 2],
+            },
+            Face {
+                vertices: vec![2, 3, 5, 4],
+            },
+            Face {
+                vertices: vec![4, 5, 7, 6],
+            },
+        ],
+    };
+    // Mapas por panel: f0 = id, f1 = (x, 2−y), f2 = (x, y−2).
+    let positions = vec![
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(2.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+        Point3::new(2.0, 1.0, 0.0),
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(2.0, 0.0, 0.0),
+        Point3::new(0.0, 2.0, 0.0),
+        Point3::new(2.0, 2.0, 0.0),
+    ];
+    let fold_angles = cp.creases.iter().map(|c| c.target_fold_angle).collect();
+    (
+        cp,
+        FoldFrame {
+            state: FoldState { fold_angles },
+            positions,
+        },
+    )
+}
+
+/// Espeja un gadget por `x → width − x` conservando las etiquetas M/V:
+/// el espejo con etiquetas conservadas sigue siendo un plegado válido
+/// (plegar desde el dorso y negar dos veces). El winding de cada cara se
+/// invierte con el espejo, así que se revierte la lista de vértices.
+fn mirror_x(cp: &CreasePattern, frame: &FoldFrame, width: f64) -> (CreasePattern, FoldFrame) {
+    let mut cp = cp.clone();
+    for v in cp.vertices.iter_mut() {
+        v.position.x = width - v.position.x;
+    }
+    for f in cp.faces.iter_mut() {
+        f.vertices.reverse();
+    }
+    let mut frame = frame.clone();
+    for p in frame.positions.iter_mut() {
+        p.x = width - p.x;
+    }
+    (cp, frame)
+}
+
+/// Niega todas las asignaciones M↔V (con sus ángulos objetivo y el frame
+/// posicional de ángulos): el modelo leído desde el otro lado del papel.
+fn negate_assignments(cp: &mut CreasePattern, frame: &mut FoldFrame) {
+    for c in cp.creases.iter_mut() {
+        c.assignment = match c.assignment {
+            CreaseAssignment::Mountain => CreaseAssignment::Valley,
+            CreaseAssignment::Valley => CreaseAssignment::Mountain,
+            other => other,
+        };
+        c.target_fold_angle = -c.target_fold_angle;
+    }
+    for a in frame.state.fold_angles.iter_mut() {
+        *a = -*a;
+    }
+}
+
+/// El compuesto clause + variable llega EXACTAMENTE al tope del solver
+/// (7 + 3 = 10 = `MAX_FACES_EXACT`) y se certifica entero: clase, local,
+/// plano y las 960 = 8 × C(10,3) órdenes de capas. La justificación del
+/// conteo es física e independiente: 8 órdenes del clause suelto × 120
+/// intercalados de los 3 paneles de la tira (el orden RELATIVO de la tira
+/// lo fuerzan las tortilla-tortilla de la costura — cada panel calca el
+/// mapa de la cara del clause que continúa). Y la CONTINUIDAD DE SEÑAL se
+/// observa, no se impone: en los 960 órdenes, la asignación inducida de
+/// cada pliegue de la tira coincide con la del pliegue del clause que
+/// continúa, y los tramos de costura (papel continuo) se inducen `Flat`.
+#[test]
+fn glued_clause_and_variable_is_certified_at_the_cap_and_the_signal_continues() {
+    let (clause_cp, clause_frame) = pleat_clause(1, 1.0).expect("construye");
+    let (strip_cp, strip_frame) = variable_strip();
+    let (cp, frame) = glue_gadgets(
+        (&clause_cp, &clause_frame),
+        (&strip_cp, &strip_frame),
+        GlueSide::East,
+        TOL,
+    )
+    .expect("los bordes calcan: el pegado es estructuralmente válido");
+
+    assert_eq!(cp.faces.len(), MAX_FACES_EXACT, "justo el tope del solver");
+    box_pleating_check(&cp, 1.0, TOL).expect("la traslación conserva la rejilla");
+    local_flat_foldability_check(&cp, TOL)
+        .expect("la señal continúa: M con M y V con V en la costura");
+    let flat = flat_state_check(&cp, &frame, TOL).expect("el frame conjugado es plano");
+
+    let orders = enumerate_valid_layer_orders(&cp, &flat).expect("10 caras = tope, no más");
+    assert_eq!(orders.len(), 960, "8 del clause × C(10,3) intercalados");
+
+    // Ids en el compuesto: H_inf del clause = 3 (M), H_sup = 6 (V); los
+    // pliegues de la tira se anexan tras las 18 creases del clause con
+    // sus 3 tramos de costura ya descontados → M de la tira = 18, V = 19.
+    // Los tramos de costura del clause son sus creases 11, 12 y 13.
+    for cert in &orders {
+        let induced = induced_assignment(&cp, &flat, cert).expect("certificado propio");
+        assert_eq!(induced[18], induced[3], "la señal H_inf cruza la costura");
+        assert_eq!(induced[19], induced[6], "la señal H_sup cruza la costura");
+        for seam in [11, 12, 13] {
+            assert_eq!(
+                induced[seam],
+                CreaseAssignment::Flat,
+                "papel continuo en la costura"
+            );
+        }
+    }
+}
+
+/// La dureza queda donde toca: dos clauses espejados pegan sin error (el
+/// espejo hace calcar bordes Y estados plegados), el compuesto pasa
+/// clase, local y plano — pero con 14 caras el certificado de capas ya
+/// no se intenta: `TooManyFaces`, la NP-hardness de Akitaya et al. hecha
+/// frontera de tipo. Componer SUMA caras; el primer compuesto no trivial
+/// tras el tope ya está fuera.
+#[test]
+fn glued_mirrored_clauses_hit_the_declared_hardness_boundary() {
+    let (a_cp, a_frame) = pleat_clause(1, 1.0).expect("construye");
+    let (b_cp, b_frame) = mirror_x(&a_cp, &a_frame, 4.0);
+    let (cp, frame) = glue_gadgets((&a_cp, &a_frame), (&b_cp, &b_frame), GlueSide::East, TOL)
+        .expect("el espejo calca el borde este del clause");
+
+    assert_eq!(cp.faces.len(), 14);
+    box_pleating_check(&cp, 1.0, TOL).expect("el espejo conserva la rejilla");
+    local_flat_foldability_check(&cp, TOL).expect("señal M-M y V-V en la costura");
+    let flat = flat_state_check(&cp, &frame, TOL).expect("frame conjugado plano");
+    assert!(matches!(
+        exact_layer_order(&cp, &flat),
+        Err(LayerOrderError::TooManyFaces {
+            count: 14,
+            limit: MAX_FACES_EXACT
+        })
+    ));
+    assert!(matches!(
+        count_valid_layer_orders(&cp, &flat),
+        Err(LayerOrderError::TooManyFaces { .. })
+    ));
+}
+
+/// El contrato de conexión de la reducción, observado: si la señal
+/// QUIEBRA en la costura (M continúa como V), el pegado NO falla — la
+/// geometría calca — pero `local_flat_foldability_check` señala
+/// exactamente los dos vértices de costura donde el pliegue cruza con la
+/// asignación rota. Ni un vértice más: el resto de ambos gadgets es
+/// localmente válido (la negación completa de un gadget válido es válida).
+#[test]
+fn glued_signal_mismatch_is_caught_by_the_local_check_at_the_seam() {
+    let (a_cp, a_frame) = pleat_clause(1, 1.0).expect("construye");
+    let (mut b_cp, mut b_frame) = mirror_x(&a_cp, &a_frame, 4.0);
+    negate_assignments(&mut b_cp, &mut b_frame);
+    let (cp, _) = glue_gadgets((&a_cp, &a_frame), (&b_cp, &b_frame), GlueSide::East, TOL)
+        .expect("negar etiquetas no mueve geometría: el pegado no lo ve");
+
+    match local_flat_foldability_check(&cp, TOL) {
+        Err(violations) => {
+            let mut got: Vec<_> = violations.iter().map(|v| v.vertex).collect();
+            got.sort_unstable();
+            got.dedup();
+            assert_eq!(
+                got,
+                vec![5, 7],
+                "deben fallar SOLO los dos vértices de costura que cruzan pliegues"
+            );
+        }
+        Ok(()) => panic!("M continuando como V debe romper el check local"),
+    }
+}
+
+/// Estados plegados que QUIEBRAN en la costura: dos splits apilados al
+/// norte calcan bordes (misma anchura), pero la diagonal del split sale
+/// con pendiente +1 y la del siguiente entra con −1 — el pliegue no
+/// continúa, refleja. La conjugación del frame lo detecta vértice a
+/// vértice: `SeamFoldMismatch`, no un compuesto roto en silencio.
+/// Encaminar diagonales exige gadgets de giro/espejo — trabajo declarado,
+/// no prometido.
+#[test]
+fn glue_detects_folded_states_that_break_at_the_seam() {
+    let (cp, frame) = pleat_split(1, 1.0).expect("construye");
+    match glue_gadgets((&cp, &frame), (&cp, &frame), GlueSide::North, TOL) {
+        Err(GlueGadgetError::SeamFoldMismatch { position, distance }) => {
+            assert_eq!(position, Point2::new(6.0, 6.0));
+            assert!((distance - 4.0).abs() <= TOL);
+        }
+        other => panic!("el quiebre diagonal debe ser SeamFoldMismatch, fue {other:?}"),
+    }
+}
+
+/// Errores estructurales del pegado, cada uno con su dato: bordes que no
+/// calcan vértice a vértice, tolerancia inutilizable, frame fuera del
+/// plano y papeles que solo se tocan en un punto.
+#[test]
+fn glue_rejects_structural_mismatches() {
+    let (clause_cp, clause_frame) = pleat_clause(1, 1.0).expect("construye");
+
+    // El borde este del clause tiene vértices en y = 1 y 2 que su borde
+    // oeste no tiene: clause contra clause en crudo no calca.
+    match glue_gadgets(
+        (&clause_cp, &clause_frame),
+        (&clause_cp, &clause_frame),
+        GlueSide::East,
+        TOL,
+    ) {
+        Err(GlueGadgetError::SeamVertexMismatch { position }) => {
+            assert_eq!(position, Point2::new(4.0, 1.0));
+        }
+        other => panic!("bordes que no calcan deben ser SeamVertexMismatch, fue {other:?}"),
+    }
+
+    let (strip_cp, strip_frame) = variable_strip();
+    for bad in [f64::NAN, -1.0, f64::INFINITY] {
+        assert!(matches!(
+            glue_gadgets(
+                (&clause_cp, &clause_frame),
+                (&strip_cp, &strip_frame),
+                GlueSide::East,
+                bad,
+            ),
+            Err(GlueGadgetError::InvalidTolerance { .. })
+        ));
+    }
+
+    let mut bumped = clause_frame.clone();
+    bumped.positions[0].z = 1.0;
+    assert!(matches!(
+        glue_gadgets(
+            (&clause_cp, &bumped),
+            (&strip_cp, &strip_frame),
+            GlueSide::East,
+            TOL,
+        ),
+        Err(GlueGadgetError::FrameNotFlat { vertex: 0, .. })
+    ));
+
+    // Dos triángulos que solo se tocan en la esquina (1, 0): hay pareja
+    // de vértice pero ningún tramo de borde compartido — sin costura.
+    let triangle = |points: [(f64, f64); 3]| {
+        let cp = CreasePattern {
+            vertices: points.iter().map(|&(x, y)| vertex(x, y, true)).collect(),
+            creases: vec![
+                crease(0, 1, CreaseAssignment::Border),
+                crease(1, 2, CreaseAssignment::Border),
+                crease(2, 0, CreaseAssignment::Border),
+            ],
+            faces: vec![Face {
+                vertices: vec![0, 1, 2],
+            }],
+        };
+        let positions = points
+            .iter()
+            .map(|&(x, y)| Point3::new(x, y, 0.0))
+            .collect();
+        (
+            cp,
+            FoldFrame {
+                state: FoldState {
+                    fold_angles: vec![0.0; 3],
+                },
+                positions,
+            },
+        )
+    };
+    let (ta_cp, ta_frame) = triangle([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
+    let (tb_cp, tb_frame) = triangle([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]);
+    assert!(matches!(
+        glue_gadgets(
+            (&ta_cp, &ta_frame),
+            (&tb_cp, &tb_frame),
+            GlueSide::East,
+            TOL
+        ),
+        Err(GlueGadgetError::EmptySeam)
+    ));
 }
