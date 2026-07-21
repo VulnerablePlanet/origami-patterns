@@ -1,93 +1,174 @@
 # origami-patterns
 
+Plataforma de generación de **crease patterns rígidamente plegables** asistida
+por IA. El alcance está deliberadamente acotado: aproximar UNA forma 3D simple
+predefinida (un domo o un puente de baja complejidad poligonal). **No** es
+diseño inverso genérico (forma arbitraria → crease pattern) — eso es
+investigación abierta.
 
+Todo se implementa en Rust, sin binarios externos: la validación física es
+código propio. Un crease pattern generado por la IA **nunca** se muestra sin
+antes pasar por las restricciones matemáticas duras del motor.
 
-## Getting started
+## Principios no negociables
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+1. **Validación primero.** Todo CP se valida contra Kawasaki, Maekawa
+   (ver `docs/adr/0001-maekawa-scope.md`), rigid-foldability barra-bisagra con
+   cierre de lazos e intersección de triángulos (Möller 1997) ANTES de
+   mostrarse.
+2. **Matemática propia.** La validación vive en `/engine` (Rust puro); las
+   herramientas externas son solo referencia conceptual.
+3. **Arrastre restringido.** El ratón nunca mueve un vértice libremente en 3D:
+   todo movimiento se proyecta al subespacio de configuraciones válidas
+   (`project_to_valid_configuration`).
+4. **HECHO = tests.** Cada fase se cierra con tests que demuestran la garantía
+   matemática, no con "compila y se ve bien". El CI (`.gitlab-ci.yml`) es la
+   puerta de verificación.
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+## Estructura del repositorio
 
-## Add your files
+| Crate / dir     | Qué es |
+|-----------------|--------|
+| `engine/`       | Motor Rust: geometría, barra-bisagra, Kawasaki/Maekawa, Möller, cierre de lazos, straight skeleton, tree theory de Lang, empaquetado, **molécula universal**, orden de capas, box pleating. Sin dependencias de física externas. |
+| `client/`       | Visor 3D interactivo (Bevy 0.18) → compila también a WASM. La validación física corre localmente vía `engine`. Ver [`client/README.md`](client/README.md). |
+| `ai-service/`   | VAE en Candle (CPU): entrenamiento offline + endpoint HTTP de inferencia (`serve`). |
+| `data/`         | Gramática generativa Miura-ori 1-GDL + generador de dataset sintético validado contra `engine`. |
+| `persistence/`  | Persistencia PostgreSQL best-effort de las sesiones de generación del VAE. |
+| `db/`           | Esquema PostgreSQL (migraciones + seed). Ver [`db/README.md`](db/README.md). |
+| `docs/`         | Plan de implementación, formato de CP, gramática, ADRs. |
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Requisitos
 
+- **Rust estable** (el proyecto se construye con la toolchain 1.94.x; el cliente
+  usa Bevy 0.18, que es la última versión compatible con esa toolchain).
+  Instálalo desde <https://rustup.rs>.
+- **Opcional — visor web (WASM):** el target `wasm32-unknown-unknown` y
+  [Trunk](https://trunkrs.dev/).
+- **Opcional — persistencia:** PostgreSQL 16+.
+- En **Linux**, el build nativo del cliente necesita añadir la feature de
+  ventana de Bevy (`x11` o `wayland`) — en Windows/macOS funciona tal cual.
+
+## Arranque rápido
+
+```sh
+git clone <url-del-repo> origami-patterns
+cd origami-patterns
+
+# Compilar y correr toda la batería de tests (la puerta de verificación).
+cargo test --workspace
+
+# Solo el motor matemático (258 tests):
+cargo test -p engine
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/recyclators/origami-patterns.git
-git branch -M main
-git push -uf origin main
+
+`cargo test --workspace` es lo que corre el CI; si pasa, el proyecto está sano.
+
+## Ejecutar el visor 3D (para el usuario final)
+
+El artefacto de cara al usuario es el visor de `client`. Dos formas de correrlo:
+
+### Ventana nativa (recomendado para desarrollo)
+
+```sh
+cargo run -p client
 ```
 
-## Integrate with your tools
+### En el navegador (WASM)
 
-* [Set up project integrations](https://gitlab.com/recyclators/origami-patterns/-/settings/integrations)
+```sh
+# Una sola vez:
+rustup target add wasm32-unknown-unknown
+cargo install trunk
 
-## Collaborate with your team
+# Servir con recarga en caliente (desde el directorio client/):
+cd client
+trunk serve      # http://127.0.0.1:8081
+```
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+**Controles principales:** orbitar con arrastre; `Espacio` pliega/despliega;
+la rueda del ratón pliega paso a paso (`Ctrl`+rueda hace zoom); `1`/`2`
+seleccionan domo/puente; `G` pide candidatos a la IA; `H` (o el botón `?`)
+abre el overlay con el mapa completo de atajos. Hay también un panel de botones
+on-screen para todo lo anterior. El mapa de teclas completo está en
+[`client/README.md`](client/README.md).
 
-## Test and Deploy
+> El visor funciona **sin** el `ai-service`: los presets domo/puente y la
+> edición manual no dependen de la red. Solo la tecla `G` (generar candidatos)
+> llama al servicio de inferencia.
 
-Use the built-in continuous integration in GitLab.
+## Pila completa en local (visor + IA + base de datos)
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+Los tres componentes son independientes; levántalos solo si necesitas la
+generación por IA con persistencia.
 
-***
+### 1. Base de datos (opcional)
 
-# Editing this README
+```sh
+export DATABASE_URL=postgres://usuario:password@localhost:5432/origami
+psql "$DATABASE_URL" -f db/migrations/0001_init.up.sql
+psql "$DATABASE_URL" -f db/seed.sql
+```
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+Detalles del esquema y las decisiones de diseño: [`db/README.md`](db/README.md).
 
-## Suggestions for a good README
+### 2. Dataset + entrenamiento del VAE
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+```sh
+# Genera un dataset sintético validado (una muestra JSONL por línea):
+cargo run -p data --bin generate -- --seed 42 --count 1000 --out dataset.jsonl
 
-## Name
-Choose a self-explaining name for your project.
+# Entrena el VAE en CPU y guarda el mejor checkpoint:
+cargo run -p ai-service --bin train -- --data dataset.jsonl --epochs 100 --out ./checkpoints
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+# (Opcional) muestrea vectores del prior y mide qué % pasa la validación:
+cargo run -p ai-service --bin sample   -- --checkpoint ./checkpoints --count 200 --out samples.jsonl
+cargo run -p data       --bin evaluate -- --in samples.jsonl
+```
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+### 3. Servidor de inferencia
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+```sh
+# Escucha en 127.0.0.1:8080; expone GET /health y POST /infer.
+# Si DATABASE_URL está presente, registra cada corrida en PostgreSQL
+# (best-effort; el endpoint funciona igual sin ella).
+cargo run -p ai-service --bin serve -- --checkpoint ./checkpoints
+```
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+El servicio es **untrusted por diseño**: el cliente SIEMPRE re-valida los
+candidatos contra `engine` antes de usarlos.
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+### 4. Conectar el visor
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+En modo nativo o WASM, la tecla `G` llama al `/infer` del `ai-service`. El
+visor WASM (`trunk serve`, puerto 8081) apunta por defecto al `ai-service` en
+8080; el `fetch` cross-origin funciona gracias al CORS permisivo del endpoint.
+Para fijar otra URL en un build de deploy:
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+```sh
+cd client
+ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
+```
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+## Tests y CI
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+`cargo test --workspace` corre toda la matemática. El pipeline
+(`.gitlab-ci.yml`) además:
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+- compila `client` a `wasm32-unknown-unknown` (puerta de compatibilidad web);
+- corre los tests de integración de `persistence` contra un PostgreSQL real
+  (con `DATABASE_URL`; sin ella esos tests se saltan solos);
+- aplica migración + seed + migración inversa de `db/` contra un Postgres
+  efímero.
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+## Documentación
 
-## License
-For open source projects, say how it is licensed.
+- `docs/plan.md` — plan de implementación por fases (todas completadas) con la
+  justificación de cada decisión.
+- `docs/cp-format.md` — el formato JSON de un crease pattern.
+- `docs/grammar-three-units.md` — la gramática generativa Miura-ori 1-GDL.
+- `docs/analytic-degree4.md` — la relación analítica del vértice de grado 4.
+- `docs/adr/0001-maekawa-scope.md` — alcance de la comprobación de Maekawa.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+## Estado
+
+Todas las fases del plan (0 a 5.8) están completadas y verificadas por tests.
