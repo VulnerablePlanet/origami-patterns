@@ -449,7 +449,7 @@ entrada.
       ORÁCULO: el CP se valida con `kawasaki_check`, `maekawa_check` y
       `local_flat_foldability_check` — otras fases, que no saben nada de
       moléculas. No hay nada reimplementado contra lo que compararse.
-- [~] 5.5b Molécula universal para polígonos de orden superior — EN CURSO,
+- [x] 5.5b Molécula universal para polígonos de orden superior — CERRADA,
       DESBLOQUEADA (2026-07-19) por la investigación (research/) más la
       verificación de fuentes primarias, y por las herramientas que 5.6/5.7b
       construyeron después de escribir el bloqueo. LO VERIFICADO: (1) Lang '96
@@ -526,9 +526,28 @@ entrada.
       gusset dispara a h = (3+√5)/20 EXACTO (raíz verificada sustituyendo
       en la cuadrática a mano). Cada CP certificado con la cadena completa:
       validadores + `reflected_fold_frame` + `flat_state_check` +
-      `exact_layer_order`. PENDIENTE: el gusset quad (partir el polígono
-      por el camino activo — ambos trozos son de Lang por el Main Theorem —
-      y derivar SU asignación con la misma disciplina). (257 tests.)
+      `exact_layer_order`. HECHO el GUSSET QUAD: el barrido pasó a ser
+      RECURSIVO (`sweep_front` + `split_and_recurse` + `build_subfront`).
+      En una partición se avanza al instante del gusset, se dibuja el
+      segmento de partición como VALLE, las DOS esquinas del corte emiten
+      su ridge acumulado y resetean su origen para seguir barriendo en cada
+      mitad (su ángulo lo divide el gusset), y se recurre en las dos
+      submoléculas (de Lang por el Main Theorem, Lemma 5). Todo se emite al
+      conjunto COMPARTIDO y `planar` pega las mitades. Las esquinas de corte
+      salen vértices de grado 4 con 3M+1V (ridge entrante + un ridge por
+      submolécula + la valle del gusset). El trapecio da el gusset quad:
+      10 vértices, 8 caras, 8M/3V/6B, dos rabbit ears pegadas por la
+      diagonal, CERTIFICADO por la cadena completa. HALLAZGO del test de
+      determinismo: la elección de oreja "índice de lado más bajo" NO es
+      invariante por rotación (los índices de lado rotan con la entrada);
+      se cambió a un criterio GEOMÉTRICO (la dirección de la normal
+      interior del lado), que para el 3-4-5 sigue dando el lado 2 y para
+      Husimi mueve las orejas a los lados 0 y 3. `ReducedPathActive`
+      ELIMINADO: ya no hay frontera de gusset, las particiones se procesan.
+      Único límite que queda con tipo: `CanonicalAssignmentDoesNotFold`
+      (las perpendiculares sobre un gusset se dejan sin plegar; si un
+      terminal lo necesitara, el gate lo rechaza en vez de mentir).
+      (258 tests.) 5.5b CERRADA.
 ### Lección de 5.5: no le preguntes a la coma flotante lo que ya sabes
 
 La proptest de la molécula cazó un CP rechazado por "pliegue colgante" en un

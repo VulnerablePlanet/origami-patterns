@@ -23,10 +23,11 @@
 //!    oreja explícita.
 //! 3. [`universal_molecule`] (Fase 5.5b) entrega la conclusión para el polígono
 //!    activo convexo GENERAL, por el barrido de Lang (§5.1) con una asignación
-//!    canónica del esqueleto (§5.3) VERIFICADA a la salida. Sus límites llevan
-//!    tipo: el gusset es [`MoleculeError::ReducedPathActive`] y una asignación
-//!    que no pliega es [`MoleculeError::CanonicalAssignmentDoesNotFold`], nunca
-//!    un CP inválido en silencio.
+//!    canónica del esqueleto (§5.3) VERIFICADA a la salida. Incluye las
+//!    PARTICIONES (el gusset), recurriendo en las dos submoléculas. Su único
+//!    límite lleva tipo: una asignación que no pliega es
+//!    [`MoleculeError::CanonicalAssignmentDoesNotFold`], nunca un CP inválido en
+//!    silencio.
 //!
 //! El nombre `rabbit_ear_molecule` dice "triángulo" a propósito: es el caso
 //! cerrado, clásico y verificable de cabeza, y sigue siendo el oráculo del caso
@@ -215,10 +216,11 @@
 //!
 //! 1. [`rabbit_ear_molecule`] construye SOLO TRIÁNGULOS y rechaza el resto con
 //!    [`MoleculeError::NotATriangle`]; el caso general es [`universal_molecule`].
-//! 2. [`universal_molecule`] NO construye gussets: si un camino reducido se
-//!    activa estrictamente antes de toda contracción, la molécula debe PARTIRSE
-//!    (Lang §5.1) y esa partición se devuelve como
-//!    [`MoleculeError::ReducedPathActive`], con el par de esquinas y la altura.
+//! 2. [`universal_molecule`] cubre el polígono activo convexo general, con
+//!    contracciones, terminales y PARTICIONES (gussets), recurriendo. Lo único
+//!    que no promete es plegar cuando su asignación canónica no cierra: entonces
+//!    devuelve [`MoleculeError::CanonicalAssignmentDoesNotFold`] en vez de un CP
+//!    inválido.
 //! 3. La molécula de UN polígono, aislada. La frontera del CP que sale de aquí es
 //!    `Border`. En un empaquetado real un camino activo entre dos polígonos
 //!    activos es un VALLE, no un borde (Lang, §5.3); coser moléculas vecinas es
@@ -230,13 +232,13 @@
 //!
 //! # El siguiente escalón
 //!
-//! El GUSSET (Lang §5.1, figura 7): cuando [`MoleculeError::ReducedPathActive`]
-//! dispara, el polígono debe partirse por el camino activo en dos subpolígonos
-//! (ambos de Lang, por el Main Theorem de Bowers y Streinu) y el hueco entre los
-//! dos frentes se rellena con el cuadrilátero de gusset. La geometría del corte
-//! ya está en el error (par de esquinas y altura); lo que falta es la
-//! construcción del cuadrilátero y SU derivación de asignación, con la misma
-//! disciplina: a mano, con Maekawa y Kawasaki en el doc, y el gate al final.
+//! Las perpendiculares a un GUSSET se dejan sin plegar (la elección canónica
+//! pone las orejas de los terminales en lados originales). Basta para las
+//! moléculas cuyos terminales lo permiten, y el gate rechaza por tipo las que
+//! no; el par equilibrado montaña/valle sobre un gusset —que acopla las dos
+//! submoléculas— es lo que faltaría derivar para levantar ese último matiz.
+//! Fuera del módulo: los ríos, la fractura de §5.2 y los polígonos no convexos,
+//! cada uno OTRO algoritmo.
 
 use crate::cp::CreasePattern;
 use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
@@ -385,19 +387,6 @@ pub enum MoleculeError {
         "la arista de oreja {ear_edge} no existe: el polígono tiene {sides} lados (0..{sides})"
     )]
     EarEdgeOutOfRange { ear_edge: usize, sides: usize },
-    #[error(
-        "un camino reducido entre las esquinas {corner} y {other} se activa a \
-         altura {height}, antes de que ningún lado del frente se contraiga: la \
-         molécula debe PARTIRSE por ese camino (el gusset de Lang, §5.1) y esa \
-         partición no está construida todavía. Frontera declarada de 5.5b, no \
-         promesa rota; con altura 0, la diagonal ya llegó activa y el polígono \
-         debió subdividirse antes de llamar"
-    )]
-    ReducedPathActive {
-        corner: usize,
-        other: usize,
-        height: f64,
-    },
     #[error(
         "la asignación canónica del barrido no pasa la caracterización local de \
          plano-plegabilidad en {} vértice(s): la molécula NO se emite — un CP \
@@ -826,12 +815,14 @@ pub fn rabbit_ear_molecule(
 /// Una esquina del FRENTE del barrido: un vértice del polígono reducido a la
 /// altura actual.
 ///
-/// `left_side`/`right_side` son índices de lados ORIGINALES del polígono. El
-/// frente corre siempre PARALELO a los lados originales (es su offset uniforme,
-/// Lang §5.1), así que la cinemática de una esquina queda determinada por las
-/// normales de sus dos lados originales y NO cambia entre eventos: su
-/// trayectoria es un segmento recto de bisectriz, y por eso el ridge que deja
-/// atrás es exactamente `source → pos`.
+/// Cada esquina lleva sus dos lados como [`SideInfo`] (normal interior + su
+/// origen), no como índices: tras una PARTICIÓN uno de los lados puede ser un
+/// gusset, que no es ningún lado del polígono de entrada. La cinemática de la
+/// esquina sale de las normales de esos dos lados; mientras no cambian, la
+/// trayectoria es un segmento recto de bisectriz y el ridge que deja atrás es
+/// exactamente `source → pos`. En una partición, la esquina que toca el gusset
+/// SÍ cambia de lados: su ángulo se divide, así que emite el ridge acumulado,
+/// resetea `source` y recalcula su cinemática en cada submolécula.
 #[derive(Clone, Copy)]
 struct SweepCorner {
     /// Posición actual sobre el frente.
@@ -842,16 +833,38 @@ struct SweepCorner {
     /// `cot(α/2)`: el ritmo al que esta esquina consume longitud de sus lados
     /// adyacentes y de los caminos reducidos (la ec. (3) de Lang).
     cot: f64,
-    /// Dónde nació el ridge de esta esquina: un vértice original del polígono o
-    /// un nodo de fusión anterior.
+    /// Dónde nació el ridge de esta esquina: un vértice original del polígono,
+    /// un nodo de fusión anterior o un extremo de partición.
     source: Point2<f64>,
-    /// Índice representante EN LA ENTRADA (el mínimo de los constituyentes).
-    /// Solo sirve para nombrar culpables en los errores.
-    rep: usize,
-    /// Lado original bajo el lado del frente entrante (a su izquierda en CCW).
-    left_side: usize,
-    /// Lado original bajo el lado del frente saliente (a su derecha en CCW).
-    right_side: usize,
+    /// El lado del frente entrante (a su izquierda en CCW).
+    left: SideInfo,
+    /// El lado del frente saliente (a su derecha en CCW).
+    right: SideInfo,
+}
+
+/// Un lado sobre el que corre el frente: su normal interior unitaria y su
+/// ORIGEN — un lado del polígono de entrada (con índice, para las
+/// perpendiculares y el borde) o un SEGMENTO DE PARTICIÓN (un gusset ya
+/// emitido como valle).
+///
+/// La normal se guarda en vez de recalcularse porque tras una partición el
+/// lado ya no es ningún lado del polígono de entrada; y se COPIA de esquina a
+/// esquina en fusiones y particiones, así que dos esquinas vecinas comparten
+/// el lado bit a bit y la coherencia se puede comprobar con igualdad exacta.
+#[derive(Clone, Copy, PartialEq)]
+struct SideInfo {
+    /// Normal interior unitaria del lado (apunta hacia dentro del frente).
+    normal: Vector2<f64>,
+    /// `Some(s)` = lado original `s` del polígono; `None` = segmento de
+    /// partición. Las perpendiculares solo se pliegan hacia lados ORIGINALES:
+    /// un pie sobre la valley de partición crearía un vértice interior de
+    /// grado 3 (valle, valle, perpendicular), que no puede cumplir Maekawa; el
+    /// par equilibrado (un pie por cada submolécula, una montaña y un valle)
+    /// existe en la superficie de Lang pero acopla las dos mitades y NO está
+    /// derivado aquí — la elección canónica es dejarlas SIN PLEGAR ("most of
+    /// these creases are in fact uncreased", Lang §5.3), y el gate vigila que
+    /// la aritmética cierre.
+    origin: Option<usize>,
 }
 
 /// Cinemática de una esquina del frente a partir de las normales interiores
@@ -965,154 +978,62 @@ fn canonical_mean_f64(mut values: Vec<f64>) -> f64 {
     sum / values.len() as f64
 }
 
-/// Construye la MOLÉCULA UNIVERSAL de un polígono activo convexo: el crease
-/// pattern que lo colapsa en una base uniaxial, por el barrido de Lang (§5.1)
-/// con la asignación canónica del esqueleto (§5.3) y un GATE de verificación a
-/// la salida.
-///
-/// # El algoritmo
-///
-/// El frente (el polígono reducido) avanza hacia dentro a altura uniforme `h`;
-/// cada esquina viaja por su bisectriz y deja atrás un RIDGE, y cada camino del
-/// árbol se reduce según la ec. (3) de Lang, `l' = l − h·(cot γ_i + cot γ_j)`.
-/// Dos desenlaces por evento:
-///
-/// * un lado del frente se CONTRAE → sus esquinas se funden en un nodo (que es
-///   el incentro del triángulo virtual de sus lados, y por eso hereda la
-///   aritmética de la rabbit ear), con una perpendicular VALLE al lado muerto;
-/// * el frente entero colapsa — en un PUNTO (terminal de grado n) o en un
-///   SEGMENTO (la espina, que es un camino reducido activo del árbol).
-///
-/// La corrección y unicidad de esta superficie está demostrada: Bowers y
-/// Streinu, "Lang's Universal Molecule Algorithm" (AMAI 74, 2015), Main
-/// Theorem — la superficie de Lang existe y es única si y solo si el polígono
-/// es de Lang, que es EXACTAMENTE lo que [`active_polygon_check`] certifica.
-///
-/// # La asignación canónica, y por qué hay un GATE
-///
-/// Del §5.3 de Lang (verificado contra el paper, no contra memoria): las
-/// bisectrices que cruzan el anillo son MONTAÑAS, los caminos reducidos activos
-/// que cruzan el núcleo son VALLES, y las perpendiculares son la libertad de
-/// orientación de las solapas. Este módulo fija esa libertad con una elección
-/// canónica: en cada fusión se pliega la perpendicular de CADA lado muerto, y
-/// en el terminal de punto se pliegan todas SALVO las dos de índice original
-/// más bajo. La aritmética de Maekawa cierra en todos los casos: un nodo de
-/// fusión con `j` lados muertos recibe `j+1` montañas, emite 1 y pliega `j`
-/// valles (`|M−V| = 2` ✓); el terminal de punto con `k` esquinas recibe `k`
-/// montañas y pliega `k−2` valles ✓; el terminal de segmento añade la espina
-/// montaña a cada extremo ✓.
-///
-/// Kawasaki, en cambio, solo está demostrado a mano para los nodos de fusión
-/// (heredan la rabbit ear) y verificado en los terminales de las fixtures; para
-/// un terminal de grado alto arbitrario NO hay teorema aquí. Por eso la función
-/// no confía en su propia asignación: pasa la salida por
-/// [`local_flat_foldability_check`] y, si no pliega, devuelve
-/// [`MoleculeError::CanonicalAssignmentDoesNotFold`] en vez de un CP inválido.
-/// Es el *"I can find a valid crease assignment by empirical means"* de Lang
-/// hecho EXACTO: la búsqueda empírica se sustituye por una elección canónica
-/// más un verificador independiente.
-///
-/// # Límites declarados
-///
-/// * SIN GUSSETS: si un camino reducido se activa estrictamente antes de toda
-///   contracción, el polígono debe PARTIRSE (Lang §5.1) y esa partición no está
-///   construida — [`MoleculeError::ReducedPathActive`] con la altura exacta.
-///   Frontera declarada de la fase, no promesa rota.
-/// * Solo polígonos activos CONVEXOS ([`active_polygon_check`] entera, antes de
-///   construir nada).
-/// * `tolerance` es la tolerancia de COHERENCIA en unidades de papel, la misma
-///   de [`active_polygon_check`]; se usa también como tolerancia del gate (los
-///   residuos angulares de esta construcción son de orden `f64`, muy por debajo
-///   de cualquier tolerancia razonable aquí).
-///
-/// # Determinismo
-///
-/// Misma entrada → mismo CP bit a bit, incluso rotando los vértices de entrada:
-/// todos los puntos de fusión y longitudes canónicas se calculan como medias en
-/// orden lexicográfico ([`canonical_mean_point`]), y `planar` canonicaliza la
-/// salida. Sin panic para NINGUNA entrada.
-///
-/// # Doble derivación en tiempo de ejecución
-///
-/// Los invariantes del barrido se COMPRUEBAN, no se asumen: cada lado del
-/// frente debe seguir siendo un camino activo (geometría y árbol son dos
-/// derivaciones de la misma cantidad), los constituyentes de una fusión deben
-/// coincidir sobre las longitudes reducidas que heredan, el terminal de punto
-/// exige el árbol exhausto y el de segmento exige que la espina MIDA lo que el
-/// camino reducido dice. Cualquier discrepancia por encima del presupuesto de
-/// deriva es [`MoleculeError::Internal`]: preferimos un error ruidoso a un CP
-/// bonito y falso.
-pub fn universal_molecule(
-    polygon: &[Point2<f64>],
-    tree: &Tree,
-    nodes: &[NodeId],
-    scale: f64,
-    tolerance: f64,
-) -> Result<CreasePattern, MoleculeError> {
-    active_polygon_check(polygon, tree, nodes, scale, tolerance)?;
-    let n = polygon.len();
-
-    // Normales interiores unitarias de los lados originales: el frente siempre
-    // corre paralelo a ellos, así que se calculan una sola vez.
-    let mut side_normals: Vec<Vector2<f64>> = Vec::with_capacity(n);
-    for s in 0..n {
-        let d = polygon[(s + 1) % n] - polygon[s];
-        let u = d / d.norm(); // longitud > 0: ya validada en check_geometry
-        side_normals.push(Vector2::new(-u.y, u.x)); // interior = izquierda en CCW
-    }
-
-    let mut corners: Vec<SweepCorner> = Vec::with_capacity(n);
-    for i in 0..n {
-        let left = (i + n - 1) % n;
-        let (vel, cot) = corner_kinematics(&side_normals[left], &side_normals[i])?;
-        corners.push(SweepCorner {
-            pos: polygon[i],
-            vel,
-            cot,
-            source: polygon[i],
-            rep: i,
-            left_side: left,
-            right_side: i,
-        });
-    }
-
-    // Longitudes reducidas (ec. (3) de Lang) entre esquinas ACTUALES del
-    // frente. Se reconstruye en cada fusión con las medias canónicas de los
-    // constituyentes.
-    let mut lmat = vec![vec![0.0_f64; n]; n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let l = scale * tree.path_length(nodes[i], nodes[j])?;
-            lmat[i][j] = l;
-            lmat[j][i] = l;
+/// ¿Es el par de puntos `(a0, a1)` canónicamente MENOR que `(b0, b1)`? Cada par
+/// se ordena por [`point_cmp`] (menor primero) y luego se comparan lexicográfico
+/// y total. Desempata particiones simultáneas sin depender del etiquetado de la
+/// entrada: solo de la geometría, que la rotación no cambia.
+fn split_key_less(a0: Point2<f64>, a1: Point2<f64>, b0: Point2<f64>, b1: Point2<f64>) -> bool {
+    let order = |p: Point2<f64>, q: Point2<f64>| {
+        if point_cmp(&p, &q) == Ordering::Greater {
+            (q, p)
+        } else {
+            (p, q)
         }
+    };
+    let (alo, ahi) = order(a0, a1);
+    let (blo, bhi) = order(b0, b1);
+    match point_cmp(&alo, &blo) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => point_cmp(&ahi, &bhi) == Ordering::Less,
     }
+}
 
-    // Presupuesto de deriva de las dobles derivaciones: dos cantidades
-    // certificadas cada una a `tolerance` de la misma verdad difieren a lo sumo
-    // en 2·tolerance, y una coincidencia transitiva encadena a lo sumo n de
-    // ellas. No es un factor a ojo: es la propagación del residuo que
-    // `active_polygon_check` certificó.
-    let drift_budget = 2.0 * n as f64 * tolerance;
-
-    let mut ridges: Vec<Segment> = Vec::new();
-    let mut perp_requests: Vec<(Point2<f64>, usize)> = Vec::new();
-    let mut height = 0.0_f64;
-    let mut finished = false;
-
-    // Cada evento no terminal funde al menos dos esquinas, así que n eventos
-    // bastan; si no bastaron, el barrido está roto y se dice.
-    for _event in 0..n {
+/// El barrido recursivo de UN frente (Lang §5.1, Bowers–Streinu §4). Consume un
+/// frente cíclico de esquinas y su matriz de longitudes reducidas, procesa
+/// contracciones y terminales, y en cada PARTICIÓN recurre en las dos
+/// submoléculas. Todo se emite al conjunto COMPARTIDO (`ridges`, `gussets`,
+/// `perp_requests`), así que las submoléculas se pegan solas al planarizar.
+///
+/// La corrección de esta separación en subproblemas es el Main Theorem de
+/// Bowers–Streinu; ver [`universal_molecule`] para la asignación y el gate.
+#[allow(clippy::too_many_arguments)]
+fn sweep_front(
+    mut corners: Vec<SweepCorner>,
+    mut lmat: Vec<Vec<f64>>,
+    tolerance: f64,
+    drift_budget: f64,
+    ridges: &mut Vec<Segment>,
+    gussets: &mut Vec<Segment>,
+    perp_requests: &mut Vec<(Point2<f64>, usize)>,
+) -> Result<(), MoleculeError> {
+    // Cada fusión reduce el número de esquinas y cada partición recurre y
+    // retorna, así que el barrido de ESTE frente termina en a lo sumo tantos
+    // eventos como esquinas tenía al entrar.
+    let max_events = corners.len();
+    for _ in 0..max_events {
         let k = corners.len();
 
         // INVARIANTE (doble derivación): cada lado del frente sigue siendo un
-        // camino activo — su longitud geométrica y su longitud reducida en el
-        // árbol son la misma cantidad calculada por dos caminos distintos.
+        // camino activo — su longitud geométrica y su longitud reducida son la
+        // misma cantidad por dos caminos distintos. La coherencia de lados se
+        // comprueba por igualdad EXACTA del `SideInfo` (se copia, no se
+        // recalcula).
         for s in 0..k {
             let t = (s + 1) % k;
-            if corners[s].right_side != corners[t].left_side {
+            if corners[s].right != corners[t].left {
                 return Err(MoleculeError::Internal(
-                    "lados originales incoherentes entre esquinas vecinas del frente",
+                    "lados incoherentes entre esquinas vecinas del frente",
                 ));
             }
             let gap = (corners[t].pos - corners[s].pos).norm();
@@ -1145,12 +1066,15 @@ pub fn universal_molecule(
             return Err(MoleculeError::Internal("altura de contracción no finita"));
         }
 
-        // ¿Se activa algún camino reducido ESTRICTAMENTE antes? Ese evento es
-        // el gusset de Lang: la frontera declarada de esta fase. El empate
-        // dentro de la tolerancia NO es un gusset: es la coincidencia normal de
-        // los terminales, donde caminos y lados se agotan a la vez.
+        // El siguiente evento de PARTICIÓN: el camino reducido entre esquinas NO
+        // adyacentes que se activa antes. El desempate ante alturas iguales es
+        // GEOMÉTRICO (el par cuyo extremo canónicamente menor es menor), y por
+        // eso invariante por rotación de la entrada; los índices de anillo, que
+        // sí rotan, no deciden nada. Por el teorema de unicidad de
+        // Bowers–Streinu el orden de eventos simultáneos no cambia el CP final,
+        // así que este desempate solo fija el camino, no el resultado.
+        let mut split: Option<(f64, usize, usize)> = None;
         if k > 3 {
-            let mut earliest: Option<(f64, usize, usize)> = None;
             for i in 0..k {
                 for j in (i + 2)..k {
                     if i == 0 && j == k - 1 {
@@ -1164,44 +1088,66 @@ pub fn universal_molecule(
                         rate,
                         tolerance,
                     ) {
-                        if earliest.is_none_or(|(hb, _, _)| h < hb) {
-                            earliest = Some((h, corners[i].rep, corners[j].rep));
+                        let better = match split {
+                            None => true,
+                            Some((hb, ib, jb)) => {
+                                h < hb - tolerance
+                                    || ((h - hb).abs() <= tolerance
+                                        && split_key_less(
+                                            corners[i].pos,
+                                            corners[j].pos,
+                                            corners[ib].pos,
+                                            corners[jb].pos,
+                                        ))
+                            }
+                        };
+                        if better {
+                            split = Some((h, i, j));
                         }
                     }
                 }
             }
-            if let Some((h, a, b)) = earliest {
-                if h < dh - tolerance {
-                    return Err(MoleculeError::ReducedPathActive {
-                        corner: a.min(b),
-                        other: a.max(b),
-                        height: height + h,
-                    });
-                }
+        }
+
+        // Si la partición es ESTRICTAMENTE anterior a la contracción, se corta
+        // por el gusset. Un empate dentro de tolerancia gana la contracción: los
+        // eventos simultáneos se resuelven contrayendo primero (Bowers–Streinu),
+        // que es exactamente la coincidencia normal de los terminales.
+        if let Some((h_split, i, j)) = split {
+            if h_split < dh - tolerance {
+                return split_and_recurse(
+                    corners,
+                    lmat,
+                    i,
+                    j,
+                    h_split,
+                    tolerance,
+                    drift_budget,
+                    ridges,
+                    gussets,
+                    perp_requests,
+                );
             }
         }
 
-        // Avance del frente y de la reducción del árbol hasta el evento.
+        // --- Rama de CONTRACCIÓN: avance del frente y de la reducción. ---
         for c in corners.iter_mut() {
             c.pos += c.vel * dh;
         }
         let cots: Vec<f64> = corners.iter().map(|c| c.cot).collect();
-        for (i, row) in lmat.iter_mut().enumerate() {
-            for (j, l) in row.iter_mut().enumerate() {
-                if i != j {
-                    *l -= dh * (cots[i] + cots[j]);
+        for (a, row) in lmat.iter_mut().enumerate() {
+            for (b, l) in row.iter_mut().enumerate() {
+                if a != b {
+                    *l -= dh * (cots[a] + cots[b]);
                 }
             }
         }
-        height += dh;
 
         // Lados MUERTOS, en unidades de longitud. El margen no es un factor a
         // ojo: un lado con residuo de entrada ≤ tolerance fija su altura de
-        // contracción con error ≤ tolerance/rate_s, comparado con la altura del
-        // argmin (error ≤ tolerance/rate_min) y devuelto a longitud por su
+        // contracción con error ≤ tolerance/rate_s, y devuelto a longitud por su
         // ritmo da gap(dh) ≤ tolerance·(1 + rate_s/rate_min). El argmin se
-        // declara muerto incondicionalmente: garantiza progreso incluso con
-        // tolerance = 0.
+        // declara muerto incondicionalmente: garantiza progreso con tolerance=0.
         let mut dead = vec![false; k];
         let mut all_dead = true;
         for s in 0..k {
@@ -1212,14 +1158,11 @@ pub fn universal_molecule(
         }
 
         if all_dead {
-            // TERMINAL DE PUNTO: el frente entero coalide en un nodo. La
-            // coincidencia de las esquinas está garantizada por la cadena de
-            // lados muertos (cada uno con gap dentro de su margen).
+            // TERMINAL DE PUNTO: el frente entero coalide en un nodo.
             let node = canonical_mean_point(corners.iter().map(|c| c.pos).collect());
-            // Doble derivación: el árbol debe agotarse EXACTAMENTE cuando la
-            // geometría colapsa. Un resto de árbol aquí es un bug, no un caso.
-            for (i, row) in lmat.iter().enumerate() {
-                if row.iter().skip(i + 1).any(|l| l.abs() > drift_budget) {
+            // Doble derivación: el árbol debe agotarse EXACTAMENTE al colapsar.
+            for (a, row) in lmat.iter().enumerate() {
+                if row.iter().skip(a + 1).any(|l| l.abs() > drift_budget) {
                     return Err(MoleculeError::Internal(
                         "el frente colapsó en un punto con árbol sin consumir",
                     ));
@@ -1233,23 +1176,33 @@ pub fn universal_molecule(
                     ));
                 }
             }
-            // Perpendiculares: una por lado moribundo SALVO las dos de índice
-            // original más bajo — la elección canónica de la libertad de
-            // orientación de Lang §5.3. Maekawa: k montañas, k−2 valles ✓. En
-            // el triángulo esto reproduce `rabbit_ear_molecule(ear_edge = 2)`.
-            let mut dying: Vec<usize> = corners.iter().map(|c| c.right_side).collect();
-            dying.sort_unstable();
-            for &side in dying.iter().skip(2) {
+            // Perpendiculares: los `k−2` valles que Maekawa exige (M = k ridges).
+            // Se pliegan sobre los lados ORIGINALES elegidos por un criterio
+            // GEOMÉTRICO —la dirección de su normal interior, que no depende del
+            // etiquetado de la entrada—, así el CP es invariante por rotación.
+            // Los gussets ya son valles y no cuentan. Para el triángulo 3-4-5
+            // esto elige el lado 2, así que reproduce `rabbit_ear(ear_edge = 2)`.
+            let mut dying: Vec<(Vector2<f64>, usize)> = corners
+                .iter()
+                .filter_map(|c| c.right.origin.map(|s| (c.right.normal, s)))
+                .collect();
+            dying.sort_by(|a, b| {
+                a.0.x
+                    .total_cmp(&b.0.x)
+                    .then_with(|| a.0.y.total_cmp(&b.0.y))
+            });
+            let need = k.saturating_sub(2);
+            let skip = dying.len().saturating_sub(need);
+            for (_, side) in dying.into_iter().skip(skip) {
                 perp_requests.push((node, side));
             }
-            finished = true;
-            break;
+            return Ok(());
         }
 
         // FUSIONES: grupos cíclicos de esquinas unidas por lados muertos. El
         // arranque en la primera esquina con lado izquierdo VIVO hace la
-        // partición determinista y garantiza que ningún grupo quede partido
-        // por el cierre del ciclo.
+        // partición determinista y garantiza que ningún grupo quede partido por
+        // el cierre del ciclo.
         let start = match (0..k).find(|&i| !dead[(i + k - 1) % k]) {
             Some(s) => s,
             None => {
@@ -1283,11 +1236,9 @@ pub fn universal_molecule(
                 fresh.push(false);
                 continue;
             }
-            // El nodo de fusión: media canónica de posiciones que la cadena de
-            // lados muertos garantiza coincidentes. Geométricamente es el
-            // incentro del triángulo virtual formado por la recta del lado
-            // muerto y los dos lados exteriores, y de ahí hereda la aritmética
-            // de Kawasaki de la rabbit ear.
+            // El nodo de fusión: media canónica de posiciones coincidentes. Es
+            // el incentro del triángulo virtual del lado muerto y los dos lados
+            // exteriores, y de ahí hereda la Kawasaki de la rabbit ear.
             let node = canonical_mean_point(group.iter().map(|&i| corners[i].pos).collect());
             for &i in group {
                 if (node - corners[i].source).norm() > tolerance {
@@ -1297,25 +1248,22 @@ pub fn universal_molecule(
                     ));
                 }
             }
-            // Una perpendicular VALLE por lado muerto consumido en esta fusión.
+            // Una perpendicular VALLE por lado muerto ORIGINAL; los gussets ya
+            // son valles y no reciben perpendicular.
             for w in 0..group.len() - 1 {
-                perp_requests.push((node, corners[group[w]].right_side));
+                if let Some(side) = corners[group[w]].right.origin {
+                    perp_requests.push((node, side));
+                }
             }
             let first = group[0];
             let last = group[group.len() - 1];
-            let rep = group
-                .iter()
-                .map(|&i| corners[i].rep)
-                .min()
-                .unwrap_or(corners[first].rep);
             new_corners.push(SweepCorner {
                 pos: node,
                 vel: Vector2::new(0.0, 0.0), // se rellena si el barrido continúa
                 cot: 0.0,
                 source: node,
-                rep,
-                left_side: corners[first].left_side,
-                right_side: corners[last].right_side,
+                left: corners[first].left,
+                right: corners[last].right,
             });
             members.push(group.clone());
             fresh.push(true);
@@ -1327,10 +1275,10 @@ pub fn universal_molecule(
                 "el frente quedó con menos de dos esquinas sin colapsar en punto",
             ));
         }
-        // Reconstrucción de las longitudes reducidas. Doble derivación: todos
-        // los constituyentes de una fusión llevan marcadores coincidentes en el
-        // árbol, así que sus longitudes hacia cualquier otra esquina deben
-        // coincidir; la canónica es su media ordenada.
+        // Reconstrucción de las longitudes reducidas. Doble derivación: los
+        // constituyentes de una fusión llevan marcadores coincidentes, así que
+        // sus longitudes hacia cualquier otra esquina deben coincidir; la
+        // canónica es su media ordenada.
         let mut new_lmat = vec![vec![0.0_f64; kk]; kk];
         for a in 0..kk {
             for b in (a + 1)..kk {
@@ -1359,10 +1307,9 @@ pub fn universal_molecule(
         lmat = new_lmat;
 
         if corners.len() == 2 {
-            // TERMINAL DE SEGMENTO: la ESPINA. El frente degeneró en un
-            // segmento cuyos extremos son los dos últimos nodos; el segmento es
-            // un camino reducido ACTIVO del árbol (por eso es montaña: es la
-            // espina de la base, no un pliegue auxiliar).
+            // TERMINAL DE SEGMENTO: la ESPINA. El frente degeneró en un segmento
+            // cuyos extremos son los dos últimos nodos; es un camino reducido
+            // ACTIVO del árbol (por eso montaña: la espina de la base).
             let p = corners[0].pos;
             let q = corners[1].pos;
             let d = (q - p).norm();
@@ -1376,9 +1323,8 @@ pub fn universal_molecule(
                     "la espina no coincide con el camino reducido que la sostiene",
                 ));
             }
-            // Un extremo que nunca se fundió llega aquí con su ridge pendiente
-            // (colineal con la espina: ambos viven en la misma bisectriz); los
-            // recién fundidos tienen source == pos y no emiten nada.
+            // Un extremo que nunca se fundió llega con su ridge pendiente
+            // (colineal con la espina); los recién fundidos tienen source == pos.
             for c in &corners {
                 if (c.pos - c.source).norm() > tolerance {
                     ridges.push(Segment::mountain(
@@ -1388,27 +1334,346 @@ pub fn universal_molecule(
                 }
             }
             ridges.push(Segment::mountain((p.x, p.y), (q.x, q.y)));
-            finished = true;
-            break;
+            return Ok(());
         }
 
         // El barrido continúa: cinemática de las esquinas recién fundidas (las
-        // supervivientes conservan la suya: sus lados originales no cambiaron).
+        // supervivientes conservan la suya: sus lados no cambiaron).
         for (idx, c) in corners.iter_mut().enumerate() {
             if fresh[idx] {
-                let (vel, cot) =
-                    corner_kinematics(&side_normals[c.left_side], &side_normals[c.right_side])?;
+                let (vel, cot) = corner_kinematics(&c.left.normal, &c.right.normal)?;
                 c.vel = vel;
                 c.cot = cot;
             }
         }
     }
 
-    if !finished {
+    Err(MoleculeError::Internal(
+        "el barrido no terminó en los eventos previstos",
+    ))
+}
+
+/// Procesa una PARTICIÓN (el gusset de Lang §5.1) para el par de esquinas no
+/// adyacentes `(i, j)` (índices de anillo, `i < j`) cuyo camino reducido se
+/// activa a altura `h_split`, y recurre el barrido en las dos submoléculas.
+///
+/// La geometría: se avanza el frente hasta el instante del gusset, se dibuja el
+/// segmento de partición `pos_i → pos_j` como VALLE, y las dos esquinas del
+/// corte emiten su ridge acumulado y resetean su origen para seguir barriendo
+/// desde el corte en cada mitad (su ángulo queda dividido por el gusset). Cada
+/// submolécula recibe la submatriz de longitudes reducidas correspondiente.
+#[allow(clippy::too_many_arguments)]
+fn split_and_recurse(
+    mut corners: Vec<SweepCorner>,
+    mut lmat: Vec<Vec<f64>>,
+    i: usize,
+    j: usize,
+    h_split: f64,
+    tolerance: f64,
+    drift_budget: f64,
+    ridges: &mut Vec<Segment>,
+    gussets: &mut Vec<Segment>,
+    perp_requests: &mut Vec<(Point2<f64>, usize)>,
+) -> Result<(), MoleculeError> {
+    let k = corners.len();
+    // Avance hasta el instante del gusset (frente y reducción del árbol).
+    for c in corners.iter_mut() {
+        c.pos += c.vel * h_split;
+    }
+    let cots: Vec<f64> = corners.iter().map(|c| c.cot).collect();
+    for (a, row) in lmat.iter_mut().enumerate() {
+        for (b, l) in row.iter_mut().enumerate() {
+            if a != b {
+                *l -= h_split * (cots[a] + cots[b]);
+            }
+        }
+    }
+
+    let pi = corners[i].pos;
+    let pj = corners[j].pos;
+    let dlen = (pj - pi).norm();
+    // Doble derivación: el gusset MIDE lo que el camino reducido del árbol dice.
+    if (dlen - lmat[i][j]).abs() > drift_budget {
         return Err(MoleculeError::Internal(
-            "el barrido no terminó en n eventos",
+            "el gusset no coincide con el camino reducido que lo activa",
         ));
     }
+    if dlen <= tolerance {
+        return Err(MoleculeError::Internal("gusset degenerado en un punto"));
+    }
+
+    // El segmento de partición es una VALLE (Lang §5.3, Bowers–Streinu §2).
+    gussets.push(Segment::valley((pi.x, pi.y), (pj.x, pj.y)));
+
+    // Las dos esquinas del corte dividen su ángulo: emiten el ridge acumulado
+    // (montaña) hasta el corte y resetean `source` para barrer desde ahí.
+    for &c_idx in &[i, j] {
+        let c = corners[c_idx];
+        if (c.pos - c.source).norm() > tolerance {
+            ridges.push(Segment::mountain(
+                (c.source.x, c.source.y),
+                (c.pos.x, c.pos.y),
+            ));
+        }
+    }
+    corners[i].source = pi;
+    corners[j].source = pj;
+
+    // Normal interior del gusset para la submolécula IZQUIERDA (esquinas i..=j):
+    // la que apunta hacia su centroide. La DERECHA usa su opuesta (mismo
+    // soporte, lado contrario), así ambas comparten la recta del gusset.
+    let u = (pj - pi) / dlen;
+    let n_perp = Vector2::new(-u.y, u.x);
+    let left_idx: Vec<usize> = (i..=j).collect();
+    let right_idx: Vec<usize> = (j..k).chain(0..=i).collect();
+    let mut centroid = Vector2::new(0.0, 0.0);
+    for &ix in &left_idx {
+        centroid += corners[ix].pos.coords;
+    }
+    centroid /= left_idx.len() as f64;
+    let mid = (pi.coords + pj.coords) * 0.5;
+    let left_normal = if n_perp.dot(&(centroid - mid)) >= 0.0 {
+        n_perp
+    } else {
+        -n_perp
+    };
+
+    let (left_corners, left_lmat) = build_subfront(&corners, &lmat, &left_idx, left_normal)?;
+    let (right_corners, right_lmat) = build_subfront(&corners, &lmat, &right_idx, -left_normal)?;
+
+    sweep_front(
+        left_corners,
+        left_lmat,
+        tolerance,
+        drift_budget,
+        ridges,
+        gussets,
+        perp_requests,
+    )?;
+    sweep_front(
+        right_corners,
+        right_lmat,
+        tolerance,
+        drift_budget,
+        ridges,
+        gussets,
+        perp_requests,
+    )
+}
+
+/// Construye una submolécula a partir de una lista de índices de anillo en orden
+/// CCW y la normal interior de su gusset. La PRIMERA y la ÚLTIMA esquina son las
+/// del corte: su lado hacia el gusset se sustituye y su cinemática se recalcula
+/// (su ángulo ha cambiado). Devuelve `(esquinas, submatriz de longitudes)`.
+fn build_subfront(
+    corners: &[SweepCorner],
+    lmat: &[Vec<f64>],
+    idx: &[usize],
+    gusset_normal: Vector2<f64>,
+) -> Result<(Vec<SweepCorner>, Vec<Vec<f64>>), MoleculeError> {
+    let m = idx.len();
+    if m < 3 {
+        return Err(MoleculeError::Internal(
+            "submolécula con menos de tres lados tras una partición",
+        ));
+    }
+    let gusset = SideInfo {
+        normal: gusset_normal,
+        origin: None,
+    };
+    let mut sub: Vec<SweepCorner> = idx.iter().map(|&ix| corners[ix]).collect();
+    // La primera esquina entra por el gusset; la última sale por él.
+    sub[0].left = gusset;
+    sub[m - 1].right = gusset;
+    let (v0, c0) = corner_kinematics(&sub[0].left.normal, &sub[0].right.normal)?;
+    sub[0].vel = v0;
+    sub[0].cot = c0;
+    let (vl, cl) = corner_kinematics(&sub[m - 1].left.normal, &sub[m - 1].right.normal)?;
+    sub[m - 1].vel = vl;
+    sub[m - 1].cot = cl;
+
+    let mut sub_l = vec![vec![0.0_f64; m]; m];
+    for a in 0..m {
+        for b in 0..m {
+            sub_l[a][b] = lmat[idx[a]][idx[b]];
+        }
+    }
+    Ok((sub, sub_l))
+}
+
+/// Construye la MOLÉCULA UNIVERSAL de un polígono activo convexo: el crease
+/// pattern que lo colapsa en una base uniaxial, por el barrido de Lang (§5.1)
+/// con la asignación canónica del esqueleto (§5.3) y un GATE de verificación a
+/// la salida.
+///
+/// # El algoritmo
+///
+/// El frente (el polígono reducido) avanza hacia dentro a altura uniforme `h`;
+/// cada esquina viaja por su bisectriz y deja atrás un RIDGE, y cada camino del
+/// árbol se reduce según la ec. (3) de Lang, `l' = l − h·(cot γ_i + cot γ_j)`.
+/// Tres desenlaces por evento (Lang §5.1, Bowers–Streinu §4):
+///
+/// * CONTRACCIÓN: un lado del frente se anula → sus esquinas se funden en un
+///   nodo (el incentro del triángulo virtual de sus lados, y por eso hereda la
+///   aritmética de la rabbit ear), con una perpendicular VALLE al lado muerto;
+/// * PARTICIÓN (el gusset): un camino reducido entre dos esquinas NO adyacentes
+///   se activa antes de que ningún lado se contraiga → se añade el SEGMENTO DE
+///   PARTICIÓN (una VALLE, el "splitting segment" de Bowers–Streinu), el
+///   polígono se corta en dos submoléculas por él y el barrido RECURRE en cada
+///   una; las dos esquinas del corte dividen su ángulo y siguen barriendo en
+///   ambas mitades;
+/// * TERMINAL: el frente entero colapsa — en un PUNTO (grado n) o en un
+///   SEGMENTO (la espina, que es un camino reducido activo del árbol).
+///
+/// La corrección y unicidad de esta superficie está demostrada: Bowers y
+/// Streinu, "Lang's Universal Molecule Algorithm" (AMAI 74, 2015), Main
+/// Theorem — la superficie de Lang existe y es única si y solo si el polígono
+/// es de Lang, que es EXACTAMENTE lo que [`active_polygon_check`] certifica. En
+/// particular las dos submoléculas de una partición son de Lang (Lemma 5), así
+/// que la recursión está bien fundada y no puede toparse con un caso ajeno.
+///
+/// # La asignación canónica, y por qué hay un GATE
+///
+/// Del §5.3 de Lang (verificado contra el paper, no contra memoria): las
+/// bisectrices que cruzan el anillo son MONTAÑAS, los caminos reducidos activos
+/// que cruzan el núcleo son VALLES, y las perpendiculares son la libertad de
+/// orientación de las solapas. Este módulo fija esa libertad con una elección
+/// canónica: en cada fusión se pliega la perpendicular de CADA lado muerto
+/// ORIGINAL, y en el terminal de punto se pliegan las que hagan falta para que
+/// Maekawa cierre (`k−2` valles frente a `k` ridges), eligiendo los lados
+/// ORIGINALES por un criterio GEOMÉTRICO (la dirección de su normal interior),
+/// invariante por rotación de la entrada. Los segmentos de partición (gussets)
+/// son ya valles y NO reciben perpendicular en esta elección canónica; el
+/// terminal de punto de una submolécula triangular con un gusset por base pone
+/// su "oreja"
+/// en un lado original, que es una rabbit ear igual de válida. La aritmética de
+/// Maekawa cierra en todos los casos verificados: un nodo de fusión con `j`
+/// lados muertos originales recibe `j+1` montañas, emite 1 y pliega `j` valles
+/// (`|M−V| = 2` ✓); el terminal de punto con `k` esquinas recibe `k` montañas y
+/// pliega `k−2` valles ✓; una esquina de corte es un vértice de grado 4 con la
+/// montaña entrante, las dos montañas salientes (una por submolécula) y la
+/// valle del gusset (`|3−1| = 2` ✓).
+///
+/// Kawasaki, en cambio, solo está demostrado a mano para los nodos de fusión
+/// (heredan la rabbit ear) y verificado en los terminales de las fixtures; para
+/// un terminal de grado alto arbitrario NO hay teorema aquí. Por eso la función
+/// no confía en su propia asignación: pasa la salida por
+/// [`local_flat_foldability_check`] y, si no pliega, devuelve
+/// [`MoleculeError::CanonicalAssignmentDoesNotFold`] en vez de un CP inválido.
+/// Es el *"I can find a valid crease assignment by empirical means"* de Lang
+/// hecho EXACTO: la búsqueda empírica se sustituye por una elección canónica
+/// más un verificador independiente.
+///
+/// # Límites declarados
+///
+/// * Solo polígonos activos CONVEXOS ([`active_polygon_check`] entera, antes de
+///   construir nada). Las submoléculas de una partición son convexas por
+///   construcción (un corte recto de un convexo da dos convexos).
+/// * Las perpendiculares a un gusset se dejan SIN PLEGAR (ver
+///   [`SideInfo`]). Basta para las moléculas donde cada terminal coloca su
+///   oreja en un lado original; si una configuración necesitara plegar la
+///   perpendicular de un gusset (el par equilibrado montaña/valle que acopla
+///   las dos mitades), el GATE la rechaza con
+///   [`MoleculeError::CanonicalAssignmentDoesNotFold`] en vez de emitir un CP
+///   que no cierra. Frontera vigilada por tipo, no silencio.
+/// * `tolerance` es la tolerancia de COHERENCIA en unidades de papel, la misma
+///   de [`active_polygon_check`]; se usa también como tolerancia del gate (los
+///   residuos angulares de esta construcción son de orden `f64`, muy por debajo
+///   de cualquier tolerancia razonable aquí).
+///
+/// # Determinismo
+///
+/// Misma entrada → mismo CP bit a bit, incluso rotando los vértices de entrada:
+/// todos los puntos de fusión y longitudes canónicas se calculan como medias en
+/// orden lexicográfico ([`canonical_mean_point`]), y `planar` canonicaliza la
+/// salida. Sin panic para NINGUNA entrada.
+///
+/// # Doble derivación en tiempo de ejecución
+///
+/// Los invariantes del barrido se COMPRUEBAN, no se asumen: cada lado del
+/// frente debe seguir siendo un camino activo (geometría y árbol son dos
+/// derivaciones de la misma cantidad), los constituyentes de una fusión deben
+/// coincidir sobre las longitudes reducidas que heredan, el terminal de punto
+/// exige el árbol exhausto y el de segmento exige que la espina MIDA lo que el
+/// camino reducido dice. Cualquier discrepancia por encima del presupuesto de
+/// deriva es [`MoleculeError::Internal`]: preferimos un error ruidoso a un CP
+/// bonito y falso.
+pub fn universal_molecule(
+    polygon: &[Point2<f64>],
+    tree: &Tree,
+    nodes: &[NodeId],
+    scale: f64,
+    tolerance: f64,
+) -> Result<CreasePattern, MoleculeError> {
+    active_polygon_check(polygon, tree, nodes, scale, tolerance)?;
+    let n = polygon.len();
+
+    // Normales interiores unitarias de los lados originales. El frente arranca
+    // paralelo a ellos; cada esquina se lleva las de sus dos lados en un
+    // `SideInfo`, porque tras una partición un lado deja de ser un lado del
+    // polígono de entrada.
+    let mut side_normals: Vec<Vector2<f64>> = Vec::with_capacity(n);
+    for s in 0..n {
+        let d = polygon[(s + 1) % n] - polygon[s];
+        let u = d / d.norm(); // longitud > 0: ya validada en check_geometry
+        side_normals.push(Vector2::new(-u.y, u.x)); // interior = izquierda en CCW
+    }
+
+    let mut corners: Vec<SweepCorner> = Vec::with_capacity(n);
+    for i in 0..n {
+        let ls = (i + n - 1) % n;
+        let left = SideInfo {
+            normal: side_normals[ls],
+            origin: Some(ls),
+        };
+        let right = SideInfo {
+            normal: side_normals[i],
+            origin: Some(i),
+        };
+        let (vel, cot) = corner_kinematics(&left.normal, &right.normal)?;
+        corners.push(SweepCorner {
+            pos: polygon[i],
+            vel,
+            cot,
+            source: polygon[i],
+            left,
+            right,
+        });
+    }
+
+    // Longitudes reducidas (ec. (3) de Lang) entre esquinas del frente. La
+    // submatriz de cada submolécula se hereda de esta en las particiones.
+    let mut lmat = vec![vec![0.0_f64; n]; n];
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let l = scale * tree.path_length(nodes[i], nodes[j])?;
+            lmat[i][j] = l;
+            lmat[j][i] = l;
+        }
+    }
+
+    // Presupuesto de deriva de las dobles derivaciones: dos cantidades
+    // certificadas cada una a `tolerance` de la misma verdad difieren a lo sumo
+    // en 2·tolerance, y una coincidencia transitiva encadena a lo sumo n de
+    // ellas. No es un factor a ojo: es la propagación del residuo que
+    // `active_polygon_check` certificó.
+    let drift_budget = 2.0 * n as f64 * tolerance;
+
+    // El barrido recursivo emite al conjunto COMPARTIDO; las submoléculas de
+    // una partición se pegan solas al planarizar (la versión abierta y plana de
+    // la operación de combinación de Bowers–Streinu).
+    let mut ridges: Vec<Segment> = Vec::new();
+    let mut gussets: Vec<Segment> = Vec::new();
+    let mut perp_requests: Vec<(Point2<f64>, usize)> = Vec::new();
+    sweep_front(
+        corners,
+        lmat,
+        tolerance,
+        drift_budget,
+        &mut ridges,
+        &mut gussets,
+        &mut perp_requests,
+    )?;
 
     // ------------------------------------------------------------------
     // Ensamblaje: pies de perpendicular como esquinas EXPLÍCITAS del borde
@@ -1419,6 +1684,7 @@ pub fn universal_molecule(
     // (parámetro sobre el lado, pie, nodo) de una perpendicular pendiente.
     type SidePerp = (f64, Point2<f64>, Point2<f64>);
     let mut segments = ridges;
+    segments.extend(gussets); // los valles de partición, dibujados una sola vez
     let mut requests_by_side: Vec<Vec<SidePerp>> = vec![Vec::new(); n];
     for (node, side) in perp_requests {
         let a = polygon[side];

@@ -1090,11 +1090,12 @@ fn la_molecula_universal_del_triangulo_es_la_rabbit_ear() {
 ///     exhausto ✓ — la coincidencia no es casual, es el Main Theorem).
 ///
 ///     Ridges: las 4 diagonales esquina → centro, MONTAÑA.
-///     Perpendiculares: lados {0,1,2,3}, se saltan los DOS más bajos → valles
-///     del centro al lado 2 (pie (1,2)) y al lado 3 (pie (0,1)).
+///     Perpendiculares: el criterio geométrico (normal interior mayor) pliega
+///     los lados de normal (0,1) y (1,0) — el lado 0 (base, pie (1,0)) y el
+///     lado 3 (izquierda, pie (0,1)).
 ///
-///     Kawasaki en el centro (direcciones 45°, 90°, 135°, 180°, 225°, 315°):
-///     sectores 45, 45, 45, 45, 90, 90 → 45 − 45 + 45 − 45 + 90 − 90 = 0 ✓
+///     Kawasaki en el centro (direcciones 0°, 90°, 45°, 135°, 225°, 315°):
+///     sectores alternos 45/45/90/45/45/90 → suma alternada 0 ✓
 ///     Maekawa: |4M − 2V| = 2 ✓
 /// ```
 #[test]
@@ -1131,7 +1132,7 @@ fn la_molecula_de_husimi_colapsa_el_cuadrado_en_su_centro_y_sale_a_mano() {
             "el ridge de {corner:?} al centro debe ser montaña"
         );
     }
-    for foot in [(1.0, 2.0), (0.0, 1.0)] {
+    for foot in [(1.0, 0.0), (0.0, 1.0)] {
         let v = find_vertex(&cp, foot.0, foot.1);
         assert_eq!(
             assignment_between(&cp, v, center),
@@ -1257,9 +1258,9 @@ fn la_molecula_de_maekawa_pliega_el_rectangulo_a_su_espina() {
     certify_molecule(&cp, "rectángulo de Maekawa");
 }
 
-/// El GUSSET es la frontera declarada: un camino reducido que se activa
-/// ESTRICTAMENTE antes de toda contracción debe partir la molécula (Lang §5.1)
-/// y el barrido lo dice con el error tipado y la altura EXACTA. A mano:
+/// El GUSSET QUAD: un camino reducido que se activa ANTES de toda contracción
+/// parte la molécula (Lang §5.1, figura 7), el barrido recurre en las dos
+/// submoléculas y las pega por el segmento de partición. A mano:
 ///
 /// ```text
 ///     Trapecio isósceles con w = 1+√5: (0,0), (w,0), (w−1,2), (1,2), estrella
@@ -1274,13 +1275,24 @@ fn la_molecula_de_maekawa_pliega_el_rectangulo_a_su_espina() {
 ///     4h² + (5.6√5 − 18)h + 1.16 = 0 tiene raíz menor h = (3+√5)/20
 ///     (verificado sustituyendo: 4h² = 0.14+0.06√5, (5.6√5−18)h = −1.3−0.06√5,
 ///     y 0.14+0.06√5 − 1.3 − 0.06√5 + 1.16 = 0 ✓), o sea h ≈ 0.2618 < 1.
+///
+///     Como el lado 0 (la base) es el eje X y el inset es UNIFORME, la imagen
+///     insetada de la esquina 0 —un extremo del gusset— cae a altura EXACTA
+///     h = (3+√5)/20 sobre la base: su coordenada y ES la altura de partición.
+///
+///     El resultado son DOS triángulos pegados por la diagonal-valle, cada uno
+///     una rabbit ear con su oreja en un lado ORIGINAL. Vértices 10, caras 8,
+///     8 M / 3 V (gusset + 2 orejas) / 6 borde. Las dos esquinas del corte son
+///     vértices de grado 4 con 3 M (ridge entrante + un ridge por submolécula)
+///     y la valle del gusset: |3 − 1| = 2 ✓.
 /// ```
 ///
-/// El par (1,3), en cambio, NUNCA se activa: su árbol se consume antes (las
-/// raíces de su ecuación caen donde L − h·rate < 0, la rama espuria). El error
-/// debe nombrar al par (0,2), no al primero que se miró.
+/// El par (1,3) NUNCA se activa: su árbol se consume antes (la rama espuria de
+/// la ecuación). El GATE + `reflected_fold_frame` + `flat_state_check` +
+/// `exact_layer_order` certifican que el gusset quad pliega plano y admite orden
+/// de capas — la molécula que la Fase 5.5 no sabía construir, ahora certificada.
 #[test]
-fn un_camino_reducido_activo_antes_de_tiempo_es_frontera_declarada_con_su_altura_exacta() {
+fn el_gusset_quad_parte_el_trapecio_en_dos_rabbit_ears_certificadas() {
     let w = 1.0 + 5.0_f64.sqrt();
     let trap = [
         Point2::new(0.0, 0.0),
@@ -1300,23 +1312,71 @@ fn un_camino_reducido_activo_antes_de_tiempo_es_frontera_declarada_con_su_altura
     )
     .unwrap();
 
-    let err = universal_molecule(&trap, &star, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
-        .expect_err("la diagonal (0,2) se activa a h ≈ 0.26, antes de toda contracción");
-    match err {
-        MoleculeError::ReducedPathActive {
-            corner,
-            other,
-            height,
-        } => {
-            assert_eq!((corner, other), (0, 2));
-            let expected = (3.0 + s5) / 20.0;
-            assert!(
-                (height - expected).abs() <= 1e-9,
-                "altura {height}, esperada (3+√5)/20 = {expected}"
-            );
-        }
-        other => panic!("se esperaba ReducedPathActive, llegó {other:?}"),
+    let cp = universal_molecule(&trap, &star, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect("la diagonal (0,2) parte el trapecio en un gusset quad válido");
+
+    // Conteos, derivados a mano arriba (segunda derivación de la enumeración).
+    assert_eq!(cp.vertices.len(), 10);
+    assert_eq!(cp.faces.len(), 8);
+    let count = |a: CreaseAssignment| cp.creases.iter().filter(|c| c.assignment == a).count();
+    assert_eq!(count(CreaseAssignment::Mountain), 8);
+    assert_eq!(count(CreaseAssignment::Valley), 3);
+    assert_eq!(count(CreaseAssignment::Border), 6);
+
+    // El GUSSET es la ÚNICA valle con los dos extremos interiores (las orejas
+    // tienen un extremo en el borde). Sus extremos son las esquinas del corte.
+    let gusset: Vec<&engine::cp::Crease> = cp
+        .creases
+        .iter()
+        .filter(|c| {
+            c.assignment == CreaseAssignment::Valley
+                && !cp.vertices[c.v0].is_boundary
+                && !cp.vertices[c.v1].is_boundary
+        })
+        .collect();
+    assert_eq!(
+        gusset.len(),
+        1,
+        "debe haber exactamente un segmento de partición"
+    );
+    let g = gusset[0];
+
+    // La coordenada y del extremo INFERIOR del gusset es la altura de partición
+    // (3+√5)/20 exacta, porque la base es el eje X y el inset es uniforme.
+    let y_low = cp.vertices[g.v0]
+        .position
+        .y
+        .min(cp.vertices[g.v1].position.y);
+    let expected = (3.0 + s5) / 20.0;
+    assert!(
+        (y_low - expected).abs() <= 1e-9,
+        "altura de partición {y_low}, esperada (3+√5)/20 = {expected}"
+    );
+
+    // Cada esquina del corte es un vértice de grado 4 con 3 montañas y 1 valle.
+    for &cut in &[g.v0, g.v1] {
+        let inc: Vec<CreaseAssignment> = cp
+            .creases
+            .iter()
+            .filter(|c| c.v0 == cut || c.v1 == cut)
+            .map(|c| c.assignment)
+            .collect();
+        assert_eq!(inc.len(), 4, "la esquina del corte es de grado 4");
+        assert_eq!(
+            inc.iter()
+                .filter(|&&a| a == CreaseAssignment::Mountain)
+                .count(),
+            3
+        );
+        assert_eq!(
+            inc.iter()
+                .filter(|&&a| a == CreaseAssignment::Valley)
+                .count(),
+            1
+        );
     }
+
+    certify_molecule(&cp, "gusset quad del trapecio");
 }
 
 /// Determinismo del barrido: rotar los vértices de entrada (mismo polígono,
@@ -1353,6 +1413,45 @@ fn rotar_la_entrada_de_la_molecula_universal_da_el_mismo_cp_bit_a_bit() {
             canonical_json(&base),
             canonical_json(&rotated),
             "la rotación {shift} cambió la molécula"
+        );
+    }
+}
+
+/// Determinismo del barrido CON PARTICIÓN: rotar la entrada del gusset quad da
+/// el mismo CP bit a bit. Es el caso que ejercita el desempate del evento de
+/// partición, que se hace por el par de `rep` (invariante por rotación) y no por
+/// el orden de anillo, que sí rota. El gusset se dibuja una vez y las dos
+/// submoléculas se pegan igual sea cual sea el vértice de arranque.
+#[test]
+fn rotar_la_entrada_del_gusset_quad_da_el_mismo_cp_bit_a_bit() {
+    let w = 1.0 + 5.0_f64.sqrt();
+    let trap = [
+        Point2::new(0.0, 0.0),
+        Point2::new(w, 0.0),
+        Point2::new(w - 1.0, 2.0),
+        Point2::new(1.0, 2.0),
+    ];
+    let s5 = 5.0_f64.sqrt();
+    let star = Tree::new(
+        5,
+        &[
+            TreeEdge::new(4, 0, 1.9),
+            TreeEdge::new(4, 1, s5 - 0.9),
+            TreeEdge::new(4, 2, 0.9),
+            TreeEdge::new(4, 3, s5 - 1.9),
+        ],
+    )
+    .unwrap();
+
+    let base = universal_molecule(&trap, &star, &[0, 1, 2, 3], 1.0, ACTIVE_TOL).unwrap();
+    for shift in 1..4 {
+        let poly: Vec<Point2<f64>> = (0..4).map(|i| trap[(i + shift) % 4]).collect();
+        let nodes: Vec<usize> = (0..4).map(|i| (i + shift) % 4).collect();
+        let rotated = universal_molecule(&poly, &star, &nodes, 1.0, ACTIVE_TOL).unwrap();
+        assert_eq!(
+            canonical_json(&base),
+            canonical_json(&rotated),
+            "la rotación {shift} cambió el gusset quad"
         );
     }
 }
