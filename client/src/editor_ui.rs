@@ -86,26 +86,31 @@ use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, V
 /// que `fold_model::crease_base_color` (coherencia visual con la vista 2D del
 /// CP); el preview aclara el tono de la pluma para distinguir "en curso" de
 /// "guardado" y la rejilla es deliberadamente tenue.
-const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.75, 0.73, 0.68);
+/// Borde del papel (7.2): alto contraste (el equivalente sobre lienzo oscuro
+/// del "borde negro sobre blanco" de ORIPA).
+const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.88, 0.88, 0.90);
 const GRID_COLOR: Color = Color::srgb(0.22, 0.22, 0.25);
 /// Diagonales 45° de la rejilla (7.1): aún más tenues que la rejilla H/V para
 /// no competir con los pliegues.
 const GRID_DIAGONAL_COLOR: Color = Color::srgb(0.17, 0.17, 0.20);
+/// Convención de colores de ORIPA (7.2): montaña ROJO, valle AZUL, auxiliar
+/// GRIS, selección VERDE, corte en PÚRPURA (como la "cross-line" de ORIPA). El
+/// rojo/azul se conservan (ya coincidían con el 3D, `fold_model`).
 const MOUNTAIN_COLOR: Color = Color::srgb(0.85, 0.25, 0.20);
 const VALLEY_COLOR: Color = Color::srgb(0.20, 0.45, 0.90);
 const MOUNTAIN_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.55, 0.50);
 const VALLEY_PREVIEW_COLOR: Color = Color::srgb(0.55, 0.72, 1.0);
-/// Líneas de REFERENCIA (6.1): geometría de construcción, nunca pliegue —
-/// gris azulado neutro, distinguible de montaña/valle y de la rejilla.
-const REFERENCE_COLOR: Color = Color::srgb(0.45, 0.55, 0.62);
-/// CORTES kirigami (6.2): ámbar oscuro (misma convención que
-/// `fold_model::crease_base_color`), con preview aclarado como las plumas.
-const CUT_COLOR: Color = Color::srgb(0.80, 0.55, 0.15);
-const CUT_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.75, 0.40);
-/// Selección (6.3): amarillo cálido para el elemento seleccionado, más claro
-/// para el hover; handles de extremo en el mismo amarillo.
-const SELECTED_COLOR: Color = Color::srgb(1.0, 0.85, 0.25);
-const HOVER_COLOR: Color = Color::srgb(0.85, 0.85, 0.60);
+/// Líneas de REFERENCIA/auxiliares (6.1): geometría de construcción, nunca
+/// pliegue — GRIS neutro (convención ORIPA), distinguible de montaña/valle.
+const REFERENCE_COLOR: Color = Color::srgb(0.55, 0.55, 0.58);
+/// CORTES kirigami (6.2): PÚRPURA (7.2, como la cross-line de ORIPA), con
+/// preview aclarado como las plumas.
+const CUT_COLOR: Color = Color::srgb(0.62, 0.35, 0.85);
+const CUT_PREVIEW_COLOR: Color = Color::srgb(0.80, 0.58, 0.98);
+/// Selección (6.3 → 7.2): VERDE para el elemento seleccionado (convención
+/// ORIPA), más claro para el hover; handles de extremo en el mismo verde.
+const SELECTED_COLOR: Color = Color::srgb(0.25, 0.85, 0.40);
+const HOVER_COLOR: Color = Color::srgb(0.55, 0.85, 0.60);
 const HANDLE_RADIUS_RENDER: f32 = 0.025;
 /// Rectángulo elástico del rubber-band.
 const RUBBER_BAND_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);

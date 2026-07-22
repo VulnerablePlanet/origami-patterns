@@ -1101,3 +1101,11 @@ construcción → 7.5 cierre.
       `draw_snap_config(doc, ctrl)` cablea Ctrl en dibujo/axiomas; panel de
       rejilla con DivNum x2/÷2, checkboxes H/V y 45°, y «Ver». HECHO: 3 tests
       editor-core + 1 client (diagonales recortadas 45°), workspace verde.
+- [ ] 7.2 Colores tipo ORIPA + claridad. Paleta alineada a la convención de
+      ORIPA sobre el lienzo oscuro (constantes en `editor_ui.rs`): montaña ROJO
+      y valle AZUL se conservan (ya coincidían con el 3D `fold_model`);
+      referencia/auxiliar → GRIS neutro; corte kirigami → PÚRPURA (cross-line
+      de ORIPA, antes ámbar); selección → VERDE (antes amarillo) con hover
+      verde claro; borde del papel a alto contraste (equivalente del "negro
+      sobre blanco"). Leyenda de colores compacta en el panel (usabilidad).
+      HECHO: solo visual, client verde.

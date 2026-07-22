@@ -98,6 +98,7 @@ pub fn editor_panels(
                 pen.0 = SegmentAssignment::Cut;
             }
         });
+        color_legend(ui);
 
         // Axiomas de Huzita-Justin (6.6): visible solo con la herramienta
         // activa. Cambiar de axioma reinicia los picks; el estado y la
@@ -539,6 +540,24 @@ fn add_symmetry(document: &mut EditorDocument, a: ElementId, b: ElementId, axis:
         b: PointRef::new(b, eb),
         axis,
         position,
+    });
+}
+
+/// Leyenda de colores (7.2), convención de ORIPA. Los valores replican las
+/// constantes de `editor_ui` (montaña roja, valle azul, corte púrpura,
+/// referencia gris, selección verde) — mantener en sincronía si cambian.
+fn color_legend(ui: &mut egui::Ui) {
+    let item = |ui: &mut egui::Ui, rgb: (u8, u8, u8), label: &str| {
+        ui.colored_label(egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2), "\u{25A0}");
+        ui.label(label);
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        item(ui, (217, 64, 51), "Montaña");
+        item(ui, (51, 115, 229), "Valle");
+        item(ui, (158, 89, 217), "Corte");
+        item(ui, (140, 140, 148), "Ref.");
+        item(ui, (64, 217, 102), "Selección");
     });
 }
 
