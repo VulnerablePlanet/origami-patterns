@@ -1,44 +1,41 @@
-//! Adaptador Bevy del panel de botones on-screen y el overlay de ayuda (4.4).
+//! Adaptador egui del workspace (Fase 6.0): barra de menú, panel de acciones,
+//! barra de estado y ventana de ayuda.
 //!
 //! Misma regla que `app`: aquí NO vive lógica. El catálogo de botones, el
-//! texto de la ayuda y el estado de visibilidad son de `ui_panel` (puro); los
-//! systems de este módulo solo (1) montan los nodos `bevy_ui` en Startup,
-//! (2) traducen el flanco de `Interaction::Pressed` de cada botón a un
-//! mensaje [`UiActionMsg`] que consumen LOS MISMOS systems de teclado de
-//! `app` — un botón jamás reimplementa una acción —, (3) pintan
-//! hover/pulsado y el deshabilitado del botón "Generar" con el predicado
-//! compartido (`ui_panel::generate_button_enabled`), y (4) alternan el
-//! overlay de ayuda con `H` o su botón "?".
+//! texto de la ayuda y el estado de visibilidad son de `ui_panel` (puro); el
+//! system [`workspace_ui`] solo los PINTA con egui y traduce cada pulsación a
+//! un mensaje [`UiActionMsg`] que consumen LOS MISMOS systems de teclado de
+//! `app` — un botón jamás reimplementa una acción (contrato de 4.4, intacto).
+//!
+//! Diferencias operativas respecto al panel `bevy_ui` de la Fase 4.4:
+//! - Los systems de egui corren en el schedule `EguiPrimaryContextPass` de
+//!   bevy_egui (modo multipass), no en `Update`. Un [`UiActionMsg`] emitido
+//!   por botón puede consumirse en el `Update` del frame siguiente (los
+//!   mensajes de Bevy viven dos frames): a 60 fps son ≤16 ms, imperceptible
+//!   para un click de ratón. El teclado sigue siendo mismo-frame.
+//! - "¿El puntero está sobre la UI?" ya no se responde consultando nodos
+//!   `bevy_ui` ([`pointer_over_ui`] desapareció): egui lo sabe de primera
+//!   mano y [`workspace_ui`] lo publica en [`UiHoverRes`] al cerrar el frame
+//!   de UI. Los systems de picking/gestos leen ese recurso (el valor es del
+//!   último frame pintado — un frame de latencia en el borde de un panel,
+//!   mismo orden de imprecisión que tenía `Interaction`).
 
 use bevy::prelude::*;
+use bevy_egui::{egui, EguiContexts};
 
 use crate::app::{InferenceState, InferenceStateRes};
-use crate::editor_ui::EditorFeedbackRes;
+use crate::editor::BuildFeedback;
+use crate::editor_ui::{EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::ui_panel::{self, HelpOverlay, UiAction};
+use engine::planar::SegmentAssignment;
 
-/// Tamaño de fuente de las etiquetas de los botones (panel discreto).
-const BUTTON_FONT_SIZE: f32 = 12.0;
-/// Tamaño de fuente del overlay de ayuda (texto de lectura, algo mayor).
-const HELP_FONT_SIZE: f32 = 13.0;
-/// Fondos del botón según interacción, y el deshabilitado de "Generar".
-const BUTTON_BG: Color = Color::srgba(0.13, 0.13, 0.16, 0.92);
-const BUTTON_BG_HOVER: Color = Color::srgba(0.24, 0.24, 0.30, 0.95);
-const BUTTON_BG_PRESSED: Color = Color::srgba(0.36, 0.33, 0.18, 0.95);
-const BUTTON_BG_DISABLED: Color = Color::srgba(0.10, 0.10, 0.11, 0.55);
 /// Fondo del botón "Construir 3D" cuando el último intento fue RECHAZADO
-/// (4.1: feedback mínimo — el motivo completo queda consultable en
-/// `EditorFeedbackRes` y en el log; la 4.2 pintará el feedback fino).
-const BUTTON_BG_ERROR: Color = Color::srgba(0.45, 0.12, 0.10, 0.95);
-/// Color del texto de los botones y su variante deshabilitada.
-const BUTTON_TEXT: Color = Color::srgb(0.92, 0.92, 0.94);
-const BUTTON_TEXT_DISABLED: Color = Color::srgb(0.55, 0.55, 0.58);
-/// Fondo del contenedor del panel (más tenue que los botones) y de la ayuda.
-const PANEL_BG: Color = Color::srgba(0.05, 0.05, 0.07, 0.55);
-const HELP_BG: Color = Color::srgba(0.05, 0.05, 0.07, 0.92);
+/// (4.1: feedback mínimo; el motivo textual se muestra en la barra de estado
+/// y el diálogo fino llega en 6.3).
+const BUTTON_ERROR_FILL: egui::Color32 = egui::Color32::from_rgb(115, 31, 26);
 
-/// Mensaje "se pulsó un botón que pide esta acción". Uno por click, en el
-/// flanco de `Interaction::Pressed` (mismo criterio que `just_pressed` de
-/// teclado). Los consumidores son los systems de `app` de cada acción (que
+/// Mensaje "se pulsó un botón/ítem de menú que pide esta acción". Uno por
+/// click. Los consumidores son los systems de `app` de cada acción (que
 /// funden tecla O botón sobre el mismo predicado de `input_map`) y
 /// [`toggle_help`].
 #[derive(Message)]
@@ -48,201 +45,178 @@ pub struct UiActionMsg(pub UiAction);
 #[derive(Resource, Default)]
 pub struct HelpOverlayRes(pub HelpOverlay);
 
-/// Botón del panel: la acción que emite al pulsarse.
-#[derive(Component)]
-pub struct ActionButton(pub UiAction);
+/// `true` si el puntero está sobre la UI de egui (panel, menú, ventana) según
+/// el último frame de UI pintado. Sustituye a `pointer_over_ui`: los systems
+/// de gestos/picking de `app` y `editor_ui` lo leen para NO interpretar
+/// contra la escena un click destinado a la UI.
+#[derive(Resource, Default)]
+pub struct UiHoverRes(pub bool);
 
-/// Marcador del botón "Generar": su habilitado visual depende del estado de
-/// la inferencia (deshabilitado mientras hay una petición en vuelo).
-#[derive(Component)]
-pub struct GenerateButton;
-
-/// Marcador del botón "Construir 3D" (4.1): su fondo refleja el veredicto del
-/// último intento de construcción (rojo si fue rechazado) — el estado de
-/// verdad es `EditorFeedbackRes` (puro en `editor`), nunca el color.
-#[derive(Component)]
-pub struct BuildButton;
-
-/// Marcador del nodo raíz del overlay de ayuda (su `Visibility` refleja el
-/// estado puro de [`HelpOverlayRes`], nunca al revés).
-#[derive(Component)]
-pub struct HelpPanel;
-
-/// Monta el panel de acciones (esquina superior derecha, discreto: el slider
-/// vive abajo al centro y la escena se encuadra al centro) y el overlay de
-/// ayuda (esquina superior izquierda, oculto de fábrica).
-pub fn spawn_ui(mut commands: Commands) {
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(10.0),
-                right: Val::Px(10.0),
-                flex_direction: FlexDirection::Column,
-                row_gap: Val::Px(4.0),
-                padding: UiRect::all(Val::Px(6.0)),
-                // En Bevy 0.18 el radio de borde es un CAMPO de `Node`, ya no
-                // un componente aparte.
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BackgroundColor(PANEL_BG),
-        ))
-        .with_children(|panel| {
-            for spec in ui_panel::PANEL_BUTTONS {
-                let mut button = panel.spawn((
-                    Button,
-                    ActionButton(spec.action),
-                    Node {
-                        padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
-                        justify_content: JustifyContent::Center,
-                        border_radius: BorderRadius::all(Val::Px(4.0)),
-                        ..default()
-                    },
-                    BackgroundColor(BUTTON_BG),
-                ));
-                button.with_children(|b| {
-                    b.spawn((
-                        Text::new(spec.label),
-                        TextFont { font_size: BUTTON_FONT_SIZE, ..default() },
-                        TextColor(BUTTON_TEXT),
-                    ));
-                });
-                if spec.action == UiAction::Generate {
-                    button.insert(GenerateButton);
-                }
-                if spec.action == UiAction::BuildFromSketch {
-                    button.insert(BuildButton);
-                }
-            }
-        });
-
-    commands
-        .spawn((
-            HelpPanel,
-            Node {
-                position_type: PositionType::Absolute,
-                top: Val::Px(10.0),
-                left: Val::Px(10.0),
-                padding: UiRect::all(Val::Px(12.0)),
-                border_radius: BorderRadius::all(Val::Px(6.0)),
-                ..default()
-            },
-            BackgroundColor(HELP_BG),
-            Visibility::Hidden,
-        ))
-        .with_children(|panel| {
-            panel.spawn((
-                Text::new(ui_panel::HELP_LINES.join("\n")),
-                TextFont { font_size: HELP_FONT_SIZE, ..default() },
-                TextColor(BUTTON_TEXT),
-            ));
-        });
-}
-
-/// Flanco de pulsado de cada botón → mensaje con su acción. El botón
-/// "Generar" respeta el MISMO predicado que la tecla `G`
-/// (`ui_panel::generate_button_enabled`): deshabilitado mientras hay una
-/// petición en vuelo, no emite nada (defensa doble: el consumidor
-/// `app::request_inference` vuelve a pasar por `generate_requested`).
-pub fn emit_button_actions(
-    buttons: Query<(&Interaction, &ActionButton), Changed<Interaction>>,
-    inference: Res<InferenceStateRes>,
-    mut writer: MessageWriter<UiActionMsg>,
-) {
-    let loading = matches!(inference.0, InferenceState::Loading);
-    for (interaction, action) in &buttons {
-        if *interaction != Interaction::Pressed {
-            continue;
-        }
-        if action.0 == UiAction::Generate && !ui_panel::generate_button_enabled(loading) {
-            continue;
-        }
-        writer.write(UiActionMsg(action.0));
-    }
-}
-
-/// Pinta el estado de cada botón: hover/pulsado y, para "Generar", el
-/// deshabilitado mientras hay una inferencia en vuelo — la MISMA política que
-/// bloquea la tecla `G`, vía el predicado compartido. Recorre ~7 botones por
-/// frame (más barato que afinar filtros de cambio) pero solo ESCRIBE si el
-/// color difiere, para no invalidar el render de UI en frames quietos.
-/// Datos de query de un botón del panel para [`button_visuals`] (alias:
-/// clippy `type_complexity`, y da nombre al patrón "botón con marcadores
-/// opcionales de política visual").
-type ButtonVisualQuery = (
-    &'static Interaction,
-    &'static mut BackgroundColor,
-    Option<&'static GenerateButton>,
-    Option<&'static BuildButton>,
-    &'static Children,
-);
-
-pub fn button_visuals(
+/// Pinta el workspace completo (menú, panel de acciones, barra de estado,
+/// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
+#[allow(clippy::too_many_arguments)]
+pub fn workspace_ui(
+    mut contexts: EguiContexts,
     inference: Res<InferenceStateRes>,
     editor_feedback: Res<EditorFeedbackRes>,
-    mut buttons: Query<ButtonVisualQuery>,
-    mut texts: Query<&mut TextColor>,
+    editor_mode: Res<EditorModeRes>,
+    pen: Res<EditorPenRes>,
+    mut overlay: ResMut<HelpOverlayRes>,
+    mut hover: ResMut<UiHoverRes>,
+    mut writer: MessageWriter<UiActionMsg>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+
+    menu_bar(ctx, &mut writer);
+    actions_panel(ctx, &inference, &editor_feedback, &mut writer);
+    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen);
+    help_window(ctx, &mut overlay.0);
+
+    // Al final del frame de UI: con TODAS las áreas ya declaradas, egui sabe
+    // si el puntero cae en alguna. `wants_pointer_input` cubre además el
+    // arrastre de una ventana/scrollbar que sale del área.
+    hover.0 = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+    Ok(())
+}
+
+/// Barra de menú superior. Solo menús con contenido REAL hoy: "Vista" (las
+/// acciones de modo/plegado existentes) y "Ayuda". "Archivo" llega con los
+/// proyectos (6.5) e "Insertar" con los generadores (6.8) — no se montan
+/// menús muertos.
+fn menu_bar(ctx: &egui::Context, writer: &mut MessageWriter<UiActionMsg>) {
+    egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Vista", |ui| {
+                if ui.button("Editor 2D (E)").clicked() {
+                    writer.write(UiActionMsg(UiAction::ToggleEditor));
+                    ui.close();
+                }
+                if ui.button("Plegar/Pausar (Espacio)").clicked() {
+                    writer.write(UiActionMsg(UiAction::ToggleFoldPlayback));
+                    ui.close();
+                }
+            });
+            ui.menu_button("Ayuda", |ui| {
+                if ui.button("Atajos de teclado (H)").clicked() {
+                    writer.write(UiActionMsg(UiAction::ToggleHelp));
+                    ui.close();
+                }
+            });
+        });
+    });
+}
+
+/// Panel lateral derecho de acciones: el catálogo puro `PANEL_BUTTONS`, con
+/// las mismas políticas visuales de 4.4 — "Generar" deshabilitado por el
+/// predicado compartido con la tecla `G`, "Construir 3D" en rojo si el último
+/// intento fue rechazado.
+fn actions_panel(
+    ctx: &egui::Context,
+    inference: &InferenceStateRes,
+    editor_feedback: &EditorFeedbackRes,
+    writer: &mut MessageWriter<UiActionMsg>,
 ) {
     let generate_enabled =
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
     let build_rejected = editor_feedback.0.is_rejected();
-    for (interaction, mut bg, generate, build, children) in &mut buttons {
-        let disabled = generate.is_some() && !generate_enabled;
-        let target_bg = if disabled {
-            BUTTON_BG_DISABLED
-        } else if build.is_some() && build_rejected {
-            // 4.1: el último "Construir 3D" fue rechazado — feedback mínimo
-            // visible; se limpia solo al editar el sketch (el veredicto viejo
-            // ya no describe el dibujo) o al construir con éxito.
-            BUTTON_BG_ERROR
-        } else {
-            match interaction {
-                Interaction::Pressed => BUTTON_BG_PRESSED,
-                Interaction::Hovered => BUTTON_BG_HOVER,
-                Interaction::None => BUTTON_BG,
-            }
-        };
-        if bg.0 != target_bg {
-            bg.0 = target_bg;
-        }
-        let target_text = if disabled { BUTTON_TEXT_DISABLED } else { BUTTON_TEXT };
-        for child in children {
-            if let Ok(mut color) = texts.get_mut(*child) {
-                if color.0 != target_text {
-                    color.0 = target_text;
+
+    egui::SidePanel::right("actions_panel")
+        .resizable(false)
+        .default_width(190.0)
+        .show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.heading("Acciones");
+            ui.separator();
+            for spec in ui_panel::PANEL_BUTTONS {
+                let mut button = egui::Button::new(spec.label);
+                if spec.action == UiAction::BuildFromSketch && build_rejected {
+                    button = button.fill(BUTTON_ERROR_FILL);
+                }
+                let enabled = spec.action != UiAction::Generate || generate_enabled;
+                let response = ui.add_enabled(enabled, button.min_size(egui::vec2(170.0, 24.0)));
+                if response.clicked() {
+                    writer.write(UiActionMsg(spec.action));
                 }
             }
-        }
+        });
+}
+
+/// Barra de estado inferior: modo activo, pluma del editor, estado de la
+/// inferencia y veredicto del último build — la información que antes solo
+/// vivía en el log pasa a estar siempre visible.
+fn status_bar(
+    ctx: &egui::Context,
+    inference: &InferenceStateRes,
+    editor_feedback: &EditorFeedbackRes,
+    editor_mode: &EditorModeRes,
+    pen: &EditorPenRes,
+) {
+    egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
+            if editor_mode.0 {
+                ui.separator();
+                let (label, color) = match pen.0 {
+                    SegmentAssignment::Mountain => ("Pluma: montaña", egui::Color32::from_rgb(217, 64, 51)),
+                    SegmentAssignment::Valley => ("Pluma: valle", egui::Color32::from_rgb(51, 115, 230)),
+                    SegmentAssignment::Cut => ("Pluma: corte", egui::Color32::from_rgb(204, 140, 38)),
+                };
+                ui.colored_label(color, label);
+            }
+            match &inference.0 {
+                InferenceState::Idle | InferenceState::Loaded => {}
+                InferenceState::Loading => {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Generando candidatos…");
+                }
+                InferenceState::Error(reason) => {
+                    ui.separator();
+                    ui.colored_label(egui::Color32::from_rgb(230, 130, 60), format!("IA: {reason}"));
+                }
+            }
+            if let BuildFeedback::Rejected(reason) = &editor_feedback.0 {
+                ui.separator();
+                ui.colored_label(
+                    egui::Color32::from_rgb(230, 90, 80),
+                    format!("Construir 3D rechazado: {reason}"),
+                );
+            }
+        });
+    });
+}
+
+/// Ventana de ayuda: refleja el estado puro [`HelpOverlay`] y le devuelve el
+/// cierre por la `X` de la ventana (única mutación local; `H` y el menú van
+/// por [`toggle_help`], el camino común).
+fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
+    let mut open = overlay.is_visible();
+    egui::Window::new("Atajos de teclado")
+        .open(&mut open)
+        .resizable(true)
+        .default_width(520.0)
+        .show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                // Se salta la primera línea ("Atajos de teclado"): ya es el
+                // título de la ventana.
+                ui.monospace(ui_panel::HELP_LINES[1..].join("\n"));
+            });
+        });
+    if open != overlay.is_visible() {
+        overlay.toggle();
     }
 }
 
-/// `H` (o el botón "?") alterna el overlay de ayuda. SIN gates de vista o
-/// gesto: la ayuda debe poder consultarse en cualquier momento, también en 2D
-/// o a mitad de transición. El estado de verdad es [`HelpOverlayRes`] (puro);
-/// la `Visibility` del nodo solo lo refleja.
+/// `H` (o el ítem de menú / botón "?") alterna la ayuda. SIN gates de vista o
+/// gesto: la ayuda debe poder consultarse en cualquier momento. El estado de
+/// verdad es [`HelpOverlayRes`] (puro); la ventana egui solo lo refleja.
 pub fn toggle_help(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageReader<UiActionMsg>,
     mut overlay: ResMut<HelpOverlayRes>,
-    mut panels: Query<&mut Visibility, With<HelpPanel>>,
 ) {
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleHelp);
     if keys.just_pressed(KeyCode::KeyH) || button {
         overlay.0.toggle();
     }
-    let target = if overlay.0.is_visible() { Visibility::Visible } else { Visibility::Hidden };
-    for mut visibility in &mut panels {
-        if *visibility != target {
-            *visibility = target;
-        }
-    }
-}
-
-/// `true` si el cursor está sobre algún botón del panel (hover o pulsado).
-/// El picking 3D del visor es propio (no `bevy_picking`) y no conoce los
-/// nodos de UI: los systems de selección/gestos de `app` usan este predicado
-/// para NO interpretar contra la escena un click destinado a un botón.
-pub fn pointer_over_ui(buttons: &Query<&Interaction, With<Button>>) -> bool {
-    buttons.iter().any(|interaction| *interaction != Interaction::None)
 }
