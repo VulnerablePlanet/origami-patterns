@@ -903,3 +903,24 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       Importador: labios→un elemento, lazo de borde por POSICIONES.
       HECHO: 9 tests nuevos de cortes en engine + round-trip en editor-core
       (29) + client con color de corte; workspace completo en verde.
+
+- [x] 6.3 Herramientas de edicion + inspector + "Simular en 3D" formalizado.
+      editor-core: operaciones puras nuevas con test cada una — mover
+      extremos validado (InvalidGeometry/LayerLocked, elemento intacto tras
+      rechazo), trasladar/rotar/reflejar (recortan al papel y JAMAS
+      destruyen: imagen degenerada se salta), portapapeles absoluto
+      (copiar/pegar/duplicar con IDs nuevos), borrado y asignacion en masa.
+      client: herramienta SELECCIONAR (S) junto a DIBUJAR (D) — click/Ctrl/
+      rubber-band (ventana; minusculo degrada a click), arrastre de handles
+      de extremo (snap completo con ancla en el otro extremo: angulos de
+      22.5 al reposicionar) y de la seleccion entera (el punto de agarre se
+      re-snapea y se aplica el delta incremental), Supr borra, Ctrl+C/V/D;
+      pluma de CORTE (X); panel izquierdo egui (herramienta/pluma/CAPAS con
+      visibilidad+bloqueo+activa/INSPECTOR con edicion numerica de extremos
+      = edicion parametrica basica, asignacion, transformaciones); menu
+      contextual (RMB en Seleccionar); "Construir 3D" renombrado a
+      "Simular en 3D" con DIALOGO estructurado de violaciones (una entrada
+      por violacion por vertice con click-para-localizar en el lienzo via
+      crosshair). Contrato un-camino-por-accion extendido (ToolSelect/
+      ToolDraw via UiActionMsg). HECHO: 32 tests editor-core + 117 client,
+      workspace en verde.

@@ -29,6 +29,7 @@
 
 pub mod app;
 pub mod editor;
+pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod camera_controller;

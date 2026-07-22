@@ -62,7 +62,6 @@ pub fn workspace_ui(
     editor_mode: Res<EditorModeRes>,
     pen: Res<EditorPenRes>,
     mut overlay: ResMut<HelpOverlayRes>,
-    mut hover: ResMut<UiHoverRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -71,10 +70,16 @@ pub fn workspace_ui(
     actions_panel(ctx, &inference, &editor_feedback, &mut writer);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen);
     help_window(ctx, &mut overlay.0);
+    Ok(())
+}
 
-    // Al final del frame de UI: con TODAS las áreas ya declaradas, egui sabe
-    // si el puntero cae en alguna. `wants_pointer_input` cubre además el
-    // arrastre de una ventana/scrollbar que sale del área.
+/// Publica [`UiHoverRes`] al FINAL del pass de egui (encadenado tras TODOS
+/// los systems que declaran paneles/ventanas — `workspace_ui` y
+/// `editor_panels::editor_panels` —, porque egui solo conoce sus áreas una
+/// vez declaradas). `wants_pointer_input` cubre además el arrastre de una
+/// ventana/scrollbar que sale del área.
+pub fn publish_hover(mut contexts: EguiContexts, mut hover: ResMut<UiHoverRes>) -> Result {
+    let ctx = contexts.ctx_mut()?;
     hover.0 = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
     Ok(())
 }

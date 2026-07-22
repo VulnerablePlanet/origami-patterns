@@ -36,9 +36,16 @@ pub enum UiAction {
     ToggleFoldPlayback,
     /// Entrar/salir del modo editor 2D de crease patterns (tecla `E`, 4.1).
     ToggleEditor,
-    /// Construir el 3D desde el sketch del editor (tecla Enter, 4.1):
-    /// planarizar → validar → documento nuevo.
+    /// Simular en 3D el documento del editor (tecla Enter; renombrado en
+    /// 6.3, mismo camino que el "Construir 3D" de 4.1): planarizar →
+    /// validar → documento nuevo → vista 3D.
     BuildFromSketch,
+    /// Herramienta SELECCIONAR del editor (tecla `S`, 6.3): click/rubber-band
+    /// seleccionan, arrastrar mueve extremos o elementos.
+    ToolSelect,
+    /// Herramienta DIBUJAR del editor (tecla `D`, 6.3): el arrastre crea
+    /// trazos con la pluma activa (comportamiento clásico de 4.1).
+    ToolDraw,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -46,7 +53,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 9] = [
+    pub const ALL: [UiAction; 11] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -55,6 +62,8 @@ impl UiAction {
         UiAction::ToggleFoldPlayback,
         UiAction::ToggleEditor,
         UiAction::BuildFromSketch,
+        UiAction::ToolSelect,
+        UiAction::ToolDraw,
         UiAction::ToggleHelp,
     ];
 }
@@ -76,7 +85,9 @@ pub const PANEL_BUTTONS: &[ButtonSpec] = &[
     // El editor manual es el flujo PRINCIPAL desde el pivot de Fase 4: sus
     // dos acciones encabezan el panel; la IA y los presets quedan debajo.
     ButtonSpec { label: "Editor (E)", action: UiAction::ToggleEditor },
-    ButtonSpec { label: "Construir 3D (Enter)", action: UiAction::BuildFromSketch },
+    ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch },
+    ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect },
+    ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw },
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev },
     ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext },
@@ -101,12 +112,22 @@ pub fn generate_button_enabled(inference_loading: bool) -> bool {
 pub const HELP_LINES: &[&str] = &[
     "Atajos de teclado",
     "",
-    "E             Modo editor 2D: dibujar el crease pattern",
-    "  Arrastrar   BIzq dibuja un trazo (snap a la rejilla)",
+    "E             Modo editor 2D: disenar el crease pattern",
+    "  D / S       Herramienta: Dibujar / Seleccionar (6.3)",
+    "  [Dibujar]",
+    "  Arrastrar   BIzq dibuja un trazo (snap: rejilla, extremos,",
+    "              cruces, medios, guias y angulos de 22.5)",
     "  BDer        Borra el trazo cercano al cursor",
-    "  M / V       Pluma montana (rojo) / valle (azul)",
+    "  M / V / X   Pluma montana (rojo) / valle (azul) / corte (ambar)",
     "  C           Cambia montana<->valle del trazo cercano",
-    "  Enter       Construir 3D (valida y carga el patron)",
+    "  [Seleccionar]",
+    "  Click       Selecciona (Ctrl anade/quita; vacio deselecciona)",
+    "  Arrastrar   desde extremo: mueve el extremo; desde el trazo:",
+    "              mueve la seleccion; desde vacio: rubber-band",
+    "  BDer        Menu contextual (copiar, pegar, agrupar...)",
+    "  Supr        Borra la seleccion",
+    "  Ctrl+C/V/D  Copiar / pegar / duplicar la seleccion",
+    "  Enter       Simular en 3D (valida y carga el patron)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
     "  (en vivo)   Vertice verde: pliega plano en local (Kawasaki +",
     "              Maekawa + Big-Little-Big y crimp).",

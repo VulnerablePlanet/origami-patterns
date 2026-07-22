@@ -1,0 +1,402 @@
+//! Paneles egui del editor profesional (Fase 6.3): panel izquierdo
+//! (herramienta, pluma, capas, inspector), menú contextual y diálogo de
+//! violaciones de "Simular en 3D".
+//!
+//! Corren en `EguiPrimaryContextPass` (como `ui::workspace_ui`). Adaptadores
+//! FINOS: cada widget delega en operaciones puras de `editor_core`; el
+//! historial registra un snapshot por interacción efectiva (misma
+//! granularidad de gesto que el resto del editor). Los botones de
+//! HERRAMIENTA emiten `UiActionMsg` — el mismo camino que las teclas S/D
+//! (contrato de 4.4 extendido a 6.3).
+
+use bevy::prelude::*;
+use bevy_egui::{egui, EguiContexts};
+
+use crate::editor::BuildFeedback;
+use crate::editor_ui::{
+    EditorClipboardRes, EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes,
+    EditorFocusRes, EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes,
+    EditorSelectionRes, EditorTool, EditorToolRes,
+};
+use crate::ui::UiActionMsg;
+use crate::ui_panel::UiAction;
+use editor_core::document::{Clipboard, EditorDocument, ElementId, ElementKind};
+use editor_core::selection::Selection2D;
+use engine::planar::SegmentAssignment;
+
+/// Operación pendiente sobre capas (recolectada durante el pintado para no
+/// mutar el documento mientras se itera).
+enum LayerOp {
+    SetActive(u64),
+    SetVisible(u64, bool),
+    SetLocked(u64, bool),
+    Add,
+}
+
+/// Panel izquierdo + menú contextual + diálogo de violaciones.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_panels(
+    mut contexts: EguiContexts,
+    mode: Res<EditorModeRes>,
+    tool: Res<EditorToolRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut pen: ResMut<EditorPenRes>,
+    mut clipboard: ResMut<EditorClipboardRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut context_menu: ResMut<EditorContextMenuRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
+    mut focus: ResMut<EditorFocusRes>,
+    mut writer: MessageWriter<UiActionMsg>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    if !mode.0 {
+        context_menu.0 = None;
+        return Ok(());
+    }
+    let mut mutated = false;
+
+    egui::SidePanel::left("editor_panel").default_width(230.0).show(ctx, |ui| {
+        ui.add_space(4.0);
+        ui.heading("Editor");
+        ui.separator();
+
+        // Herramienta: refleja el estado y emite la MISMA acción que S/D.
+        ui.label("Herramienta");
+        ui.horizontal(|ui| {
+            if ui.selectable_label(tool.0 == EditorTool::Select, "Seleccionar (S)").clicked() {
+                writer.write(UiActionMsg(UiAction::ToolSelect));
+            }
+            if ui.selectable_label(tool.0 == EditorTool::Draw, "Dibujar (D)").clicked() {
+                writer.write(UiActionMsg(UiAction::ToolDraw));
+            }
+        });
+
+        // Pluma (estado directo, como las teclas M/V/X).
+        ui.add_space(6.0);
+        ui.label("Pluma");
+        ui.horizontal(|ui| {
+            if ui.selectable_label(pen.0 == SegmentAssignment::Mountain, "Montaña (M)").clicked()
+            {
+                pen.0 = SegmentAssignment::Mountain;
+            }
+            if ui.selectable_label(pen.0 == SegmentAssignment::Valley, "Valle (V)").clicked() {
+                pen.0 = SegmentAssignment::Valley;
+            }
+            if ui.selectable_label(pen.0 == SegmentAssignment::Cut, "Corte (X)").clicked() {
+                pen.0 = SegmentAssignment::Cut;
+            }
+        });
+
+        // Capas.
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label("Capas");
+        let mut ops: Vec<LayerOp> = Vec::new();
+        let active = document.0.active_layer();
+        for layer in document.0.layers() {
+            ui.horizontal(|ui| {
+                let mut visible = layer.visible;
+                if ui.checkbox(&mut visible, "").on_hover_text("visible").changed() {
+                    ops.push(LayerOp::SetVisible(layer.id, visible));
+                }
+                let mut locked = layer.locked;
+                if ui.toggle_value(&mut locked, "B").on_hover_text("bloqueada").changed() {
+                    ops.push(LayerOp::SetLocked(layer.id, locked));
+                }
+                if ui.selectable_label(layer.id == active, &layer.name).clicked() {
+                    ops.push(LayerOp::SetActive(layer.id));
+                }
+            });
+        }
+        if ui.button("+ Nueva capa").clicked() {
+            ops.push(LayerOp::Add);
+        }
+        for op in ops {
+            let ok = match op {
+                LayerOp::SetActive(id) => document.0.set_active_layer(id).is_ok(),
+                LayerOp::SetVisible(id, v) => document.0.set_layer_visible(id, v).is_ok(),
+                LayerOp::SetLocked(id, l) => document.0.set_layer_locked(id, l).is_ok(),
+                LayerOp::Add => {
+                    let n = document.0.layers().len() + 1;
+                    document.0.add_layer(format!("Capa {n}"));
+                    true
+                }
+            };
+            mutated |= ok;
+        }
+
+        // Inspector.
+        ui.add_space(6.0);
+        ui.separator();
+        ui.label("Inspector");
+        let selected: Vec<ElementId> = selection.0.selected().to_vec();
+        match selected.as_slice() {
+            [] => {
+                ui.weak("Sin selección");
+            }
+            [id] => {
+                mutated |= inspector_single(ui, &mut document.0, *id);
+                mutated |= bulk_actions(
+                    ui,
+                    &mut document.0,
+                    &mut selection.0,
+                    &mut clipboard.0,
+                    vec![*id],
+                );
+            }
+            many => {
+                ui.label(format!("{} elementos", many.len()));
+                mutated |= bulk_actions(
+                    ui,
+                    &mut document.0,
+                    &mut selection.0,
+                    &mut clipboard.0,
+                    many.to_vec(),
+                );
+            }
+        }
+    });
+
+    // Menú contextual (herramienta Seleccionar, RMB).
+    if let Some((x, y)) = context_menu.0 {
+        let mut close = false;
+        let response = egui::Area::new(egui::Id::new("editor_context_menu"))
+            .fixed_pos(egui::pos2(x, y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::menu(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(150.0);
+                    let ids: Vec<ElementId> = selection.0.selected().to_vec();
+                    let step = document.0.grid_step();
+                    if ui.button("Copiar (Ctrl+C)").clicked() {
+                        if !ids.is_empty() {
+                            clipboard.0 = document.0.copy_elements(&ids);
+                        }
+                        close = true;
+                    }
+                    let paste =
+                        ui.add_enabled(!clipboard.0.is_empty(), egui::Button::new("Pegar (Ctrl+V)"));
+                    if paste.clicked() {
+                        if let Ok(new_ids) = document.0.paste(&clipboard.0, (step, step)) {
+                            if !new_ids.is_empty() {
+                                selection.0.select_exact(&new_ids);
+                                mutated = true;
+                            }
+                        }
+                        close = true;
+                    }
+                    if ui.button("Duplicar (Ctrl+D)").clicked() {
+                        if let Ok(new_ids) = document.0.duplicate_elements(&ids, (step, step)) {
+                            if !new_ids.is_empty() {
+                                selection.0.select_exact(&new_ids);
+                                mutated = true;
+                            }
+                        }
+                        close = true;
+                    }
+                    if ui.button("Borrar (Supr)").clicked() {
+                        if document.0.delete_elements(&ids) > 0 {
+                            mutated = true;
+                        }
+                        close = true;
+                    }
+                    ui.separator();
+                    if ui.button("Agrupar").clicked() {
+                        if document.0.group(&ids).is_some() {
+                            mutated = true;
+                        }
+                        close = true;
+                    }
+                    if ui.button("Desagrupar").clicked() {
+                        document.0.ungroup(&ids);
+                        mutated = true;
+                        close = true;
+                    }
+                });
+            })
+            .response;
+        if close || response.clicked_elsewhere() {
+            context_menu.0 = None;
+        }
+    }
+
+    // Diálogo de violaciones del último "Simular en 3D".
+    let mut open = rejection.0.is_some();
+    if let Some(info) = &rejection.0 {
+        egui::Window::new("El patrón no valida")
+            .open(&mut open)
+            .default_width(380.0)
+            .show(ctx, |ui| {
+                ui.label(&info.summary);
+                ui.separator();
+                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                    for (text, position) in &info.items {
+                        match position {
+                            Some(p) => {
+                                let link = ui
+                                    .link(format!("• {text}"))
+                                    .on_hover_text("click: localizar en el lienzo");
+                                if link.clicked() {
+                                    focus.0 = Some(*p);
+                                }
+                            }
+                            None => {
+                                ui.label(format!("• {text}"));
+                            }
+                        }
+                    }
+                });
+            });
+    }
+    if !open {
+        rejection.0 = None;
+    }
+
+    if mutated {
+        selection.0.retain_existing(|id| document.0.element(id).is_some());
+        if history.0.push_if_changed(document.0.clone()) {
+            feedback.0 = BuildFeedback::Idle;
+        }
+    }
+    Ok(())
+}
+
+/// Inspector de UN elemento: edición numérica de extremos (LA edición
+/// paramétrica básica), longitud/ángulo derivados y asignación. Devuelve si
+/// mutó el documento.
+fn inspector_single(ui: &mut egui::Ui, document: &mut EditorDocument, id: ElementId) -> bool {
+    let Some(element) = document.element(id).copied() else {
+        return false;
+    };
+    let (p1, p2) = element.kind.endpoints();
+    let (mut x1, mut y1, mut x2, mut y2) = (p1.0, p1.1, p2.0, p2.1);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("P1");
+        changed |= ui.add(egui::DragValue::new(&mut x1).speed(0.01)).changed();
+        changed |= ui.add(egui::DragValue::new(&mut y1).speed(0.01)).changed();
+    });
+    ui.horizontal(|ui| {
+        ui.label("P2");
+        changed |= ui.add(egui::DragValue::new(&mut x2).speed(0.01)).changed();
+        changed |= ui.add(egui::DragValue::new(&mut y2).speed(0.01)).changed();
+    });
+    let length = ((x2 - x1).powi(2) + (y2 - y1).powi(2)).sqrt();
+    let angle = (y2 - y1).atan2(x2 - x1).to_degrees();
+    ui.weak(format!("longitud {length:.4} · ángulo {angle:.2}°"));
+
+    let mut mutated = false;
+    if changed && document.set_element_endpoints(id, (x1, y1), (x2, y2)).is_ok() {
+        mutated = true;
+    }
+    if let ElementKind::Crease { assignment, .. } = element.kind {
+        let mut current = assignment;
+        egui::ComboBox::from_label("asignación")
+            .selected_text(assignment_label(current))
+            .show_ui(ui, |ui| {
+                for option in [
+                    SegmentAssignment::Mountain,
+                    SegmentAssignment::Valley,
+                    SegmentAssignment::Cut,
+                ] {
+                    ui.selectable_value(&mut current, option, assignment_label(option));
+                }
+            });
+        if current != assignment && document.set_assignment_bulk(&[id], current) > 0 {
+            mutated = true;
+        }
+    }
+    mutated
+}
+
+/// Acciones en masa del inspector multi-selección. Devuelve si mutó.
+fn bulk_actions(
+    ui: &mut egui::Ui,
+    document: &mut EditorDocument,
+    selection: &mut Selection2D,
+    clipboard: &mut Clipboard,
+    ids: Vec<ElementId>,
+) -> bool {
+    let mut mutated = false;
+    ui.horizontal(|ui| {
+        if ui.button("Agrupar").clicked() && document.group(&ids).is_some() {
+            mutated = true;
+        }
+        if ui.button("Desagrupar").clicked() {
+            document.ungroup(&ids);
+            mutated = true;
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Asignar:");
+        for (label, a) in [
+            ("M", SegmentAssignment::Mountain),
+            ("V", SegmentAssignment::Valley),
+            ("Corte", SegmentAssignment::Cut),
+        ] {
+            if ui.button(label).clicked() && document.set_assignment_bulk(&ids, a) > 0 {
+                mutated = true;
+            }
+        }
+    });
+    // Transformaciones (6.3) alrededor del centro del bbox de la selección:
+    // rotar 90° y los dos espejos (la simetría especular es EL gesto de
+    // diseño del origami). Las operaciones puras viven en editor_core.
+    if let Some(center) = selection_center(document, &ids) {
+        ui.horizontal(|ui| {
+            ui.label("Transformar:");
+            if ui.button("Rotar 90°").clicked()
+                && document.rotate_elements(&ids, center, std::f64::consts::FRAC_PI_2) > 0
+            {
+                mutated = true;
+            }
+            if ui.button("Espejo |").on_hover_text("reflejar respecto al eje vertical").clicked()
+                && document.mirror_elements(&ids, editor_core::document::GuideAxis::Vertical, center.0) > 0
+            {
+                mutated = true;
+            }
+            if ui.button("Espejo —").on_hover_text("reflejar respecto al eje horizontal").clicked()
+                && document.mirror_elements(&ids, editor_core::document::GuideAxis::Horizontal, center.1) > 0
+            {
+                mutated = true;
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        if ui.button("Copiar").clicked() {
+            *clipboard = document.copy_elements(&ids);
+        }
+        if ui.button("Borrar").clicked() && document.delete_elements(&ids) > 0 {
+            selection.retain_existing(|id| document.element(id).is_some());
+            mutated = true;
+        }
+    });
+    mutated
+}
+
+/// Centro del bounding box de los elementos de `ids` (None si ninguno existe).
+fn selection_center(document: &EditorDocument, ids: &[ElementId]) -> Option<(f64, f64)> {
+    let mut min = (f64::INFINITY, f64::INFINITY);
+    let mut max = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut any = false;
+    for &id in ids {
+        if let Some(e) = document.element(id) {
+            any = true;
+            for p in [e.kind.endpoints().0, e.kind.endpoints().1] {
+                min = (min.0.min(p.0), min.1.min(p.1));
+                max = (max.0.max(p.0), max.1.max(p.1));
+            }
+        }
+    }
+    any.then_some(((min.0 + max.0) / 2.0, (min.1 + max.1) / 2.0))
+}
+
+fn assignment_label(a: SegmentAssignment) -> &'static str {
+    match a {
+        SegmentAssignment::Mountain => "Montaña",
+        SegmentAssignment::Valley => "Valle",
+        SegmentAssignment::Cut => "Corte",
+    }
+}

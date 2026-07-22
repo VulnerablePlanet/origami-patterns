@@ -62,7 +62,10 @@ use crate::app::{
 };
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
-use editor_core::document::{EditorDocument, ElementKind, DELETE_RADIUS_RATIO};
+use editor_core::document::{
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, DELETE_RADIUS_RATIO,
+};
+use editor_core::selection::Selection2D;
 use editor_core::snapping::{self, SnapConfig, SnapKind};
 use crate::fold_animation::FoldAnimation;
 use crate::fold_model::FoldModel;
@@ -72,8 +75,8 @@ use crate::selection::SelectionState;
 use crate::ui::{self, UiActionMsg};
 use crate::ui_panel::UiAction;
 use crate::view_transition::{self, ViewMode};
-use engine::planar::SegmentAssignment;
-use engine::validate::{validate_crease_pattern, ValidationConfig};
+use engine::planar::{PlanarError, SegmentAssignment};
+use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, ValidationReport};
 
 /// Colores del modo editor. Los trazos usan LOS MISMOS tonos montaña/valle
 /// que `fold_model::crease_base_color` (coherencia visual con la vista 2D del
@@ -92,6 +95,16 @@ const REFERENCE_COLOR: Color = Color::srgb(0.45, 0.55, 0.62);
 /// `fold_model::crease_base_color`), con preview aclarado como las plumas.
 const CUT_COLOR: Color = Color::srgb(0.80, 0.55, 0.15);
 const CUT_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.75, 0.40);
+/// Selección (6.3): amarillo cálido para el elemento seleccionado, más claro
+/// para el hover; handles de extremo en el mismo amarillo.
+const SELECTED_COLOR: Color = Color::srgb(1.0, 0.85, 0.25);
+const HOVER_COLOR: Color = Color::srgb(0.85, 0.85, 0.60);
+const HANDLE_RADIUS_RENDER: f32 = 0.025;
+/// Rectángulo elástico del rubber-band.
+const RUBBER_BAND_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
+/// Crosshair del foco del diálogo de violaciones.
+const FOCUS_COLOR: Color = Color::srgb(1.0, 0.35, 0.85);
+const FOCUS_RADIUS: f32 = 0.07;
 /// Indicador del snap de objeto/ángulo capturado por el preview (6.1):
 /// pequeño y cian, visible sobre cualquier color de pluma.
 const SNAP_INDICATOR_COLOR: Color = Color::srgb(0.30, 0.90, 0.95);
@@ -166,9 +179,66 @@ impl Default for EditorPenRes {
     }
 }
 
-/// Veredicto del último "Construir 3D", consultable (puro en `editor`).
+/// Veredicto del último "Simular en 3D", consultable (puro en `editor`).
 #[derive(Resource, Default)]
 pub struct EditorFeedbackRes(pub BuildFeedback);
+
+/// Herramienta activa del editor (6.3). `Draw` es el comportamiento clásico
+/// de 4.1; `Select` habilita selección, movimiento y el menú contextual.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditorTool {
+    #[default]
+    Draw,
+    Select,
+}
+
+#[derive(Resource, Default)]
+pub struct EditorToolRes(pub EditorTool);
+
+/// Selección 2D del editor (pura en `editor_core::selection`).
+#[derive(Resource, Default)]
+pub struct EditorSelectionRes(pub Selection2D);
+
+/// Portapapeles del editor (puro en `editor_core::document`).
+#[derive(Resource, Default)]
+pub struct EditorClipboardRes(pub Clipboard);
+
+/// Gesto de la herramienta Seleccionar en curso.
+#[derive(Debug, Clone, Copy)]
+pub enum SelectGesture {
+    /// Rectángulo elástico desde vacío (al soltar: selección por ventana; un
+    /// rectángulo minúsculo degrada a click).
+    RubberBand { start: (f64, f64), current: (f64, f64), multi: bool },
+    /// Mover la selección arrastrando desde un elemento: el punto de agarre
+    /// se re-snapea cada frame y se aplica el delta INCREMENTAL restante.
+    MoveElements { grab: (f64, f64), orig_ref: (f64, f64), applied: (f64, f64) },
+    /// Mover un extremo concreto (handle).
+    MoveEndpoint { id: ElementId, end: EndpointRef },
+}
+
+#[derive(Resource, Default)]
+pub struct EditorSelectGestureRes(pub Option<SelectGesture>);
+
+/// Menú contextual pendiente (posición de pantalla en puntos egui).
+#[derive(Resource, Default)]
+pub struct EditorContextMenuRes(pub Option<(f32, f32)>);
+
+/// Detalle estructurado del último rechazo de "Simular en 3D" (6.3): la
+/// lista de violaciones por etapa, con posición de papel cuando la violación
+/// es por vértice (click en el diálogo → foco en el lienzo).
+#[derive(Debug, Clone)]
+pub struct RejectionInfo {
+    pub summary: String,
+    /// (descripción, posición de papel si aplica).
+    pub items: Vec<(String, Option<(f64, f64)>)>,
+}
+
+#[derive(Resource, Default)]
+pub struct EditorRejectionRes(pub Option<RejectionInfo>);
+
+/// Punto del papel enfocado desde el diálogo de violaciones (crosshair).
+#[derive(Resource, Default)]
+pub struct EditorFocusRes(pub Option<(f64, f64)>);
 
 /// Estado de la validación EN VIVO (4.2), cacheado junto al sketch para el
 /// que se calculó: [`editor_live_validation`] solo recalcula cuando el
@@ -301,6 +371,7 @@ fn cursor_paper_point(
 #[allow(clippy::too_many_arguments)]
 pub fn editor_draw_input(
     mode: Res<EditorModeRes>,
+    tool: Res<EditorToolRes>,
     transition: Res<ViewTransitionRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -313,19 +384,23 @@ pub fn editor_draw_input(
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
-    if !mode.0 || !transition.0.is_settled_2d() {
-        // Un arrastre no puede sobrevivir a un cambio de modo/vista.
+    if !mode.0 || tool.0 != EditorTool::Draw || !transition.0.is_settled_2d() {
+        // Un arrastre no puede sobrevivir a un cambio de modo/vista/herramienta.
         if gesture.0.is_some() {
             gesture.0 = None;
         }
         return;
     }
     // Pluma activa: se elige ANTES de dibujar (ver el mapa del módulo).
+    // `X` (6.3) es la pluma de CORTE kirigami.
     if keys.just_pressed(KeyCode::KeyM) {
         pen.0 = SegmentAssignment::Mountain;
     }
     if keys.just_pressed(KeyCode::KeyV) {
         pen.0 = SegmentAssignment::Valley;
+    }
+    if keys.just_pressed(KeyCode::KeyX) {
+        pen.0 = SegmentAssignment::Cut;
     }
 
     let (camera, camera_transform) = *camera;
@@ -405,6 +480,301 @@ fn snapped_stroke(
     (start != end.point).then_some((start, end.point, end.kind))
 }
 
+/// Cambia la herramienta activa (`S`/`D`, o los botones — mismo camino vía
+/// `UiActionMsg`, contrato de 4.4). Cambiar de herramienta aborta el gesto
+/// de la otra (sin estados a medio morir).
+pub fn editor_tool_switch(
+    mode: Res<EditorModeRes>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
+    mut tool: ResMut<EditorToolRes>,
+    mut draw_gesture: ResMut<EditorGestureRes>,
+    mut select_gesture: ResMut<EditorSelectGestureRes>,
+    mut context_menu: ResMut<EditorContextMenuRes>,
+) {
+    let mut requested: Option<EditorTool> = None;
+    for msg in actions.read() {
+        match msg.0 {
+            UiAction::ToolSelect => requested = Some(EditorTool::Select),
+            UiAction::ToolDraw => requested = Some(EditorTool::Draw),
+            _ => {}
+        }
+    }
+    if !mode.0 {
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyS) {
+        requested = Some(EditorTool::Select);
+    }
+    if keys.just_pressed(KeyCode::KeyD) {
+        requested = Some(EditorTool::Draw);
+    }
+    if let Some(t) = requested {
+        if t != tool.0 {
+            tool.0 = t;
+            draw_gesture.0 = None;
+            select_gesture.0 = None;
+            context_menu.0 = None;
+        }
+    }
+}
+
+/// Radio de los handles de extremo (fracción del lado, algo mayor que el de
+/// borrado para que agarrar un extremo gane a agarrar el trazo).
+const HANDLE_RADIUS_RATIO: f64 = 0.02;
+/// Umbral de rubber-band minúsculo que degrada a CLICK (fracción del lado).
+const CLICK_RECT_RATIO: f64 = 0.005;
+
+/// Entrada de la herramienta SELECCIONAR (6.3), solo asentado en 2D:
+/// - hover del elemento editable más cercano;
+/// - LMB: handle de extremo de un seleccionado → mover extremo; elemento →
+///   seleccionar (click/Ctrl) y mover selección; vacío → rubber-band (que
+///   al soltar minúsculo degrada a click);
+/// - Supr/Retroceso borra la selección; Ctrl+C/V/D copia/pega/duplica;
+/// - RMB abre el menú contextual (posición de pantalla para egui).
+#[allow(clippy::too_many_arguments)]
+pub fn editor_select_input(
+    mode: Res<EditorModeRes>,
+    tool: Res<EditorToolRes>,
+    transition: Res<ViewTransitionRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    ui_hover: Res<ui::UiHoverRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut gesture: ResMut<EditorSelectGestureRes>,
+    mut clipboard: ResMut<EditorClipboardRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut context_menu: ResMut<EditorContextMenuRes>,
+    mut focus: ResMut<EditorFocusRes>,
+) {
+    if !mode.0 || tool.0 != EditorTool::Select || !transition.0.is_settled_2d() {
+        if gesture.0.is_some() {
+            gesture.0 = None;
+        }
+        return;
+    }
+    let (camera, camera_transform) = *camera;
+    let cursor = cursor_paper_point(&window, camera, camera_transform);
+    let side = document.0.paper_size();
+    let pick_radius = side * DELETE_RADIUS_RATIO;
+    let handle_radius = side * HANDLE_RADIUS_RATIO;
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let over_ui = ui_hover.0;
+
+    // Hover (fuera de gesto).
+    if gesture.0.is_none() {
+        let hover = cursor.and_then(|p| document.0.nearest_editable(p, pick_radius));
+        selection.0.set_hover(hover);
+    }
+
+    // Atajos de edición (independientes del puntero).
+    if keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace) {
+        let ids: Vec<ElementId> = selection.0.selected().to_vec();
+        if document.0.delete_elements(&ids) > 0 {
+            selection.0.retain_existing(|id| document.0.element(id).is_some());
+            history.0.push_if_changed(document.0.clone());
+            feedback.0 = BuildFeedback::Idle;
+        }
+    }
+    if ctrl && keys.just_pressed(KeyCode::KeyC) {
+        let ids: Vec<ElementId> = selection.0.selected().to_vec();
+        if !ids.is_empty() {
+            clipboard.0 = document.0.copy_elements(&ids);
+        }
+    }
+    let paste_offset = document.0.grid_step();
+    if ctrl && keys.just_pressed(KeyCode::KeyV) && !clipboard.0.is_empty() {
+        if let Ok(new_ids) = document.0.paste(&clipboard.0, (paste_offset, paste_offset)) {
+            if !new_ids.is_empty() {
+                selection.0.select_exact(&new_ids);
+                history.0.push_if_changed(document.0.clone());
+                feedback.0 = BuildFeedback::Idle;
+            }
+        }
+    }
+    if ctrl && keys.just_pressed(KeyCode::KeyD) {
+        let ids: Vec<ElementId> = selection.0.selected().to_vec();
+        if let Ok(new_ids) = document.0.duplicate_elements(&ids, (paste_offset, paste_offset)) {
+            if !new_ids.is_empty() {
+                selection.0.select_exact(&new_ids);
+                history.0.push_if_changed(document.0.clone());
+                feedback.0 = BuildFeedback::Idle;
+            }
+        }
+    }
+
+    // Menú contextual: RMB (la posición de pantalla es la del cursor).
+    if buttons.just_pressed(MouseButton::Right) && !over_ui {
+        if let Some(pos) = window.cursor_position() {
+            context_menu.0 = Some((pos.x, pos.y));
+        }
+    }
+
+    // Gesto LMB.
+    if buttons.just_pressed(MouseButton::Left) && !over_ui {
+        focus.0 = None;
+        if let Some(p) = cursor {
+            gesture.0 = Some(start_select_gesture(
+                &document.0,
+                &mut selection.0,
+                p,
+                ctrl,
+                pick_radius,
+                handle_radius,
+            ));
+        }
+    } else if buttons.pressed(MouseButton::Left) {
+        if let (Some(g), Some(p)) = (gesture.0.as_mut(), cursor) {
+            advance_select_gesture(&mut document.0, &selection.0, g, p);
+        }
+    } else if buttons.just_released(MouseButton::Left) {
+        if let Some(g) = gesture.0.take() {
+            finish_select_gesture(&mut document.0, &mut selection.0, g, ctrl, pick_radius, side);
+            if history.0.push_if_changed(document.0.clone()) {
+                feedback.0 = BuildFeedback::Idle;
+            }
+        }
+    }
+}
+
+/// Decide el gesto que arranca un LMB de la herramienta Seleccionar.
+fn start_select_gesture(
+    document: &EditorDocument,
+    selection: &mut Selection2D,
+    p: (f64, f64),
+    ctrl: bool,
+    pick_radius: f64,
+    handle_radius: f64,
+) -> SelectGesture {
+    // 1. Handle de extremo de un elemento YA seleccionado.
+    for &id in selection.selected() {
+        if let Some(e) = document.element(id) {
+            if !document.element_editable(e) {
+                continue;
+            }
+            let (p1, p2) = e.kind.endpoints();
+            let d1 = ((p.0 - p1.0).powi(2) + (p.1 - p1.1).powi(2)).sqrt();
+            let d2 = ((p.0 - p2.0).powi(2) + (p.1 - p2.1).powi(2)).sqrt();
+            if d1 <= handle_radius && d1 <= d2 {
+                return SelectGesture::MoveEndpoint { id, end: EndpointRef::P1 };
+            }
+            if d2 <= handle_radius {
+                return SelectGesture::MoveEndpoint { id, end: EndpointRef::P2 };
+            }
+        }
+    }
+    // 2. Elemento bajo el cursor: seleccionar y preparar movimiento.
+    if let Some(id) = document.nearest_editable(p, pick_radius) {
+        if !selection.is_selected(id) {
+            selection.click(id, ctrl);
+        }
+        let orig_ref = document
+            .element(selection.selected().first().copied().unwrap_or(id))
+            .map(|e| e.kind.endpoints().0)
+            .unwrap_or(p);
+        return SelectGesture::MoveElements { grab: p, orig_ref, applied: (0.0, 0.0) };
+    }
+    // 3. Vacío: rubber-band (multi conserva lo previo al soltar).
+    SelectGesture::RubberBand { start: p, current: p, multi: ctrl }
+}
+
+/// Avanza el gesto frame a frame.
+fn advance_select_gesture(
+    document: &mut EditorDocument,
+    selection: &Selection2D,
+    g: &mut SelectGesture,
+    p: (f64, f64),
+) {
+    let cfg = draw_snap_config(document);
+    match g {
+        SelectGesture::RubberBand { current, .. } => *current = p,
+        SelectGesture::MoveEndpoint { id, end } => {
+            // Snap completo con ancla en el OTRO extremo (permite el snap
+            // angular de 22.5° al reposicionar).
+            if let Some(e) = document.element(*id) {
+                let (p1, p2) = e.kind.endpoints();
+                let anchor = match end {
+                    EndpointRef::P1 => p2,
+                    EndpointRef::P2 => p1,
+                };
+                let snapped = snapping::snap_drag_end(document, anchor, p, &cfg);
+                let _ = document.move_endpoint(*id, *end, snapped.point);
+            }
+        }
+        SelectGesture::MoveElements { grab, orig_ref, applied } => {
+            // El punto de referencia (primer extremo del primer seleccionado
+            // en el agarre) se re-snapea; se aplica solo el delta restante.
+            let desired = snapping::snap_point(
+                document,
+                (orig_ref.0 + (p.0 - grab.0), orig_ref.1 + (p.1 - grab.1)),
+                &cfg,
+            )
+            .point;
+            let total = (desired.0 - orig_ref.0, desired.1 - orig_ref.1);
+            let step = (total.0 - applied.0, total.1 - applied.1);
+            if step != (0.0, 0.0) {
+                let ids: Vec<ElementId> = selection.selected().to_vec();
+                document.translate_elements(&ids, step);
+                *applied = total;
+            }
+        }
+    }
+}
+
+/// Cierra el gesto al soltar.
+fn finish_select_gesture(
+    document: &mut EditorDocument,
+    selection: &mut Selection2D,
+    g: SelectGesture,
+    ctrl: bool,
+    pick_radius: f64,
+    side: f64,
+) {
+    if let SelectGesture::RubberBand { start, current, multi } = g {
+        let (min_x, max_x) = (start.0.min(current.0), start.0.max(current.0));
+        let (min_y, max_y) = (start.1.min(current.1), start.1.max(current.1));
+        let tiny = side * CLICK_RECT_RATIO;
+        if (max_x - min_x) < tiny && (max_y - min_y) < tiny {
+            // Click: seleccionar lo más cercano o limpiar en vacío.
+            match document.nearest_editable(current, pick_radius) {
+                Some(id) => selection.click(id, ctrl),
+                None => selection.click_empty(ctrl),
+            }
+            return;
+        }
+        // Selección por ventana: elementos EDITABLES con ambos extremos dentro.
+        let inside = |p: (f64, f64)| {
+            p.0 >= min_x && p.0 <= max_x && p.1 >= min_y && p.1 <= max_y
+        };
+        let ids: Vec<ElementId> = document
+            .elements()
+            .iter()
+            .filter(|e| document.element_editable(e))
+            .filter(|e| {
+                let (p1, p2) = e.kind.endpoints();
+                inside(p1) && inside(p2)
+            })
+            .map(|e| e.id)
+            .collect();
+        selection.rubber_band(&ids, multi);
+    }
+}
+
+/// Poda la selección tras cualquier mutación del documento (borrado,
+/// undo/redo): una selección jamás apunta a IDs inexistentes.
+pub fn editor_selection_prune(
+    document: Res<EditorDocumentRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+) {
+    if document.is_changed() {
+        selection.0.retain_existing(|id| document.0.element(id).is_some());
+    }
+}
+
 /// Ctrl+Z / Ctrl+Y (o Ctrl+Shift+Z) sobre el historial del SKETCH, solo con
 /// el editor activo y sin arrastre en curso. El undo/redo de plegado 3D
 /// (`app::undo_redo`) queda inactivo fuera de la vista 3D asentada por su
@@ -464,6 +834,7 @@ pub fn editor_build(
     mut drag_feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut anim: ResMut<FoldAnimationRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
 ) {
     // Drenado incondicional del reader, mismo criterio que el resto.
     let button = actions.read().any(|msg| msg.0 == UiAction::BuildFromSketch);
@@ -478,21 +849,25 @@ pub fn editor_build(
     let cp = match document.0.to_crease_pattern() {
         Ok(cp) => cp,
         Err(err) => {
-            warn!("construir 3D: el trazado no planariza: {err}");
+            warn!("simular en 3D: el trazado no planariza: {err}");
             feedback.0 = BuildFeedback::Rejected(err.to_string());
+            rejection.0 = Some(rejection_from_planar_error(&err));
             return;
         }
     };
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
     //    plegado sin `validate_crease_pattern`; misma puerta que candidatos
-    //    y presets). El informe completo queda en el motivo consultable —
-    //    la 4.2 lo convertirá en feedback por vértice.
+    //    y presets). El detalle por violación va al diálogo (6.3), con
+    //    click-para-localizar el vértice en el lienzo.
     let report = validate_crease_pattern(&cp, &ValidationConfig::default());
     if !report.is_valid {
-        warn!("construir 3D: el patrón no valida: {report:?}");
-        feedback.0 = BuildFeedback::Rejected(format!("el patrón no valida: {report:?}"));
+        warn!("simular en 3D: el patrón no valida: {report:?}");
+        let info = rejection_from_report(&cp, &report);
+        feedback.0 = BuildFeedback::Rejected(info.summary.clone());
+        rejection.0 = Some(info);
         return;
     }
+    rejection.0 = None;
     // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
     match FoldModel::from_cp(cp) {
         Ok(new_model) => {
@@ -529,6 +904,60 @@ pub fn editor_build(
             feedback.0 = BuildFeedback::Rejected(err);
         }
     }
+}
+
+/// Detalle estructurado de un error de planarización: los que llevan (x, y)
+/// dan item localizable en el lienzo.
+fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
+    let position = match err {
+        PlanarError::ConflictingOverlap { x, y, .. }
+        | PlanarError::DanglingCrease { x, y }
+        | PlanarError::NonSimpleFace { x, y }
+        | PlanarError::CutTooShort { x, y } => Some((*x, *y)),
+        _ => None,
+    };
+    RejectionInfo {
+        summary: err.to_string(),
+        items: vec![(err.to_string(), position)],
+    }
+}
+
+/// Detalle estructurado del informe de validación: una entrada por violación
+/// por vértice (con su posición de papel) y una por etapa fallida global.
+fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationReport) -> RejectionInfo {
+    let pos = |v: usize| (cp.vertices[v].position.x, cp.vertices[v].position.y);
+    let mut items: Vec<(String, Option<(f64, f64)>)> = Vec::new();
+    for k in &report.kawasaki_violations {
+        items.push((
+            format!("Kawasaki violado (residuo {:.2e})", k.residual),
+            Some(pos(k.vertex)),
+        ));
+    }
+    for m in &report.maekawa_violations {
+        items.push((
+            format!("Maekawa violado ({}M / {}V)", m.mountains, m.valleys),
+            Some(pos(m.vertex)),
+        ));
+    }
+    for f in &report.flat_fold_violations {
+        items.push((format!("No pliega plano localmente: {:?}", f.kind), Some(pos(f.vertex))));
+    }
+    if report.rigid_foldability == StageStatus::Failed {
+        items.push((
+            "Sin trayectoria rígida 1-GDL (bar-hinge): el patrón no pliega rígidamente"
+                .to_string(),
+            None,
+        ));
+    }
+    if report.collision_free == StageStatus::Failed {
+        items.push(("El plegado atraviesa el papel (colisión de caras)".to_string(), None));
+    }
+    let summary = match items.len() {
+        0 => "el patrón no valida".to_string(),
+        1 => items[0].0.clone(),
+        n => format!("{n} problemas de validación (ver diálogo)"),
+    };
+    RejectionInfo { summary, items }
 }
 
 /// Órbita de reserva si no había cámara guardada (imposible en la práctica:
@@ -569,6 +998,9 @@ pub fn draw_editor(
     gesture: Res<EditorGestureRes>,
     pen: Res<EditorPenRes>,
     live: Res<EditorLiveValidationRes>,
+    selection: Res<EditorSelectionRes>,
+    select_gesture: Res<EditorSelectGestureRes>,
+    focus: Res<EditorFocusRes>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
@@ -620,17 +1052,57 @@ pub fn draw_editor(
             continue;
         }
         let (p1, p2) = element.kind.endpoints();
-        let color = match element.kind {
-            ElementKind::Crease { assignment: SegmentAssignment::Mountain, .. } => MOUNTAIN_COLOR,
-            ElementKind::Crease { assignment: SegmentAssignment::Valley, .. } => VALLEY_COLOR,
-            ElementKind::Crease { assignment: SegmentAssignment::Cut, .. } => CUT_COLOR,
-            ElementKind::Reference { .. } => REFERENCE_COLOR,
+        // Selección/hover (6.3) mandan sobre el color base del elemento.
+        let selected = selection.0.is_selected(element.id);
+        let color = if selected {
+            SELECTED_COLOR
+        } else if selection.0.hovered() == Some(element.id) {
+            HOVER_COLOR
+        } else {
+            match element.kind {
+                ElementKind::Crease { assignment: SegmentAssignment::Mountain, .. } => {
+                    MOUNTAIN_COLOR
+                }
+                ElementKind::Crease { assignment: SegmentAssignment::Valley, .. } => VALLEY_COLOR,
+                ElementKind::Crease { assignment: SegmentAssignment::Cut, .. } => CUT_COLOR,
+                ElementKind::Reference { .. } => REFERENCE_COLOR,
+            }
         };
         gizmos.line(
             editor::paper_point_to_render(p1),
             editor::paper_point_to_render(p2),
             color,
         );
+        if selected {
+            // Handles de extremo: los puntos que la herramienta Seleccionar
+            // puede agarrar para mover.
+            gizmos.sphere(editor::paper_point_to_render(p1), HANDLE_RADIUS_RENDER, SELECTED_COLOR);
+            gizmos.sphere(editor::paper_point_to_render(p2), HANDLE_RADIUS_RENDER, SELECTED_COLOR);
+        }
+    }
+    // Rubber-band en curso (herramienta Seleccionar).
+    if let Some(SelectGesture::RubberBand { start, current, .. }) = select_gesture.0 {
+        let corners = [
+            (start.0, start.1),
+            (current.0, start.1),
+            (current.0, current.1),
+            (start.0, current.1),
+        ];
+        for i in 0..4 {
+            gizmos.line(
+                editor::paper_point_to_render(corners[i]),
+                editor::paper_point_to_render(corners[(i + 1) % 4]),
+                RUBBER_BAND_COLOR,
+            );
+        }
+    }
+    // Crosshair del foco (click en el diálogo de violaciones).
+    if let Some(p) = focus.0 {
+        let c = editor::paper_point_to_render(p);
+        let r = FOCUS_RADIUS;
+        gizmos.line(c + Vec3::new(-r * 1.6, 0.0, 0.0), c + Vec3::new(r * 1.6, 0.0, 0.0), FOCUS_COLOR);
+        gizmos.line(c + Vec3::new(0.0, 0.0, -r * 1.6), c + Vec3::new(0.0, 0.0, r * 1.6), FOCUS_COLOR);
+        gizmos.sphere(c, r, FOCUS_COLOR);
     }
     // Preview del arrastre en curso, ya snapeado (lo que se guardará), con
     // indicador visual del snap capturado cuando NO es rejilla (6.1): el

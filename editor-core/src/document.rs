@@ -157,6 +157,35 @@ pub enum DocumentError {
     NotFound,
     /// La última capa no puede eliminarse (el documento siempre tiene una).
     LastLayer,
+    /// Geometría numérica inválida (inspector, 6.3): coordenada no finita o
+    /// segmento degenerado tras el recorte al papel. El elemento queda
+    /// intacto.
+    InvalidGeometry,
+}
+
+/// Extremo de un elemento segmento (para mover con el ratón o el inspector).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointRef {
+    P1,
+    P2,
+}
+
+/// Contenido del portapapeles del editor (6.3): geometrías ABSOLUTAS de los
+/// elementos copiados (sin IDs — pegar siempre crea elementos nuevos, en la
+/// capa activa). Puro y clonable: el adaptador decide dónde vive.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Clipboard {
+    items: Vec<ElementKind>,
+}
+
+impl Clipboard {
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
 }
 
 /// El documento del editor. Ver las decisiones semánticas del módulo.
@@ -473,6 +502,215 @@ impl EditorDocument {
             };
         }
         Some(id)
+    }
+
+    // -- edición geométrica (6.3) ---------------------------------------------
+
+    /// Fija AMBOS extremos de un elemento (edición numérica del inspector).
+    /// No finito o degenerado tras el recorte → `InvalidGeometry` sin tocar
+    /// nada; capa no editable → `LayerLocked`.
+    pub fn set_element_endpoints(
+        &mut self,
+        id: ElementId,
+        p1: (f64, f64),
+        p2: (f64, f64),
+    ) -> Result<(), DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        let (Some(a), Some(b)) = (self.sanitize(p1), self.sanitize(p2)) else {
+            return Err(DocumentError::InvalidGeometry);
+        };
+        if a == b {
+            return Err(DocumentError::InvalidGeometry);
+        }
+        let el = self
+            .elements
+            .iter_mut()
+            .find(|el| el.id == id)
+            .expect("existe: se comprobó arriba");
+        el.kind = match el.kind {
+            ElementKind::Crease { assignment, .. } => {
+                ElementKind::Crease { p1: a, p2: b, assignment }
+            }
+            ElementKind::Reference { .. } => ElementKind::Reference { p1: a, p2: b },
+        };
+        Ok(())
+    }
+
+    /// Mueve UN extremo (arrastre de handle). Mismas reglas que
+    /// [`Self::set_element_endpoints`].
+    pub fn move_endpoint(
+        &mut self,
+        id: ElementId,
+        end: EndpointRef,
+        pos: (f64, f64),
+    ) -> Result<(), DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        let (p1, p2) = e.kind.endpoints();
+        match end {
+            EndpointRef::P1 => self.set_element_endpoints(id, pos, p2),
+            EndpointRef::P2 => self.set_element_endpoints(id, p1, pos),
+        }
+    }
+
+    /// Aplica una transformación puntual a los elementos EDITABLES de `ids`.
+    /// Un elemento cuya imagen quede degenerada tras el recorte se SALTA
+    /// (conserva su geometría — la transformación nunca destruye elementos).
+    /// Devuelve cuántos se transformaron.
+    fn transform_elements(
+        &mut self,
+        ids: &[ElementId],
+        f: impl Fn((f64, f64)) -> (f64, f64),
+    ) -> usize {
+        let editable: Vec<ElementId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
+            .collect();
+        let mut moved = 0usize;
+        let (w, h) = self.paper.extent();
+        let clamp = |p: (f64, f64)| -> Option<(f64, f64)> {
+            if !p.0.is_finite() || !p.1.is_finite() {
+                return None;
+            }
+            Some((p.0.clamp(0.0, w), p.1.clamp(0.0, h)))
+        };
+        for el in self.elements.iter_mut().filter(|e| editable.contains(&e.id)) {
+            let (p1, p2) = el.kind.endpoints();
+            let (Some(a), Some(b)) = (clamp(f(p1)), clamp(f(p2))) else {
+                continue;
+            };
+            if a == b {
+                continue;
+            }
+            el.kind = match el.kind {
+                ElementKind::Crease { assignment, .. } => {
+                    ElementKind::Crease { p1: a, p2: b, assignment }
+                }
+                ElementKind::Reference { .. } => ElementKind::Reference { p1: a, p2: b },
+            };
+            moved += 1;
+        }
+        moved
+    }
+
+    /// Traslada los elementos editables de `ids` por `delta`.
+    pub fn translate_elements(&mut self, ids: &[ElementId], delta: (f64, f64)) -> usize {
+        self.transform_elements(ids, |p| (p.0 + delta.0, p.1 + delta.1))
+    }
+
+    /// Rota los elementos editables de `ids` alrededor de `center`.
+    pub fn rotate_elements(
+        &mut self,
+        ids: &[ElementId],
+        center: (f64, f64),
+        angle_rad: f64,
+    ) -> usize {
+        let (s, c) = angle_rad.sin_cos();
+        self.transform_elements(ids, |p| {
+            let (dx, dy) = (p.0 - center.0, p.1 - center.1);
+            (center.0 + c * dx - s * dy, center.1 + s * dx + c * dy)
+        })
+    }
+
+    /// Refleja los elementos editables de `ids` respecto a una recta vertical
+    /// (`x = position`) u horizontal (`y = position`) — la simetría especular
+    /// que el origami usa constantemente.
+    pub fn mirror_elements(
+        &mut self,
+        ids: &[ElementId],
+        axis: GuideAxis,
+        position: f64,
+    ) -> usize {
+        self.transform_elements(ids, |p| match axis {
+            GuideAxis::Vertical => (2.0 * position - p.0, p.1),
+            GuideAxis::Horizontal => (p.0, 2.0 * position - p.1),
+        })
+    }
+
+    /// Borra TODOS los elementos editables de `ids`. Devuelve cuántos borró.
+    pub fn delete_elements(&mut self, ids: &[ElementId]) -> usize {
+        let editable: Vec<ElementId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
+            .collect();
+        let before = self.elements.len();
+        self.elements.retain(|e| !editable.contains(&e.id));
+        before - self.elements.len()
+    }
+
+    /// Fija la asignación de TODAS las creases editables de `ids` (cambio en
+    /// masa del inspector). Las referencias se ignoran. Devuelve cuántas tocó.
+    pub fn set_assignment_bulk(
+        &mut self,
+        ids: &[ElementId],
+        assignment: SegmentAssignment,
+    ) -> usize {
+        let editable: Vec<ElementId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
+            .collect();
+        let mut changed = 0usize;
+        for el in self.elements.iter_mut().filter(|e| editable.contains(&e.id)) {
+            if let ElementKind::Crease { assignment: a, .. } = &mut el.kind {
+                if *a != assignment {
+                    *a = assignment;
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    // -- portapapeles (6.3) ----------------------------------------------------
+
+    /// Copia las geometrías de los elementos de `ids` (existentes y VISIBLES:
+    /// se copia lo que se ve; el bloqueo no impide copiar, solo editar).
+    pub fn copy_elements(&self, ids: &[ElementId]) -> Clipboard {
+        let items = ids
+            .iter()
+            .filter_map(|&id| self.element(id))
+            .filter(|e| self.element_visible(e))
+            .map(|e| e.kind)
+            .collect();
+        Clipboard { items }
+    }
+
+    /// Pega el portapapeles desplazado por `offset` en la CAPA ACTIVA.
+    /// Devuelve los IDs nuevos (los degenerados tras el recorte se saltan).
+    /// `Err(LayerLocked)` si la capa activa está bloqueada.
+    pub fn paste(
+        &mut self,
+        clipboard: &Clipboard,
+        offset: (f64, f64),
+    ) -> Result<Vec<ElementId>, DocumentError> {
+        let mut new_ids = Vec::with_capacity(clipboard.items.len());
+        for kind in &clipboard.items {
+            let (p1, p2) = kind.endpoints();
+            let (q1, q2) = ((p1.0 + offset.0, p1.1 + offset.1), (p2.0 + offset.0, p2.1 + offset.1));
+            let added = match *kind {
+                ElementKind::Crease { assignment, .. } => self.add_crease(q1, q2, assignment)?,
+                ElementKind::Reference { .. } => self.add_reference(q1, q2)?,
+            };
+            if let Some(id) = added {
+                new_ids.push(id);
+            }
+        }
+        Ok(new_ids)
+    }
+
+    /// Duplica los elementos de `ids` desplazados por `offset` (Ctrl+D).
+    pub fn duplicate_elements(
+        &mut self,
+        ids: &[ElementId],
+        offset: (f64, f64),
+    ) -> Result<Vec<ElementId>, DocumentError> {
+        let clip = self.copy_elements(ids);
+        self.paste(&clip, offset)
     }
 
     // -- capas ---------------------------------------------------------------
@@ -847,6 +1085,100 @@ mod tests {
         assert_eq!(cp.faces.len(), 4);
         let interior = cp.vertices.iter().filter(|v| !v.is_boundary).count();
         assert_eq!(interior, 1);
+    }
+
+    /// GARANTIZA (6.3): edición numérica de extremos — set/move validados
+    /// (no finito y degenerado → `InvalidGeometry` con el elemento intacto;
+    /// capa bloqueada → `LayerLocked`), recorte al papel aplicado.
+    #[test]
+    fn endpoint_editing_is_validated_and_clamped() {
+        let mut d = doc();
+        let id = d.add_crease((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
+
+        d.set_element_endpoints(id, (0.0, 0.0), (2.5, 2.5)).unwrap();
+        assert_eq!(d.element(id).unwrap().kind.endpoints(), ((0.0, 0.0), (2.0, 2.0)), "recorta");
+
+        assert_eq!(
+            d.set_element_endpoints(id, (f64::NAN, 0.0), (1.0, 1.0)),
+            Err(DocumentError::InvalidGeometry)
+        );
+        assert_eq!(
+            d.set_element_endpoints(id, (2.5, 2.5), (3.0, 3.0)),
+            Err(DocumentError::InvalidGeometry),
+            "ambos recortan a (2,2): degenerado"
+        );
+        assert_eq!(d.element(id).unwrap().kind.endpoints(), ((0.0, 0.0), (2.0, 2.0)), "intacto");
+
+        d.move_endpoint(id, EndpointRef::P1, (0.3, 0.7)).unwrap();
+        assert_eq!(d.element(id).unwrap().kind.endpoints(), ((0.3, 0.7), (2.0, 2.0)));
+
+        let base = d.active_layer();
+        d.set_layer_locked(base, true).unwrap();
+        assert_eq!(
+            d.move_endpoint(id, EndpointRef::P2, (1.0, 1.0)),
+            Err(DocumentError::LayerLocked(base))
+        );
+    }
+
+    /// GARANTIZA (6.3): trasladar/rotar/reflejar transforman SOLO lo
+    /// editable, recortan al papel y jamás destruyen un elemento (la imagen
+    /// degenerada se salta conservando el original).
+    #[test]
+    fn transforms_respect_editability_and_never_destroy() {
+        let mut d = doc();
+        let a = d.add_crease((0.5, 0.5), (1.0, 0.5), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b = d.add_reference((0.5, 1.0), (1.0, 1.0)).unwrap().unwrap();
+
+        assert_eq!(d.translate_elements(&[a, b, 999], (0.5, 0.25)), 2, "inexistentes se ignoran");
+        assert_eq!(d.element(a).unwrap().kind.endpoints(), ((1.0, 0.75), (1.5, 0.75)));
+        assert_eq!(d.element(b).unwrap().kind.endpoints(), ((1.0, 1.25), (1.5, 1.25)));
+
+        // Rotación de 90° alrededor del centro del papel.
+        assert_eq!(d.rotate_elements(&[a], (1.0, 1.0), std::f64::consts::FRAC_PI_2), 1);
+        let (p1, p2) = d.element(a).unwrap().kind.endpoints();
+        assert!((p1.0 - 1.25).abs() < 1e-12 && (p1.1 - 1.0).abs() < 1e-12);
+        assert!((p2.0 - 1.25).abs() < 1e-12 && (p2.1 - 1.5).abs() < 1e-12);
+
+        // Espejo vertical respecto a x = 1: simetría clásica de origami.
+        assert_eq!(d.mirror_elements(&[b], GuideAxis::Vertical, 1.0), 1);
+        assert_eq!(d.element(b).unwrap().kind.endpoints(), ((1.0, 1.25), (0.5, 1.25)));
+
+        // Una traslación que colapsaría el elemento contra el borde se salta.
+        let c = d.add_crease((1.9, 0.0), (2.0, 0.0), SegmentAssignment::Valley).unwrap().unwrap();
+        assert_eq!(d.translate_elements(&[c], (5.0, 0.0)), 0, "imagen degenerada: se salta");
+        assert_eq!(d.element(c).unwrap().kind.endpoints(), ((1.9, 0.0), (2.0, 0.0)), "intacto");
+    }
+
+    /// GARANTIZA (6.3): copiar/pegar/duplicar — el portapapeles guarda
+    /// geometría absoluta, pegar crea IDs NUEVOS en la capa activa con el
+    /// desplazamiento dado, y el borrado en masa solo toca lo editable.
+    #[test]
+    fn clipboard_paste_duplicate_and_bulk_ops() {
+        let mut d = doc();
+        let a = d.add_crease((0.25, 0.25), (0.75, 0.25), SegmentAssignment::Mountain).unwrap().unwrap();
+        let r = d.add_reference((0.25, 0.5), (0.75, 0.5)).unwrap().unwrap();
+
+        let clip = d.copy_elements(&[a, r, 999]);
+        assert_eq!(clip.len(), 2);
+
+        let pasted = d.paste(&clip, (0.5, 0.5)).unwrap();
+        assert_eq!(pasted.len(), 2);
+        assert!(pasted.iter().all(|id| *id > r), "IDs nuevos, nunca reutilizados");
+        let (p1, _) = d.element(pasted[0]).unwrap().kind.endpoints();
+        assert_eq!(p1, (0.75, 0.75), "pegado con desplazamiento");
+
+        let dup = d.duplicate_elements(&[a], (0.0, 0.25)).unwrap();
+        assert_eq!(dup.len(), 1);
+        assert_eq!(d.len(), 5);
+
+        // Asignación en masa: solo creases (la referencia no cuenta).
+        let all: Vec<_> = d.elements().iter().map(|e| e.id).collect();
+        let changed = d.set_assignment_bulk(&all, SegmentAssignment::Valley);
+        assert_eq!(changed, 3, "a + pegada + duplicada; la referencia y la ya-valle no");
+
+        // Borrado en masa.
+        assert_eq!(d.delete_elements(&all), 5);
+        assert!(d.is_empty());
     }
 
     /// GARANTIZA: los errores de `planar` se propagan sin disfraz y el

@@ -16,6 +16,7 @@ use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
+use crate::editor_panels;
 use crate::editor_ui::{self, EditorModeRes};
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
@@ -271,6 +272,13 @@ impl Plugin for ClientPlugin {
             .init_resource::<LeftDragRes>()
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorDocumentRes>()
+            .init_resource::<editor_ui::EditorToolRes>()
+            .init_resource::<editor_ui::EditorSelectionRes>()
+            .init_resource::<editor_ui::EditorClipboardRes>()
+            .init_resource::<editor_ui::EditorSelectGestureRes>()
+            .init_resource::<editor_ui::EditorContextMenuRes>()
+            .init_resource::<editor_ui::EditorRejectionRes>()
+            .init_resource::<editor_ui::EditorFocusRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
@@ -278,7 +286,12 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .add_message::<UiActionMsg>()
             .add_systems(Startup, setup)
-            .add_systems(EguiPrimaryContextPass, ui::workspace_ui)
+            .add_systems(
+                EguiPrimaryContextPass,
+                // El hover se publica al FINAL: egui solo conoce sus áreas
+                // una vez declaradas por TODOS los systems de paneles.
+                (ui::workspace_ui, editor_panels::editor_panels, ui::publish_hover).chain(),
+            )
             .add_systems(
                 Update,
                 // Grupos anidados (un tuple de systems admite 20 elementos
@@ -301,6 +314,7 @@ impl Plugin for ClientPlugin {
                         // El editor conmuta ANTES de `view_toggle` para que la
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
+                        editor_ui::editor_tool_switch,
                         view_toggle,
                         // Sobreescribe la órbita de `view_toggle` mientras el
                         // editor está activo (encuadra el papel, no el CP).
@@ -322,6 +336,7 @@ impl Plugin for ClientPlugin {
                         animate_fold,
                         interaction_input,
                         editor_ui::editor_draw_input,
+                        editor_ui::editor_select_input,
                         editor_ui::editor_build,
                         camera_input,
                         sync_camera_transform,
@@ -336,6 +351,7 @@ impl Plugin for ClientPlugin {
                         // toda mutación del sketch del frame (dibujo, borrado,
                         // undo/redo — grupos anteriores) y ANTES de pintarla.
                         editor_ui::editor_live_validation,
+                        editor_ui::editor_selection_prune,
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
