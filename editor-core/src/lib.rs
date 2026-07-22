@@ -23,7 +23,11 @@
 //! - [`import`] — importador `CreasePattern → EditorDocument` (la dirección
 //!   que NO existía): permite editar presets, candidatos del VAE y archivos
 //!   FOLD (6.5) como documentos.
+//! - [`axioms`] — los siete axiomas de Huzita-Justin (O1–O7) como resolvedores
+//!   geométricos puros: las herramientas «plegar A sobre B» del editor generan
+//!   con ellos líneas de REFERENCIA (nunca pliegues), al estilo de ORIPA.
 
+pub mod axioms;
 pub mod document;
 pub mod import;
 pub mod selection;

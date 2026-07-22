@@ -964,3 +964,22 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       arrancar (nunca en silencio); cargar resetea historial + aplica
       ViewPrefs. Serde en editor-core y engine::planar::SegmentAssignment.
       HECHO: 8 tests formats + 121 client, workspace verde, wasm compila.
+- [ ] 6.6 Axiomas de Huzita-Justin (O1–O7). Parte 1 (módulo puro
+      `editor-core::axioms`, 15 tests): los 7 axiomas como resolvedores
+      geométricos cerrados sobre rectas en forma implícita normalizada
+      (`a·x+b·y+c=0`, `a²+b²=1` → distancia con signo, reflexión y bisección
+      triviales). O1/O2/O4/O7 únicos (`Option`); O3 hasta 2 bisectrices (las
+      combinaciones `l1±l2` cubren cruce Y paralelas, la degenerada se
+      descarta sola); O5 hasta 2 (intersección círculo-recta: el pliegue por
+      el pivote conserva la distancia); O6 hasta 3 (tangente común a dos
+      parábolas — la CÚBICA). Decisión O6: en vez de la cúbica simbólica en
+      `tan(θ/2)` (frágil), se plantea la ecuación de eliminación `F(θ)=0` SIN
+      divisiones (se elimina `k` cruzando las dos condiciones de reflexión),
+      se muestrea `θ∈[0,π)`, se acotan cambios de signo, se refina con Newton
+      + bisección de respaldo, y CADA candidata se VALIDA reflejando de
+      verdad `p1→l1` y `p2→l2` (una raíz espuria se filtra por geometría, no
+      por fe en un coeficiente). `clip_to_paper` recorta la recta infinita al
+      contorno para producir el segmento de REFERENCIA. Tests O6 por
+      construcción (pliegue conocido recuperado) y régimen de trisección (3
+      raíces reales). Falta parte 2 (herramientas UI «plegar A sobre B» que
+      insertan las referencias, estilo ORIPA).
