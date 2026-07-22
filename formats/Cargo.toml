@@ -1,0 +1,12 @@
+[package]
+name = "formats"
+version = "0.1.0"
+edition = "2021"
+description = "I/O del editor (Fase 6.5): FOLD 1.2 import/export, export SVG y archivo de proyecto .origami — Rust puro, sin Bevy"
+
+[dependencies]
+engine = { path = "../engine" }
+nalgebra = "0.33"
+editor-core = { path = "../editor-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

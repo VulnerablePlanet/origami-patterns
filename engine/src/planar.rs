@@ -91,7 +91,7 @@ const DEFAULT_TARGET_MAGNITUDE: f64 = std::f64::consts::FRAC_PI_2;
 /// Asignación de un trazo del editor. Montaña/valle/corte: el borde del papel
 /// lo aporta el propio módulo y las aristas `Flat` de triangulación no
 /// existen a este nivel (son internas del engine).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SegmentAssignment {
     /// Línea roja del editor: pliegue hacia arriba, ángulo objetivo negativo.
     Mountain,

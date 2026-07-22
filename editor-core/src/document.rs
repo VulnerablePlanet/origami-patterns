@@ -54,7 +54,7 @@ pub type GroupId = u64;
 pub type GuideId = u64;
 
 /// Geometría + rol de un elemento del documento.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ElementKind {
     /// Pliegue montaña/valle: entra a `planarize` al construir.
     Crease { p1: (f64, f64), p2: (f64, f64), assignment: SegmentAssignment },
@@ -72,7 +72,7 @@ impl ElementKind {
 }
 
 /// Elemento con identidad estable, capa y agrupación opcional.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Element {
     pub id: ElementId,
     pub layer: LayerId,
@@ -81,7 +81,7 @@ pub struct Element {
 }
 
 /// Capa: organización, visibilidad (solo VISTA) y bloqueo (solo EDICIÓN).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Layer {
     pub id: LayerId,
     pub name: String,
@@ -90,7 +90,7 @@ pub struct Layer {
 }
 
 /// Eje de una guía (líneas infinitas arrastradas desde las reglas, 6.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum GuideAxis {
     /// Línea vertical `x = position`.
     Vertical,
@@ -99,7 +99,7 @@ pub enum GuideAxis {
 }
 
 /// Guía de alineación: snapeable, nunca pliega, no pertenece a capas.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Guide {
     pub id: GuideId,
     pub axis: GuideAxis,
@@ -111,7 +111,7 @@ pub struct Guide {
 /// la gramática Miura tienen contorno en zigzag — sin él, "editar presets"
 /// sería mentira). La geometría de borde la resuelve SIEMPRE el engine
 /// (`planarize` / `planarize_with_border`); aquí solo se modela la forma.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Paper {
     /// Papel cuadrado `[0, size]²`.
     Square { size: f64 },
@@ -164,7 +164,7 @@ pub enum DocumentError {
 }
 
 /// Extremo de un elemento segmento (para mover con el ratón o el inspector).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EndpointRef {
     P1,
     P2,
@@ -189,7 +189,13 @@ impl Clipboard {
 }
 
 /// El documento del editor. Ver las decisiones semánticas del módulo.
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Serde (6.5): los campos privados viajan en el archivo de proyecto. Un
+/// documento DESERIALIZADO puede venir de un archivo editado a mano — la
+/// carga de `formats::project` DEBE pasar por [`Self::check_integrity`]
+/// antes de usarlo (los constructores normales garantizan los invariantes;
+/// serde no).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EditorDocument {
     paper: Paper,
     grid_divisions: u32,
@@ -354,6 +360,66 @@ impl EditorDocument {
     /// invisible tampoco se edita: no se muta lo que no se ve).
     pub fn element_editable(&self, e: &Element) -> bool {
         self.layer(e.layer).is_some_and(|l| l.visible && !l.locked)
+    }
+
+    /// Integridad de un documento DESERIALIZADO (6.5): papel válido, rejilla
+    /// ≥1, coordenadas finitas dentro del bounding box, capas/elementos
+    /// coherentes (capa activa existe, cada elemento apunta a capa real,
+    /// IDs sin duplicar y por debajo del contador). `Err` explicable.
+    pub fn check_integrity(&self) -> Result<(), String> {
+        let (w, h) = self.paper.extent();
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err("papel con extensión inválida".to_string());
+        }
+        if let Paper::Polygon { outline } = &self.paper {
+            if outline.len() < 3 {
+                return Err("papel poligonal con menos de 3 esquinas".to_string());
+            }
+            if outline.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+                return Err("papel poligonal con coordenadas no finitas".to_string());
+            }
+        }
+        if self.grid_divisions == 0 {
+            return Err("rejilla con 0 divisiones".to_string());
+        }
+        if self.layers.is_empty() {
+            return Err("documento sin capas".to_string());
+        }
+        if self.layer(self.active_layer).is_none() {
+            return Err("la capa activa no existe".to_string());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for l in &self.layers {
+            if l.id >= self.next_id || !seen.insert(l.id) {
+                return Err(format!("ID de capa inválido o duplicado: {}", l.id));
+            }
+        }
+        for e in &self.elements {
+            if e.id >= self.next_id || !seen.insert(e.id) {
+                return Err(format!("ID de elemento inválido o duplicado: {}", e.id));
+            }
+            if self.layer(e.layer).is_none() {
+                return Err(format!("el elemento {} apunta a una capa inexistente", e.id));
+            }
+            let (p1, p2) = e.kind.endpoints();
+            for (x, y) in [p1, p2] {
+                if !x.is_finite() || !y.is_finite() || x < 0.0 || x > w || y < 0.0 || y > h {
+                    return Err(format!("el elemento {} sale del papel o no es finito", e.id));
+                }
+            }
+            if p1 == p2 {
+                return Err(format!("el elemento {} es degenerado", e.id));
+            }
+        }
+        for g in &self.guides {
+            if g.id >= self.next_id || !seen.insert(g.id) {
+                return Err(format!("ID de guía inválido o duplicado: {}", g.id));
+            }
+            if !g.position.is_finite() {
+                return Err(format!("la guía {} no es finita", g.id));
+            }
+        }
+        Ok(())
     }
 
     // -- inserción -----------------------------------------------------------

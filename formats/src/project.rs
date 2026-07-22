@@ -1,0 +1,180 @@
+//! Archivo de proyecto `.origami` (Fase 6.5): el documento COMPLETO del
+//! editor (capas/grupos/guías/referencias/rejilla/papel) + metadatos +
+//! preferencias de vista, como JSON versionado.
+//!
+//! Decisión (registrada en el plan y el ADR de persistencia): archivos, no
+//! SQLite — `rusqlite` no compila a wasm32 y el flujo diario del proyecto
+//! es el navegador. Este módulo es PURO (string ↔ tipos); dónde vive el
+//! string (archivo con `rfd`, localStorage, descarga) es del adaptador.
+//!
+//! La CARGA re-valida SIEMPRE (`EditorDocument::check_integrity`): serde no
+//! garantiza invariantes y un archivo editado a mano no debe colar
+//! geometría rota (mismo principio que la puerta de validación del 3D).
+
+use editor_core::document::EditorDocument;
+use serde::{Deserialize, Serialize};
+
+/// Versión del formato de proyecto. Se incrementa solo con cambios
+/// incompatibles; la carga rechaza versiones mayores con error explicable.
+pub const PROJECT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectError {
+    Json(String),
+    UnsupportedVersion { found: u32, supported: u32 },
+    CorruptDocument(String),
+}
+
+impl std::fmt::Display for ProjectError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ProjectError::Json(e) => write!(f, "proyecto ilegible: {e}"),
+            ProjectError::UnsupportedVersion { found, supported } => write!(
+                f,
+                "versión de proyecto {found} no soportada (esta build lee hasta la {supported})"
+            ),
+            ProjectError::CorruptDocument(reason) => {
+                write!(f, "documento corrupto en el proyecto: {reason}")
+            }
+        }
+    }
+}
+
+/// Preferencias de vista que viajan con el proyecto (6.4): rectángulo de
+/// zoom/paneo del editor. Opcionales: un proyecto sin vista abre encuadrado.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ViewPrefs {
+    pub center: (f64, f64),
+    pub half_extent: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub version: u32,
+    /// Nombre humano del proyecto (el adaptador suele usar el del archivo).
+    #[serde(default)]
+    pub name: String,
+    pub document: EditorDocument,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewPrefs>,
+}
+
+/// Serializa un proyecto (JSON con indentación, apto para diff/git).
+pub fn save_project(name: &str, document: &EditorDocument, view: Option<ViewPrefs>) -> String {
+    let file = ProjectFile {
+        version: PROJECT_VERSION,
+        name: name.to_string(),
+        document: document.clone(),
+        view,
+    };
+    serde_json::to_string_pretty(&file).expect("estructura serializable por construcción")
+}
+
+/// Carga un proyecto: versión soportada + integridad del documento
+/// OBLIGATORIA. La vista se sanea aparte (una vista rara no corrompe nada:
+/// se descarta y se abre encuadrado).
+pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
+    let mut file: ProjectFile =
+        serde_json::from_str(json).map_err(|e| ProjectError::Json(e.to_string()))?;
+    if file.version > PROJECT_VERSION {
+        return Err(ProjectError::UnsupportedVersion {
+            found: file.version,
+            supported: PROJECT_VERSION,
+        });
+    }
+    file.document.check_integrity().map_err(ProjectError::CorruptDocument)?;
+    if let Some(v) = file.view {
+        let ok = v.center.0.is_finite()
+            && v.center.1.is_finite()
+            && v.half_extent.is_finite()
+            && v.half_extent > 0.0;
+        if !ok {
+            file.view = None;
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::document::{EditorDocument, GuideAxis};
+    use engine::planar::SegmentAssignment;
+
+    fn rich_document() -> EditorDocument {
+        let mut d = EditorDocument::new(2.0, 16).unwrap();
+        let a = d.add_crease((0.7, 0.0), (0.7, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b = d.add_crease((0.0, 0.7), (2.0, 0.7), SegmentAssignment::Valley).unwrap().unwrap();
+        d.add_reference((0.0, 0.0), (2.0, 2.0)).unwrap().unwrap();
+        d.group(&[a, b]).unwrap();
+        let extra = d.add_layer("Detalle");
+        d.set_layer_locked(extra, true).unwrap();
+        d.add_guide(GuideAxis::Vertical, 0.7).unwrap();
+        d
+    }
+
+    /// GARANTIZA el round-trip del proyecto: save → load devuelve un
+    /// documento IGUAL (capas, grupos, guías, rejilla, IDs y contador
+    /// incluidos — el undo posterior a una carga sigue emitiendo IDs
+    /// frescos) y la vista viaja intacta.
+    #[test]
+    fn project_roundtrip_is_identity() {
+        let d = rich_document();
+        let view = Some(ViewPrefs { center: (0.7, 0.7), half_extent: 0.4 });
+        let json = save_project("cruz-descentrada", &d, view);
+        let loaded = load_project(&json).expect("carga");
+        assert_eq!(loaded.version, PROJECT_VERSION);
+        assert_eq!(loaded.name, "cruz-descentrada");
+        assert_eq!(loaded.document, d, "documento bit a bit igual");
+        assert_eq!(loaded.view, view);
+    }
+
+    /// GARANTIZA: versión futura → error tipado; JSON roto → error tipado;
+    /// documento con invariantes rotos (editado a mano) → CorruptDocument,
+    /// jamás un documento inválido en memoria.
+    #[test]
+    fn load_rejects_bad_projects_with_typed_errors() {
+        assert!(matches!(load_project("no json"), Err(ProjectError::Json(_))));
+
+        let d = rich_document();
+        let mut json = save_project("x", &d, None);
+        json = json.replacen("\"version\": 1", "\"version\": 99", 1);
+        assert!(matches!(
+            load_project(&json),
+            Err(ProjectError::UnsupportedVersion { found: 99, .. })
+        ));
+
+        // Rejilla 0 colada a mano: la integridad la caza.
+        let broken = save_project("x", &d, None).replacen(
+            "\"grid_divisions\": 16",
+            "\"grid_divisions\": 0",
+            1,
+        );
+        assert!(matches!(load_project(&broken), Err(ProjectError::CorruptDocument(_))));
+    }
+
+    /// GARANTIZA: una vista no finita se DESCARTA (se abre encuadrado) sin
+    /// tumbar la carga del documento.
+    #[test]
+    fn bad_view_is_dropped_not_fatal() {
+        let d = rich_document();
+        let json = save_project("x", &d, Some(ViewPrefs { center: (0.0, 0.0), half_extent: 1.0 }))
+            .replacen("\"half_extent\": 1.0", "\"half_extent\": -5.0", 1);
+        let loaded = load_project(&json).expect("el documento carga igual");
+        assert_eq!(loaded.view, None);
+    }
+
+    /// GARANTIZA: el documento cargado sigue siendo OPERATIVO — reconstruye
+    /// su CP exactamente igual que el original (la persistencia no toca la
+    /// semántica de build).
+    #[test]
+    fn loaded_document_builds_the_same_cp() {
+        let d = rich_document();
+        let loaded = load_project(&save_project("x", &d, None)).unwrap().document;
+        let a = d.to_crease_pattern().expect("original planariza");
+        let b = loaded.to_crease_pattern().expect("cargado planariza");
+        assert_eq!(a.vertices.len(), b.vertices.len());
+        assert_eq!(a.creases.len(), b.creases.len());
+        assert_eq!(a.faces.len(), b.faces.len());
+    }
+}
