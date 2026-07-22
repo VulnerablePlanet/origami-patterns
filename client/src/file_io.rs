@@ -176,7 +176,7 @@ mod platform {
 /// Adopta un documento cargado por el camino de documento-nuevo del editor:
 /// historial reseteado, selección limpia, vista aplicada (o encuadre).
 #[allow(clippy::too_many_arguments)]
-fn adopt_document(
+pub(crate) fn adopt_document(
     loaded: EditorDocument,
     view_prefs: Option<formats::project::ViewPrefs>,
     document: &mut EditorDocumentRes,

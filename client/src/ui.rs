@@ -88,15 +88,17 @@ pub fn workspace_ui(
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
+    mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
-    menu_bar(ctx, &mut writer, &mut file_action);
+    menu_bar(ctx, &mut writer, &mut file_action, &mut generator);
     actions_panel(ctx, &inference, &editor_feedback, &mut writer);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
+    crate::generators_ui::generator_dialog(ctx, &mut generator);
     Ok(())
 }
 
@@ -164,6 +166,7 @@ fn menu_bar(
     ctx: &egui::Context,
     writer: &mut MessageWriter<UiActionMsg>,
     file_action: &mut crate::file_io::FileActionRes,
+    generator: &mut crate::generators_ui::EditorGeneratorRes,
 ) {
     use crate::file_io::FileAction;
     egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
@@ -185,6 +188,9 @@ fn menu_bar(
                 item(ui, "Exportar FOLD…", FileAction::ExportFold);
                 item(ui, "Exportar SVG…", FileAction::ExportSvg);
             });
+            // Insertar (6.8): generadores paramétricos. Cada entrada abre su
+            // diálogo; la generación real la ejecuta `handle_generator`.
+            crate::generators_ui::insert_menu(ui, generator);
             ui.menu_button("Vista", |ui| {
                 if ui.button("Editor 2D (E)").clicked() {
                     writer.write(UiActionMsg(UiAction::ToggleEditor));

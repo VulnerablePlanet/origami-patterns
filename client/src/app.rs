@@ -19,6 +19,7 @@ use crate::drag::{self, DragFeedback};
 use crate::editor_panels;
 use crate::editor_ui::{self, EditorModeRes};
 use crate::file_io;
+use crate::generators_ui;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
@@ -276,6 +277,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
+            .init_resource::<generators_ui::EditorGeneratorRes>()
             .init_resource::<editor_ui::EditorSelectionRes>()
             .init_resource::<editor_ui::EditorClipboardRes>()
             .init_resource::<editor_ui::EditorSelectGestureRes>()
@@ -381,6 +383,9 @@ impl Plugin for ClientPlugin {
                         // acción de menú pendiente y persisten en background.
                         file_io::handle_file_actions,
                         file_io::autosave_tick,
+                        // Ejecuta la generación pendiente (6.8) y adopta el
+                        // documento resultante (mismo camino que abrir).
+                        generators_ui::handle_generator,
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.

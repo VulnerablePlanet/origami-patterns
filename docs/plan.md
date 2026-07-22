@@ -1021,7 +1021,7 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       global); arrastrar en Seleccionar RE-RESUELVE fijando los extremos
       movidos (`pinned_for_gesture`). HECHO: 21 tests editor-core nuevos +
       formats/client verde, workspace y wasm OK.
-- [ ] 6.8 Generadores. Parte 1 (módulo puro `editor-core::generators`, 8
+- [x] 6.8 Generadores. Parte 1 (módulo puro `editor-core::generators`, 8
       tests): el engine ya tiene la matemática; este módulo la ENVUELVE con
       validación de rangos y entrega un `EditorDocument` EDITABLE (no caja
       negra) — (a) Miura m×n vía `data::grammar::expand` (cols/filas 2..=4);
@@ -1034,5 +1034,13 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       `GeneratorError` para el diálogo (nunca panic). Decisión v1: cada
       generador ADOPTA un documento nuevo (cada patrón define su papel); la
       fusión sobre lienzo existente y el editor de árbol libre + packing_search
-      quedan para después. `data` entra como dep de editor-core. Falta parte 2
-      (menú Insertar → Generador con diálogos egui + adopción).
+      quedan para después. `data` entra como dep de editor-core. Parte 2
+      (client, `generators_ui.rs`): menú «Insertar» en `ui::menu_bar` con los
+      cuatro generadores; cada entrada abre una ventana egui con sus
+      parámetros (DragValue con rangos = los límites del generador) y «Generar»
+      deja la petición pendiente; `handle_generator` (Update) la ejecuta y
+      ADOPTA el documento resultante reusando `file_io::adopt_document` (mismo
+      camino que abrir un proyecto: resetea historial/selección/vista). El
+      error del generador se muestra en la propia ventana (nunca panic).
+      HECHO: 8 tests editor-core nuevos + client/formats verde, workspace y
+      wasm OK.
