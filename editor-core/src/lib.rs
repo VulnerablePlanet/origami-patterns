@@ -27,6 +27,7 @@
 //!   geométricos puros: las herramientas «plegar A sobre B» del editor generan
 //!   con ellos líneas de REFERENCIA (nunca pliegues), al estilo de ORIPA.
 
+pub mod axiom_tool;
 pub mod axioms;
 pub mod document;
 pub mod import;

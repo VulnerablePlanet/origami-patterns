@@ -964,7 +964,7 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       arrancar (nunca en silencio); cargar resetea historial + aplica
       ViewPrefs. Serde en editor-core y engine::planar::SegmentAssignment.
       HECHO: 8 tests formats + 121 client, workspace verde, wasm compila.
-- [ ] 6.6 Axiomas de Huzita-Justin (O1–O7). Parte 1 (módulo puro
+- [x] 6.6 Axiomas de Huzita-Justin (O1–O7). Parte 1 (módulo puro
       `editor-core::axioms`, 15 tests): los 7 axiomas como resolvedores
       geométricos cerrados sobre rectas en forma implícita normalizada
       (`a·x+b·y+c=0`, `a²+b²=1` → distancia con signo, reflexión y bisección
@@ -981,5 +981,15 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       por fe en un coeficiente). `clip_to_paper` recorta la recta infinita al
       contorno para producir el segmento de REFERENCIA. Tests O6 por
       construcción (pliegue conocido recuperado) y régimen de trisección (3
-      raíces reales). Falta parte 2 (herramientas UI «plegar A sobre B» que
-      insertan las referencias, estilo ORIPA).
+      raíces reales). Parte 2 (herramienta UI, `editor_core::axiom_tool` puro
+      con 5 tests + adaptador client): `AxiomTool` es una máquina de estados
+      que cada axioma dirige por su FIRMA (secuencia de punto/recta); el
+      client (`EditorTool::Axiom`, tecla `A`/`UiAction::ToolAxiom`) traduce
+      cada clic a `push_point` (cursor snapeado con el motor completo) o
+      `push_line` (`line_under_cursor`: trazo/guía/BORDE del papel más cercano
+      — plegar por el borde es EL gesto común del origami), y al completar el
+      axioma resuelve, RECORTA cada solución al papel y la inserta como línea
+      de REFERENCIA (nunca pliegue — decisión nº3 del documento), reiniciando
+      para repetir; `Esc` deshace el último clic. Panel egui O1–O7 con prompt
+      del siguiente clic y estado; overlay magenta de los picks en curso.
+      HECHO: 20 tests editor-core nuevos + client verde, workspace y wasm OK.

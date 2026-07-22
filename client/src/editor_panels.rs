@@ -14,12 +14,13 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorClipboardRes, EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes,
-    EditorFocusRes, EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes,
-    EditorSelectionRes, EditorTool, EditorToolRes,
+    EditorAxiomToolRes, EditorClipboardRes, EditorContextMenuRes, EditorDocumentRes,
+    EditorFeedbackRes, EditorFocusRes, EditorHistoryRes, EditorModeRes, EditorPenRes,
+    EditorRejectionRes, EditorSelectionRes, EditorTool, EditorToolRes,
 };
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
+use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::document::{Clipboard, EditorDocument, ElementId, ElementKind};
 use editor_core::selection::Selection2D;
 use engine::planar::SegmentAssignment;
@@ -48,6 +49,7 @@ pub fn editor_panels(
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
+    mut axiom: ResMut<EditorAxiomToolRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -71,6 +73,9 @@ pub fn editor_panels(
             if ui.selectable_label(tool.0 == EditorTool::Draw, "Dibujar (D)").clicked() {
                 writer.write(UiActionMsg(UiAction::ToolDraw));
             }
+            if ui.selectable_label(tool.0 == EditorTool::Axiom, "Axiomas (A)").clicked() {
+                writer.write(UiActionMsg(UiAction::ToolAxiom));
+            }
         });
 
         // Pluma (estado directo, como las teclas M/V/X).
@@ -88,6 +93,15 @@ pub fn editor_panels(
                 pen.0 = SegmentAssignment::Cut;
             }
         });
+
+        // Axiomas de Huzita-Justin (6.6): visible solo con la herramienta
+        // activa. Cambiar de axioma reinicia los picks; el estado y la
+        // geometría son PUROS (editor_core::axiom_tool).
+        if tool.0 == EditorTool::Axiom {
+            ui.add_space(6.0);
+            ui.separator();
+            axiom_panel(ui, &mut axiom);
+        }
 
         // Rejilla configurable (6.4): divisiones del snap. Es estado del
         // documento (viaja con el proyecto en 6.5) y no toca geometría.
@@ -276,6 +290,51 @@ pub fn editor_panels(
         }
     }
     Ok(())
+}
+
+/// Panel de la herramienta de AXIOMAS (6.6): selector O1–O7, prompt del
+/// siguiente clic, deshacer/reiniciar y estado del último resultado. No muta
+/// el documento (la inserción la hace `editor_axiom_input` al completar el
+/// axioma); solo dirige el `AxiomTool` puro.
+fn axiom_panel(ui: &mut egui::Ui, axiom: &mut EditorAxiomToolRes) {
+    ui.label("Axioma");
+    let current = axiom.tool.as_ref().map(|t| t.axiom());
+    ui.horizontal_wrapped(|ui| {
+        for a in Axiom::ALL {
+            if ui
+                .selectable_label(current == Some(a), a.label())
+                .on_hover_text(a.description())
+                .clicked()
+                && current != Some(a)
+            {
+                axiom.tool = Some(AxiomTool::new(a));
+                axiom.status.clear();
+            }
+        }
+    });
+    if let Some(a) = current {
+        ui.weak(a.description());
+    }
+    if let Some(t) = &axiom.tool {
+        ui.add_space(4.0);
+        ui.label(t.prompt());
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("Deshacer clic (Esc)").clicked() {
+            if let Some(t) = axiom.tool.as_mut() {
+                t.undo();
+            }
+        }
+        if ui.button("Reiniciar").clicked() {
+            if let Some(t) = axiom.tool.as_mut() {
+                t.reset();
+            }
+        }
+    });
+    if !axiom.status.is_empty() {
+        ui.weak(&axiom.status);
+    }
 }
 
 /// Inspector de UN elemento: edición numérica de extremos (LA edición

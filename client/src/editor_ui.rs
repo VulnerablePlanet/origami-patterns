@@ -63,6 +63,8 @@ use crate::app::{
 };
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
+use editor_core::axiom_tool::{self, AxiomTool};
+use editor_core::axioms;
 use editor_core::document::{
     Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, DELETE_RADIUS_RATIO,
 };
@@ -114,6 +116,11 @@ const RULER_COLOR: Color = Color::srgb(0.45, 0.45, 0.50);
 /// pequeño y cian, visible sobre cualquier color de pluma.
 const SNAP_INDICATOR_COLOR: Color = Color::srgb(0.30, 0.90, 0.95);
 const SNAP_INDICATOR_RADIUS: f32 = 0.03;
+/// Herramienta de AXIOMAS (6.6): los picks en curso (puntos y rectas elegidos)
+/// en magenta cálido, distinguible de pliegues, guías y snap; el marcador de
+/// punto es una esfera algo mayor que el indicador de snap.
+const AXIOM_PICK_COLOR: Color = Color::srgb(0.95, 0.45, 0.85);
+const AXIOM_PICK_RADIUS: f32 = 0.04;
 
 /// Colores del overlay de validación en vivo (4.2). Rojo = viola Kawasaki
 /// (fallo DURO también en el veredicto completo); naranja = viola solo
@@ -189,16 +196,28 @@ impl Default for EditorPenRes {
 pub struct EditorFeedbackRes(pub BuildFeedback);
 
 /// Herramienta activa del editor (6.3). `Draw` es el comportamiento clásico
-/// de 4.1; `Select` habilita selección, movimiento y el menú contextual.
+/// de 4.1; `Select` habilita selección, movimiento y el menú contextual;
+/// `Axiom` (6.6) construye pliegues por los axiomas de Huzita-Justin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum EditorTool {
     #[default]
     Draw,
     Select,
+    Axiom,
 }
 
 #[derive(Resource, Default)]
 pub struct EditorToolRes(pub EditorTool);
+
+/// Estado de la herramienta de AXIOMAS (6.6): el `AxiomTool` puro en curso
+/// (`None` = ninguno elegido aún) y el estado del último intento, para el
+/// panel. La geometría y la máquina de estados son puras
+/// ([`editor_core::axiom_tool`]); esto solo la aloja en la ECS.
+#[derive(Resource, Default)]
+pub struct EditorAxiomToolRes {
+    pub tool: Option<AxiomTool>,
+    pub status: String,
+}
 
 /// Selección 2D del editor (pura en `editor_core::selection`).
 #[derive(Resource, Default)]
@@ -704,12 +723,14 @@ pub fn editor_tool_switch(
     mut draw_gesture: ResMut<EditorGestureRes>,
     mut select_gesture: ResMut<EditorSelectGestureRes>,
     mut context_menu: ResMut<EditorContextMenuRes>,
+    mut axiom: ResMut<EditorAxiomToolRes>,
 ) {
     let mut requested: Option<EditorTool> = None;
     for msg in actions.read() {
         match msg.0 {
             UiAction::ToolSelect => requested = Some(EditorTool::Select),
             UiAction::ToolDraw => requested = Some(EditorTool::Draw),
+            UiAction::ToolAxiom => requested = Some(EditorTool::Axiom),
             _ => {}
         }
     }
@@ -722,13 +743,100 @@ pub fn editor_tool_switch(
     if keys.just_pressed(KeyCode::KeyD) {
         requested = Some(EditorTool::Draw);
     }
+    if keys.just_pressed(KeyCode::KeyA) {
+        requested = Some(EditorTool::Axiom);
+    }
     if let Some(t) = requested {
         if t != tool.0 {
             tool.0 = t;
             draw_gesture.0 = None;
             select_gesture.0 = None;
             context_menu.0 = None;
+            // Al entrar en Axiomas por primera vez, arranca en O1 (el panel
+            // permite cambiarlo); un axioma ya en curso se conserva.
+            if t == EditorTool::Axiom && axiom.tool.is_none() {
+                axiom.tool = Some(AxiomTool::new(axiom_tool::Axiom::O1));
+            }
         }
+    }
+}
+
+/// Entrada de la herramienta AXIOMAS (6.6), solo asentado en 2D. Cada LMB
+/// aporta la siguiente entrada que el axioma pide: un PUNTO (cursor snapeado
+/// con el motor completo) o una RECTA (la del trazo/guía/borde más cercano,
+/// vía [`axiom_tool::line_under_cursor`]). Al completar el axioma se resuelve
+/// y cada recta solución se recorta al papel y se inserta como REFERENCIA;
+/// luego el axioma se reinicia para repetir. `Esc`/`Retroceso` deshacen el
+/// último clic. El estado y la geometría son PUROS: aquí solo se traduce input.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_axiom_input(
+    mode: Res<EditorModeRes>,
+    tool: Res<EditorToolRes>,
+    transition: Res<ViewTransitionRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    ui_hover: Res<ui::UiHoverRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut axiom: ResMut<EditorAxiomToolRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+) {
+    if !mode.0 || tool.0 != EditorTool::Axiom || !transition.0.is_settled_2d() {
+        return;
+    }
+    let Some(t) = axiom.tool.as_mut() else {
+        return;
+    };
+    // Deshacer el último pick.
+    if keys.just_pressed(KeyCode::Escape) || keys.just_pressed(KeyCode::Backspace) {
+        t.undo();
+        return;
+    }
+    if !buttons.just_pressed(MouseButton::Left) || ui_hover.0 {
+        return;
+    }
+    let (camera, camera_transform) = *camera;
+    let Some(p) = cursor_paper_point(&window, camera, camera_transform) else {
+        return;
+    };
+    let radius = document.0.paper_size() * DELETE_RADIUS_RATIO;
+    let advanced = match t.next_input() {
+        Some(axiom_tool::InputKind::Point) => {
+            let snapped = snapping::snap_point(&document.0, p, &draw_snap_config(&document.0)).point;
+            t.push_point(snapped)
+        }
+        Some(axiom_tool::InputKind::Line) => match axiom_tool::line_under_cursor(&document.0, p, radius)
+        {
+            Some(line) => t.push_line(line),
+            None => false,
+        },
+        None => false,
+    };
+    if !advanced || !t.is_ready() {
+        return;
+    }
+    // Axioma completo: resolver, recortar cada solución al papel e insertarla
+    // como referencia. Se conserva el axioma (picks limpios) para repetir.
+    let outline = document.0.paper_outline();
+    let mut inserted = 0usize;
+    for line in t.solve() {
+        if let Some((a, b)) = axioms::clip_to_paper(line, &outline) {
+            if document.0.add_reference(a, b).ok().flatten().is_some() {
+                inserted += 1;
+            }
+        }
+    }
+    t.reset();
+    axiom.status = if inserted > 0 {
+        format!("{inserted} referencia(s) generada(s)")
+    } else {
+        "Sin solución para esta configuración".to_string()
+    };
+    if inserted > 0 {
+        history.0.push_if_changed(document.0.clone());
+        feedback.0 = BuildFeedback::Idle;
     }
 }
 
@@ -1237,6 +1345,8 @@ pub fn draw_editor(
     selection: Res<EditorSelectionRes>,
     select_gesture: Res<EditorSelectGestureRes>,
     focus: Res<EditorFocusRes>,
+    tool: Res<EditorToolRes>,
+    axiom: Res<EditorAxiomToolRes>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
@@ -1407,6 +1517,33 @@ pub fn draw_editor(
                     SNAP_INDICATOR_RADIUS,
                     SNAP_INDICATOR_COLOR,
                 );
+            }
+        }
+    }
+    // Picks en curso de la herramienta de axiomas (6.6): puntos como esferas,
+    // rectas recortadas al papel. Magenta para no confundirse con pliegues.
+    if tool.0 == EditorTool::Axiom {
+        if let Some(t) = &axiom.tool {
+            let outline = document.0.paper_outline();
+            for pick in t.picks() {
+                match pick {
+                    axiom_tool::Pick::Point(p) => {
+                        gizmos.sphere(
+                            editor::paper_point_to_render(*p),
+                            AXIOM_PICK_RADIUS,
+                            AXIOM_PICK_COLOR,
+                        );
+                    }
+                    axiom_tool::Pick::Line(l) => {
+                        if let Some((a, b)) = axioms::clip_to_paper(*l, &outline) {
+                            gizmos.line(
+                                editor::paper_point_to_render(a),
+                                editor::paper_point_to_render(b),
+                                AXIOM_PICK_COLOR,
+                            );
+                        }
+                    }
+                }
             }
         }
     }

@@ -46,6 +46,10 @@ pub enum UiAction {
     /// Herramienta DIBUJAR del editor (tecla `D`, 6.3): el arrastre crea
     /// trazos con la pluma activa (comportamiento clásico de 4.1).
     ToolDraw,
+    /// Herramienta AXIOMAS del editor (tecla `A`, 6.6): plegado por los
+    /// axiomas de Huzita-Justin (O1–O7); cada click aporta un punto o recta y,
+    /// al completar el axioma, se generan las líneas de REFERENCIA solución.
+    ToolAxiom,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -53,7 +57,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 11] = [
+    pub const ALL: [UiAction; 12] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -64,6 +68,7 @@ impl UiAction {
         UiAction::BuildFromSketch,
         UiAction::ToolSelect,
         UiAction::ToolDraw,
+        UiAction::ToolAxiom,
         UiAction::ToggleHelp,
     ];
 }
@@ -88,6 +93,7 @@ pub const PANEL_BUTTONS: &[ButtonSpec] = &[
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch },
     ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect },
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw },
+    ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom },
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev },
     ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext },
@@ -125,7 +131,7 @@ pub const HELP_LINES: &[&str] = &[
     "Atajos de teclado",
     "",
     "E             Modo editor 2D: disenar el crease pattern",
-    "  D / S       Herramienta: Dibujar / Seleccionar (6.3)",
+    "  D / S / A   Herramienta: Dibujar / Seleccionar / Axiomas",
     "  [Dibujar]",
     "  Arrastrar   BIzq dibuja un trazo (snap: rejilla, extremos,",
     "              cruces, medios, guias y angulos de 22.5)",
@@ -139,6 +145,10 @@ pub const HELP_LINES: &[&str] = &[
     "  BDer        Menu contextual (copiar, pegar, agrupar...)",
     "  Supr        Borra la seleccion",
     "  Ctrl+C/V/D  Copiar / pegar / duplicar la seleccion",
+    "  [Axiomas]   Elige O1..O7 en el panel; clic aporta punto o recta",
+    "              (segun pida el axioma: puntos snapeados, rectas del",
+    "              trazo/guia/borde mas cercano). Al completarse genera",
+    "              la(s) REFERENCIA(s); Esc deshace el ultimo clic.",
     "  Enter       Simular en 3D (valida y carga el patron)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
     "  Rueda       Zoom al cursor; BCen arrastra = paneo; F reencuadra",

@@ -274,6 +274,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
+            .init_resource::<editor_ui::EditorAxiomToolRes>()
             .init_resource::<editor_ui::EditorSelectionRes>()
             .init_resource::<editor_ui::EditorClipboardRes>()
             .init_resource::<editor_ui::EditorSelectGestureRes>()
@@ -359,6 +360,7 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_guide_input,
                         editor_ui::editor_draw_input,
                         editor_ui::editor_select_input,
+                        editor_ui::editor_axiom_input,
                         editor_ui::editor_build,
                         camera_input,
                         sync_camera_transform,
