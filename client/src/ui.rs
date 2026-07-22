@@ -25,7 +25,7 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
-use crate::editor_ui::{EditorFeedbackRes, EditorModeRes, EditorPenRes};
+use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::ui_panel::{self, HelpOverlay, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -52,6 +52,28 @@ pub struct HelpOverlayRes(pub HelpOverlay);
 #[derive(Resource, Default)]
 pub struct UiHoverRes(pub bool);
 
+/// Command palette (Ctrl+K, 6.4): estado de la ventana de comandos. Es otra
+/// cara del MISMO catálogo (`ui_panel::palette_matches`): cada entrada emite
+/// el mismo `UiActionMsg` que su botón/tecla.
+#[derive(Resource, Default)]
+pub struct CommandPaletteRes {
+    pub open: bool,
+    pub query: String,
+}
+
+/// Ctrl+K alterna el palette (abre limpio). Sin gates: los comandos deben
+/// poder invocarse desde cualquier vista.
+pub fn command_palette_toggle(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut palette: ResMut<CommandPaletteRes>,
+) {
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if ctrl && keys.just_pressed(KeyCode::KeyK) {
+        palette.open = !palette.open;
+        palette.query.clear();
+    }
+}
+
 /// Pinta el workspace completo (menú, panel de acciones, barra de estado,
 /// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
 #[allow(clippy::too_many_arguments)]
@@ -61,16 +83,64 @@ pub fn workspace_ui(
     editor_feedback: Res<EditorFeedbackRes>,
     editor_mode: Res<EditorModeRes>,
     pen: Res<EditorPenRes>,
+    cursor: Res<EditorCursorRes>,
     mut overlay: ResMut<HelpOverlayRes>,
+    mut palette: ResMut<CommandPaletteRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
     menu_bar(ctx, &mut writer);
     actions_panel(ctx, &inference, &editor_feedback, &mut writer);
-    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen);
+    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor);
     help_window(ctx, &mut overlay.0);
+    palette_window(ctx, &mut palette, &mut writer);
     Ok(())
+}
+
+/// Ventana del command palette (Ctrl+K): buscador + catálogo filtrado.
+/// `Enter` ejecuta la primera coincidencia; `Esc` cierra.
+fn palette_window(
+    ctx: &egui::Context,
+    palette: &mut CommandPaletteRes,
+    writer: &mut MessageWriter<UiActionMsg>,
+) {
+    if !palette.open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        palette.open = false;
+        return;
+    }
+    let mut close = false;
+    egui::Window::new("Comandos")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+        .show(ctx, |ui| {
+            let response = ui.add(
+                egui::TextEdit::singleline(&mut palette.query)
+                    .hint_text("escribe un comando…")
+                    .desired_width(280.0),
+            );
+            response.request_focus();
+            let matches = ui_panel::palette_matches(&palette.query);
+            let run_first = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            for (i, spec) in matches.iter().enumerate() {
+                let hit = ui.selectable_label(false, spec.label).clicked()
+                    || (run_first && i == 0);
+                if hit {
+                    writer.write(UiActionMsg(spec.action));
+                    close = true;
+                }
+            }
+            if matches.is_empty() {
+                ui.weak("sin coincidencias");
+            }
+        });
+    if close {
+        palette.open = false;
+    }
 }
 
 /// Publica [`UiHoverRes`] al FINAL del pass de egui (encadenado tras TODOS
@@ -155,11 +225,17 @@ fn status_bar(
     editor_feedback: &EditorFeedbackRes,
     editor_mode: &EditorModeRes,
     pen: &EditorPenRes,
+    cursor: &EditorCursorRes,
 ) {
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
             if editor_mode.0 {
+                // Lectura en vivo del cursor (6.4): la regla más útil.
+                if let Some((x, y)) = cursor.0 {
+                    ui.separator();
+                    ui.monospace(format!("({x:.3}, {y:.3})"));
+                }
                 ui.separator();
                 let (label, color) = match pen.0 {
                     SegmentAssignment::Mountain => ("Pluma: montaña", egui::Color32::from_rgb(217, 64, 51)),

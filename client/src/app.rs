@@ -279,6 +279,11 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorContextMenuRes>()
             .init_resource::<editor_ui::EditorRejectionRes>()
             .init_resource::<editor_ui::EditorFocusRes>()
+            .init_resource::<editor_ui::EditorViewRes>()
+            .init_resource::<editor_ui::EditorGuideGestureRes>()
+            .init_resource::<editor_ui::EditorPanGestureRes>()
+            .init_resource::<editor_ui::EditorCursorRes>()
+            .init_resource::<ui::CommandPaletteRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
@@ -315,6 +320,7 @@ impl Plugin for ClientPlugin {
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
                         editor_ui::editor_tool_switch,
+                        ui::command_palette_toggle,
                         view_toggle,
                         // Sobreescribe la órbita de `view_toggle` mientras el
                         // editor está activo (encuadra el papel, no el CP).
@@ -335,6 +341,10 @@ impl Plugin for ClientPlugin {
                         fold_scroll,
                         animate_fold,
                         interaction_input,
+                        // La vista y las GUÍAS van antes que las herramientas:
+                        // el gesto de guía reclama el LMB (6.4).
+                        editor_ui::editor_view_input,
+                        editor_ui::editor_guide_input,
                         editor_ui::editor_draw_input,
                         editor_ui::editor_select_input,
                         editor_ui::editor_build,

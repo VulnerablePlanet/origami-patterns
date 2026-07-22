@@ -106,6 +106,18 @@ pub fn generate_button_enabled(inference_loading: bool) -> bool {
     input_map::generate_requested(true, inference_loading)
 }
 
+/// Filtro del COMMAND PALETTE (Ctrl+K, 6.4): botones del catálogo cuya
+/// etiqueta contiene la consulta (sin distinguir mayúsculas; consulta vacía
+/// = catálogo entero). El palette es otra CARA del mismo catálogo: emite el
+/// mismo `UiAction` que el botón/tecla — un camino por acción, como siempre.
+pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
+    let q = query.trim().to_ascii_lowercase();
+    PANEL_BUTTONS
+        .iter()
+        .filter(|spec| q.is_empty() || spec.label.to_ascii_lowercase().contains(&q))
+        .collect()
+}
+
 /// Contenido estático del overlay de ayuda (tecla `H` o botón "?"), en ASCII
 /// puro (ver [`PANEL_BUTTONS`]). Es la cara HUMANA del mapa de atajos; la
 /// referencia técnica sigue siendo la tabla del doc-comment de `input_map`.
@@ -129,6 +141,10 @@ pub const HELP_LINES: &[&str] = &[
     "  Ctrl+C/V/D  Copiar / pegar / duplicar la seleccion",
     "  Enter       Simular en 3D (valida y carga el patron)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
+    "  Rueda       Zoom al cursor; BCen arrastra = paneo; F reencuadra",
+    "  Bordes      Arrastra desde la banda de regla para crear una GUIA",
+    "              (snapeable; soltarla fuera del papel la elimina)",
+    "  Ctrl+K      Paleta de comandos (todas las acciones, filtrables)",
     "  (en vivo)   Vertice verde: pliega plano en local (Kawasaki +",
     "              Maekawa + Big-Little-Big y crimp).",
     "              Rojo: viola Kawasaki (ningun M/V lo salva).",
@@ -239,6 +255,20 @@ mod tests {
         }
         assert!(generate_button_enabled(false), "sin petición en vuelo: habilitado");
         assert!(!generate_button_enabled(true), "con petición en vuelo: deshabilitado");
+    }
+
+    /// GARANTIZA (6.4): el palette filtra por subcadena sin distinguir
+    /// mayúsculas, vacío devuelve el catálogo entero, y sin coincidencias
+    /// devuelve vacío (nunca inventa acciones).
+    #[test]
+    fn palette_filters_the_catalog() {
+        assert_eq!(palette_matches("").len(), PANEL_BUTTONS.len());
+        let sim = palette_matches("SIMULAR");
+        assert_eq!(sim.len(), 1);
+        assert_eq!(sim[0].action, UiAction::BuildFromSketch);
+        assert!(palette_matches("xyzzy").is_empty());
+        let candidato = palette_matches("candidato");
+        assert_eq!(candidato.len(), 2, "anterior y siguiente");
     }
 
     /// GARANTIZA: el overlay de ayuda nace oculto y `toggle` alterna ida y

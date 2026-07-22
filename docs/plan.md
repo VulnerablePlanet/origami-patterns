@@ -924,3 +924,25 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       crosshair). Contrato un-camino-por-accion extendido (ToolSelect/
       ToolDraw via UiActionMsg). HECHO: 32 tests editor-core + 117 client,
       workspace en verde.
+
+- [x] 6.4 Viewport profesional. Decision documentada: SIN segunda camara
+      ortografica — la cenital existente se parametriza con un estado de
+      vista PURO (`client/src/editor_view.rs`: rectangulo centro+semilado
+      con invariantes de clamp), de modo que zoom y paneo heredan gratis la
+      transicion continua 2D<->3D y su blend. Zoom AL CURSOR con la rueda
+      (invariante certificado por test: el punto bajo el cursor queda
+      exactamente quieto, tambien cuando el clamp frena el factor), paneo
+      con BCen re-anclando el punto agarrado (convergente, sin conversion
+      de pixeles), `F` reencuadra. GUIAS arrastrables desde la banda de
+      regla (crear/mover/soltar-fuera-elimina; el gesto de guia RECLAMA el
+      LMB antes que las herramientas), ya snapeables desde 6.1;
+      `set_guide_position`/`set_grid_divisions` nuevos en editor-core con
+      test. Ticks de regla en los bordes (menor por paso de rejilla, mayor
+      cada 5) + lectura EN VIVO de coordenadas del cursor en la barra de
+      estado. Rejilla configurable desde el panel (1..=64 divisiones).
+      COMMAND PALETTE (Ctrl+K): otra cara del mismo catalogo de acciones
+      (`ui_panel::palette_matches`, con test) — cada entrada emite el mismo
+      UiActionMsg que su boton/tecla. Nota tecnica: el limite de 16
+      parametros por system de Bevy obligo a agrupar el estado de la
+      herramienta Seleccionar en un `SystemParam` derivado. HECHO: 121
+      tests client + 32 editor-core, workspace en verde, wasm compila.

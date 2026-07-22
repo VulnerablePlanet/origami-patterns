@@ -301,6 +301,16 @@ impl EditorDocument {
         self.paper_size() / f64::from(self.grid_divisions)
     }
 
+    /// Reconfigura la rejilla (6.4). La rejilla es ayuda de HERRAMIENTA: no
+    /// toca la geometría existente. 0 divisiones no es una rejilla.
+    pub fn set_grid_divisions(&mut self, divisions: u32) -> Result<(), String> {
+        if divisions == 0 {
+            return Err("la rejilla de snap necesita al menos 1 división".to_string());
+        }
+        self.grid_divisions = divisions;
+        Ok(())
+    }
+
     /// Elementos en orden de creación (IDs crecientes).
     pub fn elements(&self) -> &[Element] {
         &self.elements
@@ -842,6 +852,26 @@ impl EditorDocument {
         Some(id)
     }
 
+    /// Mueve una guía (arrastre desde la regla, 6.4). Posición no finita →
+    /// `InvalidGeometry`; se recorta al eje que la guía fija.
+    pub fn set_guide_position(&mut self, id: GuideId, position: f64) -> Result<(), DocumentError> {
+        if !position.is_finite() {
+            return Err(DocumentError::InvalidGeometry);
+        }
+        let (w, h) = self.paper.extent();
+        match self.guides.iter_mut().find(|g| g.id == id) {
+            Some(g) => {
+                let limit = match g.axis {
+                    GuideAxis::Vertical => w,
+                    GuideAxis::Horizontal => h,
+                };
+                g.position = position.clamp(0.0, limit);
+                Ok(())
+            }
+            None => Err(DocumentError::NotFound),
+        }
+    }
+
     pub fn remove_guide(&mut self, id: GuideId) -> Result<(), DocumentError> {
         let before = self.guides.len();
         self.guides.retain(|g| g.id != id);
@@ -1061,15 +1091,25 @@ mod tests {
     }
 
     /// GARANTIZA: guías — inserción validada (no finito = sin efecto),
-    /// recorte al papel, borrado por ID.
+    /// recorte al papel, movimiento validado (6.4) y borrado por ID.
     #[test]
     fn guides_lifecycle() {
         let mut d = doc();
         assert_eq!(d.add_guide(GuideAxis::Vertical, f64::NAN), None);
         let g = d.add_guide(GuideAxis::Horizontal, 5.0).unwrap();
         assert_eq!(d.guides()[0].position, 2.0, "recortada al papel");
+        d.set_guide_position(g, 0.75).unwrap();
+        assert_eq!(d.guides()[0].position, 0.75);
+        assert_eq!(d.set_guide_position(g, f64::NAN), Err(DocumentError::InvalidGeometry));
+        d.set_guide_position(g, -3.0).unwrap();
+        assert_eq!(d.guides()[0].position, 0.0, "el movimiento también recorta");
         d.remove_guide(g).unwrap();
         assert_eq!(d.remove_guide(g), Err(DocumentError::NotFound));
+        assert_eq!(d.set_guide_position(g, 1.0), Err(DocumentError::NotFound));
+        // La rejilla es reconfigurable (6.4) y validada.
+        assert!(d.set_grid_divisions(0).is_err());
+        d.set_grid_divisions(16).unwrap();
+        assert_eq!(d.grid_step(), 0.125);
     }
 
     /// GARANTIZA el roundtrip estructural heredado de 4.1: la cruz M/V

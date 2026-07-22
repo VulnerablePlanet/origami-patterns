@@ -89,6 +89,21 @@ pub fn editor_panels(
             }
         });
 
+        // Rejilla configurable (6.4): divisiones del snap. Es estado del
+        // documento (viaja con el proyecto en 6.5) y no toca geometría.
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label("Rejilla");
+            let mut divisions = document.0.grid_divisions();
+            if ui
+                .add(egui::DragValue::new(&mut divisions).range(1..=64).suffix(" div"))
+                .changed()
+                && document.0.set_grid_divisions(divisions).is_ok()
+            {
+                mutated = true;
+            }
+        });
+
         // Capas.
         ui.add_space(6.0);
         ui.separator();

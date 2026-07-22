@@ -1,0 +1,156 @@
+//! Estado PURO de la vista 2D del editor (Fase 6.4): zoom y paneo.
+//!
+//! Decisión de arquitectura (documentada también en `docs/plan.md`): el
+//! editor NO monta una segunda cámara ortográfica. La cámara cenital
+//! existente (la misma de la transición 2D↔3D de `view_transition`, que ya
+//! interpola continuamente al pulsar Tab/E) se parametriza con este estado:
+//! un RECTÁNGULO DE VISTA (centro + semiextensión) sobre el plano del papel.
+//! `editor_camera` encuadra ese rectángulo con `top_down_orbit`, así que el
+//! zoom/paneo hereda gratis la máquina de transición y el blend. Una cámara
+//! ortográfica de verdad rompería esa continuidad por pureza técnica sin
+//! beneficio visible a estas escalas.
+//!
+//! Invariantes: la semiextensión vive en `[min_half, max_half]` (derivadas
+//! del papel: nunca un zoom infinito ni perderse a kilómetros) y el centro
+//! se recorta a la extensión del papel (el papel nunca sale del todo de la
+//! vista). El ZOOM AL CURSOR conserva el punto del papel bajo el cursor:
+//! `center' = cursor + (center − cursor) · factor`.
+
+/// Factor de zoom por línea de rueda (multiplicativo; <1 acerca).
+pub const ZOOM_PER_LINE: f64 = 0.9;
+/// Semiextensión mínima como fracción del lado (zoom máximo 50×).
+const MIN_HALF_RATIO: f64 = 0.02;
+/// Semiextensión máxima como múltiplo del lado (alejarse hasta 1.5×).
+const MAX_HALF_RATIO: f64 = 1.5;
+/// Margen del encuadre inicial alrededor del papel (mismo aire que el
+/// encuadre clásico del modo editor).
+const RESET_MARGIN: f64 = 1.1;
+
+/// Rectángulo de vista sobre el papel: centro + semiextensión (cuadrado).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EditorView {
+    pub center: (f64, f64),
+    pub half_extent: f64,
+}
+
+impl EditorView {
+    /// Vista inicial: el papel entero encuadrado con margen.
+    pub fn reset(paper_extent: (f64, f64)) -> Self {
+        let half = paper_extent.0.max(paper_extent.1) * 0.5;
+        EditorView {
+            center: (paper_extent.0 * 0.5, paper_extent.1 * 0.5),
+            half_extent: half * RESET_MARGIN,
+        }
+    }
+
+    fn clamp(mut self, paper_extent: (f64, f64)) -> Self {
+        let side = paper_extent.0.max(paper_extent.1);
+        self.half_extent = self
+            .half_extent
+            .clamp(side * MIN_HALF_RATIO, side * MAX_HALF_RATIO);
+        self.center.0 = self.center.0.clamp(0.0, paper_extent.0);
+        self.center.1 = self.center.1.clamp(0.0, paper_extent.1);
+        self
+    }
+
+    /// Zoom multiplicativo CONSERVANDO el punto del papel bajo el cursor
+    /// (`factor` < 1 acerca). Cursor no finito ⇒ zoom al centro.
+    pub fn zoom_at(self, cursor: (f64, f64), factor: f64, paper_extent: (f64, f64)) -> Self {
+        let factor = if factor.is_finite() && factor > 0.0 { factor } else { 1.0 };
+        let cursor = if cursor.0.is_finite() && cursor.1.is_finite() {
+            cursor
+        } else {
+            self.center
+        };
+        // Nuevo semilado primero: si el clamp lo frena, el centro se deriva
+        // del factor REALMENTE aplicado (el cursor sigue quieto de verdad).
+        let side = paper_extent.0.max(paper_extent.1);
+        let new_half = (self.half_extent * factor)
+            .clamp(side * MIN_HALF_RATIO, side * MAX_HALF_RATIO);
+        let applied = new_half / self.half_extent;
+        EditorView {
+            center: (
+                cursor.0 + (self.center.0 - cursor.0) * applied,
+                cursor.1 + (self.center.1 - cursor.1) * applied,
+            ),
+            half_extent: new_half,
+        }
+        .clamp(paper_extent)
+    }
+
+    /// Paneo en coordenadas de papel.
+    pub fn pan(self, delta: (f64, f64), paper_extent: (f64, f64)) -> Self {
+        EditorView {
+            center: (self.center.0 + delta.0, self.center.1 + delta.1),
+            half_extent: self.half_extent,
+        }
+        .clamp(paper_extent)
+    }
+
+    /// Esquinas del rectángulo de vista (para encuadrar la cámara).
+    pub fn corners(&self) -> [(f64, f64); 4] {
+        let (cx, cy) = self.center;
+        let h = self.half_extent;
+        [(cx - h, cy - h), (cx + h, cy - h), (cx + h, cy + h), (cx - h, cy + h)]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAPER: (f64, f64) = (2.0, 2.0);
+
+    /// GARANTIZA: el reset encuadra el papel entero con margen, centrado.
+    #[test]
+    fn reset_frames_paper_with_margin() {
+        let v = EditorView::reset(PAPER);
+        assert_eq!(v.center, (1.0, 1.0));
+        assert!((v.half_extent - 1.1).abs() < 1e-12);
+    }
+
+    /// GARANTIZA el invariante del zoom al cursor: el punto del papel bajo
+    /// el cursor queda EXACTAMENTE quieto (misma posición relativa en la
+    /// vista antes y después), y los límites de zoom frenan sin mentir.
+    #[test]
+    fn zoom_at_cursor_keeps_cursor_point_fixed() {
+        let v = EditorView::reset(PAPER);
+        let cursor = (0.5, 1.5);
+        let z = v.zoom_at(cursor, 0.8, PAPER);
+        // Posición relativa del cursor en la vista: (cursor - (center - half)) / (2·half).
+        let rel = |view: &EditorView| {
+            (
+                (cursor.0 - (view.center.0 - view.half_extent)) / (2.0 * view.half_extent),
+                (cursor.1 - (view.center.1 - view.half_extent)) / (2.0 * view.half_extent),
+            )
+        };
+        let (before, after) = (rel(&v), rel(&z));
+        assert!((before.0 - after.0).abs() < 1e-12);
+        assert!((before.1 - after.1).abs() < 1e-12);
+        assert!(z.half_extent < v.half_extent, "factor < 1 acerca");
+
+        // Zoom máximo: la semiextensión se frena en el mínimo y no sigue.
+        let mut deep = v;
+        for _ in 0..200 {
+            deep = deep.zoom_at(cursor, 0.5, PAPER);
+        }
+        assert!((deep.half_extent - 2.0 * 0.02).abs() < 1e-12, "clamp de zoom máximo");
+        // Entradas basura: ni NaN ni pánico.
+        let junk = v.zoom_at((f64::NAN, 0.0), f64::INFINITY, PAPER);
+        assert!(junk.half_extent.is_finite() && junk.center.0.is_finite());
+    }
+
+    /// GARANTIZA: el paneo se recorta a la extensión del papel (el papel
+    /// nunca se pierde de vista) y conserva el zoom.
+    #[test]
+    fn pan_clamps_to_paper() {
+        let v = EditorView::reset(PAPER);
+        let p = v.pan((100.0, -100.0), PAPER);
+        assert_eq!(p.center, (2.0, 0.0), "recortado a la esquina");
+        assert_eq!(p.half_extent, v.half_extent);
+        // Las esquinas de la vista son coherentes con centro ± semiextensión.
+        let c = p.corners();
+        assert_eq!(c[0], (2.0 - p.half_extent, -p.half_extent));
+        assert_eq!(c[2], (2.0 + p.half_extent, p.half_extent));
+    }
+}

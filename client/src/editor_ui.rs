@@ -52,6 +52,7 @@
 //! honesto (checks locales OK ≠ patrón construible: el detector 1-GDL solo
 //! certifica tiras) está documentado en `editor_validation` y en la ayuda.
 
+use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 
@@ -105,6 +106,10 @@ const RUBBER_BAND_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
 /// Crosshair del foco del diálogo de violaciones.
 const FOCUS_COLOR: Color = Color::srgb(1.0, 0.35, 0.85);
 const FOCUS_RADIUS: f32 = 0.07;
+/// Guías (6.4): cian translúcido tenue (referencia, no geometría).
+const GUIDE_COLOR: Color = Color::srgba(0.30, 0.80, 0.90, 0.7);
+/// Ticks de regla en los bordes del papel.
+const RULER_COLOR: Color = Color::srgb(0.45, 0.45, 0.50);
 /// Indicador del snap de objeto/ángulo capturado por el preview (6.1):
 /// pequeño y cian, visible sobre cualquier color de pluma.
 const SNAP_INDICATOR_COLOR: Color = Color::srgb(0.30, 0.90, 0.95);
@@ -240,6 +245,33 @@ pub struct EditorRejectionRes(pub Option<RejectionInfo>);
 #[derive(Resource, Default)]
 pub struct EditorFocusRes(pub Option<(f64, f64)>);
 
+/// Vista 2D del editor (pura en `editor_view`): `None` hasta la primera
+/// entrada al modo editor (se inicializa con el reset del papel actual).
+#[derive(Resource, Default)]
+pub struct EditorViewRes(pub Option<crate::editor_view::EditorView>);
+
+/// Gesto de guía en curso (6.4): arrastre de una guía existente o recién
+/// creada desde la banda de regla. Mientras existe, las herramientas NO
+/// procesan el LMB (el gesto de guía reclama el puntero).
+#[derive(Debug, Clone, Copy)]
+pub struct GuideDrag {
+    pub id: editor_core::document::GuideId,
+}
+
+#[derive(Resource, Default)]
+pub struct EditorGuideGestureRes(pub Option<GuideDrag>);
+
+/// Paneo con MMB en curso: punto de papel agarrado (el paneo lo re-ancla
+/// bajo el cursor cada frame — convergente y exacto, sin conversión de
+/// píxeles).
+#[derive(Resource, Default)]
+pub struct EditorPanGestureRes(pub Option<(f64, f64)>);
+
+/// Posición del cursor sobre el papel este frame (lectura en vivo de la
+/// barra de estado — la "regla" más útil es saber dónde estás).
+#[derive(Resource, Default)]
+pub struct EditorCursorRes(pub Option<(f64, f64)>);
+
 /// Estado de la validación EN VIVO (4.2), cacheado junto al sketch para el
 /// que se calculó: [`editor_live_validation`] solo recalcula cuando el
 /// documento cambia de verdad (comparación exacta contra la copia — un
@@ -320,33 +352,207 @@ pub fn editor_toggle(
     }
 }
 
-/// Cámara del modo editor: cenital encuadrando el PAPEL del sketch (no el
-/// layout del CP, que es lo que encuadra `view_toggle`). Corre DESPUÉS de
-/// `view_toggle` y sobreescribe su órbita mientras el editor está activo,
-/// con el mismo contrato de mezcla (blend 0 ⇒ cámara 3D guardada exacta).
+/// Cámara del modo editor: cenital encuadrando el RECTÁNGULO DE VISTA del
+/// editor (6.4: zoom/paneo puros en `editor_view`; antes encuadraba el papel
+/// fijo). Corre DESPUÉS de `view_toggle` y sobreescribe su órbita mientras
+/// el editor está activo, con el mismo contrato de mezcla (blend 0 ⇒ cámara
+/// 3D guardada exacta) — el zoom hereda gratis la transición 2D↔3D.
 pub fn editor_camera(
     mode: Res<EditorModeRes>,
     transition: Res<ViewTransitionRes>,
     saved: Res<SavedOrbitRes>,
     document: Res<EditorDocumentRes>,
     camera: Single<&Projection, With<Camera3d>>,
+    mut view: ResMut<EditorViewRes>,
     mut orbit: ResMut<OrbitRes>,
 ) {
     if !mode.0 {
         return;
     }
+    let v = *view
+        .0
+        .get_or_insert_with(|| crate::editor_view::EditorView::reset(document.0.paper_extent()));
     let base = saved.0.unwrap_or(orbit.0);
     let (fov_y, aspect) = perspective_params(&camera);
-    // Contorno real del papel (cuadrado o poligonal, 6.1): el encuadre
-    // cenital abarca todas sus esquinas.
-    let corners: Vec<_> = document
-        .0
-        .paper_outline()
+    let corners: Vec<_> = v
+        .corners()
         .into_iter()
         .map(editor::paper_point_to_render)
         .collect();
     let top = view_transition::top_down_orbit(&corners, base.yaw, fov_y, aspect);
     orbit.0 = view_transition::blend_orbit(&base, &top, transition.0.blend());
+}
+
+/// Entrada de VISTA del editor (6.4), asentado en 2D: rueda = zoom al cursor
+/// (una línea = un factor), MMB arrastra = paneo (re-anclando el punto de
+/// papel agarrado bajo el cursor — convergente), `F` = reencuadrar el papel.
+/// También publica la lectura en vivo del cursor para la barra de estado.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_view_input(
+    mode: Res<EditorModeRes>,
+    transition: Res<ViewTransitionRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    scroll: Res<AccumulatedMouseScroll>,
+    ui_hover: Res<ui::UiHoverRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    document: Res<EditorDocumentRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut pan: ResMut<EditorPanGestureRes>,
+    mut cursor_out: ResMut<EditorCursorRes>,
+) {
+    if !mode.0 || !transition.0.is_settled_2d() {
+        pan.0 = None;
+        cursor_out.0 = None;
+        return;
+    }
+    let (camera, camera_transform) = *camera;
+    let cursor = cursor_paper_point(&window, camera, camera_transform);
+    cursor_out.0 = cursor;
+    let extent = document.0.paper_extent();
+    let Some(v) = view.0 else {
+        return;
+    };
+
+    // Zoom al cursor con la rueda (en el editor no hay plegado que la use;
+    // `fold_scroll` está gateado a 3D asentado).
+    if scroll.delta.y != 0.0 && !ui_hover.0 {
+        let factor = crate::editor_view::ZOOM_PER_LINE.powf(f64::from(scroll.delta.y));
+        let target = cursor.unwrap_or(v.center);
+        view.0 = Some(v.zoom_at(target, factor, extent));
+    }
+
+    // Paneo con MMB: re-ancla el punto agarrado bajo el cursor.
+    if buttons.just_pressed(MouseButton::Middle) && !ui_hover.0 {
+        pan.0 = cursor;
+    }
+    if buttons.pressed(MouseButton::Middle) {
+        if let (Some(grab), Some(now), Some(current)) = (pan.0, cursor, view.0) {
+            view.0 = Some(current.pan((grab.0 - now.0, grab.1 - now.1), extent));
+        }
+    } else if pan.0.is_some() {
+        pan.0 = None;
+    }
+
+    // `F`: reencuadre del papel (mismo gesto que el encuadre 3D).
+    if keys.just_pressed(KeyCode::KeyF) {
+        view.0 = Some(crate::editor_view::EditorView::reset(extent));
+    }
+}
+
+/// Ancho de la banda de regla alrededor del papel (fracción del lado): un
+/// arrastre que EMPIEZA ahí crea una guía (vertical desde la banda
+/// izquierda/derecha, horizontal desde la superior/inferior).
+const RULER_BAND_RATIO: f64 = 0.06;
+
+/// Entrada de GUÍAS (6.4), ANTES de las herramientas en la cadena: arrastrar
+/// desde la banda de regla crea una guía; arrastrar una guía existente la
+/// mueve; soltarla fuera del papel la elimina. Mientras hay gesto de guía,
+/// las herramientas no ven el LMB (reclamo del puntero).
+#[allow(clippy::too_many_arguments)]
+pub fn editor_guide_input(
+    mode: Res<EditorModeRes>,
+    transition: Res<ViewTransitionRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    ui_hover: Res<ui::UiHoverRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut gesture: ResMut<EditorGuideGestureRes>,
+    mut history: ResMut<EditorHistoryRes>,
+) {
+    use editor_core::document::GuideAxis;
+    if !mode.0 || !transition.0.is_settled_2d() {
+        gesture.0 = None;
+        return;
+    }
+    let (camera, camera_transform) = *camera;
+    let Some(p) = cursor_paper_point(&window, camera, camera_transform) else {
+        return;
+    };
+    let (w, h) = document.0.paper_extent();
+    let side = w.max(h);
+    let band = side * RULER_BAND_RATIO;
+    let grab_radius = side * DELETE_RADIUS_RATIO;
+
+    if buttons.just_pressed(MouseButton::Left) && !ui_hover.0 {
+        // 1. Guía existente bajo el cursor (solo si el cursor está sobre el
+        //    papel o su banda — lejos no se pesca nada).
+        let existing = document
+            .0
+            .guides()
+            .iter()
+            .filter(|g| {
+                let d = match g.axis {
+                    GuideAxis::Vertical => (p.0 - g.position).abs(),
+                    GuideAxis::Horizontal => (p.1 - g.position).abs(),
+                };
+                d <= grab_radius
+            })
+            .min_by(|a, b| {
+                let da = match a.axis {
+                    GuideAxis::Vertical => (p.0 - a.position).abs(),
+                    GuideAxis::Horizontal => (p.1 - a.position).abs(),
+                };
+                let db = match b.axis {
+                    GuideAxis::Vertical => (p.0 - b.position).abs(),
+                    GuideAxis::Horizontal => (p.1 - b.position).abs(),
+                };
+                da.partial_cmp(&db).unwrap()
+            })
+            .map(|g| g.id);
+        if let Some(id) = existing {
+            gesture.0 = Some(GuideDrag { id });
+            return;
+        }
+        // 2. Banda de regla: crear guía nueva. Bandas verticales (izquierda/
+        //    derecha del papel) crean guía VERTICAL; horizontales, HORIZONTAL.
+        let in_x_band = (p.0 < 0.0 && p.0 >= -band) || (p.0 > w && p.0 <= w + band);
+        let in_y_band = (p.1 < 0.0 && p.1 >= -band) || (p.1 > h && p.1 <= h + band);
+        let axis = if in_x_band && !in_y_band {
+            Some(GuideAxis::Vertical)
+        } else if in_y_band && !in_x_band {
+            Some(GuideAxis::Horizontal)
+        } else {
+            None
+        };
+        if let Some(axis) = axis {
+            let pos = match axis {
+                GuideAxis::Vertical => p.0,
+                GuideAxis::Horizontal => p.1,
+            };
+            if let Some(id) = document.0.add_guide(axis, pos) {
+                gesture.0 = Some(GuideDrag { id });
+            }
+        }
+        return;
+    }
+
+    if buttons.pressed(MouseButton::Left) {
+        if let Some(drag) = gesture.0 {
+            if let Some(axis) = document.0.guides().iter().find(|g| g.id == drag.id).map(|g| g.axis)
+            {
+                let pos = match axis {
+                    GuideAxis::Vertical => p.0,
+                    GuideAxis::Horizontal => p.1,
+                };
+                let _ = document.0.set_guide_position(drag.id, pos);
+            }
+        }
+        return;
+    }
+
+    if buttons.just_released(MouseButton::Left) {
+        if let Some(drag) = gesture.0.take() {
+            // Soltar fuera del papel = quitar la guía (gesto clásico).
+            let outside = p.0 < 0.0 || p.0 > w || p.1 < 0.0 || p.1 > h;
+            if outside {
+                let _ = document.0.remove_guide(drag.id);
+            }
+            history.0.push_if_changed(document.0.clone());
+        }
+    }
 }
 
 /// Punto de papel bajo el cursor: rayo de picking contra el plano y = 0 del
@@ -378,12 +584,19 @@ pub fn editor_draw_input(
     ui_hover: Res<ui::UiHoverRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
+    guide_gesture: Res<EditorGuideGestureRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut gesture: ResMut<EditorGestureRes>,
     mut pen: ResMut<EditorPenRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
+    // El gesto de guía (6.4) reclama el puntero: mientras exista, esta
+    // herramienta no arranca ni continúa nada con el LMB.
+    if guide_gesture.0.is_some() {
+        gesture.0 = None;
+        return;
+    }
     if !mode.0 || tool.0 != EditorTool::Draw || !transition.0.is_settled_2d() {
         // Un arrastre no puede sobrevivir a un cambio de modo/vista/herramienta.
         if gesture.0.is_some() {
@@ -525,6 +738,20 @@ const HANDLE_RADIUS_RATIO: f64 = 0.02;
 /// Umbral de rubber-band minúsculo que degrada a CLICK (fracción del lado).
 const CLICK_RECT_RATIO: f64 = 0.005;
 
+/// Estado mutable de la herramienta Seleccionar agrupado (Bevy admite 16
+/// parámetros por system; agrupar los `ResMut` mantiene la firma legible).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct SelectToolState<'w> {
+    pub document: ResMut<'w, EditorDocumentRes>,
+    pub selection: ResMut<'w, EditorSelectionRes>,
+    pub gesture: ResMut<'w, EditorSelectGestureRes>,
+    pub clipboard: ResMut<'w, EditorClipboardRes>,
+    pub history: ResMut<'w, EditorHistoryRes>,
+    pub feedback: ResMut<'w, EditorFeedbackRes>,
+    pub context_menu: ResMut<'w, EditorContextMenuRes>,
+    pub focus: ResMut<'w, EditorFocusRes>,
+}
+
 /// Entrada de la herramienta SELECCIONAR (6.3), solo asentado en 2D:
 /// - hover del elemento editable más cercano;
 /// - LMB: handle de extremo de un seleccionado → mover extremo; elemento →
@@ -542,15 +769,24 @@ pub fn editor_select_input(
     ui_hover: Res<ui::UiHoverRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
-    mut document: ResMut<EditorDocumentRes>,
-    mut selection: ResMut<EditorSelectionRes>,
-    mut gesture: ResMut<EditorSelectGestureRes>,
-    mut clipboard: ResMut<EditorClipboardRes>,
-    mut history: ResMut<EditorHistoryRes>,
-    mut feedback: ResMut<EditorFeedbackRes>,
-    mut context_menu: ResMut<EditorContextMenuRes>,
-    mut focus: ResMut<EditorFocusRes>,
+    guide_gesture: Res<EditorGuideGestureRes>,
+    mut state: SelectToolState,
 ) {
+    let SelectToolState {
+        document,
+        selection,
+        gesture,
+        clipboard,
+        history,
+        feedback,
+        context_menu,
+        focus,
+    } = &mut state;
+    // El gesto de guía (6.4) reclama el puntero (ver editor_draw_input).
+    if guide_gesture.0.is_some() {
+        gesture.0 = None;
+        return;
+    }
     if !mode.0 || tool.0 != EditorTool::Select || !transition.0.is_settled_2d() {
         if gesture.0.is_some() {
             gesture.0 = None;
@@ -1078,6 +1314,52 @@ pub fn draw_editor(
             // puede agarrar para mover.
             gizmos.sphere(editor::paper_point_to_render(p1), HANDLE_RADIUS_RENDER, SELECTED_COLOR);
             gizmos.sphere(editor::paper_point_to_render(p2), HANDLE_RADIUS_RENDER, SELECTED_COLOR);
+        }
+    }
+    // Guías (6.4): líneas que cruzan el papel entero.
+    {
+        let (w, h) = document.0.paper_extent();
+        for g in document.0.guides() {
+            use editor_core::document::GuideAxis;
+            let (a, b) = match g.axis {
+                GuideAxis::Vertical => ((g.position, 0.0), (g.position, h)),
+                GuideAxis::Horizontal => ((0.0, g.position), (w, g.position)),
+            };
+            gizmos.line(
+                editor::paper_point_to_render(a),
+                editor::paper_point_to_render(b),
+                GUIDE_COLOR,
+            );
+        }
+        // Ticks de regla en los bordes inferior e izquierdo: menores a cada
+        // paso de rejilla, mayores cada 5 (la lectura numérica en vivo está
+        // en la barra de estado). Desde estas bandas se ARRASTRAN guías.
+        let step = document.0.grid_step();
+        let side = document.0.paper_size();
+        let (minor, major) = (side * 0.015, side * 0.03);
+        let mut i = 0u32;
+        let mut x = 0.0;
+        while x <= w + step * 0.5 {
+            let len = if i % 5 == 0 { major } else { minor };
+            gizmos.line(
+                editor::paper_point_to_render((x, 0.0)),
+                editor::paper_point_to_render((x, -len)),
+                RULER_COLOR,
+            );
+            x += step;
+            i += 1;
+        }
+        let mut j = 0u32;
+        let mut y = 0.0;
+        while y <= h + step * 0.5 {
+            let len = if j % 5 == 0 { major } else { minor };
+            gizmos.line(
+                editor::paper_point_to_render((0.0, y)),
+                editor::paper_point_to_render((-len, y)),
+                RULER_COLOR,
+            );
+            y += step;
+            j += 1;
         }
     }
     // Rubber-band en curso (herramienta Seleccionar).
