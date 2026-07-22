@@ -1061,3 +1061,26 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       fuente de verdad; el build lo lee, no lo consume). HECHO: 3 tests
       editor-core nuevos (huella + waterbomb-todo-tamaño + documento grande
       >500 creases), workspace verde, wasm OK. **FASE 6 COMPLETA.**
+
+## Fase 7 — Editor CP: flujo y usabilidad tipo ORIPA (EN CURSO)
+
+Acercar el editor 2D al flujo de ORIPA (manual en `context/oripa-UserManual.pdf`)
+innovando en usabilidad y priorizando rendimiento/escalabilidad. Decisiones del
+usuario: papel cuadrado + rectángulo; layout de barra compacta + menús (sin
+panel derecho); rejilla configurable por familia (H/V, diagonales 45°/22.5°) con
+cada cruce como vértice virtual snapeable. Subfases: 7.0 papel → 7.1 rejilla/
+diagonales/snap → 7.2 colores ORIPA → 7.3 UI enfocada → 7.4 herramientas de
+construcción → 7.5 cierre.
+
+- [ ] 7.0 Papel configurable (cuadrado y rectángulo). `Paper::Rect{width,height}`
+      en `editor-core::document` (junto a Square/Polygon; el cuadrado conserva su
+      ruta rápida `planarize(size)`, el rect planariza vía
+      `planarize_with_border` con sus 4 esquinas). `with_rect_paper` y
+      `set_paper` (recorta geometría y guías al nuevo bbox POR EJE, nunca borra;
+      un elemento que degenere se conserva). Auditoría de usos escalares que
+      asumían cuadrado: solo `snapping::{sanitize, angle_snap}` clampaban al lado
+      mayor → ahora recortan por eje con `paper_extent()`; `paper_size()` ya
+      devolvía `max(w,h)` y `grid_step()` da celdas cuadradas uniformes. Arm
+      `Rect` en `validation_hash`. Client: panel «Papel» (radio cuadrado/rect +
+      campos de tamaño; poligonal importado de solo lectura). HECHO: 2 tests
+      editor-core (rect planariza, set_paper recorta), workspace verde.

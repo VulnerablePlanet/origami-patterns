@@ -134,9 +134,11 @@ pub fn snap_drag_end(
 }
 
 fn sanitize(doc: &EditorDocument, p: (f64, f64)) -> (f64, f64) {
-    let side = doc.paper_size();
-    let c = |v: f64| if v.is_finite() { v.clamp(0.0, side) } else { 0.0 };
-    (c(p.0), c(p.1))
+    // Recorte al bounding box del papel POR EJE (7.0: el papel puede ser
+    // rectangular; clamp escalar al lado mayor sacaría de rango el eje corto).
+    let (w, h) = doc.paper_extent();
+    let c = |v: f64, max: f64| if v.is_finite() { v.clamp(0.0, max) } else { 0.0 };
+    (c(p.0, w), c(p.1, h))
 }
 
 fn grid_or_raw(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> SnapResult {
@@ -247,10 +249,10 @@ fn angle_snap(doc: &EditorDocument, anchor: (f64, f64), raw: (f64, f64)) -> Opti
         return None;
     }
     let rad = target.to_radians();
-    let side = doc.paper_size();
+    let (w, h) = doc.paper_extent();
     let p = (
-        (anchor.0 + len * rad.cos()).clamp(0.0, side),
-        (anchor.1 + len * rad.sin()).clamp(0.0, side),
+        (anchor.0 + len * rad.cos()).clamp(0.0, w),
+        (anchor.1 + len * rad.sin()).clamp(0.0, h),
     );
     Some(SnapResult { point: p, kind: SnapKind::Angle { step_index: step_index as i32 } })
 }

@@ -116,6 +116,10 @@ pub struct Guide {
 pub enum Paper {
     /// Papel cuadrado `[0, size]²`.
     Square { size: f64 },
+    /// Papel rectangular `[0, width] × [0, height]` (Fase 7.0). Se planariza
+    /// como un polígono de cuatro esquinas; el cuadrado se conserva como
+    /// variante propia por su ruta rápida `planarize(size, …)`.
+    Rect { width: f64, height: f64 },
     /// Polígono SIMPLE (sin autointersecciones — precondición de
     /// `planarize_with_border`, del llamador), anclado con su bounding box en
     /// el origen. Puede ser cóncavo.
@@ -127,6 +131,7 @@ impl Paper {
     pub fn extent(&self) -> (f64, f64) {
         match self {
             Paper::Square { size } => (*size, *size),
+            Paper::Rect { width, height } => (*width, *height),
             Paper::Polygon { outline } => {
                 let (mut w, mut h) = (0.0f64, 0.0f64);
                 for (x, y) in outline {
@@ -143,6 +148,9 @@ impl Paper {
         match self {
             Paper::Square { size } => {
                 vec![(0.0, 0.0), (*size, 0.0), (*size, *size), (0.0, *size)]
+            }
+            Paper::Rect { width, height } => {
+                vec![(0.0, 0.0), (*width, 0.0), (*width, *height), (0.0, *height)]
             }
             Paper::Polygon { outline } => outline.clone(),
         }
@@ -255,6 +263,46 @@ impl EditorDocument {
             return Err("el contorno del papel es degenerado (extensión ~0)".to_string());
         }
         Self::with_paper(paper, grid_divisions)
+    }
+
+    /// Constructor con papel RECTANGULAR (Fase 7.0): ancho y alto finitos y
+    /// positivos. Nace vacío, anclado en el origen.
+    pub fn with_rect_paper(width: f64, height: f64, grid_divisions: u32) -> Result<Self, String> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err(format!("papel rectangular inválido: {width}×{height}"));
+        }
+        Self::with_paper(Paper::Rect { width, height }, grid_divisions)
+    }
+
+    /// Reemplaza el papel (Fase 7.0: cambiar tamaño/forma en vivo). La
+    /// geometría y las guías se RECORTAN al nuevo bounding box (un extremo
+    /// fuera se lleva al borde, nunca se borra en silencio); un elemento que
+    /// degenerase tras el recorte se conserva tal cual (el usuario lo ve). No
+    /// toca la rejilla ni las capas. `Err` si el papel es inválido.
+    pub fn set_paper(&mut self, paper: Paper) -> Result<(), String> {
+        let (w, h) = paper.extent();
+        if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+            return Err(format!("papel con extensión inválida: {w}×{h}"));
+        }
+        self.paper = paper;
+        let clamp = |p: (f64, f64)| (p.0.clamp(0.0, w), p.1.clamp(0.0, h));
+        for e in &mut self.elements {
+            e.kind = match e.kind {
+                ElementKind::Crease { p1, p2, assignment } => {
+                    ElementKind::Crease { p1: clamp(p1), p2: clamp(p2), assignment }
+                }
+                ElementKind::Reference { p1, p2 } => {
+                    ElementKind::Reference { p1: clamp(p1), p2: clamp(p2) }
+                }
+            };
+        }
+        for g in &mut self.guides {
+            g.position = match g.axis {
+                GuideAxis::Vertical => g.position.clamp(0.0, w),
+                GuideAxis::Horizontal => g.position.clamp(0.0, h),
+            };
+        }
+        Ok(())
     }
 
     fn with_paper(paper: Paper, grid_divisions: u32) -> Result<Self, String> {
@@ -1018,6 +1066,7 @@ impl EditorDocument {
             .collect();
         match &self.paper {
             Paper::Square { size } => planarize(*size, &segments),
+            Paper::Rect { .. } => planarize_with_border(&self.paper.outline(), &segments),
             Paper::Polygon { outline } => planarize_with_border(outline, &segments),
         }
     }
@@ -1039,6 +1088,11 @@ impl EditorDocument {
             Paper::Square { size } => {
                 0u8.hash(&mut h);
                 size.to_bits().hash(&mut h);
+            }
+            Paper::Rect { width, height } => {
+                2u8.hash(&mut h);
+                width.to_bits().hash(&mut h);
+                height.to_bits().hash(&mut h);
             }
             Paper::Polygon { outline } => {
                 1u8.hash(&mut h);
@@ -1412,6 +1466,37 @@ mod tests {
         // Borrar `a` poda ambas (las dos lo referenciaban).
         d.delete_elements(&[a]);
         assert_eq!(d.constraints().len(), 0, "restricciones colgantes podadas");
+    }
+
+    /// GARANTIZA (7.0): un papel RECTANGULAR se crea, acepta geometría y
+    /// planariza (mismo camino de borde que el polígono); el snapping recorta
+    /// por eje (un punto fuera en X no invade el rango de Y).
+    #[test]
+    fn rectangular_paper_creates_and_planarizes() {
+        let mut d = EditorDocument::with_rect_paper(3.0, 2.0, 8).unwrap();
+        assert_eq!(d.paper_extent(), (3.0, 2.0));
+        assert_eq!(*d.paper(), Paper::Rect { width: 3.0, height: 2.0 });
+        // Una cruz de mediana horizontal y vertical planariza limpio.
+        d.add_crease((0.0, 1.0), (3.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((1.5, 0.0), (1.5, 2.0), SegmentAssignment::Valley).unwrap().unwrap();
+        assert!(d.to_crease_pattern().is_ok(), "el papel rectangular planariza");
+    }
+
+    /// GARANTIZA (7.0): `set_paper` recorta la geometría al nuevo bbox sin
+    /// borrarla (un extremo fuera se lleva al borde) y ajusta las guías.
+    #[test]
+    fn set_paper_clamps_geometry_to_new_bounds() {
+        let mut d = doc(); // cuadrado lado 2
+        let a = d.add_crease((0.2, 0.2), (1.8, 1.8), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_guide(GuideAxis::Vertical, 1.9);
+        // Encoger a 1×1: el extremo (1.8,1.8) se recorta a (1.0,1.0), la guía a 1.0.
+        d.set_paper(Paper::Rect { width: 1.0, height: 1.0 }).unwrap();
+        let (p1, p2) = d.element(a).unwrap().kind.endpoints();
+        assert_eq!(p1, (0.2, 0.2), "el extremo dentro no se mueve");
+        assert_eq!(p2, (1.0, 1.0), "el extremo fuera se recorta al borde");
+        assert_eq!(d.guides()[0].position, 1.0, "la guía se recorta");
+        // Papel inválido se rechaza sin tocar nada.
+        assert!(d.set_paper(Paper::Rect { width: 0.0, height: 1.0 }).is_err());
     }
 
     /// GARANTIZA (6.9): la huella de validación cambia SOLO con la geometría

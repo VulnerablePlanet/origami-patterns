@@ -23,7 +23,7 @@ use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
-    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GuideAxis,
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
 use engine::planar::SegmentAssignment;
@@ -106,6 +106,12 @@ pub fn editor_panels(
             ui.separator();
             axiom_panel(ui, &mut axiom);
         }
+
+        // Papel (7.0): forma y tamaño. Cambiarlo recorta la geometría al nuevo
+        // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
+        ui.add_space(6.0);
+        ui.separator();
+        mutated |= paper_panel(ui, &mut document.0);
 
         // Rejilla configurable (6.4): divisiones del snap. Es estado del
         // documento (viaja con el proyecto en 6.5) y no toca geometría.
@@ -543,6 +549,69 @@ fn add_symmetry(document: &mut EditorDocument, a: ElementId, b: ElementId, axis:
         axis,
         position,
     });
+}
+
+/// Panel de PAPEL (7.0): forma (cuadrado/rectángulo) y tamaño. Aplicar recorta
+/// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
+/// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
+/// Devuelve si mutó el documento.
+fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
+    let mut mutated = false;
+    ui.label("Papel");
+    let (w, h) = document.paper_extent();
+    let is_square = matches!(document.paper(), Paper::Square { .. });
+    let is_rect = matches!(document.paper(), Paper::Rect { .. });
+    let is_polygon = matches!(document.paper(), Paper::Polygon { .. });
+
+    ui.horizontal(|ui| {
+        if ui.selectable_label(is_square, "Cuadrado").clicked() && !is_square {
+            let side = w.max(h);
+            if document.set_paper(Paper::Square { size: side }).is_ok() {
+                mutated = true;
+            }
+        }
+        if ui.selectable_label(is_rect, "Rectángulo").clicked() && !is_rect {
+            if document.set_paper(Paper::Rect { width: w, height: h }).is_ok() {
+                mutated = true;
+            }
+        }
+        if is_polygon {
+            ui.weak("Polígono");
+        }
+    });
+
+    match document.paper() {
+        Paper::Square { size } => {
+            let mut s = *size;
+            ui.horizontal(|ui| {
+                ui.label("Lado");
+                if ui.add(egui::DragValue::new(&mut s).speed(0.05).range(0.1..=64.0)).changed()
+                    && document.set_paper(Paper::Square { size: s }).is_ok()
+                {
+                    mutated = true;
+                }
+            });
+        }
+        Paper::Rect { width, height } => {
+            let (mut nw, mut nh) = (*width, *height);
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("Ancho");
+                changed |=
+                    ui.add(egui::DragValue::new(&mut nw).speed(0.05).range(0.1..=64.0)).changed();
+                ui.label("Alto");
+                changed |=
+                    ui.add(egui::DragValue::new(&mut nh).speed(0.05).range(0.1..=64.0)).changed();
+            });
+            if changed && document.set_paper(Paper::Rect { width: nw, height: nh }).is_ok() {
+                mutated = true;
+            }
+        }
+        Paper::Polygon { .. } => {
+            ui.weak(format!("Polígono importado ({w:.2} × {h:.2})"));
+        }
+    }
+    mutated
 }
 
 /// Inspector de UN elemento: edición numérica de extremos (LA edición
