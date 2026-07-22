@@ -1,11 +1,14 @@
-//! Adaptador Bevy del modo editor 2D (Fase 4.1): systems FINOS sobre el
-//! estado puro de `editor`.
+//! Adaptador Bevy del modo editor 2D (Fase 4.1; desde 6.1 sobre el
+//! `EditorDocument` del crate puro `editor-core`).
 //!
 //! Misma regla que `app`/`ui`: aquí NO vive lógica. El documento del editor
-//! ([`editor::EditorSketch`]), el snap, el borrado por proximidad, la
-//! conversión a `CreasePattern` y el feedback de construcción son puros; estos
-//! systems solo traducen input (teclas, rayo del cursor contra el plano del
-//! papel) a operaciones del sketch y vuelcan el resultado en gizmos y cámara.
+//! (`editor_core::document`), el snapping de herramienta
+//! (`editor_core::snapping` — desde 6.1 el snap es de la HERRAMIENTA, no del
+//! documento: ver la decisión nº1 documentada allí), el borrado por
+//! proximidad, la conversión a `CreasePattern` y el feedback de construcción
+//! son puros; estos systems solo traducen input (teclas, rayo del cursor
+//! contra el plano del papel) a operaciones del documento y vuelcan el
+//! resultado en gizmos y cámara.
 //!
 //! Mapa de teclas del MODO EDITOR (elegidas por no colisionar con el mapa
 //! existente — G, H, F, Tab, Space, 1, 2, F1-F3, RePág/AvPág, flechas,
@@ -17,7 +20,10 @@
 //!   está activo (la vista es del editor, no del documento plegable).
 //! - Arrastre con botón izquierdo sobre el papel: nuevo trazo con la pluma
 //!   activa (preview YA SNAPEADA durante el arrastre — enseña exactamente lo
-//!   que se guardará; al soltar se añade).
+//!   que se guardará; al soltar se añade). Desde 6.1 el snap es el motor
+//!   completo de `editor_core::snapping`: rejilla + extremos + puntos medios
+//!   + intersecciones + guías + ángulos de 22.5°, con indicador visual en el
+//!   punto capturado cuando NO es rejilla.
 //! - `M` / `V` eligen la PLUMA activa (montaña roja / valle azul). Decisión
 //!   de UX: la pluma es más simple de explicar que "la tecla cambia el trazo
 //!   bajo el cursor" como acción primaria — se elige el color ANTES de
@@ -25,8 +31,9 @@
 //! - `C` cambia (montaña↔valle) el trazo más cercano al cursor: la corrección
 //!   puntual de un trazo ya dibujado no obliga a borrar y redibujar.
 //! - Botón derecho: borra el trazo más cercano al cursor (dentro del radio
-//!   [`editor::DELETE_RADIUS_RATIO`] · lado). Sin conflicto: los gestos de
-//!   cámara con RMB (Maya) solo existen asentado en 3D.
+//!   `DELETE_RADIUS_RATIO` · lado, de `editor_core::document`). Sin
+//!   conflicto: los gestos de cámara con RMB (Maya) solo existen asentado
+//!   en 3D.
 //! - `Ctrl+Z` / `Ctrl+Y`: undo/redo del SKETCH sobre su historial separado
 //!   (ver la decisión documentada en `editor`); el de plegado 3D queda
 //!   inactivo en 2D por su propio gate, así que no compiten.
@@ -53,8 +60,10 @@ use crate::app::{
     FoldModelRes, HistoryRes, OrbitRes, PaperSurface, SavedOrbitRes, SelectionRes,
     ViewTransitionRes,
 };
-use crate::editor::{self, BuildFeedback, EditorSketch};
+use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
+use editor_core::document::{EditorDocument, ElementKind, DELETE_RADIUS_RATIO};
+use editor_core::snapping::{self, SnapConfig, SnapKind};
 use crate::fold_animation::FoldAnimation;
 use crate::fold_model::FoldModel;
 use crate::gizmo_arc;
@@ -76,6 +85,17 @@ const MOUNTAIN_COLOR: Color = Color::srgb(0.85, 0.25, 0.20);
 const VALLEY_COLOR: Color = Color::srgb(0.20, 0.45, 0.90);
 const MOUNTAIN_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.55, 0.50);
 const VALLEY_PREVIEW_COLOR: Color = Color::srgb(0.55, 0.72, 1.0);
+/// Líneas de REFERENCIA (6.1): geometría de construcción, nunca pliegue —
+/// gris azulado neutro, distinguible de montaña/valle y de la rejilla.
+const REFERENCE_COLOR: Color = Color::srgb(0.45, 0.55, 0.62);
+/// CORTES kirigami (6.2): ámbar oscuro (misma convención que
+/// `fold_model::crease_base_color`), con preview aclarado como las plumas.
+const CUT_COLOR: Color = Color::srgb(0.80, 0.55, 0.15);
+const CUT_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.75, 0.40);
+/// Indicador del snap de objeto/ángulo capturado por el preview (6.1):
+/// pequeño y cian, visible sobre cualquier color de pluma.
+const SNAP_INDICATOR_COLOR: Color = Color::srgb(0.30, 0.90, 0.95);
+const SNAP_INDICATOR_RADIUS: f32 = 0.03;
 
 /// Colores del overlay de validación en vivo (4.2). Rojo = viola Kawasaki
 /// (fallo DURO también en el veredicto completo); naranja = viola solo
@@ -104,28 +124,28 @@ const MARKER_OK_RADIUS: f32 = 0.02;
 
 /// `true` mientras el MODO EDITOR está activo (tecla `E` / botón). Estado
 /// mínimo sin semántica propia: toda la lógica del documento vive en
-/// [`EditorSketchRes`]; este flag solo dirige los gates de los systems.
+/// [`EditorDocumentRes`]; este flag solo dirige los gates de los systems.
 #[derive(Resource, Default)]
 pub struct EditorModeRes(pub bool);
 
-/// Documento del editor (puro en `editor`, wrapper para el ECS).
+/// Documento del editor (puro en `editor_core::document`, wrapper ECS).
 #[derive(Resource, Default)]
-pub struct EditorSketchRes(pub EditorSketch);
+pub struct EditorDocumentRes(pub EditorDocument);
 
-/// Historial de undo/redo del sketch: SEPARADO del historial de plegado 3D
-/// (decisión documentada en `editor`), misma granularidad de gesto vía
+/// Historial de undo/redo del documento: SEPARADO del historial de plegado
+/// 3D (decisión documentada en `editor`), misma granularidad de gesto vía
 /// `push_if_changed` y misma capacidad.
 #[derive(Resource)]
-pub struct EditorHistoryRes(pub History<EditorSketch>);
+pub struct EditorHistoryRes(pub History<EditorDocument>);
 
 impl Default for EditorHistoryRes {
     fn default() -> Self {
-        Self(History::new(EditorSketch::default(), DEFAULT_CAPACITY))
+        Self(History::new(EditorDocument::default(), DEFAULT_CAPACITY))
     }
 }
 
-/// Gesto de dibujo en curso: extremos CRUDOS del arrastre (el snap es del
-/// modelo — se aplica en el preview y al añadir, nunca se guarda aquí).
+/// Gesto de dibujo en curso: extremos CRUDOS del arrastre (el snap es de la
+/// HERRAMIENTA — se aplica en el preview y al añadir, nunca se guarda aquí).
 #[derive(Debug, Clone, Copy)]
 pub struct DrawGesture {
     pub start: (f64, f64),
@@ -157,9 +177,9 @@ pub struct EditorFeedbackRes(pub BuildFeedback);
 /// invalida nada), NUNCA por frame.
 #[derive(Resource, Default)]
 pub struct EditorLiveValidationRes {
-    /// Copia del sketch para el que `state` es válido (`None` = nunca
+    /// Copia del documento para el que `state` es válido (`None` = nunca
     /// calculado).
-    computed_for: Option<EditorSketch>,
+    computed_for: Option<EditorDocument>,
     /// Estado puro (ver el límite honesto documentado en `editor_validation`:
     /// checks locales OK NO significa patrón construible).
     pub state: LiveValidation,
@@ -173,17 +193,17 @@ pub struct EditorLiveValidationRes {
 /// siendo válida al volver.
 pub fn editor_live_validation(
     mode: Res<EditorModeRes>,
-    sketch: Res<EditorSketchRes>,
+    document: Res<EditorDocumentRes>,
     mut live: ResMut<EditorLiveValidationRes>,
 ) {
     if !mode.0 {
         return;
     }
-    if live.computed_for.as_ref() == Some(&sketch.0) {
+    if live.computed_for.as_ref() == Some(&document.0) {
         return;
     }
-    live.state = editor_validation::live_validation(&sketch.0);
-    live.computed_for = Some(sketch.0.clone());
+    live.state = editor_validation::live_validation(&document.0);
+    live.computed_for = Some(document.0.clone());
 }
 
 /// Tecla `E` (o botón "Editor") alterna el modo editor. Entrar fuerza la
@@ -238,7 +258,7 @@ pub fn editor_camera(
     mode: Res<EditorModeRes>,
     transition: Res<ViewTransitionRes>,
     saved: Res<SavedOrbitRes>,
-    sketch: Res<EditorSketchRes>,
+    document: Res<EditorDocumentRes>,
     camera: Single<&Projection, With<Camera3d>>,
     mut orbit: ResMut<OrbitRes>,
 ) {
@@ -247,7 +267,14 @@ pub fn editor_camera(
     }
     let base = saved.0.unwrap_or(orbit.0);
     let (fov_y, aspect) = perspective_params(&camera);
-    let corners = editor::paper_corners_layout(sketch.0.paper_size());
+    // Contorno real del papel (cuadrado o poligonal, 6.1): el encuadre
+    // cenital abarca todas sus esquinas.
+    let corners: Vec<_> = document
+        .0
+        .paper_outline()
+        .into_iter()
+        .map(editor::paper_point_to_render)
+        .collect();
     let top = view_transition::top_down_orbit(&corners, base.yaw, fov_y, aspect);
     orbit.0 = view_transition::blend_orbit(&base, &top, transition.0.blend());
 }
@@ -277,10 +304,10 @@ pub fn editor_draw_input(
     transition: Res<ViewTransitionRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
-    ui_buttons: Query<&Interaction, With<Button>>,
+    ui_hover: Res<ui::UiHoverRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
-    mut sketch: ResMut<EditorSketchRes>,
+    mut document: ResMut<EditorDocumentRes>,
     mut gesture: ResMut<EditorGestureRes>,
     mut pen: ResMut<EditorPenRes>,
     mut history: ResMut<EditorHistoryRes>,
@@ -303,14 +330,14 @@ pub fn editor_draw_input(
 
     let (camera, camera_transform) = *camera;
     let cursor = cursor_paper_point(&window, camera, camera_transform);
-    let radius = sketch.0.paper_size() * editor::DELETE_RADIUS_RATIO;
-    let over_ui = ui::pointer_over_ui(&ui_buttons);
+    let radius = document.0.paper_size() * DELETE_RADIUS_RATIO;
+    let over_ui = ui_hover.0;
 
     // `C`: reasignar el trazo más cercano al cursor (corrección puntual).
     if keys.just_pressed(KeyCode::KeyC) {
         if let Some(p) = cursor {
-            if sketch.0.toggle_assignment_near(p, radius).is_some() {
-                history.0.push_if_changed(sketch.0.clone());
+            if document.0.toggle_assignment_near(p, radius).is_some() {
+                history.0.push_if_changed(document.0.clone());
                 feedback.0 = BuildFeedback::Idle;
             }
         }
@@ -320,8 +347,8 @@ pub fn editor_draw_input(
     // UI, igual que en los gestos 3D).
     if buttons.just_pressed(MouseButton::Right) && !over_ui {
         if let Some(p) = cursor {
-            if sketch.0.remove_near(p, radius).is_some() {
-                history.0.push_if_changed(sketch.0.clone());
+            if document.0.remove_near(p, radius).is_some() {
+                history.0.push_if_changed(document.0.clone());
                 feedback.0 = BuildFeedback::Idle;
             }
         }
@@ -344,13 +371,38 @@ pub fn editor_draw_input(
     if buttons.just_released(MouseButton::Left) {
         if let Some(g) = gesture.0.take() {
             // Degenerado tras snap ⇒ gesto sin efecto (click suelto): ni
-            // trazo ni entrada de historial.
-            if sketch.0.add_stroke(g.start, g.current, pen.0).is_some() {
-                history.0.push_if_changed(sketch.0.clone());
-                feedback.0 = BuildFeedback::Idle;
+            // trazo ni entrada de historial. El snap es de la HERRAMIENTA
+            // (6.1): el documento recibe coordenadas YA resueltas.
+            if let Some((a, b, _)) = snapped_stroke(&document.0, g) {
+                if document.0.add_crease(a, b, pen.0).ok().flatten().is_some() {
+                    history.0.push_if_changed(document.0.clone());
+                    feedback.0 = BuildFeedback::Idle;
+                }
             }
         }
     }
+}
+
+/// Configuración de snapping de la herramienta de dibujo: el motor COMPLETO
+/// de `editor_core::snapping` (rejilla + extremos + medios + intersecciones +
+/// guías + ángulos de 22.5°), con el radio de captura de objetos igual al de
+/// borrado (misma escala de "pescar" un elemento).
+fn draw_snap_config(document: &EditorDocument) -> SnapConfig {
+    SnapConfig::all(document.paper_size() * DELETE_RADIUS_RATIO)
+}
+
+/// Trazo snapeado del gesto en curso: ancla por [`snapping::snap_point`],
+/// extremo por [`snapping::snap_drag_end`] (con snap angular). `None` si
+/// soltarlo ahora sería degenerado. Devuelve también el [`SnapKind`] del
+/// extremo para el indicador visual del preview.
+fn snapped_stroke(
+    document: &EditorDocument,
+    g: DrawGesture,
+) -> Option<((f64, f64), (f64, f64), SnapKind)> {
+    let cfg = draw_snap_config(document);
+    let start = snapping::snap_point(document, g.start, &cfg).point;
+    let end = snapping::snap_drag_end(document, start, g.current, &cfg);
+    (start != end.point).then_some((start, end.point, end.kind))
 }
 
 /// Ctrl+Z / Ctrl+Y (o Ctrl+Shift+Z) sobre el historial del SKETCH, solo con
@@ -361,7 +413,7 @@ pub fn editor_undo_redo(
     mode: Res<EditorModeRes>,
     keys: Res<ButtonInput<KeyCode>>,
     gesture: Res<EditorGestureRes>,
-    mut sketch: ResMut<EditorSketchRes>,
+    mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
@@ -383,7 +435,7 @@ pub fn editor_undo_redo(
         None
     };
     if let Some(snapshot) = restored {
-        sketch.0 = snapshot;
+        document.0 = snapshot;
         feedback.0 = BuildFeedback::Idle;
     }
 }
@@ -399,7 +451,7 @@ pub fn editor_undo_redo(
 pub fn editor_build(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageReader<UiActionMsg>,
-    sketch: Res<EditorSketchRes>,
+    document: Res<EditorDocumentRes>,
     camera: Single<&Projection, With<Camera3d>>,
     mut mode: ResMut<EditorModeRes>,
     mut transition: ResMut<ViewTransitionRes>,
@@ -423,7 +475,7 @@ pub fn editor_build(
     }
     // 1. Planarización (geometría del engine; el error es explicable en
     //    términos del trazado y NO cambia de documento).
-    let cp = match sketch.0.to_crease_pattern() {
+    let cp = match document.0.to_crease_pattern() {
         Ok(cp) => cp,
         Err(err) => {
             warn!("construir 3D: el trazado no planariza: {err}");
@@ -444,7 +496,10 @@ pub fn editor_build(
     // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
     match FoldModel::from_cp(cp) {
         Ok(new_model) => {
-            info!("construir 3D: sketch de {} trazos cargado como documento", sketch.0.len());
+            info!(
+                "construir 3D: documento de {} elementos cargado como documento 3D",
+                document.0.len()
+            );
             selection.0 = SelectionState::default();
             drag_feedback.0 = None;
             highlight.0.clear();
@@ -510,7 +565,7 @@ pub fn editor_visibility(
 /// planariza todavía.
 pub fn draw_editor(
     mode: Res<EditorModeRes>,
-    sketch: Res<EditorSketchRes>,
+    document: Res<EditorDocumentRes>,
     gesture: Res<EditorGestureRes>,
     pen: Res<EditorPenRes>,
     live: Res<EditorLiveValidationRes>,
@@ -519,20 +574,27 @@ pub fn draw_editor(
     if !mode.0 {
         return;
     }
-    let size = sketch.0.paper_size();
-    // Rejilla tenue debajo de todo.
-    for (a, b) in editor::grid_lines_layout(size, sketch.0.grid_divisions()) {
+    // Rejilla tenue debajo de todo (cubre el bounding box del papel).
+    for (a, b) in
+        editor::grid_lines_layout_extent(document.0.paper_extent(), document.0.grid_step())
+    {
         gizmos.line(a, b, GRID_COLOR);
     }
-    // Contorno del papel: ámbar informativo si el trazado aún no planariza
-    // (ver la decisión documentada en los colores del módulo).
-    let outline = match live.state {
+    // Contorno del papel (cuadrado o poligonal, 6.1): ámbar informativo si
+    // el trazado aún no planariza (ver la decisión documentada en los
+    // colores del módulo).
+    let outline_color = match live.state {
         LiveValidation::NotPlanar { .. } => PAPER_OUTLINE_NOT_PLANAR_COLOR,
         LiveValidation::Planar { .. } => PAPER_OUTLINE_COLOR,
     };
-    let corners = editor::paper_corners_layout(size);
-    for i in 0..4 {
-        gizmos.line(corners[i], corners[(i + 1) % 4], outline);
+    let corners: Vec<_> = document
+        .0
+        .paper_outline()
+        .into_iter()
+        .map(editor::paper_point_to_render)
+        .collect();
+    for i in 0..corners.len() {
+        gizmos.line(corners[i], corners[(i + 1) % corners.len()], outline_color);
     }
     // Overlay por vértice interior (los de borde no llevan marcador: los
     // teoremas no aplican ahí). Rojo primero: Kawasaki es el fallo DURO y
@@ -549,30 +611,49 @@ pub fn draw_editor(
         };
         gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
     }
-    // Trazos guardados.
-    for stroke in sketch.0.strokes() {
-        let color = match stroke.assignment {
-            SegmentAssignment::Mountain => MOUNTAIN_COLOR,
-            SegmentAssignment::Valley => VALLEY_COLOR,
+    // Elementos guardados, respetando la VISIBILIDAD de capa (la visibilidad
+    // es de la vista; el build usa todo — decisión nº2 de editor_core). Las
+    // referencias se pintan en gris azulado: geometría de construcción, no
+    // pliegue.
+    for element in document.0.elements() {
+        if !document.0.element_visible(element) {
+            continue;
+        }
+        let (p1, p2) = element.kind.endpoints();
+        let color = match element.kind {
+            ElementKind::Crease { assignment: SegmentAssignment::Mountain, .. } => MOUNTAIN_COLOR,
+            ElementKind::Crease { assignment: SegmentAssignment::Valley, .. } => VALLEY_COLOR,
+            ElementKind::Crease { assignment: SegmentAssignment::Cut, .. } => CUT_COLOR,
+            ElementKind::Reference { .. } => REFERENCE_COLOR,
         };
         gizmos.line(
-            editor::paper_point_to_render(stroke.p1),
-            editor::paper_point_to_render(stroke.p2),
+            editor::paper_point_to_render(p1),
+            editor::paper_point_to_render(p2),
             color,
         );
     }
-    // Preview del arrastre en curso, ya snapeado (lo que se guardará).
+    // Preview del arrastre en curso, ya snapeado (lo que se guardará), con
+    // indicador visual del snap capturado cuando NO es rejilla (6.1): el
+    // usuario ve QUÉ agarró el cursor (extremo, cruce, medio, guía, ángulo).
     if let Some(g) = gesture.0 {
-        if let Some((a, b)) = sketch.0.preview_stroke(g.start, g.current) {
+        if let Some((a, b, kind)) = snapped_stroke(&document.0, g) {
             let color = match pen.0 {
                 SegmentAssignment::Mountain => MOUNTAIN_PREVIEW_COLOR,
                 SegmentAssignment::Valley => VALLEY_PREVIEW_COLOR,
+                SegmentAssignment::Cut => CUT_PREVIEW_COLOR,
             };
             gizmos.line(
                 editor::paper_point_to_render(a),
                 editor::paper_point_to_render(b),
                 color,
             );
+            if !matches!(kind, SnapKind::Grid | SnapKind::Raw) {
+                gizmos.sphere(
+                    editor::paper_point_to_render(b),
+                    SNAP_INDICATOR_RADIUS,
+                    SNAP_INDICATOR_COLOR,
+                );
+            }
         }
     }
 }

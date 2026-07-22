@@ -10,6 +10,7 @@ use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseSc
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
+use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
 use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
@@ -250,7 +251,12 @@ impl Plugin for ClientPlugin {
         // `chain()`: orden determinista input → gestos → cámara → picking →
         // malla → overlay, para que el hover y los gestos se calculen y se
         // dibujen en el mismo frame.
-        app.init_resource::<SelectionRes>()
+        // egui (Fase 6.0): el plugin monta el contexto y su schedule
+        // `EguiPrimaryContextPass`, donde corre TODO el pintado de UI
+        // (`ui::workspace_ui`). Los systems de `Update` solo consumen los
+        // mensajes/recursos que ese pass publica.
+        app.add_plugins(EguiPlugin::default())
+            .init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()
             .init_resource::<CollisionHighlightRes>()
@@ -261,16 +267,18 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
             .init_resource::<ui::HelpOverlayRes>()
+            .init_resource::<ui::UiHoverRes>()
             .init_resource::<LeftDragRes>()
             .init_resource::<EditorModeRes>()
-            .init_resource::<editor_ui::EditorSketchRes>()
+            .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, (setup, ui::spawn_ui))
+            .add_systems(Startup, setup)
+            .add_systems(EguiPrimaryContextPass, ui::workspace_ui)
             .add_systems(
                 Update,
                 // Grupos anidados (un tuple de systems admite 20 elementos
@@ -278,10 +286,10 @@ impl Plugin for ClientPlugin {
                 // sigue siendo determinista, exactamente el textual.
                 (
                     (
-                        // Los botones emiten sus mensajes ANTES de los systems
-                        // que los consumen: entrega en el mismo frame que la
-                        // pulsación.
-                        ui::emit_button_actions,
+                        // Los mensajes de botón llegan del pass de egui
+                        // (`ui::workspace_ui`, ver su doc): los systems de
+                        // este grupo los consumen tal cual — a lo sumo con un
+                        // frame de diferencia, imperceptible para un click.
                         switch_preset,
                         // El recorrido del puntero (5.8) se acumula ANTES de
                         // los systems que lo consultan (`interaction_input`
@@ -330,7 +338,6 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_live_validation,
                         editor_ui::draw_editor,
                         ui::toggle_help,
-                        ui::button_visuals,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,
                     )
@@ -1085,7 +1092,7 @@ fn interaction_input(
     preset: Res<PresetRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
-    ui_buttons: Query<&Interaction, With<Button>>,
+    ui_hover: Res<ui::UiHoverRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     mut model: ResMut<FoldModelRes>,
@@ -1122,11 +1129,11 @@ fn interaction_input(
 
     // Inicio de gesto: mismo gate que la selección (LMB sin Alt ni MMB) para
     // no competir con los gestos de cámara de ningún preset. Un click sobre
-    // un botón del panel (4.4) es del botón: no inicia gestos en la escena
-    // que queda detrás (el picking 3D es propio y no ve los nodos de UI).
+    // la UI (panel/menú/ventana egui) es de la UI: no inicia gestos en la
+    // escena que queda detrás (ver `ui::UiHoverRes`).
     if buttons.just_pressed(MouseButton::Left)
         && input_map::gesture_start_allowed(preset.0, pointer)
-        && !ui::pointer_over_ui(&ui_buttons)
+        && !ui_hover.0
     {
         // 1. Slider de % de plegado.
         let track = fold_fraction::slider_track(window.width(), window.height());
@@ -1462,7 +1469,7 @@ fn update_picking(
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     preset: Res<PresetRes>,
-    ui_buttons: Query<&Interaction, With<Button>>,
+    ui_hover: Res<ui::UiHoverRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     model: Res<FoldModelRes>,
@@ -1474,12 +1481,12 @@ fn update_picking(
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
     // En vista 2D o transición tampoco hay picking (solo lectura), pero la
-    // SELECCIÓN existente se conserva intacta. Con el cursor sobre un botón
-    // del panel (4.4) tampoco: ese click y ese hover son de la UI, no de la
-    // escena que queda detrás.
+    // SELECCIÓN existente se conserva intacta. Con el cursor sobre la UI de
+    // egui tampoco: ese click y ese hover son de la UI, no de la escena que
+    // queda detrás.
     if !matches!(gesture.0, ActiveGesture::None)
         || !transition.0.is_settled_3d()
-        || ui::pointer_over_ui(&ui_buttons)
+        || ui_hover.0
     {
         if selection.0.hovered().is_some() {
             selection.0.set_hover(None);

@@ -166,6 +166,33 @@ mod tests {
         [max[0] - min[0], max[1] - min[1], max[2] - min[2]]
     }
 
+    /// GARANTIZA (6.1) la promesa del importador: los DOS presets se abren
+    /// como documentos EDITABLES (`editor_core::import`) — su contorno Miura
+    /// en zigzag importa como papel POLIGONAL — y la reconstrucción
+    /// (documento → planarize_with_border → validate_crease_pattern) vuelve
+    /// a ser un patrón VÁLIDO. Nota del límite documentado en el importador:
+    /// los target_fold_angle analíticos del preset se descartan y el build
+    /// los re-deriva de la asignación; que la validación pase certifica que
+    /// esa re-derivación basta para estos patrones.
+    #[test]
+    fn presets_import_as_editable_documents_and_rebuild_valid() {
+        for shape in [PredefinedShape::Dome, PredefinedShape::Bridge] {
+            let preset = load_preset(shape);
+            let doc = editor_core::import::document_from_crease_pattern(&preset.cp, 8)
+                .expect("el preset debe importar como documento editable");
+            assert!(
+                matches!(doc.paper(), editor_core::document::Paper::Polygon { .. }),
+                "el contorno zigzag del Miura es papel poligonal, no cuadrado"
+            );
+            let rebuilt = doc.to_crease_pattern().expect("el documento debe reconstruir");
+            let report = validate_crease_pattern(&rebuilt, &ValidationConfig::default());
+            assert!(
+                report.is_valid,
+                "la reconstrucción del preset {shape:?} debe validar: {report:?}"
+            );
+        }
+    }
+
     /// GARANTIZA: los DOS presets pasan la validación local OBLIGATORIA (regla
     /// central de 2.8, aplicada aquí a formas curadas en vez de a un fixture
     /// del VAE) — si un vector curado dejara de validar, este test lo detecta.

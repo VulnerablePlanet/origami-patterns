@@ -1,0 +1,862 @@
+//! El DOCUMENTO del editor profesional: estado de verdad de la Fase 6.
+//!
+//! Generaliza el `EditorSketch` de 4.1 conservando sus invariantes probados y
+//! añadiendo la estructura CAD que la investigación exige (§9): capas con
+//! visibilidad/bloqueo, grupos, guías, líneas de referencia y IDs estables
+//! para todo. Sigue siendo `Clone + PartialEq` para el undo por snapshots con
+//! `History<T>` (decisión ADR: el documento es pequeño — cientos de
+//! elementos —, clonar es barato y el patrón ya está testeado; el Command
+//! pattern de la investigación no paga su complejidad aquí).
+//!
+//! ## Decisiones semánticas (leídas por todos los módulos de este crate)
+//!
+//! 1. **El snap ya NO vive en el documento** (cambio deliberado respecto a
+//!    4.1). El documento almacena coordenadas f64 crudas (finitas, recortadas
+//!    al papel); la cuantización a rejilla y los snaps de objeto son de la
+//!    HERRAMIENTA ([`crate::snapping`]). Motivo: un documento que cuantiza al
+//!    insertar destruye geometría importada fuera de rejilla (un Miura de la
+//!    gramática, un FOLD de ORIPA). La UX de 4.1 ("lo que se guarda es lo que
+//!    el preview enseña") se conserva íntegra porque la herramienta de dibujo
+//!    snapea ANTES de llamar a [`EditorDocument::add_crease`].
+//! 2. **Construir usa TODAS las creases, visibles u ocultas.** La visibilidad
+//!    de capa es un asunto de VISTA (despejar el lienzo); si ocultar una capa
+//!    cambiara la geometría del 3D, "lo que ves" y "lo que pliega" dejarían
+//!    de coincidir en silencio — la sorpresa opuesta a la que el principio nº1
+//!    del repo intenta impedir. El BLOQUEO de capa sí gobierna la EDICIÓN
+//!    (una capa bloqueada no se muta).
+//! 3. **Las líneas de referencia no entran a `planarize`.** Son geometría de
+//!    construcción (axiomas de Huzita en 6.6, guías de diseño): visibles,
+//!    snapeables, pero jamás pliegues.
+//! 4. **IDs estables y NUNCA reutilizados** dentro de un documento (mismo
+//!    contrato que 4.1): borrar y recrear produce ID nuevo; el contador es
+//!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
+
+use engine::cp::CreasePattern;
+use engine::planar::{planarize, planarize_with_border, PlanarError, Segment, SegmentAssignment};
+
+/// Lado por defecto del papel cuadrado (heredado de 4.1: misma escala que los
+/// documentos existentes, cámara y picking en rangos familiares).
+pub const DEFAULT_PAPER_SIZE: f64 = 2.0;
+
+/// Divisiones por defecto de la rejilla (octavos: el clásico de los diagramas
+/// de origami, heredado de 4.1).
+pub const DEFAULT_GRID_DIVISIONS: u32 = 8;
+
+/// Radio de captura por proximidad como fracción del lado (heredado de 4.1).
+pub const DELETE_RADIUS_RATIO: f64 = 0.03;
+
+/// Nombre de la capa inicial de todo documento.
+pub const DEFAULT_LAYER_NAME: &str = "Base";
+
+pub type ElementId = u64;
+pub type LayerId = u64;
+pub type GroupId = u64;
+pub type GuideId = u64;
+
+/// Geometría + rol de un elemento del documento.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ElementKind {
+    /// Pliegue montaña/valle: entra a `planarize` al construir.
+    Crease { p1: (f64, f64), p2: (f64, f64), assignment: SegmentAssignment },
+    /// Línea de referencia (construcción): visible y snapeable, NUNCA pliega.
+    Reference { p1: (f64, f64), p2: (f64, f64) },
+}
+
+impl ElementKind {
+    /// Extremos del elemento (toda geometría v1 es un segmento).
+    pub fn endpoints(&self) -> ((f64, f64), (f64, f64)) {
+        match *self {
+            ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 } => (p1, p2),
+        }
+    }
+}
+
+/// Elemento con identidad estable, capa y agrupación opcional.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Element {
+    pub id: ElementId,
+    pub layer: LayerId,
+    pub group: Option<GroupId>,
+    pub kind: ElementKind,
+}
+
+/// Capa: organización, visibilidad (solo VISTA) y bloqueo (solo EDICIÓN).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Layer {
+    pub id: LayerId,
+    pub name: String,
+    pub visible: bool,
+    pub locked: bool,
+}
+
+/// Eje de una guía (líneas infinitas arrastradas desde las reglas, 6.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuideAxis {
+    /// Línea vertical `x = position`.
+    Vertical,
+    /// Línea horizontal `y = position`.
+    Horizontal,
+}
+
+/// Guía de alineación: snapeable, nunca pliega, no pertenece a capas.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Guide {
+    pub id: GuideId,
+    pub axis: GuideAxis,
+    pub position: f64,
+}
+
+/// El PAPEL del documento (Fase 6.1). El cuadrado `[0, lado]²` es el caso
+/// heredado de 4.1; el polígono simple llega con el importador (los CPs de
+/// la gramática Miura tienen contorno en zigzag — sin él, "editar presets"
+/// sería mentira). La geometría de borde la resuelve SIEMPRE el engine
+/// (`planarize` / `planarize_with_border`); aquí solo se modela la forma.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Paper {
+    /// Papel cuadrado `[0, size]²`.
+    Square { size: f64 },
+    /// Polígono SIMPLE (sin autointersecciones — precondición de
+    /// `planarize_with_border`, del llamador), anclado con su bounding box en
+    /// el origen. Puede ser cóncavo.
+    Polygon { outline: Vec<(f64, f64)> },
+}
+
+impl Paper {
+    /// Bounding box (ancho, alto).
+    pub fn extent(&self) -> (f64, f64) {
+        match self {
+            Paper::Square { size } => (*size, *size),
+            Paper::Polygon { outline } => {
+                let (mut w, mut h) = (0.0f64, 0.0f64);
+                for (x, y) in outline {
+                    w = w.max(*x);
+                    h = h.max(*y);
+                }
+                (w, h)
+            }
+        }
+    }
+
+    /// Contorno como lista de esquinas (el cuadrado, sus cuatro).
+    pub fn outline(&self) -> Vec<(f64, f64)> {
+        match self {
+            Paper::Square { size } => {
+                vec![(0.0, 0.0), (*size, 0.0), (*size, *size), (0.0, *size)]
+            }
+            Paper::Polygon { outline } => outline.clone(),
+        }
+    }
+}
+
+/// Errores de mutación del documento, siempre explicables (nunca panic).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentError {
+    /// La capa está bloqueada: la edición se rechaza sin tocar nada.
+    LayerLocked(LayerId),
+    /// ID inexistente (elemento, capa o guía, según la operación).
+    NotFound,
+    /// La última capa no puede eliminarse (el documento siempre tiene una).
+    LastLayer,
+}
+
+/// El documento del editor. Ver las decisiones semánticas del módulo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorDocument {
+    paper: Paper,
+    grid_divisions: u32,
+    layers: Vec<Layer>,
+    active_layer: LayerId,
+    elements: Vec<Element>,
+    guides: Vec<Guide>,
+    next_id: u64,
+}
+
+impl Default for EditorDocument {
+    fn default() -> Self {
+        Self::new(DEFAULT_PAPER_SIZE, DEFAULT_GRID_DIVISIONS)
+            .expect("las constantes por defecto del editor son válidas")
+    }
+}
+
+impl EditorDocument {
+    /// Constructor VALIDADO (misma política que 4.1): lado finito y positivo,
+    /// al menos una división de rejilla. Nace con una capa visible y activa.
+    pub fn new(paper_size: f64, grid_divisions: u32) -> Result<Self, String> {
+        if !paper_size.is_finite() || paper_size <= 0.0 {
+            return Err(format!(
+                "lado de papel inválido: {paper_size} (debe ser finito y > 0)"
+            ));
+        }
+        Self::with_paper(Paper::Square { size: paper_size }, grid_divisions)
+    }
+
+    /// Constructor con papel POLIGONAL (importador, papeles no cuadrados):
+    /// ≥3 esquinas finitas, extensión positiva. El contorno se traslada para
+    /// anclar su bounding box en el origen (invariante del documento). La
+    /// SIMPLICIDAD del polígono es precondición del llamador (la misma de
+    /// `planarize_with_border`, que la hace valer en el build).
+    pub fn with_polygon_paper(
+        outline: &[(f64, f64)],
+        grid_divisions: u32,
+    ) -> Result<Self, String> {
+        if outline.len() < 3 {
+            return Err(format!("el papel necesita ≥3 esquinas, hay {}", outline.len()));
+        }
+        if outline.iter().any(|(x, y)| !x.is_finite() || !y.is_finite()) {
+            return Err("el contorno del papel tiene coordenadas no finitas".to_string());
+        }
+        let min_x = outline.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+        let min_y = outline.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+        let anchored: Vec<(f64, f64)> =
+            outline.iter().map(|(x, y)| (x - min_x, y - min_y)).collect();
+        let paper = Paper::Polygon { outline: anchored };
+        let (w, h) = paper.extent();
+        if w <= 0.0 || h <= 0.0 {
+            return Err("el contorno del papel es degenerado (extensión ~0)".to_string());
+        }
+        Self::with_paper(paper, grid_divisions)
+    }
+
+    fn with_paper(paper: Paper, grid_divisions: u32) -> Result<Self, String> {
+        if grid_divisions == 0 {
+            return Err("la rejilla de snap necesita al menos 1 división".to_string());
+        }
+        Ok(Self {
+            paper,
+            grid_divisions,
+            layers: vec![Layer {
+                id: 0,
+                name: DEFAULT_LAYER_NAME.to_string(),
+                visible: true,
+                locked: false,
+            }],
+            active_layer: 0,
+            elements: Vec::new(),
+            guides: Vec::new(),
+            next_id: 1,
+        })
+    }
+
+    // -- lectura -------------------------------------------------------------
+
+    pub fn paper(&self) -> &Paper {
+        &self.paper
+    }
+
+    /// Extensión MÁXIMA del papel (lado del cuadrado; máx(ancho, alto) del
+    /// bounding box si es poligonal). Es la escala de referencia de rejilla,
+    /// radios de captura y encuadre de cámara — para el papel cuadrado
+    /// coincide bit a bit con el `paper_size` de 4.1.
+    pub fn paper_size(&self) -> f64 {
+        let (w, h) = self.paper.extent();
+        w.max(h)
+    }
+
+    /// Bounding box del papel (ancho, alto).
+    pub fn paper_extent(&self) -> (f64, f64) {
+        self.paper.extent()
+    }
+
+    /// Contorno del papel (para pintar y encuadrar; el cuadrado devuelve sus
+    /// cuatro esquinas).
+    pub fn paper_outline(&self) -> Vec<(f64, f64)> {
+        self.paper.outline()
+    }
+
+    pub fn grid_divisions(&self) -> u32 {
+        self.grid_divisions
+    }
+
+    /// Paso de la rejilla (extensión máxima / divisiones).
+    pub fn grid_step(&self) -> f64 {
+        self.paper_size() / f64::from(self.grid_divisions)
+    }
+
+    /// Elementos en orden de creación (IDs crecientes).
+    pub fn elements(&self) -> &[Element] {
+        &self.elements
+    }
+
+    pub fn element(&self, id: ElementId) -> Option<&Element> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+
+    /// Capas en orden de pintado.
+    pub fn layers(&self) -> &[Layer] {
+        &self.layers
+    }
+
+    pub fn layer(&self, id: LayerId) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+
+    pub fn active_layer(&self) -> LayerId {
+        self.active_layer
+    }
+
+    pub fn guides(&self) -> &[Guide] {
+        &self.guides
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.elements.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.elements.len()
+    }
+
+    /// `true` si el elemento está en una capa visible (para pintar/snapear).
+    pub fn element_visible(&self, e: &Element) -> bool {
+        self.layer(e.layer).is_some_and(|l| l.visible)
+    }
+
+    /// `true` si el elemento puede EDITARSE (capa visible y no bloqueada; lo
+    /// invisible tampoco se edita: no se muta lo que no se ve).
+    pub fn element_editable(&self, e: &Element) -> bool {
+        self.layer(e.layer).is_some_and(|l| l.visible && !l.locked)
+    }
+
+    // -- inserción -----------------------------------------------------------
+
+    /// Sanea un punto para inserción: coordenadas no finitas → `None` (nunca
+    /// entra NaN al modelo); lo demás se recorta al BOUNDING BOX del papel
+    /// (la UX de 4.1: dibujar fuera recorta al borde, jamás es error). Con
+    /// papel cóncavo un punto puede quedar dentro del bbox pero fuera del
+    /// polígono: eso lo detecta `planarize_with_border` en el build
+    /// (`OutOfPaper`), la única autoridad de geometría de borde.
+    fn sanitize(&self, p: (f64, f64)) -> Option<(f64, f64)> {
+        if !p.0.is_finite() || !p.1.is_finite() {
+            return None;
+        }
+        let (w, h) = self.paper.extent();
+        Some((p.0.clamp(0.0, w), p.1.clamp(0.0, h)))
+    }
+
+    /// Añade una crease en la CAPA ACTIVA. Devuelve el ID, o `None` si el
+    /// segmento es degenerado tras el recorte (extremos iguales) o tiene
+    /// coordenadas no finitas — gesto sin efecto, no error. `Err` solo si la
+    /// capa activa está bloqueada.
+    pub fn add_crease(
+        &mut self,
+        p1: (f64, f64),
+        p2: (f64, f64),
+        assignment: SegmentAssignment,
+    ) -> Result<Option<ElementId>, DocumentError> {
+        self.add_segment_element(p1, p2, |a, b| ElementKind::Crease { p1: a, p2: b, assignment })
+    }
+
+    /// Añade una línea de referencia en la capa activa (mismas reglas).
+    pub fn add_reference(
+        &mut self,
+        p1: (f64, f64),
+        p2: (f64, f64),
+    ) -> Result<Option<ElementId>, DocumentError> {
+        self.add_segment_element(p1, p2, |a, b| ElementKind::Reference { p1: a, p2: b })
+    }
+
+    fn add_segment_element(
+        &mut self,
+        p1: (f64, f64),
+        p2: (f64, f64),
+        build: impl FnOnce((f64, f64), (f64, f64)) -> ElementKind,
+    ) -> Result<Option<ElementId>, DocumentError> {
+        let layer = self.active_layer;
+        if self.layer(layer).is_some_and(|l| l.locked) {
+            return Err(DocumentError::LayerLocked(layer));
+        }
+        let (Some(a), Some(b)) = (self.sanitize(p1), self.sanitize(p2)) else {
+            return Ok(None);
+        };
+        if a == b {
+            return Ok(None);
+        }
+        let id = self.fresh_id();
+        self.elements.push(Element { id, layer, group: None, kind: build(a, b) });
+        Ok(Some(id))
+    }
+
+    fn fresh_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    // -- edición -------------------------------------------------------------
+
+    /// Borra un elemento por ID. `Err(LayerLocked)` si su capa está
+    /// bloqueada/oculta; `Err(NotFound)` si no existe.
+    pub fn remove_element(&mut self, id: ElementId) -> Result<(), DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        self.elements.retain(|el| el.id != id);
+        Ok(())
+    }
+
+    /// ID del elemento EDITABLE más cercano a `p` dentro de `radius`
+    /// (distancia punto-segmento; empate → el más antiguo). Las capas
+    /// ocultas/bloqueadas no capturan: no se edita lo que no se puede tocar.
+    pub fn nearest_editable(&self, p: (f64, f64), radius: f64) -> Option<ElementId> {
+        let mut best: Option<(f64, ElementId)> = None;
+        for e in &self.elements {
+            if !self.element_editable(e) {
+                continue;
+            }
+            let (a, b) = e.kind.endpoints();
+            let d = point_segment_distance(p, a, b);
+            if d <= radius && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, e.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Borra el elemento editable más cercano (RMB del modo editor). Devuelve
+    /// el ID borrado, o `None` (gesto sin efecto).
+    pub fn remove_near(&mut self, p: (f64, f64), radius: f64) -> Option<ElementId> {
+        let id = self.nearest_editable(p, radius)?;
+        self.elements.retain(|el| el.id != id);
+        Some(id)
+    }
+
+    /// Fija la asignación de una crease por ID (`NotFound` si no existe o no
+    /// es crease; `LayerLocked` si su capa no es editable).
+    pub fn set_assignment(
+        &mut self,
+        id: ElementId,
+        assignment: SegmentAssignment,
+    ) -> Result<(), DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        match self.elements.iter_mut().find(|el| el.id == id) {
+            Some(Element { kind: ElementKind::Crease { assignment: a, .. }, .. }) => {
+                *a = assignment;
+                Ok(())
+            }
+            _ => Err(DocumentError::NotFound),
+        }
+    }
+
+    /// Alterna montaña↔valle de la crease editable más cercana (tecla `C`).
+    /// Las referencias y los CORTES no capturan (una referencia no tiene
+    /// asignación; un corte no tiene dirección de pliegue que alternar).
+    pub fn toggle_assignment_near(&mut self, p: (f64, f64), radius: f64) -> Option<ElementId> {
+        let mut best: Option<(f64, ElementId)> = None;
+        for e in &self.elements {
+            if !self.element_editable(e) {
+                continue;
+            }
+            let ElementKind::Crease { p1, p2, assignment } = e.kind else {
+                continue;
+            };
+            if assignment == SegmentAssignment::Cut {
+                continue;
+            }
+            let d = point_segment_distance(p, p1, p2);
+            if d <= radius && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, e.id));
+            }
+        }
+        let id = best.map(|(_, id)| id)?;
+        if let Some(Element { kind: ElementKind::Crease { assignment, .. }, .. }) =
+            self.elements.iter_mut().find(|el| el.id == id)
+        {
+            *assignment = match *assignment {
+                SegmentAssignment::Mountain => SegmentAssignment::Valley,
+                SegmentAssignment::Valley => SegmentAssignment::Mountain,
+                // Inalcanzable (los cortes no capturan arriba); defensivo.
+                SegmentAssignment::Cut => SegmentAssignment::Cut,
+            };
+        }
+        Some(id)
+    }
+
+    // -- capas ---------------------------------------------------------------
+
+    /// Crea una capa visible y desbloqueada al final del orden de pintado y
+    /// devuelve su ID (no la activa: activar es decisión de la herramienta).
+    pub fn add_layer(&mut self, name: impl Into<String>) -> LayerId {
+        let id = self.fresh_id();
+        self.layers.push(Layer { id, name: name.into(), visible: true, locked: false });
+        id
+    }
+
+    /// Activa una capa existente (las inserciones siguientes caen en ella).
+    pub fn set_active_layer(&mut self, id: LayerId) -> Result<(), DocumentError> {
+        if self.layer(id).is_none() {
+            return Err(DocumentError::NotFound);
+        }
+        self.active_layer = id;
+        Ok(())
+    }
+
+    pub fn set_layer_visible(&mut self, id: LayerId, visible: bool) -> Result<(), DocumentError> {
+        match self.layers.iter_mut().find(|l| l.id == id) {
+            Some(l) => {
+                l.visible = visible;
+                Ok(())
+            }
+            None => Err(DocumentError::NotFound),
+        }
+    }
+
+    pub fn set_layer_locked(&mut self, id: LayerId, locked: bool) -> Result<(), DocumentError> {
+        match self.layers.iter_mut().find(|l| l.id == id) {
+            Some(l) => {
+                l.locked = locked;
+                Ok(())
+            }
+            None => Err(DocumentError::NotFound),
+        }
+    }
+
+    pub fn rename_layer(
+        &mut self,
+        id: LayerId,
+        name: impl Into<String>,
+    ) -> Result<(), DocumentError> {
+        match self.layers.iter_mut().find(|l| l.id == id) {
+            Some(l) => {
+                l.name = name.into();
+                Ok(())
+            }
+            None => Err(DocumentError::NotFound),
+        }
+    }
+
+    /// Elimina una capa Y sus elementos (operación deliberadamente explícita:
+    /// es un snapshot de historial, deshacible). La última capa no se elimina;
+    /// si era la activa, la primera restante pasa a activa.
+    pub fn remove_layer(&mut self, id: LayerId) -> Result<(), DocumentError> {
+        if self.layers.len() == 1 {
+            return Err(DocumentError::LastLayer);
+        }
+        if self.layer(id).is_none() {
+            return Err(DocumentError::NotFound);
+        }
+        self.layers.retain(|l| l.id != id);
+        self.elements.retain(|e| e.layer != id);
+        if self.active_layer == id {
+            self.active_layer = self.layers[0].id;
+        }
+        Ok(())
+    }
+
+    // -- grupos --------------------------------------------------------------
+
+    /// Agrupa un conjunto de elementos EDITABLES bajo un grupo nuevo y
+    /// devuelve su ID. Los IDs inexistentes o no editables se ignoran; si
+    /// ninguno califica, no crea grupo (`None`). v1: grupos PLANOS (agrupar lo
+    /// ya agrupado lo mueve al grupo nuevo) — la jerarquía anidada llega si
+    /// una fase la necesita (YAGNI documentado).
+    pub fn group(&mut self, ids: &[ElementId]) -> Option<GroupId> {
+        let editable: Vec<ElementId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
+            .collect();
+        if editable.is_empty() {
+            return None;
+        }
+        let gid = self.fresh_id();
+        for e in self.elements.iter_mut().filter(|e| editable.contains(&e.id)) {
+            e.group = Some(gid);
+        }
+        Some(gid)
+    }
+
+    /// Desagrupa: limpia el grupo de los elementos indicados (editables).
+    pub fn ungroup(&mut self, ids: &[ElementId]) {
+        let editable: Vec<ElementId> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
+            .collect();
+        for e in self.elements.iter_mut().filter(|e| editable.contains(&e.id)) {
+            e.group = None;
+        }
+    }
+
+    /// Miembros de un grupo (para que seleccionar uno seleccione el grupo).
+    pub fn group_members(&self, gid: GroupId) -> Vec<ElementId> {
+        self.elements.iter().filter(|e| e.group == Some(gid)).map(|e| e.id).collect()
+    }
+
+    // -- guías ---------------------------------------------------------------
+
+    /// Añade una guía; la posición se recorta al bounding box del papel.
+    /// `None` si no es finita (gesto sin efecto).
+    pub fn add_guide(&mut self, axis: GuideAxis, position: f64) -> Option<GuideId> {
+        if !position.is_finite() {
+            return None;
+        }
+        let (w, h) = self.paper.extent();
+        let limit = match axis {
+            GuideAxis::Vertical => w,
+            GuideAxis::Horizontal => h,
+        };
+        let id = self.fresh_id();
+        self.guides.push(Guide { id, axis, position: position.clamp(0.0, limit) });
+        Some(id)
+    }
+
+    pub fn remove_guide(&mut self, id: GuideId) -> Result<(), DocumentError> {
+        let before = self.guides.len();
+        self.guides.retain(|g| g.id != id);
+        if self.guides.len() == before {
+            return Err(DocumentError::NotFound);
+        }
+        Ok(())
+    }
+
+    // -- construcción --------------------------------------------------------
+
+    /// Convierte el documento en un `CreasePattern` DELEGANDO en
+    /// `engine::planar` (`planarize` para el papel cuadrado,
+    /// `planarize_with_border` para el poligonal). Entran TODAS las creases
+    /// de TODAS las capas (decisión nº2 del módulo: la visibilidad es de la
+    /// vista, no de la geometría); las referencias y guías jamás entran. El
+    /// resultado aún debe pasar `validate_crease_pattern` (puerta del camino
+    /// documento-nuevo del adaptador).
+    pub fn to_crease_pattern(&self) -> Result<CreasePattern, PlanarError> {
+        let segments: Vec<Segment> = self
+            .elements
+            .iter()
+            .filter_map(|e| match e.kind {
+                ElementKind::Crease { p1, p2, assignment } => {
+                    Some(Segment { p1, p2, assignment })
+                }
+                ElementKind::Reference { .. } => None,
+            })
+            .collect();
+        match &self.paper {
+            Paper::Square { size } => planarize(*size, &segments),
+            Paper::Polygon { outline } => planarize_with_border(outline, &segments),
+        }
+    }
+}
+
+/// Distancia euclídea de `p` al segmento cerrado `[a, b]` (compartida por
+/// documento y snapping; la variante del engine es privada y en tipos de
+/// nalgebra — duplicar 8 líneas elementales sigue siendo más barato que abrir
+/// esa API, misma decisión que en 4.1).
+pub fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l2 = dx * dx + dy * dy;
+    if l2 == 0.0 {
+        return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0);
+    let (px, py) = (a.0 + t * dx, a.1 + t * dy);
+    ((p.0 - px).powi(2) + (p.1 - py).powi(2)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::cp::CreaseAssignment;
+
+    fn doc() -> EditorDocument {
+        EditorDocument::new(2.0, 8).expect("configuración válida")
+    }
+
+    /// GARANTIZA: constructor validado (misma política que 4.1) y estado
+    /// inicial — una capa visible, desbloqueada y activa; documento vacío.
+    #[test]
+    fn constructor_validates_and_seeds_base_layer() {
+        assert!(EditorDocument::new(0.0, 8).is_err());
+        assert!(EditorDocument::new(f64::NAN, 8).is_err());
+        assert!(EditorDocument::new(2.0, 0).is_err());
+        let d = doc();
+        assert_eq!(d.layers().len(), 1);
+        let base = &d.layers()[0];
+        assert!(base.visible && !base.locked);
+        assert_eq!(d.active_layer(), base.id);
+        assert!(d.is_empty());
+        assert_eq!(d.grid_step(), 0.25);
+    }
+
+    /// GARANTIZA la decisión nº1 del módulo: el documento NO cuantiza — las
+    /// coordenadas se guardan crudas (solo recorte al papel), de modo que la
+    /// geometría fuera de rejilla (importada) sobrevive intacta. NaN/inf son
+    /// gesto sin efecto, degenerado tras recorte también.
+    #[test]
+    fn document_stores_raw_coordinates_without_grid_snap() {
+        let mut d = doc();
+        let id = d
+            .add_crease((0.13, -0.4), (1.87, 2.6), SegmentAssignment::Mountain)
+            .expect("capa desbloqueada")
+            .expect("no degenerado");
+        let (p1, p2) = d.element(id).unwrap().kind.endpoints();
+        assert_eq!(p1, (0.13, 0.0), "recorta al papel pero NO cuantiza");
+        assert_eq!(p2, (1.87, 2.0));
+        assert_eq!(d.add_crease((f64::NAN, 0.0), (1.0, 1.0), SegmentAssignment::Valley), Ok(None));
+        assert_eq!(
+            d.add_crease((-5.0, 0.5), (-9.0, 0.5), SegmentAssignment::Valley),
+            Ok(None),
+            "ambos extremos recortan al mismo punto del borde ⇒ degenerado"
+        );
+        assert_eq!(d.len(), 1);
+    }
+
+    /// GARANTIZA: IDs estables, únicos y jamás reutilizados entre TODOS los
+    /// tipos de objeto (elementos, capas, grupos, guías comparten contador).
+    #[test]
+    fn ids_are_stable_and_never_reused() {
+        let mut d = doc();
+        let a = d.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let layer = d.add_layer("Detalle");
+        let b = d.add_crease((0.0, 2.0), (2.0, 0.0), SegmentAssignment::Valley).unwrap().unwrap();
+        let guide = d.add_guide(GuideAxis::Vertical, 1.0).unwrap();
+        assert!(a < layer && layer < b && b < guide, "contador único monotónico");
+        d.remove_element(a).unwrap();
+        let c = d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        assert!(c > guide, "el ID del borrado no se reutiliza");
+    }
+
+    /// GARANTIZA la decisión nº2: construir usa TODAS las creases aunque su
+    /// capa esté oculta (visibilidad = vista, no geometría), y las líneas de
+    /// referencia JAMÁS entran a planarize.
+    #[test]
+    fn build_ignores_visibility_and_excludes_references() {
+        let mut d = doc();
+        d.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        // Referencia cruzada: si entrara a planarize, partiría la diagonal y
+        // cambiaría el conteo de caras.
+        d.add_reference((0.0, 2.0), (2.0, 0.0)).unwrap().unwrap();
+        let hidden = d.add_layer("Oculta");
+        d.set_active_layer(hidden).unwrap();
+        d.add_crease((0.0, 1.0), (1.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.set_layer_visible(hidden, false).unwrap();
+
+        let cp = d.to_crease_pattern().expect("planariza");
+        let mountains =
+            cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain).count();
+        let valleys =
+            cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley).count();
+        assert_eq!(mountains, 2, "la diagonal quedó partida por la valle oculta (que SÍ entró)");
+        assert!(valleys >= 1, "la crease de la capa oculta entró al build");
+        // La referencia NO partió nada más: sin ella la diagonal + valle dan
+        // exactamente este patrón; una referencia plegante habría añadido
+        // vértices interiores extra.
+        let interior = cp.vertices.iter().filter(|v| !v.is_boundary).count();
+        assert_eq!(interior, 1, "solo el cruce diagonal×valle; la referencia no existe para planar");
+    }
+
+    /// GARANTIZA: el bloqueo de capa gobierna la EDICIÓN — insertar en capa
+    /// bloqueada es `Err(LayerLocked)` sin tocar nada; borrar/reasignar
+    /// elementos de capa bloqueada u oculta se rechaza; la captura por
+    /// proximidad los ignora (no se edita lo que no se puede tocar).
+    #[test]
+    fn locked_and_hidden_layers_are_not_editable() {
+        let mut d = doc();
+        let base = d.active_layer();
+        let id = d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+
+        d.set_layer_locked(base, true).unwrap();
+        assert_eq!(
+            d.add_crease((0.0, 0.5), (2.0, 0.5), SegmentAssignment::Valley),
+            Err(DocumentError::LayerLocked(base))
+        );
+        assert_eq!(d.remove_element(id), Err(DocumentError::LayerLocked(base)));
+        assert_eq!(d.set_assignment(id, SegmentAssignment::Valley), Err(DocumentError::LayerLocked(base)));
+        assert_eq!(d.nearest_editable((1.0, 1.01), 0.06), None, "bloqueada no captura");
+        assert_eq!(d.toggle_assignment_near((1.0, 1.01), 0.06), None);
+        assert_eq!(d.remove_near((1.0, 1.01), 0.06), None);
+
+        d.set_layer_locked(base, false).unwrap();
+        d.set_layer_visible(base, false).unwrap();
+        assert_eq!(d.nearest_editable((1.0, 1.01), 0.06), None, "oculta tampoco captura");
+
+        d.set_layer_visible(base, true).unwrap();
+        assert_eq!(d.nearest_editable((1.0, 1.01), 0.06), Some(id), "editable de nuevo");
+        d.toggle_assignment_near((1.0, 1.01), 0.06).unwrap();
+        match d.element(id).unwrap().kind {
+            ElementKind::Crease { assignment, .. } => {
+                assert_eq!(assignment, SegmentAssignment::Valley)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// GARANTIZA: ciclo de vida de capas — crear, activar, renombrar,
+    /// eliminar (arrastra sus elementos, reasigna la activa) y la última capa
+    /// es ineliminable.
+    #[test]
+    fn layer_lifecycle() {
+        let mut d = doc();
+        let base = d.active_layer();
+        assert_eq!(d.remove_layer(base), Err(DocumentError::LastLayer));
+
+        let detail = d.add_layer("Detalle");
+        d.set_active_layer(detail).unwrap();
+        let in_detail =
+            d.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.rename_layer(detail, "Detalle fino").unwrap();
+        assert_eq!(d.layer(detail).unwrap().name, "Detalle fino");
+
+        d.remove_layer(detail).unwrap();
+        assert!(d.element(in_detail).is_none(), "eliminar la capa arrastra sus elementos");
+        assert_eq!(d.active_layer(), base, "la activa cayó a la primera restante");
+        assert_eq!(d.set_active_layer(detail), Err(DocumentError::NotFound));
+    }
+
+    /// GARANTIZA: agrupar/desagrupar planos — solo editables califican, el
+    /// grupo devuelve sus miembros, y desagrupar limpia.
+    #[test]
+    fn grouping_is_flat_and_respects_editability() {
+        let mut d = doc();
+        let a = d.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b = d.add_crease((0.0, 2.0), (2.0, 0.0), SegmentAssignment::Valley).unwrap().unwrap();
+        assert_eq!(d.group(&[]), None);
+        assert_eq!(d.group(&[999]), None, "nada editable ⇒ sin grupo");
+        let gid = d.group(&[a, b, 999]).expect("dos editables");
+        let mut members = d.group_members(gid);
+        members.sort_unstable();
+        assert_eq!(members, vec![a, b]);
+        d.ungroup(&[a]);
+        assert_eq!(d.group_members(gid), vec![b], "desagrupar es por elemento");
+    }
+
+    /// GARANTIZA: guías — inserción validada (no finito = sin efecto),
+    /// recorte al papel, borrado por ID.
+    #[test]
+    fn guides_lifecycle() {
+        let mut d = doc();
+        assert_eq!(d.add_guide(GuideAxis::Vertical, f64::NAN), None);
+        let g = d.add_guide(GuideAxis::Horizontal, 5.0).unwrap();
+        assert_eq!(d.guides()[0].position, 2.0, "recortada al papel");
+        d.remove_guide(g).unwrap();
+        assert_eq!(d.remove_guide(g), Err(DocumentError::NotFound));
+    }
+
+    /// GARANTIZA el roundtrip estructural heredado de 4.1: la cruz M/V
+    /// produce el mismo CP (4 caras, 1 vértice interior, tramos partidos) —
+    /// la delegación en `planar` sobrevivió la generalización del documento.
+    #[test]
+    fn cross_still_roundtrips_like_phase_41() {
+        let mut d = doc();
+        d.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        let cp = d.to_crease_pattern().expect("la cruz planariza");
+        assert_eq!(cp.vertices.len(), 9);
+        assert_eq!(cp.faces.len(), 4);
+        let interior = cp.vertices.iter().filter(|v| !v.is_boundary).count();
+        assert_eq!(interior, 1);
+    }
+
+    /// GARANTIZA: los errores de `planar` se propagan sin disfraz y el
+    /// documento queda intacto tras un rechazo (mismo contrato que 4.1).
+    #[test]
+    fn planar_errors_propagate_and_document_survives() {
+        let mut d = doc();
+        d.add_crease((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
+        let before = d.clone();
+        assert!(matches!(d.to_crease_pattern(), Err(PlanarError::DanglingCrease { .. })));
+        assert_eq!(d, before);
+    }
+}

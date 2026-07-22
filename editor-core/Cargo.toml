@@ -1,0 +1,10 @@
+[package]
+name = "editor-core"
+version = "0.1.0"
+edition = "2021"
+description = "Documento, selección, snapping e importador del editor profesional de crease patterns (Fase 6.1) — Rust puro, sin Bevy, testeable headless"
+
+[dependencies]
+# Única dependencia: los tipos de CP y la planarización viven en el engine
+# (principio del repo: el editor NUNCA reimplementa geometría del plegado).
+engine = { path = "../engine" }

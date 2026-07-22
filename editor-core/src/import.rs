@@ -1,0 +1,516 @@
+//! Importador `CreasePattern → EditorDocument` (Fase 6.1) — la dirección que
+//! NO existía: hasta ahora la conversión era unidireccional (sketch → CP vía
+//! `planarize`). Con esto, presets, candidatos del VAE y archivos FOLD (6.5)
+//! se abren como documentos EDITABLES.
+//!
+//! ## Semántica y límites honestos (documentados, con test cada uno)
+//!
+//! - **Border → papel del documento.** Las creases `Border` deben formar UN
+//!   lazo cerrado (cada vértice de borde con exactamente dos aristas Border).
+//!   El lazo se simplifica (los vértices colineales — subdivisiones del borde
+//!   por contactos de creases — se funden) y se ancla en el origen. Si el
+//!   resultado es un cuadrado alineado a ejes, el documento usa el papel
+//!   cuadrado clásico de 4.1; si no, papel POLIGONAL
+//!   ([`Paper::Polygon`](crate::document::Paper)) — los CPs de la gramática
+//!   Miura tienen contorno en zigzag y sin esto no serían editables. Varios
+//!   lazos (agujeros, kirigami) → error tipado
+//!   [`ImportError::UnsupportedPaperShape`]: el documento aún no los modela
+//!   y se dice, no se disimula.
+//! - **Mountain/Valley → elementos crease.** La geometría se conserva CRUDA
+//!   (el documento no cuantiza — decisión nº1 de `document`).
+//! - **`target_fold_angle` se DESCARTA.** Al reconstruir, `planarize*`
+//!   re-deriva los ángulos objetivo desde la asignación (valle +, montaña −,
+//!   su convención documentada), exactamente como con un sketch dibujado a
+//!   mano: la puerta de `validate_crease_pattern` re-certifica después. Un
+//!   CP cuyo plegado dependiera de ángulos objetivo no estándar fallará esa
+//!   puerta y el usuario verá el motivo — nunca un plegado silenciosamente
+//!   distinto.
+//! - **`Flat` → línea de REFERENCIA.** Las aristas auxiliares de
+//!   triangulación no son pliegues; se conservan como referencias visibles
+//!   (no entran a `planarize`). Si el CP las necesitaba para rigidizar caras
+//!   no convexas, la reconstrucción lo dirá en la puerta de validación — el
+//!   importador no inventa geometría.
+
+use std::collections::HashMap;
+
+use crate::document::EditorDocument;
+use engine::cp::{CreaseAssignment, CreasePattern};
+
+/// Tolerancia RELATIVA de las comprobaciones geométricas del importador
+/// (colinealidad al simplificar el lazo, cuadratura del papel). Del orden de
+/// las tolerancias de validación aguas abajo, no de la rejilla 1e-12 de
+/// `planar` (aquí se decide "es el mismo papel", no "es el mismo punto").
+pub const RELATIVE_TOLERANCE: f64 = 1e-9;
+
+/// Errores del importador, siempre explicables.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportError {
+    /// CP sin vértices: no hay nada que importar.
+    EmptyPattern,
+    /// Alguna coordenada no finita (el documento jamás almacena NaN/inf).
+    NonFiniteCoordinate { vertex: usize },
+    /// El borde no forma un papel que el documento pueda representar sin
+    /// pérdida (sin lazo Border, lazo abierto/ramificado, varios lazos —
+    /// agujeros/kirigami — o degenerado). El mensaje detalla qué falló.
+    UnsupportedPaperShape(String),
+}
+
+/// Importa un `CreasePattern` como documento editable. `grid_divisions`
+/// configura la rejilla del documento resultante (la rejilla es una ayuda de
+/// HERRAMIENTA: no toca la geometría importada).
+pub fn document_from_crease_pattern(
+    cp: &CreasePattern,
+    grid_divisions: u32,
+) -> Result<EditorDocument, ImportError> {
+    if cp.vertices.is_empty() {
+        return Err(ImportError::EmptyPattern);
+    }
+    for (i, v) in cp.vertices.iter().enumerate() {
+        if !v.position.x.is_finite() || !v.position.y.is_finite() {
+            return Err(ImportError::NonFiniteCoordinate { vertex: i });
+        }
+    }
+
+    let outline = border_loop(cp)?;
+    let scale = outline_scale(&outline);
+    let simplified = simplify_collinear(&outline, RELATIVE_TOLERANCE * scale);
+    if simplified.len() < 3 {
+        return Err(ImportError::UnsupportedPaperShape(
+            "el lazo Border colapsa a menos de 3 esquinas".to_string(),
+        ));
+    }
+
+    // Ancla del documento: el mínimo del lazo (todo el CP se traslada igual).
+    let min_x = simplified.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let min_y = simplified.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+
+    let mut doc = build_document(&simplified, min_x, min_y, grid_divisions, scale)?;
+
+    // Los cortes de un CP operado por la cirugía de `planar` vienen como DOS
+    // labios coincidentes: el documento los dedupe a UN elemento (canónico
+    // por extremos cuantizados) — al reconstruir, `planarize` vuelve a hacer
+    // la cirugía y regenera ambos labios.
+    let mut seen_cuts: std::collections::HashSet<((i64, i64), (i64, i64))> =
+        std::collections::HashSet::new();
+    let qcut = |p: (f64, f64)| ((p.0 / 1e-9).round() as i64, (p.1 / 1e-9).round() as i64);
+
+    for c in &cp.creases {
+        let a = cp.vertices[c.v0].position;
+        let b = cp.vertices[c.v1].position;
+        let p1 = (a.x - min_x, a.y - min_y);
+        let p2 = (b.x - min_x, b.y - min_y);
+        let result = match c.assignment {
+            CreaseAssignment::Border => continue, // ya es el papel
+            CreaseAssignment::Mountain => {
+                doc.add_crease(p1, p2, engine::planar::SegmentAssignment::Mountain)
+            }
+            CreaseAssignment::Valley => {
+                doc.add_crease(p1, p2, engine::planar::SegmentAssignment::Valley)
+            }
+            CreaseAssignment::Flat => doc.add_reference(p1, p2),
+            CreaseAssignment::Cut => {
+                let (mut ka, mut kb) = (qcut(p1), qcut(p2));
+                if kb < ka {
+                    std::mem::swap(&mut ka, &mut kb);
+                }
+                if !seen_cuts.insert((ka, kb)) {
+                    continue; // el otro labio del mismo corte
+                }
+                doc.add_crease(p1, p2, engine::planar::SegmentAssignment::Cut)
+            }
+        };
+        // La capa recién creada nunca está bloqueada; degenerados no existen
+        // en un CP bien formado (CpError los rechaza al cargar).
+        debug_assert!(
+            matches!(result, Ok(Some(_))),
+            "crease degenerada en un CP bien formado"
+        );
+    }
+    Ok(doc)
+}
+
+/// Reconstruye el lazo de borde como polígono ordenado recorriendo las
+/// creases `Border`. El recorrido es por POSICIONES cuantizadas, no por ids
+/// de vértice: la cirugía de cortes (6.2) duplica el vértice de la boca de
+/// una ranura sobre el borde — dos copias coincidentes con UNA arista Border
+/// cada una — y para la FORMA del papel esas copias son el mismo punto (la
+/// ranura es un elemento del documento, no un cambio de contorno). Exige UN
+/// único lazo cerrado: cada posición con exactamente dos aristas Border.
+fn border_loop(cp: &CreasePattern) -> Result<Vec<(f64, f64)>, ImportError> {
+    // Cuantización de posiciones al orden de la tolerancia relativa.
+    let scale = cp
+        .vertices
+        .iter()
+        .flat_map(|v| [v.position.x.abs(), v.position.y.abs()])
+        .fold(1.0f64, f64::max);
+    let quantum = RELATIVE_TOLERANCE * scale;
+    let key = |v: usize| -> (i64, i64) {
+        let p = cp.vertices[v].position;
+        ((p.x / quantum).round() as i64, (p.y / quantum).round() as i64)
+    };
+
+    let mut adjacency: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+    let mut representative: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
+    let mut border_edges = 0usize;
+    for c in &cp.creases {
+        if c.assignment != CreaseAssignment::Border {
+            continue;
+        }
+        border_edges += 1;
+        let (ka, kb) = (key(c.v0), key(c.v1));
+        let (pa, pb) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+        representative.entry(ka).or_insert((pa.x, pa.y));
+        representative.entry(kb).or_insert((pb.x, pb.y));
+        adjacency.entry(ka).or_default().push(kb);
+        adjacency.entry(kb).or_default().push(ka);
+    }
+    if border_edges == 0 {
+        return Err(ImportError::UnsupportedPaperShape(
+            "el CP no tiene creases Border: no hay papel que reconstruir".to_string(),
+        ));
+    }
+    for (k, neighbors) in &adjacency {
+        if neighbors.len() != 2 {
+            return Err(ImportError::UnsupportedPaperShape(format!(
+                "la posición de borde ({}, {}) tiene {} aristas Border (un lazo cerrado exige 2): borde abierto o ramificado",
+                representative[k].0,
+                representative[k].1,
+                neighbors.len()
+            )));
+        }
+    }
+    // Recorrido determinista: arranca en la posición menor, hacia su vecina
+    // menor.
+    let start = *adjacency.keys().min().expect("hay aristas Border");
+    let mut ordered = vec![start];
+    let mut prev = start;
+    let mut current = *adjacency[&start].iter().min().expect("grado 2");
+    while current != start {
+        ordered.push(current);
+        let next = *adjacency[&current]
+            .iter()
+            .find(|&&n| n != prev)
+            .expect("grado 2: siempre hay un vecino distinto del anterior");
+        prev = current;
+        current = next;
+    }
+    if ordered.len() != adjacency.len() {
+        return Err(ImportError::UnsupportedPaperShape(format!(
+            "las creases Border forman más de un lazo ({} posiciones de borde, {} en el lazo recorrido): agujeros aún no se importan",
+            adjacency.len(),
+            ordered.len()
+        )));
+    }
+    Ok(ordered.into_iter().map(|k| representative[&k]).collect())
+}
+
+fn outline_scale(outline: &[(f64, f64)]) -> f64 {
+    let min_x = outline.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let max_x = outline.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = outline.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let max_y = outline.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+    (max_x - min_x).max(max_y - min_y).max(1.0)
+}
+
+/// Funde los vértices colineales del lazo (subdivisiones del borde por
+/// contactos de creases): un vértice se elimina si dista ≤ `eps` del segmento
+/// entre sus vecinos. Itera hasta estabilizarse (la eliminación puede crear
+/// nueva colinealidad).
+fn simplify_collinear(outline: &[(f64, f64)], eps: f64) -> Vec<(f64, f64)> {
+    let mut points = outline.to_vec();
+    loop {
+        let n = points.len();
+        if n < 4 {
+            return points;
+        }
+        let mut removed = false;
+        let mut kept = Vec::with_capacity(n);
+        for i in 0..n {
+            let a = points[(i + n - 1) % n];
+            let b = points[i];
+            let c = points[(i + 1) % n];
+            if crate::document::point_segment_distance(b, a, c) <= eps {
+                removed = true;
+                continue;
+            }
+            kept.push(b);
+        }
+        if !removed {
+            return points;
+        }
+        points = kept;
+    }
+}
+
+/// Construye el documento con el papel adecuado: cuadrado alineado a ejes si
+/// el lazo simplificado lo es (conserva la semántica 4.1), poligonal si no.
+fn build_document(
+    simplified: &[(f64, f64)],
+    min_x: f64,
+    min_y: f64,
+    grid_divisions: u32,
+    scale: f64,
+) -> Result<EditorDocument, ImportError> {
+    let eps = RELATIVE_TOLERANCE * scale;
+    let anchored: Vec<(f64, f64)> =
+        simplified.iter().map(|(x, y)| (x - min_x, y - min_y)).collect();
+
+    let is_square = anchored.len() == 4 && {
+        let mut axis_aligned = true;
+        for i in 0..4 {
+            let a = anchored[i];
+            let b = anchored[(i + 1) % 4];
+            if (a.0 - b.0).abs() > eps && (a.1 - b.1).abs() > eps {
+                axis_aligned = false;
+            }
+        }
+        let w = anchored.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+        let h = anchored.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        axis_aligned && (w - h).abs() <= eps
+    };
+
+    if is_square {
+        let side = anchored.iter().map(|c| c.0).fold(f64::NEG_INFINITY, f64::max);
+        EditorDocument::new(side, grid_divisions).map_err(ImportError::UnsupportedPaperShape)
+    } else {
+        EditorDocument::with_polygon_paper(&anchored, grid_divisions)
+            .map_err(ImportError::UnsupportedPaperShape)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::document::{ElementKind, Paper};
+    use engine::cp::CreasePattern;
+    use engine::planar::{planarize, planarize_with_border, Segment, SegmentAssignment};
+
+    /// Forma canónica de un CP para comparar geometría con independencia del
+    /// ORDEN de vértices/creases que cada camino produzca: multiconjunto de
+    /// creases como (extremos ordenados lexicográficamente, asignación),
+    /// redondeado a 1e-9, más el multiconjunto de posiciones de vértices.
+    fn canonical(cp: &CreasePattern) -> (Vec<((i64, i64), (i64, i64), u8)>, Vec<(i64, i64)>, usize) {
+        let q = |v: f64| (v / 1e-9).round() as i64;
+        let mut creases: Vec<((i64, i64), (i64, i64), u8)> = cp
+            .creases
+            .iter()
+            .map(|c| {
+                let a = cp.vertices[c.v0].position;
+                let b = cp.vertices[c.v1].position;
+                let (mut pa, mut pb) = ((q(a.x), q(a.y)), (q(b.x), q(b.y)));
+                if pb < pa {
+                    std::mem::swap(&mut pa, &mut pb);
+                }
+                let tag = match c.assignment {
+                    engine::cp::CreaseAssignment::Mountain => 0,
+                    engine::cp::CreaseAssignment::Valley => 1,
+                    engine::cp::CreaseAssignment::Border => 2,
+                    engine::cp::CreaseAssignment::Flat => 3,
+                    engine::cp::CreaseAssignment::Cut => 4,
+                };
+                (pa, pb, tag)
+            })
+            .collect();
+        creases.sort_unstable();
+        let mut vertices: Vec<(i64, i64)> =
+            cp.vertices.iter().map(|v| (q(v.position.x), q(v.position.y))).collect();
+        vertices.sort_unstable();
+        (creases, vertices, cp.faces.len())
+    }
+
+    /// GARANTIZA el round-trip del plan (doc → CP → doc → CP idéntico): un
+    /// documento con geometría FUERA de rejilla planariza, se importa y
+    /// vuelve a planarizar en el MISMO CP canónico — el importador no pierde
+    /// ni cuantiza geometría. El papel cuadrado se DETECTA como cuadrado.
+    #[test]
+    fn roundtrip_doc_cp_doc_cp_is_identity() {
+        let mut d1 = EditorDocument::new(2.0, 8).unwrap();
+        // Cruce en (0.7, 0.7): nada de esto cae en la rejilla de paso 0.25.
+        d1.add_crease((0.7, 0.0), (0.7, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d1.add_crease((0.0, 0.7), (2.0, 0.7), SegmentAssignment::Valley).unwrap().unwrap();
+        let cp1 = d1.to_crease_pattern().expect("planariza");
+
+        let d2 = document_from_crease_pattern(&cp1, 8).expect("importa");
+        assert_eq!(*d2.paper(), Paper::Square { size: 2.0 }, "el cuadrado se reconoce");
+        let cp2 = d2.to_crease_pattern().expect("re-planariza");
+        assert_eq!(canonical(&cp1), canonical(&cp2), "round-trip sin pérdida");
+        // El documento importado tiene los tramos YA partidos por planarize
+        // (4 medias creases), no los 2 trazos originales: la identidad es
+        // del CP, no del número de elementos — límite documentado.
+        assert_eq!(d2.len(), 4);
+    }
+
+    /// GARANTIZA: import traslada el papel a origen (un CP en coordenadas
+    /// arbitrarias importa igual), el borde subdividido por contactos de
+    /// creases se SIMPLIFICA (colineales fundidos) y Border no genera
+    /// elementos.
+    #[test]
+    fn import_translates_simplifies_and_drops_border() {
+        // La cruz subdivide cada lado del borde en dos tramos colineales.
+        let segments = [
+            Segment { p1: (1.0, 0.0), p2: (1.0, 2.0), assignment: SegmentAssignment::Mountain },
+            Segment { p1: (0.0, 1.0), p2: (2.0, 1.0), assignment: SegmentAssignment::Valley },
+        ];
+        let mut cp = planarize(2.0, &segments).unwrap();
+        for v in &mut cp.vertices {
+            v.position.x -= 5.0;
+            v.position.y += 3.0;
+        }
+        let d = document_from_crease_pattern(&cp, 8).expect("importa trasladado");
+        assert_eq!(*d.paper(), Paper::Square { size: 2.0 }, "8 tramos de borde → 4 esquinas");
+        assert_eq!(d.len(), 4, "solo los 4 medios trazos de la cruz");
+        assert!(d
+            .elements()
+            .iter()
+            .all(|e| matches!(e.kind, ElementKind::Crease { .. })));
+    }
+
+    /// GARANTIZA (papel poligonal): un CP con borde en L (cóncavo, 6 esquinas)
+    /// importa como `Paper::Polygon` y su reconstrucción es canónicamente EL
+    /// MISMO CP — la promesa "editar presets Miura (contorno zigzag)" depende
+    /// exactamente de esto.
+    #[test]
+    fn concave_polygon_paper_roundtrips() {
+        let border = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
+        let segments = [Segment {
+            p1: (0.0, 0.0),
+            p2: (1.0, 1.0),
+            assignment: SegmentAssignment::Mountain,
+        }];
+        let cp1 = planarize_with_border(&border, &segments).expect("la L planariza");
+        let d = document_from_crease_pattern(&cp1, 8).expect("importa la L");
+        assert!(matches!(d.paper(), Paper::Polygon { outline } if outline.len() == 6));
+        assert_eq!(d.paper_extent(), (2.0, 2.0));
+        let cp2 = d.to_crease_pattern().expect("re-planariza");
+        assert_eq!(canonical(&cp1), canonical(&cp2), "round-trip poligonal sin pérdida");
+    }
+
+    /// GARANTIZA: papel RECTANGULAR (no cuadrado) ya no es error — importa
+    /// como polígono de 4 esquinas y reconstruye.
+    #[test]
+    fn rectangular_paper_imports_as_polygon() {
+        let json = r#"{
+            "vertices": [
+                {"position": [0.0, 0.0], "is_boundary": true},
+                {"position": [2.0, 0.0], "is_boundary": true},
+                {"position": [2.0, 1.0], "is_boundary": true},
+                {"position": [0.0, 1.0], "is_boundary": true}
+            ],
+            "creases": [
+                {"v0": 0, "v1": 1, "assignment": "Border"},
+                {"v0": 1, "v1": 2, "assignment": "Border"},
+                {"v0": 2, "v1": 3, "assignment": "Border"},
+                {"v0": 3, "v1": 0, "assignment": "Border"}
+            ],
+            "faces": [{"vertices": [0, 1, 2, 3]}]
+        }"#;
+        let cp = CreasePattern::from_json_str(json).expect("CP válido");
+        let d = document_from_crease_pattern(&cp, 8).expect("el rectángulo importa");
+        assert!(matches!(d.paper(), Paper::Polygon { outline } if outline.len() == 4));
+        assert_eq!(d.paper_extent(), (2.0, 1.0));
+        assert_eq!(d.to_crease_pattern().expect("reconstruye").faces.len(), 1);
+    }
+
+    /// GARANTIZA: las aristas `Flat` importan como REFERENCIA (visibles, no
+    /// pliegan) — y por tanto no vuelven a entrar al planarize del documento.
+    #[test]
+    fn flat_creases_become_references() {
+        let json = r#"{
+            "vertices": [
+                {"position": [0.0, 0.0], "is_boundary": true},
+                {"position": [2.0, 0.0], "is_boundary": true},
+                {"position": [2.0, 2.0], "is_boundary": true},
+                {"position": [0.0, 2.0], "is_boundary": true}
+            ],
+            "creases": [
+                {"v0": 0, "v1": 1, "assignment": "Border"},
+                {"v0": 1, "v1": 2, "assignment": "Border"},
+                {"v0": 2, "v1": 3, "assignment": "Border"},
+                {"v0": 3, "v1": 0, "assignment": "Border"},
+                {"v0": 0, "v1": 2, "assignment": "Flat"}
+            ],
+            "faces": [
+                {"vertices": [0, 1, 2]},
+                {"vertices": [0, 2, 3]}
+            ]
+        }"#;
+        let cp = CreasePattern::from_json_str(json).expect("CP válido");
+        let d = document_from_crease_pattern(&cp, 8).expect("importa");
+        assert_eq!(d.len(), 1);
+        assert!(matches!(d.elements()[0].kind, ElementKind::Reference { .. }));
+        // La referencia no pliega: reconstruir da el papel liso (1 cara).
+        let rebuilt = d.to_crease_pattern().expect("papel liso");
+        assert_eq!(rebuilt.faces.len(), 1);
+    }
+
+    /// GARANTIZA la frontera de tipo: un borde ABIERTO (falta una arista
+    /// Border) es `UnsupportedPaperShape` explicable, nunca un papel
+    /// inventado.
+    #[test]
+    fn open_border_is_a_typed_error() {
+        let cp_full = planarize(2.0, &[]).unwrap();
+        let mut cp = cp_full.clone();
+        cp.creases.pop(); // rompe el lazo
+        assert!(matches!(
+            document_from_crease_pattern(&cp, 8),
+            Err(ImportError::UnsupportedPaperShape(_))
+        ));
+        // Sin NINGUNA crease Border tampoco hay papel.
+        let mut bare = cp_full;
+        bare.creases.clear();
+        assert!(matches!(
+            document_from_crease_pattern(&bare, 8),
+            Err(ImportError::UnsupportedPaperShape(_))
+        ));
+    }
+
+    /// GARANTIZA (6.2) el round-trip de CORTES: un documento con corte
+    /// planariza (cirugía → dos labios), se importa (labios deduplicados a
+    /// UN elemento Cut) y re-planariza en el MISMO CP canónico — la cirugía
+    /// es reproducible desde el documento importado.
+    #[test]
+    fn cut_roundtrips_through_import() {
+        let mut d1 = EditorDocument::new(2.0, 8).unwrap();
+        d1.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d1.add_crease((0.0, 1.0), (1.0, 1.0), SegmentAssignment::Cut).unwrap().unwrap();
+        let cp1 = d1.to_crease_pattern().expect("el libro con ranura planariza");
+        assert_eq!(
+            cp1.creases.iter().filter(|c| c.assignment == engine::cp::CreaseAssignment::Cut).count(),
+            2,
+            "la cirugía emitió dos labios"
+        );
+
+        let d2 = document_from_crease_pattern(&cp1, 8).expect("importa");
+        let cut_elements = d2
+            .elements()
+            .iter()
+            .filter(|e| {
+                matches!(e.kind, ElementKind::Crease { assignment: SegmentAssignment::Cut, .. })
+            })
+            .count();
+        assert_eq!(cut_elements, 1, "los dos labios se deduplican a UN elemento de corte");
+
+        let cp2 = d2.to_crease_pattern().expect("re-planariza (la cirugía se repite)");
+        assert_eq!(canonical(&cp1), canonical(&cp2), "round-trip de corte sin pérdida");
+    }
+
+    /// GARANTIZA: CP vacío y coordenadas no finitas son errores tipados (el
+    /// documento jamás recibe basura).
+    #[test]
+    fn empty_and_non_finite_are_typed_errors() {
+        let empty = CreasePattern { vertices: vec![], creases: vec![], faces: vec![] };
+        assert_eq!(document_from_crease_pattern(&empty, 8), Err(ImportError::EmptyPattern));
+
+        let segments = [Segment {
+            p1: (0.0, 0.0),
+            p2: (2.0, 2.0),
+            assignment: SegmentAssignment::Mountain,
+        }];
+        let mut cp = planarize(2.0, &segments).unwrap();
+        cp.vertices[0].position.x = f64::NAN;
+        assert!(matches!(
+            document_from_crease_pattern(&cp, 8),
+            Err(ImportError::NonFiniteCoordinate { .. })
+        ));
+    }
+}

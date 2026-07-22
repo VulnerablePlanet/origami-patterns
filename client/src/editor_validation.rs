@@ -1,10 +1,11 @@
-//! Validación EN VIVO por vértice del sketch del editor (Fase 4.2), pura.
+//! Validación EN VIVO por vértice del documento del editor (Fase 4.2; desde
+//! 6.1 opera sobre el `EditorDocument` de `editor-core`), pura.
 //!
 //! Mientras el usuario dibuja, el editor debe ENSEÑAR qué vértice viola qué
 //! teorema local (dibujar líneas arbitrarias casi nunca cumple
 //! Kawasaki/Maekawa). Este módulo produce ese estado a partir del
-//! [`EditorSketch`]: planariza con `engine::planar` (vía
-//! `EditorSketch::to_crease_pattern`) y, si hay `CreasePattern`, evalúa en
+//! [`EditorDocument`]: planariza con `engine::planar` (vía
+//! `EditorDocument::to_crease_pattern`) y, si hay `CreasePattern`, evalúa en
 //! cada vértice INTERIOR los checks locales REUTILIZANDO los validadores del
 //! engine (`kawasaki_check`, `maekawa_check` y, desde 5.1,
 //! `local_flat_foldability_check` — principio nº 2: la matemática de
@@ -35,7 +36,7 @@
 //!
 //! Puro: sin ECS ni ventana, testeable headless.
 
-use crate::editor::EditorSketch;
+use editor_core::document::EditorDocument;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
@@ -126,8 +127,8 @@ impl LiveValidation {
 /// (`ValidationConfig::default().kawasaki_tolerance`): un vértice verde aquí
 /// jamás se vuelve violación de Kawasaki al pulsar Enter por una tolerancia
 /// distinta.
-pub fn live_validation(sketch: &EditorSketch) -> LiveValidation {
-    let cp = match sketch.to_crease_pattern() {
+pub fn live_validation(doc: &EditorDocument) -> LiveValidation {
+    let cp = match doc.to_crease_pattern() {
         Ok(cp) => cp,
         Err(err) => return LiveValidation::NotPlanar { reason: err.to_string() },
     };
@@ -169,8 +170,8 @@ mod tests {
     use engine::planar::SegmentAssignment;
     use engine::validate::validate_crease_pattern;
 
-    fn sketch() -> EditorSketch {
-        EditorSketch::new(2.0, 8).expect("configuración válida")
+    fn doc() -> EditorDocument {
+        EditorDocument::new(2.0, 8).expect("configuración válida")
     }
 
     /// GARANTIZA el estado neutro: el sketch vacío planariza (una sola cara)
@@ -178,7 +179,7 @@ mod tests {
     /// (vacuamente) y coincide con el `Default` del tipo.
     #[test]
     fn empty_sketch_is_planar_without_markers() {
-        let state = live_validation(&sketch());
+        let state = live_validation(&doc());
         assert_eq!(state, LiveValidation::default());
         assert!(state.markers().is_empty());
         assert!(state.local_checks_pass());
@@ -189,9 +190,9 @@ mod tests {
     /// marcarse — pero PASA Kawasaki (4 sectores de 90°, suma alternada 0).
     #[test]
     fn cross_center_violates_maekawa_but_not_kawasaki() {
-        let mut s = sketch();
-        s.add_stroke((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let mut s = doc();
+        s.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
         let state = live_validation(&s);
         let markers = state.markers();
         assert_eq!(markers.len(), 1, "el cruce es el único vértice interior");
@@ -208,9 +209,9 @@ mod tests {
     /// alternada es 180° — el centro viola Kawasaki.
     #[test]
     fn skew_cross_center_violates_kawasaki() {
-        let mut s = sketch();
-        s.add_stroke((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Valley).unwrap();
+        let mut s = doc();
+        s.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Valley).unwrap().unwrap();
         let state = live_validation(&s);
         let markers = state.markers();
         assert_eq!(markers.len(), 1);
@@ -224,11 +225,11 @@ mod tests {
     /// `local_checks_pass` habla de checks locales, no de construibilidad.
     #[test]
     fn plus_three_mountains_one_valley_passes_local_checks() {
-        let mut s = sketch();
-        s.add_stroke((1.0, 1.0), (1.0, 0.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (0.0, 1.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let mut s = doc();
+        s.add_crease((1.0, 1.0), (1.0, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (0.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
         let state = live_validation(&s);
         let markers = state.markers();
         assert_eq!(markers.len(), 1);
@@ -254,11 +255,11 @@ mod tests {
     /// Big-Little-Big. Ni Kawasaki ni Maekawa lo ven.
     #[test]
     fn vertex_passing_kawasaki_and_maekawa_can_still_fail_flat_foldability() {
-        let mut s = sketch();
-        s.add_stroke((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (2.0, 1.75), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (0.25, 0.0), SegmentAssignment::Valley).unwrap();
+        let mut s = doc();
+        s.add_crease((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (2.0, 1.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (0.25, 0.0), SegmentAssignment::Valley).unwrap().unwrap();
         let state = live_validation(&s);
         let markers = state.markers();
         assert_eq!(markers.len(), 1, "solo el centro es vértice interior");
@@ -279,11 +280,11 @@ mod tests {
     /// respeta Big-Little-Big y SÍ pliega plano — verde legítimo.
     #[test]
     fn same_star_folds_flat_once_the_blb_crease_flips() {
-        let mut s = sketch();
-        s.add_stroke((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (2.0, 1.75), SegmentAssignment::Valley).unwrap();
-        s.add_stroke((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((1.0, 1.0), (0.25, 0.0), SegmentAssignment::Mountain).unwrap();
+        let mut s = doc();
+        s.add_crease((1.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (2.0, 1.75), SegmentAssignment::Valley).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((1.0, 1.0), (0.25, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
         let state = live_validation(&s);
         let markers = state.markers();
         assert_eq!(markers.len(), 1);
@@ -297,8 +298,8 @@ mod tests {
     /// `Planar` sin marcadores (nada que enseñar por vértice).
     #[test]
     fn diagonal_has_no_interior_vertices() {
-        let mut s = sketch();
-        s.add_stroke((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        let mut s = doc();
+        s.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
         let state = live_validation(&s);
         assert!(matches!(&state, LiveValidation::Planar { markers } if markers.is_empty()));
         assert!(state.local_checks_pass());
@@ -308,8 +309,8 @@ mod tests {
     /// SIN panic, y `local_checks_pass` es false (no hay CP que certificar).
     #[test]
     fn dangling_stroke_reports_planar_error_without_panic() {
-        let mut s = sketch();
-        s.add_stroke((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap();
+        let mut s = doc();
+        s.add_crease((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
         let state = live_validation(&s);
         match &state {
             LiveValidation::NotPlanar { reason } => {
@@ -327,9 +328,9 @@ mod tests {
     /// función del engine por debajo — no hay dos matemáticas).
     #[test]
     fn verdicts_match_full_validation_report() {
-        let mut s = sketch();
-        s.add_stroke((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
-        s.add_stroke((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let mut s = doc();
+        s.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        s.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
         let cp = s.to_crease_pattern().unwrap();
         let report = validate_crease_pattern(&cp, &ValidationConfig::default());
         let state = live_validation(&s);
