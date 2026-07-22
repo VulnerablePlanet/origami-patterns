@@ -98,18 +98,30 @@ on-screen para todo lo anterior. El mapa de teclas completo está en
 > edición manual no dependen de la red. Solo la tecla `G` (generar candidatos)
 > llama al servicio de inferencia.
 
-## Editor profesional de crease patterns (Fase 6)
+## Editor profesional de crease patterns (Fases 6–7)
 
-`E` entra al editor 2D tipo CAD. Además del dibujo con snapping (rejilla,
-extremos, cruces, medios, guías y ángulos), el editor ofrece:
+`E` entra al editor 2D tipo CAD, con un flujo cercano a **ORIPA**. Además del
+dibujo con snapping, el editor ofrece:
 
+- **Papel configurable** (Fase 7): cuadrado o rectángulo, tamaño ajustable;
+  redimensionar recorta la geometría al nuevo borde sin borrarla.
+- **Rejilla de construcción por familias** (Fase 7): H/V y **diagonales 45°**;
+  cada cruce es un vértice virtual snapeable (nodos y centros de celda), con
+  DivNum ×2/÷2. **Ctrl** snapea a cualquier punto de la línea más cercana (como
+  ORIPA). El snap es analítico O(1) — no depende del nº de elementos.
+- **Colores tipo ORIPA**: montaña rojo, valle azul, auxiliar gris, corte
+  púrpura, selección verde, con leyenda en el panel.
 - **Herramientas** (`D` dibujar · `S` seleccionar · `A` axiomas): selección
   multi-elemento, mover/transformar/reflejar, agrupar, copiar/pegar, inspector
   numérico, capas, guías y reglas, viewport con zoom-al-cursor y paleta de
   comandos (`Ctrl+K`).
 - **Cortes kirigami** (pluma `X`): frontera libre por cirugía topológica.
-- **Axiomas de Huzita-Justin** (O1–O7): plegar «A sobre B» genera líneas de
-  referencia, al estilo de ORIPA.
+- **Construcciones tipo ORIPA** (`A`): axiomas de Huzita-Justin (O1–O7),
+  incentro de triángulo y entrada por valor (longitud+ángulo). Cada una genera
+  una línea de **referencia** o directamente un **pliegue** montaña/valle.
+- **UI enfocada en el papel** (Fase 7): barra compacta con lo esencial (2D/3D,
+  herramienta, Simular en 3D) y el resto (IA, presets, generadores) en menús;
+  sin panel lateral que reste espacio al lienzo.
 - **Restricciones paramétricas**: paralela, perpendicular, ángulo, longitud,
   coincidencia y simetría, con solver de mínimos cuadrados amortiguados;
   arrastrar re-resuelve fijando lo movido.
@@ -123,7 +135,7 @@ extremos, cruces, medios, guías y ángulos), el editor ofrece:
 
 Toda la lógica del editor vive en el crate PURO `editor-core` (testeable
 headless); `client` solo la adapta a Bevy/egui. Decisiones de diseño en
-`docs/adr/000{2,3,4,5}-*.md`.
+`docs/adr/000{2,3,4,5,6}-*.md`.
 
 ## Pila completa en local (visor + IA + base de datos)
 

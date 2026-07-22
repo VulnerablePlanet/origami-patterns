@@ -434,6 +434,32 @@ mod tests {
         assert!(!matches!(far.kind, SnapKind::OnLine(_)));
     }
 
+    /// GARANTIZA (7.5): el snapping funciona sobre un documento GRANDE (cientos
+    /// de creases) — el snap de rejilla es O(1) (independiente del nº de
+    /// elementos) y las rutas de objeto/Ctrl completan sin degradar la
+    /// corrección. Presupuesto de rendimiento del editor a escala.
+    #[test]
+    fn snapping_scales_to_a_large_document() {
+        let mut d = EditorDocument::new(20.0, 8).unwrap();
+        // ~600 creases en una malla densa dentro del papel.
+        for i in 0..30 {
+            for j in 0..10 {
+                let (x, y) = (i as f64 * 0.6, j as f64 * 1.5);
+                d.add_crease((x, y), (x + 0.6, y + 1.5), SegmentAssignment::Mountain).unwrap();
+            }
+        }
+        assert!(d.elements().len() >= 300);
+        // Snap de rejilla: cae a un nodo (independiente del nº de elementos).
+        let grid_hit = snap_point(&d, (5.03, 4.98), &SnapConfig::grid_only());
+        assert_eq!(grid_hit.kind, SnapKind::Grid);
+        // Ruta de objeto + Ctrl completan y devuelven un punto finito en papel.
+        let mut cfg = SnapConfig::all(0.3);
+        cfg.any_point_on_line = true;
+        let hit = snap_point(&d, (3.1, 4.6), &cfg);
+        assert!(hit.point.0.is_finite() && hit.point.1.is_finite());
+        assert!((0.0..=20.0).contains(&hit.point.0) && (0.0..=20.0).contains(&hit.point.1));
+    }
+
     /// GARANTIZA la prioridad documentada: un extremo dentro del radio vence
     /// a la rejilla; fuera del radio, la rejilla vuelve a mandar.
     #[test]

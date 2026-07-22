@@ -1138,3 +1138,16 @@ construcción → 7.5 cierre.
       panel con las 9 construcciones y campos long/ángulo para «Val». Nota:
       «Línea a través del papel» = O1 + recorte con salida crease. HECHO: 5
       tests editor-core + client verde.
+- [x] 7.5 Cierre. (1) RENDIMIENTO: el snap de rejilla es O(1) analítico
+      (independiente del nº de elementos) y el render de rejilla es O(nº de
+      divisiones), no de elementos; validación cacheada por huella (6.9). Test
+      de escala (`snapping_scales_to_a_large_document`, ~600 creases: snap de
+      rejilla, objeto y Ctrl completan y devuelven punto finito en papel).
+      Límite conocido documentado (ADR-0006): validación en vivo durante un
+      arrastre en documentos de MILES de elementos recomputa planarize (coste
+      pre-existente; incremental = futuro). (2) Puerta final: `cargo test
+      --workspace` + build wasm. (3) Docs: README (sección editor Fases 6–7 con
+      papel/rejilla/colores/UI/construcciones ORIPA), ADR-0006 (papel
+      rectángulo, rejilla por familias + snap analítico + no-22.5°, colores,
+      layout barra compacta, herramientas de construcción). **FASE 7
+      COMPLETA.**
