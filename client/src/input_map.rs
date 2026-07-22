@@ -36,7 +36,7 @@
 //! Ctrl+Z/Y deshacen sobre el historial del sketch —, también elegidas por no
 //! colisionar con el mapa global (ver `editor_ui`). Además, cada acción de
 //! IA/presets tiene un
-//! botón on-screen (`ui_panel::PANEL_BUTTONS`) que dispara EXACTAMENTE el
+//! botón on-screen (`ui_panel::ACTION_CATALOG`) que dispara EXACTAMENTE el
 //! mismo camino que su atajo: el system consumidor funde tecla O botón y pasa
 //! el resultado por el mismo predicado puro de este módulo.
 //!

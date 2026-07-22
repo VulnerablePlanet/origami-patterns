@@ -1,5 +1,7 @@
-//! Adaptador egui del workspace (Fase 6.0): barra de menú, panel de acciones,
-//! barra de estado y ventana de ayuda.
+//! Adaptador egui del workspace (Fase 6.0 → 7.3): barra COMPACTA superior
+//! (menús Archivo/Insertar/IA/Ayuda + controles esenciales del flujo), barra
+//! de estado y ventana de ayuda. El panel derecho de acciones se retiró en 7.3
+//! para maximizar el área de papel; su contenido vive en la barra y los menús.
 //!
 //! Misma regla que `app`: aquí NO vive lógica. El catálogo de botones, el
 //! texto de la ayuda y el estado de visibilidad son de `ui_panel` (puro); el
@@ -25,8 +27,10 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
-use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
-use crate::ui_panel::{self, HelpOverlay, UiAction};
+use crate::editor_ui::{
+    EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes, EditorTool, EditorToolRes,
+};
+use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
 /// Fondo del botón "Construir 3D" cuando el último intento fue RECHAZADO
@@ -85,6 +89,7 @@ pub fn workspace_ui(
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
     file_status: Res<crate::file_io::FileStatusRes>,
+    tool: Res<EditorToolRes>,
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
@@ -93,8 +98,19 @@ pub fn workspace_ui(
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
-    menu_bar(ctx, &mut writer, &mut file_action, &mut generator);
-    actions_panel(ctx, &inference, &editor_feedback, &mut writer);
+    // Barra compacta superior (7.3): menús (Archivo/Insertar/IA/Ayuda) + los
+    // controles esenciales del flujo. El panel derecho de acciones se retiró
+    // para maximizar el papel; su contenido vive ahora en la barra y los menús.
+    top_bar(
+        ctx,
+        &inference,
+        &editor_mode,
+        &tool,
+        &editor_feedback,
+        &mut file_action,
+        &mut generator,
+        &mut writer,
+    );
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
@@ -158,21 +174,29 @@ pub fn publish_hover(mut contexts: EguiContexts, mut hover: ResMut<UiHoverRes>) 
     Ok(())
 }
 
-/// Barra de menú superior. Solo menús con contenido REAL hoy: "Vista" (las
-/// acciones de modo/plegado existentes) y "Ayuda". "Archivo" llega con los
-/// proyectos (6.5) e "Insertar" con los generadores (6.8) — no se montan
-/// menús muertos.
-fn menu_bar(
+/// Barra COMPACTA superior (7.3): menús a la izquierda (Archivo, Insertar, IA,
+/// Ayuda) y, tras un separador, los controles esenciales del flujo — todo en
+/// una sola fila para maximizar el área de papel. La IA y los presets viven en
+/// el menú «IA» (ceden pantalla al papel); el catálogo de acciones y su
+/// superficie primaria son de `ui_panel` (un camino por acción, contrato 4.4).
+#[allow(clippy::too_many_arguments)]
+fn top_bar(
     ctx: &egui::Context,
-    writer: &mut MessageWriter<UiActionMsg>,
+    inference: &InferenceStateRes,
+    editor_mode: &EditorModeRes,
+    tool: &EditorToolRes,
+    editor_feedback: &EditorFeedbackRes,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
+    writer: &mut MessageWriter<UiActionMsg>,
 ) {
     use crate::file_io::FileAction;
-    egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
+    let generate_enabled =
+        ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
+    egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
-            // Archivo (6.5): las entradas dejan la acción pendiente; el I/O
-            // real lo ejecuta `file_io::handle_file_actions` en Update.
+            // Archivo (6.5): deja la acción pendiente; el I/O lo ejecuta
+            // `file_io::handle_file_actions` en Update.
             ui.menu_button("Archivo", |ui| {
                 let mut item = |ui: &mut egui::Ui, label: &str, action: FileAction| {
                     if ui.button(label).clicked() {
@@ -188,62 +212,68 @@ fn menu_bar(
                 item(ui, "Exportar FOLD…", FileAction::ExportFold);
                 item(ui, "Exportar SVG…", FileAction::ExportSvg);
             });
-            // Insertar (6.8): generadores paramétricos. Cada entrada abre su
-            // diálogo; la generación real la ejecuta `handle_generator`.
+            // Insertar (6.8): generadores paramétricos.
             crate::generators_ui::insert_menu(ui, generator);
-            ui.menu_button("Vista", |ui| {
-                if ui.button("Editor 2D (E)").clicked() {
-                    writer.write(UiActionMsg(UiAction::ToggleEditor));
-                    ui.close();
-                }
-                if ui.button("Plegar/Pausar (Espacio)").clicked() {
-                    writer.write(UiActionMsg(UiAction::ToggleFoldPlayback));
-                    ui.close();
+            // IA (7.3): generación y presets, fuera del papel. "Generar"
+            // deshabilitado por el mismo predicado que la tecla `G`.
+            ui.menu_button("IA", |ui| {
+                for spec in ui_panel::actions_in(Surface::Ia) {
+                    let enabled = spec.action != UiAction::Generate || generate_enabled;
+                    if ui.add_enabled(enabled, egui::Button::new(spec.label)).clicked() {
+                        writer.write(UiActionMsg(spec.action));
+                        ui.close();
+                    }
                 }
             });
             ui.menu_button("Ayuda", |ui| {
-                if ui.button("Atajos de teclado (H)").clicked() {
-                    writer.write(UiActionMsg(UiAction::ToggleHelp));
-                    ui.close();
+                for spec in ui_panel::actions_in(Surface::Ayuda) {
+                    if ui.button(spec.label).clicked() {
+                        writer.write(UiActionMsg(spec.action));
+                        ui.close();
+                    }
                 }
             });
+            ui.separator();
+            toolbar(ui, editor_mode, tool, editor_feedback, writer);
         });
     });
 }
 
-/// Panel lateral derecho de acciones: el catálogo puro `PANEL_BUTTONS`, con
-/// las mismas políticas visuales de 4.4 — "Generar" deshabilitado por el
-/// predicado compartido con la tecla `G`, "Construir 3D" en rojo si el último
-/// intento fue rechazado.
-fn actions_panel(
-    ctx: &egui::Context,
-    inference: &InferenceStateRes,
+/// Controles esenciales de la barra compacta (7.3): el catálogo de superficie
+/// `Toolbar`, pintado con contexto — resalta la herramienta/modo activo,
+/// muestra las herramientas y "Simular en 3D" solo en modo editor, y el
+/// plegado solo en 3D. "Simular en 3D" en rojo si el último intento falló.
+fn toolbar(
+    ui: &mut egui::Ui,
+    editor_mode: &EditorModeRes,
+    tool: &EditorToolRes,
     editor_feedback: &EditorFeedbackRes,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
-    let generate_enabled =
-        ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
-    let build_rejected = editor_feedback.0.is_rejected();
-
-    egui::SidePanel::right("actions_panel")
-        .resizable(false)
-        .default_width(190.0)
-        .show(ctx, |ui| {
-            ui.add_space(4.0);
-            ui.heading("Acciones");
-            ui.separator();
-            for spec in ui_panel::PANEL_BUTTONS {
-                let mut button = egui::Button::new(spec.label);
-                if spec.action == UiAction::BuildFromSketch && build_rejected {
-                    button = button.fill(BUTTON_ERROR_FILL);
-                }
-                let enabled = spec.action != UiAction::Generate || generate_enabled;
-                let response = ui.add_enabled(enabled, button.min_size(egui::vec2(170.0, 24.0)));
-                if response.clicked() {
-                    writer.write(UiActionMsg(spec.action));
-                }
-            }
-        });
+    let editing = editor_mode.0;
+    for spec in ui_panel::actions_in(Surface::Toolbar) {
+        let (visible, active) = match spec.action {
+            UiAction::ToggleEditor => (true, editing),
+            UiAction::ToolSelect => (editing, tool.0 == EditorTool::Select),
+            UiAction::ToolDraw => (editing, tool.0 == EditorTool::Draw),
+            UiAction::ToolAxiom => (editing, tool.0 == EditorTool::Axiom),
+            UiAction::BuildFromSketch => (editing, false),
+            UiAction::ToggleFoldPlayback => (!editing, false),
+            _ => (true, false),
+        };
+        if !visible {
+            continue;
+        }
+        let clicked = if spec.action == UiAction::BuildFromSketch && editor_feedback.0.is_rejected()
+        {
+            ui.add(egui::Button::new(spec.label).fill(BUTTON_ERROR_FILL)).clicked()
+        } else {
+            ui.selectable_label(active, spec.label).clicked()
+        };
+        if clicked {
+            writer.write(UiActionMsg(spec.action));
+        }
+    }
 }
 
 /// Barra de estado inferior: modo activo, pluma del editor, estado de la
@@ -275,7 +305,7 @@ fn status_bar(
                 let (label, color) = match pen.0 {
                     SegmentAssignment::Mountain => ("Pluma: montaña", egui::Color32::from_rgb(217, 64, 51)),
                     SegmentAssignment::Valley => ("Pluma: valle", egui::Color32::from_rgb(51, 115, 230)),
-                    SegmentAssignment::Cut => ("Pluma: corte", egui::Color32::from_rgb(204, 140, 38)),
+                    SegmentAssignment::Cut => ("Pluma: corte", egui::Color32::from_rgb(158, 89, 217)),
                 };
                 ui.colored_label(color, label);
             }

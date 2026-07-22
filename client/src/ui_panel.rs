@@ -4,7 +4,7 @@
 //! El pivot de Fase 4 relega la IA y los presets a asistencia opcional: cada
 //! acción sigue existiendo pero debe ser descubrible con BOTONES visibles
 //! (más su atajo) sin leer código. Este módulo define el catálogo de botones
-//! del panel ([`PANEL_BUTTONS`]), el contenido estático del overlay de ayuda
+//! del panel ([`ACTION_CATALOG`]), el contenido estático del overlay de ayuda
 //! ([`HELP_LINES`], tecla `H`) y el estado puro de visibilidad de ese overlay
 //! ([`HelpOverlay`]) — todo testeable headless, sin Bevy.
 //!
@@ -75,33 +75,55 @@ impl UiAction {
 
 /// Especificación de un botón del panel: etiqueta visible (con su atajo entre
 /// paréntesis, para que el atajo sea descubrible desde la propia UI) y la
-/// acción que emite al pulsarse.
+/// acción que emite al pulsarse, y la SUPERFICIE primaria donde se expone
+/// (7.3): la barra compacta o un menú. El command palette (Ctrl+K) es una cara
+/// transversal del catálogo entero, independiente de la superficie.
 #[derive(Debug, Clone, Copy)]
 pub struct ButtonSpec {
     pub label: &'static str,
     pub action: UiAction,
+    pub surface: Surface,
 }
 
-/// Catálogo del panel, en orden de pintado (de arriba abajo). Etiquetas en
-/// ASCII puro a propósito: la fuente embebida de Bevy (`default_font`, subset
-/// de Fira Mono) no cubre flechas (◀/▶) ni acentos, y un glifo ausente se
-/// pinta como hueco — "< Candidato" es menos bonito pero siempre legible.
-pub const PANEL_BUTTONS: &[ButtonSpec] = &[
-    // El editor manual es el flujo PRINCIPAL desde el pivot de Fase 4: sus
-    // dos acciones encabezan el panel; la IA y los presets quedan debajo.
-    ButtonSpec { label: "Editor (E)", action: UiAction::ToggleEditor },
-    ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch },
-    ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect },
-    ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw },
-    ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom },
-    ButtonSpec { label: "Generar (G)", action: UiAction::Generate },
-    ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev },
-    ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext },
-    ButtonSpec { label: "Domo (1)", action: UiAction::LoadDome },
-    ButtonSpec { label: "Puente (2)", action: UiAction::LoadBridge },
-    ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback },
-    ButtonSpec { label: "? Ayuda (H)", action: UiAction::ToggleHelp },
+/// Superficie primaria de una acción (7.3): dónde vive su control «a la mano».
+/// Cada acción tiene EXACTAMENTE una (contrato del test, heredero de 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Surface {
+    /// Barra compacta superior: lo esencial del flujo (2D/3D, herramientas,
+    /// Simular en 3D, plegado).
+    Toolbar,
+    /// Menú «IA»: generación por IA y formas predefinidas.
+    Ia,
+    /// Menú «Ayuda».
+    Ayuda,
+}
+
+/// Catálogo de acciones (7.3, antes `PANEL_BUTTONS`). Etiquetas en ASCII puro a
+/// propósito: la fuente embebida de Bevy (`default_font`, subset de Fira Mono)
+/// no cubre flechas (◀/▶) ni acentos, y un glifo ausente se pinta como hueco.
+/// El orden es el de pintado dentro de cada superficie.
+pub const ACTION_CATALOG: &[ButtonSpec] = &[
+    // Barra compacta: el flujo principal del editor, siempre a la mano.
+    ButtonSpec { label: "Editor 2D/3D (E)", action: UiAction::ToggleEditor, surface: Surface::Toolbar },
+    ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::Toolbar },
+    ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::Toolbar },
+    ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::Toolbar },
+    ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
+    ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
+    // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
+    ButtonSpec { label: "Generar (G)", action: UiAction::Generate, surface: Surface::Ia },
+    ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev, surface: Surface::Ia },
+    ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext, surface: Surface::Ia },
+    ButtonSpec { label: "Domo (1)", action: UiAction::LoadDome, surface: Surface::Ia },
+    ButtonSpec { label: "Puente (2)", action: UiAction::LoadBridge, surface: Surface::Ia },
+    // Menú Ayuda.
+    ButtonSpec { label: "? Ayuda (H)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
 ];
+
+/// Entradas del catálogo de una superficie dada, en orden (7.3).
+pub fn actions_in(surface: Surface) -> impl Iterator<Item = &'static ButtonSpec> {
+    ACTION_CATALOG.iter().filter(move |s| s.surface == surface)
+}
 
 /// Habilitado visual del botón "Generar": EXACTAMENTE el mismo predicado que
 /// decide si la tecla `G` dispara una petición
@@ -118,14 +140,14 @@ pub fn generate_button_enabled(inference_loading: bool) -> bool {
 /// mismo `UiAction` que el botón/tecla — un camino por acción, como siempre.
 pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
     let q = query.trim().to_ascii_lowercase();
-    PANEL_BUTTONS
+    ACTION_CATALOG
         .iter()
         .filter(|spec| q.is_empty() || spec.label.to_ascii_lowercase().contains(&q))
         .collect()
 }
 
 /// Contenido estático del overlay de ayuda (tecla `H` o botón "?"), en ASCII
-/// puro (ver [`PANEL_BUTTONS`]). Es la cara HUMANA del mapa de atajos; la
+/// puro (ver [`ACTION_CATALOG`]). Es la cara HUMANA del mapa de atajos; la
 /// referencia técnica sigue siendo la tabla del doc-comment de `input_map`.
 pub const HELP_LINES: &[&str] = &[
     "Atajos de teclado",
@@ -183,6 +205,8 @@ pub const HELP_LINES: &[&str] = &[
     "CLICK BIzq    Selecciona (pulsar y soltar SIN arrastrar).",
     "Ctrl+click    Anadir/quitar de la seleccion.",
     "",
+    "[Menu IA]     Generar, candidatos y presets viven en el menu IA",
+    "              (fuera del papel); tambien por atajo:",
     "G             Generar candidatos (IA, ai-service)",
     "RePag/AvPag   Candidato anterior / siguiente",
     "1 / 2         Forma predefinida: domo / puente",
@@ -226,20 +250,20 @@ impl HelpOverlay {
 mod tests {
     use super::*;
 
-    /// GARANTIZA (4.4): cada acción de [`UiAction`] tiene EXACTAMENTE un botón
-    /// en el panel — todas descubribles desde la UI, ninguna repetida. Es el
-    /// contrato del pivot de Fase 4: ninguna función de IA/presets exige leer
-    /// código para encontrarse.
+    /// GARANTIZA (4.4 → 7.3): cada acción de [`UiAction`] tiene EXACTAMENTE una
+    /// SUPERFICIE primaria (barra o menú) — todas descubribles desde la UI,
+    /// ninguna repetida. El contrato del pivot de Fase 4 sobrevive al cambio de
+    /// layout: una acción, un control «a la mano».
     #[test]
-    fn every_action_has_exactly_one_button() {
+    fn every_action_has_exactly_one_surface() {
         for action in UiAction::ALL {
-            let count = PANEL_BUTTONS.iter().filter(|b| b.action == action).count();
-            assert_eq!(count, 1, "la acción {action:?} debe tener exactamente un botón");
+            let count = ACTION_CATALOG.iter().filter(|b| b.action == action).count();
+            assert_eq!(count, 1, "la acción {action:?} debe tener exactamente una superficie");
         }
         assert_eq!(
-            PANEL_BUTTONS.len(),
+            ACTION_CATALOG.len(),
             UiAction::ALL.len(),
-            "sin botones huérfanos fuera del catálogo de acciones"
+            "sin acciones huérfanas fuera del catálogo"
         );
     }
 
@@ -249,7 +273,7 @@ mod tests {
     /// glifo ausente se pinta como hueco).
     #[test]
     fn labels_announce_shortcut_and_are_ascii() {
-        for spec in PANEL_BUTTONS {
+        for spec in ACTION_CATALOG {
             assert!(
                 spec.label.contains('(') && spec.label.ends_with(')'),
                 "la etiqueta {:?} debe anunciar su atajo entre paréntesis",
@@ -284,7 +308,7 @@ mod tests {
     /// devuelve vacío (nunca inventa acciones).
     #[test]
     fn palette_filters_the_catalog() {
-        assert_eq!(palette_matches("").len(), PANEL_BUTTONS.len());
+        assert_eq!(palette_matches("").len(), ACTION_CATALOG.len());
         let sim = palette_matches("SIMULAR");
         assert_eq!(sim.len(), 1);
         assert_eq!(sim[0].action, UiAction::BuildFromSketch);

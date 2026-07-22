@@ -1109,3 +1109,18 @@ construcción → 7.5 cierre.
       verde claro; borde del papel a alto contraste (equivalente del "negro
       sobre blanco"). Leyenda de colores compacta en el panel (usabilidad).
       HECHO: solo visual, client verde.
+- [ ] 7.3 UI enfocada en el papel (barra compacta + menús). Se retira el
+      `actions_panel` derecho → máxima área de papel. Barra COMPACTA superior
+      (`top_bar`) en una fila: menús Archivo/Insertar/IA/Ayuda + separador +
+      controles esenciales (`toolbar`): 2D/3D `E`, herramientas D/S/A (solo en
+      editor, resaltando la activa), «Simular en 3D» (rojo si rechazado, solo
+      en editor), Plegar/Pausar (solo en 3D). IA (Generar/Candidato‹›/presets
+      Domo/Puente) a un menú «IA» (cede pantalla al papel; «Generar»
+      deshabilitado por el mismo predicado que la tecla `G`). Catálogo
+      `ui_panel` reestructurado: `ButtonSpec` gana `surface: Surface`
+      (Toolbar/Ia/Ayuda), `PANEL_BUTTONS`→`ACTION_CATALOG`, helper
+      `actions_in(surface)`; el contrato del test pasa de "un botón por acción"
+      a "una superficie primaria por acción" (`every_action_has_exactly_one_
+      surface`). Command palette (Ctrl+K) sigue siendo la cara completa del
+      catálogo. Color de corte en la barra de estado → púrpura (7.2). HECHO:
+      client verde (contrato + palette actualizados).
