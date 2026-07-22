@@ -11,3 +11,9 @@ engine = { path = "../engine" }
 # Persistencia del documento (6.5): los tipos derivan serde para el archivo
 # de proyecto de `formats` (misma versión que engine).
 serde = { version = "1", features = ["derive"] }
+# Álgebra lineal del solver de restricciones paramétricas (6.7): mínimos
+# cuadrados amortiguados (Gauss-Newton/LM) y rango vía SVD para clasificar
+# constraints redundantes. Misma versión que engine/client (geometría 2D del
+# documento, NO física del plegado — el principio del repo se respeta: el
+# editor no reimplementa el plegado, solo resuelve su propio boceto).
+nalgebra = "0.33"

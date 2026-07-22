@@ -993,3 +993,20 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       para repetir; `Esc` deshace el último clic. Panel egui O1–O7 con prompt
       del siguiente clic y estado; overlay magenta de los picks en curso.
       HECHO: 20 tests editor-core nuevos + client verde, workspace y wasm OK.
+- [ ] 6.7 Restricciones paramétricas. Parte 1 (módulo puro
+      `editor-core::constraints`, 8 tests): lista CERRADA v1 —
+      Coincident/Parallel/Perpendicular/Angle/Length/Symmetric — sobre los
+      extremos de los elementos (4 variables por elemento). Solver de mínimos
+      cuadrados AMORTIGUADOS (Gauss-Newton + Levenberg-Marquardt, Jacobiano
+      numérico por diferencias centrales, sistema normal `(JᵀJ+λI)δ=−Jᵀr` vía
+      nalgebra) — el análogo 2D de `engine::projection` pero sobre el BOCETO,
+      no el plegado (por eso vive en editor-core, no contamina engine).
+      Arrastre = PROYECCIÓN al espacio factible: los extremos `pinned` se
+      mantienen fijos y el solver ajusta el resto (mismo patrón que
+      `project_to_valid_configuration`). Estado por restricción vía RANGO del
+      Jacobiano (SVD): Satisfied / Redundant (satisfecha pero linealmente
+      dependiente, no añade rango) / Violated (incompatible o impedida por el
+      arrastre) — nunca se fuerza un sistema sobre-determinado, se informa.
+      nalgebra entra en editor-core (álgebra lineal del solver, no geometría
+      del plegado). Falta parte 2 (constraints en el documento con serde +
+      prune al borrar, panel egui, resolución al arrastrar/al pulsar).
