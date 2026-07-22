@@ -197,6 +197,25 @@ impl Clipboard {
     }
 }
 
+/// Familias de la rejilla de construcción (7.1). Cada familia ACTIVA aporta
+/// vértices virtuales snapeables: `hv` los NODOS de la rejilla (`round(x/s)·s`);
+/// `diag45` los CENTROS de celda (donde se cruzan las dos diagonales a 45°,
+/// `(round(x/s−0.5)+0.5)·s`). `diag225` son líneas de construcción a 22.5° (por
+/// ahora solo visuales; las direcciones a 22.5° al dibujar las cubre el snap
+/// angular). Viaja con el proyecto. Por defecto solo `hv` (comportamiento 4.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct GridFamilies {
+    pub hv: bool,
+    pub diag45: bool,
+    pub diag225: bool,
+}
+
+impl Default for GridFamilies {
+    fn default() -> Self {
+        GridFamilies { hv: true, diag45: false, diag225: false }
+    }
+}
+
 /// El documento del editor. Ver las decisiones semánticas del módulo.
 ///
 /// Serde (6.5): los campos privados viajan en el archivo de proyecto. Un
@@ -216,6 +235,10 @@ pub struct EditorDocument {
     /// anteriores a esta fase (sin el campo) siguen cargando con lista vacía.
     #[serde(default)]
     constraints: Vec<Constraint>,
+    /// Familias de rejilla activas (7.1). `serde(default)` = solo H/V, así los
+    /// proyectos previos cargan con el comportamiento de antes.
+    #[serde(default)]
+    grid_families: GridFamilies,
     next_id: u64,
 }
 
@@ -322,6 +345,7 @@ impl EditorDocument {
             elements: Vec::new(),
             guides: Vec::new(),
             constraints: Vec::new(),
+            grid_families: GridFamilies::default(),
             next_id: 1,
         })
     }
@@ -356,7 +380,20 @@ impl EditorDocument {
         self.grid_divisions
     }
 
-    /// Paso de la rejilla (extensión máxima / divisiones).
+    /// Familias de rejilla activas (7.1).
+    pub fn grid_families(&self) -> GridFamilies {
+        self.grid_families
+    }
+
+    /// Reconfigura las familias de rejilla (7.1). Ayuda de HERRAMIENTA/vista:
+    /// cambia qué vértices virtuales existen para el snap, no la geometría.
+    pub fn set_grid_families(&mut self, families: GridFamilies) {
+        self.grid_families = families;
+    }
+
+    /// Paso de la rejilla (extensión máxima / divisiones). Celdas cuadradas
+    /// uniformes también en papel rectangular (`divisiones` a lo largo del lado
+    /// mayor).
     pub fn grid_step(&self) -> f64 {
         self.paper_size() / f64::from(self.grid_divisions)
     }

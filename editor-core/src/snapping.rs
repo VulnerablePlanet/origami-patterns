@@ -43,12 +43,18 @@ pub struct SnapConfig {
     pub guides: bool,
     /// Snap angular respecto al ancla (solo lo usa [`snap_drag_end`]).
     pub angles: bool,
+    /// CUALQUIER punto sobre la línea más cercana (7.1, modificador Ctrl, como
+    /// ORIPA): proyecta el cursor sobre el elemento visible más cercano dentro
+    /// del radio; tiene prioridad sobre todo lo demás.
+    pub any_point_on_line: bool,
     /// Radio de captura de los snaps de objeto y guía.
     pub object_radius: f64,
 }
 
 impl SnapConfig {
-    /// Todo activo con el radio dado (arranque por defecto del editor).
+    /// Todo activo con el radio dado (arranque por defecto del editor). El modo
+    /// «cualquier punto sobre línea» es momentáneo (Ctrl): lo activa la
+    /// herramienta por frame, no el arranque.
     pub fn all(object_radius: f64) -> Self {
         Self {
             grid: true,
@@ -57,6 +63,7 @@ impl SnapConfig {
             intersections: true,
             guides: true,
             angles: true,
+            any_point_on_line: false,
             object_radius,
         }
     }
@@ -71,6 +78,7 @@ impl SnapConfig {
             intersections: false,
             guides: false,
             angles: false,
+            any_point_on_line: false,
             object_radius: 0.0,
         }
     }
@@ -89,8 +97,11 @@ pub enum SnapKind {
     Guide(GuideId),
     /// Múltiplo de [`ANGLE_STEP_DEG`] respecto al ancla del arrastre.
     Angle { step_index: i32 },
-    /// Cuantización a la rejilla.
+    /// Cuantización a un vértice virtual de la rejilla (nodo H/V o centro de
+    /// celda de las diagonales 45°).
     Grid,
+    /// Proyección sobre la línea más cercana (Ctrl, 7.1): cualquier punto.
+    OnLine(ElementId),
     /// Sin captura: punto crudo recortado al papel.
     Raw,
 }
@@ -107,6 +118,11 @@ pub struct SnapResult {
 /// 4.1: nunca NaN aguas abajo).
 pub fn snap_point(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> SnapResult {
     let raw = sanitize(doc, raw);
+    if config.any_point_on_line {
+        if let Some(hit) = nearest_line_point(doc, raw, config.object_radius) {
+            return hit;
+        }
+    }
     if let Some(hit) = best_object_snap(doc, raw, config) {
         return hit;
     }
@@ -122,6 +138,11 @@ pub fn snap_drag_end(
     config: &SnapConfig,
 ) -> SnapResult {
     let raw = sanitize(doc, raw);
+    if config.any_point_on_line {
+        if let Some(hit) = nearest_line_point(doc, raw, config.object_radius) {
+            return hit;
+        }
+    }
     if let Some(hit) = best_object_snap(doc, raw, config) {
         return hit;
     }
@@ -141,13 +162,78 @@ fn sanitize(doc: &EditorDocument, p: (f64, f64)) -> (f64, f64) {
     (c(p.0, w), c(p.1, h))
 }
 
+/// Snap al VÉRTICE VIRTUAL de rejilla más cercano entre las familias activas
+/// (7.1), analítico O(1): `hv` aporta los NODOS (`round(v/s)·s`); `diag45` los
+/// CENTROS de celda (`(round(v/s−0.5)+0.5)·s`, donde se cruzan las diagonales).
+/// Se elige el candidato más próximo. Todo se recorta al papel. Sin rejilla o
+/// sin familias con puntos, devuelve el punto crudo.
 fn grid_or_raw(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> SnapResult {
     if !config.grid {
         return SnapResult { point: raw, kind: SnapKind::Raw };
     }
     let step = doc.grid_step();
-    let q = |v: f64| (v / step).round() * step;
-    SnapResult { point: (q(raw.0), q(raw.1)), kind: SnapKind::Grid }
+    if !(step > 0.0) {
+        return SnapResult { point: raw, kind: SnapKind::Raw };
+    }
+    let (w, h) = doc.paper_extent();
+    let fams = doc.grid_families();
+    let node = |v: f64, max: f64| ((v / step).round() * step).clamp(0.0, max);
+    let center = |v: f64, max: f64| {
+        let c = ((v / step - 0.5).round() + 0.5) * step;
+        c.clamp(step * 0.5, (max - step * 0.5).max(step * 0.5))
+    };
+
+    let mut best: Option<(f64, (f64, f64))> = None;
+    let mut consider = |p: (f64, f64)| {
+        let d = dist(raw, p);
+        if best.is_none_or(|(bd, _)| d < bd) {
+            best = Some((d, p));
+        }
+    };
+    if fams.hv {
+        consider((node(raw.0, w), node(raw.1, h)));
+    }
+    if fams.diag45 {
+        consider((center(raw.0, w), center(raw.1, h)));
+    }
+    match best {
+        Some((_, p)) => SnapResult { point: p, kind: SnapKind::Grid },
+        None => SnapResult { point: raw, kind: SnapKind::Raw },
+    }
+}
+
+/// Proyección del cursor sobre el elemento VISIBLE más cercano dentro del radio
+/// (Ctrl, 7.1): devuelve ese punto sobre el segmento (extremos incluidos). Es
+/// la "selección de cualquier punto sobre una línea existente" de ORIPA.
+fn nearest_line_point(
+    doc: &EditorDocument,
+    raw: (f64, f64),
+    radius: f64,
+) -> Option<SnapResult> {
+    if radius <= 0.0 {
+        return None;
+    }
+    let mut best: Option<(f64, (f64, f64), ElementId)> = None;
+    for e in doc.elements().iter().filter(|e| doc.element_visible(e)) {
+        let (a, b) = e.kind.endpoints();
+        let p = closest_point_on_segment(raw, a, b);
+        let d = dist(raw, p);
+        if d <= radius && best.as_ref().is_none_or(|(bd, _, _)| d < *bd) {
+            best = Some((d, p, e.id));
+        }
+    }
+    best.map(|(_, p, id)| SnapResult { point: p, kind: SnapKind::OnLine(id) })
+}
+
+/// Punto del segmento cerrado `[a, b]` más cercano a `p`.
+fn closest_point_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 0.0 {
+        return a;
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+    (a.0 + t * dx, a.1 + t * dy)
 }
 
 /// Mejor snap de objeto dentro del radio: menor (prioridad, distancia).
@@ -305,6 +391,47 @@ mod tests {
         assert_eq!(snap_point(&d, (1.0, 1.0), &cfg).point, (1.0, 1.0));
         assert_eq!(snap_point(&d, (f64::NAN, f64::INFINITY), &cfg).point, (0.0, 0.0));
         assert_eq!(snap_point(&d, (0.13, 0.12), &cfg).kind, SnapKind::Grid);
+    }
+
+    /// GARANTIZA (7.1): la familia de diagonales 45° hace snapeables los
+    /// CENTROS de celda (paso 0.25 → centros en 0.125, 0.375, …).
+    #[test]
+    fn diag45_snaps_to_cell_centers() {
+        use crate::document::GridFamilies;
+        let mut d = doc();
+        d.set_grid_families(GridFamilies { hv: false, diag45: true, diag225: false });
+        let cfg = SnapConfig::grid_only();
+        let hit = snap_point(&d, (0.13, 0.11), &cfg);
+        assert_eq!(hit.point, (0.125, 0.125), "capturó el centro de celda");
+        assert_eq!(hit.kind, SnapKind::Grid);
+    }
+
+    /// GARANTIZA (7.1): con H/V y diagonales activas, gana el vértice virtual
+    /// MÁS CERCANO (nodo o centro de celda, según dónde esté el cursor).
+    #[test]
+    fn hv_and_diag45_pick_nearest_virtual_vertex() {
+        use crate::document::GridFamilies;
+        let mut d = doc();
+        d.set_grid_families(GridFamilies { hv: true, diag45: true, diag225: false });
+        let cfg = SnapConfig::grid_only();
+        assert_eq!(snap_point(&d, (0.24, 0.26), &cfg).point, (0.25, 0.25), "nodo más cerca");
+        assert_eq!(snap_point(&d, (0.12, 0.38), &cfg).point, (0.125, 0.375), "centro más cerca");
+    }
+
+    /// GARANTIZA (7.1): con Ctrl (`any_point_on_line`), el cursor se proyecta
+    /// sobre CUALQUIER punto de la línea más cercana (no a un nodo).
+    #[test]
+    fn ctrl_any_point_on_line_projects_onto_segment() {
+        let mut d = doc();
+        d.add_crease((0.0, 0.0), (2.0, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let mut cfg = SnapConfig::all(0.3);
+        cfg.any_point_on_line = true;
+        let hit = snap_point(&d, (0.83, 0.1), &cfg);
+        assert_eq!(hit.point, (0.83, 0.0), "punto sobre la línea, no un nodo de rejilla");
+        assert!(matches!(hit.kind, SnapKind::OnLine(_)));
+        // Fuera del radio no captura → vuelve la rejilla.
+        let far = snap_point(&d, (0.83, 0.9), &cfg);
+        assert!(!matches!(far.kind, SnapKind::OnLine(_)));
     }
 
     /// GARANTIZA la prioridad documentada: un extremo dentro del radio vence
