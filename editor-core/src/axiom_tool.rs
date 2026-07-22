@@ -32,6 +32,10 @@ pub enum Axiom {
     O6,
     /// O7 — pliega perpendicular a una recta llevando un punto a otra recta.
     O7,
+    /// Incentro (7.4) — tres puntos → tres segmentos vértice→incentro.
+    Incenter,
+    /// Por valor (7.4) — un punto origen + longitud/ángulo del panel.
+    ByValue,
 }
 
 /// Tipo de la siguiente entrada que la herramienta espera.
@@ -48,12 +52,30 @@ pub enum Pick {
     Line(Line),
 }
 
-impl Axiom {
-    /// Los siete axiomas para poblar la UI.
-    pub const ALL: [Axiom; 7] =
-        [Axiom::O1, Axiom::O2, Axiom::O3, Axiom::O4, Axiom::O5, Axiom::O6, Axiom::O7];
+/// Geometría que produce una construcción (7.4): una recta INFINITA (los
+/// axiomas O1–O7, se recorta al papel) o un SEGMENTO concreto (incentro, por
+/// valor — no se recorta).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Construction {
+    Line(Line),
+    Segment(Point, Point),
+}
 
-    /// Etiqueta corta para el botón (`"O1"`…`"O7"`).
+impl Axiom {
+    /// Todas las construcciones para poblar la UI (axiomas + incentro + valor).
+    pub const ALL: [Axiom; 9] = [
+        Axiom::O1,
+        Axiom::O2,
+        Axiom::O3,
+        Axiom::O4,
+        Axiom::O5,
+        Axiom::O6,
+        Axiom::O7,
+        Axiom::Incenter,
+        Axiom::ByValue,
+    ];
+
+    /// Etiqueta corta para el botón.
     pub fn label(&self) -> &'static str {
         match self {
             Axiom::O1 => "O1",
@@ -63,10 +85,12 @@ impl Axiom {
             Axiom::O5 => "O5",
             Axiom::O6 => "O6",
             Axiom::O7 => "O7",
+            Axiom::Incenter => "Inc",
+            Axiom::ByValue => "Val",
         }
     }
 
-    /// Descripción del pliegue que construye (tooltip / cabecera del panel).
+    /// Descripción de la construcción (tooltip / cabecera del panel).
     pub fn description(&self) -> &'static str {
         match self {
             Axiom::O1 => "Recta por dos puntos",
@@ -76,6 +100,8 @@ impl Axiom {
             Axiom::O5 => "Lleva un punto a una recta, pivotando en otro punto",
             Axiom::O6 => "Lleva dos puntos a dos rectas a la vez",
             Axiom::O7 => "Perpendicular a una recta, llevando un punto a otra",
+            Axiom::Incenter => "Incentro de tres puntos (tres segmentos)",
+            Axiom::ByValue => "Segmento por longitud y ángulo desde un punto",
         }
     }
 
@@ -89,6 +115,8 @@ impl Axiom {
             Axiom::O5 => &[Point, Point, Line],
             Axiom::O6 => &[Point, Line, Point, Line],
             Axiom::O7 => &[Point, Line, Line],
+            Axiom::Incenter => &[Point, Point, Point],
+            Axiom::ByValue => &[Point],
         }
     }
 
@@ -105,6 +133,10 @@ impl Axiom {
             (Axiom::O7, 0) => "punto a mover",
             (Axiom::O7, 1) => "recta destino",
             (Axiom::O7, 2) => "recta de perpendicularidad",
+            (Axiom::Incenter, 0) => "vértice 1",
+            (Axiom::Incenter, 1) => "vértice 2",
+            (Axiom::Incenter, 2) => "vértice 3",
+            (Axiom::ByValue, 0) => "punto origen",
             (_, i) => match (self.signature().get(i), i) {
                 (Some(InputKind::Point), 0) => "primer punto",
                 (Some(InputKind::Point), _) => "segundo punto",
@@ -116,17 +148,34 @@ impl Axiom {
     }
 }
 
-/// Estado de la herramienta: un axioma fijo y los picks acumulados.
+/// Estado de la herramienta: un axioma fijo, los picks acumulados y (para
+/// `ByValue`) la longitud/ángulo del panel.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AxiomTool {
     axiom: Axiom,
     picks: Vec<Pick>,
+    value_length: f64,
+    value_angle_deg: f64,
 }
 
 impl AxiomTool {
-    /// Nueva herramienta para `axiom`, sin picks.
+    /// Nueva herramienta para `axiom`, sin picks (valor por defecto 1×0°).
     pub fn new(axiom: Axiom) -> Self {
-        AxiomTool { axiom, picks: Vec::new() }
+        AxiomTool { axiom, picks: Vec::new(), value_length: 1.0, value_angle_deg: 0.0 }
+    }
+
+    /// Fija longitud y ángulo (grados) de la entrada por valor (`ByValue`).
+    pub fn set_value(&mut self, length: f64, angle_deg: f64) {
+        self.value_length = length;
+        self.value_angle_deg = angle_deg;
+    }
+
+    pub fn value_length(&self) -> f64 {
+        self.value_length
+    }
+
+    pub fn value_angle_deg(&self) -> f64 {
+        self.value_angle_deg
     }
 
     pub fn axiom(&self) -> Axiom {
@@ -204,10 +253,11 @@ impl AxiomTool {
         self.picks.clear();
     }
 
-    /// Resuelve el axioma con las entradas recogidas. `Vec` vacío si aún no
-    /// está completa o si la configuración no tiene solución real (p. ej. O5
-    /// cuando el círculo no corta la recta, O6 sin tangente común).
-    pub fn solve(&self) -> Vec<Line> {
+    /// Resuelve la construcción con las entradas recogidas. `Vec` vacío si aún
+    /// no está completa o si no hay solución real (O5 sin corte, O6 sin
+    /// tangente, incentro degenerado). O1–O7 dan RECTAS (se recortarán al
+    /// papel); incentro y por-valor dan SEGMENTOS concretos.
+    pub fn solve(&self) -> Vec<Construction> {
         if !self.is_ready() {
             return Vec::new();
         }
@@ -219,14 +269,29 @@ impl AxiomTool {
             Pick::Line(l) => l,
             Pick::Point(_) => unreachable!("firma garantiza recta en {i}"),
         };
+        let lines = |v: Vec<Line>| v.into_iter().map(Construction::Line).collect();
         match self.axiom {
-            Axiom::O1 => axioms::o1(pt(0), pt(1)).into_iter().collect(),
-            Axiom::O2 => axioms::o2(pt(0), pt(1)).into_iter().collect(),
-            Axiom::O3 => axioms::o3(ln(0), ln(1)),
-            Axiom::O4 => axioms::o4(pt(0), ln(1)).into_iter().collect(),
-            Axiom::O5 => axioms::o5(pt(0), pt(1), ln(2)),
-            Axiom::O6 => axioms::o6(pt(0), ln(1), pt(2), ln(3)),
-            Axiom::O7 => axioms::o7(pt(0), ln(1), ln(2)).into_iter().collect(),
+            Axiom::O1 => axioms::o1(pt(0), pt(1)).into_iter().map(Construction::Line).collect(),
+            Axiom::O2 => axioms::o2(pt(0), pt(1)).into_iter().map(Construction::Line).collect(),
+            Axiom::O3 => lines(axioms::o3(ln(0), ln(1))),
+            Axiom::O4 => axioms::o4(pt(0), ln(1)).into_iter().map(Construction::Line).collect(),
+            Axiom::O5 => lines(axioms::o5(pt(0), pt(1), ln(2))),
+            Axiom::O6 => lines(axioms::o6(pt(0), ln(1), pt(2), ln(3))),
+            Axiom::O7 => axioms::o7(pt(0), ln(1), ln(2)).into_iter().map(Construction::Line).collect(),
+            Axiom::Incenter => match axioms::incenter(pt(0), pt(1), pt(2)) {
+                Some(i) => vec![
+                    Construction::Segment(pt(0), i),
+                    Construction::Segment(pt(1), i),
+                    Construction::Segment(pt(2), i),
+                ],
+                None => Vec::new(),
+            },
+            Axiom::ByValue => {
+                match axioms::segment_by_value(pt(0), self.value_length, self.value_angle_deg) {
+                    Some((a, b)) => vec![Construction::Segment(a, b)],
+                    None => Vec::new(),
+                }
+            }
         }
     }
 }
@@ -325,7 +390,10 @@ mod tests {
         t.push_point((2.0, 0.0));
         let sols = t.solve();
         assert_eq!(sols.len(), 1);
-        assert!(sols[0].signed_distance((1.0, 5.0)).abs() < 1e-9); // x = 1
+        match sols[0] {
+            Construction::Line(l) => assert!(l.signed_distance((1.0, 5.0)).abs() < 1e-9), // x = 1
+            Construction::Segment(..) => panic!("O2 produce una recta"),
+        }
     }
 
     #[test]
@@ -336,6 +404,41 @@ mod tests {
         assert!(t.solve().is_empty());
         t.push_point((1.0, 1.0));
         assert_eq!(t.solve().len(), 1);
+    }
+
+    #[test]
+    fn solve_incenter_yields_three_segments_to_incenter() {
+        let mut t = AxiomTool::new(Axiom::Incenter);
+        t.push_point((0.0, 0.0));
+        t.push_point((4.0, 0.0));
+        t.push_point((0.0, 3.0));
+        let sols = t.solve();
+        assert_eq!(sols.len(), 3, "tres segmentos vértice→incentro");
+        // Todos terminan en el incentro (1,1) del triángulo 3-4-5.
+        for s in &sols {
+            match s {
+                Construction::Segment(_, i) => {
+                    assert!((i.0 - 1.0).abs() < 1e-9 && (i.1 - 1.0).abs() < 1e-9)
+                }
+                Construction::Line(_) => panic!("el incentro produce segmentos"),
+            }
+        }
+    }
+
+    #[test]
+    fn solve_by_value_uses_length_and_angle() {
+        let mut t = AxiomTool::new(Axiom::ByValue);
+        t.set_value(2.0, 90.0);
+        t.push_point((1.0, 1.0));
+        let sols = t.solve();
+        assert_eq!(sols.len(), 1);
+        match sols[0] {
+            Construction::Segment(a, b) => {
+                assert_eq!(a, (1.0, 1.0));
+                assert!((b.0 - 1.0).abs() < 1e-9 && (b.1 - 3.0).abs() < 1e-9);
+            }
+            Construction::Line(_) => panic!("por valor produce un segmento"),
+        }
     }
 
     #[test]

@@ -63,7 +63,7 @@ use crate::app::{
 };
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
-use editor_core::axiom_tool::{self, AxiomTool};
+use editor_core::axiom_tool::{self, AxiomTool, Construction};
 use editor_core::axioms;
 use editor_core::constraints::{self, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
@@ -222,10 +222,23 @@ pub struct EditorToolRes(pub EditorTool);
 /// (`None` = ninguno elegido aún) y el estado del último intento, para el
 /// panel. La geometría y la máquina de estados son puras
 /// ([`editor_core::axiom_tool`]); esto solo la aloja en la ECS.
+/// Cómo materializa la herramienta de axiomas su resultado (7.4): como línea de
+/// REFERENCIA (construcción, como ORIPA por defecto) o como CREASE montaña/valle
+/// directamente (los modos de entrada de línea de ORIPA producen pliegues).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AxiomOutput {
+    #[default]
+    Reference,
+    Mountain,
+    Valley,
+}
+
 #[derive(Resource, Default)]
 pub struct EditorAxiomToolRes {
     pub tool: Option<AxiomTool>,
     pub status: String,
+    /// Cómo se insertan las soluciones (7.4).
+    pub output: AxiomOutput,
 }
 
 /// Estado del solver de restricciones (6.7) para el panel: estado por
@@ -833,6 +846,7 @@ pub fn editor_axiom_input(
     if !mode.0 || tool.0 != EditorTool::Axiom || !transition.0.is_settled_2d() {
         return;
     }
+    let output = axiom.output; // se lee antes del préstamo mutable de `t`
     let Some(t) = axiom.tool.as_mut() else {
         return;
     };
@@ -866,20 +880,34 @@ pub fn editor_axiom_input(
     if !advanced || !t.is_ready() {
         return;
     }
-    // Axioma completo: resolver, recortar cada solución al papel e insertarla
-    // como referencia. Se conserva el axioma (picks limpios) para repetir.
+    // Construcción completa: resolver y materializar cada resultado (7.4). Las
+    // RECTAS (O1–O7) se recortan al papel; los SEGMENTOS (incentro, por valor)
+    // se insertan tal cual. El modo de salida decide referencia o crease M/V.
     let outline = document.0.paper_outline();
     let mut inserted = 0usize;
-    for line in t.solve() {
-        if let Some((a, b)) = axioms::clip_to_paper(line, &outline) {
-            if document.0.add_reference(a, b).ok().flatten().is_some() {
+    for c in t.solve() {
+        let seg = match c {
+            Construction::Line(l) => axioms::clip_to_paper(l, &outline),
+            Construction::Segment(a, b) => Some((a, b)),
+        };
+        if let Some((a, b)) = seg {
+            let ok = match output {
+                AxiomOutput::Reference => document.0.add_reference(a, b),
+                AxiomOutput::Mountain => document.0.add_crease(a, b, SegmentAssignment::Mountain),
+                AxiomOutput::Valley => document.0.add_crease(a, b, SegmentAssignment::Valley),
+            };
+            if ok.ok().flatten().is_some() {
                 inserted += 1;
             }
         }
     }
     t.reset();
+    let noun = match output {
+        AxiomOutput::Reference => "referencia(s)",
+        _ => "pliegue(s)",
+    };
     axiom.status = if inserted > 0 {
-        format!("{inserted} referencia(s) generada(s)")
+        format!("{inserted} {noun} generado(s)")
     } else {
         "Sin solución para esta configuración".to_string()
     };

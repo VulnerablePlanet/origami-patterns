@@ -1124,3 +1124,17 @@ construcción → 7.5 cierre.
       surface`). Command palette (Ctrl+K) sigue siendo la cara completa del
       catálogo. Color de corte en la barra de estado → púrpura (7.2). HECHO:
       client verde (contrato + palette actualizados).
+- [ ] 7.4 Herramientas de construcción tipo ORIPA. Parte 1 (editor-core, 5
+      tests): `axioms::incenter(a,b,c)` (media ponderada por lados opuestos;
+      None si degenerado) y `axioms::segment_by_value(origin,len,ángulo)`;
+      `axiom_tool` generalizado — nuevo enum `Construction { Line | Segment }`
+      (las rectas O1–O7 se recortan al papel, los segmentos incentro/valor no),
+      `Axiom::Incenter` [P,P,P]→3 segmentos vértice→incentro y `Axiom::ByValue`
+      [P] con longitud/ángulo en el propio `AxiomTool` (`set_value`);
+      `solve()`→`Vec<Construction>`; `ALL` pasa a 9. Parte 2 (client): modo de
+      SALIDA `AxiomOutput{Reference,Mountain,Valley}` en `EditorAxiomToolRes` +
+      radio en el panel → `editor_axiom_input` inserta referencia o crease M/V
+      (los modos de línea de ORIPA producen pliegues, no solo construcción);
+      panel con las 9 construcciones y campos long/ángulo para «Val». Nota:
+      «Línea a través del papel» = O1 + recorte con salida crease. HECHO: 5
+      tests editor-core + client verde.

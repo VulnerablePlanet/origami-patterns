@@ -254,6 +254,39 @@ pub fn o7(p: Point, l1: Line, l2: Line) -> Option<Line> {
     Line::from_coeffs(na, nb, -k)
 }
 
+/// **Incentro** del triángulo `(a, b, c)` (7.4): el centro de la circunferencia
+/// inscrita, intersección de las tres bisectrices internas. Media de los
+/// vértices ponderada por la longitud del lado OPUESTO. `None` si el triángulo
+/// es degenerado (colineal / área ~0). Base de la construcción "incentro" de
+/// ORIPA (tres segmentos vértice→incentro, el gadget de la oreja de conejo).
+pub fn incenter(a: Point, b: Point, c: Point) -> Option<Point> {
+    let la = distance(b, c); // lado opuesto a A
+    let lb = distance(a, c); // opuesto a B
+    let lc = distance(a, b); // opuesto a C
+    let perimeter = la + lb + lc;
+    // Área (por producto cruz): descarta triángulos degenerados.
+    let area2 = ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs();
+    if perimeter < EPS || area2 < EPS {
+        return None;
+    }
+    Some((
+        (la * a.0 + lb * b.0 + lc * c.0) / perimeter,
+        (la * a.1 + lb * b.1 + lc * c.1) / perimeter,
+    ))
+}
+
+/// **Segmento por valor** (7.4): desde `origin`, longitud `length` y ángulo
+/// `angle_deg` (grados, CCW desde +X). Es la "entrada por valor" de ORIPA.
+/// `None` si la longitud no es finita positiva.
+pub fn segment_by_value(origin: Point, length: f64, angle_deg: f64) -> Option<(Point, Point)> {
+    if !length.is_finite() || length <= 0.0 || !angle_deg.is_finite() {
+        return None;
+    }
+    let rad = angle_deg.to_radians();
+    let end = (origin.0 + length * rad.cos(), origin.1 + length * rad.sin());
+    Some((origin, end))
+}
+
 /// Recorta una recta infinita al contorno del papel, devolviendo el segmento
 /// (los dos puntos extremos de la cuerda). `None` si la recta no corta el
 /// polígono. Para polígonos cóncavos donde la recta cruza más de dos veces se
@@ -594,5 +627,29 @@ mod tests {
         assert!(approx(p.0, 1.0) && approx(q.0, 1.0));
         let ys = [p.1, q.1];
         assert!(ys.iter().any(|y| approx(*y, 0.0)) && ys.iter().any(|y| approx(*y, 2.0)));
+    }
+
+    // -- incentro / por valor (7.4) -----------------------------------------
+
+    #[test]
+    fn incenter_of_right_triangle() {
+        // Triángulo (0,0),(4,0),(0,3): lados 3,4,5; incentro conocido en
+        // (r, r) con r = (a+b−c)/2 = (3+4−5)/2 = 1.
+        let i = incenter((0.0, 0.0), (4.0, 0.0), (0.0, 3.0)).unwrap();
+        assert!(approx(i.0, 1.0) && approx(i.1, 1.0), "incentro {i:?}");
+    }
+
+    #[test]
+    fn incenter_none_for_degenerate() {
+        assert!(incenter((0.0, 0.0), (1.0, 0.0), (2.0, 0.0)).is_none(), "colineal");
+        assert!(incenter((1.0, 1.0), (1.0, 1.0), (2.0, 3.0)).is_none(), "vértices repetidos");
+    }
+
+    #[test]
+    fn segment_by_value_places_endpoint() {
+        let (a, b) = segment_by_value((1.0, 1.0), 2.0, 90.0).unwrap();
+        assert_eq!(a, (1.0, 1.0));
+        assert!(approx(b.0, 1.0) && approx(b.1, 3.0), "90° sube 2: {b:?}");
+        assert!(segment_by_value((0.0, 0.0), 0.0, 0.0).is_none(), "longitud nula");
     }
 }

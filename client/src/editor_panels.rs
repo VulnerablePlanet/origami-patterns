@@ -14,9 +14,10 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes, EditorContextMenuRes,
-    EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes, EditorHistoryRes,
-    EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes, EditorTool, EditorToolRes,
+    AxiomOutput, EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes,
+    EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes,
+    EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes,
+    EditorTool, EditorToolRes,
 };
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
@@ -325,6 +326,35 @@ fn axiom_panel(ui: &mut egui::Ui, axiom: &mut EditorAxiomToolRes) {
     });
     if let Some(a) = current {
         ui.weak(a.description());
+    }
+    // Modo de salida (7.4): referencia (construcción) o crease montaña/valle.
+    ui.horizontal(|ui| {
+        ui.label("Generar:");
+        for (mode, label) in [
+            (AxiomOutput::Reference, "Referencia"),
+            (AxiomOutput::Mountain, "Montaña"),
+            (AxiomOutput::Valley, "Valle"),
+        ] {
+            if ui.selectable_label(axiom.output == mode, label).clicked() {
+                axiom.output = mode;
+            }
+        }
+    });
+    // Entrada por valor (7.4): longitud y ángulo del segmento.
+    if current == Some(Axiom::ByValue) {
+        if let Some(t) = axiom.tool.as_mut() {
+            let (mut len, mut ang) = (t.value_length(), t.value_angle_deg());
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("Long.");
+                changed |= ui.add(egui::DragValue::new(&mut len).speed(0.02).range(0.01..=64.0)).changed();
+                ui.label("Áng.");
+                changed |= ui.add(egui::DragValue::new(&mut ang).speed(1.0).suffix("°")).changed();
+            });
+            if changed {
+                t.set_value(len, ang);
+            }
+        }
     }
     if let Some(t) = &axiom.tool {
         ui.add_space(4.0);
