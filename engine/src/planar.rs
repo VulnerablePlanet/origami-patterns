@@ -88,7 +88,7 @@ const DEFAULT_TARGET_MAGNITUDE: f64 = std::f64::consts::FRAC_PI_2;
 // Tipos de entrada y error
 // ---------------------------------------------------------------------------
 
-/// Asignación de un trazo del editor. Solo montaña/valle: el borde del papel
+/// Asignación de un trazo del editor. Montaña/valle/corte: el borde del papel
 /// lo aporta el propio módulo y las aristas `Flat` de triangulación no
 /// existen a este nivel (son internas del engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +97,11 @@ pub enum SegmentAssignment {
     Mountain,
     /// Línea azul del editor: pliegue hacia abajo, ángulo objetivo positivo.
     Valley,
+    /// Corte kirigami (Fase 6.2): el papel se separa a lo largo del trazo.
+    /// Tras la planarización se aplica la cirugía de duplicación de vértices
+    /// (ver [`apply_cuts`]) que convierte cada corte en dos labios de
+    /// frontera libre.
+    Cut,
 }
 
 impl SegmentAssignment {
@@ -104,6 +109,7 @@ impl SegmentAssignment {
         match self {
             SegmentAssignment::Mountain => CreaseAssignment::Mountain,
             SegmentAssignment::Valley => CreaseAssignment::Valley,
+            SegmentAssignment::Cut => CreaseAssignment::Cut,
         }
     }
 }
@@ -159,6 +165,17 @@ pub enum PlanarError {
     NonSimpleFace { x: f64, y: f64 },
     #[error("el trazado tiene partes desconectadas del borde del papel")]
     Disconnected,
+    #[error(
+        "los cortes desconectan el papel: una pieza quedaría suelta. El papel \
+         debe seguir siendo UNA sola pieza (frontera de tipo de la Fase 6.2)"
+    )]
+    CutDisconnectsPaper,
+    #[error(
+        "corte demasiado corto cerca de ({x}, {y}): un corte de un solo tramo \
+         entre dos uniones no separa el papel (actuaría como bisagra libre). \
+         Alárgalo o llévalo hasta el borde"
+    )]
+    CutTooShort { x: f64, y: f64 },
     #[error("inconsistencia interna del arreglo plano: {0}")]
     Internal(&'static str),
 }
@@ -789,10 +806,12 @@ fn build_crease_pattern(
     }
     bounded.sort();
 
-    // --- 6. Ensamblado canónico del CreasePattern.
+    // --- 6. Ensamblado canónico del CreasePattern. Los vértices que tocan
+    // un CORTE también son de frontera: el papel está físicamente abierto
+    // ahí y Kawasaki/Maekawa/cierre de lazos no aplican (Fase 6.2).
     let boundary: HashSet<usize> = edge_list
         .iter()
-        .filter(|&&(_, _, a)| a == CreaseAssignment::Border)
+        .filter(|&&(_, _, a)| a == CreaseAssignment::Border || a == CreaseAssignment::Cut)
         .flat_map(|&(u, v, _)| [u, v])
         .collect();
     let vertices: Vec<Vertex> = positions
@@ -815,7 +834,247 @@ fn build_crease_pattern(
         })
         .collect();
     let faces: Vec<Face> = bounded.into_iter().map(|vs| Face { vertices: vs }).collect();
-    Ok(CreasePattern { vertices, creases, faces })
+    // --- 7. Cirugía de cortes (Fase 6.2): duplica vértices a lo largo de
+    // cada corte para que los labios sean fronteras libres reales. Sin
+    // cortes es la identidad.
+    apply_cuts(CreasePattern { vertices, creases, faces })
+}
+
+// ---------------------------------------------------------------------------
+// 7. Cirugía de cortes kirigami (Fase 6.2)
+// ---------------------------------------------------------------------------
+
+/// Convierte cada crease `Cut` en un corte REAL del papel mediante cirugía
+/// topológica, sin tocar el solver aguas abajo:
+///
+/// 1. En cada vértice tocado por un corte, las caras incidentes se agrupan en
+///    componentes conectadas SOLO por creases no-corte. Si hay más de una
+///    componente, el vértice se DUPLICA (una copia por componente): el papel
+///    se separa ahí de verdad. Con una sola componente (la punta interior de
+///    una ranura) el vértice se comparte — el papel sigue unido alrededor de
+///    la punta — pero queda marcado de frontera.
+/// 2. Cada crease `Cut` se reemplaza por DOS labios (uno por cara adyacente),
+///    cada uno con los vértices de SU lado. Cada labio tiene así UNA sola
+///    cara: el BFS de reconstrucción de `bar_hinge` no propaga nada a través
+///    del corte y el cierre de lazos nunca se evalúa en sus vértices (son de
+///    frontera) — el corte es una frontera libre SIN casos especiales en el
+///    solver.
+/// 3. Fronteras de tipo explícitas: un corte de un solo tramo con ambos
+///    extremos sin duplicar actuaría como bisagra libre, no como corte →
+///    [`PlanarError::CutTooShort`]; si los cortes parten el papel en piezas
+///    sueltas → [`PlanarError::CutDisconnectsPaper`].
+///
+/// Determinismo: las copias se crean recorriendo vértices por índice y
+/// componentes ordenadas por su cara de menor índice; las creases de salida
+/// se renormalizan (v0 < v1) y reordenan canónicamente.
+fn apply_cuts(mut cp: CreasePattern) -> Result<CreasePattern, PlanarError> {
+    if !cp.creases.iter().any(|c| c.assignment == CreaseAssignment::Cut) {
+        return Ok(cp);
+    }
+
+    // Caras adyacentes a cada crease (contienen ambos extremos).
+    let mut crease_faces: Vec<Vec<usize>> = vec![Vec::new(); cp.creases.len()];
+    for (fi, face) in cp.faces.iter().enumerate() {
+        for (ci, cr) in cp.creases.iter().enumerate() {
+            if face.vertices.contains(&cr.v0) && face.vertices.contains(&cr.v1) {
+                crease_faces[ci].push(fi);
+            }
+        }
+    }
+    for (ci, cr) in cp.creases.iter().enumerate() {
+        if cr.assignment == CreaseAssignment::Cut && crease_faces[ci].len() != 2 {
+            // Un corte sobre el borde ya murió antes como ConflictingOverlap;
+            // llegar aquí sería un invariante roto del arreglo.
+            return Err(PlanarError::Internal("corte sin exactamente dos caras adyacentes"));
+        }
+    }
+
+    // Creases incidentes a cada vértice.
+    let mut vertex_creases: Vec<Vec<usize>> = vec![Vec::new(); cp.vertices.len()];
+    for (ci, cr) in cp.creases.iter().enumerate() {
+        vertex_creases[cr.v0].push(ci);
+        vertex_creases[cr.v1].push(ci);
+    }
+
+    // Duplicación de vértices: (cara, vértice original) → vértice final.
+    let mut remap: HashMap<(usize, usize), usize> = HashMap::new();
+    let original_vertex_count = cp.vertices.len();
+    for v in 0..original_vertex_count {
+        let touches_cut = vertex_creases[v]
+            .iter()
+            .any(|&ci| cp.creases[ci].assignment == CreaseAssignment::Cut);
+        if !touches_cut {
+            continue;
+        }
+        cp.vertices[v].is_boundary = true;
+
+        let incident_faces: Vec<usize> = cp
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.vertices.contains(&v))
+            .map(|(i, _)| i)
+            .collect();
+        // Union-find plano sobre las caras incidentes: una crease no-corte
+        // incidente en `v` pega sus dos caras.
+        let idx_of: HashMap<usize, usize> =
+            incident_faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
+        let mut parent: Vec<usize> = (0..incident_faces.len()).collect();
+        fn find(parent: &mut Vec<usize>, mut a: usize) -> usize {
+            while parent[a] != a {
+                parent[a] = parent[parent[a]];
+                a = parent[a];
+            }
+            a
+        }
+        for &ci in &vertex_creases[v] {
+            if cp.creases[ci].assignment == CreaseAssignment::Cut {
+                continue;
+            }
+            let fs = &crease_faces[ci];
+            if fs.len() == 2 {
+                if let (Some(&a), Some(&b)) = (idx_of.get(&fs[0]), idx_of.get(&fs[1])) {
+                    let (ra, rb) = (find(&mut parent, a), find(&mut parent, b));
+                    if ra != rb {
+                        parent[ra] = rb;
+                    }
+                }
+            }
+        }
+        // Componentes ordenadas por su cara de menor índice (determinismo).
+        let mut components: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, &f) in incident_faces.iter().enumerate() {
+            let root = find(&mut parent, i);
+            let root_face = incident_faces[root];
+            components.entry(root_face).or_default().push(f);
+        }
+        // Se re-agrupa por la cara MÍNIMA de cada componente (la raíz del
+        // union-find no es necesariamente la mínima).
+        let mut ordered: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (_, faces) in components {
+            let min_face = *faces.iter().min().expect("componente no vacía");
+            ordered.entry(min_face).or_default().extend(faces);
+        }
+        for (k, (_, faces)) in ordered.into_iter().enumerate() {
+            let target = if k == 0 {
+                v
+            } else {
+                cp.vertices.push(Vertex {
+                    position: cp.vertices[v].position,
+                    is_boundary: true,
+                });
+                cp.vertices.len() - 1
+            };
+            for f in faces {
+                remap.insert((f, v), target);
+            }
+        }
+    }
+
+    // Reescritura de caras con sus copias.
+    for (fi, face) in cp.faces.iter_mut().enumerate() {
+        for vv in face.vertices.iter_mut() {
+            if let Some(&nv) = remap.get(&(fi, *vv)) {
+                *vv = nv;
+            }
+        }
+    }
+
+    // Reconstrucción de creases: los cortes se duplican en dos labios (uno
+    // por cara); el resto adopta las copias de cualquiera de sus caras (sus
+    // caras comparten componente en ambos extremos, por construcción).
+    let mut new_creases: Vec<Crease> = Vec::with_capacity(cp.creases.len());
+    for (ci, cr) in cp.creases.iter().enumerate() {
+        if cr.assignment == CreaseAssignment::Cut {
+            let fs = &crease_faces[ci];
+            let lip = |f: usize| {
+                let a = remap.get(&(f, cr.v0)).copied().unwrap_or(cr.v0);
+                let b = remap.get(&(f, cr.v1)).copied().unwrap_or(cr.v1);
+                (a.min(b), a.max(b))
+            };
+            let (l0, l1) = (lip(fs[0]), lip(fs[1]));
+            if l0 == l1 {
+                let m = mid(&cp.vertices[cr.v0].position, &cp.vertices[cr.v1].position);
+                return Err(PlanarError::CutTooShort { x: m.x, y: m.y });
+            }
+            for (v0, v1) in [l0, l1] {
+                new_creases.push(Crease {
+                    v0,
+                    v1,
+                    assignment: CreaseAssignment::Cut,
+                    target_fold_angle: 0.0,
+                });
+            }
+        } else {
+            let f = crease_faces[ci].first().copied();
+            let (v0, v1) = match f {
+                Some(f) => (
+                    remap.get(&(f, cr.v0)).copied().unwrap_or(cr.v0),
+                    remap.get(&(f, cr.v1)).copied().unwrap_or(cr.v1),
+                ),
+                None => (cr.v0, cr.v1),
+            };
+            new_creases.push(Crease {
+                v0: v0.min(v1),
+                v1: v0.max(v1),
+                assignment: cr.assignment,
+                target_fold_angle: cr.target_fold_angle,
+            });
+        }
+    }
+    // Orden canónico restaurado (la cirugía lo perturba).
+    new_creases.sort_by_key(|c| (c.v0, c.v1, assignment_rank(c.assignment)));
+    let old_assignments: Vec<CreaseAssignment> =
+        cp.creases.iter().map(|c| c.assignment).collect();
+    cp.creases = new_creases;
+
+    // Conectividad: el grafo de caras SOLO por creases no-corte debe ser
+    // conexo — si no, los cortes sueltan una pieza. `crease_faces` se indexa
+    // por las creases ANTIGUAS y sigue siendo válido: la cirugía cambió ids
+    // de vértice, no qué caras eran adyacentes a qué crease.
+    let n_faces = cp.faces.len();
+    if n_faces > 0 {
+        let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); n_faces];
+        for (old_ci, fs) in crease_faces.iter().enumerate() {
+            if old_assignments[old_ci] == CreaseAssignment::Cut {
+                continue;
+            }
+            if fs.len() == 2 {
+                face_adj[fs[0]].push(fs[1]);
+                face_adj[fs[1]].push(fs[0]);
+            }
+        }
+        let mut seen = vec![false; n_faces];
+        seen[0] = true;
+        let mut reached = 1usize;
+        let mut queue = VecDeque::from([0usize]);
+        while let Some(f) = queue.pop_front() {
+            for &g in &face_adj[f] {
+                if !seen[g] {
+                    seen[g] = true;
+                    reached += 1;
+                    queue.push_back(g);
+                }
+            }
+        }
+        if reached < n_faces {
+            return Err(PlanarError::CutDisconnectsPaper);
+        }
+    }
+
+    Ok(cp)
+}
+
+/// Rango de ordenación canónica por asignación (solo para el orden estable de
+/// las creases de salida de la cirugía).
+fn assignment_rank(a: CreaseAssignment) -> u8 {
+    match a {
+        CreaseAssignment::Mountain => 0,
+        CreaseAssignment::Valley => 1,
+        CreaseAssignment::Border => 2,
+        CreaseAssignment::Flat => 3,
+        CreaseAssignment::Cut => 4,
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -21,6 +21,16 @@ pub enum CreaseAssignment {
     Border,
     /// Arista auxiliar de triangulación: no es un pliegue real.
     Flat,
+    /// Corte kirigami (Fase 6.2): frontera LIBRE interior — el papel se
+    /// separa físicamente a lo largo de la arista. No es pliegue (no cuenta
+    /// para Maekawa) y sus vértices son de frontera (Kawasaki y el cierre de
+    /// lazos no aplican ahí). En la salida de `planar::planarize*` cada
+    /// corte aparece como DOS creases coincidentes — un labio por cara
+    /// adyacente, cada labio con UNA sola cara — resultado de la cirugía de
+    /// duplicación de vértices (ADR-0003): así el solver barra-bisagra no
+    /// propaga ninguna restricción a través del corte sin necesitar ningún
+    /// caso especial.
+    Cut,
 }
 
 impl CreaseAssignment {

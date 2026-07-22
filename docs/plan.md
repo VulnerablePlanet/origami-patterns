@@ -836,3 +836,70 @@ trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
       predicado (botón Generar deshabilitado con petición en vuelo, mismo
       `generate_requested`). Features Bevy en tabla BASE: `bevy_ui_render`
       (desde 0.17 `bevy_ui` no pinta) y `default_font` (ASCII puro).
+
+## Fase 6 — Editor profesional de crease patterns (EN CURSO)
+
+Plataforma de diseño tipo CAD según la especificación de
+`research/Next-Generation Computational Origami Platform – Research Study.md`.
+Decisiones fundacionales del usuario (2026-07-21): stack UI = Bevy 0.18 +
+bevy_egui 0.39 (ADR-0002); persistencia = archivos de proyecto + FOLD (no
+SQLite: rusqlite no compila a wasm32 y el flujo diario es el navegador);
+alcance completo (cortes kirigami, axiomas Huzita, constraints paramétricas,
+generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
+(documento/selección/snapping/importador CP→doc) → 6.2 cortes en engine →
+6.3 herramientas+inspector+«Simular en 3D» → 6.4 viewport pro → 6.5 crate
+`formats` (FOLD/SVG/proyecto/autosave) → 6.6 axiomas → 6.7 constraints →
+6.8 generadores → 6.9 cierre (sincronización/rendimiento/docs).
+
+- [x] 6.0 Fundación UI: bevy_egui 0.39 integrado (plugin + schedule
+      `EguiPrimaryContextPass`); workspace inicial en egui — barra de menú
+      (solo menús con contenido real: Vista y Ayuda), panel lateral de
+      acciones, barra de estado (modo, pluma, estado IA, motivo del último
+      rechazo de build — antes solo en el log) y ventana de ayuda. El panel
+      `bevy_ui` de 4.4 se retiró junto con las features `bevy_ui_render` y
+      `default_font`. Contrato de 4.4 INTACTO: catálogo puro `ui_panel.rs`
+      sin cambios (sus 5 tests siguen en verde tal cual), botones → mismo
+      `UiActionMsg` → mismos systems consumidores. `pointer_over_ui`
+      (consulta de nodos bevy_ui) sustituido por el recurso `UiHoverRes`
+      publicado por el pass de egui. HECHO (124 tests de client en verde,
+      wasm32 compila; ADR-0002).
+
+- [x] 6.1 Documento del editor v2 (crate `editor-core`, Rust puro sin Bevy):
+      `EditorDocument` generaliza el `EditorSketch` de 4.1 — capas
+      (visibilidad=vista, bloqueo=edición), grupos planos, guías, líneas de
+      referencia (no entran a planarize) y PAPEL cuadrado O POLIGONAL
+      (`planarize_with_border`; imprescindible: el contorno de los Miura de
+      la gramática es un zigzag, no un rectángulo). Decisión arquitectónica:
+      el snap salió del documento y es de la HERRAMIENTA
+      (`editor_core::snapping`: rejilla incondicional + extremos/medios/
+      intersecciones/guías por radio con prioridad CAD + ángulos de 22.5°;
+      un documento que cuantizara destruiría geometría importada). Selección
+      2D multi-elemento con semántica DCC (`Selection2D`, rubber-band; la UI
+      de herramientas llega en 6.3). IMPORTADOR `CreasePattern →
+      EditorDocument` (la dirección que no existía): reconstruye el lazo
+      Border (un solo lazo o error tipado — agujeros/kirigami aún no),
+      simplifica colineales, detecta cuadrado vs polígono, Flat→referencia,
+      target_fold_angle descartado y re-derivado por planarize (límite
+      documentado). El client migró a adaptador (draw tool con snapping
+      completo + indicador visual del snap capturado; contorno/rejilla/cámara
+      sobre el contorno real). HECHO: 28 tests editor-core (round-trip
+      doc→CP→doc→CP canónicamente idéntico, cuadrado y cóncavo) + 117 de
+      client, incluido el de la promesa: ambos PRESETS importan como
+      documento poligonal editable y su reconstrucción VALIDA.
+
+- [x] 6.2 Motor: cortes kirigami (ADR-0003). `CreaseAssignment::Cut` +
+      `SegmentAssignment::Cut` + CIRUGÍA topológica en `planar::apply_cuts`:
+      duplicación de vértices por componentes de caras (la boca de una
+      ranura sobre el borde se abre en dos copias; la punta interior se
+      comparte — el papel sigue unido alrededor), cada corte emitido como
+      DOS labios con una sola cara. El solver no necesitó NI UN caso
+      especial: vértices de corte = frontera (sin cierre de lazos), labio de
+      una cara = el BFS no cruza. Fronteras de tipo con test:
+      `CutDisconnectsPaper` (borde-a-borde), `CutTooShort` (bisagra libre
+      encubierta), colgantes rechazados como siempre; defensas en bar_hinge
+      para CPs externos (`CutAtInteriorVertex`, `DisconnectedFaces`).
+      Física honesta certificada: libro+ranura = `NotSingleDof{2}` y el
+      pipeline lo reporta (Kawasaki Passed, rigid Failed, is_valid false).
+      Importador: labios→un elemento, lazo de borde por POSICIONES.
+      HECHO: 9 tests nuevos de cortes en engine + round-trip en editor-core
+      (29) + client con color de corte; workspace completo en verde.

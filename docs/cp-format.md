@@ -19,9 +19,16 @@ implementación de referencia es `engine/src/cp.rs` (`CreasePattern::from_json_s
 ### creases
 - `v0`, `v1`: índices en `vertices` (0-based). Índices fuera de rango o aristas
   degeneradas (v0 == v1) se rechazan en la carga.
-- `assignment`: `"Mountain" | "Valley" | "Border" | "Flat"`.
+- `assignment`: `"Mountain" | "Valley" | "Border" | "Flat" | "Cut"`.
   - `Flat`: arista auxiliar de triangulación; no es pliegue real y no cuenta
     para Maekawa.
+  - `Cut` (Fase 6.2, ADR-0003): corte kirigami — frontera LIBRE interior.
+    No es pliegue (no cuenta para Maekawa) y sus dos vértices DEBEN ser
+    `is_boundary: true` (`bar_hinge` rechaza lo contrario con
+    `CutAtInteriorVertex`). En un CP bien formado cada corte aparece como
+    DOS creases coincidentes (una por labio, cada una adyacente a una única
+    cara) — es la salida de la cirugía de `planar::apply_cuts`; un CP
+    externo debe venir ya operado así.
 - `target_fold_angle`: ángulo diédrico objetivo en radianes, con signo.
   Opcional (default 0.0).
 
@@ -31,7 +38,7 @@ implementación de referencia es `engine/src/cp.rs` (`CreasePattern::from_json_s
 
 ## Convenciones
 - Signo del ángulo de pliegue: **valle positivo, montaña negativo**;
-  `Border`/`Flat` siempre 0.
+  `Border`/`Flat`/`Cut` siempre 0.
 - Ángulos en radianes; longitudes adimensionales.
 
 ## Nota sobre fixtures

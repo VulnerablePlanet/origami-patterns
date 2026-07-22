@@ -375,7 +375,11 @@ fn build_star(cp: &CreasePattern, vertex: VertexId) -> Result<Star, FlatFoldViol
             CreaseAssignment::Flat => continue,
             CreaseAssignment::Mountain => mountain.push(true),
             CreaseAssignment::Valley => mountain.push(false),
-            CreaseAssignment::Border => {
+            // Border Y Cut son fronteras del papel: en un vértice INTERIOR
+            // son un error de modelado, no una asignación plegable (los
+            // vértices de un corte deben venir marcados is_boundary — la
+            // cirugía de `planar` lo garantiza para sus salidas).
+            CreaseAssignment::Border | CreaseAssignment::Cut => {
                 return Err(FlatFoldViolationKind::BorderCreaseAtInteriorVertex { crease: id })
             }
         }

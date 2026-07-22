@@ -28,7 +28,9 @@ pub fn maekawa_check(cp: &CreasePattern) -> Result<(), Vec<MaekawaViolation>> {
                 match c.assignment {
                     CreaseAssignment::Mountain => mountains += 1,
                     CreaseAssignment::Valley => valleys += 1,
-                    CreaseAssignment::Border | CreaseAssignment::Flat => {}
+                    CreaseAssignment::Border
+                    | CreaseAssignment::Flat
+                    | CreaseAssignment::Cut => {}
                 }
             }
         }

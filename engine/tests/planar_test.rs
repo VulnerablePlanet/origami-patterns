@@ -26,6 +26,7 @@ fn rank(a: CreaseAssignment) -> u8 {
         CreaseAssignment::Valley => 1,
         CreaseAssignment::Border => 2,
         CreaseAssignment::Flat => 3,
+        CreaseAssignment::Cut => 4,
     }
 }
 

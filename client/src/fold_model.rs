@@ -299,6 +299,9 @@ pub fn crease_base_color(assignment: CreaseAssignment) -> Option<[f32; 3]> {
         CreaseAssignment::Border => Some([0.30, 0.30, 0.32]),
         // Las aristas auxiliares de triangulación no se dibujan.
         CreaseAssignment::Flat => None,
+        // Corte kirigami (6.2): borde abierto — ámbar oscuro, distinguible
+        // de montaña/valle y del borde del papel.
+        CreaseAssignment::Cut => Some([0.80, 0.55, 0.15]),
     }
 }
 

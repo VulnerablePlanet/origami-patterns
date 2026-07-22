@@ -53,6 +53,17 @@ pub enum RigidFoldError {
     NotSingleDof { detected: usize },
     #[error("Jacobiano singular en el paso {step}")]
     Singular { step: usize },
+    #[error(
+        "el grafo de caras no es conexo ({reached} de {total} caras alcanzables \
+         sin cruzar cortes): los cortes sueltan una pieza del papel (Fase 6.2)"
+    )]
+    DisconnectedFaces { reached: usize, total: usize },
+    #[error(
+        "la crease {crease} es un corte con un vértice interior: los vértices \
+         de un corte deben ser de frontera (la cirugía de planarize lo \
+         garantiza; un CP externo debe venir ya operado)"
+    )]
+    CutAtInteriorVertex { crease: usize },
 }
 
 // ---------------------------------------------------------------------------
@@ -102,6 +113,59 @@ pub fn bar_hinge_solve(
 ) -> Result<FoldTrajectory, RigidFoldError> {
     let interior: Vec<VertexId> = cp.interior_vertices().collect();
     let n_creases = cp.creases.len();
+
+    // Defensas de la Fase 6.2 para CPs con cortes que NO pasaron por la
+    // cirugía de `planar` (p. ej. JSON externo). (a) Un corte con vértice
+    // interior contaminaría el cierre de lazos como conector rígido; (b) si
+    // los cortes desconectan el grafo de caras, la reconstrucción BFS dejaría
+    // la pieza suelta plana EN SILENCIO — mejor un error tipado.
+    for (ci, c) in cp.creases.iter().enumerate() {
+        if c.assignment == crate::cp::CreaseAssignment::Cut
+            && (!cp.vertices[c.v0].is_boundary || !cp.vertices[c.v1].is_boundary)
+        {
+            return Err(RigidFoldError::CutAtInteriorVertex { crease: ci });
+        }
+    }
+    if !cp.faces.is_empty() {
+        let mut crease_faces: Vec<Vec<usize>> = vec![Vec::new(); n_creases];
+        for (fi, face) in cp.faces.iter().enumerate() {
+            for (ci, cr) in cp.creases.iter().enumerate() {
+                if face.vertices.contains(&cr.v0) && face.vertices.contains(&cr.v1) {
+                    crease_faces[ci].push(fi);
+                }
+            }
+        }
+        let mut face_adj: Vec<Vec<usize>> = vec![Vec::new(); cp.faces.len()];
+        for (ci, fs) in crease_faces.iter().enumerate() {
+            if cp.creases[ci].assignment == crate::cp::CreaseAssignment::Cut {
+                continue;
+            }
+            if fs.len() == 2 {
+                face_adj[fs[0]].push(fs[1]);
+                face_adj[fs[1]].push(fs[0]);
+            }
+        }
+        let mut seen = vec![false; cp.faces.len()];
+        seen[0] = true;
+        let mut reached = 1usize;
+        let mut queue = VecDeque::from([0usize]);
+        while let Some(f) = queue.pop_front() {
+            for &g in &face_adj[f] {
+                if !seen[g] {
+                    seen[g] = true;
+                    reached += 1;
+                    queue.push_back(g);
+                }
+            }
+        }
+        if reached < cp.faces.len() {
+            return Err(RigidFoldError::DisconnectedFaces {
+                reached,
+                total: cp.faces.len(),
+            });
+        }
+    }
+
     // Variables: ángulos diédricos de las creases plegables (Mountain/Valley).
     let fold_creases: Vec<usize> = cp
         .creases
