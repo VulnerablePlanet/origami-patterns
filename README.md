@@ -29,8 +29,10 @@ antes pasar por las restricciones matemáticas duras del motor.
 
 | Crate / dir     | Qué es |
 |-----------------|--------|
-| `engine/`       | Motor Rust: geometría, barra-bisagra, Kawasaki/Maekawa, Möller, cierre de lazos, straight skeleton, tree theory de Lang, empaquetado, **molécula universal**, orden de capas, box pleating. Sin dependencias de física externas. |
-| `client/`       | Visor 3D interactivo (Bevy 0.18) → compila también a WASM. La validación física corre localmente vía `engine`. Ver [`client/README.md`](client/README.md). |
+| `engine/`       | Motor Rust: geometría, barra-bisagra, Kawasaki/Maekawa, Möller, cierre de lazos, straight skeleton, tree theory de Lang, empaquetado, **molécula universal**, orden de capas, box pleating, **cortes kirigami**. Sin dependencias de física externas. |
+| `editor-core/`  | Núcleo PURO del editor CAD (Fase 6): documento con capas/grupos/guías/referencias, selección 2D, snapping, importador CP→documento, **axiomas de Huzita-Justin**, **restricciones paramétricas** y **generadores** (Miura/acordeón/TreeMaker/waterbomb). Sin Bevy — testeable headless. |
+| `formats/`      | I/O del editor (Fase 6.5): FOLD 1.2, SVG y proyecto `.origami` como string ↔ tipos, puro. |
+| `client/`       | Visor 3D interactivo + **editor profesional 2D** (Bevy 0.18 + bevy_egui) → compila también a WASM. La validación física corre localmente vía `engine`. Ver [`client/README.md`](client/README.md). |
 | `ai-service/`   | VAE en Candle (CPU): entrenamiento offline + endpoint HTTP de inferencia (`serve`). |
 | `data/`         | Gramática generativa Miura-ori 1-GDL + generador de dataset sintético validado contra `engine`. |
 | `persistence/`  | Persistencia PostgreSQL best-effort de las sesiones de generación del VAE. |
@@ -95,6 +97,33 @@ on-screen para todo lo anterior. El mapa de teclas completo está en
 > El visor funciona **sin** el `ai-service`: los presets domo/puente y la
 > edición manual no dependen de la red. Solo la tecla `G` (generar candidatos)
 > llama al servicio de inferencia.
+
+## Editor profesional de crease patterns (Fase 6)
+
+`E` entra al editor 2D tipo CAD. Además del dibujo con snapping (rejilla,
+extremos, cruces, medios, guías y ángulos), el editor ofrece:
+
+- **Herramientas** (`D` dibujar · `S` seleccionar · `A` axiomas): selección
+  multi-elemento, mover/transformar/reflejar, agrupar, copiar/pegar, inspector
+  numérico, capas, guías y reglas, viewport con zoom-al-cursor y paleta de
+  comandos (`Ctrl+K`).
+- **Cortes kirigami** (pluma `X`): frontera libre por cirugía topológica.
+- **Axiomas de Huzita-Justin** (O1–O7): plegar «A sobre B» genera líneas de
+  referencia, al estilo de ORIPA.
+- **Restricciones paramétricas**: paralela, perpendicular, ángulo, longitud,
+  coincidencia y simetría, con solver de mínimos cuadrados amortiguados;
+  arrastrar re-resuelve fijando lo movido.
+- **Generadores** (menú *Insertar*): Miura, acordeón box-pleating, TreeMaker
+  (estrella) y waterbomb, insertados como geometría **editable**.
+- **Proyectos y I/O**: proyecto `.origami`, import/export FOLD 1.2, export SVG,
+  autoguardado con recuperación (nativo: archivo; web: `localStorage`).
+- **«Simular en 3D»** (`Enter`): valida el patrón (Kawasaki/Maekawa/rigidez),
+  reporta las violaciones localizándolas en el lienzo, y abre la vista 3D
+  manteniendo el documento intacto al volver.
+
+Toda la lógica del editor vive en el crate PURO `editor-core` (testeable
+headless); `client` solo la adapta a Bevy/egui. Decisiones de diseño en
+`docs/adr/000{2,3,4,5}-*.md`.
 
 ## Pila completa en local (visor + IA + base de datos)
 

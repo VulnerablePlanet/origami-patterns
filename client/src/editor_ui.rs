@@ -309,27 +309,27 @@ pub struct EditorPanGestureRes(pub Option<(f64, f64)>);
 #[derive(Resource, Default)]
 pub struct EditorCursorRes(pub Option<(f64, f64)>);
 
-/// Estado de la validación EN VIVO (4.2), cacheado junto al sketch para el
-/// que se calculó: [`editor_live_validation`] solo recalcula cuando el
-/// documento cambia de verdad (comparación exacta contra la copia — un
-/// `DerefMut` sin cambio real, p. ej. un gesto degenerado, no recalcula ni
-/// invalida nada), NUNCA por frame.
+/// Estado de la validación EN VIVO (4.2), cacheado por la HUELLA de validación
+/// del documento (6.9): [`editor_live_validation`] solo recalcula cuando la
+/// geometría del plegado cambia de verdad — comparar un `u64` por frame en vez
+/// del documento entero, y SIN clon almacenado. Más preciso además: editar una
+/// guía, una referencia, una capa o una restricción no invalida nada (no
+/// afecta al CP), así que no dispara un re-planarizado inútil.
 #[derive(Resource, Default)]
 pub struct EditorLiveValidationRes {
-    /// Copia del documento para el que `state` es válido (`None` = nunca
-    /// calculado).
-    computed_for: Option<EditorDocument>,
+    /// Huella (`EditorDocument::validation_hash`) para la que `state` es válido
+    /// (`None` = nunca calculado).
+    computed_hash: Option<u64>,
     /// Estado puro (ver el límite honesto documentado en `editor_validation`:
     /// checks locales OK NO significa patrón construible).
     pub state: LiveValidation,
 }
 
-/// Recalcula la validación en vivo SOLO cuando el sketch difiere de la copia
-/// cacheada (la comparación por frame es O(trazos), trivial a escala de
-/// editor; el recálculo — planarizar + checks — solo ocurre al mutar el
-/// documento: dibujar, borrar, reasignar, undo/redo). Con el editor inactivo
-/// no hace nada: el overlay solo se pinta en modo editor y la caché sigue
-/// siendo válida al volver.
+/// Recalcula la validación en vivo SOLO cuando la HUELLA del sketch cambia (la
+/// huella por frame es O(creases) sin asignaciones; el recálculo — planarizar +
+/// checks — solo ocurre al mutar la geometría del plegado: dibujar, borrar,
+/// reasignar, mover, undo/redo). Con el editor inactivo no hace nada: el
+/// overlay solo se pinta en modo editor y la caché sigue válida al volver.
 pub fn editor_live_validation(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
@@ -338,11 +338,12 @@ pub fn editor_live_validation(
     if !mode.0 {
         return;
     }
-    if live.computed_for.as_ref() == Some(&document.0) {
+    let hash = document.0.validation_hash();
+    if live.computed_hash == Some(hash) {
         return;
     }
     live.state = editor_validation::live_validation(&document.0);
-    live.computed_for = Some(document.0.clone());
+    live.computed_hash = Some(hash);
 }
 
 /// Tecla `E` (o botón "Editor") alterna el modo editor. Entrar fuerza la

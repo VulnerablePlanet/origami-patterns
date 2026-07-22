@@ -1021,6 +1021,49 @@ impl EditorDocument {
             Paper::Polygon { outline } => planarize_with_border(outline, &segments),
         }
     }
+
+    /// Huella barata de TODO lo que determina [`Self::to_crease_pattern`] —
+    /// papel y creases (extremos + asignación); las referencias, guías, capas,
+    /// restricciones y rejilla NO entran (no afectan al planarizado). Es la
+    /// clave de invalidación de la validación en vivo (6.9): comparar un `u64`
+    /// por frame en vez del documento entero, y NO recalcular cuando se edita
+    /// algo que no cambia la geometría del plegado (mover una guía, renombrar
+    /// una capa). Dos documentos con la misma huella producen el MISMO CP; la
+    /// colisión de 64 bits es despreciable y, de darse, solo dejaría el overlay
+    /// momentáneamente obsoleto (el veredicto de «Simular en 3D» es exacto,
+    /// aparte). `f64` se hashea por sus bits (no implementa `Hash`).
+    pub fn validation_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        match &self.paper {
+            Paper::Square { size } => {
+                0u8.hash(&mut h);
+                size.to_bits().hash(&mut h);
+            }
+            Paper::Polygon { outline } => {
+                1u8.hash(&mut h);
+                (outline.len() as u64).hash(&mut h);
+                for (x, y) in outline {
+                    x.to_bits().hash(&mut h);
+                    y.to_bits().hash(&mut h);
+                }
+            }
+        }
+        for e in &self.elements {
+            if let ElementKind::Crease { p1, p2, assignment } = e.kind {
+                for c in [p1.0, p1.1, p2.0, p2.1] {
+                    c.to_bits().hash(&mut h);
+                }
+                let tag: u8 = match assignment {
+                    SegmentAssignment::Mountain => 0,
+                    SegmentAssignment::Valley => 1,
+                    SegmentAssignment::Cut => 2,
+                };
+                tag.hash(&mut h);
+            }
+        }
+        h.finish()
+    }
 }
 
 /// Distancia euclídea de `p` al segmento cerrado `[a, b]` (compartida por
@@ -1369,5 +1412,31 @@ mod tests {
         // Borrar `a` poda ambas (las dos lo referenciaban).
         d.delete_elements(&[a]);
         assert_eq!(d.constraints().len(), 0, "restricciones colgantes podadas");
+    }
+
+    /// GARANTIZA (6.9): la huella de validación cambia SOLO con la geometría
+    /// del plegado (papel + creases) — invariante ante ediciones que no la
+    /// tocan (una guía, una referencia) y sensible a mover un extremo o
+    /// cambiar la asignación. Es el contrato del cache O(1) de la validación
+    /// en vivo.
+    #[test]
+    fn validation_hash_tracks_only_fold_geometry() {
+        let mut d = doc();
+        let a = d.add_crease((0.25, 0.25), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        let base = d.validation_hash();
+
+        // Una guía y una referencia NO cambian el CP → misma huella.
+        d.add_guide(GuideAxis::Vertical, 1.0);
+        d.add_reference((0.1, 0.9), (0.9, 0.1)).unwrap();
+        assert_eq!(d.validation_hash(), base, "guías y referencias no afectan al plegado");
+
+        // Cambiar la asignación de la crease SÍ.
+        d.set_assignment_bulk(&[a], SegmentAssignment::Valley);
+        let after_assign = d.validation_hash();
+        assert_ne!(after_assign, base, "la asignación cambia la huella");
+
+        // Mover un extremo SÍ.
+        d.move_endpoint(a, EndpointRef::P1, (0.3, 0.3)).unwrap();
+        assert_ne!(d.validation_hash(), after_assign, "mover un extremo cambia la huella");
     }
 }

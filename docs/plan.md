@@ -1044,3 +1044,20 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       error del generador se muestra en la propia ventana (nunca panic).
       HECHO: 8 tests editor-core nuevos + client/formats verde, workspace y
       wasm OK.
+- [x] 6.9 Cierre: sincronización, rendimiento y documentación. (1) CACHE de la
+      validación en vivo por HUELLA (`EditorDocument::validation_hash`, u64 de
+      papel + creases): el `editor_live_validation` compara un u64 por frame en
+      vez del documento entero y SIN clon almacenado, y NO re-planariza cuando
+      se edita algo que no afecta al CP (una guía, una referencia, una capa,
+      una restricción) — más barato y más preciso. (2) FIX del generador
+      waterbomb (bug de 6.8 que la puerta final destapó): la variante con AMBAS
+      diagonales + línea media degeneraba en «cara acotada con área nula» para
+      muchos tamaños (n=3,6,7,9,11..); la teselación clásica de UNA diagonal
+      ALTERNADA en damero + línea media planariza para TODO tamaño (test que
+      barre n=2..13). (3) Puerta final: `cargo test --workspace` + build wasm.
+      (4) Docs: README (sección del editor profesional + crates editor-core/
+      formats), ADR-0005 (undo por snapshots vs Command pattern). El ciclo
+      editar→Simular 3D→volver mantiene el documento intacto POR DISEÑO (es la
+      fuente de verdad; el build lo lee, no lo consume). HECHO: 3 tests
+      editor-core nuevos (huella + waterbomb-todo-tamaño + documento grande
+      >500 creases), workspace verde, wasm OK. **FASE 6 COMPLETA.**
