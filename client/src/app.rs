@@ -275,6 +275,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
+            .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorSelectionRes>()
             .init_resource::<editor_ui::EditorClipboardRes>()
             .init_resource::<editor_ui::EditorSelectGestureRes>()

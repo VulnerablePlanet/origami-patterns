@@ -993,7 +993,7 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       para repetir; `Esc` deshace el último clic. Panel egui O1–O7 con prompt
       del siguiente clic y estado; overlay magenta de los picks en curso.
       HECHO: 20 tests editor-core nuevos + client verde, workspace y wasm OK.
-- [ ] 6.7 Restricciones paramétricas. Parte 1 (módulo puro
+- [x] 6.7 Restricciones paramétricas. Parte 1 (módulo puro
       `editor-core::constraints`, 8 tests): lista CERRADA v1 —
       Coincident/Parallel/Perpendicular/Angle/Length/Symmetric — sobre los
       extremos de los elementos (4 variables por elemento). Solver de mínimos
@@ -1008,5 +1008,16 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       dependiente, no añade rango) / Violated (incompatible o impedida por el
       arrastre) — nunca se fuerza un sistema sobre-determinado, se informa.
       nalgebra entra en editor-core (álgebra lineal del solver, no geometría
-      del plegado). Falta parte 2 (constraints en el documento con serde +
-      prune al borrar, panel egui, resolución al arrastrar/al pulsar).
+      del plegado). Parte 2 (integración documento + client): `constraints:
+      Vec<Constraint>` en `EditorDocument` con `#[serde(default)]` (proyectos
+      v1 previos cargan con lista vacía) + `add/remove/prune_constraints`; el
+      PRUNE se dispara en todos los borrados (elemento, cercano, en masa,
+      capa) y en `formats::load_project` — nunca queda una restricción sobre
+      geometría muerta. Client: panel «Restricciones» (herramienta
+      Seleccionar) con lista+estado (● verde/amarillo/rojo satisfecha/
+      redundante/violada) y borrado, alta desde la selección (1 elem →
+      longitud actual; 2 → paralela/perpendicular/ángulo°/coincidencia/
+      simetría V-H sobre los extremos MÁS CERCANOS) y «Resolver» (solve
+      global); arrastrar en Seleccionar RE-RESUELVE fijando los extremos
+      movidos (`pinned_for_gesture`). HECHO: 21 tests editor-core nuevos +
+      formats/client verde, workspace y wasm OK.

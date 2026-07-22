@@ -14,14 +14,17 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorAxiomToolRes, EditorClipboardRes, EditorContextMenuRes, EditorDocumentRes,
-    EditorFeedbackRes, EditorFocusRes, EditorHistoryRes, EditorModeRes, EditorPenRes,
-    EditorRejectionRes, EditorSelectionRes, EditorTool, EditorToolRes,
+    EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes, EditorContextMenuRes,
+    EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorHistoryRes, EditorModeRes,
+    EditorPenRes, EditorRejectionRes, EditorSelectionRes, EditorTool, EditorToolRes,
 };
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
-use editor_core::document::{Clipboard, EditorDocument, ElementId, ElementKind};
+use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
+use editor_core::document::{
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GuideAxis,
+};
 use editor_core::selection::Selection2D;
 use engine::planar::SegmentAssignment;
 
@@ -50,6 +53,7 @@ pub fn editor_panels(
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
     mut axiom: ResMut<EditorAxiomToolRes>,
+    mut constraint_state: ResMut<EditorConstraintStateRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -185,6 +189,15 @@ pub fn editor_panels(
                     many.to_vec(),
                 );
             }
+        }
+
+        // Restricciones paramétricas (6.7): en la herramienta Seleccionar,
+        // se construyen desde la selección y se resuelven aquí mismo.
+        if tool.0 == EditorTool::Select {
+            ui.add_space(6.0);
+            ui.separator();
+            mutated |=
+                constraints_panel(ui, &mut document.0, &selection.0, &mut constraint_state);
         }
     });
 
@@ -335,6 +348,201 @@ fn axiom_panel(ui: &mut egui::Ui, axiom: &mut EditorAxiomToolRes) {
     if !axiom.status.is_empty() {
         ui.weak(&axiom.status);
     }
+}
+
+/// Panel de RESTRICCIONES paramétricas (6.7): lista con estado (satisfecha /
+/// redundante / violada) y borrado, alta desde la selección (1 elemento →
+/// longitud; 2 → paralela/perpendicular/ángulo/coincidencia/simetría) y botón
+/// «Resolver». El solver es PURO (`editor_core::constraints`); al añadir,
+/// borrar o resolver se re-resuelve globalmente y se refresca el estado.
+/// Devuelve si mutó el documento (para el historial).
+fn constraints_panel(
+    ui: &mut egui::Ui,
+    document: &mut EditorDocument,
+    selection: &Selection2D,
+    state: &mut EditorConstraintStateRes,
+) -> bool {
+    ui.label("Restricciones");
+    let mut mutated = false;
+    let mut resolve = false;
+
+    // Lista con estado y borrado.
+    let mut remove_idx: Option<usize> = None;
+    for i in 0..document.constraints().len() {
+        let c = document.constraints()[i];
+        ui.horizontal(|ui| {
+            let (glyph, color) = status_badge(state.statuses.get(i).copied());
+            ui.colored_label(color, glyph);
+            ui.label(c.label());
+            if ui.small_button("×").on_hover_text("eliminar").clicked() {
+                remove_idx = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove_idx {
+        document.remove_constraint(i);
+        mutated = true;
+        resolve = true;
+    }
+
+    // Alta desde la selección.
+    ui.add_space(2.0);
+    let sel: Vec<ElementId> = selection.selected().to_vec();
+    match sel.as_slice() {
+        [id] => {
+            if ui.button("Longitud fija").on_hover_text("fija la longitud actual").clicked() {
+                let length = element_length(document, *id);
+                document.add_constraint(Constraint::Length { element: *id, length });
+                mutated = true;
+                resolve = true;
+            }
+        }
+        [a, b] => {
+            let (a, b) = (*a, *b);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Paralela").clicked() {
+                    document.add_constraint(Constraint::Parallel { a, b });
+                    mutated = true;
+                    resolve = true;
+                }
+                if ui.button("Perpendicular").clicked() {
+                    document.add_constraint(Constraint::Perpendicular { a, b });
+                    mutated = true;
+                    resolve = true;
+                }
+                if ui.button("Coincidencia").on_hover_text("une los extremos más cercanos").clicked()
+                {
+                    let (ea, eb) = nearest_endpoints(document, a, b);
+                    document.add_constraint(Constraint::Coincident {
+                        a: PointRef::new(a, ea),
+                        b: PointRef::new(b, eb),
+                    });
+                    mutated = true;
+                    resolve = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut state.angle_input).range(0.0..=180.0).suffix("°"));
+                if ui.button("Ángulo").clicked() {
+                    document.add_constraint(Constraint::Angle { a, b, degrees: state.angle_input });
+                    mutated = true;
+                    resolve = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Simetría |").on_hover_text("eje vertical").clicked() {
+                    add_symmetry(document, a, b, GuideAxis::Vertical);
+                    mutated = true;
+                    resolve = true;
+                }
+                if ui.button("Simetría —").on_hover_text("eje horizontal").clicked() {
+                    add_symmetry(document, a, b, GuideAxis::Horizontal);
+                    mutated = true;
+                    resolve = true;
+                }
+            });
+        }
+        _ => {
+            ui.weak("Selecciona 1 o 2 elementos para añadir");
+        }
+    }
+
+    if ui.button("Resolver").on_hover_text("ajusta la geometría a las restricciones").clicked() {
+        resolve = true;
+    }
+
+    // Re-resolución global (sin extremos fijados): geometría → variedad.
+    if resolve {
+        if document.constraints().is_empty() {
+            state.statuses.clear();
+            state.residual = 0.0;
+        } else {
+            let cs = document.constraints().to_vec();
+            let out = constraints::solve(document, &cs, &[], &SolverConfig::default());
+            state.statuses = out.statuses;
+            state.residual = out.residual_norm;
+            mutated = true;
+        }
+    }
+    if !state.statuses.is_empty() {
+        ui.weak(format!("residuo {:.2e}", state.residual));
+    }
+    mutated
+}
+
+/// Glifo y color del estado de una restricción para la lista.
+fn status_badge(status: Option<ConstraintStatus>) -> (&'static str, egui::Color32) {
+    match status {
+        None => ("○", egui::Color32::GRAY),
+        Some(ConstraintStatus::Satisfied) => ("●", egui::Color32::from_rgb(80, 200, 100)),
+        Some(ConstraintStatus::Redundant) => ("●", egui::Color32::from_rgb(230, 200, 60)),
+        Some(ConstraintStatus::Violated) => ("●", egui::Color32::from_rgb(230, 80, 60)),
+    }
+}
+
+/// Longitud actual de un elemento (para «longitud fija»).
+fn element_length(document: &EditorDocument, id: ElementId) -> f64 {
+    match document.element(id) {
+        Some(e) => {
+            let (p1, p2) = e.kind.endpoints();
+            ((p2.0 - p1.0).powi(2) + (p2.1 - p1.1).powi(2)).sqrt()
+        }
+        None => 0.0,
+    }
+}
+
+/// Par de extremos MÁS CERCANOS entre dos elementos (para coincidencia/simetría
+/// sin obligar al usuario a señalar extremos concretos).
+fn nearest_endpoints(
+    document: &EditorDocument,
+    a: ElementId,
+    b: ElementId,
+) -> (EndpointRef, EndpointRef) {
+    let (Some(ea), Some(eb)) = (document.element(a), document.element(b)) else {
+        return (EndpointRef::P1, EndpointRef::P1);
+    };
+    let (a1, a2) = ea.kind.endpoints();
+    let (b1, b2) = eb.kind.endpoints();
+    let d = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).powi(2) + (p.1 - q.1).powi(2);
+    let candidates = [
+        (EndpointRef::P1, EndpointRef::P1, d(a1, b1)),
+        (EndpointRef::P1, EndpointRef::P2, d(a1, b2)),
+        (EndpointRef::P2, EndpointRef::P1, d(a2, b1)),
+        (EndpointRef::P2, EndpointRef::P2, d(a2, b2)),
+    ];
+    let best = candidates
+        .iter()
+        .min_by(|x, y| x.2.partial_cmp(&y.2).unwrap_or(std::cmp::Ordering::Equal))
+        .unwrap();
+    (best.0, best.1)
+}
+
+/// Añade una simetría entre los extremos más cercanos de `a` y `b` respecto a
+/// un eje cuya posición es el punto medio de esos extremos.
+fn add_symmetry(document: &mut EditorDocument, a: ElementId, b: ElementId, axis: GuideAxis) {
+    let (ea, eb) = nearest_endpoints(document, a, b);
+    let point = |id: ElementId, end: EndpointRef| {
+        document.element(id).map(|e| {
+            let (p1, p2) = e.kind.endpoints();
+            match end {
+                EndpointRef::P1 => p1,
+                EndpointRef::P2 => p2,
+            }
+        })
+    };
+    let (Some(pa), Some(pb)) = (point(a, ea), point(b, eb)) else {
+        return;
+    };
+    let position = match axis {
+        GuideAxis::Vertical => (pa.0 + pb.0) * 0.5,
+        GuideAxis::Horizontal => (pa.1 + pb.1) * 0.5,
+    };
+    document.add_constraint(Constraint::Symmetric {
+        a: PointRef::new(a, ea),
+        b: PointRef::new(b, eb),
+        axis,
+        position,
+    });
 }
 
 /// Inspector de UN elemento: edición numérica de extremos (LA edición

@@ -83,6 +83,9 @@ pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
         });
     }
     file.document.check_integrity().map_err(ProjectError::CorruptDocument)?;
+    // Restricciones (6.7) que referencian geometría inexistente (archivo
+    // editado a mano) se descartan en silencio — igual criterio que la vista.
+    file.document.prune_constraints();
     if let Some(v) = file.view {
         let ok = v.center.0.is_finite()
             && v.center.1.is_finite()

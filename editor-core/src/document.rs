@@ -31,6 +31,7 @@
 //!    contrato que 4.1): borrar y recrear produce ID nuevo; el contador es
 //!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
 
+use crate::constraints::Constraint;
 use engine::cp::CreasePattern;
 use engine::planar::{planarize, planarize_with_border, PlanarError, Segment, SegmentAssignment};
 
@@ -203,6 +204,10 @@ pub struct EditorDocument {
     active_layer: LayerId,
     elements: Vec<Element>,
     guides: Vec<Guide>,
+    /// Restricciones paramétricas (6.7). `serde(default)`: los proyectos v1
+    /// anteriores a esta fase (sin el campo) siguen cargando con lista vacía.
+    #[serde(default)]
+    constraints: Vec<Constraint>,
     next_id: u64,
 }
 
@@ -268,6 +273,7 @@ impl EditorDocument {
             active_layer: 0,
             elements: Vec::new(),
             guides: Vec::new(),
+            constraints: Vec::new(),
             next_id: 1,
         })
     }
@@ -497,6 +503,7 @@ impl EditorDocument {
             return Err(DocumentError::LayerLocked(e.layer));
         }
         self.elements.retain(|el| el.id != id);
+        self.prune_constraints();
         Ok(())
     }
 
@@ -523,6 +530,7 @@ impl EditorDocument {
     pub fn remove_near(&mut self, p: (f64, f64), radius: f64) -> Option<ElementId> {
         let id = self.nearest_editable(p, radius)?;
         self.elements.retain(|el| el.id != id);
+        self.prune_constraints();
         Some(id)
     }
 
@@ -715,7 +723,47 @@ impl EditorDocument {
             .collect();
         let before = self.elements.len();
         self.elements.retain(|e| !editable.contains(&e.id));
-        before - self.elements.len()
+        let removed = before - self.elements.len();
+        if removed > 0 {
+            self.prune_constraints();
+        }
+        removed
+    }
+
+    // -- restricciones paramétricas (6.7) ------------------------------------
+
+    /// Restricciones vigentes, en orden estable (el mismo que consume el
+    /// solver y que refleja el panel).
+    pub fn constraints(&self) -> &[Constraint] {
+        &self.constraints
+    }
+
+    /// Añade una restricción. Se ignora (sin efecto) si referencia un elemento
+    /// inexistente — nunca cuelga geometría que no existe.
+    pub fn add_constraint(&mut self, constraint: Constraint) {
+        if constraint.referenced_elements().iter().all(|id| self.element(*id).is_some()) {
+            self.constraints.push(constraint);
+        }
+    }
+
+    /// Elimina la restricción de índice `i` (posición en [`Self::constraints`]).
+    /// Devuelve `true` si existía.
+    pub fn remove_constraint(&mut self, i: usize) -> bool {
+        if i < self.constraints.len() {
+            self.constraints.remove(i);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Descarta las restricciones que referencian elementos ya inexistentes
+    /// (tras borrar geometría o al cargar un proyecto editado a mano).
+    pub fn prune_constraints(&mut self) {
+        let elements = &self.elements;
+        self.constraints.retain(|c| {
+            c.referenced_elements().iter().all(|id| elements.iter().any(|e| e.id == *id))
+        });
     }
 
     /// Fija la asignación de TODAS las creases editables de `ids` (cambio en
@@ -854,6 +902,7 @@ impl EditorDocument {
         }
         self.layers.retain(|l| l.id != id);
         self.elements.retain(|e| e.layer != id);
+        self.prune_constraints();
         if self.active_layer == id {
             self.active_layer = self.layers[0].id;
         }
@@ -1296,5 +1345,29 @@ mod tests {
         let before = d.clone();
         assert!(matches!(d.to_crease_pattern(), Err(PlanarError::DanglingCrease { .. })));
         assert_eq!(d, before);
+    }
+
+    /// GARANTIZA (6.7): añadir restricciones referencia geometría existente
+    /// (las colgantes se rechazan), y borrar un elemento poda las restricciones
+    /// que lo mencionaban — nunca queda una restricción sobre geometría muerta.
+    #[test]
+    fn constraints_store_and_prune_with_geometry() {
+        use crate::constraints::{Constraint, PointRef};
+        let mut d = doc();
+        let a = d.add_crease((0.25, 0.25), (0.75, 0.25), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b = d.add_crease((0.25, 0.75), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_constraint(Constraint::Parallel { a, b });
+        // Referencia colgante: se ignora.
+        d.add_constraint(Constraint::Length { element: 9999, length: 1.0 });
+        assert_eq!(d.constraints().len(), 1);
+        // Coincidencia entre extremos de a y b.
+        d.add_constraint(Constraint::Coincident {
+            a: PointRef::new(a, EndpointRef::P2),
+            b: PointRef::new(b, EndpointRef::P1),
+        });
+        assert_eq!(d.constraints().len(), 2);
+        // Borrar `a` poda ambas (las dos lo referenciaban).
+        d.delete_elements(&[a]);
+        assert_eq!(d.constraints().len(), 0, "restricciones colgantes podadas");
     }
 }

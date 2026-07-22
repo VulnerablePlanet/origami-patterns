@@ -65,6 +65,7 @@ use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
 use editor_core::axiom_tool::{self, AxiomTool};
 use editor_core::axioms;
+use editor_core::constraints::{self, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
     Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, DELETE_RADIUS_RATIO,
 };
@@ -217,6 +218,23 @@ pub struct EditorToolRes(pub EditorTool);
 pub struct EditorAxiomToolRes {
     pub tool: Option<AxiomTool>,
     pub status: String,
+}
+
+/// Estado del solver de restricciones (6.7) para el panel: estado por
+/// restricción (mismo orden que `document.constraints()`), residuo del último
+/// solve, y el ángulo del campo «Ángulo» del panel. El solver es PURO
+/// ([`editor_core::constraints`]); esto solo aloja su salida y una entrada UI.
+#[derive(Resource)]
+pub struct EditorConstraintStateRes {
+    pub statuses: Vec<ConstraintStatus>,
+    pub residual: f64,
+    pub angle_input: f64,
+}
+
+impl Default for EditorConstraintStateRes {
+    fn default() -> Self {
+        EditorConstraintStateRes { statuses: Vec::new(), residual: 0.0, angle_input: 45.0 }
+    }
 }
 
 /// Selección 2D del editor (pura en `editor_core::selection`).
@@ -858,6 +876,7 @@ pub struct SelectToolState<'w> {
     pub feedback: ResMut<'w, EditorFeedbackRes>,
     pub context_menu: ResMut<'w, EditorContextMenuRes>,
     pub focus: ResMut<'w, EditorFocusRes>,
+    pub constraints: ResMut<'w, EditorConstraintStateRes>,
 }
 
 /// Entrada de la herramienta SELECCIONAR (6.3), solo asentado en 2D:
@@ -889,6 +908,7 @@ pub fn editor_select_input(
         feedback,
         context_menu,
         focus,
+        constraints: constraint_state,
     } = &mut state;
     // El gesto de guía (6.4) reclama el puntero (ver editor_draw_input).
     if guide_gesture.0.is_some() {
@@ -977,11 +997,45 @@ pub fn editor_select_input(
         }
     } else if buttons.just_released(MouseButton::Left) {
         if let Some(g) = gesture.0.take() {
+            // Extremos que el arrastre FIJA (6.7): el solver ajustará el resto.
+            let pinned = pinned_for_gesture(&g, &selection.0);
             finish_select_gesture(&mut document.0, &mut selection.0, g, ctrl, pick_radius, side);
+            // Re-resolución de restricciones alrededor del arrastre: los
+            // extremos movidos mandan, la variedad se reproyecta (análogo 2D
+            // de `project_to_valid_configuration`).
+            if let Some(pins) = pinned {
+                if !document.0.constraints().is_empty() {
+                    let cs = document.0.constraints().to_vec();
+                    let out =
+                        constraints::solve(&mut document.0, &cs, &pins, &SolverConfig::default());
+                    constraint_state.statuses = out.statuses;
+                    constraint_state.residual = out.residual_norm;
+                }
+            }
             if history.0.push_if_changed(document.0.clone()) {
                 feedback.0 = BuildFeedback::Idle;
             }
         }
+    }
+}
+
+/// Extremos que un gesto de la herramienta Seleccionar mantiene FIJOS al
+/// re-resolver restricciones (6.7): el extremo o los elementos que se
+/// arrastraron. `None` para el rubber-band (no mueve geometría).
+fn pinned_for_gesture(g: &SelectGesture, selection: &Selection2D) -> Option<Vec<PointRef>> {
+    match g {
+        SelectGesture::MoveEndpoint { id, end } => Some(vec![PointRef::new(*id, *end)]),
+        SelectGesture::MoveElements { .. } => {
+            let pins: Vec<PointRef> = selection
+                .selected()
+                .iter()
+                .flat_map(|&id| {
+                    [PointRef::new(id, EndpointRef::P1), PointRef::new(id, EndpointRef::P2)]
+                })
+                .collect();
+            Some(pins)
+        }
+        SelectGesture::RubberBand { .. } => None,
     }
 }
 

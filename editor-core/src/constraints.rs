@@ -85,8 +85,9 @@ impl Constraint {
         }
     }
 
-    /// Los elementos que referencia (para reunir las variables del sistema).
-    fn elements(&self) -> Vec<ElementId> {
+    /// Los elementos que referencia (para reunir las variables del sistema y
+    /// para podar restricciones colgantes al borrar geometría).
+    pub fn referenced_elements(&self) -> Vec<ElementId> {
         match *self {
             Constraint::Coincident { a, b } | Constraint::Symmetric { a, b, .. } => {
                 vec![a.element, b.element]
@@ -161,7 +162,7 @@ impl VarMap {
         let mut base = HashMap::new();
         let mut order = Vec::new();
         for c in constraints {
-            for id in c.elements() {
+            for id in c.referenced_elements() {
                 if !base.contains_key(&id) {
                     base.insert(id, order.len() * 4);
                     order.push(id);
