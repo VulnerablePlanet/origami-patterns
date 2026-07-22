@@ -1084,3 +1084,20 @@ construcción → 7.5 cierre.
       `Rect` en `validation_hash`. Client: panel «Papel» (radio cuadrado/rect +
       campos de tamaño; poligonal importado de solo lectura). HECHO: 2 tests
       editor-core (rect planariza, set_paper recorta), workspace verde.
+- [ ] 7.1 Rejilla configurable con diagonales + snap a vértices virtuales.
+      Parte 1 (editor-core, 3 tests): `GridFamilies { hv, diag45, diag225 }` en
+      el documento (serde default = solo H/V; viaja con el proyecto) +
+      accesores; `snapping::grid_or_raw` reescrito para capturar el vértice
+      virtual MÁS CERCANO entre familias activas ANALÍTICAMENTE O(1) — `hv`→
+      nodos `round(v/s)·s`; `diag45`→centros de celda `(round(v/s−0.5)+0.5)·s`
+      (donde se cruzan las diagonales). Modificador `any_point_on_line` (Ctrl):
+      proyección al elemento visible más cercano = «cualquier punto sobre
+      línea» de ORIPA (nuevo `SnapKind::OnLine`), con máxima prioridad. NOTA
+      matemática: NO existe rejilla limpia a 22.5° (las líneas a 22.5° por los
+      nodos son infinitas, pendiente irracional respecto al retículo) → el
+      22.5° se cubre con el angle-snap al dibujar; las familias son H/V + 45°.
+      Parte 2 (client): `grid_diagonals_layout_extent` (diagonales ±1 recortadas
+      al papel), render por familias + `EditorGridViewRes` mostrar/ocultar;
+      `draw_snap_config(doc, ctrl)` cablea Ctrl en dibujo/axiomas; panel de
+      rejilla con DivNum x2/÷2, checkboxes H/V y 45°, y «Ver». HECHO: 3 tests
+      editor-core + 1 client (diagonales recortadas 45°), workspace verde.

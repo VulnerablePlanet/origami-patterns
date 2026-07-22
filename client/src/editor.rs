@@ -76,6 +76,51 @@ pub fn grid_lines_layout_extent(extent: (f64, f64), step: f64) -> Vec<(Vec3, Vec
     lines
 }
 
+/// Líneas de la familia de DIAGONALES a 45° (7.1), recortadas al bounding box
+/// del papel. Ambas pendientes (±1) por los nodos de la rejilla: sus cruces son
+/// los CENTROS de celda (los vértices virtuales que aporta la diagonal 45°).
+pub fn grid_diagonals_layout_extent(extent: (f64, f64), step: f64) -> Vec<(Vec3, Vec3)> {
+    let (w, h) = extent;
+    let mut lines = Vec::new();
+    if step <= 0.0 {
+        return lines;
+    }
+    // Recorta `y = sign·x + c` al rectángulo [0,w]×[0,h]; devuelve el segmento
+    // por su rango de x válido (None si no lo cruza con longitud > 0).
+    let clip = |c: f64, sign: f64| -> Option<(Vec3, Vec3)> {
+        let (lo, hi) = if sign > 0.0 {
+            // y = x + c ∈ [0,h]  →  x ∈ [-c, h-c]
+            ((-c).max(0.0), (h - c).min(w))
+        } else {
+            // y = -x + c ∈ [0,h] →  x ∈ [c-h, c]
+            ((c - h).max(0.0), c.min(w))
+        };
+        if hi - lo <= step * 1e-6 {
+            return None;
+        }
+        let y = |x: f64| if sign > 0.0 { x + c } else { -x + c };
+        Some((
+            Vec3::new(lo as f32, 0.0, y(lo) as f32),
+            Vec3::new(hi as f32, 0.0, y(hi) as f32),
+        ))
+    };
+    // c = m·step para cada familia (rango que cubre el rectángulo).
+    let m_lo = (-w / step).floor() as i64;
+    let m_hi = (h / step).ceil() as i64;
+    for m in m_lo..=m_hi {
+        if let Some(seg) = clip(m as f64 * step, 1.0) {
+            lines.push(seg);
+        }
+    }
+    let n_hi = ((w + h) / step).ceil() as i64;
+    for m in 0..=n_hi {
+        if let Some(seg) = clip(m as f64 * step, -1.0) {
+            lines.push(seg);
+        }
+    }
+    lines
+}
+
 // ---------------------------------------------------------------------------
 // Feedback de la construcción 3D
 // ---------------------------------------------------------------------------
@@ -127,6 +172,23 @@ mod tests {
         assert!(grid.iter().all(|(a, b)| a.y == 0.0 && b.y == 0.0));
         // Con 1 división no hay líneas interiores (solo el contorno).
         assert!(grid_lines_layout(2.0, 1).is_empty());
+    }
+
+    /// GARANTIZA (7.1): las diagonales 45° viven en y=0, se recortan al papel
+    /// (sus extremos dentro del bbox) y tienen pendiente ±1.
+    #[test]
+    fn diagonals_are_clipped_and_45_degrees() {
+        let diags = grid_diagonals_layout_extent((2.0, 2.0), 0.5);
+        assert!(!diags.is_empty());
+        for (a, b) in &diags {
+            assert!(a.y == 0.0 && b.y == 0.0, "en el plano del papel");
+            for p in [a, b] {
+                assert!(p.x >= -1e-4 && p.x <= 2.0 + 1e-4, "x dentro del papel: {}", p.x);
+                assert!(p.z >= -1e-4 && p.z <= 2.0 + 1e-4, "z dentro del papel: {}", p.z);
+            }
+            let (dx, dz) = (b.x - a.x, b.z - a.z);
+            assert!((dx.abs() - dz.abs()).abs() < 1e-4, "pendiente ±1 (|dx|=|dz|)");
+        }
     }
 
     /// GARANTIZA la integración documento↔historial heredada de 4.1 (misma

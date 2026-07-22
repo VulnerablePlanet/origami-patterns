@@ -88,6 +88,9 @@ use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, V
 /// "guardado" y la rejilla es deliberadamente tenue.
 const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.75, 0.73, 0.68);
 const GRID_COLOR: Color = Color::srgb(0.22, 0.22, 0.25);
+/// Diagonales 45° de la rejilla (7.1): aún más tenues que la rejilla H/V para
+/// no competir con los pliegues.
+const GRID_DIAGONAL_COLOR: Color = Color::srgb(0.17, 0.17, 0.20);
 const MOUNTAIN_COLOR: Color = Color::srgb(0.85, 0.25, 0.20);
 const VALLEY_COLOR: Color = Color::srgb(0.20, 0.45, 0.90);
 const MOUNTAIN_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.55, 0.50);
@@ -234,6 +237,20 @@ pub struct EditorConstraintStateRes {
 impl Default for EditorConstraintStateRes {
     fn default() -> Self {
         EditorConstraintStateRes { statuses: Vec::new(), residual: 0.0, angle_input: 45.0 }
+    }
+}
+
+/// Estado de VISTA de la rejilla (7.1): mostrar/ocultar. Las FAMILIAS activas
+/// (qué vértices virtuales existen) viven en el documento; esto es solo si se
+/// pintan. Nace visible.
+#[derive(Resource)]
+pub struct EditorGridViewRes {
+    pub show: bool,
+}
+
+impl Default for EditorGridViewRes {
+    fn default() -> Self {
+        EditorGridViewRes { show: true }
     }
 }
 
@@ -698,8 +715,10 @@ pub fn editor_draw_input(
         if let Some(g) = gesture.0.take() {
             // Degenerado tras snap ⇒ gesto sin efecto (click suelto): ni
             // trazo ni entrada de historial. El snap es de la HERRAMIENTA
-            // (6.1): el documento recibe coordenadas YA resueltas.
-            if let Some((a, b, _)) = snapped_stroke(&document.0, g) {
+            // (6.1): el documento recibe coordenadas YA resueltas. Ctrl =
+            // «cualquier punto sobre línea» (7.1).
+            let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+            if let Some((a, b, _)) = snapped_stroke(&document.0, g, ctrl) {
                 if document.0.add_crease(a, b, pen.0).ok().flatten().is_some() {
                     history.0.push_if_changed(document.0.clone());
                     feedback.0 = BuildFeedback::Idle;
@@ -710,11 +729,14 @@ pub fn editor_draw_input(
 }
 
 /// Configuración de snapping de la herramienta de dibujo: el motor COMPLETO
-/// de `editor_core::snapping` (rejilla + extremos + medios + intersecciones +
-/// guías + ángulos de 22.5°), con el radio de captura de objetos igual al de
-/// borrado (misma escala de "pescar" un elemento).
-fn draw_snap_config(document: &EditorDocument) -> SnapConfig {
-    SnapConfig::all(document.paper_size() * DELETE_RADIUS_RATIO)
+/// de `editor_core::snapping` (rejilla con familias + extremos + medios +
+/// intersecciones + guías + ángulos de 22.5°), con el radio de captura de
+/// objetos igual al de borrado. `ctrl` activa «cualquier punto sobre línea»
+/// (7.1, como ORIPA).
+fn draw_snap_config(document: &EditorDocument, ctrl: bool) -> SnapConfig {
+    let mut cfg = SnapConfig::all(document.paper_size() * DELETE_RADIUS_RATIO);
+    cfg.any_point_on_line = ctrl;
+    cfg
 }
 
 /// Trazo snapeado del gesto en curso: ancla por [`snapping::snap_point`],
@@ -724,8 +746,9 @@ fn draw_snap_config(document: &EditorDocument) -> SnapConfig {
 fn snapped_stroke(
     document: &EditorDocument,
     g: DrawGesture,
+    ctrl: bool,
 ) -> Option<((f64, f64), (f64, f64), SnapKind)> {
-    let cfg = draw_snap_config(document);
+    let cfg = draw_snap_config(document, ctrl);
     let start = snapping::snap_point(document, g.start, &cfg).point;
     let end = snapping::snap_drag_end(document, start, g.current, &cfg);
     (start != end.point).then_some((start, end.point, end.kind))
@@ -823,7 +846,9 @@ pub fn editor_axiom_input(
     let radius = document.0.paper_size() * DELETE_RADIUS_RATIO;
     let advanced = match t.next_input() {
         Some(axiom_tool::InputKind::Point) => {
-            let snapped = snapping::snap_point(&document.0, p, &draw_snap_config(&document.0)).point;
+            let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+            let snapped =
+                snapping::snap_point(&document.0, p, &draw_snap_config(&document.0, ctrl)).point;
             t.push_point(snapped)
         }
         Some(axiom_tool::InputKind::Line) => match axiom_tool::line_under_cursor(&document.0, p, radius)
@@ -1088,7 +1113,9 @@ fn advance_select_gesture(
     g: &mut SelectGesture,
     p: (f64, f64),
 ) {
-    let cfg = draw_snap_config(document);
+    // El arrastre de selección no usa «cualquier punto sobre línea» (ese modo
+    // es del trazado); Ctrl aquí sigue reservado a la multi-selección.
+    let cfg = draw_snap_config(document, false);
     match g {
         SelectGesture::RubberBand { current, .. } => *current = p,
         SelectGesture::MoveEndpoint { id, end } => {
@@ -1402,16 +1429,29 @@ pub fn draw_editor(
     focus: Res<EditorFocusRes>,
     tool: Res<EditorToolRes>,
     axiom: Res<EditorAxiomToolRes>,
+    grid_view: Res<EditorGridViewRes>,
+    keys: Res<ButtonInput<KeyCode>>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
         return;
     }
-    // Rejilla tenue debajo de todo (cubre el bounding box del papel).
-    for (a, b) in
-        editor::grid_lines_layout_extent(document.0.paper_extent(), document.0.grid_step())
-    {
-        gizmos.line(a, b, GRID_COLOR);
+    // Rejilla tenue debajo de todo (7.1): solo si está visible y por familias
+    // activas — H/V y las diagonales 45° (sus cruces son los centros de celda).
+    if grid_view.show {
+        let extent = document.0.paper_extent();
+        let step = document.0.grid_step();
+        let fams = document.0.grid_families();
+        if fams.hv {
+            for (a, b) in editor::grid_lines_layout_extent(extent, step) {
+                gizmos.line(a, b, GRID_COLOR);
+            }
+        }
+        if fams.diag45 {
+            for (a, b) in editor::grid_diagonals_layout_extent(extent, step) {
+                gizmos.line(a, b, GRID_DIAGONAL_COLOR);
+            }
+        }
     }
     // Contorno del papel (cuadrado o poligonal, 6.1): ámbar informativo si
     // el trazado aún no planariza (ver la decisión documentada en los
@@ -1555,7 +1595,8 @@ pub fn draw_editor(
     // indicador visual del snap capturado cuando NO es rejilla (6.1): el
     // usuario ve QUÉ agarró el cursor (extremo, cruce, medio, guía, ángulo).
     if let Some(g) = gesture.0 {
-        if let Some((a, b, kind)) = snapped_stroke(&document.0, g) {
+        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+        if let Some((a, b, kind)) = snapped_stroke(&document.0, g, ctrl) {
             let color = match pen.0 {
                 SegmentAssignment::Mountain => MOUNTAIN_PREVIEW_COLOR,
                 SegmentAssignment::Valley => VALLEY_PREVIEW_COLOR,

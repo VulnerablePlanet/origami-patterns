@@ -15,8 +15,8 @@ use bevy_egui::{egui, EguiContexts};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
     EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes, EditorContextMenuRes,
-    EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorHistoryRes, EditorModeRes,
-    EditorPenRes, EditorRejectionRes, EditorSelectionRes, EditorTool, EditorToolRes,
+    EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes, EditorHistoryRes,
+    EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes, EditorTool, EditorToolRes,
 };
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
@@ -54,6 +54,7 @@ pub fn editor_panels(
     mut focus: ResMut<EditorFocusRes>,
     mut axiom: ResMut<EditorAxiomToolRes>,
     mut constraint_state: ResMut<EditorConstraintStateRes>,
+    mut grid_view: ResMut<EditorGridViewRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -113,20 +114,10 @@ pub fn editor_panels(
         ui.separator();
         mutated |= paper_panel(ui, &mut document.0);
 
-        // Rejilla configurable (6.4): divisiones del snap. Es estado del
-        // documento (viaja con el proyecto en 6.5) y no toca geometría.
+        // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
         ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.label("Rejilla");
-            let mut divisions = document.0.grid_divisions();
-            if ui
-                .add(egui::DragValue::new(&mut divisions).range(1..=64).suffix(" div"))
-                .changed()
-                && document.0.set_grid_divisions(divisions).is_ok()
-            {
-                mutated = true;
-            }
-        });
+        ui.separator();
+        mutated |= grid_panel(ui, &mut document.0, &mut grid_view);
 
         // Capas.
         ui.add_space(6.0);
@@ -611,6 +602,52 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
             ui.weak(format!("Polígono importado ({w:.2} × {h:.2})"));
         }
     }
+    mutated
+}
+
+/// Panel de REJILLA (6.4 + 7.1): divisiones con x2/÷2 (como ORIPA), familias
+/// (H/V, diagonales 45°) cuyos cruces son vértices virtuales snapeables, y
+/// mostrar/ocultar (vista). Las divisiones y familias son estado del documento
+/// (viajan con el proyecto); la visibilidad es de vista. Devuelve si mutó el
+/// documento.
+fn grid_panel(
+    ui: &mut egui::Ui,
+    document: &mut EditorDocument,
+    grid_view: &mut EditorGridViewRes,
+) -> bool {
+    let mut mutated = false;
+    ui.horizontal(|ui| {
+        ui.label("Rejilla");
+        let mut divisions = document.grid_divisions();
+        if ui
+            .add(egui::DragValue::new(&mut divisions).range(1..=64).suffix(" div"))
+            .changed()
+            && document.set_grid_divisions(divisions).is_ok()
+        {
+            mutated = true;
+        }
+        if ui.small_button("×2").clicked()
+            && document.set_grid_divisions((document.grid_divisions() * 2).min(64)).is_ok()
+        {
+            mutated = true;
+        }
+        if ui.small_button("÷2").clicked()
+            && document.set_grid_divisions((document.grid_divisions() / 2).max(1)).is_ok()
+        {
+            mutated = true;
+        }
+        ui.checkbox(&mut grid_view.show, "Ver");
+    });
+    let mut fams = document.grid_families();
+    ui.horizontal(|ui| {
+        let mut changed = false;
+        changed |= ui.checkbox(&mut fams.hv, "H/V").changed();
+        changed |= ui.checkbox(&mut fams.diag45, "Diagonales 45°").changed();
+        if changed {
+            document.set_grid_families(fams);
+            mutated = true;
+        }
+    });
     mutated
 }
 
