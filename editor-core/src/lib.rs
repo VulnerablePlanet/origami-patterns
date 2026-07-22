@@ -31,6 +31,7 @@ pub mod axiom_tool;
 pub mod axioms;
 pub mod constraints;
 pub mod document;
+pub mod generators;
 pub mod import;
 pub mod selection;
 pub mod snapping;

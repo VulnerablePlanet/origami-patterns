@@ -1021,3 +1021,18 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       global); arrastrar en Seleccionar RE-RESUELVE fijando los extremos
       movidos (`pinned_for_gesture`). HECHO: 21 tests editor-core nuevos +
       formats/client verde, workspace y wasm OK.
+- [ ] 6.8 Generadores. Parte 1 (módulo puro `editor-core::generators`, 8
+      tests): el engine ya tiene la matemática; este módulo la ENVUELVE con
+      validación de rangos y entrega un `EditorDocument` EDITABLE (no caja
+      negra) — (a) Miura m×n vía `data::grammar::expand` (cols/filas 2..=4);
+      (b) acordeón box-pleating vía `engine::box_pleating::accordion_strip`;
+      (c) TreeMaker ESTRELLA simétrica (polígono regular lado=2·radio + árbol
+      de radios iguales → `engine::molecule::universal_molecule`, N∈3..=8 todos
+      válidos); (d) waterbomb n×n nuevo (diagonales+media por celda, rejilla
+      interna, directo sobre papel cuadrado). Los tres primeros pasan por el
+      importador de 6.1; los límites del engine se propagan como
+      `GeneratorError` para el diálogo (nunca panic). Decisión v1: cada
+      generador ADOPTA un documento nuevo (cada patrón define su papel); la
+      fusión sobre lienzo existente y el editor de árbol libre + packing_search
+      quedan para después. `data` entra como dep de editor-core. Falta parte 2
+      (menú Insertar → Generador con diálogos egui + adopción).

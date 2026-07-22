@@ -8,6 +8,11 @@ description = "Documento, selección, snapping e importador del editor profesion
 # Los tipos de CP y la planarización viven en el engine (principio del
 # repo: el editor NUNCA reimplementa geometría del plegado).
 engine = { path = "../engine" }
+# Gramática Miura-ori (Fase 3.3): el generador Miura (6.8) delega en
+# `data::grammar::expand` — el editor no reimplementa la teselación, la envuelve
+# con validación de rangos y la adopta como documento editable por el
+# importador. Su lib es Rust puro WASM-compatible.
+data = { path = "../data" }
 # Persistencia del documento (6.5): los tipos derivan serde para el archivo
 # de proyecto de `formats` (misma versión que engine).
 serde = { version = "1", features = ["derive"] }
