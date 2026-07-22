@@ -18,6 +18,7 @@ use crate::collision_feedback::{self, CollisionHighlight};
 use crate::drag::{self, DragFeedback};
 use crate::editor_panels;
 use crate::editor_ui::{self, EditorModeRes};
+use crate::file_io;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
@@ -284,18 +285,29 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorPanGestureRes>()
             .init_resource::<editor_ui::EditorCursorRes>()
             .init_resource::<ui::CommandPaletteRes>()
+            .init_resource::<file_io::FileActionRes>()
+            .init_resource::<file_io::PasteImportRes>()
+            .init_resource::<file_io::RecoveryRes>()
+            .init_resource::<file_io::AutosaveRes>()
+            .init_resource::<file_io::FileStatusRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, setup)
+            .add_systems(Startup, (setup, file_io::check_recovery_on_startup))
             .add_systems(
                 EguiPrimaryContextPass,
                 // El hover se publica al FINAL: egui solo conoce sus áreas
-                // una vez declaradas por TODOS los systems de paneles.
-                (ui::workspace_ui, editor_panels::editor_panels, ui::publish_hover).chain(),
+                // una vez declaradas por TODOS los systems de paneles/ventanas.
+                (
+                    ui::workspace_ui,
+                    editor_panels::editor_panels,
+                    file_io::file_windows,
+                    ui::publish_hover,
+                )
+                    .chain(),
             )
             .add_systems(
                 Update,
@@ -362,6 +374,10 @@ impl Plugin for ClientPlugin {
                         // undo/redo — grupos anteriores) y ANTES de pintarla.
                         editor_ui::editor_live_validation,
                         editor_ui::editor_selection_prune,
+                        // I/O de archivos y autoguardado (6.5): consumen la
+                        // acción de menú pendiente y persisten en background.
+                        file_io::handle_file_actions,
+                        file_io::autosave_tick,
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.

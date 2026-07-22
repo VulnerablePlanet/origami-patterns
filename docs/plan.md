@@ -946,3 +946,21 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       parametros por system de Bevy obligo a agrupar el estado de la
       herramienta Seleccionar en un `SystemParam` derivado. HECHO: 121
       tests client + 32 editor-core, workspace en verde, wasm compila.
+
+- [x] 6.5 Proyectos, autosave e I/O estandar (crate `formats` + adaptador de
+      plataforma en client). ADR-0004. Parte 1 (formats puro, 8 tests):
+      FOLD 1.2 export bien formado (C=corte, foldAngle en grados) + import
+      TOLERANTE (coords 3D, minusculas, U->Flat, sin caras) con errores
+      tipados; SVG de las capas visibles con colores canonicos; proyecto
+      `.origami` JSON versionado + ViewPrefs; `load_project` re-valida con
+      `EditorDocument::check_integrity` NUEVO (serde no garantiza
+      invariantes; vista corrupta se descarta sin tumbar la carga). Parte 2
+      (client, `file_io.rs`): menu Archivo (Nuevo/Abrir/Guardar/Importar
+      FOLD/Exportar FOLD/Exportar SVG); bifurcacion por plataforma sobre el
+      mismo `formats` — NATIVO usa `rfd` bloqueante + std::fs, WASM usa
+      descarga por Blob+anchor y ventana de PEGADO (decision: cero glue
+      async fragil); autoguardado cada 20s si el documento cambio
+      (localStorage en wasm / archivo en nativo) y RECUPERACION explicita al
+      arrancar (nunca en silencio); cargar resetea historial + aplica
+      ViewPrefs. Serde en editor-core y engine::planar::SegmentAssignment.
+      HECHO: 8 tests formats + 121 client, workspace verde, wasm compila.

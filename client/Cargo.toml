@@ -10,6 +10,9 @@ engine = { path = "../engine" }
 # guías, selección 2D, snapping e importador CP→documento. Sin Bevy — el
 # client solo adapta (mismo patrón que engine).
 editor-core = { path = "../editor-core" }
+# I/O del editor (6.5): FOLD/SVG/proyecto como string ↔ tipos, puro. Dónde
+# vive el string (archivo, localStorage, descarga) lo decide este crate.
+formats = { path = "../formats" }
 # Gramática Miura-ori 1-GDL (Fase 3.3): mapea vectores de parámetros curados a
 # los CP de las formas predefinidas domo/puente. Su lib es Rust puro
 # WASM-compatible (solo sus binarios `generate`/`evaluate` usan fs/clap, que
@@ -90,6 +93,12 @@ features = [
     "zstd_rust",
 ]
 
+# Diálogos de archivo NATIVOS (6.5): rfd bloqueante (un diálogo modal que
+# congela el frame es la UX estándar de escritorio). En wasm no se compila:
+# allí el export es descarga del navegador y el import es pegado.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rfd = "0.15"
+
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies.bevy]
@@ -111,3 +120,12 @@ features = ["webgl2"]
 # build nativo.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+# Persistencia y export en el navegador (6.5): localStorage para el
+# autoguardado y Blob+anchor para descargar FOLD/SVG/proyecto. Ya están en
+# el árbol vía bevy webgl2; aquí solo se activan las APIs concretas.
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "Window", "Document", "Storage", "Blob", "BlobPropertyBag", "Url",
+    "HtmlAnchorElement", "HtmlElement",
+] }

@@ -33,6 +33,7 @@ pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod editor_view;
+pub mod file_io;
 pub mod camera_controller;
 pub mod candidates;
 pub mod collision_feedback;

@@ -84,15 +84,17 @@ pub fn workspace_ui(
     editor_mode: Res<EditorModeRes>,
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
+    file_status: Res<crate::file_io::FileStatusRes>,
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
+    mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
-    menu_bar(ctx, &mut writer);
+    menu_bar(ctx, &mut writer, &mut file_action);
     actions_panel(ctx, &inference, &editor_feedback, &mut writer);
-    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor);
+    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
     Ok(())
@@ -158,9 +160,31 @@ pub fn publish_hover(mut contexts: EguiContexts, mut hover: ResMut<UiHoverRes>) 
 /// acciones de modo/plegado existentes) y "Ayuda". "Archivo" llega con los
 /// proyectos (6.5) e "Insertar" con los generadores (6.8) — no se montan
 /// menús muertos.
-fn menu_bar(ctx: &egui::Context, writer: &mut MessageWriter<UiActionMsg>) {
+fn menu_bar(
+    ctx: &egui::Context,
+    writer: &mut MessageWriter<UiActionMsg>,
+    file_action: &mut crate::file_io::FileActionRes,
+) {
+    use crate::file_io::FileAction;
     egui::TopBottomPanel::top("menu_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
+            // Archivo (6.5): las entradas dejan la acción pendiente; el I/O
+            // real lo ejecuta `file_io::handle_file_actions` en Update.
+            ui.menu_button("Archivo", |ui| {
+                let mut item = |ui: &mut egui::Ui, label: &str, action: FileAction| {
+                    if ui.button(label).clicked() {
+                        file_action.0 = Some(action);
+                        ui.close();
+                    }
+                };
+                item(ui, "Nuevo proyecto", FileAction::NewProject);
+                item(ui, "Abrir proyecto…", FileAction::OpenProject);
+                item(ui, "Guardar proyecto…", FileAction::SaveProject);
+                ui.separator();
+                item(ui, "Importar FOLD…", FileAction::ImportFold);
+                item(ui, "Exportar FOLD…", FileAction::ExportFold);
+                item(ui, "Exportar SVG…", FileAction::ExportSvg);
+            });
             ui.menu_button("Vista", |ui| {
                 if ui.button("Editor 2D (E)").clicked() {
                     writer.write(UiActionMsg(UiAction::ToggleEditor));
@@ -226,10 +250,15 @@ fn status_bar(
     editor_mode: &EditorModeRes,
     pen: &EditorPenRes,
     cursor: &EditorCursorRes,
+    file_status: &crate::file_io::FileStatusRes,
 ) {
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
+            if let Some(msg) = &file_status.0 {
+                ui.separator();
+                ui.label(msg);
+            }
             if editor_mode.0 {
                 // Lectura en vivo del cursor (6.4): la regla más útil.
                 if let Some((x, y)) = cursor.0 {
