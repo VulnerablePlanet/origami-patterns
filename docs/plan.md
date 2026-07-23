@@ -172,7 +172,7 @@ entorno de desarrollo).
       (genera `dist/` con wasm + glue de wasm-bindgen; `/client/dist/` al
       .gitignore).
 
-## Fase 5 — Motor de origami computacional (EN CURSO)
+## Fase 5 — Motor de origami computacional (COMPLETADA)
 Petición del usuario: un motor de origami computacional "de nivel de
 investigación" con las capacidades de TreeMaker, Origamizer, ORIPA y Freeform
 Origami — tree theory, circle packing, universal molecule, box pleating,
@@ -837,7 +837,7 @@ trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
       `generate_requested`). Features Bevy en tabla BASE: `bevy_ui_render`
       (desde 0.17 `bevy_ui` no pinta) y `default_font` (ASCII puro).
 
-## Fase 6 — Editor profesional de crease patterns (EN CURSO)
+## Fase 6 — Editor profesional de crease patterns (COMPLETADA)
 
 Plataforma de diseño tipo CAD según la especificación de
 `research/Next-Generation Computational Origami Platform – Research Study.md`.
@@ -1062,7 +1062,7 @@ generadores). Subfases: 6.0 fundación egui → 6.1 crate `editor-core`
       editor-core nuevos (huella + waterbomb-todo-tamaño + documento grande
       >500 creases), workspace verde, wasm OK. **FASE 6 COMPLETA.**
 
-## Fase 7 — Editor CP: flujo y usabilidad tipo ORIPA (EN CURSO)
+## Fase 7 — Editor CP: flujo y usabilidad tipo ORIPA (COMPLETADA)
 
 Acercar el editor 2D al flujo de ORIPA (manual en `context/oripa-UserManual.pdf`)
 innovando en usabilidad y priorizando rendimiento/escalabilidad. Decisiones del
@@ -1072,7 +1072,7 @@ cada cruce como vértice virtual snapeable. Subfases: 7.0 papel → 7.1 rejilla/
 diagonales/snap → 7.2 colores ORIPA → 7.3 UI enfocada → 7.4 herramientas de
 construcción → 7.5 cierre.
 
-- [ ] 7.0 Papel configurable (cuadrado y rectángulo). `Paper::Rect{width,height}`
+- [x] 7.0 Papel configurable (cuadrado y rectángulo). `Paper::Rect{width,height}`
       en `editor-core::document` (junto a Square/Polygon; el cuadrado conserva su
       ruta rápida `planarize(size)`, el rect planariza vía
       `planarize_with_border` con sus 4 esquinas). `with_rect_paper` y
@@ -1084,7 +1084,7 @@ construcción → 7.5 cierre.
       `Rect` en `validation_hash`. Client: panel «Papel» (radio cuadrado/rect +
       campos de tamaño; poligonal importado de solo lectura). HECHO: 2 tests
       editor-core (rect planariza, set_paper recorta), workspace verde.
-- [ ] 7.1 Rejilla configurable con diagonales + snap a vértices virtuales.
+- [x] 7.1 Rejilla configurable con diagonales + snap a vértices virtuales.
       Parte 1 (editor-core, 3 tests): `GridFamilies { hv, diag45, diag225 }` en
       el documento (serde default = solo H/V; viaja con el proyecto) +
       accesores; `snapping::grid_or_raw` reescrito para capturar el vértice
@@ -1101,7 +1101,7 @@ construcción → 7.5 cierre.
       `draw_snap_config(doc, ctrl)` cablea Ctrl en dibujo/axiomas; panel de
       rejilla con DivNum x2/÷2, checkboxes H/V y 45°, y «Ver». HECHO: 3 tests
       editor-core + 1 client (diagonales recortadas 45°), workspace verde.
-- [ ] 7.2 Colores tipo ORIPA + claridad. Paleta alineada a la convención de
+- [x] 7.2 Colores tipo ORIPA + claridad. Paleta alineada a la convención de
       ORIPA sobre el lienzo oscuro (constantes en `editor_ui.rs`): montaña ROJO
       y valle AZUL se conservan (ya coincidían con el 3D `fold_model`);
       referencia/auxiliar → GRIS neutro; corte kirigami → PÚRPURA (cross-line
@@ -1109,7 +1109,7 @@ construcción → 7.5 cierre.
       verde claro; borde del papel a alto contraste (equivalente del "negro
       sobre blanco"). Leyenda de colores compacta en el panel (usabilidad).
       HECHO: solo visual, client verde.
-- [ ] 7.3 UI enfocada en el papel (barra compacta + menús). Se retira el
+- [x] 7.3 UI enfocada en el papel (barra compacta + menús). Se retira el
       `actions_panel` derecho → máxima área de papel. Barra COMPACTA superior
       (`top_bar`) en una fila: menús Archivo/Insertar/IA/Ayuda + separador +
       controles esenciales (`toolbar`): 2D/3D `E`, herramientas D/S/A (solo en
@@ -1124,7 +1124,7 @@ construcción → 7.5 cierre.
       surface`). Command palette (Ctrl+K) sigue siendo la cara completa del
       catálogo. Color de corte en la barra de estado → púrpura (7.2). HECHO:
       client verde (contrato + palette actualizados).
-- [ ] 7.4 Herramientas de construcción tipo ORIPA. Parte 1 (editor-core, 5
+- [x] 7.4 Herramientas de construcción tipo ORIPA. Parte 1 (editor-core, 5
       tests): `axioms::incenter(a,b,c)` (media ponderada por lados opuestos;
       None si degenerado) y `axioms::segment_by_value(origin,len,ángulo)`;
       `axiom_tool` generalizado — nuevo enum `Construction { Line | Segment }`
