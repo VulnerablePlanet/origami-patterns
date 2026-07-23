@@ -10,3 +10,11 @@
 
 # Artefactos locales de desarrollo (checkpoint del VAE, datasets regenerados)
 /.local/
+
+# Material de trabajo local (no forma parte del código ni del historial):
+# lanzador de la CLI, contexto de referencia (manuales/PDFs), salida de graphify
+# e investigación que desbloqueó Fases 5.5b/5.7b.
+/CLAUDE-CODE-CLI.bat
+/context/
+/graphify-out/
+/research/
