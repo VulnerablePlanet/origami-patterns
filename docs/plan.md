@@ -750,13 +750,14 @@ disponible gratis y se estaba tirando a la basura.
       (Commit 7ea9f17; esta entrada existe porque un commit que dice "Fase
       5.8" sin entrada en el plan es un plan que miente por omisión.)
 
-Fases posteriores (esbozo, NO comprometidas): simulación física del papel
-(desarrollabilidad, flexión, elasticidad limitada, autocolisión continua) →
-Freeform Origami; después IA avanzada (GNN sobre el grafo del CP, RL con la
-recompensa multiobjetivo que 5.1–5.6 hacen computable, difusión para
-completar patrones) con entrenamiento OFFLINE y despliegue solo tras superar
-métricas — nunca modificando el modelo en producción en vivo, como pidió el
-usuario. La "estructura 4D" sigue descartada por lo dicho en la Fase 4.
+Este esbozo QUEDÓ COMPROMETIDO como fases con plan propio, respaldadas por
+investigación (`research/`): la simulación física del papel (desarrollabilidad,
+flexión, elasticidad limitada, autocolisión continua) → Freeform Origami es la
+**Fase 8** (ADR-0007); la IA avanzada (percepción imagen→árbol, GNN sobre el
+grafo del CP, RL con la recompensa multiobjetivo que 5.1–5.6 hacen computable,
+difusión) con entrenamiento OFFLINE y despliegue solo tras superar métricas
+—nunca modificando el modelo en producción en vivo— es la **Fase 9**
+(ADR-0008). La "estructura 4D" sigue descartada por lo dicho en la Fase 4.
 
 ## Fase 4 — Editor manual de crease patterns 2D → 3D (COMPLETADA)
 Replanteamiento de producto (decisión del usuario tras el E2E local): la
@@ -1151,3 +1152,165 @@ construcción → 7.5 cierre.
       rectángulo, rejilla por familias + snap analítico + no-22.5°, colores,
       layout barra compacta, herramientas de construcción). **FASE 7
       COMPLETA.**
+
+## Fase 8 — Simulación física del papel (EN CURSO)
+
+El siguiente frente GEOMÉTRICO tras el editor: dotar al motor de simulación
+física del papel real — el territorio de Freeform Origami (Tachi) y del Origami
+Simulator (Ghassaei) — desarrollabilidad, energía de flexión, elasticidad
+limitada y autocolisión CONTINUA. Investigación de respaldo en
+`research/Informe técnico Motor de simulación física de origami en Rust.md`.
+Decisión fundacional (ADR-0007): modelo **Barra-Bisagra Compliant Proyectado**
+— se REUTILIZA el solver `bar_hinge_solve` y su jacobiano como esqueleto
+(MERLIN, Filipov et al. 2017) en vez de sustituirlos, se añade energía de
+flexión discreta (Discrete Shells, Grinspun 2003) y compliance ligera, con dos
+modos: **XPBD small-steps** (Macklin, interactivo/WASM) y cuasi-estático
+implícito (certificación). Coste honesto declarado por la investigación:
+20–30 semanas-persona un MVP, 30–50 endurecido — es un PROGRAMA, no una subfase
+de una tarde; por eso se ataca por HITOS con walking skeleton.
+
+Los principios NO cambian: (1) toda garantía se demuestra con tests que
+codifican invariantes/teoremas; (2) código propio en Rust (`nalgebra`), sin
+binarios externos, corriendo en `wasm32`; (3) el arrastre NUNCA mueve un
+vértice libremente — se proyecta al espacio factible; (5) solo panel delgado;
+y la doctrina de nombres-contrato y límites en el tipo (`CcdIndeterminate` no
+es `Safe`, igual que `local_flat_foldability_check` no es `flat_fold_check`).
+
+**Hito A — papel elástico interactivo (8.0→8.3), SIN colisión.** Es el walking
+skeleton: el mínimo demostrable y las subfases de menor riesgo.
+
+- [ ] 8.0 Estado dinámico. `engine::physics::PhysicsState` (posiciones,
+      velocidades, masas por nodo) construido SOBRE la topología barra-bisagra
+      que el solver ya deriva del `CreasePattern` — sin geometría nueva, solo
+      metadata física (masa, longitud de referencia por barra). DoD: la masa
+      total se conserva y reparte por área dual; construcción determinista desde
+      un CP; el estado de reposo coincide bit a bit con el plano.
+- [ ] 8.1 Energías discretas + gradientes (el corazón PURO, sin integración).
+      Energía métrica (stretch) por barra, flexión diédrica por arista interior
+      (Discrete Shells), torsión por crease. Cada energía con su GRADIENTE
+      analítico. DoD (oráculo independiente): gradiente verificado contra
+      diferencias finitas centrales; fuerza interna neta = 0 en el estado
+      natural; invariancia SE(3) exacta (trasladar/rotar el estado no cambia la
+      energía). Sin este cimiento certificado no hay dinámica fiable.
+- [ ] 8.2 Integrador XPBD small-steps (modo interactivo). Predicción explícita +
+      n subpasos cortos con 1 iteración de constraints cada uno (Macklin, "Small
+      Steps") + proyección final; reutiliza `project_to_valid_configuration`.
+      Compliance por constraint (XPBD) para controlar rigidez sin solve global.
+      DoD: sin fuerzas externas ni damping, el momento lineal total se conserva;
+      la energía no CRECE; un oscilador de una bisagra con masa coincide con la
+      frecuencia del modelo lineal analítico. Ningún integrador promete
+      conservación perfecta — se certifica lo que SÍ se sostiene.
+- [ ] 8.3 Desarrollabilidad (K=0). La métrica rígida (barras de panel casi
+      inextensibles) es la fuerza PRINCIPAL que mantiene la isometría; el defecto
+      angular `max|2π−Σα|` por vértice interior se usa SOLO como CERTIFICADO y
+      criterio de convergencia, NUNCA como fuerza principal (Stein et al. 2018:
+      minimizar solo el defecto produce papel arrugado no físico). DoD: fixtures
+      (abanico plano, pliegue de un vértice, Miura, waterbomb) → defecto angular
+      ≤ ε_K; el defecto se mantiene invariante bajo movimiento rígido; al refinar
+      la malla el error no crece arbitrariamente.
+
+**Hito B — certificación rígida (8.4).**
+
+- [ ] 8.4 Modo cuasi-estático certificado. Integrador implícito reutilizando el
+      jacobiano bar-hinge para Newton con masas. DoD (el LÍMITE RÍGIDO como
+      oráculo): al llevar la compliance → 0 el resultado CONVERGE a la
+      configuración de `bar_hinge_solve` — un Miura plegado paso a paso sin
+      elasticidad reproduce la trayectoria 1-GDL única del solver rígido, en
+      posiciones y ángulos de pliegue. El puente exacto entre la física nueva y
+      el motor rígido que ya existe.
+
+**Hito C — colisión continua (8.5→8.6), la pieza más CARA y riesgosa.**
+
+- [ ] 8.5 CCD (autocolisión continua). Broad-phase = BVH de AABB BARRIDO (unión
+      de la caja en t=0 y t=1, inflada por ε); narrow-phase = **Tight-Inclusion**
+      (Wang et al. 2021) para vértice-cara y arista-arista, con avance
+      conservativo (ACCD, Li et al. 2021) como opción rápida. NOMBRE-CONTRATO: al
+      agotar el presupuesto de subdivisiones se devuelve `CcdIndeterminate`,
+      JAMÁS `Safe`. DoD: sobre el benchmark adversarial de Wang et al. (grazing,
+      coplanaridad, raíz doble) **CERO falsos negativos**; el estado final
+      aceptado no presenta penetración (verificado por el Möller ESTÁTICO que ya
+      existe — se reutiliza como oráculo, no para detectar el impacto en
+      movimiento); resultado determinista (mismo build, orden fijo).
+- [ ] 8.6 Respuesta de contacto + arrastre protegido. Impulso normal sin fricción
+      (v1); el arrastre del usuario se traduce a constraint proyectado y se
+      PROTEGE con CCD antes de aceptar el paso. DoD: un arrastre nunca produce
+      penetración; si el objetivo no es factible en el presupuesto, la geometría
+      queda INTACTA (mismo contrato que el editor hoy); el certificado del paso
+      reporta el residual respecto al objetivo del arrastre.
+
+**Hito D — cliente y cierre (8.7→8.8).**
+
+- [ ] 8.7 Adaptador client (Bevy 0.18 / wasm32). Render del `PhysicsState`; modo
+      «Simular física» junto al «Simular en 3D» rígido existente; bucle
+      interactivo ajustado al presupuesto de navegador (subpasos acotados por
+      frame). El módulo puro headless-testable; Bevy solo adapta. DoD: test
+      headless del bucle; wasm compila; sin regresión nativa.
+- [ ] 8.8 Cierre: rendimiento WASM, README (sección de física) y **ADR-0007**
+      (modelo compliant proyectado: barra-bisagra + flexión discreta + XPBD /
+      cuasi-estático, desarrollabilidad por métrica, CCD por Tight-Inclusion, y
+      todos los invariantes de certificación). DoD: `cargo test --workspace` +
+      build wasm en verde.
+
+## Fase 9 — IA avanzada sobre el motor geométrico (PLANIFICADA)
+
+IA generativa que COMPLEMENTA el motor, nunca lo sustituye: la IA propone, el
+engine certifica con matemática dura, y nada llega a pantalla sin veredicto
+(principio 1, intacto desde la Fase 0). Investigación de respaldo en
+`research/Priorización de frentes.md`. El camino de mayor valor es el de
+TreeMaker — imagen → árbol → empaquetado → molécula → CP — donde el ÚNICO
+eslabón que la IA aporta de verdad es inferir el ÁRBOL (percepción); del árbol
+al CP ya es matemática determinista implementada (`engine::tree`, `packing`,
+`molecule`). Orden de inversión por valor/esfuerzo: P1 percepción → P2 GNN →
+P3 búsqueda/RL → P4 difusión.
+
+FRONTERA ARQUITECTÓNICA NUEVA que exige decisión explícita (ADR-0008): el
+proyecto eligió Candle (Fase 1.3) EXACTAMENTE para no tener Python en el hot
+path. La Fase 9 mantiene ese principio en INFERENCIA (Candle 0.9, CPU/WASM,
+pesos en safetensors) pero admite ENTRENAMIENTO OFFLINE en Python (PyTorch +
+PyG + TorchRL): Candle no entrena RL ni difusión a escala. La regla es:
+arquitectura definida en PyTorch, pesos exportados a safetensors, réplica exacta
+en Candle verificada con pruebas doradas (top-k, máscaras) antes del despliegue.
+Entrenamiento offline SIEMPRE; el modelo NUNCA se modifica en producción en
+vivo; despliegue solo tras superar métricas.
+
+- [ ] 9.0 Infraestructura de datos + **ADR-0008** (entrenamiento offline). El
+      engine ES el generador y validador de datos: dataset sintético árbol → CP
+      aprovechando el pipeline determinista (topologías variadas, longitudes,
+      validar con el motor, etiquetar válido/inválido con CAUSA). Captura de
+      trazas con `engine_version` (las tolerancias cambian entre versiones).
+      Separación de splits por topología (evita leakage). DoD: dataset
+      reproducible con seed; ADR aprobado; datos versionados.
+- [ ] 9.1 Percepción imagen → top-K árbol (P1, el valor real). Modelo
+      image-to-graph (CNN ligera + cabezal tipo DETR con proyección MST en el
+      loop, estilo TreeFormer/RelationFormer) entrenado offline, exportado a
+      safetensors, inferido en `ai-service`/Candle. Genera K hipótesis con
+      incertidumbre (una silueta admite varios árboles). DoD (métrica que
+      importa): **DownstreamSuccess@K** — % de imágenes donde ≥1 de los top-K
+      árboles genera un CP VÁLIDO al pasar por el pipeline determinista real, NO
+      un F1 arbitrario. La certificación final siempre la da el motor exacto.
+- [ ] 9.2 GNN sobre el grafo del CP (P2). MPNN (o graph transformer si hay
+      dependencias de largo alcance) sobre el grafo vértice-crease-cara. Tareas:
+      puntuar viabilidad para RANKEAR candidatos, y sugerir asignación M/V como
+      HEURÍSTICO que ORDENA las variables del solver exacto — nunca lo reemplaza.
+      DoD: recall de válidos en el top-k del ranking ≥95%; reducción medible de
+      llamadas al engine; CERO CPs mostrados sin pasar por el validador.
+- [ ] 9.3 Búsqueda / RL multiobjetivo (P3). MDP con `candidate_actions(state)`
+      del engine y action-masking DURO (las inválidas a −∞ antes del softmax);
+      recompensa VECTORIAL (plegabilidad, colisión, simetría, eficiencia) desde
+      funciones del engine. Baselines primero (MCTS, evolución, beam — Geiger et
+      al. muestran que a menudo superan a PPO), luego policy/value o GFlowNet
+      para diversidad. Entrenamiento offline (envs Rust por FFI/IPC), política
+      exportada a Candle. DoD: 0 acciones ilegales; supera baselines a igual
+      presupuesto de llamadas (con intervalos); 0 reward-hacking (cualquier
+      exploit obliga a actualizar tests); las restricciones DURAS van como
+      máscaras, nunca como recompensa blanda.
+- [ ] 9.4 Difusión de grafos (P4, CONDICIONAL). Solo inpainting local de un
+      subgrafo (creases/M-V faltantes sobre un árbol+packing dado), guiado por
+      gradiente de un surrogate GNN o por rechazo/proyección — y SOLO si
+      demuestra ventaja (validez o diversidad) sobre 9.2+9.3. DoD: validez bruta
+      ≥50% sin corrección; distancia de proyección pequeña (mediana <2% de
+      elementos); o se DESCARTA con datos, sin vergüenza.
+- [ ] 9.5 Cierre: métricas de despliegue por frente (gates offline), monitoreo
+      de colapso posterior (el VAE previo dio 100% de validez con β=0.01
+      OCULTANDO colapso — exigir validez ALTA *y* diversidad suficiente),
+      README + ADR de resultados.
