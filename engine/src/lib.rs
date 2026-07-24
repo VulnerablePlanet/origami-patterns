@@ -8,6 +8,7 @@
 pub mod analytic;
 pub mod bar_hinge;
 pub mod box_pleating;
+pub mod ccd;
 pub mod collision;
 pub mod cp;
 pub mod flat_fold;
