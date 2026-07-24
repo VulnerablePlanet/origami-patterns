@@ -803,3 +803,51 @@ fn unobstructed_drag_reaches_target() {
     assert_eq!(res.outcome, StepOutcome::Full);
     assert!(res.residual < 1e-9);
 }
+
+// =========================================================================
+// 8.7 parte 1 — Sesión de simulación pura (bucle headless)
+// =========================================================================
+
+use engine::physics::PhysicsSession;
+
+#[test]
+fn session_at_rest_stays_at_rest() {
+    // Desde el reposo plano, el bucle no inyecta movimiento: tras muchos pasos
+    // las posiciones no cambian (constraints satisfechos, CCD siempre Safe).
+    let cp = square_split_diagonal();
+    let mut session =
+        PhysicsSession::from_pattern(&cp, &PhysicsParams::default(), Material::default()).unwrap();
+    let initial = session.state.positions.clone();
+    for _ in 0..50 {
+        session.step();
+    }
+    let max_disp = initial
+        .iter()
+        .zip(session.positions())
+        .map(|(a, b)| (a - b).norm())
+        .fold(0.0, f64::max);
+    assert!(max_disp < 1e-9, "el reposo derivó: {max_disp}");
+}
+
+#[test]
+fn session_loop_is_stable() {
+    // Liberada desde una perturbación, la energía mecánica del bucle permanece
+    // acotada por la inicial (no hay inyección) y todo se mantiene finito.
+    let cp = square_split_diagonal();
+    let mut session =
+        PhysicsSession::from_pattern(&cp, &PhysicsParams::default(), Material::default()).unwrap();
+    session.state.positions[1].coords[2] = 0.3;
+    let e0 = kinetic_energy(&session.state)
+        + elastic_energy(&session.state, &session.hinges, &session.material);
+
+    let mut max_e = e0;
+    for _ in 0..200 {
+        session.step();
+        let e = kinetic_energy(&session.state)
+            + elastic_energy(&session.state, &session.hinges, &session.material);
+        assert!(e.is_finite(), "energía no finita");
+        assert!(session.positions().iter().all(|p| p.coords.iter().all(|c| c.is_finite())));
+        max_e = max_e.max(e);
+    }
+    assert!(max_e <= e0 * (1.0 + 1e-3), "la energía del bucle creció: {max_e} > {e0}");
+}

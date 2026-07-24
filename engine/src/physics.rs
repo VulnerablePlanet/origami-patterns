@@ -12,7 +12,7 @@
 //! aristas de las caras del CP — la derivación determinista natural —, sin
 //! reimplementar geometría.
 
-use crate::ccd::{first_time_of_impact, CcdParams, CcdResult, CollisionMesh};
+use crate::ccd::{collision_mesh, first_time_of_impact, CcdParams, CcdResult, CollisionMesh};
 use crate::cp::{CreasePattern, VertexId};
 use nalgebra::{Point3, Vector3};
 use std::collections::BTreeSet;
@@ -876,4 +876,80 @@ pub fn drag_vertex(
     let outcome = advance_with_ccd(state, mesh, &proposed, params, safety);
     let residual = (state.positions[vertex] - target).norm();
     DragResult { outcome, residual }
+}
+
+// ===========================================================================
+// 8.7 (parte 1) — Sesión de simulación PURA (ADR-0007)
+// ===========================================================================
+//
+// El bucle de simulación completo, sin Bevy: ata el estado dinámico, las
+// bisagras, la malla de colisión, el material y el integrador. Cada `step`
+// integra XPBD y PROTEGE el resultado contra autocolisión con CCD, respetando
+// el presupuesto (subpasos por frame). El cliente (8.7 parte 2) solo mantiene
+// una `PhysicsSession` y renderiza sus posiciones — Bevy adapta, no calcula.
+
+/// Sesión de simulación física: todo el estado necesario para avanzar el papel.
+#[derive(Debug, Clone)]
+pub struct PhysicsSession {
+    pub state: PhysicsState,
+    pub hinges: Vec<Hinge>,
+    pub mesh: CollisionMesh,
+    pub material: Material,
+    pub integrator: IntegratorParams,
+    pub ccd: CcdParams,
+    /// Fracción del `toi` que se recorre al frenar por contacto (`< 1`).
+    pub safety: f64,
+    /// Nodos fijos (masa infinita). Vacío = todo libre.
+    pub pinned: Vec<bool>,
+}
+
+impl PhysicsSession {
+    /// Construye la sesión en reposo (plano) desde un CP.
+    pub fn from_pattern(
+        cp: &CreasePattern,
+        params: &PhysicsParams,
+        material: Material,
+    ) -> Result<Self, PhysicsError> {
+        Ok(PhysicsSession {
+            state: PhysicsState::rest_from_pattern(cp, params)?,
+            hinges: hinges_from_pattern(cp)?,
+            mesh: collision_mesh(cp),
+            material,
+            integrator: IntegratorParams::default(),
+            ccd: CcdParams::default(),
+            safety: 0.9,
+            pinned: Vec::new(),
+        })
+    }
+
+    /// Avanza un frame: integra XPBD sobre una copia y ACEPTA el resultado solo
+    /// hasta donde la CCD lo garantiza sin autopenetración. En `Full` adopta las
+    /// velocidades integradas; en `Partial` la parada inelástica ya las anuló;
+    /// en `Rejected` el estado queda intacto.
+    pub fn step(&mut self) -> StepOutcome {
+        let mut proposed = self.state.clone();
+        xpbd_step(
+            &mut proposed,
+            &self.hinges,
+            &self.material,
+            &self.integrator,
+            &self.pinned,
+        );
+        let outcome = advance_with_ccd(
+            &mut self.state,
+            &self.mesh,
+            &proposed.positions,
+            &self.ccd,
+            self.safety,
+        );
+        if outcome == StepOutcome::Full {
+            self.state.velocities = proposed.velocities;
+        }
+        outcome
+    }
+
+    /// Posiciones actuales para el render.
+    pub fn positions(&self) -> &[Point3<f64>] {
+        &self.state.positions
+    }
 }
