@@ -12,6 +12,7 @@
 //! aristas de las caras del CP — la derivación determinista natural —, sin
 //! reimplementar geometría.
 
+use crate::ccd::{first_time_of_impact, CcdParams, CcdResult, CollisionMesh};
 use crate::cp::{CreasePattern, VertexId};
 use nalgebra::{Point3, Vector3};
 use std::collections::BTreeSet;
@@ -787,4 +788,92 @@ pub fn quasi_static_solve(
         }
     }
     Ok(state)
+}
+
+// ===========================================================================
+// 8.6 — Respuesta de contacto y arrastre protegido por CCD (ADR-0007)
+// ===========================================================================
+//
+// Un paso propuesto (del integrador o de un arrastre) se ACEPTA solo hasta donde
+// la CCD garantiza que no hay penetración. El arrastre del usuario nunca mueve
+// un vértice libremente: se propone un objetivo y la CCD decide cuánto del
+// trayecto es seguro (principio 3 del proyecto, ahora también frente a
+// autocolisión). Respuesta de contacto v1: parada inelástica (sin restitución
+// ni fricción); el impulso normal por descomposición y la fricción quedan para
+// una versión posterior, declarado.
+
+/// Qué pasó con un paso protegido por CCD.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum StepOutcome {
+    /// El paso completo era seguro: se aceptó entero.
+    Full,
+    /// Colisión en el trayecto: se avanzó solo hasta `toi` (con el margen de
+    /// seguridad) y se detuvo el movimiento (parada inelástica).
+    Partial { toi: f64 },
+    /// La CCD no pudo garantizar seguridad (presupuesto agotado): la geometría
+    /// queda INTACTA (mismo contrato que el editor: nunca un estado dudoso).
+    Rejected,
+}
+
+/// Avanza el estado hacia `proposed` solo hasta donde la CCD lo garantiza
+/// seguro. `safety ∈ (0,1]` es la fracción del `toi` que realmente se recorre
+/// (un margen bajo el contacto). Nunca deja el papel en un estado penetrado ni
+/// dudoso.
+pub fn advance_with_ccd(
+    state: &mut PhysicsState,
+    mesh: &CollisionMesh,
+    proposed: &[Point3<f64>],
+    params: &CcdParams,
+    safety: f64,
+) -> StepOutcome {
+    match first_time_of_impact(mesh, &state.positions, proposed, params) {
+        CcdResult::Safe => {
+            state.positions = proposed.to_vec();
+            StepOutcome::Full
+        }
+        CcdResult::Collision { toi } => {
+            let t = (toi * safety).clamp(0.0, 1.0);
+            let old = state.positions.clone();
+            for (pos, (o, p)) in state.positions.iter_mut().zip(old.iter().zip(proposed)) {
+                *pos = o + (p - o) * t;
+            }
+            // Parada inelástica: se anula la velocidad (respuesta de contacto v1).
+            for v in state.velocities.iter_mut() {
+                *v = Vector3::zeros();
+            }
+            StepOutcome::Partial { toi }
+        }
+        CcdResult::Indeterminate => StepOutcome::Rejected,
+    }
+}
+
+/// Resultado de un arrastre: qué pasó con el paso y cuánto quedó del objetivo.
+#[derive(Debug, Clone, Copy)]
+pub struct DragResult {
+    pub outcome: StepOutcome,
+    /// Distancia entre la posición FINAL del vértice arrastrado y el objetivo
+    /// (0 si lo alcanzó; > 0 si la CCD lo frenó antes o rechazó el paso).
+    pub residual: f64,
+}
+
+/// Arrastra `vertex` hacia `target`, protegiendo el trayecto con CCD: el vértice
+/// nunca atraviesa el papel. Si el objetivo no es alcanzable de forma segura, se
+/// avanza lo que se pueda (o se rechaza), y el `residual` reporta lo que faltó.
+///
+/// v1: arrastra el vértice dirigido (los demás fijos). El arrastre con
+/// PROYECCIÓN del papel entero al espacio factible (que el papel "siga" al
+/// vértice, reusando `quasi_static_solve`) es un refinamiento declarado.
+pub fn drag_vertex(
+    state: &mut PhysicsState,
+    mesh: &CollisionMesh,
+    vertex: VertexId,
+    target: Point3<f64>,
+    params: &CcdParams,
+    safety: f64,
+) -> DragResult {
+    let mut proposed = state.positions.clone();
+    proposed[vertex] = target;
+    let outcome = advance_with_ccd(state, mesh, &proposed, params, safety);
+    let residual = (state.positions[vertex] - target).norm();
+    DragResult { outcome, residual }
 }

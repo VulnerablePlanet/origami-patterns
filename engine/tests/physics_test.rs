@@ -663,3 +663,143 @@ fn quasi_static_fold_stays_developable() {
     let defect = max_interior_angular_defect(&qs.positions, &cp);
     assert!(defect < 1e-6, "el pliegue cuasi-estático se estiró: {defect}");
 }
+
+// =========================================================================
+// 8.6 — Respuesta de contacto y arrastre protegido por CCD
+// =========================================================================
+
+use engine::ccd::{collision_mesh, point_triangle_gap, CcdParams};
+use engine::collision::{moller_intersect, IntersectResult};
+use engine::cp::CreasePattern as Cp;
+use engine::physics::{advance_with_ccd, drag_vertex, StepOutcome};
+
+/// CP mínimo de dos triángulos independientes (papeles separados).
+fn two_triangle_cp() -> Cp {
+    let vtx = || Vertex {
+        position: Point2::new(0.0, 0.0),
+        is_boundary: true,
+    };
+    Cp {
+        vertices: (0..6).map(|_| vtx()).collect(),
+        creases: vec![],
+        faces: vec![
+            Face {
+                vertices: vec![0, 1, 2],
+            },
+            Face {
+                vertices: vec![3, 4, 5],
+            },
+        ],
+    }
+}
+
+fn two_triangle_positions(b_z: f64) -> Vec<Point3<f64>> {
+    vec![
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(2.0, 0.0, 0.0),
+        Point3::new(0.0, 2.0, 0.0),
+        Point3::new(0.2, 0.2, b_z),
+        Point3::new(1.2, 0.2, b_z),
+        Point3::new(0.2, 1.2, b_z),
+    ]
+}
+
+fn state_with(positions: Vec<Point3<f64>>) -> PhysicsState {
+    let n = positions.len();
+    PhysicsState {
+        positions,
+        velocities: vec![Vector3::zeros(); n],
+        masses: vec![1.0; n],
+        bars: vec![],
+    }
+}
+
+fn tri(pos: &[Point3<f64>], idx: [usize; 3]) -> [Point3<f64>; 3] {
+    [pos[idx[0]], pos[idx[1]], pos[idx[2]]]
+}
+
+#[test]
+fn ccd_protected_step_never_leaves_penetration() {
+    // El paso propuesto dejaría B coplanar y solapando A (penetración). El paso
+    // protegido se detiene antes: el estado final NO penetra.
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let mut state = state_with(two_triangle_positions(1.0));
+    let proposed = two_triangle_positions(0.0);
+
+    assert_eq!(
+        moller_intersect(&tri(&proposed, [0, 1, 2]), &tri(&proposed, [3, 4, 5]), 1e-9),
+        IntersectResult::Penetrating
+    );
+
+    let outcome = advance_with_ccd(&mut state, &mesh, &proposed, &CcdParams::default(), 0.9);
+    assert!(matches!(outcome, StepOutcome::Partial { .. }));
+    assert_ne!(
+        moller_intersect(
+            &tri(&state.positions, [0, 1, 2]),
+            &tri(&state.positions, [3, 4, 5]),
+            1e-9
+        ),
+        IntersectResult::Penetrating,
+        "el paso protegido dejó penetración"
+    );
+}
+
+#[test]
+fn infeasible_step_leaves_geometry_intact() {
+    // Sin presupuesto para garantizar seguridad → Rejected y geometría INTACTA.
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let mut state = state_with(two_triangle_positions(1.0));
+    let before = state.positions.clone();
+    let proposed = two_triangle_positions(-1.0); // tunneling
+
+    let params = CcdParams {
+        gap_ratio: 1e-3,
+        max_iterations: 1,
+    };
+    let outcome = advance_with_ccd(&mut state, &mesh, &proposed, &params, 0.9);
+    assert_eq!(outcome, StepOutcome::Rejected);
+    assert_eq!(state.positions, before, "la geometría debía quedar intacta");
+}
+
+#[test]
+fn blocked_drag_reports_residual_and_stays_above_obstacle() {
+    // Arrastrar un vértice de B hacia un objetivo AL OTRO LADO de A: la CCD lo
+    // frena antes de atravesar; queda por encima del plano y el residual > 0.
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let mut state = state_with(two_triangle_positions(1.0));
+
+    let target = Point3::new(0.2, 0.2, -1.0);
+    let res = drag_vertex(&mut state, &mesh, 3, target, &CcdParams::default(), 0.9);
+    assert!(matches!(res.outcome, StepOutcome::Partial { .. }));
+    assert!(res.residual > 0.0, "residual debería reflejar el bloqueo");
+    assert!(
+        state.positions[3].z > 0.0,
+        "el vértice cruzó el obstáculo: z={}",
+        state.positions[3].z
+    );
+    // Y no penetró la cara A (distancia positiva).
+    assert!(
+        point_triangle_gap(
+            &state.positions[3],
+            &state.positions[0],
+            &state.positions[1],
+            &state.positions[2]
+        ) > 0.0
+    );
+}
+
+#[test]
+fn unobstructed_drag_reaches_target() {
+    // Objetivo con trayecto libre (alejándose de A): el vértice lo alcanza.
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let mut state = state_with(two_triangle_positions(1.0));
+
+    let target = Point3::new(0.2, 0.2, 1.5);
+    let res = drag_vertex(&mut state, &mesh, 3, target, &CcdParams::default(), 0.9);
+    assert_eq!(res.outcome, StepOutcome::Full);
+    assert!(res.residual < 1e-9);
+}
