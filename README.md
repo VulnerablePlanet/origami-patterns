@@ -29,7 +29,7 @@ antes pasar por las restricciones matemáticas duras del motor.
 
 | Crate / dir     | Qué es |
 |-----------------|--------|
-| `engine/`       | Motor Rust: geometría, barra-bisagra, Kawasaki/Maekawa, Möller, cierre de lazos, straight skeleton, tree theory de Lang, empaquetado, **molécula universal**, orden de capas, box pleating, **cortes kirigami**. Sin dependencias de física externas. |
+| `engine/`       | Motor Rust: geometría, barra-bisagra, Kawasaki/Maekawa, Möller, cierre de lazos, straight skeleton, tree theory de Lang, empaquetado, **molécula universal**, orden de capas, box pleating, **cortes kirigami**, **simulación física del papel** (`physics`: XPBD, desarrollabilidad; `ccd`: colisión continua). Sin dependencias de física externas. |
 | `editor-core/`  | Núcleo PURO del editor CAD (Fase 6): documento con capas/grupos/guías/referencias, selección 2D, snapping, importador CP→documento, **axiomas de Huzita-Justin**, **restricciones paramétricas** y **generadores** (Miura/acordeón/TreeMaker/waterbomb). Sin Bevy — testeable headless. |
 | `formats/`      | I/O del editor (Fase 6.5): FOLD 1.2, SVG y proyecto `.origami` como string ↔ tipos, puro. |
 | `client/`       | Visor 3D interactivo + **editor profesional 2D** (Bevy 0.18 + bevy_egui) → compila también a WASM. La validación física corre localmente vía `engine`. Ver [`client/README.md`](client/README.md). |
@@ -136,6 +136,29 @@ dibujo con snapping, el editor ofrece:
 Toda la lógica del editor vive en el crate PURO `editor-core` (testeable
 headless); `client` solo la adapta a Bevy/egui. Decisiones de diseño en
 `docs/adr/000{2,3,4,5,6}-*.md`.
+
+## Simulación física del papel (Fase 8)
+
+Además del plegado RÍGIDO 1-GDL (`bar_hinge`), el motor simula el papel como
+superficie casi-desarrollable con elasticidad limitada — el territorio de
+Freeform Origami. Vive en `engine::physics` (+ `engine::ccd`), PURO y
+headless-testable; `client` solo lo adapta (modo «Simular física», tecla `F5`,
+en el visor 3D). Modelo **barra-bisagra compliant proyectado** (ADR-0007):
+
+- **Energías** de estiramiento (barras) y flexión diédrica (Discrete Shells),
+  con gradiente analítico verificado contra diferencias finitas.
+- **Integrador XPBD small-steps**: momento conservado, energía acotada, y un
+  oscilador de una barra reproduce la frecuencia analítica √(k/m).
+- **Desarrollabilidad** por métrica rígida; el defecto angular es el CERTIFICADO
+  (isometría → defecto 0; detecta el estiramiento).
+- **Límite rígido**: el modo cuasi-estático converge a `bar_hinge_solve`.
+- **Colisión continua (CCD)** por avance conservativo (ACCD) + broad-phase de
+  AABB barrido: caza el *tunneling* que los chequeos estáticos pierden, sin
+  falsos negativos; el arrastre se protege con CCD y nunca penetra.
+
+45 tests (`engine/tests/physics_test.rs`, `ccd_test.rs`). Límites v1 declarados
+en el ADR: contacto sin fricción, broad-phase O(n²) (BVH pendiente), verificación
+wasm en CI.
 
 ## Pila completa en local (visor + IA + base de datos)
 

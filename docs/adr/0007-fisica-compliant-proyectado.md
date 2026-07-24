@@ -74,3 +74,36 @@
   interactivo y certificado disipan (no hay integrador simpléctico exacto); el
   presupuesto de navegador puede devolver estados «bounded» con aviso en el modo
   interactivo (el modo certificado itera hasta el final o reporta indeterminación).
+
+## Hallazgos de implementación (Fase 8, cazados por los tests)
+
+- **8.1 — el signo del gradiente diédrico.** El gradiente del ápice es NEGATIVO
+  en nuestra convención de θ (mover el ápice a lo largo de +n̂ DISMINUYE el ángulo,
+  verificado analíticamente con `atan2(1, δ)`). Lo cazaron las diferencias finitas:
+  el gradiente combinado se desviaba justo el doble de la contribución de la
+  bisagra. Sin el oráculo independiente, el signo invertido habría pasado
+  desapercibido.
+- **8.4 — la compliance NO cambia el equilibrio sin carga.** Con objetivos de
+  pliegue rígidamente compatibles y sin fuerza externa, todas las constraints
+  alcanzan `C=0` por igual: el equilibrio cuasi-estático es INDEPENDIENTE de la
+  compliance, y el límite rígido reproduce `bar_hinge_solve` a cualquier rigidez.
+  La compliance solo decide el compromiso bajo CARGA o con constraints
+  incompatibles. El «compliance → 0 converge» del plan es, en este régimen, el
+  caso general.
+- **8.5 — el Zenón del avance conservativo.** El paso aditivo `(d−gap)/l` se hace
+  infinitesimal cerca del contacto y agota el presupuesto (falso `Indeterminate`).
+  La corrección (Li et al.) es el paso GEOMÉTRICO `(1−s)·d/l`: cierra una fracción
+  fija por iteración, converge en pasos logarítmicos y conserva la garantía (la
+  distancia se mantiene ≥ `s·d > 0` en cada tramo).
+- **8.7 — la sesión es pura, Bevy solo adapta.** El bucle completo
+  (`PhysicsSession`) vive en `engine::physics`, headless-testable; el cliente solo
+  mantiene el recurso, avanza un `step` por frame y vuelca `positions()` en la
+  malla reusando `build_mesh_buffers` y la triangulación de la malla de colisión.
+- **Puerta wasm:** verificar la compilación a `wasm32` es un `cargo build`
+  (fuera del `cargo test`); el código añadido es Rust puro sin dependencias de
+  plataforma (nalgebra, ya en el árbol wasm del engine), así que el riesgo es
+  bajo, pero la verificación queda para CI.
+- **Límite de rendimiento (para una fase posterior):** el broad-phase de la CCD es
+  todos-contra-todos O(n²) con culling por AABB barrido — correcto pero no
+  escalable; el BVH es la aceleración pendiente (no cambia el resultado, solo el
+  coste).

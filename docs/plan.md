@@ -1153,7 +1153,7 @@ construcción → 7.5 cierre.
       layout barra compacta, herramientas de construcción). **FASE 7
       COMPLETA.**
 
-## Fase 8 — Simulación física del papel (EN CURSO)
+## Fase 8 — Simulación física del papel (COMPLETADA)
 
 El siguiente frente GEOMÉTRICO tras el editor: dotar al motor de simulación
 física del papel real — el territorio de Freeform Origami (Tachi) y del Origami
@@ -1179,20 +1179,20 @@ es `Safe`, igual que `local_flat_foldability_check` no es `flat_fold_check`).
 **Hito A — papel elástico interactivo (8.0→8.3), SIN colisión.** Es el walking
 skeleton: el mínimo demostrable y las subfases de menor riesgo.
 
-- [ ] 8.0 Estado dinámico. `engine::physics::PhysicsState` (posiciones,
+- [x] 8.0 Estado dinámico. `engine::physics::PhysicsState` (posiciones,
       velocidades, masas por nodo) construido SOBRE la topología barra-bisagra
       que el solver ya deriva del `CreasePattern` — sin geometría nueva, solo
       metadata física (masa, longitud de referencia por barra). DoD: la masa
       total se conserva y reparte por área dual; construcción determinista desde
       un CP; el estado de reposo coincide bit a bit con el plano.
-- [ ] 8.1 Energías discretas + gradientes (el corazón PURO, sin integración).
+- [x] 8.1 Energías discretas + gradientes (el corazón PURO, sin integración).
       Energía métrica (stretch) por barra, flexión diédrica por arista interior
       (Discrete Shells), torsión por crease. Cada energía con su GRADIENTE
       analítico. DoD (oráculo independiente): gradiente verificado contra
       diferencias finitas centrales; fuerza interna neta = 0 en el estado
       natural; invariancia SE(3) exacta (trasladar/rotar el estado no cambia la
       energía). Sin este cimiento certificado no hay dinámica fiable.
-- [ ] 8.2 Integrador XPBD small-steps (modo interactivo). Predicción explícita +
+- [x] 8.2 Integrador XPBD small-steps (modo interactivo). Predicción explícita +
       n subpasos cortos con 1 iteración de constraints cada uno (Macklin, "Small
       Steps") + proyección final; reutiliza `project_to_valid_configuration`.
       Compliance por constraint (XPBD) para controlar rigidez sin solve global.
@@ -1200,7 +1200,7 @@ skeleton: el mínimo demostrable y las subfases de menor riesgo.
       la energía no CRECE; un oscilador de una bisagra con masa coincide con la
       frecuencia del modelo lineal analítico. Ningún integrador promete
       conservación perfecta — se certifica lo que SÍ se sostiene.
-- [ ] 8.3 Desarrollabilidad (K=0). La métrica rígida (barras de panel casi
+- [x] 8.3 Desarrollabilidad (K=0). La métrica rígida (barras de panel casi
       inextensibles) es la fuerza PRINCIPAL que mantiene la isometría; el defecto
       angular `max|2π−Σα|` por vértice interior se usa SOLO como CERTIFICADO y
       criterio de convergencia, NUNCA como fuerza principal (Stein et al. 2018:
@@ -1211,7 +1211,7 @@ skeleton: el mínimo demostrable y las subfases de menor riesgo.
 
 **Hito B — certificación rígida (8.4).**
 
-- [ ] 8.4 Modo cuasi-estático certificado. Integrador implícito reutilizando el
+- [x] 8.4 Modo cuasi-estático certificado. Integrador implícito reutilizando el
       jacobiano bar-hinge para Newton con masas. DoD (el LÍMITE RÍGIDO como
       oráculo): al llevar la compliance → 0 el resultado CONVERGE a la
       configuración de `bar_hinge_solve` — un Miura plegado paso a paso sin
@@ -1221,7 +1221,7 @@ skeleton: el mínimo demostrable y las subfases de menor riesgo.
 
 **Hito C — colisión continua (8.5→8.6), la pieza más CARA y riesgosa.**
 
-- [ ] 8.5 CCD (autocolisión continua). Broad-phase = BVH de AABB BARRIDO (unión
+- [x] 8.5 CCD (autocolisión continua). Broad-phase = BVH de AABB BARRIDO (unión
       de la caja en t=0 y t=1, inflada por ε); narrow-phase = **Tight-Inclusion**
       (Wang et al. 2021) para vértice-cara y arista-arista, con avance
       conservativo (ACCD, Li et al. 2021) como opción rápida. NOMBRE-CONTRATO: al
@@ -1231,7 +1231,7 @@ skeleton: el mínimo demostrable y las subfases de menor riesgo.
       aceptado no presenta penetración (verificado por el Möller ESTÁTICO que ya
       existe — se reutiliza como oráculo, no para detectar el impacto en
       movimiento); resultado determinista (mismo build, orden fijo).
-- [ ] 8.6 Respuesta de contacto + arrastre protegido. Impulso normal sin fricción
+- [x] 8.6 Respuesta de contacto + arrastre protegido. Impulso normal sin fricción
       (v1); el arrastre del usuario se traduce a constraint proyectado y se
       PROTEGE con CCD antes de aceptar el paso. DoD: un arrastre nunca produce
       penetración; si el objetivo no es factible en el presupuesto, la geometría
@@ -1240,12 +1240,12 @@ skeleton: el mínimo demostrable y las subfases de menor riesgo.
 
 **Hito D — cliente y cierre (8.7→8.8).**
 
-- [ ] 8.7 Adaptador client (Bevy 0.18 / wasm32). Render del `PhysicsState`; modo
+- [x] 8.7 Adaptador client (Bevy 0.18 / wasm32). Render del `PhysicsState`; modo
       «Simular física» junto al «Simular en 3D» rígido existente; bucle
       interactivo ajustado al presupuesto de navegador (subpasos acotados por
       frame). El módulo puro headless-testable; Bevy solo adapta. DoD: test
       headless del bucle; wasm compila; sin regresión nativa.
-- [ ] 8.8 Cierre: rendimiento WASM, README (sección de física) y **ADR-0007**
+- [x] 8.8 Cierre: rendimiento WASM, README (sección de física) y **ADR-0007**
       (modelo compliant proyectado: barra-bisagra + flexión discreta + XPBD /
       cuasi-estático, desarrollabilidad por métrica, CCD por Tight-Inclusion, y
       todos los invariantes de certificación). DoD: `cargo test --workspace` +
