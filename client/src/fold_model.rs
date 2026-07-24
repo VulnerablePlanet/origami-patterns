@@ -173,6 +173,13 @@ impl FoldModel {
             .collect()
     }
 
+    /// Posiciones 3D actuales en coordenadas del ENGINE (`Point3`, no render):
+    /// las que consume `engine::physics` para arrancar una `PhysicsSession`
+    /// desde la forma plegada actual (8.7).
+    pub fn engine_positions(&self) -> Vec<Point3<f64>> {
+        reconstruct_positions(&self.cp, &self.state.fold_angles)
+    }
+
     /// Adopta un estado devuelto por `project_to_valid_configuration` (válido
     /// sobre la variedad) y re-sincroniza la posición fraccional vía lookup
     /// inverso del ángulo de la crease conductora (mantiene coherentes las

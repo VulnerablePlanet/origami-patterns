@@ -50,6 +50,11 @@ pub enum UiAction {
     /// axiomas de Huzita-Justin (O1–O7); cada click aporta un punto o recta y,
     /// al completar el axioma, se generan las líneas de REFERENCIA solución.
     ToolAxiom,
+    /// Simular la FÍSICA del papel (tecla `F5`, Fase 8.7): arranca/detiene la
+    /// simulación elástica del modelo 3D actual — relajación con energías de
+    /// estiramiento/flexión y colisión continua (`engine::physics`), distinta del
+    /// «Simular en 3D» rígido (que resuelve la trayectoria 1-GDL).
+    SimulatePhysics,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -57,7 +62,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 12] = [
+    pub const ALL: [UiAction; 13] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -69,6 +74,7 @@ impl UiAction {
         UiAction::ToolSelect,
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
+        UiAction::SimulatePhysics,
         UiAction::ToggleHelp,
     ];
 }
@@ -110,6 +116,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::Toolbar },
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
+    ButtonSpec { label: "Fisica papel (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate, surface: Surface::Ia },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev, surface: Surface::Ia },
@@ -212,6 +219,8 @@ pub const HELP_LINES: &[&str] = &[
     "RePag/AvPag   Candidato anterior / siguiente",
     "1 / 2         Forma predefinida: domo / puente",
     "Espacio       Play/pausa de la animacion de plegado",
+    "F5            Simular fisica del papel (relajacion elastica con",
+    "              energias de estiramiento/flexion y colision continua)",
     "Rueda         Plegar / desplegar (un frame por linea)",
     "Tab           Vista 3D <-> patron 2D",
     "Izq/Der       Retroceder / avanzar un frame",

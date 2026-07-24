@@ -32,6 +32,7 @@ use crate::selection::SelectionState;
 use crate::ui::{self, UiActionMsg};
 use crate::ui_panel::UiAction;
 use crate::view_transition::{self, ViewTransition};
+use engine::physics::{Material, PhysicsParams, PhysicsSession};
 use engine::projection::ProjectionConfig;
 
 /// Sensibilidad de la órbita en radianes por píxel.
@@ -117,6 +118,12 @@ pub struct LeftDragRes {
 /// Handle de la malla del papel, para reescribir sus atributos al cambiar de frame.
 #[derive(Resource)]
 pub struct PaperMesh(pub Handle<Mesh>);
+
+/// Sesión de simulación física activa (Fase 8.7). `None` = modo física apagado
+/// (la malla la gobierna el modelo rígido vía `sync_paper_mesh`); `Some` = la
+/// simulación elástica avanza cada frame y gobierna la malla (`sync_physics_mesh`).
+#[derive(Resource, Default)]
+pub struct PhysicsSessionRes(pub Option<PhysicsSession>);
 
 /// Marcador de la ENTIDAD de la malla del papel plegable: el modo editor
 /// (4.1) la oculta mientras dibuja (la escena del editor es el papel del
@@ -300,6 +307,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
+            .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
             .add_systems(Startup, (setup, file_io::check_recovery_on_startup))
             .add_systems(
@@ -366,6 +374,8 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_select_input,
                         editor_ui::editor_axiom_input,
                         editor_ui::editor_build,
+                        // Arranca/detiene la simulación física del modelo 3D (8.7).
+                        physics_mode_toggle,
                         camera_input,
                         sync_camera_transform,
                         update_picking,
@@ -373,6 +383,10 @@ impl Plugin for ClientPlugin {
                         .chain(),
                     (
                         sync_paper_mesh,
+                        // Si hay sesión física activa, avanza y gobierna la malla
+                        // (después de sync_paper_mesh, que en modo física no toca
+                        // nada porque el modelo rígido no cambia).
+                        sync_physics_mesh,
                         editor_ui::editor_visibility,
                         draw_overlay,
                         // La validación en vivo (4.2) se recalcula DESPUÉS de
@@ -1094,6 +1108,60 @@ fn sync_paper_mesh(
     let triangles = fold_model::triangulate_fan(&model.0.cp);
     let positions = display_positions(&model.0, &transition.0);
     let buffers = fold_model::build_mesh_buffers(&triangles, &positions);
+    if let Some(mesh) = meshes.get_mut(&paper.0) {
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
+        mesh.insert_indices(Indices::U32(buffers.indices));
+    }
+}
+
+/// Arranca o detiene la simulación física (tecla `F5` o botón «Fisica papel»,
+/// 8.7). Al arrancar construye una `PhysicsSession` desde el CP del modelo 3D
+/// actual, inicializada con la forma PLEGADA actual pero con reposos planos: el
+/// papel relaja elásticamente hacia el plano, con colisión continua. Al detener,
+/// devuelve el gobierno de la malla al modelo rígido (`model.set_changed()`).
+fn physics_mode_toggle(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut model: ResMut<FoldModelRes>,
+    mut session: ResMut<PhysicsSessionRes>,
+) {
+    let button = actions.read().any(|m| m.0 == UiAction::SimulatePhysics);
+    if !(button || keys.just_pressed(KeyCode::F5)) {
+        return;
+    }
+    if session.0.is_some() {
+        session.0 = None;
+        model.set_changed(); // restaura la malla rígida el próximo frame.
+        return;
+    }
+    match PhysicsSession::from_pattern(&model.0.cp, &PhysicsParams::default(), Material::default()) {
+        Ok(mut s) => {
+            s.state.positions = model.0.engine_positions();
+            session.0 = Some(s);
+        }
+        Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
+    }
+}
+
+/// Si hay sesión física activa, avanza un frame y vuelca sus posiciones en la
+/// malla del papel. Reusa la triangulación de la malla de colisión de la sesión
+/// y el mismo `build_mesh_buffers` del render rígido — Bevy solo adapta.
+fn sync_physics_mesh(
+    mut session: ResMut<PhysicsSessionRes>,
+    paper: Res<PaperMesh>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let Some(sess) = session.0.as_mut() else {
+        return;
+    };
+    sess.step();
+    let positions: Vec<Vec3> = sess
+        .positions()
+        .iter()
+        .map(fold_model::engine_to_render)
+        .collect();
+    let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);

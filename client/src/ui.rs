@@ -259,6 +259,8 @@ fn toolbar(
             UiAction::ToolAxiom => (editing, tool.0 == EditorTool::Axiom),
             UiAction::BuildFromSketch => (editing, false),
             UiAction::ToggleFoldPlayback => (!editing, false),
+            // Simular física: solo en 3D, como el plegado (8.7).
+            UiAction::SimulatePhysics => (!editing, false),
             _ => (true, false),
         };
         if !visible {
