@@ -15,7 +15,9 @@
 //! "seguro" no es una opción (doctrina del engine, como `CcdIndeterminate` vs
 //! `Safe` del plan y `DegreeTooLarge` de `flat_fold`).
 
+use crate::cp::{CreasePattern, VertexId};
 use nalgebra::Point3;
+use std::collections::BTreeSet;
 
 /// Resultado de una consulta CCD sobre un par de primitivas en `[0, 1]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -281,4 +283,137 @@ pub fn point_triangle_gap(
     c: &Point3<f64>,
 ) -> f64 {
     point_triangle_distance(p, a, b, c)
+}
+
+// ===========================================================================
+// 8.5 parte 2 — Broad-phase (AABB barrido) y pipeline de malla
+// ===========================================================================
+
+/// Malla de colisión derivada del CP: triángulos (caras en abanico) y aristas
+/// únicas. La entrada del pipeline CCD sobre todo el papel.
+#[derive(Debug, Clone)]
+pub struct CollisionMesh {
+    pub triangles: Vec<[VertexId; 3]>,
+    pub edges: Vec<[VertexId; 2]>,
+}
+
+/// Construye la malla de colisión triangulando cada cara en abanico y
+/// recolectando las aristas únicas de los triángulos. Determinista.
+pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
+    let mut triangles = Vec::new();
+    let mut edge_set: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
+    for face in &cp.faces {
+        let v = &face.vertices;
+        for t in 1..v.len().saturating_sub(1) {
+            let tri = [v[0], v[t], v[t + 1]];
+            triangles.push(tri);
+            for e in 0..3 {
+                let (a, b) = (tri[e], tri[(e + 1) % 3]);
+                if a != b {
+                    edge_set.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+    }
+    let edges = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
+    CollisionMesh { triangles, edges }
+}
+
+/// AABB barrido de un conjunto de vértices: la caja que engloba sus posiciones
+/// en `x0` y en `x1`. `None` si el conjunto está vacío.
+fn swept_aabb(indices: &[VertexId], x0: &[Point3<f64>], x1: &[Point3<f64>]) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &i in indices {
+        for pos in [&x0[i], &x1[i]] {
+            for a in 0..3 {
+                lo[a] = lo[a].min(pos[a]);
+                hi[a] = hi[a].max(pos[a]);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+/// ¿Se solapan dos AABB, inflados por `margin`? El solapamiento es NECESARIO para
+/// que las primitivas se toquen durante el barrido, así que descartar los pares
+/// sin solapamiento nunca pierde una colisión.
+fn aabb_overlap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3]), margin: f64) -> bool {
+    (0..3).all(|k| a.0[k] - margin <= b.1[k] && b.0[k] - margin <= a.1[k])
+}
+
+/// Primer tiempo de impacto del papel entero al moverse de `x0` a `x1`.
+///
+/// Broad-phase: AABB barrido por vértice/triángulo/arista descarta los pares que
+/// no pueden tocarse (aquí todos-contra-todos con culling — un BVH es una
+/// optimización de rendimiento para 8.8, no cambia el resultado). Narrow-phase:
+/// [`vertex_face_toi`] y [`edge_edge_toi`]. Se excluyen los pares que comparten
+/// vértice (adyacentes, no colisionan entre sí). Agregación CONSERVADORA:
+/// cualquier `Indeterminate` domina (frenar/refinar), si no el menor `toi`.
+pub fn first_time_of_impact(
+    mesh: &CollisionMesh,
+    x0: &[Point3<f64>],
+    x1: &[Point3<f64>],
+    params: &CcdParams,
+) -> CcdResult {
+    let margin = 0.0;
+    // AABB barrido de cada triángulo y cada arista (una vez).
+    let tri_boxes: Vec<_> = mesh
+        .triangles
+        .iter()
+        .map(|t| swept_aabb(t, x0, x1))
+        .collect();
+    let edge_boxes: Vec<_> = mesh.edges.iter().map(|e| swept_aabb(e, x0, x1)).collect();
+
+    let mut min_toi: Option<f64> = None;
+    let mut indeterminate = false;
+    let mut consider = |res: CcdResult| match res {
+        CcdResult::Collision { toi } => {
+            min_toi = Some(min_toi.map_or(toi, |m: f64| m.min(toi)));
+        }
+        CcdResult::Indeterminate => indeterminate = true,
+        CcdResult::Safe => {}
+    };
+
+    // Vertex–Face: cada vértice contra cada triángulo que no lo contiene.
+    let n = x0.len();
+    for (ti, tri) in mesh.triangles.iter().enumerate() {
+        for v in 0..n {
+            if tri.contains(&v) {
+                continue;
+            }
+            let vbox = swept_aabb(&[v], x0, x1);
+            if !aabb_overlap(&vbox, &tri_boxes[ti], margin) {
+                continue;
+            }
+            consider(vertex_face_toi(
+                &x0[v], &x1[v], &x0[tri[0]], &x1[tri[0]], &x0[tri[1]], &x1[tri[1]], &x0[tri[2]],
+                &x1[tri[2]], params,
+            ));
+        }
+    }
+
+    // Edge–Edge: pares de aristas que no comparten vértice.
+    for (i, e1) in mesh.edges.iter().enumerate() {
+        for (j, e2) in mesh.edges.iter().enumerate().skip(i + 1) {
+            if e1.contains(&e2[0]) || e1.contains(&e2[1]) {
+                continue;
+            }
+            if !aabb_overlap(&edge_boxes[i], &edge_boxes[j], margin) {
+                continue;
+            }
+            consider(edge_edge_toi(
+                &x0[e1[0]], &x1[e1[0]], &x0[e1[1]], &x1[e1[1]], &x0[e2[0]], &x1[e2[0]], &x0[e2[1]],
+                &x1[e2[1]], params,
+            ));
+        }
+    }
+
+    if indeterminate {
+        CcdResult::Indeterminate
+    } else if let Some(toi) = min_toi {
+        CcdResult::Collision { toi }
+    } else {
+        CcdResult::Safe
+    }
 }

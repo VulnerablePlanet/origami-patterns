@@ -4,8 +4,15 @@
 //! agotar el presupuesto, `Indeterminate` — NUNCA `Safe`. Casos adversariales en
 //! el espíritu del benchmark de Wang et al. (rasante, coplanar, cruce limpio).
 
-use engine::ccd::{edge_edge_toi, vertex_face_toi, CcdParams, CcdResult};
-use nalgebra::Point3;
+use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+use engine::ccd::{
+    collision_mesh, edge_edge_toi, first_time_of_impact, vertex_face_toi, CcdParams, CcdResult,
+};
+use engine::collision::{moller_intersect, IntersectResult};
+use engine::cp::{CreasePattern, Face, Vertex};
+use nalgebra::{Point2, Point3};
+
+const SINGLE_VERTEX_MIURA: &str = include_str!("fixtures/single_vertex_miura.json");
 
 fn p(x: f64, y: f64, z: f64) -> Point3<f64> {
     Point3::new(x, y, z)
@@ -216,4 +223,129 @@ fn no_false_negative_on_a_battery_of_penetrations() {
             "falso negativo para {start:?}→{end:?}: {res:?}"
         );
     }
+}
+
+// =========================================================================
+// 8.5 parte 2 — Broad-phase y pipeline de malla
+// =========================================================================
+
+/// Dos triángulos independientes (papeles separados) como CP mínimo.
+fn two_triangle_cp() -> CreasePattern {
+    let vtx = || Vertex {
+        position: Point2::new(0.0, 0.0),
+        is_boundary: true,
+    };
+    CreasePattern {
+        vertices: (0..6).map(|_| vtx()).collect(),
+        creases: vec![],
+        faces: vec![
+            Face {
+                vertices: vec![0, 1, 2],
+            },
+            Face {
+                vertices: vec![3, 4, 5],
+            },
+        ],
+    }
+}
+
+/// Estado con el triángulo A fijo en z=0 y el triángulo B (sobre el interior de
+/// A) a altura `b_z`.
+fn two_triangle_state(b_z: f64) -> Vec<Point3<f64>> {
+    vec![
+        p(0.0, 0.0, 0.0),
+        p(2.0, 0.0, 0.0),
+        p(0.0, 2.0, 0.0),
+        p(0.2, 0.2, b_z),
+        p(1.2, 0.2, b_z),
+        p(0.2, 1.2, b_z),
+    ]
+}
+
+fn tri(pos: &[Point3<f64>], idx: [usize; 3]) -> [Point3<f64>; 3] {
+    [pos[idx[0]], pos[idx[1]], pos[idx[2]]]
+}
+
+#[test]
+fn ccd_catches_tunneling_missed_by_static_checks() {
+    // B atraviesa A por completo (de z=+1 a z=−1). En AMBOS extremos los
+    // triángulos están separados (Möller: Disjoint) — un chequeo estático se
+    // pierde el cruce. La CCD sí lo caza.
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let x0 = two_triangle_state(1.0);
+    let x1 = two_triangle_state(-1.0);
+
+    assert_eq!(
+        moller_intersect(&tri(&x0, [0, 1, 2]), &tri(&x0, [3, 4, 5]), 1e-9),
+        IntersectResult::Disjoint
+    );
+    assert_eq!(
+        moller_intersect(&tri(&x1, [0, 1, 2]), &tri(&x1, [3, 4, 5]), 1e-9),
+        IntersectResult::Disjoint
+    );
+
+    assert!(matches!(
+        first_time_of_impact(&mesh, &x0, &x1, &CcdParams::default()),
+        CcdResult::Collision { .. }
+    ));
+}
+
+#[test]
+fn stopping_at_toi_avoids_penetration() {
+    // B termina COPLANAR y solapando A (penetración en x1). Parar en el toi deja
+    // a B justo por encima → el estado avanzado NO penetra (Möller lo confirma).
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let x0 = two_triangle_state(1.0);
+    let x1 = two_triangle_state(0.0);
+
+    assert_eq!(
+        moller_intersect(&tri(&x1, [0, 1, 2]), &tri(&x1, [3, 4, 5]), 1e-9),
+        IntersectResult::Penetrating
+    );
+
+    let toi = match first_time_of_impact(&mesh, &x0, &x1, &CcdParams::default()) {
+        CcdResult::Collision { toi } => toi,
+        other => panic!("se esperaba colisión, fue {other:?}"),
+    };
+    let advanced: Vec<Point3<f64>> = x0
+        .iter()
+        .zip(&x1)
+        .map(|(a, b)| a + (b - a) * toi)
+        .collect();
+    assert_ne!(
+        moller_intersect(&tri(&advanced, [0, 1, 2]), &tri(&advanced, [3, 4, 5]), 1e-9),
+        IntersectResult::Penetrating,
+        "parar en el toi no debería dejar penetración"
+    );
+}
+
+#[test]
+fn separated_motion_is_safe() {
+    // B se mueve pero se queda por encima de A: sin colisión.
+    let cp = two_triangle_cp();
+    let mesh = collision_mesh(&cp);
+    let x0 = two_triangle_state(1.0);
+    let x1 = two_triangle_state(0.5);
+    assert_eq!(
+        first_time_of_impact(&mesh, &x0, &x1, &CcdParams::default()),
+        CcdResult::Safe
+    );
+}
+
+#[test]
+fn legitimate_fold_step_does_not_self_collide() {
+    // Un paso pequeño de un plegado rígido válido (frames consecutivos a mitad
+    // de plegado) no debe reportar autocolisión — sin falsos positivos sobre
+    // movimiento legítimo.
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let mesh = collision_mesh(&cp);
+    let x0 = &traj.frames[traj.frames.len() / 2].positions;
+    let x1 = &traj.frames[traj.frames.len() / 2 + 1].positions;
+    assert_eq!(
+        first_time_of_impact(&mesh, x0, x1, &CcdParams::default()),
+        CcdResult::Safe
+    );
 }
