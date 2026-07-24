@@ -195,9 +195,13 @@ fn degenerate_face_is_rejected() {
 
 use engine::physics::{
     dihedral_angle, elastic_energy, elastic_gradient, hinges_from_pattern, kinetic_energy,
-    xpbd_step, Bar, HingeKind, IntegratorParams, Material,
+    max_interior_angular_defect, xpbd_step, Bar, HingeKind, IntegratorParams, Material,
 };
 use nalgebra::Rotation3;
+
+use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+
+const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
 
 /// Gradiente por diferencias finitas centrales de una energía dada como función
 /// de las posiciones — el oráculo independiente del gradiente analítico.
@@ -462,4 +466,116 @@ fn single_bar_oscillator_matches_analytic_frequency() {
     let measured_period = 2.0 * (imin as f64 + 1.0) * dt;
     let analytic_period = 2.0 * std::f64::consts::PI * (m / k).sqrt();
     assert_relative_eq!(measured_period, analytic_period, epsilon = 0.02);
+}
+
+// =========================================================================
+// 8.3 — Desarrollabilidad (certificado)
+// =========================================================================
+
+/// Abanico plano de `n` triángulos: vértice central INTERIOR + anillo de borde.
+/// Los radios son creases; el aro, borde. Plano → defecto del centro = 0.
+fn flat_fan(n: usize) -> CreasePattern {
+    use std::f64::consts::TAU;
+    let mut vertices = vec![Vertex {
+        position: Point2::new(0.0, 0.0),
+        is_boundary: false,
+    }];
+    for k in 0..n {
+        let a = TAU * k as f64 / n as f64;
+        vertices.push(Vertex {
+            position: Point2::new(a.cos(), a.sin()),
+            is_boundary: true,
+        });
+    }
+    let mut creases = Vec::new();
+    let mut faces = Vec::new();
+    for k in 0..n {
+        let r0 = 1 + k;
+        let r1 = 1 + (k + 1) % n;
+        creases.push(Crease {
+            v0: 0,
+            v1: r0,
+            assignment: CreaseAssignment::Valley,
+            target_fold_angle: 0.0,
+        });
+        creases.push(Crease {
+            v0: r0,
+            v1: r1,
+            assignment: CreaseAssignment::Border,
+            target_fold_angle: 0.0,
+        });
+        faces.push(Face {
+            vertices: vec![0, r0, r1],
+        });
+    }
+    CreasePattern {
+        vertices,
+        creases,
+        faces,
+    }
+}
+
+#[test]
+fn flat_miura_interior_vertex_is_developable() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let flat = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+    assert!(max_interior_angular_defect(&flat.positions, &cp) < 1e-9);
+}
+
+#[test]
+fn isometric_fold_preserves_developability() {
+    // Plegar con el solver rígido conserva las longitudes de barra (cada cara se
+    // coloca por una isometría) → conserva los ángulos intrínsecos → el defecto
+    // angular permanece nulo. Es la ESENCIA de la desarrollabilidad.
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let frame = traj.frames.last().unwrap();
+    let defect = max_interior_angular_defect(&frame.positions, &cp);
+    assert!(defect < 1e-9, "defecto tras plegado isométrico: {defect}");
+}
+
+#[test]
+fn angular_defect_is_rigid_motion_invariant() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let frame = traj.frames.last().unwrap();
+    let base = max_interior_angular_defect(&frame.positions, &cp);
+
+    let r = Rotation3::from_euler_angles(0.4, -0.9, 1.3);
+    let t = Vector3::new(-3.0, 1.5, 2.0);
+    let moved: Vec<Point3<f64>> = frame
+        .positions
+        .iter()
+        .map(|p| Point3::from(r * p.coords + t))
+        .collect();
+    let after = max_interior_angular_defect(&moved, &cp);
+    assert_relative_eq!(base, after, epsilon = 1e-9);
+}
+
+#[test]
+fn stretching_a_vertex_is_detected_as_non_developable() {
+    // El certificado debe poder FALLAR: mover el vértice interior fuera del plano
+    // dejando fijos sus vecinos estira las barras y curva el papel → defecto ≠ 0.
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let mut pos = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default())
+        .unwrap()
+        .positions;
+    pos[4].coords[2] += 0.3; // vértice interior 4 levantado.
+    let defect = max_interior_angular_defect(&pos, &cp);
+    assert!(
+        defect > 1e-2,
+        "el certificado no detectó el estiramiento: {defect}"
+    );
+}
+
+#[test]
+fn developability_certificate_does_not_grow_with_resolution() {
+    // Al refinar la malla (más triángulos), el defecto del abanico plano no crece:
+    // permanece acotado cerca de cero.
+    for n in [6, 24, 96] {
+        let cp = flat_fan(n);
+        let flat = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+        let defect = max_interior_angular_defect(&flat.positions, &cp);
+        assert!(defect < 1e-12, "abanico n={n}: defecto {defect}");
+    }
 }

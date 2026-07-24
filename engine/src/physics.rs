@@ -468,6 +468,62 @@ pub fn kinetic_energy(state: &PhysicsState) -> f64 {
 }
 
 // ===========================================================================
+// 8.3 — Desarrollabilidad: el CERTIFICADO (ADR-0007)
+// ===========================================================================
+//
+// El papel es intrínsecamente desarrollable (curvatura gaussiana nula). En
+// discreto, la curvatura en un vértice INTERIOR es su DEFECTO ANGULAR
+// `2π − Σ αᵢ`, donde αᵢ son los ángulos de las caras incidentes medidos en 3D.
+//
+// La fuerza que MANTIENE la desarrollabilidad no es nueva: es la métrica rígida
+// —las barras casi inextensibles de 8.1/8.2—, porque una deformación que
+// conserva todas las longitudes conserva los ángulos de las caras rígidas y,
+// con ellos, el defecto angular. Por eso el defecto se usa aquí SOLO como
+// CERTIFICADO y criterio de convergencia, NUNCA como fuerza principal: minimizar
+// solo el defecto produce superficies aplanables pero arrugadas (Stein et al.,
+// "Developability of Triangle Meshes", SIGGRAPH 2018). El certificado ha de
+// poder FALLAR: un estiramiento alrededor de un vértice lo delata (defecto ≠ 0).
+
+/// Ángulo en el vértice `v` dentro de una cara: el ángulo 3D entre las dos
+/// aristas de la cara incidentes a `v` (hacia el vértice anterior y el siguiente
+/// del polígono). `None` si `v` no pertenece a la cara o una arista degenera.
+fn face_angle_at(positions: &[Point3<f64>], face: &[VertexId], v: VertexId) -> Option<f64> {
+    let m = face.len();
+    let pos = face.iter().position(|&w| w == v)?;
+    let a = positions[face[(pos + m - 1) % m]] - positions[v];
+    let b = positions[face[(pos + 1) % m]] - positions[v];
+    let (na, nb) = (a.norm(), b.norm());
+    if na == 0.0 || nb == 0.0 {
+        return None;
+    }
+    Some((a.dot(&b) / (na * nb)).clamp(-1.0, 1.0).acos())
+}
+
+/// Defecto angular en el vértice `v`: `2π − Σ ángulos de las caras incidentes`
+/// (curvatura gaussiana discreta). Es 0 en un vértice interior desarrollable —el
+/// papel plano y toda deformación ISOMÉTRICA de él— y distinto de 0 cuando el
+/// papel se estira alrededor de `v`.
+pub fn angular_defect(positions: &[Point3<f64>], cp: &CreasePattern, v: VertexId) -> f64 {
+    use std::f64::consts::TAU;
+    let sum: f64 = cp
+        .faces
+        .iter()
+        .filter_map(|f| face_angle_at(positions, &f.vertices, v))
+        .sum();
+    TAU - sum
+}
+
+/// Máximo defecto angular (en valor absoluto) sobre los vértices INTERIORES: el
+/// certificado de desarrollabilidad del estado. ~0 en un estado isométrico;
+/// crece si el papel se estira. Los vértices de borde se excluyen (su defecto
+/// natural no es 2π).
+pub fn max_interior_angular_defect(positions: &[Point3<f64>], cp: &CreasePattern) -> f64 {
+    cp.interior_vertices()
+        .map(|v| angular_defect(positions, cp, v).abs())
+        .fold(0.0, f64::max)
+}
+
+// ===========================================================================
 // 8.2 — Integrador XPBD "small steps" (ADR-0007)
 // ===========================================================================
 //
