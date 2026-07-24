@@ -200,8 +200,10 @@ use engine::physics::{
 use nalgebra::Rotation3;
 
 use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+use engine::physics::{quasi_static_solve, QuasiStaticParams};
 
 const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
+const SINGLE_VERTEX_MIURA: &str = include_str!("fixtures/single_vertex_miura.json");
 
 /// Gradiente por diferencias finitas centrales de una energía dada como función
 /// de las posiciones — el oráculo independiente del gradiente analítico.
@@ -578,4 +580,86 @@ fn developability_certificate_does_not_grow_with_resolution() {
         let defect = max_interior_angular_defect(&flat.positions, &cp);
         assert!(defect < 1e-12, "abanico n={n}: defecto {defect}");
     }
+}
+
+// =========================================================================
+// 8.4 — Modo cuasi-estático y el límite rígido
+// =========================================================================
+
+/// Máxima diferencia de distancia entre pares de vértices — congruencia de dos
+/// configuraciones INVARIANTE a movimiento rígido y reflexión (el gauge que el
+/// solver cuasi-estático deja libre y que `bar_hinge` fija con la cara 0).
+fn max_pairwise_distance_diff(a: &[Point3<f64>], b: &[Point3<f64>]) -> f64 {
+    let n = a.len();
+    let mut worst = 0.0_f64;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let da = (a[i] - a[j]).norm();
+            let db = (b[i] - b[j]).norm();
+            worst = worst.max((da - db).abs());
+        }
+    }
+    worst
+}
+
+/// Bisagras con el reposo de cada pliegue fijado al ángulo diédrico OBJETIVO,
+/// leído de un frame rígido de referencia.
+fn hinges_driven_to_frame(cp: &CreasePattern, frame_positions: &[Point3<f64>]) -> Vec<engine::physics::Hinge> {
+    let mut hinges = hinges_from_pattern(cp).unwrap();
+    for h in hinges.iter_mut() {
+        if h.kind == HingeKind::Fold {
+            h.rest_angle = dihedral_angle(frame_positions, h.i, h.j, h.flap_a, h.flap_b);
+        }
+    }
+    hinges
+}
+
+#[test]
+fn rigid_state_is_a_physics_equilibrium() {
+    // La configuración rígida de bar_hinge, con el reposo de cada pliegue igual a
+    // su ángulo diédrico real, es un EQUILIBRIO de fuerzas de la energía elástica
+    // (barras a reposo, paneles planos, pliegues a reposo → gradiente ~0).
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let frame = traj.frames.last().unwrap();
+    let hinges = hinges_driven_to_frame(&cp, &frame.positions);
+
+    let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+    state.positions = frame.positions.clone();
+    let mat = Material {
+        k_stretch: 1.0,
+        k_bend: 1.0,
+        k_fold: 1.0,
+    };
+    let grad = elastic_gradient(&state, &hinges, &mat);
+    let max_force = grad.iter().map(|g| g.norm()).fold(0.0, f64::max);
+    assert!(max_force < 1e-6, "el estado rígido no es equilibrio: {max_force}");
+}
+
+#[test]
+fn rigid_limit_reproduces_bar_hinge_solve() {
+    // Plegando desde el plano con constraints DUROS (compliance = 0), el
+    // equilibrio cuasi-estático es congruente con la configuración de bar_hinge.
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let frame = traj.frames.last().unwrap();
+    let hinges = hinges_driven_to_frame(&cp, &frame.positions);
+
+    let qs = quasi_static_solve(&cp, &hinges, &QuasiStaticParams::default()).unwrap();
+    let dev = max_pairwise_distance_diff(&qs.positions, &frame.positions);
+    assert!(dev < 1e-3, "el límite rígido no reproduce bar_hinge: {dev}");
+}
+
+#[test]
+fn quasi_static_fold_stays_developable() {
+    // El estado plegado por el solver cuasi-estático es isométrico: su defecto
+    // angular es ~0 (conecta el certificado de 8.3 con el pliegue de 8.4).
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let frame = traj.frames.last().unwrap();
+    let hinges = hinges_driven_to_frame(&cp, &frame.positions);
+
+    let qs = quasi_static_solve(&cp, &hinges, &QuasiStaticParams::default()).unwrap();
+    let defect = max_interior_angular_defect(&qs.positions, &cp);
+    assert!(defect < 1e-6, "el pliegue cuasi-estático se estiró: {defect}");
 }

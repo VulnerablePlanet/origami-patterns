@@ -666,10 +666,17 @@ fn solve_distance(
     pos[i] -= n * (w[i] * dlambda);
 }
 
-/// Proyecta un constraint diédrico `C = θ − rest_angle` con compliance `alpha`.
+/// Proyecta un constraint diédrico `C = θ − hg.rest_angle` con compliance
+/// `alpha` (el integrador dinámico usa el reposo propio de la bisagra).
+fn solve_dihedral(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, alpha: f64, h: f64) {
+    solve_dihedral_to(pos, w, hg, hg.rest_angle, alpha, h);
+}
+
+/// Proyecta un constraint diédrico hacia un ángulo de reposo DIRIGIDO `rest`
+/// (distinto del propio de la bisagra: lo usa la continuación cuasi-estática).
 /// Usa el mismo gradiente analítico que la energía; `Σ ∇C = 0` garantiza que la
 /// corrección conserva el momento.
-fn solve_dihedral(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, alpha: f64, h: f64) {
+fn solve_dihedral_to(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, rest: f64, alpha: f64, h: f64) {
     let idx = [hg.i, hg.j, hg.flap_a, hg.flap_b];
     let theta = dihedral_angle(pos, hg.i, hg.j, hg.flap_a, hg.flap_b);
     let grad = dihedral_gradient(pos, hg.i, hg.j, hg.flap_a, hg.flap_b);
@@ -680,9 +687,104 @@ fn solve_dihedral(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, alpha: f64, h:
     if denom == 0.0 {
         return;
     }
-    let dlambda = -(theta - hg.rest_angle) / denom;
+    let dlambda = -(theta - rest) / denom;
     for k in 0..4 {
         let step = grad[k] * (w[idx[k]] * dlambda);
         pos[idx[k]] += step;
     }
+}
+
+// ===========================================================================
+// 8.4 — Modo cuasi-estático certificado y el LÍMITE RÍGIDO (ADR-0007)
+// ===========================================================================
+//
+// El puente entre la física (posiciones/energía) y el solver rígido de ángulos
+// (`bar_hinge_solve`): un solver cuasi-estático que RELAJA a equilibrio por
+// proyección de constraints (Gauss-Seidel, sin dinámica), dirigiendo las
+// bisagras de pliegue hacia su ángulo objetivo por CONTINUACIÓN desde el plano.
+//
+// El certificado (DoD) es el LÍMITE RÍGIDO: con compliance → 0 (barras y flexión
+// duras) el equilibrio cuasi-estático COINCIDE con la configuración rígida de
+// `bar_hinge_solve`. Y, recíprocamente, esa configuración rígida ES un
+// equilibrio de fuerzas de la energía elástica cuando el reposo de cada pliegue
+// es su ángulo diédrico real. Aquí por fin encaja la reutilización del proyector
+// del plan: la proyección a la variedad de constraints es el análogo posicional
+// de `project_to_valid_configuration`.
+
+/// Parámetros del solver cuasi-estático.
+#[derive(Debug, Clone, Copy)]
+pub struct QuasiStaticParams {
+    /// Pasos de continuación del ángulo de pliegue desde 0 hasta el objetivo.
+    pub continuation_steps: usize,
+    /// Iteraciones de proyección de constraints por paso de continuación.
+    pub iterations_per_step: usize,
+    /// Compliance de barras y flexión (`1/k`). `0.0` = rígido (constraints
+    /// duros): el límite que reproduce `bar_hinge_solve`.
+    pub compliance: f64,
+}
+
+impl Default for QuasiStaticParams {
+    fn default() -> Self {
+        Self {
+            continuation_steps: 100,
+            iterations_per_step: 40,
+            compliance: 0.0,
+        }
+    }
+}
+
+/// Una barrida de proyección Gauss-Seidel: barras a su longitud de reposo,
+/// bisagras a su reposo (los pliegues escalados por `fold_scale` para la
+/// continuación). Pesos `w` uniformes = geometría pura (la configuración
+/// convergida no depende de la masa cuando los constraints son duros).
+fn relax_once(
+    pos: &mut [Point3<f64>],
+    w: &[f64],
+    bars: &[Bar],
+    hinges: &[Hinge],
+    alpha: f64,
+    fold_scale: f64,
+) {
+    for b in bars {
+        solve_distance(pos, w, b.i, b.j, b.rest_length, alpha, 1.0);
+    }
+    for hg in hinges {
+        let rest = match hg.kind {
+            HingeKind::Fold => hg.rest_angle * fold_scale,
+            HingeKind::Bending => hg.rest_angle,
+        };
+        solve_dihedral_to(pos, w, hg, rest, alpha, 1.0);
+    }
+}
+
+/// Resuelve la configuración cuasi-estática plegando desde el plano: el ángulo
+/// de reposo de cada bisagra `Fold` se lleva de 0 a `hg.rest_angle` por
+/// continuación, relajando a equilibrio en cada paso. Devuelve el estado de
+/// equilibrio (velocidades nulas). Con `compliance = 0` es el LÍMITE RÍGIDO.
+///
+/// El `hg.rest_angle` de cada `Fold` es el ángulo diédrico OBJETIVO en la
+/// convención de [`dihedral_angle`]. Derivar ese objetivo de la convención
+/// valle+/montaña− de la crease es un mapeo aparte (declarado como límite).
+pub fn quasi_static_solve(
+    cp: &CreasePattern,
+    hinges: &[Hinge],
+    params: &QuasiStaticParams,
+) -> Result<PhysicsState, PhysicsError> {
+    let mut state = PhysicsState::rest_from_pattern(cp, &PhysicsParams::default())?;
+    let w = vec![1.0; state.positions.len()];
+    let steps = params.continuation_steps.max(1);
+    for s in 1..=steps {
+        let fold_scale = s as f64 / steps as f64;
+        for _ in 0..params.iterations_per_step.max(1) {
+            relax_once(
+                &mut state.positions,
+                &w,
+                &state.bars,
+                hinges,
+                params.compliance,
+                fold_scale,
+            );
+        }
+    }
+    Ok(state)
 }
