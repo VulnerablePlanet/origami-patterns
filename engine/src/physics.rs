@@ -455,3 +455,178 @@ pub fn elastic_gradient(
     }
     grad
 }
+
+/// Energía CINÉTICA del estado (½·Σ m·|v|²). La energía mecánica total es la
+/// suma de esta y [`elastic_energy`].
+pub fn kinetic_energy(state: &PhysicsState) -> f64 {
+    state
+        .masses
+        .iter()
+        .zip(&state.velocities)
+        .map(|(m, v)| 0.5 * m * v.norm_squared())
+        .sum()
+}
+
+// ===========================================================================
+// 8.2 — Integrador XPBD "small steps" (ADR-0007)
+// ===========================================================================
+//
+// Extended Position-Based Dynamics (Macklin et al. 2016) con subpasos cortos
+// (Macklin et al. 2019): cada paso se subdivide en `substeps` subpasos, y cada
+// subpaso hace predicción explícita + UNA iteración de proyección de constraints
+// (Gauss-Seidel) + actualización de velocidad implícita `v = (x − x_prev)/h`.
+//
+// Los constraints son los MISMOS de las energías de 8.1: longitud de barra
+// (`C = |x_j − x_i| − L0`) y ángulo diédrico (`C = θ − θ_rest`), cada uno con
+// COMPLIANCE `α = 1/k` — así la rigidez es independiente del paso de tiempo
+// (la ventaja de XPBD sobre PBD). Con una sola iteración por subpaso el
+// multiplicador arranca en 0, así que el término `α̃·λ` se anula y el solve es
+// directo. Sin fuerzas externas ni damping en 8.2 (llegan después).
+//
+// Invariantes certificados: el momento lineal total se conserva (cada
+// corrección de constraint cumple Σ m·Δx = 0), la energía mecánica no crece
+// (estabilidad de small-steps), y un oscilador de una barra reproduce la
+// frecuencia analítica √(k/m).
+
+/// Parámetros del integrador.
+#[derive(Debug, Clone, Copy)]
+pub struct IntegratorParams {
+    /// Paso de tiempo del frame.
+    pub dt: f64,
+    /// Número de subpasos cortos por frame (Macklin "small steps").
+    pub substeps: usize,
+}
+
+impl Default for IntegratorParams {
+    fn default() -> Self {
+        Self {
+            dt: 1.0 / 60.0,
+            substeps: 20,
+        }
+    }
+}
+
+/// Avanza el estado un paso de tiempo con XPBD small-steps.
+///
+/// `pinned[i] == true` fija el nodo `i` (masa infinita: no se predice ni se
+/// mueve, y no actualiza su velocidad). Un `pinned` más corto que el número de
+/// nodos trata los índices faltantes como libres; `&[]` = todo libre.
+pub fn xpbd_step(
+    state: &mut PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+    params: &IntegratorParams,
+    pinned: &[bool],
+) {
+    let inv_mass: Vec<f64> = state
+        .masses
+        .iter()
+        .enumerate()
+        .map(|(i, &m)| {
+            if pinned.get(i).copied().unwrap_or(false) || m == 0.0 {
+                0.0
+            } else {
+                1.0 / m
+            }
+        })
+        .collect();
+    let h = params.dt / params.substeps.max(1) as f64;
+    for _ in 0..params.substeps.max(1) {
+        xpbd_substep(state, hinges, mat, h, &inv_mass);
+    }
+}
+
+fn xpbd_substep(
+    state: &mut PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+    h: f64,
+    inv_mass: &[f64],
+) {
+    let x_prev = state.positions.clone();
+    // Predicción explícita (sin fuerzas externas: x_pred = x + h·v).
+    for (pos, (vel, &w)) in state
+        .positions
+        .iter_mut()
+        .zip(state.velocities.iter().zip(inv_mass))
+    {
+        if w != 0.0 {
+            *pos += vel * h;
+        }
+    }
+    // Proyección de constraints, UNA iteración Gauss-Seidel, compliance XPBD.
+    for b in &state.bars {
+        solve_distance(
+            &mut state.positions,
+            inv_mass,
+            b.i,
+            b.j,
+            b.rest_length,
+            1.0 / mat.k_stretch,
+            h,
+        );
+    }
+    for hg in hinges {
+        solve_dihedral(&mut state.positions, inv_mass, hg, 1.0 / hg.stiffness(mat), h);
+    }
+    // Actualización de velocidad implícita.
+    for (vel, (pos, (prev, &w))) in state
+        .velocities
+        .iter_mut()
+        .zip(state.positions.iter().zip(x_prev.iter().zip(inv_mass)))
+    {
+        if w != 0.0 {
+            *vel = (pos - prev) / h;
+        }
+    }
+}
+
+/// Proyecta un constraint de distancia `C = |x_j − x_i| − rest` con compliance
+/// `alpha` (Gauss-Seidel, una iteración). Momentum-preserving: `m_i·Δx_i +
+/// m_j·Δx_j = 0`.
+fn solve_distance(
+    pos: &mut [Point3<f64>],
+    w: &[f64],
+    i: VertexId,
+    j: VertexId,
+    rest: f64,
+    alpha: f64,
+    h: f64,
+) {
+    let wsum = w[i] + w[j];
+    if wsum == 0.0 {
+        return;
+    }
+    let d = pos[j] - pos[i];
+    let len = d.norm();
+    if len == 0.0 {
+        return;
+    }
+    let n = d / len; // ∇_j C = n, ∇_i C = −n, |∇|² = 1 cada uno.
+    let c = len - rest;
+    let a_tilde = alpha / (h * h);
+    let dlambda = -c / (wsum + a_tilde);
+    pos[j] += n * (w[j] * dlambda);
+    pos[i] -= n * (w[i] * dlambda);
+}
+
+/// Proyecta un constraint diédrico `C = θ − rest_angle` con compliance `alpha`.
+/// Usa el mismo gradiente analítico que la energía; `Σ ∇C = 0` garantiza que la
+/// corrección conserva el momento.
+fn solve_dihedral(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, alpha: f64, h: f64) {
+    let idx = [hg.i, hg.j, hg.flap_a, hg.flap_b];
+    let theta = dihedral_angle(pos, hg.i, hg.j, hg.flap_a, hg.flap_b);
+    let grad = dihedral_gradient(pos, hg.i, hg.j, hg.flap_a, hg.flap_b);
+    let mut denom = alpha / (h * h);
+    for k in 0..4 {
+        denom += w[idx[k]] * grad[k].norm_squared();
+    }
+    if denom == 0.0 {
+        return;
+    }
+    let dlambda = -(theta - hg.rest_angle) / denom;
+    for k in 0..4 {
+        let step = grad[k] * (w[idx[k]] * dlambda);
+        pos[idx[k]] += step;
+    }
+}

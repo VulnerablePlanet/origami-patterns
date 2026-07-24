@@ -194,7 +194,8 @@ fn degenerate_face_is_rejected() {
 // =========================================================================
 
 use engine::physics::{
-    dihedral_angle, elastic_energy, elastic_gradient, hinges_from_pattern, HingeKind, Material,
+    dihedral_angle, elastic_energy, elastic_gradient, hinges_from_pattern, kinetic_energy,
+    xpbd_step, Bar, HingeKind, IntegratorParams, Material,
 };
 use nalgebra::Rotation3;
 
@@ -351,4 +352,114 @@ fn energy_is_se3_invariant() {
         .collect();
     let transformed = elastic_energy(&moved, &hinges, &mat);
     assert_relative_eq!(base, transformed, epsilon = 1e-9);
+}
+
+// =========================================================================
+// 8.2 — Integrador XPBD "small steps"
+// =========================================================================
+
+fn total_momentum(state: &PhysicsState) -> Vector3<f64> {
+    let mut p = Vector3::zeros();
+    for (m, v) in state.masses.iter().zip(&state.velocities) {
+        p += v * *m;
+    }
+    p
+}
+
+#[test]
+fn linear_momentum_is_conserved() {
+    // Sin fuerzas externas, sin anclajes: cada corrección de constraint cumple
+    // Σ m·Δx = 0, así que el momento lineal total se conserva exactamente.
+    let cp = square_split_diagonal();
+    let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+    let hinges = hinges_from_pattern(&cp).unwrap();
+    let mat = Material::default();
+    // Perturbación (energía) + velocidades iniciales (momento no nulo).
+    state.positions[1].coords[2] = 0.2;
+    state.velocities[0] = Vector3::new(0.1, -0.05, 0.0);
+    state.velocities[2] = Vector3::new(-0.03, 0.02, 0.07);
+    let p0 = total_momentum(&state);
+
+    let params = IntegratorParams {
+        dt: 1.0 / 60.0,
+        substeps: 10,
+    };
+    for _ in 0..50 {
+        xpbd_step(&mut state, &hinges, &mat, &params, &[]);
+    }
+    let p1 = total_momentum(&state);
+    assert_relative_eq!(p1.x, p0.x, epsilon = 1e-9);
+    assert_relative_eq!(p1.y, p0.y, epsilon = 1e-9);
+    assert_relative_eq!(p1.z, p0.z, epsilon = 1e-9);
+}
+
+#[test]
+fn mechanical_energy_does_not_grow() {
+    // Liberado desde reposo en un estado de alta energía potencial: la energía
+    // mecánica total (cinética + elástica) permanece acotada por la inicial —
+    // el integrador no INYECTA energía (estabilidad de small-steps).
+    let mut state = folded_split_state();
+    let hinges = hinges_from_pattern(&square_split_diagonal()).unwrap();
+    let mat = Material::default();
+    let e0 = kinetic_energy(&state) + elastic_energy(&state, &hinges, &mat);
+
+    let params = IntegratorParams {
+        dt: 1.0 / 120.0,
+        substeps: 10,
+    };
+    let mut max_e: f64 = e0;
+    for _ in 0..300 {
+        xpbd_step(&mut state, &hinges, &mat, &params, &[]);
+        let e = kinetic_energy(&state) + elastic_energy(&state, &hinges, &mat);
+        assert!(e.is_finite(), "energía no finita");
+        max_e = max_e.max(e);
+    }
+    assert!(
+        max_e <= e0 * (1.0 + 1e-3),
+        "la energía creció: {max_e} > {e0}"
+    );
+}
+
+#[test]
+fn single_bar_oscillator_matches_analytic_frequency() {
+    // Barra entre un nodo FIJO y una masa m, desplazada una amplitud pequeña a
+    // lo largo del eje: oscilador armónico de frecuencia ω = √(k/m), periodo
+    // T = 2π·√(m/k). Medimos el periodo del semiciclo (mínimo de la posición).
+    let k = 1.0;
+    let m = 1.0;
+    let amp = 0.01;
+    let mut state = PhysicsState {
+        positions: vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0 + amp, 0.0, 0.0)],
+        velocities: vec![Vector3::zeros(); 2],
+        masses: vec![1.0, m],
+        bars: vec![Bar {
+            i: 0,
+            j: 1,
+            rest_length: 1.0,
+        }],
+    };
+    let mat = Material {
+        k_stretch: k,
+        k_bend: 1.0,
+        k_fold: 1.0,
+    };
+    let pinned = [true, false];
+    let dt = 0.01;
+    let params = IntegratorParams { dt, substeps: 1 };
+
+    let mut xs = Vec::new();
+    for _ in 0..800 {
+        xpbd_step(&mut state, &[], &mat, &params, &pinned);
+        xs.push(state.positions[1].x);
+    }
+    // El mínimo de x ocurre en el semiperiodo (extremo opuesto de la oscilación).
+    let imin = xs
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
+        .unwrap()
+        .0;
+    let measured_period = 2.0 * (imin as f64 + 1.0) * dt;
+    let analytic_period = 2.0 * std::f64::consts::PI * (m / k).sqrt();
+    assert_relative_eq!(measured_period, analytic_period, epsilon = 0.02);
 }
