@@ -106,12 +106,17 @@ version = "0.18"
 default-features = false
 features = ["multi_threaded"]
 
-# WASM: backend de render WebGL2, imprescindible para pintar en el navegador
-# (sin backend de render wasm no dibuja nada). No lleva `multi_threaded`.
+# WASM: backend de render WebGPU (Fase 8, prueba web). Se eligió WebGPU sobre
+# WebGL2 porque los GIZMOS de Bevy 0.18 no se dibujaban bajo WebGL2 en el
+# navegador (mallas 3D y egui sí; el editor 2D es 100% gizmos → salía vacío);
+# WebGPU renderiza gizmos con seguridad y prioriza rendimiento. En 2026 el
+# soporte de navegador es amplio (Chrome/Edge/Firefox/Safari por defecto), a
+# costa de exigir un navegador con WebGPU. Ver research/ y ADR-0006/0007.
+# No lleva `multi_threaded`.
 [target.'cfg(target_arch = "wasm32")'.dependencies.bevy]
 version = "0.18"
 default-features = false
-features = ["webgl2"]
+features = ["webgpu"]
 
 # `data` arrastra `rand 0.8` → `getrandom 0.2`, que en wasm32-unknown-unknown
 # no compila sin declarar backend explícito. El feature "js" delega en
@@ -122,7 +127,7 @@ features = ["webgl2"]
 getrandom = { version = "0.2", features = ["js"] }
 # Persistencia y export en el navegador (6.5): localStorage para el
 # autoguardado y Blob+anchor para descargar FOLD/SVG/proyecto. Ya están en
-# el árbol vía bevy webgl2; aquí solo se activan las APIs concretas.
+# el árbol vía bevy (wasm); aquí solo se activan las APIs concretas.
 wasm-bindgen = "0.2"
 js-sys = "0.3"
 web-sys = { version = "0.3", features = [
