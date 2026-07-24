@@ -188,3 +188,167 @@ fn degenerate_face_is_rejected() {
     });
     assert!(PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).is_err());
 }
+
+// =========================================================================
+// 8.1 — Energías discretas y sus gradientes analíticos
+// =========================================================================
+
+use engine::physics::{
+    dihedral_angle, elastic_energy, elastic_gradient, hinges_from_pattern, HingeKind, Material,
+};
+use nalgebra::Rotation3;
+
+/// Gradiente por diferencias finitas centrales de una energía dada como función
+/// de las posiciones — el oráculo independiente del gradiente analítico.
+fn fd_gradient(f: &dyn Fn(&[Point3<f64>]) -> f64, x: &[Point3<f64>], h: f64) -> Vec<Vector3<f64>> {
+    let mut g = vec![Vector3::zeros(); x.len()];
+    for (n, gn) in g.iter_mut().enumerate() {
+        let mut comp = [0.0_f64; 3];
+        for (a, c) in comp.iter_mut().enumerate() {
+            let mut xp = x.to_vec();
+            let mut xm = x.to_vec();
+            xp[n].coords[a] += h;
+            xm[n].coords[a] -= h;
+            *c = (f(&xp) - f(&xm)) / (2.0 * h);
+        }
+        *gn = Vector3::new(comp[0], comp[1], comp[2]);
+    }
+    g
+}
+
+/// Config plegada genérica de `square_split_diagonal`: levanta los dos flaps de
+/// la bisagra fuera del plano (asimétrico, para no caer en casos especiales).
+/// Dobla la bisagra Y estira las barras que tocan los flaps.
+fn folded_split_state() -> PhysicsState {
+    let cp = square_split_diagonal();
+    let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+    state.positions[1].coords[2] = 0.3;
+    state.positions[3].coords[2] = -0.2;
+    state
+}
+
+#[test]
+fn dihedral_angle_is_zero_when_flat() {
+    // Bisagra i=0,j=1 (arista), flaps k=2 (izq), l=3 (der), todo plano.
+    let flat = vec![
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+        Point3::new(0.0, -1.0, 0.0),
+    ];
+    assert_relative_eq!(dihedral_angle(&flat, 0, 1, 2, 3), 0.0, epsilon = 1e-12);
+}
+
+#[test]
+fn dihedral_angle_of_right_angle_fold() {
+    // Flap der rotado 90° sobre la arista (eje x): de (0,-1,0) a (0,0,-1).
+    let bent = vec![
+        Point3::new(0.0, 0.0, 0.0),
+        Point3::new(1.0, 0.0, 0.0),
+        Point3::new(0.0, 1.0, 0.0),
+        Point3::new(0.0, 0.0, -1.0),
+    ];
+    assert_relative_eq!(
+        dihedral_angle(&bent, 0, 1, 2, 3).abs(),
+        std::f64::consts::FRAC_PI_2,
+        epsilon = 1e-9
+    );
+}
+
+#[test]
+fn square_yields_one_bending_hinge_on_the_diagonal() {
+    // La cara cuadrada triangula en abanico: la diagonal (0,2) NO es crease →
+    // bisagra de FLEXIÓN.
+    let hinges = hinges_from_pattern(&unit_square()).unwrap();
+    assert_eq!(hinges.len(), 1);
+    let h = hinges[0];
+    assert_eq!((h.i, h.j), (0, 2));
+    assert_eq!((h.flap_a, h.flap_b), (1, 3));
+    assert_eq!(h.kind, HingeKind::Bending);
+    assert_relative_eq!(h.rest_angle, 0.0, epsilon = 1e-12);
+}
+
+#[test]
+fn split_diagonal_yields_one_fold_hinge() {
+    // Misma geometría, pero (0,2) ES una crease Valley → bisagra de PLIEGUE.
+    let hinges = hinges_from_pattern(&square_split_diagonal()).unwrap();
+    assert_eq!(hinges.len(), 1);
+    let h = hinges[0];
+    assert_eq!((h.i, h.j), (0, 2));
+    assert_eq!((h.flap_a, h.flap_b), (1, 3));
+    assert_eq!(h.kind, HingeKind::Fold);
+}
+
+#[test]
+fn stretch_gradient_matches_finite_differences() {
+    // Solo barras (sin bisagras): aísla la energía de estiramiento.
+    let state = folded_split_state();
+    let hinges = [];
+    let mat = Material::default();
+    let analytic = elastic_gradient(&state, &hinges, &mat);
+    let energy_of = |x: &[Point3<f64>]| {
+        let mut s = state.clone();
+        s.positions = x.to_vec();
+        elastic_energy(&s, &hinges, &mat)
+    };
+    let numeric = fd_gradient(&energy_of, &state.positions, 1e-6);
+    for (a, n) in analytic.iter().zip(numeric.iter()) {
+        assert_relative_eq!(a.x, n.x, epsilon = 1e-6);
+        assert_relative_eq!(a.y, n.y, epsilon = 1e-6);
+        assert_relative_eq!(a.z, n.z, epsilon = 1e-6);
+    }
+}
+
+#[test]
+fn elastic_gradient_matches_finite_differences() {
+    // Estiramiento + pliegue juntos, sobre una config plegada.
+    let state = folded_split_state();
+    let hinges = hinges_from_pattern(&square_split_diagonal()).unwrap();
+    let mat = Material::default();
+    let analytic = elastic_gradient(&state, &hinges, &mat);
+    let energy_of = |x: &[Point3<f64>]| {
+        let mut s = state.clone();
+        s.positions = x.to_vec();
+        elastic_energy(&s, &hinges, &mat)
+    };
+    let numeric = fd_gradient(&energy_of, &state.positions, 1e-6);
+    for (a, n) in analytic.iter().zip(numeric.iter()) {
+        assert_relative_eq!(a.x, n.x, epsilon = 1e-6);
+        assert_relative_eq!(a.y, n.y, epsilon = 1e-6);
+        assert_relative_eq!(a.z, n.z, epsilon = 1e-6);
+    }
+}
+
+#[test]
+fn net_force_is_zero_at_flat_rest_state() {
+    // En el estado plano: barras a su longitud de reposo, bisagras a ángulo 0.
+    // La fuerza interna neta (−gradiente) es cero en todos los nodos.
+    let cp = square_split_diagonal();
+    let state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+    let hinges = hinges_from_pattern(&cp).unwrap();
+    let grad = elastic_gradient(&state, &hinges, &Material::default());
+    for g in &grad {
+        assert!(g.norm() < 1e-12, "fuerza residual en reposo: {}", g.norm());
+    }
+}
+
+#[test]
+fn energy_is_se3_invariant() {
+    // La energía depende solo de longitudes y ángulos diédricos: invariante bajo
+    // rotación + traslación rígidas.
+    let state = folded_split_state();
+    let hinges = hinges_from_pattern(&square_split_diagonal()).unwrap();
+    let mat = Material::default();
+    let base = elastic_energy(&state, &hinges, &mat);
+
+    let r = Rotation3::from_euler_angles(0.3, -0.7, 1.1);
+    let t = Vector3::new(2.5, -1.0, 4.2);
+    let mut moved = state.clone();
+    moved.positions = state
+        .positions
+        .iter()
+        .map(|p| Point3::from(r * p.coords + t))
+        .collect();
+    let transformed = elastic_energy(&moved, &hinges, &mat);
+    assert_relative_eq!(base, transformed, epsilon = 1e-9);
+}

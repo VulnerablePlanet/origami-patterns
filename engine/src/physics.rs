@@ -176,3 +176,282 @@ fn polygon_area(cp: &CreasePattern, vertices: &[VertexId]) -> f64 {
     }
     0.5 * a.abs()
 }
+
+// ===========================================================================
+// 8.1 — Energías discretas y sus gradientes analíticos (ADR-0007)
+// ===========================================================================
+//
+// Dos energías cuadráticas, cada una con gradiente ANALÍTICO (la fuerza es su
+// negativo). El gradiente se certifica contra diferencias finitas centrales
+// (oráculo independiente); en el estado natural (plano) la fuerza neta es cero;
+// y la energía es invariante SE(3) por depender solo de longitudes y ángulos
+// diédricos. Sin integración todavía — eso es 8.2.
+
+/// Tipo de bisagra diédrica.
+///
+/// - `Fold`: una crease Montaña/Valle. En 8.2 se ACTUARÁ su ángulo de reposo
+///   hacia `target_angle`; aquí su reposo es el plano (0), como el resto.
+/// - `Bending`: rigidez de panel — una diagonal de triangulación (introducida
+///   al triangular una cara de >3 lados) o una crease `Flat`. Reposo plano
+///   permanente; resiste doblar un panel que debería quedarse recto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HingeKind {
+    Fold,
+    Bending,
+}
+
+/// Bisagra diédrica: una arista compartida `(i, j)` por dos triángulos con
+/// ápices `flap_a`, `flap_b`. La energía penaliza `(θ − rest_angle)²`, donde θ
+/// es el ángulo diédrico. El signo de θ lo fija el orden de los flaps
+/// (determinista, `flap_a < flap_b`); reconciliarlo con la convención valle +
+/// / montaña − es trabajo de la ACTUACIÓN (8.2), aquí irrelevante porque el
+/// reposo es 0 y la energía es par en θ.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Hinge {
+    pub i: VertexId,
+    pub j: VertexId,
+    pub flap_a: VertexId,
+    pub flap_b: VertexId,
+    /// Ángulo diédrico de reposo (0 en el estado plano de referencia).
+    pub rest_angle: f64,
+    /// Ángulo objetivo del pliegue (de `target_fold_angle` de la crease para
+    /// `Fold`; 0 para `Bending`). No lo usa la energía de 8.1 — lo consumirá la
+    /// actuación de 8.2.
+    pub target_angle: f64,
+    pub kind: HingeKind,
+}
+
+impl Hinge {
+    /// Rigidez de esta bisagra según su tipo.
+    pub fn stiffness(&self, mat: &Material) -> f64 {
+        match self.kind {
+            HingeKind::Fold => mat.k_fold,
+            HingeKind::Bending => mat.k_bend,
+        }
+    }
+}
+
+/// Rigideces del material (coeficientes de las energías cuadráticas). El orden
+/// natural del papel: las barras muy rígidas (casi inextensible → sostiene la
+/// isometría de 8.3), los paneles rígidos, los pliegues blandos.
+#[derive(Debug, Clone, Copy)]
+pub struct Material {
+    pub k_stretch: f64,
+    pub k_bend: f64,
+    pub k_fold: f64,
+}
+
+impl Default for Material {
+    fn default() -> Self {
+        Self {
+            k_stretch: 100.0,
+            k_bend: 10.0,
+            k_fold: 1.0,
+        }
+    }
+}
+
+/// Extrae las bisagras diédricas del CP: triangula cada cara en abanico y toma
+/// cada arista compartida por DOS triángulos como una bisagra de 4 vértices.
+///
+/// Clasificación: una arista que es una crease Montaña/Valle es `Fold`; una
+/// diagonal introducida por la triangulación o una crease `Flat` es `Bending`.
+/// Las aristas de borde (un solo triángulo) y los cortes kirigami (labios de
+/// vértices distintos) no producen bisagra. El reposo se toma del estado plano
+/// (0 para todas). Determinista: caras en orden, aristas por `BTreeMap`, flaps
+/// ordenados.
+pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsError> {
+    let n = cp.vertices.len();
+    for (fi, face) in cp.faces.iter().enumerate() {
+        if face.vertices.len() < 3 {
+            return Err(PhysicsError::DegenerateFace { face: fi });
+        }
+        if let Some(&v) = face.vertices.iter().find(|&&v| v >= n) {
+            return Err(PhysicsError::VertexOutOfRange { vertex: v });
+        }
+    }
+
+    // Asignación de las creases por par de extremos (para clasificar Fold vs
+    // Bending). Solo importan las creases que son plegables o `Flat`.
+    use crate::cp::CreaseAssignment;
+    let mut assignment_of: std::collections::HashMap<(VertexId, VertexId), CreaseAssignment> =
+        std::collections::HashMap::new();
+    for c in &cp.creases {
+        assignment_of.insert((c.v0.min(c.v1), c.v0.max(c.v1)), c.assignment);
+    }
+    let target_of = |i: VertexId, j: VertexId| -> f64 {
+        cp.creases
+            .iter()
+            .find(|c| (c.v0.min(c.v1), c.v0.max(c.v1)) == (i.min(j), i.max(j)))
+            .map(|c| c.target_fold_angle)
+            .unwrap_or(0.0)
+    };
+
+    // Triangulación en abanico y recolección de (arista → ápices). El ápice de
+    // una arista de un triángulo es su tercer vértice.
+    let mut apexes: std::collections::BTreeMap<(VertexId, VertexId), Vec<VertexId>> =
+        std::collections::BTreeMap::new();
+    for face in &cp.faces {
+        let v = &face.vertices;
+        for t in 1..v.len() - 1 {
+            let tri = [v[0], v[t], v[t + 1]];
+            for e in 0..3 {
+                let (a, b, apex) = (tri[e], tri[(e + 1) % 3], tri[(e + 2) % 3]);
+                if a != b {
+                    apexes.entry((a.min(b), a.max(b))).or_default().push(apex);
+                }
+            }
+        }
+    }
+
+    let flat: Vec<Point3<f64>> = cp
+        .vertices
+        .iter()
+        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
+        .collect();
+
+    let mut hinges = Vec::new();
+    for ((i, j), aps) in apexes {
+        if aps.len() != 2 {
+            continue; // borde (1) o no-manifold (>2): sin bisagra.
+        }
+        let assignment = assignment_of.get(&(i, j)).copied();
+        let kind = match assignment {
+            Some(a) if a.is_fold() => HingeKind::Fold,
+            Some(CreaseAssignment::Cut) => continue, // corte: papel separado.
+            _ => HingeKind::Bending, // diagonal introducida o crease Flat.
+        };
+        let (flap_a, flap_b) = (aps[0].min(aps[1]), aps[0].max(aps[1]));
+        let rest_angle = dihedral_angle(&flat, i, j, flap_a, flap_b);
+        let target_angle = if kind == HingeKind::Fold {
+            target_of(i, j)
+        } else {
+            0.0
+        };
+        hinges.push(Hinge {
+            i,
+            j,
+            flap_a,
+            flap_b,
+            rest_angle,
+            target_angle,
+            kind,
+        });
+    }
+    Ok(hinges)
+}
+
+/// Ángulo diédrico de la bisagra de arista `(i, j)` con flaps `k`, `l`, sobre
+/// unas posiciones 3D. Convención: 0 cuando los dos triángulos son coplanares
+/// con normales acordes (estado plano). Robusto vía `atan2`; devuelve 0 si un
+/// triángulo degenera (nunca NaN silencioso).
+pub fn dihedral_angle(
+    positions: &[Point3<f64>],
+    i: VertexId,
+    j: VertexId,
+    k: VertexId,
+    l: VertexId,
+) -> f64 {
+    let e = positions[j] - positions[i];
+    let len = e.norm();
+    if len == 0.0 {
+        return 0.0;
+    }
+    // Normales con la convención "plano = 0": ambas apuntan al mismo lado
+    // cuando el papel está plano (los flaps quedan a lados opuestos de la
+    // arista, así que la segunda normal invierte el orden del producto).
+    let n_a = e.cross(&(positions[k] - positions[i]));
+    let n_b = (positions[l] - positions[i]).cross(&e);
+    let cos = n_a.dot(&n_b);
+    let sin = n_a.cross(&n_b).dot(&e) / len;
+    if cos == 0.0 && sin == 0.0 {
+        return 0.0;
+    }
+    sin.atan2(cos)
+}
+
+/// Gradiente del ángulo diédrico respecto de las posiciones de los cuatro
+/// vértices `[∇i, ∇j, ∇k, ∇l]` (formulación estándar de Discrete Shells /
+/// Bridson). El reparto por los extremos de la arista usa la proyección de cada
+/// ápice sobre la recta de la arista, lo que garantiza invariancia por
+/// traslación (Σ∇ = 0) por construcción.
+fn dihedral_gradient(
+    positions: &[Point3<f64>],
+    i: VertexId,
+    j: VertexId,
+    k: VertexId,
+    l: VertexId,
+) -> [Vector3<f64>; 4] {
+    let e = positions[j] - positions[i];
+    let len = e.norm();
+    let n_a = e.cross(&(positions[k] - positions[i]));
+    let n_b = (positions[l] - positions[i]).cross(&e);
+    let na2 = n_a.norm_squared();
+    let nb2 = n_b.norm_squared();
+    if len == 0.0 || na2 == 0.0 || nb2 == 0.0 {
+        return [Vector3::zeros(); 4];
+    }
+    // Magnitud del gradiente del ápice = inversa de su altura sobre la arista:
+    // (L / |n|²)·n = (1/altura)·n̂. El SIGNO es NEGATIVO en esta convención de θ:
+    // mover el ápice a lo largo de +n̂ DISMINUYE el ángulo diédrico (verificado
+    // analíticamente: con la arista en x̂ y el flap a +ŷ, subir el ápice lleva
+    // θ = atan2(1, δ) por debajo de π/2). Negar los cuatro componentes preserva
+    // la invariancia por traslación (Σ∇ = 0).
+    let g_a = n_a * (len / na2);
+    let g_b = n_b * (len / nb2);
+    // Proyección fraccional de cada ápice sobre la arista (0 en i, 1 en j).
+    let l2 = len * len;
+    let t_k = (positions[k] - positions[i]).dot(&e) / l2;
+    let t_l = (positions[l] - positions[i]).dot(&e) / l2;
+    let grad_i = g_a * (1.0 - t_k) + g_b * (1.0 - t_l);
+    let grad_j = g_a * t_k + g_b * t_l;
+    [grad_i, grad_j, -g_a, -g_b]
+}
+
+/// Energía elástica total: estiramiento de barras + flexión/pliegue de
+/// bisagras. Ambas cuadráticas alrededor del reposo.
+pub fn elastic_energy(state: &PhysicsState, hinges: &[Hinge], mat: &Material) -> f64 {
+    let mut energy = 0.0;
+    for b in &state.bars {
+        let len = (state.positions[b.j] - state.positions[b.i]).norm();
+        let d = len - b.rest_length;
+        energy += 0.5 * mat.k_stretch * d * d;
+    }
+    for h in hinges {
+        let theta = dihedral_angle(&state.positions, h.i, h.j, h.flap_a, h.flap_b);
+        let d = theta - h.rest_angle;
+        energy += 0.5 * h.stiffness(mat) * d * d;
+    }
+    energy
+}
+
+/// Gradiente de [`elastic_energy`] respecto de cada posición nodal (la FUERZA
+/// interna es su negativo). Analítico; se certifica contra diferencias finitas.
+pub fn elastic_gradient(
+    state: &PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+) -> Vec<Vector3<f64>> {
+    let mut grad = vec![Vector3::zeros(); state.positions.len()];
+    for b in &state.bars {
+        let d3 = state.positions[b.j] - state.positions[b.i];
+        let len = d3.norm();
+        if len == 0.0 {
+            continue;
+        }
+        // ∂E/∂x_j = k·(L − L0)·(d3/L); ∂E/∂x_i el opuesto.
+        let f = d3 * (mat.k_stretch * (len - b.rest_length) / len);
+        grad[b.j] += f;
+        grad[b.i] -= f;
+    }
+    for h in hinges {
+        let theta = dihedral_angle(&state.positions, h.i, h.j, h.flap_a, h.flap_b);
+        let dtheta = dihedral_gradient(&state.positions, h.i, h.j, h.flap_a, h.flap_b);
+        let coeff = h.stiffness(mat) * (theta - h.rest_angle);
+        grad[h.i] += dtheta[0] * coeff;
+        grad[h.j] += dtheta[1] * coeff;
+        grad[h.flap_a] += dtheta[2] * coeff;
+        grad[h.flap_b] += dtheta[3] * coeff;
+    }
+    grad
+}
