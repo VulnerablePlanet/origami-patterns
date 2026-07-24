@@ -152,13 +152,14 @@ en el visor 3D). Modelo **barra-bisagra compliant proyectado** (ADR-0007):
 - **Desarrollabilidad** por métrica rígida; el defecto angular es el CERTIFICADO
   (isometría → defecto 0; detecta el estiramiento).
 - **Límite rígido**: el modo cuasi-estático converge a `bar_hinge_solve`.
-- **Colisión continua (CCD)** por avance conservativo (ACCD) + broad-phase de
-  AABB barrido: caza el *tunneling* que los chequeos estáticos pierden, sin
-  falsos negativos; el arrastre se protege con CCD y nunca penetra.
+- **Colisión continua (CCD)** por avance conservativo (ACCD) + broad-phase por
+  **BVH** de AABB barrido (equivalente a fuerza bruta, O(n²)→~O(n log n)): caza el
+  *tunneling* que los chequeos estáticos pierden, sin falsos negativos; el arrastre
+  se protege con CCD y nunca penetra.
 
-45 tests (`engine/tests/physics_test.rs`, `ccd_test.rs`). Límites v1 declarados
-en el ADR: contacto sin fricción, broad-phase O(n²) (BVH pendiente), verificación
-wasm en CI.
+46 tests (`engine/tests/physics_test.rs`, `ccd_test.rs`). Límites v1 declarados
+en el ADR: contacto sin fricción. El backend web es **WebGPU** (los gizmos del
+editor 2D no se renderizan bajo WebGL2).
 
 ## Pila completa en local (visor + IA + base de datos)
 

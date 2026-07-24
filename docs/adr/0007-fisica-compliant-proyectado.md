@@ -103,7 +103,9 @@
   (fuera del `cargo test`); el código añadido es Rust puro sin dependencias de
   plataforma (nalgebra, ya en el árbol wasm del engine), así que el riesgo es
   bajo, pero la verificación queda para CI.
-- **Límite de rendimiento (para una fase posterior):** el broad-phase de la CCD es
-  todos-contra-todos O(n²) con culling por AABB barrido — correcto pero no
-  escalable; el BVH es la aceleración pendiente (no cambia el resultado, solo el
-  coste).
+- **Rendimiento del broad-phase (8.8):** se reemplazó el todos-contra-todos O(n²)
+  por un **BVH** de AABB barrido (median-split determinista; la query filtra cada
+  hoja por su AABB individual). Certificado por EQUIVALENCIA: `broad_phase_candidates`
+  devuelve EXACTAMENTE los mismos pares que la fuerza bruta (test-oráculo con el
+  Miura barriendo de plano a plegado) — acelera O(n²)→~O(n log n) sin cambiar el
+  resultado.

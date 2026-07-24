@@ -6,13 +6,15 @@
 
 use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
 use engine::ccd::{
-    collision_mesh, edge_edge_toi, first_time_of_impact, vertex_face_toi, CcdParams, CcdResult,
+    broad_phase_candidates, collision_mesh, edge_edge_toi, first_time_of_impact, vertex_face_toi,
+    CcdParams, CcdResult,
 };
 use engine::collision::{moller_intersect, IntersectResult};
 use engine::cp::{CreasePattern, Face, Vertex};
 use nalgebra::{Point2, Point3};
 
 const SINGLE_VERTEX_MIURA: &str = include_str!("fixtures/single_vertex_miura.json");
+const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
 
 fn p(x: f64, y: f64, z: f64) -> Point3<f64> {
     Point3::new(x, y, z)
@@ -347,5 +349,83 @@ fn legitimate_fold_step_does_not_self_collide() {
     assert_eq!(
         first_time_of_impact(&mesh, x0, x1, &CcdParams::default()),
         CcdResult::Safe
+    );
+}
+
+// =========================================================================
+// 8.8 — Broad-phase por BVH: equivalencia con la fuerza bruta
+// =========================================================================
+
+/// AABB barrido de un conjunto de vértices, calculado A MANO (oráculo
+/// independiente del BVH).
+fn brute_box(idxs: &[usize], x0: &[Point3<f64>], x1: &[Point3<f64>]) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for &i in idxs {
+        for q in [&x0[i], &x1[i]] {
+            for a in 0..3 {
+                lo[a] = lo[a].min(q[a]);
+                hi[a] = hi[a].max(q[a]);
+            }
+        }
+    }
+    (lo, hi)
+}
+
+fn brute_overlap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3])) -> bool {
+    (0..3).all(|k| a.0[k] <= b.1[k] && b.0[k] <= a.1[k])
+}
+
+/// Pares candidatos por FUERZA BRUTA (todos-contra-todos), independiente del BVH.
+#[allow(clippy::type_complexity)]
+fn brute_candidates(
+    mesh: &engine::ccd::CollisionMesh,
+    x0: &[Point3<f64>],
+    x1: &[Point3<f64>],
+) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+    let tri_boxes: Vec<_> = mesh.triangles.iter().map(|t| brute_box(t, x0, x1)).collect();
+    let edge_boxes: Vec<_> = mesh.edges.iter().map(|e| brute_box(e, x0, x1)).collect();
+    let mut vf = Vec::new();
+    for v in 0..x0.len() {
+        let vb = brute_box(&[v], x0, x1);
+        for (ti, t) in mesh.triangles.iter().enumerate() {
+            if !t.contains(&v) && brute_overlap(&vb, &tri_boxes[ti]) {
+                vf.push((v, ti));
+            }
+        }
+    }
+    let mut ee = Vec::new();
+    for i in 0..mesh.edges.len() {
+        for j in (i + 1)..mesh.edges.len() {
+            let (e1, e2) = (mesh.edges[i], mesh.edges[j]);
+            if !(e1.contains(&e2[0]) || e1.contains(&e2[1])) && brute_overlap(&edge_boxes[i], &edge_boxes[j]) {
+                ee.push((i, j));
+            }
+        }
+    }
+    vf.sort_unstable();
+    ee.sort_unstable();
+    (vf, ee)
+}
+
+#[test]
+fn bvh_broad_phase_matches_brute_force() {
+    // Sobre el Miura barriendo de plano a plegado (AABB grandes, muchos pares),
+    // el BVH devuelve EXACTAMENTE los mismos candidatos que la fuerza bruta:
+    // acelera O(n²)→O(n log n) sin cambiar el conjunto.
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let mesh = collision_mesh(&cp);
+    let x0 = &traj.frames[0].positions;
+    let x1 = &traj.frames.last().unwrap().positions;
+
+    let (bvh_vf, bvh_ee) = broad_phase_candidates(&mesh, x0, x1);
+    let (bf_vf, bf_ee) = brute_candidates(&mesh, x0, x1);
+
+    assert_eq!(bvh_vf, bf_vf, "los pares VF del BVH difieren de la fuerza bruta");
+    assert_eq!(bvh_ee, bf_ee, "los pares EE del BVH difieren de la fuerza bruta");
+    assert!(
+        !bvh_vf.is_empty() || !bvh_ee.is_empty(),
+        "el caso debe generar candidatos (si no, el test es vacío)"
     );
 }

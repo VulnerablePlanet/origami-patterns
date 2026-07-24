@@ -319,51 +319,240 @@ pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
     CollisionMesh { triangles, edges }
 }
 
-/// AABB barrido de un conjunto de vértices: la caja que engloba sus posiciones
-/// en `x0` y en `x1`. `None` si el conjunto está vacío.
-fn swept_aabb(indices: &[VertexId], x0: &[Point3<f64>], x1: &[Point3<f64>]) -> ([f64; 3], [f64; 3]) {
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for &i in indices {
-        for pos in [&x0[i], &x1[i]] {
-            for a in 0..3 {
-                lo[a] = lo[a].min(pos[a]);
-                hi[a] = hi[a].max(pos[a]);
+/// Caja alineada a ejes.
+#[derive(Debug, Clone, Copy)]
+struct Aabb {
+    lo: [f64; 3],
+    hi: [f64; 3],
+}
+
+impl Aabb {
+    fn empty() -> Self {
+        Aabb {
+            lo: [f64::INFINITY; 3],
+            hi: [f64::NEG_INFINITY; 3],
+        }
+    }
+
+    /// AABB BARRIDO de un conjunto de vértices: engloba sus posiciones en `x0` y
+    /// en `x1` (toda la trayectoria lineal del subpaso).
+    fn swept(indices: &[VertexId], x0: &[Point3<f64>], x1: &[Point3<f64>]) -> Self {
+        let mut b = Aabb::empty();
+        for &i in indices {
+            for pos in [&x0[i], &x1[i]] {
+                for a in 0..3 {
+                    b.lo[a] = b.lo[a].min(pos[a]);
+                    b.hi[a] = b.hi[a].max(pos[a]);
+                }
+            }
+        }
+        b
+    }
+
+    fn union(&self, o: &Aabb) -> Aabb {
+        let mut r = *self;
+        for a in 0..3 {
+            r.lo[a] = r.lo[a].min(o.lo[a]);
+            r.hi[a] = r.hi[a].max(o.hi[a]);
+        }
+        r
+    }
+
+    /// ¿Solapan (inflados por `margin`)? El solapamiento es NECESARIO para que las
+    /// primitivas se toquen durante el barrido: descartar los no-solapados nunca
+    /// pierde una colisión.
+    fn overlaps(&self, o: &Aabb, margin: f64) -> bool {
+        (0..3).all(|k| self.lo[k] - margin <= o.hi[k] && o.lo[k] - margin <= self.hi[k])
+    }
+
+    fn centroid(&self, axis: usize) -> f64 {
+        0.5 * (self.lo[axis] + self.hi[axis])
+    }
+
+    fn longest_axis(&self) -> usize {
+        let ext = [
+            self.hi[0] - self.lo[0],
+            self.hi[1] - self.lo[1],
+            self.hi[2] - self.lo[2],
+        ];
+        let mut a = 0;
+        if ext[1] > ext[a] {
+            a = 1;
+        }
+        if ext[2] > ext[a] {
+            a = 2;
+        }
+        a
+    }
+}
+
+/// Nodo de BVH: HOJA si `count > 0` (rango `[start, start+count)` en `order`),
+/// INTERNO si `count == 0` (hijos `left`/`right`).
+#[derive(Clone, Copy)]
+struct BvhNode {
+    aabb: Aabb,
+    left: usize,
+    right: usize,
+    start: usize,
+    count: usize,
+}
+
+const BVH_LEAF: usize = 4;
+
+/// BVH sobre un conjunto de AABB: median-split DETERMINISTA por centroide en el
+/// eje más largo. Acelera el broad-phase de O(n²) a ~O(n log n) SIN cambiar el
+/// conjunto de pares — la query filtra cada hoja por su AABB individual, así que
+/// devuelve exactamente lo mismo que un barrido por fuerza bruta.
+struct Bvh {
+    nodes: Vec<BvhNode>,
+    order: Vec<usize>,
+}
+
+impl Bvh {
+    fn build(boxes: &[Aabb]) -> Bvh {
+        let mut order: Vec<usize> = (0..boxes.len()).collect();
+        let mut nodes = Vec::new();
+        if !boxes.is_empty() {
+            Bvh::build_node(&mut nodes, &mut order, boxes, 0, boxes.len());
+        }
+        Bvh { nodes, order }
+    }
+
+    fn build_node(
+        nodes: &mut Vec<BvhNode>,
+        order: &mut [usize],
+        boxes: &[Aabb],
+        start: usize,
+        end: usize,
+    ) -> usize {
+        let mut aabb = Aabb::empty();
+        for &p in &order[start..end] {
+            aabb = aabb.union(&boxes[p]);
+        }
+        let idx = nodes.len();
+        nodes.push(BvhNode {
+            aabb,
+            left: 0,
+            right: 0,
+            start,
+            count: end - start,
+        });
+        if end - start <= BVH_LEAF {
+            return idx; // hoja
+        }
+        // Partición determinista por centroide en el eje más largo (desempate por
+        // índice de primitiva, para que el árbol sea función solo del conjunto).
+        let axis = aabb.longest_axis();
+        order[start..end].sort_unstable_by(|&a, &b| {
+            boxes[a]
+                .centroid(axis)
+                .partial_cmp(&boxes[b].centroid(axis))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.cmp(&b))
+        });
+        let mid = start + (end - start) / 2;
+        let left = Bvh::build_node(nodes, order, boxes, start, mid);
+        let right = Bvh::build_node(nodes, order, boxes, mid, end);
+        nodes[idx].count = 0; // interno
+        nodes[idx].left = left;
+        nodes[idx].right = right;
+        idx
+    }
+
+    /// Añade a `out` las primitivas cuyo AABB solapa `q` (filtro exacto por hoja).
+    fn query(&self, boxes: &[Aabb], q: &Aabb, margin: f64, out: &mut Vec<usize>) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        let mut stack = vec![0usize];
+        while let Some(ni) = stack.pop() {
+            let node = self.nodes[ni];
+            if !node.aabb.overlaps(q, margin) {
+                continue;
+            }
+            if node.count > 0 {
+                for &p in &self.order[node.start..node.start + node.count] {
+                    if boxes[p].overlaps(q, margin) {
+                        out.push(p);
+                    }
+                }
+            } else {
+                stack.push(node.left);
+                stack.push(node.right);
             }
         }
     }
-    (lo, hi)
 }
 
-/// ¿Se solapan dos AABB, inflados por `margin`? El solapamiento es NECESARIO para
-/// que las primitivas se toquen durante el barrido, así que descartar los pares
-/// sin solapamiento nunca pierde una colisión.
-fn aabb_overlap(a: &([f64; 3], [f64; 3]), b: &([f64; 3], [f64; 3]), margin: f64) -> bool {
-    (0..3).all(|k| a.0[k] - margin <= b.1[k] && b.0[k] - margin <= a.1[k])
+/// Par candidato vértice–cara: `(vértice, índice de triángulo)`.
+pub type VfPair = (VertexId, usize);
+/// Par candidato arista–arista: `(índice de arista i, índice de arista j)`, `i < j`.
+pub type EePair = (usize, usize);
+
+/// Pares candidatos del broad-phase (tras filtro AABB barrido + topológico), vía
+/// BVH. Público para certificar por EQUIVALENCIA que el BVH devuelve el MISMO
+/// conjunto de pares que la fuerza bruta. Ambos vectores ORDENADOS (determinista).
+pub fn broad_phase_candidates(
+    mesh: &CollisionMesh,
+    x0: &[Point3<f64>],
+    x1: &[Point3<f64>],
+) -> (Vec<VfPair>, Vec<EePair>) {
+    let margin = 0.0;
+    let tri_boxes: Vec<Aabb> = mesh.triangles.iter().map(|t| Aabb::swept(t, x0, x1)).collect();
+    let edge_boxes: Vec<Aabb> = mesh.edges.iter().map(|e| Aabb::swept(e, x0, x1)).collect();
+    let tri_bvh = Bvh::build(&tri_boxes);
+    let edge_bvh = Bvh::build(&edge_boxes);
+
+    let mut hits = Vec::new();
+
+    // Vertex–Face: cada vértice contra los triángulos que su AABB toca, salvo los
+    // que lo contienen (adyacentes).
+    let mut vf = Vec::new();
+    for v in 0..x0.len() {
+        let vbox = Aabb::swept(&[v], x0, x1);
+        hits.clear();
+        tri_bvh.query(&tri_boxes, &vbox, margin, &mut hits);
+        for &ti in &hits {
+            if !mesh.triangles[ti].contains(&v) {
+                vf.push((v, ti));
+            }
+        }
+    }
+
+    // Edge–Edge: pares (i, j) con i < j que no comparten vértice.
+    let mut ee = Vec::new();
+    for (i, e1) in mesh.edges.iter().enumerate() {
+        hits.clear();
+        edge_bvh.query(&edge_boxes, &edge_boxes[i], margin, &mut hits);
+        for &j in &hits {
+            if j <= i {
+                continue;
+            }
+            let e2 = &mesh.edges[j];
+            if !(e1.contains(&e2[0]) || e1.contains(&e2[1])) {
+                ee.push((i, j));
+            }
+        }
+    }
+
+    vf.sort_unstable();
+    ee.sort_unstable();
+    (vf, ee)
 }
 
 /// Primer tiempo de impacto del papel entero al moverse de `x0` a `x1`.
 ///
-/// Broad-phase: AABB barrido por vértice/triángulo/arista descarta los pares que
-/// no pueden tocarse (aquí todos-contra-todos con culling — un BVH es una
-/// optimización de rendimiento para 8.8, no cambia el resultado). Narrow-phase:
-/// [`vertex_face_toi`] y [`edge_edge_toi`]. Se excluyen los pares que comparten
-/// vértice (adyacentes, no colisionan entre sí). Agregación CONSERVADORA:
-/// cualquier `Indeterminate` domina (frenar/refinar), si no el menor `toi`.
+/// Broad-phase por BVH ([`broad_phase_candidates`]) → narrow-phase
+/// ([`vertex_face_toi`] y [`edge_edge_toi`]) sobre los pares candidatos.
+/// Agregación CONSERVADORA: cualquier `Indeterminate` domina (frenar/refinar),
+/// si no el menor `toi`.
 pub fn first_time_of_impact(
     mesh: &CollisionMesh,
     x0: &[Point3<f64>],
     x1: &[Point3<f64>],
     params: &CcdParams,
 ) -> CcdResult {
-    let margin = 0.0;
-    // AABB barrido de cada triángulo y cada arista (una vez).
-    let tri_boxes: Vec<_> = mesh
-        .triangles
-        .iter()
-        .map(|t| swept_aabb(t, x0, x1))
-        .collect();
-    let edge_boxes: Vec<_> = mesh.edges.iter().map(|e| swept_aabb(e, x0, x1)).collect();
+    let (vf, ee) = broad_phase_candidates(mesh, x0, x1);
 
     let mut min_toi: Option<f64> = None;
     let mut indeterminate = false;
@@ -375,38 +564,18 @@ pub fn first_time_of_impact(
         CcdResult::Safe => {}
     };
 
-    // Vertex–Face: cada vértice contra cada triángulo que no lo contiene.
-    let n = x0.len();
-    for (ti, tri) in mesh.triangles.iter().enumerate() {
-        for v in 0..n {
-            if tri.contains(&v) {
-                continue;
-            }
-            let vbox = swept_aabb(&[v], x0, x1);
-            if !aabb_overlap(&vbox, &tri_boxes[ti], margin) {
-                continue;
-            }
-            consider(vertex_face_toi(
-                &x0[v], &x1[v], &x0[tri[0]], &x1[tri[0]], &x0[tri[1]], &x1[tri[1]], &x0[tri[2]],
-                &x1[tri[2]], params,
-            ));
-        }
+    for (v, ti) in vf {
+        let t = mesh.triangles[ti];
+        consider(vertex_face_toi(
+            &x0[v], &x1[v], &x0[t[0]], &x1[t[0]], &x0[t[1]], &x1[t[1]], &x0[t[2]], &x1[t[2]], params,
+        ));
     }
-
-    // Edge–Edge: pares de aristas que no comparten vértice.
-    for (i, e1) in mesh.edges.iter().enumerate() {
-        for (j, e2) in mesh.edges.iter().enumerate().skip(i + 1) {
-            if e1.contains(&e2[0]) || e1.contains(&e2[1]) {
-                continue;
-            }
-            if !aabb_overlap(&edge_boxes[i], &edge_boxes[j], margin) {
-                continue;
-            }
-            consider(edge_edge_toi(
-                &x0[e1[0]], &x1[e1[0]], &x0[e1[1]], &x1[e1[1]], &x0[e2[0]], &x1[e2[0]], &x0[e2[1]],
-                &x1[e2[1]], params,
-            ));
-        }
+    for (i, j) in ee {
+        let (e1, e2) = (mesh.edges[i], mesh.edges[j]);
+        consider(edge_edge_toi(
+            &x0[e1[0]], &x1[e1[0]], &x0[e1[1]], &x1[e1[1]], &x0[e2[0]], &x1[e2[0]], &x0[e2[1]],
+            &x1[e2[1]], params,
+        ));
     }
 
     if indeterminate {
