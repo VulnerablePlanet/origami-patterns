@@ -764,7 +764,7 @@ pub fn editor_draw_input(
     rotate_gesture: Res<EditorRotateGestureRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut gesture: ResMut<EditorGestureRes>,
-    mut pen: ResMut<EditorPenRes>,
+    pen: Res<EditorPenRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
@@ -786,17 +786,7 @@ pub fn editor_draw_input(
         }
         return;
     }
-    // Pluma activa: se elige ANTES de dibujar (ver el mapa del módulo).
-    // `X` (6.3) es la pluma de CORTE kirigami.
-    if keys.just_pressed(KeyCode::KeyM) {
-        pen.0 = SegmentAssignment::Mountain;
-    }
-    if keys.just_pressed(KeyCode::KeyV) {
-        pen.0 = SegmentAssignment::Valley;
-    }
-    if keys.just_pressed(KeyCode::KeyX) {
-        pen.0 = SegmentAssignment::Cut;
-    }
+    // (Las teclas de PLUMA ya NO viven aquí: ver `editor_tool_switch`.)
 
     let (camera, camera_transform) = *camera;
     let cursor = cursor_paper_point(&window, camera, camera_transform);
@@ -910,6 +900,7 @@ pub fn editor_tool_switch(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageReader<UiActionMsg>,
     mut tool: ResMut<EditorToolRes>,
+    mut pen: ResMut<EditorPenRes>,
     mut draw_gesture: ResMut<EditorGestureRes>,
     mut select_gesture: ResMut<EditorSelectGestureRes>,
     mut context_menu: ResMut<EditorContextMenuRes>,
@@ -927,14 +918,42 @@ pub fn editor_tool_switch(
     if !mode.0 {
         return;
     }
-    if keys.just_pressed(KeyCode::KeyS) {
-        requested = Some(EditorTool::Select);
-    }
-    if keys.just_pressed(KeyCode::KeyD) {
-        requested = Some(EditorTool::Draw);
-    }
-    if keys.just_pressed(KeyCode::KeyA) {
-        requested = Some(EditorTool::Axiom);
+    // Con Ctrl pulsado NINGUNA de estas teclas es un atajo de herramienta:
+    // `Ctrl+D` DUPLICA y `Ctrl+C/V` son portapapeles. Sin esta guarda, duplicar
+    // te sacaba de la herramienta Seleccionar en mitad del gesto.
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if !ctrl {
+        if keys.just_pressed(KeyCode::KeyS) {
+            requested = Some(EditorTool::Select);
+        }
+        if keys.just_pressed(KeyCode::KeyD) {
+            requested = Some(EditorTool::Draw);
+        }
+        if keys.just_pressed(KeyCode::KeyA) {
+            requested = Some(EditorTool::Axiom);
+        }
+        // PLUMA (M/V/X). Antes vivían dentro de `editor_draw_input`, GATEADAS a
+        // la herramienta Dibujar: con Seleccionar activa no hacían nada, pero los
+        // botones del panel sí cambiaban la pluma. Resultado: la pluma se quedaba
+        // «pegada» (pulsar V no la sacaba de Corte) y el arrastre hacía
+        // rubber-band cuando el usuario creía estar cortando.
+        //
+        // Elegir pluma es DECIR QUE QUIERES DIBUJAR con ella, así que además
+        // activa la herramienta Dibujar: pulsar X y arrastrar corta, sin pasos
+        // intermedios que memorizar.
+        let pen_key = if keys.just_pressed(KeyCode::KeyM) {
+            Some(SegmentAssignment::Mountain)
+        } else if keys.just_pressed(KeyCode::KeyV) {
+            Some(SegmentAssignment::Valley)
+        } else if keys.just_pressed(KeyCode::KeyX) {
+            Some(SegmentAssignment::Cut)
+        } else {
+            None
+        };
+        if let Some(p) = pen_key {
+            pen.0 = p;
+            requested = Some(EditorTool::Draw);
+        }
     }
     if let Some(t) = requested {
         if t != tool.0 {
