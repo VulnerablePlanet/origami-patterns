@@ -62,6 +62,7 @@ use crate::app::{
     ViewTransitionRes,
 };
 use crate::editor::{self, BuildFeedback};
+use crate::input_map;
 use crate::editor_validation::{self, LiveValidation};
 use editor_core::axiom_tool::{self, AxiomTool, Construction};
 use editor_core::axioms;
@@ -498,19 +499,41 @@ pub fn editor_view_input(
         return;
     };
 
-    // Zoom al cursor con la rueda (en el editor no hay plegado que la use;
-    // `fold_scroll` está gateado a 3D asentado).
+    // Rueda: con Shift PANEA en horizontal (lo pedido: mover el papel a
+    // izquierda/derecha, cómodo en trackpad); sin Shift hace zoom al cursor (en
+    // el editor no hay plegado que use la rueda: `fold_scroll` está gateado a 3D
+    // asentado). El paneo va por FRACCIÓN del ancho visible, así se siente igual
+    // a cualquier zoom.
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if scroll.delta.y != 0.0 && !ui_hover.0 {
-        let factor = crate::editor_view::ZOOM_PER_LINE.powf(f64::from(scroll.delta.y));
-        let target = cursor.unwrap_or(v.center);
-        view.0 = Some(v.zoom_at(target, factor, extent));
+        if shift {
+            let step = f64::from(scroll.delta.y)
+                * crate::editor_view::PAN_FRACTION_PER_LINE
+                * v.half_extent
+                * 2.0;
+            view.0 = Some(v.pan((-step, 0.0), extent));
+        } else {
+            let factor = crate::editor_view::ZOOM_PER_LINE.powf(f64::from(scroll.delta.y));
+            let target = cursor.unwrap_or(v.center);
+            view.0 = Some(v.zoom_at(target, factor, extent));
+        }
     }
 
-    // Paneo con MMB: re-ancla el punto agarrado bajo el cursor.
-    if buttons.just_pressed(MouseButton::Middle) && !ui_hover.0 {
+    // Paneo con MMB **o** con ESPACIO + botón izquierdo (ver
+    // `input_map::editor_pan_modifier`: Espacio reclama el LMB, que en el editor
+    // es la herramienta). Ambos re-anclan el punto agarrado bajo el cursor, así
+    // que el papel «se pega» al puntero.
+    let space_pan = input_map::editor_pan_modifier(keys.pressed(KeyCode::Space));
+    let pan_pressed =
+        buttons.pressed(MouseButton::Middle) || (space_pan && buttons.pressed(MouseButton::Left));
+    let pan_started = (buttons.just_pressed(MouseButton::Middle)
+        || (space_pan && buttons.just_pressed(MouseButton::Left))
+        || (space_pan && buttons.pressed(MouseButton::Left) && pan.0.is_none()))
+        && !ui_hover.0;
+    if pan_started {
         pan.0 = cursor;
     }
-    if buttons.pressed(MouseButton::Middle) {
+    if pan_pressed {
         if let (Some(grab), Some(now), Some(current)) = (pan.0, cursor, view.0) {
             view.0 = Some(current.pan((grab.0 - now.0, grab.1 - now.1), extent));
         }
@@ -534,10 +557,12 @@ const RULER_BAND_RATIO: f64 = 0.06;
 /// mueve; soltarla fuera del papel la elimina. Mientras hay gesto de guía,
 /// las herramientas no ven el LMB (reclamo del puntero).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn editor_guide_input(
     mode: Res<EditorModeRes>,
     transition: Res<ViewTransitionRes>,
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     ui_hover: Res<ui::UiHoverRes>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
@@ -545,6 +570,11 @@ pub fn editor_guide_input(
     mut gesture: ResMut<EditorGuideGestureRes>,
     mut history: ResMut<EditorHistoryRes>,
 ) {
+    // El paneo con Espacio reclama el LMB (ver `input_map::editor_pan_modifier`):
+    // arrastrar la vista desde la banda de regla no debe crear una guía.
+    if input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
+        return;
+    }
     use editor_core::document::GuideAxis;
     if !mode.0 || !transition.0.is_settled_2d() {
         gesture.0 = None;
@@ -675,8 +705,10 @@ pub fn editor_draw_input(
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
     // El gesto de guía (6.4) reclama el puntero: mientras exista, esta
-    // herramienta no arranca ni continúa nada con el LMB.
-    if guide_gesture.0.is_some() {
+    // herramienta no arranca ni continúa nada con el LMB. Lo MISMO vale para el
+    // paneo con Espacio (`input_map::editor_pan_modifier`): el LMB es suyo
+    // mientras dure, o dibujaríamos un trazo al arrastrar la vista.
+    if guide_gesture.0.is_some() || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
         gesture.0 = None;
         return;
     }
@@ -853,6 +885,10 @@ pub fn editor_axiom_input(
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
+    // El paneo con Espacio reclama el LMB (ver `editor_draw_input`).
+    if input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
+        return;
+    }
     if !mode.0 || tool.0 != EditorTool::Axiom || !transition.0.is_settled_2d() {
         return;
     }
@@ -979,8 +1015,9 @@ pub fn editor_select_input(
         focus,
         constraints: constraint_state,
     } = &mut state;
-    // El gesto de guía (6.4) reclama el puntero (ver editor_draw_input).
-    if guide_gesture.0.is_some() {
+    // El gesto de guía (6.4) y el paneo con Espacio reclaman el puntero (ver
+    // editor_draw_input).
+    if guide_gesture.0.is_some() || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
         gesture.0 = None;
         return;
     }

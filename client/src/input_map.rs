@@ -333,6 +333,24 @@ pub fn generate_requested(key_g_pressed: bool, already_loading: bool) -> bool {
     key_g_pressed && !already_loading
 }
 
+
+/// ¿El modificador de PANEO del editor 2D reclama el botón izquierdo?
+///
+/// En el editor el LMB es la HERRAMIENTA (traza pliegues, mueve extremos,
+/// rubber-band, guías), así que no puede panear también. `Espacio` mantenido es
+/// el estándar de facto de los editores gráficos (Photoshop, Figma, Illustrator,
+/// Inkscape, Blender): mientras está pulsado el LMB panea y NINGUNA herramienta
+/// dibuja ni selecciona; al soltarlo todo vuelve a la normalidad. No es un modo
+/// pegajoso (la Fase 5.8 retiró la herramienta «mano» justo por serlo) y
+/// funciona en trackpad, donde el botón central es inalcanzable (Fase 5.0).
+///
+/// UNA definición: la consultan tanto el paneo como las herramientas que ceden
+/// el botón. En el editor 2D `Espacio` NO colisiona con Plegar/Pausar, que está
+/// gateado a la vista 3D asentada (`fold_animation_input`).
+pub fn editor_pan_modifier(space_pressed: bool) -> bool {
+    space_pressed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -681,5 +699,14 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// GARANTIZA: `Espacio` reclama el botón izquierdo para panear y sin él las
+    /// herramientas lo conservan — el contrato que hace que dibujar y panear
+    /// convivan en el mismo botón sin modos.
+    #[test]
+    fn space_claims_the_left_button_for_panning() {
+        assert!(editor_pan_modifier(true), "con Espacio, el LMB panea");
+        assert!(!editor_pan_modifier(false), "sin Espacio, el LMB es la herramienta");
     }
 }

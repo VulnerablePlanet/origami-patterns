@@ -18,6 +18,10 @@
 
 /// Factor de zoom por línea de rueda (multiplicativo; <1 acerca).
 pub const ZOOM_PER_LINE: f64 = 0.9;
+/// Paneo por línea de rueda con Shift, como FRACCIÓN del ancho visible: así el
+/// desplazamiento se siente igual con cualquier zoom (acercado avanza poco en
+/// coordenadas de papel, alejado avanza mucho).
+pub const PAN_FRACTION_PER_LINE: f64 = 0.15;
 /// Semiextensión mínima como fracción del lado (zoom máximo 50×).
 const MIN_HALF_RATIO: f64 = 0.02;
 /// Semiextensión máxima como múltiplo del lado (alejarse hasta 1.5×).
