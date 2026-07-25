@@ -17,6 +17,7 @@
 //! (misma decisión que en 4.1, ver el test de integración de este módulo).
 
 use bevy::math::Vec3;
+use editor_core::document::GuideAxis;
 
 // ---------------------------------------------------------------------------
 // Layout de render (mismo convenio que `view_transition::flat_layout_positions`:
@@ -164,6 +165,36 @@ pub fn rotate_handle_point(paper_extent: (f64, f64), view_half_extent: f64, gap:
 }
 
 
+
+
+/// ¿Un arrastre que empieza en `p` debe crear una GUÍA, y de qué eje?
+///
+/// La banda de regla rodea el papel POR FUERA, pero deja una ZONA MUERTA pegada
+/// al borde: ahí el clic es de la HERRAMIENTA, no de la regla. Sin esa zona, un
+/// pliegue que arranca en el borde del papel —el caso más común del origami: casi
+/// todo pliegue nace en un borde o una esquina— salía convertido en guía en cuanto
+/// el cursor caía un píxel fuera. El snap ya recorta ese punto al papel, así que
+/// el trazo empieza exactamente en el borde, que es lo que el usuario pedía.
+///
+/// `None` = no es zona de regla (clic para la herramienta). Las esquinas, donde
+/// las dos bandas coinciden, también devuelven `None`: el eje sería ambiguo.
+pub fn guide_band_axis(
+    p: (f64, f64),
+    extent: (f64, f64),
+    band: f64,
+    dead_zone: f64,
+) -> Option<GuideAxis> {
+    let (w, h) = extent;
+    let in_x = (p.0 < -dead_zone && p.0 >= -band) || (p.0 > w + dead_zone && p.0 <= w + band);
+    let in_y = (p.1 < -dead_zone && p.1 >= -band) || (p.1 > h + dead_zone && p.1 <= h + band);
+    match (in_x, in_y) {
+        (true, false) => Some(GuideAxis::Vertical),
+        (false, true) => Some(GuideAxis::Horizontal),
+        _ => None,
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +267,39 @@ mod tests {
         // Redo: recupera la reasignación exacta.
         let redone = history.redo().expect("hay rama de redo").clone();
         assert_eq!(redone, doc, "el snapshot restaurado ES el documento actual");
+    }
+
+    // --- Banda de regla vs trazos desde el borde (zona muerta) --------------
+
+    const BAND_EXT: (f64, f64) = (2.0, 2.0);
+    const BAND: f64 = 0.12;
+    const DEAD: f64 = 0.04;
+
+    /// GARANTIZA: empezar un trazo EN el borde o la esquina del papel NO crea
+    /// una guía. Es el gesto más común del origami —casi todo pliegue nace en un
+    /// borde— y antes se lo comía la banda de regla en cuanto el cursor caía un
+    /// píxel fuera del papel.
+    #[test]
+    fn strokes_from_the_paper_edge_are_not_guides() {
+        for p in [(0.0, 1.0), (2.0, 1.0), (1.0, 0.0), (1.0, 2.0), (0.0, 0.0), (2.0, 2.0)] {
+            assert_eq!(guide_band_axis(p, BAND_EXT, BAND, DEAD), None, "borde {p:?}");
+        }
+        // Tampoco justo fuera: la zona muerta es del dibujo, no de la regla.
+        assert_eq!(guide_band_axis((-0.02, 1.0), BAND_EXT, BAND, DEAD), None);
+        assert_eq!(guide_band_axis((1.0, -0.02), BAND_EXT, BAND, DEAD), None);
+    }
+
+    /// GARANTIZA: la regla sigue creando guías claramente fuera del papel, con
+    /// el eje que corresponde al lado por el que se arrastra.
+    #[test]
+    fn guides_still_come_from_the_ruler_band() {
+        use editor_core::document::GuideAxis::{Horizontal, Vertical};
+        assert_eq!(guide_band_axis((-0.08, 1.0), BAND_EXT, BAND, DEAD), Some(Vertical));
+        assert_eq!(guide_band_axis((2.08, 1.0), BAND_EXT, BAND, DEAD), Some(Vertical));
+        assert_eq!(guide_band_axis((1.0, -0.08), BAND_EXT, BAND, DEAD), Some(Horizontal));
+        assert_eq!(guide_band_axis((1.0, 2.08), BAND_EXT, BAND, DEAD), Some(Horizontal));
+        assert_eq!(guide_band_axis((-1.0, 1.0), BAND_EXT, BAND, DEAD), None, "lejos: nada");
+        // Esquina diagonal: las dos bandas coinciden, el eje sería ambiguo.
+        assert_eq!(guide_band_axis((-0.08, -0.08), BAND_EXT, BAND, DEAD), None);
     }
 }

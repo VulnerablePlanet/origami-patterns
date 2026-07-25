@@ -36,6 +36,10 @@ enum LayerOp {
     SetVisible(u64, bool),
     SetLocked(u64, bool),
     Add,
+    /// Eliminar la capa y TODO lo dibujado en ella (`EditorDocument::remove_layer`
+    /// ya poda además las restricciones que quedaran huérfanas). Nunca la última:
+    /// el documento siempre conserva una capa donde dibujar.
+    Remove(u64),
 }
 
 /// Panel izquierdo + menú contextual + diálogo de violaciones.
@@ -127,6 +131,7 @@ pub fn editor_panels(
         ui.label("Capas");
         let mut ops: Vec<LayerOp> = Vec::new();
         let active = document.0.active_layer();
+        let layer_count = document.0.layers().len();
         for layer in document.0.layers() {
             ui.horizontal(|ui| {
                 let mut visible = layer.visible;
@@ -140,6 +145,17 @@ pub fn editor_panels(
                 if ui.selectable_label(layer.id == active, &layer.name).clicked() {
                     ops.push(LayerOp::SetActive(layer.id));
                 }
+                // Eliminar: deshabilitado con una sola capa (el documento
+                // siempre necesita una donde dibujar).
+                let can_remove = layer_count > 1;
+                if ui
+                    .add_enabled(can_remove, egui::Button::new("x").small())
+                    .on_hover_text("eliminar la capa y su contenido")
+                    .on_disabled_hover_text("no se puede eliminar la ultima capa")
+                    .clicked()
+                {
+                    ops.push(LayerOp::Remove(layer.id));
+                }
             });
         }
         if ui.button("+ Nueva capa").clicked() {
@@ -150,6 +166,7 @@ pub fn editor_panels(
                 LayerOp::SetActive(id) => document.0.set_active_layer(id).is_ok(),
                 LayerOp::SetVisible(id, v) => document.0.set_layer_visible(id, v).is_ok(),
                 LayerOp::SetLocked(id, l) => document.0.set_layer_locked(id, l).is_ok(),
+                LayerOp::Remove(id) => document.0.remove_layer(id).is_ok(),
                 LayerOp::Add => {
                     let n = document.0.layers().len() + 1;
                     document.0.add_layer(format!("Capa {n}"));

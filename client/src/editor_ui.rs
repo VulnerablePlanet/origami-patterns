@@ -618,6 +618,11 @@ pub fn editor_view_input(
 /// arrastre que EMPIEZA ahí crea una guía (vertical desde la banda
 /// izquierda/derecha, horizontal desde la superior/inferior).
 const RULER_BAND_RATIO: f64 = 0.06;
+/// Zona MUERTA entre el papel y la banda de regla (fracción del lado): ahí el
+/// clic es de la herramienta. Sin ella, empezar un trazo en el borde —el gesto
+/// más común del origami— creaba una guía en cuanto el cursor caía un píxel
+/// fuera del papel.
+const RULER_DEAD_ZONE_RATIO: f64 = 0.02;
 
 /// Entrada de GUÍAS (6.4), ANTES de las herramientas en la cadena: arrastrar
 /// desde la banda de regla crea una guía; arrastrar una guía existente la
@@ -686,17 +691,11 @@ pub fn editor_guide_input(
             gesture.0 = Some(GuideDrag { id });
             return;
         }
-        // 2. Banda de regla: crear guía nueva. Bandas verticales (izquierda/
-        //    derecha del papel) crean guía VERTICAL; horizontales, HORIZONTAL.
-        let in_x_band = (p.0 < 0.0 && p.0 >= -band) || (p.0 > w && p.0 <= w + band);
-        let in_y_band = (p.1 < 0.0 && p.1 >= -band) || (p.1 > h && p.1 <= h + band);
-        let axis = if in_x_band && !in_y_band {
-            Some(GuideAxis::Vertical)
-        } else if in_y_band && !in_x_band {
-            Some(GuideAxis::Horizontal)
-        } else {
-            None
-        };
+        // 2. Banda de regla: crear guía nueva, PERO dejando una zona muerta
+        //    pegada al papel — un pliegue que nace en el borde (lo normal en
+        //    origami) es de la herramienta, no de la regla. Decisión pura y
+        //    testeada en `editor::guide_band_axis`.
+        let axis = editor::guide_band_axis(p, (w, h), band, side * RULER_DEAD_ZONE_RATIO);
         if let Some(axis) = axis {
             let pos = match axis {
                 GuideAxis::Vertical => p.0,
