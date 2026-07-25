@@ -23,6 +23,9 @@
 //! - [`import`] — importador `CreasePattern → EditorDocument` (la dirección
 //!   que NO existía): permite editar presets, candidatos del VAE y archivos
 //!   FOLD (6.5) como documentos.
+//! - [`paper_cut`] — corte DESTRUCTIVO del contorno: partir la hoja con una
+//!   línea. Convive con el kirigami de ADR-0003 por GEOMETRÍA y sin modos: de
+//!   borde a borde recorta el papel, interior sigue siendo ranura.
 //! - [`axioms`] — los siete axiomas de Huzita-Justin (O1–O7) como resolvedores
 //!   geométricos puros: las herramientas «plegar A sobre B» del editor generan
 //!   con ellos líneas de REFERENCIA (nunca pliegues), al estilo de ORIPA.
@@ -33,5 +36,6 @@ pub mod constraints;
 pub mod document;
 pub mod generators;
 pub mod import;
+pub mod paper_cut;
 pub mod selection;
 pub mod snapping;
