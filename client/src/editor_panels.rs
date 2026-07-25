@@ -621,27 +621,11 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
     ui.label("Papel");
     let (w, h) = document.paper_extent();
-    let is_square = matches!(document.paper(), Paper::Square { .. });
-    let is_rect = matches!(document.paper(), Paper::Rect { .. });
-    let is_polygon = matches!(document.paper(), Paper::Polygon { .. });
 
-    ui.horizontal(|ui| {
-        if ui.selectable_label(is_square, "Cuadrado").clicked() && !is_square {
-            let side = w.max(h);
-            if document.set_paper(Paper::Square { size: side }).is_ok() {
-                mutated = true;
-            }
-        }
-        if ui.selectable_label(is_rect, "Rectángulo").clicked() && !is_rect {
-            if document.set_paper(Paper::Rect { width: w, height: h }).is_ok() {
-                mutated = true;
-            }
-        }
-        if is_polygon {
-            ui.weak("Polígono");
-        }
-    });
-
+    // SIN selector cuadrado/rectángulo (Fase 8): la FORMA del papel no es un
+    // ajuste, es el resultado de lo que el usuario recorte con la pluma de corte
+    // — un rombo, un octógono o lo que quiera. Aquí solo se fija el TAMAÑO de
+    // partida, que es cuadrado porque es lo que se usa en el 99 % del origami.
     match document.paper() {
         Paper::Square { size } => {
             let mut s = *size;
@@ -669,8 +653,17 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
                 mutated = true;
             }
         }
-        Paper::Polygon { .. } => {
-            ui.weak(format!("Polígono importado ({w:.2} × {h:.2})"));
+        Paper::Polygon { outline } => {
+            let corners = outline.len();
+            ui.weak(format!("Recortado: {corners} lados ({w:.2} x {h:.2})"));
+            if ui
+                .button("Volver a cuadrado")
+                .on_hover_text("descarta los recortes y vuelve a una hoja cuadrada")
+                .clicked()
+                && document.set_paper(Paper::Square { size: w.max(h) }).is_ok()
+            {
+                mutated = true;
+            }
         }
     }
     mutated

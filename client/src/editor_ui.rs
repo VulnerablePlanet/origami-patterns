@@ -846,7 +846,28 @@ pub fn editor_draw_input(
             // «cualquier punto sobre línea» (7.1).
             let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
             if let Some((a, b, _)) = snapped_stroke(&document.0, g, ctrl) {
-                if document.0.add_crease(a, b, pen.0).ok().flatten().is_some() {
+                // Pluma de CORTE: convivencia por GEOMETRÍA, sin modos (ADR-0003
+                // + Fase 8). Si el trazo abarca el papel de borde a borde, RECORTA
+                // la hoja (destructivo, conservando el trozo mayor) y el papel
+                // pasa a ser un polígono. Si es una ranura interior, `cut_paper`
+                // devuelve `NotBorderToBorder` y cae al camino de siempre: una
+                // crease `Cut` que el motor convierte en cirugía kirigami al
+                // simular. Deshacer funciona igual: el historial versiona el
+                // documento entero por instantáneas.
+                let reshaped = pen.0 == SegmentAssignment::Cut
+                    && match document.0.cut_paper(a, b) {
+                        Ok(()) => true,
+                        Err(editor_core::paper_cut::CutError::NotBorderToBorder) => false,
+                        Err(err) => {
+                            warn!("corte de papel rechazado: {err}");
+                            feedback.0 = BuildFeedback::Rejected(err.to_string());
+                            return;
+                        }
+                    };
+                if reshaped {
+                    history.0.push_if_changed(document.0.clone());
+                    feedback.0 = BuildFeedback::Idle;
+                } else if document.0.add_crease(a, b, pen.0).ok().flatten().is_some() {
                     history.0.push_if_changed(document.0.clone());
                     feedback.0 = BuildFeedback::Idle;
                 }

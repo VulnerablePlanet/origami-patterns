@@ -345,6 +345,35 @@ impl EditorDocument {
     /// fuera se lleva al borde, nunca se borra en silencio); un elemento que
     /// degenerase tras el recorte se conserva tal cual (el usuario lo ve). No
     /// toca la rejilla ni las capas. `Err` si el papel es inválido.
+    /// Corta el papel con el segmento `a → b` y CONSERVA EL TROZO MAYOR.
+    ///
+    /// Es la operación destructiva que hace del papel «lo que queda tras los
+    /// cortes»: el contorno pasa a ser un polígono arbitrario (rombo, octógono,
+    /// lo que el usuario recorte). Se deshace con el historial como cualquier
+    /// otra edición — el documento entero se versiona por instantáneas.
+    ///
+    /// Conservar el MAYOR es deliberado: cubre el gesto real (recortar esquinas
+    /// para llegar a un octógono o un rombo) sin diálogos ni reglas que aprender.
+    /// Para quedarse con el trozo pequeño, se recorta lo demás.
+    ///
+    /// Un corte que NO abarca el papel devuelve
+    /// [`paper_cut::CutError::NotBorderToBorder`]: eso NO es un fallo, es una
+    /// ranura interior y le toca al kirigami (ADR-0003) — quien llama debe
+    /// insertarla como `SegmentAssignment::Cut` de siempre.
+    pub fn cut_paper(&mut self, a: (f64, f64), b: (f64, f64)) -> Result<(), crate::paper_cut::CutError> {
+        let halves = crate::paper_cut::split_outline(&self.paper.outline(), a, b)?;
+        let keep = if crate::paper_cut::area(&halves.left) >= crate::paper_cut::area(&halves.right) {
+            halves.left
+        } else {
+            halves.right
+        };
+        // `set_paper` recorta la geometría al nuevo bbox; el trozo descartado
+        // puede dejar trazos fuera del contorno nuevo, que es coherente con la
+        // política de 7.0: NUNCA se borra geometría al cambiar el papel.
+        self.set_paper(Paper::Polygon { outline: keep })
+            .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
+    }
+
     pub fn set_paper(&mut self, paper: Paper) -> Result<(), String> {
         let (w, h) = paper.extent();
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
@@ -1665,5 +1694,48 @@ mod tests {
         assert!(s.vertical.is_some(), "las columnas siguen");
         assert_eq!(s.horizontal, None, "las filas se apagan");
         assert_eq!(s.diag45, None);
+    }
+
+    /// GARANTIZA: cortar una esquina CONSERVA EL TROZO MAYOR y el papel pasa a
+    /// ser un polígono — el camino por el que una hoja cuadrada llega a ser un
+    /// octógono o un rombo recortando.
+    #[test]
+    fn cutting_a_corner_keeps_the_larger_piece() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        let before = crate::paper_cut::area(&d.paper_outline());
+        d.cut_paper((0.0, 0.5), (0.5, 0.0)).unwrap();
+        let after = crate::paper_cut::area(&d.paper_outline());
+        assert!(after < before, "el papel se recorta");
+        assert!(after > before * 0.5, "se conserva el trozo MAYOR: {after} de {before}");
+        assert!(
+            matches!(d.paper(), Paper::Polygon { .. }),
+            "tras cortar, el papel es un poligono"
+        );
+        // El trozo descartado es exactamente el triangulito de la esquina.
+        assert!((before - after - 0.125).abs() < 1e-9, "descarta 0.125");
+    }
+
+    /// GARANTIZA: una ranura INTERIOR no recorta el papel — se delega al
+    /// kirigami (ADR-0003) y el contorno queda INTACTO.
+    #[test]
+    fn an_interior_slot_leaves_the_paper_untouched() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        let before = d.paper_outline();
+        let err = d.cut_paper((0.5, 0.5), (1.5, 0.5)).unwrap_err();
+        assert_eq!(err, crate::paper_cut::CutError::NotBorderToBorder);
+        assert_eq!(d.paper_outline(), before, "el contorno no se toca");
+    }
+
+    /// GARANTIZA: cortes sucesivos ACUMULAN — cuatro esquinas dan un octógono.
+    #[test]
+    fn successive_cuts_accumulate_into_an_octagon() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.cut_paper((0.0, 0.5), (0.5, 0.0)).unwrap();
+        d.cut_paper((1.5, 0.0), (2.0, 0.5)).unwrap();
+        d.cut_paper((2.0, 1.5), (1.5, 2.0)).unwrap();
+        d.cut_paper((0.5, 2.0), (0.0, 1.5)).unwrap();
+        assert_eq!(d.paper_outline().len(), 8, "cuatro esquinas cortadas = octogono");
+        let a = crate::paper_cut::area(&d.paper_outline());
+        assert!((a - (4.0 - 4.0 * 0.125)).abs() < 1e-9, "area del octogono: {a}");
     }
 }
