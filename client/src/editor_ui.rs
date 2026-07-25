@@ -93,6 +93,15 @@ use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, V
 /// rejilla/contorno/pliegues se pinten SIEMPRE encima sin z-fighting.
 const PAPER_SURFACE_DROP: f32 = 0.002;
 
+/// Radio de agarre del tirador de rotación, en PÍXELES: así se agarra igual de
+/// fácil con cualquier zoom.
+const ROTATE_HANDLE_PX: f32 = 18.0;
+/// Separación del tirador respecto a la esquina del papel, como fracción de la
+/// semiextensión de la vista (fuera de la hoja, para no tapar el dibujo).
+const ROTATE_HANDLE_GAP: f64 = 0.07;
+/// Color del tirador de rotación (cian, como el indicador de snap).
+const ROTATE_HANDLE_COLOR: Color = Color::srgb(0.25, 0.75, 0.85);
+
 const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.88, 0.88, 0.90);
 const GRID_COLOR: Color = Color::srgb(0.22, 0.22, 0.25);
 /// Diagonales 45° de la rejilla (7.1): aún más tenues que la rejilla H/V para
@@ -338,6 +347,20 @@ pub struct GuideDrag {
 #[derive(Resource, Default)]
 pub struct EditorGuideGestureRes(pub Option<GuideDrag>);
 
+/// Arrastre del TIRADOR DE ROTACIÓN del papel (esquina). Guarda el ángulo de
+/// pantalla con el que se agarró y la rotación que la vista tenía entonces, para
+/// que el papel siga al cursor sin saltos.
+#[derive(Debug, Clone, Copy)]
+pub struct RotateDrag {
+    pub grab_angle: f32,
+    pub start_rotation: f64,
+}
+
+/// Gesto de rotación en curso. Mientras exista RECLAMA el botón izquierdo, igual
+/// que el gesto de guía: girar la hoja no puede dibujar un trazo a la vez.
+#[derive(Resource, Default)]
+pub struct EditorRotateGestureRes(pub Option<RotateDrag>);
+
 /// Paneo con MMB en curso: punto de papel agarrado (el paneo lo re-ancla
 /// bajo el cursor cada frame — convergente y exacto, sin conversión de
 /// píxeles).
@@ -459,7 +482,8 @@ pub fn editor_camera(
     // paneles de egui dejan libre. Ver `view_transition::editor_top_down_orbit`.
     let top = view_transition::editor_top_down_orbit(
         editor::paper_point_to_render(v.center),
-        v.half_extent as f32,
+        v.framed_half_extent() as f32,
+        v.rotation as f32,
         fov_y,
         aspect,
         free.0,
@@ -484,10 +508,12 @@ pub fn editor_view_input(
     document: Res<EditorDocumentRes>,
     mut view: ResMut<EditorViewRes>,
     mut pan: ResMut<EditorPanGestureRes>,
+    mut rotate: ResMut<EditorRotateGestureRes>,
     mut cursor_out: ResMut<EditorCursorRes>,
 ) {
     if !mode.0 || !transition.0.is_settled_2d() {
         pan.0 = None;
+        rotate.0 = None;
         cursor_out.0 = None;
         return;
     }
@@ -499,24 +525,65 @@ pub fn editor_view_input(
         return;
     };
 
-    // Rueda: con Shift PANEA en horizontal (lo pedido: mover el papel a
-    // izquierda/derecha, cómodo en trackpad); sin Shift hace zoom al cursor (en
-    // el editor no hay plegado que use la rueda: `fold_scroll` está gateado a 3D
-    // asentado). El paneo va por FRACCIÓN del ancho visible, así se siente igual
-    // a cualquier zoom.
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    // Zoom al cursor con la rueda (en el editor no hay plegado que la use;
+    // `fold_scroll` está gateado a 3D asentado). CLAVE: normalizar por la UNIDAD
+    // del scroll — el navegador y los trackpads reportan PÍXELES (~100 por
+    // muesca), y elevar `ZOOM_PER_LINE` a ese exponente daba un zoom violento de
+    // un golpe. Además se acota lo que un fotograma puede aportar.
     if scroll.delta.y != 0.0 && !ui_hover.0 {
-        if shift {
-            let step = f64::from(scroll.delta.y)
-                * crate::editor_view::PAN_FRACTION_PER_LINE
-                * v.half_extent
-                * 2.0;
-            view.0 = Some(v.pan((-step, 0.0), extent));
-        } else {
-            let factor = crate::editor_view::ZOOM_PER_LINE.powf(f64::from(scroll.delta.y));
-            let target = cursor.unwrap_or(v.center);
-            view.0 = Some(v.zoom_at(target, factor, extent));
+        let raw = f64::from(scroll.delta.y);
+        let lines = match scroll.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => raw,
+            bevy::input::mouse::MouseScrollUnit::Pixel => {
+                raw / crate::editor_view::PIXELS_PER_LINE
+            }
         }
+        .clamp(
+            -crate::editor_view::MAX_ZOOM_LINES_PER_FRAME,
+            crate::editor_view::MAX_ZOOM_LINES_PER_FRAME,
+        );
+        let factor = crate::editor_view::ZOOM_PER_LINE.powf(lines);
+        let target = cursor.unwrap_or(v.center);
+        view.0 = Some(v.zoom_at(target, factor, extent));
+    }
+
+    // TIRADOR DE ROTACIÓN (esquina del papel): agarrarlo con el izquierdo gira
+    // la VISTA, no la geometría — el documento sigue en sus coordenadas y el
+    // picking, que va por rayo de cámara, se adapta solo. El ángulo se mide en
+    // PANTALLA alrededor del centro del papel, que es lo que hace que la hoja
+    // siga al cursor sin importar cuánto se haya girado ya.
+    let handle_paper =
+        editor::rotate_handle_point(extent, v.half_extent, crate::editor_view::ROTATE_HANDLE_GAP);
+    let handle_world = editor::paper_point_to_render(handle_paper);
+    let center_world = editor::paper_point_to_render(v.center);
+    let screen_of = |p: Vec3| camera.world_to_viewport(camera_transform, p).ok();
+    let cursor_px = window.cursor_position();
+    if buttons.just_pressed(MouseButton::Left) && !ui_hover.0 && rotate.0.is_none() {
+        if let (Some(hpx), Some(cpx), Some(ppx)) =
+            (screen_of(handle_world), cursor_px, screen_of(center_world))
+        {
+            if hpx.distance(cpx) <= ROTATE_HANDLE_PX {
+                let d = cpx - ppx;
+                rotate.0 = Some(RotateDrag {
+                    grab_angle: d.y.atan2(d.x),
+                    start_rotation: v.rotation,
+                });
+            }
+        }
+    }
+    if let Some(drag) = rotate.0 {
+        if buttons.pressed(MouseButton::Left) {
+            if let (Some(cpx), Some(ppx)) = (cursor_px, screen_of(center_world)) {
+                let d = cpx - ppx;
+                // Convenio: en pantalla la y crece hacia ABAJO, y un yaw mayor
+                // gira el papel en sentido horario; por eso el delta entra con
+                // signo POSITIVO y la hoja acompaña al cursor.
+                let delta = f64::from(d.y.atan2(d.x) - drag.grab_angle);
+                view.0 = Some(v.with_rotation(drag.start_rotation + delta));
+            }
+            return; // el tirador RECLAMA el puntero: ni paneo ni zoom mientras gira
+        }
+        rotate.0 = None;
     }
 
     // Paneo con MMB **o** con ESPACIO + botón izquierdo (ver
@@ -698,6 +765,7 @@ pub fn editor_draw_input(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     guide_gesture: Res<EditorGuideGestureRes>,
+    rotate_gesture: Res<EditorRotateGestureRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut gesture: ResMut<EditorGestureRes>,
     mut pen: ResMut<EditorPenRes>,
@@ -708,7 +776,10 @@ pub fn editor_draw_input(
     // herramienta no arranca ni continúa nada con el LMB. Lo MISMO vale para el
     // paneo con Espacio (`input_map::editor_pan_modifier`): el LMB es suyo
     // mientras dure, o dibujaríamos un trazo al arrastrar la vista.
-    if guide_gesture.0.is_some() || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
+    if guide_gesture.0.is_some()
+        || rotate_gesture.0.is_some()
+        || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space))
+    {
         gesture.0 = None;
         return;
     }
@@ -1002,6 +1073,7 @@ pub fn editor_select_input(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     guide_gesture: Res<EditorGuideGestureRes>,
+    rotate_gesture: Res<EditorRotateGestureRes>,
     mut state: SelectToolState,
 ) {
     let SelectToolState {
@@ -1017,7 +1089,10 @@ pub fn editor_select_input(
     } = &mut state;
     // El gesto de guía (6.4) y el paneo con Espacio reclaman el puntero (ver
     // editor_draw_input).
-    if guide_gesture.0.is_some() || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
+    if guide_gesture.0.is_some()
+        || rotate_gesture.0.is_some()
+        || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space))
+    {
         gesture.0 = None;
         return;
     }
@@ -1556,6 +1631,7 @@ pub fn draw_editor(
     axiom: Res<EditorAxiomToolRes>,
     grid_view: Res<EditorGridViewRes>,
     keys: Res<ButtonInput<KeyCode>>,
+    view: Res<EditorViewRes>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
@@ -1591,6 +1667,24 @@ pub fn draw_editor(
         .into_iter()
         .map(editor::paper_point_to_render)
         .collect();
+    // Tirador de ROTACIÓN en la esquina: un aro con un radio hacia la esquina,
+    // para que se lea como «agarra y gira». Su tamaño acompaña al zoom.
+    if let Some(v) = view.0 {
+        let h = editor::rotate_handle_point(
+            document.0.paper_extent(),
+            v.half_extent,
+            crate::editor_view::ROTATE_HANDLE_GAP,
+        );
+        let c = editor::paper_point_to_render(h);
+        let r = (v.half_extent * 0.035) as f32;
+        gizmos.circle(
+            Isometry3d::new(c, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+            r,
+            ROTATE_HANDLE_COLOR,
+        );
+        let corner = editor::paper_point_to_render(document.0.paper_extent());
+        gizmos.line(c, corner, ROTATE_HANDLE_COLOR);
+    }
     for i in 0..corners.len() {
         gizmos.line(corners[i], corners[(i + 1) % corners.len()], outline_color);
     }

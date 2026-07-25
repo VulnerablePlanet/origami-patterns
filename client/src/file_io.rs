@@ -192,6 +192,11 @@ pub(crate) fn adopt_document(
         Some(v) => Some(EditorView {
             center: v.center,
             half_extent: v.half_extent,
+            // La rotación de la vista NO se persiste (no está en `ViewPrefs`):
+            // un proyecto abre siempre con el papel RECTO, que es lo predecible.
+            // Girar la hoja es una ayuda de trabajo del momento, no una
+            // propiedad del documento.
+            rotation: 0.0,
         }),
         None => Some(EditorView::reset(loaded.paper_extent())),
     };

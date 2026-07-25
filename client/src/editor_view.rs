@@ -18,23 +18,37 @@
 
 /// Factor de zoom por línea de rueda (multiplicativo; <1 acerca).
 pub const ZOOM_PER_LINE: f64 = 0.9;
-/// Paneo por línea de rueda con Shift, como FRACCIÓN del ancho visible: así el
-/// desplazamiento se siente igual con cualquier zoom (acercado avanza poco en
-/// coordenadas de papel, alejado avanza mucho).
-pub const PAN_FRACTION_PER_LINE: f64 = 0.15;
+/// Píxeles de scroll equivalentes a UNA línea de rueda. El navegador (y los
+/// trackpads) reportan el scroll en PÍXELES —del orden de 100 por muesca—, no en
+/// líneas: aplicar `ZOOM_PER_LINE^delta` sobre píxeles daba `0.9^100 ≈ 3e-5`, un
+/// zoom violento de un solo golpe. Ver `MouseScrollUnit`.
+pub const PIXELS_PER_LINE: f64 = 50.0;
+/// Separación del tirador de rotación respecto a la esquina del papel, como
+/// fracción de la semiextensión de la vista.
+pub const ROTATE_HANDLE_GAP: f64 = 0.07;
+/// Tope de «líneas» que un solo fotograma puede aportar al zoom: un golpe de
+/// trackpad no puede teletransportar la vista.
+pub const MAX_ZOOM_LINES_PER_FRAME: f64 = 3.0;
 /// Semiextensión mínima como fracción del lado (zoom máximo 50×).
 const MIN_HALF_RATIO: f64 = 0.02;
 /// Semiextensión máxima como múltiplo del lado (alejarse hasta 1.5×).
 const MAX_HALF_RATIO: f64 = 1.5;
-/// Margen del encuadre inicial alrededor del papel (mismo aire que el
-/// encuadre clásico del modo editor).
-const RESET_MARGIN: f64 = 1.1;
+/// Margen del encuadre inicial alrededor del papel. Ajustado (2 %) para que la
+/// hoja llegue a los bordes del área útil: el editor es para dibujar en el
+/// papel, no para mirar el lienzo vacío que lo rodea.
+const RESET_MARGIN: f64 = 1.02;
 
 /// Rectángulo de vista sobre el papel: centro + semiextensión (cuadrado).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EditorView {
     pub center: (f64, f64),
     pub half_extent: f64,
+    /// Rotación de la VISTA en radianes (yaw de la cámara cenital). Rota cómo se
+    /// MIRA el papel, nunca su geometría: el documento sigue en sus coordenadas
+    /// y todo el picking, que va por rayo de cámara, se adapta solo. Trabajar el
+    /// diagrama a 45° es rutina en origami, y girar la hoja es lo que uno hace
+    /// con papel de verdad.
+    pub rotation: f64,
 }
 
 impl EditorView {
@@ -44,6 +58,7 @@ impl EditorView {
         EditorView {
             center: (paper_extent.0 * 0.5, paper_extent.1 * 0.5),
             half_extent: half * RESET_MARGIN,
+            rotation: 0.0,
         }
     }
 
@@ -78,6 +93,7 @@ impl EditorView {
                 cursor.1 + (self.center.1 - cursor.1) * applied,
             ),
             half_extent: new_half,
+            rotation: self.rotation,
         }
         .clamp(paper_extent)
     }
@@ -87,8 +103,27 @@ impl EditorView {
         EditorView {
             center: (self.center.0 + delta.0, self.center.1 + delta.1),
             half_extent: self.half_extent,
+            rotation: self.rotation,
         }
         .clamp(paper_extent)
+    }
+
+    /// Gira la vista al ángulo dado (radianes), normalizado a `[0, 2π)`. No
+    /// finito ⇒ se ignora (nunca una vista corrupta).
+    pub fn with_rotation(self, rotation: f64) -> Self {
+        if !rotation.is_finite() {
+            return self;
+        }
+        let tau = std::f64::consts::TAU;
+        EditorView { rotation: rotation.rem_euclid(tau), ..self }
+    }
+
+    /// Semiextensión que la cámara debe encuadrar para que el papel quepa ENTERO
+    /// estando la vista girada: al rotar, el cuadrado de vista ocupa en pantalla
+    /// su caja envolvente, que crece con `|cos| + |sin|` (máximo √2 a 45°). Sin
+    /// esto, girar recortaría las esquinas del papel.
+    pub fn framed_half_extent(&self) -> f64 {
+        self.half_extent * (self.rotation.cos().abs() + self.rotation.sin().abs())
     }
 
     /// Esquinas del rectángulo de vista (para encuadrar la cámara).
@@ -109,8 +144,17 @@ mod tests {
     #[test]
     fn reset_frames_paper_with_margin() {
         let v = EditorView::reset(PAPER);
-        assert_eq!(v.center, (1.0, 1.0));
-        assert!((v.half_extent - 1.1).abs() < 1e-12);
+        assert_eq!(v.center, (1.0, 1.0), "centrado en el papel");
+        // El margen es AJUSTADO a propósito (RESET_MARGIN): la hoja debe llegar
+        // a los bordes del área útil, no quedarse pequeña en medio del lienzo.
+        let half = PAPER.0.max(PAPER.1) * 0.5;
+        assert!((v.half_extent - half * RESET_MARGIN).abs() < 1e-12);
+        assert!(v.half_extent >= half, "el papel entero cabe en la vista");
+        assert!(
+            v.half_extent < half * 1.05,
+            "sin aire de sobra: {} vs {half}",
+            v.half_extent
+        );
     }
 
     /// GARANTIZA el invariante del zoom al cursor: el punto del papel bajo
@@ -156,5 +200,56 @@ mod tests {
         let c = p.corners();
         assert_eq!(c[0], (2.0 - p.half_extent, -p.half_extent));
         assert_eq!(c[2], (2.0 + p.half_extent, p.half_extent));
+    }
+
+    /// GARANTIZA: la vista nace RECTA y girar no toca ni el centro ni el zoom —
+    /// rotar es mirar el papel de lado, no mover ni escalar el documento.
+    #[test]
+    fn rotation_starts_straight_and_is_independent() {
+        let v = EditorView::reset(PAPER);
+        assert_eq!(v.rotation, 0.0, "el papel nace recto");
+        let r = v.with_rotation(std::f64::consts::FRAC_PI_4);
+        assert_eq!(r.center, v.center, "girar no mueve el papel");
+        assert_eq!(r.half_extent, v.half_extent, "girar no cambia el zoom");
+        assert!((r.rotation - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+    }
+
+    /// GARANTIZA: el ángulo se normaliza a [0, 2π) y un valor no finito NO
+    /// corrompe la vista (nunca una cámara con NaN).
+    #[test]
+    fn rotation_is_normalized_and_rejects_garbage() {
+        let v = EditorView::reset(PAPER);
+        let tau = std::f64::consts::TAU;
+        let r = v.with_rotation(tau + 0.5);
+        assert!((r.rotation - 0.5).abs() < 1e-12, "normaliza a [0, 2pi)");
+        assert!(v.with_rotation(-0.5).rotation > 0.0, "los negativos dan la vuelta");
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(v.with_rotation(bad).rotation, v.rotation, "no finito se ignora");
+        }
+    }
+
+    /// GARANTIZA: al girar, la cámara encuadra MÁS (la caja envolvente del
+    /// cuadrado girado) para que las esquinas del papel no se recorten; a 45°
+    /// el factor es exactamente sqrt(2).
+    #[test]
+    fn framed_extent_grows_so_corners_are_never_clipped() {
+        let v = EditorView::reset(PAPER);
+        assert!((v.framed_half_extent() - v.half_extent).abs() < 1e-12, "recto: sin extra");
+        let diag = v.with_rotation(std::f64::consts::FRAC_PI_4);
+        let expected = v.half_extent * std::f64::consts::SQRT_2;
+        assert!((diag.framed_half_extent() - expected).abs() < 1e-9, "a 45 grados, sqrt(2)");
+        for k in 1..16 {
+            let r = v.with_rotation(k as f64 * 0.4);
+            assert!(r.framed_half_extent() >= r.half_extent - 1e-12, "nunca recorta");
+        }
+    }
+
+    /// GARANTIZA: zoom y paneo CONSERVAN la rotación — girar la hoja no se
+    /// deshace al seguir trabajando.
+    #[test]
+    fn zoom_and_pan_preserve_rotation() {
+        let v = EditorView::reset(PAPER).with_rotation(1.0);
+        assert!((v.zoom_at((1.0, 1.0), 0.5, PAPER).rotation - 1.0).abs() < 1e-12);
+        assert!((v.pan((0.1, 0.1), PAPER).rotation - 1.0).abs() < 1e-12);
     }
 }

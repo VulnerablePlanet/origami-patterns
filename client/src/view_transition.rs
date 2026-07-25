@@ -187,9 +187,10 @@ impl Default for FreeArea {
 /// Se diferencia de [`top_down_orbit`] en tres cosas, y las tres son requisitos
 /// del editor (no del visor 3D):
 ///
-/// 1. **Yaw CERO**: el papel se ve RECTO. `top_down_orbit` hereda el yaw de la
-///    órbita 3D para que la transición sea continua, lo cual en el visor está
-///    bien pero en un editor CAD deja el papel torcido.
+/// 1. **Yaw EXPLÍCITO de la vista** (`rotation`), no heredado de la órbita 3D:
+///    por defecto 0 —el papel se ve RECTO—, y solo cambia si el usuario gira la
+///    hoja con el tirador de la esquina. `top_down_orbit` hereda el yaw del
+///    visor 3D, que en un editor CAD deja el papel torcido sin pedirlo.
 /// 2. **Encuadre AJUSTADO al rectángulo**, no a su esfera circunscrita:
 ///    `frame_points` usa la semidiagonal (garantía para cualquier orientación de
 ///    cámara), que en una vista cenital fija desperdicia un factor √2 de
@@ -201,6 +202,7 @@ impl Default for FreeArea {
 pub fn editor_top_down_orbit(
     center: Vec3,
     half_extent: f32,
+    rotation: f32,
     fov_y: f32,
     aspect: f32,
     free: FreeArea,
@@ -223,7 +225,7 @@ pub fn editor_top_down_orbit(
             0.0,
             free.center_offset.1 * 2.0 * world_h,
         );
-    OrbitState { target, yaw: 0.0, pitch: -MAX_PITCH, distance }
+    OrbitState { target, yaw: rotation, pitch: -MAX_PITCH, distance }
 }
 
 /// Mezcla dos estados de cámara orbital con el mismo contrato de extremos
@@ -429,8 +431,8 @@ mod tests {
     /// yaw con el que se venía orbitando en 3D — el editor es CAD, no visor.
     #[test]
     fn editor_orbit_is_axis_aligned_and_top_down() {
-        let orbit = editor_top_down_orbit(Vec3::new(1.0, 0.0, 1.0), 1.1, FOV, 16.0 / 9.0, FreeArea::default());
-        assert_eq!(orbit.yaw, 0.0, "el papel no puede salir girado");
+        let orbit = editor_top_down_orbit(Vec3::new(1.0, 0.0, 1.0), 1.1, 0.0, FOV, 16.0 / 9.0, FreeArea::default());
+        assert_eq!(orbit.yaw, 0.0, "por defecto el papel no sale girado");
         assert_eq!(orbit.pitch, -MAX_PITCH, "vista cenital");
         assert!(orbit.eye().y > 0.0, "la cámara mira desde arriba");
     }
@@ -443,7 +445,7 @@ mod tests {
         let center = Vec3::new(1.0, 0.0, 1.0);
         let half = 1.1;
         let aspect = 16.0 / 9.0;
-        let orbit = editor_top_down_orbit(center, half, FOV, aspect, FreeArea::default());
+        let orbit = editor_top_down_orbit(center, half, 0.0, FOV, aspect, FreeArea::default());
         assert!((orbit.target - center).length() < 1e-5, "centrado en el papel");
         let (vw, vh) = visible_half(orbit.distance, FOV, aspect);
         assert!(vw >= half - 1e-4 && vh >= half - 1e-4, "el papel cabe entero");
@@ -460,7 +462,7 @@ mod tests {
         let aspect = 16.0 / 9.0;
         // Panel izquierdo que ocupa el 30 %: el área libre es el 70 % derecho.
         let free = FreeArea { size: (0.7, 1.0), center_offset: (0.15, 0.0) };
-        let orbit = editor_top_down_orbit(center, half, FOV, aspect, free);
+        let orbit = editor_top_down_orbit(center, half, 0.0, FOV, aspect, free);
         assert!(orbit.target.x < center.x, "el target se desplaza para dejar sitio al panel");
         let (vw, vh) = visible_half(orbit.distance, FOV, aspect);
         // El papel debe caber en la FRACCIÓN libre, no en el viewport entero.

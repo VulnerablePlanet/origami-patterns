@@ -219,6 +219,14 @@ fn top_bar(
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Ayuda", |ui| {
+                for spec in ui_panel::actions_in(Surface::Ayuda) {
+                    if ui.button(spec.label).clicked() {
+                        writer.write(UiActionMsg(spec.action));
+                        ui.close();
+                    }
+                }
+            });
             // Archivo (6.5): deja la acción pendiente; el I/O lo ejecuta
             // `file_io::handle_file_actions` en Update.
             ui.menu_button("Archivo", |ui| {
@@ -238,6 +246,11 @@ fn top_bar(
             });
             // Insertar (6.8): generadores paramétricos.
             crate::generators_ui::insert_menu(ui, generator);
+            ui.separator();
+            toolbar(ui, editor_mode, tool, editor_feedback, writer);
+            // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
+            // principal — el orden del header refleja la prioridad de uso.
+            ui.separator();
             // IA (7.3): generación y presets, fuera del papel. "Generar"
             // deshabilitado por el mismo predicado que la tecla `G`.
             ui.menu_button("IA", |ui| {
@@ -249,16 +262,6 @@ fn top_bar(
                     }
                 }
             });
-            ui.menu_button("Ayuda", |ui| {
-                for spec in ui_panel::actions_in(Surface::Ayuda) {
-                    if ui.button(spec.label).clicked() {
-                        writer.write(UiActionMsg(spec.action));
-                        ui.close();
-                    }
-                }
-            });
-            ui.separator();
-            toolbar(ui, editor_mode, tool, editor_feedback, writer);
         });
     });
 }
@@ -278,9 +281,6 @@ fn toolbar(
     for spec in ui_panel::actions_in(Surface::Toolbar) {
         let (visible, active) = match spec.action {
             UiAction::ToggleEditor => (true, editing),
-            UiAction::ToolSelect => (editing, tool.0 == EditorTool::Select),
-            UiAction::ToolDraw => (editing, tool.0 == EditorTool::Draw),
-            UiAction::ToolAxiom => (editing, tool.0 == EditorTool::Axiom),
             UiAction::BuildFromSketch => (editing, false),
             UiAction::ToggleFoldPlayback => (!editing, false),
             // Simular física: solo en 3D, como el plegado (8.7).

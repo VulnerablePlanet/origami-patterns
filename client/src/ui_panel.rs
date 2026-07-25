@@ -102,6 +102,10 @@ pub enum Surface {
     Ia,
     /// Menú «Ayuda».
     Ayuda,
+    /// Panel lateral del EDITOR. Las herramientas (Seleccionar/Dibujar/Axiomas)
+    /// viven ahí y SOLO ahí: repetirlas en la barra superior era ruido — el
+    /// panel ya las muestra con su estado activo, junto a la pluma y las capas.
+    EditorPanel,
 }
 
 /// Catálogo de acciones (7.3, antes `PANEL_BUTTONS`). Etiquetas en ASCII puro a
@@ -111,9 +115,9 @@ pub enum Surface {
 pub const ACTION_CATALOG: &[ButtonSpec] = &[
     // Barra compacta: el flujo principal del editor, siempre a la mano.
     ButtonSpec { label: "Editor 2D/3D (E)", action: UiAction::ToggleEditor, surface: Surface::Toolbar },
-    ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::Toolbar },
-    ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::Toolbar },
-    ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::Toolbar },
+    ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::EditorPanel },
+    ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
+    ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
     ButtonSpec { label: "Fisica papel (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
@@ -189,10 +193,12 @@ pub const HELP_LINES: &[&str] = &[
     "              completarse genera la construccion; Esc deshace.",
     "  Enter       Simular en 3D (valida y carga el patron)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
-    "  Rueda       Zoom al cursor; Shift+rueda panea en horizontal",
+    "  Rueda       Zoom al cursor",
     "  ESPACIO+BIzq  Panea el papel (como en Photoshop/Figma); tambien BCen.",
     "              Mientras Espacio esta pulsado NINGUNA herramienta dibuja.",
-    "  F           Reencuadra el papel",
+    "  F           Reencuadra el papel (y lo endereza)",
+    "  Esquina     Arrastra el TIRADOR cian de la esquina para GIRAR la hoja",
+    "              (gira la vista, no el dibujo; como girar el papel real)",
     "  Bordes      Arrastra desde la banda de regla para crear una GUIA",
     "              (snapeable; soltarla fuera del papel la elimina)",
     "  Ctrl+K      Paleta de comandos (todas las acciones, filtrables)",

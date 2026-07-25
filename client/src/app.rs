@@ -324,6 +324,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorFocusRes>()
             .init_resource::<editor_ui::EditorViewRes>()
             .init_resource::<editor_ui::EditorGuideGestureRes>()
+            .init_resource::<editor_ui::EditorRotateGestureRes>()
             .init_resource::<editor_ui::EditorPanGestureRes>()
             .init_resource::<editor_ui::EditorCursorRes>()
             .init_resource::<ui::CommandPaletteRes>()
@@ -487,8 +488,10 @@ fn setup(
         })),
     ));
 
-    // Papel BLANCO del editor 2D: `unlit` a propósito — es una hoja de dibujo,
-    // no una superficie iluminada, y así se ve igual sea cual sea la cámara.
+    // Superficie del papel en el editor 2D: OSCURA a propósito (no blanca). El
+    // blanco deslumbraba sobre el tema oscuro y competía con las líneas de
+    // pliegue; un tono apenas distinto del lienzo delimita la hoja sin robar
+    // atención. `unlit`: es una hoja de dibujo, no una superficie iluminada.
     let editor_paper = meshes.add(Mesh::new(
         PrimitiveTopology::TriangleList,
         RenderAssetUsages::default(),
@@ -497,7 +500,7 @@ fn setup(
         EditorPaperSurface,
         Mesh3d(editor_paper.clone()),
         MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.97, 0.97, 0.96),
+            base_color: Color::srgb(0.11, 0.11, 0.13),
             unlit: true,
             cull_mode: None,
             double_sided: true,

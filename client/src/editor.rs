@@ -149,6 +149,21 @@ impl BuildFeedback {
     }
 }
 
+
+
+/// Punto del TIRADOR DE ROTACIÓN en coordenadas de papel: la esquina superior
+/// derecha del papel, separada hacia AFUERA por la diagonal.
+///
+/// Va fuera de la hoja a propósito (no tapa el dibujo) y se separa en función de
+/// la semiextensión de la VISTA, así que conserva su tamaño aparente con
+/// cualquier zoom. Es puro: la posición solo depende del papel y del zoom.
+pub fn rotate_handle_point(paper_extent: (f64, f64), view_half_extent: f64, gap: f64) -> (f64, f64) {
+    let (w, h) = paper_extent;
+    let d = view_half_extent * gap;
+    (w + d, h + d)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
