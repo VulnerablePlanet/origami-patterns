@@ -98,7 +98,6 @@ const PAPER_SURFACE_DROP: f32 = 0.002;
 const ROTATE_HANDLE_PX: f32 = 18.0;
 /// Separación del tirador respecto a la esquina del papel, como fracción de la
 /// semiextensión de la vista (fuera de la hoja, para no tapar el dibujo).
-const ROTATE_HANDLE_GAP: f64 = 0.07;
 /// Color del tirador de rotación (cian, como el indicador de snap).
 const ROTATE_HANDLE_COLOR: Color = Color::srgb(0.25, 0.75, 0.85);
 
@@ -133,8 +132,6 @@ const FOCUS_COLOR: Color = Color::srgb(1.0, 0.35, 0.85);
 const FOCUS_RADIUS: f32 = 0.07;
 /// Guías (6.4): cian translúcido tenue (referencia, no geometría).
 const GUIDE_COLOR: Color = Color::srgba(0.30, 0.80, 0.90, 0.7);
-/// Ticks de regla en los bordes del papel.
-const RULER_COLOR: Color = Color::srgb(0.45, 0.45, 0.50);
 /// Indicador del snap de objeto/ángulo capturado por el preview (6.1):
 /// pequeño y cian, visible sobre cualquier color de pluma.
 const SNAP_INDICATOR_COLOR: Color = Color::srgb(0.30, 0.90, 0.95);
@@ -1648,15 +1645,12 @@ pub fn draw_editor(
     // activas — H/V y las diagonales 45° (sus cruces son los centros de celda).
     if grid_view.show {
         let extent = document.0.paper_extent();
-        let step = document.0.grid_step();
-        let fams = document.0.grid_families();
-        if fams.hv {
-            for (a, b) in editor::grid_lines_layout_extent(extent, step) {
-                gizmos.line(a, b, GRID_COLOR);
-            }
+        let steps = document.0.grid_steps();
+        for (a, b) in editor::grid_lines_layout_extent(extent, steps.vertical, steps.horizontal) {
+            gizmos.line(a, b, GRID_COLOR);
         }
-        if fams.diag45 {
-            for (a, b) in editor::grid_diagonals_layout_extent(extent, step) {
+        if let Some(sd) = steps.diag45 {
+            for (a, b) in editor::grid_diagonals_layout_extent(extent, sd) {
                 gizmos.line(a, b, GRID_DIAGONAL_COLOR);
             }
         }

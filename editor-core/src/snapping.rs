@@ -171,17 +171,8 @@ fn grid_or_raw(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> Sn
     if !config.grid {
         return SnapResult { point: raw, kind: SnapKind::Raw };
     }
-    let step = doc.grid_step();
-    if !(step > 0.0) {
-        return SnapResult { point: raw, kind: SnapKind::Raw };
-    }
     let (w, h) = doc.paper_extent();
-    let fams = doc.grid_families();
-    let node = |v: f64, max: f64| ((v / step).round() * step).clamp(0.0, max);
-    let center = |v: f64, max: f64| {
-        let c = ((v / step - 0.5).round() + 0.5) * step;
-        c.clamp(step * 0.5, (max - step * 0.5).max(step * 0.5))
-    };
+    let steps = doc.grid_steps();
 
     let mut best: Option<(f64, (f64, f64))> = None;
     let mut consider = |p: (f64, f64)| {
@@ -190,10 +181,24 @@ fn grid_or_raw(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> Sn
             best = Some((d, p));
         }
     };
-    if fams.hv {
-        consider((node(raw.0, w), node(raw.1, h)));
+    // NODO de la familia ortogonal: cada eje redondea con SU paso (las cuentas
+    // de columnas y filas son independientes). Si solo una está activa, el otro
+    // eje queda libre — snapear una coordenada y la otra no es exactamente lo
+    // que se espera de una familia de líneas paralelas.
+    let node = |v: f64, step: f64, max: f64| ((v / step).round() * step).clamp(0.0, max);
+    match (steps.vertical, steps.horizontal) {
+        (Some(sx), Some(sy)) => consider((node(raw.0, sx, w), node(raw.1, sy, h))),
+        (Some(sx), None) => consider((node(raw.0, sx, w), raw.1)),
+        (None, Some(sy)) => consider((raw.0, node(raw.1, sy, h))),
+        (None, None) => {}
     }
-    if fams.diag45 {
+    // CENTROS de la celda de la familia diagonal: su propio retículo (ver el
+    // límite declarado en `GridFamilies`).
+    if let Some(sd) = steps.diag45 {
+        let center = |v: f64, max: f64| {
+            let c = ((v / sd - 0.5).round() + 0.5) * sd;
+            c.clamp(sd * 0.5, (max - sd * 0.5).max(sd * 0.5))
+        };
         consider((center(raw.0, w), center(raw.1, h)));
     }
     match best {
@@ -399,7 +404,7 @@ mod tests {
     fn diag45_snaps_to_cell_centers() {
         use crate::document::GridFamilies;
         let mut d = doc();
-        d.set_grid_families(GridFamilies { hv: false, diag45: true, diag225: false });
+        d.set_grid_families(GridFamilies { vertical: 0, horizontal: 0, diag45: 8 });
         let cfg = SnapConfig::grid_only();
         let hit = snap_point(&d, (0.13, 0.11), &cfg);
         assert_eq!(hit.point, (0.125, 0.125), "capturó el centro de celda");
@@ -412,7 +417,7 @@ mod tests {
     fn hv_and_diag45_pick_nearest_virtual_vertex() {
         use crate::document::GridFamilies;
         let mut d = doc();
-        d.set_grid_families(GridFamilies { hv: true, diag45: true, diag225: false });
+        d.set_grid_families(GridFamilies { vertical: 8, horizontal: 8, diag45: 8 });
         let cfg = SnapConfig::grid_only();
         assert_eq!(snap_point(&d, (0.24, 0.26), &cfg).point, (0.25, 0.25), "nodo más cerca");
         assert_eq!(snap_point(&d, (0.12, 0.38), &cfg).point, (0.125, 0.375), "centro más cerca");

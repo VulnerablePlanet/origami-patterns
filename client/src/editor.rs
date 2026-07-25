@@ -50,29 +50,38 @@ pub fn paper_corners_layout(paper_size: f64) -> [Vec3; 4] {
 /// Pares (inicio, fin) de las líneas INTERIORES de la rejilla de snap en
 /// coordenadas de render (el contorno lo dibujan las esquinas, no la rejilla).
 pub fn grid_lines_layout(paper_size: f64, divisions: u32) -> Vec<(Vec3, Vec3)> {
-    grid_lines_layout_extent((paper_size, paper_size), paper_size / f64::from(divisions.max(1)))
+    let step = Some(paper_size / f64::from(divisions.max(1)));
+    grid_lines_layout_extent((paper_size, paper_size), step, step)
 }
 
 /// Variante para papel de extensión rectangular (papel poligonal de 6.1: la
 /// rejilla cubre el bounding box; con papel cóncavo algunas líneas cruzan
 /// fuera del polígono — cosmético y documentado, el snap de rejilla sigue
 /// siendo el mismo paso en todo el plano).
-pub fn grid_lines_layout_extent(extent: (f64, f64), step: f64) -> Vec<(Vec3, Vec3)> {
+pub fn grid_lines_layout_extent(
+    extent: (f64, f64),
+    step_x: Option<f64>,
+    step_y: Option<f64>,
+) -> Vec<(Vec3, Vec3)> {
     let (w, h) = (extent.0 as f32, extent.1 as f32);
-    let step = step as f32;
     let mut lines = Vec::new();
-    if step <= 0.0 {
-        return lines;
+    // Cada familia con SU paso: las columnas parten el ancho y las filas el alto,
+    // y una puede estar activa sin la otra.
+    if let Some(sx) = step_x.filter(|s| *s > 0.0) {
+        let sx = sx as f32;
+        let mut x = sx;
+        while x < w - sx * 0.5 {
+            lines.push((Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, h)));
+            x += sx;
+        }
     }
-    let mut x = step;
-    while x < w - step * 0.5 {
-        lines.push((Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, h)));
-        x += step;
-    }
-    let mut y = step;
-    while y < h - step * 0.5 {
-        lines.push((Vec3::new(0.0, 0.0, y), Vec3::new(w, 0.0, y)));
-        y += step;
+    if let Some(sy) = step_y.filter(|s| *s > 0.0) {
+        let sy = sy as f32;
+        let mut y = sy;
+        while y < h - sy * 0.5 {
+            lines.push((Vec3::new(0.0, 0.0, y), Vec3::new(w, 0.0, y)));
+            y += sy;
+        }
     }
     lines
 }

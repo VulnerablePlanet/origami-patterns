@@ -197,23 +197,61 @@ impl Clipboard {
     }
 }
 
-/// Familias de la rejilla de construcción (7.1). Cada familia ACTIVA aporta
-/// vértices virtuales snapeables: `hv` los NODOS de la rejilla (`round(x/s)·s`);
-/// `diag45` los CENTROS de celda (donde se cruzan las dos diagonales a 45°,
-/// `(round(x/s−0.5)+0.5)·s`). `diag225` son líneas de construcción a 22.5° (por
-/// ahora solo visuales; las direcciones a 22.5° al dibujar las cubre el snap
-/// angular). Viaja con el proyecto. Por defecto solo `hv` (comportamiento 4.1).
+/// Familias de la rejilla de construcción, cada una con SU PROPIO número de
+/// divisiones (0 = familia apagada). Antes eran tres booleanos con una sola
+/// cuenta común; el diseño de patrones necesita independencia — es corriente
+/// querer 16 columnas con 8 filas, o una malla de diagonales más fina que la
+/// ortogonal.
+///
+/// Cada familia activa aporta VÉRTICES VIRTUALES snapeables, y el snap sigue
+/// siendo O(1) por familia (aritmética, sin recorrer líneas):
+/// - `vertical`/`horizontal` → los NODOS `round(x/sx)·sx`, `round(y/sy)·sy`.
+/// - `diag45` → los CENTROS de su propia celda, donde se cruzan las dos
+///   diagonales de esa familia.
+///
+/// LÍMITE DECLARADO (misma familia de razones que el «no hay rejilla a 22.5°»
+/// del ADR-0006): con `vertical != horizontal` la celda ortogonal es un
+/// RECTÁNGULO, y entonces las diagonales a 45° NO pasan por los nodos H/V —
+/// son un retículo propio e independiente. Es geometría, no un defecto: una
+/// diagonal a 45° solo casa con el retículo cuando la celda es cuadrada.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct GridFamilies {
-    pub hv: bool,
-    pub diag45: bool,
-    pub diag225: bool,
+    /// Divisiones a lo ancho: cuántas COLUMNAS (líneas verticales). 0 = apagada.
+    pub vertical: u32,
+    /// Divisiones a lo alto: cuántas FILAS (líneas horizontales). 0 = apagada.
+    pub horizontal: u32,
+    /// Divisiones de la familia DIAGONAL a 45°. 0 = apagada.
+    pub diag45: u32,
 }
 
 impl Default for GridFamilies {
+    /// «SIN ESPECIFICAR»: todo a cero. No significa «rejilla apagada» sino
+    /// «hereda las divisiones base del documento» — ver
+    /// [`EditorDocument::grid_families`]. Es lo que hace que un proyecto guardado
+    /// ANTES de las familias independientes abra exactamente como siempre.
     fn default() -> Self {
-        GridFamilies { hv: true, diag45: false, diag225: false }
+        GridFamilies { vertical: 0, horizontal: 0, diag45: 0 }
     }
+}
+
+impl GridFamilies {
+    /// Rejilla ortogonal uniforme (celda cuadrada) sin diagonales.
+    pub fn uniform(divisions: u32) -> Self {
+        GridFamilies { vertical: divisions, horizontal: divisions, diag45: 0 }
+    }
+
+    /// `true` si NO hay ninguna familia activa (rejilla invisible y sin snap).
+    pub fn is_empty(self) -> bool {
+        self.vertical == 0 && self.horizontal == 0 && self.diag45 == 0
+    }
+}
+
+/// Paso de cada familia sobre su eje. `None` = familia apagada.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridSteps {
+    pub vertical: Option<f64>,
+    pub horizontal: Option<f64>,
+    pub diag45: Option<f64>,
 }
 
 /// El documento del editor. Ver las decisiones semánticas del módulo.
@@ -235,9 +273,14 @@ pub struct EditorDocument {
     /// anteriores a esta fase (sin el campo) siguen cargando con lista vacía.
     #[serde(default)]
     constraints: Vec<Constraint>,
-    /// Familias de rejilla activas (7.1). `serde(default)` = solo H/V, así los
-    /// proyectos previos cargan con el comportamiento de antes.
-    #[serde(default)]
+    /// Familias de rejilla, cada una con sus divisiones.
+    ///
+    /// Clave `grid` (no `grid_families`) A PROPÓSITO: en proyectos anteriores
+    /// `grid_families` eran BOOLEANOS, y deserializarlos como cuentas reventaría.
+    /// Con la clave nueva el campo viejo se ignora y `default` deja la rejilla
+    /// «sin especificar», que el accesor resuelve heredando `grid_divisions` — un
+    /// proyecto antiguo abre exactamente igual que siempre.
+    #[serde(default, rename = "grid")]
     grid_families: GridFamilies,
     next_id: u64,
 }
@@ -380,15 +423,38 @@ impl EditorDocument {
         self.grid_divisions
     }
 
-    /// Familias de rejilla activas (7.1).
+    /// Familias de rejilla activas, ya RESUELTAS: si no se ha especificado
+    /// ninguna (todo a cero), se hereda la rejilla ortogonal uniforme de
+    /// `grid_divisions`. Esa herencia es lo que mantiene el comportamiento
+    /// clásico y lo que hace que los proyectos antiguos —que no tienen el campo—
+    /// abran igual que siempre.
     pub fn grid_families(&self) -> GridFamilies {
-        self.grid_families
+        if self.grid_families.is_empty() {
+            GridFamilies::uniform(self.grid_divisions)
+        } else {
+            self.grid_families
+        }
     }
 
     /// Reconfigura las familias de rejilla (7.1). Ayuda de HERRAMIENTA/vista:
     /// cambia qué vértices virtuales existen para el snap, no la geometría.
     pub fn set_grid_families(&mut self, families: GridFamilies) {
         self.grid_families = families;
+    }
+
+    /// Paso de CADA familia sobre su eje (`None` = apagada). El ancho se parte
+    /// en `vertical` columnas y el alto en `horizontal` filas, así que en papel
+    /// rectangular con cuentas iguales las celdas siguen el papel; la diagonal
+    /// usa el lado mayor, que es su propio retículo.
+    pub fn grid_steps(&self) -> GridSteps {
+        let (w, h) = self.paper_extent();
+        let g = self.grid_families();
+        let step = |n: u32, extent: f64| (n > 0).then(|| extent / f64::from(n));
+        GridSteps {
+            vertical: step(g.vertical, w),
+            horizontal: step(g.horizontal, h),
+            diag45: step(g.diag45, self.paper_size()),
+        }
     }
 
     /// Paso de la rejilla (extensión máxima / divisiones). Celdas cuadradas
@@ -1560,5 +1626,44 @@ mod tests {
         // Mover un extremo SÍ.
         d.move_endpoint(a, EndpointRef::P1, (0.3, 0.3)).unwrap();
         assert_ne!(d.validation_hash(), after_assign, "mover un extremo cambia la huella");
+    }
+
+    /// GARANTIZA: una rejilla «sin especificar» HEREDA las divisiones base —
+    /// es lo que hace que un proyecto guardado antes de las familias
+    /// independientes abra exactamente igual que siempre.
+    #[test]
+    fn unspecified_grid_inherits_the_base_divisions() {
+        let d = EditorDocument::new(2.0, 16).unwrap();
+        let g = d.grid_families();
+        assert_eq!((g.vertical, g.horizontal), (16, 16), "hereda la base");
+        assert_eq!(g.diag45, 0, "sin diagonales por defecto");
+        let s = d.grid_steps();
+        assert_eq!(s.vertical, Some(2.0 / 16.0));
+        assert_eq!(s.horizontal, Some(2.0 / 16.0));
+        assert_eq!(s.diag45, None, "familia apagada = sin paso");
+    }
+
+    /// GARANTIZA: cada familia manda sobre SU eje. Con 16 columnas y 4 filas,
+    /// los pasos son distintos — la celda deja de ser cuadrada, que es
+    /// justamente lo que el diseño de patrones necesita poder pedir.
+    #[test]
+    fn families_have_independent_steps() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.set_grid_families(GridFamilies { vertical: 16, horizontal: 4, diag45: 8 });
+        let s = d.grid_steps();
+        assert_eq!(s.vertical, Some(2.0 / 16.0), "columnas mandan en x");
+        assert_eq!(s.horizontal, Some(2.0 / 4.0), "filas mandan en y");
+        assert_eq!(s.diag45, Some(2.0 / 8.0), "la diagonal es su propio reticulo");
+    }
+
+    /// GARANTIZA: 0 divisiones APAGA esa familia, sin apagar las demás.
+    #[test]
+    fn zero_divisions_turns_a_single_family_off() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.set_grid_families(GridFamilies { vertical: 8, horizontal: 0, diag45: 0 });
+        let s = d.grid_steps();
+        assert!(s.vertical.is_some(), "las columnas siguen");
+        assert_eq!(s.horizontal, None, "las filas se apagan");
+        assert_eq!(s.diag45, None);
     }
 }

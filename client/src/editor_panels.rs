@@ -24,13 +24,18 @@ use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
-    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GuideAxis, Paper,
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GuideAxis,
+    Paper,
 };
 use editor_core::selection::Selection2D;
 use engine::planar::SegmentAssignment;
 
 /// Operación pendiente sobre capas (recolectada durante el pintado para no
 /// mutar el documento mientras se itera).
+/// Rejillas predefinidas del diseño de patrones: 8 y sus múltiplos son las del
+/// box-pleating, y son las que uno teclea una y otra vez.
+const GRID_PRESETS: [u32; 5] = [8, 16, 24, 32, 64];
+
 enum LayerOp {
     SetActive(u64),
     SetVisible(u64, bool),
@@ -684,36 +689,49 @@ fn grid_panel(
     let mut mutated = false;
     ui.horizontal(|ui| {
         ui.label("Rejilla");
-        let mut divisions = document.grid_divisions();
-        if ui
-            .add(egui::DragValue::new(&mut divisions).range(1..=64).suffix(" div"))
-            .changed()
-            && document.set_grid_divisions(divisions).is_ok()
-        {
-            mutated = true;
-        }
-        if ui.small_button("×2").clicked()
-            && document.set_grid_divisions((document.grid_divisions() * 2).min(64)).is_ok()
-        {
-            mutated = true;
-        }
-        if ui.small_button("÷2").clicked()
-            && document.set_grid_divisions((document.grid_divisions() / 2).max(1)).is_ok()
-        {
-            mutated = true;
-        }
         ui.checkbox(&mut grid_view.show, "Ver");
     });
-    let mut fams = document.grid_families();
+    // PRESETS: las mallas habituales del diseño de patrones. 8 y sus múltiplos
+    // son las del box-pleating; tenerlas a un clic evita teclear lo de siempre.
     ui.horizontal(|ui| {
-        let mut changed = false;
-        changed |= ui.checkbox(&mut fams.hv, "H/V").changed();
-        changed |= ui.checkbox(&mut fams.diag45, "Diagonales 45°").changed();
-        if changed {
-            document.set_grid_families(fams);
-            mutated = true;
+        for n in GRID_PRESETS {
+            let g = document.grid_families();
+            let active = g.vertical == n && g.horizontal == n;
+            if ui.selectable_label(active, format!("{n}")).clicked() {
+                let diag = document.grid_families().diag45;
+                document.set_grid_families(GridFamilies {
+                    vertical: n,
+                    horizontal: n,
+                    diag45: diag,
+                });
+                mutated = true;
+            }
         }
     });
+    // Y el control fino, familia a familia (0 = apagada).
+    let mut fams = document.grid_families();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("V");
+        changed |= ui
+            .add(egui::DragValue::new(&mut fams.vertical).range(0..=64))
+            .on_hover_text("columnas (lineas verticales); 0 = apagada")
+            .changed();
+        ui.label("H");
+        changed |= ui
+            .add(egui::DragValue::new(&mut fams.horizontal).range(0..=64))
+            .on_hover_text("filas (lineas horizontales); 0 = apagada")
+            .changed();
+        ui.label("45");
+        changed |= ui
+            .add(egui::DragValue::new(&mut fams.diag45).range(0..=64))
+            .on_hover_text("diagonales a 45 grados; 0 = apagada")
+            .changed();
+    });
+    if changed {
+        document.set_grid_families(fams);
+        mutated = true;
+    }
     mutated
 }
 
