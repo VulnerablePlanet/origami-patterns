@@ -430,12 +430,14 @@ pub fn editor_toggle(
 /// fijo). Corre DESPUÉS de `view_toggle` y sobreescribe su órbita mientras
 /// el editor está activo, con el mismo contrato de mezcla (blend 0 ⇒ cámara
 /// 3D guardada exacta) — el zoom hereda gratis la transición 2D↔3D.
+#[allow(clippy::too_many_arguments)]
 pub fn editor_camera(
     mode: Res<EditorModeRes>,
     transition: Res<ViewTransitionRes>,
     saved: Res<SavedOrbitRes>,
     document: Res<EditorDocumentRes>,
     camera: Single<&Projection, With<Camera3d>>,
+    free: Res<crate::ui::UiFreeAreaRes>,
     mut view: ResMut<EditorViewRes>,
     mut orbit: ResMut<OrbitRes>,
 ) {
@@ -447,12 +449,16 @@ pub fn editor_camera(
         .get_or_insert_with(|| crate::editor_view::EditorView::reset(document.0.paper_extent()));
     let base = saved.0.unwrap_or(orbit.0);
     let (fov_y, aspect) = perspective_params(&camera);
-    let corners: Vec<_> = v
-        .corners()
-        .into_iter()
-        .map(editor::paper_point_to_render)
-        .collect();
-    let top = view_transition::top_down_orbit(&corners, base.yaw, fov_y, aspect);
+    // Encuadre PROPIO del editor (no `top_down_orbit`): papel RECTO (yaw 0),
+    // ajuste exacto al rectángulo de vista y centrado en el área que los
+    // paneles de egui dejan libre. Ver `view_transition::editor_top_down_orbit`.
+    let top = view_transition::editor_top_down_orbit(
+        editor::paper_point_to_render(v.center),
+        v.half_extent as f32,
+        fov_y,
+        aspect,
+        free.0,
+    );
     orbit.0 = view_transition::blend_orbit(&base, &top, transition.0.blend());
 }
 

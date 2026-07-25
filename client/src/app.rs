@@ -290,6 +290,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceChannelRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
+            .init_resource::<ui::UiFreeAreaRes>()
             .init_resource::<LeftDragRes>()
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorDocumentRes>()

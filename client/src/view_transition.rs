@@ -160,6 +160,72 @@ pub fn top_down_orbit(layout: &[Vec3], yaw: f32, fov_y: f32, aspect: f32) -> Orb
     orbit
 }
 
+/// Área del viewport que NO tapan los paneles de egui, en FRACCIONES del
+/// viewport completo. La cámara renderiza a la ventana entera (los paneles se
+/// pintan encima), así que encuadrar contra el viewport completo deja el papel
+/// descentrado y comido por el panel lateral; con esto se encuadra contra lo que
+/// el usuario ve de verdad.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FreeArea {
+    /// Tamaño del área libre como fracción del viewport: `(ancho, alto)`.
+    pub size: (f32, f32),
+    /// Desplazamiento del centro del área libre respecto al centro del viewport,
+    /// en fracciones del viewport. Positivos: x hacia la DERECHA, y hacia ABAJO
+    /// (convenio de pantalla de egui).
+    pub center_offset: (f32, f32),
+}
+
+impl Default for FreeArea {
+    /// Sin paneles: el área libre es el viewport entero.
+    fn default() -> Self {
+        FreeArea { size: (1.0, 1.0), center_offset: (0.0, 0.0) }
+    }
+}
+
+/// Órbita cenital del EDITOR 2D: mira el rectángulo de vista desde arriba.
+///
+/// Se diferencia de [`top_down_orbit`] en tres cosas, y las tres son requisitos
+/// del editor (no del visor 3D):
+///
+/// 1. **Yaw CERO**: el papel se ve RECTO. `top_down_orbit` hereda el yaw de la
+///    órbita 3D para que la transición sea continua, lo cual en el visor está
+///    bien pero en un editor CAD deja el papel torcido.
+/// 2. **Encuadre AJUSTADO al rectángulo**, no a su esfera circunscrita:
+///    `frame_points` usa la semidiagonal (garantía para cualquier orientación de
+///    cámara), que en una vista cenital fija desperdicia un factor √2 de
+///    pantalla. Aquí la orientación es conocida, así que el ajuste es exacto.
+/// 3. **Centrado en el ÁREA LIBRE** (`free`), no en el viewport completo.
+///
+/// Mapeo (con yaw 0 y pitch −90°): pantalla-horizontal ↔ mundo **X**,
+/// pantalla-vertical ↔ mundo **−Z**; y el papel entra como `(px, py) → (x, z)`.
+pub fn editor_top_down_orbit(
+    center: Vec3,
+    half_extent: f32,
+    fov_y: f32,
+    aspect: f32,
+    free: FreeArea,
+) -> OrbitState {
+    let tan_v = (fov_y * 0.5).tan().max(1e-6);
+    let tan_h = (tan_v * aspect).max(1e-6);
+    let (sx, sy) = (free.size.0.max(1e-3), free.size.1.max(1e-3));
+    // Distancia mínima para que el rectángulo quepa DENTRO del área libre por
+    // ambos ejes (el eje limitante manda).
+    let distance = (half_extent / (tan_h * sx))
+        .max(half_extent / (tan_v * sy))
+        .max(crate::camera_controller::MIN_DISTANCE);
+    // El target siempre se pinta en el centro del VIEWPORT, así que para que el
+    // papel caiga en el centro del ÁREA LIBRE hay que desplazarlo en sentido
+    // CONTRARIO al offset de esa área.
+    let (world_w, world_h) = (distance * tan_h, distance * tan_v);
+    let target = center
+        - Vec3::new(
+            free.center_offset.0 * 2.0 * world_w,
+            0.0,
+            free.center_offset.1 * 2.0 * world_h,
+        );
+    OrbitState { target, yaw: 0.0, pitch: -MAX_PITCH, distance }
+}
+
 /// Mezcla dos estados de cámara orbital con el mismo contrato de extremos
 /// exactos que `blend_positions` (blend 0 ⇒ `a` EXACTO, blend 1 ⇒ `b` EXACTO:
 /// al volver a 3D la cámara se restaura bit a bit).
@@ -347,5 +413,64 @@ mod tests {
         let center = (min + max) * 0.5;
         assert!((orbit.target - center).length() < 1e-5, "encuadra el centro del patrón");
         assert!(orbit.eye().y > 0.0, "la cámara queda por encima del papel");
+    }
+
+    // --- Cámara del editor 2D (papel recto, ajustado y centrado) -------------
+
+    const FOV: f32 = std::f32::consts::FRAC_PI_4;
+
+    /// Semiextensión del papel visible en el plano, a la distancia dada.
+    fn visible_half(distance: f32, fov_y: f32, aspect: f32) -> (f32, f32) {
+        let tan_v = (fov_y * 0.5).tan();
+        (distance * tan_v * aspect, distance * tan_v)
+    }
+
+    /// GARANTIZA: el papel se ve RECTO (yaw 0) y desde arriba, sea cual sea el
+    /// yaw con el que se venía orbitando en 3D — el editor es CAD, no visor.
+    #[test]
+    fn editor_orbit_is_axis_aligned_and_top_down() {
+        let orbit = editor_top_down_orbit(Vec3::new(1.0, 0.0, 1.0), 1.1, FOV, 16.0 / 9.0, FreeArea::default());
+        assert_eq!(orbit.yaw, 0.0, "el papel no puede salir girado");
+        assert_eq!(orbit.pitch, -MAX_PITCH, "vista cenital");
+        assert!(orbit.eye().y > 0.0, "la cámara mira desde arriba");
+    }
+
+    /// GARANTIZA: sin paneles, el papel queda CENTRADO y el encuadre es AJUSTADO
+    /// — cabe entero y ocupa el eje limitante casi por completo (nada del factor
+    /// √2 que desperdiciaba la esfera circunscrita de `frame_points`).
+    #[test]
+    fn editor_orbit_fits_tightly_and_centers() {
+        let center = Vec3::new(1.0, 0.0, 1.0);
+        let half = 1.1;
+        let aspect = 16.0 / 9.0;
+        let orbit = editor_top_down_orbit(center, half, FOV, aspect, FreeArea::default());
+        assert!((orbit.target - center).length() < 1e-5, "centrado en el papel");
+        let (vw, vh) = visible_half(orbit.distance, FOV, aspect);
+        assert!(vw >= half - 1e-4 && vh >= half - 1e-4, "el papel cabe entero");
+        // El eje limitante (el más estrecho) queda ajustado, no sobrado.
+        assert!((vw.min(vh) - half).abs() < 1e-4, "encuadre ajustado al papel");
+    }
+
+    /// GARANTIZA: con un panel lateral a la izquierda, el papel se centra en el
+    /// ÁREA LIBRE (se desplaza a la derecha) y sigue cabiendo dentro de ella.
+    #[test]
+    fn editor_orbit_centers_on_the_free_area() {
+        let center = Vec3::new(1.0, 0.0, 1.0);
+        let half = 1.1;
+        let aspect = 16.0 / 9.0;
+        // Panel izquierdo que ocupa el 30 %: el área libre es el 70 % derecho.
+        let free = FreeArea { size: (0.7, 1.0), center_offset: (0.15, 0.0) };
+        let orbit = editor_top_down_orbit(center, half, FOV, aspect, free);
+        assert!(orbit.target.x < center.x, "el target se desplaza para dejar sitio al panel");
+        let (vw, vh) = visible_half(orbit.distance, FOV, aspect);
+        // El papel debe caber en la FRACCIÓN libre, no en el viewport entero.
+        assert!(vw * free.size.0 >= half - 1e-4, "cabe en el ancho libre");
+        assert!(vh * free.size.1 >= half - 1e-4, "cabe en el alto libre");
+        // Y el centro del papel cae exactamente en el centro del área libre.
+        let paper_screen_x = (center.x - orbit.target.x) / vw; // fracción desde el centro
+        assert!(
+            (paper_screen_x / 2.0 - free.center_offset.0).abs() < 1e-4,
+            "el papel cae en el centro del área libre"
+        );
     }
 }

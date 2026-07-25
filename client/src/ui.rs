@@ -56,6 +56,13 @@ pub struct HelpOverlayRes(pub HelpOverlay);
 #[derive(Resource, Default)]
 pub struct UiHoverRes(pub bool);
 
+/// Área del viewport que NO tapan los paneles de egui, publicada por el pass de
+/// egui igual que [`UiHoverRes`]. La cámara del editor la usa para encuadrar el
+/// papel contra lo que el usuario VE (si se encuadra contra la ventana entera,
+/// el panel lateral se come el papel y lo deja descentrado).
+#[derive(Resource, Default)]
+pub struct UiFreeAreaRes(pub crate::view_transition::FreeArea);
+
 /// Command palette (Ctrl+K, 6.4): estado de la ventana de comandos. Es otra
 /// cara del MISMO catálogo (`ui_panel::palette_matches`): cada entrada emite
 /// el mismo `UiActionMsg` que su botón/tecla.
@@ -168,9 +175,26 @@ fn palette_window(
 /// `editor_panels::editor_panels` —, porque egui solo conoce sus áreas una
 /// vez declaradas). `wants_pointer_input` cubre además el arrastre de una
 /// ventana/scrollbar que sale del área.
-pub fn publish_hover(mut contexts: EguiContexts, mut hover: ResMut<UiHoverRes>) -> Result {
+pub fn publish_hover(
+    mut contexts: EguiContexts,
+    mut hover: ResMut<UiHoverRes>,
+    mut free: ResMut<UiFreeAreaRes>,
+) -> Result {
     let ctx = contexts.ctx_mut()?;
     hover.0 = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+    // Área libre = lo que queda tras los paneles (egui ya lo calcula), en
+    // fracciones del viewport. En egui la y crece hacia ABAJO, que es el mismo
+    // convenio que espera `FreeArea`.
+    let screen = ctx.viewport_rect();
+    let avail = ctx.available_rect();
+    let (sw, sh) = (screen.width().max(1.0), screen.height().max(1.0));
+    free.0 = crate::view_transition::FreeArea {
+        size: (avail.width() / sw, avail.height() / sh),
+        center_offset: (
+            (avail.center().x - screen.center().x) / sw,
+            (avail.center().y - screen.center().y) / sh,
+        ),
+    };
     Ok(())
 }
 
