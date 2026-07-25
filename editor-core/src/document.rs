@@ -1738,4 +1738,19 @@ mod tests {
         let a = crate::paper_cut::area(&d.paper_outline());
         assert!((a - (4.0 - 4.0 * 0.125)).abs() < 1e-9, "area del octogono: {a}");
     }
+
+    /// GARANTIZA: tras RECORTAR el papel se sigue pudiendo dibujar con
+    /// normalidad. Regresión de un síntoma reportado en la prueba web («tras
+    /// usar corte no me deja hacer líneas»): había que descartar que el papel
+    /// recortado bloqueara el dibujo antes de buscar la causa en la UI.
+    #[test]
+    fn drawing_still_works_after_cutting_the_paper() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.cut_paper((0.0, 0.5), (0.5, 0.0)).unwrap();
+        let m = d.add_crease((0.6, 0.6), (1.6, 1.6), SegmentAssignment::Mountain).unwrap();
+        assert!(m.is_some(), "montaña tras recortar");
+        let v = d.add_crease((1.8, 0.2), (0.2, 1.8), SegmentAssignment::Valley).unwrap();
+        assert!(v.is_some(), "valle tras recortar");
+        assert_eq!(d.elements().len(), 2, "ambos trazos entran");
+    }
 }

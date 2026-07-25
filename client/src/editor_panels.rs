@@ -93,20 +93,23 @@ pub fn editor_panels(
             }
         });
 
-        // Pluma (estado directo, como las teclas M/V/X).
+        // Pluma. Elegir pluma —por BOTÓN o por tecla M/V/X— significa querer
+        // DIBUJAR con ella, así que además activa la herramienta Dibujar. Sin
+        // esto, cambiar de pluma con la herramienta Seleccionar activa no hacía
+        // nada visible: el arrastre seguía siendo rubber-band y parecía que la
+        // pluma se hubiera «quedado pegada» en la anterior.
         ui.add_space(6.0);
         ui.label("Pluma");
         ui.horizontal(|ui| {
-            if ui.selectable_label(pen.0 == SegmentAssignment::Mountain, "Montaña (M)").clicked()
-            {
-                pen.0 = SegmentAssignment::Mountain;
-            }
-            if ui.selectable_label(pen.0 == SegmentAssignment::Valley, "Valle (V)").clicked() {
-                pen.0 = SegmentAssignment::Valley;
-            }
-            if ui.selectable_label(pen.0 == SegmentAssignment::Cut, "Corte (X)").clicked() {
-                pen.0 = SegmentAssignment::Cut;
-            }
+            let mut choose = |ui: &mut egui::Ui, which: SegmentAssignment, label: &str| {
+                if ui.selectable_label(pen.0 == which, label).clicked() {
+                    pen.0 = which;
+                    writer.write(UiActionMsg(UiAction::ToolDraw));
+                }
+            };
+            choose(ui, SegmentAssignment::Mountain, "Montaña (M)");
+            choose(ui, SegmentAssignment::Valley, "Valle (V)");
+            choose(ui, SegmentAssignment::Cut, "Corte (X)");
         });
         color_legend(ui);
 
