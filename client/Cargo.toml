@@ -106,17 +106,21 @@ version = "0.18"
 default-features = false
 features = ["multi_threaded"]
 
-# WASM: backend de render WebGPU (Fase 8, prueba web). Se eligió WebGPU sobre
-# WebGL2 porque los GIZMOS de Bevy 0.18 no se dibujaban bajo WebGL2 en el
-# navegador (mallas 3D y egui sí; el editor 2D es 100% gizmos → salía vacío);
-# WebGPU renderiza gizmos con seguridad y prioriza rendimiento. En 2026 el
-# soporte de navegador es amplio (Chrome/Edge/Firefox/Safari por defecto), a
-# costa de exigir un navegador con WebGPU. Ver research/ y ADR-0006/0007.
-# No lleva `multi_threaded`.
+# WASM: backend de render WebGL2, imprescindible para pintar en el navegador
+# (sin backend de render wasm no dibuja nada). No lleva `multi_threaded`.
+#
+# NO cambiar a `webgpu` a la ligera: en `bevy_render::settings` la selección es
+# EXCLUYENTE por `cfg!` — `Backends::GL` solo se elige con
+# `all(feature = "webgl", not(feature = "webgpu"))`, y `webgpu` fuerza
+# `Backends::BROWSER_WEBGPU` SIN fallback (los limits también se eligen por
+# `cfg!`, así que activar ambas features tampoco da fallback en runtime). En una
+# máquina sin adaptador WebGPU la app PANICA al arrancar con "Unable to find a
+# GPU!" — probado en Windows 10 IoT LTSC, que sí tiene WebGL2. WebGL2 es el
+# denominador común seguro.
 [target.'cfg(target_arch = "wasm32")'.dependencies.bevy]
 version = "0.18"
 default-features = false
-features = ["webgpu"]
+features = ["webgl2"]
 
 # `data` arrastra `rand 0.8` → `getrandom 0.2`, que en wasm32-unknown-unknown
 # no compila sin declarar backend explícito. El feature "js" delega en
