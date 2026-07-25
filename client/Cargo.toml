@@ -83,6 +83,17 @@ features = [
     "bevy_core_pipeline",
     "bevy_pbr",
     "bevy_gizmos",
+    # OBLIGATORIA junto a `bevy_gizmos`: desde Bevy 0.18 el crate de gizmos está
+    # PARTIDO en dos — `bevy_gizmos` es solo la API (el `Gizmos` SystemParam y su
+    # storage) y `bevy_gizmos_render` es quien DIBUJA. Con solo la API el código
+    # compila y `gizmos.line(...)` se acepta sin error, pero los trazos van a un
+    # buffer que nadie pinta: TODO el editor 2D (rejilla, contorno del papel,
+    # trazos, handles) y los overlays 3D (líneas de pliegue, vértices, slider)
+    # salen INVISIBLES, en nativo y en wasm por igual. Los tests del cliente son
+    # headless, así que ninguno lo caza: la única señal es mirar la pantalla.
+    # La variante WebGL2/WebGPU se cablea sola (`bevy_gizmos_render?/webgl` en la
+    # feature `webgl` de bevy_internal, que solo aplica si esta está activada).
+    "bevy_gizmos_render",
     "bevy_log",
     # Fase 6.0: el panel de botones y la ayuda migraron a egui (bevy_egui,
     # arriba) — las features `bevy_ui_render`/`default_font` de la Fase 4.4

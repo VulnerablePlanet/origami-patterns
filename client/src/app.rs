@@ -35,6 +35,18 @@ use crate::view_transition::{self, ViewTransition};
 use engine::physics::{Material, PhysicsParams, PhysicsSession};
 use engine::projection::ProjectionConfig;
 
+// GUARDARRAÍL DE COMPILACIÓN del render de gizmos. Desde Bevy 0.18 el crate está
+// PARTIDO: `bevy_gizmos` es la API (el `Gizmos` SystemParam) y
+// `bevy_gizmos_render` es quien DIBUJA. `DefaultPlugins` añade
+// `GizmoRenderPlugin` SOLO bajo `#[cfg(feature = "bevy_gizmos_render")]`, así que
+// sin esa feature `gizmos.line(...)` compila, no avisa y NO PINTA NADA — el
+// editor 2D entero (rejilla, contorno, trazos) y los overlays 3D salen
+// invisibles. Ocurrió de verdad (Fase 8) y ningún test lo cazó porque todos son
+// headless: la única señal era mirar la pantalla. Este `use` rompe el BUILD si
+// alguien quita la feature, que es donde queremos la señal.
+#[allow(unused_imports)]
+use bevy::gizmos_render::GizmoRenderPlugin as _GizmoRenderIsLinked;
+
 /// Sensibilidad de la órbita en radianes por píxel.
 const ORBIT_SENSITIVITY: f32 = 0.005;
 /// Velocidad del zoom exponencial por "línea" de rueda.
