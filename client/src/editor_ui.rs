@@ -88,6 +88,10 @@ use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, V
 /// "guardado" y la rejilla es deliberadamente tenue.
 /// Borde del papel (7.2): alto contraste (el equivalente sobre lienzo oscuro
 /// del "borde negro sobre blanco" de ORIPA).
+/// Cuánto se hunde la hoja blanca bajo el plano de los gizmos (y=0), para que
+/// rejilla/contorno/pliegues se pinten SIEMPRE encima sin z-fighting.
+const PAPER_SURFACE_DROP: f32 = 0.002;
+
 const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.88, 0.88, 0.90);
 const GRID_COLOR: Color = Color::srgb(0.22, 0.22, 0.25);
 /// Diagonales 45° de la rejilla (7.1): aún más tenues que la rejilla H/V para
@@ -1434,6 +1438,51 @@ fn orbit_fallback() -> crate::camera_controller::OrbitState {
 /// La malla del documento plegable se OCULTA en modo editor (la escena del
 /// editor es el papel del sketch, no el CP del documento) y se restaura al
 /// salir. Solo escribe si difiere, para no invalidar render en frames quietos.
+/// Genera/actualiza la malla del papel BLANCO del editor y la muestra solo en
+/// modo editor. El polígono del papel se triangula en ABANICO (el contorno del
+/// documento es simple por construcción: cuadrado, rectángulo o el lazo de un CP
+/// importado), y se hunde `PAPER_SURFACE_DROP` bajo el plano y=0 para que la
+/// rejilla, el contorno y los pliegues —que los gizmos pintan en y=0— queden
+/// siempre ENCIMA de la hoja y no peleen por el z-buffer.
+pub fn editor_paper_surface(
+    mode: Res<EditorModeRes>,
+    document: Res<EditorDocumentRes>,
+    mut paper: ResMut<crate::app::EditorPaperMesh>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surfaces: Query<&mut Visibility, With<crate::app::EditorPaperSurface>>,
+) {
+    let target = if mode.0 { Visibility::Inherited } else { Visibility::Hidden };
+    for mut visibility in &mut surfaces {
+        if *visibility != target {
+            *visibility = target;
+        }
+    }
+    // Regenerar SOLO si el contorno cambió (cambiar de papel, redimensionar,
+    // importar): reconstruir la malla cada frame sería tirar trabajo.
+    let outline = document.0.paper_outline();
+    if outline == paper.outline {
+        return;
+    }
+    if let Some(mesh) = meshes.get_mut(&paper.mesh) {
+        let positions: Vec<[f32; 3]> = outline
+            .iter()
+            .map(|&(x, y)| {
+                let p = editor::paper_point_to_render((x, y));
+                [p.x, -PAPER_SURFACE_DROP, p.z]
+            })
+            .collect();
+        // Abanico desde el vértice 0.
+        let indices: Vec<u32> = (1..outline.len().saturating_sub(1))
+            .flat_map(|k| [0_u32, k as u32, (k + 1) as u32])
+            .collect();
+        let normals = vec![[0.0_f32, 1.0, 0.0]; positions.len()];
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
+        mesh.insert_indices(bevy::mesh::Indices::U32(indices));
+    }
+    paper.outline = outline;
+}
+
 pub fn editor_visibility(
     mode: Res<EditorModeRes>,
     mut papers: Query<&mut Visibility, With<PaperSurface>>,

@@ -143,6 +143,23 @@ pub struct PhysicsSessionRes(pub Option<PhysicsSession>);
 #[derive(Component)]
 pub struct PaperSurface;
 
+/// Superficie BLANCA del papel en el editor 2D (Fase 8, prueba web). El editor
+/// dibujaba solo el CONTORNO con gizmos —que pintan líneas, no rellenan—, así
+/// que el papel no se leía como una hoja. Esta malla es esa hoja: se genera del
+/// `paper_outline()` del documento (cuadrado, rectángulo o polígono importado),
+/// vive un pelo por DEBAJO del plano de los gizmos para que rejilla y pliegues
+/// queden encima, y solo es visible en modo editor.
+#[derive(Component)]
+pub struct EditorPaperSurface;
+
+/// Handle de la malla del papel del editor + huella del contorno con el que se
+/// generó (para regenerarla solo cuando el papel cambia de forma o tamaño).
+#[derive(Resource)]
+pub struct EditorPaperMesh {
+    pub mesh: Handle<Mesh>,
+    pub outline: Vec<(f64, f64)>,
+}
+
 /// Selección/hover actual (estado puro en `selection`, wrapper para el ECS).
 #[derive(Resource, Default)]
 pub struct SelectionRes(pub SelectionState);
@@ -401,6 +418,7 @@ impl Plugin for ClientPlugin {
                         // nada porque el modelo rígido no cambia).
                         sync_physics_mesh,
                         editor_ui::editor_visibility,
+                        editor_ui::editor_paper_surface,
                         draw_overlay,
                         // La validación en vivo (4.2) se recalcula DESPUÉS de
                         // toda mutación del sketch del frame (dibujo, borrado,
@@ -468,6 +486,26 @@ fn setup(
             ..default()
         })),
     ));
+
+    // Papel BLANCO del editor 2D: `unlit` a propósito — es una hoja de dibujo,
+    // no una superficie iluminada, y así se ve igual sea cual sea la cámara.
+    let editor_paper = meshes.add(Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    ));
+    commands.spawn((
+        EditorPaperSurface,
+        Mesh3d(editor_paper.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.97, 0.97, 0.96),
+            unlit: true,
+            cull_mode: None,
+            double_sided: true,
+            ..default()
+        })),
+        Visibility::Hidden,
+    ));
+    commands.insert_resource(EditorPaperMesh { mesh: editor_paper, outline: Vec::new() });
 
     // Dos luces direccionales sin sombras (suficiente para leer el plegado;
     // evita depender del recurso de luz ambiente).
