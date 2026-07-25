@@ -55,6 +55,11 @@ pub enum UiAction {
     /// estiramiento/flexión y colisión continua (`engine::physics`), distinta del
     /// «Simular en 3D» rígido (que resuelve la trayectoria 1-GDL).
     SimulatePhysics,
+    /// Deshacer el último cambio (`Ctrl+Z`). Actúa sobre el historial de la
+    /// vista ACTIVA: el del documento en el editor 2D, el del plegado en 3D.
+    Undo,
+    /// Rehacer (`Ctrl+Y` o `Ctrl+Shift+Z`).
+    Redo,
     /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
     ToggleHelp,
 }
@@ -62,7 +67,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 13] = [
+    pub const ALL: [UiAction; 15] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -75,6 +80,8 @@ impl UiAction {
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
         UiAction::SimulatePhysics,
+        UiAction::Undo,
+        UiAction::Redo,
         UiAction::ToggleHelp,
     ];
 }
@@ -113,6 +120,10 @@ pub enum Surface {
 /// no cubre flechas (◀/▶) ni acentos, y un glifo ausente se pinta como hueco.
 /// El orden es el de pintado dentro de cada superficie.
 pub const ACTION_CATALOG: &[ButtonSpec] = &[
+    // Historial PRIMERO (extremo izquierdo de la barra): deshacer es la red de
+    // seguridad del dibujo, y tenerla a la vista invita a experimentar.
+    ButtonSpec { label: "Deshacer (Ctrl+Z)", action: UiAction::Undo, surface: Surface::Toolbar },
+    ButtonSpec { label: "Rehacer (Ctrl+Y)", action: UiAction::Redo, surface: Surface::Toolbar },
     // Barra compacta: el flujo principal del editor, siempre a la mano.
     ButtonSpec { label: "Editor 2D/3D (E)", action: UiAction::ToggleEditor, surface: Surface::Toolbar },
     ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::EditorPanel },

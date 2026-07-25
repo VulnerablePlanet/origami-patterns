@@ -27,9 +27,7 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
-use crate::editor_ui::{
-    EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes, EditorTool, EditorToolRes,
-};
+use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -96,7 +94,6 @@ pub fn workspace_ui(
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
     file_status: Res<crate::file_io::FileStatusRes>,
-    tool: Res<EditorToolRes>,
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
@@ -112,7 +109,6 @@ pub fn workspace_ui(
         ctx,
         &inference,
         &editor_mode,
-        &tool,
         &editor_feedback,
         &mut file_action,
         &mut generator,
@@ -208,7 +204,6 @@ fn top_bar(
     ctx: &egui::Context,
     inference: &InferenceStateRes,
     editor_mode: &EditorModeRes,
-    tool: &EditorToolRes,
     editor_feedback: &EditorFeedbackRes,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
@@ -247,7 +242,7 @@ fn top_bar(
             // Insertar (6.8): generadores paramétricos.
             crate::generators_ui::insert_menu(ui, generator);
             ui.separator();
-            toolbar(ui, editor_mode, tool, editor_feedback, writer);
+            toolbar(ui, editor_mode, editor_feedback, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
             // principal — el orden del header refleja la prioridad de uso.
             ui.separator();
@@ -273,7 +268,6 @@ fn top_bar(
 fn toolbar(
     ui: &mut egui::Ui,
     editor_mode: &EditorModeRes,
-    tool: &EditorToolRes,
     editor_feedback: &EditorFeedbackRes,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {

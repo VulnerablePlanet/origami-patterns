@@ -351,6 +351,37 @@ pub fn editor_pan_modifier(space_pressed: bool) -> bool {
     space_pressed
 }
 
+
+/// Qué pide el usuario al historial este fotograma.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryAction {
+    None,
+    Undo,
+    Redo,
+}
+
+/// Funde TECLADO y BOTONES en una sola decisión de historial (contrato de 4.4:
+/// un botón nunca reimplementa una acción). Convenios estándar: `Ctrl+Z`
+/// deshace, y rehacer admite tanto `Ctrl+Y` como `Ctrl+Shift+Z` — las dos
+/// costumbres conviven en el mismo predicado en vez de en dos ramas dispersas.
+/// El botón NO exige Ctrl (ya es un gesto explícito).
+pub fn history_action(
+    ctrl: bool,
+    shift: bool,
+    z: bool,
+    y: bool,
+    undo_button: bool,
+    redo_button: bool,
+) -> HistoryAction {
+    if redo_button || (ctrl && (y || (z && shift))) {
+        HistoryAction::Redo
+    } else if undo_button || (ctrl && z && !shift) {
+        HistoryAction::Undo
+    } else {
+        HistoryAction::None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +739,20 @@ mod tests {
     fn space_claims_the_left_button_for_panning() {
         assert!(editor_pan_modifier(true), "con Espacio, el LMB panea");
         assert!(!editor_pan_modifier(false), "sin Espacio, el LMB es la herramienta");
+    }
+
+    /// GARANTIZA: teclado y botón desembocan en la MISMA decisión, y las dos
+    /// costumbres de rehacer (Ctrl+Y y Ctrl+Shift+Z) valen igual.
+    #[test]
+    fn history_fuses_keyboard_and_buttons() {
+        use HistoryAction::{None as Nada, Redo, Undo};
+        assert_eq!(history_action(true, false, true, false, false, false), Undo, "Ctrl+Z");
+        assert_eq!(history_action(true, false, false, true, false, false), Redo, "Ctrl+Y");
+        assert_eq!(history_action(true, true, true, false, false, false), Redo, "Ctrl+Shift+Z");
+        assert_eq!(history_action(false, false, false, false, true, false), Undo, "boton deshacer");
+        assert_eq!(history_action(false, false, false, false, false, true), Redo, "boton rehacer");
+        // Sin Ctrl, las teclas sueltas NO tocan el historial (se escriben letras).
+        assert_eq!(history_action(false, false, true, true, false, false), Nada, "Z/Y sueltas");
+        assert_eq!(history_action(true, false, false, false, false, false), Nada, "Ctrl solo");
     }
 }

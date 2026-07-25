@@ -1363,27 +1363,35 @@ pub fn editor_selection_prune(
 pub fn editor_undo_redo(
     mode: Res<EditorModeRes>,
     keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<crate::ui::UiActionMsg>,
     gesture: Res<EditorGestureRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
 ) {
+    // Drenado del reader ANTES de los gates (mismo convenio que el resto).
+    let (mut undo_button, mut redo_button) = (false, false);
+    for msg in actions.read() {
+        match msg.0 {
+            crate::ui_panel::UiAction::Undo => undo_button = true,
+            crate::ui_panel::UiAction::Redo => redo_button = true,
+            _ => {}
+        }
+    }
     if !mode.0 || gesture.0.is_some() {
         return;
     }
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    if !ctrl {
-        return;
-    }
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let z = keys.just_pressed(KeyCode::KeyZ);
-    let y = keys.just_pressed(KeyCode::KeyY);
-    let restored = if z && !shift {
-        history.0.undo().cloned()
-    } else if y || (z && shift) {
-        history.0.redo().cloned()
-    } else {
-        None
+    let restored = match input_map::history_action(
+        keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
+        keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        keys.just_pressed(KeyCode::KeyZ),
+        keys.just_pressed(KeyCode::KeyY),
+        undo_button,
+        redo_button,
+    ) {
+        input_map::HistoryAction::Undo => history.0.undo().cloned(),
+        input_map::HistoryAction::Redo => history.0.redo().cloned(),
+        input_map::HistoryAction::None => None,
     };
     if let Some(snapshot) = restored {
         document.0 = snapshot;
@@ -1755,36 +1763,14 @@ pub fn draw_editor(
                 GUIDE_COLOR,
             );
         }
-        // Ticks de regla en los bordes inferior e izquierdo: menores a cada
-        // paso de rejilla, mayores cada 5 (la lectura numérica en vivo está
-        // en la barra de estado). Desde estas bandas se ARRASTRAN guías.
-        let step = document.0.grid_step();
-        let side = document.0.paper_size();
-        let (minor, major) = (side * 0.015, side * 0.03);
-        let mut i = 0u32;
-        let mut x = 0.0;
-        while x <= w + step * 0.5 {
-            let len = if i % 5 == 0 { major } else { minor };
-            gizmos.line(
-                editor::paper_point_to_render((x, 0.0)),
-                editor::paper_point_to_render((x, -len)),
-                RULER_COLOR,
-            );
-            x += step;
-            i += 1;
-        }
-        let mut j = 0u32;
-        let mut y = 0.0;
-        while y <= h + step * 0.5 {
-            let len = if j % 5 == 0 { major } else { minor };
-            gizmos.line(
-                editor::paper_point_to_render((0.0, y)),
-                editor::paper_point_to_render((-len, y)),
-                RULER_COLOR,
-            );
-            y += step;
-            j += 1;
-        }
+        // NOTA (no volver a añadirlos): aquí había TICKS de regla dibujados
+        // FUERA del papel —de `(x,0)` a `(x,-len)` y de `(0,y)` a `(-len,y)`—.
+        // Se retiraron porque se leían como líneas de la cuadrícula desbordando
+        // la hoja, que es justo lo que un editor de patrones no debe sugerir: el
+        // papel tiene bordes exactos y todo lo que se salga parece un error. La
+        // referencia métrica ya la dan la REJILLA y la lectura EN VIVO de
+        // coordenadas de la barra de estado; y la banda de regla sigue creando
+        // guías al arrastrar desde el borde (documentado en la ayuda).
     }
     // Rubber-band en curso (herramienta Seleccionar).
     if let Some(SelectGesture::RubberBand { start, current, .. }) = select_gesture.0 {

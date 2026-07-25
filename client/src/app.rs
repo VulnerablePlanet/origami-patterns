@@ -646,26 +646,37 @@ fn step_frame(
 /// fuera de la vista 3D asentada.
 fn undo_redo(
     keys: Res<ButtonInput<KeyCode>>,
+    mut actions: MessageReader<UiActionMsg>,
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     mut model: ResMut<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
 ) {
+    // Drenado del reader ANTES de los gates (convenio del repo).
+    let (mut undo_button, mut redo_button) = (false, false);
+    for msg in actions.read() {
+        match msg.0 {
+            UiAction::Undo => undo_button = true,
+            UiAction::Redo => redo_button = true,
+            _ => {}
+        }
+    }
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
     }
-    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-    if !ctrl {
-        return;
-    }
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let z = keys.just_pressed(KeyCode::KeyZ);
-    let y = keys.just_pressed(KeyCode::KeyY);
-    if z && !shift {
+    let action = input_map::history_action(
+        keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight),
+        keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
+        keys.just_pressed(KeyCode::KeyZ),
+        keys.just_pressed(KeyCode::KeyY),
+        undo_button,
+        redo_button,
+    );
+    if action == input_map::HistoryAction::Undo {
         if let Some(snapshot) = history.0.undo() {
             model.0.restore(snapshot);
         }
-    } else if y || (z && shift) {
+    } else if action == input_map::HistoryAction::Redo {
         if let Some(snapshot) = history.0.redo() {
             model.0.restore(snapshot);
         }
