@@ -657,16 +657,22 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
             }
         }
         Paper::Polygon { outline } => {
-            let corners = outline.len();
-            ui.weak(format!("Recortado: {corners} lados ({w:.2} x {h:.2})"));
-            if ui
-                .button("Volver a cuadrado")
-                .on_hover_text("descarta los recortes y vuelve a una hoja cuadrada")
-                .clicked()
-                && document.set_paper(Paper::Square { size: w.max(h) }).is_ok()
-            {
-                mutated = true;
-            }
+            ui.weak(format!("Recortado: {} lados ({w:.2} x {h:.2})", outline.len()));
+        }
+    }
+    // RESTAURAR: siempre visible, no solo con el papel recortado — es la red de
+    // seguridad de una herramienta destructiva. Devuelve la HOJA a un cuadrado
+    // del tamaño actual; el DIBUJO no se toca (restaurar el papel no es tirar el
+    // trabajo). Deshacer sigue estando para el paso a paso.
+    ui.add_space(2.0);
+    if ui
+        .button("Restaurar papel")
+        .on_hover_text("descarta los recortes y vuelve a una hoja cuadrada (el dibujo se conserva)")
+        .clicked()
+    {
+        let side = w.max(h);
+        if document.set_paper(Paper::Square { size: side }).is_ok() {
+            mutated = true;
         }
     }
     mutated

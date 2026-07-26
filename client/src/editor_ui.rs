@@ -844,16 +844,31 @@ pub fn editor_draw_input(
                 // crease `Cut` que el motor convierte en cirugía kirigami al
                 // simular. Deshacer funciona igual: el historial versiona el
                 // documento entero por instantáneas.
-                let reshaped = pen.0 == SegmentAssignment::Cut
-                    && match document.0.cut_paper(a, b) {
+                let reshaped = if pen.0 == SegmentAssignment::Cut {
+                    match document.0.cut_paper(a, b) {
                         Ok(()) => true,
-                        Err(editor_core::paper_cut::CutError::NotBorderToBorder) => false,
-                        Err(err) => {
-                            warn!("corte de papel rechazado: {err}");
-                            feedback.0 = BuildFeedback::Rejected(err.to_string());
+                        // Corte que NO abarca el papel: se RECHAZA con un motivo
+                        // legible y sin dejar rastro en el lienzo. La pluma de
+                        // corte son TIJERAS: recorta la hoja de borde a borde y
+                        // nada más. Un trazo interior dejaba antes una línea
+                        // púrpura (ranura kirigami) que se leía como un fallo:
+                        // habías pedido cortar y el papel seguía entero.
+                        Err(editor_core::paper_cut::CutError::NotBorderToBorder) => {
+                            feedback.0 = BuildFeedback::Rejected(
+                                "Corte invalido: solo se corta de BORDE A BORDE.                                  Arrastra cruzando el papel de un lado al otro."
+                                    .to_string(),
+                            );
                             return;
                         }
-                    };
+                        Err(err) => {
+                            warn!("corte de papel rechazado: {err}");
+                            feedback.0 = BuildFeedback::Rejected(format!("Corte invalido: {err}"));
+                            return;
+                        }
+                    }
+                } else {
+                    false
+                };
                 if reshaped {
                     history.0.push_if_changed(document.0.clone());
                     feedback.0 = BuildFeedback::Idle;
