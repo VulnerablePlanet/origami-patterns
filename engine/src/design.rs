@@ -73,6 +73,9 @@ pub enum DesignError {
     /// necesita un nodo por esquina, así que se rechaza en vez de inventarlo.
     #[allow(missing_docs)]
     CornerIsNotALeaf { x: f64, y: f64 },
+    /// El empaquetado no pudo colocar las puntas (papel inválido, demasiadas
+    /// hojas, árbol imposible en ese papel).
+    Packing(String),
     /// La molécula universal no pudo rellenar un polígono activo. Lo habitual es
     /// que NO sea convexo: la molécula lo exige (Bowers y Streinu) y la fractura
     /// de Lang §5.2 no está implementada. Sale como error en vez de como un CP
@@ -90,6 +93,7 @@ impl std::fmt::Display for DesignError {
             DesignError::NoActivePaths => {
                 write!(f, "ningún camino activo: el empaquetado tiene holgura en todas partes")
             }
+            DesignError::Packing(e) => write!(f, "no se pudo empaquetar el arbol: {e}"),
             DesignError::Molecule(e) => {
                 write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
             }
@@ -97,6 +101,7 @@ impl std::fmt::Display for DesignError {
                 f,
                 "la esquina ({x:.4}, {y:.4}) de un polígono activo no es una punta del árbol"
             ),
+            DesignError::Packing(e) => write!(f, "no se pudo empaquetar el arbol: {e}"),
             DesignError::Molecule(e) => {
                 write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
             }
@@ -245,6 +250,49 @@ pub fn crease_pattern_from_tree(
     planar::planarize(paper_size, &segments).map_err(|e| DesignError::Planar(e.to_string()))
 }
 
+/// El camino de diseño ENTERO, desde un árbol desnudo: busca el empaquetado,
+/// extrae los polígonos activos y los rellena con la molécula universal.
+///
+/// `árbol → EMPAQUETADO → polígonos activos → molécula → crease pattern`
+///
+/// Es la diferencia entre tener las piezas y tener la herramienta: quien llama
+/// aporta el ÁRBOL (las puntas del modelo y sus longitudes) y el papel, nada
+/// más. Dónde va cada punta lo decide `packing_search`.
+///
+/// # Lo que se devuelve junto al patrón, y por qué
+///
+/// [`Design::scale`] es la escala del empaquetado, y **es una COTA INFERIOR del
+/// óptimo** (el problema es NP-hard: Demaine, Fekete y Lang, 2011). Se devuelve
+/// explícitamente porque quien diseña necesita saberlo: significa «tus puntas
+/// miden AL MENOS esto», nunca «esto es lo máximo posible». Ocultarla y enseñar
+/// solo el dibujo sería insinuar una optimalidad que nadie ha certificado.
+pub fn design_from_tree(
+    tree: &Tree,
+    paper_size: f64,
+    options: &crate::packing::SearchOptions,
+    tolerance: f64,
+) -> Result<Design, DesignError> {
+    let paper = crate::packing::SquarePaper::new(paper_size)
+        .map_err(|e| DesignError::Packing(format!("{e:?}")))?;
+    let packing = crate::packing::packing_search(tree, &paper, options)
+        .map_err(|e| DesignError::Packing(format!("{e:?}")))?;
+    let positions = packing.positions().to_vec();
+    let scale = packing.best_found_scale();
+    let pattern = crease_pattern_from_tree(tree, &positions, scale, paper_size, tolerance)?;
+    Ok(Design { pattern, positions, scale })
+}
+
+/// Resultado del camino completo: el patrón y CÓMO se llegó a él.
+#[derive(Debug, Clone)]
+pub struct Design {
+    /// El crease pattern, listo para validar y plegar.
+    pub pattern: CreasePattern,
+    /// Dónde quedó cada punta, en el orden de `tree.leaves()`.
+    pub positions: Vec<Point2<f64>>,
+    /// Escala del empaquetado: COTA INFERIOR del óptimo, nunca el óptimo.
+    pub scale: f64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -389,5 +437,51 @@ mod tests {
         ];
         let out = crease_pattern_from_tree(&tree, &positions, 0.1, paper, 1e-9);
         assert!(out.is_err(), "una configuracion degenerada NO puede devolver un CP");
+    }
+
+    /// GARANTIZA (la herramienta completa): de un ÁRBOL DESNUDO —solo las puntas
+    /// y sus longitudes— sale un crease pattern que valida. Nadie dice dónde va
+    /// cada punta: lo busca `packing_search`.
+    ///
+    /// Es el salto que separa «tener las piezas» de «tener la herramienta»: hasta
+    /// ahora había que aportar las posiciones a mano, que es justo el trabajo que
+    /// un diseñador no quiere hacer.
+    #[test]
+    fn a_bare_tree_becomes_a_validated_pattern() {
+        use crate::flat_fold::local_flat_foldability_check;
+        use crate::kawasaki::kawasaki_check;
+        use crate::packing::SearchOptions;
+
+        let tree = star(4);
+        let design = design_from_tree(&tree, 2.0, &SearchOptions::default(), 1e-9)
+            .expect("una estrella de 4 puntas debe disenarse sola");
+
+        assert_eq!(design.positions.len(), 4, "una posicion por punta");
+        assert!(design.scale > 0.0, "la escala es positiva: {}", design.scale);
+        assert!(!design.pattern.creases.is_empty(), "el patron tiene pliegues");
+        assert!(
+            kawasaki_check(&design.pattern, 1e-9).is_ok(),
+            "Kawasaki por construccion, sin intervencion humana"
+        );
+        assert!(
+            local_flat_foldability_check(&design.pattern, 1e-9).is_ok(),
+            "y cada vertice pliega plano"
+        );
+    }
+
+    /// GARANTIZA: el diseño es DETERMINISTA. Misma entrada y misma semilla dan el
+    /// mismo patrón — el PRNG del empaquetado está congelado en el propio módulo
+    /// justo para esto, y sin determinismo no hay proyecto reproducible ni tests
+    /// que valgan.
+    #[test]
+    fn designing_the_same_tree_twice_gives_the_same_pattern() {
+        use crate::packing::SearchOptions;
+        let tree = star(4);
+        let opts = SearchOptions::default();
+        let a = design_from_tree(&tree, 2.0, &opts, 1e-9).unwrap();
+        let b = design_from_tree(&tree, 2.0, &opts, 1e-9).unwrap();
+        assert_eq!(a.positions, b.positions, "mismas posiciones");
+        assert_eq!(a.scale, b.scale, "misma escala");
+        assert_eq!(a.pattern.creases.len(), b.pattern.creases.len(), "mismo patron");
     }
 }
