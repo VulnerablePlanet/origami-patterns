@@ -157,6 +157,49 @@ impl Paper {
     }
 }
 
+/// ¿El segmento `p1→p2` yace SOBRE alguna arista del contorno dado?
+///
+/// Un pliegue así no es un pliegue: ese tramo ya es borde del papel, y `planar`
+/// lo rechaza con «asignaciones en conflicto (Mountain sobre Border)». Encima
+/// queda INVISIBLE bajo el contorno, así que el error señala un sitio que se ve
+/// vacío — de los diagnósticos más desconcertantes que puede dar el editor.
+///
+/// Vive FUERA de `add_crease` a propósito: el documento es un modelo de datos y
+/// no debe rechazar geometría que un importador o un test tengan buenas razones
+/// para construir. Quien debe impedir el gesto es la HERRAMIENTA, igual que el
+/// snap vive en la herramienta y nunca en el documento.
+///
+/// Ocurre con facilidad sin que el usuario lo busque: tanto el snap de borde
+/// como la REJILLA llevan puntos al contorno (el borde es una línea de rejilla),
+/// así que un trazo dibujado cerca del canto acaba con sus dos extremos encima.
+pub fn segment_lies_on_border(
+    outline: &[(f64, f64)],
+    p1: (f64, f64),
+    p2: (f64, f64),
+    tolerance: f64,
+) -> bool {
+    if outline.len() < 2 {
+        return false;
+    }
+    let on_edge = |a: (f64, f64), b: (f64, f64), p: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len <= 0.0 {
+            return false;
+        }
+        // Perpendicular a la RECTA del borde Y proyección dentro del tramo: sin
+        // lo segundo, una diagonal lejana alineada contaría como borde.
+        let cross = ((p.0 - a.0) * dy - (p.1 - a.1) * dx).abs() / len;
+        let t = ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (len * len);
+        let margin = tolerance / len;
+        cross <= tolerance && t >= -margin && t <= 1.0 + margin
+    };
+    (0..outline.len()).any(|i| {
+        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+        on_edge(a, b, p1) && on_edge(a, b, p2)
+    })
+}
+
 /// Errores de mutación del documento, siempre explicables (nunca panic).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentError {
@@ -1791,5 +1834,28 @@ mod tests {
         assert!(matches!(d.paper(), Paper::Square { .. }), "papel cuadrado otra vez");
         assert_eq!(d.paper_extent(), (2.0, 2.0), "recupera el tamaño pedido");
         assert_eq!(d.layers().len(), layers_before, "las capas del usuario se conservan");
+    }
+
+    /// GARANTIZA: se reconoce un trazo que yace sobre el borde (el que `planar`
+    /// rechaza y que además queda invisible bajo el contorno), y NO se confunde
+    /// con un pliegue interior ni con uno que va de un borde a otro.
+    #[test]
+    fn border_overlap_is_recognised_without_false_positives() {
+        let outline = vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+        let tol = 1e-6;
+        assert!(
+            segment_lies_on_border(&outline, (2.0, 0.5), (2.0, 1.5), tol),
+            "un tramo del borde derecho SI yace en el borde"
+        );
+        assert!(segment_lies_on_border(&outline, (0.5, 0.0), (1.5, 0.0), tol), "borde inferior");
+        assert!(
+            !segment_lies_on_border(&outline, (0.0, 0.0), (2.0, 2.0), tol),
+            "la diagonal NO es borde aunque toque dos esquinas"
+        );
+        assert!(
+            !segment_lies_on_border(&outline, (0.0, 1.0), (2.0, 1.0), tol),
+            "un pliegue de borde a borde por el interior NO es borde"
+        );
+        assert!(!segment_lies_on_border(&outline, (0.5, 0.5), (1.5, 1.5), tol), "interior");
     }
 }

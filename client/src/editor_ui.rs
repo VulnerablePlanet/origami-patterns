@@ -106,6 +106,9 @@ const GRID_DEPTH_RATIO: f32 = 0.002;
 /// Radio de agarre del tirador de rotación, en PÍXELES: así se agarra igual de
 /// fácil con cualquier zoom.
 const ROTATE_HANDLE_PX: f32 = 18.0;
+/// Tolerancia (fracción del lado) para considerar que un trazo yace SOBRE el
+/// borde del papel y por tanto no es un pliegue.
+const BORDER_OVERLAP_RATIO: f64 = 1e-6;
 /// Pitch con el que se entra al 3D tras plegar: una vista en escorzo, LEJOS del
 /// tope de ±MAX_PITCH, para que el arrastre pueda girar hacia ambos lados desde
 /// el primer momento.
@@ -912,6 +915,23 @@ pub fn editor_draw_input(
                 if reshaped {
                     history.0.push_if_changed(document.0.clone());
                     feedback.0 = BuildFeedback::Idle;
+                } else if editor_core::document::segment_lies_on_border(
+                    &document.0.paper_outline(),
+                    a,
+                    b,
+                    document.0.paper_size() * BORDER_OVERLAP_RATIO,
+                ) {
+                    // Trazo APLASTADO sobre el borde: no es un pliegue, ese tramo
+                    // ya es el canto del papel. Se descarta con aviso en vez de
+                    // dejar que reviente al simular («Mountain sobre Border»),
+                    // que además señalaba un punto aparentemente vacío porque la
+                    // línea quedaba oculta bajo el contorno. Pasa sin buscarlo:
+                    // tanto el snap de borde como la REJILLA llevan los extremos
+                    // al contorno.
+                    feedback.0 = BuildFeedback::Rejected(
+                        "Ese trazo cae sobre el borde del papel: el borde no es un pliegue"
+                            .to_string(),
+                    );
                 } else if document.0.add_crease(a, b, pen.0).ok().flatten().is_some() {
                     history.0.push_if_changed(document.0.clone());
                     feedback.0 = BuildFeedback::Idle;
