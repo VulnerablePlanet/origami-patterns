@@ -1574,6 +1574,53 @@ fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
 
 /// Detalle estructurado del informe de validación: una entrada por violación
 /// por vértice (con su posición de papel) y una por etapa fallida global.
+/// Traduce el motivo técnico de «no pliega plano» a algo que un diseñador pueda
+/// ACTUAR. El `{:?}` original volcaba la estructura en crudo —radianes incluidos—
+/// y era ilegible justo donde el usuario más ayuda necesita.
+fn flat_fold_message(kind: &engine::flat_fold::FlatFoldViolationKind) -> String {
+    use engine::flat_fold::FlatFoldViolationKind as K;
+    let deg = |r: &f64| format!("{:.1}", r.to_degrees());
+    match kind {
+        K::VertexOutOfRange => "Vértice inexistente en el patrón".to_string(),
+        K::DegenerateGeometry { .. } => {
+            "Geometría degenerada aquí (trazo de longitud cero o coordenada inválida)".to_string()
+        }
+        K::BorderCreaseAtInteriorVertex { .. } => {
+            "Un pliegue del borde llega a un vértice interior: el papel se acaba ahí".to_string()
+        }
+        K::DegreeNotFoldable { degree } => format!(
+            "Este vértice tiene {degree} pliegues: para plegar plano hacen falta un número PAR"
+        ),
+        K::Kawasaki { residual } => format!(
+            "Kawasaki: los ángulos alternos no se compensan (sobran {}°).              Ninguna asignación M/V lo arregla — hay que mover la geometría",
+            deg(residual)
+        ),
+        K::BigLittleBig { little, shared, .. } => format!(
+            "Big-Little-Big: el sector más pequeño ({}°) está delimitado por dos pliegues              {:?} iguales; uno de los dos debe cambiar",
+            deg(little),
+            shared
+        ),
+        K::GeneralizedBigLittleBig { run_len, equal_sector, mountains, valleys, .. } => format!(
+            "Big-Little-Big generalizado: {run_len} sectores iguales de {}° rodeados por              otros mayores, con {mountains}M/{valleys}V en sus pliegues (la diferencia              no puede pasar de 1)",
+            deg(equal_sector)
+        ),
+        K::CrimpStuck { creases, sectors } => {
+            let uniform = sectors
+                .first()
+                .map(|first| sectors.iter().all(|s| (s - first).abs() < 1e-9));
+            let shape = match (uniform, sectors.first()) {
+                (Some(true), Some(first)) => format!(" (todos de {}°)", deg(first)),
+                _ => String::new(),
+            };
+            format!(
+                "Con esta asignación M/V el vértice NO pliega plano: {} pliegues{}.                  Prueba a cambiar la montaña/valle de alguno con la tecla C",
+                creases.len(),
+                shape
+            )
+        }
+    }
+}
+
 fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationReport) -> RejectionInfo {
     let pos = |v: usize| (cp.vertices[v].position.x, cp.vertices[v].position.y);
     let mut items: Vec<(String, Option<(f64, f64)>)> = Vec::new();
@@ -1590,11 +1637,11 @@ fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationRepo
         ));
     }
     for f in &report.flat_fold_violations {
-        items.push((format!("No pliega plano localmente: {:?}", f.kind), Some(pos(f.vertex))));
+        items.push((flat_fold_message(&f.kind), Some(pos(f.vertex))));
     }
     if report.rigid_foldability == StageStatus::Failed {
         items.push((
-            "Sin trayectoria rígida 1-GDL (bar-hinge): el patrón no pliega rígidamente"
+            "Sin plegado RÍGIDO de 1 grado de libertad. El patrón puede plegarse              con papel real, pero este solver solo certifica mecanismos de 1 GDL              (tipo tira, como el Miura); una malla densa tiene varios."
                 .to_string(),
             None,
         ));
