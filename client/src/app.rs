@@ -53,6 +53,9 @@ const ORBIT_SENSITIVITY: f32 = 0.005;
 const ZOOM_SPEED: f32 = 0.15;
 /// Píxeles de rueda que equivalen a una línea (trackpads reportan píxeles).
 const PIXELS_PER_LINE: f32 = 60.0;
+/// Cuánto avanza el plegado por FÍSICA con cada línea de rueda.
+const PHYSICS_FOLD_PER_LINE: f64 = 0.06;
+
 /// Radio de las esferas de los vértices en los gizmos.
 const VERTEX_GIZMO_RADIUS: f32 = 0.03;
 /// Radios de captura del picking en unidades de mundo (el Miura 3×3 mide
@@ -1113,7 +1116,25 @@ fn fold_scroll(
     mut anim: ResMut<FoldAnimationRes>,
     mut model: ResMut<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
+    // Con una sesión de FÍSICA activa la rueda pliega ESA: `fold_progress` es la
+    // fracción de plegado, el mismo papel que la posición fraccional sobre la
+    // trayectoria rígida. Fijarla a mano detiene el avance automático — el
+    // manual manda, igual que un tick de rueda pausa la animación (4.3).
+    if let Some(view) = physics.0.as_mut() {
+        if transition.0.is_settled_3d() && scroll.delta.y != 0.0 {
+            let lines = match scroll.unit {
+                bevy::input::mouse::MouseScrollUnit::Line => f64::from(scroll.delta.y),
+                bevy::input::mouse::MouseScrollUnit::Pixel => {
+                    f64::from(scroll.delta.y) / crate::editor_view::PIXELS_PER_LINE
+                }
+            };
+            let next = view.session.fold_progress + lines * PHYSICS_FOLD_PER_LINE;
+            view.session.set_fold_progress(next);
+        }
+        return;
+    }
     if !transition.0.is_settled_3d() || !matches!(gesture.0, ActiveGesture::None) {
         *residual = 0.0;
         return;
@@ -1243,6 +1264,12 @@ fn sync_physics_mesh(
         return;
     };
     let sess = &mut view.session;
+    // ASENTADO = no hay nada que integrar. Seguir simulando dejaría el modelo
+    // temblando bajo el cursor y quemando CPU justo cuando lo que se quiere es
+    // mirarlo y girarlo. La malla ya está escrita del último paso.
+    if sess.is_settled() {
+        return;
+    }
     sess.step();
     let positions: Vec<Vec3> = sess
         .positions()

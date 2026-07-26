@@ -126,7 +126,12 @@ pub fn editor_panels(
         // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
         ui.add_space(6.0);
         ui.separator();
-        mutated |= paper_panel(ui, &mut document.0);
+        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0);
+        mutated |= paper_mutated;
+        if paper_reset {
+            rejection.0 = None;
+            feedback.0 = BuildFeedback::Idle;
+        }
 
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
         ui.add_space(6.0);
@@ -620,8 +625,12 @@ fn color_legend(ui: &mut egui::Ui) {
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
 /// Devuelve si mutó el documento.
-fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
+fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool) {
     let mut mutated = false;
+    // Empezar de cero limpia TAMBIÉN el diagnóstico del último rechazo: su
+    // marcador rosa señala un punto de un dibujo que ya no existe, y dejarlo
+    // apuntando al vacío es peor que no señalar nada.
+    let mut reset = false;
     ui.label("Papel");
     let (w, h) = document.paper_extent();
 
@@ -673,8 +682,9 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
         && document.reset_to_blank_sheet(w.max(h)).is_ok()
     {
         mutated = true;
+        reset = true;
     }
-    mutated
+    (mutated, reset)
 }
 
 /// Panel de REJILLA (6.4 + 7.1): divisiones con x2/÷2 (como ORIPA), familias

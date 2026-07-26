@@ -1052,6 +1052,43 @@ impl PhysicsSession {
         outcome
     }
 
+    /// ¿El plegado TERMINÓ y el papel está quieto? Cuando esto es cierto no hay
+    /// nada que integrar: seguir simulando solo gasta ciclos y deja el modelo
+    /// temblando bajo el cursor, cuando lo que el usuario quiere es INSPECCIONARLO.
+    pub fn is_settled(&self) -> bool {
+        if self.fold_progress < 1.0 {
+            return false;
+        }
+        // Medida RELATIVA: cuánto se movería el papel en un paso comparado con
+        // su propia geometría. La energía cinética no sirve como umbral fijo —
+        // depende de la masa, del paso de tiempo y del tamaño del papel, así que
+        // un número absoluto vale para una hoja y no para la siguiente.
+        let scale = self
+            .state
+            .bars
+            .iter()
+            .map(|b| b.rest_length)
+            .fold(f64::INFINITY, f64::min);
+        if !scale.is_finite() || scale <= 0.0 {
+            return true;
+        }
+        let max_speed = self
+            .state
+            .velocities
+            .iter()
+            .map(|v| v.norm())
+            .fold(0.0, f64::max);
+        max_speed * self.integrator.dt < scale * SETTLED_MOTION_RATIO
+    }
+
+    /// Fija el plegado a una fracción concreta `[0, 1]` y detiene el avance
+    /// automático: es el control MANUAL (la rueda), análogo a la posición
+    /// fraccional sobre la trayectoria rígida.
+    pub fn set_fold_progress(&mut self, progress: f64) {
+        self.fold_progress = progress.clamp(0.0, 1.0);
+        self.fold_rate = 0.0;
+    }
+
     /// Posiciones actuales para el render.
     pub fn positions(&self) -> &[Point3<f64>] {
         &self.state.positions
@@ -1109,6 +1146,10 @@ const SEED_RATIO: f64 = 0.01;
 /// plano a forma final — suficiente para leer QUÉ se está doblando sin que se
 /// haga lento.
 const FOLD_RATE_PER_SECOND: f64 = 0.7;
+
+/// Movimiento por paso —como fracción de la barra más corta— por debajo del
+/// cual el papel se considera QUIETO.
+const SETTLED_MOTION_RATIO: f64 = 1e-4;
 
 /// Saca el papel del plano lo justo para que la relajación tenga por dónde
 /// empezar.

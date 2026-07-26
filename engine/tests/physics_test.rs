@@ -985,3 +985,42 @@ fn a_quad_panel_resists_shear() {
     let energy = elastic_energy(&sheared, &[], &mat);
     assert!(energy > 1e-6, "la cizalla DEBE costar energia: {energy}");
 }
+
+/// GARANTIZA: la simulación se DETIENE sola al acabar de plegar. Sin esto el
+/// modelo sigue integrando para siempre: tiembla bajo el cursor y consume CPU
+/// cuando lo único que se quiere ya es mirarlo y girarlo.
+#[test]
+fn a_finished_fold_settles_and_stops() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let mut session =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    assert!(!session.is_settled(), "recien creada aun tiene que plegar");
+    for _ in 0..4000 {
+        session.step();
+        if session.is_settled() {
+            break;
+        }
+    }
+    assert!(session.is_settled(), "el plegado debe terminar y quedarse quieto");
+    assert_eq!(session.fold_progress, 1.0);
+}
+
+/// GARANTIZA: el plegado se puede conducir A MANO (la rueda) — fijar la fracción
+/// detiene el avance automático, igual que un tick de rueda pausa la animación
+/// del plegado rígido (4.3: el manual manda).
+#[test]
+fn manual_fold_progress_takes_over_the_animation() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let mut session =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    session.set_fold_progress(0.5);
+    assert_eq!(session.fold_progress, 0.5);
+    session.step();
+    assert_eq!(session.fold_progress, 0.5, "el avance automatico queda desactivado");
+    session.set_fold_progress(2.0);
+    assert_eq!(session.fold_progress, 1.0, "se acota a [0,1]");
+}
