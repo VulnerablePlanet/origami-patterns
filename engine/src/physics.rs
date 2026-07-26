@@ -288,9 +288,19 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
             .unwrap_or(0.0)
     };
 
-    // Triangulación en abanico y recolección de (arista → ápices). El ápice de
-    // una arista de un triángulo es su tercer vértice.
-    let mut apexes: std::collections::BTreeMap<(VertexId, VertexId), Vec<VertexId>> =
+    // Triangulación en abanico y recolección de (arista → ápices), GUARDANDO EL
+    // SENTIDO en que cada triángulo recorre la arista.
+    //
+    // Por qué importa el sentido: las caras del CP vienen en orden ANTIHORARIO,
+    // así que en una malla bien orientada cada arista interior se recorre en un
+    // sentido por un triángulo y en el contrario por el otro. Ese dato es lo que
+    // permite decir cuál de los dos ápices está «a la izquierda» de la arista
+    // dirigida i→j, y con ello que el SIGNO del ángulo diédrico signifique lo
+    // mismo en TODO el patrón. Ordenar los ápices por índice (lo que se hacía
+    // antes) da un signo arbitrario por bisagra: sirve mientras el reposo es 0 y
+    // la energía es par en θ, pero es inservible en cuanto hay que conducir cada
+    // pliegue a un ángulo OBJETIVO con su signo (valle + / montaña −).
+    let mut apexes: std::collections::BTreeMap<(VertexId, VertexId), Vec<(VertexId, bool)>> =
         std::collections::BTreeMap::new();
     for face in &cp.faces {
         let v = &face.vertices;
@@ -299,7 +309,9 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
             for e in 0..3 {
                 let (a, b, apex) = (tri[e], tri[(e + 1) % 3], tri[(e + 2) % 3]);
                 if a != b {
-                    apexes.entry((a.min(b), a.max(b))).or_default().push(apex);
+                    // `forward` = el triángulo recorre la arista de menor a mayor
+                    // índice, que es el sentido canónico i→j de la bisagra.
+                    apexes.entry((a.min(b), a.max(b))).or_default().push((apex, a < b));
                 }
             }
         }
@@ -322,7 +334,15 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
             Some(CreaseAssignment::Cut) => continue, // corte: papel separado.
             _ => HingeKind::Bending, // diagonal introducida o crease Flat.
         };
-        let (flap_a, flap_b) = (aps[0].min(aps[1]), aps[0].max(aps[1]));
+        // El ápice del triángulo que recorre i→j queda como `flap_a` (izquierda de
+        // la arista dirigida) y el del contrario como `flap_b`. Si ambos vienen en
+        // el mismo sentido la malla no está orientada de forma coherente ahí: se
+        // cae al orden por índice, que basta para la rigidez pero no promete signo.
+        let (flap_a, flap_b) = match (aps[0].1, aps[1].1) {
+            (true, false) => (aps[0].0, aps[1].0),
+            (false, true) => (aps[1].0, aps[0].0),
+            _ => (aps[0].0.min(aps[1].0), aps[0].0.max(aps[1].0)),
+        };
         let rest_angle = dihedral_angle(&flat, i, j, flap_a, flap_b);
         let target_angle = if kind == HingeKind::Fold {
             target_of(i, j)
@@ -772,6 +792,18 @@ pub fn quasi_static_solve(
     params: &QuasiStaticParams,
 ) -> Result<PhysicsState, PhysicsError> {
     let mut state = PhysicsState::rest_from_pattern(cp, &PhysicsParams::default())?;
+    relax_with_continuation(&mut state, hinges, params);
+    Ok(state)
+}
+
+/// Relaja un estado YA CONSTRUIDO llevando los pliegues de plano a su reposo por
+/// continuación. Separado de [`quasi_static_solve`] para poder partir de un
+/// estado SEMBRADO (ver [`fold_by_physics`]).
+fn relax_with_continuation(
+    state: &mut PhysicsState,
+    hinges: &[Hinge],
+    params: &QuasiStaticParams,
+) {
     let w = vec![1.0; state.positions.len()];
     let steps = params.continuation_steps.max(1);
     for s in 1..=steps {
@@ -787,7 +819,6 @@ pub fn quasi_static_solve(
             );
         }
     }
-    Ok(state)
 }
 
 // ===========================================================================
@@ -951,5 +982,84 @@ impl PhysicsSession {
     /// Posiciones actuales para el render.
     pub fn positions(&self) -> &[Point3<f64>] {
         &self.state.positions
+    }
+}
+
+// ===========================================================================
+// 8.9 — Plegado POR FÍSICA de patrones no rígidos (ADR-0007)
+// ===========================================================================
+//
+// El solver `bar_hinge` certifica trayectorias RÍGIDAS de 1 grado de libertad —
+// la disciplina del origami rígido (paneles duros y bisagras). El origami
+// COMPLEJO de diseño (Lang) no es rígidamente plegable: no tiene trayectoria
+// 1-GDL y exigírsela lo rechaza sin que haya nada malo en el patrón.
+//
+// Este camino pliega por RELAJACIÓN: conduce cada crease hacia su
+// `target_fold_angle` con las energías de 8.1 y el solver cuasi-estático de 8.4,
+// sin exigir 1 GDL. Es el enfoque del Origami Simulator de Ghassaei.
+//
+// El NOMBRE es el contrato, como siempre en este motor: esto es
+// `fold_by_physics`, no `fold`. Devuelve una configuración RELAJADA, no un
+// estado certificado: el resultado es aproximado (el solver puede quedarse en un
+// mínimo local) y no promete ausencia de autointersección. Lo que sí garantiza
+// es que la geometría es coherente — misma métrica del papel, mismo certificado
+// de desarrollabilidad de 8.3 disponible para medirla.
+
+/// Pliega el patrón por relajación física hasta los `target_fold_angle` de sus
+/// creases, SIN exigir plegado rígido de 1 GDL.
+///
+/// El signo del objetivo sigue el convenio del CP (valle +, montaña −) y se
+/// apoya en que los flaps de cada bisagra vienen ORIENTADOS (ver
+/// [`hinges_from_pattern`]): sin eso el signo no significaría lo mismo en dos
+/// bisagras distintas.
+pub fn fold_by_physics(
+    cp: &CreasePattern,
+    params: &QuasiStaticParams,
+) -> Result<PhysicsState, PhysicsError> {
+    let mut hinges = hinges_from_pattern(cp)?;
+    for h in hinges.iter_mut() {
+        if h.kind == HingeKind::Fold {
+            h.rest_angle = h.target_angle;
+        }
+    }
+    let mut state = PhysicsState::rest_from_pattern(cp, &PhysicsParams::default())?;
+    seed_out_of_plane(&mut state, &hinges);
+    relax_with_continuation(&mut state, &hinges, params);
+    Ok(state)
+}
+
+/// Amplitud de la siembra, como fracción de la barra más corta: lo justo para
+/// romper la planaridad sin distorsionar el papel.
+const SEED_RATIO: f64 = 0.01;
+
+/// Saca el papel del plano lo justo para que la relajación tenga por dónde
+/// empezar.
+///
+/// El estado plano es un punto de BIFURCACIÓN: todas las fuerzas viven en el
+/// plano y una configuración perfectamente simétrica se queda ahí para siempre,
+/// por mucho que se conduzcan los ángulos de reposo. `bar_hinge` resuelve lo
+/// mismo con su `SEED_FOLD`; aquí la siembra es POSICIONAL y sigue el signo del
+/// objetivo: en cada bisagra, el flap de la izquierda sube y el de la derecha
+/// baja (o al revés en montaña), que es hacia donde ese pliegue quiere ir. Así la
+/// rama elegida es la que pide la asignación M/V, no una al azar.
+fn seed_out_of_plane(state: &mut PhysicsState, hinges: &[Hinge]) {
+    let shortest = state
+        .bars
+        .iter()
+        .map(|b| b.rest_length)
+        .fold(f64::INFINITY, f64::min);
+    if !shortest.is_finite() || shortest <= 0.0 {
+        return;
+    }
+    let amp = shortest * SEED_RATIO;
+    for h in hinges {
+        if h.kind != HingeKind::Fold {
+            continue;
+        }
+        let dir = if h.target_angle >= 0.0 { 1.0 } else { -1.0 };
+        // FUERA DEL PLANO es Z: en coordenadas del engine el papel vive en XY
+        // (`rest_from_pattern` lo construye con z = 0) y el plegado sale por Z.
+        state.positions[h.flap_a].coords.z += amp * dir;
+        state.positions[h.flap_b].coords.z -= amp * dir;
     }
 }

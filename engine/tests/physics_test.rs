@@ -270,7 +270,12 @@ fn square_yields_one_bending_hinge_on_the_diagonal() {
     assert_eq!(hinges.len(), 1);
     let h = hinges[0];
     assert_eq!((h.i, h.j), (0, 2));
-    assert_eq!((h.flap_a, h.flap_b), (1, 3));
+    // Los flaps van por ORIENTACIÓN, no por índice: `flap_a` es el ápice del
+    // triángulo que recorre la arista en el sentido i→j (izquierda de la arista
+    // dirigida) y `flap_b` el del contrario. Es lo que da un signo del ángulo
+    // diédrico coherente en TODO el patrón, sin el cual no se puede conducir cada
+    // pliegue a su ángulo objetivo con su signo (valle + / montaña −).
+    assert_eq!((h.flap_a, h.flap_b), (3, 1));
     assert_eq!(h.kind, HingeKind::Bending);
     assert_relative_eq!(h.rest_angle, 0.0, epsilon = 1e-12);
 }
@@ -282,7 +287,7 @@ fn split_diagonal_yields_one_fold_hinge() {
     assert_eq!(hinges.len(), 1);
     let h = hinges[0];
     assert_eq!((h.i, h.j), (0, 2));
-    assert_eq!((h.flap_a, h.flap_b), (1, 3));
+    assert_eq!((h.flap_a, h.flap_b), (3, 1), "flaps por orientacion");
     assert_eq!(h.kind, HingeKind::Fold);
 }
 
@@ -850,4 +855,75 @@ fn session_loop_is_stable() {
         max_e = max_e.max(e);
     }
     assert!(max_e <= e0 * (1.0 + 1e-3), "la energía del bucle creció: {max_e} > {e0}");
+}
+
+// =========================================================================
+// 8.9 — Plegado por física de patrones no rígidos
+// =========================================================================
+
+use engine::physics::fold_by_physics;
+
+/// GARANTIZA (el ORÁCULO del mapeo de signo): sobre un patrón que SÍ es
+/// rígidamente plegable, plegar por física llega a la MISMA forma que el solver
+/// rígido. Es lo que certifica que el convenio valle+/montaña− del CP se traduce
+/// correctamente al signo del ángulo diédrico — con los flaps mal orientados,
+/// unos pliegues irían al revés que otros y las formas no coincidirían.
+#[test]
+fn physics_folding_agrees_with_the_rigid_solver() {
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let rigid = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
+    let target = rigid.frames.last().unwrap();
+
+    let folded = fold_by_physics(&cp, &QuasiStaticParams::default()).unwrap();
+    let dev = max_pairwise_distance_diff(&folded.positions, &target.positions);
+    assert!(dev < 1e-2, "la fisica no reproduce el plegado rigido: {dev}");
+}
+
+/// GARANTIZA: la física ACTÚA sobre patrones que el solver RÍGIDO rechaza — el
+/// caso que motiva esta subfase. El vértice de grado 8 (X + cruz, ocho sectores
+/// de 45°) no tiene trayectoria 1-GDL, y aun así el papel sale del plano y el
+/// resultado es finito.
+///
+/// Y GARANTIZA ALGO MÁS IMPORTANTE: que la física NO MIENTE. Este vértice es
+/// 4M/4V, viola Maekawa y por tanto NO pliega plano; el solver lo delata
+/// distorsionando la métrica (defecto angular grande) en vez de fabricar un
+/// plegado inventado. La honestidad es el contrato: si el patrón no pliega, se
+/// ve que no pliega.
+#[test]
+fn physics_acts_where_the_rigid_solver_refuses_and_does_not_fake_it() {
+    let cp = eight_fold_vertex();
+    assert!(
+        bar_hinge_solve(&cp, &BarHingeConfig::default()).is_err(),
+        "el vertice de grado 8 NO debe certificar 1-GDL (es multi-GDL)"
+    );
+    let folded = fold_by_physics(&cp, &QuasiStaticParams::default()).unwrap();
+    assert!(
+        folded.positions.iter().all(|p| p.coords.iter().all(|c| c.is_finite())),
+        "el resultado debe ser finito"
+    );
+    let out_of_plane = folded.positions.iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(out_of_plane > 1e-3, "el papel deberia salir del plano: {out_of_plane}");
+    // 4M/4V viola Maekawa: no hay plegado plano posible y la distorsión lo
+    // evidencia. Si algún día esto bajara a ~0, sería señal de que el solver está
+    // inventando un plegado — no de que haya mejorado.
+    let defect = max_interior_angular_defect(&folded.positions, &cp);
+    assert!(defect > 0.1, "una asignacion imposible DEBE notarse: {defect}");
+}
+
+/// Vértice de grado 8: cuadrado con las dos diagonales (montaña) y la cruz
+/// central (valle) — el patrón que un usuario dibuja en dos gestos y que el
+/// solver rígido rechaza por multi-GDL.
+fn eight_fold_vertex() -> CreasePattern {
+    use engine::planar::{planarize, Segment};
+    let s = 2.0;
+    planarize(
+        s,
+        &[
+            Segment::mountain((0.0, 0.0), (s, s)),
+            Segment::mountain((s, 0.0), (0.0, s)),
+            Segment::valley((0.0, s / 2.0), (s, s / 2.0)),
+            Segment::valley((s / 2.0, 0.0), (s / 2.0, s)),
+        ],
+    )
+    .expect("el patron de grado 8 planariza")
 }
