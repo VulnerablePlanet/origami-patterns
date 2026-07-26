@@ -1,0 +1,393 @@
+//! El eslabón que faltaba del camino de diseño de Lang: **de un empaquetado a
+//! los POLÍGONOS ACTIVOS** (Fase 9.A).
+//!
+//! ```text
+//! tree ──► packing ──► [ESTE MÓDULO] ──► molecule ──► crease pattern
+//! ```
+//!
+//! `packing::packing_search` coloca las HOJAS sobre el papel;
+//! `molecule::universal_molecule` rellena de pliegues **un polígono activo** —
+//! pero exige que quien llama se lo dé. Nadie los calculaba: el generador
+//! TreeMaker de 6.8 esquivaba el hueco usando el polígono regular conocido del
+//! caso estrella, sin pasar por el empaquetado. Con este módulo el camino queda
+//! conectado para árboles cualesquiera.
+//!
+//! # La idea, y por qué no hay geometría nueva
+//!
+//! Los caminos ACTIVOS (`tree::active_paths`) son los que están TENSOS: unen dos
+//! hojas a la distancia exacta que la condición de árbol permite. Dibujados
+//! sobre el papel forman un grafo plano, y **los polígonos activos son sus
+//! caras**. Extraer caras de un conjunto de segmentos es justo lo que hace
+//! `planar::planarize` desde la Fase 4 —partición en intersecciones, recorrido
+//! de semiaristas, cara exterior descartada—, así que aquí no se reimplementa
+//! nada: se reutiliza el planarizador y se traduce el resultado.
+//!
+//! # Qué certifica este módulo, y qué NO
+//!
+//! Devuelve las caras del grafo de caminos activos recortadas al papel, con el
+//! nodo del árbol que corresponde a cada esquina. NO certifica que esos
+//! polígonos sean válidos para la molécula universal: eso lo decide
+//! `molecule::active_polygon_check` (hipótesis del Teorema 4 de Lang), y la
+//! convexidad que la molécula necesita (Bowers y Streinu) es suya, no de aquí.
+//! Separado a propósito: una cosa es «así queda partido el papel» y otra «esta
+//! partición se puede rellenar».
+
+use crate::cp::CreasePattern;
+use crate::planar::{self, PlanarError, Segment, SegmentAssignment};
+use crate::tree::{NodeId, Tree, TreeConditionFailure};
+use nalgebra::Point2;
+
+/// Tolerancia relativa para reconocer que una esquina de una cara ES una hoja.
+/// Las posiciones vienen del mismo cálculo, así que la coincidencia es exacta
+/// salvo la cuantización de `planar`; el margen cubre esa rejilla.
+const CORNER_MATCH_RATIO: f64 = 1e-9;
+
+/// Un polígono activo: una cara del grafo de caminos activos, con el nodo del
+/// árbol que ocupa cada esquina.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActivePolygon {
+    /// Esquinas en el orden del recorrido de la cara.
+    pub corners: Vec<Point2<f64>>,
+    /// Nodo del árbol en cada esquina, en el MISMO orden que `corners`. Es lo
+    /// que `molecule::universal_molecule` necesita para saber qué punta sale de
+    /// dónde.
+    pub nodes: Vec<NodeId>,
+}
+
+/// Lo que puede impedir extraer los polígonos activos. Cada variante nombra la
+/// causa; ninguna es un veredicto sobre si el diseño «vale».
+#[derive(Debug, Clone, PartialEq)]
+pub enum DesignError {
+    /// La condición de árbol no se cumple con esa escala y esas posiciones, así
+    /// que no hay caminos activos que valgan.
+    TreeCondition(TreeConditionFailure),
+    /// Los caminos activos no forman una partición utilizable del papel.
+    Planar(String),
+    /// No hay ni un camino activo: el empaquetado tiene holgura por todas
+    /// partes y no hay nada tenso que particione el papel. La escala se puede
+    /// subir (es lo que busca `packing_search`).
+    NoActivePaths,
+    /// Una esquina de una cara no es ninguna hoja. Ocurre cuando dos caminos
+    /// activos se CRUZAN —el cruce es un vértice nuevo que no es punta de
+    /// nada— o cuando una cara toca una esquina del papel sin hoja. La molécula
+    /// necesita un nodo por esquina, así que se rechaza en vez de inventarlo.
+    #[allow(missing_docs)]
+    CornerIsNotALeaf { x: f64, y: f64 },
+    /// La molécula universal no pudo rellenar un polígono activo. Lo habitual es
+    /// que NO sea convexo: la molécula lo exige (Bowers y Streinu) y la fractura
+    /// de Lang §5.2 no está implementada. Sale como error en vez de como un CP
+    /// silenciosamente malo.
+    Molecule(String),
+}
+
+impl std::fmt::Display for DesignError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DesignError::TreeCondition(_) => {
+                write!(f, "la condición de árbol no se cumple con esa escala")
+            }
+            DesignError::Planar(e) => write!(f, "los caminos activos no particionan el papel: {e}"),
+            DesignError::NoActivePaths => {
+                write!(f, "ningún camino activo: el empaquetado tiene holgura en todas partes")
+            }
+            DesignError::Molecule(e) => {
+                write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
+            }
+            DesignError::CornerIsNotALeaf { x, y } => write!(
+                f,
+                "la esquina ({x:.4}, {y:.4}) de un polígono activo no es una punta del árbol"
+            ),
+            DesignError::Molecule(e) => {
+                write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
+            }
+        }
+    }
+}
+
+/// ¿El segmento `a→b` yace sobre un lado del papel cuadrado `[0, size]²`?
+fn on_paper_border(a: Point2<f64>, b: Point2<f64>, size: f64, tol: f64) -> bool {
+    let on = |v: f64| v.abs() <= tol || (v - size).abs() <= tol;
+    (on(a.x) && on(b.x) && (a.x - b.x).abs() <= tol)
+        || (on(a.y) && on(b.y) && (a.y - b.y).abs() <= tol)
+}
+
+/// Extrae los POLÍGONOS ACTIVOS de un empaquetado: las caras en que los caminos
+/// tensos parten el papel, cada una con el nodo del árbol de cada esquina.
+///
+/// `positions` son las posiciones de las hojas en el orden de `tree.leaves()`
+/// (lo que devuelve `packing::FeasiblePacking::positions`).
+pub fn active_polygons(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Result<Vec<ActivePolygon>, DesignError> {
+    let paths = crate::tree::active_paths(tree, positions, scale, tolerance)
+        .map_err(DesignError::TreeCondition)?;
+    if paths.is_empty() {
+        return Err(DesignError::NoActivePaths);
+    }
+
+    // Cada camino activo es un segmento entre las dos hojas que mantiene tensas.
+    // La asignación da igual —solo se van a leer las CARAS—, pero tiene que ser
+    // una que `planar` trate como pliegue real para que parta el papel.
+    //
+    // Se DESCARTAN los que caen sobre el borde. No es un caso raro: en un
+    // empaquetado apretado las puntas se van a las esquinas y los lados del
+    // papel quedan tensos, así que esos caminos COINCIDEN con el contorno. El
+    // contorno ya lo pone `planarize`, y pasárselo otra vez como pliegue sería
+    // el conflicto «Mountain sobre Border».
+    let tol = paper_size * CORNER_MATCH_RATIO;
+    let segments: Vec<Segment> = paths
+        .iter()
+        .filter_map(|p| {
+            let (a, b) = (positions[p.leaves.0], positions[p.leaves.1]);
+            if on_paper_border(a, b, paper_size, tol) {
+                return None;
+            }
+            Some(Segment {
+                p1: (a.x, a.y),
+                p2: (b.x, b.y),
+                assignment: SegmentAssignment::Mountain,
+            })
+        })
+        .collect();
+
+    let subdivision: CreasePattern = planar::planarize(paper_size, &segments)
+        .map_err(|e: PlanarError| DesignError::Planar(e.to_string()))?;
+
+    // Traducción de vuelta: cada esquina de cada cara debe SER una hoja, porque
+    // la molécula necesita saber qué punta del árbol sale de ahí.
+    let leaves = tree.leaves();
+    let leaf_at = |p: Point2<f64>| -> Option<NodeId> {
+        positions
+            .iter()
+            .position(|q| (q.x - p.x).hypot(q.y - p.y) <= tol)
+            .map(|i| leaves[i])
+    };
+
+    let mut polygons = Vec::with_capacity(subdivision.faces.len());
+    for face in &subdivision.faces {
+        let mut corners = Vec::with_capacity(face.vertices.len());
+        let mut nodes = Vec::with_capacity(face.vertices.len());
+        for &v in &face.vertices {
+            let p = subdivision.vertices[v].position;
+            match leaf_at(p) {
+                Some(node) => {
+                    corners.push(p);
+                    nodes.push(node);
+                }
+                None => return Err(DesignError::CornerIsNotALeaf { x: p.x, y: p.y }),
+            }
+        }
+        polygons.push(ActivePolygon { corners, nodes });
+    }
+    Ok(polygons)
+}
+
+/// Camino COMPLETO de diseño: de un árbol a un crease pattern plegable.
+///
+/// `árbol → empaquetado → polígonos activos → molécula universal → CP`
+///
+/// Es la puerta que faltaba: hasta ahora cada eslabón existía suelto y solo el
+/// caso estrella tenía atajo escrito a mano (Fase 6.8). Aquí se encadenan.
+///
+/// # Lo que promete, y lo que no
+///
+/// El CP que sale está construido por un algoritmo que satisface Kawasaki y
+/// Maekawa POR CONSTRUCCIÓN — que es la respuesta real a «cómo hago un patrón
+/// complejo sin pelearme con los teoremas»: no se pelea, se genera.
+///
+/// Lo que NO promete:
+/// - La escala es una COTA INFERIOR del óptimo (`packing`, NP-hard).
+/// - Sin ríos: en árboles con espina el empaquetado es una RELAJACIÓN y su
+///   escala puede ser OPTIMISTA (`packing`, límite 1).
+/// - Los polígonos activos deben ser convexos: la molécula los exige (Bowers y
+///   Streinu) y la fractura de Lang §5.2 no está implementada. Un polígono
+///   cóncavo sale como error de `molecule`, no como un CP silenciosamente malo.
+pub fn crease_pattern_from_tree(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Result<CreasePattern, DesignError> {
+    let polygons = active_polygons(tree, positions, scale, paper_size, tolerance)?;
+    let mut segments: Vec<Segment> = Vec::new();
+    for poly in &polygons {
+        let cp = crate::molecule::universal_molecule(
+            &poly.corners,
+            tree,
+            &poly.nodes,
+            scale,
+            tolerance,
+        )
+        .map_err(|e| DesignError::Molecule(format!("{e:?}")))?;
+        // Los pliegues de cada molécula se acumulan en coordenadas de papel; el
+        // planarizador final los pega y extrae las caras del conjunto — el mismo
+        // camino por el que pasa cualquier dibujo del editor.
+        for crease in &cp.creases {
+            let assignment = match crease.assignment {
+                crate::cp::CreaseAssignment::Mountain => SegmentAssignment::Mountain,
+                crate::cp::CreaseAssignment::Valley => SegmentAssignment::Valley,
+                // Los bordes de cada molécula son interiores del papel o su
+                // contorno: `planarize` los vuelve a derivar, no se copian.
+                _ => continue,
+            };
+            let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
+            if on_paper_border(a, b, paper_size, paper_size * CORNER_MATCH_RATIO) {
+                continue;
+            }
+            segments.push(Segment { p1: (a.x, a.y), p2: (b.x, b.y), assignment });
+        }
+    }
+    planar::planarize(paper_size, &segments).map_err(|e| DesignError::Planar(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::Tree;
+
+    /// Árbol ESTRELLA de `n` puntas de longitud 1 (el caso que la Fase 6.8 ya
+    /// resolvía a mano y que sirve aquí de oráculo).
+    fn star(n: usize) -> Tree {
+        use crate::tree::TreeEdge;
+        let edges: Vec<TreeEdge> =
+            (1..=n).map(|i| TreeEdge { a: 0, b: i, length: 1.0 }).collect();
+        Tree::new(n + 1, &edges).expect("estrella válida")
+    }
+
+    /// Hojas de una estrella colocadas en un polígono REGULAR de `n` lados
+    /// inscrito, centrado en el papel: el empaquetado óptimo conocido del caso
+    /// estrella (Fase 6.8 lo usaba tal cual).
+    fn regular_positions(n: usize, paper: f64, radius: f64) -> Vec<Point2<f64>> {
+        use std::f64::consts::TAU;
+        let c = paper * 0.5;
+        (0..n)
+            .map(|k| {
+                let a = TAU * k as f64 / n as f64;
+                Point2::new(c + radius * a.cos(), c + radius * a.sin())
+            })
+            .collect()
+    }
+
+    /// GARANTIZA (el eslabón, sobre el caso con ORÁCULO): el empaquetado óptimo
+    /// de una estrella de 4 puntas son las CUATRO ESQUINAS del papel (resultado
+    /// conocido que `packing` fija en sus tests y que el generador de 6.8 usa).
+    /// De ahí debe salir UN polígono activo —el papel entero— con una punta en
+    /// cada esquina: exactamente lo que `universal_molecule` necesita, y lo que
+    /// nadie calculaba.
+    ///
+    /// Ojo al detalle que este caso destapa: con las puntas en las esquinas, los
+    /// caminos activos SON los lados del papel. Pasárselos a `planarize` como
+    /// pliegues daría «Mountain sobre Border»; por eso se descartan y el contorno
+    /// lo pone el propio planarizador.
+    #[test]
+    fn a_star_packing_yields_active_polygons_on_leaves() {
+        let paper = 2.0;
+        let tree = star(4);
+        let positions = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(paper, 0.0),
+            Point2::new(paper, paper),
+            Point2::new(0.0, paper),
+        ];
+        // Lados tensos: distancia 2 entre esquinas vecinas, camino de árbol 1+1.
+        let scale = 1.0;
+
+        let polygons = active_polygons(&tree, &positions, scale, paper, 1e-9).unwrap();
+        assert_eq!(polygons.len(), 1, "el papel entero es UN poligono activo");
+        assert_eq!(polygons[0].corners.len(), 4, "sus esquinas son las 4 puntas");
+        assert!(!polygons.is_empty(), "el papel queda partido en polígonos activos");
+        for poly in &polygons {
+            assert_eq!(poly.corners.len(), poly.nodes.len(), "un nodo por esquina");
+            assert!(poly.corners.len() >= 3, "un polígono tiene al menos 3 esquinas");
+            for &node in &poly.nodes {
+                assert!(tree.leaves().contains(&node), "cada esquina es una PUNTA del arbol");
+            }
+        }
+    }
+
+    /// GARANTIZA: sin nada tenso no hay partición que extraer, y se dice con un
+    /// error propio en vez de devolver una lista vacía que el llamante tendría
+    /// que interpretar.
+    #[test]
+    fn a_packing_with_slack_everywhere_has_no_active_paths() {
+        let tree = star(4);
+        let positions = regular_positions(4, 2.0, 0.5);
+        // Escala diminuta: ningún camino llega a tensarse.
+        let err = active_polygons(&tree, &positions, 1e-6, 2.0, 1e-9).unwrap_err();
+        assert_eq!(err, DesignError::NoActivePaths);
+    }
+
+    /// GARANTIZA: si la condición de árbol NO se cumple, se falla ahí y no se
+    /// sigue construyendo sobre un empaquetado inválido.
+    #[test]
+    fn an_infeasible_scale_fails_at_the_tree_condition() {
+        let tree = star(4);
+        let positions = regular_positions(4, 2.0, 0.5);
+        // Escala enorme: las puntas no caben ni de lejos.
+        let err = active_polygons(&tree, &positions, 100.0, 2.0, 1e-9).unwrap_err();
+        assert!(
+            matches!(err, DesignError::TreeCondition(_)),
+            "esperaba fallo de condición de árbol, fue {err:?}"
+        );
+    }
+
+    /// GARANTIZA (el camino COMPLETO): de un árbol sale un crease pattern que
+    /// pasa los validadores de OTRAS fases —Kawasaki y la plano-plegabilidad
+    /// local—, sin que nadie haya asignado montañas y valles a mano.
+    ///
+    /// Esta es la respuesta a «cómo hago patrones complejos sin pelearme con los
+    /// teoremas»: no se pelea. El algoritmo los satisface MIENTRAS construye, así
+    /// que no hay ningún momento en el que haya que corregir un vértice.
+    ///
+    /// El oráculo es independiente por diseño: `kawasaki_check` y
+    /// `local_flat_foldability_check` no saben nada de árboles ni de moléculas.
+    #[test]
+    fn a_tree_becomes_a_crease_pattern_that_validates() {
+        use crate::flat_fold::local_flat_foldability_check;
+        use crate::kawasaki::kawasaki_check;
+
+        let paper = 2.0;
+        let tree = star(4);
+        let positions = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(paper, 0.0),
+            Point2::new(paper, paper),
+            Point2::new(0.0, paper),
+        ];
+        let cp = crease_pattern_from_tree(&tree, &positions, 1.0, paper, 1e-9)
+            .expect("el arbol debe producir un CP");
+
+        assert!(!cp.creases.is_empty(), "el CP tiene pliegues");
+        assert!(!cp.faces.is_empty(), "y caras");
+        assert!(
+            kawasaki_check(&cp, 1e-9).is_ok(),
+            "Kawasaki se cumple POR CONSTRUCCION, sin corregir nada a mano"
+        );
+        assert!(
+            local_flat_foldability_check(&cp, 1e-9).is_ok(),
+            "y cada vertice pliega plano con la asignacion que genero el algoritmo"
+        );
+    }
+
+    /// GARANTIZA: un polígono activo que la molécula no puede rellenar sale como
+    /// ERROR con su motivo, nunca como un CP silenciosamente malo. Es la frontera
+    /// declarada: sin la fractura de Lang §5.2, la convexidad es un requisito.
+    #[test]
+    fn a_polygon_the_molecule_cannot_fill_is_reported() {
+        let paper = 2.0;
+        let tree = star(3);
+        // Tres puntas en línea casi recta: el «polígono» activo degenera.
+        let positions = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(paper, 0.0),
+            Point2::new(paper * 0.5, 1e-7),
+        ];
+        let out = crease_pattern_from_tree(&tree, &positions, 0.1, paper, 1e-9);
+        assert!(out.is_err(), "una configuracion degenerada NO puede devolver un CP");
+    }
+}

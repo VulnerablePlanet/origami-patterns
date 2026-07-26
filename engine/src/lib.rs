@@ -10,6 +10,7 @@ pub mod bar_hinge;
 pub mod box_pleating;
 pub mod ccd;
 pub mod collision;
+pub mod design;
 pub mod cp;
 pub mod flat_fold;
 pub mod fold_state;
