@@ -98,6 +98,10 @@ use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, V
 /// PARPADEABAN o desaparecían — el z-fighting clásico. Al escalar con el papel,
 /// el margen relativo es el mismo a cualquier tamaño y zoom.
 const PAPER_SURFACE_DROP_RATIO: f32 = 0.004;
+/// Cuánto se hunde la REJILLA bajo los pliegues, como fracción del lado. Es la
+/// mitad del hundimiento de la hoja, de modo que el orden queda
+/// `hoja < rejilla < pliegues` con separación suficiente a cualquier tamaño.
+const GRID_DEPTH_RATIO: f32 = 0.002;
 
 /// Radio de agarre del tirador de rotación, en PÍXELES: así se agarra igual de
 /// fácil con cualquier zoom.
@@ -1615,6 +1619,12 @@ fn orbit_fallback() -> crate::camera_controller::OrbitState {
 /// La malla del documento plegable se OCULTA en modo editor (la escena del
 /// editor es el papel del sketch, no el CP del documento) y se restaura al
 /// salir. Solo escribe si difiere, para no invalidar render en frames quietos.
+/// Hundimiento de la rejilla en unidades de mundo (proporcional al papel, ver
+/// [`GRID_DEPTH_RATIO`]).
+fn grid_depth_offset(document: &EditorDocument) -> f32 {
+    document.paper_size() as f32 * GRID_DEPTH_RATIO
+}
+
 /// Genera/actualiza la malla del papel BLANCO del editor y la muestra solo en
 /// modo editor. El polígono del papel se triangula en ABANICO (el contorno del
 /// documento es simple por construcción: cuadrado, rectángulo o el lazo de un CP
@@ -1708,12 +1718,20 @@ pub fn draw_editor(
     if grid_view.show {
         let extent = document.0.paper_extent();
         let steps = document.0.grid_steps();
+        // La rejilla se pinta HUNDIDA respecto a los pliegues. Sin esto, un trazo
+        // que cae sobre una línea de rejilla —que es EL caso normal, porque el
+        // snap lo lleva justo ahí— queda coplanar con ella y las dos pelean por
+        // el mismo píxel: la crease parpadea o desaparece bajo la rejilla. Se
+        // veía al hacer una X en valle (encima de las diagonales) o líneas por
+        // el medio (encima de las H/V). El orden de profundidad del editor es
+        // hoja < rejilla < pliegues, y todos los desniveles escalan con el papel.
+        let sink = Vec3::new(0.0, -grid_depth_offset(&document.0), 0.0);
         for (a, b) in editor::grid_lines_layout_extent(extent, steps.vertical, steps.horizontal) {
-            gizmos.line(a, b, GRID_COLOR);
+            gizmos.line(a + sink, b + sink, GRID_COLOR);
         }
         if let Some(sd) = steps.diag45 {
             for (a, b) in editor::grid_diagonals_layout_extent(extent, sd) {
-                gizmos.line(a, b, GRID_DIAGONAL_COLOR);
+                gizmos.line(a + sink, b + sink, GRID_DIAGONAL_COLOR);
             }
         }
     }
@@ -1812,9 +1830,13 @@ pub fn draw_editor(
                 GuideAxis::Vertical => ((g.position, 0.0), (g.position, h)),
                 GuideAxis::Horizontal => ((0.0, g.position), (w, g.position)),
             };
+            // Las guías se hunden como la rejilla: son ayudas de construcción y
+            // el snap lleva los trazos justo encima, así que coplanares pelearían
+            // por el píxel y el pliegue parpadearía.
+            let sink = Vec3::new(0.0, -grid_depth_offset(&document.0), 0.0);
             gizmos.line(
-                editor::paper_point_to_render(a),
-                editor::paper_point_to_render(b),
+                editor::paper_point_to_render(a) + sink,
+                editor::paper_point_to_render(b) + sink,
                 GUIDE_COLOR,
             );
         }
