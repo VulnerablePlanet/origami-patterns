@@ -154,6 +154,53 @@ pub fn tree_star(legs: usize, leg_length: f64) -> Result<EditorDocument, Generat
         .map_err(|e| GeneratorError::Import(format!("{e:?}")))
 }
 
+/// **Diseño TreeMaker por EMPAQUETADO**: de un árbol de `legs` puntas a un
+/// crease pattern, recorriendo el camino de Lang COMPLETO.
+///
+/// ```text
+/// árbol → packing_search → polígonos activos → molécula universal → CP
+/// ```
+///
+/// Se diferencia de [`tree_star`] en lo que importa: allí el polígono activo se
+/// escribía A MANO (el regular, que para una estrella es el óptimo conocido) y
+/// el empaquetado no intervenía. Aquí lo BUSCA `engine::design::design_from_tree`,
+/// que es el camino que sirve para árboles cualesquiera — el que hace falta para
+/// diseñar algo que no sea una estrella.
+///
+/// # Límites, que el usuario debe conocer
+///
+/// - La escala del empaquetado es una **cota inferior** del óptimo (NP-hard).
+/// - **Sin ríos**: en árboles con espina la escala puede ser OPTIMISTA.
+/// - Los polígonos activos deben salir **convexos**: la molécula los exige y la
+///   fractura de Lang §5.2 no está implementada. Si no lo son, sale error.
+pub fn tree_design(legs: usize, leg_length: f64, paper: f64) -> Result<EditorDocument, GeneratorError> {
+    if !(3..=8).contains(&legs) {
+        return Err(GeneratorError::InvalidParams(format!(
+            "número de puntas en 3..=8; {legs}"
+        )));
+    }
+    if !leg_length.is_finite() || leg_length <= 0.0 {
+        return Err(GeneratorError::InvalidParams(format!(
+            "longitud de punta finita y > 0; {leg_length}"
+        )));
+    }
+    if !paper.is_finite() || paper <= 0.0 {
+        return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
+    }
+    // Árbol estrella: nodo central `legs`, hojas `0..legs`.
+    let edges: Vec<TreeEdge> = (0..legs).map(|i| TreeEdge::new(legs, i, leg_length)).collect();
+    let tree = Tree::new(legs + 1, &edges).map_err(|e| GeneratorError::Engine(format!("{e:?}")))?;
+    let design = engine::design::design_from_tree(
+        &tree,
+        paper,
+        &engine::packing::SearchOptions::default(),
+        MOLECULE_TOL,
+    )
+    .map_err(|e| GeneratorError::Engine(e.to_string()))?;
+    document_from_crease_pattern(&design.pattern, GRID_DIVISIONS)
+        .map_err(|e| GeneratorError::Import(format!("{e:?}")))
+}
+
 /// **Waterbomb n×n**: rejilla de `cells`×`cells` bases waterbomb de lado
 /// `cell` sobre papel cuadrado. Cada celda lleva UNA diagonal (valle) cuya
 /// orientación ALTERNA en damero por la paridad de `(i+j)` y la línea media
@@ -278,5 +325,22 @@ mod tests {
         assert!(doc.to_crease_pattern().is_ok(), "el documento grande planariza");
         // La huella es determinista (mismo documento → misma clave de cache).
         assert_eq!(doc.validation_hash(), doc.validation_hash());
+    }
+
+    /// GARANTIZA: el generador por EMPAQUETADO entrega un documento editable que
+    /// reconstruye a un CP válido. Es el camino de Lang completo pasando por
+    /// `packing_search`, no el atajo del polígono regular escrito a mano — el
+    /// que sirve para árboles que no son estrellas.
+    #[test]
+    fn tree_design_produces_an_editable_valid_document() {
+        use engine::validate::{validate_crease_pattern, ValidationConfig};
+        let doc = tree_design(4, 0.5, 2.0).expect("una estrella de 4 debe disenarse");
+        assert!(!doc.elements().is_empty(), "el documento trae geometria editable");
+        let cp = doc.to_crease_pattern().expect("y reconstruye a un CP");
+        let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+        assert!(
+            report.kawasaki_violations.is_empty(),
+            "Kawasaki se cumple POR CONSTRUCCION: {report:?}"
+        );
     }
 }

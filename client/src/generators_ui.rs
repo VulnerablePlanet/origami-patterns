@@ -22,6 +22,9 @@ pub enum GeneratorKind {
     Miura,
     Accordion,
     TreeStar,
+    /// Diseño de Lang COMPLETO: el empaquetado busca dónde van las puntas
+    /// (`engine::design`), en vez de usar el polígono regular escrito a mano.
+    TreeDesign,
     Waterbomb,
 }
 
@@ -31,6 +34,7 @@ impl GeneratorKind {
             GeneratorKind::Miura => "Generar Miura",
             GeneratorKind::Accordion => "Generar acordeón (box-pleating)",
             GeneratorKind::TreeStar => "Generar TreeMaker (estrella)",
+            GeneratorKind::TreeDesign => "Disenar por empaquetado (arbol -> patron)",
             GeneratorKind::Waterbomb => "Generar waterbomb",
         }
     }
@@ -51,6 +55,8 @@ pub struct GenParams {
     pub acc_pitch: f64,
     pub star_legs: usize,
     pub star_len: f64,
+    /// Lado del papel para el diseño por empaquetado.
+    pub design_paper: f64,
     pub wb_cells: usize,
     pub wb_cell: f64,
 }
@@ -68,6 +74,7 @@ impl Default for GenParams {
             acc_height: 2,
             acc_pitch: 0.5,
             star_legs: 4,
+            design_paper: 2.0,
             star_len: 1.0,
             wb_cells: 3,
             wb_cell: 0.7,
@@ -100,6 +107,7 @@ pub fn insert_menu(ui: &mut egui::Ui, generator: &mut EditorGeneratorRes) {
         item(ui, "Miura…", GeneratorKind::Miura);
         item(ui, "Acordeón (box-pleating)…", GeneratorKind::Accordion);
         item(ui, "TreeMaker (estrella)…", GeneratorKind::TreeStar);
+        item(ui, "Disenar por empaquetado…", GeneratorKind::TreeDesign);
         item(ui, "Waterbomb…", GeneratorKind::Waterbomb);
     });
 }
@@ -148,6 +156,19 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                         ui.label("Longitud de radio");
                         ui.add(egui::DragValue::new(&mut p.star_len).speed(0.01).range(0.2..=4.0));
                     });
+                }
+                GeneratorKind::TreeDesign => {
+                    ugrid_row(ui, "Puntas", &mut p.star_legs, 3, 8);
+                    ui.horizontal(|ui| {
+                        ui.label("Longitud de punta");
+                        ui.add(egui::DragValue::new(&mut p.star_len).speed(0.01).range(0.1..=2.0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Papel");
+                        ui.add(egui::DragValue::new(&mut p.design_paper).speed(0.05).range(1.0..=8.0));
+                    });
+                    ui.weak("El empaquetado busca donde van las puntas.");
+                    ui.weak("La escala resultante es una COTA INFERIOR del optimo.");
                 }
                 GeneratorKind::Waterbomb => {
                     ugrid_row(ui, "Celdas por lado", &mut p.wb_cells, 1, 12);
@@ -218,6 +239,9 @@ pub fn handle_generator(
             generators::accordion(p.acc_panels, p.acc_width, p.acc_height, p.acc_pitch)
         }
         GeneratorKind::TreeStar => generators::tree_star(p.star_legs, p.star_len),
+        GeneratorKind::TreeDesign => {
+            generators::tree_design(p.star_legs, p.star_len, p.design_paper)
+        }
         GeneratorKind::Waterbomb => generators::waterbomb(p.wb_cells, p.wb_cell),
     };
     match result {
