@@ -963,9 +963,13 @@ pub struct PhysicsSession {
     /// Progreso del plegado en `[0, 1]`: los pliegues buscan `rest_angle ·
     /// fold_progress`. En 1 el papel está en su forma objetivo.
     pub fold_progress: f64,
-    /// Cuánto avanza `fold_progress` por segundo. `0` = sin animación (el
-    /// progreso se queda donde esté).
+    /// Cuánto avanza `fold_progress` por segundo. `0` = MANUAL: el progreso solo
+    /// cambia si alguien lo fija (la rueda).
     pub fold_rate: f64,
+    /// Pasos de relajación pendientes tras cambiar el plegado a mano. Sin esto,
+    /// mover la rueda no haría nada: las velocidades son ~0 y la sesión se
+    /// consideraría «quieta» antes de haber adoptado la forma nueva.
+    pub pending_relax: u32,
 }
 
 impl PhysicsSession {
@@ -986,12 +990,17 @@ impl PhysicsSession {
             pinned: Vec::new(),
             fold_progress: 1.0,
             fold_rate: 0.0,
+            pending_relax: 0,
         })
     }
 
-    /// Sesión que PLIEGA el patrón a la vista: arranca plana y va doblándose
-    /// hacia los ángulos objetivo, que quedan como reposo de las bisagras (así
-    /// la simulación posterior MANTIENE el plegado en vez de deshacerlo).
+    /// Sesión LISTA PARA PLEGAR: entra plana, con los ángulos objetivo ya
+    /// puestos como reposo de las bisagras, y el plegado a cero.
+    ///
+    /// No se pliega sola: `fold_progress` lo conduce el usuario con la rueda —
+    /// el equivalente a recorrer la trayectoria rígida— y la animación
+    /// automática se pide aparte ([`Self::set_fold_rate`]). Es lo mismo que hace
+    /// el visor rígido: el modelo se muestra, y plegarlo es cosa tuya.
     ///
     /// Es el camino para patrones sin trayectoria rígida 1-GDL: lo que
     /// `bar_hinge_solve` no puede certificar, esto lo pliega de forma
@@ -1013,7 +1022,9 @@ impl PhysicsSession {
         // recorrido completo, de donde sale el ritmo.
         seed_out_of_plane(&mut session.state, &session.hinges);
         session.fold_progress = 0.0;
-        session.fold_rate = FOLD_RATE_PER_SECOND;
+        // MANUAL por defecto: el papel entra PLANO y quien pliega es el usuario
+        // (la rueda). La animación es una acción aparte, que se pide.
+        session.fold_rate = 0.0;
         Ok(session)
     }
 
@@ -1030,6 +1041,7 @@ impl PhysicsSession {
             self.fold_progress =
                 (self.fold_progress + self.fold_rate * self.integrator.dt).min(1.0);
         }
+        self.pending_relax = self.pending_relax.saturating_sub(1);
         let mut proposed = self.state.clone();
         xpbd_step_scaled(
             &mut proposed,
@@ -1056,7 +1068,12 @@ impl PhysicsSession {
     /// nada que integrar: seguir simulando solo gasta ciclos y deja el modelo
     /// temblando bajo el cursor, cuando lo que el usuario quiere es INSPECCIONARLO.
     pub fn is_settled(&self) -> bool {
-        if self.fold_progress < 1.0 {
+        if self.pending_relax > 0 {
+            return false;
+        }
+        // Animando: no hay nada asentado hasta llegar al final del recorrido.
+        // En MANUAL basta con que el papel esté quieto en la forma pedida.
+        if self.is_animating() && self.fold_progress < 1.0 {
             return false;
         }
         // Medida RELATIVA: cuánto se movería el papel en un paso comparado con
@@ -1087,6 +1104,21 @@ impl PhysicsSession {
     pub fn set_fold_progress(&mut self, progress: f64) {
         self.fold_progress = progress.clamp(0.0, 1.0);
         self.fold_rate = 0.0;
+        self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
+    }
+
+    /// Arranca o detiene la ANIMACIÓN del plegado. `true` la pone en marcha
+    /// desde donde esté; `false` la detiene y deja el control a la rueda.
+    pub fn set_animating(&mut self, animating: bool) {
+        self.fold_rate = if animating { FOLD_RATE_PER_SECOND } else { 0.0 };
+        if animating {
+            self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
+        }
+    }
+
+    /// ¿La animación automática está en marcha?
+    pub fn is_animating(&self) -> bool {
+        self.fold_rate > 0.0
     }
 
     /// Posiciones actuales para el render.
@@ -1146,6 +1178,10 @@ const SEED_RATIO: f64 = 0.01;
 /// plano a forma final — suficiente para leer QUÉ se está doblando sin que se
 /// haga lento.
 const FOLD_RATE_PER_SECOND: f64 = 0.7;
+
+/// Pasos de relajación tras cambiar el plegado a mano: lo que tarda el papel en
+/// adoptar la forma nueva antes de poder declararse quieto.
+const RELAX_STEPS_AFTER_CHANGE: u32 = 90;
 
 /// Movimiento por paso —como fracción de la barra más corta— por debajo del
 /// cual el papel se considera QUIETO.

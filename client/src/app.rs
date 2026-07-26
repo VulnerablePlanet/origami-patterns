@@ -988,6 +988,7 @@ fn fold_animation_input(
     mut actions: MessageReader<UiActionMsg>,
     transition: Res<ViewTransitionRes>,
     gesture: Res<GestureRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
     mut anim: ResMut<FoldAnimationRes>,
     model: Res<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
@@ -996,6 +997,16 @@ fn fold_animation_input(
     // antes de los gates, igual que en `cycle_candidates`.
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleFoldPlayback);
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    // Con una sesión de FÍSICA, «Plegar/Pausar» arranca o detiene SU animación.
+    // Es la misma acción de siempre sobre el mismo concepto —plegar solo o a
+    // mano—, aplicada al motor que gobierna la escena.
+    if let Some(view) = physics.0.as_mut() {
+        if keys.just_pressed(KeyCode::Space) || button {
+            let animating = view.session.is_animating();
+            view.session.set_animating(!animating);
+        }
         return;
     }
     if !(keys.just_pressed(KeyCode::Space) || button) {

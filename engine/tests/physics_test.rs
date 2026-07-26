@@ -942,9 +942,12 @@ fn a_folding_session_starts_flat_and_folds_over_time() {
     )
     .unwrap();
     assert_eq!(session.fold_progress, 0.0, "arranca sin plegar");
+    assert!(!session.is_animating(), "y en MANUAL: no se pliega sola");
     let flat = session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max);
     assert!(flat < 0.05, "arranca practicamente plano: {flat}");
 
+    // La animación se PIDE (el botón Plegar); no viene de serie.
+    session.set_animating(true);
     for _ in 0..200 {
         session.step();
     }
@@ -996,7 +999,8 @@ fn a_finished_fold_settles_and_stops() {
     let mut session =
         PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
             .unwrap();
-    assert!(!session.is_settled(), "recien creada aun tiene que plegar");
+    session.set_animating(true);
+    assert!(!session.is_settled(), "animando y sin plegar: no esta asentada");
     for _ in 0..4000 {
         session.step();
         if session.is_settled() {
