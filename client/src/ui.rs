@@ -278,6 +278,8 @@ fn toolbar(
             UiAction::BuildFromSketch => (editing, false),
             // Plegado por física: alternativa al rígido, solo en el editor.
             UiAction::FoldPhysics => (editing, false),
+            // Editar el patrón visible: solo tiene sentido EN 3D.
+            UiAction::EditCurrentPattern => (!editing, false),
             UiAction::ToggleFoldPlayback => (!editing, false),
             // Simular física: solo en 3D, como el plegado (8.7).
             UiAction::SimulatePhysics => (!editing, false),

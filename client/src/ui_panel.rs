@@ -60,6 +60,11 @@ pub enum UiAction {
     /// la tiene— y que por tanto «Simular en 3D» rechaza. Aproximado por
     /// definición: relaja hacia los ángulos objetivo, no certifica nada.
     FoldPhysics,
+    /// Traer el patrón que se está viendo en 3D al EDITOR como documento
+    /// editable (`Ctrl+E`). Cierra el círculo que faltaba: hasta ahora el editor
+    /// solo iba hacia el 3D, así que un preset, un candidato de la IA o un FOLD
+    /// importado no se podían modificar — había que empezar de cero cada vez.
+    EditCurrentPattern,
     /// Deshacer el último cambio (`Ctrl+Z`). Actúa sobre el historial de la
     /// vista ACTIVA: el del documento en el editor 2D, el del plegado en 3D.
     Undo,
@@ -72,7 +77,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 16] = [
+    pub const ALL: [UiAction; 17] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -86,6 +91,7 @@ impl UiAction {
         UiAction::ToolAxiom,
         UiAction::SimulatePhysics,
         UiAction::FoldPhysics,
+        UiAction::EditCurrentPattern,
         UiAction::Undo,
         UiAction::Redo,
         UiAction::ToggleHelp,
@@ -137,6 +143,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar fisica (F6)", action: UiAction::FoldPhysics, surface: Surface::Toolbar },
+    ButtonSpec { label: "Editar patron (Ctrl+E)", action: UiAction::EditCurrentPattern, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
     ButtonSpec { label: "Fisica papel (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
@@ -258,6 +265,8 @@ pub const HELP_LINES: &[&str] = &[
     "              energias de estiramiento/flexion y colision continua)",
     "Rueda         Plegar / desplegar (un frame por linea)",
     "Tab           Vista 3D <-> patron 2D",
+    "Ctrl+E        Traer el patron que se ve en 3D al EDITOR para modificarlo",
+    "              (presets, candidatos de la IA y FOLD importados incluidos)",
     "Izq/Der       Retroceder / avanzar un frame",
     "Ctrl+Z / Y    Deshacer / rehacer",
     "F             Encuadrar seleccion (o el modelo)",

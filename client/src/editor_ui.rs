@@ -905,6 +905,67 @@ pub fn editor_draw_input(
     }
 }
 
+/// Trae el patrón que se está viendo en 3D al EDITOR (`Ctrl+E`), como documento
+/// editable.
+///
+/// Cierra el círculo que faltaba: el editor solo iba HACIA el 3D, así que un
+/// preset, un candidato de la IA o un FOLD importado no se podían modificar —
+/// había que redibujarlos desde cero. El importador existe desde 6.1
+/// (`editor_core::import`); lo que faltaba era la puerta.
+///
+/// Es EXPLÍCITO a propósito, no un efecto de la tecla `E`: adoptar un documento
+/// reemplaza lo que haya en el editor y reinicia su historial, y eso no puede
+/// pasar por accidente al alternar de vista. Si hay una sesión de física activa
+/// se toma SU patrón (es el que se está viendo), y si no, el del modelo rígido.
+#[allow(clippy::too_many_arguments)]
+pub fn edit_current_pattern(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    model: Res<crate::app::FoldModelRes>,
+    physics: Res<crate::app::PhysicsSessionRes>,
+    mut mode: ResMut<EditorModeRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+) {
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let button = actions.read().any(|m| m.0 == UiAction::EditCurrentPattern);
+    if mode.0 || !(button || (ctrl && keys.just_pressed(KeyCode::KeyE))) {
+        return;
+    }
+    let cp = match physics.0.as_ref() {
+        Some(view) => &view.cp,
+        None => &model.0.cp,
+    };
+    let divisions = document.0.grid_divisions();
+    match editor_core::import::document_from_crease_pattern(cp, divisions) {
+        Ok(imported) => {
+            crate::file_io::adopt_document(
+                imported,
+                None,
+                &mut document,
+                &mut history,
+                &mut selection,
+                &mut view,
+                &mut feedback,
+            );
+            mode.0 = true;
+            if transition.0.target() == ViewMode::ThreeD {
+                transition.0.toggle();
+            }
+        }
+        Err(err) => {
+            // `ImportError` no implementa `Display` (es un enum estructural del
+            // crate puro); `Debug` basta para el aviso y evita inventar textos.
+            warn!("editar patron: no se pudo importar: {err:?}");
+            feedback.0 = BuildFeedback::Rejected(format!("No se pudo editar: {err:?}"));
+        }
+    }
+}
+
 /// Pliega el documento por FÍSICA (tecla `F6` o botón «Plegar fisica»).
 ///
 /// Es la salida para el origami COMPLEJO: `bar_hinge_solve` certifica
