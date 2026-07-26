@@ -86,12 +86,6 @@ const INFERENCE_ENDPOINT: &str = match option_env!("ORIGAMI_INFERENCE_ENDPOINT")
 /// Candidatos pedidos por petición de generación en vivo (tecla `G`): pequeño
 /// y sensato para no saturar la UI de ciclado ni el `MAX_COUNT` del servicio.
 const INFERENCE_COUNT: usize = 12;
-/// Profundidad (a lo largo del rayo de cámara) a la que se dibuja el slider:
-/// delante del near plane y de la escena en condiciones normales.
-const SLIDER_VIEW_DEPTH: f32 = 1.0;
-/// Radio del handle del slider, en píxeles (se convierte a mundo a la
-/// profundidad del slider).
-const SLIDER_HANDLE_PX: f32 = 7.0;
 /// Longitud (unidades de mundo) de la barra de feedback de `achieved_ratio`.
 const RATIO_BAR_LENGTH: f32 = 0.3;
 /// Movimiento mínimo del cursor (px) que dispara un paso de drag proyectado.
@@ -1380,17 +1374,7 @@ fn interaction_input(
         && input_map::gesture_start_allowed(preset.0, pointer)
         && !ui_hover.0
     {
-        // 1. Slider de % de plegado.
-        let track = fold_fraction::slider_track(window.width(), window.height());
-        if let Some(fraction) = fold_fraction::slider_grab_fraction(&track, cursor) {
-            model.0.set_fraction(fraction);
-            gesture.0 = ActiveGesture::Slider;
-            // Esta pulsación ya tiene dueño: al soltar NO debe seleccionar,
-            // aunque no se haya movido ni un píxel (5.8). Ver `LeftDragRes`.
-            drag.claimed_by_gesture = true;
-            feedback.0 = None;
-            return;
-        }
+        // (El slider de plegado ya no vive en la escena: es `ui::fold_bar`.)
         // 2. Anillo del gizmo de rotación de la crease seleccionada.
         let positions = model.0.current_positions();
         if let Some((crease, arc)) = selected_hinge_arc(&model.0, &selection.0, &positions) {
@@ -1786,8 +1770,6 @@ fn draw_overlay(
     highlight: Res<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
     editor_mode: Res<EditorModeRes>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Camera, &GlobalTransform, &Projection)>,
     mut gizmos: Gizmos,
 ) {
     // Con el MODO EDITOR activo (4.1) el overlay del documento plegable se
@@ -1860,30 +1842,11 @@ fn draw_overlay(
         gizmos.linestrip(gizmo_arc::ring_points(&arc, ARC_SEGMENTS), color);
     }
 
-    // Slider de % de plegado (0 % plano, 100 % target), "pegado" a la
-    // pantalla: sus puntos en píxeles se llevan a mundo a profundidad fija
-    // delante de la cámara, así que se ve constante bajo cualquier vista.
-    let (camera, camera_transform, projection) = *camera;
-    let track = fold_fraction::slider_track(window.width(), window.height());
-    let to_world = |px: Vec2| -> Option<Vec3> {
-        let ray = camera.viewport_to_world(camera_transform, px).ok()?;
-        Some(ray.origin + *ray.direction * SLIDER_VIEW_DEPTH)
-    };
-    let handle_px = fold_fraction::slider_handle(&track, model.0.fraction());
-    if let (Some(a), Some(b), Some(h)) =
-        (to_world(track.start), to_world(track.end), to_world(handle_px))
-    {
-        let (fov_y, _) = perspective_params(projection);
-        let px_to_world = 2.0 * SLIDER_VIEW_DEPTH * (fov_y * 0.5).tan() / window.height();
-        gizmos.line(a, b, Color::srgb(0.35, 0.35, 0.38));
-        gizmos.line(a, h, Color::srgb(1.0, 0.55, 0.1));
-        let handle_color = if matches!(gesture.0, ActiveGesture::Slider) {
-            Color::srgb(1.0, 0.85, 0.15)
-        } else {
-            Color::srgb(0.9, 0.9, 0.92)
-        };
-        gizmos.sphere(h, SLIDER_HANDLE_PX * px_to_world, handle_color);
-    }
+    // NOTA (no reponerlo aquí): el slider de plegado vivía en COORDENADAS DE
+    // MUNDO y por tanto giraba y se alejaba con el papel — un mando de interfaz
+    // que viaja con el modelo es justo lo que nadie espera. Ahora es una barra
+    // fija de egui (`ui::fold_bar`), que además sirve a los dos motores (rígido
+    // y física) con el mismo gesto.
 
     // Feedback del drag proyectado: barra vertical sobre el vértice arrastrado
     // cuya longitud es el achieved_ratio (verde = delta factible, rojo =

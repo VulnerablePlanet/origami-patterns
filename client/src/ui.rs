@@ -96,6 +96,8 @@ pub fn workspace_ui(
     file_status: Res<crate::file_io::FileStatusRes>,
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
+    mut model: ResMut<crate::app::FoldModelRes>,
+    mut physics: ResMut<crate::app::PhysicsSessionRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
     mut writer: MessageWriter<UiActionMsg>,
@@ -114,11 +116,55 @@ pub fn workspace_ui(
         &mut generator,
         &mut writer,
     );
+    fold_bar(ctx, &editor_mode, &mut model, &mut physics);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
     crate::generators_ui::generator_dialog(ctx, &mut generator);
     Ok(())
+}
+
+/// BARRA DE PLEGADO: control estático en la parte inferior, encima del papel.
+///
+/// Va en egui —y no con gizmos en el mundo— justamente por lo que se pedía: un
+/// control de la INTERFAZ no debe viajar con el modelo. El slider anterior se
+/// dibujaba en coordenadas de mundo y giraba y se alejaba con el papel, que es
+/// lo contrario de lo que uno espera de un mando.
+///
+/// Sirve a los DOS motores con el mismo gesto: si hay sesión de física, conduce
+/// su `fold_progress`; si no, la posición fraccional sobre la trayectoria
+/// rígida. Un solo mando, la misma semántica: 0 = plano, 1 = plegado.
+fn fold_bar(
+    ctx: &egui::Context,
+    editor_mode: &EditorModeRes,
+    model: &mut crate::app::FoldModelRes,
+    physics: &mut crate::app::PhysicsSessionRes,
+) {
+    if editor_mode.0 {
+        return; // en el editor 2D no hay nada que plegar
+    }
+    let (mut fraction, physics_active) = match physics.0.as_ref() {
+        Some(view) => (view.session.fold_progress, true),
+        None => (model.0.fraction(), false),
+    };
+    egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Plegado");
+            let slider = ui.add(
+                egui::Slider::new(&mut fraction, 0.0..=1.0)
+                    .show_value(false)
+                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+            );
+            ui.monospace(format!("{:>3.0}%", fraction * 100.0));
+            ui.weak(if physics_active { "(fisica)" } else { "(rigido)" });
+            if slider.changed() {
+                match physics.0.as_mut() {
+                    Some(view) => view.session.set_fold_progress(fraction),
+                    None => model.0.set_fraction(fraction),
+                }
+            }
+        });
+    });
 }
 
 /// Ventana del command palette (Ctrl+K): buscador + catálogo filtrado.
