@@ -149,6 +149,13 @@ pub enum BuildFeedback {
     /// (error de `planar`, veredicto de `validate_crease_pattern` o fallo de
     /// trayectoria).
     Rejected(String),
+    /// El intento SALIÓ ADELANTE pero con una salvedad que el usuario debe
+    /// conocer. Existe porque faltaba el escalón intermedio: un plegado por
+    /// FÍSICA de un patrón que incumple Maekawa funciona —hay papel en pantalla,
+    /// se pliega con la rueda— y sin embargo se anunciaba como «rechazado».
+    /// Etiquetar de fallo algo que funcionó enseña al usuario a IGNORAR los
+    /// avisos, que es justo lo contrario de lo que queremos.
+    Warning(String),
     /// El último intento construyó y cargó el documento 3D.
     Built,
 }

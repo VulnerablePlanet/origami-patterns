@@ -1081,8 +1081,8 @@ pub fn editor_fold_physics(
             // que la herramienta está rota.
             let maekawa = report.maekawa_violations.first();
             feedback.0 = match maekawa {
-                Some(v) => BuildFeedback::Rejected(format!(
-                    "Plegado APROXIMADO: un vertice tiene {}M/{}V y Maekawa exige                      diferencia 2, asi que ese patron no pliega plano. Cambia una                      linea con C.",
+                Some(v) => BuildFeedback::Warning(format!(
+                    "Plegado APROXIMADO: un vertice junta {}M/{}V, y Maekawa exige                      diferencia 2 para que un vertice pliegue PLANO. El papel se                      pliega igual, pero no se aplanara del todo.",
                     v.mountains, v.valleys
                 )),
                 None => BuildFeedback::Idle,

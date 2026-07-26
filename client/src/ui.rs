@@ -391,12 +391,25 @@ fn status_bar(
                     ui.colored_label(egui::Color32::from_rgb(230, 130, 60), format!("IA: {reason}"));
                 }
             }
-            if let BuildFeedback::Rejected(reason) = &editor_feedback.0 {
-                ui.separator();
-                ui.colored_label(
-                    egui::Color32::from_rgb(230, 90, 80),
-                    format!("Construir 3D rechazado: {reason}"),
-                );
+            // ROJO solo cuando NO hay resultado; ÁMBAR cuando lo hay con
+            // salvedades. Un plegado por física que funcionó pintado de rojo y
+            // rotulado «rechazado» enseña a ignorar los avisos.
+            match &editor_feedback.0 {
+                BuildFeedback::Rejected(reason) => {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 90, 80),
+                        format!("Construir 3D rechazado: {reason}"),
+                    );
+                }
+                BuildFeedback::Warning(reason) => {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 60),
+                        format!("Aviso: {reason}"),
+                    );
+                }
+                BuildFeedback::Idle | BuildFeedback::Built => {}
             }
         });
     });
