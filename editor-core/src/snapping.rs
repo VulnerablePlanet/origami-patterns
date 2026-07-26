@@ -47,6 +47,8 @@ pub struct SnapConfig {
     /// ORIPA): proyecta el cursor sobre el elemento visible más cercano dentro
     /// del radio; tiene prioridad sobre todo lo demás.
     pub any_point_on_line: bool,
+    /// Capturar el BORDE del papel al acercarse (por defecto activo).
+    pub border: bool,
     /// Radio de captura de los snaps de objeto y guía.
     pub object_radius: f64,
 }
@@ -64,6 +66,7 @@ impl SnapConfig {
             guides: true,
             angles: true,
             any_point_on_line: false,
+            border: true,
             object_radius,
         }
     }
@@ -79,6 +82,9 @@ impl SnapConfig {
             guides: false,
             angles: false,
             any_point_on_line: false,
+            // `grid_only` reproduce la 4.1 al pie de la letra: allí no existía
+            // el borde como objetivo de snap.
+            border: false,
             object_radius: 0.0,
         }
     }
@@ -100,6 +106,11 @@ pub enum SnapKind {
     /// Cuantización a un vértice virtual de la rejilla (nodo H/V o centro de
     /// celda de las diagonales 45°).
     Grid,
+    /// Proyección sobre el BORDE del papel: el extremo cae EXACTAMENTE en el
+    /// contorno. Sin esto, un trazo que «llega al borde» a ojo se queda a
+    /// milésimas y `planar` lo rechaza como pliegue colgante — el fallo más
+    /// frustrante del editor, porque el dibujo se ve correcto.
+    Border,
     /// Proyección sobre la línea más cercana (Ctrl, 7.1): cualquier punto.
     OnLine(ElementId),
     /// Sin captura: punto crudo recortado al papel.
@@ -126,7 +137,80 @@ pub fn snap_point(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) ->
     if let Some(hit) = best_object_snap(doc, raw, config) {
         return hit;
     }
+    if let Some(hit) = border_snap(doc, raw, config) {
+        return hit;
+    }
     grid_or_raw(doc, raw, config)
+}
+
+/// Proyecta al BORDE del papel si el punto cae dentro del radio de captura.
+///
+/// Va DESPUÉS de los snaps de objeto (un extremo o una intersección concretos
+/// mandan sobre «algún punto del contorno») y ANTES de la rejilla, porque el
+/// borde es geometría REAL del papel y la rejilla solo una ayuda visual: un
+/// pliegue que termina en el borde cierra el patrón, uno que termina en el nodo
+/// de rejilla más cercano puede quedarse colgando.
+fn border_snap(
+    doc: &EditorDocument,
+    raw: (f64, f64),
+    config: &SnapConfig,
+) -> Option<SnapResult> {
+    if !config.border || config.object_radius <= 0.0 {
+        return None;
+    }
+    let outline = doc.paper_outline();
+    if outline.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(f64, (f64, f64), usize)> = None;
+    for i in 0..outline.len() {
+        let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+        let p = closest_point_on_segment(raw, a, b);
+        let d = dist(raw, p);
+        if d <= config.object_radius && best.is_none_or(|(bd, _, _)| d < bd) {
+            best = Some((d, p, i));
+        }
+    }
+    let (_, point, edge) = best?;
+    // Ya en el borde, se cuantiza A LO LARGO de él si hay un nodo de rejilla
+    // cerca: sobre el contorno lo que uno quiere son las divisiones del papel
+    // (mitades, cuartos…), no un punto arbitrario. Así el snap de borde no pelea
+    // con el de rejilla — los compone.
+    let (a, b) = (outline[edge], outline[(edge + 1) % outline.len()]);
+    let point = quantize_along_edge(doc, a, b, point, config).unwrap_or(point);
+    Some(SnapResult { point, kind: SnapKind::Border })
+}
+
+/// Lleva un punto YA situado en la arista `a→b` al nodo de rejilla más cercano
+/// SOBRE esa arista, si cae dentro del radio de captura.
+fn quantize_along_edge(
+    doc: &EditorDocument,
+    a: (f64, f64),
+    b: (f64, f64),
+    point: (f64, f64),
+    config: &SnapConfig,
+) -> Option<(f64, f64)> {
+    if !config.grid {
+        return None;
+    }
+    let steps = doc.grid_steps();
+    let step = steps.vertical.or(steps.horizontal)?;
+    if !(step > 0.0) {
+        return None;
+    }
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if len <= 0.0 {
+        return None;
+    }
+    let t = ((point.0 - a.0) * dx + (point.1 - a.1) * dy) / (len * len);
+    let along = t * len;
+    let snapped = (along / step).round() * step;
+    if (snapped - along).abs() > config.object_radius || snapped < 0.0 || snapped > len {
+        return None;
+    }
+    let k = snapped / len;
+    Some((a.0 + dx * k, a.1 + dy * k))
 }
 
 /// Snap del extremo EN CURSO de un arrastre con ancla fija: añade el snap
@@ -144,6 +228,16 @@ pub fn snap_drag_end(
         }
     }
     if let Some(hit) = best_object_snap(doc, raw, config) {
+        return hit;
+    }
+    // El BORDE va ANTES que el ángulo, y es deliberado. El snap angular proyecta
+    // el extremo a un múltiplo de 22.5° desde el ancla, y ese punto proyectado
+    // cae CASI en el contorno pero no exactamente — de ahí salían los «pliegues
+    // colgantes» a milésimas del borde, con el dibujo viéndose perfecto. Entre
+    // conservar el ángulo exacto y CERRAR el patrón, cierra el patrón: un
+    // diagrama que no planariza no se puede plegar, y un cuarto de grado de
+    // desviación no lo nota nadie.
+    if let Some(hit) = border_snap(doc, raw, config) {
         return hit;
     }
     if config.angles {
@@ -475,10 +569,12 @@ mod tests {
         let hit = snap_point(&d, (0.63, 0.57), &cfg);
         assert_eq!(hit.point, (0.6, 0.6), "capturó el extremo, no la celda (0.5, 0.5)");
         assert_eq!(hit.kind, SnapKind::Endpoint(id));
-        // Lejos del extremo: rejilla.
+        // Lejos del extremo y CERCA DEL BORDE: se captura el borde y, sobre él,
+        // el nodo de rejilla — mismo punto de siempre, etiqueta más precisa: ese
+        // punto está en el contorno del papel, que es lo que cierra el patrón.
         let far = snap_point(&d, (0.4, 0.1), &cfg);
-        assert_eq!(far.kind, SnapKind::Grid);
-        assert_eq!(far.point, (0.5, 0.0));
+        assert_eq!(far.kind, SnapKind::Border);
+        assert_eq!(far.point, (0.5, 0.0), "cuantizado a lo largo del borde");
     }
 
     /// GARANTIZA: la intersección de dos elementos se captura (fuera de
@@ -574,5 +670,47 @@ mod tests {
         let hit = snap_point(&d, (2.7, -0.3), &cfg);
         assert_eq!(hit.kind, SnapKind::Raw);
         assert_eq!(hit.point, (2.0, 0.0));
+    }
+
+    /// GARANTIZA: un trazo que «llega al borde» a ojo termina EXACTAMENTE en el
+    /// contorno. Es el fallo más frustrante del editor: el dibujo se ve
+    /// correcto, pero al quedarse a milésimas `planar` lo rechaza como pliegue
+    /// colgante y no se puede simular nada.
+    #[test]
+    fn a_stroke_that_nearly_reaches_the_border_lands_on_it() {
+        let d = doc();
+        let (w, h) = d.paper_extent();
+        let cfg = SnapConfig::all(0.1);
+        // A 9 milésimas del borde inferior — invisible a ojo, letal para planar.
+        let hit = snap_point(&d, (0.5, 0.0094), &cfg);
+        assert_eq!(hit.point.1, 0.0, "el extremo cae EN el borde");
+        // Lo mismo en los otros tres lados.
+        assert_eq!(snap_point(&d, (0.0083, 0.5), &cfg).point.0, 0.0);
+        assert_eq!(snap_point(&d, (w - 0.006, 0.5), &cfg).point.0, w);
+        assert_eq!(snap_point(&d, (0.5, h - 0.004), &cfg).point.1, h);
+    }
+
+    /// GARANTIZA: el borde NO secuestra puntos del interior — solo captura
+    /// dentro del radio, como cualquier otro snap.
+    #[test]
+    fn the_border_does_not_capture_the_interior() {
+        let d = doc();
+        let cfg = SnapConfig::all(0.05);
+        let hit = snap_point(&d, (1.0, 1.0), &cfg);
+        assert_ne!(hit.kind, SnapKind::Border, "el centro del papel no es borde");
+    }
+
+    /// GARANTIZA (la regresión que motivó el snap de borde): al ARRASTRAR hasta
+    /// el borde, el extremo cae en el contorno aunque el snap angular quisiera
+    /// dejarlo a milésimas. Antes esto producía «pliegue colgante» y el patrón
+    /// no se podía simular.
+    #[test]
+    fn a_drag_to_the_border_closes_the_pattern() {
+        let d = doc();
+        let (w, h) = d.paper_extent();
+        let cfg = SnapConfig::all(0.1);
+        // Diagonal desde la esquina inferior izquierda hasta casi la opuesta.
+        let hit = snap_drag_end(&d, (0.0, 0.0), (w - 0.0083, h - 0.0094), &cfg);
+        assert_eq!(hit.point, (w, h), "el extremo cierra en la esquina");
     }
 }
