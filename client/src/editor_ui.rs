@@ -106,6 +106,10 @@ const GRID_DEPTH_RATIO: f32 = 0.002;
 /// Radio de agarre del tirador de rotación, en PÍXELES: así se agarra igual de
 /// fácil con cualquier zoom.
 const ROTATE_HANDLE_PX: f32 = 18.0;
+/// Pitch con el que se entra al 3D tras plegar: una vista en escorzo, LEJOS del
+/// tope de ±MAX_PITCH, para que el arrastre pueda girar hacia ambos lados desde
+/// el primer momento.
+const DEFAULT_FOLDED_PITCH: f32 = -0.6;
 /// Separación del tirador respecto a la esquina del papel, como fracción de la
 /// semiextensión de la vista (fuera de la hoja, para no tapar el dibujo).
 /// Color del tirador de rotación (cian, como el indicador de snap).
@@ -920,6 +924,8 @@ pub fn editor_fold_physics(
     keys: Res<ButtonInput<KeyCode>>,
     mut mode: ResMut<EditorModeRes>,
     document: Res<EditorDocumentRes>,
+    camera: Single<&Projection, With<Camera3d>>,
+    mut saved: ResMut<SavedOrbitRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut session: ResMut<crate::app::PhysicsSessionRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
@@ -952,6 +958,21 @@ pub fn editor_fold_physics(
         engine::physics::Material::default(),
     ) {
         Ok(s) => {
+            // Reencuadre diferido, igual que «Simular en 3D»: `view_toggle`
+            // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
+            // con la órbita CENITAL del editor, cuyo pitch ya está en el tope
+            // (±MAX_PITCH): media carrera del arrastre no hacía nada y parecía
+            // que no se podía girar el papel del todo.
+            let (fov_y, aspect) = perspective_params(&camera);
+            let folded: Vec<Vec3> = s
+                .positions()
+                .iter()
+                .map(crate::fold_model::engine_to_render)
+                .collect();
+            let mut framed = saved.0.unwrap_or(orbit_fallback());
+            framed.pitch = DEFAULT_FOLDED_PITCH;
+            framed.frame_points(&folded, fov_y, aspect, 0.5);
+            saved.0 = Some(framed);
             session.0 = Some(crate::app::PhysicsView { session: s, cp });
             rejection.0 = None;
             feedback.0 = BuildFeedback::Idle;
