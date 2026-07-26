@@ -344,6 +344,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorViewRes>()
             .init_resource::<editor_ui::EditorGuideGestureRes>()
             .init_resource::<editor_ui::EditorRotateGestureRes>()
+            .init_resource::<editor_ui::PendingPhysicsFoldRes>()
             .init_resource::<editor_ui::EditorPanGestureRes>()
             .init_resource::<editor_ui::EditorCursorRes>()
             .init_resource::<ui::CommandPaletteRes>()

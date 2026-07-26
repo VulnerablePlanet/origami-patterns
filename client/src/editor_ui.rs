@@ -377,6 +377,22 @@ pub struct RotateDrag {
     pub start_rotation: f64,
 }
 
+/// Salida del intento de construir: qué contar al usuario y si hay que delegar
+/// en la física. Agrupados en un `SystemParam` porque `editor_build` tocaba el
+/// TOPE DE 16 parámetros de Bevy (misma solución que `SelectToolState` en 6.4).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct BuildOutcome<'w> {
+    pub feedback: ResMut<'w, EditorFeedbackRes>,
+    pub rejection: ResMut<'w, EditorRejectionRes>,
+    pub pending_physics: ResMut<'w, PendingPhysicsFoldRes>,
+}
+
+/// «`Enter` no pudo plegar rígido; hazlo por física». Es un recurso y no un
+/// `UiActionMsg` porque un mismo system no puede leer y escribir el mismo tipo
+/// de mensaje en Bevy (accesos en conflicto), y `editor_build` ya lee acciones.
+#[derive(Resource, Default)]
+pub struct PendingPhysicsFoldRes(pub bool);
+
 /// Gesto de rotación en curso. Mientras exista RECLAMA el botón izquierdo, igual
 /// que el gesto de guía: girar la hoja no puede dibujar un trazo a la vez.
 #[derive(Resource, Default)]
@@ -992,9 +1008,13 @@ pub fn editor_fold_physics(
     mut feedback: ResMut<EditorFeedbackRes>,
     mut rejection: ResMut<EditorRejectionRes>,
     mut draw_gesture: ResMut<EditorGestureRes>,
+    mut pending_physics: ResMut<PendingPhysicsFoldRes>,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
-    if !mode.0 || !(button || keys.just_pressed(KeyCode::F6)) {
+    // La petición pendiente viene de `editor_build`: `Enter` no pudo plegar
+    // rígido y delega aquí. Se consume siempre, haya o no plegado.
+    let from_enter = std::mem::take(&mut pending_physics.0);
+    if !mode.0 || !(button || from_enter || keys.just_pressed(KeyCode::F6)) {
         return;
     }
     let cp = match document.0.to_crease_pattern() {
@@ -1637,14 +1657,13 @@ pub fn editor_build(
     mut transition: ResMut<ViewTransitionRes>,
     mut saved: ResMut<SavedOrbitRes>,
     mut draw_gesture: ResMut<EditorGestureRes>,
-    mut feedback: ResMut<EditorFeedbackRes>,
     mut model: ResMut<FoldModelRes>,
     mut history_3d: ResMut<HistoryRes>,
     mut selection: ResMut<SelectionRes>,
     mut drag_feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut anim: ResMut<FoldAnimationRes>,
-    mut rejection: ResMut<EditorRejectionRes>,
+    mut out: BuildOutcome,
 ) {
     // Drenado incondicional del reader, mismo criterio que el resto.
     let button = actions.read().any(|msg| msg.0 == UiAction::BuildFromSketch);
@@ -1660,8 +1679,8 @@ pub fn editor_build(
         Ok(cp) => cp,
         Err(err) => {
             warn!("simular en 3D: el trazado no planariza: {err}");
-            feedback.0 = BuildFeedback::Rejected(err.to_string());
-            rejection.0 = Some(rejection_from_planar_error(&err));
+            out.feedback.0 = BuildFeedback::Rejected(err.to_string());
+            out.rejection.0 = Some(rejection_from_planar_error(&err));
             return;
         }
     };
@@ -1671,13 +1690,33 @@ pub fn editor_build(
     //    click-para-localizar el vértice en el lienzo.
     let report = validate_crease_pattern(&cp, &ValidationConfig::default());
     if !report.is_valid {
+        // ¿El ÚNICO impedimento es que no pliega RÍGIDO? Entonces no es un
+        // patrón malo: es origami que no pertenece a la clase 1-GDL —como todo
+        // el origami complejo—. En vez de rechazarlo, se pliega por FÍSICA
+        // (8.9). `Enter` significa «lleva mi patrón al 3D», y eso es lo que hace:
+        // por el camino certificado si puede, y por el aproximado si no, siempre
+        // diciendo cuál usó.
+        //
+        // Kawasaki y las colisiones SÍ siguen siendo veto: la primera es
+        // geometría dura y la segunda es papel atravesando papel.
+        let only_rigid = report.kawasaki_violations.is_empty()
+            && report.collision_free != StageStatus::Failed
+            && report.rigid_foldability == StageStatus::Failed;
+        if only_rigid {
+            out.pending_physics.0 = true;
+            out.rejection.0 = None;
+            out.feedback.0 = BuildFeedback::Rejected(
+                "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+            );
+            return;
+        }
         warn!("simular en 3D: el patrón no valida: {report:?}");
         let info = rejection_from_report(&cp, &report);
-        feedback.0 = BuildFeedback::Rejected(info.summary.clone());
-        rejection.0 = Some(info);
+        out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
+        out.rejection.0 = Some(info);
         return;
     }
-    rejection.0 = None;
+    out.rejection.0 = None;
     // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
     match FoldModel::from_cp(cp) {
         Ok(new_model) => {
@@ -1699,7 +1738,7 @@ pub fn editor_build(
             framed.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             saved.0 = Some(framed);
             model.0 = new_model;
-            feedback.0 = BuildFeedback::Built;
+            out.feedback.0 = BuildFeedback::Built;
             // Salida del modo editor hacia 3D (mismo camino que la tecla E).
             mode.0 = false;
             draw_gesture.0 = None;
@@ -1711,7 +1750,7 @@ pub fn editor_build(
             // Defensivo: un CP validado debe resolver trayectoria; si no, se
             // rechaza explicando, sin panic ni documento a medias.
             warn!("construir 3D: el patrón validó pero no resolvió trayectoria: {err}");
-            feedback.0 = BuildFeedback::Rejected(err);
+            out.feedback.0 = BuildFeedback::Rejected(err);
         }
     }
 }
