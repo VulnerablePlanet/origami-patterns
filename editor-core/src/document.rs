@@ -345,6 +345,22 @@ impl EditorDocument {
     /// fuera se lleva al borde, nunca se borra en silencio); un elemento que
     /// degenerase tras el recorte se conserva tal cual (el usuario lo ve). No
     /// toca la rejilla ni las capas. `Err` si el papel es inválido.
+    /// Vuelve a la HOJA EN BLANCO: papel cuadrado del tamaño dado, sin trazos y
+    /// sin guías. Es el «empezar de cero» de una herramienta destructiva — tras
+    /// unos cuantos recortes conviene poder volver al punto de partida sin
+    /// deshacer paso a paso ni perder el proyecto.
+    ///
+    /// CONSERVA las capas (su estructura la creó el usuario y se vacía sola al
+    /// borrar los elementos) y la configuración de rejilla. Las restricciones se
+    /// podan con los elementos, así que no quedan colgando de geometría muerta.
+    /// Entra en el historial como cualquier edición: `Ctrl+Z` lo revierte.
+    pub fn reset_to_blank_sheet(&mut self, size: f64) -> Result<(), String> {
+        let ids: Vec<ElementId> = self.elements.iter().map(|e| e.id).collect();
+        self.delete_elements(&ids);
+        self.guides.clear();
+        self.set_paper(Paper::Square { size })
+    }
+
     /// Corta el papel con el segmento `a → b` y CONSERVA EL TROZO MAYOR.
     ///
     /// Es la operación destructiva que hace del papel «lo que queda tras los
@@ -1752,5 +1768,28 @@ mod tests {
         let v = d.add_crease((1.8, 0.2), (0.2, 1.8), SegmentAssignment::Valley).unwrap();
         assert!(v.is_some(), "valle tras recortar");
         assert_eq!(d.elements().len(), 2, "ambos trazos entran");
+    }
+
+    /// GARANTIZA: «empezar de cero» deja la hoja LIMPIA —papel cuadrado, sin
+    /// trazos ni guías— pero conserva las capas del usuario, y no deja
+    /// restricciones colgando de geometría que ya no existe.
+    #[test]
+    fn reset_leaves_a_blank_square_sheet() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        d.add_reference((0.0, 1.0), (2.0, 1.0)).unwrap();
+        d.add_guide(GuideAxis::Vertical, 1.0).unwrap();
+        d.add_layer("detalle".to_string());
+        d.cut_paper((0.0, 0.5), (0.5, 0.0)).unwrap();
+        let layers_before = d.layers().len();
+
+        d.reset_to_blank_sheet(2.0).unwrap();
+
+        assert!(d.elements().is_empty(), "sin trazos");
+        assert!(d.guides().is_empty(), "sin guias");
+        assert!(d.constraints().is_empty(), "sin restricciones huerfanas");
+        assert!(matches!(d.paper(), Paper::Square { .. }), "papel cuadrado otra vez");
+        assert_eq!(d.paper_extent(), (2.0, 2.0), "recupera el tamaño pedido");
+        assert_eq!(d.layers().len(), layers_before, "las capas del usuario se conservan");
     }
 }

@@ -660,20 +660,19 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
             ui.weak(format!("Recortado: {} lados ({w:.2} x {h:.2})", outline.len()));
         }
     }
-    // RESTAURAR: siempre visible, no solo con el papel recortado — es la red de
-    // seguridad de una herramienta destructiva. Devuelve la HOJA a un cuadrado
-    // del tamaño actual; el DIBUJO no se toca (restaurar el papel no es tirar el
-    // trabajo). Deshacer sigue estando para el paso a paso.
+    // EMPEZAR DE CERO: siempre visible — es la red de seguridad de una
+    // herramienta destructiva. Deja la hoja en blanco (cuadrada, sin trazos ni
+    // guías); la lógica vive en `EditorDocument::reset_to_blank_sheet`, aquí solo
+    // se pulsa. La etiqueta dice lo que HACE: borra el dibujo, no solo el papel.
+    // Entra en el historial, así que `Ctrl+Z` lo revierte.
     ui.add_space(2.0);
     if ui
-        .button("Restaurar papel")
-        .on_hover_text("descarta los recortes y vuelve a una hoja cuadrada (el dibujo se conserva)")
+        .button("Empezar de cero")
+        .on_hover_text("hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)")
         .clicked()
+        && document.reset_to_blank_sheet(w.max(h)).is_ok()
     {
-        let side = w.max(h);
-        if document.set_paper(Paper::Square { size: side }).is_ok() {
-            mutated = true;
-        }
+        mutated = true;
     }
     mutated
 }
