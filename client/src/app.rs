@@ -1212,9 +1212,17 @@ fn display_positions(model: &FoldModel, transition: &ViewTransition) -> Vec<Vec3
 fn sync_paper_mesh(
     model: Res<FoldModelRes>,
     transition: Res<ViewTransitionRes>,
+    physics: Res<PhysicsSessionRes>,
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
+    // Mientras hay sesión de FÍSICA, la malla es SUYA. Los dos systems escriben
+    // el mismo asset, así que sin esta guarda el modelo rígido —que sigue siendo
+    // el patrón anterior— la sobrescribe en cuanto la física deja de emitir, y
+    // se ven los dos mezclados: el papel plegado y el patrón viejo peleando.
+    if physics.0.is_some() {
+        return;
+    }
     if !model.is_changed() && !transition.is_changed() {
         return;
     }
@@ -1269,13 +1277,13 @@ fn sync_physics_mesh(
         return;
     };
     let sess = &mut view.session;
-    // ASENTADO = no hay nada que integrar. Seguir simulando dejaría el modelo
-    // temblando bajo el cursor y quemando CPU justo cuando lo que se quiere es
-    // mirarlo y girarlo. La malla ya está escrita del último paso.
-    if sess.is_settled() {
-        return;
+    // ASENTADO = no hay nada que INTEGRAR (seguir simulando dejaría el modelo
+    // temblando y quemando CPU). Pero la malla se escribe IGUAL: es el único
+    // system que la gobierna mientras la sesión existe, y saltárselo dejaba el
+    // asset a merced del modelo rígido.
+    if !sess.is_settled() {
+        sess.step();
     }
-    sess.step();
     let positions: Vec<Vec3> = sess
         .positions()
         .iter()
