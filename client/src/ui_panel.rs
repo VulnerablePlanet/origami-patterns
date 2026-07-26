@@ -50,10 +50,10 @@ pub enum UiAction {
     /// axiomas de Huzita-Justin (O1–O7); cada click aporta un punto o recta y,
     /// al completar el axioma, se generan las líneas de REFERENCIA solución.
     ToolAxiom,
-    /// Simular la FÍSICA del papel (tecla `F5`, Fase 8.7): arranca/detiene la
-    /// simulación elástica del modelo 3D actual — relajación con energías de
-    /// estiramiento/flexión y colisión continua (`engine::physics`), distinta del
-    /// «Simular en 3D» rígido (que resuelve la trayectoria 1-GDL).
+    /// (RE)INICIA la física del papel sobre el patrón que se está viendo (tecla
+    /// `F5`): lo deja plano y listo para plegar con la rueda. No alterna: apagarla
+    /// dejaba a la vista el modelo rígido ANTERIOR, que con un patrón sin
+    /// trayectoria 1-GDL nunca se actualiza.
     SimulatePhysics,
     /// Plegar el documento del editor por FÍSICA (tecla `F6`, Fase 8.9): para
     /// patrones que NO tienen trayectoria rígida 1-GDL —el origami complejo no
@@ -145,7 +145,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Plegar fisica (F6)", action: UiAction::FoldPhysics, surface: Surface::Toolbar },
     ButtonSpec { label: "Editar patron (Ctrl+E)", action: UiAction::EditCurrentPattern, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
-    ButtonSpec { label: "Fisica papel (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
+    ButtonSpec { label: "Reiniciar fisica (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate, surface: Surface::Ia },
     ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev, surface: Surface::Ia },

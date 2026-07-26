@@ -1244,23 +1244,28 @@ fn sync_paper_mesh(
 fn physics_mode_toggle(
     mut actions: MessageReader<UiActionMsg>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut model: ResMut<FoldModelRes>,
+    model: Res<FoldModelRes>,
     mut session: ResMut<PhysicsSessionRes>,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::SimulatePhysics);
     if !(button || keys.just_pressed(KeyCode::F5)) {
         return;
     }
-    if session.0.is_some() {
-        session.0 = None;
-        model.set_changed(); // restaura la malla rígida el próximo frame.
-        return;
-    }
-    match PhysicsSession::from_pattern(&model.0.cp, &PhysicsParams::default(), Material::default()) {
-        Ok(mut s) => {
-            s.state.positions = model.0.engine_positions();
-            session.0 = Some(PhysicsView { session: s, cp: model.0.cp.clone() });
-        }
+    // (RE)INICIA la física del patrón que se está viendo. Antes ALTERNABA, y ahí
+    // estaba el fallo: al apagarla dejaba al descubierto el modelo RÍGIDO, que
+    // sigue siendo el de arranque —el camino de física nunca lo actualiza, porque
+    // un patrón sin trayectoria 1-GDL no puede construir uno—. El usuario pedía
+    // «la física de MI patrón» y recibía el patrón por defecto.
+    //
+    // Con una sesión viva se reinicia sobre SU MISMO patrón; sin ella, sobre el
+    // del modelo rígido. Así F5 nunca puede mostrar algo que no sea lo que hay
+    // en pantalla.
+    let cp = match session.0.as_ref() {
+        Some(view) => view.cp.clone(),
+        None => model.0.cp.clone(),
+    };
+    match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
+        Ok(s) => session.0 = Some(PhysicsView { session: s, cp }),
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
 }
