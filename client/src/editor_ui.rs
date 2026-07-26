@@ -89,9 +89,15 @@ use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, V
 /// "guardado" y la rejilla es deliberadamente tenue.
 /// Borde del papel (7.2): alto contraste (el equivalente sobre lienzo oscuro
 /// del "borde negro sobre blanco" de ORIPA).
-/// Cuánto se hunde la hoja blanca bajo el plano de los gizmos (y=0), para que
-/// rejilla/contorno/pliegues se pinten SIEMPRE encima sin z-fighting.
-const PAPER_SURFACE_DROP: f32 = 0.002;
+/// Cuánto se hunde la hoja bajo el plano de los gizmos (y=0), como FRACCIÓN del
+/// lado del papel — nunca una distancia absoluta.
+///
+/// Era 0.002 fijo, y ahí estaba el fallo: el papel va de 0.1 a 64 y la cámara se
+/// aleja en proporción, así que en una hoja grande (o al alejarse) ese margen
+/// quedaba por debajo de la precisión del buffer de profundidad y los trazos
+/// PARPADEABAN o desaparecían — el z-fighting clásico. Al escalar con el papel,
+/// el margen relativo es el mismo a cualquier tamaño y zoom.
+const PAPER_SURFACE_DROP_RATIO: f32 = 0.004;
 
 /// Radio de agarre del tirador de rotación, en PÍXELES: así se agarra igual de
 /// fácil con cualquier zoom.
@@ -1612,9 +1618,9 @@ fn orbit_fallback() -> crate::camera_controller::OrbitState {
 /// Genera/actualiza la malla del papel BLANCO del editor y la muestra solo en
 /// modo editor. El polígono del papel se triangula en ABANICO (el contorno del
 /// documento es simple por construcción: cuadrado, rectángulo o el lazo de un CP
-/// importado), y se hunde `PAPER_SURFACE_DROP` bajo el plano y=0 para que la
-/// rejilla, el contorno y los pliegues —que los gizmos pintan en y=0— queden
-/// siempre ENCIMA de la hoja y no peleen por el z-buffer.
+/// importado), y se hunde `PAPER_SURFACE_DROP_RATIO` del lado bajo el plano y=0
+/// para que rejilla, contorno y pliegues —que los gizmos pintan en y=0— queden
+/// siempre ENCIMA de la hoja y no peleen por el z-buffer a ningún tamaño.
 pub fn editor_paper_surface(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
@@ -1635,11 +1641,12 @@ pub fn editor_paper_surface(
         return;
     }
     if let Some(mesh) = meshes.get_mut(&paper.mesh) {
+        let drop = document.0.paper_size() as f32 * PAPER_SURFACE_DROP_RATIO;
         let positions: Vec<[f32; 3]> = outline
             .iter()
             .map(|&(x, y)| {
                 let p = editor::paper_point_to_render((x, y));
-                [p.x, -PAPER_SURFACE_DROP, p.z]
+                [p.x, -drop, p.z]
             })
             .collect();
         // Abanico desde el vértice 0.
