@@ -180,8 +180,18 @@ const MARKER_OK_RADIUS: f32 = 0.02;
 /// `true` mientras el MODO EDITOR está activo (tecla `E` / botón). Estado
 /// mínimo sin semántica propia: toda la lógica del documento vive en
 /// [`EditorDocumentRes`]; este flag solo dirige los gates de los systems.
-#[derive(Resource, Default)]
+///
+/// ARRANCA EN `true`: lo primero que hace quien abre esta herramienta es
+/// DIBUJAR un patrón, no mirar uno plegado. Empezar en el visor 3D obligaba a
+/// descubrir la tecla `E` antes de poder hacer nada propio.
+#[derive(Resource)]
 pub struct EditorModeRes(pub bool);
+
+impl Default for EditorModeRes {
+    fn default() -> Self {
+        EditorModeRes(true)
+    }
+}
 
 /// Documento del editor (puro en `editor_core::document`, wrapper ECS).
 #[derive(Resource, Default)]
@@ -940,7 +950,6 @@ pub fn editor_fold_physics(
         &cp,
         &engine::physics::PhysicsParams::default(),
         engine::physics::Material::default(),
-        &engine::physics::QuasiStaticParams::default(),
     ) {
         Ok(s) => {
             session.0 = Some(crate::app::PhysicsView { session: s, cp });

@@ -927,3 +927,28 @@ fn eight_fold_vertex() -> CreasePattern {
     )
     .expect("el patron de grado 8 planariza")
 }
+
+/// GARANTIZA: la sesión de plegado arranca PLANA y se dobla con el tiempo — el
+/// papel se ve doblarse en vez de aparecer ya doblado. Antes saltaba al estado
+/// final y lo que se percibía como «animación» era solo el asentamiento.
+#[test]
+fn a_folding_session_starts_flat_and_folds_over_time() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
+    let mut session = PhysicsSession::folded_from_pattern(
+        &cp,
+        &PhysicsParams::default(),
+        Material::default(),
+    )
+    .unwrap();
+    assert_eq!(session.fold_progress, 0.0, "arranca sin plegar");
+    let flat = session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(flat < 0.05, "arranca practicamente plano: {flat}");
+
+    for _ in 0..200 {
+        session.step();
+    }
+    assert!(session.fold_progress > 0.5, "el plegado avanza: {}", session.fold_progress);
+    let folded = session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(folded > flat * 2.0, "el papel se dobla con el tiempo: {flat} -> {folded}");
+}

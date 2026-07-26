@@ -211,8 +211,17 @@ pub struct CollisionHighlightRes(pub CollisionHighlight);
 /// (el estado de verdad — FoldState, posición fraccional, selección,
 /// historial — no participa). La interacción 3D (gestos, picking, cámara,
 /// flechas) solo está activa ASENTADO en 3D; la vista 2D es de solo lectura.
-#[derive(Resource, Default)]
+/// Transición de vista. ARRANCA asentada en 2D: la aplicación abre en el
+/// EDITOR (ver `EditorModeRes`), así que la cámara debe estar ya cenital en el
+/// primer fotograma — no llegando desde un 3D que nadie pidió.
+#[derive(Resource)]
 pub struct ViewTransitionRes(pub ViewTransition);
+
+impl Default for ViewTransitionRes {
+    fn default() -> Self {
+        ViewTransitionRes(ViewTransition::settled_2d(view_transition::DEFAULT_DURATION))
+    }
+}
 
 /// Cámara 3D guardada al salir hacia la vista 2D, para restaurarla EXACTA
 /// (bit a bit) al volver. `None` mientras se está asentado en 3D.

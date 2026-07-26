@@ -595,6 +595,20 @@ pub fn xpbd_step(
     params: &IntegratorParams,
     pinned: &[bool],
 ) {
+    xpbd_step_scaled(state, hinges, mat, params, pinned, 1.0);
+}
+
+/// Como [`xpbd_step`], pero los pliegues buscan `rest_angle · fold_scale` — lo
+/// que permite ANIMAR el plegado en vez de saltar al estado final.
+#[allow(clippy::too_many_arguments)]
+pub fn xpbd_step_scaled(
+    state: &mut PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+    params: &IntegratorParams,
+    pinned: &[bool],
+    fold_scale: f64,
+) {
     let inv_mass: Vec<f64> = state
         .masses
         .iter()
@@ -609,7 +623,7 @@ pub fn xpbd_step(
         .collect();
     let h = params.dt / params.substeps.max(1) as f64;
     for _ in 0..params.substeps.max(1) {
-        xpbd_substep(state, hinges, mat, h, &inv_mass);
+        xpbd_substep(state, hinges, mat, h, &inv_mass, fold_scale);
     }
 }
 
@@ -619,6 +633,7 @@ fn xpbd_substep(
     mat: &Material,
     h: f64,
     inv_mass: &[f64],
+    fold_scale: f64,
 ) {
     let x_prev = state.positions.clone();
     // Predicción explícita (sin fuerzas externas: x_pred = x + h·v).
@@ -644,7 +659,11 @@ fn xpbd_substep(
         );
     }
     for hg in hinges {
-        solve_dihedral(&mut state.positions, inv_mass, hg, 1.0 / hg.stiffness(mat), h);
+        let rest = match hg.kind {
+            HingeKind::Fold => hg.rest_angle * fold_scale,
+            HingeKind::Bending => hg.rest_angle,
+        };
+        solve_dihedral_to(&mut state.positions, inv_mass, hg, rest, 1.0 / hg.stiffness(mat), h);
     }
     // Actualización de velocidad implícita.
     for (vel, (pos, (prev, &w))) in state
@@ -685,12 +704,6 @@ fn solve_distance(
     let dlambda = -c / (wsum + a_tilde);
     pos[j] += n * (w[j] * dlambda);
     pos[i] -= n * (w[i] * dlambda);
-}
-
-/// Proyecta un constraint diédrico `C = θ − hg.rest_angle` con compliance
-/// `alpha` (el integrador dinámico usa el reposo propio de la bisagra).
-fn solve_dihedral(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, alpha: f64, h: f64) {
-    solve_dihedral_to(pos, w, hg, hg.rest_angle, alpha, h);
 }
 
 /// Proyecta un constraint diédrico hacia un ángulo de reposo DIRIGIDO `rest`
@@ -932,6 +945,12 @@ pub struct PhysicsSession {
     pub safety: f64,
     /// Nodos fijos (masa infinita). Vacío = todo libre.
     pub pinned: Vec<bool>,
+    /// Progreso del plegado en `[0, 1]`: los pliegues buscan `rest_angle ·
+    /// fold_progress`. En 1 el papel está en su forma objetivo.
+    pub fold_progress: f64,
+    /// Cuánto avanza `fold_progress` por segundo. `0` = sin animación (el
+    /// progreso se queda donde esté).
+    pub fold_rate: f64,
 }
 
 impl PhysicsSession {
@@ -950,12 +969,14 @@ impl PhysicsSession {
             ccd: CcdParams::default(),
             safety: 0.9,
             pinned: Vec::new(),
+            fold_progress: 1.0,
+            fold_rate: 0.0,
         })
     }
 
-    /// Sesión que arranca YA PLEGADA: la forma la calcula [`fold_by_physics`] y
-    /// las bisagras conservan su ángulo objetivo como reposo, de modo que la
-    /// simulación posterior MANTIENE el plegado en vez de deshacerlo.
+    /// Sesión que PLIEGA el patrón a la vista: arranca plana y va doblándose
+    /// hacia los ángulos objetivo, que quedan como reposo de las bisagras (así
+    /// la simulación posterior MANTIENE el plegado en vez de deshacerlo).
     ///
     /// Es el camino para patrones sin trayectoria rígida 1-GDL: lo que
     /// `bar_hinge_solve` no puede certificar, esto lo pliega de forma
@@ -964,7 +985,6 @@ impl PhysicsSession {
         cp: &CreasePattern,
         params: &PhysicsParams,
         material: Material,
-        fold: &QuasiStaticParams,
     ) -> Result<Self, PhysicsError> {
         let mut session = Self::from_pattern(cp, params, material)?;
         for h in session.hinges.iter_mut() {
@@ -972,7 +992,13 @@ impl PhysicsSession {
                 h.rest_angle = h.target_angle;
             }
         }
-        session.state.positions = fold_by_physics(cp, fold)?.positions;
+        // Arranca PLANO (sembrado para salir de la bifurcación) y con el
+        // progreso a cero: el papel se DOBLA a la vista en vez de aparecer ya
+        // doblado. `fold` fija cuántos pasos de continuación equivalen al
+        // recorrido completo, de donde sale el ritmo.
+        seed_out_of_plane(&mut session.state, &session.hinges);
+        session.fold_progress = 0.0;
+        session.fold_rate = FOLD_RATE_PER_SECOND;
         Ok(session)
     }
 
@@ -981,13 +1007,22 @@ impl PhysicsSession {
     /// velocidades integradas; en `Partial` la parada inelástica ya las anuló;
     /// en `Rejected` el estado queda intacto.
     pub fn step(&mut self) -> StepOutcome {
+        // El plegado AVANZA con el tiempo: los pliegues persiguen
+        // `rest_angle · fold_progress`, así que el papel se ve doblarse en vez
+        // de aparecer ya doblado. Con `fold_rate = 0` el progreso no cambia y el
+        // comportamiento es el de siempre.
+        if self.fold_rate > 0.0 {
+            self.fold_progress =
+                (self.fold_progress + self.fold_rate * self.integrator.dt).min(1.0);
+        }
         let mut proposed = self.state.clone();
-        xpbd_step(
+        xpbd_step_scaled(
             &mut proposed,
             &self.hinges,
             &self.material,
             &self.integrator,
             &self.pinned,
+            self.fold_progress,
         );
         let outcome = advance_with_ccd(
             &mut self.state,
@@ -1054,6 +1089,11 @@ pub fn fold_by_physics(
 /// Amplitud de la siembra, como fracción de la barra más corta: lo justo para
 /// romper la planaridad sin distorsionar el papel.
 const SEED_RATIO: f64 = 0.01;
+
+/// Ritmo del plegado animado: fracción del recorrido por segundo. ~1.4 s de
+/// plano a forma final — suficiente para leer QUÉ se está doblando sin que se
+/// haga lento.
+const FOLD_RATE_PER_SECOND: f64 = 0.7;
 
 /// Saca el papel del plano lo justo para que la relajación tenga por dónde
 /// empezar.

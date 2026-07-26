@@ -73,6 +73,13 @@ impl ViewTransition {
         Self { target: ViewMode::ThreeD, raw: 0.0, duration }
     }
 
+    /// Arranca ya ASENTADA en 2D, sin animación de entrada. Es como abre la
+    /// aplicación: el editor es lo primero que se usa, y verlo llegar con una
+    /// transición desde una vista 3D que nadie pidió sería ruido.
+    pub fn settled_2d(duration: f64) -> Self {
+        Self { target: ViewMode::TwoD, raw: 1.0, duration }
+    }
+
     /// Vista objetivo actual (hacia la que avanza — o en la que descansa —
     /// la transición).
     pub fn target(&self) -> ViewMode {
@@ -474,5 +481,16 @@ mod tests {
             (paper_screen_x / 2.0 - free.center_offset.0).abs() < 1e-4,
             "el papel cae en el centro del área libre"
         );
+    }
+
+    /// GARANTIZA: la vista de arranque de la aplicación está ASENTADA en 2D —
+    /// ni a medio camino ni animándose— para que el editor sea usable en el
+    /// primer fotograma.
+    #[test]
+    fn settled_2d_starts_ready_for_the_editor() {
+        let v = ViewTransition::settled_2d(DEFAULT_DURATION);
+        assert!(v.is_settled_2d(), "asentada en 2D desde el primer frame");
+        assert!(!v.is_transitioning(), "sin transicion de entrada");
+        assert_eq!(v.blend(), 1.0, "mezcla completa en el layout 2D");
     }
 }
