@@ -1028,3 +1028,26 @@ fn manual_fold_progress_takes_over_the_animation() {
     session.set_fold_progress(2.0);
     assert_eq!(session.fold_progress, 1.0, "se acota a [0,1]");
 }
+
+/// GARANTIZA (terminación): con una asignación M/V IMPOSIBLE la simulación se
+/// PARA igualmente. Un vértice 4M/4V viola Maekawa, así que ninguna forma
+/// satisface esos ángulos y las restricciones se contradicen para siempre. Sin
+/// una cota, eso se ve como una animación infinita que ignora el control — el
+/// peor comportamiento posible en una herramienta. La cota convierte «no
+/// converge» en un hecho consultable (`gave_up_relaxing`) en vez de un cuelgue.
+#[test]
+fn an_impossible_assignment_still_terminates() {
+    use engine::physics::PhysicsSession;
+    let cp = eight_fold_vertex(); // 4M/4V: no pliega plano
+    let mut session =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    session.set_fold_progress(0.5);
+    let mut steps = 0;
+    while !session.is_settled() && steps < 10_000 {
+        session.step();
+        steps += 1;
+    }
+    assert!(session.is_settled(), "la simulacion DEBE parar aunque no converja");
+    assert!(steps < 1_000, "y parar pronto, no tras miles de pasos: {steps}");
+}

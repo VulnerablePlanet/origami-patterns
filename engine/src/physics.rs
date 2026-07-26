@@ -1040,6 +1040,11 @@ impl PhysicsSession {
         if self.fold_rate > 0.0 {
             self.fold_progress =
                 (self.fold_progress + self.fold_rate * self.integrator.dt).min(1.0);
+            if self.fold_progress < 1.0 {
+                // Mientras la animación avanza, el presupuesto se renueva: la
+                // forma objetivo cambia en cada paso.
+                self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
+            }
         }
         self.pending_relax = self.pending_relax.saturating_sub(1);
         let mut proposed = self.state.clone();
@@ -1068,18 +1073,49 @@ impl PhysicsSession {
     /// nada que integrar: seguir simulando solo gasta ciclos y deja el modelo
     /// temblando bajo el cursor, cuando lo que el usuario quiere es INSPECCIONARLO.
     pub fn is_settled(&self) -> bool {
-        if self.pending_relax > 0 {
-            return false;
-        }
-        // Animando: no hay nada asentado hasta llegar al final del recorrido.
-        // En MANUAL basta con que el papel esté quieto en la forma pedida.
+        // Animando y aún sin llegar al final: hay recorrido por delante.
         if self.is_animating() && self.fold_progress < 1.0 {
             return false;
+        }
+        // PRESUPUESTO AGOTADO = se para, converja o no. Es la garantía de
+        // TERMINACIÓN, y no es un detalle: si la asignación M/V es imposible
+        // —4M/4V viola Maekawa, así que NINGUNA forma satisface esos ángulos—
+        // las restricciones se contradicen y el papel no deja nunca de moverse.
+        // Sin cota, eso se ve como una animación infinita que no responde al
+        // control, que es exactamente lo que NO debe hacer una herramienta.
+        if self.pending_relax == 0 {
+            return true;
         }
         // Medida RELATIVA: cuánto se movería el papel en un paso comparado con
         // su propia geometría. La energía cinética no sirve como umbral fijo —
         // depende de la masa, del paso de tiempo y del tamaño del papel, así que
         // un número absoluto vale para una hoja y no para la siguiente.
+        let scale = self
+            .state
+            .bars
+            .iter()
+            .map(|b| b.rest_length)
+            .fold(f64::INFINITY, f64::min);
+        if !scale.is_finite() || scale <= 0.0 {
+            return true;
+        }
+        let max_speed = self
+            .state
+            .velocities
+            .iter()
+            .map(|v| v.norm())
+            .fold(0.0, f64::max);
+        max_speed * self.integrator.dt < scale * SETTLED_MOTION_RATIO
+    }
+
+    /// ¿Se agotó el presupuesto sin que el papel llegara a quedarse quieto? Es
+    /// la señal de que la asignación M/V pide una forma que no existe.
+    pub fn gave_up_relaxing(&self) -> bool {
+        self.pending_relax == 0 && !self.motion_is_negligible()
+    }
+
+    /// Movimiento por paso despreciable frente al tamaño del papel.
+    fn motion_is_negligible(&self) -> bool {
         let scale = self
             .state
             .bars

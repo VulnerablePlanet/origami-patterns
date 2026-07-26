@@ -1074,9 +1074,21 @@ pub fn editor_fold_physics(
             framed.pitch = DEFAULT_FOLDED_PITCH;
             framed.frame_points(&folded, fov_y, aspect, 0.5);
             saved.0 = Some(framed);
+            // Maekawa es un AVISO (ADR-0001), no un veto: la física pliega
+            // igual. Pero si se incumple NO EXISTE plegado plano, así que el
+            // resultado saldrá distorsionado y el solver no convergerá — hay que
+            // decirlo ANTES de que el usuario vea un papel desgarrado y piense
+            // que la herramienta está rota.
+            let maekawa = report.maekawa_violations.first();
+            feedback.0 = match maekawa {
+                Some(v) => BuildFeedback::Rejected(format!(
+                    "Plegado APROXIMADO: un vertice tiene {}M/{}V y Maekawa exige                      diferencia 2, asi que ese patron no pliega plano. Cambia una                      linea con C.",
+                    v.mountains, v.valleys
+                )),
+                None => BuildFeedback::Idle,
+            };
             session.0 = Some(crate::app::PhysicsView { session: s, cp });
             rejection.0 = None;
-            feedback.0 = BuildFeedback::Idle;
             // Salida a 3D por el MISMO camino que «Simular en 3D».
             mode.0 = false;
             draw_gesture.0 = None;
