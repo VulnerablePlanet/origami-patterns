@@ -131,11 +131,21 @@ pub struct LeftDragRes {
 #[derive(Resource)]
 pub struct PaperMesh(pub Handle<Mesh>);
 
+/// Lo que se está plegando por física: la sesión y EL PATRÓN al que pertenece.
+///
+/// Van JUNTOS a propósito. El overlay 3D dibuja las líneas de pliegue desde un
+/// crease pattern, y si toma el del `FoldModel` mientras la física mueve otra
+/// malla, se ve un patrón fantasma: estático, detrás, y encima de otro documento.
+pub struct PhysicsView {
+    pub session: PhysicsSession,
+    pub cp: engine::cp::CreasePattern,
+}
+
 /// Sesión de simulación física activa (Fase 8.7). `None` = modo física apagado
 /// (la malla la gobierna el modelo rígido vía `sync_paper_mesh`); `Some` = la
-/// simulación elástica avanza cada frame y gobierna la malla (`sync_physics_mesh`).
+/// simulación elástica avanza cada frame y gobierna la malla y el overlay.
 #[derive(Resource, Default)]
-pub struct PhysicsSessionRes(pub Option<PhysicsSession>);
+pub struct PhysicsSessionRes(pub Option<PhysicsView>);
 
 /// Marcador de la ENTIDAD de la malla del papel plegable: el modo editor
 /// (4.1) la oculta mientras dibuja (la escena del editor es el papel del
@@ -1204,7 +1214,7 @@ fn physics_mode_toggle(
     match PhysicsSession::from_pattern(&model.0.cp, &PhysicsParams::default(), Material::default()) {
         Ok(mut s) => {
             s.state.positions = model.0.engine_positions();
-            session.0 = Some(s);
+            session.0 = Some(PhysicsView { session: s, cp: model.0.cp.clone() });
         }
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
@@ -1218,9 +1228,10 @@ fn sync_physics_mesh(
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let Some(sess) = session.0.as_mut() else {
+    let Some(view) = session.0.as_mut() else {
         return;
     };
+    let sess = &mut view.session;
     sess.step();
     let positions: Vec<Vec3> = sess
         .positions()
@@ -1719,6 +1730,7 @@ fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
 #[allow(clippy::too_many_arguments)]
 fn draw_overlay(
     model: Res<FoldModelRes>,
+    physics: Res<PhysicsSessionRes>,
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
     feedback: Res<DragFeedbackRes>,
@@ -1733,6 +1745,26 @@ fn draw_overlay(
     // suprime entero (creases, vértices, slider): la escena es la del editor
     // (`editor_ui::draw_editor` — papel del sketch, rejilla y trazos).
     if editor_mode.0 {
+        return;
+    }
+    // Con la física activa manda ELLA: se dibujan las líneas de pliegue de SU
+    // patrón, en SUS posiciones, para que el patrón viaje con el papel. Si se
+    // tomara el `FoldModel` se vería un patrón fantasma —estático, detrás y de
+    // otro documento— porque el modelo rígido no se entera de que la física está
+    // moviendo la malla.
+    if let Some(view) = physics.0.as_ref() {
+        let positions: Vec<Vec3> = view
+            .session
+            .positions()
+            .iter()
+            .map(fold_model::engine_to_render)
+            .collect();
+        for crease in &view.cp.creases {
+            if let Some(base) = fold_model::crease_base_color(crease.assignment) {
+                let color = crease_color(base, false, false);
+                gizmos.line(positions[crease.v0], positions[crease.v1], color);
+            }
+        }
         return;
     }
     // Posiciones de RENDER: mezcladas con el layout 2D durante la transición.

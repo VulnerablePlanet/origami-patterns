@@ -943,7 +943,7 @@ pub fn editor_fold_physics(
         &engine::physics::QuasiStaticParams::default(),
     ) {
         Ok(s) => {
-            session.0 = Some(s);
+            session.0 = Some(crate::app::PhysicsView { session: s, cp });
             rejection.0 = None;
             feedback.0 = BuildFeedback::Idle;
             // Salida a 3D por el MISMO camino que «Simular en 3D».
