@@ -21,12 +21,12 @@ use thiserror::Error;
 /// Barra del modelo: arista no dirigida entre dos nodos con su longitud de
 /// reposo (la del estado plano).
 ///
-/// Las barras son las aristas de las caras del CP —creases (M/V/Flat) y bordes
-/// por igual—; una arista compartida por dos caras es UNA sola barra. Los labios
-/// de un corte kirigami NO se funden: la cirugía de `planar` (ADR-0003) les da
-/// vértices distintos, así que quedan como barras separadas (el papel está
-/// separado ahí). Las diagonales de triangulación de panel NO entran aquí: son
-/// una decisión del modelo de flexión de panel y llegan en 8.1.
+/// Las barras son las aristas de la TRIANGULACIÓN en abanico de cada cara: el
+/// perímetro (creases M/V/Flat y bordes por igual) MÁS las diagonales internas,
+/// que son las que impiden que un panel se deforme en rombo sin estirar ningún
+/// lado. Una arista compartida por dos caras es UNA sola barra. Los labios de un
+/// corte kirigami NO se funden: la cirugía de `planar` (ADR-0003) les da vértices
+/// distintos, así que quedan como barras separadas (el papel está separado ahí).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bar {
     /// Extremo menor. Invariante: `i < j`.
@@ -130,14 +130,29 @@ impl PhysicsState {
             }
         }
 
-        // Barras = aristas de cara únicas (i < j), en orden determinista.
+        // Barras = aristas de la TRIANGULACIÓN en abanico (perímetro + diagonales
+        // internas), únicas y en orden determinista.
+        //
+        // Las diagonales son lo que hace RÍGIDO el panel. Con solo el perímetro,
+        // un cuadrilátero puede deformarse en ROMBO sin estirar ni un lado: las
+        // cuatro longitudes se conservan y la energía es cero, así que nada se
+        // opone. El papel real no hace eso. La diagonal fija esa libertad, y la
+        // bisagra de flexión sobre ella (8.1) impide el doblez fuera del plano:
+        // entre las dos, el panel se comporta como una lámina.
+        //
+        // Se usa la MISMA triangulación en abanico que `hinges_from_pattern`, y
+        // no es un detalle: si barras y bisagras discreparan sobre qué diagonal
+        // existe, unas rigidizarían una cosa y otras otra.
         let mut edges: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
         for face in &cp.faces {
             let vs = &face.vertices;
-            for k in 0..vs.len() {
-                let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
-                if a != b {
-                    edges.insert((a.min(b), a.max(b)));
+            for t in 1..vs.len().saturating_sub(1) {
+                let tri = [vs[0], vs[t], vs[t + 1]];
+                for e in 0..3 {
+                    let (a, b) = (tri[e], tri[(e + 1) % 3]);
+                    if a != b {
+                        edges.insert((a.min(b), a.max(b)));
+                    }
                 }
             }
         }

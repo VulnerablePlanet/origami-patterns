@@ -952,3 +952,36 @@ fn a_folding_session_starts_flat_and_folds_over_time() {
     let folded = session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max);
     assert!(folded > flat * 2.0, "el papel se dobla con el tiempo: {flat} -> {folded}");
 }
+
+/// GARANTIZA: un panel cuadrilátero RESISTE la cizalla. La deformación en rombo
+/// conserva las CUATRO longitudes del perímetro, así que sin diagonal la energía
+/// sería exactamente cero y nada se opondría — el papel se desmoronaría de lado
+/// como una caja de cartón sin fondo. Con la diagonal de la triangulación como
+/// barra, la deformación cuesta energía.
+#[test]
+fn a_quad_panel_resists_shear() {
+    let cp = unit_square();
+    let state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+    // El perímetro son 4 aristas; la diagonal del abanico hace la quinta.
+    assert_eq!(state.bars.len(), 5, "perimetro + diagonal de triangulacion");
+    assert!(
+        state.bars.iter().any(|b| (b.i, b.j) == (0, 2)),
+        "la diagonal debe existir como barra"
+    );
+
+    // Rombo: cada lado sigue midiendo 1, pero las diagonales cambian.
+    let (c, s) = (0.6_f64, 0.8_f64); // c² + s² = 1
+    let mut sheared = state.clone();
+    sheared.positions[2] = Point3::new(1.0 + c, s, 0.0);
+    sheared.positions[3] = Point3::new(c, s, 0.0);
+    for b in &state.bars {
+        let len = (sheared.positions[b.j] - sheared.positions[b.i]).norm();
+        if (b.i, b.j) != (0, 2) {
+            assert_relative_eq!(len, b.rest_length, epsilon = 1e-12);
+        }
+    }
+
+    let mat = Material::default();
+    let energy = elastic_energy(&sheared, &[], &mat);
+    assert!(energy > 1e-6, "la cizalla DEBE costar energia: {energy}");
+}
