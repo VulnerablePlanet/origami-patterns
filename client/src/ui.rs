@@ -276,6 +276,8 @@ fn toolbar(
         let (visible, active) = match spec.action {
             UiAction::ToggleEditor => (true, editing),
             UiAction::BuildFromSketch => (editing, false),
+            // Plegado por física: alternativa al rígido, solo en el editor.
+            UiAction::FoldPhysics => (editing, false),
             UiAction::ToggleFoldPlayback => (!editing, false),
             // Simular física: solo en 3D, como el plegado (8.7).
             UiAction::SimulatePhysics => (!editing, false),

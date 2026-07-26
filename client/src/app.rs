@@ -405,6 +405,7 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_select_input,
                         editor_ui::editor_axiom_input,
                         editor_ui::editor_build,
+                        editor_ui::editor_fold_physics,
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
                         physics_mode_toggle,
                         camera_input,

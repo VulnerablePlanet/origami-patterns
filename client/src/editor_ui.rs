@@ -891,6 +891,75 @@ pub fn editor_draw_input(
     }
 }
 
+/// Pliega el documento por FÍSICA (tecla `F6` o botón «Plegar fisica»).
+///
+/// Es la salida para el origami COMPLEJO: `bar_hinge_solve` certifica
+/// trayectorias rígidas de 1 GDL —la disciplina del origami rígido— y los
+/// diseños de Lang no tienen ninguna, así que «Simular en 3D» los rechaza sin
+/// que haya nada malo en el patrón. Aquí se relaja hacia los ángulos objetivo
+/// con `engine::physics`, sin exigir 1 GDL.
+///
+/// Lo que SÍ se sigue exigiendo es KAWASAKI: es geometría dura (si los ángulos
+/// alternos no se compensan, ninguna asignación M/V pliega ese vértice) y
+/// dejarlo pasar sería fabricar un plegado inexistente. Maekawa y la
+/// plano-plegabilidad local siguen siendo avisos (ADR-0001): la física los
+/// delata distorsionando, no fingiendo.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_fold_physics(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut mode: ResMut<EditorModeRes>,
+    document: Res<EditorDocumentRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+    mut session: ResMut<crate::app::PhysicsSessionRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
+    mut draw_gesture: ResMut<EditorGestureRes>,
+) {
+    let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
+    if !mode.0 || !(button || keys.just_pressed(KeyCode::F6)) {
+        return;
+    }
+    let cp = match document.0.to_crease_pattern() {
+        Ok(cp) => cp,
+        Err(err) => {
+            feedback.0 = BuildFeedback::Rejected(err.to_string());
+            rejection.0 = Some(rejection_from_planar_error(&err));
+            return;
+        }
+    };
+    // Kawasaki es innegociable; el resto son avisos.
+    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+    if !report.kawasaki_violations.is_empty() {
+        let info = rejection_from_report(&cp, &report);
+        feedback.0 = BuildFeedback::Rejected(info.summary.clone());
+        rejection.0 = Some(info);
+        return;
+    }
+    match engine::physics::PhysicsSession::folded_from_pattern(
+        &cp,
+        &engine::physics::PhysicsParams::default(),
+        engine::physics::Material::default(),
+        &engine::physics::QuasiStaticParams::default(),
+    ) {
+        Ok(s) => {
+            session.0 = Some(s);
+            rejection.0 = None;
+            feedback.0 = BuildFeedback::Idle;
+            // Salida a 3D por el MISMO camino que «Simular en 3D».
+            mode.0 = false;
+            draw_gesture.0 = None;
+            if transition.0.target() == ViewMode::TwoD {
+                transition.0.toggle();
+            }
+        }
+        Err(err) => {
+            warn!("plegado por fisica rechazado: {err}");
+            feedback.0 = BuildFeedback::Rejected(format!("No se pudo plegar: {err}"));
+        }
+    }
+}
+
 /// Configuración de snapping de la herramienta de dibujo: el motor COMPLETO
 /// de `editor_core::snapping` (rejilla con familias + extremos + medios +
 /// intersecciones + guías + ángulos de 22.5°), con el radio de captura de

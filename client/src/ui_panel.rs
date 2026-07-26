@@ -55,6 +55,11 @@ pub enum UiAction {
     /// estiramiento/flexión y colisión continua (`engine::physics`), distinta del
     /// «Simular en 3D» rígido (que resuelve la trayectoria 1-GDL).
     SimulatePhysics,
+    /// Plegar el documento del editor por FÍSICA (tecla `F6`, Fase 8.9): para
+    /// patrones que NO tienen trayectoria rígida 1-GDL —el origami complejo no
+    /// la tiene— y que por tanto «Simular en 3D» rechaza. Aproximado por
+    /// definición: relaja hacia los ángulos objetivo, no certifica nada.
+    FoldPhysics,
     /// Deshacer el último cambio (`Ctrl+Z`). Actúa sobre el historial de la
     /// vista ACTIVA: el del documento en el editor 2D, el del plegado en 3D.
     Undo,
@@ -67,7 +72,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 15] = [
+    pub const ALL: [UiAction; 16] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -80,6 +85,7 @@ impl UiAction {
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
         UiAction::SimulatePhysics,
+        UiAction::FoldPhysics,
         UiAction::Undo,
         UiAction::Redo,
         UiAction::ToggleHelp,
@@ -130,6 +136,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
+    ButtonSpec { label: "Plegar fisica (F6)", action: UiAction::FoldPhysics, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
     ButtonSpec { label: "Fisica papel (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
@@ -208,7 +215,9 @@ pub const HELP_LINES: &[&str] = &[
     "              rectas del trazo/guia/borde mas cercano). Modo de",
     "              salida: Referencia o crease Montana/Valle. Al",
     "              completarse genera la construccion; Esc deshace.",
-    "  Enter       Simular en 3D (valida y carga el patron)",
+    "  Enter       Simular en 3D: plegado RIGIDO certificado (exige 1 GDL)",
+    "  F6          Plegar por FISICA: aproximado, pero pliega patrones sin",
+    "              trayectoria rigida (el origami complejo no la tiene)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
     "  Rueda       Zoom al cursor",
     "  ESPACIO+BIzq  Panea el papel (como en Photoshop/Figma); tambien BCen.",

@@ -953,6 +953,29 @@ impl PhysicsSession {
         })
     }
 
+    /// Sesión que arranca YA PLEGADA: la forma la calcula [`fold_by_physics`] y
+    /// las bisagras conservan su ángulo objetivo como reposo, de modo que la
+    /// simulación posterior MANTIENE el plegado en vez de deshacerlo.
+    ///
+    /// Es el camino para patrones sin trayectoria rígida 1-GDL: lo que
+    /// `bar_hinge_solve` no puede certificar, esto lo pliega de forma
+    /// aproximada — y el nombre lo dice.
+    pub fn folded_from_pattern(
+        cp: &CreasePattern,
+        params: &PhysicsParams,
+        material: Material,
+        fold: &QuasiStaticParams,
+    ) -> Result<Self, PhysicsError> {
+        let mut session = Self::from_pattern(cp, params, material)?;
+        for h in session.hinges.iter_mut() {
+            if h.kind == HingeKind::Fold {
+                h.rest_angle = h.target_angle;
+            }
+        }
+        session.state.positions = fold_by_physics(cp, fold)?.positions;
+        Ok(session)
+    }
+
     /// Avanza un frame: integra XPBD sobre una copia y ACEPTA el resultado solo
     /// hasta donde la CCD lo garantiza sin autopenetración. En `Full` adopta las
     /// velocidades integradas; en `Partial` la parada inelástica ya las anuló;
