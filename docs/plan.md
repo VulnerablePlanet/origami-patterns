@@ -1251,6 +1251,39 @@ skeleton: el mínimo demostrable y las subfases de menor riesgo.
       todos los invariantes de certificación). DoD: `cargo test --workspace` +
       build wasm en verde.
 
+### Fase 8.9–8.10 — el nivel POR ENCIMA del pliegue (COMPLETADA)
+
+Motivadas por un tropiezo REAL del usuario: dibujó ocho radios en una hoja y
+recibió «4M/4V, Maekawa exige diferencia 2». No era un fallo de la herramienta —
+ese patrón no pliega plano y ninguna herramienta lo arregla, porque el teorema no
+se negocia. Pero deja al descubierto el techo del editor: trabajar al nivel del
+PLIEGUE obliga a acertar a mano con Kawasaki y Maekawa, y para un modelo complejo
+(un gecko, un escarabajo) eso no es difícil: es inviable.
+
+- [x] 8.9 Plegado por FÍSICA de patrones sin trayectoria rígida 1-GDL (`F6`), que
+      es la inmensa mayoría del origami complejo. Aproximado por definición: relaja
+      hacia los ángulos objetivo, no certifica nada, y lo dice.
+- [x] 8.10 **Hito A — `engine::design`**: cierra el eslabón que faltaba del camino
+      de Lang. `design_from_tree`: árbol → `packing_search` → polígonos activos
+      (por `planar::planarize` sobre el grafo de caminos activos) → molécula
+      universal → CP. Antes el empaquetado y la molécula existían pero NO estaban
+      conectados; el generador «TreeMaker (estrella)» escribía el polígono activo
+      a mano.
+- [x] 8.10 **Hito B — editor de árbol**: `editor_core::tree_sketch` (puro) + la
+      herramienta `T` del editor. Se dibuja el MUÑECO DE PALOS de la forma y el
+      motor DERIVA un patrón que pliega POR CONSTRUCCIÓN. El dibujo ES el modelo:
+      las longitudes se derivan de la geometría, así que el número y el dibujo no
+      pueden contradecirse.
+
+LÍMITES DECLARADOS (no son deuda escondida, son la frontera honesta):
+
+- La escala del empaquetado es **cota inferior** del óptimo — el empaquetado
+  óptimo es NP-duro (Demaine–Fekete–Lang).
+- Sin **ríos**: para árboles con espina (cuerpo, cuello, cola — lo que hace falta
+  para un gecko) la escala sale optimista. Hito D.
+- Los polígonos activos deben ser **convexos**: la molécula universal lo exige
+  (Bowers & Streinu). La fractura de Lang §5.2 para los no convexos es el hito C.
+
 ## Fase 9 — IA avanzada sobre el motor geométrico (PLANIFICADA)
 
 IA generativa que COMPLEMENTA el motor, nunca lo sustituye: la IA propone, el

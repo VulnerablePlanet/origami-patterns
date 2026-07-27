@@ -50,6 +50,16 @@ pub enum UiAction {
     /// axiomas de Huzita-Justin (O1–O7); cada click aporta un punto o recta y,
     /// al completar el axioma, se generan las líneas de REFERENCIA solución.
     ToolAxiom,
+    /// Herramienta ÁRBOL del editor (tecla `T`, 8.10): se dibuja el MUÑECO DE
+    /// PALOS de la forma deseada y el motor DERIVA un patrón que pliega por
+    /// construcción (método de Lang). Es el nivel por encima del pliegue: para
+    /// un modelo complejo, acertar a mano con cientos de pliegues que cumplan
+    /// Kawasaki y Maekawa a la vez no es difícil, es inviable.
+    ToolTree,
+    /// DISEÑAR el patrón a partir del boceto de árbol (8.10). Es la acción que
+    /// cruza el puente: del muñeco de palos al crease pattern, por el camino
+    /// completo de Lang (empaquetado → polígonos activos → molécula universal).
+    DesignFromTree,
     /// (RE)INICIA la física del papel sobre el patrón que se está viendo (tecla
     /// `F5`): lo deja plano y listo para plegar con la rueda. No alterna: apagarla
     /// dejaba a la vista el modelo rígido ANTERIOR, que con un patrón sin
@@ -77,7 +87,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 17] = [
+    pub const ALL: [UiAction; 19] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -89,6 +99,8 @@ impl UiAction {
         UiAction::ToolSelect,
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
+        UiAction::ToolTree,
+        UiAction::DesignFromTree,
         UiAction::SimulatePhysics,
         UiAction::FoldPhysics,
         UiAction::EditCurrentPattern,
@@ -141,6 +153,8 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::EditorPanel },
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
+    ButtonSpec { label: "Arbol (T)", action: UiAction::ToolTree, surface: Surface::EditorPanel },
+    ButtonSpec { label: "Generar patron (Shift+T)", action: UiAction::DesignFromTree, surface: Surface::EditorPanel },
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar fisica (F6)", action: UiAction::FoldPhysics, surface: Surface::Toolbar },
     ButtonSpec { label: "Editar patron (Ctrl+E)", action: UiAction::EditCurrentPattern, surface: Surface::Toolbar },
@@ -189,7 +203,7 @@ pub const HELP_LINES: &[&str] = &[
     "Atajos de teclado",
     "",
     "E             Modo editor 2D: disenar el crease pattern",
-    "  D / S / A   Herramienta: Dibujar / Seleccionar / Axiomas",
+    "  D/S/A/T     Herramienta: Dibujar / Seleccionar / Axiomas / Arbol",
     "  [Dibujar]",
     "  Arrastrar   BIzq dibuja un trazo (snap: rejilla con familias",
     "              H/V y diagonales 45, extremos, cruces, medios,",
@@ -205,6 +219,18 @@ pub const HELP_LINES: &[&str] = &[
     "              linea). Ctrl+Z deshace el recorte; 'Empezar de cero' deja",
     "              la hoja cuadrada en blanco (borra recortes, trazos y guias).",
     "  C           Cambia montana<->valle del trazo cercano",
+    "  [Arbol]     El nivel POR ENCIMA del pliegue: dibujas el muneco de",
+    "              palos de la forma (una punta por cada solapa) y el motor",
+    "              DERIVA un patron que pliega por construccion. Para un",
+    "              modelo complejo, acertar a mano con cientos de pliegues",
+    "              que cumplan Kawasaki y Maekawa a la vez es inviable.",
+    "  Click       En vacio: nueva punta desde el nodo blanco (o el 1o).",
+    "              Sobre un nodo: seleccionarlo. Arrastrar: moverlo.",
+    "  Supr        Borra el nodo seleccionado (solo puntas: borrar una",
+    "              union partiria el muneco)",
+    "  Shift+T     GENERAR el patron: empaqueta las puntas y rellena con la molecula universal.",
+    "              y rellena con la molecula universal. La escala hallada",
+    "              es COTA INFERIOR: el empaquetado optimo es NP-duro.",
     "  [Seleccionar]",
     "  Click       Selecciona (Ctrl anade/quita; vacio deselecciona)",
     "  Arrastrar   desde extremo: mueve el extremo; desde el trazo:",

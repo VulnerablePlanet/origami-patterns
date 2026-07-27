@@ -39,3 +39,4 @@ pub mod import;
 pub mod paper_cut;
 pub mod selection;
 pub mod snapping;
+pub mod tree_sketch;

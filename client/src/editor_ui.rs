@@ -72,6 +72,7 @@ use editor_core::document::{
 };
 use editor_core::selection::Selection2D;
 use editor_core::snapping::{self, SnapConfig, SnapKind};
+use editor_core::tree_sketch;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_model::FoldModel;
 use crate::gizmo_arc;
@@ -251,10 +252,43 @@ pub enum EditorTool {
     Draw,
     Select,
     Axiom,
+    /// ÁRBOL (8.10): se dibuja el muñeco de palos —la FORMA del modelo— y el
+    /// motor DERIVA un patrón que pliega por construcción. Las otras tres
+    /// herramientas trabajan al nivel del pliegue, y ese nivel tiene un techo:
+    /// acertar a mano con cientos de pliegues que cumplan Kawasaki y Maekawa a
+    /// la vez no es difícil, es inviable.
+    Tree,
 }
 
 #[derive(Resource, Default)]
 pub struct EditorToolRes(pub EditorTool);
+
+/// Radio de PICK de un nodo del árbol, en fracción del lado del papel: el mismo
+/// criterio proporcional que el resto del editor, para que el agarre no cambie
+/// de tamaño aparente al cambiar el tamaño de la hoja.
+const TREE_NODE_PICK_RATIO: f64 = 0.03;
+/// Radio con que se PINTA un nodo, algo menor que el de agarre.
+const TREE_NODE_DRAW_RATIO: f32 = 0.018;
+/// Puntas (grado 1): son las que se convierten en solapas del modelo.
+const TREE_LEAF_COLOR: Color = Color::srgb(0.35, 0.85, 0.45);
+/// Nodos interiores: uniones, no puntas.
+const TREE_INNER_COLOR: Color = Color::srgb(0.95, 0.75, 0.25);
+/// Hueso del muñeco.
+const TREE_BONE_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
+/// Nodo seleccionado (del que crecerá la siguiente punta).
+const TREE_SELECTED_COLOR: Color = Color::srgb(1.0, 1.0, 1.0);
+
+/// Estado de la herramienta de ÁRBOL en la ECS. El boceto y todas sus reglas
+/// son PUROS ([`editor_core::tree_sketch`]); aquí solo vive lo que es de la
+/// interacción: qué nodo está seleccionado, cuál se está arrastrando y el
+/// último motivo de rechazo para enseñarlo.
+#[derive(Resource, Default)]
+pub struct EditorTreeRes {
+    pub sketch: tree_sketch::TreeSketch,
+    pub selected: Option<usize>,
+    pub dragging: Option<usize>,
+    pub last_error: Option<String>,
+}
 
 /// Estado de la herramienta de AXIOMAS (6.6): el `AxiomTool` puro en curso
 /// (`None` = ninguno elegido aún) y el estado del último intento, para el
@@ -388,6 +422,18 @@ pub struct BuildOutcome<'w> {
     pub feedback: ResMut<'w, EditorFeedbackRes>,
     pub rejection: ResMut<'w, EditorRejectionRes>,
     pub pending_physics: ResMut<'w, PendingPhysicsFoldRes>,
+}
+
+/// Estado de las herramientas CON PANEL PROPIO (axiomas, árbol) más las
+/// preferencias de vista de la rejilla y las constraints. Agrupados en un
+/// `SystemParam` por la misma razón que [`BuildOutcome`]: `editor_panels` tocaba
+/// el TOPE DE 16 parámetros de Bevy al añadirle el árbol.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct EditorToolPanels<'w> {
+    pub axiom: ResMut<'w, EditorAxiomToolRes>,
+    pub tree: ResMut<'w, EditorTreeRes>,
+    pub constraints: ResMut<'w, EditorConstraintStateRes>,
+    pub grid_view: ResMut<'w, EditorGridViewRes>,
 }
 
 /// «`Enter` no pudo plegar rígido; hazlo por física». Es un recurso y no un
@@ -1103,6 +1149,148 @@ pub fn editor_fold_physics(
     }
 }
 
+/// Cruza el PUENTE: del muñeco de palos al crease pattern (8.10).
+///
+/// Aquí está el cambio de nivel que le faltaba al editor. Las herramientas de
+/// dibujo trabajan sobre pliegues y chocan contra Kawasaki y Maekawa; esta pide
+/// una FORMA y deja que el motor derive un patrón que pliega por construcción.
+///
+/// El resultado se adopta como documento por el MISMO camino que un generador o
+/// un archivo importado (`file_io::adopt_document`), así que entra al historial
+/// y se puede deshacer: un diseño no es un modo aparte, es un documento más.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_design_from_tree(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<EditorModeRes>,
+    tree: Res<EditorTreeRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+) {
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    let by_key = shift && keys.just_pressed(KeyCode::KeyT);
+    let requested = actions.read().any(|m| m.0 == UiAction::DesignFromTree) || by_key;
+    if !requested || !mode.0 {
+        return;
+    }
+    let paper = document.0.paper_size();
+    match editor_core::generators::tree_design_from_sketch(&tree.sketch, paper) {
+        Ok(doc) => {
+            crate::file_io::adopt_document(
+                doc,
+                None,
+                &mut document,
+                &mut history,
+                &mut selection,
+                &mut view,
+                &mut feedback,
+            );
+        }
+        // El diseño puede fallar por motivos REALES y declarados —el
+        // empaquetado no cabe, un polígono activo no es convexo—, no por un
+        // fallo del programa. Se enseña el motivo tal cual lo nombra el motor.
+        Err(err) => {
+            feedback.0 = BuildFeedback::Rejected(format!("No se pudo diseñar: {err}"));
+        }
+    }
+}
+
+/// El editor habla en tuplas `(f64, f64)` y el motor en `Point2<f64>`. La
+/// conversión vive AQUÍ, en la frontera, y en un solo sitio: el boceto usa el
+/// vocabulario del motor porque es a `engine::tree` a quien alimenta.
+fn to_sketch_point(p: (f64, f64)) -> nalgebra::Point2<f64> {
+    nalgebra::Point2::new(p.0, p.1)
+}
+
+/// Traduce el ratón a operaciones sobre el BOCETO DE ÁRBOL (8.10).
+///
+/// El gesto está pensado para dibujar un muñeco de un tirón, sin modos: click
+/// en vacío CRECE una punta desde el nodo seleccionado (o crea el primero),
+/// click sobre un nodo lo selecciona, arrastrar lo mueve, `Supr` lo borra. Las
+/// REGLAS (ciclos, duplicados, qué se puede borrar) no están aquí: viven en
+/// `tree_sketch` y se testean sin abrir la app.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_tree_input(
+    mode: Res<EditorModeRes>,
+    tool: Res<EditorToolRes>,
+    transition: Res<ViewTransitionRes>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    ui_hover: Res<ui::UiHoverRes>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform)>,
+    document: Res<EditorDocumentRes>,
+    mut tree: ResMut<EditorTreeRes>,
+) {
+    // El paneo con Espacio reclama el LMB (ver `editor_draw_input`).
+    if input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
+        return;
+    }
+    if !mode.0 || tool.0 != EditorTool::Tree || !transition.0.is_settled_2d() {
+        tree.dragging = None;
+        return;
+    }
+    let (camera, camera_transform) = *camera;
+    let cursor = cursor_paper_point(&window, camera, camera_transform).map(to_sketch_point);
+    let radius = document.0.paper_size() * TREE_NODE_PICK_RATIO;
+
+    if keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace) {
+        if let Some(i) = tree.selected {
+            match tree.sketch.remove_node(i) {
+                Ok(()) => {
+                    tree.selected = None;
+                    tree.last_error = None;
+                }
+                Err(err) => tree.last_error = Some(err.to_string()),
+            }
+        }
+        return;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        tree.selected = None;
+        return;
+    }
+
+    // ARRASTRE: mientras el botón siga pulsado, el nodo agarrado sigue al ratón.
+    if let (Some(i), Some(p)) = (tree.dragging, cursor) {
+        if buttons.pressed(MouseButton::Left) {
+            let _ = tree.sketch.move_node(i, p);
+            return;
+        }
+        tree.dragging = None;
+    }
+    if !buttons.just_pressed(MouseButton::Left) || ui_hover.0 {
+        return;
+    }
+    let Some(p) = cursor else {
+        return;
+    };
+    tree.last_error = None;
+    match tree.sketch.nearest_node(p, radius) {
+        // Sobre un nodo: seleccionarlo y quedar listo para arrastrar. Un click
+        // sin mover lo deja seleccionado, que es de donde crecerá la siguiente
+        // punta — el mismo gesto sirve para las dos cosas.
+        Some(i) => {
+            tree.selected = Some(i);
+            tree.dragging = Some(i);
+        }
+        // En vacío: crecer desde el seleccionado, o sembrar el primer nodo.
+        None => match tree.selected {
+            Some(from) => match tree.sketch.grow_from(from, p) {
+                Ok(new) => tree.selected = Some(new),
+                Err(err) => tree.last_error = Some(err.to_string()),
+            },
+            None => {
+                let i = tree.sketch.add_node(p);
+                tree.selected = Some(i);
+            }
+        },
+    }
+}
+
 /// Configuración de snapping de la herramienta de dibujo: el motor COMPLETO
 /// de `editor_core::snapping` (rejilla con familias + extremos + medios +
 /// intersecciones + guías + ángulos de 22.5°), con el radio de captura de
@@ -1149,6 +1337,7 @@ pub fn editor_tool_switch(
             UiAction::ToolSelect => requested = Some(EditorTool::Select),
             UiAction::ToolDraw => requested = Some(EditorTool::Draw),
             UiAction::ToolAxiom => requested = Some(EditorTool::Axiom),
+            UiAction::ToolTree => requested = Some(EditorTool::Tree),
             _ => {}
         }
     }
@@ -1168,6 +1357,13 @@ pub fn editor_tool_switch(
         }
         if keys.just_pressed(KeyCode::KeyA) {
             requested = Some(EditorTool::Axiom);
+        }
+        // `Shift+T` NO es esta acción: es GENERAR el patrón del árbol, y lo
+        // atiende `editor_design_from_tree`. Sin esta guarda, generar te sacaba
+        // de la herramienta en el mismo golpe de tecla.
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        if keys.just_pressed(KeyCode::KeyT) && !shift {
+            requested = Some(EditorTool::Tree);
         }
         // PLUMA (M/V/X). Antes vivían dentro de `editor_draw_input`, GATEADAS a
         // la herramienta Dibujar: con Seleccionar activa no hacían nada, pero los
@@ -1983,6 +2179,7 @@ pub fn draw_editor(
     focus: Res<EditorFocusRes>,
     tool: Res<EditorToolRes>,
     axiom: Res<EditorAxiomToolRes>,
+    tree: Res<EditorTreeRes>,
     grid_view: Res<EditorGridViewRes>,
     keys: Res<ButtonInput<KeyCode>>,
     view: Res<EditorViewRes>,
@@ -2174,6 +2371,33 @@ pub fn draw_editor(
                     SNAP_INDICATOR_COLOR,
                 );
             }
+        }
+    }
+    // BOCETO DE ÁRBOL (8.10). Se pinta SIEMPRE que haya boceto, no solo con la
+    // herramienta activa: es la descripción de la forma que se está diseñando, y
+    // esconderla al cambiar de herramienta haría creer que se ha perdido.
+    if !tree.sketch.is_empty() {
+        let node_radius = document.0.paper_size() as f32 * TREE_NODE_DRAW_RATIO;
+        for e in tree.sketch.edges() {
+            let a = tree.sketch.nodes()[e.a];
+            let b = tree.sketch.nodes()[e.b];
+            gizmos.line(
+                editor::paper_point_to_render((a.x, a.y)),
+                editor::paper_point_to_render((b.x, b.y)),
+                TREE_BONE_COLOR,
+            );
+        }
+        for (i, n) in tree.sketch.nodes().iter().enumerate() {
+            // El COLOR dice el papel de cada nodo sin leer nada: verde = punta
+            // (grado 1, se convertirá en solapa), ámbar = unión interior.
+            let color = if tree.selected == Some(i) {
+                TREE_SELECTED_COLOR
+            } else if tree.sketch.degree(i) <= 1 {
+                TREE_LEAF_COLOR
+            } else {
+                TREE_INNER_COLOR
+            };
+            gizmos.sphere(editor::paper_point_to_render((n.x, n.y)), node_radius, color);
         }
     }
     // Picks en curso de la herramienta de axiomas (6.6): puntos como esferas,

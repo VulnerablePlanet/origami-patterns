@@ -329,6 +329,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
+            .init_resource::<editor_ui::EditorTreeRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
             .init_resource::<generators_ui::EditorGeneratorRes>()
@@ -421,6 +422,8 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_draw_input,
                         editor_ui::editor_select_input,
                         editor_ui::editor_axiom_input,
+                        editor_ui::editor_tree_input,
+                        editor_ui::editor_design_from_tree,
                         editor_ui::editor_build,
                         editor_ui::editor_fold_physics,
                         editor_ui::edit_current_pattern,

@@ -190,8 +190,31 @@ pub fn tree_design(legs: usize, leg_length: f64, paper: f64) -> Result<EditorDoc
     // Árbol estrella: nodo central `legs`, hojas `0..legs`.
     let edges: Vec<TreeEdge> = (0..legs).map(|i| TreeEdge::new(legs, i, leg_length)).collect();
     let tree = Tree::new(legs + 1, &edges).map_err(|e| GeneratorError::Engine(format!("{e:?}")))?;
+    design_document(&tree, paper)
+}
+
+/// Diseña el patrón de un ÁRBOL DIBUJADO A MANO (8.10, herramienta de árbol).
+///
+/// Es la misma puerta que [`tree_design`], con el árbol que venga en vez de una
+/// estrella prefabricada. Que compartan `design_document` no es ahorro de
+/// líneas: es que el camino del motor debe ser UNO, para que el patrón de un
+/// muñeco dibujado y el de la estrella del menú no puedan divergir.
+pub fn tree_design_from_sketch(
+    sketch: &crate::tree_sketch::TreeSketch,
+    paper: f64,
+) -> Result<EditorDocument, GeneratorError> {
+    if !paper.is_finite() || paper <= 0.0 {
+        return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
+    }
+    let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
+    design_document(&tree, paper)
+}
+
+/// El camino del motor, compartido: empaquetado → polígonos activos → molécula
+/// universal → documento editable.
+fn design_document(tree: &Tree, paper: f64) -> Result<EditorDocument, GeneratorError> {
     let design = engine::design::design_from_tree(
-        &tree,
+        tree,
         paper,
         &engine::packing::SearchOptions::default(),
         MOLECULE_TOL,
@@ -342,5 +365,57 @@ mod tests {
             report.kawasaki_violations.is_empty(),
             "Kawasaki se cumple POR CONSTRUCCION: {report:?}"
         );
+    }
+
+    /// El contrato del HITO B entero: un muñeco DIBUJADO A MANO llega a patrón
+    /// válido sin que el usuario toque un solo pliegue. Es el test que responde
+    /// a la pregunta que motivó todo esto —«dibujé ocho radios y me dice que no
+    /// pliega»—: aquí no hay que acertar con Kawasaki, se cumple por
+    /// construcción.
+    #[test]
+    fn a_hand_drawn_stick_figure_reaches_a_valid_pattern() {
+        use crate::tree_sketch::TreeSketch;
+        use engine::validate::{validate_crease_pattern, ValidationConfig};
+        use nalgebra::Point2;
+
+        // Lo que dibujaría alguien: un centro y cuatro puntas hacia las
+        // esquinas, con el ratón, sin números.
+        let mut sketch = TreeSketch::new();
+        let c = sketch.add_node(Point2::new(1.0, 1.0));
+        for corner in [
+            Point2::new(0.2, 0.2),
+            Point2::new(1.8, 0.2),
+            Point2::new(1.8, 1.8),
+            Point2::new(0.2, 1.8),
+        ] {
+            sketch.grow_from(c, corner).unwrap();
+        }
+        assert!(sketch.status().is_ready(), "el semaforo debe estar en verde: {:?}", sketch.status());
+
+        let doc = tree_design_from_sketch(&sketch, 2.0).expect("el muñeco debe disenarse");
+        assert!(!doc.elements().is_empty(), "el documento trae geometria editable");
+        let cp = doc.to_crease_pattern().expect("y reconstruye a un CP");
+        let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+        assert!(
+            report.kawasaki_violations.is_empty(),
+            "Kawasaki POR CONSTRUCCION, sin que el usuario acierte a mano: {report:?}"
+        );
+    }
+
+    /// El semáforo en rojo y el generador deben coincidir: si `status` no está
+    /// listo, generar FALLA con motivo. Sin esto, la UI podría ofrecer un botón
+    /// que revienta.
+    #[test]
+    fn a_sketch_that_is_not_ready_is_refused_with_a_reason() {
+        use crate::tree_sketch::TreeSketch;
+        use nalgebra::Point2;
+
+        let mut sketch = TreeSketch::new();
+        sketch.add_node(Point2::new(0.0, 0.0));
+        sketch.add_node(Point2::new(1.0, 1.0)); // isla: nunca se unio
+
+        assert!(!sketch.status().is_ready());
+        let err = tree_design_from_sketch(&sketch, 2.0).expect_err("no puede disenar una isla");
+        assert!(matches!(err, GeneratorError::Engine(_)), "motivo del MOTOR, no un panico: {err:?}");
     }
 }

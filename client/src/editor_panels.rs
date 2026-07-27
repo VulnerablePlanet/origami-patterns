@@ -17,11 +17,12 @@ use crate::editor_ui::{
     AxiomOutput, EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes,
     EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes,
     EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes,
-    EditorTool, EditorToolRes,
+    EditorTool, EditorToolPanels, EditorToolRes, EditorTreeRes,
 };
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
+use editor_core::tree_sketch;
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
     Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GuideAxis,
@@ -62,9 +63,7 @@ pub fn editor_panels(
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
-    mut axiom: ResMut<EditorAxiomToolRes>,
-    mut constraint_state: ResMut<EditorConstraintStateRes>,
-    mut grid_view: ResMut<EditorGridViewRes>,
+    mut panels: EditorToolPanels,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -90,6 +89,9 @@ pub fn editor_panels(
             }
             if ui.selectable_label(tool.0 == EditorTool::Axiom, "Axiomas (A)").clicked() {
                 writer.write(UiActionMsg(UiAction::ToolAxiom));
+            }
+            if ui.selectable_label(tool.0 == EditorTool::Tree, "Arbol (T)").clicked() {
+                writer.write(UiActionMsg(UiAction::ToolTree));
             }
         });
 
@@ -119,7 +121,16 @@ pub fn editor_panels(
         if tool.0 == EditorTool::Axiom {
             ui.add_space(6.0);
             ui.separator();
-            axiom_panel(ui, &mut axiom);
+            axiom_panel(ui, &mut panels.axiom);
+        }
+
+        // ÁRBOL (8.10): el nivel por encima del pliegue.
+        if tool.0 == EditorTool::Tree {
+            ui.add_space(6.0);
+            ui.separator();
+            if tree_panel(ui, &mut panels.tree, document.0.paper_size()) {
+                writer.write(UiActionMsg(UiAction::DesignFromTree));
+            }
         }
 
         // Papel (7.0): forma y tamaño. Cambiarlo recorta la geometría al nuevo
@@ -136,7 +147,7 @@ pub fn editor_panels(
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
         ui.add_space(6.0);
         ui.separator();
-        mutated |= grid_panel(ui, &mut document.0, &mut grid_view);
+        mutated |= grid_panel(ui, &mut document.0, &mut panels.grid_view);
 
         // Capas.
         ui.add_space(6.0);
@@ -226,7 +237,7 @@ pub fn editor_panels(
             ui.add_space(6.0);
             ui.separator();
             mutated |=
-                constraints_panel(ui, &mut document.0, &selection.0, &mut constraint_state);
+                constraints_panel(ui, &mut document.0, &selection.0, &mut panels.constraints);
         }
     });
 
@@ -882,4 +893,64 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
         SegmentAssignment::Valley => "Valle",
         SegmentAssignment::Cut => "Corte",
     }
+}
+
+/// Panel de la herramienta de ÁRBOL. Devuelve `true` si se pide DISEÑAR.
+///
+/// El semáforo no lo decide este panel: lo decide `TreeSketch::status`, que es
+/// puro y está testeado contra el motor. Aquí solo se pinta. Duplicar la regla
+/// «cuándo se puede generar» en la UI es exactamente cómo se acaba con un botón
+/// habilitado que revienta al pulsarlo.
+fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
+    ui.label("Arbol (muñeco de palos)");
+    ui.weak(
+        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo:          seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
+    );
+    ui.add_space(4.0);
+
+    let status = tree.sketch.status();
+    let (color, text) = match &status {
+        tree_sketch::SketchStatus::Empty => (
+            egui::Color32::GRAY,
+            "Dibuja al menos dos nodos: uno por cada punta del modelo.".to_string(),
+        ),
+        tree_sketch::SketchStatus::Incomplete { unconnected } => (
+            egui::Color32::from_rgb(230, 170, 60),
+            format!("{unconnected} nodo(s) sueltos: unelos al resto del muñeco."),
+        ),
+        tree_sketch::SketchStatus::Ready { leaves } => (
+            egui::Color32::from_rgb(90, 200, 110),
+            format!("Listo: {leaves} puntas. Cada punta sera una solapa del modelo."),
+        ),
+        tree_sketch::SketchStatus::Invalid { reason } => {
+            (egui::Color32::from_rgb(230, 90, 80), reason.clone())
+        }
+    };
+    ui.colored_label(color, text);
+
+    if let Some(err) = &tree.last_error {
+        ui.colored_label(egui::Color32::from_rgb(230, 90, 80), err);
+    }
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(format!("Nodos: {}", tree.sketch.nodes().len()));
+        ui.label(format!("Huesos: {}", tree.sketch.edges().len()));
+    });
+    ui.weak(format!("Papel actual: {paper:.2} (se usa tal cual para el empaquetado)"));
+
+    ui.add_space(6.0);
+    let generate = ui
+        .add_enabled(status.is_ready(), egui::Button::new("Generar patron"))
+        .on_hover_text(
+            "Empaqueta las puntas en el papel y rellena con la molecula universal.              La escala que encuentra es una COTA INFERIOR del optimo: el              empaquetado optimo es NP-duro.",
+        )
+        .clicked();
+
+    if ui.button("Borrar arbol").clicked() {
+        tree.sketch = tree_sketch::TreeSketch::new();
+        tree.selected = None;
+        tree.last_error = None;
+    }
+    generate
 }

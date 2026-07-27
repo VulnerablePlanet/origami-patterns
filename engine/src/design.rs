@@ -101,10 +101,6 @@ impl std::fmt::Display for DesignError {
                 f,
                 "la esquina ({x:.4}, {y:.4}) de un polígono activo no es una punta del árbol"
             ),
-            DesignError::Packing(e) => write!(f, "no se pudo empaquetar el arbol: {e}"),
-            DesignError::Molecule(e) => {
-                write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
-            }
         }
     }
 }
