@@ -48,18 +48,32 @@ fn the_four_pointed_star_is_the_only_star_that_works_today() {
     }
 }
 
-/// El fallo tiene NOMBRE y coordenadas, no es un panic ni un patrón malo en
-/// silencio. Que el error señale la esquina culpable es lo que permitió
-/// diagnosticar el hueco en minutos en vez de a ciegas.
+/// Todo fallo tiene NOMBRE: nunca un panic y nunca —lo peor— un patrón malo en
+/// silencio.
+///
+/// Este test ya cambió una vez y por el motivo bueno: cuando las caras sin
+/// esquina-hoja pasaron de ERROR a descarte (que es lo que dice Lang), el error
+/// de la estrella de 3 dejó de ser `CornerIsNotALeaf` y el test lo cazó. Esa es
+/// su función: obligar a mover la frontera a conciencia, no por accidente.
 #[test]
-fn the_failure_names_the_orphan_corner_instead_of_producing_a_bad_pattern() {
-    let err = design_from_tree(&star(3, 0.5), 2.0, &SearchOptions::default(), 1e-6)
-        .expect_err("la estrella de 3 falla hoy");
-
-    assert!(
-        matches!(err, DesignError::CornerIsNotALeaf { .. } | DesignError::Molecule(_)),
-        "el fallo debe nombrar la causa; se obtuvo {err:?}"
-    );
+fn every_failure_names_its_cause_instead_of_producing_a_bad_pattern() {
+    for legs in [3usize, 5, 6, 7, 8] {
+        match design_from_tree(&star(legs, 0.5), 2.0, &SearchOptions::default(), 1e-6) {
+            Ok(_) => panic!(
+                "la estrella de {legs} devolvio Ok. Si es correcto, BUENA noticia:                  actualiza este archivo y los limites declarados."
+            ),
+            Err(err) => assert!(
+                matches!(
+                    err,
+                    DesignError::NoActivePolygons { .. }
+                        | DesignError::CornerIsNotALeaf { .. }
+                        | DesignError::Molecule(_)
+                        | DesignError::Planar(_)
+                ),
+                "la estrella de {legs} fallo con un error sin catalogar: {err:?}"
+            ),
+        }
+    }
 }
 
 /// Un árbol con ESPINA —cuerpo, cabeza, cola y cuatro patas: la forma de

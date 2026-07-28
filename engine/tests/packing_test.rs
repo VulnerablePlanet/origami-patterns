@@ -740,6 +740,12 @@ fn the_deterministic_grid_start_alone_solves_the_bird_base_for_any_seed() {
 /// *toda semilla da lo mismo*. Se usa un caso con muchos óptimos locales (una
 /// estrella de 7 puntas, cuyo óptimo NO es la rejilla) para que las semillas se
 /// noten.
+///
+/// `restarts: 6` y no 2: desde 8.10 los TRES primeros arranques son
+/// deterministas (rejilla + dos de perímetro), así que con 2 o 3 el RNG no se
+/// usa y todas las semillas coinciden. No se sube el número para que el test
+/// pase: se sube porque para probar que la SEMILLA influye hay que llegar a los
+/// arranques que la usan. El límite está declarado en `SearchOptions::restarts`.
 #[test]
 fn different_seeds_may_explore_different_local_optima() {
     let tree = star_tree(7, 1.0);
@@ -748,7 +754,7 @@ fn different_seeds_may_explore_different_local_optima() {
     for seed in 0..6u64 {
         let options = SearchOptions {
             seed,
-            restarts: 2,
+            restarts: 6,
             max_iterations: 400,
         };
         let packing = packing_search(&tree, &paper, &options).unwrap();

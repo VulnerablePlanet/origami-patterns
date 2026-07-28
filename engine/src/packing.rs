@@ -352,9 +352,16 @@ pub struct SearchOptions {
     /// Semilla del multiarranque. Misma semilla + misma entrada → misma salida
     /// BIT A BIT, hoy y dentro de diez años (el PRNG vive en este archivo).
     pub seed: u64,
-    /// Número de arranques. El 0 es SIEMPRE la rejilla determinista; el resto,
+    /// Número de arranques. Los TRES primeros son DETERMINISTAS —rejilla,
+    /// perímetro y perímetro desplazado medio paso—; del cuarto en adelante,
     /// pseudoaleatorios. Más arranques = más probabilidad de caer en la cuenca
     /// del óptimo global, y NUNCA una garantía de alcanzarlo.
+    ///
+    /// CONSECUENCIA que hay que conocer: con `restarts <= 3` la búsqueda no usa
+    /// el RNG, así que la SEMILLA NO INFLUYE. No es un descuido —los arranques
+    /// deterministas son los que más aciertan, porque el óptimo empuja las
+    /// puntas al borde— pero significa que una búsqueda barata es reproducible
+    /// con cualquier semilla, y que para explorar de verdad hacen falta más.
     pub restarts: usize,
     /// Tope de iteraciones POR ARRANQUE. Agotarlo no es un error: es un dato
     /// ([`SearchTermination::IterationBudgetExhausted`]).
@@ -521,13 +528,26 @@ pub fn packing_search(
         // El arranque 0 es la rejilla DETERMINISTA; los demás, pseudoaleatorios.
         // El RNG se consume igual en todos los casos para que el arranque `k` no
         // dependa de si el 0 lo usó o no.
-        let mut positions = if restart == 0 {
-            grid_start(leaf_count, size)
-        } else {
-            random_start(&mut rng, leaf_count, size)
+        // Arranques 0..=2 DETERMINISTAS, el resto pseudoaleatorios.
+        //
+        // Los dos del PERÍMETRO se añadieron con evidencia (8.10): sin ellos el
+        // ascenso local se quedaba en óptimos flojos y la estrella de 3 acababa
+        // con las tres parejas a 2.0697/2.0708/2.0722 —casi tensas, ninguna
+        // tensa—, y sin caminos tensos no hay red que parta el papel. La
+        // literatura dice que en un empaquetado bueno las puntas se van al borde
+        // y ocupan las esquinas; ninguno de los 32 arranques probaba eso.
+        //
+        // Para `count = 4` el arranque de perímetro ES exactamente una punta por
+        // esquina; para 8, cuatro esquinas y cuatro puntos medios.
+        let mut positions = match restart {
+            0 => grid_start(leaf_count, size),
+            1 => perimeter_start(leaf_count, size, 0.0),
+            2 => perimeter_start(leaf_count, size, 0.5),
+            _ => random_start(&mut rng, leaf_count, size),
         };
-        if restart == 0 {
-            // Mantiene la secuencia del RNG alineada con `restart`.
+        if restart <= 2 {
+            // Mantiene la secuencia del RNG alineada con `restart`: el arranque
+            // `k` no depende de cuántos deterministas lo precedieron.
             let _ = random_start(&mut rng, leaf_count, size);
         }
 
@@ -910,6 +930,44 @@ fn grid_start(count: usize, size: f64) -> Vec<Point2<f64>> {
         ));
     }
     out
+}
+
+/// Arranque sobre el PERÍMETRO del papel: `count` puntos repartidos por igual a
+/// lo largo del contorno, empezando desplazados `offset` pasos.
+///
+/// POR QUÉ existe: el óptimo del empaquetado empuja las puntas al borde —una
+/// punta en una esquina «gasta» el mínimo de papel—, así que el contorno es
+/// donde hay que buscar. Con `offset = 0` y `count = 4` esto ES la solución
+/// óptima del cuadrado; con `count = 8`, las cuatro esquinas y los cuatro puntos
+/// medios. `offset = 0.5` da la configuración girada media casilla, que es la
+/// buena cuando `count` no encaja con las esquinas.
+///
+/// No garantiza nada: es UN punto de partida más para el ascenso local, y el
+/// resultado sigue siendo una cota inferior. Lo que sí hace es que la cuenca del
+/// óptimo esté entre las que se exploran, en vez de depender de la suerte.
+fn perimeter_start(count: usize, size: f64, offset: f64) -> Vec<Point2<f64>> {
+    let perimeter = 4.0 * size;
+    let step = perimeter / count as f64;
+    // El recorte a `[0, size]` NO es defensivo: es NECESARIO. `4·size − t` no da
+    // exactamente `size` cuando `t` sale de una división, así que el punto cae un
+    // epsilon FUERA del papel y el invariante del módulo —«las hojas caen dentro
+    // del papel»— se rompe. Lo cazó el test de propiedad, no el ojo.
+    let clamp = |v: f64| v.clamp(0.0, size);
+    (0..count)
+        .map(|k| {
+            let t = ((k as f64 + offset) * step).rem_euclid(perimeter);
+            let p = if t < size {
+                Point2::new(t, 0.0)
+            } else if t < 2.0 * size {
+                Point2::new(size, t - size)
+            } else if t < 3.0 * size {
+                Point2::new(3.0 * size - t, size)
+            } else {
+                Point2::new(0.0, 4.0 * size - t)
+            };
+            Point2::new(clamp(p.x), clamp(p.y))
+        })
+        .collect()
 }
 
 /// `ceil(sqrt(n))` en enteros, sin pasar por f64 (donde el redondeo de `sqrt`
