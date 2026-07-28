@@ -78,8 +78,35 @@ pub fn editor_panels(
     egui::SidePanel::left("editor_panel").default_width(230.0).show(ctx, |ui| {
         ui.add_space(4.0);
         let current = stage.0.current();
-        ui.heading(current.label());
-        ui.weak(current.hint());
+        // UNA fila para todo: las tres herramientas de pliegue y el ARBOL.
+        // Hubo una barra de fases aparte y se retiró: el modelo por fases es
+        // correcto y se queda por dentro (es lo que atenúa y lo que decide qué
+        // panel se ve), pero gastaba una franja de pantalla para enseñar una
+        // secuencia que el usuario ya tiene clara. Modelo por dentro, un solo
+        // editor por fuera.
+        ui.horizontal_wrapped(|ui| {
+            let mut tool_button = |ui: &mut egui::Ui, which: EditorTool, label: &str, act: UiAction| {
+                let active = current == DesignStage::Pattern && tool.0 == which;
+                if ui.selectable_label(active, label).clicked() {
+                    // Elegir una herramienta de pliegue SIGNIFICA querer ajustar
+                    // el patrón, así que también sale de la fase árbol. Sin esto
+                    // el click no hacía nada visible y parecía roto.
+                    writer.write(UiActionMsg(UiAction::StagePattern));
+                    writer.write(UiActionMsg(act));
+                }
+            };
+            tool_button(ui, EditorTool::Select, "Sel (S)", UiAction::ToolSelect);
+            tool_button(ui, EditorTool::Draw, "Dibujar (D)", UiAction::ToolDraw);
+            tool_button(ui, EditorTool::Axiom, "Axiomas (A)", UiAction::ToolAxiom);
+            ui.separator();
+            if ui
+                .selectable_label(current == DesignStage::Tree, "Arbol (T)")
+                .on_hover_text(current_hint(DesignStage::Tree))
+                .clicked()
+            {
+                writer.write(UiActionMsg(UiAction::StageTree));
+            }
+        });
         ui.separator();
 
         // FASE ÁRBOL (8.10): el panel es SUYO entero. Lo que se quería arreglar
@@ -99,20 +126,6 @@ pub fn editor_panels(
             }
             return;
         }
-
-        // Herramienta: refleja el estado y emite la MISMA acción que S/D.
-        ui.label("Herramienta");
-        ui.horizontal(|ui| {
-            if ui.selectable_label(tool.0 == EditorTool::Select, "Seleccionar (S)").clicked() {
-                writer.write(UiActionMsg(UiAction::ToolSelect));
-            }
-            if ui.selectable_label(tool.0 == EditorTool::Draw, "Dibujar (D)").clicked() {
-                writer.write(UiActionMsg(UiAction::ToolDraw));
-            }
-            if ui.selectable_label(tool.0 == EditorTool::Axiom, "Axiomas (A)").clicked() {
-                writer.write(UiActionMsg(UiAction::ToolAxiom));
-            }
-        });
 
         // Pluma. Elegir pluma —por BOTÓN o por tecla M/V/X— significa querer
         // DIBUJAR con ella, así que además activa la herramienta Dibujar. Sin
@@ -971,4 +984,10 @@ fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
         tree.last_error = None;
     }
     generate
+}
+
+/// Pista de una fase, para el tooltip del botón. La fase sigue existiendo en el
+/// modelo aunque ya no tenga barra propia.
+fn current_hint(s: DesignStage) -> &'static str {
+    s.hint()
 }

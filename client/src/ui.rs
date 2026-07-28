@@ -91,7 +91,6 @@ pub fn workspace_ui(
     inference: Res<InferenceStateRes>,
     editor_feedback: Res<EditorFeedbackRes>,
     editor_mode: Res<EditorModeRes>,
-    stage: Res<crate::editor_ui::EditorStageRes>,
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
     file_status: Res<crate::file_io::FileStatusRes>,
@@ -117,7 +116,6 @@ pub fn workspace_ui(
         &mut generator,
         &mut writer,
     );
-    stage_bar(ctx, stage.0.current(), &mut writer);
     fold_bar(ctx, &editor_mode, &mut model, &mut physics);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
@@ -452,42 +450,3 @@ pub fn toggle_help(
     }
 }
 
-/// Barra de FASES (8.10): árbol → patrón → 3D, siempre visible bajo la barra
-/// superior.
-///
-/// No es decoración. El flujo real del trabajo era invisible: el usuario tenía
-/// que deducir que primero se describe la forma y después se ajustan los
-/// pliegues, y el árbol —metido como una herramienta más entre la pluma y los
-/// axiomas— sugería justo lo contrario. Enseñar la secuencia ES la corrección.
-fn stage_bar(
-    ctx: &egui::Context,
-    current: editor_core::stage::DesignStage,
-    writer: &mut MessageWriter<UiActionMsg>,
-) {
-    use editor_core::stage::DesignStage;
-    egui::TopBottomPanel::top("stage_bar").show(ctx, |ui| {
-        ui.horizontal(|ui| {
-            for (i, s) in DesignStage::ORDER.iter().enumerate() {
-                if i > 0 {
-                    ui.label("->");
-                }
-                let done = s.index() < current.index();
-                let label = if done {
-                    // Lo ya recorrido se marca: de un vistazo sabes por dónde vas.
-                    format!("{} v", s.label())
-                } else {
-                    s.label().to_string()
-                };
-                if ui.selectable_label(*s == current, label).clicked() {
-                    writer.write(UiActionMsg(match s {
-                        DesignStage::Tree => UiAction::StageTree,
-                        DesignStage::Pattern => UiAction::StagePattern,
-                        DesignStage::Viewer => UiAction::BuildFromSketch,
-                    }));
-                }
-            }
-            ui.separator();
-            ui.weak(current.hint());
-        });
-    });
-}

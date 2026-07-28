@@ -73,6 +73,9 @@ pub enum DesignError {
     /// necesita un nodo por esquina, así que se rechaza en vez de inventarlo.
     #[allow(missing_docs)]
     CornerIsNotALeaf { x: f64, y: f64 },
+    /// Ninguna cara resultó ser polígono activo: TODAS tenían alguna esquina que
+    /// no es hoja. No hay nada que rellenar con moléculas.
+    NoActivePolygons { discarded: usize },
     /// El empaquetado no pudo colocar las puntas (papel inválido, demasiadas
     /// hojas, árbol imposible en ese papel).
     Packing(String),
@@ -97,6 +100,10 @@ impl std::fmt::Display for DesignError {
             DesignError::Molecule(e) => {
                 write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
             }
+            DesignError::NoActivePolygons { discarded } => write!(
+                f,
+                "ninguna de las {discarded} caras es un polígono activo: todas tienen                  alguna esquina que no es una punta del árbol"
+            ),
             DesignError::CornerIsNotALeaf { x, y } => write!(
                 f,
                 "la esquina ({x:.4}, {y:.4}) de un polígono activo no es una punta del árbol"
@@ -168,10 +175,21 @@ pub fn active_polygons(
             .map(|i| leaves[i])
     };
 
+    // Una cara es POLÍGONO ACTIVO solo si TODAS sus esquinas son hojas. Las que
+    // no lo son se DESCARTAN: son papel sobrante.
+    //
+    // Esto era un error (`CornerIsNotALeaf`) y ahí estaba el bloqueo. Lang es
+    // explícito: «if a square corner has no leaf placed on it, that corner is
+    // simply not part of any active polygon […] we do not add fictitious leaves
+    // for empty corners». Ese papel queda fuera de la envolvente convexa de las
+    // hojas y se pliega por debajo; no aporta solapa. Rechazar el diseño entero
+    // por él era confundir «esto no es un polígono activo» con «esto está mal».
     let mut polygons = Vec::with_capacity(subdivision.faces.len());
+    let mut discarded = 0usize;
     for face in &subdivision.faces {
         let mut corners = Vec::with_capacity(face.vertices.len());
         let mut nodes = Vec::with_capacity(face.vertices.len());
+        let mut all_leaves = true;
         for &v in &face.vertices {
             let p = subdivision.vertices[v].position;
             match leaf_at(p) {
@@ -179,10 +197,20 @@ pub fn active_polygons(
                     corners.push(p);
                     nodes.push(node);
                 }
-                None => return Err(DesignError::CornerIsNotALeaf { x: p.x, y: p.y }),
+                None => {
+                    all_leaves = false;
+                    break;
+                }
             }
         }
-        polygons.push(ActivePolygon { corners, nodes });
+        if all_leaves {
+            polygons.push(ActivePolygon { corners, nodes });
+        } else {
+            discarded += 1;
+        }
+    }
+    if polygons.is_empty() {
+        return Err(DesignError::NoActivePolygons { discarded });
     }
     Ok(polygons)
 }
