@@ -319,6 +319,11 @@ fn feasible_kernel(
     };
 
     let j = constraint_jacobian(cp, interior, &measure, fold_creases);
+    // Sin creases plegables no hay base del núcleo que devolver, y el Gram sería
+    // 0×0 (panic en el SVD). El vacío es la respuesta correcta.
+    if j.ncols() == 0 {
+        return Vec::new();
+    }
     let gram = j.transpose() * &j;
     let svd = gram.svd(true, true);
     let sv = &svd.singular_values;
@@ -423,6 +428,11 @@ fn newton_reproject(
 
 /// Resuelve `min ‖A·x − b‖` vía pseudo-inversa SVD.
 fn least_squares_solve(a: &DMatrix<f64>, b: &DVector<f64>) -> DVector<f64> {
+    // Ver `bar_hinge::least_squares_step`: el SVD de una matriz vacía hace panic
+    // y en wasm eso aborta el módulo.
+    if a.nrows() == 0 || a.ncols() == 0 {
+        return DVector::zeros(a.ncols());
+    }
     let svd = a.clone().svd(true, true);
     match svd.pseudo_inverse(1e-12) {
         Ok(pinv) => pinv * b,

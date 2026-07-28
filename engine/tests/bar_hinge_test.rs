@@ -177,3 +177,37 @@ fn non_rigidly_foldable_pattern_is_rejected() {
         "se esperaba LoopClosureDiverged, se obtuvo {err:?}"
     );
 }
+
+/// REGRESIÓN (8.10): una hoja SIN PLIEGUES tumbaba la aplicación entera.
+///
+/// Sin creases plegables no hay variables, así que el Gram del Jacobiano es una
+/// matriz 0×0 y nalgebra hace panic («Cannot compute the SVD of an empty
+/// matrix»). En wasm eso no es un error recuperable: aborta el módulo y la
+/// página se queda muerta. Y la entrada que lo provocaba era la más inocente
+/// posible — abrir la app y pulsar «Simular en 3D».
+///
+/// El contrato es que devuelva un ERROR TIPADO que nombra la causa, no que
+/// «funcione»: una hoja en blanco efectivamente no tiene nada que plegar.
+#[test]
+fn a_blank_sheet_is_refused_by_name_instead_of_crashing() {
+    // Cuatro esquinas de frontera y ni un solo pliegue: el papel recién abierto.
+    let cp = CreasePattern {
+        vertices: [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+            .into_iter()
+            .map(|(x, y)| engine::cp::Vertex {
+                position: nalgebra::Point2::new(x, y),
+                is_boundary: true,
+            })
+            .collect(),
+        creases: Vec::new(),
+        faces: Vec::new(),
+    };
+
+    let err = bar_hinge_solve(&cp, &BarHingeConfig::default())
+        .expect_err("una hoja en blanco no es un mecanismo");
+
+    assert!(
+        matches!(err, RigidFoldError::NoFoldCreases),
+        "se esperaba NoFoldCreases, se obtuvo {err:?}"
+    );
+}

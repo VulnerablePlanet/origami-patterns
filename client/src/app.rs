@@ -532,22 +532,35 @@ fn setup(
     ));
     commands.insert_resource(EditorPaperMesh { mesh: editor_paper, outline: Vec::new() });
 
-    // Dos luces direccionales sin sombras (suficiente para leer el plegado;
-    // evita depender del recurso de luz ambiente).
+    // UNA luz direccional (clave) más luz AMBIENTE de relleno.
+    //
+    // Antes eran DOS direccionales. Funcionaba en el equipo de desarrollo y no
+    // en el del usuario: con WebGL2 sobre una Intel HD 4600, Bevy avisa «The
+    // amount of directional lights of 2 is exceeding the supported limit of 1»
+    // y DESCARTA la segunda en silencio — la cara opuesta al sol se quedaba
+    // plana y oscura, y el plegado se leía peor justo donde más falta hace.
+    //
+    // El relleno por ambiente no tiene ese límite: el mínimo de hardware que
+    // soporta el proyecto lo pinta igual que una máquina de sobremesa.
     commands.spawn((
         DirectionalLight { illuminance: 9_000.0, shadows_enabled: false, ..default() },
         Transform::from_xyz(4.0, 8.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
     ));
-    commands.spawn((
-        DirectionalLight { illuminance: 3_000.0, shadows_enabled: false, ..default() },
-        Transform::from_xyz(-5.0, 3.0, -6.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+    // (la luz ambiente va como COMPONENTE de la cámara en Bevy 0.18)
 
     // Cámara orbital: el estado de verdad es OrbitState; el Transform se
     // sincroniza cada frame en `sync_camera_transform`.
     let mut orbit = OrbitState { yaw: 0.6, ..OrbitState::default() };
     orbit.frame_points(&positions, FALLBACK_FOV, FALLBACK_ASPECT, 0.5);
-    commands.spawn((Camera3d::default(), Transform::default()));
+    commands.spawn((
+        Camera3d::default(),
+        Transform::default(),
+        AmbientLight {
+            color: Color::WHITE,
+            brightness: 900.0,
+            affects_lightmapped_meshes: false,
+        },
+    ));
 
     commands.insert_resource(OrbitRes(orbit));
     // Historial sembrado con el estado inicial (siempre hay un "actual").

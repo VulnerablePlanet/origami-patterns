@@ -64,6 +64,19 @@ pub enum RigidFoldError {
          garantiza; un CP externo debe venir ya operado)"
     )]
     CutAtInteriorVertex { crease: usize },
+    /// El patrón no tiene NINGUNA crease plegable (monte o valle). No es un
+    /// mecanismo degenerado: es que no hay nada que plegar.
+    ///
+    /// Existe porque sin esta guarda se llegaba al SVD con una matriz 0×0 y
+    /// nalgebra HACE PANIC («Cannot compute the SVD of an empty matrix»). En
+    /// wasm un panic aborta el módulo: la hoja en blanco tumbaba la aplicación
+    /// entera, que es el peor final posible para la entrada más inocente que
+    /// existe — abrir la app y pulsar «Simular en 3D».
+    #[error(
+        "el patrón no tiene ninguna crease plegable (monte o valle): una hoja \
+         sin pliegues no es un mecanismo, no hay nada que plegar"
+    )]
+    NoFoldCreases,
 }
 
 // ---------------------------------------------------------------------------
@@ -175,6 +188,13 @@ pub fn bar_hinge_solve(
         .map(|(i, _)| i)
         .collect();
     let p = fold_creases.len();
+    // Sin creases plegables no hay variables, y todo lo que sigue —el Newton, el
+    // Jacobiano, el SVD del Gram p×p— opera sobre matrices VACÍAS. nalgebra hace
+    // panic ahí, así que la hoja en blanco tumbaba la aplicación. Se corta antes,
+    // con un error que nombra la causa.
+    if p == 0 {
+        return Err(RigidFoldError::NoFoldCreases);
+    }
 
     // Semilla ligeramente plegada usando los signos de los objetivos: elige la
     // rama de plegado y aleja del punto de bifurcación plano.
@@ -409,6 +429,12 @@ pub(crate) fn constraint_jacobian(
 ///
 /// `pub(crate)`: reutilizado por la reproyección de Newton del proyector 2.0.
 pub(crate) fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<f64> {
+    // Una matriz sin filas o sin columnas hace PANIC en el SVD de nalgebra, y en
+    // wasm un panic aborta el módulo entero. El paso de Newton de un sistema
+    // vacío es el vector nulo; eso sí está definido.
+    if j.nrows() == 0 || j.ncols() == 0 {
+        return DVector::zeros(j.ncols());
+    }
     let svd = j.clone().svd(true, true);
     match svd.pseudo_inverse(1e-12) {
         Ok(pinv) => -(pinv * g),

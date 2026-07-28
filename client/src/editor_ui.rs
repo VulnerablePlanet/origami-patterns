@@ -1912,6 +1912,20 @@ pub fn editor_build(
             return;
         }
     };
+    // 1b. ¿Hay algo que plegar? Un papel SIN montes ni valles no es un patrón
+    //     difícil: es un patrón vacío. Sin esta guarda seguía camino y acababa
+    //     en el fallback de física con el mensaje equivocado («sin plegado
+    //     rígido»), que culpa a la geometría de algo que solo es una hoja en
+    //     blanco. El motor ya se defiende del panic (`NoFoldCreases`); esto es
+    //     para que el usuario lea la causa REAL.
+    if !cp.creases.iter().any(|c| c.assignment.is_fold()) {
+        out.feedback.0 = BuildFeedback::Rejected(
+            "No hay nada que plegar: dibuja al menos un monte (M) o un valle (V)."
+                .to_string(),
+        );
+        out.rejection.0 = None;
+        return;
+    }
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
     //    plegado sin `validate_crease_pattern`; misma puerta que candidatos
     //    y presets). El detalle por violación va al diálogo (6.3), con

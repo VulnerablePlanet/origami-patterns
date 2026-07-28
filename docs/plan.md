@@ -1275,6 +1275,15 @@ PLIEGUE obliga a acertar a mano con Kawasaki y Maekawa, y para un modelo complej
       las longitudes se derivan de la geometría, así que el número y el dibujo no
       pueden contradecirse.
 
+CRASH corregido en la prueba real (8.10): pulsar «Simular en 3D» sobre una HOJA
+EN BLANCO tumbaba la aplicación entera. Sin creases plegables el Gram del
+Jacobiano es una matriz 0×0 y nalgebra hace panic («Cannot compute the SVD of an
+empty matrix»); en wasm un panic ABORTA el módulo, así que la página se quedaba
+muerta. La entrada más inocente que existe era la más letal. Guarda tipada
+(`RigidFoldError::NoFoldCreases`) más blindaje de los dos helpers de mínimos
+cuadrados que compartían el riesgo, y un mensaje en el cliente que nombra la
+causa real («no hay nada que plegar») en vez de culpar a la geometría.
+
 LÍMITES DECLARADOS (no son deuda escondida, son la frontera honesta):
 
 - La escala del empaquetado es **cota inferior** del óptimo — el empaquetado
