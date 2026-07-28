@@ -17,9 +17,10 @@ use crate::editor_ui::{
     AxiomOutput, EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes,
     EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes,
     EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes,
-    EditorTool, EditorToolPanels, EditorToolRes, EditorTreeRes,
+    EditorStageRes, EditorTool, EditorToolPanels, EditorToolRes, EditorTreeRes,
 };
 use crate::ui::UiActionMsg;
+use editor_core::stage::DesignStage;
 use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::tree_sketch;
@@ -54,6 +55,7 @@ pub fn editor_panels(
     mut contexts: EguiContexts,
     mode: Res<EditorModeRes>,
     tool: Res<EditorToolRes>,
+    stage: Res<EditorStageRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut selection: ResMut<EditorSelectionRes>,
     mut pen: ResMut<EditorPenRes>,
@@ -75,8 +77,28 @@ pub fn editor_panels(
 
     egui::SidePanel::left("editor_panel").default_width(230.0).show(ctx, |ui| {
         ui.add_space(4.0);
-        ui.heading("Editor");
+        let current = stage.0.current();
+        ui.heading(current.label());
+        ui.weak(current.hint());
         ui.separator();
+
+        // FASE ÁRBOL (8.10): el panel es SUYO entero. Lo que se quería arreglar
+        // es exactamente esto — el árbol vivía apretado entre la pluma y las
+        // capas, que no pintan nada mientras describes la forma del modelo.
+        if current == DesignStage::Tree {
+            if tree_panel(ui, &mut panels.tree, document.0.paper_size()) {
+                writer.write(UiActionMsg(UiAction::DesignFromTree));
+            }
+            ui.add_space(6.0);
+            ui.separator();
+            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0);
+            mutated |= paper_mutated;
+            if paper_reset {
+                rejection.0 = None;
+                feedback.0 = BuildFeedback::Idle;
+            }
+            return;
+        }
 
         // Herramienta: refleja el estado y emite la MISMA acción que S/D.
         ui.label("Herramienta");
@@ -89,9 +111,6 @@ pub fn editor_panels(
             }
             if ui.selectable_label(tool.0 == EditorTool::Axiom, "Axiomas (A)").clicked() {
                 writer.write(UiActionMsg(UiAction::ToolAxiom));
-            }
-            if ui.selectable_label(tool.0 == EditorTool::Tree, "Arbol (T)").clicked() {
-                writer.write(UiActionMsg(UiAction::ToolTree));
             }
         });
 
@@ -122,15 +141,6 @@ pub fn editor_panels(
             ui.add_space(6.0);
             ui.separator();
             axiom_panel(ui, &mut panels.axiom);
-        }
-
-        // ÁRBOL (8.10): el nivel por encima del pliegue.
-        if tool.0 == EditorTool::Tree {
-            ui.add_space(6.0);
-            ui.separator();
-            if tree_panel(ui, &mut panels.tree, document.0.paper_size()) {
-                writer.write(UiActionMsg(UiAction::DesignFromTree));
-            }
         }
 
         // Papel (7.0): forma y tamaño. Cambiarlo recorta la geometría al nuevo

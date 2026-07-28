@@ -72,6 +72,7 @@ use editor_core::document::{
 };
 use editor_core::selection::Selection2D;
 use editor_core::snapping::{self, SnapConfig, SnapKind};
+use editor_core::stage::{DesignStage, StageFlow};
 use editor_core::tree_sketch;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_model::FoldModel;
@@ -185,19 +186,38 @@ const PAPER_OUTLINE_NOT_PLANAR_COLOR: Color = Color::srgb(0.85, 0.62, 0.22);
 const MARKER_VIOLATION_RADIUS: f32 = 0.045;
 const MARKER_OK_RADIUS: f32 = 0.02;
 
-/// `true` mientras el MODO EDITOR está activo (tecla `E` / botón). Estado
-/// mínimo sin semántica propia: toda la lógica del documento vive en
-/// [`EditorDocumentRes`]; este flag solo dirige los gates de los systems.
+/// `true` mientras el LIENZO 2D está a la vista. DERIVADO de
+/// [`EditorStageRes`] por [`sync_editor_mode_from_stage`]; ya NO se escribe
+/// desde ningún otro sitio.
 ///
-/// ARRANCA EN `true`: lo primero que hace quien abre esta herramienta es
-/// DIBUJAR un patrón, no mirar uno plegado. Empezar en el visor 3D obligaba a
-/// descubrir la tecla `E` antes de poder hacer nada propio.
+/// Sigue existiendo como recurso propio porque lo consultan una treintena de
+/// gates. Reescribirlos todos para preguntar por la fase no mejoraría nada y sí
+/// multiplicaría la superficie de error; lo que importa del refactor es que haya
+/// UNA fuente de verdad, y ahora la hay: la fase.
 #[derive(Resource)]
 pub struct EditorModeRes(pub bool);
 
 impl Default for EditorModeRes {
     fn default() -> Self {
-        EditorModeRes(true)
+        EditorModeRes(DesignStage::default().is_editor())
+    }
+}
+
+/// La FASE del diseño (8.10): árbol → patrón → 3D.
+///
+/// Fuente de verdad de «dónde estoy». Sustituye al booleano 2D/3D, que no podía
+/// expresar la secuencia real del trabajo — y por eso el árbol acabó siendo una
+/// herramienta hermana de la pluma, que es lo que se sentía mal al usarlo.
+/// La máquina de estados es PURA (`editor_core::stage`).
+#[derive(Resource, Default)]
+pub struct EditorStageRes(pub StageFlow);
+
+/// Deriva el booleano 2D/3D de la fase. Corre en `PreUpdate` para que todos los
+/// gates del frame lean un valor ya coherente con ella.
+pub fn sync_editor_mode_from_stage(stage: Res<EditorStageRes>, mut mode: ResMut<EditorModeRes>) {
+    let is_editor = stage.0.current().is_editor();
+    if mode.0 != is_editor {
+        mode.0 = is_editor;
     }
 }
 
@@ -252,12 +272,6 @@ pub enum EditorTool {
     Draw,
     Select,
     Axiom,
-    /// ÁRBOL (8.10): se dibuja el muñeco de palos —la FORMA del modelo— y el
-    /// motor DERIVA un patrón que pliega por construcción. Las otras tres
-    /// herramientas trabajan al nivel del pliegue, y ese nivel tiene un techo:
-    /// acertar a mano con cientos de pliegues que cumplan Kawasaki y Maekawa a
-    /// la vez no es difícil, es inviable.
-    Tree,
 }
 
 #[derive(Resource, Default)]
@@ -422,6 +436,7 @@ pub struct BuildOutcome<'w> {
     pub feedback: ResMut<'w, EditorFeedbackRes>,
     pub rejection: ResMut<'w, EditorRejectionRes>,
     pub pending_physics: ResMut<'w, PendingPhysicsFoldRes>,
+    pub stage: ResMut<'w, EditorStageRes>,
 }
 
 /// Estado de las herramientas CON PANEL PROPIO (axiomas, árbol) más las
@@ -506,7 +521,8 @@ pub fn editor_toggle(
     mut actions: MessageReader<UiActionMsg>,
     gesture_3d: Res<crate::app::GestureRes>,
     orbit: Res<OrbitRes>,
-    mut mode: ResMut<EditorModeRes>,
+    mode: Res<EditorModeRes>,
+    mut stage: ResMut<EditorStageRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut saved: ResMut<SavedOrbitRes>,
     mut draw_gesture: ResMut<EditorGestureRes>,
@@ -521,7 +537,9 @@ pub fn editor_toggle(
         return;
     }
     if !mode.0 {
-        mode.0 = true;
+        // Vuelve a la fase de EDICIÓN en la que se estaba, no a una fija: quien
+        // describía la forma y fue a ver cómo pliega, vuelve al árbol.
+        stage.0.back_to_editor();
         // Cámara 3D guardada UNA vez por excursión (idéntico a Tab: si ya se
         // estaba en 2D, la excursión sigue siendo la misma y no se pisa).
         if saved.0.is_none() {
@@ -531,7 +549,7 @@ pub fn editor_toggle(
             transition.0.toggle();
         }
     } else {
-        mode.0 = false;
+        stage.0.to_viewer();
         draw_gesture.0 = None;
         if transition.0.target() == ViewMode::TwoD {
             transition.0.toggle();
@@ -1012,6 +1030,7 @@ pub fn edit_current_pattern(
     mut selection: ResMut<EditorSelectionRes>,
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
+    mut stage: ResMut<EditorStageRes>,
 ) {
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let button = actions.read().any(|m| m.0 == UiAction::EditCurrentPattern);
@@ -1034,7 +1053,8 @@ pub fn edit_current_pattern(
                 &mut view,
                 &mut feedback,
             );
-            mode.0 = true;
+            // Traer un patrón al editor es, por definición, ir a AJUSTARLO.
+            stage.0.go(DesignStage::Pattern);
             if transition.0.target() == ViewMode::ThreeD {
                 transition.0.toggle();
             }
@@ -1075,6 +1095,7 @@ pub fn editor_fold_physics(
     mut rejection: ResMut<EditorRejectionRes>,
     mut draw_gesture: ResMut<EditorGestureRes>,
     mut pending_physics: ResMut<PendingPhysicsFoldRes>,
+    mut stage: ResMut<EditorStageRes>,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
     // La petición pendiente viene de `editor_build`: `Enter` no pudo plegar
@@ -1136,7 +1157,7 @@ pub fn editor_fold_physics(
             session.0 = Some(crate::app::PhysicsView { session: s, cp });
             rejection.0 = None;
             // Salida a 3D por el MISMO camino que «Simular en 3D».
-            mode.0 = false;
+            stage.0.to_viewer();
             draw_gesture.0 = None;
             if transition.0.target() == ViewMode::TwoD {
                 transition.0.toggle();
@@ -1198,6 +1219,68 @@ pub fn editor_design_from_tree(
     }
 }
 
+/// Cambios de FASE por atajo (`T` / `P`) o por click en la barra (8.10).
+///
+/// La fase 3 (visor) NO se atiende aquí: ir al 3D es «Simular en 3D», que
+/// valida, decide rígido o física y puede RECHAZAR. Tratarla como un cambio de
+/// pestaña más prometería un viaje que a veces no ocurre.
+pub fn editor_stage_input(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<EditorModeRes>,
+    mut stage: ResMut<EditorStageRes>,
+) {
+    let mut requested = None;
+    for msg in actions.read() {
+        match msg.0 {
+            UiAction::StageTree => requested = Some(DesignStage::Tree),
+            UiAction::StagePattern => requested = Some(DesignStage::Pattern),
+            _ => {}
+        }
+    }
+    if !mode.0 {
+        // Desde el visor solo se vuelve por `E`/`Ctrl+E`, que ya saben a qué
+        // fase devolverte. Un atajo de fase aquí saltaría a 2D por sorpresa.
+        return;
+    }
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+    if !ctrl && !shift {
+        // `Shift+T` es GENERAR el patrón, no cambiar de fase (ver
+        // `editor_design_from_tree`); por eso la guarda de shift.
+        if keys.just_pressed(KeyCode::KeyT) {
+            requested = Some(DesignStage::Tree);
+        }
+        if keys.just_pressed(KeyCode::KeyP) {
+            requested = Some(DesignStage::Pattern);
+        }
+    }
+    if let Some(to) = requested {
+        stage.0.go(to);
+    }
+}
+
+/// Color del PAPEL en el lienzo 2D. Es contra esto contra lo que se atenúa un
+/// pliegue, no contra el fondo de la escena: las líneas se pintan SOBRE la hoja.
+const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
+
+/// Atenúa un color mezclándolo hacia el PAPEL en vez de bajarle el alfa.
+///
+/// Los gizmos de Bevy sobre WebGL2 no dan una mezcla alfa fiable —el resultado
+/// depende del orden de pintado, que aquí no se controla—, así que un `alpha`
+/// bajo daría líneas que a veces se ven y a veces no. Mezclar hacia el color de
+/// la hoja es determinista y da exactamente lo que se busca: presente pero
+/// callado.
+fn dim_toward_paper(color: Color, factor: f32) -> Color {
+    if factor >= 1.0 {
+        return color;
+    }
+    let c = color.to_srgba();
+    let paper = PAPER_SURFACE_COLOR.to_srgba();
+    let mix = |a: f32, b: f32| b + (a - b) * factor;
+    Color::srgb(mix(c.red, paper.red), mix(c.green, paper.green), mix(c.blue, paper.blue))
+}
+
 /// El editor habla en tuplas `(f64, f64)` y el motor en `Point2<f64>`. La
 /// conversión vive AQUÍ, en la frontera, y en un solo sitio: el boceto usa el
 /// vocabulario del motor porque es a `engine::tree` a quien alimenta.
@@ -1224,12 +1307,13 @@ pub fn editor_tree_input(
     camera: Single<(&Camera, &GlobalTransform)>,
     document: Res<EditorDocumentRes>,
     mut tree: ResMut<EditorTreeRes>,
+    stage: Res<EditorStageRes>,
 ) {
     // El paneo con Espacio reclama el LMB (ver `editor_draw_input`).
     if input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
         return;
     }
-    if !mode.0 || tool.0 != EditorTool::Tree || !transition.0.is_settled_2d() {
+    if !stage.0.current().tree_is_interactive() || !transition.0.is_settled_2d() {
         tree.dragging = None;
         return;
     }
@@ -1337,7 +1421,6 @@ pub fn editor_tool_switch(
             UiAction::ToolSelect => requested = Some(EditorTool::Select),
             UiAction::ToolDraw => requested = Some(EditorTool::Draw),
             UiAction::ToolAxiom => requested = Some(EditorTool::Axiom),
-            UiAction::ToolTree => requested = Some(EditorTool::Tree),
             _ => {}
         }
     }
@@ -1362,9 +1445,7 @@ pub fn editor_tool_switch(
         // atiende `editor_design_from_tree`. Sin esta guarda, generar te sacaba
         // de la herramienta en el mismo golpe de tecla.
         let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-        if keys.just_pressed(KeyCode::KeyT) && !shift {
-            requested = Some(EditorTool::Tree);
-        }
+
         // PLUMA (M/V/X). Antes vivían dentro de `editor_draw_input`, GATEADAS a
         // la herramienta Dibujar: con Seleccionar activa no hacían nada, pero los
         // botones del panel sí cambiaban la pluma. Resultado: la pluma se quedaba
@@ -1982,7 +2063,7 @@ pub fn editor_build(
             model.0 = new_model;
             out.feedback.0 = BuildFeedback::Built;
             // Salida del modo editor hacia 3D (mismo camino que la tecla E).
-            mode.0 = false;
+            out.stage.0.to_viewer();
             draw_gesture.0 = None;
             if transition.0.target() == ViewMode::TwoD {
                 transition.0.toggle();
@@ -2198,6 +2279,7 @@ pub fn draw_editor(
     keys: Res<ButtonInput<KeyCode>>,
     view: Res<EditorViewRes>,
     mut gizmos: Gizmos,
+    stage: Res<EditorStageRes>,
 ) {
     if !mode.0 {
         return;
@@ -2301,7 +2383,10 @@ pub fn draw_editor(
         gizmos.line(
             editor::paper_point_to_render(p1),
             editor::paper_point_to_render(p2),
-            color,
+            // ATENUADO fuera de la fase PATRÓN. Los gizmos no tienen mezcla
+            // alfa fiable en WebGL2, así que se atenúa mezclando hacia el fondo:
+            // el efecto es el mismo y no depende del orden de pintado.
+            dim_toward_paper(color, stage.0.current().pattern_alpha()),
         );
         if selected {
             // Handles de extremo: los puntos que la herramienta Seleccionar
@@ -2390,7 +2475,11 @@ pub fn draw_editor(
     // BOCETO DE ÁRBOL (8.10). Se pinta SIEMPRE que haya boceto, no solo con la
     // herramienta activa: es la descripción de la forma que se está diseñando, y
     // esconderla al cambiar de herramienta haría creer que se ha perdido.
-    if !tree.sketch.is_empty() {
+    // El árbol se pinta SIEMPRE que haya boceto, atenuado fuera de su fase: es
+    // la descripción de la forma que se está diseñando, y esconderla al pasar a
+    // ajustar pliegues haría creer que se ha perdido.
+    let tree_alpha = stage.0.current().tree_alpha();
+    if !tree.sketch.is_empty() && tree_alpha > 0.0 {
         let node_radius = document.0.paper_size() as f32 * TREE_NODE_DRAW_RATIO;
         for e in tree.sketch.edges() {
             let a = tree.sketch.nodes()[e.a];
@@ -2398,7 +2487,7 @@ pub fn draw_editor(
             gizmos.line(
                 editor::paper_point_to_render((a.x, a.y)),
                 editor::paper_point_to_render((b.x, b.y)),
-                TREE_BONE_COLOR,
+                dim_toward_paper(TREE_BONE_COLOR, tree_alpha),
             );
         }
         for (i, n) in tree.sketch.nodes().iter().enumerate() {
@@ -2411,7 +2500,11 @@ pub fn draw_editor(
             } else {
                 TREE_INNER_COLOR
             };
-            gizmos.sphere(editor::paper_point_to_render((n.x, n.y)), node_radius, color);
+            gizmos.sphere(
+                editor::paper_point_to_render((n.x, n.y)),
+                node_radius,
+                dim_toward_paper(color, tree_alpha),
+            );
         }
     }
     // Picks en curso de la herramienta de axiomas (6.6): puntos como esferas,

@@ -330,6 +330,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
             .init_resource::<editor_ui::EditorTreeRes>()
+            .init_resource::<editor_ui::EditorStageRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
             .init_resource::<generators_ui::EditorGeneratorRes>()
@@ -359,6 +360,10 @@ impl Plugin for ClientPlugin {
             .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
             .add_systems(Startup, (setup, file_io::check_recovery_on_startup))
+            // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
+            // `PreUpdate` para que todos los gates del frame lean un valor ya
+            // coherente, en vez de depender del orden dentro de `Update`.
+            .add_systems(PreUpdate, editor_ui::sync_editor_mode_from_stage)
             .add_systems(
                 EguiPrimaryContextPass,
                 // El hover se publica al FINAL: egui solo conoce sus áreas
@@ -422,8 +427,15 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_draw_input,
                         editor_ui::editor_select_input,
                         editor_ui::editor_axiom_input,
-                        editor_ui::editor_tree_input,
-                        editor_ui::editor_design_from_tree,
+                        // FASE ÁRBOL agrupada: el tuple llegaba a 21 sistemas y
+                        // Bevy admite 20. Agrupar por SIGNIFICADO —lo que es del
+                        // árbol, junto— en vez de partir por donde cayó el corte.
+                        (
+                            editor_ui::editor_stage_input,
+                            editor_ui::editor_tree_input,
+                            editor_ui::editor_design_from_tree,
+                        )
+                            .chain(),
                         editor_ui::editor_build,
                         editor_ui::editor_fold_physics,
                         editor_ui::edit_current_pattern,

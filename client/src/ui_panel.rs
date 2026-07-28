@@ -50,12 +50,17 @@ pub enum UiAction {
     /// axiomas de Huzita-Justin (O1–O7); cada click aporta un punto o recta y,
     /// al completar el axioma, se generan las líneas de REFERENCIA solución.
     ToolAxiom,
-    /// Herramienta ÁRBOL del editor (tecla `T`, 8.10): se dibuja el MUÑECO DE
-    /// PALOS de la forma deseada y el motor DERIVA un patrón que pliega por
-    /// construcción (método de Lang). Es el nivel por encima del pliegue: para
-    /// un modelo complejo, acertar a mano con cientos de pliegues que cumplan
-    /// Kawasaki y Maekawa a la vez no es difícil, es inviable.
-    ToolTree,
+    /// Ir a la FASE ÁRBOL (tecla `T`, 8.10): describir la FORMA con un muñeco de
+    /// palos, del que el motor DERIVA un patrón que pliega por construcción.
+    ///
+    /// Es una FASE y no una herramienta, y la diferencia importa: entró como
+    /// hermana de la pluma y se notaba al usarlo —el panel estrecho, el patrón
+    /// estorbando—. «Describir la forma» va ANTES que «trazar un pliegue» y
+    /// produce su entrada; no son hermanas.
+    StageTree,
+    /// Ir a la FASE PATRÓN (tecla `P`): ajustar los pliegues con la pluma, los
+    /// cortes, los axiomas y las capas.
+    StagePattern,
     /// DISEÑAR el patrón a partir del boceto de árbol (8.10). Es la acción que
     /// cruza el puente: del muñeco de palos al crease pattern, por el camino
     /// completo de Lang (empaquetado → polígonos activos → molécula universal).
@@ -87,7 +92,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 19] = [
+    pub const ALL: [UiAction; 20] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -99,7 +104,8 @@ impl UiAction {
         UiAction::ToolSelect,
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
-        UiAction::ToolTree,
+        UiAction::StageTree,
+        UiAction::StagePattern,
         UiAction::DesignFromTree,
         UiAction::SimulatePhysics,
         UiAction::FoldPhysics,
@@ -153,7 +159,8 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::EditorPanel },
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
-    ButtonSpec { label: "Arbol (T)", action: UiAction::ToolTree, surface: Surface::EditorPanel },
+    ButtonSpec { label: "Fase Arbol (T)", action: UiAction::StageTree, surface: Surface::Toolbar },
+    ButtonSpec { label: "Fase Patron (P)", action: UiAction::StagePattern, surface: Surface::Toolbar },
     ButtonSpec { label: "Generar patron (Shift+T)", action: UiAction::DesignFromTree, surface: Surface::EditorPanel },
     ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
     ButtonSpec { label: "Plegar fisica (F6)", action: UiAction::FoldPhysics, surface: Surface::Toolbar },
@@ -202,8 +209,14 @@ pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
 pub const HELP_LINES: &[&str] = &[
     "Atajos de teclado",
     "",
-    "E             Modo editor 2D: disenar el crease pattern",
-    "  D/S/A/T     Herramienta: Dibujar / Seleccionar / Axiomas / Arbol",
+    "FASES: 1.Arbol -> 2.Patron -> 3.Plegar 3D (barra superior)",
+    "  T           Fase ARBOL: describes la FORMA. El motor DERIVA el",
+    "              patron, asi que no hay que acertar con Kawasaki a mano.",
+    "  P           Fase PATRON: ajustas los pliegues (pluma, cortes, capas)",
+    "  Enter       Fase 3D: valida y pliega (rigido si puede, fisica si no)",
+    "",
+    "E             Alterna lienzo 2D / visor 3D (vuelve a TU fase)",
+    "  D / S / A   Herramienta de la fase PATRON: Dibujar/Seleccionar/Axiomas",
     "  [Dibujar]",
     "  Arrastrar   BIzq dibuja un trazo (snap: rejilla con familias",
     "              H/V y diagonales 45, extremos, cruces, medios,",
@@ -219,11 +232,7 @@ pub const HELP_LINES: &[&str] = &[
     "              linea). Ctrl+Z deshace el recorte; 'Empezar de cero' deja",
     "              la hoja cuadrada en blanco (borra recortes, trazos y guias).",
     "  C           Cambia montana<->valle del trazo cercano",
-    "  [Arbol]     El nivel POR ENCIMA del pliegue: dibujas el muneco de",
-    "              palos de la forma (una punta por cada solapa) y el motor",
-    "              DERIVA un patron que pliega por construccion. Para un",
-    "              modelo complejo, acertar a mano con cientos de pliegues",
-    "              que cumplan Kawasaki y Maekawa a la vez es inviable.",
+    "  [Fase Arbol]  Una punta del muneco = una solapa del modelo.",
     "  Click       En vacio: nueva punta desde el nodo blanco (o el 1o).",
     "              Sobre un nodo: seleccionarlo. Arrastrar: moverlo.",
     "  Supr        Borra el nodo seleccionado (solo puntas: borrar una",
