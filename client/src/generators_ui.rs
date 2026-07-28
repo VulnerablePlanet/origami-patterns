@@ -169,6 +169,16 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                     });
                     ui.weak("El empaquetado busca donde van las puntas.");
                     ui.weak("La escala resultante es una COTA INFERIOR del optimo.");
+                    // La frontera real, MEDIDA (engine/tests/design_coverage_test).
+                    // Ofrecer 3..8 sin decir esto era prometer lo que no hay: solo
+                    // sale adelante la de 4, que es la que pone una punta en cada
+                    // esquina del cuadrado y no deja ninguna huerfana.
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 170, 60),
+                        "HOY solo sale adelante la de 4 puntas.",
+                    );
+                    ui.weak("Las demas fallan con motivo: falta tratar las esquinas");
+                    ui.weak("del papel sin punta. Para 3..8 usa 'TreeMaker (estrella)'.");
                 }
                 GeneratorKind::Waterbomb => {
                     ugrid_row(ui, "Celdas por lado", &mut p.wb_cells, 1, 12);

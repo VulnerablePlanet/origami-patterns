@@ -200,13 +200,28 @@ pub fn active_polygons(
 /// Maekawa POR CONSTRUCCIÓN — que es la respuesta real a «cómo hago un patrón
 /// complejo sin pelearme con los teoremas»: no se pelea, se genera.
 ///
-/// Lo que NO promete:
+/// Lo que NO promete, MEDIDO (ver `tests/design_coverage_test.rs`):
+///
+/// - **Hoy solo sale adelante la estrella de 4 puntas en papel cuadrado.** No es
+///   una estimación: está fijado en tests. Las estrellas de 3, 5, 6, 7 y 8 y
+///   cualquier árbol con ESPINA fallan.
+/// - El motivo es [`active_polygons`]: exige que TODA esquina de cara sea una
+///   hoja. En un empaquetado real las caras también tienen esquinas en las
+///   ESQUINAS DEL PAPEL sin hoja y en los CRUCES de caminos activos. La estrella
+///   de 4 funciona porque pone una punta en cada esquina del cuadrado y no deja
+///   ninguna huérfana — es una coincidencia de la geometría, no una propiedad
+///   del algoritmo.
 /// - La escala es una COTA INFERIOR del óptimo (`packing`, NP-hard).
-/// - Sin ríos: en árboles con espina el empaquetado es una RELAJACIÓN y su
-///   escala puede ser OPTIMISTA (`packing`, límite 1).
 /// - Los polígonos activos deben ser convexos: la molécula los exige (Bowers y
 ///   Streinu) y la fractura de Lang §5.2 no está implementada. Un polígono
 ///   cóncavo sale como error de `molecule`, no como un CP silenciosamente malo.
+///
+/// CORRECCIÓN: una versión anterior de este comentario decía que la escala podía
+/// ser OPTIMISTA «por no tener ríos». Es falso, y lo desmiente la cita de Lang
+/// §6.1 que este mismo repositorio tiene en `packing`: la restricción es
+/// `|p_u − p_v| ≥ scale · pathLength(u, v)` para todo par de HOJAS, y
+/// `pathLength` ya recorre las aristas interiores. La anchura de la espina está
+/// contada. El hueco real es el de arriba, no ese.
 pub fn crease_pattern_from_tree(
     tree: &Tree,
     positions: &[Point2<f64>],

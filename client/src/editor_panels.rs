@@ -950,6 +950,14 @@ fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
     ui.weak(format!("Papel actual: {paper:.2} (se usa tal cual para el empaquetado)"));
 
     ui.add_space(6.0);
+    // La frontera REAL, medida y fijada en tests. El semaforo de arriba dice si
+    // el ARBOL es valido; esto dice si el motor sabra convertirlo, que es otra
+    // pregunta y hoy la respuesta es «casi nunca». Callarlo seria vender humo.
+    ui.colored_label(
+        egui::Color32::from_rgb(230, 170, 60),
+        "El diseño automatico esta INCOMPLETO: hoy solo convierte          la estrella de 4 puntas. Los demas arboles fallan con motivo.",
+    );
+    ui.add_space(4.0);
     let generate = ui
         .add_enabled(status.is_ready(), egui::Button::new("Generar patron"))
         .on_hover_text(

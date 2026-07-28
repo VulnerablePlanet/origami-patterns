@@ -1284,6 +1284,34 @@ muerta. La entrada más inocente que existe era la más letal. Guarda tipada
 cuadrados que compartían el riesgo, y un mensaje en el cliente que nombra la
 causa real («no hay nada que plegar») en vez de culpar a la geometría.
 
+COBERTURA REAL DEL DISEÑO AUTOMÁTICO, MEDIDA (`engine/tests/design_coverage_test.rs`):
+
+| Caso | Hoy |
+|------|-----|
+| Estrella 4 puntas, papel cuadrado | funciona |
+| Estrella 3, 5, 6, 7, 8 | FALLA |
+| Árbol con ESPINA (la forma de cualquier animal) | FALLA |
+
+El hueco es `design::active_polygons`: exige que TODA esquina de cara sea una
+hoja. En un empaquetado real las caras también tienen esquinas en las ESQUINAS
+DEL PAPEL sin hoja y en los CRUCES de caminos activos. La estrella de 4 sale
+adelante porque pone una punta en cada esquina del cuadrado y no deja ninguna
+huérfana — coincidencia de la geometría, no propiedad del algoritmo. Tratar esos
+dos casos es el método de Lang §5 de verdad, y es EL trabajo que desbloquea a la
+vez 3..8 puntas y el gecko.
+
+DOS CORRECCIONES a afirmaciones anteriores de este plan y del código:
+
+1. Se anunció que el diseño por empaquetado funcionaba «con 3..8 puntas». Falso:
+   solo la de 4. El test que lo respaldaba probaba exactamente ese caso.
+2. Se declaró un «hito D — ríos» sobre la premisa de que sin ríos la escala sale
+   OPTIMISTA en árboles con espina. Falso, y lo desmiente la cita de Lang §6.1
+   que el propio `packing.rs` tiene: la restricción es
+   `|p_u − p_v| ≥ scale · pathLength(u, v)` para todo par de HOJAS, y
+   `pathLength` ya recorre las aristas interiores — la anchura de la espina está
+   contada. El río es una forma de DIBUJARLA, no una restricción que falte.
+   Los hitos C y D, tal como se nombraron, NO son la descomposición correcta.
+
 LÍMITES DECLARADOS (no son deuda escondida, son la frontera honesta):
 
 - La escala del empaquetado es **cota inferior** del óptimo — el empaquetado

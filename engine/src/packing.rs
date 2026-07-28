@@ -132,13 +132,21 @@
 //!
 //! # Límites declarados
 //!
-//! 1. **No hay ríos.** Las aristas interiores de un árbol de TreeMaker tienen
-//!    ANCHURA y generan restricciones propias (hoja-a-río y río-a-río). Aquí solo
-//!    están las restricciones hoja-a-hoja, que son las que `tree` (5.3) expone.
-//!    Consecuencia honesta: para un árbol cuyas hojas cuelgan todas de UN nodo
-//!    (una estrella) no falta nada; para un árbol con espina, este empaquetado es
-//!    una RELAJACIÓN del de TreeMaker y su escala puede ser optimista respecto
-//!    del modelo completo con ríos.
+//! 1. **No se representan los ríos como objetos.** Las aristas interiores tienen
+//!    ANCHURA y TreeMaker las dibuja como ríos entre los círculos.
+//!
+//!    CORREGIDO (8.10): una versión anterior de este punto añadía que, por eso,
+//!    en un árbol con espina la escala «puede ser optimista». Es FALSO, y lo
+//!    desmiente la cita de Lang §6.1 que está más arriba en este mismo archivo:
+//!    la restricción es `|p_u − p_v| ≥ scale · pathLength(u, v)` para todo par de
+//!    HOJAS, y `pathLength` recorre las aristas interiores. La anchura de la
+//!    espina YA está contada en las restricciones hoja-a-hoja; el río es una
+//!    forma de DIBUJARLA, no una restricción que falte.
+//!
+//!    Lo que sí falta de verdad está en `design`: la subdivisión del papel en
+//!    polígonos activos no sabe tratar las esquinas del papel sin hoja ni los
+//!    cruces de caminos activos. Ver `engine/tests/design_coverage_test.rs`,
+//!    donde la frontera real está medida y fijada.
 //! 2. **Solo papel CUADRADO** `[0, size]²` ([`SquarePaper`]). Lang admite
 //!    cualquier polígono `P′`.
 //! 3. **La escala devuelta es una COTA INFERIOR del óptimo.** Ver arriba: el

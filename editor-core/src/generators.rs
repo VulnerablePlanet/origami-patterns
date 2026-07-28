@@ -199,6 +199,11 @@ pub fn tree_design(legs: usize, leg_length: f64, paper: f64) -> Result<EditorDoc
 /// estrella prefabricada. Que compartan `design_document` no es ahorro de
 /// líneas: es que el camino del motor debe ser UNO, para que el patrón de un
 /// muñeco dibujado y el de la estrella del menú no puedan divergir.
+///
+/// LÍMITE MEDIDO (`engine/tests/design_coverage_test.rs`): hoy solo sale
+/// adelante la estrella de 4 puntas en papel cuadrado. Cualquier otro árbol
+/// falla con un motivo tipado — no produce un patrón malo en silencio, que es lo
+/// único que no se puede permitir.
 pub fn tree_design_from_sketch(
     sketch: &crate::tree_sketch::TreeSketch,
     paper: f64,
