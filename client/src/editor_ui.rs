@@ -1023,7 +1023,8 @@ pub fn edit_current_pattern(
     keys: Res<ButtonInput<KeyCode>>,
     model: Res<crate::app::FoldModelRes>,
     physics: Res<crate::app::PhysicsSessionRes>,
-    mut mode: ResMut<EditorModeRes>,
+    // Derivado de la fase: solo lectura (ver `editor_build`).
+    mode: Res<EditorModeRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
@@ -1085,7 +1086,8 @@ pub fn edit_current_pattern(
 pub fn editor_fold_physics(
     mut actions: MessageReader<UiActionMsg>,
     keys: Res<ButtonInput<KeyCode>>,
-    mut mode: ResMut<EditorModeRes>,
+    // Derivado de la fase: solo lectura (ver `editor_build`).
+    mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     camera: Single<&Projection, With<Camera3d>>,
     mut saved: ResMut<SavedOrbitRes>,
@@ -1297,8 +1299,6 @@ fn to_sketch_point(p: (f64, f64)) -> nalgebra::Point2<f64> {
 /// `tree_sketch` y se testean sin abrir la app.
 #[allow(clippy::too_many_arguments)]
 pub fn editor_tree_input(
-    mode: Res<EditorModeRes>,
-    tool: Res<EditorToolRes>,
     transition: Res<ViewTransitionRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -1441,10 +1441,6 @@ pub fn editor_tool_switch(
         if keys.just_pressed(KeyCode::KeyA) {
             requested = Some(EditorTool::Axiom);
         }
-        // `Shift+T` NO es esta acción: es GENERAR el patrón del árbol, y lo
-        // atiende `editor_design_from_tree`. Sin esta guarda, generar te sacaba
-        // de la herramienta en el mismo golpe de tecla.
-        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
 
         // PLUMA (M/V/X). Antes vivían dentro de `editor_draw_input`, GATEADAS a
         // la herramienta Dibujar: con Seleccionar activa no hacían nada, pero los
@@ -1962,7 +1958,11 @@ pub fn editor_build(
     mut actions: MessageReader<UiActionMsg>,
     document: Res<EditorDocumentRes>,
     camera: Single<&Projection, With<Camera3d>>,
-    mut mode: ResMut<EditorModeRes>,
+    // `Res` y NO `ResMut` a propósito: este flag lo DERIVA
+    // `sync_editor_mode_from_stage` de la fase. Pedirlo mutable seria dejar la
+    // puerta abierta a una segunda fuente de verdad, que es justo lo que el
+    // refactor de fases quito. Ahora lo impide el compilador.
+    mode: Res<EditorModeRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut saved: ResMut<SavedOrbitRes>,
     mut draw_gesture: ResMut<EditorGestureRes>,
