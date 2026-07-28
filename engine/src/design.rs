@@ -191,6 +191,15 @@ pub fn boundary_stub(
     let dir = (pb_pt - pa_pt) / d;
 
     for anchor in 0..tree.node_count() {
+        // El ancla debe ser un nodo INTERIOR. Colgar un stub de una HOJA la
+        // convierte en nodo de grado 2, es decir, le quita una solapa al modelo:
+        // el usuario pidió una punta y se le devolvería un codo. Hoy la
+        // comprobación de validez lo descarta sola —el stub caería demasiado
+        // cerca de esa punta—, pero eso es suerte de la geometría, no una
+        // garantía. Aquí es una garantía.
+        if tree.degree(anchor).is_none_or(|d| d < 2) {
+            continue;
+        }
         // El ancla debe estar EN el camino a→b, o los dos trozos no suman `d`.
         let (Ok(pa), Ok(pb)) = (tree.path_length(na, anchor), tree.path_length(anchor, nb)) else {
             continue;
@@ -216,6 +225,110 @@ pub fn boundary_stub(
     None
 }
 
+/// Añade al árbol los STUBS que hacen falta para que ningún lado del borde
+/// quede con holgura, y devuelve el árbol extendido con sus posiciones.
+///
+/// # Qué pares se fracturan, y por qué solo esos
+///
+/// Los CONSECUTIVOS sobre cada lado del papel, que son exactamente los que
+/// pueden ser lado de un polígono activo apoyado en el borde (es el paso 2 del
+/// algoritmo de Lang: «for each side of the square, let S = leaves on that side
+/// sorted along the side; add edges between successive leaves»).
+///
+/// No se fractura cualquier par con holgura, y la diferencia está MEDIDA: en una
+/// estrella de 6 los pares vecinos del borde dan stub válido y las diagonales
+/// largas lo violarían. Un stub inválido daría un patrón que parece bueno y no
+/// pliega.
+///
+/// # El orden de las posiciones, que es lo que puede romperlo todo
+///
+/// `Tree::leaves()` es `(0..node_count).filter(grado == 1)`: ASCENDENTE por id.
+/// Los nodos nuevos reciben ids ≥ `node_count`, así que se añaden al final; y
+/// como el ancla es siempre INTERIOR, ninguna hoja existente deja de serlo. Por
+/// eso las posiciones extendidas son las viejas seguidas de las de los stubs, y
+/// eso es demostrable, no una esperanza.
+pub fn with_boundary_stubs(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Result<(Tree, Vec<Point2<f64>>), DesignError> {
+    let leaves = tree.leaves();
+    let border_tol = paper_size * CORNER_MATCH_RATIO;
+
+    let mut new_edges: Vec<crate::tree::TreeEdge> = tree.edges().to_vec();
+    let mut new_positions: Vec<Point2<f64>> = positions.to_vec();
+    let mut next_id = tree.node_count();
+
+    // Lado 0: y = 0 | lado 1: x = size | lado 2: y = size | lado 3: x = 0.
+    for side in 0..4 {
+        let mut on_side: Vec<usize> = (0..leaves.len())
+            .filter(|&i| {
+                let p = positions[i];
+                match side {
+                    0 => p.y.abs() <= border_tol,
+                    1 => (p.x - paper_size).abs() <= border_tol,
+                    2 => (p.y - paper_size).abs() <= border_tol,
+                    _ => p.x.abs() <= border_tol,
+                }
+            })
+            .collect();
+        if on_side.len() < 2 {
+            continue;
+        }
+        on_side.sort_by(|&a, &b| {
+            let key = |i: usize| if side % 2 == 0 { positions[i].x } else { positions[i].y };
+            key(a).total_cmp(&key(b))
+        });
+        for w in on_side.windows(2) {
+            let (i, j) = (w[0], w[1]);
+            let Some(stub) = boundary_stub(tree, positions, scale, i, j, tolerance) else {
+                continue; // ya tenso, o no hay stub válido: no se inventa.
+            };
+            new_edges.push(crate::tree::TreeEdge::new(stub.anchor, next_id, stub.length));
+            new_positions.push(stub.position);
+            next_id += 1;
+        }
+    }
+    if next_id == tree.node_count() {
+        // Nada que fracturar: se devuelve el árbol tal cual, sin copia inútil de
+        // significado (el mismo árbol con las mismas posiciones).
+        return Ok((tree.clone(), positions.to_vec()));
+    }
+    let extended = Tree::new(next_id, &new_edges)
+        .map_err(|e| DesignError::Planar(format!("árbol con stubs inválido: {e}")))?;
+    debug_assert_eq!(
+        extended.leaves().len(),
+        new_positions.len(),
+        "el orden de leaves() dejó de ser ascendente por id: el mapeo de posiciones se rompe"
+    );
+    Ok((extended, new_positions))
+}
+
+/// LÍMITE CONOCIDO de esta extracción, diagnosticado y no resuelto (8.10)
+/// ------------------------------------------------------------------
+///
+/// La subdivisión se construye planarizando contra el CUADRADO COMPLETO y
+/// descartando los caminos activos que caen sobre el borde (`on_paper_border`);
+/// se descartan porque chocan con el contorno que `planarize` ya pone.
+///
+/// Ese descarte tiene una consecuencia que rompe la fractura de borde: un stub
+/// insertado en un lado del papel solo tiene caminos activos HACIA SUS VECINAS
+/// DEL BORDE, que son justo los que se descartan. El stub queda en el árbol pero
+/// nunca llega a ser vértice de la subdivisión, así que el lado con holgura
+/// sigue ahí y la molécula lo rechaza igual. Medido en la estrella de 6.
+///
+/// Lo que dice la literatura (paso 2 del algoritmo de Lang) es construir el
+/// grafo SOLO con las hojas: caminos activos MÁS las aristas de borde entre
+/// hojas consecutivas de cada lado, y sacar las caras de ahí. Sin contorno de
+/// papel en el grafo no hay conflicto que esquivar, y el stub es un vértice más.
+///
+/// Eso pide un recorrido de caras propio (half-edge, giro a la derecha) sobre un
+/// grafo plano cualquiera, en vez de reutilizar `planarize`. Es la pieza que
+/// falta, y va aparte precisamente por eso: alimenta a la molécula, que produce
+/// el patrón que alguien va a plegar.
+///
 /// Extrae los POLÍGONOS ACTIVOS de un empaquetado: las caras en que los caminos
 /// tensos parten el papel, cada una con el nodo del árbol de cada esquina.
 ///
@@ -354,6 +467,13 @@ pub fn crease_pattern_from_tree(
     paper_size: f64,
     tolerance: f64,
 ) -> Result<CreasePattern, DesignError> {
+    // FRACTURA de borde ANTES de extraer los polígonos: los lados del papel con
+    // holgura se parten con un stub y quedan tensos, que es lo que la molécula
+    // exige. Sin esto la molécula rechaza el polígono con `BoundaryPathNotActive`
+    // y el diseño entero se cae por una holgura que es GEOMETRÍA, no un fallo.
+    let (tree, positions) = with_boundary_stubs(tree, positions, scale, paper_size, tolerance)?;
+    let (tree, positions) = (&tree, &positions[..]);
+
     let polygons = active_polygons(tree, positions, scale, paper_size, tolerance)?;
     let mut segments: Vec<Segment> = Vec::new();
     for poly in &polygons {
