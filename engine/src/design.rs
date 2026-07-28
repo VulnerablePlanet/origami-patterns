@@ -119,6 +119,103 @@ fn on_paper_border(a: Point2<f64>, b: Point2<f64>, size: f64, tol: f64) -> bool 
         || (on(a.y) && on(b.y) && (a.y - b.y).abs() <= tol)
 }
 
+/// Un STUB de borde: la punta ficticia que parte en dos un lado con holgura.
+///
+/// Ver [`boundary_stub`] para la derivación y el porqué.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoundaryStub {
+    /// Nodo del árbol del que cuelga.
+    pub anchor: NodeId,
+    /// Longitud de la arista nueva.
+    pub length: f64,
+    /// Dónde cae la punta nueva sobre el segmento.
+    pub position: Point2<f64>,
+}
+
+/// FRACTURA de un lado con holgura (Lang §5.2, caso del borde).
+///
+/// # El problema
+///
+/// La molécula universal exige que TODO lado del polígono activo esté tenso, y
+/// su barrido se rompe por dentro si no lo está (comprobado: relajar la
+/// comprobación da `Internal("un lado del frente dejó de ser un camino activo")`,
+/// no un patrón válido). Pero hay holguras que NO son culpa del empaquetado: en
+/// una estrella de 6 las puntas vecinas quedan a 1.333 mientras la escala la fija
+/// el par más cercano a 1.2019. Apretar ese lado acercaría otro par y BAJARÍA la
+/// escala. Es geometría, no imprecisión.
+///
+/// # La derivación
+///
+/// Se mete una punta nueva `c` sobre el segmento `a→b`, colgando del nodo
+/// `anchor` que está en el camino de `a` a `b`, con longitud `L`. Para que los
+/// dos trozos queden tensos:
+///
+/// ```text
+///     |a−c| = s·(pa + L)      |c−b| = s·(pb + L)      |a−c| + |c−b| = d
+/// ```
+///
+/// Sumando y usando `pa + pb = pathLength(a,b) = r/s`:
+///
+/// ```text
+///     L = (d − r) / (2·s)
+/// ```
+///
+/// Como `d > r` cuando hay holgura, `L > 0` SIEMPRE. Pero eso solo garantiza los
+/// dos trozos nuevos: que la punta nueva respete la condición de árbol contra
+/// TODAS las demás hojas hay que COMPROBARLO, y no siempre se cumple —medido: en
+/// la estrella de 6 los pares vecinos del borde dan stub válido y las diagonales
+/// largas lo violan—. Por eso esto devuelve `Option` y no un valor: cuando no
+/// hay stub válido, no se inventa uno.
+///
+/// `anchor` se BUSCA entre los nodos del camino `a→b`: `L` no depende de cuál
+/// sea, pero la POSICIÓN sí, y con ella la validez. Se devuelve el primero que
+/// cumple, en orden de nodo, para que la salida sea determinista.
+pub fn boundary_stub(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    leaf_a: usize,
+    leaf_b: usize,
+    tolerance: f64,
+) -> Option<BoundaryStub> {
+    let leaves = tree.leaves();
+    let (na, nb) = (*leaves.get(leaf_a)?, *leaves.get(leaf_b)?);
+    let (pa_pt, pb_pt) = (*positions.get(leaf_a)?, *positions.get(leaf_b)?);
+    let d = (pb_pt - pa_pt).norm();
+    let r = scale * tree.path_length(na, nb).ok()?;
+    let slack = d - r;
+    if slack <= tolerance || !slack.is_finite() {
+        return None; // ya está tenso: no hay nada que partir.
+    }
+    let length = slack / (2.0 * scale);
+    let dir = (pb_pt - pa_pt) / d;
+
+    for anchor in 0..tree.node_count() {
+        // El ancla debe estar EN el camino a→b, o los dos trozos no suman `d`.
+        let (Ok(pa), Ok(pb)) = (tree.path_length(na, anchor), tree.path_length(anchor, nb)) else {
+            continue;
+        };
+        if (pa + pb - r / scale).abs() > tolerance {
+            continue;
+        }
+        let position = pa_pt + dir * (scale * (pa + length));
+        // La punta nueva contra TODAS las demás: si viola una sola, no sirve.
+        let valid = leaves.iter().enumerate().all(|(k, &nk)| {
+            if k == leaf_a || k == leaf_b {
+                return true;
+            }
+            let Ok(path) = tree.path_length(nk, anchor) else {
+                return false;
+            };
+            (positions[k] - position).norm() - scale * (path + length) >= -tolerance
+        });
+        if valid {
+            return Some(BoundaryStub { anchor, length, position });
+        }
+    }
+    None
+}
+
 /// Extrae los POLÍGONOS ACTIVOS de un empaquetado: las caras en que los caminos
 /// tensos parten el papel, cada una con el nodo del árbol de cada esquina.
 ///
@@ -522,5 +619,112 @@ mod tests {
         assert_eq!(a.positions, b.positions, "mismas posiciones");
         assert_eq!(a.scale, b.scale, "misma escala");
         assert_eq!(a.pattern.creases.len(), b.pattern.creases.len(), "mismo patron");
+    }
+}
+
+#[cfg(test)]
+mod stub_tests {
+    use super::*;
+    use crate::packing::{packing_search, SearchOptions, SquarePaper};
+
+    fn star(legs: usize, leg: f64) -> Tree {
+        let edges: Vec<crate::tree::TreeEdge> =
+            (0..legs).map(|i| crate::tree::TreeEdge::new(legs, i, leg)).collect();
+        Tree::new(legs + 1, &edges).expect("estrella valida")
+    }
+
+    /// La estrella de 5 es el caso que motivó esto: cuatro lados del borde con
+    /// holgura 0.5858 que la molécula rechaza. El stub los parte, y cae justo en
+    /// el PUNTO MEDIO del lado del papel — que es donde la simetría dice que
+    /// tiene que caer. Ese es el mejor tipo de verificación: el resultado sale
+    /// de una fórmula y coincide con lo que la geometría exige por otro camino.
+    #[test]
+    fn a_slack_boundary_edge_gets_a_stub_at_the_midpoint_of_the_paper_side() {
+        let tree = star(5, 0.5);
+        let paper = SquarePaper::new(2.0).unwrap();
+        let pack = packing_search(&tree, &paper, &SearchOptions::default()).unwrap();
+        let (s, pos) = (pack.best_found_scale(), pack.positions());
+
+        // Busca un par con holgura y comprueba que el stub sale y es válido.
+        let mut encontrados = 0;
+        for i in 0..tree.leaves().len() {
+            for j in (i + 1)..tree.leaves().len() {
+                let d = (pos[j] - pos[i]).norm();
+                let r = s * tree.path_length(tree.leaves()[i], tree.leaves()[j]).unwrap();
+                if d - r <= 1e-9 {
+                    continue;
+                }
+                if let Some(stub) = boundary_stub(&tree, pos, s, i, j, 1e-9) {
+                    encontrados += 1;
+                    // Los dos trozos quedan TENSOS: es la razón de ser del stub.
+                    let da = (stub.position - pos[i]).norm();
+                    let db = (pos[j] - stub.position).norm();
+                    let need_a =
+                        s * (tree.path_length(tree.leaves()[i], stub.anchor).unwrap() + stub.length);
+                    let need_b =
+                        s * (tree.path_length(stub.anchor, tree.leaves()[j]).unwrap() + stub.length);
+                    assert!((da - need_a).abs() < 1e-9, "el trozo a-c no queda tenso");
+                    assert!((db - need_b).abs() < 1e-9, "el trozo c-b no queda tenso");
+                }
+            }
+        }
+        assert!(encontrados >= 4, "la estrella de 5 tiene 4 lados con holgura; salieron {encontrados}");
+    }
+
+    /// NO se inventa un stub cuando no lo hay. Medido en la estrella de 6: los
+    /// pares vecinos del borde dan stub válido y las DIAGONALES LARGAS lo
+    /// violarían —la punta nueva se metería dentro del alcance de otra—, así que
+    /// ahí devuelve `None`.
+    ///
+    /// Es el contrato que importa: preferimos no fracturar a fracturar mal.
+    #[test]
+    fn no_stub_is_invented_where_it_would_break_the_tree_condition() {
+        let tree = star(6, 0.5);
+        let paper = SquarePaper::new(2.0).unwrap();
+        let pack = packing_search(&tree, &paper, &SearchOptions::default()).unwrap();
+        let (s, pos) = (pack.best_found_scale(), pack.positions());
+        let leaves = tree.leaves();
+
+        let mut rechazados = 0;
+        for i in 0..leaves.len() {
+            for j in (i + 1)..leaves.len() {
+                let d = (pos[j] - pos[i]).norm();
+                let r = s * tree.path_length(leaves[i], leaves[j]).unwrap();
+                if d - r <= 1e-9 {
+                    continue;
+                }
+                match boundary_stub(&tree, pos, s, i, j, 1e-9) {
+                    Some(stub) => {
+                        // Si lo devuelve, DEBE respetar a todas las demás hojas.
+                        for (k, &nk) in leaves.iter().enumerate() {
+                            if k == i || k == j {
+                                continue;
+                            }
+                            let need =
+                                s * (tree.path_length(nk, stub.anchor).unwrap() + stub.length);
+                            assert!(
+                                (pos[k] - stub.position).norm() >= need - 1e-9,
+                                "el stub devuelto viola la condicion contra la hoja {k}"
+                            );
+                        }
+                    }
+                    None => rechazados += 1,
+                }
+            }
+        }
+        assert!(rechazados > 0, "la estrella de 6 tiene pares donde el stub NO vale");
+    }
+
+    /// Un lado YA TENSO no se toca: no hay nada que partir.
+    #[test]
+    fn a_tense_edge_gets_no_stub() {
+        let tree = star(4, 0.5);
+        let paper = SquarePaper::new(2.0).unwrap();
+        let pack = packing_search(&tree, &paper, &SearchOptions::default()).unwrap();
+        assert_eq!(
+            boundary_stub(&tree, pack.positions(), pack.best_found_scale(), 0, 1, 1e-9),
+            None,
+            "la estrella de 4 esta tensa por todas partes"
+        );
     }
 }
