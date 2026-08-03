@@ -236,6 +236,53 @@ pub fn bar_hinge_solve(
         seed[c] = SEED_FOLD * branch_sign(cp.creases[c].target_fold_angle);
     }
 
+    // BUG-001, LA PARTE QUE SIGUE ABIERTA — y tres caminos ya descartados.
+    //
+    // Lo que se arregló aquí (más abajo) es que la semilla se proyecte a la
+    // variedad antes de medir el rango. Lo que NO está arreglado es la elección
+    // de RAMA: el estado plano es un punto de bifurcación, y la rama del PLIEGUE
+    // SIMPLE —doblar por una línea y dejar el resto quieto— es un movimiento
+    // rígido legítimo del papel que este solver acaba eligiendo casi siempre.
+    // Contando pliegues que llegan a doblarse de verdad en la trayectoria que
+    // sale: 2 de 4 en un Miura 2×2, 3 de 12 en un 3×3, 4 de 24 en un 4×4.
+    //
+    // El coste es concreto: `physics::rigid_trajectory` mide eso y RECHAZA la
+    // trayectoria, así que esos patrones caen al plegado por física —aproximado,
+    // con un 6–14 % de deformación— pudiendo plegarse exactos.
+    //
+    // # Lo probado y MEDIDO que no sirve
+    //
+    // 1. **Tirón tangencial hacia la intención al proyectar la semilla**: sumar
+    //    a la corrección normal la parte del deseo que vive en el núcleo, para
+    //    empujar hacia «todos los pliegues doblados como se dibujaron». No
+    //    cambia de rama y además ROMPE casos que funcionaban (el waterbomb 1×1
+    //    baja de 4/4 a 2/4; un Miura 3×3 de libro pasa de 1 GDL a 2). Las ramas
+    //    solo se tocan EN EL PLANO: una vez fuera, no se salta de una a otra
+    //    moviéndose por la variedad.
+    //
+    // 2. **Arrancar la continuación desde los objetivos declarados** en vez de
+    //    desde el modo de mecanismo, para que el primer paso apunte a la rama
+    //    del dibujo. Mismos números exactos: 3/12 y 4/24.
+    //
+    // 3. **Proyectar la dirección declarada sobre el núcleo del Jacobiano EN EL
+    //    ESTADO PLANO** —que es donde conviven todas las ramas— y usar eso como
+    //    modo. Mismos números exactos otra vez.
+    //
+    // Que los tres den lo MISMO es el dato que importa: la continuación
+    // converge al mismo sitio venga de donde venga. O sea que la rama no la
+    // decide el arranque sino el Newton de cada paso, que con la conductora
+    // fijada resuelve por mínimos cuadrados y se queda con la solución de NORMA
+    // MÍNIMA — la que deja pequeños los demás ángulos.
+    //
+    // # Por dónde iría
+    //
+    // Por regularizar ese Newton: en vez de minimizar solo el residuo de cierre,
+    // minimizar `‖g‖² + λ‖x − x_deseado‖²` con `x_deseado` proporcional a los
+    // objetivos. Eso sí cambia a qué solución converge cada paso, que es donde
+    // está el problema. No se ha intentado.
+    //
+    // ---
+    //
     // BUG-001: la semilla cruda está FUERA de la variedad de restricciones y
     // el núcleo de J^T·J medido ahí sale contaminado por el segundo modo de la
     // bifurcación plana, lo que puede elegir una conductora de la rama de
