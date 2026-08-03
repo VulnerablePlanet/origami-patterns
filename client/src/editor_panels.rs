@@ -653,6 +653,24 @@ fn color_legend(ui: &mut egui::Ui) {
         item(ui, (140, 140, 148), "Ref.");
         item(ui, (64, 217, 102), "Selección");
     });
+    // Los MARCADORES de vértice, que hasta ahora no estaban en ninguna leyenda:
+    // aparecían bolas de colores en el lienzo sin decir qué eran.
+    //
+    // Y dicen algo MUY distinto de lo que su color sugiere. Kawasaki y Maekawa
+    // son las condiciones para APLANAR el papel del todo, no para doblarlo: un
+    // vértice que las incumple se pliega en 3D perfectamente (comprobado contra
+    // el solver rígido, que resuelve esos casos), solo que no se dejará aplastar
+    // del todo. Por eso el texto habla de aplanar y no de errores: aquí no hay
+    // nada roto que arreglar, hay una propiedad del dibujo que conviene conocer.
+    ui.add_space(4.0);
+    ui.label("Vértices");
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        item(ui, (64, 184, 89), "Se aplana");
+        item(ui, (255, 153, 26), "No del todo");
+        item(ui, (242, 38, 26), "Ángulos desiguales");
+    });
+    ui.weak("Ninguno impide plegar en 3D: describen si el vértice puede APLANARSE.");
 }
 
 /// Panel de PAPEL (7.0): forma (cuadrado/rectángulo) y tamaño. Aplicar recorta

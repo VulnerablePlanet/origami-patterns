@@ -1298,6 +1298,14 @@ fn physics_mode_toggle(
     }
 }
 
+/// Pasos de física por frame MIENTRAS SE RELAJA (no animando: ver
+/// `sync_physics_mesh`). Con el presupuesto del engine
+/// (`RELAX_STEPS_AFTER_CHANGE = 90`), ocho pasos lo agotan en unos 11 frames —
+/// menos de dos décimas—, que es el umbral por debajo del cual un mando se
+/// siente inmediato. Subirlo más no mejora la sensación y sí el coste por frame
+/// en patrones grandes, donde cada paso lleva XPBD y detección continua.
+const PHYSICS_STEPS_PER_FRAME: usize = 8;
+
 /// Si hay sesión física activa, avanza un frame y vuelca sus posiciones en la
 /// malla del papel. Reusa la triangulación de la malla de colisión de la sesión
 /// y el mismo `build_mesh_buffers` del render rígido — Bevy solo adapta.
@@ -1314,7 +1322,27 @@ fn sync_physics_mesh(
     // temblando y quemando CPU). Pero la malla se escribe IGUAL: es el único
     // system que la gobierna mientras la sesión existe, y saltárselo dejaba el
     // asset a merced del modelo rígido.
-    if !sess.is_settled() {
+    //
+    // VARIOS pasos por frame, no uno, y en los DOS casos:
+    //
+    // - RELAJANDO (el usuario acaba de mover el mando): mover el mando repone un
+    //   presupuesto de `RELAX_STEPS_AFTER_CHANGE` (90) pasos; a un paso por frame
+    //   eso son 90 frames —segundo y medio— hasta que el papel adopta la forma
+    //   nueva, y arrastrando el mando el presupuesto se repone antes de agotarse,
+    //   así que la forma no llegaba NUNCA. El mando parecía muerto.
+    //
+    // - ANIMANDO: los mismos ocho, porque el ritmo NO lo fija este bucle. El
+    //   engine avanza el objetivo una vez cada `RELAX_PER_ADVANCE` (8) pasos y
+    //   relaja en los demás, así que ocho pasos por frame dejan el objetivo
+    //   avanzando una vez por frame: exactamente el ritmo que promete
+    //   `FOLD_RATE_PER_SECOND`, con siete pasos de relajación de propina. Esos
+    //   siete son los que quitan la TURBULENCIA — un intento anterior de
+    //   arreglarlo bajando esto a un paso conservaba el ritmo y conservaba
+    //   también la turbulencia, porque atacaba el síntoma equivocado.
+    for _ in 0..PHYSICS_STEPS_PER_FRAME {
+        if sess.is_settled() {
+            break;
+        }
         sess.step();
     }
     let positions: Vec<Vec3> = sess
@@ -1589,10 +1617,23 @@ fn camera_input(
     selection: Res<SelectionRes>,
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
+    ui_hover: Res<ui::UiHoverRes>,
 ) {
     // Fuera de la vista 3D asentada la cámara la conduce `view_toggle`
     // (cenital fija en 2D, interpolada durante la transición).
     if !transition.0.is_settled_3d() {
+        return;
+    }
+    // El ratón sobre la INTERFAZ es de la interfaz, no de la cámara. Sin esto,
+    // arrastrar el slider de plegado orbitaba el papel A LA VEZ que movía el
+    // mando: el síntoma era «muevo el indicador y el papel rueda», y la rotación
+    // no venía de la física —el centro de masa no se mueve— sino de aquí.
+    //
+    // `UiHoverRes` existe justamente para esto y lo respetan todos los systems
+    // de interacción del editor 2D; este se lo había saltado. `wants_pointer_input`
+    // cubre además el arrastre que EMPIEZA sobre el slider y sale de su área,
+    // que es el gesto natural al mover el mando de lado a lado.
+    if ui_hover.0 {
         return;
     }
     let (camera, camera_transform, projection) = *camera;
@@ -1811,8 +1852,13 @@ fn draw_overlay(
     highlight: Res<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
     editor_mode: Res<EditorModeRes>,
+    camera: Single<&GlobalTransform, With<Camera3d>>,
     mut gizmos: Gizmos,
 ) {
+    // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
+    // empatar en profundidad con la superficie sobre la que viven. Ver
+    // `fold_model::toward_eye`.
+    let eye = camera.translation();
     // Con el MODO EDITOR activo (4.1) el overlay del documento plegable se
     // suprime entero (creases, vértices, slider): la escena es la del editor
     // (`editor_ui::draw_editor` — papel del sketch, rejilla y trazos).
@@ -1834,7 +1880,11 @@ fn draw_overlay(
         for crease in &view.cp.creases {
             if let Some(base) = fold_model::crease_base_color(crease.assignment) {
                 let color = crease_color(base, false, false);
-                gizmos.line(positions[crease.v0], positions[crease.v1], color);
+                gizmos.line(
+                    fold_model::toward_eye(positions[crease.v0], eye),
+                    fold_model::toward_eye(positions[crease.v1], eye),
+                    color,
+                );
             }
         }
         return;
@@ -1852,7 +1902,11 @@ fn draw_overlay(
         let hovered = selection.0.hovered() == Some(target);
         let selected = selection.0.is_selected(target);
         let color = crease_color(base, hovered, selected);
-        gizmos.line(positions[crease.v0], positions[crease.v1], color);
+        gizmos.line(
+            fold_model::toward_eye(positions[crease.v0], eye),
+            fold_model::toward_eye(positions[crease.v1], eye),
+            color,
+        );
     }
     for (i, p) in positions.iter().enumerate() {
         let target = PickTarget::Vertex(i);

@@ -16,7 +16,7 @@
 //!
 //! Puro: sin ECS ni ventana, testeable headless.
 
-use crate::camera_controller::{OrbitState, MAX_PITCH};
+use crate::camera_controller::{lerp_angle, OrbitState, TOP_DOWN_PITCH};
 use bevy::math::Vec3;
 use engine::cp::CreasePattern;
 
@@ -162,7 +162,7 @@ pub fn blend_positions(three_d: &[Vec3], two_d: &[Vec3], blend: f64) -> Vec<Vec3
 /// el tope, mirando el papel desde arriba), conservando el yaw dado para que
 /// la transición no dé un giro innecesario.
 pub fn top_down_orbit(layout: &[Vec3], yaw: f32, fov_y: f32, aspect: f32) -> OrbitState {
-    let mut orbit = OrbitState { yaw, pitch: -MAX_PITCH, ..OrbitState::default() };
+    let mut orbit = OrbitState { yaw, pitch: TOP_DOWN_PITCH, ..OrbitState::default() };
     orbit.frame_points(layout, fov_y, aspect, 0.5);
     orbit
 }
@@ -232,7 +232,7 @@ pub fn editor_top_down_orbit(
             0.0,
             free.center_offset.1 * 2.0 * world_h,
         );
-    OrbitState { target, yaw: rotation, pitch: -MAX_PITCH, distance }
+    OrbitState { target, yaw: rotation, pitch: TOP_DOWN_PITCH, distance }
 }
 
 /// Mezcla dos estados de cámara orbital con el mismo contrato de extremos
@@ -248,8 +248,12 @@ pub fn blend_orbit(a: &OrbitState, b: &OrbitState, blend: f64) -> OrbitState {
     let t = blend as f32;
     OrbitState {
         target: a.target.lerp(b.target, t),
-        yaw: a.yaw + (b.yaw - a.yaw) * t,
-        pitch: a.pitch + (b.pitch - a.pitch) * t,
+        // Por el arco CORTO. Desde que el pitch se envuelve en vez de recortarse
+        // (la cámara da la vuelta entera), dos orientaciones vecinas pueden caer
+        // en extremos opuestos del rango: interpolarlas linealmente metería una
+        // vuelta completa gratis en la transición 2D↔3D.
+        yaw: lerp_angle(a.yaw, b.yaw, t),
+        pitch: lerp_angle(a.pitch, b.pitch, t),
         distance: a.distance + (b.distance - a.distance) * t,
     }
 }
@@ -276,7 +280,7 @@ mod tests {
         }
         // El mismo contrato para la cámara.
         let a = OrbitState { yaw: 0.7, pitch: -0.4, distance: 6.0, ..OrbitState::default() };
-        let b = OrbitState { yaw: 0.0, pitch: -MAX_PITCH, distance: 4.0, ..OrbitState::default() };
+        let b = OrbitState { yaw: 0.0, pitch: TOP_DOWN_PITCH, distance: 4.0, ..OrbitState::default() };
         assert_eq!(blend_orbit(&a, &b, 0.0), a, "la cámara 3D se restaura bit a bit");
         assert_eq!(blend_orbit(&a, &b, 1.0), b);
     }
@@ -416,7 +420,7 @@ mod tests {
         let model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
         let layout = flat_layout_positions(&model.cp);
         let orbit = top_down_orbit(&layout, 0.6, std::f32::consts::FRAC_PI_4, 16.0 / 9.0);
-        assert_eq!(orbit.pitch, -MAX_PITCH, "vista cenital");
+        assert_eq!(orbit.pitch, TOP_DOWN_PITCH, "vista cenital, ahora perpendicular EXACTA");
         assert_eq!(orbit.yaw, 0.6, "conserva el yaw para no girar de más");
         let (min, max) = crate::camera_controller::aabb(&layout).unwrap();
         let center = (min + max) * 0.5;
@@ -440,7 +444,7 @@ mod tests {
     fn editor_orbit_is_axis_aligned_and_top_down() {
         let orbit = editor_top_down_orbit(Vec3::new(1.0, 0.0, 1.0), 1.1, 0.0, FOV, 16.0 / 9.0, FreeArea::default());
         assert_eq!(orbit.yaw, 0.0, "por defecto el papel no sale girado");
-        assert_eq!(orbit.pitch, -MAX_PITCH, "vista cenital");
+        assert_eq!(orbit.pitch, TOP_DOWN_PITCH, "vista cenital, ahora perpendicular EXACTA");
         assert!(orbit.eye().y > 0.0, "la cámara mira desde arriba");
     }
 

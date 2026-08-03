@@ -111,9 +111,10 @@ const ROTATE_HANDLE_PX: f32 = 18.0;
 /// Tolerancia (fracción del lado) para considerar que un trazo yace SOBRE el
 /// borde del papel y por tanto no es un pliegue.
 const BORDER_OVERLAP_RATIO: f64 = 1e-6;
-/// Pitch con el que se entra al 3D tras plegar: una vista en escorzo, LEJOS del
-/// tope de ±MAX_PITCH, para que el arrastre pueda girar hacia ambos lados desde
-/// el primer momento.
+/// Pitch con el que se entra al 3D tras plegar: una vista en escorzo, que
+/// enseña el relieve del plegado de un vistazo. Desde que la órbita da la vuelta
+/// entera ya no hay ningún tope del que alejarse; se conserva porque una vista
+/// en escorzo sigue siendo la que mejor lee un papel doblado.
 const DEFAULT_FOLDED_PITCH: f32 = -0.6;
 /// Separación del tirador respecto a la esquina del papel, como fracción de la
 /// semiextensión de la vista (fuera de la hoja, para no tapar el dibujo).
@@ -1130,9 +1131,8 @@ pub fn editor_fold_physics(
         Ok(s) => {
             // Reencuadre diferido, igual que «Simular en 3D»: `view_toggle`
             // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
-            // con la órbita CENITAL del editor, cuyo pitch ya está en el tope
-            // (±MAX_PITCH): media carrera del arrastre no hacía nada y parecía
-            // que no se podía girar el papel del todo.
+            // con la órbita CENITAL del editor, mirando el papel a plomo: se
+            // entra al 3D sin ver nada del relieve.
             let (fov_y, aspect) = perspective_params(&camera);
             let folded: Vec<Vec3> = s
                 .positions()
@@ -1143,15 +1143,19 @@ pub fn editor_fold_physics(
             framed.pitch = DEFAULT_FOLDED_PITCH;
             framed.frame_points(&folded, fov_y, aspect, 0.5);
             saved.0 = Some(framed);
-            // Maekawa es un AVISO (ADR-0001), no un veto: la física pliega
-            // igual. Pero si se incumple NO EXISTE plegado plano, así que el
-            // resultado saldrá distorsionado y el solver no convergerá — hay que
-            // decirlo ANTES de que el usuario vea un papel desgarrado y piense
-            // que la herramienta está rota.
+            // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
+            // para que se lea como lo que es. El anterior empezaba por «Plegado
+            // APROXIMADO» y hablaba del teorema antes que del papel; leído desde
+            // el otro lado sonaba a «esto ha salido mal», cuando lo que dice es
+            // que la figura no se dejará aplastar del todo. El plegado en 3D
+            // funciona igual — medido: vértices que violan Maekawa los resuelve
+            // `bar_hinge_solve` con trayectoria completa.
             let maekawa = report.maekawa_violations.first();
             feedback.0 = match maekawa {
                 Some(v) => BuildFeedback::Warning(format!(
-                    "Plegado APROXIMADO: un vertice junta {}M/{}V, y Maekawa exige                      diferencia 2 para que un vertice pliegue PLANO. El papel se                      pliega igual, pero no se aplanara del todo.",
+                    "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
+                     {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
+                     propiedad de tu dibujo, no un fallo.",
                     v.mountains, v.valleys
                 )),
                 None => BuildFeedback::Idle,
@@ -1192,6 +1196,7 @@ pub fn editor_design_from_tree(
     mut selection: ResMut<EditorSelectionRes>,
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
+    mut stage: ResMut<EditorStageRes>,
 ) {
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     let by_key = shift && keys.just_pressed(KeyCode::KeyT);
@@ -1211,6 +1216,12 @@ pub fn editor_design_from_tree(
                 &mut view,
                 &mut feedback,
             );
+            // Y se SALE de la fase árbol, por el mismo motivo que un generador:
+            // traer un patrón al editor es ir a ajustarlo. Sin esto el patrón
+            // recién nacido aparecía atenuado y sin ratón —la fase árbol quita
+            // el ratón a lo que atenúa— y parecía que no hubiera pasado nada.
+            // Los dos caminos que producen un patrón deben terminar igual.
+            stage.0.go(DesignStage::Pattern);
         }
         // El diseño puede fallar por motivos REALES y declarados —el
         // empaquetado no cabe, un polígono activo no es convexo—, no por un
@@ -2341,10 +2352,18 @@ pub fn draw_editor(
         gizmos.line(corners[i], corners[(i + 1) % corners.len()], outline_color);
     }
     // Overlay por vértice interior (los de borde no llevan marcador: los
-    // teoremas no aplican ahí). Rojo primero: Kawasaki es el fallo DURO y
-    // manda sobre cualquier otro. Ámbar cubre "no pliega plano con esta
-    // asignación", sea por Maekawa o por Big-Little-Big/crimp (5.1): ambos
-    // son la misma noticia para el usuario y el mismo Warning del ADR-0001.
+    // teoremas no aplican ahí).
+    //
+    // OJO a lo que estos marcadores NO significan, porque el color engaña: un
+    // vértice rojo NO impide plegar el papel en 3D. Kawasaki y Maekawa son las
+    // condiciones para APLANARLO del todo. Está medido: cuatro vértices
+    // dibujados a mano —dos violando Kawasaki, uno violando Maekawa— los
+    // resuelve `bar_hinge_solve` con 1 grado de libertad y trayectoria completa.
+    // Se pliegan; lo que no harán es aplastarse.
+    //
+    // El orden se mantiene (Kawasaki primero) porque un vértice con los ángulos
+    // desiguales es la noticia más informativa de las dos, no porque sea "más
+    // grave". La leyenda del panel lo explica en palabras.
     for marker in live.state.markers() {
         let (radius, color) = if !marker.kawasaki_ok {
             (MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR)
