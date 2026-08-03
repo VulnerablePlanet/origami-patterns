@@ -204,6 +204,8 @@ use engine::physics::{quasi_static_solve, QuasiStaticParams};
 
 const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
 const SINGLE_VERTEX_MIURA: &str = include_str!("fixtures/single_vertex_miura.json");
+/// Patrón SIN trayectoria rígida: el camino que se pliega por física.
+const NON_RIGID: &str = include_str!("fixtures/non_rigid.json");
 
 /// Gradiente por diferencias finitas centrales de una energía dada como función
 /// de las posiciones — el oráculo independiente del gradiente analítico.
@@ -1613,7 +1615,10 @@ fn the_precomputed_trajectory_folds_every_crease_the_way_it_was_drawn() {
 #[test]
 fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
     use engine::physics::PhysicsSession;
-    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    // Un patrón SIN trayectoria rígida, que es el que se construye a trozos: los
+    // que sí la tienen la adoptan entera al construir la sesión y no tendrían
+    // nada que terminar, con lo que este test pasaría sin comprobar nada.
+    let cp = CreasePattern::from_json_str(NON_RIGID).unwrap();
     let mut s =
         PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
             .unwrap();
@@ -1656,7 +1661,8 @@ fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
 #[test]
 fn while_the_trajectory_is_being_built_the_paper_still_obeys_the_indicator() {
     use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
-    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    // SIN trayectoria rígida: si no, no hay construcción que observar.
+    let cp = CreasePattern::from_json_str(NON_RIGID).unwrap();
     let mut s =
         PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
             .unwrap();
@@ -1667,16 +1673,23 @@ fn while_the_trajectory_is_being_built_the_paper_still_obeys_the_indicator() {
             .map(|h| dihedral_angle(s.positions(), h.i, h.j, h.flap_a, h.flap_b).abs())
             .sum()
     };
-    // Con el mando a cero, el papel se queda plano por mucho que por dentro se
-    // este calculando el recorrido entero.
+    // Con el mando a cero, el papel se QUEDA DONDE ESTA por mucho que por dentro
+    // se este calculando el recorrido entero.
+    //
+    // Se compara contra su propio punto de partida y no contra cero: este
+    // fixture no esta plano ni al principio —sus caras se solapan, y eso hace
+    // que dos bisagras midan +-pi con el papel sin doblar—, asi que un umbral
+    // absoluto no diria nada. Lo que se vigila es que NO SE MUEVA.
     s.set_fold_progress(0.0);
+    let partida = plegado(&s);
     while !s.trajectory_is_ready() {
         s.step();
+        let ahora = plegado(&s);
         assert!(
-            plegado(&s) < 0.1,
-            "con el mando a cero el papel se ha doblado {:.3} rad mientras se \
-             calculaba el recorrido: el constructor esta moviendo la geometria VISIBLE",
-            plegado(&s)
+            (ahora - partida).abs() < 0.1,
+            "con el mando a cero el papel ha pasado de {partida:.3} a {ahora:.3} rad de \
+             plegado mientras se calculaba el recorrido: el constructor esta moviendo la \
+             geometria VISIBLE"
         );
     }
 }

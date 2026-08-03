@@ -11,11 +11,29 @@ use editor_core::generators;
 use engine::cp::CreasePattern;
 use engine::physics::{Material, PhysicsParams, PhysicsSession, DISTORTION_WARNING};
 
+/// Patrones de UN vértice interior, que son los que hoy conservan su trayectoria
+/// rígida: ver la guarda `rigid_trajectory_folds_it` del motor.
+const SINGLE_VERTEX_MIURA: &str =
+    include_str!("../../engine/tests/fixtures/single_vertex_miura.json");
+const MIURA_3X3_FIXTURE: &str = include_str!("../../engine/tests/fixtures/miura_3x3.json");
+
+/// Deformación por el camino que sigue la APLICACIÓN: se construye la sesión y
+/// se la deja terminar su recorrido, sea el rígido o el de física.
+///
+/// Aquí había un `precompute_trajectory(120)`, que fuerza el camino de física y
+/// se salta el enrutado. Medía, por tanto, algo que la aplicación ya no hace —y
+/// daba verde igual, que es lo peligroso de un test que no ejercita el camino
+/// real.
 fn distorsion(cp: &CreasePattern) -> f64 {
     let mut s =
         PhysicsSession::folded_from_pattern(cp, &PhysicsParams::default(), Material::default())
             .expect("la sesión de física debe arrancar");
-    s.precompute_trajectory(120);
+    let mut pasos = 0;
+    while !s.trajectory_is_ready() {
+        s.step();
+        pasos += 1;
+        assert!(pasos < 10_000, "el recorrido no termina");
+    }
     s.fold_distortion()
         .expect("con el recorrido calculado la distorsión existe")
 }
@@ -171,68 +189,80 @@ fn miura_de_libro(cols: usize, rows: usize, objetivo: f64) -> CreasePattern {
     CreasePattern { vertices, creases, faces }
 }
 
-/// GARANTIZA el CONTRAEJEMPLO: existe un patrón que se pliega casi plano de
-/// forma exacta y que esta simulación NO consigue plegar.
+/// GARANTIZA que un patrón con trayectoria rígida se pliega EXACTO.
 ///
-/// # Para qué sirve fijar esto
+/// # De dónde viene este test
 ///
-/// Para que nadie vuelva a leer una deformación alta como «este dibujo es
-/// imposible». Yo lo leí así y lo escribí en la documentación y en el aviso del
-/// visor, y era falso: había comparado contra el solver rígido pidiéndole los
-/// ±90° que el patrón declaraba, no el plegado completo. Con el objetivo puesto
-/// a 171° el solver lo resuelve igual, y con deformación CERO.
+/// De su contrario. Aquí había un CONTRAEJEMPLO: un Miura-ori 4×2 de libro que
+/// `bar_hinge_solve` plegaba hasta 171° con deformación cero mientras la sesión
+/// lo dejaba en un 4.95 %. Existía para desmontar una lectura mía equivocada —yo
+/// había escrito que una deformación alta significaba que el dibujo era
+/// imposible— y su mensaje de fallo decía qué hacer el día que eso se arreglara.
 ///
-/// Lo que este test fija es el hecho que desmonta aquella lectura. El día que la
-/// física aprenda a plegar patrones de varios vértices, aquí se podrá añadir la
-/// otra mitad —que la simulación también lo consigue— y ese día habrá que
-/// reescribir el aviso del visor otra vez, esta vez para quitarlo.
+/// Se arregló, y no enseñando a la física a plegar sino PREGUNTANDO ANTES: la
+/// sesión intenta primero la trayectoria rígida y solo simula si no la hay. El
+/// contraejemplo se convierte así en la garantía.
+///
+/// # Qué se exige
+///
+/// Las dos mitades, porque una sin la otra no vale: que la forma sea isométrica
+/// —el papel se dobla, no se estira— y que cada pliegue doble en el SENTIDO que
+/// se dibujó. Lo segundo no es gratis: `bar_hinge` y `physics` miden el ángulo
+/// diedro con convenios OPUESTOS, y sin el puente un patrón dibujado todo en
+/// montaña se vería plegado todo en valle.
 #[test]
-fn a_pattern_that_provably_folds_can_still_defeat_the_simulator() {
-    use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
-    use engine::physics::max_bar_strain;
+fn a_pattern_with_a_rigid_trajectory_is_folded_exactly() {
+    use engine::physics::{dihedral_angle, max_bar_strain, HingeKind};
     use std::f64::consts::PI;
 
-    let cp = miura_de_libro(4, 2, 0.95 * PI);
-    let sesion = PhysicsSession::folded_from_pattern(
-        &cp,
-        &PhysicsParams::default(),
-        Material::default(),
-    )
-    .expect("la sesión debe arrancar");
-    let barras = sesion.state.bars.clone();
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3_FIXTURE),
+    ] {
+        let cp = CreasePattern::from_json_str(json).expect("fixture válido");
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("la sesión debe arrancar");
+        let mut pasos = 0;
+        while !s.trajectory_is_ready() {
+            s.step();
+            pasos += 1;
+            assert!(pasos < 10_000, "el recorrido no termina");
+        }
+        s.set_fold_progress(1.0);
 
-    // 1. La forma plegada EXISTE, y es exacta.
-    let traj = bar_hinge_solve(&cp, &BarHingeConfig::default())
-        .expect("el Miura 4x2 de libro es rigidamente plegable");
-    let fin = traj.frames.last().expect("la trayectoria tiene fotogramas");
-    let angulo = fin
-        .state
-        .fold_angles
-        .iter()
-        .fold(0.0_f64, |m, a| m.max(a.abs()));
-    let deformacion_rigida = max_bar_strain(&fin.positions, &barras);
-    assert!(
-        angulo > 0.9 * PI,
-        "el solver rigido debe llegar casi a plano; se quedo en {:.0} grados",
-        angulo.to_degrees()
-    );
-    assert!(
-        deformacion_rigida < 1e-6,
-        "y su forma es isometrica por construccion; mide {:.2e}",
-        deformacion_rigida
-    );
+        let deformacion = max_bar_strain(s.positions(), &s.state.bars);
+        assert!(
+            deformacion < 1e-6,
+            "{nombre}: tiene trayectoria rigida y aun asi el papel sale              estirado un {:.2e}. La sesion deberia estar leyendo esa trayectoria, no              simulando — mira `rigid_trajectory`.",
+            deformacion
+        );
 
-    // 2. Y la simulación NO da con ella.
-    let mut s = sesion;
-    s.precompute_trajectory(120);
-    let d = s.fold_distortion().expect("recorrido calculado");
-    assert!(
-        d > DISTORTION_WARNING,
-        "si esto ya no falla, ENHORABUENA: la fisica ha aprendido a plegar patrones \
-         de varios vertices ({:.2} % de deformacion). Quita este test, y con el el \
-         aviso de plegado aproximado del visor.",
-        d * 100.0
-    );
+        let mut cerrado: f64 = 0.0;
+        for h in s.hinges.iter().filter(|h| h.kind == HingeKind::Fold) {
+            let a = dihedral_angle(s.positions(), h.i, h.j, h.flap_a, h.flap_b);
+            cerrado = cerrado.max(a.abs());
+            if a.abs() <= 0.05 {
+                continue; // esencialmente plano: su signo es ruido
+            }
+            assert_eq!(
+                a.signum(),
+                h.target_angle.signum(),
+                "{nombre}: el pliegue ({},{}) dobla a {a:+.3} cuando se dibujo                  hacia {:+.3}. Los dos modulos miden el diedro con convenios opuestos;                  mira el reflejo en Z de `rigid_trajectory`.",
+                h.i,
+                h.j,
+                h.target_angle
+            );
+        }
+        assert!(
+            cerrado > 0.9 * PI,
+            "{nombre}: con el mando al maximo el pliegue mas cerrado se queda              en {:.0} % de pi",
+            100.0 * cerrado / PI
+        );
+    }
 }
 
 /// GARANTIZA que el detector de grados de libertad ve UNO en un Miura-ori.
