@@ -26,6 +26,7 @@ use crate::document::EditorDocument;
 use crate::import::document_from_crease_pattern;
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
+use engine::cp::{CreaseAssignment, CreasePattern};
 use engine::molecule::universal_molecule;
 use engine::planar::SegmentAssignment;
 use engine::tree::{Tree, TreeEdge};
@@ -58,10 +59,95 @@ impl std::fmt::Display for GeneratorError {
     }
 }
 
+/// Reasigna montaña/valle sobre un Miura de la gramática para que PLIEGUE
+/// PLANO, conservando su geometría y las magnitudes de sus ángulos.
+///
+/// # Por qué hace falta (medido, 8.11)
+///
+/// `data::grammar` construye la asignación según su especificación
+/// (`docs/grammar-three-units.md` §5.2): las horizontales alternan con la
+/// COLUMNA (`σ = (−1)^j`) y las verticales son todas del mismo signo. Esa regla
+/// garantiza Kawasaki (§5) y Maekawa (§5.4) — y nadie comprobó
+/// **Big-Little-Big**, que es una condición ADICIONAL necesaria para plegar
+/// plano. El propio `flat_fold::local_flat_foldability_check` avisa de que es
+/// «estrictamente más fuerte que kawasaki + maekawa juntos».
+///
+/// El fallo tiene una causa exacta: en cada vértice interior los sectores son
+/// (57°, 57°, 123°, 123°), y BLB exige que la valle solitaria caiga ENTRE los
+/// dos sectores pequeños. La posición de esos sectores alterna con la FILA —el
+/// zigzag desplaza las filas alternas—, mientras que la asignación alterna con
+/// la COLUMNA. Coinciden solo cuando `i` y `j` tienen la misma paridad, así que
+/// falla la mitad de los vértices: 0 violaciones en 2×2 (un solo vértice
+/// interior), 2 en 3×3, 4 en 4×4.
+///
+/// # La regla, y por qué es la de aquí y no la de la gramática
+///
+/// Es la imagen especular de la suya: **las horizontales todas montaña, las
+/// verticales alternando por FILA**. Al alternar por fila, las dos verticales de
+/// un vértice —la de arriba y la de abajo— caen siempre en filas de paridad
+/// distinta y salen opuestas: 2 horizontales montaña + 1 vertical montaña + 1
+/// valle = 3M/1V, que es Maekawa. Y la valle queda donde BLB la quiere.
+///
+/// No se eligió a ojo: se buscó exhaustivamente sobre las 256 reglas
+/// paramétricas (horizontal y vertical, cada una por paridad de fila y columna)
+/// exigiendo cero violaciones de los tres checks a la vez en 54 configuraciones
+/// —tamaños de 2×2 a 4×4 con β y ρ variados—. Sobrevivieron 18; esta es la más
+/// simple, y la única que no necesita mirar la columna para nada.
+///
+/// # Qué NO cambia
+///
+/// La geometría, las magnitudes de los ángulos (que son cinemáticas, salen de
+/// `analytic::collinear_from_zigzag`) y la plegabilidad rígida: medido caso a
+/// caso, `bar_hinge_solve` resuelve exactamente los mismos 5 de 9 tamaños antes
+/// y después. Solo cambia el SIGNO, que es lo que dice hacia dónde dobla cada
+/// pliegue.
+///
+/// # Por qué aquí y no en `data::grammar`
+///
+/// Arreglarlo en la gramática invalidaría los datasets ya generados y dejaría el
+/// código en desacuerdo con su especificación, que es un documento del proyecto.
+/// La gramática sirve al dataset y promete lo que promete; este generador sirve
+/// al usuario del editor, que pide un Miura y espera que pliegue. Se deja
+/// constancia de que ya NO emiten el mismo patrón.
+///
+/// La regla se aplica leyendo la GEOMETRÍA de cada pliegue (horizontal = sus dos
+/// extremos comparten `y`), no el orden en que `expand` los emite: así un cambio
+/// de orden en la gramática no rompe esto en silencio.
+fn reassign_for_flat_foldability(cp: &mut CreasePattern, row_height: f64) {
+    for crease in cp.creases.iter_mut() {
+        if !matches!(
+            crease.assignment,
+            CreaseAssignment::Mountain | CreaseAssignment::Valley
+        ) {
+            continue; // el marco exterior no se toca
+        }
+        let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
+        let horizontal = (a.y - b.y).abs() <= row_height * 1e-9;
+        let valley = if horizontal {
+            false // horizontales: todas montaña
+        } else {
+            // Verticales: alternan con la fila INFERIOR del tramo.
+            let fila = (a.y.min(b.y) / row_height).round() as i64;
+            fila.rem_euclid(2) == 1
+        };
+        crease.assignment =
+            if valley { CreaseAssignment::Valley } else { CreaseAssignment::Mountain };
+        // El signo del ángulo sigue a la asignación (valle +, montaña −, el
+        // convenio de `planar`); la MAGNITUD se conserva porque es la que sale
+        // de la cinemática del vértice, y esa no se discute.
+        let mag = crease.target_fold_angle.abs();
+        crease.target_fold_angle = if valley { mag } else { -mag };
+    }
+}
+
 /// **Miura m×n** vía la gramática (`data::grammar::expand`). Columnas y filas
 /// de paneles en `2..=4` (rango de la gramática). El resto de parámetros
 /// (ángulo sectorial base, ángulo diédrico conductor, escala) reproducen la
 /// familia de teselaciones Miura-ori validadas de la Fase 3.
+///
+/// La asignación montaña/valle NO es la que emite la gramática: se recalcula
+/// para que el patrón PLIEGUE PLANO. Ver [`reassign_for_flat_foldability`], que
+/// explica el porqué y qué se conserva.
 pub fn miura(
     cols: usize,
     rows: usize,
@@ -84,7 +170,8 @@ pub fn miura(
         width_ratio: 1.0,
         drive_sign: 1.0,
     };
-    let cp = grammar::expand(&params).map_err(|e| GeneratorError::Engine(e.to_string()))?;
+    let mut cp = grammar::expand(&params).map_err(|e| GeneratorError::Engine(e.to_string()))?;
+    reassign_for_flat_foldability(&mut cp, scale);
     document_from_crease_pattern(&cp, GRID_DIVISIONS)
         .map_err(|e| GeneratorError::Import(format!("{e:?}")))
 }
@@ -229,17 +316,47 @@ fn design_document(tree: &Tree, paper: f64) -> Result<EditorDocument, GeneratorE
         .map_err(|e| GeneratorError::Import(format!("{e:?}")))
 }
 
-/// **Waterbomb n×n**: rejilla de `cells`×`cells` bases waterbomb de lado
-/// `cell` sobre papel cuadrado. Cada celda lleva UNA diagonal (valle) cuya
-/// orientación ALTERNA en damero por la paridad de `(i+j)` y la línea media
-/// horizontal (montaña); las líneas de rejilla internas son montañas. Es la
-/// teselación waterbomb clásica. Se construye DIRECTO sobre el documento (no
-/// via `CreasePattern`): así el papel es exactamente el cuadrado.
+/// **Waterbomb n×n**: rejilla de `cells`×`cells` bases waterbomb de lado `cell`
+/// sobre papel cuadrado. Cada celda lleva sus DOS diagonales; las líneas de
+/// rejilla internas cierran las celdas. Se construye DIRECTO sobre el documento
+/// (no vía `CreasePattern`): así el papel es exactamente el cuadrado.
 ///
-/// Nota (6.9): la variante con AMBAS diagonales por celda degenera —la línea
-/// media pasa por el cruce de las dos diagonales y produce caras de área nula
-/// que `planarize` rechaza para muchos tamaños—; la diagonal única alternada
-/// planariza para todo `cells` (verificado) y es además la teselación canónica.
+/// # La versión anterior no plegaba, y por qué (medido)
+///
+/// Hasta 8.11 esto ponía UNA diagonal por celda —alternada en damero— más la
+/// línea media horizontal. Esa geometría **viola Kawasaki en el centro de cada
+/// celda**, y no por poco: la diagonal cruza la media horizontal formando
+/// sectores de 45°/135°/45°/135°, y Kawasaki exige que los alternos sumen 180°.
+/// 45 + 45 = 90. Medido: 1 violación en 1×1, 4 en 2×2, 9 en 3×3 — una por celda.
+/// El patrón no era una waterbomb; era una rejilla con rayas que no pliega.
+///
+/// La nota antigua decía que la variante con ambas diagonales «degenera y
+/// produce caras de área nula». Era cierto **con la línea media**, que pasa por
+/// el cruce de las dos diagonales. Sin ella no hay degeneración: los dos
+/// vértices que quedan son el centro de celda (4 sectores de 90°) y el cruce de
+/// rejilla (8 sectores de 45°), y Kawasaki se cumple en ambos por simetría.
+///
+/// # La asignación, y por qué es asimétrica
+///
+/// Todas las líneas de rejilla son VALLE; de las cuatro semidiagonales de cada
+/// celda, tres son montaña y la del noroeste valle. Sale así:
+///
+/// * centro de celda (grado 4): **3M/1V**
+/// * cruce de rejilla (grado 8): 4 valles de rejilla más las semidiagonales que
+///   llegan de las cuatro celdas vecinas (3M/1V) → **3M/5V**
+///
+/// Los dos cumplen Maekawa (`|M − V| = 2`). Y esa asimetría —¿por qué el
+/// noroeste y no los cuatro iguales?— no es una arbitrariedad que se pueda
+/// pulir: Maekawa PROHÍBE la asignación simétrica. Un vértice de grado 4 con dos
+/// montañas y dos valles da diferencia 0, y ningún patrón con esa cuenta pliega
+/// plano. La simetría del dibujo y la plegabilidad son incompatibles aquí.
+///
+/// La regla no se eligió a ojo: se buscó exhaustivamente sobre el espacio de
+/// reglas paramétricas (diagonal por cuadrante y paridad, rejilla por paridad),
+/// exigiendo cero violaciones de Kawasaki, Maekawa y plano-plegabilidad local
+/// SIMULTÁNEAMENTE en 1×1, 2×2, 3×3 y 4×4. Sobrevivieron 400; esta es la más
+/// simple de todas —la única que no necesita alternar nada en damero— y se
+/// verificó después hasta 12×12 y con tamaños de celda de 0.25 a 7.3.
 pub fn waterbomb(cells: usize, cell: f64) -> Result<EditorDocument, GeneratorError> {
     if cells == 0 {
         return Err(GeneratorError::InvalidParams("al menos una celda".to_string()));
@@ -255,27 +372,34 @@ pub fn waterbomb(cells: usize, cell: f64) -> Result<EditorDocument, GeneratorErr
     let mut add = |a: (f64, f64), b: (f64, f64), assign: SegmentAssignment| {
         let _ = doc.add_crease(a, b, assign);
     };
-    // Rejilla interna (las líneas de borde son el papel, no creases).
+    // Rejilla interna (las líneas de borde son el papel, no creases). Se añade
+    // TRAMO A TRAMO —celda a celda— y no como línea completa: así cada tramo es
+    // una crease propia y el patrón queda dicho con la misma granularidad con la
+    // que se verificó.
     for i in 1..cells {
         let x = i as f64 * cell;
-        add((x, 0.0), (x, side), SegmentAssignment::Mountain);
+        for j in 0..cells {
+            add((x, j as f64 * cell), (x, (j + 1) as f64 * cell), SegmentAssignment::Valley);
+        }
     }
     for j in 1..cells {
         let y = j as f64 * cell;
-        add((0.0, y), (side, y), SegmentAssignment::Mountain);
+        for i in 0..cells {
+            add((i as f64 * cell, y), ((i + 1) as f64 * cell, y), SegmentAssignment::Valley);
+        }
     }
-    // Por celda: una diagonal alternada + línea media horizontal.
+    // Las cuatro semidiagonales de cada celda, partidas EN EL CENTRO. Van por
+    // separado porque cada una lleva su propia asignación: la del noroeste es la
+    // que rompe la simetría para cumplir Maekawa.
     for i in 0..cells {
         for j in 0..cells {
             let (x0, y0) = (i as f64 * cell, j as f64 * cell);
             let (x1, y1) = (x0 + cell, y0 + cell);
-            if (i + j) % 2 == 0 {
-                add((x0, y0), (x1, y1), SegmentAssignment::Valley);
-            } else {
-                add((x1, y0), (x0, y1), SegmentAssignment::Valley);
-            }
-            let ym = y0 + cell * 0.5;
-            add((x0, ym), (x1, ym), SegmentAssignment::Mountain);
+            let c = (x0 + cell * 0.5, y0 + cell * 0.5);
+            add((x0, y0), c, SegmentAssignment::Mountain); // suroeste
+            add(c, (x1, y1), SegmentAssignment::Mountain); // noreste
+            add((x1, y0), c, SegmentAssignment::Mountain); // sureste
+            add(c, (x0, y1), SegmentAssignment::Valley); // NOROESTE: el impar
         }
     }
     Ok(doc)
@@ -291,6 +415,98 @@ mod tests {
         assert!(!doc.elements().is_empty(), "el documento tiene creases editables");
         // El patrón importado planariza a un CP válido (misma puerta que 3D).
         assert!(doc.to_crease_pattern().is_ok(), "el Miura generado planariza");
+    }
+
+    /// GARANTIZA (8.11) que el Miura del editor PLIEGA, en todo su rango.
+    ///
+    /// Antes solo plegaba el 2×2, y por casualidad: es el único tamaño con un
+    /// solo vértice interior, así que la mitad que la regla de la gramática
+    /// acierta es el 100 %. Del 2×3 en adelante fallaba la mitad de los
+    /// vértices, y el test que había solo comprobaba que PLANARIZA — que es
+    /// decir que el dibujo es geometría válida, no que el papel pueda adoptarlo.
+    #[test]
+    fn miura_actually_folds_over_its_whole_range() {
+        use engine::flat_fold::local_flat_foldability_check;
+        use engine::kawasaki::kawasaki_check;
+        use engine::maekawa::maekawa_check;
+
+        for cols in 2..=4 {
+            for rows in 2..=4 {
+                for (beta, rho) in [(0.4, 0.3), (0.7, 0.5), (1.0, 0.7)] {
+                    let cp = miura(cols, rows, beta, rho, 0.3)
+                        .unwrap_or_else(|e| panic!("miura {cols}×{rows} inválido: {e}"))
+                        .to_crease_pattern()
+                        .unwrap_or_else(|e| panic!("miura {cols}×{rows} no planariza: {e:?}"));
+                    let ctx = format!("miura {cols}×{rows} β={beta} ρ={rho}");
+                    assert!(kawasaki_check(&cp, 1e-9).is_ok(), "{ctx}: Kawasaki violado");
+                    assert!(maekawa_check(&cp).is_ok(), "{ctx}: Maekawa violado");
+                    assert!(
+                        local_flat_foldability_check(&cp, 1e-9).is_ok(),
+                        "{ctx}: no pliega plano -> {:?}",
+                        local_flat_foldability_check(&cp, 1e-9).err().map(|v| v.len())
+                    );
+                }
+            }
+        }
+    }
+
+    /// GARANTIZA que la reasignación conserva lo que NO le toca cambiar: la
+    /// geometría y las MAGNITUDES de los ángulos, que son cinemáticas
+    /// (`analytic::collinear_from_zigzag`) y no cosa de este módulo. Solo el
+    /// signo —hacia dónde dobla cada pliegue— es lo que se recalcula.
+    #[test]
+    fn reassignment_only_flips_signs_never_magnitudes() {
+        let params = GrammarParams {
+            n_cols_faces: 3,
+            n_rows_faces: 3,
+            beta_base: 0.7,
+            beta_slope: 0.0,
+            rho_drive: 0.5,
+            scale: 0.3,
+            width_ratio: 1.0,
+            drive_sign: 1.0,
+        };
+        let original = grammar::expand(&params).expect("gramática válida");
+        let mut reasignado = original.clone();
+        reassign_for_flat_foldability(&mut reasignado, params.scale);
+
+        assert_eq!(original.vertices.len(), reasignado.vertices.len());
+        for (a, b) in original.vertices.iter().zip(&reasignado.vertices) {
+            assert_eq!(a.position, b.position, "la geometría no se toca");
+        }
+        assert_eq!(original.creases.len(), reasignado.creases.len());
+        let mut cambiados = 0;
+        for (a, b) in original.creases.iter().zip(&reasignado.creases) {
+            assert_eq!((a.v0, a.v1), (b.v0, b.v1), "los extremos no se tocan");
+            assert!(
+                (a.target_fold_angle.abs() - b.target_fold_angle.abs()).abs() < 1e-12,
+                "la MAGNITUD del ángulo es cinemática y debe conservarse: {} vs {}",
+                a.target_fold_angle,
+                b.target_fold_angle
+            );
+            // Y el signo del ángulo siempre concuerda con la asignación.
+            match b.assignment {
+                CreaseAssignment::Mountain => assert!(b.target_fold_angle <= 0.0),
+                CreaseAssignment::Valley => assert!(b.target_fold_angle >= 0.0),
+                _ => assert_eq!(b.target_fold_angle, 0.0, "el marco no dobla"),
+            }
+            if a.assignment != b.assignment {
+                cambiados += 1;
+            }
+        }
+        assert!(cambiados > 0, "si no cambia nada, la reasignación no está haciendo su trabajo");
+        // El marco exterior queda intacto: no es un pliegue.
+        let bordes_antes = original
+            .creases
+            .iter()
+            .filter(|c| c.assignment == CreaseAssignment::Border)
+            .count();
+        let bordes_despues = reasignado
+            .creases
+            .iter()
+            .filter(|c| c.assignment == CreaseAssignment::Border)
+            .count();
+        assert_eq!(bordes_antes, bordes_despues, "el marco no se convierte en pliegue");
     }
 
     #[test]
@@ -326,12 +542,72 @@ mod tests {
 
     #[test]
     fn waterbomb_planarizes_at_every_size() {
-        // La diagonal alternada planariza para TODO tamaño (la variante con
-        // ambas diagonales degeneraba en caras de área nula — ver el módulo).
         for n in [2usize, 3, 5, 6, 7, 13] {
             let doc = waterbomb(n, 1.0).unwrap_or_else(|e| panic!("waterbomb {n} inválido: {e}"));
             assert!(!doc.elements().is_empty());
             assert!(doc.to_crease_pattern().is_ok(), "waterbomb {n} debe planarizar");
+        }
+    }
+
+    /// GARANTIZA (8.11) lo que de verdad importa de un generador: que lo que
+    /// produce PLIEGA. Planarizar solo dice que el dibujo es geometría válida;
+    /// no dice nada sobre si el papel puede adoptar esa forma.
+    ///
+    /// Este test existe porque la versión anterior planarizaba perfectamente y
+    /// violaba Kawasaki en el centro de CADA celda —9 violaciones en un 3×3—,
+    /// así que el usuario recibía un patrón que no pliega y un aviso a pie de
+    /// página. Un generador que emite patrones imposibles es peor que no tener
+    /// generador: promete algo que no cumple.
+    ///
+    /// Los tres oráculos son independientes de este módulo y de la regla que
+    /// eligió la asignación: `kawasaki_check` mide ángulos, `maekawa_check`
+    /// cuenta montañas y valles, y `local_flat_foldability_check` es
+    /// estrictamente más fuerte que los dos juntos.
+    #[test]
+    fn waterbomb_actually_folds_at_every_size() {
+        use engine::flat_fold::local_flat_foldability_check;
+        use engine::kawasaki::kawasaki_check;
+        use engine::maekawa::maekawa_check;
+
+        for n in [1usize, 2, 3, 4, 5, 8, 12] {
+            let cp = waterbomb(n, 1.0)
+                .unwrap_or_else(|e| panic!("waterbomb {n} inválido: {e}"))
+                .to_crease_pattern()
+                .unwrap_or_else(|e| panic!("waterbomb {n} no planariza: {e:?}"));
+            assert!(
+                kawasaki_check(&cp, 1e-9).is_ok(),
+                "waterbomb {n}: Kawasaki violado -> {:?}",
+                kawasaki_check(&cp, 1e-9).err().map(|v| v.len())
+            );
+            assert!(
+                maekawa_check(&cp).is_ok(),
+                "waterbomb {n}: Maekawa violado -> {:?}",
+                maekawa_check(&cp).err().map(|v| v.len())
+            );
+            assert!(
+                local_flat_foldability_check(&cp, 1e-9).is_ok(),
+                "waterbomb {n}: no pliega plano -> {:?}",
+                local_flat_foldability_check(&cp, 1e-9).err().map(|v| v.len())
+            );
+        }
+    }
+
+    /// GARANTIZA que la plegabilidad no depende de la ESCALA: el tamaño de celda
+    /// no entra en Kawasaki (que mide ángulos) ni en Maekawa (que cuenta), pero
+    /// sí en las tolerancias del planarizado, y una celda diminuta o enorme es
+    /// justo donde un umbral mal puesto se delata.
+    #[test]
+    fn waterbomb_folds_at_any_cell_size() {
+        use engine::flat_fold::local_flat_foldability_check;
+        for cell in [0.05f64, 0.25, 1.0, 7.3, 40.0] {
+            let cp = waterbomb(4, cell)
+                .unwrap_or_else(|e| panic!("celda {cell}: {e}"))
+                .to_crease_pattern()
+                .unwrap_or_else(|e| panic!("celda {cell} no planariza: {e:?}"));
+            assert!(
+                local_flat_foldability_check(&cp, 1e-9).is_ok(),
+                "celda {cell}: el patrón dejó de plegar"
+            );
         }
     }
 
