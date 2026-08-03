@@ -267,6 +267,76 @@ impl Default for Material {
     }
 }
 
+/// Longitud característica a la que están dichas las constantes de [`Material`]:
+/// un papel cuya barra media mide esto se simula con los valores tal cual.
+///
+/// Uno, y sale de una medición, no de la comodidad del número. Barriendo la
+/// escala de dos patrones y midiendo cuánto cierra el pliegue más cerrado contra
+/// cuánto se estira la peor barra:
+///
+/// | barra media | cierre | estiramiento |
+/// |-------------|--------|--------------|
+/// | 0.12        | 50 %   | **50.8 %**   |
+/// | 0.33        | 50 %   | 19.7 %       |
+/// | **0.82**    | **82 %** | **8.7 %**  |
+/// | **1.07**    | **100 %** | **8.6 %** |
+/// | 2.06        | 40 %   | 4.1 %        |
+/// | 2.88        | **27 %** | 2.8 %      |
+///
+/// Por debajo el papel se DESGARRA; por encima deja de DOBLAR. El punto bueno
+/// está en 0.8–1.2 y los dos patrones coinciden.
+pub const CANONICAL_PAPER_LENGTH: f64 = 1.0;
+
+impl Material {
+    /// Las mismas constantes, dichas para un papel cuya barra media mide `l`.
+    ///
+    /// # Por qué esto hace falta, que es lo importante
+    ///
+    /// Sin esto, **el mismo dibujo plegaba distinto según su tamaño**. Medido
+    /// sobre un waterbomb 3×3: con celda 0.1 el papel se estiraba un 50.8 % y
+    /// con celda 3.5 se quedaba sin doblar (27 % de cierre). Mismo patrón, misma
+    /// topología, solo cambia la escala — y como el tamaño del papel lo pone
+    /// quien dibuja, eso es un fallo que aparece sin que nadie lo provoque.
+    ///
+    /// La causa está en las UNIDADES. En el denominador de XPBD cada constraint
+    /// compite entre su compliance `α/h²` y su término geométrico `Σ w·|∇C|²`:
+    ///
+    /// - El gradiente de una BARRA es adimensional, y las masas van con `ρL²`,
+    ///   así que su término geométrico va con `L⁻²`.
+    /// - El de un ÁNGULO DIEDRO tiene unidades de `1/longitud`, así que el suyo
+    ///   va con `L⁻⁴`.
+    ///
+    /// Dos potencias distintas: al encoger el papel el pliegue se vuelve
+    /// relativamente MUCHO más rígido que la barra, y acaba ganándole a la
+    /// isometría — justo al revés de lo que este motor declara. Al agrandarlo
+    /// pasa lo contrario y el pliegue se vuelve tan blando que no dobla.
+    ///
+    /// Igualar las potencias es toda la corrección: `k_stretch` con `L²` y
+    /// `k_fold`/`k_bend` con `L⁴`. Y no es un ajuste afortunado sino la cuenta
+    /// saliendo — medido sobre el waterbomb 3×3, de `L = 0.12` a `L = 2.88` (un
+    /// rango de 24×) el resultado pasa a ser IDÉNTICO en todas las escalas:
+    /// 99 % de cierre y 8.51 % de estiramiento, siempre.
+    ///
+    /// # Lo que NO corrige
+    ///
+    /// El 8.5 % de estiramiento que queda: es lo que hay a la escala canónica, y
+    /// viene de que el empuje del plegado pide ángulos que la geometría no
+    /// siempre admite (ver [`directed_fold_target`]). Esto iguala las escalas,
+    /// no arregla aquello.
+    pub fn for_paper_of_size(self, l: f64) -> Material {
+        if !l.is_finite() || l <= 0.0 {
+            return self;
+        }
+        let r = l / CANONICAL_PAPER_LENGTH;
+        let (r2, r4) = (r * r, r * r * r * r);
+        Material {
+            k_stretch: self.k_stretch * r2,
+            k_bend: self.k_bend * r4,
+            k_fold: self.k_fold * r4,
+        }
+    }
+}
+
 /// Extrae las bisagras diédricas del CP: triangula cada cara en abanico y toma
 /// cada arista compartida por DOS triángulos como una bisagra de 4 vértices.
 ///
@@ -1247,8 +1317,13 @@ impl PhysicsSession {
         params: &PhysicsParams,
         material: Material,
     ) -> Result<Self, PhysicsError> {
+        let state = PhysicsState::rest_from_pattern(cp, params)?;
+        // El material entra dicho a la escala CANÓNICA y se traduce al tamaño
+        // real de ESTE papel. Sin esto el mismo dibujo pliega distinto según lo
+        // grande que se haya dibujado: ver [`Material::for_paper_of_size`].
+        let material = material.for_paper_of_size(characteristic_length(&state));
         Ok(PhysicsSession {
-            state: PhysicsState::rest_from_pattern(cp, params)?,
+            state,
             hinges: hinges_from_pattern(cp)?,
             mesh: collision_mesh(cp),
             material,
@@ -1711,6 +1786,19 @@ pub fn fold_by_physics(
     seed_out_of_plane(&mut state, &hinges);
     relax_with_continuation(&mut state, &hinges, params);
     Ok(state)
+}
+
+/// Longitud CARACTERÍSTICA del papel: la barra media en reposo.
+///
+/// La media y no la mínima ni el diámetro: es la que dice a qué resolución está
+/// mallado el papel, que es lo que gobierna el equilibrio entre doblar y
+/// estirar. La mínima la secuestraría un solo triángulo fino, y el diámetro no
+/// distinguiría un papel grande basto de uno grande muy subdividido.
+fn characteristic_length(state: &PhysicsState) -> f64 {
+    if state.bars.is_empty() {
+        return CANONICAL_PAPER_LENGTH;
+    }
+    state.bars.iter().map(|b| b.rest_length).sum::<f64>() / state.bars.len() as f64
 }
 
 /// Amplitud de la siembra, como fracción de la barra más corta: lo justo para

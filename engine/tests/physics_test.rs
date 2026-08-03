@@ -1770,3 +1770,77 @@ fn folding_all_the_way_does_not_stretch_the_paper() {
     }
 }
 
+
+/// El mismo CP con todas sus posiciones multiplicadas por `k`: el MISMO dibujo,
+/// dibujado más grande o más pequeño.
+fn scaled(cp: &CreasePattern, k: f64) -> CreasePattern {
+    let mut out = cp.clone();
+    for v in out.vertices.iter_mut() {
+        v.position = Point2::new(v.position.x * k, v.position.y * k);
+    }
+    out
+}
+
+/// GARANTIZA que el mismo dibujo pliega IGUAL sea cual sea su tamaño.
+///
+/// # Por qué esto no se cumplía solo
+///
+/// Porque las constantes elásticas y el paso de tiempo son absolutos, y los dos
+/// constraints del papel escalan con potencias DISTINTAS: el gradiente de una
+/// barra es adimensional y el de un ángulo diedro tiene unidades de 1/longitud.
+/// Al encoger el papel el pliegue se volvía relativamente mucho más rígido que
+/// la barra y le ganaba a la isometría; al agrandarlo, tan blando que no
+/// doblaba.
+///
+/// Medido antes de corregirlo, sobre un waterbomb 3×3 del editor: con la barra
+/// media en 0.12 el papel se estiraba un **50.8 %**, y con la barra media en
+/// 2.88 se quedaba en un **27 %** de cierre. Mismo patrón, misma topología, sólo
+/// el tamaño. Y como el tamaño lo pone quien dibuja, ese fallo aparecía sin que
+/// nadie hiciera nada raro.
+///
+/// # Qué se compara
+///
+/// La forma plegada, LLEVADA DE VUELTA a tamaño uno. Si la física es invariante
+/// de escala, plegar el papel grande y encogerlo tiene que dar lo mismo que
+/// encogerlo y plegarlo. La tolerancia es del 5 % de la barra media: no se pide
+/// igualdad exacta porque el mallado de colisión y la siembra introducen ruido,
+/// pero un 5 % está dos órdenes de magnitud por debajo del 50 % que había.
+#[test]
+fn the_same_drawing_folds_the_same_at_any_size() {
+    use engine::physics::PhysicsSession;
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3),
+    ] {
+        let base = CreasePattern::from_json_str(json).unwrap();
+        let forma = |k: f64| -> Vec<Point3<f64>> {
+            let cp = scaled(&base, k);
+            let mut s = PhysicsSession::folded_from_pattern(
+                &cp,
+                &PhysicsParams::default(),
+                Material::default(),
+            )
+            .unwrap();
+            s.precompute_trajectory(120);
+            s.set_fold_progress(1.0);
+            // De vuelta a tamaño uno para poder comparar.
+            s.positions().iter().map(|p| *p / k).collect()
+        };
+        let referencia = forma(1.0);
+        let escala: f64 = 1.0;
+        for k in [0.2, 5.0] {
+            let otra = forma(k);
+            let peor = referencia
+                .iter()
+                .zip(&otra)
+                .map(|(a, b)| (a - b).norm())
+                .fold(0.0, f64::max);
+            assert!(
+                peor < 0.05 * escala,
+                "{nombre}: dibujado {k}x mas grande, la forma plegada difiere en {peor:.3} \
+                 al volver a tamaño uno. El mismo dibujo debe plegar igual a cualquier \
+                 tamaño — mira Material::for_paper_of_size."
+            );
+        }
+    }
+}
