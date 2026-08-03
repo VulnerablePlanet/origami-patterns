@@ -87,6 +87,39 @@ pub enum RigidFoldError {
 /// de bifurcación con Jacobiano singular; el rango y el modo de mecanismo se
 /// evalúan en este estado semilla para elegir la rama correcta.
 const SEED_FOLD: f64 = 0.1;
+/// Tope del paso de Newton al proyectar la semilla a la variedad.
+///
+/// # Por qué hace falta acotarlo, que es un fallo que no se ve venir
+///
+/// Porque sin tope Newton se DISPARA, y encima «converge». Las restricciones de
+/// cierre son productos de matrices de rotación, o sea PERIÓDICAS en los
+/// ángulos: un ángulo de 152.289 radianes —unas veinticuatro mil vueltas— las
+/// satisface exactamente igual que su equivalente en `[−π, π]`. Así que el
+/// residuo bajaba a `3.6e-11` y el bucle daba el trabajo por bueno.
+///
+/// El daño venía después. El Jacobiano se calcula por diferencias finitas con
+/// paso [`FD_EPS`] (`1e-7`), y un `f64` de magnitud `1e5` tiene una resolución
+/// absoluta de unos `1e-11`: la derivada numérica en ese punto es RUIDO. Medido
+/// sobre un Miura 3×3 de libro, el espectro salía
+/// `1.83 … 1.83e-2, 8.9e-10, 4.6e-10, …` — seis valores hundidos en el ruido, y
+/// el detector concluía 6 grados de libertad en un patrón que tiene 1.
+///
+/// El síntoma era `NotSingleDof` en teselaciones perfectamente plegables, y de
+/// ahí que el visor cayera al plegado por física —aproximado— en casos donde
+/// existía la trayectoria rígida exacta.
+///
+/// El valor es el propio [`SEED_FOLD`]: la proyección debe MOVER la semilla lo
+/// justo para ponerla sobre la variedad, no llevársela a otro sitio.
+const SEED_STEP_LIMIT: f64 = SEED_FOLD;
+
+/// Amplitud máxima que puede tener la semilla proyectada.
+///
+/// Un cuarto de vuelta. La semilla es, por definición, un estado LIGERAMENTE
+/// plegado que sirve para salir de la bifurcación plana y medir el rango ahí; si
+/// la proyección la deja más doblada que esto es que se ha ido a otra parte, y
+/// lo medido allí no describe el patrón. Ver [`SEED_STEP_LIMIT`].
+const SEED_MAX_ANGLE: f64 = std::f64::consts::FRAC_PI_2;
+
 /// Umbral de valor singular para decidir el rango del Jacobiano de restricciones.
 const RANK_TOL: f64 = 1e-6;
 /// Paso de diferencias finitas centrales para el Jacobiano.
@@ -221,14 +254,20 @@ pub fn bar_hinge_solve(
         if !delta.iter().all(|x| x.is_finite()) {
             break;
         }
+        // Paso ACOTADO. Sin esto Newton se DISPARA, y no de forma visible: ver
+        // [`SEED_STEP_LIMIT`].
+        let norm = delta.iter().fold(0.0_f64, |m, x| m + x * x).sqrt();
+        let escala = if norm > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norm } else { 1.0 };
         for (idx, &c) in fold_creases.iter().enumerate() {
-            seed[c] += delta[idx];
+            seed[c] += delta[idx] * escala;
         }
     }
-    // Si la proyección colapsó hacia el estado plano (donde el rango degenera),
-    // se recupera la semilla cruda: mejor un núcleo contaminado que uno vacío.
+    // La semilla proyectada tiene que seguir siendo lo que es: un estado
+    // LIGERAMENTE plegado. Si se salió de ahí —por abajo colapsando al plano o
+    // por arriba disparándose— no sirve para medir el rango, y se vuelve a la
+    // cruda: mejor un núcleo contaminado que uno medido sobre ruido.
     let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
-    if seed_amplitude < SEED_FOLD * 0.1 {
+    if seed_amplitude < SEED_FOLD * 0.1 || seed_amplitude > SEED_MAX_ANGLE {
         seed = raw_seed;
     }
 

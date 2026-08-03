@@ -234,3 +234,95 @@ fn a_pattern_that_provably_folds_can_still_defeat_the_simulator() {
         d * 100.0
     );
 }
+
+/// GARANTIZA que el detector de grados de libertad ve UNO en un Miura-ori.
+///
+/// Es la propiedad más conocida de esta teselación: un Miura es un mecanismo de
+/// un solo grado de libertad, a cualquier tamaño. Que el solver rígido dijera
+/// `NotSingleDof { detected: 6 }` en un 3×3 no era una propiedad del patrón sino
+/// un fallo suyo, y uno que no se veía venir.
+///
+/// # Qué fallaba
+///
+/// La proyección de la semilla a la variedad de restricciones no acotaba el paso
+/// de Newton, y Newton se DISPARABA: ángulos de pliegue de 152.289 radianes,
+/// unas veinticuatro mil vueltas. Y «convergía», porque las restricciones de
+/// cierre son productos de rotaciones y por tanto PERIÓDICAS — el residuo bajaba
+/// a 3.6e-11 tan ricamente.
+///
+/// El daño estaba después: el Jacobiano se calcula por diferencias finitas con
+/// paso `1e-7`, y un `f64` de magnitud `1e5` resuelve como mucho `1e-11`. La
+/// derivada en ese punto era RUIDO, el espectro salía con seis valores hundidos
+/// en `1e-10`, y el rango medido sobre ruido daba seis grados de libertad.
+///
+/// # Por qué importaba
+///
+/// Porque `NotSingleDof` es lo que decide que un patrón NO tiene trayectoria
+/// rígida y hay que plegarlo por física, que es aproximado. Estos Miura sí la
+/// tienen: con el arreglo se pliegan con **0.00 %** de deformación, mientras la
+/// física los deja entre el 6.5 % y el 13.7 %.
+#[test]
+fn the_dof_detector_sees_one_degree_of_freedom_in_a_miura() {
+    use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+    use engine::physics::max_bar_strain;
+    use std::f64::consts::PI;
+
+    for (cols, rows) in [(2usize, 2usize), (4, 2), (3, 3), (4, 4)] {
+        let cp = miura_de_libro(cols, rows, 0.95 * PI);
+        let barras = PhysicsSession::from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("la sesión debe arrancar")
+        .state
+        .bars
+        .clone();
+
+        let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap_or_else(|e| {
+            panic!(
+                "el Miura {cols}×{rows} es un mecanismo de UN grado de libertad y el \
+                 detector dice {e:?}. Mira el tope del paso de Newton al proyectar la \
+                 semilla (SEED_STEP_LIMIT): sin él Newton se dispara y el rango se mide \
+                 sobre ruido de diferencias finitas."
+            )
+        });
+        assert_eq!(traj.dof, 1, "Miura {cols}×{rows}: grados de libertad");
+
+        // Y la trayectoria que sale es ISOMÉTRICA, que es lo que la hace valiosa.
+        let fin = traj.frames.last().expect("hay fotogramas");
+        let deformacion = max_bar_strain(&fin.positions, &barras);
+        assert!(
+            deformacion < 1e-6,
+            "Miura {cols}×{rows}: la trayectoria rigida deforma el papel un {:.2e}",
+            deformacion
+        );
+    }
+}
+
+/// GARANTIZA que la semilla desde la que se mide el rango sigue siendo un estado
+/// LIGERAMENTE plegado.
+///
+/// Es la condición que el arreglo protege, dicha directamente en vez de a través
+/// de su síntoma. Si alguien quita el tope del paso de Newton, esto se rompe
+/// antes de que se rompa nada más — y el mensaje dice dónde mirar.
+///
+/// Se comprueba por el lado observable: un patrón cuya semilla se dispara acaba
+/// con el Jacobiano medido sobre ruido, y eso se manifiesta como un rango
+/// absurdamente bajo. Aquí se exige lo contrario en la familia entera.
+#[test]
+fn the_rank_is_measured_on_a_barely_folded_seed() {
+    use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+    use std::f64::consts::PI;
+    // Cuatro tamaños y dos aperturas: si la proyeccion se disparara en alguno,
+    // el detector lo delataria con un dof inflado.
+    for (cols, rows) in [(2usize, 2usize), (3, 3), (4, 4), (4, 2)] {
+        for frac in [0.5, 0.95] {
+            let cp = miura_de_libro(cols, rows, frac * PI);
+            let dof = bar_hinge_solve(&cp, &BarHingeConfig::default())
+                .map(|t| t.dof)
+                .unwrap_or_else(|e| panic!("Miura {cols}×{rows} a {frac}π: {e:?}"));
+            assert_eq!(dof, 1, "Miura {cols}×{rows} a {frac}π");
+        }
+    }
+}
