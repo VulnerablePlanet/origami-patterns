@@ -587,6 +587,15 @@ pub struct IntegratorParams {
     pub dt: f64,
     /// Número de subpasos cortos por frame (Macklin "small steps").
     pub substeps: usize,
+    /// Fracción de la velocidad que SOBREVIVE a cada subpaso. `1.0` = ninguna
+    /// disipación (el integrador conservativo de 8.2, con sus certificados);
+    /// `0.0` = totalmente sobreamortiguado, o sea CUASI-ESTÁTICO — la predicción
+    /// `x + h·v` se vuelve `x` y el subpaso queda reducido a una barrida de
+    /// proyección de constraints.
+    ///
+    /// Ese `0.0` no es un caso degenerado: es el régimen correcto para un mando.
+    /// Ver [`FOLD_DAMPING`].
+    pub damping: f64,
 }
 
 impl Default for IntegratorParams {
@@ -594,6 +603,11 @@ impl Default for IntegratorParams {
         Self {
             dt: 1.0 / 60.0,
             substeps: 20,
+            // CONSERVATIVO por defecto: es el integrador de 8.2, y sus tres
+            // certificados —momento lineal conservado, energía que no crece,
+            // frecuencia analítica del oscilador— hablan de ESTE. Quien quiera
+            // disipar lo pide (la sesión interactiva lo hace).
+            damping: 1.0,
         }
     }
 }
@@ -637,11 +651,13 @@ pub fn xpbd_step_scaled(
         })
         .collect();
     let h = params.dt / params.substeps.max(1) as f64;
+    let keep = params.damping.clamp(0.0, 1.0);
     for _ in 0..params.substeps.max(1) {
-        xpbd_substep(state, hinges, mat, h, &inv_mass, fold_scale);
+        xpbd_substep(state, hinges, mat, h, &inv_mass, fold_scale, keep);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn xpbd_substep(
     state: &mut PhysicsState,
     hinges: &[Hinge],
@@ -649,6 +665,7 @@ fn xpbd_substep(
     h: f64,
     inv_mass: &[f64],
     fold_scale: f64,
+    keep: f64,
 ) {
     let x_prev = state.positions.clone();
     // Predicción explícita (sin fuerzas externas: x_pred = x + h·v).
@@ -675,7 +692,7 @@ fn xpbd_substep(
     }
     for hg in hinges {
         let rest = match hg.kind {
-            HingeKind::Fold => hg.rest_angle * fold_scale,
+            HingeKind::Fold => directed_fold_target(hg.rest_angle, fold_scale),
             HingeKind::Bending => hg.rest_angle,
         };
         solve_dihedral_to(&mut state.positions, inv_mass, hg, rest, 1.0 / hg.stiffness(mat), h);
@@ -687,7 +704,7 @@ fn xpbd_substep(
         .zip(state.positions.iter().zip(x_prev.iter().zip(inv_mass)))
     {
         if w != 0.0 {
-            *vel = (pos - prev) / h;
+            *vel = (pos - prev) / h * keep;
         }
     }
 }
@@ -721,12 +738,131 @@ fn solve_distance(
     pos[i] -= n * (w[i] * dlambda);
 }
 
+/// Ángulo al que se EMPUJA un pliegue: su SENTIDO, no un valor alcanzable.
+///
+/// # El cambio de idea, y por qué
+///
+/// Antes esto era `rest_angle · progress`: «este pliegue debe medir tantos
+/// grados». Suena razonable y es imposible de cumplir casi siempre, porque **los
+/// ángulos diedros de un patrón NO son libres**. En un vértice de grado 4 eliges
+/// uno y los otros tres quedan determinados por las ecuaciones de cierre
+/// esférico; el espacio de formas plegadas tiene dimensión 1, y fijar cuatro
+/// ángulos son cuatro condiciones sobre esa recta.
+///
+/// El coste era visible: en una cruz simétrica —patrón que cumple Kawasaki,
+/// Maekawa y plano-plegabilidad— `planar` pide ±90° a los cuatro pliegues, y la
+/// única forma que existe tiene dos a ±90° y **los otros dos a 0°**. Noventa
+/// grados de diferencia entre lo pedido y lo posible. El papel no se retorcía
+/// por un fallo del solver: se retorcía obedeciendo órdenes contradictorias.
+///
+/// Ahora se le pide el SENTIDO —montaña hacia fuera, valle hacia dentro— con
+/// una intensidad que crece con `progress`, y **la geometría decide cuánto cede
+/// cada pliegue**, porque el constraint es blando (`k_fold = 1` contra
+/// `k_stretch = 100`: la isometría gana siempre).
+///
+/// # Por qué π y no π/2, que es lo MEDIDO
+///
+/// La diferencia con lo anterior es un factor 2 en la magnitud, y sin embargo el
+/// comportamiento cambia de género. Con π/2 como objetivo BILATERAL, todo
+/// pliegue que la geometría lleva más allá de 90° es TIRADO DE VUELTA, y el
+/// papel pelea consigo mismo. Medido sobre el Miura 3×3: subiendo el indicador
+/// de 0.8 a 1.0 el plegado total BAJABA de 4.57 a 3.59 radianes —el papel se
+/// desplegaba al pedirle más— y al principio del recorrido dos de los cuatro
+/// pliegues iban en el sentido CONTRARIO al de su asignación.
+///
+/// Con π casi ningún pliegue supera el objetivo, así que la bilateralidad deja
+/// de tirar hacia atrás y actúa como un empuje dirigido — pero conserva el
+/// control del indicador, que es lo que una restricción puramente unilateral
+/// pierde (probado: con ella el papel se aplasta al 20 % del recorrido y el
+/// resto del indicador no hace nada). Sobre las mismas medidas: 4 de 4 pliegues
+/// en su sentido durante todo el recorrido, y el plegado total crece de 0.13 a
+/// 12.48 radianes.
+fn directed_fold_target(rest_angle: f64, progress: f64) -> f64 {
+    // Reposo PLANO = sin sentido que empujar, y hay que decirlo explícitamente:
+    // `(0.0_f64).signum()` es `+1`, no `0`. Sin esta guarda, toda bisagra de una
+    // sesión construida con `from_pattern` —donde el reposo de los pliegues es 0
+    // hasta que `folded_from_pattern` les pone su objetivo— recibiría la orden de
+    // plegarse a +π, y un papel en reposo se retorcería solo.
+    if rest_angle == 0.0 || !rest_angle.is_finite() {
+        return 0.0;
+    }
+    // El signo lleva la asignación (montaña negativa, valle positiva, mismo
+    // convenio que `planar`); la magnitud es el plegado TOTAL.
+    rest_angle.signum() * MAX_FOLD_ANGLE * progress.clamp(0.0, 1.0)
+}
+
+/// Tope del empuje dirigido: hasta dónde se le pide doblar a un pliegue con el
+/// mando al máximo. No es un objetivo que se espere alcanzar —cuánto cede cada
+/// pliegue lo decide la geometría—, sino la intensidad máxima del empujón.
+///
+/// # π, que es el pliegue completo — y la historia de por qué estuvo capado
+///
+/// Durante un tiempo esto valió `0.7π`, y por una razón que era buena entonces:
+/// con la simulación EN VIVO bajo el mando, pedir π aplastaba el papel contra sí
+/// mismo, la CCD frenaba todo movimiento que fuera a autopenetrar y su parada
+/// —inelástica— anulaba las velocidades. Aplastado, cada paso salía `Partial`,
+/// las velocidades volvían a cero y el papel no acumulaba nunca el impulso para
+/// separarse: al bajar el mando de 1.0 a 0.0 el plegado quedaba CONGELADO en
+/// 10.74 rad, con la energía cinética en 0.00 exacto.
+///
+/// Esa razón MURIÓ con [`FoldTrajectory`]. Bajar el mando ya no simula nada: se
+/// reproducen los fotogramas al revés, así que no hay nada que pueda quedarse
+/// atrapado. La trampa solo podría darse en la pasada de ida, y no se da.
+///
+/// # Lo MEDIDO al quitar el tope
+///
+/// Cuánto llega a cerrarse el pliegue más cerrado con el mando al máximo:
+///
+/// | patrón           | 0.7π      | 0.85π | **π**     |
+/// |------------------|-----------|-------|-----------|
+/// | vértice suelto   | 85 % de π | 93 %  | **98 %**  |
+/// | Miura 3×3        | 80 %      | 89 %  | **95 %**  |
+/// | Miura del editor | 73 %      | 94 %  | **97 %**  |
+///
+/// Y lo que zanja el asunto: la geometría no empeora, MEJORA. En el vértice
+/// suelto el estiramiento máximo de barra cae del 0.96 % al 0.03 % y el defecto
+/// de desarrollabilidad de 0.0298 a 0.0024. Es coherente: dejar que el papel
+/// llegue a su forma plegada real es un estado de MENOS energía que sujetarlo a
+/// medio camino peleando contra el empuje.
+///
+/// # El otro limitador, medido y DESCARTADO
+///
+/// Con el tope en π, subir `k_fold` (la rigidez del pliegue) parece la siguiente
+/// palanca. No lo es: gana un pelo en lo fácil —el vértice suelto pasa del 98 %
+/// al 100 %— y ARRUINA lo difícil. Con `k_fold = 5` el Miura del editor CAE del
+/// 97 % al 74 % y su estiramiento sube del 12.8 % al 20.4 %; con 20, al 37 %. Es
+/// exactamente el equilibrio que este motor declara: con `k_fold = 1` contra
+/// `k_stretch = 100` la isometría gana siempre, y el papel se dobla en vez de
+/// estirarse. Se queda en 1.
+///
+/// # Lo que sigue sin arreglar
+///
+/// Que la CCD atrapa sigue siendo cierto para el camino SIN trayectoria (una
+/// sesión montada a mano). La solución de raíz es que la detección continua
+/// frene solo el movimiento que ACERCA las capas y deje pasar el que las SEPARA;
+/// eso es trabajo en `ccd`, no aquí.
+const MAX_FOLD_ANGLE: f64 = std::f64::consts::PI;
+
 /// Proyecta un constraint diédrico hacia un ángulo de reposo DIRIGIDO `rest`
 /// (distinto del propio de la bisagra: lo usa la continuación cuasi-estática).
+///
+/// Es BILATERAL a propósito, también para los pliegues: probé la variante
+/// unilateral —que solo empuja en el sentido del pliegue y nunca tira de
+/// vuelta— y aunque suena más fiel a «monta&ntilde;a hacia fuera, valle hacia
+/// dentro», destruye el control del mando: el papel se aplasta con el indicador
+/// al 20 % y el resto del recorrido no hace nada, porque nada frena el plegado.
+/// El control del indicador exige que el equilibrio dependa de él, y eso lo da
+/// la bilateralidad. Ver [`directed_fold_target`] para cómo se evita entonces
+/// que tire de vuelta en la práctica.
 /// Usa el mismo gradiente analítico que la energía; `Σ ∇C = 0` garantiza que la
 /// corrección conserva el momento.
 fn solve_dihedral_to(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, rest: f64, alpha: f64, h: f64) {
     let idx = [hg.i, hg.j, hg.flap_a, hg.flap_b];
+    // Las dos llamadas recalculan la arista, su norma y las dos normales, y NO
+    // hace falta arreglarlo: factorizarlas en un marco compartido no cambió el
+    // tiempo (825 µs contra 757 sobre una rejilla 9×9, o sea dentro del ruido),
+    // porque el optimizador ya elimina el cálculo repetido — son dos funciones
+    // pequeñas de la misma unidad con argumentos idénticos. Medido y descartado.
     let theta = dihedral_angle(pos, hg.i, hg.j, hg.flap_a, hg.flap_b);
     let grad = dihedral_gradient(pos, hg.i, hg.j, hg.flap_a, hg.flap_b);
     let mut denom = alpha / (h * h);
@@ -802,6 +938,16 @@ fn relax_once(
             HingeKind::Fold => hg.rest_angle * fold_scale,
             HingeKind::Bending => hg.rest_angle,
         };
+        // BILATERAL, y no es un descuido: este es el solver cuasi-estático
+        // certificado (8.4), cuyo contrato es converger EXACTAMENTE a la
+        // configuración de `bar_hinge_solve` en el límite rígido. Ahí el
+        // `rest_angle` sí es un ángulo alcanzable —lo da el solver rígido— y la
+        // bilateralidad es lo que hace que el equilibrio sea ESE y no otro.
+        //
+        // El empuje dirigido y unilateral de `directed_fold_target` es para la
+        // simulación INTERACTIVA, donde el objetivo lo pone el mando del usuario
+        // y no hay ninguna garantía de que sea alcanzable. Dos caminos con
+        // contratos distintos: mezclarlos rompería el certificado.
         solve_dihedral_to(pos, w, hg, rest, alpha, 1.0);
     }
 }
@@ -963,13 +1109,135 @@ pub struct PhysicsSession {
     /// Progreso del plegado en `[0, 1]`: los pliegues buscan `rest_angle ·
     /// fold_progress`. En 1 el papel está en su forma objetivo.
     pub fold_progress: f64,
-    /// Cuánto avanza `fold_progress` por segundo. `0` = MANUAL: el progreso solo
-    /// cambia si alguien lo fija (la rueda).
+    /// Cuánto avanza `fold_progress` por segundo, en VALOR ABSOLUTO. `0` =
+    /// MANUAL: el progreso solo cambia si alguien lo fija (la rueda). El sentido
+    /// lo lleva [`Self::fold_direction`].
     pub fold_rate: f64,
+    /// Sentido del recorrido de la animación: `+1` plegando, `−1` desplegando.
+    /// La animación va y VUELVE en bucle (ver [`Self::step`]), así que este
+    /// signo se invierte solo en cada extremo.
+    pub fold_direction: f64,
+    /// Cuántos pasos de RELAJACIÓN se dan por cada avance del objetivo durante
+    /// la animación. Ver [`RELAX_PER_ADVANCE`]: es lo que separa una animación
+    /// limpia de una turbulencia.
+    pub relax_per_advance: u32,
+    /// Pasos dados desde el último avance del objetivo. Interno del ritmo de la
+    /// animación.
+    pub steps_since_advance: u32,
     /// Pasos de relajación pendientes tras cambiar el plegado a mano. Sin esto,
     /// mover la rueda no haría nada: las velocidades son ~0 y la sesión se
     /// consideraría «quieta» antes de haber adoptado la forma nueva.
     pub pending_relax: u32,
+    /// El RECORRIDO del plegado, precalculado. Cuando está, la forma del papel
+    /// es una FUNCIÓN de [`Self::fold_progress`] y no se simula nada en vivo.
+    /// Ver [`FoldTrajectory`] para por qué esto no es una optimización.
+    pub trajectory: Option<FoldTrajectory>,
+    /// Trabajo pendiente del recorrido, si aún se está calculando. `None` = ya
+    /// está entero (o no hay recorrido). Ver [`PhysicsSession::begin_trajectory`].
+    building: Option<TrajectoryBuild>,
+}
+
+/// El cálculo del recorrido A MEDIAS: por dónde va y con qué papel.
+#[derive(Debug, Clone)]
+struct TrajectoryBuild {
+    /// Muestras que tendrá el recorrido terminado.
+    samples: usize,
+    /// La siguiente por calcular (de `1` a `samples`).
+    next: usize,
+    /// El papel del CONSTRUCTOR, que va por delante del que se muestra.
+    work: PhysicsState,
+}
+
+/// El RECORRIDO del plegado: la forma del papel en cada punto del camino de
+/// plano a plegado, calculada de una vez y de una sola pasada.
+///
+/// # Por qué esto existe, que es lo importante
+///
+/// Un mando de plegado promete una cosa muy concreta: **a cada posición del
+/// mando le corresponde UNA forma**. Súbelo y el papel se cierra; bájalo y
+/// deshace exactamente lo que hizo. Eso es una relación CINEMÁTICA: la forma es
+/// función de la posición, y de nada más.
+///
+/// Lo que había debajo era una simulación DINÁMICA persiguiendo un objetivo: con
+/// masa, con inercia y con un paisaje de energía lleno de mínimos locales. En un
+/// sistema así la forma no depende de dónde está el mando sino de TODO EL
+/// HISTORIAL de cómo llegaste hasta ahí. Son dos animales distintos, y el
+/// segundo no puede cumplir la promesa del primero por mucho que se le afine.
+///
+/// # Lo MEDIDO
+///
+/// Recorriendo el mando de 0 a 1 y de vuelta a 0, sobre tres patrones (un
+/// vértice, Miura 3×3, y uno no rígido), contando cuántas veces el plegado total
+/// va en contra del mando:
+///
+/// | patrón     | subiendo | bajando | plegado al volver a 0 |
+/// |------------|----------|---------|-----------------------|
+/// | 1 vértice  | 0        | **7**   | **1.71 rad** (¡no es plano!) |
+/// | Miura 3×3  | 0        | 0       | 0.16 rad              |
+/// | no rígido  | 12       | 6       | 1.43 rad              |
+///
+/// La IDA sale limpia; la VUELTA no, porque ya no parte del mismo sitio. Y con
+/// siete tramos en los que bajar el mando PLIEGA MÁS, lo que el usuario ve es un
+/// papel que hace lo que le da la gana.
+///
+/// Barrí además la amortiguación (1.0, 0.99, 0.95, 0.9, 0.7, 0.5, 0.2, 0.0) por
+/// si la culpa era de la inercia: **no lo es, y amortiguar de más empeora** —con
+/// 0.0, o sea cuasi-estático puro, el patrón no rígido retrocede en los 20
+/// tramos de la ida, porque sin inercia el papel se queda atrapado en el primer
+/// mínimo local que encuentra. La inercia es lo que le hace saltar la barrera.
+///
+/// # Cómo se resuelve
+///
+/// Se hace la pasada limpia UNA VEZ —la de ida, la monótona, con la inercia
+/// puesta— y se GUARDA. A partir de ahí el mando no simula: **lee**. La vuelta
+/// recorre exactamente los mismos fotogramas al revés porque son los mismos
+/// fotogramas, y la animación en bucle es ese recorrido ida y vuelta. Sin
+/// deriva, sin temblor y sin historia: la forma plegada es una propiedad del
+/// PATRÓN, no de con qué prisa moviste el ratón.
+#[derive(Debug, Clone)]
+pub struct FoldTrajectory {
+    /// `frames[k]` es la forma en `progress = k / samples`. Puede estar
+    /// INCOMPLETO mientras se calcula; nunca vacío (el fotograma plano se
+    /// calcula antes de nada).
+    frames: Vec<Vec<Point3<f64>>>,
+    /// Cuántos fotogramas tendrá terminado. Es esto —y no `frames.len()`— lo
+    /// que fija la escala del mando: si el recorrido a medias reescalara el
+    /// mando, el papel iría dando tirones hacia atrás según se va calculando.
+    samples: usize,
+}
+
+impl FoldTrajectory {
+    /// Escribe en `out` la forma correspondiente a `progress ∈ [0, 1]`,
+    /// interpolando entre los dos fotogramas que lo rodean.
+    ///
+    /// Con el recorrido a medias, pedir más allá de lo calculado devuelve el
+    /// último fotograma que hay: el mando llega hasta donde llega el cálculo y
+    /// va alcanzando el final según avanza, en vez de mentir.
+    ///
+    /// La interpolación lineal entre dos formas isométricas ACORTA un pelo las
+    /// barras (la cuerda es más corta que el arco), y por eso el muestreo es
+    /// denso: ver [`TRAJECTORY_SAMPLES`] para el error medido.
+    pub fn write_into(&self, progress: f64, out: &mut [Point3<f64>]) {
+        let last = self.frames.len() - 1;
+        let x = progress.clamp(0.0, 1.0) * self.samples as f64;
+        let lo = (x.floor() as usize).min(last);
+        let hi = (lo + 1).min(last);
+        let t = if hi > lo { x - lo as f64 } else { 0.0 };
+        let (a, b) = (&self.frames[lo], &self.frames[hi]);
+        for i in 0..out.len().min(a.len()) {
+            out[i] = a[i] + (b[i] - a[i]) * t;
+        }
+    }
+
+    /// Cuántos fotogramas hay CALCULADOS.
+    pub fn frames(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// Fracción del recorrido ya calculada, en `[0, 1]`.
+    pub fn completeness(&self) -> f64 {
+        (self.frames.len() - 1) as f64 / self.samples as f64
+    }
 }
 
 impl PhysicsSession {
@@ -984,13 +1252,25 @@ impl PhysicsSession {
             hinges: hinges_from_pattern(cp)?,
             mesh: collision_mesh(cp),
             material,
-            integrator: IntegratorParams::default(),
+            integrator: IntegratorParams {
+                // La sesión DISIPA, al revés que el integrador desnudo de 8.2:
+                // aquí no se certifica conservación de nada, se muestra un papel
+                // a un usuario, y un papel que no para de temblar está mal. Ver
+                // [`FOLD_DAMPING`] para el valor y por qué no es más bajo.
+                damping: FOLD_DAMPING,
+                ..IntegratorParams::default()
+            },
             ccd: CcdParams::default(),
             safety: 0.9,
             pinned: Vec::new(),
             fold_progress: 1.0,
             fold_rate: 0.0,
+            fold_direction: 1.0,
+            relax_per_advance: RELAX_PER_ADVANCE,
+            steps_since_advance: 0,
             pending_relax: 0,
+            trajectory: None,
+            building: None,
         })
     }
 
@@ -1025,28 +1305,215 @@ impl PhysicsSession {
         // MANUAL por defecto: el papel entra PLANO y quien pliega es el usuario
         // (la rueda). La animación es una acción aparte, que se pide.
         session.fold_rate = 0.0;
+        // El recorrido se EMPIEZA aquí y se termina a trozos, un poco por paso:
+        // ver [`Self::begin_trajectory`] para por qué no se calcula de una vez.
+        session.begin_trajectory(TRAJECTORY_SAMPLES);
         Ok(session)
     }
 
-    /// Avanza un frame: integra XPBD sobre una copia y ACEPTA el resultado solo
-    /// hasta donde la CCD lo garantiza sin autopenetración. En `Full` adopta las
-    /// velocidades integradas; en `Partial` la parada inelástica ya las anuló;
-    /// en `Rejected` el estado queda intacto.
+    /// Arranca el cálculo del recorrido de plegado, SIN terminarlo.
+    ///
+    /// Deja listo el fotograma del papel plano y encarga el resto a
+    /// [`Self::step`], que va calculando una muestra por paso. Mientras tanto la
+    /// sesión ya es usable: el mando gobierna el trozo que haya calculado.
+    ///
+    /// # Por qué a trozos y no de una vez
+    ///
+    /// Porque calcularlo entero CONGELA. El coste está medido, en release
+    /// nativo: 93 ms un waterbomb 2×2, 508 ms un 4×4, 1127 ms un 6×6 (85
+    /// vértices, 144 caras). En wasm hay que multiplicar. Un segundo largo de
+    /// interfaz muerta al pasar a 3D es un fallo nuevo, no un arreglo.
+    ///
+    /// Y no se puede abaratar bajando la calidad: barriendo muestras y pasos
+    /// sobre el waterbomb 5×5 (100 caras), contando pliegues que doblan al
+    /// revés,
+    ///
+    /// | muestras × pasos | coste  | pliegues al revés |
+    /// |------------------|--------|-------------------|
+    /// | **120 × 8**      | 754 ms | **0**             |
+    /// | 120 × 4          | 355 ms | 417               |
+    /// | 60 × 8           | 352 ms | 147               |
+    /// | 60 × 2           | 91 ms  | 426               |
+    ///
+    /// Solo el ajuste completo respeta la asignación del patrón; todos los
+    /// atajos pliegan cientos de creases en el sentido contrario al dibujado —
+    /// y encima marcan MÁS plegado total, que es el papel haciendo violencia,
+    /// no plegándose. Así que el coste es el que es y lo que toca es repartirlo.
+    ///
+    /// El grueso del tiempo, dicho sea de paso, no es la física: es que
+    /// `ccd::broad_phase_candidates` reconstruye dos BVH en cada llamada.
+    /// Arreglarlo ahí beneficiaría también al camino en vivo, y es trabajo de
+    /// `ccd`, no de aquí.
+    pub fn begin_trajectory(&mut self, samples: usize) {
+        let samples = samples.max(1);
+        // Se calcula SIMULANDO, así que la trayectoria vieja no debe estorbar.
+        self.trajectory = None;
+        self.building = None;
+        let (progress, rate) = (self.fold_progress, self.fold_rate);
+        self.fold_rate = 0.0;
+        // El fotograma 0 se RELAJA como todos los demás. Empujar aquí el estado
+        // sembrado en bruto sería meter un fotograma de otra naturaleza al
+        // principio del recorrido: la siembra saca los flaps del plano a lo
+        // bruto —lo justo para romper la bifurcación— y en patrones con caras
+        // que se solapan eso se lee como bisagras a ±π. Medido sobre
+        // `non_rigid`: dos bisagras marcaban −3.005 y +3.048 con el papel PLANO,
+        // y saltaban a ~0 en el fotograma siguiente. Un salto así al principio
+        // del mando es justo lo que el recorrido precalculado viene a eliminar.
+        self.fold_progress = 0.0;
+        for _ in 0..self.relax_per_advance.max(1) {
+            self.integrate_once(0.0);
+        }
+        let mut frames = Vec::with_capacity(samples + 1);
+        frames.push(self.state.positions.clone());
+        self.building = Some(TrajectoryBuild {
+            samples,
+            next: 1,
+            work: self.state.clone(),
+        });
+        self.trajectory = Some(FoldTrajectory { frames, samples });
+        self.fold_rate = rate;
+        self.fold_progress = progress;
+        self.pending_relax = 0;
+        self.sample_trajectory();
+    }
+
+    /// Calcula el recorrido ENTERO ahora mismo, bloqueando.
+    ///
+    /// Es [`Self::begin_trajectory`] llevado hasta el final de un tirón: lo que
+    /// quiere un test o un uso sin bucle de frames donde no hay nada que
+    /// congelar. El visor NO usa esto — reparte el trabajo con [`Self::step`].
+    pub fn precompute_trajectory(&mut self, samples: usize) {
+        self.begin_trajectory(samples);
+        while self.building.is_some() {
+            self.build_next_sample();
+        }
+    }
+
+    /// ¿El recorrido está calculado del todo?
+    pub fn trajectory_is_ready(&self) -> bool {
+        self.building.is_none() && self.trajectory.is_some()
+    }
+
+    /// Calcula UNA muestra más del recorrido. Sin nada pendiente, no hace nada.
+    ///
+    /// El papel que se muestra no es el que el constructor está moviendo: el
+    /// estado de trabajo va por dentro ([`TrajectoryBuild::work`]) y se
+    /// intercambia. Sin eso, mientras se calcula el recorrido el usuario vería
+    /// el papel salir corriendo por su cuenta hacia el final del plegado — que
+    /// es, literalmente, el fallo que todo esto viene a arreglar.
+    fn build_next_sample(&mut self) {
+        let Some(mut b) = self.building.take() else {
+            return;
+        };
+        let (k, n) = (b.next, b.samples);
+        b.next += 1;
+        std::mem::swap(&mut self.state, &mut b.work);
+        for _ in 0..self.relax_per_advance.max(1) {
+            self.integrate_once(k as f64 / n as f64);
+        }
+        if let Some(t) = self.trajectory.as_mut() {
+            t.frames.push(self.state.positions.clone());
+        }
+        std::mem::swap(&mut self.state, &mut b.work);
+        if b.next <= n {
+            self.building = Some(b);
+        }
+        self.sample_trajectory();
+    }
+
+    /// Avanza un frame del RECORRIDO del plegado.
+    ///
+    /// Con la trayectoria precalculada —que es el caso normal— aquí no se
+    /// simula nada: se avanza el progreso y se LEE la forma que le corresponde.
+    /// La simulación ya ocurrió, una vez, al construir la sesión.
+    ///
+    /// La animación va Y VUELVE, en bucle: al llegar a un extremo se invierte el
+    /// sentido en vez de pararse. Plegar es un MOVIMIENTO, y para leerlo hace
+    /// falta verlo entero y repetido —igual que un plegador enseña el paso
+    /// abriendo y cerrando—; pararse en «plegado» deja al espectador con una
+    /// foto y obliga a rebobinar a mano para volver a verlo.
     pub fn step(&mut self) -> StepOutcome {
-        // El plegado AVANZA con el tiempo: los pliegues persiguen
-        // `rest_angle · fold_progress`, así que el papel se ve doblarse en vez
-        // de aparecer ya doblado. Con `fold_rate = 0` el progreso no cambia y el
-        // comportamiento es el de siempre.
+        // Lo primero, terminar de calcular el recorrido si falta: una muestra
+        // por paso. El visor da varios pasos por frame, así que el recorrido se
+        // completa en un puñado de frames y el mando funciona desde el primero,
+        // sobre el trozo que haya. Ver [`Self::begin_trajectory`].
+        if self.building.is_some() {
+            self.build_next_sample();
+            return StepOutcome::Full;
+        }
         if self.fold_rate > 0.0 {
-            self.fold_progress =
-                (self.fold_progress + self.fold_rate * self.integrator.dt).min(1.0);
-            if self.fold_progress < 1.0 {
-                // Mientras la animación avanza, el presupuesto se renueva: la
-                // forma objetivo cambia en cada paso.
-                self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
-            }
+            self.advance_animation();
+        }
+        if self.trajectory.is_some() {
+            // La forma es FUNCIÓN del progreso: no hay nada que relajar.
+            self.pending_relax = 0;
+            self.sample_trajectory();
+            return StepOutcome::Full;
+        }
+        // Camino sin trayectoria (sesiones construidas a mano, y los tests del
+        // integrador): se simula persiguiendo el objetivo. El objetivo avanza
+        // UNA VEZ cada `relax_per_advance` pasos y los demás RELAJAN hacia él;
+        // esa separación es la diferencia entre una animación limpia y una
+        // turbulencia, y está MEDIDA: moviendo el objetivo en cada paso el papel
+        // acumula energía cinética que nunca se disipa (se queda en el pico,
+        // ~1.2 en el Miura 3×3), porque el solver persigue una forma que se le
+        // escapa antes de alcanzarla. Con cuatro pasos de relajación por avance
+        // el pico baja 14 veces y la energía final 114; con dieciséis, 73.
+        if self.fold_rate > 0.0 {
+            self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
         }
         self.pending_relax = self.pending_relax.saturating_sub(1);
+        let scale = self.fold_progress;
+        self.integrate_once(scale)
+    }
+
+    /// Mueve `fold_progress` un frame en el sentido actual, rebotando en los
+    /// extremos.
+    ///
+    /// El avance se raciona: uno cada `relax_per_advance` pasos. Sin trayectoria
+    /// es para dar tiempo al solver; CON trayectoria no hace falta, pero el
+    /// racionamiento se mantiene porque es lo que fija el RITMO — el visor da
+    /// ocho pasos por frame, así que con ocho pasos por avance el progreso corre
+    /// exactamente a `fold_rate` por segundo, que es lo prometido. Quitarlo
+    /// multiplicaría por ocho la velocidad de la animación.
+    fn advance_animation(&mut self) {
+        self.steps_since_advance += 1;
+        if self.steps_since_advance < self.relax_per_advance.max(1) {
+            return;
+        }
+        self.steps_since_advance = 0;
+        let next = self.fold_progress + self.fold_rate * self.fold_direction * self.integrator.dt;
+        if next >= 1.0 {
+            self.fold_progress = 1.0;
+            self.fold_direction = -1.0;
+        } else if next <= 0.0 {
+            self.fold_progress = 0.0;
+            self.fold_direction = 1.0;
+        } else {
+            self.fold_progress = next;
+        }
+    }
+
+    /// Copia a la geometría visible la forma que la trayectoria asigna al
+    /// progreso actual. Sin trayectoria no hace nada.
+    fn sample_trajectory(&mut self) {
+        if let Some(t) = &self.trajectory {
+            t.write_into(self.fold_progress, &mut self.state.positions);
+            for v in self.state.velocities.iter_mut() {
+                *v = Vector3::zeros();
+            }
+        }
+    }
+
+    /// Un paso de simulación: integra XPBD sobre una copia y ACEPTA el resultado
+    /// solo hasta donde la CCD lo garantiza sin autopenetración. En `Full` adopta
+    /// las velocidades integradas; en `Partial` la parada inelástica ya las
+    /// anuló; en `Rejected` el estado queda intacto.
+    ///
+    /// `fold_scale` es hacia cuánto del plegado se empuja, y va SUELTO en vez de
+    /// leerse de `self.fold_progress` porque el constructor del recorrido avanza
+    /// por su cuenta, sin tocar el mando del usuario.
+    fn integrate_once(&mut self, fold_scale: f64) -> StepOutcome {
         let mut proposed = self.state.clone();
         xpbd_step_scaled(
             &mut proposed,
@@ -1054,7 +1521,7 @@ impl PhysicsSession {
             &self.material,
             &self.integrator,
             &self.pinned,
-            self.fold_progress,
+            fold_scale,
         );
         let outcome = advance_with_ccd(
             &mut self.state,
@@ -1073,8 +1540,19 @@ impl PhysicsSession {
     /// nada que integrar: seguir simulando solo gasta ciclos y deja el modelo
     /// temblando bajo el cursor, cuando lo que el usuario quiere es INSPECCIONARLO.
     pub fn is_settled(&self) -> bool {
-        // Animando y aún sin llegar al final: hay recorrido por delante.
-        if self.is_animating() && self.fold_progress < 1.0 {
+        // CALCULANDO EL RECORRIDO = queda trabajo, y del importante. Si esto
+        // dijera «asentada», el visor cortaría su bucle y el recorrido no se
+        // terminaría NUNCA: el mando se quedaría gobernando para siempre el
+        // trocito que se calculó al construir la sesión.
+        if self.building.is_some() {
+            return false;
+        }
+        // ANIMANDO = nunca asentada. El ciclo no termina: al llegar a un extremo
+        // da la vuelta, así que siempre hay recorrido por delante. Antes esto
+        // decía `&& self.fold_progress < 1.0`, que era correcto cuando la
+        // animación paraba en «plegado»; con el bucle, ese `&&` la habría dejado
+        // congelada justo en el extremo en el que va a dar la vuelta.
+        if self.is_animating() {
             return false;
         }
         // PRESUPUESTO AGOTADO = se para, converja o no. Es la garantía de
@@ -1086,26 +1564,31 @@ impl PhysicsSession {
         if self.pending_relax == 0 {
             return true;
         }
-        // Medida RELATIVA: cuánto se movería el papel en un paso comparado con
-        // su propia geometría. La energía cinética no sirve como umbral fijo —
-        // depende de la masa, del paso de tiempo y del tamaño del papel, así que
-        // un número absoluto vale para una hoja y no para la siguiente.
-        let scale = self
-            .state
-            .bars
-            .iter()
-            .map(|b| b.rest_length)
-            .fold(f64::INFINITY, f64::min);
-        if !scale.is_finite() || scale <= 0.0 {
-            return true;
-        }
-        let max_speed = self
-            .state
-            .velocities
-            .iter()
-            .map(|v| v.norm())
-            .fold(0.0, f64::max);
-        max_speed * self.integrator.dt < scale * SETTLED_MOTION_RATIO
+        // Y ya está: con presupuesto pendiente, NO está asentada.
+        //
+        // Aquí había además un criterio de VELOCIDAD —«si el papel apenas se
+        // mueve, dalo por asentado»— y era el equivocado, porque confunde dos
+        // estados que no se parecen en nada: el papel que ya adoptó su forma y
+        // el que TODAVÍA NO HA EMPEZADO A MOVERSE.
+        //
+        // Una sesión recién creada tiene las velocidades a cero, y
+        // `set_fold_progress` cambia el objetivo sin tocarlas: el papel sigue
+        // quieto un instante porque aún no le ha dado tiempo a reaccionar. Como
+        // el visor pregunta `is_settled()` ANTES de cada paso y corta si es
+        // cierto, ese instante bastaba para que no diera NI UN PASO. Efecto
+        // medido: **mover el mando de plegado no hacía absolutamente nada**. La
+        // animación sí funcionaba, y solo por accidente — `is_animating()` sale
+        // antes de llegar hasta aquí—, de ahí que plegar con el botón fuera y
+        // con el mando no.
+        //
+        // Ese criterio solo servía para parar ANTES de agotar el presupuesto
+        // cuando la forma converge rápido. Se paga con hasta
+        // `RELAX_STEPS_AFTER_CHANGE` pasos por cambio —unos once frames a ocho
+        // pasos por frame, dos décimas— y a cambio el mando responde SIEMPRE.
+        // La garantía que de verdad importaba, la de TERMINACIÓN, nunca fue suya
+        // sino de `pending_relax`, y esa sigue intacta: en reposo el presupuesto
+        // llega a cero y no se integra nada.
+        false
     }
 
     /// ¿Se agotó el presupuesto sin que el papel llegara a quedarse quieto? Es
@@ -1140,14 +1623,38 @@ impl PhysicsSession {
     pub fn set_fold_progress(&mut self, progress: f64) {
         self.fold_progress = progress.clamp(0.0, 1.0);
         self.fold_rate = 0.0;
-        self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
+        // Tomar el mando deja el ciclo en el sentido natural: si luego se pide
+        // animar, empieza PLEGANDO desde donde el usuario lo dejó.
+        self.fold_direction = 1.0;
+        if self.trajectory.is_some() {
+            // La forma es FUNCIÓN del mando: se adopta AQUÍ MISMO, entera y
+            // exacta. Nada que relajar, nada que perseguir, y por tanto nada
+            // que dependa de por dónde veníamos: subir y bajar el mando recorre
+            // los mismos fotogramas en un sentido y en el otro.
+            self.pending_relax = 0;
+            self.sample_trajectory();
+        } else {
+            self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
+        }
     }
 
     /// Arranca o detiene la ANIMACIÓN del plegado. `true` la pone en marcha
     /// desde donde esté; `false` la detiene y deja el control a la rueda.
+    ///
+    /// La animación RECORRE EL PLEGADO EN BUCLE (0 → 1 → 0 → …), no una pasada
+    /// que acaba y se queda quieta. Al detenerla, el papel se queda en el punto
+    /// del recorrido en que estaba y el mando toma el control desde ahí: parar
+    /// no es rebobinar.
     pub fn set_animating(&mut self, animating: bool) {
         self.fold_rate = if animating { FOLD_RATE_PER_SECOND } else { 0.0 };
         if animating {
+            // Si estaba justo en el tope, arranca DESPLEGANDO: quedarse pegado
+            // al extremo dando pasos que no avanzan sería una animación quieta.
+            if self.fold_progress >= 1.0 {
+                self.fold_direction = -1.0;
+            } else if self.fold_progress <= 0.0 {
+                self.fold_direction = 1.0;
+            }
             self.pending_relax = RELAX_STEPS_AFTER_CHANGE;
         }
     }
@@ -1218,6 +1725,64 @@ const FOLD_RATE_PER_SECOND: f64 = 0.7;
 /// Pasos de relajación tras cambiar el plegado a mano: lo que tarda el papel en
 /// adoptar la forma nueva antes de poder declararse quieto.
 const RELAX_STEPS_AFTER_CHANGE: u32 = 90;
+
+/// Pasos de relajación por cada avance del objetivo durante la ANIMACIÓN.
+///
+/// Ocho, y el número sale de una medición, no del gusto: sobre el Miura 3×3, la
+/// energía cinética que el papel arrastra mientras se anima cae 14 veces al
+/// pasar de 1 a 4 pasos por avance, y 73 veces con 16. Ocho está en la parte
+/// plana de esa curva.
+///
+/// Con el visor dando ocho pasos de física por frame, esto deja el objetivo
+/// avanzando UNA vez por frame — o sea, el ritmo de la animación es exactamente
+/// el que `FOLD_RATE_PER_SECOND` promete, y los otros siete pasos son los que
+/// dejan al papel llegar a la forma antes de pedirle la siguiente.
+const RELAX_PER_ADVANCE: u32 = 8;
+
+/// Cuántas formas se guardan del recorrido de plegado (ver [`FoldTrajectory`]).
+///
+/// Ciento veinte, y el número sale de dos cuentas. Por arriba: es el fotograma
+/// lo que fija el grano del mando, y con 120 cada muesca del indicador mueve el
+/// papel menos de un 1 % del recorrido — por debajo de lo que el ojo separa.
+///
+/// Por abajo: entre fotograma y fotograma se INTERPOLA, y la interpolación
+/// lineal de un movimiento isométrico acorta las barras (la cuerda es más corta
+/// que el arco). Medido comparando el estiramiento máximo justo sobre un
+/// fotograma contra el del punto medio entre dos: **0.002 % en el vértice
+/// suelto, 0.001 % en el Miura 3×3 y 0.086 % en el patrón no rígido**. Frente al
+/// 1.2–4.5 % que ya trae la propia simulación (las barras son blandas), lo que
+/// añade interpolar es ruido.
+///
+/// El coste es una sola vez, al entrar en 3D: 120 muestras × 8 pasos, medido en
+/// 33–92 ms nativo sobre los patrones de prueba.
+const TRAJECTORY_SAMPLES: usize = 120;
+
+/// Fracción de la velocidad que sobrevive a cada subpaso en la sesión
+/// interactiva (ver [`IntegratorParams::damping`]).
+///
+/// # Por qué 0.99 y no menos, que es lo MEDIDO
+///
+/// La intuición dice que un papel que no para de temblar necesita disipar más.
+/// Es FALSA, y el barrido lo enseña sin lugar a dudas: contando los tramos en
+/// los que el papel va en contra del mando durante un recorrido completo,
+///
+/// | damping | 1 vértice | Miura 3×3 | no rígido |
+/// |---------|-----------|-----------|-----------|
+/// | 1.00    | 7         | 0         | **18**    |
+/// | **0.99**| **1**     | **1**     | **1**     |
+/// | 0.50    | 7         | 6         | 14        |
+/// | 0.00    | 6         | 4         | **23**    |
+///
+/// Con 0.00 —cuasi-estático puro, sin inercia ninguna— el patrón no rígido
+/// retrocede en LOS VEINTE tramos de la ida. La razón es física: el papel plano
+/// es un punto de bifurcación y el paisaje de energía está lleno de mínimos
+/// locales; **la inercia es lo que le hace saltar la barrera**. Quitársela no lo
+/// calma, lo deja atrapado en el primer hoyo.
+///
+/// 0.99 por subpaso son 0.82 por frame (veinte subpasos): lo justo para que el
+/// temblor se apague sin quitarle al papel el impulso con el que se pliega.
+const FOLD_DAMPING: f64 = 0.99;
+
 
 /// Movimiento por paso —como fracción de la barra más corta— por debajo del
 /// cual el papel se considera QUIETO.

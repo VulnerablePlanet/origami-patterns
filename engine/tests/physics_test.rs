@@ -391,9 +391,11 @@ fn linear_momentum_is_conserved() {
     state.velocities[2] = Vector3::new(-0.03, 0.02, 0.07);
     let p0 = total_momentum(&state);
 
+    // Sin disipación: este test certifica el integrador CONSERVATIVO de 8.2.
     let params = IntegratorParams {
         dt: 1.0 / 60.0,
         substeps: 10,
+        ..IntegratorParams::default()
     };
     for _ in 0..50 {
         xpbd_step(&mut state, &hinges, &mat, &params, &[]);
@@ -414,9 +416,13 @@ fn mechanical_energy_does_not_grow() {
     let mat = Material::default();
     let e0 = kinetic_energy(&state) + elastic_energy(&state, &hinges, &mat);
 
+    // Sin disipación: amortiguar haría BAJAR la energía, y lo que se certifica
+    // aquí es que no CRECE — con damping el test pasaría por el motivo
+    // equivocado y dejaría de vigilar la estabilidad del integrador.
     let params = IntegratorParams {
         dt: 1.0 / 120.0,
         substeps: 10,
+        ..IntegratorParams::default()
     };
     let mut max_e: f64 = e0;
     for _ in 0..300 {
@@ -456,7 +462,13 @@ fn single_bar_oscillator_matches_analytic_frequency() {
     };
     let pinned = [true, false];
     let dt = 0.01;
-    let params = IntegratorParams { dt, substeps: 1 };
+    // Sin disipación: un oscilador amortiguado NO tiene la frecuencia analítica
+    // √(k/m) que este test compara.
+    let params = IntegratorParams {
+        dt,
+        substeps: 1,
+        ..IntegratorParams::default()
+    };
 
     let mut xs = Vec::new();
     for _ in 0..800 {
@@ -947,12 +959,25 @@ fn a_folding_session_starts_flat_and_folds_over_time() {
     assert!(flat < 0.05, "arranca practicamente plano: {flat}");
 
     // La animación se PIDE (el botón Plegar); no viene de serie.
+    //
+    // Se mide el MÁXIMO alcanzado durante el recorrido, no el valor al final del
+    // bucle: desde que la animación va en CICLO, tras 200 pasos el progreso ya
+    // puede estar de vuelta, y comprobar el valor final haría fallar al test por
+    // haber mirado tarde. Lo que este test afirma —y sigue siendo cierto— es que
+    // el papel SE DOBLA con el tiempo en vez de aparecer ya doblado.
+    // Los pasos son 8× los de antes a propósito: desde que el objetivo avanza
+    // una vez cada `RELAX_PER_ADVANCE` pasos —y los demás RELAJAN, que es lo que
+    // quita la turbulencia—, un paso ya no equivale a un avance. El ritmo en
+    // TIEMPO REAL no ha cambiado (el visor da ocho pasos por frame); lo que
+    // cambia es la relación entre pasos y recorrido, y este test cuenta pasos.
     session.set_animating(true);
-    for _ in 0..200 {
+    let (mut max_progress, mut folded) = (0.0_f64, 0.0_f64);
+    for _ in 0..1600 {
         session.step();
+        max_progress = max_progress.max(session.fold_progress);
+        folded = folded.max(session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max));
     }
-    assert!(session.fold_progress > 0.5, "el plegado avanza: {}", session.fold_progress);
-    let folded = session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max);
+    assert!(max_progress > 0.5, "el plegado avanza: llego a {max_progress}");
     assert!(folded > flat * 2.0, "el papel se dobla con el tiempo: {flat} -> {folded}");
 }
 
@@ -989,26 +1014,342 @@ fn a_quad_panel_resists_shear() {
     assert!(energy > 1e-6, "la cizalla DEBE costar energia: {energy}");
 }
 
-/// GARANTIZA: la simulación se DETIENE sola al acabar de plegar. Sin esto el
-/// modelo sigue integrando para siempre: tiembla bajo el cursor y consume CPU
-/// cuando lo único que se quiere ya es mirarlo y girarlo.
+/// GARANTIZA: la animación RECORRE EL PLEGADO EN BUCLE — llega al tope y
+/// vuelve— y la simulación se DETIENE en cuanto se para la animación.
+///
+/// Las dos mitades importan y por eso van juntas. El bucle es lo que hace legible
+/// un plegado: verlo una vez y quedarse en la foto final obliga a rebobinar a
+/// mano para volver a mirarlo. Y la terminación es la garantía de que el modelo
+/// no tiembla bajo el cursor ni quema CPU cuando lo único que queda es girarlo.
+///
+/// Este test sustituye a `a_finished_fold_settles_and_stops`, que fijaba que la
+/// animación acababa en `fold_progress == 1.0` y se asentaba. Eso era correcto
+/// mientras la animación era una pasada única; con el ciclo dejó de serlo, y el
+/// test cambia a conciencia en vez de relajarse.
 #[test]
-fn a_finished_fold_settles_and_stops() {
+fn the_animation_loops_back_and_forth_and_stops_when_asked() {
     use engine::physics::PhysicsSession;
     let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
     let mut session =
         PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
             .unwrap();
     session.set_animating(true);
-    assert!(!session.is_settled(), "animando y sin plegar: no esta asentada");
-    for _ in 0..4000 {
+    assert!(!session.is_settled(), "animando: nunca asentada, el ciclo no termina");
+
+    // Va: el progreso sube hasta el tope.
+    let mut llego_al_tope = false;
+    for _ in 0..8000 {
         session.step();
-        if session.is_settled() {
+        if session.fold_progress >= 1.0 {
+            llego_al_tope = true;
             break;
         }
     }
-    assert!(session.is_settled(), "el plegado debe terminar y quedarse quieto");
-    assert_eq!(session.fold_progress, 1.0);
+    assert!(llego_al_tope, "el plegado debe llegar a 1.0; quedo en {}", session.fold_progress);
+    assert!(!session.is_settled(), "en el tope NO se para: da la vuelta");
+
+    // Y VUELVE: sin tocar nada, el progreso baja.
+    let mut bajo = false;
+    for _ in 0..8000 {
+        session.step();
+        if session.fold_progress < 0.5 {
+            bajo = true;
+            break;
+        }
+    }
+    assert!(bajo, "la animacion debe DESPLEGAR de vuelta; quedo en {}", session.fold_progress);
+
+    // Parar la deja donde esté y la simulación termina: sin esto, el bucle
+    // infinito de la animación se llevaría por delante la garantía de que el
+    // papel se queda quieto para inspeccionarlo.
+    let donde = session.fold_progress;
+    session.set_animating(false);
+    let mut pasos = 0;
+    while !session.is_settled() && pasos < 10_000 {
+        session.step();
+        pasos += 1;
+    }
+    assert!(session.is_settled(), "parada la animacion, la simulacion DEBE asentarse");
+    assert_eq!(session.fold_progress, donde, "parar no rebobina: se queda donde estaba");
+}
+
+/// GARANTIZA que el mando de plegado FUNCIONA TAL Y COMO LO USA EL VISOR: no
+/// basta con que la simulación sepa plegar, tiene que hacerlo a través del
+/// mismo bucle que corre por frame.
+///
+/// # El bug que este test habría cazado
+///
+/// `sync_physics_mesh` pregunta `is_settled()` ANTES de cada paso y corta si es
+/// cierto. `is_settled()` decidía por la VELOCIDAD, y una sesión recién creada
+/// —o recién cambiada de objetivo— tiene las velocidades a cero porque el papel
+/// aún no ha empezado a moverse. Resultado: el visor no daba NI UN PASO y mover
+/// el mando no hacía absolutamente nada. La animación sí funcionaba, pero por
+/// accidente: `is_animating()` sale antes de llegar a ese criterio.
+///
+/// Los tests que había plegaban dando pasos a pelo, así que ninguno pasaba por
+/// el bucle real y el fallo era invisible para la suite. Por eso este replica
+/// `sync_physics_mesh` en vez de llamar a `step` directamente.
+#[test]
+fn the_fold_control_works_through_the_viewers_own_loop() {
+    use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let mut s =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    let folds: Vec<(usize, usize, usize, usize)> = s
+        .hinges
+        .iter()
+        .filter(|h| h.kind == HingeKind::Fold)
+        .map(|h| (h.i, h.j, h.flap_a, h.flap_b))
+        .collect();
+
+    // UN FRAME del visor, exactamente como lo hace `sync_physics_mesh`.
+    let frame = |s: &mut PhysicsSession| {
+        for _ in 0..8 {
+            if s.is_settled() {
+                break;
+            }
+            s.step();
+        }
+    };
+    let plegado = |s: &PhysicsSession| -> f64 {
+        folds
+            .iter()
+            .map(|&(i, j, a, b)| dihedral_angle(s.positions(), i, j, a, b).abs())
+            .sum()
+    };
+
+    // El recorrido va en pasos, como cuando se ARRASTRA el mando: cada posición
+    // intermedia repone el presupuesto de relajación y el papel la sigue. Un
+    // salto seco de 1.0 a 0.0 le da al papel un solo presupuesto para deshacer
+    // el plegado entero, y no siempre le llega — eso es una propiedad del
+    // control, no un fallo, y por eso el test usa el gesto real.
+    let inicial = plegado(&s);
+    for k in 1..=10 {
+        s.set_fold_progress(k as f64 / 10.0);
+        for _ in 0..12 {
+            frame(&mut s);
+        }
+    }
+    let plegado_arriba = plegado(&s);
+    assert!(
+        plegado_arriba > inicial + 1.0,
+        "subir el mando NO plegó el papel: {inicial:.3} -> {plegado_arriba:.3} rad. Si esto \
+         falla, el visor no está integrando (mira `is_settled`)."
+    );
+
+    // ...y bajarlo lo DESPLIEGA. Esta mitad es la que se quedaba atascada
+    // cuando el papel se aplastaba contra sí mismo y la CCD lo congelaba.
+    for k in (0..10).rev() {
+        s.set_fold_progress(k as f64 / 10.0);
+        for _ in 0..12 {
+            frame(&mut s);
+        }
+    }
+    let plegado_abajo = plegado(&s);
+    assert!(
+        plegado_abajo < plegado_arriba * 0.6,
+        "bajar el mando NO desplegó el papel: se quedó en {plegado_abajo:.3} rad viniendo de \
+         {plegado_arriba:.3}. Suele significar que el papel se aplastó y la CCD lo atrapó \
+         (mira MAX_FOLD_ANGLE)."
+    );
+}
+
+/// GARANTIZA que el papel SIGUE AL INDICADOR: cada pliegue se dobla en el
+/// sentido que dice su asignación, y pedir MÁS plegado nunca despliega el papel.
+///
+/// # Las dos cosas que se miden, y por qué esas
+///
+/// **El sentido.** Montaña hacia fuera, valle hacia dentro. Es lo único que el
+/// usuario declara al dibujar, así que es lo único que el plegado tiene que
+/// respetar. Con el objetivo anterior (±π/2 bilateral) dos de los cuatro
+/// pliegues del Miura arrancaban en el sentido CONTRARIO.
+///
+/// **La monotonía global.** Subir el indicador no puede desplegar el papel. Con
+/// ±π/2 el Miura pasaba de 4.57 a 3.59 radianes de plegado total al ir de 0.8 a
+/// 1.0: el papel se abría al pedirle que se cerrara, porque los pliegues que la
+/// geometría lleva más allá de 90° eran tirados de vuelta.
+///
+/// No se exige monotonía pliegue a pliegue: un pliegue puede ceder para que otro
+/// avance, y eso es papel comportándose como papel. Lo que no puede es que el
+/// conjunto retroceda.
+#[test]
+fn the_paper_follows_the_indicator_in_the_right_direction() {
+    use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let mut s =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    let folds: Vec<(usize, usize, usize, usize, f64)> = s
+        .hinges
+        .iter()
+        .filter(|h| h.kind == HingeKind::Fold)
+        .map(|h| (h.i, h.j, h.flap_a, h.flap_b, h.target_angle))
+        .collect();
+    assert!(!folds.is_empty(), "el fixture debe tener pliegues");
+
+    let mut recorrido: Vec<f64> = Vec::new();
+    for k in 1..=10 {
+        s.set_fold_progress(k as f64 / 10.0);
+        for _ in 0..120 {
+            s.step();
+        }
+        let mut total = 0.0;
+        for &(i, j, a, b, objetivo) in &folds {
+            let theta = dihedral_angle(s.positions(), i, j, a, b);
+            total += theta.abs();
+            // La tolerancia es de 0.05 rad (~3°) y no 1e-6: un pliegue con esa
+            // apertura está ESENCIALMENTE PLANO, y de un pliegue plano el signo
+            // no dice nada — es ruido del arranque, cuando el papel todavía no
+            // ha decidido hacia dónde doblar. Pedir el signo exacto ahí es
+            // pedirle sentido a un número que no lo tiene.
+            assert!(
+                theta.abs() < 0.05 || theta.signum() == objetivo.signum(),
+                "con el indicador a {:.1} un pliegue va al REVES: {theta:+.4} rad cuando su \
+                 asignacion pide {}",
+                k as f64 / 10.0,
+                if objetivo < 0.0 { "montaña (-)" } else { "valle (+)" }
+            );
+        }
+        recorrido.push(total);
+    }
+
+    let maximo = recorrido.iter().copied().fold(0.0_f64, f64::max);
+    let final_ = *recorrido.last().unwrap();
+    assert!(final_ > 1.0, "el papel debe acabar plegado de verdad: {final_:.3} rad");
+    // EL criterio que separa las dos variantes: con el indicador al máximo el
+    // papel tiene que estar en su plegado máximo, no de vuelta. Con el objetivo
+    // anterior (±π/2) el Miura terminaba en 3.59 habiendo pasado por 4.57 — un
+    // 78 % del máximo, o sea el papel abriéndose al pedirle que se cerrara.
+    assert!(
+        final_ >= maximo * 0.95,
+        "el papel se DESPLIEGA al final del recorrido: acaba en {final_:.3} rad habiendo \
+         llegado a {maximo:.3}. El plegado debe seguir al indicador, no desandarlo. \
+         Recorrido completo: {recorrido:?}"
+    );
+    // Y ninguna caída intermedia brusca: el papel puede reacomodarse cediendo un
+    // poco, no dar marcha atrás.
+    for par in recorrido.windows(2) {
+        assert!(
+            par[1] > par[0] * 0.75,
+            "caida brusca en el recorrido: {:.3} -> {:.3} rad. Completo: {recorrido:?}",
+            par[0],
+            par[1]
+        );
+    }
+}
+
+/// Energía cinética total: lo que el papel arrastra encima.
+fn kinetic(s: &engine::physics::PhysicsSession) -> f64 {
+    s.state
+        .velocities
+        .iter()
+        .zip(&s.state.masses)
+        .map(|(v, m)| 0.5 * m * v.norm_squared())
+        .sum()
+}
+
+/// GARANTIZA que la animación NO produce TURBULENCIA.
+///
+/// # Por qué el umbral es CERO y no un margen
+///
+/// Este test comparaba antes la energía cinética de la animación contra la del
+/// mismo recorrido hecho a mano, y pedía que estuviera en el mismo orden de
+/// magnitud. Ese era el test correcto mientras animar significaba SIMULAR
+/// persiguiendo un objetivo móvil: la turbulencia era energía que el papel
+/// acumulaba por no llegar nunca a la forma que le pedían.
+///
+/// Con la trayectoria precalculada eso ya no ocurre, y no por grados: **animar
+/// dejó de ser simular**. Cada fotograma es una forma leída de un recorrido que
+/// ya está resuelto, así que no hay velocidades que acumular. La garantía se
+/// vuelve exacta, y por eso se comprueba exacta — un umbral con margen aquí
+/// dejaría pasar precisamente el regreso a la simulación en vivo, que es lo que
+/// no debe volver.
+#[test]
+fn the_animation_carries_no_kinetic_energy_at_all() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let mut animada =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    animada.set_animating(true);
+    for _ in 0..2000 {
+        animada.step();
+        assert_eq!(
+            kinetic(&animada),
+            0.0,
+            "TURBULENCIA: el papel arrastra energia cinetica en el progreso {}. \
+             Animar debe LEER la trayectoria, no simular en vivo.",
+            animada.fold_progress
+        );
+        if animada.fold_progress >= 1.0 {
+            break;
+        }
+    }
+    assert!(
+        animada.fold_progress >= 1.0,
+        "la animacion debe completar el recorrido; quedo en {}",
+        animada.fold_progress
+    );
+}
+
+/// GARANTIZA que el camino SIN trayectoria —el que sigue simulando en vivo— no
+/// se queda sin su protección contra la turbulencia.
+///
+/// Ese camino no está muerto: es el de una sesión montada a mano y el que usa
+/// [`PhysicsSession::precompute_trajectory`] por dentro para CALCULAR la
+/// trayectoria. Si `RELAX_PER_ADVANCE` bajara a uno, el objetivo se movería más
+/// deprisa de lo que el papel puede seguir y la turbulencia volvería — ahora
+/// horneada en la trayectoria, que es peor, porque ya no se vería como temblor
+/// sino como un recorrido feo e imposible de rastrear.
+///
+/// El umbral se compara contra el MISMO recorrido hecho a mano, que es el caso
+/// donde el papel se ve quieto.
+#[test]
+fn simulating_without_a_trajectory_still_relaxes_between_advances() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let desnuda = || {
+        let mut s =
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap();
+        s.trajectory = None;
+        s
+    };
+
+    // Referencia: el mismo recorrido A MANO, que es como se ve bien.
+    let mut manual = desnuda();
+    let mut pico_manual = 0.0_f64;
+    for k in 1..=10 {
+        manual.set_fold_progress(k as f64 / 10.0);
+        for _ in 0..90 {
+            manual.step();
+            pico_manual = pico_manual.max(kinetic(&manual));
+        }
+    }
+
+    let mut animada = desnuda();
+    animada.set_animating(true);
+    let mut pico_animado = 0.0_f64;
+    for _ in 0..2000 {
+        animada.step();
+        pico_animado = pico_animado.max(kinetic(&animada));
+        if animada.fold_progress >= 1.0 {
+            break;
+        }
+    }
+
+    assert!(
+        animada.fold_progress >= 1.0,
+        "la animacion debe completar el recorrido; quedo en {}",
+        animada.fold_progress
+    );
+    assert!(
+        pico_animado < pico_manual * 4.0,
+        "TURBULENCIA: animando sin trayectoria el papel arrastra {pico_animado:.4e} de \
+         energia cinetica, contra {pico_manual:.4e} haciendolo a mano. Si esto falla, el \
+         objetivo se mueve mas deprisa de lo que el papel puede seguir (ver RELAX_PER_ADVANCE)."
+    );
 }
 
 /// GARANTIZA: el plegado se puede conducir A MANO (la rueda) — fijar la fracción
@@ -1051,3 +1392,381 @@ fn an_impossible_assignment_still_terminates() {
     assert!(session.is_settled(), "la simulacion DEBE parar aunque no converja");
     assert!(steps < 1_000, "y parar pronto, no tras miles de pasos: {steps}");
 }
+
+// ===========================================================================
+// El MANDO como relación cinemática (la trayectoria precalculada)
+// ===========================================================================
+//
+// Lo que un indicador de plegado promete es concreto: a cada posición le
+// corresponde UNA forma. Súbelo y el papel se cierra; bájalo y deshace
+// exactamente lo que hizo. Los tests de aquí abajo fijan esa promesa, y entre
+// todos cubren el fallo que la motivó —«el papel se mueve de forma aleatoria»—,
+// que no era ruido visual sino esto: la forma dependía del HISTORIAL y no de
+// dónde estaba el mando.
+
+/// Recorre el mando de 0 a 1 y de vuelta a 0, guardando la forma en cada punto.
+fn round_trip(cp: &CreasePattern, pasos: usize) -> (Vec<Vec<Point3<f64>>>, Vec<Vec<Point3<f64>>>) {
+    use engine::physics::PhysicsSession;
+    let mut s =
+        PhysicsSession::folded_from_pattern(cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    // El bucle del visor, tal cual: pregunta si está asentada antes de cada paso.
+    let mut avanza = |s: &mut PhysicsSession, p: f64| {
+        s.set_fold_progress(p);
+        for _ in 0..96 {
+            if s.is_settled() {
+                break;
+            }
+            s.step();
+        }
+        s.positions().to_vec()
+    };
+    let ida: Vec<_> = (0..=pasos)
+        .map(|k| avanza(&mut s, k as f64 / pasos as f64))
+        .collect();
+    let mut vuelta: Vec<_> = (0..=pasos)
+        .rev()
+        .map(|k| avanza(&mut s, k as f64 / pasos as f64))
+        .collect();
+    vuelta.reverse();
+    (ida, vuelta)
+}
+
+/// GARANTIZA que bajar el indicador deshace EXACTAMENTE lo que hizo subirlo.
+///
+/// # Por qué la igualdad es exacta y no aproximada
+///
+/// Porque la forma se LEE de un recorrido ya calculado: la ida y la vuelta no
+/// son dos simulaciones que casualmente se parezcan, son los mismos fotogramas
+/// recorridos en un sentido y en el otro. Si esto dejara de ser exacto es que
+/// alguien volvió a simular en vivo bajo el mando, y entonces el papel vuelve a
+/// depender de por dónde vino — que es el fallo entero.
+///
+/// # Lo que se medía ANTES de la trayectoria
+///
+/// Con la simulación en vivo, sobre el vértice suelto: bajando el mando el
+/// plegado total SUBÍA en 7 de los 20 tramos, y al volver a 0 el papel se
+/// quedaba con 1.71 rad — o sea, no volvía a plano.
+#[test]
+fn moving_the_indicator_down_undoes_exactly_what_moving_it_up_did() {
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3),
+    ] {
+        let cp = CreasePattern::from_json_str(json).unwrap();
+        let (ida, vuelta) = round_trip(&cp, 20);
+        for (k, (a, b)) in ida.iter().zip(&vuelta).enumerate() {
+            let peor = a
+                .iter()
+                .zip(b)
+                .map(|(p, q)| (p - q).norm())
+                .fold(0.0, f64::max);
+            assert_eq!(
+                peor, 0.0,
+                "{nombre}: en el punto {k}/20 del mando la forma de la VUELTA no es la de \
+                 la IDA (difieren {peor:.3e}). El mando debe recorrer las mismas formas en \
+                 los dos sentidos."
+            );
+        }
+    }
+}
+
+/// GARANTIZA que el papel vuelve a PLANO cuando el indicador vuelve a cero.
+///
+/// Es la mitad de la promesa que más se nota cuando falta: un papel que se queda
+/// medio doblado al abrir el mando del todo está diciéndole al usuario que
+/// perdió su trabajo.
+#[test]
+fn the_paper_comes_back_flat_when_the_indicator_returns_to_zero() {
+    use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3),
+    ] {
+        let cp = CreasePattern::from_json_str(json).unwrap();
+        let mut s =
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap();
+        for k in (0..=20).rev().chain(0..=20).chain((0..=20).rev()) {
+            s.set_fold_progress(k as f64 / 20.0);
+            for _ in 0..96 {
+                if s.is_settled() {
+                    break;
+                }
+                s.step();
+            }
+        }
+        let plegado: f64 = s
+            .hinges
+            .iter()
+            .filter(|h| h.kind == HingeKind::Fold)
+            .map(|h| dihedral_angle(s.positions(), h.i, h.j, h.flap_a, h.flap_b).abs())
+            .sum();
+        // 0.1 rad repartidos entre TODOS los pliegues: el papel de la simulación
+        // tiene barras blandas y no queda matemáticamente plano ni al principio.
+        // Lo que se vigila es que no se quede DOBLADO, y 1.71 rad â€”lo que dejaba
+        // el camino anterior— está diecisiete veces por encima de esto.
+        assert!(
+            plegado < 0.1,
+            "{nombre}: con el indicador a cero el papel conserva {plegado:.3} rad de plegado"
+        );
+    }
+}
+
+/// GARANTIZA que la forma depende de DÓNDE está el mando, no de cómo se llegó.
+///
+/// El test anterior fija que la ida y la vuelta coinciden; este fija algo más
+/// fuerte y más difícil de conseguir por casualidad: que **saltar** directamente
+/// a una posición del mando dé la misma forma que llegar a ella arrastrando, o
+/// dando un rodeo hasta el otro extremo y volviendo. Eso es lo que convierte el
+/// indicador en un mando de verdad y no en un acelerador.
+#[test]
+fn the_shape_depends_only_on_where_the_indicator_is_not_on_how_it_got_there() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let forma = |camino: &[f64]| -> Vec<Point3<f64>> {
+        let mut s =
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap();
+        for &p in camino {
+            s.set_fold_progress(p);
+            for _ in 0..96 {
+                if s.is_settled() {
+                    break;
+                }
+                s.step();
+            }
+        }
+        s.positions().to_vec()
+    };
+
+    let salto = forma(&[0.6]);
+    let arrastre = forma(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
+    let rodeo = forma(&[1.0, 0.0, 1.0, 0.3, 0.6]);
+    for (nombre, otra) in [("arrastrando", &arrastre), ("con rodeo", &rodeo)] {
+        let peor = salto
+            .iter()
+            .zip(otra)
+            .map(|(p, q)| (p - q).norm())
+            .fold(0.0, f64::max);
+        assert_eq!(
+            peor, 0.0,
+            "llegar al 0.6 {nombre} da una forma distinta que saltar ahi directamente \
+             (difieren {peor:.3e}): el mando arrastra HISTORIAL, y no debe."
+        );
+    }
+}
+
+/// GARANTIZA que el recorrido precalculado respeta la ASIGNACIÓN del patrón: en
+/// todo el camino, cada pliegue dobla en el sentido que el usuario le dibujó —
+/// montaña hacia fuera, valle hacia dentro.
+///
+/// Es lo único que el usuario declara al dibujar, así que es lo único que el
+/// plegado está obligado a respetar. Que la forma sea reversible no sirve de
+/// nada si el recorrido reversible es el equivocado.
+#[test]
+fn the_precomputed_trajectory_folds_every_crease_the_way_it_was_drawn() {
+    use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3),
+    ] {
+        let cp = CreasePattern::from_json_str(json).unwrap();
+        let mut s =
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap();
+        for k in 0..=40 {
+            s.set_fold_progress(k as f64 / 40.0);
+            for h in s.hinges.iter().filter(|h| h.kind == HingeKind::Fold) {
+                let theta = dihedral_angle(s.positions(), h.i, h.j, h.flap_a, h.flap_b);
+                // Por debajo de ~3° el pliegue está esencialmente plano y su
+                // signo es ruido: ahí el papel aún no ha decidido hacia dónde
+                // doblar, y exigirle sentido sería exigirle adivinar.
+                if theta.abs() <= 0.05 {
+                    continue;
+                }
+                assert_eq!(
+                    theta.signum(),
+                    h.target_angle.signum(),
+                    "{nombre}: en el {}% del recorrido el pliegue ({},{}) dobla a {theta:+.3} \
+                     cuando se dibujo hacia {:+.3}",
+                    k * 100 / 40,
+                    h.i,
+                    h.j,
+                    h.target_angle
+                );
+            }
+        }
+    }
+}
+
+
+/// GARANTIZA que el recorrido se termina de calcular SOLO, con el bucle del
+/// visor, sin que nadie tenga que pedírselo.
+///
+/// El cálculo se reparte a trozos para no congelar la interfaz (ver
+/// `PhysicsSession::begin_trajectory`), y repartir algo tiene un riesgo obvio:
+/// que se quede a medias para siempre. Lo único que empuja el trabajo es que
+/// `is_settled` diga que no está asentada; si alguien «optimiza» eso, el mando
+/// se queda gobernando el trocito calculado al construir la sesión y el papel no
+/// llega a plegarse nunca. Este test lo sujeta.
+#[test]
+fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
+    use engine::physics::PhysicsSession;
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let mut s =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    assert!(
+        !s.trajectory_is_ready(),
+        "construir la sesion NO debe bloquear calculando el recorrido entero"
+    );
+
+    // El bucle del visor, tal cual: ocho pasos por frame y corta si esta asentada.
+    let mut frames = 0;
+    while !s.trajectory_is_ready() {
+        for _ in 0..8 {
+            if s.is_settled() {
+                break;
+            }
+            s.step();
+        }
+        frames += 1;
+        assert!(
+            frames < 600,
+            "el recorrido no se termina solo: lleva {frames} frames y va por {:.0}%",
+            s.trajectory.as_ref().unwrap().completeness() * 100.0
+        );
+    }
+    // 120 muestras a ocho por frame: quince frames, un cuarto de segundo.
+    assert!(
+        frames <= 20,
+        "el recorrido deberia estar listo en ~15 frames, tardo {frames}"
+    );
+}
+
+/// GARANTIZA que mientras el recorrido se calcula, el papel QUE SE VE obedece al
+/// mando y no al constructor.
+///
+/// El constructor va por delante plegando el papel hasta el final; si compartiera
+/// geometría con lo que se muestra, el usuario vería el papel salir corriendo
+/// solo hacia la forma plegada durante el primer cuarto de segundo â€” que es,
+/// literalmente, el fallo que todo esto viene a arreglar, reintroducido por la
+/// puerta de atrás.
+#[test]
+fn while_the_trajectory_is_being_built_the_paper_still_obeys_the_indicator() {
+    use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let mut s =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    let plegado = |s: &PhysicsSession| -> f64 {
+        s.hinges
+            .iter()
+            .filter(|h| h.kind == HingeKind::Fold)
+            .map(|h| dihedral_angle(s.positions(), h.i, h.j, h.flap_a, h.flap_b).abs())
+            .sum()
+    };
+    // Con el mando a cero, el papel se queda plano por mucho que por dentro se
+    // este calculando el recorrido entero.
+    s.set_fold_progress(0.0);
+    while !s.trajectory_is_ready() {
+        s.step();
+        assert!(
+            plegado(&s) < 0.1,
+            "con el mando a cero el papel se ha doblado {:.3} rad mientras se \
+             calculaba el recorrido: el constructor esta moviendo la geometria VISIBLE",
+            plegado(&s)
+        );
+    }
+}
+
+
+/// GARANTIZA que con el indicador AL MÁXIMO el papel se pliega de verdad: sus
+/// pliegues llegan a cerrarse, no se quedan a medias.
+///
+/// # Por qué esto necesita un test propio
+///
+/// Porque el empuje del plegado tiene un TOPE ([`MAX_FOLD_ANGLE`]) y ese tope
+/// estuvo capado en `0.7π` durante un tiempo, con buena razón entonces y ninguna
+/// después. El síntoma de haberlo capado no es un fallo ni un test rojo: es un
+/// papel que se dobla bien, respeta el patrón, va y vuelve con el mando… y
+/// sencillamente no acaba de cerrarse. Eso no lo caza ningún test de los otros,
+/// y desde fuera parece un límite de la física en vez de un número.
+///
+/// # El umbral
+///
+/// El 90 % de π, y separa de sobra: con el tope actual el vértice suelto llega
+/// al 98 % y el Miura 3×3 al 95 %, mientras que con el tope viejo de `0.7π` se
+/// quedaban en el 85 % y el 80 %. No se pide el 100 % porque el constraint del
+/// pliegue es BLANDO a propósito (`k_fold = 1` contra `k_stretch = 100`): quien
+/// decide cuánto cede cada pliegue es la geometría, y forzar el 100 % exigiría
+/// endurecerlo â€” medido, y eso rompe el papel en los patrones complejos.
+#[test]
+fn at_full_indicator_the_creases_actually_close() {
+    use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
+    use std::f64::consts::PI;
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3),
+    ] {
+        let cp = CreasePattern::from_json_str(json).unwrap();
+        let mut s =
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap();
+        s.precompute_trajectory(120);
+        s.set_fold_progress(1.0);
+        let mas_cerrado = s
+            .hinges
+            .iter()
+            .filter(|h| h.kind == HingeKind::Fold)
+            .map(|h| dihedral_angle(s.positions(), h.i, h.j, h.flap_a, h.flap_b).abs())
+            .fold(0.0, f64::max);
+        assert!(
+            mas_cerrado > 0.9 * PI,
+            "{nombre}: con el indicador al 100 % el pliegue mas cerrado se queda en \
+             {:.0} % de pi. El papel no acaba de plegarse â€” mira MAX_FOLD_ANGLE.",
+            100.0 * mas_cerrado / PI
+        );
+    }
+}
+
+/// GARANTIZA que plegar del todo no ROMPE el papel.
+///
+/// Es la otra mitad del test anterior, y va junta a propósito: subir el tope del
+/// empuje sin vigilar esto sería comprar cierre a cambio de estirar el papel, que
+/// no es plegar sino desgarrar. Lo medido dice que no hay tal compra â€”al soltar
+/// el tope el estiramiento CAYÓ del 0.96 % al 0.03 %, porque llegar a la forma
+/// plegada real cuesta menos energía que quedarse a medias— pero eso vale hoy;
+/// mañana alguien sube `k_fold` buscando cerrar más y este test se lo dice.
+#[test]
+fn folding_all_the_way_does_not_stretch_the_paper() {
+    use engine::physics::PhysicsSession;
+    for (nombre, json) in [
+        ("vertice suelto", SINGLE_VERTEX_MIURA),
+        ("miura 3x3", MIURA_3X3),
+    ] {
+        let cp = CreasePattern::from_json_str(json).unwrap();
+        let mut s =
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap();
+        s.precompute_trajectory(120);
+        s.set_fold_progress(1.0);
+        let estira = s
+            .state
+            .bars
+            .iter()
+            .map(|b| {
+                let l = (s.positions()[b.j] - s.positions()[b.i]).norm();
+                (l - b.rest_length).abs() / b.rest_length
+            })
+            .fold(0.0, f64::max);
+        assert!(
+            estira < 0.02,
+            "{nombre}: plegado del todo, alguna barra se estira un {:.2} % sobre su \
+             reposo. El papel se dobla, no se estira.",
+            estira * 100.0
+        );
+    }
+}
+
