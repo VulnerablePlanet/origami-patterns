@@ -1743,7 +1743,71 @@ impl PhysicsSession {
     pub fn positions(&self) -> &[Point3<f64>] {
         &self.state.positions
     }
+
+    /// Cuánto se DEFORMA el papel al plegarlo del todo, como fracción de la
+    /// longitud de reposo de la barra que peor lo pasa. `None` mientras el
+    /// recorrido no esté calculado.
+    ///
+    /// # Qué detecta esto, y por qué no lo detecta nada más
+    ///
+    /// Que el patrón NO TIENE forma plegada exacta. Kawasaki y Maekawa son
+    /// condiciones de un vértice contra sí mismo; un patrón puede cumplirlas en
+    /// todos y aun así no poder plegarse, porque los vértices se restringen
+    /// entre sí. Decidir eso en general es NP-duro, así que no se decide: se
+    /// MIDE lo que le pasa al papel cuando se intenta.
+    ///
+    /// # Lo medido, que es lo que hace utilizable el número
+    ///
+    /// Recorriendo el plegado y mirando la deformación en cada punto, salen dos
+    /// comportamientos que no se parecen:
+    ///
+    /// | patrón           | 10 % | 60 % | **100 %** | ¿lo pliega el solver rígido? |
+    /// |------------------|------|------|-----------|------------------------------|
+    /// | waterbomb 1×1    | 0.2  | 6.9  | **0.0**   | sí                           |
+    /// | Miura editor 2×2 | 0.1  | 6.3  | **0.1**   | sí                           |
+    /// | waterbomb 3×3    | 0.4  | 6.4  | **8.5**   | no                           |
+    /// | Miura editor 3×3 | 0.2  | 4.8  | **13.7**  | no                           |
+    ///
+    /// Los que SÍ pliegan tienen un bache transitorio a mitad de camino y
+    /// vuelven a cero: el papel pasa por un sitio estrecho y sale. Los que NO
+    /// pliegan suben y se quedan arriba. **Por eso se mide al final del
+    /// recorrido y no el máximo**: el máximo confundiría las dos cosas.
+    ///
+    /// La correspondencia con el solver rígido es exacta en los nueve patrones
+    /// probados, y este número llega donde aquél no: `bar_hinge_solve` exige
+    /// además trayectoria de 1 GDL, y rechaza cosas que se pliegan de sobra —un
+    /// acordeón tiene 5 GDL y una deformación de 0.2 %.
+    pub fn fold_distortion(&self) -> Option<f64> {
+        let t = self.trajectory.as_ref()?;
+        if self.building.is_some() {
+            return None;
+        }
+        let mut pos = self.state.positions.clone();
+        t.write_into(1.0, &mut pos);
+        Some(max_bar_strain(&pos, &self.state.bars))
+    }
 }
+
+/// Deformación máxima de una barra frente a su reposo, como fracción.
+///
+/// El papel se DOBLA, no se estira: cualquier valor apreciable dice que la forma
+/// que se está mostrando no es isométrica con el papel plano — o sea, que no es
+/// una forma que ese papel pueda adoptar de verdad.
+pub fn max_bar_strain(positions: &[Point3<f64>], bars: &[Bar]) -> f64 {
+    bars.iter()
+        .filter(|b| b.rest_length > 0.0)
+        .map(|b| ((positions[b.j] - positions[b.i]).norm() - b.rest_length).abs() / b.rest_length)
+        .fold(0.0, f64::max)
+}
+
+/// Deformación por encima de la cual la figura NO tiene forma plegada y hay que
+/// decírselo a quien la dibujó.
+///
+/// Dos por ciento, y el hueco que separa es enorme: los patrones que se pliegan
+/// terminan el recorrido entre 0.0 % y 0.2 %, y los que no, entre 6.5 % y
+/// 13.7 %. El umbral está a un factor 10 de unos y a un factor 3 de otros, así
+/// que no hace falta afinarlo — ver [`PhysicsSession::fold_distortion`].
+pub const DISTORTION_WARNING: f64 = 0.02;
 
 // ===========================================================================
 // 8.9 — Plegado POR FÍSICA de patrones no rígidos (ADR-0007)

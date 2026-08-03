@@ -136,6 +136,10 @@ pub struct PaperMesh(pub Handle<Mesh>);
 pub struct PhysicsView {
     pub session: PhysicsSession,
     pub cp: engine::cp::CreasePattern,
+    /// ¿Ya se miró si la figura llega a plegarse? La medida solo existe con el
+    /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
+    /// al construir la sesión — se resuelve una vez, cuando está listo.
+    pub distortion_checked: bool,
 }
 
 /// Sesión de simulación física activa (Fase 8.7). `None` = modo física apagado
@@ -1293,7 +1297,7 @@ fn physics_mode_toggle(
         None => model.0.cp.clone(),
     };
     match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
-        Ok(s) => session.0 = Some(PhysicsView { session: s, cp }),
+        Ok(s) => session.0 = Some(PhysicsView { session: s, cp, distortion_checked: false }),
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
 }
@@ -1313,6 +1317,7 @@ fn sync_physics_mesh(
     mut session: ResMut<PhysicsSessionRes>,
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
 ) {
     let Some(view) = session.0.as_mut() else {
         return;
@@ -1345,6 +1350,32 @@ fn sync_physics_mesh(
         }
         sess.step();
     }
+    // Con el recorrido ya calculado se puede preguntar algo que ningún criterio
+    // LOCAL responde: si esta figura llega a tener forma plegada. Kawasaki y
+    // Maekawa miran un vértice contra sí mismo, y un patrón que los cumple en
+    // todos puede seguir sin poder plegarse porque los vértices se restringen
+    // entre sí. Decidirlo es NP-duro; medir cuánto se deforma el papel al
+    // intentarlo, no. Ver `PhysicsSession::fold_distortion`.
+    if !view.distortion_checked {
+        if let Some(d) = view.session.fold_distortion() {
+            view.distortion_checked = true;
+            if d > engine::physics::DISTORTION_WARNING {
+                // Solo si no hay ya algo peor en pantalla: un rechazo describe
+                // un dibujo que ni siquiera se pudo construir, y pisarlo con
+                // esto sería cambiar un diagnóstico por otro menos urgente.
+                if !matches!(feedback.0, crate::editor::BuildFeedback::Rejected(_)) {
+                    feedback.0 = crate::editor::BuildFeedback::Warning(format!(
+                        "Esta figura no acaba de cerrar: al plegarla del todo el papel se \
+                         deforma un {:.0} %, asi que no existe una forma que pueda adoptar \
+                         de verdad. Los angulos de cada vertice cuadran uno a uno, pero no \
+                         entre ellos.",
+                        d * 100.0
+                    ));
+                }
+            }
+        }
+    }
+    let sess = &mut view.session;
     let positions: Vec<Vec3> = sess
         .positions()
         .iter()
