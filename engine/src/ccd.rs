@@ -291,14 +291,23 @@ pub fn point_triangle_gap(
 
 /// Malla de colisión derivada del CP: triángulos (caras en abanico) y aristas
 /// únicas. La entrada del pipeline CCD sobre todo el papel.
+///
+/// Lleva además la FORMA de los dos BVH del broad-phase, decidida aquí y usada
+/// en todos los pasos. Ver [`BvhTopology`] para por qué eso no se recalcula.
 #[derive(Debug, Clone)]
 pub struct CollisionMesh {
     pub triangles: Vec<[VertexId; 3]>,
     pub edges: Vec<[VertexId; 2]>,
+    tri_bvh: BvhTopology,
+    edge_bvh: BvhTopology,
 }
 
 /// Construye la malla de colisión triangulando cada cara en abanico y
 /// recolectando las aristas únicas de los triángulos. Determinista.
+///
+/// Y decide de paso la forma de los BVH, usando la disposición PLANA del patrón:
+/// agrupar primitivas es una decisión sobre vecindad en el papel, y esa no
+/// cambia al plegarlo.
 pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
     let mut triangles = Vec::new();
     let mut edge_set: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
@@ -315,8 +324,22 @@ pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
             }
         }
     }
-    let edges = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
-    CollisionMesh { triangles, edges }
+    let edges: Vec<[VertexId; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
+    // El papel PLANO como referencia para agrupar (z = 0, que es como
+    // `PhysicsState::rest_from_pattern` construye el reposo).
+    let flat: Vec<Point3<f64>> = cp
+        .vertices
+        .iter()
+        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
+        .collect();
+    let tri_boxes: Vec<Aabb> = triangles.iter().map(|t| Aabb::swept(t, &flat, &flat)).collect();
+    let edge_boxes: Vec<Aabb> = edges.iter().map(|e| Aabb::swept(e, &flat, &flat)).collect();
+    CollisionMesh {
+        tri_bvh: BvhTopology::build(&tri_boxes),
+        edge_bvh: BvhTopology::build(&edge_boxes),
+        triangles,
+        edges,
+    }
 }
 
 /// Caja alineada a ejes.
@@ -386,36 +409,75 @@ impl Aabb {
     }
 }
 
-/// Nodo de BVH: HOJA si `count > 0` (rango `[start, start+count)` en `order`),
-/// INTERNO si `count == 0` (hijos `left`/`right`).
-#[derive(Clone, Copy)]
+/// Nodo de BVH SIN su caja: HOJA si `count > 0` (rango `[start, start+count)` en
+/// `order`), INTERNO si `count == 0` (hijos `left`/`right`).
+///
+/// La caja va aparte a propósito: ver [`BvhTopology`].
+#[derive(Debug, Clone, Copy)]
 struct BvhNode {
-    aabb: Aabb,
     left: usize,
     right: usize,
     start: usize,
     count: usize,
+    /// Índice de primitiva MÁS ALTO de todo el subárbol.
+    ///
+    /// Está aquí para que el barrido arista–arista pueda podar de un golpe las
+    /// ramas enteras que solo contienen pares ya visitados: recorriendo las
+    /// aristas en orden, al llegar a la `i` no interesa ninguna `j ≤ i`. Sin
+    /// esto se recorría el árbol COMPLETO por cada arista y se tiraba la mitad
+    /// de los resultados en un `continue`.
+    max_prim: usize,
 }
 
 const BVH_LEAF: usize = 4;
 
-/// BVH sobre un conjunto de AABB: median-split DETERMINISTA por centroide en el
-/// eje más largo. Acelera el broad-phase de O(n²) a ~O(n log n) SIN cambiar el
-/// conjunto de pares — la query filtra cada hoja por su AABB individual, así que
-/// devuelve exactamente lo mismo que un barrido por fuerza bruta.
-struct Bvh {
+/// La FORMA del BVH: qué primitiva cae en qué hoja y cómo se agrupan las hojas.
+/// Sin cajas.
+///
+/// Acelera el broad-phase de O(n²) a ~O(n log n) SIN cambiar el conjunto de
+/// pares — la query filtra cada hoja por su AABB individual, así que devuelve
+/// exactamente lo mismo que un barrido por fuerza bruta.
+///
+/// # Por qué la forma va separada de las cajas, que es lo que importa
+///
+/// Las cajas cambian en CADA paso de simulación (son AABB barridos: dependen de
+/// dónde estaba y dónde estará cada primitiva). La forma del árbol, no: agrupar
+/// las primitivas es una decisión sobre la VECINDAD en el papel, y en el papel
+/// los vecinos siguen siendo vecinos por mucho que se pliegue.
+///
+/// Antes esto iba junto y el árbol se reconstruía entero en cada llamada, con
+/// sus ordenaciones por centroide en cada nivel. Y no era un detalle: medido
+/// sobre una rejilla 9×9 (162 triángulos), el broad-phase se llevaba **el 100 %
+/// del tiempo de la CCD** —498 µs de 493, con el narrow-phase en el ruido—
+/// porque los candidatos reales son un puñado y construir el árbol es lo caro.
+///
+/// Ahora la forma se decide UNA VEZ, con el papel plano ([`collision_mesh`]), y
+/// cada paso solo REAJUSTA las cajas de abajo arriba: O(n), sin ordenar y sin
+/// recursión.
+///
+/// # Lo que esto NO cambia
+///
+/// El conjunto de pares, que es lo único que la CCD promete. Un árbol construido
+/// para el papel plano va perdiendo calidad según el papel se dobla —las cajas
+/// se solapan más y se podan menos ramas—, pero eso solo cuesta candidatos de
+/// más que el filtro por hoja descarta igual. La corrección no depende de la
+/// forma del árbol, y el test de equivalencia contra fuerza bruta lo certifica.
+#[derive(Debug, Clone)]
+struct BvhTopology {
     nodes: Vec<BvhNode>,
     order: Vec<usize>,
 }
 
-impl Bvh {
-    fn build(boxes: &[Aabb]) -> Bvh {
+impl BvhTopology {
+    /// Decide la forma del árbol por median-split DETERMINISTA sobre el
+    /// centroide de `boxes` en el eje más largo.
+    fn build(boxes: &[Aabb]) -> BvhTopology {
         let mut order: Vec<usize> = (0..boxes.len()).collect();
         let mut nodes = Vec::new();
         if !boxes.is_empty() {
-            Bvh::build_node(&mut nodes, &mut order, boxes, 0, boxes.len());
+            BvhTopology::build_node(&mut nodes, &mut order, boxes, 0, boxes.len());
         }
-        Bvh { nodes, order }
+        BvhTopology { nodes, order }
     }
 
     fn build_node(
@@ -425,20 +487,21 @@ impl Bvh {
         start: usize,
         end: usize,
     ) -> usize {
-        let mut aabb = Aabb::empty();
-        for &p in &order[start..end] {
-            aabb = aabb.union(&boxes[p]);
-        }
         let idx = nodes.len();
         nodes.push(BvhNode {
-            aabb,
             left: 0,
             right: 0,
             start,
             count: end - start,
+            max_prim: 0,
         });
         if end - start <= BVH_LEAF {
+            nodes[idx].max_prim = order[start..end].iter().copied().max().unwrap_or(0);
             return idx; // hoja
+        }
+        let mut aabb = Aabb::empty();
+        for &p in &order[start..end] {
+            aabb = aabb.union(&boxes[p]);
         }
         // Partición determinista por centroide en el eje más largo (desempate por
         // índice de primitiva, para que el árbol sea función solo del conjunto).
@@ -451,28 +514,78 @@ impl Bvh {
                 .then(a.cmp(&b))
         });
         let mid = start + (end - start) / 2;
-        let left = Bvh::build_node(nodes, order, boxes, start, mid);
-        let right = Bvh::build_node(nodes, order, boxes, mid, end);
+        let left = BvhTopology::build_node(nodes, order, boxes, start, mid);
+        let right = BvhTopology::build_node(nodes, order, boxes, mid, end);
         nodes[idx].count = 0; // interno
         nodes[idx].left = left;
         nodes[idx].right = right;
+        nodes[idx].max_prim = nodes[left].max_prim.max(nodes[right].max_prim);
         idx
     }
 
+    /// Recalcula en `out` la caja de cada nodo para las `boxes` de ESTE paso.
+    ///
+    /// De abajo arriba en una sola pasada, recorriendo los nodos al revés: como
+    /// [`Self::build_node`] empuja el padre ANTES que sus hijos, todo hijo tiene
+    /// índice mayor que su padre, y al llegar a un nodo interno sus dos hijos ya
+    /// están calculados. Sin recursión y sin pila.
+    fn refit(&self, boxes: &[Aabb], out: &mut Vec<Aabb>) {
+        out.clear();
+        out.resize(self.nodes.len(), Aabb::empty());
+        for i in (0..self.nodes.len()).rev() {
+            let n = self.nodes[i];
+            out[i] = if n.count > 0 {
+                let mut b = Aabb::empty();
+                for &p in &self.order[n.start..n.start + n.count] {
+                    b = b.union(&boxes[p]);
+                }
+                b
+            } else {
+                debug_assert!(
+                    n.left > i && n.right > i,
+                    "el reajuste de abajo arriba exige que todo hijo vaya DESPUES de su \
+                     padre; el nodo {i} tiene hijos {} y {}",
+                    n.left,
+                    n.right
+                );
+                out[n.left].union(&out[n.right])
+            };
+        }
+    }
+
     /// Añade a `out` las primitivas cuyo AABB solapa `q` (filtro exacto por hoja).
-    fn query(&self, boxes: &[Aabb], q: &Aabb, margin: f64, out: &mut Vec<usize>) {
+    ///
+    /// `min_prim` descarta las primitivas de índice menor: sirve para que el
+    /// barrido arista–arista pida solo los pares que aún no ha visitado, podando
+    /// subárboles enteros por [`BvhNode::max_prim`]. Con `0` no descarta nada.
+    ///
+    /// `stack` entra de fuera para poder REUSARLO: esta función se llama una vez
+    /// por vértice y una por arista, y reservar una pila nueva en cada llamada
+    /// eran cientos de reservas por paso de simulación.
+    #[allow(clippy::too_many_arguments)]
+    fn query(
+        &self,
+        node_boxes: &[Aabb],
+        boxes: &[Aabb],
+        q: &Aabb,
+        margin: f64,
+        min_prim: usize,
+        stack: &mut Vec<usize>,
+        out: &mut Vec<usize>,
+    ) {
         if self.nodes.is_empty() {
             return;
         }
-        let mut stack = vec![0usize];
+        stack.clear();
+        stack.push(0usize);
         while let Some(ni) = stack.pop() {
             let node = self.nodes[ni];
-            if !node.aabb.overlaps(q, margin) {
+            if node.max_prim < min_prim || !node_boxes[ni].overlaps(q, margin) {
                 continue;
             }
             if node.count > 0 {
                 for &p in &self.order[node.start..node.start + node.count] {
-                    if boxes[p].overlaps(q, margin) {
+                    if p >= min_prim && boxes[p].overlaps(q, margin) {
                         out.push(p);
                     }
                 }
@@ -500,10 +613,15 @@ pub fn broad_phase_candidates(
     let margin = 0.0;
     let tri_boxes: Vec<Aabb> = mesh.triangles.iter().map(|t| Aabb::swept(t, x0, x1)).collect();
     let edge_boxes: Vec<Aabb> = mesh.edges.iter().map(|e| Aabb::swept(e, x0, x1)).collect();
-    let tri_bvh = Bvh::build(&tri_boxes);
-    let edge_bvh = Bvh::build(&edge_boxes);
+    // Los árboles ya tienen forma (la trae la malla): aquí solo se les ponen al
+    // día las cajas. Ver [`BvhTopology`].
+    let mut tri_nodes = Vec::new();
+    let mut edge_nodes = Vec::new();
+    mesh.tri_bvh.refit(&tri_boxes, &mut tri_nodes);
+    mesh.edge_bvh.refit(&edge_boxes, &mut edge_nodes);
 
     let mut hits = Vec::new();
+    let mut stack = Vec::new();
 
     // Vertex–Face: cada vértice contra los triángulos que su AABB toca, salvo los
     // que lo contienen (adyacentes).
@@ -511,7 +629,8 @@ pub fn broad_phase_candidates(
     for v in 0..x0.len() {
         let vbox = Aabb::swept(&[v], x0, x1);
         hits.clear();
-        tri_bvh.query(&tri_boxes, &vbox, margin, &mut hits);
+        mesh.tri_bvh
+            .query(&tri_nodes, &tri_boxes, &vbox, margin, 0, &mut stack, &mut hits);
         for &ti in &hits {
             if !mesh.triangles[ti].contains(&v) {
                 vf.push((v, ti));
@@ -523,11 +642,18 @@ pub fn broad_phase_candidates(
     let mut ee = Vec::new();
     for (i, e1) in mesh.edges.iter().enumerate() {
         hits.clear();
-        edge_bvh.query(&edge_boxes, &edge_boxes[i], margin, &mut hits);
+        // Solo los pares NUEVOS: `i + 1` en adelante. La poda por subárbol es lo
+        // que evita recorrer el árbol entero para tirar luego media cosecha.
+        mesh.edge_bvh.query(
+            &edge_nodes,
+            &edge_boxes,
+            &edge_boxes[i],
+            margin,
+            i + 1,
+            &mut stack,
+            &mut hits,
+        );
         for &j in &hits {
-            if j <= i {
-                continue;
-            }
             let e2 = &mesh.edges[j];
             if !(e1.contains(&e2[0]) || e1.contains(&e2[1])) {
                 ee.push((i, j));

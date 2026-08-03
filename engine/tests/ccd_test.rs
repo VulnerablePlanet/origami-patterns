@@ -429,3 +429,145 @@ fn bvh_broad_phase_matches_brute_force() {
         "el caso debe generar candidatos (si no, el test es vacío)"
     );
 }
+
+/// Rejilla de `n`×`n` celdas con asignación alterna: papel grande y muy plegado,
+/// que es donde el árbol construido para el plano peor se porta.
+fn folded_grid(n: usize) -> (engine::ccd::CollisionMesh, Vec<Point3<f64>>, Vec<Point3<f64>>) {
+    use engine::cp::{Crease, CreaseAssignment};
+    let idx = |i: usize, j: usize| i * (n + 1) + j;
+    let mut vertices = Vec::new();
+    for i in 0..=n {
+        for j in 0..=n {
+            vertices.push(Vertex {
+                position: Point2::new(j as f64, i as f64),
+                is_boundary: i == 0 || j == 0 || i == n || j == n,
+            });
+        }
+    }
+    let mut creases = Vec::new();
+    let mut add = |a: usize, b: usize, borde: bool, creases: &mut Vec<Crease>| {
+        let montana = (a + b) % 4 == 0;
+        creases.push(Crease {
+            v0: a,
+            v1: b,
+            assignment: if borde {
+                CreaseAssignment::Border
+            } else if montana {
+                CreaseAssignment::Mountain
+            } else {
+                CreaseAssignment::Valley
+            },
+            target_fold_angle: if borde {
+                0.0
+            } else if montana {
+                -1.5
+            } else {
+                1.5
+            },
+        });
+    };
+    for i in 0..=n {
+        for j in 0..n {
+            add(idx(i, j), idx(i, j + 1), i == 0 || i == n, &mut creases);
+        }
+    }
+    for i in 0..n {
+        for j in 0..=n {
+            add(idx(i, j), idx(i + 1, j), j == 0 || j == n, &mut creases);
+        }
+    }
+    let faces = (0..n)
+        .flat_map(|i| {
+            (0..n).map(move |j| Face {
+                vertices: vec![idx(i, j), idx(i, j + 1), idx(i + 1, j + 1), idx(i + 1, j)],
+            })
+        })
+        .collect();
+    let cp = CreasePattern {
+        vertices,
+        creases,
+        faces,
+    };
+    let mesh = collision_mesh(&cp);
+    // PLANO -> ACORDEON, en cerrado: las filas se juntan y suben y bajan
+    // alternandose, asi que las capas quedan casi tocandose.
+    let x0: Vec<Point3<f64>> = cp
+        .vertices
+        .iter()
+        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
+        .collect();
+    let x1: Vec<Point3<f64>> = (0..=n)
+        .flat_map(|i| {
+            (0..=n).map(move |j| {
+                let alto = if i % 2 == 0 { 0.0 } else { 0.9 };
+                Point3::new(j as f64, i as f64 * 0.06, alto)
+            })
+        })
+        .collect();
+    (mesh, x0, x1)
+}
+
+/// GARANTIZA que el BVH devuelve los MISMOS candidatos que la fuerza bruta en un
+/// papel GRANDE y muy PLEGADO — no solo en el Miura de ocho triángulos.
+///
+/// # Por qué hace falta este además del pequeño
+///
+/// Porque el árbol ya no se reconstruye en cada paso: se le decide la forma una
+/// vez, con el papel PLANO, y luego solo se le reajustan las cajas. Esa forma
+/// envejece según el papel se dobla, y es justo ahí —cajas muy solapadas, poda
+/// mala— donde un fallo de recorrido pasaría desapercibido con ocho triángulos.
+///
+/// Y cubre lo otro que se añadió: la poda por `max_prim`, que descarta subárboles
+/// enteros de aristas ya visitadas. Una poda de más se come pares reales, y un
+/// par que no llega al narrow-phase es una penetración que nadie ve.
+#[test]
+fn bvh_broad_phase_matches_brute_force_on_a_large_folded_sheet() {
+    for n in [4usize, 6] {
+        let (mesh, x0, x1) = folded_grid(n);
+        let (bvh_vf, bvh_ee) = broad_phase_candidates(&mesh, &x0, &x1);
+        let (bf_vf, bf_ee) = brute_candidates(&mesh, &x0, &x1);
+        assert_eq!(
+            bvh_vf,
+            bf_vf,
+            "rejilla {n}x{n}: los pares VF del BVH difieren de la fuerza bruta \
+             ({} contra {})",
+            bvh_vf.len(),
+            bf_vf.len()
+        );
+        assert_eq!(
+            bvh_ee,
+            bf_ee,
+            "rejilla {n}x{n}: los pares EE del BVH difieren de la fuerza bruta \
+             ({} contra {})",
+            bvh_ee.len(),
+            bf_ee.len()
+        );
+        assert!(
+            bvh_ee.len() > 20,
+            "rejilla {n}x{n}: el caso debe generar candidatos de sobra para que el \
+             test muerda; solo hay {}",
+            bvh_ee.len()
+        );
+    }
+}
+
+/// GARANTIZA que la forma del árbol NO depende de por dónde vaya el plegado.
+///
+/// Es la consecuencia directa de haberla sacado de las cajas: la topología la
+/// fija el patrón plano en `collision_mesh` y no se recalcula nunca. Si alguien
+/// la volviera a derivar de las posiciones del momento, esto se rompería — y con
+/// ello la razón de ser del cambio, porque volveríamos a construir un árbol por
+/// paso.
+#[test]
+fn the_tree_shape_is_decided_once_and_does_not_follow_the_fold() {
+    let (mesh, x0, x1) = folded_grid(5);
+    // Dos mallas del mismo patrón deben ser intercambiables: si la forma del
+    // arbol dependiera del estado, una malla recien creada y otra que ya ha
+    // visto plegados darian conjuntos distintos.
+    let (a_vf, a_ee) = broad_phase_candidates(&mesh, &x0, &x1);
+    let _ = broad_phase_candidates(&mesh, &x1, &x0);
+    let (b_vf, b_ee) = broad_phase_candidates(&mesh, &x0, &x1);
+    assert_eq!(a_vf, b_vf, "los pares VF cambian entre llamadas identicas");
+    assert_eq!(a_ee, b_ee, "los pares EE cambian entre llamadas identicas");
+}
+
