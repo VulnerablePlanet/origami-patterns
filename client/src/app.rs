@@ -1350,12 +1350,11 @@ fn sync_physics_mesh(
         }
         sess.step();
     }
-    // Con el recorrido ya calculado se puede preguntar algo que ningún criterio
-    // LOCAL responde: si esta figura llega a tener forma plegada. Kawasaki y
-    // Maekawa miran un vértice contra sí mismo, y un patrón que los cumple en
-    // todos puede seguir sin poder plegarse porque los vértices se restringen
-    // entre sí. Decidirlo es NP-duro; medir cuánto se deforma el papel al
-    // intentarlo, no. Ver `PhysicsSession::fold_distortion`.
+    // Con el recorrido ya calculado se puede medir cuánto se aleja de isométrico
+    // la forma que se va a enseñar. El texto habla del SIMULADOR y no del
+    // dibujo, y la diferencia importa: un Miura 4×2 que `bar_hinge_solve` pliega
+    // con 0.00 % de deformación sale de aquí con un 4.95 %. Decir «tu figura no
+    // cierra» sería culpar al usuario de un límite nuestro.
     if !view.distortion_checked {
         if let Some(d) = view.session.fold_distortion() {
             view.distortion_checked = true;
@@ -1365,10 +1364,10 @@ fn sync_physics_mesh(
                 // esto sería cambiar un diagnóstico por otro menos urgente.
                 if !matches!(feedback.0, crate::editor::BuildFeedback::Rejected(_)) {
                     feedback.0 = crate::editor::BuildFeedback::Warning(format!(
-                        "Esta figura no acaba de cerrar: al plegarla del todo el papel se \
-                         deforma un {:.0} %, asi que no existe una forma que pueda adoptar \
-                         de verdad. Los angulos de cada vertice cuadran uno a uno, pero no \
-                         entre ellos.",
+                        "Plegado APROXIMADO: el simulador no ha encontrado la forma exacta \
+                         de esta figura y el papel de la pantalla sale estirado un {:.0} %. \
+                         La forma real puede existir igualmente — esto es un limite del \
+                         simulador con patrones de varios vertices, no un fallo de tu dibujo.",
                         d * 100.0
                     ));
                 }
