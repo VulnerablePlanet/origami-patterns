@@ -12,6 +12,7 @@ pub mod ccd;
 pub mod collision;
 pub mod design;
 pub mod cp;
+pub mod faces;
 pub mod flat_fold;
 pub mod fold_state;
 pub mod kawasaki;

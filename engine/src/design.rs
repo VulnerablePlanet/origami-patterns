@@ -33,7 +33,7 @@
 //! partición se puede rellenar».
 
 use crate::cp::CreasePattern;
-use crate::planar::{self, PlanarError, Segment, SegmentAssignment};
+use crate::planar::{self, Segment, SegmentAssignment};
 use crate::tree::{NodeId, Tree, TreeConditionFailure};
 use nalgebra::Point2;
 
@@ -67,15 +67,16 @@ pub enum DesignError {
     /// partes y no hay nada tenso que particione el papel. La escala se puede
     /// subir (es lo que busca `packing_search`).
     NoActivePaths,
-    /// Una esquina de una cara no es ninguna hoja. Ocurre cuando dos caminos
-    /// activos se CRUZAN —el cruce es un vértice nuevo que no es punta de
-    /// nada— o cuando una cara toca una esquina del papel sin hoja. La molécula
-    /// necesita un nodo por esquina, así que se rechaza en vez de inventarlo.
-    #[allow(missing_docs)]
-    CornerIsNotALeaf { x: f64, y: f64 },
-    /// Ninguna cara resultó ser polígono activo: TODAS tenían alguna esquina que
-    /// no es hoja. No hay nada que rellenar con moléculas.
-    NoActivePolygons { discarded: usize },
+    /// El grafo de hojas no encierra ninguna región. No hay nada que rellenar
+    /// con moléculas.
+    NoActivePolygons,
+    /// El grafo de caminos activos no admite extracción de caras. La causa la
+    /// nombra [`crate::faces::FaceError`], y varias de ellas son diagnósticos
+    /// sobre el EMPAQUETADO, no sobre este módulo: `EdgesCross` significa que la
+    /// solución no es válida en el sentido de Lang (los caminos activos no
+    /// pueden cruzarse) y `DanglingVertex`, que una punta no llega a ser esquina
+    /// de ningún polígono.
+    Faces(crate::faces::FaceError),
     /// El empaquetado no pudo colocar las puntas (papel inválido, demasiadas
     /// hojas, árbol imposible en ese papel).
     Packing(String),
@@ -100,14 +101,42 @@ impl std::fmt::Display for DesignError {
             DesignError::Molecule(e) => {
                 write!(f, "la molécula no pudo rellenar un polígono activo: {e}")
             }
-            DesignError::NoActivePolygons { discarded } => write!(
-                f,
-                "ninguna de las {discarded} caras es un polígono activo: todas tienen                  alguna esquina que no es una punta del árbol"
-            ),
-            DesignError::CornerIsNotALeaf { x, y } => write!(
-                f,
-                "la esquina ({x:.4}, {y:.4}) de un polígono activo no es una punta del árbol"
-            ),
+            DesignError::NoActivePolygons => {
+                write!(f, "el grafo de caminos activos no encierra ninguna región del papel")
+            }
+            // Este `Display` cruza una FRONTERA: el cliente lo enseña tal cual a
+            // quien acaba de dibujar un muñeco de palos. `FaceError` habla de
+            // vértices y aristas —el vocabulario correcto DENTRO de `faces`— y
+            // «el vértice 1 cuelga» no señala nada que esa persona pueda ver en
+            // pantalla. Así que se traduce a lo que significa para el modelo, y
+            // el mensaje técnico se conserva entre paréntesis para quien depura.
+            // Traducir sin perder es lo que separa un mensaje útil de uno que
+            // esconde la causa.
+            DesignError::Faces(e) => {
+                let sentido = match e {
+                    crate::faces::FaceError::IsolatedVertex(_)
+                    | crate::faces::FaceError::DanglingVertex(_) => {
+                        "el empaquetado dejó una punta que no llega a tocar a las demás, así \
+                         que no es esquina de ninguna región del papel y su solapa no saldría \
+                         de ningún sitio"
+                    }
+                    crate::faces::FaceError::TooFewEdges(_)
+                    | crate::faces::FaceError::TooFewVertices(_) => {
+                        "las puntas quedaron demasiado sueltas: no hay tramos tensos \
+                         suficientes para partir el papel en regiones"
+                    }
+                    crate::faces::FaceError::EdgesCross { .. } => {
+                        "dos tramos tensos se cruzan, y eso no puede pasar en una colocación \
+                         válida: el empaquetado no vale"
+                    }
+                    crate::faces::FaceError::Disconnected => {
+                        "las puntas quedaron en dos grupos que no se tocan: el papel no queda \
+                         partido en regiones encadenadas"
+                    }
+                    _ => "las regiones del papel no se pudieron delimitar",
+                };
+                write!(f, "{sentido} ({e})")
+            }
         }
     }
 }
@@ -254,33 +283,16 @@ pub fn with_boundary_stubs(
     paper_size: f64,
     tolerance: f64,
 ) -> Result<(Tree, Vec<Point2<f64>>), DesignError> {
-    let leaves = tree.leaves();
     let border_tol = paper_size * CORNER_MATCH_RATIO;
 
     let mut new_edges: Vec<crate::tree::TreeEdge> = tree.edges().to_vec();
     let mut new_positions: Vec<Point2<f64>> = positions.to_vec();
     let mut next_id = tree.node_count();
 
-    // Lado 0: y = 0 | lado 1: x = size | lado 2: y = size | lado 3: x = 0.
-    for side in 0..4 {
-        let mut on_side: Vec<usize> = (0..leaves.len())
-            .filter(|&i| {
-                let p = positions[i];
-                match side {
-                    0 => p.y.abs() <= border_tol,
-                    1 => (p.x - paper_size).abs() <= border_tol,
-                    2 => (p.y - paper_size).abs() <= border_tol,
-                    _ => p.x.abs() <= border_tol,
-                }
-            })
-            .collect();
-        if on_side.len() < 2 {
-            continue;
-        }
-        on_side.sort_by(|&a, &b| {
-            let key = |i: usize| if side % 2 == 0 { positions[i].x } else { positions[i].y };
-            key(a).total_cmp(&key(b))
-        });
+    // Los mismos pares que `active_polygons` va a convertir en aristas de
+    // borde, por el mismo helper: partir un par que luego no es arista sería
+    // fracturar para nada.
+    for on_side in leaves_on_each_side(positions, paper_size, border_tol) {
         for w in on_side.windows(2) {
             let (i, j) = (w[0], w[1]);
             let Some(stub) = boundary_stub(tree, positions, scale, i, j, tolerance) else {
@@ -306,34 +318,73 @@ pub fn with_boundary_stubs(
     Ok((extended, new_positions))
 }
 
-/// LÍMITE CONOCIDO de esta extracción, diagnosticado y no resuelto (8.10)
-/// ------------------------------------------------------------------
+/// Hojas que caen sobre cada lado del papel, ORDENADAS a lo largo del lado.
 ///
-/// La subdivisión se construye planarizando contra el CUADRADO COMPLETO y
-/// descartando los caminos activos que caen sobre el borde (`on_paper_border`);
-/// se descartan porque chocan con el contorno que `planarize` ya pone.
+/// Lado 0: `y = 0` · lado 1: `x = size` · lado 2: `y = size` · lado 3: `x = 0`.
 ///
-/// Ese descarte tiene una consecuencia que rompe la fractura de borde: un stub
-/// insertado en un lado del papel solo tiene caminos activos HACIA SUS VECINAS
-/// DEL BORDE, que son justo los que se descartan. El stub queda en el árbol pero
-/// nunca llega a ser vértice de la subdivisión, así que el lado con holgura
-/// sigue ahí y la molécula lo rechaza igual. Medido en la estrella de 6.
+/// Una sola fuente de verdad a propósito: [`with_boundary_stubs`] fractura los
+/// pares CONSECUTIVOS de cada lado y [`active_polygons`] pone una arista de
+/// borde entre esos mismos pares. Si cada uno decidiese por su cuenta qué es
+/// «consecutivo», un stub podría partir un par que luego no es arista, y la
+/// fractura no serviría de nada — que es exactamente el fallo del que venimos.
 ///
-/// Lo que dice la literatura (paso 2 del algoritmo de Lang) es construir el
-/// grafo SOLO con las hojas: caminos activos MÁS las aristas de borde entre
-/// hojas consecutivas de cada lado, y sacar las caras de ahí. Sin contorno de
-/// papel en el grafo no hay conflicto que esquivar, y el stub es un vértice más.
-///
-/// Eso pide un recorrido de caras propio (half-edge, giro a la derecha) sobre un
-/// grafo plano cualquiera, en vez de reutilizar `planarize`. Es la pieza que
-/// falta, y va aparte precisamente por eso: alimenta a la molécula, que produce
-/// el patrón que alguien va a plegar.
-///
+/// Una hoja en una ESQUINA del papel está en dos lados, y debe estarlo: es
+/// extremo de la arista de borde de ambos.
+fn leaves_on_each_side(
+    positions: &[Point2<f64>],
+    paper_size: f64,
+    tol: f64,
+) -> [Vec<usize>; 4] {
+    std::array::from_fn(|side| {
+        let mut on: Vec<usize> = (0..positions.len())
+            .filter(|&i| {
+                let p = positions[i];
+                match side {
+                    0 => p.y.abs() <= tol,
+                    1 => (p.x - paper_size).abs() <= tol,
+                    2 => (p.y - paper_size).abs() <= tol,
+                    _ => p.x.abs() <= tol,
+                }
+            })
+            .collect();
+        on.sort_by(|&a, &b| {
+            let key = |i: usize| if side % 2 == 0 { positions[i].x } else { positions[i].y };
+            key(a).total_cmp(&key(b))
+        });
+        on
+    })
+}
+
 /// Extrae los POLÍGONOS ACTIVOS de un empaquetado: las caras en que los caminos
 /// tensos parten el papel, cada una con el nodo del árbol de cada esquina.
 ///
 /// `positions` son las posiciones de las hojas en el orden de `tree.leaves()`
 /// (lo que devuelve `packing::FeasiblePacking::positions`).
+///
+/// # El grafo es SOLO DE HOJAS, y esa es toda la diferencia
+///
+/// Paso 3 del algoritmo de Lang: «build planar graph G with vertices = leaves,
+/// edges = active paths ∪ boundary edges». Ni un vértice más. En particular el
+/// CONTORNO DEL PAPEL no está en el grafo, y no es un olvido: Lang es explícito
+/// en que el papel fuera de la envolvente de las hojas no pertenece a ningún
+/// polígono activo y se pliega por debajo. La cara exterior del grafo ES esa
+/// envolvente.
+///
+/// La versión anterior planarizaba contra el cuadrado completo y descartaba los
+/// caminos activos que caían sobre el borde, porque chocaban con el contorno que
+/// `planarize` añade. Eso rompía la fractura de borde por una vía indirecta y
+/// difícil de ver: un stub insertado en un lado del papel solo tiene caminos
+/// hacia sus vecinas del borde —justo los descartados—, así que nunca llegaba a
+/// ser vértice de la subdivisión y el lado con holgura seguía ahí. Con el grafo
+/// de hojas no hay contorno que esquivar y el stub es un vértice más.
+///
+/// # Por qué cada esquina es una hoja SIN comprobarlo
+///
+/// Antes había que buscar qué hoja hay en cada esquina de cada cara, y las caras
+/// cuyas esquinas no eran hojas se descartaban. Ahora los vértices del grafo SON
+/// las hojas, indexadas igual que `positions`: el nodo de cada esquina se lee,
+/// no se busca. Un invariante que el tipo garantiza vale más que una
+/// comprobación que hay que acordarse de hacer.
 pub fn active_polygons(
     tree: &Tree,
     positions: &[Point2<f64>],
@@ -341,88 +392,45 @@ pub fn active_polygons(
     paper_size: f64,
     tolerance: f64,
 ) -> Result<Vec<ActivePolygon>, DesignError> {
+    let leaves = tree.leaves();
+    if positions.len() != leaves.len() {
+        return Err(DesignError::Planar(format!(
+            "{} posiciones para {} hojas",
+            positions.len(),
+            leaves.len()
+        )));
+    }
     let paths = crate::tree::active_paths(tree, positions, scale, tolerance)
         .map_err(DesignError::TreeCondition)?;
     if paths.is_empty() {
         return Err(DesignError::NoActivePaths);
     }
 
-    // Cada camino activo es un segmento entre las dos hojas que mantiene tensas.
-    // La asignación da igual —solo se van a leer las CARAS—, pero tiene que ser
-    // una que `planar` trate como pliegue real para que parta el papel.
-    //
-    // Se DESCARTAN los que caen sobre el borde. No es un caso raro: en un
-    // empaquetado apretado las puntas se van a las esquinas y los lados del
-    // papel quedan tensos, así que esos caminos COINCIDEN con el contorno. El
-    // contorno ya lo pone `planarize`, y pasárselo otra vez como pliegue sería
-    // el conflicto «Mountain sobre Border».
+    // Aristas del grafo: los caminos activos MÁS las aristas de borde entre
+    // hojas consecutivas de cada lado (paso 2 de Lang: «inactive hull edges»).
+    // Las que salen por duplicado —una hoja pegada a su vecina de lado a la
+    // distancia exacta genera la misma arista por los dos caminos— las
+    // deduplica `faces::planar_faces`: es la misma arista, no un error.
     let tol = paper_size * CORNER_MATCH_RATIO;
-    let segments: Vec<Segment> = paths
-        .iter()
-        .filter_map(|p| {
-            let (a, b) = (positions[p.leaves.0], positions[p.leaves.1]);
-            if on_paper_border(a, b, paper_size, tol) {
-                return None;
-            }
-            Some(Segment {
-                p1: (a.x, a.y),
-                p2: (b.x, b.y),
-                assignment: SegmentAssignment::Mountain,
-            })
+    let mut edges: Vec<(usize, usize)> = paths.iter().map(|p| p.leaves).collect();
+    for side in leaves_on_each_side(positions, paper_size, tol) {
+        for w in side.windows(2) {
+            edges.push((w[0], w[1]));
+        }
+    }
+
+    let cycles =
+        crate::faces::planar_faces(positions, &edges, tol).map_err(DesignError::Faces)?;
+    if cycles.is_empty() {
+        return Err(DesignError::NoActivePolygons);
+    }
+    Ok(cycles
+        .into_iter()
+        .map(|cycle| ActivePolygon {
+            corners: cycle.iter().map(|&i| positions[i]).collect(),
+            nodes: cycle.iter().map(|&i| leaves[i]).collect(),
         })
-        .collect();
-
-    let subdivision: CreasePattern = planar::planarize(paper_size, &segments)
-        .map_err(|e: PlanarError| DesignError::Planar(e.to_string()))?;
-
-    // Traducción de vuelta: cada esquina de cada cara debe SER una hoja, porque
-    // la molécula necesita saber qué punta del árbol sale de ahí.
-    let leaves = tree.leaves();
-    let leaf_at = |p: Point2<f64>| -> Option<NodeId> {
-        positions
-            .iter()
-            .position(|q| (q.x - p.x).hypot(q.y - p.y) <= tol)
-            .map(|i| leaves[i])
-    };
-
-    // Una cara es POLÍGONO ACTIVO solo si TODAS sus esquinas son hojas. Las que
-    // no lo son se DESCARTAN: son papel sobrante.
-    //
-    // Esto era un error (`CornerIsNotALeaf`) y ahí estaba el bloqueo. Lang es
-    // explícito: «if a square corner has no leaf placed on it, that corner is
-    // simply not part of any active polygon […] we do not add fictitious leaves
-    // for empty corners». Ese papel queda fuera de la envolvente convexa de las
-    // hojas y se pliega por debajo; no aporta solapa. Rechazar el diseño entero
-    // por él era confundir «esto no es un polígono activo» con «esto está mal».
-    let mut polygons = Vec::with_capacity(subdivision.faces.len());
-    let mut discarded = 0usize;
-    for face in &subdivision.faces {
-        let mut corners = Vec::with_capacity(face.vertices.len());
-        let mut nodes = Vec::with_capacity(face.vertices.len());
-        let mut all_leaves = true;
-        for &v in &face.vertices {
-            let p = subdivision.vertices[v].position;
-            match leaf_at(p) {
-                Some(node) => {
-                    corners.push(p);
-                    nodes.push(node);
-                }
-                None => {
-                    all_leaves = false;
-                    break;
-                }
-            }
-        }
-        if all_leaves {
-            polygons.push(ActivePolygon { corners, nodes });
-        } else {
-            discarded += 1;
-        }
-    }
-    if polygons.is_empty() {
-        return Err(DesignError::NoActivePolygons { discarded });
-    }
-    Ok(polygons)
+        .collect())
 }
 
 /// Camino COMPLETO de diseño: de un árbol a un crease pattern plegable.
@@ -438,21 +446,31 @@ pub fn active_polygons(
 /// Maekawa POR CONSTRUCCIÓN — que es la respuesta real a «cómo hago un patrón
 /// complejo sin pelearme con los teoremas»: no se pelea, se genera.
 ///
-/// Lo que NO promete, MEDIDO (ver `tests/design_coverage_test.rs`):
+/// Lo que NO promete, MEDIDO (ver `tests/design_coverage_test.rs`, que fija la
+/// CAUSA EXACTA de cada caso, no un «falla» genérico):
 ///
 /// - **Hoy solo sale adelante la estrella de 4 puntas en papel cuadrado.** No es
 ///   una estimación: está fijado en tests. Las estrellas de 3, 5, 6, 7 y 8 y
 ///   cualquier árbol con ESPINA fallan.
-/// - El motivo es [`active_polygons`]: exige que TODA esquina de cara sea una
-///   hoja. En un empaquetado real las caras también tienen esquinas en las
-///   ESQUINAS DEL PAPEL sin hoja y en los CRUCES de caminos activos. La estrella
-///   de 4 funciona porque pone una punta en cada esquina del cuadrado y no deja
-///   ninguna huérfana — es una coincidencia de la geometría, no una propiedad
-///   del algoritmo.
+/// - La estrella de 4 funciona por un motivo concreto y poco tranquilizador: pone
+///   una punta en cada esquina del cuadrado, así que el papel entero es UN solo
+///   polígono activo. Al haber uno solo no hay ningún eje INTERIOR que pegar.
+/// - **El hueco principal está en esta misma función**, no en [`active_polygons`]:
+///   `universal_molecule` devuelve los lados de su polígono como borde, y aquí se
+///   descartan. Los lados interiores son caminos activos —pliegues axiales de
+///   verdad— y al perderlos lo que colgaba de ellos queda suelto. Ver la nota del
+///   bucle: inventarles la asignación está medido y produce un patrón que NO
+///   pliega.
+/// - Hay empaquetados que no son «bien formados» en el sentido de Lang: las
+///   estrellas de 7 y 8 y el árbol con espina dejan puntas que no llegan a ser
+///   esquina de ningún polígono activo. Eso lo denuncia [`crate::faces`] con
+///   nombre propio, y la causa está aguas arriba, en `packing`.
 /// - La escala es una COTA INFERIOR del óptimo (`packing`, NP-hard).
-/// - Los polígonos activos deben ser convexos: la molécula los exige (Bowers y
-///   Streinu) y la fractura de Lang §5.2 no está implementada. Un polígono
-///   cóncavo sale como error de `molecule`, no como un CP silenciosamente malo.
+/// - Los polígonos activos deben ser ESTRICTAMENTE convexos: la molécula lo exige
+///   (Bowers y Streinu). Ojo a la consecuencia medida en la estrella de 6: un stub
+///   de [`boundary_stub`] cae SOBRE el lado que parte, así que introduce una
+///   esquina de 180° que la molécula rechaza — salvo que ese stub tenga además un
+///   camino activo hacia el interior, que es lo que salva a la estrella de 5.
 ///
 /// CORRECCIÓN: una versión anterior de este comentario decía que la escala podía
 /// ser OPTIMISTA «por no tener ríos». Es falso, y lo desmiente la cita de Lang
@@ -488,12 +506,29 @@ pub fn crease_pattern_from_tree(
         // Los pliegues de cada molécula se acumulan en coordenadas de papel; el
         // planarizador final los pega y extrae las caras del conjunto — el mismo
         // camino por el que pasa cualquier dibujo del editor.
+        //
+        // HUECO CONOCIDO, medido (8.11). `universal_molecule` devuelve los lados
+        // de su polígono como `Border` (los pone `planarize_with_border`), y aquí
+        // se descartan. Con UN solo polígono activo —la estrella de 4— eso es
+        // correcto: sus lados SON el borde del papel y `planarize` los repone.
+        // Con varios polígonos, los lados INTERIORES son caminos activos, o sea
+        // pliegues de verdad, y al descartarlos lo que colgaba de ellos queda
+        // suelto: la estrella de 5 muere en «pliegue colgante cerca de (0.5, 0.5)».
+        //
+        // Emitirlos con una asignación inventada NO es la salida, y está MEDIDO:
+        // ponerlos todos a montaña hace que la estrella de 5 devuelva un CP de 56
+        // pliegues con 6 violaciones de Kawasaki y 7 de plano-plegabilidad. Es el
+        // peor resultado posible — un patrón que parece bueno y no pliega—, así
+        // que se prefiere el fallo ruidoso.
+        //
+        // La pieza que falta es la ASIGNACIÓN DE LOS EJES entre moléculas
+        // adyacentes: en Lang los caminos activos interiores son pliegues axiales
+        // y su montaña/valle lo fija la estructura de las dos moléculas que
+        // comparten el eje, no una elección. Es otro algoritmo, y va aparte.
         for crease in &cp.creases {
             let assignment = match crease.assignment {
                 crate::cp::CreaseAssignment::Mountain => SegmentAssignment::Mountain,
                 crate::cp::CreaseAssignment::Valley => SegmentAssignment::Valley,
-                // Los bordes de cada molécula son interiores del papel o su
-                // contorno: `planarize` los vuelve a derivar, no se copian.
                 _ => continue,
             };
             let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
@@ -723,6 +758,37 @@ mod tests {
             local_flat_foldability_check(&design.pattern, 1e-9).is_ok(),
             "y cada vertice pliega plano"
         );
+    }
+
+    /// GARANTIZA que el mensaje que cruza a la interfaz habla del MODELO y no
+    /// del grafo, sin perder por el camino la causa técnica.
+    ///
+    /// El cliente enseña este `Display` tal cual a quien acaba de dibujar un
+    /// muñeco de palos. «El vértice 3 tiene una sola arista» es exacto y no
+    /// señala nada que esa persona pueda ver. Las dos mitades importan y por eso
+    /// se fijan las dos: sin la traducción el mensaje no sirve para actuar, y
+    /// sin el detalle técnico no sirve para depurar.
+    #[test]
+    fn the_message_that_reaches_the_interface_speaks_about_the_model() {
+        use crate::faces::FaceError;
+
+        let msg = DesignError::Faces(FaceError::DanglingVertex(3)).to_string();
+        assert!(msg.contains("punta"), "debe hablar de puntas, no de vértices: {msg}");
+        assert!(msg.contains("vértice 3"), "y NO puede perder la causa técnica: {msg}");
+
+        let cross = DesignError::Faces(FaceError::EdgesCross {
+            edge_a: 0,
+            edge_b: 1,
+            x: 1.0,
+            y: 1.0,
+        })
+        .to_string();
+        assert!(cross.contains("empaquetado"), "el cruce apunta al empaquetado: {cross}");
+
+        // Ninguna variante puede quedarse sin mensaje: el comodín da uno
+        // genérico, pero tiene que decir algo del papel.
+        let generic = DesignError::Faces(FaceError::Internal("x")).to_string();
+        assert!(generic.contains("papel"), "hasta el caso genérico habla del papel: {generic}");
     }
 
     /// GARANTIZA: el diseño es DETERMINISTA. Misma entrada y misma semilla dan el
