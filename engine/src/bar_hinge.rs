@@ -393,7 +393,7 @@ pub fn bar_hinge_solve(
         .iter()
         .map(|&c| branch_sign(cp.creases[c].target_fold_angle))
         .collect();
-    if let Some(v) = second_order_branch(cp, &interior, &fold_creases, n_creases, &deseo) {
+    if let Some(v) = second_order_branch(cp, &interior, &fold_creases, &vec![0.0; n_creases], &deseo) {
         for (idx, &c) in fold_creases.iter().enumerate() {
             kernel[c] = v[idx];
         }
@@ -434,6 +434,13 @@ pub fn bar_hinge_solve(
     let scale = (target_drive / n as f64) / kernel[driver];
     for &c in &fold_creases {
         fold_angles[c] = scale * kernel[c];
+    }
+
+    // CAMINO HACIA ATRÁS primero, si el estado plegado del dibujo cierra: ahí la
+    // rama no hay que adivinarla. Ver [`backward_trajectory`].
+    if let Some(recorrido) = backward_trajectory(cp, &interior, &fold_creases, n_creases, config) {
+        let frames: Vec<FoldFrame> = recorrido.iter().map(|a| build_frame(cp, a)).collect();
+        return Ok(FoldTrajectory { frames, dof });
     }
 
     let mut frames = Vec::with_capacity(n + 1);
@@ -585,6 +592,126 @@ pub(crate) fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<
     }
 }
 
+/// Recorre el plegado HACIA ATRÁS: del estado plegado que el dibujo declara
+/// hasta el plano.
+///
+/// # Por qué al revés
+///
+/// Porque los dos extremos son puntos de bifurcación —a 0 y a ±π los paneles
+/// son coplanares y el Jacobiano degenera— pero **no son igual de ambiguos**.
+///
+/// Saliendo del plano hay que adivinar cuál de las ramas es la del dibujo, y ahí
+/// es donde el solver se iba al pliegue simple: mover dos creases es un
+/// movimiento rígido tan legítimo como mover el papel entero.
+///
+/// Saliendo del PLEGADO no hay nada que adivinar. Todas las creases están en su
+/// objetivo y todas tienen que abrirse; la dirección deseada es «−1 en todas», y
+/// la rama del pliegue simple —que dejaría la mayoría quietas— tiene una
+/// participación mínima y pierde sin discusión.
+///
+/// El precio es que hay que empezar sabiendo que el estado plegado CIERRA, y eso
+/// se comprueba antes: si no cierra, este camino no existe y se vuelve al de
+/// siempre.
+fn backward_trajectory(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_creases: &[usize],
+    n_creases: usize,
+    config: &BarHingeConfig,
+) -> Option<Vec<Vec<f64>>> {
+    // El estado plegado que el dibujo declara.
+    let mut plegado = vec![0.0; n_creases];
+    for &c in fold_creases {
+        plegado[c] = cp.creases[c].target_fold_angle;
+    }
+    // ¿Cierra? Si no, no hay nada que recorrer hacia atrás.
+    if constraints(cp, interior, &plegado).norm() > FOLDED_CLOSURE_TOL {
+        return None;
+    }
+
+    // Dirección de salida: TODAS las creases abriéndose.
+    let deseo: Vec<f64> = fold_creases
+        .iter()
+        .map(|&c| -branch_sign(cp.creases[c].target_fold_angle))
+        .collect();
+    let modo = second_order_branch(cp, interior, fold_creases, &plegado, &deseo)
+        // Sin bifurcación en este extremo, la dirección deseada vale tal cual.
+        .unwrap_or_else(|| deseo.clone());
+
+    // Conductora: la de mayor amplitud en ese modo.
+    let (idx_drv, _) = modo
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())?;
+    let driver = fold_creases[idx_drv];
+    let inicio = plegado[driver];
+    if inicio == 0.0 {
+        return None;
+    }
+    let libres: Vec<usize> = fold_creases.iter().copied().filter(|&c| c != driver).collect();
+
+    let n = config.continuation_steps.max(1);
+    let tol = config.newton_tolerance;
+    let mut x = plegado.clone();
+    // Primer empujón fuera de la degeneración, siguiendo el modo.
+    let escala = (inicio / n as f64) / modo[idx_drv];
+    for (i, &c) in fold_creases.iter().enumerate() {
+        x[c] -= escala * modo[i];
+    }
+
+    let mut recorrido = Vec::with_capacity(n + 1);
+    recorrido.push(plegado.clone());
+    for k in 1..=n {
+        x[driver] = inicio * (1.0 - k as f64 / n as f64);
+        let mut ok = false;
+        for _ in 0..config.max_newton_iterations.max(1) {
+            let g = constraints(cp, interior, &x);
+            if g.norm() < tol {
+                ok = true;
+                break;
+            }
+            let j = constraint_jacobian(cp, interior, &x, &libres);
+            let d = least_squares_step(&j, &g);
+            if !d.iter().all(|v| v.is_finite()) {
+                break;
+            }
+            for (i, &c) in libres.iter().enumerate() {
+                x[c] += d[i];
+            }
+        }
+        if !ok {
+            return None; // el camino hacia atrás se pierde: que decida el de ida
+        }
+        recorrido.push(x.clone());
+    }
+    // Se devuelve en el sentido natural: del plano al plegado.
+    recorrido.reverse();
+    Some(recorrido)
+}
+
+/// # Lo que este camino gana, y lo que todavía no
+///
+/// Gana participación, que era el objetivo: contando pliegues que llegan a
+/// doblarse, un Miura 4×2 de libro pasa de **4 de 10 a 10 de 10** y un 4×4 de
+/// **4 de 24 a 24 de 24**. La ambigüedad de rama desaparece, como se esperaba.
+///
+/// No gana los SIGNOS del todo. En el 4×2 baja a uno solo en contra del dibujo
+/// —de diez—, pero en el 4×4 se quedan seis. Así que `physics::rigid_trajectory`
+/// sigue rechazando esos patrones por su guarda de signos y el visor sigue
+/// plegándolos por física.
+///
+/// Y por eso [`RIGID_FOLD_ANGLE`] se queda en `0.98·π` y no en `π`: con `π` el
+/// estado plegado cierra y este camino se activa también para los patrones de un
+/// vértice, que ya iban bien — y su isometría empeora de `1e-6` a `9e-5`, porque
+/// la continuación hacia atrás no aterriza exactamente en el plano. Cambiar
+/// precisión por una participación que la guarda va a rechazar igual no es un
+/// trato. El día que los signos cuadren, ese tope sube y esto entra solo.
+///
+/// Residuo por debajo del cual el estado plegado declarado se da por CERRADO.
+/// Medido sobre los Miura de prueba: cierra con 3e-16 a 5e-16, así que el umbral
+/// solo tiene que separar eso del `1e-1` que da un estado que no cierra.
+const FOLDED_CLOSURE_TOL: f64 = 1e-9;
+
 /// Paso de las diferencias finitas del término CUADRÁTICO. Más grande que
 /// [`FD_EPS`] a propósito: una segunda derivada por diferencias divide por `ε²`,
 /// así que con `1e-7` el ruido de redondeo se amplificaría por `1e14`.
@@ -635,11 +762,11 @@ fn second_order_branch(
     cp: &CreasePattern,
     interior: &[VertexId],
     fold_creases: &[usize],
-    n_creases: usize,
+    base_point: &[f64],
     deseo: &[f64],
 ) -> Option<Vec<f64>> {
     let p = fold_creases.len();
-    let plano = vec![0.0; n_creases];
+    let plano = base_point.to_vec();
     let j0 = constraint_jacobian(cp, interior, &plano, fold_creases);
     if j0.nrows() == 0 || j0.ncols() == 0 {
         return None;
@@ -681,11 +808,13 @@ fn second_order_branch(
     let eval = |dir: &[f64], t: f64| -> DVector<f64> {
         let mut x = plano.clone();
         for (idx, &c) in fold_creases.iter().enumerate() {
-            x[c] = t * dir[idx];
+            x[c] += t * dir[idx];
         }
         constraints(cp, interior, &x)
     };
     let e = SECOND_ORDER_EPS;
+    // `g` en el punto base es cero (es un estado que cierra), así que el término
+    // constante se cae igual que en el plano.
     let q = |a: &[f64], b: &[f64]| -> DVector<f64> {
         let suma: Vec<f64> = (0..p).map(|i| a[i] + b[i]).collect();
         (eval(&suma, e) - eval(a, e) - eval(b, e)) / (e * e)
