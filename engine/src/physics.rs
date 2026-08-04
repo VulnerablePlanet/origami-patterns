@@ -1949,44 +1949,28 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
         &crate::bar_hinge::BarHingeConfig::default(),
     )
     .ok()?;
-    // REFLEJO en Z, y no es un apaño de signo suelto: `bar_hinge` y
-    // `physics::dihedral_angle` miden el ángulo diedro con convenios OPUESTOS.
-    // Medido sobre el vértice suelto, crease a crease, con las mismas
-    // posiciones: donde el solver rígido dice −2.924, la física mide +2.924, y
-    // así los cuatro. Sin corregirlo, un patrón dibujado todo en montaña se
-    // vería plegado todo en valle.
+    // Los dos módulos miden el ángulo diedro CON EL MISMO CONVENIO, y por eso
+    // aquí no se toca nada por decreto. Verificado sobre un fotograma intermedio
+    // de una trayectoria real —estado válido, no degenerado, con residuo de
+    // cierre 1.9e-15— comparando el `rho` del solver contra el diedro que mide
+    // `physics`: **12 iguales, 0 opuestos** en un Miura 3×3 de libro.
     //
-    // Reflejar en Z es exactamente el puente: cambia el signo de todos los
-    // diedros y deja el fotograma plano intacto (está en z = 0). Geométricamente
-    // es el mismo papel visto por el otro lado.
+    // # La medida que decía lo contrario, y por qué estaba mal
     //
-    // Cuál de los dos convenios es el «bueno» en abstracto es otra pregunta, y
-    // no se responde aquí: se adopta el de la física, que es el que gobierna lo
-    // que el usuario lleva viendo y el que fijan sus tests. El proyecto nunca lo
-    // habia decidido — los tests que puentean los dos módulos MIDEN el diedro
-    // sobre las posiciones rígidas en vez de comparar signos, así que la
-    // discrepancia podía estar ahí sin que nada la delatara.
-    // AVISO, y es un cabo suelto MEDIDO que va más allá de esta función.
+    // Antes esto reflejaba en Z siempre, y la justificación era una medida hecha
+    // en el estado plegado a ±π. Ahí la comparación NO SIGNIFICA NADA: `+π` y
+    // `−π` son la misma configuración física —es el corte de rama de `atan2`—,
+    // así que el «signo» de un pliegue completamente cerrado es una moneda al
+    // aire. De ahí salió tanto el falso «convenios opuestos» como el falso «la
+    // relación no es uniforme, 9 opuestos y 3 iguales».
     //
-    // Este reflejo asume que la relación entre los dos convenios es UNIFORME, y
-    // NO LO ES. Evaluando el estado plegado que el dibujo declara —el que cierra
-    // exacto— y comparando el signo de cada crease con el diedro geométrico:
+    // Lo que sí era un fallo de verdad, y está arreglado, era el orden de los
+    // flaps en `hinges_from_pattern`: iba por el devanado de las caras y caía a
+    // un orden por índice sin significado. Ahora va por el lado geométrico.
     //
-    //   Miura 2×2 de libro:   1 IGUAL,  3 opuestos
-    //   Miura 3×3 de libro:   3 IGUALES, 9 opuestos
-    //
-    // O sea que el reflejo arregla las tres cuartas partes y deja invertida la
-    // otra cuarta. Por eso la guarda de signos rechaza estos patrones, y hace
-    // bien.
-    //
-    // Lo que esto implica y hay que mirar: `hinges_from_pattern` copia el signo
-    // del CP a `target_angle` sin tener en cuenta la orientación de los flaps de
-    // cada bisagra, y la física empuja hacia ESE signo. Si la relación no es
-    // uniforme, el camino de física también dobla mal una parte de las creases —
-    // y ningún test lo caza, porque todos comparan contra `h.target_angle`, que
-    // arrastra el mismo convenio. Probado y descartado: que el lado de `flap_a`
-    // en el papel plano lo explique (acierta el 75 % en los tres patrones, que
-    // es justo lo que acierta un predictor constante).
+    // El reflejo se conserva pero se ELIGE midiendo ([`better_side_up`]), así
+    // que con los convenios ya de acuerdo simplemente no se aplica. Se queda
+    // como red por si un CP llega con las caras devanadas al revés.
     let mut frames: Vec<Vec<Point3<f64>>> = traj
         .frames
         .into_iter()
