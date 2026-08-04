@@ -1948,6 +1948,27 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     // habia decidido — los tests que puentean los dos módulos MIDEN el diedro
     // sobre las posiciones rígidas en vez de comparar signos, así que la
     // discrepancia podía estar ahí sin que nada la delatara.
+    // AVISO, y es un cabo suelto MEDIDO que va más allá de esta función.
+    //
+    // Este reflejo asume que la relación entre los dos convenios es UNIFORME, y
+    // NO LO ES. Evaluando el estado plegado que el dibujo declara —el que cierra
+    // exacto— y comparando el signo de cada crease con el diedro geométrico:
+    //
+    //   Miura 2×2 de libro:   1 IGUAL,  3 opuestos
+    //   Miura 3×3 de libro:   3 IGUALES, 9 opuestos
+    //
+    // O sea que el reflejo arregla las tres cuartas partes y deja invertida la
+    // otra cuarta. Por eso la guarda de signos rechaza estos patrones, y hace
+    // bien.
+    //
+    // Lo que esto implica y hay que mirar: `hinges_from_pattern` copia el signo
+    // del CP a `target_angle` sin tener en cuenta la orientación de los flaps de
+    // cada bisagra, y la física empuja hacia ESE signo. Si la relación no es
+    // uniforme, el camino de física también dobla mal una parte de las creases —
+    // y ningún test lo caza, porque todos comparan contra `h.target_angle`, que
+    // arrastra el mismo convenio. Probado y descartado: que el lado de `flap_a`
+    // en el papel plano lo explique (acierta el 75 % en los tres patrones, que
+    // es justo lo que acierta un predictor constante).
     let frames: Vec<Vec<Point3<f64>>> = traj
         .frames
         .into_iter()
