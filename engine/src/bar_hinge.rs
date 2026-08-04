@@ -367,8 +367,18 @@ pub fn bar_hinge_solve(
     // Los valores singulares de J^T·J son los cuadrados de los de J.
     let rank = sv.iter().filter(|&&s| s.sqrt() > RANK_TOL).count();
     let dof = p.saturating_sub(rank);
-    if dof != 1 {
+    if dof == 0 {
+        // Sin grados de libertad no hay mecanismo: el papel es rígido.
         return Err(RigidFoldError::NotSingleDof { detected: dof });
+    }
+    if dof > 1 {
+        // VARIOS grados de libertad: no hay una conductora que los fije todos, y
+        // el recorrido se elige conduciendo TODAS las creases hacia su objetivo.
+        // Ver [`multi_dof_trajectory`].
+        let recorrido = multi_dof_trajectory(cp, &interior, &fold_creases, n_creases, config)
+            .ok_or(RigidFoldError::NotSingleDof { detected: dof })?;
+        let frames: Vec<FoldFrame> = recorrido.iter().map(|a| build_frame(cp, a)).collect();
+        return Ok(FoldTrajectory { frames, dof });
     }
 
     // Modo de mecanismo: vector singular derecho del menor valor singular.
@@ -1039,6 +1049,131 @@ fn normaliza(v: &mut [f64]) -> Option<()> {
     }
     Some(())
 }
+
+/// Componente de `v` que vive en el NÚCLEO de `j`: `v − J⁺·(J·v)`.
+///
+/// Es la parte de una dirección deseada que se puede recorrer SIN violar las
+/// restricciones.
+fn kernel_component(j: &DMatrix<f64>, v: &DVector<f64>) -> DVector<f64> {
+    if j.nrows() == 0 || j.ncols() == 0 {
+        return v.clone();
+    }
+    let svd = j.clone().svd(true, true);
+    match svd.pseudo_inverse(1e-12) {
+        Ok(pinv) => v - pinv * (j * v),
+        Err(_) => DVector::zeros(j.ncols()),
+    }
+}
+
+/// Recorrido de plegado para mecanismos de VARIOS grados de libertad.
+///
+/// # Por qué hace falta otro camino
+///
+/// El de 1 GDL elige una crease CONDUCTORA y la lleva de 0 a su objetivo; las
+/// demás quedan determinadas, porque con un solo grado de libertad fijar uno los
+/// fija todos. Con más de uno eso deja de ser cierto: quedan direcciones libres,
+/// y el solver tiene que elegir por cuál va.
+///
+/// Y aquí sí hay con qué elegir: el dibujo declara un objetivo POR CREASE. Así
+/// que en vez de conducir una, se conducen TODAS a la vez hacia
+/// `t · objetivo`, y la libertad que sobra se gasta en acercarse a eso.
+///
+/// # Cómo
+///
+/// Cada paso resuelve dos cosas de golpe:
+///
+/// - la componente NORMAL `−J⁺g` devuelve el estado a la variedad de
+///   restricciones, que es lo que lo hace un plegado válido;
+/// - la TANGENCIAL `(I − J⁺J)(deseado − x)` se mueve DENTRO de la variedad hacia
+///   lo que el dibujo pide, y es la que gasta los grados de libertad sobrantes.
+///
+/// Con un solo grado de libertad la tangencial no tiene casi dónde moverse y
+/// este camino degenera en el otro — por eso no se usa ahí, donde el de la
+/// conductora está certificado.
+///
+/// # Lo que NO promete
+///
+/// Que se alcancen los objetivos. Son `p` condiciones sobre un espacio de `dof`
+/// dimensiones y casi nunca son compatibles; lo que se obtiene es el plegado
+/// VÁLIDO más parecido al dibujado. Eso sí es exactamente lo que hace falta:
+/// isométrico por construcción, que es lo que la física no consigue.
+fn multi_dof_trajectory(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_creases: &[usize],
+    n_creases: usize,
+    config: &BarHingeConfig,
+) -> Option<Vec<Vec<f64>>> {
+    let p = fold_creases.len();
+    if p == 0 {
+        return None;
+    }
+    let objetivo: Vec<f64> = fold_creases
+        .iter()
+        .map(|&c| {
+            let t = cp.creases[c].target_fold_angle;
+            if t != 0.0 {
+                t
+            } else {
+                branch_sign(t) * std::f64::consts::FRAC_PI_2
+            }
+        })
+        .collect();
+
+    let n = config.continuation_steps.max(1);
+    let tol = config.newton_tolerance;
+    let mut x = vec![0.0; n_creases];
+    let mut recorrido = Vec::with_capacity(n + 1);
+    recorrido.push(x.clone());
+
+    for k in 1..=n {
+        let t = k as f64 / n as f64;
+        for _ in 0..config.max_newton_iterations.max(1) {
+            let g = constraints(cp, interior, &x);
+            let j = constraint_jacobian(cp, interior, &x, fold_creases);
+            let normal = least_squares_step(&j, &g);
+            let deseo = DVector::from_iterator(
+                p,
+                (0..p).map(|i| t * objetivo[i] - x[fold_creases[i]]),
+            );
+            let tangencial = kernel_component(&j, &deseo);
+            let delta = normal + tangencial;
+            if !delta.iter().all(|v| v.is_finite()) {
+                return None;
+            }
+            let norma = delta.iter().fold(0.0_f64, |a, v| a + v * v).sqrt();
+            if g.norm() < tol && norma < MULTI_DOF_SETTLE {
+                break;
+            }
+            // Paso acotado, por la misma razón que en la semilla: sin tope,
+            // Newton se va a ángulos absurdos que las rotaciones aceptan por
+            // periodicidad y donde el Jacobiano numérico es ruido.
+            let escala = if norma > SEED_STEP_LIMIT {
+                SEED_STEP_LIMIT / norma
+            } else {
+                1.0
+            };
+            for (i, &c) in fold_creases.iter().enumerate() {
+                x[c] += delta[i] * escala;
+            }
+        }
+        if constraints(cp, interior, &x).norm() > MULTI_DOF_CLOSURE {
+            return None; // el paso no cierra: no hay recorrido que ofrecer
+        }
+        recorrido.push(x.clone());
+    }
+    Some(recorrido)
+}
+
+/// Cuándo se da por asentado un paso del recorrido de varios GDL: cuando el
+/// movimiento hacia el objetivo se agota, no cuando se alcanza (casi nunca se
+/// alcanza, ver [`multi_dof_trajectory`]).
+const MULTI_DOF_SETTLE: f64 = 1e-9;
+
+/// Residuo de cierre máximo que se acepta en un paso del recorrido de varios
+/// GDL. Más holgado que la tolerancia de Newton porque aquí el paso no persigue
+/// solo cerrar, sino cerrar Y acercarse al dibujo.
+const MULTI_DOF_CLOSURE: f64 = 1e-8;
 
 fn branch_sign(target: f64) -> f64 {
     if target > 0.0 {

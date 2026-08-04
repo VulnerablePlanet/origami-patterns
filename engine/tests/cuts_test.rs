@@ -84,17 +84,25 @@ fn slit_surgery_duplicates_mouth_and_shares_tip() {
 }
 
 /// GARANTIZA la física honesta del corte: las dos solapas izquierdas quedan
-/// con bisagras INDEPENDIENTES (2 GDL) y `bar_hinge_solve` lo dice con su
-/// error tipado — no inventa una trayectoria 1-GDL que no existe.
+/// con bisagras INDEPENDIENTES (2 GDL) y `bar_hinge_solve` LO DICE — no
+/// presenta su trayectoria como si fuera la única que existe.
+///
+/// Antes esto se comprobaba exigiendo el error `NotSingleDof`, porque el solver
+/// se negaba a plegar nada que no fuera 1-GDL. Desde que sabe conducir varios
+/// (`multi_dof_trajectory`) devuelve un recorrido válido y el número de grados
+/// de libertad en el mismo sitio de siempre. La garantía no cambia: lo que
+/// importa es que el 2 se DIGA, no que se devuelva envuelto en un error.
+///
+/// Quien decide qué hacer con ese 2 es cada llamador: `validate_crease_pattern`
+/// lo trata como fallo duro —un patrón con varios GDL no tiene «una» forma
+/// plegada— y el visor lo usa para elegir camino.
 #[test]
-fn slit_book_has_two_dof_and_solver_says_so() {
+fn slit_book_has_two_dof_and_the_solver_says_so() {
     let cp = planarize(2.0, &slit_book()).expect("planariza");
-    match bar_hinge_solve(&cp, &BarHingeConfig::default()) {
-        Err(RigidFoldError::NotSingleDof { detected }) => {
-            assert_eq!(detected, 2, "dos solapas independientes = 2 GDL");
-        }
-        other => panic!("se esperaba NotSingleDof{{2}}, salió {other:?}"),
-    }
+    let t = bar_hinge_solve(&cp, &BarHingeConfig::default())
+        .expect("el solver ya sabe conducir mecanismos de varios grados de libertad");
+    assert_eq!(t.dof, 2, "dos solapas independientes = 2 GDL");
+    assert!(t.frames.len() > 1, "y devuelve un recorrido de verdad");
 }
 
 /// GARANTIZA la integración con el pipeline completo: el CP con corte pasa

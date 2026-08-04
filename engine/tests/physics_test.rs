@@ -929,10 +929,15 @@ fn physics_folding_agrees_with_the_rigid_solver() {
 #[test]
 fn physics_acts_where_the_rigid_solver_refuses_and_does_not_fake_it() {
     let cp = eight_fold_vertex();
-    assert!(
-        bar_hinge_solve(&cp, &BarHingeConfig::default()).is_err(),
-        "el vertice de grado 8 NO debe certificar 1-GDL (es multi-GDL)"
-    );
+    // El solver rígido NO certifica este vértice como 1-GDL, que es lo que la
+    // física viene a cubrir. Antes esto se comprobaba con `is_err()`, porque el
+    // solver se negaba a plegar nada multi-GDL; desde que sabe conducirlos
+    // devuelve un recorrido y dice cuántos grados tiene. Lo que importa aquí
+    // sigue siendo lo mismo: que NO sea uno.
+    let dof = bar_hinge_solve(&cp, &BarHingeConfig::default())
+        .map(|t| t.dof)
+        .unwrap_or(0);
+    assert_ne!(dof, 1, "el vertice de grado 8 NO debe certificar 1-GDL");
     let folded = fold_by_physics(&cp, &QuasiStaticParams::default()).unwrap();
     assert!(
         folded.positions.iter().all(|p| p.coords.iter().all(|c| c.is_finite())),

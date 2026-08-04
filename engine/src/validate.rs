@@ -158,9 +158,17 @@ pub fn validate_crease_pattern(
     }
 
     // Etapa 4: plegabilidad rígida (barra-bisagra). Fallo duro SIEMPRE.
+    //
+    // Se exige UN grado de libertad, y hay que exigirlo aquí explícitamente:
+    // `bar_hinge_solve` sabe conducir mecanismos de varios GDL desde que existe
+    // `multi_dof_trajectory`, así que ya no lo rechaza por su cuenta. La
+    // capacidad de PLEGARLOS y el criterio de VALIDEZ son cosas distintas: un
+    // patrón con varios grados de libertad no tiene una forma plegada, tiene una
+    // familia, y presentarla como «la» trayectoria sería exactamente la mentira
+    // que esta etapa existe para evitar.
     let trajectory = match bar_hinge_solve(cp, &config.bar_hinge) {
-        Ok(t) => t,
-        Err(_) => {
+        Ok(t) if t.dof == 1 => t,
+        _ => {
             return ValidationReport {
                 kawasaki,
                 kawasaki_violations,
