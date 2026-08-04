@@ -56,6 +56,12 @@ fn patterns_that_do_fold_end_up_undistorted() {
     for (nombre, cp) in [
         ("waterbomb 1x1", cp_de(generators::waterbomb(1, 0.3))),
         ("miura 2x2", cp_de(generators::miura(2, 2, 0.7, 0.5, 0.3))),
+        // Estos dos llegaron aquí desde el otro grupo el día que se corrigió la
+        // asignación M/V del generador: alternaba por FILA cuando la que pliega
+        // alterna por COLUMNA. Con la buena, el visor los resuelve por el camino
+        // RÍGIDO y salen con deformación 0.00 % — venían del 13.64 % y el 6.52 %.
+        ("miura 3x3", cp_de(generators::miura(3, 3, 0.7, 0.5, 0.3))),
+        ("miura 4x4", cp_de(generators::miura(4, 4, 0.7, 0.5, 0.3))),
         ("acordeon", cp_de(generators::accordion(6, 2, 8, 0.3))),
     ] {
         let d = distorsion(&cp);
@@ -85,8 +91,6 @@ fn the_measure_catches_when_the_simulator_cannot_find_the_shape() {
     for (nombre, cp) in [
         ("waterbomb 2x2", cp_de(generators::waterbomb(2, 0.3))),
         ("waterbomb 3x3", cp_de(generators::waterbomb(3, 0.3))),
-        ("miura 3x3", cp_de(generators::miura(3, 3, 0.7, 0.5, 0.3))),
-        ("miura 4x4", cp_de(generators::miura(4, 4, 0.7, 0.5, 0.3))),
     ] {
         let d = distorsion(&cp);
         assert!(

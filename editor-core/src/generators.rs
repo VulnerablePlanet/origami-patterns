@@ -123,13 +123,10 @@ fn reassign_for_flat_foldability(cp: &mut CreasePattern, row_height: f64) {
         }
         let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
         let horizontal = (a.y - b.y).abs() <= row_height * 1e-9;
-        let valley = if horizontal {
-            false // horizontales: todas montaña
-        } else {
-            // Verticales: alternan con la fila INFERIOR del tramo.
-            let fila = (a.y.min(b.y) / row_height).round() as i64;
-            fila.rem_euclid(2) == 1
-        };
+        // Alterna por COLUMNA, y las dos familias en FASES OPUESTAS.
+        let columna = (a.x.min(b.x) / row_height).round() as i64;
+        let paridad = if horizontal { 0 } else { 1 };
+        let valley = (columna + paridad).rem_euclid(2) == 0;
         crease.assignment =
             if valley { CreaseAssignment::Valley } else { CreaseAssignment::Mountain };
         // El signo del ángulo sigue a la asignación (valle +, montaña −, el
