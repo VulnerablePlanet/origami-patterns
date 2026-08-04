@@ -354,6 +354,31 @@ fn design_document(tree: &Tree, paper: f64) -> Result<EditorDocument, GeneratorE
 /// SIMULTÁNEAMENTE en 1×1, 2×2, 3×3 y 4×4. Sobrevivieron 400; esta es la más
 /// simple de todas —la única que no necesita alternar nada en damero— y se
 /// verificó después hasta 12×12 y con tamaños de celda de 0.25 a 7.3.
+/// # Por qué esta figura NO pliega exacto, y por qué no es la asignación
+///
+/// El Miura de este mismo módulo se arregló cambiándole la asignación M/V: la
+/// tenía mal y por eso el visor lo plegaba por física, deformado. Con el
+/// waterbomb ese camino está CERRADO, y se comprobó barriendo el espacio entero
+/// en vez de suponerlo.
+///
+/// Parametrizando las seis familias del patrón —rejilla vertical, rejilla
+/// horizontal y las cuatro semidiagonales— más si cada rejilla alterna por
+/// fila/columna, salen 256 asignaciones. De ellas pasan Kawasaki, Maekawa y
+/// plano-plegabilidad **96 en el 2×2 y 56 en el 3×3**. Y de todas esas:
+///
+/// - **Ninguna** tiene plegado rígido de un grado de libertad. Las 152 salen
+///   `NotSingleDof`. No es un fallo del solver: la teselación waterbomb es un
+///   mecanismo de VARIOS grados de libertad, que es precisamente lo que le
+///   permite formar superficies curvas.
+/// - Por el camino de física, la mejor deforma un **8.29 %** contra el 8.51 %
+///   de la que se emite. Dos décimas: no compensa cambiar lo que el usuario ve
+///   por eso.
+///
+/// Así que el 8.5 % de deformación que el visor avisa en este patrón no viene
+/// de cómo esté asignado sino de que el simulador de física no encuentra su
+/// forma, y la vía rígida —que sí es exacta— no le sirve. Arreglarlo pasa por
+/// que `bar_hinge` sepa conducir mecanismos de más de un grado de libertad, que
+/// es otra cosa y está declarada.
 pub fn waterbomb(cells: usize, cell: f64) -> Result<EditorDocument, GeneratorError> {
     if cells == 0 {
         return Err(GeneratorError::InvalidParams("al menos una celda".to_string()));
