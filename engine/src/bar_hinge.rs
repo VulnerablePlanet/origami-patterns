@@ -274,12 +274,51 @@ pub fn bar_hinge_solve(
     // fijada resuelve por mínimos cuadrados y se queda con la solución de NORMA
     // MÍNIMA — la que deja pequeños los demás ángulos.
     //
+    // # Lo que se sabe ahora, tras instrumentar la bifurcación
+    //
+    // Midiendo el Jacobiano EN EL ESTADO PLANO —que es donde se decide la rama—
+    // sobre un Miura de libro con un solo vértice interior y cuatro pliegues:
+    //
+    //   valores singulares: 1.524  1.296  4.9e-9  0.0     -> NÚCLEO de dimensión 2
+    //     rama 1:  +0.000  -0.493  -0.615  -0.615
+    //     rama 2:  -0.754  -0.571  +0.229  +0.229
+    //     deseo:   -1.000  -1.000  -1.000  +1.000
+    //
+    // Hay DOS ramas, como se sospechaba. Pero el dato que importa es otro: en
+    // las dos, las componentes tercera y cuarta —los dos tramos verticales que
+    // se juntan en el vértice— son IGUALES. Y el dibujo los pide OPUESTOS, que
+    // es lo que dice el 3:1 de Maekawa. Ninguna combinación del núcleo puede
+    // hacer eso: la dirección declarada NO ES un movimiento de primer orden, y
+    // al proyectarla se pierde el 29 % de su norma.
+    //
+    // Y sin embargo el estado plegado SÍ existe. Evaluando el residuo de cierre
+    // con todos los pliegues a la vez en su sentido declarado:
+    //
+    //   θ =   0°  ->  1.6e-16      (plano)
+    //   θ =  90°  ->  2.3e0        (no cierra)
+    //   θ = 180°  ->  3.2e-16      (CIERRA)
+    //
+    // O sea que el destino es alcanzable y el camino no pasa por ahí: en un
+    // Miura las magnitudes de los ángulos son DISTINTAS entre pliegues a lo
+    // largo del recorrido, y la familia «todos iguales» solo cierra en los dos
+    // extremos.
+    //
+    // Conclusión: el modo del Miura no es tangente al estado plano en el sentido
+    // que este solver busca. Es una rama de orden superior, y encontrarla pide
+    // análisis de SEGUNDO orden en la bifurcación — no un arranque distinto ni
+    // una regularización del paso, que es lo que se probó y falló.
+    //
     // # Por dónde iría
     //
-    // Por regularizar ese Newton: en vez de minimizar solo el residuo de cierre,
-    // minimizar `‖g‖² + λ‖x − x_deseado‖²` con `x_deseado` proporcional a los
-    // objetivos. Eso sí cambia a qué solución converge cada paso, que es donde
-    // está el problema. No se ha intentado.
+    // Por el análisis de segundo orden en la bifurcación: con el núcleo del plano
+    // ya calculado, buscar las direcciones que además satisfacen la condición
+    // cuadrática del cierre, que son las ramas REALES. La del Miura tiene que
+    // salir de ahí, porque su estado final cierra exacto.
+    //
+    // Lo que NO hay que volver a intentar es regularizar el Newton de cada paso
+    // hacia los objetivos —que es lo que yo mismo escribí aquí antes de medir la
+    // bifurcación—: el problema no es a qué solución converge cada paso sino que
+    // la rama que se persigue no es tangente al plano.
     //
     // ---
     //
