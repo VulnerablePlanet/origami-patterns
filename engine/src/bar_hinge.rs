@@ -855,10 +855,14 @@ fn second_order_branch(
         } else {
             0.0
         };
-        // Las dos cosas a la vez, y multiplicando: una rama que pliega todo el
-        // papel al revés no sirve, y una que respeta los signos moviendo dos
-        // creases, tampoco.
-        let parecido = participacion * concordancia;
+        // La PARTICIPACIÓN manda y la concordancia solo desempata.
+        //
+        // Multiplicar las dos, que fue lo primero que hice, devuelve el solver a
+        // la rama del pliegue simple: esa mueve dos creases y las dos en su
+        // sentido, así que su concordancia es 1 y el producto la salva. Lo que
+        // hay que elegir es la rama que mueve el papel ENTERO; entre varias que
+        // lo hagan, la que mejor respete el dibujo.
+        let parecido = participacion + 1e-3 * concordancia;
         if mejor.as_ref().is_none_or(|(_, m)| parecido > *m) {
             mejor = Some((v, parecido));
         }
@@ -866,6 +870,35 @@ fn second_order_branch(
     mejor.map(|(v, _)| v)
 }
 
+/// # Lo que esta rama todavía NO da, medido
+///
+/// Mueve el papel entero, pero pliega la MITAD JUSTA de las creases en contra
+/// del sentido dibujado: 2 de 4, 6 de 12, 12 de 24. La mitad exacta no es
+/// casualidad — encaja con lo medido en la bifurcación, donde **cualquier**
+/// vector del núcleo mueve JUNTOS los dos tramos que se juntan en un vértice
+/// mientras el dibujo los alterna. Si la rama los mueve juntos y el dibujo los
+/// alterna, discrepa uno de cada par.
+///
+/// No es un desacuerdo de convenio, que era la sospecha. Comprobado crease a
+/// crease: el ángulo de `bar_hinge` y el diedro de `physics` son SIEMPRE
+/// opuestos —0 iguales, todos opuestos, en los tres patrones probados— y
+/// `bar_hinge` nunca contradice el signo del CP. El puente por reflejo en Z es
+/// correcto y uniforme.
+///
+/// Tampoco es que la asignación del patrón esté mal: la variante con los tramos
+/// verticales sin alternar viola Maekawa y la plano-plegabilidad, y el solver la
+/// rechaza. La alternada es la buena.
+///
+/// Lo que queda es que la geometría admite MÁS DE UN plegado rígido —la
+/// asignación M/V no es parte de la geometría, solo dice hacia dónde dobla cada
+/// crease— y esta búsqueda encuentra uno que no es el dibujado. El estado final
+/// del dibujado SÍ cierra exacto (residuo 3.2e-16), así que existe; lo que no se
+/// ha encontrado es su camino desde el plano.
+///
+/// Por eso `physics::rigid_trajectory` exige además los SIGNOS, y estos patrones
+/// siguen yendo por física: un papel que contradice el dibujo es peor que uno
+/// aproximado.
+///
 /// Normaliza en sitio; `None` si el vector es nulo o no finito.
 fn normaliza(v: &mut [f64]) -> Option<()> {
     let n: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
