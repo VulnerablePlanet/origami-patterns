@@ -1108,6 +1108,25 @@ fn multi_dof_trajectory(
     if p == 0 {
         return None;
     }
+    // TOPE DE TAMAÑO, y no es prudencia: es una regresión medida.
+    //
+    // Este bucle hace `continuation_steps × max_newton_iterations` iteraciones y
+    // cada una calcula un Jacobiano por diferencias finitas (2·p evaluaciones
+    // del cierre de lazos) y un SVD. El coste crece deprisa: sobre los waterbomb
+    // del editor, en release NATIVO, 0.3 s el 2×2, 1.8 s el 3×3, 7.7 s el 4×4 y
+    // **76 s el 6×6**. En wasm eso agota la memoria del módulo y el navegador
+    // aborta con «memory access out of bounds».
+    //
+    // Y lo peor: ese trabajo se tiraba. `physics::rigid_trajectory` rechaza
+    // igualmente estas trayectorias porque doblan el 60 % de las creases y su
+    // guarda exige el 80 %. Se pagaban 76 segundos por nada.
+    //
+    // El tope deja pasar lo que de verdad se aprovecha —el acordeón, que pliega
+    // entero y gana el 0.17 % de deformación que le quedaba— y corta antes de
+    // empezar lo que no.
+    if p > MULTI_DOF_MAX_CREASES {
+        return None;
+    }
     let objetivo: Vec<f64> = fold_creases
         .iter()
         .map(|&c| {
@@ -1131,13 +1150,30 @@ fn multi_dof_trajectory(
         for _ in 0..config.max_newton_iterations.max(1) {
             let g = constraints(cp, interior, &x);
             let j = constraint_jacobian(cp, interior, &x, fold_creases);
-            let normal = least_squares_step(&j, &g);
+            // UN SOLO SVD por iteración: la pseudoinversa sirve para las dos
+            // aportaciones. Calcularlo dos veces —una en `least_squares_step` y
+            // otra en `kernel_component`— duplicaba el coste del bucle más caro
+            // del solver, y este bucle corre 100 pasos por 50 iteraciones.
             let deseo = DVector::from_iterator(
                 p,
                 (0..p).map(|i| t * objetivo[i] - x[fold_creases[i]]),
             );
-            let tangencial = kernel_component(&j, &deseo);
-            let delta = normal + tangencial;
+            // Matriz VACÍA = sin restricciones que imponer. Pasa de verdad: un
+            // acordeón no tiene vértices interiores, así que su Jacobiano tiene
+            // cero filas. Y hay que atajarlo aquí porque el SVD de nalgebra hace
+            // PANIC con una matriz vacía, y en wasm un panic aborta el módulo
+            // entero — la aplicación se cae. Sin lazos que cerrar, todo
+            // movimiento hacia el objetivo es admisible.
+            let delta = if j.nrows() == 0 || j.ncols() == 0 {
+                deseo.clone()
+            } else {
+                let Ok(pinv) = j.clone().svd(true, true).pseudo_inverse(1e-12) else {
+                    return None;
+                };
+                let normal = -(&pinv * &g);
+                let tangencial = &deseo - &pinv * (&j * &deseo);
+                normal + tangencial
+            };
             if !delta.iter().all(|v| v.is_finite()) {
                 return None;
             }
@@ -1168,6 +1204,10 @@ fn multi_dof_trajectory(
 /// Cuándo se da por asentado un paso del recorrido de varios GDL: cuando el
 /// movimiento hacia el objetivo se agota, no cuando se alcanza (casi nunca se
 /// alcanza, ver [`multi_dof_trajectory`]).
+/// Tope de creases plegables para intentar el camino de varios GDL. Ver
+/// [`multi_dof_trajectory`] para el coste medido que lo motiva.
+const MULTI_DOF_MAX_CREASES: usize = 24;
+
 const MULTI_DOF_SETTLE: f64 = 1e-9;
 
 /// Residuo de cierre máximo que se acepta en un paso del recorrido de varios
