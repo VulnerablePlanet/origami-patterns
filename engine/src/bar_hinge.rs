@@ -381,6 +381,24 @@ pub fn bar_hinge_solve(
         kernel[c] = v_t[(p - 1, idx)];
     }
 
+    // RAMA DE SEGUNDO ORDEN. El modo de arriba sale del núcleo medido en la
+    // semilla, y ese núcleo no distingue entre ramas: en el plano conviven
+    // varias, y el solver acababa siempre en la del PLIEGUE SIMPLE. Ver
+    // [`second_order_branch`], que impone la condición que sí las separa.
+    //
+    // Si la devuelve, manda ella. Si no —porque no hay bifurcación o porque no
+    // se encuentra una rama limpia— se sigue con el modo de la semilla, que es
+    // lo que había y funciona en los patrones de un solo vértice.
+    let deseo: Vec<f64> = fold_creases
+        .iter()
+        .map(|&c| branch_sign(cp.creases[c].target_fold_angle))
+        .collect();
+    if let Some(v) = second_order_branch(cp, &interior, &fold_creases, n_creases, &deseo) {
+        for (idx, &c) in fold_creases.iter().enumerate() {
+            kernel[c] = v[idx];
+        }
+    }
+
     // Crease conductora: la de mayor amplitud en el modo de mecanismo.
     let driver = *fold_creases
         .iter()
@@ -565,6 +583,299 @@ pub(crate) fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<
         Ok(pinv) => -(pinv * g),
         Err(_) => DVector::zeros(j.ncols()),
     }
+}
+
+/// Paso de las diferencias finitas del término CUADRÁTICO. Más grande que
+/// [`FD_EPS`] a propósito: una segunda derivada por diferencias divide por `ε²`,
+/// así que con `1e-7` el ruido de redondeo se amplificaría por `1e14`.
+const SECOND_ORDER_EPS: f64 = 1e-3;
+
+/// Residuo por debajo del cual una dirección se acepta como RAMA de verdad.
+///
+/// Holgado a propósito: el término cuadrático se calcula por diferencias
+/// finitas y arrastra el error de dividir por `ε²`. Medido en un Miura 2×2, las
+/// ramas de verdad salen con residuo `3.7e-5` y el resto del círculo está entre
+/// `4.6e-3` y `1.8e-1` — dos órdenes de magnitud de hueco, así que el umbral no
+/// es delicado.
+const SECOND_ORDER_TOL: f64 = 1e-3;
+
+/// Cuántas direcciones se prueban en abanico al buscar ramas. Ver los arranques
+/// múltiples de [`second_order_branch`].
+const BRANCH_FAN: usize = 64;
+
+/// Direcciones de RAMA en la bifurcación plana: las del núcleo que además
+/// satisfacen la condición de SEGUNDO orden.
+///
+/// # Por qué el núcleo no basta (BUG-001)
+///
+/// El estado plano es un punto de bifurcación: `J` es singular y su núcleo tiene
+/// varias dimensiones. Pero **no toda dirección del núcleo es una rama**. Una
+/// rama es una curva `x(t) = x₀ + t·v + t²/2·w + …` que cumple `g(x(t)) = 0`
+/// para todo `t`, y desarrollando:
+///
+/// - orden 1: `J·v = 0`, o sea `v` en el núcleo — lo que ya se pedía;
+/// - orden 2: `J·w + Q(v,v) = 0`, que solo tiene solución en `w` si `Q(v,v)`
+///   cae en el RANGO de `J`.
+///
+/// Esa segunda es la que faltaba, y es la que descarta las direcciones del
+/// núcleo que no llevan a ninguna parte. Se escribe pidiendo que `Q(v,v)` sea
+/// ortogonal al núcleo por la IZQUIERDA: `uᵀ·Q(v,v) = 0` para cada `u` con
+/// `uᵀ·J = 0`.
+///
+/// # Qué se resuelve
+///
+/// Con `v = Σ cᵢ·nᵢ` sobre la base del núcleo, esas condiciones son un sistema
+/// de ecuaciones CUADRÁTICAS en `c`. Se busca la solución de norma uno más
+/// parecida a la intención del dibujo, arrancando de la proyección de esa
+/// intención sobre el núcleo: entre las ramas reales, la que el usuario dibujó.
+///
+/// Devuelve `None` si el núcleo tiene dimensión < 2 (no hay bifurcación que
+/// resolver) o si no se encuentra una dirección que cumpla la condición.
+fn second_order_branch(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_creases: &[usize],
+    n_creases: usize,
+    deseo: &[f64],
+) -> Option<Vec<f64>> {
+    let p = fold_creases.len();
+    let plano = vec![0.0; n_creases];
+    let j0 = constraint_jacobian(cp, interior, &plano, fold_creases);
+    if j0.nrows() == 0 || j0.ncols() == 0 {
+        return None;
+    }
+    let svd = j0.clone().svd(true, true);
+    let mayor = svd.singular_values.iter().cloned().fold(0.0_f64, f64::max);
+    if mayor <= 0.0 {
+        return None;
+    }
+    let corte = RANK_TOL * mayor;
+
+    // Núcleo por la DERECHA: direcciones `v` con `J·v = 0`. Se saca del Gram
+    // porque el SVD fino de `J` no expone las columnas sobrantes cuando hay más
+    // pliegues que ecuaciones.
+    let gram = j0.transpose() * &j0;
+    let svd_g = gram.svd(true, true);
+    let vt = svd_g.v_t.as_ref()?;
+    let base: Vec<Vec<f64>> = (0..p)
+        .filter(|&r| svd_g.singular_values[r].sqrt() <= corte)
+        .map(|r| (0..p).map(|k| vt[(r, k)]).collect())
+        .collect();
+    let k = base.len();
+    if k < 2 {
+        return None; // sin bifurcación: la rama es única y ya la da el núcleo
+    }
+
+    // Núcleo por la IZQUIERDA: vectores `u` con `uᵀ·J = 0`.
+    let u = svd.u.as_ref()?;
+    let izquierda: Vec<Vec<f64>> = (0..svd.singular_values.len())
+        .filter(|&r| svd.singular_values[r] <= corte)
+        .map(|r| (0..j0.nrows()).map(|i| u[(i, r)]).collect())
+        .collect();
+    if izquierda.is_empty() {
+        return None; // `J` tiene rango de filas completo: nada que imponer
+    }
+
+    // Forma cuadrática `Q(a,b)` por diferencias finitas de segundo orden. En el
+    // plano `g(x₀) = 0`, así que el término constante se cae.
+    let eval = |dir: &[f64], t: f64| -> DVector<f64> {
+        let mut x = plano.clone();
+        for (idx, &c) in fold_creases.iter().enumerate() {
+            x[c] = t * dir[idx];
+        }
+        constraints(cp, interior, &x)
+    };
+    let e = SECOND_ORDER_EPS;
+    let q = |a: &[f64], b: &[f64]| -> DVector<f64> {
+        let suma: Vec<f64> = (0..p).map(|i| a[i] + b[i]).collect();
+        (eval(&suma, e) - eval(a, e) - eval(b, e)) / (e * e)
+    };
+
+    // `qij[i][j] = Q(nᵢ, nⱼ)` proyectado sobre cada `u`: los coeficientes del
+    // sistema cuadrático.
+    let mut coef = vec![vec![vec![0.0_f64; k]; k]; izquierda.len()];
+    for i in 0..k {
+        for j in i..k {
+            let qij = q(&base[i], &base[j]);
+            for (a, uv) in izquierda.iter().enumerate() {
+                let val: f64 = (0..qij.len()).map(|r| uv[r] * qij[r]).sum();
+                coef[a][i][j] = val;
+                coef[a][j][i] = val;
+            }
+        }
+    }
+    // Residuo de la condición de segundo orden para unos coeficientes `c`.
+    let residuo = |c: &[f64]| -> f64 {
+        coef.iter()
+            .map(|m| {
+                let v: f64 = (0..k)
+                    .map(|i| (0..k).map(|j| m[i][j] * c[i] * c[j]).sum::<f64>())
+                    .sum();
+                v * v
+            })
+            .sum::<f64>()
+    };
+
+    // Un descenso sobre la esfera unidad desde un arranque dado. Gradiente
+    // numérico y paso con retroceso: el problema es pequeño y la superficie,
+    // suave.
+    let desciende = |inicio: &[f64]| -> Option<(Vec<f64>, f64)> {
+        let mut c = inicio.to_vec();
+        normaliza(&mut c)?;
+        let mut r = residuo(&c);
+        let mut paso = 0.5_f64;
+        for _ in 0..200 {
+            if r <= 1e-12 {
+                break;
+            }
+            let h = 1e-6;
+            let grad: Vec<f64> = (0..k)
+                .map(|i| {
+                    let mut cc = c.clone();
+                    cc[i] += h;
+                    (residuo(&cc) - r) / h
+                })
+                .collect();
+            let gn: f64 = grad.iter().map(|x| x * x).sum::<f64>().sqrt();
+            if gn <= 0.0 || !gn.is_finite() {
+                break;
+            }
+            let mut avanzo = false;
+            for _ in 0..30 {
+                let mut cc: Vec<f64> = (0..k).map(|i| c[i] - paso * grad[i] / gn).collect();
+                if normaliza(&mut cc).is_none() {
+                    break;
+                }
+                let rr = residuo(&cc);
+                if rr < r {
+                    c = cc;
+                    r = rr;
+                    avanzo = true;
+                    break;
+                }
+                paso *= 0.5;
+            }
+            if !avanzo {
+                break;
+            }
+        }
+        Some((c, r))
+    };
+
+    // ARRANQUES MÚLTIPLES, y esta es la parte que no se puede recortar.
+    //
+    // La condición de segundo orden tiene VARIAS soluciones —una por rama— y
+    // cada una tiene su cuenca. Arrancando solo desde la intención proyectada se
+    // cae siempre en la misma, y resulta ser la del pliegue simple: barriendo el
+    // círculo entero en un Miura 2×2, los dos mínimos están a 70° y a 160°, con
+    // residuo idéntico (3.7e-5), y solo el segundo dobla los cuatro pliegues.
+    //
+    // Así que se prueban muchos arranques, se recogen TODAS las ramas que
+    // cumplen la condición y se elige entre ellas por parecido con el dibujo.
+    let mut arranques: Vec<Vec<f64>> = Vec::new();
+    arranques.push(
+        base.iter()
+            .map(|n| (0..p).map(|i| n[i] * deseo[i]).sum::<f64>())
+            .collect(),
+    );
+    for a in 0..k {
+        let mut e = vec![0.0; k];
+        e[a] = 1.0;
+        arranques.push(e.clone());
+        for b in (a + 1)..k {
+            for s in [1.0, -1.0] {
+                let mut m = vec![0.0; k];
+                m[a] = 1.0;
+                m[b] = s;
+                arranques.push(m);
+            }
+        }
+    }
+    // Y un abanico por TODO el núcleo, no solo por el plano de los dos primeros
+    // ejes: con cuatro dimensiones —que es lo que tiene un Miura 3×3— quedarse
+    // en un plano deja ramas sin visitar. Direcciones deterministas de un
+    // generador congruencial simple, para que el resultado sea reproducible.
+    let mut semilla_rng: u64 = 0x9E3779B97F4A7C15;
+    for _ in 0..BRANCH_FAN {
+        let mut m = vec![0.0; k];
+        for x in m.iter_mut() {
+            semilla_rng = semilla_rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *x = ((semilla_rng >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
+        }
+        arranques.push(m);
+    }
+
+    let mut mejor: Option<(Vec<f64>, f64)> = None;
+    for a in &arranques {
+        let Some((c, r)) = desciende(a) else { continue };
+        if r > SECOND_ORDER_TOL {
+            continue;
+        }
+        // La dirección de esta rama, orientada hacia la intención.
+        let mut v: Vec<f64> = (0..p)
+            .map(|i| (0..k).map(|x| c[x] * base[x][i]).sum())
+            .collect();
+        if (0..p).map(|i| v[i] * deseo[i]).sum::<f64>() < 0.0 {
+            for x in v.iter_mut() {
+                *x = -*x;
+            }
+        }
+        // PARTICIPACIÓN: cuántos pliegues se mueven de verdad en esta rama.
+        //
+        // Y no el parecido con los signos declarados, que era lo primero que
+        // probé y elige mal. La razón está medida: cualquier vector del núcleo
+        // tiene iguales las componentes de los dos tramos que se juntan en un
+        // vértice, mientras que el dibujo los pide OPUESTOS (es el 3:1 de
+        // Maekawa, que habla del estado final y no de la dirección de salida).
+        // Así que la rama del patrón discrepa siempre en alguna componente y el
+        // coseno la penaliza justo por lo que la hace buena.
+        //
+        // Lo que de verdad separa la rama del patrón de la del pliegue simple es
+        // que en la primera se mueve TODO el papel y en la segunda solo un
+        // corte. La razón de participación mide eso: vale 1 si todas las
+        // componentes tienen la misma magnitud y `1/p` si solo se mueve una.
+        // El desempate, ese sí, por parecido con el dibujo.
+        let suma: f64 = v.iter().map(|x| x.abs()).sum();
+        let cuad: f64 = v.iter().map(|x| x * x).sum();
+        if cuad <= 0.0 {
+            continue;
+        }
+        let participacion = suma * suma / (p as f64 * cuad);
+        // CONCORDANCIA: qué fracción del movimiento va en el sentido dibujado,
+        // pesada por cuánto se mueve cada pliegue. Un pliegue que casi no se
+        // mueve no debe puntuar ni a favor ni en contra.
+        let concordancia: f64 = if suma > 0.0 {
+            (0..p)
+                .filter(|&i| v[i].signum() == deseo[i].signum())
+                .map(|i| v[i].abs())
+                .sum::<f64>()
+                / suma
+        } else {
+            0.0
+        };
+        // Las dos cosas a la vez, y multiplicando: una rama que pliega todo el
+        // papel al revés no sirve, y una que respeta los signos moviendo dos
+        // creases, tampoco.
+        let parecido = participacion * concordancia;
+        if mejor.as_ref().is_none_or(|(_, m)| parecido > *m) {
+            mejor = Some((v, parecido));
+        }
+    }
+    mejor.map(|(v, _)| v)
+}
+
+/// Normaliza en sitio; `None` si el vector es nulo o no finito.
+fn normaliza(v: &mut [f64]) -> Option<()> {
+    let n: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !n.is_finite() || n <= 1e-30 {
+        return None;
+    }
+    for x in v.iter_mut() {
+        *x /= n;
+    }
+    Some(())
 }
 
 fn branch_sign(target: f64) -> f64 {

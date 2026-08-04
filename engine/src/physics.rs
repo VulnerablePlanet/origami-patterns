@@ -2030,7 +2030,23 @@ fn rigid_trajectory_folds_it(cp: &CreasePattern, last: &[Point3<f64>]) -> bool {
         .iter()
         .filter(|&&a| a >= RIGID_FOLDED_SHARE * mayor)
         .count();
-    doblados as f64 >= RIGID_FOLDED_FRACTION * angulos.len() as f64
+    if (doblados as f64) < RIGID_FOLDED_FRACTION * angulos.len() as f64 {
+        return false;
+    }
+    // Y que doble EN EL SENTIDO DIBUJADO, que es lo único que el usuario
+    // declara. Una trayectoria puede ser impecable —isométrica, participando
+    // todo el papel— y plegar la mitad de las creases al revés: sería cambiar un
+    // papel deformado por uno que contradice el dibujo, y eso no es un trato.
+    //
+    // Por debajo de un 3 % del pliegue más cerrado el signo es ruido: ese
+    // pliegue está esencialmente plano y no dice nada.
+    hinges
+        .iter()
+        .filter(|h| h.kind == HingeKind::Fold)
+        .all(|h| {
+            let a = dihedral_angle(last, h.i, h.j, h.flap_a, h.flap_b);
+            a.abs() < 0.03 * mayor || a.signum() == h.target_angle.signum()
+        })
 }
 
 /// Longitud CARACTERÍSTICA del papel: la barra media en reposo.
