@@ -374,6 +374,33 @@ fn design_document(tree: &Tree, paper: f64) -> Result<EditorDocument, GeneratorE
 ///   de la que se emite. Dos décimas: no compensa cambiar lo que el usuario ve
 ///   por eso.
 ///
+/// # Y tampoco pliega el papel entero por la via de VARIOS grados de libertad
+///
+/// Desde que `bar_hinge` conduce mecanismos multi-GDL, este patrón sí obtiene
+/// una trayectoria ISOMÉTRICA —0.00 % de deformación, todos los signos en su
+/// sitio— pero solo dobla el 60 % de sus creases. El reparto es revelador:
+///
+/// | familia          | doblados |
+/// |------------------|----------|
+/// | líneas de rejilla| **4/4**  |
+/// | semidiagonales   | **8/16** |
+///
+/// Exactamente la mitad de las semidiagonales, dos por celda, y las otras dos se
+/// quedan en CERO clavado. La razón está en el centro de cada celda: es una CRUZ
+/// SIMÉTRICA —cuatro sectores de 90°, el vértice de grado 4 más degenerado que
+/// existe— y su bifurcación no se resuelve con el análisis de segundo orden que
+/// sí desatasca el Miura. Sembrar la continuación con esa rama se probó y no
+/// cambia una sola cifra.
+///
+/// Que el papel entero no pueda doblarse ISOMÉTRICAMENTE está medido por el otro
+/// lado: la física dobla más creases (16 de 20 contra 12 de la vía rígida) y lo
+/// paga con un **9.46 %** de desgarro. Doblarlas todas exige estirar el papel.
+///
+/// Probado también, y descartado: llevar el centro de celda a GRADO 8 añadiendo
+/// las medianas, que es el waterbomb base clásico. Ninguna de las 64
+/// combinaciones de asignación por familias pasa siquiera Kawasaki, Maekawa y
+/// plano-plegabilidad a la vez.
+///
 /// Así que el 8.5 % de deformación que el visor avisa en este patrón no viene
 /// de cómo esté asignado sino de que el simulador de física no encuentra su
 /// forma, y la vía rígida —que sí es exacta— no le sirve. Arreglarlo pasa por
