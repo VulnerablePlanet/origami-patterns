@@ -217,11 +217,19 @@ pub enum HingeKind {
 }
 
 /// Bisagra diédrica: una arista compartida `(i, j)` por dos triángulos con
-/// ápices `flap_a`, `flap_b`. La energía penaliza `(θ − rest_angle)²`, donde θ
-/// es el ángulo diédrico. El signo de θ lo fija el orden de los flaps
-/// (determinista, `flap_a < flap_b`); reconciliarlo con la convención valle +
-/// / montaña − es trabajo de la ACTUACIÓN (8.2), aquí irrelevante porque el
-/// reposo es 0 y la energía es par en θ.
+/// ápices `flap_a`, `flap_b`.
+///
+/// El signo del ángulo diédrico lo fija el ORDEN de los flaps, y ese orden es
+/// parte del contrato: `flap_a` a la derecha de la arista dirigida `i→j` en el
+/// papel plano, `flap_b` a la izquierda. Con ese orden, un VALLE mide POSITIVO
+/// — el mismo convenio que usa `planar` para la asignación.
+///
+/// Aquí decía que reconciliar el signo con el convenio valle+/montaña− era
+/// «trabajo de la actuación, aquí irrelevante porque el reposo es 0 y la energía
+/// es par en θ». Eso fue cierto mientras el reposo valió siempre cero. Dejó de
+/// serlo cuando `folded_from_pattern` pasó a poner `rest_angle = target_angle` y
+/// el empuje del plegado a usar su SIGNO: desde entonces un orden de flaps
+/// arbitrario dobla la crease al revés de como se dibujó.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hinge {
     pub i: VertexId,
@@ -419,14 +427,24 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
             Some(CreaseAssignment::Cut) => continue, // corte: papel separado.
             _ => HingeKind::Bending, // diagonal introducida o crease Flat.
         };
-        // El ápice del triángulo que recorre i→j queda como `flap_a` (izquierda de
-        // la arista dirigida) y el del contrario como `flap_b`. Si ambos vienen en
-        // el mismo sentido la malla no está orientada de forma coherente ahí: se
-        // cae al orden por índice, que basta para la rigidez pero no promete signo.
-        let (flap_a, flap_b) = match (aps[0].1, aps[1].1) {
-            (true, false) => (aps[0].0, aps[1].0),
-            (false, true) => (aps[1].0, aps[0].0),
-            _ => (aps[0].0.min(aps[1].0), aps[0].0.max(aps[1].0)),
+        // Los flaps se ordenan por su LADO en el papel plano: `flap_a` a la
+        // derecha de la arista dirigida i→j, `flap_b` a la izquierda. Ver
+        // [`hinges_from_pattern`] para por qué ese orden y no otro.
+        let e = cp.vertices[j].position - cp.vertices[i].position;
+        let lado = |f: VertexId| {
+            let d = cp.vertices[f].position - cp.vertices[i].position;
+            e.x * d.y - e.y * d.x
+        };
+        let (l0, l1) = (lado(aps[0].0), lado(aps[1].0));
+        let (flap_a, flap_b) = if l0 < l1 {
+            (aps[0].0, aps[1].0)
+        } else if l1 < l0 {
+            (aps[1].0, aps[0].0)
+        } else {
+            // Ambos ápices sobre la recta de la arista: geometría degenerada, no
+            // hay lado que consultar. Orden por índice, determinista, sin
+            // promesa de signo — que en un caso así tampoco significa nada.
+            (aps[0].0.min(aps[1].0), aps[0].0.max(aps[1].0))
         };
         let rest_angle = dihedral_angle(&flat, i, j, flap_a, flap_b);
         let target_angle = if kind == HingeKind::Fold {

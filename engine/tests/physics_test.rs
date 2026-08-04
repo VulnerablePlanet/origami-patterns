@@ -272,12 +272,19 @@ fn square_yields_one_bending_hinge_on_the_diagonal() {
     assert_eq!(hinges.len(), 1);
     let h = hinges[0];
     assert_eq!((h.i, h.j), (0, 2));
-    // Los flaps van por ORIENTACIÓN, no por índice: `flap_a` es el ápice del
-    // triángulo que recorre la arista en el sentido i→j (izquierda de la arista
-    // dirigida) y `flap_b` el del contrario. Es lo que da un signo del ángulo
-    // diédrico coherente en TODO el patrón, sin el cual no se puede conducir cada
-    // pliegue a su ángulo objetivo con su signo (valle + / montaña −).
-    assert_eq!((h.flap_a, h.flap_b), (3, 1));
+    // Los flaps van por LADO en el papel plano: `flap_a` a la DERECHA de la
+    // arista dirigida i→j y `flap_b` a la izquierda. Antes iban por la
+    // orientación de las caras, que fallaba en las aristas donde las dos caras
+    // vienen en el mismo sentido y caía a un orden por índice sin ningún
+    // significado. El lado es intrínseco a la geometría y no depende de cómo se
+    // haya devanado la malla.
+    let derecha = |f: usize| {
+        let e = unit_square().vertices[h.j].position - unit_square().vertices[h.i].position;
+        let d = unit_square().vertices[f].position - unit_square().vertices[h.i].position;
+        e.x * d.y - e.y * d.x < 0.0
+    };
+    assert!(derecha(h.flap_a), "flap_a debe quedar a la derecha de i->j");
+    assert!(!derecha(h.flap_b), "flap_b debe quedar a la izquierda de i->j");
     assert_eq!(h.kind, HingeKind::Bending);
     assert_relative_eq!(h.rest_angle, 0.0, epsilon = 1e-12);
 }
@@ -289,8 +296,24 @@ fn split_diagonal_yields_one_fold_hinge() {
     assert_eq!(hinges.len(), 1);
     let h = hinges[0];
     assert_eq!((h.i, h.j), (0, 2));
-    assert_eq!((h.flap_a, h.flap_b), (3, 1), "flaps por orientacion");
     assert_eq!(h.kind, HingeKind::Fold);
+
+    // Y lo que ese orden SIGNIFICA, que es lo unico que importa de verdad: con
+    // los flaps levantados —el papel hundiendose por la crease, o sea un VALLE—
+    // el angulo diedro sale POSITIVO. Es el mismo convenio que usa `planar` al
+    // asignar, y sin el un pliegue se dobla al reves de como se dibujo.
+    let mut alzado: Vec<Point3<f64>> = square_split_diagonal()
+        .vertices
+        .iter()
+        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
+        .collect();
+    alzado[h.flap_a].z = 0.2;
+    alzado[h.flap_b].z = 0.2;
+    let theta = dihedral_angle(&alzado, h.i, h.j, h.flap_a, h.flap_b);
+    assert!(
+        theta > 0.0,
+        "con los dos flaps levantados el pliegue es un VALLE y su angulo debe ser          POSITIVO; mide {theta:+.3}"
+    );
 }
 
 #[test]
