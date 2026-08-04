@@ -1969,19 +1969,24 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     // arrastra el mismo convenio. Probado y descartado: que el lado de `flap_a`
     // en el papel plano lo explique (acierta el 75 % en los tres patrones, que
     // es justo lo que acierta un predictor constante).
-    let frames: Vec<Vec<Point3<f64>>> = traj
+    let mut frames: Vec<Vec<Point3<f64>>> = traj
         .frames
         .into_iter()
-        .map(|f| {
-            f.positions
-                .into_iter()
-                .map(|p| Point3::new(p.x, p.y, -p.z))
-                .collect()
-        })
+        .map(|f| f.positions)
         .collect();
     // Con menos de dos fotogramas no hay recorrido que recorrer.
     if frames.len() < 2 {
         return None;
+    }
+    // El reflejo se ELIGE midiendo, no por decreto: se cuenta cuántos pliegues
+    // acaban en el sentido dibujado con el papel tal cual y del revés, y se
+    // adopta el que más acierte. Ver [`better_side_up`].
+    if better_side_up(cp, frames.last()?) {
+        for f in frames.iter_mut() {
+            for p in f.iter_mut() {
+                p.z = -p.z;
+            }
+        }
     }
     // Y no se adopta sin MIRAR SI PLIEGA. Ver [`rigid_trajectory_folds_it`].
     if !rigid_trajectory_folds_it(cp, frames.last()?) {
@@ -1989,6 +1994,48 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     }
     let samples = frames.len() - 1;
     Some(FoldTrajectory { frames, samples })
+}
+
+/// ¿Se ve mejor el papel por el otro lado? Cuenta cuántos pliegues acaban en el
+/// sentido dibujado con la geometría tal cual y reflejada en Z, y responde `true`
+/// si reflejar acierta más.
+///
+/// # Por qué se elige en vez de imponerse
+///
+/// Porque antes se reflejaba SIEMPRE, y ese decreto salió de medir un solo
+/// patrón —un vértice suelto, donde los cuatro pliegues salían opuestos— y
+/// generalizarlo. Con patrones de varios vértices la relación no es uniforme: en
+/// un Miura 3×3 de libro hay 3 creases que coinciden y 9 que no. Reflejar acierta
+/// las nueve y estropea las tres.
+///
+/// Elegir por mayoría no arregla esas tres —el reflejo actúa sobre POSICIONES, y
+/// las posiciones son un solo objeto rígido: no se puede reflejar media hoja—,
+/// pero sí quita el decreto. Si algún patrón tiene la mayoría del otro lado, hoy
+/// se le daría la vuelta sin motivo y con esto ya no.
+///
+/// El techo sigue siendo la fracción que coincide, y por eso la guarda de signos
+/// de [`rigid_trajectory_folds_it`] sigue haciendo falta: mientras no cuadre el
+/// convenio crease a crease en `hinges_from_pattern`, estos patrones se pliegan
+/// por física.
+fn better_side_up(cp: &CreasePattern, last: &[Point3<f64>]) -> bool {
+    let Ok(hinges) = hinges_from_pattern(cp) else {
+        return false;
+    };
+    let (mut tal_cual, mut reflejado) = (0usize, 0usize);
+    for h in hinges.iter().filter(|h| h.kind == HingeKind::Fold) {
+        let a = dihedral_angle(last, h.i, h.j, h.flap_a, h.flap_b);
+        if a.abs() < 1e-9 {
+            continue; // plano: su signo no dice nada
+        }
+        // Reflejar en Z cambia el signo de todos los diedros, así que el
+        // recuento del otro lado es el complementario.
+        if a.signum() == h.target_angle.signum() {
+            tal_cual += 1;
+        } else {
+            reflejado += 1;
+        }
+    }
+    reflejado > tal_cual
 }
 
 /// Fracción de los pliegues que tienen que doblarse de verdad para dar por buena
