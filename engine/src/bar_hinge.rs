@@ -1050,21 +1050,6 @@ fn normaliza(v: &mut [f64]) -> Option<()> {
     Some(())
 }
 
-/// Componente de `v` que vive en el NÚCLEO de `j`: `v − J⁺·(J·v)`.
-///
-/// Es la parte de una dirección deseada que se puede recorrer SIN violar las
-/// restricciones.
-fn kernel_component(j: &DMatrix<f64>, v: &DVector<f64>) -> DVector<f64> {
-    if j.nrows() == 0 || j.ncols() == 0 {
-        return v.clone();
-    }
-    let svd = j.clone().svd(true, true);
-    match svd.pseudo_inverse(1e-12) {
-        Ok(pinv) => v - pinv * (j * v),
-        Err(_) => DVector::zeros(j.ncols()),
-    }
-}
-
 /// Recorrido de plegado para mecanismos de VARIOS grados de libertad.
 ///
 /// # Por qué hace falta otro camino

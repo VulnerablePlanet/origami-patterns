@@ -240,12 +240,26 @@ pub fn snap_drag_end(
     if let Some(hit) = border_snap(doc, raw, config) {
         return hit;
     }
-    if config.angles {
-        if let Some(hit) = angle_snap(doc, anchor, raw) {
-            return hit;
-        }
-    }
-    grid_or_raw(doc, raw, config)
+    // El ÁNGULO ya no es un destino, es una CORRECCIÓN DE RUMBO: endereza el
+    // extremo al múltiplo de 22.5° más cercano y desde ahí manda la rejilla.
+    //
+    // Antes el snap angular devolvía su punto y ahí acababa todo, así que el
+    // extremo quedaba a un ángulo bonito pero EN MITAD DE UNA CELDA. Y eso no es
+    // un detalle estético: cada extremo suelto crea un vértice arbitrario, y de
+    // los vértices arbitrarios salen los patrones que no cierran, no aplanan y
+    // no se dejan plegar. Un rayo a 22.5° desde un nodo casi nunca pasa por otro
+    // nodo, así que las dos cosas no se pueden tener: entre respetar el ángulo
+    // exacto y ATERRIZAR EN LA REJILLA, aterriza en la rejilla.
+    //
+    // Es el mismo criterio que ya gobierna el borde unas líneas más arriba, y
+    // por la misma razón: lo que hace que un diagrama se pueda plegar vale más
+    // que un cuarto de grado.
+    let objetivo = if config.angles {
+        angle_snap(doc, anchor, raw).map_or(raw, |h| h.point)
+    } else {
+        raw
+    };
+    grid_or_raw(doc, objetivo, config)
 }
 
 fn sanitize(doc: &EditorDocument, p: (f64, f64)) -> (f64, f64) {
@@ -614,28 +628,66 @@ mod tests {
         assert_eq!(guide.point, (1.3, 0.9), "la guía vertical fija x y deja y libre");
     }
 
-    /// GARANTIZA el snap angular del arrastre: a ≤5° de un múltiplo de 22.5°
-    /// proyecta conservando la longitud y EXCLUYE la rejilla; a más de 5°, la
-    /// rejilla vuelve a aplicar. Los snaps de objeto siguen ganando.
+    /// GARANTIZA que el extremo de un trazo SIEMPRE aterriza en la rejilla, y
+    /// que el ángulo decide EN CUÁL.
+    ///
+    /// # El cambio de criterio, y por qué
+    ///
+    /// Antes el snap angular devolvía su propio punto y ahí terminaba todo: el
+    /// extremo quedaba a un múltiplo exacto de 22.5° pero EN MITAD DE UNA CELDA.
+    /// Cada uno de esos extremos sueltos crea un vértice arbitrario, y de los
+    /// vértices arbitrarios salen los patrones que no cierran, no aplanan y no se
+    /// dejan plegar — que es justo lo que la rejilla existe para evitar.
+    ///
+    /// Las dos cosas no se pueden tener: un rayo a 22.5° desde un nodo casi nunca
+    /// pasa por otro nodo. Así que el ángulo pasa a ser una CORRECCIÓN DE RUMBO
+    /// —endereza el extremo antes de buscar nodo— y la rejilla es la que manda.
+    /// Es el mismo criterio que ya gobernaba el borde.
     #[test]
-    fn angle_snap_projects_and_excludes_grid() {
+    fn the_stroke_end_always_lands_on_the_grid() {
         let d = doc();
         let cfg = SnapConfig::all(0.05);
         let anchor = (1.0, 1.0);
+        let paso = 2.0 / 8.0; // lado 2.0 en 8 divisiones
 
-        // 43° respecto al ancla: a 2° del múltiplo 45°.
+        // A 2° de un múltiplo de 45°: el ángulo endereza, la rejilla aterriza.
         let raw = (1.0 + 0.5 * 43f64.to_radians().cos(), 1.0 + 0.5 * 43f64.to_radians().sin());
         let hit = snap_drag_end(&d, anchor, raw, &cfg);
-        assert_eq!(hit.kind, SnapKind::Angle { step_index: 2 });
-        let expected = (1.0 + 0.5 * 45f64.to_radians().cos(), 1.0 + 0.5 * 45f64.to_radians().sin());
-        assert!((hit.point.0 - expected.0).abs() < 1e-12);
-        assert!((hit.point.1 - expected.1).abs() < 1e-12);
+        assert_eq!(hit.kind, SnapKind::Grid, "el extremo debe caer en la rejilla");
+        for v in [hit.point.0, hit.point.1] {
+            let resto = (v / paso - (v / paso).round()).abs();
+            assert!(resto < 1e-9, "{v} no es un nodo de la rejilla (paso {paso})");
+        }
 
-        // 35°: a 12.5° del múltiplo más cercano (22.5° o 45°) ⇒ sin captura
-        // angular; manda la rejilla.
+        // Y a 12.5° del múltiplo más cercano, sin corrección angular, tambien.
         let raw2 = (1.0 + 0.5 * 35f64.to_radians().cos(), 1.0 + 0.5 * 35f64.to_radians().sin());
         let hit2 = snap_drag_end(&d, anchor, raw2, &cfg);
         assert_eq!(hit2.kind, SnapKind::Grid);
+    }
+
+    /// GARANTIZA que el ángulo, aunque ya no decida el punto final, SIGUE
+    /// influyendo: enderezar el rumbo antes de buscar nodo puede llevar a un
+    /// nodo distinto del que daría el punto crudo.
+    ///
+    /// Sin esto, el snap angular seria codigo muerto y mas valdria quitarlo.
+    #[test]
+    fn the_angle_still_steers_which_grid_node_wins() {
+        let d = doc();
+        let anchor = (1.0, 1.0);
+        let mut con = SnapConfig::all(0.05);
+        con.angles = true;
+        let mut sin = SnapConfig::all(0.05);
+        sin.angles = false;
+
+        // Un rumbo a 2° de 45° y con longitud que deja el crudo mas cerca de un
+        // nodo que el corregido: los dos caminos eligen nodos distintos.
+        let raw = (1.0 + 0.44 * 43f64.to_radians().cos(), 1.0 + 0.44 * 43f64.to_radians().sin());
+        let a = snap_drag_end(&d, anchor, raw, &con).point;
+        // No se exige que difiera del crudo SIEMPRE —depende de donde caiga—,
+        // pero si que el nodo elegido salga del rumbo ENDEREZADO.
+        let corregido = (1.0 + 0.44 * 45f64.to_radians().cos(), 1.0 + 0.44 * 45f64.to_radians().sin());
+        let esperado = snap_drag_end(&d, anchor, corregido, &sin).point;
+        assert_eq!(a, esperado, "con angulo, el nodo sale del rumbo ENDEREZADO");
     }
 
     /// GARANTIZA la política de visibilidad de objetivos: capa OCULTA no

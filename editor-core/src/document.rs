@@ -426,9 +426,37 @@ impl EditorDocument {
         } else {
             halves.right
         };
-        // `set_paper` recorta la geometría al nuevo bbox; el trozo descartado
-        // puede dejar trazos fuera del contorno nuevo, que es coherente con la
-        // política de 7.0: NUNCA se borra geometría al cambiar el papel.
+        // LA TIJERA SE LLEVA LO DIBUJADO EN EL TROZO QUE CORTA, y esto va ANTES
+        // de `set_paper` a propósito: `set_paper` recorta la geometría a la caja
+        // envolvente del papel nuevo, y ese recorte machaca justo la información
+        // que hace falta aquí. Un trazo del pedazo eliminado quedaría pegado al
+        // borde nuevo —dentro del contorno— y se salvaría de la tijera.
+        //
+        // `set_paper` solo recorta a la CAJA ENVOLVENTE, así que los trazos del
+        // pedazo eliminado se quedaban flotando fuera del contorno: se veían,
+        // estorbaban y llegaban al plegado como pliegues sobre papel que ya no
+        // existe.
+        //
+        // La política de «nunca se borra geometría al cambiar el papel» sigue
+        // intacta para REDIMENSIONAR —ahí encoger y volver a agrandar tiene que
+        // recuperar el dibujo, y por eso `set_paper` no toca nada más que el
+        // recorte—. Pero un CORTE no es un redimensionado: separa una parte del
+        // papel y esa parte se va con lo que llevara encima.
+        //
+        // Los trazos que CRUZAN el corte no se pierden: se recortan al trozo que
+        // se queda, que es lo que hacen unas tijeras de verdad.
+        self.elements.retain_mut(|e| match &mut e.kind {
+            ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 } => {
+                match crate::paper_cut::clip_segment(&keep, *p1, *p2) {
+                    Some((a, b)) => {
+                        *p1 = a;
+                        *p2 = b;
+                        true
+                    }
+                    None => false,
+                }
+            }
+        });
         self.set_paper(Paper::Polygon { outline: keep })
             .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
     }
@@ -1857,5 +1885,60 @@ mod tests {
             "un pliegue de borde a borde por el interior NO es borde"
         );
         assert!(!segment_lies_on_border(&outline, (0.5, 0.5), (1.5, 1.5), tol), "interior");
+    }
+
+    /// GARANTIZA que la tijera se lleva lo dibujado en el trozo que corta.
+    ///
+    /// Antes no: `set_paper` recorta la geometría a la CAJA ENVOLVENTE del papel
+    /// nuevo, y como el trozo que se queda es un polígono, los trazos del pedazo
+    /// eliminado se quedaban flotando fuera del contorno. Se veían en el lienzo,
+    /// estorbaban al seguir dibujando y llegaban al plegado como pliegues sobre
+    /// papel que ya no existe.
+    #[test]
+    fn cutting_the_paper_takes_away_what_was_drawn_on_the_removed_piece() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        // Un trazo en cada mitad y uno que las CRUZA.
+        let izq = d.add_crease((0.25, 0.5), (0.25, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
+        let der = d.add_crease((1.75, 0.5), (1.75, 1.5), SegmentAssignment::Valley).unwrap().unwrap();
+        let cruza = d.add_crease((0.5, 1.0), (1.5, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+
+        // Corte vertical por x = 1.25: se conserva el trozo MAYOR, el izquierdo.
+        d.cut_paper((1.25, 0.0), (1.25, 2.0)).expect("corte de borde a borde");
+
+        let vivos: Vec<_> = d.elements().iter().map(|e| e.id).collect();
+        assert!(vivos.contains(&izq), "lo del trozo que se queda sigue ahi");
+        assert!(!vivos.contains(&der), "lo del trozo cortado se va con el");
+        assert!(vivos.contains(&cruza), "lo que cruza el corte se recorta, no se borra");
+
+        // Y ninguno se sale del papel nuevo.
+        let (w, _) = d.paper_extent();
+        for e in d.elements() {
+            if let ElementKind::Crease { p1, p2, .. } = e.kind {
+                for p in [p1, p2] {
+                    assert!(
+                        p.0 <= w + 1e-9,
+                        "el trazo {:?} sobresale del papel cortado ({} > {w})",
+                        e.id,
+                        p.0
+                    );
+                }
+            }
+        }
+    }
+
+    /// GARANTIZA que REDIMENSIONAR sigue sin borrar nada.
+    ///
+    /// Es la otra mitad, y va aparte porque es la política contraria: encoger el
+    /// papel y volver a agrandarlo tiene que devolver el dibujo. Un corte separa
+    /// una parte y no vuelve; un cambio de tamaño solo cambia el marco.
+    #[test]
+    fn resizing_the_paper_still_keeps_every_stroke() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        let id = d.add_crease((1.5, 1.5), (1.9, 1.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.set_paper(Paper::Square { size: 1.0 }).expect("encoger");
+        assert!(
+            d.elements().iter().any(|e| e.id == id),
+            "redimensionar NO borra: encoger y volver a agrandar debe recuperar el dibujo"
+        );
     }
 }
