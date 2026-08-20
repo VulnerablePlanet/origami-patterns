@@ -1,5 +1,11 @@
 # CI = puerta de verificación matemática del proyecto.
 # Ninguna fase avanza si `engine:test` falla (ver docs/plan.md).
+#
+# La imagen está FIJADA a `rust:1.97.1`, no a `rust:latest`. Con `latest`, una
+# release de Rust podía tumbar el pipeline sin que nadie tocara el código, y
+# ese fallo es indistinguible de una regresión propia — inaceptable en algo que
+# usamos como puerta de verificación. La versión debe coincidir con el
+# `channel` de `rust-toolchain.toml`; si subes una, sube la otra.
 stages:
   - test
 
@@ -17,7 +23,7 @@ variables:
 # otro job y recompilaría igual, pagando además el zip/unzip de varios GB.
 engine:test:
   stage: test
-  image: rust:latest
+  image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
     paths:
@@ -31,7 +37,7 @@ engine:test:
 # requiere `trunk` ni genera artefactos de deploy — eso es un pipeline aparte.
 client:wasm-build:
   stage: test
-  image: rust:latest
+  image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
     paths:
@@ -49,7 +55,7 @@ client:wasm-build:
 # `db/migrations/` y verifica los INSERTs contra el DDL (CHECKs incluidos).
 persistence:test:
   stage: test
-  image: rust:latest
+  image: rust:1.97.1
   services:
     - postgres:16
   variables:
