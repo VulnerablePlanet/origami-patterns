@@ -1,0 +1,104 @@
+# Dependencias de desarrollo en local. NO contiene el cliente ni el motor.
+#
+# Qué está aquí y por qué SOLO esto:
+#
+#   - `db`  : PostgreSQL 16, la misma versión que usa el job `persistence:test`
+#             del CI. Sustituye al «instálate Postgres y aplica las migraciones
+#             a mano» que documentaba el README: aquí arranca con el esquema y
+#             el seed ya aplicados.
+#   - `ai`  : el `ai-service`, que es un servidor HTTP sin estado — el caso de
+#             uso canónico de un contenedor. Va bajo perfil: NO arranca salvo
+#             que lo pidas (ver abajo).
+#
+# Qué NO está, deliberadamente:
+#
+#   - `client`: es una aplicación Bevy con ventana nativa y acceso a GPU.
+#     Contenerizarla en Windows no es posible sin passthrough de GPU, y no
+#     aportaría nada: se ejecuta con `cargo run -p client`.
+#   - `engine`, `editor-core`, `formats`, `data`: son librerías y CLIs. Un
+#     contenedor para una librería es un sinsentido.
+#   - El bucle de compilación. `cargo test --workspace` debe seguir corriendo
+#     NATIVO: meter la compilación de Rust en un contenedor sin cache mounts
+#     multiplica los tiempos y no gana reproducibilidad que
+#     `rust-toolchain.toml` no dé ya.
+#
+# Uso:
+#   docker compose up -d              # solo Postgres (el caso habitual)
+#   docker compose --profile ai up -d # Postgres + ai-service
+#   docker compose down               # parar (conserva los datos)
+#   docker compose down -v            # parar y BORRAR el volumen de datos
+
+services:
+  db:
+    image: postgres:16
+    container_name: origami-db
+    environment:
+      POSTGRES_DB: origami
+      POSTGRES_USER: origami
+      POSTGRES_PASSWORD: origami
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # `docker-entrypoint-initdb.d` ejecuta los .sql en orden alfabético — de
+      # ahí los prefijos 01/02. Las migraciones no hacen CREATE DATABASE ni
+      # fijan search_path: operan sobre la BD de la conexión, que es
+      # POSTGRES_DB. Por eso se pueden montar aquí tal cual, sin adaptarlas.
+      #
+      # OJO: estos scripts corren SOLO cuando el volumen está vacío (primer
+      # arranque). Si cambias una migración, necesitas `docker compose down -v`
+      # para que se vuelvan a aplicar. Es la semántica de Postgres, no un fallo
+      # de esta configuración.
+      - ./db/migrations/0001_init.up.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./db/seed.sql:/docker-entrypoint-initdb.d/02-seed.sql:ro
+    healthcheck:
+      # `ai` espera a que esto pase antes de arrancar: Postgres acepta
+      # conexiones TCP bastante antes de estar listo para servir consultas, y
+      # sin el healthcheck el servicio arranca contra una BD que aún no
+      # responde.
+      test: ["CMD-SHELL", "pg_isready -U origami -d origami"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  ai:
+    # Perfil: `docker compose up -d` levanta SOLO la base de datos, que es lo
+    # que necesita el 90 % del desarrollo. El visor y el editor funcionan sin
+    # ai-service; solo la tecla `G` (generar candidatos) lo usa.
+    profiles: ["ai"]
+    build:
+      # Contexto = raíz del repo: el Dockerfile compila desde el workspace
+      # completo porque `ai-service` depende de `persistence` por path.
+      context: .
+      dockerfile: ai-service/Dockerfile
+    container_name: origami-ai
+    ports:
+      - "8080:8080"
+    volumes:
+      # El checkpoint del VAE es un artefacto ENTRENADO, no versionado (ver
+      # .gitignore). Se monta, nunca se hornea en la imagen: pesa, cambia con
+      # cada entrenamiento y no pertenece al build.
+      # Genéralo antes con:
+      #   cargo run -p ai-service --bin train -- --data dataset.jsonl \
+      #     --epochs 100 --out ./checkpoints
+      - ./checkpoints:/checkpoints:ro
+    environment:
+      # El hostname es el nombre del servicio dentro de la red de compose.
+      DATABASE_URL: postgres://origami:origami@db:5432/origami
+    command:
+      - --checkpoint
+      - /checkpoints
+      # CRÍTICO: `serve` tiene `--host` con default 127.0.0.1. Dentro de un
+      # contenedor eso escucha solo en el loopback DEL CONTENEDOR, así que el
+      # puerto publicado no llega a nadie y el servicio parece caído. En
+      # contenedor SIEMPRE 0.0.0.0.
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+volumes:
+  pgdata:

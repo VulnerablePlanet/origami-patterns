@@ -1,0 +1,47 @@
+# Todo lo que NO debe viajar al demonio de Docker como contexto de build.
+#
+# Sin este archivo, `docker build` con contexto en la raíz sube `target/`
+# entero — varios GB de artefactos de compilación — antes siquiera de empezar.
+# El build parece colgado y se arrastra en cada iteración.
+#
+# Además de lento, sería incorrecto: `target/` trae objetos compilados para
+# Windows/MSVC y la imagen compila para Linux. Cargo los descartaría igual.
+
+# Artefactos de compilación (lo más pesado, con diferencia)
+target/
+**/*.rs.bk
+
+# Historia de git: el build no la necesita
+.git/
+.gitignore
+.gitattributes
+
+# Bundle web generado por trunk
+client/dist/
+
+# Artefactos y herramientas locales (ver .gitignore)
+.local/
+.claude/
+context/
+graphify-out/
+research/
+CLAUDE-CODE-CLI.bat
+
+# Checkpoints y datasets: se MONTAN como volumen, nunca se hornean en la
+# imagen. Son artefactos entrenados/generados, pesan, y cambian con cada
+# ejecución — incluirlos invalidaría la cache de capas en cada build.
+checkpoints/
+*.jsonl
+
+# Autoguardado del editor
+*.origami
+
+# El propio material de Docker: cambiarlo no debe invalidar la cache
+Dockerfile
+**/Dockerfile
+docker-compose.yml
+.dockerignore
+
+# Documentación: no interviene en la compilación
+docs/
+*.md
