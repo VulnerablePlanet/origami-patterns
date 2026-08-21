@@ -41,12 +41,24 @@ antes pasar por las restricciones matemáticas duras del motor.
 
 ## Requisitos
 
-- **Rust estable** (el proyecto se construye con la toolchain 1.94.x; el cliente
-  usa Bevy 0.18, que es la última versión compatible con esa toolchain).
-  Instálalo desde <https://rustup.rs>.
-- **Opcional — visor web (WASM):** el target `wasm32-unknown-unknown` y
-  [Trunk](https://trunkrs.dev/).
-- **Opcional — persistencia:** PostgreSQL 16+.
+- **Rust 1.97.1**, fijado en `rust-toolchain.toml` — la misma versión que usa
+  el CI. El cliente usa Bevy 0.18.1 + bevy_egui 0.39.1 (resueltos en
+  `Cargo.lock`).
+
+  Instálalo con **rustup** desde <https://rustup.rs>. La recomendación no es
+  cosmética: `rust-toolchain.toml` es una función de rustup, y solo con rustup
+  la toolchain se selecciona sola al entrar al repo. Si instalas Rust con el
+  instalador MSI independiente de Windows, ese archivo queda **inerte** y
+  compilarás con la versión que tengas puesta a mano — que puede no ser esta.
+  Comprueba cuál usas con `rustc --version`; si `rustup --version` falla, estás
+  en el caso del MSI.
+- **Opcional — visor web (WASM):** [Trunk](https://trunkrs.dev/). El target
+  `wasm32-unknown-unknown` ya viene declarado en `rust-toolchain.toml`, así que
+  rustup lo instala solo (sin rustup, no hay forma de añadirlo).
+- **Opcional — persistencia:** PostgreSQL 16+, o **Docker** y usar el
+  `docker-compose.yml` de la raíz (levanta Postgres con el esquema ya
+  aplicado). Docker cubre solo las dependencias de servicio: el cliente se
+  compila y ejecuta siempre nativo.
 - En **Linux**, el build nativo del cliente necesita añadir la feature de
   ventana de Bevy (`x11` o `wayland`) — en Windows/macOS funciona tal cual.
 
@@ -59,7 +71,7 @@ cd origami-patterns
 # Compilar y correr toda la batería de tests (la puerta de verificación).
 cargo test --workspace
 
-# Solo el motor matemático (258 tests):
+# Solo el motor matemático (el grueso de la suite):
 cargo test -p engine
 ```
 
@@ -157,7 +169,7 @@ en el visor 3D). Modelo **barra-bisagra compliant proyectado** (ADR-0007):
   *tunneling* que los chequeos estáticos pierden, sin falsos negativos; el arrastre
   se protege con CCD y nunca penetra.
 
-46 tests (`engine/tests/physics_test.rs`, `ccd_test.rs`). Límites v1 declarados
+Cubierto por `engine/tests/physics_test.rs` y `ccd_test.rs`. Límites v1 declarados
 en el ADR: contacto sin fricción. El backend web es **WebGPU** (los gizmos del
 editor 2D no se renderizan bajo WebGL2).
 
@@ -167,6 +179,23 @@ Los tres componentes son independientes; levántalos solo si necesitas la
 generación por IA con persistencia.
 
 ### 1. Base de datos (opcional)
+
+Con Docker — arranca con el esquema y el seed ya aplicados:
+
+```sh
+docker compose up -d
+export DATABASE_URL=postgres://origami:origami@localhost:5432/origami
+```
+
+`docker compose up -d` levanta **solo** PostgreSQL 16 (la misma versión que el
+CI). Las migraciones de `db/migrations/` y el `seed.sql` se aplican solos en el
+primer arranque vía `docker-entrypoint-initdb.d`.
+
+> Esos scripts corren **únicamente con el volumen vacío**. Si cambias una
+> migración, hace falta `docker compose down -v` para que se vuelvan a aplicar.
+> Es la semántica de Postgres, no un fallo de la configuración.
+
+Sin Docker, contra un PostgreSQL 16 propio:
 
 ```sh
 export DATABASE_URL=postgres://usuario:password@localhost:5432/origami
@@ -199,6 +228,20 @@ cargo run -p data       --bin evaluate -- --in samples.jsonl
 cargo run -p ai-service --bin serve -- --checkpoint ./checkpoints
 ```
 
+En contenedor (levanta también la base de datos y las conecta entre sí):
+
+```sh
+docker compose --profile ai up -d --build
+```
+
+Espera un `./checkpoints` ya entrenado: se monta en solo-lectura, **nunca** se
+hornea en la imagen — es un artefacto entrenado, no versionado.
+
+> Si lo lanzas con `docker run` a mano, pasa **`--host 0.0.0.0`**. El default de
+> `serve` es `127.0.0.1`, que dentro de un contenedor escucha solo en el
+> loopback del propio contenedor: el puerto publicado no llega a nadie y el
+> servicio parece caído sin estarlo. El `docker-compose.yml` ya lo hace por ti.
+
 El servicio es **untrusted por diseño**: el cliente SIEMPRE re-valida los
 candidatos contra `engine` antes de usarlos.
 
@@ -227,8 +270,8 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 
 ## Documentación
 
-- `docs/plan.md` — plan de implementación por fases (todas completadas) con la
-  justificación de cada decisión.
+- `docs/plan.md` — plan de implementación por fases (0-8 completadas, 9
+  planificada) con la justificación de cada decisión.
 - `docs/cp-format.md` — el formato JSON de un crease pattern.
 - `docs/grammar-three-units.md` — la gramática generativa Miura-ori 1-GDL.
 - `docs/analytic-degree4.md` — la relación analítica del vértice de grado 4.
@@ -236,4 +279,15 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 
 ## Estado
 
-Todas las fases del plan (0 a 5.8) están completadas y verificadas por tests.
+Fases **0 a 8 completadas** y verificadas por tests: motor de origami
+computacional (Fase 5, incluida la molécula universal, el orden de capas y el
+box pleating), editor profesional de crease patterns (Fases 6-7) y simulación
+física del papel (Fase 8). La **Fase 9** (IA avanzada sobre el motor
+geométrico) está planificada, no implementada.
+
+El detalle fase por fase, con la justificación de cada decisión y los callejones
+sin salida descartados por medición, está en [`docs/plan.md`](docs/plan.md).
+
+> El número exacto de tests lo da `cargo test --workspace`. Este README no lo
+> fija a propósito: las cifras que vivían aquí a mano (258 en `engine`, 46 en
+> física) quedaron obsoletas sin que nadie lo notara.
