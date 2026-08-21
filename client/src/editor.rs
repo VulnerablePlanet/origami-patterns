@@ -210,23 +210,6 @@ pub fn guide_band_axis(
     }
 }
 
-/// ¿Cae el punto en el LIENZO, más allá del papel y de su banda de regla?
-///
-/// Ahí el botón izquierdo mueve la CÁMARA — la «manito» de cualquier editor de
-/// dibujo. Antes ese arrastre solo existía con el botón central o con Espacio,
-/// que son gestos que hay que conocer; encuadrar el papel obligaba a ir a
-/// buscarlos o a pelearse con la rueda.
-///
-/// Fuera de la banda no hay nada más que reclame el puntero, así que la manito
-/// no le quita el gesto a nadie: el papel es de la herramienta, la banda es de
-/// las guías y el lienzo es de la cámara. Y de paso arregla algo que estaba mal
-/// de por sí — un trazo empezado en mitad del lienzo se recortaba al papel y
-/// aparecía pegado a un borde, sin que nadie lo hubiera dibujado ahí.
-pub fn pointer_in_pan_zone(p: (f64, f64), extent: (f64, f64), band: f64) -> bool {
-    let (w, h) = extent;
-    p.0 < -band || p.0 > w + band || p.1 < -band || p.1 > h + band
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -334,58 +317,5 @@ mod tests {
         assert_eq!(guide_band_axis((-1.0, 1.0), BAND_EXT, BAND, DEAD), None, "lejos: nada");
         // Esquina diagonal: las dos bandas coinciden, el eje sería ambiguo.
         assert_eq!(guide_band_axis((-0.08, -0.08), BAND_EXT, BAND, DEAD), None);
-    }
-
-    /// GARANTIZA que el LIENZO —más allá del papel y de su banda de regla— es
-    /// zona de CÁMARA, y que el papel y la banda no lo son.
-    ///
-    /// Las tres capas tienen dueño y no se pisan: el papel es de la herramienta,
-    /// la banda es de las guías y el lienzo es de la manito. Si esta frontera se
-    /// moviera, o la manito se comería el gesto de dibujar en el borde —el más
-    /// común del origami— o las guías dejarían de poder crearse.
-    #[test]
-    fn the_canvas_beyond_the_ruler_band_belongs_to_the_camera() {
-        let extent = (2.0, 2.0);
-        let band = 0.16; // 8 % de 2.0, como en el editor
-
-        // Dentro del papel: de la herramienta.
-        assert!(!pointer_in_pan_zone((1.0, 1.0), extent, band));
-        assert!(!pointer_in_pan_zone((0.0, 0.0), extent, band), "la esquina es papel");
-        // En la banda de regla: de las guías.
-        assert!(!pointer_in_pan_zone((-0.10, 1.0), extent, band));
-        assert!(!pointer_in_pan_zone((1.0, 2.10), extent, band));
-        // Más allá: de la cámara.
-        assert!(pointer_in_pan_zone((-0.30, 1.0), extent, band));
-        assert!(pointer_in_pan_zone((2.40, 1.0), extent, band));
-        assert!(pointer_in_pan_zone((1.0, -0.30), extent, band));
-        assert!(pointer_in_pan_zone((1.0, 2.40), extent, band));
-    }
-
-    /// GARANTIZA que la manito y las guías no se solapan: todo punto que crea
-    /// guía queda FUERA de la zona de cámara.
-    ///
-    /// Es la mitad que evita la regresión silenciosa — una manito demasiado
-    /// ancha se tragaría la banda y las guías dejarían de existir sin que
-    /// ningún test se quejara.
-    #[test]
-    fn the_hand_never_steals_the_guide_band() {
-        let extent = (2.0, 2.0);
-        let (band, dead) = (0.12, 0.04);
-        let total = band + dead;
-        for k in 0..40 {
-            let t = k as f64 / 39.0;
-            for p in [
-                (-(dead + t * band) - 1e-9, 1.0),
-                (2.0 + dead + t * band + 1e-9, 1.0),
-                (1.0, -(dead + t * band) - 1e-9),
-            ] {
-                if guide_band_axis(p, extent, total, dead).is_some() {
-                    assert!(
-                        !pointer_in_pan_zone(p, extent, total),
-                        "{p:?} crea guia Y panea: los dos gestos se pisan"
-                    );
-                }
-            }
-        }
     }
 }

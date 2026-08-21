@@ -696,21 +696,10 @@ pub fn editor_view_input(
     // es la herramienta). Ambos re-anclan el punto agarrado bajo el cursor, así
     // que el papel «se pega» al puntero.
     let space_pan = input_map::editor_pan_modifier(keys.pressed(KeyCode::Space));
-    // LA MANITO: en el lienzo —más allá del papel y de la banda de regla— el
-    // botón izquierdo arrastra la cámara. Ver `editor::pointer_in_pan_zone`.
-    //
-    // El arranque se decide UNA VEZ, al pulsar, y luego manda esa decisión: si
-    // se consultara la zona en cada fotograma, el paneo se cortaría en cuanto el
-    // lienzo se moviera bajo el cursor y el puntero quedara sobre el papel —que
-    // es lo que pasa siempre al arrastrar hacia dentro.
-    let band = document.0.paper_size() * (RULER_BAND_RATIO + RULER_DEAD_ZONE_RATIO);
-    let en_lienzo = cursor.is_some_and(|p| editor::pointer_in_pan_zone(p, extent, band));
-    let hand_pan = !ui_hover.0 && (pan.0.is_some() || en_lienzo);
-    let pan_pressed = buttons.pressed(MouseButton::Middle)
-        || ((space_pan || hand_pan) && buttons.pressed(MouseButton::Left));
+    let pan_pressed =
+        buttons.pressed(MouseButton::Middle) || (space_pan && buttons.pressed(MouseButton::Left));
     let pan_started = (buttons.just_pressed(MouseButton::Middle)
         || (space_pan && buttons.just_pressed(MouseButton::Left))
-        || (en_lienzo && buttons.just_pressed(MouseButton::Left))
         || (space_pan && buttons.pressed(MouseButton::Left) && pan.0.is_none()))
         && !ui_hover.0;
     if pan_started {
@@ -733,12 +722,12 @@ pub fn editor_view_input(
 /// Ancho de la banda de regla alrededor del papel (fracción del lado): un
 /// arrastre que EMPIEZA ahí crea una guía (vertical desde la banda
 /// izquierda/derecha, horizontal desde la superior/inferior).
-pub const RULER_BAND_RATIO: f64 = 0.06;
+const RULER_BAND_RATIO: f64 = 0.06;
 /// Zona MUERTA entre el papel y la banda de regla (fracción del lado): ahí el
 /// clic es de la herramienta. Sin ella, empezar un trazo en el borde —el gesto
 /// más común del origami— creaba una guía en cuanto el cursor caía un píxel
 /// fuera del papel.
-pub const RULER_DEAD_ZONE_RATIO: f64 = 0.02;
+const RULER_DEAD_ZONE_RATIO: f64 = 0.02;
 
 /// Entrada de GUÍAS (6.4), ANTES de las herramientas en la cadena: arrastrar
 /// desde la banda de regla crea una guía; arrastrar una guía existente la
@@ -937,19 +926,6 @@ pub fn editor_draw_input(
     // crudos viven en el gesto; el snap es del modelo (preview y add).
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         if let Some(p) = cursor {
-            // Un clic en el LIENZO —fuera del papel y de la banda de regla— es
-            // de la CÁMARA, no de la pluma: ahí manda la manito. Se comprueba
-            // aquí, en el instante de pulsar, y no consultando un gesto ajeno,
-            // para que el resultado no dependa de en qué orden corran los
-            // systems: la decisión la toma quien recibe el clic.
-            //
-            // Además arregla algo que ya estaba mal: un trazo empezado en mitad
-            // del lienzo se recortaba al papel y aparecía pegado a un borde, sin
-            // que nadie lo hubiera dibujado ahí.
-            let band = document.0.paper_size() * (RULER_BAND_RATIO + RULER_DEAD_ZONE_RATIO);
-            if editor::pointer_in_pan_zone(p, document.0.paper_extent(), band) {
-                return;
-            }
             gesture.0 = Some(DrawGesture { start: p, current: p });
         }
         return;
@@ -2332,31 +2308,12 @@ pub fn draw_editor(
         // el medio (encima de las H/V). El orden de profundidad del editor es
         // hoja < rejilla < pliegues, y todos los desniveles escalan con el papel.
         let sink = Vec3::new(0.0, -grid_depth_offset(&document.0), 0.0);
-        // La rejilla se RECORTA al contorno del papel, no a su caja envolvente.
-        // Con papel rectangular da lo mismo —la caja ES el papel—, pero en
-        // cuanto se corta, la hoja pasa a ser un polígono y la rejilla se salía
-        // por los trozos que ya no existen. Una referencia dibujada sobre papel
-        // inexistente invita a dibujar donde no se puede.
-        let contorno = document.0.paper_outline();
-        let mut pintar = |a: Vec3, b: Vec3, color| {
-            for (i, f) in editor_core::paper_cut::clip_segment_pieces(
-                &contorno,
-                editor::paper_point_from_hit(a),
-                editor::paper_point_from_hit(b),
-            ) {
-                gizmos.line(
-                    editor::paper_point_to_render(i) + sink,
-                    editor::paper_point_to_render(f) + sink,
-                    color,
-                );
-            }
-        };
         for (a, b) in editor::grid_lines_layout_extent(extent, steps.vertical, steps.horizontal) {
-            pintar(a, b, GRID_COLOR);
+            gizmos.line(a + sink, b + sink, GRID_COLOR);
         }
         if let Some(sd) = steps.diag45 {
             for (a, b) in editor::grid_diagonals_layout_extent(extent, sd) {
-                pintar(a, b, GRID_DIAGONAL_COLOR);
+                gizmos.line(a + sink, b + sink, GRID_DIAGONAL_COLOR);
             }
         }
     }
