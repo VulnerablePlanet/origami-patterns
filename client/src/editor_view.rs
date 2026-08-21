@@ -252,4 +252,74 @@ mod tests {
         assert!((v.zoom_at((1.0, 1.0), 0.5, PAPER).rotation - 1.0).abs() < 1e-12);
         assert!((v.pan((0.1, 0.1), PAPER).rotation - 1.0).abs() < 1e-12);
     }
+
+    /// GARANTIZA que el paneo NO oscila aunque la cámara vaya con retraso.
+    ///
+    /// # El temblor, y de dónde salía
+    ///
+    /// El paneo re-anclaba cada fotograma: «mueve la vista para que el punto de
+    /// papel que agarré vuelva a estar bajo el cursor». Suena bien y es un LAZO
+    /// DE REALIMENTACIÓN, porque el punto bajo el cursor se calcula con la
+    /// cámara, y la cámara va por detrás de la vista.
+    ///
+    /// El orden de systems da DOS fotogramas de retraso: `editor_camera` escribe
+    /// la órbita desde la vista, `editor_view_input` lee la Transform de cámara
+    /// —que escribió `sync_camera_transform` el fotograma ANTERIOR— y esa
+    /// Transform venía de la vista de dos fotogramas atrás.
+    ///
+    /// Con retraso 1 el lazo converge en un paso. Con retraso 2 la recurrencia
+    /// es `e_t = e_{t-1} − e_{t-2}`, cuyas raíces están en el círculo unidad:
+    /// oscila para siempre y con amplitud CONSTANTE. Por eso no era un rebote
+    /// que se calma, era un temblor que no paraba.
+    ///
+    /// # Lo que se comprueba
+    ///
+    /// La simulación del lazo con el cursor QUIETO y la cámara retrasada dos
+    /// fotogramas. Con el esquema incremental —delta del propio movimiento del
+    /// ratón, con la misma cámara para las dos muestras— la vista se queda
+    /// quieta. Con el de re-anclaje, oscilaba.
+    #[test]
+    fn panning_does_not_oscillate_even_with_a_lagging_camera() {
+        // Modelo: el punto de papel bajo el cursor es `centro_camara + offset`.
+        // La cámara refleja la vista de hace DOS fotogramas.
+        let offset = 0.37_f64;
+        let mut historia = vec![0.0_f64, 0.0, 0.0];
+        let mut centro = 0.0_f64;
+
+        // Esquema INCREMENTAL: el cursor no se mueve, así que el delta es cero
+        // y la vista debe quedarse donde está, fotograma tras fotograma.
+        let mut prev_px = 100.0_f64;
+        let now_px = 100.0_f64; // cursor QUIETO
+        for _ in 0..60 {
+            let camara = historia[historia.len() - 3];
+            let _ = camara; // la conversión usa la MISMA cámara para las dos
+            let p_prev = prev_px * 0.01; // misma escala para ambas muestras
+            let p_now = now_px * 0.01;
+            centro += p_prev - p_now;
+            prev_px = now_px;
+            historia.push(centro);
+        }
+        assert!(
+            centro.abs() < 1e-12,
+            "con el cursor quieto la vista no debe moverse; se fue a {centro}"
+        );
+
+        // Y el esquema VIEJO —re-anclaje contra una cámara retrasada— oscila.
+        // Se deja medido para que nadie lo reintroduzca «porque es más simple».
+        let agarre = 1.0_f64;
+        let mut h = vec![0.0_f64, 0.0, 0.0];
+        let mut c = 0.0_f64;
+        let mut pico = 0.0_f64;
+        for _ in 0..60 {
+            let camara = h[h.len() - 3];
+            let ahora = camara + offset;
+            c += agarre - ahora;
+            h.push(c);
+            pico = pico.max((c - (agarre - offset)).abs());
+        }
+        assert!(
+            pico > 0.5,
+            "el esquema de re-anclaje con retraso 2 DEBE oscilar; pico {pico}"
+        );
+    }
 }

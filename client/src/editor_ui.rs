@@ -463,11 +463,21 @@ pub struct PendingPhysicsFoldRes(pub bool);
 #[derive(Resource, Default)]
 pub struct EditorRotateGestureRes(pub Option<RotateDrag>);
 
-/// Paneo con MMB en curso: punto de papel agarrado (el paneo lo re-ancla
-/// bajo el cursor cada frame — convergente y exacto, sin conversión de
-/// píxeles).
+/// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.
+///
+/// En píxeles y no en papel a propósito. Antes guardaba el punto de papel
+/// AGARRADO y cada fotograma se movía la vista para volver a ponerlo bajo el
+/// cursor. Eso es un LAZO DE REALIMENTACIÓN —el punto bajo el cursor se calcula
+/// con la cámara, y la cámara va por detrás de la vista— y con el retraso que
+/// tiene el editor, TIEMBLA. Ver el test
+/// `panning_does_not_oscillate_even_with_a_lagging_camera`.
+///
+/// Guardando la posición de PANTALLA, el desplazamiento sale de dos muestras
+/// convertidas con la MISMA cámara: el retraso se cancela en la resta y el lazo
+/// desaparece. El papel sigue pegado al cursor igual, porque cada fotograma se
+/// mueve exactamente lo que se movió el ratón.
 #[derive(Resource, Default)]
-pub struct EditorPanGestureRes(pub Option<(f64, f64)>);
+pub struct EditorPanGestureRes(pub Option<Vec2>);
 
 /// Posición del cursor sobre el papel este frame (lectura en vivo de la
 /// barra de estado — la "regla" más útil es saber dónde estás).
@@ -703,12 +713,23 @@ pub fn editor_view_input(
         || (space_pan && buttons.pressed(MouseButton::Left) && pan.0.is_none()))
         && !ui_hover.0;
     if pan_started {
-        pan.0 = cursor;
+        pan.0 = cursor_px;
     }
     if pan_pressed {
-        if let (Some(grab), Some(now), Some(current)) = (pan.0, cursor, view.0) {
-            view.0 = Some(current.pan((grab.0 - now.0, grab.1 - now.1), extent));
+        // Desplazamiento INCREMENTAL: las dos muestras se convierten a papel con
+        // la MISMA cámara, así que el retraso de la cámara se cancela en la
+        // resta y no hay lazo que oscile. Ver `EditorPanGestureRes`.
+        if let (Some(antes), Some(ahora), Some(current)) = (pan.0, cursor_px, view.0) {
+            let paper_at = |px| {
+                pick_ray_at(camera, camera_transform, px)
+                    .and_then(|r| gizmo_arc::ray_plane_hit(&r, Vec3::ZERO, Vec3::Y))
+                    .map(editor::paper_point_from_hit)
+            };
+            if let (Some(p0), Some(p1)) = (paper_at(antes), paper_at(ahora)) {
+                view.0 = Some(current.pan((p0.0 - p1.0, p0.1 - p1.1), extent));
+            }
         }
+        pan.0 = cursor_px;
     } else if pan.0.is_some() {
         pan.0 = None;
     }
