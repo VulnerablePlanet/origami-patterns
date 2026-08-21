@@ -287,19 +287,30 @@ mod tests {
         .to_string()
     }
 
-    /// Miura 3×3 con el vértice interior desplazado EN DIAGONAL: rompe
-    /// Kawasaki (fallo duro SIEMPRE, ADR-0001), así que es matemáticamente
-    /// inválido. Ojo: un desplazamiento solo en X (o solo en Y) NO basta —
-    /// conserva la simetría especular de la estrella del vértice y Kawasaki
-    /// sigue cumpliéndose; hay que romper ambos ejes.
+    /// Un CP matemáticamente INVÁLIDO, para poder falsificar el flag `valid`
+    /// del archivo.
+    ///
+    /// Aquí había un Miura 3×3 con el vértice interior desplazado (0.3, 0.2),
+    /// que era inválido SOLO porque Kawasaki era fallo duro. Desde 6.2 Kawasaki
+    /// es aviso, y ese mismo CP resultó ser —medido— perfectamente plegable:
+    ///
+    /// ```text
+    ///   desplazamiento   Kawasaki   rígido     válido
+    ///   (0.30, 0.20)     Warning    dof = 1    SÍ  ← el de antes
+    ///   (0.60, 0.45)     Warning    Failed     no
+    /// ```
+    ///
+    /// Es decir: el helper llevaba tiempo llamando «inválido» a un patrón que
+    /// pliega. Se desplaza más, hasta que el fallo lo pone la etapa RÍGIDA, que
+    /// es la que de verdad decide si hay forma plegada.
     fn broken_miura() -> CreasePattern {
         let mut cp = CreasePattern::from_json_str(MIURA_3X3_JSON).unwrap();
         let interior = cp
             .interior_vertices()
             .next()
             .expect("el Miura 3×3 tiene un vértice interior");
-        cp.vertices[interior].position.x += 0.3;
-        cp.vertices[interior].position.y += 0.2;
+        cp.vertices[interior].position.x += 0.6;
+        cp.vertices[interior].position.y += 0.45;
         // Autoverificación del helper: si esto validara, el resto de los
         // tests que lo usan estarían midiendo aire.
         assert!(

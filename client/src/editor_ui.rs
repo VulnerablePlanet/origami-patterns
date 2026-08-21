@@ -1115,14 +1115,17 @@ pub fn editor_fold_physics(
             return;
         }
     };
-    // Kawasaki es innegociable; el resto son avisos.
+    // Aquí Kawasaki era «innegociable» y NO tenía por qué serlo: este camino es
+    // el de la FÍSICA, que no certifica nada — simula. Vetar aquí era la
+    // contradicción más gorda del editor: se rechazaba el dibujo por no
+    // APLANAR justo antes de entrar al único camino que nunca prometió
+    // aplanarlo. Medido: un vértice de grado 4 con un rayo desviado 30° viola
+    // Kawasaki y la física lo pliega con 0.00 % de deformación.
+    //
+    // Lo que sí se conserva es DECIRLO: el informe se guarda entero y el
+    // diálogo lo enseña como aviso localizable en el lienzo.
     let report = validate_crease_pattern(&cp, &ValidationConfig::default());
-    if !report.kawasaki_violations.is_empty() {
-        let info = rejection_from_report(&cp, &report);
-        feedback.0 = BuildFeedback::Rejected(info.summary.clone());
-        rejection.0 = Some(info);
-        return;
-    }
+    rejection.0 = None;
     match engine::physics::PhysicsSession::folded_from_pattern(
         &cp,
         &engine::physics::PhysicsParams::default(),
@@ -1150,14 +1153,29 @@ pub fn editor_fold_physics(
             // que la figura no se dejará aplastar del todo. El plegado en 3D
             // funciona igual — medido: vértices que violan Maekawa los resuelve
             // `bar_hinge_solve` con trayectoria completa.
-            let maekawa = report.maekawa_violations.first();
-            feedback.0 = match maekawa {
-                Some(v) => BuildFeedback::Warning(format!(
+            //
+            // Kawasaki entra en el mismo saco desde 6.2, y por el mismo motivo:
+            // habla de APLANAR. Va primero porque es la condición de ángulos, y
+            // un vértice que la viola no aplana ni cambiándole la asignación
+            // M/V — mientras que Maekawa sí se arregla con la tecla C.
+            let aviso = match (report.kawasaki_violations.first(), report.maekawa_violations.first())
+            {
+                (Some(k), _) => Some(format!(
+                    "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
+                     vertice no cierran (Kawasaki, residuo {:.2e}). Es una propiedad de tu \
+                     dibujo, no un fallo — el origami complejo lo hace constantemente.",
+                    k.residual
+                )),
+                (None, Some(v)) => Some(format!(
                     "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
                      {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
                      propiedad de tu dibujo, no un fallo.",
                     v.mountains, v.valleys
                 )),
+                (None, None) => None,
+            };
+            feedback.0 = match aviso {
+                Some(t) => BuildFeedback::Warning(t),
                 None => BuildFeedback::Idle,
             };
             session.0 = Some(crate::app::PhysicsView { session: s, cp, distortion_checked: false });
@@ -2031,17 +2049,38 @@ pub fn editor_build(
         // por el camino certificado si puede, y por el aproximado si no, siempre
         // diciendo cuál usó.
         //
-        // Kawasaki y las colisiones SÍ siguen siendo veto: la primera es
-        // geometría dura y la segunda es papel atravesando papel.
-        let only_rigid = report.kawasaki_violations.is_empty()
-            && report.collision_free != StageStatus::Failed
+        // Kawasaki dejó de ser veto aquí, igual que dejó de serlo en el
+        // validador (ADR-0001, ampliado en 6.2). Vetaba dibujos que pliegan:
+        // medido sobre un vértice de grado 4 al que se le desvía un rayo,
+        //
+        //   desvío 0°   cumple Kawasaki   PLIEGA 1-GDL   deformación 0.01 %
+        //   desvío 5°   VIOLA  Kawasaki   PLIEGA 1-GDL   deformación 0.00 %
+        //   desvío 15°  VIOLA  Kawasaki   PLIEGA 1-GDL   deformación 0.00 %
+        //   desvío 30°  VIOLA  Kawasaki   PLIEGA 1-GDL   deformación 0.00 %
+        //
+        // Kawasaki decide si el vértice APLANA, y `Enter` no pide aplanar:
+        // pide llevar el dibujo al 3D. El origami complejo lo viola a diario.
+        //
+        // Las colisiones SÍ siguen siendo veto: eso es papel atravesando papel,
+        // y no hay forma honesta de enseñarlo.
+        let only_rigid = report.collision_free != StageStatus::Failed
             && report.rigid_foldability == StageStatus::Failed;
         if only_rigid {
             out.pending_physics.0 = true;
             out.rejection.0 = None;
-            out.feedback.0 = BuildFeedback::Rejected(
-                "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
-            );
+            // El aviso NOMBRA el motivo, que no es el mismo en los dos extremos
+            // del conteo de GDL; ver `ValidationReport::rigid_dof`.
+            out.feedback.0 = BuildFeedback::Rejected(match report.rigid_dof {
+                Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
+                            con 3, no puede girar; hacen falta 4. Se simula con FISICA \
+                            (aproximado)"
+                    .to_string(),
+                Some(n) if n > 1 => format!(
+                    "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
+                     (aproximado)"
+                ),
+                _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+            });
             return;
         }
         warn!("simular en 3D: el patrón no valida: {report:?}");
@@ -2159,7 +2198,11 @@ fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationRepo
     let mut items: Vec<(String, Option<(f64, f64)>)> = Vec::new();
     for k in &report.kawasaki_violations {
         items.push((
-            format!("Kawasaki violado (residuo {:.2e})", k.residual),
+            format!(
+                "Este vertice no APLANA (Kawasaki, residuo {:.2e}). No impide plegar en 3D: \
+                 solo dice que la figura no quedara plana como una hoja doblada.",
+                k.residual
+            ),
             Some(pos(k.vertex)),
         ));
     }
@@ -2173,9 +2216,25 @@ fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationRepo
         items.push((flat_fold_message(&f.kind), Some(pos(f.vertex))));
     }
     if report.rigid_foldability == StageStatus::Failed {
+        // El motivo NO es el mismo en los dos extremos, y decir siempre «malla
+        // densa» era mentir en el caso más frecuente del editor: tres pliegues
+        // que concurren en un punto dan un vértice RÍGIDO (0 GDL), que es lo
+        // contrario de tener demasiados.
         items.push((
-            "Sin plegado RÍGIDO de 1 grado de libertad. El patrón puede plegarse              con papel real, pero este solver solo certifica mecanismos de 1 GDL              (tipo tira, como el Miura); una malla densa tiene varios."
-                .to_string(),
+            match report.rigid_dof {
+                Some(0) => "El papel no se DOBLA por aqui: hay un vertice interior donde los \
+                            pliegues concurren sin dejar giro posible. Pasa cuando en un punto \
+                            se juntan solo DOS pliegues en angulo (una V) o TRES: hacen falta \
+                            al menos 4 rayos saliendo del vertice para que haya mecanismo. \
+                            Prolonga los pliegues de lado a lado del papel, o cruza otro."
+                    .to_string(),
+                Some(n) if n > 1 => format!(
+                    "El patron tiene {n} grados de libertad: no hay UNA forma plegada, hay una \
+                     familia. Este solver solo certifica mecanismos de 1 GDL (tipo tira, como \
+                     el Miura); se plegara con fisica, de forma aproximada."
+                ),
+                _ => "El solver rigido no ha podido recorrer este patron.".to_string(),
+            },
             None,
         ));
     }

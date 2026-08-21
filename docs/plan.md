@@ -812,8 +812,9 @@ trayectoria 1-GDL). Plegado grueso queda excluido por el principio 5.
       SIN API nueva en el engine (`kawasaki_check`/`maekawa_check` ya
       devuelven violaciones por vértice; el client solo cruza conjuntos,
       cero matemática reimplementada). Marcadores en modo editor: verde =
-      checks locales OK, rojo = viola Kawasaki (fallo duro), naranja =
-      viola Maekawa (Warning, ADR-0001); borde ámbar si no planariza (un
+      checks locales OK, rojo = viola Kawasaki (Warning desde el
+      ADR-0009: no aplana, pero pliega), naranja = viola Maekawa (Warning,
+      ADR-0001); borde ámbar si no planariza (un
       dibujo a medias está colgante casi siempre — no bloquea). Recalcula
       SOLO al cambiar el sketch (cache por igualdad). El tipo se llama
       `LiveValidation::local_checks_pass`, nunca "is_valid" — mismo

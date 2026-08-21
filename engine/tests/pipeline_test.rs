@@ -62,15 +62,27 @@ fn miura_passes_full_pipeline() {
 ///   exactamente el escenario que motiva el ADR-0001.
 #[test]
 fn negative_fixtures_fail_at_expected_stage() {
-    // --- kawasaki_violation → Failed en Kawasaki, TODO lo posterior Skipped.
+    // --- kawasaki_violation con config default: Warning que NO corta el
+    // pipeline. Kawasaki habla de APLANAR, y este proyecto pide plegar — el
+    // mismo argumento con el que el ADR-0001 ya había degradado a Maekawa.
+    // Medido: un vértice de grado 4 que viola Kawasaki a propósito sigue
+    // plegando con trayectoria rígida de 1 GDL y CERO deformación del papel.
     let cp = CreasePattern::from_json_str(KAWASAKI_VIOLATION).unwrap();
     let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+    assert_eq!(report.kawasaki, StageStatus::Warning);
+    assert!(!report.kawasaki_violations.is_empty(), "la violacion se persiste igual");
+    assert_ne!(
+        report.maekawa,
+        StageStatus::Skipped,
+        "el pipeline CONTINUA: Kawasaki ya no corta"
+    );
+
+    // Y en modo ESTRICTO sigue siendo fallo duro que corta, como las otras dos.
+    let estricto = ValidationConfig { strict_flat_foldability: true, ..Default::default() };
+    let report = validate_crease_pattern(&cp, &estricto);
     assert_eq!(report.kawasaki, StageStatus::Failed);
-    assert!(!report.kawasaki_violations.is_empty());
     assert_eq!(report.maekawa, StageStatus::Skipped);
-    assert_eq!(report.local_flat_foldability, StageStatus::Skipped);
     assert_eq!(report.rigid_foldability, StageStatus::Skipped);
-    assert_eq!(report.collision_free, StageStatus::Skipped);
     assert!(!report.is_valid);
 
     // --- maekawa_violation con config default (strict_flat_foldability: false):

@@ -1534,7 +1534,7 @@ fn the_paper_comes_back_flat_when_the_indicator_returns_to_zero() {
             .sum();
         // 0.1 rad repartidos entre TODOS los pliegues: el papel de la simulación
         // tiene barras blandas y no queda matemáticamente plano ni al principio.
-        // Lo que se vigila es que no se quede DOBLADO, y 1.71 rad â€”lo que dejaba
+        // Lo que se vigila es que no se quede DOBLADO, y 1.71 rad —lo que dejaba
         // el camino anterior— está diecisiete veces por encima de esto.
         assert!(
             plegado < 0.1,
@@ -1683,7 +1683,7 @@ fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
 ///
 /// El constructor va por delante plegando el papel hasta el final; si compartiera
 /// geometría con lo que se muestra, el usuario vería el papel salir corriendo
-/// solo hacia la forma plegada durante el primer cuarto de segundo â€” que es,
+/// solo hacia la forma plegada durante el primer cuarto de segundo — que es,
 /// literalmente, el fallo que todo esto viene a arreglar, reintroducido por la
 /// puerta de atrás.
 #[test]
@@ -1742,7 +1742,7 @@ fn while_the_trajectory_is_being_built_the_paper_still_obeys_the_indicator() {
 /// quedaban en el 85 % y el 80 %. No se pide el 100 % porque el constraint del
 /// pliegue es BLANDO a propósito (`k_fold = 1` contra `k_stretch = 100`): quien
 /// decide cuánto cede cada pliegue es la geometría, y forzar el 100 % exigiría
-/// endurecerlo â€” medido, y eso rompe el papel en los patrones complejos.
+/// endurecerlo — medido, y eso rompe el papel en los patrones complejos.
 #[test]
 fn at_full_indicator_the_creases_actually_close() {
     use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
@@ -1766,7 +1766,7 @@ fn at_full_indicator_the_creases_actually_close() {
         assert!(
             mas_cerrado > 0.9 * PI,
             "{nombre}: con el indicador al 100 % el pliegue mas cerrado se queda en \
-             {:.0} % de pi. El papel no acaba de plegarse â€” mira MAX_FOLD_ANGLE.",
+             {:.0} % de pi. El papel no acaba de plegarse — mira MAX_FOLD_ANGLE.",
             100.0 * mas_cerrado / PI
         );
     }
@@ -1776,7 +1776,7 @@ fn at_full_indicator_the_creases_actually_close() {
 ///
 /// Es la otra mitad del test anterior, y va junta a propósito: subir el tope del
 /// empuje sin vigilar esto sería comprar cierre a cambio de estirar el papel, que
-/// no es plegar sino desgarrar. Lo medido dice que no hay tal compra â€”al soltar
+/// no es plegar sino desgarrar. Lo medido dice que no hay tal compra —al soltar
 /// el tope el estiramiento CAYÓ del 0.96 % al 0.03 %, porque llegar a la forma
 /// plegada real cuesta menos energía que quedarse a medias— pero eso vale hoy;
 /// mañana alguien sube `k_fold` buscando cerrar más y este test se lo dice.

@@ -16,6 +16,11 @@ necesaria de validez física.
 - `true`: fallo duro, para pipelines que exijan plegado plano (p. ej. el
   dataset de Fase 1 si la gramática garantiza flat-foldability).
 
+> SUPERADO por el [ADR-0009](0009-kawasaki-avisa-no-veta.md) en la parte de
+> Kawasaki: es condición de APLANADO igual que Maekawa, y vetaba patrones que
+> pliegan (medido). Hoy avisa. La rigid-foldability y las colisiones siguen
+> siendo fallo duro.
+
 Kawasaki y la rigid-foldability (barra-bisagra + Möller) se mantienen SIEMPRE
 como fallo duro, por especificación del proyecto: ningún CP se muestra al
 usuario sin pasarlas.

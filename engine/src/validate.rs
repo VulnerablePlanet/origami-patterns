@@ -5,7 +5,7 @@
 //! persistir en PostgreSQL: los CPs inválidos también tienen valor como dataset
 //! futuro.
 
-use crate::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+use crate::bar_hinge::{bar_hinge_solve, BarHingeConfig, RigidFoldError};
 use crate::collision::{moller_intersect, IntersectResult, Triangle3};
 use crate::cp::{CreasePattern, Face, VertexId};
 use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
@@ -63,6 +63,19 @@ pub struct ValidationReport {
     pub local_flat_foldability: StageStatus,
     pub flat_fold_violations: Vec<FlatFoldViolation>,
     pub rigid_foldability: StageStatus,
+    /// Grados de libertad del mecanismo, cuando la etapa 4 llegó a medirlos.
+    ///
+    /// `None` = ni se midió (una etapa anterior cortó, o `bar_hinge_solve`
+    /// falló ANTES del conteo: grafo de caras desconexo, corte en vértice
+    /// interior, patrón sin creases plegables...).
+    ///
+    /// Existe para que quien rechaza pueda decir POR QUÉ, que es una cosa
+    /// distinta en cada extremo: `Some(0)` es un papel RÍGIDO (el caso típico:
+    /// un vértice interior donde concurren 3 creases no gira, sean cuales sean
+    /// sus ángulos) y `Some(n>1)` es un mecanismo con una FAMILIA de formas
+    /// plegadas en vez de una. Sin este dato el cliente solo podía adivinar, y
+    /// adivinaba mal — le echaba la culpa a la malla densa siempre.
+    pub rigid_dof: Option<usize>,
     pub collision_free: StageStatus,
     /// true solo si todas las etapas obligatorias pasan. Un CP con
     /// `is_valid == false` NUNCA se muestra al usuario.
@@ -74,13 +87,13 @@ pub struct ValidationReport {
 /// Semántica de estados:
 /// - Un fallo DURO corta el pipeline: las etapas posteriores quedan `Skipped`
 ///   (el informe se devuelve completo igualmente, para persistirlo).
-/// - Maekawa y plano-plegabilidad local con `strict_flat_foldability == false`
-///   (default del MVP) reportan `Warning` ante violaciones y NO cortan el
-///   pipeline ni invalidan el CP (ADR-0001: ambas son condiciones de plegado
-///   PLANO, y este proyecto pide plegado RÍGIDO). Con `true` son fallo duro
-///   como cualquier otra etapa.
-/// - `is_valid` exige `Passed` en Kawasaki, rigid-foldability y colisiones; en
-///   Maekawa y plano-plegabilidad local admite `Passed` o `Warning`.
+/// - Kawasaki, Maekawa y plano-plegabilidad local con
+///   `strict_flat_foldability == false` (default del MVP) reportan `Warning`
+///   ante violaciones y NO cortan el pipeline ni invalidan el CP (ADR-0001: las
+///   TRES son condiciones de plegado PLANO, y este proyecto pide plegado
+///   RÍGIDO). Con `true` son fallo duro como cualquier otra etapa.
+/// - `is_valid` exige `Passed` en rigid-foldability y colisiones; en las tres
+///   condiciones de aplanado admite `Passed` o `Warning`.
 ///
 /// Por qué `local_flat_foldability` va DESPUÉS de Maekawa aunque lo subsume:
 /// las dos etapas se reportan por separado porque el informe se persiste como
@@ -92,11 +105,34 @@ pub fn validate_crease_pattern(
     cp: &CreasePattern,
     config: &ValidationConfig,
 ) -> ValidationReport {
-    // Etapa 1: Kawasaki (fallo duro SIEMPRE, ver ADR-0001).
+    // Etapa 1: Kawasaki (Warning o fallo duro según `strict_flat_foldability`,
+    // igual que Maekawa y por la MISMA razón).
+    //
+    // # Por qué dejó de ser fallo duro
+    //
+    // Porque vetaba patrones que pliegan perfectamente. Kawasaki es la condición
+    // para que un vértice se APLANE, y este proyecto pide plegado RÍGIDO — que
+    // es justo el argumento con el que el ADR-0001 ya había degradado a Maekawa
+    // y a la plano-plegabilidad local. Kawasaki se quedó en fallo duro por
+    // inercia, no por otro motivo.
+    //
+    // Medido sobre un vértice de grado 4 al que se le desvía un rayo para
+    // romper Kawasaki a propósito:
+    //
+    //   desvío 0°   cumple   PLIEGA dof=1   deformación 0.01 %
+    //   desvío 5°   VIOLA    PLIEGA dof=1   deformación 0.00 %
+    //   desvío 15°  VIOLA    PLIEGA dof=1   deformación 0.00 %
+    //   desvío 30°  VIOLA    PLIEGA dof=1   deformación 0.00 %
+    //
+    // Trayectoria rígida certificada de un grado de libertad y CERO deformación
+    // del papel, rechazadas por incumplir una condición que habla de otra cosa.
+    // Y no es un caso rebuscado: los patrones de origami complejo violan
+    // Kawasaki continuamente, porque casi ninguno se aplana del todo.
     let (kawasaki, kawasaki_violations) =
         match kawasaki_check(cp, config.kawasaki_tolerance) {
             Ok(()) => (StageStatus::Passed, Vec::new()),
-            Err(v) => (StageStatus::Failed, v),
+            Err(v) if config.strict_flat_foldability => (StageStatus::Failed, v),
+            Err(v) => (StageStatus::Warning, v),
         };
     if kawasaki == StageStatus::Failed {
         return ValidationReport {
@@ -107,6 +143,7 @@ pub fn validate_crease_pattern(
             local_flat_foldability: StageStatus::Skipped,
             flat_fold_violations: Vec::new(),
             rigid_foldability: StageStatus::Skipped,
+            rigid_dof: None,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -129,6 +166,7 @@ pub fn validate_crease_pattern(
             local_flat_foldability: StageStatus::Skipped,
             flat_fold_violations: Vec::new(),
             rigid_foldability: StageStatus::Skipped,
+            rigid_dof: None,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -152,6 +190,7 @@ pub fn validate_crease_pattern(
             local_flat_foldability,
             flat_fold_violations,
             rigid_foldability: StageStatus::Skipped,
+            rigid_dof: None,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -166,7 +205,15 @@ pub fn validate_crease_pattern(
     // patrón con varios grados de libertad no tiene una forma plegada, tiene una
     // familia, y presentarla como «la» trayectoria sería exactamente la mentira
     // que esta etapa existe para evitar.
-    let trajectory = match bar_hinge_solve(cp, &config.bar_hinge) {
+    let resultado = bar_hinge_solve(cp, &config.bar_hinge);
+    // El GDL medido se guarda en el informe para que el rechazo pueda NOMBRAR
+    // la causa; ver el doc de `ValidationReport::rigid_dof`.
+    let dof = match &resultado {
+        Ok(t) => Some(t.dof),
+        Err(RigidFoldError::NotSingleDof { detected }) => Some(*detected),
+        Err(_) => None,
+    };
+    let trajectory = match resultado {
         Ok(t) if t.dof == 1 => t,
         _ => {
             return ValidationReport {
@@ -177,6 +224,7 @@ pub fn validate_crease_pattern(
                 local_flat_foldability,
                 flat_fold_violations,
                 rigid_foldability: StageStatus::Failed,
+                rigid_dof: dof,
                 collision_free: StageStatus::Skipped,
                 is_valid: false,
             };
@@ -207,6 +255,7 @@ pub fn validate_crease_pattern(
         local_flat_foldability,
         flat_fold_violations,
         rigid_foldability: StageStatus::Passed,
+        rigid_dof: Some(1),
         collision_free,
         is_valid,
     }
