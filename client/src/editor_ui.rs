@@ -2072,7 +2072,8 @@ pub fn editor_build(
             // del conteo de GDL; ver `ValidationReport::rigid_dof`.
             out.feedback.0 = BuildFeedback::Rejected(match report.rigid_dof {
                 Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
-                            con 3, no puede girar; hacen falta 4. Se simula con FISICA \
+                            con 3 en direcciones distintas, no gira. Haz que alguno cruce \
+                            RECTO el vertice, o anade un cuarto. Se simula con FISICA \
                             (aproximado)"
                     .to_string(),
                 Some(n) if n > 1 => format!(
@@ -2223,10 +2224,11 @@ fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationRepo
         items.push((
             match report.rigid_dof {
                 Some(0) => "El papel no se DOBLA por aqui: hay un vertice interior donde los \
-                            pliegues concurren sin dejar giro posible. Pasa cuando en un punto \
-                            se juntan solo DOS pliegues en angulo (una V) o TRES: hacen falta \
-                            al menos 4 rayos saliendo del vertice para que haya mecanismo. \
-                            Prolonga los pliegues de lado a lado del papel, o cruza otro."
+                            pliegues concurren sin dejar giro posible. Pasa con DOS pliegues \
+                            en angulo (una V) y con TRES que salen en direcciones distintas. \
+                            Solucion: haz que alguno pase RECTO por el vertice y siga hasta el \
+                            otro lado del papel (una recta que cruza si gira), o anade un \
+                            cuarto pliegue."
                     .to_string(),
                 Some(n) if n > 1 => format!(
                     "El patron tiene {n} grados de libertad: no hay UNA forma plegada, hay una \

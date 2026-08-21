@@ -93,10 +93,24 @@ fn violating_kawasaki_still_folds_rigidly_and_validates() {
 /// mueren en mitad del papel— se rechaza por su motivo REAL y no por Kawasaki.
 ///
 /// El motivo real es que ahí el papel es RÍGIDO: `bar_hinge_solve` mide 0 GDL.
-/// Un vértice interior de grado 2 en ángulo no gira —el cierre del lazo
+/// Un vértice interior de grado 2 en ángulo no gira: el cierre del lazo
 /// esférico obliga a los dos ángulos de pliegue a valer 0 salvo que los dos
-/// rayos sean colineales, y entonces no hay ángulo—, y uno de grado 3 tampoco.
-/// Hacen falta 4 rayos para tener mecanismo. Que el informe lo diga
+/// rayos sean colineales, y entonces no hay ángulo.
+///
+/// Ojo con la regla, que es más fina de lo que parece. Medido:
+///
+/// ```text
+///   grado 3 CON dos rayos colineales (sector llano)   dof 1   PLIEGA
+///   grado 3 genérico (ningún sector llano)            0 GDL   rígido
+///   grado 2 en ángulo (la V de este test)             0 GDL   rígido
+/// ```
+///
+/// O sea: no es «hacen falta 4 rayos». Un pliegue que cruza RECTO el vértice y
+/// sigue hasta el otro lado del papel sí da mecanismo aunque el grado sea 3.
+/// Los mensajes del cliente dicen exactamente esto, porque decir «añade un
+/// cuarto» a secas mandaba al usuario a hacer trabajo de más.
+///
+/// Que el informe lo diga
 /// es la mitad del arreglo: la otra mitad es que `rigid_dof` llegue al cliente
 /// para poder redactarlo, en vez del viejo «una malla densa tiene varios GDL»,
 /// que en este caso decía exactamente lo contrario de lo que pasaba.
@@ -130,4 +144,34 @@ fn the_two_line_angle_is_rejected_for_being_rigid_not_for_kawasaki() {
         Some(0),
         "0 GDL: papel rígido. Es lo CONTRARIO de «demasiados grados de libertad»"
     );
+}
+
+/// GARANTIZA la regla fina del vértice rígido, que no es «hacen falta 4 rayos».
+///
+/// Se fija porque los mensajes de rechazo del cliente la citan textualmente, y
+/// una regla mal citada en un mensaje de error manda al usuario a hacer trabajo
+/// inútil. Un vértice de grado 3 con dos de sus rayos COLINEALES —el caso de un
+/// pliegue recto que cruza el papel y otro que nace de él— tiene 1 GDL y pliega.
+#[test]
+fn a_straight_crease_through_the_vertex_gives_a_mechanism_even_at_degree_three() {
+    let recto_con_rama = {
+        let mut d = EditorDocument::new(2.0, 8).expect("papel 2×2");
+        d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.to_crease_pattern().expect("planariza")
+    };
+    let tres_genericos = {
+        let mut d = EditorDocument::new(2.0, 8).expect("papel 2×2");
+        d.add_crease((1.0, 1.0), (0.0, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((1.0, 1.0), (2.0, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((1.0, 1.0), (1.0, 2.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.to_crease_pattern().expect("planariza")
+    };
+
+    let t = bar_hinge_solve(&recto_con_rama, &BarHingeConfig::default())
+        .expect("el pliegue recto que cruza el vértice SÍ da mecanismo");
+    assert_eq!(t.dof, 1, "grado 3 con sector llano: 1 GDL");
+
+    let report = validate_crease_pattern(&tres_genericos, &ValidationConfig::default());
+    assert_eq!(report.rigid_dof, Some(0), "grado 3 sin sector llano: rígido");
 }

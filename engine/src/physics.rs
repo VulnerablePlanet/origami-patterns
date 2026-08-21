@@ -1902,8 +1902,19 @@ pub fn fold_by_physics(
 /// No es π: en el plegado exactamente plano los paneles quedan coincidentes y la
 /// continuación del solver rígido se mete en una configuración degenerada.
 /// Medido sobre seis patrones, el solver alcanza EXACTAMENTE lo que se le pida
-/// hasta `0.98·π` (176°) sin fallar ni uno. Ahí se queda.
-const RIGID_FOLD_ANGLE: f64 = 0.98 * std::f64::consts::PI;
+/// hasta `0.98·π` (176°) sin fallar ni uno.
+///
+/// Subido a `0.99·π` (178.2°) al perseguir el «no cierra del todo» del visor.
+/// El margen que queda no es arbitrario: medido conduciendo los dos presets
+/// hasta cada magnitud, el Bridge pasa la etapa de colisiones a 179.82° y falla
+/// SOLO en 180.0° exacto —caras coplanares superpuestas, que es lo que hace
+/// todo origami plano, leídas como penetración porque Möller no modela grosor—.
+/// Acercarse más al plano compra poco y empieza a rozar ese punto.
+///
+/// El valor va emparejado con `planar::DEFAULT_TARGET_MAGNITUDE`, que es la
+/// misma decisión tomada un piso más abajo: si los dos no coinciden, el mismo
+/// dibujo cierra distinto según salga por el visor o por la validación.
+const RIGID_FOLD_ANGLE: f64 = 0.99 * std::f64::consts::PI;
 
 /// El recorrido de plegado según el solver RÍGIDO, si este patrón tiene uno.
 ///

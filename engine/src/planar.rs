@@ -77,12 +77,55 @@ const MAX_OFFSET_RATIO: f64 = 1e6;
 
 /// Magnitud del ángulo objetivo por defecto de las creases del editor. El
 /// SIGNO lo fija la asignación (valle +, montaña −, ver `docs/cp-format.md`);
-/// la magnitud solo determina hasta dónde conduce `bar_hinge_solve` la crease
-/// conductora por defecto (los objetivos de las no conductoras son solo guía
-/// de signo/rama). π/2 coincide con la conductora del fixture Miura y deja
-/// margen antes del plegado plano; la Fase 4.3 pliega interactivamente con la
-/// rueda, así que este valor no limita al usuario.
-const DEFAULT_TARGET_MAGNITUDE: f64 = std::f64::consts::FRAC_PI_2;
+/// la magnitud determina hasta dónde conduce `bar_hinge_solve` la crease
+/// conductora (los objetivos de las no conductoras son solo guía de
+/// signo/rama), y por tanto QUÉ SIGNIFICA el 100 % del indicador de plegado.
+///
+/// # Por qué π y no π/2
+///
+/// Aquí había π/2, con la nota de que «deja margen antes del plegado plano» y
+/// de que la rueda de la Fase 4.3 no limita al usuario. Las dos cosas eran
+/// falsas en la práctica: el indicador al 100 % dejaba el papel a MEDIO
+/// PLEGAR, y no había forma de pasar de ahí porque el 100 % es el final del
+/// recorrido, no un punto intermedio de él. Un pliegue de origami termina con
+/// las dos caras juntas; pararse en 90° es entregar el papel a mitad de gesto.
+///
+/// El «margen» tampoco protegía de nada. Medido sobre un vértice de grado 4,
+/// conduciendo hasta cada magnitud:
+///
+/// ```text
+///   objetivo   deformación del último frame   fuera de plano   colisiones
+///    162.00°   0.000e0                        0.4370           Passed
+///    176.40°   1.110e-16                      0.0888           Passed
+///    179.82°   1.110e-16                      0.0044           Passed
+///    180.00°   3.140e-16                      0.0000           Passed
+/// ```
+///
+/// A π exacto la deformación es 3.14e-16 —precisión de máquina— y el papel
+/// queda EXACTAMENTE plano. No hay degeneración numérica.
+///
+/// Lo que sí hay a π EXACTO es un falso positivo de colisión, y por eso el
+/// valor es 0.99·π y no π. Medido sobre los dos presets, conduciendo hasta
+/// cada magnitud:
+///
+/// ```text
+///            174.6°   176.4°   178.2°   179.8°   180.0°
+///   Dome     Passed   Passed   Passed   Passed   Passed
+///   Bridge   Passed   Passed   Passed   Passed   FAILED
+/// ```
+///
+/// El Bridge aguanta 179.82° y revienta SOLO en 180.0°. No es autointersección:
+/// es que en el plegado plano exacto las capas quedan coplanares y superpuestas
+/// —que es lo que hace todo origami plano— y Möller, que no modela grosor de
+/// papel, lo lee como penetración. Resolver eso de verdad es trabajo de
+/// `layer_order` (Fase 5.6), no de esta constante. 0.99·π deja el papel a 1.8°
+/// de plano, visualmente cerrado, lejos del punto degenerado.
+///
+/// Lo que este valor NO puede hacer es cerrar un patrón que no aplana. Con un
+/// vértice que viola Kawasaki, pedir π lleva la conductora a 180° y deja las
+/// demás donde la geometría las deja (90°, −120°, −90° en el caso medido). Eso
+/// es el teorema hablando, no el motor: ver el [ADR-0009](../../docs/adr/0009-kawasaki-avisa-no-veta.md).
+const DEFAULT_TARGET_MAGNITUDE: f64 = 0.99 * std::f64::consts::PI;
 
 // ---------------------------------------------------------------------------
 // Tipos de entrada y error
