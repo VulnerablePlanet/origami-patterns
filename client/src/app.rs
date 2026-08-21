@@ -1101,6 +1101,10 @@ fn drag_cursor(
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     window: Single<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
+    editor_mode: Res<crate::editor_ui::EditorModeRes>,
+    editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
+    editor_cursor: Res<crate::editor_ui::EditorCursorRes>,
+    editor_pan: Res<crate::editor_ui::EditorPanGestureRes>,
     mut commands: Commands,
 ) {
     let (entity, current) = *window;
@@ -1112,8 +1116,21 @@ fn drag_cursor(
             CameraDragAction::None
         )
         && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
-    let icon = if moving_camera {
+    // LA MANITO DEL EDITOR 2D: sobre el lienzo —fuera del papel y de la banda de
+    // regla— el puntero anuncia que ahí se arrastra la CÁMARA. Abierta al pasar
+    // por encima, cerrada mientras se arrastra. Sin este aviso la manito
+    // existiría pero nadie la encontraría, que es como no tenerla.
+    let mano = editor_mode.0
+        && transition.0.is_settled_2d()
+        && editor_cursor.0.is_some_and(|p| {
+            let band = editor_doc.0.paper_size()
+                * (crate::editor_ui::RULER_BAND_RATIO + crate::editor_ui::RULER_DEAD_ZONE_RATIO);
+            crate::editor::pointer_in_pan_zone(p, editor_doc.0.paper_extent(), band)
+        });
+    let icon = if moving_camera || (mano && editor_pan.0.is_some()) {
         SystemCursorIcon::Grabbing
+    } else if mano {
+        SystemCursorIcon::Grab
     } else {
         SystemCursorIcon::Default
     };
