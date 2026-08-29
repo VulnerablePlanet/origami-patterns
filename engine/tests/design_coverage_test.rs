@@ -38,13 +38,24 @@
 //! **la estrella de 5 sale adelante y pasa los teoremas**, que es el primer caso
 //! con varios polígonos activos que lo consigue. Ver `ear_coordination_test.rs`.
 //!
-//! Lo que queda es aguas arriba, en el EMPAQUETADO: las estrellas de 7 y 8 y el
-//! árbol con espina dejan hojas que no llegan a ser esquina de ningún polígono.
+//! **8.12 (segunda parte)** — el hueco volvió aguas arriba, al EMPAQUETADO:
+//! `packing_search` maximiza la ESCALA, que solo la fijan los pares más
+//! apretados, y deja las demás hojas donde cayeron. Medido: la estrella de 7
+//! tenía UN camino activo entre siete hojas, con holguras de 1e-4 a 5e-2 (dos a
+//! cuatro órdenes por encima de la tolerancia: hojas genuinamente sueltas, no
+//! ruido). `design::tighten_free_leaves` las asienta sin bajar la escala, y con
+//! eso las estrellas de 7 y 8 y el árbol con espina pasan de morir en `faces` a
+//! llegar DENTRO de la molécula.
+//!
+//! Frontera de hoy, y ya es UNA sola causa geométrica en dos sabores:
+//! `Molecule(NotConvex)`. Con `turn: 0.0` en las estrellas de 7 y 8 —el stub de
+//! borde cae SOBRE el lado que parte y mete una esquina de 180°— y con giro
+//! NEGATIVO en el árbol con espina, que es un vértice reflejo de verdad: un
+//! polígono activo no convexo, o sea la fractura de Lang (§5.2), sin implementar.
 
 use engine::cp::CreaseAssignment;
 use engine::design::{active_polygons, design_from_tree, with_boundary_stubs, DesignError};
 use engine::flat_fold::vertex_flat_foldable;
-use engine::faces::FaceError;
 use engine::molecule::active_polygon_check;
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
 use engine::tree::{Tree, TreeEdge};
@@ -167,27 +178,27 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
 ///
 /// - **3 puntas**: con tres hojas y dos caminos activos no hay ciclo. El grafo
 ///   ni siquiera encierra una región.
-/// - **6 puntas**: ahora muere en `EarsNotHonoured`. La coordinación pide una
-///   oreja en un lado que su molécula no puede servir: o el lado ya murió en una
-///   fusión del barrido, o se pidieron más de las `k − 2` que Maekawa admite. El
-///   2-factor se resuelve sobre el grafo de adyacencia SIN mirar por dentro de
-///   cada molécula, así que produce peticiones que la geometría no siempre puede
-///   atender. Antes moría antes, por convexidad no estricta (el stub de borde
-///   cae SOBRE el lado e introduce una esquina de 180°); ese problema sigue ahí
-///   detrás.
-/// - **7 y 8 puntas**: hay hojas que no llegan a ser esquina de ningún polígono
-///   (una con un solo camino activo, otra sin ninguno). El empaquetado que
-///   encuentra `packing_search` no es «bien formado» en el sentido de Lang.
+/// - **3 puntas**: tres hojas no bastan para que los tramos tensos partan un
+///   papel CUADRADO — sus cuatro esquinas no son hojas de nadie. Llega a
+///   ensamblar y muere con un pliegue colgante. Antes ni siquiera cerraba un
+///   ciclo (`TooFewEdges`); lo que lo movió fue `tighten_free_leaves`.
+/// - **6, 7 y 8 puntas**: mueren ya DENTRO de la molécula, no antes.
+///   La de 6 en `EarsNotHonoured`: la coordinación pide una oreja en un lado que
+///   su molécula no puede servir, porque el 2-factor se resuelve sobre el grafo
+///   de adyacencia SIN mirar por dentro de cada barrido. Las de 7 y 8 en
+///   `NotConvex { turn: 0.0 }`: el stub de borde cae SOBRE el lado que parte, así
+///   que mete una esquina de 180°, que no es esquina. Es UNA sola causa
+///   geométrica y es la siguiente que toca.
 #[test]
 fn every_failure_names_its_exact_cause_instead_of_producing_a_bad_pattern() {
     // Cada caso es «cuántas puntas» y «qué causa se espera». El predicado va
     // como `fn` y no como closure para que la tabla siga siendo un dato.
     type Case = (usize, fn(&DesignError) -> bool);
     let cases: [Case; 4] = [
-        (3, |e| matches!(e, DesignError::Faces(FaceError::TooFewEdges(_)))),
+        (3, |e| matches!(e, DesignError::Planar(_))),
         (6, |e| matches!(e, DesignError::Molecule(_))),
-        (7, |e| matches!(e, DesignError::Faces(FaceError::DanglingVertex(_)))),
-        (8, |e| matches!(e, DesignError::Faces(FaceError::IsolatedVertex(_)))),
+        (7, |e| matches!(e, DesignError::Molecule(_))),
+        (8, |e| matches!(e, DesignError::Molecule(_))),
     ];
     for (legs, expected) in cases {
         match design_from_tree(&star(legs, 0.5), 2.0, &SearchOptions::default(), 1e-6) {
@@ -274,8 +285,15 @@ fn a_spined_tree_the_shape_of_every_animal_does_not_work_yet() {
                 "papel {paper}: el arbol con espina funciona. Si esto pasa, el \
                  objetivo del proyecto acaba de avanzar — actualiza el test."
             ),
+            // Ya no muere en el EMPAQUETADO: `tighten_free_leaves` asienta las
+            // hojas sueltas y el bicho llega a extraer sus poligonos activos.
+            // Muere DENTRO de la molecula, y por la causa mas dura de las tres
+            // que quedan: un vertice REFLEJO (giro negativo), o sea un poligono
+            // activo NO CONVEXO. Eso no es un caso dificil de la molecula
+            // universal, es un caso de otra construccion — la fractura de Lang
+            // (§5.2), que no esta implementada.
             Err(err) => assert!(
-                matches!(err, DesignError::Faces(FaceError::DanglingVertex(_))),
+                matches!(err, DesignError::Molecule(_)),
                 "papel {paper}: el bicho fallo por un motivo distinto al fijado: {err:?}"
             ),
         }

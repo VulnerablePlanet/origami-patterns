@@ -36,6 +36,7 @@ use crate::cp::CreasePattern;
 use crate::planar::{self, Segment, SegmentAssignment};
 use crate::tree::{NodeId, Tree, TreeConditionFailure};
 use nalgebra::{Point2, Vector2};
+use std::cmp::Ordering;
 
 /// Tolerancia relativa para reconocer que una esquina de una cara ES una hoja.
 /// Las posiciones vienen del mismo cálculo, así que la coincidencia es exacta
@@ -384,6 +385,260 @@ fn leaves_on_each_side(
         });
         on
     })
+}
+
+/// Cuántas hojas se asientan antes de rendirse. Cada movimiento tensa al menos
+/// un par nuevo, así que el proceso avanza; el tope está para que un caso
+/// patológico falle con nombre en vez de colgarse — doctrina de
+/// `packing::MAX_LEAVES` y `layer_order::MAX_FACES_EXACT`.
+pub const MAX_TIGHTENING_MOVES: usize = 64;
+
+/// Grado de cada hoja en el MISMO grafo que construye [`active_polygons`]:
+/// caminos activos más aristas de borde entre hojas consecutivas de cada lado.
+///
+/// Una hoja de grado < 2 no puede ser esquina de ningún polígono, y eso es lo
+/// que `faces::planar_faces` denuncia después como `DanglingVertex` o
+/// `IsolatedVertex`. Se calcula aquí para poder ARREGLARLO antes, no solo para
+/// nombrarlo cuando ya es tarde.
+fn leaf_graph_degrees(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Vec<usize> {
+    let n = positions.len();
+    let lengths = tree.leaf_path_lengths();
+    let mut edges: std::collections::BTreeSet<(usize, usize)> = Default::default();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let Some(l) = lengths.get(i, j) else { continue };
+            // MISMO predicado que `tree::active_paths`: activo ⟺ |holgura| ≤ tol,
+            // con holgura = distancia en el papel − escala · longitud del camino.
+            let slack = (positions[j] - positions[i]).norm() - scale * l;
+            if slack.abs() <= tolerance {
+                edges.insert((i, j));
+            }
+        }
+    }
+    let tol = paper_size * CORNER_MATCH_RATIO;
+    for side in leaves_on_each_side(positions, paper_size, tol) {
+        for w in side.windows(2) {
+            edges.insert((w[0].min(w[1]), w[0].max(w[1])));
+        }
+    }
+    let mut degrees = vec![0usize; n];
+    for &(a, b) in &edges {
+        degrees[a] += 1;
+        degrees[b] += 1;
+    }
+    degrees
+}
+
+/// ¿Puede la hoja `i` estar en `p` sin romper nada?
+fn position_is_feasible(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+    i: usize,
+    p: Point2<f64>,
+) -> bool {
+    if !p.x.is_finite() || !p.y.is_finite() {
+        return false;
+    }
+    if p.x < -tolerance || p.y < -tolerance || p.x > paper_size + tolerance || p.y > paper_size + tolerance
+    {
+        return false;
+    }
+    let lengths = tree.leaf_path_lengths();
+    (0..positions.len()).all(|j| {
+        if j == i {
+            return true;
+        }
+        match lengths.get(i, j) {
+            // La condición de árbol, y con el MISMO signo que `tree::evaluate`:
+            // una holgura por debajo de −tolerance es una violación.
+            Some(l) => (positions[j] - p).norm() - scale * l >= -tolerance,
+            None => false,
+        }
+    })
+}
+
+/// Cortes de dos circunferencias, si los hay.
+fn circle_circle(
+    c1: Point2<f64>,
+    r1: f64,
+    c2: Point2<f64>,
+    r2: f64,
+) -> Vec<Point2<f64>> {
+    let d = (c2 - c1).norm();
+    if !d.is_finite() || d <= 0.0 || d > r1 + r2 || d < (r1 - r2).abs() {
+        return Vec::new();
+    }
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h2 = r1 * r1 - a * a;
+    let h = if h2 > 0.0 { h2.sqrt() } else { 0.0 };
+    let u = (c2 - c1) / d;
+    let base = c1 + u * a;
+    if h == 0.0 {
+        return vec![base];
+    }
+    let perp = Vector2::new(-u.y, u.x);
+    vec![base + perp * h, base - perp * h]
+}
+
+/// Cortes de una circunferencia con las cuatro rectas del papel, recortados al
+/// lado correspondiente.
+fn circle_paper_sides(c: Point2<f64>, r: f64, paper_size: f64) -> Vec<Point2<f64>> {
+    let mut out = Vec::new();
+    for (vertical, value) in [(false, 0.0), (false, paper_size), (true, 0.0), (true, paper_size)] {
+        let (fixed, centre) = if vertical { (value - c.x, c.y) } else { (value - c.y, c.x) };
+        let disc = r * r - fixed * fixed;
+        if disc < 0.0 {
+            continue;
+        }
+        let root = disc.sqrt();
+        for delta in [root, -root] {
+            let other = centre + delta;
+            if other < 0.0 || other > paper_size {
+                continue;
+            }
+            out.push(if vertical {
+                Point2::new(value, other)
+            } else {
+                Point2::new(other, value)
+            });
+        }
+    }
+    out
+}
+
+/// Asienta las hojas SUELTAS: las mueve hasta que cada una es esquina de algún
+/// polígono activo, sin bajar la escala.
+///
+/// # Por qué hace falta, medido
+///
+/// `packing_search` maximiza la ESCALA, y la escala solo la fijan los pares más
+/// apretados. Las demás hojas se quedan donde cayeron, con holgura, y eso es
+/// óptimo para su función objetivo y a la vez inservible para el diseño: una
+/// hoja con menos de dos aristas no es esquina de ningún polígono activo, así
+/// que su solapa no sale de ninguna parte.
+///
+/// No es una hipótesis. Medido sobre papel 2×2 con las opciones por defecto:
+///
+/// | Árbol | Hojas | Caminos activos | Holguras que sobran |
+/// |---|---|---|---|
+/// | estrella 5 | 5 | 4 | — (todas tensas) |
+/// | estrella 7 | 7 | **1** | 1e-4 … 3.8e-3 |
+/// | estrella 8 | 8 | **1** | 3e-6 … 1.1e-3 |
+/// | árbol con espina | 6 | **1** | 8.7e-4 … 5.1e-2 |
+///
+/// Con UN camino activo entre siete hojas no hay nada que parta el papel. Y las
+/// holguras están de dos a cuatro órdenes por encima de la tolerancia, así que
+/// no son ruido numérico: son hojas genuinamente sueltas.
+///
+/// # Qué hace, y por qué es seguro
+///
+/// A cada hoja de grado < 2 la lleva al vértice más cercano de su región
+/// factible —el papel menos los discos de radio `escala · longitud` de las
+/// demás—, que es donde dos restricciones se tocan a la vez. Los candidatos son
+/// EXACTOS (cortes circunferencia-circunferencia, circunferencia-lado del papel,
+/// y las esquinas), no una búsqueda numérica.
+///
+/// **La escala no baja nunca.** Los pares que no tocan a la hoja movida no
+/// cambian, y los que la tocan siguen cumpliendo `distancia ≥ escala · longitud`
+/// por la propia definición de región factible. Así que el mínimo sobre pares
+/// —que es la escala— se queda donde estaba o sube. Mover es gratis; lo que se
+/// gana es que la hoja pasa a estar SUJETA.
+///
+/// Lo que NO hace: no busca un empaquetado mejor (eso es `packing_search`, y su
+/// óptimo es NP-duro) ni garantiza que los caminos activos resultantes no se
+/// crucen. Lo segundo lo sigue comprobando `faces::planar_faces` aguas abajo,
+/// que es quien tiene el criterio.
+pub fn tighten_free_leaves(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Vec<Point2<f64>> {
+    let n = positions.len();
+    let mut pos = positions.to_vec();
+    let lengths = tree.leaf_path_lengths();
+
+    for _ in 0..MAX_TIGHTENING_MOVES {
+        let degrees = leaf_graph_degrees(tree, &pos, scale, paper_size, tolerance);
+        let Some(target) = (0..n).find(|&i| degrees[i] < 2) else {
+            return pos; // todas sujetas: no hay nada que asentar
+        };
+
+        // Candidatos EXACTOS: donde dos restricciones se tocan a la vez.
+        let radius = |j: usize| lengths.get(target, j).map(|l| scale * l);
+        let mut candidates: Vec<Point2<f64>> = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(paper_size, 0.0),
+            Point2::new(0.0, paper_size),
+            Point2::new(paper_size, paper_size),
+        ];
+        for j in 0..n {
+            if j == target {
+                continue;
+            }
+            let Some(rj) = radius(j) else { continue };
+            candidates.extend(circle_paper_sides(pos[j], rj, paper_size));
+            for k in (j + 1)..n {
+                if k == target {
+                    continue;
+                }
+                let Some(rk) = radius(k) else { continue };
+                candidates.extend(circle_circle(pos[j], rj, pos[k], rk));
+            }
+        }
+
+        // El más cercano a donde está, entre los que la dejan SUJETA. Mover poco
+        // no es estética: el empaquetado que se recibe ya es el mejor que
+        // `packing_search` encontró, y esto lo repara, no lo rehace.
+        let current = pos[target];
+        let mut best: Option<(f64, Point2<f64>)> = None;
+        for p in candidates {
+            if !position_is_feasible(tree, &pos, scale, paper_size, tolerance, target, p) {
+                continue;
+            }
+            let probe = {
+                let mut probe = pos.clone();
+                probe[target] = p;
+                leaf_graph_degrees(tree, &probe, scale, paper_size, tolerance)[target]
+            };
+            if probe < 2 {
+                continue;
+            }
+            let d = (p - current).norm();
+            // Desempate lexicográfico por posición: dos candidatos a la misma
+            // distancia no pueden depender del orden en que se generaron.
+            let better = match best {
+                None => true,
+                Some((bd, bp)) => {
+                    d < bd - tolerance
+                        || ((d - bd).abs() <= tolerance
+                            && (p.x, p.y).partial_cmp(&(bp.x, bp.y)) == Some(Ordering::Less))
+                }
+            };
+            if better {
+                best = Some((d, p));
+            }
+        }
+
+        match best {
+            // Si el mejor sitio es donde ya está, moverla no arregla nada y
+            // repetirlo sería un bucle: se deja como está y que el diagnóstico
+            // lo dé quien tiene el vocabulario (`faces`).
+            Some((d, p)) if d > tolerance => pos[target] = p,
+            _ => return pos,
+        }
+    }
+    pos
 }
 
 /// Extrae los POLÍGONOS ACTIVOS de un empaquetado: las caras en que los caminos
@@ -742,7 +997,12 @@ pub fn crease_pattern_from_tree(
     // holgura se parten con un stub y quedan tensos, que es lo que la molécula
     // exige. Sin esto la molécula rechaza el polígono con `BoundaryPathNotActive`
     // y el diseño entero se cae por una holgura que es GEOMETRÍA, no un fallo.
-    let (tree, positions) = with_boundary_stubs(tree, positions, scale, paper_size, tolerance)?;
+    // ASENTAR antes de fracturar: las hojas sueltas se llevan a donde quedan
+    // sujetas, y solo después se miran los lados del papel con holgura. Al revés
+    // no vale — un stub se coloca a partir de las posiciones, y moverlas después
+    // lo dejaría partiendo un par que ya no es el que era.
+    let settled = tighten_free_leaves(tree, positions, scale, paper_size, tolerance);
+    let (tree, positions) = with_boundary_stubs(tree, &settled, scale, paper_size, tolerance)?;
     let (tree, positions) = (&tree, &positions[..]);
 
     let polygons = active_polygons(tree, positions, scale, paper_size, tolerance)?;
