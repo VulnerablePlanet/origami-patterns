@@ -47,11 +47,19 @@
 //! eso las estrellas de 7 y 8 y el árbol con espina pasan de morir en `faces` a
 //! llegar DENTRO de la molécula.
 //!
-//! Frontera de hoy, y ya es UNA sola causa geométrica en dos sabores:
-//! `Molecule(NotConvex)`. Con `turn: 0.0` en las estrellas de 7 y 8 —el stub de
-//! borde cae SOBRE el lado que parte y mete una esquina de 180°— y con giro
-//! NEGATIVO en el árbol con espina, que es un vértice reflejo de verdad: un
-//! polígono activo no convexo, o sea la fractura de Lang (§5.2), sin implementar.
+//! **8.14** — de las dos causas que quedaban, la del vértice de 180° ha
+//! desaparecido: `molecule::check_convex` exigía convexidad ESTRICTA con el
+//! argumento de que un giro nulo «no define bisectriz», y eso es falso —la
+//! bisectriz interior es la perpendicular al lado y el barrido queda en su punto
+//! más estable. Lo produce el propio pipeline (el stub colineal con que `design`
+//! parte un lado con holgura), así que se estaba rechazando la reparación que el
+//! diseño acababa de hacer. Medido antes de tocarlo: los polígonos con giro nulo
+//! pasan por `universal_molecule` ENTERA, gate incluido.
+//!
+//! Frontera de hoy: los `NotConvex` que quedan tienen giro NEGATIVO —vértices
+//! REFLEJOS de verdad, o sea polígonos activos no convexos: la fractura de Lang
+//! (§5.2), sin implementar— y son los que matan a las estrellas de 7 y 8 y al
+//! árbol con espina. La de 6 muere antes, en `EarsNotHonoured`.
 
 use engine::cp::CreaseAssignment;
 use engine::design::{active_polygons, design_from_tree, with_boundary_stubs, DesignError};
@@ -182,13 +190,14 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
 ///   papel CUADRADO — sus cuatro esquinas no son hojas de nadie. Llega a
 ///   ensamblar y muere con un pliegue colgante. Antes ni siquiera cerraba un
 ///   ciclo (`TooFewEdges`); lo que lo movió fue `tighten_free_leaves`.
-/// - **6, 7 y 8 puntas**: mueren ya DENTRO de la molécula, no antes.
-///   La de 6 en `EarsNotHonoured`: la coordinación pide una oreja en un lado que
-///   su molécula no puede servir, porque el 2-factor se resuelve sobre el grafo
-///   de adyacencia SIN mirar por dentro de cada barrido. Las de 7 y 8 en
-///   `NotConvex { turn: 0.0 }`: el stub de borde cae SOBRE el lado que parte, así
-///   que mete una esquina de 180°, que no es esquina. Es UNA sola causa
-///   geométrica y es la siguiente que toca.
+/// - **6 puntas**: `EarsNotHonoured`. La coordinación pide una oreja en un lado
+///   que su molécula no puede servir, porque el 2-factor se resuelve sobre el
+///   grafo de adyacencia SIN mirar por dentro de cada barrido.
+/// - **7 y 8 puntas**: `NotConvex` con giro NEGATIVO. Ya no es el vértice de
+///   180° del stub —ese dejó de ser causa cuando `check_convex` pasó a admitir
+///   el giro nulo, que era admisible desde siempre—, sino un vértice REFLEJO de
+///   verdad: un polígono activo no convexo. Es la fractura de Lang (§5.2), sin
+///   implementar, y es la misma causa que mata al árbol con espina.
 #[test]
 fn every_failure_names_its_exact_cause_instead_of_producing_a_bad_pattern() {
     // Cada caso es «cuántas puntas» y «qué causa se espera». El predicado va

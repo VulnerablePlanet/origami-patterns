@@ -566,29 +566,65 @@ fn un_poligono_no_convexo_se_rechaza_nombrando_la_convexidad_y_no_el_numero_de_l
     );
 }
 
-/// Un vértice de 180° tampoco es convexo ESTRICTO: no es una esquina y no define
-/// bisectriz. Se rechaza con el mismo error y con giro ~0, que es lo que es.
+/// Un vértice de 180° SÍ se admite, y este test fija por qué el criterio cambió.
+///
+/// Antes se rechazaba con el argumento de que «no es una esquina y no define
+/// bisectriz». La segunda mitad es falsa: en un giro de 180° la bisectriz
+/// interior es la perpendicular al lado, y la cinemática del barrido queda en su
+/// punto MÁS estable (`|v| = 1/sin(θ/2) = 1`, `cot(θ/2) = 0`).
+///
+/// Y no es un caso de laboratorio: lo produce el propio pipeline. `design` parte
+/// los lados del papel con holgura metiendo un stub COLINEAL entre las dos hojas
+/// vecinas, y ese stub es un nodo del árbol con un camino activo tenso a cada
+/// lado. Rechazarlo era rechazar la reparación que el diseño acababa de hacer.
+///
+/// El fixture es exactamente esa forma: `M` parte el lado `A→B` en dos tramos
+/// TENSOS, y el polígono `A, M, B, C` es convexo salvo por ese giro nulo.
 #[test]
-fn un_vertice_colineal_se_rechaza_por_no_ser_convexo_estricto() {
-    let flat = vec![
-        Point2::new(0.0, 0.0),
-        Point2::new(2.0, 0.0), // en medio del lado (0,0)–(4,0)
-        Point2::new(4.0, 0.0),
-        Point2::new(0.0, 3.0),
-    ];
-    let tree = star_345();
-    let err = active_polygon_check(&flat, &tree, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
-        .expect_err("un vértice de 180° no es convexo estricto");
-    match err {
-        MoleculeError::NotConvex { vertex, turn } => {
-            assert_eq!(vertex, 1);
-            assert!(
-                turn.abs() < 1e-9,
-                "el giro de un vértice colineal es ~0: {turn}"
-            );
-        }
-        otro => panic!("se esperaba NotConvex, salió {otro:?}"),
-    }
+fn un_vertice_colineal_es_una_esquina_valida_de_180_grados() {
+    // Árbol: centro 4 con cuatro puntas — A=3, M=0.5, B=3, C=1.
+    let tree = Tree::new(
+        5,
+        &[
+            TreeEdge::new(4, 0, 3.0),
+            TreeEdge::new(4, 1, 0.5),
+            TreeEdge::new(4, 2, 3.0),
+            TreeEdge::new(4, 3, 1.0),
+        ],
+    )
+    .expect("arbol valido");
+
+    // |A−M| = |M−B| = 3.5 (tensos), |B−C| = |C−A| = 4 (tensos).
+    // Holgura donde debe haberla: |A−B| = 7 ≥ 6 y |M−C| = √3.75 ≈ 1.94 ≥ 1.5.
+    let a = Point2::new(0.0, 0.0);
+    let m = Point2::new(3.5, 0.0);
+    let b = Point2::new(7.0, 0.0);
+    let c = Point2::new(3.5, 3.75_f64.sqrt());
+    let polygon = vec![a, m, b, c];
+
+    active_polygon_check(&polygon, &tree, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect("un vertice de 180 grados con dos caminos tensos es valido");
+
+    // Y no se queda en la hipótesis: el barrido lo digiere y devuelve un patrón,
+    // gate de plano-plegabilidad local incluido (lo aplica `universal_molecule`).
+    let cp = universal_molecule(&polygon, &tree, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect("la molecula rellena el poligono con el vertice de 180 grados");
+    assert!(
+        !cp.creases.is_empty() && !cp.faces.is_empty(),
+        "el patron no puede salir vacio: {cp:?}"
+    );
+
+    // Lo que NO cambia: el giro NEGATIVO sigue siendo un error, y de otra clase.
+    // Un vértice reflejo no es un caso difícil de esta construcción, es un caso
+    // de otra — la fractura de Lang (§5.2).
+    let reflex = vec![a, Point2::new(3.5, 0.5), b, c];
+    let err = active_polygon_check(&reflex, &tree, &[0, 1, 2, 3], 1.0, ACTIVE_TOL)
+        .expect_err("un vertice reflejo sigue rechazandose");
+    assert!(
+        matches!(err, MoleculeError::NotConvex { .. })
+            || matches!(err, MoleculeError::BoundaryPathNotActive { .. }),
+        "el reflejo debe morir por convexidad o por dejar de ser camino activo: {err:?}"
+    );
 }
 
 /// Un polígono CONVEXO válido de más de tres lados llega hasta el final de la

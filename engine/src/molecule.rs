@@ -314,12 +314,13 @@ pub enum MoleculeError {
     #[error("el polígono debe estar en orden antihorario (CCW); se recibió horario")]
     NotCounterClockwise,
     #[error(
-        "el vértice {vertex} no es un giro a la izquierda estricto (|sin θ| con \
-         signo = {turn}): la molécula universal exige un polígono ESTRICTAMENTE \
-         CONVEXO. Un vértice reflejo (giro negativo) no es un caso difícil de esta \
-         construcción, es un caso de otra: Lang FRACTURA los polígonos no convexos \
-         (§5.2). Un vértice de 180° (giro nulo) no es una esquina y no define \
-         bisectriz"
+        "el vértice {vertex} gira a la DERECHA (|sin θ| con signo = {turn}): la \
+         molécula universal exige un polígono convexo. Un vértice reflejo no es un \
+         caso difícil de esta construcción, es un caso de otra: Lang FRACTURA los \
+         polígonos no convexos (§5.2). El giro NULO —un vértice de 180°— sí se \
+         admite: su bisectriz interior es la perpendicular al lado y el barrido \
+         queda en su punto más estable; lo produce el propio pipeline al partir un \
+         lado del papel con un stub colineal"
     )]
     NotConvex { vertex: usize, turn: f64 },
     #[error(
@@ -565,8 +566,34 @@ fn check_geometry(polygon: &[Point2<f64>]) -> Result<(), MoleculeError> {
     check_convex(polygon)
 }
 
-/// Convexidad estricta + giro total 2π. Ver la nota "Por qué la convexidad basta
+/// Convexidad + giro total 2π. Ver la nota "Por qué la convexidad basta
 /// para la simplicidad" de [`active_polygon_check`].
+///
+/// # Por qué el giro NULO se admite, y el negativo no
+///
+/// Este criterio exigía convexidad ESTRICTA: rechazaba también los vértices de
+/// 180°, con el argumento de que «no son esquina y no definen bisectriz». La
+/// segunda mitad es falsa. En un giro de 180° la bisectriz interior está
+/// perfectamente definida —es la perpendicular al lado— y la cinemática del
+/// barrido queda en su punto MÁS estable: `|v| = 1/sin(θ/2) = 1` y
+/// `cot(θ/2) = cot(90°) = 0`. No hay nada mal condicionado.
+///
+/// Y no es un caso raro: lo produce el propio pipeline. [`crate::design`] parte
+/// los lados del papel con holgura metiendo un stub COLINEAL entre las dos hojas
+/// vecinas, y ese stub es un nodo del árbol con un camino activo tenso a cada
+/// lado. Rechazarlo era rechazar la reparación que el diseño acababa de hacer.
+///
+/// MEDIDO antes de tocarlo, sobre la estrella de 6 puntas: los dos polígonos con
+/// un vértice de 180° pasan por [`universal_molecule`] ENTERA y salen con 10
+/// vértices, 17 creases y 8 caras — incluido el gate de plano-plegabilidad local
+/// que la función se aplica a sí misma. El barrido no se rompe; lo único que
+/// rompía era este `if`. (Corrige una nota anterior del proyecto que daba por
+/// medido que «relajar la comprobación de la molécula rompe el barrido por
+/// dentro»: eso no se sostiene para el giro nulo.)
+///
+/// El giro NEGATIVO sigue siendo un error, y por un motivo distinto de grado: un
+/// vértice reflejo no es un caso difícil de esta construcción, es un caso de
+/// otra —la fractura de Lang (§5.2)—, y el mensaje lo dice.
 fn check_convex(polygon: &[Point2<f64>]) -> Result<(), MoleculeError> {
     let n = polygon.len();
     let mut turning = 0.0_f64;
@@ -584,7 +611,7 @@ fn check_convex(polygon: &[Point2<f64>]) -> Result<(), MoleculeError> {
             ));
         }
         let turn = cross2(&incoming, &outgoing) / scale;
-        if turn <= TURN_SIN_EPS {
+        if turn < -TURN_SIN_EPS {
             return Err(MoleculeError::NotConvex { vertex: i, turn });
         }
         turning += cross2(&incoming, &outgoing).atan2(incoming.dot(&outgoing));
