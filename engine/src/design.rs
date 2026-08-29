@@ -536,8 +536,25 @@ pub fn crease_pattern_from_tree(
         // sola bisagra: la molécula del otro lado no emitió su mitad. Espejarla
         // tampoco vale, y también está medido — cierra los grados 3 y traslada la
         // paridad a seis vértices de grado 5. Las dos moléculas que comparten un
-        // eje producen estructuras INCOMPATIBLES sobre él; el trabajo pendiente
-        // está ahí, aguas arriba de cualquier asignación.
+        // eje producen estructuras INCOMPATIBLES sobre él.
+        //
+        // Y LA CAUSA DE ESO, medida (`tests/ear_coordination_test.rs`): un
+        // polígono de k lados emite k−2 perpendiculares —correcto para una
+        // molécula AISLADA, porque en el nodo de colapso hay k crestas montaña y
+        // Maekawa pide k−2 valles— pero CUÁL de los k lados se lleva cada oreja
+        // lo decide un criterio LOCAL (`sweep_front`, terminal de punto: ordena
+        // las normales y se queda con las k−2 últimas). Al pegar, el lado
+        // compartido deja de ser borde: si una molécula pone oreja ahí y la otra
+        // no, ese punto queda de grado 3. El SITIO no está en duda —el pie cae
+        // exactamente sobre el nodo interno que el árbol predice para el eje, a
+        // 1e-12—; lo que falta es decidir QUIÉN lo emite, de acuerdo con el
+        // vecino.
+        //
+        // Con la elección coordinada la estrella de 5 SALE: de 3⁸ elecciones,
+        // 47 son coherentes, 34 dejan la paridad limpia, y sobre ellas hay 8
+        // asignaciones M/V de los ejes que pliegan localmente. Falta llevar eso
+        // a esta función: coordinar la oreja entre polígonos vecinos y resolver
+        // la M/V de los ejes.
         for crease in &cp.creases {
             let assignment = match crease.assignment {
                 crate::cp::CreaseAssignment::Mountain => SegmentAssignment::Mountain,
