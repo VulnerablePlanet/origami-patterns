@@ -21,8 +21,8 @@
 //! - Arrastre con botón izquierdo sobre el papel: nuevo trazo con la pluma
 //!   activa (preview YA SNAPEADA durante el arrastre — enseña exactamente lo
 //!   que se guardará; al soltar se añade). Desde 6.1 el snap es el motor
-//!   completo de `editor_core::snapping`: rejilla + extremos + puntos medios
-//!   + intersecciones + guías + ángulos de 22.5°, con indicador visual en el
+//!   completo de `editor_core::snapping`: rejilla + extremos + puntos medios +
+//!   intersecciones + guías + ángulos de 22.5°, con indicador visual en el
 //!   punto capturado cuando NO es rejilla.
 //! - `M` / `V` eligen la PLUMA activa (montaña roja / valle azul). Decisión
 //!   de UX: la pluma es más simple de explicar que "la tecla cambia el trazo
@@ -734,7 +734,6 @@ const RULER_DEAD_ZONE_RATIO: f64 = 0.02;
 /// mueve; soltarla fuera del papel la elimina. Mientras hay gesto de guía,
 /// las herramientas no ven el LMB (reclamo del puntero).
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 pub fn editor_guide_input(
     mode: Res<EditorModeRes>,
     transition: Res<ViewTransitionRes>,
@@ -1419,11 +1418,14 @@ fn draw_snap_config(document: &EditorDocument, ctrl: bool) -> SnapConfig {
 /// extremo por [`snapping::snap_drag_end`] (con snap angular). `None` si
 /// soltarlo ahora sería degenerado. Devuelve también el [`SnapKind`] del
 /// extremo para el indicador visual del preview.
+/// Un trazo ya snapeado: sus dos extremos y QUE lo capturo.
+type SnappedStroke = ((f64, f64), (f64, f64), SnapKind);
+
 fn snapped_stroke(
     document: &EditorDocument,
     g: DrawGesture,
     ctrl: bool,
-) -> Option<((f64, f64), (f64, f64), SnapKind)> {
+) -> Option<SnappedStroke> {
     let cfg = draw_snap_config(document, ctrl);
     let start = snapping::snap_point(document, g.start, &cfg).point;
     let end = snapping::snap_drag_end(document, start, g.current, &cfg);
@@ -1433,6 +1435,9 @@ fn snapped_stroke(
 /// Cambia la herramienta activa (`S`/`D`, o los botones — mismo camino vía
 /// `UiActionMsg`, contrato de 4.4). Cambiar de herramienta aborta el gesto
 /// de la otra (sin estados a medio morir).
+// Sistema de Bevy: cada argumento es un recurso que inyecta el planificador,
+// no un parametro que nadie tenga que pasar a mano.
+#[allow(clippy::too_many_arguments)]
 pub fn editor_tool_switch(
     mode: Res<EditorModeRes>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -2335,6 +2340,8 @@ pub fn editor_visibility(
 /// esférico por vértice interior (verde discreto = checks locales OK, rojo =
 /// viola Kawasaki, naranja = viola Maekawa) y contorno ámbar si el trazado no
 /// planariza todavía.
+// Sistema de Bevy: ver la nota de `editor_tool_switch`.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_editor(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,

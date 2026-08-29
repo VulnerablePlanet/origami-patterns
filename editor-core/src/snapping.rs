@@ -195,7 +195,9 @@ fn quantize_along_edge(
     }
     let steps = doc.grid_steps();
     let step = steps.vertical.or(steps.horizontal)?;
-    if !(step > 0.0) {
+    // Equivale a `!(step > 0.0)` pero deja el NaN a la vista en vez de
+    // esconderlo detras de una negacion: un paso de rejilla NaN no sirve.
+    if step <= 0.0 || step.is_nan() {
         return None;
     }
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);

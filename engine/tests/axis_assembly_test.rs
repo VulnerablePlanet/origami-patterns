@@ -50,6 +50,10 @@ use engine::planar::{self, Segment, SegmentAssignment};
 use engine::tree::{Tree, TreeEdge};
 use nalgebra::Point2;
 
+/// Un eje interior, por sus dos extremos. Con nombre porque aparece en firmas
+/// y en declaraciones, y el par desnudo no dice qué es.
+type Axis = (Point2<f64>, Point2<f64>);
+
 const PAPER: f64 = 2.0;
 const TOL: f64 = 1e-6;
 
@@ -72,7 +76,7 @@ fn fold_degree(cp: &CreasePattern, v: usize) -> usize {
 
 /// El ensamblado que hoy NO se hace: las moléculas MÁS los ejes interiores.
 /// Devuelve el CP y las rectas de esos ejes.
-fn assemble_with_axes() -> (CreasePattern, Vec<(Point2<f64>, Point2<f64>)>) {
+fn assemble_with_axes() -> (CreasePattern, Vec<Axis>) {
     let tree = star(5, 0.5);
     let paper = SquarePaper::new(PAPER).expect("papel valido");
     let pack = packing_search(&tree, &paper, &SearchOptions::default()).expect("empaqueta");
@@ -97,7 +101,7 @@ fn assemble_with_axes() -> (CreasePattern, Vec<(Point2<f64>, Point2<f64>)>) {
         .copied()
         .zip(epos.iter().copied())
         .collect();
-    let mut axes: Vec<(Point2<f64>, Point2<f64>)> = sides
+    let mut axes: Vec<Axis> = sides
         .iter()
         .filter(|(_, &n)| n == 2)
         .map(|(&(a, b), _)| (pos_of[&a], pos_of[&b]))

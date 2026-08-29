@@ -153,7 +153,7 @@ fn miura_de_libro(cols: usize, rows: usize, objetivo: f64) -> CreasePattern {
         })
         .collect();
     let mut creases: Vec<Crease> = Vec::new();
-    let mut add = |a: usize, b: usize, asig: CreaseAssignment, cs: &mut Vec<Crease>| {
+    let add = |a: usize, b: usize, asig: CreaseAssignment, cs: &mut Vec<Crease>| {
         let ang = match asig {
             CreaseAssignment::Mountain => -objetivo,
             CreaseAssignment::Valley => objetivo,

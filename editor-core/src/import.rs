@@ -289,9 +289,14 @@ mod tests {
     /// ORDEN de vértices/creases que cada camino produzca: multiconjunto de
     /// creases como (extremos ordenados lexicográficamente, asignación),
     /// redondeado a 1e-9, más el multiconjunto de posiciones de vértices.
-    fn canonical(cp: &CreasePattern) -> (Vec<((i64, i64), (i64, i64), u8)>, Vec<(i64, i64)>, usize) {
+    /// Un punto del papel cuantizado a la rejilla de comparacion.
+    type Q = (i64, i64);
+    /// Una crease canonica: sus dos extremos cuantizados y su asignacion.
+    type QCrease = (Q, Q, u8);
+
+    fn canonical(cp: &CreasePattern) -> (Vec<QCrease>, Vec<Q>, usize) {
         let q = |v: f64| (v / 1e-9).round() as i64;
-        let mut creases: Vec<((i64, i64), (i64, i64), u8)> = cp
+        let mut creases: Vec<QCrease> = cp
             .creases
             .iter()
             .map(|c| {

@@ -941,9 +941,11 @@ fn apply_cuts(mut cp: CreasePattern) -> Result<CreasePattern, PlanarError> {
 
     // Duplicación de vértices: (cara, vértice original) → vértice final.
     let mut remap: HashMap<(usize, usize), usize> = HashMap::new();
-    let original_vertex_count = cp.vertices.len();
-    for v in 0..original_vertex_count {
-        let touches_cut = vertex_creases[v]
+    // Se recorre `vertex_creases`, no un contador: su longitud ES el número de
+    // vértices ORIGINALES, y el bucle añade vértices a `cp` sobre la marcha. Con
+    // un rango habría que recordar no pasarse; así el tipo lo impide.
+    for (v, creases) in vertex_creases.iter().enumerate() {
+        let touches_cut = creases
             .iter()
             .any(|&ci| cp.creases[ci].assignment == CreaseAssignment::Cut);
         if !touches_cut {
@@ -963,14 +965,14 @@ fn apply_cuts(mut cp: CreasePattern) -> Result<CreasePattern, PlanarError> {
         let idx_of: HashMap<usize, usize> =
             incident_faces.iter().enumerate().map(|(i, &f)| (f, i)).collect();
         let mut parent: Vec<usize> = (0..incident_faces.len()).collect();
-        fn find(parent: &mut Vec<usize>, mut a: usize) -> usize {
+        fn find(parent: &mut [usize], mut a: usize) -> usize {
             while parent[a] != a {
                 parent[a] = parent[parent[a]];
                 a = parent[a];
             }
             a
         }
-        for &ci in &vertex_creases[v] {
+        for &ci in creases {
             if cp.creases[ci].assignment == CreaseAssignment::Cut {
                 continue;
             }

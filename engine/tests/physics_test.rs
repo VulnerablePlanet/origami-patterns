@@ -1434,14 +1434,18 @@ fn an_impossible_assignment_still_terminates() {
 // que no era ruido visual sino esto: la forma dependía del HISTORIAL y no de
 // dónde estaba el mando.
 
+/// Las formas de un recorrido del mando: una por paso, cada una con la posicion
+/// de todos los vertices.
+type Recorrido = Vec<Vec<Point3<f64>>>;
+
 /// Recorre el mando de 0 a 1 y de vuelta a 0, guardando la forma en cada punto.
-fn round_trip(cp: &CreasePattern, pasos: usize) -> (Vec<Vec<Point3<f64>>>, Vec<Vec<Point3<f64>>>) {
+fn round_trip(cp: &CreasePattern, pasos: usize) -> (Recorrido, Recorrido) {
     use engine::physics::PhysicsSession;
     let mut s =
         PhysicsSession::folded_from_pattern(cp, &PhysicsParams::default(), Material::default())
             .unwrap();
     // El bucle del visor, tal cual: pregunta si está asentada antes de cada paso.
-    let mut avanza = |s: &mut PhysicsSession, p: f64| {
+    let avanza = |s: &mut PhysicsSession, p: f64| {
         s.set_fold_progress(p);
         for _ in 0..96 {
             if s.is_settled() {

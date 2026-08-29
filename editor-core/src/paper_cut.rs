@@ -183,8 +183,7 @@ pub fn split_outline(outline: &[Point], a: Point, b: Point) -> Result<Halves, Cu
     let mut crossings = 0usize;
     let mut last = 0i32;
     let mut first = 0i32;
-    for i in 0..n {
-        let s = sides[i];
+    for &s in sides.iter().take(n) {
         if s != 0 {
             if last != 0 && s != last {
                 crossings += 1;
@@ -232,6 +231,77 @@ pub fn split_outline(outline: &[Point], a: Point, b: Point) -> Result<Halves, Cu
         return Err(CutError::DegenerateResult);
     }
     Ok(Halves { left, right })
+}
+
+/// Recorta el segmento `a→b` al interior del contorno, o `None` si no queda
+/// nada dentro.
+///
+/// # Para qué
+///
+/// Para que la tijera se lleve lo que hay dibujado en el trozo que corta. Antes
+/// del corte solo se recortaba la geometría a la CAJA ENVOLVENTE del papel
+/// nuevo, así que los trazos del pedazo eliminado se quedaban flotando fuera del
+/// contorno: se veían, estorbaban y llegaban al plegado como pliegues que ya no
+/// existen sobre papel que ya no existe.
+///
+/// La política de «nunca se borra geometría al cambiar el papel» sigue en pie
+/// para REDIMENSIONAR —ahí encoger y volver a agrandar debe recuperar el
+/// dibujo—, pero un CORTE no es un redimensionado: es una tijera, y lo que
+/// separa no vuelve.
+///
+/// # Convexidad
+///
+/// Se recorta por semiplanos (Cyrus–Beck), lo que exige contorno CONVEXO. Lo es
+/// por construcción: el papel nace rectangular y [`split_outline`] parte con una
+/// recta, y cortar un convexo por una recta da dos convexos.
+pub fn clip_segment(outline: &[Point], a: Point, b: Point) -> Option<(Point, Point)> {
+    if outline.len() < 3 {
+        return None;
+    }
+    // El signo del área da el devanado, y de él sale hacia dónde mira la normal
+    // exterior de cada lado.
+    let sentido = if signed_area(outline) >= 0.0 { 1.0 } else { -1.0 };
+    let d = (b.0 - a.0, b.1 - a.1);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    // Tolerancia relativa al tamaño del papel: un trazo apoyado EN el borde
+    // pertenece al papel y no debe desaparecer por un error de redondeo.
+    let escala = outline
+        .iter()
+        .fold(0.0_f64, |m, p| m.max(p.0.abs()).max(p.1.abs()))
+        .max(1.0);
+    let eps = escala * 1e-9;
+    for i in 0..outline.len() {
+        let p = outline[i];
+        let q = outline[(i + 1) % outline.len()];
+        let lado = (q.0 - p.0, q.1 - p.1);
+        // Normal EXTERIOR del lado, orientada con el devanado.
+        let n = (lado.1 * sentido, -lado.0 * sentido);
+        let denom = n.0 * d.0 + n.1 * d.1;
+        let num = n.0 * (a.0 - p.0) + n.1 * (a.1 - p.1);
+        if denom.abs() <= f64::EPSILON {
+            // Paralelo al lado: o está dentro del semiplano o no está en absoluto.
+            if num > eps {
+                return None;
+            }
+            continue;
+        }
+        let t = -num / denom;
+        if denom < 0.0 {
+            t0 = t0.max(t); // entra
+        } else {
+            t1 = t1.min(t); // sale
+        }
+        if t0 > t1 {
+            return None;
+        }
+    }
+    let punto = |t: f64| (a.0 + d.0 * t, a.1 + d.1 * t);
+    let (i, f) = (punto(t0), punto(t1));
+    // Lo que queda dentro tiene que ser un segmento, no un punto.
+    if (f.0 - i.0).hypot(f.1 - i.1) <= eps {
+        return None;
+    }
+    Some((i, f))
 }
 
 #[cfg(test)]
@@ -340,75 +410,4 @@ mod tests {
             "rozar el borde no parte el papel, fue {err:?}"
         );
     }
-}
-
-/// Recorta el segmento `a→b` al interior del contorno, o `None` si no queda
-/// nada dentro.
-///
-/// # Para qué
-///
-/// Para que la tijera se lleve lo que hay dibujado en el trozo que corta. Antes
-/// del corte solo se recortaba la geometría a la CAJA ENVOLVENTE del papel
-/// nuevo, así que los trazos del pedazo eliminado se quedaban flotando fuera del
-/// contorno: se veían, estorbaban y llegaban al plegado como pliegues que ya no
-/// existen sobre papel que ya no existe.
-///
-/// La política de «nunca se borra geometría al cambiar el papel» sigue en pie
-/// para REDIMENSIONAR —ahí encoger y volver a agrandar debe recuperar el
-/// dibujo—, pero un CORTE no es un redimensionado: es una tijera, y lo que
-/// separa no vuelve.
-///
-/// # Convexidad
-///
-/// Se recorta por semiplanos (Cyrus–Beck), lo que exige contorno CONVEXO. Lo es
-/// por construcción: el papel nace rectangular y [`split_outline`] parte con una
-/// recta, y cortar un convexo por una recta da dos convexos.
-pub fn clip_segment(outline: &[Point], a: Point, b: Point) -> Option<(Point, Point)> {
-    if outline.len() < 3 {
-        return None;
-    }
-    // El signo del área da el devanado, y de él sale hacia dónde mira la normal
-    // exterior de cada lado.
-    let sentido = if signed_area(outline) >= 0.0 { 1.0 } else { -1.0 };
-    let d = (b.0 - a.0, b.1 - a.1);
-    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
-    // Tolerancia relativa al tamaño del papel: un trazo apoyado EN el borde
-    // pertenece al papel y no debe desaparecer por un error de redondeo.
-    let escala = outline
-        .iter()
-        .fold(0.0_f64, |m, p| m.max(p.0.abs()).max(p.1.abs()))
-        .max(1.0);
-    let eps = escala * 1e-9;
-    for i in 0..outline.len() {
-        let p = outline[i];
-        let q = outline[(i + 1) % outline.len()];
-        let lado = (q.0 - p.0, q.1 - p.1);
-        // Normal EXTERIOR del lado, orientada con el devanado.
-        let n = (lado.1 * sentido, -lado.0 * sentido);
-        let denom = n.0 * d.0 + n.1 * d.1;
-        let num = n.0 * (a.0 - p.0) + n.1 * (a.1 - p.1);
-        if denom.abs() <= f64::EPSILON {
-            // Paralelo al lado: o está dentro del semiplano o no está en absoluto.
-            if num > eps {
-                return None;
-            }
-            continue;
-        }
-        let t = -num / denom;
-        if denom < 0.0 {
-            t0 = t0.max(t); // entra
-        } else {
-            t1 = t1.min(t); // sale
-        }
-        if t0 > t1 {
-            return None;
-        }
-    }
-    let punto = |t: f64| (a.0 + d.0 * t, a.1 + d.1 * t);
-    let (i, f) = (punto(t0), punto(t1));
-    // Lo que queda dentro tiene que ser un segmento, no un punto.
-    if (f.0 - i.0).hypot(f.1 - i.1) <= eps {
-        return None;
-    }
-    Some((i, f))
 }

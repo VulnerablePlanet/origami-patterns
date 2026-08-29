@@ -1009,6 +1009,8 @@ fn consume_inference_response(
 /// gate que el resto de la entrada de teclado de plegado). Una pausa MANUAL
 /// (el usuario detiene una reproducción en curso) cuenta como gesto
 /// completado a efectos de historial, igual que soltar el slider o el gizmo.
+// Sistema de Bevy: cada argumento es un recurso inyectado por el planificador.
+#[allow(clippy::too_many_arguments)]
 fn fold_animation_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageReader<UiActionMsg>,

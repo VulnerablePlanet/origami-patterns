@@ -445,8 +445,8 @@ fn folded_grid(n: usize) -> (engine::ccd::CollisionMesh, Vec<Point3<f64>>, Vec<P
         }
     }
     let mut creases = Vec::new();
-    let mut add = |a: usize, b: usize, borde: bool, creases: &mut Vec<Crease>| {
-        let montana = (a + b) % 4 == 0;
+    let add = |a: usize, b: usize, borde: bool, creases: &mut Vec<Crease>| {
+        let montana = (a + b).is_multiple_of(4);
         creases.push(Crease {
             v0: a,
             v1: b,

@@ -148,16 +148,10 @@ impl DesignStage {
 /// Volviendo de 3D hay que saber si estabas describiendo la forma o ajustando
 /// pliegues, y sin guardarlo el usuario aterriza siempre en el mismo sitio y
 /// pierde el suyo.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct StageFlow {
     current: DesignStage,
     last_editor: DesignStage,
-}
-
-impl Default for StageFlow {
-    fn default() -> Self {
-        StageFlow { current: DesignStage::default(), last_editor: DesignStage::default() }
-    }
 }
 
 impl StageFlow {

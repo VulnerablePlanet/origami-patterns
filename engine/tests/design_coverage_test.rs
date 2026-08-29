@@ -180,7 +180,10 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
 ///   encuentra `packing_search` no es «bien formado» en el sentido de Lang.
 #[test]
 fn every_failure_names_its_exact_cause_instead_of_producing_a_bad_pattern() {
-    let cases: [(usize, fn(&DesignError) -> bool); 4] = [
+    // Cada caso es «cuántas puntas» y «qué causa se espera». El predicado va
+    // como `fn` y no como closure para que la tabla siga siendo un dato.
+    type Case = (usize, fn(&DesignError) -> bool);
+    let cases: [Case; 4] = [
         (3, |e| matches!(e, DesignError::Faces(FaceError::TooFewEdges(_)))),
         (6, |e| matches!(e, DesignError::Molecule(_))),
         (7, |e| matches!(e, DesignError::Faces(FaceError::DanglingVertex(_)))),

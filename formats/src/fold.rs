@@ -156,7 +156,12 @@ mod tests {
     use super::*;
     use engine::planar::{planarize, Segment, SegmentAssignment};
 
-    fn canonical(cp: &CreasePattern) -> (Vec<((i64, i64), (i64, i64), u8)>, usize) {
+    /// Un punto cuantizado a la rejilla de comparacion.
+    type Q = (i64, i64);
+    /// Una crease canonica: sus dos extremos cuantizados y su asignacion.
+    type QCrease = (Q, Q, u8);
+
+    fn canonical(cp: &CreasePattern) -> (Vec<QCrease>, usize) {
         let q = |v: f64| (v / 1e-9).round() as i64;
         let mut cs: Vec<_> = cp
             .creases

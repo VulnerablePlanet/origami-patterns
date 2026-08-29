@@ -353,7 +353,10 @@ pub fn bar_hinge_solve(
     // por arriba disparándose— no sirve para medir el rango, y se vuelve a la
     // cruda: mejor un núcleo contaminado que uno medido sobre ruido.
     let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
-    if seed_amplitude < SEED_FOLD * 0.1 || seed_amplitude > SEED_MAX_ANGLE {
+    // El rango es cerrado por los dos lados a propósito, y `seed_amplitude`
+    // nunca es NaN: sale de `fold(0.0, f64::max)`, y `f64::max` devuelve el otro
+    // operando ante un NaN, así que el acumulador arranca y se queda en números.
+    if !(SEED_FOLD * 0.1..=SEED_MAX_ANGLE).contains(&seed_amplitude) {
         seed = raw_seed;
     }
 

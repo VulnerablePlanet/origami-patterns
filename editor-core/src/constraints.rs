@@ -163,8 +163,11 @@ impl VarMap {
         let mut order = Vec::new();
         for c in constraints {
             for id in c.referenced_elements() {
-                if !base.contains_key(&id) {
-                    base.insert(id, order.len() * 4);
+                // `entry` en vez de `contains_key` + `insert`: una sola
+                // busqueda, y el orden de `order` sigue siendo el de primera
+                // aparicion, que es lo que fija el indice de cada variable.
+                if let std::collections::hash_map::Entry::Vacant(hueco) = base.entry(id) {
+                    hueco.insert(order.len() * 4);
                     order.push(id);
                 }
             }
@@ -428,7 +431,10 @@ mod tests {
     use super::*;
     use engine::planar::SegmentAssignment;
 
-    fn doc_with(segs: &[((f64, f64), (f64, f64))]) -> (EditorDocument, Vec<ElementId>) {
+    /// Un segmento del test por sus dos extremos.
+    type Seg = ((f64, f64), (f64, f64));
+
+    fn doc_with(segs: &[Seg]) -> (EditorDocument, Vec<ElementId>) {
         let mut d = EditorDocument::new(4.0, 8).unwrap();
         let ids = segs
             .iter()
