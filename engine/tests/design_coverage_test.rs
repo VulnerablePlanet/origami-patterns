@@ -30,8 +30,13 @@
 //! polígono como borde, y los lados interiores —que son caminos activos, o sea
 //! pliegues axiales de verdad— se pierden al acumular. Asignarles montaña o
 //! valle a ojo está medido y NO vale: da 6 violaciones de Kawasaki y 7 de
-//! plano-plegabilidad. La asignación de los ejes entre moléculas adyacentes es
-//! la siguiente pieza, y es otro algoritmo.
+//! plano-plegabilidad.
+//!
+//! CORRECCIÓN: este comentario concluía que «la asignación de los ejes es la
+//! siguiente pieza». No lo es. La búsqueda exhaustiva de asignaciones (2⁸ por
+//! eje, 2¹⁴ por segmento) da CERO válidas, porque el ensamblado deja seis
+//! vértices interiores de GRADO 3 y ningún color arregla una paridad impar.
+//! El detalle, con su medición, está en `axis_assembly_test.rs`.
 
 use engine::design::{active_polygons, design_from_tree, with_boundary_stubs, DesignError};
 use engine::faces::FaceError;

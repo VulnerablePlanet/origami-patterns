@@ -458,9 +458,11 @@ pub fn active_polygons(
 /// - **El hueco principal está en esta misma función**, no en [`active_polygons`]:
 ///   `universal_molecule` devuelve los lados de su polígono como borde, y aquí se
 ///   descartan. Los lados interiores son caminos activos —pliegues axiales de
-///   verdad— y al perderlos lo que colgaba de ellos queda suelto. Ver la nota del
-///   bucle: inventarles la asignación está medido y produce un patrón que NO
-///   pliega.
+///   verdad— y al perderlos lo que colgaba de ellos queda suelto. Pero reponerlos
+///   NO basta, y lo que falta ya no es su asignación M/V: con los ejes puestos el
+///   CP planariza entero y se rompe por PARIDAD — seis vértices interiores de
+///   grado 3, inmunes a cualquier color. Medido en `tests/axis_assembly_test.rs`,
+///   que refuta el diagnóstico anterior con la búsqueda exhaustiva.
 /// - Hay empaquetados que no son «bien formados» en el sentido de Lang: las
 ///   estrellas de 7 y 8 y el árbol con espina dejan puntas que no llegan a ser
 ///   esquina de ningún polígono activo. Eso lo denuncia [`crate::faces`] con
@@ -521,10 +523,21 @@ pub fn crease_pattern_from_tree(
         // peor resultado posible — un patrón que parece bueno y no pliega—, así
         // que se prefiere el fallo ruidoso.
         //
-        // La pieza que falta es la ASIGNACIÓN DE LOS EJES entre moléculas
-        // adyacentes: en Lang los caminos activos interiores son pliegues axiales
-        // y su montaña/valle lo fija la estructura de las dos moléculas que
-        // comparten el eje, no una elección. Es otro algoritmo, y va aparte.
+        // CORRECCIÓN (ver `tests/axis_assembly_test.rs`). Este comentario decía
+        // que la pieza que falta es la ASIGNACIÓN M/V de esos ejes. Es FALSO, y
+        // lo refuta una búsqueda exhaustiva: 2⁸ = 256 asignaciones con un color
+        // por eje, y 2¹⁴ = 16 384 con un color por SEGMENTO axial, dan CERO
+        // candidatos válidos y siempre el mismo mínimo de 6 violaciones.
+        //
+        // La causa no es de color, es de GRADO: al pegar las moléculas quedan
+        // seis vértices interiores de grado 3, y un vértice interior de grado
+        // impar no pliega plano nunca (Maekawa pediría |M − V| = 2 con M + V = 3).
+        // Cada uno está sobre un eje interior con sus dos tramos axiales y UNA
+        // sola bisagra: la molécula del otro lado no emitió su mitad. Espejarla
+        // tampoco vale, y también está medido — cierra los grados 3 y traslada la
+        // paridad a seis vértices de grado 5. Las dos moléculas que comparten un
+        // eje producen estructuras INCOMPATIBLES sobre él; el trabajo pendiente
+        // está ahí, aguas arriba de cualquier asignación.
         for crease in &cp.creases {
             let assignment = match crease.assignment {
                 crate::cp::CreaseAssignment::Mountain => SegmentAssignment::Mountain,
