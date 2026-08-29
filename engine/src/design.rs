@@ -35,7 +35,7 @@
 use crate::cp::CreasePattern;
 use crate::planar::{self, Segment, SegmentAssignment};
 use crate::tree::{NodeId, Tree, TreeConditionFailure};
-use nalgebra::Point2;
+use nalgebra::{Point2, Vector2};
 
 /// Tolerancia relativa para reconocer que una esquina de una cara ES una hoja.
 /// Las posiciones vienen del mismo cálculo, así que la coincidencia es exacta
@@ -85,6 +85,21 @@ pub enum DesignError {
     /// de Lang §5.2 no está implementada. Sale como error en vez de como un CP
     /// silenciosamente malo.
     Molecule(String),
+    /// No existe ninguna elección de orejas COHERENTE: no se puede repartir las
+    /// perpendiculares de forma que los dos dueños de cada camino activo
+    /// interior coincidan. Cada polígono debe dejar exactamente DOS de sus lados
+    /// sin oreja (Maekawa: `k` crestas montaña admiten `k − 2` valles), así que
+    /// la elección es un 2-factor del grafo de adyacencia de polígonos, y no
+    /// todo grafo lo tiene.
+    NoCoherentEarChoice,
+    /// Los tramos axiales cuya montaña/valle hay que decidir son más de los que
+    /// el barrido exhaustivo admite. El tope está declarado en
+    /// [`MAX_AXIAL_UNKNOWNS`] por la misma doctrina que
+    /// `layer_order::MAX_FACES_EXACT`: colgarse no es «nunca falla».
+    TooManyAxialUnknowns { count: usize, limit: usize },
+    /// Ninguna asignación de los ejes hace que el patrón pliegue localmente, con
+    /// ninguna de las elecciones de oreja probadas.
+    NoFoldableAxialAssignment,
 }
 
 impl std::fmt::Display for DesignError {
@@ -104,6 +119,22 @@ impl std::fmt::Display for DesignError {
             DesignError::NoActivePolygons => {
                 write!(f, "el grafo de caminos activos no encierra ninguna región del papel")
             }
+            DesignError::NoCoherentEarChoice => write!(
+                f,
+                "las regiones del papel no se pueden repartir los pliegues de bisagra: cada \
+                 una necesita dejar exactamente dos de sus lados sin bisagra y las vecinas \
+                 tienen que coincidir en los lados que comparten"
+            ),
+            DesignError::TooManyAxialUnknowns { count, limit } => write!(
+                f,
+                "hay {count} tramos por decidir sobre los tramos tensos y el máximo que se \
+                 explora es {limit}: el modelo es demasiado complejo para resolverlo de un tirón"
+            ),
+            DesignError::NoFoldableAxialAssignment => write!(
+                f,
+                "no se encontró forma de plegar los tramos tensos que junte las regiones sin \
+                 romper los teoremas en algún vértice"
+            ),
             // Este `Display` cruza una FRONTERA: el cliente lo enseña tal cual a
             // quien acaba de dibujar un muñeco de palos. `FaceError` habla de
             // vértices y aristas —el vocabulario correcto DENTRO de `faces`— y
@@ -433,6 +464,226 @@ pub fn active_polygons(
         .collect())
 }
 
+/// Cuántas elecciones de orejas coherentes se prueban antes de rendirse. No
+/// todas sirven: la coherencia es necesaria pero no suficiente (hay que llegar
+/// además a paridad limpia y a una asignación axial que pliegue), así que se
+/// prueban en orden hasta que una sale.
+pub const MAX_EAR_SOLUTIONS: usize = 64;
+
+/// Tope de tramos axiales cuya montaña/valle se decide por barrido exhaustivo.
+/// El límite se declara en el tipo y no se esconde — doctrina de
+/// `layer_order::MAX_FACES_EXACT` y `flat_fold::MAX_COUNT_DEGREE`: 2²⁰ ya es un
+/// millón de patrones que validar, y colgarse no es «nunca falla».
+pub const MAX_AXIAL_UNKNOWNS: usize = 20;
+
+/// Clave canónica de un lado de polígono activo: el par de nodos, ordenado. Dos
+/// polígonos vecinos nombran el MISMO lado con esta clave aunque lo recorran en
+/// sentidos opuestos, que es justo lo que hace falta para saber que lo comparten.
+fn side_key(poly: &ActivePolygon, k: usize) -> (NodeId, NodeId) {
+    let n = poly.nodes.len();
+    let (a, b) = (poly.nodes[k], poly.nodes[(k + 1) % n]);
+    (a.min(b), a.max(b))
+}
+
+/// Elecciones de OREJA coherentes entre polígonos vecinos.
+///
+/// # El problema, y por qué tiene esta forma
+///
+/// Cada polígono activo de `k` lados se lleva `k − 2` orejas: en el nodo de
+/// colapso de su molécula hay `k` crestas montaña y Maekawa (|M − V| = 2) admite
+/// exactamente `k − 2` valles. Dicho al revés —y esta es la forma útil— **cada
+/// polígono deja exactamente DOS de sus lados sin oreja**, tenga los lados que
+/// tenga.
+///
+/// Un lado INTERIOR pertenece a dos polígonos, y los dos tienen que decir lo
+/// mismo sobre él: si uno pone oreja y el otro no, el pie de esa bisagra queda
+/// de grado 3 y el patrón no pliega, se pinte como se pinte. Un lado de BORDE
+/// solo tiene un dueño y nadie le lleva la contraria.
+///
+/// Con eso, el problema es exactamente un **2-factor** del grafo cuyos vértices
+/// son los polígonos y cuyas aristas son los lados: elegir un subconjunto de
+/// lados —los que se quedan SIN oreja— que toque a cada polígono exactamente dos
+/// veces. No todo grafo tiene uno, y por eso esto devuelve una lista que puede
+/// venir vacía en vez de fingir una respuesta.
+///
+/// Se devuelven hasta `limit` soluciones porque la coherencia es NECESARIA pero
+/// no suficiente: medido sobre la estrella de 5, de 3⁸ = 6561 elecciones hay 47
+/// coherentes y solo 34 de ellas dejan además todos los grados interiores pares.
+/// Quien llama las prueba en orden.
+pub fn coherent_ear_choices(polys: &[ActivePolygon], limit: usize) -> Vec<Vec<Vec<usize>>> {
+    let mut decided: std::collections::BTreeMap<(NodeId, NodeId), bool> = Default::default();
+    let mut out = Vec::new();
+    earless_search(polys, 0, &mut decided, &mut out, limit);
+    out
+}
+
+/// Backtracking del 2-factor: `decided[lado] == true` significa «este lado se
+/// queda SIN oreja». Se recorre polígono a polígono; cada uno debe acabar con
+/// exactamente dos, contando los que ya fijó un vecino.
+fn earless_search(
+    polys: &[ActivePolygon],
+    i: usize,
+    decided: &mut std::collections::BTreeMap<(NodeId, NodeId), bool>,
+    out: &mut Vec<Vec<Vec<usize>>>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    if i == polys.len() {
+        // Traducción a lo que pide la molécula: los lados que SÍ llevan oreja.
+        let solution = polys
+            .iter()
+            .map(|poly| {
+                (0..poly.nodes.len())
+                    .filter(|&k| !decided[&side_key(poly, k)])
+                    .collect()
+            })
+            .collect();
+        out.push(solution);
+        return;
+    }
+
+    let poly = &polys[i];
+    let k = poly.nodes.len();
+    let mut fixed_earless = 0usize;
+    let mut open: Vec<usize> = Vec::new();
+    for s in 0..k {
+        match decided.get(&side_key(poly, s)) {
+            Some(true) => fixed_earless += 1,
+            Some(false) => {}
+            None => open.push(s),
+        }
+    }
+    if fixed_earless > 2 {
+        return; // un vecino ya le dejó demasiados lados pelados
+    }
+    let need = 2 - fixed_earless;
+    if need > open.len() {
+        return;
+    }
+
+    // Combinaciones de `need` lados abiertos, en orden lexicográfico creciente:
+    // el barrido es determinista y no depende de en qué orden lleguen.
+    let mut combo: Vec<usize> = (0..need).collect();
+    loop {
+        let picked: Vec<usize> = combo.iter().map(|&c| open[c]).collect();
+        let mut touched: Vec<(NodeId, NodeId)> = Vec::new();
+        for &s in &open {
+            let key = side_key(poly, s);
+            // Un lado puede repetirse dentro del MISMO polígono; entonces ya
+            // quedó decidido en esta misma vuelta y no se vuelve a tocar.
+            if decided.contains_key(&key) {
+                continue;
+            }
+            decided.insert(key, picked.contains(&s));
+            touched.push(key);
+        }
+        earless_search(polys, i + 1, decided, out, limit);
+        for key in touched {
+            decided.remove(&key);
+        }
+        if out.len() >= limit || need == 0 {
+            return;
+        }
+
+        // Siguiente combinación.
+        let mut c = need;
+        loop {
+            if c == 0 {
+                return;
+            }
+            c -= 1;
+            if combo[c] != c + open.len() - need {
+                combo[c] += 1;
+                for d in (c + 1)..need {
+                    combo[d] = combo[d - 1] + 1;
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Los creases del CP que caen sobre uno de los ejes interiores: las incógnitas
+/// de montaña/valle que el ensamblado tiene que resolver.
+fn axial_creases(
+    cp: &CreasePattern,
+    axes: &[(Point2<f64>, Point2<f64>)],
+    tolerance: f64,
+) -> Vec<usize> {
+    (0..cp.creases.len())
+        .filter(|&ci| {
+            let c = &cp.creases[ci];
+            if matches!(
+                c.assignment,
+                crate::cp::CreaseAssignment::Border | crate::cp::CreaseAssignment::Flat
+            ) {
+                return false;
+            }
+            let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+            let mid = Point2::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+            axes.iter().any(|(u, w)| {
+                let d = w - u;
+                let len2 = d.norm_squared();
+                if len2 <= tolerance * tolerance {
+                    return false;
+                }
+                let normal = Vector2::new(-d.y, d.x) / len2.sqrt();
+                (mid - u).dot(&normal).abs() <= tolerance && {
+                    let t = (mid - u).dot(&d) / len2;
+                    (-tolerance..=1.0 + tolerance).contains(&t)
+                }
+            })
+        })
+        .collect()
+}
+
+/// Decide la montaña/valle de los tramos axiales por barrido exhaustivo y
+/// devuelve el CP con esa asignación puesta.
+///
+/// El criterio de aceptación es la plano-plegabilidad LOCAL de todos los
+/// vértices interiores — el mismo gate que `universal_molecule` se aplica a sí
+/// misma. Es NECESARIA, no suficiente: el orden de capas global sigue siendo
+/// NP-duro y `layer_order::exact_layer_order` no llega a estos tamaños (su tope
+/// son 10 caras y aquí hay decenas). Lo que sale de aquí no promete plegado
+/// global; eso lo dice el validador de siempre, que tiene la última palabra.
+fn resolve_axial_assignment(
+    cp: &CreasePattern,
+    unknown: &[usize],
+    tolerance: f64,
+) -> Result<CreasePattern, DesignError> {
+    if unknown.len() > MAX_AXIAL_UNKNOWNS {
+        return Err(DesignError::TooManyAxialUnknowns {
+            count: unknown.len(),
+            limit: MAX_AXIAL_UNKNOWNS,
+        });
+    }
+    let mut work = cp.clone();
+    for mask in 0u32..(1u32 << unknown.len()) {
+        for (i, &ci) in unknown.iter().enumerate() {
+            let magnitude = work.creases[ci].target_fold_angle.abs();
+            // Convención del formato, la misma que pone `planar`: valle +,
+            // montaña −.
+            let (assignment, angle) = if mask >> i & 1 == 1 {
+                (crate::cp::CreaseAssignment::Mountain, -magnitude)
+            } else {
+                (crate::cp::CreaseAssignment::Valley, magnitude)
+            };
+            work.creases[ci].assignment = assignment;
+            work.creases[ci].target_fold_angle = angle;
+        }
+        let folds = (0..work.vertices.len()).all(|v| {
+            work.vertices[v].is_boundary
+                || crate::flat_fold::vertex_flat_foldable(&work, v, tolerance).is_ok()
+        });
+        if folds {
+            return Ok(work);
+        }
+    }
+    Err(DesignError::NoFoldableAxialAssignment)
+}
+
 /// Camino COMPLETO de diseño: de un árbol a un crease pattern plegable.
 ///
 /// `árbol → empaquetado → polígonos activos → molécula universal → CP`
@@ -495,13 +746,64 @@ pub fn crease_pattern_from_tree(
     let (tree, positions) = (&tree, &positions[..]);
 
     let polygons = active_polygons(tree, positions, scale, paper_size, tolerance)?;
+
+    // Los EJES INTERIORES: los lados que dos polígonos comparten. Son caminos
+    // activos —pliegues de verdad— y hay que emitirlos; los lados con un solo
+    // dueño son borde del papel y los repone `planarize`.
+    let mut owners: std::collections::BTreeMap<(NodeId, NodeId), Vec<(usize, usize)>> =
+        Default::default();
+    for (pi, poly) in polygons.iter().enumerate() {
+        for k in 0..poly.nodes.len() {
+            owners.entry(side_key(poly, k)).or_default().push((pi, k));
+        }
+    }
+    let axes: Vec<(Point2<f64>, Point2<f64>)> = owners
+        .values()
+        .filter(|o| o.len() == 2)
+        .map(|o| {
+            let (pi, k) = o[0];
+            let poly = &polygons[pi];
+            (poly.corners[k], poly.corners[(k + 1) % poly.corners.len()])
+        })
+        .collect();
+
+    // La COORDINACIÓN. Cada elección coherente se prueba entera —moléculas,
+    // ensamblado y asignación axial— porque la coherencia no basta: medido, de
+    // las 47 coherentes de la estrella de 5 solo 34 dejan la paridad limpia.
+    let choices = coherent_ear_choices(&polygons, MAX_EAR_SOLUTIONS);
+    if choices.is_empty() {
+        return Err(DesignError::NoCoherentEarChoice);
+    }
+    let mut last = DesignError::NoFoldableAxialAssignment;
+    for ears in &choices {
+        match assemble_molecules(&polygons, tree, ears, &axes, scale, paper_size, tolerance) {
+            Ok(cp) => return Ok(cp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// Pega las moléculas de todos los polígonos activos con UNA elección de orejas
+/// concreta, repone los ejes interiores y resuelve su montaña/valle.
+#[allow(clippy::too_many_arguments)]
+fn assemble_molecules(
+    polygons: &[ActivePolygon],
+    tree: &Tree,
+    ears: &[Vec<usize>],
+    axes: &[(Point2<f64>, Point2<f64>)],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Result<CreasePattern, DesignError> {
     let mut segments: Vec<Segment> = Vec::new();
-    for poly in &polygons {
-        let cp = crate::molecule::universal_molecule(
+    for (pi, poly) in polygons.iter().enumerate() {
+        let cp = crate::molecule::universal_molecule_with_ears(
             &poly.corners,
             tree,
             &poly.nodes,
             scale,
+            &ears[pi],
             tolerance,
         )
         .map_err(|e| DesignError::Molecule(format!("{e:?}")))?;
@@ -568,7 +870,17 @@ pub fn crease_pattern_from_tree(
             segments.push(Segment { p1: (a.x, a.y), p2: (b.x, b.y), assignment });
         }
     }
-    planar::planarize(paper_size, &segments).map_err(|e| DesignError::Planar(e.to_string()))
+    // Los ejes entran con un color PROVISIONAL: solo hace falta que existan para
+    // que el planarizador extraiga las caras. Quién es montaña y quién valle lo
+    // decide `resolve_axial_assignment` sobre el CP ya montado, que es donde se
+    // puede ver el vértice entero.
+    for (a, b) in axes {
+        segments.push(Segment::mountain((a.x, a.y), (b.x, b.y)));
+    }
+    let cp = planar::planarize(paper_size, &segments)
+        .map_err(|e| DesignError::Planar(e.to_string()))?;
+    let unknown = axial_creases(&cp, axes, tolerance);
+    resolve_axial_assignment(&cp, &unknown, tolerance)
 }
 
 /// El camino de diseño ENTERO, desde un árbol desnudo: busca el empaquetado,

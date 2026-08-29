@@ -16,33 +16,39 @@
 //! que solo pide «que falle» sigue verde cuando el fallo cambia de sitio, y
 //! entonces deja de medir nada.
 //!
-//! # Dónde está el hueco AHORA (8.11), que ya no es donde estaba
+//! # Cómo se movió la frontera, y adónde
 //!
-//! El hueco de 8.10 —«`active_polygons` exige que toda esquina de cara sea una
-//! hoja»— está CERRADO: el grafo se construye ahora solo con las hojas
+//! **8.10** — el hueco era que `active_polygons` exigía que toda esquina de cara
+//! fuese una hoja. CERRADO: el grafo se construye solo con las hojas
 //! (`design::active_polygons` sobre `faces::planar_faces`), así que toda esquina
-//! es una hoja por construcción y no hay nada que comprobar.
+//! lo es por construcción.
 //!
-//! El hueco se ha movido, y a un sitio más profundo. La estrella de 5 llega
-//! ahora hasta el final: sus 8 polígonos activos son correctos y la molécula los
-//! ACEPTA uno por uno (lo fija `the_five_pointed_star_now_yields_valid_active_polygons`).
-//! Lo que falta es PEGARLOS: `universal_molecule` devuelve los lados de su
-//! polígono como borde, y los lados interiores —que son caminos activos, o sea
-//! pliegues axiales de verdad— se pierden al acumular. Asignarles montaña o
-//! valle a ojo está medido y NO vale: da 6 violaciones de Kawasaki y 7 de
-//! plano-plegabilidad.
+//! **8.11** — el hueco pasó al ENSAMBLADO, y se diagnosticó como «falta la
+//! asignación M/V de los ejes interiores». Ese diagnóstico era FALSO, y lo
+//! refuta `axis_assembly_test.rs` con una búsqueda exhaustiva: 2⁸ por eje y 2¹⁴
+//! por segmento axial dan CERO asignaciones válidas, porque el defecto no es de
+//! color sino de GRADO — seis vértices interiores de grado 3, y ninguna
+//! asignación arregla una paridad impar.
 //!
-//! CORRECCIÓN: este comentario concluía que «la asignación de los ejes es la
-//! siguiente pieza». No lo es. La búsqueda exhaustiva de asignaciones (2⁸ por
-//! eje, 2¹⁴ por segmento) da CERO válidas, porque el ensamblado deja seis
-//! vértices interiores de GRADO 3 y ningún color arregla una paridad impar.
-//! El detalle, con su medición, está en `axis_assembly_test.rs`.
+//! **8.12** — la causa real: un polígono de `k` lados se lleva `k − 2` orejas
+//! (Maekawa en el nodo de colapso), pero CUÁLES lo decidía un criterio local. Al
+//! pegar, los dos dueños de cada camino activo interior tienen que coincidir.
+//! `design` coordina ahora esa elección —es un 2-factor del grafo de adyacencia
+//! de polígonos— y resuelve la M/V de los ejes sobre el CP ya montado. Con eso
+//! **la estrella de 5 sale adelante y pasa los teoremas**, que es el primer caso
+//! con varios polígonos activos que lo consigue. Ver `ear_coordination_test.rs`.
+//!
+//! Lo que queda es aguas arriba, en el EMPAQUETADO: las estrellas de 7 y 8 y el
+//! árbol con espina dejan hojas que no llegan a ser esquina de ningún polígono.
 
+use engine::cp::CreaseAssignment;
 use engine::design::{active_polygons, design_from_tree, with_boundary_stubs, DesignError};
+use engine::flat_fold::vertex_flat_foldable;
 use engine::faces::FaceError;
 use engine::molecule::active_polygon_check;
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
 use engine::tree::{Tree, TreeEdge};
+use engine::validate::{validate_crease_pattern, ValidationConfig};
 
 fn star(legs: usize, leg: f64) -> Tree {
     let edges: Vec<TreeEdge> = (0..legs).map(|i| TreeEdge::new(legs, i, leg)).collect();
@@ -65,18 +71,27 @@ fn spined_tree() -> Tree {
     Tree::new(9, &edges).expect("bicho valido")
 }
 
-/// El ÚNICO caso que sale adelante hoy, y se entiende por qué: cuatro puntas en
-/// un papel cuadrado ponen una hoja en cada esquina, así que el papel entero es
-/// UN solo polígono activo. Al haber uno solo, sus lados son el borde del papel
-/// y no hay ningún eje interior que pegar — que es justo lo que aún no se sabe
-/// hacer. Es una coincidencia afortunada de la geometría, no una propiedad del
-/// algoritmo.
+/// Los casos que salen adelante hoy, y por qué cada uno.
+///
+/// La de **4** funciona por una coincidencia afortunada de la geometría, no por
+/// una propiedad del algoritmo: cuatro puntas en un papel cuadrado ponen una
+/// hoja en cada esquina, así que el papel entero es UN solo polígono activo y no
+/// hay ningún eje interior que pegar.
+///
+/// La de **5** funciona por el algoritmo. Es el primer caso con VARIOS polígonos
+/// activos —ocho triángulos y ocho ejes interiores— y solo sale desde que
+/// `design` COORDINA la elección de oreja entre polígonos vecinos y resuelve la
+/// montaña/valle de los ejes. Hasta entonces moría en `planarize` con un pliegue
+/// colgante, y el diagnóstico que se había registrado (que faltaba la asignación
+/// M/V) era falso: ver `axis_assembly_test.rs` y `ear_coordination_test.rs`.
 #[test]
-fn the_four_pointed_star_is_the_only_star_that_works_today() {
-    let ok = design_from_tree(&star(4, 0.5), 2.0, &SearchOptions::default(), 1e-6);
-    assert!(ok.is_ok(), "la estrella de 4 debe seguir funcionando: {ok:?}");
+fn the_four_and_five_pointed_stars_work_today() {
+    for legs in [4usize, 5] {
+        let ok = design_from_tree(&star(legs, 0.5), 2.0, &SearchOptions::default(), 1e-6);
+        assert!(ok.is_ok(), "la estrella de {legs} debe funcionar: {ok:?}");
+    }
 
-    for legs in [3usize, 5, 6, 7, 8] {
+    for legs in [3usize, 6, 7, 8] {
         let result = design_from_tree(&star(legs, 0.5), 2.0, &SearchOptions::default(), 1e-6);
         assert!(
             result.is_err(),
@@ -87,6 +102,64 @@ fn the_four_pointed_star_is_the_only_star_that_works_today() {
     }
 }
 
+/// Y el patrón de la estrella de 5 no solo «sale»: pasa los teoremas.
+///
+/// Un `Ok` no vale de nada por sí solo — el peor resultado posible de este
+/// camino es un patrón que parece bueno y no pliega, y ya se produjo una vez
+/// (inventando la asignación de los ejes: 6 violaciones de Kawasaki y 7 de
+/// plano-plegabilidad). Así que aquí se comprueba el CONTENIDO con el validador
+/// de siempre, que no sabe nada de `design`.
+///
+/// Lo que NO se afirma: nada sobre plegado RÍGIDO ni sobre el orden de capas
+/// global. Kawasaki y Maekawa son condiciones de APLANADO (ADR-0001, ADR-0009) y
+/// el orden de capas es NP-duro y fuera del alcance de `exact_layer_order` a
+/// este tamaño. Prometer más sería justo el error que este archivo existe para
+/// impedir.
+#[test]
+fn the_five_pointed_star_pattern_passes_the_theorems() {
+    let design = design_from_tree(&star(5, 0.5), 2.0, &SearchOptions::default(), 1e-6)
+        .expect("la estrella de 5 sale adelante");
+    let cp = &design.pattern;
+
+    for v in 0..cp.vertices.len() {
+        if cp.vertices[v].is_boundary {
+            continue;
+        }
+        let degree = cp
+            .creases
+            .iter()
+            .filter(|c| {
+                (c.v0 == v || c.v1 == v)
+                    && !matches!(
+                        c.assignment,
+                        CreaseAssignment::Border | CreaseAssignment::Flat
+                    )
+            })
+            .count();
+        assert_eq!(
+            degree % 2,
+            0,
+            "el vertice interior {v} en {:?} tiene grado impar ({degree}): eso no \
+             pliega plano jamas, y es el defecto que la coordinacion de orejas \
+             existe para evitar",
+            cp.vertices[v].position
+        );
+        assert!(
+            vertex_flat_foldable(cp, v, 1e-6).is_ok(),
+            "el vertice interior {v} no es plano-plegable: {:?}",
+            vertex_flat_foldable(cp, v, 1e-6)
+        );
+    }
+
+    let report = validate_crease_pattern(cp, &ValidationConfig::default());
+    assert!(report.kawasaki_violations.is_empty(), "Kawasaki: {report:?}");
+    assert!(report.maekawa_violations.is_empty(), "Maekawa: {report:?}");
+    assert!(
+        report.flat_fold_violations.is_empty(),
+        "plano-plegabilidad local: {report:?}"
+    );
+}
+
 /// Todo fallo tiene NOMBRE, y este test fija CUÁL, no solo que lo tenga.
 ///
 /// Cada estrella muere por un motivo distinto, y saber cuál es lo que dice en
@@ -94,21 +167,21 @@ fn the_four_pointed_star_is_the_only_star_that_works_today() {
 ///
 /// - **3 puntas**: con tres hojas y dos caminos activos no hay ciclo. El grafo
 ///   ni siquiera encierra una región.
-/// - **5 puntas**: llega hasta el ENSAMBLADO. Los polígonos son válidos y las
-///   moléculas también; lo que falta es pegar los ejes interiores, y sin ellos
-///   `planarize` denuncia un pliegue colgante. Es el caso más avanzado y el que
-///   marca la frontera.
-/// - **6 puntas**: la molécula rechaza dos caras por convexidad no estricta —el
-///   stub de borde cae SOBRE el lado, así que introduce una esquina de 180°— y
-///   una tercera por tener un lado del papel que no es camino activo.
+/// - **6 puntas**: ahora muere en `EarsNotHonoured`. La coordinación pide una
+///   oreja en un lado que su molécula no puede servir: o el lado ya murió en una
+///   fusión del barrido, o se pidieron más de las `k − 2` que Maekawa admite. El
+///   2-factor se resuelve sobre el grafo de adyacencia SIN mirar por dentro de
+///   cada molécula, así que produce peticiones que la geometría no siempre puede
+///   atender. Antes moría antes, por convexidad no estricta (el stub de borde
+///   cae SOBRE el lado e introduce una esquina de 180°); ese problema sigue ahí
+///   detrás.
 /// - **7 y 8 puntas**: hay hojas que no llegan a ser esquina de ningún polígono
 ///   (una con un solo camino activo, otra sin ninguno). El empaquetado que
 ///   encuentra `packing_search` no es «bien formado» en el sentido de Lang.
 #[test]
 fn every_failure_names_its_exact_cause_instead_of_producing_a_bad_pattern() {
-    let cases: [(usize, fn(&DesignError) -> bool); 5] = [
+    let cases: [(usize, fn(&DesignError) -> bool); 4] = [
         (3, |e| matches!(e, DesignError::Faces(FaceError::TooFewEdges(_)))),
-        (5, |e| matches!(e, DesignError::Planar(_))),
         (6, |e| matches!(e, DesignError::Molecule(_))),
         (7, |e| matches!(e, DesignError::Faces(FaceError::DanglingVertex(_)))),
         (8, |e| matches!(e, DesignError::Faces(FaceError::IsolatedVertex(_)))),

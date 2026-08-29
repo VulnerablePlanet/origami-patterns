@@ -344,6 +344,24 @@ pub enum MoleculeError {
     #[error("tolerancia inválida ({0}): debe ser finita y >= 0")]
     InvalidTolerance(f64),
     #[error(
+        "se pidió oreja en el lado {side}, pero el polígono tiene {sides} lados \
+         (se numeran desde 0, del vértice i al i+1)"
+    )]
+    EarSideOutOfRange { side: usize, sides: usize },
+    #[error(
+        "se pidieron orejas en los lados {requested:?} y el barrido solo pudo \
+         ponerlas en {granted:?}. No es un capricho del criterio: en el nodo de \
+         colapso hay k crestas montaña y Maekawa (|M − V| = 2) admite EXACTAMENTE \
+         k − 2 valles, así que dos de los lados se quedan sin oreja por teorema. \
+         Además un lado que ya murió en una fusión o una partición deja de estar \
+         disponible. Quien coordina las orejas entre moléculas vecinas necesita \
+         enterarse de esto, no recibir un patrón que finge haberle hecho caso"
+    )]
+    EarsNotHonoured {
+        requested: Vec<usize>,
+        granted: Vec<usize>,
+    },
+    #[error(
         "el lado {edge} (vértices {vertex}–{next}, nodos {a}–{b}) NO es un camino \
          activo: mide {paper_distance} y el camino en el árbol exige {required}, \
          una diferencia de {residual}. La frontera de un polígono activo está \
@@ -1013,6 +1031,7 @@ fn sweep_front(
     mut lmat: Vec<Vec<f64>>,
     tolerance: f64,
     drift_budget: f64,
+    ears: &[usize],
     ridges: &mut Vec<Segment>,
     gussets: &mut Vec<Segment>,
     perp_requests: &mut Vec<(Point2<f64>, usize)>,
@@ -1123,6 +1142,7 @@ fn sweep_front(
                     h_split,
                     tolerance,
                     drift_budget,
+                    ears,
                     ridges,
                     gussets,
                     perp_requests,
@@ -1177,11 +1197,23 @@ fn sweep_front(
                 }
             }
             // Perpendiculares: los `k−2` valles que Maekawa exige (M = k ridges).
-            // Se pliegan sobre los lados ORIGINALES elegidos por un criterio
-            // GEOMÉTRICO —la dirección de su normal interior, que no depende del
-            // etiquetado de la entrada—, así el CP es invariante por rotación.
-            // Los gussets ya son valles y no cuentan. Para el triángulo 3-4-5
-            // esto elige el lado 2, así que reproduce `rabbit_ear(ear_edge = 2)`.
+            // Se pliegan sobre los lados ORIGINALES.
+            //
+            // CUÁLES no es indiferente, y no se decide aquí. Una molécula
+            // AISLADA puede elegirlos por un criterio GEOMÉTRICO —la dirección
+            // de su normal interior, que no depende del etiquetado de la
+            // entrada— y así el CP sale invariante por rotación; para el
+            // triángulo 3-4-5 eso elige el lado 2 y reproduce
+            // `rabbit_ear(ear_edge = 2)`. Pero al PEGAR moléculas ese criterio
+            // local es justo lo que rompe el patrón: el lado compartido deja de
+            // ser borde, y si una molécula pone oreja ahí y la vecina no, el pie
+            // queda de grado 3 y no pliega jamás (`design`, y la medición de
+            // `tests/ear_coordination_test.rs`).
+            //
+            // Por eso `ears` manda: son los lados que quien coordina —hoy
+            // `design`— pide que la lleven. Lo que sobra tras atenderlos se
+            // completa con el criterio geométrico de siempre, así que con
+            // `ears` vacío el comportamiento es el de antes, bit a bit.
             let mut dying: Vec<(Vector2<f64>, usize)> = corners
                 .iter()
                 .filter_map(|c| c.right.origin.map(|s| (c.right.normal, s)))
@@ -1192,8 +1224,15 @@ fn sweep_front(
                     .then_with(|| a.0.y.total_cmp(&b.0.y))
             });
             let need = k.saturating_sub(2);
-            let skip = dying.len().saturating_sub(need);
-            for (_, side) in dying.into_iter().skip(skip) {
+            let (wanted, rest): (Vec<_>, Vec<_>) =
+                dying.into_iter().partition(|(_, s)| ears.contains(s));
+            // Los pedidos primero y en su orden canónico; si son más de los que
+            // Maekawa admite, los que no caben se quedan fuera y quien pidió se
+            // entera por `EarsNotHonoured` — nunca en silencio.
+            let mut chosen: Vec<usize> = wanted.into_iter().map(|(_, s)| s).take(need).collect();
+            let skip = rest.len().saturating_sub(need - chosen.len().min(need));
+            chosen.extend(rest.into_iter().skip(skip).map(|(_, s)| s));
+            for side in chosen {
                 perp_requests.push((node, side));
             }
             return Ok(());
@@ -1371,6 +1410,7 @@ fn split_and_recurse(
     h_split: f64,
     tolerance: f64,
     drift_budget: f64,
+    ears: &[usize],
     ridges: &mut Vec<Segment>,
     gussets: &mut Vec<Segment>,
     perp_requests: &mut Vec<(Point2<f64>, usize)>,
@@ -1446,6 +1486,7 @@ fn split_and_recurse(
         left_lmat,
         tolerance,
         drift_budget,
+        ears,
         ridges,
         gussets,
         perp_requests,
@@ -1455,6 +1496,7 @@ fn split_and_recurse(
         right_lmat,
         tolerance,
         drift_budget,
+        ears,
         ridges,
         gussets,
         perp_requests,
@@ -1605,8 +1647,62 @@ pub fn universal_molecule(
     scale: f64,
     tolerance: f64,
 ) -> Result<CreasePattern, MoleculeError> {
+    universal_molecule_with_ears(polygon, tree, nodes, scale, &[], tolerance)
+}
+
+/// La molécula universal con la elección de OREJAS dictada desde fuera.
+///
+/// # Por qué existe, y por qué la elección no puede ser local
+///
+/// En el nodo de colapso del barrido hay `k` crestas montaña, así que Maekawa
+/// (|M − V| = 2) admite EXACTAMENTE `k − 2` valles: `k − 2` de los `k` lados se
+/// llevan una perpendicular —la «oreja»— y dos se quedan sin ella. Eso es un
+/// teorema, no una preferencia. Un triángulo se lleva UNA oreja: es la rabbit
+/// ear clásica de grado 4 (3M + 1V).
+///
+/// Lo que sí es una elección es CUÁLES. [`universal_molecule`] la hace por un
+/// criterio geométrico local, y para una molécula suelta es la respuesta
+/// correcta: no depende del etiquetado de la entrada, así que el CP sale
+/// invariante por rotación.
+///
+/// Pero una molécula suelta es un caso raro. Al PEGAR dos moléculas por un
+/// camino activo compartido, ese lado deja de ser borde del papel y los pies que
+/// caen sobre él pasan a ser vértices INTERIORES. Si una molécula pone oreja
+/// ahí y la vecina no, el pie queda de grado 3 — y un vértice interior de grado
+/// impar no pliega plano jamás, se pinte como se pinte (Maekawa pediría
+/// |M − V| = 2 con M + V = 3). Está medido en `tests/axis_assembly_test.rs`:
+/// con la elección local, la estrella de 5 deja seis vértices así, y las 2¹⁴
+/// asignaciones M/V posibles fallan todas.
+///
+/// El sitio del pie no está en duda —lo fija el árbol, y las dos moléculas lo
+/// calculan igual hasta 1e-12—; lo que hay que acordar es QUIÉN lo emite. Por
+/// eso la elección sube a quien ve a los dos vecinos: [`crate::design`].
+///
+/// # El contrato
+///
+/// `ears` son índices de lado del polígono de ENTRADA (del vértice `i` al
+/// `i + 1`). Es una petición que se atiende o se denuncia, nunca a medias:
+///
+/// - Se sirven primero, en su orden canónico, y lo que sobre hasta `k − 2` se
+///   completa con el criterio geométrico de siempre. Con `ears` vacío el
+///   resultado es idéntico al de [`universal_molecule`], bit a bit.
+/// - Si algún lado pedido no acaba con oreja, sale
+///   [`MoleculeError::EarsNotHonoured`] con lo pedido y lo concedido. Pasa
+///   cuando se piden más de `k − 2`, y cuando el lado ya había muerto en una
+///   fusión o una partición y por tanto no llega al terminal.
+pub fn universal_molecule_with_ears(
+    polygon: &[Point2<f64>],
+    tree: &Tree,
+    nodes: &[NodeId],
+    scale: f64,
+    ears: &[usize],
+    tolerance: f64,
+) -> Result<CreasePattern, MoleculeError> {
     active_polygon_check(polygon, tree, nodes, scale, tolerance)?;
     let n = polygon.len();
+    if let Some(&side) = ears.iter().find(|&&s| s >= n) {
+        return Err(MoleculeError::EarSideOutOfRange { side, sides: n });
+    }
 
     // Normales interiores unitarias de los lados originales. El frente arranca
     // paralelo a ellos; cada esquina se lleva las de sus dos lados en un
@@ -1670,10 +1766,27 @@ pub fn universal_molecule(
         lmat,
         tolerance,
         drift_budget,
+        ears,
         &mut ridges,
         &mut gussets,
         &mut perp_requests,
     )?;
+
+    // EL CONTRATO DE LAS OREJAS, comprobado antes de seguir. Quien coordina
+    // entre moléculas vecinas necesita saber si se le hizo caso: un patrón que
+    // finge haber atendido la petición es peor que un error, porque el defecto
+    // no aparece hasta el ensamblado y allí ya no se sabe de quién es.
+    if !ears.is_empty() {
+        let mut granted: Vec<usize> = perp_requests.iter().map(|(_, s)| *s).collect();
+        granted.sort_unstable();
+        granted.dedup();
+        let mut requested: Vec<usize> = ears.to_vec();
+        requested.sort_unstable();
+        requested.dedup();
+        if requested.iter().any(|s| !granted.contains(s)) {
+            return Err(MoleculeError::EarsNotHonoured { requested, granted });
+        }
+    }
 
     // ------------------------------------------------------------------
     // Ensamblaje: pies de perpendicular como esquinas EXPLÍCITAS del borde
