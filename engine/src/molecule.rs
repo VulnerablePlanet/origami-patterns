@@ -1677,54 +1677,154 @@ pub fn universal_molecule(
     universal_molecule_with_ears(polygon, tree, nodes, scale, &[], tolerance)
 }
 
-/// La molécula universal con la elección de OREJAS dictada desde fuera.
+/// Cuántos rebotes se le permiten a una bisagra antes de declararlo un fallo
+/// interno. Cada rebote la mete en una cara distinta y una molécula tiene un
+/// número finito de ellas; el tope está para que un caso patológico falle con
+/// nombre en vez de colgarse — doctrina de `layer_order::MAX_FACES_EXACT`.
+const MAX_HINGE_BOUNCES: usize = 64;
+
+/// Primer corte del rayo `p + t·dir` (con `t > tolerance`) contra una lista de
+/// segmentos. Devuelve `(t, punto, índice)`.
+fn first_hit(
+    p: Point2<f64>,
+    dir: Vector2<f64>,
+    segments: &[(Point2<f64>, Point2<f64>)],
+    tolerance: f64,
+) -> Option<(f64, Point2<f64>, usize)> {
+    let mut best: Option<(f64, Point2<f64>, usize)> = None;
+    for (k, (a, b)) in segments.iter().enumerate() {
+        let e = b - a;
+        let denominator = cross2(&dir, &e);
+        if denominator.abs() <= f64::EPSILON {
+            continue; // paralelo: o no corta, o lo hace en un tramo entero
+        }
+        let w = a - p;
+        let t = cross2(&w, &e) / denominator;
+        let u = cross2(&w, &dir) / denominator;
+        // `u` dentro del segmento con margen: un corte justo en el extremo lo
+        // recoge el segmento vecino y no hace falta contarlo dos veces.
+        if t <= tolerance || u < -tolerance || u > 1.0 + tolerance {
+            continue;
+        }
+        if best.is_none_or(|(bt, _, _)| t < bt) {
+            best = Some((t, p + dir * t, k));
+        }
+    }
+    best
+}
+
+/// Propaga UNA bisagra desde un pie sobre la frontera, reflejándola en las
+/// crestas, hasta salir por el borde del polígono.
 ///
-/// # Por qué existe, y por qué la elección no puede ser local
+/// # La ley de reflexión, y por qué esta y no la otra
 ///
-/// En el nodo de colapso del barrido hay `k` crestas montaña, así que Maekawa
-/// (|M − V| = 2) admite EXACTAMENTE `k − 2` valles: `k − 2` de los `k` lados se
-/// llevan una perpendicular —la «oreja»— y dos se quedan sin ella. Eso es un
-/// teorema, no una preferencia. Un triángulo se lleva UNA oreja: es la rabbit
-/// ear clásica de grado 4 (3M + 1V).
+/// Lang & Demaine dicen «reflecting the hinge creases when they hit ridge
+/// creases» sin más. «Reflejar» admite dos lecturas y solo una sirve: espejar la
+/// componente NORMAL devuelve el rayo por donde vino, y lo que hace falta es que
+/// CRUCE la cresta y siga. La correcta espeja la componente TANGENCIAL:
 ///
-/// Lo que sí es una elección es CUÁLES. [`universal_molecule`] la hace por un
-/// criterio geométrico local, y para una molécula suelta es la respuesta
-/// correcta: no depende del etiquetado de la entrada, así que el CP sale
-/// invariante por rotación.
+/// ```text
+///     d' = d − 2·(d · û)·û        con û la dirección unitaria de la cresta
+/// ```
 ///
-/// Pero una molécula suelta es un caso raro. Al PEGAR dos moléculas por un
-/// camino activo compartido, ese lado deja de ser borde del papel y los pies que
-/// caen sobre él pasan a ser vértices INTERIORES. Si una molécula pone oreja
-/// ahí y la vecina no, el pie queda de grado 3 — y un vértice interior de grado
-/// impar no pliega plano jamás, se pinte como se pinte (Maekawa pediría
-/// |M − V| = 2 con M + V = 3). Está medido en `tests/axis_assembly_test.rs`:
-/// con la elección local, la estrella de 5 deja seis vértices así, y las 2¹⁴
-/// asignaciones M/V posibles fallan todas.
+/// que conserva la componente normal —el rayo sigue avanzando al otro lado— e
+/// invierte la paralela.
 ///
-/// El sitio del pie no está en duda —lo fija el árbol, y las dos moléculas lo
-/// calculan igual hasta 1e-12—; lo que hay que acordar es QUIÉN lo emite. Por
-/// eso la elección sube a quien ve a los dos vecinos: [`crate::design`].
+/// No es una preferencia: la fija KAWASAKI. En el cruce hay cuatro rayos —la
+/// cresta sigue recta, así que son dos colineales, más la bisagra que entra y la
+/// que sale—. Con la cresta recta los sectores son `φ`, `180−φ`, `ψ`, `180−ψ`, y
+/// la suma alterna vale `2φ + 2ψ − 360`, que se anula si y solo si `φ + ψ = 180`.
+/// Comprobado con una cresta sobre el eje X y la bisagra entrando a 30°: los
+/// sectores salen 150, 30, 30, 150 y la suma alterna es exactamente 0. La otra
+/// lectura no cruza siquiera.
 ///
-/// # El contrato
+/// El GUSSET se cruza sin reflejar. La literatura no lo fija —el propio informe
+/// de investigación lo dice con esas palabras— y es la interpretación coherente:
+/// un gusset es línea de ELEVACIÓN constante, transversal a la bisagra, que es de
+/// PROFUNDIDAD constante. Queda como decisión de implementación, y lo que la
+/// valida o la tumba es Kawasaki en el vértice de cruce.
+fn propagate_hinge(
+    start: Point2<f64>,
+    inward: Vector2<f64>,
+    ridges: &[(Point2<f64>, Point2<f64>)],
+    border: &[(Point2<f64>, Point2<f64>)],
+    tolerance: f64,
+) -> Result<Vec<Segment>, MoleculeError> {
+    let mut out = Vec::new();
+    let mut p = start;
+    let mut dir = inward;
+    for _ in 0..MAX_HINGE_BOUNCES {
+        let on_ridge = first_hit(p, dir, ridges, tolerance);
+        let on_border = first_hit(p, dir, border, tolerance);
+        let (target, is_ridge, ridge_index) = match (on_ridge, on_border) {
+            (Some((tr, pr, kr)), Some((tb, pb, _))) => {
+                if tr < tb - tolerance {
+                    (pr, true, kr)
+                } else {
+                    (pb, false, 0)
+                }
+            }
+            (Some((_, pr, kr)), None) => (pr, true, kr),
+            (None, Some((_, pb, _))) => (pb, false, 0),
+            (None, None) => {
+                return Err(MoleculeError::Internal(
+                    "una bisagra salió del polígono sin tocar su borde",
+                ))
+            }
+        };
+        if (target - p).norm() > tolerance {
+            out.push(Segment::valley((p.x, p.y), (target.x, target.y)));
+        }
+        if !is_ridge {
+            return Ok(out); // llegó al borde: la bisagra termina ahí
+        }
+        // Y TERMINA TAMBIÉN al llegar a un punto donde las crestas se encuentran.
+        // Reflejar ahí no tiene sentido —no hay una cresta, hay varias— y además
+        // devolvería el rayo sobre una de ellas: es lo que producía «montaña
+        // sobre valle» en cuanto una bisagra alcanzaba el incentro. En un
+        // triángulo las tres bisagras convergen justo ahí, y ese punto es la
+        // imagen del nodo de ramificación en el interior de la molécula: la
+        // bisagra ha llegado a su destino, no a un obstáculo.
+        let meets_ridge_end = ridges
+            .iter()
+            .any(|(x, y)| (target - x.coords).coords.norm() <= tolerance
+                || (target - y.coords).coords.norm() <= tolerance);
+        if meets_ridge_end {
+            return Ok(out);
+        }
+        let (a, b) = ridges[ridge_index];
+        let e = b - a;
+        let length = e.norm();
+        if length <= tolerance {
+            return Err(MoleculeError::Internal("cresta degenerada al reflejar"));
+        }
+        let u = e / length;
+        dir -= u * (2.0 * dir.dot(&u));
+        p = target;
+    }
+    Err(MoleculeError::Internal(
+        "una bisagra rebotó más veces que caras tiene la molécula",
+    ))
+}
+
+/// El BARRIDO de un polígono activo: valida la hipótesis, monta el frente y lo
+/// recorre. Devuelve lo que el barrido emite —crestas, gussets y las
+/// perpendiculares que pidió— sin decidir todavía qué hacer con ello.
 ///
-/// `ears` son índices de lado del polígono de ENTRADA (del vértice `i` al
-/// `i + 1`). Es una petición que se atiende o se denuncia, nunca a medias:
-///
-/// - Se sirven primero, en su orden canónico, y lo que sobre hasta `k − 2` se
-///   completa con el criterio geométrico de siempre. Con `ears` vacío el
-///   resultado es idéntico al de [`universal_molecule`], bit a bit.
-/// - Si algún lado pedido no acaba con oreja, sale
-///   [`MoleculeError::EarsNotHonoured`] con lo pedido y lo concedido. Pasa
-///   cuando se piden más de `k − 2`, y cuando el lado ya había muerto en una
-///   fusión o una partición y por tanto no llega al terminal.
-pub fn universal_molecule_with_ears(
+/// Existe porque hay DOS formas de rematar una molécula a partir de aquí: el
+/// reparto de orejas de [`universal_molecule_with_ears`] y la propagación de
+/// bisagras de [`universal_molecule_propagated`]. El barrido es el mismo; lo que
+/// cambia es cómo nacen las bisagras.
+type SweepOutput = (Vec<Segment>, Vec<Segment>, Vec<(Point2<f64>, usize)>);
+
+fn sweep_molecule(
     polygon: &[Point2<f64>],
     tree: &Tree,
     nodes: &[NodeId],
     scale: f64,
     ears: &[usize],
     tolerance: f64,
-) -> Result<CreasePattern, MoleculeError> {
+) -> Result<SweepOutput, MoleculeError> {
     active_polygon_check(polygon, tree, nodes, scale, tolerance)?;
     let n = polygon.len();
     if let Some(&side) = ears.iter().find(|&&s| s >= n) {
@@ -1798,6 +1898,204 @@ pub fn universal_molecule_with_ears(
         &mut gussets,
         &mut perp_requests,
     )?;
+    Ok((ridges, gussets, perp_requests))
+}
+
+/// La molécula universal con las bisagras PROPAGADAS desde los nodos de
+/// ramificación del árbol, en vez de repartidas entre lados.
+///
+/// # Qué cambia respecto de [`universal_molecule_with_ears`]
+///
+/// Aquella emite `k − 2` perpendiculares desde el nodo de colapso y necesita que
+/// alguien de fuera decida qué lados se las llevan. Esta no decide nada: toma
+/// TODOS los nodos de ramificación que el árbol pone sobre cada lado y lanza
+/// desde cada uno una bisagra hacia dentro, que se refleja en las crestas hasta
+/// salir por el borde.
+///
+/// Regla, verbatim — Lang & Demaine, «Facet Ordering and Crease Assignment in
+/// Uniaxial Bases», *Origami⁴* (A K Peters, 2006), pp. 195–196:
+///
+/// > "we can identify vertices along the axial creases that correspond to the
+/// > branch nodes along the tree, and then by propagating hinge creases out from
+/// > them (and reflecting the hinge creases when they hit ridge creases), we can
+/// > construct all of the hinge creases in the crease pattern."
+///
+/// # Por qué esto arregla el pegado, y el reparto no podía
+///
+/// Los nodos de ramificación de un lado los fija el ÁRBOL, y el árbol es el
+/// mismo para los dos polígonos que comparten ese lado. Así que los dos emiten
+/// bisagra en los mismos puntos y por el mismo sitio: al planarizar, las dos
+/// mitades se funden en una bisagra recta que cruza el eje perpendicularmente y
+/// deja el vértice de GRADO 4 con sectores 90/90/90/90.
+///
+/// Con el reparto, en cambio, cada eje interior tenía dos o tres nodos de
+/// ramificación y cada vecino ponía bisagra en uno distinto: el punto quedaba
+/// con sus dos tramos axiales colineales más UNA sola bisagra, o sea grado 3, y
+/// un vértice interior de grado impar no pliega plano jamás. No era un problema
+/// de coordinación — no había nada que coordinar.
+///
+/// # ESTADO: NO FUNCIONA TODAVÍA. Medido, y por eso no está cableada.
+///
+/// Esta primera implementación marcha el rayo contra las crestas tratándolas
+/// como RECTAS INFINITAS, y eso no es la propagación. Resultado sobre la
+/// estrella de 5, cuyos ocho polígonos son triángulos:
+///
+/// - dos llegan al gate con el grado 6 correcto y sectores emparejados
+///   (45°, 67.5°, 67.5°, 67.5°, 67.5°, 45° — Kawasaki exacto), pero el decisor
+///   de `flat_fold` los rechaza con `CrimpStuck`. Es la limitación conocida del
+///   decisor ante sectores iguales, no un fallo del patrón: el conteo
+///   exhaustivo de `hinge_model_test` dice que ese vértice SÍ admite asignación.
+/// - los otros seis dan «montaña sobre valle»: una bisagra acaba corriendo por
+///   encima de una cresta.
+///
+/// Lo que le falta es la estructura de CARAS. La bisagra no viaja por el plano
+/// esquivando rectas: viaja DENTRO de una cara, sale por una de sus aristas y
+/// entra en la vecina, y solo entonces se refleja. Hacerlo bien pide construir
+/// primero el arreglo plano de crestas y gussets, extraer sus caras, y marchar
+/// cara a cara. Eso es lo siguiente, y es más trabajo que este rayo.
+///
+/// Tampoco emite pseudohinges (la crease que baja de un vértice de inset sobre
+/// un camino de casco inactivo; Lang & Demaine p. 196), y cruza los gussets sin
+/// reflejar — decisión de implementación, porque la literatura no la fija, que
+/// Kawasaki valida o tumba en el vértice de cruce.
+///
+/// Se conserva, en vez de borrarse, porque la LEY DE REFLEXIÓN sí está derivada
+/// y comprobada (ver `propagate_hinge`), y porque el fallo medido dice
+/// exactamente qué le falta. Nadie la llama todavía: `design` sigue usando
+/// [`universal_molecule_with_ears`].
+pub fn universal_molecule_propagated(
+    polygon: &[Point2<f64>],
+    tree: &Tree,
+    nodes: &[NodeId],
+    scale: f64,
+    tolerance: f64,
+) -> Result<CreasePattern, MoleculeError> {
+    let n = polygon.len();
+    // El barrido se corre SIN orejas: sus perpendiculares se descartan a
+    // propósito, porque es justo lo que esta función sustituye.
+    let (ridges, gussets, _) = sweep_molecule(polygon, tree, nodes, scale, &[], tolerance)?;
+
+    let ridge_lines: Vec<(Point2<f64>, Point2<f64>)> = ridges
+        .iter()
+        .chain(gussets.iter())
+        .map(|s| (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)))
+        .collect();
+    let border_lines: Vec<(Point2<f64>, Point2<f64>)> = (0..n)
+        .map(|k| (polygon[k], polygon[(k + 1) % n]))
+        .collect();
+
+    let mut segments: Vec<Segment> = ridges;
+    segments.extend(gussets);
+
+    // Los pies, lado por lado: donde el árbol pone una ramificación.
+    let mut feet_by_side: Vec<Vec<Point2<f64>>> = vec![Vec::new(); n];
+    for side in 0..n {
+        let (a, b) = (polygon[side], polygon[(side + 1) % n]);
+        let (nu, nv) = (nodes[side], nodes[(side + 1) % n]);
+        let span = tree.path_length(nu, nv)?;
+        if span <= tolerance {
+            continue;
+        }
+        let d = b - a;
+        let length = d.norm();
+        if length <= tolerance {
+            return Err(MoleculeError::DegenerateEdge { edge: side });
+        }
+        let inward = Vector2::new(-d.y, d.x) / length; // interior = izquierda en CCW
+        for (_, from_u) in path_branch_nodes(tree, nu, nv) {
+            let t = from_u / span;
+            // Un pie pegado a una esquina no abre solapa nueva: la esquina ya es
+            // un vértice y meterlo otra vez solo crea una arista de longitud nula.
+            if t * length <= tolerance || (1.0 - t) * length <= tolerance {
+                continue;
+            }
+            let foot = a + d * t;
+            segments.extend(propagate_hinge(
+                foot,
+                inward,
+                &ridge_lines,
+                &border_lines,
+                tolerance,
+            )?);
+            feet_by_side[side].push(foot);
+        }
+    }
+
+    // El borde con los pies dentro, en orden a lo largo de cada lado: este
+    // módulo YA sabe dónde caen, y hacérselo redescubrir a `planar` con
+    // tolerancia sería preguntar con duda algo que se sabe con certeza.
+    let mut border: Vec<(f64, f64)> = Vec::new();
+    for side in 0..n {
+        border.push((polygon[side].x, polygon[side].y));
+        let a = polygon[side];
+        let mut feet = std::mem::take(&mut feet_by_side[side]);
+        feet.sort_by(|p, q| (p - a).norm().total_cmp(&(q - a).norm()));
+        feet.dedup_by(|p, q| (*p - *q).norm() <= tolerance);
+        for f in feet {
+            border.push((f.x, f.y));
+        }
+    }
+    let cp = planarize_with_border(&border, &segments)?;
+
+    // El mismo GATE que la otra puerta: esta función tampoco emite lo que no
+    // puede defender.
+    if let Err(violations) = local_flat_foldability_check(&cp, tolerance) {
+        return Err(MoleculeError::CanonicalAssignmentDoesNotFold { violations });
+    }
+    Ok(cp)
+}
+
+/// La molécula universal con la elección de OREJAS dictada desde fuera.
+///
+/// # Por qué existe, y por qué la elección no puede ser local
+///
+/// En el nodo de colapso del barrido hay `k` crestas montaña, así que Maekawa
+/// (|M − V| = 2) admite EXACTAMENTE `k − 2` valles: `k − 2` de los `k` lados se
+/// llevan una perpendicular —la «oreja»— y dos se quedan sin ella. Eso es un
+/// teorema, no una preferencia. Un triángulo se lleva UNA oreja: es la rabbit
+/// ear clásica de grado 4 (3M + 1V).
+///
+/// Lo que sí es una elección es CUÁLES. [`universal_molecule`] la hace por un
+/// criterio geométrico local, y para una molécula suelta es la respuesta
+/// correcta: no depende del etiquetado de la entrada, así que el CP sale
+/// invariante por rotación.
+///
+/// Pero una molécula suelta es un caso raro. Al PEGAR dos moléculas por un
+/// camino activo compartido, ese lado deja de ser borde del papel y los pies que
+/// caen sobre él pasan a ser vértices INTERIORES. Si una molécula pone oreja
+/// ahí y la vecina no, el pie queda de grado 3 — y un vértice interior de grado
+/// impar no pliega plano jamás, se pinte como se pinte (Maekawa pediría
+/// |M − V| = 2 con M + V = 3). Está medido en `tests/axis_assembly_test.rs`:
+/// con la elección local, la estrella de 5 deja seis vértices así, y las 2¹⁴
+/// asignaciones M/V posibles fallan todas.
+///
+/// El sitio del pie no está en duda —lo fija el árbol, y las dos moléculas lo
+/// calculan igual hasta 1e-12—; lo que hay que acordar es QUIÉN lo emite. Por
+/// eso la elección sube a quien ve a los dos vecinos: [`crate::design`].
+///
+/// # El contrato
+///
+/// `ears` son índices de lado del polígono de ENTRADA (del vértice `i` al
+/// `i + 1`). Es una petición que se atiende o se denuncia, nunca a medias:
+///
+/// - Se sirven primero, en su orden canónico, y lo que sobre hasta `k − 2` se
+///   completa con el criterio geométrico de siempre. Con `ears` vacío el
+///   resultado es idéntico al de [`universal_molecule`], bit a bit.
+/// - Si algún lado pedido no acaba con oreja, sale
+///   [`MoleculeError::EarsNotHonoured`] con lo pedido y lo concedido. Pasa
+///   cuando se piden más de `k − 2`, y cuando el lado ya había muerto en una
+///   fusión o una partición y por tanto no llega al terminal.
+pub fn universal_molecule_with_ears(
+    polygon: &[Point2<f64>],
+    tree: &Tree,
+    nodes: &[NodeId],
+    scale: f64,
+    ears: &[usize],
+    tolerance: f64,
+) -> Result<CreasePattern, MoleculeError> {
+    let n = polygon.len();
+    let (ridges, gussets, perp_requests) =
+        sweep_molecule(polygon, tree, nodes, scale, ears, tolerance)?;
 
     // EL CONTRATO DE LAS OREJAS, comprobado antes de seguir. Quien coordina
     // entre moléculas vecinas necesita saber si se le hizo caso: un patrón que
