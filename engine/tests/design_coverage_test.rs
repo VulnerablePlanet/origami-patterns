@@ -184,19 +184,18 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
 /// Cada estrella muere por un motivo distinto, y saber cuál es lo que dice en
 /// qué orden hay que atacar los huecos que quedan:
 ///
-/// - **3 puntas**: `NoFoldableAxialAssignment`. Llega al final del ensamblado —
-///   polígonos, moléculas y planarización— y no hay forma de pintar los tramos
-///   axiales que no rompa un teorema en algún vértice. Tres hojas son pocas para
-///   partir un papel cuadrado, y se nota justo al final.
-/// - **6 puntas y árbol con espina**: `Planar(ConflictingOverlap)`, montaña
-///   sobre borde. Es un HUECO ABIERTO y recién descubierto: al ensamblar, una
-///   arista queda emitida a la vez como pliegue y como contorno del papel. Está
-///   localizado —el par de celdas de rejilla en conflicto— pero sin causa raíz.
-///   Es el bloqueo más cercano a resolverse: las moléculas ya aceptan 45 de 150
-///   elecciones de oreja en la de 6 y 21 de 102 en el bicho.
+/// - **3 puntas, 6 puntas y árbol con espina**: `OddDegreeVertex`. Ensamblan y
+///   planarizan ENTEROS —geometría correcta, papel teselado, moléculas
+///   aceptadas— y se caen en el último paso por PARIDAD: queda un vértice
+///   interior de grado 3, y con grado impar Maekawa no puede cerrar. Ahí falta
+///   una crease; no es cuestión de cambiar montañas por valles. Es la misma
+///   clase de defecto que la Fase 8.12 cazó en la estrella de 5 —una bisagra que
+///   muere al llegar a un eje porque la molécula vecina no emitió su mitad— y es
+///   el frente más cercano a resolverse, porque bloquea TRES casos.
 /// - **7 puntas**: `NotConvex` con giro NEGATIVO, un vértice REFLEJO de verdad.
-///   Es la fractura de Lang (§5.2), sin implementar. Es el único caso que sigue
-///   ahí: los reflejos de la de 8 y del bicho desaparecieron al mejorar los stubs.
+///   Es la fractura de Lang (§5.2), sin implementar. Ya es el único caso con esa
+///   causa: los reflejos de la de 8 y del bicho desaparecieron al dejar que los
+///   stubs de borde se anclaran dentro de una arista.
 /// - **8 puntas**: `EarsNotHonoured`. La coordinación pide una oreja en un lado
 ///   que su molécula no puede servir, porque el 2-factor se resuelve sobre el
 ///   grafo de adyacencia SIN mirar por dentro de cada barrido. Medido: de sus 150
@@ -208,8 +207,8 @@ fn every_failure_names_its_exact_cause_instead_of_producing_a_bad_pattern() {
     // como `fn` y no como closure para que la tabla siga siendo un dato.
     type Case = (usize, fn(&DesignError) -> bool);
     let cases: [Case; 4] = [
-        (3, |e| matches!(e, DesignError::NoFoldableAxialAssignment)),
-        (6, |e| matches!(e, DesignError::Planar(_))),
+        (3, |e| matches!(e, DesignError::OddDegreeVertex { degree: 3, .. })),
+        (6, |e| matches!(e, DesignError::OddDegreeVertex { degree: 3, .. })),
         (7, |e| matches!(e, DesignError::Molecule(_))),
         (8, |e| matches!(e, DesignError::Molecule(_))),
     ];
@@ -306,7 +305,7 @@ fn a_spined_tree_the_shape_of_every_animal_does_not_work_yet() {
             // universal, es un caso de otra construccion — la fractura de Lang
             // (§5.2), que no esta implementada.
             Err(err) => assert!(
-                matches!(err, DesignError::Planar(_)),
+                matches!(err, DesignError::OddDegreeVertex { .. }),
                 "papel {paper}: el bicho fallo por un motivo distinto al fijado: {err:?}"
             ),
         }

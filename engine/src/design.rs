@@ -101,6 +101,13 @@ pub enum DesignError {
     /// Ninguna asignación de los ejes hace que el patrón pliegue localmente, con
     /// ninguna de las elecciones de oreja probadas.
     NoFoldableAxialAssignment,
+    /// El ensamblado dejó un vértice interior de grado IMPAR. No es que no se
+    /// haya encontrado asignación: es que no PUEDE existir, porque Maekawa exige
+    /// |M − V| = 2 y con grado impar esa cuenta no cierra. Va aparte de
+    /// [`DesignError::NoFoldableAxialAssignment`] a propósito — decir «no
+    /// encontré color» cuando lo que falta es una crease manda a buscar donde no
+    /// hay nada, y eso ya costó una sesión entera en la Fase 8.12.
+    OddDegreeVertex { x: f64, y: f64, degree: usize },
 }
 
 impl std::fmt::Display for DesignError {
@@ -135,6 +142,12 @@ impl std::fmt::Display for DesignError {
                 f,
                 "no se encontró forma de plegar los tramos tensos que junte las regiones sin \
                  romper los teoremas en algún vértice"
+            ),
+            DesignError::OddDegreeVertex { x, y, degree } => write!(
+                f,
+                "en ({x:.4}, {y:.4}) se juntan {degree} pliegues, y un número impar de pliegues \
+                 no puede cerrarse nunca: ahí FALTA un pliegue, no es cuestión de cambiar \
+                 montañas por valles"
             ),
             // Este `Display` cruza una FRONTERA: el cliente lo enseña tal cual a
             // quien acaba de dibujar un muñeco de palos. `FaceError` habla de
@@ -1418,6 +1431,33 @@ fn resolve_axial_assignment(
             limit: MAX_AXIAL_UNKNOWNS,
         });
     }
+    // La PARIDAD primero, porque decide si buscar tiene sentido. Un vértice
+    // interior de grado impar no pliega plano jamás —Maekawa pide |M − V| = 2 y
+    // con grado impar esa cuenta no cierra— así que barrer 2^k asignaciones para
+    // acabar diciendo «no encontré» sería gastar el tiempo y, peor, mandar a
+    // buscar donde no hay nada. Lección de 8.12, donde 16 384 candidatos dieron
+    // cero por esta misma razón.
+    for v in 0..cp.vertices.len() {
+        if cp.vertices[v].is_boundary {
+            continue;
+        }
+        let degree = cp
+            .creases
+            .iter()
+            .filter(|c| {
+                (c.v0 == v || c.v1 == v)
+                    && !matches!(
+                        c.assignment,
+                        crate::cp::CreaseAssignment::Border | crate::cp::CreaseAssignment::Flat
+                    )
+            })
+            .count();
+        if degree % 2 == 1 {
+            let p = cp.vertices[v].position;
+            return Err(DesignError::OddDegreeVertex { x: p.x, y: p.y, degree });
+        }
+    }
+
     let mut work = cp.clone();
     for mask in 0u32..(1u32 << unknown.len()) {
         for (i, &ci) in unknown.iter().enumerate() {
@@ -1557,6 +1597,9 @@ pub fn crease_pattern_from_tree(
             DesignError::Molecule(_) => 0,
             DesignError::Planar(_) => 1,
             DesignError::TooManyAxialUnknowns { .. } => 2,
+            // La paridad se detecta ANTES de barrer asignaciones, así que llega
+            // menos lejos que agotar la búsqueda — pero más que planarizar.
+            DesignError::OddDegreeVertex { .. } => 2,
             DesignError::NoFoldableAxialAssignment => 3,
             _ => 0,
         }
@@ -1587,6 +1630,33 @@ fn assemble_molecules(
     paper_size: f64,
     tolerance: f64,
 ) -> Result<CreasePattern, DesignError> {
+    // Las ESQUINAS se saben EXACTAMENTE: vienen de `active_polygons` y todos los
+    // polígonos que comparten una la nombran con el mismo `f64`. Pero cada
+    // molécula planariza por dentro con SU rejilla, relativa a SU polígono, así
+    // que devuelve la misma esquina con redondeos distintos.
+    //
+    // Medido en la estrella de 6: la hoja de (0.6667, 2) vuelve como
+    // 0.6666666666400, ...405, ...407 y ...410 según qué molécula la emita —
+    // cuatro valores para un mismo vértice, dispersos 1e-12. El paso de rejilla
+    // de `planar` es RELATIVE_EPSILON·extensión = 2e-12, así que unos caen en una
+    // celda y otros en la vecina, y aparece una arista de 1e-12 de largo SOBRE el
+    // borde del papel: `ConflictingOverlap { Mountain, Border }`.
+    //
+    // Se devuelven a su valor canónico. No es una tolerancia a ojo: el radio es
+    // el mismo `CORNER_MATCH_RATIO` con el que este módulo decide en todas partes
+    // si dos puntos son la misma esquina, tres órdenes por encima de la
+    // dispersión medida y muy por debajo de cualquier distancia real del patrón.
+    // Doctrina del módulo: no se le pregunta a la coma flotante lo que ya se sabe.
+    let snap_radius = paper_size * CORNER_MATCH_RATIO;
+    let snap = |p: Point2<f64>| -> Point2<f64> {
+        polygons
+            .iter()
+            .flat_map(|poly| poly.corners.iter())
+            .find(|c| (p - c.coords).coords.norm() <= snap_radius)
+            .copied()
+            .unwrap_or(p)
+    };
+
     let mut segments: Vec<Segment> = Vec::new();
     for (pi, poly) in polygons.iter().enumerate() {
         let cp = crate::molecule::universal_molecule_with_ears(
@@ -1654,7 +1724,10 @@ fn assemble_molecules(
                 crate::cp::CreaseAssignment::Valley => SegmentAssignment::Valley,
                 _ => continue,
             };
-            let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
+            let (a, b) = (
+                snap(cp.vertices[crease.v0].position),
+                snap(cp.vertices[crease.v1].position),
+            );
             if on_paper_border(a, b, paper_size, paper_size * CORNER_MATCH_RATIO) {
                 continue;
             }
