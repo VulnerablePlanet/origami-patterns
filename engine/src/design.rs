@@ -286,6 +286,152 @@ pub fn boundary_stub(
     None
 }
 
+/// El stub de borde cuando NINGÚN nodo sirve de ancla, con el ancla DENTRO de
+/// una arista.
+///
+/// # Por qué hace falta, y qué estaba de más en la versión de solo nodos
+///
+/// [`boundary_stub`] obliga al ancla a estar EN el camino `a → b`. Con esa
+/// restricción `pa + pb = pathLength(a,b) = r/s`, y al sumar las dos condiciones
+/// de tensión la longitud sale FORZADA:
+///
+/// ```text
+///     L = (d − r) / (2·s)
+/// ```
+///
+/// Ese `L` no depende del ancla, así que si colisiona con alguna hoja, no hay
+/// nada que hacer: todos los nodos del camino dan lo mismo. Y colisiona de
+/// verdad — medido en la estrella de 6 puntas, cuyo lado derecho del papel mide
+/// 2.0 y exige 1.2019: el stub sale en `(2, 1.0)` con `L = 0.3320`, y la hoja
+/// interior de `(1.3333, 1.0)` está a 0.6667 cuando la condición de árbol pide
+/// 1.0. Ningún nodo lo salva.
+///
+/// **La restricción sobraba.** Los dos trozos suman `d` porque la punta nueva
+/// está SOBRE el segmento `a→b`, no por dónde se ancle. Sin exigir que el ancla
+/// esté en el camino, la suma de las dos condiciones da
+///
+/// ```text
+///     L = (d/s − d(m,a) − d(m,b)) / 2
+/// ```
+///
+/// y ahora `L` SÍ depende del ancla: alejarla del camino lo hace más pequeño, que
+/// es justo lo que hace falta para dejar de invadir a la hoja vecina. En la
+/// estrella de 6, con el ancla a distancia `t` dentro de la arista que va al
+/// centro desde esa hoja, la posición del stub sale la misma pero la distancia
+/// exigida baja a `s·(0.832 − 2t)`: con `t ≥ 0.1387` la condición se cumple.
+///
+/// # Cómo se elige el punto, sin búsqueda numérica
+///
+/// Queda un grado de libertad (`u`, la distancia al extremo de la arista). La
+/// región factible de `u` está limitada por las condiciones de árbol contra las
+/// demás hojas, y cada una es una CUADRÁTICA en `u` —la posición y `L` son
+/// lineales en `u`, y la condición compara una distancia con `s·(d(m,k) + L)`—.
+/// Así que los candidatos son las RAÍCES de esas cuadráticas más los extremos de
+/// la arista: donde la restricción se hace tangente. Es un conjunto finito y
+/// exacto, la misma doctrina que [`tighten_free_leaves`]; nada de bisección.
+fn boundary_stub_in_edge(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    leaf_a: usize,
+    leaf_b: usize,
+    tolerance: f64,
+) -> Option<CornerStub> {
+    let leaves = tree.leaves();
+    let (na, nb) = (*leaves.get(leaf_a)?, *leaves.get(leaf_b)?);
+    let (pa_pt, pb_pt) = (*positions.get(leaf_a)?, *positions.get(leaf_b)?);
+    let d = (pb_pt - pa_pt).norm();
+    let r = scale * tree.path_length(na, nb).ok()?;
+    if d - r <= tolerance || !(d.is_finite() && scale > 0.0) {
+        return None; // ya está tenso
+    }
+    let dir = (pb_pt - pa_pt) / d;
+
+    for e in tree.edges() {
+        let (p, q, len) = (e.a, e.b, e.length);
+        if len <= tolerance {
+            continue;
+        }
+        // Distancia de un nodo al ancla, como función AFÍN de `u`: (base, signo).
+        let affine = |n: NodeId| -> Option<(f64, f64)> {
+            let (Ok(dp), Ok(dq)) = (tree.path_length(p, n), tree.path_length(q, n)) else {
+                return None;
+            };
+            Some(if on_side_of(tree, n, p, q, len, tolerance) {
+                (dp, 1.0) // u + dp
+            } else {
+                (len + dq, -1.0) // (len − u) + dq
+            })
+        };
+        let (ba, sa) = affine(na)?;
+        let (bb, sb) = affine(nb)?;
+        // L(u) = (d/s − da − db)/2, afín en u.
+        let (l0, l1) = ((d / scale - ba - bb) / 2.0, -(sa + sb) / 2.0);
+        // La punta cae a s·(da + L) de `a` sobre el segmento: también afín.
+        let (t0, t1) = (scale * (ba + l0), scale * (sa + l1));
+
+        // Candidatos EXACTOS: extremos de la arista y raíces de cada condición.
+        let mut candidates: Vec<f64> = vec![0.0, len];
+        for &nk in leaves.iter() {
+            let Some((bk, sk)) = affine(nk) else { continue };
+            let k = leaves.iter().position(|x| *x == nk)?;
+            // |p_k − c(u)|² = s²·(d(m,k) + L)²  →  cuadrática en u.
+            let w = positions[k] - pa_pt;
+            // c(u) − p_k = (t0 + t1·u)·dir − w
+            let (cx0, cx1) = (t0 * dir.x - w.x, t1 * dir.x);
+            let (cy0, cy1) = (t0 * dir.y - w.y, t1 * dir.y);
+            let (rr0, rr1) = (scale * (bk + l0), scale * (sk + l1));
+            let a2 = cx1 * cx1 + cy1 * cy1 - rr1 * rr1;
+            let a1 = 2.0 * (cx0 * cx1 + cy0 * cy1 - rr0 * rr1);
+            let a0 = cx0 * cx0 + cy0 * cy0 - rr0 * rr0;
+            if a2.abs() <= f64::EPSILON {
+                if a1.abs() > f64::EPSILON {
+                    candidates.push(-a0 / a1);
+                }
+                continue;
+            }
+            let disc = a1 * a1 - 4.0 * a2 * a0;
+            if disc < 0.0 {
+                continue;
+            }
+            let root = disc.sqrt();
+            candidates.push((-a1 + root) / (2.0 * a2));
+            candidates.push((-a1 - root) / (2.0 * a2));
+        }
+        candidates.retain(|u| u.is_finite() && *u >= -tolerance && *u <= len + tolerance);
+        candidates.sort_by(f64::total_cmp);
+
+        for u in candidates {
+            let u = u.clamp(0.0, len);
+            let length = l0 + l1 * u;
+            if !length.is_finite() || length <= tolerance {
+                continue;
+            }
+            let along = t0 + t1 * u;
+            if !(along > tolerance && along < d - tolerance) {
+                continue; // la punta tiene que caer DENTRO del segmento
+            }
+            let position = pa_pt + dir * along;
+            let valid = leaves.iter().enumerate().all(|(k, &nk)| {
+                if k == leaf_a || k == leaf_b {
+                    return true;
+                }
+                let Some((bk, sk)) = affine(nk) else { return false };
+                (positions[k] - position).norm() - scale * (bk + sk * u + length) >= -tolerance
+            });
+            if valid {
+                return Some(CornerStub {
+                    edge: (p, q),
+                    offset: u,
+                    length,
+                    position,
+                });
+            }
+        }
+    }
+    None
+}
+
 /// Un stub plantado en una ESQUINA del papel, con su ancla DENTRO de una arista.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CornerStub {
@@ -496,10 +642,34 @@ pub fn with_boundary_stubs(
     for on_side in leaves_on_each_side(positions, paper_size, border_tol) {
         for w in on_side.windows(2) {
             let (i, j) = (w[0], w[1]);
-            let Some(stub) = boundary_stub(tree, positions, scale, i, j, tolerance) else {
+            // Primero el ancla en un NODO, que es el caso simple y no toca la
+            // estructura del árbol. Si ninguno sirve, el ancla se mete DENTRO de
+            // una arista: ahí la longitud del stub deja de estar forzada y baja,
+            // que es lo único que salva a un lado cuya punta forzada invadiría a
+            // una hoja vecina. Ver `boundary_stub_in_edge`.
+            if let Some(stub) = boundary_stub(tree, positions, scale, i, j, tolerance) {
+                new_edges.push(crate::tree::TreeEdge::new(stub.anchor, next_id, stub.length));
+                new_positions.push(stub.position);
+                next_id += 1;
+                continue;
+            }
+            let Some(stub) = boundary_stub_in_edge(tree, positions, scale, i, j, tolerance) else {
                 continue; // ya tenso, o no hay stub válido: no se inventa.
             };
-            new_edges.push(crate::tree::TreeEdge::new(stub.anchor, next_id, stub.length));
+            let (p, q) = stub.edge;
+            let Some(at) = new_edges
+                .iter()
+                .position(|e| (e.a, e.b) == (p, q) || (e.a, e.b) == (q, p))
+            else {
+                continue; // otro stub ya partió esa arista; se deja estar
+            };
+            let len = new_edges[at].length;
+            new_edges.swap_remove(at);
+            let middle = next_id;
+            next_id += 1;
+            new_edges.push(crate::tree::TreeEdge::new(p, middle, stub.offset));
+            new_edges.push(crate::tree::TreeEdge::new(middle, q, len - stub.offset));
+            new_edges.push(crate::tree::TreeEdge::new(middle, next_id, stub.length));
             new_positions.push(stub.position);
             next_id += 1;
         }
@@ -1035,11 +1205,29 @@ pub fn active_polygons(
         .collect())
 }
 
-/// Cuántas elecciones de orejas coherentes se prueban antes de rendirse. No
-/// todas sirven: la coherencia es necesaria pero no suficiente (hay que llegar
-/// además a paridad limpia y a una asignación axial que pliegue), así que se
-/// prueban en orden hasta que una sale.
-pub const MAX_EAR_SOLUTIONS: usize = 64;
+/// Cuántas elecciones de orejas coherentes se prueban antes de rendirse.
+///
+/// La coherencia es NECESARIA y no suficiente: además hay que llegar a que las
+/// siete moléculas acepten sus orejas y a una asignación axial que pliegue, así
+/// que se prueban en orden hasta que una sale.
+///
+/// El valor NO es a ojo, y el anterior (64) sí lo era. Medido cuántas
+/// elecciones coherentes hay y cuántas aceptan TODAS las moléculas:
+///
+/// ```text
+///   estrella 5    47 coherentes,  47 aceptadas
+///   estrella 6   150 coherentes,  45 aceptadas   ← con tope 64 no llegaba
+///   estrella 7    64 coherentes,   0 aceptadas
+///   estrella 8   150 coherentes,   0 aceptadas
+///   bicho        102 coherentes,  21 aceptadas   ← con tope 64 no llegaba
+/// ```
+///
+/// Con 64 se cortaba la enumeración antes de las soluciones que sí existen. El
+/// tope sigue existiendo porque el 2-factor puede tener un número exponencial de
+/// soluciones y colgarse no es "nunca falla" — doctrina de
+/// `layer_order::MAX_FACES_EXACT` — pero ahora está por encima de lo que los
+/// casos medidos necesitan, no por debajo.
+pub const MAX_EAR_SOLUTIONS: usize = 512;
 
 /// Tope de tramos axiales cuya montaña/valle se decide por barrido exhaustivo.
 /// El límite se declara en el tipo y no se esconde — doctrina de
@@ -1348,6 +1536,9 @@ pub fn crease_pattern_from_tree(
             let poly = &polygons[pi];
             (poly.corners[k], poly.corners[(k + 1) % poly.corners.len()])
         })
+        // Un eje que cae SOBRE el borde del papel no se emite: el contorno lo
+        // repone `planarize`, y emitirlo encima es pintar montaña sobre borde.
+        .filter(|(a, b)| !on_paper_border(*a, *b, paper_size, paper_size * CORNER_MATCH_RATIO))
         .collect();
 
     // La COORDINACIÓN. Cada elección coherente se prueba entera —moléculas,
@@ -1357,14 +1548,31 @@ pub fn crease_pattern_from_tree(
     if choices.is_empty() {
         return Err(DesignError::NoCoherentEarChoice);
     }
-    let mut last = DesignError::NoFoldableAxialAssignment;
+    // Se guarda el error de la elección que llegó MÁS LEJOS, no el de la última.
+    // Con «la última» el mensaje dependía de en qué orden se enumeran las
+    // elecciones, y escondía el fallo interesante detrás de uno trivial: es lo
+    // que hizo perder tiempo diagnosticando la estrella de 6.
+    fn how_far(e: &DesignError) -> u8 {
+        match e {
+            DesignError::Molecule(_) => 0,
+            DesignError::Planar(_) => 1,
+            DesignError::TooManyAxialUnknowns { .. } => 2,
+            DesignError::NoFoldableAxialAssignment => 3,
+            _ => 0,
+        }
+    }
+    let mut deepest: Option<DesignError> = None;
     for ears in &choices {
         match assemble_molecules(&polygons, tree, ears, &axes, scale, paper_size, tolerance) {
             Ok(cp) => return Ok(cp),
-            Err(e) => last = e,
+            Err(e) => {
+                if deepest.as_ref().is_none_or(|d| how_far(&e) > how_far(d)) {
+                    deepest = Some(e);
+                }
+            }
         }
     }
-    Err(last)
+    Err(deepest.unwrap_or(DesignError::NoFoldableAxialAssignment))
 }
 
 /// Pega las moléculas de todos los polígonos activos con UNA elección de orejas
