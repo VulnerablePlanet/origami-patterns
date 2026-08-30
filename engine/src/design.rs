@@ -286,6 +286,175 @@ pub fn boundary_stub(
     None
 }
 
+/// Un stub plantado en una ESQUINA del papel, con su ancla DENTRO de una arista.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerStub {
+    /// La arista del árbol que hay que partir, por sus dos extremos.
+    pub edge: (NodeId, NodeId),
+    /// Distancia desde `edge.0` a la que se inserta el nodo interior nuevo.
+    pub offset: f64,
+    /// Longitud del stub, desde ese nodo hasta la esquina.
+    pub length: f64,
+    /// La esquina del papel. Es un dato de entrada, no un resultado.
+    pub position: Point2<f64>,
+}
+
+/// ¿Está el nodo `n` del lado de `p` al quitar la arista `p—q` de longitud `len`?
+///
+/// En un árbol, quitar una arista lo parte en dos. Si `n` cuelga del lado de `p`,
+/// su camino a `q` pasa por la arista, luego `d(n,q) = d(n,p) + len`. Es una
+/// caracterización EXACTA, no un criterio de cercanía.
+fn on_side_of(tree: &Tree, n: NodeId, p: NodeId, q: NodeId, len: f64, tolerance: f64) -> bool {
+    let (Ok(dp), Ok(dq)) = (tree.path_length(n, p), tree.path_length(n, q)) else {
+        return false;
+    };
+    (dq - dp - len).abs() <= tolerance
+}
+
+/// Un stub que ocupa una ESQUINA del papel, para que la esquina deje de ser
+/// tierra de nadie.
+///
+/// # El problema que resuelve, medido
+///
+/// [`active_polygons`] une hojas consecutivas de un MISMO lado del papel y nunca
+/// da la vuelta a una esquina — no puede: el grafo es de segmentos RECTOS y una
+/// arista que doble la esquina no es un segmento. Así que una esquina sin hoja
+/// no es vértice de nada, y la región que la rodea se queda fuera de todo
+/// polígono activo. Medido en `tests/paper_coverage_test.rs`: la estrella de 7
+/// deja tres de sus cuatro esquinas huérfanas y solo cubre 2.644 de 4.
+///
+/// La estrella de 5 se libraba por una coincidencia, la misma que salvaba a la
+/// de 4: pone una punta en cada esquina.
+///
+/// # Por qué el ancla va DENTRO de una arista, y no en un nodo
+///
+/// Aquí está la diferencia con [`boundary_stub`]. Allí la punta nueva se coloca
+/// donde haga falta sobre un segmento —la posición es la incógnita— y basta con
+/// un nodo del árbol como ancla. Aquí la posición está DADA: es la esquina. Los
+/// dos lados que nacen de ella tienen que ser caminos activos, o sea dos
+/// ecuaciones:
+///
+/// ```text
+///     |C − a| = s·(d(ancla, a) + L)      |C − b| = s·(d(ancla, b) + L)
+/// ```
+///
+/// Con el ancla obligada a ser un nodo, la única incógnita sería `L` y el sistema
+/// quedaría SOBREDETERMINADO: dos ecuaciones para una incógnita, sin solución
+/// salvo casualidad. Dejando que el ancla sea un punto CUALQUIERA de una arista
+/// aparece la segunda incógnita —a qué distancia `u` del extremo— y el sistema se
+/// cierra. Es la misma cuenta de grados de libertad con la que Lang justifica su
+/// fractura (§5.2), reducida de cuatro a dos.
+///
+/// Restando las dos ecuaciones desaparece `L`:
+///
+/// ```text
+///     d(ancla, a) − d(ancla, b) = (|C − a| − |C − b|) / s
+/// ```
+///
+/// y el lado izquierdo es lineal en `u` con pendiente ±2 cuando `a` y `b` quedan
+/// a lados distintos de la arista (y constante cuando quedan al mismo lado, que
+/// es el caso sin solución). De ahí sale `u`, y de cualquiera de las dos
+/// ecuaciones, `L`.
+///
+/// # Lo que se comprueba antes de devolver nada
+///
+/// Que `L > 0`, que `u` cae DENTRO de la arista, y que la punta nueva respeta la
+/// condición de árbol contra TODAS las demás hojas. Si algo falla, devuelve
+/// `None`: no se inventa un stub, por la misma razón que en [`boundary_stub`] —
+/// uno inválido daría un patrón que parece bueno y no pliega.
+///
+/// Partir una arista NO cambia ninguna distancia entre las hojas que ya había:
+/// los dos trozos suman la longitud original. El árbol extendido sigue diciendo
+/// del modelo lo mismo que el original, con una punta más.
+pub fn corner_stub(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    corner: Point2<f64>,
+    leaf_a: usize,
+    leaf_b: usize,
+    tolerance: f64,
+) -> Option<CornerStub> {
+    let leaves = tree.leaves();
+    let (na, nb) = (*leaves.get(leaf_a)?, *leaves.get(leaf_b)?);
+    let (ga, gb) = (
+        (corner - positions.get(leaf_a)?.coords).coords.norm(),
+        (corner - positions.get(leaf_b)?.coords).coords.norm(),
+    );
+    if !(ga.is_finite() && gb.is_finite() && scale > 0.0) {
+        return None;
+    }
+    if ga <= tolerance || gb <= tolerance {
+        return None; // la esquina YA la ocupa una hoja: no hay nada que plantar.
+    }
+    let delta = (ga - gb) / scale;
+
+    for e in tree.edges() {
+        let (p, q, len) = (e.a, e.b, e.length);
+        let (Ok(dpa), Ok(dqa), Ok(dpb), Ok(dqb)) = (
+            tree.path_length(p, na),
+            tree.path_length(q, na),
+            tree.path_length(p, nb),
+            tree.path_length(q, nb),
+        ) else {
+            continue;
+        };
+        let a_con_p = on_side_of(tree, na, p, q, len, tolerance);
+        let b_con_p = on_side_of(tree, nb, p, q, len, tolerance);
+        // Con las dos hojas del MISMO lado la diferencia no depende de `u`: la
+        // ecuación o se cumple por casualidad o no tiene solución. No se fuerza.
+        if a_con_p == b_con_p {
+            continue;
+        }
+        // `a` del lado de `p`  ⇒  d(ancla,a) = u + dpa  y  d(ancla,b) = (len−u) + dqb.
+        // Diferencia = 2u + dpa − len − dqb.
+        let u = if a_con_p {
+            (delta - dpa + len + dqb) / 2.0
+        } else {
+            // Simétrico: diferencia = len − 2u + dqa − dpb.
+            (len + dqa - dpb - delta) / 2.0
+        };
+        if !u.is_finite() || u <= tolerance || u >= len - tolerance {
+            continue; // fuera de la arista, o pegado a un extremo (eso es un nodo).
+        }
+        let at = |n: NodeId| -> Option<f64> {
+            let (Ok(dp), Ok(dq)) = (tree.path_length(p, n), tree.path_length(q, n)) else {
+                return None;
+            };
+            Some(if on_side_of(tree, n, p, q, len, tolerance) {
+                u + dp
+            } else {
+                (len - u) + dq
+            })
+        };
+        let length = ga / scale - at(na)?;
+        if !length.is_finite() || length <= tolerance {
+            continue;
+        }
+        // Y contra TODAS las demás hojas: si viola una sola, este stub no sirve.
+        let valid = leaves.iter().enumerate().all(|(k, &nk)| {
+            if k == leaf_a || k == leaf_b {
+                return true;
+            }
+            match at(nk) {
+                Some(d) => {
+                    (positions[k] - corner).norm() - scale * (d + length) >= -tolerance
+                }
+                None => false,
+            }
+        });
+        if valid {
+            return Some(CornerStub {
+                edge: (p, q),
+                offset: u,
+                length,
+                position: corner,
+            });
+        }
+    }
+    None
+}
+
 /// Añade al árbol los STUBS que hacen falta para que ningún lado del borde
 /// quede con holgura, y devuelve el árbol extendido con sus posiciones.
 ///
@@ -385,6 +554,92 @@ fn leaves_on_each_side(
         });
         on
     })
+}
+
+/// Planta un stub en cada ESQUINA del papel que no tenga ya una hoja, y
+/// devuelve el árbol extendido con sus posiciones.
+///
+/// # Por qué antes de [`with_boundary_stubs`], y no después
+///
+/// Un stub de esquina cambia QUIÉNES son las hojas consecutivas de cada lado, y
+/// esos pares son justo lo que [`with_boundary_stubs`] fractura. Al revés, los
+/// stubs de borde se colocarían entre pares que la esquina va a dejar de tener
+/// al lado, y se estaría fracturando para nada.
+///
+/// # El orden de los ids, que es lo que puede romperlo todo
+///
+/// `Tree::leaves()` es ascendente por id y `positions[k]` corresponde a
+/// `leaves()[k]`. Cada esquina añade DOS nodos: el interior que parte la arista
+/// —que no es hoja y no aporta posición— y la punta nueva. Como los ids nuevos
+/// van al final y ninguna hoja existente deja de serlo (partir una arista no
+/// cambia el grado de sus extremos), las posiciones extendidas son las viejas
+/// seguidas de las de las esquinas, en el orden en que se plantaron.
+pub fn with_corner_stubs(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Result<(Tree, Vec<Point2<f64>>), DesignError> {
+    let border_tol = paper_size * CORNER_MATCH_RATIO;
+    let sides = leaves_on_each_side(positions, paper_size, border_tol);
+
+    // Cada esquina, con las dos hojas que la flanquean a lo largo del borde.
+    // Lado 0: y=0 ordenado por x · 1: x=size por y · 2: y=size por x · 3: x=0 por y.
+    let corners: [(Point2<f64>, Option<usize>, Option<usize>); 4] = [
+        (Point2::new(0.0, 0.0), sides[3].first().copied(), sides[0].first().copied()),
+        (Point2::new(paper_size, 0.0), sides[0].last().copied(), sides[1].first().copied()),
+        (Point2::new(paper_size, paper_size), sides[1].last().copied(), sides[2].last().copied()),
+        (Point2::new(0.0, paper_size), sides[2].first().copied(), sides[3].last().copied()),
+    ];
+
+    let mut edges: Vec<crate::tree::TreeEdge> = tree.edges().to_vec();
+    let mut new_positions: Vec<Point2<f64>> = positions.to_vec();
+    let mut next_id = tree.node_count();
+    let mut planted = 0usize;
+
+    for (corner, a, b) in corners {
+        let (Some(a), Some(b)) = (a, b) else { continue };
+        if a == b {
+            continue; // un solo vecino: la esquina no separa dos lados poblados.
+        }
+        // El stub se busca sobre el árbol ORIGINAL a propósito: las distancias
+        // entre hojas no cambian al partir aristas, así que un stub válido lo
+        // sigue siendo, y así el resultado no depende del orden de las esquinas.
+        let Some(stub) = corner_stub(tree, positions, scale, corner, a, b, tolerance) else {
+            continue; // no hay stub válido: no se inventa uno.
+        };
+        // Partir la arista: fuera la original, dentro los dos trozos y la punta.
+        let (p, q) = stub.edge;
+        let Some(pos) = edges
+            .iter()
+            .position(|e| (e.a, e.b) == (p, q) || (e.a, e.b) == (q, p))
+        else {
+            continue; // otra esquina ya partió esta arista; se deja para la próxima vuelta
+        };
+        let len = edges[pos].length;
+        edges.swap_remove(pos);
+        let middle = next_id;
+        next_id += 1;
+        edges.push(crate::tree::TreeEdge::new(p, middle, stub.offset));
+        edges.push(crate::tree::TreeEdge::new(middle, q, len - stub.offset));
+        edges.push(crate::tree::TreeEdge::new(middle, next_id, stub.length));
+        new_positions.push(stub.position);
+        next_id += 1;
+        planted += 1;
+    }
+
+    if planted == 0 {
+        return Ok((tree.clone(), positions.to_vec()));
+    }
+    let extended = Tree::new(next_id, &edges)
+        .map_err(|e| DesignError::Planar(format!("árbol con esquinas inválido: {e}")))?;
+    debug_assert_eq!(
+        extended.leaves().len(),
+        new_positions.len(),
+        "el orden de leaves() dejó de ser ascendente: el mapeo de posiciones se rompe"
+    );
+    Ok((extended, new_positions))
 }
 
 /// Cuántas hojas se asientan antes de rendirse. Cada movimiento tensa al menos
@@ -1002,7 +1257,14 @@ pub fn crease_pattern_from_tree(
     // no vale — un stub se coloca a partir de las posiciones, y moverlas después
     // lo dejaría partiendo un par que ya no es el que era.
     let settled = tighten_free_leaves(tree, positions, scale, paper_size, tolerance);
-    let (tree, positions) = with_boundary_stubs(tree, &settled, scale, paper_size, tolerance)?;
+    // Las ESQUINAS antes que los lados: un stub de esquina cambia quiénes son las
+    // hojas consecutivas de cada lado, y esos pares son justo lo que fractura
+    // `with_boundary_stubs`. Al revés se fracturaría entre pares que la esquina
+    // va a dejar de tener al lado.
+    let (with_corners, corner_pos) =
+        with_corner_stubs(tree, &settled, scale, paper_size, tolerance)?;
+    let (tree, positions) =
+        with_boundary_stubs(&with_corners, &corner_pos, scale, paper_size, tolerance)?;
     let (tree, positions) = (&tree, &positions[..]);
 
     let polygons = active_polygons(tree, positions, scale, paper_size, tolerance)?;

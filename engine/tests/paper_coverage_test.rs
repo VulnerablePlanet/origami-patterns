@@ -12,39 +12,48 @@
 //! Es la propiedad que hace del empaquetado una partición y no un dibujo. Si
 //! falta papel, ese papel no pertenece a ninguna solapa y el modelo no existe.
 //!
-//! # Lo medido
+//! # Lo medido, y cómo se movió
 //!
-//! | Árbol | Polígonos | Área cubierta | Papel |
-//! |---|---|---|---|
-//! | estrella 5 | 8 | **4.0000** | 4 |
-//! | estrella 7 | 1 | **2.6440** | 4 |
-//! | estrella 8 | 2 | 3.7015 | 4 |
-//! | árbol con espina | 2 | 3.0703 | 4 |
+//! | Árbol | Antes de las esquinas | Con `with_corner_stubs` |
+//! |---|---|---|
+//! | estrella 4 | 4.0000 | 4.0000 |
+//! | estrella 5 | 4.0000 | 4.0000 |
+//! | estrella 6 | — | **4.0000** |
+//! | estrella 7 | 2.6440 | 2.8923 |
+//! | estrella 8 | 3.7015 | **4.0000** |
+//! | árbol con espina | 3.0703 | 3.1417 |
 //!
-//! A la estrella de 7 le falta el 34 % del papel.
+//! Papel = 4 en todos los casos.
 //!
-//! # Y de ahí salen los vértices reflejos
+//! # De dónde salían los vértices reflejos
 //!
-//! Esto reordena el diagnóstico. Los `NotConvex` con giro negativo parecían un
+//! Esto reordenó el diagnóstico. Los `NotConvex` con giro negativo parecían un
 //! caso legítimo que había que resolver con la FRACTURA de Lang (§5.2). No lo
 //! son: son la cicatriz de un grafo incompleto. Dos causas, las dos medidas:
 //!
-//! 1. **Las esquinas del papel sin hoja se quedan fuera.** `active_polygons` une
-//!    hojas consecutivas de un MISMO lado (`leaves_on_each_side`) y nunca da la
-//!    vuelta a una esquina. En la estrella de 7 el contorno del único polígono va
-//!    de `(0, 0.928)` a `(0.535, 0)` en diagonal: la esquina `(0,0)` no está en
-//!    ninguna cara. Tres de las cuatro esquinas quedan así.
+//! 1. **Las esquinas del papel sin hoja se quedaban fuera.** `active_polygons`
+//!    une hojas consecutivas de un MISMO lado (`leaves_on_each_side`) y no puede
+//!    dar la vuelta a una esquina — el grafo es de segmentos RECTOS y una arista
+//!    que doble la esquina no es un segmento. RESUELTO por
+//!    `design::with_corner_stubs`, que planta una hoja en la esquina huérfana con
+//!    el ancla DENTRO de una arista del árbol (dos ecuaciones de tensión, dos
+//!    incógnitas: la longitud y dónde se engancha).
 //! 2. **Una hoja INTERIOR con solo dos caminos activos parte la cara.** El
 //!    reflejo de 270° de la estrella de 7 está en una hoja interior de grado 2:
 //!    la cara entra hasta ella y se vuelve, y la cuña de al lado se queda en la
-//!    cara exterior.
+//!    cara exterior. SIN RESOLVER.
 //!
-//! La estrella de 5 cubre el papel entero por una razón concreta y poco
-//! tranquilizadora, la misma que ya salvaba a la de 4: pone una punta en cada
-//! esquina del papel, así que no hay ninguna esquina huérfana.
+//! Las estrellas de 4 y 5 teselaban por coincidencia —ponen una punta en cada
+//! esquina del papel—; las de 6 y 8 teselan ya por el algoritmo.
 //!
-//! **Consecuencia práctica**: implementar la fractura de Lang sobre estos
-//! polígonos sería construir sobre arena. Primero hay que hacer que teselen.
+//! # Lo que impide teselar a las dos que faltan
+//!
+//! A la estrella de 7 y al árbol con espina les queda alguna esquina huérfana, y
+//! **no por la ecuación del stub**: por que un LADO ENTERO del papel se ha
+//! quedado sin ninguna hoja, así que esa esquina no tiene dos vecinas que la
+//! flanqueen y `with_corner_stubs` no tiene con qué plantear el sistema. Tratar
+//! ese caso pide que los dos extremos del lado vacío se resuelvan a la vez, y que
+//! el lado entero pase a ser camino activo.
 //!
 //! # Descartado por medición, para no repetirlo
 //!
@@ -54,7 +63,7 @@
 //! Medido: las estrellas de 7 y 8 pasan a `IsolatedVertex` y el bicho a
 //! `DanglingVertex`. Hace falta una vista global, no un umbral más alto.
 
-use engine::design::{active_polygons, tighten_free_leaves, with_boundary_stubs};
+use engine::design::{active_polygons, tighten_free_leaves, with_boundary_stubs, with_corner_stubs};
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
 use engine::tree::{Tree, TreeEdge};
 
@@ -86,8 +95,12 @@ fn covered_area(tree: &Tree) -> f64 {
     let paper = SquarePaper::new(PAPER).expect("papel valido");
     let pack = packing_search(tree, &paper, &SearchOptions::default()).expect("empaqueta");
     let (scale, raw) = (pack.best_found_scale(), pack.positions().to_vec());
+    // El camino REAL del pipeline, en su orden. Si este helper se desincroniza de
+    // `crease_pattern_from_tree`, el test deja de medir lo que dice medir — que
+    // es justo como se coló el hueco que este archivo existe para vigilar.
     let settled = tighten_free_leaves(tree, &raw, scale, PAPER, TOL);
-    let (ext, pos) = with_boundary_stubs(tree, &settled, scale, PAPER, TOL).expect("stubs");
+    let (t1, p1) = with_corner_stubs(tree, &settled, scale, PAPER, TOL).expect("esquinas");
+    let (ext, pos) = with_boundary_stubs(&t1, &p1, scale, PAPER, TOL).expect("stubs");
     let polygons = active_polygons(&ext, &pos, scale, PAPER, TOL).expect("poligonos activos");
 
     polygons
@@ -105,16 +118,25 @@ fn covered_area(tree: &Tree) -> f64 {
         .sum()
 }
 
-/// LA PROPIEDAD, donde hoy se cumple. La estrella de 5 tesela el papel entero —
-/// y por eso es el único caso con varios polígonos que llega al final.
+/// LA PROPIEDAD, donde hoy se cumple. Las estrellas de 4 y 5 la cumplían por
+/// coincidencia —ponen una punta en cada esquina del papel—; las de 6 y 8 la
+/// cumplen desde que `with_corner_stubs` planta una hoja en cada esquina
+/// huérfana, que es lo que permite al grafo doblar la esquina.
 #[test]
-fn the_five_pointed_star_tiles_the_whole_paper() {
-    let area = covered_area(&star(5, 0.5));
-    assert!(
-        (area - PAPER * PAPER).abs() < 1e-9,
-        "la estrella de 5 debe cubrir el papel entero ({}), cubre {area}",
-        PAPER * PAPER
-    );
+fn several_trees_tile_the_whole_paper() {
+    for (name, tree) in [
+        ("estrella 4", star(4, 0.5)),
+        ("estrella 5", star(5, 0.5)),
+        ("estrella 6", star(6, 0.5)),
+        ("estrella 8", star(8, 0.5)),
+    ] {
+        let area = covered_area(&tree);
+        assert!(
+            (area - PAPER * PAPER).abs() < 1e-9,
+            "{name} debe cubrir el papel entero ({}), cubre {area}",
+            PAPER * PAPER
+        );
+    }
 }
 
 /// Y DONDE NO SE CUMPLE, que es el hueco de verdad. Este test está escrito para
@@ -123,10 +145,9 @@ fn the_five_pointed_star_tiles_the_whole_paper() {
 #[test]
 fn the_other_trees_leave_paper_uncovered_and_that_is_the_real_gap() {
     let total = PAPER * PAPER;
-    let cases: [(&str, Tree, f64); 3] = [
-        ("estrella 7", star(7, 0.5), 2.6440),
-        ("estrella 8", star(8, 0.5), 3.7015),
-        ("arbol con espina", spined_tree(), 3.0703),
+    let cases: [(&str, Tree, f64); 2] = [
+        ("estrella 7", star(7, 0.5), 2.8923),
+        ("arbol con espina", spined_tree(), 3.1417),
     ];
 
     for (name, tree, expected) in cases {
