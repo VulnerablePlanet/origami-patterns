@@ -56,10 +56,31 @@
 //! diseño acababa de hacer. Medido antes de tocarlo: los polígonos con giro nulo
 //! pasan por `universal_molecule` ENTERA, gate incluido.
 //!
-//! Frontera de hoy: los `NotConvex` que quedan tienen giro NEGATIVO —vértices
-//! REFLEJOS de verdad, o sea polígonos activos no convexos: la fractura de Lang
-//! (§5.2), sin implementar— y son los que matan a las estrellas de 7 y 8 y al
-//! árbol con espina. La de 6 muere antes, en `EarsNotHonoured`.
+//! **8.15** — los polígonos activos no TESELABAN el papel: a la estrella de 7 le
+//! faltaba el 34 %. Las esquinas del papel sin hoja se quedaban fuera, porque el
+//! grafo es de segmentos RECTOS y una arista no puede doblar una esquina.
+//! `design::with_corner_stubs` planta una hoja ahí, con el ancla DENTRO de una
+//! arista del árbol — dos ecuaciones de tensión, dos incógnitas. Los seis árboles
+//! teselan ya. Ver `paper_coverage_test.rs`.
+//!
+//! **8.16** — el stub de BORDE gana el mismo grado de libertad (su longitud
+//! dejaba de estar forzada y podía así esquivar a la hoja vecina), se canonizan
+//! las esquinas al ensamblar (cada molécula planariza con SU rejilla y devolvía
+//! el mismo vértice con cuatro redondeos distintos, dispersos 1e-12, lo que
+//! pintaba una arista de 1e-12 sobre el borde del papel) y la coordinación
+//! pregunta primero a cada molécula qué repartos de oreja PUEDE servir.
+//!
+//! # Frontera de hoy: DOS causas, y ninguna es de coordinación
+//!
+//! - **Estrellas 3 y 6 y árbol con espina — `OddDegreeVertex`.** Ensamblan y
+//!   planarizan enteros y se caen en el último paso por PARIDAD. La causa está
+//!   medida: los pies de bisagra de dos moléculas vecinas caen en puntos DISTINTOS
+//!   del mismo eje compartido —en un caso, (0.3333, 1.5000) frente a
+//!   (0.4258, 1.6387)— y cada uno queda de grado 3. Con triángulos coincidían (el
+//!   pie cae en el nodo del árbol, a 1e-12); con cuadriláteros dejan de hacerlo.
+//!   Qué fija esa posición en la teoría de Lang está pendiente de investigación.
+//! - **Estrellas 7 y 8 — `NotConvex` con giro negativo.** Polígono activo NO
+//!   CONVEXO: la fractura de Lang (§5.2), sin implementar.
 
 use engine::cp::CreaseAssignment;
 use engine::design::{active_polygons, design_from_tree, with_boundary_stubs, DesignError};
