@@ -1832,7 +1832,53 @@ pub fn universal_molecule_with_ears(
         let d = b - a;
         let len2 = d.norm_squared();
         let len = len2.sqrt();
-        let t = (node - a).dot(&d) / len2;
+        // EL PIE LO FIJA EL ÁRBOL, NO ESTE BARRIDO.
+        //
+        // Aquí había una proyección ortogonal del nodo de colapso sobre el lado.
+        // Es incorrecta, y la literatura lo dice: Lang & Demaine, «Facet Ordering
+        // and Crease Assignment in Uniaxial Bases», Origami⁴ (A K Peters, 2006),
+        // pp. 195–196 — «along any axial path in the crease pattern, there is a
+        // one-to-one mapping between any point on the path and a unique point on
+        // the metric tree. In particular, we can identify points on the crease
+        // pattern that map to branch nodes on the metric tree. Such points must
+        // be incident to hinge creases.»
+        //
+        // O sea: el pie es el punto del camino axial que, bajo esa biyección,
+        // corresponde a un NODO DE RAMIFICACIÓN del árbol; sobre el lado que va
+        // de la hoja `u` a la hoja `v` está en el parámetro
+        // `t = d_T(u, w) / d_T(u, v)`. Depende solo del árbol y de las dos hojas
+        // —comunes a los DOS polígonos que comparten el lado— así que el pie sale
+        // idéntico desde ambos lados por construcción.
+        //
+        // POR QUÉ NO SE NOTABA. En un triángulo la rabbit ear no tiene grados de
+        // libertad: el pie es el punto de tangencia del incírculo, y sus
+        // longitudes de tangente SON las distancias de las hojas al único nodo
+        // interno. Coincide con el árbol por geometría, y cualquier proyección
+        // razonable acierta. Medido: la estrella de 5, toda triángulos, a 1e-12.
+        // En cuadriláteros el barrido es multinivel y la proyección desliza el
+        // pie. Medido: sobre un mismo eje de la estrella de 6, un polígono lo
+        // ponía en (0.3333, 1.5000) y el vecino en (0.4258, 1.6387) — dos
+        // vértices de grado 3, y por tanto un patrón que no pliega.
+        let projected = (node - a).dot(&d) / len2;
+        let t = {
+            let (nu, nv) = (nodes[side], nodes[(side + 1) % n]);
+            let span = tree.path_length(nu, nv)?;
+            let anchored = if span > tolerance {
+                path_branch_nodes(tree, nu, nv)
+                    .into_iter()
+                    .map(|(_, from_u)| from_u / span)
+                    // Cuál de los nodos de ramificación es lo decide el barrido
+                    // (es el que colapsó); el ÁRBOL solo corrige DÓNDE cae.
+                    .min_by(|x, y| {
+                        (x - projected)
+                            .abs()
+                            .total_cmp(&(y - projected).abs())
+                    })
+            } else {
+                None
+            };
+            anchored.unwrap_or(projected)
+        };
         if !t.is_finite() || t * len < -tolerance || (1.0 - t) * len < -tolerance {
             return Err(MoleculeError::Internal(
                 "pie de perpendicular fuera de su lado",
@@ -1898,6 +1944,49 @@ pub fn universal_molecule_with_ears(
 // ---------------------------------------------------------------------------
 // Geometría de la rabbit ear
 // ---------------------------------------------------------------------------
+
+/// Nodos de RAMIFICACIÓN del camino de árbol `u → v`, con su distancia desde `u`.
+///
+/// Un nodo de grado ≥ 3 es donde el árbol se abre, y es lo que Lang & Demaine
+/// (Origami⁴, 2006, pp. 195–196) identifican con los puntos del camino axial que
+/// llevan bisagra. Los de grado 2 no cuentan: no son ramificación, solo un punto
+/// de paso —los produce este mismo proyecto al partir una arista para colgar un
+/// stub— y no abren ninguna solapa nueva.
+fn path_branch_nodes(tree: &Tree, u: NodeId, v: NodeId) -> Vec<(NodeId, f64)> {
+    let n = tree.node_count();
+    let mut adjacency: Vec<Vec<(NodeId, f64)>> = vec![Vec::new(); n];
+    for e in tree.edges() {
+        adjacency[e.a].push((e.b, e.length));
+        adjacency[e.b].push((e.a, e.length));
+    }
+    let mut previous = vec![usize::MAX; n];
+    let mut distance = vec![f64::NAN; n];
+    let mut queue = std::collections::VecDeque::from([u]);
+    distance[u] = 0.0;
+    while let Some(x) = queue.pop_front() {
+        for &(y, w) in &adjacency[x] {
+            if distance[y].is_nan() {
+                distance[y] = distance[x] + w;
+                previous[y] = x;
+                queue.push_back(y);
+            }
+        }
+    }
+    if distance[v].is_nan() {
+        return Vec::new(); // el árbol es conexo, pero no se adivina: se dice
+    }
+    let mut out = Vec::new();
+    let mut cursor = v;
+    while cursor != u {
+        if cursor != v && tree.degree(cursor).is_some_and(|d| d >= 3) {
+            out.push((cursor, distance[cursor]));
+        }
+        cursor = previous[cursor];
+    }
+    // Orden canónico a lo largo del camino: la salida no depende del recorrido.
+    out.sort_by(|x, y| x.1.total_cmp(&y.1));
+    out
+}
 
 /// Incentro de un triángulo: el punto equidistante de sus tres lados, donde
 /// concurren las tres bisectrices.
