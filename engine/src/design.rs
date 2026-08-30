@@ -1289,6 +1289,127 @@ pub fn coherent_ear_choices(polys: &[ActivePolygon], limit: usize) -> Vec<Vec<Ve
     out
 }
 
+/// Los conjuntos de orejas que un polígono PUEDE servir de verdad, probándolos
+/// contra su propia molécula.
+///
+/// # Por qué hay que preguntárselo a la molécula
+///
+/// [`coherent_ear_choices`] resuelve el 2-factor sobre el grafo de adyacencia y
+/// no mira DENTRO de ningún barrido. Por eso propone conjuntos que la geometría
+/// no puede atender: un lado que muere en una fusión no llega al terminal y no
+/// puede llevarse una oreja, y entonces sale
+/// [`crate::molecule::MoleculeError::EarsNotHonoured`].
+///
+/// Preguntar primero cuesta `C(k, 2)` llamadas por polígono —45 para uno de diez
+/// lados— y a cambio la búsqueda deja de proponer imposibles.
+///
+/// # Y sobre todo: hace que el error diga la verdad
+///
+/// Un dominio VACÍO no significa «no encontré combinación de orejas»: significa
+/// que ese polígono no se puede rellenar, se pidan las orejas que se pidan. Está
+/// medido y es lo que pasa hoy: en la estrella de 8 el polígono de 9 lados falla
+/// los 36 conjuntos por `NotConvex`, y en la de 7 le pasa lo mismo al de 10 lados
+/// y al de 4. Sin esta comprobación el mensaje que llegaba era `EarsNotHonoured`
+/// —el error de OTRO polígono, el primero que fallara— y mandaba a arreglar la
+/// coordinación cuando lo que falta es la fractura de Lang (§5.2).
+///
+/// Devuelve los conjuntos viables y, si no hay ninguno, la causa representativa.
+pub fn feasible_ear_sets(
+    polygon: &ActivePolygon,
+    tree: &Tree,
+    scale: f64,
+    tolerance: f64,
+) -> (Vec<Vec<usize>>, Option<String>) {
+    let k = polygon.corners.len();
+    if k < 3 {
+        return (Vec::new(), Some("polígono de menos de 3 lados".into()));
+    }
+    let need = k - 2;
+    let mut out = Vec::new();
+    let mut cause = None;
+    for mask in 0u32..(1u32 << k) {
+        if mask.count_ones() as usize != need {
+            continue;
+        }
+        let ears: Vec<usize> = (0..k).filter(|i| mask >> i & 1 == 1).collect();
+        match crate::molecule::universal_molecule_with_ears(
+            &polygon.corners,
+            tree,
+            &polygon.nodes,
+            scale,
+            &ears,
+            tolerance,
+        ) {
+            Ok(_) => out.push(ears),
+            Err(e) => {
+                if cause.is_none() {
+                    cause = Some(format!("{e:?}"));
+                }
+            }
+        }
+    }
+    let cause = if out.is_empty() { cause } else { None };
+    (out, cause)
+}
+
+/// Elecciones coherentes RESTRINGIDAS a lo que cada polígono puede servir.
+///
+/// Mismo criterio de coherencia que [`coherent_ear_choices`] —los dos dueños de
+/// cada lado interior tienen que coincidir— pero eligiendo dentro del dominio de
+/// cada polígono en vez de sobre todos los repartos combinatorios. Nunca propone
+/// algo que la molécula vaya a rechazar.
+pub fn coherent_ear_choices_within(
+    polys: &[ActivePolygon],
+    domains: &[Vec<Vec<usize>>],
+    limit: usize,
+) -> Vec<Vec<Vec<usize>>> {
+    let mut chosen: Vec<Vec<usize>> = vec![Vec::new(); polys.len()];
+    let mut out = Vec::new();
+    domain_search(polys, domains, 0, &mut chosen, &mut out, limit);
+    out
+}
+
+/// Backtracking sobre los dominios: el polígono `i` prueba cada conjunto suyo y
+/// se comprueba contra los YA elegidos en los lados que comparte con ellos.
+fn domain_search(
+    polys: &[ActivePolygon],
+    domains: &[Vec<Vec<usize>>],
+    i: usize,
+    chosen: &mut Vec<Vec<usize>>,
+    out: &mut Vec<Vec<Vec<usize>>>,
+    limit: usize,
+) {
+    if out.len() >= limit {
+        return;
+    }
+    if i == polys.len() {
+        out.push(chosen.clone());
+        return;
+    }
+    for candidate in &domains[i] {
+        // Coherencia contra los polígonos ya decididos: en cada lado compartido,
+        // o los dos ponen oreja o ninguno.
+        let compatible = (0..i).all(|j| {
+            (0..polys[i].nodes.len()).all(|a| {
+                let key = side_key(&polys[i], a);
+                match (0..polys[j].nodes.len()).find(|&b| side_key(&polys[j], b) == key) {
+                    None => true,
+                    Some(b) => candidate.contains(&a) == chosen[j].contains(&b),
+                }
+            })
+        });
+        if !compatible {
+            continue;
+        }
+        chosen[i] = candidate.clone();
+        domain_search(polys, domains, i + 1, chosen, out, limit);
+        chosen[i] = Vec::new();
+        if out.len() >= limit {
+            return;
+        }
+    }
+}
+
 /// Backtracking del 2-factor: `decided[lado] == true` significa «este lado se
 /// queda SIN oreja». Se recorre polígono a polígono; cada uno debe acabar con
 /// exactamente dos, contando los que ya fijó un vecino.
@@ -1581,10 +1702,30 @@ pub fn crease_pattern_from_tree(
         .filter(|(a, b)| !on_paper_border(*a, *b, paper_size, paper_size * CORNER_MATCH_RATIO))
         .collect();
 
-    // La COORDINACIÓN. Cada elección coherente se prueba entera —moléculas,
-    // ensamblado y asignación axial— porque la coherencia no basta: medido, de
-    // las 47 coherentes de la estrella de 5 solo 34 dejan la paridad limpia.
-    let choices = coherent_ear_choices(&polygons, MAX_EAR_SOLUTIONS);
+    // La COORDINACIÓN, en dos pasos.
+    //
+    // PRIMERO se le pregunta a cada molécula qué repartos de oreja puede servir
+    // de verdad. Sin esto, el 2-factor propone sobre el grafo de adyacencia sin
+    // mirar dentro de ningún barrido, y el error que llegaba era el del primer
+    // polígono que fallase — que no tiene por qué ser el que importa. Medido: en
+    // la estrella de 8 el mensaje decía `EarsNotHonoured` mientras la causa real
+    // era que su polígono de NUEVE lados falla los 36 repartos por `NotConvex`.
+    // Un dominio vacío no es «no encontré combinación»: es «este polígono no se
+    // puede rellenar», y hay que decirlo así.
+    let mut domains = Vec::with_capacity(polygons.len());
+    for poly in &polygons {
+        let (sets, cause) = feasible_ear_sets(poly, tree, scale, tolerance);
+        if let Some(cause) = cause {
+            return Err(DesignError::Molecule(cause));
+        }
+        domains.push(sets);
+    }
+
+    // DESPUÉS el 2-factor, ya restringido a esos dominios. Sigue haciendo falta
+    // probar cada solución entera —ensamblado y asignación axial— porque la
+    // coherencia no basta: medido, de las 47 coherentes de la estrella de 5 solo
+    // 34 dejan la paridad limpia.
+    let choices = coherent_ear_choices_within(&polygons, &domains, MAX_EAR_SOLUTIONS);
     if choices.is_empty() {
         return Err(DesignError::NoCoherentEarChoice);
     }

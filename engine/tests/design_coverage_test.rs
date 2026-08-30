@@ -192,15 +192,16 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
 ///   clase de defecto que la Fase 8.12 cazó en la estrella de 5 —una bisagra que
 ///   muere al llegar a un eje porque la molécula vecina no emitió su mitad— y es
 ///   el frente más cercano a resolverse, porque bloquea TRES casos.
-/// - **7 puntas**: `NotConvex` con giro NEGATIVO, un vértice REFLEJO de verdad.
-///   Es la fractura de Lang (§5.2), sin implementar. Ya es el único caso con esa
-///   causa: los reflejos de la de 8 y del bicho desaparecieron al dejar que los
-///   stubs de borde se anclaran dentro de una arista.
-/// - **8 puntas**: `EarsNotHonoured`. La coordinación pide una oreja en un lado
-///   que su molécula no puede servir, porque el 2-factor se resuelve sobre el
-///   grafo de adyacencia SIN mirar por dentro de cada barrido. Medido: de sus 150
-///   elecciones coherentes, CERO son aceptadas por todas las moléculas — así que
-///   aquí no basta con buscar más, hay que acoplar las dos cosas.
+/// - **7 y 8 puntas**: `NotConvex` con giro NEGATIVO, un vértice REFLEJO de
+///   verdad. Es la fractura de Lang (§5.2), sin implementar.
+///
+///   CORRECCIÓN: la de 8 figuraba aquí como `EarsNotHonoured`, y era falso. El
+///   mensaje venía del primer polígono que fallara, no del que importa. Al
+///   preguntar a cada molécula qué repartos de oreja puede servir
+///   (`feasible_ear_sets`) sale la verdad medida: su polígono de NUEVE lados
+///   falla los 36 repartos por `NotConvex`, y el de 7 lo mismo con su polígono de
+///   diez lados y otro de cuatro. No es un problema de coordinación: es que esos
+///   polígonos no se pueden rellenar, se pidan las orejas que se pidan.
 #[test]
 fn every_failure_names_its_exact_cause_instead_of_producing_a_bad_pattern() {
     // Cada caso es «cuántas puntas» y «qué causa se espera». El predicado va
