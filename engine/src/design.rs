@@ -556,6 +556,51 @@ fn leaves_on_each_side(
     })
 }
 
+/// El stub de esquina cuando la segunda tensión NO puede ser la otra vecina de
+/// borde: se busca contra CUALQUIER hoja.
+///
+/// # Cuándo hace falta, y por qué no es un parche
+///
+/// [`corner_stub`] tensa la esquina contra sus dos vecinas a lo largo del borde.
+/// Eso falla en dos casos reales:
+///
+/// - Un LADO ENTERO del papel se queda sin hojas. Entonces la segunda vecina de
+///   la esquina sería la hoja de la OTRA esquina del mismo lado, que tampoco
+///   existe todavía: la dependencia es circular.
+/// - Las dos vecinas existen pero el sistema no tiene solución.
+///
+/// La clave para salir es darse cuenta de que **el lado vacío no tiene por qué
+/// quedar tenso aquí**: [`with_boundary_stubs`] corre DESPUÉS y parte con un stub
+/// cualquier tramo de borde con holgura. Lo que la esquina necesita no es tensar
+/// contra la vecina que falta, sino tensar contra ALGO — y un camino activo entre
+/// dos hojas es igual de legítimo si va por el interior del papel que si va por
+/// el borde.
+///
+/// Así que el sistema sigue siendo el mismo, dos ecuaciones y dos incógnitas: la
+/// primera tensión contra la vecina de borde que sí existe, y la segunda contra
+/// la primera hoja que dé un stub válido, en orden de índice para que la salida
+/// sea determinista.
+///
+/// MEDIDO, y es lo que descartó el camino anterior: se intentó resolver las dos
+/// esquinas de un lado vacío A LA VEZ, imponiendo que las dos puntas colgaran del
+/// MISMO nodo para cerrar el sistema. Con esa condición la ecuación queda
+/// `d(m,a) + d(m,b) = (|C1−a| + |C2−b| − |C1−C2|) / s`, y en la estrella de 7 el
+/// lado derecho vale **−0.637**. Un lado izquierdo que es suma de distancias no
+/// puede ser negativo: la condición canónica que se había elegido excluía
+/// justamente el caso que pretendía resolver.
+fn corner_stub_any(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    corner: Point2<f64>,
+    leaf_a: usize,
+    tolerance: f64,
+) -> Option<CornerStub> {
+    (0..tree.leaves().len())
+        .filter(|&b| b != leaf_a)
+        .find_map(|b| corner_stub(tree, positions, scale, corner, leaf_a, b, tolerance))
+}
+
 /// Planta un stub en cada ESQUINA del papel que no tenga ya una hoja, y
 /// devuelve el árbol extendido con sus posiciones.
 ///
@@ -599,14 +644,30 @@ pub fn with_corner_stubs(
     let mut planted = 0usize;
 
     for (corner, a, b) in corners {
-        let (Some(a), Some(b)) = (a, b) else { continue };
-        if a == b {
-            continue; // un solo vecino: la esquina no separa dos lados poblados.
-        }
+        // La vecina de borde: la que hay: si un lado está vacío, solo habrá una.
+        let Some(first) = a.or(b) else { continue };
         // El stub se busca sobre el árbol ORIGINAL a propósito: las distancias
         // entre hojas no cambian al partir aristas, así que un stub válido lo
         // sigue siendo, y así el resultado no depende del orden de las esquinas.
-        let Some(stub) = corner_stub(tree, positions, scale, corner, a, b, tolerance) else {
+        //
+        // Con las DOS vecinas de borde se intenta primero el caso limpio; si no
+        // sale —o si un lado está vacío y solo hay una—, la segunda tensión se
+        // busca contra CUALQUIER hoja. Ver `corner_stub_any`.
+        let second = b.filter(|&b| b != first);
+        let stub = second
+            // 1. El caso limpio: tensa contra sus DOS vecinas de borde.
+            .and_then(|s| corner_stub(tree, positions, scale, corner, first, s, tolerance))
+            // 2. Contra una vecina de borde y CUALQUIER otra hoja. Se prueban las
+            //    dos vecinas porque la ecuación no es simétrica: cuál sea la
+            //    primera tensión cambia qué anclas resuelven el sistema, y una
+            //    puede salir donde la otra no. Medido en el árbol con espina.
+            .or_else(|| corner_stub_any(tree, positions, scale, corner, first, tolerance))
+            .or_else(|| {
+                second.and_then(|s| {
+                    corner_stub_any(tree, positions, scale, corner, s, tolerance)
+                })
+            });
+        let Some(stub) = stub else {
             continue; // no hay stub válido: no se inventa uno.
         };
         // Partir la arista: fuera la original, dentro los dos trozos y la punta.

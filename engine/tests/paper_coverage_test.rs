@@ -14,54 +14,48 @@
 //!
 //! # Lo medido, y cómo se movió
 //!
-//! | Árbol | Antes de las esquinas | Con `with_corner_stubs` |
-//! |---|---|---|
-//! | estrella 4 | 4.0000 | 4.0000 |
-//! | estrella 5 | 4.0000 | 4.0000 |
-//! | estrella 6 | — | **4.0000** |
-//! | estrella 7 | 2.6440 | 2.8923 |
-//! | estrella 8 | 3.7015 | **4.0000** |
-//! | árbol con espina | 3.0703 | 3.1417 |
-//!
 //! Papel = 4 en todos los casos.
+//!
+//! | Árbol | Sin esquinas | Con esquinas | Con esquinas «contra cualquier hoja» |
+//! |---|---|---|---|
+//! | estrella 4 | 4.0000 | 4.0000 | 4.0000 |
+//! | estrella 5 | 4.0000 | 4.0000 | 4.0000 |
+//! | estrella 6 | — | **4.0000** | 4.0000 |
+//! | estrella 7 | 2.6440 | 2.8923 | **4.0000** |
+//! | estrella 8 | 3.7015 | **4.0000** | 4.0000 |
+//! | árbol con espina | 3.0703 | 3.1417 | **4.0000** |
 //!
 //! # De dónde salían los vértices reflejos
 //!
 //! Esto reordenó el diagnóstico. Los `NotConvex` con giro negativo parecían un
 //! caso legítimo que había que resolver con la FRACTURA de Lang (§5.2). No lo
-//! son: son la cicatriz de un grafo incompleto. Dos causas, las dos medidas:
+//! son del todo: en buena parte eran la cicatriz de un grafo incompleto. Dos
+//! causas, las dos medidas:
 //!
 //! 1. **Las esquinas del papel sin hoja se quedaban fuera.** `active_polygons`
-//!    une hojas consecutivas de un MISMO lado (`leaves_on_each_side`) y no puede
-//!    dar la vuelta a una esquina — el grafo es de segmentos RECTOS y una arista
-//!    que doble la esquina no es un segmento. RESUELTO por
-//!    `design::with_corner_stubs`, que planta una hoja en la esquina huérfana con
-//!    el ancla DENTRO de una arista del árbol (dos ecuaciones de tensión, dos
-//!    incógnitas: la longitud y dónde se engancha).
-//! 2. **Una hoja INTERIOR con solo dos caminos activos parte la cara.** El
-//!    reflejo de 270° de la estrella de 7 está en una hoja interior de grado 2:
-//!    la cara entra hasta ella y se vuelve, y la cuña de al lado se queda en la
-//!    cara exterior. SIN RESOLVER.
-//!
-//! Las estrellas de 4 y 5 teselaban por coincidencia —ponen una punta en cada
-//! esquina del papel—; las de 6 y 8 teselan ya por el algoritmo.
-//!
-//! # Lo que impide teselar a las dos que faltan
-//!
-//! A la estrella de 7 y al árbol con espina les queda alguna esquina huérfana, y
-//! **no por la ecuación del stub**: por que un LADO ENTERO del papel se ha
-//! quedado sin ninguna hoja, así que esa esquina no tiene dos vecinas que la
-//! flanqueen y `with_corner_stubs` no tiene con qué plantear el sistema. Tratar
-//! ese caso pide que los dos extremos del lado vacío se resuelvan a la vez, y que
-//! el lado entero pase a ser camino activo.
+//!    une hojas consecutivas de un MISMO lado y no puede dar la vuelta a una
+//!    esquina — el grafo es de segmentos RECTOS y una arista que doble la esquina
+//!    no es un segmento. **RESUELTA** por `design::with_corner_stubs`.
+//! 2. **Una hoja INTERIOR con solo dos caminos activos parte la cara.** La cara
+//!    entra hasta ella y se vuelve, y la cuña de al lado se queda en la cara
+//!    exterior. **SIN RESOLVER**: es el vértice reflejo que sigue matando a las
+//!    estrellas de 7 y 8 y al árbol con espina.
 //!
 //! # Descartado por medición, para no repetirlo
 //!
-//! Exigir grado ≥ 3 a las hojas INTERIORES en `tighten_free_leaves` (en vez de
-//! ≥ 2) parece la cura de la causa 2. Empeora: el asentamiento es codicioso, hoja
-//! a hoja, y mover una para que gane su tercer camino le ROBA la tensión a otra.
-//! Medido: las estrellas de 7 y 8 pasan a `IsolatedVertex` y el bicho a
-//! `DanglingVertex`. Hace falta una vista global, no un umbral más alto.
+//! - Exigir grado ≥ 3 a las hojas INTERIORES en `tighten_free_leaves` (en vez de
+//!   ≥ 2) parece la cura de la causa 2. Empeora: el asentamiento es codicioso,
+//!   hoja a hoja, y mover una para que gane su tercer camino le ROBA la tensión a
+//!   otra. Medido: las estrellas de 7 y 8 pasan a `IsolatedVertex` y el bicho a
+//!   `DanglingVertex`. Hace falta vista global, no un umbral más alto.
+//! - Resolver las dos esquinas de un lado VACÍO a la vez, con las dos puntas
+//!   colgando del MISMO nodo para cerrar el sistema. La ecuación queda
+//!   `d(m,a) + d(m,b) = (|C1−a| + |C2−b| − |C1−C2|) / s` y en la estrella de 7 el
+//!   lado derecho vale **−0.637**: una suma de distancias no puede ser negativa,
+//!   así que la condición canónica excluía justo el caso que quería resolver. La
+//!   salida fue ver que el lado vacío NO tiene que quedar tenso ahí —
+//!   `with_boundary_stubs` lo parte después— y tensar la esquina contra
+//!   cualquier otra hoja.
 
 use engine::design::{active_polygons, tighten_free_leaves, with_boundary_stubs, with_corner_stubs};
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
@@ -118,50 +112,50 @@ fn covered_area(tree: &Tree) -> f64 {
         .sum()
 }
 
-/// LA PROPIEDAD, donde hoy se cumple. Las estrellas de 4 y 5 la cumplían por
-/// coincidencia —ponen una punta en cada esquina del papel—; las de 6 y 8 la
-/// cumplen desde que `with_corner_stubs` planta una hoja en cada esquina
-/// huérfana, que es lo que permite al grafo doblar la esquina.
+/// LA PROPIEDAD, y ahora se cumple en TODOS los casos que el proyecto mide.
+///
+/// Conviene saber por qué cada uno, porque no es el mismo motivo: las estrellas
+/// de 4 y 5 teselaban ya antes, por una coincidencia de la geometría (ponen una
+/// punta en cada esquina del papel). Las de 6, 7 y 8 y el árbol con espina
+/// teselan por el algoritmo — `design::with_corner_stubs` planta una hoja en cada
+/// esquina huérfana.
 #[test]
-fn several_trees_tile_the_whole_paper() {
+fn every_measured_tree_tiles_the_whole_paper() {
     for (name, tree) in [
         ("estrella 4", star(4, 0.5)),
         ("estrella 5", star(5, 0.5)),
         ("estrella 6", star(6, 0.5)),
+        ("estrella 7", star(7, 0.5)),
         ("estrella 8", star(8, 0.5)),
+        ("arbol con espina", spined_tree()),
     ] {
         let area = covered_area(&tree);
         assert!(
             (area - PAPER * PAPER).abs() < 1e-9,
-            "{name} debe cubrir el papel entero ({}), cubre {area}",
+            "{name} debe cubrir el papel entero ({}), cubre {area}. Si esto falla,              una esquina volvio a quedarse huerfana — mira `with_corner_stubs`.",
             PAPER * PAPER
         );
     }
 }
 
-/// Y DONDE NO SE CUMPLE, que es el hueco de verdad. Este test está escrito para
-/// FALLAR el día que el algoritmo mejore: si algún caso pasa a cubrir el papel,
-/// hay que venir aquí, comprobarlo y mover la frontera a conciencia.
+/// Y lo que teselar NO arregla, para que nadie lea el test de arriba como más de
+/// lo que dice. Teselar es NECESARIO y no suficiente: las estrellas de 7 y 8 y el
+/// árbol con espina cubren el papel entero y siguen sin producir un patrón,
+/// porque les queda un vértice REFLEJO — la causa 2, la hoja interior de grado 2
+/// que parte la cara, que sigue sin resolver.
 #[test]
-fn the_other_trees_leave_paper_uncovered_and_that_is_the_real_gap() {
-    let total = PAPER * PAPER;
-    let cases: [(&str, Tree, f64); 2] = [
-        ("estrella 7", star(7, 0.5), 2.8923),
-        ("arbol con espina", spined_tree(), 3.1417),
-    ];
-
-    for (name, tree, expected) in cases {
+fn tiling_is_necessary_but_not_sufficient() {
+    use engine::design::design_from_tree;
+    for (name, tree) in [
+        ("estrella 7", star(7, 0.5)),
+        ("estrella 8", star(8, 0.5)),
+        ("arbol con espina", spined_tree()),
+    ] {
         let area = covered_area(&tree);
+        assert!((area - PAPER * PAPER).abs() < 1e-9, "{name} tesela");
         assert!(
-            area < total - 1e-6,
-            "{name}: cubre {area} de {total}. Si ya tesela, BUENA noticia: \
-             comprueba que los poligonos son convexos y mueve la frontera."
-        );
-        assert!(
-            (area - expected).abs() < 1e-3,
-            "{name}: se esperaba cubrir ~{expected} y cubre {area}. La cifra \
-             cambio, asi que algo aguas arriba se movio — averigua que antes de \
-             actualizar el numero."
+            design_from_tree(&tree, PAPER, &SearchOptions::default(), TOL).is_err(),
+            "{name} ya produce un patron pese al vertice reflejo. Si es correcto,              BUENA noticia: comprueba el patron y mueve la frontera."
         );
     }
 }
