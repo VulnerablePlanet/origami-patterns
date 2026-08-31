@@ -56,110 +56,65 @@ fn propagar(tree: &Tree) -> Vec<Result<(), MoleculeError>> {
         .collect()
 }
 
-/// La pseudohinge de Lang & Demaine (p. 196) cierra una clase entera de fallo.
+/// Ningún vértice interior queda con grado IMPAR.
 ///
-/// Un nodo interior al que no llega NINGUNA bisagra se queda con sus crestas
-/// solas, y si son impares no hay asignación montaña/valle que lo salve. La
-/// pseudohinge le baja una crease a la frontera y la paridad se arregla.
+/// Un grado impar significa que falta un pliegue, y no hay asignación
+/// montaña/valle que lo salve —sea cual sea—. Que no quede ninguno en los seis
+/// árboles es la prueba de que la bisagra alcanza TODOS los nodos de su nivel.
 ///
-/// El test no mide «cuántas moléculas salen» —ese número no se movió— sino que
-/// en el bicho no queda ya NINGÚN vértice de grado impar. Sin la pseudohinge
-/// fallaba por uno de grado 3 en (0.410517, 1.789681), que es exactamente un
-/// nodo interior sin bisagra.
+/// No siempre fue así: con la bisagra tendida como recta del pie a un destino
+/// único, la estrella de 6 y el bicho dejaban vértices de grado 3, y hubo que
+/// taparlos con la pseudohinge de Lang (p. 196). Tendida como el árbol de
+/// nivel, la pseudohinge se dispara CERO veces y se retiró: el nodo huérfano
+/// era el síntoma de la recta que se saltaba nodos, no una pieza que faltara.
 #[test]
-fn pseudohinges_cierran_la_clase_de_grado_impar() {
-    for (i, r) in propagar(&bicho()).iter().enumerate() {
-        if let Err(MoleculeError::PropagationLeftBadVertex { degree, x, y, .. }) = r {
-            assert_eq!(
-                degree % 2,
-                0,
-                "bicho p{i}: el vértice ({x}, {y}) quedó con grado IMPAR {degree}.                  La pseudohinge existe justamente para que eso no pase: si un nodo                  interior se queda sin bisagra, se le baja una crease a la frontera."
-            );
+fn ningun_vertice_interior_queda_con_grado_impar() {
+    for (nombre, tree) in [
+        ("estrella 4", estrella(4, 0.5)),
+        ("estrella 5", estrella(5, 0.5)),
+        ("estrella 6", estrella(6, 0.5)),
+        ("estrella 7", estrella(7, 0.5)),
+        ("estrella 8", estrella(8, 0.5)),
+        ("bicho", bicho()),
+    ] {
+        for (i, r) in propagar(&tree).iter().enumerate() {
+            if let Err(MoleculeError::PropagationLeftBadVertex { degree, x, y, .. }) = r {
+                assert_eq!(
+                    degree % 2,
+                    0,
+                    "{nombre} p{i}: el vértice ({x}, {y}) quedó con grado IMPAR {degree}.                      Falta una bisagra: algún nodo interior de ese nivel no está                      conectado, y el árbol de nivel existe justamente para que eso                      no pase. NO se arregla con una pseudohinge — eso lo taparía."
+                );
+            }
         }
     }
 }
 
-/// Y lo que la pseudohinge NO cubre, dicho con nombre en vez de callado.
+/// Y la topología no se rompe por ningún otro lado.
 ///
-/// La estrella de 6 conserva un vértice de grado 7. Es impar, pero NO es la
-/// clase de arriba: a ese nodo sí le llegan bisagras, así que la pseudohinge lo
-/// salta a propósito. Un nodo con bisagras y grado impar significa que falta
-/// una bisagra DE VERDAD, y bajarle una pseudohinge sería taparlo, no
-/// arreglarlo: la pseudohinge no mapea a ningún nodo de ramificación.
+/// Los tres modos de fallo que las construcciones descartadas producían —caras
+/// de área nula, bisagras pisando el borde, pliegues colgantes— salen todos de
+/// `planarize`, no del gate de Kawasaki. Que no aparezca ninguno es lo que
+/// separa «el patrón está incompleto» de «el patrón está mal trazado», y este
+/// proyecto prefiere lo primero.
 ///
-/// Cuando la propagación por profundidad esté bien (ver el test siguiente),
-/// este vértice debería desaparecer solo. Si desaparece antes, hay que venir a
-/// entender por qué.
+/// El MST sobre todos los puntos rompía esto (unía dos pies por fuera, pegado
+/// al borde) y la cadena ordenada por proyección también.
 #[test]
-fn el_grado_impar_que_queda_es_de_otra_clase_y_esta_localizado() {
-    let impares: Vec<_> = propagar(&estrella(6, 0.5))
-        .into_iter()
-        .filter_map(|r| match r {
-            Err(MoleculeError::PropagationLeftBadVertex { degree, x, y, .. })
-                if degree % 2 == 1 =>
-            {
-                Some((degree, x, y))
+fn lo_que_falla_falla_por_kawasaki_y_no_por_geometria_degenerada() {
+    for (nombre, tree) in [
+        ("estrella 6", estrella(6, 0.5)),
+        ("estrella 7", estrella(7, 0.5)),
+        ("estrella 8", estrella(8, 0.5)),
+        ("bicho", bicho()),
+    ] {
+        for (i, r) in propagar(&tree).iter().enumerate() {
+            if let Err(e) = r {
+                assert!(
+                    !matches!(e, MoleculeError::Planar(_)),
+                    "{nombre} p{i}: la planarización falló ({e}). Un fallo de                      `planar` significa geometría DEGENERADA —trazos superpuestos,                      una bisagra sobre el borde—, no un patrón incompleto."
+                );
             }
-            _ => None,
-        })
-        .collect();
-
-    assert_eq!(
-        impares.len(),
-        1,
-        "la estrella de 6 tenía UN vértice de grado impar y ahora tiene {}: {impares:?}.          Si bajó a cero la propagación mejoró y este test sobra; si subió, se rompió algo",
-        impares.len()
-    );
-    assert_eq!(impares[0].0, 7, "el grado del vértice que queda cambió: {impares:?}");
-}
-
-/// LA FRONTERA, y su causa exacta.
-///
-/// Los sectores de la forma `a, 180−a, a, 180−a` en un vértice de grado 4 son
-/// DOS RECTAS cruzándose. Y una bisagra recta cruzando una cresta recta es el
-/// caso que ya está demostrado imposible: la suma alterna vale `4a − 360`, nula
-/// solo si a = 90°. Es decir, la bisagra ATRAVESÓ la cresta sin reflejarse.
-///
-/// Por qué no se reflejó, medido: el conjunto de nivel solo ve las crestas
-/// cuyos DOS extremos tienen profundidad conocida, y `depth_at` devuelve un
-/// `NodeId`. Los puntos de quiebre que el barrido genera al fusionar el frente
-/// tienen profundidad EN MEDIO de una arista del árbol, no sobre un nodo, así
-/// que devuelven `None` y su cresta se descarta entera. En el bicho eso deja
-/// 2 crestas visibles de 9: el 78% de los cruces son invisibles, y sin cruces
-/// el camino se tiende recto.
-///
-/// El arreglo NO es un parche en el cálculo del cruce: es que el TIPO de la
-/// profundidad está mal. Una profundidad es un punto del árbol métrico —una
-/// arista y una fracción—, no un nodo.
-#[test]
-fn lo_que_queda_es_una_bisagra_recta_cruzando_una_cresta_recta() {
-    let fallos: Vec<_> = propagar(&bicho())
-        .into_iter()
-        .filter_map(|r| match r {
-            Err(MoleculeError::PropagationLeftBadVertex { sectors, .. }) if sectors.len() == 4 => {
-                Some(sectors)
-            }
-            _ => None,
-        })
-        .collect();
-
-    assert!(
-        !fallos.is_empty(),
-        "el bicho ya no falla por un vértice de grado 4: si la propagación mejoró, \
-         este test sobra y hay que retirarlo con la medición nueva delante"
-    );
-
-    for sectores in fallos {
-        let (a, b, c, d) = (sectores[0], sectores[1], sectores[2], sectores[3]);
-        assert!(
-            (a - c).abs() < 1e-6 && (b - d).abs() < 1e-6 && (a + b - 180.0).abs() < 1e-6,
-            "sectores {sectores:?}: se esperaban DOS RECTAS cruzándose (a, 180−a, a, 180−a). \
-             Si ya no lo son, el fallo cambió de naturaleza y el diagnóstico de \
-             `depth_at` como cuello de botella hay que rehacerlo"
-        );
-        assert!(
-            (a - 90.0).abs() > 1.0,
-            "un cruce a 90° SÍ cumple Kawasaki: este vértice no debería estar fallando"
-        );
+        }
     }
 }
+

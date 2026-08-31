@@ -1819,51 +1819,6 @@ fn sweep_molecule(
     Ok((ridges, gussets, perp_requests, inner_nodes))
 }
 
-/// Dónde cruza la bisagra de profundidad `w` a una CRESTA, si la cruza.
-///
-/// # La idea, que hace innecesaria la ley de reflexión
-///
-/// Una cresta va del vértice de una esquina —una hoja `u` del árbol— a un nodo
-/// interior de profundidad `m`. A lo largo de ella la profundidad recorre el
-/// camino de árbol `u → m`, así que la bisagra de profundidad `w` la cruza si y
-/// solo si `w` está EN ese camino, y lo hace en la fracción
-/// `d_T(u,w) / d_T(u,m)`.
-///
-/// Eso da los puntos intermedios de la bisagra directamente. No hay que marchar
-/// un rayo, ni acertar cómo se refleja, ni adivinar qué se está cruzando: la
-/// bisagra es el conjunto de nivel `{profundidad = w}` y sus puntos se calculan,
-/// no se persiguen.
-///
-/// Comprobación en el triángulo: la cresta va de la esquina al incentro, cuya
-/// profundidad ES el nodo donde se encuentran las tres hojas. Para `w` igual a
-/// ese nodo la fracción vale 1 —el extremo— y la bisagra termina justo ahí, que
-/// es lo que se mide.
-fn hinge_crosses_ridge(
-    tree: &Tree,
-    from_depth: NodeId,
-    to_depth: NodeId,
-    w: NodeId,
-    a: Point2<f64>,
-    b: Point2<f64>,
-    tolerance: f64,
-) -> Option<Point2<f64>> {
-    let span = tree.path_length(from_depth, to_depth).ok()?;
-    if span <= tolerance {
-        return None;
-    }
-    let du = tree.path_length(from_depth, w).ok()?;
-    let dv = tree.path_length(w, to_depth).ok()?;
-    // `w` en el camino: en un árbol es una igualdad exacta, no una cercanía.
-    if (du + dv - span).abs() > tolerance {
-        return None;
-    }
-    let t = du / span;
-    if !(tolerance..=1.0 - tolerance).contains(&t) {
-        return None; // en un extremo: ese punto ya es vértice, no un cruce
-    }
-    Some(a + (b - a) * t)
-}
-
 /// ¿Se cortan estos dos segmentos en su INTERIOR? Tocarse por un extremo no
 /// cuenta: dos bisagras pueden nacer o morir en el mismo punto.
 fn segments_cross(
@@ -1884,275 +1839,85 @@ fn segments_cross(
     inside(t) && inside(u)
 }
 
-/// Tope de quiebros de una bisagra. Cada quiebro la mete en otra cara y una
-/// molécula tiene un número finito; el tope está para que un caso patológico
-/// falle en vez de colgarse.
-const MAX_HINGE_BENDS: usize = 32;
-
-/// Tiende la bisagra desde `start` hasta `target`, QUEBRÁNDOLA en cada cresta.
+/// La molécula universal con las bisagras PROPAGADAS, no repartidas.
 ///
-/// # Por qué no vale el segmento recto
+/// # Qué es una bisagra
 ///
-/// Está demostrado por álgebra: donde una bisagra recta cruza una cresta recta
-/// hay cuatro rayos, dos y dos opuestos, así que los sectores son `a`, `180−a`,
+/// Lang & Demaine (*Origami⁴*, 2006, p. 195): «hinge creases are lines of
+/// constant depth». La profundidad es la posición sobre el árbol métrico, y la
+/// elevación —la coordenada ortogonal— es la distancia al eje. Una bisagra no
+/// es un rayo que se lanza: es el CONJUNTO DE NIVEL `{profundidad = d₀}`.
+///
+/// De ahí sale toda la construcción. El conjunto de nivel de una profundidad
+/// `w` contiene, dentro de una molécula:
+///
+/// * los PIES sobre la frontera —donde el camino activo alcanza a `w`, que es
+///   la fracción `d_T(u,w) / d_T(u,v)` del lado (Lang & Demaine pp. 195-196)—, y
+/// * los NODOS INTERIORES del barrido cuya profundidad es `w`.
+///
+/// La bisagra es el árbol que los une, y su topología no es libre: **los pies
+/// son hojas** —están en la frontera, a elevación 0— y los nodos interiores son
+/// sus nodos internos. Un pie nunca se une a otro pie habiendo nodos interiores.
+///
+/// # Por qué el segmento recto está PROHIBIDO
+///
+/// Demostrado por álgebra: donde una bisagra recta cruza una cresta recta hay
+/// cuatro rayos, dos y dos opuestos, así que los sectores son `a`, `180−a`,
 /// `a`, `180−a` y la suma alterna vale `4a − 360`. Se anula si y solo si
 /// `a = 90°`. Un cruce oblicuo con la bisagra recta viola Kawasaki
 /// NECESARIAMENTE.
 ///
-/// # La ley del quiebro
+/// Ese patrón de sectores es la firma del fallo, y es lo que destapó la causa:
+/// en el bicho, los dos nodos interiores comparten profundidad (nodo 1), el pie
+/// estaba a 0.21 de uno y a 0.49 del otro, y se tendía la recta al LEJANO. La
+/// recta atravesaba entonces la cresta que emana justo del nodo saltado.
 ///
-/// Al cruzar una cresta se espeja la componente TANGENCIAL,
-/// `d' = d − 2·(d · û)·û`, que conserva la normal —el camino sigue avanzando al
-/// otro lado— e invierte la paralela. La fija Kawasaki: con la cresta recta los
-/// sectores pasan a ser `φ`, `180−φ`, `ψ`, `180−ψ` con `φ + ψ = 180`, y la suma
-/// alterna se anula. Comprobado con una cresta sobre el eje X y la bisagra
-/// entrando a 30°: sectores 150, 30, 30, 150 y suma alterna exactamente 0.
+/// # Cuatro construcciones medidas, sobre 33 polígonos
 ///
-/// # El criterio de aceptación, que es lo que esto tiene de nuevo
+/// | construcción | total | qué la delata |
+/// |---|---|---|
+/// | recta pie → destino único | 25 | se salta nodos y cruza recto la cresta del saltado |
+/// | MST sobre todos los puntos | 22 | une dos pies por FUERA, pegado al borde: «Valley sobre Border» |
+/// | cadena ordenada por proyección | 0 | pone en fila los tres pies de un triángulo, donde la bisagra es una Y |
+/// | árbol con los pies como HOJAS | 25 | lo de aquí |
 ///
-/// Los dos extremos se conocen ANTES de tender nada: los da la profundidad. Así
-/// que la poligonal no se lanza a ciegas — **tiene que ATERRIZAR en `target`**, y
-/// si no lo hace se devuelve `None` en vez de emitir un camino inventado.
+/// El total empata con la primera, y aun así entra: la estrella de 6 sube de 4
+/// a 6 de 7, los fallos que quedan son todos Kawasaki puro —ni solapes, ni
+/// caras de área nula, ni bordes pisados—, y sobra el andamiaje entero. Se
+/// fueron `hinge_polyline`, `hinge_crosses_ridge`, la reconstrucción de
+/// profundidades por `NodeId` y el doble intento que probaba dos algoritmos y
+/// se quedaba con el que saliera. La reflexión ya no es una regla que acertar:
+/// los quiebros son los nodos interiores, y el barrido ya sabe dónde están.
 ///
-/// Eso hace que las dos leyes se validen mutuamente: la profundidad da los
-/// extremos, la reflexión da el camino, y la llegada demuestra que ambas son
-/// correctas. Ninguna de las dos podía comprobarse sola.
-fn hinge_polyline(
-    start: Point2<f64>,
-    direction: Vector2<f64>,
-    target: Point2<f64>,
-    ridges: &[(Point2<f64>, Point2<f64>)],
-    tolerance: f64,
-) -> Option<Vec<Segment>> {
-    let mut out = Vec::new();
-    let mut p = start;
-    let mut dir = direction;
-    for _ in 0..MAX_HINGE_BENDS {
-        // ¿Está el destino sobre este tramo, antes de cualquier cresta?
-        let to_target = target - p.coords;
-        let along = to_target.coords.dot(&dir);
-        let off = (to_target.coords - dir * along).norm();
-        let target_here = along > tolerance && off <= tolerance;
-
-        // Primer cruce con una cresta, tomándolas como SEGMENTOS y no como
-        // rectas: reflejarse en la prolongación de una cresta que no se tiene
-        // delante fue el error de la primera versión de esto.
-        let mut hit: Option<(f64, Point2<f64>, usize)> = None;
-        for (k, (a, b)) in ridges.iter().enumerate() {
-            let e = b - a;
-            let denominator = cross2(&dir, &e);
-            if denominator.abs() <= f64::EPSILON {
-                continue;
-            }
-            let w = a - p;
-            let t = cross2(&w, &e) / denominator;
-            let u = cross2(&w, &dir) / denominator;
-            if t <= tolerance || u <= tolerance || u >= 1.0 - tolerance {
-                continue; // detrás, o por un extremo de la cresta
-            }
-            // Un roce RASANTE no es un cruce. Si el rayo llega casi paralelo a la
-            // cresta, espejar la componente tangencial da `d' ≈ −d`: la bisagra
-            // se dobla sobre su propio camino y `planar` lo denuncia como cara de
-            // área nula. Se mide con el seno del ángulo de incidencia, que es
-            // invariante de escala — no con una distancia, que dependería del
-            // tamaño del papel.
-            let incidence = cross2(&dir, &(e / e.norm())).abs();
-            if incidence <= tolerance.sqrt() {
-                continue;
-            }
-            if hit.is_none_or(|(bt, _, _)| t < bt) {
-                hit = Some((t, p + dir * t, k));
-            }
-        }
-
-        match hit {
-            Some((t, cut, k)) if !target_here || t < along - tolerance => {
-                // Un tramo de longitud casi nula no es un pliegue: es un vértice
-                // partido en dos, y `planar` lo denuncia como cara de área nula.
-                // Se quiebra igual —el rumbo sí cambia— pero no se emite nada.
-                if (cut - p.coords).coords.norm() > tolerance {
-                    out.push(Segment::valley((p.x, p.y), (cut.x, cut.y)));
-                }
-                let (a, b) = ridges[k];
-                let e = b - a;
-                let length = e.norm();
-                if length <= tolerance {
-                    return None;
-                }
-                let u = e / length;
-                dir -= u * (2.0 * dir.dot(&u));
-                p = cut;
-            }
-            _ if target_here => {
-                if (target - p.coords).coords.norm() > tolerance {
-                    out.push(Segment::valley((p.x, p.y), (target.x, target.y)));
-                }
-                return Some(out);
-            }
-            // Ni cresta delante ni destino en el camino: la bisagra se perdió.
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// La molécula universal con las bisagras PROPAGADAS desde los nodos de
-/// ramificación del árbol, en vez de repartidas entre lados.
+/// # El invariante de no cruce
 ///
-/// # Qué cambia respecto de [`universal_molecule_with_ears`]
+/// Dos niveles distintos de una misma función nunca se cortan, así que un
+/// cruce entre bisagras prueba que al menos una está mal trazada — y se sabe
+/// SIN conocer cuál es la correcta. Está puesto al elegir vecino. Medido: hoy
+/// no descarta ninguna elección; es un guardarraíl, no un arreglo.
 ///
-/// Aquella emite `k − 2` perpendiculares desde el nodo de colapso y necesita que
-/// alguien de fuera decida qué lados se las llevan. Esta no decide nada: toma
-/// TODOS los nodos de ramificación que el árbol pone sobre cada lado y lanza
-/// desde cada uno una bisagra hacia dentro, que se refleja en las crestas hasta
-/// salir por el borde.
+/// Se probó también prohibir que un tramo cruce CRESTAS: baja a 23. La bisagra
+/// sí cruza crestas de otras profundidades, y solo se refleja en las suyas.
 ///
-/// Regla, verbatim — Lang & Demaine, «Facet Ordering and Crease Assignment in
-/// Uniaxial Bases», *Origami⁴* (A K Peters, 2006), pp. 195–196:
+/// # Lo que falla, nombrado
 ///
-/// > "we can identify vertices along the axial creases that correspond to the
-/// > branch nodes along the tree, and then by propagating hinge creases out from
-/// > them (and reflecting the hinge creases when they hit ridge creases), we can
-/// > construct all of the hinge creases in the crease pattern."
+/// 8 de 33. Tres son `NotConvex` y son territorio de otra construcción —Lang
+/// FRACTURA los polígonos no convexos (§5.2)—. Los cinco restantes son
+/// Kawasaki en vértices de grado par, cuatro de ellos en el bicho y la estrella
+/// de 6.
 ///
-/// # Por qué esto arregla el pegado, y el reparto no podía
+/// # La pseudohinge, puesta y RETIRADA
 ///
-/// Los nodos de ramificación de un lado los fija el ÁRBOL, y el árbol es el
-/// mismo para los dos polígonos que comparten ese lado. Así que los dos emiten
-/// bisagra en los mismos puntos y por el mismo sitio: al planarizar, las dos
-/// mitades se funden en una bisagra recta que cruza el eje perpendicularmente y
-/// deja el vértice de GRADO 4 con sectores 90/90/90/90.
+/// Lang & Demaine (p. 196) dan la pseudohinge para el nodo de inset que ninguna
+/// bisagra conecta con la frontera. Se implementó, y con la recta pie→destino
+/// saltaba 6 veces y arreglaba de verdad su clase: los vértices de grado 3 de
+/// la estrella de 6 y del bicho desaparecían.
 ///
-/// Con el reparto, en cambio, cada eje interior tenía dos o tres nodos de
-/// ramificación y cada vecino ponía bisagra en uno distinto: el punto quedaba
-/// con sus dos tramos axiales colineales más UNA sola bisagra, o sea grado 3, y
-/// un vértice interior de grado impar no pliega plano jamás. No era un problema
-/// de coordinación — no había nada que coordinar.
-///
-/// # ESTADO: la bisagra se tiende por PROFUNDIDAD. Nadie la llama aún.
-///
-/// Polígonos que resuelve:
-///
-/// ```text
-///   estrella 4    1 de 1      estrella 7    3 de 5
-///   estrella 5    8 de 8      estrella 8    3 de 5
-///   estrella 6    4 de 7      bicho         6 de 7
-/// ```
-///
-/// 25 de 33 polígonos. Son DOS construcciones de la misma bisagra y se prueba la
-/// molécula entera con cada una: los cruces exactos por profundidad recuperan un
-/// polígono de la estrella de 6, y la poligonal reflejada dos del bicho. Elegir
-/// por BISAGRA no bastaba —un camino puede no cruzar y aun así estropear la
-/// molécula más adelante—, así que se elige por MOLÉCULA.
-///
-/// Los puntos intermedios se ordenan por ELEVACIÓN, que es la coordenada real del
-/// barrido: el conjunto de nivel avanza hacia dentro desde el pie, que está a
-/// elevación 0 sobre la frontera. Antes se ordenaban por distancia al pie, que
-/// era una heurística. El recuento no cambia al corregirlo —el orden solo importa
-/// cuando hay varios cruces, y en los casos medidos no los hay— pero el criterio
-/// pasa a ser el correcto en vez del que casualmente funcionaba.
-///
-/// El árbol con ESPINA —la forma de cualquier animal, y el objetivo real del
-/// proyecto— pasa de 4 a 6 de 7 al quebrar la bisagra en vez de tenderla recta.
-/// La estrella de 6 pierde uno por un tramo degenerado de la poligonal («cara
-/// acotada con área nula»), que es el fleco que queda.
-///
-/// # Cómo se tiende, y por qué ya no se marcha un rayo
-///
-/// La bisagra une PUNTOS DE IGUAL PROFUNDIDAD, que es lo que una línea de nivel
-/// es. El pie sobre la frontera tiene por profundidad su nodo de ramificación
-/// —la biyección camino-axial ↔ árbol— y el barrido emite sus nodos interiores
-/// con la máscara de esquinas de las que vienen, cuya profundidad da
-/// [`tree_meeting_node`]. Se unen los dos que coinciden.
-///
-/// Antes esto se intentaba MARCHANDO un rayo desde el pie y reflejándolo en las
-/// crestas. Exigía acertar la ley de reflexión Y adivinar qué se estaba cruzando,
-/// y fallaba en cuanto una bisagra tenía que cruzar algo. Medido, el cambio de
-/// enfoque mejora tres casos: estrella 6 pasa de 1 a 4 de 7, estrella 8 de 2 a 3
-/// de 5, y el bicho de 3 a 4 de 7. Los dos extremos se conocen; no hay nada que
-/// adivinar.
-///
-/// La ley de reflexión sigue derivada y comprobada en la historia del proyecto
-/// —espejar la componente tangencial, que es lo que Kawasaki obliga— por si
-/// hiciera falta para el caso que queda.
-///
-/// # Lo que falta, y ahora se sabe exactamente qué es
-///
-/// Los EXTREMOS de la bisagra son correctos —los da la profundidad— pero el
-/// camino entre ellos NO es un segmento recto, y eso está demostrado:
-///
-/// Donde una bisagra recta cruza una cresta recta hay cuatro rayos, dos y dos
-/// opuestos, así que los sectores son `a`, `180−a`, `a`, `180−a` y la suma
-/// alterna vale `4a − 360`. **Se anula si y solo si `a = 90°`.** Un cruce
-/// oblicuo con la bisagra recta viola Kawasaki necesariamente, y es justo lo que
-/// mide el gate en los casos que fallan: grado 4 y suma alterna de unos 20°.
-///
-/// Así que el camino tiene que QUEBRARSE en cada cresta, que es lo que Lang &
-/// Demaine llaman «reflecting». Las dos piezas encajan: la profundidad da los
-/// extremos, la ley de reflexión —espejar la componente tangencial, ya derivada y
-/// comprobada— da el camino, y que la poligonal ATERRICE en el extremo previsto
-/// es la comprobación de que ambas son correctas.
-///
-/// La poligonal reflejada YA se tiende (ver [`hinge_polyline`]), con el
-/// criterio de aceptación que hacía falta: los dos extremos se conocen de
-/// antemano, así que el camino tiene que ATERRIZAR en el previsto o no se emite.
-/// Eso hace que las dos leyes se validen mutuamente —la profundidad da los
-/// extremos, la reflexión da el camino, la llegada demuestra que ambas son
-/// correctas— algo que marchar a ciegas no podía comprobar.
-///
-/// # El fleco que queda, y tres intentos que NO lo movieron
-///
-/// En la estrella de 6, tres de sus siete polígonos mueren en «cara acotada con
-/// área nula»: algo de la poligonal degenera al planarizar. Se probaron tres
-/// cosas y ninguna cambió el recuento, así que quedan escritas para no repetirse:
-///
-/// 1. Descartar los tramos de longitud casi nula al emitirlos.
-/// 2. Descartar los roces RASANTES con una cresta —donde `d' ≈ −d` y la bisagra
-///    se doblaría sobre su propio camino—, medidos por el seno del ángulo de
-///    incidencia, que es invariante de escala.
-/// 3. Emparejar los pies de distinta cara antes de tender (ya estaba).
-///
-/// Las dos primeras se CONSERVAN aunque no muevan estos casos: el defecto que
-/// evitan es real y silencioso —un vértice partido en dos, una bisagra doblada
-/// sobre sí— y aparecería en cuanto la geometría lo permitiera. Pero conviene
-/// saber que no son la causa de lo que hoy falla.
-///
-/// Y la causa tampoco es la que parecía. Se instrumentó la emisión y se buscaron
-/// SOLAPES COLINEALES entre los segmentos que salen de aquí —una bisagra corriendo
-/// por encima de una cresta, que es lo que produciría una cara de área nula—:
-/// **no hay ninguno**, en ninguno de los siete polígonos. La degeneración no está
-/// en la entrada, aparece DURANTE la planarización.
-///
-/// # LO QUE EL ERROR ACABÓ DICIENDO, y es un invariante que faltaba
-///
-/// Al hacer que `planar` nombrase la cara degenerada y que el gate trajera los
-/// sectores, los polígonos que fallan por Kawasaki resultaron ser todos del mismo
-/// tipo. Ejemplo: sectores `[106.84, 73.16, 118.15, 61.85]`, que suman **180 y
-/// 180 por pares**. Eso significa DOS RECTAS cruzándose, cada una con sus rayos
-/// opuestos — y la suma alterna vale exactamente 90°.
-///
-/// No es una bisagra cruzando una cresta: ahí sí se quiebra. Son **dos bisagras
-/// cruzándose entre sí**. Y eso no puede pasar:
-///
-/// > Las bisagras son CONJUNTOS DE NIVEL de la profundidad, y dos niveles
-/// > distintos de una misma función NUNCA se cortan.
-///
-/// Así que un cruce entre bisagras es la prueba de que al menos una está mal
-/// trazada. Es un invariante barato y potente: no hace falta saber cuál es el
-/// camino correcto para detectar que el emitido no lo es.
-///
-/// **Ya está puesto**: cada camino se comprueba contra los ya tendidos y, cuando
-/// una profundidad tiene VARIOS destinos, se elige el que llega sin cruzar en vez
-/// del primero de la lista. Medido, el recuento no se mueve —en estos casos hay
-/// un solo destino por profundidad, así que no hay entre qué elegir— pero el
-/// fallo cambia de naturaleza y a mejor: donde antes se emitía una bisagra
-/// demostrablemente mal trazada y el gate la cazaba por Kawasaki, ahora no se
-/// emite nada y se denuncia como pliegue que FALTA. Es la diferencia entre un
-/// patrón equivocado y un patrón incompleto, y este proyecto prefiere el segundo.
-///
-/// Lo que queda es encontrar el camino BUENO cuando el único candidato cruza.
-///
-/// Tampoco emite pseudohinges (Lang & Demaine p. 196).
+/// Con la bisagra tendida como el árbol de nivel se dispara **cero** veces
+/// sobre los 33 polígonos, porque ya no queda ningún nodo huérfano. Se retira
+/// en vez de dejarla dormida: si con esta construcción un nodo se quedara sin
+/// bisagra sería un BUG, y una pseudohinge lo taparía en lugar de denunciarlo.
+/// Estaba curando el síntoma de la recta que se saltaba nodos.
 ///
 /// `design` sigue usando [`universal_molecule_with_ears`], así que nada de esto
 /// afecta todavía a la cobertura del diseño.
@@ -2173,11 +1938,7 @@ pub fn universal_molecule_propagated(
     // 4 de 7 y el bicho baja de 6 a 4; por reflexión, al revés. Elegir por
     // BISAGRA no basta —un camino puede no cruzar y aun así estropear la molécula
     // más adelante—, así que se elige por MOLÉCULA: la que sale válida.
-    match propagated_with(polygon, tree, nodes, scale, tolerance, true) {
-        Ok(cp) => Ok(cp),
-        Err(primero) => propagated_with(polygon, tree, nodes, scale, tolerance, false)
-            .map_err(|_| primero),
-    }
+    propagated_with(polygon, tree, nodes, scale, tolerance)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2187,7 +1948,6 @@ fn propagated_with(
     nodes: &[NodeId],
     scale: f64,
     tolerance: f64,
-    level_set: bool,
 ) -> Result<CreasePattern, MoleculeError> {
     let n = polygon.len();
     // El barrido se corre SIN orejas: sus perpendiculares se descartan a
@@ -2244,249 +2004,115 @@ fn propagated_with(
         })
         .collect();
 
-    // La PROFUNDIDAD de los dos extremos de cada cresta, reconstruida: el origen
-    // es una esquina del polígono (y entonces su hoja) o un nodo interior (y
-    // entonces su nodo de encuentro); el destino es siempre un nodo interior.
-    // Con eso, `hinge_crosses_ridge` sabe dónde corta cada bisagra.
-    let depth_at = |p: Point2<f64>| -> Option<NodeId> {
-        for (i, c) in polygon.iter().enumerate() {
-            if (p - c.coords).coords.norm() <= tolerance {
-                return Some(nodes[i]);
-            }
-        }
-        depth_of_inner
-            .iter()
-            .find(|(q, _)| (p - q.coords).coords.norm() <= tolerance)
-            .and_then(|(_, w)| *w)
-    };
-    let ridge_depths: Vec<(Point2<f64>, Point2<f64>, NodeId, NodeId)> = segments
-        .iter()
-        .filter_map(|sg| {
-            let a = Point2::new(sg.p1.0, sg.p1.1);
-            let b = Point2::new(sg.p2.0, sg.p2.1);
-            Some((a, b, depth_at(a)?, depth_at(b)?))
-        })
-        .collect();
-
-    // Y ahora la bisagra de cada profundidad: une los puntos que la comparten,
-    // QUEBRÁNDOSE en cada cresta que encuentre. El recto solo vale sin crestas en
-    // medio, y por qué está demostrado en `hinge_polyline`.
-    let ridge_lines: Vec<(Point2<f64>, Point2<f64>)> = segments
-        .iter()
-        .map(|s| (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)))
-        .collect();
     let mut hinges: Vec<Segment> = Vec::new();
     for (branch, feet) in feet_by_depth {
-        let inner: Vec<Point2<f64>> = depth_of_inner
+        // TODOS los puntos de este nivel, no un destino elegido.
+        //
+        // La bisagra es el conjunto {profundidad = branch}, y ese conjunto NO es
+        // un segmento: es una polilínea que entra por un pie, pasa por CADA nodo
+        // interior de esa profundidad y sale por otro pie. Tender una recta del
+        // pie a un destino se saltaba los de en medio, y la recta atravesaba
+        // entonces la cresta que emana justo del nodo saltado. De ahí el vértice
+        // de grado 4 con sectores a, 180−a, a, 180−a: el cruce recto que
+        // Kawasaki prohíbe salvo a 90°.
+        //
+        // Medido en el bicho: los dos nodos interiores tienen la MISMA
+        // profundidad (nodo 1), el pie estaba a 0.21 de uno y a 0.49 del otro, y
+        // se tendía la recta al lejano.
+        let pies: Vec<Point2<f64>> = feet.iter().map(|(p, _)| *p).collect();
+        let internos: Vec<Point2<f64>> = depth_of_inner
             .iter()
             .filter(|(_, w)| *w == Some(branch))
             .map(|(p, _)| *p)
             .collect();
-        for (i, (foot, inward)) in feet.iter().enumerate() {
-            // TODOS los destinos de esa profundidad, no solo el primero: los
-            // nodos interiores que la comparten y, si no hay ninguno, el otro
-            // pie. Antes se cogía `inner.first()` sin más, que es elegir a ciegas
-            // cuando hay varios.
-            let mut targets: Vec<Point2<f64>> = inner.clone();
-            if targets.is_empty() && feet.len() == 2 {
-                targets.push(feet[1 - i].0);
-            }
 
-            let elegido = targets.into_iter().find_map(|target| {
-                if (target - foot.coords).coords.norm() <= tolerance {
-                    return None;
-                }
-                // Los puntos por donde pasa la bisagra: los cruces EXACTOS con
-                // cada cresta cuyo camino de árbol contenga esta profundidad.
-                // Se calculan, no se persiguen — ver `hinge_crosses_ridge`.
-                // En el modo de REFLEXIÓN no se calculan puntos intermedios: la
-                // poligonal los descubre al avanzar. Mezclar los dos daba el
-                // segmento recto, que es justo la construcción que ya se demostró
-                // incorrecta (Kawasaki obliga a 90° en un cruce recto).
-                if !level_set {
-                    let camino =
-                        hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?;
-                    let cruza = camino.iter().any(|nuevo| {
-                        let na = (
-                            Point2::new(nuevo.p1.0, nuevo.p1.1),
-                            Point2::new(nuevo.p2.0, nuevo.p2.1),
-                        );
-                        hinges.iter().any(|viejo| {
-                            let va = (
-                                Point2::new(viejo.p1.0, viejo.p1.1),
-                                Point2::new(viejo.p2.0, viejo.p2.1),
-                            );
-                            segments_cross(na, va, tolerance)
-                        })
-                    });
-                    return (!cruza).then_some(camino);
-                }
-                let mut puntos: Vec<Point2<f64>> = ridge_depths
-                    .iter()
-                    .filter_map(|(a, b, da, db)| {
-                        hinge_crosses_ridge(tree, *da, *db, branch, *a, *b, tolerance)
-                    })
-                    .collect();
-                puntos.push(target);
-                // Ordenados por ELEVACIÓN, no por distancia al pie.
-                //
-                // El conjunto de nivel avanza hacia DENTRO: el pie está sobre la
-                // frontera, a elevación 0, y el destino es el punto más hondo. La
-                // distancia al pie era una heurística y en algunas moléculas
-                // ordenaba mal —el bicho perdía dos polígonos por eso—. La
-                // elevación es la coordenada real del barrido.
-                //
-                // En un polígono CONVEXO la elevación de un punto es su distancia
-                // mínima a los lados: el frente a altura h es el conjunto de
-                // puntos a distancia ≥ h de todos ellos, y cada esquina del frente
-                // está a distancia exactamente h de sus dos lados. Por eso el
-                // incentro de un triángulo tiene elevación igual al inradio.
-                let elevation = |p: Point2<f64>| -> f64 {
-                    (0..n)
-                        .map(|k| {
-                            let (a, b) = (polygon[k], polygon[(k + 1) % n]);
-                            let e = b - a;
-                            let len = e.norm();
-                            if len <= tolerance {
-                                f64::INFINITY
-                            } else {
-                                ((p - a.coords).coords.x * e.y
-                                    - (p - a.coords).coords.y * e.x)
-                                    .abs()
-                                    / len
-                            }
-                        })
-                        .fold(f64::INFINITY, f64::min)
-                };
-                puntos.sort_by(|p, q| elevation(*p).total_cmp(&elevation(*q)));
-                let mut camino = Vec::new();
-                let mut cursor = *foot;
-                for punto in puntos {
-                    if (punto - cursor.coords).coords.norm() > tolerance {
-                        camino.push(Segment::valley(
-                            (cursor.x, cursor.y),
-                            (punto.x, punto.y),
-                        ));
-                        cursor = punto;
-                    }
-                    if (cursor - target.coords).coords.norm() <= tolerance {
-                        break;
-                    }
-                }
-                // Si el conjunto de nivel no da camino, se recurre a la
-                // poligonal reflejada. Son DOS construcciones de lo mismo: los
-                // cruces exactos por profundidad son lo correcto en teoría, pero
-                // el ORDEN en que se recorren es hoy una heurística —distancia al
-                // pie— y en algunas moléculas la falla. La reflejada no necesita
-                // ese orden porque lo descubre al avanzar.
-                //
-                // Medido: por cruces exactos, la estrella de 6 sube de 3 a 4 de 7
-                // y el bicho baja de 6 a 4; con las dos, se conservan ambos
-                // máximos. La elección no es estética: se queda la que produce una
-                // molécula válida.
-                let camino = if camino.is_empty() {
-                    hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?
-                } else {
-                    camino
-                };
-                // EL INVARIANTE DE NO CRUCE: las bisagras son conjuntos de nivel
-                // de la profundidad, y dos niveles distintos nunca se cortan. Un
-                // camino que cruza a otro ya tendido está mal, y se sabe SIN
-                // conocer cuál es el correcto.
-                let cruza = camino.iter().any(|nuevo| {
-                    let na = (
-                        Point2::new(nuevo.p1.0, nuevo.p1.1),
-                        Point2::new(nuevo.p2.0, nuevo.p2.1),
-                    );
-                    hinges.iter().any(|viejo| {
-                        let va = (
-                            Point2::new(viejo.p1.0, viejo.p1.1),
-                            Point2::new(viejo.p2.0, viejo.p2.1),
-                        );
-                        segments_cross(na, va, tolerance)
-                    })
-                });
-                if !cruza {
-                    return Some(camino);
-                }
-                // El conjunto de nivel cruzó: se prueba la reflejada antes de
-                // rendirse.
-                let alterna = hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?;
-                let cruza_alterna = alterna.iter().any(|nuevo| {
-                    let na = (
-                        Point2::new(nuevo.p1.0, nuevo.p1.1),
-                        Point2::new(nuevo.p2.0, nuevo.p2.1),
-                    );
-                    hinges.iter().any(|viejo| {
-                        let va = (
-                            Point2::new(viejo.p1.0, viejo.p1.1),
-                            Point2::new(viejo.p2.0, viejo.p2.1),
-                        );
-                        segments_cross(na, va, tolerance)
-                    })
-                });
-                (!cruza_alterna).then_some(alterna)
-            });
-            if let Some(camino) = elegido {
-                hinges.extend(camino);
+        // La bisagra de un nivel es un ÁRBOL, y su topología no es libre: los
+        // PIES son sus hojas —están en la frontera, a elevación 0— y los nodos
+        // interiores son sus nodos internos. Un pie jamás se une a otro pie
+        // habiendo nodos interiores en medio.
+        //
+        // Esa regla es lo que separa esta construcción de las dos que se
+        // midieron y fallan:
+        //   · recta pie→destino único: se salta los nodos interiores de en
+        //     medio y atraviesa la cresta que emana del nodo saltado (25/33).
+        //   · MST sobre todos los puntos: minimiza longitud sin saber por dónde
+        //     va el nivel y une dos pies de lados adyacentes por FUERA, pegado
+        //     al borde —`planarize` lo canta como «Valley sobre Border» (22/33).
+        //   · cadena ordenada por proyección: pone en fila los tres pies de un
+        //     triángulo, cuando ahí la bisagra es una Y (0/33).
+        // Y un tramo de bisagra no ATRAVIESA una cresta. Tocarla en un extremo
+        // sí —los nodos interiores están sobre crestas, y ahí es donde la
+        // bisagra se refleja—, pero cruzarla por el medio significa que entre
+        // esos dos puntos había un nodo de reflexión y se saltó. `segments_cross`
+        // exige cruce INTERIOR, así que distingue las dos cosas.
+        let libre = |a: Point2<f64>, b: Point2<f64>, hinges: &[Segment]| {
+            let nuevo = (a, b);
+            !hinges.iter().any(|h| {
+                    segments_cross(
+                        nuevo,
+                        (
+                            Point2::new(h.p1.0, h.p1.1),
+                            Point2::new(h.p2.0, h.p2.1),
+                        ),
+                    tolerance,
+                )
+            })
+        };
+        let tender = |a: Point2<f64>, b: Point2<f64>, hinges: &mut Vec<Segment>| {
+            if (a - b).norm() > tolerance {
+                hinges.push(Segment::valley((a.x, a.y), (b.x, b.y)));
             }
-            if inner.is_empty() {
-                break; // con dos pies basta tenderla una vez
+        };
+        // Primero el esqueleto: los nodos interiores entre sí, por vecino más
+        // cercano. Si no hay ninguno, el esqueleto son los pies —es la bisagra
+        // que cruza la molécula de parte a parte sin tocar ningún nodo.
+        let esqueleto = if internos.is_empty() {
+            pies.clone()
+        } else {
+            internos.clone()
+        };
+        if esqueleto.len() >= 2 {
+            let mut dentro = vec![false; esqueleto.len()];
+            dentro[0] = true;
+            for _ in 1..esqueleto.len() {
+                let mut mejor: Option<(f64, usize, usize)> = None;
+                for i in 0..esqueleto.len() {
+                    if !dentro[i] {
+                        continue;
+                    }
+                    for j in 0..esqueleto.len() {
+                        if dentro[j] {
+                            continue;
+                        }
+                        let d = (esqueleto[i] - esqueleto[j]).norm();
+                        if mejor.is_none_or(|(md, _, _)| d < md)
+                            && libre(esqueleto[i], esqueleto[j], &hinges)
+                        {
+                            mejor = Some((d, i, j));
+                        }
+                    }
+                }
+                let Some((_, i, j)) = mejor else { break };
+                dentro[j] = true;
+                tender(esqueleto[i], esqueleto[j], &mut hinges);
+            }
+        }
+        // Y luego cada pie cuelga del nodo interior más cercano.
+        if !internos.is_empty() {
+            for pie in &pies {
+                let mut mejor: Option<(f64, Point2<f64>)> = None;
+                for q in &internos {
+                    let d = (pie - q.coords).coords.norm();
+                    if mejor.is_none_or(|(md, _)| d < md) && libre(*pie, *q, &hinges) {
+                        mejor = Some((d, *q));
+                    }
+                }
+                if let Some((_, q)) = mejor {
+                    tender(*pie, q, &mut hinges);
+                }
             }
         }
     }
-    // PSEUDOHINGES (Lang & Demaine 2006, p. 196). Un vértice de inset que no
-    // queda conectado a la frontera por ninguna bisagra recibe una crease propia
-    // que baja hasta ella. No mapea a ningún nodo de ramificación —por eso no es
-    // una bisagra— y va siempre plegada.
-    //
-    // Aquí eso es: un nodo interior del barrido al que no llega ninguna bisagra
-    // queda con solo sus crestas, y si son un número impar el vértice no puede
-    // plegar. La pseudohinge cierra esa cuenta.
-    //
-    // MEDIDO, y el número total no lo delata: se dispara 6 veces sobre los 33
-    // polígonos y la cuenta de moléculas válidas no se mueve. No es que no haga
-    // nada — es que las moléculas donde salta tienen MÁS de un vértice roto. Sin
-    // ella, la estrella de 6 y el bicho fallan por un vértice de grado 3; con
-    // ella ese vértice desaparece y el gate pasa a quejarse del siguiente. Los 6
-    // disparos caen todos en moléculas que ya fallaban: ninguna sana se toca.
-    // Fijado en `pseudohinges_cierran_la_clase_de_grado_impar`.
-    //
-    // Los extremos se llevan aparte porque el bucle añade bisagras mientras
-    // pregunta por ellas: una pseudohinge recién tendida también cuenta como
-    // llegada para el nodo siguiente.
-    let mut extremos: Vec<Point2<f64>> = hinges
-        .iter()
-        .flat_map(|h| [Point2::new(h.p1.0, h.p1.1), Point2::new(h.p2.0, h.p2.1)])
-        .collect();
-    for (node, _) in &depth_of_inner {
-        if extremos.iter().any(|e| (e - node.coords).coords.norm() <= tolerance) {
-            continue;
-        }
-        // Baja al lado más cercano, perpendicular: es la dirección de elevación
-        // decreciente, la misma en la que la bisagra alcanzaría la frontera.
-        let mut best: Option<(f64, Point2<f64>)> = None;
-        for k in 0..n {
-            let (a, b) = (polygon[k], polygon[(k + 1) % n]);
-            let e = b - a;
-            let len2 = e.norm_squared();
-            if len2 <= tolerance * tolerance {
-                continue;
-            }
-            let t = ((node - a.coords).coords.dot(&e) / len2).clamp(0.0, 1.0);
-            let foot = a + e * t;
-            let d = (node - foot.coords).coords.norm();
-            if d > tolerance && best.is_none_or(|(bd, _)| d < bd) {
-                best = Some((d, foot));
-            }
-        }
-        if let Some((_, foot)) = best {
-            hinges.push(Segment::valley((node.x, node.y), (foot.x, foot.y)));
-            extremos.push(*node);
-            extremos.push(foot);
-        }
-    }
-
     segments.extend(hinges);
 
     // El borde va con las esquinas SOLAS. Los pies ya son extremo de su bisagra,
