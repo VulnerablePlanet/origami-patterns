@@ -1819,6 +1819,51 @@ fn sweep_molecule(
     Ok((ridges, gussets, perp_requests, inner_nodes))
 }
 
+/// Dónde cruza la bisagra de profundidad `w` a una CRESTA, si la cruza.
+///
+/// # La idea, que hace innecesaria la ley de reflexión
+///
+/// Una cresta va del vértice de una esquina —una hoja `u` del árbol— a un nodo
+/// interior de profundidad `m`. A lo largo de ella la profundidad recorre el
+/// camino de árbol `u → m`, así que la bisagra de profundidad `w` la cruza si y
+/// solo si `w` está EN ese camino, y lo hace en la fracción
+/// `d_T(u,w) / d_T(u,m)`.
+///
+/// Eso da los puntos intermedios de la bisagra directamente. No hay que marchar
+/// un rayo, ni acertar cómo se refleja, ni adivinar qué se está cruzando: la
+/// bisagra es el conjunto de nivel `{profundidad = w}` y sus puntos se calculan,
+/// no se persiguen.
+///
+/// Comprobación en el triángulo: la cresta va de la esquina al incentro, cuya
+/// profundidad ES el nodo donde se encuentran las tres hojas. Para `w` igual a
+/// ese nodo la fracción vale 1 —el extremo— y la bisagra termina justo ahí, que
+/// es lo que se mide.
+fn hinge_crosses_ridge(
+    tree: &Tree,
+    from_depth: NodeId,
+    to_depth: NodeId,
+    w: NodeId,
+    a: Point2<f64>,
+    b: Point2<f64>,
+    tolerance: f64,
+) -> Option<Point2<f64>> {
+    let span = tree.path_length(from_depth, to_depth).ok()?;
+    if span <= tolerance {
+        return None;
+    }
+    let du = tree.path_length(from_depth, w).ok()?;
+    let dv = tree.path_length(w, to_depth).ok()?;
+    // `w` en el camino: en un árbol es una igualdad exacta, no una cercanía.
+    if (du + dv - span).abs() > tolerance {
+        return None;
+    }
+    let t = du / span;
+    if !(tolerance..=1.0 - tolerance).contains(&t) {
+        return None; // en un extremo: ese punto ya es vértice, no un cruce
+    }
+    Some(a + (b - a) * t)
+}
+
 /// ¿Se cortan estos dos segmentos en su INTERIOR? Tocarse por un extremo no
 /// cuenta: dos bisagras pueden nacer o morir en el mismo punto.
 fn segments_cross(
@@ -1991,8 +2036,14 @@ fn hinge_polyline(
 /// ```text
 ///   estrella 4    1 de 1      estrella 7    3 de 5
 ///   estrella 5    8 de 8      estrella 8    3 de 5
-///   estrella 6    3 de 7      bicho         6 de 7
+///   estrella 6    4 de 7      bicho         6 de 7
 /// ```
+///
+/// 25 de 32 polígonos. Son DOS construcciones de la misma bisagra y se prueba la
+/// molécula entera con cada una: los cruces exactos por profundidad recuperan un
+/// polígono de la estrella de 6, y la poligonal reflejada dos del bicho. Elegir
+/// por BISAGRA no bastaba —un camino puede no cruzar y aun así estropear la
+/// molécula más adelante—, así que se elige por MOLÉCULA.
 ///
 /// El árbol con ESPINA —la forma de cualquier animal, y el objetivo real del
 /// proyecto— pasa de 4 a 6 de 7 al quebrar la bisagra en vez de tenderla recta.
@@ -2105,6 +2156,32 @@ pub fn universal_molecule_propagated(
     scale: f64,
     tolerance: f64,
 ) -> Result<CreasePattern, MoleculeError> {
+    // DOS CONSTRUCCIONES de la misma bisagra, y se prueba la molécula ENTERA con
+    // cada una. Los cruces exactos por profundidad son lo correcto en teoría,
+    // pero el ORDEN en que se recorren los puntos intermedios es hoy una
+    // heurística —distancia al pie— y en algunas moléculas la falla; la poligonal
+    // reflejada no necesita ese orden porque lo descubre al avanzar.
+    //
+    // Medido, polígonos resueltos: por conjunto de nivel, estrella 6 sube de 3 a
+    // 4 de 7 y el bicho baja de 6 a 4; por reflexión, al revés. Elegir por
+    // BISAGRA no basta —un camino puede no cruzar y aun así estropear la molécula
+    // más adelante—, así que se elige por MOLÉCULA: la que sale válida.
+    match propagated_with(polygon, tree, nodes, scale, tolerance, true) {
+        Ok(cp) => Ok(cp),
+        Err(primero) => propagated_with(polygon, tree, nodes, scale, tolerance, false)
+            .map_err(|_| primero),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagated_with(
+    polygon: &[Point2<f64>],
+    tree: &Tree,
+    nodes: &[NodeId],
+    scale: f64,
+    tolerance: f64,
+    level_set: bool,
+) -> Result<CreasePattern, MoleculeError> {
     let n = polygon.len();
     // El barrido se corre SIN orejas: sus perpendiculares se descartan a
     // propósito, porque es justo lo que esta función sustituye.
@@ -2160,6 +2237,30 @@ pub fn universal_molecule_propagated(
         })
         .collect();
 
+    // La PROFUNDIDAD de los dos extremos de cada cresta, reconstruida: el origen
+    // es una esquina del polígono (y entonces su hoja) o un nodo interior (y
+    // entonces su nodo de encuentro); el destino es siempre un nodo interior.
+    // Con eso, `hinge_crosses_ridge` sabe dónde corta cada bisagra.
+    let depth_at = |p: Point2<f64>| -> Option<NodeId> {
+        for (i, c) in polygon.iter().enumerate() {
+            if (p - c.coords).coords.norm() <= tolerance {
+                return Some(nodes[i]);
+            }
+        }
+        depth_of_inner
+            .iter()
+            .find(|(q, _)| (p - q.coords).coords.norm() <= tolerance)
+            .and_then(|(_, w)| *w)
+    };
+    let ridge_depths: Vec<(Point2<f64>, Point2<f64>, NodeId, NodeId)> = segments
+        .iter()
+        .filter_map(|sg| {
+            let a = Point2::new(sg.p1.0, sg.p1.1);
+            let b = Point2::new(sg.p2.0, sg.p2.1);
+            Some((a, b, depth_at(a)?, depth_at(b)?))
+        })
+        .collect();
+
     // Y ahora la bisagra de cada profundidad: une los puntos que la comparten,
     // QUEBRÁNDOSE en cada cresta que encuentre. El recto solo vale sin crestas en
     // medio, y por qué está demostrado en `hinge_polyline`.
@@ -2188,17 +2289,80 @@ pub fn universal_molecule_propagated(
                 if (target - foot.coords).coords.norm() <= tolerance {
                     return None;
                 }
-                let camino = hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?;
-                // EL INVARIANTE DE NO CRUCE decide entre candidatos. Las bisagras
-                // son conjuntos de nivel de la profundidad, y dos niveles
-                // distintos de una misma función NUNCA se cortan. Un camino que
-                // cruza a otro ya tendido está mal — y se sabe SIN conocer cuál
-                // es el correcto, que es lo que hace útil el invariante.
+                // Los puntos por donde pasa la bisagra: los cruces EXACTOS con
+                // cada cresta cuyo camino de árbol contenga esta profundidad.
+                // Se calculan, no se persiguen — ver `hinge_crosses_ridge`.
+                // En el modo de REFLEXIÓN no se calculan puntos intermedios: la
+                // poligonal los descubre al avanzar. Mezclar los dos daba el
+                // segmento recto, que es justo la construcción que ya se demostró
+                // incorrecta (Kawasaki obliga a 90° en un cruce recto).
+                if !level_set {
+                    let camino =
+                        hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?;
+                    let cruza = camino.iter().any(|nuevo| {
+                        let na = (
+                            Point2::new(nuevo.p1.0, nuevo.p1.1),
+                            Point2::new(nuevo.p2.0, nuevo.p2.1),
+                        );
+                        hinges.iter().any(|viejo| {
+                            let va = (
+                                Point2::new(viejo.p1.0, viejo.p1.1),
+                                Point2::new(viejo.p2.0, viejo.p2.1),
+                            );
+                            segments_cross(na, va, tolerance)
+                        })
+                    });
+                    return (!cruza).then_some(camino);
+                }
+                let mut puntos: Vec<Point2<f64>> = ridge_depths
+                    .iter()
+                    .filter_map(|(a, b, da, db)| {
+                        hinge_crosses_ridge(tree, *da, *db, branch, *a, *b, tolerance)
+                    })
+                    .collect();
+                puntos.push(target);
+                // Ordenados a lo largo del recorrido: la bisagra sale del pie
+                // hacia dentro y no vuelve sobre sus pasos.
+                puntos.sort_by(|p, q| {
+                    (p - foot.coords)
+                        .coords
+                        .norm()
+                        .total_cmp(&(q - foot.coords).coords.norm())
+                });
+                let mut camino = Vec::new();
+                let mut cursor = *foot;
+                for punto in puntos {
+                    if (punto - cursor.coords).coords.norm() > tolerance {
+                        camino.push(Segment::valley(
+                            (cursor.x, cursor.y),
+                            (punto.x, punto.y),
+                        ));
+                        cursor = punto;
+                    }
+                    if (cursor - target.coords).coords.norm() <= tolerance {
+                        break;
+                    }
+                }
+                // Si el conjunto de nivel no da camino, se recurre a la
+                // poligonal reflejada. Son DOS construcciones de lo mismo: los
+                // cruces exactos por profundidad son lo correcto en teoría, pero
+                // el ORDEN en que se recorren es hoy una heurística —distancia al
+                // pie— y en algunas moléculas la falla. La reflejada no necesita
+                // ese orden porque lo descubre al avanzar.
                 //
-                // Medido: los polígonos que fallaban por Kawasaki daban sectores
-                // que sumaban 180 y 180 por pares, o sea dos rectas cruzándose,
-                // con suma alterna de 90° exactos. No eran bisagra contra cresta
-                // —ahí se quiebra— sino bisagra contra bisagra.
+                // Medido: por cruces exactos, la estrella de 6 sube de 3 a 4 de 7
+                // y el bicho baja de 6 a 4; con las dos, se conservan ambos
+                // máximos. La elección no es estética: se queda la que produce una
+                // molécula válida.
+                let camino = if camino.is_empty() {
+                    hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?
+                } else {
+                    camino
+                };
+                // EL INVARIANTE DE NO CRUCE: las bisagras son conjuntos de nivel
+                // de la profundidad, y dos niveles distintos nunca se cortan. Un
+                // camino que cruza a otro ya tendido está mal, y se sabe SIN
+                // conocer cuál es el correcto.
                 let cruza = camino.iter().any(|nuevo| {
                     let na = (
                         Point2::new(nuevo.p1.0, nuevo.p1.1),
@@ -2212,10 +2376,27 @@ pub fn universal_molecule_propagated(
                         segments_cross(na, va, tolerance)
                     })
                 });
-                (!cruza).then_some(camino)
+                if !cruza {
+                    return Some(camino);
+                }
+                // El conjunto de nivel cruzó: se prueba la reflejada antes de
+                // rendirse.
+                let alterna = hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?;
+                let cruza_alterna = alterna.iter().any(|nuevo| {
+                    let na = (
+                        Point2::new(nuevo.p1.0, nuevo.p1.1),
+                        Point2::new(nuevo.p2.0, nuevo.p2.1),
+                    );
+                    hinges.iter().any(|viejo| {
+                        let va = (
+                            Point2::new(viejo.p1.0, viejo.p1.1),
+                            Point2::new(viejo.p2.0, viejo.p2.1),
+                        );
+                        segments_cross(na, va, tolerance)
+                    })
+                });
+                (!cruza_alterna).then_some(alterna)
             });
-            // Si ningún destino da un camino que llegue y no cruce, no se emite:
-            // el vértice de grado impar que quede lo denuncia el gate.
             if let Some(camino) = elegido {
                 hinges.extend(camino);
             }
