@@ -345,6 +345,16 @@ pub enum MoleculeError {
     #[error("tolerancia inválida ({0}): debe ser finita y >= 0")]
     InvalidTolerance(f64),
     #[error(
+        "la propagación de bisagras dejó el vértice ({x}, {y}) con grado {degree},          suma alterna {alternating} y sectores {sectors:?} (grados): un vértice          interior necesita grado PAR —si no, no hay asignación M/V posible, sea          cual sea— y suma alterna nula, que es Kawasaki. El fallo es de la          GEOMETRÍA, no de la asignación: ninguna montaña ni valle arregla un          vértice que no cierra. Los sectores vienen en el error a propósito: si          los rayos de la cresta no son opuestos, el cruce no es el que la ley de          reflexión supone"
+    )]
+    PropagationLeftBadVertex {
+        x: f64,
+        y: f64,
+        degree: usize,
+        alternating: f64,
+        sectors: Vec<f64>,
+    },
+    #[error(
         "se pidió oreja en el lado {side}, pero el polígono tiene {sides} lados \
          (se numeran desde 0, del vértice i al i+1)"
     )]
@@ -1833,7 +1843,10 @@ fn march_hinge(
                 let u = e / length;
                 dir -= u * (2.0 * dir.dot(&u));
             }
-            // Gusset: se cruza recto (ver la nota de arriba).
+            // Gusset: se cruza recto. Probada también la variante de reflejar
+            // en él y NO cambia nada en los casos medidos, así que se queda la
+            // lectura coherente con la geometría: el gusset es línea de
+            // elevación constante, transversal a la bisagra.
             _ => {}
         }
         p = exit;
@@ -1998,11 +2011,34 @@ fn sweep_molecule(
 ///   estrella 6      1 de 7      bicho         3 de 7
 /// ```
 ///
-/// Los TRIÁNGULOS salen todos, y salen bien: el incentro queda de grado 6 —tres
-/// crestas y tres bisagras, que es lo que la teoría pide— y el arreglo es
-/// 7v/12c/6f. Lo que falla son los polígonos MULTINIVEL, donde el barrido pasa
-/// por fusiones y gussets: ahí se pierde alguna bisagra y queda un vértice
-/// interior de grado impar. Ese es el frente abierto.
+/// Los triángulos de la estrella de 5 salen todos, y salen bien: el incentro
+/// queda de grado 6 —tres crestas y tres bisagras, lo que la teoría pide— y el
+/// arreglo es 7v/12c/6f.
+///
+/// # Dónde falla, y por qué el corte NO es «triángulo sí, cuadrilátero no»
+///
+/// En la estrella de 6 fallan también triángulos. La diferencia real está en
+/// cuántos nodos de ramificación tiene cada lado: en la estrella de 5 hay UNO por
+/// lado, y entonces cada bisagra va del pie al incentro SIN cruzar nada. En la
+/// de 6 hay dos y tres por lado, así que aparecen bisagras que no llegan al
+/// incentro y tienen que CRUZAR crestas.
+///
+/// Dicho de otro modo: los ocho triángulos que salen no ejercitan la reflexión ni
+/// una sola vez. La ley está derivada y comprobada sobre el papel, pero el primer
+/// caso real que la usa falla.
+///
+/// # Qué dice la medición del fallo
+///
+/// El error trae los sectores. En un triángulo de la estrella de 6 salen
+/// `[72.255, 74.055, 106.845, 106.845]`, grado 4 y suma alterna −1.8°. Si el
+/// cruce fuera el que la ley supone —una bisagra atravesando una cresta RECTA—
+/// los dos rayos de la cresta serían opuestos y los sectores irían por pares que
+/// suman 180°. Aquí `72.255 + 74.055 = 146.31`. **La cresta no está recta en ese
+/// punto**, así que el cruce no es el que la ley modela.
+///
+/// Descartado por medición: reflejar también en los gussets. Se probó y NO
+/// cambia ninguno de los casos que fallan, lo que además confirma que esos
+/// cruces son con crestas.
 ///
 /// La geometría que emite es CORRECTA y está verificada. Sobre el primer
 /// triángulo de la estrella de 5 —esquinas (0,2), (1,1), (1,2), incentro en
@@ -2152,10 +2188,15 @@ pub fn universal_molecule_propagated(
                 d.y.atan2(d.x)
             })
             .collect();
+        let position = cp.vertices[v].position;
         if rays.len() % 2 == 1 {
-            return Err(MoleculeError::Internal(
-                "la propagación dejó un vértice interior de grado impar",
-            ));
+            return Err(MoleculeError::PropagationLeftBadVertex {
+                x: position.x,
+                y: position.y,
+                degree: rays.len(),
+                alternating: f64::NAN,
+                sectors: Vec::new(),
+            });
         }
         rays.sort_by(f64::total_cmp);
         let k = rays.len();
@@ -2173,9 +2214,22 @@ pub fn universal_molecule_propagated(
             })
             .sum();
         if alternating.abs() > tolerance * k as f64 {
-            return Err(MoleculeError::Internal(
-                "la propagación dejó un vértice que viola Kawasaki",
-            ));
+            let sectors: Vec<f64> = (0..k)
+                .map(|i| {
+                    let mut sector = rays[(i + 1) % k] - rays[i];
+                    if sector < 0.0 {
+                        sector += std::f64::consts::TAU;
+                    }
+                    sector.to_degrees()
+                })
+                .collect();
+            return Err(MoleculeError::PropagationLeftBadVertex {
+                x: position.x,
+                y: position.y,
+                degree: k,
+                alternating,
+                sectors,
+            });
         }
     }
     Ok(cp)
