@@ -2435,6 +2435,58 @@ fn propagated_with(
             }
         }
     }
+    // PSEUDOHINGES (Lang & Demaine 2006, p. 196). Un vértice de inset que no
+    // queda conectado a la frontera por ninguna bisagra recibe una crease propia
+    // que baja hasta ella. No mapea a ningún nodo de ramificación —por eso no es
+    // una bisagra— y va siempre plegada.
+    //
+    // Aquí eso es: un nodo interior del barrido al que no llega ninguna bisagra
+    // queda con solo sus crestas, y si son un número impar el vértice no puede
+    // plegar. La pseudohinge cierra esa cuenta.
+    //
+    // MEDIDO, y el número total no lo delata: se dispara 6 veces sobre los 33
+    // polígonos y la cuenta de moléculas válidas no se mueve. No es que no haga
+    // nada — es que las moléculas donde salta tienen MÁS de un vértice roto. Sin
+    // ella, la estrella de 6 y el bicho fallan por un vértice de grado 3; con
+    // ella ese vértice desaparece y el gate pasa a quejarse del siguiente. Los 6
+    // disparos caen todos en moléculas que ya fallaban: ninguna sana se toca.
+    // Fijado en `pseudohinges_cierran_la_clase_de_grado_impar`.
+    //
+    // Los extremos se llevan aparte porque el bucle añade bisagras mientras
+    // pregunta por ellas: una pseudohinge recién tendida también cuenta como
+    // llegada para el nodo siguiente.
+    let mut extremos: Vec<Point2<f64>> = hinges
+        .iter()
+        .flat_map(|h| [Point2::new(h.p1.0, h.p1.1), Point2::new(h.p2.0, h.p2.1)])
+        .collect();
+    for (node, _) in &depth_of_inner {
+        if extremos.iter().any(|e| (e - node.coords).coords.norm() <= tolerance) {
+            continue;
+        }
+        // Baja al lado más cercano, perpendicular: es la dirección de elevación
+        // decreciente, la misma en la que la bisagra alcanzaría la frontera.
+        let mut best: Option<(f64, Point2<f64>)> = None;
+        for k in 0..n {
+            let (a, b) = (polygon[k], polygon[(k + 1) % n]);
+            let e = b - a;
+            let len2 = e.norm_squared();
+            if len2 <= tolerance * tolerance {
+                continue;
+            }
+            let t = ((node - a.coords).coords.dot(&e) / len2).clamp(0.0, 1.0);
+            let foot = a + e * t;
+            let d = (node - foot.coords).coords.norm();
+            if d > tolerance && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, foot));
+            }
+        }
+        if let Some((_, foot)) = best {
+            hinges.push(Segment::valley((node.x, node.y), (foot.x, foot.y)));
+            extremos.push(*node);
+            extremos.push(foot);
+        }
+    }
+
     segments.extend(hinges);
 
     // El borde va con las esquinas SOLAS. Los pies ya son extremo de su bisagra,
