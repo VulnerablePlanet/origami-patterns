@@ -1819,6 +1819,26 @@ fn sweep_molecule(
     Ok((ridges, gussets, perp_requests, inner_nodes))
 }
 
+/// ¿Se cortan estos dos segmentos en su INTERIOR? Tocarse por un extremo no
+/// cuenta: dos bisagras pueden nacer o morir en el mismo punto.
+fn segments_cross(
+    a: (Point2<f64>, Point2<f64>),
+    b: (Point2<f64>, Point2<f64>),
+    tolerance: f64,
+) -> bool {
+    let (p, r) = (a.0, a.1 - a.0);
+    let (q, sv) = (b.0, b.1 - b.0);
+    let denominator = cross2(&r, &sv);
+    if denominator.abs() <= f64::EPSILON {
+        return false; // paralelos: no se cruzan en un punto
+    }
+    let w = q - p;
+    let t = cross2(&w, &sv) / denominator;
+    let u = cross2(&w, &r) / denominator;
+    let inside = |x: f64| x > tolerance && x < 1.0 - tolerance;
+    inside(t) && inside(u)
+}
+
 /// Tope de quiebros de una bisagra. Cada quiebro la mete en otra cara y una
 /// molécula tiene un número finito; el tope está para que un caso patológico
 /// falle en vez de colgarse.
@@ -2061,8 +2081,18 @@ fn hinge_polyline(
 ///
 /// Así que un cruce entre bisagras es la prueba de que al menos una está mal
 /// trazada. Es un invariante barato y potente: no hace falta saber cuál es el
-/// camino correcto para detectar que el emitido no lo es. Ese es el hilo del que
-/// tirar, y no la reflexión ni la planarización.
+/// camino correcto para detectar que el emitido no lo es.
+///
+/// **Ya está puesto**: cada camino se comprueba contra los ya tendidos y, cuando
+/// una profundidad tiene VARIOS destinos, se elige el que llega sin cruzar en vez
+/// del primero de la lista. Medido, el recuento no se mueve —en estos casos hay
+/// un solo destino por profundidad, así que no hay entre qué elegir— pero el
+/// fallo cambia de naturaleza y a mejor: donde antes se emitía una bisagra
+/// demostrablemente mal trazada y el gate la cazaba por Kawasaki, ahora no se
+/// emite nada y se denuncia como pliegue que FALTA. Es la diferencia entre un
+/// patrón equivocado y un patrón incompleto, y este proyecto prefiere el segundo.
+///
+/// Lo que queda es encontrar el camino BUENO cuando el único candidato cruza.
 ///
 /// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///
@@ -2145,20 +2175,48 @@ pub fn universal_molecule_propagated(
             .map(|(p, _)| *p)
             .collect();
         for (i, (foot, inward)) in feet.iter().enumerate() {
-            // El destino de esa profundidad: el nodo interior si lo hay, y si no
-            // el OTRO pie que la comparte.
-            let target = match inner.first() {
-                Some(hub) => Some(*hub),
-                None if feet.len() == 2 => Some(feet[1 - i].0),
-                _ => None,
-            };
-            let Some(target) = target else { continue };
-            if (target - foot.coords).coords.norm() <= tolerance {
-                continue;
+            // TODOS los destinos de esa profundidad, no solo el primero: los
+            // nodos interiores que la comparten y, si no hay ninguno, el otro
+            // pie. Antes se cogía `inner.first()` sin más, que es elegir a ciegas
+            // cuando hay varios.
+            let mut targets: Vec<Point2<f64>> = inner.clone();
+            if targets.is_empty() && feet.len() == 2 {
+                targets.push(feet[1 - i].0);
             }
-            // Si no llega, no se inventa el camino: el vértice de grado impar que
-            // quede lo denuncia el gate con su posición y sus sectores.
-            if let Some(camino) = hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance) {
+
+            let elegido = targets.into_iter().find_map(|target| {
+                if (target - foot.coords).coords.norm() <= tolerance {
+                    return None;
+                }
+                let camino = hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance)?;
+                // EL INVARIANTE DE NO CRUCE decide entre candidatos. Las bisagras
+                // son conjuntos de nivel de la profundidad, y dos niveles
+                // distintos de una misma función NUNCA se cortan. Un camino que
+                // cruza a otro ya tendido está mal — y se sabe SIN conocer cuál
+                // es el correcto, que es lo que hace útil el invariante.
+                //
+                // Medido: los polígonos que fallaban por Kawasaki daban sectores
+                // que sumaban 180 y 180 por pares, o sea dos rectas cruzándose,
+                // con suma alterna de 90° exactos. No eran bisagra contra cresta
+                // —ahí se quiebra— sino bisagra contra bisagra.
+                let cruza = camino.iter().any(|nuevo| {
+                    let na = (
+                        Point2::new(nuevo.p1.0, nuevo.p1.1),
+                        Point2::new(nuevo.p2.0, nuevo.p2.1),
+                    );
+                    hinges.iter().any(|viejo| {
+                        let va = (
+                            Point2::new(viejo.p1.0, viejo.p1.1),
+                            Point2::new(viejo.p2.0, viejo.p2.1),
+                        );
+                        segments_cross(na, va, tolerance)
+                    })
+                });
+                (!cruza).then_some(camino)
+            });
+            // Si ningún destino da un camino que llegue y no cruce, no se emite:
+            // el vértice de grado impar que quede lo denuncia el gate.
+            if let Some(camino) = elegido {
                 hinges.extend(camino);
             }
             if inner.is_empty() {
