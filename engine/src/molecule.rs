@@ -1924,10 +1924,30 @@ fn segments_cross(
 /// `x = 0.536` sobre una cresta de longitud `0.374`: **cae fuera**. Un camino
 /// A→X→B que cumpla la ley de reflexión en esa cresta no existe.
 ///
-/// Lo que eso prueba es que A y B no son pareja. El fallo ya no está en cómo se
-/// tiende un tramo sino en QUÉ DOS PUNTOS del nivel se unen cuando no hay nodos
-/// interiores que ordenen el árbol. Ahí es donde hay que seguir, y no en la ley
-/// de reflexión — que está verificada.
+/// # Y lo que eso prueba, tras refutar tres explicaciones
+///
+/// Que A y B no son pareja parecía lo siguiente que mirar. **No lo es**: se
+/// implementó el emparejamiento por RAMAS —el pie del lado `(u, v)` a
+/// profundidad `w` separa la rama de `w` hacia `u` de la rama hacia `v`, y ese
+/// par es su nombre— y midiendo sale que TODOS los grupos tienen exactamente
+/// dos pies. No hay ambigüedad que resolver: A y B son forzosamente pareja.
+///
+/// Tampoco es la espina: la terminal de segmento del barrido no registra sus
+/// dos extremos como nodos, pero está medido que en estos seis árboles **no se
+/// activa ni una vez**.
+///
+/// Si A y B son pareja obligada y entre ellos hay una cresta sin punto de
+/// reflexión válido, entonces FALTA UN NODO en ese nivel. Y ahí está: los
+/// quiebros que el barrido genera al partir una esquina en un gusset son
+/// vértices reales del patrón y no se registran. Al registrarlos, **6 de 10 se
+/// quedan sin profundidad**, porque la suya cae EN MEDIO de una arista del
+/// árbol y `tree_meeting_node` solo sabe devolver nodos.
+///
+/// Con lo que se vuelve, por un camino independiente, al mismo sitio: el TIPO
+/// de la profundidad está mal. Es un punto del árbol métrico —una arista y una
+/// fracción—, no un `NodeId`. Mientras sea un nodo, esos vértices no pueden
+/// entrar en ningún nivel y sus bisagras seguirán tendiéndose rectas por encima
+/// de ellos. Eso es lo siguiente, y es un rediseño, no un parche.
 ///
 /// # La pseudohinge, puesta y RETIRADA
 ///
