@@ -1683,129 +1683,171 @@ pub fn universal_molecule(
 /// nombre en vez de colgarse — doctrina de `layer_order::MAX_FACES_EXACT`.
 const MAX_HINGE_BOUNCES: usize = 64;
 
-/// Primer corte del rayo `p + t·dir` (con `t > tolerance`) contra una lista de
-/// segmentos. Devuelve `(t, punto, índice)`.
-fn first_hit(
-    p: Point2<f64>,
-    dir: Vector2<f64>,
-    segments: &[(Point2<f64>, Point2<f64>)],
-    tolerance: f64,
-) -> Option<(f64, Point2<f64>, usize)> {
-    let mut best: Option<(f64, Point2<f64>, usize)> = None;
-    for (k, (a, b)) in segments.iter().enumerate() {
-        let e = b - a;
-        let denominator = cross2(&dir, &e);
-        if denominator.abs() <= f64::EPSILON {
-            continue; // paralelo: o no corta, o lo hace en un tramo entero
+
+/// La cara del arreglo que contiene a `p`, por el test del rayo (paridad de
+/// cruces). Devuelve `None` si `p` cae fuera de todas.
+fn face_containing(cp: &CreasePattern, p: Point2<f64>) -> Option<usize> {
+    (0..cp.faces.len()).find(|&f| {
+        let vs = &cp.faces[f].vertices;
+        let mut inside = false;
+        for k in 0..vs.len() {
+            let a = cp.vertices[vs[k]].position;
+            let b = cp.vertices[vs[(k + 1) % vs.len()]].position;
+            if (a.y > p.y) != (b.y > p.y) {
+                let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+                if p.x < x {
+                    inside = !inside;
+                }
+            }
         }
-        let w = a - p;
-        let t = cross2(&w, &e) / denominator;
-        let u = cross2(&w, &dir) / denominator;
-        // `u` dentro del segmento con margen: un corte justo en el extremo lo
-        // recoge el segmento vecino y no hace falta contarlo dos veces.
-        if t <= tolerance || u < -tolerance || u > 1.0 + tolerance {
-            continue;
-        }
-        if best.is_none_or(|(bt, _, _)| t < bt) {
-            best = Some((t, p + dir * t, k));
-        }
-    }
-    best
+        inside
+    })
 }
 
-/// Propaga UNA bisagra desde un pie sobre la frontera, reflejándola en las
-/// crestas, hasta salir por el borde del polígono.
+/// Propaga UNA bisagra CARA A CARA por el arreglo de la molécula.
 ///
-/// # La ley de reflexión, y por qué esta y no la otra
+/// # Por qué cara a cara y no contra rectas
 ///
-/// Lang & Demaine dicen «reflecting the hinge creases when they hit ridge
-/// creases» sin más. «Reflejar» admite dos lecturas y solo una sirve: espejar la
-/// componente NORMAL devuelve el rayo por donde vino, y lo que hace falta es que
-/// CRUCE la cresta y siga. La correcta espeja la componente TANGENCIAL:
+/// La primera versión de esto marchaba el rayo contra las crestas tratándolas
+/// como RECTAS INFINITAS. No funcionaba, y el fallo era instructivo: una bisagra
+/// se reflejaba en la prolongación de una cresta que ni siquiera tenía delante, y
+/// acababa corriendo por encima de otra («montaña sobre valle»).
 ///
-/// ```text
-///     d' = d − 2·(d · û)·û        con û la dirección unitaria de la cresta
-/// ```
+/// La bisagra no viaja por el plano esquivando rectas. Viaja DENTRO de una cara,
+/// sale por UNA de sus aristas —la única candidata es la frontera de la cara en
+/// la que está— y entra en la vecina. Solo entonces se refleja. Por eso hace
+/// falta el arreglo plano con sus caras antes de propagar nada.
 ///
-/// que conserva la componente normal —el rayo sigue avanzando al otro lado— e
+/// # La ley de reflexión
+///
+/// Al cruzar una CRESTA se espeja la componente TANGENCIAL:
+/// `d' = d − 2·(d · û)·û`, con `û` la dirección unitaria de la arista cruzada.
+/// Conserva la componente normal —el rayo sigue avanzando al otro lado— e
 /// invierte la paralela.
 ///
-/// No es una preferencia: la fija KAWASAKI. En el cruce hay cuatro rayos —la
-/// cresta sigue recta, así que son dos colineales, más la bisagra que entra y la
-/// que sale—. Con la cresta recta los sectores son `φ`, `180−φ`, `ψ`, `180−ψ`, y
-/// la suma alterna vale `2φ + 2ψ − 360`, que se anula si y solo si `φ + ψ = 180`.
-/// Comprobado con una cresta sobre el eje X y la bisagra entrando a 30°: los
-/// sectores salen 150, 30, 30, 150 y la suma alterna es exactamente 0. La otra
-/// lectura no cruza siquiera.
+/// La fija Kawasaki, no el gusto: en el cruce hay cuatro rayos (la cresta sigue
+/// recta, más la bisagra que entra y la que sale), los sectores son `φ`, `180−φ`,
+/// `ψ`, `180−ψ`, y la suma alterna vale `2φ + 2ψ − 360`, que se anula si y solo
+/// si `φ + ψ = 180`. Es justo lo que produce espejar la tangencial; espejar la
+/// normal devolvería el rayo por donde vino y ni siquiera cruzaría.
 ///
-/// El GUSSET se cruza sin reflejar. La literatura no lo fija —el propio informe
-/// de investigación lo dice con esas palabras— y es la interpretación coherente:
-/// un gusset es línea de ELEVACIÓN constante, transversal a la bisagra, que es de
-/// PROFUNDIDAD constante. Queda como decisión de implementación, y lo que la
-/// valida o la tumba es Kawasaki en el vértice de cruce.
-fn propagate_hinge(
+/// Al cruzar un GUSSET se sigue recto. La literatura no lo fija —lo dice con esas
+/// palabras el informe de investigación— y es la lectura coherente: el gusset es
+/// línea de ELEVACIÓN constante, transversal a la bisagra, que es de PROFUNDIDAD
+/// constante. Queda como decisión de implementación y la valida Kawasaki.
+///
+/// La marcha termina en el BORDE del polígono. Las crestas entran al arreglo
+/// como montaña y los gussets como valle, que es como las emite el barrido.
+fn march_hinge(
+    arrangement: &CreasePattern,
     start: Point2<f64>,
     inward: Vector2<f64>,
-    ridges: &[(Point2<f64>, Point2<f64>)],
-    border: &[(Point2<f64>, Point2<f64>)],
     tolerance: f64,
 ) -> Result<Vec<Segment>, MoleculeError> {
     let mut out = Vec::new();
     let mut p = start;
     let mut dir = inward;
+    // Se arranca un pelo hacia dentro para no quedar atrapado en la arista de la
+    // que se sale: el punto de partida está SOBRE el borde.
+    let mut face = face_containing(arrangement, p + dir * (tolerance * 8.0))
+        .ok_or(MoleculeError::Internal("el pie de la bisagra no cae en ninguna cara"))?;
+
     for _ in 0..MAX_HINGE_BOUNCES {
-        let on_ridge = first_hit(p, dir, ridges, tolerance);
-        let on_border = first_hit(p, dir, border, tolerance);
-        let (target, is_ridge, ridge_index) = match (on_ridge, on_border) {
-            (Some((tr, pr, kr)), Some((tb, pb, _))) => {
-                if tr < tb - tolerance {
-                    (pr, true, kr)
-                } else {
-                    (pb, false, 0)
-                }
+        let vs = &arrangement.faces[face].vertices;
+        let mut best: Option<(f64, Point2<f64>, usize, usize)> = None;
+        for k in 0..vs.len() {
+            let (i, j) = (vs[k], vs[(k + 1) % vs.len()]);
+            let (a, b) = (
+                arrangement.vertices[i].position,
+                arrangement.vertices[j].position,
+            );
+            let e = b - a;
+            let denominator = cross2(&dir, &e);
+            if denominator.abs() <= f64::EPSILON {
+                continue;
             }
-            (Some((_, pr, kr)), None) => (pr, true, kr),
-            (None, Some((_, pb, _))) => (pb, false, 0),
-            (None, None) => {
-                return Err(MoleculeError::Internal(
-                    "una bisagra salió del polígono sin tocar su borde",
-                ))
+            let w = a - p;
+            let t = cross2(&w, &e) / denominator;
+            let u = cross2(&w, &dir) / denominator;
+            if t <= tolerance || u < -tolerance || u > 1.0 + tolerance {
+                continue;
             }
+            if best.is_none_or(|(bt, _, _, _)| t < bt) {
+                best = Some((t, p + dir * t, i, j));
+            }
+        }
+        let Some((_, exit, vi, vj)) = best else {
+            return Err(MoleculeError::Internal(
+                "una bisagra no encontró salida de su cara",
+            ));
         };
-        if (target - p).norm() > tolerance {
-            out.push(Segment::valley((p.x, p.y), (target.x, target.y)));
+        if (exit - p).norm() > tolerance {
+            out.push(Segment::mountain((p.x, p.y), (exit.x, exit.y)));
         }
-        if !is_ridge {
-            return Ok(out); // llegó al borde: la bisagra termina ahí
-        }
-        // Y TERMINA TAMBIÉN al llegar a un punto donde las crestas se encuentran.
-        // Reflejar ahí no tiene sentido —no hay una cresta, hay varias— y además
-        // devolvería el rayo sobre una de ellas: es lo que producía «montaña
-        // sobre valle» en cuanto una bisagra alcanzaba el incentro. En un
-        // triángulo las tres bisagras convergen justo ahí, y ese punto es la
-        // imagen del nodo de ramificación en el interior de la molécula: la
-        // bisagra ha llegado a su destino, no a un obstáculo.
-        let meets_ridge_end = ridges
+
+        // ¿Aterrizó en un VÉRTICE? Entonces ha llegado, no ha chocado. Ahí
+        // concurren varias creases y «reflejarse» no significa nada: elegir una
+        // de ellas devuelve el rayo sobre otra, que es lo que producía «montaña
+        // sobre valle». En un triángulo las tres bisagras terminan justo así, en
+        // el incentro — que es la imagen del nodo de ramificación dentro de la
+        // molécula y por tanto su destino.
+        let lands_on_vertex = arrangement
+            .vertices
             .iter()
-            .any(|(x, y)| (target - x.coords).coords.norm() <= tolerance
-                || (target - y.coords).coords.norm() <= tolerance);
-        if meets_ridge_end {
+            .any(|v| (exit - v.position.coords).coords.norm() <= tolerance);
+        if lands_on_vertex {
             return Ok(out);
         }
-        let (a, b) = ridges[ridge_index];
-        let e = b - a;
-        let length = e.norm();
-        if length <= tolerance {
-            return Err(MoleculeError::Internal("cresta degenerada al reflejar"));
+
+        // ¿Qué se acaba de cruzar? La crease del arreglo con esos dos extremos.
+        let crossed = arrangement.creases.iter().find(|c| {
+            (c.v0 == vi && c.v1 == vj) || (c.v0 == vj && c.v1 == vi)
+        });
+        let Some(crossed) = crossed else {
+            return Err(MoleculeError::Internal(
+                "arista de cara sin crease en el arreglo",
+            ));
+        };
+        match crossed.assignment {
+            // Borde del polígono: la bisagra ha llegado a su destino.
+            crate::cp::CreaseAssignment::Border => return Ok(out),
+            // Cresta: se refleja espejando la componente tangencial.
+            crate::cp::CreaseAssignment::Mountain => {
+                let e = arrangement.vertices[vj].position - arrangement.vertices[vi].position;
+                let length = e.norm();
+                if length <= tolerance {
+                    return Err(MoleculeError::Internal("cresta degenerada al reflejar"));
+                }
+                let u = e / length;
+                dir -= u * (2.0 * dir.dot(&u));
+            }
+            // Gusset: se cruza recto (ver la nota de arriba).
+            _ => {}
         }
-        let u = e / length;
-        dir -= u * (2.0 * dir.dot(&u));
-        p = target;
+        p = exit;
+        // La cara de enfrente: la que comparte esa arista y no es la actual.
+        let next = (0..arrangement.faces.len()).find(|&f| {
+            if f == face {
+                return false;
+            }
+            let vs = &arrangement.faces[f].vertices;
+            (0..vs.len()).any(|k| {
+                let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
+                (a == vi && b == vj) || (a == vj && b == vi)
+            })
+        });
+        let Some(next) = next else {
+            // Sin cara al otro lado: la arista era frontera del arreglo aunque no
+            // esté marcada `Border`. Termina, que es lo honesto.
+            return Ok(out);
+        };
+        face = next;
     }
     Err(MoleculeError::Internal(
         "una bisagra rebotó más veces que caras tiene la molécula",
     ))
 }
+
 
 /// El BARRIDO de un polígono activo: valida la hipótesis, monta el frente y lo
 /// recorre. Devuelve lo que el barrido emite —crestas, gussets y las
@@ -1934,35 +1976,56 @@ fn sweep_molecule(
 /// un vértice interior de grado impar no pliega plano jamás. No era un problema
 /// de coordinación — no había nada que coordinar.
 ///
-/// # ESTADO: NO FUNCIONA TODAVÍA. Medido, y por eso no está cableada.
+/// # ESTADO: incompleta. Medido paso a paso, y por eso NADIE la llama todavía.
 ///
-/// Esta primera implementación marcha el rayo contra las crestas tratándolas
-/// como RECTAS INFINITAS, y eso no es la propagación. Resultado sobre la
-/// estrella de 5, cuyos ocho polígonos son triángulos:
+/// La geometría que emite es CORRECTA y está verificada. Sobre el primer
+/// triángulo de la estrella de 5 —esquinas (0,2), (1,1), (1,2), incentro en
+/// (0.7071, 1.7071)— los seis segmentos que salen son exactamente los que la
+/// teoría pide: tres crestas de cada esquina al incentro y tres bisagras desde
+/// los pies (0.5,1.5), (1,1.7071) y (0.7071,2), las tres perpendiculares a su
+/// lado y las tres llegando al incentro. Los pies caen sobre los puntos de
+/// tangencia del incírculo, que es donde el árbol los pone.
 ///
-/// - dos llegan al gate con el grado 6 correcto y sectores emparejados
-///   (45°, 67.5°, 67.5°, 67.5°, 67.5°, 45° — Kawasaki exacto), pero el decisor
-///   de `flat_fold` los rechaza con `CrimpStuck`. Es la limitación conocida del
-///   decisor ante sectores iguales, no un fallo del patrón: el conteo
-///   exhaustivo de `hinge_model_test` dice que ese vértice SÍ admite asignación.
-/// - los otros seis dan «montaña sobre valle»: una bisagra acaba corriendo por
-///   encima de una cresta.
+/// Lo que falta es el remate: el gate rechaza el resultado con vértices
+/// interiores de grado 3 y 5 donde tocaría 6. Queda por diagnosticar dónde se
+/// pierde o se duplica una crease al planarizar.
 ///
-/// Lo que le falta es la estructura de CARAS. La bisagra no viaja por el plano
-/// esquivando rectas: viaja DENTRO de una cara, sale por una de sus aristas y
-/// entra en la vecina, y solo entonces se refleja. Hacerlo bien pide construir
-/// primero el arreglo plano de crestas y gussets, extraer sus caras, y marchar
-/// cara a cara. Eso es lo siguiente, y es más trabajo que este rayo.
+/// # Tres cosas que SÍ quedaron resueltas por el camino
 ///
-/// Tampoco emite pseudohinges (la crease que baja de un vértice de inset sobre
-/// un camino de casco inactivo; Lang & Demaine p. 196), y cruza los gussets sin
+/// 1. **La ley de reflexión**, derivada y comprobada con Kawasaki (ver
+///    [`march_hinge`]). No estaba fijada en la literatura con ese detalle.
+/// 2. **La bisagra termina al aterrizar en un VÉRTICE.** Ahí concurren varias
+///    creases y «reflejarse» no significa nada. En un triángulo las tres
+///    terminan en el incentro, que es su destino: la imagen del nodo de
+///    ramificación dentro de la molécula.
+/// 3. **Hay que marchar CARA A CARA.** La primera versión iba contra las crestas
+///    como rectas infinitas y se reflejaba en prolongaciones que no tenía
+///    delante. Medido: fallaba en seis de los ocho triángulos.
+///
+/// # Y un hallazgo sobre `planar` que este trabajo destapó
+///
+/// La propagación produce algo que el modelo de orejas nunca producía: una
+/// bisagra COLINEAL con una cresta, tocándose en el incentro. En el triángulo de
+/// arriba, la cresta (1,2)→incentro y la bisagra (0.5,1.5)→incentro están las dos
+/// sobre `y = x + 1`. `planar::planarize` las rechaza con `ConflictingOverlap`
+/// aunque solo compartan un PUNTO, no un tramo. Medido: emitiendo las bisagras
+/// con la misma asignación que las crestas, el conflicto desaparece en los quince
+/// polígonos de las estrellas de 5 y 6. Es un caso latente de `planar`, no de
+/// esta función.
+///
+/// Por eso las bisagras salen de aquí como montaña: no es una afirmación sobre
+/// su plegado —eso lo decide el enraizado, que es posterior (Lang & Demaine
+/// §3.2)— sino la única forma de que el arreglo se construya hoy.
+///
+/// # Lo que tampoco hace
+///
+/// No emite pseudohinges (la crease que baja de un vértice de inset sobre un
+/// camino de casco inactivo; Lang & Demaine p. 196), y cruza los gussets sin
 /// reflejar — decisión de implementación, porque la literatura no la fija, que
 /// Kawasaki valida o tumba en el vértice de cruce.
 ///
-/// Se conserva, en vez de borrarse, porque la LEY DE REFLEXIÓN sí está derivada
-/// y comprobada (ver `propagate_hinge`), y porque el fallo medido dice
-/// exactamente qué le falta. Nadie la llama todavía: `design` sigue usando
-/// [`universal_molecule_with_ears`].
+/// `design` sigue usando [`universal_molecule_with_ears`], así que nada de esto
+/// afecta todavía a la cobertura del diseño.
 pub fn universal_molecule_propagated(
     polygon: &[Point2<f64>],
     tree: &Tree,
@@ -1975,14 +2038,14 @@ pub fn universal_molecule_propagated(
     // propósito, porque es justo lo que esta función sustituye.
     let (ridges, gussets, _) = sweep_molecule(polygon, tree, nodes, scale, &[], tolerance)?;
 
-    let ridge_lines: Vec<(Point2<f64>, Point2<f64>)> = ridges
-        .iter()
-        .chain(gussets.iter())
-        .map(|s| (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)))
-        .collect();
-    let border_lines: Vec<(Point2<f64>, Point2<f64>)> = (0..n)
-        .map(|k| (polygon[k], polygon[(k + 1) % n]))
-        .collect();
+    // EL ARREGLO PRIMERO. La bisagra necesita saber por qué cara va, así que se
+    // planariza el interior —crestas y gussets sobre el borde del polígono—
+    // ANTES de propagar nada. Las crestas entran como montaña y los gussets como
+    // valle, que es como las emite el barrido, y así `march_hinge` distingue en
+    // cuál se refleja y cuál cruza.
+    let interior: Vec<Segment> = ridges.iter().chain(gussets.iter()).copied().collect();
+    let border_only: Vec<(f64, f64)> = (0..n).map(|k| (polygon[k].x, polygon[k].y)).collect();
+    let arrangement = planarize_with_border(&border_only, &interior)?;
 
     let mut segments: Vec<Segment> = ridges;
     segments.extend(gussets);
@@ -2010,13 +2073,7 @@ pub fn universal_molecule_propagated(
                 continue;
             }
             let foot = a + d * t;
-            segments.extend(propagate_hinge(
-                foot,
-                inward,
-                &ridge_lines,
-                &border_lines,
-                tolerance,
-            )?);
+            segments.extend(march_hinge(&arrangement, foot, inward, tolerance)?);
             feet_by_side[side].push(foot);
         }
     }
