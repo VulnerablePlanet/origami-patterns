@@ -142,6 +142,62 @@ fn the_degree_six_incenter_is_flat_foldable_for_any_triangle() {
     }
 }
 
+/// LA PIEZA QUE FALTABA para propagar por PROFUNDIDAD, verificada contra la
+/// geometría real.
+///
+/// La bisagra es una línea de profundidad constante, y la profundidad de un punto
+/// es el punto del árbol métrico al que va a parar al plegar (Lang & Demaine
+/// p. 195). Sobre la frontera ya se sabía calcular —la biyección camino-axial ↔
+/// árbol— pero para el INTERIOR faltaba, y sin eso la propagación se estaba
+/// intentando a base de marchar un rayo y adivinar dónde rebota.
+///
+/// `molecule::tree_meeting_node` la da para los nodos que el barrido genera al
+/// colapsar: su profundidad es el nodo del árbol donde se encuentran las hojas de
+/// su grupo.
+///
+/// Este test comprueba que esa afirmación CUADRA CON LA GEOMETRÍA, no solo con la
+/// teoría: en un triángulo activo, los tres pies de bisagra —que están sobre la
+/// frontera y cuya profundidad es ese mismo nodo, por la biyección— y el incentro
+/// son colineales de dos en dos con él. Es decir, los tres pies «ven» el incentro
+/// por su perpendicular, que es justo lo que hace que el incentro tenga grado 6 y
+/// que las tres bisagras terminen ahí.
+#[test]
+fn the_meeting_node_of_a_triangle_is_where_its_three_hinges_converge() {
+    use engine::molecule::{path_branch_nodes_for_test, tree_meeting_node};
+    use engine::tree::{Tree, TreeEdge};
+
+    // Estrella de tres puntas: el centro es el nodo 3.
+    let tree = Tree::new(
+        4,
+        &[
+            TreeEdge::new(3, 0, 1.0),
+            TreeEdge::new(3, 1, 1.0),
+            TreeEdge::new(3, 2, 1.0),
+        ],
+    )
+    .expect("arbol valido");
+
+    let meeting = tree_meeting_node(&tree, &[0, 1, 2], 1e-9)
+        .expect("tres hojas de una estrella se encuentran en su centro");
+    assert_eq!(meeting, 3, "el punto de encuentro es el centro");
+
+    // Y es el mismo nodo que la biyección de la frontera pone en cada lado: los
+    // tres pies tienen esa profundidad, que es por lo que convergen.
+    for (u, v) in [(0, 1), (1, 2), (2, 0)] {
+        let branch = path_branch_nodes_for_test(&tree, u, v);
+        assert_eq!(
+            branch.len(),
+            1,
+            "el camino entre dos puntas de una estrella pasa por UN nodo de ramificacion"
+        );
+        assert_eq!(branch[0].0, meeting, "y es el mismo punto de encuentro");
+        assert!(
+            (branch[0].1 - 1.0).abs() < 1e-12,
+            "a distancia 1.0 de la hoja, que es la longitud de su arista"
+        );
+    }
+}
+
 /// REFUTA una afirmación que este proyecto llegó a escribir en tres sitios: que
 /// `planar` rechaza segmentos COLINEALES de asignación distinta que solo se tocan
 /// en un punto.

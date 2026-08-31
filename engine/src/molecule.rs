@@ -2460,6 +2460,70 @@ pub fn universal_molecule_with_ears(
 // Geometría de la rabbit ear
 // ---------------------------------------------------------------------------
 
+/// El nodo del árbol donde SE ENCUENTRAN un conjunto de hojas: el punto por el
+/// que pasan todos los caminos entre ellas dos a dos.
+///
+/// # Para qué, y por qué es la pieza que faltaba
+///
+/// La bisagra es una línea de PROFUNDIDAD constante, y la profundidad de un punto
+/// es el punto del árbol métrico al que va a parar cuando el papel se pliega
+/// (Lang & Demaine, *Origami⁴* 2006, p. 195). Sobre la frontera esa profundidad
+/// ya se sabe calcular —es la biyección camino-axial ↔ árbol de
+/// [`path_branch_nodes`]— pero para el INTERIOR faltaba.
+///
+/// Y para los nodos que el barrido genera al colapsar o fusionar, la respuesta es
+/// esta: un nodo donde coalescen las esquinas de un grupo de hojas tiene por
+/// profundidad el nodo del árbol donde esas hojas se encuentran. En un triángulo
+/// cuyas tres esquinas cuelgan de un mismo nodo, el incentro tiene por
+/// profundidad ese nodo — y por eso las tres bisagras del triángulo terminan
+/// justo ahí: los tres pies y el incentro comparten profundidad.
+///
+/// # El criterio, y por qué es exacto
+///
+/// `w` está en el camino de `u` a `v` si y solo si
+/// `d(u,w) + d(w,v) = d(u,v)`. Es una igualdad EXACTA en un árbol, no una
+/// cercanía: no hay atajos entre dos nodos. Se pide para TODOS los pares del
+/// grupo, y entre los que cumplen se elige el más alejado de las hojas —el más
+/// profundo—, que es donde el grupo entero converge y no un punto de paso
+/// anterior.
+///
+/// Devuelve `None` si el grupo tiene menos de dos hojas o si ningún nodo cumple,
+/// que en un árbol bien formado no debería ocurrir y por eso no se inventa nada.
+pub fn tree_meeting_node(tree: &Tree, leaves: &[NodeId], tolerance: f64) -> Option<NodeId> {
+    if leaves.len() < 2 {
+        return None;
+    }
+    let mut best: Option<(NodeId, f64)> = None;
+    for w in 0..tree.node_count() {
+        let mut ok = true;
+        let mut closest = f64::INFINITY;
+        for (i, &u) in leaves.iter().enumerate() {
+            let Ok(du) = tree.path_length(u, w) else {
+                ok = false;
+                break;
+            };
+            closest = closest.min(du);
+            for &v in leaves.iter().skip(i + 1) {
+                let (Ok(dv), Ok(duv)) = (tree.path_length(w, v), tree.path_length(u, v)) else {
+                    ok = false;
+                    break;
+                };
+                if (du + dv - duv).abs() > tolerance {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+        }
+        if ok && best.is_none_or(|(_, d)| closest > d) {
+            best = Some((w, closest));
+        }
+    }
+    best.map(|(w, _)| w)
+}
+
 /// Nodos de RAMIFICACIÓN del camino de árbol `u → v`, con su distancia desde `u`.
 ///
 /// Un nodo de grado ≥ 3 es donde el árbol se abre, y es lo que Lang & Demaine
@@ -2467,6 +2531,10 @@ pub fn universal_molecule_with_ears(
 /// llevan bisagra. Los de grado 2 no cuentan: no son ramificación, solo un punto
 /// de paso —los produce este mismo proyecto al partir una arista para colgar un
 /// stub— y no abren ninguna solapa nueva.
+pub fn path_branch_nodes_for_test(tree: &Tree, u: NodeId, v: NodeId) -> Vec<(NodeId, f64)> {
+    path_branch_nodes(tree, u, v)
+}
+
 fn path_branch_nodes(tree: &Tree, u: NodeId, v: NodeId) -> Vec<(NodeId, f64)> {
     let n = tree.node_count();
     let mut adjacency: Vec<Vec<(NodeId, f64)>> = vec![Vec::new(); n];
