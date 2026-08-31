@@ -2040,6 +2040,27 @@ fn sweep_molecule(
 /// cambia ninguno de los casos que fallan, lo que además confirma que esos
 /// cruces son con crestas.
 ///
+/// # La conclusión de fondo: marchar un rayo es la herramienta equivocada
+///
+/// El vértice que falla en ese triángulo, `(1.8181, 0.6009)`, está SOBRE una
+/// cresta recta —la que va del nodo de colapso a la esquina `(2,0)`, a −73.155°—
+/// y aun así sus cuatro rayos no se reparten 180/180 como exigiría un cruce
+/// «cresta recta + bisagra». O sea: los rayos que concurren ahí no son los que
+/// cualquiera de los modelos simples predice.
+///
+/// Perseguir eso con más reglas geométricas es perseguir síntomas. La bisagra
+/// NO es «un rayo que rebota»: es el conjunto de nivel `{profundidad = d₀}` de la
+/// forma plegada (Lang & Demaine p. 195, «hinge creases are lines of constant
+/// depth»). Calculando la PROFUNDIDAD por cara —que el barrido ya conoce, porque
+/// es su parámetro de altura— el conjunto de nivel sale solo, la reflexión deja
+/// de ser una regla que hay que acertar y no hay que adivinar qué se está
+/// cruzando. Ese es el camino, y es un rediseño, no un parche.
+///
+/// Se conserva esta versión porque cierra el caso sin cruces (los ocho
+/// triángulos de la estrella de 5), porque la ley de reflexión queda derivada y
+/// comprobada para cuando haga falta, y porque el error trae los números que
+/// hacen falta para seguir.
+///
 /// La geometría que emite es CORRECTA y está verificada. Sobre el primer
 /// triángulo de la estrella de 5 —esquinas (0,2), (1,1), (1,2), incentro en
 /// (0.7071, 1.7071)— los seis segmentos que salen son exactamente los que la
