@@ -1808,7 +1808,7 @@ fn march_hinge(
             .map(|v| v.position);
         let exit = landed.unwrap_or(exit);
         if (exit - p).norm() > tolerance {
-            out.push(Segment::mountain((p.x, p.y), (exit.x, exit.y)));
+            out.push(Segment::valley((p.x, p.y), (exit.x, exit.y)));
         }
 
         // ¿Aterrizó en un VÉRTICE? Entonces ha llegado, no ha chocado. Ahí
@@ -2089,20 +2089,26 @@ fn sweep_molecule(
 ///    como rectas infinitas y se reflejaba en prolongaciones que no tenía
 ///    delante. Medido: fallaba en seis de los ocho triángulos.
 ///
-/// # Y un hallazgo sobre `planar` que este trabajo destapó
+/// # Un «bug de `planar`» que se afirmó aquí y era FALSO
 ///
-/// La propagación produce algo que el modelo de orejas nunca producía: una
-/// bisagra COLINEAL con una cresta, tocándose en el incentro. En el triángulo de
-/// arriba, la cresta (1,2)→incentro y la bisagra (0.5,1.5)→incentro están las dos
-/// sobre `y = x + 1`. `planar::planarize` las rechaza con `ConflictingOverlap`
-/// aunque solo compartan un PUNTO, no un tramo. Medido: emitiendo las bisagras
-/// con la misma asignación que las crestas, el conflicto desaparece en los quince
-/// polígonos de las estrellas de 5 y 6. Es un caso latente de `planar`, no de
-/// esta función.
+/// Con la marcha rota anterior aparecían conflictos `ConflictingOverlap` entre
+/// una bisagra y una cresta COLINEALES, y se concluyó que `planar` rechazaba
+/// colineales de asignación distinta aunque solo compartieran un PUNTO. Se
+/// escribió así en este comentario, en un mensaje de commit y en la memoria del
+/// proyecto. **Es falso.**
 ///
-/// Por eso las bisagras salen de aquí como montaña: no es una afirmación sobre
-/// su plegado —eso lo decide el enraizado, que es posterior (Lang & Demaine
-/// §3.2)— sino la única forma de que el arreglo se construya hoy.
+/// Medido con el caso mínimo: la diagonal del papel partida en dos mitades, una
+/// montaña y otra valle, tocándose en el centro, planariza sin problema
+/// (5v/6c/2f). `planar` hace lo correcto.
+///
+/// Lo que pasaba era que la marcha vieja hacía correr bisagras POR ENCIMA de
+/// crestas — un solape real, no un contacto. Con la marcha cara a cara y el
+/// anclaje al vértice, las bisagras salen como VALLE y el recuento de aciertos es
+/// idéntico al de emitirlas como montaña; los conflictos que quedan aparecen solo
+/// en polígonos que ya fallan por el cruce de crestas.
+///
+/// La asignación real no la decide esta función de todos modos: la montaña/valle
+/// de una bisagra sale del enraizado, que es posterior (Lang & Demaine §3.2).
 ///
 /// # Lo que tampoco hace
 ///

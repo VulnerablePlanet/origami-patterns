@@ -142,6 +142,53 @@ fn the_degree_six_incenter_is_flat_foldable_for_any_triangle() {
     }
 }
 
+/// REFUTA una afirmación que este proyecto llegó a escribir en tres sitios: que
+/// `planar` rechaza segmentos COLINEALES de asignación distinta que solo se tocan
+/// en un punto.
+///
+/// Salió al implementar la propagación de bisagras: aparecían conflictos
+/// `ConflictingOverlap` entre una bisagra y una cresta colineales, y se concluyó
+/// que era un caso latente de `planar`. Se escribió así en el comentario de
+/// `universal_molecule_propagated`, en un mensaje de commit y en la memoria del
+/// proyecto.
+///
+/// Era falso. La causa real era una marcha que hacía correr bisagras POR ENCIMA
+/// de crestas —un solape de verdad, no un contacto— y desapareció al arreglarla.
+///
+/// Este test existe para que la afirmación no vuelva: el caso mínimo es la
+/// diagonal del papel partida en dos mitades de distinto color, tocándose en el
+/// centro, que es exactamente la forma que se acusaba de romper.
+#[test]
+fn planar_accepts_collinear_creases_of_different_assignment_that_only_touch() {
+    use engine::planar::{planarize, Segment};
+
+    let partida = planarize(
+        2.0,
+        &[
+            Segment::mountain((0.0, 0.0), (1.0, 1.0)),
+            Segment::valley((1.0, 1.0), (2.0, 2.0)),
+        ],
+    )
+    .expect("una diagonal partida en montaña y valle es un dibujo legitimo");
+    assert_eq!(partida.faces.len(), 2, "la diagonal parte el papel en dos");
+
+    // Y da lo mismo que si las dos mitades compartieran asignación: el contacto
+    // no es un solape, y `planar` no lo confunde.
+    let iguales = planarize(
+        2.0,
+        &[
+            Segment::mountain((0.0, 0.0), (1.0, 1.0)),
+            Segment::mountain((1.0, 1.0), (2.0, 2.0)),
+        ],
+    )
+    .expect("dos mitades del mismo color, obviamente valido");
+    assert_eq!(
+        (partida.vertices.len(), partida.creases.len()),
+        (iguales.vertices.len(), iguales.creases.len()),
+        "el color de cada mitad no cambia la ESTRUCTURA del arreglo"
+    );
+}
+
 /// Y el de grado 4 que emitimos HOY también es válido — solo que es otro patrón.
 ///
 /// Esto es lo que hacía la sustitución no evidente: nuestro rabbit ear pliega,
