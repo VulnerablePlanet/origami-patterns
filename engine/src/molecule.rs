@@ -1881,13 +1881,27 @@ fn sweep_molecule(
 /// —espejar la componente tangencial, que es lo que Kawasaki obliga— por si
 /// hiciera falta para el caso que queda.
 ///
-/// # Lo que falta
+/// # Lo que falta, y ahora se sabe exactamente qué es
 ///
-/// Cuando ningún nodo interior tiene la profundidad del pie, la bisagra tendría
-/// que atravesar la molécula hasta OTRO lado, y hoy no se emite: se prefiere el
-/// hueco al segmento inventado. Eso deja vértices de grado impar, que es lo que
-/// denuncia [`MoleculeError::PropagationLeftBadVertex`] en los casos que fallan.
-/// Cerrarlo pide emparejar también pie con pie cuando comparten profundidad.
+/// Los EXTREMOS de la bisagra son correctos —los da la profundidad— pero el
+/// camino entre ellos NO es un segmento recto, y eso está demostrado:
+///
+/// Donde una bisagra recta cruza una cresta recta hay cuatro rayos, dos y dos
+/// opuestos, así que los sectores son `a`, `180−a`, `a`, `180−a` y la suma
+/// alterna vale `4a − 360`. **Se anula si y solo si `a = 90°`.** Un cruce
+/// oblicuo con la bisagra recta viola Kawasaki necesariamente, y es justo lo que
+/// mide el gate en los casos que fallan: grado 4 y suma alterna de unos 20°.
+///
+/// Así que el camino tiene que QUEBRARSE en cada cresta, que es lo que Lang &
+/// Demaine llaman «reflecting». Las dos piezas encajan: la profundidad da los
+/// extremos, la ley de reflexión —espejar la componente tangencial, ya derivada y
+/// comprobada— da el camino, y que la poligonal ATERRICE en el extremo previsto
+/// es la comprobación de que ambas son correctas.
+///
+/// Cerrarlo es tender la poligonal reflejada entre los dos extremos conocidos, en
+/// vez del segmento recto de hoy. Hasta entonces se emite el recto: resuelve los
+/// casos sin cruces y falla RUIDOSAMENTE en los demás, que es preferible a no
+/// emitir nada.
 ///
 /// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///
@@ -1909,7 +1923,14 @@ pub fn universal_molecule_propagated(
     let mut segments: Vec<Segment> = ridges;
     segments.extend(gussets);
 
-    // Los pies, lado por lado: donde el árbol pone una ramificación.
+    // TODOS los pies primero, agrupados por PROFUNDIDAD.
+    //
+    // El recorrido lado a lado no basta: dos pies de LADOS DISTINTOS pueden
+    // compartir nodo de ramificación, y entonces la bisagra que los une atraviesa
+    // la molécula de parte a parte sin pasar por ningún nodo interior. Tratarlos
+    // por separado dejaba esa bisagra sin emitir y el vértice de grado impar.
+    let mut feet_by_depth: std::collections::BTreeMap<NodeId, Vec<Point2<f64>>> =
+        Default::default();
     for side in 0..n {
         let (a, b) = (polygon[side], polygon[(side + 1) % n]);
         let (nu, nv) = (nodes[side], nodes[(side + 1) % n]);
@@ -1922,9 +1943,6 @@ pub fn universal_molecule_propagated(
         if length <= tolerance {
             return Err(MoleculeError::DegenerateEdge { edge: side });
         }
-        // La dirección interior ya no hace falta: la bisagra no se lanza como un
-        // rayo, se tiende entre dos puntos que se conocen. Se conserva el cálculo
-        // de `length` porque valida que el lado no es degenerado.
         for (branch, from_u) in path_branch_nodes(tree, nu, nv) {
             let t = from_u / span;
             // Un pie pegado a una esquina no abre solapa nueva: la esquina ya es
@@ -1932,34 +1950,51 @@ pub fn universal_molecule_propagated(
             if t * length <= tolerance || (1.0 - t) * length <= tolerance {
                 continue;
             }
-            let foot = a + d * t;
+            feet_by_depth.entry(branch).or_default().push(a + d * t);
+        }
+    }
 
-            // LA BISAGRA UNE PUNTOS DE IGUAL PROFUNDIDAD, que es lo que una línea
-            // de nivel es. El pie tiene por profundidad `branch`; se busca el nodo
-            // interior que el barrido emitió con esa misma profundidad y se unen.
-            //
-            // Esto sustituye a marchar un rayo reflejándolo en las crestas. La
-            // marcha exigía acertar una regla de reflexión Y adivinar qué se está
-            // cruzando; medido, fallaba en cuanto una bisagra tenía que cruzar
-            // algo. Aquí no hay nada que adivinar: los dos extremos se conocen.
-            let target = inner_nodes.iter().find_map(|(p, mask)| {
-                let members: Vec<NodeId> = (0..n)
-                    .filter(|i| mask >> (i % 64) & 1 == 1)
-                    .map(|i| nodes[i])
-                    .collect();
-                let meeting = tree_meeting_node(tree, &members, tolerance)?;
-                (meeting == branch).then_some(*p)
-            });
-            match target {
-                Some(target) if (target - foot.coords).coords.norm() > tolerance => {
-                    segments.push(Segment::valley((foot.x, foot.y), (target.x, target.y)));
+    // La profundidad de cada nodo interior que el barrido emitió.
+    let depth_of_inner: Vec<(Point2<f64>, Option<NodeId>)> = inner_nodes
+        .iter()
+        .map(|(p, mask)| {
+            let members: Vec<NodeId> = (0..n)
+                .filter(|i| mask >> (i % 64) & 1 == 1)
+                .map(|i| nodes[i])
+                .collect();
+            (*p, tree_meeting_node(tree, &members, tolerance))
+        })
+        .collect();
+
+    // Y ahora la bisagra de cada profundidad: une los puntos que la comparten.
+    for (branch, feet) in feet_by_depth {
+        let inner: Vec<Point2<f64>> = depth_of_inner
+            .iter()
+            .filter(|(_, w)| *w == Some(branch))
+            .map(|(p, _)| *p)
+            .collect();
+        match (inner.first(), feet.len()) {
+            // Con un nodo interior de esa profundidad, cada pie va hacia él: es
+            // el caso del triángulo, donde los tres pies convergen en el incentro.
+            (Some(hub), _) => {
+                for foot in &feet {
+                    if (hub - foot.coords).coords.norm() > tolerance {
+                        segments.push(Segment::valley((foot.x, foot.y), (hub.x, hub.y)));
+                    }
                 }
-                // Sin nodo interior de esa profundidad, la bisagra tendría que
-                // atravesar la molécula hasta otro lado. Ese es el caso que la
-                // marcha intentaba cubrir y que aquí queda pendiente: se dice, no
-                // se inventa un segmento.
-                _ => {}
             }
+            // Sin nodo interior pero con DOS pies, la bisagra los une de lado a
+            // lado atravesando la molécula. Es una recta: los dos extremos tienen
+            // la misma profundidad y entre ellos no hay ningún punto que la rompa.
+            (None, 2) => {
+                let (p, q) = (feet[0], feet[1]);
+                if (q - p.coords).coords.norm() > tolerance {
+                    segments.push(Segment::valley((p.x, p.y), (q.x, q.y)));
+                }
+            }
+            // Ni nodo interior ni un par: no se inventa por dónde va. El vértice
+            // de grado impar que quede lo denuncia el gate con su posición.
+            _ => {}
         }
     }
 
