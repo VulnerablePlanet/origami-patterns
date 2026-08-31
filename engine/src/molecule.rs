@@ -1885,6 +1885,16 @@ fn hinge_polyline(
             if t <= tolerance || u <= tolerance || u >= 1.0 - tolerance {
                 continue; // detrás, o por un extremo de la cresta
             }
+            // Un roce RASANTE no es un cruce. Si el rayo llega casi paralelo a la
+            // cresta, espejar la componente tangencial da `d' ≈ −d`: la bisagra
+            // se dobla sobre su propio camino y `planar` lo denuncia como cara de
+            // área nula. Se mide con el seno del ángulo de incidencia, que es
+            // invariante de escala — no con una distancia, que dependería del
+            // tamaño del papel.
+            let incidence = cross2(&dir, &(e / e.norm())).abs();
+            if incidence <= tolerance.sqrt() {
+                continue;
+            }
             if hit.is_none_or(|(bt, _, _)| t < bt) {
                 hit = Some((t, p + dir * t, k));
             }
@@ -1892,7 +1902,12 @@ fn hinge_polyline(
 
         match hit {
             Some((t, cut, k)) if !target_here || t < along - tolerance => {
-                out.push(Segment::valley((p.x, p.y), (cut.x, cut.y)));
+                // Un tramo de longitud casi nula no es un pliegue: es un vértice
+                // partido en dos, y `planar` lo denuncia como cara de área nula.
+                // Se quiebra igual —el rumbo sí cambia— pero no se emite nada.
+                if (cut - p.coords).coords.norm() > tolerance {
+                    out.push(Segment::valley((p.x, p.y), (cut.x, cut.y)));
+                }
                 let (a, b) = ridges[k];
                 let e = b - a;
                 let length = e.norm();
@@ -1904,7 +1919,9 @@ fn hinge_polyline(
                 p = cut;
             }
             _ if target_here => {
-                out.push(Segment::valley((p.x, p.y), (target.x, target.y)));
+                if (target - p.coords).coords.norm() > tolerance {
+                    out.push(Segment::valley((p.x, p.y), (target.x, target.y)));
+                }
                 return Some(out);
             }
             // Ni cresta delante ni destino en el camino: la bisagra se perdió.
@@ -2005,8 +2022,22 @@ fn hinge_polyline(
 /// extremos, la reflexión da el camino, la llegada demuestra que ambas son
 /// correctas— algo que marchar a ciegas no podía comprobar.
 ///
-/// Queda un fleco medido: en la estrella de 6, un tramo de la poligonal sale
-/// degenerado y `planar` lo denuncia como cara de área nula.
+/// # El fleco que queda, y tres intentos que NO lo movieron
+///
+/// En la estrella de 6, tres de sus siete polígonos mueren en «cara acotada con
+/// área nula»: algo de la poligonal degenera al planarizar. Se probaron tres
+/// cosas y ninguna cambió el recuento, así que quedan escritas para no repetirse:
+///
+/// 1. Descartar los tramos de longitud casi nula al emitirlos.
+/// 2. Descartar los roces RASANTES con una cresta —donde `d' ≈ −d` y la bisagra
+///    se doblaría sobre su propio camino—, medidos por el seno del ángulo de
+///    incidencia, que es invariante de escala.
+/// 3. Emparejar los pies de distinta cara antes de tender (ya estaba).
+///
+/// Las dos primeras se CONSERVAN aunque no muevan estos casos: el defecto que
+/// evitan es real y silencioso —un vértice partido en dos, una bisagra doblada
+/// sobre sí— y aparecería en cuanto la geometría lo permitiera. Pero conviene
+/// saber que no son la causa de lo que hoy falla.
 ///
 /// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///
