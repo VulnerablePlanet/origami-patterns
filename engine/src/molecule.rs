@@ -2039,6 +2039,13 @@ fn hinge_polyline(
 /// sobre sí— y aparecería en cuanto la geometría lo permitiera. Pero conviene
 /// saber que no son la causa de lo que hoy falla.
 ///
+/// Y la causa tampoco es la que parecía. Se instrumentó la emisión y se buscaron
+/// SOLAPES COLINEALES entre los segmentos que salen de aquí —una bisagra corriendo
+/// por encima de una cresta, que es lo que produciría una cara de área nula—:
+/// **no hay ninguno**, en ninguno de los siete polígonos. La degeneración no está
+/// en la entrada, aparece DURANTE la planarización, al partir los segmentos en
+/// sus intersecciones. Ahí es donde hay que mirar, y no en lo que se emite.
+///
 /// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///
 /// `design` sigue usando [`universal_molecule_with_ears`], así que nada de esto
