@@ -2043,8 +2043,26 @@ fn hinge_polyline(
 /// SOLAPES COLINEALES entre los segmentos que salen de aquí —una bisagra corriendo
 /// por encima de una cresta, que es lo que produciría una cara de área nula—:
 /// **no hay ninguno**, en ninguno de los siete polígonos. La degeneración no está
-/// en la entrada, aparece DURANTE la planarización, al partir los segmentos en
-/// sus intersecciones. Ahí es donde hay que mirar, y no en lo que se emite.
+/// en la entrada, aparece DURANTE la planarización.
+///
+/// # LO QUE EL ERROR ACABÓ DICIENDO, y es un invariante que faltaba
+///
+/// Al hacer que `planar` nombrase la cara degenerada y que el gate trajera los
+/// sectores, los polígonos que fallan por Kawasaki resultaron ser todos del mismo
+/// tipo. Ejemplo: sectores `[106.84, 73.16, 118.15, 61.85]`, que suman **180 y
+/// 180 por pares**. Eso significa DOS RECTAS cruzándose, cada una con sus rayos
+/// opuestos — y la suma alterna vale exactamente 90°.
+///
+/// No es una bisagra cruzando una cresta: ahí sí se quiebra. Son **dos bisagras
+/// cruzándose entre sí**. Y eso no puede pasar:
+///
+/// > Las bisagras son CONJUNTOS DE NIVEL de la profundidad, y dos niveles
+/// > distintos de una misma función NUNCA se cortan.
+///
+/// Así que un cruce entre bisagras es la prueba de que al menos una está mal
+/// trazada. Es un invariante barato y potente: no hace falta saber cuál es el
+/// camino correcto para detectar que el emitido no lo es. Ese es el hilo del que
+/// tirar, y no la reflexión ni la planarización.
 ///
 /// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///

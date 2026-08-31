@@ -206,6 +206,10 @@ pub enum PlanarError {
          de pellizco no delimita paneles válidos"
     )]
     NonSimpleFace { x: f64, y: f64 },
+    #[error(
+        "cara acotada de área NULA cerca de ({x:.6}, {y:.6}): sus {vertices} vértices          están alineados. No es un panel, es un tramo recorrido de ida y vuelta —          suele significar que dos trazos distintos describen el mismo camino, o que          un trazo pasa exactamente por encima de otro tras partirse en sus cruces"
+    )]
+    DegenerateFace { x: f64, y: f64, vertices: usize },
     #[error("el trazado tiene partes desconectadas del borde del papel")]
     Disconnected,
     #[error(
@@ -839,7 +843,17 @@ fn build_crease_pattern(
                 }
             }
             if area2 <= 0.0 {
-                return Err(PlanarError::Internal("cara acotada con área nula"));
+                // El centroide sitúa la cara para quien depura: «área nula» a
+                // secas obliga a instrumentar para saber siquiera dónde mirar.
+                let n = cycle.len().max(1) as f64;
+                let (sx, sy) = cycle.iter().fold((0.0, 0.0), |(sx, sy), &v| {
+                    (sx + positions[v].x, sy + positions[v].y)
+                });
+                return Err(PlanarError::DegenerateFace {
+                    x: sx / n,
+                    y: sy / n,
+                    vertices: cycle.len(),
+                });
             }
             bounded.push(canonical_cycle(cycle));
         }
