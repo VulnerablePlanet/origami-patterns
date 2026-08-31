@@ -1943,6 +1943,14 @@ fn segments_cross(
 /// quedan sin profundidad**, porque la suya cae EN MEDIO de una arista del
 /// árbol y `tree_meeting_node` solo sabe devolver nodos.
 ///
+/// Y la asignación de profundidad que YA hay es coherente, comprobado: los dos
+/// nodos interiores del bicho que comparten nivel están a elevaciones
+/// DISTINTAS —0.2524 y 0.2103— y ninguna vale `scale·d_T(hoja, w) = 0.4105`.
+/// Es justo lo que debe pasar: elevación y profundidad son las dos coordenadas
+/// ortogonales de Lang (p. 193), la bisagra es de profundidad constante y la
+/// elevación varía a lo largo de ella. Leer la profundidad de la elevación no
+/// se puede, y el intento quedó refutado dos veces.
+///
 /// Con lo que se vuelve, por un camino independiente, al mismo sitio: el TIPO
 /// de la profundidad está mal. Es un punto del árbol métrico —una arista y una
 /// fracción—, no un `NodeId`. Mientras sea un nodo, esos vértices no pueden
