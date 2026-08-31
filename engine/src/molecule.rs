@@ -1781,6 +1781,22 @@ fn march_hinge(
                 "una bisagra no encontró salida de su cara",
             ));
         };
+        // Si la salida cae sobre un VÉRTICE del arreglo, se usa la posición
+        // EXACTA de ese vértice, no la que sale de intersecar el rayo con la
+        // arista. Las dos son el mismo punto en matemáticas y difieren en los
+        // últimos bits; la rejilla de `planar` es de 1e-12 y esa diferencia basta
+        // para DUPLICAR el vértice. Medido: sin esto, el incentro del primer
+        // triángulo de la estrella de 5 aparecía dos veces —grado 3 y grado 5—
+        // en vez de una de grado 6.
+        //
+        // Es la misma lección que `design` ya aprendió al canonizar las esquinas
+        // entre moléculas: no se le pregunta a la coma flotante lo que ya se sabe.
+        let landed = arrangement
+            .vertices
+            .iter()
+            .find(|v| (exit - v.position.coords).coords.norm() <= tolerance)
+            .map(|v| v.position);
+        let exit = landed.unwrap_or(exit);
         if (exit - p).norm() > tolerance {
             out.push(Segment::mountain((p.x, p.y), (exit.x, exit.y)));
         }
@@ -1791,11 +1807,7 @@ fn march_hinge(
         // sobre valle». En un triángulo las tres bisagras terminan justo así, en
         // el incentro — que es la imagen del nodo de ramificación dentro de la
         // molécula y por tanto su destino.
-        let lands_on_vertex = arrangement
-            .vertices
-            .iter()
-            .any(|v| (exit - v.position.coords).coords.norm() <= tolerance);
-        if lands_on_vertex {
+        if landed.is_some() {
             return Ok(out);
         }
 
@@ -1976,7 +1988,21 @@ fn sweep_molecule(
 /// un vértice interior de grado impar no pliega plano jamás. No era un problema
 /// de coordinación — no había nada que coordinar.
 ///
-/// # ESTADO: incompleta. Medido paso a paso, y por eso NADIE la llama todavía.
+/// # ESTADO: funciona en TRIÁNGULOS; falta el multinivel. Nadie la llama aún.
+///
+/// Cobertura medida, polígonos que la propagación resuelve:
+///
+/// ```text
+///   estrella 4      1 de 1      estrella 7    3 de 5
+///   estrella 5      8 de 8      estrella 8    2 de 5
+///   estrella 6      1 de 7      bicho         3 de 7
+/// ```
+///
+/// Los TRIÁNGULOS salen todos, y salen bien: el incentro queda de grado 6 —tres
+/// crestas y tres bisagras, que es lo que la teoría pide— y el arreglo es
+/// 7v/12c/6f. Lo que falla son los polígonos MULTINIVEL, donde el barrido pasa
+/// por fusiones y gussets: ahí se pierde alguna bisagra y queda un vértice
+/// interior de grado impar. Ese es el frente abierto.
 ///
 /// La geometría que emite es CORRECTA y está verificada. Sobre el primer
 /// triángulo de la estrella de 5 —esquinas (0,2), (1,1), (1,2), incentro en
@@ -1986,9 +2012,13 @@ fn sweep_molecule(
 /// lado y las tres llegando al incentro. Los pies caen sobre los puntos de
 /// tangencia del incírculo, que es donde el árbol los pone.
 ///
-/// Lo que falta es el remate: el gate rechaza el resultado con vértices
-/// interiores de grado 3 y 5 donde tocaría 6. Queda por diagnosticar dónde se
-/// pierde o se duplica una crease al planarizar.
+/// El vértice DUPLICADO que costó encontrar: la marcha calculaba el punto de
+/// salida intersecando el rayo con la arista, y ese valor difiere del vértice
+/// real del arreglo en los últimos bits. La rejilla de `planar` es de 1e-12 y esa
+/// diferencia bastaba para que el incentro apareciera DOS veces —grado 3 y grado
+/// 5— en vez de una de grado 6. Se resuelve usando la posición exacta del vértice
+/// al aterrizar en él; misma lección que `design` ya había aprendido canonizando
+/// las esquinas entre moléculas.
 ///
 /// # Tres cosas que SÍ quedaron resueltas por el camino
 ///
@@ -2051,7 +2081,6 @@ pub fn universal_molecule_propagated(
     segments.extend(gussets);
 
     // Los pies, lado por lado: donde el árbol pone una ramificación.
-    let mut feet_by_side: Vec<Vec<Point2<f64>>> = vec![Vec::new(); n];
     for side in 0..n {
         let (a, b) = (polygon[side], polygon[(side + 1) % n]);
         let (nu, nv) = (nodes[side], nodes[(side + 1) % n]);
@@ -2074,30 +2103,80 @@ pub fn universal_molecule_propagated(
             }
             let foot = a + d * t;
             segments.extend(march_hinge(&arrangement, foot, inward, tolerance)?);
-            feet_by_side[side].push(foot);
         }
     }
 
-    // El borde con los pies dentro, en orden a lo largo de cada lado: este
-    // módulo YA sabe dónde caen, y hacérselo redescubrir a `planar` con
-    // tolerancia sería preguntar con duda algo que se sabe con certeza.
-    let mut border: Vec<(f64, f64)> = Vec::new();
-    for side in 0..n {
-        border.push((polygon[side].x, polygon[side].y));
-        let a = polygon[side];
-        let mut feet = std::mem::take(&mut feet_by_side[side]);
-        feet.sort_by(|p, q| (p - a).norm().total_cmp(&(q - a).norm()));
-        feet.dedup_by(|p, q| (*p - *q).norm() <= tolerance);
-        for f in feet {
-            border.push((f.x, f.y));
-        }
-    }
+    // El borde va con las esquinas SOLAS. Los pies ya son extremo de su bisagra,
+    // así que `planarize` los descubre al partir el lado por donde lo toca, y
+    // salen con la posición EXACTA que se calculó.
+    //
+    // Insertarlos a mano parecía lo correcto —este módulo sabe dónde caen— y
+    // está MEDIDO que estropea el arreglo: con los pies dentro, el incentro sale
+    // de grado 3 y 5 en vez de 6; sin ellos, el arreglo es el que la teoría
+    // predice (7 vértices, incentro de grado 6, el resto en el borde). El lado
+    // ya se parte solo, y meterlo dos veces es lo que lo rompe.
+    let border: Vec<(f64, f64)> = polygon.iter().map(|p| (p.x, p.y)).collect();
     let cp = planarize_with_border(&border, &segments)?;
 
-    // El mismo GATE que la otra puerta: esta función tampoco emite lo que no
-    // puede defender.
-    if let Err(violations) = local_flat_foldability_check(&cp, tolerance) {
-        return Err(MoleculeError::CanonicalAssignmentDoesNotFold { violations });
+    // EL GATE, y es OTRO que el de la puerta de las orejas — a propósito.
+    //
+    // Aquella comprueba plano-plegabilidad con la asignación canónica que ella
+    // misma inventa. Esta no inventa ninguna: la montaña/valle de una bisagra la
+    // decide el ENRAIZADO, que es posterior y ortogonal a construir la geometría
+    // (Lang & Demaine §3.2). Pedirle aquí una asignación válida sería exigirle
+    // algo que no es asunto suyo, y de hecho la rechazaba por «3 montañas, 0
+    // valles» cuando la geometría era correcta.
+    //
+    // Así que se comprueba lo que SÍ es asunto suyo, y es independiente de la
+    // asignación: que todo vértice interior tenga grado PAR —si no, no hay
+    // asignación posible, sea cual sea— y que cumpla KAWASAKI, que es condición
+    // de la geometría sola. Quien decide la M/V es `design`, que ya lo hace para
+    // los ejes.
+    for v in 0..cp.vertices.len() {
+        if cp.vertices[v].is_boundary {
+            continue;
+        }
+        let mut rays: Vec<f64> = cp
+            .creases
+            .iter()
+            .filter(|c| {
+                (c.v0 == v || c.v1 == v)
+                    && !matches!(
+                        c.assignment,
+                        crate::cp::CreaseAssignment::Border | crate::cp::CreaseAssignment::Flat
+                    )
+            })
+            .map(|c| {
+                let other = if c.v0 == v { c.v1 } else { c.v0 };
+                let d = cp.vertices[other].position - cp.vertices[v].position;
+                d.y.atan2(d.x)
+            })
+            .collect();
+        if rays.len() % 2 == 1 {
+            return Err(MoleculeError::Internal(
+                "la propagación dejó un vértice interior de grado impar",
+            ));
+        }
+        rays.sort_by(f64::total_cmp);
+        let k = rays.len();
+        let alternating: f64 = (0..k)
+            .map(|i| {
+                let mut sector = rays[(i + 1) % k] - rays[i];
+                if sector < 0.0 {
+                    sector += std::f64::consts::TAU;
+                }
+                if i % 2 == 0 {
+                    sector
+                } else {
+                    -sector
+                }
+            })
+            .sum();
+        if alternating.abs() > tolerance * k as f64 {
+            return Err(MoleculeError::Internal(
+                "la propagación dejó un vértice que viola Kawasaki",
+            ));
+        }
     }
     Ok(cp)
 }
