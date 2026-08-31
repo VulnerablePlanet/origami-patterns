@@ -1998,7 +1998,7 @@ fn hinge_polyline(
 /// comprobada— da el camino, y que la poligonal ATERRICE en el extremo previsto
 /// es la comprobación de que ambas son correctas.
 ///
-La poligonal reflejada YA se tiende (ver [`hinge_polyline`]), con el
+/// La poligonal reflejada YA se tiende (ver [`hinge_polyline`]), con el
 /// criterio de aceptación que hacía falta: los dos extremos se conocen de
 /// antemano, así que el camino tiene que ATERRIZAR en el previsto o no se emite.
 /// Eso hace que las dos leyes se validen mutuamente —la profundidad da los
