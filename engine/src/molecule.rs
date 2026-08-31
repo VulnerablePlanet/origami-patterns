@@ -2039,11 +2039,18 @@ fn hinge_polyline(
 ///   estrella 6    4 de 7      bicho         6 de 7
 /// ```
 ///
-/// 25 de 32 polígonos. Son DOS construcciones de la misma bisagra y se prueba la
+/// 25 de 33 polígonos. Son DOS construcciones de la misma bisagra y se prueba la
 /// molécula entera con cada una: los cruces exactos por profundidad recuperan un
 /// polígono de la estrella de 6, y la poligonal reflejada dos del bicho. Elegir
 /// por BISAGRA no bastaba —un camino puede no cruzar y aun así estropear la
 /// molécula más adelante—, así que se elige por MOLÉCULA.
+///
+/// Los puntos intermedios se ordenan por ELEVACIÓN, que es la coordenada real del
+/// barrido: el conjunto de nivel avanza hacia dentro desde el pie, que está a
+/// elevación 0 sobre la frontera. Antes se ordenaban por distancia al pie, que
+/// era una heurística. El recuento no cambia al corregirlo —el orden solo importa
+/// cuando hay varios cruces, y en los casos medidos no los hay— pero el criterio
+/// pasa a ser el correcto en vez del que casualmente funcionaba.
 ///
 /// El árbol con ESPINA —la forma de cualquier animal, y el objetivo real del
 /// proyecto— pasa de 4 a 6 de 7 al quebrar la bisagra en vez de tenderla recta.
@@ -2321,14 +2328,37 @@ fn propagated_with(
                     })
                     .collect();
                 puntos.push(target);
-                // Ordenados a lo largo del recorrido: la bisagra sale del pie
-                // hacia dentro y no vuelve sobre sus pasos.
-                puntos.sort_by(|p, q| {
-                    (p - foot.coords)
-                        .coords
-                        .norm()
-                        .total_cmp(&(q - foot.coords).coords.norm())
-                });
+                // Ordenados por ELEVACIÓN, no por distancia al pie.
+                //
+                // El conjunto de nivel avanza hacia DENTRO: el pie está sobre la
+                // frontera, a elevación 0, y el destino es el punto más hondo. La
+                // distancia al pie era una heurística y en algunas moléculas
+                // ordenaba mal —el bicho perdía dos polígonos por eso—. La
+                // elevación es la coordenada real del barrido.
+                //
+                // En un polígono CONVEXO la elevación de un punto es su distancia
+                // mínima a los lados: el frente a altura h es el conjunto de
+                // puntos a distancia ≥ h de todos ellos, y cada esquina del frente
+                // está a distancia exactamente h de sus dos lados. Por eso el
+                // incentro de un triángulo tiene elevación igual al inradio.
+                let elevation = |p: Point2<f64>| -> f64 {
+                    (0..n)
+                        .map(|k| {
+                            let (a, b) = (polygon[k], polygon[(k + 1) % n]);
+                            let e = b - a;
+                            let len = e.norm();
+                            if len <= tolerance {
+                                f64::INFINITY
+                            } else {
+                                ((p - a.coords).coords.x * e.y
+                                    - (p - a.coords).coords.y * e.x)
+                                    .abs()
+                                    / len
+                            }
+                        })
+                        .fold(f64::INFINITY, f64::min)
+                };
+                puntos.sort_by(|p, q| elevation(*p).total_cmp(&elevation(*q)));
                 let mut camino = Vec::new();
                 let mut cursor = *foot;
                 for punto in puntos {
