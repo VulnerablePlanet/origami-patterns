@@ -1952,6 +1952,32 @@ fn segments_cross(
 /// Se probó también prohibir que un tramo cruce CRESTAS: baja a 23. La bisagra
 /// sí cruza crestas de otras profundidades, y solo se refleja en las suyas.
 ///
+/// # Los CRUCES: cálculo resuelto, conexión no
+///
+/// Con la profundidad real, una cresta ya no se descarta por no saber lo que
+/// vale en sus puntas: registrando también los vértices donde una esquina se
+/// parte en un gusset, **las 151 crestas de los seis árboles tienen profundidad
+/// en AMBOS extremos — el 100%, cuando con `NodeId` era el 22%**. Ese era el
+/// objetivo del rediseño y está cumplido.
+///
+/// Y el cruce de un nivel con una cresta sale por interpolación, sin perseguir
+/// nada: la profundidad varía linealmente a lo largo de una cresta —el barrido
+/// avanza a ritmo `cot` constante entre eventos—, así que basta interpolar lo
+/// que le falta a cada punta para llegar al nivel, `scale·d_T(hoja, w) − dist`,
+/// y tomar donde cambia de signo.
+///
+/// **Pero insertar esos cruces en el nivel BAJA de 25 a 17.** Medido, con las
+/// variantes: prohibir que un tramo corra sobre una cresta → 11; exigir que no
+/// atraviese ninguna → 17; filtrar los gussets y reflejar solo en crestas → 17;
+/// exigir que `w` esté en el camino entre las dos hojas de la cresta → 17.
+///
+/// El cálculo de los cruces no es lo que falla — falla la CONEXIÓN. Con 48
+/// cruces repartidos, el árbol de nivel pasa de tres o cuatro puntos a una
+/// docena, y unirlos por vecino más cercano deja de valer: aparecen valles
+/// tendidos sobre crestas («Mountain sobre Valley») y pliegues colgantes. Lo
+/// que falta es un ORDEN a lo largo del nivel que no sea la cercanía, y para eso
+/// la profundidad no sirve —todos los puntos del nivel tienen la misma—.
+///
 /// # Lo que falla, nombrado — y es el EMPAREJAMIENTO, no la reflexión
 ///
 /// 8 de 33. Tres son `NotConvex` y son territorio de otra construcción —Lang
