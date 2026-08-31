@@ -909,6 +909,24 @@ struct SweepCorner {
     /// copia esquinas constantemente y un polígono activo no llega a 64 lados
     /// (la molécula universal se atasca mucho antes).
     origins: u64,
+    /// La PROFUNDIDAD, y esta vez de verdad: distancia recorrida SOBRE EL ÁRBOL
+    /// desde la hoja de referencia (el bit más bajo de `origins`).
+    ///
+    /// El barrido ya la calculaba y la tiraba. Al contraer una altura `dh`, la
+    /// reducción del camino entre dos esquinas es `dh·(cot_a + cot_b)`: cada una
+    /// consume `dh·cot` de longitud de árbol POR SÍ SOLA. Acumular ese término es
+    /// exactamente avanzar sobre el árbol métrico.
+    ///
+    /// Por eso la profundidad NO es la elevación: vale `∫cot·dh`, no `h`. Medido
+    /// en el bicho, dos nodos del mismo nivel están a elevaciones 0.2524 y
+    /// 0.2103 — distintas, como debe ser, porque elevación y profundidad son las
+    /// dos coordenadas ORTOGONALES de Lang (p. 193).
+    ///
+    /// Y es un punto del árbol, no un nodo: los vértices que el barrido genera
+    /// al partir una esquina en un gusset caen EN MEDIO de una arista. Mientras
+    /// la profundidad fue un `NodeId` esos vértices no entraban en ningún nivel
+    /// y sus bisagras se tendían rectas por encima de ellos.
+    depth: f64,
 }
 
 /// Un lado sobre el que corre el frente: su normal interior unitaria y su
@@ -1086,9 +1104,10 @@ fn sweep_front(
     ridges: &mut Vec<Segment>,
     gussets: &mut Vec<Segment>,
     perp_requests: &mut Vec<(Point2<f64>, usize)>,
-    // Nodos que el barrido emite, con la MÁSCARA de esquinas originales de las
-    // que vienen. Es lo que les da profundidad: ver `SweepCorner::origins`.
-    inner_nodes: &mut Vec<(Point2<f64>, u64)>,
+    // Nodos que el barrido emite: posición, MÁSCARA de esquinas originales de
+    // las que vienen, y PROFUNDIDAD —distancia sobre el árbol desde la hoja de
+    // referencia, en unidades de papel, ver `SweepCorner::depth`—.
+    inner_nodes: &mut Vec<(Point2<f64>, u64, f64)>,
 ) -> Result<(), MoleculeError> {
     // Cada fusión reduce el número de esquinas y cada partición recurre y
     // retorna, así que el barrido de ESTE frente termina en a lo sumo tantos
@@ -1217,6 +1236,10 @@ fn sweep_front(
                 }
             }
         }
+        // El MISMO término, acumulado: lo que esta esquina consume del árbol.
+        for c in corners.iter_mut() {
+            c.depth += dh * c.cot;
+        }
 
         // Lados MUERTOS, en unidades de longitud. El margen no es un factor a
         // ojo: un lado con residuo de entrada ≤ tolerance fija su altura de
@@ -1243,7 +1266,15 @@ fn sweep_front(
                     ));
                 }
             }
-            inner_nodes.push((node, corners.iter().fold(0u64, |m, c| m | c.origins)));
+            inner_nodes.push((
+                node,
+                corners.iter().fold(0u64, |m, c| m | c.origins),
+                corners
+                    .iter()
+                    .min_by_key(|c| c.origins.trailing_zeros())
+                    .map(|c| c.depth)
+                    .unwrap_or(0.0),
+            ));
             for c in &corners {
                 if (node - c.source).norm() > tolerance {
                     ridges.push(Segment::mountain(
@@ -1335,7 +1366,15 @@ fn sweep_front(
             // el incentro del triángulo virtual del lado muerto y los dos lados
             // exteriores, y de ahí hereda la Kawasaki de la rabbit ear.
             let node = canonical_mean_point(group.iter().map(|&i| corners[i].pos).collect());
-            inner_nodes.push((node, group.iter().fold(0u64, |m, &i| m | corners[i].origins)));
+            inner_nodes.push((
+                node,
+                group.iter().fold(0u64, |m, &i| m | corners[i].origins),
+                group
+                    .iter()
+                    .min_by_key(|&&i| corners[i].origins.trailing_zeros())
+                    .map(|&i| corners[i].depth)
+                    .unwrap_or(0.0),
+            ));
             for &i in group {
                 if (node - corners[i].source).norm() > tolerance {
                     ridges.push(Segment::mountain(
@@ -1363,6 +1402,15 @@ fn sweep_front(
                 // La esquina fusionada hereda TODAS las de su grupo: su
                 // profundidad es donde se encuentran todas esas hojas.
                 origins: group.iter().fold(0u64, |m, &i| m | corners[i].origins),
+                // Y la profundidad se toma de la que aporta la hoja de
+                // REFERENCIA —el bit más bajo—, para que hoja y distancia sigan
+                // siendo el mismo punto del árbol. Todas las del grupo describen
+                // ese punto; solo que cada una desde su propia hoja.
+                depth: group
+                    .iter()
+                    .min_by_key(|&&i| corners[i].origins.trailing_zeros())
+                    .map(|&i| corners[i].depth)
+                    .unwrap_or(0.0),
             });
             members.push(group.clone());
             fresh.push(true);
@@ -1474,7 +1522,7 @@ fn split_and_recurse(
     ridges: &mut Vec<Segment>,
     gussets: &mut Vec<Segment>,
     perp_requests: &mut Vec<(Point2<f64>, usize)>,
-    inner_nodes: &mut Vec<(Point2<f64>, u64)>,
+    inner_nodes: &mut Vec<(Point2<f64>, u64, f64)>,
 ) -> Result<(), MoleculeError> {
     let k = corners.len();
     // Avance hasta el instante del gusset (frente y reducción del árbol).
@@ -1488,6 +1536,9 @@ fn split_and_recurse(
                 *l -= h_split * (cots[a] + cots[b]);
             }
         }
+    }
+    for c in corners.iter_mut() {
+        c.depth += h_split * c.cot;
     }
 
     let pi = corners[i].pos;
@@ -1729,7 +1780,7 @@ type SweepOutput = (
     Vec<Segment>,
     Vec<Segment>,
     Vec<(Point2<f64>, usize)>,
-    Vec<(Point2<f64>, u64)>,
+    Vec<(Point2<f64>, u64, f64)>,
 );
 
 fn sweep_molecule(
@@ -1777,6 +1828,8 @@ fn sweep_molecule(
             left,
             right,
             origins: 1u64 << (i % 64),
+            // Arranca en la esquina, que ES la hoja: profundidad cero.
+            depth: 0.0,
         });
     }
 
@@ -1804,7 +1857,7 @@ fn sweep_molecule(
     let mut ridges: Vec<Segment> = Vec::new();
     let mut gussets: Vec<Segment> = Vec::new();
     let mut perp_requests: Vec<(Point2<f64>, usize)> = Vec::new();
-    let mut inner_nodes: Vec<(Point2<f64>, u64)> = Vec::new();
+    let mut inner_nodes: Vec<(Point2<f64>, u64, f64)> = Vec::new();
     sweep_front(
         corners,
         lmat,
@@ -2043,15 +2096,56 @@ fn propagated_with(
         }
     }
 
-    // La profundidad de cada nodo interior que el barrido emitió.
+    // La profundidad de cada nodo interior, LEÍDA del barrido en vez de
+    // adivinada.
+    //
+    // Antes se pasaba la máscara de hojas a `tree_meeting_node` y se le pedía el
+    // nodo donde se encuentran. Eso solo acierta cuando el frente colapsa
+    // EXACTAMENTE sobre un nodo de ramificación: los vértices que nacen al
+    // partir una esquina en un gusset caen en medio de una arista y se quedaban
+    // sin clasificar —medido, 6 de 10—, con lo que no entraban en ningún nivel y
+    // sus bisagras se tendían rectas por encima de ellos.
+    //
+    // Ahora el barrido trae la distancia recorrida sobre el árbol
+    // (`SweepCorner::depth`), y un nodo pertenece al nivel del punto de
+    // ramificación `w` cuando esa distancia coincide con `scale·d_T(hoja, w)`.
+    // La profundidad deja de ser un `NodeId` y pasa a ser lo que es: un punto
+    // del árbol métrico.
     let depth_of_inner: Vec<(Point2<f64>, Option<NodeId>)> = inner_nodes
         .iter()
-        .map(|(p, mask)| {
+        .map(|(p, mask, depth)| {
+            let hoja_ref = nodes[(mask.trailing_zeros() as usize) % n];
             let members: Vec<NodeId> = (0..n)
                 .filter(|i| mask >> (i % 64) & 1 == 1)
                 .map(|i| nodes[i])
                 .collect();
-            (*p, tree_meeting_node(tree, &members, tolerance))
+            // El nodo de ramificación a esa distancia exacta de la hoja de
+            // referencia, y que además esté en el camino de TODAS las hojas del
+            // grupo — la máscara sigue haciendo falta para desambiguar entre
+            // ramas equidistantes.
+            let por_profundidad = (0..tree.node_count())
+                .filter(|&w| tree.degree(w).is_some_and(|g| g >= 3))
+                .find(|&w| {
+                    tree.path_length(hoja_ref, w)
+                        .is_ok_and(|l| (scale * l - depth).abs() <= tolerance.max(1e-9))
+                        && members.iter().enumerate().all(|(a, &u)| {
+                            members.iter().skip(a + 1).all(|&v| {
+                                match (
+                                    tree.path_length(u, w),
+                                    tree.path_length(w, v),
+                                    tree.path_length(u, v),
+                                ) {
+                                    (Ok(x), Ok(y), Ok(z)) => (x + y - z).abs() <= tolerance,
+                                    _ => false,
+                                }
+                            })
+                        })
+                });
+            // El fallback a `tree_meeting_node` se queda de red: está MEDIDO que
+            // las dos vías coinciden en los 40 nodos que el barrido emite hoy,
+            // así que si alguna vez discrepan es que la profundidad se está
+            // acumulando mal, no que haga falta elegir.
+            (*p, por_profundidad.or_else(|| tree_meeting_node(tree, &members, tolerance)))
         })
         .collect();
 

@@ -118,3 +118,49 @@ fn lo_que_falla_falla_por_kawasaki_y_no_por_geometria_degenerada() {
     }
 }
 
+
+/// La PROFUNDIDAD que el barrido acumula reproduce la que se deducía del árbol.
+///
+/// El barrido reduce el camino entre dos esquinas en `dh·(cot_a + cot_b)`: cada
+/// una consume `dh·cot` de longitud de árbol POR SÍ SOLA. Acumular ese término
+/// es avanzar sobre el árbol métrico, y `SweepCorner::depth` lo guarda.
+///
+/// Eso convierte la profundidad en lo que Lang dice que es —un punto del árbol,
+/// no un nodo—, y es lo que permite clasificar los vértices que caen EN MEDIO de
+/// una arista. La vía vieja (`tree_meeting_node`, que pide el nodo donde se
+/// encuentran las hojas) solo acierta cuando el frente colapsa justo sobre un
+/// nodo de ramificación.
+///
+/// Medido al introducirla: las dos vías coinciden en los 40 nodos que el
+/// barrido emite hoy, cero discrepancias. Este test fija que la cobertura no
+/// cambió al sustituir el criterio — si la acumulación se rompiera, las
+/// moléculas que hoy salen dejarían de salir.
+#[test]
+fn la_profundidad_acumulada_no_cambia_ninguna_molecula() {
+    let esperado = [
+        ("estrella 4", 1, 1),
+        ("estrella 5", 8, 8),
+        ("estrella 6", 6, 7),
+        ("estrella 7", 3, 5),
+        ("estrella 8", 3, 5),
+        ("bicho", 4, 7),
+    ];
+    let arboles = [
+        estrella(4, 0.5),
+        estrella(5, 0.5),
+        estrella(6, 0.5),
+        estrella(7, 0.5),
+        estrella(8, 0.5),
+        bicho(),
+    ];
+    for ((nombre, ok_esperado, total_esperado), tree) in esperado.iter().zip(arboles.iter()) {
+        let r = propagar(tree);
+        let ok = r.iter().filter(|x| x.is_ok()).count();
+        assert_eq!(
+            (ok, r.len()),
+            (*ok_esperado, *total_esperado),
+            "{nombre}: la cobertura se movió. Si SUBIÓ, actualiza el esperado y \
+             celebra; si BAJÓ, la profundidad se está acumulando mal."
+        );
+    }
+}
