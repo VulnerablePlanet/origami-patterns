@@ -895,6 +895,20 @@ struct SweepCorner {
     left: SideInfo,
     /// El lado del frente saliente (a su derecha en CCW).
     right: SideInfo,
+    /// De qué ESQUINAS ORIGINALES del polígono viene esta esquina del frente,
+    /// como máscara de bits. Arranca con la suya y acumula las de cada fusión.
+    ///
+    /// Es lo que permite darle PROFUNDIDAD a los nodos que el barrido emite: un
+    /// nodo donde coalesce un grupo tiene por profundidad el nodo del árbol donde
+    /// se encuentran las hojas de ese grupo (ver [`tree_meeting_node`]). Sin este
+    /// rastro, el interior de la molécula no sabe a qué punto del árbol va a
+    /// parar, y la bisagra —que es una línea de profundidad constante— no se
+    /// puede construir sin adivinar.
+    ///
+    /// Máscara y no `Vec` para que `SweepCorner` siga siendo `Copy`: el barrido
+    /// copia esquinas constantemente y un polígono activo no llega a 64 lados
+    /// (la molécula universal se atasca mucho antes).
+    origins: u64,
 }
 
 /// Un lado sobre el que corre el frente: su normal interior unitaria y su
@@ -1072,6 +1086,9 @@ fn sweep_front(
     ridges: &mut Vec<Segment>,
     gussets: &mut Vec<Segment>,
     perp_requests: &mut Vec<(Point2<f64>, usize)>,
+    // Nodos que el barrido emite, con la MÁSCARA de esquinas originales de las
+    // que vienen. Es lo que les da profundidad: ver `SweepCorner::origins`.
+    inner_nodes: &mut Vec<(Point2<f64>, u64)>,
 ) -> Result<(), MoleculeError> {
     // Cada fusión reduce el número de esquinas y cada partición recurre y
     // retorna, así que el barrido de ESTE frente termina en a lo sumo tantos
@@ -1183,6 +1200,7 @@ fn sweep_front(
                     ridges,
                     gussets,
                     perp_requests,
+                    inner_nodes,
                 );
             }
         }
@@ -1225,6 +1243,7 @@ fn sweep_front(
                     ));
                 }
             }
+            inner_nodes.push((node, corners.iter().fold(0u64, |m, c| m | c.origins)));
             for c in &corners {
                 if (node - c.source).norm() > tolerance {
                     ridges.push(Segment::mountain(
@@ -1316,6 +1335,7 @@ fn sweep_front(
             // el incentro del triángulo virtual del lado muerto y los dos lados
             // exteriores, y de ahí hereda la Kawasaki de la rabbit ear.
             let node = canonical_mean_point(group.iter().map(|&i| corners[i].pos).collect());
+            inner_nodes.push((node, group.iter().fold(0u64, |m, &i| m | corners[i].origins)));
             for &i in group {
                 if (node - corners[i].source).norm() > tolerance {
                     ridges.push(Segment::mountain(
@@ -1340,6 +1360,9 @@ fn sweep_front(
                 source: node,
                 left: corners[first].left,
                 right: corners[last].right,
+                // La esquina fusionada hereda TODAS las de su grupo: su
+                // profundidad es donde se encuentran todas esas hojas.
+                origins: group.iter().fold(0u64, |m, &i| m | corners[i].origins),
             });
             members.push(group.clone());
             fresh.push(true);
@@ -1451,6 +1474,7 @@ fn split_and_recurse(
     ridges: &mut Vec<Segment>,
     gussets: &mut Vec<Segment>,
     perp_requests: &mut Vec<(Point2<f64>, usize)>,
+    inner_nodes: &mut Vec<(Point2<f64>, u64)>,
 ) -> Result<(), MoleculeError> {
     let k = corners.len();
     // Avance hasta el instante del gusset (frente y reducción del árbol).
@@ -1527,6 +1551,7 @@ fn split_and_recurse(
         ridges,
         gussets,
         perp_requests,
+        inner_nodes,
     )?;
     sweep_front(
         right_corners,
@@ -1537,6 +1562,7 @@ fn split_and_recurse(
         ridges,
         gussets,
         perp_requests,
+        inner_nodes,
     )
 }
 
@@ -1687,192 +1713,6 @@ pub fn universal_molecule(
     universal_molecule_with_ears(polygon, tree, nodes, scale, &[], tolerance)
 }
 
-/// Cuántos rebotes se le permiten a una bisagra antes de declararlo un fallo
-/// interno. Cada rebote la mete en una cara distinta y una molécula tiene un
-/// número finito de ellas; el tope está para que un caso patológico falle con
-/// nombre en vez de colgarse — doctrina de `layer_order::MAX_FACES_EXACT`.
-const MAX_HINGE_BOUNCES: usize = 64;
-
-
-/// La cara del arreglo que contiene a `p`, por el test del rayo (paridad de
-/// cruces). Devuelve `None` si `p` cae fuera de todas.
-fn face_containing(cp: &CreasePattern, p: Point2<f64>) -> Option<usize> {
-    (0..cp.faces.len()).find(|&f| {
-        let vs = &cp.faces[f].vertices;
-        let mut inside = false;
-        for k in 0..vs.len() {
-            let a = cp.vertices[vs[k]].position;
-            let b = cp.vertices[vs[(k + 1) % vs.len()]].position;
-            if (a.y > p.y) != (b.y > p.y) {
-                let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
-                if p.x < x {
-                    inside = !inside;
-                }
-            }
-        }
-        inside
-    })
-}
-
-/// Propaga UNA bisagra CARA A CARA por el arreglo de la molécula.
-///
-/// # Por qué cara a cara y no contra rectas
-///
-/// La primera versión de esto marchaba el rayo contra las crestas tratándolas
-/// como RECTAS INFINITAS. No funcionaba, y el fallo era instructivo: una bisagra
-/// se reflejaba en la prolongación de una cresta que ni siquiera tenía delante, y
-/// acababa corriendo por encima de otra («montaña sobre valle»).
-///
-/// La bisagra no viaja por el plano esquivando rectas. Viaja DENTRO de una cara,
-/// sale por UNA de sus aristas —la única candidata es la frontera de la cara en
-/// la que está— y entra en la vecina. Solo entonces se refleja. Por eso hace
-/// falta el arreglo plano con sus caras antes de propagar nada.
-///
-/// # La ley de reflexión
-///
-/// Al cruzar una CRESTA se espeja la componente TANGENCIAL:
-/// `d' = d − 2·(d · û)·û`, con `û` la dirección unitaria de la arista cruzada.
-/// Conserva la componente normal —el rayo sigue avanzando al otro lado— e
-/// invierte la paralela.
-///
-/// La fija Kawasaki, no el gusto: en el cruce hay cuatro rayos (la cresta sigue
-/// recta, más la bisagra que entra y la que sale), los sectores son `φ`, `180−φ`,
-/// `ψ`, `180−ψ`, y la suma alterna vale `2φ + 2ψ − 360`, que se anula si y solo
-/// si `φ + ψ = 180`. Es justo lo que produce espejar la tangencial; espejar la
-/// normal devolvería el rayo por donde vino y ni siquiera cruzaría.
-///
-/// Al cruzar un GUSSET se sigue recto. La literatura no lo fija —lo dice con esas
-/// palabras el informe de investigación— y es la lectura coherente: el gusset es
-/// línea de ELEVACIÓN constante, transversal a la bisagra, que es de PROFUNDIDAD
-/// constante. Queda como decisión de implementación y la valida Kawasaki.
-///
-/// La marcha termina en el BORDE del polígono. Las crestas entran al arreglo
-/// como montaña y los gussets como valle, que es como las emite el barrido.
-fn march_hinge(
-    arrangement: &CreasePattern,
-    start: Point2<f64>,
-    inward: Vector2<f64>,
-    tolerance: f64,
-) -> Result<Vec<Segment>, MoleculeError> {
-    let mut out = Vec::new();
-    let mut p = start;
-    let mut dir = inward;
-    // Se arranca un pelo hacia dentro para no quedar atrapado en la arista de la
-    // que se sale: el punto de partida está SOBRE el borde.
-    let mut face = face_containing(arrangement, p + dir * (tolerance * 8.0))
-        .ok_or(MoleculeError::Internal("el pie de la bisagra no cae en ninguna cara"))?;
-
-    for _ in 0..MAX_HINGE_BOUNCES {
-        let vs = &arrangement.faces[face].vertices;
-        let mut best: Option<(f64, Point2<f64>, usize, usize)> = None;
-        for k in 0..vs.len() {
-            let (i, j) = (vs[k], vs[(k + 1) % vs.len()]);
-            let (a, b) = (
-                arrangement.vertices[i].position,
-                arrangement.vertices[j].position,
-            );
-            let e = b - a;
-            let denominator = cross2(&dir, &e);
-            if denominator.abs() <= f64::EPSILON {
-                continue;
-            }
-            let w = a - p;
-            let t = cross2(&w, &e) / denominator;
-            let u = cross2(&w, &dir) / denominator;
-            if t <= tolerance || u < -tolerance || u > 1.0 + tolerance {
-                continue;
-            }
-            if best.is_none_or(|(bt, _, _, _)| t < bt) {
-                best = Some((t, p + dir * t, i, j));
-            }
-        }
-        let Some((_, exit, vi, vj)) = best else {
-            return Err(MoleculeError::Internal(
-                "una bisagra no encontró salida de su cara",
-            ));
-        };
-        // Si la salida cae sobre un VÉRTICE del arreglo, se usa la posición
-        // EXACTA de ese vértice, no la que sale de intersecar el rayo con la
-        // arista. Las dos son el mismo punto en matemáticas y difieren en los
-        // últimos bits; la rejilla de `planar` es de 1e-12 y esa diferencia basta
-        // para DUPLICAR el vértice. Medido: sin esto, el incentro del primer
-        // triángulo de la estrella de 5 aparecía dos veces —grado 3 y grado 5—
-        // en vez de una de grado 6.
-        //
-        // Es la misma lección que `design` ya aprendió al canonizar las esquinas
-        // entre moléculas: no se le pregunta a la coma flotante lo que ya se sabe.
-        let landed = arrangement
-            .vertices
-            .iter()
-            .find(|v| (exit - v.position.coords).coords.norm() <= tolerance)
-            .map(|v| v.position);
-        let exit = landed.unwrap_or(exit);
-        if (exit - p).norm() > tolerance {
-            out.push(Segment::valley((p.x, p.y), (exit.x, exit.y)));
-        }
-
-        // ¿Aterrizó en un VÉRTICE? Entonces ha llegado, no ha chocado. Ahí
-        // concurren varias creases y «reflejarse» no significa nada: elegir una
-        // de ellas devuelve el rayo sobre otra, que es lo que producía «montaña
-        // sobre valle». En un triángulo las tres bisagras terminan justo así, en
-        // el incentro — que es la imagen del nodo de ramificación dentro de la
-        // molécula y por tanto su destino.
-        if landed.is_some() {
-            return Ok(out);
-        }
-
-        // ¿Qué se acaba de cruzar? La crease del arreglo con esos dos extremos.
-        let crossed = arrangement.creases.iter().find(|c| {
-            (c.v0 == vi && c.v1 == vj) || (c.v0 == vj && c.v1 == vi)
-        });
-        let Some(crossed) = crossed else {
-            return Err(MoleculeError::Internal(
-                "arista de cara sin crease en el arreglo",
-            ));
-        };
-        match crossed.assignment {
-            // Borde del polígono: la bisagra ha llegado a su destino.
-            crate::cp::CreaseAssignment::Border => return Ok(out),
-            // Cresta: se refleja espejando la componente tangencial.
-            crate::cp::CreaseAssignment::Mountain => {
-                let e = arrangement.vertices[vj].position - arrangement.vertices[vi].position;
-                let length = e.norm();
-                if length <= tolerance {
-                    return Err(MoleculeError::Internal("cresta degenerada al reflejar"));
-                }
-                let u = e / length;
-                dir -= u * (2.0 * dir.dot(&u));
-            }
-            // Gusset: se cruza recto. Probada también la variante de reflejar
-            // en él y NO cambia nada en los casos medidos, así que se queda la
-            // lectura coherente con la geometría: el gusset es línea de
-            // elevación constante, transversal a la bisagra.
-            _ => {}
-        }
-        p = exit;
-        // La cara de enfrente: la que comparte esa arista y no es la actual.
-        let next = (0..arrangement.faces.len()).find(|&f| {
-            if f == face {
-                return false;
-            }
-            let vs = &arrangement.faces[f].vertices;
-            (0..vs.len()).any(|k| {
-                let (a, b) = (vs[k], vs[(k + 1) % vs.len()]);
-                (a == vi && b == vj) || (a == vj && b == vi)
-            })
-        });
-        let Some(next) = next else {
-            // Sin cara al otro lado: la arista era frontera del arreglo aunque no
-            // esté marcada `Border`. Termina, que es lo honesto.
-            return Ok(out);
-        };
-        face = next;
-    }
-    Err(MoleculeError::Internal(
-        "una bisagra rebotó más veces que caras tiene la molécula",
-    ))
-}
-
 
 /// El BARRIDO de un polígono activo: valida la hipótesis, monta el frente y lo
 /// recorre. Devuelve lo que el barrido emite —crestas, gussets y las
@@ -1882,7 +1722,15 @@ fn march_hinge(
 /// reparto de orejas de [`universal_molecule_with_ears`] y la propagación de
 /// bisagras de [`universal_molecule_propagated`]. El barrido es el mismo; lo que
 /// cambia es cómo nacen las bisagras.
-type SweepOutput = (Vec<Segment>, Vec<Segment>, Vec<(Point2<f64>, usize)>);
+/// Lo que el barrido emite: crestas, gussets, las perpendiculares que pidió, y
+/// los NODOS INTERIORES con la máscara de esquinas originales de las que vienen
+/// —lo que les da profundidad, ver [`tree_meeting_node`].
+type SweepOutput = (
+    Vec<Segment>,
+    Vec<Segment>,
+    Vec<(Point2<f64>, usize)>,
+    Vec<(Point2<f64>, u64)>,
+);
 
 fn sweep_molecule(
     polygon: &[Point2<f64>],
@@ -1928,6 +1776,7 @@ fn sweep_molecule(
             source: polygon[i],
             left,
             right,
+            origins: 1u64 << (i % 64),
         });
     }
 
@@ -1955,6 +1804,7 @@ fn sweep_molecule(
     let mut ridges: Vec<Segment> = Vec::new();
     let mut gussets: Vec<Segment> = Vec::new();
     let mut perp_requests: Vec<(Point2<f64>, usize)> = Vec::new();
+    let mut inner_nodes: Vec<(Point2<f64>, u64)> = Vec::new();
     sweep_front(
         corners,
         lmat,
@@ -1964,8 +1814,9 @@ fn sweep_molecule(
         &mut ridges,
         &mut gussets,
         &mut perp_requests,
+        &mut inner_nodes,
     )?;
-    Ok((ridges, gussets, perp_requests))
+    Ok((ridges, gussets, perp_requests, inner_nodes))
 }
 
 /// La molécula universal con las bisagras PROPAGADAS desde los nodos de
@@ -2001,121 +1852,44 @@ fn sweep_molecule(
 /// un vértice interior de grado impar no pliega plano jamás. No era un problema
 /// de coordinación — no había nada que coordinar.
 ///
-/// # ESTADO: funciona en TRIÁNGULOS; falta el multinivel. Nadie la llama aún.
+/// # ESTADO: la bisagra se tiende por PROFUNDIDAD. Nadie la llama aún.
 ///
-/// Cobertura medida, polígonos que la propagación resuelve:
+/// Polígonos que resuelve:
 ///
 /// ```text
-///   estrella 4      1 de 1      estrella 7    3 de 5
-///   estrella 5      8 de 8      estrella 8    2 de 5
-///   estrella 6      1 de 7      bicho         3 de 7
+///   estrella 4    1 de 1      estrella 7    3 de 5
+///   estrella 5    8 de 8      estrella 8    3 de 5
+///   estrella 6    4 de 7      bicho         4 de 7
 /// ```
 ///
-/// Los triángulos de la estrella de 5 salen todos, y salen bien: el incentro
-/// queda de grado 6 —tres crestas y tres bisagras, lo que la teoría pide— y el
-/// arreglo es 7v/12c/6f.
+/// # Cómo se tiende, y por qué ya no se marcha un rayo
 ///
-/// # Dónde falla, y por qué el corte NO es «triángulo sí, cuadrilátero no»
+/// La bisagra une PUNTOS DE IGUAL PROFUNDIDAD, que es lo que una línea de nivel
+/// es. El pie sobre la frontera tiene por profundidad su nodo de ramificación
+/// —la biyección camino-axial ↔ árbol— y el barrido emite sus nodos interiores
+/// con la máscara de esquinas de las que vienen, cuya profundidad da
+/// [`tree_meeting_node`]. Se unen los dos que coinciden.
 ///
-/// En la estrella de 6 fallan también triángulos. La diferencia real está en
-/// cuántos nodos de ramificación tiene cada lado: en la estrella de 5 hay UNO por
-/// lado, y entonces cada bisagra va del pie al incentro SIN cruzar nada. En la
-/// de 6 hay dos y tres por lado, así que aparecen bisagras que no llegan al
-/// incentro y tienen que CRUZAR crestas.
+/// Antes esto se intentaba MARCHANDO un rayo desde el pie y reflejándolo en las
+/// crestas. Exigía acertar la ley de reflexión Y adivinar qué se estaba cruzando,
+/// y fallaba en cuanto una bisagra tenía que cruzar algo. Medido, el cambio de
+/// enfoque mejora tres casos: estrella 6 pasa de 1 a 4 de 7, estrella 8 de 2 a 3
+/// de 5, y el bicho de 3 a 4 de 7. Los dos extremos se conocen; no hay nada que
+/// adivinar.
 ///
-/// Dicho de otro modo: los ocho triángulos que salen no ejercitan la reflexión ni
-/// una sola vez. La ley está derivada y comprobada sobre el papel, pero el primer
-/// caso real que la usa falla.
+/// La ley de reflexión sigue derivada y comprobada en la historia del proyecto
+/// —espejar la componente tangencial, que es lo que Kawasaki obliga— por si
+/// hiciera falta para el caso que queda.
 ///
-/// # Qué dice la medición del fallo
+/// # Lo que falta
 ///
-/// El error trae los sectores. En un triángulo de la estrella de 6 salen
-/// `[72.255, 74.055, 106.845, 106.845]`, grado 4 y suma alterna −1.8°. Si el
-/// cruce fuera el que la ley supone —una bisagra atravesando una cresta RECTA—
-/// los dos rayos de la cresta serían opuestos y los sectores irían por pares que
-/// suman 180°. Aquí `72.255 + 74.055 = 146.31`. **La cresta no está recta en ese
-/// punto**, así que el cruce no es el que la ley modela.
+/// Cuando ningún nodo interior tiene la profundidad del pie, la bisagra tendría
+/// que atravesar la molécula hasta OTRO lado, y hoy no se emite: se prefiere el
+/// hueco al segmento inventado. Eso deja vértices de grado impar, que es lo que
+/// denuncia [`MoleculeError::PropagationLeftBadVertex`] en los casos que fallan.
+/// Cerrarlo pide emparejar también pie con pie cuando comparten profundidad.
 ///
-/// Descartado por medición: reflejar también en los gussets. Se probó y NO
-/// cambia ninguno de los casos que fallan, lo que además confirma que esos
-/// cruces son con crestas.
-///
-/// # La conclusión de fondo: marchar un rayo es la herramienta equivocada
-///
-/// El vértice que falla en ese triángulo, `(1.8181, 0.6009)`, está SOBRE una
-/// cresta recta —la que va del nodo de colapso a la esquina `(2,0)`, a −73.155°—
-/// y aun así sus cuatro rayos no se reparten 180/180 como exigiría un cruce
-/// «cresta recta + bisagra». O sea: los rayos que concurren ahí no son los que
-/// cualquiera de los modelos simples predice.
-///
-/// Perseguir eso con más reglas geométricas es perseguir síntomas. La bisagra
-/// NO es «un rayo que rebota»: es el conjunto de nivel `{profundidad = d₀}` de la
-/// forma plegada (Lang & Demaine p. 195, «hinge creases are lines of constant
-/// depth»). Calculando la PROFUNDIDAD por cara —que el barrido ya conoce, porque
-/// es su parámetro de altura— el conjunto de nivel sale solo, la reflexión deja
-/// de ser una regla que hay que acertar y no hay que adivinar qué se está
-/// cruzando. Ese es el camino, y es un rediseño, no un parche.
-///
-/// Se conserva esta versión porque cierra el caso sin cruces (los ocho
-/// triángulos de la estrella de 5), porque la ley de reflexión queda derivada y
-/// comprobada para cuando haga falta, y porque el error trae los números que
-/// hacen falta para seguir.
-///
-/// La geometría que emite es CORRECTA y está verificada. Sobre el primer
-/// triángulo de la estrella de 5 —esquinas (0,2), (1,1), (1,2), incentro en
-/// (0.7071, 1.7071)— los seis segmentos que salen son exactamente los que la
-/// teoría pide: tres crestas de cada esquina al incentro y tres bisagras desde
-/// los pies (0.5,1.5), (1,1.7071) y (0.7071,2), las tres perpendiculares a su
-/// lado y las tres llegando al incentro. Los pies caen sobre los puntos de
-/// tangencia del incírculo, que es donde el árbol los pone.
-///
-/// El vértice DUPLICADO que costó encontrar: la marcha calculaba el punto de
-/// salida intersecando el rayo con la arista, y ese valor difiere del vértice
-/// real del arreglo en los últimos bits. La rejilla de `planar` es de 1e-12 y esa
-/// diferencia bastaba para que el incentro apareciera DOS veces —grado 3 y grado
-/// 5— en vez de una de grado 6. Se resuelve usando la posición exacta del vértice
-/// al aterrizar en él; misma lección que `design` ya había aprendido canonizando
-/// las esquinas entre moléculas.
-///
-/// # Tres cosas que SÍ quedaron resueltas por el camino
-///
-/// 1. **La ley de reflexión**, derivada y comprobada con Kawasaki (ver
-///    [`march_hinge`]). No estaba fijada en la literatura con ese detalle.
-/// 2. **La bisagra termina al aterrizar en un VÉRTICE.** Ahí concurren varias
-///    creases y «reflejarse» no significa nada. En un triángulo las tres
-///    terminan en el incentro, que es su destino: la imagen del nodo de
-///    ramificación dentro de la molécula.
-/// 3. **Hay que marchar CARA A CARA.** La primera versión iba contra las crestas
-///    como rectas infinitas y se reflejaba en prolongaciones que no tenía
-///    delante. Medido: fallaba en seis de los ocho triángulos.
-///
-/// # Un «bug de `planar`» que se afirmó aquí y era FALSO
-///
-/// Con la marcha rota anterior aparecían conflictos `ConflictingOverlap` entre
-/// una bisagra y una cresta COLINEALES, y se concluyó que `planar` rechazaba
-/// colineales de asignación distinta aunque solo compartieran un PUNTO. Se
-/// escribió así en este comentario, en un mensaje de commit y en la memoria del
-/// proyecto. **Es falso.**
-///
-/// Medido con el caso mínimo: la diagonal del papel partida en dos mitades, una
-/// montaña y otra valle, tocándose en el centro, planariza sin problema
-/// (5v/6c/2f). `planar` hace lo correcto.
-///
-/// Lo que pasaba era que la marcha vieja hacía correr bisagras POR ENCIMA de
-/// crestas — un solape real, no un contacto. Con la marcha cara a cara y el
-/// anclaje al vértice, las bisagras salen como VALLE y el recuento de aciertos es
-/// idéntico al de emitirlas como montaña; los conflictos que quedan aparecen solo
-/// en polígonos que ya fallan por el cruce de crestas.
-///
-/// La asignación real no la decide esta función de todos modos: la montaña/valle
-/// de una bisagra sale del enraizado, que es posterior (Lang & Demaine §3.2).
-///
-/// # Lo que tampoco hace
-///
-/// No emite pseudohinges (la crease que baja de un vértice de inset sobre un
-/// camino de casco inactivo; Lang & Demaine p. 196), y cruza los gussets sin
-/// reflejar — decisión de implementación, porque la literatura no la fija, que
-/// Kawasaki valida o tumba en el vértice de cruce.
+/// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///
 /// `design` sigue usando [`universal_molecule_with_ears`], así que nada de esto
 /// afecta todavía a la cobertura del diseño.
@@ -2129,16 +1903,8 @@ pub fn universal_molecule_propagated(
     let n = polygon.len();
     // El barrido se corre SIN orejas: sus perpendiculares se descartan a
     // propósito, porque es justo lo que esta función sustituye.
-    let (ridges, gussets, _) = sweep_molecule(polygon, tree, nodes, scale, &[], tolerance)?;
-
-    // EL ARREGLO PRIMERO. La bisagra necesita saber por qué cara va, así que se
-    // planariza el interior —crestas y gussets sobre el borde del polígono—
-    // ANTES de propagar nada. Las crestas entran como montaña y los gussets como
-    // valle, que es como las emite el barrido, y así `march_hinge` distingue en
-    // cuál se refleja y cuál cruza.
-    let interior: Vec<Segment> = ridges.iter().chain(gussets.iter()).copied().collect();
-    let border_only: Vec<(f64, f64)> = (0..n).map(|k| (polygon[k].x, polygon[k].y)).collect();
-    let arrangement = planarize_with_border(&border_only, &interior)?;
+    let (ridges, gussets, _, inner_nodes) =
+        sweep_molecule(polygon, tree, nodes, scale, &[], tolerance)?;
 
     let mut segments: Vec<Segment> = ridges;
     segments.extend(gussets);
@@ -2156,8 +1922,10 @@ pub fn universal_molecule_propagated(
         if length <= tolerance {
             return Err(MoleculeError::DegenerateEdge { edge: side });
         }
-        let inward = Vector2::new(-d.y, d.x) / length; // interior = izquierda en CCW
-        for (_, from_u) in path_branch_nodes(tree, nu, nv) {
+        // La dirección interior ya no hace falta: la bisagra no se lanza como un
+        // rayo, se tiende entre dos puntos que se conocen. Se conserva el cálculo
+        // de `length` porque valida que el lado no es degenerado.
+        for (branch, from_u) in path_branch_nodes(tree, nu, nv) {
             let t = from_u / span;
             // Un pie pegado a una esquina no abre solapa nueva: la esquina ya es
             // un vértice y meterlo otra vez solo crea una arista de longitud nula.
@@ -2165,7 +1933,33 @@ pub fn universal_molecule_propagated(
                 continue;
             }
             let foot = a + d * t;
-            segments.extend(march_hinge(&arrangement, foot, inward, tolerance)?);
+
+            // LA BISAGRA UNE PUNTOS DE IGUAL PROFUNDIDAD, que es lo que una línea
+            // de nivel es. El pie tiene por profundidad `branch`; se busca el nodo
+            // interior que el barrido emitió con esa misma profundidad y se unen.
+            //
+            // Esto sustituye a marchar un rayo reflejándolo en las crestas. La
+            // marcha exigía acertar una regla de reflexión Y adivinar qué se está
+            // cruzando; medido, fallaba en cuanto una bisagra tenía que cruzar
+            // algo. Aquí no hay nada que adivinar: los dos extremos se conocen.
+            let target = inner_nodes.iter().find_map(|(p, mask)| {
+                let members: Vec<NodeId> = (0..n)
+                    .filter(|i| mask >> (i % 64) & 1 == 1)
+                    .map(|i| nodes[i])
+                    .collect();
+                let meeting = tree_meeting_node(tree, &members, tolerance)?;
+                (meeting == branch).then_some(*p)
+            });
+            match target {
+                Some(target) if (target - foot.coords).coords.norm() > tolerance => {
+                    segments.push(Segment::valley((foot.x, foot.y), (target.x, target.y)));
+                }
+                // Sin nodo interior de esa profundidad, la bisagra tendría que
+                // atravesar la molécula hasta otro lado. Ese es el caso que la
+                // marcha intentaba cubrir y que aquí queda pendiente: se dice, no
+                // se inventa un segmento.
+                _ => {}
+            }
         }
     }
 
@@ -2311,7 +2105,7 @@ pub fn universal_molecule_with_ears(
     tolerance: f64,
 ) -> Result<CreasePattern, MoleculeError> {
     let n = polygon.len();
-    let (ridges, gussets, perp_requests) =
+    let (ridges, gussets, perp_requests, _inner_nodes) =
         sweep_molecule(polygon, tree, nodes, scale, ears, tolerance)?;
 
     // EL CONTRATO DE LAS OREJAS, comprobado antes de seguir. Quien coordina
