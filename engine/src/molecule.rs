@@ -1899,12 +1899,35 @@ fn segments_cross(
 /// Se probó también prohibir que un tramo cruce CRESTAS: baja a 23. La bisagra
 /// sí cruza crestas de otras profundidades, y solo se refleja en las suyas.
 ///
-/// # Lo que falla, nombrado
+/// # Lo que falla, nombrado — y es el EMPAREJAMIENTO, no la reflexión
 ///
 /// 8 de 33. Tres son `NotConvex` y son territorio de otra construcción —Lang
 /// FRACTURA los polígonos no convexos (§5.2)—. Los cinco restantes son
-/// Kawasaki en vértices de grado par, cuatro de ellos en el bicho y la estrella
-/// de 6.
+/// Kawasaki en vértices de grado par, y todos tienen la MISMA firma: la
+/// bisagra entra y sale colineal sobre una cresta que también es colineal. Es
+/// decir, un tramo que atraviesa una cresta sin quebrarse.
+///
+/// Aparecen donde el nivel NO tiene nodos interiores y el esqueleto son los
+/// pies: la recta que une dos pies cruza una cresta por el medio.
+///
+/// La reflexión ahí sería la correcta —comprobado a mano en el bicho: la
+/// bisagra entra a −13.31°, la cresta va a 104.08°, y espejando la componente
+/// tangencial la salida es 41.5°, con lo que los sectores pasan a 117.4, 62.6,
+/// 62.6, 117.2 y la suma alterna se anula—. Pero el quiebro NO se puede tender:
+/// el punto de reflexión tiene fórmula cerrada, y con la cresta como eje x vale
+///
+/// ```text
+/// x = (a₁·b₂ + b₁·a₂) / (a₂ + b₂)
+/// ```
+///
+/// con `a` y `b` los extremos en coordenadas de la cresta. Para ese tramo da
+/// `x = 0.536` sobre una cresta de longitud `0.374`: **cae fuera**. Un camino
+/// A→X→B que cumpla la ley de reflexión en esa cresta no existe.
+///
+/// Lo que eso prueba es que A y B no son pareja. El fallo ya no está en cómo se
+/// tiende un tramo sino en QUÉ DOS PUNTOS del nivel se unen cuando no hay nodos
+/// interiores que ordenen el árbol. Ahí es donde hay que seguir, y no en la ley
+/// de reflexión — que está verificada.
 ///
 /// # La pseudohinge, puesta y RETIRADA
 ///
