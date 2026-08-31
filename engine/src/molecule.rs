@@ -1819,6 +1819,101 @@ fn sweep_molecule(
     Ok((ridges, gussets, perp_requests, inner_nodes))
 }
 
+/// Tope de quiebros de una bisagra. Cada quiebro la mete en otra cara y una
+/// molécula tiene un número finito; el tope está para que un caso patológico
+/// falle en vez de colgarse.
+const MAX_HINGE_BENDS: usize = 32;
+
+/// Tiende la bisagra desde `start` hasta `target`, QUEBRÁNDOLA en cada cresta.
+///
+/// # Por qué no vale el segmento recto
+///
+/// Está demostrado por álgebra: donde una bisagra recta cruza una cresta recta
+/// hay cuatro rayos, dos y dos opuestos, así que los sectores son `a`, `180−a`,
+/// `a`, `180−a` y la suma alterna vale `4a − 360`. Se anula si y solo si
+/// `a = 90°`. Un cruce oblicuo con la bisagra recta viola Kawasaki
+/// NECESARIAMENTE.
+///
+/// # La ley del quiebro
+///
+/// Al cruzar una cresta se espeja la componente TANGENCIAL,
+/// `d' = d − 2·(d · û)·û`, que conserva la normal —el camino sigue avanzando al
+/// otro lado— e invierte la paralela. La fija Kawasaki: con la cresta recta los
+/// sectores pasan a ser `φ`, `180−φ`, `ψ`, `180−ψ` con `φ + ψ = 180`, y la suma
+/// alterna se anula. Comprobado con una cresta sobre el eje X y la bisagra
+/// entrando a 30°: sectores 150, 30, 30, 150 y suma alterna exactamente 0.
+///
+/// # El criterio de aceptación, que es lo que esto tiene de nuevo
+///
+/// Los dos extremos se conocen ANTES de tender nada: los da la profundidad. Así
+/// que la poligonal no se lanza a ciegas — **tiene que ATERRIZAR en `target`**, y
+/// si no lo hace se devuelve `None` en vez de emitir un camino inventado.
+///
+/// Eso hace que las dos leyes se validen mutuamente: la profundidad da los
+/// extremos, la reflexión da el camino, y la llegada demuestra que ambas son
+/// correctas. Ninguna de las dos podía comprobarse sola.
+fn hinge_polyline(
+    start: Point2<f64>,
+    direction: Vector2<f64>,
+    target: Point2<f64>,
+    ridges: &[(Point2<f64>, Point2<f64>)],
+    tolerance: f64,
+) -> Option<Vec<Segment>> {
+    let mut out = Vec::new();
+    let mut p = start;
+    let mut dir = direction;
+    for _ in 0..MAX_HINGE_BENDS {
+        // ¿Está el destino sobre este tramo, antes de cualquier cresta?
+        let to_target = target - p.coords;
+        let along = to_target.coords.dot(&dir);
+        let off = (to_target.coords - dir * along).norm();
+        let target_here = along > tolerance && off <= tolerance;
+
+        // Primer cruce con una cresta, tomándolas como SEGMENTOS y no como
+        // rectas: reflejarse en la prolongación de una cresta que no se tiene
+        // delante fue el error de la primera versión de esto.
+        let mut hit: Option<(f64, Point2<f64>, usize)> = None;
+        for (k, (a, b)) in ridges.iter().enumerate() {
+            let e = b - a;
+            let denominator = cross2(&dir, &e);
+            if denominator.abs() <= f64::EPSILON {
+                continue;
+            }
+            let w = a - p;
+            let t = cross2(&w, &e) / denominator;
+            let u = cross2(&w, &dir) / denominator;
+            if t <= tolerance || u <= tolerance || u >= 1.0 - tolerance {
+                continue; // detrás, o por un extremo de la cresta
+            }
+            if hit.is_none_or(|(bt, _, _)| t < bt) {
+                hit = Some((t, p + dir * t, k));
+            }
+        }
+
+        match hit {
+            Some((t, cut, k)) if !target_here || t < along - tolerance => {
+                out.push(Segment::valley((p.x, p.y), (cut.x, cut.y)));
+                let (a, b) = ridges[k];
+                let e = b - a;
+                let length = e.norm();
+                if length <= tolerance {
+                    return None;
+                }
+                let u = e / length;
+                dir -= u * (2.0 * dir.dot(&u));
+                p = cut;
+            }
+            _ if target_here => {
+                out.push(Segment::valley((p.x, p.y), (target.x, target.y)));
+                return Some(out);
+            }
+            // Ni cresta delante ni destino en el camino: la bisagra se perdió.
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// La molécula universal con las bisagras PROPAGADAS desde los nodos de
 /// ramificación del árbol, en vez de repartidas entre lados.
 ///
@@ -1859,8 +1954,13 @@ fn sweep_molecule(
 /// ```text
 ///   estrella 4    1 de 1      estrella 7    3 de 5
 ///   estrella 5    8 de 8      estrella 8    3 de 5
-///   estrella 6    4 de 7      bicho         4 de 7
+///   estrella 6    3 de 7      bicho         6 de 7
 /// ```
+///
+/// El árbol con ESPINA —la forma de cualquier animal, y el objetivo real del
+/// proyecto— pasa de 4 a 6 de 7 al quebrar la bisagra en vez de tenderla recta.
+/// La estrella de 6 pierde uno por un tramo degenerado de la poligonal («cara
+/// acotada con área nula»), que es el fleco que queda.
 ///
 /// # Cómo se tiende, y por qué ya no se marcha un rayo
 ///
@@ -1898,10 +1998,15 @@ fn sweep_molecule(
 /// comprobada— da el camino, y que la poligonal ATERRICE en el extremo previsto
 /// es la comprobación de que ambas son correctas.
 ///
-/// Cerrarlo es tender la poligonal reflejada entre los dos extremos conocidos, en
-/// vez del segmento recto de hoy. Hasta entonces se emite el recto: resuelve los
-/// casos sin cruces y falla RUIDOSAMENTE en los demás, que es preferible a no
-/// emitir nada.
+La poligonal reflejada YA se tiende (ver [`hinge_polyline`]), con el
+/// criterio de aceptación que hacía falta: los dos extremos se conocen de
+/// antemano, así que el camino tiene que ATERRIZAR en el previsto o no se emite.
+/// Eso hace que las dos leyes se validen mutuamente —la profundidad da los
+/// extremos, la reflexión da el camino, la llegada demuestra que ambas son
+/// correctas— algo que marchar a ciegas no podía comprobar.
+///
+/// Queda un fleco medido: en la estrella de 6, un tramo de la poligonal sale
+/// degenerado y `planar` lo denuncia como cara de área nula.
 ///
 /// Tampoco emite pseudohinges (Lang & Demaine p. 196).
 ///
@@ -1929,8 +2034,10 @@ pub fn universal_molecule_propagated(
     // compartir nodo de ramificación, y entonces la bisagra que los une atraviesa
     // la molécula de parte a parte sin pasar por ningún nodo interior. Tratarlos
     // por separado dejaba esa bisagra sin emitir y el vértice de grado impar.
-    let mut feet_by_depth: std::collections::BTreeMap<NodeId, Vec<Point2<f64>>> =
-        Default::default();
+    // Cada pie con la dirección interior de SU lado: la bisagra arranca
+    // perpendicular al camino axial, y luego se quiebra en las crestas.
+    type Foot = (Point2<f64>, Vector2<f64>);
+    let mut feet_by_depth: std::collections::BTreeMap<NodeId, Vec<Foot>> = Default::default();
     for side in 0..n {
         let (a, b) = (polygon[side], polygon[(side + 1) % n]);
         let (nu, nv) = (nodes[side], nodes[(side + 1) % n]);
@@ -1943,6 +2050,7 @@ pub fn universal_molecule_propagated(
         if length <= tolerance {
             return Err(MoleculeError::DegenerateEdge { edge: side });
         }
+        let inward = Vector2::new(-d.y, d.x) / length; // interior = izquierda en CCW
         for (branch, from_u) in path_branch_nodes(tree, nu, nv) {
             let t = from_u / span;
             // Un pie pegado a una esquina no abre solapa nueva: la esquina ya es
@@ -1950,7 +2058,7 @@ pub fn universal_molecule_propagated(
             if t * length <= tolerance || (1.0 - t) * length <= tolerance {
                 continue;
             }
-            feet_by_depth.entry(branch).or_default().push(a + d * t);
+            feet_by_depth.entry(branch).or_default().push((a + d * t, inward));
         }
     }
 
@@ -1966,37 +2074,43 @@ pub fn universal_molecule_propagated(
         })
         .collect();
 
-    // Y ahora la bisagra de cada profundidad: une los puntos que la comparten.
+    // Y ahora la bisagra de cada profundidad: une los puntos que la comparten,
+    // QUEBRÁNDOSE en cada cresta que encuentre. El recto solo vale sin crestas en
+    // medio, y por qué está demostrado en `hinge_polyline`.
+    let ridge_lines: Vec<(Point2<f64>, Point2<f64>)> = segments
+        .iter()
+        .map(|s| (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)))
+        .collect();
+    let mut hinges: Vec<Segment> = Vec::new();
     for (branch, feet) in feet_by_depth {
         let inner: Vec<Point2<f64>> = depth_of_inner
             .iter()
             .filter(|(_, w)| *w == Some(branch))
             .map(|(p, _)| *p)
             .collect();
-        match (inner.first(), feet.len()) {
-            // Con un nodo interior de esa profundidad, cada pie va hacia él: es
-            // el caso del triángulo, donde los tres pies convergen en el incentro.
-            (Some(hub), _) => {
-                for foot in &feet {
-                    if (hub - foot.coords).coords.norm() > tolerance {
-                        segments.push(Segment::valley((foot.x, foot.y), (hub.x, hub.y)));
-                    }
-                }
+        for (i, (foot, inward)) in feet.iter().enumerate() {
+            // El destino de esa profundidad: el nodo interior si lo hay, y si no
+            // el OTRO pie que la comparte.
+            let target = match inner.first() {
+                Some(hub) => Some(*hub),
+                None if feet.len() == 2 => Some(feet[1 - i].0),
+                _ => None,
+            };
+            let Some(target) = target else { continue };
+            if (target - foot.coords).coords.norm() <= tolerance {
+                continue;
             }
-            // Sin nodo interior pero con DOS pies, la bisagra los une de lado a
-            // lado atravesando la molécula. Es una recta: los dos extremos tienen
-            // la misma profundidad y entre ellos no hay ningún punto que la rompa.
-            (None, 2) => {
-                let (p, q) = (feet[0], feet[1]);
-                if (q - p.coords).coords.norm() > tolerance {
-                    segments.push(Segment::valley((p.x, p.y), (q.x, q.y)));
-                }
+            // Si no llega, no se inventa el camino: el vértice de grado impar que
+            // quede lo denuncia el gate con su posición y sus sectores.
+            if let Some(camino) = hinge_polyline(*foot, *inward, target, &ridge_lines, tolerance) {
+                hinges.extend(camino);
             }
-            // Ni nodo interior ni un par: no se inventa por dónde va. El vértice
-            // de grado impar que quede lo denuncia el gate con su posición.
-            _ => {}
+            if inner.is_empty() {
+                break; // con dos pies basta tenderla una vez
+            }
         }
     }
+    segments.extend(hinges);
 
     // El borde va con las esquinas SOLAS. Los pies ya son extremo de su bisagra,
     // así que `planarize` los descubre al partir el lado por donde lo toca, y
