@@ -59,6 +59,9 @@ pub struct ActivePolygon {
 /// causa; ninguna es un veredicto sobre si el diseño «vale».
 #[derive(Debug, Clone, PartialEq)]
 pub enum DesignError {
+    /// Un polígono activo no convexo que la fractura de Lang (§5.2) no supo
+    /// partir: ninguna hoja del polígono da un stub válido dentro del papel.
+    NoFractureForReflexVertex { x: f64, y: f64 },
     /// La condición de árbol no se cumple con esa escala y esas posiciones, así
     /// que no hay caminos activos que valgan.
     TreeCondition(TreeConditionFailure),
@@ -116,6 +119,10 @@ impl std::fmt::Display for DesignError {
             DesignError::TreeCondition(_) => {
                 write!(f, "la condición de árbol no se cumple con esa escala")
             }
+            DesignError::NoFractureForReflexVertex { x, y } => write!(
+                f,
+                "el vertice reflejo en ({x}, {y}) no se pudo fracturar: ninguna otra hoja                  del poligono da un stub con camino activo dentro del papel. La construccion                  cuelga el stub de la propia hoja reflejo y le pide un segundo camino activo,                  lo que lo pone sobre una hiperbola de focos las dos hojas; si ninguna rama                  corta la bisectriz del angulo reflejo dentro del papel hace falta la version                  general de Lang, que ademas deja libre DONDE se cuelga el stub del arbol"
+            ),
             DesignError::Planar(e) => write!(f, "los caminos activos no particionan el papel: {e}"),
             DesignError::NoActivePaths => {
                 write!(f, "ningún camino activo: el empaquetado tiene holgura en todas partes")
@@ -2260,4 +2267,231 @@ mod stub_tests {
             "la estrella de 4 esta tensa por todas partes"
         );
     }
+}
+
+/// Tope de fracturas por llamada. Cada una añade una hoja y vuelve a mirar; el
+/// tope está para que un caso patológico falle en vez de crecer sin fin.
+pub const MAX_FRACTURES: usize = 16;
+
+/// LA FRACTURA de Lang (§5.2): parte los polígonos activos NO CONVEXOS.
+///
+/// # Por qué aparece un vértice reflejo
+///
+/// Medido en los tres casos que fallan —estrella 7 polígonos 0 y 2, estrella 8
+/// polígono 1—: el vértice reflejo está SIEMPRE sobre una hoja que cae en el
+/// INTERIOR del papel, nunca sobre una del borde. Alrededor de una hoja interior
+/// los polígonos activos incidentes se reparten 360°, y basta que los demás
+/// sumen menos de 180 para que el que queda pase de 180 y se doble.
+///
+/// No es «grado 2», que era la sospecha anotada: la estrella 7 tiene TRES
+/// polígonos incidentes en sus dos vértices reflejos y se dobla igual. Lo común
+/// es la hoja interior, no cuántos vecinos tenga.
+///
+/// # La construcción
+///
+/// Lang añade un vértice interno unido por caminos activos, y cuenta cuatro
+/// condiciones geométricas contra cuatro grados de libertad. Aquí se planta un
+/// STUB colgado de la propia hoja reflejo `r`, con longitud `L` libre, y se le
+/// pide un segundo camino activo con otra hoja `u` del mismo polígono:
+///
+/// ```text
+/// |p_s − p_r| = scale·L                      (cuelga de r)
+/// |p_s − p_u| = scale·(L + d_T(r, u))        (activo con u: el camino pasa por r)
+/// ```
+///
+/// Restando, `L` desaparece y queda `|p_s − p_u| − |p_s − p_r| = scale·d_T(r,u)`,
+/// que es una HIPÉRBOLA de focos `p_r` y `p_u`. Cualquier punto de esa rama
+/// sirve y fija `L`; lo que elige cuál es la DIRECCIÓN: el stub tiene que caer
+/// dentro del ángulo reflejo para partirlo, así que se lanza por su bisectriz.
+///
+/// Con la dirección fijada la hipérbola se resuelve en forma cerrada. Con
+/// `p_s = p_r + t·d`, `D = |p_r − p_u|` y `c = scale·d_T(r,u)`:
+///
+/// ```text
+/// |p_r + t·d − p_u| = t + c
+/// D² + 2t·(d · (p_r − p_u)) + t² = t² + 2ct + c²
+/// t = (c² − D²) / (2·(d · (p_r − p_u) − c))
+/// ```
+///
+/// Sirve el `t > 0` que además deje el stub dentro del papel y no viole la
+/// condición de árbol con ninguna otra hoja —la construcción solo fuerza las dos
+/// igualdades, con `r` y con `u`, así que las desigualdades hay que comprobarlas—.
+///
+/// # LO QUE ESTA VERSIÓN NO HACE, y por qué
+///
+/// Lang cuenta cuatro condiciones contra cuatro grados de libertad. Los grados
+/// están todos: `x`, `y` del stub, la distancia `δ` del ancla y la longitud del
+/// stub. **Las condiciones no: aquí solo se imponen DOS caminos activos**, con
+/// `r` y con `u`.
+///
+/// Y con dos no basta, medido: el stub entra, pero el vértice reflejo SOBREVIVE
+/// —el reparto de 360° alrededor de la hoja apenas se mueve— y el bucle vuelve a
+/// fracturar el mismo vértice hasta dejar su arista en 0.0019. Con cuatro
+/// caminos el sistema queda determinado y el stub cae donde de verdad parte el
+/// ángulo; es un sistema no lineal de 4×4 y pide resolución numérica, que es el
+/// siguiente paso.
+///
+/// Lo que sí está medido y es la razón de que esto entre ya: **en los cuatro
+/// árboles sin vértices reflejos no cambia absolutamente nada** —mismos
+/// polígonos, mismas moléculas—, así que se puede montar en el pipeline sin
+/// riesgo mientras se completa.
+pub fn fracture_reflex_vertices(
+    tree: &Tree,
+    positions: &[Point2<f64>],
+    scale: f64,
+    paper_size: f64,
+    tolerance: f64,
+) -> Result<(Tree, Vec<Point2<f64>>), DesignError> {
+    let mut edges: Vec<crate::tree::TreeEdge> = tree.edges().to_vec();
+    let mut new_positions: Vec<Point2<f64>> = positions.to_vec();
+    let mut next_id = tree.node_count();
+
+    for _ in 0..MAX_FRACTURES {
+        let actual = Tree::new(next_id, &edges)
+            .map_err(|e| DesignError::Planar(format!("árbol con fracturas inválido: {e}")))?;
+        let polys = active_polygons(&actual, &new_positions, scale, paper_size, tolerance)?;
+        let Some((poly, k)) = first_reflex(&polys, tolerance) else {
+            break; // no queda ninguno: hemos terminado
+        };
+        let n = poly.corners.len();
+        let r = poly.nodes[k];
+        let p_r = poly.corners[k];
+
+        // La bisectriz del ángulo REFLEJO: hacia fuera del polígono, que es
+        // hacia donde el ángulo se abre más de 180°.
+        let antes = poly.corners[(k + n - 1) % n];
+        let despues = poly.corners[(k + 1) % n];
+        let e1 = (antes - p_r.coords).coords.normalize();
+        let e2 = (despues - p_r.coords).coords.normalize();
+        let suma = e1 + e2;
+        let d = if suma.norm() <= tolerance {
+            Vector2::new(-e1.y, e1.x)
+        } else {
+            -suma.normalize() // el reflejo se abre al OTRO lado de la bisectriz interior
+        };
+
+        // El ancla va DENTRO de la arista de `r`, a distancia δ, no en la propia
+        // hoja: colgarle el stub a `r` la dejaría con grado 2 y dejaría de ser
+        // hoja, y entonces las posiciones y las hojas descuadran —medido: «14
+        // posiciones para 13 hojas»—. Es el mismo recurso que ya usa
+        // `boundary_stub_in_edge`.
+        //
+        // Y δ no es un detalle de implementación: al meter el ancla dentro, el
+        // camino s→u pierde δ y el camino s→r lo gana, así que la constante de
+        // la hipérbola pasa a `scale·(d_T(r,u) − 2δ)`. Es el grado de libertad
+        // de más que Lang cuenta en §5.2.
+        let Some((arista_r, largo_r)) = edges
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.a == r || e.b == r)
+            .map(|(idx, e)| (idx, e.length))
+        else {
+            return Err(DesignError::NoFractureForReflexVertex { x: p_r.x, y: p_r.y });
+        };
+
+        let mut mejor: Option<(f64, f64, f64, Point2<f64>)> = None;
+        for paso in 1..8usize {
+            let delta = largo_r * paso as f64 / 8.0;
+            for j in 0..n {
+                if j == k || j == (k + n - 1) % n || j == (k + 1) % n {
+                    continue;
+                }
+                let p_u = poly.corners[j];
+                let Ok(dtu) = actual.path_length(r, poly.nodes[j]) else {
+                    continue;
+                };
+                let c = scale * (dtu - 2.0 * delta);
+                if c <= tolerance {
+                    continue;
+                }
+                let w = p_r - p_u.coords;
+                let big_d = w.coords.norm();
+                let den = 2.0 * (d.dot(&w.coords) - c);
+                if den.abs() <= tolerance {
+                    continue;
+                }
+                let t = (c * c - big_d * big_d) / den;
+                // `t` es la distancia en PAPEL de la hoja reflejo al stub, y el
+                // stub cuelga del ancla: su longitud de árbol es t/scale − δ.
+                let largo = t / scale - delta;
+                if t <= tolerance || largo <= tolerance {
+                    continue;
+                }
+                let p_s = p_r + d * t;
+                if p_s.x < -tolerance
+                    || p_s.y < -tolerance
+                    || p_s.x > paper_size + tolerance
+                    || p_s.y > paper_size + tolerance
+                {
+                    continue;
+                }
+                // La CONDICIÓN DE ÁRBOL con todas las demás hojas, que la
+                // construcción no garantiza: solo fuerza las dos igualdades, con
+                // `r` y con `u`. Todo camino desde `r` pasa por el ancla —`r` es
+                // hoja—, así que `d_T(s, j) = largo + d_T(r, j) − δ`.
+                let cabe = actual.leaves().iter().enumerate().all(|(idx, &hoja)| {
+                    let Some(p_j) = new_positions.get(idx) else {
+                        return true;
+                    };
+                    match actual.path_length(r, hoja) {
+                        Ok(drj) => {
+                            let exigido = scale * (largo + drj - delta);
+                            (p_s - p_j.coords).coords.norm() >= exigido - tolerance
+                        }
+                        Err(_) => false,
+                    }
+                });
+                if !cabe {
+                    continue;
+                }
+                if mejor.is_none_or(|(bt, _, _, _)| t < bt) {
+                    mejor = Some((t, largo, delta, p_s));
+                }
+            }
+        }
+
+        let Some((_, largo, delta, p_s)) = mejor else {
+            return Err(DesignError::NoFractureForReflexVertex {
+                x: p_r.x,
+                y: p_r.y,
+            });
+        };
+        // Partir la arista de `r` en el ancla, y colgar de ahí.
+        let e = edges.swap_remove(arista_r);
+        let otro = if e.a == r { e.b } else { e.a };
+        let medio = next_id;
+        next_id += 1;
+        edges.push(crate::tree::TreeEdge::new(r, medio, delta));
+        edges.push(crate::tree::TreeEdge::new(medio, otro, e.length - delta));
+        edges.push(crate::tree::TreeEdge::new(medio, next_id, largo));
+        new_positions.push(p_s);
+        next_id += 1;
+    }
+
+    let fracturado = Tree::new(next_id, &edges)
+        .map_err(|e| DesignError::Planar(format!("árbol con fracturas inválido: {e}")))?;
+    Ok((fracturado, new_positions))
+}
+
+/// El primer vértice reflejo que se encuentre, como `(polígono, índice)`.
+fn first_reflex(
+    polys: &[ActivePolygon],
+    tolerance: f64,
+) -> Option<(&ActivePolygon, usize)> {
+    for poly in polys {
+        let n = poly.corners.len();
+        for k in 0..n {
+            let a = poly.corners[(k + n - 1) % n];
+            let b = poly.corners[k];
+            let c = poly.corners[(k + 1) % n];
+            let u = b - a;
+            let v = c - b;
+            let cross = u.x * v.y - u.y * v.x;
+            let escala = u.norm() * v.norm();
+            if escala > tolerance && cross / escala < -tolerance {
+                return Some((poly, k));
+            }
+        }
+    }
+    None
 }
