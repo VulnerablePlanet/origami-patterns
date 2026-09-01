@@ -2341,6 +2341,12 @@ pub const MAX_FRACTURES: usize = 16;
 ///   polígonos, mismas moléculas, ni una hoja de más.
 /// * La estrella de 7 tiene DOS vértices reflejos: **el primero se fractura**
 ///   —su polígono es de 10 lados y hay combinaciones de sobra— y el segundo no.
+///   Con el primero partido pasa de 3 de 5 moléculas a **7 de 8**.
+///
+/// Un reflejo que no sale se SALTA, no aborta: abortar tiraba también las
+/// fracturas que sí se podían hacer, y la estrella de 7 se quedaba sin ninguna.
+///
+/// En total, sobre los seis árboles: **38 de 39 moléculas**.
 ///
 /// # El que no sale, y por qué
 ///
@@ -2368,13 +2374,21 @@ pub fn fracture_reflex_vertices(
     let mut edges: Vec<crate::tree::TreeEdge> = tree.edges().to_vec();
     let mut new_positions: Vec<Point2<f64>> = positions.to_vec();
     let mut next_id = tree.node_count();
+    // Cuántos reflejos se han intentado y no salieron: se dejan atrás para que
+    // uno imposible no bloquee a los demás.
+    let mut saltados = 0usize;
 
     for _ in 0..MAX_FRACTURES {
         let actual = Tree::new(next_id, &edges)
             .map_err(|e| DesignError::Planar(format!("árbol con fracturas inválido: {e}")))?;
         let polys = active_polygons(&actual, &new_positions, scale, paper_size, tolerance)?;
-        let Some((poly, k)) = first_reflex(&polys, tolerance) else {
-            break; // no queda ninguno: hemos terminado
+        // TODOS los reflejos, no solo el primero, y el que no salga se SALTA en
+        // vez de abortar. Si uno bloquea, abortar tira también las fracturas que
+        // sí se podían hacer: medido en la estrella de 7, cuyo primer reflejo se
+        // fractura y el segundo no.
+        let reflejos = reflex_vertices(&polys, tolerance);
+        let Some((poly, k)) = reflejos.into_iter().nth(saltados) else {
+            break; // no queda ninguno que no se haya intentado ya
         };
         let n = poly.corners.len();
         let r = poly.nodes[k];
@@ -2516,10 +2530,8 @@ pub fn fracture_reflex_vertices(
         }
 
         let Some((idx_arista, p_s, largo, delta)) = encontrado else {
-            return Err(DesignError::NoFractureForReflexVertex {
-                x: p_r.x,
-                y: p_r.y,
-            });
+            saltados += 1;
+            continue;
         };
         let arista_r = idx_arista;
         // Partir la arista candidata en el ancla, y colgar de ahí.
@@ -2538,11 +2550,12 @@ pub fn fracture_reflex_vertices(
     Ok((fracturado, new_positions))
 }
 
-/// El primer vértice reflejo que se encuentre, como `(polígono, índice)`.
-fn first_reflex(
+/// Todos los vértices reflejos, como `(polígono, índice)`.
+fn reflex_vertices(
     polys: &[ActivePolygon],
     tolerance: f64,
-) -> Option<(&ActivePolygon, usize)> {
+) -> Vec<(&ActivePolygon, usize)> {
+    let mut out = Vec::new();
     for poly in polys {
         let n = poly.corners.len();
         for k in 0..n {
@@ -2554,11 +2567,11 @@ fn first_reflex(
             let cross = u.x * v.y - u.y * v.x;
             let escala = u.norm() * v.norm();
             if escala > tolerance && cross / escala < -tolerance {
-                return Some((poly, k));
+                out.push((poly, k));
             }
         }
     }
-    None
+    out
 }
 
 /// Iteraciones de Newton-Raphson para el stub de la fractura.

@@ -184,3 +184,51 @@ fn la_fractura_elimina_el_reflejo_de_la_estrella_de_8() {
         );
     }
 }
+
+/// Un reflejo que no se puede fracturar se SALTA, no aborta.
+///
+/// La estrella de 7 tiene dos: el primero se fractura —su polígono es de 10
+/// lados— y el segundo no —el suyo es un cuadrilátero, donde solo existe UNA
+/// combinación de cuatro vértices—. Abortar al llegar al segundo tiraba también
+/// el primero y dejaba el árbol sin tocar.
+#[test]
+fn un_reflejo_imposible_no_bloquea_a_los_demas() {
+    let tree = estrella(7, 0.5);
+    let (ext, pos, escala, antes) = hasta_los_poligonos(&tree);
+    assert_eq!(cuenta_reflejos(&antes), 2, "la estrella de 7 tenía DOS reflejos");
+
+    let (frac, fpos) = fracture_reflex_vertices(&ext, &pos, escala, PAPER, TOL)
+        .expect("saltar el imposible no es un error");
+    let despues = active_polygons(&frac, &fpos, escala, PAPER, TOL).unwrap();
+
+    assert_eq!(
+        cuenta_reflejos(&despues),
+        1,
+        "debía quedar UNO: el primero se fractura y el segundo no"
+    );
+    assert!(
+        despues.len() > antes.len(),
+        "no se aplicó ninguna fractura: {} polígonos antes, {} después",
+        antes.len(),
+        despues.len()
+    );
+
+    let salen = despues
+        .iter()
+        .filter(|poly| {
+            engine::molecule::universal_molecule_propagated(
+                &poly.corners,
+                &frac,
+                &poly.nodes,
+                escala,
+                TOL,
+            )
+            .is_ok()
+        })
+        .count();
+    assert_eq!(
+        (salen, despues.len()),
+        (7, 8),
+        "la estrella de 7 fracturada daba 7 moléculas de 8"
+    );
+}
