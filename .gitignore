@@ -5,8 +5,16 @@
 # artefacto de build, nunca se versiona.
 /client/dist/
 
-# Worktrees de agentes y artefactos locales de Claude Code
+# Worktrees de agentes y artefactos locales de Claude Code.
+# `settings.local.json` es configuracion de LA MAQUINA (permisos concedidos en
+# esta instalacion), no del proyecto: versionarlo impondria a cualquier
+# colaborador los permisos de otro.
 .claude/worktrees/
+.claude/settings.local.json
+
+# Autoguardado del editor en el build NATIVO (ADR-0004 seccion 3): artefacto de
+# ejecucion que el propio editor reescribe cada 20 s, nunca codigo fuente.
+/origami-autosave.origami
 
 # Artefactos locales de desarrollo (checkpoint del VAE, datasets regenerados)
 /.local/
