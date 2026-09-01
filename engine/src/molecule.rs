@@ -1978,6 +1978,35 @@ fn segments_cross(
 /// que falta es un ORDEN a lo largo del nivel que no sea la cercanía, y para eso
 /// la profundidad no sirve —todos los puntos del nivel tienen la misma—.
 ///
+/// # Los MARCADORES del gusset, y la pieza que falta (investigado, 2026-08-31)
+///
+/// Bowers & Streinu (SoCG'12, verbatim): «**Marker nodes are added so that the
+/// edge corresponds to the path in the tree between the two leaf nodes**». Un
+/// gusset no es un segmento simple: representa el camino del árbol entre las dos
+/// hojas que lo activaron, y los nodos de ramificación de ese camino caen DENTRO
+/// de él. Son puntos del conjunto de nivel, y nadie los emite.
+///
+/// Se implementaron. El marcador sale exacto —lo que le falta a cada punta para
+/// alcanzar el nivel es `scale·d_T(hoja, w) − dist`, y su suma es justo la
+/// longitud del gusset, así que la interpolación es una identidad, no un
+/// ajuste—. **Y aun así baja de 25 a 23.** Sobre crestas en vez de gussets baja
+/// a 20: una cresta es una línea de elevación, no un tramo del camino del árbol,
+/// y sus cortes con un nivel no son nodos de nada.
+///
+/// Con lo que el diagnóstico se estrecha hasta una sola cosa. Los puntos del
+/// nivel ya se saben calcular todos —pies, nodos del barrido y marcadores de
+/// gusset—; lo que no se sabe es CONECTARLOS, y «vecino más cercano» no es el
+/// criterio. El criterio está en Lang (SoCG 1996 §5.3): las hinge creases
+/// «radiate from every vertex of the crease pattern and are **perpendicular to
+/// the active paths and reduced active paths**», reflejándose al topar con una
+/// cresta.
+///
+/// O sea que la dirección en cada punto NO hay que adivinarla: es la
+/// perpendicular a la axial o al gusset que lo sostiene. Eso es lo siguiente, y
+/// convierte la conexión en una marcha con destino conocido —la profundidad da
+/// los extremos, la perpendicular da la salida, la reflexión el camino— en vez
+/// de en una heurística de cercanía.
+///
 /// # Lo que falla, nombrado — y es el EMPAREJAMIENTO, no la reflexión
 ///
 /// 8 de 33. Tres son `NotConvex` y son territorio de otra construcción —Lang
