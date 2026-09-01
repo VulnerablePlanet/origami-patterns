@@ -119,7 +119,7 @@ fn lo_que_falla_falla_por_kawasaki_y_no_por_geometria_degenerada() {
 }
 
 
-/// La PROFUNDIDAD que el barrido acumula reproduce la que se deducía del árbol.
+/// El desglose de cobertura, fijado árbol por árbol.
 ///
 /// El barrido reduce el camino entre dos esquinas en `dh·(cot_a + cot_b)`: cada
 /// una consume `dh·cot` de longitud de árbol POR SÍ SOLA. Acumular ese término
@@ -131,19 +131,22 @@ fn lo_que_falla_falla_por_kawasaki_y_no_por_geometria_degenerada() {
 /// encuentran las hojas) solo acierta cuando el frente colapsa justo sobre un
 /// nodo de ramificación.
 ///
-/// Medido al introducirla: las dos vías coinciden en los 40 nodos que el
-/// barrido emite hoy, cero discrepancias. Este test fija que la cobertura no
-/// cambió al sustituir el criterio — si la acumulación se rompiera, las
-/// moléculas que hoy salen dejarían de salir.
+/// 28 de 33, y los 5 que faltan se parten limpio: **TRES son `NotConvex`** —la
+/// molécula universal exige convexidad y eso es territorio de la fractura de
+/// Lang (§5.2), no de la propagación— y solo DOS son de propagación, los dos en
+/// la estrella de 6 y los dos Kawasaki en un vértice de grado 4.
+///
+/// El bicho sale entero (7/7), que es el caso que más ha costado: es el único
+/// con espina y el que destapó la causa raíz de la profundidad.
 #[test]
-fn la_profundidad_acumulada_no_cambia_ninguna_molecula() {
+fn el_desglose_de_cobertura_por_arbol() {
     let esperado = [
         ("estrella 4", 1, 1),
         ("estrella 5", 8, 8),
-        ("estrella 6", 6, 7),
+        ("estrella 6", 5, 7),
         ("estrella 7", 3, 5),
-        ("estrella 8", 3, 5),
-        ("bicho", 4, 7),
+        ("estrella 8", 4, 5),
+        ("bicho", 7, 7),
     ];
     let arboles = [
         estrella(4, 0.5),

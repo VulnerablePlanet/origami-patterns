@@ -1892,6 +1892,129 @@ fn segments_cross(
     inside(t) && inside(u)
 }
 
+/// Tope de quiebros de una bisagra. Cada quiebro la mete en otra cara y una
+/// molécula tiene un número finito; el tope está para que un caso patológico
+/// falle en vez de colgarse.
+const MAX_HINGE_BENDS: usize = 32;
+
+/// Tiende la bisagra desde `start`, QUEBRÁNDOLA en cada cresta, hasta aterrizar
+/// en alguno de los `targets`. Devuelve el camino y en cuál aterrizó.
+///
+/// # La dirección no se adivina
+///
+/// Lang (SoCG 1996 §5.3): las hinge creases «radiate from every vertex of the
+/// crease pattern and are **perpendicular to the active paths and reduced active
+/// paths**». Así que la salida de un pie es la perpendicular a su lado, y la de
+/// un marcador de gusset la perpendicular al gusset. Eso es lo que sustituye a
+/// la heurística de «vecino más cercano», que está medida fallando de tres
+/// formas distintas (25, 22 y 0 de 33).
+///
+/// # Por qué el segmento recto está prohibido
+///
+/// Donde una bisagra recta cruza una cresta recta hay cuatro rayos, dos y dos
+/// opuestos, así que los sectores son `a`, `180−a`, `a`, `180−a` y la suma
+/// alterna vale `4a − 360`: se anula si y solo si `a = 90°`.
+///
+/// # La ley del quiebro
+///
+/// Al cruzar una cresta se espeja la componente TANGENCIAL,
+/// `d' = d − 2·(d · û)·û`, que conserva la normal —el camino sigue avanzando al
+/// otro lado— e invierte la paralela. La fija Kawasaki: con la cresta recta los
+/// sectores pasan a `φ`, `180−φ`, `ψ`, `180−ψ` con `φ + ψ = 180`, y la suma
+/// alterna se anula. Verificado a mano en el bicho: entrada −13.31°, cresta
+/// 104.08°, salida 41.5°, sectores 117.4, 62.6, 62.6, 117.2.
+///
+/// # El criterio de aceptación
+///
+/// Los destinos se conocen ANTES de tender nada: los da la profundidad. La
+/// poligonal no se lanza a ciegas — **tiene que ATERRIZAR** en uno de ellos, y
+/// si no lo hace se devuelve `None` en vez de emitir un camino inventado.
+fn hinge_polyline(
+    start: Point2<f64>,
+    direction: Vector2<f64>,
+    targets: &[Point2<f64>],
+    ridges: &[(Point2<f64>, Point2<f64>)],
+    tolerance: f64,
+) -> Option<(Vec<Segment>, Point2<f64>)> {
+    let mut out = Vec::new();
+    let mut p = start;
+    let mut dir = direction;
+    for _ in 0..MAX_HINGE_BENDS {
+        // El destino MÁS CERCANO que caiga sobre este tramo. Cercano y no
+        // cualquiera: si dos puntos del nivel están alineados con el rumbo, la
+        // bisagra termina en el primero — pasarse de largo sería saltárselo.
+        let mut destino: Option<(f64, Point2<f64>)> = None;
+        for t in targets {
+            let hacia = t - p.coords;
+            let along = hacia.coords.dot(&dir);
+            let off = (hacia.coords - dir * along).norm();
+            if along > tolerance && off <= tolerance && destino.is_none_or(|(a, _)| along < a) {
+                destino = Some((along, *t));
+            }
+        }
+
+        // Primer cruce con una cresta, tomándolas como SEGMENTOS y no como
+        // rectas: reflejarse en la prolongación de una cresta que no se tiene
+        // delante fue el error de la primera versión de esto.
+        let mut hit: Option<(f64, Point2<f64>, usize)> = None;
+        for (k, (a, b)) in ridges.iter().enumerate() {
+            let e = b - a;
+            let denominator = cross2(&dir, &e);
+            if denominator.abs() <= f64::EPSILON {
+                continue;
+            }
+            let w = a - p;
+            let t = cross2(&w, &e) / denominator;
+            let u = cross2(&w, &dir) / denominator;
+            if t <= tolerance || u <= tolerance || u >= 1.0 - tolerance {
+                continue; // detrás, o por un extremo de la cresta
+            }
+            // Un roce RASANTE no es un cruce. Si el rayo llega casi paralelo a la
+            // cresta, espejar la componente tangencial da `d' ≈ −d`: la bisagra
+            // se dobla sobre su propio camino y `planar` lo denuncia como cara de
+            // área nula. Se mide con el seno del ángulo de incidencia, que es
+            // invariante de escala.
+            let incidence = cross2(&dir, &(e / e.norm())).abs();
+            if incidence <= tolerance.sqrt() {
+                continue;
+            }
+            if hit.is_none_or(|(bt, _, _)| t < bt) {
+                hit = Some((t, p + dir * t, k));
+            }
+        }
+
+        match (hit, destino) {
+            // La cresta llega antes que el destino: se quiebra y se sigue.
+            (Some((t, cut, k)), d) if d.is_none_or(|(along, _)| t < along - tolerance) => {
+                // Un tramo de longitud casi nula no es un pliegue: es un vértice
+                // partido en dos, y `planar` lo denuncia como cara de área nula.
+                // Se quiebra igual —el rumbo sí cambia— pero no se emite nada.
+                if (cut - p.coords).coords.norm() > tolerance {
+                    out.push(Segment::valley((p.x, p.y), (cut.x, cut.y)));
+                }
+                let (a, b) = ridges[k];
+                let e = b - a;
+                let length = e.norm();
+                if length <= tolerance {
+                    return None;
+                }
+                let u = e / length;
+                dir -= u * (2.0 * dir.dot(&u));
+                p = cut;
+            }
+            (_, Some((_, t))) => {
+                if (t - p.coords).coords.norm() > tolerance {
+                    out.push(Segment::valley((p.x, p.y), (t.x, t.y)));
+                }
+                return Some((out, t));
+            }
+            // Ni cresta delante ni destino en el camino: la bisagra se perdió.
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// La molécula universal con las bisagras PROPAGADAS, no repartidas.
 ///
 /// # Qué es una bisagra
@@ -1925,22 +2048,50 @@ fn segments_cross(
 /// estaba a 0.21 de uno y a 0.49 del otro, y se tendía la recta al LEJANO. La
 /// recta atravesaba entonces la cresta que emana justo del nodo saltado.
 ///
-/// # Cuatro construcciones medidas, sobre 33 polígonos
+/// # LA MARCHA: la dirección no se adivina
+///
+/// Lang (SoCG 1996 §5.3): las hinge creases «radiate from every vertex of the
+/// crease pattern and are **perpendicular to the active paths and reduced active
+/// paths**». Así que un pie sale por la perpendicular a su lado y se quiebra en
+/// cada cresta hasta aterrizar en otro punto del nivel. **Ni la dirección ni el
+/// destino se adivinan**: la una es la perpendicular, el otro lo da la
+/// profundidad. Si no aterriza, no se emite nada.
+///
+/// Eso sustituye a «vecino más cercano», que estaba medido fallando de tres
+/// formas distintas:
 ///
 /// | construcción | total | qué la delata |
 /// |---|---|---|
-/// | recta pie → destino único | 25 | se salta nodos y cruza recto la cresta del saltado |
-/// | MST sobre todos los puntos | 22 | une dos pies por FUERA, pegado al borde: «Valley sobre Border» |
-/// | cadena ordenada por proyección | 0 | pone en fila los tres pies de un triángulo, donde la bisagra es una Y |
-/// | árbol con los pies como HOJAS | 25 | lo de aquí |
+/// | recta pie→destino único | 25 | se salta nodos y cruza recto la cresta del saltado |
+/// | MST sobre todos los puntos | 22 | une dos pies por FUERA, pegado al borde |
+/// | cadena ordenada por proyección | 0 | pone en fila los tres pies de un triángulo, donde hay una Y |
+/// | árbol con los pies como hojas | 25 | mejor, pero sigue siendo cercanía |
+/// | **marcha por la perpendicular** | **28** | la que está |
 ///
-/// El total empata con la primera, y aun así entra: la estrella de 6 sube de 4
-/// a 6 de 7, los fallos que quedan son todos Kawasaki puro —ni solapes, ni
-/// caras de área nula, ni bordes pisados—, y sobra el andamiaje entero. Se
-/// fueron `hinge_polyline`, `hinge_crosses_ridge`, la reconstrucción de
-/// profundidades por `NodeId` y el doble intento que probaba dos algoritmos y
-/// se quedaba con el que saliera. La reflexión ya no es una regla que acertar:
-/// los quiebros son los nodos interiores, y el barrido ya sabe dónde están.
+/// Dos correcciones que costaron el hallazgo, ambas medidas:
+///
+/// 1. **Una bisagra se emite UNA vez.** Cuando el nivel no tiene nodos
+///    interiores une dos pies, y cada uno marcha hacia el otro: sin cortarlo se
+///    tiende el mismo camino en los dos sentidos y `planarize` lo canta como
+///    «Mountain sobre Valley». Hundía la estrella de 6 de 6 a 0.
+/// 2. **El esqueleto sigue haciendo falta**, y no es mezclar dos métodos: cubren
+///    pares distintos. La marcha une pie↔nodo interior; los nodos interiores
+///    ENTRE SÍ no los toca nadie, y sin eso el nivel queda partido y el vértice
+///    sale de grado impar. Con el esqueleto puesto, de 24 a 28.
+///
+/// Y o manda la marcha o manda el método viejo, nunca los dos: solo se acepta si
+/// TODOS los pies del nivel aterrizan. Un nivel a medias es peor que el método
+/// viejo entero.
+///
+/// # Dónde queda
+///
+/// **28 de 33**, y los 5 que faltan se parten limpio: **TRES son `NotConvex`**
+/// —la molécula universal exige convexidad, y eso es territorio de la fractura
+/// de Lang §5.2, no de la propagación— y solo DOS son de propagación, ambos en
+/// la estrella de 6 y ambos Kawasaki en un vértice de grado 4.
+///
+/// El bicho sale ENTERO (7/7), que es el caso que más costó: el único con espina
+/// y el que destapó que la profundidad no podía ser un `NodeId`.
 ///
 /// # El invariante de no cruce
 ///
@@ -2204,6 +2355,15 @@ fn propagated_with(
         })
         .collect();
 
+    // Las CRESTAS, para reflejar en ellas. Solo montañas: un gusset es una
+    // línea de elevación, como la axial, y la bisagra le sale perpendicular en
+    // vez de rebotar.
+    let ridge_lines: Vec<(Point2<f64>, Point2<f64>)> = segments
+        .iter()
+        .filter(|s| s.assignment == crate::planar::SegmentAssignment::Mountain)
+        .map(|s| (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)))
+        .collect();
+
     let mut hinges: Vec<Segment> = Vec::new();
     for (branch, feet) in feet_by_depth {
         // TODOS los puntos de este nivel, no un destino elegido.
@@ -2263,6 +2423,96 @@ fn propagated_with(
                 hinges.push(Segment::valley((a.x, a.y), (b.x, b.y)));
             }
         };
+        // LA MARCHA, y O MANDA ELLA O MANDA EL MÉTODO VIEJO: mezclarlos emite
+        // las bisagras dos veces y `planarize` lo canta como «Mountain sobre
+        // Valley». Medido al mezclar: la estrella de 6 se hunde de 6 a 0.
+        //
+        // Un pie sale PERPENDICULAR a su lado —Lang, SoCG 1996 §5.3: las hinge
+        // creases «radiate from every vertex and are perpendicular to the active
+        // paths and reduced active paths»— y se quiebra en cada cresta hasta
+        // aterrizar en otro punto del nivel. Ni la dirección ni el destino se
+        // adivinan: la una es la perpendicular, el otro lo da la profundidad.
+        //
+        // Solo se acepta si TODOS los pies del nivel aterrizan. Un nivel a
+        // medias es peor que el método viejo entero: deja el conjunto de nivel
+        // abierto y el vértice con grado impar.
+        // Y una bisagra se emite UNA vez. Cuando el nivel no tiene nodos
+        // interiores la bisagra une dos pies, y cada uno marcha hacia el otro:
+        // sin esto se tiende el mismo camino en los dos sentidos y `planarize` lo
+        // canta como «Mountain sobre Valley». Medido: hundía la estrella de 6 de
+        // 6 a 0.
+        let mut marchas: Vec<Segment> = Vec::new();
+        let mut cubiertos: Vec<Point2<f64>> = Vec::new();
+        let mut todos_aterrizan = !feet.is_empty();
+        for (pie, hacia_dentro, ..) in feet.iter() {
+            if cubiertos.iter().any(|q| (q - pie.coords).coords.norm() <= tolerance) {
+                continue;
+            }
+            // Los nodos interiores mandan como destino. Otro pie solo vale
+            // cuando NO hay nodos: es la bisagra que cruza la molécula de parte
+            // a parte. Con nodos delante, dejar que aterrice en un pie la hace
+            // saltarse el nodo, que es el error que se venía arrastrando.
+            let mut destinos: Vec<Point2<f64>> = internos.clone();
+            if destinos.is_empty() {
+                destinos.extend(
+                    pies.iter()
+                        .filter(|q| (*q - pie.coords).coords.norm() > tolerance)
+                        .copied(),
+                );
+            }
+            if destinos.is_empty() {
+                todos_aterrizan = false;
+                break;
+            }
+            match hinge_polyline(*pie, *hacia_dentro, &destinos, &ridge_lines, tolerance) {
+                Some((camino, llegada)) => {
+                    marchas.extend(camino);
+                    cubiertos.push(llegada);
+                }
+                None => {
+                    todos_aterrizan = false;
+                    break;
+                }
+            }
+        }
+        if todos_aterrizan {
+            // El ESQUELETO sigue haciendo falta, y no es mezclar dos métodos:
+            // cubren pares distintos. La marcha une pie↔nodo interior; los nodos
+            // interiores ENTRE SÍ no los toca nadie, y sin eso el conjunto de
+            // nivel queda partido y el vértice sale de grado impar.
+            if internos.len() >= 2 {
+                let mut dentro = vec![false; internos.len()];
+                dentro[0] = true;
+                for _ in 1..internos.len() {
+                    let mut mejor: Option<(f64, usize, usize)> = None;
+                    for i in 0..internos.len() {
+                        if !dentro[i] {
+                            continue;
+                        }
+                        for j in 0..internos.len() {
+                            if dentro[j] {
+                                continue;
+                            }
+                            let d = (internos[i] - internos[j]).norm();
+                            if mejor.is_none_or(|(md, _, _)| d < md) {
+                                mejor = Some((d, i, j));
+                            }
+                        }
+                    }
+                    let Some((d, i, j)) = mejor else { break };
+                    dentro[j] = true;
+                    if d > tolerance {
+                        marchas.push(Segment::valley(
+                            (internos[i].x, internos[i].y),
+                            (internos[j].x, internos[j].y),
+                        ));
+                    }
+                }
+            }
+            hinges.extend(marchas);
+            continue;
+        }
+
         // Primero el esqueleto: los nodos interiores entre sí, por vecino más
         // cercano. Si no hay ninguno, el esqueleto son los pies —es la bisagra
         // que cruza la molécula de parte a parte sin tocar ningún nodo.
@@ -2297,7 +2547,9 @@ fn propagated_with(
                 tender(esqueleto[i], esqueleto[j], &mut hinges);
             }
         }
-        // Y luego cada pie cuelga del nodo interior más cercano.
+        // Y luego cada pie que la marcha NO resolvió cuelga del nodo interior
+        // más cercano. Es la red de seguridad mientras la marcha no cubra todos
+        // los casos: sin ella se pierden moléculas que hoy salen.
         if !internos.is_empty() {
             for pie in &pies {
                 let mut mejor: Option<(f64, Point2<f64>)> = None;
