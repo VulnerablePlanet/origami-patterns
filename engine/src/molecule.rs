@@ -2093,6 +2093,31 @@ fn hinge_polyline(
 /// El bicho sale ENTERO (7/7), que es el caso que más costó: el único con espina
 /// y el que destapó que la profundidad no podía ser un `NodeId`.
 ///
+/// # Los dos que quedan: la reflexión se hace contra la cresta equivocada
+///
+/// Los dos fallos de propagación son el mismo, en espejo. Sectores medidos:
+/// `106.84, 73.16, 118.15, 61.85`. Se puede leer exactamente qué pasa ahí.
+///
+/// Con la reflexión BIEN hecha los sectores tienen forma forzada. Si la cresta
+/// va a 0° y la bisagra entra formando θ con ella, la saliente sale a `180−θ`
+/// —espejar la tangencial manda `θ` a `180−θ`—, los cuatro rayos son
+/// `0, 180−θ, 180, θ+180` y los sectores quedan
+///
+/// ```text
+/// 180−θ,  θ,  θ,  180−θ        (suma alterna 0, Kawasaki exacto)
+/// ```
+///
+/// es decir **los dos del medio IGUALES**. Los medidos son 73.16 y 118.15: no lo
+/// son. Y un solo par de rayos resulta opuesto (`106.84 + 73.16 = 180`), que es
+/// la cresta pasando recta; los otros dos forman 191.31°, que son los dos tramos
+/// de la bisagra.
+///
+/// Así que la bisagra sí se quiebra ahí —no pasa de largo—, pero se refleja
+/// respecto a una cresta que no es la que hay en ese punto. Descartado por
+/// medición, con cero disparos en los seis árboles: que cruce otra bisagra (el
+/// invariante de no cruce) y que atraviese un nodo del barrido de otro nivel.
+/// Ninguna de las dos ocurre.
+///
 /// # El invariante de no cruce
 ///
 /// Dos niveles distintos de una misma función nunca se cortan, así que un
