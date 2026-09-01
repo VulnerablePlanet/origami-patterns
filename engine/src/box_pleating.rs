@@ -834,24 +834,47 @@ pub fn grid_planarize(
         lattice_points.push(pts);
     }
 
-    // 3. Cuántos trazos pasan por cada punto, y cuáles son extremos. Un punto es
-    //    NODO (donde hay que partir) si lo tocan dos o más trazos o si es extremo
-    //    de alguno. Los extremos entran aunque no los toque nadie: un pliegue
-    //    colgante debe llegar a `planar` como tal para que lo diga con su propio
-    //    mensaje, no desaparecer aquí.
-    let mut through: HashMap<GridPoint, usize> = HashMap::new();
+    // 3. Los NODOS: los puntos donde hay que partir. Un punto es nodo si
+    //
+    //    (a) es EXTREMO de algún trazo, o
+    //    (b) pasan por él DOS DIRECCIONES DISTINTAS, o sea: dos trazos que se
+    //        CRUZAN de verdad.
+    //
+    //    Los extremos entran aunque no los toque nadie: un pliegue colgante debe
+    //    llegar a `planar` como tal para que lo diga con su propio mensaje, no
+    //    desaparecer aquí.
+    //
+    //    LA CONDICIÓN (b) ES POR DIRECCIONES Y NO POR CUENTA DE TRAZOS, y no es un
+    //    matiz: es un BUG que cazó el oráculo de `planar` (ver
+    //    `the_integer_arrangement_agrees_with_the_floating_point_one` en
+    //    `box_pleating_test.rs`). Contar trazos parece equivalente y no lo es —
+    //    dos trazos COLINEALES SOLAPADOS pasan por los mismos puntos sin cruzarse
+    //    en ninguno. Con la cuenta, cada punto interior del solape salía nodo y el
+    //    CP se llenaba de vértices de grado 2 en mitad de una recta: puntos que no
+    //    son esquina de nada. SOLAPAR NO ES CRUZAR. El caso mínimo que lo destapó:
+    //    `(1,0)→(4,3)` con `(2,1)→(3,2)` dentro, que daba 9 vértices frente a los
+    //    8 de `planar`.
+    //
+    //    La dirección se canonicaliza a UNA de las 4 clases de RECTA (`(1,0)`,
+    //    `(1,1)`, `(0,1)`, `(1,-1)`) negando las que apuntan "hacia atrás": un
+    //    trazo y el mismo trazo dibujado al revés tienen direcciones opuestas y
+    //    son la MISMA recta. Sin esta canonicalización, invertir los extremos de un
+    //    trazo cambiaría los nodos, y con ellos el CP — justo la clase de asimetría
+    //    de entrada que la Fase 5.1c enseñó a no dejar viva.
+    let mut directions: HashMap<GridPoint, [bool; 4]> = HashMap::new();
     let mut nodes: std::collections::HashSet<GridPoint> = std::collections::HashSet::new();
-    for pts in &lattice_points {
+    for (pts, (a, b, _)) in lattice_points.iter().zip(doubled.iter()) {
+        let class = direction_class(a, b)?;
         for p in pts {
-            *through.entry(*p).or_insert(0) += 1;
+            directions.entry(*p).or_insert([false; 4])[class] = true;
         }
         if let (Some(first), Some(last)) = (pts.first(), pts.last()) {
             nodes.insert(*first);
             nodes.insert(*last);
         }
     }
-    for (p, count) in &through {
-        if *count >= 2 {
+    for (p, classes) in &directions {
+        if classes.iter().filter(|c| **c).count() >= 2 {
             nodes.insert(*p);
         }
     }
@@ -895,6 +918,32 @@ pub fn grid_planarize(
     let border = border_corners(&fine, &nodes)?;
 
     Ok(planarize_with_border(&border, &pieces)?)
+}
+
+/// Clase de RECTA de un trazo: `0 = (1,0)`, `1 = (1,1)`, `2 = (0,1)`, `3 = (1,−1)`.
+///
+/// Un trazo y el mismo trazo con los extremos invertidos tienen direcciones
+/// primitivas OPUESTAS y son la misma recta, así que las ocho direcciones colapsan
+/// en cuatro clases negando las que apuntan "hacia atrás" (criterio: primera
+/// coordenada no nula positiva). De eso depende que invertir un trazo no cambie el
+/// conjunto de nodos — y con él el CP.
+fn direction_class(a: &GridPoint, b: &GridPoint) -> Result<usize, BoxPleatError> {
+    let (di, dj) = (b.i - a.i, b.j - a.j);
+    // Canonicalizar el sentido: (−1,1) y (1,−1) son la misma recta.
+    let (di, dj) = if di < 0 || (di == 0 && dj < 0) {
+        (-di, -dj)
+    } else {
+        (di, dj)
+    };
+    match (di.signum(), dj.signum()) {
+        (1, 0) => Ok(0),
+        (1, 1) => Ok(1),
+        (0, 1) => Ok(2),
+        (1, -1) => Ok(3),
+        _ => Err(BoxPleatError::Internal(
+            "dirección que no es múltiplo de 45° tras validar que lo era",
+        )),
+    }
 }
 
 /// Esquinas del borde del papel en orden CCW, con los nodos del trazado que caen

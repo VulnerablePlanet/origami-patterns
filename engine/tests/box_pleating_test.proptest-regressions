@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc d21a11534932eea3ec0da2933e3694e854d304ef6a04eae58b79877d21ae9d6d # shrinks to segments = [GridSegment { a: GridPoint { i: 4, j: 3 }, b: GridPoint { i: 1, j: 0 }, assignment: Mountain }, GridSegment { a: GridPoint { i: 2, j: 1 }, b: GridPoint { i: 3, j: 2 }, assignment: Mountain }]
