@@ -1892,6 +1892,10 @@ fn segments_cross(
     inside(t) && inside(u)
 }
 
+/// Lo que devuelve tender una bisagra: el camino, dónde aterrizó, y en qué
+/// crestas quebró —con su índice, para partirlas en el punto exacto—.
+type HingeRun = (Vec<Segment>, Point2<f64>, Vec<(usize, Point2<f64>)>);
+
 /// Tope de quiebros de una bisagra. Cada quiebro la mete en otra cara y una
 /// molécula tiene un número finito; el tope está para que un caso patológico
 /// falle en vez de colgarse.
@@ -1924,6 +1928,15 @@ const MAX_HINGE_BENDS: usize = 32;
 /// alterna se anula. Verificado a mano en el bicho: entrada −13.31°, cresta
 /// 104.08°, salida 41.5°, sectores 117.4, 62.6, 62.6, 117.2.
 ///
+/// # Los cortes salen con la bisagra, y no es un extra
+///
+/// Se devuelve también DÓNDE se quebró, con el índice de la cresta. Hace falta
+/// para partir esa cresta en el punto EXACTO antes de planarizar: si se le pasa
+/// entera, `planarize` calcula el corte con su propia aritmética y le sale un
+/// valor a 1e-9 del de la bisagra. Con su rejilla a 1e-12 eso deja DOS vértices
+/// donde hay uno, aparece una crease de longitud 1e-9, el grado sube y Kawasaki
+/// se rompe. En el error se ve como un rayo que apunta al propio vértice.
+///
 /// # El criterio de aceptación
 ///
 /// Los destinos se conocen ANTES de tender nada: los da la profundidad. La
@@ -1935,8 +1948,9 @@ fn hinge_polyline(
     targets: &[Point2<f64>],
     ridges: &[(Point2<f64>, Point2<f64>)],
     tolerance: f64,
-) -> Option<(Vec<Segment>, Point2<f64>)> {
+) -> Option<HingeRun> {
     let mut out = Vec::new();
+    let mut cortes: Vec<(usize, Point2<f64>)> = Vec::new();
     let mut p = start;
     let mut dir = direction;
     for _ in 0..MAX_HINGE_BENDS {
@@ -2001,12 +2015,13 @@ fn hinge_polyline(
                 let u = e / length;
                 dir -= u * (2.0 * dir.dot(&u));
                 p = cut;
+                cortes.push((k, cut));
             }
             (_, Some((_, t))) => {
                 if (t - p.coords).coords.norm() > tolerance {
                     out.push(Segment::valley((p.x, p.y), (t.x, t.y)));
                 }
-                return Some((out, t));
+                return Some((out, t, cortes));
             }
             // Ni cresta delante ni destino en el camino: la bisagra se perdió.
             _ => return None,
@@ -2066,7 +2081,7 @@ fn hinge_polyline(
 /// | MST sobre todos los puntos | 22 | une dos pies por FUERA, pegado al borde |
 /// | cadena ordenada por proyección | 0 | pone en fila los tres pies de un triángulo, donde hay una Y |
 /// | árbol con los pies como hojas | 25 | mejor, pero sigue siendo cercanía |
-/// | **marcha por la perpendicular** | **28** | la que está |
+/// | **marcha por la perpendicular** | **30** | la que está |
 ///
 /// Dos correcciones que costaron el hallazgo, ambas medidas:
 ///
@@ -2085,38 +2100,34 @@ fn hinge_polyline(
 ///
 /// # Dónde queda
 ///
-/// **28 de 33**, y los 5 que faltan se parten limpio: **TRES son `NotConvex`**
-/// —la molécula universal exige convexidad, y eso es territorio de la fractura
-/// de Lang §5.2, no de la propagación— y solo DOS son de propagación, ambos en
-/// la estrella de 6 y ambos Kawasaki en un vértice de grado 4.
+/// **30 de 33, y CERO fallos de propagación.** Los tres que faltan son los tres
+/// `NotConvex`: territorio de la fractura de Lang §5.2, donde la molécula
+/// universal no entra porque exige convexidad.
 ///
-/// El bicho sale ENTERO (7/7), que es el caso que más costó: el único con espina
-/// y el que destapó que la profundidad no podía ser un `NodeId`.
+/// Dicho como afirmación, que es lo que un test fija: **todo polígono activo
+/// convexo da molécula**. El bicho y la estrella de 6 salen enteros.
 ///
-/// # Los dos que quedan: la reflexión se hace contra la cresta equivocada
+/// # El vértice duplicado, que era lo último
 ///
-/// Los dos fallos de propagación son el mismo, en espejo. Sectores medidos:
-/// `106.84, 73.16, 118.15, 61.85`. Se puede leer exactamente qué pasa ahí.
+/// Los dos fallos que quedaban tenían sectores `106.84, 73.16, 118.15, 61.85` y
+/// un rayo que apuntaba AL PROPIO VÉRTICE: una crease de longitud ~1e-9. Dos
+/// vértices donde hay uno.
 ///
-/// Con la reflexión BIEN hecha los sectores tienen forma forzada. Si la cresta
-/// va a 0° y la bisagra entra formando θ con ella, la saliente sale a `180−θ`
-/// —espejar la tangencial manda `θ` a `180−θ`—, los cuatro rayos son
-/// `0, 180−θ, 180, θ+180` y los sectores quedan
+/// La causa: la marcha se quiebra en un punto interior de una cresta y emite la
+/// cresta ENTERA. `planarize` la parte por su cuenta y su punto de corte difiere
+/// del de la bisagra en los últimos bits; con su rejilla a 1e-12 eso son dos
+/// vértices distintos, el grado sube en uno y Kawasaki se rompe.
 ///
-/// ```text
-/// 180−θ,  θ,  θ,  180−θ        (suma alterna 0, Kawasaki exacto)
-/// ```
+/// Se arregla dándole la entrada ya exacta: `hinge_polyline` devuelve DÓNDE
+/// quebró, y esas crestas se parten en ese punto —el mismo valor, no uno
+/// recalculado— antes de planarizar. **Estrella de 6: de 5 a 7 de 7.**
 ///
-/// es decir **los dos del medio IGUALES**. Los medidos son 73.16 y 118.15: no lo
-/// son. Y un solo par de rayos resulta opuesto (`106.84 + 73.16 = 180`), que es
-/// la cresta pasando recta; los otros dos forman 191.31°, que son los dos tramos
-/// de la bisagra.
+/// Y el corte se busca en el TROZO que lo contiene, no en el índice original:
+/// dos bisagras pueden quebrar la misma cresta, y tras el primer corte ese
+/// índice ya es solo la primera mitad. Medido: sin eso el bicho pierde una.
 ///
-/// Así que la bisagra sí se quiebra ahí —no pasa de largo—, pero se refleja
-/// respecto a una cresta que no es la que hay en ese punto. Descartado por
-/// medición, con cero disparos en los seis árboles: que cruce otra bisagra (el
-/// invariante de no cruce) y que atraviese un nodo del barrido de otro nivel.
-/// Ninguna de las dos ocurre.
+/// Es el mismo defecto que ya se cazó en la construcción anterior —«el vértice
+/// duplicado»— y volvió por la misma puerta: calcular un punto que ya existe.
 ///
 /// # El invariante de no cruce
 ///
@@ -2383,11 +2394,21 @@ fn propagated_with(
     // Las CRESTAS, para reflejar en ellas. Solo montañas: un gusset es una
     // línea de elevación, como la axial, y la bisagra le sale perpendicular en
     // vez de rebotar.
-    let ridge_lines: Vec<(Point2<f64>, Point2<f64>)> = segments
+    type RidgeSeg = (Point2<f64>, Point2<f64>);
+    let (ridge_lines, ridge_index): (Vec<RidgeSeg>, Vec<usize>) = segments
         .iter()
-        .filter(|s| s.assignment == crate::planar::SegmentAssignment::Mountain)
-        .map(|s| (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)))
-        .collect();
+        .enumerate()
+        .filter(|(_, s)| s.assignment == crate::planar::SegmentAssignment::Mountain)
+        .map(|(i, s)| {
+            (
+                (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)),
+                i,
+            )
+        })
+        .unzip();
+    // Dónde ha quebrado alguna bisagra cada cresta, para partirla EXACTAMENTE
+    // ahí antes de planarizar. Ver `hinge_polyline`.
+    let mut cortes_por_cresta: Vec<(usize, Point2<f64>)> = Vec::new();
 
     let mut hinges: Vec<Segment> = Vec::new();
     for (branch, feet) in feet_by_depth {
@@ -2490,7 +2511,10 @@ fn propagated_with(
                 break;
             }
             match hinge_polyline(*pie, *hacia_dentro, &destinos, &ridge_lines, tolerance) {
-                Some((camino, llegada)) => {
+                Some((camino, llegada, cortes)) => {
+                    for (k, punto) in cortes {
+                        cortes_por_cresta.push((ridge_index[k], punto));
+                    }
                     marchas.extend(camino);
                     cubiertos.push(llegada);
                 }
@@ -2591,6 +2615,42 @@ fn propagated_with(
         }
     }
     segments.extend(hinges);
+
+    // Las crestas, PARTIDAS en los puntos donde una bisagra quebró. Se hace aquí
+    // y no dentro del bucle porque varias bisagras pueden cortar la misma.
+    // El corte se busca en el TROZO que lo contiene, no en el índice original:
+    // dos bisagras pueden quebrar la misma cresta, y tras el primer corte ese
+    // índice ya es solo la primera mitad. Buscarlo por contención parte en tres
+    // sin llevar cuentas. Medido: sin esto el bicho pierde una molécula.
+    for (_, punto) in &cortes_por_cresta {
+        let Some(idx) = segments.iter().position(|g| {
+            if g.assignment != crate::planar::SegmentAssignment::Mountain {
+                return false;
+            }
+            let (a, b) = (
+                Point2::new(g.p1.0, g.p1.1),
+                Point2::new(g.p2.0, g.p2.1),
+            );
+            let e = b - a;
+            let len = e.norm();
+            if len <= tolerance {
+                return false;
+            }
+            let t = (punto - a.coords).coords.dot(&e) / (len * len);
+            t > tolerance
+                && t < 1.0 - tolerance
+                && (punto - (a + e * t).coords).coords.norm() <= tolerance
+        }) else {
+            continue; // ya está partido justo ahí, o el corte cayó en una punta
+        };
+        let cresta = segments[idx];
+        let (a, b) = (
+            Point2::new(cresta.p1.0, cresta.p1.1),
+            Point2::new(cresta.p2.0, cresta.p2.1),
+        );
+        segments[idx] = Segment::mountain((a.x, a.y), (punto.x, punto.y));
+        segments.push(Segment::mountain((punto.x, punto.y), (b.x, b.y)));
+    }
 
     // El borde va con las esquinas SOLAS. Los pies ya son extremo de su bisagra,
     // así que `planarize` los descubre al partir el lado por donde lo toca, y

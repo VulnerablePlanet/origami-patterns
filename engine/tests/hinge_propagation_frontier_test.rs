@@ -131,19 +131,18 @@ fn lo_que_falla_falla_por_kawasaki_y_no_por_geometria_degenerada() {
 /// encuentran las hojas) solo acierta cuando el frente colapsa justo sobre un
 /// nodo de ramificación.
 ///
-/// 28 de 33, y los 5 que faltan se parten limpio: **TRES son `NotConvex`** —la
-/// molécula universal exige convexidad y eso es territorio de la fractura de
-/// Lang (§5.2), no de la propagación— y solo DOS son de propagación, los dos en
-/// la estrella de 6 y los dos Kawasaki en un vértice de grado 4.
+/// **30 de 33, y CERO fallos de propagación**: los tres que faltan son los tres
+/// `NotConvex`, que es territorio de la fractura de Lang (§5.2) — la molécula
+/// universal exige convexidad y ahí no entra.
 ///
-/// El bicho sale entero (7/7), que es el caso que más ha costado: es el único
-/// con espina y el que destapó la causa raíz de la profundidad.
+/// Dicho de otro modo: **todo polígono activo convexo da molécula**. El bicho y
+/// la estrella de 6 salen enteros.
 #[test]
 fn el_desglose_de_cobertura_por_arbol() {
     let esperado = [
         ("estrella 4", 1, 1),
         ("estrella 5", 8, 8),
-        ("estrella 6", 5, 7),
+        ("estrella 6", 7, 7),
         ("estrella 7", 3, 5),
         ("estrella 8", 4, 5),
         ("bicho", 7, 7),
@@ -165,5 +164,31 @@ fn el_desglose_de_cobertura_por_arbol() {
             "{nombre}: la cobertura se movió. Si SUBIÓ, actualiza el esperado y \
              celebra; si BAJÓ, la profundidad se está acumulando mal."
         );
+    }
+}
+
+/// Lo único que impide una molécula es la CONVEXIDAD.
+///
+/// Es la afirmación fuerte, y la que de verdad cierra el frente: si un polígono
+/// activo es convexo, la propagación le saca su crease pattern. Los únicos
+/// fallos que quedan son `NotConvex`.
+#[test]
+fn todo_poligono_convexo_da_molecula() {
+    for (nombre, tree) in [
+        ("estrella 4", estrella(4, 0.5)),
+        ("estrella 5", estrella(5, 0.5)),
+        ("estrella 6", estrella(6, 0.5)),
+        ("estrella 7", estrella(7, 0.5)),
+        ("estrella 8", estrella(8, 0.5)),
+        ("bicho", bicho()),
+    ] {
+        for (i, r) in propagar(&tree).iter().enumerate() {
+            if let Err(e) = r {
+                assert!(
+                    matches!(e, MoleculeError::NotConvex { .. }),
+                    "{nombre} p{i}: falla por algo que NO es convexidad ({e}).                      La propagación cubre todo polígono convexo; si aparece otro                      modo de fallo, se ha roto algo o hay un caso nuevo."
+                );
+            }
+        }
     }
 }
