@@ -124,6 +124,50 @@ fn strip_212(a: CreaseAssignment, b: CreaseAssignment) -> CreasePattern {
     }
 }
 
+/// La MISMA tira 2-1-2, pero con la cara grande `F0` partida en dos por una
+/// crease `Flat` (sin plegar) en `x = 1.5`.
+///
+/// `F0 = [0, 1.5]`, `F1 = [1.5, 2]`, `F2 = [2, 3]`, `F3 = [3, 5]`. La crease de
+/// `x = 1.5` es una línea auxiliar: no es un pliegue. Físicamente el papel es el
+/// mismo que el de `strip_212`.
+fn strip_212_partida(a: CreaseAssignment, b: CreaseAssignment) -> CreasePattern {
+    CreasePattern {
+        vertices: vec![
+            v(0.0, 0.0),
+            v(1.5, 0.0),
+            v(2.0, 0.0),
+            v(3.0, 0.0),
+            v(5.0, 0.0),
+            v(5.0, 1.0),
+            v(3.0, 1.0),
+            v(2.0, 1.0),
+            v(1.5, 1.0),
+            v(0.0, 1.0),
+        ],
+        creases: vec![
+            crease(1, 8, CreaseAssignment::Flat),
+            crease(2, 7, a),
+            crease(3, 6, b),
+            crease(0, 1, CreaseAssignment::Border),
+            crease(1, 2, CreaseAssignment::Border),
+            crease(2, 3, CreaseAssignment::Border),
+            crease(3, 4, CreaseAssignment::Border),
+            crease(4, 5, CreaseAssignment::Border),
+            crease(5, 6, CreaseAssignment::Border),
+            crease(6, 7, CreaseAssignment::Border),
+            crease(7, 8, CreaseAssignment::Border),
+            crease(8, 9, CreaseAssignment::Border),
+            crease(9, 0, CreaseAssignment::Border),
+        ],
+        faces: vec![
+            face(&[0, 1, 8, 9]),
+            face(&[1, 2, 7, 8]),
+            face(&[2, 3, 6, 7]),
+            face(&[3, 4, 5, 6]),
+        ],
+    }
+}
+
 fn miura() -> CreasePattern {
     let json = include_str!("fixtures/miura_3x3.json");
     CreasePattern::from_json_str(json).expect("fixture Miura válido")
@@ -370,7 +414,72 @@ fn el_verificador_exige_el_dominio_exacto() {
 }
 
 // ===========================================================================
-// CORAZÓN 3 — la Fase 5.1 como oráculo: las 16 asignaciones del Miura
+// CORAZÓN 3 — tortilla-tortilla: dibujar una raya no cambia cómo pliega
+// ===========================================================================
+
+/// EL ORÁCULO DE LA FAMILIA TORTILLA-TORTILLA, y es un teorema sobre el papel:
+/// **dibujar una línea que NO se pliega no puede cambiar si el patrón pliega.**
+/// Una crease `Flat` es una raya, no un pliegue.
+///
+/// Se parte la cara grande de la tira 2-1-2 en dos con una crease `Flat` en
+/// `x = 1.5`. El papel es EL MISMO, así que la respuesta tiene que ser la misma
+/// que la de `corazon_tira_212_las_dos_creases_tienen_que_ser_distintas`: M,V y
+/// V,M pliegan; M,M y V,V no.
+///
+/// Y esto es EXACTAMENTE lo que la condición tortilla-tortilla existe para
+/// garantizar. Sin ella, `F0` y `F1` (que son la MISMA hoja continua, unidas por
+/// la raya) podrían separarse y dejar que `F2` o `F3` se colara entre medias, y
+/// M,M "plegaría": una respuesta distinta para el mismo papel solo porque hemos
+/// dibujado una raya. Cazado: quitar la comprobación tortilla-tortilla hace que
+/// este test falle y el de la tira sin partir no.
+///
+/// LA CUENTA, a mano. `u_0 = u_1 = +1` (la raya no refleja), `u_2 = −1`,
+/// `u_3 = +1`. Imágenes: `F0 = [0,1.5]`, `F1 = [1.5,2]`, `F2 = [1,2]`,
+/// `F3 = [1,3]`; raya en `x = 1.5`, `e12 → x = 2`, `e23 → x = 1`.
+///
+/// ```text
+///   raya (x=1.5) la cruzan F2 y F3   → tortilla-tortilla: λ02 = λ12,  λ03 = λ13
+///   e12  (x=2)   la cruza  F3        → taco-tortilla:     λ13 = λ23
+///   e23  (x=1)   la cruza  F0        → taco-tortilla:     λ02 = λ03
+/// ```
+///
+/// Encadenando: `λ12 = λ02 = λ03 = λ13 = λ23`, luego `λ12 = λ23`. Con
+/// `λ12 = s12` y `λ23 = −s23`, hace falta `s12 = −s23`: asignaciones DISTINTAS.
+/// La misma conclusión que la tira sin partir, como debe ser.
+#[test]
+fn corazon_una_raya_sin_plegar_no_cambia_si_pliega() {
+    use CreaseAssignment::{Mountain, Valley};
+    for (a, b, debe_plegar) in [
+        (Mountain, Valley, true),
+        (Valley, Mountain, true),
+        (Mountain, Mountain, false),
+        (Valley, Valley, false),
+    ] {
+        let cp = strip_212_partida(a, b);
+        assert_eq!(cp.interior_vertices().count(), 0);
+        assert!(local_flat_foldability_check(&cp, TOL).is_ok());
+
+        let folding = flat_folding_map(&cp).expect("tira partida");
+        assert_eq!(folding.unfolded_crease_count(), 1, "la raya es una tortilla");
+        assert_eq!(folding.folded_crease_count(), 2);
+        assert!(
+            !folding.overlapping_pairs().contains(&(0, 1)),
+            "las dos mitades de la raya NO se solapan: están una al lado de la otra"
+        );
+
+        let plegó = matches!(
+            layer_order_search(&folding, SearchOptions::default()).expect("presupuesto de sobra"),
+            SearchOutcome::Found(_)
+        );
+        assert_eq!(
+            plegó, debe_plegar,
+            "{a:?},{b:?}: partir la cara con una raya no cambia el papel"
+        );
+    }
+}
+
+// ===========================================================================
+// CORAZÓN 4 — la Fase 5.1 como oráculo: las 16 asignaciones del Miura
 // ===========================================================================
 
 /// EL ORÁCULO FUERTE. Para un CP con UN SOLO vértice interior, "el patrón pliega
