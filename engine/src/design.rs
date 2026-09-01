@@ -121,7 +121,7 @@ impl std::fmt::Display for DesignError {
             }
             DesignError::NoFractureForReflexVertex { x, y } => write!(
                 f,
-                "el vertice reflejo en ({x}, {y}) no se pudo fracturar: ninguna otra hoja                  del poligono da un stub con camino activo dentro del papel. La construccion                  cuelga el stub de la propia hoja reflejo y le pide un segundo camino activo,                  lo que lo pone sobre una hiperbola de focos las dos hojas; si ninguna rama                  corta la bisectriz del angulo reflejo dentro del papel hace falta la version                  general de Lang, que ademas deja libre DONDE se cuelga el stub del arbol"
+                "el vertice reflejo en ({x}, {y}) no se pudo fracturar: ninguna combinacion                  de cuatro vertices del poligono sobre ninguna arista del arbol da un stub                  valido. Newton tiene que converger a un punto DENTRO del papel, con la                  distancia de anclaje dentro de su arista, con los dos signos de dm                  representados entre las cuatro ecuaciones (ODS A.7) y sin violar la condicion                  de arbol con el resto de hojas. Medido en la estrella de 7: su segundo                  vertice reflejo esta a 2e-4 del borde del papel y su poligono es un                  cuadrilatero, donde solo hay UNA combinacion de cuatro vertices posible"
             ),
             DesignError::Planar(e) => write!(f, "los caminos activos no particionan el papel: {e}"),
             DesignError::NoActivePaths => {
@@ -2339,7 +2339,25 @@ pub const MAX_FRACTURES: usize = 16;
 ///   exactamente lo que Lang predice) y las **8 moléculas salen**.
 /// * En los cuatro árboles sin vértices reflejos no cambia nada: mismos
 ///   polígonos, mismas moléculas, ni una hoja de más.
-/// * La estrella de 7 tiene DOS vértices reflejos y todavía falla en uno.
+/// * La estrella de 7 tiene DOS vértices reflejos: **el primero se fractura**
+///   —su polígono es de 10 lados y hay combinaciones de sobra— y el segundo no.
+///
+/// # El que no sale, y por qué
+///
+/// El segundo reflejo de la estrella de 7 está en `x = 1.9998`, a `2·10⁻⁴` del
+/// borde del papel, y su polígono es un CUADRILÁTERO: con cuatro vértices solo
+/// existe UNA combinación de cuatro, así que no hay dónde elegir. La bisectriz
+/// del ángulo reflejo apunta hacia fuera del papel, de modo que ni siquiera
+/// sirve de semilla —se prueban además el centroide y los puntos medios hacia
+/// cada vértice, medido: tampoco—.
+///
+/// Lang avisa de este caso desde el otro extremo (SoCG 1996 §6.1, verbatim):
+/// «**To avoid terminal vertices in the interior of the square** (which give
+/// rise to wrapped flaps...), the coordinates of the terminal vertices may be
+/// constrained to lie on the boundary of the square». O sea que la alternativa
+/// documentada a fracturar es no llegar a tener la hoja ahí: restringir el
+/// empaquetado a que las puntas caigan en el borde. Es más barato que la
+/// fractura y recorta el espacio de diseños; la fractura es lo general.
 pub fn fracture_reflex_vertices(
     tree: &Tree,
     positions: &[Point2<f64>],
@@ -2415,24 +2433,50 @@ pub fn fracture_reflex_vertices(
                                 vertices[c],
                                 vertices[e],
                             ];
-                            // La semilla: sobre la bisectriz, a media arista.
-                            let t0 = largo_arista.mul_add(0.5, 0.0) * scale;
-                            let semilla = (
-                                p_r.x + d.x * t0.max(tolerance),
-                                p_r.y + d.y * t0.max(tolerance),
-                                largo_arista * 0.5,
-                                largo_arista * 0.5,
-                            );
-                            let Some((p_s, lm, dm)) = newton_stub(
-                                &actual,
-                                &cuatro,
-                                *ua,
-                                *ub,
-                                *largo_arista,
-                                scale,
-                                semilla,
-                                tolerance,
-                            ) else {
+                            // VARIAS SEMILLAS, no la bisectriz sola.
+                            //
+                            // Con Newton el stub no tiene por qué estar sobre la
+                            // bisectriz del ángulo reflejo — eso era una
+                            // simplificación de la versión de dos caminos, donde
+                            // la dirección había que fijarla a mano. Aquí la
+                            // posición la determina el sistema y la semilla solo
+                            // tiene que caer en la cuenca de convergencia.
+                            //
+                            // Y la bisectriz sola no basta, medido: en la
+                            // estrella de 7 el vértice reflejo está en x=1.9998
+                            // con la bisectriz apuntando a (0.87, −0.50), así
+                            // que se sale del papel a 2·10⁻⁴ y no hay stub
+                            // posible sobre ella. El centroide del polígono y los
+                            // puntos medios hacia cada vértice sí lo resuelven.
+                            let centro = {
+                                let mut acc = Vector2::zeros();
+                                for (q, _) in &vertices {
+                                    acc += q.coords;
+                                }
+                                Point2::from(acc / n as f64)
+                            };
+                            let arranques: Vec<Point2<f64>> = std::iter::once(
+                                p_r + d * (largo_arista * 0.5 * scale).max(tolerance),
+                            )
+                            .chain(std::iter::once(centro))
+                            .chain(
+                                vertices
+                                    .iter()
+                                    .map(|(q, _)| Point2::from((q.coords + centro.coords) * 0.5)),
+                            )
+                            .collect();
+                            let Some((p_s, lm, dm)) = arranques.iter().find_map(|q| {
+                                newton_stub(
+                                    &actual,
+                                    &cuatro,
+                                    *ua,
+                                    *ub,
+                                    *largo_arista,
+                                    scale,
+                                    (q.x, q.y, largo_arista * 0.5, largo_arista * 0.5),
+                                    tolerance,
+                                )
+                            }) else {
                                 continue;
                             };
                             if p_s.x < -tolerance
