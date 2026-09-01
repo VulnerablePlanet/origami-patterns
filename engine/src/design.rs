@@ -2355,7 +2355,18 @@ pub const MAX_FRACTURES: usize = 16;
 /// existe UNA combinación de cuatro, así que no hay dónde elegir. La bisectriz
 /// del ángulo reflejo apunta hacia fuera del papel, de modo que ni siquiera
 /// sirve de semilla —se prueban además el centroide y los puntos medios hacia
-/// cada vértice, medido: tampoco—.
+/// cada vértice—.
+///
+/// Y no es que el método se atasque: **Newton converge siempre** —medido, cero
+/// fallos de convergencia—. Lo que pasa es que converge a raíces inalcanzables.
+/// Con la única combinación posible hay unas nueve aristas que cumplen la
+/// condición de signos de ODS, y sus soluciones caen fuera del papel, violan la
+/// condición de árbol con otra hoja —una da `lm = 0.0014` pegada a la hoja
+/// vecina— o dejan `dm` fuera de su arista. No hay ninguna alcanzable.
+///
+/// Descartado por medición: una REJILLA de semillas dentro del polígono, más
+/// tres arranques distintos para `lm` y `dm`. No cambia el resultado, así que no
+/// se queda: el problema no es la cuenca de convergencia.
 ///
 /// Lang avisa de este caso desde el otro extremo (SoCG 1996 §6.1, verbatim):
 /// «**To avoid terminal vertices in the interior of the square** (which give
