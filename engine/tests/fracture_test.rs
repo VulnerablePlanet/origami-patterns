@@ -137,3 +137,50 @@ fn la_fractura_no_toca_lo_que_ya_es_convexo() {
         );
     }
 }
+
+/// La fractura ELIMINA el vértice reflejo y parte el polígono en cuatro.
+///
+/// Lang (§5.2, verbatim): «Adding a vertex to the interior of an order-N polygon
+/// with four active paths **creates four new polygons**». Medido en la estrella
+/// de 8: un vértice reflejo, y tras fracturar quedan CERO; los polígonos pasan
+/// de 5 a 8 —uno partido en cuatro— y las ocho moléculas salen.
+///
+/// Con dos caminos activos esto no pasaba: el stub entraba, el reflejo
+/// sobrevivía y el bucle refracturaba el mismo vértice hasta dejar su arista en
+/// 0.0019. Hacen falta los cuatro, y el sistema 4×4 lo resuelve Newton.
+#[test]
+fn la_fractura_elimina_el_reflejo_de_la_estrella_de_8() {
+    let tree = estrella(8, 0.5);
+    let (ext, pos, escala, antes) = hasta_los_poligonos(&tree);
+    assert_eq!(cuenta_reflejos(&antes), 1, "la estrella de 8 tenía UN vértice reflejo");
+
+    let (frac, fpos) =
+        fracture_reflex_vertices(&ext, &pos, escala, PAPER, TOL).expect("la fractura resuelve");
+    let despues = active_polygons(&frac, &fpos, escala, PAPER, TOL).unwrap();
+
+    assert_eq!(
+        cuenta_reflejos(&despues),
+        0,
+        "quedan vértices reflejos tras fracturar: el stub entró pero no repartió el ángulo"
+    );
+    assert_eq!(
+        despues.len(),
+        antes.len() + 3,
+        "un vértice con cuatro caminos activos parte UN polígono en CUATRO, así que          el total sube en tres. Si sube otra cosa, no se están imponiendo los cuatro"
+    );
+
+    // Y todas las moléculas salen, que es para lo que se fractura.
+    for (i, poly) in despues.iter().enumerate() {
+        assert!(
+            engine::molecule::universal_molecule_propagated(
+                &poly.corners,
+                &frac,
+                &poly.nodes,
+                escala,
+                TOL
+            )
+            .is_ok(),
+            "el polígono {i} de la estrella de 8 fracturada no da molécula"
+        );
+    }
+}

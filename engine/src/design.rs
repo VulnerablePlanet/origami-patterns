@@ -2317,24 +2317,29 @@ pub const MAX_FRACTURES: usize = 16;
 /// condición de árbol con ninguna otra hoja —la construcción solo fuerza las dos
 /// igualdades, con `r` y con `u`, así que las desigualdades hay que comprobarlas—.
 ///
-/// # LO QUE ESTA VERSIÓN NO HACE, y por qué
+/// # CUATRO caminos activos, no dos
 ///
-/// Lang cuenta cuatro condiciones contra cuatro grados de libertad. Los grados
-/// están todos: `x`, `y` del stub, la distancia `δ` del ancla y la longitud del
-/// stub. **Las condiciones no: aquí solo se imponen DOS caminos activos**, con
-/// `r` y con `u`.
+/// La versión de dos caminos se escribió, se midió y se descartó: el stub
+/// entraba, el vértice reflejo SOBREVIVÍA y el bucle refracturaba el mismo
+/// vértice hasta dejar su arista en 0.0019. La razón es topológica —un nodo con
+/// dos caminos parte el polígono en 2, y el sector reflejo queda entero dentro
+/// de uno—. Con cuatro se parte en cuatro (Lang §5.2, verbatim: «Adding a vertex
+/// to the interior of an order-N polygon with four active paths creates four new
+/// polygons»), y cada trozo recibe solo una parte del ángulo.
 ///
-/// Y con dos no basta, medido: el stub entra, pero el vértice reflejo SOBREVIVE
-/// —el reparto de 360° alrededor de la hoja apenas se mueve— y el bucle vuelve a
-/// fracturar el mismo vértice hasta dejar su arista en 0.0019. Con cuatro
-/// caminos el sistema queda determinado y el stub cae donde de verdad parte el
-/// ángulo; es un sistema no lineal de 4×4 y pide resolución numérica, que es el
-/// siguiente paso.
+/// El sistema 4×4 no tiene forma cerrada y lo resuelve Newton: ver
+/// [`newton_stub`]. Se prueban combinaciones de cuatro vértices del polígono
+/// sobre cada arista candidata, empezando por la de la propia hoja reflejo, y la
+/// semilla es la bisectriz del ángulo reflejo — por donde el stub tiene que
+/// entrar para partirlo.
 ///
-/// Lo que sí está medido y es la razón de que esto entre ya: **en los cuatro
-/// árboles sin vértices reflejos no cambia absolutamente nada** —mismos
-/// polígonos, mismas moléculas—, así que se puede montar en el pipeline sin
-/// riesgo mientras se completa.
+/// # Dónde queda, medido
+///
+/// * **Estrella de 8: reflejos 1 → 0**, polígonos 5 → 8 (uno partido en cuatro,
+///   exactamente lo que Lang predice) y las **8 moléculas salen**.
+/// * En los cuatro árboles sin vértices reflejos no cambia nada: mismos
+///   polígonos, mismas moléculas, ni una hoja de más.
+/// * La estrella de 7 tiene DOS vértices reflejos y todavía falla en uno.
 pub fn fracture_reflex_vertices(
     tree: &Tree,
     positions: &[Point2<f64>],
@@ -2357,112 +2362,128 @@ pub fn fracture_reflex_vertices(
         let r = poly.nodes[k];
         let p_r = poly.corners[k];
 
-        // La bisectriz del ángulo REFLEJO: hacia fuera del polígono, que es
-        // hacia donde el ángulo se abre más de 180°.
-        let antes = poly.corners[(k + n - 1) % n];
-        let despues = poly.corners[(k + 1) % n];
-        let e1 = (antes - p_r.coords).coords.normalize();
-        let e2 = (despues - p_r.coords).coords.normalize();
+        // CUATRO caminos activos, resueltos por Newton (Lang §6.1). Con dos el
+        // stub cae sobre una hipérbola y se resuelve en cerrado, pero un nodo
+        // con dos caminos parte el polígono en 2 y el sector reflejo queda
+        // entero dentro de uno: está MEDIDO que el vértice reflejo sobrevive y
+        // el bucle refractura el mismo vértice hasta dejar su arista en 0.0019.
+        //
+        // Se prueban combinaciones de cuatro vértices del polígono sobre cada
+        // arista candidata del árbol, empezando por la de la propia hoja
+        // reflejo. La semilla es la bisectriz del ángulo reflejo, que es por
+        // donde el stub tiene que entrar para partirlo.
+        // La bisectriz del ángulo REFLEJO apunta hacia donde el ángulo se abre
+        // más de 180°, o sea al lado contrario de la bisectriz interior.
+        let antes_p = poly.corners[(k + n - 1) % n];
+        let despues_p = poly.corners[(k + 1) % n];
+        let e1 = (antes_p - p_r.coords).coords.normalize();
+        let e2 = (despues_p - p_r.coords).coords.normalize();
         let suma = e1 + e2;
         let d = if suma.norm() <= tolerance {
             Vector2::new(-e1.y, e1.x)
         } else {
-            -suma.normalize() // el reflejo se abre al OTRO lado de la bisectriz interior
+            -suma.normalize()
         };
 
-        // El ancla va DENTRO de la arista de `r`, a distancia δ, no en la propia
-        // hoja: colgarle el stub a `r` la dejaría con grado 2 y dejaría de ser
-        // hoja, y entonces las posiciones y las hojas descuadran —medido: «14
-        // posiciones para 13 hojas»—. Es el mismo recurso que ya usa
-        // `boundary_stub_in_edge`.
-        //
-        // Y δ no es un detalle de implementación: al meter el ancla dentro, el
-        // camino s→u pierde δ y el camino s→r lo gana, así que la constante de
-        // la hipérbola pasa a `scale·(d_T(r,u) − 2δ)`. Es el grado de libertad
-        // de más que Lang cuenta en §5.2.
-        let Some((arista_r, largo_r)) = edges
-            .iter()
-            .enumerate()
-            .find(|(_, e)| e.a == r || e.b == r)
-            .map(|(idx, e)| (idx, e.length))
-        else {
-            return Err(DesignError::NoFractureForReflexVertex { x: p_r.x, y: p_r.y });
+        let candidatas: Vec<(usize, NodeId, NodeId, f64)> = {
+            let mut v: Vec<_> = edges
+                .iter()
+                .enumerate()
+                .map(|(idx, e)| (idx, e.a, e.b, e.length))
+                .collect();
+            // La arista de la hoja reflejo primero: es la que reparte su ángulo.
+            v.sort_by_key(|(_, a, b, _)| usize::from(*a != r && *b != r));
+            v
         };
 
-        let mut mejor: Option<(f64, f64, f64, Point2<f64>)> = None;
-        for paso in 1..8usize {
-            let delta = largo_r * paso as f64 / 8.0;
-            for j in 0..n {
-                if j == k || j == (k + n - 1) % n || j == (k + 1) % n {
-                    continue;
-                }
-                let p_u = poly.corners[j];
-                let Ok(dtu) = actual.path_length(r, poly.nodes[j]) else {
-                    continue;
-                };
-                let c = scale * (dtu - 2.0 * delta);
-                if c <= tolerance {
-                    continue;
-                }
-                let w = p_r - p_u.coords;
-                let big_d = w.coords.norm();
-                let den = 2.0 * (d.dot(&w.coords) - c);
-                if den.abs() <= tolerance {
-                    continue;
-                }
-                let t = (c * c - big_d * big_d) / den;
-                // `t` es la distancia en PAPEL de la hoja reflejo al stub, y el
-                // stub cuelga del ancla: su longitud de árbol es t/scale − δ.
-                let largo = t / scale - delta;
-                if t <= tolerance || largo <= tolerance {
-                    continue;
-                }
-                let p_s = p_r + d * t;
-                if p_s.x < -tolerance
-                    || p_s.y < -tolerance
-                    || p_s.x > paper_size + tolerance
-                    || p_s.y > paper_size + tolerance
-                {
-                    continue;
-                }
-                // La CONDICIÓN DE ÁRBOL con todas las demás hojas, que la
-                // construcción no garantiza: solo fuerza las dos igualdades, con
-                // `r` y con `u`. Todo camino desde `r` pasa por el ancla —`r` es
-                // hoja—, así que `d_T(s, j) = largo + d_T(r, j) − δ`.
-                let cabe = actual.leaves().iter().enumerate().all(|(idx, &hoja)| {
-                    let Some(p_j) = new_positions.get(idx) else {
-                        return true;
-                    };
-                    match actual.path_length(r, hoja) {
-                        Ok(drj) => {
-                            let exigido = scale * (largo + drj - delta);
-                            (p_s - p_j.coords).coords.norm() >= exigido - tolerance
+        let vertices: Vec<(Point2<f64>, NodeId)> = (0..n)
+            .map(|idx| (poly.corners[idx], poly.nodes[idx]))
+            .collect();
+
+        let mut encontrado: Option<(usize, Point2<f64>, f64, f64)> = None;
+        'busqueda: for (idx_arista, ua, ub, largo_arista) in &candidatas {
+            if *largo_arista <= tolerance {
+                continue;
+            }
+            for a in 0..n {
+                for b in (a + 1)..n {
+                    for c in (b + 1)..n {
+                        for e in (c + 1)..n {
+                            let cuatro = [
+                                vertices[a],
+                                vertices[b],
+                                vertices[c],
+                                vertices[e],
+                            ];
+                            // La semilla: sobre la bisectriz, a media arista.
+                            let t0 = largo_arista.mul_add(0.5, 0.0) * scale;
+                            let semilla = (
+                                p_r.x + d.x * t0.max(tolerance),
+                                p_r.y + d.y * t0.max(tolerance),
+                                largo_arista * 0.5,
+                                largo_arista * 0.5,
+                            );
+                            let Some((p_s, lm, dm)) = newton_stub(
+                                &actual,
+                                &cuatro,
+                                *ua,
+                                *ub,
+                                *largo_arista,
+                                scale,
+                                semilla,
+                                tolerance,
+                            ) else {
+                                continue;
+                            };
+                            if p_s.x < -tolerance
+                                || p_s.y < -tolerance
+                                || p_s.x > paper_size + tolerance
+                                || p_s.y > paper_size + tolerance
+                            {
+                                continue;
+                            }
+                            // La CONDICIÓN DE ÁRBOL con todas las demás hojas:
+                            // el sistema solo fuerza las cuatro igualdades.
+                            let cabe = actual.leaves().iter().enumerate().all(|(li, &hoja)| {
+                                let Some(p_j) = new_positions.get(li) else {
+                                    return true;
+                                };
+                                let (Ok(la), Ok(lb)) =
+                                    (actual.path_length(hoja, *ua), actual.path_length(hoja, *ub))
+                                else {
+                                    return false;
+                                };
+                                let base = if (lb - la - largo_arista).abs() <= tolerance {
+                                    la + dm
+                                } else {
+                                    lb + largo_arista - dm
+                                };
+                                (p_s - p_j.coords).coords.norm() >= scale * (base + lm) - tolerance
+                            });
+                            if !cabe {
+                                continue;
+                            }
+                            encontrado = Some((*idx_arista, p_s, lm, dm));
+                            break 'busqueda;
                         }
-                        Err(_) => false,
                     }
-                });
-                if !cabe {
-                    continue;
-                }
-                if mejor.is_none_or(|(bt, _, _, _)| t < bt) {
-                    mejor = Some((t, largo, delta, p_s));
                 }
             }
         }
 
-        let Some((_, largo, delta, p_s)) = mejor else {
+        let Some((idx_arista, p_s, largo, delta)) = encontrado else {
             return Err(DesignError::NoFractureForReflexVertex {
                 x: p_r.x,
                 y: p_r.y,
             });
         };
-        // Partir la arista de `r` en el ancla, y colgar de ahí.
-        let e = edges.swap_remove(arista_r);
-        let otro = if e.a == r { e.b } else { e.a };
+        let arista_r = idx_arista;
+        // Partir la arista candidata en el ancla, y colgar de ahí.
+        let arista = edges.swap_remove(arista_r);
         let medio = next_id;
         next_id += 1;
-        edges.push(crate::tree::TreeEdge::new(r, medio, delta));
-        edges.push(crate::tree::TreeEdge::new(medio, otro, e.length - delta));
+        edges.push(crate::tree::TreeEdge::new(arista.a, medio, delta));
+        edges.push(crate::tree::TreeEdge::new(medio, arista.b, arista.length - delta));
         edges.push(crate::tree::TreeEdge::new(medio, next_id, largo));
         new_positions.push(p_s);
         next_id += 1;
@@ -2494,4 +2515,151 @@ fn first_reflex(
         }
     }
     None
+}
+
+/// Iteraciones de Newton-Raphson para el stub de la fractura.
+pub const MAX_NEWTON_STEPS: usize = 64;
+
+/// El sistema 4×4 de la fractura, resuelto por NEWTON-RAPHSON.
+///
+/// Lang (SoCG 1996 §6.1, verbatim): «active polygons can be fractured into
+/// smaller polygons by adding a stub to the subtree of size, length, and
+/// location that create four active paths. In this case, we have four equalities
+/// with four unknowns (the x and y coordinates of the new node, the length of
+/// the stub, and the distance between the point of attachment and the nearest
+/// node), **which may be solved by Newton-Raphson or equivalent algorithm**».
+///
+/// Nótese el contraste, que Lang subraya: la molécula universal SÍ tiene forma
+/// cerrada —el inset sale de una cuadrática—, la fractura NO. Con dos caminos
+/// activos el stub cae sobre una hipérbola y eso sí se resuelve en cerrado, pero
+/// **dos no bastan**: un nodo con dos caminos parte el polígono en 2 y el sector
+/// reflejo queda entero dentro de uno. Con cuatro se parte en 4, y cada trozo
+/// recibe solo una parte del ángulo (Lang §5.2: «Adding a vertex to the interior
+/// of an order-N polygon with four active paths creates four new polygons»).
+///
+/// # Las ecuaciones
+///
+/// Incógnitas `(x, y, lm, dm)`: posición del stub, su longitud, y a qué
+/// distancia del nodo `ua` sale de la arista `eab`. Para cada uno de los cuatro
+/// vértices `ui` elegidos, la condición de camino activo es
+///
+/// ```text
+/// F_i = scale·(dist_arbol(ui, ancla) + lm) − |ui − um| = 0
+/// ```
+///
+/// y `dist_arbol(ui, ancla)` vale `L(ui,ua) + dm` si `ui` cuelga del lado de
+/// `ua`, o `L(ui,ub) + (len − dm)` si cuelga del otro. Ese cambio de signo en
+/// `dm` es lo que ODS (A.7) exige que esté representado en las cuatro
+/// ecuaciones: sin vértices a ambos lados el stub no reparte nada.
+///
+/// El jacobiano es inmediato:
+///
+/// ```text
+/// ∂F_i/∂x  = (ui,x − x) / |ui − um|
+/// ∂F_i/∂y  = (ui,y − y) / |ui − um|
+/// ∂F_i/∂lm = scale
+/// ∂F_i/∂dm = ± scale
+/// ```
+#[allow(clippy::too_many_arguments)]
+fn newton_stub(
+    tree: &Tree,
+    objetivo: &[(Point2<f64>, NodeId)],
+    ua: NodeId,
+    ub: NodeId,
+    largo_arista: f64,
+    scale: f64,
+    inicial: (f64, f64, f64, f64),
+    tolerance: f64,
+) -> Option<(Point2<f64>, f64, f64)> {
+    // De qué lado de la arista cuelga cada vértice, y su distancia al nodo de
+    // ese lado. En un árbol, `ui` está del lado de `ua` exactamente cuando
+    // `L(ui,ub) = L(ui,ua) + len`.
+    let mut lados: Vec<(f64, f64)> = Vec::with_capacity(objetivo.len());
+    for (_, nodo) in objetivo {
+        let la = tree.path_length(*nodo, ua).ok()?;
+        let lb = tree.path_length(*nodo, ub).ok()?;
+        if (lb - la - largo_arista).abs() <= tolerance {
+            lados.push((la, 1.0)); // lado de `ua`: la distancia crece con dm
+        } else if (la - lb - largo_arista).abs() <= tolerance {
+            lados.push((lb + largo_arista, -1.0)); // lado de `ub`
+        } else {
+            return None; // la arista no está en el camino: combinación inválida
+        }
+    }
+    // ODS A.7: «both signs of dm must be represented among the four equations».
+    if !(lados.iter().any(|(_, s)| *s > 0.0) && lados.iter().any(|(_, s)| *s < 0.0)) {
+        return None;
+    }
+
+    let (mut x, mut y, mut lm, mut dm) = inicial;
+    for _ in 0..MAX_NEWTON_STEPS {
+        let mut f = [0.0_f64; 4];
+        let mut j = [[0.0_f64; 4]; 4];
+        for (i, ((p, _), (base, signo))) in objetivo.iter().zip(lados.iter()).enumerate() {
+            let dx = p.x - x;
+            let dy = p.y - y;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist <= tolerance {
+                return None; // el stub encima de un vértice no es un stub
+            }
+            f[i] = scale * (base + signo * dm + lm) - dist;
+            j[i][0] = dx / dist;
+            j[i][1] = dy / dist;
+            j[i][2] = scale;
+            j[i][3] = scale * signo;
+        }
+        if f.iter().all(|v| v.abs() <= tolerance) {
+            let dentro = dm > tolerance
+                && dm < largo_arista - tolerance
+                && lm > tolerance
+                && x.is_finite()
+                && y.is_finite();
+            return dentro.then_some((Point2::new(x, y), lm, dm));
+        }
+        let paso = resolver_4x4(&j, &f)?;
+        x -= paso[0];
+        y -= paso[1];
+        lm -= paso[2];
+        dm -= paso[3];
+        if !(x.is_finite() && y.is_finite() && lm.is_finite() && dm.is_finite()) {
+            return None;
+        }
+    }
+    None
+}
+
+/// Eliminación gaussiana con pivoteo parcial para el paso de Newton.
+fn resolver_4x4(a: &[[f64; 4]; 4], b: &[f64; 4]) -> Option<[f64; 4]> {
+    let mut m = [[0.0_f64; 5]; 4];
+    for i in 0..4 {
+        m[i][..4].copy_from_slice(&a[i]);
+        m[i][4] = b[i];
+    }
+    for col in 0..4 {
+        let pivote = (col..4).max_by(|&r, &s| m[r][col].abs().total_cmp(&m[s][col].abs()))?;
+        if m[pivote][col].abs() < 1e-12 {
+            return None; // jacobiano singular: esa combinación no determina nada
+        }
+        m.swap(col, pivote);
+        for fila in (col + 1)..4 {
+            let factor = m[fila][col] / m[col][col];
+            let (arriba, abajo) = m.split_at_mut(fila);
+            for (destino, origen) in abajo[0]
+                .iter_mut()
+                .zip(arriba[col].iter())
+                .skip(col)
+            {
+                *destino -= factor * origen;
+            }
+        }
+    }
+    let mut x = [0.0_f64; 4];
+    for fila in (0..4).rev() {
+        let mut suma = m[fila][4];
+        for k in (fila + 1)..4 {
+            suma -= m[fila][k] * x[k];
+        }
+        x[fila] = suma / m[fila][fila];
+    }
+    Some(x)
 }
