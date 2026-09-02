@@ -6,13 +6,21 @@
 //!   intercambio (ORIPA, Rabbit Ear, Origami Simulator). Export siempre
 //!   bien formado; import TOLERANTE con variantes laxas reales (coordenadas
 //!   3D, `edges_assignment` en minúscula, sin caras, "U" de no-asignada).
-//! - [`svg`] — export del patrón como SVG autocontenido (colores por
-//!   asignación, mismo convenio visual que el editor).
+//! - [`style`] — el convenio visual de los exports, en los dos medios en que
+//!   la comunidad publica un CP: `Color` (la leyenda de ORIPA, calcada) y
+//!   `Print` (todo negro, montaña sólida y valle discontinuo, que sobrevive a
+//!   una impresora B/N). Lo comparten SVG, PDF e imagen.
+//! - [`svg`] — export del patrón como SVG autocontenido.
+//! - [`pdf`] — export imprimible: página, márgenes, leyenda y la ESCALA física
+//!   declarada, sin la cual un patrón no se puede plegar. Escrito a mano, sin
+//!   dependencias (ver el módulo).
 //! - [`project`] — el archivo de proyecto `.origami`: documento completo
 //!   (capas/grupos/guías/referencias) + metadatos + preferencias de vista.
 //!   La carga re-valida SIEMPRE la integridad (`check_integrity`): un
 //!   archivo editado a mano jamás cuela invariantes rotos.
 
 pub mod fold;
+pub mod pdf;
 pub mod project;
+pub mod style;
 pub mod svg;
