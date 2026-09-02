@@ -25,6 +25,7 @@ use crate::editor_ui::{
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
 use editor_core::document::EditorDocument;
+use formats::style::ExportProfile;
 
 /// Clave/nombre del autoguardado en cada plataforma.
 #[cfg(target_arch = "wasm32")]
@@ -43,7 +44,13 @@ pub enum FileAction {
     SaveProject,
     ImportFold,
     ExportFold,
-    ExportSvg,
+    // Los tres exports del PATRÓN llevan el perfil en la propia acción, no en
+    // una preferencia del documento: color o impresión depende de a dónde va el
+    // archivo —a la pantalla de otro origamista o a una láser en blanco y
+    // negro—, y eso se decide al exportar. Ver `formats::style`.
+    ExportSvg(ExportProfile),
+    ExportPdf(ExportProfile),
+    ExportPng(ExportProfile),
 }
 
 #[derive(Resource, Default)]
@@ -82,7 +89,14 @@ pub struct FileStatusRes(pub Option<String>);
 mod platform {
     use super::AUTOSAVE_FILE;
 
-    pub fn save_text(suggested: &str, ext: &str, content: &str) -> Result<bool, String> {
+    /// Guarda BYTES. Es la primitiva: el PDF y el PNG son binarios, y el texto
+    /// no es más que un caso particular suyo.
+    pub fn save_bytes(
+        suggested: &str,
+        ext: &str,
+        _mime: &str,
+        content: &[u8],
+    ) -> Result<bool, String> {
         let Some(path) = rfd::FileDialog::new()
             .set_file_name(suggested)
             .add_filter(ext, &[ext])
@@ -92,6 +106,10 @@ mod platform {
         };
         std::fs::write(&path, content).map_err(|e| e.to_string())?;
         Ok(true)
+    }
+
+    pub fn save_text(suggested: &str, ext: &str, content: &str) -> Result<bool, String> {
+        save_bytes(suggested, ext, "text/plain", content.as_bytes())
     }
 
     pub fn open_text(ext: &str) -> Result<Option<String>, String> {
@@ -124,13 +142,27 @@ mod platform {
     }
 
     /// Descarga vía Blob + anchor: el "guardar como" del navegador.
-    pub fn save_text(suggested: &str, _ext: &str, content: &str) -> Result<bool, String> {
+    ///
+    /// Toma BYTES y construye el Blob sobre un `Uint8Array`, NUNCA sobre un
+    /// literal de texto. La diferencia no es cosmética: un `Blob` creado desde
+    /// un `JsValue::from_str` trata el contenido como UTF-16 y lo re-codifica a
+    /// UTF-8 al serializar, lo que CORROMPE en silencio cualquier binario — el
+    /// PDF perdería el comentario de cabecera y todos los offsets de su xref, y
+    /// el PNG dejaría de decodificar. Con texto puro daba igual; con PDF y PNG,
+    /// no.
+    pub fn save_bytes(
+        suggested: &str,
+        _ext: &str,
+        mime: &str,
+        content: &[u8],
+    ) -> Result<bool, String> {
         let window = web_sys::window().ok_or("sin window")?;
         let document = window.document().ok_or("sin document")?;
-        let parts = js_sys::Array::of1(&wasm_bindgen::JsValue::from_str(content));
+        let array = js_sys::Uint8Array::from(content);
+        let parts = js_sys::Array::of1(&array.into());
         let bag = web_sys::BlobPropertyBag::new();
-        bag.set_type("application/octet-stream");
-        let blob = web_sys::Blob::new_with_str_sequence_and_options(&parts, &bag)
+        bag.set_type(mime);
+        let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
             .map_err(|_| "no se pudo crear el Blob")?;
         let url = web_sys::Url::create_object_url_with_blob(&blob)
             .map_err(|_| "no se pudo crear la URL")?;
@@ -144,6 +176,10 @@ mod platform {
         anchor.click();
         let _ = web_sys::Url::revoke_object_url(&url);
         Ok(true)
+    }
+
+    pub fn save_text(suggested: &str, ext: &str, content: &str) -> Result<bool, String> {
+        save_bytes(suggested, ext, "text/plain;charset=utf-8", content.as_bytes())
     }
 
     /// En wasm no hay diálogo síncrono de apertura: el camino es la ventana
@@ -260,12 +296,41 @@ pub fn handle_file_actions(
             }
             Err(e) => done(&mut status, &format!("el trazado no planariza: {e}")),
         },
-        FileAction::ExportSvg => {
-            let svg = formats::svg::to_svg(&document.0);
-            match platform::save_text("patron.svg", "svg", &svg) {
+        // El nombre sugerido lleva el perfil: exportar el mismo patrón en color
+        // y en impresión NO debe pisar un archivo con el otro.
+        FileAction::ExportSvg(profile) => {
+            let svg = formats::svg::to_svg_with(&document.0, profile);
+            let name = format!("patron-{}.svg", profile.label());
+            match platform::save_bytes(&name, "svg", "image/svg+xml", svg.as_bytes()) {
                 Ok(true) => done(&mut status, "SVG exportado"),
                 Ok(false) => {}
                 Err(e) => done(&mut status, &format!("no se pudo exportar: {e}")),
+            }
+        }
+        FileAction::ExportPdf(profile) => {
+            let pdf = formats::pdf::to_pdf(
+                &document.0,
+                &formats::pdf::PdfOptions { profile, ..Default::default() },
+            );
+            let name = format!("patron-{}.pdf", profile.label());
+            match platform::save_bytes(&name, "pdf", "application/pdf", &pdf) {
+                Ok(true) => done(&mut status, "PDF exportado (imprimir al 100 %)"),
+                Ok(false) => {}
+                Err(e) => done(&mut status, &format!("no se pudo exportar: {e}")),
+            }
+        }
+        FileAction::ExportPng(profile) => {
+            let opts = formats::raster::RasterOptions { profile, ..Default::default() };
+            match formats::raster::to_png(&document.0, &opts) {
+                Ok(png) => {
+                    let name = format!("patron-{}.png", profile.label());
+                    match platform::save_bytes(&name, "png", "image/png", &png) {
+                        Ok(true) => done(&mut status, "imagen exportada"),
+                        Ok(false) => {}
+                        Err(e) => done(&mut status, &format!("no se pudo exportar: {e}")),
+                    }
+                }
+                Err(e) => done(&mut status, &format!("no se pudo rasterizar: {e}")),
             }
         }
         FileAction::OpenProject | FileAction::ImportFold => {

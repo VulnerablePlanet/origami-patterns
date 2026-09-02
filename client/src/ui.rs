@@ -245,6 +245,33 @@ pub fn publish_hover(
 /// una sola fila para maximizar el área de papel. La IA y los presets viven en
 /// el menú «IA» (ceden pantalla al papel); el catálogo de acciones y su
 /// superficie primaria son de `ui_panel` (un camino por acción, contrato 4.4).
+/// Submenú de un export del patrón: un ítem por perfil visual.
+///
+/// La elección se hace AQUÍ y no en una preferencia del documento porque el
+/// convenio depende del destino del archivo, no del patrón: «Color» es la
+/// leyenda de ORIPA, que es lo que otro origamista y otro software esperan ver;
+/// «Impresión» va todo en negro con el valle discontinuo, que es lo único que
+/// sobrevive a una láser en blanco y negro. Ver `formats::style`.
+fn export_menu(
+    ui: &mut egui::Ui,
+    file_action: &mut crate::file_io::FileActionRes,
+    label: &str,
+    make: fn(formats::style::ExportProfile) -> crate::file_io::FileAction,
+) {
+    use formats::style::ExportProfile;
+    ui.menu_button(label, |ui| {
+        for (profile, text) in [
+            (ExportProfile::Color, "Color — convenio ORIPA"),
+            (ExportProfile::Print, "Impresión — blanco y negro"),
+        ] {
+            if ui.button(text).clicked() {
+                file_action.0 = Some(make(profile));
+                ui.close();
+            }
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn top_bar(
     ctx: &egui::Context,
@@ -271,19 +298,28 @@ fn top_bar(
             // Archivo (6.5): deja la acción pendiente; el I/O lo ejecuta
             // `file_io::handle_file_actions` en Update.
             ui.menu_button("Archivo", |ui| {
-                let mut item = |ui: &mut egui::Ui, label: &str, action: FileAction| {
-                    if ui.button(label).clicked() {
-                        file_action.0 = Some(action);
-                        ui.close();
-                    }
-                };
-                item(ui, "Nuevo proyecto", FileAction::NewProject);
-                item(ui, "Abrir proyecto…", FileAction::OpenProject);
-                item(ui, "Guardar proyecto…", FileAction::SaveProject);
+                // El bloque acota el préstamo de `file_action` que toma la
+                // clausura; los exports de abajo lo necesitan otra vez.
+                {
+                    let mut item = |ui: &mut egui::Ui, label: &str, action: FileAction| {
+                        if ui.button(label).clicked() {
+                            file_action.0 = Some(action);
+                            ui.close();
+                        }
+                    };
+                    item(ui, "Nuevo proyecto", FileAction::NewProject);
+                    item(ui, "Abrir proyecto…", FileAction::OpenProject);
+                    item(ui, "Guardar proyecto…", FileAction::SaveProject);
+                    ui.separator();
+                    item(ui, "Importar FOLD…", FileAction::ImportFold);
+                    item(ui, "Exportar FOLD…", FileAction::ExportFold);
+                }
                 ui.separator();
-                item(ui, "Importar FOLD…", FileAction::ImportFold);
-                item(ui, "Exportar FOLD…", FileAction::ExportFold);
-                item(ui, "Exportar SVG…", FileAction::ExportSvg);
+                // Los tres exports del PATRÓN piden perfil, porque el convenio
+                // depende del destino del archivo (ver `formats::style`).
+                export_menu(ui, file_action, "Exportar PDF", FileAction::ExportPdf);
+                export_menu(ui, file_action, "Exportar imagen PNG", FileAction::ExportPng);
+                export_menu(ui, file_action, "Exportar SVG", FileAction::ExportSvg);
             });
             // Insertar (6.8): generadores paramétricos.
             crate::generators_ui::insert_menu(ui, generator);
