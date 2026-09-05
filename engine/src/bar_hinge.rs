@@ -1201,23 +1201,59 @@ fn multi_dof_trajectory(
     if p == 0 {
         return None;
     }
-    // TOPE DE TAMAÑO, y no es prudencia: es una regresión medida.
+    // PUERTA POR MOTIVO, antes que por tamaño.
+    //
+    // Un patrón con CRUCES DE RECTAS no tiene plegado rígido que activar todas
+    // sus creases: por ahí solo sale el pliegue simple (medido en
+    // [`straight_cross_vertices`]). Este bucle lo va a descubrir gastando el
+    // presupuesto entero, y `physics::rigid_trajectory` va a rechazar el
+    // resultado igual. Preguntarlo primero cuesta un recorrido de vértices.
+    //
+    // Lo MEDIDO sobre los waterbomb del editor, en release nativo — el tiempo
+    // que se tiraba y lo que salía de tirarlo:
+    //
+    // | patrón | cruces | coste  | doblados | veredicto de la guarda |
+    // |--------|--------|--------|----------|------------------------|
+    // | 2×2    | 4      | 54 ms  | 12 de 20 | rechazado              |
+    // | 3×3    | 9      | 485 ms | 30 de 48 | rechazado              |
+    // | 4×4    | 16     | 2279 ms| 56 de 88 | rechazado              |
+    //
+    // Ninguno llega al 80 % que la guarda exige, y no por falta de presupuesto:
+    // los cruces fijan esas creases. Con la puerta puesta, los tres salen en
+    // 0 ms con el mismo resultado.
+    if !straight_cross_vertices(cp).is_empty() {
+        return None;
+    }
+
+    // TOPE DE COSTE, y sobre la magnitud que de verdad lo gobierna.
     //
     // Este bucle hace `continuation_steps × max_newton_iterations` iteraciones y
-    // cada una calcula un Jacobiano por diferencias finitas (2·p evaluaciones
-    // del cierre de lazos) y un SVD. El coste crece deprisa: sobre los waterbomb
-    // del editor, en release NATIVO, 0.3 s el 2×2, 1.8 s el 3×3, 7.7 s el 4×4 y
-    // **76 s el 6×6**. En wasm eso agota la memoria del módulo y el navegador
-    // aborta con «memory access out of bounds».
+    // cada una calcula un Jacobiano `3·vi × p` por diferencias finitas (2·p
+    // evaluaciones del cierre) y su SVD. O sea que el coste va con **p × vi**,
+    // no con `p` a secas.
     //
-    // Y lo peor: ese trabajo se tiraba. `physics::rigid_trajectory` rechaza
-    // igualmente estas trayectorias porque doblan el 60 % de las creases y su
-    // guarda exige el 80 %. Se pagaban 76 segundos por nada.
+    // Antes el tope era `p > 24`, y esa diferencia no es académica: un acordeón
+    // de 29 pliegues tiene CERO vértices interiores —su Jacobiano no tiene
+    // filas, resolverlo cuesta 1 ms y pliega 29 de 29— y el tope por tamaño lo
+    // rechazaba con `NotSingleDof { detected: 29 }`. Se castigaba por grande a un
+    // patrón cuyo coste es literalmente nulo.
     //
-    // El tope deja pasar lo que de verdad se aprovecha —el acordeón, que pliega
-    // entero y gana el 0.17 % de deformación que le quedaba— y corta antes de
-    // empezar lo que no.
-    if p > MULTI_DOF_MAX_CREASES {
+    // Medido, `p × vi` contra el tiempo:
+    //
+    // | patrón           | p  | vi | p×vi | coste   |
+    // |------------------|----|----|------|---------|
+    // | acordeón 30/8/40 | 29 | 0  | 0    | 1 ms    |
+    // | tree_star 8      | 14 | 1  | 14   | 52 ms   |
+    // | waterbomb 2×2    | 20 | 5  | 100  | 54 ms   |
+    // | waterbomb 3×3    | 48 | 13 | 624  | 485 ms  |
+    // | waterbomb 4×4    | 88 | 25 | 2200 | 2279 ms |
+    //
+    // El presupuesto queda en 250, que acota el coste nativo a unos 200 ms. Es
+    // holgado para todo lo que hoy se aprovecha —el mayor de los aceptados por
+    // este camino es un tree_star con 14— y sigue siendo la red que impedía que
+    // wasm abortara con «memory access out of bounds». Con la puerta por motivo
+    // delante, además, ya casi nunca es esto lo que corta.
+    if p * interior.len() > MULTI_DOF_MAX_JACOBIAN {
         return None;
     }
     let objetivo: Vec<f64> = fold_creases
@@ -1294,13 +1330,17 @@ fn multi_dof_trajectory(
     Some(recorrido)
 }
 
+/// Tope de TAMAÑO DEL JACOBIANO (`creases plegables × vértices interiores`) para
+/// intentar el camino de varios GDL.
+///
+/// Sustituye a un tope por número de creases a secas, que castigaba por grande a
+/// un acordeón de 29 pliegues cuyo Jacobiano no tiene ni una fila. Ver
+/// [`multi_dof_trajectory`] para las medidas.
+const MULTI_DOF_MAX_JACOBIAN: usize = 250;
+
 /// Cuándo se da por asentado un paso del recorrido de varios GDL: cuando el
 /// movimiento hacia el objetivo se agota, no cuando se alcanza (casi nunca se
 /// alcanza, ver [`multi_dof_trajectory`]).
-/// Tope de creases plegables para intentar el camino de varios GDL. Ver
-/// [`multi_dof_trajectory`] para el coste medido que lo motiva.
-const MULTI_DOF_MAX_CREASES: usize = 24;
-
 const MULTI_DOF_SETTLE: f64 = 1e-9;
 
 /// Residuo de cierre máximo que se acepta en un paso del recorrido de varios

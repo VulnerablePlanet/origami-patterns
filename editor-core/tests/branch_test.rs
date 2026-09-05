@@ -188,3 +188,36 @@ fn el_waterbomb_cae_a_fisica_por_un_motivo_con_nombre() {
         );
     }
 }
+
+/// GARANTIZA que el camino de varios GDL no rechace por GRANDE lo que es
+/// BARATO.
+///
+/// El tope era `creases plegables > 24`, y un acordeón de 29 pliegues no pasaba
+/// — cuando ese patrón no tiene ni un vértice interior, o sea que su Jacobiano
+/// no tiene filas y resolverlo cuesta 1 ms. Salía `NotSingleDof { detected: 29 }`
+/// y el visor lo plegaba por física, pudiendo plegarlo exacto.
+///
+/// El tope ahora es sobre `p × vértices interiores`, que es la magnitud que
+/// gobierna el coste de verdad. Ver `bar_hinge::multi_dof_trajectory`.
+#[test]
+fn un_patron_grande_pero_barato_no_se_rechaza_por_tamano() {
+    let cp = cp_de(generators::accordion(30, 8, 40, 0.3));
+    let plegables = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
+    assert!(
+        plegables > 24,
+        "el caso debe superar el tope viejo para que el test muerda; tiene {plegables}"
+    );
+    assert_eq!(
+        cp.interior_vertices().count(),
+        0,
+        "y debe ser de los baratos: sin vértices interiores no hay lazos que cerrar"
+    );
+    let angulos = cierre_final(&cp);
+    let mayor = angulos.iter().map(|(a, _)| a.abs()).fold(0.0_f64, f64::max);
+    let doblados = angulos.iter().filter(|(a, _)| a.abs() >= DOBLADO * mayor).count();
+    assert_eq!(
+        doblados,
+        angulos.len(),
+        "el acordeón de {plegables} pliegues debe doblarlos todos, y dobla {doblados}"
+    );
+}
