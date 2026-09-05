@@ -797,7 +797,7 @@ fn infeasible_step_leaves_geometry_intact() {
     let proposed = two_triangle_positions(-1.0); // tunneling
 
     let params = CcdParams {
-        gap_ratio: 1e-3,
+        contact_gap: 1e-3,
         max_iterations: 1,
     };
     let outcome = advance_with_ccd(&mut state, &mesh, &proposed, &params, 0.9);

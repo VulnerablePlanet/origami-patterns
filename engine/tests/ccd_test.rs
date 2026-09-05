@@ -158,7 +158,7 @@ fn budget_exhaustion_is_indeterminate_never_safe() {
     // ser Indeterminate, JAMÁS Safe (frenar/ refinar, nunca mentir "seguro").
     let (a, b, c) = (p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0));
     let params = CcdParams {
-        gap_ratio: 1e-3,
+        contact_gap: 1e-3,
         max_iterations: 1,
     };
     let res = vertex_face_toi(
@@ -176,7 +176,7 @@ fn budget_exhaustion_is_indeterminate_never_safe() {
 
     // Con presupuesto amplio, el MISMO caso sí concluye en colisión.
     let ample = CcdParams {
-        gap_ratio: 1e-3,
+        contact_gap: 1e-3,
         max_iterations: 1000,
     };
     assert!(matches!(

@@ -12,7 +12,10 @@
 //! aristas de las caras del CP — la derivación determinista natural —, sin
 //! reimplementar geometría.
 
-use crate::ccd::{collision_mesh, first_time_of_impact, CcdParams, CcdResult, CollisionMesh};
+use crate::ccd::{
+    active_contacts, collision_mesh, first_time_of_impact, CcdParams, CcdResult, CollisionMesh,
+    Contact, ContactKind,
+};
 use crate::cp::{CreasePattern, VertexId};
 use nalgebra::{Point3, Vector3};
 use std::collections::BTreeSet;
@@ -294,6 +297,46 @@ impl Default for Material {
 /// Por debajo el papel se DESGARRA; por encima deja de DOBLAR. El punto bueno
 /// está en 0.8–1.2 y los dos patrones coinciden.
 pub const CANONICAL_PAPER_LENGTH: f64 = 1.0;
+
+/// Grosor del papel como fracción de su longitud característica.
+///
+/// Un folio real mide 0.1 mm sobre 210 mm de lado: 5e-4. Se toma 4e-3, casi un
+/// orden de magnitud más, y a propósito — el grosor aquí no modela una hoja
+/// concreta sino la distancia a la que dos capas dejan de poder acercarse, y con
+/// pasos de simulación finitos hace falta margen para que el constraint pueda
+/// corregir antes de que la CCD tenga que frenar. Por debajo de ~1e-3 el margen
+/// se come el redondeo del `f64` en patrones de muchas caras.
+const PAPER_THICKNESS_RATIO: f64 = 4e-3;
+
+/// Umbral de contacto de la CCD como fracción de la longitud característica.
+///
+/// Va POR DEBAJO del grosor ([`PAPER_THICKNESS_RATIO`]), y esa jerarquía es la
+/// decisión de diseño: **el contacto lo resuelve el constraint, la CCD es la red
+/// de seguridad**. Si los dos umbrales coincidieran, las capas se quedarían
+/// posadas justo sobre el umbral de la CCD y ésta devolvería `toi = 0` en todo
+/// paso — el papel congelado, que es el fallo que S2 viene a quitar. Con la CCD
+/// a la cuarta parte del grosor, el constraint mantiene las capas a 4·g y la CCD
+/// solo interviene cuando algo se le escapa.
+const CCD_CONTACT_RATIO: f64 = 1e-3;
+
+/// Grosor del papel para un papel cuya barra media mide `l`.
+///
+/// Escala con el papel por el mismo motivo que [`Material::for_paper_of_size`]:
+/// sin esto, el mismo dibujo hecho grande y hecho pequeño contactaría distinto.
+pub fn contact_thickness_for(l: f64) -> f64 {
+    if !l.is_finite() || l <= 0.0 {
+        return PAPER_THICKNESS_RATIO * CANONICAL_PAPER_LENGTH;
+    }
+    PAPER_THICKNESS_RATIO * l
+}
+
+/// Umbral de contacto de la CCD para un papel cuya barra media mide `l`.
+pub fn ccd_contact_gap_for(l: f64) -> f64 {
+    if !l.is_finite() || l <= 0.0 {
+        return CCD_CONTACT_RATIO * CANONICAL_PAPER_LENGTH;
+    }
+    CCD_CONTACT_RATIO * l
+}
 
 impl Material {
     /// Las mismas constantes, dichas para un papel cuya barra media mide `l`.
@@ -726,6 +769,40 @@ pub fn xpbd_step_scaled(
     pinned: &[bool],
     fold_scale: f64,
 ) {
+    xpbd_step_with_contacts(state, hinges, mat, params, pinned, fold_scale, &[], 0.0);
+}
+
+/// Como [`xpbd_step_scaled`], pero resolviendo además los CONTACTOS: cada par de
+/// [`Contact`] se proyecta a una separación de al menos `thickness`.
+///
+/// # Por qué el contacto entra AQUÍ y no en la CCD
+///
+/// Porque la CCD solo sabe frenar, y frenar no separa. Mientras el constraint de
+/// pliegue empuja las capas una contra otra en cada subpaso, un freno las deja
+/// posadas donde estaban y el siguiente subpaso vuelve a empujar: la separación
+/// resbala hacia cero paso a paso hasta que el papel se cruza. Medido en el
+/// recorrido de `non_rigid`: las capas llegaban a 9e-14 sobre un papel de barra
+/// 0.922 y acababan del otro lado.
+///
+/// Puesto como constraint del solver, el contacto compite en igualdad con el
+/// pliegue y con las barras dentro del mismo Gauss-Seidel, que es donde se
+/// decide el equilibrio. Es UNILATERAL —solo empuja al separar, nunca tira de
+/// vuelta— porque dos capas alejadas no se atraen.
+///
+/// El orden dentro del subpaso no es indiferente: los contactos van los ÚLTIMOS,
+/// después de barras y bisagras, para que la corrección que evita la penetración
+/// sea la que quede escrita en las posiciones que la CCD va a auditar.
+#[allow(clippy::too_many_arguments)]
+pub fn xpbd_step_with_contacts(
+    state: &mut PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+    params: &IntegratorParams,
+    pinned: &[bool],
+    fold_scale: f64,
+    contacts: &[Contact],
+    thickness: f64,
+) {
     let inv_mass: Vec<f64> = state
         .masses
         .iter()
@@ -741,7 +818,9 @@ pub fn xpbd_step_scaled(
     let h = params.dt / params.substeps.max(1) as f64;
     let keep = params.damping.clamp(0.0, 1.0);
     for _ in 0..params.substeps.max(1) {
-        xpbd_substep(state, hinges, mat, h, &inv_mass, fold_scale, keep);
+        xpbd_substep(
+            state, hinges, mat, h, &inv_mass, fold_scale, keep, contacts, thickness,
+        );
     }
 }
 
@@ -754,6 +833,8 @@ fn xpbd_substep(
     inv_mass: &[f64],
     fold_scale: f64,
     keep: f64,
+    contacts: &[Contact],
+    thickness: f64,
 ) {
     let x_prev = state.positions.clone();
     // Predicción explícita (sin fuerzas externas: x_pred = x + h·v).
@@ -784,6 +865,11 @@ fn xpbd_substep(
             HingeKind::Bending => hg.rest_angle,
         };
         solve_dihedral_to(&mut state.positions, inv_mass, hg, rest, 1.0 / hg.stiffness(mat), h);
+    }
+    // Los CONTACTOS los últimos: son la corrección que no puede quedar deshecha
+    // por otra, porque es la única que la CCD audita después.
+    for c in contacts {
+        solve_contact(&mut state.positions, inv_mass, c, thickness);
     }
     // Actualización de velocidad implícita.
     for (vel, (pos, (prev, &w))) in state
@@ -825,6 +911,66 @@ fn solve_distance(
     pos[j] += n * (w[j] * dlambda);
     pos[i] -= n * (w[i] * dlambda);
 }
+
+/// Proyecta un contacto a la separación `thickness`: constraint de distancia
+/// UNILATERAL entre las dos primitivas más cercanas del par.
+///
+/// `C = |d| − thickness`, activo solo cuando `C < 0`. El gradiente reparte la
+/// corrección entre los cuatro nodos con los pesos del punto más cercano
+/// (baricéntricos en la cara, paramétricos en la arista), y por construcción
+/// `Σ∇C = 0`: la corrección CONSERVA el momento, igual que las de barra y
+/// bisagra. Sin ese reparto el contacto empujaría el papel entero en una
+/// dirección, que es un fallo mucho más visible que el que arregla.
+///
+/// Se resuelve DURO (sin compliance): dos capas de papel no se comprimen. La
+/// compliance vive en las barras y las bisagras, que es donde hay una rigidez
+/// física que graduar.
+///
+/// El caso `|d| ≈ 0` —las primitivas exactamente encima— se SALTA: no hay
+/// dirección de separación que calcular, e inventarse una empujaría al azar. Es
+/// un estado que la CCD tiene que haber impedido; si se llega ahí, callar es
+/// mejor que mentir.
+fn solve_contact(pos: &mut [Point3<f64>], w: &[f64], c: &Contact, thickness: f64) {
+    let n = c.nodes;
+    // Punto más cercano en cada primitiva y peso de cada nodo en él.
+    let (p1, p2, grad_w) = match c.kind {
+        ContactKind::VertexFace => {
+            let bary = crate::ccd::closest_barycentric(&pos[n[0]], &pos[n[1]], &pos[n[2]], &pos[n[3]]);
+            let q = Point3::from(
+                pos[n[1]].coords * bary[0] + pos[n[2]].coords * bary[1] + pos[n[3]].coords * bary[2],
+            );
+            (pos[n[0]], q, [1.0, -bary[0], -bary[1], -bary[2]])
+        }
+        ContactKind::EdgeEdge => {
+            let (s, t) =
+                crate::ccd::closest_segment_params(&pos[n[0]], &pos[n[1]], &pos[n[2]], &pos[n[3]]);
+            let a = pos[n[0]] + (pos[n[1]] - pos[n[0]]) * s;
+            let b = pos[n[2]] + (pos[n[3]] - pos[n[2]]) * t;
+            (a, b, [1.0 - s, s, -(1.0 - t), -t])
+        }
+    };
+    let d = p1 - p2;
+    let dist = d.norm();
+    if dist <= CONTACT_DEGENERATE || dist >= thickness {
+        return; // sin dirección fiable, o ya separadas: unilateral.
+    }
+    let dir = d / dist;
+    let mut denom = 0.0;
+    for k in 0..4 {
+        denom += w[n[k]] * grad_w[k] * grad_w[k];
+    }
+    if denom == 0.0 {
+        return; // los cuatro nodos fijos: nada que corregir.
+    }
+    let dlambda = (thickness - dist) / denom;
+    for k in 0..4 {
+        pos[n[k]] += dir * (w[n[k]] * grad_w[k] * dlambda);
+    }
+}
+
+/// Separación por debajo de la cual el contacto no tiene dirección: las dos
+/// primitivas están una encima de otra y cualquier normal es inventada.
+const CONTACT_DEGENERATE: f64 = 1e-14;
 
 /// Ángulo al que se EMPUJA un pliegue: su SENTIDO, no un valor alcanzable.
 ///
@@ -1127,12 +1273,26 @@ pub fn advance_with_ccd(
         CcdResult::Collision { toi } => {
             let t = (toi * safety).clamp(0.0, 1.0);
             let old = state.positions.clone();
+            // Las POSICIONES sí se escalan enteras, y no es negociable: el `toi`
+            // se calculó para el trayecto lineal conjunto de todos los vértices,
+            // así que mover a unos más que a otros recorre un camino DISTINTO
+            // del que la CCD certificó y anula la garantía.
             for (pos, (o, p)) in state.positions.iter_mut().zip(old.iter().zip(proposed)) {
                 *pos = o + (p - o) * t;
             }
-            // Parada inelástica: se anula la velocidad (respuesta de contacto v1).
-            for v in state.velocities.iter_mut() {
-                *v = Vector3::zeros();
+            // Las VELOCIDADES no. Antes se anulaban TODAS, y ahí estaba el fallo
+            // que el usuario describía: cuando la solapa de una esquina llegaba a
+            // su tope, el papel entero perdía el impulso y los demás pliegues
+            // dejaban de avanzar. Un contacto es local; su parada inelástica
+            // también tiene que serlo.
+            //
+            // El conjunto se toma del estado YA frenado y con el umbral de la
+            // propia CCD, así que son exactamente los nodos que participan en el
+            // contacto que motivó el frenazo — ni uno más.
+            for c in active_contacts(mesh, &state.positions, params.contact_gap) {
+                for v in c.nodes {
+                    state.velocities[v] = Vector3::zeros();
+                }
             }
             StepOutcome::Partial { toi }
         }
@@ -1190,6 +1350,10 @@ pub struct PhysicsSession {
     pub material: Material,
     pub integrator: IntegratorParams,
     pub ccd: CcdParams,
+    /// Grosor del papel: separación mínima a la que el solver mantiene dos
+    /// capas. Va por encima de `ccd.contact_gap` a propósito — ver
+    /// [`CCD_CONTACT_RATIO`].
+    pub contact_thickness: f64,
     /// Fracción del `toi` que se recorre al frenar por contacto (`< 1`).
     pub safety: f64,
     /// Nodos fijos (masa infinita). Vacío = todo libre.
@@ -1339,7 +1503,8 @@ impl PhysicsSession {
         // El material entra dicho a la escala CANÓNICA y se traduce al tamaño
         // real de ESTE papel. Sin esto el mismo dibujo pliega distinto según lo
         // grande que se haya dibujado: ver [`Material::for_paper_of_size`].
-        let material = material.for_paper_of_size(characteristic_length(&state));
+        let escala = characteristic_length(&state);
+        let material = material.for_paper_of_size(escala);
         Ok(PhysicsSession {
             state,
             hinges: hinges_from_pattern(cp)?,
@@ -1353,7 +1518,13 @@ impl PhysicsSession {
                 damping: FOLD_DAMPING,
                 ..IntegratorParams::default()
             },
-            ccd: CcdParams::default(),
+            // El grosor y el umbral de la CCD son LONGITUDES, así que se
+            // traducen al tamaño de este papel igual que el material.
+            ccd: CcdParams {
+                contact_gap: ccd_contact_gap_for(escala),
+                ..CcdParams::default()
+            },
+            contact_thickness: contact_thickness_for(escala),
             safety: 0.9,
             pinned: Vec::new(),
             fold_progress: 1.0,
@@ -1618,13 +1789,20 @@ impl PhysicsSession {
     /// por su cuenta, sin tocar el mando del usuario.
     fn integrate_once(&mut self, fold_scale: f64) -> StepOutcome {
         let mut proposed = self.state.clone();
-        xpbd_step_scaled(
+        // Los contactos se buscan UNA VEZ por paso, no por subpaso: el
+        // broad-phase cuesta lo mismo que la propia CCD y las capas no cambian
+        // de vecino en un subpaso. Los pares se resuelven en todos los subpasos
+        // con su geometría recalculada, que es donde sí importa la frescura.
+        let contacts = active_contacts(&self.mesh, &self.state.positions, self.contact_thickness);
+        xpbd_step_with_contacts(
             &mut proposed,
             &self.hinges,
             &self.material,
             &self.integrator,
             &self.pinned,
             fold_scale,
+            &contacts,
+            self.contact_thickness,
         );
         let outcome = advance_with_ccd(
             &mut self.state,

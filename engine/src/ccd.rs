@@ -34,10 +34,43 @@ pub enum CcdResult {
 /// Parámetros del avance conservativo.
 #[derive(Debug, Clone, Copy)]
 pub struct CcdParams {
-    /// Fracción de la distancia inicial que define el "contacto" (separación
-    /// mínima objetivo). Garantiza terminación (evita el Zenón de pasos
-    /// infinitesimales) y hace el `toi` ligeramente conservador.
-    pub gap_ratio: f64,
+    /// Separación ABSOLUTA por debajo de la cual dos capas cuentan como en
+    /// contacto. Es una LONGITUD (del orden del grosor del papel), no un ratio.
+    ///
+    /// # El fallo que este campo corrige, y por qué era invisible
+    ///
+    /// Antes esto era `gap_ratio` y el umbral se calculaba `gap_ratio · d0`: una
+    /// fracción de la distancia INICIAL de cada paso. Suena a criterio de
+    /// convergencia razonable —lo es— y es inservible como umbral de contacto,
+    /// porque **se desvanece exactamente cuando hace falta**: el avance
+    /// conservativo cierra una fracción fija de la distancia por iteración, así
+    /// que la separación decae geométricamente hacia cero y el umbral decae CON
+    /// ella. Nunca se declara contacto; se declara una asíntota.
+    ///
+    /// Medido sobre el recorrido de plegado del fixture `non_rigid`, en el
+    /// instante en que el papel se atravesaba:
+    ///
+    /// | magnitud                          | valor    |
+    /// |-----------------------------------|----------|
+    /// | separación arista–arista de entrada | 9.03e-14 |
+    /// | barra más corta del papel          | 0.922    |
+    /// | umbral que salía de `1e-3 · d0`    | 9.03e-17 |
+    /// | separación al salir                | 5.05e-4 **al otro lado** |
+    ///
+    /// Un umbral de 9e-17 está por debajo de la resolución del `f64` a esa
+    /// escala: la CCD miraba dos aristas pegadas a precisión de máquina, decía
+    /// «hay sitio de sobra» y las dejaba cruzarse. Un FALSO NEGATIVO — lo único
+    /// que ADR-0007 §4 promete no cometer jamás.
+    ///
+    /// El grosor del papel es una longitud absoluta, y el umbral tiene que serlo
+    /// también. `d0` conserva su papel legítimo: gobernar el tamaño del paso del
+    /// bucle de avance, no decidir qué es tocarse.
+    ///
+    /// El valor por defecto está a la escala CANÓNICA (papel de longitud 1);
+    /// quien simule un papel de otro tamaño lo traduce — ver
+    /// [`physics::contact_thickness_for`](crate::physics::contact_thickness_for),
+    /// que es el mismo criterio que ya aplica `Material::for_paper_of_size`.
+    pub contact_gap: f64,
     /// Tope de iteraciones de avance. Al superarlo → `Indeterminate`.
     pub max_iterations: usize,
 }
@@ -45,7 +78,7 @@ pub struct CcdParams {
 impl Default for CcdParams {
     fn default() -> Self {
         Self {
-            gap_ratio: 1e-3,
+            contact_gap: 1e-3,
             max_iterations: 1000,
         }
     }
@@ -123,17 +156,43 @@ pub fn edge_edge_toi(
 /// logarítmicos, sin el Zenón del avance puramente aditivo).
 const STEP_FRACTION: f64 = 0.8;
 
+/// Fracción de la separación que se conserva cuando las primitivas ya arrancan
+/// DENTRO del margen de contacto.
+///
+/// En ese caso no se puede prometer `contact_gap` —ya está incumplido—, y poner
+/// el umbral ahí devolvería `toi = 0` a todo paso, congelando también el
+/// movimiento que SEPARA las capas (que es precisamente el que hay que dejar
+/// pasar: ADR-0007, nota de 8.9). Se baja entonces el listón a la mitad de la
+/// separación que hay: separarse pasa libre, acercarse puede cerrar como mucho
+/// la mitad de lo que queda, y el cero es inalcanzable en cualquier número de
+/// pasos.
+///
+/// No es el `gap_ratio` de antes con otro nombre: aquel valía `1e-3` y se
+/// aplicaba SIEMPRE, así que el papel iba resbalando hacia el cero paso a paso.
+/// Este solo entra cuando algo ya metió las capas dentro del grosor, y con un
+/// factor que hace la deriva lenta y visible en vez de instantánea.
+const TOUCHING_FRACTION: f64 = 0.5;
+
 /// Bucle de avance conservativo compartido por VF y EE. `l` es la cota superior
 /// de la velocidad de cierre; `distance_at(t)` la distancia entre las primitivas
 /// en el instante `t`. Cada paso avanza `STEP_FRACTION·d/l`: como el cierre real
 /// no supera `l`, la distancia baja como mucho a `(1−STEP_FRACTION)·d > 0` en el
 /// tramo, y decrece geométricamente hasta el umbral de contacto.
+///
+/// El umbral es ABSOLUTO ([`CcdParams::contact_gap`]) y por eso el bucle
+/// TERMINA rápido: la distancia decae como `(1−STEP_FRACTION)^n` y el umbral no
+/// se mueve, así que basta `log(gap/d0) / log(1−STEP_FRACTION)` iteraciones
+/// —seis para bajar de 1 a 1e-4—. El Zenón que documenta ADR-0007 §8.5 venía del
+/// paso ADITIVO `(d−gap)/l`, no del umbral; el paso geométrico se conserva
+/// intacto y sigue siendo lo que lo evita.
 fn advance(l: f64, params: &CcdParams, distance_at: impl Fn(f64) -> f64) -> CcdResult {
     if l == 0.0 {
         return CcdResult::Safe; // sin movimiento relativo, sin acercamiento.
     }
     let d0 = distance_at(0.0);
-    let contact = params.gap_ratio * d0;
+    // Normalmente manda el grosor; solo si ya se está dentro de él manda la
+    // separación que queda. Ver [`TOUCHING_FRACTION`].
+    let contact = params.contact_gap.min(d0 * TOUCHING_FRACTION);
     if d0 <= contact {
         return CcdResult::Collision { toi: 0.0 }; // ya en contacto al arrancar.
     }
@@ -143,10 +202,23 @@ fn advance(l: f64, params: &CcdParams, distance_at: impl Fn(f64) -> f64) -> CcdR
         if d <= contact {
             return CcdResult::Collision { toi: t };
         }
-        t += STEP_FRACTION * d / l;
-        if t >= 1.0 {
+        let next = t + STEP_FRACTION * d / l;
+        if next >= 1.0 {
+            // El avance conservativo certifica el TRAMO, no el EXTREMO: la cota
+            // dice que la distancia no baja de `(1−STEP_FRACTION)·d` dentro del
+            // último salto, y eso puede seguir siendo más de `contact` mientras
+            // el destino queda por debajo. Con el umbral relativo de antes esto
+            // no se notaba —el umbral era tan pequeño que nunca lo cruzaba
+            // nadie—; con el umbral absoluto es un caso real: el paso entero
+            // deja las dos capas más juntas que el grosor del papel.
+            //
+            // Se frena entonces en el último instante certificado, que es `t`.
+            if distance_at(1.0) <= contact {
+                return CcdResult::Collision { toi: t };
+            }
             return CcdResult::Safe;
         }
+        t = next;
     }
     CcdResult::Indeterminate
 }
@@ -219,6 +291,20 @@ fn segment_segment_distance(
     r: &Point3<f64>,
     s: &Point3<f64>,
 ) -> f64 {
+    let (sc, tc) = segment_segment_params(p, q, r, s);
+    let c1 = p + (q - p) * sc;
+    let c2 = r + (s - r) * tc;
+    (c1 - c2).norm()
+}
+
+/// Parámetros de los puntos más cercanos de `p→q` y `r→s` (Ericson). Segmentos
+/// degenerados a punto se tratan con el parámetro fijado a 0.
+fn segment_segment_params(
+    p: &Point3<f64>,
+    q: &Point3<f64>,
+    r: &Point3<f64>,
+    s: &Point3<f64>,
+) -> (f64, f64) {
     let d1 = q - p; // dirección del segmento 1
     let d2 = s - r; // dirección del segmento 2
     let rr = p - r;
@@ -228,7 +314,7 @@ fn segment_segment_distance(
 
     let (sc, tc);
     if a <= SEG_EPS && e <= SEG_EPS {
-        return rr.norm(); // ambos son puntos
+        return (0.0, 0.0); // ambos son puntos
     }
     if a <= SEG_EPS {
         sc = 0.0;
@@ -259,9 +345,7 @@ fn segment_segment_distance(
             }
         }
     }
-    let c1 = p + d1 * sc;
-    let c2 = r + d2 * tc;
-    (c1 - c2).norm()
+    (sc, tc)
 }
 
 /// Distancia mínima entre dos segmentos, pública para que el broad-phase y los
@@ -283,6 +367,72 @@ pub fn point_triangle_gap(
     c: &Point3<f64>,
 ) -> f64 {
     point_triangle_distance(p, a, b, c)
+}
+
+/// Coordenadas baricéntricas del punto de `abc` más cercano a `p`.
+///
+/// Las mismas ramas que [`closest_point_on_triangle`] —de ahí que estén juntas—,
+/// pero devolviendo los PESOS en vez del punto. Los pesos son lo que necesita el
+/// constraint de contacto para repartir la corrección entre los tres vértices de
+/// la cara conservando el momento (`Σ∇C = 0`); reconstruirlos a posteriori desde
+/// el punto es un sistema mal condicionado cuando el triángulo es fino.
+pub fn closest_barycentric(
+    p: &Point3<f64>,
+    a: &Point3<f64>,
+    b: &Point3<f64>,
+    c: &Point3<f64>,
+) -> [f64; 3] {
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(&ap);
+    let d2 = ac.dot(&ap);
+    if d1 <= 0.0 && d2 <= 0.0 {
+        return [1.0, 0.0, 0.0];
+    }
+    let bp = p - b;
+    let d3 = ab.dot(&bp);
+    let d4 = ac.dot(&bp);
+    if d3 >= 0.0 && d4 <= d3 {
+        return [0.0, 1.0, 0.0];
+    }
+    let vc = d1 * d4 - d3 * d2;
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3);
+        return [1.0 - v, v, 0.0];
+    }
+    let cp = p - c;
+    let d5 = ab.dot(&cp);
+    let d6 = ac.dot(&cp);
+    if d6 >= 0.0 && d5 <= d6 {
+        return [0.0, 0.0, 1.0];
+    }
+    let vb = d5 * d2 - d1 * d6;
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6);
+        return [1.0 - w, 0.0, w];
+    }
+    let va = d3 * d6 - d5 * d4;
+    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return [0.0, 1.0 - w, w];
+    }
+    let denom = 1.0 / (va + vb + vc);
+    let v = vb * denom;
+    let w = vc * denom;
+    [1.0 - v - w, v, w]
+}
+
+/// Parámetros `(s, t) ∈ [0,1]²` de los puntos más cercanos entre `p→q` y `r→s`.
+/// Los pesos que el constraint de contacto arista–arista reparte entre los
+/// cuatro extremos; ver [`closest_barycentric`] para el mismo motivo.
+pub fn closest_segment_params(
+    p: &Point3<f64>,
+    q: &Point3<f64>,
+    r: &Point3<f64>,
+    s: &Point3<f64>,
+) -> (f64, f64) {
+    segment_segment_params(p, q, r, s)
 }
 
 // ===========================================================================
@@ -664,6 +814,104 @@ pub fn broad_phase_candidates(
     vf.sort_unstable();
     ee.sort_unstable();
     (vf, ee)
+}
+
+/// Qué dos primitivas están en contacto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContactKind {
+    /// Un vértice contra una cara.
+    VertexFace,
+    /// Dos aristas cruzándose.
+    EdgeEdge,
+}
+
+/// Un par de primitivas más juntas que el grosor del papel.
+///
+/// Solo lleva ÍNDICES: la geometría (punto más cercano, normal, pesos) se
+/// recalcula al resolverlo, porque las posiciones cambian dentro del propio
+/// barrido de Gauss-Seidel y un contacto con la geometría congelada empujaría
+/// hacia donde las capas ya no están.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Contact {
+    /// `VertexFace`: `[v, t0, t1, t2]`. `EdgeEdge`: `[e1a, e1b, e2a, e2b]`.
+    pub nodes: [VertexId; 4],
+    pub kind: ContactKind,
+}
+
+/// Pares de primitivas separadas por MENOS de `gap` en la configuración `pos`.
+///
+/// # Por qué esto existe aparte de [`first_time_of_impact`]
+///
+/// Porque son dos preguntas distintas y antes solo se hacía una. La CCD
+/// pregunta «¿este MOVIMIENTO atraviesa algo?» y su respuesta solo sabe frenar.
+/// Esta pregunta es «¿este ESTADO tiene capas encima unas de otras?», y su
+/// respuesta se puede RESOLVER: el solver la convierte en un constraint que las
+/// separa (ver `physics::solve_contacts`). Sin ella el contacto no era una
+/// fuerza sino un freno, el pliegue seguía metiendo las capas una dentro de otra
+/// cada paso, y la separación resbalaba hacia cero hasta cruzarse.
+///
+/// Mismo broad-phase por BVH y mismos filtros topológicos que
+/// [`broad_phase_candidates`] —adyacentes fuera—, con las cajas infladas por
+/// `gap` para cazar el contacto ANTES de que sea penetración. Determinista y
+/// ordenado.
+pub fn active_contacts(mesh: &CollisionMesh, pos: &[Point3<f64>], gap: f64) -> Vec<Contact> {
+    let tri_boxes: Vec<Aabb> = mesh.triangles.iter().map(|t| Aabb::swept(t, pos, pos)).collect();
+    let edge_boxes: Vec<Aabb> = mesh.edges.iter().map(|e| Aabb::swept(e, pos, pos)).collect();
+    let mut tri_nodes = Vec::new();
+    let mut edge_nodes = Vec::new();
+    mesh.tri_bvh.refit(&tri_boxes, &mut tri_nodes);
+    mesh.edge_bvh.refit(&edge_boxes, &mut edge_nodes);
+
+    let mut out = Vec::new();
+    let mut hits = Vec::new();
+    let mut stack = Vec::new();
+
+    for v in 0..pos.len() {
+        let vbox = Aabb::swept(&[v], pos, pos);
+        hits.clear();
+        mesh.tri_bvh
+            .query(&tri_nodes, &tri_boxes, &vbox, gap, 0, &mut stack, &mut hits);
+        hits.sort_unstable();
+        for &ti in &hits {
+            let t = mesh.triangles[ti];
+            if t.contains(&v) {
+                continue;
+            }
+            if point_triangle_distance(&pos[v], &pos[t[0]], &pos[t[1]], &pos[t[2]]) < gap {
+                out.push(Contact {
+                    nodes: [v, t[0], t[1], t[2]],
+                    kind: ContactKind::VertexFace,
+                });
+            }
+        }
+    }
+
+    for (i, e1) in mesh.edges.iter().enumerate() {
+        hits.clear();
+        mesh.edge_bvh.query(
+            &edge_nodes,
+            &edge_boxes,
+            &edge_boxes[i],
+            gap,
+            i + 1,
+            &mut stack,
+            &mut hits,
+        );
+        hits.sort_unstable();
+        for &j in &hits {
+            let e2 = &mesh.edges[j];
+            if e1.contains(&e2[0]) || e1.contains(&e2[1]) {
+                continue;
+            }
+            if segment_segment_distance(&pos[e1[0]], &pos[e1[1]], &pos[e2[0]], &pos[e2[1]]) < gap {
+                out.push(Contact {
+                    nodes: [e1[0], e1[1], e2[0], e2[1]],
+                    kind: ContactKind::EdgeEdge,
+                });
+            }
+        }
+    }
+    out
 }
 
 /// Primer tiempo de impacto del papel entero al moverse de `x0` a `x1`.
