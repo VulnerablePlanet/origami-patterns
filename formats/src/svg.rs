@@ -20,23 +20,66 @@
 use crate::style::{stroke_for, ExportProfile, Stroke, BASE_WIDTH};
 use editor_core::document::{EditorDocument, ElementKind};
 
+/// Cómo se compone el SVG.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SvgOptions {
+    pub profile: ExportProfile,
+    /// Lado MAYOR del dibujo, en milímetros. El otro sale de la proporción del
+    /// papel. Ver [`to_svg_with_options`] para por qué esto no es opcional.
+    pub long_side_mm: f64,
+}
+
+impl Default for SvgOptions {
+    /// 180 mm: el mismo tamaño al que sale el patrón en el PDF por defecto (A4
+    /// con 15 mm de margen), para que los dos exports impriman igual.
+    fn default() -> Self {
+        SvgOptions { profile: ExportProfile::Color, long_side_mm: 180.0 }
+    }
+}
+
 /// SVG del documento en el perfil de color (la leyenda de ORIPA), que es el
 /// convenio que otro software del ecosistema espera al abrir el archivo.
 pub fn to_svg(document: &EditorDocument) -> String {
-    to_svg_with(document, ExportProfile::Color)
+    to_svg_with_options(document, &SvgOptions::default())
 }
 
-/// SVG del documento bajo el perfil indicado (solo capas VISIBLES: el export
-/// refleja lo que se ve; para la geometría completa está el FOLD).
+/// SVG del documento bajo el perfil indicado, al tamaño por defecto.
 pub fn to_svg_with(document: &EditorDocument, profile: ExportProfile) -> String {
+    to_svg_with_options(document, &SvgOptions { profile, ..SvgOptions::default() })
+}
+
+/// SVG del documento (solo capas VISIBLES: el export refleja lo que se ve;
+/// para la geometría completa está el FOLD).
+///
+/// ## Por qué `width`/`height` van en MILÍMETROS y no en unidades del papel
+///
+/// Hasta aquí este export emitía `width="{w}" height="{h}"` con las unidades
+/// del documento — para un papel de lado 2.0, literalmente `width="2"`. Y un
+/// `width` sin unidad son PÍXELES: el archivo declaraba un lienzo de 2×2 px con
+/// el patrón entero dentro. Un editor vectorial lo disimula porque hace *zoom
+/// to fit* al abrir, pero un navegador lo dibuja tal cual y parece una página
+/// en blanco — el código está ahí, medido en dos píxeles.
+///
+/// El `viewBox` sigue en unidades del papel (es el sistema de coordenadas del
+/// dibujo); `width`/`height` declaran el tamaño FÍSICO al que se imprime, igual
+/// que hace el pie del PDF. La proporción del papel se conserva.
+pub fn to_svg_with_options(document: &EditorDocument, options: &SvgOptions) -> String {
+    let profile = options.profile;
     let (w, h) = document.paper_extent();
     let paper = document.paper_size();
     let base = paper * BASE_WIDTH;
 
+    // Tamaño físico: el lado mayor manda y el otro sale de la proporción, de
+    // modo que un papel rectangular nunca se estira.
+    let longest = w.max(h);
+    let k = if longest > 0.0 { options.long_side_mm / longest } else { 1.0 };
+    let (mm_w, mm_h) = (w * k, h * k);
+
     let mut out = String::new();
     out.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" \
-         width=\"{w}\" height=\"{h}\">\n<g transform=\"translate(0,{h}) scale(1,-1)\" \
+         width=\"{mm_w:.3}mm\" height=\"{mm_h:.3}mm\">\n\
+         <g transform=\"translate(0,{h}) scale(1,-1)\" \
          stroke-linecap=\"round\" fill=\"none\">\n"
     ));
 
@@ -118,6 +161,35 @@ mod tests {
         assert!(svg.contains("stroke-dasharray"), "referencia a trazos");
         assert!(!svg.contains("#3373e6"), "la capa oculta NO se exporta");
         assert!(svg.contains("viewBox=\"0 0 2 2\""));
+    }
+
+    /// GARANTIZA que el SVG declara un tamano FISICO y no las unidades del
+    /// papel. Es una regresion real de la Fase 6.5: emitia `width="2"` para un
+    /// papel de lado 2.0, y un `width` sin unidad son PIXELES — el archivo
+    /// declaraba un lienzo de 2x2 px con el patron entero dentro, que en un
+    /// navegador se ve como una pagina en blanco.
+    #[test]
+    fn declares_a_physical_size_not_document_units() {
+        let d = EditorDocument::new(2.0, 8).unwrap();
+        let svg = to_svg(&d);
+
+        assert!(svg.contains("viewBox=\"0 0 2 2\""), "el viewBox SI va en unidades del papel");
+        assert!(!svg.contains("width=\"2\""), "width en unidades del papel = 2 pixeles");
+        assert!(svg.contains("width=\"180.000mm\""), "lado mayor al tamano pedido");
+        assert!(svg.contains("height=\"180.000mm\""), "papel cuadrado -> alto igual");
+    }
+
+    /// GARANTIZA que un papel RECTANGULAR no se estira: el lado mayor toma el
+    /// tamano pedido y el menor sale de la proporcion.
+    #[test]
+    fn rectangular_paper_keeps_its_aspect_in_millimetres() {
+        let d = EditorDocument::with_rect_paper(4.0, 2.0, 8).unwrap();
+        let svg = to_svg_with_options(
+            &d,
+            &SvgOptions { long_side_mm: 100.0, ..SvgOptions::default() },
+        );
+        assert!(svg.contains("width=\"100.000mm\""), "el lado mayor manda");
+        assert!(svg.contains("height=\"50.000mm\""), "proporcion 2:1 conservada");
     }
 
     /// GARANTIZA que el export sigue la leyenda de ORIPA y NO la paleta del
