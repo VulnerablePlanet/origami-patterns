@@ -1365,13 +1365,37 @@ fn sync_physics_mesh(
                 // un dibujo que ni siquiera se pudo construir, y pisarlo con
                 // esto sería cambiar un diagnóstico por otro menos urgente.
                 if !matches!(feedback.0, crate::editor::BuildFeedback::Rejected(_)) {
-                    feedback.0 = crate::editor::BuildFeedback::Warning(format!(
-                        "Plegado APROXIMADO: el simulador no ha encontrado la forma exacta \
-                         de esta figura y el papel de la pantalla sale estirado un {:.0} %. \
-                         La forma real puede existir igualmente — esto es un limite del \
-                         simulador con patrones de varios vertices, no un fallo de tu dibujo.",
-                        d * 100.0
-                    ));
+                    // DOS diagnosticos distintos, y confundirlos es desinformar.
+                    //
+                    // Cuando el patron tiene un CRUCE DE RECTAS —cuatro creases
+                    // formando dos rectas que se cortan en un vertice interior—
+                    // no hay forma rigida que encontrar: ahi lo unico que sale
+                    // del plano es doblar por una de las dos rectas y dejar la
+                    // otra quieta (medido en `bar_hinge::straight_cross_vertices`).
+                    // El papel de verdad pliega eso CURVANDOSE, y decir «el
+                    // simulador no ha encontrado la forma» seria echarnos la
+                    // culpa de una propiedad del dibujo que ademas es correcta.
+                    let cruces = engine::bar_hinge::straight_cross_vertices(&view.cp);
+                    let texto = if cruces.is_empty() {
+                        format!(
+                            "Plegado APROXIMADO: el simulador no ha encontrado la forma exacta \
+                             de esta figura y el papel de la pantalla sale estirado un {:.0} %. \
+                             La forma real puede existir igualmente — esto es un limite del \
+                             simulador con patrones de varios vertices, no un fallo de tu dibujo.",
+                            d * 100.0
+                        )
+                    } else {
+                        format!(
+                            "Plegado ELASTICO: esta figura no tiene plegado RIGIDO. {} de sus \
+                             vertices son un cruce de dos rectas, y por ahi el papel solo puede \
+                             doblarse por una de las dos a la vez; para plegarlo entero tiene \
+                             que curvarse. Lo que ves es esa curvatura, con un {:.0} % de \
+                             estirado — no es un fallo de tu dibujo ni del simulador.",
+                            cruces.len(),
+                            d * 100.0
+                        )
+                    };
+                    feedback.0 = crate::editor::BuildFeedback::Warning(texto);
                 }
             }
         }

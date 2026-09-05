@@ -8,7 +8,7 @@
 //! Referencia conceptual (NO dependencia): Freeform Origami / Rigid Origami
 //! Simulator de Tachi. Implementación 100% propia en Rust.
 
-use crate::cp::{CreasePattern, VertexId};
+use crate::cp::{CreaseId, CreasePattern, VertexId};
 use crate::fold_state::{FoldFrame, FoldState};
 use nalgebra::{DMatrix, DVector, Matrix3, Point3, Rotation3, Unit, Vector3};
 use std::collections::VecDeque;
@@ -236,7 +236,40 @@ pub fn bar_hinge_solve(
         seed[c] = SEED_FOLD * branch_sign(cp.creases[c].target_fold_angle);
     }
 
-    // BUG-001, LA PARTE QUE SIGUE ABIERTA — y tres caminos ya descartados.
+    // BUG-001, CERRADO — y lo que ocupó su sitio.
+    //
+    // # Lo que era, y la medida que lo da por cerrado
+    //
+    // El estado plano es un punto de bifurcación, y la rama del PLIEGUE SIMPLE
+    // —doblar por una línea y dejar el resto quieto— es un movimiento rígido
+    // perfectamente legítimo del papel. Este solver la elegía casi siempre:
+    // contando pliegues que llegaban a doblarse, 2 de 4 en un Miura 2×2, 3 de 12
+    // en un 3×3 y 4 de 24 en un 4×4, con lo que `physics::rigid_trajectory` los
+    // rechazaba y caían al plegado aproximado por física.
+    //
+    // Con la RAMA DE SEGUNDO ORDEN ([`second_order_branch`]) y su criterio de
+    // PARTICIPACIÓN, eso ya no pasa. Medido sobre los patrones del generador,
+    // pidiendo el plegado completo con los signos del dibujo:
+    //
+    // | patrón     | antes    | ahora     | signos | camino del visor |
+    // |------------|----------|-----------|--------|------------------|
+    // | Miura 2×2  | 2 de 4   | **4/4**   | ok     | RÍGIDO           |
+    // | Miura 3×3  | 3 de 12  | **12/12** | ok     | RÍGIDO           |
+    // | Miura 4×4  | 4 de 24  | **24/24** | ok     | RÍGIDO           |
+    //
+    // Los tres salen con 0.00 % de deformación. El test que lo fija está en
+    // `engine/tests/branch_test.rs`; sin él esto se puede volver a romper sin
+    // que nada avise, que es como estuvo roto tanto tiempo.
+    //
+    // # Lo que NO era BUG-001, y por qué conviene no confundirlo
+    //
+    // La familia waterbomb sigue cayendo al camino de física, y durante un rato
+    // pareció el mismo fallo. No lo es: cada celda tiene un vértice interior que
+    // es un CRUCE DE RECTAS, y ahí el pliegue simple no es que el solver lo
+    // prefiera — es que **es lo único que sale del plano**. Está medido en
+    // [`straight_cross_vertices`]. El solver acierta al devolverlo.
+    //
+    // # Los tres caminos descartados en su día, que siguen sin servir
     //
     // Lo que se arregló aquí (más abajo) es que la semilla se proyecte a la
     // variedad antes de medir el rango. Lo que NO está arreglado es la elección
@@ -505,6 +538,96 @@ pub fn bar_hinge_solve(
     Ok(FoldTrajectory { frames, dof })
 }
 
+/// Cuánto puede desviarse de recta un par de creases y seguir contando como
+/// colineal, en radianes.
+///
+/// Ajustado: los dibujos que producen esta figura la producen EXACTA (una recta
+/// que pasa por el vértice, un cuadrado con sus diagonales, una rejilla), así
+/// que el umbral solo tiene que absorber el redondeo de la planarización. Y
+/// tiene que ser tacaño, porque la obstrucción es de la recta exacta: un cruce
+/// a 0.1° de la recta ya tiene rama.
+const COLLINEAR_TOL: f64 = 1e-9;
+
+/// Vértices interiores que son un CRUCE DE RECTAS: cuatro creases formando dos
+/// rectas que se cortan.
+///
+/// # Qué certifica esto, que es lo importante
+///
+/// Que en ese vértice **no hay plegado rígido que salga del plano moviendo las
+/// cuatro creases**. Solo salen los dos pliegues simples: doblar por una recta y
+/// dejar la otra quieta. No es una limitación del solver — es del papel.
+///
+/// # Lo MEDIDO
+///
+/// Muestreando el conjunto de soluciones del cierre esférico del vértice (3000
+/// arranques aleatorios, descenso por coordenadas hasta residuo < 1e-9) y
+/// clasificando cada solución por qué creases quedan activas:
+///
+/// | cruce a | soportes hallados                              |
+/// |---------|------------------------------------------------|
+/// | 90°     | `0x0x`, `x0x0`, `PxPx`, `xPxP` — y NADA más    |
+/// | 60°     | los dos simples, y `xxxx`                      |
+/// | 45/70/110° | ídem                                        |
+///
+/// A 90° la familia con las cuatro activas ni siquiera existe. En los demás
+/// ángulos existe, y por eso hubo que mirarla de cerca: **no llega al plano**.
+/// Fijando una crease en valores pequeños y dejando las otras tres libres, con
+/// 300 arranques por punto:
+///
+/// | ρ fijada | 45°     | 70°     | 110°    |
+/// |----------|---------|---------|---------|
+/// | 0.05     | —       | —       | —       |
+/// | 0.10     | 2 de 4  | 2 de 4  | —       |
+/// | 0.40     | 2 de 4  | 2 de 4  | 2 de 4  |
+/// | 0.80     | 4 de 4  | 4 de 4  | 4 de 4  |
+///
+/// Y esas soluciones de cuatro tienen la otra recta ya a 147–215°, o sea
+/// prácticamente plegada del todo: son «dobla una recta hasta el final, y
+/// entonces la otra puede moverse sobre el papel doblado». Cerca del plano solo
+/// está el pliegue simple, a cualquier ángulo. Por eso el criterio es la
+/// COLINEALIDAD y no el ángulo entre las rectas.
+///
+/// # Para qué sirve saberlo
+///
+/// Para no mentir. Sin esto, un patrón así cae al plegado por física y el visor
+/// dice «el simulador no ha encontrado la forma exacta — es un límite del
+/// simulador, no un fallo de tu dibujo». La primera mitad es falsa y la segunda
+/// también: no hay forma rígida que encontrar, y sí es una propiedad del dibujo
+/// —una buena, además: el papel de verdad se curva para plegar esto—.
+///
+/// # El límite, declarado
+///
+/// Solo se certifica el GRADO 4, que es lo medido. Un vértice de grado 8 con
+/// todas sus creases emparejadas en rectas (el centro de un waterbomb 2×2) no
+/// entra aquí aunque se le parezca: no lo he medido, y afirmarlo sería exactamente
+/// el tipo de generalización que el barrido de ángulos ya me tumbó una vez.
+pub fn straight_cross_vertices(cp: &CreasePattern) -> Vec<VertexId> {
+    cp.interior_vertices()
+        .filter(|&v| {
+            let star = cp.vertex_star(v);
+            if star.len() != 4 {
+                return false;
+            }
+            // `vertex_star` viene ordenada por ángulo polar, así que las
+            // candidatas a opuestas son la `i` y la `i+2`.
+            let dir = |c: CreaseId| {
+                let ci = &cp.creases[c];
+                let otro = if ci.v0 == v { ci.v1 } else { ci.v0 };
+                let d = cp.vertices[otro].position - cp.vertices[v].position;
+                let n = d.norm();
+                (n > 0.0).then(|| d / n)
+            };
+            (0..2).all(|i| {
+                match (dir(star[i]), dir(star[i + 2])) {
+                    // Opuestas = suma nula: misma recta, sentidos contrarios.
+                    (Some(a), Some(b)) => (a + b).norm() <= COLLINEAR_TOL,
+                    _ => false,
+                }
+            })
+        })
+        .collect()
+}
+
 /// Residuo de cierre de lazo en un vértice interior: `‖M − I‖` donde `M` es el
 /// producto ordenado de rotaciones (fold diédrico + sector plano) alrededor del
 /// vértice. Público para que los tests verifiquen el invariante duro (=identidad)
@@ -702,23 +825,22 @@ fn backward_trajectory(
     Some(recorrido)
 }
 
-/// # Lo que este camino gana, y lo que todavía no
+/// # Cuándo se activa este camino, que hoy es CASI NUNCA
 ///
-/// Gana participación, que era el objetivo: contando pliegues que llegan a
-/// doblarse, un Miura 4×2 de libro pasa de **4 de 10 a 10 de 10** y un 4×4 de
-/// **4 de 24 a 24 de 24**. La ambigüedad de rama desaparece, como se esperaba.
+/// Exige que el estado plegado declarado CIERRE, y `physics::rigid_trajectory`
+/// pide el plegado a `0.99·π`, no a `π`. Ahí no cierra: medido sobre el
+/// waterbomb, el residuo pasa de `3.5e-16` en `π` a `8.9e-2` en `0.99·π`. Así
+/// que por el camino del visor esto devuelve `None` y quien resuelve la
+/// ambigüedad de rama es [`second_order_branch`] en la ida.
 ///
-/// No gana los SIGNOS del todo. En el 4×2 baja a uno solo en contra del dibujo
-/// —de diez—, pero en el 4×4 se quedan seis. Así que `physics::rigid_trajectory`
-/// sigue rechazando esos patrones por su guarda de signos y el visor sigue
-/// plegándolos por física.
+/// Se conserva porque sigue siendo el camino BUENO cuando se puede tomar —
+/// saliendo del plegado no hay rama que adivinar— y porque un CP que declare sus
+/// objetivos en `±π` exactos lo activa.
 ///
-/// Y por eso [`RIGID_FOLD_ANGLE`] se queda en `0.98·π` y no en `π`: con `π` el
-/// estado plegado cierra y este camino se activa también para los patrones de un
-/// vértice, que ya iban bien — y su isometría empeora de `1e-6` a `9e-5`, porque
-/// la continuación hacia atrás no aterriza exactamente en el plano. Cambiar
-/// precisión por una participación que la guarda va a rechazar igual no es un
-/// trato. El día que los signos cuadren, ese tope sube y esto entra solo.
+/// El tope de `0.99·π` no es un descuido: con `π` el estado plegado cierra y este
+/// camino se activa también para los patrones de un vértice, que ya iban bien, y
+/// su isometría empeora de `1e-6` a `9e-5` porque la continuación hacia atrás no
+/// aterriza exactamente en el plano.
 ///
 /// Residuo por debajo del cual el estado plegado declarado se da por CERRADO.
 /// Medido sobre los Miura de prueba: cierra con 3e-16 a 5e-16, así que el umbral
@@ -1012,36 +1134,19 @@ fn second_order_branch(
     mejor.map(|(v, _)| v)
 }
 
-/// # Lo que esta rama todavía NO da, medido
-///
-/// Mueve el papel entero, pero pliega la MITAD JUSTA de las creases en contra
-/// del sentido dibujado: 2 de 4, 6 de 12, 12 de 24. La mitad exacta no es
-/// casualidad — encaja con lo medido en la bifurcación, donde **cualquier**
-/// vector del núcleo mueve JUNTOS los dos tramos que se juntan en un vértice
-/// mientras el dibujo los alterna. Si la rama los mueve juntos y el dibujo los
-/// alterna, discrepa uno de cada par.
-///
-/// No es un desacuerdo de convenio, que era la sospecha. Comprobado crease a
-/// crease: el ángulo de `bar_hinge` y el diedro de `physics` son SIEMPRE
-/// opuestos —0 iguales, todos opuestos, en los tres patrones probados— y
-/// `bar_hinge` nunca contradice el signo del CP. El puente por reflejo en Z es
-/// correcto y uniforme.
-///
-/// Tampoco es que la asignación del patrón esté mal: la variante con los tramos
-/// verticales sin alternar viola Maekawa y la plano-plegabilidad, y el solver la
-/// rechaza. La alternada es la buena.
-///
-/// Lo que queda es que la geometría admite MÁS DE UN plegado rígido —la
-/// asignación M/V no es parte de la geometría, solo dice hacia dónde dobla cada
-/// crease— y esta búsqueda encuentra uno que no es el dibujado. El estado final
-/// del dibujado SÍ cierra exacto (residuo 3.2e-16), así que existe; lo que no se
-/// ha encontrado es su camino desde el plano.
-///
-/// Por eso `physics::rigid_trajectory` exige además los SIGNOS, y estos patrones
-/// siguen yendo por física: un papel que contradice el dibujo es peor que uno
-/// aproximado.
-///
 /// Normaliza en sitio; `None` si el vector es nulo o no finito.
+///
+/// (Aquí colgaba un bloque enorme titulado «Lo que esta rama todavía NO da» que
+/// hablaba de [`second_order_branch`] y no de esta función. Estaba además
+/// obsoleto: decía que la rama pliega la mitad justa de las creases en contra
+/// del dibujo —2 de 4, 6 de 12, 12 de 24— y hoy los tres Miura del generador
+/// salen con CERO en contra. Lo vigente está en la cabecera de
+/// `bar_hinge_solve` y fijado por `editor-core/tests/branch_test.rs`.
+///
+/// Lo que sí conserva valor de aquel bloque, porque volvió a morderme al
+/// escribir el test: esos números aparecen igualitos con un Miura cuya
+/// asignación alterna los tramos verticales por FILA en vez de por COLUMNA. Si
+/// vuelven a salir, sospecha del patrón antes que del solver.)
 fn normaliza(v: &mut [f64]) -> Option<()> {
     let n: f64 = v.iter().map(|x| x * x).sum::<f64>().sqrt();
     if !n.is_finite() || n <= 1e-30 {
