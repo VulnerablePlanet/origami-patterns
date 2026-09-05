@@ -300,13 +300,29 @@ pub const CANONICAL_PAPER_LENGTH: f64 = 1.0;
 
 /// Grosor del papel como fracción de su longitud característica.
 ///
-/// Un folio real mide 0.1 mm sobre 210 mm de lado: 5e-4. Se toma 4e-3, casi un
-/// orden de magnitud más, y a propósito — el grosor aquí no modela una hoja
-/// concreta sino la distancia a la que dos capas dejan de poder acercarse, y con
-/// pasos de simulación finitos hace falta margen para que el constraint pueda
-/// corregir antes de que la CCD tenga que frenar. Por debajo de ~1e-3 el margen
-/// se come el redondeo del `f64` en patrones de muchas caras.
-const PAPER_THICKNESS_RATIO: f64 = 4e-3;
+/// Un folio real mide 0.1 mm sobre 210 mm de lado: 5e-4. Se toma **1e-3**, el
+/// doble, que es el margen que el solver necesita para corregir con pasos
+/// finitos antes de que la CCD tenga que frenar.
+///
+/// # El 4e-3 con el que nació esto, y lo que costaba
+///
+/// Empezó en 4e-3 «con margen». El margen se paga en el sitio donde más duele:
+/// en el plegado completo las capas se apilan, y cada una separada ocho veces el
+/// grosor de un folio impide cerrar los pliegues. El papel obedece estirándose.
+/// Medido al bajarlo a 1e-3, con la segunda pasada de barras puesta:
+///
+/// | patrón        | 4e-3    | **1e-3** | penetraciones |
+/// |---------------|---------|----------|---------------|
+/// | waterbomb 1×1 | 0.96 %  | **0.30 %** | 0           |
+/// | waterbomb 2×2 | 9.00 %  | **2.42 %** | 0           |
+/// | waterbomb 3×3 | 15.20 % | **7.28 %** | 0           |
+///
+/// # Por qué no se baja más
+///
+/// Porque 5e-4 —el folio literal— **reintroduce las penetraciones**: una en
+/// `non_rigid` y dos en el waterbomb 3×3. El margen que la CCD necesita deja de
+/// caber. Es el suelo, y está medido, no estimado.
+const PAPER_THICKNESS_RATIO: f64 = 1e-3;
 
 /// Umbral de contacto de la CCD como fracción de la longitud característica.
 ///
@@ -314,10 +330,14 @@ const PAPER_THICKNESS_RATIO: f64 = 4e-3;
 /// decisión de diseño: **el contacto lo resuelve el constraint, la CCD es la red
 /// de seguridad**. Si los dos umbrales coincidieran, las capas se quedarían
 /// posadas justo sobre el umbral de la CCD y ésta devolvería `toi = 0` en todo
-/// paso — el papel congelado, que es el fallo que S2 viene a quitar. Con la CCD
-/// a la cuarta parte del grosor, el constraint mantiene las capas a 4·g y la CCD
-/// solo interviene cuando algo se le escapa.
-const CCD_CONTACT_RATIO: f64 = 1e-3;
+/// paso — el papel congelado. Con la CCD a la cuarta parte del grosor, el
+/// constraint mantiene las capas a 4·g y la CCD solo interviene cuando algo se
+/// le escapa.
+///
+/// El factor 4 se conserva al mover el grosor: bajarlo sin bajar esto rompería
+/// la jerarquía, y es la jerarquía —no los valores— lo que hace que las dos
+/// piezas convivan.
+const CCD_CONTACT_RATIO: f64 = 2.5e-4;
 
 /// Grosor del papel para un papel cuya barra media mide `l`.
 ///
@@ -727,6 +747,52 @@ pub struct IntegratorParams {
     /// Ese `0.0` no es un caso degenerado: es el régimen correcto para un mando.
     /// Ver [`FOLD_DAMPING`].
     pub damping: f64,
+    /// Barridos de barras EXTRA al final de cada subpaso, después de las
+    /// bisagras. `0` = el integrador certificado de 8.2.
+    ///
+    /// # Qué arregla
+    ///
+    /// El motor promete que «con `k_fold = 1` contra `k_stretch = 100` la
+    /// isometría gana siempre», y con un solo barrido no ganaba: las bisagras se
+    /// resuelven DESPUÉS de las barras, así que la última palabra sobre la
+    /// longitud de una barra la tenía el pliegue. El papel se estiraba
+    /// obedeciendo — y no paraba nunca. Dejando la simulación correr 2000 pasos
+    /// con el objetivo FIJO, el estado se DEGRADABA en vez de asentarse:
+    ///
+    /// | patrón        | `0` → +2000 pasos   | `1` → +2000 pasos |
+    /// |---------------|---------------------|-------------------|
+    /// | non_rigid     | 8.5 % → **20.4 %**  | 8.9 % → 8.8 %     |
+    /// | waterbomb 2×2 | 9.0 % → **24.8 %**  | 2.4 % → 4.0 %     |
+    /// | waterbomb 3×3 | 15.2 % → **30.0 %** | 7.3 % → 10.1 %    |
+    ///
+    /// Eso no era un equilibrio, era una deriva: el número que se enseñaba
+    /// dependía de dónde se parase el reloj.
+    ///
+    /// # Qué cuesta, y por eso el defecto es `0`
+    ///
+    /// Resolver el mismo constraint dos veces por subpaso **duplica su rigidez
+    /// efectiva**. Está medido y no es sutil: el oscilador de una barra pasa de
+    /// periodo 6.28 a 4.44, justo un factor √2. Eso rompe los tres certificados
+    /// del integrador desnudo de 8.2 —frecuencia analítica y energía no
+    /// creciente—, y esos certificados son los cimientos.
+    ///
+    /// Así que el integrador desnudo se queda como está y quien lo enciende es
+    /// [`PhysicsSession`], por el mismo motivo por el que ya se aparta del
+    /// certificado poniendo [`FOLD_DAMPING`]: ahí no se certifica conservación
+    /// de nada, se enseña un papel a un usuario, y un papel que se estira
+    /// solo mientras lo miras está mal.
+    ///
+    /// # Por qué UNO y no más
+    ///
+    /// Medido: con tres el `non_rigid` vuelve a derivar (19.1 %) y con diez el
+    /// cierre se desploma al 48 %. Apretar la isometría por encima de esto ya no
+    /// quita estirado, impide plegar.
+    ///
+    /// Y REORDENAR no sirve — probado: poner las bisagras primero y las barras
+    /// después no añade proyección y conserva los certificados, pero tampoco
+    /// arregla nada (el `non_rigid` deriva igual, a 31.5 %). Lo que quita la
+    /// deriva es la proyección de más, no el orden.
+    pub isometry_passes: usize,
 }
 
 impl Default for IntegratorParams {
@@ -734,6 +800,8 @@ impl Default for IntegratorParams {
         Self {
             dt: 1.0 / 60.0,
             substeps: 20,
+            // El integrador de 8.2 y sus certificados: sin barridos extra.
+            isometry_passes: 0,
             // CONSERVATIVO por defecto: es el integrador de 8.2, y sus tres
             // certificados —momento lineal conservado, energía que no crece,
             // frecuencia analítica del oscilador— hablan de ESTE. Quien quiera
@@ -820,6 +888,7 @@ pub fn xpbd_step_with_contacts(
     for _ in 0..params.substeps.max(1) {
         xpbd_substep(
             state, hinges, mat, h, &inv_mass, fold_scale, keep, contacts, thickness,
+            params.isometry_passes,
         );
     }
 }
@@ -835,6 +904,7 @@ fn xpbd_substep(
     keep: f64,
     contacts: &[Contact],
     thickness: f64,
+    isometry_passes: usize,
 ) {
     let x_prev = state.positions.clone();
     // Predicción explícita (sin fuerzas externas: x_pred = x + h·v).
@@ -879,6 +949,29 @@ fn xpbd_substep(
     {
         if w != 0.0 {
             *vel = (pos - prev) / h * keep;
+        }
+    }
+
+    // ISOMETRÍA DE ÚLTIMO, y DESPUÉS de la velocidad — que es lo que la hace
+    // gratis. Ver [`IntegratorParams::isometry_passes`].
+    //
+    // Puesta antes, esta corrección entra en `(x − x_prev)/h` y se convierte en
+    // energía cinética: medido, el bucle de la sesión pasaba de 0.338 a 0.404 y
+    // rompía su certificado de «no hay inyección». Puesta aquí es una
+    // POST-ESTABILIZACIÓN pura: acerca las barras a su longitud de reposo sin
+    // que nadie la lea como movimiento, así que solo puede BAJAR la energía
+    // elástica y no puede subir la cinética.
+    for _ in 0..isometry_passes {
+        for b in &state.bars {
+            solve_distance(
+                &mut state.positions,
+                inv_mass,
+                b.i,
+                b.j,
+                b.rest_length,
+                1.0 / mat.k_stretch,
+                h,
+            );
         }
     }
 }
@@ -1516,6 +1609,10 @@ impl PhysicsSession {
                 // a un usuario, y un papel que no para de temblar está mal. Ver
                 // [`FOLD_DAMPING`] para el valor y por qué no es más bajo.
                 damping: FOLD_DAMPING,
+                // La isometría con la última palabra: ver
+                // [`IntegratorParams::isometry_passes`]. Aquí sí, por el mismo
+                // motivo que la amortiguación de arriba.
+                isometry_passes: 1,
                 ..IntegratorParams::default()
             },
             // El grosor y el umbral de la CCD son LONGITUDES, así que se

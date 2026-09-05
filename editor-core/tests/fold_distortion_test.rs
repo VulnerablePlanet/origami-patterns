@@ -106,9 +106,15 @@ fn the_measure_catches_when_the_simulator_cannot_find_the_shape() {
 ///
 /// No es un detalle de implementación: es lo que hace que la medida distinga.
 /// Una figura que el simulador SÍ pliega pasa por un bache a mitad de camino —el
-/// waterbomb 1×1 llega al 6.9 % hacia el 60 % del recorrido— y VUELVE a cero,
+/// waterbomb 1×1 llega al 4.4 % hacia el 60 % del recorrido— y VUELVE a cero,
 /// porque el papel atraviesa un sitio estrecho y sale. Quedarse con el máximo
 /// confundiría ese tránsito con un plegado fallido.
+///
+/// El bache MENGUÓ, y por eso el listón de abajo bajó con él: era 6.9 % cuando
+/// el pliegue tenía la última palabra sobre la longitud de las barras, y es
+/// 4.4 % desde que la isometría cierra cada subpaso. La guarda sigue haciendo su
+/// trabajo —el bache tiene que superar el umbral de aviso para que el test
+/// signifique algo— pero se mide contra lo que hoy pasa, no contra lo que pasaba.
 #[test]
 fn the_transient_hump_of_a_foldable_pattern_is_not_a_defect() {
     use engine::physics::max_bar_strain;
@@ -124,7 +130,7 @@ fn the_transient_hump_of_a_foldable_pattern_is_not_a_defect() {
     }
     let final_ = s.fold_distortion().unwrap();
     assert!(
-        pico > 3.0 * DISTORTION_WARNING,
+        pico > 2.0 * DISTORTION_WARNING,
         "el caso debe tener un bache de verdad para que el test muerda; pico {:.1} %",
         pico * 100.0
     );
