@@ -2145,10 +2145,64 @@ impl PhysicsSession {
     ///    66 a 91) pero destroza el camino y no aterriza plano: se queda con un
     ///    16 % de cierre con el mando a cero.
     ///
-    /// Corolario para quien lo retome: pegar las dos mitades TAMPOCO sirve —
-    /// medido, la invertida es peor que la de ida en todos los puntos salvo el
-    /// 100 %. Lo que el dato pide es anclar los DOS extremos a la vez (banda
-    /// elástica / NEB), no elegir uno.
+    /// Corolario: pegar las dos mitades TAMPOCO sirve — medido, la invertida es
+    /// peor que la de ida en todos los puntos salvo el 100 %. Lo que el dato
+    /// pide es anclar los DOS extremos a la vez, y eso se probó también.
+    ///
+    /// # La BANDA con los dos extremos anclados (NEB / método de la cuerda)
+    ///
+    /// Una cadena de 121 imágenes con los extremos fijos —el plano y el estado
+    /// plegado isométrico exacto—; cada imagen se relaja sobre la variedad
+    /// rígida (barras y flexión de panel, SIN objetivo de pliegue: los ángulos
+    /// de crease quedan libres) y luego se redistribuyen por longitud de arco.
+    /// Es el método de la cuerda de E, Ren y Vanden-Eijnden, que evita las
+    /// tangentes y la constante de muelle del NEB clásico.
+    ///
+    /// **Funciona. Es lo primero que baja el estirado de verdad Y cierra el
+    /// papel:**
+    ///
+    /// | patrón        | hoy (pico / cierre final) | con banda   |
+    /// |---------------|---------------------------|-------------|
+    /// | waterbomb 2×2 | 11.4 % / 82 %             | **1.7 % / 100 %** |
+    /// | waterbomb 3×3 | 13.6 % / 66 %             | **7.4 % / 100 %** |
+    ///
+    /// Y el perfil sale suave y monótono, que es la otra mitad de lo que se
+    /// quería.
+    ///
+    /// ## Por qué NO está puesto
+    ///
+    /// **Por el precio.** 5.0 s el 2×2 y 9–10 s el 3×3 en release NATIVO, contra
+    /// los ~0.1–0.5 s que cuesta hoy el recorrido. Treinta veces más, y en wasm
+    /// hay que multiplicar otra vez.
+    ///
+    /// Y no se puede recortar: barriendo seis repartos distintos de esfuerzo
+    /// (60×60, 20×180, 10×120, 5×240, 60×20, 20×60), **la calidad depende solo
+    /// del trabajo TOTAL** —sweeps × iteraciones— y no de cómo se reparta. Los
+    /// seis caen exactamente en dos grupos según su producto. No hay atajo.
+    ///
+    /// ## Y lo que lo descarta como refinado incremental
+    ///
+    /// Que **no es monótono**. El waterbomb 3×3 EMPEORA antes de mejorar: parte
+    /// de 13.6 %, sube a 33.4 % a las cuatro iteraciones, y no vuelve a bajar de
+    /// donde estaba hasta pasadas cuarenta. Repartir la banda entre frames —que
+    /// es como se reparte hoy el recorrido— le enseñaría al usuario un papel que
+    /// se deforma más cuanto más espera.
+    ///
+    /// ## Dos cosas que sí se aprendieron, por si se retoma
+    ///
+    /// 1. **La banda inicial importa más que el método.** Arrancando por
+    ///    interpolación lineal entre plano y plegado, la cuerda se queda en
+    ///    51–77 % de estirado: el estado plegado tiene las capas apiladas y la
+    ///    recta que lleva hasta él aplasta el papel. Arrancando desde el
+    ///    recorrido de ida que ya existe, converge.
+    /// 2. **El esfuerzo rinde donde duele.** Refinando solo el último 30 % de la
+    ///    banda, el 3×3 llega a 7.44 % en 9.1 s — mejor que refinarla entera
+    ///    (10.88 % en 10.3 s). El daño está concentrado al final del recorrido.
+    ///
+    /// El camino que quedaría abierto es refinar en SEGUNDO PLANO sobre una
+    /// tabla aparte y cambiarla de golpe al converger: la no-monotonía deja de
+    /// verse porque no se enseña nada a medias. Es trabajo de arquitectura del
+    /// visor, no de este módulo.
     pub fn fold_distortion(&self) -> Option<f64> {
         let t = self.trajectory.as_ref()?;
         if self.building.is_some() {
