@@ -15,7 +15,10 @@
 
 use editor_core::generators;
 use engine::cp::CreasePattern;
-use engine::physics::{Material, PhysicsParams, PhysicsSession, DISTORTION_WARNING};
+use engine::physics::{
+    dihedral_angle, max_bar_strain, HingeKind, Material, PhysicsParams, PhysicsSession,
+    DISTORTION_WARNING,
+};
 
 const NON_RIGID: &str = include_str!("../../engine/tests/fixtures/non_rigid.json");
 
@@ -51,73 +54,88 @@ fn refina_del_todo(s: &mut PhysicsSession) {
     }
 }
 
-/// DOCUMENTA EL ESTADO: hoy la banda NO pasa su propia puerta, y por qué.
+/// GARANTIZA lo que la función promete: que el papel salga MENOS deformado, y
+/// que además CIERRE.
 ///
-/// Este test dice lo contrario de lo que a uno le gustaría, y existe justo por
-/// eso: el mecanismo está construido y es seguro, pero lo que produce todavía no
-/// se puede adoptar. Sin escribirlo, la maquinaria parecería rota o inútil, y no
-/// es ninguna de las dos cosas — es la puerta haciendo su trabajo.
+/// | patrón        | antes (pico / extremo / cierre) | después              |
+/// |---------------|---------------------------------|----------------------|
+/// | waterbomb 2×2 | 10.68 % / 3.80 % / 82 %         | 2.34 % / 0.00 % / 100 % |
+/// | waterbomb 3×3 | 13.42 % / 12.67 % / 66 %        | 8.94 % / 0.00 % / 100 % |
 ///
-/// # Lo medido sobre el waterbomb 2×2
-///
-/// La banda converge de maravilla: el pico de estirado del recorrido baja de
-/// **11.55 % a 2.40 %**. Y es INSERVIBLE, porque **75 de sus 121 imágenes se
-/// atraviesan a sí mismas** (la banda de partida no atraviesa ninguna).
-///
-/// La causa está localizada. Relajar una imagen es una PROYECCIÓN, no un
-/// movimiento: una capa puede aparecer al otro lado de otra de un salto, y el
-/// constraint de contacto —unilateral y local— ni se entera. Proteger cada
-/// barrido con la CCD ayuda (de 75 imágenes malas a 61) y cuesta el doble, pero
-/// no basta, porque queda un paso que por su naturaleza no se puede proteger:
-/// **la reparametrización por longitud de arco interpola en LÍNEA RECTA entre
-/// imágenes**, y con las capas apiladas esa recta pasa por dentro del papel.
-///
-/// Y no se arregla rechazando las imágenes reparametrizadas que penetren:
-/// probado, la banda pierde su espaciado y el estirado se dispara al **47 %**.
-/// Redistribuir es esencial al método —es lo que sustituye al muelle del NEB— y
-/// es exactamente lo que la CCD existe para prohibir.
-///
-/// # Qué hacer el día que esto falle
-///
-/// Celebrarlo, y cambiar el test por el que de verdad se quiere: que el pico del
-/// recorrido BAJE. Está escrito abajo, comentado, listo para descomentar.
+/// El extremo sale isométrico EXACTO porque el extremo ES el estado plegado
+/// isométrico: es el anclaje de la banda, y no se toca.
 #[test]
-fn hoy_la_banda_no_pasa_su_propia_puerta() {
-    let cp = cp_de(generators::waterbomb(2, 0.3));
-    let mut s = sesion(&cp);
-    let antes = s.fold_distortion().expect("hay recorrido");
-    assert!(s.begin_refinement(&cp), "debe poder arrancar el refinado");
-    refina_del_todo(&mut s);
-    let despues = s.fold_distortion().expect("sigue habiendo recorrido");
-    assert_eq!(
-        despues, antes,
-        "la banda ya pasa la puerta ({:.2} % -> {:.2} %). Es una BUENA noticia: quita este          test y pon en su sitio `el_pico_de_todo_el_recorrido_baja`, que está justo debajo          comentado",
-        antes * 100.0,
-        despues * 100.0
-    );
+fn el_refinado_deja_el_papel_menos_deformado_y_cerrado() {
+    for celdas in [2usize, 3] {
+        let cp = cp_de(generators::waterbomb(celdas, 0.3));
+        let mut s = sesion(&cp);
+        let antes = s.fold_distortion().expect("hay recorrido");
+        assert!(
+            antes > DISTORTION_WARNING,
+            "el waterbomb {celdas}×{celdas} debe partir deformado para que el test muerda:              {:.2} %",
+            antes * 100.0
+        );
+        assert!(s.begin_refinement(&cp), "debe poder refinarse");
+        refina_del_todo(&mut s);
+        let despues = s.fold_distortion().expect("sigue habiendo recorrido");
+        assert!(
+            despues < 1e-9,
+            "el waterbomb {celdas}×{celdas} debía terminar en el anclaje isométrico y sale              con {:.2e} de deformación (venía de {:.2} %)",
+            despues,
+            antes * 100.0
+        );
+        // Y CIERRA: todos los pliegues al final del recorrido.
+        s.set_fold_progress(1.0);
+        s.step();
+        let pos = s.positions().to_vec();
+        let flojo = s
+            .hinges
+            .iter()
+            .filter(|h| h.kind == HingeKind::Fold)
+            .map(|h| dihedral_angle(&pos, h.i, h.j, h.flap_a, h.flap_b).abs())
+            .fold(f64::INFINITY, f64::min);
+        assert!(
+            flojo > 0.99 * std::f64::consts::PI,
+            "el waterbomb {celdas}×{celdas} deja un pliegue a {:.1}° con el mando al máximo",
+            flojo.to_degrees()
+        );
+    }
 }
 
-// El test que se quiere el día que la banda pase la puerta. Se deja escrito
-// porque cuesta más recordar QUÉ se quería medir que volver a escribirlo.
-//
-// #[test]
-// fn el_pico_de_todo_el_recorrido_baja() {
-//     let cp = cp_de(generators::waterbomb(2, 0.3));
-//     let mut s = sesion(&cp);
-//     let pico = |s: &mut PhysicsSession| {
-//         let mut m: f64 = 0.0;
-//         for k in 0..=40 {
-//             s.set_fold_progress(k as f64 / 40.0);
-//             s.step();
-//             m = m.max(max_bar_strain(s.positions(), &s.state.bars));
-//         }
-//         m
-//     };
-//     let antes = pico(&mut s);
-//     assert!(s.begin_refinement(&cp));
-//     refina_del_todo(&mut s);
-//     assert!(pico(&mut s) < antes);
-// }
+/// GARANTIZA que el pico de deformación baja en TODO el recorrido, no solo al
+/// final.
+///
+/// La distinción importa: `fold_distortion` mide el extremo, y una banda podría
+/// arreglar el final dejando un bache peor a mitad de camino — que es justo lo
+/// que hacía la continuación invertida, mejorando el extremo de 12.67 a 5.65 %
+/// mientras disparaba el máximo del camino a 38.7 %.
+#[test]
+fn el_pico_de_todo_el_recorrido_tambien_baja() {
+    for celdas in [2usize, 3] {
+        let cp = cp_de(generators::waterbomb(celdas, 0.3));
+        let mut s = sesion(&cp);
+        let pico = |s: &mut PhysicsSession| {
+            let mut m: f64 = 0.0;
+            for k in 0..=40 {
+                s.set_fold_progress(k as f64 / 40.0);
+                s.step();
+                m = m.max(max_bar_strain(s.positions(), &s.state.bars));
+            }
+            m
+        };
+        let antes = pico(&mut s);
+        s.set_fold_progress(1.0);
+        assert!(s.begin_refinement(&cp), "debe poder refinarse");
+        refina_del_todo(&mut s);
+        let despues = pico(&mut s);
+        assert!(
+            despues < antes,
+            "el waterbomb {celdas}×{celdas}: el pico del recorrido no bajó, {:.2} % -> {:.2} %",
+            antes * 100.0,
+            despues * 100.0
+        );
+    }
+}
 
 /// GARANTIZA que no se mete donde no le llaman.
 ///

@@ -140,6 +140,13 @@ pub struct PhysicsView {
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
     pub distortion_checked: bool,
+    /// ¿Ya se intentó afinar el recorrido? Se intenta UNA vez por sesión: el
+    /// propio motor se niega si no hay nada que ganar, pero preguntárselo en
+    /// cada frame le costaría reconstruir el estado plegado cada vez.
+    pub refinement_tried: bool,
+    /// Si el afinado estaba en marcha en el frame anterior. Sirve para detectar
+    /// el instante en que TERMINA y rehacer el aviso.
+    pub refining_last_frame: Option<bool>,
 }
 
 /// Sesión de simulación física activa (Fase 8.7). `None` = modo física apagado
@@ -1299,7 +1306,15 @@ fn physics_mode_toggle(
         None => model.0.cp.clone(),
     };
     match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
-        Ok(s) => session.0 = Some(PhysicsView { session: s, cp, distortion_checked: false }),
+        Ok(s) => {
+            session.0 = Some(PhysicsView {
+                session: s,
+                cp,
+                distortion_checked: false,
+                refinement_tried: false,
+                refining_last_frame: None,
+            })
+        }
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
 }
@@ -1357,7 +1372,26 @@ fn sync_physics_mesh(
     // dibujo, y la diferencia importa: un Miura 4×2 que `bar_hinge_solve` pliega
     // con 0.00 % de deformación sale de aquí con un 4.95 %. Decir «tu figura no
     // cierra» sería culpar al usuario de un límite nuestro.
-    if !view.distortion_checked {
+    // AFINADO EN SEGUNDO PLANO. Con el recorrido ya calculado se intenta mejorar
+    // sobre una tabla aparte; el mando sigue leyendo la buena mientras tanto y no
+    // ve nada a medias. El motor se niega solo si no hay nada que ganar.
+    if !view.refinement_tried && view.session.trajectory_is_ready() {
+        view.refinement_tried = true;
+        let cp = view.cp.clone();
+        view.session.begin_refinement(&cp);
+    }
+    // Al terminar de afinar, el aviso hay que rehacerlo: la figura que se enseña
+    // ya no es la que se midió.
+    if view.distortion_checked && view.refinement_tried && !view.session.is_refining() {
+        if let Some(p) = view.refining_last_frame.take() {
+            if p {
+                view.distortion_checked = false;
+            }
+        }
+    }
+    view.refining_last_frame = Some(view.session.is_refining());
+
+    if !view.distortion_checked && !view.session.is_refining() {
         if let Some(d) = view.session.fold_distortion() {
             view.distortion_checked = true;
             if d > engine::physics::DISTORTION_WARNING {

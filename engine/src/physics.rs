@@ -1487,43 +1487,53 @@ pub struct PhysicsSession {
 
 /// Refinado del recorrido por el MÉTODO DE LA CUERDA, sobre una tabla aparte.
 ///
-/// # ESTADO: construido y probado, pero NADIE LO LLAMA todavía
+/// # Cómo se mueven las imágenes, y por qué NO se reparametriza
 ///
-/// El mecanismo está entero y sus garantías fijadas en
-/// `editor-core/tests/refinement_test.rs`. Lo que no está listo es lo que
-/// produce: la banda converge —el pico de estirado del waterbomb 2×2 baja del
-/// 11.55 % al 2.40 %— y **se atraviesa a sí misma en 75 de sus 121 imágenes**,
-/// así que [`PhysicsSession::finish_refinement`] la descarta. Encenderlo hoy
-/// sería quemar trece segundos de CPU para tirar el resultado.
+/// Cada imagen se relaja sobre la variedad rígida —barras duras, paneles planos,
+/// SIN objetivo de pliegue: los ángulos de crease quedan libres— y a ese
+/// desplazamiento se le QUITA la componente tangencial a la banda. Eso, y solo
+/// eso, es lo que mantiene las 121 imágenes repartidas: sin la proyección
+/// resbalan hacia el mínimo más cercano —el plano o el plegado— y se amontonan
+/// en los dos extremos con el medio vacío.
 ///
-/// Se deja puesto porque lo que falta es el relleno, no la máquina: el día que
-/// la banda salga limpia, esto es una llamada a [`PhysicsSession::begin_refinement`]
-/// desde el visor. Ver `hoy_la_banda_no_pasa_su_propia_puerta` para el
-/// diagnóstico completo de por qué no sale limpia.
+/// El paso lo AUDITA LA CCD, y ahí está el truco: un desplazamiento es un
+/// MOVIMIENTO, y un movimiento la CCD sabe frenarlo.
 ///
-/// # Por qué en segundo plano y por qué a otra tabla
+/// ## Lo que se probó antes y no valía
 ///
-/// El recorrido que sale de la continuación de ida deja el papel estirado en los
-/// patrones sin plegado rígido. La banda con los DOS extremos anclados —el plano
-/// y el estado plegado isométrico exacto— lo arregla de verdad: medido, el
-/// waterbomb 2×2 pasa de un pico del 11.4 % de estirado y un 82 % de cierre a
-/// **1.7 % y 100 %**, y el 3×3 de 13.6 %/66 % a **7.4 %/100 %**.
+/// **El método de la cuerda** (E, Ren y Vanden-Eijnden), que reparte las
+/// imágenes por longitud de arco en vez de proyectar. Converge igual de bien
+/// —bajaba el pico del waterbomb 2×2 del 11.55 % al 2.40 %— y es INSERVIBLE:
+/// **75 de sus 121 imágenes se atravesaban**. La causa es estructural, no un
+/// ajuste: repartir por arco INTERPOLA EN LÍNEA RECTA entre imágenes, y con las
+/// capas apiladas esa recta pasa por dentro del papel. No es un movimiento, así
+/// que no hay nada que la CCD pueda frenar. Y rechazar las imágenes
+/// reparametrizadas que penetren tampoco vale: la banda pierde el espaciado y el
+/// estirado se dispara al 47 %.
 ///
-/// Pero cuesta 5–10 s en release nativo, treinta veces lo que cuesta el
-/// recorrido, y **no converge de forma monótona**: el 3×3 sale de 13.6 %, SUBE a
-/// 33.4 % a las cuatro pasadas y no vuelve por debajo hasta pasadas cuarenta.
-/// Enseñar la banda mientras se cuece sería enseñar un papel que empeora cuanto
-/// más esperas.
+/// **El muelle del NEB clásico**, que es lo que en teoría sustituye a la
+/// reparametrización. Medido, ESTORBA: con `k = 0` el waterbomb 2×2 termina en
+/// 2.38 % y con `k = 0.1` en 13.84 % — y encima reaparece una penetración. La
+/// proyección perpendicular ya hace el trabajo ella sola.
 ///
-/// De ahí las dos decisiones: se refina **aparte** y se cambia **de golpe**. El
-/// mando sigue leyendo la tabla buena todo el rato; cuando la nueva termina, se
-/// sustituye en un solo gesto. Ni congelación ni degradación visible.
+/// **Reparametrizar en espacio de ÁNGULOS** (interpolar los diedros y
+/// reconstruir posiciones). Refutado en el primer intento: la reconstrucción
+/// coloca las caras por BFS, y unos ángulos interpolados no cierran los lazos,
+/// así que DESGARRA el papel. Estirado del 247 % en el 2×2 y del 376 % en el
+/// 3×3, con 112 y 119 imágenes atravesándose.
 ///
-/// # Y solo se cambia si de verdad es mejor
+/// # Lo que gana, medido
 ///
-/// Al terminar se compara con lo que había y se descarta si no gana: ver
-/// [`PhysicsSession::finish_refinement`]. Un método no monótono que ADEMÁS
-/// pudiera empeorar el resultado final no tendría sitio en una herramienta.
+/// | patrón        | antes (pico / extremo / cierre) | después                 | coste  |
+/// |---------------|---------------------------------|-------------------------|--------|
+/// | waterbomb 1×1 | 7.28 % / 0.61 % / 98 %          | *no arranca: ya es bueno* | 0 ms |
+/// | waterbomb 2×2 | 10.68 % / 3.80 % / 82 %         | **2.34 % / 0.00 % / 100 %** | 9.5 s |
+/// | waterbomb 3×3 | 13.42 % / 12.67 % / 66 %        | **8.94 % / 0.00 % / 100 %** | 2.8 s |
+///
+/// El extremo sale isométrico EXACTO porque el extremo ES el anclaje. Y el 3×3
+/// cuesta menos que el 2×2 porque se atasca antes y el detector lo para: ver
+/// [`BAND_STALL_PASSES`].
+///
 #[derive(Debug, Clone)]
 struct BandRefine {
     /// Las imágenes. La primera (plano) y la última (plegado isométrico) son
@@ -1541,6 +1551,14 @@ struct BandRefine {
     /// Estirado máximo del recorrido que hay HOY: lo que la banda tiene que
     /// batir para ganarse el sitio.
     baseline: f64,
+    /// El mejor estirado que la banda ha llegado a tener. Sirve para detectar
+    /// que dejó de mejorar y parar.
+    mejor: f64,
+    /// Pasadas seguidas sin mejorar.
+    stalled: u32,
+    /// La banda de PARTIDA, que se sabe limpia. Es a donde se retrocede al
+    /// reparar una imagen que acabó atravesándose.
+    original: Vec<Vec<Point3<f64>>>,
 }
 
 /// El cálculo del recorrido A MEDIAS: por dónde va y con qué papel.
@@ -2014,6 +2032,9 @@ impl PhysicsSession {
             pass: 0,
             next: 1,
             baseline,
+            mejor: baseline,
+            stalled: 0,
+            original: t.frames.clone(),
         });
         true
     }
@@ -2038,40 +2059,45 @@ impl PhysicsSession {
             return;
         };
         let ultima = r.band.len() - 1;
-        // Relajar la imagen `next` sobre la variedad rígida: barras duras y
-        // paneles planos, con los contactos puestos para que la banda respete el
-        // grosor del papel igual que lo respeta el recorrido.
-        let img = std::mem::take(&mut r.band[r.next]);
+        let i = r.next;
+
+        // TANGENTE de la banda en esta imagen.
+        let resta = |a: &[Point3<f64>], b: &[Point3<f64>]| -> Vec<Vector3<f64>> {
+            a.iter().zip(b).map(|(p, q)| p - q).collect()
+        };
+        let norma = |v: &[Vector3<f64>]| -> f64 {
+            v.iter().map(|x| x.norm_squared()).sum::<f64>().sqrt()
+        };
+        let bruta = resta(&r.band[i + 1], &r.band[i - 1]);
+        let tn = norma(&bruta);
+        let tau: Vec<Vector3<f64>> = if tn > 0.0 {
+            bruta.iter().map(|v| v / tn).collect()
+        } else {
+            vec![Vector3::zeros(); r.band[i].len()]
+        };
+
+        // FUERZA REAL: un tramo de relajación sobre la variedad rígida —barras
+        // duras y paneles planos, SIN objetivo de pliegue—, con los contactos
+        // puestos para que respete el grosor del papel.
         let mut est = PhysicsState {
-            positions: img,
+            positions: r.band[i].clone(),
             velocities: vec![Vector3::zeros(); self.state.masses.len()],
             masses: self.state.masses.clone(),
             bars: self.state.bars.clone(),
         };
         let params = IntegratorParams {
-            // CUASI-ESTÁTICO: aquí no se simula un movimiento, se proyecta una
-            // forma sobre la variedad. La inercia solo estorbaría.
+            // CUASI-ESTÁTICO: no se simula un movimiento, se proyecta una forma.
             damping: 0.0,
             isometry_passes: 1,
             ..self.integrator
         };
+        let contacts = active_contacts(&self.mesh, &est.positions, self.contact_thickness);
         for _ in 0..BAND_SWEEPS {
             for v in est.velocities.iter_mut() {
                 *v = Vector3::zeros();
             }
-            // Contactos FRESCOS en cada barrido y paso PROTEGIDO por la CCD.
-            //
-            // Sin esto la banda converge preciosa y es inservible: relajar es
-            // una proyección, no un movimiento, así que una capa puede aparecer
-            // al otro lado de otra de un salto y el contacto —unilateral y
-            // local— ni se entera. Medido en el waterbomb 2×2: la banda bajaba
-            // el estirado del 11.55 % al 2.40 % y **75 de sus 121 imágenes se
-            // atravesaban**. La puerta de [`Self::finish_refinement`] la tiraba
-            // entera, que es lo correcto y también un desperdicio.
-            let contacts = active_contacts(&self.mesh, &est.positions, self.contact_thickness);
-            let mut prop = est.clone();
             xpbd_step_with_contacts(
-                &mut prop,
+                &mut est,
                 &r.bending,
                 &self.material,
                 &params,
@@ -2080,17 +2106,53 @@ impl PhysicsSession {
                 &contacts,
                 self.contact_thickness,
             );
-            advance_with_ccd(&mut est, &self.mesh, &prop.positions, &self.ccd, self.safety);
         }
-        r.band[r.next] = est.positions;
+
+        // Se le QUITA la componente tangencial: sin eso la imagen resbala por la
+        // banda hacia el mínimo más cercano —el plano o el plegado— y las 121
+        // acaban amontonadas en los dos extremos con el medio vacío. La
+        // perpendicular es lo que las mantiene repartidas, y es lo que aquí
+        // sustituye a la reparametrización por longitud de arco.
+        let desplazamiento = resta(&est.positions, &r.band[i]);
+        let paralela: f64 = desplazamiento.iter().zip(&tau).map(|(d, t)| d.dot(t)).sum();
+        let propuesta: Vec<Point3<f64>> = r.band[i]
+            .iter()
+            .zip(desplazamiento.iter().zip(&tau))
+            .map(|(p, (d, t))| p + (d - t * paralela))
+            .collect();
+
+        // Y el paso lo AUDITA LA CCD, que es el punto entero de hacerlo así: un
+        // desplazamiento es un MOVIMIENTO y la CCD sabe frenarlo. Ver
+        // [`BandRefine`] para qué se probó antes y por qué no valía.
+        let mut estado = PhysicsState {
+            positions: r.band[i].clone(),
+            velocities: vec![Vector3::zeros(); self.state.masses.len()],
+            masses: self.state.masses.clone(),
+            bars: self.state.bars.clone(),
+        };
+        advance_with_ccd(&mut estado, &self.mesh, &propuesta, &self.ccd, self.safety);
+        r.band[i] = estado.positions;
 
         r.next += 1;
         if r.next >= ultima {
-            reparametrize_band(&mut r.band);
             r.next = 1;
             r.pass += 1;
+            // ¿Sigue mejorando? Si lleva muchas pasadas sin bajar, se para: el
+            // waterbomb 3×3 se atasca en el 12.68 % y seguir hasta las 300
+            // pasadas son dieciocho segundos para no ganar nada.
+            let peor = r
+                .band
+                .iter()
+                .map(|p| max_bar_strain(p, &self.state.bars))
+                .fold(0.0_f64, f64::max);
+            if peor < r.mejor * BAND_STALL_MARGIN {
+                r.mejor = peor;
+                r.stalled = 0;
+            } else {
+                r.stalled += 1;
+            }
         }
-        if r.pass >= BAND_PASSES {
+        if r.pass >= BAND_PASSES || r.stalled >= BAND_STALL_PASSES {
             self.finish_refinement(r);
         } else {
             self.refining = Some(r);
@@ -2110,7 +2172,7 @@ impl PhysicsSession {
     ///   negocia por unos puntos de estirado. Se comprueba aquí y no durante el
     ///   refinado porque es una decisión de una sola vez al final de un trabajo
     ///   largo.
-    fn finish_refinement(&mut self, r: BandRefine) {
+    fn finish_refinement(&mut self, mut r: BandRefine) {
         self.refining = None;
         let peor = r
             .band
@@ -2120,7 +2182,53 @@ impl PhysicsSession {
         if peor >= r.baseline * BAND_MUST_BEAT {
             return; // no gana lo suficiente: se queda lo que había
         }
+        // REPARACIÓN LOCAL antes de juzgar. Tras el refinado quedan unas pocas
+        // imágenes sucias —tres de 121 en el waterbomb 2×2, y las tres pegadas
+        // al anclaje, donde el papel está casi plegado del todo y las capas se
+        // rozan—. Tirar una banda que baja el estirado del 11.55 % al 2.38 % por
+        // tres imágenes de ciento veintiuna sería un despilfarro.
+        //
+        // Se repara retrocediendo hacia el fotograma ORIGINAL, que se sabe
+        // limpio: bisección entre la imagen refinada y la de partida hasta que
+        // deje de atravesarse. Lo que se pierde es la mejora en esa imagen
+        // concreta, no en la banda.
+        for i in 1..r.band.len() - 1 {
+            if !band_self_intersects(&self.mesh, &r.band[i]) {
+                continue;
+            }
+            let Some(limpia) = r.original.get(i) else { continue };
+            let mut lo = 0.0_f64; // 0 = original (limpia), 1 = refinada
+            let mut hi = 1.0_f64;
+            let mut mejor = limpia.clone();
+            for _ in 0..BAND_REPAIR_STEPS {
+                let t = 0.5 * (lo + hi);
+                let mezcla: Vec<Point3<f64>> = limpia
+                    .iter()
+                    .zip(&r.band[i])
+                    .map(|(a, b)| a + (b - a) * t)
+                    .collect();
+                if band_self_intersects(&self.mesh, &mezcla) {
+                    hi = t;
+                } else {
+                    lo = t;
+                    mejor = mezcla;
+                }
+            }
+            r.band[i] = mejor;
+        }
+        // Y solo entonces se juzga. Si algo sigue sucio, la banda no entra.
         if r.band.iter().any(|p| band_self_intersects(&self.mesh, p)) {
+            return;
+        }
+        // La reparación puede haber deshecho parte de la ganancia: se vuelve a
+        // pesar, porque la promesa es sobre lo que se adopta, no sobre lo que se
+        // calculó.
+        let peor = r
+            .band
+            .iter()
+            .map(|p| max_bar_strain(p, &self.state.bars))
+            .fold(0.0_f64, f64::max);
+        if peor >= r.baseline * BAND_MUST_BEAT {
             return;
         }
         if let Some(t) = self.trajectory.as_mut() {
@@ -2484,45 +2592,6 @@ impl PhysicsSession {
     }
 }
 
-/// Redistribuye las imágenes de una banda uniformemente por longitud de arco,
-/// dejando fijos sus dos extremos.
-///
-/// Es la mitad no obvia del método de la cuerda, y la que sustituye al muelle
-/// del NEB clásico: relajar cada imagen por su cuenta las hace resbalar hacia
-/// los dos mínimos —el plano y el plegado— hasta amontonarse en los extremos y
-/// dejar el medio vacío. Repartirlas por arco las vuelve a espaciar sin tener
-/// que elegir una constante de muelle ni proyectar tangentes.
-fn reparametrize_band(band: &mut [Vec<Point3<f64>>]) {
-    let n = band.len();
-    if n < 3 {
-        return;
-    }
-    let dist = |a: &[Point3<f64>], b: &[Point3<f64>]| -> f64 {
-        a.iter().zip(b).map(|(p, q)| (p - q).norm_squared()).sum::<f64>().sqrt()
-    };
-    let mut acum = vec![0.0; n];
-    for i in 1..n {
-        acum[i] = acum[i - 1] + dist(&band[i - 1], &band[i]);
-    }
-    let total = acum[n - 1];
-    if total <= 0.0 || !total.is_finite() {
-        return;
-    }
-    let nueva: Vec<Vec<Point3<f64>>> = (0..n)
-        .map(|k| {
-            if k == 0 || k == n - 1 {
-                return band[k].clone();
-            }
-            let objetivo = total * k as f64 / (n - 1) as f64;
-            let j = (1..n).find(|&j| acum[j] >= objetivo).unwrap_or(n - 1);
-            let (a, b) = (acum[j - 1], acum[j]);
-            let t = if b > a { (objetivo - a) / (b - a) } else { 0.0 };
-            band[j - 1].iter().zip(&band[j]).map(|(p, q)| p + (q - p) * t).collect()
-        })
-        .collect();
-    band.clone_from_slice(&nueva);
-}
-
 /// ¿Esta forma se atraviesa a sí misma? Möller entre triángulos NO adyacentes.
 ///
 /// Corta en cuanto encuentra uno: para decidir si una banda vale no hace falta
@@ -2582,7 +2651,24 @@ pub const DISTORTION_WARNING: f64 = 0.02;
 /// trabajo total tarde más en llegar.
 const BAND_SWEEPS: usize = 20;
 /// Ver [`BAND_SWEEPS`].
-const BAND_PASSES: u32 = 180;
+const BAND_PASSES: u32 = 300;
+
+/// Cuántas pasadas seguidas sin mejorar antes de parar, y cuánto hay que bajar
+/// para que cuente como mejora.
+///
+/// Existe porque hay bandas que se ATASCAN: el waterbomb 3×3 se queda en el
+/// 12.68 % desde la pasada 30 y llegar hasta la 300 son dieciocho segundos para
+/// no ganar nada. El 2×2, en cambio, sigue bajando hasta el final (8.19 % a las
+/// 30 pasadas, 5.66 % a las 100, **2.38 %** a las 300), así que parar pronto por
+/// decreto tampoco vale.
+const BAND_STALL_PASSES: u32 = 25;
+/// Ver [`BAND_STALL_PASSES`].
+const BAND_STALL_MARGIN: f64 = 0.995;
+
+/// Pasos de bisección al reparar una imagen que quedó atravesándose. Diez dan
+/// una milésima del camino entre la original y la refinada, de sobra para no
+/// tirar la ganancia por redondeo.
+const BAND_REPAIR_STEPS: usize = 10;
 
 /// Tolerancia de isometría para aceptar el estado plegado como ANCLAJE.
 ///

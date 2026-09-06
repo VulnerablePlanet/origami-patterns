@@ -1177,7 +1177,13 @@ pub fn editor_fold_physics(
                 Some(t) => BuildFeedback::Warning(t),
                 None => BuildFeedback::Idle,
             };
-            session.0 = Some(crate::app::PhysicsView { session: s, cp, distortion_checked: false });
+            session.0 = Some(crate::app::PhysicsView {
+                session: s,
+                cp,
+                distortion_checked: false,
+                refinement_tried: false,
+                refining_last_frame: None,
+            });
             rejection.0 = None;
             // Salida a 3D por el MISMO camino que «Simular en 3D».
             stage.0.to_viewer();
