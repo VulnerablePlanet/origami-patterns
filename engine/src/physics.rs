@@ -1480,6 +1480,67 @@ pub struct PhysicsSession {
     /// Trabajo pendiente del recorrido, si aún se está calculando. `None` = ya
     /// está entero (o no hay recorrido). Ver [`PhysicsSession::begin_trajectory`].
     building: Option<TrajectoryBuild>,
+    /// El refinado del recorrido EN SEGUNDO PLANO, si hay uno en marcha. Ver
+    /// [`BandRefine`].
+    refining: Option<BandRefine>,
+}
+
+/// Refinado del recorrido por el MÉTODO DE LA CUERDA, sobre una tabla aparte.
+///
+/// # ESTADO: construido y probado, pero NADIE LO LLAMA todavía
+///
+/// El mecanismo está entero y sus garantías fijadas en
+/// `editor-core/tests/refinement_test.rs`. Lo que no está listo es lo que
+/// produce: la banda converge —el pico de estirado del waterbomb 2×2 baja del
+/// 11.55 % al 2.40 %— y **se atraviesa a sí misma en 75 de sus 121 imágenes**,
+/// así que [`PhysicsSession::finish_refinement`] la descarta. Encenderlo hoy
+/// sería quemar trece segundos de CPU para tirar el resultado.
+///
+/// Se deja puesto porque lo que falta es el relleno, no la máquina: el día que
+/// la banda salga limpia, esto es una llamada a [`PhysicsSession::begin_refinement`]
+/// desde el visor. Ver `hoy_la_banda_no_pasa_su_propia_puerta` para el
+/// diagnóstico completo de por qué no sale limpia.
+///
+/// # Por qué en segundo plano y por qué a otra tabla
+///
+/// El recorrido que sale de la continuación de ida deja el papel estirado en los
+/// patrones sin plegado rígido. La banda con los DOS extremos anclados —el plano
+/// y el estado plegado isométrico exacto— lo arregla de verdad: medido, el
+/// waterbomb 2×2 pasa de un pico del 11.4 % de estirado y un 82 % de cierre a
+/// **1.7 % y 100 %**, y el 3×3 de 13.6 %/66 % a **7.4 %/100 %**.
+///
+/// Pero cuesta 5–10 s en release nativo, treinta veces lo que cuesta el
+/// recorrido, y **no converge de forma monótona**: el 3×3 sale de 13.6 %, SUBE a
+/// 33.4 % a las cuatro pasadas y no vuelve por debajo hasta pasadas cuarenta.
+/// Enseñar la banda mientras se cuece sería enseñar un papel que empeora cuanto
+/// más esperas.
+///
+/// De ahí las dos decisiones: se refina **aparte** y se cambia **de golpe**. El
+/// mando sigue leyendo la tabla buena todo el rato; cuando la nueva termina, se
+/// sustituye en un solo gesto. Ni congelación ni degradación visible.
+///
+/// # Y solo se cambia si de verdad es mejor
+///
+/// Al terminar se compara con lo que había y se descarta si no gana: ver
+/// [`PhysicsSession::finish_refinement`]. Un método no monótono que ADEMÁS
+/// pudiera empeorar el resultado final no tendría sitio en una herramienta.
+#[derive(Debug, Clone)]
+struct BandRefine {
+    /// Las imágenes. La primera (plano) y la última (plegado isométrico) son
+    /// los ANCLAJES y no se tocan nunca.
+    band: Vec<Vec<Point3<f64>>>,
+    /// Solo las bisagras de FLEXIÓN. Durante el refinado los ángulos de pliegue
+    /// quedan LIBRES: lo que se busca es el camino de mínima deformación entre
+    /// los dos anclajes, y un objetivo de pliegue lo sesgaría hacia el mismo
+    /// sitio del que se viene.
+    bending: Vec<Hinge>,
+    /// Pasadas completas terminadas sobre la banda.
+    pass: u32,
+    /// Siguiente imagen por relajar en la pasada en curso.
+    next: usize,
+    /// Estirado máximo del recorrido que hay HOY: lo que la banda tiene que
+    /// batir para ganarse el sitio.
+    baseline: f64,
 }
 
 /// El cálculo del recorrido A MEDIAS: por dónde va y con qué papel.
@@ -1632,6 +1693,7 @@ impl PhysicsSession {
             pending_relax: 0,
             trajectory: None,
             building: None,
+            refining: None,
         })
     }
 
@@ -1816,8 +1878,13 @@ impl PhysicsSession {
             self.advance_animation();
         }
         if self.trajectory.is_some() {
-            // La forma es FUNCIÓN del progreso: no hay nada que relajar.
+            // La forma es FUNCIÓN del progreso: no hay nada que relajar. Pero
+            // sí puede haber un recorrido MEJOR cociéndose aparte, y este es su
+            // trocito de tiempo. Ver [`BandRefine`].
             self.pending_relax = 0;
+            if self.refining.is_some() {
+                self.refine_step();
+            }
             self.sample_trajectory();
             return StepOutcome::Full;
         }
@@ -1863,6 +1930,204 @@ impl PhysicsSession {
         } else {
             self.fold_progress = next;
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Refinado del recorrido en SEGUNDO PLANO (método de la cuerda)
+    // -----------------------------------------------------------------
+
+    /// Arranca el refinado del recorrido. `true` si había algo que refinar y se
+    /// pudo empezar.
+    ///
+    /// Se niega —devolviendo `false`, sin tocar nada— en los tres casos en los
+    /// que no tiene sentido gastar el presupuesto:
+    ///
+    /// 1. **No hay recorrido todavía**, o ya se está refinando.
+    /// 2. **No hay nada que ganar**: el recorrido actual ya es isométrico dentro
+    ///    de [`DISTORTION_WARNING`].
+    /// 3. **No hay ANCLAJE.** La banda necesita fijar el extremo plegado, y ese
+    ///    extremo tiene que existir: se construye poniendo todas las creases a
+    ///    ±π con el signo del dibujo y reconstruyendo posiciones. Para los
+    ///    waterbomb sale isométrico exacto (0.000 % de estirado, medido), pero
+    ///    para un patrón cuyo estado plegado no cierra —el fixture `non_rigid`
+    ///    da un 27.9 %— eso no es un anclaje sino un papel roto, y anclar ahí
+    ///    sería perseguir una forma imposible.
+    pub fn begin_refinement(&mut self, cp: &CreasePattern) -> bool {
+        if self.refining.is_some() || self.building.is_some() {
+            return false;
+        }
+        let Some(actual) = self.fold_distortion() else {
+            return false;
+        };
+        if actual <= DISTORTION_WARNING {
+            return false; // ya es bueno: no se toca lo que funciona
+        }
+        let Some(t) = self.trajectory.as_ref() else {
+            return false;
+        };
+        if t.frames.len() < 3 {
+            return false; // sin imágenes intermedias no hay banda que relajar
+        }
+        // El anclaje plegado, y la comprobación de que lo es.
+        let objetivo: Vec<f64> = cp
+            .creases
+            .iter()
+            .map(|c| match c.assignment {
+                crate::cp::CreaseAssignment::Mountain => -std::f64::consts::PI,
+                crate::cp::CreaseAssignment::Valley => std::f64::consts::PI,
+                _ => 0.0,
+            })
+            .collect();
+        let plegado = crate::bar_hinge::reconstruct_positions(cp, &objetivo);
+        if plegado.len() != self.state.positions.len()
+            || max_bar_strain(&plegado, &self.state.bars) > ANCHOR_TOLERANCE
+        {
+            return false;
+        }
+        // La referencia a batir es el PICO del recorrido entero, no su extremo.
+        // `fold_distortion` mide el extremo —que es el número que ve el usuario—
+        // y sirve para decidir SI merece la pena refinar, pero compararlo contra
+        // el máximo de la banda sería comparar dos cosas distintas: la banda
+        // saldría siempre perdiendo y se descartaría siempre. (Pasó: el
+        // waterbomb 2×2 refinaba entero y se tiraba, 3.80 % -> 3.80 %.)
+        let baseline = t
+            .frames
+            .iter()
+            .map(|p| max_bar_strain(p, &self.state.bars))
+            .fold(0.0_f64, f64::max);
+        // Banda inicial = el recorrido que ya hay, con el último cambiado por el
+        // anclaje. Y el arranque importa MÁS que el método: partiendo de una
+        // interpolación lineal entre plano y plegado la cuerda se queda en un
+        // 51–77 % de estirado, porque el estado plegado tiene las capas apiladas
+        // y la recta que lleva hasta él aplasta el papel. Desde un camino real,
+        // converge.
+        let mut band = t.frames.clone();
+        *band.last_mut().expect("hay fotogramas") = plegado;
+        self.refining = Some(BandRefine {
+            band,
+            bending: self
+                .hinges
+                .iter()
+                .filter(|h| h.kind == HingeKind::Bending)
+                .cloned()
+                .collect(),
+            pass: 0,
+            next: 1,
+            baseline,
+        });
+        true
+    }
+
+    /// ¿Hay un refinado en marcha?
+    pub fn is_refining(&self) -> bool {
+        self.refining.is_some()
+    }
+
+    /// Fracción del refinado ya hecha, en `[0, 1]`. `None` si no hay ninguno.
+    pub fn refinement_progress(&self) -> Option<f64> {
+        let r = self.refining.as_ref()?;
+        let por_pasada = (r.band.len().saturating_sub(2)).max(1) as f64;
+        let hechas = r.pass as f64 + (r.next.saturating_sub(1) as f64 / por_pasada);
+        Some((hechas / BAND_PASSES as f64).clamp(0.0, 1.0))
+    }
+
+    /// Un trocito de refinado: relaja UNA imagen. Al completar la pasada,
+    /// redistribuye la banda y, si ya se agotaron las pasadas, decide.
+    fn refine_step(&mut self) {
+        let Some(mut r) = self.refining.take() else {
+            return;
+        };
+        let ultima = r.band.len() - 1;
+        // Relajar la imagen `next` sobre la variedad rígida: barras duras y
+        // paneles planos, con los contactos puestos para que la banda respete el
+        // grosor del papel igual que lo respeta el recorrido.
+        let img = std::mem::take(&mut r.band[r.next]);
+        let mut est = PhysicsState {
+            positions: img,
+            velocities: vec![Vector3::zeros(); self.state.masses.len()],
+            masses: self.state.masses.clone(),
+            bars: self.state.bars.clone(),
+        };
+        let params = IntegratorParams {
+            // CUASI-ESTÁTICO: aquí no se simula un movimiento, se proyecta una
+            // forma sobre la variedad. La inercia solo estorbaría.
+            damping: 0.0,
+            isometry_passes: 1,
+            ..self.integrator
+        };
+        for _ in 0..BAND_SWEEPS {
+            for v in est.velocities.iter_mut() {
+                *v = Vector3::zeros();
+            }
+            // Contactos FRESCOS en cada barrido y paso PROTEGIDO por la CCD.
+            //
+            // Sin esto la banda converge preciosa y es inservible: relajar es
+            // una proyección, no un movimiento, así que una capa puede aparecer
+            // al otro lado de otra de un salto y el contacto —unilateral y
+            // local— ni se entera. Medido en el waterbomb 2×2: la banda bajaba
+            // el estirado del 11.55 % al 2.40 % y **75 de sus 121 imágenes se
+            // atravesaban**. La puerta de [`Self::finish_refinement`] la tiraba
+            // entera, que es lo correcto y también un desperdicio.
+            let contacts = active_contacts(&self.mesh, &est.positions, self.contact_thickness);
+            let mut prop = est.clone();
+            xpbd_step_with_contacts(
+                &mut prop,
+                &r.bending,
+                &self.material,
+                &params,
+                &self.pinned,
+                0.0,
+                &contacts,
+                self.contact_thickness,
+            );
+            advance_with_ccd(&mut est, &self.mesh, &prop.positions, &self.ccd, self.safety);
+        }
+        r.band[r.next] = est.positions;
+
+        r.next += 1;
+        if r.next >= ultima {
+            reparametrize_band(&mut r.band);
+            r.next = 1;
+            r.pass += 1;
+        }
+        if r.pass >= BAND_PASSES {
+            self.finish_refinement(r);
+        } else {
+            self.refining = Some(r);
+        }
+    }
+
+    /// Cierra el refinado: adopta la banda SOLO si de verdad mejora, y si no la
+    /// tira.
+    ///
+    /// Las dos condiciones son duras y por motivos distintos:
+    ///
+    /// - **Menos estirado que el recorrido de partida**, con margen. Sin esto, un
+    ///   método que no converge de forma monótona podría dejar el resultado peor
+    ///   que como estaba, y eso no se le hace a nadie.
+    /// - **Sin autopenetración**, comprobado con Möller sobre TODA la banda. El
+    ///   recorrido que se enseña no se atraviesa a sí mismo, y esa garantía no se
+    ///   negocia por unos puntos de estirado. Se comprueba aquí y no durante el
+    ///   refinado porque es una decisión de una sola vez al final de un trabajo
+    ///   largo.
+    fn finish_refinement(&mut self, r: BandRefine) {
+        self.refining = None;
+        let peor = r
+            .band
+            .iter()
+            .map(|p| max_bar_strain(p, &self.state.bars))
+            .fold(0.0_f64, f64::max);
+        if peor >= r.baseline * BAND_MUST_BEAT {
+            return; // no gana lo suficiente: se queda lo que había
+        }
+        if r.band.iter().any(|p| band_self_intersects(&self.mesh, p)) {
+            return;
+        }
+        if let Some(t) = self.trajectory.as_mut() {
+            t.samples = r.band.len() - 1;
+            t.frames = r.band;
+        }
+        self.sample_trajectory();
     }
 
     /// Copia a la geometría visible la forma que la trayectoria asigna al
@@ -1923,6 +2188,11 @@ impl PhysicsSession {
         // terminaría NUNCA: el mando se quedaría gobernando para siempre el
         // trocito que se calculó al construir la sesión.
         if self.building.is_some() {
+            return false;
+        }
+        // REFINANDO = queda trabajo, por el mismo motivo: el visor corta su
+        // bucle en cuanto esto dice «asentada», y la banda no avanzaría nunca.
+        if self.refining.is_some() {
             return false;
         }
         // ANIMANDO = nunca asentada. El ciclo no termina: al llegar a un extremo
@@ -2214,6 +2484,67 @@ impl PhysicsSession {
     }
 }
 
+/// Redistribuye las imágenes de una banda uniformemente por longitud de arco,
+/// dejando fijos sus dos extremos.
+///
+/// Es la mitad no obvia del método de la cuerda, y la que sustituye al muelle
+/// del NEB clásico: relajar cada imagen por su cuenta las hace resbalar hacia
+/// los dos mínimos —el plano y el plegado— hasta amontonarse en los extremos y
+/// dejar el medio vacío. Repartirlas por arco las vuelve a espaciar sin tener
+/// que elegir una constante de muelle ni proyectar tangentes.
+fn reparametrize_band(band: &mut [Vec<Point3<f64>>]) {
+    let n = band.len();
+    if n < 3 {
+        return;
+    }
+    let dist = |a: &[Point3<f64>], b: &[Point3<f64>]| -> f64 {
+        a.iter().zip(b).map(|(p, q)| (p - q).norm_squared()).sum::<f64>().sqrt()
+    };
+    let mut acum = vec![0.0; n];
+    for i in 1..n {
+        acum[i] = acum[i - 1] + dist(&band[i - 1], &band[i]);
+    }
+    let total = acum[n - 1];
+    if total <= 0.0 || !total.is_finite() {
+        return;
+    }
+    let nueva: Vec<Vec<Point3<f64>>> = (0..n)
+        .map(|k| {
+            if k == 0 || k == n - 1 {
+                return band[k].clone();
+            }
+            let objetivo = total * k as f64 / (n - 1) as f64;
+            let j = (1..n).find(|&j| acum[j] >= objetivo).unwrap_or(n - 1);
+            let (a, b) = (acum[j - 1], acum[j]);
+            let t = if b > a { (objetivo - a) / (b - a) } else { 0.0 };
+            band[j - 1].iter().zip(&band[j]).map(|(p, q)| p + (q - p) * t).collect()
+        })
+        .collect();
+    band.clone_from_slice(&nueva);
+}
+
+/// ¿Esta forma se atraviesa a sí misma? Möller entre triángulos NO adyacentes.
+///
+/// Corta en cuanto encuentra uno: para decidir si una banda vale no hace falta
+/// contarlos, y este chequeo es cuadrático en triángulos.
+fn band_self_intersects(mesh: &CollisionMesh, pos: &[Point3<f64>]) -> bool {
+    use crate::collision::{moller_intersect, IntersectResult};
+    let tris = &mesh.triangles;
+    for a in 0..tris.len() {
+        for b in (a + 1)..tris.len() {
+            let (ta, tb) = (tris[a], tris[b]);
+            if ta.iter().any(|v| tb.contains(v)) {
+                continue; // adyacentes: se tocan por definición
+            }
+            let t = |x: [VertexId; 3]| [pos[x[0]], pos[x[1]], pos[x[2]]];
+            if moller_intersect(&t(ta), &t(tb), 1e-12) == IntersectResult::Penetrating {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Deformación máxima de una barra frente a su reposo, como fracción.
 ///
 /// El papel se DOBLA, no se estira: cualquier valor apreciable dice que la forma
@@ -2237,6 +2568,37 @@ pub fn max_bar_strain(positions: &[Point3<f64>], bars: &[Bar]) -> f64 {
 /// Ojo con lo que significa cruzarlo: que la forma en pantalla no es isométrica,
 /// NO que el patrón sea imposible. Ver [`PhysicsSession::fold_distortion`].
 pub const DISTORTION_WARNING: f64 = 0.02;
+
+/// Barridos de proyección por cada visita a una imagen de la banda, y pasadas
+/// completas sobre la banda entera. Ver [`BandRefine`].
+///
+/// El producto es lo único que importa, y eso está MEDIDO: barriendo seis
+/// repartos distintos —60×60, 20×180, 10×120, 5×240, 60×20, 20×60— la calidad
+/// cae en dos grupos exactos según `barridos × pasadas`, sin que el reparto
+/// cambie nada. No hay atajo: bajar el coste baja la calidad.
+///
+/// Se eligen 20×180 y no 60×60 —que dan lo mismo— porque reparten mejor: una
+/// visita cuesta la tercera parte, así que el frame no se resiente aunque el
+/// trabajo total tarde más en llegar.
+const BAND_SWEEPS: usize = 20;
+/// Ver [`BAND_SWEEPS`].
+const BAND_PASSES: u32 = 180;
+
+/// Tolerancia de isometría para aceptar el estado plegado como ANCLAJE.
+///
+/// `reconstruct_positions` coloca las caras por rotaciones rígidas, así que un
+/// estado que CIERRE sale isométrico exacto: medido, 0.000 % en los tres
+/// waterbomb. Uno que no cierre sale roto —27.9 % en el fixture `non_rigid`—, y
+/// el hueco entre ambos es tan grande que este umbral no es delicado.
+const ANCHOR_TOLERANCE: f64 = 1e-6;
+
+/// Cuánto tiene que MEJORAR la banda para ganarse el sitio: se adopta si su
+/// estirado máximo baja de esta fracción del que había.
+///
+/// El margen existe porque el refinado es caro y no monótono: cambiar la tabla
+/// por otra que empata no compensa el riesgo de haber movido algo, y cambiarla
+/// por una peor sería inaceptable.
+const BAND_MUST_BEAT: f64 = 0.8;
 
 // ===========================================================================
 // 8.9 — Plegado POR FÍSICA de patrones no rígidos (ADR-0007)
