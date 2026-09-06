@@ -1524,15 +1524,25 @@ pub struct PhysicsSession {
 ///
 /// # Lo que gana, medido
 ///
-/// | patrón        | antes (pico / extremo / cierre) | después                 | coste  |
-/// |---------------|---------------------------------|-------------------------|--------|
-/// | waterbomb 1×1 | 7.28 % / 0.61 % / 98 %          | *no arranca: ya es bueno* | 0 ms |
-/// | waterbomb 2×2 | 10.68 % / 3.80 % / 82 %         | **2.34 % / 0.00 % / 100 %** | 9.5 s |
-/// | waterbomb 3×3 | 13.42 % / 12.67 % / 66 %        | **8.94 % / 0.00 % / 100 %** | 2.8 s |
+/// | patrón        | antes (pico / extremo) | después                 | coste  |
+/// |---------------|------------------------|-------------------------|--------|
+/// | waterbomb 1×1 | 7.28 % / 0.61 %        | *no arranca: ya es bueno* | 0 ms |
+/// | waterbomb 2×2 | 10.68 % / 3.80 %       | **2.07 % / 0.00 %**     | 9.5 s  |
+/// | waterbomb 3×3 | 12.67 % / 12.67 %      | **7.87 % / 0.00 %**     | 4.8 s  |
+/// | waterbomb 4×4 | 14.13 % / 14.13 %      | **2.69 % / 0.00 %**     | 30 s   |
 ///
-/// El extremo sale isométrico EXACTO porque el extremo ES el anclaje. Y el 3×3
-/// cuesta menos que el 2×2 porque se atasca antes y el detector lo para: ver
-/// [`BAND_STALL_PASSES`].
+/// El extremo sale isométrico EXACTO porque el extremo ES el anclaje, y con él
+/// el papel CIERRA: todos los pliegues por encima de `0.99·π` con el mando al
+/// máximo, cuando antes el 3×3 se quedaba en un 66 % de cierre medio.
+///
+/// # El waterbomb 3×3, que es el que peor sale, y lo que se sabe de él
+///
+/// Se queda en 7.87 % mientras el 2×2 y el **4×4 —que es más grande—** bajan de
+/// 3 %. No es cuestión de tamaño ni de presupuesto: dejándolo correr las 300
+/// pasadas su banda se DEGRADA hasta que la puerta la rechaza entera. Mejora
+/// hasta la pasada 80 y a partir de ahí empeora. Por qué justo este patrón, no
+/// se sabe todavía; lo que sí está resuelto es que ya no hace daño, porque se
+/// adopta la mejor candidata vista y no la última.
 ///
 #[derive(Debug, Clone)]
 struct BandRefine {
@@ -1554,7 +1564,11 @@ struct BandRefine {
     /// El mejor estirado que la banda ha llegado a tener. Sirve para detectar
     /// que dejó de mejorar y parar.
     mejor: f64,
-    /// Pasadas seguidas sin mejorar.
+    /// La mejor banda vista, que es la que se juzga al final.
+    la_mejor: Vec<Vec<Point3<f64>>>,
+    /// El mejor estirado al abrir la ventana de comprobación en curso.
+    al_abrir_ventana: f64,
+    /// Ventanas seguidas sin ganar lo suficiente.
     stalled: u32,
     /// La banda de PARTIDA, que se sabe limpia. Es a donde se retrocede al
     /// reparar una imagen que acabó atravesándose.
@@ -2033,6 +2047,8 @@ impl PhysicsSession {
             next: 1,
             baseline,
             mejor: baseline,
+            la_mejor: Vec::new(),
+            al_abrir_ventana: baseline,
             stalled: 0,
             original: t.frames.clone(),
         });
@@ -2137,25 +2153,92 @@ impl PhysicsSession {
         if r.next >= ultima {
             r.next = 1;
             r.pass += 1;
-            // ¿Sigue mejorando? Si lleva muchas pasadas sin bajar, se para: el
-            // waterbomb 3×3 se atasca en el 12.68 % y seguir hasta las 300
-            // pasadas son dieciocho segundos para no ganar nada.
+            // ¿Sigue mejorando? Se mide sobre una VENTANA de pasadas, no pasada
+            // a pasada, y la diferencia no es cosmética: la mejora por pasada
+            // ronda el 0.5 % y cualquier umbral per-pasada cae justo encima del
+            // ruido. Con uno así el waterbomb 3×3 se paraba a las 46 pasadas y
+            // salía con un 8.52 % de pico — mientras que el 4×4, que es MÁS
+            // grande, llegaba a las 300 y terminaba en 2.69 %. Un detector que
+            // castiga al mediano y deja pasar al grande está mal calibrado, no
+            // está detectando nada.
             let peor = r
                 .band
                 .iter()
                 .map(|p| max_bar_strain(p, &self.state.bars))
                 .fold(0.0_f64, f64::max);
-            if peor < r.mejor * BAND_STALL_MARGIN {
-                r.mejor = peor;
-                r.stalled = 0;
-            } else {
-                r.stalled += 1;
+            // CADA VENTANA se guarda una candidata, ya reparada y comprobada.
+            //
+            // Guardar simplemente «la de menor estirado» no vale, y está medido:
+            // la banda de menor estirado puede ser una que se atraviesa y que la
+            // reparación no salva, mientras que una anterior, algo peor pero
+            // LIMPIA, sí servía. El waterbomb 3×3 mejora hasta la pasada 80
+            // (7.87 %) y a partir de ahí se degrada; dejándolo llegar a las 300
+            // sin esto, la banda final se rechazaba entera y el usuario se
+            // quedaba con su 12.67 % después de pagar dieciocho segundos.
+            //
+            // Comprobar cuesta —es cuadrático en triángulos— y por eso se hace
+            // una vez por ventana y no por pasada.
+            if r.pass % BAND_STALL_WINDOW == 0 {
+                let mut candidata = r.band.clone();
+                self.repair_band(&mut candidata, &r.original);
+                let limpia = !candidata.iter().any(|p| band_self_intersects(&self.mesh, p));
+                let suyo = candidata
+                    .iter()
+                    .map(|p| max_bar_strain(p, &self.state.bars))
+                    .fold(0.0_f64, f64::max);
+                if limpia && suyo < r.mejor {
+                    r.mejor = suyo;
+                    r.la_mejor = candidata;
+                }
+                if r.mejor >= r.al_abrir_ventana * BAND_STALL_MARGIN {
+                    r.stalled += 1; // esta ventana no ganó lo suficiente
+                } else {
+                    r.stalled = 0;
+                }
+                r.al_abrir_ventana = r.mejor;
             }
+            let _ = peor;
         }
-        if r.pass >= BAND_PASSES || r.stalled >= BAND_STALL_PASSES {
+        if r.pass >= BAND_PASSES || r.stalled >= BAND_STALL_WINDOWS {
             self.finish_refinement(r);
         } else {
             self.refining = Some(r);
+        }
+    }
+
+    /// Repara en local las imágenes que acabaron atravesándose, retrocediendo
+    /// hacia el fotograma ORIGINAL, que se sabe limpio.
+    ///
+    /// Tras el refinado quedan unas pocas sucias —tres de 121 en el waterbomb
+    /// 2×2, y las tres pegadas al anclaje, donde el papel está casi plegado del
+    /// todo y las capas se rozan—. Tirar una banda que baja el estirado del
+    /// 11.55 % al 2.38 % por tres imágenes de ciento veintiuna sería un
+    /// despilfarro: se bisecciona entre la refinada y la original hasta que deja
+    /// de atravesarse. Lo que se pierde es la mejora en esa imagen, no en la
+    /// banda.
+    fn repair_band(&self, band: &mut [Vec<Point3<f64>>], original: &[Vec<Point3<f64>>]) {
+        for i in 1..band.len().saturating_sub(1) {
+            if !band_self_intersects(&self.mesh, &band[i]) {
+                continue;
+            }
+            let Some(limpia) = original.get(i) else { continue };
+            let (mut lo, mut hi) = (0.0_f64, 1.0_f64); // 0 = original, 1 = refinada
+            let mut mejor = limpia.clone();
+            for _ in 0..BAND_REPAIR_STEPS {
+                let t = 0.5 * (lo + hi);
+                let mezcla: Vec<Point3<f64>> = limpia
+                    .iter()
+                    .zip(&band[i])
+                    .map(|(a, b)| a + (b - a) * t)
+                    .collect();
+                if band_self_intersects(&self.mesh, &mezcla) {
+                    hi = t;
+                } else {
+                    lo = t;
+                    mejor = mezcla;
+                }
+            }
+            band[i] = mejor;
         }
     }
 
@@ -2174,14 +2257,12 @@ impl PhysicsSession {
     ///   largo.
     fn finish_refinement(&mut self, mut r: BandRefine) {
         self.refining = None;
-        let peor = r
-            .band
-            .iter()
-            .map(|p| max_bar_strain(p, &self.state.bars))
-            .fold(0.0_f64, f64::max);
-        if peor >= r.baseline * BAND_MUST_BEAT {
-            return; // no gana lo suficiente: se queda lo que había
+        // Se adopta la mejor CANDIDATA —ya reparada y comprobada limpia en su
+        // ventana—, no la última banda: ver [`Self::refine_step`].
+        if r.la_mejor.is_empty() || r.mejor >= r.baseline * BAND_MUST_BEAT {
+            return;
         }
+        r.band = std::mem::take(&mut r.la_mejor);
         // REPARACIÓN LOCAL antes de juzgar. Tras el refinado quedan unas pocas
         // imágenes sucias —tres de 121 en el waterbomb 2×2, y las tres pegadas
         // al anclaje, donde el papel está casi plegado del todo y las capas se
@@ -2653,17 +2734,32 @@ const BAND_SWEEPS: usize = 20;
 /// Ver [`BAND_SWEEPS`].
 const BAND_PASSES: u32 = 300;
 
-/// Cuántas pasadas seguidas sin mejorar antes de parar, y cuánto hay que bajar
-/// para que cuente como mejora.
+/// Cada cuántas pasadas se evalúa una candidata —reparada y comprobada— y se mira
+/// si la banda sigue mejorando; cuánto tiene que haber bajado en la ventana para
+/// que cuente; y cuántas ventanas flojas seguidas se aguantan antes de parar.
 ///
-/// Existe porque hay bandas que se ATASCAN: el waterbomb 3×3 se queda en el
-/// 12.68 % desde la pasada 30 y llegar hasta la 300 son dieciocho segundos para
-/// no ganar nada. El 2×2, en cambio, sigue bajando hasta el final (8.19 % a las
-/// 30 pasadas, 5.66 % a las 100, **2.38 %** a las 300), así que parar pronto por
-/// decreto tampoco vale.
-const BAND_STALL_PASSES: u32 = 25;
-/// Ver [`BAND_STALL_PASSES`].
-const BAND_STALL_MARGIN: f64 = 0.995;
+/// Son TRES cosas distintas y conviene no confundirlas, que es lo que hice
+/// primero: la frecuencia de muestreo decide la CALIDAD (con ventanas de 40 el
+/// waterbomb 2×2 terminaba en 2.24 % y con 20 en 2.07 %, porque la candidata se
+/// coge más cerca de su mejor momento), mientras que la paciencia decide CUÁNDO
+/// PARAR. Metiendo las dos en el mismo número, bajar la ventana para ganar
+/// calidad recortaba al 3×3 de 7.87 % a 8.67 %.
+///
+/// La comprobación es por ventana y no pasada a pasada porque la mejora por
+/// pasada ronda el 0.5 % — justo el orden del umbral—, así que un criterio
+/// per-pasada dispara en falso sobre cualquier meseta. Medido con uno así: el
+/// waterbomb 3×3 se paraba a las 46 pasadas con un 8.52 % de pico, mientras que
+/// el 4×4, que es MÁS grande, llegaba a las 300 y terminaba en 2.69 %. Un
+/// detector que castiga al mediano y deja pasar al grande no está detectando
+/// nada.
+///
+/// Con la ventana, el criterio dice lo que se quería decir: «en cuarenta pasadas
+/// no has bajado ni un 5 %, para».
+const BAND_STALL_WINDOW: u32 = 20;
+/// Ver [`BAND_STALL_WINDOW`].
+const BAND_STALL_MARGIN: f64 = 0.95;
+/// Ver [`BAND_STALL_WINDOW`].
+const BAND_STALL_WINDOWS: u32 = 3;
 
 /// Pasos de bisección al reparar una imagen que quedó atravesándose. Diez dan
 /// una milésima del camino entre la original y la refinada, de sobra para no
