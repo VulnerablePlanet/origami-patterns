@@ -628,6 +628,89 @@ pub fn straight_cross_vertices(cp: &CreasePattern) -> Vec<VertexId> {
         .collect()
 }
 
+/// Cuántos pliegues puede tener este patrón A MEDIO DOBLAR a la vez sin estirar
+/// el papel. Cota superior.
+///
+/// # Qué pregunta responde
+///
+/// «¿Cuánto de esta figura se puede plegar de verdad?». El motor sabía decir que
+/// un patrón no tiene plegado rígido ([`straight_cross_vertices`]) pero no
+/// CUÁNTO le falta, y sin ese número no se puede distinguir un plegado que se
+/// queda a un pelo de uno que solo dobla la mitad del papel.
+///
+/// Cuenta pliegues en ángulo INTERMEDIO: ni planos (0) ni cerrados del todo
+/// (±π). Los dos extremos están permitidos siempre —de hecho el estado
+/// completamente plegado, con TODO a ±π, es isométrico exacto: medido, cierra
+/// con residuo 3.5e-16 en el waterbomb 1×1 y 1.7e-11 en el 3×3—. Lo que esta
+/// cota acota es el CAMINO, no el destino.
+///
+/// # De dónde sale
+///
+/// De la medida de [`straight_cross_vertices`]: en un cruce de rectas, con
+/// ángulos intermedios **solo una de las dos rectas puede estar activa**. Así
+/// que cada cruce obliga a dos de sus cuatro creases a estar en un extremo, y la
+/// cota es `pliegues − 2·(cruces independientes)`.
+///
+/// «Independientes» = que no compartan crease. Se toma un subconjunto de cruces
+/// disjuntos por creases y se cuenta sobre él, que es lo que la hace una cota
+/// SUPERIOR válida siempre: si dos cruces comparten una crease, una sola podría
+/// servirles a los dos y bloquear menos. En los waterbomb del generador no se
+/// da el caso —verificado, cero creases compartidas entre cruces— así que ahí la
+/// cuenta es exacta.
+///
+/// # Y está CONFIRMADA por un oráculo independiente
+///
+/// La cota se calcula contando cruces en el dibujo PLANO. El solver rígido llega
+/// al mismo número por un camino que no la conoce —continuación de Newton sobre
+/// el cierre esférico— y **acierta los cuatro casos**:
+///
+/// | patrón        | pliegues | cruces | cota | lo que dobló el solver |
+/// |---------------|----------|--------|------|------------------------|
+/// | waterbomb 1×1 | 4        | 1      | 2    | **2**                  |
+/// | waterbomb 2×2 | 20       | 4      | 12   | **12**                 |
+/// | waterbomb 3×3 | 48       | 9      | 30   | **30**                 |
+/// | waterbomb 4×4 | 88       | 16     | 56   | **56**                 |
+///
+/// Que dos cálculos sin nada en común coincidan exactamente cuatro veces dice
+/// que la cota no solo es válida: se ALCANZA. El solver no se estaba quedando
+/// corto — plegaba todo lo que la geometría permite, y el estirado que queda es
+/// el precio de pedirle más.
+///
+/// **En pasado, y a propósito.** Esa columna se midió con el tope de
+/// [`multi_dof_trajectory`] levantado. Hoy no se puede reproducir: la puerta por
+/// motivo de ese mismo camino corta en cuanto ve un cruce de rectas —
+/// precisamente para no gastar 485 ms en una trayectoria que la guarda va a
+/// rechazar—, así que estos patrones salen con `NotSingleDof` antes de llegar a
+/// doblar nada. La medida sigue valiendo como confirmación; simplemente no es un
+/// test que se pueda escribir contra la API pública.
+///
+/// # Para qué sirve el número
+///
+/// Para no prometer lo que no se puede dar. Un waterbomb 3×3 tiene un tope del
+/// 62 % de sus pliegues a medio doblar; pedirle el 100 % es pedir que el papel
+/// se estire, y eso es exactamente lo que la simulación acaba haciendo (12.7 %
+/// de estirado). El aviso que ve quien dibuja puede pasar de «esto no tiene
+/// plegado rígido» a decir cuánto.
+///
+/// Un patrón sin cruces devuelve todos sus pliegues: la cota no dice nada de él.
+pub fn intermediate_fold_ceiling(cp: &CreasePattern) -> usize {
+    let plegables = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
+    // Subconjunto de cruces que no comparten NINGUNA crease entre sí. Cada uno
+    // obliga a dos creases distintas, así que el bloqueo mínimo es `2·|D|` y la
+    // cota `pliegues − 2·|D|` no puede quedarse corta.
+    let mut tomadas: std::collections::BTreeSet<CreaseId> = std::collections::BTreeSet::new();
+    let mut disjuntos = 0usize;
+    for v in straight_cross_vertices(cp) {
+        let star = cp.vertex_star(v);
+        if star.iter().any(|c| tomadas.contains(c)) {
+            continue; // comparte con uno ya contado: no suma bloqueo garantizado
+        }
+        tomadas.extend(star);
+        disjuntos += 1;
+    }
+    plegables.saturating_sub(2 * disjuntos)
+}
+
 /// Residuo de cierre de lazo en un vértice interior: `‖M − I‖` donde `M` es el
 /// producto ordenado de rotaciones (fold diédrico + sector plano) alrededor del
 /// vértice. Público para que los tests verifiquen el invariante duro (=identidad)

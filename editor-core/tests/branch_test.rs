@@ -221,3 +221,52 @@ fn un_patron_grande_pero_barato_no_se_rechaza_por_tamano() {
         "el acordeón de {plegables} pliegues debe doblarlos todos, y dobla {doblados}"
     );
 }
+
+/// GARANTIZA la COTA de plegado intermedio.
+///
+/// `intermediate_fold_ceiling` cuenta cruces de rectas en el dibujo PLANO y
+/// deduce cuántos pliegues pueden estar a medio doblar a la vez sin estirar el
+/// papel:
+///
+/// | patrón        | pliegues | cruces | cota |
+/// |---------------|----------|--------|------|
+/// | waterbomb 1×1 | 4        | 1      | 2    |
+/// | waterbomb 2×2 | 20       | 4      | 12   |
+/// | waterbomb 3×3 | 48       | 9      | 30   |
+/// | waterbomb 4×4 | 88       | 16     | 56   |
+///
+/// Esa columna coincide EXACTAMENTE con lo que el solver rígido llegaba a doblar
+/// cuando se le dejaba intentarlo (medido con el tope de `multi_dof_trajectory`
+/// levantado): dos cálculos sin nada en común, cuatro coincidencias. Hoy no se
+/// puede reproducir aquí porque la puerta por motivo de ese camino corta antes
+/// —lo comprueba `el_waterbomb_cae_a_fisica_por_un_motivo_con_nombre`—, así que
+/// lo que este test fija es la cota, y la confirmación queda escrita en el
+/// doc-comment de la función.
+#[test]
+fn la_cota_de_plegado_intermedio() {
+    use engine::bar_hinge::intermediate_fold_ceiling;
+    for (celdas, esperada) in [(1usize, 2usize), (2, 12), (3, 30), (4, 56)] {
+        let cp = cp_de(generators::waterbomb(celdas, 0.3));
+        let plegables = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
+        assert_eq!(
+            intermediate_fold_ceiling(&cp),
+            esperada,
+            "la cota del waterbomb {celdas}×{celdas} cambió (tiene {plegables} pliegues):              si el generador cambió el patrón hay que volver a medir, y si no, la cuenta              de cruces está mal"
+        );
+    }
+}
+
+/// GARANTIZA que la cota no muerde donde no debe: un patrón sin cruces de rectas
+/// puede plegar TODOS sus pliegues a medio camino, y la cota tiene que decirlo.
+#[test]
+fn sin_cruces_la_cota_no_quita_nada() {
+    use engine::bar_hinge::intermediate_fold_ceiling;
+    for (nombre, cp) in miuras() {
+        let plegables = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
+        assert_eq!(
+            intermediate_fold_ceiling(&cp),
+            plegables,
+            "{nombre} no tiene cruces de rectas: la cota debe dejarle sus {plegables} pliegues"
+        );
+    }
+}

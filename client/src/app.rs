@@ -1385,12 +1385,24 @@ fn sync_physics_mesh(
                             d * 100.0
                         )
                     } else {
+                        // Y ahora se puede decir CUANTO, no solo que no. La cota
+                        // sale de contar cruces en el dibujo plano, sin simular
+                        // nada: ver `bar_hinge::intermediate_fold_ceiling`.
+                        let tope = engine::bar_hinge::intermediate_fold_ceiling(&view.cp);
+                        let total = view
+                            .cp
+                            .creases
+                            .iter()
+                            .filter(|c| c.assignment.is_fold())
+                            .count();
                         format!(
                             "Plegado ELASTICO: esta figura no tiene plegado RIGIDO. {} de sus \
                              vertices son un cruce de dos rectas, y por ahi el papel solo puede \
-                             doblarse por una de las dos a la vez; para plegarlo entero tiene \
-                             que curvarse. Lo que ves es esa curvatura, con un {:.0} % de \
-                             estirado — no es un fallo de tu dibujo ni del simulador.",
+                             doblarse por una de las dos a la vez: como mucho {tope} de sus \
+                             {total} pliegues pueden estar a medio doblar a la vez sin estirar \
+                             el papel. Para cerrarlos todos tiene que curvarse, y eso es lo que \
+                             ves — con un {:.0} % de estirado. No es un fallo de tu dibujo ni \
+                             del simulador.",
                             cruces.len(),
                             d * 100.0
                         )

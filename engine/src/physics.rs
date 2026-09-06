@@ -2094,6 +2094,61 @@ impl PhysicsSession {
     /// con uno solo la simulación acierta siempre (0.0–0.2 %), con más de uno
     /// falla (6.5–13.7 %) — y falla igual con la asignación de libro que con la
     /// de los generadores, así que tampoco es cosa de la asignación.
+    ///
+    /// # CUÁNTO de esto es irreducible
+    ///
+    /// Parte no lo es en absoluto, y parte no se puede quitar de ninguna manera.
+    /// La frontera se mide apretando la isometría (`isometry_passes` a 1, 10, 50
+    /// y 200) y viendo qué se paga por cada punto de estirado que se quita:
+    ///
+    /// | patrón        | iso=1        | iso=10       | iso=50       | iso=200      |
+    /// |---------------|--------------|--------------|--------------|--------------|
+    /// | waterbomb 3×3 | 12.7 % / 66  | 11.3 % / 62  | 7.9 % / 54   | 4.2 % / 47   |
+    /// | waterbomb 2×2 | 3.8 % / 82   | 7.1 % / 84   | 4.9 % / 83   | 4.4 % / 58   |
+    /// | `non_rigid`   | 9.0 % / 98   | 9.0 % / 97   | 8.9 % / 99   | 3.7 % / 76   |
+    ///
+    /// (estirado / cierre medio en %). **Ni con 200 pasadas llega a cero**: no
+    /// hay un techo que alcanzar, hay una FRONTERA — cada punto de estirado que
+    /// se quita se paga en cierre.
+    ///
+    /// Y hay una razón geométrica detrás, que se cuenta sin simular:
+    /// [`bar_hinge::intermediate_fold_ceiling`](crate::bar_hinge::intermediate_fold_ceiling)
+    /// dice cuántos pliegues puede tener este patrón a medio doblar a la vez sin
+    /// estirar el papel. Para el waterbomb 3×3 son 30 de 48, un 62 %. Pedirle el
+    /// 100 % —que es lo que hace [`directed_fold_target`]— es pedir que el papel
+    /// se estire, y esto mide cuánto le cuesta obedecer.
+    ///
+    /// # Lo que se probó para quitarlo, y no sirvió
+    ///
+    /// La **continuación invertida**: anclar el recorrido en el estado plegado,
+    /// que es isométrico exacto —`reconstruct_positions` a ±π da 0.000 % de
+    /// estirado y cero penetraciones en los tres waterbomb— y desdoblar hacia el
+    /// plano. La idea es buena y la literatura la respalda (An, Benbernou,
+    /// Demaine y Rus, *Robotica* 29(1), 2011: desdoblar converge mejor que
+    /// plegar). Aquí se estrella contra dos muros medidos:
+    ///
+    /// 1. **La CCD congela el estado plegado.** Con las capas apiladas todo cae
+    ///    dentro de su umbral y `advance_with_ccd` devuelve `toi = 0` en todos
+    ///    los pasos: 968 frenazos de 968. Ojo, poner `contact_thickness = 0` no
+    ///    basta — apaga el constraint, no la CCD.
+    /// 2. **El estado plegado es TAMBIÉN una singularidad.** Saltándose la CCD,
+    ///    la cinemática se mueve, y cada continuación resulta ser buena SOLO
+    ///    CERCA DE SU ANCLA. Sobre el waterbomb 3×3, estirado a lo largo del
+    ///    mando (0 % → 100 %):
+    ///
+    ///    | recorrido | 0 %  | 40 % | 80 %  | 100 %    |
+    ///    |-----------|------|------|-------|----------|
+    ///    | de ida    | 0.02 | 3.23 | 9.18  | **12.67**|
+    ///    | invertido | 1.68 | 7.38 | 22.67 | **5.65** |
+    ///
+    ///    El invertido mejora mucho el extremo (12.67 → 5.65 %, y el cierre de
+    ///    66 a 91) pero destroza el camino y no aterriza plano: se queda con un
+    ///    16 % de cierre con el mando a cero.
+    ///
+    /// Corolario para quien lo retome: pegar las dos mitades TAMPOCO sirve —
+    /// medido, la invertida es peor que la de ida en todos los puntos salvo el
+    /// 100 %. Lo que el dato pide es anclar los DOS extremos a la vez (banda
+    /// elástica / NEB), no elegir uno.
     pub fn fold_distortion(&self) -> Option<f64> {
         let t = self.trajectory.as_ref()?;
         if self.building.is_some() {
