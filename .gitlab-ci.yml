@@ -17,10 +17,26 @@ stages:
 variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
 
-# Cache POR JOB (key con $CI_JOB_NAME): los tres jobs Rust producen target/
-# incompatibles entre sí (tests nativos, wasm, persistence) y una key
+# Cache POR JOB (key con $CI_JOB_NAME): los jobs Rust producen target/
+# incompatibles entre sí (tests nativos, wasm, persistence, cliente) y una key
 # compartida es last-writer-wins — cada pipeline descargaría el target/ de
 # otro job y recompilaría igual, pagando además el zip/unzip de varios GB.
+
+# LA PUERTA MATEMÁTICA, y por eso NO compila el cliente.
+#
+# `--exclude client` no es un atajo: es lo que impide que esta puerta la tumbe
+# una dependencia GRÁFICA. El cliente es Bevy, y su build NATIVO en Linux exige
+# el stack de ventanas del sistema (`wayland-client` y compañía) que la imagen
+# `rust` no trae. Con `cargo test --workspace` a secas, este job llevaba SEIS
+# DÍAS fallando en `main` —`wayland-sys` panicando en su build script, exit
+# 101—, y con él fallaba el pipeline entero: la puerta que dice «ninguna fase
+# avanza si esto falla» no verificaba nada desde hacía una semana, y nadie
+# podía distinguir un fallo real de ese ruido.
+#
+# El cliente NO se queda sin cubrir: `client:test` corre sus tests con las
+# librerías de sistema puestas, y `client:wasm-build` valida su target de
+# deploy. Lo que se separa es la RESPONSABILIDAD, que es justo lo que ya hacía
+# el resto del fichero.
 engine:test:
   stage: test
   image: rust:1.97.1
@@ -30,7 +46,25 @@ engine:test:
       - target/
       - .cargo/registry/
   script:
-    - cargo test --workspace
+    - cargo test --workspace --exclude client
+
+# Los tests del CLIENTE (150: input, selección, historial, picking, gizmos…).
+# Son lógica pura y no abren ninguna ventana, pero el crate es Bevy y enlazar su
+# backend nativo de Linux SÍ exige estas librerías. Van aquí y no en
+# `engine:test` para que la puerta matemática no dependa de ellas.
+client:test:
+  stage: test
+  image: rust:1.97.1
+  cache:
+    key: cargo-$CI_JOB_NAME
+    paths:
+      - target/
+      - .cargo/registry/
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libudev-dev
+  script:
+    - cargo test -p client
 
 # Fase 3.4: puerta de compatibilidad WASM del cliente. Valida SOLO que el crate
 # `client` compila a wasm32-unknown-unknown (deploy estático del visor 3D); no
