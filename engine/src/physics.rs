@@ -1494,9 +1494,12 @@ pub struct PhysicsSession {
 /// paga el cómputo, y no distingue «no hacía falta afinar» de «se calculó una
 /// mejora real y no se adoptó».
 ///
-/// Medido en el waterbomb 5×5: la banda baja de 12.95 % a 11.44 % con todas las
-/// ventanas limpias, y [`BAND_MUST_BEAT`] exige bajar de 10.36 %. Se descarta
-/// entera después de 13.6 s de segundo plano. Con esto al menos se puede decir.
+/// El caso que lo motivó: el waterbomb 5×5 bajaba de 12.95 % a 11.44 % con todas
+/// las ventanas limpias y se descartaba entero por no batir un margen del 20 %,
+/// después de 13.6 s de segundo plano. Esa puerta ya no existe —ver
+/// [`band_is_worth_adopting`]— pero el desenlace sí sigue haciendo falta: una
+/// banda puede quedar peor tras reparar sus imágenes sucias, y entonces no
+/// entra, y hay que poder decirlo.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RefinementOutcome {
     /// La banda ENTRÓ: el pico del recorrido pasó de `antes` a `despues`.
@@ -1506,8 +1509,9 @@ pub enum RefinementOutcome {
         /// Pico del recorrido que se adopta, como fracción.
         despues: f64,
     },
-    /// Se calculó una banda mejor Y limpia, pero no batió el margen de
-    /// [`BAND_MUST_BEAT`] y se descartó. `mejor` es lo que llegó a valer.
+    /// Se calculó una banda pero no se adoptó: reparar sus imágenes sucias
+    /// deshizo la ganancia y quedaba peor que el recorrido que había. `mejor` es
+    /// lo que llegó a valer. Ver [`band_is_worth_adopting`].
     NotWorthIt {
         /// Pico del recorrido que se conserva, como fracción.
         antes: f64,
@@ -2311,13 +2315,10 @@ impl PhysicsSession {
             self.last_refinement = Some(RefinementOutcome::NoCleanBand { antes: r.baseline });
             return;
         }
-        if r.mejor >= r.baseline * BAND_MUST_BEAT {
-            self.last_refinement = Some(RefinementOutcome::NotWorthIt {
-                antes: r.baseline,
-                mejor: r.mejor,
-            });
-            return;
-        }
+        // Y aquí ya no hay nada que decidir: `mejor` arranca valiendo `baseline` y
+        // solo se mueve cuando una candidata LIMPIA lo baja, así que tener
+        // candidata es tener mejora. El juicio va después de reparar, que es
+        // cuando se sabe con qué banda se está tratando de verdad.
         r.band = std::mem::take(&mut r.la_mejor);
         // REPARACIÓN LOCAL antes de juzgar. Tras el refinado quedan unas pocas
         // imágenes sucias —tres de 121 en el waterbomb 2×2, y las tres pegadas
@@ -2366,7 +2367,7 @@ impl PhysicsSession {
             .iter()
             .map(|p| max_bar_strain(p, &self.state.bars))
             .fold(0.0_f64, f64::max);
-        if peor >= r.baseline * BAND_MUST_BEAT {
+        if !band_is_worth_adopting(r.baseline, peor) {
             self.last_refinement = Some(RefinementOutcome::NotWorthIt {
                 antes: r.baseline,
                 mejor: peor,
@@ -2843,13 +2844,36 @@ const BAND_REPAIR_STEPS: usize = 10;
 /// el hueco entre ambos es tan grande que este umbral no es delicado.
 const ANCHOR_TOLERANCE: f64 = 1e-6;
 
-/// Cuánto tiene que MEJORAR la banda para ganarse el sitio: se adopta si su
-/// estirado máximo baja de esta fracción del que había.
+/// ¿Merece la pena cambiar el recorrido por esta banda ya reparada?
 ///
-/// El margen existe porque el refinado es caro y no monótono: cambiar la tabla
-/// por otra que empata no compensa el riesgo de haber movido algo, y cambiarla
-/// por una peor sería inaceptable.
-const BAND_MUST_BEAT: f64 = 0.8;
+/// **Basta con que su pico no EMPEORE**, y la razón es que el pico no es lo
+/// único que cambia: el último fotograma de la banda es el anclaje isométrico
+/// exacto, así que adoptarla lleva el EXTREMO —que es lo que mide
+/// [`PhysicsSession::fold_distortion`] y lo que el usuario mira— a 0.00 %.
+///
+/// Antes esto era un margen del 20 % sobre el pico de partida, y estaba mal por
+/// tres motivos, los tres medidos:
+///
+/// 1. **Tiraba figuras que pasaban a CERRAR.** El waterbomb 5×5 bajaba el pico
+///    del 12.95 % al 11.44 % —un 11.7 % relativo, insuficiente para el margen— y
+///    se descartaba entero. Adoptándolo, su extremo va del 12.95 % al **0.00 %**
+///    y la figura cierra a **180.0°**. Igual el 6×6: pico 11.81 % → 10.58 %,
+///    extremo a 0.00 %, cierre a 180.0°.
+/// 2. **El margen era relativo a un valor que varía.** «Mejora un 20 % de lo que
+///    tenías» premia a los patrones que parten peor y castiga a los que parten
+///    cerca de bien, que es justo al revés; y no guarda ninguna relación con
+///    [`DISTORTION_WARNING`], que es el único umbral que el usuario ve.
+/// 3. **El argumento del coste no se sostiene al juzgar.** El margen existía
+///    «porque el refinado es caro»; cuando se decide, los segundos YA están
+///    gastados y negarse no los devuelve.
+///
+/// Lo que sí sigue impidiendo —y es lo único que hacía falta— es cambiar el
+/// recorrido por otro PEOR: reparar las imágenes sucias puede deshacer parte de
+/// la ganancia, así que la banda se vuelve a pesar DESPUÉS de repararla y solo
+/// entonces se juzga.
+fn band_is_worth_adopting(baseline: f64, peor: f64) -> bool {
+    peor <= baseline
+}
 
 // ===========================================================================
 // 8.9 — Plegado POR FÍSICA de patrones no rígidos (ADR-0007)
@@ -3345,6 +3369,40 @@ mod tests {
         assert!(
             band_interior_self_intersects(&mesh, &banda),
             "la imagen 1 la mueve el refinado: si se atraviesa, la banda no vale"
+        );
+    }
+
+    /// GARANTIZA que una mejora PEQUEÑA del pico se adopta igual, porque el
+    /// pico no es lo único que cambia.
+    ///
+    /// El caso que lo motiva, medido: el waterbomb 5×5 baja el pico del 12.95 %
+    /// al 11.44 % —un 11.7 % relativo— y el margen del 20 % que había antes lo
+    /// rechazaba. Pero el ÚLTIMO fotograma de la banda es el anclaje isométrico
+    /// exacto, así que adoptarla lleva el EXTREMO del 12.95 % al **0.00 %** y la
+    /// figura pasa a cerrar a 180.0°. Rechazar eso por el pico intermedio es
+    /// juzgar el recorrido entero por su peor momento y tirar lo que el usuario
+    /// mira, que es la figura terminada.
+    #[test]
+    fn una_mejora_pequena_del_pico_se_adopta_igual() {
+        assert!(
+            band_is_worth_adopting(0.129_545, 0.114_425),
+            "el 5×5 mejora de verdad y su extremo se vuelve isométrico: entra"
+        );
+        assert!(
+            band_is_worth_adopting(0.118_130, 0.105_821),
+            "y el 6×6 igual"
+        );
+    }
+
+    /// GARANTIZA lo único que la puerta tiene que seguir impidiendo: cambiar el
+    /// recorrido por otro PEOR. La reparación de las imágenes sucias puede
+    /// deshacer parte de la ganancia, así que se vuelve a pesar despues.
+    #[test]
+    fn una_banda_peor_no_entra() {
+        assert!(!band_is_worth_adopting(0.1295, 0.1300));
+        assert!(
+            band_is_worth_adopting(0.1295, 0.1295),
+            "empatar en el pico NO es empatar: el extremo se vuelve isométrico igual"
         );
     }
 

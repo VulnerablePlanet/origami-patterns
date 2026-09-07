@@ -2097,10 +2097,13 @@ fn draw_overlay(
 /// ese caso el porcentaje que ya se enseña ES el bueno—.
 ///
 /// Existe porque el afinado corre en segundo plano y puede tirar su propio
-/// trabajo. Medido: el waterbomb 5×5 baja de 12.95 % a 11.44 % con todas las
-/// ventanas limpias y se descarta por no batir el margen; el 6×6, de 11.81 % a
-/// 10.58 %. Sin esto el usuario paga catorce y veintiún segundos de cómputo, ve
-/// el número de partida, y no tiene forma de saber que se intentó.
+/// trabajo. El caso que lo motivó —el waterbomb 5×5 y el 6×6, descartados por un
+/// margen relativo pese a mejorar de verdad— ya no ocurre: esa puerta se cambió
+/// por `engine::physics::band_is_worth_adopting`. Pero quedan dos formas de
+/// terminar sin adoptar —reparar las imágenes sucias puede dejar la banda peor
+/// que el recorrido que había, y puede no quedar ninguna limpia—, y en las dos
+/// el usuario paga el cómputo, ve el número de partida, y sin esto no tendría
+/// forma de saber que se intentó.
 fn nota_del_afinado(desenlace: Option<engine::physics::RefinementOutcome>) -> Option<String> {
     use engine::physics::RefinementOutcome as R;
     match desenlace? {
@@ -2124,11 +2127,9 @@ mod afinado_tests {
     /// GARANTIZA que un afinado que calcula una mejora y la descarta NO lo hace
     /// en silencio, y que dice a cuánto llegó.
     ///
-    /// Medido: el waterbomb 5×5 baja de 12.95 % a 11.44 % con todas sus ventanas
-    /// limpias, y se descarta por no batir el margen; el 6×6, de 11.81 % a
-    /// 10.58 %. Sin esta línea el usuario paga catorce y veintiún segundos de
-    /// segundo plano, ve el número de partida, y no tiene forma de saber que se
-    /// intentó siquiera.
+    /// Sin esta línea el usuario paga el segundo plano —catorce segundos en el
+    /// waterbomb 5×5, veintiuno en el 6×6—, ve el número de partida, y no tiene
+    /// forma de saber que se intentó siquiera.
     #[test]
     fn una_mejora_descartada_se_cuenta_y_dice_a_cuanto_llego() {
         let nota = nota_del_afinado(Some(RefinementOutcome::NotWorthIt {
