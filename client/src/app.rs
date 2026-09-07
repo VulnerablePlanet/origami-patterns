@@ -1410,7 +1410,7 @@ fn sync_physics_mesh(
                     // simulador no ha encontrado la forma» seria echarnos la
                     // culpa de una propiedad del dibujo que ademas es correcta.
                     let cruces = engine::bar_hinge::straight_cross_vertices(&view.cp);
-                    let texto = if cruces.is_empty() {
+                    let mut texto = if cruces.is_empty() {
                         format!(
                             "Plegado APROXIMADO: el simulador no ha encontrado la forma exacta \
                              de esta figura y el papel de la pantalla sale estirado un {:.0} %. \
@@ -1441,6 +1441,12 @@ fn sync_physics_mesh(
                             d * 100.0
                         )
                     };
+                    // Y si el afinado calculo algo y no lo adopto, se DICE. Es
+                    // la diferencia entre «no hacia falta» y «se calculo una
+                    // mejora y se tiro»: ver `nota_del_afinado`.
+                    if let Some(nota) = nota_del_afinado(view.session.last_refinement()) {
+                        texto.push_str(&nota);
+                    }
                     feedback.0 = crate::editor::BuildFeedback::Warning(texto);
                 }
             }
@@ -2081,5 +2087,81 @@ fn draw_overlay(
             }
             gizmos.linestrip(outline, red);
         }
+    }
+}
+
+/// Lo que hay que AÑADIR al aviso cuando el afinado en segundo plano no llegó a
+/// adoptar su resultado.
+///
+/// `None` cuando no hay nada que contar: o no se afinó, o se afinó y entró —y en
+/// ese caso el porcentaje que ya se enseña ES el bueno—.
+///
+/// Existe porque el afinado corre en segundo plano y puede tirar su propio
+/// trabajo. Medido: el waterbomb 5×5 baja de 12.95 % a 11.44 % con todas las
+/// ventanas limpias y se descarta por no batir el margen; el 6×6, de 11.81 % a
+/// 10.58 %. Sin esto el usuario paga catorce y veintiún segundos de cómputo, ve
+/// el número de partida, y no tiene forma de saber que se intentó.
+fn nota_del_afinado(desenlace: Option<engine::physics::RefinementOutcome>) -> Option<String> {
+    use engine::physics::RefinementOutcome as R;
+    match desenlace? {
+        R::Adopted { .. } => None,
+        R::NotWorthIt { mejor, .. } => Some(format!(
+            " Se intento afinar el recorrido en segundo plano y se llego a un {:.0} %              de estirado, pero la mejora no basto para sustituir al recorrido que ya              habia, asi que se descarto.",
+            mejor * 100.0
+        )),
+        R::NoCleanBand { .. } => Some(
+            " Se intento afinar el recorrido en segundo plano y no se pudo usar nada:              las formas intermedias que salian atravesaban el papel."
+                .to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod afinado_tests {
+    use super::nota_del_afinado;
+    use engine::physics::RefinementOutcome;
+
+    /// GARANTIZA que un afinado que calcula una mejora y la descarta NO lo hace
+    /// en silencio, y que dice a cuánto llegó.
+    ///
+    /// Medido: el waterbomb 5×5 baja de 12.95 % a 11.44 % con todas sus ventanas
+    /// limpias, y se descarta por no batir el margen; el 6×6, de 11.81 % a
+    /// 10.58 %. Sin esta línea el usuario paga catorce y veintiún segundos de
+    /// segundo plano, ve el número de partida, y no tiene forma de saber que se
+    /// intentó siquiera.
+    #[test]
+    fn una_mejora_descartada_se_cuenta_y_dice_a_cuanto_llego() {
+        let nota = nota_del_afinado(Some(RefinementOutcome::NotWorthIt {
+            antes: 0.1295,
+            mejor: 0.1144,
+        }))
+        .expect("una mejora descartada tiene algo que contar");
+        assert!(
+            nota.contains("11 %"),
+            "la nota debe decir a cuánto llegó el afinado; dice: {nota}"
+        );
+    }
+
+    /// GARANTIZA que no se cuenta lo que no hace falta contar: si la banda entró,
+    /// el número que ya se enseña ES el bueno, y añadir explicaciones sobre el
+    /// que había sería ruido.
+    #[test]
+    fn un_afinado_que_entra_no_anade_coletilla() {
+        assert!(nota_del_afinado(Some(RefinementOutcome::Adopted {
+            antes: 0.1155,
+            despues: 0.0238,
+        }))
+        .is_none());
+        assert!(nota_del_afinado(None).is_none());
+    }
+
+    /// GARANTIZA que el otro fracaso también se cuenta, y que se distingue: una
+    /// banda que no se pudo usar porque el papel se atravesaba no es lo mismo
+    /// que una que mejoró poco.
+    #[test]
+    fn una_banda_que_se_atraviesa_se_cuenta_aparte() {
+        let nota = nota_del_afinado(Some(RefinementOutcome::NoCleanBand { antes: 0.1181 }))
+            .expect("no poder usar nada también hay que decirlo");
+        assert!(!nota.contains("no basto"), "no es el mismo motivo: {nota}");
     }
 }

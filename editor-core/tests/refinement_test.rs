@@ -17,7 +17,7 @@ use editor_core::generators;
 use engine::cp::CreasePattern;
 use engine::physics::{
     dihedral_angle, max_bar_strain, HingeKind, Material, PhysicsParams, PhysicsSession,
-    DISTORTION_WARNING,
+    RefinementOutcome, DISTORTION_WARNING,
 };
 
 const NON_RIGID: &str = include_str!("../../engine/tests/fixtures/non_rigid.json");
@@ -84,6 +84,20 @@ fn el_refinado_deja_el_papel_menos_deformado_y_cerrado() {
             despues,
             antes * 100.0
         );
+        // Y el resultado se puede CONTAR: un afinado que entra lo dice, y dice
+        // desde dónde. Sin esto el visor no puede distinguir «no hacía falta»
+        // de «se calculó una mejora y se tiró».
+        match s.last_refinement() {
+            Some(RefinementOutcome::Adopted { antes: a, despues: d }) => assert!(
+                d < a,
+                "el waterbomb {celdas}×{celdas} dice haber adoptado y no mejora: {:.2} % -> {:.2} %",
+                a * 100.0,
+                d * 100.0
+            ),
+            otro => panic!(
+                "el waterbomb {celdas}×{celdas} adoptó la banda pero no lo cuenta: {otro:?}"
+            ),
+        }
         // Y CIERRA: todos los pliegues al final del recorrido.
         s.set_fold_progress(1.0);
         s.step();
@@ -151,8 +165,16 @@ fn el_refinado_se_niega_cuando_no_toca() {
     let miura = cp_de(generators::miura(3, 3, 0.7, 0.5, 0.3));
     let mut s = sesion(&miura);
     assert!(
+        s.last_refinement().is_none(),
+        "sin afinado no hay desenlace que contar"
+    );
+    assert!(
         !s.begin_refinement(&miura),
         "el Miura ya pliega exacto: refinarlo es gastar por gastar"
+    );
+    assert!(
+        s.last_refinement().is_none(),
+        "negarse a refinar NO es un desenlace: no se ha calculado nada"
     );
 
     // Sin anclaje.

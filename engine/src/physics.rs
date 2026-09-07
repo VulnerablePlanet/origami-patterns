@@ -1483,6 +1483,42 @@ pub struct PhysicsSession {
     /// El refinado del recorrido EN SEGUNDO PLANO, si hay uno en marcha. Ver
     /// [`BandRefine`].
     refining: Option<BandRefine>,
+    /// Cómo terminó el último afinado. Ver [`RefinementOutcome`].
+    last_refinement: Option<RefinementOutcome>,
+}
+
+/// Cómo terminó un afinado de recorrido, para que se pueda CONTAR.
+///
+/// Existe porque el afinado corre en segundo plano y puede tirar su propio
+/// trabajo, y hacerlo callando es lo peor de las dos cosas: el usuario espera,
+/// paga el cómputo, y no distingue «no hacía falta afinar» de «se calculó una
+/// mejora real y no se adoptó».
+///
+/// Medido en el waterbomb 5×5: la banda baja de 12.95 % a 11.44 % con todas las
+/// ventanas limpias, y [`BAND_MUST_BEAT`] exige bajar de 10.36 %. Se descarta
+/// entera después de 13.6 s de segundo plano. Con esto al menos se puede decir.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RefinementOutcome {
+    /// La banda ENTRÓ: el pico del recorrido pasó de `antes` a `despues`.
+    Adopted {
+        /// Pico de estirado del recorrido que había, como fracción.
+        antes: f64,
+        /// Pico del recorrido que se adopta, como fracción.
+        despues: f64,
+    },
+    /// Se calculó una banda mejor Y limpia, pero no batió el margen de
+    /// [`BAND_MUST_BEAT`] y se descartó. `mejor` es lo que llegó a valer.
+    NotWorthIt {
+        /// Pico del recorrido que se conserva, como fracción.
+        antes: f64,
+        /// Pico al que llegó la banda descartada, como fracción.
+        mejor: f64,
+    },
+    /// Ninguna candidata quedó limpia: no había nada que adoptar.
+    NoCleanBand {
+        /// Pico del recorrido que se conserva, como fracción.
+        antes: f64,
+    },
 }
 
 /// Refinado del recorrido por el MÉTODO DE LA CUERDA, sobre una tabla aparte.
@@ -1726,6 +1762,7 @@ impl PhysicsSession {
             trajectory: None,
             building: None,
             refining: None,
+            last_refinement: None,
         })
     }
 
@@ -2060,6 +2097,12 @@ impl PhysicsSession {
         self.refining.is_some()
     }
 
+    /// Cómo terminó el último afinado. `None` mientras no haya terminado
+    /// ninguno — negarse a arrancar NO es un desenlace: no se calculó nada.
+    pub fn last_refinement(&self) -> Option<RefinementOutcome> {
+        self.last_refinement
+    }
+
     /// Fracción del refinado ya hecha, en `[0, 1]`. `None` si no hay ninguno.
     pub fn refinement_progress(&self) -> Option<f64> {
         let r = self.refining.as_ref()?;
@@ -2259,7 +2302,20 @@ impl PhysicsSession {
         self.refining = None;
         // Se adopta la mejor CANDIDATA —ya reparada y comprobada limpia en su
         // ventana—, no la última banda: ver [`Self::refine_step`].
-        if r.la_mejor.is_empty() || r.mejor >= r.baseline * BAND_MUST_BEAT {
+        //
+        // Y CADA salida deja dicho por qué, incluidas las que no adoptan nada:
+        // el afinado corre en segundo plano y tirar el propio trabajo en
+        // silencio deja al usuario sin poder distinguir «no hacía falta» de «se
+        // calculó una mejora y no se adoptó». Ver [`RefinementOutcome`].
+        if r.la_mejor.is_empty() {
+            self.last_refinement = Some(RefinementOutcome::NoCleanBand { antes: r.baseline });
+            return;
+        }
+        if r.mejor >= r.baseline * BAND_MUST_BEAT {
+            self.last_refinement = Some(RefinementOutcome::NotWorthIt {
+                antes: r.baseline,
+                mejor: r.mejor,
+            });
             return;
         }
         r.band = std::mem::take(&mut r.la_mejor);
@@ -2299,6 +2355,7 @@ impl PhysicsSession {
         }
         // Y solo entonces se juzga. Si algo sigue sucio, la banda no entra.
         if band_interior_self_intersects(&self.mesh, &r.band) {
+            self.last_refinement = Some(RefinementOutcome::NoCleanBand { antes: r.baseline });
             return;
         }
         // La reparación puede haber deshecho parte de la ganancia: se vuelve a
@@ -2310,8 +2367,16 @@ impl PhysicsSession {
             .map(|p| max_bar_strain(p, &self.state.bars))
             .fold(0.0_f64, f64::max);
         if peor >= r.baseline * BAND_MUST_BEAT {
+            self.last_refinement = Some(RefinementOutcome::NotWorthIt {
+                antes: r.baseline,
+                mejor: peor,
+            });
             return;
         }
+        self.last_refinement = Some(RefinementOutcome::Adopted {
+            antes: r.baseline,
+            despues: peor,
+        });
         if let Some(t) = self.trajectory.as_mut() {
             t.samples = r.band.len() - 1;
             t.frames = r.band;
