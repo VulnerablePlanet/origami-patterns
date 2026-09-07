@@ -2227,7 +2227,7 @@ impl PhysicsSession {
             // una vez por ventana y no por pasada.
             if r.pass % BAND_STALL_WINDOW == 0 {
                 let mut candidata = r.band.clone();
-                self.repair_band(&mut candidata, &r.original);
+                repair_band(&self.mesh, &mut candidata, &r.original);
                 let limpia = !band_interior_self_intersects(&self.mesh, &candidata);
                 let suyo = candidata
                     .iter()
@@ -2250,42 +2250,6 @@ impl PhysicsSession {
             self.finish_refinement(r);
         } else {
             self.refining = Some(r);
-        }
-    }
-
-    /// Repara en local las imágenes que acabaron atravesándose, retrocediendo
-    /// hacia el fotograma ORIGINAL, que se sabe limpio.
-    ///
-    /// Tras el refinado quedan unas pocas sucias —tres de 121 en el waterbomb
-    /// 2×2, y las tres pegadas al anclaje, donde el papel está casi plegado del
-    /// todo y las capas se rozan—. Tirar una banda que baja el estirado del
-    /// 11.55 % al 2.38 % por tres imágenes de ciento veintiuna sería un
-    /// despilfarro: se bisecciona entre la refinada y la original hasta que deja
-    /// de atravesarse. Lo que se pierde es la mejora en esa imagen, no en la
-    /// banda.
-    fn repair_band(&self, band: &mut [Vec<Point3<f64>>], original: &[Vec<Point3<f64>>]) {
-        for i in 1..band.len().saturating_sub(1) {
-            if !self_intersects(&self.mesh, &band[i]) {
-                continue;
-            }
-            let Some(limpia) = original.get(i) else { continue };
-            let (mut lo, mut hi) = (0.0_f64, 1.0_f64); // 0 = original, 1 = refinada
-            let mut mejor = limpia.clone();
-            for _ in 0..BAND_REPAIR_STEPS {
-                let t = 0.5 * (lo + hi);
-                let mezcla: Vec<Point3<f64>> = limpia
-                    .iter()
-                    .zip(&band[i])
-                    .map(|(a, b)| a + (b - a) * t)
-                    .collect();
-                if self_intersects(&self.mesh, &mezcla) {
-                    hi = t;
-                } else {
-                    lo = t;
-                    mejor = mezcla;
-                }
-            }
-            band[i] = mejor;
         }
     }
 
@@ -2326,34 +2290,13 @@ impl PhysicsSession {
         // rozan—. Tirar una banda que baja el estirado del 11.55 % al 2.38 % por
         // tres imágenes de ciento veintiuna sería un despilfarro.
         //
-        // Se repara retrocediendo hacia el fotograma ORIGINAL, que se sabe
-        // limpio: bisección entre la imagen refinada y la de partida hasta que
-        // deje de atravesarse. Lo que se pierde es la mejora en esa imagen
-        // concreta, no en la banda.
-        for i in 1..r.band.len() - 1 {
-            if !self_intersects(&self.mesh, &r.band[i]) {
-                continue;
-            }
-            let Some(limpia) = r.original.get(i) else { continue };
-            let mut lo = 0.0_f64; // 0 = original (limpia), 1 = refinada
-            let mut hi = 1.0_f64;
-            let mut mejor = limpia.clone();
-            for _ in 0..BAND_REPAIR_STEPS {
-                let t = 0.5 * (lo + hi);
-                let mezcla: Vec<Point3<f64>> = limpia
-                    .iter()
-                    .zip(&r.band[i])
-                    .map(|(a, b)| a + (b - a) * t)
-                    .collect();
-                if self_intersects(&self.mesh, &mezcla) {
-                    hi = t;
-                } else {
-                    lo = t;
-                    mejor = mezcla;
-                }
-            }
-            r.band[i] = mejor;
-        }
+        // MISMA reparación que en cada ventana, no una copia: ver [`repair_band`].
+        // Aquí `la_mejor` ya se movió a `r.band`, así que el original es la única
+        // otra banda que se sabe limpia y va como último recurso. En la práctica
+        // esto no encuentra nada —`la_mejor` se comprobó limpia al guardarla—,
+        // pero la garantía de no-penetración no se apoya en ese razonamiento.
+        repair_band(&self.mesh, &mut r.band, &r.original);
+
         // Y solo entonces se juzga. Si algo sigue sucio, la banda no entra.
         if band_interior_self_intersects(&self.mesh, &r.band) {
             self.last_refinement = Some(RefinementOutcome::NoCleanBand { antes: r.baseline });
@@ -2736,6 +2679,108 @@ impl PhysicsSession {
         let mut pos = self.state.positions.clone();
         t.write_into(1.0, &mut pos);
         Some(max_bar_strain(&pos, &self.state.bars))
+    }
+}
+
+/// Repara en local las imágenes que acabaron atravesándose, retrocediendo hacia
+/// el VECINO LIMPIO más cercano de la propia banda.
+///
+/// Tras el refinado quedan unas pocas sucias —pegadas al anclaje, donde el papel
+/// está casi plegado del todo y las capas se rozan—. Tirar una banda que baja el
+/// estirado del 11.55 % al 2.38 % por tres imágenes de ciento veintiuna sería un
+/// despilfarro: se bisecciona entre la refinada y la de retroceso hasta que deja
+/// de atravesarse. Lo que se pierde es la mejora en esa imagen, no en la banda.
+///
+/// # Por qué el vecino, y no el fotograma original
+///
+/// Porque **retroceder al estado limpio más LEJANO convierte un fallo local en
+/// una regresión global**, y eso tenía clavado al waterbomb 3×3.
+///
+/// Se retrocedía al fotograma ORIGINAL —el del recorrido sin refinar—, que es el
+/// punto limpio más lejano y más deformado que existe. Medido: según la banda
+/// mejoraba, sus imágenes 117 y 118 se ensuciaban, y repararlas contra un
+/// original al 13.8 % inyectaba más estirado del que la banda entera había
+/// ganado:
+///
+/// | pasada | banda sin reparar | tras reparar | sucias     |
+/// |--------|-------------------|--------------|------------|
+/// | 80     | 8.76 %            | 8.76 %       | [118]      |
+/// | 100    | 8.48 %            | **10.56 %**  | [118]      |
+/// | 200    | 6.91 %            | **12.02 %**  | [117, 118] |
+/// | 300    | 6.65 %            | **12.19 %**  | [117, 118] |
+///
+/// Cuanto MEJOR se ponía la banda, MÁS daño hacía la reparación: la candidata
+/// salía peor que la de la pasada 80, la mejor se congelaba ahí y el detector de
+/// atasco paraba, con razón. El waterbomb 4×4 no lo sufría porque ninguna de sus
+/// imágenes llega a ensuciarse (`sucias []` en las quince ventanas), y eso era lo
+/// único que separaba a los dos casos.
+///
+/// Con el vecino, medido: `post == pre` en TODAS las ventanas del 2×2 y del 3×3
+/// —la reparación deja de hacer daño— y los cinco waterbomb salen idénticos.
+///
+/// # Dos decisiones que no son evidentes
+///
+/// - **Los ANCLAJES no valen como destino.** El de la punta es el papel plegado
+///   del todo y el de la cabeza es el papel PLANO: retroceder ahí sería tirar el
+///   recorrido entero por una imagen. Solo cuentan vecinos interiores.
+/// - **La máscara de sucias se calcula UNA vez, al entrar.** Así el resultado no
+///   depende del orden en que se recorren las imágenes, y el coste sigue siendo
+///   una comprobación por imagen —lo mismo que costaba antes—. Buscar el vecino
+///   preguntando `self_intersects` por cada imagen sucia multiplicaba el afinado
+///   del 4×4 por 2.4 (de 31 s a 78 s, medido).
+///
+/// `referencia` es el último recurso, para cuando no hay ningún vecino interior
+/// limpio; el llamante la garantiza limpia.
+fn repair_band(
+    mesh: &CollisionMesh,
+    band: &mut [Vec<Point3<f64>>],
+    referencia: &[Vec<Point3<f64>>],
+) {
+    if band.len() < 3 {
+        return; // solo anclajes: no hay nada que el refinado haya movido
+    }
+    let ultimo = band.len() - 1;
+    let sucia: Vec<bool> = (0..band.len())
+        .map(|i| i > 0 && i < ultimo && self_intersects(mesh, &band[i]))
+        .collect();
+    if !sucia.iter().any(|&x| x) {
+        return;
+    }
+    for i in 1..ultimo {
+        if !sucia[i] {
+            continue;
+        }
+        // El vecino interior limpio más cercano; a igual distancia, el de antes.
+        let izq = (1..i).rev().find(|&j| !sucia[j]);
+        let der = ((i + 1)..ultimo).find(|&j| !sucia[j]);
+        let vecino = match (izq, der) {
+            (Some(a), Some(b)) => Some(if i - a <= b - i { a } else { b }),
+            (a, b) => a.or(b),
+        };
+        let limpia = match vecino {
+            Some(j) => band[j].clone(),
+            None => match referencia.get(i) {
+                Some(r) => r.clone(),
+                None => continue,
+            },
+        };
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64); // 0 = retroceso, 1 = refinada
+        let mut mejor = limpia.clone();
+        for _ in 0..BAND_REPAIR_STEPS {
+            let t = 0.5 * (lo + hi);
+            let mezcla: Vec<Point3<f64>> = limpia
+                .iter()
+                .zip(&band[i])
+                .map(|(a, b)| a + (b - a) * t)
+                .collect();
+            if self_intersects(mesh, &mezcla) {
+                hi = t;
+            } else {
+                lo = t;
+                mejor = mezcla;
+            }
+        }
+        band[i] = mejor;
     }
 }
 
@@ -3403,6 +3448,115 @@ mod tests {
         assert!(
             band_is_worth_adopting(0.1295, 0.1295),
             "empatar en el pico NO es empatar: el extremo se vuelve isométrico igual"
+        );
+    }
+
+    /// El segundo triángulo, muy por encima: otra imagen limpia, pero DISTINTA
+    /// de [`imagen_limpia`], para poder distinguir hacia cuál se retrocedió.
+    fn imagen_limpia_lejos() -> Vec<Point3<f64>> {
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+            Point3::new(0.2, 0.2, 4.0),
+            Point3::new(1.2, 0.2, 4.0),
+            Point3::new(0.2, 1.2, 4.0),
+        ]
+    }
+
+    /// El vértice `v` de la imagen `m`, escrito como mezcla `r + (d − r)·t`:
+    /// devuelve `t` si TODOS los vértices comparten el mismo, y `None` si no.
+    /// Es la forma de comprobar HACIA QUÉ se retrocedió, no solo que se limpió.
+    fn mezcla_entre(
+        m: &[Point3<f64>],
+        r: &[Point3<f64>],
+        d: &[Point3<f64>],
+        v: usize,
+    ) -> Option<f64> {
+        let t = (m[v].z - r[v].z) / (d[v].z - r[v].z);
+        for k in 0..r.len() {
+            if (m[k] - (r[k] + (d[k] - r[k]) * t)).norm() > 1e-12 {
+                return None;
+            }
+        }
+        Some(t)
+    }
+
+    /// GARANTIZA que la reparación retrocede hacia el VECINO LIMPIO de la banda,
+    /// no hacia una referencia lejana.
+    ///
+    /// Es la corrección de la meseta del waterbomb 3×3. Antes se retrocedía
+    /// siempre al fotograma ORIGINAL —el más lejano y el más deformado—, y eso
+    /// convertía un fallo LOCAL de una imagen en una regresión GLOBAL: medido a
+    /// las 300 pasadas, la banda iba por 6.65 % y la candidata reparada salía en
+    /// 12.19 %. Cuanto mejor se ponía la banda, más daño hacía la reparación.
+    #[test]
+    fn la_reparacion_retrocede_hacia_el_vecino_limpio_de_la_banda() {
+        let mesh = collision_mesh(&dos_triangulos());
+        let sucia = imagen_sucia();
+        // Los dos vecinos son limpios pero DISTINTOS, para que se vea a cuál va.
+        let mut banda = vec![
+            imagen_sucia(),          // ancla: no se toca ni se usa
+            imagen_limpia(),         // vecino i−1
+            sucia.clone(),           // la sucia
+            imagen_limpia_lejos(),   // vecino i+1
+            imagen_sucia(),          // ancla
+        ];
+        // La referencia lejana existe, y NO debe usarse habiendo vecino.
+        let referencia = vec![imagen_limpia_lejos(); 5];
+        repair_band(&mesh, &mut banda, &referencia);
+
+        assert!(
+            !self_intersects(&mesh, &banda[2]),
+            "una imagen reparada no puede seguir atravesándose"
+        );
+        let t = mezcla_entre(&banda[2], &imagen_limpia(), &sucia, 3)
+            .expect("el resultado debe ser una mezcla exacta vecino→sucia");
+        assert!(
+            (0.0..1.0).contains(&t),
+            "el retroceso va del vecino (0) a la sucia (1); salió t = {t}"
+        );
+    }
+
+    /// GARANTIZA que los ANCLAJES no se usan como destino del retroceso, aunque
+    /// estén al lado. El de la punta es el papel plegado del todo y el de la
+    /// cabeza es el papel PLANO: retroceder ahí sería tirar el recorrido entero
+    /// por una imagen.
+    #[test]
+    fn el_retroceso_nunca_usa_un_anclaje() {
+        let mesh = collision_mesh(&dos_triangulos());
+        let sucia = imagen_sucia();
+        // Único interior limpio: el 1. Los anclajes 0 y 3 son `imagen_limpia`,
+        // y si se usaran, el resultado sería una mezcla hacia ELLOS.
+        let mut banda = vec![
+            imagen_limpia(),
+            imagen_limpia_lejos(),
+            sucia.clone(),
+            imagen_limpia(),
+        ];
+        let referencia = vec![imagen_limpia(); 4];
+        repair_band(&mesh, &mut banda, &referencia);
+        let t = mezcla_entre(&banda[2], &imagen_limpia_lejos(), &sucia, 3);
+        assert!(
+            t.is_some(),
+            "debió retroceder hacia el interior limpio (1), no hacia un anclaje"
+        );
+    }
+
+    /// GARANTIZA el último recurso: sin ningún vecino interior limpio se usa la
+    /// referencia que da el llamante. Con una sola imagen interior no hay vecino
+    /// posible.
+    #[test]
+    fn sin_vecino_limpio_se_usa_la_referencia_del_llamante() {
+        let mesh = collision_mesh(&dos_triangulos());
+        let sucia = imagen_sucia();
+        let mut banda = vec![imagen_limpia(), sucia.clone(), imagen_limpia()];
+        let referencia = vec![imagen_limpia(), imagen_limpia_lejos(), imagen_limpia()];
+        repair_band(&mesh, &mut banda, &referencia);
+        assert!(!self_intersects(&mesh, &banda[1]));
+        assert!(
+            mezcla_entre(&banda[1], &imagen_limpia_lejos(), &sucia, 3).is_some(),
+            "sin vecino, el destino es la referencia del llamante"
         );
     }
 
