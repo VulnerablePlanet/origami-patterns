@@ -13,8 +13,8 @@
 //! reimplementar geometría.
 
 use crate::ccd::{
-    active_contacts, collision_mesh, first_time_of_impact, CcdParams, CcdResult, CollisionMesh,
-    Contact, ContactKind,
+    active_contacts, collision_mesh, first_time_of_impact, self_intersects, CcdParams, CcdResult,
+    CollisionMesh, Contact, ContactKind,
 };
 use crate::cp::{CreasePattern, VertexId};
 use nalgebra::{Point3, Vector3};
@@ -2261,7 +2261,7 @@ impl PhysicsSession {
     /// banda.
     fn repair_band(&self, band: &mut [Vec<Point3<f64>>], original: &[Vec<Point3<f64>>]) {
         for i in 1..band.len().saturating_sub(1) {
-            if !band_self_intersects(&self.mesh, &band[i]) {
+            if !self_intersects(&self.mesh, &band[i]) {
                 continue;
             }
             let Some(limpia) = original.get(i) else { continue };
@@ -2274,7 +2274,7 @@ impl PhysicsSession {
                     .zip(&band[i])
                     .map(|(a, b)| a + (b - a) * t)
                     .collect();
-                if band_self_intersects(&self.mesh, &mezcla) {
+                if self_intersects(&self.mesh, &mezcla) {
                     hi = t;
                 } else {
                     lo = t;
@@ -2330,7 +2330,7 @@ impl PhysicsSession {
         // deje de atravesarse. Lo que se pierde es la mejora en esa imagen
         // concreta, no en la banda.
         for i in 1..r.band.len() - 1 {
-            if !band_self_intersects(&self.mesh, &r.band[i]) {
+            if !self_intersects(&self.mesh, &r.band[i]) {
                 continue;
             }
             let Some(limpia) = r.original.get(i) else { continue };
@@ -2344,7 +2344,7 @@ impl PhysicsSession {
                     .zip(&r.band[i])
                     .map(|(a, b)| a + (b - a) * t)
                     .collect();
-                if band_self_intersects(&self.mesh, &mezcla) {
+                if self_intersects(&self.mesh, &mezcla) {
                     hi = t;
                 } else {
                     lo = t;
@@ -2738,28 +2738,6 @@ impl PhysicsSession {
     }
 }
 
-/// ¿Esta forma se atraviesa a sí misma? Möller entre triángulos NO adyacentes.
-///
-/// Corta en cuanto encuentra uno: para decidir si una banda vale no hace falta
-/// contarlos, y este chequeo es cuadrático en triángulos.
-fn band_self_intersects(mesh: &CollisionMesh, pos: &[Point3<f64>]) -> bool {
-    use crate::collision::{moller_intersect, IntersectResult};
-    let tris = &mesh.triangles;
-    for a in 0..tris.len() {
-        for b in (a + 1)..tris.len() {
-            let (ta, tb) = (tris[a], tris[b]);
-            if ta.iter().any(|v| tb.contains(v)) {
-                continue; // adyacentes: se tocan por definición
-            }
-            let t = |x: [VertexId; 3]| [pos[x[0]], pos[x[1]], pos[x[2]]];
-            if moller_intersect(&t(ta), &t(tb), 1e-12) == IntersectResult::Penetrating {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 /// ¿Se atraviesa alguna de las imágenes que el refinado PUEDE mover?
 ///
 /// Los dos extremos quedan fuera A PROPÓSITO, y no es una laxitud: son
@@ -2783,7 +2761,7 @@ fn band_interior_self_intersects(mesh: &CollisionMesh, band: &[Vec<Point3<f64>>]
     band.iter()
         .skip(1)
         .take(interior)
-        .any(|p| band_self_intersects(mesh, p))
+        .any(|p| self_intersects(mesh, p))
 }
 
 /// Deformación máxima de una barra frente a su reposo, como fracción.
@@ -3278,7 +3256,7 @@ mod tests {
     /// Dos triángulos INDEPENDIENTES (dos papeles sueltos): la geometría mínima
     /// donde «se atraviesa» tiene sentido, porque no comparten ningún vértice y
     /// por tanto no los salta la exclusión de adyacentes de
-    /// [`band_self_intersects`].
+    /// [`self_intersects`].
     fn dos_triangulos() -> CreasePattern {
         let vtx = || Vertex {
             position: Point2::new(0.0, 0.0),
@@ -3345,11 +3323,11 @@ mod tests {
         // Que el test MUERDA: los dos extremos se atraviesan de verdad. Sin
         // esto, pasaría igual con una banda entera limpia y no probaría nada.
         assert!(
-            band_self_intersects(&mesh, &banda[0]),
+            self_intersects(&mesh, &banda[0]),
             "el primer anclaje debe atravesarse para que el test signifique algo"
         );
         assert!(
-            band_self_intersects(&mesh, &banda[3]),
+            self_intersects(&mesh, &banda[3]),
             "el último anclaje debe atravesarse para que el test signifique algo"
         );
         assert!(

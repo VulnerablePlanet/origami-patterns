@@ -852,6 +852,70 @@ pub struct Contact {
 ///
 /// Mismo broad-phase por BVH y mismos filtros topológicos que
 /// [`broad_phase_candidates`] —adyacentes fuera—, con las cajas infladas por
+/// Epsilon del test de Möller al preguntar si una forma se atraviesa.
+///
+/// El mismo valor con el que se venía preguntando desde `physics`: mover esto
+/// cambia el veredicto de no-penetración de las bandas de afinado, así que va
+/// nombrado y en un solo sitio.
+const SELF_INTERSECT_EPS: f64 = 1e-12;
+
+/// ¿Se atraviesa esta forma a sí misma? Möller entre triángulos NO adyacentes.
+///
+/// # Por qué esto vive aquí y no donde se usa
+///
+/// Porque el BVH vive aquí. La pregunta se hacía con un doble bucle sobre los
+/// `T(T-1)/2` pares, y la malla YA lleva construido el árbol de triángulos
+/// (`CollisionMesh::tri_bvh`, decidido una vez sobre el papel plano): la fase
+/// amplia estaba pagada y sin enchufar.
+///
+/// El descarte no puede perder nada: que dos AABB solapen es NECESARIO para que
+/// los triángulos se corten, y [`Aabb::overlaps`] cuenta como solape el contacto
+/// exacto. `min_prim = a + 1` pide solo los pares aún no visitados —igual que el
+/// `(a+1)..` de la fuerza bruta— y de paso poda subárboles enteros por
+/// [`BvhNode::max_prim`]. La corrección NO se sostiene en que sea más rápido: se
+/// certifica por EQUIVALENCIA contra la fuerza bruta en
+/// `engine/tests/self_intersect_test.rs`, igual que [`broad_phase_candidates`].
+///
+/// Queda UNA diferencia teórica, y conviene decirla: `moller_intersect` reporta
+/// `Penetrating` para triángulos DEGENERADOS como fail-safe de la Fase 0, así
+/// que un triángulo de área nula «penetra» hasta a otro que esté lejos — y ese
+/// par la caja lo descarta. Con papel isométrico no puede pasar, porque las
+/// barras conservan el área de cada triángulo.
+pub fn self_intersects(mesh: &CollisionMesh, pos: &[Point3<f64>]) -> bool {
+    use crate::collision::{moller_intersect, IntersectResult};
+    let tri_boxes: Vec<Aabb> = mesh.triangles.iter().map(|t| Aabb::swept(t, pos, pos)).collect();
+    let mut tri_nodes = Vec::new();
+    mesh.tri_bvh.refit(&tri_boxes, &mut tri_nodes);
+
+    let mut hits = Vec::new();
+    let mut stack = Vec::new();
+    let tri = |x: [VertexId; 3]| [pos[x[0]], pos[x[1]], pos[x[2]]];
+    for (a, ta) in mesh.triangles.iter().enumerate() {
+        hits.clear();
+        mesh.tri_bvh.query(
+            &tri_nodes,
+            &tri_boxes,
+            &tri_boxes[a],
+            0.0,
+            a + 1,
+            &mut stack,
+            &mut hits,
+        );
+        for &b in &hits {
+            let tb = mesh.triangles[b];
+            if ta.iter().any(|v| tb.contains(v)) {
+                continue; // adyacentes: se tocan por definición
+            }
+            if moller_intersect(&tri(*ta), &tri(tb), SELF_INTERSECT_EPS)
+                == IntersectResult::Penetrating
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// `gap` para cazar el contacto ANTES de que sea penetración. Determinista y
 /// ordenado.
 pub fn active_contacts(mesh: &CollisionMesh, pos: &[Point3<f64>], gap: f64) -> Vec<Contact> {
