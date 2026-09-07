@@ -2181,7 +2181,7 @@ impl PhysicsSession {
             if r.pass % BAND_STALL_WINDOW == 0 {
                 let mut candidata = r.band.clone();
                 self.repair_band(&mut candidata, &r.original);
-                let limpia = !candidata.iter().any(|p| band_self_intersects(&self.mesh, p));
+                let limpia = !band_interior_self_intersects(&self.mesh, &candidata);
                 let suyo = candidata
                     .iter()
                     .map(|p| max_bar_strain(p, &self.state.bars))
@@ -2298,7 +2298,7 @@ impl PhysicsSession {
             r.band[i] = mejor;
         }
         // Y solo entonces se juzga. Si algo sigue sucio, la banda no entra.
-        if r.band.iter().any(|p| band_self_intersects(&self.mesh, p)) {
+        if band_interior_self_intersects(&self.mesh, &r.band) {
             return;
         }
         // La reparación puede haber deshecho parte de la ganancia: se vuelve a
@@ -2693,6 +2693,32 @@ fn band_self_intersects(mesh: &CollisionMesh, pos: &[Point3<f64>]) -> bool {
         }
     }
     false
+}
+
+/// ¿Se atraviesa alguna de las imágenes que el refinado PUEDE mover?
+///
+/// Los dos extremos quedan fuera A PROPÓSITO, y no es una laxitud: son
+/// ANCLAJES, el refinado no los toca nunca —`refine_step` recorre `1..len-1`—,
+/// así que juzgar la banda por ellos es juzgar trabajo que no se ha hecho.
+///
+/// Y el ancla plegada, además, cae justo en el punto malo: se construye poniendo
+/// las creases a **±π EXACTO**, que es donde las capas quedan coplanares y
+/// superpuestas —lo que hace todo origami plano— y Möller lee como penetración
+/// porque no modela grosor. Es el mismo motivo por el que [`RIGID_FOLD_ANGLE`]
+/// se para en `0.99·π` en vez de llegar al plano.
+///
+/// Medido antes de existir esta regla, en el waterbomb 6×6: la única imagen
+/// sucia de la banda era la **120 de 120**, el ancla. Como `repair_band` solo
+/// recorre `1..len-1`, no podía tocarla jamás, y la comprobación sí la miraba:
+/// `la_mejor` se quedaba vacía en TODAS las ventanas y la banda se rechazaba
+/// entera. Quince segundos de segundo plano, garantizados, a cambio de nada, con
+/// cualquier número de pasadas.
+fn band_interior_self_intersects(mesh: &CollisionMesh, band: &[Vec<Point3<f64>>]) -> bool {
+    let interior = band.len().saturating_sub(2);
+    band.iter()
+        .skip(1)
+        .take(interior)
+        .any(|p| band_self_intersects(mesh, p))
 }
 
 /// Deformación máxima de una barra frente a su reposo, como fracción.
@@ -3175,5 +3201,120 @@ fn seed_out_of_plane(state: &mut PhysicsState, hinges: &[Hinge]) {
         // (`rest_from_pattern` lo construye con z = 0) y el plegado sale por Z.
         state.positions[h.flap_a].coords.z += amp * dir;
         state.positions[h.flap_b].coords.z -= amp * dir;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cp::{Face, Vertex};
+    use nalgebra::Point2;
+
+    /// Dos triángulos INDEPENDIENTES (dos papeles sueltos): la geometría mínima
+    /// donde «se atraviesa» tiene sentido, porque no comparten ningún vértice y
+    /// por tanto no los salta la exclusión de adyacentes de
+    /// [`band_self_intersects`].
+    fn dos_triangulos() -> CreasePattern {
+        let vtx = || Vertex {
+            position: Point2::new(0.0, 0.0),
+            is_boundary: true,
+        };
+        CreasePattern {
+            vertices: (0..6).map(|_| vtx()).collect(),
+            creases: vec![],
+            faces: vec![
+                Face { vertices: vec![0, 1, 2] },
+                Face { vertices: vec![3, 4, 5] },
+            ],
+        }
+    }
+
+    /// El segundo triángulo ATRAVIESA al primero: sus vértices caen a ambos
+    /// lados del plano `z = 0` y su cruce cae dentro del primero.
+    fn imagen_sucia() -> Vec<Point3<f64>> {
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+            Point3::new(0.2, 0.2, -0.5),
+            Point3::new(1.2, 0.2, 0.5),
+            Point3::new(0.2, 1.2, 0.5),
+        ]
+    }
+
+    /// El segundo triángulo, entero por encima: no toca al primero.
+    fn imagen_limpia() -> Vec<Point3<f64>> {
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 0.0),
+            Point3::new(0.0, 2.0, 0.0),
+            Point3::new(0.2, 0.2, 1.0),
+            Point3::new(1.2, 0.2, 1.0),
+            Point3::new(0.2, 1.2, 1.0),
+        ]
+    }
+
+    /// GARANTIZA que el veredicto de la banda NO depende de los ANCLAJES.
+    ///
+    /// El refinado mueve las imágenes `1..len-1` y deja los dos extremos
+    /// exactamente como estaban, así que juzgarlos es juzgar trabajo que no se
+    /// ha hecho. El ancla plegada, además, se construye a ±π EXACTO, que es el
+    /// ángulo donde las capas quedan coplanares y superpuestas —lo que hace todo
+    /// origami plano— y Möller lee como penetración por no modelar grosor; es el
+    /// mismo motivo por el que [`RIGID_FOLD_ANGLE`] se para en `0.99·π`.
+    ///
+    /// Medido antes de existir esta regla: en el waterbomb 6×6 la única imagen
+    /// sucia era la **120 de 120** —el ancla—, y como `repair_band` solo recorre
+    /// `1..len-1` no podía tocarla nunca. La banda se rechazaba entera en cada
+    /// ventana, con `la_mejor` vacía, quemando 15 s garantizados a cambio de
+    /// nada, con cualquier número de pasadas.
+    #[test]
+    fn el_veredicto_de_la_banda_ignora_los_anclajes() {
+        let mesh = collision_mesh(&dos_triangulos());
+        let banda = vec![
+            imagen_sucia(),
+            imagen_limpia(),
+            imagen_limpia(),
+            imagen_sucia(),
+        ];
+        // Que el test MUERDA: los dos extremos se atraviesan de verdad. Sin
+        // esto, pasaría igual con una banda entera limpia y no probaría nada.
+        assert!(
+            band_self_intersects(&mesh, &banda[0]),
+            "el primer anclaje debe atravesarse para que el test signifique algo"
+        );
+        assert!(
+            band_self_intersects(&mesh, &banda[3]),
+            "el último anclaje debe atravesarse para que el test signifique algo"
+        );
+        assert!(
+            !band_interior_self_intersects(&mesh, &banda),
+            "una banda cuyo interior está limpio NO puede rechazarse por sus anclajes"
+        );
+    }
+
+    /// GARANTIZA lo contrario: la exclusión es SOLO de los extremos. Una imagen
+    /// sucia entre medias —que sí es trabajo del refinado— se sigue cazando.
+    #[test]
+    fn una_imagen_interior_sucia_sigue_rechazando_la_banda() {
+        let mesh = collision_mesh(&dos_triangulos());
+        let banda = vec![imagen_limpia(), imagen_sucia(), imagen_limpia()];
+        assert!(
+            band_interior_self_intersects(&mesh, &banda),
+            "la imagen 1 la mueve el refinado: si se atraviesa, la banda no vale"
+        );
+    }
+
+    /// GARANTIZA que una banda sin interior no da un veredicto inventado: con
+    /// dos imágenes o menos, todo lo que hay son anclajes.
+    #[test]
+    fn una_banda_sin_interior_no_tiene_nada_que_juzgar() {
+        let mesh = collision_mesh(&dos_triangulos());
+        assert!(!band_interior_self_intersects(&mesh, &[]));
+        assert!(!band_interior_self_intersects(&mesh, &[imagen_sucia()]));
+        assert!(!band_interior_self_intersects(
+            &mesh,
+            &[imagen_sucia(), imagen_sucia()]
+        ));
     }
 }
