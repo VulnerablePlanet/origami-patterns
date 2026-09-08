@@ -46,7 +46,14 @@ engine:test:
       - target/
       - .cargo/registry/
   script:
-    - cargo test --workspace --exclude client
+    # `--profile ci`: optimizado pero CON `debug-assertions` y `overflow-checks`.
+    # En debug este job tardaba 50-60 min contra el tope de 60 de GitLab, o sea
+    # que salía verde o rojo según el runner que tocase: medido sobre el mismo
+    # commit, 2990 s en una rama (pasó) y 3601 s en `main` (murió por
+    # `job_execution_timeout`). Con el perfil, 3 min 15 s y los 616 tests en
+    # verde. Ver `[profile.ci]` en el Cargo.toml raíz para por qué NO es
+    # `--release` a secas.
+    - cargo test --workspace --exclude client --profile ci
 
 # Los tests del CLIENTE (150: input, selección, historial, picking, gizmos…).
 # Son lógica pura y no abren ninguna ventana, pero el crate es Bevy y enlazar su
