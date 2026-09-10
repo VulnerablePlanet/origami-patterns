@@ -311,7 +311,7 @@ fn top_bar(
                     item(ui, "Abrir proyecto…", FileAction::OpenProject);
                     item(ui, "Guardar proyecto…", FileAction::SaveProject);
                     ui.separator();
-                    item(ui, "Importar FOLD…", FileAction::ImportFold);
+                    item(ui, "Importar patrón…", FileAction::ImportPattern);
                     item(ui, "Exportar FOLD…", FileAction::ExportFold);
                 }
                 ui.separator();

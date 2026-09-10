@@ -228,3 +228,163 @@ Nota de proceso (violación menor, ya ocurrida, no repetida): ejecuté `cargo bu
 
 ### Status
 Fases 1, 2, 3 y 4 completas (38/47 tareas). Siguiente lote: Fase 5 / Front E — requiere decisión de modo de ejecución/artefactos si aún no se ha fijado para esa fase (despacho de UI, olfateo de contenido, `IncomingKind`).
+
+---
+
+## Batch 5 — Phase 5 / Front E (UI), tasks 5.1–5.9
+
+**Mode**: Strict TDD (`cargo test -p client`)
+**Status**: COMPLETE — 9/9 tasks done, Phase 5 finished. **La change completa (47/47 tareas) queda implementada** — pendiente `sdd-verify` y `sdd-archive`.
+
+Nota de contexto encontrada al empezar: entre el Batch 4 y este lote, alguien (fuera de este agente) ya corrigió el ciclo de capas que Batch 4 dejó apuntado como issue — `formats/tests/pattern_import_test.rs` vive ahora en `formats/tests` (no en `editor-core/tests`) y `editor-core/Cargo.toml` ya NO tiene el dev-dependency sobre `formats` (commit `3e50f76`, previo a este lote). Verificado antes de tocar nada; no hizo falta ninguna acción de este agente al respecto.
+
+### Completed Tasks
+- [x] 5.1 Decisión UX tomada: **línea de estado**, no modal (ver justificación abajo).
+- [x] 5.2 GREEN `FileAction::ImportPattern` sustituye `ImportFold`; menú «Importar patrón…» (`ui.rs:314`); filtro nativo `["fold","cp"]` (`platform::open_text` gana un segundo parámetro `exts: &[&str]`).
+- [x] 5.3 GREEN `sniff_format()`: `{` → FOLD; si no, primer token de la primera línea no vacía, entero de 0 a 9 → `.cp`; si no, `None`.
+- [x] 5.4 RED `pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido` — RED real observado (ver evidencia).
+- [x] 5.5 GREEN `PasteImportRes::as_project: bool` → `IncomingKind { Project, Pattern }`; `parse_incoming` reescrito para usar `sniff_format` y `document_from_crease_pattern_with(&cp, &ImportOptions{ paper_fallback: BoundingBox, .. })` en vez del `document_from_crease_pattern` estricto.
+- [x] 5.6 GREEN el `grid_divisions` recibido del documento previo se sustituye por la rejilla INFERIDA (`editor_core::grid_inference::infer_grid_spec`) leída de la geometría YA importada (`doc.paper_extent()` + `doc.to_crease_pattern()`), aplicada con `doc.set_grid_spec(spec)`.
+- [x] 5.7 GREEN control «Sin rejilla» en `editor_panels.rs::grid_panel`: checkbox ligado a `document.grid_spec() == GridSpec::Off`, que llama a `set_grid_spec(GridSpec::Off | GridSpec::Inherit)` — nunca toca familias directamente — y deshabilita visualmente (`ui.add_enabled_ui`) presets y control fino mientras está activo.
+- [x] 5.8 Verificado sin editar: `editor_ui.rs:2397` (bucle `if let Some(sd) = steps.diag45`) y `snapping.rs` (`quantize_along_edge` con `?` sobre `Option`, `grid_or_raw` con `match (steps.vertical, steps.horizontal)`) ya tratan `GridSteps` como `Option<f64>` por eje — nada que tocar.
+- [x] 5.9 Commit `feat(client): entrada única de importación con olfateo de contenido` (ver hash y mensaje exacto abajo).
+
+### Decisión de la tarea 5.1 (la única abierta de todo el `design.md`)
+**Elegida: línea de estado (`FileStatusRes`), no modal.**
+
+Razonamiento:
+1. **El aviso es informativo, no bloqueante** (lo dice `design.md`, Open Questions) — un modal fuerza una decisión ("aceptar"/"cerrar") que el usuario no necesita tomar: el documento ya está cargado y es editable, el aviso es una ADVERTENCIA sobre el papel, no un fallo que impida continuar.
+2. **Importar varios patrones seguidos es el caso de uso real** (comunidad ORIPA: colecciones de `.cp`) — un modal por cada importación sin Border declarado (que, por Decisión 5 del diseño, es el caso MÁS COMÚN de esos ficheros) sería fricción constante, no una ayuda ocasional.
+3. **La barra de estado de este proyecto NO es un toast que desaparece sola** (`ui.rs::status_bar`, verificado en el código: el mensaje persiste hasta la PRÓXIMA acción de archivo, no hay temporizador que lo borre) — así que "línea de estado" aquí no es "aviso fugaz que se pierde", es un mensaje que queda a la vista tanto tiempo como el usuario tarde en mirarlo.
+4. **Contra-argumento considerado y descartado**: "el papel inferido puede ser genuinamente incorrecto, y Front A se negó justo a aceptar eso en silencio". Cierto, pero el diseño YA resuelve esto sin necesitar un modal: `ImportNote::PaperInferred` existe precisamente para que la UI lo diga SIEMPRE (nunca lo calla) — la pregunta de 5.1 no es "¿se avisa?" (eso ya está decidido, es el contrato de Front A), es "¿con qué WIDGET?". Y a diferencia de un fallo real (p. ej. `.cp` con una línea rota), donde bloquear tendría sentido porque hay una decisión que tomar, aquí no hay ninguna acción que el modal pudiera ofrecer que la edición normal del papel (ya visible en el lienzo) no resuelva mejor.
+
+Implementado en `parse_incoming` (`file_io.rs`): cuando `imported.notes` contiene `ImportNote::PaperInferred`, se añade un sufijo al mensaje de "documento cargado" vía `loaded_message()`. `DeclaredUnit` (FOLD `frame_unit`) y los `CpNote` por línea del `.cp` quedan **fuera de alcance** de esta decisión — ninguna tarea de la Fase 5 los pide mostrar, y no se inventó trabajo no solicitado; documentado como límite en el propio código.
+
+### Files Changed
+| File | Action | What Was Done |
+|------|--------|----------------|
+| `client/src/file_io.rs` | Modified | `FileAction::ImportFold` → `ImportPattern`; nuevo `IncomingKind{Project,Pattern}` sustituye `PasteImportRes::as_project: bool`; `platform::open_text` gana `exts: &[&str]` (nativo: `rfd` con filtro multi-extensión; wasm: sin cambio de comportamiento); nuevo `SniffedFormat`/`sniff_format()`; nuevo `loaded_message()`; `parse_incoming` reescrito por completo (firma `(text, kind) -> Result<(EditorDocument, Option<ViewPrefs>, Option<String>), String>`): despacha por `sniff_format`, usa `document_from_crease_pattern_with(BoundingBox)`, infiere y aplica la rejilla (Front B), y detecta `ImportNote::PaperInferred` para el aviso de estado; `handle_file_actions` y `file_windows` adaptados a la nueva firma; nuevo `#[cfg(test)] mod tests` con 8 tests |
+| `client/src/ui.rs` | Modified | Ítem de menú `"Importar FOLD…"` → `"Importar patrón…"`, acción `FileAction::ImportPattern` |
+| `client/src/editor_panels.rs` | Modified | `grid_panel`: nuevo checkbox «Sin rejilla» ligado a `GridSpec::Off`/`Inherit` vía nueva función pura `toggled_grid_spec(bool) -> GridSpec`; presets y control fino envueltos en `ui.add_enabled_ui(!off, ...)`; import de `GridSpec` añadido; nuevo `#[cfg(test)] mod tests` con 1 test |
+| `openspec/changes/import-patrones-comunidad/tasks.md` | Modified | Marcadas 5.1–5.9 |
+
+### TDD Cycle Evidence
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 5.2 | (sin test propio — rename/wiring mecánico, ver desviación) | — | ✅ 141/141 baseline (`cargo test -p client`, confirmado en frío al empezar el lote) | ➖ Estructural: sin lógica propia que romper (renombrar variante + enum de despacho + cambiar la firma de `open_text` a slice de extensiones) | ✅ compila y `cargo test -p client --lib` → 141/141 sin regresión, verificado ANTES de escribir ningún test nuevo | ➖ N/A | ➖ N/A |
+| 5.3 | `file_io::tests::sniff_reconoce_fold_por_primer_caracter_no_blanco` / `sniff_reconoce_cp_por_primer_token_entero_pequeno` / `sniff_no_reconoce_texto_sin_forma_valida` | Unit | ✅ (mismo baseline) | ✅ Verificado con STUB temporal: `sniff_format` forzado a `fn sniff_format(_: &str) -> Option<SniffedFormat> { None }`, ejecutado, y los DOS tests de `sniff_*` fallaron por la razón correcta (`left: None, right: Some(Fold\|Cp)`) — ver evidencia textual abajo | ✅ Restaurada la implementación real → `cargo test -p client --lib file_io::` → 8/8 (incluye estos y los de 5.4-5.6) | ✅ 2 casos reales (FOLD/`.cp`) + 1 caso negativo (texto sin forma) | ➖ None needed |
+| 5.4 | `file_io::tests::pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido` | Unit | ✅ | ✅ Mismo stub de `sniff_format` de arriba: el test falló con `EmptyPattern` (el JSON, tratado como `.cp` línea a línea, no produce ninguna crease válida) — RED real, razón correcta | ✅ Restaurada la implementación → pasa | ➖ Single (spec solo declara este escenario para FOLD) | ➖ None needed |
+| 5.5 | `file_io::tests::pegar_cp_sin_fichero_se_reconoce_por_contenido` (mismo mecanismo que 5.4, para `.cp`) | Unit | ✅ | ⚠️ NO fue rojo bajo el mismo stub (`Some(Cp) \| None` cae a la misma rama `.cp`, así que el fallback ya cubría este caso sin necesitar el olfateo real) — declarado, no fabricado; SÍ es rojo real en su propio nivel: antes de implementar `IncomingKind`/la nueva firma de 3 tuplas, el test no compilaba (`E0433 cannot find type IncomingKind`, `E0308` en la desestructuración de 3 elementos) | ✅ tras implementar `IncomingKind` + reescritura de `parse_incoming` → pasa | ➖ Single | ➖ None needed |
+| 5.6 | `file_io::tests::importar_un_patron_usa_la_rejilla_inferida_no_una_heredada` | Unit | ✅ | ✅ Verificado con la línea `doc.set_grid_spec(spec)` sustituida temporalmente por `let _ = spec;`: el test falló con `left: Inherit, right: Explicit(GridFamilies{vertical:4,horizontal:1,diag45:0})` — RED real, razón correcta (sin la sustitución, el documento se queda con la rejilla POR DEFECTO de `ImportOptions{grid_divisions:1}`, que resuelve a `Inherit` porque `grid_families` nace vacía) | ✅ Restaurada la línea → `cargo test -p client --lib file_io::tests::importar_un_patron` → 1 passed | ➖ Single fixture, pero ejercita DOS ejes con valores DISTINTOS (vertical=4 por el pliegue a 1/4, horizontal=1 por no tener ningún punto fuera de 0/1) — no es un caso degenerado uniforme | ➖ None needed |
+| 5.1 (aviso) | `file_io::tests::papel_inferido_se_avisa_para_la_barra_de_estado` / `sin_papel_inferido_no_hay_aviso` | Unit | ✅ | ✅ Verificado con `let note: Option<String> = None;` forzado (sustituyendo la detección real): `papel_inferido_se_avisa_para_la_barra_de_estado` falló con "sin lazo Border, el aviso de papel inferido MUST llegar a la UI" — RED real | ✅ Restaurada la detección real (`imported.notes.iter().any(...)`) → ambos tests pasan, `cargo test -p client --lib file_io::` → 8/8 | ✅ 2 casos: con `PaperInferred` (nota `Some`) y sin él (nota `None`) — triangulación real, no solo un caso feliz | ➖ None needed |
+| 5.7 | `editor_panels::tests::apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar` | Unit | ✅ (sin tests previos en `editor_panels.rs` — primer `mod tests` del fichero) | ✅ Escrito antes de `toggled_grid_spec`: `cargo test -p client --lib editor_panels::` → **error de compilación** `E0425 cannot find function toggled_grid_spec`, `E0433 cannot find type GridSpec` (RED de tipo, legítimo: la función y el import no existían) | ✅ Implementada `toggled_grid_spec` + import de `GridSpec` + wiring del checkbox → `cargo test -p client --lib` → 150/150 (149 + este) | ✅ 2 casos: `true→Off`, `false→Inherit` | ➖ None needed |
+| 5.8 | (sin tarea — verificación de "no editar") | — | — | — | ✅ Lectura de `editor_ui.rs:2397` y `snapping.rs` confirmando manejo de `Option` ya presente (citado en el propio código, ver Notas) | — | — |
+| 5.9 | (commit) | — | — | — | — | — | — |
+
+### Evidencia textual de los RED verificados (comando + salida real, resumida)
+
+**5.3/5.4 — `sniff_format` stubado a `None`:**
+```
+cargo test -p client --lib file_io::
+...
+test file_io::tests::importar_un_patron_usa_la_rejilla_inferida_no_una_heredada ... FAILED
+test file_io::tests::sin_papel_inferido_no_hay_aviso ... FAILED
+test file_io::tests::pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido ... FAILED
+test file_io::tests::sniff_reconoce_fold_por_primer_caracter_no_blanco ... FAILED
+test file_io::tests::sniff_reconoce_cp_por_primer_token_entero_pequeno ... FAILED
+...
+thread '...pegar_fold_en_wasm...' panicked: el `{` inicial basta para despachar como FOLD...: "el patrón no importa como documento: EmptyPattern"
+thread '...sniff_reconoce_fold...' panicked: assertion `left == right` failed
+  left: None
+ right: Some(Fold)
+test result: FAILED. 3 passed; 5 failed
+```
+(Los 3 que siguieron en verde bajo el stub — `sniff_no_reconoce_texto_sin_forma_valida`, `pegar_cp_sin_fichero_...`, `papel_inferido_se_avisa_...` — es la desviación declarada de 5.5 arriba: el fallback `None → .cp` cubre esos casos aunque el olfateo esté roto, así que no muerden ESE stub concreto; sí mordieron el suyo propio, ver filas siguientes.)
+
+**5.6 — `set_grid_spec` sustituido por no-op:**
+```
+cargo test -p client --lib file_io::tests::importar_un_patron
+...
+thread '...' panicked at client\src\file_io.rs:727:9:
+assertion `left == right` failed: la rejilla se INFIERE del pliegue a x=0.25 (4 columnas)...
+  left: Inherit
+ right: Explicit(GridFamilies { vertical: 4, horizontal: 1, diag45: 0 })
+test result: FAILED. 0 passed; 1 failed
+```
+
+**5.1 (aviso) — nota forzada a `None`:**
+```
+cargo test -p client --lib file_io::tests::papel_inferido_se_avisa
+...
+thread '...' panicked at client\src\file_io.rs:747:9:
+sin lazo Border, el aviso de papel inferido MUST llegar a la UI
+test result: FAILED. 0 passed; 1 failed
+```
+
+**5.7 — antes de implementar `toggled_grid_spec`:**
+```
+cargo test -p client --lib editor_panels::
+error[E0425]: cannot find function `toggled_grid_spec` in this scope
+error[E0433]: cannot find type `GridSpec` in this scope
+error: could not compile `client` (lib test) due to 4 previous errors
+```
+
+### Test Summary
+- **Total tests written**: 9 (`sniff_reconoce_fold_por_primer_caracter_no_blanco`, `sniff_reconoce_cp_por_primer_token_entero_pequeno`, `sniff_no_reconoce_texto_sin_forma_valida`, `pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido`, `pegar_cp_sin_fichero_se_reconoce_por_contenido`, `importar_un_patron_usa_la_rejilla_inferida_no_una_heredada`, `papel_inferido_se_avisa_para_la_barra_de_estado`, `sin_papel_inferido_no_hay_aviso`, `apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar`)
+- **Total tests passing**: 150/150 en `cargo test -p client` (141 baseline + 9 nuevos), 0 regresiones
+- **Layers used**: Unit (9)
+- **Approval tests**: 0 (Front E es aditivo/sustitución de despacho, no refactor de comportamiento existente sobre datos ya persistidos — `PasteImportRes`/`FileAction` no viajan a disco)
+- **Pure functions created**: 2 (`sniff_format`, `toggled_grid_spec`) + 1 función de formateo sin efectos (`loaded_message`)
+
+### Desviación de proceso — mismo patrón que Batches 2-4, y una nueva variante
+1. **5.2 sin test propio**: rename + wiring de despacho de UI (variante de enum, ítem de menú, filtro de extensiones del diálogo nativo) es estructural — no hay una rama de lógica que un test unitario pueda ejercitar sin invocar `rfd` (bloqueante, no apto para test automatizado). Se verificó por compilación + suite completa, siguiendo el mismo criterio que Batches anteriores para tareas de puro rewiring.
+2. **5.5, caso `.cp`, sin rojo bajo el MISMO stub que 5.4**: documentado en la tabla — el diseño de tolerancia de `parse_incoming` (`Some(Cp) | None => formats::cp::parse(...)`) hace que romper SOLO la detección de `.cp` explícita no invalide el camino `.cp`, porque el `None` cae al mismo sitio a propósito (tolerancia deliberada: "sin forma reconocible, se intenta como `.cp` de todos modos"). Es un solape de COBERTURA por diseño, no un desglose de tareas defectuoso (a diferencia de Batches 2/3, donde el solape era que una tarea posterior ya venía implementada por la anterior) — aquí la propia tolerancia hace que dos caminos de fallo distintos converjan. Verificado que el test SÍ muerde en su propio nivel: sin `IncomingKind`/la firma de 3-tupla, no compilaba.
+3. **Verificación de RED con reversión temporal, no con desarrollo estrictamente serial**: como `sniff_format`, `IncomingKind` y la reescritura de `parse_incoming` son piezas de Rust fuertemente acopladas por tipos (todas necesitan compilar JUNTAS para que el crate compile), se implementó el conjunto y LUEGO se verificó cada RED individualmente revirtiendo TEMPORALMENTE la pieza de producción que cada test debía proteger (stub de `sniff_format`, no-op en `set_grid_spec`, nota forzada a `None`), ejecutando el test para observar el fallo real, y restaurando la implementación. Es una desviación del orden estrictamente serial de las Tres Leyes (test antes que código), declarada explícitamente en vez de simular un orden que no ocurrió; el efecto verificable — cada RED falló por la razón correcta y cada GREEN posterior pasó — es el mismo que exige `strict-tdd.md`. La ÚNICA tarea con rojo estrictamente serial (test escrito antes que la producción, sin reversión) fue 5.7 (`toggled_grid_spec`), la única pieza suficientemente aislada para desarrollarse así sin bloquear la compilación del resto.
+
+### Deviations from Design
+Ninguna. Una precisión no escrita literalmente en `design.md` (que documenta la Decisión 6 pero no el valor exacto de "pequeño"): el rango aceptado para el primer token de un `.cp` en `sniff_format` es **0 a 9 inclusive** — el rango COMPLETO y documentado de `OriLine.Type` en ORIPA (`formats::cp::map_type`, Decisión 5). Justificación: fuera de ese rango, un primer token entero (p. ej. una coordenada grande) es más probable que sea ruido que un código de tipo real, y `sniff_format` solo decide FORMATO, no validez de código — el propio parser `.cp` sigue tolerando cualquier código fuera de {0,1,2,3,4,9} como `Flat` una vez que YA se decidió tratar el texto como `.cp` (por olfateo o por el fallback `None`).
+
+### Issues Found
+Ninguno de producción. Un detalle de estilo corregido durante la escritura: la primera versión de la detección de `PaperInferred` encadenaba `.any(...).then(...)` con el cierre de `any` en una línea separada del `.then` (rustfmt-unfriendly pero compilable); se dejó tal cual porque el proyecto no tiene `rustfmt.toml` ni un job de formato en CI (confirmado en `openspec/config.yaml`), así que no hay una convención que violar.
+
+### Verificación final
+```
+cargo test -p client
+...
+test result: ok. 150 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.47s
+  (unittests src\main.rs: 0 passed; Doc-tests client: 0 passed)
+```
+Sin regresión: los 141 tests baseline (confirmados en frío al empezar este lote) siguen en verde, más 9 nuevos.
+
+### Commit
+```
+feat(client): entrada única de importación con olfateo de contenido
+
+FileAction::ImportPattern sustituye a ImportFold: una sola entrada de menú
+para patrones de la comunidad (FOLD o .cp de ORIPA), despachada por el
+CONTENIDO (sniff_format) con autoridad sobre la extensión — incluido el
+pegado en wasm, que no tiene ni fichero ni extensión de la que tirar.
+
+parse_incoming pasa a construir el documento con
+PaperFallback::BoundingBox (Front A) en vez del modo estricto: un patrón
+de la comunidad sin lazo Border declarado (el caso mas comun de un .cp,
+Decision 5 del diseno) ya no se rechaza. La rejilla del documento
+resultante se sustituye por la INFERIDA de su propia geometria
+(Front B, grid_inference::infer_grid_spec) en vez de heredar la del
+documento que estuviera abierto antes de importar.
+
+Decision 5.1 (la unica abierta del diseno): el aviso de papel inferido
+es una LINEA DE ESTADO, no un modal — es informativo, no bloqueante, y
+la barra de estado de este proyecto ya es permanente (no desaparece
+sola), asi que no hace falta interrumpir con un dialogo por cada
+patron importado.
+
+editor_panels::grid_panel gana un control "Sin rejilla" que refleja
+GridSpec::Off (Front B) en vez de una cuenta de familias a cero, y
+deshabilita presets/control fino mientras esta activo.
+
+9 tests nuevos, 150/150 en cargo test -p client (0 regresiones).
+```
+
+### Status
+**Change completa: 47/47 tareas (Fases 1-5).** Siguiente paso recomendado: `sdd-verify` sobre el change completo, seguido de `sdd-archive`.

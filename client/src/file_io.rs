@@ -42,7 +42,11 @@ pub enum FileAction {
     NewProject,
     OpenProject,
     SaveProject,
-    ImportFold,
+    // Sustituye al antiguo `ImportFold` (Fase 5, Front E): una ÚNICA entrada
+    // para patrones de la comunidad — el formato exacto (FOLD o `.cp` de
+    // ORIPA) lo decide `sniff_format` por el CONTENIDO, nunca por la
+    // extensión (Decisión 6 del diseño).
+    ImportPattern,
     ExportFold,
     // Los tres exports del PATRÓN llevan el perfil en la propia acción, no en
     // una preferencia del documento: color o impresión depende de a dónde va el
@@ -56,12 +60,26 @@ pub enum FileAction {
 #[derive(Resource, Default)]
 pub struct FileActionRes(pub Option<FileAction>);
 
+/// Qué tipo de contenido se está cargando (Fase 5, Front E, Decisión 6 del
+/// diseño): un proyecto `.origami` completo, o un PATRÓN cuyo formato exacto
+/// (FOLD o `.cp` de ORIPA) decide [`sniff_format`] por el CONTENIDO — nunca
+/// por la extensión. Sustituye al antiguo `PasteImportRes::as_project: bool`:
+/// con dos formatos de patrón posibles detrás de la misma entrada de menú,
+/// un `bool` ya no basta para distinguir "qué se está pegando" de "qué
+/// formato tiene lo pegado" (esto último ni siquiera se sabe hasta olfatear
+/// el contenido).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IncomingKind {
+    Project,
+    #[default]
+    Pattern,
+}
+
 /// Ventana de pegado (wasm; en nativo no se usa: rfd abre diálogos reales).
 #[derive(Resource, Default)]
 pub struct PasteImportRes {
     pub open: bool,
-    /// `true` = proyecto `.origami`; `false` = FOLD.
-    pub as_project: bool,
+    pub kind: IncomingKind,
     pub text: String,
     pub error: Option<String>,
 }
@@ -112,8 +130,11 @@ mod platform {
         save_bytes(suggested, ext, "text/plain", content.as_bytes())
     }
 
-    pub fn open_text(ext: &str) -> Result<Option<String>, String> {
-        let Some(path) = rfd::FileDialog::new().add_filter(ext, &[ext]).pick_file() else {
+    /// `exts` puede traer varias extensiones bajo el mismo filtro (patrón:
+    /// `["fold","cp"]`, Fase 5 Front E) — el olfateo del CONTENIDO decide
+    /// después cuál de las dos es, la extensión solo acota el diálogo.
+    pub fn open_text(filter_name: &str, exts: &[&str]) -> Result<Option<String>, String> {
+        let Some(path) = rfd::FileDialog::new().add_filter(filter_name, exts).pick_file() else {
             return Ok(None);
         };
         std::fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
@@ -184,7 +205,7 @@ mod platform {
 
     /// En wasm no hay diálogo síncrono de apertura: el camino es la ventana
     /// de pegado (el llamador la abre al recibir `None`).
-    pub fn open_text(_ext: &str) -> Result<Option<String>, String> {
+    pub fn open_text(_filter_name: &str, _exts: &[&str]) -> Result<Option<String>, String> {
         Ok(None)
     }
 
@@ -333,33 +354,41 @@ pub fn handle_file_actions(
                 Err(e) => done(&mut status, &format!("no se pudo rasterizar: {e}")),
             }
         }
-        FileAction::OpenProject | FileAction::ImportFold => {
-            let as_project = act == FileAction::OpenProject;
-            let ext = if as_project { "origami" } else { "fold" };
-            match platform::open_text(ext) {
-                Ok(Some(text)) => {
-                    match parse_incoming(&text, as_project, document.0.grid_divisions()) {
-                        Ok((doc, prefs)) => {
-                            adopt_document(
-                                doc,
-                                prefs,
-                                &mut document,
-                                &mut history,
-                                &mut selection,
-                                &mut view,
-                                &mut feedback,
-                            );
-                            done(&mut status, "documento cargado (tecla E para editarlo)");
-                        }
-                        Err(e) => done(&mut status, &e),
+        FileAction::OpenProject | FileAction::ImportPattern => {
+            let kind = if act == FileAction::OpenProject {
+                IncomingKind::Project
+            } else {
+                IncomingKind::Pattern
+            };
+            // Filtro nativo: un proyecto es SIEMPRE `.origami`; un patrón
+            // acepta las dos extensiones de la comunidad (Decisión 6) — el
+            // olfateo del contenido decide después cuál de las dos es.
+            let (filter_name, exts): (&str, &[&str]) = match kind {
+                IncomingKind::Project => ("origami", &["origami"]),
+                IncomingKind::Pattern => ("patrón", &["fold", "cp"]),
+            };
+            match platform::open_text(filter_name, exts) {
+                Ok(Some(text)) => match parse_incoming(&text, kind) {
+                    Ok((doc, prefs, note)) => {
+                        adopt_document(
+                            doc,
+                            prefs,
+                            &mut document,
+                            &mut history,
+                            &mut selection,
+                            &mut view,
+                            &mut feedback,
+                        );
+                        done(&mut status, &loaded_message(note));
                     }
-                }
+                    Err(e) => done(&mut status, &e),
+                },
                 // Sin diálogo síncrono (wasm) o cancelado: en wasm se abre la
                 // ventana de pegado.
                 Ok(None) => {
                     if cfg!(target_arch = "wasm32") {
                         paste.open = true;
-                        paste.as_project = as_project;
+                        paste.kind = kind;
                         paste.text.clear();
                         paste.error = None;
                     }
@@ -370,25 +399,143 @@ pub fn handle_file_actions(
     }
 }
 
-/// Parsea texto entrante como proyecto o FOLD y lo deja como documento.
+/// Formato de un patrón detectado por el CONTENIDO (Fase 5, Front E,
+/// Decisión 6 del diseño): con AUTORIDAD sobre cualquier extensión de
+/// fichero — un `.fold` renombrado con contenido `.cp` (o viceversa) se
+/// procesa por lo que CONTIENE. Es también el único despacho posible al
+/// pegar en wasm (`file_windows`, más abajo): ahí no hay ni fichero ni
+/// extensión de la que tirar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SniffedFormat {
+    Fold,
+    Cp,
+}
+
+/// Olfatea el contenido de un patrón (spec `pattern-import`, requirement
+/// "despacho por contenido, no por extensión"): primer carácter no blanco
+/// `{` → FOLD (JSON); si no, el primer token de la primera línea no vacía es
+/// un entero de UN dígito (0-9, el rango completo de `OriLine.Type` en
+/// ORIPA — el tipo siempre va primero en una línea `.cp`) → `.cp`. `None` si
+/// no encaja ninguno de los dos: el llamador decide qué hacer con un
+/// contenido que no se reconoce, en vez de que esta función adivine.
+fn sniff_format(text: &str) -> Option<SniffedFormat> {
+    let trimmed = text.trim_start();
+    match trimmed.chars().next()? {
+        '{' => Some(SniffedFormat::Fold),
+        _ => trimmed
+            .split_whitespace()
+            .next()?
+            .parse::<i64>()
+            .ok()
+            .filter(|code| (0..=9).contains(code))
+            .map(|_| SniffedFormat::Cp),
+    }
+}
+
+/// Mensaje de estado tras cargar un documento (Decisión 5.1 del diseño): una
+/// LÍNEA DE ESTADO, no un modal. El aviso es informativo, no bloqueante —
+/// bloquear con un diálogo por cada patrón importado sería un obstáculo
+/// constante para quien importa varios seguidos de la comunidad, y la barra
+/// de estado (`ui.rs::status_bar`) ya es PERMANENTE (no es un toast que
+/// desaparece solo): el aviso queda a la vista hasta la próxima acción de
+/// archivo, tanto tiempo como el usuario necesite para revisar si el papel
+/// inferido es el correcto.
+fn loaded_message(note: Option<String>) -> String {
+    match note {
+        Some(n) => format!("documento cargado (tecla E para editarlo) — {n}"),
+        None => "documento cargado (tecla E para editarlo)".to_string(),
+    }
+}
+
+/// Parsea texto entrante como proyecto o patrón (FOLD/`.cp`, decidido por
+/// [`sniff_format`] — Decisión 6 del diseño) y lo deja como documento. El
+/// segundo elemento es las preferencias de vista del proyecto (`None` para
+/// un patrón, que no las declara); el tercero, un aviso para la barra de
+/// estado (Decisión 5.1) — `None` cuando no hay nada que decir.
 fn parse_incoming(
     text: &str,
-    as_project: bool,
-    grid_divisions: u32,
-) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>), String> {
-    if as_project {
-        let file = formats::project::load_project(text).map_err(|e| e.to_string())?;
-        Ok((file.document, file.view))
-    } else {
-        // `from_fold` devuelve un `FoldOutcome { cp, notes }` (Fase 3, Front
-        // C): las `notes` (p. ej. `ImportNote::DeclaredUnit`) todavía no se
-        // muestran aquí — el despacho de UI para avisos de import es Front E
-        // (Fase 5), pendiente.
-        let fold_outcome = formats::fold::from_fold(text).map_err(|e| e.to_string())?;
-        let doc =
-            editor_core::import::document_from_crease_pattern(&fold_outcome.cp, grid_divisions)
-                .map_err(|e| format!("el FOLD no importa como documento: {e:?}"))?;
-        Ok((doc, None))
+    kind: IncomingKind,
+) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
+    match kind {
+        IncomingKind::Project => {
+            let file = formats::project::load_project(text).map_err(|e| e.to_string())?;
+            Ok((file.document, file.view, None))
+        }
+        IncomingKind::Pattern => {
+            // `DeclaredUnit` (FOLD `frame_unit`) y los avisos por línea del
+            // `.cp` (`CpNote`) quedan sin mostrar todavía: la Decisión 5.1
+            // solo cubre el aviso de papel inferido — el resto no lo pide
+            // ninguna tarea de esta fase y queda fuera de alcance.
+            let cp = match sniff_format(text) {
+                Some(SniffedFormat::Fold) => {
+                    formats::fold::from_fold(text).map_err(|e| e.to_string())?.cp
+                }
+                // Sin forma reconocible (ni `{` ni un primer token entero
+                // pequeño): se intenta como `.cp` de todos modos — su
+                // parser es tolerante LÍNEA A LÍNEA (spec `pattern-import`)
+                // y reportará cada una rota, en vez de rechazar el fichero
+                // entero por un olfateo dudoso.
+                Some(SniffedFormat::Cp) | None => formats::cp::parse(text).cp,
+            };
+
+            // `PaperFallback::BoundingBox` (Front A): a diferencia de
+            // presets/candidatos del VAE (que siguen en modo ESTRICTO, un CP
+            // sin Border ahí es un bug del generador), un patrón de la
+            // comunidad —sobre todo `.cp`, que casi nunca declara un
+            // contorno— es un fichero AJENO: sin lazo Border cerrado, el
+            // papel se infiere de la caja envolvente en vez de rechazar el
+            // fichero.
+            let imported = editor_core::import::document_from_crease_pattern_with(
+                &cp,
+                &editor_core::import::ImportOptions {
+                    // Transitorio: `set_grid_spec` unas líneas más abajo lo
+                    // sustituye por la rejilla INFERIDA de la geometría
+                    // importada (Front B) en cuanto el documento existe —
+                    // antes de eso no hay `paper_extent()` del que inferir
+                    // nada (orden fijado en `design.md`, Fase 5). El valor
+                    // exacto no importa: ninguna rama de `set_grid_spec`
+                    // vuelve a leer `grid_divisions` (ver su doc-comment).
+                    grid_divisions: 1,
+                    paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+                },
+            )
+            .map_err(|e| format!("el patrón no importa como documento: {e:?}"))?;
+            let mut doc = imported.document;
+
+            // La rejilla inferida (Front B) necesita la extensión del papel
+            // Y la geometría YA importada (creases traducidas/simplificadas,
+            // no las crudas del `.cp`/FOLD) — de ahí que se lea aquí, tras
+            // construir el documento, y no antes.
+            let rebuilt = doc
+                .to_crease_pattern()
+                .map_err(|e| format!("el patrón importado no vuelve a planarizar: {e}"))?;
+            let vertices: Vec<(f64, f64)> =
+                rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
+            let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
+                .creases
+                .iter()
+                .map(|c| {
+                    let a = rebuilt.vertices[c.v0].position;
+                    let b = rebuilt.vertices[c.v1].position;
+                    ((a.x, a.y), (b.x, b.y))
+                })
+                .collect();
+            let (spec, _grid_notes) = editor_core::grid_inference::infer_grid_spec(
+                doc.paper_extent(),
+                &vertices,
+                &segments,
+            );
+            doc.set_grid_spec(spec);
+
+            let note = imported.notes.iter().any(|n| {
+                matches!(n, editor_core::import::ImportNote::PaperInferred { .. })
+            }).then(|| {
+                "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
+                    .to_string()
+            });
+
+            Ok((doc, None, note))
+        }
     }
 }
 
@@ -410,7 +557,12 @@ pub fn file_windows(
 
     if paste.open {
         let mut open = true;
-        let title = if paste.as_project { "Abrir proyecto (pegar JSON)" } else { "Importar FOLD (pegar JSON)" };
+        let title = match paste.kind {
+            IncomingKind::Project => "Abrir proyecto (pegar JSON)",
+            // "Patrón" y no "FOLD": el pegado acepta tanto FOLD como `.cp`
+            // de ORIPA, olfateados por el contenido (Fase 5, Decisión 6).
+            IncomingKind::Pattern => "Importar patrón (pegar FOLD o .cp)",
+        };
         egui::Window::new(title).open(&mut open).default_width(420.0).show(ctx, |ui| {
             ui.label("Pega aquí el contenido del archivo:");
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
@@ -420,10 +572,10 @@ pub fn file_windows(
                 ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
             }
             if ui.button("Cargar").clicked() {
-                match parse_incoming(&paste.text, paste.as_project, document.0.grid_divisions()) {
-                    Ok((doc, prefs)) => {
+                match parse_incoming(&paste.text, paste.kind) {
+                    Ok((doc, prefs, note)) => {
                         adopt_document(doc, prefs, &mut document, &mut history, &mut selection, &mut view, &mut feedback);
-                        status.0 = Some("documento cargado (tecla E para editarlo)".to_string());
+                        status.0 = Some(loaded_message(note));
                         paste.open = false;
                         paste.text.clear();
                         paste.error = None;
@@ -501,4 +653,116 @@ pub fn autosave_tick(
     );
     platform::autosave_write(&json);
     autosave.last_saved = Some(document.0.clone());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GARANTIZA (tarea 5.3, spec `pattern-import` "despacho por contenido,
+    /// no por extensión"): el primer carácter no blanco `{` se reconoce
+    /// como FOLD, con espacio en blanco delante incluido (el pegado de un
+    /// usuario rara vez empieza limpio en la columna 0).
+    #[test]
+    fn sniff_reconoce_fold_por_primer_caracter_no_blanco() {
+        assert_eq!(sniff_format("{\"a\":1}"), Some(SniffedFormat::Fold));
+        assert_eq!(sniff_format("\n\n  { \"a\": 1 }"), Some(SniffedFormat::Fold));
+    }
+
+    /// GARANTIZA (tarea 5.3, triangulación): sin `{` inicial, un primer
+    /// token que es un entero de un dígito (el tipo `OriLine.Type` de una
+    /// línea `.cp`) se reconoce como `.cp`.
+    #[test]
+    fn sniff_reconoce_cp_por_primer_token_entero_pequeno() {
+        assert_eq!(sniff_format("2 0.0 0.0 1.0 1.0\n3 0.0 0.0 1.0 1.0\n"), Some(SniffedFormat::Cp));
+    }
+
+    /// GARANTIZA: un contenido que no empieza por `{` ni por un entero de un
+    /// dígito no se reconoce como ninguno de los dos formatos — el llamador
+    /// decide, esta función no adivina.
+    #[test]
+    fn sniff_no_reconoce_texto_sin_forma_valida() {
+        assert_eq!(sniff_format("hola mundo"), None);
+        assert_eq!(sniff_format(""), None);
+        assert_eq!(sniff_format("   "), None);
+    }
+
+    /// GARANTIZA (tarea 5.4, spec `pattern-import`, escenario "pegar
+    /// contenido FOLD en wasm sin fichero"): un patrón pegado en la ventana
+    /// de wasm no tiene NI nombre de fichero NI extensión — el `{` inicial
+    /// del contenido es la ÚNICA pista, y `parse_incoming` lo despacha como
+    /// FOLD igual que si viniera de un fichero `.fold` real.
+    #[test]
+    fn pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido() {
+        let fold_text = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0]],"edges_assignment":["B","B","B","B"]}"#;
+        let (doc, _prefs, _note) = parse_incoming(fold_text, IncomingKind::Pattern)
+            .expect("el `{` inicial basta para despachar como FOLD, sin fichero ni extensión");
+        assert_eq!(
+            doc.paper_extent(),
+            (1.0, 1.0),
+            "el cuadrado unidad declarado en el FOLD es el papel importado"
+        );
+    }
+
+    /// GARANTIZA (tarea 5.5): un texto `.cp` sin ningún `{` se despacha por
+    /// la otra rama y produce un documento — el mismo mecanismo de olfateo
+    /// que reconoce FOLD por contenido reconoce `.cp` por contenido.
+    #[test]
+    fn pegar_cp_sin_fichero_se_reconoce_por_contenido() {
+        let cp_text = "1 0.0 0.0 1.0 0.0\n1 1.0 0.0 1.0 1.0\n1 1.0 1.0 0.0 1.0\n1 0.0 1.0 0.0 0.0\n";
+        let (doc, _prefs, _note) = parse_incoming(cp_text, IncomingKind::Pattern)
+            .expect(".cp sin fichero ni extensión, reconocido por el primer token entero");
+        assert_eq!(doc.paper_extent(), (1.0, 1.0), "el contorno Border del .cp es el papel importado");
+    }
+
+    /// GARANTIZA (tarea 5.6, Decisión 3 del diseño): la rejilla del
+    /// documento resultante es la INFERIDA de la geometría del patrón
+    /// importado (Front B) — no una heredada de ningún documento previo. Un
+    /// pliegue en x=1/4 solo encaja en una rejilla de 4 columnas.
+    #[test]
+    fn importar_un_patron_usa_la_rejilla_inferida_no_una_heredada() {
+        let fold_text = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1],[0.25,0],[0.25,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[4,5]],"edges_assignment":["B","B","B","B","M"]}"#;
+        let (doc, _prefs, _note) = parse_incoming(fold_text, IncomingKind::Pattern)
+            .expect("el FOLD con un pliegue a x=0.25 importa");
+        assert_eq!(
+            doc.grid_spec(),
+            editor_core::document::GridSpec::Explicit(editor_core::document::GridFamilies {
+                vertical: 4,
+                horizontal: 1,
+                diag45: 0,
+            }),
+            "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
+             cualquier documento previo abierto en el editor"
+        );
+    }
+
+    /// GARANTIZA (tarea 5.1, Decisión 1 diferida del diseño): cuando el
+    /// patrón importado NO trae un lazo Border cerrado (el caso más común
+    /// de un `.cp` de la comunidad, Decisión 5 de `design.md`), la UI lo
+    /// DICE — nunca en silencio (mismo criterio que Front A,
+    /// `ImportNote::PaperInferred`) — como una nota que la barra de estado
+    /// puede mostrar.
+    #[test]
+    fn papel_inferido_se_avisa_para_la_barra_de_estado() {
+        // Dos medias-diagonales SIN contorno declarado: el mismo fixture de
+        // `formats/tests/pattern_import_test.rs::cp_real_produce_documento_plegable`.
+        let cp_text = "2 0.5 0.5 0.0 0.0\n3 0.5 0.5 1.0 1.0\n";
+        let (_doc, _prefs, note) = parse_incoming(cp_text, IncomingKind::Pattern)
+            .expect(".cp sin Border importa igual, con la caja envolvente");
+        assert!(
+            note.is_some_and(|n| n.contains("papel inferido") || n.contains("caja envolvente")),
+            "sin lazo Border, el aviso de papel inferido MUST llegar a la UI"
+        );
+    }
+
+    /// GARANTIZA (tarea 5.1, triangulación): con un lazo Border cerrado y
+    /// declarado, NO hay nada que inferir — el aviso queda en `None`, nunca
+    /// se muestra un mensaje sin motivo.
+    #[test]
+    fn sin_papel_inferido_no_hay_aviso() {
+        let fold_text = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0]],"edges_assignment":["B","B","B","B"]}"#;
+        let (_doc, _prefs, note) = parse_incoming(fold_text, IncomingKind::Pattern)
+            .expect("el FOLD con Border cerrado importa en modo estricto (misma caja)");
+        assert_eq!(note, None, "con Border declarado no hay papel que inferir, ni aviso que dar");
+    }
 }

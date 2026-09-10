@@ -47,12 +47,12 @@
 - [x] 4.11 Commit `feat(formats): parser .cp de ORIPA`.
 
 ## Phase 5: Front E — UI (`client/src/file_io.rs`, `ui.rs`, `editor_panels.rs`, depende de C y D)
-- [ ] 5.1 Decisión UX diferida: aviso de papel inferido, ¿línea de estado o modal? Registrar en el commit; no bloquea el resto.
-- [ ] 5.2 GREEN `FileAction::ImportPattern` sustituye `ImportFold` (file_io.rs:336), menú «Importar patrón…» (ui.rs:314), filtro `["fold","cp"]`.
-- [ ] 5.3 GREEN `sniff_format()`: `{`→FOLD, si no primer token entero pequeño→`.cp`.
-- [ ] 5.4 RED `pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido`.
-- [ ] 5.5 GREEN `as_project: bool` → `IncomingKind{Project,Pattern}` (file_io.rs:61,408); `parse_incoming` (341,418) usa `sniff_format`.
-- [ ] 5.6 GREEN sustituir `document.0.grid_divisions()` (341/418) por la rejilla INFERIDA (Front B) al importar un patrón.
-- [ ] 5.7 GREEN control «sin rejilla» en `editor_panels.rs:761-780` reflejando `GridSpec::Off`.
-- [ ] 5.8 Sin editar: `editor_ui.rs:2397`, `snapping.rs:196,285` ya manejan `None`.
-- [ ] 5.9 Commit `feat(client): entrada única de importación con olfateo de contenido`.
+- [x] 5.1 Decisión UX diferida: aviso de papel inferido, ¿línea de estado o modal? Registrar en el commit; no bloquea el resto.
+- [x] 5.2 GREEN `FileAction::ImportPattern` sustituye `ImportFold` (file_io.rs:336), menú «Importar patrón…» (ui.rs:314), filtro `["fold","cp"]`.
+- [x] 5.3 GREEN `sniff_format()`: `{`→FOLD, si no primer token entero pequeño→`.cp`.
+- [x] 5.4 RED `pegar_fold_en_wasm_sin_fichero_se_reconoce_por_contenido`.
+- [x] 5.5 GREEN `as_project: bool` → `IncomingKind{Project,Pattern}` (file_io.rs:61,408); `parse_incoming` (341,418) usa `sniff_format`.
+- [x] 5.6 GREEN sustituir `document.0.grid_divisions()` (341/418) por la rejilla INFERIDA (Front B) al importar un patrón.
+- [x] 5.7 GREEN control «sin rejilla» en `editor_panels.rs:761-780` reflejando `GridSpec::Off`.
+- [x] 5.8 Sin editar: `editor_ui.rs:2397`, `snapping.rs:196,285` ya manejan `None`.
+- [x] 5.9 Commit `feat(client): entrada única de importación con olfateo de contenido`.
