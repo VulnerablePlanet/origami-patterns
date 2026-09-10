@@ -462,20 +462,55 @@ fn parse_incoming(
             Ok((file.document, file.view, None))
         }
         IncomingKind::Pattern => {
-            // `DeclaredUnit` (FOLD `frame_unit`) y los avisos por línea del
-            // `.cp` (`CpNote`) quedan sin mostrar todavía: la Decisión 5.1
-            // solo cubre el aviso de papel inferido — el resto no lo pide
-            // ninguna tarea de esta fase y queda fuera de alcance.
+            // TODOS los avisos del import llegan a la barra de estado, no
+            // solo el del papel. Las specs que los crearon se titulan «sin
+            // rejilla es un resultado OBSERVABLE» y «se reporta, NUNCA es
+            // silencioso»: una nota emitida y descartada aquí es silencio
+            // para quien importa, que es de quien hablan esas specs. Sin
+            // esto, un patrón a 22.5° abre sin rejilla (ADR-0006) y el
+            // usuario concluye que la rejilla está rota.
+            let mut avisos: Vec<String> = Vec::new();
+
             let cp = match sniff_format(text) {
                 Some(SniffedFormat::Fold) => {
-                    formats::fold::from_fold(text).map_err(|e| e.to_string())?.cp
+                    let out = formats::fold::from_fold(text).map_err(|e| e.to_string())?;
+                    for n in &out.notes {
+                        if let editor_core::import::ImportNote::DeclaredUnit(u) = n {
+                            // La unidad NO reescala nada (Front C): el
+                            // documento no tiene tamaño físico y el PDF
+                            // declara el IMPRESO. Se dice y decide el usuario.
+                            avisos.push(format!("unidad declarada «{u}»: no se reescala"));
+                        }
+                    }
+                    out.cp
                 }
                 // Sin forma reconocible (ni `{` ni un primer token entero
                 // pequeño): se intenta como `.cp` de todos modos — su
                 // parser es tolerante LÍNEA A LÍNEA (spec `pattern-import`)
                 // y reportará cada una rota, en vez de rechazar el fichero
                 // entero por un olfateo dudoso.
-                Some(SniffedFormat::Cp) | None => formats::cp::parse(text).cp,
+                Some(SniffedFormat::Cp) | None => {
+                    let out = formats::cp::parse(text);
+                    let rotas = out
+                        .notes
+                        .iter()
+                        .filter(|n| matches!(n, formats::cp::CpNote::MalformedLine { .. }))
+                        .count();
+                    let modelo = out
+                        .notes
+                        .iter()
+                        .filter(|n| matches!(n, formats::cp::CpNote::UnsupportedCutModel { .. }))
+                        .count();
+                    if rotas > 0 {
+                        avisos.push(format!("{rotas} línea(s) descartada(s) por malformadas"));
+                    }
+                    if modelo > 0 {
+                        avisos.push(format!(
+                            "{modelo} corte(s) del modelo plegado (código 9) ignorado(s)"
+                        ));
+                    }
+                    out.cp
+                }
             };
 
             // `PaperFallback::BoundingBox` (Front A): a diferencia de
@@ -520,20 +555,50 @@ fn parse_incoming(
                     ((a.x, a.y), (b.x, b.y))
                 })
                 .collect();
-            let (spec, _grid_notes) = editor_core::grid_inference::infer_grid_spec(
+            let (spec, grid_notes) = editor_core::grid_inference::infer_grid_spec(
                 doc.paper_extent(),
                 &vertices,
                 &segments,
             );
             doc.set_grid_spec(spec);
 
-            let note = imported.notes.iter().any(|n| {
-                matches!(n, editor_core::import::ImportNote::PaperInferred { .. })
-            }).then(|| {
-                "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
-                    .to_string()
-            });
+            if imported
+                .notes
+                .iter()
+                .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
+            {
+                avisos.push(
+                    "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
+                        .to_string(),
+                );
+            }
 
+            // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
+            // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
+            // patrón puede sacar columnas y quedarse sin filas. Quien ve un
+            // eje sin snap merece saber por qué tanto como quien no ve
+            // rejilla ninguna.
+            //
+            // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
+            // misma razón son un aviso, no tres.
+            if !grid_notes.is_empty() {
+                let mut motivos: Vec<&str> = grid_notes
+                    .iter()
+                    .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
+                        reason.as_str()
+                    })
+                    .collect();
+                motivos.sort_unstable();
+                motivos.dedup();
+                let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
+                    "sin rejilla"
+                } else {
+                    "sin rejilla en algún eje"
+                };
+                avisos.push(format!("{alcance} ({})", motivos.join("; ")));
+            }
+
+            let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
             Ok((doc, None, note))
         }
     }
@@ -733,6 +798,41 @@ mod tests {
             }),
             "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
              cualquier documento previo abierto en el editor"
+        );
+    }
+
+    /// GARANTIZA que NINGÚN aviso del import se traga por el camino. Las
+    /// specs que los crearon se titulan «sin rejilla es un resultado
+    /// OBSERVABLE, nunca fingido» y «se reporta, nunca es silencioso», y esa
+    /// promesa es hacia QUIEN IMPORTA: una nota emitida por la librería y
+    /// descartada en la UI es silencio con pasos extra. Sin esto, un patrón
+    /// a 22.5° abre sin rejilla (ADR-0006) y el usuario cree que la rejilla
+    /// está rota, en vez de leer por qué.
+    #[test]
+    fn ningun_aviso_del_import_se_traga() {
+        // `.cp` con: contorno válido, una línea MALFORMADA (4 tokens), un
+        // código 9 (CUT_MODEL) y un pliegue en tan(22.5°) = sqrt(2)-1, que
+        // no cae en ninguna fracción acotada.
+        let t = (22.5_f64).to_radians().tan();
+        let cp_text = format!(
+            "1 0 0 1 0
+1 1 0 1 1
+1 1 1 0 1
+1 0 1 0 0
+2 0 0 1
+9 0 0 1 1
+2 0 0 1 {t}
+"
+        );
+        let (_doc, _prefs, note) = parse_incoming(&cp_text, IncomingKind::Pattern)
+            .expect("el .cp tolerante importa pese a la línea rota");
+        let n = note.expect("hay avisos que dar");
+
+        assert!(n.contains("malformada"), "la línea rota se dice: {n}");
+        assert!(n.contains("código 9"), "el corte del modelo plegado se dice: {n}");
+        assert!(
+            n.contains("sin rejilla"),
+            "el límite del ADR-0006 se DICE, no se deja adivinar: {n}"
         );
     }
 
