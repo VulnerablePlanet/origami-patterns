@@ -58,10 +58,78 @@ pub enum ImportError {
 /// Importa un `CreasePattern` como documento editable. `grid_divisions`
 /// configura la rejilla del documento resultante (la rejilla es una ayuda de
 /// HERRAMIENTA: no toca la geometría importada).
+///
+/// Envoltorio DELGADO sobre [`document_from_crease_pattern_with`] con
+/// `PaperFallback::Strict`: firma y comportamiento intactos a propósito
+/// (Decisión 2 del diseño) — presets (`presets.rs`) y candidatos del VAE
+/// (`editor_ui.rs`) tratan un CP sin Border como BUG del generador, no como
+/// fichero ajeno, y no deben cambiar de comportamiento ni de línea.
 pub fn document_from_crease_pattern(
     cp: &CreasePattern,
     grid_divisions: u32,
 ) -> Result<EditorDocument, ImportError> {
+    document_from_crease_pattern_with(
+        cp,
+        &ImportOptions { grid_divisions, paper_fallback: PaperFallback::Strict },
+    )
+    .map(|outcome| outcome.document)
+}
+
+/// Cómo resolver el papel cuando el CP no declara un único lazo `Border`
+/// cerrado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PaperFallback {
+    /// Comportamiento de siempre: sin lazo Border cerrado,
+    /// `ImportError::UnsupportedPaperShape`. Es el valor por defecto
+    /// (`Default`) para que un `ImportOptions` construido a medias no
+    /// infiera nada por sorpresa.
+    #[default]
+    Strict,
+    /// El papel se infiere como la caja envolvente axis-aligned de TODOS los
+    /// segmentos del patrón cuando no hay un lazo Border cerrado. La caja
+    /// puede ser menor que el papel real si el patrón no llega a sus cuatro
+    /// bordes — por eso siempre se acompaña de
+    /// [`ImportNote::PaperInferred`], nunca en silencio.
+    BoundingBox,
+}
+
+/// Opciones de [`document_from_crease_pattern_with`].
+#[derive(Debug, Clone, Copy)]
+pub struct ImportOptions {
+    /// Rejilla del documento resultante (ayuda de HERRAMIENTA, no toca la
+    /// geometría importada — igual que en `document_from_crease_pattern`).
+    pub grid_divisions: u32,
+    /// Qué hacer cuando el CP no declara un único lazo Border cerrado.
+    pub paper_fallback: PaperFallback,
+}
+
+/// Aviso no bloqueante del importador: información que el llamador (la UI)
+/// DEBE mostrar, nunca silenciar.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ImportNote {
+    /// El papel no venía marcado por un lazo Border cerrado: se infirió como
+    /// la caja envolvente axis-aligned de los segmentos. Puede ser MENOR que
+    /// el papel real si el patrón no llega a los cuatro bordes — la UI
+    /// decide cómo mostrarlo, el importador solo garantiza que no calla.
+    PaperInferred { from_bbox: bool },
+}
+
+/// Resultado de [`document_from_crease_pattern_with`]: el documento junto
+/// con los avisos que la UI debe mostrar.
+#[derive(Debug)]
+pub struct ImportOutcome {
+    pub document: EditorDocument,
+    pub notes: Vec<ImportNote>,
+}
+
+/// Importa un `CreasePattern` como documento editable, con control explícito
+/// sobre cómo resolver el papel cuando no hay un único lazo `Border`
+/// cerrado. Ver [`PaperFallback`] y [`ImportNote::PaperInferred`] — la caja
+/// envolvente jamás es silenciosa.
+pub fn document_from_crease_pattern_with(
+    cp: &CreasePattern,
+    options: &ImportOptions,
+) -> Result<ImportOutcome, ImportError> {
     if cp.vertices.is_empty() {
         return Err(ImportError::EmptyPattern);
     }
@@ -71,7 +139,17 @@ pub fn document_from_crease_pattern(
         }
     }
 
-    let outline = border_loop(cp)?;
+    let mut notes = Vec::new();
+    let outline = match border_loop(cp) {
+        Ok(outline) => outline,
+        Err(err) => match options.paper_fallback {
+            PaperFallback::Strict => return Err(err),
+            PaperFallback::BoundingBox => {
+                notes.push(ImportNote::PaperInferred { from_bbox: true });
+                bounding_box_outline(cp)?
+            }
+        },
+    };
     let scale = outline_scale(&outline);
     let simplified = simplify_collinear(&outline, RELATIVE_TOLERANCE * scale);
     if simplified.len() < 3 {
@@ -84,7 +162,7 @@ pub fn document_from_crease_pattern(
     let min_x = simplified.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
     let min_y = simplified.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
 
-    let mut doc = build_document(&simplified, min_x, min_y, grid_divisions, scale)?;
+    let mut doc = build_document(&simplified, min_x, min_y, options.grid_divisions, scale)?;
 
     // Los cortes de un CP operado por la cirugía de `planar` vienen como DOS
     // labios coincidentes: el documento los dedupe a UN elemento (canónico
@@ -126,7 +204,37 @@ pub fn document_from_crease_pattern(
             "crease degenerada en un CP bien formado"
         );
     }
-    Ok(doc)
+    Ok(ImportOutcome { document: doc, notes })
+}
+
+/// Caja envolvente alineada a ejes de TODOS los segmentos del patrón (no
+/// solo del contorno declarado): el fallback cuando no hay un lazo `Border`
+/// cerrado. Devuelve las 4 esquinas en sentido antihorario, en el formato
+/// que espera `build_document`. Puede ser MENOR que el papel real si el
+/// patrón no llega a sus bordes — el llamador debe reportarlo (ver
+/// [`ImportNote::PaperInferred`]), esta función no lo sabe ni le compete.
+fn bounding_box_outline(cp: &CreasePattern) -> Result<Vec<(f64, f64)>, ImportError> {
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut any = false;
+    for c in &cp.creases {
+        for v in [c.v0, c.v1] {
+            let p = cp.vertices[v].position;
+            min_x = min_x.min(p.x);
+            max_x = max_x.max(p.x);
+            min_y = min_y.min(p.y);
+            max_y = max_y.max(p.y);
+            any = true;
+        }
+    }
+    if !any {
+        return Err(ImportError::UnsupportedPaperShape(
+            "el CP no tiene segmentos de los que inferir una caja envolvente".to_string(),
+        ));
+    }
+    Ok(vec![(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)])
 }
 
 /// Reconstruye el lazo de borde como polígono ordenado recorriendo las
@@ -448,6 +556,22 @@ mod tests {
         assert_eq!(rebuilt.faces.len(), 1);
     }
 
+    /// GARANTIZA (regresión, red de seguridad de la Decisión 2 del diseño):
+    /// tras convertir `document_from_crease_pattern` en envoltorio delgado
+    /// sobre `document_from_crease_pattern_with(.., PaperFallback::Strict)`,
+    /// un CP sin Border sigue fallando EXACTAMENTE igual — presets y
+    /// candidatos del VAE no cambian de comportamiento ni de línea.
+    #[test]
+    fn sin_borde_estricto_sigue_fallando() {
+        let cp_full = planarize(2.0, &[]).unwrap();
+        let mut sin_border = cp_full;
+        sin_border.creases.clear();
+        assert!(matches!(
+            document_from_crease_pattern(&sin_border, 8),
+            Err(ImportError::UnsupportedPaperShape(_))
+        ));
+    }
+
     /// GARANTIZA la frontera de tipo: un borde ABIERTO (falta una arista
     /// Border) es `UnsupportedPaperShape` explicable, nunca un papel
     /// inventado.
@@ -497,6 +621,39 @@ mod tests {
 
         let cp2 = d2.to_crease_pattern().expect("re-planariza (la cirugía se repite)");
         assert_eq!(canonical(&cp1), canonical(&cp2), "round-trip de corte sin pérdida");
+    }
+
+    /// GARANTIZA (Decisión 2 del diseño, fallback opcional): cuando el CP no
+    /// tiene un lazo Border cerrado y se pide `PaperFallback::BoundingBox`,
+    /// el documento abre con el papel igual a la caja envolvente
+    /// axis-aligned de los segmentos — y SIEMPRE avisa con
+    /// `ImportNote::PaperInferred { from_bbox: true }`: la caja no es el
+    /// papel real si el patrón no llega al borde, y esto no se disimula.
+    #[test]
+    fn la_caja_envolvente_avisa_de_que_es_inferida() {
+        // Mismo fixture que `open_border_is_a_typed_error` (lazo Border roto
+        // quitando una arista): en modo Strict falla; con
+        // `PaperFallback::BoundingBox` debe abrir usando la caja envolvente
+        // de los segmentos restantes.
+        let cp_full = planarize(2.0, &[]).unwrap();
+        let mut roto = cp_full;
+        roto.creases.pop();
+
+        let outcome = document_from_crease_pattern_with(
+            &roto,
+            &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::BoundingBox },
+        )
+        .expect("con fallback de caja envolvente, un borde roto SÍ abre");
+
+        assert_eq!(
+            outcome.document.paper_extent(),
+            (2.0, 2.0),
+            "la caja envolvente cubre las 4 esquinas que sobreviven en los segmentos restantes"
+        );
+        assert!(
+            outcome.notes.contains(&ImportNote::PaperInferred { from_bbox: true }),
+            "el papel inferido SIEMPRE se avisa, nunca en silencio"
+        );
     }
 
     /// GARANTIZA: CP vacío y coordenadas no finitas son errores tipados (el

@@ -1,11 +1,11 @@
 # Tasks: Importar patrones de la comunidad (.cp y FOLD)
 
 ## Phase 1: Front A — papel (`editor-core/src/import.rs`)
-- [ ] 1.1 RED `sin_borde_estricto_sigue_fallando` — CP sin Border → `UnsupportedPaperShape` (regresión).
-- [ ] 1.2 RED `la_caja_envolvente_avisa_de_que_es_inferida` — `document_from_crease_pattern_with(cp, ImportOptions{BoundingBox})` (tipos no existen).
-- [ ] 1.3 GREEN `ImportOptions`, `PaperFallback{Strict,BoundingBox}`, `ImportOutcome{document,notes}`, `ImportNote::PaperInferred{from_bbox}`, `document_from_crease_pattern_with` (bbox axis-aligned); firma original intacta.
-- [ ] 1.4 Sin editar: `presets.rs:181`, `editor_ui.rs:1067` siguen en la función original.
-- [ ] 1.5 Commit `feat(editor-core): fallback de papel por caja envolvente`.
+- [x] 1.1 RED `sin_borde_estricto_sigue_fallando` — CP sin Border → `UnsupportedPaperShape` (regresión).
+- [x] 1.2 RED `la_caja_envolvente_avisa_de_que_es_inferida` — `document_from_crease_pattern_with(cp, ImportOptions{BoundingBox})` (tipos no existen).
+- [x] 1.3 GREEN `ImportOptions`, `PaperFallback{Strict,BoundingBox}`, `ImportOutcome{document,notes}`, `ImportNote::PaperInferred{from_bbox}`, `document_from_crease_pattern_with` (bbox axis-aligned); firma original intacta.
+- [x] 1.4 Sin editar: `presets.rs:181`, `editor_ui.rs:1067` siguen en la función original.
+- [x] 1.5 Commit `feat(editor-core): fallback de papel por caja envolvente`.
 
 ## Phase 2: Front B — rejilla (`editor-core/src/document.rs`, nuevo `grid_inference.rs`)
 - [ ] 2.1 RED `un_proyecto_sin_grid_off_hereda_como_siempre` — `grid:{0,0,0}` sin `grid_off` → `Inherit`.
