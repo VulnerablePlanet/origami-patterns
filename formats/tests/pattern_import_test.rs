@@ -4,10 +4,13 @@
 //! round-trip FOLD tras Front C (Fase 3) usando la nueva firma
 //! `formats::fold::FoldOutcome`.
 //!
-//! Vive en `editor-core/tests` (no en `formats`) porque ejercita las DOS
-//! direcciones juntas — parseo del formato ajeno y reconstrucción del
-//! documento editable — que es justo la combinación que `client` cablea en
-//! Fase 5 (Front E, fuera de este lote).
+//! Vive en `formats/tests` porque `formats` YA depende de `editor-core` y de
+//! `engine` en dependencias normales, así que desde aquí se ven las dos
+//! puntas del cable sin inventar nada. Ponerlo en `editor-core/tests` exigía
+//! un `dev-dependency` de `editor-core` sobre `formats` — un ciclo que Cargo
+//! tolera pero que INVIERTE la capa declarada del repo (`engine` →
+//! `editor-core` → `formats` → `client`). Un ciclo legal sigue siendo un
+//! ciclo, y aquí no hacía ninguna falta.
 
 use editor_core::document::EditorDocument;
 use editor_core::import::{document_from_crease_pattern_with, ImportNote, ImportOptions, PaperFallback};
