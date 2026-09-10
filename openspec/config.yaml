@@ -1,0 +1,112 @@
+# openspec/config.yaml
+schema: spec-driven
+
+context: |
+  Tech stack: Rust workspace (edition 2021, toolchain 1.97.1 pinned via
+  rust-toolchain.toml), resolver 2, 7 members: engine, data, ai-service,
+  client, persistence, editor-core, formats.
+  Architecture: engine is the pure geometry/physics core (nalgebra, no I/O);
+  editor-core/formats/data wrap it (pure Rust, WASM-compatible, no Bevy);
+  client is the Bevy 0.18 + bevy_egui 0.39 UI shell (native + wasm32);
+  ai-service is an axum HTTP server (Candle VAE); persistence is sqlx/Postgres,
+  a best-effort side effect never part of the /infer contract.
+  Testing: cargo test, workspace-native, no external framework. 41+ files with
+  `#[cfg(test)] mod tests`, 743+ tests total (per project memory). Integration
+  tests live under tests/ in engine, data, ai-service, editor-core, persistence.
+  CI: GitLab CI (.gitlab-ci.yml), NOT GitHub Actions. `engine:test` is the
+  "mathematical gate" — must pass before anything advances.
+  Style: no rustfmt.toml/clippy.toml found — default rustfmt/clippy conventions,
+  not enforced in CI (no fmt/clippy job exists today).
+
+strict_tdd: true
+
+rules:
+  proposal:
+    - Include rollback plan for risky changes
+    - Identify affected crates (engine/editor-core/formats/data/client/persistence/ai-service)
+    - Respect the layering rule: engine owns geometry/physics; editor-core,
+      formats, data, client NEVER reimplement folding math, they wrap engine
+  specs:
+    - Use Given/When/Then format for scenarios
+    - Use RFC 2119 keywords (MUST, SHALL, SHOULD, MAY)
+  design:
+    - Include sequence diagrams for complex flows
+    - Document architecture decisions with rationale
+    - Note whether the change must stay WASM-compatible (client, editor-core,
+      formats, data are compiled to wasm32-unknown-unknown; no native-only deps)
+  tasks:
+    - Group tasks by phase (infrastructure, implementation, testing)
+    - Use hierarchical numbering (1.1, 1.2, etc.)
+    - Keep tasks small enough to complete in one session
+    - Scope each task to one crate where possible (tests run per-crate)
+  apply:
+    - Follow existing code patterns and conventions
+    - Load relevant coding skills for the project stack
+    - tdd: true
+    - test_command: "cargo test -p {crate}"
+    - Never run `cargo build` as a verification step (user's standing rule) —
+      run only the scoped `cargo test -p {crate}` for the crate being changed
+    - NEB/afinado physics tests (client/engine) are slow in debug profile
+      (one measured at 827s); prefer running a single test by name during
+      RED-GREEN cycles: `cargo test -p engine <test_name>`
+  verify:
+    test_command: "cargo test --workspace --exclude client --profile ci"
+    build_command: ""
+    coverage_threshold: 0
+    - client crate is excluded from the workspace-wide gate on purpose (needs
+      native windowing libs on Linux CI); verify it separately with
+      `cargo test -p client`
+  archive:
+    - Warn before merging destructive deltas (large removals)
+
+testing:
+  strict_tdd: true
+  detected: "2026-09-10"
+  test_runner:
+    command: "cargo test --workspace --exclude client --profile ci"
+    framework: "cargo test (built-in, no external test framework)"
+    notes: |
+      `[profile.ci]` in the root Cargo.toml inherits release but keeps
+      debug-assertions=true and overflow-checks=true (the engine relies on
+      debug_assert! for geometry invariants). Plain debug is NOT viable as a
+      CI/verify command: the full engine suite took 50-60 min in debug,
+      against GitLab's 60 min job cap — a measured coin-flip (2990s pass vs
+      3601s timeout on the same commit). profile=ci brings it to ~3m15s.
+      For local strict-TDD iteration, scope to one crate/test instead of the
+      full profile=ci run: `cargo test -p <crate>` or
+      `cargo test -p <crate> <test_name>`.
+  test_layers:
+    unit:
+      available: true
+      tool: "cargo test (inline #[cfg(test)] mod tests, 41+ files)"
+    integration:
+      available: true
+      tool: "cargo test (tests/ dirs in engine, data, ai-service, editor-core, persistence; persistence:test also runs against a real Postgres 16 service in CI)"
+    e2e:
+      available: false
+      tool: null
+  coverage:
+    available: false
+    command: null
+  quality_tools:
+    linter:
+      available: true
+      command: "cargo clippy --workspace --exclude client"
+      notes: "not wired into CI today; no clippy.toml"
+    type_checker:
+      available: true
+      command: "cargo check --workspace --exclude client"
+      notes: "Rust's own compiler is the type checker"
+    formatter:
+      available: true
+      command: "cargo fmt --check"
+      notes: "not wired into CI today; no rustfmt.toml, default style"
+  ci:
+    system: "GitLab CI (.gitlab-ci.yml)"
+    jobs:
+      - "engine:test — cargo test --workspace --exclude client --profile ci (the math gate)"
+      - "client:test — cargo test -p client (needs libwayland-dev/libxkbcommon-dev/libudev-dev on Linux)"
+      - "client:wasm-build — cargo build --target wasm32-unknown-unknown -p client"
+      - "persistence:test — cargo test -p persistence, against a real postgres:16 service"
+      - "db:migrate — applies db/migrations against ephemeral Postgres, only on db/ changes"
+    toolchain_pin: "rust:1.97.1 image, must match [toolchain].channel in rust-toolchain.toml"

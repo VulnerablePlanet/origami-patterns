@@ -26,3 +26,8 @@
 /context/
 /graphify-out/
 /research/
+
+# Cache de infraestructura de Agent Teams Lite (registro de skills resuelto
+# por sdd-init): se regenera con el skill `skill-registry`, no es artefacto
+# de SDD ni forma parte del historial del proyecto.
+/.atl/
