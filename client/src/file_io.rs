@@ -380,9 +380,14 @@ fn parse_incoming(
         let file = formats::project::load_project(text).map_err(|e| e.to_string())?;
         Ok((file.document, file.view))
     } else {
-        let cp = formats::fold::from_fold(text).map_err(|e| e.to_string())?;
-        let doc = editor_core::import::document_from_crease_pattern(&cp, grid_divisions)
-            .map_err(|e| format!("el FOLD no importa como documento: {e:?}"))?;
+        // `from_fold` devuelve un `FoldOutcome { cp, notes }` (Fase 3, Front
+        // C): las `notes` (p. ej. `ImportNote::DeclaredUnit`) todavía no se
+        // muestran aquí — el despacho de UI para avisos de import es Front E
+        // (Fase 5), pendiente.
+        let fold_outcome = formats::fold::from_fold(text).map_err(|e| e.to_string())?;
+        let doc =
+            editor_core::import::document_from_crease_pattern(&fold_outcome.cp, grid_divisions)
+                .map_err(|e| format!("el FOLD no importa como documento: {e:?}"))?;
         Ok((doc, None))
     }
 }

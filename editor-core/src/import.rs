@@ -112,6 +112,11 @@ pub enum ImportNote {
     /// el papel real si el patrón no llega a los cuatro bordes — la UI
     /// decide cómo mostrarlo, el importador solo garantiza que no calla.
     PaperInferred { from_bbox: bool },
+    /// El fichero de origen declaraba una unidad física (p. ej. FOLD
+    /// `frame_unit: "mm"`). El documento no tiene campo de tamaño físico y
+    /// no se reescala la geometría — se REPORTA la unidad declarada, nunca
+    /// se aplica en silencio (usado por `formats::fold::from_fold`).
+    DeclaredUnit(String),
 }
 
 /// Resultado de [`document_from_crease_pattern_with`]: el documento junto

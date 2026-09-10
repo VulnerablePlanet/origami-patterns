@@ -24,14 +24,14 @@
 - [x] 2.14 Commit `feat(editor-core): inferencia de rejilla por fracciones continuas`.
 
 ## Phase 3: Front C — FOLD (`formats/src/fold.rs`, depende de A)
-- [ ] 3.1 RED `fold_sin_edges_assignment_abre` — sin `edges_assignment`, aristas `Flat`.
-- [ ] 3.2 GREEN quitar `.ok_or(MissingField)` (fold.rs:100); ausente/parcial → `Flat`.
-- [ ] 3.3 RED `frame_inherit_ciclico_no_cuelga`.
-- [ ] 3.4 GREEN resolver `file_frames`/`frame_inherit`/`frame_parent` campo a campo con visitados; selección `creasePattern` → frame 0 → raíz.
-- [ ] 3.5 RED `vertices_coords_ausente_hereda_del_padre` (cubierta por 3.4).
-- [ ] 3.6 RED `frame_unit_se_reporta_no_se_finge` — `"mm"` → `ImportNote::DeclaredUnit`, sin reescalar.
-- [ ] 3.7 GREEN leer `frame_unit`, emitir `DeclaredUnit`, nunca convertir a escala.
-- [ ] 3.8 Commit `fix(formats): asignación opcional, frames y frame_unit en FOLD`.
+- [x] 3.1 RED `fold_sin_edges_assignment_abre` — sin `edges_assignment`, aristas `Flat`.
+- [x] 3.2 GREEN quitar `.ok_or(MissingField)` (fold.rs:100); ausente/parcial → `Flat`.
+- [x] 3.3 RED `frame_inherit_ciclico_no_cuelga`.
+- [x] 3.4 GREEN resolver `file_frames`/`frame_inherit`/`frame_parent` campo a campo con visitados; selección `creasePattern` → frame 0 → raíz.
+- [x] 3.5 RED `vertices_coords_ausente_hereda_del_padre` (cubierta por 3.4).
+- [x] 3.6 RED `frame_unit_se_reporta_no_se_finge` — `"mm"` → `ImportNote::DeclaredUnit`, sin reescalar.
+- [x] 3.7 GREEN leer `frame_unit`, emitir `DeclaredUnit`, nunca convertir a escala.
+- [x] 3.8 Commit `fix(formats): asignación opcional, frames y frame_unit en FOLD`.
 
 ## Phase 4: Front D — `.cp` (`formats/src/cp.rs`, depende de A y B)
 - [ ] 4.1 RED `cut_de_oripa_es_border_no_cut` (`cp.rs` no existe).
