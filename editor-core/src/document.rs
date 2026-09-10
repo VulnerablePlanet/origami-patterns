@@ -289,6 +289,25 @@ impl GridFamilies {
     }
 }
 
+/// API pública y HONESTA del estado de la rejilla (Front B, Decisión 1 del
+/// diseño). Por debajo se codifica en DOS campos (`grid_families` intacto en
+/// la clave serde `grid` + `grid_off` nuevo) por compatibilidad retroactiva
+/// no negociable — ver el doc-comment de [`EditorDocument::grid_off`] — pero
+/// ese par es un DETALLE DE CODIFICACIÓN: nadie fuera de este módulo debe
+/// razonar en términos de "grid_off && familias", solo en estos tres casos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridSpec {
+    /// Sin especificar: hereda la rejilla ortogonal uniforme de
+    /// `grid_divisions` (comportamiento clásico, 4.1).
+    Inherit,
+    /// Apagada explícitamente: sin rejilla, sin snap (Front B). NO es lo
+    /// mismo que "0 divisiones" — `set_grid_divisions(0)` sigue siendo un
+    /// error, apagar es una decisión de `GridSpec`, no una cuenta.
+    Off,
+    /// Familias explícitas, cada una con su propio número de divisiones.
+    Explicit(GridFamilies),
+}
+
 /// Paso de cada familia sobre su eje. `None` = familia apagada.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GridSteps {
@@ -325,6 +344,17 @@ pub struct EditorDocument {
     /// proyecto antiguo abre exactamente igual que siempre.
     #[serde(default, rename = "grid")]
     grid_families: GridFamilies,
+    /// «Rejilla apagada» explícita (Front B, Decisión 1 del diseño): campo
+    /// NUEVO en vez de reinterpretar `grid_families`, porque esa clave YA
+    /// significa algo en todo proyecto ≥7.1 (`{0,0,0}` = «sin especificar» →
+    /// hereda). Cambiar su significado rompería en SILENCIO. `#[serde(default)]`
+    /// hace que la clave ausente lea `false` (heredar): compatibilidad
+    /// retroactiva bit a bit. El estado ilegal `grid_off && !grid_families.is_empty()`
+    /// es inalcanzable por la API pública ([`EditorDocument::set_grid_spec`])
+    /// y lo rechaza [`EditorDocument::check_integrity`] para el archivo
+    /// editado a mano.
+    #[serde(default)]
+    grid_off: bool,
     next_id: u64,
 }
 
@@ -505,6 +535,7 @@ impl EditorDocument {
             guides: Vec::new(),
             constraints: Vec::new(),
             grid_families: GridFamilies::default(),
+            grid_off: false,
             next_id: 1,
         })
     }
@@ -545,7 +576,12 @@ impl EditorDocument {
     /// clásico y lo que hace que los proyectos antiguos —que no tienen el campo—
     /// abran igual que siempre.
     pub fn grid_families(&self) -> GridFamilies {
-        if self.grid_families.is_empty() {
+        if self.grid_off {
+            // Apagada a propósito (Front B): NUNCA hereda, aunque las
+            // familias explícitas estén a cero — es justo la ambigüedad que
+            // `grid_off` existe para resolver.
+            GridFamilies::default()
+        } else if self.grid_families.is_empty() {
             GridFamilies::uniform(self.grid_divisions)
         } else {
             self.grid_families
@@ -556,6 +592,55 @@ impl EditorDocument {
     /// cambia qué vértices virtuales existen para el snap, no la geometría.
     pub fn set_grid_families(&mut self, families: GridFamilies) {
         self.grid_families = families;
+        // Pedir familias ENCIENDE la rejilla (Front B). Sin esto, este setter
+        // —público desde 7.1 y llamado por el panel de familias— construiría
+        // el estado ilegal `grid_off && familias no-cero` con solo apagar la
+        // rejilla y tocar luego una familia: `grid_spec()` seguiría diciendo
+        // `Off`, la familia se ignoraría EN SILENCIO, y `check_integrity`
+        // rechazaría al guardar un documento hecho con llamadas legítimas.
+        // Apagarla tiene una sola vía, `set_grid_spec(GridSpec::Off)`.
+        self.grid_off = false;
+    }
+
+    /// Estado HONESTO de la rejilla (Front B): resuelve los dos campos de
+    /// codificación (`grid_off`, `grid_families`) al tercer estado real que
+    /// `grid_families()` por sí sola no puede distinguir — "sin especificar"
+    /// (hereda) de "apagada a propósito". `grid_off` manda: la API pública
+    /// nunca deja construir la combinación ilegal (ver `set_grid_spec`), así
+    /// que aquí basta leerlo primero.
+    pub fn grid_spec(&self) -> GridSpec {
+        if self.grid_off {
+            GridSpec::Off
+        } else if self.grid_families.is_empty() {
+            GridSpec::Inherit
+        } else {
+            GridSpec::Explicit(self.grid_families)
+        }
+    }
+
+    /// Reconfigura la rejilla por el tipo honesto (Front B). Es la ÚNICA vía
+    /// pública para apagarla: `set_grid_divisions(0)` sigue siendo `Err`
+    /// porque 0 no es una BASE válida para heredar — apagar es una decisión
+    /// de `GridSpec`, no una cuenta.
+    pub fn set_grid_spec(&mut self, spec: GridSpec) {
+        match spec {
+            GridSpec::Inherit => {
+                self.grid_off = false;
+                self.grid_families = GridFamilies::default();
+            }
+            GridSpec::Off => {
+                self.grid_off = true;
+                // Ceros por construcción: mantiene la codificación legal
+                // (`grid_off && familias no-cero` es inalcanzable desde aquí)
+                // y es justo lo que `grid_families()`/`grid_steps()` esperan
+                // para no pintar rejilla ni ofrecer snap.
+                self.grid_families = GridFamilies::default();
+            }
+            GridSpec::Explicit(families) => {
+                self.grid_off = false;
+                self.grid_families = families;
+            }
+        }
     }
 
     /// Paso de CADA familia sobre su eje (`None` = apagada). El ancho se parte
@@ -654,6 +739,13 @@ impl EditorDocument {
         }
         if self.grid_divisions == 0 {
             return Err("rejilla con 0 divisiones".to_string());
+        }
+        if self.grid_off && !self.grid_families.is_empty() {
+            return Err(
+                "rejilla apagada (grid_off) con familias explícitas no vacías: \
+                 combinación ilegal, inalcanzable vía la API pública"
+                    .to_string(),
+            );
         }
         if self.layers.is_empty() {
             return Err("documento sin capas".to_string());
@@ -1770,6 +1862,71 @@ mod tests {
         assert_eq!(s.vertical, Some(2.0 / 16.0), "columnas mandan en x");
         assert_eq!(s.horizontal, Some(2.0 / 4.0), "filas mandan en y");
         assert_eq!(s.diag45, Some(2.0 / 8.0), "la diagonal es su propio reticulo");
+    }
+
+    /// GARANTIZA (Front B, compatibilidad retroactiva no negociable): un
+    /// documento sin `grid_off` explícito —el estado de TODO proyecto
+    /// guardado desde 7.1, con `grid:{0,0,0}`— se resuelve como HEREDAR,
+    /// nunca como «apagada». `grid_off` ausente ⇒ `false` por
+    /// `#[serde(default)]`, así que un archivo antiguo abre bit a bit igual.
+    #[test]
+    fn un_proyecto_sin_grid_off_hereda_como_siempre() {
+        let d = doc();
+        assert_eq!(d.grid_spec(), GridSpec::Inherit);
+    }
+
+    /// GARANTIZA: apagar la rejilla es una decisión de `GridSpec`, NUNCA una
+    /// cuenta de divisiones — `set_grid_spec(Off)` deja `grid_families()` en
+    /// todo-ceros SIN pasar por `set_grid_divisions(0)` (que sigue siendo
+    /// `Err`, intacto por la tarea 2.7) y sin tocar `grid_divisions` (la base
+    /// que se heredaría si volviera a `Inherit`).
+    #[test]
+    fn apagar_la_rejilla_no_es_cero_divisiones() {
+        let mut d = doc();
+        let base_divisions = d.grid_divisions();
+        d.set_grid_spec(GridSpec::Off);
+        assert_eq!(d.grid_spec(), GridSpec::Off);
+        let g = d.grid_families();
+        assert_eq!((g.vertical, g.horizontal, g.diag45), (0, 0, 0), "rejilla apagada: todo cero");
+        assert_eq!(d.grid_divisions(), base_divisions, "la base no se toca al apagar");
+    }
+
+    /// GARANTIZA: la combinación ilegal `grid_off == true` con
+    /// `grid_families` NO vacías —inalcanzable por la API pública, pero
+    /// posible en un `.origami` editado a mano— la caza `check_integrity`.
+    /// Accede a los campos privados directamente (este módulo de tests es
+    /// descendiente de `document`): es EXACTAMENTE lo que un archivo hostil
+    /// deserializado con serde produciría, sin pasar por `set_grid_spec`.
+    #[test]
+    fn grid_off_con_familias_explicitas_es_integridad_rota() {
+        let mut d = doc();
+        d.grid_off = true;
+        d.grid_families = GridFamilies { vertical: 4, horizontal: 4, diag45: 0 };
+        assert!(d.check_integrity().is_err(), "grid_off con familias explícitas es integridad rota");
+    }
+
+    /// GARANTIZA que el estado ilegal `grid_off && familias no-cero` es de
+    /// verdad INALCANZABLE por la API pública, no solo por `set_grid_spec`:
+    /// `set_grid_families` existe desde 7.1, es público y lo llama el panel
+    /// de familias (`client/src/editor_panels.rs`). Sin encender la rejilla
+    /// al pedir familias, apagarla y ajustar luego una familia dejaba la
+    /// petición ignorada en silencio y el documento sin poder guardarse.
+    #[test]
+    fn pedir_familias_enciende_la_rejilla_apagada() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.set_grid_spec(GridSpec::Off);
+        assert_eq!(d.grid_spec(), GridSpec::Off, "apagada de partida");
+
+        let fams = GridFamilies { vertical: 16, horizontal: 16, diag45: 0 };
+        d.set_grid_families(fams);
+
+        assert_eq!(
+            d.grid_spec(),
+            GridSpec::Explicit(fams),
+            "pedir familias sobre una rejilla apagada la ENCIENDE, no se ignora"
+        );
+        assert_eq!(d.grid_families(), fams, "y las familias son las pedidas, no ceros");
+        assert!(d.check_integrity().is_ok(), "el documento sigue guardable");
     }
 
     /// GARANTIZA: 0 divisiones APAGA esa familia, sin apagar las demás.

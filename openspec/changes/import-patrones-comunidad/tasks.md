@@ -8,20 +8,20 @@
 - [x] 1.5 Commit `feat(editor-core): fallback de papel por caja envolvente`.
 
 ## Phase 2: Front B — rejilla (`editor-core/src/document.rs`, nuevo `grid_inference.rs`)
-- [ ] 2.1 RED `un_proyecto_sin_grid_off_hereda_como_siempre` — `grid:{0,0,0}` sin `grid_off` → `Inherit`.
-- [ ] 2.2 GREEN `grid_off: bool` `#[serde(default)]`, `enum GridSpec{Inherit,Off,Explicit}`, `grid_spec()`/`set_grid_spec()`.
-- [ ] 2.3 RED `apagar_la_rejilla_no_es_cero_divisiones` — `set_grid_spec(Off)` → ceros, sin `set_grid_divisions`.
-- [ ] 2.4 GREEN implementar `set_grid_spec(Off)`.
-- [ ] 2.5 RED `grid_off_con_familias_explicitas_es_integridad_rota` — `check_integrity` rechaza la combinación ilegal.
-- [ ] 2.6 GREEN extender `check_integrity` (document.rs:642).
-- [ ] 2.7 Sin editar: `zero_divisions_turns_a_single_family_off` y `document.rs:1541` siguen verdes.
-- [ ] 2.8 RED `rejilla_de_16_se_infiere_16` (`grid_inference.rs` no existe).
-- [ ] 2.9 GREEN crear `grid_inference.rs`: fracciones continuas (tope 512), `GRID_TOLERANCE=1e-6`, m.c.m. por eje; `mod grid_inference;`.
-- [ ] 2.10 RED `a_22_5_grados_se_declara_sin_rejilla` — familia en 0 + `NoGridDetected`.
-- [ ] 2.11 GREEN pendiente ±1 para `diag45`; sin fracción válida → `NoGridDetected`; sin familias → `GridSpec::Off`.
-- [ ] 2.12 RED `mcm_por_encima_del_tope_no_inventa_rejilla` — m.c.m. > 512.
-- [ ] 2.13 GREEN `checked_mul` con corte al pasar 512.
-- [ ] 2.14 Commit `feat(editor-core): inferencia de rejilla por fracciones continuas`.
+- [x] 2.1 RED `un_proyecto_sin_grid_off_hereda_como_siempre` — `grid:{0,0,0}` sin `grid_off` → `Inherit`.
+- [x] 2.2 GREEN `grid_off: bool` `#[serde(default)]`, `enum GridSpec{Inherit,Off,Explicit}`, `grid_spec()`/`set_grid_spec()`.
+- [x] 2.3 RED `apagar_la_rejilla_no_es_cero_divisiones` — `set_grid_spec(Off)` → ceros, sin `set_grid_divisions`.
+- [x] 2.4 GREEN implementar `set_grid_spec(Off)`.
+- [x] 2.5 RED `grid_off_con_familias_explicitas_es_integridad_rota` — `check_integrity` rechaza la combinación ilegal.
+- [x] 2.6 GREEN extender `check_integrity` (document.rs:642).
+- [x] 2.7 Sin editar: `zero_divisions_turns_a_single_family_off` y `document.rs:1541` siguen verdes.
+- [x] 2.8 RED `rejilla_de_16_se_infiere_16` (`grid_inference.rs` no existe).
+- [x] 2.9 GREEN crear `grid_inference.rs`: fracciones continuas (tope 512), `GRID_TOLERANCE=1e-6`, m.c.m. por eje; `mod grid_inference;`.
+- [x] 2.10 RED `a_22_5_grados_se_declara_sin_rejilla` — familia en 0 + `NoGridDetected`. (Ver desviación: la implementación de 2.9 ya cubría el caso — el test pasó sin RED real.)
+- [x] 2.11 GREEN pendiente ±1 para `diag45`; sin fracción válida → `NoGridDetected`; sin familias → `GridSpec::Off`. (Ya implementado en 2.9; sin código nuevo.)
+- [x] 2.12 RED `mcm_por_encima_del_tope_no_inventa_rejilla` — m.c.m. > 512. (Misma desviación: ya cubierto por 2.9.)
+- [x] 2.13 GREEN `checked_mul` con corte al pasar 512. (Ya implementado en 2.9 (`lcm_capped`); sin código nuevo.)
+- [x] 2.14 Commit `feat(editor-core): inferencia de rejilla por fracciones continuas`.
 
 ## Phase 3: Front C — FOLD (`formats/src/fold.rs`, depende de A)
 - [ ] 3.1 RED `fold_sin_edges_assignment_abre` — sin `edges_assignment`, aristas `Flat`.

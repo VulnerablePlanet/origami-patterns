@@ -43,11 +43,49 @@ One structural decision not spelled out verbatim in `design.md`: `ImportOptions`
 ### Issues Found
 None. `bounding_box_outline` computes the bbox from crease (segment) endpoints per the spec's literal wording ("caja envolvente ... de todos los segmentos del patrón"), not from `cp.vertices` directly — avoids skew from any isolated unconnected vertex.
 
-### Remaining Tasks (Phase 2 onward — NOT started, out of scope for this batch)
-- [ ] 2.1–2.14 Front B — rejilla (`editor-core/src/document.rs`, `grid_inference.rs`)
+---
+
+## Batch 2 — Phase 2 / Front B (rejilla), tasks 2.1–2.14
+
+### Completed Tasks
+- 2.1–2.2 `GridSpec{Inherit,Off,Explicit}` + campo `grid_off: bool` `#[serde(default)]`, `grid_spec()`/`set_grid_spec()`.
+- 2.3–2.4 `set_grid_spec(Off)` deja las familias a cero SIN tocar `set_grid_divisions`.
+- 2.5–2.6 `check_integrity` rechaza `grid_off && familias no-cero`.
+- 2.7 Verificado sin editar: `zero_divisions_turns_a_single_family_off` y `document.rs:1541` (`set_grid_divisions(0)` es `Err`) siguen verdes.
+- 2.8–2.9 Nuevo `editor-core/src/grid_inference.rs`: fracciones continuas (tope 512), `GRID_TOLERANCE = 1e-6`, m.c.m. por eje (`lcm_capped`).
+- 2.10–2.11 Límite ADR-0006 declarado y OBSERVABLE: 22.5° → `NoGridDetected` → `GridSpec::Off`. Pendiente ±1 para `diag45`.
+- 2.12–2.13 m.c.m. por encima del tope → `NoGridDetected`, con `checked_mul`.
+- 2.14 Commit.
+
+### Files Changed
+- `editor-core/src/document.rs` — `GridSpec`, `grid_off`, `grid_spec()`, `set_grid_spec()`, `check_integrity` extendido, `set_grid_families` corregido.
+- `editor-core/src/grid_inference.rs` — NUEVO.
+- `editor-core/src/lib.rs` — `mod grid_inference;`.
+
+### Test Summary
+`cargo test -p editor-core` (suite completa, red de seguridad): **165 passed, 0 failed**, exit 0, 1309 s.
+Reparto: 144 lib + 7 + 6 + 3 + 5 integración. El binario `refinement_test` se lleva 1267 s de los 1309.
+
+### Issue encontrado y CORREGIDO por el orquestador (no lo traía el agente)
+`set_grid_families` (público desde 7.1, llamado por `client/src/editor_panels.rs:765,795`) NO tocaba `grid_off`, así que el estado ilegal SÍ era alcanzable por API pública:
+`set_grid_spec(Off)` seguido de `set_grid_families(uniform(16))` dejaba `grid_off && familias no-cero`.
+Peor que inconsistente: como `grid_spec()` y `grid_families()` leen `grid_off` primero, el documento reportaba `Off` y devolvía ceros —la petición del usuario ignorada EN SILENCIO— y `check_integrity` lo rechazaba al guardar. Un documento construido con llamadas legítimas que ya no se podía reabrir.
+Arreglo: pedir familias ENCIENDE la rejilla; apagarla tiene una sola vía (`set_grid_spec(Off)`).
+Test nuevo: `pedir_familias_enciende_la_rejilla_apagada`.
+LECCIÓN para verify: blindar la API NUEVA no basta cuando una API VIEJA escribe en los mismos campos.
+
+### Desviación de proceso — NOTA PARA `sdd-verify`
+Las tareas 2.10 y 2.12 pasaron SIN un ROJO real, y 2.11/2.13 no añadieron código. Causa raíz: **el desglose tenía alcance solapado**. La tarea 2.9 pedía literalmente «fracciones continuas (tope 512), GRID_TOLERANCE=1e-6, m.c.m. por eje», que ya contiene lo que 2.11 y 2.13 pedían por separado, así que esos rojos no podían fallar.
+No es indisciplina del agente: declaró la desviación en vez de romper código a propósito para fabricar un rojo falso, que es la decisión correcta. Es un defecto del desglose de tareas.
+Los tests resultantes SÍ muerden: 22.5° usa `tan(22.5°) = √2−1` (irracional) y el del m.c.m. usa denominadores coprimos 7·11·13 = 1001 > 512.
+
+### Remaining Tasks (Phase 3 onward — NOT started)
 - [ ] 3.1–3.8 Front C — FOLD (`formats/src/fold.rs`)
 - [ ] 4.1–4.11 Front D — `.cp` (`formats/src/cp.rs`)
 - [ ] 5.1–5.9 Front E — UI (`client/src/file_io.rs`, `ui.rs`, `editor_panels.rs`)
 
 ### Status
-5/5 Phase 1 tasks complete. Ready for the next batch (Phase 2 / Front B) or for `sdd-verify` to be run scoped to Phase 1 if the orchestrator wants incremental verification.
+Fases 1 y 2 completas (19/47 tareas). Siguiente lote: Fase 3 / Front C.
+
+### Nota operativa (medida esta sesión)
+NO delegar la ejecución de la suite a un sub-agente: un sub-agente no recibe las notificaciones de sus propios procesos en segundo plano y se queda esperando indefinidamente; además sus procesos huérfanos retienen el binario de test y provocan `LNK1104` al reenlazar. El ciclo TDD va con `cargo test -p editor-core --lib`; la suite completa la corre el orquestador.

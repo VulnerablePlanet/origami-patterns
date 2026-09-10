@@ -35,6 +35,7 @@ pub mod axioms;
 pub mod constraints;
 pub mod document;
 pub mod generators;
+pub mod grid_inference;
 pub mod import;
 pub mod paper_cut;
 pub mod selection;
