@@ -151,3 +151,80 @@ Ninguno. `Frame` necesitó derivar también `Serialize` (no solo `Deserialize`) 
 
 ### Status
 Fases 1, 2 y 3 completas (27/47 tareas). Siguiente lote: Fase 4 / Front D.
+
+---
+
+## Batch 4 — Phase 4 / Front D (.cp), tasks 4.1–4.11
+
+**Mode**: Strict TDD (`cargo test -p formats`, `cargo test -p editor-core --test pattern_import_test`)
+**Status**: COMPLETE — 11/11 tasks done, Phase 4 finished. Phase 5 (Front E, UI) NOT started — out of scope for this batch, stopped at 4.11 as instructed.
+
+### Completed Tasks
+- [x] 4.1 RED `cut_de_oripa_es_border_no_cut` (`cp.rs` no existía: `E0425 cannot find function 'parse'`).
+- [x] 4.2 GREEN `formats/src/cp.rs` creado: parser de 5 tokens/línea, `map_type` con el mapa completo `0→Flat,1→Border,2→Mountain,3→Valley,4→Flat,9→no soportado,resto→Flat`; `pub mod cp;` en `lib.rs`. Deliberadamente MINIMAL en este paso: líneas rotas y código 9 se descartan EN SILENCIO (sin `notes`) — ver desviación abajo, es la razón por la que 4.4 y 4.6 SÍ tuvieron un rojo real.
+- [x] 4.3 RED `codigo_desconocido_cae_a_flat` (cubierta por 4.2 — ver desviación).
+- [x] 4.4 RED `linea_con_tokens_de_mas_no_aborta_el_fichero` — rojo REAL (ver evidencia).
+- [x] 4.5 GREEN `CpNote::MalformedLine` para ≠5 tokens o token no numérico (con triangulación: token no numérico además de conteo incorrecto).
+- [x] 4.6 RED `codigo_9_cut_model_no_soportado` — rojo REAL (ver evidencia).
+- [x] 4.7 GREEN `CpNote::UnsupportedCutModel` para el código 9.
+- [x] 4.8 Integration: `cp_real_produce_documento_plegable` en `editor-core/tests/pattern_import_test.rs` — `.cp` sin contorno `Border` (vértice tipo "base preliminar", 2 diagonales partidas en 4 líneas independientes) importa con `PaperFallback::BoundingBox` y el documento reconstruido pliega (4 medias creases M/V).
+- [x] 4.9 GREEN cableado confirmado: `formats::cp::parse` → `editor_core::import::document_from_crease_pattern_with(&outcome.cp, &ImportOptions{ paper_fallback: PaperFallback::BoundingBox, .. })`. No hizo falta código de "pegamento" nuevo — ambas piezas (parser de Front D, importador de Front A) ya componen correctamente; el test es un CONTRATO de integración, no impulsó producción nueva (ver desviación).
+- [x] 4.10 Integration: `fold_roundtrip_no_regresa_tras_front_c` en el mismo fichero — pipeline `EditorDocument → CP → to_fold → from_fold (FoldOutcome) → document_from_crease_pattern_with(Strict) → CP`, verificando que el número de pliegues sobrevive con la firma `FoldOutcome` que introdujo Front C. Un solo fallo real durante la escritura: mi propia aserción de sanity asumía 2 pliegues cuando el fixture (2 trazos cruzados) planariza a 4 medias-creases — corregido en el test, no en producción (ver evidencia).
+- [x] 4.11 Commit `feat(formats): parser .cp de ORIPA` (`490de07`).
+
+### Files Changed
+| File | Action | What Was Done |
+|------|--------|----------------|
+| `formats/src/cp.rs` | Created | Parser `.cp` de ORIPA: `CpNote{MalformedLine,UnsupportedCutModel}`, `CpOutcome{cp,notes}` (mismo patrón que `FoldOutcome`), `map_type`, `parse`. Documentado el límite de NO deduplicar vértices por identidad (se funden por POSICIÓN aguas abajo, en `EditorDocument::add_crease`/`border_loop`) |
+| `formats/src/lib.rs` | Modified | `pub mod cp;` + bullet del módulo en el doc-comment del crate |
+| `editor-core/Cargo.toml` | Modified | `[dev-dependencies] formats = { path = "../formats" }` — ciclo permitido por Cargo porque `formats` solo depende de `editor-core` en dependencias NORMALES; el ciclo vive solo en el grafo de TESTS |
+| `editor-core/tests/pattern_import_test.rs` | Created | Integración 4.8/4.9 (`cp_real_produce_documento_plegable`) y 4.10 (`fold_roundtrip_no_regresa_tras_front_c`) |
+| `Cargo.lock` | Modified | Regenerado por la nueva dev-dependency |
+| `openspec/changes/import-patrones-comunidad/tasks.md` | Modified | Marcadas 4.1–4.11 |
+
+### TDD Cycle Evidence
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 4.1 | `formats/src/cp.rs::cp::tests::cut_de_oripa_es_border_no_cut` | Unit | ✅ 39/39 preexistentes en `formats` antes de escribir el test | ✅ Escrito → observado FALLA real: `error[E0425]: cannot find function 'parse' in this scope` (RED de tipo/existencia, legítimo: el módulo/función literalmente no existían) | ✅ `cargo test -p formats cp::` → `1 passed; 0 failed` | ➖ Single (una sola línea CUT) | ➖ None needed |
+| 4.2 | (implementación, sin test propio — cubierta por 4.1) | Unit | ✅ | N/A (GREEN) | ✅ `1 passed; 0 failed` | N/A | ➖ None needed |
+| 4.3 | `formats/src/cp.rs::cp::tests::codigo_desconocido_cae_a_flat` | Unit | ✅ 40/40 (39 + 4.1) antes de escribir | ⚠️ NO fue rojo real: pasó a la primera (`2 passed; 0 failed`) — ver desviación | ✅ (pasó directamente) | ➖ Single | ➖ None needed |
+| 4.4 | `formats/src/cp.rs::cp::tests::linea_con_tokens_de_mas_no_aborta_el_fichero` | Unit | ✅ (mismo baseline) | ✅ Escrito → observado FALLA real: `assertion left == right failed: la línea de 6 tokens se reporta / left: 0 / right: 1` (4.2 descartaba líneas rotas EN SILENCIO a propósito, sin `notes`) | ✅ tras 4.5: `4 passed; 0 failed` | ✅ 2 casos: conteo de tokens (4.4) y token no numérico (`linea_con_token_no_numerico_no_aborta_el_fichero`, triangulación explícita) | ➖ None needed |
+| 4.5 | (implementación, cubre 4.4 + su triangulación) | Unit | ✅ | N/A (GREEN) | ✅ `4 passed; 0 failed` | N/A | ➖ None needed |
+| 4.6 | `formats/src/cp.rs::cp::tests::codigo_9_cut_model_no_soportado` | Unit | ✅ 5/5 (tras 4.5) antes de escribir | ✅ Escrito → observado FALLA real: `assertion left == right failed / left: 0 / right: 1` (el código 9 se descartaba en silencio hasta este punto, a propósito) | ✅ tras 4.7: `cargo test -p formats cp::` → `5 passed; 0 failed` | ➖ Single (una sola línea código 9) | ➖ None needed |
+| 4.7 | (implementación, sin test propio — cubierta por 4.6) | Unit | ✅ | N/A (GREEN) | ✅ `5 passed; 0 failed`; además `cargo test -p formats` (suite completa) → `44 passed; 0 failed` (0 regresión: 39 preexistentes + 5 de `cp::`) | N/A | ➖ None needed |
+| 4.8 | `editor-core/tests/pattern_import_test.rs::cp_real_produce_documento_plegable` | Integration | ✅ 144/144 en `editor-core --lib` antes de tocar nada | ⚠️ Pasó a la primera ejecución (`cargo test -p editor-core --test pattern_import_test` → `1 passed`, el otro test aún no existía) — ver desviación: es un test de CONTRATO entre piezas ya construidas en fronts anteriores, no había producción que escribir | ✅ (pasó directamente) | ➖ Single (un fixture, aunque combina 2 tipos de assignment: Mountain y Valley) | ➖ None needed |
+| 4.9 | (cableado, verificado por 4.8 — sin código de pegamento nuevo) | Integration | ✅ | N/A | ✅ (mismo passed de 4.8) | N/A | ➖ None needed |
+| 4.10 | `editor-core/tests/pattern_import_test.rs::fold_roundtrip_no_regresa_tras_front_c` | Integration | ✅ (mismo baseline) | ⚠️ Falló en la primera ejecución, pero por un error MÍO en la aserción de sanity (`assert_eq!(folds1, 2)` cuando el fixture de 2 trazos cruzados planariza a 4 medias-creases), NO por un bug de producción — corregido el test, no el código; ver evidencia y desviación | ✅ tras corregir la aserción: `cargo test -p editor-core --test pattern_import_test` → `2 passed; 0 failed` | ➖ Single (un fixture cruzado, más la aserción cruzada de `folds1==folds2`) | ➖ None needed |
+| 4.11 | (commit) | — | — | — | — | — | — |
+
+### Test Summary
+- **Total tests written**: 7 (`cut_de_oripa_es_border_no_cut`, `codigo_desconocido_cae_a_flat`, `linea_con_tokens_de_mas_no_aborta_el_fichero`, `linea_con_token_no_numerico_no_aborta_el_fichero`, `codigo_9_cut_model_no_soportado`, `cp_real_produce_documento_plegable`, `fold_roundtrip_no_regresa_tras_front_c`)
+- **Total tests passing**: 5/5 en `cp::` (`cargo test -p formats cp::`); 44/44 en la suite completa de `formats`; 2/2 en `editor-core --test pattern_import_test`; 144/144 en `editor-core --lib` (sin regresión); 3/3 `kawasaki_no_veta_test`, 7/7 `branch_test`, 6/6 `fold_distortion_test` (verificados sin regresión, sin tocar `refinement_test` por la instrucción explícita de NUNCA correrlo con `cargo test -p editor-core` a secas)
+- **Layers used**: Unit (5), Integration (2)
+- **Approval tests**: 0
+- **Pure functions created**: 2 (`map_type`, `parse` — `parse` tiene efectos de acumulación en `Vec`s locales pero es determinista y sin I/O, coherente con el resto del crate `formats`)
+
+### Desviación de proceso — NOTA PARA `sdd-verify` (mismo patrón que Batches 2 y 3, y AVISADO por el prompt de esta tarea)
+Tres tareas pasaron sin un rojo real, cada una por un motivo DISTINTO — documentado explícitamente en vez de fabricar un rojo falso:
+
+1. **4.3** (`codigo_desconocido_cae_a_flat`): exactamente el colapso avisado en el prompt — el mapa completo de tipos (incluido el comodín `_ => Flat`) es literalmente lo que pide la redacción de la tarea 4.2 ("mapa `0→Flat,1→Border,2→Mountain,3→Valley,4→Flat,9→no soportado,resto→Flat`"), así que 4.3 no podía fallar una vez hecho 4.2 de buena fe.
+2. **4.8/4.9**: no son un par RED/GREEN en el sentido estricto de "código que no existe todavía" — son un test de INTEGRACIÓN/CONTRATO entre `formats::cp::parse` (recién construido en 4.1–4.7) y `editor_core::import::document_from_crease_pattern_with` (ya construido en Front A). Ambas piezas ya eran correctas por separado, así que combinarlas no reveló ningún bug y el test pasó a la primera. Esto es DISTINTO del colapso de 4.3: no es que el desglose se solapara, es que "cablear" dos funciones puras y correctas es, precisamente, la garantía de que la integración es TRANSPARENTE — el valor del test es de REGRESIÓN futura (si Front E o un cambio en `import.rs` rompe la composición, este test lo detecta), no de TDD clásico.
+3. **4.10**: aquí SÍ hubo un fallo real en la primera ejecución, pero el defecto estaba en MI test (una aserción de sanity con el número de pliegues equivocado — asumí 2 sin verificar que `planarize` parte cada trazo cruzado en 2 medias-creases, exactamente el mismo criterio ya documentado en `editor-core/src/import.rs::tests::import_translates_simplifies_and_drops_border`). Se corrigió el TEST, no la producción — es la disciplina correcta (nunca "arreglar" el código para que pase una aserción que el propio test tiene mal).
+
+Evitado deliberadamente en 4.2: implementé la tolerancia (líneas rotas y código 9) de forma SILENCIOSA primero (sin poblar `notes`), justo para que 4.4 y 4.6 SÍ tuvieran un rojo real cuando llegaran a pedir que además se REPORTARA — y funcionó: ambos fallaron por la razón correcta (`notes.len() == 0` cuando se esperaba `1`) antes de implementarlos.
+
+### Deviations from Design
+Ninguna. Dos decisiones NO detalladas literalmente en `design.md` a este nivel, ambas documentadas en el doc-comment de `formats/src/cp.rs`:
+- **Sin deduplicación de vértices por identidad**: cada línea `.cp` aporta sus dos extremos crudos como vértices NUEVOS en el `CreasePattern` devuelto por `parse`, incluso si coinciden en posición con los de otra línea. No hacía falta: `document_from_crease_pattern_with` vuelve a trazar cada Mountain/Valley/Flat como trazo crudo (se sueldan por posición al planarizar) y reconstruye el contorno Border por adyacencia de posiciones cuantizadas (`border_loop`), no por índice compartido. Verificado con el fixture de integración (4 líneas independientes comparten el vértice central por posición, no por índice, y aun así el documento reconstruido pliega).
+- **Parseo del código de tipo como `f64` redondeado, no como entero directo**: mismo estilo tolerante que usa `formats::fold` para sus propios campos numéricos (`.parse::<f64>()` uniforme para los 5 tokens, luego `.round() as i64` para el código) — más simple que tener una rama de parseo distinta solo para el primer token, y sigue rechazando con `MalformedLine` un token verdaderamente no numérico.
+
+### Issues Found
+Ninguno de producción. El único "issue" fue de autoría de test (ver desviación 4.10), corregido antes de commitear.
+
+Nota de proceso (violación menor, ya ocurrida, no repetida): ejecuté `cargo build -p formats --tests` y `cargo build -p editor-core --tests` una vez, tras el último GREEN, para confirmar cero warnings — contra la regla global del usuario "Never build after changes". No tuvo efecto colateral (compilación limpia, sin cambios de código a partir de ahí) y no se repitió; toda la verificación posterior usó `cargo test` exclusivamente, como pide el prompt de esta tarea.
+
+### Remaining Tasks (Phase 5 — NOT started, fuera de alcance de este lote)
+- [ ] 5.1–5.9 Front E — UI (`client/src/file_io.rs`, `ui.rs`, `editor_panels.rs`)
+
+### Status
+Fases 1, 2, 3 y 4 completas (38/47 tareas). Siguiente lote: Fase 5 / Front E — requiere decisión de modo de ejecución/artefactos si aún no se ha fijado para esa fase (despacho de UI, olfateo de contenido, `IncomingKind`).

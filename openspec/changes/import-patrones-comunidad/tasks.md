@@ -44,7 +44,7 @@
 - [x] 4.8 Integration RED: `.cp` real → documento plegable (`editor-core/tests`).
 - [x] 4.9 GREEN cablear `cp::parse` → `document_from_crease_pattern_with(BoundingBox)`.
 - [x] 4.10 Integration: round-trip FOLD sin regresión (tras Front C; ajustar si rompió).
-- [ ] 4.11 Commit `feat(formats): parser .cp de ORIPA`.
+- [x] 4.11 Commit `feat(formats): parser .cp de ORIPA`.
 
 ## Phase 5: Front E — UI (`client/src/file_io.rs`, `ui.rs`, `editor_panels.rs`, depende de C y D)
 - [ ] 5.1 Decisión UX diferida: aviso de papel inferido, ¿línea de estado o modal? Registrar en el commit; no bloquea el resto.
