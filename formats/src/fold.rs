@@ -79,11 +79,17 @@ struct Frame {
     /// Si falta, FOLD 1.2 lo trata como `false`: el frame NO hereda nada de
     /// ningún padre, aunque declare `frame_parent`.
     frame_inherit: Option<bool>,
-    /// Índice EN `file_frames` (0-based) del frame padre. Ausente → el padre
-    /// es la raíz. Nótese que esto es un detalle de este importador, no
-    /// literalmente la numeración global de frames de la especificación
-    /// FOLD (donde la raíz también cuenta como frame 0) — límite declarado,
-    /// documentado en `select_frame`/`resolve_frame`.
+    /// ID del frame padre en la numeración GLOBAL de la especificación
+    /// FOLD, que es la única que existe: la raíz (el «key frame») es el
+    /// frame 0 y `file_frames[i]` es el frame `i+1`. Por eso
+    /// `frame_parent: 0` significa LA RAÍZ y `frame_parent: n` (n≥1) es
+    /// `file_frames[n-1]`. Ausente → sin padre declarado, se toma la raíz.
+    ///
+    /// Leerlo como índice directo en `file_frames` es el error natural, y
+    /// rompe justo el caso MÁS común de los archivos reales: un frame que
+    /// hereda del key frame se escribe `frame_parent: 0`, y esa lectura lo
+    /// haría heredar de sí mismo (lo salvaría el corte por ciclo, heredando
+    /// nada, en silencio). La conversión vive en `resolve_frame`.
     frame_parent: Option<usize>,
     frame_unit: Option<String>,
     vertices_coords: Option<Vec<Vec<f64>>>,
@@ -171,7 +177,13 @@ fn resolve_frame(frames: &[Frame], root: &FrameFields, start: Option<usize>) -> 
                 let (inherits, parent) = (ff.frame_inherit, ff.frame_parent);
                 chain.push(ff);
                 if inherits {
-                    current = parent;
+                    // `frame_parent` viene en la numeración GLOBAL de FOLD
+                    // (0 = raíz, i+1 = `file_frames[i]`); aquí se indexa
+                    // `frames`, así que se resta 1 y el 0 cae a la raíz.
+                    current = match parent {
+                        None | Some(0) => None,
+                        Some(global) => Some(global - 1),
+                    };
                 } else {
                     break;
                 }
@@ -438,12 +450,12 @@ mod tests {
                 {
                     "frame_classes": ["creasePattern"],
                     "frame_inherit": true,
-                    "frame_parent": 1,
+                    "frame_parent": 2,
                     "vertices_coords": [[0,0],[1,0],[1,1],[0,1]]
                 },
                 {
                     "frame_inherit": true,
-                    "frame_parent": 0,
+                    "frame_parent": 1,
                     "edges_vertices": [[0,1],[1,2],[2,3],[3,0]],
                     "edges_assignment": ["B","B","B","B"]
                 }
@@ -451,12 +463,39 @@ mod tests {
         }"#;
         let cp = from_fold(json).expect("el ciclo se resuelve, no cuelga").cp;
         assert_eq!(cp.vertices.len(), 4, "vertices_coords vino del frame 0 (elegido)");
-        assert_eq!(cp.creases.len(), 4, "edges_vertices vino del frame 1, cruzando el ciclo");
+        assert_eq!(cp.creases.len(), 4, "edges_vertices vino del frame 2, cruzando el ciclo");
     }
 
-    /// GARANTIZA: un frame elegido SIN `vertices_coords` propio pero con
-    /// `frame_inherit: true` y `frame_parent` AUSENTE (el padre es la raíz)
-    /// hereda las coordenadas de la raíz sin reportar error.
+    /// GARANTIZA la numeración GLOBAL de frames de la spec FOLD: la raíz es
+    /// el frame 0, así que `frame_parent: 0` hereda de la RAÍZ. Leerlo como
+    /// índice en `file_frames` haría que el frame heredase de sí mismo y se
+    /// quedara sin coordenadas — en silencio, porque lo taparía el corte por
+    /// ciclo. Es el caso más común de los archivos reales.
+    #[test]
+    fn frame_parent_cero_es_la_raiz() {
+        // El caso MAS comun de los archivos reales: un frame que hereda del
+        // key frame lo declara como `frame_parent: 0`, porque en FOLD la raiz
+        // ES el frame 0. Si se leyera como indice en `file_frames`, este
+        // frame heredaria de SI MISMO y se quedaria sin coordenadas.
+        let json = r#"{
+            "vertices_coords": [[0,0],[1,0],[1,1],[0,1]],
+            "file_frames": [
+                {
+                    "frame_classes": ["creasePattern"],
+                    "frame_inherit": true,
+                    "frame_parent": 0,
+                    "edges_vertices": [[0,1],[1,2],[2,3],[3,0]],
+                    "edges_assignment": ["B","B","B","B"]
+                }
+            ]
+        }"#;
+        let cp = from_fold(json).expect("frame_parent 0 hereda de la raiz").cp;
+        assert_eq!(cp.vertices.len(), 4, "las coordenadas vinieron de la RAIZ (frame 0)");
+        assert_eq!(cp.creases.len(), 4);
+    }
+
+    /// GARANTIZA que un campo ausente se toma del padre cuando no hay
+    /// `frame_parent` declarado: el padre por defecto es la raiz.
     #[test]
     fn vertices_coords_ausente_hereda_del_padre() {
         let json = r#"{
