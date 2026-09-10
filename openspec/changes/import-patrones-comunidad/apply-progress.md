@@ -89,3 +89,65 @@ Fases 1 y 2 completas (19/47 tareas). Siguiente lote: Fase 3 / Front C.
 
 ### Nota operativa (medida esta sesión)
 NO delegar la ejecución de la suite a un sub-agente: un sub-agente no recibe las notificaciones de sus propios procesos en segundo plano y se queda esperando indefinidamente; además sus procesos huérfanos retienen el binario de test y provocan `LNK1104` al reenlazar. El ciclo TDD va con `cargo test -p editor-core --lib`; la suite completa la corre el orquestador.
+
+---
+
+## Batch 3 — Phase 3 / Front C (FOLD), tasks 3.1–3.8
+
+**Mode**: Strict TDD (`cargo test -p formats`)
+**Status**: COMPLETE — 8/8 tasks done, Phase 3 finished. Phases 4–5 NOT started.
+
+### Completed Tasks
+- [x] 3.1 RED `fold_sin_edges_assignment_abre` — sin `edges_assignment`, aristas `Flat`.
+- [x] 3.2 GREEN quitar `.ok_or(MissingField("edges_assignment"))?`; ausente/parcial → `Flat` (reusa `assignments.get(i).unwrap_or("U")`, ya existente).
+- [x] 3.3 RED `frame_inherit_ciclico_no_cuelga`.
+- [x] 3.4 GREEN `Frame`, `FrameFields`, `select_frame`, `resolve_frame` — resolución de `file_frames`/`frame_inherit`/`frame_parent` campo a campo con conjunto de visitados; selección `creasePattern` → frame 0 (`file_frames[0]`) → raíz.
+- [x] 3.5 RED `vertices_coords_ausente_hereda_del_padre` (cubierta por 3.4 — ver desviación abajo).
+- [x] 3.6 RED `frame_unit_se_reporta_no_se_finge` — `"mm"` → `ImportNote::DeclaredUnit`, sin reescalar. RED de tipo (compila mal, ver evidencia).
+- [x] 3.7 GREEN `FoldOutcome { cp, notes }`, `ImportNote::DeclaredUnit(String)` (nueva variante en `editor_core::import::ImportNote`), `from_fold` ahora `Result<FoldOutcome, FoldError>`; leer `frame_unit` resuelto, emitir la nota, nunca reescalar. Más triangulación: `fold_sin_frame_unit_no_emite_nota`.
+- [x] 3.8 Commit `fix(formats): asignación opcional, frames y frame_unit en FOLD` (`ea0f3f1`).
+
+### Files Changed
+| File | Action | What Was Done |
+|------|--------|----------------|
+| `formats/src/fold.rs` | Modified | `edges_assignment` opcional; `Frame`/`FrameFields`/`select_frame`/`resolve_frame` (resolución de frames con detección de ciclos por visitados); `FoldFile` gana `frame_unit`, `file_frames` (solo lectura, `to_fold` nunca los emite); nuevo tipo público `FoldOutcome { cp, notes }`; `from_fold` cambia de firma; 5 tests nuevos, 3 preexistentes adaptados a `.cp` |
+| `editor-core/src/import.rs` | Modified | Nueva variante `ImportNote::DeclaredUnit(String)` — fuera del scope literal de Front C (`editor-core/src/import.rs` no está en la tabla de "File Changes" de `design.md` para la Fase 3), pero es la ubicación que el propio prompt de la tarea señala explícitamente ("`ImportNote` es donde pertenece `DeclaredUnit`, a menos que se justifique lo contrario") y evita duplicar el tipo de aviso entre `editor-core` y `formats` — `formats` ya depende de `editor-core` (`formats/Cargo.toml:10`), así que no es una dependencia nueva ni rompe la capa pura de `formats` |
+| `client/src/file_io.rs` | Modified | `parse_incoming` adaptado al nuevo `FoldOutcome`: usa `fold_outcome.cp`; las `notes` (p. ej. `DeclaredUnit`) quedan sin mostrar en UI todavía — eso es Front E (Fase 5), fuera de este lote. NO compilado (instrucción explícita del orquestador) |
+| `openspec/changes/import-patrones-comunidad/tasks.md` | Modified | Marcadas 3.1–3.8 |
+
+### TDD Cycle Evidence
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|------|-----------|-------|------------|-----|-------|-------------|----------|
+| 3.1 | `formats/src/fold.rs::fold::tests::fold_sin_edges_assignment_abre` | Unit | ✅ 3/3 preexistentes en `fold::` antes de escribir el test (`fold_roundtrip_preserves_geometry_and_assignments`, `tolerant_import_of_lax_fold_files`, `typed_errors_for_broken_fold`) | ✅ Escrito → observado FALLA real: `panicked ... MissingField("edges_assignment")` (razón correcta: el campo se seguía exigiendo) | ✅ `cargo test -p formats fold::` → `4 passed; 0 failed` | ➖ Single (una sola forma de "ausente") | ➖ None needed |
+| 3.2 | (implementación, sin test propio — cubierta por 3.1) | Unit | ✅ | N/A (GREEN) | ✅ `4 passed; 0 failed` (los 3 preexistentes + 3.1, sin regresión) | N/A | ➖ None needed |
+| 3.3 | `formats/src/fold.rs::fold::tests::frame_inherit_ciclico_no_cuelga` | Unit | ✅ (mismo baseline) | ✅ Escrito → observado FALLA real: `panicked ... MissingField("vertices_coords")` (razón correcta: `file_frames` no se leía — serde lo ignora como campo desconocido sin `deny_unknown_fields`, así que la raíz llegaba vacía) | ✅ `5 passed; 0 failed` tras implementar `Frame`/`FrameFields`/`select_frame`/`resolve_frame` | ➖ Single por task (el ciclo de 2 frames, cada uno aportando el campo que al otro le falta) | ➖ None needed |
+| 3.4 | (implementación) | Unit | ✅ | N/A (GREEN) | ✅ `5 passed; 0 failed` | N/A | ➖ Código nuevo extraído ya como funciones puras (`select_frame`, `resolve_frame`, `FrameFields::from`) desde el primer borrador |
+| 3.5 | `formats/src/fold.rs::fold::tests::vertices_coords_ausente_hereda_del_padre` | Unit | ✅ (mismo baseline) | ⚠️ NO fue un rojo real — ver desviación abajo | ✅ Pasó a la primera ejecución (`1 passed; 0 failed` con `cargo test -p formats vertices_coords_ausente_hereda_del_padre`) | ➖ Cubierta por el mismo mecanismo genérico de 3.4 (rama `None → raíz` de `resolve_frame`, no antes ejercitada por 3.3 que solo prueba el ciclo por índice) | ➖ None needed |
+| 3.6 | `formats/src/fold.rs::fold::tests::frame_unit_se_reporta_no_se_finge` | Unit | ✅ 5/5 en `fold::` antes de escribir el test | ✅ Escrito → observado FALLA real: **error de compilación**, no de ejecución — `E0609 no field 'cp'`, `E0609 no field 'notes'`, `E0433 cannot find type ImportNote` (RED de tipo, legítimo para una tarea que introduce tipos: nombra exactamente los ítems que faltan) | ✅ Tras 3.7: `8 passed; 0 failed` | ✅ 2 casos: con `frame_unit: "mm"` (nota emitida) y sin él (`fold_sin_frame_unit_no_emite_nota`, notes vacío) | ➖ None needed |
+| 3.7 | `formats/src/fold.rs::fold::tests::fold_sin_frame_unit_no_emite_nota` (triangulación de 3.6) | Unit | ✅ | N/A (GREEN, cubre 3.6+3.7 a la vez) | ✅ `cargo test -p formats fold::` → `8 passed; 0 failed`; además suite completa `cargo test -p formats` → `38 passed; 0 failed` (0 regresión en `pdf`/`project`/`raster`/`style`/`svg`); `cargo test -p editor-core --lib import::` → `10 passed; 0 failed` (0 regresión por la nueva variante `ImportNote::DeclaredUnit`) | N/A | ✅ `.cp` propagado a los 5 call-sites de test que lo necesitaban; `client/src/file_io.rs` adaptado con comentario explicando el límite (notes aún no se muestran) |
+
+### Test Summary
+- **Total tests written**: 5 (`fold_sin_edges_assignment_abre`, `frame_inherit_ciclico_no_cuelga`, `vertices_coords_ausente_hereda_del_padre`, `frame_unit_se_reporta_no_se_finge`, `fold_sin_frame_unit_no_emite_nota`)
+- **Total tests passing**: 8/8 en `fold::` (`cargo test -p formats fold::`); 38/38 en la suite completa de `formats` (`cargo test -p formats`); 10/10 en `editor-core --lib import::` (red de seguridad de `ImportNote`)
+- **Layers used**: Unit (5)
+- **Approval tests**: 0 (no hubo refactor de comportamiento existente, solo extensión — los 3 tests preexistentes de `fold.rs` se adaptaron mecánicamente a `.cp`, sin cambiar sus aserciones)
+- **Pure functions created**: 3 (`select_frame`, `resolve_frame`, `FrameFields::from`)
+
+### Desviación de proceso — NOTA PARA `sdd-verify` (mismo patrón que Batch 2)
+La tarea 3.5 pasó SIN un ROJO real: el mecanismo genérico de `resolve_frame` implementado en 3.4 (rama `current = None → empuja la raíz`) ya cubre "un frame elegido sin `vertices_coords` hereda de su padre cuando el padre es la raíz", aunque 3.3 solo había ejercitado la rama de índice-a-índice (el ciclo). No es indisciplina: se declaró la desviación en vez de fabricar un rojo falso. Es, otra vez, un defecto de desglose fino (3.4 ya implementa la maquinaria completa de la que 3.5 es un caso particular), NO del alcance de 3.4 en sí — a diferencia de Batch 2 (task 2.9), aquí la tarea 3.4 SÍ pedía exactamente "resolver campo a campo con visitados", así que no hubo sobre-implementación, solo que un solo mecanismo cubre dos escenarios de la spec.
+
+### Decisión de diseño tomada en este lote (no estaba en `design.md` con este nivel de detalle)
+**Semántica de `frame_parent`**: el diseño dice "se elige ... el frame 0, si no la raíz" tratando "frame 0" y "raíz" como dos conceptos DISTINTOS. Se interpretó (y se implementó, y los tests lo confirman) que `frame_parent` es un ÍNDICE 0-based DENTRO de `file_frames` (no la numeración global de FOLD donde frame 0 = raíz) — así, `frame_parent` AUSENTE es el único camino hacia la raíz como padre. Esto es coherente con el propio test que el prompt de la tarea describe (`frame[0].frame_parent: 1` y `frame[1].frame_parent: 0` como ciclo ENTRE ARRAY ENTRIES, sin la raíz de por medio) y con el fallback "si no hay frames, la raíz" (que solo aplica cuando `file_frames` está vacío/ausente). Documentado como límite en el doc-comment de `Frame::frame_parent`.
+
+### Deviations from Design
+Ninguna deviación de comportamiento. Una ampliación de alcance NO listada literalmente en la tabla "File Changes" de `design.md` para la Fase 3 (`editor-core/src/import.rs`), justificada explícitamente arriba (mismo `ImportNote` que Front A ya define, evita duplicar el concepto de aviso).
+
+### Issues Found
+Ninguno. `Frame` necesitó derivar también `Serialize` (no solo `Deserialize`) porque `FoldFile` (que sí deriva `Serialize`) ahora contiene `file_frames: Option<Vec<Frame>>` — el bound de serde exige que TODO campo sea `Serialize` aunque en la práctica `to_fold` siempre lo deja en `None`. Sin impacto: no cambia ningún byte de los FOLD ya exportados (el campo se omite con `skip_serializing_if = "Option::is_none"`).
+
+### Remaining Tasks (Phase 4 onward — NOT started)
+- [ ] 4.1–4.11 Front D — `.cp` (`formats/src/cp.rs`)
+- [ ] 5.1–5.9 Front E — UI (`client/src/file_io.rs`, `ui.rs`, `editor_panels.rs`)
+
+### Status
+Fases 1, 2 y 3 completas (27/47 tareas). Siguiente lote: Fase 4 / Front D.
