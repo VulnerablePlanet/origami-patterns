@@ -466,6 +466,38 @@ mod tests {
         assert_eq!(cp.creases.len(), 4, "edges_vertices vino del frame 2, cruzando el ciclo");
     }
 
+    /// GARANTIZA que el frame se elige por su CLASE, no por su posición: si
+    /// `file_frames[0]` no es un `creasePattern` y `file_frames[1]` sí, se
+    /// importa el segundo. Sin este caso, la regla 1 de `select_frame` («el
+    /// primero con creasePattern») es indistinguible de la regla 2 («si no,
+    /// el frame 0»), porque todos los demás fixtures lo ponen en el índice 0.
+    #[test]
+    fn el_frame_se_elige_por_clase_no_por_posicion() {
+        let json = r#"{
+            "file_frames": [
+                {
+                    "frame_classes": ["foldedForm"],
+                    "vertices_coords": [[0,0],[9,0],[9,9]],
+                    "edges_vertices": [[0,1],[1,2],[2,0]],
+                    "edges_assignment": ["B","B","B"]
+                },
+                {
+                    "frame_classes": ["creasePattern"],
+                    "vertices_coords": [[0,0],[1,0],[1,1],[0,1]],
+                    "edges_vertices": [[0,1],[1,2],[2,3],[3,0]],
+                    "edges_assignment": ["B","B","B","B"]
+                }
+            ]
+        }"#;
+        let cp = from_fold(json).expect("elige el frame creasePattern").cp;
+        assert_eq!(cp.vertices.len(), 4, "vino del frame 1 (cuadrado), no del 0 (triangulo)");
+        assert_eq!(cp.creases.len(), 4);
+        assert!(
+            cp.vertices.iter().all(|v| v.position.x <= 1.0 && v.position.y <= 1.0),
+            "las coordenadas son las del creasePattern, no las del foldedForm"
+        );
+    }
+
     /// GARANTIZA la numeración GLOBAL de frames de la spec FOLD: la raíz es
     /// el frame 0, así que `frame_parent: 0` hereda de la RAÍZ. Leerlo como
     /// índice en `file_frames` haría que el frame heredase de sí mismo y se

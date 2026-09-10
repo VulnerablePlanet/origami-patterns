@@ -628,6 +628,56 @@ mod tests {
         assert_eq!(canonical(&cp1), canonical(&cp2), "round-trip de corte sin pérdida");
     }
 
+    /// GARANTIZA el aviso que la spec `paper-inference` declara y que ningún
+    /// otro test ejercitaba: cuando el patrón NO llega a los bordes, la caja
+    /// envolvente sale ESTRICTAMENTE MENOR que el papel real. Los demás
+    /// fixtures parten de un contorno completo, así que su caja coincidía
+    /// siempre con el papel y el caso del que avisa `PaperInferred` no se
+    /// probaba nunca.
+    #[test]
+    fn la_caja_envolvente_puede_ser_menor_que_el_papel_real() {
+        // Un cuadrado de pliegues de 1x1 dibujado dentro de lo que era un
+        // papel de 2x2, SIN contorno declarado. Se construye a mano porque
+        // `planarize` rechaza (`Disconnected`) un patrón cuyos pliegues no
+        // tocan el borde — y sin contorno es justo lo que llega de un `.cp`
+        // de la comunidad.
+        let esquinas = [(0.5, 0.5), (1.5, 0.5), (1.5, 1.5), (0.5, 1.5)];
+        let sin_borde = CreasePattern {
+            vertices: esquinas
+                .iter()
+                .map(|&(x, y)| engine::cp::Vertex {
+                    position: nalgebra::Point2::new(x, y),
+                    is_boundary: false,
+                })
+                .collect(),
+            creases: (0..4)
+                .map(|i| engine::cp::Crease {
+                    v0: i,
+                    v1: (i + 1) % 4,
+                    assignment: CreaseAssignment::Mountain,
+                    target_fold_angle: 0.0,
+                })
+                .collect(),
+            faces: Vec::new(),
+        };
+
+        let outcome = document_from_crease_pattern_with(
+            &sin_borde,
+            &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::BoundingBox },
+        )
+        .expect("con caja envolvente abre");
+
+        assert_eq!(
+            outcome.document.paper_extent(),
+            (1.0, 1.0),
+            "la caja es la de los PLIEGUES (1x1), no la del papel original (2x2)"
+        );
+        assert!(
+            outcome.notes.contains(&ImportNote::PaperInferred { from_bbox: true }),
+            "y precisamente por eso el aviso NO es opcional: el papel real era mayor"
+        );
+    }
+
     /// GARANTIZA (Decisión 2 del diseño, fallback opcional): cuando el CP no
     /// tiene un lazo Border cerrado y se pide `PaperFallback::BoundingBox`,
     /// el documento abre con el papel igual a la caja envolvente
