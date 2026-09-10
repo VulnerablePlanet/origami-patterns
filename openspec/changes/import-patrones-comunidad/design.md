@@ -113,7 +113,7 @@ pasa de `bool` a `IncomingKind { Project, Pattern }`.
 | Unit | `rejilla_de_16_se_infiere_16`, `a_22_5_grados_se_declara_sin_rejilla`, `mcm_por_encima_del_tope_no_inventa_rejilla` |
 | Unit | `fold_sin_edges_assignment_abre`, `frame_inherit_ciclico_no_cuelga`, `frame_unit_se_reporta_no_se_finge` |
 | Unit | `cut_de_oripa_es_border_no_cut`, `codigo_desconocido_cae_a_flat` |
-| Integration | `editor-core/tests`: `.cp` real → documento plegable; round-trip FOLD sin regresión |
+| Integration | `formats/tests/pattern_import_test.rs`: `.cp` real → documento plegable; round-trip FOLD sin regresión. NO en `editor-core/tests`: eso exigía un `dev-dependency` de `editor-core` sobre `formats` — un ciclo que invierte la capa (ver `3e50f76`) |
 
 ## Migration / Rollout
 

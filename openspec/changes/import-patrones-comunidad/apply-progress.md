@@ -137,7 +137,19 @@ NO delegar la ejecución de la suite a un sub-agente: un sub-agente no recibe la
 La tarea 3.5 pasó SIN un ROJO real: el mecanismo genérico de `resolve_frame` implementado en 3.4 (rama `current = None → empuja la raíz`) ya cubre "un frame elegido sin `vertices_coords` hereda de su padre cuando el padre es la raíz", aunque 3.3 solo había ejercitado la rama de índice-a-índice (el ciclo). No es indisciplina: se declaró la desviación en vez de fabricar un rojo falso. Es, otra vez, un defecto de desglose fino (3.4 ya implementa la maquinaria completa de la que 3.5 es un caso particular), NO del alcance de 3.4 en sí — a diferencia de Batch 2 (task 2.9), aquí la tarea 3.4 SÍ pedía exactamente "resolver campo a campo con visitados", así que no hubo sobre-implementación, solo que un solo mecanismo cubre dos escenarios de la spec.
 
 ### Decisión de diseño tomada en este lote (no estaba en `design.md` con este nivel de detalle)
-**Semántica de `frame_parent`**: el diseño dice "se elige ... el frame 0, si no la raíz" tratando "frame 0" y "raíz" como dos conceptos DISTINTOS. Se interpretó (y se implementó, y los tests lo confirman) que `frame_parent` es un ÍNDICE 0-based DENTRO de `file_frames` (no la numeración global de FOLD donde frame 0 = raíz) — así, `frame_parent` AUSENTE es el único camino hacia la raíz como padre. Esto es coherente con el propio test que el prompt de la tarea describe (`frame[0].frame_parent: 1` y `frame[1].frame_parent: 0` como ciclo ENTRE ARRAY ENTRIES, sin la raíz de por medio) y con el fallback "si no hay frames, la raíz" (que solo aplica cuando `file_frames` está vacío/ausente). Documentado como límite en el doc-comment de `Frame::frame_parent`.
+**Semántica de `frame_parent`** — ⚠️ ESTA INTERPRETACIÓN ERA INCORRECTA. Se conserva tachada porque el error importa más que la conclusión.
+
+> ~~Se interpretó que `frame_parent` es un ÍNDICE 0-based DENTRO de `file_frames` (no la numeración global de FOLD donde frame 0 = raíz), así que `frame_parent` AUSENTE sería el único camino hacia la raíz como padre. Se justificó con el propio test que describía el prompt de la tarea (`frame[0].frame_parent: 1` y `frame[1].frame_parent: 0`) y se documentó como «límite declarado» en `Frame::frame_parent`.~~
+
+CORREGIDO en el commit `eb79c94`. La spec de Demaine no deja margen: «Properties in the top-level dictionary describes the key frame (frame 0)» y «file_frames[i] represents frame i+1». La numeración es GLOBAL, así que `frame_parent: 0` es LA RAÍZ y `frame_parent: n` (n≥1) es `file_frames[n-1]`.
+
+DOS errores de método, y el segundo es peor que el primero:
+1. Se justificó la lectura citando la descripción del test del ENUNCIADO de la tarea. Razonamiento circular: el enunciado no es la especificación. Cuando el enunciado y la spec del formato discrepan, manda la spec.
+2. Se documentó el bug resultante como «límite declarado», que le pone cara de decisión de diseño y lo hace sobrevivir a la revisión.
+
+CONSECUENCIA REAL: rompía el caso MÁS común de los archivos reales. Un frame que hereda del key frame se escribe `frame_parent: 0`, y esa lectura lo hacía heredar de SÍ MISMO — sin colgarse, porque lo tapaba el corte por ciclo, y sin coordenadas. Fallo silencioso.
+
+Tests: `frame_parent_cero_es_la_raiz` (nuevo) y `frame_inherit_ciclico_no_cuelga` (reescrito con `frame_parent` 2 y 1, que bajo la semántica correcta sigue siendo un ciclo real).
 
 ### Deviations from Design
 Ninguna deviación de comportamiento. Una ampliación de alcance NO listada literalmente en la tabla "File Changes" de `design.md` para la Fase 3 (`editor-core/src/import.rs`), justificada explícitamente arriba (mismo `ImportNote` que Front A ya define, evita duplicar el concepto de aviso).
@@ -388,3 +400,18 @@ deshabilita presets/control fino mientras esta activo.
 
 ### Status
 **Change completa: 47/47 tareas (Fases 1-5).** Siguiente paso recomendado: `sdd-verify` sobre el change completo, seguido de `sdd-archive`.
+
+---
+
+## Correcciones del orquestador posteriores a los lotes
+
+Ninguna de estas la trajo el agente que implementó el frente; salieron de revisar su salida.
+
+- `9af0ee1` (Front B) — `set_grid_families`, público desde 7.1 y llamado por `client/src/editor_panels.rs:765,795`, NO tocaba `grid_off`: el estado ilegal SÍ era alcanzable por API pública pese al doc-comment que afirmaba lo contrario. Peor que inconsistente: `grid_spec()` lee `grid_off` primero, así que el documento reportaba `Off` con las familias a 16 —petición ignorada en silencio— y `check_integrity` lo rechazaba al guardar. Test: `pedir_familias_enciende_la_rejilla_apagada`. LECCIÓN: blindar la API nueva no basta cuando una API vieja escribe en los mismos campos.
+- `eb79c94` (Front C) — `frame_parent`, ver arriba.
+- `3e50f76` (Front D) — el test de integración vivía en `editor-core/tests` y exigía un `dev-dependency` de `editor-core` sobre `formats`: un ciclo que Cargo tolera pero que INVIERTE la capa declarada. Movido a `formats/tests/` (formats ya depende de editor-core y engine). La justificación que traía («ejercita las dos direcciones juntas») no era técnica.
+- `0c62d24` (Front E) — `ImportNote::DeclaredUnit`, `CpNote` y `GridNote::NoGridDetected` se emitían y se DESCARTABAN en la UI, uno literalmente en `_grid_notes`. Las specs se titulan «resultado OBSERVABLE» y «nunca es silencioso»: observable ¿por quién? Un patrón a 22.5° abría sin rejilla (ADR-0006, correcto) y el usuario veía una función rota. Test: `ningun_aviso_del_import_se_traga`.
+- `0c62d24` (Front E, bis) — la condición del aviso de rejilla era `if matches!(spec, GridSpec::Off)`, demasiado estrecha: la spec emite `NoGridDetected` POR EJE y un patrón puede sacar columnas y quedarse sin filas. Lo destapó el propio test nuevo al fallar.
+- `88454cf` (post-verify) — los dos CRÍTICOS de `sdd-verify`, ambos huecos de COBERTURA, no de código: `el_frame_se_elige_por_clase_no_por_posicion` (todos los fixtures ponían `creasePattern` en el índice 0, así que la regla 1 de `select_frame` era indistinguible de la 2) y `la_caja_envolvente_puede_ser_menor_que_el_papel_real` (los fixtures partían de contorno completo, así que la caja coincidía siempre con el papel y el caso del que avisa `PaperInferred` nunca se probaba).
+
+Suites tras las correcciones: `formats` 47, `editor-core --lib` 145, `client` 151. Cero fallos.
