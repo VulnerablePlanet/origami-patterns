@@ -34,16 +34,16 @@
 - [x] 3.8 Commit `fix(formats): asignación opcional, frames y frame_unit en FOLD`.
 
 ## Phase 4: Front D — `.cp` (`formats/src/cp.rs`, depende de A y B)
-- [ ] 4.1 RED `cut_de_oripa_es_border_no_cut` (`cp.rs` no existe).
-- [ ] 4.2 GREEN crear `cp.rs`, parser 5 tokens/línea, mapa `0→Flat,1→Border,2→Mountain,3→Valley,4→Flat,9→no soportado,resto→Flat`; `pub mod cp;`.
-- [ ] 4.3 RED `codigo_desconocido_cae_a_flat` (cubierta por 4.2).
-- [ ] 4.4 RED `linea_con_tokens_de_mas_no_aborta_el_fichero`.
-- [ ] 4.5 GREEN línea con ≠5 tokens o no numérico: error propio, sin abortar el fichero.
-- [ ] 4.6 RED `codigo_9_cut_model_no_soportado`.
-- [ ] 4.7 GREEN código 9 → "no soportado" explícito, nunca `Cut`.
-- [ ] 4.8 Integration RED: `.cp` real → documento plegable (`editor-core/tests`).
-- [ ] 4.9 GREEN cablear `cp::parse` → `document_from_crease_pattern_with(BoundingBox)`.
-- [ ] 4.10 Integration: round-trip FOLD sin regresión (tras Front C; ajustar si rompió).
+- [x] 4.1 RED `cut_de_oripa_es_border_no_cut` (`cp.rs` no existe).
+- [x] 4.2 GREEN crear `cp.rs`, parser 5 tokens/línea, mapa `0→Flat,1→Border,2→Mountain,3→Valley,4→Flat,9→no soportado,resto→Flat`; `pub mod cp;`.
+- [x] 4.3 RED `codigo_desconocido_cae_a_flat` (cubierta por 4.2).
+- [x] 4.4 RED `linea_con_tokens_de_mas_no_aborta_el_fichero`.
+- [x] 4.5 GREEN línea con ≠5 tokens o no numérico: error propio, sin abortar el fichero.
+- [x] 4.6 RED `codigo_9_cut_model_no_soportado`.
+- [x] 4.7 GREEN código 9 → "no soportado" explícito, nunca `Cut`.
+- [x] 4.8 Integration RED: `.cp` real → documento plegable (`editor-core/tests`).
+- [x] 4.9 GREEN cablear `cp::parse` → `document_from_crease_pattern_with(BoundingBox)`.
+- [x] 4.10 Integration: round-trip FOLD sin regresión (tras Front C; ajustar si rompió).
 - [ ] 4.11 Commit `feat(formats): parser .cp de ORIPA`.
 
 ## Phase 5: Front E — UI (`client/src/file_io.rs`, `ui.rs`, `editor_panels.rs`, depende de C y D)

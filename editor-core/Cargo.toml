@@ -22,3 +22,11 @@ serde = { version = "1", features = ["derive"] }
 # documento, NO física del plegado — el principio del repo se respeta: el
 # editor no reimplementa el plegado, solo resuelve su propio boceto).
 nalgebra = "0.33"
+
+[dev-dependencies]
+# Integración `.cp`/FOLD → documento (tests/): `formats` depende de
+# `editor-core` en dependencias NORMALES (import.rs), así que este ciclo
+# SOLO existe en dev-dependencies — Cargo lo permite porque el binario de
+# tests de `editor-core` no es parte del grafo que `formats` necesita para
+# compilar su propia lib.
+formats = { path = "../formats" }
