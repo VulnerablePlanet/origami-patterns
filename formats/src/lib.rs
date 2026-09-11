@@ -2,6 +2,10 @@
 //! este crate convierte ENTRE representaciones — string ↔ tipos; leer y
 //! escribir archivos/localStorage es del adaptador de `client`).
 //!
+//! - [`cp`] — el formato `.cp` de ORIPA: texto plano, un segmento por línea,
+//!   sin cabecera. La trampa: `CUT` de ORIPA (código 1) es el CONTORNO del
+//!   papel (`Border`), no el `Cut` (kirigami) de este proyecto — ver el
+//!   doc-comment del módulo.
 //! - [`fold`] — el formato FOLD (Demaine/Ku/Lang), el estándar de facto de
 //!   intercambio (ORIPA, Rabbit Ear, Origami Simulator). Export siempre
 //!   bien formado; import TOLERANTE con variantes laxas reales (coordenadas
@@ -21,6 +25,7 @@
 //!   La carga re-valida SIEMPRE la integridad (`check_integrity`): un
 //!   archivo editado a mano jamás cuela invariantes rotos.
 
+pub mod cp;
 pub mod fold;
 pub mod pdf;
 pub mod project;

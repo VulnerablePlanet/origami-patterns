@@ -26,8 +26,8 @@ use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::tree_sketch;
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
-    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GuideAxis,
-    Paper,
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GridSpec,
+    GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
 use engine::planar::SegmentAssignment;
@@ -754,48 +754,71 @@ fn grid_panel(
         ui.label("Rejilla");
         ui.checkbox(&mut grid_view.show, "Ver");
     });
-    // PRESETS: las mallas habituales del diseño de patrones. 8 y sus múltiplos
-    // son las del box-pleating; tenerlas a un clic evita teclear lo de siempre.
-    ui.horizontal(|ui| {
-        for n in GRID_PRESETS {
-            let g = document.grid_families();
-            let active = g.vertical == n && g.horizontal == n;
-            if ui.selectable_label(active, format!("{n}")).clicked() {
-                let diag = document.grid_families().diag45;
-                document.set_grid_families(GridFamilies {
-                    vertical: n,
-                    horizontal: n,
-                    diag45: diag,
-                });
-                mutated = true;
-            }
-        }
-    });
-    // Y el control fino, familia a familia (0 = apagada).
-    let mut fams = document.grid_families();
-    let mut changed = false;
-    ui.horizontal(|ui| {
-        ui.label("V");
-        changed |= ui
-            .add(egui::DragValue::new(&mut fams.vertical).range(0..=64))
-            .on_hover_text("columnas (lineas verticales); 0 = apagada")
-            .changed();
-        ui.label("H");
-        changed |= ui
-            .add(egui::DragValue::new(&mut fams.horizontal).range(0..=64))
-            .on_hover_text("filas (lineas horizontales); 0 = apagada")
-            .changed();
-        ui.label("45");
-        changed |= ui
-            .add(egui::DragValue::new(&mut fams.diag45).range(0..=64))
-            .on_hover_text("diagonales a 45 grados; 0 = apagada")
-            .changed();
-    });
-    if changed {
-        document.set_grid_families(fams);
+    // «Sin rejilla» (Fase 5, Front E, tarea 5.7): refleja `GridSpec::Off`
+    // (Front B, Decisión 1) — un estado EXPLÍCITO del documento, no una
+    // cuenta de familias a cero. Presets y control fino se apagan
+    // visualmente mientras está activo: tocarlos la reactivaría de todos
+    // modos (`set_grid_families` enciende, ver su doc-comment), así que
+    // dejarlos habilitados invitaría a una acción que no hace lo que
+    // parece.
+    let mut off = document.grid_spec() == GridSpec::Off;
+    if ui.checkbox(&mut off, "Sin rejilla").changed() {
+        document.set_grid_spec(toggled_grid_spec(off));
         mutated = true;
     }
+    ui.add_enabled_ui(!off, |ui| {
+        // PRESETS: las mallas habituales del diseño de patrones. 8 y sus múltiplos
+        // son las del box-pleating; tenerlas a un clic evita teclear lo de siempre.
+        ui.horizontal(|ui| {
+            for n in GRID_PRESETS {
+                let g = document.grid_families();
+                let active = g.vertical == n && g.horizontal == n;
+                if ui.selectable_label(active, format!("{n}")).clicked() {
+                    let diag = document.grid_families().diag45;
+                    document.set_grid_families(GridFamilies {
+                        vertical: n,
+                        horizontal: n,
+                        diag45: diag,
+                    });
+                    mutated = true;
+                }
+            }
+        });
+        // Y el control fino, familia a familia (0 = apagada).
+        let mut fams = document.grid_families();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("V");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fams.vertical).range(0..=64))
+                .on_hover_text("columnas (lineas verticales); 0 = apagada")
+                .changed();
+            ui.label("H");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fams.horizontal).range(0..=64))
+                .on_hover_text("filas (lineas horizontales); 0 = apagada")
+                .changed();
+            ui.label("45");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fams.diag45).range(0..=64))
+                .on_hover_text("diagonales a 45 grados; 0 = apagada")
+                .changed();
+        });
+        if changed {
+            document.set_grid_families(fams);
+            mutated = true;
+        }
+    });
     mutated
+}
+
+/// El `GridSpec` resultante de (des)marcar «Sin rejilla» (tarea 5.7): apagar
+/// es SIEMPRE `Off`; volver a encenderla vuelve a HEREDAR (`Inherit`), no
+/// restaura ninguna familia explícita anterior — `set_grid_spec(Off)` ya las
+/// pone a cero por construcción (Front B), así que no hay nada que
+/// restaurar.
+fn toggled_grid_spec(off: bool) -> GridSpec {
+    if off { GridSpec::Off } else { GridSpec::Inherit }
 }
 
 /// Inspector de UN elemento: edición numérica de extremos (LA edición
@@ -1008,4 +1031,22 @@ fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
 /// modelo aunque ya no tenga barra propia.
 fn current_hint(s: DesignStage) -> &'static str {
     s.hint()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GARANTIZA (tarea 5.7, Decisión 1 del diseño de importación de
+    /// patrones): el control «Sin rejilla» del panel de rejilla apaga por
+    /// `GridSpec::Off` — NUNCA por una cuenta de familias a cero — y
+    /// encenderla de nuevo vuelve a HEREDAR (`Inherit`), no restaura
+    /// ninguna familia explícita previa: `set_grid_spec(Off)` ya las pone a
+    /// cero por construcción (ver su doc-comment en `document.rs`), así que
+    /// no queda nada que restaurar.
+    #[test]
+    fn apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar() {
+        assert_eq!(toggled_grid_spec(true), GridSpec::Off);
+        assert_eq!(toggled_grid_spec(false), GridSpec::Inherit);
+    }
 }
