@@ -8,9 +8,7 @@
 // separado, y guarda el MEJOR checkpoint según la pérdida total de validación.
 
 use ai_service::dataset::Dataset;
-use ai_service::vae::{
-    build_optimizer, save, vae_loss, Reparam, Vae, VaeConfig, VaeMetadata,
-};
+use ai_service::vae::{build_optimizer, save, vae_loss, Reparam, Vae, VaeConfig, VaeMetadata};
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Optimizer, VarBuilder, VarMap};
 use clap::Parser;
@@ -64,7 +62,12 @@ struct Args {
 }
 
 /// Construye un tensor (n, D) a partir de las filas indexadas por `indices`.
-fn batch_tensor(samples: &[Vec<f32>], indices: &[usize], d: usize, device: &Device) -> Result<Tensor> {
+fn batch_tensor(
+    samples: &[Vec<f32>],
+    indices: &[usize],
+    d: usize,
+    device: &Device,
+) -> Result<Tensor> {
     let mut flat: Vec<f32> = Vec::with_capacity(indices.len() * d);
     for &i in indices {
         flat.extend_from_slice(&samples[i]);
@@ -73,7 +76,13 @@ fn batch_tensor(samples: &[Vec<f32>], indices: &[usize], d: usize, device: &Devi
 }
 
 /// Pérdida de validación (determinista): usa μ como latente (sin muestreo).
-fn val_loss(vae: &Vae, samples: &[Vec<f32>], d: usize, beta: f64, device: &Device) -> Result<(f32, f32)> {
+fn val_loss(
+    vae: &Vae,
+    samples: &[Vec<f32>],
+    d: usize,
+    beta: f64,
+    device: &Device,
+) -> Result<(f32, f32)> {
     if samples.is_empty() {
         return Ok((f32::NAN, f32::NAN));
     }
@@ -83,16 +92,11 @@ fn val_loss(vae: &Vae, samples: &[Vec<f32>], d: usize, beta: f64, device: &Devic
     let recon = vae.decode_latents(&mu)?;
     let (recon_loss, kl_loss) = vae_loss(&recon, &x, &mu, &logvar)?;
     let _ = beta; // el desglose se reporta por separado; el "mejor" usa el total
-    Ok((
-        recon_loss.to_scalar::<f32>()?,
-        kl_loss.to_scalar::<f32>()?,
-    ))
+    Ok((recon_loss.to_scalar::<f32>()?, kl_loss.to_scalar::<f32>()?))
 }
 
 fn parse_hidden(s: &str) -> Vec<usize> {
-    s.split(',')
-        .filter_map(|p| p.trim().parse::<usize>().ok())
-        .collect()
+    s.split(',').filter_map(|p| p.trim().parse::<usize>().ok()).collect()
 }
 
 fn main() -> Result<()> {
@@ -102,22 +106,13 @@ fn main() -> Result<()> {
     // 1. Carga y split determinista.
     let dataset = Dataset::load_jsonl(&args.data).map_err(candle_core::Error::wrap)?;
     let d = dataset.input_dim;
-    println!(
-        "Dataset: {} muestras válidas, D = {}",
-        dataset.len(),
-        d
-    );
+    println!("Dataset: {} muestras válidas, D = {}", dataset.len(), d);
     let (train, val) = dataset.split(args.val_frac, args.seed);
     println!("Split: {} train / {} val", train.len(), val.len());
 
     // 2. Modelo.
     let hidden = parse_hidden(&args.hidden);
-    let config = VaeConfig {
-        input_dim: d,
-        hidden,
-        latent_dim: args.latent_dim,
-        beta: args.beta,
-    };
+    let config = VaeConfig { input_dim: d, hidden, latent_dim: args.latent_dim, beta: args.beta };
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &device);
     let vae = Vae::new(config.clone(), vb)?;
@@ -165,17 +160,11 @@ fn main() -> Result<()> {
         );
 
         // Si no hay val, guardamos por pérdida total de train.
-        let score = if val_samples.is_empty() {
-            avg_recon + args.beta as f32 * avg_kl
-        } else {
-            v_total
-        };
+        let score =
+            if val_samples.is_empty() { avg_recon + args.beta as f32 * avg_kl } else { v_total };
         if score < best_val {
             best_val = score;
-            let metadata = VaeMetadata {
-                config: config.clone(),
-                normalization: None,
-            };
+            let metadata = VaeMetadata { config: config.clone(), normalization: None };
             save(&varmap, &metadata, &args.out)?;
         }
     }

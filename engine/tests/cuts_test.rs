@@ -24,10 +24,7 @@ fn cut(p1: (f64, f64), p2: (f64, f64)) -> Segment {
 /// Es el corte kirigami mínimo con física interesante: separa la mitad
 /// izquierda en dos solapas independientes.
 fn slit_book() -> Vec<Segment> {
-    vec![
-        Segment::mountain((1.0, 0.0), (1.0, 2.0)),
-        cut((0.0, 1.0), (1.0, 1.0)),
-    ]
+    vec![Segment::mountain((1.0, 0.0), (1.0, 2.0)), cut((0.0, 1.0), (1.0, 1.0))]
 }
 
 /// GARANTIZA la cirugía en el fixture libro-ranura: la boca del corte en el
@@ -171,10 +168,7 @@ fn single_edge_interior_cut_is_too_short() {
 #[test]
 fn dangling_cut_is_rejected_like_any_dangling_stroke() {
     let segments = [cut((0.0, 1.0), (0.7, 1.0))];
-    assert!(matches!(
-        planarize(2.0, &segments),
-        Err(PlanarError::DanglingCrease { .. })
-    ));
+    assert!(matches!(planarize(2.0, &segments), Err(PlanarError::DanglingCrease { .. })));
 }
 
 /// GARANTIZA el determinismo de la cirugía: permutar la entrada produce el

@@ -71,11 +71,7 @@ fn negative_fixtures_fail_at_expected_stage() {
     let report = validate_crease_pattern(&cp, &ValidationConfig::default());
     assert_eq!(report.kawasaki, StageStatus::Warning);
     assert!(!report.kawasaki_violations.is_empty(), "la violacion se persiste igual");
-    assert_ne!(
-        report.maekawa,
-        StageStatus::Skipped,
-        "el pipeline CONTINUA: Kawasaki ya no corta"
-    );
+    assert_ne!(report.maekawa, StageStatus::Skipped, "el pipeline CONTINUA: Kawasaki ya no corta");
 
     // Y en modo ESTRICTO sigue siendo fallo duro que corta, como las otras dos.
     let estricto = ValidationConfig { strict_flat_foldability: true, ..Default::default() };
@@ -108,10 +104,7 @@ fn negative_fixtures_fail_at_expected_stage() {
 
     // --- maekawa_violation con strict_flat_foldability: true → fallo duro,
     // etapas posteriores Skipped.
-    let strict = ValidationConfig {
-        strict_flat_foldability: true,
-        ..ValidationConfig::default()
-    };
+    let strict = ValidationConfig { strict_flat_foldability: true, ..ValidationConfig::default() };
     let report = validate_crease_pattern(&cp, &strict);
     assert_eq!(report.kawasaki, StageStatus::Passed);
     assert_eq!(report.maekawa, StageStatus::Failed);
@@ -167,10 +160,7 @@ fn a_cp_passing_kawasaki_and_maekawa_can_still_fail_local_flat_foldability() {
 
     // Con strict_flat_foldability: true, la MISMA geometría es fallo duro y
     // corta el pipeline. Este es el contraste que hace útil al flag.
-    let strict = ValidationConfig {
-        strict_flat_foldability: true,
-        ..ValidationConfig::default()
-    };
+    let strict = ValidationConfig { strict_flat_foldability: true, ..ValidationConfig::default() };
     let report = validate_crease_pattern(&cp, &strict);
     assert_eq!(report.maekawa, StageStatus::Passed);
     assert_eq!(report.local_flat_foldability, StageStatus::Failed);

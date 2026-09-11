@@ -135,10 +135,7 @@ pub enum FlatFoldViolationKind {
     /// en orden polar CCW y sus sectores), no un cono intermedio de la
     /// recursión: con backtracking no hay un único punto de atasco que señalar,
     /// y lo que el editor necesita saber es qué vértice falla.
-    CrimpStuck {
-        creases: Vec<CreaseId>,
-        sectors: Vec<f64>,
-    },
+    CrimpStuck { creases: Vec<CreaseId>, sectors: Vec<f64> },
 }
 
 /// Decide si la asignación M/V ACTUAL de `vertex` pliega plano.
@@ -221,10 +218,7 @@ pub fn count_flat_foldable_assignments(
 ) -> Result<usize, DegreeTooLarge> {
     let d = sector_angles.len();
     if d > MAX_COUNT_DEGREE {
-        return Err(DegreeTooLarge {
-            degree: d,
-            max: MAX_COUNT_DEGREE,
-        });
+        return Err(DegreeTooLarge { degree: d, max: MAX_COUNT_DEGREE });
     }
     if d == 0 || !d.is_multiple_of(2) {
         return Ok(0);
@@ -239,11 +233,7 @@ pub fn count_flat_foldable_assignments(
     let mut count = 0usize;
     for mask in 0u32..(1u32 << d) {
         let mountain: Vec<bool> = (0..d).map(|i| mask & (1 << i) != 0).collect();
-        let star = Star {
-            ids: ids.clone(),
-            mountain,
-            sectors: sector_angles.to_vec(),
-        };
+        let star = Star { ids: ids.clone(), mountain, sectors: sector_angles.to_vec() };
         if blb_scan(&star, tolerance).is_none() && crimp_foldable(&star, tolerance) {
             count += 1;
         }
@@ -330,19 +320,12 @@ fn build_star(cp: &CreasePattern, vertex: VertexId) -> Result<Star, FlatFoldViol
     if !origin.x.is_finite() || !origin.y.is_finite() {
         // Sin creases incidentes no hay id que reportar; se usa el primer
         // incidente si existe, y si no, grado 0 lo recogerá el llamador.
-        if let Some((i, _)) = cp
-            .creases
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.v0 == vertex || c.v1 == vertex)
+        if let Some((i, _)) =
+            cp.creases.iter().enumerate().find(|(_, c)| c.v0 == vertex || c.v1 == vertex)
         {
             return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
         }
-        return Ok(Star {
-            ids: Vec::new(),
-            mountain: Vec::new(),
-            sectors: Vec::new(),
-        });
+        return Ok(Star { ids: Vec::new(), mountain: Vec::new(), sectors: Vec::new() });
     }
     // TODAS las incidentes (incluidas `Flat`): `vertex_star` las ordena a todas,
     // así que cualquiera con posición no finita haría panic dentro.
@@ -392,11 +375,7 @@ fn build_star(cp: &CreasePattern, vertex: VertexId) -> Result<Star, FlatFoldViol
         let crease = ids.first().copied().unwrap_or(0);
         return Err(FlatFoldViolationKind::DegenerateGeometry { crease });
     }
-    Ok(Star {
-        ids,
-        mountain,
-        sectors,
-    })
+    Ok(Star { ids, mountain, sectors })
 }
 
 /// `|Σ (−1)^i α_i|`. Misma métrica que `KawasakiViolation::residual`.
@@ -431,9 +410,7 @@ fn blb_scan(star: &Star, tolerance: f64) -> Option<FlatFoldViolationKind> {
         };
         // Creases delimitadoras de la carrera: k_start .. k_{start+len}.
         let creases: Vec<CreaseId> = (0..=len).map(|o| star.ids[(start + o) % d]).collect();
-        let mountains = (0..=len)
-            .filter(|o| star.mountain[(start + o) % d])
-            .count();
+        let mountains = (0..=len).filter(|o| star.mountain[(start + o) % d]).count();
         let valleys = len + 1 - mountains;
         if mountains.abs_diff(valleys) <= 1 {
             continue;
@@ -566,9 +543,5 @@ fn crimp(star: &Star, i: usize) -> Star {
         sectors.push(star.sectors[j]);
         j = (j + 1) % d;
     }
-    Star {
-        ids,
-        mountain,
-        sectors,
-    }
+    Star { ids, mountain, sectors }
 }

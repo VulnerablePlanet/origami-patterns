@@ -370,9 +370,7 @@ impl EditorDocument {
     /// al menos una división de rejilla. Nace con una capa visible y activa.
     pub fn new(paper_size: f64, grid_divisions: u32) -> Result<Self, String> {
         if !paper_size.is_finite() || paper_size <= 0.0 {
-            return Err(format!(
-                "lado de papel inválido: {paper_size} (debe ser finito y > 0)"
-            ));
+            return Err(format!("lado de papel inválido: {paper_size} (debe ser finito y > 0)"));
         }
         Self::with_paper(Paper::Square { size: paper_size }, grid_divisions)
     }
@@ -382,10 +380,7 @@ impl EditorDocument {
     /// anclar su bounding box en el origen (invariante del documento). La
     /// SIMPLICIDAD del polígono es precondición del llamador (la misma de
     /// `planarize_with_border`, que la hace valer en el build).
-    pub fn with_polygon_paper(
-        outline: &[(f64, f64)],
-        grid_divisions: u32,
-    ) -> Result<Self, String> {
+    pub fn with_polygon_paper(outline: &[(f64, f64)], grid_divisions: u32) -> Result<Self, String> {
         if outline.len() < 3 {
             return Err(format!("el papel necesita ≥3 esquinas, hay {}", outline.len()));
         }
@@ -449,9 +444,14 @@ impl EditorDocument {
     /// [`paper_cut::CutError::NotBorderToBorder`]: eso NO es un fallo, es una
     /// ranura interior y le toca al kirigami (ADR-0003) — quien llama debe
     /// insertarla como `SegmentAssignment::Cut` de siempre.
-    pub fn cut_paper(&mut self, a: (f64, f64), b: (f64, f64)) -> Result<(), crate::paper_cut::CutError> {
+    pub fn cut_paper(
+        &mut self,
+        a: (f64, f64),
+        b: (f64, f64),
+    ) -> Result<(), crate::paper_cut::CutError> {
         let halves = crate::paper_cut::split_outline(&self.paper.outline(), a, b)?;
-        let keep = if crate::paper_cut::area(&halves.left) >= crate::paper_cut::area(&halves.right) {
+        let keep = if crate::paper_cut::area(&halves.left) >= crate::paper_cut::area(&halves.right)
+        {
             halves.left
         } else {
             halves.right
@@ -741,11 +741,9 @@ impl EditorDocument {
             return Err("rejilla con 0 divisiones".to_string());
         }
         if self.grid_off && !self.grid_families.is_empty() {
-            return Err(
-                "rejilla apagada (grid_off) con familias explícitas no vacías: \
+            return Err("rejilla apagada (grid_off) con familias explícitas no vacías: \
                  combinación ilegal, inalcanzable vía la API pública"
-                    .to_string(),
-            );
+                .to_string());
         }
         if self.layers.is_empty() {
             return Err("documento sin capas".to_string());
@@ -968,11 +966,8 @@ impl EditorDocument {
         if a == b {
             return Err(DocumentError::InvalidGeometry);
         }
-        let el = self
-            .elements
-            .iter_mut()
-            .find(|el| el.id == id)
-            .expect("existe: se comprobó arriba");
+        let el =
+            self.elements.iter_mut().find(|el| el.id == id).expect("existe: se comprobó arriba");
         el.kind = match el.kind {
             ElementKind::Crease { assignment, .. } => {
                 ElementKind::Crease { p1: a, p2: b, assignment }
@@ -1061,12 +1056,7 @@ impl EditorDocument {
     /// Refleja los elementos editables de `ids` respecto a una recta vertical
     /// (`x = position`) u horizontal (`y = position`) — la simetría especular
     /// que el origami usa constantemente.
-    pub fn mirror_elements(
-        &mut self,
-        ids: &[ElementId],
-        axis: GuideAxis,
-        position: f64,
-    ) -> usize {
+    pub fn mirror_elements(&mut self, ids: &[ElementId], axis: GuideAxis, position: f64) -> usize {
         self.transform_elements(ids, |p| match axis {
             GuideAxis::Vertical => (2.0 * position - p.0, p.1),
             GuideAxis::Horizontal => (p.0, 2.0 * position - p.1),
@@ -1369,9 +1359,7 @@ impl EditorDocument {
             .elements
             .iter()
             .filter_map(|e| match e.kind {
-                ElementKind::Crease { p1, p2, assignment } => {
-                    Some(Segment { p1, p2, assignment })
-                }
+                ElementKind::Crease { p1, p2, assignment } => Some(Segment { p1, p2, assignment }),
                 ElementKind::Reference { .. } => None,
             })
             .collect();
@@ -1535,7 +1523,10 @@ mod tests {
         // exactamente este patrón; una referencia plegante habría añadido
         // vértices interiores extra.
         let interior = cp.vertices.iter().filter(|v| !v.is_boundary).count();
-        assert_eq!(interior, 1, "solo el cruce diagonal×valle; la referencia no existe para planar");
+        assert_eq!(
+            interior, 1,
+            "solo el cruce diagonal×valle; la referencia no existe para planar"
+        );
     }
 
     /// GARANTIZA: el bloqueo de capa gobierna la EDICIÓN — insertar en capa
@@ -1546,7 +1537,8 @@ mod tests {
     fn locked_and_hidden_layers_are_not_editable() {
         let mut d = doc();
         let base = d.active_layer();
-        let id = d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let id =
+            d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
 
         d.set_layer_locked(base, true).unwrap();
         assert_eq!(
@@ -1554,7 +1546,10 @@ mod tests {
             Err(DocumentError::LayerLocked(base))
         );
         assert_eq!(d.remove_element(id), Err(DocumentError::LayerLocked(base)));
-        assert_eq!(d.set_assignment(id, SegmentAssignment::Valley), Err(DocumentError::LayerLocked(base)));
+        assert_eq!(
+            d.set_assignment(id, SegmentAssignment::Valley),
+            Err(DocumentError::LayerLocked(base))
+        );
         assert_eq!(d.nearest_editable((1.0, 1.01), 0.06), None, "bloqueada no captura");
         assert_eq!(d.toggle_assignment_near((1.0, 1.01), 0.06), None);
         assert_eq!(d.remove_near((1.0, 1.01), 0.06), None);
@@ -1656,7 +1651,8 @@ mod tests {
     #[test]
     fn endpoint_editing_is_validated_and_clamped() {
         let mut d = doc();
-        let id = d.add_crease((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
+        let id =
+            d.add_crease((0.5, 0.5), (1.5, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
 
         d.set_element_endpoints(id, (0.0, 0.0), (2.5, 2.5)).unwrap();
         assert_eq!(d.element(id).unwrap().kind.endpoints(), ((0.0, 0.0), (2.0, 2.0)), "recorta");
@@ -1718,7 +1714,8 @@ mod tests {
     #[test]
     fn clipboard_paste_duplicate_and_bulk_ops() {
         let mut d = doc();
-        let a = d.add_crease((0.25, 0.25), (0.75, 0.25), SegmentAssignment::Mountain).unwrap().unwrap();
+        let a =
+            d.add_crease((0.25, 0.25), (0.75, 0.25), SegmentAssignment::Mountain).unwrap().unwrap();
         let r = d.add_reference((0.25, 0.5), (0.75, 0.5)).unwrap().unwrap();
 
         let clip = d.copy_elements(&[a, r, 999]);
@@ -1762,8 +1759,10 @@ mod tests {
     fn constraints_store_and_prune_with_geometry() {
         use crate::constraints::{Constraint, PointRef};
         let mut d = doc();
-        let a = d.add_crease((0.25, 0.25), (0.75, 0.25), SegmentAssignment::Mountain).unwrap().unwrap();
-        let b = d.add_crease((0.25, 0.75), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        let a =
+            d.add_crease((0.25, 0.25), (0.75, 0.25), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b =
+            d.add_crease((0.25, 0.75), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
         d.add_constraint(Constraint::Parallel { a, b });
         // Referencia colgante: se ignora.
         d.add_constraint(Constraint::Length { element: 9999, length: 1.0 });
@@ -1818,7 +1817,8 @@ mod tests {
     #[test]
     fn validation_hash_tracks_only_fold_geometry() {
         let mut d = doc();
-        let a = d.add_crease((0.25, 0.25), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        let a =
+            d.add_crease((0.25, 0.25), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
         let base = d.validation_hash();
 
         // Una guía y una referencia NO cambian el CP → misma huella.
@@ -1902,7 +1902,10 @@ mod tests {
         let mut d = doc();
         d.grid_off = true;
         d.grid_families = GridFamilies { vertical: 4, horizontal: 4, diag45: 0 };
-        assert!(d.check_integrity().is_err(), "grid_off con familias explícitas es integridad rota");
+        assert!(
+            d.check_integrity().is_err(),
+            "grid_off con familias explícitas es integridad rota"
+        );
     }
 
     /// GARANTIZA que el estado ilegal `grid_off && familias no-cero` es de
@@ -1951,10 +1954,7 @@ mod tests {
         let after = crate::paper_cut::area(&d.paper_outline());
         assert!(after < before, "el papel se recorta");
         assert!(after > before * 0.5, "se conserva el trozo MAYOR: {after} de {before}");
-        assert!(
-            matches!(d.paper(), Paper::Polygon { .. }),
-            "tras cortar, el papel es un poligono"
-        );
+        assert!(matches!(d.paper(), Paper::Polygon { .. }), "tras cortar, el papel es un poligono");
         // El trozo descartado es exactamente el triangulito de la esquina.
         assert!((before - after - 0.125).abs() < 1e-9, "descarta 0.125");
     }
@@ -2055,9 +2055,12 @@ mod tests {
     fn cutting_the_paper_takes_away_what_was_drawn_on_the_removed_piece() {
         let mut d = EditorDocument::new(2.0, 8).unwrap();
         // Un trazo en cada mitad y uno que las CRUZA.
-        let izq = d.add_crease((0.25, 0.5), (0.25, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
-        let der = d.add_crease((1.75, 0.5), (1.75, 1.5), SegmentAssignment::Valley).unwrap().unwrap();
-        let cruza = d.add_crease((0.5, 1.0), (1.5, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let izq =
+            d.add_crease((0.25, 0.5), (0.25, 1.5), SegmentAssignment::Mountain).unwrap().unwrap();
+        let der =
+            d.add_crease((1.75, 0.5), (1.75, 1.5), SegmentAssignment::Valley).unwrap().unwrap();
+        let cruza =
+            d.add_crease((0.5, 1.0), (1.5, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
 
         // Corte vertical por x = 1.25: se conserva el trozo MAYOR, el izquierdo.
         d.cut_paper((1.25, 0.0), (1.25, 2.0)).expect("corte de borde a borde");
@@ -2091,7 +2094,8 @@ mod tests {
     #[test]
     fn resizing_the_paper_still_keeps_every_stroke() {
         let mut d = EditorDocument::new(2.0, 8).unwrap();
-        let id = d.add_crease((1.5, 1.5), (1.9, 1.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        let id =
+            d.add_crease((1.5, 1.5), (1.9, 1.9), SegmentAssignment::Mountain).unwrap().unwrap();
         d.set_paper(Paper::Square { size: 1.0 }).expect("encoger");
         assert!(
             d.elements().iter().any(|e| e.id == id),

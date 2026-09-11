@@ -95,12 +95,8 @@ fn assemble_with_axes() -> (CreasePattern, Vec<Axis>) {
             *sides.entry((a.min(b), a.max(b))).or_default() += 1;
         }
     }
-    let pos_of: std::collections::HashMap<_, _> = ext
-        .leaves()
-        .iter()
-        .copied()
-        .zip(epos.iter().copied())
-        .collect();
+    let pos_of: std::collections::HashMap<_, _> =
+        ext.leaves().iter().copied().zip(epos.iter().copied()).collect();
     let mut axes: Vec<Axis> = sides
         .iter()
         .filter(|(_, &n)| n == 2)
@@ -158,17 +154,11 @@ fn assembling_the_molecules_leaves_interior_vertices_of_odd_degree() {
         odd.len(),
         6,
         "seis vertices interiores de grado impar: {:?}",
-        odd.iter()
-            .map(|&v| (cp.vertices[v].position, fold_degree(&cp, v)))
-            .collect::<Vec<_>>()
+        odd.iter().map(|&v| (cp.vertices[v].position, fold_degree(&cp, v))).collect::<Vec<_>>()
     );
 
     for &v in &odd {
-        assert_eq!(
-            fold_degree(&cp, v),
-            3,
-            "el defecto de paridad es de grado 3, no otro"
-        );
+        assert_eq!(fold_degree(&cp, v), 3, "el defecto de paridad es de grado 3, no otro");
 
         // Y está SOBRE un eje interior: es el punto donde una bisagra muere al
         // llegar al eje porque la molécula vecina no emitió su mitad.
@@ -179,10 +169,7 @@ fn assembling_the_molecules_leaves_interior_vertices_of_odd_degree() {
             let t = (p - a).dot(&d) / d.norm_squared();
             (p - a).dot(&n).abs() < 1e-9 && (-1e-9..=1.0 + 1e-9).contains(&t)
         });
-        assert!(
-            on_axis,
-            "el vertice {v} en {p:?} deberia estar sobre un eje interior"
-        );
+        assert!(on_axis, "el vertice {v} en {p:?} deberia estar sobre un eje interior");
     }
 }
 
@@ -197,9 +184,6 @@ fn assembling_the_molecules_leaves_interior_vertices_of_odd_degree() {
 fn no_mountain_valley_assignment_can_fix_an_odd_degree_vertex() {
     for degree in [3usize, 5, 7] {
         let feasible = (0..=degree).any(|m| (m as i64 - (degree - m) as i64).abs() == 2);
-        assert!(
-            !feasible,
-            "grado {degree}: Maekawa no admite |M-V|=2 con grado impar"
-        );
+        assert!(!feasible, "grado {degree}: Maekawa no admite |M-V|=2 con grado impar");
     }
 }

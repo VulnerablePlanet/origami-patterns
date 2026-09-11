@@ -220,23 +220,14 @@ pub enum TreeError {
     #[error("un árbol de origami necesita al menos 2 nodos (una punta y algo de donde salga); se recibieron {0}")]
     TooFewNodes(usize),
     #[error("la arista {edge} referencia el nodo {node}, fuera del rango 0..{node_count}")]
-    NodeOutOfRange {
-        edge: usize,
-        node: NodeId,
-        node_count: usize,
-    },
+    NodeOutOfRange { edge: usize, node: NodeId, node_count: usize },
     #[error("la arista {edge} es un bucle sobre el nodo {node}: un árbol no tiene bucles")]
     SelfLoop { edge: usize, node: NodeId },
     #[error(
         "las aristas {edge} y {other} unen el mismo par de nodos ({a}, {b}): \
          dos aristas paralelas forman un ciclo de longitud 2, no un árbol"
     )]
-    DuplicateEdge {
-        edge: usize,
-        other: usize,
-        a: NodeId,
-        b: NodeId,
-    },
+    DuplicateEdge { edge: usize, other: usize, a: NodeId, b: NodeId },
     #[error("la arista {edge} tiene longitud no finita ({length})")]
     NonFiniteLength { edge: usize, length: f64 },
     #[error(
@@ -245,11 +236,7 @@ pub enum TreeError {
     )]
     NonPositiveLength { edge: usize, length: f64 },
     #[error("la arista {edge} tiene longitud {length}, por encima del máximo {max}")]
-    LengthOutOfRange {
-        edge: usize,
-        length: f64,
-        max: f64,
-    },
+    LengthOutOfRange { edge: usize, length: f64, max: f64 },
     #[error(
         "la arista {edge} ({a}–{b}) cierra un ciclo: sus dos extremos ya estaban \
          conectados por otro camino. Un árbol es acíclico por definición"
@@ -259,10 +246,7 @@ pub enum TreeError {
         "el grafo tiene {components} componentes conexas (representantes: {representatives:?}); \
          un árbol es conexo: toda punta tiene que poder alcanzar a las demás"
     )]
-    Disconnected {
-        components: usize,
-        representatives: Vec<NodeId>,
-    },
+    Disconnected { components: usize, representatives: Vec<NodeId> },
     #[error("el nodo {0} no existe en este árbol")]
     UnknownNode(NodeId),
     #[error("inconsistencia interna del árbol: {0}")]
@@ -285,12 +269,7 @@ pub enum PositionsError {
          por encima del máximo {max}: por encima de esa cota la distancia euclídea puede \
          desbordar a infinito"
     )]
-    CoordinateOutOfRange {
-        leaf: usize,
-        node: NodeId,
-        value: f64,
-        max: f64,
-    },
+    CoordinateOutOfRange { leaf: usize, node: NodeId, value: f64, max: f64 },
     #[error("inconsistencia interna al medir el árbol: {0}")]
     Internal(&'static str),
 }
@@ -460,33 +439,19 @@ impl Tree {
         // llamador conoce).
         for (i, e) in edges.iter().enumerate() {
             if e.a >= node_count {
-                return Err(TreeError::NodeOutOfRange {
-                    edge: i,
-                    node: e.a,
-                    node_count,
-                });
+                return Err(TreeError::NodeOutOfRange { edge: i, node: e.a, node_count });
             }
             if e.b >= node_count {
-                return Err(TreeError::NodeOutOfRange {
-                    edge: i,
-                    node: e.b,
-                    node_count,
-                });
+                return Err(TreeError::NodeOutOfRange { edge: i, node: e.b, node_count });
             }
             if e.a == e.b {
                 return Err(TreeError::SelfLoop { edge: i, node: e.a });
             }
             if !e.length.is_finite() {
-                return Err(TreeError::NonFiniteLength {
-                    edge: i,
-                    length: e.length,
-                });
+                return Err(TreeError::NonFiniteLength { edge: i, length: e.length });
             }
             if e.length <= 0.0 {
-                return Err(TreeError::NonPositiveLength {
-                    edge: i,
-                    length: e.length,
-                });
+                return Err(TreeError::NonPositiveLength { edge: i, length: e.length });
             }
             if e.length > MAX_COORDINATE {
                 return Err(TreeError::LengthOutOfRange {
@@ -505,12 +470,7 @@ impl Tree {
             for (j, f) in edges.iter().enumerate().take(i) {
                 let (fa, fb) = canonical_pair(f.a, f.b);
                 if (ea, eb) == (fa, fb) {
-                    return Err(TreeError::DuplicateEdge {
-                        edge: i,
-                        other: j,
-                        a: ea,
-                        b: eb,
-                    });
+                    return Err(TreeError::DuplicateEdge { edge: i, other: j, a: ea, b: eb });
                 }
             }
         }
@@ -547,11 +507,7 @@ impl Tree {
             .iter()
             .map(|e| {
                 let (a, b) = canonical_pair(e.a, e.b);
-                TreeEdge {
-                    a,
-                    b,
-                    length: e.length,
-                }
+                TreeEdge { a, b, length: e.length }
             })
             .collect();
         canon.sort_by(|x, y| x.a.cmp(&y.a).then(x.b.cmp(&y.b)));
@@ -567,12 +523,7 @@ impl Tree {
 
         let leaves: Vec<NodeId> = (0..node_count).filter(|&v| adjacency[v].len() == 1).collect();
 
-        Ok(Tree {
-            node_count,
-            edges: canon,
-            adjacency,
-            leaves,
-        })
+        Ok(Tree { node_count, edges: canon, adjacency, leaves })
     }
 
     /// Número de nodos.
@@ -630,9 +581,7 @@ impl Tree {
         let parents = self.parents_from(u);
         let path = self
             .path_edges(&parents, v, u)
-            .ok_or(TreeError::Internal(
-                "no hay camino entre dos nodos de un árbol conexo",
-            ))?;
+            .ok_or(TreeError::Internal("no hay camino entre dos nodos de un árbol conexo"))?;
         Ok(self.sum_lengths(&path))
     }
 
@@ -717,7 +666,8 @@ impl Tree {
     /// `total_cmp` y sumadas de menor a mayor. Ver la nota de determinismo del
     /// módulo — esto NO es un detalle de estilo, es la garantía.
     fn sum_lengths(&self, path: &[usize]) -> f64 {
-        let mut lengths: Vec<f64> = path.iter().filter_map(|&e| self.edges.get(e)).map(|e| e.length).collect();
+        let mut lengths: Vec<f64> =
+            path.iter().filter_map(|&e| self.edges.get(e)).map(|e| e.length).collect();
         lengths.sort_by(|x, y| x.total_cmp(y));
         lengths.iter().sum()
     }
@@ -909,10 +859,7 @@ fn evaluate(
                     }),
                 });
             } else {
-                out.push(PairOutcome {
-                    violation: None,
-                    active: None,
-                });
+                out.push(PairOutcome { violation: None, active: None });
             }
         }
     }
@@ -967,10 +914,7 @@ struct Dsu {
 
 impl Dsu {
     fn new(n: usize) -> Self {
-        Dsu {
-            parent: (0..n).collect(),
-            size: vec![1; n],
-        }
+        Dsu { parent: (0..n).collect(), size: vec![1; n] }
     }
 
     fn find(&mut self, mut x: usize) -> usize {
@@ -987,11 +931,7 @@ impl Dsu {
         if ra == rb {
             return false;
         }
-        let (big, small) = if self.size[ra] >= self.size[rb] {
-            (ra, rb)
-        } else {
-            (rb, ra)
-        };
+        let (big, small) = if self.size[ra] >= self.size[rb] { (ra, rb) } else { (rb, ra) };
         self.parent[small] = big;
         self.size[big] += self.size[small];
         true

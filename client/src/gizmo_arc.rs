@@ -73,9 +73,7 @@ pub fn ray_plane_hit(ray: &PickRay, center: Vec3, normal: Vec3) -> Option<Vec3> 
 /// captura del gizmo). Robusta incluso con el plano del anillo de canto.
 pub fn ring_pick_distance(ray: &PickRay, arc: &HingeArc, segments: usize) -> f32 {
     let pts = ring_points(arc, segments);
-    pts.windows(2)
-        .map(|w| ray_segment_distance(ray, w[0], w[1]).0)
-        .fold(f32::INFINITY, f32::min)
+    pts.windows(2).map(|w| ray_segment_distance(ray, w[0], w[1]).0).fold(f32::INFINITY, f32::min)
 }
 
 /// Ángulo FIRMADO (regla de la mano derecha alrededor de `axis`) recorrido al

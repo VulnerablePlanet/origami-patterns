@@ -196,8 +196,7 @@ fn palette_window(
             let matches = ui_panel::palette_matches(&palette.query);
             let run_first = ctx.input(|i| i.key_pressed(egui::Key::Enter));
             for (i, spec) in matches.iter().enumerate() {
-                let hit = ui.selectable_label(false, spec.label).clicked()
-                    || (run_first && i == 0);
+                let hit = ui.selectable_label(false, spec.label).clicked() || (run_first && i == 0);
                 if hit {
                     writer.write(UiActionMsg(spec.action));
                     close = true;
@@ -409,9 +408,15 @@ fn status_bar(
                 }
                 ui.separator();
                 let (label, color) = match pen.0 {
-                    SegmentAssignment::Mountain => ("Pluma: montaña", egui::Color32::from_rgb(217, 64, 51)),
-                    SegmentAssignment::Valley => ("Pluma: valle", egui::Color32::from_rgb(51, 115, 230)),
-                    SegmentAssignment::Cut => ("Pluma: corte", egui::Color32::from_rgb(158, 89, 217)),
+                    SegmentAssignment::Mountain => {
+                        ("Pluma: montaña", egui::Color32::from_rgb(217, 64, 51))
+                    }
+                    SegmentAssignment::Valley => {
+                        ("Pluma: valle", egui::Color32::from_rgb(51, 115, 230))
+                    }
+                    SegmentAssignment::Cut => {
+                        ("Pluma: corte", egui::Color32::from_rgb(158, 89, 217))
+                    }
                 };
                 ui.colored_label(color, label);
             }
@@ -424,7 +429,10 @@ fn status_bar(
                 }
                 InferenceState::Error(reason) => {
                     ui.separator();
-                    ui.colored_label(egui::Color32::from_rgb(230, 130, 60), format!("IA: {reason}"));
+                    ui.colored_label(
+                        egui::Color32::from_rgb(230, 130, 60),
+                        format!("IA: {reason}"),
+                    );
                 }
             }
             // ROJO solo cuando NO hay resultado; ÁMBAR cuando lo hay con
@@ -485,4 +493,3 @@ pub fn toggle_help(
         overlay.0.toggle();
     }
 }
-

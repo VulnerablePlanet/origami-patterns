@@ -319,7 +319,9 @@ mod tests {
             s.pan(delta, 900.0, FOV);
             ndc_of(&s, marca).truncate() - antes
         };
-        for (eje, delta) in [("horizontal", Vec2::new(80.0, 0.0)), ("vertical", Vec2::new(0.0, 80.0))] {
+        for (eje, delta) in
+            [("horizontal", Vec2::new(80.0, 0.0)), ("vertical", Vec2::new(0.0, 80.0))]
+        {
             let derecha = arrastre(-0.4, delta);
             let invertida = arrastre(2.6, delta);
             let (a, b) = if eje == "horizontal" {
@@ -421,7 +423,10 @@ mod tests {
                 if i & 4 == 0 { min.z } else { max.z },
             );
             let ndc = ndc_of(&s, corner);
-            assert!(ndc.x.abs() <= 1.0 + EPS && ndc.y.abs() <= 1.0 + EPS, "esquina {corner} fuera: {ndc}");
+            assert!(
+                ndc.x.abs() <= 1.0 + EPS && ndc.y.abs() <= 1.0 + EPS,
+                "esquina {corner} fuera: {ndc}"
+            );
             // Con perspective_rh (convención wgpu) el rango de profundidad
             // visible es z ∈ [0, 1].
             assert!(ndc.z > 0.0 && ndc.z <= 1.0, "esquina {corner} fuera en z: {ndc}");

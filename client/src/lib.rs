@@ -28,20 +28,20 @@
 //! geometría en `engine::planar` y el veredicto en `validate_crease_pattern`.
 
 pub mod app;
+pub mod camera_controller;
+pub mod candidates;
+pub mod collision_feedback;
+pub mod drag;
 pub mod editor;
 pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod editor_view;
 pub mod file_io;
-pub mod generators_ui;
-pub mod camera_controller;
-pub mod candidates;
-pub mod collision_feedback;
-pub mod drag;
 pub mod fold_animation;
 pub mod fold_fraction;
 pub mod fold_model;
+pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
 pub mod input_map;

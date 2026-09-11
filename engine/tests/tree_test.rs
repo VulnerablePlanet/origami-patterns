@@ -57,16 +57,8 @@ fn path_violations(failure: &TreeConditionFailure) -> &[engine::tree::PathViolat
 ///        3
 /// ```
 fn bird_base_tree() -> Tree {
-    Tree::new(
-        5,
-        &[
-            edge(0, 1, 0.5),
-            edge(0, 2, 0.5),
-            edge(0, 3, 0.5),
-            edge(0, 4, 0.5),
-        ],
-    )
-    .expect("el árbol de la base del pájaro es un árbol")
+    Tree::new(5, &[edge(0, 1, 0.5), edge(0, 2, 0.5), edge(0, 3, 0.5), edge(0, 4, 0.5)])
+        .expect("el árbol de la base del pájaro es un árbol")
 }
 
 /// Árbol de MAMÍFERO de 4 puntas con espina: dos nodos interiores.
@@ -86,13 +78,7 @@ fn bird_base_tree() -> Tree {
 fn mammal_tree() -> Tree {
     Tree::new(
         6,
-        &[
-            edge(0, 1, 2.0),
-            edge(0, 2, 1.0),
-            edge(0, 3, 1.0),
-            edge(1, 4, 1.0),
-            edge(1, 5, 1.0),
-        ],
+        &[edge(0, 1, 2.0), edge(0, 2, 1.0), edge(0, 3, 1.0), edge(1, 4, 1.0), edge(1, 5, 1.0)],
     )
     .expect("el árbol del mamífero es un árbol")
 }
@@ -126,14 +112,11 @@ impl FullMatrix {
 /// la construcción, para que el árbol generado no venga peinado.
 fn arb_tree() -> impl Strategy<Value = Tree> {
     (4usize..=12).prop_flat_map(|n| {
-        let parents = (1..n)
-            .map(|i| 0..i)
-            .collect::<Vec<_>>();
+        let parents = (1..n).map(|i| 0..i).collect::<Vec<_>>();
         let lengths = prop::collection::vec(0.05f64..25.0, n - 1);
         (Just(n), parents, lengths).prop_map(|(n, parents, lengths)| {
-            let edges: Vec<TreeEdge> = (1..n)
-                .map(|i| edge(parents[i - 1], i, lengths[i - 1]))
-                .collect();
+            let edges: Vec<TreeEdge> =
+                (1..n).map(|i| edge(parents[i - 1], i, lengths[i - 1])).collect();
             Tree::new(n, &edges).expect("la construcción por padres siempre da un árbol")
         })
     })
@@ -764,16 +747,8 @@ fn mammal_tree_on_a_4x2_paper_has_four_active_edges_and_two_slack_diagonals() {
 /// el mismo dibujo con las longitudes multiplicadas por 2.
 #[test]
 fn a_tree_too_big_for_its_paper_reports_all_six_pairs_with_their_residuals() {
-    let tree = Tree::new(
-        5,
-        &[
-            edge(0, 1, 1.0),
-            edge(0, 2, 1.0),
-            edge(0, 3, 1.0),
-            edge(0, 4, 1.0),
-        ],
-    )
-    .unwrap();
+    let tree = Tree::new(5, &[edge(0, 1, 1.0), edge(0, 2, 1.0), edge(0, 3, 1.0), edge(0, 4, 1.0)])
+        .unwrap();
     let positions = [pt(0.0, 0.0), pt(1.0, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)];
 
     assert_eq!(max_scale(&tree, &positions).unwrap(), 0.5);
@@ -844,13 +819,7 @@ fn rejects_a_graph_with_a_cycle_naming_the_closing_edge() {
 #[test]
 fn rejects_a_disconnected_graph_listing_its_components() {
     let err = Tree::new(4, &[edge(0, 1, 1.0), edge(2, 3, 1.0)]).unwrap_err();
-    assert_eq!(
-        err,
-        TreeError::Disconnected {
-            components: 2,
-            representatives: vec![0, 2],
-        }
-    );
+    assert_eq!(err, TreeError::Disconnected { components: 2, representatives: vec![0, 2] });
     assert!(err.to_string().contains("conexo"));
 }
 
@@ -860,10 +829,7 @@ fn rejects_an_isolated_node_as_a_disconnection() {
     // Nodos 0,1,2 conectados; el nodo 3 no toca nada.
     let err = Tree::new(4, &[edge(0, 1, 1.0), edge(1, 2, 1.0)]).unwrap_err();
     match err {
-        TreeError::Disconnected {
-            components,
-            representatives,
-        } => {
+        TreeError::Disconnected { components, representatives } => {
             assert_eq!(components, 2);
             assert!(representatives.contains(&3), "el nodo 3 está suelto");
         }
@@ -875,13 +841,7 @@ fn rejects_an_isolated_node_as_a_disconnection() {
 #[test]
 fn rejects_a_negative_edge_length() {
     let err = Tree::new(3, &[edge(0, 1, 1.0), edge(1, 2, -0.5)]).unwrap_err();
-    assert_eq!(
-        err,
-        TreeError::NonPositiveLength {
-            edge: 1,
-            length: -0.5
-        }
-    );
+    assert_eq!(err, TreeError::NonPositiveLength { edge: 1, length: -0.5 });
 }
 
 /// Longitud CERO: se rechaza, y no por purismo.
@@ -894,13 +854,7 @@ fn rejects_a_negative_edge_length() {
 #[test]
 fn rejects_a_zero_edge_length_because_it_is_what_makes_max_scale_total() {
     let err = Tree::new(3, &[edge(0, 1, 1.0), edge(1, 2, 0.0)]).unwrap_err();
-    assert_eq!(
-        err,
-        TreeError::NonPositiveLength {
-            edge: 1,
-            length: 0.0
-        }
-    );
+    assert_eq!(err, TreeError::NonPositiveLength { edge: 1, length: 0.0 });
     assert!(err.to_string().contains("no es una punta"));
 }
 
@@ -943,15 +897,7 @@ fn rejects_an_edge_length_above_the_declared_bound() {
 #[test]
 fn rejects_duplicate_edges_naming_both_culprits_instead_of_calling_it_a_cycle() {
     let err = Tree::new(3, &[edge(0, 1, 1.0), edge(0, 2, 1.0), edge(1, 0, 2.0)]).unwrap_err();
-    assert_eq!(
-        err,
-        TreeError::DuplicateEdge {
-            edge: 2,
-            other: 0,
-            a: 0,
-            b: 1,
-        }
-    );
+    assert_eq!(err, TreeError::DuplicateEdge { edge: 2, other: 0, a: 0, b: 1 });
     assert!(err.to_string().contains("paralelas"));
 }
 
@@ -966,14 +912,7 @@ fn rejects_a_self_loop_with_its_own_name() {
 #[test]
 fn rejects_edges_referencing_nodes_out_of_range() {
     let err = Tree::new(2, &[edge(0, 7, 1.0)]).unwrap_err();
-    assert_eq!(
-        err,
-        TreeError::NodeOutOfRange {
-            edge: 0,
-            node: 7,
-            node_count: 2
-        }
-    );
+    assert_eq!(err, TreeError::NodeOutOfRange { edge: 0, node: 7, node_count: 2 });
 }
 
 /// Un árbol de menos de 2 nodos no tiene puntas.
@@ -1012,13 +951,7 @@ fn the_minimal_tree_is_two_leaves_joined_by_one_edge() {
 fn rejects_a_positions_vector_that_does_not_match_the_leaf_count() {
     let tree = bird_base_tree(); // 5 nodos, 4 hojas.
     let err = max_scale(&tree, &[pt(0.0, 0.0); 5]).unwrap_err();
-    assert_eq!(
-        err,
-        PositionsError::LeafCountMismatch {
-            expected: 4,
-            got: 5
-        }
-    );
+    assert_eq!(err, PositionsError::LeafCountMismatch { expected: 4, got: 5 });
 }
 
 /// Posiciones no finitas: error explicativo, jamás un NaN propagándose hasta el
@@ -1046,12 +979,7 @@ fn rejects_non_finite_positions() {
 #[test]
 fn rejects_coordinates_that_could_overflow_the_distance() {
     let tree = bird_base_tree();
-    let positions = [
-        pt(-1e300, 0.0),
-        pt(1e300, 0.0),
-        pt(1.0, 1.0),
-        pt(0.0, 1.0),
-    ];
+    let positions = [pt(-1e300, 0.0), pt(1e300, 0.0), pt(1.0, 1.0), pt(0.0, 1.0)];
     match max_scale(&tree, &positions).unwrap_err() {
         PositionsError::CoordinateOutOfRange { leaf, max, .. } => {
             assert_eq!(leaf, 0);
@@ -1120,9 +1048,5 @@ fn path_length_rejects_unknown_nodes_instead_of_panicking() {
 #[test]
 fn edges_are_stored_in_canonical_form_not_input_order() {
     let tree = Tree::new(3, &[edge(2, 1, 5.0), edge(1, 0, 7.0)]).unwrap();
-    assert_eq!(
-        tree.edges(),
-        &[edge(0, 1, 7.0), edge(1, 2, 5.0)],
-        "a < b, y ordenadas por (a, b)"
-    );
+    assert_eq!(tree.edges(), &[edge(0, 1, 7.0), edge(1, 2, 5.0)], "a < b, y ordenadas por (a, b)");
 }

@@ -166,16 +166,10 @@ pub fn accordion_strip(
     // Filas de vértices: inferior (y=0) v_0..v_n, superior (y=h) v_{n+1}..
     let mut vertices = Vec::with_capacity(2 * (n + 1));
     for &x in &xs {
-        vertices.push(Vertex {
-            position: Point2::new(x, 0.0),
-            is_boundary: true,
-        });
+        vertices.push(Vertex { position: Point2::new(x, 0.0), is_boundary: true });
     }
     for &x in &xs {
-        vertices.push(Vertex {
-            position: Point2::new(x, h),
-            is_boundary: true,
-        });
+        vertices.push(Vertex { position: Point2::new(x, h), is_boundary: true });
     }
     let top = n + 1;
     // Pliegues interiores verticales, alternos empezando en valle. La
@@ -187,12 +181,7 @@ pub fn accordion_strip(
         } else {
             (CreaseAssignment::Mountain, -PI)
         };
-        creases.push(Crease {
-            v0: j,
-            v1: top + j,
-            assignment,
-            target_fold_angle: angle,
-        });
+        creases.push(Crease { v0: j, v1: top + j, assignment, target_fold_angle: angle });
     }
     // Borde del papel: inferior, superior y los dos costados.
     for j in 0..n {
@@ -221,11 +210,7 @@ pub fn accordion_strip(
         assignment: CreaseAssignment::Border,
         target_fold_angle: 0.0,
     });
-    let faces = (0..n)
-        .map(|j| Face {
-            vertices: vec![j, j + 1, top + j + 1, top + j],
-        })
-        .collect();
+    let faces = (0..n).map(|j| Face { vertices: vec![j, j + 1, top + j + 1, top + j] }).collect();
     // Un ángulo por crease, MISMO orden que `creases` (Border = 0.0): el
     // contrato de `FoldState` es posicional, no "solo los pliegues".
     let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
@@ -249,15 +234,8 @@ pub fn accordion_strip(
         })
         .collect();
     Ok((
-        CreasePattern {
-            vertices,
-            creases,
-            faces,
-        },
-        FoldFrame {
-            state: FoldState { fold_angles },
-            positions,
-        },
+        CreasePattern { vertices, creases, faces },
+        FoldFrame { state: FoldState { fold_angles }, positions },
     ))
 }
 
@@ -361,10 +339,7 @@ pub fn pleat_crossover(
     let mut creases = Vec::with_capacity(24);
     // Interiores verticales: columna c, segmento de fila j. Uniformes por
     // columna (la asignación canónica derivada arriba).
-    for (c, assignment) in [
-        (1, CreaseAssignment::Valley),
-        (2, CreaseAssignment::Mountain),
-    ] {
+    for (c, assignment) in [(1, CreaseAssignment::Valley), (2, CreaseAssignment::Mountain)] {
         for j in 0..3 {
             creases.push(Crease {
                 v0: vid(j, c),
@@ -377,10 +352,7 @@ pub fn pleat_crossover(
     // Interiores horizontales: fila r, segmento de columna i. El segmento
     // central (i == 1) va INVERTIDO: conservación de la señal.
     use CreaseAssignment::{Mountain, Valley};
-    for (r, per_column) in [
-        (1, [Valley, Mountain, Valley]),
-        (2, [Mountain, Valley, Mountain]),
-    ] {
+    for (r, per_column) in [(1, [Valley, Mountain, Valley]), (2, [Mountain, Valley, Mountain])] {
         for (i, &assignment) in per_column.iter().enumerate() {
             creases.push(Crease {
                 v0: vid(r, i),
@@ -429,19 +401,11 @@ pub fn pleat_crossover(
     };
     let fx = folded(x_widths);
     let fy = folded(y_widths);
-    let positions: Vec<Point3<f64>> = (0..16)
-        .map(|v| Point3::new(fx[v % 4], fy[v / 4], 0.0))
-        .collect();
+    let positions: Vec<Point3<f64>> =
+        (0..16).map(|v| Point3::new(fx[v % 4], fy[v / 4], 0.0)).collect();
     Ok((
-        CreasePattern {
-            vertices,
-            creases,
-            faces,
-        },
-        FoldFrame {
-            state: FoldState { fold_angles },
-            positions,
-        },
+        CreasePattern { vertices, creases, faces },
+        FoldFrame { state: FoldState { fold_angles }, positions },
     ))
 }
 
@@ -527,10 +491,7 @@ pub fn pleat_split(
     ];
     let vertices: Vec<Vertex> = raw
         .iter()
-        .map(|&(x, y, boundary)| Vertex {
-            position: p2(x * s, y * s),
-            is_boundary: boundary,
-        })
+        .map(|&(x, y, boundary)| Vertex { position: p2(x * s, y * s), is_boundary: boundary })
         .collect();
     use CreaseAssignment::{Border, Mountain, Valley};
     // Interiores primero (la Fig. 4 del paper: azul=V, rojo=M), borde después.
@@ -545,16 +506,8 @@ pub fn pleat_split(
         (4, 1, Mountain),  // 7 variable SE, crease exterior
         (5, 2, Valley),    // 8 variable SE, crease interior
     ];
-    let border: [(usize, usize); 8] = [
-        (0, 1),
-        (1, 2),
-        (2, 10),
-        (8, 9),
-        (9, 10),
-        (0, 3),
-        (3, 6),
-        (6, 8),
-    ];
+    let border: [(usize, usize); 8] =
+        [(0, 1), (1, 2), (2, 10), (8, 9), (9, 10), (0, 3), (3, 6), (6, 8)];
     let mut creases: Vec<Crease> = interior
         .iter()
         .map(|&(v0, v1, assignment)| Crease {
@@ -605,20 +558,11 @@ pub fn pleat_split(
         (4.0, 2.0),  // 9
         (4.0, 4.0),  // 10
     ];
-    let positions: Vec<Point3<f64>> = folded
-        .iter()
-        .map(|&(x, y)| Point3::new(x * s, y * s, 0.0))
-        .collect();
+    let positions: Vec<Point3<f64>> =
+        folded.iter().map(|&(x, y)| Point3::new(x * s, y * s, 0.0)).collect();
     Ok((
-        CreasePattern {
-            vertices,
-            creases,
-            faces,
-        },
-        FoldFrame {
-            state: FoldState { fold_angles },
-            positions,
-        },
+        CreasePattern { vertices, creases, faces },
+        FoldFrame { state: FoldState { fold_angles }, positions },
     ))
 }
 
@@ -724,17 +668,8 @@ pub fn pleat_clause(
         (3, 9, Mountain), // 7 variable vertical, crease izquierda
         (6, 10, Valley),  // 8 variable vertical, crease derecha
     ];
-    let border: [(usize, usize); 9] = [
-        (0, 1),
-        (1, 2),
-        (2, 5),
-        (5, 7),
-        (7, 11),
-        (11, 10),
-        (10, 9),
-        (9, 8),
-        (8, 0),
-    ];
+    let border: [(usize, usize); 9] =
+        [(0, 1), (1, 2), (2, 5), (5, 7), (7, 11), (11, 10), (10, 9), (9, 8), (8, 0)];
     let mut creases: Vec<Crease> = interior
         .iter()
         .map(|&(v0, v1, assignment)| Crease {
@@ -786,20 +721,11 @@ pub fn pleat_clause(
         (2.0, 4.0), // 10 (fijo)
         (4.0, 4.0), // 11 (fijo)
     ];
-    let positions: Vec<Point3<f64>> = folded
-        .iter()
-        .map(|&(x, y)| Point3::new(x * s, y * s, 0.0))
-        .collect();
+    let positions: Vec<Point3<f64>> =
+        folded.iter().map(|&(x, y)| Point3::new(x * s, y * s, 0.0)).collect();
     Ok((
-        CreasePattern {
-            vertices,
-            creases,
-            faces,
-        },
-        FoldFrame {
-            state: FoldState { fold_angles },
-            positions,
-        },
+        CreasePattern { vertices, creases, faces },
+        FoldFrame { state: FoldState { fold_angles }, positions },
     ))
 }
 
@@ -857,10 +783,7 @@ pub enum GlueGadgetError {
     /// señales diagonales exige espejar un gadget o encaminar con giros;
     /// el pegado no lo hace por su cuenta.
     #[error("estados plegados incompatibles en la costura, vértice en ({}, {}): distancia {distance}", .position.x, .position.y)]
-    SeamFoldMismatch {
-        position: Point2<f64>,
-        distance: f64,
-    },
+    SeamFoldMismatch { position: Point2<f64>, distance: f64 },
 }
 
 /// Isometría plana reconstruida de una cara: `q = m·p + t`.
@@ -879,10 +802,8 @@ impl Iso2 {
 
     fn inverse(&self) -> Iso2 {
         let det = self.m[0][0] * self.m[1][1] - self.m[0][1] * self.m[1][0];
-        let m = [
-            [self.m[1][1] / det, -self.m[0][1] / det],
-            [-self.m[1][0] / det, self.m[0][0] / det],
-        ];
+        let m =
+            [[self.m[1][1] / det, -self.m[0][1] / det], [-self.m[1][0] / det, self.m[0][0] / det]];
         let t = (
             -(m[0][0] * self.t.0 + m[0][1] * self.t.1),
             -(m[1][0] * self.t.0 + m[1][1] * self.t.1),
@@ -916,14 +837,8 @@ impl Iso2 {
                 // m = [f1 f2] · [u1 u2]⁻¹
                 let inv = [[u2.1 / det, -u2.0 / det], [-u1.1 / det, u1.0 / det]];
                 let m = [
-                    [
-                        f1.0 * inv[0][0] + f2.0 * inv[1][0],
-                        f1.0 * inv[0][1] + f2.0 * inv[1][1],
-                    ],
-                    [
-                        f1.1 * inv[0][0] + f2.1 * inv[1][0],
-                        f1.1 * inv[0][1] + f2.1 * inv[1][1],
-                    ],
+                    [f1.0 * inv[0][0] + f2.0 * inv[1][0], f1.0 * inv[0][1] + f2.0 * inv[1][1]],
+                    [f1.1 * inv[0][0] + f2.1 * inv[1][0], f1.1 * inv[0][1] + f2.1 * inv[1][1]],
                 ];
                 let t = (
                     f(0).0 - (m[0][0] * p(0).0 + m[0][1] * p(0).1),
@@ -1000,16 +915,8 @@ pub fn glue_gadgets(
         GlueSide::East => p.y,
         GlueSide::North => p.x,
     };
-    let seam = cp_a
-        .vertices
-        .iter()
-        .map(|v| main(&v.position))
-        .fold(f64::NEG_INFINITY, f64::max);
-    let b_min = cp_b
-        .vertices
-        .iter()
-        .map(|v| main(&v.position))
-        .fold(f64::INFINITY, f64::min);
+    let seam = cp_a.vertices.iter().map(|v| main(&v.position)).fold(f64::NEG_INFINITY, f64::max);
+    let b_min = cp_b.vertices.iter().map(|v| main(&v.position)).fold(f64::INFINITY, f64::min);
     let shift = seam - b_min;
     let t = match side {
         GlueSide::East => (shift, 0.0),
@@ -1041,9 +948,7 @@ pub fn glue_gadgets(
         }
     }
     if let Some(&av) = a_seam.iter().find(|&&av| !a_matched[av]) {
-        return Err(GlueGadgetError::SeamVertexMismatch {
-            position: cp_a.vertices[av].position,
-        });
+        return Err(GlueGadgetError::SeamVertexMismatch { position: cp_a.vertices[av].position });
     }
 
     // Tramos de borde sobre la costura: deben existir POR PAREJAS.
@@ -1070,10 +975,8 @@ pub fn glue_gadgets(
         })
         .map(|(i, c)| (i, c.v0, c.v1))
         .collect();
-    let a_keys: Vec<(VertexId, VertexId)> = a_seam_borders
-        .iter()
-        .map(|&(_, v0, v1)| seam_key(v0, v1))
-        .collect();
+    let a_keys: Vec<(VertexId, VertexId)> =
+        a_seam_borders.iter().map(|&(_, v0, v1)| seam_key(v0, v1)).collect();
     let b_keys: Vec<(VertexId, VertexId)> = b_seam_borders
         .iter()
         .map(|&(_, v0, v1)| seam_key(b_to_a[v0].unwrap(), b_to_a[v1].unwrap()))
@@ -1153,10 +1056,7 @@ pub fn glue_gadgets(
 
     // Ensamblado. Vértices: los de A (los interiores de costura dejan de
     // ser frontera), después los de B no pegados, trasladados.
-    let seam_cross: Vec<f64> = a_seam
-        .iter()
-        .map(|&v| cross(&cp_a.vertices[v].position))
-        .collect();
+    let seam_cross: Vec<f64> = a_seam.iter().map(|&v| cross(&cp_a.vertices[v].position)).collect();
     let cross_min = seam_cross.iter().copied().fold(f64::INFINITY, f64::min);
     let cross_max = seam_cross.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let mut vertices: Vec<Vertex> = cp_a.vertices.clone();
@@ -1202,9 +1102,11 @@ pub fn glue_gadgets(
         .faces
         .iter()
         .cloned()
-        .chain(cp_b.faces.iter().map(|f| Face {
-            vertices: f.vertices.iter().map(|&v| b_map[v]).collect(),
-        }))
+        .chain(
+            cp_b.faces
+                .iter()
+                .map(|f| Face { vertices: f.vertices.iter().map(|&v| b_map[v]).collect() }),
+        )
         .collect();
     // Frame: A intacto; B conjugado (los vértices pegados ya verificados
     // quedan con la posición de A).
@@ -1217,15 +1119,8 @@ pub fn glue_gadgets(
     }
     let fold_angles: Vec<f64> = creases.iter().map(|c| c.target_fold_angle).collect();
     Ok((
-        CreasePattern {
-            vertices,
-            creases,
-            faces,
-        },
-        FoldFrame {
-            state: FoldState { fold_angles },
-            positions,
-        },
+        CreasePattern { vertices, creases, faces },
+        FoldFrame { state: FoldState { fold_angles }, positions },
     ))
 }
 
@@ -1257,11 +1152,7 @@ pub fn box_pleating_check(
         let nearest = Point2::new((p.x / pitch).round() * pitch, (p.y / pitch).round() * pitch);
         let distance = ((p.x - nearest.x).powi(2) + (p.y - nearest.y).powi(2)).sqrt();
         if distance > tolerance {
-            violations.push(BoxPleatingViolation::VertexOffGrid {
-                vertex: v,
-                nearest,
-                distance,
-            });
+            violations.push(BoxPleatingViolation::VertexOffGrid { vertex: v, nearest, distance });
         }
     }
     for (c, crease) in cp.creases.iter().enumerate() {

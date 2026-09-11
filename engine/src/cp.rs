@@ -111,11 +111,7 @@ impl CreasePattern {
 
     /// Vértices interiores: donde aplican Kawasaki y Maekawa.
     pub fn interior_vertices(&self) -> impl Iterator<Item = VertexId> + '_ {
-        self.vertices
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| !v.is_boundary)
-            .map(|(i, _)| i)
+        self.vertices.iter().enumerate().filter(|(_, v)| !v.is_boundary).map(|(i, _)| i)
     }
 
     /// Creases incidentes a `v`, ordenadas por ángulo polar de su dirección saliente.
@@ -153,11 +149,7 @@ impl CreasePattern {
         self.sector_angles_where(v, |c| c.assignment != CreaseAssignment::Flat)
     }
 
-    fn sector_angles_where(
-        &self,
-        v: VertexId,
-        include: impl Fn(&Crease) -> bool,
-    ) -> Vec<f64> {
+    fn sector_angles_where(&self, v: VertexId, include: impl Fn(&Crease) -> bool) -> Vec<f64> {
         use std::f64::consts::TAU;
         let mut angles: Vec<f64> = self
             .creases

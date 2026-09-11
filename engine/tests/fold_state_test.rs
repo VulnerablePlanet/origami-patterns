@@ -18,19 +18,11 @@ use nalgebra::Point2;
 const TOL: f64 = 1e-9;
 
 fn vertex(x: f64, y: f64, boundary: bool) -> Vertex {
-    Vertex {
-        position: Point2::new(x, y),
-        is_boundary: boundary,
-    }
+    Vertex { position: Point2::new(x, y), is_boundary: boundary }
 }
 
 fn crease(v0: usize, v1: usize, assignment: CreaseAssignment, angle: f64) -> Crease {
-    Crease {
-        v0,
-        v1,
-        assignment,
-        target_fold_angle: angle,
-    }
+    Crease { v0, v1, assignment, target_fold_angle: angle }
 }
 
 /// Libro de dos caras: el caso que se comprueba A MANO. La crease vertical
@@ -54,14 +46,7 @@ fn book_fold() -> CreasePattern {
             crease(4, 5, CreaseAssignment::Border, 0.0),
             crease(5, 0, CreaseAssignment::Border, 0.0),
         ],
-        faces: vec![
-            Face {
-                vertices: vec![0, 1, 4, 5],
-            },
-            Face {
-                vertices: vec![1, 2, 3, 4],
-            },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 4, 5] }, Face { vertices: vec![1, 2, 3, 4] }],
     }
 }
 
@@ -70,14 +55,7 @@ fn book_fold_develops_to_the_hand_computed_positions() {
     let cp = book_fold();
     let frame = reflected_fold_frame(&cp, TOL).expect("el libro cierra");
     // Cara 0 quieta; la cara 1 reflejada en x=1: (2,y)→(0,y).
-    let expected = [
-        (0.0, 0.0),
-        (1.0, 0.0),
-        (0.0, 0.0),
-        (0.0, 1.0),
-        (1.0, 1.0),
-        (0.0, 1.0),
-    ];
+    let expected = [(0.0, 0.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.0, 1.0)];
     for (v, &(x, y)) in expected.iter().enumerate() {
         let p = frame.positions[v];
         assert!(
@@ -101,10 +79,7 @@ fn assert_isometric(derived: &FoldFrame, constructed: &FoldFrame) {
         for j in (i + 1)..n {
             let da = (derived.positions[i] - derived.positions[j]).norm();
             let db = (constructed.positions[i] - constructed.positions[j]).norm();
-            assert!(
-                (da - db).abs() <= 1e-9,
-                "distancia {i}-{j}: derivada {da}, constructor {db}"
-            );
+            assert!((da - db).abs() <= 1e-9, "distancia {i}-{j}: derivada {da}, constructor {db}");
         }
     }
 }
@@ -186,18 +161,10 @@ fn a_broken_cycle_is_a_fold_mismatch_not_a_silent_frame() {
                 crease(3, 0, CreaseAssignment::Border, 0.0),
             ],
             faces: vec![
-                Face {
-                    vertices: vec![0, 1, 4],
-                },
-                Face {
-                    vertices: vec![1, 2, 4],
-                },
-                Face {
-                    vertices: vec![2, 3, 4],
-                },
-                Face {
-                    vertices: vec![3, 0, 4],
-                },
+                Face { vertices: vec![0, 1, 4] },
+                Face { vertices: vec![1, 2, 4] },
+                Face { vertices: vec![2, 3, 4] },
+                Face { vertices: vec![3, 0, 4] },
             ],
         }
     };
@@ -225,10 +192,7 @@ fn structural_errors_name_their_cause() {
     // Sin caras.
     let mut no_faces = book_fold();
     no_faces.faces.clear();
-    assert!(matches!(
-        reflected_fold_frame(&no_faces, TOL),
-        Err(ReflectedFrameError::NoFaces)
-    ));
+    assert!(matches!(reflected_fold_frame(&no_faces, TOL), Err(ReflectedFrameError::NoFaces)));
 
     // Arista de cara sin crease que la respalde.
     let mut missing_crease = book_fold();
@@ -264,21 +228,11 @@ fn structural_errors_name_their_cause() {
             crease(4, 5, CreaseAssignment::Border, 0.0),
             crease(5, 3, CreaseAssignment::Border, 0.0),
         ],
-        faces: vec![
-            Face {
-                vertices: vec![0, 1, 2],
-            },
-            Face {
-                vertices: vec![3, 4, 5],
-            },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
     };
     assert!(matches!(
         reflected_fold_frame(&disconnected, TOL),
-        Err(ReflectedFrameError::DisconnectedFaces {
-            reached: 1,
-            total: 2
-        })
+        Err(ReflectedFrameError::DisconnectedFaces { reached: 1, total: 2 })
     ));
 
     // Crease plegada degenerada (extremos coincidentes) COMPARTIDA por dos
@@ -297,14 +251,7 @@ fn structural_errors_name_their_cause() {
             crease(2, 3, CreaseAssignment::Border, 0.0),
             crease(3, 1, CreaseAssignment::Border, 0.0),
         ],
-        faces: vec![
-            Face {
-                vertices: vec![0, 1, 2],
-            },
-            Face {
-                vertices: vec![2, 1, 3],
-            },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![2, 1, 3] }],
     };
     assert!(matches!(
         reflected_fold_frame(&degenerate, TOL),

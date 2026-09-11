@@ -34,14 +34,13 @@ fn distorsion(cp: &CreasePattern) -> f64 {
         pasos += 1;
         assert!(pasos < 10_000, "el recorrido no termina");
     }
-    s.fold_distortion()
-        .expect("con el recorrido calculado la distorsión existe")
+    s.fold_distortion().expect("con el recorrido calculado la distorsión existe")
 }
 
-fn cp_de(doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>) -> CreasePattern {
-    doc.expect("generador válido")
-        .to_crease_pattern()
-        .expect("el patrón debe planarizar")
+fn cp_de(
+    doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
+) -> CreasePattern {
+    doc.expect("generador válido").to_crease_pattern().expect("el patrón debe planarizar")
 }
 
 /// GARANTIZA que las figuras que SÍ se pliegan terminan el recorrido sin
@@ -134,11 +133,7 @@ fn the_transient_hump_of_a_foldable_pattern_is_not_a_defect() {
         "el caso debe tener un bache de verdad para que el test muerda; pico {:.1} %",
         pico * 100.0
     );
-    assert!(
-        final_ < DISTORTION_WARNING,
-        "y debe terminar limpio: {:.1} %",
-        final_ * 100.0
-    );
+    assert!(final_ < DISTORTION_WARNING, "y debe terminar limpio: {:.1} %", final_ * 100.0);
 }
 
 /// Miura-ori de LIBRO: filas rectas en `y`, columnas en zigzag. Asignación
@@ -225,10 +220,9 @@ fn a_pattern_with_a_rigid_trajectory_is_folded_exactly() {
     use engine::physics::{dihedral_angle, max_bar_strain, HingeKind};
     use std::f64::consts::PI;
 
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3_FIXTURE),
-    ] {
+    for (nombre, json) in
+        [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3_FIXTURE)]
+    {
         let cp = CreasePattern::from_json_str(json).expect("fixture válido");
         let mut s = PhysicsSession::folded_from_pattern(
             &cp,
@@ -309,15 +303,12 @@ fn the_dof_detector_sees_one_degree_of_freedom_in_a_miura() {
 
     for (cols, rows) in [(2usize, 2usize), (4, 2), (3, 3), (4, 4)] {
         let cp = miura_de_libro(cols, rows, 0.95 * PI);
-        let barras = PhysicsSession::from_pattern(
-            &cp,
-            &PhysicsParams::default(),
-            Material::default(),
-        )
-        .expect("la sesión debe arrancar")
-        .state
-        .bars
-        .clone();
+        let barras =
+            PhysicsSession::from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .expect("la sesión debe arrancar")
+                .state
+                .bars
+                .clone();
 
         let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap_or_else(|e| {
             panic!(

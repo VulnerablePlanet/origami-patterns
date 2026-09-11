@@ -77,10 +77,7 @@ pub struct CcdParams {
 
 impl Default for CcdParams {
     fn default() -> Self {
-        Self {
-            contact_gap: 1e-3,
-            max_iterations: 1000,
-        }
+        Self { contact_gap: 1e-3, max_iterations: 1000 }
     }
 }
 
@@ -108,10 +105,7 @@ pub fn vertex_face_toi(
     // Cota de la velocidad de acercamiento entre el punto y CUALQUIER punto del
     // triángulo (velocidades relativas al baricentro del movimiento).
     let l = (p1 - p0 - mean).norm()
-        + (a1 - a0 - mean)
-            .norm()
-            .max((b1 - b0 - mean).norm())
-            .max((c1 - c0 - mean).norm());
+        + (a1 - a0 - mean).norm().max((b1 - b0 - mean).norm()).max((c1 - c0 - mean).norm());
     advance(l, params, |t| {
         point_triangle_distance(
             &lerp(p0, p1, t),
@@ -327,11 +321,8 @@ fn segment_segment_params(
         } else {
             let b = d1.dot(&d2);
             let denom = a * e - b * b;
-            let s_param = if denom != 0.0 {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            let s_param =
+                if denom != 0.0 { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
             let t_param = (b * s_param + f) / e;
             if t_param < 0.0 {
                 tc = 0.0;
@@ -477,11 +468,8 @@ pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
     let edges: Vec<[VertexId; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
     // El papel PLANO como referencia para agrupar (z = 0, que es como
     // `PhysicsState::rest_from_pattern` construye el reposo).
-    let flat: Vec<Point3<f64>> = cp
-        .vertices
-        .iter()
-        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
-        .collect();
+    let flat: Vec<Point3<f64>> =
+        cp.vertices.iter().map(|v| Point3::new(v.position.x, v.position.y, 0.0)).collect();
     let tri_boxes: Vec<Aabb> = triangles.iter().map(|t| Aabb::swept(t, &flat, &flat)).collect();
     let edge_boxes: Vec<Aabb> = edges.iter().map(|e| Aabb::swept(e, &flat, &flat)).collect();
     CollisionMesh {
@@ -501,10 +489,7 @@ struct Aabb {
 
 impl Aabb {
     fn empty() -> Self {
-        Aabb {
-            lo: [f64::INFINITY; 3],
-            hi: [f64::NEG_INFINITY; 3],
-        }
+        Aabb { lo: [f64::INFINITY; 3], hi: [f64::NEG_INFINITY; 3] }
     }
 
     /// AABB BARRIDO de un conjunto de vértices: engloba sus posiciones en `x0` y
@@ -543,11 +528,7 @@ impl Aabb {
     }
 
     fn longest_axis(&self) -> usize {
-        let ext = [
-            self.hi[0] - self.lo[0],
-            self.hi[1] - self.lo[1],
-            self.hi[2] - self.lo[2],
-        ];
+        let ext = [self.hi[0] - self.lo[0], self.hi[1] - self.lo[1], self.hi[2] - self.lo[2]];
         let mut a = 0;
         if ext[1] > ext[a] {
             a = 1;
@@ -638,13 +619,7 @@ impl BvhTopology {
         end: usize,
     ) -> usize {
         let idx = nodes.len();
-        nodes.push(BvhNode {
-            left: 0,
-            right: 0,
-            start,
-            count: end - start,
-            max_prim: 0,
-        });
+        nodes.push(BvhNode { left: 0, right: 0, start, count: end - start, max_prim: 0 });
         if end - start <= BVH_LEAF {
             nodes[idx].max_prim = order[start..end].iter().copied().max().unwrap_or(0);
             return idx; // hoja
@@ -779,8 +754,7 @@ pub fn broad_phase_candidates(
     for v in 0..x0.len() {
         let vbox = Aabb::swept(&[v], x0, x1);
         hits.clear();
-        mesh.tri_bvh
-            .query(&tri_nodes, &tri_boxes, &vbox, margin, 0, &mut stack, &mut hits);
+        mesh.tri_bvh.query(&tri_nodes, &tri_boxes, &vbox, margin, 0, &mut stack, &mut hits);
         for &ti in &hits {
             if !mesh.triangles[ti].contains(&v) {
                 vf.push((v, ti));
@@ -933,8 +907,7 @@ pub fn active_contacts(mesh: &CollisionMesh, pos: &[Point3<f64>], gap: f64) -> V
     for v in 0..pos.len() {
         let vbox = Aabb::swept(&[v], pos, pos);
         hits.clear();
-        mesh.tri_bvh
-            .query(&tri_nodes, &tri_boxes, &vbox, gap, 0, &mut stack, &mut hits);
+        mesh.tri_bvh.query(&tri_nodes, &tri_boxes, &vbox, gap, 0, &mut stack, &mut hits);
         hits.sort_unstable();
         for &ti in &hits {
             let t = mesh.triangles[ti];
@@ -942,10 +915,7 @@ pub fn active_contacts(mesh: &CollisionMesh, pos: &[Point3<f64>], gap: f64) -> V
                 continue;
             }
             if point_triangle_distance(&pos[v], &pos[t[0]], &pos[t[1]], &pos[t[2]]) < gap {
-                out.push(Contact {
-                    nodes: [v, t[0], t[1], t[2]],
-                    kind: ContactKind::VertexFace,
-                });
+                out.push(Contact { nodes: [v, t[0], t[1], t[2]], kind: ContactKind::VertexFace });
             }
         }
     }
@@ -1005,7 +975,8 @@ pub fn first_time_of_impact(
     for (v, ti) in vf {
         let t = mesh.triangles[ti];
         consider(vertex_face_toi(
-            &x0[v], &x1[v], &x0[t[0]], &x1[t[0]], &x0[t[1]], &x1[t[1]], &x0[t[2]], &x1[t[2]], params,
+            &x0[v], &x1[v], &x0[t[0]], &x1[t[0]], &x0[t[1]], &x1[t[1]], &x0[t[2]], &x1[t[2]],
+            params,
         ));
     }
     for (i, j) in ee {

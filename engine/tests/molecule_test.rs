@@ -62,11 +62,7 @@ const ACTIVE_TOL: f64 = 1e-9;
 /// del eje Y (lado `CA`) y a `|3·1 + 4·1 − 12| / 5 = 1` de la recta `BC`
 /// (`3x + 4y − 12 = 0`): equidista de los tres lados, como debe.
 fn triangle_345() -> Vec<Point2<f64>> {
-    vec![
-        Point2::new(0.0, 0.0),
-        Point2::new(4.0, 0.0),
-        Point2::new(0.0, 3.0),
-    ]
+    vec![Point2::new(0.0, 0.0), Point2::new(4.0, 0.0), Point2::new(0.0, 3.0)]
 }
 
 /// El subárbol del 3-4-5: una estrella de tres puntas con centro en el nodo 3 y
@@ -77,15 +73,8 @@ fn triangle_345() -> Vec<Point2<f64>> {
 /// `path(2,0) = 2+1 = 3 = |CA|`. Las longitudes de las hojas son EXACTAMENTE las
 /// tangentes del triángulo, que no es casualidad: es la identidad de la mediana.
 fn star_345() -> Tree {
-    Tree::new(
-        4,
-        &[
-            TreeEdge::new(3, 0, 1.0),
-            TreeEdge::new(3, 1, 3.0),
-            TreeEdge::new(3, 2, 2.0),
-        ],
-    )
-    .expect("la estrella de tres puntas es un árbol válido")
+    Tree::new(4, &[TreeEdge::new(3, 0, 1.0), TreeEdge::new(3, 1, 3.0), TreeEdge::new(3, 2, 2.0)])
+        .expect("la estrella de tres puntas es un árbol válido")
 }
 
 /// La molécula del fixture, con la oreja en el lado `AB` (arista 0).
@@ -145,15 +134,7 @@ fn star_for_triangle(tri: &[Point2<f64>]) -> Option<Tree> {
     if la <= 0.0 || lb <= 0.0 || lc <= 0.0 {
         return None;
     }
-    Tree::new(
-        4,
-        &[
-            TreeEdge::new(3, 0, la),
-            TreeEdge::new(3, 1, lb),
-            TreeEdge::new(3, 2, lc),
-        ],
-    )
-    .ok()
+    Tree::new(4, &[TreeEdge::new(3, 0, la), TreeEdge::new(3, 1, lb), TreeEdge::new(3, 2, lc)]).ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -204,11 +185,7 @@ fn la_rabbit_ear_del_3_4_5_pone_el_incentro_en_1_1_y_sus_cuatro_sectores_salen_a
     let cp = molecule_345();
 
     // --- Los cinco vértices, y solo cinco.
-    assert_eq!(
-        cp.vertices.len(),
-        5,
-        "A, B, C, el incentro y el pie de la oreja"
-    );
+    assert_eq!(cp.vertices.len(), 5, "A, B, C, el incentro y el pie de la oreja");
     let a = find_vertex(&cp, 0.0, 0.0);
     let b = find_vertex(&cp, 4.0, 0.0);
     let c = find_vertex(&cp, 0.0, 3.0);
@@ -260,11 +237,7 @@ fn la_rabbit_ear_del_3_4_5_pone_el_incentro_en_1_1_y_sus_cuatro_sectores_salen_a
     );
 
     // --- Ocho aristas: 3 bisectrices + 1 oreja + 4 tramos de borde.
-    assert_eq!(
-        cp.creases.len(),
-        8,
-        "3 bisectrices + 1 oreja + 4 tramos de borde"
-    );
+    assert_eq!(cp.creases.len(), 8, "3 bisectrices + 1 oreja + 4 tramos de borde");
 
     // --- Los cuatro sectores del incentro, contra las cuentas a mano.
     let sectors = cp.fold_sector_angles(i);
@@ -284,14 +257,8 @@ fn la_rabbit_ear_del_3_4_5_pone_el_incentro_en_1_1_y_sus_cuatro_sectores_salen_a
 
     // --- Y los números redondos, por si la fórmula de arriba se torciera:
     // 45° y 135° son exactos en este triángulo.
-    assert!(
-        (sectors[0] - std::f64::consts::FRAC_PI_4).abs() < 1e-12,
-        "45°"
-    );
-    assert!(
-        (sectors[2] - 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-12,
-        "135°"
-    );
+    assert!((sectors[0] - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "45°");
+    assert!((sectors[2] - 3.0 * std::f64::consts::FRAC_PI_4).abs() < 1e-12, "135°");
     let suma: f64 = sectors.iter().sum();
     assert!(
         (suma - std::f64::consts::TAU).abs() < 1e-12,
@@ -333,15 +300,9 @@ fn el_cp_de_la_rabbit_ear_pasa_kawasaki_maekawa_y_plano_plegabilidad_local() {
 #[test]
 fn las_tres_elecciones_de_oreja_producen_un_cp_valido() {
     for ear in 0..3 {
-        let cp = rabbit_ear_molecule(
-            &triangle_345(),
-            &star_345(),
-            &[0, 1, 2],
-            1.0,
-            ear,
-            ACTIVE_TOL,
-        )
-        .unwrap_or_else(|e| panic!("la oreja {ear} debería ser válida: {e}"));
+        let cp =
+            rabbit_ear_molecule(&triangle_345(), &star_345(), &[0, 1, 2], 1.0, ear, ACTIVE_TOL)
+                .unwrap_or_else(|e| panic!("la oreja {ear} debería ser válida: {e}"));
 
         kawasaki_check(&cp, ANGLE_TOL)
             .unwrap_or_else(|v| panic!("Kawasaki falla con la oreja {ear}: {v:?}"));
@@ -405,10 +366,7 @@ fn la_geometria_de_la_molecula_realiza_las_longitudes_de_solapa_del_arbol() {
     let s = (a + b + c) / 2.0;
     let area = (s * (s - a) * (s - b) * (s - c)).sqrt();
     let r = area / s;
-    assert!(
-        (r - 1.0).abs() < 1e-12,
-        "el inradio del 3-4-5 es 1, salió {r}"
-    );
+    assert!((r - 1.0).abs() < 1e-12, "el inradio del 3-4-5 es 1, salió {r}");
 
     for k in 0..3 {
         let d = point_line_distance(&i_pos, &tri[k], &tri[(k + 1) % 3]);
@@ -423,14 +381,9 @@ fn la_geometria_de_la_molecula_realiza_las_longitudes_de_solapa_del_arbol() {
     // nodos hoja de la estrella es su centro, el nodo 3.
     let median = 3;
     // Longitud de solapa esperada por el ÁRBOL (Fase 5.3), con scale = 1.
-    let flap_by_tree: Vec<f64> = (0..3)
-        .map(|u| tree.path_length(u, median).expect("nodos del árbol"))
-        .collect();
-    assert_eq!(
-        flap_by_tree,
-        vec![1.0, 3.0, 2.0],
-        "l_A = 1, l_B = 3, l_C = 2"
-    );
+    let flap_by_tree: Vec<f64> =
+        (0..3).map(|u| tree.path_length(u, median).expect("nodos del árbol")).collect();
+    assert_eq!(flap_by_tree, vec![1.0, 3.0, 2.0], "l_A = 1, l_B = 3, l_C = 2");
 
     // Longitud de solapa medida sobre el PAPEL: la tangente desde cada vértice.
     // La identidad clásica de la mediana de un árbol, d(u,m) = (l_uv + l_uw −
@@ -509,14 +462,8 @@ fn rotar_los_vertices_de_entrada_da_el_mismo_cp_bit_a_bit() {
         .unwrap(),
     );
 
-    assert_eq!(
-        base, rot1,
-        "rotar [A,B,C] → [B,C,A] no puede mover ni un ULP"
-    );
-    assert_eq!(
-        base, rot2,
-        "rotar [A,B,C] → [C,A,B] no puede mover ni un ULP"
-    );
+    assert_eq!(base, rot1, "rotar [A,B,C] → [B,C,A] no puede mover ni un ULP");
+    assert_eq!(base, rot2, "rotar [A,B,C] → [C,A,B] no puede mover ni un ULP");
 }
 
 /// Determinismo puro: la misma llamada, dos veces, bit a bit.
@@ -672,29 +619,18 @@ fn un_lado_con_holgura_no_es_un_camino_activo_y_se_rechaza_con_su_residuo() {
     // pasa a exigir 1 + 2.5 = 3.5 cuando el papel da 4: holgura de 0.5.
     let tree = Tree::new(
         4,
-        &[
-            TreeEdge::new(3, 0, 1.0),
-            TreeEdge::new(3, 1, 2.5),
-            TreeEdge::new(3, 2, 2.0),
-        ],
+        &[TreeEdge::new(3, 0, 1.0), TreeEdge::new(3, 1, 2.5), TreeEdge::new(3, 2, 2.0)],
     )
     .unwrap();
     let err = active_polygon_check(&triangle_345(), &tree, &[0, 1, 2], 1.0, ACTIVE_TOL)
         .expect_err("con la hoja B acortada, el lado AB tiene holgura");
     match err {
         MoleculeError::BoundaryPathNotActive {
-            edge,
-            paper_distance,
-            required,
-            residual,
-            ..
+            edge, paper_distance, required, residual, ..
         } => {
             assert_eq!(edge, 0, "el lado AB es la arista 0");
             assert!((paper_distance - 4.0).abs() < 1e-12, "|AB| = 4");
-            assert!(
-                (required - 3.5).abs() < 1e-12,
-                "el árbol pide 1 + 2.5 = 3.5"
-            );
+            assert!((required - 3.5).abs() < 1e-12, "el árbol pide 1 + 2.5 = 3.5");
             assert!((residual - 0.5).abs() < 1e-12, "sobra 0.5 de papel");
         }
         otro => panic!("se esperaba BoundaryPathNotActive, salió {otro:?}"),
@@ -719,9 +655,7 @@ fn un_lado_demasiado_corto_viola_la_condicion_de_arbol_y_tambien_se_rechaza() {
     let err = active_polygon_check(&triangle_345(), &tree, &[0, 1, 2], 1.0, ACTIVE_TOL)
         .expect_err("el lado AB no da de sí lo que el árbol exige");
     match err {
-        MoleculeError::BoundaryPathNotActive {
-            required, residual, ..
-        } => {
+        MoleculeError::BoundaryPathNotActive { required, residual, .. } => {
             assert!((required - 5.0).abs() < 1e-12);
             assert!((residual - 1.0).abs() < 1e-12, "faltan 1.0 de papel");
         }
@@ -735,11 +669,7 @@ fn un_lado_demasiado_corto_viola_la_condicion_de_arbol_y_tambien_se_rechaza() {
 /// `skeleton::straight_skeleton`.
 #[test]
 fn un_triangulo_horario_se_rechaza_por_la_orientacion_y_no_por_la_convexidad() {
-    let cw = vec![
-        Point2::new(0.0, 0.0),
-        Point2::new(0.0, 3.0),
-        Point2::new(4.0, 0.0),
-    ];
+    let cw = vec![Point2::new(0.0, 0.0), Point2::new(0.0, 3.0), Point2::new(4.0, 0.0)];
     let err =
         active_polygon_check(&cw, &star_345(), &[0, 1, 2], 1.0, ACTIVE_TOL).expect_err("horario");
     assert_eq!(err, MoleculeError::NotCounterClockwise);
@@ -760,33 +690,21 @@ fn las_entradas_degeneradas_dan_errores_que_nombran_su_causa_y_jamas_un_panic() 
 
     // Área nula (tres puntos colineales). Se reporta como degenerado, que es la
     // causa: no tiene sentido hablar de su orientación ni de su convexidad.
-    let collinear = vec![
-        Point2::new(0.0, 0.0),
-        Point2::new(1.0, 0.0),
-        Point2::new(2.0, 0.0),
-    ];
+    let collinear = vec![Point2::new(0.0, 0.0), Point2::new(1.0, 0.0), Point2::new(2.0, 0.0)];
     assert_eq!(
         active_polygon_check(&collinear, &tree, &[0, 1, 2], 1.0, ACTIVE_TOL),
         Err(MoleculeError::Degenerate)
     );
 
     // Arista degenerada (dos vértices coincidentes).
-    let pinched = vec![
-        Point2::new(0.0, 0.0),
-        Point2::new(0.0, 0.0),
-        Point2::new(4.0, 3.0),
-    ];
+    let pinched = vec![Point2::new(0.0, 0.0), Point2::new(0.0, 0.0), Point2::new(4.0, 3.0)];
     assert!(matches!(
         active_polygon_check(&pinched, &tree, &[0, 1, 2], 1.0, ACTIVE_TOL),
         Err(MoleculeError::DegenerateEdge { .. })
     ));
 
     // Coordenada no finita.
-    let nan = vec![
-        Point2::new(0.0, 0.0),
-        Point2::new(f64::NAN, 0.0),
-        Point2::new(0.0, 3.0),
-    ];
+    let nan = vec![Point2::new(0.0, 0.0), Point2::new(f64::NAN, 0.0), Point2::new(0.0, 3.0)];
     assert_eq!(
         active_polygon_check(&nan, &tree, &[0, 1, 2], 1.0, ACTIVE_TOL),
         Err(MoleculeError::NonFiniteCoordinate { vertex: 1 })
@@ -795,29 +713,19 @@ fn las_entradas_degeneradas_dan_errores_que_nombran_su_causa_y_jamas_un_panic() 
     // Número de nodos distinto del de vértices.
     assert_eq!(
         active_polygon_check(&tri, &tree, &[0, 1], 1.0, ACTIVE_TOL),
-        Err(MoleculeError::NodeCountMismatch {
-            polygon: 3,
-            nodes: 2
-        })
+        Err(MoleculeError::NodeCountMismatch { polygon: 3, nodes: 2 })
     );
 
     // Nodo inexistente.
     assert_eq!(
         active_polygon_check(&tri, &tree, &[0, 1, 99], 1.0, ACTIVE_TOL),
-        Err(MoleculeError::UnknownNode {
-            vertex: 2,
-            node: 99
-        })
+        Err(MoleculeError::UnknownNode { vertex: 2, node: 99 })
     );
 
     // Nodo repetido: dos vértices del polígono no pueden ser la misma punta.
     assert_eq!(
         active_polygon_check(&tri, &tree, &[0, 1, 1], 1.0, ACTIVE_TOL),
-        Err(MoleculeError::RepeatedNode {
-            vertex: 2,
-            other: 1,
-            node: 1
-        })
+        Err(MoleculeError::RepeatedNode { vertex: 2, other: 1, node: 1 })
     );
 
     // Escala y tolerancia inválidas.
@@ -844,10 +752,7 @@ fn las_entradas_degeneradas_dan_errores_que_nombran_su_causa_y_jamas_un_panic() 
     // clase de comparación que este proyecto no admite a ciegas).
     assert_eq!(
         rabbit_ear_molecule(&tri, &tree, &[0, 1, 2], 1.0, 3, ACTIVE_TOL).unwrap_err(),
-        MoleculeError::EarEdgeOutOfRange {
-            ear_edge: 3,
-            sides: 3
-        }
+        MoleculeError::EarEdgeOutOfRange { ear_edge: 3, sides: 3 }
     );
 }
 
@@ -1179,21 +1084,9 @@ fn la_molecula_de_husimi_colapsa_el_cuadrado_en_su_centro_y_sale_a_mano() {
 
     // Los conteos, derivados arriba (segunda derivación: la enumeración
     // geométrica del doc, no el algoritmo).
-    let m = cp
-        .creases
-        .iter()
-        .filter(|c| c.assignment == CreaseAssignment::Mountain)
-        .count();
-    let v = cp
-        .creases
-        .iter()
-        .filter(|c| c.assignment == CreaseAssignment::Valley)
-        .count();
-    let b = cp
-        .creases
-        .iter()
-        .filter(|c| c.assignment == CreaseAssignment::Border)
-        .count();
+    let m = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain).count();
+    let v = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley).count();
+    let b = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).count();
     assert_eq!((m, v, b), (4, 2, 6));
 
     certify_molecule(&cp, "cuadrado de Husimi");
@@ -1256,12 +1149,9 @@ fn la_molecula_de_maekawa_pliega_el_rectangulo_a_su_espina() {
         "la espina es la montaña central de la base"
     );
     // Los ridges de cada nodo.
-    for (corner, node) in [
-        ((0.0, 0.0), left),
-        ((0.0, 2.0), left),
-        ((4.0, 0.0), right),
-        ((4.0, 2.0), right),
-    ] {
+    for (corner, node) in
+        [((0.0, 0.0), left), ((0.0, 2.0), left), ((4.0, 0.0), right), ((4.0, 2.0), right)]
+    {
         let v = find_vertex(&cp, corner.0, corner.1);
         assert_eq!(
             assignment_between(&cp, v, node),
@@ -1279,16 +1169,8 @@ fn la_molecula_de_maekawa_pliega_el_rectangulo_a_su_espina() {
         );
     }
 
-    let m = cp
-        .creases
-        .iter()
-        .filter(|c| c.assignment == CreaseAssignment::Mountain)
-        .count();
-    let v = cp
-        .creases
-        .iter()
-        .filter(|c| c.assignment == CreaseAssignment::Valley)
-        .count();
+    let m = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain).count();
+    let v = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley).count();
     assert_eq!((m, v), (5, 2)); // 4 ridges + espina, 2 perpendiculares
 
     certify_molecule(&cp, "rectángulo de Maekawa");
@@ -1370,19 +1252,12 @@ fn el_gusset_quad_parte_el_trapecio_en_dos_rabbit_ears_certificadas() {
                 && !cp.vertices[c.v1].is_boundary
         })
         .collect();
-    assert_eq!(
-        gusset.len(),
-        1,
-        "debe haber exactamente un segmento de partición"
-    );
+    assert_eq!(gusset.len(), 1, "debe haber exactamente un segmento de partición");
     let g = gusset[0];
 
     // La coordenada y del extremo INFERIOR del gusset es la altura de partición
     // (3+√5)/20 exacta, porque la base es el eje X y el inset es uniforme.
-    let y_low = cp.vertices[g.v0]
-        .position
-        .y
-        .min(cp.vertices[g.v1].position.y);
+    let y_low = cp.vertices[g.v0].position.y.min(cp.vertices[g.v1].position.y);
     let expected = (3.0 + s5) / 20.0;
     assert!(
         (y_low - expected).abs() <= 1e-9,
@@ -1398,18 +1273,8 @@ fn el_gusset_quad_parte_el_trapecio_en_dos_rabbit_ears_certificadas() {
             .map(|c| c.assignment)
             .collect();
         assert_eq!(inc.len(), 4, "la esquina del corte es de grado 4");
-        assert_eq!(
-            inc.iter()
-                .filter(|&&a| a == CreaseAssignment::Mountain)
-                .count(),
-            3
-        );
-        assert_eq!(
-            inc.iter()
-                .filter(|&&a| a == CreaseAssignment::Valley)
-                .count(),
-            1
-        );
+        assert_eq!(inc.iter().filter(|&&a| a == CreaseAssignment::Mountain).count(), 3);
+        assert_eq!(inc.iter().filter(|&&a| a == CreaseAssignment::Valley).count(), 1);
     }
 
     certify_molecule(&cp, "gusset quad del trapecio");

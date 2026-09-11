@@ -30,9 +30,7 @@ impl StageReport {
         Self {
             kawasaki: stage_name(report.kawasaki).to_string(),
             maekawa: stage_name(report.maekawa).to_string(),
-            local_flat_foldability: Some(
-                stage_name(report.local_flat_foldability).to_string(),
-            ),
+            local_flat_foldability: Some(stage_name(report.local_flat_foldability).to_string()),
             rigid_foldability: stage_name(report.rigid_foldability).to_string(),
             collision_free: stage_name(report.collision_free).to_string(),
         }

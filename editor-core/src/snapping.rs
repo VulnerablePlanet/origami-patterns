@@ -150,11 +150,7 @@ pub fn snap_point(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) ->
 /// borde es geometría REAL del papel y la rejilla solo una ayuda visual: un
 /// pliegue que termina en el borde cierra el patrón, uno que termina en el nodo
 /// de rejilla más cercano puede quedarse colgando.
-fn border_snap(
-    doc: &EditorDocument,
-    raw: (f64, f64),
-    config: &SnapConfig,
-) -> Option<SnapResult> {
+fn border_snap(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> Option<SnapResult> {
     if !config.border || config.object_radius <= 0.0 {
         return None;
     }
@@ -256,11 +252,8 @@ pub fn snap_drag_end(
     // Es el mismo criterio que ya gobierna el borde unas líneas más arriba, y
     // por la misma razón: lo que hace que un diagrama se pueda plegar vale más
     // que un cuarto de grado.
-    let objetivo = if config.angles {
-        angle_snap(doc, anchor, raw).map_or(raw, |h| h.point)
-    } else {
-        raw
-    };
+    let objetivo =
+        if config.angles { angle_snap(doc, anchor, raw).map_or(raw, |h| h.point) } else { raw };
     grid_or_raw(doc, objetivo, config)
 }
 
@@ -320,11 +313,7 @@ fn grid_or_raw(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> Sn
 /// Proyección del cursor sobre el elemento VISIBLE más cercano dentro del radio
 /// (Ctrl, 7.1): devuelve ese punto sobre el segmento (extremos incluidos). Es
 /// la "selección de cualquier punto sobre una línea existente" de ORIPA.
-fn nearest_line_point(
-    doc: &EditorDocument,
-    raw: (f64, f64),
-    radius: f64,
-) -> Option<SnapResult> {
+fn nearest_line_point(doc: &EditorDocument, raw: (f64, f64), radius: f64) -> Option<SnapResult> {
     if radius <= 0.0 {
         return None;
     }
@@ -378,8 +367,7 @@ fn best_object_snap(
     };
 
     // Elementos visibles (bloqueado sí snapea; oculto no existe para nadie).
-    let visible: Vec<_> =
-        doc.elements().iter().filter(|e| doc.element_visible(e)).collect();
+    let visible: Vec<_> = doc.elements().iter().filter(|e| doc.element_visible(e)).collect();
 
     if config.endpoints || config.midpoints {
         for e in &visible {
@@ -451,10 +439,8 @@ fn angle_snap(doc: &EditorDocument, anchor: (f64, f64), raw: (f64, f64)) -> Opti
     }
     let rad = target.to_radians();
     let (w, h) = doc.paper_extent();
-    let p = (
-        (anchor.0 + len * rad.cos()).clamp(0.0, w),
-        (anchor.1 + len * rad.sin()).clamp(0.0, h),
-    );
+    let p =
+        ((anchor.0 + len * rad.cos()).clamp(0.0, w), (anchor.1 + len * rad.sin()).clamp(0.0, h));
     Some(SnapResult { point: p, kind: SnapKind::Angle { step_index: step_index as i32 } })
 }
 
@@ -580,7 +566,8 @@ mod tests {
     #[test]
     fn endpoint_beats_grid_inside_radius() {
         let mut d = doc();
-        let id = d.add_crease((0.6, 0.6), (1.4, 1.4), SegmentAssignment::Mountain).unwrap().unwrap();
+        let id =
+            d.add_crease((0.6, 0.6), (1.4, 1.4), SegmentAssignment::Mountain).unwrap().unwrap();
         let cfg = SnapConfig::all(0.1);
         let hit = snap_point(&d, (0.63, 0.57), &cfg);
         assert_eq!(hit.point, (0.6, 0.6), "capturó el extremo, no la celda (0.5, 0.5)");
@@ -617,7 +604,8 @@ mod tests {
     #[test]
     fn midpoint_and_guides() {
         let mut d = doc();
-        let id = d.add_crease((0.0, 0.0), (0.9, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let id =
+            d.add_crease((0.0, 0.0), (0.9, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
         let g = d.add_guide(GuideAxis::Vertical, 1.3).unwrap();
         let cfg = SnapConfig::all(0.08);
 
@@ -687,7 +675,8 @@ mod tests {
         let a = snap_drag_end(&d, anchor, raw, &con).point;
         // No se exige que difiera del crudo SIEMPRE —depende de donde caiga—,
         // pero si que el nodo elegido salga del rumbo ENDEREZADO.
-        let corregido = (1.0 + 0.44 * 45f64.to_radians().cos(), 1.0 + 0.44 * 45f64.to_radians().sin());
+        let corregido =
+            (1.0 + 0.44 * 45f64.to_radians().cos(), 1.0 + 0.44 * 45f64.to_radians().sin());
         let esperado = snap_drag_end(&d, anchor, corregido, &sin).point;
         assert_eq!(a, esperado, "con angulo, el nodo sale del rumbo ENDEREZADO");
     }
@@ -699,7 +688,8 @@ mod tests {
     fn hidden_layers_dont_snap_locked_layers_do() {
         let mut d = doc();
         let base = d.active_layer();
-        let id = d.add_crease((0.6, 0.6), (1.4, 1.4), SegmentAssignment::Mountain).unwrap().unwrap();
+        let id =
+            d.add_crease((0.6, 0.6), (1.4, 1.4), SegmentAssignment::Mountain).unwrap().unwrap();
         let cfg = SnapConfig::all(0.1);
 
         d.set_layer_locked(base, true).unwrap();

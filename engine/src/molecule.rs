@@ -335,11 +335,7 @@ pub enum MoleculeError {
         "los vértices {vertex} y {other} apuntan al mismo nodo {node}: cada vértice \
          del polígono activo es un nodo terminal DISTINTO del subárbol"
     )]
-    RepeatedNode {
-        vertex: usize,
-        other: usize,
-        node: NodeId,
-    },
+    RepeatedNode { vertex: usize, other: usize, node: NodeId },
     #[error("escala inválida ({0}): debe ser finita y > 0")]
     InvalidScale(f64),
     #[error("tolerancia inválida ({0}): debe ser finita y >= 0")]
@@ -347,13 +343,7 @@ pub enum MoleculeError {
     #[error(
         "la propagación de bisagras dejó el vértice ({x}, {y}) con grado {degree},          suma alterna {alternating} y sectores {sectors:?} (grados): un vértice          interior necesita grado PAR —si no, no hay asignación M/V posible, sea          cual sea— y suma alterna nula, que es Kawasaki. El fallo es de la          GEOMETRÍA, no de la asignación: ninguna montaña ni valle arregla un          vértice que no cierra. Los sectores vienen en el error a propósito: si          los rayos de la cresta no son opuestos, el cruce no es el que la ley de          reflexión supone"
     )]
-    PropagationLeftBadVertex {
-        x: f64,
-        y: f64,
-        degree: usize,
-        alternating: f64,
-        sectors: Vec<f64>,
-    },
+    PropagationLeftBadVertex { x: f64, y: f64, degree: usize, alternating: f64, sectors: Vec<f64> },
     #[error(
         "se pidió oreja en el lado {side}, pero el polígono tiene {sides} lados \
          (se numeran desde 0, del vértice i al i+1)"
@@ -368,10 +358,7 @@ pub enum MoleculeError {
          disponible. Quien coordina las orejas entre moléculas vecinas necesita \
          enterarse de esto, no recibir un patrón que finge haberle hecho caso"
     )]
-    EarsNotHonoured {
-        requested: Vec<usize>,
-        granted: Vec<usize>,
-    },
+    EarsNotHonoured { requested: Vec<usize>, granted: Vec<usize> },
     #[error(
         "el lado {edge} (vértices {vertex}–{next}, nodos {a}–{b}) NO es un camino \
          activo: mide {paper_distance} y el camino en el árbol exige {required}, \
@@ -666,11 +653,7 @@ fn check_nodes(
         // duplicado por ahí".
         for (j, &v) in nodes.iter().enumerate().take(i) {
             if u == v {
-                return Err(MoleculeError::RepeatedNode {
-                    vertex: i,
-                    other: j,
-                    node: u,
-                });
+                return Err(MoleculeError::RepeatedNode { vertex: i, other: j, node: u });
             }
         }
     }
@@ -820,10 +803,8 @@ pub fn rabbit_ear_molecule(
     let foot = perpendicular_foot(&incenter, &polygon[ear_edge], &polygon[(ear_edge + 1) % n])?;
 
     let i = (incenter.x, incenter.y);
-    let mut segments: Vec<Segment> = polygon
-        .iter()
-        .map(|v| Segment::mountain((v.x, v.y), i))
-        .collect();
+    let mut segments: Vec<Segment> =
+        polygon.iter().map(|v| Segment::mountain((v.x, v.y), i)).collect();
     segments.push(Segment::valley(i, (foot.x, foot.y)));
 
     // El pie `P` entra como ESQUINA EXPLÍCITA del borde, insertada en el lado de
@@ -1277,10 +1258,7 @@ fn sweep_front(
             ));
             for c in &corners {
                 if (node - c.source).norm() > tolerance {
-                    ridges.push(Segment::mountain(
-                        (c.source.x, c.source.y),
-                        (node.x, node.y),
-                    ));
+                    ridges.push(Segment::mountain((c.source.x, c.source.y), (node.x, node.y)));
                 }
             }
             // Perpendiculares: los `k−2` valles que Maekawa exige (M = k ridges).
@@ -1305,11 +1283,7 @@ fn sweep_front(
                 .iter()
                 .filter_map(|c| c.right.origin.map(|s| (c.right.normal, s)))
                 .collect();
-            dying.sort_by(|a, b| {
-                a.0.x
-                    .total_cmp(&b.0.x)
-                    .then_with(|| a.0.y.total_cmp(&b.0.y))
-            });
+            dying.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then_with(|| a.0.y.total_cmp(&b.0.y)));
             let need = k.saturating_sub(2);
             let (wanted, rest): (Vec<_>, Vec<_>) =
                 dying.into_iter().partition(|(_, s)| ears.contains(s));
@@ -1347,9 +1321,7 @@ fn sweep_front(
             }
         }
         if !current.is_empty() {
-            return Err(MoleculeError::Internal(
-                "partición cíclica del frente incompleta",
-            ));
+            return Err(MoleculeError::Internal("partición cíclica del frente incompleta"));
         }
 
         let mut new_corners: Vec<SweepCorner> = Vec::new();
@@ -1435,9 +1407,8 @@ fn sweep_front(
                         candidates.push(lmat[i][j]);
                     }
                 }
-                let (lo, hi) = candidates
-                    .iter()
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+                let (lo, hi) =
+                    candidates.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
                         (lo.min(v), hi.max(v))
                     });
                 if hi - lo > drift_budget {
@@ -1461,9 +1432,7 @@ fn sweep_front(
             let q = corners[1].pos;
             let d = (q - p).norm();
             if d <= tolerance {
-                return Err(MoleculeError::Internal(
-                    "terminal de segmento degenerado en un punto",
-                ));
+                return Err(MoleculeError::Internal("terminal de segmento degenerado en un punto"));
             }
             if (lmat[0][1] - d).abs() > drift_budget {
                 return Err(MoleculeError::Internal(
@@ -1474,10 +1443,7 @@ fn sweep_front(
             // (colineal con la espina); los recién fundidos tienen source == pos.
             for c in &corners {
                 if (c.pos - c.source).norm() > tolerance {
-                    ridges.push(Segment::mountain(
-                        (c.source.x, c.source.y),
-                        (c.pos.x, c.pos.y),
-                    ));
+                    ridges.push(Segment::mountain((c.source.x, c.source.y), (c.pos.x, c.pos.y)));
                 }
             }
             ridges.push(Segment::mountain((p.x, p.y), (q.x, q.y)));
@@ -1495,9 +1461,7 @@ fn sweep_front(
         }
     }
 
-    Err(MoleculeError::Internal(
-        "el barrido no terminó en los eventos previstos",
-    ))
+    Err(MoleculeError::Internal("el barrido no terminó en los eventos previstos"))
 }
 
 /// Procesa una PARTICIÓN (el gusset de Lang §5.1) para el par de esquinas no
@@ -1562,10 +1526,7 @@ fn split_and_recurse(
     for &c_idx in &[i, j] {
         let c = corners[c_idx];
         if (c.pos - c.source).norm() > tolerance {
-            ridges.push(Segment::mountain(
-                (c.source.x, c.source.y),
-                (c.pos.x, c.pos.y),
-            ));
+            ridges.push(Segment::mountain((c.source.x, c.source.y), (c.pos.x, c.pos.y)));
         }
     }
     corners[i].source = pi;
@@ -1584,11 +1545,7 @@ fn split_and_recurse(
     }
     centroid /= left_idx.len() as f64;
     let mid = (pi.coords + pj.coords) * 0.5;
-    let left_normal = if n_perp.dot(&(centroid - mid)) >= 0.0 {
-        n_perp
-    } else {
-        -n_perp
-    };
+    let left_normal = if n_perp.dot(&(centroid - mid)) >= 0.0 { n_perp } else { -n_perp };
 
     let (left_corners, left_lmat) = build_subfront(&corners, &lmat, &left_idx, left_normal)?;
     let (right_corners, right_lmat) = build_subfront(&corners, &lmat, &right_idx, -left_normal)?;
@@ -1633,10 +1590,7 @@ fn build_subfront(
             "submolécula con menos de tres lados tras una partición",
         ));
     }
-    let gusset = SideInfo {
-        normal: gusset_normal,
-        origin: None,
-    };
+    let gusset = SideInfo { normal: gusset_normal, origin: None };
     let mut sub: Vec<SweepCorner> = idx.iter().map(|&ix| corners[ix]).collect();
     // La primera esquina entra por el gusset; la última sale por él.
     sub[0].left = gusset;
@@ -1764,7 +1718,6 @@ pub fn universal_molecule(
     universal_molecule_with_ears(polygon, tree, nodes, scale, &[], tolerance)
 }
 
-
 /// El BARRIDO de un polígono activo: valida la hipótesis, monta el frente y lo
 /// recorre. Devuelve lo que el barrido emite —crestas, gussets y las
 /// perpendiculares que pidió— sin decidir todavía qué hacer con ello.
@@ -1776,12 +1729,8 @@ pub fn universal_molecule(
 /// Lo que el barrido emite: crestas, gussets, las perpendiculares que pidió, y
 /// los NODOS INTERIORES con la máscara de esquinas originales de las que vienen
 /// —lo que les da profundidad, ver [`tree_meeting_node`].
-type SweepOutput = (
-    Vec<Segment>,
-    Vec<Segment>,
-    Vec<(Point2<f64>, usize)>,
-    Vec<(Point2<f64>, u64, f64)>,
-);
+type SweepOutput =
+    (Vec<Segment>, Vec<Segment>, Vec<(Point2<f64>, usize)>, Vec<(Point2<f64>, u64, f64)>);
 
 fn sweep_molecule(
     polygon: &[Point2<f64>],
@@ -1811,14 +1760,8 @@ fn sweep_molecule(
     let mut corners: Vec<SweepCorner> = Vec::with_capacity(n);
     for i in 0..n {
         let ls = (i + n - 1) % n;
-        let left = SideInfo {
-            normal: side_normals[ls],
-            origin: Some(ls),
-        };
-        let right = SideInfo {
-            normal: side_normals[i],
-            origin: Some(i),
-        };
+        let left = SideInfo { normal: side_normals[ls], origin: Some(ls) };
+        let right = SideInfo { normal: side_normals[i], origin: Some(i) };
         let (vel, cot) = corner_kinematics(&left.normal, &right.normal)?;
         corners.push(SweepCorner {
             pos: polygon[i],
@@ -2357,10 +2300,8 @@ fn propagated_with(
         .iter()
         .map(|(p, mask, depth)| {
             let hoja_ref = nodes[(mask.trailing_zeros() as usize) % n];
-            let members: Vec<NodeId> = (0..n)
-                .filter(|i| mask >> (i % 64) & 1 == 1)
-                .map(|i| nodes[i])
-                .collect();
+            let members: Vec<NodeId> =
+                (0..n).filter(|i| mask >> (i % 64) & 1 == 1).map(|i| nodes[i]).collect();
             // El nodo de ramificación a esa distancia exacta de la hoja de
             // referencia, y que además esté en el camino de TODAS las hojas del
             // grupo — la máscara sigue haciendo falta para desambiguar entre
@@ -2399,12 +2340,7 @@ fn propagated_with(
         .iter()
         .enumerate()
         .filter(|(_, s)| s.assignment == crate::planar::SegmentAssignment::Mountain)
-        .map(|(i, s)| {
-            (
-                (Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)),
-                i,
-            )
-        })
+        .map(|(i, s)| ((Point2::new(s.p1.0, s.p1.1), Point2::new(s.p2.0, s.p2.1)), i))
         .unzip();
     // Dónde ha quebrado alguna bisagra cada cresta, para partirla EXACTAMENTE
     // ahí antes de planarizar. Ver `hinge_polyline`.
@@ -2426,11 +2362,8 @@ fn propagated_with(
         // profundidad (nodo 1), el pie estaba a 0.21 de uno y a 0.49 del otro, y
         // se tendía la recta al lejano.
         let pies: Vec<Point2<f64>> = feet.iter().map(|(p, _)| *p).collect();
-        let internos: Vec<Point2<f64>> = depth_of_inner
-            .iter()
-            .filter(|(_, w)| *w == Some(branch))
-            .map(|(p, _)| *p)
-            .collect();
+        let internos: Vec<Point2<f64>> =
+            depth_of_inner.iter().filter(|(_, w)| *w == Some(branch)).map(|(p, _)| *p).collect();
 
         // La bisagra de un nivel es un ÁRBOL, y su topología no es libre: los
         // PIES son sus hojas —están en la frontera, a elevación 0— y los nodos
@@ -2454,12 +2387,9 @@ fn propagated_with(
         let libre = |a: Point2<f64>, b: Point2<f64>, hinges: &[Segment]| {
             let nuevo = (a, b);
             !hinges.iter().any(|h| {
-                    segments_cross(
-                        nuevo,
-                        (
-                            Point2::new(h.p1.0, h.p1.1),
-                            Point2::new(h.p2.0, h.p2.1),
-                        ),
+                segments_cross(
+                    nuevo,
+                    (Point2::new(h.p1.0, h.p1.1), Point2::new(h.p2.0, h.p2.1)),
                     tolerance,
                 )
             })
@@ -2501,9 +2431,7 @@ fn propagated_with(
             let mut destinos: Vec<Point2<f64>> = internos.clone();
             if destinos.is_empty() {
                 destinos.extend(
-                    pies.iter()
-                        .filter(|q| (*q - pie.coords).coords.norm() > tolerance)
-                        .copied(),
+                    pies.iter().filter(|q| (*q - pie.coords).coords.norm() > tolerance).copied(),
                 );
             }
             if destinos.is_empty() {
@@ -2565,11 +2493,7 @@ fn propagated_with(
         // Primero el esqueleto: los nodos interiores entre sí, por vecino más
         // cercano. Si no hay ninguno, el esqueleto son los pies —es la bisagra
         // que cruza la molécula de parte a parte sin tocar ningún nodo.
-        let esqueleto = if internos.is_empty() {
-            pies.clone()
-        } else {
-            internos.clone()
-        };
+        let esqueleto = if internos.is_empty() { pies.clone() } else { internos.clone() };
         if esqueleto.len() >= 2 {
             let mut dentro = vec![false; esqueleto.len()];
             dentro[0] = true;
@@ -2627,10 +2551,7 @@ fn propagated_with(
             if g.assignment != crate::planar::SegmentAssignment::Mountain {
                 return false;
             }
-            let (a, b) = (
-                Point2::new(g.p1.0, g.p1.1),
-                Point2::new(g.p2.0, g.p2.1),
-            );
+            let (a, b) = (Point2::new(g.p1.0, g.p1.1), Point2::new(g.p2.0, g.p2.1));
             let e = b - a;
             let len = e.norm();
             if len <= tolerance {
@@ -2644,10 +2565,7 @@ fn propagated_with(
             continue; // ya está partido justo ahí, o el corte cayó en una punta
         };
         let cresta = segments[idx];
-        let (a, b) = (
-            Point2::new(cresta.p1.0, cresta.p1.1),
-            Point2::new(cresta.p2.0, cresta.p2.1),
-        );
+        let (a, b) = (Point2::new(cresta.p1.0, cresta.p1.1), Point2::new(cresta.p2.0, cresta.p2.1));
         segments[idx] = Segment::mountain((a.x, a.y), (punto.x, punto.y));
         segments.push(Segment::mountain((punto.x, punto.y), (b.x, b.y)));
     }
@@ -2867,20 +2785,14 @@ pub fn universal_molecule_with_ears(
                     .map(|(_, from_u)| from_u / span)
                     // Cuál de los nodos de ramificación es lo decide el barrido
                     // (es el que colapsó); el ÁRBOL solo corrige DÓNDE cae.
-                    .min_by(|x, y| {
-                        (x - projected)
-                            .abs()
-                            .total_cmp(&(y - projected).abs())
-                    })
+                    .min_by(|x, y| (x - projected).abs().total_cmp(&(y - projected).abs()))
             } else {
                 None
             };
             anchored.unwrap_or(projected)
         };
         if !t.is_finite() || t * len < -tolerance || (1.0 - t) * len < -tolerance {
-            return Err(MoleculeError::Internal(
-                "pie de perpendicular fuera de su lado",
-            ));
+            return Err(MoleculeError::Internal("pie de perpendicular fuera de su lado"));
         }
         // Pegado a un extremo → se usa el vértice EXACTO y no se inserta
         // esquina nueva: el segmento y el borde deben contar la misma historia.
@@ -2892,9 +2804,7 @@ pub fn universal_molecule_with_ears(
             a + d * t
         };
         if (node - foot).norm() <= tolerance {
-            return Err(MoleculeError::Internal(
-                "perpendicular degenerada: el nodo toca el borde",
-            ));
+            return Err(MoleculeError::Internal("perpendicular degenerada: el nodo toca el borde"));
         }
         requests_by_side[side].push((t, foot, node));
     }
@@ -3077,9 +2987,7 @@ fn path_branch_nodes(tree: &Tree, u: NodeId, v: NodeId) -> Vec<(NodeId, f64)> {
 /// módulo — no es estilo, es la garantía.
 fn incenter(triangle: &[Point2<f64>]) -> Result<Point2<f64>, MoleculeError> {
     if triangle.len() != 3 {
-        return Err(MoleculeError::Internal(
-            "incentro de algo que no es un triángulo",
-        ));
+        return Err(MoleculeError::Internal("incentro de algo que no es un triángulo"));
     }
     // Peso de cada vértice = longitud del lado OPUESTO. El lado opuesto al
     // vértice `i` va de `i+1` a `i+2`, así que se mide siempre sobre el mismo

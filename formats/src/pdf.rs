@@ -143,8 +143,7 @@ impl Content {
     }
 
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
-        self.buf
-            .push_str(&format!("{} {} m {} {} l S\n", n(x1), n(y1), n(x2), n(y2)));
+        self.buf.push_str(&format!("{} {} m {} {} l S\n", n(x1), n(y1), n(x2), n(y2)));
     }
 
     /// Polígono cerrado (el contorno del papel).
@@ -484,8 +483,14 @@ mod tests {
         }
         assert!(!xs.is_empty(), "el content stream debe dibujar algo");
 
-        let (min_x, max_x) = (xs.iter().cloned().fold(f64::MAX, f64::min), xs.iter().cloned().fold(f64::MIN, f64::max));
-        let (min_y, max_y) = (ys.iter().cloned().fold(f64::MAX, f64::min), ys.iter().cloned().fold(f64::MIN, f64::max));
+        let (min_x, max_x) = (
+            xs.iter().cloned().fold(f64::MAX, f64::min),
+            xs.iter().cloned().fold(f64::MIN, f64::max),
+        );
+        let (min_y, max_y) = (
+            ys.iter().cloned().fold(f64::MAX, f64::min),
+            ys.iter().cloned().fold(f64::MIN, f64::max),
+        );
         assert!(min_x >= margin - 0.5, "se sale por la izquierda: {min_x} < {margin}");
         assert!(min_y >= margin - 0.5, "se sale por abajo: {min_y} < {margin}");
         assert!(max_x <= page_w - margin + 0.5, "se sale por la derecha");

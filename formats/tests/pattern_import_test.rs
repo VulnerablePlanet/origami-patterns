@@ -13,7 +13,9 @@
 //! ciclo, y aquí no hacía ninguna falta.
 
 use editor_core::document::EditorDocument;
-use editor_core::import::{document_from_crease_pattern_with, ImportNote, ImportOptions, PaperFallback};
+use editor_core::import::{
+    document_from_crease_pattern_with, ImportNote, ImportOptions, PaperFallback,
+};
 use engine::planar::SegmentAssignment;
 use formats::cp::parse as parse_cp;
 use formats::fold::{from_fold, to_fold};
@@ -87,10 +89,16 @@ fn fold_roundtrip_no_regresa_tras_front_c() {
 
     let folds1 = cp1.creases.iter().filter(|c| c.assignment.is_fold()).count();
     let folds2 = cp2.creases.iter().filter(|c| c.assignment.is_fold()).count();
-    assert_eq!(folds1, folds2, "el número de pliegues sobrevive el pipeline documento→FOLD→documento");
+    assert_eq!(
+        folds1, folds2,
+        "el número de pliegues sobrevive el pipeline documento→FOLD→documento"
+    );
     // Cada trazo se PARTE en el cruce al planarizar (mismo criterio que
     // `import::tests::import_translates_simplifies_and_drops_border`): los
     // 2 trazos crudos (vertical + horizontal) cruzándose en el centro dan 4
     // medias creases, no 2.
-    assert_eq!(folds1, 4, "sanity: los 2 trazos cruzados se parten en 4 medias creases al planarizar");
+    assert_eq!(
+        folds1, 4,
+        "sanity: los 2 trazos cruzados se parten en 4 medias creases al planarizar"
+    );
 }

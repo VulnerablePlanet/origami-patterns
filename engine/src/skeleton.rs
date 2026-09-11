@@ -1063,11 +1063,7 @@ impl Wavefront {
             return id;
         }
         let id = self.nodes.len();
-        self.nodes.push(SkeletonNode {
-            position,
-            time,
-            generating_edges: sorted_unique(gen),
-        });
+        self.nodes.push(SkeletonNode { position, time, generating_edges: sorted_unique(gen) });
         id
     }
 
@@ -1133,9 +1129,7 @@ impl Wavefront {
             }
         }
         // Orden estable: por el primer vértice de cada frente.
-        out.sort_by(|a, b| {
-            a[0].x.total_cmp(&b[0].x).then(a[0].y.total_cmp(&b[0].y))
-        });
+        out.sort_by(|a, b| a[0].x.total_cmp(&b[0].x).then(a[0].y.total_cmp(&b[0].y)));
         out
     }
 }
@@ -1167,10 +1161,7 @@ fn bisector(prev: &EdgeGeom, next: &EdgeGeom) -> (Option<Vector2<f64>>, bool) {
         }
         return (None, false);
     }
-    let b = Vector2::new(
-        (next.n.y - prev.n.y) / det,
-        (prev.n.x - next.n.x) / det,
-    );
+    let b = Vector2::new((next.n.y - prev.n.y) / det, (prev.n.x - next.n.x) / det);
     if !b.x.is_finite() || !b.y.is_finite() {
         return (None, false);
     }
@@ -1263,12 +1254,7 @@ fn point_segment_distance(p: &Point2<f64>, a: &Point2<f64>, b: &Point2<f64>) -> 
 }
 
 /// Distancia mínima entre dos segmentos cerrados. 0 si se cortan.
-fn segment_distance(
-    p1: &Point2<f64>,
-    p2: &Point2<f64>,
-    q1: &Point2<f64>,
-    q2: &Point2<f64>,
-) -> f64 {
+fn segment_distance(p1: &Point2<f64>, p2: &Point2<f64>, q1: &Point2<f64>, q2: &Point2<f64>) -> f64 {
     let r = p2 - p1;
     let s = q2 - q1;
     let den = cross2(&r, &s);

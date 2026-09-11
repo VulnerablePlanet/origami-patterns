@@ -406,11 +406,7 @@ fn refine(f: &impl Fn(f64) -> f64, mut a: f64, mut b: f64) -> f64 {
         let h = 1e-7;
         let dfx = (f(x + h) - f(x - h)) / (2.0 * h);
         let nx = if dfx.abs() > EPS { x - fx / dfx } else { f64::NAN };
-        x = if nx.is_finite() && nx > a && nx < b {
-            nx
-        } else {
-            0.5 * (a + b)
-        };
+        x = if nx.is_finite() && nx > a && nx < b { nx } else { 0.5 * (a + b) };
     }
     x
 }
@@ -538,7 +534,7 @@ mod tests {
         let fold = Line::from_coeffs(1.0, 2.0, -1.0).unwrap();
         let l1 = Line::from_coeffs(0.0, 1.0, 0.5).unwrap(); // y = -0.5
         let l2 = Line::from_coeffs(1.0, 0.0, -0.3).unwrap(); // x = 0.3
-        // p1 es la reflexión de un punto de l1; así `fold` lleva p1 a l1.
+                                                             // p1 es la reflexión de un punto de l1; así `fold` lleva p1 a l1.
         let p1 = fold.reflect((0.7, -0.5));
         let p2 = fold.reflect((0.3, 1.4));
         let sols = o6(p1, l1, p2, l2);

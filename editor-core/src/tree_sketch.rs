@@ -52,13 +52,22 @@ pub enum SketchError {
     UnknownNode(usize),
     SelfLoop(usize),
     /// Ya hay un hueso entre esos dos nodos.
-    DuplicateEdge { a: usize, b: usize },
+    DuplicateEdge {
+        a: usize,
+        b: usize,
+    },
     /// Unirlos cerraría un ciclo, y un árbol no tiene ciclos.
-    WouldCreateCycle { a: usize, b: usize },
+    WouldCreateCycle {
+        a: usize,
+        b: usize,
+    },
     /// El nodo es INTERIOR (grado ≥ 2): borrarlo partiría el muñeco. Lleva el
     /// grado para poder decir cuántos huesos hay que quitar antes.
     WouldDisconnect(usize, usize),
-    ZeroLength { a: usize, b: usize },
+    ZeroLength {
+        a: usize,
+        b: usize,
+    },
 }
 
 impl std::fmt::Display for SketchError {
@@ -259,9 +268,7 @@ impl TreeSketch {
     }
 
     fn edge_between(&self, a: usize, b: usize) -> Option<usize> {
-        self.edges
-            .iter()
-            .position(|e| (e.a == a && e.b == b) || (e.a == b && e.b == a))
+        self.edges.iter().position(|e| (e.a == a && e.b == b) || (e.a == b && e.b == a))
     }
 
     fn same_component(&self, a: usize, b: usize) -> bool {
@@ -294,9 +301,7 @@ impl TreeSketch {
         if self.nodes.is_empty() {
             return 0;
         }
-        (1..self.nodes.len())
-            .filter(|&i| !self.same_component(0, i))
-            .count()
+        (1..self.nodes.len()).filter(|&i| !self.same_component(0, i)).count()
     }
 
     /// Construye el árbol del MOTOR con las longitudes derivadas del dibujo.
@@ -308,10 +313,7 @@ impl TreeSketch {
         for (i, e) in self.edges.iter().enumerate() {
             let len = self.edge_length(i).expect("índice válido por iteración");
             if len <= 0.0 {
-                return Err(SketchToTreeError::Sketch(SketchError::ZeroLength {
-                    a: e.a,
-                    b: e.b,
-                }));
+                return Err(SketchToTreeError::Sketch(SketchError::ZeroLength { a: e.a, b: e.b }));
             }
         }
         let edges: Vec<TreeEdge> = self
@@ -509,12 +511,9 @@ mod tests {
         let a = degenerate.add_node(p(1.0, 1.0));
         degenerate.grow_from(a, p(1.0, 1.0)).unwrap(); // hueso de longitud 0
 
-        for (name, s) in [
-            ("suelto", lone),
-            ("isla", island),
-            ("degenerado", degenerate),
-            ("Y", y_shape()),
-        ] {
+        for (name, s) in
+            [("suelto", lone), ("isla", island), ("degenerado", degenerate), ("Y", y_shape())]
+        {
             assert_eq!(
                 s.status().is_ready(),
                 s.to_tree().is_ok(),

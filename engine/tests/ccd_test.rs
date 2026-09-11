@@ -157,40 +157,15 @@ fn budget_exhaustion_is_indeterminate_never_safe() {
     // Con una sola iteración, la penetración clara no llega a concluirse: debe
     // ser Indeterminate, JAMÁS Safe (frenar/ refinar, nunca mentir "seguro").
     let (a, b, c) = (p(0.0, 0.0, 0.0), p(1.0, 0.0, 0.0), p(0.0, 1.0, 0.0));
-    let params = CcdParams {
-        contact_gap: 1e-3,
-        max_iterations: 1,
-    };
-    let res = vertex_face_toi(
-        &p(0.25, 0.25, 1.0),
-        &p(0.25, 0.25, -1.0),
-        &a,
-        &a,
-        &b,
-        &b,
-        &c,
-        &c,
-        &params,
-    );
+    let params = CcdParams { contact_gap: 1e-3, max_iterations: 1 };
+    let res =
+        vertex_face_toi(&p(0.25, 0.25, 1.0), &p(0.25, 0.25, -1.0), &a, &a, &b, &b, &c, &c, &params);
     assert_eq!(res, CcdResult::Indeterminate);
 
     // Con presupuesto amplio, el MISMO caso sí concluye en colisión.
-    let ample = CcdParams {
-        contact_gap: 1e-3,
-        max_iterations: 1000,
-    };
+    let ample = CcdParams { contact_gap: 1e-3, max_iterations: 1000 };
     assert!(matches!(
-        vertex_face_toi(
-            &p(0.25, 0.25, 1.0),
-            &p(0.25, 0.25, -1.0),
-            &a,
-            &a,
-            &b,
-            &b,
-            &c,
-            &c,
-            &ample,
-        ),
+        vertex_face_toi(&p(0.25, 0.25, 1.0), &p(0.25, 0.25, -1.0), &a, &a, &b, &b, &c, &c, &ample,),
         CcdResult::Collision { .. }
     ));
 }
@@ -209,17 +184,7 @@ fn no_false_negative_on_a_battery_of_penetrations() {
         (p(0.33, 0.33, 2.0), p(0.33, 0.33, -0.01)),
     ];
     for (start, end) in entries {
-        let res = vertex_face_toi(
-            &start,
-            &end,
-            &a,
-            &a,
-            &b,
-            &b,
-            &c,
-            &c,
-            &CcdParams::default(),
-        );
+        let res = vertex_face_toi(&start, &end, &a, &a, &b, &b, &c, &c, &CcdParams::default());
         assert!(
             matches!(res, CcdResult::Collision { .. }),
             "falso negativo para {start:?}→{end:?}: {res:?}"
@@ -233,21 +198,11 @@ fn no_false_negative_on_a_battery_of_penetrations() {
 
 /// Dos triángulos independientes (papeles separados) como CP mínimo.
 fn two_triangle_cp() -> CreasePattern {
-    let vtx = || Vertex {
-        position: Point2::new(0.0, 0.0),
-        is_boundary: true,
-    };
+    let vtx = || Vertex { position: Point2::new(0.0, 0.0), is_boundary: true };
     CreasePattern {
         vertices: (0..6).map(|_| vtx()).collect(),
         creases: vec![],
-        faces: vec![
-            Face {
-                vertices: vec![0, 1, 2],
-            },
-            Face {
-                vertices: vec![3, 4, 5],
-            },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
     }
 }
 
@@ -311,11 +266,7 @@ fn stopping_at_toi_avoids_penetration() {
         CcdResult::Collision { toi } => toi,
         other => panic!("se esperaba colisión, fue {other:?}"),
     };
-    let advanced: Vec<Point3<f64>> = x0
-        .iter()
-        .zip(&x1)
-        .map(|(a, b)| a + (b - a) * toi)
-        .collect();
+    let advanced: Vec<Point3<f64>> = x0.iter().zip(&x1).map(|(a, b)| a + (b - a) * toi).collect();
     assert_ne!(
         moller_intersect(&tri(&advanced, [0, 1, 2]), &tri(&advanced, [3, 4, 5]), 1e-9),
         IntersectResult::Penetrating,
@@ -330,10 +281,7 @@ fn separated_motion_is_safe() {
     let mesh = collision_mesh(&cp);
     let x0 = two_triangle_state(1.0);
     let x1 = two_triangle_state(0.5);
-    assert_eq!(
-        first_time_of_impact(&mesh, &x0, &x1, &CcdParams::default()),
-        CcdResult::Safe
-    );
+    assert_eq!(first_time_of_impact(&mesh, &x0, &x1, &CcdParams::default()), CcdResult::Safe);
 }
 
 #[test]
@@ -346,10 +294,7 @@ fn legitimate_fold_step_does_not_self_collide() {
     let mesh = collision_mesh(&cp);
     let x0 = &traj.frames[traj.frames.len() / 2].positions;
     let x1 = &traj.frames[traj.frames.len() / 2 + 1].positions;
-    assert_eq!(
-        first_time_of_impact(&mesh, x0, x1, &CcdParams::default()),
-        CcdResult::Safe
-    );
+    assert_eq!(first_time_of_impact(&mesh, x0, x1, &CcdParams::default()), CcdResult::Safe);
 }
 
 // =========================================================================
@@ -398,7 +343,9 @@ fn brute_candidates(
     for i in 0..mesh.edges.len() {
         for j in (i + 1)..mesh.edges.len() {
             let (e1, e2) = (mesh.edges[i], mesh.edges[j]);
-            if !(e1.contains(&e2[0]) || e1.contains(&e2[1])) && brute_overlap(&edge_boxes[i], &edge_boxes[j]) {
+            if !(e1.contains(&e2[0]) || e1.contains(&e2[1]))
+                && brute_overlap(&edge_boxes[i], &edge_boxes[j])
+            {
                 ee.push((i, j));
             }
         }
@@ -483,19 +430,12 @@ fn folded_grid(n: usize) -> (engine::ccd::CollisionMesh, Vec<Point3<f64>>, Vec<P
             })
         })
         .collect();
-    let cp = CreasePattern {
-        vertices,
-        creases,
-        faces,
-    };
+    let cp = CreasePattern { vertices, creases, faces };
     let mesh = collision_mesh(&cp);
     // PLANO -> ACORDEON, en cerrado: las filas se juntan y suben y bajan
     // alternandose, asi que las capas quedan casi tocandose.
-    let x0: Vec<Point3<f64>> = cp
-        .vertices
-        .iter()
-        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
-        .collect();
+    let x0: Vec<Point3<f64>> =
+        cp.vertices.iter().map(|v| Point3::new(v.position.x, v.position.y, 0.0)).collect();
     let x1: Vec<Point3<f64>> = (0..=n)
         .flat_map(|i| {
             (0..=n).map(move |j| {
@@ -570,4 +510,3 @@ fn the_tree_shape_is_decided_once_and_does_not_follow_the_fold() {
     assert_eq!(a_vf, b_vf, "los pares VF cambian entre llamadas identicas");
     assert_eq!(a_ee, b_ee, "los pares EE cambian entre llamadas identicas");
 }
-

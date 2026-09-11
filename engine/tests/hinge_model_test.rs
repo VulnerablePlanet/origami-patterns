@@ -110,11 +110,8 @@ fn the_degree_six_incenter_is_flat_foldable_for_any_triangle() {
             total.to_degrees()
         );
 
-        let alternating: f64 = s
-            .iter()
-            .enumerate()
-            .map(|(k, v)| if k % 2 == 0 { *v } else { -*v })
-            .sum();
+        let alternating: f64 =
+            s.iter().enumerate().map(|(k, v)| if k % 2 == 0 { *v } else { -*v }).sum();
         assert!(
             alternating.abs() < 1e-12,
             "{name}: Kawasaki debe salir EXACTO, la suma alterna vale {alternating:e}"
@@ -169,11 +166,7 @@ fn the_meeting_node_of_a_triangle_is_where_its_three_hinges_converge() {
     // Estrella de tres puntas: el centro es el nodo 3.
     let tree = Tree::new(
         4,
-        &[
-            TreeEdge::new(3, 0, 1.0),
-            TreeEdge::new(3, 1, 1.0),
-            TreeEdge::new(3, 2, 1.0),
-        ],
+        &[TreeEdge::new(3, 0, 1.0), TreeEdge::new(3, 1, 1.0), TreeEdge::new(3, 2, 1.0)],
     )
     .expect("arbol valido");
 
@@ -220,10 +213,7 @@ fn planar_accepts_collinear_creases_of_different_assignment_that_only_touch() {
 
     let partida = planarize(
         2.0,
-        &[
-            Segment::mountain((0.0, 0.0), (1.0, 1.0)),
-            Segment::valley((1.0, 1.0), (2.0, 2.0)),
-        ],
+        &[Segment::mountain((0.0, 0.0), (1.0, 1.0)), Segment::valley((1.0, 1.0), (2.0, 2.0))],
     )
     .expect("una diagonal partida en montaña y valle es un dibujo legitimo");
     assert_eq!(partida.faces.len(), 2, "la diagonal parte el papel en dos");
@@ -232,10 +222,7 @@ fn planar_accepts_collinear_creases_of_different_assignment_that_only_touch() {
     // no es un solape, y `planar` no lo confunde.
     let iguales = planarize(
         2.0,
-        &[
-            Segment::mountain((0.0, 0.0), (1.0, 1.0)),
-            Segment::mountain((1.0, 1.0), (2.0, 2.0)),
-        ],
+        &[Segment::mountain((0.0, 0.0), (1.0, 1.0)), Segment::mountain((1.0, 1.0), (2.0, 2.0))],
     )
     .expect("dos mitades del mismo color, obviamente valido");
     assert_eq!(
@@ -256,11 +243,7 @@ fn planar_accepts_collinear_creases_of_different_assignment_that_only_touch() {
 fn the_degree_four_ear_also_folds_which_is_why_the_error_was_invisible() {
     for (name, a, b, c) in triangles() {
         let i = incenter(a, b, c);
-        for (side, p) in [
-            ("BC", foot(i, b, c)),
-            ("CA", foot(i, c, a)),
-            ("AB", foot(i, a, b)),
-        ] {
+        for (side, p) in [("BC", foot(i, b, c)), ("CA", foot(i, c, a)), ("AB", foot(i, a, b))] {
             let s = sectors(i, &[a, b, c, p]);
             assert_eq!(s.len(), 4, "{name}/{side}: tres crestas mas UNA oreja");
             let count = count_flat_foldable_assignments(&s, TOL).expect("grado 4");

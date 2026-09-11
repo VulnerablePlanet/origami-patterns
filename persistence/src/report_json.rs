@@ -52,9 +52,7 @@ fn flat_fold_violation_json(v: &FlatFoldViolation) -> Value {
         FlatFoldViolationKind::DegreeNotFoldable { .. } => "degree_not_foldable",
         FlatFoldViolationKind::Kawasaki { .. } => "kawasaki",
         FlatFoldViolationKind::BigLittleBig { .. } => "big_little_big",
-        FlatFoldViolationKind::GeneralizedBigLittleBig { .. } => {
-            "generalized_big_little_big"
-        }
+        FlatFoldViolationKind::GeneralizedBigLittleBig { .. } => "generalized_big_little_big",
         FlatFoldViolationKind::CrimpStuck { .. } => "crimp_stuck",
     };
     match v.kind {

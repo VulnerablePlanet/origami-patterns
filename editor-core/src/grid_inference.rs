@@ -68,10 +68,10 @@ fn continued_fraction_denominator(value: f64) -> Option<u32> {
             break;
         }
         let a_u = a as u64;
-        let (Some(h_next), Some(k_next)) =
-            (a_u.checked_mul(h_curr).and_then(|v| v.checked_add(h_prev)),
-             a_u.checked_mul(k_curr).and_then(|v| v.checked_add(k_prev)))
-        else {
+        let (Some(h_next), Some(k_next)) = (
+            a_u.checked_mul(h_curr).and_then(|v| v.checked_add(h_prev)),
+            a_u.checked_mul(k_curr).and_then(|v| v.checked_add(k_prev)),
+        ) else {
             break;
         };
         if k_next == 0 || k_next > MAX_DENOMINATOR as u64 {
@@ -226,11 +226,11 @@ pub fn infer_grid_families(
                 let len = (dx * dx + dy * dy).sqrt();
                 let slope_err_pos = (dy - dx).abs() / len; // pendiente +1
                 let slope_err_neg = (dy + dx).abs() / len; // pendiente -1
-                // El desplazamiento (`x - y` a pendiente +1, `x + y` a
-                // pendiente -1) es constante a lo largo de la recta; se
-                // normaliza al lado mayor y se envuelve a `[0,1)` —
-                // `rem_euclid` trata igual el desplazamiento negativo (una
-                // recta a pendiente +1 puede cruzar bajo el origen).
+                                                           // El desplazamiento (`x - y` a pendiente +1, `x + y` a
+                                                           // pendiente -1) es constante a lo largo de la recta; se
+                                                           // normaliza al lado mayor y se envuelve a `[0,1)` —
+                                                           // `rem_euclid` trata igual el desplazamiento negativo (una
+                                                           // recta a pendiente +1 puede cruzar bajo el origen).
                 if slope_err_pos <= GRID_TOLERANCE {
                     Some(((a.0 - a.1) / diag_size).rem_euclid(1.0))
                 } else if slope_err_neg <= GRID_TOLERANCE {

@@ -452,7 +452,8 @@ mod tests {
         let (mut d, ids) = doc_with(&[((1.0, 1.0), (2.0, 1.0))]); // longitud 1
         let cs = [Constraint::Length { element: ids[0], length: 2.0 }];
         // Fija P1: el solver estira P2 hasta longitud 2.
-        let out = solve(&mut d, &cs, &[PointRef::new(ids[0], EndpointRef::P1)], &SolverConfig::default());
+        let out =
+            solve(&mut d, &cs, &[PointRef::new(ids[0], EndpointRef::P1)], &SolverConfig::default());
         assert!(out.converged, "debe converger: {out:?}");
         let (p1, p2) = seg(&d, ids[0]);
         assert!((p1.0 - 1.0).abs() < 1e-6 && (p1.1 - 1.0).abs() < 1e-6, "P1 fijo");
@@ -565,10 +566,8 @@ mod tests {
         // Longitud 5 pero AMBOS extremos fijos a longitud 1 → imposible.
         let (mut d, ids) = doc_with(&[((1.0, 1.0), (2.0, 1.0))]);
         let cs = [Constraint::Length { element: ids[0], length: 5.0 }];
-        let pinned = [
-            PointRef::new(ids[0], EndpointRef::P1),
-            PointRef::new(ids[0], EndpointRef::P2),
-        ];
+        let pinned =
+            [PointRef::new(ids[0], EndpointRef::P1), PointRef::new(ids[0], EndpointRef::P2)];
         let out = solve(&mut d, &cs, &pinned, &SolverConfig::default());
         assert!(!out.converged);
         assert_eq!(out.statuses[0], ConstraintStatus::Violated);

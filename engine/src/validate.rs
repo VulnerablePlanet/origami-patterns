@@ -101,10 +101,7 @@ pub struct ValidationReport {
 /// plano" (Big-Little-Big o crimp) son señales distintas para el pipeline
 /// generativo. Un CP que viola Maekawa viola también la etapa local; el informe
 /// lo dice dos veces a propósito.
-pub fn validate_crease_pattern(
-    cp: &CreasePattern,
-    config: &ValidationConfig,
-) -> ValidationReport {
+pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) -> ValidationReport {
     // Etapa 1: Kawasaki (Warning o fallo duro según `strict_flat_foldability`,
     // igual que Maekawa y por la MISMA razón).
     //
@@ -128,12 +125,11 @@ pub fn validate_crease_pattern(
     // del papel, rechazadas por incumplir una condición que habla de otra cosa.
     // Y no es un caso rebuscado: los patrones de origami complejo violan
     // Kawasaki continuamente, porque casi ninguno se aplana del todo.
-    let (kawasaki, kawasaki_violations) =
-        match kawasaki_check(cp, config.kawasaki_tolerance) {
-            Ok(()) => (StageStatus::Passed, Vec::new()),
-            Err(v) if config.strict_flat_foldability => (StageStatus::Failed, v),
-            Err(v) => (StageStatus::Warning, v),
-        };
+    let (kawasaki, kawasaki_violations) = match kawasaki_check(cp, config.kawasaki_tolerance) {
+        Ok(()) => (StageStatus::Passed, Vec::new()),
+        Err(v) if config.strict_flat_foldability => (StageStatus::Failed, v),
+        Err(v) => (StageStatus::Warning, v),
+    };
     if kawasaki == StageStatus::Failed {
         return ValidationReport {
             kawasaki,
@@ -237,11 +233,7 @@ pub fn validate_crease_pattern(
         .frames
         .iter()
         .any(|frame| frame_has_penetration(cp, frame, config.collision_epsilon));
-    let collision_free = if penetration {
-        StageStatus::Failed
-    } else {
-        StageStatus::Passed
-    };
+    let collision_free = if penetration { StageStatus::Failed } else { StageStatus::Passed };
 
     // Un Warning de Maekawa o de plano-plegabilidad local NO invalida
     // (ADR-0001).
@@ -268,8 +260,7 @@ pub fn validate_crease_pattern(
 /// entre ellas Möller reportaría `Touching` (legal), pero excluirlas aguas
 /// arriba evita falsos positivos numéricos en la propia bisagra.
 fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64) -> bool {
-    let triangulations: Vec<Vec<[VertexId; 3]>> =
-        cp.faces.iter().map(fan_triangulate).collect();
+    let triangulations: Vec<Vec<[VertexId; 3]>> = cp.faces.iter().map(fan_triangulate).collect();
     for i in 0..cp.faces.len() {
         for j in (i + 1)..cp.faces.len() {
             if faces_share_vertex(&cp.faces[i], &cp.faces[j]) {
@@ -279,8 +270,7 @@ fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64) ->
                 let t0 = triangle_at_frame(ta, frame);
                 for tb in &triangulations[j] {
                     let t1 = triangle_at_frame(tb, frame);
-                    if moller_intersect(&t0, &t1, epsilon) == IntersectResult::Penetrating
-                    {
+                    if moller_intersect(&t0, &t1, epsilon) == IntersectResult::Penetrating {
                         return true;
                     }
                 }
@@ -299,9 +289,7 @@ fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64) ->
 /// helper común (ear clipping) a `cp.rs`.
 fn fan_triangulate(face: &Face) -> Vec<[VertexId; 3]> {
     let v = &face.vertices;
-    (1..v.len().saturating_sub(1))
-        .map(|i| [v[0], v[i], v[i + 1]])
-        .collect()
+    (1..v.len().saturating_sub(1)).map(|i| [v[0], v[i], v[i + 1]]).collect()
 }
 
 fn faces_share_vertex(a: &Face, b: &Face) -> bool {
@@ -309,9 +297,5 @@ fn faces_share_vertex(a: &Face, b: &Face) -> bool {
 }
 
 fn triangle_at_frame(tri: &[VertexId; 3], frame: &FoldFrame) -> Triangle3 {
-    [
-        frame.positions[tri[0]],
-        frame.positions[tri[1]],
-        frame.positions[tri[2]],
-    ]
+    [frame.positions[tri[0]], frame.positions[tri[1]], frame.positions[tri[2]]]
 }

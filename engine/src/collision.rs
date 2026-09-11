@@ -111,11 +111,7 @@ fn unit_normal(t: &Triangle3) -> Option<Vector3<f64>> {
 }
 
 fn plane_distances(t: &Triangle3, origin: &Point3<f64>, unit_n: &Vector3<f64>) -> [f64; 3] {
-    [
-        unit_n.dot(&(t[0] - origin)),
-        unit_n.dot(&(t[1] - origin)),
-        unit_n.dot(&(t[2] - origin)),
-    ]
+    [unit_n.dot(&(t[0] - origin)), unit_n.dot(&(t[1] - origin)), unit_n.dot(&(t[2] - origin))]
 }
 
 // ---------------------------------------------------------------------------
@@ -187,10 +183,8 @@ fn touch_case(
 ) -> IntersectResult {
     let axis = dominant_axis(n_other);
     let tri2 = project_ccw(other, axis);
-    let contacts: Vec<Vector2<f64>> = (0..3)
-        .filter(|&i| d[i].abs() <= eps)
-        .map(|i| project_point(&toucher[i], axis))
-        .collect();
+    let contacts: Vec<Vector2<f64>> =
+        (0..3).filter(|&i| d[i].abs() <= eps).map(|i| project_point(&toucher[i], axis)).collect();
     let touching = match contacts.len() {
         1 => point_in_tri_closed(&contacts[0], &tri2, eps),
         2 => {
@@ -213,12 +207,7 @@ fn touch_case(
 // Caso coplanar (proyección 2D sobre el eje dominante de la normal)
 // ---------------------------------------------------------------------------
 
-fn coplanar_case(
-    t0: &Triangle3,
-    t1: &Triangle3,
-    n0: &Vector3<f64>,
-    eps: f64,
-) -> IntersectResult {
+fn coplanar_case(t0: &Triangle3, t1: &Triangle3, n0: &Vector3<f64>, eps: f64) -> IntersectResult {
     let axis = dominant_axis(n0);
     let a = project_ccw(t0, axis);
     let b = project_ccw(t1, axis);
@@ -278,11 +267,8 @@ fn project_point(p: &Point3<f64>, axis: usize) -> Vector2<f64> {
 /// Proyecta a 2D garantizando orientación antihoraria (necesaria para que
 /// los predicados de orientación tengan signo consistente).
 fn project_ccw(t: &Triangle3, axis: usize) -> [Vector2<f64>; 3] {
-    let mut q = [
-        project_point(&t[0], axis),
-        project_point(&t[1], axis),
-        project_point(&t[2], axis),
-    ];
+    let mut q =
+        [project_point(&t[0], axis), project_point(&t[1], axis), project_point(&t[2], axis)];
     if orient(&q[0], &q[1], &q[2]) < 0.0 {
         q.swap(1, 2);
     }

@@ -155,22 +155,66 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Deshacer (Ctrl+Z)", action: UiAction::Undo, surface: Surface::Toolbar },
     ButtonSpec { label: "Rehacer (Ctrl+Y)", action: UiAction::Redo, surface: Surface::Toolbar },
     // Barra compacta: el flujo principal del editor, siempre a la mano.
-    ButtonSpec { label: "Editor 2D/3D (E)", action: UiAction::ToggleEditor, surface: Surface::Toolbar },
-    ButtonSpec { label: "Seleccionar (S)", action: UiAction::ToolSelect, surface: Surface::EditorPanel },
+    ButtonSpec {
+        label: "Editor 2D/3D (E)",
+        action: UiAction::ToggleEditor,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec {
+        label: "Seleccionar (S)",
+        action: UiAction::ToolSelect,
+        surface: Surface::EditorPanel,
+    },
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Arbol (T)", action: UiAction::StageTree, surface: Surface::EditorPanel },
-    ButtonSpec { label: "Patron (P)", action: UiAction::StagePattern, surface: Surface::EditorPanel },
-    ButtonSpec { label: "Generar patron (Shift+T)", action: UiAction::DesignFromTree, surface: Surface::EditorPanel },
-    ButtonSpec { label: "Simular en 3D (Enter)", action: UiAction::BuildFromSketch, surface: Surface::Toolbar },
-    ButtonSpec { label: "Plegar fisica (F6)", action: UiAction::FoldPhysics, surface: Surface::Toolbar },
-    ButtonSpec { label: "Editar patron (Ctrl+E)", action: UiAction::EditCurrentPattern, surface: Surface::Toolbar },
-    ButtonSpec { label: "Plegar/Pausar (Espacio)", action: UiAction::ToggleFoldPlayback, surface: Surface::Toolbar },
-    ButtonSpec { label: "Reiniciar fisica (F5)", action: UiAction::SimulatePhysics, surface: Surface::Toolbar },
+    ButtonSpec {
+        label: "Patron (P)",
+        action: UiAction::StagePattern,
+        surface: Surface::EditorPanel,
+    },
+    ButtonSpec {
+        label: "Generar patron (Shift+T)",
+        action: UiAction::DesignFromTree,
+        surface: Surface::EditorPanel,
+    },
+    ButtonSpec {
+        label: "Simular en 3D (Enter)",
+        action: UiAction::BuildFromSketch,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec {
+        label: "Plegar fisica (F6)",
+        action: UiAction::FoldPhysics,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec {
+        label: "Editar patron (Ctrl+E)",
+        action: UiAction::EditCurrentPattern,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec {
+        label: "Plegar/Pausar (Espacio)",
+        action: UiAction::ToggleFoldPlayback,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec {
+        label: "Reiniciar fisica (F5)",
+        action: UiAction::SimulatePhysics,
+        surface: Surface::Toolbar,
+    },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate, surface: Surface::Ia },
-    ButtonSpec { label: "< Candidato (RePag)", action: UiAction::CandidatePrev, surface: Surface::Ia },
-    ButtonSpec { label: "Candidato > (AvPag)", action: UiAction::CandidateNext, surface: Surface::Ia },
+    ButtonSpec {
+        label: "< Candidato (RePag)",
+        action: UiAction::CandidatePrev,
+        surface: Surface::Ia,
+    },
+    ButtonSpec {
+        label: "Candidato > (AvPag)",
+        action: UiAction::CandidateNext,
+        surface: Surface::Ia,
+    },
     ButtonSpec { label: "Domo (1)", action: UiAction::LoadDome, surface: Surface::Ia },
     ButtonSpec { label: "Puente (2)", action: UiAction::LoadBridge, surface: Surface::Ia },
     // Menú Ayuda.
@@ -434,20 +478,42 @@ mod tests {
     fn help_covers_all_shortcuts() {
         let joined = HELP_LINES.join("\n");
         for needle in [
-            "G", "RePag", "AvPag", "1 / 2", "Espacio", "Tab", "Izq/Der", "Ctrl+Z", "F1/F2/F3",
-            "H", "Blender", "Maya", "CAD", "Rueda", "Ctrl+Rueda",
+            "G",
+            "RePag",
+            "AvPag",
+            "1 / 2",
+            "Espacio",
+            "Tab",
+            "Izq/Der",
+            "Ctrl+Z",
+            "F1/F2/F3",
+            "H",
+            "Blender",
+            "Maya",
+            "CAD",
+            "Rueda",
+            "Ctrl+Rueda",
             // Modo editor 2D (4.1).
-            "E ", "M / V", "Enter", "BDer", "montana",
+            "E ",
+            "M / V",
+            "Enter",
+            "BDer",
+            "montana",
             // Navegación 3D (5.8): el arrastre izquierdo GIRA, Shift traslada y
             // el click selecciona. Ya no se busca "P " ni "manita": la
             // herramienta mano se retiró porque paneaba (traslación) cuando lo
             // que se pedía era girar en 3D, y encima detrás de un modo. Lo que
             // la ayuda DEBE explicar ahora es cómo un mismo botón hace las dos
             // cosas sin modo, que es lo único no evidente del esquema nuevo.
-            "GIRA", "Shift+BIzq", "CLICK BIzq", "Ctrl+click",
+            "GIRA",
+            "Shift+BIzq",
+            "CLICK BIzq",
+            "Ctrl+click",
             // Validación en vivo (4.2): el overlay y su límite honesto deben
             // estar explicados en la ayuda.
-            "Kawasaki", "Maekawa", "1-GDL",
+            "Kawasaki",
+            "Maekawa",
+            "1-GDL",
         ] {
             assert!(joined.contains(needle), "falta {needle:?} en la ayuda");
         }

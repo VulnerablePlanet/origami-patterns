@@ -64,9 +64,7 @@ impl EditorView {
 
     fn clamp(mut self, paper_extent: (f64, f64)) -> Self {
         let side = paper_extent.0.max(paper_extent.1);
-        self.half_extent = self
-            .half_extent
-            .clamp(side * MIN_HALF_RATIO, side * MAX_HALF_RATIO);
+        self.half_extent = self.half_extent.clamp(side * MIN_HALF_RATIO, side * MAX_HALF_RATIO);
         self.center.0 = self.center.0.clamp(0.0, paper_extent.0);
         self.center.1 = self.center.1.clamp(0.0, paper_extent.1);
         self
@@ -76,16 +74,13 @@ impl EditorView {
     /// (`factor` < 1 acerca). Cursor no finito ⇒ zoom al centro.
     pub fn zoom_at(self, cursor: (f64, f64), factor: f64, paper_extent: (f64, f64)) -> Self {
         let factor = if factor.is_finite() && factor > 0.0 { factor } else { 1.0 };
-        let cursor = if cursor.0.is_finite() && cursor.1.is_finite() {
-            cursor
-        } else {
-            self.center
-        };
+        let cursor =
+            if cursor.0.is_finite() && cursor.1.is_finite() { cursor } else { self.center };
         // Nuevo semilado primero: si el clamp lo frena, el centro se deriva
         // del factor REALMENTE aplicado (el cursor sigue quieto de verdad).
         let side = paper_extent.0.max(paper_extent.1);
-        let new_half = (self.half_extent * factor)
-            .clamp(side * MIN_HALF_RATIO, side * MAX_HALF_RATIO);
+        let new_half =
+            (self.half_extent * factor).clamp(side * MIN_HALF_RATIO, side * MAX_HALF_RATIO);
         let applied = new_half / self.half_extent;
         EditorView {
             center: (
@@ -150,11 +145,7 @@ mod tests {
         let half = PAPER.0.max(PAPER.1) * 0.5;
         assert!((v.half_extent - half * RESET_MARGIN).abs() < 1e-12);
         assert!(v.half_extent >= half, "el papel entero cabe en la vista");
-        assert!(
-            v.half_extent < half * 1.05,
-            "sin aire de sobra: {} vs {half}",
-            v.half_extent
-        );
+        assert!(v.half_extent < half * 1.05, "sin aire de sobra: {} vs {half}", v.half_extent);
     }
 
     /// GARANTIZA el invariante del zoom al cursor: el punto del papel bajo
@@ -317,9 +308,6 @@ mod tests {
             h.push(c);
             pico = pico.max((c - (agarre - offset)).abs());
         }
-        assert!(
-            pico > 0.5,
-            "el esquema de re-anclaje con retraso 2 DEBE oscilar; pico {pico}"
-        );
+        assert!(pico > 0.5, "el esquema de re-anclaje con retraso 2 DEBE oscilar; pico {pico}");
     }
 }

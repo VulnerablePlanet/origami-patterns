@@ -184,10 +184,8 @@ mod tests {
     #[test]
     fn rectangular_paper_keeps_its_aspect_in_millimetres() {
         let d = EditorDocument::with_rect_paper(4.0, 2.0, 8).unwrap();
-        let svg = to_svg_with_options(
-            &d,
-            &SvgOptions { long_side_mm: 100.0, ..SvgOptions::default() },
-        );
+        let svg =
+            to_svg_with_options(&d, &SvgOptions { long_side_mm: 100.0, ..SvgOptions::default() });
         assert!(svg.contains("width=\"100.000mm\""), "el lado mayor manda");
         assert!(svg.contains("height=\"50.000mm\""), "proporcion 2:1 conservada");
     }

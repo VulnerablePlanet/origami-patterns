@@ -118,11 +118,9 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
         return;
     };
     let mut open = true;
-    egui::Window::new(kind.title())
-        .open(&mut open)
-        .resizable(false)
-        .collapsible(false)
-        .show(ctx, |ui| {
+    egui::Window::new(kind.title()).open(&mut open).resizable(false).collapsible(false).show(
+        ctx,
+        |ui| {
             let p = &mut generator.params;
             match kind {
                 GeneratorKind::Miura => {
@@ -130,11 +128,15 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                     grid_row(ui, "Filas", &mut p.miura_rows, 2, 4);
                     ui.horizontal(|ui| {
                         ui.label("β base");
-                        ui.add(egui::DragValue::new(&mut p.beta_base).speed(0.01).range(1.05..=1.48));
+                        ui.add(
+                            egui::DragValue::new(&mut p.beta_base).speed(0.01).range(1.05..=1.48),
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label("ρ conductor");
-                        ui.add(egui::DragValue::new(&mut p.rho_drive).speed(0.01).range(0.35..=1.30));
+                        ui.add(
+                            egui::DragValue::new(&mut p.rho_drive).speed(0.01).range(0.35..=1.30),
+                        );
                     });
                     ui.horizontal(|ui| {
                         ui.label("Escala");
@@ -147,7 +149,9 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                     u32_row(ui, "Altura", &mut p.acc_height, 1, 16);
                     ui.horizontal(|ui| {
                         ui.label("Paso");
-                        ui.add(egui::DragValue::new(&mut p.acc_pitch).speed(0.01).range(0.05..=2.0));
+                        ui.add(
+                            egui::DragValue::new(&mut p.acc_pitch).speed(0.01).range(0.05..=2.0),
+                        );
                     });
                 }
                 GeneratorKind::TreeStar => {
@@ -165,7 +169,9 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                     });
                     ui.horizontal(|ui| {
                         ui.label("Papel");
-                        ui.add(egui::DragValue::new(&mut p.design_paper).speed(0.05).range(1.0..=8.0));
+                        ui.add(
+                            egui::DragValue::new(&mut p.design_paper).speed(0.05).range(1.0..=8.0),
+                        );
                     });
                     ui.weak("El empaquetado busca donde van las puntas.");
                     ui.weak("La escala resultante es una COTA INFERIOR del optimo.");
@@ -197,7 +203,8 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                 ui.separator();
                 ui.colored_label(egui::Color32::from_rgb(230, 120, 60), &generator.status);
             }
-        });
+        },
+    );
     if !open {
         generator.open = None;
         generator.status.clear();

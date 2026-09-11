@@ -47,12 +47,7 @@ fn cp_de(
 fn miuras() -> Vec<(String, CreasePattern)> {
     [(2, 2), (3, 3), (4, 4)]
         .iter()
-        .map(|&(c, r)| {
-            (
-                format!("miura {c}×{r}"),
-                cp_de(generators::miura(c, r, 0.7, 0.5, 0.3)),
-            )
-        })
+        .map(|&(c, r)| (format!("miura {c}×{r}"), cp_de(generators::miura(c, r, 0.7, 0.5, 0.3))))
         .collect()
 }
 
@@ -140,9 +135,12 @@ fn los_pliegues_van_en_el_sentido_dibujado() {
 #[test]
 fn el_visor_los_pliega_por_el_camino_rigido() {
     for (nombre, cp) in miuras() {
-        let s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .expect("la sesión arranca");
+        let s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("la sesión arranca");
         // El camino rígido deja la trayectoria lista al construir; el de física
         // la va calculando a trozos.
         assert!(
@@ -176,9 +174,12 @@ fn el_waterbomb_cae_a_fisica_por_un_motivo_con_nombre() {
             "el waterbomb {celdas}×{celdas} debe tener cruces de rectas; si esto falla, \
              el motivo por el que no pliega rígido ha cambiado y hay que volver a medirlo"
         );
-        let s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .expect("la sesión arranca");
+        let s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("la sesión arranca");
         assert!(
             !s.trajectory_is_ready(),
             "el waterbomb {celdas}×{celdas} tiene {} cruces de rectas y aun así encontró \

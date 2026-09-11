@@ -34,11 +34,7 @@ const EPS: f64 = 1e-9;
 /// Configuración de proptest determinista: número de casos explícito y sin
 /// persistencia de regresiones en disco (mantiene el worktree limpio).
 fn cfg(cases: u32) -> ProptestConfig {
-    ProptestConfig {
-        cases,
-        failure_persistence: None,
-        ..ProptestConfig::default()
-    }
+    ProptestConfig { cases, failure_persistence: None, ..ProptestConfig::default() }
 }
 
 // ===========================================================================
@@ -49,28 +45,13 @@ fn cfg(cases: u32) -> ProptestConfig {
 /// direcciones angulares `dirs` (radianes), cada una con su asignación. No se
 /// añaden caras: suficiente para Kawasaki y Maekawa.
 fn star_cp(dirs: &[f64], assignments: &[CreaseAssignment]) -> CreasePattern {
-    let mut vertices = vec![Vertex {
-        position: Point2::new(0.0, 0.0),
-        is_boundary: false,
-    }];
+    let mut vertices = vec![Vertex { position: Point2::new(0.0, 0.0), is_boundary: false }];
     let mut creases = Vec::with_capacity(dirs.len());
     for (i, (&a, &assignment)) in dirs.iter().zip(assignments).enumerate() {
-        vertices.push(Vertex {
-            position: Point2::new(a.cos(), a.sin()),
-            is_boundary: true,
-        });
-        creases.push(Crease {
-            v0: 0,
-            v1: i + 1,
-            assignment,
-            target_fold_angle: 0.0,
-        });
+        vertices.push(Vertex { position: Point2::new(a.cos(), a.sin()), is_boundary: true });
+        creases.push(Crease { v0: 0, v1: i + 1, assignment, target_fold_angle: 0.0 });
     }
-    CreasePattern {
-        vertices,
-        creases,
-        faces: Vec::new(),
-    }
+    CreasePattern { vertices, creases, faces: Vec::new() }
 }
 
 /// Direcciones de crease (ángulos acumulados) a partir de los ángulos
@@ -158,10 +139,7 @@ fn miura_vertex_cp(beta: f64, targets: [f64; 4]) -> CreasePattern {
 fn flat_foldable_sectors() -> impl Strategy<Value = Vec<f64>> {
     (2usize..=5)
         .prop_flat_map(|k| {
-            (
-                prop::collection::vec(0.15f64..1.0, k),
-                prop::collection::vec(0.15f64..1.0, k),
-            )
+            (prop::collection::vec(0.15f64..1.0, k), prop::collection::vec(0.15f64..1.0, k))
         })
         .prop_map(|(odd_w, even_w)| {
             let sum_odd: f64 = odd_w.iter().sum();
@@ -271,11 +249,7 @@ fn non_degenerate(t: &Triangle3) -> bool {
 }
 
 fn apply_rigid(t: &Triangle3, r: &Rotation3<f64>, translation: &Vector3<f64>) -> Triangle3 {
-    [
-        r * t[0] + translation,
-        r * t[1] + translation,
-        r * t[2] + translation,
-    ]
+    [r * t[0] + translation, r * t[1] + translation, r * t[2] + translation]
 }
 
 /// Triángulo con las tres coordenadas en un cubo O(1) arbitrario.

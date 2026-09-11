@@ -280,7 +280,8 @@ mod tests {
         }
         // El mismo contrato para la cámara.
         let a = OrbitState { yaw: 0.7, pitch: -0.4, distance: 6.0, ..OrbitState::default() };
-        let b = OrbitState { yaw: 0.0, pitch: TOP_DOWN_PITCH, distance: 4.0, ..OrbitState::default() };
+        let b =
+            OrbitState { yaw: 0.0, pitch: TOP_DOWN_PITCH, distance: 4.0, ..OrbitState::default() };
         assert_eq!(blend_orbit(&a, &b, 0.0), a, "la cámara 3D se restaura bit a bit");
         assert_eq!(blend_orbit(&a, &b, 1.0), b);
     }
@@ -442,7 +443,14 @@ mod tests {
     /// yaw con el que se venía orbitando en 3D — el editor es CAD, no visor.
     #[test]
     fn editor_orbit_is_axis_aligned_and_top_down() {
-        let orbit = editor_top_down_orbit(Vec3::new(1.0, 0.0, 1.0), 1.1, 0.0, FOV, 16.0 / 9.0, FreeArea::default());
+        let orbit = editor_top_down_orbit(
+            Vec3::new(1.0, 0.0, 1.0),
+            1.1,
+            0.0,
+            FOV,
+            16.0 / 9.0,
+            FreeArea::default(),
+        );
         assert_eq!(orbit.yaw, 0.0, "por defecto el papel no sale girado");
         assert_eq!(orbit.pitch, TOP_DOWN_PITCH, "vista cenital, ahora perpendicular EXACTA");
         assert!(orbit.eye().y > 0.0, "la cámara mira desde arriba");

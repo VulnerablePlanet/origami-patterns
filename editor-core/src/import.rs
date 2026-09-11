@@ -204,10 +204,7 @@ pub fn document_from_crease_pattern_with(
         };
         // La capa recién creada nunca está bloqueada; degenerados no existen
         // en un CP bien formado (CpError los rechaza al cargar).
-        debug_assert!(
-            matches!(result, Ok(Some(_))),
-            "crease degenerada en un CP bien formado"
-        );
+        debug_assert!(matches!(result, Ok(Some(_))), "crease degenerada en un CP bien formado");
     }
     Ok(ImportOutcome { document: doc, notes })
 }
@@ -477,10 +474,7 @@ mod tests {
         let d = document_from_crease_pattern(&cp, 8).expect("importa trasladado");
         assert_eq!(*d.paper(), Paper::Square { size: 2.0 }, "8 tramos de borde → 4 esquinas");
         assert_eq!(d.len(), 4, "solo los 4 medios trazos de la cruz");
-        assert!(d
-            .elements()
-            .iter()
-            .all(|e| matches!(e.kind, ElementKind::Crease { .. })));
+        assert!(d.elements().iter().all(|e| matches!(e.kind, ElementKind::Crease { .. })));
     }
 
     /// GARANTIZA (papel poligonal): un CP con borde en L (cóncavo, 6 esquinas)
@@ -490,11 +484,8 @@ mod tests {
     #[test]
     fn concave_polygon_paper_roundtrips() {
         let border = [(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
-        let segments = [Segment {
-            p1: (0.0, 0.0),
-            p2: (1.0, 1.0),
-            assignment: SegmentAssignment::Mountain,
-        }];
+        let segments =
+            [Segment { p1: (0.0, 0.0), p2: (1.0, 1.0), assignment: SegmentAssignment::Mountain }];
         let cp1 = planarize_with_border(&border, &segments).expect("la L planariza");
         let d = document_from_crease_pattern(&cp1, 8).expect("importa la L");
         assert!(matches!(d.paper(), Paper::Polygon { outline } if outline.len() == 6));
@@ -609,7 +600,10 @@ mod tests {
         d1.add_crease((0.0, 1.0), (1.0, 1.0), SegmentAssignment::Cut).unwrap().unwrap();
         let cp1 = d1.to_crease_pattern().expect("el libro con ranura planariza");
         assert_eq!(
-            cp1.creases.iter().filter(|c| c.assignment == engine::cp::CreaseAssignment::Cut).count(),
+            cp1.creases
+                .iter()
+                .filter(|c| c.assignment == engine::cp::CreaseAssignment::Cut)
+                .count(),
             2,
             "la cirugía emitió dos labios"
         );
@@ -718,11 +712,8 @@ mod tests {
         let empty = CreasePattern { vertices: vec![], creases: vec![], faces: vec![] };
         assert_eq!(document_from_crease_pattern(&empty, 8), Err(ImportError::EmptyPattern));
 
-        let segments = [Segment {
-            p1: (0.0, 0.0),
-            p2: (2.0, 2.0),
-            assignment: SegmentAssignment::Mountain,
-        }];
+        let segments =
+            [Segment { p1: (0.0, 0.0), p2: (2.0, 2.0), assignment: SegmentAssignment::Mountain }];
         let mut cp = planarize(2.0, &segments).unwrap();
         cp.vertices[0].position.x = f64::NAN;
         assert!(matches!(

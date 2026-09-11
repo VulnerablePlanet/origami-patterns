@@ -37,17 +37,11 @@ fn p(x: f64, y: f64, z: f64) -> Point3<f64> {
 /// CP de dos triángulos independientes (dos papeles sueltos), la geometría
 /// mínima donde el contacto entre capas tiene sentido.
 fn two_triangle_cp() -> CreasePattern {
-    let vtx = || Vertex {
-        position: Point2::new(0.0, 0.0),
-        is_boundary: true,
-    };
+    let vtx = || Vertex { position: Point2::new(0.0, 0.0), is_boundary: true };
     CreasePattern {
         vertices: (0..6).map(|_| vtx()).collect(),
         creases: vec![],
-        faces: vec![
-            Face { vertices: vec![0, 1, 2] },
-            Face { vertices: vec![3, 4, 5] },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
     }
 }
 
@@ -222,11 +216,7 @@ fn braking_on_one_contact_does_not_freeze_the_rest_of_the_sheet() {
     let mesh = collision_mesh(&cp);
     let lejos = 50.0;
     let mut posiciones = two_triangle_positions(1.0);
-    posiciones.extend([
-        p(lejos, 0.0, 0.0),
-        p(lejos + 1.0, 0.0, 0.0),
-        p(lejos, 1.0, 0.0),
-    ]);
+    posiciones.extend([p(lejos, 0.0, 0.0), p(lejos + 1.0, 0.0, 0.0), p(lejos, 1.0, 0.0)]);
     let mut state = state_with(posiciones.clone());
     let marcha = Vector3::new(0.0, 0.0, 1.0);
     for v in state.velocities.iter_mut() {
@@ -260,9 +250,12 @@ fn braking_on_one_contact_does_not_freeze_the_rest_of_the_sheet() {
 fn no_trajectory_frame_self_intersects() {
     for (nombre, json) in [("non_rigid", NON_RIGID), ("miura_3x3", MIURA_3X3)] {
         let cp = CreasePattern::from_json_str(json).unwrap();
-        let mut sess =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut sess = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         while !sess.trajectory_is_ready() {
             sess.step();
         }

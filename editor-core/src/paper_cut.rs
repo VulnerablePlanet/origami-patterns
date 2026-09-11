@@ -48,10 +48,9 @@ impl std::fmt::Display for CutError {
             CutError::NotBorderToBorder => {
                 write!(f, "el corte no atraviesa el papel de borde a borde")
             }
-            CutError::MultiplePieces { crossings } => write!(
-                f,
-                "el corte parte el papel en más de dos trozos ({crossings} cruces)"
-            ),
+            CutError::MultiplePieces { crossings } => {
+                write!(f, "el corte parte el papel en más de dos trozos ({crossings} cruces)")
+            }
             CutError::DegenerateResult => write!(f, "el corte no deja dos trozos con área"),
             CutError::InvalidOutline => write!(f, "contorno de papel inválido"),
         }
@@ -265,10 +264,7 @@ pub fn clip_segment(outline: &[Point], a: Point, b: Point) -> Option<(Point, Poi
     let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
     // Tolerancia relativa al tamaño del papel: un trazo apoyado EN el borde
     // pertenece al papel y no debe desaparecer por un error de redondeo.
-    let escala = outline
-        .iter()
-        .fold(0.0_f64, |m, p| m.max(p.0.abs()).max(p.1.abs()))
-        .max(1.0);
+    let escala = outline.iter().fold(0.0_f64, |m, p| m.max(p.0.abs()).max(p.1.abs())).max(1.0);
     let eps = escala * 1e-9;
     for i in 0..outline.len() {
         let p = outline[i];

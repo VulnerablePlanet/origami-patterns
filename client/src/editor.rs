@@ -39,12 +39,7 @@ pub fn paper_point_to_render(p: (f64, f64)) -> Vec3 {
 /// encuadrar la cámara cenital del modo editor con `top_down_orbit`).
 pub fn paper_corners_layout(paper_size: f64) -> [Vec3; 4] {
     let s = paper_size as f32;
-    [
-        Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(s, 0.0, 0.0),
-        Vec3::new(s, 0.0, s),
-        Vec3::new(0.0, 0.0, s),
-    ]
+    [Vec3::new(0.0, 0.0, 0.0), Vec3::new(s, 0.0, 0.0), Vec3::new(s, 0.0, s), Vec3::new(0.0, 0.0, s)]
 }
 
 /// Pares (inicio, fin) de las líneas INTERIORES de la rejilla de snap en
@@ -109,10 +104,7 @@ pub fn grid_diagonals_layout_extent(extent: (f64, f64), step: f64) -> Vec<(Vec3,
             return None;
         }
         let y = |x: f64| if sign > 0.0 { x + c } else { -x + c };
-        Some((
-            Vec3::new(lo as f32, 0.0, y(lo) as f32),
-            Vec3::new(hi as f32, 0.0, y(hi) as f32),
-        ))
+        Some((Vec3::new(lo as f32, 0.0, y(lo) as f32), Vec3::new(hi as f32, 0.0, y(hi) as f32)))
     };
     // c = m·step para cada familia (rango que cubre el rectángulo).
     let m_lo = (-w / step).floor() as i64;
@@ -166,22 +158,21 @@ impl BuildFeedback {
     }
 }
 
-
-
 /// Punto del TIRADOR DE ROTACIÓN en coordenadas de papel: la esquina superior
 /// derecha del papel, separada hacia AFUERA por la diagonal.
 ///
 /// Va fuera de la hoja a propósito (no tapa el dibujo) y se separa en función de
 /// la semiextensión de la VISTA, así que conserva su tamaño aparente con
 /// cualquier zoom. Es puro: la posición solo depende del papel y del zoom.
-pub fn rotate_handle_point(paper_extent: (f64, f64), view_half_extent: f64, gap: f64) -> (f64, f64) {
+pub fn rotate_handle_point(
+    paper_extent: (f64, f64),
+    view_half_extent: f64,
+    gap: f64,
+) -> (f64, f64) {
     let (w, h) = paper_extent;
     let d = view_half_extent * gap;
     (w + d, h + d)
 }
-
-
-
 
 /// ¿Un arrastre que empieza en `p` debe crear una GUÍA, y de qué eje?
 ///
@@ -209,7 +200,6 @@ pub fn guide_band_axis(
         _ => None,
     }
 }
-
 
 #[cfg(test)]
 mod tests {

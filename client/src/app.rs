@@ -19,10 +19,10 @@ use crate::drag::{self, DragFeedback};
 use crate::editor_panels;
 use crate::editor_ui::{self, EditorModeRes};
 use crate::file_io;
-use crate::generators_ui;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
+use crate::generators_ui;
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
@@ -537,10 +537,8 @@ fn setup(
     // blanco deslumbraba sobre el tema oscuro y competía con las líneas de
     // pliegue; un tono apenas distinto del lienzo delimita la hoja sin robar
     // atención. `unlit`: es una hoja de dibujo, no una superficie iluminada.
-    let editor_paper = meshes.add(Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::default(),
-    ));
+    let editor_paper =
+        meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
     commands.spawn((
         EditorPaperSurface,
         Mesh3d(editor_paper.clone()),
@@ -578,11 +576,7 @@ fn setup(
     commands.spawn((
         Camera3d::default(),
         Transform::default(),
-        AmbientLight {
-            color: Color::WHITE,
-            brightness: 900.0,
-            affects_lightmapped_meshes: false,
-        },
+        AmbientLight { color: Color::WHITE, brightness: 900.0, affects_lightmapped_meshes: false },
     ));
 
     commands.insert_resource(OrbitRes(orbit));
@@ -793,11 +787,7 @@ fn cycle_candidates(
     // esa la garantizó la propia validación (defensivo, no debería ocurrir).
     match FoldModel::from_cp(cp.clone()) {
         Ok(new_model) => {
-            info!(
-                "candidato {}/{} activo",
-                candidates.0.active_index() + 1,
-                candidates.0.len()
-            );
+            info!("candidato {}/{} activo", candidates.0.active_index() + 1, candidates.0.len());
             // Documento nuevo: estado de interacción e historial desde cero.
             selection.0 = SelectionState::default();
             feedback.0 = None;
@@ -903,8 +893,7 @@ fn request_inference(
     // lógica duplicada — la definición vive solo en `input_map`.
     let button = actions.read().any(|msg| msg.0 == UiAction::Generate);
     let already_loading = matches!(state.0, InferenceState::Loading);
-    if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG) || button, already_loading)
-    {
+    if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG) || button, already_loading) {
         return;
     }
     let request_seed = seed.0;
@@ -1116,16 +1105,9 @@ fn drag_cursor(
     let pointer = pointer_state(&buttons, &keys);
     let moving_camera = transition.0.is_settled_3d()
         && matches!(gesture.0, ActiveGesture::None)
-        && !matches!(
-            input_map::drag_action(preset.0, pointer),
-            CameraDragAction::None
-        )
+        && !matches!(input_map::drag_action(preset.0, pointer), CameraDragAction::None)
         && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
-    let icon = if moving_camera {
-        SystemCursorIcon::Grabbing
-    } else {
-        SystemCursorIcon::Default
-    };
+    let icon = if moving_camera { SystemCursorIcon::Grabbing } else { SystemCursorIcon::Default };
     let wanted = CursorIcon::System(icon);
     // Solo se escribe si CAMBIA: `CursorIcon` se consume por `Changed`, y
     // reinsertarlo cada frame dispararía una llamada al backend de ventana en
@@ -1423,12 +1405,8 @@ fn sync_physics_mesh(
                         // sale de contar cruces en el dibujo plano, sin simular
                         // nada: ver `bar_hinge::intermediate_fold_ceiling`.
                         let tope = engine::bar_hinge::intermediate_fold_ceiling(&view.cp);
-                        let total = view
-                            .cp
-                            .creases
-                            .iter()
-                            .filter(|c| c.assignment.is_fold())
-                            .count();
+                        let total =
+                            view.cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
                         format!(
                             "Plegado ELASTICO: esta figura no tiene plegado RIGIDO. {} de sus \
                              vertices son un cruce de dos rectas, y por ahi el papel solo puede \
@@ -1453,11 +1431,7 @@ fn sync_physics_mesh(
         }
     }
     let sess = &mut view.session;
-    let positions: Vec<Vec3> = sess
-        .positions()
-        .iter()
-        .map(fold_model::engine_to_render)
-        .collect();
+    let positions: Vec<Vec3> = sess.positions().iter().map(fold_model::engine_to_render).collect();
     let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
@@ -1633,12 +1607,8 @@ fn interaction_input(
                 gesture.0 = ActiveGesture::VertexDrag { vertex, last_cursor: cursor, collided };
                 return;
             };
-            match drag::apply_vertex_drag(
-                &mut model.0,
-                vertex,
-                delta,
-                &ProjectionConfig::default(),
-            ) {
+            match drag::apply_vertex_drag(&mut model.0, vertex, delta, &ProjectionConfig::default())
+            {
                 Ok(outcome) => {
                     let mut collided_now = collided;
                     if let Some(fb) = outcome {
@@ -1814,12 +1784,7 @@ fn surface_hit(ray: &PickRay, model: &FoldModel) -> Option<Vec3> {
     fold_model::triangulate_fan(&model.cp)
         .iter()
         .filter_map(|tri| {
-            picking::moller_trumbore(
-                ray,
-                positions[tri[0]],
-                positions[tri[1]],
-                positions[tri[2]],
-            )
+            picking::moller_trumbore(ray, positions[tri[0]], positions[tri[1]], positions[tri[2]])
         })
         .map(|hit| hit.t)
         .min_by(f32::total_cmp)
@@ -1871,10 +1836,7 @@ fn plane_anchor(
 }
 
 /// Único punto que escribe el `Transform` de la cámara (desde el estado puro).
-fn sync_camera_transform(
-    orbit: Res<OrbitRes>,
-    mut cameras: Query<&mut Transform, With<Camera3d>>,
-) {
+fn sync_camera_transform(orbit: Res<OrbitRes>, mut cameras: Query<&mut Transform, With<Camera3d>>) {
     for mut transform in &mut cameras {
         *transform = Transform::from_translation(orbit.0.eye()).with_rotation(orbit.0.rotation());
     }
@@ -1903,10 +1865,7 @@ fn update_picking(
     // SELECCIÓN existente se conserva intacta. Con el cursor sobre la UI de
     // egui tampoco: ese click y ese hover son de la UI, no de la escena que
     // queda detrás.
-    if !matches!(gesture.0, ActiveGesture::None)
-        || !transition.0.is_settled_3d()
-        || ui_hover.0
-    {
+    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() || ui_hover.0 {
         if selection.0.hovered().is_some() {
             selection.0.set_hover(None);
         }
@@ -1979,12 +1938,8 @@ fn draw_overlay(
     // otro documento— porque el modelo rígido no se entera de que la física está
     // moviendo la malla.
     if let Some(view) = physics.0.as_ref() {
-        let positions: Vec<Vec3> = view
-            .session
-            .positions()
-            .iter()
-            .map(fold_model::engine_to_render)
-            .collect();
+        let positions: Vec<Vec3> =
+            view.session.positions().iter().map(fold_model::engine_to_render).collect();
         for crease in &view.cp.creases {
             if let Some(base) = fold_model::crease_base_color(crease.assignment) {
                 let color = crease_color(base, false, false);
@@ -2037,11 +1992,7 @@ fn draw_overlay(
     }
     if let Some((crease, arc)) = selected_hinge_arc(&model.0, &selection.0, &positions) {
         let active = matches!(gesture.0, ActiveGesture::Arc { crease: c, .. } if c == crease);
-        let color = if active {
-            Color::srgb(1.0, 0.85, 0.15)
-        } else {
-            Color::srgb(0.25, 0.8, 0.8)
-        };
+        let color = if active { Color::srgb(1.0, 0.85, 0.15) } else { Color::srgb(0.25, 0.8, 0.8) };
         gizmos.linestrip(gizmo_arc::ring_points(&arc, ARC_SEGMENTS), color);
     }
 
@@ -2132,11 +2083,9 @@ mod afinado_tests {
     /// forma de saber que se intentó siquiera.
     #[test]
     fn una_mejora_descartada_se_cuenta_y_dice_a_cuanto_llego() {
-        let nota = nota_del_afinado(Some(RefinementOutcome::NotWorthIt {
-            antes: 0.1295,
-            mejor: 0.1144,
-        }))
-        .expect("una mejora descartada tiene algo que contar");
+        let nota =
+            nota_del_afinado(Some(RefinementOutcome::NotWorthIt { antes: 0.1295, mejor: 0.1144 }))
+                .expect("una mejora descartada tiene algo que contar");
         assert!(
             nota.contains("11 %"),
             "la nota debe decir a cuánto llegó el afinado; dice: {nota}"

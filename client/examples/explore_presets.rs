@@ -51,10 +51,7 @@ fn try_candidate(c: &Candidate) {
         }
     };
     let last = trajectory.frames.last().unwrap();
-    let (mut min, mut max) = (
-        [f64::INFINITY; 3],
-        [f64::NEG_INFINITY; 3],
-    );
+    let (mut min, mut max) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
     for p in &last.positions {
         let arr = [p.x, p.y, p.z];
         for i in 0..3 {

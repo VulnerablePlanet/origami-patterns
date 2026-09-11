@@ -97,11 +97,7 @@ impl Stats {
     }
 
     fn print(&self) {
-        let pct = if self.total > 0 {
-            100.0 * self.valid as f64 / self.total as f64
-        } else {
-            0.0
-        };
+        let pct = if self.total > 0 { 100.0 * self.valid as f64 / self.total as f64 } else { 0.0 };
         println!("--- Estadísticas del dataset ---");
         println!("Total de muestras      : {}", self.total);
         println!("Válidas                : {} ({pct:.1} %)", self.valid);
@@ -114,14 +110,8 @@ impl Stats {
         println!("Rigid-foldability      : {}", self.rigid_failed);
         println!("Colisiones (Möller)    : {}", self.collision_failed);
         println!("--- Informativo ---");
-        println!(
-            "Maekawa (advertencia, no invalida): {}",
-            self.maekawa_warning
-        );
-        println!(
-            "Plano-plegado local (advertencia, no invalida): {}",
-            self.flat_fold_warning
-        );
+        println!("Maekawa (advertencia, no invalida): {}", self.maekawa_warning);
+        println!("Plano-plegado local (advertencia, no invalida): {}", self.flat_fold_warning);
     }
 }
 

@@ -19,19 +19,11 @@ use std::f64::consts::PI;
 const TOL: f64 = 1e-9;
 
 fn vertex(x: f64, y: f64) -> Vertex {
-    Vertex {
-        position: Point2::new(x, y),
-        is_boundary: true,
-    }
+    Vertex { position: Point2::new(x, y), is_boundary: true }
 }
 
 fn crease(v0: usize, v1: usize, assignment: CreaseAssignment, angle: f64) -> Crease {
-    Crease {
-        v0,
-        v1,
-        assignment,
-        target_fold_angle: angle,
-    }
+    Crease { v0, v1, assignment, target_fold_angle: angle }
 }
 
 /// Tira [0,3]×[0,1] con pliegues en x=1 (valle) y x=1.5 (montaña):
@@ -88,12 +80,8 @@ fn spiral_flat_frame() -> FoldFrame {
     let flat_x = [0.0, 1.0, 0.5, 2.0, 0.0, 1.0, 0.5, 2.0];
     let flat_y = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
     FoldFrame {
-        state: FoldState {
-            fold_angles: vec![PI, -PI, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-        },
-        positions: (0..8)
-            .map(|i| Point3::new(flat_x[i], flat_y[i], 0.0))
-            .collect(),
+        state: FoldState { fold_angles: vec![PI, -PI, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+        positions: (0..8).map(|i| Point3::new(flat_x[i], flat_y[i], 0.0)).collect(),
     }
 }
 
@@ -154,9 +142,7 @@ fn flat_state_check_rejects_non_coplanar_frame() {
     frame.positions[3].z = 0.7;
     frame.positions[7].z = 0.7;
     match flat_state_check(&cp, &frame, TOL) {
-        Err(LayerOrderError::NotFlatState {
-            reason: NotFlatReason::NotCoplanar { .. },
-        }) => {}
+        Err(LayerOrderError::NotFlatState { reason: NotFlatReason::NotCoplanar { .. } }) => {}
         other => panic!("esperaba NotCoplanar, llegó {other:?}"),
     }
 }
@@ -168,11 +154,7 @@ fn flat_state_check_rejects_position_count_mismatch() {
     frame.positions.pop();
     match flat_state_check(&cp, &frame, TOL) {
         Err(LayerOrderError::NotFlatState {
-            reason:
-                NotFlatReason::PositionCountMismatch {
-                    positions: 7,
-                    vertices: 8,
-                },
+            reason: NotFlatReason::PositionCountMismatch { positions: 7, vertices: 8 },
         }) => {}
         other => panic!("esperaba PositionCountMismatch, llegó {other:?}"),
     }
@@ -209,27 +191,12 @@ fn unfolded_strip(n: usize) -> (CreasePattern, FoldFrame) {
     for i in 1..n {
         creases.push(crease(i, top + i, CreaseAssignment::Mountain, -PI));
     }
-    let faces = (0..n)
-        .map(|i| Face {
-            vertices: vec![i, i + 1, top + i + 1, top + i],
-        })
-        .collect();
-    let positions = vertices
-        .iter()
-        .map(|v: &Vertex| Point3::new(v.position.x, v.position.y, 0.0))
-        .collect();
+    let faces = (0..n).map(|i| Face { vertices: vec![i, i + 1, top + i + 1, top + i] }).collect();
+    let positions =
+        vertices.iter().map(|v: &Vertex| Point3::new(v.position.x, v.position.y, 0.0)).collect();
     (
-        CreasePattern {
-            vertices,
-            creases,
-            faces,
-        },
-        FoldFrame {
-            state: FoldState {
-                fold_angles: vec![0.0; n.saturating_sub(1)],
-            },
-            positions,
-        },
+        CreasePattern { vertices, creases, faces },
+        FoldFrame { state: FoldState { fold_angles: vec![0.0; n.saturating_sub(1)] }, positions },
     )
 }
 

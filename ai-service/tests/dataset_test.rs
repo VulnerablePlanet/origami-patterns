@@ -26,9 +26,8 @@ fn rejects_inconsistent_dimension() {
 
 #[test]
 fn split_is_deterministic() {
-    let samples: Vec<Vec<f32>> = (0..100)
-        .map(|i| vec![i as f32, (i * 2) as f32, (i * 3) as f32])
-        .collect();
+    let samples: Vec<Vec<f32>> =
+        (0..100).map(|i| vec![i as f32, (i * 2) as f32, (i * 3) as f32]).collect();
     let ds = Dataset::from_vecs(samples).unwrap();
 
     let (t1, v1) = ds.split(0.2, 42);

@@ -42,30 +42,15 @@ const TOL: f64 = 1e-9;
 /// Sin caras: `flat_fold` solo mira vértices y creases, igual que Kawasaki.
 fn star_from_sectors(sectors: &[f64], mv: &[CreaseAssignment]) -> CreasePattern {
     assert_eq!(sectors.len(), mv.len());
-    let mut vertices = vec![Vertex {
-        position: Point2::new(0.0, 0.0),
-        is_boundary: false,
-    }];
+    let mut vertices = vec![Vertex { position: Point2::new(0.0, 0.0), is_boundary: false }];
     let mut creases = Vec::new();
     let mut acc: f64 = 0.0;
     for (i, (&s, &assignment)) in sectors.iter().zip(mv).enumerate() {
-        vertices.push(Vertex {
-            position: Point2::new(acc.cos(), acc.sin()),
-            is_boundary: true,
-        });
-        creases.push(Crease {
-            v0: 0,
-            v1: i + 1,
-            assignment,
-            target_fold_angle: 0.0,
-        });
+        vertices.push(Vertex { position: Point2::new(acc.cos(), acc.sin()), is_boundary: true });
+        creases.push(Crease { v0: 0, v1: i + 1, assignment, target_fold_angle: 0.0 });
         acc += s;
     }
-    CreasePattern {
-        vertices,
-        creases,
-        faces: Vec::new(),
-    }
+    CreasePattern { vertices, creases, faces: Vec::new() }
 }
 
 fn deg(v: f64) -> f64 {
@@ -100,21 +85,13 @@ fn kawasaki_and_maekawa_pass_but_vertex_does_not_fold_flat() {
         kawasaki_check(&cp, TOL).is_ok(),
         "Kawasaki debe pasar: la suma alternada es exactamente 0"
     );
-    assert!(
-        maekawa_check(&cp).is_ok(),
-        "Maekawa debe pasar: 3 montañas y 1 valle → |M − V| = 2"
-    );
+    assert!(maekawa_check(&cp).is_ok(), "Maekawa debe pasar: 3 montañas y 1 valle → |M − V| = 2");
 
     // El nuevo lo rechaza, y explica POR QUÉ.
     let violation = vertex_flat_foldable(&cp, 0, TOL).unwrap_err();
     assert_eq!(violation.vertex, 0);
     match violation.kind {
-        FlatFoldViolationKind::BigLittleBig {
-            creases,
-            little,
-            neighbours,
-            shared,
-        } => {
+        FlatFoldViolationKind::BigLittleBig { creases, little, neighbours, shared } => {
             assert_eq!(creases, (0, 1), "las creases que delimitan el sector de 60°");
             assert_relative_eq!(little, deg(60.0), epsilon = 1e-12);
             assert_relative_eq!(neighbours.0, deg(90.0), epsilon = 1e-12);
@@ -226,11 +203,7 @@ fn miura_vertex_breaks_when_the_valley_becomes_a_mountain() {
 #[test]
 fn generic_degree4_vertex_has_exactly_four_flat_foldable_assignments() {
     let sectors = [deg(60.0), deg(90.0), deg(120.0), deg(90.0)];
-    assert_relative_eq!(
-        sectors[0] - sectors[1] + sectors[2] - sectors[3],
-        0.0,
-        epsilon = 1e-12
-    );
+    assert_relative_eq!(sectors[0] - sectors[1] + sectors[2] - sectors[3], 0.0, epsilon = 1e-12);
     assert_eq!(count_flat_foldable_assignments(&sectors, TOL).unwrap(), 4);
 
     // Y la mitad de las que pasan Maekawa NO pliegan: el conteo lo confirma.
@@ -270,10 +243,7 @@ fn miura_degree4_vertex_has_six_flat_foldable_assignments() {
     // Las 2 que Maekawa deja pasar y NO pliegan son justo aquellas en las que
     // las 3 creases que delimitan la carrera de mínimos (k_2, k_3, k_0) son
     // iguales → BLB generalizado (|M − V| = 3 > 1).
-    for mv in [
-        [Mountain, Valley, Mountain, Mountain],
-        [Valley, Mountain, Valley, Valley],
-    ] {
+    for mv in [[Mountain, Valley, Mountain, Mountain], [Valley, Mountain, Valley, Valley]] {
         let cp = star_from_sectors(&sectors, &mv);
         assert!(maekawa_check(&cp).is_ok(), "{mv:?} pasa Maekawa");
         match vertex_flat_foldable(&cp, 0, TOL).unwrap_err().kind {
@@ -321,21 +291,12 @@ fn impossible_vertices_count_zero() {
     let bad = [deg(80.0), deg(100.0), deg(90.0), deg(90.0)];
     assert_eq!(count_flat_foldable_assignments(&bad, TOL).unwrap(), 0);
     // Grado impar: Kawasaki no puede cumplirse.
-    assert_eq!(
-        count_flat_foldable_assignments(&[deg(120.0); 3], TOL).unwrap(),
-        0
-    );
+    assert_eq!(count_flat_foldable_assignments(&[deg(120.0); 3], TOL).unwrap(), 0);
     // Grado 0: no hay pliegues, luego Maekawa (necesaria) es inalcanzable.
     assert_eq!(count_flat_foldable_assignments(&[], TOL).unwrap(), 0);
     // Cono degenerado.
-    assert_eq!(
-        count_flat_foldable_assignments(&[0.0, PI, PI, 0.0], TOL).unwrap(),
-        0
-    );
-    assert_eq!(
-        count_flat_foldable_assignments(&[f64::NAN, PI, PI, PI], TOL).unwrap(),
-        0
-    );
+    assert_eq!(count_flat_foldable_assignments(&[0.0, PI, PI, 0.0], TOL).unwrap(), 0);
+    assert_eq!(count_flat_foldable_assignments(&[f64::NAN, PI, PI, PI], TOL).unwrap(), 0);
 }
 
 /// GARANTIZA: el conteo declara su límite en vez de colgarse. Un grado enorme
@@ -358,9 +319,7 @@ fn counting_declares_its_limit_instead_of_hanging() {
 #[test]
 fn boundary_vertices_are_ignored() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
-    let boundary: Vec<_> = (0..cp.vertices.len())
-        .filter(|&v| cp.vertices[v].is_boundary)
-        .collect();
+    let boundary: Vec<_> = (0..cp.vertices.len()).filter(|&v| cp.vertices[v].is_boundary).collect();
     assert!(!boundary.is_empty());
     for v in boundary {
         assert!(
@@ -419,10 +378,7 @@ fn flat_creases_do_not_split_sectors() {
     assert!(vertex_flat_foldable(&cp, 0, TOL).is_ok());
     // Una arista auxiliar dentro del sector de 120° (dir. 150° + 60°).
     let dir: f64 = deg(210.0);
-    cp.vertices.push(Vertex {
-        position: Point2::new(dir.cos(), dir.sin()),
-        is_boundary: true,
-    });
+    cp.vertices.push(Vertex { position: Point2::new(dir.cos(), dir.sin()), is_boundary: true });
     let last = cp.vertices.len() - 1;
     cp.creases.push(Crease {
         v0: 0,
@@ -445,11 +401,7 @@ fn violations_are_reported_in_ascending_vertex_order() {
         &[deg(60.0), deg(90.0), deg(120.0), deg(90.0)],
         &[Mountain, Mountain, Mountain, Valley],
     );
-    let mut cp = CreasePattern {
-        vertices: Vec::new(),
-        creases: Vec::new(),
-        faces: Vec::new(),
-    };
+    let mut cp = CreasePattern { vertices: Vec::new(), creases: Vec::new(), faces: Vec::new() };
     for copy in 0..3 {
         let base = cp.vertices.len();
         let dx = 10.0 * copy as f64;

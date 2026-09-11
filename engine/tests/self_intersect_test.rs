@@ -98,10 +98,7 @@ fn el_barrido_contiene_las_dos_respuestas() {
     s.set_fold_progress(0.0);
     s.step();
     let plano = s.positions().to_vec();
-    assert!(
-        !self_intersects(&mesh, &plano),
-        "el papel plano no se atraviesa"
-    );
+    assert!(!self_intersects(&mesh, &plano), "el papel plano no se atraviesa");
     assert_eq!(self_intersects(&mesh, &plano), fuerza_bruta(&mesh, &plano, 1e-12));
 
     // Y una que sí: se aplasta todo a un punto, que es penetración segura.
@@ -110,8 +107,5 @@ fn el_barrido_contiene_las_dos_respuestas() {
         self_intersects(&mesh, &aplastado),
         "una forma degenerada tiene que salir como penetración"
     );
-    assert_eq!(
-        self_intersects(&mesh, &aplastado),
-        fuerza_bruta(&mesh, &aplastado, 1e-12)
-    );
+    assert_eq!(self_intersects(&mesh, &aplastado), fuerza_bruta(&mesh, &aplastado, 1e-12));
 }

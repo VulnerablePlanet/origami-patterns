@@ -13,7 +13,7 @@
 //! traduce clicks a `push_point`/`push_line` y pinta el progreso.
 
 use crate::axioms::{self, Line, Point};
-use crate::document::{ElementKind, EditorDocument, GuideAxis};
+use crate::document::{EditorDocument, ElementKind, GuideAxis};
 
 /// Los siete axiomas de Huzita-Justin, en el orden canónico.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +277,9 @@ impl AxiomTool {
             Axiom::O4 => axioms::o4(pt(0), ln(1)).into_iter().map(Construction::Line).collect(),
             Axiom::O5 => lines(axioms::o5(pt(0), pt(1), ln(2))),
             Axiom::O6 => lines(axioms::o6(pt(0), ln(1), pt(2), ln(3))),
-            Axiom::O7 => axioms::o7(pt(0), ln(1), ln(2)).into_iter().map(Construction::Line).collect(),
+            Axiom::O7 => {
+                axioms::o7(pt(0), ln(1), ln(2)).into_iter().map(Construction::Line).collect()
+            }
             Axiom::Incenter => match axioms::incenter(pt(0), pt(1), pt(2)) {
                 Some(i) => vec![
                     Construction::Segment(pt(0), i),

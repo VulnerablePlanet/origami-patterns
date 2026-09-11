@@ -58,16 +58,12 @@ async fn main() {
     let sampler = VaeSampler::load(&args.checkpoint, device)
         .expect("no se pudo cargar el checkpoint del VAE");
 
-    let checkpoint_label = args.checkpoint_label.clone().or_else(|| {
-        args.checkpoint
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-    });
-
-    let database_url = args
-        .database_url
+    let checkpoint_label = args
+        .checkpoint_label
         .clone()
-        .or_else(|| std::env::var("DATABASE_URL").ok());
+        .or_else(|| args.checkpoint.file_name().map(|name| name.to_string_lossy().into_owned()));
+
+    let database_url = args.database_url.clone().or_else(|| std::env::var("DATABASE_URL").ok());
 
     let recorder: Arc<dyn CandidateRecorder> = match database_url {
         Some(url) => match PgRecorder::connect(&url, checkpoint_label).await {
@@ -90,16 +86,12 @@ async fn main() {
 
     let app = router(Arc::new(sampler), recorder);
 
-    let addr: SocketAddr = format!("{}:{}", args.host, args.port)
-        .parse()
-        .expect("host:port inválidos");
+    let addr: SocketAddr =
+        format!("{}:{}", args.host, args.port).parse().expect("host:port inválidos");
 
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("no se pudo abrir el socket de escucha");
+    let listener =
+        tokio::net::TcpListener::bind(addr).await.expect("no se pudo abrir el socket de escucha");
     println!("ai-service escuchando en http://{addr}");
 
-    axum::serve(listener, app)
-        .await
-        .expect("error sirviendo peticiones HTTP");
+    axum::serve(listener, app).await.expect("error sirviendo peticiones HTTP");
 }

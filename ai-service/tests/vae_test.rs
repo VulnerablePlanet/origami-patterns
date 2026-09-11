@@ -4,9 +4,7 @@
 // consistente con la normalización del contrato.
 
 use ai_service::dataset::Dataset;
-use ai_service::vae::{
-    build_optimizer, save, vae_loss, Reparam, Vae, VaeConfig, VaeMetadata,
-};
+use ai_service::vae::{build_optimizer, save, vae_loss, Reparam, Vae, VaeConfig, VaeMetadata};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::{Optimizer, VarBuilder, VarMap};
 use rand::{Rng, SeedableRng};
@@ -22,7 +20,8 @@ const SEED: u64 = 1234;
 fn synthetic_dataset(n: usize, seed: u64) -> Dataset {
     let mut rng = ChaCha8Rng::seed_from_u64(seed);
     // Tres centros de cluster en el espacio latente de los datos.
-    let centers: [[f32; D]; 3] = std::array::from_fn(|_| std::array::from_fn(|_| rng.gen::<f32>() * 6.0 - 3.0));
+    let centers: [[f32; D]; 3] =
+        std::array::from_fn(|_| std::array::from_fn(|_| rng.gen::<f32>() * 6.0 - 3.0));
 
     let mut samples = Vec::with_capacity(n);
     for _ in 0..n {
@@ -54,12 +53,8 @@ fn train_small(
     beta: f32,
     device: &Device,
 ) -> (Vae, VarMap, VaeConfig, f32, f32) {
-    let config = VaeConfig {
-        input_dim: D,
-        hidden: vec![64, 32],
-        latent_dim: LATENT,
-        beta: beta as f64,
-    };
+    let config =
+        VaeConfig { input_dim: D, hidden: vec![64, 32], latent_dim: LATENT, beta: beta as f64 };
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
     let vae = Vae::new(config.clone(), vb).unwrap();
@@ -80,9 +75,7 @@ fn train_small(
         while start < n {
             let end = (start + batch).min(n);
             let xb = x.narrow(0, start, end - start).unwrap();
-            let eps = reparam
-                .standard_normal((end - start, LATENT), device)
-                .unwrap();
+            let eps = reparam.standard_normal((end - start, LATENT), device).unwrap();
             let (recon, mu, logvar) = vae.forward(&xb, &eps).unwrap();
             let (recon_loss, kl_loss) = vae_loss(&recon, &xb, &mu, &logvar).unwrap();
             let total = (&recon_loss + kl_loss.affine(beta as f64, 0.0).unwrap()).unwrap();
@@ -110,10 +103,7 @@ fn training_reduces_loss() {
     println!("pérdida inicial = {first:.6}, final = {last:.6}");
     assert!(first.is_finite() && last.is_finite());
     // Margen claro: la final debe ser sensiblemente menor que la inicial.
-    assert!(
-        last < first * 0.7,
-        "esperaba reducción clara: inicial {first:.6}, final {last:.6}"
-    );
+    assert!(last < first * 0.7, "esperaba reducción clara: inicial {first:.6}, final {last:.6}");
 }
 
 /// (b) Roundtrip save/load: los pesos cargados reproducen la reconstrucción.
@@ -128,10 +118,7 @@ fn save_load_roundtrip() {
 
     // Guarda en un directorio temporal único.
     let dir = std::env::temp_dir().join(format!("vae_roundtrip_{}", std::process::id()));
-    let metadata = VaeMetadata {
-        config,
-        normalization: None,
-    };
+    let metadata = VaeMetadata { config, normalization: None };
     save(&varmap, &metadata, &dir).unwrap();
 
     let (vae2, _md, _vm2) = ai_service::vae::load(&dir, &device).unwrap();
@@ -139,11 +126,7 @@ fn save_load_roundtrip() {
 
     let a = recon_before.flatten_all().unwrap().to_vec1::<f32>().unwrap();
     let b = recon_after.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-    let max_diff = a
-        .iter()
-        .zip(b.iter())
-        .map(|(x, y)| (x - y).abs())
-        .fold(0.0f32, f32::max);
+    let max_diff = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
     println!("máxima diferencia roundtrip = {max_diff:e}");
     assert!(max_diff < 1e-6, "roundtrip difiere en {max_diff:e}");
 

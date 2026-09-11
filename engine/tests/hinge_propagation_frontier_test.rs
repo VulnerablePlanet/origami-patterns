@@ -4,7 +4,9 @@
 //! de la construcción, para que el siguiente paso no tenga que redescubrirlo y
 //! para que un cambio que lo mueva se note al instante.
 
-use engine::design::{active_polygons, tighten_free_leaves, with_boundary_stubs, with_corner_stubs};
+use engine::design::{
+    active_polygons, tighten_free_leaves, with_boundary_stubs, with_corner_stubs,
+};
 use engine::molecule::{universal_molecule_propagated, MoleculeError};
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
 use engine::tree::{Tree, TreeEdge};
@@ -13,11 +15,7 @@ const PAPER: f64 = 2.0;
 const TOL: f64 = 1e-6;
 
 fn estrella(n: usize, largo: f64) -> Tree {
-    Tree::new(
-        n + 1,
-        &(0..n).map(|i| TreeEdge::new(n, i, largo)).collect::<Vec<_>>(),
-    )
-    .unwrap()
+    Tree::new(n + 1, &(0..n).map(|i| TreeEdge::new(n, i, largo)).collect::<Vec<_>>()).unwrap()
 }
 
 /// Un árbol con espina: dos nodos internos en fila y hojas colgando de cada uno.
@@ -117,7 +115,6 @@ fn lo_que_falla_falla_por_kawasaki_y_no_por_geometria_degenerada() {
         }
     }
 }
-
 
 /// El desglose de cobertura, fijado árbol por árbol.
 ///
