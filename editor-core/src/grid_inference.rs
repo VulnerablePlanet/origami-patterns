@@ -11,6 +11,12 @@
 
 use crate::document::{GridFamilies, GridSpec};
 
+/// Un segmento del patrón como par de extremos `(x, y)`: la forma que reciben
+/// [`infer_grid_families`] e [`infer_grid_spec`] para buscar la familia
+/// `diag45`. Mismo nombre que el alias local de `constraints.rs` — el tipo
+/// literal en las firmas es lo que `clippy::type_complexity` rechaza.
+pub type Seg = ((f64, f64), (f64, f64));
+
 /// Tope del denominador aceptado en la aproximación por fracciones
 /// continuas (Decisión 3 del diseño). Patrones reales no necesitan más
 /// finura, y pone techo a un m.c.m. que de otro modo podría dispararse.
@@ -181,7 +187,7 @@ fn infer_axis_divisions(coords: &[f64], axis: GridAxis) -> (u32, Option<GridNote
 pub fn infer_grid_families(
     paper_extent: (f64, f64),
     vertices: &[(f64, f64)],
-    segments: &[((f64, f64), (f64, f64))],
+    segments: &[Seg],
 ) -> (GridFamilies, Vec<GridNote>) {
     let (w, h) = paper_extent;
     let mut notes = Vec::new();
@@ -263,7 +269,7 @@ pub fn infer_grid_families(
 pub fn infer_grid_spec(
     paper_extent: (f64, f64),
     vertices: &[(f64, f64)],
-    segments: &[((f64, f64), (f64, f64))],
+    segments: &[Seg],
 ) -> (GridSpec, Vec<GridNote>) {
     let (families, notes) = infer_grid_families(paper_extent, vertices, segments);
     let spec = if families.is_empty() { GridSpec::Off } else { GridSpec::Explicit(families) };
