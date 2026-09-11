@@ -55,6 +55,22 @@ engine:test:
     # `--release` a secas.
     - cargo test --workspace --exclude client --profile ci
 
+# PUERTA DE FORMATO. No compila nada: `rustfmt` solo lee fuentes, y por eso
+# no lleva cache ni librerias de sistema y cubre TODO el workspace, cliente
+# incluido. La exclusion del cliente en `engine:test` es por el ENLAZADO nativo
+# de Bevy, y aqui no se enlaza nada.
+#
+# El estilo lo fija `rustfmt.toml` (medido: ver su cabecera) y rustup instala
+# el componente desde `rust-toolchain.toml`. La pasada unica que dejo el repo
+# limpio esta en `.git-blame-ignore-revs`.
+#
+# Si falla, el arreglo es local y de un solo comando: `cargo fmt --all`.
+lint:fmt:
+  stage: test
+  image: rust:1.97.1
+  script:
+    - cargo fmt --all --check
+
 # Los tests del CLIENTE (150: input, selección, historial, picking, gizmos…).
 # Son lógica pura y no abren ninguna ventana, pero el crate es Bevy y enlazar su
 # backend nativo de Linux SÍ exige estas librerías. Van aquí y no en
