@@ -81,10 +81,9 @@ lint:fmt:
 # `--all-targets` porque el codigo de tests tambien se mantiene. `-D warnings`
 # convierte en error TODO aviso, los de rustc incluidos, no solo los de clippy.
 #
-# El CLIENTE queda fuera por la misma razon que en `engine:test` —Bevy exige
-# las librerias graficas del sistema para compilar en Linux— y porque no se ha
-# medido: meterlo a ciegas seria arriesgarse a una puerta roja desde el primer
-# commit. Pendiente declarado.
+# El CLIENTE va en su propio job, `lint:clippy-client`: Bevy exige las
+# librerias graficas del sistema para compilar en Linux, y esta puerta no debe
+# depender de ellas por la misma razon que `engine:test`.
 #
 # La toolchain esta FIJADA (`rust-toolchain.toml` y la imagen): subirla puede
 # traer lints nuevos y poner esto en rojo sin tocar codigo. Es a proposito —
@@ -99,6 +98,27 @@ lint:clippy:
       - .cargo/registry/
   script:
     - cargo clippy --workspace --exclude client --all-targets -- -D warnings
+
+# PUERTA DE CLIPPY DEL CLIENTE, con `-D warnings`. Separada de `lint:clippy`
+# para que la puerta del workspace no dependa del stack grafico: aqui van las
+# mismas librerias de sistema que en `client:test`, porque compilar Bevy en
+# Linux las exige aunque no se abra ninguna ventana.
+#
+# Nace verde porque se MIDIO antes: `cargo clippy -p client --all-targets` dio
+# 0 avisos y 0 errores (135 s en local).
+lint:clippy-client:
+  stage: test
+  image: rust:1.97.1
+  cache:
+    key: cargo-$CI_JOB_NAME
+    paths:
+      - target/
+      - .cargo/registry/
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libudev-dev
+  script:
+    - cargo clippy -p client --all-targets -- -D warnings
 
 # Los tests del CLIENTE (150: input, selección, historial, picking, gizmos…).
 # Son lógica pura y no abren ninguna ventana, pero el crate es Bevy y enlazar su
