@@ -232,11 +232,12 @@ pub fn infer_grid_families(
                 let len = (dx * dx + dy * dy).sqrt();
                 let slope_err_pos = (dy - dx).abs() / len; // pendiente +1
                 let slope_err_neg = (dy + dx).abs() / len; // pendiente -1
-                                                           // El desplazamiento (`x - y` a pendiente +1, `x + y` a
-                                                           // pendiente -1) es constante a lo largo de la recta; se
-                                                           // normaliza al lado mayor y se envuelve a `[0,1)` —
-                                                           // `rem_euclid` trata igual el desplazamiento negativo (una
-                                                           // recta a pendiente +1 puede cruzar bajo el origen).
+
+                // El desplazamiento (`x - y` a pendiente +1, `x + y` a
+                // pendiente -1) es constante a lo largo de la recta; se
+                // normaliza al lado mayor y se envuelve a `[0,1)` —
+                // `rem_euclid` trata igual el desplazamiento negativo (una
+                // recta a pendiente +1 puede cruzar bajo el origen).
                 if slope_err_pos <= GRID_TOLERANCE {
                     Some(((a.0 - a.1) / diag_size).rem_euclid(1.0))
                 } else if slope_err_neg <= GRID_TOLERANCE {

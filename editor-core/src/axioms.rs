@@ -534,7 +534,8 @@ mod tests {
         let fold = Line::from_coeffs(1.0, 2.0, -1.0).unwrap();
         let l1 = Line::from_coeffs(0.0, 1.0, 0.5).unwrap(); // y = -0.5
         let l2 = Line::from_coeffs(1.0, 0.0, -0.3).unwrap(); // x = 0.3
-                                                             // p1 es la reflexión de un punto de l1; así `fold` lleva p1 a l1.
+
+        // p1 es la reflexión de un punto de l1; así `fold` lleva p1 a l1.
         let p1 = fold.reflect((0.7, -0.5));
         let p2 = fold.reflect((0.3, 1.4));
         let sols = o6(p1, l1, p2, l2);

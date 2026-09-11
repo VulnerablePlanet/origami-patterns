@@ -301,9 +301,10 @@ pub fn gesture_start_allowed(preset: InputPreset, p: PointerState) -> bool {
 /// cosas sobre el mismo botón.
 pub fn click_selects(preset: InputPreset, p: PointerState, travel_px: f32) -> bool {
     let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
-                    // `is_nan` explícito: `NaN <= x` es FALSO, así que un recorrido NaN se
-                    // colaría como arrastre en vez de como click. No debería llegar nunca un
-                    // NaN aquí, pero un imposible no justifica dejar la decisión al azar.
+
+    // `is_nan` explícito: `NaN <= x` es FALSO, así que un recorrido NaN se
+    // colaría como arrastre en vez de como click. No debería llegar nunca un
+    // NaN aquí, pero un imposible no justifica dejar la decisión al azar.
     !p.alt && !p.middle && !travel_px.is_nan() && travel_px <= CLICK_TRAVEL_THRESHOLD_PX
 }
 
