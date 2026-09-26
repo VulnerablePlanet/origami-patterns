@@ -47,6 +47,10 @@ pub enum PdfNote {
     /// Un trazo con curvas (`c`, `v`, `y`). El motor no pliega curvas: el tramo
     /// se descarta y se dice, en vez de aplanarlo e inventar geometria.
     CurvedPath,
+    /// El fichero usa el convenio del GUION pero no salio ninguna montana: los
+    /// trazos negros continuos se leyeron como borde y alguno podria ser una
+    /// montana. El negro continuo es ambiguo y eso se dice, no se adivina.
+    DashConvention,
     /// Extremos sueltos PEGADOS al trazo vecino por estar a una distancia
     /// despreciable: imprecision de dibujo, no huecos del patron. Se dice
     /// cuantos, porque mover geometria ajena no puede ser invisible.
@@ -177,6 +181,12 @@ fn tokenize(text: &str) -> Vec<Token> {
 /// no decide el GUION. Es lo que exige un PDF real de Lang, cuyos trazos son
 /// verde y marron y se distinguen por la discontinuidad.
 fn classify(state: &State) -> CreaseAssignment {
+    // El GUION manda sobre el color, tambien sobre el negro: un contorno de
+    // papel jamas se dibuja discontinuo. Sin esta precedencia, el valle negro
+    // a rayas del perfil de Impresion entraria como borde.
+    if state.dashed {
+        return CreaseAssignment::Valley;
+    }
     let (r, g, b) = state.color;
     let cerca = LEGEND
         .iter()
@@ -578,6 +588,12 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     }
     if curados > 0 {
         notes.push(PdfNote::HealedGaps { count: curados });
+    }
+
+    if !segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Mountain))
+        && segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Valley))
+    {
+        notes.push(PdfNote::DashConvention);
     }
 
     // PEGADO AL BORDE. El papel se derivara de la caja envolvente, y un extremo

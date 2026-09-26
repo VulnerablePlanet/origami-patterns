@@ -56,6 +56,11 @@ pub enum SvgNote {
     /// Color reconocido de la leyenda pero fuera de alcance (verde = corte,
     /// magenta = libre). Ver los limites del modulo.
     UnsupportedStroke { color: String },
+    /// El fichero usa el convenio del GUION (hay trazos discontinuos) pero no
+    /// salio ninguna montana: los trazos negros continuos se leyeron como
+    /// borde, y alguno podria ser una montana. El negro continuo es ambiguo
+    /// —borde y montana se dibujan igual— y eso se dice, no se adivina.
+    DashConvention,
     /// Un `path` con comandos de CURVA (`C S Q T A`). Se descarta entero.
     CurvedPath { command: char },
     /// Una funcion de `transform` fuera de alcance (`skewX`, `skewY`).
@@ -208,6 +213,34 @@ fn stroke_of(node: roxmltree::Node) -> Option<String> {
         }
     }
     None
+}
+
+/// Si el trazo es DISCONTINUO: `stroke-dasharray` en el atributo o dentro de
+/// `style`, heredado del ancestro mas cercano que lo declare, igual que el
+/// color. `none` y una lista de ceros cuentan como continuo.
+fn dashed(node: roxmltree::Node) -> bool {
+    for n in node.ancestors() {
+        let valor = n.attribute("stroke-dasharray").map(str::to_string).or_else(|| {
+            n.attribute("style").and_then(|style| {
+                style.split(';').find_map(|decl| {
+                    let (k, v) = decl.split_once(':')?;
+                    k.trim().eq_ignore_ascii_case("stroke-dasharray").then(|| v.trim().to_string())
+                })
+            })
+        });
+        if let Some(v) = valor {
+            let v = v.trim().to_ascii_lowercase();
+            if v == "none" || v.is_empty() {
+                return false;
+            }
+            return v.split(|c: char| c == ',' || c.is_whitespace()).any(|t| {
+                t.trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                    .parse::<f64>()
+                    .is_ok_and(|n| n > 0.0)
+            });
+        }
+    }
+    false
 }
 
 fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
@@ -428,7 +461,16 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
             continue;
         }
         let Some(raw) = stroke_of(node) else { continue };
-        match meaning_of(&raw) {
+        // El GUION manda sobre el color: un contorno de papel jamas se dibuja
+        // discontinuo, asi que un trazo negro a rayas es un valle, no un borde.
+        // Es la convencion de los patrones de libro y la del perfil de
+        // Impresion de este proyecto.
+        let significado = if dashed(node) {
+            Some(Meaning::Assignment(CreaseAssignment::Valley))
+        } else {
+            meaning_of(&raw)
+        };
+        match significado {
             Some(Meaning::Assignment(a)) => {
                 let t = effective_transform(node, &mut notes);
                 for (p, q) in geom {
@@ -451,6 +493,10 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
 
     if segments.iter().all(|(_, _, a)| matches!(a, CreaseAssignment::Border)) {
         push_unique(&mut notes, SvgNote::AllBlack);
+    } else if !segments.iter().any(|(_, _, a)| matches!(a, CreaseAssignment::Mountain))
+        && segments.iter().any(|(_, _, a)| matches!(a, CreaseAssignment::Valley))
+    {
+        push_unique(&mut notes, SvgNote::DashConvention);
     }
 
     // Vertices unicos por posicion cuantizada: dos rectas que se tocan deben
@@ -597,6 +643,32 @@ mod tests {
         assert!(
             out.notes.iter().any(|n| matches!(n, SvgNote::CurvedPath { .. })),
             "la curva se DICE: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que el TRAZO distingue montana de valle cuando el color no lo
+    /// hace. Es la convencion de los patrones de libro —montana solida, valle
+    /// discontinuo, ambos negros— y la misma que usa el perfil de Impresion de
+    /// este proyecto, que hasta ahora solo sabia avisar de que no podia leerlo.
+    ///
+    /// El guion tiene PRECEDENCIA sobre el negro: un contorno de papel jamas se
+    /// dibuja discontinuo, asi que un trazo negro a rayas es un valle, no un
+    /// borde.
+    #[test]
+    fn el_guion_distingue_valle_cuando_el_color_no() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="0" x2="1" y2="4" stroke="#000000"/>
+            <line x1="3" y1="0" x2="3" y2="4" stroke="#000000" stroke-dasharray="0.4 0.2"/>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        let cuenta =
+            |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
+        assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el trazo discontinuo es un VALLE");
+        assert!(
+            !out.notes.iter().any(|n| matches!(n, SvgNote::AllBlack)),
+            "con un valle leido ya no procede avisar de patron todo negro: {:?}",
             out.notes
         );
     }
