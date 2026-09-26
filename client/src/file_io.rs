@@ -131,11 +131,13 @@ mod platform {
     /// `exts` puede traer varias extensiones bajo el mismo filtro (patrón:
     /// `["fold","cp"]`, Fase 5 Front E) — el olfateo del CONTENIDO decide
     /// después cuál de las dos es, la extensión solo acota el diálogo.
-    pub fn open_text(filter_name: &str, exts: &[&str]) -> Result<Option<String>, String> {
+    /// Abre BYTES. Es la primitiva, igual que `save_bytes` lo es al escribir:
+    /// un PNG no es texto, y el texto SI es un caso particular de los bytes.
+    pub fn open_bytes(filter_name: &str, exts: &[&str]) -> Result<Option<Vec<u8>>, String> {
         let Some(path) = rfd::FileDialog::new().add_filter(filter_name, exts).pick_file() else {
             return Ok(None);
         };
-        std::fs::read_to_string(&path).map(Some).map_err(|e| e.to_string())
+        std::fs::read(&path).map(Some).map_err(|e| e.to_string())
     }
 
     pub fn autosave_write(json: &str) {
@@ -203,7 +205,10 @@ mod platform {
 
     /// En wasm no hay diálogo síncrono de apertura: el camino es la ventana
     /// de pegado (el llamador la abre al recibir `None`).
-    pub fn open_text(_filter_name: &str, _exts: &[&str]) -> Result<Option<String>, String> {
+    /// En wasm no hay dialogo sincrono, igual que con el texto. Y hay una
+    /// consecuencia que se declara aqui: un binario TAMPOCO se puede pegar en
+    /// la ventana de pegado, asi que en el navegador un PNG se queda fuera.
+    pub fn open_bytes(_filter_name: &str, _exts: &[&str]) -> Result<Option<Vec<u8>>, String> {
         Ok(None)
     }
 
@@ -363,10 +368,10 @@ pub fn handle_file_actions(
             // olfateo del contenido decide después cuál de las dos es.
             let (filter_name, exts): (&str, &[&str]) = match kind {
                 IncomingKind::Project => ("origami", &["origami"]),
-                IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg"]),
+                IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg", "png"]),
             };
-            match platform::open_text(filter_name, exts) {
-                Ok(Some(text)) => match parse_incoming(&text, kind) {
+            match platform::open_bytes(filter_name, exts) {
+                Ok(Some(bytes)) => match parse_incoming_bytes(&bytes, kind) {
                     Ok((doc, prefs, note)) => {
                         adopt_document(
                             doc,
@@ -540,97 +545,141 @@ fn parse_incoming(
                 }
             };
 
-            // `PaperFallback::BoundingBox` (Front A): a diferencia de
-            // presets/candidatos del VAE (que siguen en modo ESTRICTO, un CP
-            // sin Border ahí es un bug del generador), un patrón de la
-            // comunidad —sobre todo `.cp`, que casi nunca declara un
-            // contorno— es un fichero AJENO: sin lazo Border cerrado, el
-            // papel se infiere de la caja envolvente en vez de rechazar el
-            // fichero.
-            let imported = editor_core::import::document_from_crease_pattern_with(
-                &cp,
-                &editor_core::import::ImportOptions {
-                    // Transitorio: `set_grid_spec` unas líneas más abajo lo
-                    // sustituye por la rejilla INFERIDA de la geometría
-                    // importada (Front B) en cuanto el documento existe —
-                    // antes de eso no hay `paper_extent()` del que inferir
-                    // nada (orden fijado en `design.md`, Fase 5). El valor
-                    // exacto no importa: ninguna rama de `set_grid_spec`
-                    // vuelve a leer `grid_divisions` (ver su doc-comment).
-                    grid_divisions: 1,
-                    paper_fallback: editor_core::import::PaperFallback::BoundingBox,
-                },
-            )
-            .map_err(|e| format!("el patrón no importa como documento: {e:?}"))?;
-            let mut doc = imported.document;
-
-            // La rejilla inferida (Front B) necesita la extensión del papel
-            // Y la geometría YA importada (creases traducidas/simplificadas,
-            // no las crudas del `.cp`/FOLD) — de ahí que se lea aquí, tras
-            // construir el documento, y no antes.
-            let rebuilt = doc
-                .to_crease_pattern()
-                .map_err(|e| format!("el patrón importado no vuelve a planarizar: {e}"))?;
-            let vertices: Vec<(f64, f64)> =
-                rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
-            let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
-                .creases
-                .iter()
-                .map(|c| {
-                    let a = rebuilt.vertices[c.v0].position;
-                    let b = rebuilt.vertices[c.v1].position;
-                    ((a.x, a.y), (b.x, b.y))
-                })
-                .collect();
-            let (spec, grid_notes) = editor_core::grid_inference::infer_grid_spec(
-                doc.paper_extent(),
-                &vertices,
-                &segments,
-            );
-            doc.set_grid_spec(spec);
-
-            if imported
-                .notes
-                .iter()
-                .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
-            {
-                avisos.push(
-                    "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
-                        .to_string(),
-                );
-            }
-
-            // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
-            // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
-            // patrón puede sacar columnas y quedarse sin filas. Quien ve un
-            // eje sin snap merece saber por qué tanto como quien no ve
-            // rejilla ninguna.
-            //
-            // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
-            // misma razón son un aviso, no tres.
-            if !grid_notes.is_empty() {
-                let mut motivos: Vec<&str> = grid_notes
-                    .iter()
-                    .map(
-                        |editor_core::grid_inference::GridNote::NoGridDetected {
-                             reason, ..
-                         }| { reason.as_str() },
-                    )
-                    .collect();
-                motivos.sort_unstable();
-                motivos.dedup();
-                let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
-                    "sin rejilla"
-                } else {
-                    "sin rejilla en algún eje"
-                };
-                avisos.push(format!("{alcance} ({})", motivos.join("; ")));
-            }
-
-            let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
-            Ok((doc, None, note))
+            document_from_pattern(&cp, avisos)
         }
     }
+}
+
+/// De un `CreasePattern` recien parseado al DOCUMENTO editable, con sus avisos.
+///
+/// Lo comparten los TRES caminos de patron —FOLD, `.cp` y PNG— porque lo que
+/// viene despues del parseo es identico: papel por caja envolvente, rejilla
+/// inferida y avisos a la barra de estado. Duplicarlo seria garantizar que un
+/// dia diverjan.
+fn document_from_pattern(
+    cp: &engine::cp::CreasePattern,
+    mut avisos: Vec<String>,
+) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
+    // `PaperFallback::BoundingBox` (Front A): a diferencia de
+    // presets/candidatos del VAE (que siguen en modo ESTRICTO, un CP
+    // sin Border ahí es un bug del generador), un patrón de la
+    // comunidad —sobre todo `.cp`, que casi nunca declara un
+    // contorno— es un fichero AJENO: sin lazo Border cerrado, el
+    // papel se infiere de la caja envolvente en vez de rechazar el
+    // fichero.
+    let imported = editor_core::import::document_from_crease_pattern_with(
+        cp,
+        &editor_core::import::ImportOptions {
+            // Transitorio: `set_grid_spec` unas líneas más abajo lo
+            // sustituye por la rejilla INFERIDA de la geometría
+            // importada (Front B) en cuanto el documento existe —
+            // antes de eso no hay `paper_extent()` del que inferir
+            // nada (orden fijado en `design.md`, Fase 5). El valor
+            // exacto no importa: ninguna rama de `set_grid_spec`
+            // vuelve a leer `grid_divisions` (ver su doc-comment).
+            grid_divisions: 1,
+            paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+        },
+    )
+    .map_err(|e| format!("el patrón no importa como documento: {e:?}"))?;
+    let mut doc = imported.document;
+
+    // La rejilla inferida (Front B) necesita la extensión del papel
+    // Y la geometría YA importada (creases traducidas/simplificadas,
+    // no las crudas del `.cp`/FOLD) — de ahí que se lea aquí, tras
+    // construir el documento, y no antes.
+    let rebuilt = doc
+        .to_crease_pattern()
+        .map_err(|e| format!("el patrón importado no vuelve a planarizar: {e}"))?;
+    let vertices: Vec<(f64, f64)> =
+        rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
+    let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
+        .creases
+        .iter()
+        .map(|c| {
+            let a = rebuilt.vertices[c.v0].position;
+            let b = rebuilt.vertices[c.v1].position;
+            ((a.x, a.y), (b.x, b.y))
+        })
+        .collect();
+    let (spec, grid_notes) =
+        editor_core::grid_inference::infer_grid_spec(doc.paper_extent(), &vertices, &segments);
+    doc.set_grid_spec(spec);
+
+    if imported
+        .notes
+        .iter()
+        .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
+    {
+        avisos.push(
+            "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
+                .to_string(),
+        );
+    }
+
+    // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
+    // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
+    // patrón puede sacar columnas y quedarse sin filas. Quien ve un
+    // eje sin snap merece saber por qué tanto como quien no ve
+    // rejilla ninguna.
+    //
+    // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
+    // misma razón son un aviso, no tres.
+    if !grid_notes.is_empty() {
+        let mut motivos: Vec<&str> = grid_notes
+            .iter()
+            .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
+                reason.as_str()
+            })
+            .collect();
+        motivos.sort_unstable();
+        motivos.dedup();
+        let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
+            "sin rejilla"
+        } else {
+            "sin rejilla en algún eje"
+        };
+        avisos.push(format!("{alcance} ({})", motivos.join("; ")));
+    }
+
+    let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
+    Ok((doc, None, note))
+}
+
+/// La firma de un PNG. Un binario no puede pasar por [`sniff_format`], que mira
+/// caracteres: se reconoce por sus bytes.
+const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+/// La VIA BINARIA del import. Un PNG no es texto, asi que el archivo se lee
+/// siempre como BYTES y aqui se decide: firma de PNG al importador de imagenes,
+/// y si no, se interpreta como texto y sigue por el olfateo de siempre.
+///
+/// El orden importa: primero la firma binaria y luego el texto. Al reves, un
+/// PNG cuyos primeros bytes fueran validos en UTF-8 acabaria en el parser
+/// equivocado.
+fn parse_incoming_bytes(
+    bytes: &[u8],
+    kind: IncomingKind,
+) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
+    if bytes.starts_with(&PNG_MAGIC) {
+        let out = formats::raster_import::parse_png(bytes).map_err(|e| e.to_string())?;
+        let avisos = out
+            .notes
+            .iter()
+            .map(|n| match n {
+                formats::raster_import::RasterNote::PitchTooFine { pitch } => format!(
+                    "la rejilla detectada es muy fina ({pitch:.1} px por celda): la lectura de colores puede fallar"
+                ),
+                formats::raster_import::RasterNote::NoFolds => {
+                    "no se reconocio ninguna montana ni valle: si el patron viene en blanco y negro, el color no los distingue".to_string()
+                }
+            })
+            .collect();
+        return document_from_pattern(&out.cp, avisos);
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|_| "el archivo no es texto ni un PNG reconocible".to_string())?;
+    parse_incoming(text, kind)
 }
 
 /// Ventana de pegado (wasm) + diálogo de recuperación del autosave. Corre en
@@ -854,6 +903,32 @@ mod tests {
             "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
              cualquier documento previo abierto en el editor"
         );
+    }
+
+    /// GARANTIZA la via BINARIA: un PNG no es texto, asi que no puede pasar por
+    /// el olfateo de caracteres. Se reconoce por su firma de bytes y se enruta
+    /// al importador de imagenes; aqui se comprueba con un PNG roto, porque lo
+    /// que se prueba es el ENRUTADO, no la decodificacion.
+    #[test]
+    fn un_png_va_al_importador_de_imagenes() {
+        let mut bytes = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        bytes.extend_from_slice(&[0u8; 32]);
+        let err = parse_incoming_bytes(&bytes, IncomingKind::Pattern)
+            .expect_err("un PNG roto no importa");
+        assert!(err.contains("PNG"), "el error viene del importador de imagenes: {err}");
+    }
+
+    /// GARANTIZA que abrir la via binaria NO cambia el camino de siempre: unos
+    /// bytes que son texto valido siguen yendo al olfateo por contenido.
+    #[test]
+    fn el_texto_sigue_yendo_por_el_camino_de_siempre() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="black"/>
+            <line x1="2" y1="0" x2="2" y2="4" stroke="#ff0000"/>
+        </svg>"##;
+        let (doc, _prefs, _note) = parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern)
+            .expect("el texto entra igual que antes");
+        assert_eq!(doc.paper_extent(), (4.0, 4.0));
     }
 
     /// GARANTIZA que un SVG se reconoce por CONTENIDO y entra como patron
