@@ -31,12 +31,7 @@ pub struct VaeConfig {
 
 impl Default for VaeConfig {
     fn default() -> Self {
-        Self {
-            input_dim: 12,
-            hidden: vec![64, 32],
-            latent_dim: 8,
-            beta: 1.0,
-        }
+        Self { input_dim: 12, hidden: vec![64, 32], latent_dim: 8, beta: 1.0 }
     }
 }
 
@@ -44,10 +39,7 @@ impl VaeConfig {
     /// Construye una configuración razonable a partir de D, con los defaults
     /// del resto de hiperparámetros.
     pub fn with_input_dim(input_dim: usize) -> Self {
-        Self {
-            input_dim,
-            ..Default::default()
-        }
+        Self { input_dim, ..Default::default() }
     }
 }
 
@@ -78,9 +70,7 @@ pub struct Reparam {
 
 impl Reparam {
     pub fn new(seed: u64) -> Self {
-        Self {
-            rng: ChaCha8Rng::seed_from_u64(seed),
-        }
+        Self { rng: ChaCha8Rng::seed_from_u64(seed) }
     }
 
     /// Tensor N(0, I) con la forma pedida, generado con el RNG semillado.
@@ -140,15 +130,7 @@ impl Vae {
         }
         let fc_out = linear(prev, config.input_dim, vb.pp("out"))?;
 
-        Ok(Self {
-            encoder,
-            fc_mu,
-            fc_logvar,
-            decoder,
-            fc_out,
-            config,
-            device,
-        })
+        Ok(Self { encoder, fc_mu, fc_logvar, decoder, fc_out, config, device })
     }
 
     pub fn config(&self) -> &VaeConfig {
@@ -216,7 +198,12 @@ impl Vae {
 ///
 /// TODO(β-annealing): se podría hacer crecer β desde 0 durante las primeras
 /// épocas para evitar el "posterior collapse". No implementado aquí; β es fijo.
-pub fn vae_loss(recon: &Tensor, x: &Tensor, mu: &Tensor, logvar: &Tensor) -> Result<(Tensor, Tensor)> {
+pub fn vae_loss(
+    recon: &Tensor,
+    x: &Tensor,
+    mu: &Tensor,
+    logvar: &Tensor,
+) -> Result<(Tensor, Tensor)> {
     // MSE medio sobre batch × dimensiones.
     let diff = (recon - x)?;
     let recon_loss = diff.sqr()?.mean_all()?;
@@ -234,10 +221,7 @@ pub fn vae_loss(recon: &Tensor, x: &Tensor, mu: &Tensor, logvar: &Tensor) -> Res
 
 /// Optimizador AdamW sobre todas las variables del `VarMap`.
 pub fn build_optimizer(varmap: &VarMap, lr: f64) -> Result<AdamW> {
-    let params = ParamsAdamW {
-        lr,
-        ..Default::default()
-    };
+    let params = ParamsAdamW { lr, ..Default::default() };
     AdamW::new(varmap.all_vars(), params)
 }
 
@@ -256,7 +240,8 @@ pub fn save(varmap: &VarMap, metadata: &VaeMetadata, dir: impl AsRef<Path>) -> R
 /// también el `VarMap` (necesario si se quisiera continuar entrenando).
 pub fn load(dir: impl AsRef<Path>, device: &Device) -> Result<(Vae, VaeMetadata, VarMap)> {
     let dir = dir.as_ref();
-    let json = std::fs::read_to_string(dir.join("metadata.json")).map_err(candle_core::Error::wrap)?;
+    let json =
+        std::fs::read_to_string(dir.join("metadata.json")).map_err(candle_core::Error::wrap)?;
     let metadata: VaeMetadata = serde_json::from_str(&json).map_err(candle_core::Error::wrap)?;
 
     let mut varmap = VarMap::new();

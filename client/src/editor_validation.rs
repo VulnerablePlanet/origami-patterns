@@ -334,12 +334,8 @@ mod tests {
         let cp = s.to_crease_pattern().unwrap();
         let report = validate_crease_pattern(&cp, &ValidationConfig::default());
         let state = live_validation(&s);
-        let live_maekawa_bad: Vec<(f64, f64)> = state
-            .markers()
-            .iter()
-            .filter(|m| !m.maekawa_ok)
-            .map(|m| m.position)
-            .collect();
+        let live_maekawa_bad: Vec<(f64, f64)> =
+            state.markers().iter().filter(|m| !m.maekawa_ok).map(|m| m.position).collect();
         let report_maekawa_bad: Vec<(f64, f64)> = report
             .maekawa_violations
             .iter()

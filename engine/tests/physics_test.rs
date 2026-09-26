@@ -12,27 +12,13 @@ use nalgebra::{Point2, Point3, Vector3};
 
 /// Papel cuadrado unidad: 4 vértices de borde, una cara, 4 aristas `Border`.
 fn unit_square() -> CreasePattern {
-    let vertex = |x: f64, y: f64| Vertex {
-        position: Point2::new(x, y),
-        is_boundary: true,
-    };
-    let border = |v0, v1| Crease {
-        v0,
-        v1,
-        assignment: CreaseAssignment::Border,
-        target_fold_angle: 0.0,
-    };
+    let vertex = |x: f64, y: f64| Vertex { position: Point2::new(x, y), is_boundary: true };
+    let border =
+        |v0, v1| Crease { v0, v1, assignment: CreaseAssignment::Border, target_fold_angle: 0.0 };
     CreasePattern {
-        vertices: vec![
-            vertex(0.0, 0.0),
-            vertex(1.0, 0.0),
-            vertex(1.0, 1.0),
-            vertex(0.0, 1.0),
-        ],
+        vertices: vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(1.0, 1.0), vertex(0.0, 1.0)],
         creases: vec![border(0, 1), border(1, 2), border(2, 3), border(3, 0)],
-        faces: vec![Face {
-            vertices: vec![0, 1, 2, 3],
-        }],
+        faces: vec![Face { vertices: vec![0, 1, 2, 3] }],
     }
 }
 
@@ -40,24 +26,11 @@ fn unit_square() -> CreasePattern {
 /// deduplicación de una arista compartida (la diagonal) y el reparto de masa
 /// por área dual sobre triángulos.
 fn square_split_diagonal() -> CreasePattern {
-    let vertex = |x: f64, y: f64| Vertex {
-        position: Point2::new(x, y),
-        is_boundary: true,
-    };
-    let crease = |v0, v1, a| Crease {
-        v0,
-        v1,
-        assignment: a,
-        target_fold_angle: 0.0,
-    };
+    let vertex = |x: f64, y: f64| Vertex { position: Point2::new(x, y), is_boundary: true };
+    let crease = |v0, v1, a| Crease { v0, v1, assignment: a, target_fold_angle: 0.0 };
     use CreaseAssignment::{Border, Valley};
     CreasePattern {
-        vertices: vec![
-            vertex(0.0, 0.0),
-            vertex(1.0, 0.0),
-            vertex(1.0, 1.0),
-            vertex(0.0, 1.0),
-        ],
+        vertices: vec![vertex(0.0, 0.0), vertex(1.0, 0.0), vertex(1.0, 1.0), vertex(0.0, 1.0)],
         creases: vec![
             crease(0, 1, Border),
             crease(1, 2, Border),
@@ -65,14 +38,7 @@ fn square_split_diagonal() -> CreasePattern {
             crease(3, 0, Border),
             crease(0, 2, Valley),
         ],
-        faces: vec![
-            Face {
-                vertices: vec![0, 1, 2],
-            },
-            Face {
-                vertices: vec![0, 2, 3],
-            },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![0, 2, 3] }],
     }
 }
 
@@ -81,9 +47,7 @@ fn square_split_diagonal() -> CreasePattern {
 #[test]
 fn total_mass_equals_density_times_area() {
     let cp = unit_square();
-    let params = PhysicsParams {
-        surface_density: 2.0,
-    };
+    let params = PhysicsParams { surface_density: 2.0 };
     let state = PhysicsState::rest_from_pattern(&cp, &params).unwrap();
     // Área del cuadrado unidad = 1; densidad 2 → masa total 2.
     assert_relative_eq!(state.total_mass(), 2.0, epsilon = 1e-12);
@@ -151,10 +115,7 @@ fn rest_state_matches_flat_pattern_bit_exact() {
     let state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
     // Posiciones = estado plano (x, y, 0) BIT A BIT.
     for (v, vertex) in cp.vertices.iter().enumerate() {
-        assert_eq!(
-            state.positions[v],
-            Point3::new(vertex.position.x, vertex.position.y, 0.0)
-        );
+        assert_eq!(state.positions[v], Point3::new(vertex.position.x, vertex.position.y, 0.0));
     }
     // Velocidad nula en reposo.
     for velocity in &state.velocities {
@@ -173,9 +134,7 @@ fn rest_state_matches_flat_pattern_bit_exact() {
 fn invalid_density_is_rejected() {
     let cp = unit_square();
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        let params = PhysicsParams {
-            surface_density: bad,
-        };
+        let params = PhysicsParams { surface_density: bad };
         assert!(PhysicsState::rest_from_pattern(&cp, &params).is_err());
     }
 }
@@ -183,9 +142,7 @@ fn invalid_density_is_rejected() {
 #[test]
 fn degenerate_face_is_rejected() {
     let mut cp = unit_square();
-    cp.faces.push(Face {
-        vertices: vec![0, 1],
-    });
+    cp.faces.push(Face { vertices: vec![0, 1] });
     assert!(PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).is_err());
 }
 
@@ -381,11 +338,7 @@ fn energy_is_se3_invariant() {
     let r = Rotation3::from_euler_angles(0.3, -0.7, 1.1);
     let t = Vector3::new(2.5, -1.0, 4.2);
     let mut moved = state.clone();
-    moved.positions = state
-        .positions
-        .iter()
-        .map(|p| Point3::from(r * p.coords + t))
-        .collect();
+    moved.positions = state.positions.iter().map(|p| Point3::from(r * p.coords + t)).collect();
     let transformed = elastic_energy(&moved, &hinges, &mat);
     assert_relative_eq!(base, transformed, epsilon = 1e-9);
 }
@@ -417,11 +370,7 @@ fn linear_momentum_is_conserved() {
     let p0 = total_momentum(&state);
 
     // Sin disipación: este test certifica el integrador CONSERVATIVO de 8.2.
-    let params = IntegratorParams {
-        dt: 1.0 / 60.0,
-        substeps: 10,
-        ..IntegratorParams::default()
-    };
+    let params = IntegratorParams { dt: 1.0 / 60.0, substeps: 10, ..IntegratorParams::default() };
     for _ in 0..50 {
         xpbd_step(&mut state, &hinges, &mat, &params, &[]);
     }
@@ -444,11 +393,7 @@ fn mechanical_energy_does_not_grow() {
     // Sin disipación: amortiguar haría BAJAR la energía, y lo que se certifica
     // aquí es que no CRECE — con damping el test pasaría por el motivo
     // equivocado y dejaría de vigilar la estabilidad del integrador.
-    let params = IntegratorParams {
-        dt: 1.0 / 120.0,
-        substeps: 10,
-        ..IntegratorParams::default()
-    };
+    let params = IntegratorParams { dt: 1.0 / 120.0, substeps: 10, ..IntegratorParams::default() };
     let mut max_e: f64 = e0;
     for _ in 0..300 {
         xpbd_step(&mut state, &hinges, &mat, &params, &[]);
@@ -456,10 +401,7 @@ fn mechanical_energy_does_not_grow() {
         assert!(e.is_finite(), "energía no finita");
         max_e = max_e.max(e);
     }
-    assert!(
-        max_e <= e0 * (1.0 + 1e-3),
-        "la energía creció: {max_e} > {e0}"
-    );
+    assert!(max_e <= e0 * (1.0 + 1e-3), "la energía creció: {max_e} > {e0}");
 }
 
 #[test]
@@ -474,26 +416,14 @@ fn single_bar_oscillator_matches_analytic_frequency() {
         positions: vec![Point3::new(0.0, 0.0, 0.0), Point3::new(1.0 + amp, 0.0, 0.0)],
         velocities: vec![Vector3::zeros(); 2],
         masses: vec![1.0, m],
-        bars: vec![Bar {
-            i: 0,
-            j: 1,
-            rest_length: 1.0,
-        }],
+        bars: vec![Bar { i: 0, j: 1, rest_length: 1.0 }],
     };
-    let mat = Material {
-        k_stretch: k,
-        k_bend: 1.0,
-        k_fold: 1.0,
-    };
+    let mat = Material { k_stretch: k, k_bend: 1.0, k_fold: 1.0 };
     let pinned = [true, false];
     let dt = 0.01;
     // Sin disipación: un oscilador amortiguado NO tiene la frecuencia analítica
     // √(k/m) que este test compara.
-    let params = IntegratorParams {
-        dt,
-        substeps: 1,
-        ..IntegratorParams::default()
-    };
+    let params = IntegratorParams { dt, substeps: 1, ..IntegratorParams::default() };
 
     let mut xs = Vec::new();
     for _ in 0..800 {
@@ -501,12 +431,7 @@ fn single_bar_oscillator_matches_analytic_frequency() {
         xs.push(state.positions[1].x);
     }
     // El mínimo de x ocurre en el semiperiodo (extremo opuesto de la oscilación).
-    let imin = xs
-        .iter()
-        .enumerate()
-        .min_by(|a, b| a.1.partial_cmp(b.1).unwrap())
-        .unwrap()
-        .0;
+    let imin = xs.iter().enumerate().min_by(|a, b| a.1.partial_cmp(b.1).unwrap()).unwrap().0;
     let measured_period = 2.0 * (imin as f64 + 1.0) * dt;
     let analytic_period = 2.0 * std::f64::consts::PI * (m / k).sqrt();
     assert_relative_eq!(measured_period, analytic_period, epsilon = 0.02);
@@ -520,16 +445,10 @@ fn single_bar_oscillator_matches_analytic_frequency() {
 /// Los radios son creases; el aro, borde. Plano → defecto del centro = 0.
 fn flat_fan(n: usize) -> CreasePattern {
     use std::f64::consts::TAU;
-    let mut vertices = vec![Vertex {
-        position: Point2::new(0.0, 0.0),
-        is_boundary: false,
-    }];
+    let mut vertices = vec![Vertex { position: Point2::new(0.0, 0.0), is_boundary: false }];
     for k in 0..n {
         let a = TAU * k as f64 / n as f64;
-        vertices.push(Vertex {
-            position: Point2::new(a.cos(), a.sin()),
-            is_boundary: true,
-        });
+        vertices.push(Vertex { position: Point2::new(a.cos(), a.sin()), is_boundary: true });
     }
     let mut creases = Vec::new();
     let mut faces = Vec::new();
@@ -548,15 +467,9 @@ fn flat_fan(n: usize) -> CreasePattern {
             assignment: CreaseAssignment::Border,
             target_fold_angle: 0.0,
         });
-        faces.push(Face {
-            vertices: vec![0, r0, r1],
-        });
+        faces.push(Face { vertices: vec![0, r0, r1] });
     }
-    CreasePattern {
-        vertices,
-        creases,
-        faces,
-    }
+    CreasePattern { vertices, creases, faces }
 }
 
 #[test]
@@ -587,11 +500,8 @@ fn angular_defect_is_rigid_motion_invariant() {
 
     let r = Rotation3::from_euler_angles(0.4, -0.9, 1.3);
     let t = Vector3::new(-3.0, 1.5, 2.0);
-    let moved: Vec<Point3<f64>> = frame
-        .positions
-        .iter()
-        .map(|p| Point3::from(r * p.coords + t))
-        .collect();
+    let moved: Vec<Point3<f64>> =
+        frame.positions.iter().map(|p| Point3::from(r * p.coords + t)).collect();
     let after = max_interior_angular_defect(&moved, &cp);
     assert_relative_eq!(base, after, epsilon = 1e-9);
 }
@@ -601,15 +511,11 @@ fn stretching_a_vertex_is_detected_as_non_developable() {
     // El certificado debe poder FALLAR: mover el vértice interior fuera del plano
     // dejando fijos sus vecinos estira las barras y curva el papel → defecto ≠ 0.
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
-    let mut pos = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default())
-        .unwrap()
-        .positions;
+    let mut pos =
+        PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap().positions;
     pos[4].coords[2] += 0.3; // vértice interior 4 levantado.
     let defect = max_interior_angular_defect(&pos, &cp);
-    assert!(
-        defect > 1e-2,
-        "el certificado no detectó el estiramiento: {defect}"
-    );
+    assert!(defect > 1e-2, "el certificado no detectó el estiramiento: {defect}");
 }
 
 #[test]
@@ -646,7 +552,10 @@ fn max_pairwise_distance_diff(a: &[Point3<f64>], b: &[Point3<f64>]) -> f64 {
 
 /// Bisagras con el reposo de cada pliegue fijado al ángulo diédrico OBJETIVO,
 /// leído de un frame rígido de referencia.
-fn hinges_driven_to_frame(cp: &CreasePattern, frame_positions: &[Point3<f64>]) -> Vec<engine::physics::Hinge> {
+fn hinges_driven_to_frame(
+    cp: &CreasePattern,
+    frame_positions: &[Point3<f64>],
+) -> Vec<engine::physics::Hinge> {
     let mut hinges = hinges_from_pattern(cp).unwrap();
     for h in hinges.iter_mut() {
         if h.kind == HingeKind::Fold {
@@ -668,11 +577,7 @@ fn rigid_state_is_a_physics_equilibrium() {
 
     let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
     state.positions = frame.positions.clone();
-    let mat = Material {
-        k_stretch: 1.0,
-        k_bend: 1.0,
-        k_fold: 1.0,
-    };
+    let mat = Material { k_stretch: 1.0, k_bend: 1.0, k_fold: 1.0 };
     let grad = elastic_gradient(&state, &hinges, &mat);
     let max_force = grad.iter().map(|g| g.norm()).fold(0.0, f64::max);
     assert!(max_force < 1e-6, "el estado rígido no es equilibrio: {max_force}");
@@ -717,21 +622,11 @@ use engine::physics::{advance_with_ccd, drag_vertex, StepOutcome};
 
 /// CP mínimo de dos triángulos independientes (papeles separados).
 fn two_triangle_cp() -> Cp {
-    let vtx = || Vertex {
-        position: Point2::new(0.0, 0.0),
-        is_boundary: true,
-    };
+    let vtx = || Vertex { position: Point2::new(0.0, 0.0), is_boundary: true };
     Cp {
         vertices: (0..6).map(|_| vtx()).collect(),
         creases: vec![],
-        faces: vec![
-            Face {
-                vertices: vec![0, 1, 2],
-            },
-            Face {
-                vertices: vec![3, 4, 5],
-            },
-        ],
+        faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
     }
 }
 
@@ -796,10 +691,7 @@ fn infeasible_step_leaves_geometry_intact() {
     let before = state.positions.clone();
     let proposed = two_triangle_positions(-1.0); // tunneling
 
-    let params = CcdParams {
-        contact_gap: 1e-3,
-        max_iterations: 1,
-    };
+    let params = CcdParams { contact_gap: 1e-3, max_iterations: 1 };
     let outcome = advance_with_ccd(&mut state, &mesh, &proposed, &params, 0.9);
     assert_eq!(outcome, StepOutcome::Rejected);
     assert_eq!(state.positions, before, "la geometría debía quedar intacta");
@@ -863,11 +755,8 @@ fn session_at_rest_stays_at_rest() {
     for _ in 0..50 {
         session.step();
     }
-    let max_disp = initial
-        .iter()
-        .zip(session.positions())
-        .map(|(a, b)| (a - b).norm())
-        .fold(0.0, f64::max);
+    let max_disp =
+        initial.iter().zip(session.positions()).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
     assert!(max_disp < 1e-9, "el reposo derivó: {max_disp}");
 }
 
@@ -934,9 +823,7 @@ fn physics_acts_where_the_rigid_solver_refuses_and_does_not_fake_it() {
     // solver se negaba a plegar nada multi-GDL; desde que sabe conducirlos
     // devuelve un recorrido y dice cuántos grados tiene. Lo que importa aquí
     // sigue siendo lo mismo: que NO sea uno.
-    let dof = bar_hinge_solve(&cp, &BarHingeConfig::default())
-        .map(|t| t.dof)
-        .unwrap_or(0);
+    let dof = bar_hinge_solve(&cp, &BarHingeConfig::default()).map(|t| t.dof).unwrap_or(0);
     assert_ne!(dof, 1, "el vertice de grado 8 NO debe certificar 1-GDL");
     let folded = fold_by_physics(&cp, &QuasiStaticParams::default()).unwrap();
     assert!(
@@ -977,12 +864,9 @@ fn eight_fold_vertex() -> CreasePattern {
 fn a_folding_session_starts_flat_and_folds_over_time() {
     use engine::physics::PhysicsSession;
     let cp = CreasePattern::from_json_str(SINGLE_VERTEX_MIURA).unwrap();
-    let mut session = PhysicsSession::folded_from_pattern(
-        &cp,
-        &PhysicsParams::default(),
-        Material::default(),
-    )
-    .unwrap();
+    let mut session =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
     assert_eq!(session.fold_progress, 0.0, "arranca sin plegar");
     assert!(!session.is_animating(), "y en MANUAL: no se pliega sola");
     let flat = session.positions().iter().map(|p| p.z.abs()).fold(0.0, f64::max);
@@ -1022,10 +906,7 @@ fn a_quad_panel_resists_shear() {
     let state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
     // El perímetro son 4 aristas; la diagonal del abanico hace la quinta.
     assert_eq!(state.bars.len(), 5, "perimetro + diagonal de triangulacion");
-    assert!(
-        state.bars.iter().any(|b| (b.i, b.j) == (0, 2)),
-        "la diagonal debe existir como barra"
-    );
+    assert!(state.bars.iter().any(|b| (b.i, b.j) == (0, 2)), "la diagonal debe existir como barra");
 
     // Rombo: cada lado sigue midiendo 1, pero las diagonales cambian.
     let (c, s) = (0.6_f64, 0.8_f64); // c² + s² = 1
@@ -1143,10 +1024,7 @@ fn the_fold_control_works_through_the_viewers_own_loop() {
         }
     };
     let plegado = |s: &PhysicsSession| -> f64 {
-        folds
-            .iter()
-            .map(|&(i, j, a, b)| dihedral_angle(s.positions(), i, j, a, b).abs())
-            .sum()
+        folds.iter().map(|&(i, j, a, b)| dihedral_angle(s.positions(), i, j, a, b).abs()).sum()
     };
 
     // El recorrido va en pasos, como cuando se ARRASTRA el mando: cada posición
@@ -1271,12 +1149,7 @@ fn the_paper_follows_the_indicator_in_the_right_direction() {
 
 /// Energía cinética total: lo que el papel arrastra encima.
 fn kinetic(s: &engine::physics::PhysicsSession) -> f64 {
-    s.state
-        .velocities
-        .iter()
-        .zip(&s.state.masses)
-        .map(|(v, m)| 0.5 * m * v.norm_squared())
-        .sum()
+    s.state.velocities.iter().zip(&s.state.masses).map(|(v, m)| 0.5 * m * v.norm_squared()).sum()
 }
 
 /// GARANTIZA que la animación NO produce TURBULENCIA.
@@ -1340,9 +1213,12 @@ fn simulating_without_a_trajectory_still_relaxes_between_advances() {
     use engine::physics::PhysicsSession;
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     let desnuda = || {
-        let mut s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         s.trajectory = None;
         s
     };
@@ -1455,13 +1331,9 @@ fn round_trip(cp: &CreasePattern, pasos: usize) -> (Recorrido, Recorrido) {
         }
         s.positions().to_vec()
     };
-    let ida: Vec<_> = (0..=pasos)
-        .map(|k| avanza(&mut s, k as f64 / pasos as f64))
-        .collect();
-    let mut vuelta: Vec<_> = (0..=pasos)
-        .rev()
-        .map(|k| avanza(&mut s, k as f64 / pasos as f64))
-        .collect();
+    let ida: Vec<_> = (0..=pasos).map(|k| avanza(&mut s, k as f64 / pasos as f64)).collect();
+    let mut vuelta: Vec<_> =
+        (0..=pasos).rev().map(|k| avanza(&mut s, k as f64 / pasos as f64)).collect();
     vuelta.reverse();
     (ida, vuelta)
 }
@@ -1483,18 +1355,11 @@ fn round_trip(cp: &CreasePattern, pasos: usize) -> (Recorrido, Recorrido) {
 /// quedaba con 1.71 rad — o sea, no volvía a plano.
 #[test]
 fn moving_the_indicator_down_undoes_exactly_what_moving_it_up_did() {
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3),
-    ] {
+    for (nombre, json) in [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3)] {
         let cp = CreasePattern::from_json_str(json).unwrap();
         let (ida, vuelta) = round_trip(&cp, 20);
         for (k, (a, b)) in ida.iter().zip(&vuelta).enumerate() {
-            let peor = a
-                .iter()
-                .zip(b)
-                .map(|(p, q)| (p - q).norm())
-                .fold(0.0, f64::max);
+            let peor = a.iter().zip(b).map(|(p, q)| (p - q).norm()).fold(0.0, f64::max);
             assert_eq!(
                 peor, 0.0,
                 "{nombre}: en el punto {k}/20 del mando la forma de la VUELTA no es la de \
@@ -1513,14 +1378,14 @@ fn moving_the_indicator_down_undoes_exactly_what_moving_it_up_did() {
 #[test]
 fn the_paper_comes_back_flat_when_the_indicator_returns_to_zero() {
     use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3),
-    ] {
+    for (nombre, json) in [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3)] {
         let cp = CreasePattern::from_json_str(json).unwrap();
-        let mut s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         for k in (0..=20).rev().chain(0..=20).chain((0..=20).rev()) {
             s.set_fold_progress(k as f64 / 20.0);
             for _ in 0..96 {
@@ -1559,9 +1424,12 @@ fn the_shape_depends_only_on_where_the_indicator_is_not_on_how_it_got_there() {
     use engine::physics::PhysicsSession;
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     let forma = |camino: &[f64]| -> Vec<Point3<f64>> {
-        let mut s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         for &p in camino {
             s.set_fold_progress(p);
             for _ in 0..96 {
@@ -1578,11 +1446,7 @@ fn the_shape_depends_only_on_where_the_indicator_is_not_on_how_it_got_there() {
     let arrastre = forma(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6]);
     let rodeo = forma(&[1.0, 0.0, 1.0, 0.3, 0.6]);
     for (nombre, otra) in [("arrastrando", &arrastre), ("con rodeo", &rodeo)] {
-        let peor = salto
-            .iter()
-            .zip(otra)
-            .map(|(p, q)| (p - q).norm())
-            .fold(0.0, f64::max);
+        let peor = salto.iter().zip(otra).map(|(p, q)| (p - q).norm()).fold(0.0, f64::max);
         assert_eq!(
             peor, 0.0,
             "llegar al 0.6 {nombre} da una forma distinta que saltar ahi directamente \
@@ -1601,14 +1465,14 @@ fn the_shape_depends_only_on_where_the_indicator_is_not_on_how_it_got_there() {
 #[test]
 fn the_precomputed_trajectory_folds_every_crease_the_way_it_was_drawn() {
     use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3),
-    ] {
+    for (nombre, json) in [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3)] {
         let cp = CreasePattern::from_json_str(json).unwrap();
-        let mut s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         for k in 0..=40 {
             s.set_fold_progress(k as f64 / 40.0);
             for h in s.hinges.iter().filter(|h| h.kind == HingeKind::Fold) {
@@ -1633,7 +1497,6 @@ fn the_precomputed_trajectory_folds_every_crease_the_way_it_was_drawn() {
         }
     }
 }
-
 
 /// GARANTIZA que el recorrido se termina de calcular SOLO, con el bucle del
 /// visor, sin que nadie tenga que pedírselo.
@@ -1676,10 +1539,7 @@ fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
         );
     }
     // 120 muestras a ocho por frame: quince frames, un cuarto de segundo.
-    assert!(
-        frames <= 20,
-        "el recorrido deberia estar listo en ~15 frames, tardo {frames}"
-    );
+    assert!(frames <= 20, "el recorrido deberia estar listo en ~15 frames, tardo {frames}");
 }
 
 /// GARANTIZA que mientras el recorrido se calcula, el papel QUE SE VE obedece al
@@ -1726,7 +1586,6 @@ fn while_the_trajectory_is_being_built_the_paper_still_obeys_the_indicator() {
     }
 }
 
-
 /// GARANTIZA que con el indicador AL MÁXIMO el papel se pliega de verdad: sus
 /// pliegues llegan a cerrarse, no se quedan a medias.
 ///
@@ -1751,14 +1610,14 @@ fn while_the_trajectory_is_being_built_the_paper_still_obeys_the_indicator() {
 fn at_full_indicator_the_creases_actually_close() {
     use engine::physics::{dihedral_angle, HingeKind, PhysicsSession};
     use std::f64::consts::PI;
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3),
-    ] {
+    for (nombre, json) in [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3)] {
         let cp = CreasePattern::from_json_str(json).unwrap();
-        let mut s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         s.precompute_trajectory(120);
         s.set_fold_progress(1.0);
         let mas_cerrado = s
@@ -1787,14 +1646,14 @@ fn at_full_indicator_the_creases_actually_close() {
 #[test]
 fn folding_all_the_way_does_not_stretch_the_paper() {
     use engine::physics::PhysicsSession;
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3),
-    ] {
+    for (nombre, json) in [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3)] {
         let cp = CreasePattern::from_json_str(json).unwrap();
-        let mut s =
-            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
-                .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
         s.precompute_trajectory(120);
         s.set_fold_progress(1.0);
         let estira = s
@@ -1814,7 +1673,6 @@ fn folding_all_the_way_does_not_stretch_the_paper() {
         );
     }
 }
-
 
 /// El mismo CP con todas sus posiciones multiplicadas por `k`: el MISMO dibujo,
 /// dibujado más grande o más pequeño.
@@ -1853,10 +1711,7 @@ fn scaled(cp: &CreasePattern, k: f64) -> CreasePattern {
 #[test]
 fn the_same_drawing_folds_the_same_at_any_size() {
     use engine::physics::PhysicsSession;
-    for (nombre, json) in [
-        ("vertice suelto", SINGLE_VERTEX_MIURA),
-        ("miura 3x3", MIURA_3X3),
-    ] {
+    for (nombre, json) in [("vertice suelto", SINGLE_VERTEX_MIURA), ("miura 3x3", MIURA_3X3)] {
         let base = CreasePattern::from_json_str(json).unwrap();
         let forma = |k: f64| -> Vec<Point3<f64>> {
             let cp = scaled(&base, k);
@@ -1875,11 +1730,8 @@ fn the_same_drawing_folds_the_same_at_any_size() {
         let escala: f64 = 1.0;
         for k in [0.2, 5.0] {
             let otra = forma(k);
-            let peor = referencia
-                .iter()
-                .zip(&otra)
-                .map(|(a, b)| (a - b).norm())
-                .fold(0.0, f64::max);
+            let peor =
+                referencia.iter().zip(&otra).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
             assert!(
                 peor < 0.05 * escala,
                 "{nombre}: dibujado {k}x mas grande, la forma plegada difiere en {peor:.3} \

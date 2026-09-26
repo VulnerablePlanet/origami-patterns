@@ -232,9 +232,7 @@ pub fn approximate_layer_order(cp: &CreasePattern, frame: &FoldFrame) -> Approxi
         })
         .collect();
     order.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-    ApproximateLayerOrder {
-        face_order: order.into_iter().map(|(_, i)| i).collect(),
-    }
+    ApproximateLayerOrder { face_order: order.into_iter().map(|(_, i)| i).collect() }
 }
 
 /// Normal media de las caras (suma de normales de Newell por cara, sin
@@ -306,18 +304,14 @@ pub fn flat_state_check(
             });
         }
     }
-    let (origin, normal) = fit_plane(&frame.positions).ok_or(LayerOrderError::NotFlatState {
-        reason: NotFlatReason::DegenerateGeometry,
-    })?;
+    let (origin, normal) = fit_plane(&frame.positions)
+        .ok_or(LayerOrderError::NotFlatState { reason: NotFlatReason::DegenerateGeometry })?;
     for (v, p) in frame.positions.iter().enumerate() {
         let d =
             normal.0 * (p.x - origin.x) + normal.1 * (p.y - origin.y) + normal.2 * (p.z - origin.z);
         if d.abs() > tolerance {
             return Err(LayerOrderError::NotFlatState {
-                reason: NotFlatReason::NotCoplanar {
-                    vertex: v,
-                    distance: d.abs(),
-                },
+                reason: NotFlatReason::NotCoplanar { vertex: v, distance: d.abs() },
             });
         }
     }
@@ -335,10 +329,7 @@ pub fn flat_state_check(
             Point2::new(dot(u, d), dot(w, d))
         })
         .collect();
-    Ok(FlatState {
-        positions_2d,
-        tolerance,
-    })
+    Ok(FlatState { positions_2d, tolerance })
 }
 
 /// Plano por centroide + la normal de mayor módulo entre todos los pares de
@@ -363,11 +354,7 @@ fn fit_plane(points: &[Point3<f64>]) -> Option<(Point3<f64>, (f64, f64, f64))> {
         for j in (i + 1)..points.len() {
             let a = points[i] - centroid;
             let b = points[j] - centroid;
-            let cr = (
-                a.y * b.z - a.z * b.y,
-                a.z * b.x - a.x * b.z,
-                a.x * b.y - a.y * b.x,
-            );
+            let cr = (a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
             let l = (cr.0 * cr.0 + cr.1 * cr.1 + cr.2 * cr.2).sqrt();
             if l > best_len {
                 best_len = l;
@@ -378,10 +365,7 @@ fn fit_plane(points: &[Point3<f64>]) -> Option<(Point3<f64>, (f64, f64, f64))> {
     if best_len == 0.0 {
         return None;
     }
-    Some((
-        centroid,
-        (best.0 / best_len, best.1 / best_len, best.2 / best_len),
-    ))
+    Some((centroid, (best.0 / best_len, best.1 / best_len, best.2 / best_len)))
 }
 
 fn plane_basis_u(n: (f64, f64, f64)) -> (f64, f64, f64) {
@@ -405,11 +389,7 @@ fn dot(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
 }
 
 fn cross(a: (f64, f64, f64), b: (f64, f64, f64)) -> (f64, f64, f64) {
-    (
-        a.1 * b.2 - a.2 * b.1,
-        a.2 * b.0 - a.0 * b.2,
-        a.0 * b.1 - a.1 * b.0,
-    )
+    (a.1 * b.2 - a.2 * b.1, a.2 * b.0 - a.0 * b.2, a.0 * b.1 - a.1 * b.0)
 }
 
 // ===========================================================================
@@ -430,15 +410,10 @@ pub fn exact_layer_order(
 ) -> Result<LayerCertificate, LayerOrderError> {
     let n = cp.faces.len();
     if n > MAX_FACES_EXACT {
-        return Err(LayerOrderError::TooManyFaces {
-            count: n,
-            limit: MAX_FACES_EXACT,
-        });
+        return Err(LayerOrderError::TooManyFaces { count: n, limit: MAX_FACES_EXACT });
     }
     if n == 0 {
-        return Ok(LayerCertificate {
-            layer_of_face: Vec::new(),
-        });
+        return Ok(LayerCertificate { layer_of_face: Vec::new() });
     }
     let geometry = ConstraintSet::build(cp, flat);
     let mut stack: Vec<FaceId> = Vec::with_capacity(n);
@@ -466,10 +441,7 @@ pub fn count_valid_layer_orders(
 ) -> Result<usize, LayerOrderError> {
     let n = cp.faces.len();
     if n > MAX_FACES_EXACT {
-        return Err(LayerOrderError::TooManyFaces {
-            count: n,
-            limit: MAX_FACES_EXACT,
-        });
+        return Err(LayerOrderError::TooManyFaces { count: n, limit: MAX_FACES_EXACT });
     }
     if n == 0 {
         return Ok(1);
@@ -498,15 +470,10 @@ pub fn enumerate_valid_layer_orders(
 ) -> Result<Vec<LayerCertificate>, LayerOrderError> {
     let n = cp.faces.len();
     if n > MAX_FACES_EXACT {
-        return Err(LayerOrderError::TooManyFaces {
-            count: n,
-            limit: MAX_FACES_EXACT,
-        });
+        return Err(LayerOrderError::TooManyFaces { count: n, limit: MAX_FACES_EXACT });
     }
     if n == 0 {
-        return Ok(vec![LayerCertificate {
-            layer_of_face: Vec::new(),
-        }]);
+        return Ok(vec![LayerCertificate { layer_of_face: Vec::new() }]);
     }
     let geometry = ConstraintSet::build(cp, flat);
     let mut stack: Vec<FaceId> = Vec::with_capacity(n);
@@ -570,10 +537,7 @@ pub fn induced_assignment(
             if da.abs() <= eps || db.abs() <= eps || da.signum() != db.signum() {
                 return CreaseAssignment::Flat;
             }
-            let (oa, ob) = (
-                folded_signed_area(cp, flat, a),
-                folded_signed_area(cp, flat, b),
-            );
+            let (oa, ob) = (folded_signed_area(cp, flat, a), folded_signed_area(cp, flat, b));
             if oa == 0.0 || ob == 0.0 || oa.signum() == ob.signum() {
                 // Dos caras del mismo lado de la crease con la MISMA
                 // orientación no salen de ninguna reflexión: geometría que
@@ -812,12 +776,7 @@ impl ConstraintSet {
         let face_polys: Vec<Vec<Point2<f64>>> = cp
             .faces
             .iter()
-            .map(|face| {
-                face.vertices
-                    .iter()
-                    .map(|&v| flat.positions_2d[v])
-                    .collect()
-            })
+            .map(|face| face.vertices.iter().map(|&v| flat.positions_2d[v]).collect())
             .collect();
 
         // Clasificación de cada crease interior POR GEOMETRÍA del estado
@@ -854,12 +813,7 @@ impl ConstraintSet {
             } else {
                 (adjacent[1], adjacent[0])
             };
-            state_creases.push(StateCrease {
-                crease: ci,
-                face_plus,
-                face_minus,
-                folded,
-            });
+            state_creases.push(StateCrease { crease: ci, face_plus, face_minus, folded });
         }
 
         // Regla general: cara c cuyo interior solapa el segmento de una
@@ -935,11 +889,7 @@ impl ConstraintSet {
                 }
             }
         }
-        ConstraintSet {
-            not_between,
-            taco_taco,
-            tortilla_tortilla,
-        }
+        ConstraintSet { not_between, taco_taco, tortilla_tortilla }
     }
 }
 
@@ -1100,18 +1050,9 @@ mod tests {
     /// interiores: la puerta local es trivial y el fixture aísla el
     /// contrato de capas.
     fn book_fold() -> (CreasePattern, FoldFrame) {
-        let v = |x: f64, y: f64| Vertex {
-            position: Point2::new(x, y),
-            is_boundary: true,
-        };
-        let vertices = vec![
-            v(0.0, 0.0),
-            v(1.0, 0.0),
-            v(2.0, 0.0),
-            v(0.0, 1.0),
-            v(1.0, 1.0),
-            v(2.0, 1.0),
-        ];
+        let v = |x: f64, y: f64| Vertex { position: Point2::new(x, y), is_boundary: true };
+        let vertices =
+            vec![v(0.0, 0.0), v(1.0, 0.0), v(2.0, 0.0), v(0.0, 1.0), v(1.0, 1.0), v(2.0, 1.0)];
         let crease = |v0: usize, v1: usize, assignment: CreaseAssignment| Crease {
             v0,
             v1,
@@ -1122,38 +1063,14 @@ mod tests {
         for (v0, v1) in [(0, 1), (1, 2), (2, 5), (5, 4), (4, 3), (3, 0)] {
             creases.push(crease(v0, v1, CreaseAssignment::Border));
         }
-        let faces = vec![
-            Face {
-                vertices: vec![0, 1, 4, 3],
-            },
-            Face {
-                vertices: vec![1, 2, 5, 4],
-            },
-        ];
+        let faces = vec![Face { vertices: vec![0, 1, 4, 3] }, Face { vertices: vec![1, 2, 5, 4] }];
         let fold_angles = creases.iter().map(|_| 0.0).collect();
         // Plegado: la mitad derecha refleja sobre x=1 (x' = 2 - x).
-        let folded = [
-            (0.0, 0.0),
-            (1.0, 0.0),
-            (0.0, 0.0),
-            (0.0, 1.0),
-            (1.0, 1.0),
-            (0.0, 1.0),
-        ];
-        let positions = folded
-            .iter()
-            .map(|&(x, y)| Point3::new(x, y, 0.0))
-            .collect();
+        let folded = [(0.0, 0.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.0, 1.0)];
+        let positions = folded.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
         (
-            CreasePattern {
-                vertices,
-                creases,
-                faces,
-            },
-            FoldFrame {
-                state: FoldState { fold_angles },
-                positions,
-            },
+            CreasePattern { vertices, creases, faces },
+            FoldFrame { state: FoldState { fold_angles }, positions },
         )
     }
 
@@ -1165,10 +1082,7 @@ mod tests {
         let (cp, frame) = book_fold();
         let flat = flat_state_check(&cp, &frame, 1e-9).expect("estado plano");
         let orders = enumerate_valid_layer_orders(&cp, &flat).expect("bajo el tope");
-        assert_eq!(
-            orders.len(),
-            count_valid_layer_orders(&cp, &flat).expect("bajo el tope")
-        );
+        assert_eq!(orders.len(), count_valid_layer_orders(&cp, &flat).expect("bajo el tope"));
         assert_eq!(orders.len(), 2);
         let witness = exact_layer_order(&cp, &flat).expect("hay orden");
         assert_eq!(orders[0], witness);
@@ -1189,10 +1103,7 @@ mod tests {
             .collect();
         let mut sorted = induced.clone();
         sorted.sort_by_key(|a| format!("{a:?}"));
-        assert_eq!(
-            sorted,
-            vec![CreaseAssignment::Mountain, CreaseAssignment::Valley]
-        );
+        assert_eq!(sorted, vec![CreaseAssignment::Mountain, CreaseAssignment::Valley]);
         for cert in &orders {
             let full = induced_assignment(&cp, &flat, cert).expect("mismo CP");
             for (crease, assignment) in cp.creases.iter().zip(&full).skip(1) {
@@ -1208,15 +1119,10 @@ mod tests {
     fn induced_assignment_rejects_foreign_certificate() {
         let (cp, frame) = book_fold();
         let flat = flat_state_check(&cp, &frame, 1e-9).expect("estado plano");
-        let foreign = LayerCertificate {
-            layer_of_face: vec![0, 1, 2],
-        };
+        let foreign = LayerCertificate { layer_of_face: vec![0, 1, 2] };
         assert!(matches!(
             induced_assignment(&cp, &flat, &foreign),
-            Err(LayerOrderError::CertificateMismatch {
-                layers: 3,
-                faces: 2
-            })
+            Err(LayerOrderError::CertificateMismatch { layers: 3, faces: 2 })
         ));
     }
 
@@ -1233,12 +1139,9 @@ mod tests {
             Point2::new(2.0, 0.0),
             Point2::new(0.0, 0.0),
         ];
-        assert!(segment_overlaps_face(
-            &Point2::new(1.5, 0.5),
-            &Point2::new(0.5, 1.5),
-            &poly,
-            1e-9,
-        ));
+        assert!(
+            segment_overlaps_face(&Point2::new(1.5, 0.5), &Point2::new(0.5, 1.5), &poly, 1e-9,)
+        );
     }
 
     /// Regresión del segundo punto ciego: extremo del segmento
@@ -1252,12 +1155,9 @@ mod tests {
             Point2::new(2.0, 0.0),
             Point2::new(0.0, 0.0),
         ];
-        assert!(segment_overlaps_face(
-            &Point2::new(1.0, 1.0),
-            &Point2::new(4.0, 4.0),
-            &poly,
-            1e-9,
-        ));
+        assert!(
+            segment_overlaps_face(&Point2::new(1.0, 1.0), &Point2::new(4.0, 4.0), &poly, 1e-9,)
+        );
     }
 
     /// El contrato negativo sigue en pie: correr POR el borde o por fuera

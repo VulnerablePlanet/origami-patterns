@@ -83,10 +83,7 @@ fn from_vector_rejects_wrong_dimension() {
     let short = vec![0.5; PARAM_DIM - 1];
     assert_eq!(
         GrammarParams::from_vector(&short),
-        Err(GrammarError::VectorDim {
-            got: PARAM_DIM - 1,
-            expected: PARAM_DIM
-        })
+        Err(GrammarError::VectorDim { got: PARAM_DIM - 1, expected: PARAM_DIM })
     );
 }
 

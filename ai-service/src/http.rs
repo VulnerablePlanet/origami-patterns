@@ -62,11 +62,7 @@ impl VaeSampler {
     pub fn load(dir: impl AsRef<Path>, device: Device) -> candle_core::Result<Self> {
         let (vae, metadata, _varmap) = load(dir, &device)?;
         let latent_dim = metadata.config.latent_dim;
-        Ok(Self {
-            vae,
-            latent_dim,
-            device,
-        })
+        Ok(Self { vae, latent_dim, device })
     }
 }
 
@@ -80,12 +76,9 @@ impl ParamSampler for VaeSampler {
             .vae
             .decode_latents(&z)
             .expect("la decodificación no debería fallar con latentes bien formados");
-        let rows = params
-            .to_vec2::<f32>()
-            .expect("decode_latents devuelve un tensor 2D (count, D)");
-        rows.into_iter()
-            .map(|row| row.iter().map(|&v| v as f64).collect())
-            .collect()
+        let rows =
+            params.to_vec2::<f32>().expect("decode_latents devuelve un tensor 2D (count, D)");
+        rows.into_iter().map(|row| row.iter().map(|&v| v as f64).collect()).collect()
     }
 }
 
@@ -146,10 +139,7 @@ async fn infer_handler(
     Json(payload): Json<InferRequest>,
 ) -> Result<Json<InferResponse>, ApiError> {
     if payload.count > MAX_COUNT {
-        return Err(ApiError::CountTooLarge {
-            requested: payload.count,
-            max: MAX_COUNT,
-        });
+        return Err(ApiError::CountTooLarge { requested: payload.count, max: MAX_COUNT });
     }
 
     let rows = state.sampler.sample(payload.count, payload.seed);

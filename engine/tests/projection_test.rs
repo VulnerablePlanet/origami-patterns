@@ -15,9 +15,7 @@ use proptest::prelude::*;
 const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
 
 fn flat_state(cp: &CreasePattern) -> FoldState {
-    FoldState {
-        fold_angles: vec![0.0; cp.creases.len()],
-    }
+    FoldState { fold_angles: vec![0.0; cp.creases.len()] }
 }
 
 /// Mejor movimiento rígido (Kabsch) que lleva `from` sobre `reference`. Se usa
@@ -53,17 +51,12 @@ fn tangent_drag_advances_along_fold_path() {
     // medida en el gauge de mejor ajuste (Kabsch) respecto al frame de partida.
     let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
     let k = 40usize;
-    let start = FoldState {
-        fold_angles: traj.frames[k].state.fold_angles.clone(),
-    };
+    let start = FoldState { fold_angles: traj.frames[k].state.fold_angles.clone() };
     let pos_k = &traj.frames[k].positions;
     let next_aligned = kabsch_align(&traj.frames[k + 1].positions, pos_k);
     let velocity = next_aligned[4] - pos_k[4]; // vértice interior = 4
 
-    let drag = DragRequest {
-        vertex: 4,
-        desired_delta: velocity,
-    };
+    let drag = DragRequest { vertex: 4, desired_delta: velocity };
     let result =
         project_to_valid_configuration(&cp, &start, &drag, &ProjectionConfig::default()).unwrap();
 
@@ -81,10 +74,7 @@ fn tangent_drag_advances_along_fold_path() {
 fn orthogonal_drag_produces_no_motion() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     let state = flat_state(&cp);
-    let drag = DragRequest {
-        vertex: 4,
-        desired_delta: Vector3::new(1.0, 0.0, 0.0),
-    };
+    let drag = DragRequest { vertex: 4, desired_delta: Vector3::new(1.0, 0.0, 0.0) };
     let result =
         project_to_valid_configuration(&cp, &state, &drag, &ProjectionConfig::default()).unwrap();
     assert!(result.achieved_ratio.abs() < 1e-6);
@@ -142,21 +132,35 @@ proptest! {
 /// para el frenado por colisión: al plegarlo en tubo, los paneles 0 y 3 (que no
 /// comparten vértices) se aproximan hasta el contacto.
 fn accordion() -> CreasePattern {
-    let mk = |x: f64, y: f64| Vertex {
-        position: Point2::new(x, y),
-        is_boundary: true,
-    };
+    let mk = |x: f64, y: f64| Vertex { position: Point2::new(x, y), is_boundary: true };
     let vertices = vec![
-        mk(0.0, 0.0), mk(1.0, 0.0), mk(2.0, 0.0), mk(3.0, 0.0), mk(4.0, 0.0),
-        mk(0.0, 1.0), mk(1.0, 1.0), mk(2.0, 1.0), mk(3.0, 1.0), mk(4.0, 1.0),
+        mk(0.0, 0.0),
+        mk(1.0, 0.0),
+        mk(2.0, 0.0),
+        mk(3.0, 0.0),
+        mk(4.0, 0.0),
+        mk(0.0, 1.0),
+        mk(1.0, 1.0),
+        mk(2.0, 1.0),
+        mk(3.0, 1.0),
+        mk(4.0, 1.0),
     ];
     use CreaseAssignment::*;
     let c = |v0, v1, assignment| Crease { v0, v1, assignment, target_fold_angle: 0.0 };
     let creases = vec![
-        c(1, 6, Valley), c(2, 7, Valley), c(3, 8, Valley), // c0, c1, c2 (plegables)
-        c(0, 1, Border), c(1, 2, Border), c(2, 3, Border), c(3, 4, Border),
-        c(5, 6, Border), c(6, 7, Border), c(7, 8, Border), c(8, 9, Border),
-        c(0, 5, Border), c(4, 9, Border),
+        c(1, 6, Valley),
+        c(2, 7, Valley),
+        c(3, 8, Valley), // c0, c1, c2 (plegables)
+        c(0, 1, Border),
+        c(1, 2, Border),
+        c(2, 3, Border),
+        c(3, 4, Border),
+        c(5, 6, Border),
+        c(6, 7, Border),
+        c(7, 8, Border),
+        c(8, 9, Border),
+        c(0, 5, Border),
+        c(4, 9, Border),
     ];
     let faces = vec![
         Face { vertices: vec![0, 1, 6, 5] }, // P0
@@ -183,10 +187,7 @@ fn near_collision_produces_soft_braking() {
 
     // Se arrastra el extremo libre (vértice 9) hacia el cierre del tubo, con
     // sobrepaso deliberado para forzar el contacto entre los paneles 0 y 3.
-    let drag = DragRequest {
-        vertex: 9,
-        desired_delta: Vector3::new(0.5, 0.0, -0.9),
-    };
+    let drag = DragRequest { vertex: 9, desired_delta: Vector3::new(0.5, 0.0, -0.9) };
     let config = ProjectionConfig::default();
     let result = project_to_valid_configuration(&cp, &start, &drag, &config).unwrap();
 
@@ -219,9 +220,7 @@ fn loop_residual_below_gate_for_trajectory_frames() {
     let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
     let gate = ProjectionConfig::default().loop_residual_tolerance;
     for frame in &traj.frames {
-        let state = FoldState {
-            fold_angles: frame.state.fold_angles.clone(),
-        };
+        let state = FoldState { fold_angles: frame.state.fold_angles.clone() };
         let r = loop_residual(&cp, &state);
         assert!(r <= gate, "frame válido con residuo {r:e} > gate {gate:e}");
     }
@@ -267,10 +266,7 @@ fn loop_residual_zero_without_interior_vertices() {
 fn loop_residual_agrees_with_projector_start_gate() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     let config = ProjectionConfig::default();
-    let probe = DragRequest {
-        vertex: 4,
-        desired_delta: Vector3::zeros(),
-    };
+    let probe = DragRequest { vertex: 4, desired_delta: Vector3::zeros() };
 
     // Estado válido: aceptado como partida ⇒ residuo por debajo de la tolerancia.
     let valid = flat_state(&cp);
@@ -280,11 +276,7 @@ fn loop_residual_agrees_with_projector_start_gate() {
     // Estado inválido: el proyector lo rechaza y el residuo que reporta coincide
     // con el que devuelve la API pública.
     let mut angles = flat_state(&cp).fold_angles;
-    let fold_idx = cp
-        .creases
-        .iter()
-        .position(|c| c.assignment.is_fold())
-        .unwrap();
+    let fold_idx = cp.creases.iter().position(|c| c.assignment.is_fold()).unwrap();
     angles[fold_idx] = 0.5;
     let invalid = FoldState { fold_angles: angles };
     let residual = loop_residual(&cp, &invalid);
@@ -302,10 +294,7 @@ fn loop_residual_agrees_with_projector_start_gate() {
 fn zero_delta_is_identity() {
     let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
     let state = flat_state(&cp);
-    let drag = DragRequest {
-        vertex: 4,
-        desired_delta: Vector3::zeros(),
-    };
+    let drag = DragRequest { vertex: 4, desired_delta: Vector3::zeros() };
     let result =
         project_to_valid_configuration(&cp, &state, &drag, &ProjectionConfig::default()).unwrap();
     assert_eq!(result.state, state);

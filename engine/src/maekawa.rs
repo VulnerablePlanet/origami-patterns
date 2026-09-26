@@ -28,18 +28,12 @@ pub fn maekawa_check(cp: &CreasePattern) -> Result<(), Vec<MaekawaViolation>> {
                 match c.assignment {
                     CreaseAssignment::Mountain => mountains += 1,
                     CreaseAssignment::Valley => valleys += 1,
-                    CreaseAssignment::Border
-                    | CreaseAssignment::Flat
-                    | CreaseAssignment::Cut => {}
+                    CreaseAssignment::Border | CreaseAssignment::Flat | CreaseAssignment::Cut => {}
                 }
             }
         }
         if mountains.abs_diff(valleys) != 2 {
-            violations.push(MaekawaViolation {
-                vertex: v,
-                mountains,
-                valleys,
-            });
+            violations.push(MaekawaViolation { vertex: v, mountains, valleys });
         }
     }
     if violations.is_empty() {

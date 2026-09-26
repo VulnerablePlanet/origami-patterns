@@ -13,9 +13,9 @@
 //!  2. cuando de verdad no se puede plegar, el informe dice el motivo REAL.
 
 use editor_core::document::EditorDocument;
-use engine::planar::SegmentAssignment;
 use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
+use engine::planar::SegmentAssignment;
 use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig};
 use nalgebra::Point2;
 use std::f64::consts::PI;

@@ -323,12 +323,7 @@ pub fn planarize(paper_size: f64, segments: &[Segment]) -> Result<CreasePattern,
     if !paper_size.is_finite() || paper_size <= 0.0 {
         return Err(PlanarError::InvalidPaperSize(paper_size));
     }
-    let border = [
-        (0.0, 0.0),
-        (paper_size, 0.0),
-        (paper_size, paper_size),
-        (0.0, paper_size),
-    ];
+    let border = [(0.0, 0.0), (paper_size, 0.0), (paper_size, paper_size), (0.0, paper_size)];
     planarize_with_border(&border, segments)
 }
 
@@ -439,10 +434,7 @@ fn collect_raw_segments(
 
     let mut raw: Vec<RawSeg> = Vec::with_capacity(segments.len() + corners.len());
     for (idx, seg) in segments.iter().enumerate() {
-        let ends = [
-            Point2::new(seg.p1.0, seg.p1.1),
-            Point2::new(seg.p2.0, seg.p2.1),
-        ];
+        let ends = [Point2::new(seg.p1.0, seg.p1.1), Point2::new(seg.p2.0, seg.p2.1)];
         for p in &ends {
             if !p.x.is_finite() || !p.y.is_finite() {
                 return Err(PlanarError::NonFiniteCoordinate { segment: idx });
@@ -478,12 +470,7 @@ fn collect_raw_segments(
     // (clasificación dentro/fuera por ray-casting).
     let nc = corners.len();
     for i in 0..nc {
-        raw.push(RawSeg::new(
-            corners[i],
-            corners[(i + 1) % nc],
-            CreaseAssignment::Border,
-            None,
-        ));
+        raw.push(RawSeg::new(corners[i], corners[(i + 1) % nc], CreaseAssignment::Border, None));
     }
     Ok(raw)
 }
@@ -641,11 +628,7 @@ fn ordered_pair_split_points(
 ///
 /// ASIMÉTRICA en sus dos argumentos a propósito: los llamadores deben pasar por
 /// [`ordered_pair_split_points`], que fija el orden y con él el resultado.
-fn pair_split_points(
-    si: &RawSeg,
-    sj: &RawSeg,
-    eps: f64,
-) -> (Vec<Point2<f64>>, Vec<Point2<f64>>) {
+fn pair_split_points(si: &RawSeg, sj: &RawSeg, eps: f64) -> (Vec<Point2<f64>>, Vec<Point2<f64>>) {
     let p = si.a;
     let r = si.b - si.a;
     let q = sj.a;
@@ -658,8 +641,7 @@ fn pair_split_points(
     let cross_rs = cross2(&r, &s);
     if (cross_rs / (lr * ls)).abs() < PARALLEL_SIN_EPS {
         // Paralelos: solo interactúan si son colineales dentro de eps.
-        let d = point_line_distance(&sj.a, &p, &r, lr)
-            .max(point_line_distance(&sj.b, &p, &r, lr));
+        let d = point_line_distance(&sj.a, &p, &r, lr).max(point_line_distance(&sj.b, &p, &r, lr));
         if d <= eps {
             for e in [sj.a, sj.b] {
                 let t = (e - p).dot(&r) / (lr * lr);
@@ -744,10 +726,7 @@ fn build_crease_pattern(
     // Se reporta el de menor índice para que el error sea determinista.
     for (v, ns) in adj.iter().enumerate() {
         if ns.len() < 2 {
-            return Err(PlanarError::DanglingCrease {
-                x: positions[v].x,
-                y: positions[v].y,
-            });
+            return Err(PlanarError::DanglingCrease { x: positions[v].x, y: positions[v].y });
         }
     }
 
@@ -846,9 +825,9 @@ fn build_crease_pattern(
                 // El centroide sitúa la cara para quien depura: «área nula» a
                 // secas obliga a instrumentar para saber siquiera dónde mirar.
                 let n = cycle.len().max(1) as f64;
-                let (sx, sy) = cycle.iter().fold((0.0, 0.0), |(sx, sy), &v| {
-                    (sx + positions[v].x, sy + positions[v].y)
-                });
+                let (sx, sy) = cycle
+                    .iter()
+                    .fold((0.0, 0.0), |(sx, sy), &v| (sx + positions[v].x, sy + positions[v].y));
                 return Err(PlanarError::DegenerateFace {
                     x: sx / n,
                     y: sy / n,
@@ -959,9 +938,8 @@ fn apply_cuts(mut cp: CreasePattern) -> Result<CreasePattern, PlanarError> {
     // vértices ORIGINALES, y el bucle añade vértices a `cp` sobre la marcha. Con
     // un rango habría que recordar no pasarse; así el tipo lo impide.
     for (v, creases) in vertex_creases.iter().enumerate() {
-        let touches_cut = creases
-            .iter()
-            .any(|&ci| cp.creases[ci].assignment == CreaseAssignment::Cut);
+        let touches_cut =
+            creases.iter().any(|&ci| cp.creases[ci].assignment == CreaseAssignment::Cut);
         if !touches_cut {
             continue;
         }
@@ -1018,10 +996,7 @@ fn apply_cuts(mut cp: CreasePattern) -> Result<CreasePattern, PlanarError> {
             let target = if k == 0 {
                 v
             } else {
-                cp.vertices.push(Vertex {
-                    position: cp.vertices[v].position,
-                    is_boundary: true,
-                });
+                cp.vertices.push(Vertex { position: cp.vertices[v].position, is_boundary: true });
                 cp.vertices.len() - 1
             };
             for f in faces {
@@ -1083,8 +1058,7 @@ fn apply_cuts(mut cp: CreasePattern) -> Result<CreasePattern, PlanarError> {
     }
     // Orden canónico restaurado (la cirugía lo perturba).
     new_creases.sort_by_key(|c| (c.v0, c.v1, assignment_rank(c.assignment)));
-    let old_assignments: Vec<CreaseAssignment> =
-        cp.creases.iter().map(|c| c.assignment).collect();
+    let old_assignments: Vec<CreaseAssignment> = cp.creases.iter().map(|c| c.assignment).collect();
     cp.creases = new_creases;
 
     // Conectividad: el grafo de caras SOLO por creases no-corte debe ser
@@ -1179,12 +1153,7 @@ fn shoelace2_ids(cycle: &[usize], positions: &[Point2<f64>]) -> f64 {
 /// Rotación canónica de un ciclo: empieza en su vértice de menor índice
 /// (único porque los ciclos de cara son simples). Conserva la orientación.
 fn canonical_cycle(mut cycle: Vec<usize>) -> Vec<usize> {
-    if let Some(k) = cycle
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v)
-        .map(|(i, _)| i)
-    {
+    if let Some(k) = cycle.iter().enumerate().min_by_key(|&(_, &v)| v).map(|(i, _)| i) {
         cycle.rotate_left(k);
     }
     cycle
@@ -1331,8 +1300,7 @@ mod tests {
     #[test]
     fn invertir_los_extremos_no_altera_los_puntos_de_corte() {
         let (on_i, on_j) = ordered_pair_split_points(&seg(A1, A2), &seg(B1, B2), EPS);
-        let (on_i_flip, on_j_flip) =
-            ordered_pair_split_points(&seg(A2, A1), &seg(B2, B1), EPS);
+        let (on_i_flip, on_j_flip) = ordered_pair_split_points(&seg(A2, A1), &seg(B2, B1), EPS);
         assert_eq!(bits(&on_i), bits(&on_i_flip));
         assert_eq!(bits(&on_j), bits(&on_j_flip));
     }

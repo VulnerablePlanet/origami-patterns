@@ -12,11 +12,7 @@ const PAPER: f64 = 2.0;
 const TOL: f64 = 1e-6;
 
 fn estrella(n: usize, largo: f64) -> Tree {
-    Tree::new(
-        n + 1,
-        &(0..n).map(|i| TreeEdge::new(n, i, largo)).collect::<Vec<_>>(),
-    )
-    .unwrap()
+    Tree::new(n + 1, &(0..n).map(|i| TreeEdge::new(n, i, largo)).collect::<Vec<_>>()).unwrap()
 }
 
 fn bicho() -> Tree {
@@ -126,8 +122,8 @@ fn la_fractura_no_toca_lo_que_ya_es_convexo() {
         let (ext, pos, escala, antes) = hasta_los_poligonos(&tree);
         assert_eq!(cuenta_reflejos(&antes), 0, "{nombre} tiene reflejos: no es este test");
 
-        let (frac, fpos) =
-            fracture_reflex_vertices(&ext, &pos, escala, PAPER, TOL).expect("sin reflejos, no falla");
+        let (frac, fpos) = fracture_reflex_vertices(&ext, &pos, escala, PAPER, TOL)
+            .expect("sin reflejos, no falla");
         let despues = active_polygons(&frac, &fpos, escala, PAPER, TOL).unwrap();
 
         assert_eq!(
@@ -226,9 +222,5 @@ fn un_reflejo_imposible_no_bloquea_a_los_demas() {
             .is_ok()
         })
         .count();
-    assert_eq!(
-        (salen, despues.len()),
-        (7, 8),
-        "la estrella de 7 fracturada daba 7 moléculas de 8"
-    );
+    assert_eq!((salen, despues.len()), (7, 8), "la estrella de 7 fracturada daba 7 moléculas de 8");
 }

@@ -88,8 +88,7 @@ mod tests {
 
     // Fixture real: vértice único grado 4 en el origen. Se reutilizan sus
     // posiciones para extraer las direcciones planas reales de cada crease.
-    const SINGLE_VERTEX_MIURA: &str =
-        include_str!("../tests/fixtures/single_vertex_miura.json");
+    const SINGLE_VERTEX_MIURA: &str = include_str!("../tests/fixtures/single_vertex_miura.json");
 
     /// Rotación de plegado alrededor del eje (dirección plana real de la
     /// crease, embebida en z=0) por el ángulo diédrico `rho`.
@@ -132,7 +131,11 @@ mod tests {
             .iter()
             .map(|d| {
                 let antipode = dirs.iter().any(|e| d.dot(e) < -1.0 + 1e-9);
-                if antipode { Role::Collinear } else { Role::Zigzag }
+                if antipode {
+                    Role::Collinear
+                } else {
+                    Role::Zigzag
+                }
             })
             .collect();
 
@@ -148,11 +151,7 @@ mod tests {
     fn loop_closure_is_identity_over_dense_sweep() {
         let (beta, dirs, roles) = interior_vertex_geometry();
         assert_eq!(dirs.len(), 4, "vértice grado 4");
-        assert_eq!(
-            roles.iter().filter(|r| **r == Role::Collinear).count(),
-            2,
-            "un par colineal"
-        );
+        assert_eq!(roles.iter().filter(|r| **r == Role::Collinear).count(), 2, "un par colineal");
 
         let mut max_residual = 0.0_f64;
         let n = 4000;
@@ -181,10 +180,7 @@ mod tests {
         }
 
         println!("residuo máximo de la holonomía = {max_residual:e}");
-        assert!(
-            max_residual < 1e-12,
-            "residuo máximo de la holonomía {max_residual:e} >= 1e-12"
-        );
+        assert!(max_residual < 1e-12, "residuo máximo de la holonomía {max_residual:e} >= 1e-12");
     }
 
     /// Coherencia analítica: `collinear_from_zigzag` y `zigzag_from_collinear`

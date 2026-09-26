@@ -49,10 +49,7 @@ fn distance_to_edge_line(polygon: &[Point2<f64>], i: usize, p: &Point2<f64>) -> 
 /// arista que lo generó. Es la definición del straight skeleton hecha aserción.
 fn assert_equidistance_invariant(sk: &StraightSkeleton, label: &str) {
     for (id, node) in sk.nodes.iter().enumerate() {
-        assert!(
-            !node.generating_edges.is_empty(),
-            "{label}: nodo {id} sin aristas generadoras"
-        );
+        assert!(!node.generating_edges.is_empty(), "{label}: nodo {id} sin aristas generadoras");
         assert!(node.time >= -TOL, "{label}: nodo {id} con tiempo negativo");
         for &e in &node.generating_edges {
             let d = distance_to_edge_line(&sk.polygon, e, &node.position);
@@ -167,10 +164,12 @@ fn has_arc(sk: &StraightSkeleton, i: usize, j: usize) -> bool {
 /// Área con signo: sirve de oráculo independiente para los offsets.
 fn area2(p: &[Point2<f64>]) -> f64 {
     let n = p.len();
-    (0..n).map(|i| {
-        let (a, b) = (p[i], p[(i + 1) % n]);
-        a.x * b.y - b.x * a.y
-    }).sum()
+    (0..n)
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % n]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum()
 }
 
 // ---------------------------------------------------------------------------
@@ -261,11 +260,7 @@ fn rectangulo_produce_dos_nodos_y_la_cumbre_del_tejado() {
     assert!(has_arc(&sk, left, right), "falta la cumbre del tejado: {:?}", sk.arcs);
     let (p, q) = sk.arc_segment(&engine::skeleton::SkeletonArc { a: left, b: right }).unwrap();
     assert!((p.y - q.y).abs() < TOL, "la cumbre debe ser horizontal");
-    assert!(
-        ((q.x - p.x).abs() - (a - b)).abs() < TOL,
-        "la cumbre debe medir a - b = {}",
-        a - b
-    );
+    assert!(((q.x - p.x).abs() - (a - b)).abs() < TOL, "la cumbre debe medir a - b = {}", a - b);
 
     // Cada esquina traza a su nodo central: las dos de la izquierda al
     // izquierdo, las dos de la derecha al derecho.
@@ -299,10 +294,8 @@ fn triangulo_produce_el_incentro_y_tres_arcos() {
 
     // Incentro = (a·A + b·B + c·C) / (a+b+c) con a,b,c los lados opuestos.
     // Lados: opuesto a (0,0) mide 5; opuesto a (4,0) mide 3; opuesto a (0,3) mide 4.
-    let expected = pt(
-        (5.0 * 0.0 + 3.0 * 4.0 + 4.0 * 0.0) / 12.0,
-        (5.0 * 0.0 + 3.0 * 0.0 + 4.0 * 3.0) / 12.0,
-    );
+    let expected =
+        pt((5.0 * 0.0 + 3.0 * 4.0 + 4.0 * 0.0) / 12.0, (5.0 * 0.0 + 3.0 * 0.0 + 4.0 * 3.0) / 12.0);
     assert!(
         (incenter.position - expected).norm() < TOL,
         "el nodo interior debe ser el incentro {expected:?}, es {:?}",
@@ -405,8 +398,14 @@ fn ele_con_vertice_reflejo_produce_split_event() {
 /// mismo instante del split y no habría nada que ver.
 fn u_shape() -> Vec<Point2<f64>> {
     poly(&[
-        (0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (8.0, 10.0),
-        (8.0, 2.0), (4.0, 2.0), (4.0, 10.0), (0.0, 10.0),
+        (0.0, 0.0),
+        (12.0, 0.0),
+        (12.0, 10.0),
+        (8.0, 10.0),
+        (8.0, 2.0),
+        (4.0, 2.0),
+        (4.0, 10.0),
+        (0.0, 10.0),
     ])
 }
 
@@ -521,23 +520,49 @@ fn invariante_de_equidistancia_en_toda_la_bateria() {
         ("triángulo 3-4-5", poly(&[(0.0, 0.0), (4.0, 0.0), (0.0, 3.0)])),
         ("triángulo obtuso", poly(&[(0.0, 0.0), (10.0, 0.0), (9.0, 1.0)])),
         ("L", ele()),
-        ("L invertida", poly(&[(0.0, 0.0), (3.0, 0.0), (3.0, 4.0), (2.0, 4.0), (2.0, 1.0), (0.0, 1.0)])),
-        ("T", poly(&[
-            (0.0, 0.0), (6.0, 0.0), (6.0, 2.0), (4.0, 2.0), (4.0, 5.0),
-            (2.0, 5.0), (2.0, 2.0), (0.0, 2.0),
-        ])),
-        ("cruz", poly(&[
-            (1.0, 0.0), (2.0, 0.0), (2.0, 1.0), (3.0, 1.0), (3.0, 2.0), (2.0, 2.0),
-            (2.0, 3.0), (1.0, 3.0), (1.0, 2.0), (0.0, 2.0), (0.0, 1.0), (1.0, 1.0),
-        ])),
+        (
+            "L invertida",
+            poly(&[(0.0, 0.0), (3.0, 0.0), (3.0, 4.0), (2.0, 4.0), (2.0, 1.0), (0.0, 1.0)]),
+        ),
+        (
+            "T",
+            poly(&[
+                (0.0, 0.0),
+                (6.0, 0.0),
+                (6.0, 2.0),
+                (4.0, 2.0),
+                (4.0, 5.0),
+                (2.0, 5.0),
+                (2.0, 2.0),
+                (0.0, 2.0),
+            ]),
+        ),
+        (
+            "cruz",
+            poly(&[
+                (1.0, 0.0),
+                (2.0, 0.0),
+                (2.0, 1.0),
+                (3.0, 1.0),
+                (3.0, 2.0),
+                (2.0, 2.0),
+                (2.0, 3.0),
+                (1.0, 3.0),
+                (1.0, 2.0),
+                (0.0, 2.0),
+                (0.0, 1.0),
+                (1.0, 1.0),
+            ]),
+        ),
         ("trapecio", poly(&[(0.0, 0.0), (8.0, 0.0), (6.0, 3.0), (2.0, 3.0)])),
         ("pentágono regular", regular_polygon(5, 2.0)),
         ("hexágono regular", regular_polygon(6, 2.0)),
         ("heptágono regular", regular_polygon(7, 1.5)),
         ("octógono regular", regular_polygon(8, 3.0)),
-        ("cuadrado desplazado lejos", poly(&[
-            (1000.0, 1000.0), (1002.0, 1000.0), (1002.0, 1002.0), (1000.0, 1002.0),
-        ])),
+        (
+            "cuadrado desplazado lejos",
+            poly(&[(1000.0, 1000.0), (1002.0, 1000.0), (1002.0, 1002.0), (1000.0, 1002.0)]),
+        ),
         ("escala pequeña", poly(&[(0.0, 0.0), (1e-3, 0.0), (1e-3, 1e-3), (0.0, 1e-3)])),
     ];
 
@@ -573,9 +598,13 @@ fn comb(teeth: usize, depth: f64) -> Vec<Point2<f64>> {
 /// reflejo tiene que viajar muy lejos por su bisectriz antes de partir nada.
 fn slot(depth: f64, width: f64) -> Vec<Point2<f64>> {
     poly(&[
-        (0.0, 0.0), (10.0, 0.0), (10.0, 10.0),
-        (5.0 + width, 10.0), (5.0 + width, 10.0 - depth),
-        (5.0 - width, 10.0 - depth), (5.0 - width, 10.0),
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (5.0 + width, 10.0),
+        (5.0 + width, 10.0 - depth),
+        (5.0 - width, 10.0 - depth),
+        (5.0 - width, 10.0),
         (0.0, 10.0),
     ])
 }
@@ -746,23 +775,15 @@ fn offset_en_cero_es_el_poligono_y_los_tiempos_invalidos_son_error() {
 /// creciera o rebotara delataría bisectrices con el signo cambiado.
 #[test]
 fn el_area_del_offset_decrece_monotonamente() {
-    for p in [
-        poly(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]),
-        ele(),
-        regular_polygon(7, 2.0),
-    ] {
+    for p in
+        [poly(&[(0.0, 0.0), (4.0, 0.0), (4.0, 3.0), (0.0, 3.0)]), ele(), regular_polygon(7, 2.0)]
+    {
         let mut last = f64::INFINITY;
         for i in 0..=20 {
             let t = i as f64 * 0.05;
-            let total: f64 = offset_at(&p, t)
-                .expect("offset válido")
-                .iter()
-                .map(|f| area2(f) / 2.0)
-                .sum();
-            assert!(
-                total <= last + TOL,
-                "el área del offset creció de {last} a {total} en t={t}"
-            );
+            let total: f64 =
+                offset_at(&p, t).expect("offset válido").iter().map(|f| area2(f) / 2.0).sum();
+            assert!(total <= last + TOL, "el área del offset creció de {last} a {total} en t={t}");
             assert!(total >= -TOL, "área de offset negativa ({total}) en t={t}");
             last = total;
         }
@@ -778,11 +799,9 @@ fn el_area_del_offset_decrece_monotonamente() {
 /// que la Fase 5.5 leyera una topología distinta en cada ejecución.
 #[test]
 fn el_esqueleto_es_determinista_bit_a_bit() {
-    for p in [
-        poly(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]),
-        ele(),
-        regular_polygon(9, 2.0),
-    ] {
+    for p in
+        [poly(&[(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]), ele(), regular_polygon(9, 2.0)]
+    {
         let a = straight_skeleton(&p).expect("válido");
         for _ in 0..5 {
             let b = straight_skeleton(&p).expect("válido");
@@ -814,17 +833,14 @@ fn rotar_el_ciclo_de_entrada_no_cambia_la_geometria_del_esqueleto() {
             .map(|(_, n)| (n.position.x.to_bits(), n.position.y.to_bits(), n.time.to_bits()))
             .collect();
         got.sort();
-        assert_eq!(
-            got.len(),
-            expected.len(),
-            "rotación {k}: cambió el número de nodos interiores"
-        );
+        assert_eq!(got.len(), expected.len(), "rotación {k}: cambió el número de nodos interiores");
         for (g, e) in got.iter().zip(expected.iter()) {
-            let (gp, ep) = (pt(f64::from_bits(g.0), f64::from_bits(g.1)),
-                            pt(f64::from_bits(e.0), f64::from_bits(e.1)));
+            let (gp, ep) = (
+                pt(f64::from_bits(g.0), f64::from_bits(g.1)),
+                pt(f64::from_bits(e.0), f64::from_bits(e.1)),
+            );
             assert!(
-                (gp - ep).norm() < TOL
-                    && (f64::from_bits(g.2) - f64::from_bits(e.2)).abs() < TOL,
+                (gp - ep).norm() < TOL && (f64::from_bits(g.2) - f64::from_bits(e.2)).abs() < TOL,
                 "rotación {k}: nodo {gp:?} vs {ep:?}"
             );
         }
@@ -895,11 +911,9 @@ fn cada_precondicion_violada_da_su_error_estructural() {
 /// puede: el polígono es simple y el vértice tiene bisectriz (la propia normal).
 #[test]
 fn un_vertice_de_180_grados_es_legitimo() {
-    let square_with_midpoint = poly(&[
-        (0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0),
-    ]);
-    let sk = straight_skeleton(&square_with_midpoint)
-        .expect("un vértice de 180° no rompe el polígono");
+    let square_with_midpoint = poly(&[(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]);
+    let sk =
+        straight_skeleton(&square_with_midpoint).expect("un vértice de 180° no rompe el polígono");
     assert_equidistance_invariant(&sk, "180°");
     assert_every_vertex_traces(&sk, "180°");
     assert_is_tree_with_polygon_leaves(&sk, "180°");

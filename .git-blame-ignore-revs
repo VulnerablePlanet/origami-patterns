@@ -1,0 +1,10 @@
+# Commits MECANICOS que `git blame` debe saltarse para seguir apuntando al
+# autor real de cada linea. Solo cambios SIN logica: formateo y similares. Un
+# commit que mezcle formato y codigo NO puede entrar aqui, porque esconderia la
+# parte de codigo.
+#
+# Para que tu `git blame` local lo respete (una vez por clon):
+#   git config blame.ignoreRevsFile .git-blame-ignore-revs
+
+# style: pasada unica de rustfmt sobre todo el repo (104 archivos)
+a8368f6ce8441873165ff9b5451e45dcb5d0ede7

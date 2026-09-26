@@ -84,8 +84,7 @@ pub fn to_png(document: &EditorDocument, options: &RasterOptions) -> Result<Vec<
         return Err(RasterError::BadSize { width, height });
     }
 
-    let mut pixmap =
-        Pixmap::new(width, height).ok_or(RasterError::BadSize { width, height })?;
+    let mut pixmap = Pixmap::new(width, height).ok_or(RasterError::BadSize { width, height })?;
     if let Some((r, g, b)) = options.background {
         pixmap.fill(Color::from_rgba8(r, g, b, 255));
     }
@@ -225,7 +224,11 @@ mod tests {
 
         // Se re-decodifica con el propio tiny-skia para mirar los pixeles.
         let pm = Pixmap::decode_png(&bytes).expect("decodificar");
-        let painted = pm.pixels().iter().filter(|p| p.red() != 255 || p.green() != 255 || p.blue() != 255).count();
+        let painted = pm
+            .pixels()
+            .iter()
+            .filter(|p| p.red() != 255 || p.green() != 255 || p.blue() != 255)
+            .count();
         assert!(painted > 200, "solo {painted} pixeles pintados: el patron no se dibujo");
 
         // Y con papel vacio debe haber MENOS pintura que con pliegues: la
@@ -233,7 +236,11 @@ mod tests {
         let empty = EditorDocument::new(2.0, 8).unwrap();
         let b2 = to_png(&empty, &opts).expect("png");
         let pm2 = Pixmap::decode_png(&b2).expect("decodificar");
-        let painted2 = pm2.pixels().iter().filter(|p| p.red() != 255 || p.green() != 255 || p.blue() != 255).count();
+        let painted2 = pm2
+            .pixels()
+            .iter()
+            .filter(|p| p.red() != 255 || p.green() != 255 || p.blue() != 255)
+            .count();
         assert!(painted > painted2, "los pliegues deben anadir pintura sobre el contorno solo");
     }
 
@@ -248,10 +255,8 @@ mod tests {
         };
         let bytes = to_png(&doc(), &opts).expect("png");
         let pm = Pixmap::decode_png(&bytes).expect("decodificar");
-        let reddish = pm
-            .pixels()
-            .iter()
-            .any(|p| p.red() > 150 && p.green() < 110 && p.blue() < 110);
+        let reddish =
+            pm.pixels().iter().any(|p| p.red() > 150 && p.green() < 110 && p.blue() < 110);
         assert!(reddish, "no hay ningun pixel rojo: la montana no se pinto en color");
     }
 
@@ -292,10 +297,8 @@ mod tests {
         d.set_layer_visible(hidden, false).unwrap();
 
         let pm = Pixmap::decode_png(&to_png(&d, &opts).expect("png")).expect("decodificar");
-        let reddish = pm
-            .pixels()
-            .iter()
-            .any(|p| p.red() > 150 && p.green() < 110 && p.blue() < 110);
+        let reddish =
+            pm.pixels().iter().any(|p| p.red() > 150 && p.green() < 110 && p.blue() < 110);
         assert!(!reddish, "la montana de la capa oculta se rasterizo igualmente");
     }
 
@@ -318,11 +321,7 @@ mod tests {
     /// sobre otra cosa) y que entonces las esquinas quedan a alfa cero.
     #[test]
     fn transparent_background_is_available() {
-        let opts = RasterOptions {
-            width_px: 128,
-            background: None,
-            ..RasterOptions::default()
-        };
+        let opts = RasterOptions { width_px: 128, background: None, ..RasterOptions::default() };
         let pm = Pixmap::decode_png(&to_png(&doc(), &opts).expect("png")).expect("decodificar");
         assert_eq!(pm.pixels()[0].alpha(), 0, "la esquina debe quedar transparente");
     }

@@ -51,9 +51,7 @@ pub struct PhysicsParams {
 
 impl Default for PhysicsParams {
     fn default() -> Self {
-        Self {
-            surface_density: 1.0,
-        }
+        Self { surface_density: 1.0 }
     }
 }
 
@@ -100,9 +98,7 @@ impl PhysicsState {
         params: &PhysicsParams,
     ) -> Result<Self, PhysicsError> {
         if !params.surface_density.is_finite() || params.surface_density <= 0.0 {
-            return Err(PhysicsError::InvalidDensity {
-                value: params.surface_density,
-            });
+            return Err(PhysicsError::InvalidDensity { value: params.surface_density });
         }
         let n = cp.vertices.len();
         for (fi, face) in cp.faces.iter().enumerate() {
@@ -115,19 +111,16 @@ impl PhysicsState {
         }
 
         // Posiciones de reposo = estado plano (z = 0); velocidad nula.
-        let positions: Vec<Point3<f64>> = cp
-            .vertices
-            .iter()
-            .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
-            .collect();
+        let positions: Vec<Point3<f64>> =
+            cp.vertices.iter().map(|v| Point3::new(v.position.x, v.position.y, 0.0)).collect();
         let velocities = vec![Vector3::zeros(); n];
 
         // Masa por área dual: cada cara reparte su área (shoelace) a partes
         // iguales entre sus vértices. La suma es densidad × área total.
         let mut masses = vec![0.0_f64; n];
         for face in &cp.faces {
-            let share =
-                params.surface_density * polygon_area(cp, &face.vertices) / face.vertices.len() as f64;
+            let share = params.surface_density * polygon_area(cp, &face.vertices)
+                / face.vertices.len() as f64;
             for &v in &face.vertices {
                 masses[v] += share;
             }
@@ -161,19 +154,10 @@ impl PhysicsState {
         }
         let bars: Vec<Bar> = edges
             .into_iter()
-            .map(|(i, j)| Bar {
-                i,
-                j,
-                rest_length: (positions[j] - positions[i]).norm(),
-            })
+            .map(|(i, j)| Bar { i, j, rest_length: (positions[j] - positions[i]).norm() })
             .collect();
 
-        Ok(PhysicsState {
-            positions,
-            velocities,
-            masses,
-            bars,
-        })
+        Ok(PhysicsState { positions, velocities, masses, bars })
     }
 
     /// Masa total del papel (suma de las masas nodales).
@@ -270,11 +254,7 @@ pub struct Material {
 
 impl Default for Material {
     fn default() -> Self {
-        Self {
-            k_stretch: 100.0,
-            k_bend: 10.0,
-            k_fold: 1.0,
-        }
+        Self { k_stretch: 100.0, k_bend: 10.0, k_fold: 1.0 }
     }
 }
 
@@ -473,11 +453,8 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
         }
     }
 
-    let flat: Vec<Point3<f64>> = cp
-        .vertices
-        .iter()
-        .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
-        .collect();
+    let flat: Vec<Point3<f64>> =
+        cp.vertices.iter().map(|v| Point3::new(v.position.x, v.position.y, 0.0)).collect();
 
     let mut hinges = Vec::new();
     for ((i, j), aps) in apexes {
@@ -488,7 +465,7 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
         let kind = match assignment {
             Some(a) if a.is_fold() => HingeKind::Fold,
             Some(CreaseAssignment::Cut) => continue, // corte: papel separado.
-            _ => HingeKind::Bending, // diagonal introducida o crease Flat.
+            _ => HingeKind::Bending,                 // diagonal introducida o crease Flat.
         };
         // Los flaps se ordenan por su LADO en el papel plano: `flap_a` a la
         // derecha de la arista dirigida i→j, `flap_b` a la izquierda. Ver
@@ -510,20 +487,8 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
             (aps[0].0.min(aps[1].0), aps[0].0.max(aps[1].0))
         };
         let rest_angle = dihedral_angle(&flat, i, j, flap_a, flap_b);
-        let target_angle = if kind == HingeKind::Fold {
-            target_of(i, j)
-        } else {
-            0.0
-        };
-        hinges.push(Hinge {
-            i,
-            j,
-            flap_a,
-            flap_b,
-            rest_angle,
-            target_angle,
-            kind,
-        });
+        let target_angle = if kind == HingeKind::Fold { target_of(i, j) } else { 0.0 };
+        hinges.push(Hinge { i, j, flap_a, flap_b, rest_angle, target_angle, kind });
     }
     Ok(hinges)
 }
@@ -646,12 +611,7 @@ pub fn elastic_gradient(
 /// Energía CINÉTICA del estado (½·Σ m·|v|²). La energía mecánica total es la
 /// suma de esta y [`elastic_energy`].
 pub fn kinetic_energy(state: &PhysicsState) -> f64 {
-    state
-        .masses
-        .iter()
-        .zip(&state.velocities)
-        .map(|(m, v)| 0.5 * m * v.norm_squared())
-        .sum()
+    state.masses.iter().zip(&state.velocities).map(|(m, v)| 0.5 * m * v.norm_squared()).sum()
 }
 
 // ===========================================================================
@@ -692,11 +652,7 @@ fn face_angle_at(positions: &[Point3<f64>], face: &[VertexId], v: VertexId) -> O
 /// papel se estira alrededor de `v`.
 pub fn angular_defect(positions: &[Point3<f64>], cp: &CreasePattern, v: VertexId) -> f64 {
     use std::f64::consts::TAU;
-    let sum: f64 = cp
-        .faces
-        .iter()
-        .filter_map(|f| face_angle_at(positions, &f.vertices, v))
-        .sum();
+    let sum: f64 = cp.faces.iter().filter_map(|f| face_angle_at(positions, &f.vertices, v)).sum();
     TAU - sum
 }
 
@@ -705,9 +661,7 @@ pub fn angular_defect(positions: &[Point3<f64>], cp: &CreasePattern, v: VertexId
 /// crece si el papel se estira. Los vértices de borde se excluyen (su defecto
 /// natural no es 2π).
 pub fn max_interior_angular_defect(positions: &[Point3<f64>], cp: &CreasePattern) -> f64 {
-    cp.interior_vertices()
-        .map(|v| angular_defect(positions, cp, v).abs())
-        .fold(0.0, f64::max)
+    cp.interior_vertices().map(|v| angular_defect(positions, cp, v).abs()).fold(0.0, f64::max)
 }
 
 // ===========================================================================
@@ -875,19 +829,29 @@ pub fn xpbd_step_with_contacts(
         .masses
         .iter()
         .enumerate()
-        .map(|(i, &m)| {
-            if pinned.get(i).copied().unwrap_or(false) || m == 0.0 {
-                0.0
-            } else {
-                1.0 / m
-            }
-        })
+        .map(
+            |(i, &m)| {
+                if pinned.get(i).copied().unwrap_or(false) || m == 0.0 {
+                    0.0
+                } else {
+                    1.0 / m
+                }
+            },
+        )
         .collect();
     let h = params.dt / params.substeps.max(1) as f64;
     let keep = params.damping.clamp(0.0, 1.0);
     for _ in 0..params.substeps.max(1) {
         xpbd_substep(
-            state, hinges, mat, h, &inv_mass, fold_scale, keep, contacts, thickness,
+            state,
+            hinges,
+            mat,
+            h,
+            &inv_mass,
+            fold_scale,
+            keep,
+            contacts,
+            thickness,
             params.isometry_passes,
         );
     }
@@ -908,11 +872,7 @@ fn xpbd_substep(
 ) {
     let x_prev = state.positions.clone();
     // Predicción explícita (sin fuerzas externas: x_pred = x + h·v).
-    for (pos, (vel, &w)) in state
-        .positions
-        .iter_mut()
-        .zip(state.velocities.iter().zip(inv_mass))
-    {
+    for (pos, (vel, &w)) in state.positions.iter_mut().zip(state.velocities.iter().zip(inv_mass)) {
         if w != 0.0 {
             *pos += vel * h;
         }
@@ -942,10 +902,8 @@ fn xpbd_substep(
         solve_contact(&mut state.positions, inv_mass, c, thickness);
     }
     // Actualización de velocidad implícita.
-    for (vel, (pos, (prev, &w))) in state
-        .velocities
-        .iter_mut()
-        .zip(state.positions.iter().zip(x_prev.iter().zip(inv_mass)))
+    for (vel, (pos, (prev, &w))) in
+        state.velocities.iter_mut().zip(state.positions.iter().zip(x_prev.iter().zip(inv_mass)))
     {
         if w != 0.0 {
             *vel = (pos - prev) / h * keep;
@@ -1028,9 +986,12 @@ fn solve_contact(pos: &mut [Point3<f64>], w: &[f64], c: &Contact, thickness: f64
     // Punto más cercano en cada primitiva y peso de cada nodo en él.
     let (p1, p2, grad_w) = match c.kind {
         ContactKind::VertexFace => {
-            let bary = crate::ccd::closest_barycentric(&pos[n[0]], &pos[n[1]], &pos[n[2]], &pos[n[3]]);
+            let bary =
+                crate::ccd::closest_barycentric(&pos[n[0]], &pos[n[1]], &pos[n[2]], &pos[n[3]]);
             let q = Point3::from(
-                pos[n[1]].coords * bary[0] + pos[n[2]].coords * bary[1] + pos[n[3]].coords * bary[2],
+                pos[n[1]].coords * bary[0]
+                    + pos[n[2]].coords * bary[1]
+                    + pos[n[3]].coords * bary[2],
             );
             (pos[n[0]], q, [1.0, -bary[0], -bary[1], -bary[2]])
         }
@@ -1183,7 +1144,14 @@ const MAX_FOLD_ANGLE: f64 = std::f64::consts::PI;
 /// que tire de vuelta en la práctica.
 /// Usa el mismo gradiente analítico que la energía; `Σ ∇C = 0` garantiza que la
 /// corrección conserva el momento.
-fn solve_dihedral_to(pos: &mut [Point3<f64>], w: &[f64], hg: &Hinge, rest: f64, alpha: f64, h: f64) {
+fn solve_dihedral_to(
+    pos: &mut [Point3<f64>],
+    w: &[f64],
+    hg: &Hinge,
+    rest: f64,
+    alpha: f64,
+    h: f64,
+) {
     let idx = [hg.i, hg.j, hg.flap_a, hg.flap_b];
     // Las dos llamadas recalculan la arista, su norma y las dos normales, y NO
     // hace falta arreglarlo: factorizarlas en un marco compartido no cambió el
@@ -1237,11 +1205,7 @@ pub struct QuasiStaticParams {
 
 impl Default for QuasiStaticParams {
     fn default() -> Self {
-        Self {
-            continuation_steps: 100,
-            iterations_per_step: 40,
-            compliance: 0.0,
-        }
+        Self { continuation_steps: 100, iterations_per_step: 40, compliance: 0.0 }
     }
 }
 
@@ -1300,11 +1264,7 @@ pub fn quasi_static_solve(
 /// Relaja un estado YA CONSTRUIDO llevando los pliegues de plano a su reposo por
 /// continuación. Separado de [`quasi_static_solve`] para poder partir de un
 /// estado SEMBRADO (ver [`fold_by_physics`]).
-fn relax_with_continuation(
-    state: &mut PhysicsState,
-    hinges: &[Hinge],
-    params: &QuasiStaticParams,
-) {
+fn relax_with_continuation(state: &mut PhysicsState, hinges: &[Hinge], params: &QuasiStaticParams) {
     let w = vec![1.0; state.positions.len()];
     let steps = params.continuation_steps.max(1);
     for s in 1..=steps {
@@ -1750,10 +1710,7 @@ impl PhysicsSession {
             },
             // El grosor y el umbral de la CCD son LONGITUDES, así que se
             // traducen al tamaño de este papel igual que el material.
-            ccd: CcdParams {
-                contact_gap: ccd_contact_gap_for(escala),
-                ..CcdParams::default()
-            },
+            ccd: CcdParams { contact_gap: ccd_contact_gap_for(escala), ..CcdParams::default() },
             contact_thickness: contact_thickness_for(escala),
             safety: 0.9,
             pinned: Vec::new(),
@@ -1871,11 +1828,7 @@ impl PhysicsSession {
         }
         let mut frames = Vec::with_capacity(samples + 1);
         frames.push(self.state.positions.clone());
-        self.building = Some(TrajectoryBuild {
-            samples,
-            next: 1,
-            work: self.state.clone(),
-        });
+        self.building = Some(TrajectoryBuild { samples, next: 1, work: self.state.clone() });
         self.trajectory = Some(FoldTrajectory { frames, samples });
         self.fold_rate = rate;
         self.fold_progress = progress;
@@ -2063,11 +2016,8 @@ impl PhysicsSession {
         // el máximo de la banda sería comparar dos cosas distintas: la banda
         // saldría siempre perdiendo y se descartaría siempre. (Pasó: el
         // waterbomb 2×2 refinaba entero y se tiraba, 3.80 % -> 3.80 %.)
-        let baseline = t
-            .frames
-            .iter()
-            .map(|p| max_bar_strain(p, &self.state.bars))
-            .fold(0.0_f64, f64::max);
+        let baseline =
+            t.frames.iter().map(|p| max_bar_strain(p, &self.state.bars)).fold(0.0_f64, f64::max);
         // Banda inicial = el recorrido que ya hay, con el último cambiado por el
         // anclaje. Y el arranque importa MÁS que el método: partiendo de una
         // interpolación lineal entre plano y plegado la cuerda se queda en un
@@ -2078,12 +2028,7 @@ impl PhysicsSession {
         *band.last_mut().expect("hay fotogramas") = plegado;
         self.refining = Some(BandRefine {
             band,
-            bending: self
-                .hinges
-                .iter()
-                .filter(|h| h.kind == HingeKind::Bending)
-                .cloned()
-                .collect(),
+            bending: self.hinges.iter().filter(|h| h.kind == HingeKind::Bending).cloned().collect(),
             pass: 0,
             next: 1,
             baseline,
@@ -2128,9 +2073,8 @@ impl PhysicsSession {
         let resta = |a: &[Point3<f64>], b: &[Point3<f64>]| -> Vec<Vector3<f64>> {
             a.iter().zip(b).map(|(p, q)| p - q).collect()
         };
-        let norma = |v: &[Vector3<f64>]| -> f64 {
-            v.iter().map(|x| x.norm_squared()).sum::<f64>().sqrt()
-        };
+        let norma =
+            |v: &[Vector3<f64>]| -> f64 { v.iter().map(|x| x.norm_squared()).sum::<f64>().sqrt() };
         let bruta = resta(&r.band[i + 1], &r.band[i - 1]);
         let tn = norma(&bruta);
         let tau: Vec<Vector3<f64>> = if tn > 0.0 {
@@ -2208,11 +2152,8 @@ impl PhysicsSession {
             // grande, llegaba a las 300 y terminaba en 2.69 %. Un detector que
             // castiga al mediano y deja pasar al grande está mal calibrado, no
             // está detectando nada.
-            let peor = r
-                .band
-                .iter()
-                .map(|p| max_bar_strain(p, &self.state.bars))
-                .fold(0.0_f64, f64::max);
+            let peor =
+                r.band.iter().map(|p| max_bar_strain(p, &self.state.bars)).fold(0.0_f64, f64::max);
             // CADA VENTANA se guarda una candidata, ya reparada y comprobada.
             //
             // Guardar simplemente «la de menor estirado» no vale, y está medido:
@@ -2305,22 +2246,15 @@ impl PhysicsSession {
         // La reparación puede haber deshecho parte de la ganancia: se vuelve a
         // pesar, porque la promesa es sobre lo que se adopta, no sobre lo que se
         // calculó.
-        let peor = r
-            .band
-            .iter()
-            .map(|p| max_bar_strain(p, &self.state.bars))
-            .fold(0.0_f64, f64::max);
+        let peor =
+            r.band.iter().map(|p| max_bar_strain(p, &self.state.bars)).fold(0.0_f64, f64::max);
         if !band_is_worth_adopting(r.baseline, peor) {
-            self.last_refinement = Some(RefinementOutcome::NotWorthIt {
-                antes: r.baseline,
-                mejor: peor,
-            });
+            self.last_refinement =
+                Some(RefinementOutcome::NotWorthIt { antes: r.baseline, mejor: peor });
             return;
         }
-        self.last_refinement = Some(RefinementOutcome::Adopted {
-            antes: r.baseline,
-            despues: peor,
-        });
+        self.last_refinement =
+            Some(RefinementOutcome::Adopted { antes: r.baseline, despues: peor });
         if let Some(t) = self.trajectory.as_mut() {
             t.samples = r.band.len() - 1;
             t.frames = r.band;
@@ -2445,21 +2379,11 @@ impl PhysicsSession {
 
     /// Movimiento por paso despreciable frente al tamaño del papel.
     fn motion_is_negligible(&self) -> bool {
-        let scale = self
-            .state
-            .bars
-            .iter()
-            .map(|b| b.rest_length)
-            .fold(f64::INFINITY, f64::min);
+        let scale = self.state.bars.iter().map(|b| b.rest_length).fold(f64::INFINITY, f64::min);
         if !scale.is_finite() || scale <= 0.0 {
             return true;
         }
-        let max_speed = self
-            .state
-            .velocities
-            .iter()
-            .map(|v| v.norm())
-            .fold(0.0, f64::max);
+        let max_speed = self.state.velocities.iter().map(|v| v.norm()).fold(0.0, f64::max);
         max_speed * self.integrator.dt < scale * SETTLED_MOTION_RATIO
     }
 
@@ -2740,9 +2664,8 @@ fn repair_band(
         return; // solo anclajes: no hay nada que el refinado haya movido
     }
     let ultimo = band.len() - 1;
-    let sucia: Vec<bool> = (0..band.len())
-        .map(|i| i > 0 && i < ultimo && self_intersects(mesh, &band[i]))
-        .collect();
+    let sucia: Vec<bool> =
+        (0..band.len()).map(|i| i > 0 && i < ultimo && self_intersects(mesh, &band[i])).collect();
     if !sucia.iter().any(|&x| x) {
         return;
     }
@@ -2768,11 +2691,8 @@ fn repair_band(
         let mut mejor = limpia.clone();
         for _ in 0..BAND_REPAIR_STEPS {
             let t = 0.5 * (lo + hi);
-            let mezcla: Vec<Point3<f64>> = limpia
-                .iter()
-                .zip(&band[i])
-                .map(|(a, b)| a + (b - a) * t)
-                .collect();
+            let mezcla: Vec<Point3<f64>> =
+                limpia.iter().zip(&band[i]).map(|(a, b)| a + (b - a) * t).collect();
             if self_intersects(mesh, &mezcla) {
                 hi = t;
             } else {
@@ -2804,10 +2724,7 @@ fn repair_band(
 /// cualquier número de pasadas.
 fn band_interior_self_intersects(mesh: &CollisionMesh, band: &[Vec<Point3<f64>>]) -> bool {
     let interior = band.len().saturating_sub(2);
-    band.iter()
-        .skip(1)
-        .take(interior)
-        .any(|p| self_intersects(mesh, p))
+    band.iter().skip(1).take(interior).any(|p| self_intersects(mesh, p))
 }
 
 /// Deformación máxima de una barra frente a su reposo, como fracción.
@@ -3021,11 +2938,9 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
             _ => c.target_fold_angle,
         };
     }
-    let traj = crate::bar_hinge::bar_hinge_solve(
-        &objetivo,
-        &crate::bar_hinge::BarHingeConfig::default(),
-    )
-    .ok()?;
+    let traj =
+        crate::bar_hinge::bar_hinge_solve(&objetivo, &crate::bar_hinge::BarHingeConfig::default())
+            .ok()?;
     // Los dos módulos miden el ángulo diedro CON EL MISMO CONVENIO, y por eso
     // aquí no se toca nada por decreto. Verificado sobre un fotograma intermedio
     // de una trayectoria real —estado válido, no degenerado, con residuo de
@@ -3048,11 +2963,7 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     // El reflejo se conserva pero se ELIGE midiendo ([`better_side_up`]), así
     // que con los convenios ya de acuerdo simplemente no se aplica. Se queda
     // como red por si un CP llega con las caras devanadas al revés.
-    let mut frames: Vec<Vec<Point3<f64>>> = traj
-        .frames
-        .into_iter()
-        .map(|f| f.positions)
-        .collect();
+    let mut frames: Vec<Vec<Point3<f64>>> = traj.frames.into_iter().map(|f| f.positions).collect();
     // Con menos de dos fotogramas no hay recorrido que recorrer.
     if frames.len() < 2 {
         return None;
@@ -3173,10 +3084,7 @@ fn rigid_trajectory_folds_it(cp: &CreasePattern, last: &[Point3<f64>]) -> bool {
     if mayor <= 0.0 {
         return false;
     }
-    let doblados = angulos
-        .iter()
-        .filter(|&&a| a >= RIGID_FOLDED_SHARE * mayor)
-        .count();
+    let doblados = angulos.iter().filter(|&&a| a >= RIGID_FOLDED_SHARE * mayor).count();
     if (doblados as f64) < RIGID_FOLDED_FRACTION * angulos.len() as f64 {
         return false;
     }
@@ -3187,13 +3095,10 @@ fn rigid_trajectory_folds_it(cp: &CreasePattern, last: &[Point3<f64>]) -> bool {
     //
     // Por debajo de un 3 % del pliegue más cerrado el signo es ruido: ese
     // pliegue está esencialmente plano y no dice nada.
-    hinges
-        .iter()
-        .filter(|h| h.kind == HingeKind::Fold)
-        .all(|h| {
-            let a = dihedral_angle(last, h.i, h.j, h.flap_a, h.flap_b);
-            a.abs() < 0.03 * mayor || a.signum() == h.target_angle.signum()
-        })
+    hinges.iter().filter(|h| h.kind == HingeKind::Fold).all(|h| {
+        let a = dihedral_angle(last, h.i, h.j, h.flap_a, h.flap_b);
+        a.abs() < 0.03 * mayor || a.signum() == h.target_angle.signum()
+    })
 }
 
 /// Longitud CARACTERÍSTICA del papel: la barra media en reposo.
@@ -3279,7 +3184,6 @@ const TRAJECTORY_SAMPLES: usize = 120;
 /// temblor se apague sin quitarle al papel el impulso con el que se pliega.
 const FOLD_DAMPING: f64 = 0.99;
 
-
 /// Movimiento por paso —como fracción de la barra más corta— por debajo del
 /// cual el papel se considera QUIETO.
 const SETTLED_MOTION_RATIO: f64 = 1e-4;
@@ -3295,11 +3199,7 @@ const SETTLED_MOTION_RATIO: f64 = 1e-4;
 /// baja (o al revés en montaña), que es hacia donde ese pliegue quiere ir. Así la
 /// rama elegida es la que pide la asignación M/V, no una al azar.
 fn seed_out_of_plane(state: &mut PhysicsState, hinges: &[Hinge]) {
-    let shortest = state
-        .bars
-        .iter()
-        .map(|b| b.rest_length)
-        .fold(f64::INFINITY, f64::min);
+    let shortest = state.bars.iter().map(|b| b.rest_length).fold(f64::INFINITY, f64::min);
     if !shortest.is_finite() || shortest <= 0.0 {
         return;
     }
@@ -3327,17 +3227,11 @@ mod tests {
     /// por tanto no los salta la exclusión de adyacentes de
     /// [`self_intersects`].
     fn dos_triangulos() -> CreasePattern {
-        let vtx = || Vertex {
-            position: Point2::new(0.0, 0.0),
-            is_boundary: true,
-        };
+        let vtx = || Vertex { position: Point2::new(0.0, 0.0), is_boundary: true };
         CreasePattern {
             vertices: (0..6).map(|_| vtx()).collect(),
             creases: vec![],
-            faces: vec![
-                Face { vertices: vec![0, 1, 2] },
-                Face { vertices: vec![3, 4, 5] },
-            ],
+            faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
         }
     }
 
@@ -3383,12 +3277,7 @@ mod tests {
     #[test]
     fn el_veredicto_de_la_banda_ignora_los_anclajes() {
         let mesh = collision_mesh(&dos_triangulos());
-        let banda = vec![
-            imagen_sucia(),
-            imagen_limpia(),
-            imagen_limpia(),
-            imagen_sucia(),
-        ];
+        let banda = vec![imagen_sucia(), imagen_limpia(), imagen_limpia(), imagen_sucia()];
         // Que el test MUERDA: los dos extremos se atraviesan de verdad. Sin
         // esto, pasaría igual con una banda entera limpia y no probaría nada.
         assert!(
@@ -3433,10 +3322,7 @@ mod tests {
             band_is_worth_adopting(0.129_545, 0.114_425),
             "el 5×5 mejora de verdad y su extremo se vuelve isométrico: entra"
         );
-        assert!(
-            band_is_worth_adopting(0.118_130, 0.105_821),
-            "y el 6×6 igual"
-        );
+        assert!(band_is_worth_adopting(0.118_130, 0.105_821), "y el 6×6 igual");
     }
 
     /// GARANTIZA lo único que la puerta tiene que seguir impidiendo: cambiar el
@@ -3496,11 +3382,11 @@ mod tests {
         let sucia = imagen_sucia();
         // Los dos vecinos son limpios pero DISTINTOS, para que se vea a cuál va.
         let mut banda = vec![
-            imagen_sucia(),          // ancla: no se toca ni se usa
-            imagen_limpia(),         // vecino i−1
-            sucia.clone(),           // la sucia
-            imagen_limpia_lejos(),   // vecino i+1
-            imagen_sucia(),          // ancla
+            imagen_sucia(),        // ancla: no se toca ni se usa
+            imagen_limpia(),       // vecino i−1
+            sucia.clone(),         // la sucia
+            imagen_limpia_lejos(), // vecino i+1
+            imagen_sucia(),        // ancla
         ];
         // La referencia lejana existe, y NO debe usarse habiendo vecino.
         let referencia = vec![imagen_limpia_lejos(); 5];
@@ -3528,19 +3414,12 @@ mod tests {
         let sucia = imagen_sucia();
         // Único interior limpio: el 1. Los anclajes 0 y 3 son `imagen_limpia`,
         // y si se usaran, el resultado sería una mezcla hacia ELLOS.
-        let mut banda = vec![
-            imagen_limpia(),
-            imagen_limpia_lejos(),
-            sucia.clone(),
-            imagen_limpia(),
-        ];
+        let mut banda =
+            vec![imagen_limpia(), imagen_limpia_lejos(), sucia.clone(), imagen_limpia()];
         let referencia = vec![imagen_limpia(); 4];
         repair_band(&mesh, &mut banda, &referencia);
         let t = mezcla_entre(&banda[2], &imagen_limpia_lejos(), &sucia, 3);
-        assert!(
-            t.is_some(),
-            "debió retroceder hacia el interior limpio (1), no hacia un anclaje"
-        );
+        assert!(t.is_some(), "debió retroceder hacia el interior limpio (1), no hacia un anclaje");
     }
 
     /// GARANTIZA el último recurso: sin ningún vecino interior limpio se usa la
@@ -3567,9 +3446,6 @@ mod tests {
         let mesh = collision_mesh(&dos_triangulos());
         assert!(!band_interior_self_intersects(&mesh, &[]));
         assert!(!band_interior_self_intersects(&mesh, &[imagen_sucia()]));
-        assert!(!band_interior_self_intersects(
-            &mesh,
-            &[imagen_sucia(), imagen_sucia()]
-        ));
+        assert!(!band_interior_self_intersects(&mesh, &[imagen_sucia(), imagen_sucia()]));
     }
 }

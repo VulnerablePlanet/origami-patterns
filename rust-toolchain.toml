@@ -17,6 +17,11 @@
 # rustup no está presente y este archivo NO tiene efecto en tu máquina: sigues
 # usando la versión que instalaste a mano. En CI sí aplica siempre, porque las
 # imágenes oficiales `rust:` traen rustup. Ver README, sección «Requisitos».
+#
+# `components` declara rustfmt y clippy por la puerta de LINT del CI: sin
+# declararlos, los jobs `lint:*` dependerian de que la imagen `rust:` los traiga
+# por casualidad. Declarados, rustup los instala solo, igual que el target wasm.
 [toolchain]
 channel = "1.97.1"
+components = ["rustfmt", "clippy"]
 targets = ["wasm32-unknown-unknown"]

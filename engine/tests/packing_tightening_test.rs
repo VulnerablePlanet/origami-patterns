@@ -85,10 +85,7 @@ fn settling_the_free_leaves_never_lowers_the_scale() {
 
         let was = max_scale(&tree, &before).expect("escala antes");
         let now = max_scale(&tree, &after).expect("escala despues");
-        assert!(
-            now >= was - TOL,
-            "{name}: asentar bajo la escala de {was} a {now}"
-        );
+        assert!(now >= was - TOL, "{name}: asentar bajo la escala de {was} a {now}");
 
         // Y sigue siendo un empaquetado LEGAL: ningún par por debajo de lo que
         // el árbol exige. `active_paths` es `Err` si alguno lo viola.

@@ -26,26 +26,16 @@ fn miura_folds_rigidly_with_single_dof() {
 /// Clasifica las creases de pliegue incidentes al vértice `v` en colineales
 /// (con pareja antipodal) y zigzag, devolviendo además el ángulo sectorial
 /// pequeño `beta`. Espeja la geometría del módulo `analytic`.
-fn classify_star(
-    cp: &CreasePattern,
-    v: VertexId,
-) -> (f64, Vec<CreaseId>, Vec<CreaseId>) {
-    let beta = cp
-        .sector_angles(v)
-        .iter()
-        .cloned()
-        .fold(f64::INFINITY, f64::min);
+fn classify_star(cp: &CreasePattern, v: VertexId) -> (f64, Vec<CreaseId>, Vec<CreaseId>) {
+    let beta = cp.sector_angles(v).iter().cloned().fold(f64::INFINITY, f64::min);
     let star = cp.vertex_star(v);
     let dir = |c: CreaseId| {
         let crease = &cp.creases[c];
         let other = if crease.v0 == v { crease.v1 } else { crease.v0 };
         (cp.vertices[other].position - cp.vertices[v].position).normalize()
     };
-    let fold_star: Vec<CreaseId> = star
-        .iter()
-        .cloned()
-        .filter(|&c| cp.creases[c].assignment.is_fold())
-        .collect();
+    let fold_star: Vec<CreaseId> =
+        star.iter().cloned().filter(|&c| cp.creases[c].assignment.is_fold()).collect();
     let mut collinear = Vec::new();
     let mut zigzag = Vec::new();
     for &c in &fold_star {
@@ -108,10 +98,7 @@ fn loop_closure_residual_is_identity_on_every_frame() {
     for frame in &traj.frames {
         for v in cp.interior_vertices() {
             let residual = vertex_loop_closure_residual(&cp, v, &frame.state.fold_angles);
-            assert!(
-                residual < 1e-9,
-                "cierre de lazo en vértice {v}: residuo {residual:e}"
-            );
+            assert!(residual < 1e-9, "cierre de lazo en vértice {v}: residuo {residual:e}");
         }
     }
 }
@@ -124,8 +111,7 @@ fn bar_lengths_are_conserved() {
     let traj = bar_hinge_solve(&cp, &BarHingeConfig::default()).unwrap();
     for frame in &traj.frames {
         for crease in &cp.creases {
-            let rest =
-                (cp.vertices[crease.v1].position - cp.vertices[crease.v0].position).norm();
+            let rest = (cp.vertices[crease.v1].position - cp.vertices[crease.v0].position).norm();
             let len = (frame.positions[crease.v1] - frame.positions[crease.v0]).norm();
             assert!(((len - rest) / rest).abs() < 1e-9);
         }

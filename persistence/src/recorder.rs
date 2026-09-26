@@ -79,13 +79,8 @@ pub async fn persist_generation(
     .fetch_one(pool)
     .await?;
 
-    let mut outcome = GenerationOutcome {
-        session_id,
-        skipped: 0,
-        inserted: 0,
-        valid: 0,
-        invalid: 0,
-    };
+    let mut outcome =
+        GenerationOutcome { session_id, skipped: 0, inserted: 0, valid: 0, invalid: 0 };
     let config = ValidationConfig::default();
 
     for row in params {
@@ -192,19 +187,13 @@ impl PgRecorder {
         checkpoint_label: Option<String>,
     ) -> Result<Self, sqlx::Error> {
         let pool = PgPool::connect(database_url).await?;
-        Ok(Self {
-            pool,
-            checkpoint_label,
-        })
+        Ok(Self { pool, checkpoint_label })
     }
 
     /// Constructor directo a partir de un pool ya abierto (útil en tests que
     /// ya gestionan su propio pool efímero).
     pub fn from_pool(pool: PgPool, checkpoint_label: Option<String>) -> Self {
-        Self {
-            pool,
-            checkpoint_label,
-        }
+        Self { pool, checkpoint_label }
     }
 }
 
@@ -217,14 +206,8 @@ impl CandidateRecorder for PgRecorder {
         // termine, falle, o tarde. NUNCA se propaga un error hacia el
         // handler HTTP.
         tokio::spawn(async move {
-            let result = persist_generation(
-                &pool,
-                seed,
-                count,
-                checkpoint_label.as_deref(),
-                &params,
-            )
-            .await;
+            let result =
+                persist_generation(&pool, seed, count, checkpoint_label.as_deref(), &params).await;
 
             if let Err(err) = result {
                 eprintln!("persistence: fallo registrando sesión de generación (seed={seed}, count={count}): {err}");

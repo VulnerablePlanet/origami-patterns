@@ -115,10 +115,7 @@ impl std::fmt::Display for GeneratorError {
 /// de orden en la gramática no rompe esto en silencio.
 fn reassign_for_flat_foldability(cp: &mut CreasePattern, row_height: f64) {
     for crease in cp.creases.iter_mut() {
-        if !matches!(
-            crease.assignment,
-            CreaseAssignment::Mountain | CreaseAssignment::Valley
-        ) {
+        if !matches!(crease.assignment, CreaseAssignment::Mountain | CreaseAssignment::Valley) {
             continue; // el marco exterior no se toca
         }
         let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
@@ -191,8 +188,8 @@ pub fn accordion(
         ));
     }
     let widths = vec![panel_width; panels];
-    let (cp, _frame) =
-        accordion_strip(&widths, height, pitch).map_err(|e| GeneratorError::Engine(format!("{e:?}")))?;
+    let (cp, _frame) = accordion_strip(&widths, height, pitch)
+        .map_err(|e| GeneratorError::Engine(format!("{e:?}")))?;
     document_from_crease_pattern(&cp, GRID_DIVISIONS)
         .map_err(|e| GeneratorError::Import(format!("{e:?}")))
 }
@@ -203,9 +200,7 @@ pub fn accordion(
 /// que es el empaquetamiento óptimo del árbol simétrico). `legs` en `3..=8`.
 pub fn tree_star(legs: usize, leg_length: f64) -> Result<EditorDocument, GeneratorError> {
     if !(3..=8).contains(&legs) {
-        return Err(GeneratorError::InvalidParams(format!(
-            "número de radios en 3..=8; {legs}"
-        )));
+        return Err(GeneratorError::InvalidParams(format!("número de radios en 3..=8; {legs}")));
     }
     if !leg_length.is_finite() || leg_length <= 0.0 {
         return Err(GeneratorError::InvalidParams(format!(
@@ -257,11 +252,13 @@ pub fn tree_star(legs: usize, leg_length: f64) -> Result<EditorDocument, Generat
 /// - **Sin ríos**: en árboles con espina la escala puede ser OPTIMISTA.
 /// - Los polígonos activos deben salir **convexos**: la molécula los exige y la
 ///   fractura de Lang §5.2 no está implementada. Si no lo son, sale error.
-pub fn tree_design(legs: usize, leg_length: f64, paper: f64) -> Result<EditorDocument, GeneratorError> {
+pub fn tree_design(
+    legs: usize,
+    leg_length: f64,
+    paper: f64,
+) -> Result<EditorDocument, GeneratorError> {
     if !(3..=8).contains(&legs) {
-        return Err(GeneratorError::InvalidParams(format!(
-            "número de puntas en 3..=8; {legs}"
-        )));
+        return Err(GeneratorError::InvalidParams(format!("número de puntas en 3..=8; {legs}")));
     }
     if !leg_length.is_finite() || leg_length <= 0.0 {
         return Err(GeneratorError::InvalidParams(format!(
@@ -411,9 +408,7 @@ pub fn waterbomb(cells: usize, cell: f64) -> Result<EditorDocument, GeneratorErr
         return Err(GeneratorError::InvalidParams("al menos una celda".to_string()));
     }
     if !cell.is_finite() || cell <= 0.0 {
-        return Err(GeneratorError::InvalidParams(format!(
-            "tamaño de celda finito y > 0; {cell}"
-        )));
+        return Err(GeneratorError::InvalidParams(format!("tamaño de celda finito y > 0; {cell}")));
     }
     let side = cells as f64 * cell;
     let mut doc =
@@ -545,16 +540,10 @@ mod tests {
         }
         assert!(cambiados > 0, "si no cambia nada, la reasignación no está haciendo su trabajo");
         // El marco exterior queda intacto: no es un pliegue.
-        let bordes_antes = original
-            .creases
-            .iter()
-            .filter(|c| c.assignment == CreaseAssignment::Border)
-            .count();
-        let bordes_despues = reasignado
-            .creases
-            .iter()
-            .filter(|c| c.assignment == CreaseAssignment::Border)
-            .count();
+        let bordes_antes =
+            original.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).count();
+        let bordes_despues =
+            reasignado.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).count();
         assert_eq!(bordes_antes, bordes_despues, "el marco no se convierte en pliegue");
     }
 
@@ -720,7 +709,11 @@ mod tests {
         ] {
             sketch.grow_from(c, corner).unwrap();
         }
-        assert!(sketch.status().is_ready(), "el semaforo debe estar en verde: {:?}", sketch.status());
+        assert!(
+            sketch.status().is_ready(),
+            "el semaforo debe estar en verde: {:?}",
+            sketch.status()
+        );
 
         let doc = tree_design_from_sketch(&sketch, 2.0).expect("el muñeco debe disenarse");
         assert!(!doc.elements().is_empty(), "el documento trae geometria editable");
@@ -746,6 +739,9 @@ mod tests {
 
         assert!(!sketch.status().is_ready());
         let err = tree_design_from_sketch(&sketch, 2.0).expect_err("no puede disenar una isla");
-        assert!(matches!(err, GeneratorError::Engine(_)), "motivo del MOTOR, no un panico: {err:?}");
+        assert!(
+            matches!(err, GeneratorError::Engine(_)),
+            "motivo del MOTOR, no un panico: {err:?}"
+        );
     }
 }

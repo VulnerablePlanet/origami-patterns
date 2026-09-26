@@ -78,11 +78,9 @@ fn paso(s: &mut PhysicsSession, progreso: f64) {
 /// asentarse y desbocarse, y esa es de factor 2–3 en lo medido.
 #[test]
 fn el_papel_no_se_estira_mas_por_dejarlo_correr() {
-    for (nombre, json) in [
-        ("non_rigid", NON_RIGID),
-        ("miura_3x3", MIURA_3X3),
-        ("single_vertex", SINGLE_VERTEX),
-    ] {
+    for (nombre, json) in
+        [("non_rigid", NON_RIGID), ("miura_3x3", MIURA_3X3), ("single_vertex", SINGLE_VERTEX)]
+    {
         let cp = CreasePattern::from_json_str(json).expect("fixture válido");
         let mut s = sesion(&cp);
         for k in 0..=120 {

@@ -46,11 +46,7 @@ pub enum ReflectedFrameError {
     /// Una arista de cara no tiene crease que la respalde: el CP está mal
     /// formado (en un CP de `planar` toda arista de cara ES una crease).
     #[error("arista de cara sin crease: cara {face}, tramo {v0}-{v1}")]
-    FaceEdgeWithoutCrease {
-        face: usize,
-        v0: VertexId,
-        v1: VertexId,
-    },
+    FaceEdgeWithoutCrease { face: usize, v0: VertexId, v1: VertexId },
     /// Una crease plegada de longitud ~0 no define recta de reflexión.
     #[error("crease degenerada: {crease}")]
     DegenerateCrease { crease: usize },
@@ -86,10 +82,7 @@ struct PlaneIso {
 }
 
 impl PlaneIso {
-    const IDENTITY: PlaneIso = PlaneIso {
-        m: [[1.0, 0.0], [0.0, 1.0]],
-        t: (0.0, 0.0),
-    };
+    const IDENTITY: PlaneIso = PlaneIso { m: [[1.0, 0.0], [0.0, 1.0]], t: (0.0, 0.0) };
 
     fn apply(&self, p: (f64, f64)) -> (f64, f64) {
         (
@@ -100,14 +93,9 @@ impl PlaneIso {
 
     /// Reflexión respecto de la recta por `a` con dirección unitaria `d`.
     fn reflection(a: (f64, f64), d: (f64, f64)) -> PlaneIso {
-        let m = [
-            [d.0 * d.0 - d.1 * d.1, 2.0 * d.0 * d.1],
-            [2.0 * d.0 * d.1, d.1 * d.1 - d.0 * d.0],
-        ];
-        let t = (
-            a.0 - (m[0][0] * a.0 + m[0][1] * a.1),
-            a.1 - (m[1][0] * a.0 + m[1][1] * a.1),
-        );
+        let m =
+            [[d.0 * d.0 - d.1 * d.1, 2.0 * d.0 * d.1], [2.0 * d.0 * d.1, d.1 * d.1 - d.0 * d.0]];
+        let t = (a.0 - (m[0][0] * a.0 + m[0][1] * a.1), a.1 - (m[1][0] * a.0 + m[1][1] * a.1));
         PlaneIso { m, t }
     }
 
@@ -173,9 +161,7 @@ pub fn reflected_fold_frame(
     }
     for crease in &cp.creases {
         if crease.v0 >= n_vertices || crease.v1 >= n_vertices {
-            return Err(ReflectedFrameError::VertexOutOfRange {
-                vertex: crease.v0.max(crease.v1),
-            });
+            return Err(ReflectedFrameError::VertexOutOfRange { vertex: crease.v0.max(crease.v1) });
         }
     }
 
@@ -250,10 +236,7 @@ pub fn reflected_fold_frame(
         }
     }
     if reached < n_faces {
-        return Err(ReflectedFrameError::DisconnectedFaces {
-            reached,
-            total: n_faces,
-        });
+        return Err(ReflectedFrameError::DisconnectedFaces { reached, total: n_faces });
     }
 
     // La relación de plegado, verificada en TODAS las creases compartidas
@@ -274,11 +257,8 @@ pub fn reflected_fold_frame(
             continue;
         }
         let base = maps[shared[0]].expect("todas las caras alcanzadas");
-        let expected = if crease.assignment.is_fold() {
-            base.compose(&reflection_of(ci)?)
-        } else {
-            base
-        };
+        let expected =
+            if crease.assignment.is_fold() { base.compose(&reflection_of(ci)?) } else { base };
         for &gi in &shared[1..] {
             let got = maps[gi].expect("todas las caras alcanzadas");
             let mut worst = 0.0_f64;
@@ -292,10 +272,7 @@ pub fn reflected_fold_frame(
                 }
             }
             if !worst.is_finite() || worst > tolerance {
-                return Err(ReflectedFrameError::FoldMismatch {
-                    crease: ci,
-                    distance: worst,
-                });
+                return Err(ReflectedFrameError::FoldMismatch { crease: ci, distance: worst });
             }
         }
     }
@@ -314,10 +291,7 @@ pub fn reflected_fold_frame(
                 Some(q) => {
                     let distance = ((q.x - x).powi(2) + (q.y - y).powi(2)).sqrt();
                     if !distance.is_finite() || distance > tolerance {
-                        return Err(ReflectedFrameError::IsometryMismatch {
-                            vertex: v,
-                            distance,
-                        });
+                        return Err(ReflectedFrameError::IsometryMismatch { vertex: v, distance });
                     }
                 }
             }
@@ -333,8 +307,5 @@ pub fn reflected_fold_frame(
         .collect::<Result<_, _>>()?;
 
     let fold_angles = cp.creases.iter().map(|c| c.target_fold_angle).collect();
-    Ok(FoldFrame {
-        state: FoldState { fold_angles },
-        positions,
-    })
+    Ok(FoldFrame { state: FoldState { fold_angles }, positions })
 }

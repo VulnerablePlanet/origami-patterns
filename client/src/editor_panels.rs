@@ -20,16 +20,16 @@ use crate::editor_ui::{
     EditorStageRes, EditorTool, EditorToolPanels, EditorToolRes, EditorTreeRes,
 };
 use crate::ui::UiActionMsg;
-use editor_core::stage::DesignStage;
 use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
-use editor_core::tree_sketch;
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
     Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GridSpec,
     GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
+use editor_core::stage::DesignStage;
+use editor_core::tree_sketch;
 use engine::planar::SegmentAssignment;
 
 /// Operación pendiente sobre capas (recolectada durante el pintado para no
@@ -85,16 +85,17 @@ pub fn editor_panels(
         // secuencia que el usuario ya tiene clara. Modelo por dentro, un solo
         // editor por fuera.
         ui.horizontal_wrapped(|ui| {
-            let mut tool_button = |ui: &mut egui::Ui, which: EditorTool, label: &str, act: UiAction| {
-                let active = current == DesignStage::Pattern && tool.0 == which;
-                if ui.selectable_label(active, label).clicked() {
-                    // Elegir una herramienta de pliegue SIGNIFICA querer ajustar
-                    // el patrón, así que también sale de la fase árbol. Sin esto
-                    // el click no hacía nada visible y parecía roto.
-                    writer.write(UiActionMsg(UiAction::StagePattern));
-                    writer.write(UiActionMsg(act));
-                }
-            };
+            let mut tool_button =
+                |ui: &mut egui::Ui, which: EditorTool, label: &str, act: UiAction| {
+                    let active = current == DesignStage::Pattern && tool.0 == which;
+                    if ui.selectable_label(active, label).clicked() {
+                        // Elegir una herramienta de pliegue SIGNIFICA querer ajustar
+                        // el patrón, así que también sale de la fase árbol. Sin esto
+                        // el click no hacía nada visible y parecía roto.
+                        writer.write(UiActionMsg(UiAction::StagePattern));
+                        writer.write(UiActionMsg(act));
+                    }
+                };
             tool_button(ui, EditorTool::Select, "Sel (S)", UiAction::ToolSelect);
             tool_button(ui, EditorTool::Draw, "Dibujar (D)", UiAction::ToolDraw);
             tool_button(ui, EditorTool::Axiom, "Axiomas (A)", UiAction::ToolAxiom);
@@ -281,8 +282,8 @@ pub fn editor_panels(
                         }
                         close = true;
                     }
-                    let paste =
-                        ui.add_enabled(!clipboard.0.is_empty(), egui::Button::new("Pegar (Ctrl+V)"));
+                    let paste = ui
+                        .add_enabled(!clipboard.0.is_empty(), egui::Button::new("Pegar (Ctrl+V)"));
                     if paste.clicked() {
                         if let Ok(new_ids) = document.0.paste(&clipboard.0, (step, step)) {
                             if !new_ids.is_empty() {
@@ -330,10 +331,9 @@ pub fn editor_panels(
     // Diálogo de violaciones del último "Simular en 3D".
     let mut open = rejection.0.is_some();
     if let Some(info) = &rejection.0 {
-        egui::Window::new("El patrón no valida")
-            .open(&mut open)
-            .default_width(380.0)
-            .show(ctx, |ui| {
+        egui::Window::new("El patrón no valida").open(&mut open).default_width(380.0).show(
+            ctx,
+            |ui| {
                 ui.label(&info.summary);
                 ui.separator();
                 egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -353,7 +353,8 @@ pub fn editor_panels(
                         }
                     }
                 });
-            });
+            },
+        );
     }
     if !open {
         rejection.0 = None;
@@ -411,7 +412,8 @@ fn axiom_panel(ui: &mut egui::Ui, axiom: &mut EditorAxiomToolRes) {
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label("Long.");
-                changed |= ui.add(egui::DragValue::new(&mut len).speed(0.02).range(0.01..=64.0)).changed();
+                changed |=
+                    ui.add(egui::DragValue::new(&mut len).speed(0.02).range(0.01..=64.0)).changed();
                 ui.label("Áng.");
                 changed |= ui.add(egui::DragValue::new(&mut ang).speed(1.0).suffix("°")).changed();
             });
@@ -502,7 +504,10 @@ fn constraints_panel(
                     mutated = true;
                     resolve = true;
                 }
-                if ui.button("Coincidencia").on_hover_text("une los extremos más cercanos").clicked()
+                if ui
+                    .button("Coincidencia")
+                    .on_hover_text("une los extremos más cercanos")
+                    .clicked()
                 {
                     let (ea, eb) = nearest_endpoints(document, a, b);
                     document.add_constraint(Constraint::Coincident {
@@ -729,7 +734,9 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
     ui.add_space(2.0);
     if ui
         .button("Empezar de cero")
-        .on_hover_text("hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)")
+        .on_hover_text(
+            "hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)",
+        )
         .clicked()
         && document.reset_to_blank_sheet(w.max(h)).is_ok()
     {
@@ -818,7 +825,11 @@ fn grid_panel(
 /// pone a cero por construcción (Front B), así que no hay nada que
 /// restaurar.
 fn toggled_grid_spec(off: bool) -> GridSpec {
-    if off { GridSpec::Off } else { GridSpec::Inherit }
+    if off {
+        GridSpec::Off
+    } else {
+        GridSpec::Inherit
+    }
 }
 
 /// Inspector de UN elemento: edición numérica de extremos (LA edición
@@ -851,17 +862,16 @@ fn inspector_single(ui: &mut egui::Ui, document: &mut EditorDocument, id: Elemen
     }
     if let ElementKind::Crease { assignment, .. } = element.kind {
         let mut current = assignment;
-        egui::ComboBox::from_label("asignación")
-            .selected_text(assignment_label(current))
-            .show_ui(ui, |ui| {
-                for option in [
-                    SegmentAssignment::Mountain,
-                    SegmentAssignment::Valley,
-                    SegmentAssignment::Cut,
-                ] {
+        egui::ComboBox::from_label("asignación").selected_text(assignment_label(current)).show_ui(
+            ui,
+            |ui| {
+                for option in
+                    [SegmentAssignment::Mountain, SegmentAssignment::Valley, SegmentAssignment::Cut]
+                {
                     ui.selectable_value(&mut current, option, assignment_label(option));
                 }
-            });
+            },
+        );
         if current != assignment && document.set_assignment_bulk(&[id], current) > 0 {
             mutated = true;
         }
@@ -911,12 +921,20 @@ fn bulk_actions(
                 mutated = true;
             }
             if ui.button("Espejo |").on_hover_text("reflejar respecto al eje vertical").clicked()
-                && document.mirror_elements(&ids, editor_core::document::GuideAxis::Vertical, center.0) > 0
+                && document.mirror_elements(
+                    &ids,
+                    editor_core::document::GuideAxis::Vertical,
+                    center.0,
+                ) > 0
             {
                 mutated = true;
             }
             if ui.button("Espejo —").on_hover_text("reflejar respecto al eje horizontal").clicked()
-                && document.mirror_elements(&ids, editor_core::document::GuideAxis::Horizontal, center.1) > 0
+                && document.mirror_elements(
+                    &ids,
+                    editor_core::document::GuideAxis::Horizontal,
+                    center.1,
+                ) > 0
             {
                 mutated = true;
             }

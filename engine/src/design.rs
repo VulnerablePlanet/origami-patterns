@@ -440,12 +440,7 @@ fn boundary_stub_in_edge(
                 (positions[k] - position).norm() - scale * (bk + sk * u + length) >= -tolerance
             });
             if valid {
-                return Some(CornerStub {
-                    edge: (p, q),
-                    offset: u,
-                    length,
-                    position,
-                });
+                return Some(CornerStub { edge: (p, q), offset: u, length, position });
             }
         }
     }
@@ -587,11 +582,7 @@ pub fn corner_stub(
             let (Ok(dp), Ok(dq)) = (tree.path_length(p, n), tree.path_length(q, n)) else {
                 return None;
             };
-            Some(if on_side_of(tree, n, p, q, len, tolerance) {
-                u + dp
-            } else {
-                (len - u) + dq
-            })
+            Some(if on_side_of(tree, n, p, q, len, tolerance) { u + dp } else { (len - u) + dq })
         };
         let length = ga / scale - at(na)?;
         if !length.is_finite() || length <= tolerance {
@@ -603,19 +594,12 @@ pub fn corner_stub(
                 return true;
             }
             match at(nk) {
-                Some(d) => {
-                    (positions[k] - corner).norm() - scale * (d + length) >= -tolerance
-                }
+                Some(d) => (positions[k] - corner).norm() - scale * (d + length) >= -tolerance,
                 None => false,
             }
         });
         if valid {
-            return Some(CornerStub {
-                edge: (p, q),
-                offset: u,
-                length,
-                position: corner,
-            });
+            return Some(CornerStub { edge: (p, q), offset: u, length, position: corner });
         }
     }
     None
@@ -677,9 +661,8 @@ pub fn with_boundary_stubs(
                 continue; // ya tenso, o no hay stub válido: no se inventa.
             };
             let (p, q) = stub.edge;
-            let Some(at) = new_edges
-                .iter()
-                .position(|e| (e.a, e.b) == (p, q) || (e.a, e.b) == (q, p))
+            let Some(at) =
+                new_edges.iter().position(|e| (e.a, e.b) == (p, q) || (e.a, e.b) == (q, p))
             else {
                 continue; // otro stub ya partió esa arista; se deja estar
             };
@@ -721,11 +704,7 @@ pub fn with_boundary_stubs(
 ///
 /// Una hoja en una ESQUINA del papel está en dos lados, y debe estarlo: es
 /// extremo de la arista de borde de ambos.
-fn leaves_on_each_side(
-    positions: &[Point2<f64>],
-    paper_size: f64,
-    tol: f64,
-) -> [Vec<usize>; 4] {
+fn leaves_on_each_side(positions: &[Point2<f64>], paper_size: f64, tol: f64) -> [Vec<usize>; 4] {
     std::array::from_fn(|side| {
         let mut on: Vec<usize> = (0..positions.len())
             .filter(|&i| {
@@ -853,18 +832,14 @@ pub fn with_corner_stubs(
             //    puede salir donde la otra no. Medido en el árbol con espina.
             .or_else(|| corner_stub_any(tree, positions, scale, corner, first, tolerance))
             .or_else(|| {
-                second.and_then(|s| {
-                    corner_stub_any(tree, positions, scale, corner, s, tolerance)
-                })
+                second.and_then(|s| corner_stub_any(tree, positions, scale, corner, s, tolerance))
             });
         let Some(stub) = stub else {
             continue; // no hay stub válido: no se inventa uno.
         };
         // Partir la arista: fuera la original, dentro los dos trozos y la punta.
         let (p, q) = stub.edge;
-        let Some(pos) = edges
-            .iter()
-            .position(|e| (e.a, e.b) == (p, q) || (e.a, e.b) == (q, p))
+        let Some(pos) = edges.iter().position(|e| (e.a, e.b) == (p, q) || (e.a, e.b) == (q, p))
         else {
             continue; // otra esquina ya partió esta arista; se deja para la próxima vuelta
         };
@@ -954,7 +929,10 @@ fn position_is_feasible(
     if !p.x.is_finite() || !p.y.is_finite() {
         return false;
     }
-    if p.x < -tolerance || p.y < -tolerance || p.x > paper_size + tolerance || p.y > paper_size + tolerance
+    if p.x < -tolerance
+        || p.y < -tolerance
+        || p.x > paper_size + tolerance
+        || p.y > paper_size + tolerance
     {
         return false;
     }
@@ -973,12 +951,7 @@ fn position_is_feasible(
 }
 
 /// Cortes de dos circunferencias, si los hay.
-fn circle_circle(
-    c1: Point2<f64>,
-    r1: f64,
-    c2: Point2<f64>,
-    r2: f64,
-) -> Vec<Point2<f64>> {
+fn circle_circle(c1: Point2<f64>, r1: f64, c2: Point2<f64>, r2: f64) -> Vec<Point2<f64>> {
     let d = (c2 - c1).norm();
     if !d.is_finite() || d <= 0.0 || d > r1 + r2 || d < (r1 - r2).abs() {
         return Vec::new();
@@ -1011,11 +984,7 @@ fn circle_paper_sides(c: Point2<f64>, r: f64, paper_size: f64) -> Vec<Point2<f64
             if other < 0.0 || other > paper_size {
                 continue;
             }
-            out.push(if vertical {
-                Point2::new(value, other)
-            } else {
-                Point2::new(other, value)
-            });
+            out.push(if vertical { Point2::new(value, other) } else { Point2::new(other, value) });
         }
     }
     out
@@ -1211,8 +1180,7 @@ pub fn active_polygons(
         }
     }
 
-    let cycles =
-        crate::faces::planar_faces(positions, &edges, tol).map_err(DesignError::Faces)?;
+    let cycles = crate::faces::planar_faces(positions, &edges, tol).map_err(DesignError::Faces)?;
     if cycles.is_empty() {
         return Err(DesignError::NoActivePolygons);
     }
@@ -1434,11 +1402,7 @@ fn earless_search(
         // Traducción a lo que pide la molécula: los lados que SÍ llevan oreja.
         let solution = polys
             .iter()
-            .map(|poly| {
-                (0..poly.nodes.len())
-                    .filter(|&k| !decided[&side_key(poly, k)])
-                    .collect()
-            })
+            .map(|poly| (0..poly.nodes.len()).filter(|&k| !decided[&side_key(poly, k)]).collect())
             .collect();
         out.push(solution);
         return;
@@ -1872,10 +1836,8 @@ fn assemble_molecules(
                 crate::cp::CreaseAssignment::Valley => SegmentAssignment::Valley,
                 _ => continue,
             };
-            let (a, b) = (
-                snap(cp.vertices[crease.v0].position),
-                snap(cp.vertices[crease.v1].position),
-            );
+            let (a, b) =
+                (snap(cp.vertices[crease.v0].position), snap(cp.vertices[crease.v1].position));
             if on_paper_border(a, b, paper_size, paper_size * CORNER_MATCH_RATIO) {
                 continue;
             }
@@ -1889,8 +1851,8 @@ fn assemble_molecules(
     for (a, b) in axes {
         segments.push(Segment::mountain((a.x, a.y), (b.x, b.y)));
     }
-    let cp = planar::planarize(paper_size, &segments)
-        .map_err(|e| DesignError::Planar(e.to_string()))?;
+    let cp =
+        planar::planarize(paper_size, &segments).map_err(|e| DesignError::Planar(e.to_string()))?;
     let unknown = axial_creases(&cp, axes, tolerance);
     resolve_axial_assignment(&cp, &unknown, tolerance)
 }
@@ -1947,8 +1909,7 @@ mod tests {
     /// resolvía a mano y que sirve aquí de oráculo).
     fn star(n: usize) -> Tree {
         use crate::tree::TreeEdge;
-        let edges: Vec<TreeEdge> =
-            (1..=n).map(|i| TreeEdge { a: 0, b: i, length: 1.0 }).collect();
+        let edges: Vec<TreeEdge> = (1..=n).map(|i| TreeEdge { a: 0, b: i, length: 1.0 }).collect();
         Tree::new(n + 1, &edges).expect("estrella válida")
     }
 
@@ -2075,11 +2036,8 @@ mod tests {
         let paper = 2.0;
         let tree = star(3);
         // Tres puntas en línea casi recta: el «polígono» activo degenera.
-        let positions = vec![
-            Point2::new(0.0, 0.0),
-            Point2::new(paper, 0.0),
-            Point2::new(paper * 0.5, 1e-7),
-        ];
+        let positions =
+            vec![Point2::new(0.0, 0.0), Point2::new(paper, 0.0), Point2::new(paper * 0.5, 1e-7)];
         let out = crease_pattern_from_tree(&tree, &positions, 0.1, paper, 1e-9);
         assert!(out.is_err(), "una configuracion degenerada NO puede devolver un CP");
     }
@@ -2130,13 +2088,9 @@ mod tests {
         assert!(msg.contains("punta"), "debe hablar de puntas, no de vértices: {msg}");
         assert!(msg.contains("vértice 3"), "y NO puede perder la causa técnica: {msg}");
 
-        let cross = DesignError::Faces(FaceError::EdgesCross {
-            edge_a: 0,
-            edge_b: 1,
-            x: 1.0,
-            y: 1.0,
-        })
-        .to_string();
+        let cross =
+            DesignError::Faces(FaceError::EdgesCross { edge_a: 0, edge_b: 1, x: 1.0, y: 1.0 })
+                .to_string();
         assert!(cross.contains("empaquetado"), "el cruce apunta al empaquetado: {cross}");
 
         // Ninguna variante puede quedarse sin mensaje: el comodín da uno
@@ -2199,16 +2153,19 @@ mod stub_tests {
                     // Los dos trozos quedan TENSOS: es la razón de ser del stub.
                     let da = (stub.position - pos[i]).norm();
                     let db = (pos[j] - stub.position).norm();
-                    let need_a =
-                        s * (tree.path_length(tree.leaves()[i], stub.anchor).unwrap() + stub.length);
-                    let need_b =
-                        s * (tree.path_length(stub.anchor, tree.leaves()[j]).unwrap() + stub.length);
+                    let need_a = s
+                        * (tree.path_length(tree.leaves()[i], stub.anchor).unwrap() + stub.length);
+                    let need_b = s
+                        * (tree.path_length(stub.anchor, tree.leaves()[j]).unwrap() + stub.length);
                     assert!((da - need_a).abs() < 1e-9, "el trozo a-c no queda tenso");
                     assert!((db - need_b).abs() < 1e-9, "el trozo c-b no queda tenso");
                 }
             }
         }
-        assert!(encontrados >= 4, "la estrella de 5 tiene 4 lados con holgura; salieron {encontrados}");
+        assert!(
+            encontrados >= 4,
+            "la estrella de 5 tiene 4 lados con holgura; salieron {encontrados}"
+        );
     }
 
     /// NO se inventa un stub cuando no lo hay. Medido en la estrella de 6: los
@@ -2422,26 +2379,19 @@ pub fn fracture_reflex_vertices(
         let e1 = (antes_p - p_r.coords).coords.normalize();
         let e2 = (despues_p - p_r.coords).coords.normalize();
         let suma = e1 + e2;
-        let d = if suma.norm() <= tolerance {
-            Vector2::new(-e1.y, e1.x)
-        } else {
-            -suma.normalize()
-        };
+        let d =
+            if suma.norm() <= tolerance { Vector2::new(-e1.y, e1.x) } else { -suma.normalize() };
 
         let candidatas: Vec<(usize, NodeId, NodeId, f64)> = {
-            let mut v: Vec<_> = edges
-                .iter()
-                .enumerate()
-                .map(|(idx, e)| (idx, e.a, e.b, e.length))
-                .collect();
+            let mut v: Vec<_> =
+                edges.iter().enumerate().map(|(idx, e)| (idx, e.a, e.b, e.length)).collect();
             // La arista de la hoja reflejo primero: es la que reparte su ángulo.
             v.sort_by_key(|(_, a, b, _)| usize::from(*a != r && *b != r));
             v
         };
 
-        let vertices: Vec<(Point2<f64>, NodeId)> = (0..n)
-            .map(|idx| (poly.corners[idx], poly.nodes[idx]))
-            .collect();
+        let vertices: Vec<(Point2<f64>, NodeId)> =
+            (0..n).map(|idx| (poly.corners[idx], poly.nodes[idx])).collect();
 
         let mut encontrado: Option<(usize, Point2<f64>, f64, f64)> = None;
         'busqueda: for (idx_arista, ua, ub, largo_arista) in &candidatas {
@@ -2452,12 +2402,7 @@ pub fn fracture_reflex_vertices(
                 for b in (a + 1)..n {
                     for c in (b + 1)..n {
                         for e in (c + 1)..n {
-                            let cuatro = [
-                                vertices[a],
-                                vertices[b],
-                                vertices[c],
-                                vertices[e],
-                            ];
+                            let cuatro = [vertices[a], vertices[b], vertices[c], vertices[e]];
                             // VARIAS SEMILLAS, no la bisectriz sola.
                             //
                             // Con Newton el stub no tiene por qué estar sobre la
@@ -2562,10 +2507,7 @@ pub fn fracture_reflex_vertices(
 }
 
 /// Todos los vértices reflejos, como `(polígono, índice)`.
-fn reflex_vertices(
-    polys: &[ActivePolygon],
-    tolerance: f64,
-) -> Vec<(&ActivePolygon, usize)> {
+fn reflex_vertices(polys: &[ActivePolygon], tolerance: f64) -> Vec<(&ActivePolygon, usize)> {
     let mut out = Vec::new();
     for poly in polys {
         let n = poly.corners.len();
@@ -2712,11 +2654,7 @@ fn resolver_4x4(a: &[[f64; 4]; 4], b: &[f64; 4]) -> Option<[f64; 4]> {
         for fila in (col + 1)..4 {
             let factor = m[fila][col] / m[col][col];
             let (arriba, abajo) = m.split_at_mut(fila);
-            for (destino, origen) in abajo[0]
-                .iter_mut()
-                .zip(arriba[col].iter())
-                .skip(col)
-            {
+            for (destino, origen) in abajo[0].iter_mut().zip(arriba[col].iter()).skip(col) {
                 *destino -= factor * origen;
             }
         }

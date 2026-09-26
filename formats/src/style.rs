@@ -106,13 +106,11 @@ impl ExportProfile {
             }
             // Fina y clara: presente para leer el patrón, nunca compitiendo con
             // los pliegues reales.
-            (ExportProfile::Print, Stroke::Auxiliary) => {
-                StrokeStyle {
-                    rgb: (0xb0, 0xb0, 0xb0),
-                    width_factor: 0.6,
-                    dash: Some((0.006, 0.010)),
-                }
-            }
+            (ExportProfile::Print, Stroke::Auxiliary) => StrokeStyle {
+                rgb: (0xb0, 0xb0, 0xb0),
+                width_factor: 0.6,
+                dash: Some((0.006, 0.010)),
+            },
         }
     }
 

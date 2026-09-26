@@ -57,7 +57,9 @@
 //!   `with_boundary_stubs` lo parte después— y tensar la esquina contra
 //!   cualquier otra hoja.
 
-use engine::design::{active_polygons, tighten_free_leaves, with_boundary_stubs, with_corner_stubs};
+use engine::design::{
+    active_polygons, tighten_free_leaves, with_boundary_stubs, with_corner_stubs,
+};
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
 use engine::tree::{Tree, TreeEdge};
 

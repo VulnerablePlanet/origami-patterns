@@ -32,10 +32,7 @@ fn disjoint_triangles() {
 fn penetrating_triangles() {
     // Cruza el plano z=0 por el interior del triángulo base.
     let t1 = tri([0.2, 0.2, -1.0], [0.3, 0.2, 1.0], [0.2, 0.3, 1.0]);
-    assert_eq!(
-        moller_intersect(&base(), &t1, EPS),
-        IntersectResult::Penetrating
-    );
+    assert_eq!(moller_intersect(&base(), &t1, EPS), IntersectResult::Penetrating);
 }
 
 /// Coplanar con interiores solapados: penetración (ver doc de collision.rs;
@@ -43,10 +40,7 @@ fn penetrating_triangles() {
 #[test]
 fn coplanar_overlapping_triangles() {
     let t1 = tri([0.1, 0.1, 0.0], [1.1, 0.1, 0.0], [0.1, 1.1, 0.0]);
-    assert_eq!(
-        moller_intersect(&base(), &t1, EPS),
-        IntersectResult::Penetrating
-    );
+    assert_eq!(moller_intersect(&base(), &t1, EPS), IntersectResult::Penetrating);
 }
 
 #[test]
@@ -108,8 +102,5 @@ fn above_epsilon_offset_is_disjoint() {
 #[test]
 fn degenerate_triangle_is_rejected_conservatively() {
     let t1 = tri([0.0, 0.0, 5.0], [1.0, 0.0, 5.0], [2.0, 0.0, 5.0]);
-    assert_eq!(
-        moller_intersect(&base(), &t1, EPS),
-        IntersectResult::Penetrating
-    );
+    assert_eq!(moller_intersect(&base(), &t1, EPS), IntersectResult::Penetrating);
 }

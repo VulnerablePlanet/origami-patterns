@@ -282,7 +282,9 @@ pub enum PackingError {
          se colgaría"
     )]
     TooManyLeaves { leaves: usize, max: usize },
-    #[error("se pidieron 0 arranques: una búsqueda que no arranca no puede devolver ningún empaquetado")]
+    #[error(
+        "se pidieron 0 arranques: una búsqueda que no arranca no puede devolver ningún empaquetado"
+    )]
     NoRestarts,
     #[error("se pidieron 0 iteraciones por arranque: el ascenso no podría dar ni un paso")]
     NoIterations,
@@ -321,10 +323,7 @@ impl SquarePaper {
             return Err(PackingError::NonPositivePaperSize(size));
         }
         if size > MAX_COORDINATE {
-            return Err(PackingError::PaperSizeOutOfRange {
-                size,
-                max: MAX_COORDINATE,
-            });
+            return Err(PackingError::PaperSizeOutOfRange { size, max: MAX_COORDINATE });
         }
         Ok(SquarePaper { size })
     }
@@ -372,11 +371,7 @@ impl Default for SearchOptions {
     /// Semilla 0, 32 arranques, 2000 iteraciones. Elegidos para que los casos de
     /// unas pocas puntas —los del método del árbol— terminen en milisegundos.
     fn default() -> Self {
-        SearchOptions {
-            seed: 0,
-            restarts: 32,
-            max_iterations: 2000,
-        }
+        SearchOptions { seed: 0, restarts: 32, max_iterations: 2000 }
     }
 }
 
@@ -497,10 +492,7 @@ pub fn packing_search(
 ) -> Result<FeasiblePacking, PackingError> {
     let leaf_count = tree.leaves().len();
     if leaf_count > MAX_LEAVES {
-        return Err(PackingError::TooManyLeaves {
-            leaves: leaf_count,
-            max: MAX_LEAVES,
-        });
+        return Err(PackingError::TooManyLeaves { leaves: leaf_count, max: MAX_LEAVES });
     }
     if options.restarts == 0 {
         return Err(PackingError::NoRestarts);
@@ -513,9 +505,7 @@ pub fn packing_search(
     // afirmación de que no hace falta ninguna, y si el imposible ocurriera se
     // reporta como lo que sería (un fallo interno), no como entrada inválida.
     if leaf_count < 2 {
-        return Err(PackingError::Internal(
-            "un árbol validado siempre tiene al menos dos hojas",
-        ));
+        return Err(PackingError::Internal("un árbol validado siempre tiene al menos dos hojas"));
     }
 
     let table = PairTable::build(tree, leaf_count)?;
@@ -746,10 +736,7 @@ fn ascend(
             &mut used,
         );
         last = stage;
-        if matches!(
-            last.termination,
-            SearchTermination::IterationBudgetExhausted { .. }
-        ) {
+        if matches!(last.termination, SearchTermination::IterationBudgetExhausted { .. }) {
             return AscentOutcome {
                 score: last.score,
                 termination: SearchTermination::IterationBudgetExhausted {
@@ -792,9 +779,7 @@ fn ascend_at_temperature(
             *used += iteration;
             return AscentOutcome {
                 score: current,
-                termination: SearchTermination::LocallyStalled {
-                    iterations: iteration,
-                },
+                termination: SearchTermination::LocallyStalled { iterations: iteration },
             };
         }
 
@@ -862,9 +847,7 @@ fn ascend_at_temperature(
             *used += iteration;
             return AscentOutcome {
                 score: current,
-                termination: SearchTermination::LocallyStalled {
-                    iterations: iteration,
-                },
+                termination: SearchTermination::LocallyStalled { iterations: iteration },
             };
         }
 
@@ -889,9 +872,7 @@ fn ascend_at_temperature(
     *used += max_iterations;
     AscentOutcome {
         score: current,
-        termination: SearchTermination::IterationBudgetExhausted {
-            iterations: max_iterations,
-        },
+        termination: SearchTermination::IterationBudgetExhausted { iterations: max_iterations },
     }
 }
 
@@ -924,10 +905,7 @@ fn grid_start(count: usize, size: f64) -> Vec<Point2<f64>> {
     for k in 0..count {
         let row = k / side;
         let col = k % side;
-        out.push(Point2::new(
-            (col as f64 * spacing).min(size),
-            (row as f64 * spacing).min(size),
-        ));
+        out.push(Point2::new((col as f64 * spacing).min(size), (row as f64 * spacing).min(size)));
     }
     out
 }

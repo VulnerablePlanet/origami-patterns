@@ -301,6 +301,7 @@ pub fn gesture_start_allowed(preset: InputPreset, p: PointerState) -> bool {
 /// cosas sobre el mismo botón.
 pub fn click_selects(preset: InputPreset, p: PointerState, travel_px: f32) -> bool {
     let _ = preset; // La regla es común hoy; el parámetro fija el contrato.
+
     // `is_nan` explícito: `NaN <= x` es FALSO, así que un recorrido NaN se
     // colaría como arrastre en vez de como click. No debería llegar nunca un
     // NaN aquí, pero un imposible no justifica dejar la decisión al azar.
@@ -333,7 +334,6 @@ pub fn generate_requested(key_g_pressed: bool, already_loading: bool) -> bool {
     key_g_pressed && !already_loading
 }
 
-
 /// ¿El modificador de PANEO del editor 2D reclama el botón izquierdo?
 ///
 /// En el editor el LMB es la HERRAMIENTA (traza pliegues, mueve extremos,
@@ -350,7 +350,6 @@ pub fn generate_requested(key_g_pressed: bool, already_loading: bool) -> bool {
 pub fn editor_pan_modifier(space_pressed: bool) -> bool {
     space_pressed
 }
-
 
 /// Qué pide el usuario al historial este fotograma.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -417,11 +416,26 @@ mod tests {
     #[test]
     fn blender_mapping() {
         let p = InputPreset::Blender;
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Orbit);
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
-        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
-        assert_eq!(preset_drag_action(p, pointer(true, false, false, true, true)), CameraDragAction::Pan);
-        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, false, false)),
+            CameraDragAction::Orbit
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, true, false)),
+            CameraDragAction::Pan
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(true, false, false, false, true)),
+            CameraDragAction::Orbit
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(true, false, false, true, true)),
+            CameraDragAction::Pan
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(true, false, false, false, false)),
+            CameraDragAction::None
+        );
     }
 
     /// GARANTIZA la tabla CRUDA del preset Maya (`preset_drag_action`, sin el
@@ -430,11 +444,26 @@ mod tests {
     #[test]
     fn maya_mapping() {
         let p = InputPreset::Maya;
-        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, true)), CameraDragAction::Orbit);
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, true)), CameraDragAction::Pan);
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Pan);
-        assert_eq!(preset_drag_action(p, pointer(false, false, true, false, true)), CameraDragAction::ZoomDrag);
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::None);
+        assert_eq!(
+            preset_drag_action(p, pointer(true, false, false, false, true)),
+            CameraDragAction::Orbit
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, false, true)),
+            CameraDragAction::Pan
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, true, false)),
+            CameraDragAction::Pan
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(false, false, true, false, true)),
+            CameraDragAction::ZoomDrag
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, false, false)),
+            CameraDragAction::None
+        );
     }
 
     /// GARANTIZA la tabla CRUDA del preset CAD estilo Fusion 360
@@ -443,9 +472,18 @@ mod tests {
     #[test]
     fn cad_mapping() {
         let p = InputPreset::Cad;
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, false, false)), CameraDragAction::Pan);
-        assert_eq!(preset_drag_action(p, pointer(false, true, false, true, false)), CameraDragAction::Orbit);
-        assert_eq!(preset_drag_action(p, pointer(true, false, false, false, false)), CameraDragAction::None);
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, false, false)),
+            CameraDragAction::Pan
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(false, true, false, true, false)),
+            CameraDragAction::Orbit
+        );
+        assert_eq!(
+            preset_drag_action(p, pointer(true, false, false, false, false)),
+            CameraDragAction::None
+        );
     }
 
     /// EL TEST DE 5.8 — el arrastre izquierdo LIMPIO ORBITA en los TRES
@@ -505,11 +543,8 @@ mod tests {
                         "el defecto pisó un gesto del preset {preset:?} en {p:?}"
                     );
                 } else if p.left && !p.alt {
-                    let expected = if p.shift {
-                        CameraDragAction::Pan
-                    } else {
-                        CameraDragAction::Orbit
-                    };
+                    let expected =
+                        if p.shift { CameraDragAction::Pan } else { CameraDragAction::Orbit };
                     assert_eq!(actual, expected, "el defecto debe tomar el LMB libre en {p:?}");
                 } else {
                     assert_eq!(

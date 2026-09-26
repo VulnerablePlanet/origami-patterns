@@ -105,8 +105,7 @@ impl CandidateSet {
             self.discarded_malformed += 1;
             return;
         };
-        let Some(candidates) = value.get("candidates").and_then(serde_json::Value::as_array)
-        else {
+        let Some(candidates) = value.get("candidates").and_then(serde_json::Value::as_array) else {
             self.discarded_malformed += 1;
             return;
         };
@@ -305,10 +304,8 @@ mod tests {
     /// es la que de verdad decide si hay forma plegada.
     fn broken_miura() -> CreasePattern {
         let mut cp = CreasePattern::from_json_str(MIURA_3X3_JSON).unwrap();
-        let interior = cp
-            .interior_vertices()
-            .next()
-            .expect("el Miura 3×3 tiene un vértice interior");
+        let interior =
+            cp.interior_vertices().next().expect("el Miura 3×3 tiene un vértice interior");
         cp.vertices[interior].position.x += 0.6;
         cp.vertices[interior].position.y += 0.45;
         // Autoverificación del helper: si esto validara, el resto de los
@@ -460,10 +457,8 @@ mod tests {
     /// Cuerpo JSON de `/infer` a partir de vectores de parámetros crudos
     /// (formato EXACTO de `ai-service/src/http.rs::InferResponse`).
     fn infer_response_json(param_vectors: &[[f64; 8]]) -> String {
-        let candidates: Vec<serde_json::Value> = param_vectors
-            .iter()
-            .map(|p| serde_json::json!({ "params": p.to_vec() }))
-            .collect();
+        let candidates: Vec<serde_json::Value> =
+            param_vectors.iter().map(|p| serde_json::json!({ "params": p.to_vec() })).collect();
         serde_json::json!({ "candidates": candidates }).to_string()
     }
 

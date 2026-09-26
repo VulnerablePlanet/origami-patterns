@@ -1,0 +1,22 @@
+# Formato del repo, fijado por la puerta de LINT del CI (`lint:fmt`).
+#
+# `use_small_heuristics = "Max"` NO es un gusto: es lo MEDIDO. Antes de esta
+# puerta el repo nunca se habia formateado de forma consistente, y se barrieron
+# seis configuraciones sobre una copia identica a la que ve el CI para ver cual
+# describe mejor como se escribe aqui de verdad:
+#
+#   heuristica  ancho  bloques  lineas cambiadas
+#   Default      100     926       7466
+#   Default      110     928       6709
+#   Default      120     976       6642
+#   Max          100     747       5143   <- la mas cercana al codigo real
+#   Max          110    1041       7132
+#   Max          120    1270       8849
+#
+# Ninguna coincidia (el minimo sigue tocando 104 archivos), asi que no habia un
+# estilo oculto que respetar; pero `Max` es el que mantiene en una linea lo que
+# el codigo ya escribia en una linea —literales de struct y llamadas cortas—, y
+# con un 31 % menos de ruido en la pasada unica.
+#
+# `max_width` se queda en el 100 por defecto: ensancharlo EMPEORA la medida.
+use_small_heuristics = "Max"

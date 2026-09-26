@@ -25,19 +25,11 @@ use nalgebra::{Point2, Point3};
 const TOL: f64 = 1e-9;
 
 fn vertex(x: f64, y: f64, boundary: bool) -> Vertex {
-    Vertex {
-        position: Point2::new(x, y),
-        is_boundary: boundary,
-    }
+    Vertex { position: Point2::new(x, y), is_boundary: boundary }
 }
 
 fn crease(v0: usize, v1: usize, assignment: CreaseAssignment) -> Crease {
-    Crease {
-        v0,
-        v1,
-        assignment,
-        target_fold_angle: 0.0,
-    }
+    Crease { v0, v1, assignment, target_fold_angle: 0.0 }
 }
 
 /// Cuadrado unidad con las dos diagonales al centro: el CP box pleating
@@ -62,18 +54,10 @@ fn diagonal_square() -> CreasePattern {
             crease(3, 4, CreaseAssignment::Valley),
         ],
         faces: vec![
-            Face {
-                vertices: vec![0, 1, 4],
-            },
-            Face {
-                vertices: vec![1, 2, 4],
-            },
-            Face {
-                vertices: vec![2, 3, 4],
-            },
-            Face {
-                vertices: vec![3, 0, 4],
-            },
+            Face { vertices: vec![0, 1, 4] },
+            Face { vertices: vec![1, 2, 4] },
+            Face { vertices: vec![2, 3, 4] },
+            Face { vertices: vec![3, 0, 4] },
         ],
     }
 }
@@ -99,9 +83,7 @@ fn miura_fixture_is_not_box_pleated_and_says_where() {
     match box_pleating_check(&cp, 0.25, TOL) {
         Err(BoxPleatingError::NotBoxPleated(violations)) => {
             assert!(
-                violations
-                    .iter()
-                    .any(|v| matches!(v, BoxPleatingViolation::CreaseOffAxes { .. })),
+                violations.iter().any(|v| matches!(v, BoxPleatingViolation::CreaseOffAxes { .. })),
                 "el Miura debe fallar por DIRECCIÓN, no solo por rejilla: {violations:?}"
             );
         }
@@ -116,9 +98,9 @@ fn off_grid_vertex_is_reported_with_nearest_point() {
     match box_pleating_check(&cp, 0.5, TOL) {
         Err(BoxPleatingError::NotBoxPleated(violations)) => {
             let off_grid = violations.iter().find_map(|v| match v {
-                BoxPleatingViolation::VertexOffGrid {
-                    vertex, nearest, ..
-                } => Some((*vertex, *nearest)),
+                BoxPleatingViolation::VertexOffGrid { vertex, nearest, .. } => {
+                    Some((*vertex, *nearest))
+                }
                 _ => None,
             });
             let (v, nearest) = off_grid.expect("debe reportar VertexOffGrid");
@@ -134,27 +116,20 @@ fn slope_one_half_line_fails_direction_even_on_grid() {
     // La trampa que motiva el check direccional: extremos EN rejilla con
     // pendiente 1/2. El snap del editor no la detecta; esto sí.
     let cp = CreasePattern {
-        vertices: vec![
-            vertex(0.0, 0.0, true),
-            vertex(1.0, 0.5, true),
-            vertex(1.0, 0.0, true),
-        ],
+        vertices: vec![vertex(0.0, 0.0, true), vertex(1.0, 0.5, true), vertex(1.0, 0.0, true)],
         creases: vec![
             crease(0, 1, CreaseAssignment::Mountain),
             crease(1, 2, CreaseAssignment::Border),
             crease(2, 0, CreaseAssignment::Border),
         ],
-        faces: vec![Face {
-            vertices: vec![0, 1, 2],
-        }],
+        faces: vec![Face { vertices: vec![0, 1, 2] }],
     };
     match box_pleating_check(&cp, 0.5, TOL) {
         Err(BoxPleatingError::NotBoxPleated(violations)) => {
             let angle = violations.iter().find_map(|v| match v {
-                BoxPleatingViolation::CreaseOffAxes {
-                    crease: 0,
-                    angle_degrees,
-                } => Some(*angle_degrees),
+                BoxPleatingViolation::CreaseOffAxes { crease: 0, angle_degrees } => {
+                    Some(*angle_degrees)
+                }
                 _ => None,
             });
             let angle = angle.expect("la crease 0 (pendiente 1/2) debe fallar dirección");
@@ -260,19 +235,11 @@ fn accordion_fold_angles_honor_the_positional_contract() {
     }
     // Y la alternancia V/M/V… empezando en valle, que es lo que hace
     // acordeón al acordeón.
-    let interior: Vec<_> = cp
-        .creases
-        .iter()
-        .filter(|c| c.assignment.is_fold())
-        .map(|c| c.assignment)
-        .collect();
+    let interior: Vec<_> =
+        cp.creases.iter().filter(|c| c.assignment.is_fold()).map(|c| c.assignment).collect();
     assert_eq!(
         interior,
-        vec![
-            CreaseAssignment::Valley,
-            CreaseAssignment::Mountain,
-            CreaseAssignment::Valley,
-        ]
+        vec![CreaseAssignment::Valley, CreaseAssignment::Mountain, CreaseAssignment::Valley,]
     );
 }
 
@@ -486,18 +453,9 @@ fn split_fold_angles_honor_the_positional_contract() {
 
 #[test]
 fn split_rejects_degenerate_inputs() {
-    assert!(matches!(
-        pleat_split(0, 0.5),
-        Err(SplitGadgetError::ZeroHalfWidth)
-    ));
-    assert!(matches!(
-        pleat_split(1, 0.0),
-        Err(SplitGadgetError::InvalidPitch { .. })
-    ));
-    assert!(matches!(
-        pleat_split(1, f64::NAN),
-        Err(SplitGadgetError::InvalidPitch { .. })
-    ));
+    assert!(matches!(pleat_split(0, 0.5), Err(SplitGadgetError::ZeroHalfWidth)));
+    assert!(matches!(pleat_split(1, 0.0), Err(SplitGadgetError::InvalidPitch { .. })));
+    assert!(matches!(pleat_split(1, f64::NAN), Err(SplitGadgetError::InvalidPitch { .. })));
 }
 
 #[test]
@@ -522,22 +480,13 @@ fn crossover_rejects_degenerate_inputs() {
 
 #[test]
 fn accordion_strip_rejects_degenerate_inputs() {
-    assert!(matches!(
-        accordion_strip(&[], 2, 0.5),
-        Err(StripGadgetError::NoPanels)
-    ));
+    assert!(matches!(accordion_strip(&[], 2, 0.5), Err(StripGadgetError::NoPanels)));
     assert!(matches!(
         accordion_strip(&[2, 0, 1], 2, 0.5),
         Err(StripGadgetError::ZeroWidthPanel { index: 1 })
     ));
-    assert!(matches!(
-        accordion_strip(&[1], 0, 0.5),
-        Err(StripGadgetError::ZeroHeight)
-    ));
-    assert!(matches!(
-        accordion_strip(&[1], 1, 0.0),
-        Err(StripGadgetError::InvalidPitch { .. })
-    ));
+    assert!(matches!(accordion_strip(&[1], 0, 0.5), Err(StripGadgetError::ZeroHeight)));
+    assert!(matches!(accordion_strip(&[1], 1, 0.0), Err(StripGadgetError::InvalidPitch { .. })));
     assert!(matches!(
         accordion_strip(&[1], 1, f64::NAN),
         Err(StripGadgetError::InvalidPitch { .. })
@@ -568,10 +517,7 @@ fn clause_is_certified_by_the_other_phases() {
     box_pleating_check(&cp, 0.5, TOL).expect("el clause es box pleating por construcción");
     local_flat_foldability_check(&cp, TOL).expect("asignación canónica localmente plegable");
     let flat = flat_state_check(&cp, &frame, TOL).expect("el estado plegado es plano");
-    assert_eq!(
-        count_valid_layer_orders(&cp, &flat).expect("7 caras ≤ tope"),
-        8
-    );
+    assert_eq!(count_valid_layer_orders(&cp, &flat).expect("7 caras ≤ tope"), 8);
     let cert = exact_layer_order(&cp, &flat).expect("hay orden válido");
     assert_eq!(cert.layer_of_face, vec![0, 3, 4, 2, 5, 1, 6]);
 }
@@ -624,10 +570,7 @@ fn clause_theorem_orders_induce_exactly_the_six_nae_states() {
             .collect()
     };
     for assignment in &induced {
-        assert!(
-            induced.contains(&negate(assignment)),
-            "falta la negación de {assignment:?}"
-        );
+        assert!(induced.contains(&negate(assignment)), "falta la negación de {assignment:?}");
     }
 
     // Partición: pliegue propio (M/V opuestas en las tres variables) o wrap.
@@ -640,17 +583,11 @@ fn clause_theorem_orders_induce_exactly_the_six_nae_states() {
 
     // Los 6 estados con forma de pliegue son todos DISTINTOS y son todas
     // las combinaciones salvo los dos all-equal.
-    let mut states: Vec<(CreaseAssignment, CreaseAssignment, CreaseAssignment)> = pleats
-        .iter()
-        .map(|a| (a[CLAUSE_DIAG.0], a[CLAUSE_HORIZ.0], a[CLAUSE_VERT.0]))
-        .collect();
+    let mut states: Vec<(CreaseAssignment, CreaseAssignment, CreaseAssignment)> =
+        pleats.iter().map(|a| (a[CLAUSE_DIAG.0], a[CLAUSE_HORIZ.0], a[CLAUSE_VERT.0])).collect();
     states.sort_by_key(|s| format!("{s:?}"));
     states.dedup();
-    assert_eq!(
-        states.len(),
-        6,
-        "cada estado NAE aparece exactamente una vez"
-    );
+    assert_eq!(states.len(), 6, "cada estado NAE aparece exactamente una vez");
     use CreaseAssignment::{Mountain as M, Valley as V};
     for all_equal in [(M, M, V), (V, V, M)] {
         assert!(
@@ -716,13 +653,7 @@ fn clause_lemma_all_equal_passes_local_but_no_order_realizes_it() {
         let full: Vec<CreaseAssignment> = cursed
             .creases
             .iter()
-            .map(|c| {
-                if c.assignment == Border {
-                    Border
-                } else {
-                    c.assignment
-                }
-            })
+            .map(|c| if c.assignment == Border { Border } else { c.assignment })
             .collect();
         assert!(
             !induced.contains(&full),
@@ -752,15 +683,9 @@ fn clause_fold_angles_follow_creases() {
 /// tipado de cada caso.
 #[test]
 fn clause_rejects_degenerate_inputs() {
-    assert!(matches!(
-        pleat_clause(0, 1.0),
-        Err(ClauseGadgetError::ZeroWidth)
-    ));
+    assert!(matches!(pleat_clause(0, 1.0), Err(ClauseGadgetError::ZeroWidth)));
     for bad_pitch in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-        assert!(matches!(
-            pleat_clause(1, bad_pitch),
-            Err(ClauseGadgetError::InvalidPitch { .. })
-        ));
+        assert!(matches!(pleat_clause(1, bad_pitch), Err(ClauseGadgetError::InvalidPitch { .. })));
     }
 }
 
@@ -811,15 +736,9 @@ fn variable_strip() -> (CreasePattern, FoldFrame) {
             crease(2, 0, CreaseAssignment::Border),
         ],
         faces: vec![
-            Face {
-                vertices: vec![0, 1, 3, 2],
-            },
-            Face {
-                vertices: vec![2, 3, 5, 4],
-            },
-            Face {
-                vertices: vec![4, 5, 7, 6],
-            },
+            Face { vertices: vec![0, 1, 3, 2] },
+            Face { vertices: vec![2, 3, 5, 4] },
+            Face { vertices: vec![4, 5, 7, 6] },
         ],
     };
     // Mapas por panel: f0 = id, f1 = (x, 2−y), f2 = (x, y−2).
@@ -834,13 +753,7 @@ fn variable_strip() -> (CreasePattern, FoldFrame) {
         Point3::new(2.0, 2.0, 0.0),
     ];
     let fold_angles = cp.creases.iter().map(|c| c.target_fold_angle).collect();
-    (
-        cp,
-        FoldFrame {
-            state: FoldState { fold_angles },
-            positions,
-        },
-    )
+    (cp, FoldFrame { state: FoldState { fold_angles }, positions })
 }
 
 /// Espeja un gadget por `x → width − x` conservando las etiquetas M/V:
@@ -892,13 +805,9 @@ fn negate_assignments(cp: &mut CreasePattern, frame: &mut FoldFrame) {
 fn glued_clause_and_variable_is_certified_at_the_cap_and_the_signal_continues() {
     let (clause_cp, clause_frame) = pleat_clause(1, 1.0).expect("construye");
     let (strip_cp, strip_frame) = variable_strip();
-    let (cp, frame) = glue_gadgets(
-        (&clause_cp, &clause_frame),
-        (&strip_cp, &strip_frame),
-        GlueSide::East,
-        TOL,
-    )
-    .expect("los bordes calcan: el pegado es estructuralmente válido");
+    let (cp, frame) =
+        glue_gadgets((&clause_cp, &clause_frame), (&strip_cp, &strip_frame), GlueSide::East, TOL)
+            .expect("los bordes calcan: el pegado es estructuralmente válido");
 
     assert_eq!(cp.faces.len(), MAX_FACES_EXACT, "justo el tope del solver");
     box_pleating_check(&cp, 1.0, TOL).expect("la traslación conserva la rejilla");
@@ -918,11 +827,7 @@ fn glued_clause_and_variable_is_certified_at_the_cap_and_the_signal_continues() 
         assert_eq!(induced[18], induced[3], "la señal H_inf cruza la costura");
         assert_eq!(induced[19], induced[6], "la señal H_sup cruza la costura");
         for seam in [11, 12, 13] {
-            assert_eq!(
-                induced[seam],
-                CreaseAssignment::Flat,
-                "papel continuo en la costura"
-            );
+            assert_eq!(induced[seam], CreaseAssignment::Flat, "papel continuo en la costura");
         }
     }
 }
@@ -946,10 +851,7 @@ fn glued_mirrored_clauses_hit_the_declared_hardness_boundary() {
     let flat = flat_state_check(&cp, &frame, TOL).expect("frame conjugado plano");
     assert!(matches!(
         exact_layer_order(&cp, &flat),
-        Err(LayerOrderError::TooManyFaces {
-            count: 14,
-            limit: MAX_FACES_EXACT
-        })
+        Err(LayerOrderError::TooManyFaces { count: 14, limit: MAX_FACES_EXACT })
     ));
     assert!(matches!(
         count_valid_layer_orders(&cp, &flat),
@@ -1042,12 +944,7 @@ fn glue_rejects_structural_mismatches() {
     let mut bumped = clause_frame.clone();
     bumped.positions[0].z = 1.0;
     assert!(matches!(
-        glue_gadgets(
-            (&clause_cp, &bumped),
-            (&strip_cp, &strip_frame),
-            GlueSide::East,
-            TOL,
-        ),
+        glue_gadgets((&clause_cp, &bumped), (&strip_cp, &strip_frame), GlueSide::East, TOL,),
         Err(GlueGadgetError::FrameNotFlat { vertex: 0, .. })
     ));
 
@@ -1061,33 +958,15 @@ fn glue_rejects_structural_mismatches() {
                 crease(1, 2, CreaseAssignment::Border),
                 crease(2, 0, CreaseAssignment::Border),
             ],
-            faces: vec![Face {
-                vertices: vec![0, 1, 2],
-            }],
+            faces: vec![Face { vertices: vec![0, 1, 2] }],
         };
-        let positions = points
-            .iter()
-            .map(|&(x, y)| Point3::new(x, y, 0.0))
-            .collect();
-        (
-            cp,
-            FoldFrame {
-                state: FoldState {
-                    fold_angles: vec![0.0; 3],
-                },
-                positions,
-            },
-        )
+        let positions = points.iter().map(|&(x, y)| Point3::new(x, y, 0.0)).collect();
+        (cp, FoldFrame { state: FoldState { fold_angles: vec![0.0; 3] }, positions })
     };
     let (ta_cp, ta_frame) = triangle([(0.0, 0.0), (1.0, 0.0), (0.0, 1.0)]);
     let (tb_cp, tb_frame) = triangle([(0.0, 0.0), (1.0, 0.0), (1.0, 1.0)]);
     assert!(matches!(
-        glue_gadgets(
-            (&ta_cp, &ta_frame),
-            (&tb_cp, &tb_frame),
-            GlueSide::East,
-            TOL
-        ),
+        glue_gadgets((&ta_cp, &ta_frame), (&tb_cp, &tb_frame), GlueSide::East, TOL),
         Err(GlueGadgetError::EmptySeam)
     ));
 }

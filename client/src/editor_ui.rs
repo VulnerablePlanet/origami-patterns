@@ -62,8 +62,16 @@ use crate::app::{
     ViewTransitionRes,
 };
 use crate::editor::{self, BuildFeedback};
-use crate::input_map;
 use crate::editor_validation::{self, LiveValidation};
+use crate::fold_animation::FoldAnimation;
+use crate::fold_model::FoldModel;
+use crate::gizmo_arc;
+use crate::history::{History, DEFAULT_CAPACITY};
+use crate::input_map;
+use crate::selection::SelectionState;
+use crate::ui::{self, UiActionMsg};
+use crate::ui_panel::UiAction;
+use crate::view_transition::{self, ViewMode};
 use editor_core::axiom_tool::{self, AxiomTool, Construction};
 use editor_core::axioms;
 use editor_core::constraints::{self, ConstraintStatus, PointRef, SolverConfig};
@@ -74,14 +82,6 @@ use editor_core::selection::Selection2D;
 use editor_core::snapping::{self, SnapConfig, SnapKind};
 use editor_core::stage::{DesignStage, StageFlow};
 use editor_core::tree_sketch;
-use crate::fold_animation::FoldAnimation;
-use crate::fold_model::FoldModel;
-use crate::gizmo_arc;
-use crate::history::{History, DEFAULT_CAPACITY};
-use crate::selection::SelectionState;
-use crate::ui::{self, UiActionMsg};
-use crate::ui_panel::UiAction;
-use crate::view_transition::{self, ViewMode};
 use engine::planar::{PlanarError, SegmentAssignment};
 use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, ValidationReport};
 
@@ -649,9 +649,7 @@ pub fn editor_view_input(
         let raw = f64::from(scroll.delta.y);
         let lines = match scroll.unit {
             bevy::input::mouse::MouseScrollUnit::Line => raw,
-            bevy::input::mouse::MouseScrollUnit::Pixel => {
-                raw / crate::editor_view::PIXELS_PER_LINE
-            }
+            bevy::input::mouse::MouseScrollUnit::Pixel => raw / crate::editor_view::PIXELS_PER_LINE,
         }
         .clamp(
             -crate::editor_view::MAX_ZOOM_LINES_PER_FRAME,
@@ -679,10 +677,8 @@ pub fn editor_view_input(
         {
             if hpx.distance(cpx) <= ROTATE_HANDLE_PX {
                 let d = cpx - ppx;
-                rotate.0 = Some(RotateDrag {
-                    grab_angle: d.y.atan2(d.x),
-                    start_rotation: v.rotation,
-                });
+                rotate.0 =
+                    Some(RotateDrag { grab_angle: d.y.atan2(d.x), start_rotation: v.rotation });
             }
         }
     }
@@ -1157,11 +1153,8 @@ pub fn editor_fold_physics(
             // con la órbita CENITAL del editor, mirando el papel a plomo: se
             // entra al 3D sin ver nada del relieve.
             let (fov_y, aspect) = perspective_params(&camera);
-            let folded: Vec<Vec3> = s
-                .positions()
-                .iter()
-                .map(crate::fold_model::engine_to_render)
-                .collect();
+            let folded: Vec<Vec3> =
+                s.positions().iter().map(crate::fold_model::engine_to_render).collect();
             let mut framed = saved.0.unwrap_or(orbit_fallback());
             framed.pitch = DEFAULT_FOLDED_PITCH;
             framed.frame_points(&folded, fov_y, aspect, 0.5);
@@ -1178,22 +1171,22 @@ pub fn editor_fold_physics(
             // habla de APLANAR. Va primero porque es la condición de ángulos, y
             // un vértice que la viola no aplana ni cambiándole la asignación
             // M/V — mientras que Maekawa sí se arregla con la tecla C.
-            let aviso = match (report.kawasaki_violations.first(), report.maekawa_violations.first())
-            {
-                (Some(k), _) => Some(format!(
-                    "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
+            let aviso =
+                match (report.kawasaki_violations.first(), report.maekawa_violations.first()) {
+                    (Some(k), _) => Some(format!(
+                        "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
                      vertice no cierran (Kawasaki, residuo {:.2e}). Es una propiedad de tu \
                      dibujo, no un fallo — el origami complejo lo hace constantemente.",
-                    k.residual
-                )),
-                (None, Some(v)) => Some(format!(
-                    "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
+                        k.residual
+                    )),
+                    (None, Some(v)) => Some(format!(
+                        "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
                      {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
                      propiedad de tu dibujo, no un fallo.",
-                    v.mountains, v.valleys
-                )),
-                (None, None) => None,
-            };
+                        v.mountains, v.valleys
+                    )),
+                    (None, None) => None,
+                };
             feedback.0 = match aviso {
                 Some(t) => BuildFeedback::Warning(t),
                 None => BuildFeedback::Idle,
@@ -1448,11 +1441,7 @@ fn draw_snap_config(document: &EditorDocument, ctrl: bool) -> SnapConfig {
 /// Un trazo ya snapeado: sus dos extremos y QUE lo capturo.
 type SnappedStroke = ((f64, f64), (f64, f64), SnapKind);
 
-fn snapped_stroke(
-    document: &EditorDocument,
-    g: DrawGesture,
-    ctrl: bool,
-) -> Option<SnappedStroke> {
+fn snapped_stroke(document: &EditorDocument, g: DrawGesture, ctrl: bool) -> Option<SnappedStroke> {
     let cfg = draw_snap_config(document, ctrl);
     let start = snapping::snap_point(document, g.start, &cfg).point;
     let end = snapping::snap_drag_end(document, start, g.current, &cfg);
@@ -1594,11 +1583,12 @@ pub fn editor_axiom_input(
                 snapping::snap_point(&document.0, p, &draw_snap_config(&document.0, ctrl)).point;
             t.push_point(snapped)
         }
-        Some(axiom_tool::InputKind::Line) => match axiom_tool::line_under_cursor(&document.0, p, radius)
-        {
-            Some(line) => t.push_line(line),
-            None => false,
-        },
+        Some(axiom_tool::InputKind::Line) => {
+            match axiom_tool::line_under_cursor(&document.0, p, radius) {
+                Some(line) => t.push_line(line),
+                None => false,
+            }
+        }
         None => false,
     };
     if !advanced || !t.is_ready() {
@@ -1935,9 +1925,7 @@ fn finish_select_gesture(
             return;
         }
         // Selección por ventana: elementos EDITABLES con ambos extremos dentro.
-        let inside = |p: (f64, f64)| {
-            p.0 >= min_x && p.0 <= max_x && p.1 >= min_y && p.1 <= max_y
-        };
+        let inside = |p: (f64, f64)| p.0 >= min_x && p.0 <= max_x && p.1 >= min_y && p.1 <= max_y;
         let ids: Vec<ElementId> = document
             .elements()
             .iter()
@@ -2062,8 +2050,7 @@ pub fn editor_build(
     //     para que el usuario lea la causa REAL.
     if !cp.creases.iter().any(|c| c.assignment.is_fold()) {
         out.feedback.0 = BuildFeedback::Rejected(
-            "No hay nada que plegar: dibuja al menos un monte (M) o un valle (V)."
-                .to_string(),
+            "No hay nada que plegar: dibuja al menos un monte (M) o un valle (V).".to_string(),
         );
         out.rejection.0 = None;
         return;
@@ -2171,10 +2158,7 @@ fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
         | PlanarError::CutTooShort { x, y } => Some((*x, *y)),
         _ => None,
     };
-    RejectionInfo {
-        summary: err.to_string(),
-        items: vec![(err.to_string(), position)],
-    }
+    RejectionInfo { summary: err.to_string(), items: vec![(err.to_string(), position)] }
 }
 
 /// Detalle estructurado del informe de validación: una entrada por violación
@@ -2226,7 +2210,10 @@ fn flat_fold_message(kind: &engine::flat_fold::FlatFoldViolationKind) -> String 
     }
 }
 
-fn rejection_from_report(cp: &engine::cp::CreasePattern, report: &ValidationReport) -> RejectionInfo {
+fn rejection_from_report(
+    cp: &engine::cp::CreasePattern,
+    report: &ValidationReport,
+) -> RejectionInfo {
     let pos = |v: usize| (cp.vertices[v].position.x, cp.vertices[v].position.y);
     let mut items: Vec<(String, Option<(f64, f64)>)> = Vec::new();
     for k in &report.kawasaki_violations {
@@ -2419,12 +2406,8 @@ pub fn draw_editor(
         LiveValidation::NotPlanar { .. } => PAPER_OUTLINE_NOT_PLANAR_COLOR,
         LiveValidation::Planar { .. } => PAPER_OUTLINE_COLOR,
     };
-    let corners: Vec<_> = document
-        .0
-        .paper_outline()
-        .into_iter()
-        .map(editor::paper_point_to_render)
-        .collect();
+    let corners: Vec<_> =
+        document.0.paper_outline().into_iter().map(editor::paper_point_to_render).collect();
     // Tirador de ROTACIÓN en la esquina: un aro con un radio hacia la esquina,
     // para que se lea como «agarra y gira». Su tamaño acompaña al zoom.
     if let Some(v) = view.0 {
@@ -2557,8 +2540,16 @@ pub fn draw_editor(
     if let Some(p) = focus.0 {
         let c = editor::paper_point_to_render(p);
         let r = FOCUS_RADIUS;
-        gizmos.line(c + Vec3::new(-r * 1.6, 0.0, 0.0), c + Vec3::new(r * 1.6, 0.0, 0.0), FOCUS_COLOR);
-        gizmos.line(c + Vec3::new(0.0, 0.0, -r * 1.6), c + Vec3::new(0.0, 0.0, r * 1.6), FOCUS_COLOR);
+        gizmos.line(
+            c + Vec3::new(-r * 1.6, 0.0, 0.0),
+            c + Vec3::new(r * 1.6, 0.0, 0.0),
+            FOCUS_COLOR,
+        );
+        gizmos.line(
+            c + Vec3::new(0.0, 0.0, -r * 1.6),
+            c + Vec3::new(0.0, 0.0, r * 1.6),
+            FOCUS_COLOR,
+        );
         gizmos.sphere(c, r, FOCUS_COLOR);
     }
     // Preview del arrastre en curso, ya snapeado (lo que se guardará), con
@@ -2572,11 +2563,7 @@ pub fn draw_editor(
                 SegmentAssignment::Valley => VALLEY_PREVIEW_COLOR,
                 SegmentAssignment::Cut => CUT_PREVIEW_COLOR,
             };
-            gizmos.line(
-                editor::paper_point_to_render(a),
-                editor::paper_point_to_render(b),
-                color,
-            );
+            gizmos.line(editor::paper_point_to_render(a), editor::paper_point_to_render(b), color);
             if !matches!(kind, SnapKind::Grid | SnapKind::Raw) {
                 gizmos.sphere(
                     editor::paper_point_to_render(b),

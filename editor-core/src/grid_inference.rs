@@ -11,6 +11,12 @@
 
 use crate::document::{GridFamilies, GridSpec};
 
+/// Un segmento del patrón como par de extremos `(x, y)`: la forma que reciben
+/// [`infer_grid_families`] e [`infer_grid_spec`] para buscar la familia
+/// `diag45`. Mismo nombre que el alias local de `constraints.rs` — el tipo
+/// literal en las firmas es lo que `clippy::type_complexity` rechaza.
+pub type Seg = ((f64, f64), (f64, f64));
+
 /// Tope del denominador aceptado en la aproximación por fracciones
 /// continuas (Decisión 3 del diseño). Patrones reales no necesitan más
 /// finura, y pone techo a un m.c.m. que de otro modo podría dispararse.
@@ -68,10 +74,10 @@ fn continued_fraction_denominator(value: f64) -> Option<u32> {
             break;
         }
         let a_u = a as u64;
-        let (Some(h_next), Some(k_next)) =
-            (a_u.checked_mul(h_curr).and_then(|v| v.checked_add(h_prev)),
-             a_u.checked_mul(k_curr).and_then(|v| v.checked_add(k_prev)))
-        else {
+        let (Some(h_next), Some(k_next)) = (
+            a_u.checked_mul(h_curr).and_then(|v| v.checked_add(h_prev)),
+            a_u.checked_mul(k_curr).and_then(|v| v.checked_add(k_prev)),
+        ) else {
             break;
         };
         if k_next == 0 || k_next > MAX_DENOMINATOR as u64 {
@@ -181,7 +187,7 @@ fn infer_axis_divisions(coords: &[f64], axis: GridAxis) -> (u32, Option<GridNote
 pub fn infer_grid_families(
     paper_extent: (f64, f64),
     vertices: &[(f64, f64)],
-    segments: &[((f64, f64), (f64, f64))],
+    segments: &[Seg],
 ) -> (GridFamilies, Vec<GridNote>) {
     let (w, h) = paper_extent;
     let mut notes = Vec::new();
@@ -226,6 +232,7 @@ pub fn infer_grid_families(
                 let len = (dx * dx + dy * dy).sqrt();
                 let slope_err_pos = (dy - dx).abs() / len; // pendiente +1
                 let slope_err_neg = (dy + dx).abs() / len; // pendiente -1
+
                 // El desplazamiento (`x - y` a pendiente +1, `x + y` a
                 // pendiente -1) es constante a lo largo de la recta; se
                 // normaliza al lado mayor y se envuelve a `[0,1)` —
@@ -263,7 +270,7 @@ pub fn infer_grid_families(
 pub fn infer_grid_spec(
     paper_extent: (f64, f64),
     vertices: &[(f64, f64)],
-    segments: &[((f64, f64), (f64, f64))],
+    segments: &[Seg],
 ) -> (GridSpec, Vec<GridNote>) {
     let (families, notes) = infer_grid_families(paper_extent, vertices, segments);
     let spec = if families.is_empty() { GridSpec::Off } else { GridSpec::Explicit(families) };

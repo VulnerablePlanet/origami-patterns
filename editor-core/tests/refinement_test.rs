@@ -25,9 +25,7 @@ const NON_RIGID: &str = include_str!("../../engine/tests/fixtures/non_rigid.json
 fn cp_de(
     d: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
 ) -> CreasePattern {
-    d.expect("el generador produce el documento")
-        .to_crease_pattern()
-        .expect("el patrón planariza")
+    d.expect("el generador produce el documento").to_crease_pattern().expect("el patrón planariza")
 }
 
 /// Sesión con su recorrido ya calculado.
@@ -164,10 +162,7 @@ fn el_refinado_se_niega_cuando_no_toca() {
     // Ya isométrico: el Miura va por el camino rígido con 0.00 % de deformación.
     let miura = cp_de(generators::miura(3, 3, 0.7, 0.5, 0.3));
     let mut s = sesion(&miura);
-    assert!(
-        s.last_refinement().is_none(),
-        "sin afinado no hay desenlace que contar"
-    );
+    assert!(s.last_refinement().is_none(), "sin afinado no hay desenlace que contar");
     assert!(
         !s.begin_refinement(&miura),
         "el Miura ya pliega exacto: refinarlo es gastar por gastar"

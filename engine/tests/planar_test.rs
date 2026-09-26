@@ -45,12 +45,7 @@ fn crease_set(cp: &CreasePattern) -> BTreeSet<(usize, usize, u8)> {
 /// Rotación canónica de un ciclo de cara (empieza en el menor índice,
 /// conserva la orientación CCW).
 fn canon(mut cycle: Vec<usize>) -> Vec<usize> {
-    if let Some(k) = cycle
-        .iter()
-        .enumerate()
-        .min_by_key(|&(_, &v)| v)
-        .map(|(i, _)| i)
-    {
+    if let Some(k) = cycle.iter().enumerate().min_by_key(|&(_, &v)| v).map(|(i, _)| i) {
         cycle.rotate_left(k);
     }
     cycle
@@ -138,10 +133,7 @@ fn single_diagonal_yields_two_faces() {
 fn full_cross_yields_four_faces_and_interior_vertex() {
     let cp = planarize(
         1.0,
-        &[
-            Segment::mountain((0.5, 0.0), (0.5, 1.0)),
-            Segment::valley((0.0, 0.5), (1.0, 0.5)),
-        ],
+        &[Segment::mountain((0.5, 0.0), (0.5, 1.0)), Segment::valley((0.0, 0.5), (1.0, 0.5))],
     )
     .expect("cruz debe planarizar");
     assert_eq!(cp.vertices.len(), 9);
@@ -167,10 +159,7 @@ fn full_cross_yields_four_faces_and_interior_vertex() {
 fn t_junction_splits_crossed_segment() {
     let cp = planarize(
         1.0,
-        &[
-            Segment::valley((0.0, 0.5), (1.0, 0.5)),
-            Segment::mountain((0.5, 0.5), (0.5, 1.0)),
-        ],
+        &[Segment::valley((0.0, 0.5), (1.0, 0.5)), Segment::mountain((0.5, 0.5), (0.5, 1.0))],
     )
     .expect("T-junction debe planarizar");
     assert_eq!(cp.vertices.len(), 8);
@@ -204,10 +193,7 @@ fn segment_touching_border_subdivides_it() {
 fn collinear_overlap_same_assignment_merges() {
     let cp = planarize(
         1.0,
-        &[
-            Segment::mountain((0.0, 0.5), (0.6, 0.5)),
-            Segment::mountain((0.4, 0.5), (1.0, 0.5)),
-        ],
+        &[Segment::mountain((0.0, 0.5), (0.6, 0.5)), Segment::mountain((0.4, 0.5), (1.0, 0.5))],
     )
     .expect("colineales de la misma asignación deben fusionarse");
     assert_eq!(cp.vertices.len(), 8);
@@ -248,10 +234,7 @@ fn invalid_paper_size_is_rejected() {
     assert!(matches!(planarize(0.0, &[]), Err(PlanarError::InvalidPaperSize(_))));
     assert!(matches!(planarize(-1.0, &[]), Err(PlanarError::InvalidPaperSize(_))));
     assert!(matches!(planarize(f64::NAN, &[]), Err(PlanarError::InvalidPaperSize(_))));
-    assert!(matches!(
-        planarize(f64::INFINITY, &[]),
-        Err(PlanarError::InvalidPaperSize(_))
-    ));
+    assert!(matches!(planarize(f64::INFINITY, &[]), Err(PlanarError::InvalidPaperSize(_))));
 }
 
 #[test]
@@ -278,10 +261,7 @@ fn non_finite_coordinates_are_rejected() {
 fn conflicting_overlap_is_rejected() {
     let r = planarize(
         1.0,
-        &[
-            Segment::mountain((0.0, 0.5), (1.0, 0.5)),
-            Segment::valley((0.4, 0.5), (0.8, 0.5)),
-        ],
+        &[Segment::mountain((0.0, 0.5), (1.0, 0.5)), Segment::valley((0.4, 0.5), (0.8, 0.5))],
     );
     assert!(matches!(r, Err(PlanarError::ConflictingOverlap { .. })));
 }
@@ -324,14 +304,7 @@ fn floating_island_is_rejected() {
 #[test]
 fn concave_border_rejects_segment_crossing_outside() {
     // Hexágono del Miura 3x3: cóncavo en (0.3, 1).
-    let border = [
-        (0.0, 0.0),
-        (2.0, 0.0),
-        (2.3, 1.0),
-        (2.0, 2.0),
-        (0.0, 2.0),
-        (0.3, 1.0),
-    ];
+    let border = [(0.0, 0.0), (2.0, 0.0), (2.3, 1.0), (2.0, 2.0), (0.0, 2.0), (0.3, 1.0)];
     // Vertical x = 0.2: extremos dentro, pero pasa por (0.2, 1.0), que queda
     // FUERA (la muesca del borde llega hasta x = 0.3 en y = 1).
     let r = planarize_with_border(&border, &[Segment::mountain((0.2, 0.4), (0.2, 1.6))]);
@@ -351,14 +324,7 @@ fn concave_border_rejects_segment_crossing_outside() {
 #[test]
 fn miura_roundtrip_from_interior_segments() {
     let fixture = CreasePattern::from_json_str(MIURA_3X3).expect("fixture válido");
-    let border = [
-        (0.0, 0.0),
-        (2.0, 0.0),
-        (2.3, 1.0),
-        (2.0, 2.0),
-        (0.0, 2.0),
-        (0.3, 1.0),
-    ];
+    let border = [(0.0, 0.0), (2.0, 0.0), (2.3, 1.0), (2.0, 2.0), (0.0, 2.0), (0.3, 1.0)];
     let segments = [
         Segment::valley((0.3, 1.0), (1.3, 1.0)),
         Segment::mountain((1.3, 1.0), (2.3, 1.0)),
@@ -372,11 +338,8 @@ fn miura_roundtrip_from_interior_segments() {
     //     entrada: deben emerger de la subdivisión del borde por los extremos
     //     de los segmentos zigzag.
     assert_eq!(cp.vertices.len(), fixture.vertices.len());
-    let map: Vec<usize> = fixture
-        .vertices
-        .iter()
-        .map(|fv| vertex_at(&cp, fv.position.x, fv.position.y))
-        .collect();
+    let map: Vec<usize> =
+        fixture.vertices.iter().map(|fv| vertex_at(&cp, fv.position.x, fv.position.y)).collect();
     let distinct: BTreeSet<usize> = map.iter().copied().collect();
     assert_eq!(distinct.len(), fixture.vertices.len(), "el mapeo debe ser biyectivo");
     for (fv, &pid) in fixture.vertices.iter().zip(&map) {
@@ -410,20 +373,14 @@ fn miura_roundtrip_from_interior_segments() {
     }
 
     // (c) Mismas caras (ciclos CCW comparados en forma canónica).
-    let expected_faces: BTreeSet<Vec<usize>> = fixture
-        .faces
-        .iter()
-        .map(|f| canon(f.vertices.iter().map(|&v| map[v]).collect()))
-        .collect();
+    let expected_faces: BTreeSet<Vec<usize>> =
+        fixture.faces.iter().map(|f| canon(f.vertices.iter().map(|&v| map[v]).collect())).collect();
     assert_eq!(expected_faces, face_set(&cp));
 
     // (d) Y el resultado pasa el pipeline COMPLETO de validación física
     //     (Kawasaki → Maekawa → barra-bisagra → colisiones).
     let report = validate_crease_pattern(&cp, &ValidationConfig::default());
-    assert!(
-        report.is_valid,
-        "el Miura reconstruido debe validar: {report:?}"
-    );
+    assert!(report.is_valid, "el Miura reconstruido debe validar: {report:?}");
 }
 
 // ---------------------------------------------------------------------------

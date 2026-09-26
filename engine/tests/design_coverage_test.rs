@@ -170,10 +170,7 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
             .iter()
             .filter(|c| {
                 (c.v0 == v || c.v1 == v)
-                    && !matches!(
-                        c.assignment,
-                        CreaseAssignment::Border | CreaseAssignment::Flat
-                    )
+                    && !matches!(c.assignment, CreaseAssignment::Border | CreaseAssignment::Flat)
             })
             .count();
         assert_eq!(
@@ -194,10 +191,7 @@ fn the_five_pointed_star_pattern_passes_the_theorems() {
     let report = validate_crease_pattern(cp, &ValidationConfig::default());
     assert!(report.kawasaki_violations.is_empty(), "Kawasaki: {report:?}");
     assert!(report.maekawa_violations.is_empty(), "Maekawa: {report:?}");
-    assert!(
-        report.flat_fold_violations.is_empty(),
-        "plano-plegabilidad local: {report:?}"
-    );
+    assert!(report.flat_fold_violations.is_empty(), "plano-plegabilidad local: {report:?}");
 }
 
 /// Todo fallo tiene NOMBRE, y este test fija CUÁL, no solo que lo tenga.

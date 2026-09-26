@@ -42,10 +42,7 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("argumento desconocido: {other}")),
         }
     }
-    Ok(Args {
-        input: input.ok_or("falta --in <ruta.jsonl>")?,
-        out,
-    })
+    Ok(Args { input: input.ok_or("falta --in <ruta.jsonl>")?, out })
 }
 
 /// Acumulador de la métrica del lote (espejo del binario `generate`).
@@ -93,11 +90,7 @@ impl Stats {
     }
 
     fn print(&self) {
-        let pct = if self.total > 0 {
-            100.0 * self.valid as f64 / self.total as f64
-        } else {
-            0.0
-        };
+        let pct = if self.total > 0 { 100.0 * self.valid as f64 / self.total as f64 } else { 0.0 };
         println!("--- Métrica Fase 1: decodificaciones vs Fase 0 ---");
         println!("Decodificaciones       : {}", self.total);
         println!("Pasan Fase 0           : {} ({pct:.1} %)", self.valid);
@@ -111,14 +104,8 @@ impl Stats {
         println!("Rigid-foldability      : {}", self.rigid_failed);
         println!("Colisiones (Möller)    : {}", self.collision_failed);
         println!("--- Informativo ---");
-        println!(
-            "Maekawa (advertencia, no invalida): {}",
-            self.maekawa_warning
-        );
-        println!(
-            "Plano-plegado local (advertencia, no invalida): {}",
-            self.flat_fold_warning
-        );
+        println!("Maekawa (advertencia, no invalida): {}", self.maekawa_warning);
+        println!("Plano-plegado local (advertencia, no invalida): {}", self.flat_fold_warning);
     }
 }
 

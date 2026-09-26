@@ -84,9 +84,8 @@ impl EphemeralDb {
             }
         };
 
-        let admin_pool = PgPool::connect(&admin_url)
-            .await
-            .expect("conexión administrativa a DATABASE_URL");
+        let admin_pool =
+            PgPool::connect(&admin_url).await.expect("conexión administrativa a DATABASE_URL");
 
         let name = format!(
             "origami_pg_test_{}_{}",
@@ -105,20 +104,15 @@ impl EphemeralDb {
             .rsplit_once('/')
             .map(|(base, _db)| base.to_string())
             .expect("DATABASE_URL con path de base de datos");
-        let pool = PgPool::connect(&format!("{base}/{name}"))
-            .await
-            .expect("conexión a la BD efímera");
+        let pool =
+            PgPool::connect(&format!("{base}/{name}")).await.expect("conexión a la BD efímera");
 
         sqlx::raw_sql(MIGRATION_UP)
             .execute(&pool)
             .await
             .expect("aplicar db/migrations/0001_init.up.sql");
 
-        Some(Self {
-            admin_pool,
-            name,
-            pool,
-        })
+        Some(Self { admin_pool, name, pool })
     }
 
     async fn teardown(self) {
@@ -158,13 +152,12 @@ async fn persist_generation_records_valid_and_invalid_skips_malformed() {
     assert_eq!(outcome.skipped, 1, "el vector de dimensión 3 se omite");
 
     // La sesión quedó registrada con sus metadatos.
-    let session = sqlx::query(
-        "SELECT seed, checkpoint_label, count FROM generation_sessions WHERE id = $1",
-    )
-    .bind(outcome.session_id)
-    .fetch_one(&db.pool)
-    .await
-    .expect("fila de generation_sessions");
+    let session =
+        sqlx::query("SELECT seed, checkpoint_label, count FROM generation_sessions WHERE id = $1")
+            .bind(outcome.session_id)
+            .fetch_one(&db.pool)
+            .await
+            .expect("fila de generation_sessions");
     assert_eq!(session.get::<i64, _>("seed"), 42);
     assert_eq!(
         session.get::<Option<String>, _>("checkpoint_label").as_deref(),
@@ -250,10 +243,7 @@ async fn persist_generation_surfaces_db_errors() {
     };
 
     // Sabotaje deliberado: sin la tabla, el primer INSERT debe fallar.
-    sqlx::raw_sql("DROP TABLE crease_patterns")
-        .execute(&db.pool)
-        .await
-        .expect("drop de sabotaje");
+    sqlx::raw_sql("DROP TABLE crease_patterns").execute(&db.pool).await.expect("drop de sabotaje");
 
     let result = persist_generation(&db.pool, 1, 1, None, &[known_valid_params()]).await;
     assert!(

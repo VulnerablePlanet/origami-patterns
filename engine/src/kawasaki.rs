@@ -24,10 +24,7 @@ pub struct KawasakiViolation {
 ///   Kawasaki y se reporta con su residuo natural.
 /// - `tolerance`: 1e-9 rad recomendado para fixtures exactos; configurable
 ///   para la salida del VAE.
-pub fn kawasaki_check(
-    cp: &CreasePattern,
-    tolerance: f64,
-) -> Result<(), Vec<KawasakiViolation>> {
+pub fn kawasaki_check(cp: &CreasePattern, tolerance: f64) -> Result<(), Vec<KawasakiViolation>> {
     let mut violations = Vec::new();
     for v in cp.interior_vertices() {
         let sectors = cp.fold_sector_angles(v);

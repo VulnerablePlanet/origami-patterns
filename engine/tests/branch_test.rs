@@ -100,7 +100,8 @@ fn el_cruce_de_rectas_no_es_bug_001() {
         let mayor = angulos.iter().map(|(a, _)| a.abs()).fold(0.0_f64, f64::max);
         let doblados = angulos.iter().filter(|(a, _)| a.abs() >= DOBLADO * mayor).count();
         assert_eq!(
-            doblados, 2,
+            doblados,
+            2,
             "en un cruce de rectas solo el pliegue simple sale del plano, y el solver \
              devolvió {doblados} de {} pliegues doblados a {grados}°",
             angulos.len()
@@ -128,12 +129,20 @@ fn un_vertice_normal_no_es_un_cruce_de_rectas() {
     let cp = CreasePattern {
         vertices,
         creases: vec![
-            f(0, 1, Mountain), f(0, 2, Valley), f(0, 3, Mountain), f(0, 4, Mountain),
-            f(1, 2, Border), f(2, 3, Border), f(3, 4, Border), f(4, 1, Border),
+            f(0, 1, Mountain),
+            f(0, 2, Valley),
+            f(0, 3, Mountain),
+            f(0, 4, Mountain),
+            f(1, 2, Border),
+            f(2, 3, Border),
+            f(3, 4, Border),
+            f(4, 1, Border),
         ],
         faces: vec![
-            Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![0, 2, 3] },
-            Face { vertices: vec![0, 3, 4] }, Face { vertices: vec![0, 4, 1] },
+            Face { vertices: vec![0, 1, 2] },
+            Face { vertices: vec![0, 2, 3] },
+            Face { vertices: vec![0, 3, 4] },
+            Face { vertices: vec![0, 4, 1] },
         ],
     };
     assert!(

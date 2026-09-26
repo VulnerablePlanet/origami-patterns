@@ -205,10 +205,7 @@ pub fn bar_hinge_solve(
             }
         }
         if reached < cp.faces.len() {
-            return Err(RigidFoldError::DisconnectedFaces {
-                reached,
-                total: cp.faces.len(),
-            });
+            return Err(RigidFoldError::DisconnectedFaces { reached, total: cp.faces.len() });
         }
     }
 
@@ -418,10 +415,7 @@ pub fn bar_hinge_solve(
     }
 
     // Modo de mecanismo: vector singular derecho del menor valor singular.
-    let v_t = svd
-        .v_t
-        .as_ref()
-        .expect("SVD calculado con vectores singulares");
+    let v_t = svd.v_t.as_ref().expect("SVD calculado con vectores singulares");
     let mut kernel = vec![0.0; n_creases];
     for (idx, &c) in fold_creases.iter().enumerate() {
         kernel[c] = v_t[(p - 1, idx)];
@@ -435,11 +429,11 @@ pub fn bar_hinge_solve(
     // Si la devuelve, manda ella. Si no —porque no hay bifurcación o porque no
     // se encuentra una rama limpia— se sigue con el modo de la semilla, que es
     // lo que había y funciona en los patrones de un solo vértice.
-    let deseo: Vec<f64> = fold_creases
-        .iter()
-        .map(|&c| branch_sign(cp.creases[c].target_fold_angle))
-        .collect();
-    if let Some(v) = second_order_branch(cp, &interior, &fold_creases, &vec![0.0; n_creases], &deseo) {
+    let deseo: Vec<f64> =
+        fold_creases.iter().map(|&c| branch_sign(cp.creases[c].target_fold_angle)).collect();
+    if let Some(v) =
+        second_order_branch(cp, &interior, &fold_creases, &vec![0.0; n_creases], &deseo)
+    {
         for (idx, &c) in fold_creases.iter().enumerate() {
             kernel[c] = v[idx];
         }
@@ -466,11 +460,7 @@ pub fn bar_hinge_solve(
         driver_sign * std::f64::consts::FRAC_PI_2
     };
 
-    let free: Vec<usize> = fold_creases
-        .iter()
-        .copied()
-        .filter(|&c| c != driver)
-        .collect();
+    let free: Vec<usize> = fold_creases.iter().copied().filter(|&c| c != driver).collect();
 
     let n = config.continuation_steps.max(1);
 
@@ -526,10 +516,7 @@ pub fn bar_hinge_solve(
                         .unwrap()
                 })
                 .unwrap_or(0);
-            return Err(RigidFoldError::LoopClosureDiverged {
-                vertex: worst,
-                step: k,
-            });
+            return Err(RigidFoldError::LoopClosureDiverged { vertex: worst, step: k });
         }
 
         frames.push(build_frame(cp, &fold_angles));
@@ -849,19 +836,15 @@ fn backward_trajectory(
     }
 
     // Dirección de salida: TODAS las creases abriéndose.
-    let deseo: Vec<f64> = fold_creases
-        .iter()
-        .map(|&c| -branch_sign(cp.creases[c].target_fold_angle))
-        .collect();
+    let deseo: Vec<f64> =
+        fold_creases.iter().map(|&c| -branch_sign(cp.creases[c].target_fold_angle)).collect();
     let modo = second_order_branch(cp, interior, fold_creases, &plegado, &deseo)
         // Sin bifurcación en este extremo, la dirección deseada vale tal cual.
         .unwrap_or_else(|| deseo.clone());
 
     // Conductora: la de mayor amplitud en ese modo.
-    let (idx_drv, _) = modo
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())?;
+    let (idx_drv, _) =
+        modo.iter().enumerate().max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())?;
     let driver = fold_creases[idx_drv];
     let inicio = plegado[driver];
     if inicio == 0.0 {
@@ -1055,9 +1038,8 @@ fn second_order_branch(
     let residuo = |c: &[f64]| -> f64 {
         coef.iter()
             .map(|m| {
-                let v: f64 = (0..k)
-                    .map(|i| (0..k).map(|j| m[i][j] * c[i] * c[j]).sum::<f64>())
-                    .sum();
+                let v: f64 =
+                    (0..k).map(|i| (0..k).map(|j| m[i][j] * c[i] * c[j]).sum::<f64>()).sum();
                 v * v
             })
             .sum::<f64>()
@@ -1120,11 +1102,7 @@ fn second_order_branch(
     // Así que se prueban muchos arranques, se recogen TODAS las ramas que
     // cumplen la condición y se elige entre ellas por parecido con el dibujo.
     let mut arranques: Vec<Vec<f64>> = Vec::new();
-    arranques.push(
-        base.iter()
-            .map(|n| (0..p).map(|i| n[i] * deseo[i]).sum::<f64>())
-            .collect(),
-    );
+    arranques.push(base.iter().map(|n| (0..p).map(|i| n[i] * deseo[i]).sum::<f64>()).collect());
     for a in 0..k {
         let mut e = vec![0.0; k];
         e[a] = 1.0;
@@ -1146,9 +1124,8 @@ fn second_order_branch(
     for _ in 0..BRANCH_FAN {
         let mut m = vec![0.0; k];
         for x in m.iter_mut() {
-            semilla_rng = semilla_rng
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
+            semilla_rng =
+                semilla_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
             *x = ((semilla_rng >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0;
         }
         arranques.push(m);
@@ -1161,9 +1138,7 @@ fn second_order_branch(
             continue;
         }
         // La dirección de esta rama, orientada hacia la intención.
-        let mut v: Vec<f64> = (0..p)
-            .map(|i| (0..k).map(|x| c[x] * base[x][i]).sum())
-            .collect();
+        let mut v: Vec<f64> = (0..p).map(|i| (0..k).map(|x| c[x] * base[x][i]).sum()).collect();
         if (0..p).map(|i| v[i] * deseo[i]).sum::<f64>() < 0.0 {
             for x in v.iter_mut() {
                 *x = -*x;
@@ -1194,10 +1169,7 @@ fn second_order_branch(
         // pesada por cuánto se mueve cada pliegue. Un pliegue que casi no se
         // mueve no debe puntuar ni a favor ni en contra.
         let concordancia: f64 = if suma > 0.0 {
-            (0..p)
-                .filter(|&i| v[i].signum() == deseo[i].signum())
-                .map(|i| v[i].abs())
-                .sum::<f64>()
+            (0..p).filter(|&i| v[i].signum() == deseo[i].signum()).map(|i| v[i].abs()).sum::<f64>()
                 / suma
         } else {
             0.0
@@ -1366,10 +1338,8 @@ fn multi_dof_trajectory(
             // aportaciones. Calcularlo dos veces —una en `least_squares_step` y
             // otra en `kernel_component`— duplicaba el coste del bucle más caro
             // del solver, y este bucle corre 100 pasos por 50 iteraciones.
-            let deseo = DVector::from_iterator(
-                p,
-                (0..p).map(|i| t * objetivo[i] - x[fold_creases[i]]),
-            );
+            let deseo =
+                DVector::from_iterator(p, (0..p).map(|i| t * objetivo[i] - x[fold_creases[i]]));
             // Matriz VACÍA = sin restricciones que imponer. Pasa de verdad: un
             // acordeón no tiene vértices interiores, así que su Jacobiano tiene
             // cero filas. Y hay que atajarlo aquí porque el SVD de nalgebra hace
@@ -1396,11 +1366,7 @@ fn multi_dof_trajectory(
             // Paso acotado, por la misma razón que en la semilla: sin tope,
             // Newton se va a ángulos absurdos que las rotaciones aceptan por
             // periodicidad y donde el Jacobiano numérico es ruido.
-            let escala = if norma > SEED_STEP_LIMIT {
-                SEED_STEP_LIMIT / norma
-            } else {
-                1.0
-            };
+            let escala = if norma > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norma } else { 1.0 };
             for (i, &c) in fold_creases.iter().enumerate() {
                 x[c] += delta[i] * escala;
             }
@@ -1457,9 +1423,7 @@ fn rot_z(a: f64) -> Matrix3<f64> {
 
 fn build_frame(cp: &CreasePattern, fold_angles: &[f64]) -> FoldFrame {
     FoldFrame {
-        state: FoldState {
-            fold_angles: fold_angles.to_vec(),
-        },
+        state: FoldState { fold_angles: fold_angles.to_vec() },
         positions: reconstruct_positions(cp, fold_angles),
     }
 }
@@ -1494,11 +1458,7 @@ pub fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Poi
     let mut positions: Vec<Option<Point3<f64>>> = vec![None; cp.vertices.len()];
 
     if n_faces == 0 {
-        return cp
-            .vertices
-            .iter()
-            .map(|v| Point3::new(v.position.x, v.position.y, 0.0))
-            .collect();
+        return cp.vertices.iter().map(|v| Point3::new(v.position.x, v.position.y, 0.0)).collect();
     }
 
     let mut queue = VecDeque::new();
@@ -1511,8 +1471,8 @@ pub fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Poi
         let ra = rot[fa].unwrap();
         let ta = trans[fa].unwrap();
         for (ci, cr) in cp.creases.iter().enumerate() {
-            let is_edge_of_fa = cp.faces[fa].vertices.contains(&cr.v0)
-                && cp.faces[fa].vertices.contains(&cr.v1);
+            let is_edge_of_fa =
+                cp.faces[fa].vertices.contains(&cr.v0) && cp.faces[fa].vertices.contains(&cr.v1);
             if !is_edge_of_fa {
                 continue;
             }
@@ -1543,11 +1503,8 @@ pub fn reconstruct_positions(cp: &CreasePattern, fold_angles: &[f64]) -> Vec<Poi
                     .unwrap_or(1.0)
                     .signum();
                 let fold = if axis.norm() > 1e-12 {
-                    *Rotation3::from_axis_angle(
-                        &Unit::new_normalize(axis),
-                        side * fold_angles[ci],
-                    )
-                    .matrix()
+                    *Rotation3::from_axis_angle(&Unit::new_normalize(axis), side * fold_angles[ci])
+                        .matrix()
                 } else {
                     Matrix3::identity()
                 };

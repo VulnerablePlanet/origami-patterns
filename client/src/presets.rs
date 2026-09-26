@@ -83,40 +83,36 @@ impl PredefinedShape {
             // n_cols=4, n_rows=2 (tira de 4 columnas interiores), beta_base
             // alto + rho_drive bajo (pliegue somero) + width_ratio máximo
             // (1.5): maximiza la elongación horizontal sin aplastar la altura.
-            PredefinedShape::Bridge => {
-                GrammarParams {
-                    n_cols_faces: 4,
-                    n_rows_faces: 2,
-                    beta_base: 1.45,
-                    beta_slope: 0.0,
-                    rho_drive: 0.45,
-                    scale: 1.2,
-                    width_ratio: 1.5,
-                    drive_sign: 1.0,
-                }
-                .to_vector()
-                .try_into()
-                .expect("to_vector produce PARAM_DIM elementos")
+            PredefinedShape::Bridge => GrammarParams {
+                n_cols_faces: 4,
+                n_rows_faces: 2,
+                beta_base: 1.45,
+                beta_slope: 0.0,
+                rho_drive: 0.45,
+                scale: 1.2,
+                width_ratio: 1.5,
+                drive_sign: 1.0,
             }
+            .to_vector()
+            .try_into()
+            .expect("to_vector produce PARAM_DIM elementos"),
             // n_cols=2, n_rows=2 (grilla mínima: un único vértice interior,
             // así que ni tira ni malla densa entran en conflicto), beta_slope
             // no nulo para curvatura lateral y rho_drive alto para
             // profundidad de cuenco.
-            PredefinedShape::Dome => {
-                GrammarParams {
-                    n_cols_faces: 2,
-                    n_rows_faces: 2,
-                    beta_base: 1.2,
-                    beta_slope: 0.03,
-                    rho_drive: 1.1,
-                    scale: 1.0,
-                    width_ratio: 1.0,
-                    drive_sign: 1.0,
-                }
-                .to_vector()
-                .try_into()
-                .expect("to_vector produce PARAM_DIM elementos")
+            PredefinedShape::Dome => GrammarParams {
+                n_cols_faces: 2,
+                n_rows_faces: 2,
+                beta_base: 1.2,
+                beta_slope: 0.03,
+                rho_drive: 1.1,
+                scale: 1.0,
+                width_ratio: 1.0,
+                drive_sign: 1.0,
             }
+            .to_vector()
+            .try_into()
+            .expect("to_vector produce PARAM_DIM elementos"),
         }
     }
 }
@@ -200,12 +196,7 @@ mod tests {
     fn both_presets_pass_validation() {
         for shape in [PredefinedShape::Dome, PredefinedShape::Bridge] {
             let doc = load_preset(shape);
-            assert!(
-                doc.report.is_valid,
-                "{} debe validar: {:?}",
-                shape.display_name(),
-                doc.report
-            );
+            assert!(doc.report.is_valid, "{} debe validar: {:?}", shape.display_name(), doc.report);
         }
     }
 
@@ -268,7 +259,10 @@ mod tests {
 
         // Ambas formas son genuinamente 3D: altura z no trivial respecto a su
         // huella (no un plegado casi plano).
-        assert!(bridge_extent[2] > 0.3, "el puente debe tener altura z no trivial: {bridge_extent:?}");
+        assert!(
+            bridge_extent[2] > 0.3,
+            "el puente debe tener altura z no trivial: {bridge_extent:?}"
+        );
         assert!(dome_extent[2] > 0.3, "el domo debe tener altura z no trivial: {dome_extent:?}");
     }
 

@@ -133,10 +133,9 @@ impl From<&Frame> for FrameFields {
 /// 2) si ninguno, el frame 0 (`frames[0]`) cuando SÍ hay frames declarados;
 /// 3) si no hay `file_frames`, la raíz.
 fn select_frame(frames: &[Frame]) -> Option<usize> {
-    if let Some(i) = frames
-        .iter()
-        .position(|f| f.frame_classes.as_deref().unwrap_or(&[]).iter().any(|c| c == "creasePattern"))
-    {
+    if let Some(i) = frames.iter().position(|f| {
+        f.frame_classes.as_deref().unwrap_or(&[]).iter().any(|c| c == "creasePattern")
+    }) {
         return Some(i);
     }
     if !frames.is_empty() {
@@ -220,7 +219,9 @@ pub fn to_fold(cp: &CreasePattern) -> String {
         // Exportamos siempre un único frame (la raíz): sin unidad declarada
         // ni `file_frames` — ver el doc-comment de ambos campos en `FoldFile`.
         frame_unit: None,
-        vertices_coords: Some(cp.vertices.iter().map(|v| vec![v.position.x, v.position.y]).collect()),
+        vertices_coords: Some(
+            cp.vertices.iter().map(|v| vec![v.position.x, v.position.y]).collect(),
+        ),
         edges_vertices: Some(cp.creases.iter().map(|c| [c.v0, c.v1]).collect()),
         edges_assignment: Some(
             cp.creases
@@ -579,10 +580,7 @@ mod tests {
             "edges_assignment": ["B","B","B","B"]
         }"#;
         let outcome = from_fold(json).expect("FOLD sin frame_unit importa");
-        assert!(
-            outcome.notes.is_empty(),
-            "sin frame_unit no hay nada que reportar: notes vacío"
-        );
+        assert!(outcome.notes.is_empty(), "sin frame_unit no hay nada que reportar: notes vacío");
     }
 
     /// GARANTIZA: errores tipados — campo ausente, vértice fuera de rango,
@@ -590,7 +588,8 @@ mod tests {
     #[test]
     fn typed_errors_for_broken_fold() {
         assert!(matches!(from_fold("{}"), Err(FoldError::MissingField("vertices_coords"))));
-        let bad_vertex = r#"{"vertices_coords":[[0,0]],"edges_vertices":[[0,7]],"edges_assignment":["M"]}"#;
+        let bad_vertex =
+            r#"{"vertices_coords":[[0,0]],"edges_vertices":[[0,7]],"edges_assignment":["M"]}"#;
         assert!(matches!(from_fold(bad_vertex), Err(FoldError::BadVertex { vertex: 7, .. })));
         let bad_assign = r#"{"vertices_coords":[[0,0],[1,0]],"edges_vertices":[[0,1]],"edges_assignment":["Q"]}"#;
         assert!(matches!(from_fold(bad_assign), Err(FoldError::UnknownAssignment { .. })));

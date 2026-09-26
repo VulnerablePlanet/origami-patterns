@@ -25,11 +25,7 @@ pub enum DatasetError {
         source: serde_json::Error,
     },
     #[error("dimensión inconsistente en la línea {line}: se esperaban {expected}, llegaron {got}")]
-    InconsistentDim {
-        line: usize,
-        expected: usize,
-        got: usize,
-    },
+    InconsistentDim { line: usize, expected: usize, got: usize },
     #[error("no hay muestras válidas en el dataset")]
     Empty,
 }
@@ -72,11 +68,8 @@ impl Dataset {
             if line.is_empty() {
                 continue;
             }
-            let raw: RawSample =
-                serde_json::from_str(line).map_err(|source| DatasetError::Parse {
-                    line: idx + 1,
-                    source,
-                })?;
+            let raw: RawSample = serde_json::from_str(line)
+                .map_err(|source| DatasetError::Parse { line: idx + 1, source })?;
 
             // La dimensión de referencia la fija la PRIMERA muestra (cualquiera,
             // válida o no, define D; el contrato garantiza D fijo por dataset).
@@ -96,10 +89,7 @@ impl Dataset {
         }
 
         match input_dim {
-            Some(d) if !samples.is_empty() => Ok(Self {
-                input_dim: d,
-                samples,
-            }),
+            Some(d) if !samples.is_empty() => Ok(Self { input_dim: d, samples }),
             _ => Err(DatasetError::Empty),
         }
     }
@@ -142,24 +132,14 @@ impl Dataset {
         let n_val = ((self.samples.len() as f64) * val_frac).round() as usize;
         let n_val = n_val.min(self.samples.len());
 
-        let val: Vec<Vec<f32>> = indices[..n_val]
-            .iter()
-            .map(|&i| self.samples[i].clone())
-            .collect();
-        let train: Vec<Vec<f32>> = indices[n_val..]
-            .iter()
-            .map(|&i| self.samples[i].clone())
-            .collect();
+        let val: Vec<Vec<f32>> =
+            indices[..n_val].iter().map(|&i| self.samples[i].clone()).collect();
+        let train: Vec<Vec<f32>> =
+            indices[n_val..].iter().map(|&i| self.samples[i].clone()).collect();
 
         (
-            Dataset {
-                input_dim: self.input_dim,
-                samples: train,
-            },
-            Dataset {
-                input_dim: self.input_dim,
-                samples: val,
-            },
+            Dataset { input_dim: self.input_dim, samples: train },
+            Dataset { input_dim: self.input_dim, samples: val },
         )
     }
 

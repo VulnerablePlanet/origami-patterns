@@ -6,7 +6,9 @@
 //! cuadrados sobre el Jacobiano de cierre de lazos, a la configuración de
 //! ángulos diédricos más cercana que siga siendo geométricamente válida.
 
-use crate::bar_hinge::{constraint_jacobian, constraints, least_squares_step, reconstruct_positions};
+use crate::bar_hinge::{
+    constraint_jacobian, constraints, least_squares_step, reconstruct_positions,
+};
 use crate::collision::{moller_intersect, IntersectResult};
 use crate::cp::{CreasePattern, FaceId, VertexId};
 use crate::fold_state::FoldState;
@@ -61,10 +63,7 @@ pub struct ProjectionConfig {
 
 impl Default for ProjectionConfig {
     fn default() -> Self {
-        Self {
-            collision_soft_margin: 1e-2,
-            loop_residual_tolerance: 1e-9,
-        }
+        Self { collision_soft_margin: 1e-2, loop_residual_tolerance: 1e-9 }
     }
 }
 
@@ -503,18 +502,13 @@ fn non_adjacent_triangle_pairs(cp: &CreasePattern) -> Vec<TrianglePair> {
         .iter()
         .map(|f| {
             let v = &f.vertices;
-            (1..v.len().saturating_sub(1))
-                .map(|i| [v[0], v[i], v[i + 1]])
-                .collect()
+            (1..v.len().saturating_sub(1)).map(|i| [v[0], v[i], v[i + 1]]).collect()
         })
         .collect();
     let mut pairs = Vec::new();
     for i in 0..cp.faces.len() {
         for j in (i + 1)..cp.faces.len() {
-            let share = cp.faces[i]
-                .vertices
-                .iter()
-                .any(|v| cp.faces[j].vertices.contains(v));
+            let share = cp.faces[i].vertices.iter().any(|v| cp.faces[j].vertices.contains(v));
             if share {
                 continue;
             }
@@ -616,7 +610,16 @@ fn march_projection(
         if progress >= desired_norm {
             // Bisección dentro del último incremento para no sobrepasar el delta.
             let (b_ang, b_pos) = bisect_to_progress(
-                cp, interior, fold_creases, &cur, &inc, pos0, vertex, &desired_hat, desired_norm, tol,
+                cp,
+                interior,
+                fold_creases,
+                &cur,
+                &inc,
+                pos0,
+                vertex,
+                &desired_hat,
+                desired_norm,
+                tol,
             );
             return MarchResult { angles: b_ang, positions: b_pos, warning: None };
         }
@@ -728,9 +731,7 @@ fn bisect_to_progress(
     for _ in 0..BRAKE_BISECTION_STEPS {
         let mid = 0.5 * (lo + hi);
         let (_, pos) = eval(mid);
-        let progress = kabsch_align(&pos, pos0)[vertex]
-            .coords
-            .dot(desired_hat)
+        let progress = kabsch_align(&pos, pos0)[vertex].coords.dot(desired_hat)
             - pos0[vertex].coords.dot(desired_hat);
         if progress >= target {
             best = mid;
@@ -823,11 +824,7 @@ fn segment_segment_distance(
         } else {
             let b = d1.dot(&d2);
             let denom = a * e - b * b;
-            s = if denom > EPS {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
+            s = if denom > EPS { ((b * f - c * e) / denom).clamp(0.0, 1.0) } else { 0.0 };
             t = (b * s + f) / e;
             if t < 0.0 {
                 t = 0.0;

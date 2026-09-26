@@ -66,11 +66,7 @@ fn bird_base_tree() -> Tree {
 /// con una mala. Es más: con pocos arranques la salida es PEOR, y una salida peor
 /// es un test MÁS exigente para la factibilidad.
 fn cheap_options(seed: u64) -> SearchOptions {
-    SearchOptions {
-        seed,
-        restarts: 3,
-        max_iterations: 150,
-    }
+    SearchOptions { seed, restarts: 3, max_iterations: 150 }
 }
 
 /// Genera un árbol ALEATORIO válido por construcción: el nodo `i` (para `i ≥ 1`)
@@ -84,9 +80,8 @@ fn arb_tree() -> impl Strategy<Value = Tree> {
         let parents = (1..n).map(|i| 0..i).collect::<Vec<_>>();
         let lengths = prop::collection::vec(0.05f64..5.0, n - 1);
         (Just(n), parents, lengths).prop_map(|(n, parents, lengths)| {
-            let edges: Vec<TreeEdge> = (1..n)
-                .map(|i| edge(parents[i - 1], i, lengths[i - 1]))
-                .collect();
+            let edges: Vec<TreeEdge> =
+                (1..n).map(|i| edge(parents[i - 1], i, lengths[i - 1])).collect();
             Tree::new(n, &edges).expect("la construcción por padres siempre da un árbol")
         })
     })
@@ -95,11 +90,7 @@ fn arb_tree() -> impl Strategy<Value = Tree> {
 /// Comprueba las DOS garantías que `FeasiblePacking` promete en su tipo. Es la
 /// función que hace de puente con el oráculo de la Fase 5.3.
 fn assert_feasible(tree: &Tree, paper: &SquarePaper, packing: &FeasiblePacking) {
-    assert_eq!(
-        packing.positions().len(),
-        tree.leaves().len(),
-        "una posición por hoja"
-    );
+    assert_eq!(packing.positions().len(), tree.leaves().len(), "una posición por hoja");
     for (i, &p) in packing.positions().iter().enumerate() {
         assert!(
             paper.contains(p),
@@ -511,11 +502,7 @@ fn at_the_bird_base_optimum_the_active_paths_are_the_four_square_edges() {
     // TOLERANCIA CERO: igualdad exacta, no "casi".
     let active = tree::active_paths(&tree, packing.positions(), 0.5, 0.0)
         .expect("la solución es factible a s = 1/2");
-    assert_eq!(
-        active.len(),
-        4,
-        "los 4 LADOS están tensos; las 2 diagonales tienen holgura √2 − 1"
-    );
+    assert_eq!(active.len(), 4, "los 4 LADOS están tensos; las 2 diagonales tienen holgura √2 − 1");
     for a in &active {
         assert_eq!(a.slack, 0.0, "el lado {:?} no está tenso EXACTAMENTE", a.leaves);
         assert_eq!(a.paper_distance, 1.0, "un lado del cuadrado mide 1");
@@ -674,11 +661,7 @@ fn the_problem_is_homogeneous_in_the_paper_size() {
 fn running_out_of_iterations_is_reported_as_data_and_the_result_is_still_feasible() {
     let tree = star_tree(5, 1.0);
     let paper = SquarePaper::new(1.0).unwrap();
-    let options = SearchOptions {
-        seed: 7,
-        restarts: 2,
-        max_iterations: 1,
-    };
+    let options = SearchOptions { seed: 7, restarts: 2, max_iterations: 1 };
     let packing = packing_search(&tree, &paper, &options).unwrap();
 
     assert_eq!(
@@ -697,10 +680,7 @@ fn a_finished_search_reports_that_it_stalled_locally_never_that_it_converged() {
     let tree = bird_base_tree();
     let paper = SquarePaper::new(1.0).unwrap();
     let packing = packing_search(&tree, &paper, &SearchOptions::default()).unwrap();
-    assert!(matches!(
-        packing.termination(),
-        SearchTermination::LocallyStalled { .. }
-    ));
+    assert!(matches!(packing.termination(), SearchTermination::LocallyStalled { .. }));
     assert_eq!(packing.restarts(), 32);
 }
 
@@ -717,11 +697,7 @@ fn the_deterministic_grid_start_alone_solves_the_bird_base_for_any_seed() {
     let tree = bird_base_tree();
     let paper = SquarePaper::new(1.0).unwrap();
     for seed in [0u64, 1, 42, u64::MAX] {
-        let options = SearchOptions {
-            seed,
-            restarts: 1,
-            max_iterations: 2000,
-        };
+        let options = SearchOptions { seed, restarts: 1, max_iterations: 2000 };
         let packing = packing_search(&tree, &paper, &options).unwrap();
         assert_eq!(
             packing.best_found_scale(),
@@ -752,11 +728,7 @@ fn different_seeds_may_explore_different_local_optima() {
     let paper = SquarePaper::new(1.0).unwrap();
     let mut scales = Vec::new();
     for seed in 0..6u64 {
-        let options = SearchOptions {
-            seed,
-            restarts: 6,
-            max_iterations: 400,
-        };
+        let options = SearchOptions { seed, restarts: 6, max_iterations: 400 };
         let packing = packing_search(&tree, &paper, &options).unwrap();
         assert_feasible(&tree, &paper, &packing);
         scales.push(packing.best_found_scale());
@@ -785,16 +757,12 @@ fn different_seeds_may_explore_different_local_optima() {
 #[test]
 fn relabeling_nodes_is_a_declared_limit_not_a_promise() {
     // Mismo árbol estrella descrito con dos etiquetados distintos del centro.
-    let centre_first = Tree::new(
-        5,
-        &[edge(0, 1, 1.0), edge(0, 2, 1.0), edge(0, 3, 1.0), edge(0, 4, 1.0)],
-    )
-    .unwrap();
-    let centre_last = Tree::new(
-        5,
-        &[edge(4, 0, 1.0), edge(4, 1, 1.0), edge(4, 2, 1.0), edge(4, 3, 1.0)],
-    )
-    .unwrap();
+    let centre_first =
+        Tree::new(5, &[edge(0, 1, 1.0), edge(0, 2, 1.0), edge(0, 3, 1.0), edge(0, 4, 1.0)])
+            .unwrap();
+    let centre_last =
+        Tree::new(5, &[edge(4, 0, 1.0), edge(4, 1, 1.0), edge(4, 2, 1.0), edge(4, 3, 1.0)])
+            .unwrap();
     assert_eq!(centre_first.leaves(), &[1, 2, 3, 4]);
     assert_eq!(centre_last.leaves(), &[0, 1, 2, 3]);
 
@@ -819,14 +787,8 @@ fn relabeling_nodes_is_a_declared_limit_not_a_promise() {
 /// función que reciba un `f64`.
 #[test]
 fn rejects_a_paper_with_non_positive_size() {
-    assert_eq!(
-        SquarePaper::new(0.0).unwrap_err(),
-        PackingError::NonPositivePaperSize(0.0)
-    );
-    assert_eq!(
-        SquarePaper::new(-3.0).unwrap_err(),
-        PackingError::NonPositivePaperSize(-3.0)
-    );
+    assert_eq!(SquarePaper::new(0.0).unwrap_err(), PackingError::NonPositivePaperSize(0.0));
+    assert_eq!(SquarePaper::new(-3.0).unwrap_err(), PackingError::NonPositivePaperSize(-3.0));
     assert!(SquarePaper::new(0.0)
         .unwrap_err()
         .to_string()
@@ -866,21 +828,10 @@ fn rejects_a_search_budget_that_cannot_produce_anything() {
     let tree = bird_base_tree();
     let paper = SquarePaper::new(1.0).unwrap();
 
-    let no_restarts = SearchOptions {
-        seed: 0,
-        restarts: 0,
-        max_iterations: 100,
-    };
-    assert_eq!(
-        packing_search(&tree, &paper, &no_restarts).unwrap_err(),
-        PackingError::NoRestarts
-    );
+    let no_restarts = SearchOptions { seed: 0, restarts: 0, max_iterations: 100 };
+    assert_eq!(packing_search(&tree, &paper, &no_restarts).unwrap_err(), PackingError::NoRestarts);
 
-    let no_iterations = SearchOptions {
-        seed: 0,
-        restarts: 4,
-        max_iterations: 0,
-    };
+    let no_iterations = SearchOptions { seed: 0, restarts: 4, max_iterations: 0 };
     assert_eq!(
         packing_search(&tree, &paper, &no_iterations).unwrap_err(),
         PackingError::NoIterations
@@ -899,19 +850,12 @@ fn rejects_a_tree_with_more_leaves_than_the_declared_bound() {
     let paper = SquarePaper::new(1.0).unwrap();
     assert_eq!(
         packing_search(&tree, &paper, &SearchOptions::default()).unwrap_err(),
-        PackingError::TooManyLeaves {
-            leaves: MAX_LEAVES + 1,
-            max: MAX_LEAVES,
-        }
+        PackingError::TooManyLeaves { leaves: MAX_LEAVES + 1, max: MAX_LEAVES }
     );
 
     // Y JUSTO en la cota se acepta: la frontera está declarada y es alcanzable.
     let at_bound = star_tree(MAX_LEAVES, 1.0);
-    let cheap = SearchOptions {
-        seed: 0,
-        restarts: 1,
-        max_iterations: 50,
-    };
+    let cheap = SearchOptions { seed: 0, restarts: 1, max_iterations: 50 };
     let packing = packing_search(&at_bound, &paper, &cheap).unwrap();
     assert_feasible(&at_bound, &paper, &packing);
 }

@@ -114,10 +114,7 @@ impl GrammarParams {
     /// dentro de rango); solo falla si la dimensión no es [`PARAM_DIM`].
     pub fn from_vector(v: &[f64]) -> Result<Self, GrammarError> {
         if v.len() != PARAM_DIM {
-            return Err(GrammarError::VectorDim {
-                got: v.len(),
-                expected: PARAM_DIM,
-            });
+            return Err(GrammarError::VectorDim { got: v.len(), expected: PARAM_DIM });
         }
         Ok(Self {
             n_cols_faces: decode_discrete(v[0], COLS_RANGE),
@@ -218,10 +215,7 @@ pub fn expand(params: &GrammarParams) -> Result<CreasePattern, GrammarError> {
             if !x.is_finite() || !y.is_finite() {
                 return Err(GrammarError::Degenerate("posición no finita"));
             }
-            vertices.push(Vertex {
-                position: Point2::new(x, y),
-                is_boundary,
-            });
+            vertices.push(Vertex { position: Point2::new(x, y), is_boundary });
         }
     }
 
@@ -290,9 +284,5 @@ pub fn expand(params: &GrammarParams) -> Result<CreasePattern, GrammarError> {
         }
     }
 
-    Ok(CreasePattern {
-        vertices,
-        creases,
-        faces,
-    })
+    Ok(CreasePattern { vertices, creases, faces })
 }

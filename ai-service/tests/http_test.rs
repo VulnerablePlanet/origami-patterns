@@ -58,12 +58,7 @@ fn infer_request(body: &str) -> Request<Body> {
 #[tokio::test]
 async fn health_returns_ok() {
     let response = test_app()
-        .oneshot(
-            Request::builder()
-                .uri("/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
         .await
         .unwrap();
 
@@ -74,10 +69,7 @@ async fn health_returns_ok() {
 
 #[tokio::test]
 async fn infer_returns_exactly_count_candidates_with_expected_dim() {
-    let response = test_app()
-        .oneshot(infer_request(r#"{"count":5,"seed":7}"#))
-        .await
-        .unwrap();
+    let response = test_app().oneshot(infer_request(r#"{"count":5,"seed":7}"#)).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::OK);
     let json = body_json(response).await;
@@ -91,16 +83,10 @@ async fn infer_returns_exactly_count_candidates_with_expected_dim() {
 
 #[tokio::test]
 async fn infer_is_deterministic_for_same_seed() {
-    let r1 = test_app()
-        .oneshot(infer_request(r#"{"count":5,"seed":7}"#))
-        .await
-        .unwrap();
+    let r1 = test_app().oneshot(infer_request(r#"{"count":5,"seed":7}"#)).await.unwrap();
     let j1 = body_json(r1).await;
 
-    let r2 = test_app()
-        .oneshot(infer_request(r#"{"count":5,"seed":7}"#))
-        .await
-        .unwrap();
+    let r2 = test_app().oneshot(infer_request(r#"{"count":5,"seed":7}"#)).await.unwrap();
     let j2 = body_json(r2).await;
 
     assert_eq!(j1, j2, "misma seed y count deben producir la misma salida");
@@ -109,10 +95,7 @@ async fn infer_is_deterministic_for_same_seed() {
 #[tokio::test]
 async fn infer_rejects_malformed_body() {
     // "count" debería ser un número, no una cadena: error de tipo en el JSON.
-    let response = test_app()
-        .oneshot(infer_request(r#"{"count":"x","seed":1}"#))
-        .await
-        .unwrap();
+    let response = test_app().oneshot(infer_request(r#"{"count":"x","seed":1}"#)).await.unwrap();
 
     assert!(
         response.status() == StatusCode::BAD_REQUEST
@@ -124,10 +107,7 @@ async fn infer_rejects_malformed_body() {
 
 #[tokio::test]
 async fn infer_rejects_excessive_count() {
-    let response = test_app()
-        .oneshot(infer_request(r#"{"count":100000,"seed":1}"#))
-        .await
-        .unwrap();
+    let response = test_app().oneshot(infer_request(r#"{"count":100000,"seed":1}"#)).await.unwrap();
 
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
@@ -178,9 +158,7 @@ async fn cors_preflight_is_allowed() {
 
     assert_eq!(response.status(), StatusCode::OK);
     assert!(
-        response
-            .headers()
-            .contains_key("access-control-allow-origin"),
+        response.headers().contains_key("access-control-allow-origin"),
         "el preflight debe responder con las cabeceras Access-Control-Allow-*"
     );
 }

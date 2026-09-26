@@ -102,11 +102,18 @@ impl std::fmt::Display for FaceError {
                 write!(f, "hacen falta al menos 3 vértices para que haya una cara, hay {n}")
             }
             FaceError::TooFewEdges(n) => {
-                write!(f, "hacen falta al menos 3 aristas distintas para que haya una cara, hay {n}")
+                write!(
+                    f,
+                    "hacen falta al menos 3 aristas distintas para que haya una cara, hay {n}"
+                )
             }
-            FaceError::UnknownVertex(v) => write!(f, "una arista referencia el vértice {v}, que no existe"),
+            FaceError::UnknownVertex(v) => {
+                write!(f, "una arista referencia el vértice {v}, que no existe")
+            }
             FaceError::SelfLoop(v) => write!(f, "el vértice {v} tiene una arista consigo mismo"),
-            FaceError::NonFiniteVertex(v) => write!(f, "el vértice {v} tiene coordenadas no finitas"),
+            FaceError::NonFiniteVertex(v) => {
+                write!(f, "el vértice {v} tiene coordenadas no finitas")
+            }
             FaceError::DuplicateVertex { a, b } => {
                 write!(f, "los vértices {a} y {b} ocupan la misma posición")
             }
@@ -627,14 +634,8 @@ mod tests {
     /// una está dentro de la otra.
     #[test]
     fn a_disconnected_graph_is_reported() {
-        let v = pts(&[
-            (0.0, 0.0),
-            (1.0, 0.0),
-            (0.0, 1.0),
-            (10.0, 10.0),
-            (11.0, 10.0),
-            (10.0, 11.0),
-        ]);
+        let v =
+            pts(&[(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (10.0, 10.0), (11.0, 10.0), (10.0, 11.0)]);
         let edges = [(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3)];
         assert_eq!(planar_faces(&v, &edges, 1e-9), Err(FaceError::Disconnected));
     }
@@ -661,10 +662,7 @@ mod tests {
         // Vértices de sobra pero aristas insuficientes: el error debe nombrar lo
         // que de verdad falta. Decir «faltan vértices» habiendo tres sería
         // mandar a quien depura en la dirección contraria.
-        assert_eq!(
-            planar_faces(&ok, &[(0, 1), (1, 2)], 1e-9),
-            Err(FaceError::TooFewEdges(2))
-        );
+        assert_eq!(planar_faces(&ok, &[(0, 1), (1, 2)], 1e-9), Err(FaceError::TooFewEdges(2)));
         assert_eq!(planar_faces(&ok, &[(0, 9)], 1e-9), Err(FaceError::UnknownVertex(9)));
         assert_eq!(planar_faces(&ok, &[(1, 1)], 1e-9), Err(FaceError::SelfLoop(1)));
         let nan = pts(&[(0.0, 0.0), (f64::NAN, 0.0), (0.0, 1.0)]);

@@ -115,10 +115,8 @@ mod platform {
         _mime: &str,
         content: &[u8],
     ) -> Result<bool, String> {
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(suggested)
-            .add_filter(ext, &[ext])
-            .save_file()
+        let Some(path) =
+            rfd::FileDialog::new().set_file_name(suggested).add_filter(ext, &[ext]).save_file()
         else {
             return Ok(false); // cancelado por el usuario: no es error
         };
@@ -584,9 +582,11 @@ fn parse_incoming(
             if !grid_notes.is_empty() {
                 let mut motivos: Vec<&str> = grid_notes
                     .iter()
-                    .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
-                        reason.as_str()
-                    })
+                    .map(
+                        |editor_core::grid_inference::GridNote::NoGridDetected {
+                             reason, ..
+                         }| { reason.as_str() },
+                    )
                     .collect();
                 motivos.sort_unstable();
                 motivos.dedup();
@@ -631,7 +631,11 @@ pub fn file_windows(
         egui::Window::new(title).open(&mut open).default_width(420.0).show(ctx, |ui| {
             ui.label("Pega aquí el contenido del archivo:");
             egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                ui.add(egui::TextEdit::multiline(&mut paste.text).desired_rows(8).desired_width(f32::INFINITY));
+                ui.add(
+                    egui::TextEdit::multiline(&mut paste.text)
+                        .desired_rows(8)
+                        .desired_width(f32::INFINITY),
+                );
             });
             if let Some(e) = &paste.error {
                 ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
@@ -639,7 +643,15 @@ pub fn file_windows(
             if ui.button("Cargar").clicked() {
                 match parse_incoming(&paste.text, paste.kind) {
                     Ok((doc, prefs, note)) => {
-                        adopt_document(doc, prefs, &mut document, &mut history, &mut selection, &mut view, &mut feedback);
+                        adopt_document(
+                            doc,
+                            prefs,
+                            &mut document,
+                            &mut history,
+                            &mut selection,
+                            &mut view,
+                            &mut feedback,
+                        );
                         status.0 = Some(loaded_message(note));
                         paste.open = false;
                         paste.text.clear();
@@ -665,8 +677,17 @@ pub fn file_windows(
                     if ui.button("Recuperar").clicked() {
                         match formats::project::load_project(&json) {
                             Ok(file) => {
-                                adopt_document(file.document, file.view, &mut document, &mut history, &mut selection, &mut view, &mut feedback);
-                                status.0 = Some("sesión recuperada (tecla E para editarla)".to_string());
+                                adopt_document(
+                                    file.document,
+                                    file.view,
+                                    &mut document,
+                                    &mut history,
+                                    &mut selection,
+                                    &mut view,
+                                    &mut feedback,
+                                );
+                                status.0 =
+                                    Some("sesión recuperada (tecla E para editarla)".to_string());
                             }
                             Err(e) => status.0 = Some(format!("autoguardado ilegible: {e}")),
                         }
@@ -686,9 +707,8 @@ pub fn file_windows(
 /// restaura en silencio; un autosave del documento vacío no molesta).
 pub fn check_recovery_on_startup(mut recovery: ResMut<RecoveryRes>) {
     if let Some(json) = platform::autosave_read() {
-        let is_meaningful = formats::project::load_project(&json)
-            .map(|f| !f.document.is_empty())
-            .unwrap_or(false);
+        let is_meaningful =
+            formats::project::load_project(&json).map(|f| !f.document.is_empty()).unwrap_or(false);
         if is_meaningful {
             recovery.0 = Some(json);
         }
@@ -714,7 +734,8 @@ pub fn autosave_tick(
     let json = formats::project::save_project(
         "autosave",
         &document.0,
-        view.0.map(|v| formats::project::ViewPrefs { center: v.center, half_extent: v.half_extent }),
+        view.0
+            .map(|v| formats::project::ViewPrefs { center: v.center, half_extent: v.half_extent }),
     );
     platform::autosave_write(&json);
     autosave.last_saved = Some(document.0.clone());
@@ -774,10 +795,15 @@ mod tests {
     /// que reconoce FOLD por contenido reconoce `.cp` por contenido.
     #[test]
     fn pegar_cp_sin_fichero_se_reconoce_por_contenido() {
-        let cp_text = "1 0.0 0.0 1.0 0.0\n1 1.0 0.0 1.0 1.0\n1 1.0 1.0 0.0 1.0\n1 0.0 1.0 0.0 0.0\n";
+        let cp_text =
+            "1 0.0 0.0 1.0 0.0\n1 1.0 0.0 1.0 1.0\n1 1.0 1.0 0.0 1.0\n1 0.0 1.0 0.0 0.0\n";
         let (doc, _prefs, _note) = parse_incoming(cp_text, IncomingKind::Pattern)
             .expect(".cp sin fichero ni extensión, reconocido por el primer token entero");
-        assert_eq!(doc.paper_extent(), (1.0, 1.0), "el contorno Border del .cp es el papel importado");
+        assert_eq!(
+            doc.paper_extent(),
+            (1.0, 1.0),
+            "el contorno Border del .cp es el papel importado"
+        );
     }
 
     /// GARANTIZA (tarea 5.6, Decisión 3 del diseño): la rejilla del
