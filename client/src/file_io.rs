@@ -363,7 +363,7 @@ pub fn handle_file_actions(
             // olfateo del contenido decide después cuál de las dos es.
             let (filter_name, exts): (&str, &[&str]) = match kind {
                 IncomingKind::Project => ("origami", &["origami"]),
-                IncomingKind::Pattern => ("patrón", &["fold", "cp"]),
+                IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg"]),
             };
             match platform::open_text(filter_name, exts) {
                 Ok(Some(text)) => match parse_incoming(&text, kind) {
@@ -407,27 +407,33 @@ pub fn handle_file_actions(
 enum SniffedFormat {
     Fold,
     Cp,
+    Svg,
 }
 
-/// Olfatea el contenido de un patrón (spec `pattern-import`, requirement
-/// "despacho por contenido, no por extensión"): primer carácter no blanco
-/// `{` → FOLD (JSON); si no, el primer token de la primera línea no vacía es
-/// un entero de UN dígito (0-9, el rango completo de `OriLine.Type` en
-/// ORIPA — el tipo siempre va primero en una línea `.cp`) → `.cp`. `None` si
-/// no encaja ninguno de los dos: el llamador decide qué hacer con un
-/// contenido que no se reconoce, en vez de que esta función adivine.
+/// Que formato es, MIRANDO EL CONTENIDO. Es lo unico que puede decidir en el
+/// pegado de wasm, donde no hay nombre de fichero, y por eso manda sobre la
+/// extension tambien cuando la hay: un `.fold` renombrado a `.cp` sigue siendo
+/// un FOLD.
+///
+/// - `<` es XML: un SVG (o un `<?xml ...?>` delante, que empieza igual).
+/// - `{` es JSON: un FOLD.
+/// - un entero pequeno de primer token es un `.cp` de ORIPA (sus codigos de
+///   tipo de linea van de 0 a 9).
 fn sniff_format(text: &str) -> Option<SniffedFormat> {
     let trimmed = text.trim_start();
-    match trimmed.chars().next()? {
-        '{' => Some(SniffedFormat::Fold),
-        _ => trimmed
-            .split_whitespace()
-            .next()?
-            .parse::<i64>()
-            .ok()
-            .filter(|code| (0..=9).contains(code))
-            .map(|_| SniffedFormat::Cp),
+    if trimmed.starts_with("<") {
+        return Some(SniffedFormat::Svg);
     }
+    if trimmed.starts_with("{") {
+        return Some(SniffedFormat::Fold);
+    }
+    trimmed
+        .split_whitespace()
+        .next()?
+        .parse::<i64>()
+        .ok()
+        .filter(|code| (0..=9).contains(code))
+        .map(|_| SniffedFormat::Cp)
 }
 
 /// Mensaje de estado tras cargar un documento (Decisión 5.1 del diseño): una
@@ -487,6 +493,26 @@ fn parse_incoming(
                 // parser es tolerante LÍNEA A LÍNEA (spec `pattern-import`)
                 // y reportará cada una rota, en vez de rechazar el fichero
                 // entero por un olfateo dudoso.
+                Some(SniffedFormat::Svg) => {
+                    let out = formats::svg_import::parse(text).map_err(|e| e.to_string())?;
+                    for n in &out.notes {
+                        avisos.push(match n {
+                            formats::svg_import::SvgNote::CurvedPath { command } => format!(
+                                "un path con curvas (comando {command}) se descarto entero: el motor no pliega curvas"
+                            ),
+                            formats::svg_import::SvgNote::UnknownStroke { color } => {
+                                format!("trazos de color no reconocido ignorados ({color})")
+                            }
+                            formats::svg_import::SvgNote::UnsupportedStroke { color } => {
+                                format!("trazos fuera de alcance ignorados ({color}): cortes y pliegues libres")
+                            }
+                            formats::svg_import::SvgNote::UnsupportedTransform { name } => {
+                                format!("transformacion no soportada ({name}): la geometria puede entrar desplazada")
+                            }
+                        });
+                    }
+                    out.cp
+                }
                 Some(SniffedFormat::Cp) | None => {
                     let out = formats::cp::parse(text);
                     let rotas = out
@@ -825,6 +851,39 @@ mod tests {
             "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
              cualquier documento previo abierto en el editor"
         );
+    }
+
+    /// GARANTIZA que un SVG se reconoce por CONTENIDO y entra como patron
+    /// editable. En el pegado de wasm no hay nombre de fichero, asi que la
+    /// extension no existe: el olfateo es lo unico que puede decidir.
+    #[test]
+    fn pegar_svg_sin_fichero_se_reconoce_por_contenido() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="black"/>
+            <line x1="2" y1="0" x2="2" y2="4" stroke="#ff0000"/>
+        </svg>"##;
+        let (doc, _prefs, _note) =
+            parse_incoming(svg, IncomingKind::Pattern).expect("un SVG pegado entra como patron");
+        assert_eq!(doc.paper_extent(), (4.0, 4.0), "el poligono negro es el papel");
+        let cp = doc.to_crease_pattern().expect("el documento planariza");
+        assert!(
+            cp.creases.iter().any(|c| c.assignment == engine::cp::CreaseAssignment::Mountain),
+            "la recta roja llega como montana"
+        );
+    }
+
+    /// GARANTIZA que los avisos del importador de SVG tampoco se tragan: una
+    /// curva descarta su path y el usuario tiene que ENTERARSE, o creera que
+    /// el patron entro completo.
+    #[test]
+    fn los_avisos_del_svg_llegan_a_la_barra_de_estado() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="black"/>
+            <path d="M 0 0 C 1 1 2 2 3 0" stroke="#ff0000"/>
+        </svg>"##;
+        let (_doc, _prefs, note) = parse_incoming(svg, IncomingKind::Pattern).expect("entra");
+        let n = note.expect("hay avisos que dar");
+        assert!(n.contains("curva"), "la curva descartada se dice: {n}");
     }
 
     /// GARANTIZA que NINGÚN aviso del import se traga por el camino. Las
