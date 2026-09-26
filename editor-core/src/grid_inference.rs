@@ -353,4 +353,32 @@ mod tests {
             "la nota debe explicar el desbordamiento del m.c.m.: {notes:?}"
         );
     }
+
+    /// GARANTIZA el caso POSITIVO de la familia diagonal, que ningún test
+    /// ejercitaba: todos pasaban `segments` vacíos, y el único camino que la
+    /// tocaba (en `client`) solo probaba que NO sale.
+    ///
+    /// Cada pliegue deja una HUELLA distinta en el m.c.m., para que el test
+    /// distinga QUÉ se rompió y no solo que algo cambió:
+    /// - +1 por el origen → 1; +1 a 1/4 → 4; −1 a 1/3 → 3. Esperado: 12.
+    /// - sin la detección de −1 saldría 4; sin la de +1, 3.
+    /// - el señuelo de pendiente 1/2 caería en 1/5 si el filtro de pendiente
+    ///   dejara pasar cualquier recta: saldría 60.
+    #[test]
+    fn pliegues_a_45_grados_dan_rejilla_diagonal() {
+        let paper_extent = (1.0, 1.0);
+        let segments: [Seg; 4] = [
+            ((0.0, 0.0), (1.0, 1.0)),             // +1, desplazamiento x-y = 0
+            ((0.25, 0.0), (1.0, 0.75)),           // +1, desplazamiento 1/4
+            ((1.0 / 3.0, 0.0), (0.0, 1.0 / 3.0)), // -1, desplazamiento x+y = 1/3
+            ((0.2, 0.0), (1.0, 0.4)),             // pendiente 1/2: señuelo, no es diagonal
+        ];
+        let vertices = [(0.0, 0.0), (1.0, 1.0)];
+        let (families, notes) = infer_grid_families(paper_extent, &vertices, &segments);
+        assert_eq!(families.diag45, 12, "m.c.m.(1, 4, 3) = 12; el señuelo no cuenta");
+        assert!(
+            !notes.iter().any(|GridNote::NoGridDetected { axis, .. }| *axis == GridAxis::Diag45),
+            "la diagonal SÍ se detectó: no hay nota de que falte: {notes:?}"
+        );
+    }
 }

@@ -597,4 +597,23 @@ mod tests {
         assert!(matches!(from_fold(bad_coord), Err(FoldError::BadCoordinate { vertex: 0 })));
         assert!(matches!(from_fold("no json"), Err(FoldError::Json(_))));
     }
+
+    /// GARANTIZA el caso PARCIAL de `edges_assignment`, distinto del ausente
+    /// que ya se probaba: la spec lo trata como escenario propio. Un array
+    /// MÁS CORTO que `edges_vertices` asigna lo que trae y completa el resto
+    /// como "U" → `Flat`, sin rechazar el archivo ni desplazar asignaciones.
+    #[test]
+    fn edges_assignment_parcial_completa_con_flat() {
+        let json = r#"{
+            "vertices_coords": [[0,0],[1,0],[1,1],[0,1]],
+            "edges_vertices": [[0,1],[1,2],[2,3],[3,0]],
+            "edges_assignment": ["M","V"]
+        }"#;
+        let cp = from_fold(json).expect("un edges_assignment más corto no rechaza el archivo").cp;
+        assert_eq!(cp.creases.len(), 4);
+        assert_eq!(cp.creases[0].assignment, CreaseAssignment::Mountain);
+        assert_eq!(cp.creases[1].assignment, CreaseAssignment::Valley);
+        assert_eq!(cp.creases[2].assignment, CreaseAssignment::Flat, "sin asignación: U -> Flat");
+        assert_eq!(cp.creases[3].assignment, CreaseAssignment::Flat, "sin asignación: U -> Flat");
+    }
 }

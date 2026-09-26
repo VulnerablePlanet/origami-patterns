@@ -101,7 +101,7 @@ pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use editor_core::document::{EditorDocument, GuideAxis};
+    use editor_core::document::{EditorDocument, GridFamilies, GridSpec, GuideAxis};
     use engine::planar::SegmentAssignment;
 
     fn rich_document() -> EditorDocument {
@@ -179,5 +179,46 @@ mod tests {
         assert_eq!(a.vertices.len(), b.vertices.len());
         assert_eq!(a.creases.len(), b.creases.len());
         assert_eq!(a.faces.len(), b.faces.len());
+    }
+
+    /// GARANTIZA la compatibilidad hacia atrás que la spec `grid-inference`
+    /// llama «no negociable», por el camino REAL: JSON → `load_project`. Todo
+    /// proyecto guardado desde 7.1 lleva `"grid":{0,0,0}` en disco —el
+    /// documento no usa `skip_serializing_if`— queriendo decir «heredar», y
+    /// ninguno lleva `grid_off`, que es posterior. Si alguien le quita el
+    /// `#[serde(default)]` a `grid_off`, o reinterpreta la clave `grid`, esos
+    /// archivos dejan de abrir o abren con otra rejilla: este test lo caza.
+    #[test]
+    fn un_origami_anterior_a_grid_off_abre_heredando_la_rejilla() {
+        let d = EditorDocument::new(2.0, 16).unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&save_project("viejo", &d, None)).unwrap();
+        let doc = v["document"].as_object_mut().expect("el documento es un objeto JSON");
+        assert!(
+            doc.remove("grid_off").is_some(),
+            "el fixture parte de un archivo que SÍ la llevaba"
+        );
+        assert_eq!(
+            doc["grid"],
+            serde_json::json!({ "vertical": 0, "horizontal": 0, "diag45": 0 }),
+            "así es como viaja en disco la rejilla «sin especificar» desde 7.1"
+        );
+
+        let viejo = load_project(&serde_json::to_string(&v).unwrap())
+            .expect("un proyecto anterior a `grid_off` abre, y pasa `check_integrity`");
+        assert_eq!(viejo.document.grid_spec(), GridSpec::Inherit, "sin `grid_off`, HEREDA");
+        assert_eq!(viejo.document.grid_families(), GridFamilies::uniform(16));
+    }
+
+    /// GARANTIZA que la rejilla APAGADA sobrevive a guardar y cargar. Sin él,
+    /// un `grid_off` que dejara de serializarse pasaría desapercibido: el
+    /// documento volvería como `Inherit` y nadie lo notaría hasta ver una
+    /// rejilla que se había quitado a propósito.
+    #[test]
+    fn apagada_se_guarda_y_vuelve_apagada() {
+        let mut d = EditorDocument::new(2.0, 16).unwrap();
+        d.set_grid_spec(GridSpec::Off);
+        let loaded = load_project(&save_project("apagada", &d, None)).expect("carga");
+        assert_eq!(loaded.document.grid_spec(), GridSpec::Off);
     }
 }
