@@ -1,7 +1,7 @@
 //! Import SVG → `CreasePattern` (alcance MINIMO UTIL, decidido con el
-//! usuario): rectas y color de trazo. Cierra el circulo del export de
-//! [`crate::svg`] y abre la puerta a los patrones dibujados en Inkscape o
-//! Illustrator.
+//! usuario): rectas, color de trazo y transformaciones. Cierra el circulo del
+//! export de [`crate::svg`] y abre la puerta a los patrones dibujados en
+//! Inkscape o Illustrator.
 //!
 //! ## Limites DECLARADOS
 //!
@@ -9,18 +9,19 @@
 //!   proyecto, y aplanarla en silencio inventaria geometria. Se reporta, y el
 //!   `path` que la contiene se descarta ENTERO: media geometria es peor que
 //!   ninguna, porque parece correcta.
-//! - **El eje `y` se INVIERTE.** En SVG crece hacia abajo y en el documento
-//!   hacia arriba ([`crate::svg`] emite un volteo al exportar); sin deshacerlo
-//!   el patron entraria REFLEJADO, que es un error dificil de ver y facil de
-//!   creerse.
+//! - **El eje `y` se INVIERTE**, y DESPUES de transformar. En SVG crece hacia
+//!   abajo y en el documento hacia arriba ([`crate::svg`] emite un volteo al
+//!   exportar); sin deshacerlo el patron entraria REFLEJADO, que es un error
+//!   dificil de ver y facil de creerse.
+//! - **`transform`: `translate`, `scale`, `matrix` y `rotate`**, compuestos
+//!   desde la raiz. `skewX`/`skewY` se reportan: son afines validas, pero nadie
+//!   dibuja un patron con cizalla a proposito y preferimos decirlo a aplicarlo
+//!   sin que se vea.
 //! - **El verde (corte) y el magenta (libre) de Origami Simulator NO se
 //!   soportan**, se reportan. `CreaseAssignment::Cut` exige que sus dos
 //!   extremos sean de frontera (`bar_hinge` rechaza lo contrario), y un corte
 //!   suelto de un SVG cualquiera produciria un patron invalido. Antes decirlo
 //!   que colar geometria que revienta aguas abajo.
-//! - **Las transformaciones (`transform`) todavia NO se aplican.** Un SVG con
-//!   grupos transformados entra desplazado. Es el siguiente tramo; hasta
-//!   entonces el limite se declara aqui y no se disimula.
 //! - **Una imagen incrustada no es un patron.** Ahi no hay geometria que leer,
 //!   solo pixeles: convertir la foto de un patron en pliegues es deteccion de
 //!   lineas, otro problema.
@@ -57,6 +58,8 @@ pub enum SvgNote {
     UnsupportedStroke { color: String },
     /// Un `path` con comandos de CURVA (`C S Q T A`). Se descarta entero.
     CurvedPath { command: char },
+    /// Una funcion de `transform` fuera de alcance (`skewX`, `skewY`).
+    UnsupportedTransform { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -84,6 +87,39 @@ impl std::fmt::Display for SvgError {
 pub struct SvgOutcome {
     pub cp: CreasePattern,
     pub notes: Vec<SvgNote>,
+}
+
+/// Matriz afin de SVG `[[a c e], [b d f], [0 0 1]]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Affine {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+impl Affine {
+    const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+
+    /// `self` aplicada DESPUES de `inner`: el grupo de fuera transforma lo que
+    /// el de dentro ya coloco. Es el orden de SVG, y equivocarlo desplaza el
+    /// patron de forma plausible pero incorrecta.
+    fn compose(self, inner: Affine) -> Affine {
+        Affine {
+            a: self.a * inner.a + self.c * inner.b,
+            b: self.b * inner.a + self.d * inner.b,
+            c: self.a * inner.c + self.c * inner.d,
+            d: self.b * inner.c + self.d * inner.d,
+            e: self.a * inner.e + self.c * inner.f + self.e,
+            f: self.b * inner.e + self.d * inner.f + self.f,
+        }
+    }
+
+    fn apply(self, p: (f64, f64)) -> (f64, f64) {
+        (self.a * p.0 + self.c * p.1 + self.e, self.b * p.0 + self.d * p.1 + self.f)
+    }
 }
 
 /// Lo que significa un color de trazo.
@@ -173,15 +209,87 @@ fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
     node.attribute(name)?.trim().parse().ok()
 }
 
-/// Los numeros de un `points` o un `d`, en orden. Separadores: espacios, comas
-/// y saltos de linea, que SVG admite mezclados.
+/// Los numeros de un `points`, un `d` o los argumentos de un `transform`, en
+/// orden. Separadores: espacios, comas y saltos de linea, que SVG admite
+/// mezclados.
 fn numbers(raw: &str) -> Vec<f64> {
     raw.split(|c: char| c.is_whitespace() || c == ',').filter_map(|t| t.parse().ok()).collect()
 }
 
+/// Un aviso por MOTIVO, no uno por segmento: cincuenta rectas grises son un
+/// aviso, no cincuenta lineas en la barra de estado.
+fn push_unique(notes: &mut Vec<SvgNote>, n: SvgNote) {
+    if !notes.contains(&n) {
+        notes.push(n);
+    }
+}
+
+/// Un `transform` como matriz. Las funciones se aplican de IZQUIERDA a DERECHA:
+/// la primera envuelve a las siguientes.
+fn parse_transform(raw: &str, notes: &mut Vec<SvgNote>) -> Affine {
+    let mut acc = Affine::IDENTITY;
+    let mut rest = raw;
+    while let Some(open) = rest.find('(') {
+        let name: String =
+            rest[..open].chars().filter(|c| c.is_ascii_alphabetic()).collect::<String>();
+        let Some(close) = rest[open..].find(')') else { break };
+        let args = numbers(&rest[open + 1..open + close]);
+        rest = &rest[open + close + 1..];
+        let m = match name.to_ascii_lowercase().as_str() {
+            "translate" => Affine {
+                e: *args.first().unwrap_or(&0.0),
+                f: *args.get(1).unwrap_or(&0.0),
+                ..Affine::IDENTITY
+            },
+            "scale" => {
+                let sx = *args.first().unwrap_or(&1.0);
+                // `scale(s)` con un solo argumento escala los DOS ejes.
+                Affine { a: sx, d: *args.get(1).unwrap_or(&sx), ..Affine::IDENTITY }
+            }
+            "matrix" if args.len() == 6 => {
+                Affine { a: args[0], b: args[1], c: args[2], d: args[3], e: args[4], f: args[5] }
+            }
+            "rotate" => {
+                let (sin, cos) = args.first().unwrap_or(&0.0).to_radians().sin_cos();
+                let r = Affine { a: cos, b: sin, c: -sin, d: cos, ..Affine::IDENTITY };
+                // `rotate(deg cx cy)` gira alrededor de un centro: trasladar,
+                // girar y volver.
+                match (args.get(1), args.get(2)) {
+                    (Some(&cx), Some(&cy)) => Affine { e: cx, f: cy, ..Affine::IDENTITY }
+                        .compose(r)
+                        .compose(Affine { e: -cx, f: -cy, ..Affine::IDENTITY }),
+                    _ => r,
+                }
+            }
+            "" => continue,
+            other => {
+                push_unique(notes, SvgNote::UnsupportedTransform { name: other.to_string() });
+                continue;
+            }
+        };
+        acc = acc.compose(m);
+    }
+    acc
+}
+
+/// La transformacion EFECTIVA de un nodo: el producto desde la raiz hacia
+/// dentro. Sin esto un SVG con grupos entra DESPLAZADO — el fallo clasico de
+/// los importadores ingenuos, porque el patron parece plegable y no lo es.
+fn effective_transform(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Affine {
+    let mut chain: Vec<roxmltree::Node> = node.ancestors().collect();
+    chain.reverse(); // de la raiz al nodo
+    let mut acc = Affine::IDENTITY;
+    for n in chain {
+        if let Some(raw) = n.attribute("transform") {
+            acc = acc.compose(parse_transform(raw, notes));
+        }
+    }
+    acc
+}
+
 /// Encadena puntos en rectas consecutivas. `close` une el ultimo con el primero
 /// (poligono, `rect`).
-fn chain(points: &[(f64, f64)], close: bool) -> Vec<Straight> {
+fn chain_points(points: &[(f64, f64)], close: bool) -> Vec<Straight> {
     let mut out: Vec<Straight> = points.windows(2).map(|w| (w[0], w[1])).collect();
     if close && points.len() > 2 {
         out.push((points[points.len() - 1], points[0]));
@@ -268,14 +376,6 @@ fn path_segments(d: &str) -> Result<Vec<Straight>, char> {
     Ok(segs)
 }
 
-/// Un aviso por MOTIVO, no uno por segmento: cincuenta rectas grises son un
-/// aviso, no cincuenta lineas en la barra de estado.
-fn push_unique(notes: &mut Vec<SvgNote>, n: SvgNote) {
-    if !notes.contains(&n) {
-        notes.push(n);
-    }
-}
-
 /// La geometria RECTA de un elemento, si es una forma que sepamos leer.
 fn geometry_of(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Option<Vec<Straight>> {
     match node.tag_name().name() {
@@ -289,13 +389,13 @@ fn geometry_of(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Option<Vec<St
                 .chunks_exact(2)
                 .map(|c| (c[0], c[1]))
                 .collect();
-            Some(chain(&pts, node.tag_name().name() == "polygon"))
+            Some(chain_points(&pts, node.tag_name().name() == "polygon"))
         }
         // `rect` es como Inkscape dibuja el contorno del papel.
         "rect" => {
             let (x, y) = (num(node, "x")?, num(node, "y")?);
             let (w, h) = (num(node, "width")?, num(node, "height")?);
-            Some(chain(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true))
+            Some(chain_points(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true))
         }
         "path" => match path_segments(node.attribute("d").unwrap_or_default()) {
             Ok(segs) => Some(segs),
@@ -325,8 +425,11 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         let Some(raw) = stroke_of(node) else { continue };
         match meaning_of(&raw) {
             Some(Meaning::Assignment(a)) => {
-                // El eje `y` se invierte: en SVG crece hacia abajo (ver el modulo).
+                let t = effective_transform(node, &mut notes);
                 for (p, q) in geom {
+                    // Transformar PRIMERO y voltear el eje `y` DESPUES: la
+                    // matriz esta en coordenadas de SVG (ver el modulo).
+                    let (p, q) = (t.apply(p), t.apply(q));
                     segments.push(((p.0, -p.1), (q.0, -q.1), a));
                 }
             }
@@ -371,6 +474,41 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA que las transformaciones ANIDADAS se aplican, y en el orden
+    /// correcto: el grupo de fuera desplaza lo que el de dentro ya escalo. Sin
+    /// esto un SVG con grupos entra DESPLAZADO, y es el fallo clasico de los
+    /// importadores ingenuos: el patron parece plegable y no lo es.
+    #[test]
+    fn las_transformaciones_anidadas_se_aplican() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <g transform="translate(10 0)">
+                <g transform="scale(2)">
+                    <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+                </g>
+            </g>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        let c = &out.cp.creases[0];
+        let mut xs = [out.cp.vertices[c.v0].position.x, out.cp.vertices[c.v1].position.x];
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs, [10.0, 12.0], "scale(2) y luego translate(10): de x=10 a x=12");
+
+        let con_matriz = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <g transform="matrix(1 0 0 1 5 5)">
+                <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+            </g>
+        </svg>"##;
+        let out = parse(con_matriz).expect("importa");
+        let c = &out.cp.creases[0];
+        let mut xs = [out.cp.vertices[c.v0].position.x, out.cp.vertices[c.v1].position.x];
+        xs.sort_by(f64::total_cmp);
+        assert_eq!(xs, [5.0, 6.0], "matrix con desplazamiento e=5");
+        assert_eq!(
+            out.cp.vertices[c.v0].position.y, -5.0,
+            "la y se invierte DESPUES de transformar, no antes"
+        );
+    }
 
     /// GARANTIZA que una polilinea y un poligono se leen como sus rectas, y que
     /// el poligono CIERRA (su ultimo lado vuelve al primer punto): es como se
