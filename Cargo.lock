@@ -2895,6 +2895,7 @@ dependencies = [
  "editor-core",
  "engine",
  "nalgebra",
+ "png",
  "roxmltree 0.21.1",
  "serde",
  "serde_json",
