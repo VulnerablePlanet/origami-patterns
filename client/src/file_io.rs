@@ -509,6 +509,9 @@ fn parse_incoming(
                             formats::svg_import::SvgNote::UnsupportedTransform { name } => {
                                 format!("transformacion no soportada ({name}): la geometria puede entrar desplazada")
                             }
+                            formats::svg_import::SvgNote::AllBlack => {
+                                "todo el patron viene en negro: no se distinguen montanas de valles (perfil de Impresion)".to_string()
+                            }
                         });
                     }
                     out.cp

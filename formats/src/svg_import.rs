@@ -60,6 +60,11 @@ pub enum SvgNote {
     CurvedPath { command: char },
     /// Una funcion de `transform` fuera de alcance (`skewX`, `skewY`).
     UnsupportedTransform { name: String },
+    /// Ni una montana ni un valle: todo el patron entro como borde. Es lo que
+    /// pasa al releer un export del perfil de IMPRESION, que pinta los dos
+    /// tipos de pliegue en negro y los distingue por el guion, no por el color.
+    /// El importador no puede adivinar cual era cual, pero si puede decirlo.
+    AllBlack,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -444,6 +449,10 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         return Err(SvgError::NoSegments);
     }
 
+    if segments.iter().all(|(_, _, a)| matches!(a, CreaseAssignment::Border)) {
+        push_unique(&mut notes, SvgNote::AllBlack);
+    }
+
     // Vertices unicos por posicion cuantizada: dos rectas que se tocan deben
     // COMPARTIR el vertice, o el patron llega desconectado al editor.
     let mut index: HashMap<(i64, i64), usize> = HashMap::new();
@@ -474,6 +483,46 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA EL CIRCULO: lo que exporta [`crate::svg`] vuelve a entrar con
+    /// las mismas asignaciones. No es una prueba de cortesia — el export emite
+    /// un `transform` de volteo, asi que este es el caso real que obliga a
+    /// aplicar transformaciones, y el color que escribe es el de la leyenda de
+    /// ORIPA, no el puro de Origami Simulator.
+    #[test]
+    fn lo_que_exporta_este_proyecto_vuelve_a_entrar() {
+        use editor_core::document::EditorDocument;
+        use engine::planar::SegmentAssignment;
+
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.add_crease((0.5, 0.0), (0.5, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+
+        let out = parse(&crate::svg::to_svg(&d)).expect("el SVG que exportamos re-entra");
+        let cuenta =
+            |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
+        assert_eq!(cuenta(CreaseAssignment::Mountain), 1, "la montana vuelve como montana");
+        assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el valle vuelve como valle");
+        assert!(cuenta(CreaseAssignment::Border) >= 4, "y el contorno del papel tambien");
+    }
+
+    /// GARANTIZA que un patron TODO NEGRO se avisa. Es lo que exporta el perfil
+    /// de Impresion —montana solida y valle discontinuo, ambos negros— y al
+    /// releerlo los pliegues son indistinguibles: entrarian todos como borde.
+    /// El importador no puede adivinarlo, pero si puede DECIRLO.
+    #[test]
+    fn un_patron_todo_negro_se_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 2,0 2,2 0,2" stroke="#000000"/>
+            <line x1="1" y1="0" x2="1" y2="2" stroke="#000000"/>
+        </svg>"##;
+        let out = parse(svg).expect("entra");
+        assert!(
+            out.notes.iter().any(|n| matches!(n, SvgNote::AllBlack)),
+            "todo negro: los pliegues no se distinguen y hay que decirlo: {:?}",
+            out.notes
+        );
+    }
 
     /// GARANTIZA que las transformaciones ANIDADAS se aplican, y en el orden
     /// correcto: el grupo de fuera desplaza lo que el de dentro ya escalo. Sin
