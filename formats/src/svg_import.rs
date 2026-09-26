@@ -6,7 +6,9 @@
 //! ## Limites DECLARADOS
 //!
 //! - **Solo rectas.** Una curva Bezier no es un pliegue para el motor de este
-//!   proyecto, y aplanarla en silencio inventaria geometria. Se reporta.
+//!   proyecto, y aplanarla en silencio inventaria geometria. Se reporta, y el
+//!   `path` que la contiene se descarta ENTERO: media geometria es peor que
+//!   ninguna, porque parece correcta.
 //! - **El eje `y` se INVIERTE.** En SVG crece hacia abajo y en el documento
 //!   hacia arriba ([`crate::svg`] emite un volteo al exportar); sin deshacerlo
 //!   el patron entraria REFLEJADO, que es un error dificil de ver y facil de
@@ -16,6 +18,9 @@
 //!   extremos sean de frontera (`bar_hinge` rechaza lo contrario), y un corte
 //!   suelto de un SVG cualquiera produciria un patron invalido. Antes decirlo
 //!   que colar geometria que revienta aguas abajo.
+//! - **Las transformaciones (`transform`) todavia NO se aplican.** Un SVG con
+//!   grupos transformados entra desplazado. Es el siguiente tramo; hasta
+//!   entonces el limite se declara aqui y no se disimula.
 //! - **Una imagen incrustada no es un patron.** Ahi no hay geometria que leer,
 //!   solo pixeles: convertir la foto de un patron en pliegues es deteccion de
 //!   lineas, otro problema.
@@ -33,6 +38,13 @@ use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
 /// comparacion exacta este importador rechazaria sus propios ficheros.
 pub const COLOR_TOLERANCE: f64 = 0.35;
 
+/// Una recta: sus dos extremos. Alias para que las firmas no disparen
+/// `clippy::type_complexity` con la tupla de tuplas desnuda.
+type Straight = ((f64, f64), (f64, f64));
+
+/// Un segmento ya interpretado: sus dos extremos y lo que significa su trazo.
+type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
+
 /// Aviso no bloqueante del import: lo que el SVG traia y no se pudo usar.
 /// Nunca se calla — mismo criterio que el resto de los importadores.
 #[derive(Debug, Clone, PartialEq)]
@@ -43,6 +55,8 @@ pub enum SvgNote {
     /// Color reconocido de la leyenda pero fuera de alcance (verde = corte,
     /// magenta = libre). Ver los limites del modulo.
     UnsupportedStroke { color: String },
+    /// Un `path` con comandos de CURVA (`C S Q T A`). Se descarta entero.
+    CurvedPath { command: char },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -71,11 +85,6 @@ pub struct SvgOutcome {
     pub cp: CreasePattern,
     pub notes: Vec<SvgNote>,
 }
-
-/// Un segmento ya interpretado: sus dos extremos y lo que significa su trazo.
-/// Con la tupla desnuda en las firmas, `clippy::type_complexity` protesta — y
-/// con razon, porque la tupla no dice cual es cual.
-type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
 
 /// Lo que significa un color de trazo.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -164,11 +173,138 @@ fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
     node.attribute(name)?.trim().parse().ok()
 }
 
+/// Los numeros de un `points` o un `d`, en orden. Separadores: espacios, comas
+/// y saltos de linea, que SVG admite mezclados.
+fn numbers(raw: &str) -> Vec<f64> {
+    raw.split(|c: char| c.is_whitespace() || c == ',').filter_map(|t| t.parse().ok()).collect()
+}
+
+/// Encadena puntos en rectas consecutivas. `close` une el ultimo con el primero
+/// (poligono, `rect`).
+fn chain(points: &[(f64, f64)], close: bool) -> Vec<Straight> {
+    let mut out: Vec<Straight> = points.windows(2).map(|w| (w[0], w[1])).collect();
+    if close && points.len() > 2 {
+        out.push((points[points.len() - 1], points[0]));
+    }
+    out
+}
+
+/// Parte un `d` de `path` en grupos `(comando, argumentos)`.
+fn path_groups(d: &str) -> Vec<(char, Vec<f64>)> {
+    let mut groups: Vec<(char, Vec<f64>)> = Vec::new();
+    let mut current: Option<(char, String)> = None;
+    for ch in d.chars() {
+        if ch.is_ascii_alphabetic() {
+            if let Some((cmd, args)) = current.take() {
+                groups.push((cmd, numbers(&args)));
+            }
+            current = Some((ch, String::new()));
+        } else if let Some((_, args)) = current.as_mut() {
+            args.push(ch);
+        }
+    }
+    if let Some((cmd, args)) = current {
+        groups.push((cmd, numbers(&args)));
+    }
+    groups
+}
+
+/// Las rectas de un `d`, o el comando de CURVA que descarta el path entero.
+///
+/// Soporta `M L H V Z`, absolutos y relativos. Un par de coordenadas suelto
+/// tras una `M` es un `L` implicito: lo dice la spec de SVG y lo emiten los
+/// editores.
+fn path_segments(d: &str) -> Result<Vec<Straight>, char> {
+    let mut segs: Vec<Straight> = Vec::new();
+    let mut cur = (0.0_f64, 0.0_f64);
+    let mut start = cur;
+    for (cmd, args) in path_groups(d) {
+        let rel = cmd.is_lowercase();
+        match cmd.to_ascii_uppercase() {
+            'C' | 'S' | 'Q' | 'T' | 'A' => return Err(cmd),
+            'M' => {
+                for (i, pair) in args.chunks_exact(2).enumerate() {
+                    let p =
+                        if rel { (cur.0 + pair[0], cur.1 + pair[1]) } else { (pair[0], pair[1]) };
+                    if i == 0 {
+                        start = p;
+                    } else {
+                        segs.push((cur, p)); // par suelto tras M = L implicito
+                    }
+                    cur = p;
+                }
+            }
+            'L' => {
+                for pair in args.chunks_exact(2) {
+                    let p =
+                        if rel { (cur.0 + pair[0], cur.1 + pair[1]) } else { (pair[0], pair[1]) };
+                    segs.push((cur, p));
+                    cur = p;
+                }
+            }
+            'H' => {
+                for &a in &args {
+                    let p = if rel { (cur.0 + a, cur.1) } else { (a, cur.1) };
+                    segs.push((cur, p));
+                    cur = p;
+                }
+            }
+            'V' => {
+                for &a in &args {
+                    let p = if rel { (cur.0, cur.1 + a) } else { (cur.0, a) };
+                    segs.push((cur, p));
+                    cur = p;
+                }
+            }
+            'Z' => {
+                if cur != start {
+                    segs.push((cur, start));
+                }
+                cur = start;
+            }
+            _ => {}
+        }
+    }
+    Ok(segs)
+}
+
 /// Un aviso por MOTIVO, no uno por segmento: cincuenta rectas grises son un
 /// aviso, no cincuenta lineas en la barra de estado.
 fn push_unique(notes: &mut Vec<SvgNote>, n: SvgNote) {
     if !notes.contains(&n) {
         notes.push(n);
+    }
+}
+
+/// La geometria RECTA de un elemento, si es una forma que sepamos leer.
+fn geometry_of(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Option<Vec<Straight>> {
+    match node.tag_name().name() {
+        "line" => {
+            let (x1, y1) = (num(node, "x1")?, num(node, "y1")?);
+            let (x2, y2) = (num(node, "x2")?, num(node, "y2")?);
+            Some(vec![((x1, y1), (x2, y2))])
+        }
+        "polyline" | "polygon" => {
+            let pts: Vec<(f64, f64)> = numbers(node.attribute("points").unwrap_or_default())
+                .chunks_exact(2)
+                .map(|c| (c[0], c[1]))
+                .collect();
+            Some(chain(&pts, node.tag_name().name() == "polygon"))
+        }
+        // `rect` es como Inkscape dibuja el contorno del papel.
+        "rect" => {
+            let (x, y) = (num(node, "x")?, num(node, "y")?);
+            let (w, h) = (num(node, "width")?, num(node, "height")?);
+            Some(chain(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true))
+        }
+        "path" => match path_segments(node.attribute("d").unwrap_or_default()) {
+            Ok(segs) => Some(segs),
+            Err(command) => {
+                push_unique(notes, SvgNote::CurvedPath { command });
+                None
+            }
+        },
+        _ => None,
     }
 }
 
@@ -179,18 +315,21 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     let mut segments: Vec<ColoredSeg> = Vec::new();
 
     for node in doc.descendants().filter(|n| n.is_element()) {
-        if node.tag_name().name() != "line" {
+        // La GEOMETRIA primero: si el elemento no es una forma recta que
+        // sepamos leer, su color no se mira — asi un `<text>` gris no genera un
+        // aviso de trazo desconocido.
+        let Some(geom) = geometry_of(node, &mut notes) else { continue };
+        if geom.is_empty() {
             continue;
         }
-        let (Some(x1), Some(y1), Some(x2), Some(y2)) =
-            (num(node, "x1"), num(node, "y1"), num(node, "x2"), num(node, "y2"))
-        else {
-            continue;
-        };
         let Some(raw) = stroke_of(node) else { continue };
         match meaning_of(&raw) {
-            // El eje `y` se invierte: en SVG crece hacia abajo (ver el modulo).
-            Some(Meaning::Assignment(a)) => segments.push(((x1, -y1), (x2, -y2), a)),
+            Some(Meaning::Assignment(a)) => {
+                // El eje `y` se invierte: en SVG crece hacia abajo (ver el modulo).
+                for (p, q) in geom {
+                    segments.push(((p.0, -p.1), (q.0, -q.1), a));
+                }
+            }
             Some(Meaning::Unsupported) => {
                 push_unique(&mut notes, SvgNote::UnsupportedStroke { color: raw })
             }
@@ -232,6 +371,48 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA que una polilinea y un poligono se leen como sus rectas, y que
+    /// el poligono CIERRA (su ultimo lado vuelve al primer punto): es como se
+    /// dibuja el contorno del papel en cualquier editor vectorial.
+    #[test]
+    fn polilinea_y_poligono_se_leen_como_rectas() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polyline points="0,0 1,0 1,1" stroke="#0000ff"/>
+            <polygon points="0,0 2,0 2,2 0,2" stroke="black"/>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        let valles = out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley);
+        let bordes = out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border);
+        assert_eq!(valles.count(), 2, "la polilinea de 3 puntos son 2 rectas, no 3");
+        assert_eq!(bordes.count(), 4, "el poligono de 4 puntos CIERRA: 4 lados");
+    }
+
+    /// GARANTIZA que un `path` de tramos rectos se lee y que una CURVA se
+    /// reporta en vez de aplanarse en silencio. Aplanar una Bezier inventaria
+    /// pliegues que el autor no dibujo, y el motor de este proyecto no pliega
+    /// curvas.
+    #[test]
+    fn un_path_recto_se_lee_y_una_curva_se_reporta() {
+        let recto = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <path d="M 0 0 L 1 0 L 1 1 Z" stroke="#ff0000"/>
+        </svg>"##;
+        let out = parse(recto).expect("importa");
+        assert_eq!(out.cp.creases.len(), 3, "M-L-L-Z son 3 rectas (la Z cierra)");
+        assert!(out.notes.is_empty(), "sin curvas no hay nada que avisar: {:?}", out.notes);
+
+        let curvo = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <path d="M 0 0 L 1 0" stroke="#ff0000"/>
+            <path d="M 0 0 C 0.5 1 1 1 1 0" stroke="#ff0000"/>
+        </svg>"##;
+        let out = parse(curvo).expect("la recta entra aunque haya una curva");
+        assert_eq!(out.cp.creases.len(), 1, "solo la recta");
+        assert!(
+            out.notes.iter().any(|n| matches!(n, SvgNote::CurvedPath { .. })),
+            "la curva se DICE: {:?}",
+            out.notes
+        );
+    }
 
     /// GARANTIZA los DOS convenios de color por PROXIMIDAD, no por igualdad: el
     /// rojo puro `#ff0000` de Origami Simulator y el `#d94033` de la leyenda de
