@@ -96,22 +96,22 @@ pub struct SvgOutcome {
 
 /// Matriz afin de SVG `[[a c e], [b d f], [0 0 1]]`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Affine {
-    a: f64,
-    b: f64,
-    c: f64,
-    d: f64,
-    e: f64,
-    f: f64,
+pub(crate) struct Affine {
+    pub(crate) a: f64,
+    pub(crate) b: f64,
+    pub(crate) c: f64,
+    pub(crate) d: f64,
+    pub(crate) e: f64,
+    pub(crate) f: f64,
 }
 
 impl Affine {
-    const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
+    pub(crate) const IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 };
 
     /// `self` aplicada DESPUES de `inner`: el grupo de fuera transforma lo que
     /// el de dentro ya coloco. Es el orden de SVG, y equivocarlo desplaza el
     /// patron de forma plausible pero incorrecta.
-    fn compose(self, inner: Affine) -> Affine {
+    pub(crate) fn compose(self, inner: Affine) -> Affine {
         Affine {
             a: self.a * inner.a + self.c * inner.b,
             b: self.b * inner.a + self.d * inner.b,
@@ -122,7 +122,7 @@ impl Affine {
         }
     }
 
-    fn apply(self, p: (f64, f64)) -> (f64, f64) {
+    pub(crate) fn apply(self, p: (f64, f64)) -> (f64, f64) {
         (self.a * p.0 + self.c * p.1 + self.e, self.b * p.0 + self.d * p.1 + self.f)
     }
 }

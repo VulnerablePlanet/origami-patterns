@@ -368,7 +368,7 @@ pub fn handle_file_actions(
             // olfateo del contenido decide después cuál de las dos es.
             let (filter_name, exts): (&str, &[&str]) = match kind {
                 IncomingKind::Project => ("origami", &["origami"]),
-                IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg", "png"]),
+                IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg", "png", "pdf"]),
             };
             match platform::open_bytes(filter_name, exts) {
                 Ok(Some(bytes)) => match parse_incoming_bytes(&bytes, kind) {
@@ -650,6 +650,9 @@ fn document_from_pattern(
 /// caracteres: se reconoce por sus bytes.
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
+/// La firma de un PDF: `%PDF`.
+const PDF_MAGIC: [u8; 4] = [0x25, 0x50, 0x44, 0x46];
+
 /// La VIA BINARIA del import. Un PNG no es texto, asi que el archivo se lee
 /// siempre como BYTES y aqui se decide: firma de PNG al importador de imagenes,
 /// y si no, se interpreta como texto y sigue por el olfateo de siempre.
@@ -661,6 +664,28 @@ fn parse_incoming_bytes(
     bytes: &[u8],
     kind: IncomingKind,
 ) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
+    if bytes.starts_with(&PDF_MAGIC) {
+        let out = formats::pdf_import::parse_pdf(bytes).map_err(|e| e.to_string())?;
+        let avisos = out
+            .notes
+            .iter()
+            .map(|n| match n {
+                formats::pdf_import::PdfNote::CurvedPath => {
+                    "un trazo con curvas se descarto entero: el motor no pliega curvas".to_string()
+                }
+                formats::pdf_import::PdfNote::PrunedAnnotation { count } => format!(
+                    "{count} trazo(s) sueltos ignorados (firma, pie o anotacion, no son papel)"
+                ),
+                formats::pdf_import::PdfNote::BorderIgnored { count } => format!(
+                    "{count} trazo(s) negros cerrados ignorados: no envuelven al patron (un sello o un logotipo)"
+                ),
+                formats::pdf_import::PdfNote::HealedGaps { count } => format!(
+                    "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
+                ),
+            })
+            .collect();
+        return document_from_pattern(&out.cp, avisos);
+    }
     if bytes.starts_with(&PNG_MAGIC) {
         let out = formats::raster_import::parse_png(bytes).map_err(|e| e.to_string())?;
         let avisos = out

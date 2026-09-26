@@ -15,6 +15,10 @@
 //!   `Print` (todo negro, montaña sólida y valle discontinuo, que sobrevive a
 //!   una impresora B/N). Lo comparten SVG, PDF e imagen.
 //! - [`svg`] — export del patrón como SVG autocontenido.
+//! - [`pdf_import`] — la vuelta del PDF: el formato en que la comunidad
+//!   distribuye patrones de verdad (Lang publica SOLO PDF). Vectorial, asi que
+//!   la geometria es exacta; el GUION distingue montana de valle cuando el
+//!   color no cae en ninguna leyenda conocida.
 //! - [`raster_import`] — patrones RASTERIZADOS EN REJILLA (PNG): la rejilla
 //!   se detecta y cada arista se clasifica por el color de sus pixeles. NO es
 //!   un importador de imagenes cualquiera — ver sus limites.
@@ -33,6 +37,7 @@
 pub mod cp;
 pub mod fold;
 pub mod pdf;
+pub mod pdf_import;
 pub mod project;
 pub mod raster;
 pub mod raster_import;
