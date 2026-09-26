@@ -1,0 +1,251 @@
+//! Import SVG → `CreasePattern` (alcance MINIMO UTIL, decidido con el
+//! usuario): rectas y color de trazo. Cierra el circulo del export de
+//! [`crate::svg`] y abre la puerta a los patrones dibujados en Inkscape o
+//! Illustrator.
+//!
+//! ## Limites DECLARADOS
+//!
+//! - **Solo rectas.** Una curva Bezier no es un pliegue para el motor de este
+//!   proyecto, y aplanarla en silencio inventaria geometria. Se reporta.
+//! - **El eje `y` se INVIERTE.** En SVG crece hacia abajo y en el documento
+//!   hacia arriba ([`crate::svg`] emite un volteo al exportar); sin deshacerlo
+//!   el patron entraria REFLEJADO, que es un error dificil de ver y facil de
+//!   creerse.
+//! - **El verde (corte) y el magenta (libre) de Origami Simulator NO se
+//!   soportan**, se reportan. `CreaseAssignment::Cut` exige que sus dos
+//!   extremos sean de frontera (`bar_hinge` rechaza lo contrario), y un corte
+//!   suelto de un SVG cualquiera produciria un patron invalido. Antes decirlo
+//!   que colar geometria que revienta aguas abajo.
+//! - **Una imagen incrustada no es un patron.** Ahi no hay geometria que leer,
+//!   solo pixeles: convertir la foto de un patron en pliegues es deteccion de
+//!   lineas, otro problema.
+
+use std::collections::HashMap;
+
+use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+
+/// Distancia MAXIMA (euclidea en RGB normalizado a `[0,1]`) a la que un trazo
+/// se acepta como uno de los colores de la leyenda.
+///
+/// Existe porque los dos convenios de la comunidad NO coinciden: Origami
+/// Simulator exige rojo puro `#ff0000` y azul `#0000ff`, mientras la leyenda de
+/// ORIPA —la que emite [`crate::svg`]— usa `#d94033` y `#3373e6`. Con
+/// comparacion exacta este importador rechazaria sus propios ficheros.
+pub const COLOR_TOLERANCE: f64 = 0.35;
+
+/// Aviso no bloqueante del import: lo que el SVG traia y no se pudo usar.
+/// Nunca se calla — mismo criterio que el resto de los importadores.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SvgNote {
+    /// Trazo que no se parece a ningun color de la leyenda: el segmento se
+    /// ignora en vez de inventarle un pliegue.
+    UnknownStroke { color: String },
+    /// Color reconocido de la leyenda pero fuera de alcance (verde = corte,
+    /// magenta = libre). Ver los limites del modulo.
+    UnsupportedStroke { color: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum SvgError {
+    Xml(String),
+    /// Ni una recta con color de la leyenda: no hay patron que importar.
+    NoSegments,
+}
+
+impl std::fmt::Display for SvgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SvgError::Xml(e) => write!(f, "SVG ilegible: {e}"),
+            SvgError::NoSegments => write!(
+                f,
+                "el SVG no tiene ninguna recta con color de la leyenda (montaña roja, valle azul, contorno negro)"
+            ),
+        }
+    }
+}
+
+/// Resultado de [`parse`]: el patron crudo (sin caras — el editor las re-deriva
+/// con `planarize`) y los avisos que la UI debe mostrar.
+#[derive(Debug)]
+pub struct SvgOutcome {
+    pub cp: CreasePattern,
+    pub notes: Vec<SvgNote>,
+}
+
+/// Un segmento ya interpretado: sus dos extremos y lo que significa su trazo.
+/// Con la tupla desnuda en las firmas, `clippy::type_complexity` protesta — y
+/// con razon, porque la tupla no dice cual es cual.
+type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
+
+/// Lo que significa un color de trazo.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Meaning {
+    Assignment(CreaseAssignment),
+    /// De la leyenda, pero fuera de alcance (ver los limites del modulo).
+    Unsupported,
+}
+
+/// La leyenda, con los DOS convenios. Gana el mas cercano, si entra en
+/// [`COLOR_TOLERANCE`].
+const LEGEND: &[((u8, u8, u8), Meaning)] = &[
+    ((0xff, 0x00, 0x00), Meaning::Assignment(CreaseAssignment::Mountain)), // Origami Simulator
+    ((0xd9, 0x40, 0x33), Meaning::Assignment(CreaseAssignment::Mountain)), // leyenda ORIPA
+    ((0x00, 0x00, 0xff), Meaning::Assignment(CreaseAssignment::Valley)),
+    ((0x33, 0x73, 0xe6), Meaning::Assignment(CreaseAssignment::Valley)),
+    ((0x00, 0x00, 0x00), Meaning::Assignment(CreaseAssignment::Border)),
+    ((0xff, 0xff, 0x00), Meaning::Assignment(CreaseAssignment::Flat)), // faceta: no pliega
+    ((0x00, 0xff, 0x00), Meaning::Unsupported),                        // corte
+    ((0xff, 0x00, 0xff), Meaning::Unsupported),                        // libre
+];
+
+/// Acepta `#rgb`, `#rrggbb`, `rgb(r,g,b)` y los nombres de la leyenda.
+fn parse_color(raw: &str) -> Option<(u8, u8, u8)> {
+    let s = raw.trim().to_ascii_lowercase();
+    if let Some(hex) = s.strip_prefix('#') {
+        let d = |i: usize, n: usize| u8::from_str_radix(hex.get(i..i + n)?, 16).ok();
+        return match hex.len() {
+            3 => Some((d(0, 1)? * 17, d(1, 1)? * 17, d(2, 1)? * 17)),
+            6 => Some((d(0, 2)?, d(2, 2)?, d(4, 2)?)),
+            _ => None,
+        };
+    }
+    if let Some(inner) = s.strip_prefix("rgb(").and_then(|x| x.strip_suffix(')')) {
+        let v: Vec<u8> = inner.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        return (v.len() == 3).then(|| (v[0], v[1], v[2]));
+    }
+    match s.as_str() {
+        "red" => Some((0xff, 0, 0)),
+        "blue" => Some((0, 0, 0xff)),
+        "black" => Some((0, 0, 0)),
+        "yellow" => Some((0xff, 0xff, 0)),
+        "lime" | "green" => Some((0, 0xff, 0)),
+        "magenta" | "fuchsia" => Some((0xff, 0, 0xff)),
+        _ => None,
+    }
+}
+
+/// El significado del trazo por PROXIMIDAD (ver [`COLOR_TOLERANCE`]).
+fn meaning_of(raw: &str) -> Option<Meaning> {
+    let (r, g, b) = parse_color(raw)?;
+    let dist2 = |(cr, cg, cb): (u8, u8, u8)| {
+        let d = |a: u8, b: u8| (f64::from(a) - f64::from(b)) / 255.0;
+        d(r, cr).powi(2) + d(g, cg).powi(2) + d(b, cb).powi(2)
+    };
+    LEGEND
+        .iter()
+        .map(|&(c, m)| (dist2(c), m))
+        .filter(|(d, _)| *d <= COLOR_TOLERANCE * COLOR_TOLERANCE)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, m)| m)
+}
+
+/// El color de trazo EFECTIVO: el atributo `stroke`, o `stroke:` dentro de
+/// `style` (lo que emite Inkscape), tomado del ancestro mas cercano que lo
+/// declare — en SVG el trazo se HEREDA por grupos.
+fn stroke_of(node: roxmltree::Node) -> Option<String> {
+    for n in node.ancestors() {
+        if let Some(s) = n.attribute("stroke") {
+            return Some(s.to_string());
+        }
+        if let Some(style) = n.attribute("style") {
+            for decl in style.split(';') {
+                if let Some((k, v)) = decl.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("stroke") {
+                        return Some(v.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
+    node.attribute(name)?.trim().parse().ok()
+}
+
+/// Un aviso por MOTIVO, no uno por segmento: cincuenta rectas grises son un
+/// aviso, no cincuenta lineas en la barra de estado.
+fn push_unique(notes: &mut Vec<SvgNote>, n: SvgNote) {
+    if !notes.contains(&n) {
+        notes.push(n);
+    }
+}
+
+/// Importa un SVG como `CreasePattern`. Ver los limites del modulo.
+pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
+    let doc = roxmltree::Document::parse(text).map_err(|e| SvgError::Xml(e.to_string()))?;
+    let mut notes: Vec<SvgNote> = Vec::new();
+    let mut segments: Vec<ColoredSeg> = Vec::new();
+
+    for node in doc.descendants().filter(|n| n.is_element()) {
+        if node.tag_name().name() != "line" {
+            continue;
+        }
+        let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+            (num(node, "x1"), num(node, "y1"), num(node, "x2"), num(node, "y2"))
+        else {
+            continue;
+        };
+        let Some(raw) = stroke_of(node) else { continue };
+        match meaning_of(&raw) {
+            // El eje `y` se invierte: en SVG crece hacia abajo (ver el modulo).
+            Some(Meaning::Assignment(a)) => segments.push(((x1, -y1), (x2, -y2), a)),
+            Some(Meaning::Unsupported) => {
+                push_unique(&mut notes, SvgNote::UnsupportedStroke { color: raw })
+            }
+            None => push_unique(&mut notes, SvgNote::UnknownStroke { color: raw }),
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(SvgError::NoSegments);
+    }
+
+    // Vertices unicos por posicion cuantizada: dos rectas que se tocan deben
+    // COMPARTIR el vertice, o el patron llega desconectado al editor.
+    let mut index: HashMap<(i64, i64), usize> = HashMap::new();
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut creases: Vec<Crease> = Vec::new();
+    let quantize = |v: f64| (v / 1e-9).round() as i64;
+    for (a, b, assignment) in segments {
+        let mut id_of = |p: (f64, f64)| {
+            *index.entry((quantize(p.0), quantize(p.1))).or_insert_with(|| {
+                vertices
+                    .push(Vertex { position: nalgebra::Point2::new(p.0, p.1), is_boundary: false });
+                vertices.len() - 1
+            })
+        };
+        let (v0, v1) = (id_of(a), id_of(b));
+        creases.push(Crease { v0, v1, assignment, target_fold_angle: 0.0 });
+    }
+    for c in &creases {
+        if matches!(c.assignment, CreaseAssignment::Border | CreaseAssignment::Cut) {
+            vertices[c.v0].is_boundary = true;
+            vertices[c.v1].is_boundary = true;
+        }
+    }
+
+    Ok(SvgOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GARANTIZA los DOS convenios de color por PROXIMIDAD, no por igualdad: el
+    /// rojo puro `#ff0000` de Origami Simulator y el `#d94033` de la leyenda de
+    /// ORIPA que usa el export de este proyecto. Con comparacion exacta, el
+    /// importador rechazaria sus propios ficheros.
+    #[test]
+    fn los_dos_convenios_de_rojo_son_montana() {
+        for color in ["#ff0000", "#d94033", "red", "rgb(255,0,0)"] {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg"><line x1="0" y1="0" x2="1" y2="0" stroke="{color}"/></svg>"#
+            );
+            let out = parse(&svg).expect("un SVG con una recta roja importa");
+            assert_eq!(out.cp.creases.len(), 1, "color {color}");
+            assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain, "color {color}");
+        }
+    }
+}

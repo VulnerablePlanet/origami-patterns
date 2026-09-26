@@ -15,6 +15,8 @@
 //!   `Print` (todo negro, montaña sólida y valle discontinuo, que sobrevive a
 //!   una impresora B/N). Lo comparten SVG, PDF e imagen.
 //! - [`svg`] — export del patrón como SVG autocontenido.
+//! - [`svg_import`] — la vuelta: SVG → patrón, por color de trazo. Cierra el
+//!   círculo de [`svg`] y abre la puerta a lo dibujado en Inkscape.
 //! - [`raster`] — export a PNG para compartir y pegar (foro, mensaje,
 //!   miniatura). Para imprimir está el PDF, que es vectorial.
 //! - [`pdf`] — export imprimible: página, márgenes, leyenda y la ESCALA física
@@ -32,3 +34,4 @@ pub mod project;
 pub mod raster;
 pub mod style;
 pub mod svg;
+pub mod svg_import;
