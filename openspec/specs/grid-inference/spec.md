@@ -99,8 +99,8 @@ guardado desde 7.1.
 MUST seguir devolviendo `Err`: cero no es base válida para heredar.
 Apagar la rejilla es decisión de `GridSpec`, no valor de cuenta.
 
-#### Scenario: cero divisiones sigue rechazado (test document.rs:1541 intacto)
+#### Scenario: cero divisiones sigue rechazado (test `guides_lifecycle` intacto)
 - GIVEN `set_grid_divisions(0)` sobre cualquier familia
 - WHEN se ejecuta
-- THEN MUST devolver `Err` y el test `document.rs:1541` sigue en verde sin
+- THEN MUST devolver `Err` y el test `guides_lifecycle` de `editor-core/src/document.rs` sigue en verde sin
   modificarse
