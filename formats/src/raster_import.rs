@@ -353,6 +353,23 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         }
     }
 
+    // Las DOS diagonales de cada celda. Un patron de caja las usa a manos
+    // llenas y sin ellas lo que entra no es el patron, es su esqueleto
+    // ortogonal. Se muestrean igual que las rectas: por el eje, no por sus
+    // extremos, que es justo donde cruzan las lineas ortogonales y donde un
+    // criterio ingenuo veria color que no es suyo.
+    for j in 0..divs_y as usize {
+        for i in 0..divs_x as usize {
+            let (x0, x1) = (at_x(i as f64), at_x(i as f64 + 1.0));
+            let (y0, y1) = (at_y(j as f64), at_y(j as f64 + 1.0));
+            for (a, b) in [((x0, y0), (x1, y1)), ((x1, y0), (x0, y1))] {
+                if let Some(kind) = sample_edge(&image, a, b) {
+                    segments.push((a, b, kind));
+                }
+            }
+        }
+    }
+
     if segments.is_empty() {
         return Err(RasterError::Empty);
     }
@@ -451,6 +468,49 @@ mod tests {
             }
         }
         a_png(lado, lado, &rgba)
+    }
+
+    /// GARANTIZA que las DIAGONALES a 45 grados se leen. Un patron de caja las
+    /// usa a manos llenas —en el patron real se ven a simple vista— y sin ellas
+    /// lo que entra no es el patron, es su esqueleto ortogonal.
+    #[test]
+    fn las_diagonales_a_45_grados_tambien_entran() {
+        let lado = 100usize;
+        let mut rgba = vec![255u8; lado * lado * 4];
+        let mut set = |x: usize, y: usize, c: (u8, u8, u8)| {
+            let i = (y * lado + x) * 4;
+            rgba[i] = c.0;
+            rgba[i + 1] = c.1;
+            rgba[i + 2] = c.2;
+        };
+        let negro = (20u8, 20u8, 20u8);
+        let rojo = (217u8, 64u8, 51u8);
+        let azul = (51u8, 115u8, 230u8);
+        for t in 10..=90 {
+            set(t, 10, negro);
+            set(t, 90, negro);
+            set(10, t, negro);
+            set(90, t, negro);
+        }
+        // Tres verticales rojas fijan el paso de la rejilla en 20 px.
+        for x in [30usize, 50, 70] {
+            for y in 10..=90 {
+                set(x, y, rojo);
+            }
+        }
+        // Y una diagonal azul que cruza la celda de (10,10) a (30,30).
+        for t in 0..=20 {
+            set(10 + t, 10 + t, azul);
+        }
+
+        let out = parse_png(&a_png(lado, lado, &rgba)).expect("importa");
+        let diagonal = out.cp.creases.iter().any(|c| {
+            let (a, b) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+            c.assignment == engine::cp::CreaseAssignment::Valley
+                && (a.x - b.x).abs() > 1.0
+                && (a.y - b.y).abs() > 1.0
+        });
+        assert!(diagonal, "la diagonal azul de la celda esquina debe entrar como valle");
     }
 
     /// GARANTIZA que un PNG de patron entra como `CreasePattern`: el contorno
