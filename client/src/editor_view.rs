@@ -113,12 +113,33 @@ impl EditorView {
         EditorView { rotation: rotation.rem_euclid(tau), ..self }
     }
 
-    /// Semiextensión que la cámara debe encuadrar para que el papel quepa ENTERO
-    /// estando la vista girada: al rotar, el cuadrado de vista ocupa en pantalla
-    /// su caja envolvente, que crece con `|cos| + |sin|` (máximo √2 a 45°). Sin
-    /// esto, girar recortaría las esquinas del papel.
+    /// Semiextensión que la cámara encuadra. NO depende de la rotación, y es
+    /// justo lo que hace que girar el papel no lo mueva de sitio.
+    ///
+    /// # Lo que hacía antes, y por qué se quitó
+    ///
+    /// Devolvía `half_extent · (|cos| + |sin|)` para que el papel cupiera ENTERO
+    /// con la vista girada: al rotar, el cuadrado de vista ocupa en pantalla su
+    /// caja envolvente, que crece hasta √2 a 45°. La intención era buena y el
+    /// efecto, malo — el encuadre crecía un 41 % mientras girabas, así que **el
+    /// papel parecía encogerse**. Y no solo eso: la distancia de cámara sale de
+    /// esta misma cifra, y la corrección que centra el papel en el área libre de
+    /// los paneles se escala con ella, así que la hoja además se DESPLAZABA. Los
+    /// dos síntomas que se ven como «rota sobre una esquina y se encoge» salían
+    /// de aquí.
+    ///
+    /// Girar el lienzo es mirar el mismo papel desde otro ángulo: ni se acerca
+    /// ni se aleja ni se mueve. Es lo que hace cualquier herramienta de dibujo
+    /// con su rotación de vista.
+    ///
+    /// # El precio, dicho
+    ///
+    /// Con el encuadre inicial —que llena el área a propósito— girar 45° saca
+    /// las esquinas del papel fuera de la vista. Se recupera con la rueda o con
+    /// `F`. Es el mismo trato que ofrecen esas herramientas, y preferible a que
+    /// la hoja baile cada vez que se toca el tirador.
     pub fn framed_half_extent(&self) -> f64 {
-        self.half_extent * (self.rotation.cos().abs() + self.rotation.sin().abs())
+        self.half_extent
     }
 
     /// Esquinas del rectángulo de vista (para encuadrar la cámara).
@@ -219,19 +240,27 @@ mod tests {
         }
     }
 
-    /// GARANTIZA: al girar, la cámara encuadra MÁS (la caja envolvente del
-    /// cuadrado girado) para que las esquinas del papel no se recorten; a 45°
-    /// el factor es exactamente sqrt(2).
+    /// GARANTIZA que girar la vista NO cambia el encuadre: el papel se queda
+    /// donde está y del tamaño que está.
+    ///
+    /// Antes esto pedía lo contrario —que el encuadre CRECIERA con el giro, para
+    /// que las esquinas no se recortaran— y la intención era buena, pero el
+    /// efecto era que el papel se encogía un 41 % al llegar a 45°, y encima se
+    /// desplazaba, porque la corrección que lo centra en el área libre se escala
+    /// con esta misma cifra. Girar el lienzo es mirar el mismo papel desde otro
+    /// ángulo: ni se acerca, ni se aleja, ni se mueve.
     #[test]
-    fn framed_extent_grows_so_corners_are_never_clipped() {
+    fn rotating_the_view_never_changes_the_framing() {
         let v = EditorView::reset(PAPER);
-        assert!((v.framed_half_extent() - v.half_extent).abs() < 1e-12, "recto: sin extra");
-        let diag = v.with_rotation(std::f64::consts::FRAC_PI_4);
-        let expected = v.half_extent * std::f64::consts::SQRT_2;
-        assert!((diag.framed_half_extent() - expected).abs() < 1e-9, "a 45 grados, sqrt(2)");
-        for k in 1..16 {
-            let r = v.with_rotation(k as f64 * 0.4);
-            assert!(r.framed_half_extent() >= r.half_extent - 1e-12, "nunca recorta");
+        let recto = v.framed_half_extent();
+        assert!((recto - v.half_extent).abs() < 1e-12, "recto: el encuadre es el propio");
+        for k in 0..24 {
+            let r = v.with_rotation(k as f64 * 0.27);
+            assert!(
+                (r.framed_half_extent() - recto).abs() < 1e-12,
+                "a {:.2} rad el encuadre cambio: el papel se movio al girar",
+                r.rotation
+            );
         }
     }
 
