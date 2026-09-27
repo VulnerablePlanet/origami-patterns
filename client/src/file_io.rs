@@ -47,6 +47,13 @@ pub enum FileAction {
     // ORIPA) lo decide `sniff_format` por el CONTENIDO, nunca por la
     // extensión (Decisión 6 del diseño).
     ImportPattern,
+    /// Pegar el contenido en vez de abrir un fichero. Era el UNICO camino del
+    /// navegador cuando alli no habia selector; ahora que lo hay, se queda como
+    /// entrada propia porque sigue siendo util en las dos plataformas: copiar
+    /// un FOLD de un foro y pegarlo no exige guardarlo antes en disco.
+    ///
+    /// Solo sirve para formatos de TEXTO: un PNG o un PDF no se pegan.
+    PastePattern,
     ExportFold,
     // Los tres exports del PATRÓN llevan el perfil en la propia acción, no en
     // una preferencia del documento: color o impresión depende de a dónde va el
@@ -133,7 +140,14 @@ mod platform {
     /// después cuál de las dos es, la extensión solo acota el diálogo.
     /// Abre BYTES. Es la primitiva, igual que `save_bytes` lo es al escribir:
     /// un PNG no es texto, y el texto SI es un caso particular de los bytes.
-    pub fn open_bytes(filter_name: &str, exts: &[&str]) -> Result<Option<Vec<u8>>, String> {
+    /// El `sender` solo lo usa el navegador (ver el modulo wasm): aqui el
+    /// dialogo es BLOQUEANTE y devuelve los bytes en el acto. Esta en la firma
+    /// para que el despacho sea UNO solo y no dos ramas con `cfg`.
+    pub fn open_bytes(
+        filter_name: &str,
+        exts: &[&str],
+        _sender: &std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let Some(path) = rfd::FileDialog::new().add_filter(filter_name, exts).pick_file() else {
             return Ok(None);
         };
@@ -205,10 +219,66 @@ mod platform {
 
     /// En wasm no hay diálogo síncrono de apertura: el camino es la ventana
     /// de pegado (el llamador la abre al recibir `None`).
-    /// En wasm no hay dialogo sincrono, igual que con el texto. Y hay una
-    /// consecuencia que se declara aqui: un binario TAMPOCO se puede pegar en
-    /// la ventana de pegado, asi que en el navegador un PNG se queda fuera.
-    pub fn open_bytes(_filter_name: &str, _exts: &[&str]) -> Result<Option<Vec<u8>>, String> {
+    /// Abre el selector de archivos DEL NAVEGADOR y manda los bytes por el
+    /// canal cuando el usuario elige.
+    ///
+    /// No puede devolver los bytes: el usuario elige en un evento del DOM, que
+    /// ocurre despues de que esta funcion haya terminado. De ahi el canal.
+    ///
+    /// Los cierres se `forget`ean a proposito. Es una fuga consciente y
+    /// acotada: si se soltaran al salir de la funcion, el DOM llamaria a un
+    /// puntero muerto cuando el usuario elija el fichero. El coste es un
+    /// puñado de bytes por importacion, frente a un fallo seguro.
+    pub fn open_bytes(
+        _filter_name: &str,
+        exts: &[&str],
+        sender: &std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::JsCast;
+
+        let document = web_sys::window()
+            .and_then(|w| w.document())
+            .ok_or_else(|| "sin documento en el navegador".to_string())?;
+        let input = document
+            .create_element("input")
+            .map_err(|_| "no se pudo crear el selector".to_string())?
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .map_err(|_| "el selector no es un input".to_string())?;
+        input.set_type("file");
+        let accept: Vec<String> = exts.iter().map(|e| format!(".{e}")).collect();
+        input.set_accept(&accept.join(","));
+
+        let entrada = input.clone();
+        let canal = sender.clone();
+        let al_elegir = Closure::<dyn FnMut()>::new(move || {
+            let Some(fichero) = entrada.files().and_then(|f| f.get(0)) else { return };
+            let Ok(lector) = web_sys::FileReader::new() else {
+                let _ = canal.send(Err("el navegador no da FileReader".to_string()));
+                return;
+            };
+            let leido = lector.clone();
+            let canal_lectura = canal.clone();
+            let al_cargar = Closure::<dyn FnMut()>::new(move || match leido.result() {
+                Ok(buffer) => {
+                    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                    let _ = canal_lectura.send(Ok(bytes));
+                }
+                Err(_) => {
+                    let _ = canal_lectura.send(Err("lectura fallida".to_string()));
+                }
+            });
+            lector.set_onload(Some(al_cargar.as_ref().unchecked_ref()));
+            al_cargar.forget();
+            if lector.read_as_array_buffer(&fichero).is_err() {
+                let _ = canal.send(Err("no se pudo leer el fichero".to_string()));
+            }
+        });
+        input.set_onchange(Some(al_elegir.as_ref().unchecked_ref()));
+        al_elegir.forget();
+        input.click();
+
+        // Los bytes llegaran por el canal, no por aqui.
         Ok(None)
     }
 
@@ -275,6 +345,7 @@ pub fn handle_file_actions(
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     mut paste: ResMut<PasteImportRes>,
+    mut pick: ResMut<FilePickRes>,
     mut status: ResMut<FileStatusRes>,
 ) {
     let Some(act) = action.0.take() else {
@@ -357,6 +428,12 @@ pub fn handle_file_actions(
                 Err(e) => done(&mut status, &format!("no se pudo rasterizar: {e}")),
             }
         }
+        FileAction::PastePattern => {
+            paste.open = true;
+            paste.kind = IncomingKind::Pattern;
+            paste.text.clear();
+            paste.error = None;
+        }
         FileAction::OpenProject | FileAction::ImportPattern => {
             let kind = if act == FileAction::OpenProject {
                 IncomingKind::Project
@@ -370,7 +447,10 @@ pub fn handle_file_actions(
                 IncomingKind::Project => ("origami", &["origami"]),
                 IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg", "png", "pdf"]),
             };
-            match platform::open_bytes(filter_name, exts) {
+            // El navegador necesita saber QUE se estaba abriendo: sus bytes
+            // llegan sueltos por el canal, en otra vuelta del bucle.
+            pick.kind = kind;
+            match platform::open_bytes(filter_name, exts, &pick.sender) {
                 Ok(Some(bytes)) => match parse_incoming_bytes(&bytes, kind) {
                     Ok((doc, prefs, note)) => {
                         adopt_document(
@@ -386,16 +466,10 @@ pub fn handle_file_actions(
                     }
                     Err(e) => done(&mut status, &e),
                 },
-                // Sin diálogo síncrono (wasm) o cancelado: en wasm se abre la
-                // ventana de pegado.
-                Ok(None) => {
-                    if cfg!(target_arch = "wasm32") {
-                        paste.open = true;
-                        paste.kind = kind;
-                        paste.text.clear();
-                        paste.error = None;
-                    }
-                }
+                // Cancelado (nativo) o selector ya abierto (navegador, cuyos
+                // bytes llegaran por el canal a `poll_picked_file`): en ninguno
+                // de los dos casos hay nada que hacer aqui.
+                Ok(None) => {}
                 Err(e) => done(&mut status, &format!("no se pudo abrir: {e}")),
             }
         }
@@ -711,6 +785,69 @@ fn parse_incoming_bytes(
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "el archivo no es texto ni un PNG reconocible".to_string())?;
     parse_incoming(text, kind)
+}
+
+/// Puente del selector de archivos del NAVEGADOR hacia la ECS.
+///
+/// En el navegador el usuario elige el fichero en un evento del DOM y los
+/// bytes llegan despues, en otra vuelta del bucle: no hay forma de devolverlos
+/// desde la llamada que abre el dialogo. El resultado viaja por canal y un
+/// sistema lo recoge, que es el MISMO patron que `InferenceChannelRes` usa para
+/// la IA — y por la misma razon: `Resource` exige `Send + Sync` y un
+/// `mpsc::Receiver` es `Send` pero no `Sync`, de ahi el `Mutex`.
+///
+/// En nativo el dialogo es bloqueante y este canal no se usa nunca; existe en
+/// los dos objetivos para no llenar el despacho de `cfg`.
+#[derive(Resource)]
+pub struct FilePickRes {
+    sender: std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    /// Que se estaba abriendo cuando se lanzo el selector: los bytes llegan
+    /// sueltos y hay que saber si son un proyecto o un patron.
+    kind: IncomingKind,
+}
+
+impl Default for FilePickRes {
+    fn default() -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Self { sender, receiver: std::sync::Mutex::new(receiver), kind: IncomingKind::Pattern }
+    }
+}
+
+/// Recoge el fichero que el usuario eligio en el navegador y lo adopta.
+///
+/// Corre siempre: en nativo el canal esta vacio y el sistema no hace nada.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_picked_file(
+    pick: Res<FilePickRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut status: ResMut<FileStatusRes>,
+) {
+    let Ok(rx) = pick.receiver.lock() else { return };
+    let Ok(mensaje) = rx.try_recv() else { return };
+    drop(rx);
+    match mensaje {
+        Ok(bytes) => match parse_incoming_bytes(&bytes, pick.kind) {
+            Ok((doc, prefs, note)) => {
+                adopt_document(
+                    doc,
+                    prefs,
+                    &mut document,
+                    &mut history,
+                    &mut selection,
+                    &mut view,
+                    &mut feedback,
+                );
+                status.0 = Some(loaded_message(note));
+            }
+            Err(e) => status.0 = Some(e),
+        },
+        Err(e) => status.0 = Some(format!("no se pudo leer el archivo: {e}")),
+    }
 }
 
 /// Ventana de pegado (wasm) + diálogo de recuperación del autosave. Corre en

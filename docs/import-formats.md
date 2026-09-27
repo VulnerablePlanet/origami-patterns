@@ -103,6 +103,18 @@ distintas: una es **leer** el patrón, otra es la **ayuda de dibujo**.
   Lang publica **solo** PDF, sin imagen— y la geometría es exacta.
 - **`.png`**: último recurso, y solo con box pleating limpio.
 
+## Escritorio y navegador
+
+Los cinco formatos entran en **las dos** plataformas. El diálogo lo abre `rfd`
+en escritorio (modal y bloqueante, la UX estándar) y un `<input type="file">`
+en el navegador, cuyos bytes llegan a la ECS **por canal** porque el usuario
+elige en un evento del DOM, después de que la llamada haya terminado — el mismo
+patrón que `InferenceChannelRes` usa para la IA.
+
+«Pegar patrón…» es una entrada aparte y sirve en ambas: copiar un FOLD de un
+foro y pegarlo no exige guardarlo antes en disco. **Solo acepta formatos de
+texto**: un PNG o un PDF no se pegan.
+
 ## Mediciones que respaldan esto
 
 No son estimaciones; salieron de abrir ficheros reales:

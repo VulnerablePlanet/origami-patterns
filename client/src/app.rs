@@ -332,6 +332,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceStateRes>()
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
+            .init_resource::<file_io::FilePickRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
             .init_resource::<ui::UiFreeAreaRes>()
@@ -383,6 +384,7 @@ impl Plugin for ClientPlugin {
                     ui::workspace_ui,
                     editor_panels::editor_panels,
                     file_io::file_windows,
+                    file_io::poll_picked_file,
                     ui::publish_hover,
                 )
                     .chain(),
