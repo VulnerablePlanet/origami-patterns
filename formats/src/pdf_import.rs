@@ -47,6 +47,11 @@ pub enum PdfNote {
     /// Un trazo con curvas (`c`, `v`, `y`). El motor no pliega curvas: el tramo
     /// se descarta y se dice, en vez de aplanarlo e inventar geometria.
     CurvedPath,
+    /// Trazos negros CONTINUOS del interior reclasificados como MONTANA: el
+    /// fichero usa el convenio del guion y un contorno de papel son cuatro
+    /// lados, no ciento setenta. Se dice porque es una interpretacion, no un
+    /// dato del fichero.
+    SolidBlackAsMountain { count: usize },
     /// El fichero usa el convenio del GUION pero no salio ninguna montana: los
     /// trazos negros continuos se leyeron como borde y alguno podria ser una
     /// montana. El negro continuo es ambiguo y eso se dice, no se adivina.
@@ -244,6 +249,19 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Importa un PDF vectorial como `CreasePattern`. Ver los limites del modulo.
+/// Proyecta `p` sobre el segmento `a`-`b`: devuelve el punto mas cercano y la
+/// distancia. Se usa en dos sitios porque en un PDF los CRUCES NO SON
+/// VERTICES, y la unica forma de saber si un extremo muere sobre otro trazo es
+/// medir contra el SEGMENTO, no contra sus puntas.
+fn proyectar(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> ((f64, f64), f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l2 = dx * dx + dy * dy;
+    let t =
+        if l2 <= 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) };
+    let q = (a.0 + t * dx, a.1 + t * dy);
+    (q, ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt())
+}
+
 pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut notes: Vec<PdfNote> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
@@ -458,6 +476,40 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     // cerrado sobrevive (todos sus vertices tienen grado 2); una firma suelta
     // se cae entera. Los pliegues NO se podan: un pliegue que muere en el aire
     // es un problema del patron, no ruido nuestro, y el editor ya lo dice.
+    // MORIR SOBRE OTRO TRAZO ES UNA TERMINACION LEGITIMA. Un pliegue que cruza
+    // el papel de lado a lado acaba justo en la linea del contorno, y en un PDF
+    // los CRUCES NO SON VERTICES: no comparte vertice con nadie, luego la poda
+    // por grado se lo comia. Medido en el `dragon_drop` de Lang: 65 trazos
+    // podados, entre ellos casi todas sus montanas.
+    //
+    // El cruce tiene que caer en el INTERIOR del otro trazo, no en su punta.
+    // Esa es la diferencia con una firma dibujada como polilinea: sus tramos se
+    // tocan punta con punta, no se cruzan, asi que la poda sigue limpiandola.
+    // Se mide UNA vez, contra el dibujo entero, antes de podar nada.
+    let anclados: std::collections::HashSet<(i64, i64)> = {
+        let tolerancia = escala * 2e-4;
+        let mut set = std::collections::HashSet::new();
+        for (i, (a, b, _)) in segments.iter().enumerate() {
+            for p in [a, b] {
+                let cruza = segments.iter().enumerate().any(|(j, (c, d, _))| {
+                    if j == i {
+                        return false;
+                    }
+                    let (q, dist) = proyectar(*p, *c, *d);
+                    let lejos_de = |e: &(f64, f64)| {
+                        ((q.0 - e.0).powi(2) + (q.1 - e.1).powi(2)).sqrt() > tolerancia
+                    };
+                    dist <= tolerancia && lejos_de(c) && lejos_de(d)
+                });
+                if cruza {
+                    set.insert((quantize(p.0), quantize(p.1)));
+                }
+            }
+        }
+        set
+    };
+    let en_cruce = |p: &(f64, f64)| anclados.contains(&(quantize(p.0), quantize(p.1)));
+
     let mut podados = 0usize;
     loop {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
@@ -475,7 +527,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
             let ga = grado.get(&(quantize(a.0), quantize(a.1))).copied().unwrap_or(0);
             let gb = grado.get(&(quantize(b.0), quantize(b.1))).copied().unwrap_or(0);
-            ga >= 2 && gb >= 2
+            (ga >= 2 || en_cruce(a)) && (gb >= 2 || en_cruce(b))
         });
         podados += antes - segments.len();
         if segments.len() == antes {
@@ -547,17 +599,6 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             *grado.entry((quantize(b.0), quantize(b.1))).or_default() += 1;
         }
         let copia: Vec<ColoredSeg> = segments.clone();
-        let proyectar = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
-            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-            let l2 = dx * dx + dy * dy;
-            let t = if l2 <= 0.0 {
-                0.0
-            } else {
-                (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0)
-            };
-            let q = (a.0 + t * dx, a.1 + t * dy);
-            (q, ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt())
-        };
         for (i, seg) in segments.iter_mut().enumerate() {
             for extremo in 0..2 {
                 let p = if extremo == 0 { seg.0 } else { seg.1 };
@@ -590,10 +631,53 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         notes.push(PdfNote::HealedGaps { count: curados });
     }
 
+    // EL NEGRO CONTINUO DE DENTRO ES UNA MONTANA. Cuando el fichero usa el
+    // convenio del guion (hay valles) pero no sale ni una montana, es que sus
+    // montanas van en negro continuo — como el `dragon_drop` de Lang, que
+    // entraba con 0 montanas y 170 «bordes». Un contorno de papel son CUATRO
+    // lados: 170 no es un contorno.
+    //
+    // Se reclasifica lo que NO toca el borde de la caja. Lo que esta en el
+    // perimetro sigue siendo borde, que es lo que un contorno es por
+    // definicion: la frontera del patron.
     if !segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Mountain))
         && segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Valley))
     {
-        notes.push(PdfNote::DashConvention);
+        let (mut minx, mut maxx, mut miny, mut maxy) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for (a, b, _) in segments.iter() {
+            for p in [a, b] {
+                minx = minx.min(p.0);
+                maxx = maxx.max(p.0);
+                miny = miny.min(p.1);
+                maxy = maxy.max(p.1);
+            }
+        }
+        let margen = ((maxx - minx) + (maxy - miny)) * 1e-4;
+        // Un trazo es contorno si YACE SOBRE una de las cuatro rectas del
+        // borde, no si las toca. La diferencia importa: un pliegue que cruza el
+        // papel de lado a lado toca el borde en sus DOS extremos y no por eso
+        // es un contorno.
+        let sobre_el_borde = |a: &(f64, f64), b: &(f64, f64)| {
+            let pegado =
+                |u: f64, v: f64, r: f64| (u - r).abs() <= margen && (v - r).abs() <= margen;
+            pegado(a.0, b.0, minx)
+                || pegado(a.0, b.0, maxx)
+                || pegado(a.1, b.1, miny)
+                || pegado(a.1, b.1, maxy)
+        };
+        let mut reclasificados = 0usize;
+        for (a, b, k) in segments.iter_mut() {
+            if matches!(k, CreaseAssignment::Border) && !sobre_el_borde(a, b) {
+                *k = CreaseAssignment::Mountain;
+                reclasificados += 1;
+            }
+        }
+        if reclasificados > 0 {
+            notes.push(PdfNote::SolidBlackAsMountain { count: reclasificados });
+        } else {
+            notes.push(PdfNote::DashConvention);
+        }
     }
 
     // PEGADO AL BORDE. El papel se derivara de la caja envolvente, y un extremo
@@ -660,6 +744,49 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
 mod tests {
     use super::*;
     use engine::cp::CreaseAssignment;
+
+    /// GARANTIZA que el negro CONTINUO del interior es una MONTANA, no un
+    /// borde.
+    ///
+    /// Medido sobre el `dragon_drop` de Lang: usa negro continuo para las
+    /// montanas y negro discontinuo para los valles, y entraba con 0 montanas
+    /// y 170 «bordes». Un contorno de papel son CUATRO lados; 170 no es un
+    /// contorno. Lo que esta dentro del papel y va continuo es una montana.
+    #[test]
+    fn el_negro_continuo_de_dentro_es_montana_no_borde() {
+        let contenido = concat!(
+            "0 0 0 RG [] 0 d
+",
+            "0 0 m 100 0 l 100 100 l 0 100 l 0 0 l S
+",
+            "30 0 m 30 100 l S
+",
+            "0 0 0 RG [2 2] 0 d
+",
+            "70 0 m 70 100 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        let cuenta =
+            |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
+        assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el discontinuo es valle");
+        assert_eq!(
+            cuenta(CreaseAssignment::Mountain),
+            1,
+            "el continuo de DENTRO es montana, no borde"
+        );
+        assert_eq!(cuenta(CreaseAssignment::Border), 4, "borde solo el contorno: cuatro lados");
+    }
 
     /// GARANTIZA que una ANOTACION suelta no se cuela como borde del papel.
     ///

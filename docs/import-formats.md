@@ -93,6 +93,8 @@ distintas: una es **leer** el patrón, otra es la **ayuda de dibujo**.
 | El eje `y` del **SVG** crece hacia abajo; el del PDF **no**. El importador de SVG voltea después de transformar; el de PDF no voltea | cabeceras de `svg_import` y `pdf_import` |
 | Un PDF real trae **anotaciones** (firma, logotipo) dibujadas en negro que se colaban como contorno del papel | `pdf_import`: poda de extremos libres y regla «el papel contiene al patrón» |
 | El negro **continuo** es ambiguo: borde y montaña se dibujan igual. Se emite `DashConvention` en vez de adivinar | `svg_import`, `pdf_import` |
+| Un pliegue que cruza el papel de lado a lado muere **sobre la línea** del contorno, no en un vértice suyo. La poda por grado lo tomaba por extremo suelto y se lo comía —en el `dragon_drop` de Lang, casi todas sus montañas. Terminar sobre otro trazo es una terminación legítima | `pdf_import`: `anclados`, test `el_negro_continuo_de_dentro_es_montana_no_borde` |
+| La inferencia de rejilla es un ACCESORIO y abortaba la importación entera. Un patrón que no pliega tiene que abrir igual: el editor existe para repararlo | `client/src/file_io.rs`, test `un_patron_que_no_pliega_se_abre_igual` |
 
 ---
 
@@ -123,10 +125,30 @@ No son estimaciones; salieron de abrir ficheros reales:
   303 `d`, **sin imagen incrustada**. 478 pliegues en 4 ms. Sus 536 extremos
   sueltos están a una mediana de **0,0157** del segmento vecino sobre un dibujo
   de 485 — un 0,0032 %, imperceptible: son microhuecos de dibujo, no del patrón.
+- **PDF de Lang** (dragon_drop, 9,4 KB): 292 trazos, **222 montañas + 70 valles**
+  y ningún borde —no dibuja el contorno del papel, así que el papel sale de la
+  caja envolvente (373,35 × 373,35, cuadrado). Con la poda por grado a secas
+  perdía 65 trazos y entraba con **0 montañas**.
 - **PNG de box pleating** (904×901 px): rejilla de **32×32** deducida de la
   propia tinta con un 0,7 % de error; el **8,55 %** de los píxeles son mezclas
   de antialiasing, más del triple que los rojos o azules puros — por eso se
   muestrea el eje de cada arista y se decide por mayoría.
+
+## El límite de hoy: abren, pero todavía no pliegan
+
+Un patrón ajeno **entra y se edita**; que además **pliegue** exige que cada
+extremo muera en otro pliegue o en el borde, y eso no se cumple todavía en los
+dos ficheros medidos. Las cifras dicen que son dos problemas DISTINTOS:
+
+- **PDF (dragon_drop)**: 17 extremos sueltos por dentro. **16 están a ≤ 0,02 %**
+  de la escala —ruido de dibujo, soldable— y **uno a 0,526 (0,14 %)**, que es un
+  hueco de verdad del dibujo.
+- **PNG (GenericMan16)**: 30 extremos sueltos, **todos a 25,129 exactos**. Eso es
+  **una celda entera** de la rejilla (779/31). No es ruido: es una celda que el
+  detector de tinta no vio. Soldar no arregla esto; hay que detectar mejor.
+
+Mientras eso siga así, el importador **avisa** («el patrón abre pero AÚN NO
+PLIEGA») en vez de rechazar el archivo.
 
 ### Cuidado al medir
 

@@ -665,58 +665,71 @@ fn document_from_pattern(
     // Y la geometría YA importada (creases traducidas/simplificadas,
     // no las crudas del `.cp`/FOLD) — de ahí que se lea aquí, tras
     // construir el documento, y no antes.
-    let rebuilt = doc
-        .to_crease_pattern()
-        .map_err(|e| format!("el patrón importado no vuelve a planarizar: {e}"))?;
-    let vertices: Vec<(f64, f64)> =
-        rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
-    let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
-        .creases
-        .iter()
-        .map(|c| {
-            let a = rebuilt.vertices[c.v0].position;
-            let b = rebuilt.vertices[c.v1].position;
-            ((a.x, a.y), (b.x, b.y))
-        })
-        .collect();
-    let (spec, grid_notes) =
-        editor_core::grid_inference::infer_grid_spec(doc.paper_extent(), &vertices, &segments);
-    doc.set_grid_spec(spec);
-
-    if imported
-        .notes
-        .iter()
-        .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
-    {
-        avisos.push(
-            "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
-                .to_string(),
-        );
-    }
-
-    // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
-    // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
-    // patrón puede sacar columnas y quedarse sin filas. Quien ve un
-    // eje sin snap merece saber por qué tanto como quien no ve
-    // rejilla ninguna.
-    //
-    // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
-    // misma razón son un aviso, no tres.
-    if !grid_notes.is_empty() {
-        let mut motivos: Vec<&str> = grid_notes
+    // Que la rejilla no se pueda inferir NO puede abortar la importacion. La
+    // rejilla es una ayuda de DIBUJO; abrir el patron es la funcion. Un patron
+    // ajeno a medio rematar —con un pliegue que muere en el aire— es justo lo
+    // que se quiere abrir EN EL EDITOR, que es donde se remata. Cuando esto
+    // abortaba, el usuario veia «no carga» y en realidad habia cargado.
+    let rebuilt = match doc.to_crease_pattern() {
+        Ok(cp) => Some(cp),
+        Err(e) => {
+            avisos.push(format!(
+                "el patrón abre pero AÚN NO PLIEGA ({e}); la rejilla no se ha podido inferir"
+            ));
+            None
+        }
+    };
+    if let Some(rebuilt) = rebuilt {
+        let vertices: Vec<(f64, f64)> =
+            rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
+        let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
+            .creases
             .iter()
-            .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
-                reason.as_str()
+            .map(|c| {
+                let a = rebuilt.vertices[c.v0].position;
+                let b = rebuilt.vertices[c.v1].position;
+                ((a.x, a.y), (b.x, b.y))
             })
             .collect();
-        motivos.sort_unstable();
-        motivos.dedup();
-        let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
-            "sin rejilla"
-        } else {
-            "sin rejilla en algún eje"
-        };
-        avisos.push(format!("{alcance} ({})", motivos.join("; ")));
+        let (spec, grid_notes) =
+            editor_core::grid_inference::infer_grid_spec(doc.paper_extent(), &vertices, &segments);
+        doc.set_grid_spec(spec);
+
+        if imported
+            .notes
+            .iter()
+            .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
+        {
+            avisos.push(
+                "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
+                    .to_string(),
+            );
+        }
+
+        // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
+        // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
+        // patrón puede sacar columnas y quedarse sin filas. Quien ve un
+        // eje sin snap merece saber por qué tanto como quien no ve
+        // rejilla ninguna.
+        //
+        // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
+        // misma razón son un aviso, no tres.
+        if !grid_notes.is_empty() {
+            let mut motivos: Vec<&str> = grid_notes
+                .iter()
+                .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
+                    reason.as_str()
+                })
+                .collect();
+            motivos.sort_unstable();
+            motivos.dedup();
+            let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
+                "sin rejilla"
+            } else {
+                "sin rejilla en algún eje"
+            };
+            avisos.push(format!("{alcance} ({})", motivos.join("; ")));
+        }
     }
 
     let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
@@ -755,6 +768,9 @@ fn parse_incoming_bytes(
                 ),
                 formats::pdf_import::PdfNote::BorderIgnored { count } => format!(
                     "{count} trazo(s) negros cerrados ignorados: no envuelven al patron (un sello o un logotipo)"
+                ),
+                formats::pdf_import::PdfNote::SolidBlackAsMountain { count } => format!(
+                    "{count} trazo(s) negros continuos del interior leidos como MONTANA (el fichero distingue por guion); revisalos"
                 ),
                 formats::pdf_import::PdfNote::DashConvention => {
                     "el patron distingue por GUION: los trazos negros continuos se han leido como borde, revisa si alguno era montana".to_string()
@@ -1070,6 +1086,35 @@ mod tests {
             }),
             "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
              cualquier documento previo abierto en el editor"
+        );
+    }
+
+    /// GARANTIZA que un patron que NO PLIEGA se abre igualmente.
+    ///
+    /// La inferencia de rejilla necesita re-planarizar el documento, y un
+    /// patron ajeno con un pliegue colgante no re-planariza. Eso hacia que una
+    /// funcion ACCESORIA —la ayuda de dibujo— abortara la funcion ESENCIAL:
+    /// abrir el patron. El usuario veia «no carga» cuando en realidad habia
+    /// cargado y se tiraba a la basura.
+    ///
+    /// Un patron a medio rematar es justo lo que se quiere abrir EN EL EDITOR,
+    /// que es donde se remata.
+    #[test]
+    fn un_patron_que_no_pliega_se_abre_igual() {
+        // Cuadrado de papel y un pliegue suelto en el centro que no toca nada:
+        // sus dos extremos cuelgan.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="1" x2="3" y2="2" stroke="#ff0000"/>
+        </svg>"##;
+        let (doc, _prefs, note) = parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern)
+            .expect("un patron con un pliegue colgante SE ABRE");
+        assert_eq!(doc.paper_extent(), (4.0, 4.0), "el papel es el cuadrado");
+        let n = note.expect("y se avisa de que aun no pliega");
+        let bajo = n.to_lowercase();
+        assert!(
+            bajo.contains("pliega") || bajo.contains("planariza"),
+            "el aviso dice por que no plegara todavia: {n}"
         );
     }
 
