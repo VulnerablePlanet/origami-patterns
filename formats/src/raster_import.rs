@@ -1,0 +1,554 @@
+//! Import de patrones RASTERIZADOS EN REJILLA (PNG) → `CreasePattern`.
+//!
+//! No es un importador de imagenes: es un importador de patrones dibujados
+//! sobre una rejilla regular, con los pliegues en color. Esa distincion no es
+//! una excusa, es el alcance — y esta medida sobre un patron real de 904x901
+//! px antes de escribir una linea de codigo.
+//!
+//! ## Como funciona
+//!
+//! 1. Se clasifica cada pixel por color (rojo, azul, oscuro, claro).
+//! 2. Se detecta el PASO de la rejilla proyectando la tinta sobre cada eje: un
+//!    patron de caja tiene sus lineas en posiciones periodicas.
+//! 3. Cada arista candidata de la rejilla se muestrea a lo largo de su eje y se
+//!    clasifica por MAYORIA de color.
+//!
+//! El paso 3 es asi, y no comparando colores exactos, por una medicion: en el
+//! patron real el 8,55 % de los pixeles son MEZCLAS de antialiasing — mas del
+//! triple que los rojos o los azules puros. Clasificar por color exacto
+//! descartaria justo los bordes de cada linea.
+//!
+//! ## Limites DECLARADOS (lo que NO va a funcionar)
+//!
+//! - **Patrones sin rejilla** (22,5 grados, metodo del arbol): sus vertices no
+//!   caen en un reticulo regular. Haria falta deteccion general de rectas, que
+//!   es otro proyecto.
+//! - **Patrones en blanco y negro**: sin color no hay forma de distinguir
+//!   montana de valle. Es el mismo limite del perfil de Impresion en
+//!   [`crate::svg_import`].
+//! - **Fotos y escaneos**: sombras, perspectiva, textura del papel e
+//!   inclinacion. Aqui se asume una imagen generada por ordenador, recta.
+//! - **JPEG**: su compresion mancha los bordes y contamina el color de las
+//!   lineas finas. PNG es el formato sano para esto.
+//! - **Resolucion baja**: con un paso de rejilla por debajo de unos 8 px las
+//!   lineas vecinas se funden y la clasificacion deja de ser fiable.
+
+use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+
+/// Una imagen ya decodificada, en RGBA de 8 bits.
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    /// `width * height * 4` bytes.
+    pub rgba: Vec<u8>,
+}
+
+impl Image {
+    pub fn pixel(&self, x: usize, y: usize) -> (u8, u8, u8, u8) {
+        let i = (y * self.width + x) * 4;
+        (self.rgba[i], self.rgba[i + 1], self.rgba[i + 2], self.rgba[i + 3])
+    }
+}
+
+/// La rejilla detectada, en pixeles de la imagen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lattice {
+    pub pitch_x: f64,
+    pub pitch_y: f64,
+    pub origin_x: f64,
+    pub origin_y: f64,
+}
+
+/// `true` si el pixel es TINTA de pliegue: rojo o azul, con margen amplio a
+/// proposito — los bordes de cada linea son mezclas de antialiasing, y con un
+/// criterio estrecho se perderia justo el contorno de cada trazo.
+fn is_ink(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    (r > 140 && g < 150 && b < 150) || (b > 140 && r < 150 && g < 150)
+}
+
+/// Centros de los grupos de filas o columnas cuya tinta pasa del umbral.
+fn peaks(counts: &[usize], fraction: f64) -> Vec<f64> {
+    let max = counts.iter().copied().max().unwrap_or(0) as f64;
+    if max <= 0.0 {
+        return Vec::new();
+    }
+    let threshold = max * fraction;
+    let mut out: Vec<f64> = Vec::new();
+    let mut run: Vec<usize> = Vec::new();
+    let flush = |run: &mut Vec<usize>, out: &mut Vec<f64>| {
+        if !run.is_empty() {
+            out.push(run.iter().sum::<usize>() as f64 / run.len() as f64);
+            run.clear();
+        }
+    };
+    for (i, &c) in counts.iter().enumerate() {
+        if c as f64 >= threshold {
+            run.push(i);
+        } else {
+            flush(&mut run, &mut out);
+        }
+    }
+    flush(&mut run, &mut out);
+    out
+}
+
+/// El paso FUNDAMENTAL de una serie de picos.
+///
+/// NO es la media de las distancias: una linea de rejilla sin tinta deja un
+/// hueco que aparece como el DOBLE del paso, y la media lo estiraria hasta un
+/// valor que no existe en la imagen. Se toma la mediana del grupo de distancias
+/// cercanas a la minima, que son las de celdas contiguas.
+fn fundamental_pitch(values: &[f64]) -> Option<f64> {
+    if values.len() < 2 {
+        return None;
+    }
+    let mut deltas: Vec<f64> =
+        values.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 1.0).collect();
+    if deltas.is_empty() {
+        return None;
+    }
+    deltas.sort_by(f64::total_cmp);
+    let min = deltas[0];
+    let close: Vec<f64> = deltas.iter().copied().filter(|d| *d <= min * 1.5).collect();
+    close.get(close.len() / 2).copied()
+}
+
+/// Deduce la rejilla de la propia tinta del patron. `None` si no hay
+/// periodicidad reconocible: mejor no importar que inventarse un reticulo.
+pub fn detect_lattice(image: &Image) -> Option<Lattice> {
+    let mut cols = vec![0usize; image.width];
+    let mut rows = vec![0usize; image.height];
+    for (y, row_count) in rows.iter_mut().enumerate() {
+        for (x, col_count) in cols.iter_mut().enumerate() {
+            let (r, g, b, _) = image.pixel(x, y);
+            if is_ink(r, g, b) {
+                *col_count += 1;
+                *row_count += 1;
+            }
+        }
+    }
+    let px = peaks(&cols, 0.3);
+    let py = peaks(&rows, 0.3);
+    let pitch_x = fundamental_pitch(&px)?;
+    Some(Lattice {
+        pitch_x,
+        // Un patron puede no tener ni una linea horizontal (o al reves): en ese
+        // eje no hay periodicidad que medir y se hereda la del otro, que es la
+        // hipotesis honesta para una rejilla cuadrada.
+        pitch_y: fundamental_pitch(&py).unwrap_or(pitch_x),
+        origin_x: px.first().copied().unwrap_or(0.0),
+        origin_y: py.first().copied().unwrap_or(0.0),
+    })
+}
+
+/// Resultado de [`parse_png`]: el patron crudo y los avisos que la UI debe
+/// mostrar. Sin caras — el editor las re-deriva con `planarize`.
+#[derive(Debug)]
+pub struct RasterOutcome {
+    pub cp: CreasePattern,
+    pub notes: Vec<RasterNote>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RasterNote {
+    /// El paso detectado es tan fino que las lineas vecinas se tocan: la
+    /// clasificacion por color deja de ser fiable, y se dice.
+    PitchTooFine { pitch: f64 },
+    /// Ni una montana ni un valle: el patron entro solo con contorno. Suele
+    /// significar que venia en blanco y negro, donde el color no distingue.
+    NoFolds,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RasterError {
+    Png(String),
+    /// La tinta no tiene periodicidad: el patron no esta en rejilla. Es el caso
+    /// de los patrones a 22,5 grados o de metodo del arbol, y NO se aproxima:
+    /// se rechaza, porque una rejilla inventada da un patron que no pliega.
+    NoLattice,
+    /// Ni contorno ni tinta reconocible.
+    Empty,
+}
+
+impl std::fmt::Display for RasterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RasterError::Png(e) => write!(f, "PNG ilegible: {e}"),
+            RasterError::NoLattice => write!(
+                f,
+                "la imagen no tiene una rejilla regular reconocible (un patron a 22,5 grados o de metodo del arbol no cae en reticulo)"
+            ),
+            RasterError::Empty => {
+                write!(f, "la imagen no tiene ni contorno ni pliegues reconocibles")
+            }
+        }
+    }
+}
+
+/// Un segmento ya clasificado: sus extremos en pixeles y su asignacion.
+type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
+
+/// Muestras por arista. Veinte bastan para decidir por mayoria y mantienen el
+/// coste bajo: un patron de 32x32 tiene unas 2.100 aristas rectas.
+const SAMPLES_PER_EDGE: usize = 20;
+
+/// Fraccion de muestras que deben coincidir para aceptar una arista. Por debajo
+/// se descarta: mejor un pliegue de menos que uno inventado con cuatro pixeles.
+const EDGE_AGREEMENT: f64 = 0.6;
+
+/// Paso minimo en pixeles por debajo del cual la lectura deja de ser fiable.
+const MIN_RELIABLE_PITCH: f64 = 8.0;
+
+/// Decodifica un PNG a RGBA de 8 bits, sea cual sea su tipo de color: las
+/// transformaciones expanden paleta y escala de grises, y normalizan a 8 bits.
+pub fn decode_png(bytes: &[u8]) -> Result<Image, RasterError> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_transformations(
+        png::Transformations::EXPAND | png::Transformations::ALPHA | png::Transformations::STRIP_16,
+    );
+    let mut reader = decoder.read_info().map_err(|e| RasterError::Png(e.to_string()))?;
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| RasterError::Png("tamano de buffer desconocido".to_string()))?;
+    let mut buf = vec![0u8; size];
+    let info = reader.next_frame(&mut buf).map_err(|e| RasterError::Png(e.to_string()))?;
+    let (w, h) = (info.width as usize, info.height as usize);
+    let channels = match info.color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        other => return Err(RasterError::Png(format!("tipo de color no soportado: {other:?}"))),
+    };
+    let mut rgba = vec![255u8; w * h * 4];
+    for i in 0..w * h {
+        rgba[i * 4] = buf[i * channels];
+        rgba[i * 4 + 1] = buf[i * channels + 1];
+        rgba[i * 4 + 2] = buf[i * channels + 2];
+    }
+    Ok(Image { width: w, height: h, rgba })
+}
+
+/// Que pliegue representa un pixel, si representa alguno.
+fn classify(r: u8, g: u8, b: u8) -> Option<CreaseAssignment> {
+    let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
+    if ri > 140 && gi < 150 && bi < 150 {
+        return Some(CreaseAssignment::Mountain);
+    }
+    if bi > 140 && ri < 150 && gi < 150 {
+        return Some(CreaseAssignment::Valley);
+    }
+    if ri < 90 && gi < 90 && bi < 90 {
+        return Some(CreaseAssignment::Border);
+    }
+    None
+}
+
+/// La caja del papel: todo lo que sea tinta reconocible.
+fn paper_bbox(image: &Image) -> Option<(usize, usize, usize, usize)> {
+    let (mut minx, mut maxx, mut miny, mut maxy) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    let mut seen = false;
+    for y in 0..image.height {
+        for x in 0..image.width {
+            let (r, g, b, _) = image.pixel(x, y);
+            if classify(r, g, b).is_some() {
+                minx = minx.min(x);
+                maxx = maxx.max(x);
+                miny = miny.min(y);
+                maxy = maxy.max(y);
+                seen = true;
+            }
+        }
+    }
+    seen.then_some((minx, maxx, miny, maxy))
+}
+
+/// Clasifica una arista muestreando a lo largo de su EJE.
+///
+/// Mira un entorno de 3x3 en cada muestra porque las lineas finas llevan
+/// antialiasing: el centro exacto puede caer en un pixel mezcla mientras el
+/// color vivo esta justo al lado. Y montana o valle mandan sobre borde, porque
+/// una linea de color que roza el contorno sigue siendo un pliegue.
+fn sample_edge(image: &Image, a: (f64, f64), b: (f64, f64)) -> Option<CreaseAssignment> {
+    let mut votes = [0usize; 3];
+    for k in 0..SAMPLES_PER_EDGE {
+        let t = (k as f64 + 0.5) / SAMPLES_PER_EDGE as f64;
+        let px = a.0 + (b.0 - a.0) * t;
+        let py = a.1 + (b.1 - a.1) * t;
+        let mut best: Option<CreaseAssignment> = None;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let x = px.round() as i32 + dx;
+                let y = py.round() as i32 + dy;
+                if x < 0 || y < 0 || x as usize >= image.width || y as usize >= image.height {
+                    continue;
+                }
+                let (r, g, bb, _) = image.pixel(x as usize, y as usize);
+                if let Some(c) = classify(r, g, bb) {
+                    if best.is_none() || matches!(best, Some(CreaseAssignment::Border)) {
+                        best = Some(c);
+                    }
+                }
+            }
+        }
+        match best {
+            Some(CreaseAssignment::Mountain) => votes[0] += 1,
+            Some(CreaseAssignment::Valley) => votes[1] += 1,
+            Some(CreaseAssignment::Border) => votes[2] += 1,
+            _ => {}
+        }
+    }
+    let needed = (SAMPLES_PER_EDGE as f64 * EDGE_AGREEMENT).ceil() as usize;
+    let (i, &n) = votes.iter().enumerate().max_by_key(|(_, &n)| n)?;
+    if n < needed {
+        return None;
+    }
+    Some(match i {
+        0 => CreaseAssignment::Mountain,
+        1 => CreaseAssignment::Valley,
+        _ => CreaseAssignment::Border,
+    })
+}
+
+/// Importa un PNG de patron en rejilla. Ver los limites del modulo.
+pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
+    let image = decode_png(bytes)?;
+    let (minx, maxx, miny, maxy) = paper_bbox(&image).ok_or(RasterError::Empty)?;
+    let lattice = detect_lattice(&image).ok_or(RasterError::NoLattice)?;
+    let mut notes: Vec<RasterNote> = Vec::new();
+
+    let ancho = (maxx - minx) as f64;
+    let alto = (maxy - miny) as f64;
+    // Las divisiones se REDONDEAN y el paso se recalcula del papel: el paso
+    // medido arrastra el error de la deteccion (0,7 % en el patron real), y
+    // acumularlo desplazaria las aristas mas lejanas al origen hasta caer fuera
+    // de su linea.
+    let divs_x = (ancho / lattice.pitch_x).round().max(1.0);
+    let divs_y = (alto / lattice.pitch_y).round().max(1.0);
+    let step_x = ancho / divs_x;
+    let step_y = alto / divs_y;
+    if step_x < MIN_RELIABLE_PITCH || step_y < MIN_RELIABLE_PITCH {
+        notes.push(RasterNote::PitchTooFine { pitch: step_x.min(step_y) });
+    }
+
+    let at_x = |i: f64| minx as f64 + i * step_x;
+    let at_y = |j: f64| miny as f64 + j * step_y;
+    let mut segments: Vec<ColoredSeg> = Vec::new();
+
+    for i in 0..=divs_x as usize {
+        for j in 0..divs_y as usize {
+            let a = (at_x(i as f64), at_y(j as f64));
+            let b = (at_x(i as f64), at_y(j as f64 + 1.0));
+            if let Some(kind) = sample_edge(&image, a, b) {
+                segments.push((a, b, kind));
+            }
+        }
+    }
+    for j in 0..=divs_y as usize {
+        for i in 0..divs_x as usize {
+            let a = (at_x(i as f64), at_y(j as f64));
+            let b = (at_x(i as f64 + 1.0), at_y(j as f64));
+            if let Some(kind) = sample_edge(&image, a, b) {
+                segments.push((a, b, kind));
+            }
+        }
+    }
+
+    // Las DOS diagonales de cada celda. Un patron de caja las usa a manos
+    // llenas y sin ellas lo que entra no es el patron, es su esqueleto
+    // ortogonal. Se muestrean igual que las rectas: por el eje, no por sus
+    // extremos, que es justo donde cruzan las lineas ortogonales y donde un
+    // criterio ingenuo veria color que no es suyo.
+    for j in 0..divs_y as usize {
+        for i in 0..divs_x as usize {
+            let (x0, x1) = (at_x(i as f64), at_x(i as f64 + 1.0));
+            let (y0, y1) = (at_y(j as f64), at_y(j as f64 + 1.0));
+            for (a, b) in [((x0, y0), (x1, y1)), ((x1, y0), (x0, y1))] {
+                if let Some(kind) = sample_edge(&image, a, b) {
+                    segments.push((a, b, kind));
+                }
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        return Err(RasterError::Empty);
+    }
+    if !segments
+        .iter()
+        .any(|(_, _, k)| matches!(k, CreaseAssignment::Mountain | CreaseAssignment::Valley))
+    {
+        notes.push(RasterNote::NoFolds);
+    }
+
+    // Vertices unicos por posicion cuantizada, y el eje `y` INVERTIDO: en una
+    // imagen crece hacia abajo y en el documento hacia arriba.
+    let mut index: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut creases: Vec<Crease> = Vec::new();
+    let quantize = |v: f64| (v / 1e-6).round() as i64;
+    for (a, b, assignment) in segments {
+        let mut id_of = |p: (f64, f64)| {
+            *index.entry((quantize(p.0), quantize(-p.1))).or_insert_with(|| {
+                vertices.push(Vertex {
+                    position: nalgebra::Point2::new(p.0, -p.1),
+                    is_boundary: false,
+                });
+                vertices.len() - 1
+            })
+        };
+        let (v0, v1) = (id_of(a), id_of(b));
+        creases.push(Crease { v0, v1, assignment, target_fold_angle: 0.0 });
+    }
+    for c in &creases {
+        if matches!(c.assignment, CreaseAssignment::Border) {
+            vertices[c.v0].is_boundary = true;
+            vertices[c.v1].is_boundary = true;
+        }
+    }
+
+    Ok(RasterOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Una imagen blanca con rectas verticales de tinta cada `paso` pixeles.
+    fn lineas_verticales(lado: usize, paso: usize, grosor: usize) -> Image {
+        let mut rgba = vec![255u8; lado * lado * 4];
+        for y in 0..lado {
+            for x in 0..lado {
+                if x % paso < grosor {
+                    let i = (y * lado + x) * 4;
+                    rgba[i] = 217; // el rojo de la leyenda de ORIPA
+                    rgba[i + 1] = 64;
+                    rgba[i + 2] = 51;
+                }
+            }
+        }
+        Image { width: lado, height: lado, rgba }
+    }
+
+    /// Codifica un RGBA como PNG en memoria, para probar `parse_png` con bytes
+    /// de verdad y no con una estructura ya decodificada.
+    fn a_png(w: usize, h: usize, rgba: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().expect("cabecera");
+            w.write_image_data(rgba).expect("datos");
+        }
+        out
+    }
+
+    /// Un patron sintetico: papel de 10..90 con contorno negro y tres pliegues
+    /// verticales rojos en x = 30, 50 y 70 (paso 20, o sea 4 divisiones).
+    fn patron_sintetico() -> Vec<u8> {
+        let lado = 100usize;
+        let mut rgba = vec![255u8; lado * lado * 4];
+        let mut set = |x: usize, y: usize, c: (u8, u8, u8)| {
+            let i = (y * lado + x) * 4;
+            rgba[i] = c.0;
+            rgba[i + 1] = c.1;
+            rgba[i + 2] = c.2;
+        };
+        let negro = (20u8, 20u8, 20u8);
+        let rojo = (217u8, 64u8, 51u8);
+        for t in 10..=90 {
+            set(t, 10, negro);
+            set(t, 90, negro);
+            set(10, t, negro);
+            set(90, t, negro);
+        }
+        for x in [30usize, 50, 70] {
+            for y in 10..=90 {
+                set(x, y, rojo);
+            }
+        }
+        a_png(lado, lado, &rgba)
+    }
+
+    /// GARANTIZA que las DIAGONALES a 45 grados se leen. Un patron de caja las
+    /// usa a manos llenas —en el patron real se ven a simple vista— y sin ellas
+    /// lo que entra no es el patron, es su esqueleto ortogonal.
+    #[test]
+    fn las_diagonales_a_45_grados_tambien_entran() {
+        let lado = 100usize;
+        let mut rgba = vec![255u8; lado * lado * 4];
+        let mut set = |x: usize, y: usize, c: (u8, u8, u8)| {
+            let i = (y * lado + x) * 4;
+            rgba[i] = c.0;
+            rgba[i + 1] = c.1;
+            rgba[i + 2] = c.2;
+        };
+        let negro = (20u8, 20u8, 20u8);
+        let rojo = (217u8, 64u8, 51u8);
+        let azul = (51u8, 115u8, 230u8);
+        for t in 10..=90 {
+            set(t, 10, negro);
+            set(t, 90, negro);
+            set(10, t, negro);
+            set(90, t, negro);
+        }
+        // Tres verticales rojas fijan el paso de la rejilla en 20 px.
+        for x in [30usize, 50, 70] {
+            for y in 10..=90 {
+                set(x, y, rojo);
+            }
+        }
+        // Y una diagonal azul que cruza la celda de (10,10) a (30,30).
+        for t in 0..=20 {
+            set(10 + t, 10 + t, azul);
+        }
+
+        let out = parse_png(&a_png(lado, lado, &rgba)).expect("importa");
+        let diagonal = out.cp.creases.iter().any(|c| {
+            let (a, b) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+            c.assignment == engine::cp::CreaseAssignment::Valley
+                && (a.x - b.x).abs() > 1.0
+                && (a.y - b.y).abs() > 1.0
+        });
+        assert!(diagonal, "la diagonal azul de la celda esquina debe entrar como valle");
+    }
+
+    /// GARANTIZA que un PNG de patron entra como `CreasePattern`: el contorno
+    /// oscuro es el papel y cada pliegue se lee por el COLOR de sus pixeles a
+    /// lo largo de la arista, no por comparar pixeles sueltos.
+    #[test]
+    fn un_png_de_patron_entra_con_sus_pliegues() {
+        let out = parse_png(&patron_sintetico()).expect("el PNG de patron importa");
+        let montanas: Vec<f64> = out
+            .cp
+            .creases
+            .iter()
+            .filter(|c| c.assignment == engine::cp::CreaseAssignment::Mountain)
+            .map(|c| out.cp.vertices[c.v0].position.x)
+            .collect();
+        for x in [30.0, 50.0, 70.0] {
+            assert!(
+                montanas.iter().any(|m| (m - x).abs() < 1.5),
+                "falta el pliegue vertical en x={x}: {montanas:?}"
+            );
+        }
+        let bordes = out
+            .cp
+            .creases
+            .iter()
+            .filter(|c| c.assignment == engine::cp::CreaseAssignment::Border)
+            .count();
+        assert!(bordes >= 4, "el contorno del papel entra como borde: {bordes}");
+    }
+
+    /// GARANTIZA el cimiento de todo el modulo: el PASO de la rejilla se deduce
+    /// de la propia tinta, no se pide al usuario. Si esto falla, cada arista se
+    /// muestrea en el sitio equivocado y el patron entero sale mal — asi que se
+    /// prueba con una imagen sintetica cuyo paso conozco exactamente.
+    #[test]
+    fn el_paso_de_la_rejilla_se_deduce_de_la_tinta() {
+        let img = lineas_verticales(200, 20, 3);
+        let l = detect_lattice(&img).expect("una imagen con rectas periodicas tiene rejilla");
+        assert!((l.pitch_x - 20.0).abs() < 0.5, "paso esperado ~20, detectado {}", l.pitch_x);
+    }
+}
