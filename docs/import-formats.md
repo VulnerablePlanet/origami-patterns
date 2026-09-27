@@ -95,6 +95,9 @@ distintas: una es **leer** el patrón, otra es la **ayuda de dibujo**.
 | El negro **continuo** es ambiguo: borde y montaña se dibujan igual. Se emite `DashConvention` en vez de adivinar | `svg_import`, `pdf_import` |
 | Un pliegue que cruza el papel de lado a lado muere **sobre la línea** del contorno, no en un vértice suyo. La poda por grado lo tomaba por extremo suelto y se lo comía —en el `dragon_drop` de Lang, casi todas sus montañas. Terminar sobre otro trazo es una terminación legítima | `pdf_import`: `anclados`, test `el_negro_continuo_de_dentro_es_montana_no_borde` |
 | La inferencia de rejilla es un ACCESORIO y abortaba la importación entera. Un patrón que no pliega tiene que abrir igual: el editor existe para repararlo | `client/src/file_io.rs`, test `un_patron_que_no_pliega_se_abre_igual` |
+| Curar los extremos **contra una copia y moviendo los dos a la vez** no cura nada: dos extremos sueltos de rectas paralelas se proyectan cada uno sobre la recta **del otro** y acaban igual de separados, solo que cruzados. Los extremos se juntan **entre sí** antes de proyectarse sobre trazos | `pdf_import` fase 1, test `dos_extremos_sueltos_se_juntan_en_uno_y_no_se_cruzan` |
+| Curar el hueco tampoco basta: el trazo **anfitrión** sigue de una pieza y el extremo queda apoyado en una línea que nadie partió. `planar` resuelve el T-junction solo dentro de `RELATIVE_EPSILON` (1e-12 **relativo**), cinco órdenes por debajo del ruido de un dibujo real | `pdf_import`: la soldadura, test `un_extremo_que_muere_sobre_un_trazo_lo_parte` |
+| Un trazo dibujado más largo de lo debido **asoma** por el otro lado de un nudo. El criterio no es que la punta esté cerca del nudo —el rabillo del dragón mide 0,526, **siete veces** la tolerancia— sino que el trazo **pase** por él y lo que asome sea un rabillo (≤ 20 % del largo) | `pdf_import` fase 3, tests `un_trazo_que_se_pasa_de_largo_se_recorta_en_el_nudo` y `media_linea_no_es_un_rabillo_y_no_se_recorta` |
 
 ---
 
@@ -128,27 +131,45 @@ No son estimaciones; salieron de abrir ficheros reales:
 - **PDF de Lang** (dragon_drop, 9,4 KB): 292 trazos, **222 montañas + 70 valles**
   y ningún borde —no dibuja el contorno del papel, así que el papel sale de la
   caja envolvente (373,35 × 373,35, cuadrado). Con la poda por grado a secas
-  perdía 65 trazos y entraba con **0 montañas**.
+  perdía 65 trazos y entraba con **0 montañas**. **Re-planariza** en 430 vértices
+  y 831 tramos después de las tres reparaciones: 16 extremos curados, 3 rabillos
+  recortados (el mayor, 1,26 = 0,34 % del dibujo) y 0 extremos sueltos.
 - **PNG de box pleating** (904×901 px): rejilla de **32×32** deducida de la
   propia tinta con un 0,7 % de error; el **8,55 %** de los píxeles son mezclas
   de antialiasing, más del triple que los rojos o azules puros — por eso se
   muestrea el eje de cada arista y se decide por mayoría.
 
-## El límite de hoy: abren, pero todavía no pliegan
+## Reparar un dibujo ajeno: TRES arreglos y su orden
 
-Un patrón ajeno **entra y se edita**; que además **pliegue** exige que cada
-extremo muera en otro pliegue o en el borde, y eso no se cumple todavía en los
-dos ficheros medidos. Las cifras dicen que son dos problemas DISTINTOS:
+Para que un patrón **pliegue** no basta leerlo: cada extremo tiene que morir en
+otro pliegue o en el borde del papel, y un PDF dibujado a mano no cumple eso
+nunca del todo. El importador de PDF hace tres reparaciones, **en este orden**,
+y el orden es parte del arreglo:
 
-- **PDF (dragon_drop)**: 17 extremos sueltos por dentro. **16 están a ≤ 0,02 %**
-  de la escala —ruido de dibujo, soldable— y **uno a 0,526 (0,14 %)**, que es un
-  hueco de verdad del dibujo.
-- **PNG (GenericMan16)**: 30 extremos sueltos, **todos a 25,129 exactos**. Eso es
-  **una celda entera** de la rejilla (779/31). No es ruido: es una celda que el
-  detector de tinta no vio. Soldar no arregla esto; hay que detectar mejor.
+1. **Los extremos, entre sí** (fase 1). Dos extremos sueltos a un pelo uno del
+   otro son el mismo punto dibujado dos veces. Se resuelve el GRUPO y se le da
+   un solo destino; si en el grupo hay un vértice de verdad, manda él.
+2. **El extremo sobre el trazo** (fase 2) y la **soldadura**. Lo que muere en el
+   INTERIOR de otro trazo se proyecta sobre él, y el anfitrión **se parte** ahí.
+   Proyectar sin partir deja el extremo apoyado en una línea entera.
+3. **El rabillo** (fase 3). Un trazo dibujado más largo de lo debido asoma por el
+   otro lado de un nudo; se recorta hasta el nudo, y solo si lo que asoma es un
+   rabillo (≤ 20 % de su largo).
 
-Mientras eso siga así, el importador **avisa** («el patrón abre pero AÚN NO
-PLIEGA») en vez de rechazar el archivo.
+Las tres **dicen lo que hicieron** (`HealedGaps`, `WeldedTJunction`,
+`TrimmedOvershoot`): mover o borrar geometría ajena no puede ser invisible.
+
+**El tope del 20 % es deliberado.** Sin él, «que pliegue» se consigue borrando
+dibujo, y eso no es importar un patrón: es inventárselo. Media línea suelta se
+queda suelta, el importador avisa y el editor la arregla a mano.
+
+### Y el PNG todavía no pliega
+
+Sus 30 extremos sueltos están **todos a 25,129 exactos**, que es **una celda
+entera** de la rejilla (779/31). No es ruido de dibujo: es una celda que el
+detector de tinta no vio. Ninguna de las tres reparaciones aplica —no hay nada
+cerca que soldar—; hay que detectar mejor. Mientras siga así, el importador
+**avisa** («el patrón abre pero AÚN NO PLIEGA») en vez de rechazar el archivo.
 
 ### Cuidado al medir
 

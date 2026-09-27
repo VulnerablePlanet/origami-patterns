@@ -778,6 +778,12 @@ fn parse_incoming_bytes(
                 formats::pdf_import::PdfNote::HealedGaps { count } => format!(
                     "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
                 ),
+                formats::pdf_import::PdfNote::WeldedTJunction { count } => format!(
+                    "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
+                ),
+                formats::pdf_import::PdfNote::TrimmedOvershoot { count, longest } => format!(
+                    "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
+                ),
             })
             .collect();
         return document_from_pattern(&out.cp, avisos);
