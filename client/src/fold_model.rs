@@ -26,11 +26,14 @@ use nalgebra::Point3;
 pub const MIURA_3X3_JSON: &str = include_str!("../../engine/tests/fixtures/miura_3x3.json");
 
 /// Convierte coordenadas del engine (papel en el plano XY, pliegue en Z) a
-/// coordenadas de render de Bevy (Y hacia arriba): (x, y, z) → (x, z, y).
-/// El cambio de quiralidad no afecta al render (material de doble cara) y las
-/// normales se calculan DESPUÉS de la conversión.
+/// coordenadas de render de Bevy (Y hacia arriba): (x, y, z) → (x, z, −y).
+///
+/// Es una ROTACIÓN (determinante +1), no el intercambio (x, z, y) de antes: ese
+/// era un reflejo y el modelo se veía en espejo respecto a su patrón. La y del
+/// papel va a −Z, el «arriba» de la cámara cenital, igual que en
+/// `editor::paper_point_to_render`.
 pub fn engine_to_render(p: &Point3<f64>) -> Vec3 {
-    Vec3::new(p.x as f32, p.z as f32, p.y as f32)
+    Vec3::new(p.x as f32, p.z as f32, -p.y as f32)
 }
 
 /// Fracción del camino punto→ojo que se adelantan las líneas de pliegue para
@@ -484,12 +487,23 @@ mod tests {
         }
     }
 
-    /// GARANTIZA: la conversión engine→render intercambia Y y Z (papel plano
-    /// sobre el "suelo" XZ de Bevy, pliegue hacia arriba en Y).
+    /// GARANTIZA: la conversión engine→render lleva el papel al "suelo" XZ de
+    /// Bevy (pliegue hacia arriba en Y) y la y del papel a −Z, que es el
+    /// «arriba» de la cámara cenital.
     #[test]
-    fn engine_to_render_swaps_up_axis() {
+    fn engine_to_render_lays_paper_on_the_floor() {
         let p = Point3::new(1.0, 2.0, 3.0);
-        assert_eq!(engine_to_render(&p), Vec3::new(1.0, 3.0, 2.0));
+        assert_eq!(engine_to_render(&p), Vec3::new(1.0, 3.0, -2.0));
+    }
+
+    /// GARANTIZA: la conversión es una ROTACIÓN, no un reflejo (determinante
+    /// +1). Con un reflejo el modelo 3D se ve en espejo respecto al patrón, y
+    /// ninguna cámara lo deshace: una cámara solo rota.
+    #[test]
+    fn engine_to_render_is_a_proper_rotation() {
+        let e = |x, y, z| engine_to_render(&Point3::new(x, y, z));
+        let (ex, ey, ez) = (e(1.0, 0.0, 0.0), e(0.0, 1.0, 0.0), e(0.0, 0.0, 1.0));
+        assert!((ex.cross(ey) - ez).length() < 1e-6, "x × y = z también en render");
     }
 
     /// GARANTIZA: `current_positions` reconstruidas desde el estado coinciden
