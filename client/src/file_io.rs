@@ -693,7 +693,46 @@ fn document_from_pattern(
             .collect();
         let (spec, grid_notes) =
             editor_core::grid_inference::infer_grid_spec(doc.paper_extent(), &vertices, &segments);
-        doc.set_grid_spec(spec);
+
+        // SIN REJILLA EXACTA, REJILLA DE ESCALA — Y SE DECIDE POR FAMILIA, NO
+        // POR REJILLA ENTERA. Un patron del metodo del arbol no cae en ninguna y
+        // nunca va a caer, asi que la inferencia devuelve `Off` y hace bien:
+        // decir «la rejilla es esta» seria mentir. Pero dejar el lienzo sin NI UNA
+        // linea de referencia deja al usuario sin nada con lo que medir.
+        //
+        // Por FAMILIA porque el caso mixto existe y es el que se cuela: un patron
+        // puede sacar filas y quedarse sin columnas (`vertical: 0`), y entonces el
+        // eje caido se quedaba pelado mientras el otro tenia lineas. Cazado por
+        // `un_patron_sin_rejilla_exacta_recibe_una_de_escala`, que con el criterio
+        // «solo si cae la rejilla entera» pasaba de largo.
+        //
+        // Las diagonales se dejan COMO SALIERON: inventarlas sugiere un box
+        // pleating que este patron no es.
+        let inferidas = match spec {
+            editor_core::document::GridSpec::Explicit(f) => f,
+            _ => editor_core::document::GridFamilies { vertical: 0, horizontal: 0, diag45: 0 },
+        };
+        let escala = editor_core::grid_inference::grid_by_scale(doc.paper_extent(), &vertices);
+        // UNA division no es una rejilla: son los BORDES del papel. El eje queda
+        // sin ni una linea por dentro, que es justo lo que se esta arreglando, asi
+        // que cuenta como caido. Y no se pierde nada al sustituirlo: un «1» exacto
+        // no describe ninguna estructura interior que valga la pena conservar.
+        let sin_lineas = |n: u32| n <= 1;
+        let puestas = editor_core::document::GridFamilies {
+            vertical: if sin_lineas(inferidas.vertical) {
+                escala.vertical
+            } else {
+                inferidas.vertical
+            },
+            horizontal: if sin_lineas(inferidas.horizontal) {
+                escala.horizontal
+            } else {
+                inferidas.horizontal
+            },
+            diag45: inferidas.diag45,
+        };
+        let de_escala = puestas != inferidas;
+        doc.set_grid_families(puestas);
 
         if imported
             .notes
@@ -735,8 +774,17 @@ fn document_from_pattern(
             // Rejilla se la pone de un clic — y el snap que de verdad sirve en un
             // patron asi es el de OBJETO (extremo, interseccion, punto medio, y
             // cualquier punto sobre la linea con Ctrl), que no necesita rejilla.
+            let puesta = if de_escala {
+                let f = doc.grid_families();
+                format!(
+                    "; se deja una de {}x{} A LA ESCALA del patrón para poder dibujar (no es su rejilla:                      el patrón no cae en ninguna), ajustable en el panel Rejilla",
+                    f.vertical, f.horizontal
+                )
+            } else {
+                "; puedes poner una a mano en el panel Rejilla".to_string()
+            };
             avisos.push(format!(
-                "{alcance} ({}); puedes poner una a mano en el panel Rejilla (desmarca «Sin rejilla») —                  y el snap de extremo/intersección/punto medio funciona sin ella",
+                "{alcance} ({}){puesta} — y el snap de extremo/intersección/punto medio funciona sin rejilla",
                 motivos.join("; ")
             ));
         }
@@ -1091,6 +1139,16 @@ mod tests {
     /// documento resultante es la INFERIDA de la geometría del patrón
     /// importado (Front B) — no una heredada de ningún documento previo. Un
     /// pliegue en x=1/4 solo encaja en una rejilla de 4 columnas.
+    ///
+    /// # Por qué las FILAS ya no son 1
+    ///
+    /// Lo eran, y era incidental al fixture: sus `y` solo tocan los bordes del
+    /// papel, así que «1 división» es exacta y a la vez no dibuja NI UNA línea por
+    /// dentro. Eso deja un eje pelado —el defecto que el usuario reportó—, y desde
+    /// entonces un eje sin líneas interiores se rellena a la ESCALA del patrón. Lo
+    /// que este test defiende, que la rejilla sale del PATRÓN y no se hereda, sigue
+    /// en pie: las COLUMNAS, que son su corazón, siguen saliendo exactas del
+    /// pliegue a x=0,25.
     #[test]
     fn importar_un_patron_usa_la_rejilla_inferida_no_una_heredada() {
         let fold_text = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1],[0.25,0],[0.25,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[4,5]],"edges_assignment":["B","B","B","B","M"]}"#;
@@ -1100,11 +1158,50 @@ mod tests {
             doc.grid_spec(),
             editor_core::document::GridSpec::Explicit(editor_core::document::GridFamilies {
                 vertical: 4,
-                horizontal: 1,
+                horizontal: 4,
                 diag45: 0,
             }),
-            "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
-             cualquier documento previo abierto en el editor"
+            "las COLUMNAS se INFIEREN del pliegue a x=0.25 (4, exactas) y no son las de \
+             ningún documento previo; las FILAS se rellenan a la ESCALA porque «1» no \
+             dibuja ninguna línea interior"
+        );
+    }
+
+    /// GARANTIZA que un patron SIN rejilla exacta no se queda sin cuadricula.
+    ///
+    /// Un patron del metodo del arbol —los de Lang— no cae en ninguna rejilla y
+    /// nunca va a caer: medido en su `dragon_drop`, la coordenada 0,045459 no
+    /// ajusta a ninguna fraccion con denominador <= 512. La inferencia devuelve
+    /// `Off` y hace bien. Pero dejar el lienzo sin NI UNA linea de referencia deja
+    /// al usuario sin nada con lo que medir, y el patron hay que poder editarlo.
+    ///
+    /// Se pone una a la ESCALA del patron, y el aviso dice lo que es: ayuda de
+    /// dibujo, no la rejilla del patron. La diferencia entre inferir y adivinar
+    /// esta en lo que se le CUENTA al usuario.
+    #[test]
+    fn un_patron_sin_rejilla_exacta_recibe_una_de_escala() {
+        // Pliegues en coordenadas irracionales: no hay fraccion que valga.
+        let r2 = std::f64::consts::SQRT_2;
+        let fold_text = format!(
+            r#"{{"vertices_coords":[[0,0],[10,0],[10,10],[0,10],[{a},0],[{a},10],[{b},0],[{b},10]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[4,5],[6,7]],"edges_assignment":["B","B","B","B","M","V"]}}"#,
+            a = r2,
+            b = 3.0 * r2
+        );
+        let (doc, _prefs, note) =
+            parse_incoming(&fold_text, IncomingKind::Pattern).expect("importa");
+        let fams = doc.grid_families();
+        assert_ne!(
+            doc.grid_spec(),
+            editor_core::document::GridSpec::Off,
+            "no se deja al usuario sin cuadricula"
+        );
+        assert!(fams.vertical >= 4 && fams.horizontal >= 4, "la cuadricula es usable: {fams:?}");
+        assert_eq!(fams.diag45, 0, "las diagonales NO se inventan");
+        let n = note.expect("y se avisa");
+        let bajo = n.to_lowercase();
+        assert!(
+            bajo.contains("escala") && bajo.contains("no es su rejilla"),
+            "el aviso dice que es una ayuda de dibujo, no la rejilla del patron: {n}"
         );
     }
 
