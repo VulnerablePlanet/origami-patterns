@@ -61,10 +61,10 @@ use crate::app::{
     FoldModelRes, HistoryRes, OrbitRes, PaperSurface, SavedOrbitRes, SelectionRes,
     ViewTransitionRes,
 };
+use crate::build_task::{BuildComputation, BuildPoll, EditorBuildTaskRes};
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
 use crate::fold_animation::FoldAnimation;
-use crate::fold_model::FoldModel;
 use crate::gizmo_arc;
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map;
@@ -1996,31 +1996,23 @@ pub fn editor_undo_redo(
 
 /// `Enter` (o el botón "Construir 3D"): sketch → `to_crease_pattern` →
 /// validación local OBLIGATORIA → `FoldModel::from_cp`, por el MISMO camino
-/// de documento-nuevo que candidatos (2.8) y presets (3.3): selección,
-/// feedback, resaltado, historial 3D y animación desde cero, reencuadre de
-/// cámara y salida del modo editor hacia 3D. Cualquier rechazo deja el sketch
-/// INTACTO y el motivo consultable en [`EditorFeedbackRes`] (más log; el
-/// color del botón lo pinta `ui::button_visuals`).
-#[allow(clippy::too_many_arguments)]
+/// de documento-nuevo que candidatos (2.8) y presets (3.3). Cualquier rechazo
+/// deja el sketch INTACTO y el motivo consultable en [`EditorFeedbackRes`]
+/// (más log; el color del botón lo pinta `ui::button_visuals`).
+///
+/// Este system solo hace lo BARATO (planarizar y mirar que haya algo que
+/// plegar) y LANZA lo caro —validación y trayectoria— como tarea de fondo; lo
+/// recoge [`editor_build_finish`]. Ver `build_task` para el porqué.
 pub fn editor_build(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageReader<UiActionMsg>,
     document: Res<EditorDocumentRes>,
-    camera: Single<&Projection, With<Camera3d>>,
     // `Res` y NO `ResMut` a propósito: este flag lo DERIVA
     // `sync_editor_mode_from_stage` de la fase. Pedirlo mutable seria dejar la
     // puerta abierta a una segunda fuente de verdad, que es justo lo que el
     // refactor de fases quito. Ahora lo impide el compilador.
     mode: Res<EditorModeRes>,
-    mut transition: ResMut<ViewTransitionRes>,
-    mut saved: ResMut<SavedOrbitRes>,
-    mut draw_gesture: ResMut<EditorGestureRes>,
-    mut model: ResMut<FoldModelRes>,
-    mut history_3d: ResMut<HistoryRes>,
-    mut selection: ResMut<SelectionRes>,
-    mut drag_feedback: ResMut<DragFeedbackRes>,
-    mut highlight: ResMut<CollisionHighlightRes>,
-    mut anim: ResMut<FoldAnimationRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
     mut out: BuildOutcome,
 ) {
     // Drenado incondicional del reader, mismo criterio que el resto.
@@ -2029,6 +2021,11 @@ pub fn editor_build(
         return;
     }
     if !(keys.just_pressed(KeyCode::Enter) || button) {
+        return;
+    }
+    // Una construcción a la vez: un segundo `Enter` mientras calcula no
+    // lanza otra (competirían por el mismo hueco y la CPU).
+    if build_task.is_computing() {
         return;
     }
     // 1. Planarización (geometría del engine; el error es explicable en
@@ -2057,10 +2054,47 @@ pub fn editor_build(
     }
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
     //    plegado sin `validate_crease_pattern`; misma puerta que candidatos
-    //    y presets). El detalle por violación va al diálogo (6.3), con
-    //    click-para-localizar el vértice en el lienzo.
-    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
-    if !report.is_valid {
+    //    y presets) + trayectoria: la parte CARA, en segundo plano.
+    build_task.start(cp, document.0.clone());
+    out.feedback.0 = BuildFeedback::Computing;
+}
+
+/// Recoge la construcción que lanzó [`editor_build`] cuando termina, y aplica
+/// su veredicto por el MISMO camino de documento-nuevo que candidatos (2.8) y
+/// presets (3.3): selección, feedback, resaltado, historial 3D y animación
+/// desde cero, reencuadre de cámara y salida del modo editor hacia 3D.
+///
+/// Si el dibujo cambió o se salió del editor mientras calculaba, el resultado
+/// se descarta: describe un documento que ya no es el de la pantalla.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_build_finish(
+    document: Res<EditorDocumentRes>,
+    camera: Single<&Projection, With<Camera3d>>,
+    mode: Res<EditorModeRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+    mut saved: ResMut<SavedOrbitRes>,
+    mut draw_gesture: ResMut<EditorGestureRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history_3d: ResMut<HistoryRes>,
+    mut selection: ResMut<SelectionRes>,
+    mut drag_feedback: ResMut<DragFeedbackRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
+    mut anim: ResMut<FoldAnimationRes>,
+    mut out: BuildOutcome,
+) {
+    let computation = match build_task.poll(&document.0, mode.0) {
+        BuildPoll::Idle | BuildPoll::Computing => return,
+        BuildPoll::Stale => {
+            // «Calculando» ya no describe nada: el intento se abandonó.
+            if out.feedback.0 == BuildFeedback::Computing {
+                out.feedback.0 = BuildFeedback::Idle;
+            }
+            return;
+        }
+        BuildPoll::Done(computation) => computation,
+    };
+    match computation {
         // ¿El ÚNICO impedimento es que no pliega RÍGIDO? Entonces no es un
         // patrón malo: es origami que no pertenece a la clase 1-GDL —como todo
         // el origami complejo—. En vez de rechazarlo, se pliega por FÍSICA
@@ -2082,14 +2116,12 @@ pub fn editor_build(
         //
         // Las colisiones SÍ siguen siendo veto: eso es papel atravesando papel,
         // y no hay forma honesta de enseñarlo.
-        let only_rigid = report.collision_free != StageStatus::Failed
-            && report.rigid_foldability == StageStatus::Failed;
-        if only_rigid {
+        BuildComputation::NeedsPhysics { rigid_dof } => {
             out.pending_physics.0 = true;
             out.rejection.0 = None;
             // El aviso NOMBRA el motivo, que no es el mismo en los dos extremos
             // del conteo de GDL; ver `ValidationReport::rigid_dof`.
-            out.feedback.0 = BuildFeedback::Rejected(match report.rigid_dof {
+            out.feedback.0 = BuildFeedback::Rejected(match rigid_dof {
                 Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
                             con 3 en direcciones distintas, no gira. Haz que alguno cruce \
                             RECTO el vertice, o anade un cuarto. Se simula con FISICA \
@@ -2101,22 +2133,27 @@ pub fn editor_build(
                 ),
                 _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
             });
-            return;
         }
-        warn!("simular en 3D: el patrón no valida: {report:?}");
-        let info = rejection_from_report(&cp, &report);
-        out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
-        out.rejection.0 = Some(info);
-        return;
-    }
-    out.rejection.0 = None;
-    // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
-    match FoldModel::from_cp(cp) {
-        Ok(new_model) => {
+        BuildComputation::Invalid { cp, report } => {
+            warn!("simular en 3D: el patrón no valida: {report:?}");
+            let info = rejection_from_report(&cp, &report);
+            out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
+            out.rejection.0 = Some(info);
+        }
+        BuildComputation::Unsolved(err) => {
+            // Defensivo: un CP validado debe resolver trayectoria; si no, se
+            // rechaza explicando, sin panic ni documento a medias.
+            warn!("construir 3D: el patrón validó pero no resolvió trayectoria: {err}");
+            out.rejection.0 = None;
+            out.feedback.0 = BuildFeedback::Rejected(err);
+        }
+        BuildComputation::Ready(new_model) => {
+            // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
             info!(
                 "construir 3D: documento de {} elementos cargado como documento 3D",
                 document.0.len()
             );
+            out.rejection.0 = None;
             selection.0 = SelectionState::default();
             drag_feedback.0 = None;
             highlight.0.clear();
@@ -2130,7 +2167,7 @@ pub fn editor_build(
             let mut framed = saved.0.unwrap_or(orbit_fallback());
             framed.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             saved.0 = Some(framed);
-            model.0 = new_model;
+            model.0 = *new_model;
             out.feedback.0 = BuildFeedback::Built;
             // Salida del modo editor hacia 3D (mismo camino que la tecla E).
             out.stage.0.to_viewer();
@@ -2138,12 +2175,6 @@ pub fn editor_build(
             if transition.0.target() == ViewMode::TwoD {
                 transition.0.toggle();
             }
-        }
-        Err(err) => {
-            // Defensivo: un CP validado debe resolver trayectoria; si no, se
-            // rechaza explicando, sin panic ni documento a medias.
-            warn!("construir 3D: el patrón validó pero no resolvió trayectoria: {err}");
-            out.feedback.0 = BuildFeedback::Rejected(err);
         }
     }
 }

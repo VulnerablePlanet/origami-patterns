@@ -368,6 +368,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
+            .init_resource::<crate::build_task::EditorBuildTaskRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
@@ -449,7 +450,8 @@ impl Plugin for ClientPlugin {
                             editor_ui::editor_design_from_tree,
                         )
                             .chain(),
-                        editor_ui::editor_build,
+                        // Lanzar y recoger la construcción 3D, en ese orden.
+                        (editor_ui::editor_build, editor_ui::editor_build_finish).chain(),
                         editor_ui::editor_fold_physics,
                         editor_ui::edit_current_pattern,
                         // Arranca/detiene la simulación física del modelo 3D (8.7).

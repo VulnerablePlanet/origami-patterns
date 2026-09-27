@@ -370,8 +370,11 @@ fn toolbar(
         if !visible {
             continue;
         }
-        let clicked = if spec.action == UiAction::BuildFromSketch && editor_feedback.0.is_rejected()
-        {
+        let building = spec.action == UiAction::BuildFromSketch;
+        let clicked = if building && editor_feedback.0 == BuildFeedback::Computing {
+            // Un segundo clic no lanzaría nada (ver `editor_build`): se dice.
+            ui.add_enabled(false, egui::Button::new(spec.label)).clicked()
+        } else if building && editor_feedback.0.is_rejected() {
             ui.add(egui::Button::new(spec.label).fill(BUTTON_ERROR_FILL)).clicked()
         } else {
             ui.selectable_label(active, spec.label).clicked()
@@ -453,6 +456,11 @@ fn status_bar(
                         egui::Color32::from_rgb(230, 170, 60),
                         format!("Aviso: {reason}"),
                     );
+                }
+                BuildFeedback::Computing => {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Calculando el plegado…");
                 }
                 BuildFeedback::Idle | BuildFeedback::Built => {}
             }

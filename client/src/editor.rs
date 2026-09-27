@@ -150,6 +150,9 @@ pub enum BuildFeedback {
     Warning(String),
     /// El último intento construyó y cargó el documento 3D.
     Built,
+    /// Hay un intento EN VUELO: validación y trayectoria corren en segundo
+    /// plano (ver `build_task`). La barra de estado lo dice con un spinner.
+    Computing,
 }
 
 impl BuildFeedback {
