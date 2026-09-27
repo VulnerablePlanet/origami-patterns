@@ -64,6 +64,10 @@ pub enum PdfNote {
     /// del papel (un logotipo, un sello). Se ignoran y el papel se infiere de
     /// la caja envolvente.
     BorderIgnored { count: usize },
+    /// Trazos en GRIS NEUTRO ignorados: son lineas de construccion, no
+    /// pliegues. Colarlos como montana metería en el patron pliegues que el
+    /// autor no dibujo, asi que se dejan fuera y se dice cuantos.
+    AuxiliaryIgnored { count: usize },
     /// Trazos RECORTADOS hasta el vertice por el que pasaban: se dibujaron mas
     /// largos de lo debido y asomaban por el otro lado. Se dice cuantos y cuanto
     /// era el rabillo mas largo, porque recortar es borrar dibujo del autor.
@@ -190,6 +194,24 @@ fn tokenize(text: &str) -> Vec<Token> {
     out
 }
 
+/// Un trazo GRIS —poco saturado y de luminosidad media— es una linea AUXILIAR,
+/// no un pliegue. Lo dice la leyenda de la comunidad («gray lines represent
+/// auxiliary lines») y lo emite este mismo proyecto: el perfil de Color pinta las
+/// auxiliares en #738c9e.
+///
+/// Los umbrales estan MEDIDOS contra los colores que hay que separar, no elegidos
+/// a ojo. Saturacion (max-min de los canales): auxiliar de este proyecto 0,17;
+/// gris al 50 % del `dragon_drop` 0,00; y el MARRON de Lang, que si es pliegue,
+/// 0,29. El corte en 0,20 deja margen por los dos lados. La luminosidad excluye
+/// el negro (contorno del papel) y el blanco (invisible).
+fn es_auxiliar(state: &State) -> bool {
+    let (r, g, b) = state.color;
+    let (alto, bajo) = (r.max(g).max(b), r.min(g).min(b));
+    let saturacion = alto - bajo;
+    let luminosidad = (r + g + b) / 3.0;
+    saturacion <= 0.20 && (0.15..=0.85).contains(&luminosidad)
+}
+
 /// Que pliegue representa un trazo: manda el COLOR si cae en la leyenda, y si
 /// no decide el GUION. Es lo que exige un PDF real de Lang, cuyos trazos son
 /// verde y marron y se distinguen por la discontinuidad.
@@ -272,6 +294,7 @@ fn proyectar(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> ((f64, f64), f64) {
 
 pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut notes: Vec<PdfNote> = Vec::new();
+    let mut auxiliares = 0usize;
     let mut segments: Vec<ColoredSeg> = Vec::new();
     let mut vio_dibujo = false;
 
@@ -316,9 +339,18 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                             let v = &nums[nums.len() - 3..];
                             st.color = (v[0], v[1], v[2]);
                         }
-                        "G" if !nums.is_empty() => {
+                        "G" | "g" if !nums.is_empty() => {
                             let g = nums[nums.len() - 1];
                             st.color = (g, g, g);
+                        }
+                        // CMYK. NO es un extra: el `dragon_drop` de Lang no trae
+                        // ni un color RGB —cero `RG`, cero `G`— y pinta sus 305
+                        // tramos con `K`. Sin esto todo entra negro y la
+                        // asignacion se inventa.
+                        "K" | "k" if nums.len() >= 4 => {
+                            let v = &nums[nums.len() - 4..];
+                            let canal = |x: f64| ((1.0 - x) * (1.0 - v[3])).clamp(0.0, 1.0);
+                            st.color = (canal(v[0]), canal(v[1]), canal(v[2]));
                         }
                         "m" if nums.len() >= 2 => {
                             let p = st.ctm.apply((nums[nums.len() - 2], nums[nums.len() - 1]));
@@ -377,6 +409,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                                 if !notes.contains(&PdfNote::CurvedPath) {
                                     notes.push(PdfNote::CurvedPath);
                                 }
+                            } else if es_auxiliar(&st) {
+                                auxiliares += pending.len();
+                                pending.clear();
                             } else {
                                 let kind = classify(&st);
                                 for (a, b) in pending.drain(..) {
@@ -712,6 +747,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
         }
     }
+    if auxiliares > 0 {
+        notes.push(PdfNote::AuxiliaryIgnored { count: auxiliares });
+    }
     if curados > 0 {
         notes.push(PdfNote::HealedGaps { count: curados });
     }
@@ -967,6 +1005,101 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
 mod tests {
     use super::*;
     use engine::cp::CreaseAssignment;
+
+    /// GARANTIZA que el color CMYK se lee. Es EL caso real, no un extra.
+    ///
+    /// MEDIDO en el `dragon_drop` de Lang: el fichero no trae NI UN color RGB
+    /// —cero `RG`, cero `G`— y pinta sus 305 tramos con el operador `K`, que es
+    /// CMYK. Sin esto, todo entra negro y la asignacion se INVENTA: el patron
+    /// llegaba con 222 «montanas» donde el fichero dice rojo 94 (montana), azul
+    /// 81 (valle), verde 55 y marron 67 (por guion) y negro 6 (contorno).
+    ///
+    /// Los colores del test son los del fichero, exactos.
+    #[test]
+    fn el_color_cmyk_del_pdf_de_lang_se_lee() {
+        // El negro va como CONTORNO CERRADO: un trazo negro suelto es una
+        // anotacion por las reglas de este importador, y con razon.
+        let contenido = concat!(
+            "0 0.87 0.83 0 K []0 d
+",
+            "10 10 m 90 90 l S
+",
+            "0.65 0.55 0 0 K
+",
+            "10 90 m 90 10 l S
+",
+            "0 0 0 1 K
+",
+            "0 0 m 100 0 l 100 100 l 0 100 l 0 0 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        let cuenta =
+            |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
+        assert_eq!(
+            cuenta(CreaseAssignment::Mountain),
+            1,
+            "el rojo CMYK (0,0.87,0.83,0) es montana"
+        );
+        assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el azul CMYK (0.65,0.55,0,0) es valle");
+        assert!(
+            (largo(&out, CreaseAssignment::Border) - 400.0).abs() < 1e-9,
+            "el negro CMYK (0,0,0,1) es el contorno del papel: perimetro 400, no {}",
+            largo(&out, CreaseAssignment::Border)
+        );
+        assert!(
+            !out.notes.iter().any(|n| matches!(n, PdfNote::SolidBlackAsMountain { .. })),
+            "con los colores leidos no hace falta adivinar nada: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que un GRIS NEUTRO es una linea AUXILIAR y no un pliegue.
+    ///
+    /// En el `dragon_drop` de Lang hay dos tramos en gris al 50 % (`0 0 0 0.5 K`)
+    /// entre 305. No son pliegues: son referencias de construccion. Colarlos como
+    /// montana mete en el patron dos pliegues que el autor no dibujo, y eso
+    /// cambia lo que el motor pliega.
+    #[test]
+    fn el_gris_neutro_es_auxiliar_y_no_pliega() {
+        let contenido = concat!(
+            "0 0.87 0.83 0 K []0 d
+",
+            "0 0 m 100 0 l S
+",
+            "0 0 0 0.5 K
+",
+            "0 10 m 100 10 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        assert_eq!(out.cp.creases.len(), 1, "solo el rojo es pliegue");
+        assert!(
+            out.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryIgnored { count: 1 })),
+            "y se dice que se ignoro una auxiliar: {:?}",
+            out.notes
+        );
+    }
 
     /// Longitud total de los trazos de una clase. Contar TRAZOS no vale como
     /// invariante: la soldadura parte un lado del contorno en dos cuando un

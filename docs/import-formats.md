@@ -93,6 +93,8 @@ distintas: una es **leer** el patrón, otra es la **ayuda de dibujo**.
 | El eje `y` del **SVG** crece hacia abajo; el del PDF **no**. El importador de SVG voltea después de transformar; el de PDF no voltea | cabeceras de `svg_import` y `pdf_import` |
 | Un PDF real trae **anotaciones** (firma, logotipo) dibujadas en negro que se colaban como contorno del papel | `pdf_import`: poda de extremos libres y regla «el papel contiene al patrón» |
 | El negro **continuo** es ambiguo: borde y montaña se dibujan igual. Se emite `DashConvention` en vez de adivinar | `svg_import`, `pdf_import` |
+| **Un PDF de imprenta no trae color RGB, trae CMYK.** Medido en el `dragon_drop` de Lang: cero `RG`, cero `G`, y sus 305 tramos pintados con `K`. Sin leer CMYK todo entra negro y la asignación se INVENTA (entraba 222 montañas / 70 valles; lo que el fichero dice es 149 / 148) | `pdf_import`: operadores `K`/`k`, test `el_color_cmyk_del_pdf_de_lang_se_lee` |
+| El **gris** neutro es una línea AUXILIAR («gray lines represent auxiliary lines»), no un pliegue: colarlo como montaña mete pliegues que el autor no dibujó. Umbrales medidos contra lo que hay que separar: saturación 0,17 (la auxiliar de este proyecto), 0,00 (el gris de Lang) y **0,29 (su marrón, que sí es pliegue)** — el corte va en 0,20 | `pdf_import::es_auxiliar`, test `el_gris_neutro_es_auxiliar_y_no_pliega` |
 | Un pliegue que cruza el papel de lado a lado muere **sobre la línea** del contorno, no en un vértice suyo. La poda por grado lo tomaba por extremo suelto y se lo comía —en el `dragon_drop` de Lang, casi todas sus montañas. Terminar sobre otro trazo es una terminación legítima | `pdf_import`: `anclados`, test `el_negro_continuo_de_dentro_es_montana_no_borde` |
 | La inferencia de rejilla es un ACCESORIO y abortaba la importación entera. Un patrón que no pliega tiene que abrir igual: el editor existe para repararlo | `client/src/file_io.rs`, test `un_patron_que_no_pliega_se_abre_igual` |
 | Curar los extremos **contra una copia y moviendo los dos a la vez** no cura nada: dos extremos sueltos de rectas paralelas se proyectan cada uno sobre la recta **del otro** y acaban igual de separados, solo que cruzados. Los extremos se juntan **entre sí** antes de proyectarse sobre trazos | `pdf_import` fase 1, test `dos_extremos_sueltos_se_juntan_en_uno_y_no_se_cruzan` |
@@ -162,6 +164,19 @@ Las tres **dicen lo que hicieron** (`HealedGaps`, `WeldedTJunction`,
 **El tope del 20 % es deliberado.** Sin él, «que pliegue» se consigue borrando
 dibujo, y eso no es importar un patrón: es inventárselo. Media línea suelta se
 queda suelta, el importador avisa y el editor la arregla a mano.
+
+### Un patrón sin rejilla no es un patrón roto
+
+El `dragon_drop` de Lang **no cae en ninguna rejilla y nunca va a caer**: es
+método del árbol, y sus coordenadas no son fracciones del papel (medido: 0,045459
+no ajusta a ninguna fracción con denominador ≤ 512). La inferencia devuelve
+`GridSpec::Off` y hace bien; forzar una rejilla solo haría que cada *snap*
+aterrizara fuera del patrón.
+
+Lo que sí sirve ahí es el snap de **objeto** —extremo, intersección, punto medio y
+cualquier punto sobre la línea con Ctrl—, que no necesita rejilla. Y si se quiere
+una de todas formas, el panel **Rejilla** la pone: desmarcar «Sin rejilla» y elegir
+preset (8/16/24/32/64) o el control fino V/H/45. El aviso del import lo dice.
 
 ### Y el PNG todavía no pliega
 

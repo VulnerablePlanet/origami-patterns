@@ -728,7 +728,17 @@ fn document_from_pattern(
             } else {
                 "sin rejilla en algún eje"
             };
-            avisos.push(format!("{alcance} ({})", motivos.join("; ")));
+            // Y se dice QUE HACER. Un patron del metodo del arbol (los de Lang)
+            // no cae en ninguna rejilla y nunca va a caer: sus coordenadas no son
+            // fracciones del papel. Sin esta linea, el usuario lee «sin rejilla»
+            // y concluye que el editor no le deja dibujar, cuando el panel de
+            // Rejilla se la pone de un clic — y el snap que de verdad sirve en un
+            // patron asi es el de OBJETO (extremo, interseccion, punto medio, y
+            // cualquier punto sobre la linea con Ctrl), que no necesita rejilla.
+            avisos.push(format!(
+                "{alcance} ({}); puedes poner una a mano en el panel Rejilla (desmarca «Sin rejilla») —                  y el snap de extremo/intersección/punto medio funciona sin ella",
+                motivos.join("; ")
+            ));
         }
     }
 
@@ -777,6 +787,9 @@ fn parse_incoming_bytes(
                 }
                 formats::pdf_import::PdfNote::HealedGaps { count } => format!(
                     "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
+                ),
+                formats::pdf_import::PdfNote::AuxiliaryIgnored { count } => format!(
+                    "{count} trazo(s) GRISES ignorados: son lineas de construccion, no pliegues"
                 ),
                 formats::pdf_import::PdfNote::WeldedTJunction { count } => format!(
                     "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
