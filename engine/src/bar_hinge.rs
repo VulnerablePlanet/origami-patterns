@@ -811,6 +811,55 @@ pub(crate) fn constraint_jacobian(
     j
 }
 
+/// Por debajo de este |Rᵢᵢ| la QR con pivoteo no se considera de rango completo
+/// y el paso vuelve a la pseudo-inversa. Cuatro órdenes por ENCIMA del umbral
+/// de la pseudo-inversa (1e-12): el atajo se toma solo cuando no hay duda.
+const QR_FULL_RANK_TOL: f64 = 1e-8;
+
+/// El paso de Newton por QR con pivoteo de columnas, SOLO si es el mismo que el
+/// de la pseudo-inversa. `None` si no hay garantía de eso.
+///
+/// # Por qué da lo mismo
+///
+/// Con más ecuaciones que incógnitas y J de rango de columna completo, la
+/// solución de mínimos cuadrados es ÚNICA: la de la QR y la de la
+/// pseudo-inversa son la misma, salvo redondeo. Si J pierde rango (el estado
+/// plano es una bifurcación, y ahí degenera) hay infinitas, y la pseudo-inversa
+/// elige la de mínima norma: la QR no. Y con menos ecuaciones que incógnitas la
+/// solución tampoco es única. En esos dos casos, `None`.
+///
+/// # Por qué
+///
+/// Medido con el `dragon_drop` de Lang (J de 1245×846): la SVD densa de
+/// nalgebra, 1,6 s por paso; esta QR, 88 ms. `bar_hinge_solve` da decenas de
+/// pasos en patrones así.
+///
+/// # El límite, dicho
+///
+/// El rango se lee de la diagonal de R. Con pivoteo eso es fiable en la
+/// práctica, pero no es una cota: existen matrices (las de Kahan) con min|Rᵢᵢ|
+/// holgado y un valor singular diminuto. De ahí el margen de cuatro órdenes de
+/// [`QR_FULL_RANK_TOL`] sobre el umbral de la pseudo-inversa.
+fn qr_step_if_full_rank(j: &DMatrix<f64>, g: &DVector<f64>) -> Option<DVector<f64>> {
+    use faer::linalg::solvers::SolveLstsq;
+    let (filas, cols) = (j.nrows(), j.ncols());
+    if filas < cols || cols == 0 {
+        return None;
+    }
+    let a = faer::Mat::from_fn(filas, cols, |r, c| j[(r, c)]);
+    let qr = a.col_piv_qr();
+    let r = qr.R();
+    let menor = (0..cols).map(|i| r[(i, i)].abs()).fold(f64::INFINITY, f64::min);
+    // NaN también cuenta como «sin garantía».
+    if menor.is_nan() || menor <= QR_FULL_RANK_TOL {
+        return None;
+    }
+    let rhs = faer::Mat::from_fn(filas, 1, |r, _| g[r]);
+    let x = qr.solve_lstsq(&rhs);
+    let paso = DVector::from_fn(cols, |r, _| -x[(r, 0)]);
+    paso.iter().all(|v| v.is_finite()).then_some(paso)
+}
+
 /// Paso de Newton por mínimos cuadrados: `Δ = −J⁺·g` (pseudo-inversa vía SVD).
 ///
 /// `pub(crate)`: reutilizado por la reproyección de Newton del proyector 2.0.
@@ -820,6 +869,10 @@ pub(crate) fn least_squares_step(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<
     // vacío es el vector nulo; eso sí está definido.
     if j.nrows() == 0 || j.ncols() == 0 {
         return DVector::zeros(j.ncols());
+    }
+    // El atajo, cuando da EXACTAMENTE la misma solución (salvo redondeo).
+    if let Some(paso) = qr_step_if_full_rank(j, g) {
+        return paso;
     }
     let svd = j.clone().svd(true, true);
     match svd.pseudo_inverse(1e-12) {
@@ -1613,6 +1666,85 @@ mod tests {
             }
         }
         j
+    }
+
+    /// El paso de SIEMPRE: pseudo-inversa por SVD con el umbral 1e-12.
+    fn paso_svd(j: &DMatrix<f64>, g: &DVector<f64>) -> DVector<f64> {
+        -(j.clone().svd(true, true).pseudo_inverse(1e-12).unwrap() * g)
+    }
+
+    fn dif_rel(a: &DVector<f64>, b: &DVector<f64>) -> f64 {
+        (a - b).norm() / b.norm().max(1e-300)
+    }
+
+    /// GARANTIZA: con J de RANGO COMPLETO (más ecuaciones que incógnitas), la
+    /// QR con pivoteo da el MISMO paso que la pseudo-inversa: la solución de
+    /// mínimos cuadrados es única, así que solo puede diferir en redondeo.
+    #[test]
+    fn with_full_column_rank_the_qr_step_is_the_pseudo_inverse_one() {
+        // Alta y de rango completo, con escalas mezcladas.
+        let j = DMatrix::from_fn(40, 25, |r, c| {
+            let x = ((r * 31 + c * 17) % 97) as f64 / 97.0 - 0.5;
+            if r == c {
+                x + 3.0
+            } else {
+                x * 10f64.powi((c % 3) as i32 - 1)
+            }
+        });
+        let g = DVector::from_fn(40, |r, _| (r as f64 * 0.37).sin());
+        let qr = qr_step_if_full_rank(&j, &g).expect("rango completo: va por QR");
+        assert!(dif_rel(&qr, &paso_svd(&j, &g)) < 1e-10, "{}", dif_rel(&qr, &paso_svd(&j, &g)));
+
+        // Y en un patrón de verdad: el Miura 3×3 en la semilla del solver (12×12).
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/miura_3x3.json")).unwrap();
+        let interior: Vec<VertexId> = cp.interior_vertices().collect();
+        let fold: Vec<usize> =
+            (0..cp.creases.len()).filter(|&c| cp.creases[c].assignment.is_fold()).collect();
+        let semilla: Vec<f64> = (0..cp.creases.len())
+            .map(|c| SEED_FOLD * branch_sign(cp.creases[c].target_fold_angle))
+            .collect();
+        let j = constraint_jacobian(&cp, &interior, &semilla, &fold);
+        let g = constraints(&cp, &interior, &semilla);
+        if let Some(qr) = qr_step_if_full_rank(&j, &g) {
+            assert!(dif_rel(&qr, &paso_svd(&j, &g)) < 1e-10);
+        }
+    }
+
+    /// GARANTIZA: si J PIERDE RANGO, no hay atajo: devuelve `None` y el paso
+    /// sigue siendo la pseudo-inversa de mínima norma (con J deficiente, la QR
+    /// daría OTRA solución de mínimos cuadrados, no la de mínima norma).
+    #[test]
+    fn a_rank_deficient_jacobian_falls_back_to_the_svd() {
+        let mut j = DMatrix::from_fn(30, 12, |r, c| ((r * 7 + c * 13) % 23) as f64 - 11.0);
+        let copia = j.column(3).clone_owned();
+        j.set_column(7, &copia); // dos columnas iguales: rango 11
+        let g = DVector::from_fn(30, |r, _| r as f64);
+        assert!(qr_step_if_full_rank(&j, &g).is_none());
+        assert_eq!(least_squares_step(&j, &g), paso_svd(&j, &g), "vuelve a la SVD, exacto");
+
+        // El estado PLANO es la bifurcación: ahí J degenera en un patrón real.
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/miura_3x3.json")).unwrap();
+        let interior: Vec<VertexId> = cp.interior_vertices().collect();
+        let fold: Vec<usize> =
+            (0..cp.creases.len()).filter(|&c| cp.creases[c].assignment.is_fold()).collect();
+        let plano = vec![0.0; cp.creases.len()];
+        let j = constraint_jacobian(&cp, &interior, &plano, &fold);
+        let g = constraints(&cp, &interior, &plano);
+        assert!(qr_step_if_full_rank(&j, &g).is_none(), "en el plano J es deficiente");
+    }
+
+    /// GARANTIZA: con MENOS ecuaciones que incógnitas la QR de J no da la
+    /// solución de mínima norma, así que tampoco hay atajo.
+    #[test]
+    fn an_underdetermined_jacobian_falls_back_to_the_svd() {
+        let j = DMatrix::from_fn(6, 9, |r, c| {
+            ((r * 5 + c * 3) % 11) as f64 + if r == c { 4.0 } else { 0.0 }
+        });
+        let g = DVector::from_fn(6, |r, _| 1.0 + r as f64);
+        assert!(qr_step_if_full_rank(&j, &g).is_none());
+        assert_eq!(least_squares_step(&j, &g), paso_svd(&j, &g));
     }
 
     /// Ángulos deterministas en (−π, π): un LCG, para no depender de `rand`.
