@@ -757,25 +757,55 @@ pub(crate) fn constraints(
 ///
 /// `pub(crate)`: el proyector de Fase 2.0 linealiza el cierre de lazos con este
 /// mismo Jacobiano para extraer las direcciones factibles (núcleo).
+///
+/// # Solo los vértices que la crease toca
+///
+/// Una crease entra en el lazo de sus DOS extremos y en ningún otro: en las
+/// demás filas de su columna la diferencia es `(g − g)/2ε = 0` exacto. Antes se
+/// reevaluaban igualmente TODAS las restricciones por cada variable —y
+/// `vertex_star` recorre todas las creases en cada llamada—, así que el coste
+/// era `p · vértices · creases`: medido con un patrón de la comunidad de 886
+/// creases, 795 ms por Jacobiano, y `bar_hinge_solve` monta uno por iteración. Ahora
+/// la topología se calcula UNA vez por llamada y cada columna recalcula solo
+/// sus vértices, con el MISMO orden de productos: el Jacobiano es idéntico BIT
+/// A BIT (lo sujeta `the_jacobian_is_bit_for_bit_the_brute_force_one`), y
+/// montarlo baja de 795 ms a 2,5 ms (medido en el mismo proceso, alternando).
 pub(crate) fn constraint_jacobian(
     cp: &CreasePattern,
     interior: &[VertexId],
     fold_angles: &[f64],
     vars: &[usize],
 ) -> DMatrix<f64> {
-    let rows = 3 * interior.len();
-    let mut j = DMatrix::zeros(rows, vars.len());
+    let stars: Vec<Vec<CreaseId>> = interior.iter().map(|&v| cp.vertex_star(v)).collect();
+    let sectors: Vec<Vec<f64>> = interior.iter().map(|&v| cp.sector_angles(v)).collect();
+    // Filas (vértices interiores) en que entra cada crease.
+    let mut rows_of: Vec<Vec<usize>> = vec![Vec::new(); cp.creases.len()];
+    for (k, star) in stars.iter().enumerate() {
+        for &c in star {
+            rows_of[c].push(k);
+        }
+    }
+    // `loop_matrix` con la estrella ya calculada: mismo orden de productos.
+    let residual_at = |k: usize, fa: &[f64]| {
+        let mut m = Matrix3::identity();
+        for (i, &c) in stars[k].iter().enumerate() {
+            m *= rot_x(fa[c]) * rot_z(sectors[k][i]);
+        }
+        skew_residual(&m)
+    };
+    let mut j = DMatrix::zeros(3 * interior.len(), vars.len());
     let mut fa = fold_angles.to_vec();
     for (col, &c) in vars.iter().enumerate() {
         let orig = fa[c];
-        fa[c] = orig + FD_EPS;
-        let gp = constraints(cp, interior, &fa);
-        fa[c] = orig - FD_EPS;
-        let gm = constraints(cp, interior, &fa);
-        fa[c] = orig;
-        let d = (gp - gm) / (2.0 * FD_EPS);
-        for r in 0..rows {
-            j[(r, col)] = d[r];
+        for &k in &rows_of[c] {
+            fa[c] = orig + FD_EPS;
+            let gp = residual_at(k, &fa);
+            fa[c] = orig - FD_EPS;
+            let gm = residual_at(k, &fa);
+            fa[c] = orig;
+            j[(3 * k, col)] = (gp.x - gm.x) / (2.0 * FD_EPS);
+            j[(3 * k + 1, col)] = (gp.y - gm.y) / (2.0 * FD_EPS);
+            j[(3 * k + 2, col)] = (gp.z - gm.z) / (2.0 * FD_EPS);
         }
     }
     j
@@ -1551,5 +1581,97 @@ fn place_face(
             let p = r * paper_point(cp, vi) + t;
             positions[vi] = Some(Point3::from(p));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// El Jacobiano de SIEMPRE, por fuerza bruta: por cada variable reevalúa
+    /// TODAS las restricciones. Se conserva aquí como REFERENCIA del de
+    /// producción, que tiene que dar exactamente lo mismo.
+    fn jacobiano_de_referencia(
+        cp: &CreasePattern,
+        interior: &[VertexId],
+        fold_angles: &[f64],
+        vars: &[usize],
+    ) -> DMatrix<f64> {
+        let rows = 3 * interior.len();
+        let mut j = DMatrix::zeros(rows, vars.len());
+        let mut fa = fold_angles.to_vec();
+        for (col, &c) in vars.iter().enumerate() {
+            let orig = fa[c];
+            fa[c] = orig + FD_EPS;
+            let gp = constraints(cp, interior, &fa);
+            fa[c] = orig - FD_EPS;
+            let gm = constraints(cp, interior, &fa);
+            fa[c] = orig;
+            let d = (gp - gm) / (2.0 * FD_EPS);
+            for r in 0..rows {
+                j[(r, col)] = d[r];
+            }
+        }
+        j
+    }
+
+    /// Ángulos deterministas en (−π, π): un LCG, para no depender de `rand`.
+    fn angulos(n: usize, semilla: u64) -> Vec<f64> {
+        let mut x = semilla;
+        (0..n)
+            .map(|_| {
+                x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                ((x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0) * std::f64::consts::PI
+            })
+            .collect()
+    }
+
+    /// GARANTIZA: `constraint_jacobian` da el MISMO Jacobiano, BIT A BIT, que
+    /// la fuerza bruta de siempre, en todos los fixtures, en varios estados
+    /// (plano, la semilla del solver, ángulos arbitrarios) y con subconjuntos
+    /// de variables (como el `free` de la continuación).
+    ///
+    /// Es la red de una refactorización de RENDIMIENTO: el solver tiene que ver
+    /// exactamente los mismos números, porque sus veredictos (el GDL, el colapso
+    /// al plano) dependen de umbrales, y un bit distinto podría cruzarlos.
+    #[test]
+    fn the_jacobian_is_bit_for_bit_the_brute_force_one() {
+        let fixtures = [
+            include_str!("../tests/fixtures/miura_3x3.json"),
+            include_str!("../tests/fixtures/non_rigid.json"),
+            include_str!("../tests/fixtures/single_vertex_miura.json"),
+            include_str!("../tests/fixtures/kawasaki_violation.json"),
+            include_str!("../tests/fixtures/maekawa_violation.json"),
+        ];
+        let mut comparados = 0;
+        for json in fixtures {
+            let cp = CreasePattern::from_json_str(json).unwrap();
+            let interior: Vec<VertexId> = cp.interior_vertices().collect();
+            let fold: Vec<usize> =
+                (0..cp.creases.len()).filter(|&c| cp.creases[c].assignment.is_fold()).collect();
+            let todas: Vec<usize> = (0..cp.creases.len()).collect();
+            let alternas: Vec<usize> = fold.iter().copied().step_by(2).collect();
+            let semilla: Vec<f64> = (0..cp.creases.len())
+                .map(|c| SEED_FOLD * branch_sign(cp.creases[c].target_fold_angle))
+                .collect();
+            let estados = [
+                vec![0.0; cp.creases.len()],
+                semilla,
+                angulos(cp.creases.len(), 7),
+                angulos(cp.creases.len(), 99),
+            ];
+            for fa in &estados {
+                for vars in [&fold, &todas, &alternas] {
+                    let nuevo = constraint_jacobian(&cp, &interior, fa, vars);
+                    let viejo = jacobiano_de_referencia(&cp, &interior, fa, vars);
+                    assert_eq!(nuevo.shape(), viejo.shape());
+                    for (a, b) in nuevo.iter().zip(viejo.iter()) {
+                        assert_eq!(a.to_bits(), b.to_bits(), "difiere: {a:e} frente a {b:e}");
+                    }
+                    comparados += 1;
+                }
+            }
+        }
+        assert_eq!(comparados, 5 * 4 * 3);
     }
 }
