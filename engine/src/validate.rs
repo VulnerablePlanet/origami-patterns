@@ -5,7 +5,7 @@
 //! persistir en PostgreSQL: los CPs inválidos también tienen valor como dataset
 //! futuro.
 
-use crate::bar_hinge::{bar_hinge_solve, BarHingeConfig, RigidFoldError};
+use crate::bar_hinge::{bar_hinge_solve, BarHingeConfig, FoldTrajectory, RigidFoldError};
 use crate::collision::{moller_intersect, IntersectResult, Triangle3};
 use crate::cp::{CreasePattern, Face, VertexId};
 use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
@@ -102,6 +102,27 @@ pub struct ValidationReport {
 /// generativo. Un CP que viola Maekawa viola también la etapa local; el informe
 /// lo dice dos veces a propósito.
 pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) -> ValidationReport {
+    validate_and_solve(cp, config).report
+}
+
+/// El informe de validación MÁS lo que contestó el solver rígido.
+#[derive(Debug)]
+pub struct Validated {
+    pub report: ValidationReport,
+    /// La respuesta de `bar_hinge_solve` en la etapa 4, TAL CUAL: la
+    /// trayectoria si la hubo (con el GDL que sea) o el error. `None` si una
+    /// etapa anterior cortó y el solver no llegó a correr.
+    pub rigid: Option<Result<FoldTrajectory, RigidFoldError>>,
+}
+
+/// [`validate_crease_pattern`] sin TIRAR la respuesta del solver rígido.
+///
+/// Esa respuesta es lo caro de validar —medido con un patrón de la comunidad de
+/// 886 creases: 105 s en release para concluir «0 GDL»—, y quien valida suele
+/// necesitarla justo después: la trayectoria para cargar el modelo 3D, o el
+/// error para saber que por el camino rígido no hay nada que buscar. Tirarla
+/// obligaba a calcularla otra vez.
+pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Validated {
     // Etapa 1: Kawasaki (Warning o fallo duro según `strict_flat_foldability`,
     // igual que Maekawa y por la MISMA razón).
     //
@@ -131,7 +152,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
         Err(v) => (StageStatus::Warning, v),
     };
     if kawasaki == StageStatus::Failed {
-        return ValidationReport {
+        let report = ValidationReport {
             kawasaki,
             kawasaki_violations,
             maekawa: StageStatus::Skipped,
@@ -143,6 +164,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
+        return Validated { report, rigid: None };
     }
 
     // Etapa 2: Maekawa (Warning o fallo duro según ADR-0001).
@@ -154,7 +176,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
         Err(v) => (StageStatus::Warning, v),
     };
     if maekawa == StageStatus::Failed {
-        return ValidationReport {
+        let report = ValidationReport {
             kawasaki,
             kawasaki_violations,
             maekawa,
@@ -166,6 +188,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
+        return Validated { report, rigid: None };
     }
 
     // Etapa 3: plano-plegabilidad LOCAL (Warning o fallo duro según ADR-0001,
@@ -178,7 +201,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
             Err(v) => (StageStatus::Warning, v),
         };
     if local_flat_foldability == StageStatus::Failed {
-        return ValidationReport {
+        let report = ValidationReport {
             kawasaki,
             kawasaki_violations,
             maekawa,
@@ -190,6 +213,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
+        return Validated { report, rigid: None };
     }
 
     // Etapa 4: plegabilidad rígida (barra-bisagra). Fallo duro SIEMPRE.
@@ -209,10 +233,10 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
         Err(RigidFoldError::NotSingleDof { detected }) => Some(*detected),
         Err(_) => None,
     };
-    let trajectory = match resultado {
+    let trajectory = match &resultado {
         Ok(t) if t.dof == 1 => t,
         _ => {
-            return ValidationReport {
+            let report = ValidationReport {
                 kawasaki,
                 kawasaki_violations,
                 maekawa,
@@ -224,6 +248,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
                 collision_free: StageStatus::Skipped,
                 is_valid: false,
             };
+            return Validated { report, rigid: Some(resultado) };
         }
     };
 
@@ -239,7 +264,7 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
     // (ADR-0001).
     let is_valid = collision_free == StageStatus::Passed;
 
-    ValidationReport {
+    let report = ValidationReport {
         kawasaki,
         kawasaki_violations,
         maekawa,
@@ -250,7 +275,8 @@ pub fn validate_crease_pattern(cp: &CreasePattern, config: &ValidationConfig) ->
         rigid_dof: Some(1),
         collision_free,
         is_valid,
-    }
+    };
+    Validated { report, rigid: Some(resultado) }
 }
 
 /// Busca penetración entre paneles NO adyacentes en un frame.

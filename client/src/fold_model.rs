@@ -117,6 +117,13 @@ impl FoldModel {
     pub fn from_cp(cp: CreasePattern) -> Result<Self, String> {
         let trajectory =
             bar_hinge_solve(&cp, &BarHingeConfig::default()).map_err(|e| e.to_string())?;
+        Self::from_trajectory(cp, trajectory)
+    }
+
+    /// Monta el modelo con una trayectoria YA resuelta para `cp` (la que
+    /// devuelve `engine::validate::validate_and_solve`): resolverla otra vez
+    /// cuesta lo mismo que validar, y con un patrón grande son minutos.
+    pub fn from_trajectory(cp: CreasePattern, trajectory: FoldTrajectory) -> Result<Self, String> {
         if trajectory.frames.is_empty() {
             return Err("la trayectoria no contiene frames".into());
         }

@@ -61,7 +61,9 @@ use crate::app::{
     FoldModelRes, HistoryRes, OrbitRes, PaperSurface, SavedOrbitRes, SelectionRes,
     ViewTransitionRes,
 };
-use crate::build_task::{BuildComputation, BuildPoll, EditorBuildTaskRes};
+use crate::build_task::{
+    BuildComputation, BuildPoll, BuildRequest, EditorBuildTaskRes, PhysicsReason,
+};
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
 use crate::fold_animation::FoldAnimation;
@@ -83,7 +85,7 @@ use editor_core::snapping::{self, SnapConfig, SnapKind};
 use editor_core::stage::{DesignStage, StageFlow};
 use editor_core::tree_sketch;
 use engine::planar::{PlanarError, SegmentAssignment};
-use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, ValidationReport};
+use engine::validate::{StageStatus, ValidationReport};
 
 /// Colores del modo editor. Los trazos usan LOS MISMOS tonos montaña/valle
 /// que `fold_model::crease_base_color` (coherencia visual con la vista 2D del
@@ -436,7 +438,6 @@ pub struct RotateDrag {
 pub struct BuildOutcome<'w> {
     pub feedback: ResMut<'w, EditorFeedbackRes>,
     pub rejection: ResMut<'w, EditorRejectionRes>,
-    pub pending_physics: ResMut<'w, PendingPhysicsFoldRes>,
     pub stage: ResMut<'w, EditorStageRes>,
 }
 
@@ -451,12 +452,6 @@ pub struct EditorToolPanels<'w> {
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
 }
-
-/// «`Enter` no pudo plegar rígido; hazlo por física». Es un recurso y no un
-/// `UiActionMsg` porque un mismo system no puede leer y escribir el mismo tipo
-/// de mensaje en Bevy (accesos en conflicto), y `editor_build` ya lee acciones.
-#[derive(Resource, Default)]
-pub struct PendingPhysicsFoldRes(pub bool);
 
 /// Gesto de rotación en curso. Mientras exista RECLAMA el botón izquierdo, igual
 /// que el gesto de guía: girar la hoja no puede dibujar un trazo a la vez.
@@ -1094,33 +1089,24 @@ pub fn edit_current_pattern(
 /// que haya nada malo en el patrón. Aquí se relaja hacia los ángulos objetivo
 /// con `engine::physics`, sin exigir 1 GDL.
 ///
-/// Lo que SÍ se sigue exigiendo es KAWASAKI: es geometría dura (si los ángulos
-/// alternos no se compensan, ninguna asignación M/V pliega ese vértice) y
-/// dejarlo pasar sería fabricar un plegado inexistente. Maekawa y la
-/// plano-plegabilidad local siguen siendo avisos (ADR-0001): la física los
-/// delata distorsionando, no fingiendo.
-#[allow(clippy::too_many_arguments)]
+/// Solo LANZA: validar y montar la sesión corre en segundo plano (ver
+/// `build_task`) y lo recoge [`editor_build_finish`], igual que `Enter`.
 pub fn editor_fold_physics(
     mut actions: MessageReader<UiActionMsg>,
     keys: Res<ButtonInput<KeyCode>>,
     // Derivado de la fase: solo lectura (ver `editor_build`).
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
-    camera: Single<&Projection, With<Camera3d>>,
-    mut saved: ResMut<SavedOrbitRes>,
-    mut transition: ResMut<ViewTransitionRes>,
-    mut session: ResMut<crate::app::PhysicsSessionRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     mut rejection: ResMut<EditorRejectionRes>,
-    mut draw_gesture: ResMut<EditorGestureRes>,
-    mut pending_physics: ResMut<PendingPhysicsFoldRes>,
-    mut stage: ResMut<EditorStageRes>,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
-    // La petición pendiente viene de `editor_build`: `Enter` no pudo plegar
-    // rígido y delega aquí. Se consume siempre, haya o no plegado.
-    let from_enter = std::mem::take(&mut pending_physics.0);
-    if !mode.0 || !(button || from_enter || keys.just_pressed(KeyCode::F6)) {
+    if !mode.0 || !(button || keys.just_pressed(KeyCode::F6)) {
+        return;
+    }
+    // Una construcción a la vez (ver `editor_build`).
+    if build_task.is_computing() {
         return;
     }
     let cp = match document.0.to_crease_pattern() {
@@ -1140,76 +1126,56 @@ pub fn editor_fold_physics(
     //
     // Lo que sí se conserva es DECIRLO: el informe se guarda entero y el
     // diálogo lo enseña como aviso localizable en el lienzo.
-    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
     rejection.0 = None;
-    match engine::physics::PhysicsSession::folded_from_pattern(
-        &cp,
-        &engine::physics::PhysicsParams::default(),
-        engine::physics::Material::default(),
-    ) {
-        Ok(s) => {
-            // Reencuadre diferido, igual que «Simular en 3D»: `view_toggle`
-            // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
-            // con la órbita CENITAL del editor, mirando el papel a plomo: se
-            // entra al 3D sin ver nada del relieve.
-            let (fov_y, aspect) = perspective_params(&camera);
-            let folded: Vec<Vec3> =
-                s.positions().iter().map(crate::fold_model::engine_to_render).collect();
-            let mut framed = saved.0.unwrap_or(orbit_fallback());
-            framed.pitch = DEFAULT_FOLDED_PITCH;
-            framed.frame_points(&folded, fov_y, aspect, 0.5);
-            saved.0 = Some(framed);
-            // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
-            // para que se lea como lo que es. El anterior empezaba por «Plegado
-            // APROXIMADO» y hablaba del teorema antes que del papel; leído desde
-            // el otro lado sonaba a «esto ha salido mal», cuando lo que dice es
-            // que la figura no se dejará aplastar del todo. El plegado en 3D
-            // funciona igual — medido: vértices que violan Maekawa los resuelve
-            // `bar_hinge_solve` con trayectoria completa.
-            //
-            // Kawasaki entra en el mismo saco desde 6.2, y por el mismo motivo:
-            // habla de APLANAR. Va primero porque es la condición de ángulos, y
-            // un vértice que la viola no aplana ni cambiándole la asignación
-            // M/V — mientras que Maekawa sí se arregla con la tecla C.
-            let aviso =
-                match (report.kawasaki_violations.first(), report.maekawa_violations.first()) {
-                    (Some(k), _) => Some(format!(
-                        "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
-                     vertice no cierran (Kawasaki, residuo {:.2e}). Es una propiedad de tu \
-                     dibujo, no un fallo — el origami complejo lo hace constantemente.",
-                        k.residual
-                    )),
-                    (None, Some(v)) => Some(format!(
-                        "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
-                     {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
-                     propiedad de tu dibujo, no un fallo.",
-                        v.mountains, v.valleys
-                    )),
-                    (None, None) => None,
-                };
-            feedback.0 = match aviso {
-                Some(t) => BuildFeedback::Warning(t),
-                None => BuildFeedback::Idle,
-            };
-            session.0 = Some(crate::app::PhysicsView {
-                session: s,
-                cp,
-                distortion_checked: false,
-                refinement_tried: false,
-                refining_last_frame: None,
-            });
-            rejection.0 = None;
-            // Salida a 3D por el MISMO camino que «Simular en 3D».
-            stage.0.to_viewer();
-            draw_gesture.0 = None;
-            if transition.0.target() == ViewMode::TwoD {
-                transition.0.toggle();
-            }
-        }
-        Err(err) => {
-            warn!("plegado por fisica rechazado: {err}");
-            feedback.0 = BuildFeedback::Rejected(format!("No se pudo plegar: {err}"));
-        }
+    build_task.start(cp, document.0.clone(), BuildRequest::Physics);
+    feedback.0 = BuildFeedback::Computing;
+}
+
+/// El aviso de un plegado por FÍSICA, que SALIÓ ADELANTE (ámbar, no rojo).
+fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<String> {
+    if reason == PhysicsReason::NotRigid {
+        // Se pidió el camino rígido: lo que el usuario necesita saber es POR QUÉ
+        // no lo hubo. El aviso NOMBRA el motivo, que no es el mismo en los dos
+        // extremos del conteo de GDL; ver `ValidationReport::rigid_dof`.
+        return Some(match report.rigid_dof {
+            Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
+                        con 3 en direcciones distintas, no gira. Haz que alguno cruce \
+                        RECTO el vertice, o anade un cuarto. Se simula con FISICA \
+                        (aproximado)"
+                .to_string(),
+            Some(n) if n > 1 => format!(
+                "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
+                 (aproximado)"
+            ),
+            _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+        });
+    }
+    // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
+    // para que se lea como lo que es. El anterior empezaba por «Plegado
+    // APROXIMADO» y hablaba del teorema antes que del papel; leído desde
+    // el otro lado sonaba a «esto ha salido mal», cuando lo que dice es
+    // que la figura no se dejará aplastar del todo. El plegado en 3D
+    // funciona igual — medido: vértices que violan Maekawa los resuelve
+    // `bar_hinge_solve` con trayectoria completa.
+    //
+    // Kawasaki entra en el mismo saco desde 6.2, y por el mismo motivo:
+    // habla de APLANAR. Va primero porque es la condición de ángulos, y
+    // un vértice que la viola no aplana ni cambiándole la asignación
+    // M/V — mientras que Maekawa sí se arregla con la tecla C.
+    match (report.kawasaki_violations.first(), report.maekawa_violations.first()) {
+        (Some(k), _) => Some(format!(
+            "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
+             vertice no cierran (Kawasaki, residuo {:.2e}). Es una propiedad de tu \
+             dibujo, no un fallo — el origami complejo lo hace constantemente.",
+            k.residual
+        )),
+        (None, Some(v)) => Some(format!(
+            "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
+             {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
+             propiedad de tu dibujo, no un fallo.",
+            v.mountains, v.valleys
+        )),
+        (None, None) => None,
     }
 }
 
@@ -2055,7 +2021,7 @@ pub fn editor_build(
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
     //    plegado sin `validate_crease_pattern`; misma puerta que candidatos
     //    y presets) + trayectoria: la parte CARA, en segundo plano.
-    build_task.start(cp, document.0.clone());
+    build_task.start(cp, document.0.clone(), BuildRequest::Rigid);
     out.feedback.0 = BuildFeedback::Computing;
 }
 
@@ -2081,6 +2047,7 @@ pub fn editor_build_finish(
     mut drag_feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut anim: ResMut<FoldAnimationRes>,
+    mut physics: ResMut<crate::app::PhysicsSessionRes>,
     mut out: BuildOutcome,
 ) {
     let computation = match build_task.poll(&document.0, mode.0) {
@@ -2116,23 +2083,36 @@ pub fn editor_build_finish(
         //
         // Las colisiones SÍ siguen siendo veto: eso es papel atravesando papel,
         // y no hay forma honesta de enseñarlo.
-        BuildComputation::NeedsPhysics { rigid_dof } => {
-            out.pending_physics.0 = true;
-            out.rejection.0 = None;
-            // El aviso NOMBRA el motivo, que no es el mismo en los dos extremos
-            // del conteo de GDL; ver `ValidationReport::rigid_dof`.
-            out.feedback.0 = BuildFeedback::Rejected(match rigid_dof {
-                Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
-                            con 3 en direcciones distintas, no gira. Haz que alguno cruce \
-                            RECTO el vertice, o anade un cuarto. Se simula con FISICA \
-                            (aproximado)"
-                    .to_string(),
-                Some(n) if n > 1 => format!(
-                    "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
-                     (aproximado)"
-                ),
-                _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+        BuildComputation::Physics { session: sesion, cp, report, reason } => {
+            // Reencuadre diferido, igual que el camino rígido: `view_toggle`
+            // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
+            // con la órbita CENITAL del editor, mirando el papel a plomo: se
+            // entra al 3D sin ver nada del relieve.
+            let (fov_y, aspect) = perspective_params(&camera);
+            let folded: Vec<Vec3> =
+                sesion.positions().iter().map(crate::fold_model::engine_to_render).collect();
+            let mut framed = saved.0.unwrap_or(orbit_fallback());
+            framed.pitch = DEFAULT_FOLDED_PITCH;
+            framed.frame_points(&folded, fov_y, aspect, 0.5);
+            saved.0 = Some(framed);
+            out.feedback.0 = match physics_warning(&report, reason) {
+                Some(t) => BuildFeedback::Warning(t),
+                None => BuildFeedback::Idle,
+            };
+            physics.0 = Some(crate::app::PhysicsView {
+                session: *sesion,
+                cp,
+                distortion_checked: false,
+                refinement_tried: false,
+                refining_last_frame: None,
             });
+            out.rejection.0 = None;
+            // Salida a 3D por el MISMO camino que el plegado rígido.
+            out.stage.0.to_viewer();
+            draw_gesture.0 = None;
+            if transition.0.target() == ViewMode::TwoD {
+                transition.0.toggle();
+            }
         }
         BuildComputation::Invalid { cp, report } => {
             warn!("simular en 3D: el patrón no valida: {report:?}");
@@ -2140,10 +2120,11 @@ pub fn editor_build_finish(
             out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
             out.rejection.0 = Some(info);
         }
-        BuildComputation::Unsolved(err) => {
-            // Defensivo: un CP validado debe resolver trayectoria; si no, se
-            // rechaza explicando, sin panic ni documento a medias.
-            warn!("construir 3D: el patrón validó pero no resolvió trayectoria: {err}");
+        BuildComputation::Failed(err) => {
+            // Defensivo: un CP validado debe resolver trayectoria, y una sesión
+            // de física montarse; si no, se rechaza explicando, sin panic ni
+            // documento a medias.
+            warn!("construir 3D: no se pudo construir: {err}");
             out.rejection.0 = None;
             out.feedback.0 = BuildFeedback::Rejected(err);
         }

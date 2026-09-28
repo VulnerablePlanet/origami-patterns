@@ -26,6 +26,7 @@ use crate::generators_ui;
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
+use crate::physics_pacing;
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
 use crate::selection::SelectionState;
@@ -355,7 +356,6 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorViewRes>()
             .init_resource::<editor_ui::EditorGuideGestureRes>()
             .init_resource::<editor_ui::EditorRotateGestureRes>()
-            .init_resource::<editor_ui::PendingPhysicsFoldRes>()
             .init_resource::<editor_ui::EditorPanGestureRes>()
             .init_resource::<editor_ui::EditorCursorRes>()
             .init_resource::<ui::CommandPaletteRes>()
@@ -1311,7 +1311,7 @@ fn physics_mode_toggle(
 /// menos de dos décimas—, que es el umbral por debajo del cual un mando se
 /// siente inmediato. Subirlo más no mejora la sensación y sí el coste por frame
 /// en patrones grandes, donde cada paso lleva XPBD y detección continua.
-const PHYSICS_STEPS_PER_FRAME: usize = 8;
+pub const PHYSICS_STEPS_PER_FRAME: usize = 8;
 
 /// Si hay sesión física activa, avanza un frame y vuelca sus posiciones en la
 /// malla del papel. Reusa la triangulación de la malla de colisión de la sesión
@@ -1347,11 +1347,20 @@ fn sync_physics_mesh(
     //   siete son los que quitan la TURBULENCIA — un intento anterior de
     //   arreglarlo bajando esto a un paso conservaba el ritmo y conservaba
     //   también la turbulencia, porque atacaba el síntoma equivocado.
-    for _ in 0..PHYSICS_STEPS_PER_FRAME {
+    //
+    // Y con PRESUPUESTO para el trabajo APLAZABLE —construir y afinar el
+    // recorrido—, donde un paso es una muestra entera: medido, 60 ms con un
+    // patrón de 886 creases, así que ocho eran medio segundo por fotograma y la
+    // vista parecía colgada. Ver `physics_pacing`.
+    let deferrable = sess.is_building_trajectory() || sess.is_refining();
+    let inicio = bevy::platform::time::Instant::now();
+    let mut dados = 0;
+    while physics_pacing::keep_stepping(dados, inicio.elapsed(), deferrable) {
         if sess.is_settled() {
             break;
         }
         sess.step();
+        dados += 1;
     }
     // Con el recorrido ya calculado se puede medir cuánto se aleja de isométrico
     // la forma que se va a enseñar. El texto habla del SIMULADOR y no del
