@@ -29,14 +29,20 @@ inherits = "release"
 debug-assertions = true
 overflow-checks = true
 
-# Perfil de DESARROLLO (`cargo run -p client`, el del README): el motor y las
-# dependencias, OPTIMIZADOS; el resto del cliente, en debug.
+# Perfil de DESARROLLO (`cargo run -p client`, el del README): el MOTOR
+# optimizado; el resto, en debug.
 #
 # Medido con un patrón de la comunidad (el `dragon_drop` de Lang, 886 creases):
 # una muestra del recorrido por física tarda 5,64 s en debug contra 60 ms en
 # release — 94 veces. El visor da varias por fotograma, así que en debug cada
-# fotograma tardaba del orden de 45 s y la aplicación parecía colgada. Nada de
-# eso es código del cliente: es aritmética del motor y de `nalgebra`.
+# fotograma tardaba del orden de 45 s y la aplicación parecía colgada.
+#
+# SOLO `engine`, y está medido que basta: 57 ms por muestra, lo mismo que
+# optimizando TODAS las dependencias (63 ms). El álgebra de `nalgebra` es
+# genérica y se compila DENTRO de `engine`, así que hereda su nivel. Optimizar
+# también las dependencias (`[profile.dev.package."*"]`) era lo que se hizo
+# primero, y mató el CI: obliga a compilar Bevy entero optimizado, y
+# `client:wasm-build` pasó de ~15 min a superar el tope de 60 de GitLab.
 #
 # `debug-assertions` y `overflow-checks` NO se tocan (siguen puestos, como en
 # `dev`): el motor está lleno de `debug_assert!` que sostienen invariantes de
@@ -44,11 +50,7 @@ overflow-checks = true
 # decisión que `[profile.ci]`, y trae su mismo aviso: optimizar CAMBIA la coma
 # flotante, y los tests de afinado son sensibles a ella.
 #
-# Precio: la primera compilación en `dev` es más lenta (las dependencias se
-# optimizan una vez y quedan en caché) y depurar paso a paso DENTRO del motor
-# ve variables optimizadas. Para eso, comentar el bloque de `engine`.
+# Precio: depurar paso a paso DENTRO del motor ve variables optimizadas. Para
+# eso, comentar el bloque.
 [profile.dev.package.engine]
-opt-level = 3
-
-[profile.dev.package."*"]
 opt-level = 3
