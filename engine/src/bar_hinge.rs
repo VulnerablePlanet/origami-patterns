@@ -1553,3 +1553,7 @@ fn place_face(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "bar_hinge_disperso_spike.rs"]
+mod bar_hinge_disperso_spike;
