@@ -28,6 +28,7 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
+use crate::physics_pacing::{physics_progress, PhysicsProgress};
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -157,6 +158,27 @@ fn fold_bar(
             );
             ui.monospace(format!("{:>3.0}%", fraction * 100.0));
             ui.weak(if physics_active { "(fisica)" } else { "(rigido)" });
+            // Lo que la física calcula por DETRÁS. Con un patrón grande el
+            // recorrido tarda segundos en completarse y, sin esto, la vista
+            // parecía colgada. Ver `physics_pacing`.
+            let progreso = physics.0.as_ref().and_then(|v| physics_progress(&v.session));
+            match progreso {
+                Some(PhysicsProgress::Building(hecho)) => {
+                    ui.separator();
+                    ui.spinner();
+                    ui.add(
+                        egui::ProgressBar::new(hecho as f32)
+                            .desired_width(160.0)
+                            .text(format!("Plegando por fisica… {:.0}%", hecho * 100.0)),
+                    );
+                }
+                Some(PhysicsProgress::Refining) => {
+                    ui.separator();
+                    ui.spinner();
+                    ui.label("Afinando el plegado…");
+                }
+                None => {}
+            }
             if slider.changed() {
                 match physics.0.as_mut() {
                     Some(view) => view.session.set_fold_progress(fraction),

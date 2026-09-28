@@ -46,6 +46,7 @@ pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
 pub mod input_map;
+pub mod physics_pacing;
 pub mod picking;
 pub mod presets;
 pub mod selection;

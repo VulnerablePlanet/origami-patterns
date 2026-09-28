@@ -28,3 +28,27 @@ members = ["engine", "data", "ai-service", "client", "persistence", "editor-core
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# Perfil de DESARROLLO (`cargo run -p client`, el del README): el motor y las
+# dependencias, OPTIMIZADOS; el resto del cliente, en debug.
+#
+# Medido con un patrón de la comunidad (el `dragon_drop` de Lang, 886 creases):
+# una muestra del recorrido por física tarda 5,64 s en debug contra 60 ms en
+# release — 94 veces. El visor da varias por fotograma, así que en debug cada
+# fotograma tardaba del orden de 45 s y la aplicación parecía colgada. Nada de
+# eso es código del cliente: es aritmética del motor y de `nalgebra`.
+#
+# `debug-assertions` y `overflow-checks` NO se tocan (siguen puestos, como en
+# `dev`): el motor está lleno de `debug_assert!` que sostienen invariantes de
+# geometría, y esa red es lo que se quiere conservar al desarrollar. Es la misma
+# decisión que `[profile.ci]`, y trae su mismo aviso: optimizar CAMBIA la coma
+# flotante, y los tests de afinado son sensibles a ella.
+#
+# Precio: la primera compilación en `dev` es más lenta (las dependencias se
+# optimizan una vez y quedan en caché) y depurar paso a paso DENTRO del motor
+# ve variables optimizadas. Para eso, comentar el bloque de `engine`.
+[profile.dev.package.engine]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3
