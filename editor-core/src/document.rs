@@ -427,20 +427,29 @@ impl EditorDocument {
     /// fuera se lleva al borde, nunca se borra en silencio); un elemento que
     /// degenerase tras el recorte se conserva tal cual (el usuario lo ve). No
     /// toca la rejilla ni las capas. `Err` si el papel es inválido.
-    /// Vuelve a la HOJA EN BLANCO: papel cuadrado del tamaño dado, sin trazos y
-    /// sin guías. Es el «empezar de cero» de una herramienta destructiva — tras
-    /// unos cuantos recortes conviene poder volver al punto de partida sin
+    /// Vuelve a la HOJA EN BLANCO: el papel y la rejilla de una hoja NUEVA
+    /// ([`EditorDocument::default`]), sin trazos y sin guías. Es el «empezar de
+    /// cero» de una herramienta destructiva — tras unos cuantos recortes, o tras
+    /// abrir un patrón ajeno, conviene poder volver al punto de partida sin
     /// deshacer paso a paso ni perder el proyecto.
     ///
-    /// CONSERVA las capas (su estructura la creó el usuario y se vacía sola al
-    /// borrar los elementos) y la configuración de rejilla. Las restricciones se
-    /// podan con los elementos, así que no quedan colgando de geometría muerta.
-    /// Entra en el historial como cualquier edición: `Ctrl+Z` lo revierte.
-    pub fn reset_to_blank_sheet(&mut self, size: f64) -> Result<(), String> {
+    /// Antes conservaba el TAMAÑO del papel actual y la configuración de
+    /// rejilla. Con un patrón importado eso no era una hoja en blanco: un PNG
+    /// entra a la escala de sus píxeles (483 de lado en el Bookman) y con su
+    /// rejilla inferida o apagada, y la «hoja nueva» seguía siendo la suya. El
+    /// botón promete el estado inicial, así que devuelve el estado inicial.
+    ///
+    /// CONSERVA las capas: no son papel, su estructura la creó el usuario y se
+    /// vacían solas al borrar los elementos. Las restricciones se podan con los
+    /// elementos, así que no quedan colgando de geometría muerta. Entra en el
+    /// historial como cualquier edición: `Ctrl+Z` lo revierte.
+    pub fn reset_to_blank_sheet(&mut self) -> Result<(), String> {
         let ids: Vec<ElementId> = self.elements.iter().map(|e| e.id).collect();
         self.delete_elements(&ids);
         self.guides.clear();
-        self.set_paper(Paper::Square { size })
+        self.set_grid_divisions(DEFAULT_GRID_DIVISIONS)?;
+        self.set_grid_spec(GridSpec::Inherit);
+        self.set_paper(Paper::Square { size: DEFAULT_PAPER_SIZE })
     }
 
     /// Corta el papel con el segmento `a → b` y CONSERVA EL TROZO MAYOR.
@@ -2176,7 +2185,7 @@ mod tests {
         d.cut_paper((0.0, 0.5), (0.5, 0.0)).unwrap();
         let layers_before = d.layers().len();
 
-        d.reset_to_blank_sheet(2.0).unwrap();
+        d.reset_to_blank_sheet().unwrap();
 
         assert!(d.elements().is_empty(), "sin trazos");
         assert!(d.guides().is_empty(), "sin guias");
@@ -2184,6 +2193,33 @@ mod tests {
         assert!(matches!(d.paper(), Paper::Square { .. }), "papel cuadrado otra vez");
         assert_eq!(d.paper_extent(), (2.0, 2.0), "recupera el tamaño pedido");
         assert_eq!(d.layers().len(), layers_before, "las capas del usuario se conservan");
+    }
+
+    /// GARANTIZA: «empezar de cero» deja el PAPEL como el de una hoja NUEVA,
+    /// venga de donde venga. Reproduce lo que deja un PNG importado: papel
+    /// rectangular a la escala del patrón y la rejilla apagada (o la inferida a
+    /// su escala). Antes el reinicio conservaba el tamaño (`w.max(h)`) y la
+    /// rejilla, y la hoja «en blanco» seguía siendo la del patrón importado.
+    #[test]
+    fn reset_returns_the_paper_and_grid_of_a_new_sheet() {
+        let nueva = EditorDocument::default();
+        for rejilla in [
+            GridSpec::Off,
+            GridSpec::Explicit(GridFamilies { vertical: 20, horizontal: 20, diag45: 0 }),
+        ] {
+            let mut d = EditorDocument::with_rect_paper(483.0, 300.0, 1).unwrap();
+            d.set_grid_spec(rejilla);
+            d.add_crease((0.0, 0.0), (300.0, 300.0), SegmentAssignment::Mountain).unwrap();
+            d.flip(FlipAxis::Horizontal);
+
+            d.reset_to_blank_sheet().unwrap();
+
+            assert!(d.elements().is_empty(), "sin trazos");
+            assert!(matches!(d.paper(), Paper::Square { .. }), "papel cuadrado");
+            assert_eq!(d.paper_extent(), nueva.paper_extent(), "el tamaño de una hoja nueva");
+            assert_eq!(d.grid_divisions(), nueva.grid_divisions(), "las divisiones de siempre");
+            assert_eq!(d.grid_spec(), nueva.grid_spec(), "la rejilla de siempre, encendida");
+        }
     }
 
     /// GARANTIZA: se reconoce un trazo que yace sobre el borde (el que `planar`

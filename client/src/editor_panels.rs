@@ -65,6 +65,7 @@ pub fn editor_panels(
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
+    mut view: ResMut<crate::editor_ui::EditorViewRes>,
     mut panels: EditorToolPanels,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
@@ -124,6 +125,11 @@ pub fn editor_panels(
             if paper_reset {
                 rejection.0 = None;
                 feedback.0 = BuildFeedback::Idle;
+                // La VISTA también vuelve al inicio: sin giro, encuadrando la
+                // hoja nueva (ver `EditorView::reset`, que la reconstruye en el
+                // siguiente fotograma). Si no, la hoja en blanco aparecía girada
+                // y con el zoom y el encuadre del patrón anterior.
+                view.0 = None;
             }
             return;
         }
@@ -166,6 +172,8 @@ pub fn editor_panels(
         if paper_reset {
             rejection.0 = None;
             feedback.0 = BuildFeedback::Idle;
+            // Ver el mismo bloque en la fase Árbol: la vista vuelve al inicio.
+            view.0 = None;
         }
 
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
@@ -771,7 +779,7 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             "hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)",
         )
         .clicked()
-        && document.reset_to_blank_sheet(w.max(h)).is_ok()
+        && document.reset_to_blank_sheet().is_ok()
     {
         mutated = true;
         reset = true;
