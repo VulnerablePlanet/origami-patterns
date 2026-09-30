@@ -233,6 +233,10 @@ pub fn detect_lattice(image: &Image) -> Option<Lattice> {
 pub struct RasterOutcome {
     pub cp: CreasePattern,
     pub notes: Vec<RasterNote>,
+    /// Fraccion de la tinta roja y azul del dibujo que EXPLICAN los pliegues
+    /// importados del mismo color (a [`COVERAGE_RADIUS_PX`]). Es la medida de
+    /// si el importador ENTENDIO el dibujo. Ver [`ink_coverage`].
+    pub coverage: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -240,6 +244,10 @@ pub enum RasterNote {
     /// El paso detectado es tan fino que las lineas vecinas se tocan: la
     /// clasificacion por color deja de ser fiable, y se dice.
     PitchTooFine { pitch: f64 },
+    /// El patron se entendio CASI entero: abre, pero una parte de su tinta
+    /// (lineas fuera de la rejilla: ni rectas ni a 45 grados) no se importo.
+    /// Ver [`RasterOutcome::coverage`].
+    PartlyRecognized { coverage: f64 },
     /// Ni una montana ni un valle: el patron entro solo con contorno. Suele
     /// significar que venia en blanco y negro, donde el color no distingue.
     NoFolds,
@@ -254,6 +262,15 @@ pub enum RasterError {
     NoLattice,
     /// Ni contorno ni tinta reconocible.
     Empty,
+    /// El dibujo no se entendio: los pliegues importados explican menos de
+    /// [`RECOGNIZED_MIN`] de su tinta, o menos de [`PRECISE_MIN`] de su
+    /// longitud cae sobre el dibujo (una escalera sobre lineas que no siguen la
+    /// rejilla). Abrirlo seria enseñar un patron a medias como si fuera el
+    /// patron.
+    NotRecognized {
+        coverage: f64,
+        precision: f64,
+    },
 }
 
 impl std::fmt::Display for RasterError {
@@ -267,12 +284,169 @@ impl std::fmt::Display for RasterError {
             RasterError::Empty => {
                 write!(f, "la imagen no tiene ni contorno ni pliegues reconocibles")
             }
+            RasterError::NotRecognized { coverage, precision } => {
+                // El mensaje nombra la medida que FALLO: con una escalera la
+                // cobertura puede ser alta y lo que cae es la precision.
+                if *coverage < RECOGNIZED_MIN {
+                    write!(
+                        f,
+                        "no se reconocio el patron: solo el {:.0} % del dibujo sigue una rejilla \
+                         que el importador sepa leer",
+                        coverage * 100.0
+                    )?;
+                } else {
+                    write!(
+                        f,
+                        "no se reconocio el patron: sus lineas no siguen la rejilla (solo el {:.0} \
+                         % de lo que se leeria cae sobre el dibujo)",
+                        precision * 100.0
+                    )?;
+                }
+                write!(
+                    f,
+                    ". Se admiten patrones en rejilla (lineas rectas y diagonales a 45 grados) \
+                     con las montanas en rojo y los valles en azul; los patrones a 22,5 grados o \
+                     de metodo del arbol, las fotos y los escaneos no estan soportados"
+                )
+            }
         }
     }
 }
 
 /// Un segmento ya clasificado: sus extremos en pixeles y su asignacion.
 type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
+
+/// Radio, en pixeles, alrededor de un pliegue importado dentro del cual un
+/// pixel de tinta queda EXPLICADO: medio grosor de trazo mas el antialiasing.
+const COVERAGE_RADIUS_PX: f64 = 3.0;
+
+/// Por debajo de esta cobertura el patron NO se reconoce y el import falla con
+/// un error claro, en vez de abrir un patron a medias. Medido: el GenericMan16
+/// con la rejilla mal deducida explicaba el 26,3 % de su tinta; el Bookman, al
+/// que le faltan 6 lineas fuera de la rejilla, el 96,6 %. El corte va holgado
+/// entre los dos.
+const RECOGNIZED_MIN: f64 = 0.90;
+
+/// Desde esta cobertura el patron se da por entendido entero y no se avisa. Entre
+/// [`RECOGNIZED_MIN`] y esto, abre con un aviso de lo que no entro.
+const FULLY_RECOGNIZED: f64 = 0.99;
+
+/// Por debajo de esta precision lo importado NO es el dibujo: es una
+/// aproximacion (escaleras sobre lineas que no siguen la rejilla). Medido: los
+/// patrones reales bien leidos dan un 100,0 % exacto; lineas a 22,5 grados
+/// escalonadas, un 94,1 % aun siendo gruesas (3 px, el peor caso: con lineas
+/// finas los escalones se salen mucho mas).
+const PRECISE_MIN: f64 = 0.98;
+
+/// Radio, en pixeles, dentro del cual un punto de un pliegue importado cuenta
+/// como SOBRE su tinta: el error de posicion de la rejilla ([`FIT_TOLERANCE_PX`])
+/// mas medio grosor de trazo.
+const PRECISION_RADIUS_PX: i64 = 2;
+
+/// ¿Que fraccion de la LONGITUD de los pliegues importados cae sobre tinta de
+/// su color? Es la medida simetrica de [`ink_coverage`], y hace falta porque la
+/// cobertura sola se deja enganar: con una rejilla fina, una ESCALERA de
+/// aristas cortas cubre una linea inclinada gruesa sin ser esa linea (medido:
+/// lineas a 22,5 grados, 1352 pliegues escalonados, 98,9 % de cobertura). Una
+/// escalera tiene tramos que se salen de la linea; un patron bien leido, no.
+fn crease_precision(image: &Image, segments: &[ColoredSeg]) -> f64 {
+    let (w, h) = (image.width as i64, image.height as i64);
+    let r = PRECISION_RADIUS_PX;
+    let (mut total, mut sobre) = (0usize, 0usize);
+    for &(a, b, kind) in segments {
+        let es_suya: fn(u8, u8, u8) -> bool = match kind {
+            CreaseAssignment::Mountain => is_red,
+            CreaseAssignment::Valley => is_blue,
+            _ => continue,
+        };
+        let largo = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let pasos = largo.ceil().max(1.0) as usize;
+        for k in 0..=pasos {
+            let t = k as f64 / pasos as f64;
+            let (cx, cy) =
+                ((a.0 + (b.0 - a.0) * t).round() as i64, (a.1 + (b.1 - a.1) * t).round() as i64);
+            total += 1;
+            let mut hay = false;
+            'vecinos: for dy in -r..=r {
+                for dx in -r..=r {
+                    let (x, y) = (cx + dx, cy + dy);
+                    if x >= 0 && y >= 0 && x < w && y < h {
+                        let (rr, g, bb, _) = image.pixel(x as usize, y as usize);
+                        if es_suya(rr, g, bb) {
+                            hay = true;
+                            break 'vecinos;
+                        }
+                    }
+                }
+            }
+            sobre += usize::from(hay);
+        }
+    }
+    if total == 0 {
+        return 1.0;
+    }
+    sobre as f64 / total as f64
+}
+
+/// ¿Que fraccion de la tinta del dibujo explican los pliegues importados?
+///
+/// El importador no sabia si habia fallado: el GenericMan16 con la rejilla mal
+/// deducida «importaba» 310 pliegues sin un aviso, y eran solo las
+/// horizontales. Esta es la comprobacion que faltaba, y es directa: se pintan
+/// los pliegues importados, engordados [`COVERAGE_RADIUS_PX`], y se cuenta que
+/// parte de los pixeles rojos del dibujo cae sobre una montana importada y que
+/// parte de los azules sobre un valle. Un dibujo entendido queda casi entero
+/// explicado; lo que el importador no sabe leer (lineas fuera de la rejilla, a
+/// 22,5 grados, curvas) queda FUERA y se nota.
+fn ink_coverage(image: &Image, segments: &[ColoredSeg]) -> f64 {
+    let (w, h) = (image.width, image.height);
+    let mut montana = vec![false; w * h];
+    let mut valle = vec![false; w * h];
+    let r = COVERAGE_RADIUS_PX;
+    let ri = r.ceil() as i64;
+    for &(a, b, kind) in segments {
+        let mascara = match kind {
+            CreaseAssignment::Mountain => &mut montana,
+            CreaseAssignment::Valley => &mut valle,
+            _ => continue,
+        };
+        let largo = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        let pasos = (largo * 2.0).ceil().max(1.0) as usize;
+        for k in 0..=pasos {
+            let t = k as f64 / pasos as f64;
+            let (cx, cy) = (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t);
+            for dy in -ri..=ri {
+                for dx in -ri..=ri {
+                    if ((dx * dx + dy * dy) as f64) > r * r {
+                        continue;
+                    }
+                    let (x, y) = (cx.round() as i64 + dx, cy.round() as i64 + dy);
+                    if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+                        mascara[y as usize * w + x as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    let (mut tinta, mut explicada) = (0usize, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (rr, g, b, _) = image.pixel(x, y);
+            let i = y * w + x;
+            if is_red(rr, g, b) {
+                tinta += 1;
+                explicada += usize::from(montana[i]);
+            } else if is_blue(rr, g, b) {
+                tinta += 1;
+                explicada += usize::from(valle[i]);
+            }
+        }
+    }
+    if tinta == 0 {
+        return 1.0;
+    }
+    explicada as f64 / tinta as f64
+}
 
 /// Muestras por arista. Veinte bastan para decidir por mayoria y mantienen el
 /// coste bajo: un patron de 32x32 tiene unas 2.100 aristas rectas.
@@ -520,6 +694,14 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     if segments.is_empty() {
         return Err(RasterError::Empty);
     }
+    let coverage = ink_coverage(&image, &segments);
+    let precision = crease_precision(&image, &segments);
+    if coverage < RECOGNIZED_MIN || precision < PRECISE_MIN {
+        return Err(RasterError::NotRecognized { coverage, precision });
+    }
+    if coverage < FULLY_RECOGNIZED {
+        notes.push(RasterNote::PartlyRecognized { coverage });
+    }
     if !segments
         .iter()
         .any(|(_, _, k)| matches!(k, CreaseAssignment::Mountain | CreaseAssignment::Valley))
@@ -553,7 +735,11 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         }
     }
 
-    Ok(RasterOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes })
+    Ok(RasterOutcome {
+        cp: CreasePattern { vertices, creases, faces: Vec::new() },
+        notes,
+        coverage,
+    })
 }
 
 #[cfg(test)]
@@ -875,6 +1061,89 @@ mod tests {
                 && ((p.x - q.x).abs() - (p.y - q.y).abs()).abs() < 1.5
         });
         assert!(diagonal, "la diagonal de la celda (1,1) debe entrar como valle");
+    }
+
+    /// Un patron en rejilla (verticales rojas cada 20 px, 16 divisiones) mas
+    /// una linea azul INCLINADA de pendiente `dy/dx` que empieza en (30, 30) y
+    /// mide `largo` px en horizontal. La inclinada no es ni recta ni a 45°: el
+    /// importador no la sabe leer.
+    fn rejilla_con_inclinada(dx: usize, dy: usize, largo: usize) -> Vec<u8> {
+        let (lado, a, b) = (340usize, 10usize, 330usize);
+        let mut rgba = lienzo_con_contorno(lado, a, b);
+        for k in 1..16 {
+            for y in a..=b {
+                pinta(&mut rgba, lado, a + 20 * k, y, [255, 0, 0]);
+            }
+        }
+        for t in 0..=largo {
+            let (x, y) = (30 + t, 30 + t * dy / dx);
+            if y < b {
+                pinta(&mut rgba, lado, x, y, [0, 0, 255]);
+                pinta(&mut rgba, lado, x, y + 1, [0, 0, 255]);
+            }
+        }
+        a_png(lado, lado, &rgba)
+    }
+
+    /// GARANTIZA que un dibujo que el importador NO entiende da un ERROR claro,
+    /// no un patron a medias. Medido con el GenericMan16 y la rejilla mal
+    /// deducida: 310 pliegues, sin un aviso, que explicaban el 26,3 % de su
+    /// tinta. Aqui casi toda la tinta es una familia de lineas a 22,5° (metodo
+    /// del arbol), que no siguen la rejilla.
+    #[test]
+    fn un_dibujo_que_no_se_entiende_es_un_error_claro() {
+        let (lado, a, b) = (340usize, 10usize, 330usize);
+        let mut rgba = lienzo_con_contorno(lado, a, b);
+        for k in [4usize, 8, 12] {
+            for y in a..=b {
+                pinta(&mut rgba, lado, a + 20 * k, y, [255, 0, 0]);
+            }
+        }
+        // Muchas lineas a 22,5° (tan = 0,414), gruesas: la mayor parte de la tinta.
+        for c in 0..24 {
+            for x in a..=b {
+                let y = a as f64 + c as f64 * 12.0 + (x - a) as f64 * 0.414;
+                for g in 0..3 {
+                    let yy = y as usize + g;
+                    if yy < b {
+                        pinta(&mut rgba, lado, x, yy, [0, 0, 255]);
+                    }
+                }
+            }
+        }
+        match parse_png(&a_png(lado, lado, &rgba)) {
+            Err(RasterError::NotRecognized { coverage, precision }) => assert!(
+                coverage < RECOGNIZED_MIN || precision < PRECISE_MIN,
+                "cobertura {coverage}, precision {precision}"
+            ),
+            other => panic!("debia rechazarse con un error claro: {other:?}"),
+        }
+    }
+
+    /// GARANTIZA que un patron entendido CASI entero abre, pero AVISA de lo que
+    /// no entro: el Bookman real, medido, explica el 96,6 % de su tinta (le
+    /// faltan 6 lineas de pendiente 1:2 y 1:3). Tirarlo entero seria peor.
+    #[test]
+    fn un_patron_casi_entero_abre_con_un_aviso() {
+        let out = parse_png(&rejilla_con_inclinada(2, 1, 60)).expect("abre");
+        assert!(
+            out.coverage >= RECOGNIZED_MIN && out.coverage < FULLY_RECOGNIZED,
+            "cobertura {}",
+            out.coverage
+        );
+        assert!(
+            out.notes.iter().any(|n| matches!(n, RasterNote::PartlyRecognized { .. })),
+            "debe avisar de lo que no entro: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que un patron entendido del todo abre SIN aviso.
+    #[test]
+    fn un_patron_entendido_del_todo_no_avisa() {
+        let out = parse_png(&patron_fondo_oscuro()).expect("abre");
+        assert!(out.coverage >= FULLY_RECOGNIZED, "cobertura {}", out.coverage);
+        assert!(!out.notes.iter().any(|n| matches!(n, RasterNote::PartlyRecognized { .. })));
     }
 
     /// GARANTIZA el cimiento de todo el modulo: el PASO de la rejilla se deduce
