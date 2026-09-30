@@ -50,6 +50,10 @@ pub enum UiAction {
     /// axiomas de Huzita-Justin (O1–O7); cada click aporta un punto o recta y,
     /// al completar el axioma, se generan las líneas de REFERENCIA solución.
     ToolAxiom,
+    /// Herramienta MANO del editor (tecla `H`): el botón izquierdo mueve el
+    /// papel desde cualquier sitio. Sustituye a la manito automática fuera del
+    /// papel; ver `input_map::editor_hand_active`.
+    ToolHand,
     /// Ir a la FASE ÁRBOL (tecla `T`, 8.10): describir la FORMA con un muñeco de
     /// palos, del que el motor DERIVA un patrón que pliega por construcción.
     ///
@@ -92,7 +96,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 20] = [
+    pub const ALL: [UiAction; 21] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -104,6 +108,7 @@ impl UiAction {
         UiAction::ToolSelect,
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
+        UiAction::ToolHand,
         UiAction::StageTree,
         UiAction::StagePattern,
         UiAction::DesignFromTree,
@@ -167,6 +172,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     },
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
+    ButtonSpec { label: "Mano (H)", action: UiAction::ToolHand, surface: Surface::EditorPanel },
     ButtonSpec { label: "Arbol (T)", action: UiAction::StageTree, surface: Surface::EditorPanel },
     ButtonSpec {
         label: "Patron (P)",
@@ -218,7 +224,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Domo (1)", action: UiAction::LoadDome, surface: Surface::Ia },
     ButtonSpec { label: "Puente (2)", action: UiAction::LoadBridge, surface: Surface::Ia },
     // Menú Ayuda.
-    ButtonSpec { label: "? Ayuda (H)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
+    ButtonSpec { label: "? Ayuda (?)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
 ];
 
 /// Entradas del catálogo de una superficie dada, en orden (7.3).
@@ -307,11 +313,13 @@ pub const HELP_LINES: &[&str] = &[
     "              trayectoria rigida (el origami complejo no la tiene)",
     "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
     "  Rueda       Zoom al cursor",
-    "  ESPACIO+BIzq  Panea el papel (como en Photoshop/Figma); tambien BCen.",
-    "              Mientras Espacio esta pulsado NINGUNA herramienta dibuja.",
+    "  H           Herramienta MANO: el boton izquierdo mueve el papel",
+    "              desde cualquier sitio (como en Figma/Illustrator).",
+    "  ESPACIO+BIzq  Mano TEMPORAL mientras Espacio este pulsado; tambien",
+    "              BCen. Mientras tanto NINGUNA herramienta dibuja.",
     "  F           Reencuadra el papel (y lo endereza)",
-    "  Esquina     Arrastra el TIRADOR cian de la esquina para GIRAR la hoja",
-    "              (gira la vista, no el dibujo; como girar el papel real)",
+    "  R / Shift+R Gira la VISTA 15 grados en un sentido o en el otro (panel",
+    "              del papel: botones de giro y 0 grados para enderezar).",
     "  Bordes      Arrastra desde la banda de regla para crear una GUIA",
     "              (snapeable; soltarla fuera del papel la elimina)",
     "  Ctrl+K      Paleta de comandos (todas las acciones, filtrables)",
@@ -360,7 +368,7 @@ pub const HELP_LINES: &[&str] = &[
     "Ctrl+Z / Y    Deshacer / rehacer",
     "F             Encuadrar seleccion (o el modelo)",
     "F1/F2/F3      Preset de input: Blender/Maya/CAD",
-    "H             Mostrar/ocultar esta ayuda",
+    "?             Mostrar/ocultar esta ayuda",
     "",
     "Camara: los presets NO se han tocado y siguen valiendo",
     "(BIzq/BCen/BDer = boton del raton)",
@@ -489,7 +497,7 @@ mod tests {
             "Izq/Der",
             "Ctrl+Z",
             "F1/F2/F3",
-            "H",
+            "?",
             "Blender",
             "Maya",
             "CAD",

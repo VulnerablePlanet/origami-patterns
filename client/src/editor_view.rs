@@ -23,9 +23,8 @@ pub const ZOOM_PER_LINE: f64 = 0.9;
 /// líneas: aplicar `ZOOM_PER_LINE^delta` sobre píxeles daba `0.9^100 ≈ 3e-5`, un
 /// zoom violento de un solo golpe. Ver `MouseScrollUnit`.
 pub const PIXELS_PER_LINE: f64 = 50.0;
-/// Separación del tirador de rotación respecto a la esquina del papel, como
-/// fracción de la semiextensión de la vista.
-pub const ROTATE_HANDLE_GAP: f64 = 0.07;
+/// Paso de giro de la vista, en grados. Ver [`EditorView::rotated_by_steps`].
+pub const ROTATION_STEP_DEG: f64 = 15.0;
 /// Tope de «líneas» que un solo fotograma puede aportar al zoom: un golpe de
 /// trackpad no puede teletransportar la vista.
 pub const MAX_ZOOM_LINES_PER_FRAME: f64 = 3.0;
@@ -105,6 +104,30 @@ impl EditorView {
 
     /// Gira la vista al ángulo dado (radianes), normalizado a `[0, 2π)`. No
     /// finito ⇒ se ignora (nunca una vista corrupta).
+    /// Gira la vista `steps` pasos de [`ROTATION_STEP_DEG`] (positivo: sentido
+    /// horario en pantalla, como el yaw). El ángulo actual se ajusta ANTES al
+    /// múltiplo más cercano: el imán no deja ángulos sueltos.
+    ///
+    /// Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
+    /// arbitrario no sirve para nada en un patrón de origami, y 15° da todos los
+    /// que sí (22,5° no, pero esos se dibujan; la VISTA no los necesita).
+    pub fn rotated_by_steps(self, steps: i32) -> Self {
+        let paso = ROTATION_STEP_DEG.to_radians();
+        let actual = (self.rotation / paso).round();
+        self.with_rotation((actual + f64::from(steps)) * paso)
+    }
+
+    /// El ángulo de la vista en grados enteros, en (−180, 180]: 345° se lee
+    /// −15°, que es como lo piensa quien lo gira.
+    pub fn rotation_degrees(&self) -> i32 {
+        let g = self.rotation.to_degrees().round() as i32 % 360;
+        if g > 180 {
+            g - 360
+        } else {
+            g
+        }
+    }
+
     pub fn with_rotation(self, rotation: f64) -> Self {
         if !rotation.is_finite() {
             return self;
@@ -338,5 +361,33 @@ mod tests {
             pico = pico.max((c - (agarre - offset)).abs());
         }
         assert!(pico > 0.5, "el esquema de re-anclaje con retraso 2 DEBE oscilar; pico {pico}");
+    }
+
+    /// GARANTIZA: el giro va de 15 en 15 grados, en los dos sentidos, y una
+    /// vuelta entera son 24 pasos (vuelve exactamente a 0).
+    #[test]
+    fn rotation_steps_are_fifteen_degrees() {
+        let v = EditorView::reset(PAPER);
+        assert_eq!(v.rotated_by_steps(1).rotation_degrees(), 15);
+        assert_eq!(v.rotated_by_steps(-1).rotation_degrees(), -15, "345° se lee −15°");
+        assert_eq!(v.rotated_by_steps(6).rotation_degrees(), 90);
+        assert_eq!(v.rotated_by_steps(12).rotation_degrees(), 180);
+        let mut w = v;
+        for _ in 0..24 {
+            w = w.rotated_by_steps(1);
+        }
+        assert_eq!(w.rotation_degrees(), 0, "una vuelta entera");
+        assert!(w.rotation.abs() < 1e-9 || (w.rotation - std::f64::consts::TAU).abs() < 1e-9);
+    }
+
+    /// GARANTIZA: un ángulo que NO es múltiplo de 15 (una vista girada antes de
+    /// este cambio, en la misma sesión) se ajusta al múltiplo más cercano ANTES
+    /// de dar el paso: el imán no deja ángulos sueltos.
+    #[test]
+    fn a_free_angle_snaps_to_the_nearest_multiple_first() {
+        let v = EditorView::reset(PAPER).with_rotation(7f64.to_radians());
+        assert_eq!(v.rotated_by_steps(1).rotation_degrees(), 15);
+        let v = EditorView::reset(PAPER).with_rotation(9f64.to_radians());
+        assert_eq!(v.rotated_by_steps(1).rotation_degrees(), 30);
     }
 }
