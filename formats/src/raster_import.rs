@@ -136,9 +136,9 @@ fn fundamental_pitch(values: &[f64]) -> Option<f64> {
     close.get(close.len() / 2).copied()
 }
 
-/// Deduce la rejilla de la propia tinta del patron. `None` si no hay
-/// periodicidad reconocible: mejor no importar que inventarse un reticulo.
-pub fn detect_lattice(image: &Image) -> Option<Lattice> {
+/// Posiciones (en pixeles) de las columnas y filas con mucha tinta: las lineas
+/// largas del patron.
+fn ink_peaks(image: &Image) -> (Vec<f64>, Vec<f64>) {
     let mut cols = vec![0usize; image.width];
     let mut rows = vec![0usize; image.height];
     for (y, row_count) in rows.iter_mut().enumerate() {
@@ -150,8 +150,71 @@ pub fn detect_lattice(image: &Image) -> Option<Lattice> {
             }
         }
     }
-    let px = peaks(&cols, 0.3);
-    let py = peaks(&rows, 0.3);
+    (peaks(&cols, 0.3), peaks(&rows, 0.3))
+}
+
+/// Distancia maxima, en pixeles, de una linea de tinta a la de la rejilla que
+/// le toca: el centro de un trazo de uno o dos pixeles con antialiasing.
+const FIT_TOLERANCE_PX: f64 = 1.5;
+
+/// Tope de divisiones que se prueban: por debajo de unos pocos pixeles por
+/// celda ya no hay rejilla legible (ver [`MIN_RELIABLE_PITCH`]).
+const MIN_FIT_STEP_PX: f64 = 4.0;
+
+/// Las divisiones del papel: el N MAS PEQUENO en que TODAS las lineas de tinta
+/// caen en una linea de la rejilla, y con celdas CUADRADAS.
+///
+/// Antes se estimaba el PASO (la mediana de las distancias cortas entre picos)
+/// y se dividia el papel por el. Con el GenericMan16 de la comunidad eso fallaba
+/// por dos lados, medido:
+///
+/// - Las posiciones de los picos son pixeles enteros, y el paso real (24,34)
+///   salia 25: 779/25 → 31 divisiones en vez de 32, y el error se acumulaba
+///   hasta sacar de su linea casi todas las verticales. No entraba NI UNA.
+/// - Cada eje iba por su cuenta: las verticales daban 25 y las horizontales 49
+///   (la horizontal a media celda es corta y no pasa el umbral de tinta). Con
+///   celdas de 25x49 la diagonal de una celda no va a 45° y no casaba ninguna.
+///
+/// Buscar N directamente no acumula nada: con N fijado, cada linea de la
+/// rejilla esta en `min + k·lado/N`, exacto. Y el MAS PEQUENO es la rejilla mas
+/// gruesa que explica el dibujo entero, que es la del autor (una mas fina
+/// tambien encaja, pero añade aristas que muestrear sin nada que ganar).
+/// `None` si ninguna encaja: quien llama vuelve al paso estimado.
+fn fit_divisions(
+    peaks_x: &[f64],
+    peaks_y: &[f64],
+    (minx, ancho): (f64, f64),
+    (miny, alto): (f64, f64),
+) -> Option<(f64, f64)> {
+    let encaja = |picos: &[f64], origen: f64, largo: f64, paso: f64| {
+        picos
+            .iter()
+            .filter(|&&p| p > origen + FIT_TOLERANCE_PX && p < origen + largo - FIT_TOLERANCE_PX)
+            .all(|&p| {
+                let t = (p - origen) / paso;
+                (t - t.round()).abs() * paso <= FIT_TOLERANCE_PX
+            })
+    };
+    let mut nx = 1.0;
+    while ancho / nx >= MIN_FIT_STEP_PX {
+        let paso = ancho / nx;
+        let ny = (alto / paso).round().max(1.0);
+        // Celdas CUADRADAS: el alto tiene que ser un numero entero de pasos.
+        if (alto - ny * paso).abs() <= FIT_TOLERANCE_PX
+            && encaja(peaks_x, minx, ancho, paso)
+            && encaja(peaks_y, miny, alto, alto / ny)
+        {
+            return Some((nx, ny));
+        }
+        nx += 1.0;
+    }
+    None
+}
+
+/// Deduce la rejilla de la propia tinta del patron. `None` si no hay
+/// periodicidad reconocible: mejor no importar que inventarse un reticulo.
+pub fn detect_lattice(image: &Image) -> Option<Lattice> {
+    let (px, py) = ink_peaks(image);
     let pitch_x = fundamental_pitch(&px)?;
     Some(Lattice {
         pitch_x,
@@ -402,8 +465,12 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     // medido arrastra el error de la deteccion (0,7 % en el patron real), y
     // acumularlo desplazaria las aristas mas lejanas al origen hasta caer fuera
     // de su linea.
-    let divs_x = (ancho / lattice.pitch_x).round().max(1.0);
-    let divs_y = (alto / lattice.pitch_y).round().max(1.0);
+    let (px, py) = ink_peaks(&image);
+    let (divs_x, divs_y) = fit_divisions(&px, &py, (minx as f64, ancho), (miny as f64, alto))
+        .unwrap_or((
+            (ancho / lattice.pitch_x).round().max(1.0),
+            (alto / lattice.pitch_y).round().max(1.0),
+        ));
     let step_x = ancho / divs_x;
     let step_y = alto / divs_y;
     if step_x < MIN_RELIABLE_PITCH || step_y < MIN_RELIABLE_PITCH {
@@ -708,6 +775,106 @@ mod tests {
             };
             assert!(en_contorno(a) && en_contorno(b), "borde DENTRO del papel: {a:?}-{b:?}");
         }
+    }
+
+    /// Lienzo blanco de `lado` con contorno negro de `a` a `b` (inclusive).
+    fn lienzo_con_contorno(lado: usize, a: usize, b: usize) -> Vec<u8> {
+        let mut rgba = vec![255u8; lado * lado * 4];
+        for t in a..=b {
+            for (x, y) in [(t, a), (t, b), (a, t), (b, t)] {
+                let i = (y * lado + x) * 4;
+                rgba[i..i + 3].copy_from_slice(&[20, 20, 20]);
+            }
+        }
+        rgba
+    }
+
+    fn pinta(rgba: &mut [u8], lado: usize, x: usize, y: usize, c: [u8; 3]) {
+        let i = (y * lado + x) * 4;
+        rgba[i..i + 3].copy_from_slice(&c);
+    }
+
+    /// Las `x` de los pliegues verticales importados de un tipo.
+    fn verticales(out: &RasterOutcome, k: CreaseAssignment) -> Vec<f64> {
+        out.cp
+            .creases
+            .iter()
+            .filter(|c| c.assignment == k)
+            .filter(|c| {
+                let (a, b) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+                (a.x - b.x).abs() < 1e-6
+            })
+            .map(|c| out.cp.vertices[c.v0].position.x)
+            .collect()
+    }
+
+    /// GARANTIZA que un paso NO ENTERO no se acumula en error. Réplica del
+    /// GenericMan16 de la comunidad: papel de 779 px y rejilla REAL de 32
+    /// (paso 24,34), con las líneas largas en celdas PARES —lo que se ve es una
+    /// rejilla de 16— y una a MEDIA celda de esa rejilla de 16. Antes el paso se
+    /// estimaba en 25, 779/25 → 31 divisiones, y la deriva sacaba del sitio casi
+    /// todas las verticales: medido en el patrón real, NI UNA vertical entraba.
+    #[test]
+    fn un_paso_no_entero_no_arrastra_las_verticales_fuera_de_su_sitio() {
+        let (lado, a, b) = (800usize, 15usize, 794usize);
+        let mut rgba = lienzo_con_contorno(lado, a, b);
+        let paso = (b - a) as f64 / 32.0;
+        let x_de = |k: usize| (a as f64 + k as f64 * paso).round() as usize;
+        let rojo = [255, 0, 0];
+        let azul = [0, 0, 255];
+        for k in (2..32).step_by(2) {
+            for y in a..=b {
+                pinta(&mut rgba, lado, x_de(k), y, rojo);
+            }
+        }
+        for y in a..=b {
+            pinta(&mut rgba, lado, x_de(13), y, azul); // a media celda de la rejilla de 16
+        }
+        let out = parse_png(&a_png(lado, lado, &rgba)).expect("importa");
+        let rojas = verticales(&out, CreaseAssignment::Mountain);
+        for k in (2..32).step_by(2) {
+            let x = x_de(k) as f64;
+            assert!(rojas.iter().any(|r| (r - x).abs() < 1.5), "falta la vertical k={k} (x={x})");
+        }
+        let azules = verticales(&out, CreaseAssignment::Valley);
+        let x13 = x_de(13) as f64;
+        assert!(azules.iter().any(|v| (v - x13).abs() < 1.5), "falta la de media celda (x={x13})");
+    }
+
+    /// GARANTIZA celdas CUADRADAS: sin ellas la diagonal de una celda no va a
+    /// 45° y no casa con ningún pliegue. Réplica del otro fallo del GenericMan:
+    /// los picos verticales daban un paso y los horizontales el DOBLE, porque la
+    /// horizontal a media celda es corta y no llega al umbral de tinta.
+    #[test]
+    fn las_celdas_son_cuadradas_aunque_un_eje_tenga_menos_lineas() {
+        let (lado, a, b) = (340usize, 10usize, 330usize);
+        let mut rgba = lienzo_con_contorno(lado, a, b);
+        let rojo = [255, 0, 0];
+        let azul = [0, 0, 255];
+        // Verticales cada 20 px (16 divisiones), horizontales cada 40 (8).
+        for k in 1..16 {
+            for y in a..=b {
+                pinta(&mut rgba, lado, a + 20 * k, y, rojo);
+            }
+        }
+        for k in 1..8 {
+            for x in a..=b {
+                pinta(&mut rgba, lado, x, a + 40 * k, rojo);
+            }
+        }
+        // Una diagonal a 45° en la celda (1,1) de 20×20: de (30,30) a (50,50).
+        for t in 0..=20 {
+            pinta(&mut rgba, lado, 30 + t, 30 + t, azul);
+        }
+        let out = parse_png(&a_png(lado, lado, &rgba)).expect("importa");
+        let diagonal = out.cp.creases.iter().any(|c| {
+            let (p, q) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+            c.assignment == CreaseAssignment::Valley
+                && ((p.x - 30.0).abs() < 1.5 && (p.y + 30.0).abs() < 1.5
+                    || (q.x - 30.0).abs() < 1.5 && (q.y + 30.0).abs() < 1.5)
+                && ((p.x - q.x).abs() - (p.y - q.y).abs()).abs() < 1.5
+        });
+        assert!(diagonal, "la diagonal de la celda (1,1) debe entrar como valle");
     }
 
     /// GARANTIZA el cimiento de todo el modulo: el PASO de la rejilla se deduce
