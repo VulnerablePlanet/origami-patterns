@@ -59,12 +59,34 @@ pub struct Lattice {
     pub origin_y: f64,
 }
 
+/// ¿Es ROJO de montana? La regla de siempre (canal alto, los otros por debajo
+/// de 150) O un rojo que DOMINA a los otros dos canales por 60 o mas.
+///
+/// La segunda existe por una medicion: el rojo claro de muchos patrones de la
+/// comunidad (229,115,115) ya pasaba, pero el AZUL equivalente de Material
+/// Design (33,150,243) se quedaba fuera por tener el verde en 150 justo. La
+/// dominancia mide lo que importa —que el color sea claramente de ese canal—
+/// y no depende de un corte fijo en los otros dos. Solo AÑADE colores: todo lo
+/// que la regla de siempre aceptaba, se sigue aceptando.
+fn is_red(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    (r > 140 && g < 150 && b < 150) || (r > 140 && r - g.max(b) >= DOMINANCE)
+}
+
+/// ¿Es AZUL de valle? Ver [`is_red`].
+fn is_blue(r: u8, g: u8, b: u8) -> bool {
+    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
+    (b > 140 && r < 150 && g < 150) || (b > 140 && b - r.max(g) >= DOMINANCE)
+}
+
+/// Cuanto tiene que sacar un canal a los otros dos para contar como su color.
+const DOMINANCE: i32 = 60;
+
 /// `true` si el pixel es TINTA de pliegue: rojo o azul, con margen amplio a
 /// proposito — los bordes de cada linea son mezclas de antialiasing, y con un
 /// criterio estrecho se perderia justo el contorno de cada trazo.
 fn is_ink(r: u8, g: u8, b: u8) -> bool {
-    let (r, g, b) = (i32::from(r), i32::from(g), i32::from(b));
-    (r > 140 && g < 150 && b < 150) || (b > 140 && r < 150 && g < 150)
+    is_red(r, g, b) || is_blue(r, g, b)
 }
 
 /// Centros de los grupos de filas o columnas cuya tinta pasa del umbral.
@@ -228,29 +250,81 @@ pub fn decode_png(bytes: &[u8]) -> Result<Image, RasterError> {
     Ok(Image { width: w, height: h, rgba })
 }
 
+/// Lo que decide que es CONTORNO: el fondo de la imagen.
+///
+/// El contorno se buscaba como «lo oscuro», que en un papel blanco es la linea
+/// del borde. Con FONDO OSCURO —el Bookman de la comunidad: (37,37,37) en el
+/// 82,6 % de los pixeles, contorno gris claro (176,176,176)— lo oscuro es el
+/// fondo entero: medido, 1753 de sus 1771 pliegues salian como borde, y como
+/// el «papel» era la imagen entera, la rejilla quedaba descuadrada. El contorno
+/// es lo que CONTRASTA con el fondo, sea este claro u oscuro.
+struct Paleta {
+    fondo_claro: bool,
+    luma_fondo: f64,
+}
+
+impl Paleta {
+    fn de_fondo(fondo: (u8, u8, u8)) -> Self {
+        let luma_fondo = luma(fondo.0, fondo.1, fondo.2);
+        Paleta { fondo_claro: luma_fondo >= 128.0, luma_fondo }
+    }
+
+    /// El fondo es el color DOMINANTE: en un patron, lo que no es linea.
+    fn de_imagen(image: &Image) -> Self {
+        let mut cuenta: std::collections::HashMap<(u8, u8, u8), usize> =
+            std::collections::HashMap::new();
+        for y in 0..image.height {
+            for x in 0..image.width {
+                let (r, g, b, _) = image.pixel(x, y);
+                *cuenta.entry((r, g, b)).or_default() += 1;
+            }
+        }
+        let fondo = cuenta.into_iter().max_by_key(|(_, n)| *n).map_or((255, 255, 255), |(c, _)| c);
+        Self::de_fondo(fondo)
+    }
+
+    /// ¿Es CONTORNO? Con fondo claro, la regla de siempre: los tres canales
+    /// por debajo de 90. Con fondo oscuro, un gris (sin color) que se levanta
+    /// sobre el fondo por mas de [`BORDER_CONTRAST`]: el contorno de un papel
+    /// oscuro es claro, y la rejilla tenue (54,54,54 en el Bookman) no llega.
+    fn es_contorno(&self, r: u8, g: u8, b: u8) -> bool {
+        if self.fondo_claro {
+            return r < 90 && g < 90 && b < 90;
+        }
+        let gris = r.max(g).max(b) - r.min(g).min(b) < 40;
+        gris && luma(r, g, b) > self.luma_fondo + BORDER_CONTRAST
+    }
+}
+
+/// Cuanto tiene que destacar el contorno sobre un fondo OSCURO.
+const BORDER_CONTRAST: f64 = 100.0;
+
+fn luma(r: u8, g: u8, b: u8) -> f64 {
+    0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b)
+}
+
 /// Que pliegue representa un pixel, si representa alguno.
-fn classify(r: u8, g: u8, b: u8) -> Option<CreaseAssignment> {
-    let (ri, gi, bi) = (i32::from(r), i32::from(g), i32::from(b));
-    if ri > 140 && gi < 150 && bi < 150 {
+fn classify(r: u8, g: u8, b: u8, paleta: &Paleta) -> Option<CreaseAssignment> {
+    if is_red(r, g, b) {
         return Some(CreaseAssignment::Mountain);
     }
-    if bi > 140 && ri < 150 && gi < 150 {
+    if is_blue(r, g, b) {
         return Some(CreaseAssignment::Valley);
     }
-    if ri < 90 && gi < 90 && bi < 90 {
+    if paleta.es_contorno(r, g, b) {
         return Some(CreaseAssignment::Border);
     }
     None
 }
 
 /// La caja del papel: todo lo que sea tinta reconocible.
-fn paper_bbox(image: &Image) -> Option<(usize, usize, usize, usize)> {
+fn paper_bbox(image: &Image, paleta: &Paleta) -> Option<(usize, usize, usize, usize)> {
     let (mut minx, mut maxx, mut miny, mut maxy) = (usize::MAX, 0usize, usize::MAX, 0usize);
     let mut seen = false;
     for y in 0..image.height {
         for x in 0..image.width {
             let (r, g, b, _) = image.pixel(x, y);
-            if classify(r, g, b).is_some() {
+            if classify(r, g, b, paleta).is_some() {
                 minx = minx.min(x);
                 maxx = maxx.max(x);
                 miny = miny.min(y);
@@ -268,7 +342,12 @@ fn paper_bbox(image: &Image) -> Option<(usize, usize, usize, usize)> {
 /// antialiasing: el centro exacto puede caer en un pixel mezcla mientras el
 /// color vivo esta justo al lado. Y montana o valle mandan sobre borde, porque
 /// una linea de color que roza el contorno sigue siendo un pliegue.
-fn sample_edge(image: &Image, a: (f64, f64), b: (f64, f64)) -> Option<CreaseAssignment> {
+fn sample_edge(
+    image: &Image,
+    paleta: &Paleta,
+    a: (f64, f64),
+    b: (f64, f64),
+) -> Option<CreaseAssignment> {
     let mut votes = [0usize; 3];
     for k in 0..SAMPLES_PER_EDGE {
         let t = (k as f64 + 0.5) / SAMPLES_PER_EDGE as f64;
@@ -283,7 +362,7 @@ fn sample_edge(image: &Image, a: (f64, f64), b: (f64, f64)) -> Option<CreaseAssi
                     continue;
                 }
                 let (r, g, bb, _) = image.pixel(x as usize, y as usize);
-                if let Some(c) = classify(r, g, bb) {
+                if let Some(c) = classify(r, g, bb, paleta) {
                     if best.is_none() || matches!(best, Some(CreaseAssignment::Border)) {
                         best = Some(c);
                     }
@@ -312,7 +391,8 @@ fn sample_edge(image: &Image, a: (f64, f64), b: (f64, f64)) -> Option<CreaseAssi
 /// Importa un PNG de patron en rejilla. Ver los limites del modulo.
 pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     let image = decode_png(bytes)?;
-    let (minx, maxx, miny, maxy) = paper_bbox(&image).ok_or(RasterError::Empty)?;
+    let paleta = Paleta::de_imagen(&image);
+    let (minx, maxx, miny, maxy) = paper_bbox(&image, &paleta).ok_or(RasterError::Empty)?;
     let lattice = detect_lattice(&image).ok_or(RasterError::NoLattice)?;
     let mut notes: Vec<RasterNote> = Vec::new();
 
@@ -338,7 +418,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         for j in 0..divs_y as usize {
             let a = (at_x(i as f64), at_y(j as f64));
             let b = (at_x(i as f64), at_y(j as f64 + 1.0));
-            if let Some(kind) = sample_edge(&image, a, b) {
+            if let Some(kind) = sample_edge(&image, &paleta, a, b) {
                 segments.push((a, b, kind));
             }
         }
@@ -347,7 +427,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         for i in 0..divs_x as usize {
             let a = (at_x(i as f64), at_y(j as f64));
             let b = (at_x(i as f64 + 1.0), at_y(j as f64));
-            if let Some(kind) = sample_edge(&image, a, b) {
+            if let Some(kind) = sample_edge(&image, &paleta, a, b) {
                 segments.push((a, b, kind));
             }
         }
@@ -363,7 +443,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
             let (x0, x1) = (at_x(i as f64), at_x(i as f64 + 1.0));
             let (y0, y1) = (at_y(j as f64), at_y(j as f64 + 1.0));
             for (a, b) in [((x0, y0), (x1, y1)), ((x1, y0), (x0, y1))] {
-                if let Some(kind) = sample_edge(&image, a, b) {
+                if let Some(kind) = sample_edge(&image, &paleta, a, b) {
                     segments.push((a, b, kind));
                 }
             }
@@ -539,6 +619,95 @@ mod tests {
             .filter(|c| c.assignment == engine::cp::CreaseAssignment::Border)
             .count();
         assert!(bordes >= 4, "el contorno del papel entra como borde: {bordes}");
+    }
+
+    /// GARANTIZA que el AZUL de Material Design (#2196F3 = 33,150,243), uno de
+    /// los azules mas usados en los patrones de la comunidad, es VALLE. La regla
+    /// exigia verde < 150 y este tiene 150 justo: se quedaba fuera por un punto.
+    #[test]
+    fn el_azul_de_material_es_valle() {
+        let paleta = Paleta::de_fondo((255, 255, 255));
+        assert_eq!(classify(33, 150, 243, &paleta), Some(CreaseAssignment::Valley));
+        assert_eq!(classify(229, 115, 115, &paleta), Some(CreaseAssignment::Mountain));
+    }
+
+    /// Un patron sintetico con FONDO OSCURO, como el Bookman de la comunidad:
+    /// fondo (37,37,37), contorno GRIS CLARO de 10 a 90, rejilla gris oscura
+    /// cada 20 px, montanas rojas en x = 30 y 70 y un valle azul Material en
+    /// x = 50.
+    fn patron_fondo_oscuro() -> Vec<u8> {
+        let lado = 100usize;
+        let mut rgba = Vec::with_capacity(lado * lado * 4);
+        for _ in 0..lado * lado {
+            rgba.extend_from_slice(&[37, 37, 37, 255]);
+        }
+        let mut set = |x: usize, y: usize, c: (u8, u8, u8)| {
+            let i = (y * lado + x) * 4;
+            rgba[i] = c.0;
+            rgba[i + 1] = c.1;
+            rgba[i + 2] = c.2;
+        };
+        let rejilla = (54u8, 54u8, 54u8);
+        for k in [30usize, 50, 70] {
+            for t in 10..=90 {
+                set(k, t, rejilla);
+                set(t, k, rejilla);
+            }
+        }
+        let gris = (176u8, 176u8, 176u8);
+        for t in 10..=90 {
+            set(t, 10, gris);
+            set(t, 90, gris);
+            set(10, t, gris);
+            set(90, t, gris);
+        }
+        let rojo = (229u8, 115u8, 115u8);
+        let azul = (33u8, 150u8, 243u8);
+        for y in 10..=90 {
+            set(30, y, rojo);
+            set(70, y, rojo);
+            set(50, y, azul);
+        }
+        a_png(lado, lado, &rgba)
+    }
+
+    /// GARANTIZA que un patron con FONDO OSCURO entra bien. El contorno se
+    /// buscaba como «lo oscuro», que en un papel blanco es la linea del borde y
+    /// aqui es el FONDO entero: medido con el Bookman real, 1753 de 1771
+    /// pliegues salian como borde. Ahora el borde es lo que CONTRASTA con el
+    /// fondo, sea cual sea.
+    #[test]
+    fn un_png_con_fondo_oscuro_entra_con_su_contorno_y_sus_pliegues() {
+        let out = parse_png(&patron_fondo_oscuro()).expect("el PNG de fondo oscuro importa");
+        let cp = &out.cp;
+        let x_de = |k: CreaseAssignment| -> Vec<f64> {
+            cp.creases
+                .iter()
+                .filter(|c| c.assignment == k)
+                .map(|c| cp.vertices[c.v0].position.x)
+                .collect()
+        };
+        let montanas = x_de(CreaseAssignment::Mountain);
+        for x in [30.0, 70.0] {
+            assert!(montanas.iter().any(|m| (m - x).abs() < 1.5), "falta la montana en x={x}");
+        }
+        let valles = x_de(CreaseAssignment::Valley);
+        assert!(valles.iter().any(|v| (v - 50.0).abs() < 1.5), "falta el valle azul en x=50");
+
+        // Los bordes, SOLO en el contorno: ni uno dentro del papel.
+        let bordes: Vec<_> =
+            cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).collect();
+        assert!(bordes.len() >= 4, "el contorno gris entra como borde: {}", bordes.len());
+        for c in bordes {
+            let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+            let en_contorno = |p: nalgebra::Point2<f64>| {
+                (p.x - 10.0).abs() < 1.5
+                    || (p.x - 90.0).abs() < 1.5
+                    || (p.y + 10.0).abs() < 1.5
+                    || (p.y + 90.0).abs() < 1.5
+            };
+            assert!(en_contorno(a) && en_contorno(b), "borde DENTRO del papel: {a:?}-{b:?}");
+        }
     }
 
     /// GARANTIZA el cimiento de todo el modulo: el PASO de la rejilla se deduce
