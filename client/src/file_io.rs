@@ -858,6 +858,10 @@ fn parse_incoming_bytes(
                 formats::raster_import::RasterNote::PitchTooFine { pitch } => format!(
                     "la rejilla detectada es muy fina ({pitch:.1} px por celda): la lectura de colores puede fallar"
                 ),
+                formats::raster_import::RasterNote::PartlyRecognized { coverage } => format!(
+                    "se reconocio el {:.0} % del dibujo: las lineas que no siguen la rejilla (ni rectas ni a 45 grados) no se importaron; revisa el patron",
+                    coverage * 100.0
+                ),
                 formats::raster_import::RasterNote::NoFolds => {
                     "no se reconocio ninguna montana ni valle: si el patron viene en blanco y negro, el color no los distingue".to_string()
                 }
