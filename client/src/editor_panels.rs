@@ -49,6 +49,15 @@ enum LayerOp {
     Remove(u64),
 }
 
+/// Iconos de la interfaz. Viven aquí, con nombre, para que un test compruebe
+/// que las fuentes de egui TIENEN glifo para cada uno: un carácter sin glifo
+/// no da error, se pinta como un cuadro vacío, y así estuvieron los botones de
+/// voltear (⇄ U+21C4, ⇅ U+21C5) y el punto de estado de las restricciones
+/// (● U+25CF). Ver `every_ui_icon_has_a_glyph`.
+const FLIP_H_ICON: &str = "↔";
+const FLIP_V_ICON: &str = "↕";
+const STATUS_DOT: &str = "⏺";
+
 /// Panel izquierdo + menú contextual + diálogo de violaciones.
 #[allow(clippy::too_many_arguments)]
 pub fn editor_panels(
@@ -579,9 +588,9 @@ fn constraints_panel(
 fn status_badge(status: Option<ConstraintStatus>) -> (&'static str, egui::Color32) {
     match status {
         None => ("○", egui::Color32::GRAY),
-        Some(ConstraintStatus::Satisfied) => ("●", egui::Color32::from_rgb(80, 200, 100)),
-        Some(ConstraintStatus::Redundant) => ("●", egui::Color32::from_rgb(230, 200, 60)),
-        Some(ConstraintStatus::Violated) => ("●", egui::Color32::from_rgb(230, 80, 60)),
+        Some(ConstraintStatus::Satisfied) => (STATUS_DOT, egui::Color32::from_rgb(80, 200, 100)),
+        Some(ConstraintStatus::Redundant) => (STATUS_DOT, egui::Color32::from_rgb(230, 200, 60)),
+        Some(ConstraintStatus::Violated) => (STATUS_DOT, egui::Color32::from_rgb(230, 80, 60)),
     }
 }
 
@@ -746,7 +755,7 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
     ui.horizontal(|ui| {
         ui.label("Voltear");
         if ui
-            .button("⇄")
+            .button(FLIP_H_ICON)
             .on_hover_text(
                 "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
             )
@@ -756,7 +765,7 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             mutated = true;
         }
         if ui
-            .button("⇅")
+            .button(FLIP_V_ICON)
             .on_hover_text(
                 "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
             )
@@ -1107,5 +1116,27 @@ mod tests {
     fn apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar() {
         assert_eq!(toggled_grid_spec(true), GridSpec::Off);
         assert_eq!(toggled_grid_spec(false), GridSpec::Inherit);
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    /// GARANTIZA: cada icono de la interfaz tiene glifo en las fuentes que trae
+    /// egui. Un carácter sin glifo no falla: se pinta como un cuadro vacío, y
+    /// nadie lo nota hasta que lo ve en pantalla. Medido con egui 0.33.3: ⇄, ⇅
+    /// y ● no lo tienen; ↔, ↕ y ⏺ sí.
+    #[test]
+    fn every_ui_icon_has_a_glyph() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for icono in [FLIP_H_ICON, FLIP_V_ICON, STATUS_DOT] {
+                for c in icono.chars() {
+                    let tiene = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c));
+                    assert!(tiene, "sin glifo en las fuentes de egui: {c} (U+{:04X})", c as u32);
+                }
+            }
+        });
     }
 }
