@@ -682,6 +682,17 @@ fn color_legend(ui: &mut egui::Ui) {
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
 /// Devuelve si mutó el documento.
+/// Lado admisible del papel en el panel: solo POSITIVO, sin tope.
+///
+/// Había un tope de 64 y dos fallos encadenados. Un patrón importado vive en la
+/// escala de su fichero (484 px de lado el Bookman, 373 pt el dragón de Lang),
+/// y en egui 0.33 un `DragValue` con rango RECORTA el valor al dibujarse
+/// (`clamp_existing_to_range`, activo por defecto) y lo da por cambiado. Así que
+/// solo con mostrar el panel el papel pasaba a 64 y `set_paper` recortaba la
+/// geometría a esa esquina. De ahí también el `clamp_existing_to_range(false)`:
+/// MOSTRAR el panel no puede editar el documento, pase lo que pase con el rango.
+const PAPER_SIDE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=f64::MAX;
+
 fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool) {
     let mut mutated = false;
     // Empezar de cero limpia TAMBIÉN el diagnóstico del último rechazo: su
@@ -700,7 +711,14 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             let mut s = *size;
             ui.horizontal(|ui| {
                 ui.label("Lado");
-                if ui.add(egui::DragValue::new(&mut s).speed(0.05).range(0.1..=64.0)).changed()
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut s)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed()
                     && document.set_paper(Paper::Square { size: s }).is_ok()
                 {
                     mutated = true;
@@ -712,11 +730,23 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label("Ancho");
-                changed |=
-                    ui.add(egui::DragValue::new(&mut nw).speed(0.05).range(0.1..=64.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut nw)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed();
                 ui.label("Alto");
-                changed |=
-                    ui.add(egui::DragValue::new(&mut nh).speed(0.05).range(0.1..=64.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut nh)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed();
             });
             if changed && document.set_paper(Paper::Rect { width: nw, height: nh }).is_ok() {
                 mutated = true;
@@ -1053,6 +1083,42 @@ fn current_hint(s: DesignStage) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// GARANTIZA: MOSTRAR el panel del papel no cambia el documento.
+    ///
+    /// El tamaño se editaba con un `DragValue` de rango 0,1..=64, y en egui 0.33
+    /// `clamp_existing_to_range` viene a `true`: al DIBUJARSE recorta el valor al
+    /// rango y lo da por cambiado. Medido: 484 → 64 con `changed() == true`. Un
+    /// patrón importado vive en la escala de su fichero (484 px de lado el
+    /// Bookman), así que abrirlo llamaba a `set_paper(64)`, que recorta la
+    /// geometría a la caja nueva: solo quedaba la esquina de 64×64. El dragón se
+    /// salvaba por tener papel POLIGONAL, que no muestra ese control.
+    #[test]
+    fn showing_the_paper_panel_never_shrinks_a_big_imported_paper() {
+        use editor_core::document::{EditorDocument, ElementKind};
+        use engine::planar::SegmentAssignment;
+        for mut doc in [
+            EditorDocument::new(484.0, 1).unwrap(),
+            EditorDocument::with_rect_paper(484.0, 300.0, 1).unwrap(),
+        ] {
+            let extent = doc.paper_extent();
+            doc.add_crease((0.0, 0.0), extent, SegmentAssignment::Mountain).unwrap();
+            let ctx = egui::Context::default();
+            let mut mutado = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    mutado = super::paper_panel(ui, &mut doc).0;
+                });
+            });
+            assert!(!mutado, "mostrar el panel no es editar");
+            assert_eq!(doc.paper_extent(), extent, "el papel conserva su tamaño");
+            let llega = doc
+                .elements()
+                .iter()
+                .any(|e| matches!(e.kind, ElementKind::Crease { p2, .. } if p2 == extent));
+            assert!(llega, "el pliegue sigue llegando a la esquina opuesta: no se recortó");
+        }
+    }
+
     use super::*;
 
     /// GARANTIZA (tarea 5.7, Decisión 1 del diseño de importación de
