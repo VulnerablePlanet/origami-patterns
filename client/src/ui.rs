@@ -480,16 +480,21 @@ fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
     }
 }
 
-/// `H` (o el ítem de menú / botón "?") alterna la ayuda. SIN gates de vista o
+/// `?` (o el ítem de menú / botón "?") alterna la ayuda. SIN gates de vista o
 /// gesto: la ayuda debe poder consultarse en cualquier momento. El estado de
 /// verdad es [`HelpOverlayRes`] (puro); la ventana egui solo lo refleja.
+///
+/// Se lee el CARÁCTER `?` (tecla LÓGICA), no una tecla física: en un teclado
+/// español es Shift+' y en uno inglés Shift+/, y las dos llegan como `?`. La H,
+/// que era la tecla de la ayuda, es ahora la herramienta Mano (como en Figma).
 pub fn toggle_help(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Res<ButtonInput<bevy::input::keyboard::Key>>,
     mut actions: MessageReader<UiActionMsg>,
     mut overlay: ResMut<HelpOverlayRes>,
 ) {
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleHelp);
-    if keys.just_pressed(KeyCode::KeyH) || button {
+    let pregunta = bevy::input::keyboard::Key::Character("?".into());
+    if keys.just_pressed(pregunta) || button {
         overlay.0.toggle();
     }
 }

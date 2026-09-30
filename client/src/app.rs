@@ -353,7 +353,6 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorFocusRes>()
             .init_resource::<editor_ui::EditorViewRes>()
             .init_resource::<editor_ui::EditorGuideGestureRes>()
-            .init_resource::<editor_ui::EditorRotateGestureRes>()
             .init_resource::<editor_ui::PendingPhysicsFoldRes>()
             .init_resource::<editor_ui::EditorPanGestureRes>()
             .init_resource::<editor_ui::EditorCursorRes>()
@@ -1100,9 +1099,9 @@ fn drag_cursor(
     transition: Res<ViewTransitionRes>,
     window: Single<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
     editor_mode: Res<crate::editor_ui::EditorModeRes>,
-    editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
-    editor_cursor: Res<crate::editor_ui::EditorCursorRes>,
+    editor_tool: Res<crate::editor_ui::EditorToolRes>,
     editor_pan: Res<crate::editor_ui::EditorPanGestureRes>,
+    ui_hover: Res<ui::UiHoverRes>,
     mut commands: Commands,
 ) {
     let (entity, current) = *window;
@@ -1111,21 +1110,26 @@ fn drag_cursor(
         && matches!(gesture.0, ActiveGesture::None)
         && !matches!(input_map::drag_action(preset.0, pointer), CameraDragAction::None)
         && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
-    // LA MANITO DEL EDITOR 2D: sobre el lienzo —fuera del papel y de la banda de
-    // regla— el puntero anuncia que ahí se arrastra la CÁMARA. Abierta al pasar
-    // por encima, cerrada mientras se arrastra. Sin este aviso la manito
-    // existiría pero nadie la encontraría, que es como no tenerla.
-    let mano = editor_mode.0
-        && transition.0.is_settled_2d()
-        && editor_cursor.0.is_some_and(|p| {
-            let band = editor_doc.0.paper_size()
-                * (crate::editor_ui::RULER_BAND_RATIO + crate::editor_ui::RULER_DEAD_ZONE_RATIO);
-            crate::editor::pointer_in_pan_zone(p, editor_doc.0.paper_extent(), band)
-        });
-    let icon = if moving_camera || (mano && editor_pan.0.is_some()) {
+    // LA MANO DEL EDITOR 2D: con la herramienta Mano o con Espacio, el puntero
+    // anuncia que el botón izquierdo mueve el papel. Abierta al pasar, cerrada
+    // al arrastrar. Sobre la INTERFAZ, nunca: ver `input_map::canvas_cursor`.
+    let icon = if moving_camera {
         SystemCursorIcon::Grabbing
-    } else if mano {
-        SystemCursorIcon::Grab
+    } else if editor_mode.0 && transition.0.is_settled_2d() {
+        let ours = matches!(
+            current,
+            Some(CursorIcon::System(SystemCursorIcon::Grab | SystemCursorIcon::Grabbing))
+        );
+        let hand = input_map::editor_hand_active(
+            editor_tool.0 == crate::editor_ui::EditorTool::Hand,
+            keys.pressed(KeyCode::Space),
+        );
+        match input_map::canvas_cursor(editor_pan.0.is_some(), ui_hover.0, hand, ours) {
+            None => return, // el cursor es de egui: no se toca
+            Some(input_map::CanvasCursor::Default) => SystemCursorIcon::Default,
+            Some(input_map::CanvasCursor::Grab) => SystemCursorIcon::Grab,
+            Some(input_map::CanvasCursor::Grabbing) => SystemCursorIcon::Grabbing,
+        }
     } else {
         SystemCursorIcon::Default
     };

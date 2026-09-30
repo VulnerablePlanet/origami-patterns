@@ -65,6 +65,7 @@ pub fn editor_panels(
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
+    mut view: ResMut<crate::editor_ui::EditorViewRes>,
     mut panels: EditorToolPanels,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
@@ -99,6 +100,7 @@ pub fn editor_panels(
             tool_button(ui, EditorTool::Select, "Sel (S)", UiAction::ToolSelect);
             tool_button(ui, EditorTool::Draw, "Dibujar (D)", UiAction::ToolDraw);
             tool_button(ui, EditorTool::Axiom, "Axiomas (A)", UiAction::ToolAxiom);
+            tool_button(ui, EditorTool::Hand, "Mano (H)", UiAction::ToolHand);
             ui.separator();
             if ui
                 .selectable_label(current == DesignStage::Tree, "Arbol (T)")
@@ -119,7 +121,7 @@ pub fn editor_panels(
             }
             ui.add_space(6.0);
             ui.separator();
-            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0);
+            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut view.0);
             mutated |= paper_mutated;
             if paper_reset {
                 rejection.0 = None;
@@ -161,7 +163,7 @@ pub fn editor_panels(
         // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
         ui.add_space(6.0);
         ui.separator();
-        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0);
+        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut view.0);
         mutated |= paper_mutated;
         if paper_reset {
             rejection.0 = None;
@@ -682,7 +684,17 @@ fn color_legend(ui: &mut egui::Ui) {
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
 /// Devuelve si mutó el documento.
-fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool) {
+/// Iconos de los botones de giro. Con nombre para que un test compruebe que las
+/// fuentes de egui TIENEN glifo para ellos: uno sin glifo no da error, se pinta
+/// como un cuadro vacío (medido con egui 0.33.3: ↺ y ↻ sí lo tienen).
+const ROTATE_CCW_ICON: &str = "↺ 15°";
+const ROTATE_CW_ICON: &str = "↻ 15°";
+
+fn paper_panel(
+    ui: &mut egui::Ui,
+    document: &mut EditorDocument,
+    view: &mut Option<crate::editor_view::EditorView>,
+) -> (bool, bool) {
     let mut mutated = false;
     // Empezar de cero limpia TAMBIÉN el diagnóstico del último rechazo: su
     // marcador rosa señala un punto de un dibujo que ya no existe, y dejarlo
@@ -726,6 +738,27 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             ui.weak(format!("Recortado: {} lados ({w:.2} x {h:.2})", outline.len()));
         }
     }
+    // GIRO DE LA VISTA, de 15 en 15 grados (ver `EditorView::rotated_by_steps`).
+    // Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
+    // arbitrario no sirve para nada en un patrón. Gira la VISTA, no el dibujo,
+    // como girar el papel real sobre la mesa.
+    if let Some(v) = view.as_mut() {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label("Vista");
+            if ui.button(ROTATE_CCW_ICON).on_hover_text("gira la vista 15° (Shift+R)").clicked() {
+                *v = v.rotated_by_steps(-1);
+            }
+            if ui.button(ROTATE_CW_ICON).on_hover_text("gira la vista 15° (R)").clicked() {
+                *v = v.rotated_by_steps(1);
+            }
+            if ui.button("0°").on_hover_text("endereza la vista").clicked() {
+                *v = v.with_rotation(0.0);
+            }
+            ui.monospace(format!("{:>4}°", v.rotation_degrees()));
+        });
+    }
+
     // EMPEZAR DE CERO: siempre visible — es la red de seguridad de una
     // herramienta destructiva. Deja la hoja en blanco (cuadrada, sin trazos ni
     // guías); la lógica vive en `EditorDocument::reset_to_blank_sheet`, aquí solo
@@ -1066,5 +1099,24 @@ mod tests {
     fn apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar() {
         assert_eq!(toggled_grid_spec(true), GridSpec::Off);
         assert_eq!(toggled_grid_spec(false), GridSpec::Inherit);
+    }
+}
+
+#[cfg(test)]
+mod rotation_icon_tests {
+    use super::*;
+
+    /// GARANTIZA: los iconos de giro tienen glifo en las fuentes de egui.
+    #[test]
+    fn the_rotation_icons_have_a_glyph() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for icono in [ROTATE_CCW_ICON, ROTATE_CW_ICON] {
+                for c in icono.chars() {
+                    let tiene = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c));
+                    assert!(tiene, "sin glifo en las fuentes de egui: {c} (U+{:04X})", c as u32);
+                }
+            }
+        });
     }
 }
