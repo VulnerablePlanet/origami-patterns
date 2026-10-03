@@ -12,6 +12,37 @@
 //! | N8       | ≤20 iteraciones/muestra  | máx. 20 (non_rigid), 16 (waterbomb) | activo |
 //! | N8 coste | p95 ≤6 ms, ≤1.5 s        | 3×3: 4.8 ms, 270 ms; 6×6: 26.7 ms, 1659 ms | `#[ignore]` |
 //!
+//! # Re-medición de F0 (cambio `modelo-energia-plegado`)
+//!
+//! Procedencia: 2026-10-03, rama `feat/modelo-energia` tras `fix(newton_fold):
+//! fold_fraction robusta en ±pi`, `cargo test -p engine --profile ci --test
+//! newton_fold_test medida_f0 -- --ignored --nocapture`. «Antes» = cifras de la
+//! tabla anterior (`feat/solver-newton`, a11e78d). La métrica pasó a orientar
+//! los diedros a menos de `FOLD_CLOSED_EPS` = 1e-9 de ±π hacia el signo del
+//! objetivo (`dihedral_toward`); el diseño PREDIJO que los recorridos no
+//! cambiarían (ningún fotograma queda a <1e-9 de π) y que solo cambiarían el
+//! ancla y la banda de la NEB. La medida lo confirma:
+//!
+//! | caso                     | antes             | ahora             |
+//! |--------------------------|-------------------|-------------------|
+//! | waterbomb 3×3 Newton     | 0.372 / 7.26 %    | 0.3719 / 7.262 %  |
+//! | waterbomb 3×3 XPBD       | 0.658 / 16.76 %   | 0.6576 / 16.757 % |
+//! | Miura 4×4 Newton         | 0.969 / 1.43 %    | 0.9689 / 1.434 %  |
+//! | Miura 4×4 XPBD           | 0.935 / 1.13 %    | 0.9350 / 1.126 %  |
+//! | non_rigid Newton         | 0.207 / 3.30 %    | 0.2074 / 3.296 %  |
+//! | non_rigid XPBD           | 0.976 / 14.31 %   | 0.9761 / 14.308 % |
+//! | ancla NEB w3 (±π)        | 0.729             | **1.0000**        |
+//! | NEB w3 (XPBD)            | 16.76 → 11.53 %, ~8 s | 16.76 → 11.53 %, 5.0 s, extremo 1.0000 / 0.000 % |
+//!
+//! Los recorridos son idénticos a la precisión medida; lo único que cambia es
+//! el ancla (0.729 → 1.000: 13 de 48 pliegues tenían el signo de `atan2`
+//! contrario al del objetivo). El tiempo de la NEB (5.0 s frente a los ~8 s
+//! de la exploración) NO es un cambio de código: es la máquina/carga de esta
+//! ejecución, y por eso los criterios de E2 son relativos al XPBD de la misma
+//! ejecución. Como las cifras de recorrido no cambian, los suelos y techos de
+//! los tests de abajo (≈20 % bajo lo medido el suelo, 25-40 % sobre lo medido
+//! el techo) siguen vigentes.
+//!
 //! Los umbrales de la spec NO se han bajado para que pasen: lo que no cumple
 //! está `#[ignore]` con su motivo y, al lado, hay un test ACTIVO que fija lo
 //! que el Newton sí garantiza hoy (regresión), para que mejorar el modelo de
@@ -305,4 +336,79 @@ fn coste_waterbomb_6x6_dentro_del_presupuesto() {
     println!("waterbomb 6x6: total {total:.0} ms, p95 {p95:.2} ms");
     assert!(p95 <= 6.0, "p95 {p95:.2} ms > 6 ms");
     assert!(total <= 1500.0, "total {total:.0} ms > 1500 ms");
+}
+
+// ---------------------------------------------------------------------------
+// F0 — re-medición de las líneas base con la métrica corregida (#[ignore])
+// ---------------------------------------------------------------------------
+
+/// Imprime las cifras de las líneas base (fracción, estirado, iteraciones) con
+/// la métrica de `dihedral_toward`, y las del afinado NEB del waterbomb 3×3 con
+/// el relajador XPBD actual (tiempo, desenlace, fracción del extremo de la
+/// banda, ancla). No afirma nada: es el origen de las cifras de la cabecera.
+///
+/// `cargo test -p engine --profile ci --test newton_fold_test medida_f0 -- --ignored --nocapture`
+#[test]
+#[ignore = "medida de lineas base (F0): imprime las cifras de la cabecera; ~10 s"]
+fn medida_f0_lineas_base_y_neb() {
+    use engine::physics::RefinementOutcome;
+    use std::time::Instant;
+    for (nombre, json) in
+        [("waterbomb 3x3", WATERBOMB_3X3), ("miura 4x4", MIURA_4X4), ("non_rigid", NON_RIGID)]
+    {
+        for solver in [SolverKind::Newton, SolverKind::Xpbd] {
+            let r = recorre(json, solver, 120);
+            let st = r.sesion.newton_stats;
+            println!(
+                "{nombre} {solver:?}: fraccion {:.4} estirado {:.3} % en_contra {} | iters_max {} lm {} toi {}",
+                r.fraccion,
+                r.estirado * 100.0,
+                tramos_en_contra(&r),
+                st.iters_max,
+                st.lm_samples,
+                st.toi_samples
+            );
+        }
+    }
+    // Ancla de la NEB w3.
+    let cp = CreasePattern::from_json_str(WATERBOMB_3X3).unwrap();
+    let s = sesion(WATERBOMB_3X3, SolverKind::Xpbd);
+    let objetivo: Vec<f64> = cp
+        .creases
+        .iter()
+        .map(|c| match c.assignment {
+            CreaseAssignment::Mountain => -std::f64::consts::PI,
+            CreaseAssignment::Valley => std::f64::consts::PI,
+            _ => 0.0,
+        })
+        .collect();
+    let ancla = reconstruct_positions(&cp, &objetivo);
+    println!("ancla w3: fraccion {:.4}", fold_fraction(&ancla, &s.hinges));
+    // NEB w3 con el relajador XPBD.
+    let mut s = sesion(WATERBOMB_3X3, SolverKind::Xpbd);
+    s.precompute_trajectory(120);
+    let t0 = Instant::now();
+    assert!(s.begin_refinement(&cp), "la NEB debe arrancar");
+    while s.is_refining() {
+        s.step();
+    }
+    let t = t0.elapsed().as_secs_f64();
+    let tr = s.trajectory.as_ref().unwrap();
+    let mut out = vec![Point3::origin(); s.state.positions.len()];
+    tr.write_into(1.0, &mut out);
+    println!(
+        "NEB w3: {t:.2} s, desenlace {:?}, fraccion extremo {:.4}, estirado extremo {:.3} %",
+        s.last_refinement(),
+        fold_fraction(&out, &s.hinges),
+        max_bar_strain(&out, &s.state.bars) * 100.0
+    );
+    // Regresión de la NEB (cifras de la cabecera): adopta, baja el pico de
+    // 16.76 % a 11.53 % (techo 14.5 %, ~25 % sobre lo medido) y el extremo es
+    // el ancla, plegado por completo e isométrico.
+    let Some(RefinementOutcome::Adopted { antes, despues }) = s.last_refinement() else {
+        panic!("la NEB debia adoptar la banda: {:?}", s.last_refinement());
+    };
+    assert!((antes - 0.1676).abs() < 1e-3, "pico previo {antes}");
+    assert!(despues <= 0.145, "pico de la banda {despues}");
+    assert!(fold_fraction(&out, &s.hinges) >= 0.99);
 }
