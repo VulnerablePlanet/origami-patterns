@@ -83,7 +83,119 @@ pub enum CpError {
     DegenerateCrease(CreaseId),
 }
 
+/// Un triángulo cuya área (doble) es menor que esta fracción del cuadrado del
+/// lado mayor de su cara se considera PLANO. Ver
+/// [`CreasePattern::triangulate_face`].
+const FLAT_TRIANGLE_RATIO: f64 = 1e-9;
+
 impl CreasePattern {
+    /// Triángulos de una cara (polígono simple en el orden de `vertices`), SIN
+    /// triángulos planos y con el sentido de giro de la cara.
+    ///
+    /// Es la triangulación que comparten la física (barras y bisagras) y la
+    /// detección de colisiones: si discreparan, unas rigidizarían una diagonal y
+    /// otras otra.
+    ///
+    /// # Por qué no basta el abanico
+    ///
+    /// Las caras de un patrón en rejilla tienen vértices en MITAD de sus lados
+    /// (donde acaba una línea vecina), y el abanico desde el primer vértice une
+    /// tres puntos alineados: un triángulo de área cero, sin normal. Medido con
+    /// el GenericMan16 de la comunidad: con esos triángulos el integrador
+    /// proponía saltos de 34 unidades con el plegado a cero y la CCD rechazaba
+    /// TODOS los pasos, así que el papel no se movía.
+    ///
+    /// # Qué hace
+    ///
+    /// Si el abanico no tiene triángulos planos, devuelve el abanico TAL CUAL:
+    /// los patrones que ya funcionaban no cambian ni un bit. Si tiene alguno,
+    /// recorta OREJAS (un vértice cuyo triángulo con sus vecinos tiene área
+    /// del mismo signo que la cara y no contiene a ningún otro vértice), y
+    /// nunca recorta una plana: los vértices alineados siguen en la malla —las
+    /// caras vecinas los necesitan— pero unidos por diagonales con área.
+    pub fn triangulate_face(&self, vertices: &[VertexId]) -> Vec<[VertexId; 3]> {
+        let fan: Vec<[VertexId; 3]> = (1..vertices.len().saturating_sub(1))
+            .map(|t| [vertices[0], vertices[t], vertices[t + 1]])
+            .collect();
+        let pos = |v: VertexId| self.vertices[v].position;
+        let area2 = |a: VertexId, b: VertexId, c: VertexId| {
+            let (pa, pb, pc) = (pos(a), pos(b), pos(c));
+            (pb.x - pa.x) * (pc.y - pa.y) - (pc.x - pa.x) * (pb.y - pa.y)
+        };
+        // Escala de la cara, para que «plano» sea relativo a su tamaño.
+        let lado = vertices
+            .iter()
+            .zip(vertices.iter().cycle().skip(1))
+            .map(|(&a, &b)| (pos(b) - pos(a)).norm())
+            .fold(0.0_f64, f64::max);
+        let plano = |a2: f64| a2.abs() <= FLAT_TRIANGLE_RATIO * lado * lado;
+        if !fan.iter().any(|t| plano(area2(t[0], t[1], t[2]))) {
+            return fan;
+        }
+        // Signo de la cara (shoelace): las orejas tienen que girar igual.
+        let n = vertices.len();
+        let signo = (0..n)
+            .map(|k| {
+                let (a, b) = (pos(vertices[k]), pos(vertices[(k + 1) % n]));
+                a.x * b.y - b.x * a.y
+            })
+            .sum::<f64>()
+            .signum();
+        let dentro = |p: Point2<f64>, a: VertexId, b: VertexId, c: VertexId| {
+            let (pa, pb, pc) = (pos(a), pos(b), pos(c));
+            let cruz = |o: Point2<f64>, u: Point2<f64>, w: Point2<f64>| {
+                (u.x - o.x) * (w.y - o.y) - (w.x - o.x) * (u.y - o.y)
+            };
+            let (d1, d2, d3) = (cruz(pa, pb, p), cruz(pb, pc, p), cruz(pc, pa, p));
+            // Dentro o SOBRE el borde: un vértice alineado sobre la diagonal
+            // también impide la oreja (la dejaría plana por el otro lado).
+            d1 * signo >= 0.0 && d2 * signo >= 0.0 && d3 * signo >= 0.0
+        };
+        let mut resto: Vec<VertexId> = vertices.to_vec();
+        let mut tris = Vec::with_capacity(n.saturating_sub(2));
+        // CALIDAD de un triángulo: su área frente a la suma de los cuadrados de
+        // sus lados (máxima para el equilátero, cero para el plano).
+        let calidad = |a: VertexId, b: VertexId, c: VertexId| {
+            let (pa, pb, pc) = (pos(a), pos(b), pos(c));
+            let lados =
+                (pb - pa).norm_squared() + (pc - pb).norm_squared() + (pa - pc).norm_squared();
+            area2(a, b, c).abs() / lados.max(f64::MIN_POSITIVE)
+        };
+        while resto.len() > 3 {
+            let m = resto.len();
+            // La oreja de MEJOR calidad, no la primera que valga. Elegir la
+            // primera es voraz y deja las astillas para el final: con una cara
+            // real del GenericMan16 (un trapecio con vértices a media diagonal)
+            // el último resto eran tres puntos de una diagonal, área 9,5e-9 en
+            // una cara de 292 de lado.
+            let oreja = (0..m)
+                .filter(|&i| {
+                    let (a, b, c) = (resto[(i + m - 1) % m], resto[i], resto[(i + 1) % m]);
+                    let a2 = area2(a, b, c);
+                    !plano(a2)
+                        && a2.signum() == signo
+                        && resto
+                            .iter()
+                            .filter(|&&v| v != a && v != b && v != c)
+                            .all(|&v| !dentro(pos(v), a, b, c))
+                })
+                .max_by(|&i, &j| {
+                    let q =
+                        |k: usize| calidad(resto[(k + m - 1) % m], resto[k], resto[(k + 1) % m]);
+                    q(i).total_cmp(&q(j))
+                });
+            // Un polígono simple siempre tiene una oreja; si por redondeo no se
+            // encuentra, el abanico es mejor que nada.
+            let Some(i) = oreja else {
+                return fan;
+            };
+            tris.push([resto[(i + m - 1) % m], resto[i], resto[(i + 1) % m]]);
+            resto.remove(i);
+        }
+        tris.push([resto[0], resto[1], resto[2]]);
+        tris
+    }
+
     /// Deserializa y valida la integridad estructural (índices en rango,
     /// aristas no degeneradas). Esta es la puerta de entrada de cualquier
     /// candidato serializado (incluidos los del ai-service).

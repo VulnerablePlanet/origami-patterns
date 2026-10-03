@@ -453,9 +453,7 @@ pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
     let mut triangles = Vec::new();
     let mut edge_set: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
     for face in &cp.faces {
-        let v = &face.vertices;
-        for t in 1..v.len().saturating_sub(1) {
-            let tri = [v[0], v[t], v[t + 1]];
+        for tri in cp.triangulate_face(&face.vertices) {
             triangles.push(tri);
             for e in 0..3 {
                 let (a, b) = (tri[e], tri[(e + 1) % 3]);

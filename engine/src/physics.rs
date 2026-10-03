@@ -126,7 +126,7 @@ impl PhysicsState {
             }
         }
 
-        // Barras = aristas de la TRIANGULACIÓN en abanico (perímetro + diagonales
+        // Barras = aristas de la TRIANGULACIÓN de cada cara (perímetro + diagonales
         // internas), únicas y en orden determinista.
         //
         // Las diagonales son lo que hace RÍGIDO el panel. Con solo el perímetro,
@@ -136,14 +136,13 @@ impl PhysicsState {
         // bisagra de flexión sobre ella (8.1) impide el doblez fuera del plano:
         // entre las dos, el panel se comporta como una lámina.
         //
-        // Se usa la MISMA triangulación en abanico que `hinges_from_pattern`, y
+        // Se usa la MISMA triangulación que `hinges_from_pattern` y la malla de
+        // colisión (`CreasePattern::triangulate_face`), y
         // no es un detalle: si barras y bisagras discreparan sobre qué diagonal
         // existe, unas rigidizarían una cosa y otras otra.
         let mut edges: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
         for face in &cp.faces {
-            let vs = &face.vertices;
-            for t in 1..vs.len().saturating_sub(1) {
-                let tri = [vs[0], vs[t], vs[t + 1]];
+            for tri in cp.triangulate_face(&face.vertices) {
                 for e in 0..3 {
                     let (a, b) = (tri[e], tri[(e + 1) % 3]);
                     if a != b {
@@ -439,9 +438,7 @@ pub fn hinges_from_pattern(cp: &CreasePattern) -> Result<Vec<Hinge>, PhysicsErro
     let mut apexes: std::collections::BTreeMap<(VertexId, VertexId), Vec<(VertexId, bool)>> =
         std::collections::BTreeMap::new();
     for face in &cp.faces {
-        let v = &face.vertices;
-        for t in 1..v.len() - 1 {
-            let tri = [v[0], v[t], v[t + 1]];
+        for tri in cp.triangulate_face(&face.vertices) {
             for e in 0..3 {
                 let (a, b, apex) = (tri[e], tri[(e + 1) % 3], tri[(e + 2) % 3]);
                 if a != b {
