@@ -131,6 +131,12 @@ pub struct NewtonStats {
     pub lm_samples: usize,
     /// Muestras en las que la CCD recortó algún paso.
     pub toi_samples: usize,
+    /// Máximo, entre muestras, de pares de la barrera dentro de `d̂`.
+    pub barrier_pairs_max: usize,
+    /// Máximo, entre muestras, de pares excluidos por la guarda de factibilidad.
+    pub barrier_excluded_max: usize,
+    /// Reconstrucciones del patrón disperso (suma sobre las muestras).
+    pub pattern_rebuilds: usize,
 }
 
 impl NewtonStats {
@@ -141,6 +147,9 @@ impl NewtonStats {
         self.iters_max = self.iters_max.max(r.iters);
         self.lm_samples += usize::from(r.lm_used);
         self.toi_samples += usize::from(r.toi_limited);
+        self.barrier_pairs_max = self.barrier_pairs_max.max(r.barrier_pairs);
+        self.barrier_excluded_max = self.barrier_excluded_max.max(r.barrier_excluded);
+        self.pattern_rebuilds += r.pattern_rebuilds;
     }
 }
 

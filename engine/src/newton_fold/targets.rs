@@ -168,6 +168,13 @@ impl TargetSchedule {
         self.k_fold_scale
     }
 
+    /// El mismo calendario con otro factor sobre `k_fold` (CONTROLES del
+    /// experimento de contacto: `1.0` = la rigidez de pliegue sin subir).
+    pub fn with_k_fold_scale(mut self, scale: f64) -> Self {
+        self.k_fold_scale = scale;
+        self
+    }
+
     /// Objetivo de la bisagra `hinge` al mando `progress ∈ [0, 1]`: interpolación
     /// lineal entre los dos fotogramas vecinos.
     pub fn at(&self, hinge: usize, progress: f64) -> f64 {
