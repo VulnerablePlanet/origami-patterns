@@ -4,6 +4,7 @@
 
 pub mod assembly;
 pub mod dihedral_hessian;
+pub mod distance;
 pub mod energy;
 pub mod line_search;
 pub mod targets;
