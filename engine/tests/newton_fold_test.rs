@@ -25,6 +25,7 @@ use nalgebra::Point3;
 const NON_RIGID: &str = include_str!("fixtures/non_rigid.json");
 const MIURA_4X4: &str = include_str!("fixtures/miura_4x4.json");
 const WATERBOMB_3X3: &str = include_str!("fixtures/waterbomb_3x3.json");
+const WATERBOMB_6X6: &str = include_str!("fixtures/waterbomb_6x6.json");
 
 /// Sesión con el solver pedido, lista para construir el recorrido. Se pasa por
 /// `folded_from_pattern` y luego se fuerza el camino de física con
@@ -222,4 +223,58 @@ fn n8_ninguna_muestra_pasa_de_20_iteraciones() {
         assert!(st.iters_max <= 20, "{nombre}: {} iteraciones en una muestra", st.iters_max);
         assert!(st.iters_sum <= 20 * st.samples, "{nombre}: {st:?}");
     }
+}
+
+// ---------------------------------------------------------------------------
+// N8 — coste (medido, #[ignore]: los tiempos dependen de la máquina)
+// ---------------------------------------------------------------------------
+
+/// Milisegundos del recorrido completo y p95 por muestra (cada `step` construye
+/// una muestra; `begin_trajectory` construye el fotograma 0).
+fn coste(json: &str) -> (f64, f64) {
+    use std::time::Instant;
+    let mut s = sesion(json, SolverKind::Newton);
+    let mut ms = Vec::new();
+    let t0 = Instant::now();
+    s.begin_trajectory(120);
+    ms.push(t0.elapsed().as_secs_f64() * 1e3);
+    while !s.trajectory_is_ready() {
+        let t = Instant::now();
+        s.step();
+        ms.push(t.elapsed().as_secs_f64() * 1e3);
+    }
+    let total = t0.elapsed().as_secs_f64() * 1e3;
+    ms.sort_by(|a, b| a.total_cmp(b));
+    (total, ms[(ms.len() as f64 * 0.95) as usize - 1])
+}
+
+/// Presupuesto N8 sobre el waterbomb 3×3: p95 ≤ 6 ms/muestra y ≤ 1.5 s en total.
+///
+/// MEDIDO (ci): 270 ms en total, p95 4.8 ms: CUMPLE. Está `#[ignore]` porque los
+/// tiempos de un runner de CI son ruido (decisión del diseño): se corre a mano
+/// con `cargo test -p engine --profile ci --test newton_fold_test coste -- --ignored`.
+#[test]
+#[ignore = "coste medido a mano: los tiempos dependen de la maquina (3x3 cumple: 270 ms, p95 4.8 ms)"]
+fn coste_waterbomb_3x3_dentro_del_presupuesto() {
+    let (total, p95) = coste(WATERBOMB_3X3);
+    println!("waterbomb 3x3: total {total:.0} ms, p95 {p95:.2} ms");
+    assert!(p95 <= 6.0, "p95 {p95:.2} ms > 6 ms");
+    assert!(total <= 1500.0, "total {total:.0} ms > 1500 ms");
+}
+
+/// Presupuesto N8 sobre la malla más grande medida (waterbomb 6×6, 85 vértices).
+///
+/// MEDIDO (ci): 1659 ms en total, p95 26.7 ms: NO CUMPLE. El coste es ~lineal en
+/// grados de libertad (~0.42 ms por iteración en 3×3, ~1.8 ms en 6×6; el
+/// ensamblado y el Cholesky no están optimizados) y el Newton cuesta ≈3.7× el
+/// XPBD en esa malla. Se deja el test con el umbral original para que sea la
+/// vara de medir de una optimización futura.
+#[test]
+#[ignore = "N8 coste en 6x6 NO se cumple: p95 26.7 ms frente a 6 ms y 1659 ms frente a 1500 ms; \
+            requiere optimizar ensamblado/Cholesky"]
+fn coste_waterbomb_6x6_dentro_del_presupuesto() {
+    let (total, p95) = coste(WATERBOMB_6X6);
+    println!("waterbomb 6x6: total {total:.0} ms, p95 {p95:.2} ms");
+    assert!(p95 <= 6.0, "p95 {p95:.2} ms > 6 ms");
+    assert!(total <= 1500.0, "total {total:.0} ms > 1500 ms");
 }
