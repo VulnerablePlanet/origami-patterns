@@ -3790,4 +3790,42 @@ mod tests {
         assert!(!band_interior_self_intersects(&mesh, &[imagen_sucia()]));
         assert!(!band_interior_self_intersects(&mesh, &[imagen_sucia(), imagen_sucia()]));
     }
+
+    /// 3.3: el relajador Newton de la banda toma una imagen sucia (un fotograma
+    /// del recorrido XPBD, que estira varios %) y la relaja SIN NaN y bajando el
+    /// estirado; y `Xpbd` (el default) no devuelve informe de Newton.
+    #[test]
+    fn el_relajador_newton_de_la_banda_baja_el_estirado_sin_nan() {
+        let cp = CreasePattern::from_json_str(include_str!("../tests/fixtures/waterbomb_3x3.json"))
+            .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        s.precompute_trajectory(120);
+        let imagen = s.trajectory.as_ref().unwrap().frame_data()[100].clone();
+        let bending: Vec<Hinge> =
+            s.hinges.iter().filter(|h| h.kind == HingeKind::Bending).cloned().collect();
+        let antes = max_bar_strain(&imagen, &s.state.bars);
+        assert!(antes > 0.01, "la imagen de partida debe estar sucia: {antes}");
+
+        let mut ws = Default::default();
+        let (x, inf) = s.relax_band_image(&imagen, &bending, &mut ws);
+        assert!(inf.is_none(), "con Xpbd no hay informe de Newton");
+        assert_eq!(x.len(), imagen.len());
+
+        s.band_relaxer = BandRelaxer::Newton(crate::newton_fold::BarrierParams {
+            dhat_over_gap: 4.0,
+            kappa_over_kstretch: 1.0,
+        });
+        let mut ws = Default::default();
+        let (x, inf) = s.relax_band_image(&imagen, &bending, &mut ws);
+        let inf = inf.expect("con Newton hay informe");
+        assert!(x.iter().all(|p| p.coords.iter().all(|c| c.is_finite())), "NaN en la imagen");
+        let despues = max_bar_strain(&x, &s.state.bars);
+        assert!(despues < antes, "el estirado debia bajar: {antes} -> {despues}");
+        assert!(inf.iters >= 1, "debio iterar: {inf:?}");
+    }
 }
