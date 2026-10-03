@@ -274,6 +274,31 @@ fn p6_miura_4x4_calendario_vs_uniforme() {
     assert!(c.finito && c.sesion.newton_stats.iters_max <= 20, "N8");
 }
 
+/// CONTROL F2 preliminar (lote 1 de la barrera): el Miura 4×4 con calendario
+/// (F1) y la barrera ENCENDIDA no empeora P6. Es un control, no el gate: el
+/// Miura casi no tiene contactos, y lo que se mira es que la barrera no estorba.
+/// `cargo test -p engine --profile ci --test newton_fold_test control_f2 -- --ignored --nocapture`
+#[test]
+#[ignore = "control del experimento de contacto; se mide con --ignored"]
+fn control_f2_miura_4x4_calendario_con_barrera_no_empeora_p6() {
+    use engine::newton_fold::BarrierParams;
+    let mut s = sesion(MIURA_4X4, SolverKind::Newton);
+    s.adopt_fold_targets_from_trajectory().expect("calendario");
+    s.newton_params.barrier = Some(BarrierParams { dhat_over_gap: 4.0, kappa_over_kstretch: 1.0 });
+    let r = recorre_sesion(s, 120);
+    println!(
+        "F2 control Miura 4x4 + barrera: fraccion {:.4} estirado {:.3} % iters_max {} lm {} toi {}",
+        r.fraccion,
+        r.estirado * 100.0,
+        r.sesion.newton_stats.iters_max,
+        r.sesion.newton_stats.lm_samples,
+        r.sesion.newton_stats.toi_samples
+    );
+    assert!(r.finito);
+    assert!(r.fraccion >= 0.95, "fraccion {:.3} < 0.95", r.fraccion);
+    assert!(r.estirado <= 0.01, "estirado {:.2} % > 1 %", r.estirado * 100.0);
+}
+
 /// GARANTIZA lo que el Newton cumple HOY en el Miura 4×4 forzado a física: la
 /// mitad de P6 que sí pasa (fracción ≥ 0.95) y un techo de estirado medido.
 ///

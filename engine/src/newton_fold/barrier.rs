@@ -592,4 +592,27 @@ mod tests {
         assert!((s.kappa - 5.0).abs() < 1e-12);
         assert!((s.floor - 4.944e-7).abs() < 1e-18);
     }
+
+    /// MEDIDA (no aserción): coste de energía + gradiente + Hessiano PSD de UN par
+    /// (Jet 12×12 y autovalores). `cargo test -p engine --profile ci --lib
+    /// coste_por_par -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "medida de coste, no un criterio"]
+    fn coste_por_par_de_energia_gradiente_y_hessiano() {
+        let s = setup();
+        let n = 20_000;
+        for (nombre, kind, c) in
+            [("PT", ContactKind::VertexFace, pt_a(0.05)), ("EE", ContactKind::EdgeEdge, ee_a(0.05))]
+        {
+            let x = puntos(c);
+            let t0 = std::time::Instant::now();
+            let mut acc = 0.0;
+            for _ in 0..n {
+                let (e, _, h) = pair_derivatives(kind, &x, REPOSO, &s).unwrap();
+                acc += e + h[(0, 0)];
+            }
+            let us = t0.elapsed().as_secs_f64() * 1e6 / n as f64;
+            println!("coste por par {nombre}: {us:.1} us (E+g+H PSD) [{acc:.3e}]");
+        }
+    }
 }
