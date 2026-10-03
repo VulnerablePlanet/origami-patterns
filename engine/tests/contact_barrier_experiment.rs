@@ -90,7 +90,8 @@ struct Banda {
     frames: Vec<Vec<Point3<f64>>>,
     /// Estado de partida del visor (papel plano sembrado, velocidades 0).
     plano: PhysicsState,
-    calendario: TargetSchedule,
+    /// Calendario de la banda (sin él, la desviación no se mide y vale 0).
+    calendario: Option<TargetSchedule>,
 }
 
 fn banda(json: &str) -> Banda {
@@ -113,7 +114,7 @@ fn banda(json: &str) -> Banda {
     let frames = s.trajectory.as_ref().unwrap().frame_data().to_vec();
     let calendario =
         TargetSchedule::from_frames(&frames, &s.hinges).expect("calendario de la banda");
-    Banda { s, frames, plano, calendario }
+    Banda { s, frames, plano, calendario: Some(calendario) }
 }
 
 /// Lo que se registra de CADA muestra.
@@ -248,7 +249,8 @@ fn corre(
         out.nan |= !fin;
         let est = max_bar_strain(&st.positions, &s.state.bars);
         let pen = fin && engine::ccd::self_intersects(&s.mesh, &st.positions);
-        let (dm, dmed) = desviacion(s, &st.positions, &b.calendario, prog);
+        let (dm, dmed) =
+            b.calendario.as_ref().map_or((0.0, 0.0), |c| desviacion(s, &st.positions, c, prog));
         let mov = st.positions.iter().zip(&antes).map(|(a, c)| (a - c).norm()).fold(0.0, f64::max);
         out.pico_newton = out.pico_newton.max(est);
         out.pico_compuesto = out.pico_compuesto.max(est);
@@ -325,9 +327,9 @@ fn pasa(cr: &[Option<bool>; 6]) -> bool {
 
 fn cabecera() {
     println!(
-        "| fila | celda | desv.max | toi% | fracc | pico comp% | pico Nwt% | pen | LM% | it.max | pares max | excl | rebuilds | p95 ms | tot s | delta med/max | C1 C2 C3 C4 C5 C6 | E1 |"
+        "| fila | celda | desv.max | toi% | fracc | pico comp% | pico Nwt% | pen | LM% | cong% | it.max | pares max | excl | rebuilds | p95 ms | tot s | delta med/max | C1 C2 C3 C4 C5 C6 | E1 |"
     );
-    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
 }
 
 fn fila(etq: &str, barrera: Option<BarrierParams>, c: &Corrida, aplica_desv: bool) -> bool {
@@ -336,7 +338,7 @@ fn fila(etq: &str, barrera: Option<BarrierParams>, c: &Corrida, aplica_desv: boo
     let desv = m.iter().map(|x| x.desv_max).fold(0.0, f64::max);
     let ok = pasa(&cr);
     println!(
-        "| {etq} | {} | {:.3} | {:.1} | {:.3} | {:.2} | {:.2} | {} | {:.1} | {} | {} | {} | {} | {:.1} | {:.1} | {:.4}/{:.4} | {} | {} |{}",
+        "| {etq} | {} | {:.3} | {:.1} | {:.3} | {:.2} | {:.2} | {} | {:.1} | {:.1} | {} | {} | {} | {} | {:.1} | {:.1} | {:.4}/{:.4} | {} | {} |{}",
         nombre(barrera),
         desv,
         pct(m, |x| x.toi),
@@ -345,6 +347,7 @@ fn fila(etq: &str, barrera: Option<BarrierParams>, c: &Corrida, aplica_desv: boo
         c.pico_newton * 100.0,
         m.iter().filter(|x| x.penetra).count(),
         pct(m, |x| x.lm),
+        pct(m, |x| x.mov < 1e-9),
         m.iter().map(|x| x.iters).max().unwrap_or(0),
         m.iter().map(|x| x.pares).max().unwrap_or(0),
         m.iter().map(|x| x.excluidos).max().unwrap_or(0),
@@ -389,7 +392,7 @@ fn semilla_de_banda(b: &Banda, k0: usize) -> PhysicsState {
 }
 
 fn cal_banda(b: &Banda, escala: Option<f64>) -> FoldTargets {
-    let c = b.calendario.clone();
+    let c = b.calendario.clone().expect("calendario de la banda");
     FoldTargets::Schedule(match escala {
         Some(e) => c.with_k_fold_scale(e),
         None => c,
@@ -646,9 +649,39 @@ fn coste_6x6() {
     }
     s.precompute_trajectory(MUESTRAS);
     let frames = s.trajectory.as_ref().unwrap().frame_data().to_vec();
-    let cal = TargetSchedule::from_frames(&frames, &s.hinges).expect("calendario XPBD 6x6");
-    let tgt = FoldTargets::Schedule(cal.clone());
-    let b = Banda { calendario: cal, s, frames, plano };
+    // El calendario del recorrido XPBD 6x6 NO es válido (una bisagra acaba con el
+    // signo contrario al dibujo: `WrongSign`), así que, como el XPBD 6x6 es un
+    // recorrido pobre, se usa el de la BANDA 6x6 (la NEB real, una vez); si
+    // tampoco vale, objetivo Uniforme. Se declara en la salida.
+    let mut frames = frames;
+    let mut cal = TargetSchedule::from_frames(&frames, &s.hinges);
+    if let Err(e) = &cal {
+        println!("[6x6] calendario del XPBD 6x6 NO valido ({e}); se calcula la banda 6x6");
+        let (cp, _) = sesion(WATERBOMB_6X6);
+        let t0 = Instant::now();
+        assert!(s.begin_refinement(&cp));
+        while s.is_refining() {
+            s.step();
+        }
+        println!(
+            "[6x6] NEB XPBD 6x6 {:.1} s, desenlace {:?}",
+            t0.elapsed().as_secs_f64(),
+            s.last_refinement()
+        );
+        frames = s.trajectory.as_ref().unwrap().frame_data().to_vec();
+        cal = TargetSchedule::from_frames(&frames, &s.hinges);
+    }
+    let tgt = match &cal {
+        Ok(c) => {
+            println!("[6x6] objetivo: calendario");
+            FoldTargets::Schedule(c.clone())
+        }
+        Err(e) => {
+            println!("[6x6] calendario 6x6 NO valido ({e}); objetivo Uniforme");
+            FoldTargets::Uniform
+        }
+    };
+    let b = Banda { calendario: cal.ok(), s, frames, plano };
     for (etq, barrera) in [("sin barrera", None), ("con barrera", Some(celda))] {
         let c = corre(&b, &b.plano, 0, &tgt, barrera, &[]);
         let ms: Vec<f64> = c.muestras.iter().map(|m| m.ms).collect();
@@ -703,4 +736,24 @@ fn coste_6x6() {
             st.samples
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnóstico: traza por muestra de UNA celda (sin criterios)
+// ---------------------------------------------------------------------------
+
+/// Traza por muestra desde plano de la celda `CELDA=d,k` con objetivo
+/// `OBJ=uniforme|calendario` (por defecto uniforme). Sirve para ver DÓNDE se
+/// atasca la celda mejor: `toi`, iteraciones, movimiento, pares.
+#[test]
+#[ignore = "diagnostico de una celda; CELDA=d,k OBJ=uniforme|calendario"]
+fn traza_celda() {
+    let b = banda(WATERBOMB_3X3);
+    let tgt = if std::env::var("OBJ").is_ok_and(|v| v == "calendario") {
+        cal_banda(&b, None)
+    } else {
+        FoldTargets::Uniform
+    };
+    let c = corre(&b, &b.plano, 0, &tgt, Some(celda_env()), &[]);
+    traza(&c, 0, MUESTRAS);
 }
