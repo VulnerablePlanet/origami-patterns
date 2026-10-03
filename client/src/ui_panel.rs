@@ -5,7 +5,7 @@
 //! acción sigue existiendo pero debe ser descubrible con BOTONES visibles
 //! (más su atajo) sin leer código. Este módulo define el catálogo de botones
 //! del panel ([`ACTION_CATALOG`]), el contenido estático del overlay de ayuda
-//! ([`HELP_LINES`], tecla `H`) y el estado puro de visibilidad de ese overlay
+//! ([`HELP_LINES`], tecla `?`) y el estado puro de visibilidad de ese overlay
 //! ([`HelpOverlay`]) — todo testeable headless, sin Bevy.
 //!
 //! Contrato de "UN solo camino por acción": un botón NO reimplementa nada.
@@ -89,7 +89,7 @@ pub enum UiAction {
     Undo,
     /// Rehacer (`Ctrl+Y` o `Ctrl+Shift+Z`).
     Redo,
-    /// Mostrar/ocultar el overlay de ayuda (tecla `H`).
+    /// Mostrar/ocultar el overlay de ayuda (tecla `?`).
     ToggleHelp,
 }
 
@@ -253,7 +253,7 @@ pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
         .collect()
 }
 
-/// Contenido estático del overlay de ayuda (tecla `H` o botón "?"), en ASCII
+/// Contenido estático del overlay de ayuda (tecla o botón `?`), en ASCII
 /// puro (ver [`ACTION_CATALOG`]). Es la cara HUMANA del mapa de atajos; la
 /// referencia técnica sigue siendo la tabla del doc-comment de `input_map`.
 pub const HELP_LINES: &[&str] = &[
@@ -386,7 +386,7 @@ pub struct HelpOverlay {
 }
 
 impl HelpOverlay {
-    /// Alterna mostrado/oculto (tecla `H` o botón "?").
+    /// Alterna mostrado/oculto (tecla o botón `?`).
     pub fn toggle(&mut self) {
         self.visible = !self.visible;
     }
@@ -469,7 +469,7 @@ mod tests {
     }
 
     /// GARANTIZA: el overlay de ayuda nace oculto y `toggle` alterna ida y
-    /// vuelta (H muestra, H de nuevo oculta).
+    /// vuelta (`?` muestra, `?` de nuevo oculta).
     #[test]
     fn help_overlay_toggles() {
         let mut overlay = HelpOverlay::default();

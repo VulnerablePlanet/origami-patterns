@@ -15,7 +15,7 @@
 //! predefinidas domo/puente (3.3) y los sketches del editor manual (4.1)
 //! pasan OBLIGATORIAMENTE por la validación local del engine antes de poder
 //! mostrarse. Desde 4.4 la IA y los presets son asistencia OPCIONAL relegada
-//! a un panel de acciones y un overlay de ayuda (tecla `H`): cada botón
+//! a un panel de acciones y un overlay de ayuda (tecla `?`): cada botón
 //! dispara EXACTAMENTE el mismo camino de código que su atajo (mensaje
 //! `ui::UiActionMsg` fundido con la tecla sobre el mismo predicado puro de
 //! `input_map`). Desde 6.0 esa UI se pinta con egui (`bevy_egui`, workspace

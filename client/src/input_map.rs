@@ -28,9 +28,9 @@
 //! plegado (`fold_animation::FoldAnimation`), desde 3.5 `G` dispara una
 //! petición EN VIVO de generación de candidatos al endpoint `/infer` del
 //! ai-service (`app::request_inference`) — todas elegidas precisamente por no
-//! colisionar con nada de lo anterior — y desde 4.4 `H` alterna el overlay de
-//! ayuda con el mapa completo. Desde 4.1 `E` alterna el MODO EDITOR 2D
-//! (mientras está activo, Tab se ignora) con sus teclas propias — arrastre
+//! colisionar con nada de lo anterior — y desde 4.4 `?` alterna el overlay de
+//! ayuda con el mapa completo (antes era `H`, hoy la herramienta Mano).
+//! Desde 4.1 `E` alterna el MODO EDITOR 2D (mientras está activo, Tab se ignora) con sus teclas propias — arrastre
 //! LMB dibuja, RMB borra el trazo cercano, `M`/`V` eligen la pluma
 //! montaña/valle, `C` reasigna el trazo cercano, Enter construye el 3D y
 //! Ctrl+Z/Y deshacen sobre el historial del sketch —, también elegidas por no
