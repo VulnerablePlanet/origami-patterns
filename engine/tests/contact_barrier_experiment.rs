@@ -300,7 +300,7 @@ fn percentil(mut v: Vec<f64>, q: f64) -> f64 {
 fn criterios(c: &Corrida, aplica_desv: bool) -> [Option<bool>; 6] {
     let m = &c.muestras;
     let desv = m.iter().map(|x| x.desv_max).fold(0.0, f64::max);
-    let ok = !c.nan && !c.cortada && m.len() >= 1;
+    let ok = !c.nan && !c.cortada && !m.is_empty();
     [
         if aplica_desv { Some(ok && desv <= 0.3) } else { None },
         Some(ok && pct(m, |x| x.toi) <= 5.0),
@@ -419,7 +419,7 @@ fn control_sin_barrera() {
             // desviación posterior supera 0.3.
             let escapa =
                 c.muestras.iter().any(|m| m.k >= 75 && m.k <= 100 && m.toi && m.iters <= 1)
-                    && c.muestras.last().map_or(false, |m| m.desv_max > 0.3);
+                    && c.muestras.last().is_some_and(|m| m.desv_max > 0.3);
             let primera = c.muestras.iter().find(|m| m.toi && m.iters <= 1).map(|m| m.k);
             let primera_toi = c.muestras.iter().find(|m| m.toi).map(|m| m.k);
             println!("    escape en k 75-100 (toi, <=1 iter) con desv final>0.3: {escapa}; primer toi k={primera_toi:?}; primer congelado (toi, <=1 iter) k={primera:?}");
@@ -433,7 +433,7 @@ fn control_sin_barrera() {
         fila(&format!("visor cal {etq}"), None, &c, true);
         let escapa = c.muestras.iter().any(|m| m.k >= 75 && m.k <= 100 && m.toi && m.iters <= 1);
         println!("    toi con <=1 iter en k 75-100: {escapa}");
-        reproduce |= escapa && c.muestras.last().map_or(false, |m| m.desv_max > 0.3);
+        reproduce |= escapa && c.muestras.last().is_some_and(|m| m.desv_max > 0.3);
     }
     let c = corre(&b, &b.plano, 0, &FoldTargets::Uniform, None, &[]);
     fila("visor uniforme", None, &c, false);
