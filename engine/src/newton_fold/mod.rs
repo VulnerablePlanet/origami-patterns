@@ -2,7 +2,9 @@
 //! recorrido de plegado. Sustituye a la relajación XPBD en los casos que no
 //! tienen camino rígido. Ver el diseño `solver-newton-cuasiestatico`.
 
+pub mod assembly;
 pub mod dihedral_hessian;
+pub mod energy;
 
 #[cfg(test)]
 mod tests {
