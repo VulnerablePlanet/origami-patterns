@@ -1396,6 +1396,30 @@ pub fn drag_vertex(
 /// Solo afecta a la construcción del recorrido por física: el camino rígido
 /// (`bar_hinge`) sigue yendo primero y no pasa por aquí, y el paso en vivo
 /// ([`PhysicsSession::step`] sin recorrido) sigue siendo XPBD.
+///
+/// # Por qué el valor por defecto sigue siendo XPBD
+///
+/// El gate para cambiarlo a `Newton` (criterio P5 de la spec `solver-newton-
+/// cuasiestatico`: waterbomb 3×3 con fracción de plegado ≥ 0.85 y estirado
+/// ≤ 3 %) NO se supera. MEDIDO (perfil `ci`, 120 muestras, waterbomb 3×3):
+///
+/// | solver | fracción | estirado |
+/// |--------|----------|----------|
+/// | XPBD   | 0.658    | 16.8 %   |
+/// | Newton | 0.372    | 7.3 %    |
+///
+/// Newton estira menos que XPBD pero pliega bastante menos, y ningún `h` ni `γ`
+/// del barrido (`barrido_newton`) lo lleva a los umbrales: converge en pocas
+/// iteraciones a un mínimo local estacionario. El cuello de botella es el
+/// PAISAJE DE ENERGÍA (pesos `k_fold`/`k_stretch` y objetivo uniforme
+/// `directed_fold_target`), no el optimizador. Además, el criterio P6 (Miura
+/// 4×4) falla en estirado (1.43 % frente a ≤ 1 %) y el coste en una malla de
+/// 6×6 queda lejos del presupuesto (p95 26.7 ms frente a ≤ 6 ms).
+///
+/// Los umbrales de la spec no se han bajado: `Newton` queda como OPCIÓN
+/// (`PhysicsSession::solver`) y el cambio de default se decidirá en el SDD del
+/// modelo de energía (objetivos coherentes por pliegue y arranque desde un
+/// recorrido factible), que es donde se ataca la causa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverKind {
     /// `relax_per_advance` pasos de XPBD por muestra. El comportamiento de
