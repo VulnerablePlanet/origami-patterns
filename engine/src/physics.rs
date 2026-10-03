@@ -1391,6 +1391,22 @@ pub fn drag_vertex(
 // el presupuesto (subpasos por frame). El cliente (8.7 parte 2) solo mantiene
 // una `PhysicsSession` y renderiza sus posiciones — Bevy adapta, no calcula.
 
+/// Con qué se RELAJA cada muestra del recorrido de plegado.
+///
+/// Solo afecta a la construcción del recorrido por física: el camino rígido
+/// (`bar_hinge`) sigue yendo primero y no pasa por aquí, y el paso en vivo
+/// ([`PhysicsSession::step`] sin recorrido) sigue siendo XPBD.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SolverKind {
+    /// `relax_per_advance` pasos de XPBD por muestra. El comportamiento de
+    /// siempre, y el valor por defecto.
+    #[default]
+    Xpbd,
+    /// Una minimización de Newton implícito por muestra
+    /// ([`crate::newton_fold::solve_sample`]).
+    Newton,
+}
+
 /// Sesión de simulación física: todo el estado necesario para avanzar el papel.
 #[derive(Debug, Clone)]
 pub struct PhysicsSession {
@@ -1423,6 +1439,17 @@ pub struct PhysicsSession {
     /// la animación. Ver [`RELAX_PER_ADVANCE`]: es lo que separa una animación
     /// limpia de una turbulencia.
     pub relax_per_advance: u32,
+    /// Solver con el que se relaja cada muestra del recorrido. Ver [`SolverKind`].
+    pub solver: SolverKind,
+    /// Parámetros del solver de Newton (solo se leen con [`SolverKind::Newton`]).
+    pub newton_params: crate::newton_fold::NewtonParams,
+    /// Estado del Newton que sobrevive entre las muestras de UN recorrido
+    /// (símbolo del Cholesky, ángulos desenvueltos). `None` hasta la primera
+    /// muestra; [`Self::begin_trajectory`] lo reinicia.
+    pub newton: Option<crate::newton_fold::NewtonWorkspace>,
+    /// Lo que ha hecho el Newton en el recorrido en curso (ver
+    /// [`crate::newton_fold::NewtonStats`]). A cero con `Xpbd`.
+    pub newton_stats: crate::newton_fold::NewtonStats,
     /// Pasos dados desde el último avance del objetivo. Interno del ritmo de la
     /// animación.
     pub steps_since_advance: u32,
@@ -1715,6 +1742,10 @@ impl PhysicsSession {
             fold_rate: 0.0,
             fold_direction: 1.0,
             relax_per_advance: RELAX_PER_ADVANCE,
+            solver: SolverKind::default(),
+            newton_params: crate::newton_fold::NewtonParams::default(),
+            newton: None,
+            newton_stats: crate::newton_fold::NewtonStats::default(),
             steps_since_advance: 0,
             pending_relax: 0,
             trajectory: None,
@@ -1820,9 +1851,10 @@ impl PhysicsSession {
         // y saltaban a ~0 en el fotograma siguiente. Un salto así al principio
         // del mando es justo lo que el recorrido precalculado viene a eliminar.
         self.fold_progress = 0.0;
-        for _ in 0..self.relax_per_advance.max(1) {
-            self.integrate_once(0.0);
-        }
+        // Recorrido nuevo, workspace nuevo: el patrón de Newton es el de ESTA malla.
+        self.newton = None;
+        self.newton_stats = Default::default();
+        self.relax_sample(0.0);
         let mut frames = Vec::with_capacity(samples + 1);
         frames.push(self.state.positions.clone());
         self.building = Some(TrajectoryBuild { samples, next: 1, work: self.state.clone() });
@@ -1850,6 +1882,40 @@ impl PhysicsSession {
         self.building.is_none() && self.trajectory.is_some()
     }
 
+    /// Relaja el estado actual hacia el plegado `progress`: UNA muestra del
+    /// recorrido, con el solver elegido en [`Self::solver`].
+    ///
+    /// Es el único sitio donde se construyen muestras (el fotograma 0 de
+    /// [`Self::begin_trajectory`] y [`Self::build_next_sample`]), así que cambiar
+    /// de solver es cambiar un campo. Con `Xpbd` es exactamente el bucle de
+    /// siempre.
+    fn relax_sample(&mut self, progress: f64) {
+        match self.solver {
+            SolverKind::Xpbd => {
+                for _ in 0..self.relax_per_advance.max(1) {
+                    self.integrate_once(progress);
+                }
+            }
+            SolverKind::Newton => {
+                let mut ws = self.newton.take().unwrap_or_default();
+                let informe = crate::newton_fold::solve_sample(
+                    &mut self.state,
+                    &self.hinges,
+                    &self.material,
+                    &self.mesh,
+                    &self.ccd,
+                    self.safety,
+                    &self.pinned,
+                    progress,
+                    &self.newton_params,
+                    &mut ws,
+                );
+                self.newton_stats.record(&informe);
+                self.newton = Some(ws);
+            }
+        }
+    }
+
     /// Calcula UNA muestra más del recorrido. Sin nada pendiente, no hace nada.
     ///
     /// El papel que se muestra no es el que el constructor está moviendo: el
@@ -1864,9 +1930,7 @@ impl PhysicsSession {
         let (k, n) = (b.next, b.samples);
         b.next += 1;
         std::mem::swap(&mut self.state, &mut b.work);
-        for _ in 0..self.relax_per_advance.max(1) {
-            self.integrate_once(k as f64 / n as f64);
-        }
+        self.relax_sample(k as f64 / n as f64);
         if let Some(t) = self.trajectory.as_mut() {
             t.frames.push(self.state.positions.clone());
         }

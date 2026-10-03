@@ -92,6 +92,34 @@ pub struct SampleReport {
     pub toi_limited: bool,
 }
 
+/// Acumulado de [`SampleReport`] a lo largo de UN recorrido: lo que la sesión
+/// cuenta para poder auditar el solver (presupuesto de iteraciones, cuántas
+/// muestras necesitaron LM o chocaron con la CCD) sin guardar cada informe.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NewtonStats {
+    /// Muestras resueltas.
+    pub samples: usize,
+    /// Suma de iteraciones aceptadas.
+    pub iters_sum: usize,
+    /// Máximo de iteraciones en una sola muestra.
+    pub iters_max: usize,
+    /// Muestras en las que se usó LM.
+    pub lm_samples: usize,
+    /// Muestras en las que la CCD recortó algún paso.
+    pub toi_samples: usize,
+}
+
+impl NewtonStats {
+    /// Suma una muestra al acumulado.
+    pub fn record(&mut self, r: &SampleReport) {
+        self.samples += 1;
+        self.iters_sum += r.iters;
+        self.iters_max = self.iters_max.max(r.iters);
+        self.lm_samples += usize::from(r.lm_used);
+        self.toi_samples += usize::from(r.toi_limited);
+    }
+}
+
 /// Mantiene `theta_prev` desenvuelto: `θᵤ = θ_prev + wrap_π(θ − θ_prev)`. Con
 /// el vector vacío (o de otro tamaño) lo inicializa con el ángulo crudo. Es
 /// idempotente: llamarlo dos veces con el mismo `x` no mueve nada.
