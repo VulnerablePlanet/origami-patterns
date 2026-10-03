@@ -519,6 +519,29 @@ pub fn dihedral_angle(
     sin.atan2(cos)
 }
 
+/// Distancia a ±π (rad) por debajo de la cual un diedro cuenta como «pliegue
+/// cerrado». MEDIDO (perfil `ci`, anclas NEB del waterbomb): el ruido del ancla
+/// construida a ±π exactos es ≤ 8.9e-16 (3×3) / 2.2e-15 (6×6), y con él `atan2`
+/// reparte los signos al azar (13 de 48 pliegues con el signo contrario); en
+/// cambio los cierres FÍSICOS reales (XPBD, imágenes interiores de la banda)
+/// quedan a ≥ 3.2e-4 de π. Hueco de 11 décadas: 1e-9 deja 5-6 a cada lado. Un
+/// umbral grande (se barajó 0.14) enmascararía como «cerrado» un pliegue
+/// cerrado AL REVÉS, que es justo el error que la métrica debe ver.
+pub const FOLD_CLOSED_EPS: f64 = 1e-9;
+
+/// Devuelve `theta` orientado hacia `sign` cuando está a menos de
+/// [`FOLD_CLOSED_EPS`] de ±π: ahí el signo de `atan2` es ruido (±π son el mismo
+/// ángulo) y lo que importa es el lado hacia el que el pliegue se cierra, que
+/// es el de su objetivo. Con `sign == 0` o lejos de ±π es la identidad. Única
+/// implementación del criterio «cerca de ±π»; no la usa el XPBD.
+pub fn dihedral_toward(theta: f64, sign: f64) -> f64 {
+    if sign != 0.0 && theta.abs() >= std::f64::consts::PI - FOLD_CLOSED_EPS {
+        sign.signum() * theta.abs()
+    } else {
+        theta
+    }
+}
+
 /// Gradiente del ángulo diédrico respecto de las posiciones de los cuatro
 /// vértices `[∇i, ∇j, ∇k, ∇l]` (formulación estándar de Discrete Shells /
 /// Bridson). El reparto por los extremos de la arista usa la proyección de cada
@@ -3367,6 +3390,28 @@ mod tests {
     use super::*;
     use crate::cp::{Face, Vertex};
     use nalgebra::Point2;
+
+    /// F0-1/F0-2: el criterio de «pliegue cerrado» a ±π, en UN solo sitio.
+    /// ±π exactos con objetivo de cualquier signo caen del lado del objetivo;
+    /// a 1e-12 de π también (ruido); a 1e-3 de π NO se enmascara (cierre
+    /// físico al revés); sin signo o lejos de π es la identidad.
+    #[test]
+    fn dihedral_toward_gira_hacia_el_objetivo_solo_en_pi() {
+        use std::f64::consts::PI;
+        for theta in [PI, -PI] {
+            assert_eq!(dihedral_toward(theta, 3.1), PI);
+            assert_eq!(dihedral_toward(theta, -3.1), -PI);
+        }
+        assert_eq!(dihedral_toward(PI - 1e-12, -3.1), -(PI - 1e-12));
+        assert_eq!(dihedral_toward(-(PI - 1e-12), 3.1), PI - 1e-12);
+        // Cierre físico al revés a 1e-3 de π: NO se enmascara.
+        assert_eq!(dihedral_toward(PI - 1e-3, -3.1), PI - 1e-3);
+        assert_eq!(dihedral_toward(-(PI - 1e-3), 3.1), -(PI - 1e-3));
+        // Sin objetivo o lejos de π: identidad.
+        assert_eq!(dihedral_toward(PI, 0.0), PI);
+        assert_eq!(dihedral_toward(1.0, -3.1), 1.0);
+        assert_eq!(dihedral_toward(-2.0, 3.1), -2.0);
+    }
 
     /// Dos triángulos INDEPENDIENTES (dos papeles sueltos): la geometría mínima
     /// donde «se atraviesa» tiene sentido, porque no comparten ningún vértice y
