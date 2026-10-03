@@ -1454,6 +1454,23 @@ pub enum SolverKind {
     Newton,
 }
 
+/// Con qué se relaja CADA IMAGEN de la banda del afinado (la NEB de
+/// [`PhysicsSession::begin_refinement`]).
+///
+/// EXPERIMENTAL (cambio `modelo-energia-plegado`, tarea 3.2): existe para medir
+/// si un Newton con barrera de contacto puede sustituir al XPBD en ese paso
+/// (criterio E2). `Xpbd` es el valor por defecto y es BIT A BIT el relajador de
+/// siempre (lo fija `engine/tests/neb_huella_test.rs`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum BandRelaxer {
+    /// `BAND_SWEEPS` barridos de XPBD con contactos (el de siempre).
+    #[default]
+    Xpbd,
+    /// Una minimización de Newton implícito por imagen —solo bisagras de
+    /// flexión, sin objetivo de pliegue— con la barrera de contacto dada.
+    Newton(crate::newton_fold::BarrierParams),
+}
+
 /// Sesión de simulación física: todo el estado necesario para avanzar el papel.
 #[derive(Debug, Clone)]
 pub struct PhysicsSession {
@@ -1503,6 +1520,11 @@ pub struct PhysicsSession {
     /// Lo que ha hecho el Newton en el recorrido en curso (ver
     /// [`crate::newton_fold::NewtonStats`]). A cero con `Xpbd`.
     pub newton_stats: crate::newton_fold::NewtonStats,
+    /// Relajador de las imágenes de la banda del afinado. Ver [`BandRelaxer`].
+    pub band_relaxer: BandRelaxer,
+    /// Lo que ha hecho el Newton en las imágenes del último afinado (a cero con
+    /// [`BandRelaxer::Xpbd`]). Se reinicia al empezar cada afinado.
+    pub band_newton_stats: crate::newton_fold::NewtonStats,
     /// Pasos dados desde el último avance del objetivo. Interno del ritmo de la
     /// animación.
     pub steps_since_advance: u32,
@@ -1650,6 +1672,10 @@ struct BandRefine {
     /// La banda de PARTIDA, que se sabe limpia. Es a donde se retrocede al
     /// reparar una imagen que acabó atravesándose.
     original: Vec<Vec<Point3<f64>>>,
+    /// Estado del Newton de la banda ([`BandRelaxer::Newton`]): VIVE TODO EL
+    /// AFINADO, porque el patrón disperso crece con los contactos y recrearlo por
+    /// imagen pagaría el análisis simbólico cada vez. Vacío con `Xpbd`.
+    newton_ws: crate::newton_fold::NewtonWorkspace,
 }
 
 /// El cálculo del recorrido A MEDIAS: por dónde va y con qué papel.
@@ -1823,6 +1849,8 @@ impl PhysicsSession {
             fold_targets: crate::newton_fold::targets::FoldTargets::default(),
             newton: None,
             newton_stats: crate::newton_fold::NewtonStats::default(),
+            band_relaxer: BandRelaxer::default(),
+            band_newton_stats: crate::newton_fold::NewtonStats::default(),
             steps_since_advance: 0,
             pending_relax: 0,
             trajectory: None,
@@ -2257,7 +2285,9 @@ impl PhysicsSession {
             al_abrir_ventana: baseline,
             stalled: 0,
             original: t.frames.clone(),
+            newton_ws: Default::default(),
         });
+        self.band_newton_stats = crate::newton_fold::NewtonStats::default();
         true
     }
 
@@ -2278,6 +2308,81 @@ impl PhysicsSession {
         let por_pasada = (r.band.len().saturating_sub(2)).max(1) as f64;
         let hechas = r.pass as f64 + (r.next.saturating_sub(1) as f64 / por_pasada);
         Some((hechas / BAND_PASSES as f64).clamp(0.0, 1.0))
+    }
+
+    /// Relaja UNA imagen de la banda con el relajador elegido
+    /// ([`Self::band_relaxer`]) y devuelve las posiciones relajadas (y, con
+    /// Newton, el informe de la muestra). El resto de `refine_step` —quitar la
+    /// tangente y auditar con la CCD— es común a los dos.
+    ///
+    /// `Xpbd` es el cuerpo que `refine_step` tenía en línea, VERBATIM: la huella
+    /// de la NEB (`neb_huella_test`) lo certifica bit a bit. `Newton` resuelve
+    /// una muestra con solo las bisagras de flexión (`bending`: sin objetivo de
+    /// pliegue), `γ = 0` (la inercia ancla la imagen a SÍ MISMA, no a una
+    /// predicción), los ángulos desenvueltos reseteados por imagen (cada imagen
+    /// es un estado independiente, no la siguiente muestra de un recorrido) y la
+    /// barrera de [`BandRelaxer::Newton`]. El `ws` sobrevive entre imágenes.
+    fn relax_band_image(
+        &self,
+        image: &[Point3<f64>],
+        bending: &[Hinge],
+        ws: &mut crate::newton_fold::NewtonWorkspace,
+    ) -> (Vec<Point3<f64>>, Option<crate::newton_fold::SampleReport>) {
+        let mut est = PhysicsState {
+            positions: image.to_vec(),
+            velocities: vec![Vector3::zeros(); self.state.masses.len()],
+            masses: self.state.masses.clone(),
+            bars: self.state.bars.clone(),
+        };
+        match self.band_relaxer {
+            BandRelaxer::Xpbd => {
+                let params = IntegratorParams {
+                    // CUASI-ESTÁTICO: no se simula un movimiento, se proyecta una forma.
+                    damping: 0.0,
+                    isometry_passes: 1,
+                    ..self.integrator
+                };
+                let contacts = active_contacts(&self.mesh, &est.positions, self.contact_thickness);
+                for _ in 0..BAND_SWEEPS {
+                    for v in est.velocities.iter_mut() {
+                        *v = Vector3::zeros();
+                    }
+                    xpbd_step_with_contacts(
+                        &mut est,
+                        bending,
+                        &self.material,
+                        &params,
+                        &self.pinned,
+                        0.0,
+                        &contacts,
+                        self.contact_thickness,
+                    );
+                }
+                (est.positions, None)
+            }
+            BandRelaxer::Newton(barrera) => {
+                let params = crate::newton_fold::NewtonParams {
+                    inertia_carry: 0.0,
+                    barrier: Some(barrera),
+                    ..self.newton_params
+                };
+                ws.theta_prev.clear();
+                let informe = crate::newton_fold::solve_sample(
+                    &mut est,
+                    bending,
+                    &self.material,
+                    &self.mesh,
+                    &self.ccd,
+                    self.safety,
+                    &self.pinned,
+                    0.0,
+                    &params,
+                    &crate::newton_fold::targets::FoldTargets::Uniform,
+                    ws,
+                );
+                (est.positions, Some(informe))
+            }
+        }
     }
 
     /// Un trocito de refinado: relaja UNA imagen. Al completar la pasada,
@@ -2305,34 +2410,10 @@ impl PhysicsSession {
 
         // FUERZA REAL: un tramo de relajación sobre la variedad rígida —barras
         // duras y paneles planos, SIN objetivo de pliegue—, con los contactos
-        // puestos para que respete el grosor del papel.
-        let mut est = PhysicsState {
-            positions: r.band[i].clone(),
-            velocities: vec![Vector3::zeros(); self.state.masses.len()],
-            masses: self.state.masses.clone(),
-            bars: self.state.bars.clone(),
-        };
-        let params = IntegratorParams {
-            // CUASI-ESTÁTICO: no se simula un movimiento, se proyecta una forma.
-            damping: 0.0,
-            isometry_passes: 1,
-            ..self.integrator
-        };
-        let contacts = active_contacts(&self.mesh, &est.positions, self.contact_thickness);
-        for _ in 0..BAND_SWEEPS {
-            for v in est.velocities.iter_mut() {
-                *v = Vector3::zeros();
-            }
-            xpbd_step_with_contacts(
-                &mut est,
-                &r.bending,
-                &self.material,
-                &params,
-                &self.pinned,
-                0.0,
-                &contacts,
-                self.contact_thickness,
-            );
+        // puestos para que respete el grosor del papel. Ver [`Self::relax_band_image`].
+        let (relajada, informe) = self.relax_band_image(&r.band[i], &r.bending, &mut r.newton_ws);
+        if let Some(inf) = informe {
+            self.band_newton_stats.record(&inf);
         }
 
         // Se le QUITA la componente tangencial: sin eso la imagen resbala por la
@@ -2340,7 +2421,7 @@ impl PhysicsSession {
         // acaban amontonadas en los dos extremos con el medio vacío. La
         // perpendicular es lo que las mantiene repartidas, y es lo que aquí
         // sustituye a la reparametrización por longitud de arco.
-        let desplazamiento = resta(&est.positions, &r.band[i]);
+        let desplazamiento = resta(&relajada, &r.band[i]);
         let paralela: f64 = desplazamiento.iter().zip(&tau).map(|(d, t)| d.dot(t)).sum();
         let propuesta: Vec<Point3<f64>> = r.band[i]
             .iter()
