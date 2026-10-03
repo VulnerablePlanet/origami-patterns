@@ -19,6 +19,7 @@ pub mod kawasaki;
 pub mod layer_order;
 pub mod maekawa;
 pub mod molecule;
+pub mod newton_fold;
 pub mod packing;
 pub mod physics;
 pub mod planar;

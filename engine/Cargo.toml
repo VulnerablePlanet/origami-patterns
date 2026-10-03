@@ -11,7 +11,12 @@ nalgebra = { version = "0.33", features = ["serde-serialize"] }
 # SVD densa de nalgebra tardaba 1,6 s por paso con un patrón de 886 creases, y
 # la QR de faer 88 ms. `default-features = false` a propósito: la de serie trae
 # `rayon`, que en wasm32 no puede lanzar hilos. Ver `qr_step_if_full_rank`.
-faer = { version = "0.24", default-features = false, features = ["std"] }
+# `sparse-linalg` añade el Cholesky DISPERSO de `newton_fold` (medido: no arrastra
+# `rayon`, que es una feature aparte; `cargo check` a wasm32 OK y el paralelismo
+# global queda en `Par::Seq`). El módulo `sparse` de faer 0.24 se compila sin la
+# feature —medido: el test del Cholesky pasó antes de añadirla—, así que se
+# declara para fijar la intención y proteger de un cambio de faer.
+faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
