@@ -2,6 +2,8 @@
 //! recorrido de plegado. Sustituye a la relajación XPBD en los casos que no
 //! tienen camino rígido. Ver el diseño `solver-newton-cuasiestatico`.
 
+pub mod dihedral_hessian;
+
 #[cfg(test)]
 mod tests {
     use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};

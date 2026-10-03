@@ -524,7 +524,7 @@ pub fn dihedral_angle(
 /// Bridson). El reparto por los extremos de la arista usa la proyección de cada
 /// ápice sobre la recta de la arista, lo que garantiza invariancia por
 /// traslación (Σ∇ = 0) por construcción.
-fn dihedral_gradient(
+pub(crate) fn dihedral_gradient(
     positions: &[Point3<f64>],
     i: VertexId,
     j: VertexId,
@@ -1062,7 +1062,7 @@ const CONTACT_DEGENERATE: f64 = 1e-14;
 /// resto del indicador no hace nada). Sobre las mismas medidas: 4 de 4 pliegues
 /// en su sentido durante todo el recorrido, y el plegado total crece de 0.13 a
 /// 12.48 radianes.
-fn directed_fold_target(rest_angle: f64, progress: f64) -> f64 {
+pub(crate) fn directed_fold_target(rest_angle: f64, progress: f64) -> f64 {
     // Reposo PLANO = sin sentido que empujar, y hay que decirlo explícitamente:
     // `(0.0_f64).signum()` es `+1`, no `0`. Sin esta guarda, toda bisagra de una
     // sesión construida con `from_pattern` —donde el reposo de los pliegues es 0
