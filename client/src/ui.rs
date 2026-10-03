@@ -460,7 +460,7 @@ fn status_bar(
 }
 
 /// Ventana de ayuda: refleja el estado puro [`HelpOverlay`] y le devuelve el
-/// cierre por la `X` de la ventana (única mutación local; `H` y el menú van
+/// cierre por la `X` de la ventana (única mutación local; `?` y el menú van
 /// por [`toggle_help`], el camino común).
 fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
     let mut open = overlay.is_visible();

@@ -101,7 +101,7 @@ trunk serve      # http://127.0.0.1:8081
 
 **Controles principales:** orbitar con arrastre; `Espacio` pliega/despliega;
 la rueda del ratón pliega paso a paso (`Ctrl`+rueda hace zoom); `1`/`2`
-seleccionan domo/puente; `G` pide candidatos a la IA; `H` (o el botón `?`)
+seleccionan domo/puente; `G` pide candidatos a la IA; `?` (tecla o botón)
 abre el overlay con el mapa completo de atajos. Hay también un panel de botones
 on-screen para todo lo anterior. El mapa de teclas completo está en
 [`client/README.md`](client/README.md).
