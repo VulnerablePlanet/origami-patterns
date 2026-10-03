@@ -3,6 +3,7 @@
 //! tienen camino rígido. Ver el diseño `solver-newton-cuasiestatico`.
 
 pub mod assembly;
+pub mod barrier;
 pub mod dihedral_hessian;
 pub mod distance;
 pub mod energy;

@@ -153,23 +153,23 @@ pub struct PairDistance {
     pub d2: Jet,
 }
 
-fn val(p: &V3) -> Point3<f64> {
+pub(crate) fn val(p: &V3) -> Point3<f64> {
     Point3::new(p[0].v, p[1].v, p[2].v)
 }
 
-fn sub(a: &V3, b: &V3) -> V3 {
+pub(crate) fn sub(a: &V3, b: &V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn dot(a: &V3, b: &V3) -> Jet {
+pub(crate) fn dot(a: &V3, b: &V3) -> Jet {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: &V3, b: &V3) -> V3 {
+pub(crate) fn cross(a: &V3, b: &V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
-fn norm2(a: &V3) -> Jet {
+pub(crate) fn norm2(a: &V3) -> Jet {
     dot(a, a)
 }
 
