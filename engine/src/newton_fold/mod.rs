@@ -5,6 +5,7 @@
 pub mod assembly;
 pub mod dihedral_hessian;
 pub mod energy;
+pub mod line_search;
 
 #[cfg(test)]
 mod tests {
