@@ -94,6 +94,30 @@ pub fn theta_grad_hess(
     (theta, [grad_i, grad_j, -g_a, -g_b], h)
 }
 
+/// Proyecta un Hessiano simétrico por elemento a semidefinido positivo
+/// (autovalores negativos a 0): la matriz PSD más cercana en norma de Frobenius.
+///
+/// Es lo que hace que Newton sea un método de DESCENSO con un Hessiano
+/// indefinido (`r = θ − θ*` grande vuelve negativo el segundo sumando). Si ya es
+/// PSD se devuelve TAL CUAL, sin reconstruir: reconstruir `V Λ Vᵀ` metería ruido
+/// de redondeo en el caso común (barras, bisagras cerca del reposo).
+pub fn project_psd(h: &Hess12) -> Hess12 {
+    // Solo el triángulo simétrico: se promedia por si el redondeo la descuadró.
+    let sim = (h + h.transpose()) * 0.5;
+    let eig = nalgebra::SymmetricEigen::new(sim);
+    // Tolerancia relativa: un PSD de rango bajo (`g gᵀ`) trae autovalores de
+    // ±1e-17·‖H‖ de puro redondeo (medido), y proyectarlos reconstruiría la
+    // matriz entera por nada.
+    if eig.eigenvalues.min() >= -1e-12 * sim.norm() {
+        return *h;
+    }
+    let mut lambda = eig.eigenvalues;
+    for v in lambda.iter_mut() {
+        *v = v.max(0.0);
+    }
+    eig.eigenvectors * Hess12::from_diagonal(&lambda) * eig.eigenvectors.transpose()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +233,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hessiano de energía `g gᵀ + r ∇²θ` con `r = θ − θ*` grande (objetivo
+    /// lejano): indefinido de verdad, que es el caso que obliga a proyectar.
+    fn hess_energia(x: &[Point3<f64>], r: f64) -> Hess12 {
+        let (_, g, h) = theta_grad_hess(x, 0, 1, 2, 3);
+        let mut gv = nalgebra::SVector::<f64, 12>::zeros();
+        for (n, gn) in g.iter().enumerate() {
+            gv.fixed_rows_mut::<3>(3 * n).copy_from(gn);
+        }
+        gv * gv.transpose() + h * r
+    }
+
+    fn min_autovalor(h: &Hess12) -> f64 {
+        h.symmetric_eigenvalues().min()
+    }
+
+    #[test]
+    fn project_psd_elimina_los_autovalores_negativos() {
+        let mut rng = Lcg(23);
+        for phi in [1.2, 2.5, -2.0] {
+            let x = config(&mut rng, phi);
+            let h = hess_energia(&x, 2.5);
+            assert!(min_autovalor(&h) < -1e-6, "el caso debe ser indefinido de verdad");
+            let p = project_psd(&h);
+            assert!(min_autovalor(&p) >= -1e-12 * h.norm(), "phi={phi}");
+            assert!((p - p.transpose()).norm() < 1e-12 * h.norm(), "simetría");
+        }
+    }
+
+    #[test]
+    fn project_psd_deja_inalterado_un_hessiano_ya_semidefinido() {
+        let mut rng = Lcg(29);
+        let x = config(&mut rng, 1.2);
+        // r = 0 ⇒ solo `g gᵀ`, PSD de rango 1.
+        let h = hess_energia(&x, 0.0);
+        assert!(min_autovalor(&h) >= -1e-12 * h.norm());
+        assert_eq!(project_psd(&h), h);
+        // Y una PSD de rango completo (identidad escalada).
+        let id = Hess12::identity() * 3.0;
+        assert_eq!(project_psd(&id), id);
     }
 }
