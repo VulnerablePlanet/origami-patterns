@@ -12,6 +12,7 @@ pub mod ccd;
 pub mod collision;
 pub mod cp;
 pub mod design;
+pub mod diagnostics;
 pub mod faces;
 pub mod flat_fold;
 pub mod fold_state;

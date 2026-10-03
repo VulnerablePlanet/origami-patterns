@@ -99,6 +99,7 @@ pub fn workspace_ui(
     mut palette: ResMut<CommandPaletteRes>,
     mut model: ResMut<crate::app::FoldModelRes>,
     mut physics: ResMut<crate::app::PhysicsSessionRes>,
+    mut diagnosis: ResMut<crate::fold_diagnosis::FoldDiagnosisRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
     mut writer: MessageWriter<UiActionMsg>,
@@ -117,7 +118,7 @@ pub fn workspace_ui(
         &mut generator,
         &mut writer,
     );
-    fold_bar(ctx, &editor_mode, &mut model, &mut physics);
+    fold_bar(ctx, &editor_mode, &mut model, &mut physics, &mut diagnosis, &mut writer);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
@@ -140,6 +141,8 @@ fn fold_bar(
     editor_mode: &EditorModeRes,
     model: &mut crate::app::FoldModelRes,
     physics: &mut crate::app::PhysicsSessionRes,
+    diagnosis: &mut crate::fold_diagnosis::FoldDiagnosisRes,
+    writer: &mut MessageWriter<UiActionMsg>,
 ) {
     if editor_mode.0 {
         return; // en el editor 2D no hay nada que plegar
@@ -186,6 +189,52 @@ fn fold_bar(
                 }
             }
         });
+        // DIAGNÓSTICO DE PLEGADO (2a + 2c): solo con física, que es donde un
+        // pliegue puede no hacer lo que se le pide (el camino rígido llega por
+        // construcción). Ver `crate::fold_diagnosis`.
+        if physics_active {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut diagnosis.enabled, "Diagnóstico de pliegues").on_hover_text(
+                    "pinta cada pliegue segun lo que hace frente a lo que pide el mando:                      verde alcanza, ambar se queda corto, morado se dobla al reves",
+                );
+                if diagnosis.enabled {
+                    if let Some(ds) = crate::fold_diagnosis::current_diagnoses(physics) {
+                        let r = engine::diagnostics::DiagnosisSummary::of(&ds);
+                        ui.colored_label(
+                            egui::Color32::from_rgb(64, 204, 89),
+                            format!("{} alcanzan", r.reached),
+                        );
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 166, 26),
+                            format!("{} cortos", r.short),
+                        );
+                        ui.colored_label(
+                            egui::Color32::from_rgb(191, 89, 242),
+                            format!("{} al revés", r.reversed),
+                        );
+                    }
+                    ui.weak("· pulsa un pliegue para ver su detalle");
+                }
+                if let Some(f) = diagnosis.focus {
+                    ui.separator();
+                    ui.label(format!(
+                        "Pliegue seleccionado: {}",
+                        crate::fold_diagnosis::status_text(&f.diagnosis)
+                    ));
+                    if ui
+                        .button("Ver en el patrón (E)")
+                        .on_hover_text("abre el editor centrado en el trazo de este pliegue")
+                        .clicked()
+                    {
+                        diagnosis.center_on_enter = true;
+                        writer.write(UiActionMsg(UiAction::ToggleEditor));
+                    }
+                    if ui.small_button("✕").on_hover_text("quitar la selección").clicked() {
+                        diagnosis.focus = None;
+                    }
+                }
+            });
+        }
     });
 }
 

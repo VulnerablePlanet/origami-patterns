@@ -322,6 +322,14 @@ impl Plugin for ClientPlugin {
         // `EguiPrimaryContextPass`, donde corre TODO el pintado de UI
         // (`ui::workspace_ui`). Los systems de `Update` solo consumen los
         // mensajes/recursos que ese pass publica.
+        app.add_systems(
+            Update,
+            (
+                crate::fold_diagnosis::physics_crease_pick,
+                crate::fold_diagnosis::editor_center_on_focus,
+                crate::fold_diagnosis::draw_crease_focus_2d,
+            ),
+        );
         app.add_plugins(EguiPlugin::default())
             .init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
@@ -368,6 +376,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
+            .init_resource::<crate::fold_diagnosis::FoldDiagnosisRes>()
             .init_resource::<crate::build_task::EditorBuildTaskRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
@@ -1933,6 +1942,9 @@ fn draw_overlay(
     transition: Res<ViewTransitionRes>,
     editor_mode: Res<EditorModeRes>,
     camera: Single<&GlobalTransform, With<Camera3d>>,
+    diag: Res<crate::fold_diagnosis::FoldDiagnosisRes>,
+    editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
+    editor_selection: Res<crate::editor_ui::EditorSelectionRes>,
     mut gizmos: Gizmos,
 ) {
     // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
@@ -1953,15 +1965,54 @@ fn draw_overlay(
     if let Some(view) = physics.0.as_ref() {
         let positions: Vec<Vec3> =
             view.session.positions().iter().map(fold_model::engine_to_render).collect();
-        for crease in &view.cp.creases {
-            if let Some(base) = fold_model::crease_base_color(crease.assignment) {
-                let color = crease_color(base, false, false);
-                gizmos.line(
-                    fold_model::toward_eye(positions[crease.v0], eye),
-                    fold_model::toward_eye(positions[crease.v1], eye),
-                    color,
-                );
-            }
+        // DIAGNÓSTICO (2a): con él activo, cada pliegue se pinta por lo que HACE
+        // frente a lo que pide el mando. Ver `crate::fold_diagnosis`.
+        let estado: std::collections::HashMap<usize, engine::diagnostics::FoldStatus> =
+            if diag.enabled {
+                crate::fold_diagnosis::current_diagnoses(&physics)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.crease, d.status))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+        // ENLACE desde el patrón (2c): los trazos seleccionados en el editor.
+        let trazos: Vec<crate::crease_link::PaperSegment> = editor_selection
+            .0
+            .selected()
+            .iter()
+            .filter_map(|&id| match editor_doc.0.element(id)?.kind {
+                editor_core::document::ElementKind::Crease { p1, p2, .. } => Some((p1, p2)),
+                _ => None,
+            })
+            .collect();
+        let lado = editor_doc.0.paper_size();
+        for (k, crease) in view.cp.creases.iter().enumerate() {
+            let Some(base) = fold_model::crease_base_color(crease.assignment) else {
+                continue;
+            };
+            let (pa, pb) =
+                (view.cp.vertices[crease.v0].position, view.cp.vertices[crease.v1].position);
+            let (a, b) = ((pa.x, pa.y), (pb.x, pb.y));
+            let con_foco = diag.focus.is_some_and(|f| f.diagnosis.crease == k);
+            let color = if con_foco {
+                Color::WHITE
+            } else if !trazos.is_empty()
+                && crate::fold_diagnosis::on_selected_stroke(a, b, &trazos, lado)
+            {
+                Color::srgb(0.2, 0.85, 1.0)
+            } else if let Some(&s) = estado.get(&k) {
+                let c = crate::fold_diagnosis::status_color(s, base);
+                Color::srgb(c[0], c[1], c[2])
+            } else {
+                crease_color(base, false, false)
+            };
+            gizmos.line(
+                fold_model::toward_eye(positions[crease.v0], eye),
+                fold_model::toward_eye(positions[crease.v1], eye),
+                color,
+            );
         }
         return;
     }
