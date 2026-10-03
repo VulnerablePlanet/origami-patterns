@@ -106,6 +106,14 @@ impl AssemblyMap {
         )
     }
 
+    /// Suma `extra[d]` a la diagonal del grado de libertad `d` (amortiguación de
+    /// Levenberg–Marquardt: `H + μ·diag(M/h²)`).
+    pub fn add_diagonal(&self, values: &mut [f64], extra: &[f64]) {
+        for (&slot, e) in self.diag.iter().zip(extra) {
+            values[slot] += e;
+        }
+    }
+
     /// Condición de Dirichlet para los nodos fijos: filas y columnas de sus
     /// grados de libertad a cero con 1 en la diagonal, y su gradiente a 0 (el
     /// paso de Newton los deja quietos y el sistema sigue siendo SPD).

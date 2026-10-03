@@ -7,6 +7,390 @@ pub mod dihedral_hessian;
 pub mod energy;
 pub mod line_search;
 
+use crate::ccd::{active_contacts, CcdParams, CollisionMesh};
+use crate::physics::{dihedral_angle, Hinge, HingeKind, Material, PhysicsState};
+use assembly::{AssemblyMap, HessianAssembler, PatternBuilder};
+use energy::{wrap_pi, BarTerm, EnergyTerm, HingeTerm, InertiaTerm, TermCtx};
+use faer::linalg::solvers::Solve;
+use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
+use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
+use faer::{Mat, Side};
+use line_search::{armijo_toi, LineSearchOutcome};
+use nalgebra::{Point3, Vector3};
+
+/// Parámetros del solver (ver el diseño). Los valores por defecto son los
+/// INICIALES de la calibración (`h = 8/60` = `RELAX_PER_ADVANCE·dt`, `γ = 0.2`),
+/// no medidos todavía: la tarea 8.2 los barre.
+#[derive(Debug, Clone, Copy)]
+pub struct NewtonParams {
+    /// Paso del Euler implícito.
+    pub h: f64,
+    /// `γ` de la predicción inercial `x̃ = xₙ + h·γ·vₙ`.
+    pub inertia_carry: f64,
+    /// Tope de iteraciones de Newton por muestra.
+    pub max_iters: usize,
+    /// Tolerancia del gradiente, RELATIVA: `‖∇Φ‖∞ ≤ grad_tol · k_stretch · L`.
+    pub grad_tol: f64,
+    /// Tolerancia del paso, relativa: `‖α d‖∞ ≤ step_tol · L`.
+    pub step_tol: f64,
+    pub armijo_c1: f64,
+    pub max_backtracks: usize,
+    /// `μ₀` de Levenberg–Marquardt (se multiplica por 10 en cada reintento).
+    pub lm_mu0: f64,
+    /// Reintentos máximos con LM por iteración.
+    pub lm_max: usize,
+}
+
+impl Default for NewtonParams {
+    fn default() -> Self {
+        Self {
+            h: 8.0 / 60.0,
+            inertia_carry: 0.2,
+            max_iters: 20,
+            grad_tol: 1e-8,
+            step_tol: 1e-10,
+            armijo_c1: 1e-4,
+            max_backtracks: 8,
+            lm_mu0: 1e-6,
+            lm_max: 4,
+        }
+    }
+}
+
+/// Estado que sobrevive entre muestras de un MISMO recorrido: el patrón fijo
+/// (símbolo, mapa de casillas) y el ángulo desenvuelto de cada bisagra.
+#[derive(Clone, Default)]
+pub struct NewtonWorkspace {
+    pub symbolic: Option<SymbolicLlt<usize>>,
+    /// Patrón CSC para construir las matrices de faer (desviación del diseño:
+    /// se cachea aquí para no clonarlo en cada iteración).
+    pub pattern: Option<SymbolicSparseColMat<usize>>,
+    pub slots: AssemblyMap,
+    pub theta_prev: Vec<f64>,
+}
+
+impl std::fmt::Debug for NewtonWorkspace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewtonWorkspace")
+            .field("symbolic", &self.symbolic.is_some())
+            .field("n_dofs", &self.slots.n_dofs())
+            .field("theta_prev", &self.theta_prev.len())
+            .finish()
+    }
+}
+
+/// Qué pasó en una muestra.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SampleReport {
+    /// Iteraciones de Newton ACEPTADAS.
+    pub iters: usize,
+    /// `‖∇Φ‖∞` al terminar.
+    pub grad_inf: f64,
+    /// ¿Se amortiguó con LM alguna vez?
+    pub lm_used: bool,
+    /// ¿La CCD recortó algún paso?
+    pub toi_limited: bool,
+}
+
+/// Mantiene `theta_prev` desenvuelto: `θᵤ = θ_prev + wrap_π(θ − θ_prev)`. Con
+/// el vector vacío (o de otro tamaño) lo inicializa con el ángulo crudo. Es
+/// idempotente: llamarlo dos veces con el mismo `x` no mueve nada.
+pub(crate) fn unwrap_hinge_angles(x: &[Point3<f64>], hinges: &[Hinge], theta_prev: &mut Vec<f64>) {
+    let raw = |h: &Hinge| dihedral_angle(x, h.i, h.j, h.flap_a, h.flap_b);
+    if theta_prev.len() != hinges.len() {
+        *theta_prev = hinges.iter().map(raw).collect();
+        return;
+    }
+    for (prev, h) in theta_prev.iter_mut().zip(hinges) {
+        *prev += wrap_pi(raw(h) - *prev);
+    }
+}
+
+/// Fracción de plegado: media, sobre las bisagras `Fold` con `target_angle ≠ 0`,
+/// de `clamp(θ·sgn(t)/|t|, 0, 1)`. 0 si no hay ninguna.
+pub fn fold_fraction(pos: &[Point3<f64>], hinges: &[Hinge]) -> f64 {
+    let (mut suma, mut n) = (0.0, 0usize);
+    for h in hinges {
+        let t = h.target_angle;
+        if h.kind != HingeKind::Fold || t == 0.0 || !t.is_finite() {
+            continue;
+        }
+        let theta = dihedral_angle(pos, h.i, h.j, h.flap_a, h.flap_b);
+        suma += (theta / t).clamp(0.0, 1.0);
+        n += 1;
+    }
+    if n == 0 {
+        0.0
+    } else {
+        suma / n as f64
+    }
+}
+
+/// Factoriza `H + μ·diag(inertia)` probando `μ = 0` y después `μ₀·10ᵏ`. Devuelve
+/// la factorización y el `μ` que funcionó, o `None` si se agotan los intentos.
+///
+/// `μ = 0` primero: LM «siempre» frenaría la convergencia cuadrática de Newton
+/// (decisión del diseño). Solo se amortigua si el Cholesky falla.
+///
+/// Solo la usan los tests: `solve_sample` reintenta con la MISMA secuencia de `μ`
+/// ([`mu_del_intento`]) pero intercalando Armijo en cada intento.
+#[cfg(test)]
+pub(crate) fn factor_damped(
+    sym: &SymbolicLlt<usize>,
+    pattern: &SymbolicSparseColMat<usize>,
+    map: &AssemblyMap,
+    base: &[f64],
+    inertia: &[f64],
+    mu0: f64,
+    lm_max: usize,
+) -> Option<(Llt<usize, f64>, f64)> {
+    for k in 0..=lm_max {
+        let mu = mu_del_intento(k, mu0);
+        if let Some(llt) = factor_con_mu(sym, pattern, map, base, inertia, mu) {
+            return Some((llt, mu));
+        }
+    }
+    None
+}
+
+/// El `k`-ésimo `μ` de la secuencia `0, μ₀, 10μ₀, 100μ₀, …`.
+fn mu_del_intento(k: usize, mu0: f64) -> f64 {
+    if k == 0 {
+        0.0
+    } else {
+        mu0 * 10f64.powi(k as i32 - 1)
+    }
+}
+
+/// Un intento de Cholesky de `H + μ·diag(inertia)`.
+fn factor_con_mu(
+    sym: &SymbolicLlt<usize>,
+    pattern: &SymbolicSparseColMat<usize>,
+    map: &AssemblyMap,
+    base: &[f64],
+    inertia: &[f64],
+    mu: f64,
+) -> Option<Llt<usize, f64>> {
+    let mut v = base.to_vec();
+    if mu > 0.0 {
+        let extra: Vec<f64> = inertia.iter().map(|m| m * mu).collect();
+        map.add_diagonal(&mut v, &extra);
+    }
+    let mat = SparseColMatRef::new(pattern.as_ref(), &v);
+    Llt::try_new_with_symbolic(sym.clone(), mat, Side::Lower).ok()
+}
+
+/// Términos de Φ para una muestra: barras, bisagras e inercia (con `x̃ = xₙ +
+/// h·γ·vₙ`; los nodos fijos se predicen quietos).
+pub(crate) fn build_terms(
+    state: &PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+    p: &NewtonParams,
+    pinned: &[bool],
+) -> Vec<Box<dyn EnergyTerm>> {
+    let mut terms: Vec<Box<dyn EnergyTerm>> = Vec::new();
+    for b in &state.bars {
+        terms.push(Box::new(BarTerm {
+            i: b.i,
+            j: b.j,
+            rest_length: b.rest_length,
+            k: mat.k_stretch,
+        }));
+    }
+    for (idx, h) in hinges.iter().enumerate() {
+        terms.push(Box::new(HingeTerm::new(idx, h, mat)));
+    }
+    for (n, pos) in state.positions.iter().enumerate() {
+        let fijo = pinned.get(n).copied().unwrap_or(false);
+        let x_tilde = if fijo { *pos } else { pos + state.velocities[n] * (p.h * p.inertia_carry) };
+        terms.push(Box::new(InertiaTerm { node: n, mass: state.masses[n], h: p.h, x_tilde }));
+    }
+    terms
+}
+
+/// `Φ(x)` con los términos y el contexto dados.
+pub(crate) fn potential(terms: &[Box<dyn EnergyTerm>], x: &[Point3<f64>], ctx: &TermCtx) -> f64 {
+    terms.iter().map(|t| t.energy(x, ctx)).sum()
+}
+
+fn gradient(terms: &[Box<dyn EnergyTerm>], x: &[Point3<f64>], ctx: &TermCtx) -> Vec<Vector3<f64>> {
+    let mut g = vec![Vector3::zeros(); x.len()];
+    for t in terms {
+        t.add_gradient(x, ctx, &mut g);
+    }
+    g
+}
+
+fn norma_inf(v: &[Vector3<f64>]) -> f64 {
+    v.iter().flat_map(|g| g.iter()).fold(0.0, |m, c| m.max(c.abs()))
+}
+
+/// Una muestra del recorrido: minimiza `Φ` desde `state.positions` con Newton y
+/// actualiza posiciones y velocidades de `state`.
+///
+/// Cada iteración: gradiente y Hessiano (PSD por elemento) → Cholesky disperso
+/// con el símbolo cacheado → dirección `d = −H⁻¹g` → Armijo acotado por la CCD.
+/// LM entra SOLO si el Cholesky falla o Armijo agota los retrocesos. Si la CCD
+/// bloquea el paso (`Indeterminate` o contacto inmediato) la muestra se cierra
+/// con el estado alcanzado: nunca se mueve a un estado dudoso.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_sample(
+    state: &mut PhysicsState,
+    hinges: &[Hinge],
+    mat: &Material,
+    mesh: &CollisionMesh,
+    ccd: &CcdParams,
+    safety: f64,
+    pinned: &[bool],
+    progress: f64,
+    p: &NewtonParams,
+    ws: &mut NewtonWorkspace,
+) -> SampleReport {
+    let n = state.positions.len();
+    // `pinned` de la sesión puede venir vacío («ninguno fijo»).
+    let pinned_full: Vec<bool> = (0..n).map(|i| pinned.get(i).copied().unwrap_or(false)).collect();
+    let pinned = &pinned_full[..];
+    let mut report = SampleReport::default();
+
+    let terms = build_terms(state, hinges, mat, p, pinned);
+    // Patrón y símbolo: UNA vez por recorrido (la malla no cambia).
+    if ws.symbolic.is_none() || ws.slots.n_dofs() != 3 * n {
+        let mut pb = PatternBuilder::new();
+        for t in &terms {
+            t.pattern(&mut pb);
+        }
+        ws.slots = pb.build(n);
+        let pat = ws.slots.symbolic();
+        ws.symbolic = Some(
+            SymbolicLlt::try_new(pat.as_ref(), Side::Lower).expect("análisis simbólico del patrón"),
+        );
+        ws.pattern = Some(pat);
+    }
+    let (Some(sym), Some(pat)) = (ws.symbolic.clone(), ws.pattern.clone()) else {
+        unreachable!("símbolo y patrón recién construidos")
+    };
+
+    // Longitud característica (barra media) y tolerancias absolutas.
+    let largo = if state.bars.is_empty() {
+        1.0
+    } else {
+        state.bars.iter().map(|b| b.rest_length).sum::<f64>() / state.bars.len() as f64
+    };
+    let grad_tol = p.grad_tol * mat.k_stretch * largo;
+    let step_tol = p.step_tol * largo;
+    // Inercia por grado de libertad (amortiguación LM); 0 en los fijos para que
+    // su identidad de Dirichlet no se toque.
+    let inercia: Vec<f64> = (0..3 * n)
+        .map(|d| if pinned[d / 3] { 0.0 } else { state.masses[d / 3] / (p.h * p.h) })
+        .collect();
+
+    // Continuidad: el ángulo desenvuelto parte del de la muestra anterior.
+    unwrap_hinge_angles(&state.positions, hinges, &mut ws.theta_prev);
+    let x0 = state.positions.clone();
+    let mut x = x0.clone();
+    let mut values = vec![0.0; ws.slots.nnz()];
+
+    for _ in 0..p.max_iters {
+        let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
+        let mut g = gradient(&terms, &x, &ctx);
+        values.fill(0.0);
+        {
+            let mut h = HessianAssembler::sparse(&ws.slots, &mut values);
+            for t in &terms {
+                t.add_hessian(&x, &ctx, &mut h);
+            }
+        }
+        ws.slots.apply_dirichlet(&mut values, &mut g, pinned);
+        report.grad_inf = norma_inf(&g);
+        if report.grad_inf <= grad_tol {
+            break;
+        }
+
+        let rhs = Mat::from_fn(3 * n, 1, |r, _| -g[r / 3][r % 3]);
+        let phi0 = potential(&terms, &x, &ctx);
+        let phi = |y: &[Point3<f64>]| potential(&terms, y, &ctx);
+
+        // Newton puro primero; LM (μ ×10) solo si el Cholesky o Armijo fallan.
+        let mut aceptado: Option<(Vec<Vector3<f64>>, f64)> = None;
+        let mut bloqueado = false;
+        for intento in 0..=p.lm_max {
+            let mu = mu_del_intento(intento, p.lm_mu0);
+            report.lm_used |= mu > 0.0;
+            let Some(llt) = factor_con_mu(&sym, &pat, &ws.slots, &values, &inercia, mu) else {
+                continue;
+            };
+            let sol = llt.solve(&rhs);
+            let d: Vec<Vector3<f64>> = (0..n)
+                .map(|i| Vector3::new(sol[(3 * i, 0)], sol[(3 * i + 1, 0)], sol[(3 * i + 2, 0)]))
+                .collect();
+            let slope: f64 = g.iter().zip(&d).map(|(a, b)| a.dot(b)).sum();
+            let ls = armijo_toi(
+                &x,
+                &d,
+                phi0,
+                slope,
+                &phi,
+                mesh,
+                ccd,
+                safety,
+                p.armijo_c1,
+                p.max_backtracks,
+            );
+            report.toi_limited |= ls.toi_limited;
+            match ls.outcome {
+                LineSearchOutcome::Step { alpha } => {
+                    aceptado = Some((d, alpha));
+                    break;
+                }
+                LineSearchOutcome::Blocked => {
+                    bloqueado = true;
+                    break;
+                }
+                LineSearchOutcome::Exhausted => report.lm_used = true,
+            }
+        }
+        let Some((d, alpha)) = aceptado else {
+            let _ = bloqueado; // bloqueo por CCD o amortiguación agotada: se cierra aquí
+            break;
+        };
+        for (xi, di) in x.iter_mut().zip(&d) {
+            *xi += di * alpha;
+        }
+        // Se actualiza al ACEPTAR cada iteración (continuidad en ±π).
+        unwrap_hinge_angles(&x, hinges, &mut ws.theta_prev);
+        report.iters += 1;
+        if alpha * norma_inf(&d) <= step_tol {
+            break;
+        }
+    }
+
+    // Gradiente final (el del bucle es el de la iteración anterior).
+    {
+        let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
+        let mut g = gradient(&terms, &x, &ctx);
+        for (gi, fijo) in g.iter_mut().zip(pinned) {
+            if *fijo {
+                *gi = Vector3::zeros();
+            }
+        }
+        report.grad_inf = norma_inf(&g);
+    }
+
+    // Velocidades por diferencias: `v = (x₁ − x₀)/h`; nulas en los fijos y en los
+    // nodos de contacto (parada inelástica LOCAL, como `advance_with_ccd`).
+    for i in 0..n {
+        state.velocities[i] = if pinned[i] { Vector3::zeros() } else { (x[i] - x0[i]) / p.h };
+    }
+    state.positions = x;
+    for c in active_contacts(mesh, &state.positions, ccd.contact_gap) {
+        for v in c.nodes {
+            state.velocities[v] = Vector3::zeros();
+        }
+    }
+    report
+}
+
 #[cfg(test)]
 mod tests {
     use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
@@ -37,5 +421,273 @@ mod tests {
             let ax: f64 = (0..3).map(|c| dens[r][c] * x[(c, 0)]).sum();
             assert!((ax - b[(r, 0)]).abs() < 1e-12, "fila {r}: {ax}");
         }
+    }
+
+    // ---- Lote C: desenvolvimiento, fracción, LM y solve_sample ----
+
+    use super::*;
+    use crate::cp::{CreasePattern, Face, Vertex};
+    use crate::physics::{max_bar_strain, PhysicsParams};
+    use nalgebra::Point2;
+    use std::f64::consts::PI;
+
+    /// Flap `l` plegado `phi` alrededor del eje `0–1` (el montaje de los tests de
+    /// energía).
+    fn dos_triangulos_en(phi: f64) -> Vec<Point3<f64>> {
+        let (c, s) = (phi.cos(), phi.sin());
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.2, 0.0, 0.0),
+            Point3::new(0.7, 0.9, 0.0),
+            Point3::new(0.6, -0.9 * c, 0.9 * s),
+        ]
+    }
+
+    fn bisagra(kind: HingeKind, target: f64) -> Hinge {
+        Hinge { i: 0, j: 1, flap_a: 2, flap_b: 3, rest_angle: target, target_angle: target, kind }
+    }
+
+    /// N4: con `theta_prev` actualizado en cada paso, el ángulo desenvuelto es
+    /// CONTINUO al cruzar ±π (sin desenvolver, `atan2` salta 2π).
+    #[test]
+    fn el_angulo_desenvuelto_es_continuo_al_cruzar_pi() {
+        let h = [bisagra(HingeKind::Fold, 1.0)];
+        let mut prev: Vec<f64> = vec![];
+        let mut last: Option<f64> = None;
+        for k in 0..=80 {
+            let x = dos_triangulos_en(2.4 + 0.02 * k as f64);
+            unwrap_hinge_angles(&x, &h, &mut prev);
+            if let Some(l) = last {
+                assert!((prev[0] - l).abs() < 0.1, "salto {} -> {} en k={k}", l, prev[0]);
+            }
+            last = Some(prev[0]);
+        }
+        assert!(prev[0].abs() > PI + 0.3, "debe rebasar ±π: {}", prev[0]);
+    }
+
+    /// Ángulo crudo `θ` del montaje a `phi`.
+    fn theta_en(phi: f64) -> f64 {
+        dihedral_angle(&dos_triangulos_en(phi), 0, 1, 2, 3)
+    }
+
+    #[test]
+    fn fold_fraction_es_la_media_acotada_de_los_pliegues_fold() {
+        let x = dos_triangulos_en(1.0);
+        let th = theta_en(1.0);
+        // Objetivo = 2θ → mitad del camino; mismo signo que θ.
+        let mitad = [bisagra(HingeKind::Fold, 2.0 * th)];
+        assert!((fold_fraction(&x, &mitad) - 0.5).abs() < 1e-12);
+        // Objetivo = θ → completo; más allá se recorta a 1.
+        assert!((fold_fraction(&x, &[bisagra(HingeKind::Fold, th)]) - 1.0).abs() < 1e-12);
+        assert!((fold_fraction(&x, &[bisagra(HingeKind::Fold, 0.2 * th)]) - 1.0).abs() < 1e-12);
+        // Sentido contrario: 0, nunca negativo.
+        assert_eq!(fold_fraction(&x, &[bisagra(HingeKind::Fold, -th)]), 0.0);
+        // Media de dos (mitad y completo) = 0.75; `Bending` y target 0 no cuentan.
+        let mezcla = [
+            bisagra(HingeKind::Fold, 2.0 * th),
+            bisagra(HingeKind::Fold, th),
+            bisagra(HingeKind::Bending, 5.0),
+            bisagra(HingeKind::Fold, 0.0),
+        ];
+        assert!((fold_fraction(&x, &mezcla) - 0.75).abs() < 1e-12);
+        assert_eq!(fold_fraction(&x, &[]), 0.0);
+    }
+
+    /// Mapa de 2 nodos (6 dof) con solo los bloques diagonales, de valor `diag`.
+    fn dos_nodos_factorizable(diag: f64) -> (AssemblyMap, Vec<f64>) {
+        let mut pb = PatternBuilder::new();
+        pb.add_block(0, 0);
+        pb.add_block(1, 1);
+        let map = pb.build(2);
+        let mut v = vec![0.0; map.nnz()];
+        map.add_diagonal(&mut v, &[diag; 6]);
+        (map, v)
+    }
+
+    fn simbolico(map: &AssemblyMap) -> (SymbolicLlt<usize>, SymbolicSparseColMat<usize>) {
+        let pat = map.symbolic();
+        (SymbolicLlt::try_new(pat.as_ref(), faer::Side::Lower).expect("simbólico"), pat)
+    }
+
+    /// LM solo cuando hace falta: una SPD se factoriza con `μ = 0`.
+    #[test]
+    fn factor_damped_no_amortigua_una_matriz_spd() {
+        let (map, v) = dos_nodos_factorizable(2.0);
+        let (sym, pat) = simbolico(&map);
+        let (_, mu) = factor_damped(&sym, &pat, &map, &v, &[1e4; 6], 1e-6, 4).expect("SPD");
+        assert_eq!(mu, 0.0);
+    }
+
+    /// Una matriz NO definida (diagonal −0.5) falla con `μ = 0`; LM sube `μ`
+    /// (×10) hasta que `μ·inercia` la vuelve definida. Con inercia ínfima agota
+    /// los reintentos y devuelve `None` (sin NaN ni bucle abierto).
+    #[test]
+    fn factor_damped_sube_mu_hasta_que_la_matriz_es_definida() {
+        let (map, v) = dos_nodos_factorizable(-0.5);
+        let (sym, pat) = simbolico(&map);
+        let (_, mu) = factor_damped(&sym, &pat, &map, &v, &[1e4; 6], 1e-6, 4).expect("LM");
+        // μ·1e4 > 0.5 ⇒ μ > 5e-5: la primera potencia de 10 que sirve es 1e-4.
+        assert!((mu - 1e-4).abs() < 1e-12, "mu = {mu}");
+        assert!(factor_damped(&sym, &pat, &map, &v, &[1e-3; 6], 1e-6, 4).is_none());
+    }
+
+    /// Papel de dos triángulos que comparten el eje `0–1`, flap `3` plegado
+    /// `phi` (la geometría de `dos_triangulos_en`), con una bisagra `Fold`.
+    struct Montaje {
+        state: PhysicsState,
+        hinges: Vec<Hinge>,
+        mesh: CollisionMesh,
+        ccd: CcdParams,
+        mat: Material,
+    }
+
+    fn montaje(phi: f64, signo: f64) -> Montaje {
+        let pts = dos_triangulos_en(0.0);
+        let cp = CreasePattern {
+            vertices: pts
+                .iter()
+                .map(|p| Vertex { position: Point2::new(p.x, p.y), is_boundary: true })
+                .collect(),
+            creases: vec![],
+            faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![1, 0, 3] }],
+        };
+        let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+        state.positions = dos_triangulos_en(phi);
+        Montaje {
+            state,
+            hinges: vec![bisagra(HingeKind::Fold, signo * PI)],
+            mesh: crate::ccd::collision_mesh(&cp),
+            ccd: CcdParams::default(),
+            mat: Material::default(),
+        }
+    }
+
+    fn resolver(
+        m: &mut Montaje,
+        progress: f64,
+        p: &NewtonParams,
+        ws: &mut NewtonWorkspace,
+        pinned: &[bool],
+    ) -> SampleReport {
+        solve_sample(&mut m.state, &m.hinges, &m.mat, &m.mesh, &m.ccd, 0.9, pinned, progress, p, ws)
+    }
+
+    /// N3 descenso: con el diedro más allá de π/2 (Hessiano exacto indefinido) la
+    /// muestra BAJA Φ, sin NaN, converge dentro del presupuesto y no amortigua.
+    #[test]
+    fn solve_sample_baja_phi_con_el_diedro_pasado_de_pi_medios() {
+        let th = theta_en(2.2);
+        assert!(th.abs() > PI / 2.0);
+        let mut m = montaje(2.2, th.signum());
+        let (p, pinned) = (NewtonParams::default(), vec![false; 4]);
+        let mut ws = NewtonWorkspace::default();
+        let terms = build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned);
+        let prev = vec![th];
+        let ctx = TermCtx { progress: 0.5, theta_prev: &prev };
+        let antes = potential(&terms, &m.state.positions, &ctx);
+        let r = resolver(&mut m, 0.5, &p, &mut ws, &pinned);
+        let despues = potential(&terms, &m.state.positions, &ctx);
+        assert!(m.state.positions.iter().all(|q| q.coords.iter().all(|c| c.is_finite())));
+        assert!(despues < antes, "Φ {antes} -> {despues}");
+        assert!(r.iters >= 1 && r.iters <= p.max_iters, "{r:?}");
+        assert!(!r.lm_used, "con la PSD proyectada LM no hace falta: {r:?}");
+        assert!(r.grad_inf.is_finite());
+    }
+
+    /// Los nodos fijos no se mueven ni cogen velocidad.
+    #[test]
+    fn solve_sample_respeta_los_nodos_fijos() {
+        let th = theta_en(2.0);
+        let mut m = montaje(2.0, th.signum());
+        let pinned = vec![true, true, false, false];
+        let antes = m.state.positions.clone();
+        let mut ws = NewtonWorkspace::default();
+        resolver(&mut m, 0.5, &NewtonParams::default(), &mut ws, &pinned);
+        for (n, a) in antes.iter().enumerate().take(2) {
+            assert_eq!(m.state.positions[n], *a);
+            assert_eq!(m.state.velocities[n], Vector3::zeros());
+        }
+        assert_ne!(m.state.positions[3], antes[3], "los libres sí se mueven");
+    }
+
+    /// N5 continuación: cada muestra parte de la anterior. 40 muestras con el
+    /// mando de 0 a 1 pliegan el papel (fracción creciente), sin estirarlo,
+    /// dentro de 20 iteraciones por muestra y con el símbolo reutilizado.
+    #[test]
+    fn el_recorrido_continuo_pliega_sin_estirar() {
+        let mut m = montaje(0.0, 1.0);
+        let (p, pinned) = (NewtonParams::default(), vec![false; 4]);
+        let mut ws = NewtonWorkspace::default();
+        let mut last = 0.0;
+        let n = 40;
+        for k in 1..=n {
+            let r = resolver(&mut m, k as f64 / n as f64, &p, &mut ws, &pinned);
+            assert!(r.iters <= p.max_iters, "muestra {k}: {r:?}");
+            let f = fold_fraction(&m.state.positions, &m.hinges);
+            assert!(f >= last - 1e-3, "retrocede en {k}: {last} -> {f}");
+            last = f;
+        }
+        assert!(ws.symbolic.is_some(), "el símbolo se calcula una vez y se guarda");
+        assert!(last >= 0.8, "fracción final {last}");
+        assert!(max_bar_strain(&m.state.positions, &m.state.bars) < 0.03);
+        assert!(m.state.velocities.iter().all(|v| v.iter().all(|c| c.is_finite())));
+    }
+
+    /// En reposo (mando 0, papel plano) no hay nada que resolver: 0 iteraciones y
+    /// el papel queda exactamente donde estaba.
+    #[test]
+    fn el_papel_plano_a_mando_cero_no_se_mueve() {
+        let mut m = montaje(0.0, 1.0);
+        let antes = m.state.positions.clone();
+        let mut ws = NewtonWorkspace::default();
+        let r = resolver(&mut m, 0.0, &NewtonParams::default(), &mut ws, &[false; 4]);
+        assert_eq!(r.iters, 0);
+        assert_eq!(m.state.positions, antes);
+    }
+
+    /// MEDIDA (no aserción): coste por iteración de Newton en el Miura 3×3, con el
+    /// `HashMap` por bloque de `add_block`. `cargo test -p engine --profile ci
+    /// --lib coste_por_iteracion -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "medida de coste, no un criterio"]
+    fn coste_por_iteracion_en_el_miura_3x3() {
+        let cp = CreasePattern::from_json_str(include_str!("../../tests/fixtures/miura_3x3.json"))
+            .unwrap();
+        let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+        let mut hinges = crate::physics::hinges_from_pattern(&cp).unwrap();
+        for h in hinges.iter_mut() {
+            if h.kind == HingeKind::Fold {
+                h.rest_angle = h.target_angle;
+            }
+        }
+        let mesh = crate::ccd::collision_mesh(&cp);
+        let (p, mat, ccd) = (NewtonParams::default(), Material::default(), CcdParams::default());
+        let mut ws = NewtonWorkspace::default();
+        let n = 40;
+        let (mut iters, mut lm) = (0, 0);
+        let t0 = std::time::Instant::now();
+        for k in 1..=n {
+            let r = solve_sample(
+                &mut state,
+                &hinges,
+                &mat,
+                &mesh,
+                &ccd,
+                0.9,
+                &[],
+                k as f64 / n as f64,
+                &p,
+                &mut ws,
+            );
+            iters += r.iters;
+            lm += r.lm_used as usize;
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "miura3x3: {} nodos, {n} muestras, {iters} iters, {lm} con LM, {ms:.1} ms total,              {:.3} ms/iter, fracción {:.3}",
+            state.positions.len(),
+            ms / iters.max(1) as f64,
+            fold_fraction(&state.positions, &hinges)
+        );
     }
 }
