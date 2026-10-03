@@ -109,6 +109,11 @@ pub struct HingeTerm {
     /// Proyectar el Hessiano del elemento a PSD. `true` en el solver; los tests
     /// lo apagan para contrastar el Hessiano EXACTO con diferencias finitas.
     pub project: bool,
+    /// Objetivo FIJADO de la bisagra (calendario de objetivos por pliegue).
+    /// `None` = el de siempre (`directed_fold_target` / reposo); `Some(θ*)`
+    /// sustituye a ambos y no depende del mando, que ya está dentro del
+    /// calendario.
+    pub target: Option<f64>,
 }
 
 impl HingeTerm {
@@ -120,11 +125,15 @@ impl HingeTerm {
             rest_angle: h.rest_angle,
             kind: h.kind,
             project: true,
+            target: None,
         }
     }
 
     /// Objetivo `θ*` de la bisagra a este mando.
     pub fn target(&self, progress: f64) -> f64 {
+        if let Some(t) = self.target {
+            return t;
+        }
         match self.kind {
             HingeKind::Fold => directed_fold_target(self.rest_angle, progress),
             HingeKind::Bending => self.rest_angle,
@@ -377,7 +386,15 @@ mod tests {
     }
 
     fn bisagra(kind: HingeKind, rest: f64, project: bool) -> HingeTerm {
-        HingeTerm { idx: 0, nodes: [0, 1, 2, 3], k: 3.0, rest_angle: rest, kind, project }
+        HingeTerm {
+            idx: 0,
+            nodes: [0, 1, 2, 3],
+            k: 3.0,
+            rest_angle: rest,
+            kind,
+            project,
+            target: None,
+        }
     }
 
     /// Fold con reposo ±1 a mando 0.5: objetivo `±0.5π`. Casos: lejos del
@@ -486,12 +503,37 @@ mod tests {
             rest_angle: 0.4,
             kind: HingeKind::Bending,
             project: true,
+            target: None,
         };
         assert_eq!(t.target(0.0), 0.4);
         assert_eq!(t.target(1.0), 0.4);
         let f = HingeTerm { kind: HingeKind::Fold, ..t };
         assert!((f.target(0.5) - 0.5 * PI).abs() < 1e-12);
         assert_eq!(HingeTerm { rest_angle: 0.0, ..f }.target(1.0), 0.0, "reposo plano: sin empuje");
+    }
+
+    #[test]
+    fn bisagra_con_objetivo_fijado_lo_usa_y_sin_el_es_la_de_siempre() {
+        let base = bisagra(HingeKind::Fold, PI, true);
+        assert_eq!(base.target, None);
+        let fijada = HingeTerm { target: Some(0.7), ..base };
+        // El objetivo fijado NO depende del mando ni del reposo.
+        for p in [0.0, 0.5, 1.0] {
+            assert_eq!(fijada.target(p), 0.7);
+        }
+        let x = dos_triangulos(&mut Lcg(5), 0.9);
+        let th = dihedral_angle(&x, 0, 1, 2, 3);
+        // θ_prev = θ: el desenvuelto es θ y el residuo es θ − θ*.
+        let prev = [th];
+        let ctx = TermCtx { progress: 0.3, theta_prev: &prev };
+        let r = th - 0.7;
+        let e = fijada.energy(&x, &ctx);
+        assert!((e - 0.5 * 3.0 * r * r).abs() < 1e-12, "E = {e}");
+        // Sin objetivo fijado, el residuo es contra directed_fold_target(π, 0.3).
+        let e0 = base.energy(&x, &ctx);
+        let r0 = th - base.target(0.3);
+        assert!((e0 - 0.5 * 3.0 * r0 * r0).abs() < 1e-12);
+        assert!((e - e0).abs() > 1e-6, "los dos objetivos deben diferir");
     }
 
     #[test]
