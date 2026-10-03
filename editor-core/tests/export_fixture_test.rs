@@ -42,3 +42,18 @@ fn exporta_waterbomb_6x6() {
     )
     .expect("escribir el fixture");
 }
+
+/// Exporta el Miura 4×4 (parámetros de `branch_test`: β 0.7, ρ 0.5, escala 0.3)
+/// a `miura_4x4.json`, COMPACTO: es el patrón con el que se verifica P6 (Miura
+/// forzado por el camino de física) sin depender de editor-core desde el motor.
+#[test]
+#[ignore = "regenera un fixture; ejecutar a mano"]
+fn exporta_miura_4x4() {
+    let cp = generators::miura(4, 4, 0.7, 0.5, 0.3)
+        .expect("generador válido")
+        .to_crease_pattern()
+        .expect("el patrón debe planarizar");
+    let json = serde_json::to_string(&cp).expect("serializable");
+    let ruta = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/tests/fixtures/miura_4x4.json");
+    std::fs::write(ruta, json + "\n").expect("escribir el fixture");
+}

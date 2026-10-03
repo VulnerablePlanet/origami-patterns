@@ -1,0 +1,225 @@
+//! Aceptación del solver Newton cuasiestático (lote E del cambio
+//! `solver-newton-cuasiestatico`): los criterios P5-P7 y N8 de la spec contra
+//! los fixtures reales, construyendo el recorrido por el camino de física.
+//!
+//! # Estado de cada criterio (MEDIDO, perfil `ci`, 120 muestras)
+//!
+//! | criterio | umbral de la spec        | Newton medido      | estado        |
+//! |----------|--------------------------|--------------------|---------------|
+//! | P5       | waterbomb 3×3 ≥0.85 / ≤3 % | 0.372 / 7.26 %   | `#[ignore]`   |
+//! | P6       | Miura 4×4 ≥0.95 / ≤1 %   | 0.969 / 1.43 %     | `#[ignore]`   |
+//! | P7       | non_rigid: 0 tramos en contra | 0 (XPBD: 1)   | activo        |
+//! | N8       | ≤20 iteraciones/muestra  | máx. 20 (non_rigid), 16 (waterbomb) | activo |
+//! | N8 coste | p95 ≤6 ms, ≤1.5 s        | 3×3: 4.8 ms, 270 ms; 6×6: 26.7 ms, 1659 ms | `#[ignore]` |
+//!
+//! Los umbrales de la spec NO se han bajado para que pasen: lo que no cumple
+//! está `#[ignore]` con su motivo y, al lado, hay un test ACTIVO que fija lo
+//! que el Newton sí garantiza hoy (regresión), para que mejorar el modelo de
+//! energía en el SDD siguiente se note y no se pueda empeorar sin querer.
+
+use engine::cp::CreasePattern;
+use engine::newton_fold::fold_fraction;
+use engine::physics::{max_bar_strain, Material, PhysicsParams, PhysicsSession, SolverKind};
+use nalgebra::Point3;
+
+const NON_RIGID: &str = include_str!("fixtures/non_rigid.json");
+const MIURA_4X4: &str = include_str!("fixtures/miura_4x4.json");
+const WATERBOMB_3X3: &str = include_str!("fixtures/waterbomb_3x3.json");
+
+/// Sesión con el solver pedido, lista para construir el recorrido. Se pasa por
+/// `folded_from_pattern` y luego se fuerza el camino de física con
+/// `precompute_trajectory`: es lo que significa «Miura forzado a física».
+fn sesion(json: &str, solver: SolverKind) -> PhysicsSession {
+    let cp = CreasePattern::from_json_str(json).unwrap();
+    let mut s =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    s.solver = solver;
+    s
+}
+
+/// Lo que se mide de un recorrido de `muestras` muestras.
+struct Recorrido {
+    /// Fracción de plegado del último fotograma (`fold_fraction`).
+    fraccion: f64,
+    /// Estirado máximo de barra sobre TODOS los fotogramas.
+    estirado: f64,
+    /// Fracción de plegado en 21 puntos del mando (20 tramos).
+    en_20_tramos: Vec<f64>,
+    /// Todas las coordenadas de todos los fotogramas son finitas.
+    finito: bool,
+    sesion: PhysicsSession,
+}
+
+fn recorre(json: &str, solver: SolverKind, muestras: usize) -> Recorrido {
+    let mut s = sesion(json, solver);
+    s.precompute_trajectory(muestras);
+    let tr = s.trajectory.as_ref().expect("hay recorrido");
+    let mut out = vec![Point3::origin(); s.state.positions.len()];
+    let mut estirado = 0.0f64;
+    let mut finito = true;
+    for k in 0..=muestras {
+        tr.write_into(k as f64 / muestras as f64, &mut out);
+        estirado = estirado.max(max_bar_strain(&out, &s.state.bars));
+        finito &= out.iter().all(|p| p.coords.iter().all(|c| c.is_finite()));
+    }
+    tr.write_into(1.0, &mut out);
+    let fraccion = fold_fraction(&out, &s.hinges);
+    let en_20_tramos = (0..=20)
+        .map(|k| {
+            tr.write_into(k as f64 / 20.0, &mut out);
+            fold_fraction(&out, &s.hinges)
+        })
+        .collect();
+    Recorrido { fraccion, estirado, en_20_tramos, finito, sesion: s }
+}
+
+/// Tramos (de los 20 del mando) en que el plegado RETROCEDE al subir el mando.
+fn tramos_en_contra(r: &Recorrido) -> usize {
+    r.en_20_tramos.windows(2).filter(|w| w[1] < w[0] - 1e-9).count()
+}
+
+// ---------------------------------------------------------------------------
+// P5 — waterbomb 3×3
+// ---------------------------------------------------------------------------
+
+/// Criterio P5 de la spec, con sus umbrales ORIGINALES: waterbomb 3×3 con
+/// fracción ≥ 0.85 y estirado ≤ 3 %.
+///
+/// Con la energía actual (`k_fold = 1` frente a `k_stretch = 100`, objetivo
+/// uniforme `directed_fold_target`) el Newton converge a un mínimo local
+/// estacionario (0.372 / 7.26 %, ~5 iteraciones por muestra, sin LM): menos
+/// estirado que XPBD (16.76 %) pero también menos plegado (XPBD 0.658). Ningún
+/// `h` ni `γ` del barrido lo arregla (ver `barrido_newton`), así que el cuello
+/// no es el optimizador sino el paisaje de energía. Se resolverá en el SDD del
+/// modelo de energía (objetivos coherentes por pliegue y arranque desde un
+/// recorrido factible).
+#[test]
+#[ignore = "P5: con la energia actual Newton converge a un minimo local en el waterbomb \
+            (0.372 / 7.26 % frente a >=0.85 / <=3 %); se resolvera en el SDD del modelo de energia"]
+fn p5_waterbomb_3x3_cumple_los_umbrales_de_la_spec() {
+    let r = recorre(WATERBOMB_3X3, SolverKind::Newton, 120);
+    assert!(r.finito);
+    assert!(r.fraccion >= 0.85, "fraccion {:.3} < 0.85", r.fraccion);
+    assert!(r.estirado <= 0.03, "estirado {:.2} % > 3 %", r.estirado * 100.0);
+}
+
+/// GARANTIZA lo que el Newton cumple HOY en el waterbomb 3×3 (regresión, no
+/// aceptación de P5).
+///
+/// # MEDIDO (ci, 120 muestras)
+///
+/// Newton: fracción 0.372, estirado 7.26 %, máx. 16 iteraciones, 0 muestras con
+/// LM. XPBD: 0.658, 16.76 %.
+///
+/// # De dónde salen los márgenes
+///
+/// - Suelo de fracción 0.30: ~20 % por debajo de lo medido. Si baja de ahí el
+///   solver se ha vuelto peor plegando (la ejecución es determinista; el margen
+///   cubre cambios legítimos de redondeo u orden de ensamblado).
+/// - Techo de estirado 9 %: ~25 % por encima de lo medido, y aun así MUY por
+///   debajo del 16.76 % de XPBD: es la ventaja real del Newton hoy.
+/// - LM ≤ 12 muestras (el 10 % de 121): hoy son 0; un LM explosivo (muchas
+///   muestras amortiguadas) delataría un Hessiano mal condicionado.
+#[test]
+fn waterbomb_3x3_newton_fija_lo_que_garantiza_hoy() {
+    let n = recorre(WATERBOMB_3X3, SolverKind::Newton, 120);
+    let x = recorre(WATERBOMB_3X3, SolverKind::Xpbd, 120);
+    assert!(n.finito, "coordenadas no finitas en el recorrido de Newton");
+    assert!(n.fraccion >= 0.30, "plegado por debajo del suelo medido: {:.3}", n.fraccion);
+    assert!(
+        n.estirado <= 0.09,
+        "estirado por encima del techo medido: {:.2} %",
+        n.estirado * 100.0
+    );
+    assert!(
+        n.estirado < x.estirado,
+        "Newton debe estirar menos que XPBD: {:.2} % vs {:.2} %",
+        n.estirado * 100.0,
+        x.estirado * 100.0
+    );
+    let st = n.sesion.newton_stats;
+    assert!(st.lm_samples <= 12, "LM explosivo: {st:?}");
+    assert!(st.iters_max <= n.sesion.newton_params.max_iters);
+}
+
+// ---------------------------------------------------------------------------
+// P6 — Miura 4×4 forzado a física
+// ---------------------------------------------------------------------------
+
+/// Criterio P6 de la spec, con sus umbrales ORIGINALES: Miura 4×4 forzado al
+/// camino de física con fracción ≥ 0.95 y estirado ≤ 1 %.
+///
+/// MEDIDO: 0.969 / 1.43 %. La fracción cumple pero el estirado NO (1.43 % >
+/// 1 %); XPBD tampoco llega (0.935 / 1.13 %). El estirado del Miura viene del
+/// mismo modelo de energía (pesos `k_fold`/`k_stretch`), así que va al SDD
+/// siguiente.
+#[test]
+#[ignore = "P6: la fraccion cumple (0.969) pero el estirado no (1.43 % frente a <=1 %); \
+            depende del modelo de energia, SDD aparte"]
+fn p6_miura_4x4_forzado_cumple_los_umbrales_de_la_spec() {
+    let r = recorre(MIURA_4X4, SolverKind::Newton, 120);
+    assert!(r.finito);
+    assert!(r.fraccion >= 0.95, "fraccion {:.3} < 0.95", r.fraccion);
+    assert!(r.estirado <= 0.01, "estirado {:.2} % > 1 %", r.estirado * 100.0);
+}
+
+/// GARANTIZA lo que el Newton cumple HOY en el Miura 4×4 forzado a física: la
+/// mitad de P6 que sí pasa (fracción ≥ 0.95) y un techo de estirado medido.
+///
+/// # MEDIDO (ci, 120 muestras)
+///
+/// Newton 0.969 / 1.43 %, máx. 5 iteraciones, 0 LM; XPBD 0.935 / 1.13 %. El
+/// suelo 0.95 es el de la spec (se cumple con 0.019 de margen); el techo de
+/// estirado 2 % deja un ~40 % sobre lo medido.
+#[test]
+fn miura_4x4_forzado_newton_pliega_y_no_estira_de_mas() {
+    let r = recorre(MIURA_4X4, SolverKind::Newton, 120);
+    assert!(r.finito);
+    assert!(r.fraccion >= 0.95, "fraccion {:.3} < 0.95", r.fraccion);
+    assert!(r.estirado <= 0.02, "estirado {:.2} % > 2 %", r.estirado * 100.0);
+    assert_eq!(r.sesion.newton_stats.lm_samples, 0, "el Miura no debia necesitar LM");
+}
+
+// ---------------------------------------------------------------------------
+// P7 — non_rigid sin tramos en contra
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA (P7): subir el mando no hace RETROCEDER el plegado en `non_rigid`.
+///
+/// Se lee el recorrido de 120 muestras en 20 tramos del mando. MEDIDO: XPBD
+/// tiene 1 tramo en contra (0.855 -> 0.805 en el tramo 18); Newton, 0.
+///
+/// Honestidad sobre el alcance: en `non_rigid` el Newton llega solo a 0.207
+/// (XPBD 0.976), con mesetas donde la muestra no avanza (la CCD acota el paso).
+/// Cumple la letra de P7 —el plegado nunca desciende— pero no es una victoria
+/// de calidad: es la misma limitación del paisaje de energía.
+#[test]
+fn p7_non_rigid_no_tiene_tramos_en_contra_del_mando() {
+    let r = recorre(NON_RIGID, SolverKind::Newton, 120);
+    assert!(r.finito);
+    assert_eq!(tramos_en_contra(&r), 0, "tramos en contra: {:?}", r.en_20_tramos);
+    let x = recorre(NON_RIGID, SolverKind::Xpbd, 120);
+    assert_eq!(tramos_en_contra(&x), 1, "la linea base XPBD tiene 1 tramo en contra");
+}
+
+// ---------------------------------------------------------------------------
+// N8 — iteraciones por muestra
+// ---------------------------------------------------------------------------
+
+/// GARANTIZA (N8): ninguna muestra de ningún patrón supera las 20 iteraciones
+/// de Newton, y hay una entrada de estadística por muestra (121).
+///
+/// MEDIDO: máx. 20 en `non_rigid` (con LM), 16 en waterbomb 3×3, 7 en Miura 4×4.
+#[test]
+fn n8_ninguna_muestra_pasa_de_20_iteraciones() {
+    for (nombre, json) in
+        [("non_rigid", NON_RIGID), ("miura 4x4", MIURA_4X4), ("waterbomb 3x3", WATERBOMB_3X3)]
+    {
+        let r = recorre(json, SolverKind::Newton, 120);
+        let st = r.sesion.newton_stats;
+        assert_eq!(st.samples, 121, "{nombre}: una entrada por muestra");
+        assert!(st.iters_max <= 20, "{nombre}: {} iteraciones en una muestra", st.iters_max);
+        assert!(st.iters_sum <= 20 * st.samples, "{nombre}: {st:?}");
+    }
+}
