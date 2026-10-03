@@ -90,6 +90,11 @@ impl AssemblyMap {
         self.n_dofs
     }
 
+    /// ¿Está el bloque entre los nodos `a` y `b` (en cualquier orden) en el patrón?
+    pub fn has_block(&self, a: usize, b: usize) -> bool {
+        self.blocks.contains_key(&(a.max(b), a.min(b)))
+    }
+
     /// Número de entradas guardadas (triángulo inferior).
     pub fn nnz(&self) -> usize {
         self.row_idx.len()

@@ -32,10 +32,15 @@
 //! que la CCD marca (un solo par en el gap recorta el α global), así que NO se
 //! excluyen «los que comparten arista»: solo son el 38 % / 12 % de los pares.
 
+use super::assembly::{AssemblyMap, HessianAssembler};
 use super::dihedral_hessian::{project_psd, Hess12};
 use super::distance::{cross, edge_edge, norm2, pair_vars, point_triangle, sub, Grad12, Jet, V3};
-use crate::ccd::{point_triangle_gap, segment_segment_gap, ContactKind};
-use nalgebra::Point3;
+use crate::ccd::{
+    active_contacts, point_triangle_gap, segment_segment_gap, CollisionMesh, ContactKind,
+};
+use crate::physics::Bar;
+use nalgebra::{Matrix3, Point3, Vector3};
+use std::collections::{HashMap, HashSet};
 
 /// Parámetros de la barrera. Rejilla del experimento (fijada ANTES de medir):
 /// `dhat_over_gap ∈ {1, 4, 8}` × `kappa_over_kstretch ∈ {0.1, 1, 10}`; `dhat =
@@ -192,6 +197,147 @@ pub fn pair_derivatives(
         return None;
     }
     Some((j.v, j.g, project_psd(&j.h)))
+}
+
+/// Un par de primitivas dentro de `d̂` y no excluido, en la configuración dada.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActivePair {
+    pub kind: ContactKind,
+    /// `Contact::nodes`: `[v, t0, t1, t2]` o `[e1a, e1b, e2a, e2b]`.
+    pub nodes: [usize; 4],
+    /// Longitudes de reposo de las dos aristas (solo arista–arista).
+    pub rest: (f64, f64),
+}
+
+impl ActivePair {
+    fn points(&self, x: &[Point3<f64>]) -> [Point3<f64>; 4] {
+        std::array::from_fn(|k| x[self.nodes[k]])
+    }
+}
+
+/// Derivadas de un par ya evaluadas: gradiente (12) y Hessiano PSD (12×12).
+#[derive(Debug, Clone, Copy)]
+pub struct PairEval {
+    pub nodes: [usize; 4],
+    pub grad: Grad12,
+    pub hess: Hess12,
+}
+
+/// La barrera de UNA muestra: la malla de colisión, los parámetros absolutos, las
+/// longitudes de reposo y el conjunto de pares EXCLUIDOS al empezarla.
+///
+/// Los pares activos se RECALCULAN en cada punto donde se pregunta (cada
+/// iteración y cada prueba de Armijo): la barrera es una función de `x`, no de un
+/// conjunto de pares congelado, o la energía de una prueba de Armijo no sería la
+/// del punto de prueba.
+pub struct BarrierContext<'a> {
+    mesh: &'a CollisionMesh,
+    pub setup: BarrierSetup,
+    rest: HashMap<(usize, usize), f64>,
+    /// `(es_arista_arista, nodos)` de los pares a `d < suelo` al empezar.
+    excluded: HashSet<(bool, [usize; 4])>,
+}
+
+impl<'a> BarrierContext<'a> {
+    pub fn new(mesh: &'a CollisionMesh, setup: BarrierSetup, bars: &[Bar]) -> Self {
+        let rest = bars.iter().map(|b| ((b.i.min(b.j), b.i.max(b.j)), b.rest_length)).collect();
+        Self { mesh, setup, rest, excluded: HashSet::new() }
+    }
+
+    fn clave(kind: ContactKind, nodes: [usize; 4]) -> (bool, [usize; 4]) {
+        (kind == ContactKind::EdgeEdge, nodes)
+    }
+
+    /// Longitud de reposo de la arista `a–b`; si no es una barra, la ACTUAL.
+    fn largo(&self, a: usize, b: usize, x: &[Point3<f64>]) -> f64 {
+        self.rest.get(&(a.min(b), a.max(b))).copied().unwrap_or_else(|| (x[b] - x[a]).norm())
+    }
+
+    /// Empieza la muestra en `x0`: fija los pares excluidos (a `d` por debajo del
+    /// suelo) y devuelve cuántos son. Garantiza que la energía inicial es finita.
+    pub fn begin_sample(&mut self, x0: &[Point3<f64>]) -> usize {
+        self.excluded.clear();
+        for c in active_contacts(self.mesh, x0, self.setup.dhat) {
+            let p = ActivePair { kind: c.kind, nodes: c.nodes, rest: (0.0, 0.0) };
+            if self.setup.excluded(pair_gap(c.kind, &p.points(x0))) {
+                self.excluded.insert(Self::clave(c.kind, c.nodes));
+            }
+        }
+        self.excluded.len()
+    }
+
+    /// Pares a `d < d̂` en `x` que no están excluidos.
+    pub fn active(&self, x: &[Point3<f64>]) -> Vec<ActivePair> {
+        active_contacts(self.mesh, x, self.setup.dhat)
+            .into_iter()
+            .filter(|c| !self.excluded.contains(&Self::clave(c.kind, c.nodes)))
+            .map(|c| {
+                let rest = match c.kind {
+                    ContactKind::VertexFace => (0.0, 0.0),
+                    ContactKind::EdgeEdge => (
+                        self.largo(c.nodes[0], c.nodes[1], x),
+                        self.largo(c.nodes[2], c.nodes[3], x),
+                    ),
+                };
+                ActivePair { kind: c.kind, nodes: c.nodes, rest }
+            })
+            .collect()
+    }
+
+    /// Energía total de la barrera en `x` (`+∞` si un par no excluido está a
+    /// `d ≤ 0`: una prueba de Armijo que cruza el contacto se rechaza sola).
+    pub fn energy(&self, x: &[Point3<f64>]) -> f64 {
+        self.active(x).iter().map(|p| pair_energy(p.kind, &p.points(x), p.rest, &self.setup)).sum()
+    }
+
+    /// Gradiente y Hessiano PSD de cada par. Los pares con algo no finito se
+    /// descartan (sin barrera en ellos), nunca se propaga NaN.
+    pub fn derivatives(&self, pairs: &[ActivePair], x: &[Point3<f64>]) -> Vec<PairEval> {
+        pairs
+            .iter()
+            .filter_map(|p| {
+                let (_, grad, hess) = pair_derivatives(p.kind, &p.points(x), p.rest, &self.setup)?;
+                Some(PairEval { nodes: p.nodes, grad, hess })
+            })
+            .collect()
+    }
+
+    /// Suma el gradiente de los pares evaluados en `g`.
+    pub fn add_gradient(evals: &[PairEval], g: &mut [Vector3<f64>]) {
+        for e in evals {
+            for (k, &n) in e.nodes.iter().enumerate() {
+                g[n] += e.grad.fixed_rows::<3>(3 * k).into_owned();
+            }
+        }
+    }
+
+    /// Bloques `(a, b)` de los pares evaluados que NO están en el patrón `map`.
+    pub fn missing_blocks(evals: &[PairEval], map: &AssemblyMap) -> Vec<(usize, usize)> {
+        let mut falta = Vec::new();
+        for e in evals {
+            for a in 0..4 {
+                for b in 0..=a {
+                    if !map.has_block(e.nodes[a], e.nodes[b]) {
+                        falta.push((e.nodes[a].max(e.nodes[b]), e.nodes[a].min(e.nodes[b])));
+                    }
+                }
+            }
+        }
+        falta
+    }
+
+    /// Suma el Hessiano de los pares evaluados (cada par de nodos UNA vez; el
+    /// ensamblador completa la simetría, como en `HingeTerm`).
+    pub fn add_hessian(evals: &[PairEval], h: &mut HessianAssembler) {
+        for e in evals {
+            for a in 0..4 {
+                for b in 0..=a {
+                    let blk: Matrix3<f64> = e.hess.fixed_view::<3, 3>(3 * a, 3 * b).into_owned();
+                    h.add_block(e.nodes[a], e.nodes[b], &blk);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

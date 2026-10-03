@@ -13,6 +13,7 @@ pub mod targets;
 use crate::ccd::{active_contacts, CcdParams, CollisionMesh};
 use crate::physics::{dihedral_angle, dihedral_toward, Hinge, HingeKind, Material, PhysicsState};
 use assembly::{AssemblyMap, HessianAssembler, PatternBuilder};
+use barrier::{BarrierContext, BarrierSetup};
 use energy::{wrap_pi, BarTerm, EnergyTerm, HingeTerm, InertiaTerm, TermCtx};
 use faer::linalg::solvers::Solve;
 use faer::sparse::linalg::solvers::{Llt, SymbolicLlt};
@@ -21,6 +22,8 @@ use faer::{Mat, Side};
 use line_search::{armijo_toi, LineSearchOutcome};
 use nalgebra::{Point3, Vector3};
 use targets::FoldTargets;
+
+pub use barrier::BarrierParams;
 
 /// Parámetros del solver (ver el diseño). Los valores por defecto son los
 /// INICIALES de la calibración (`h = 8/60` = `RELAX_PER_ADVANCE·dt`, `γ = 0.2`),
@@ -43,6 +46,10 @@ pub struct NewtonParams {
     pub lm_mu0: f64,
     /// Reintentos máximos con LM por iteración.
     pub lm_max: usize,
+    /// Barrera de contacto tipo IPC (EXPERIMENTAL, ver [`barrier`]). `None` =
+    /// apagada: el solver es BIT A BIT el de siempre (la CCD sigue siendo la
+    /// única garantía de no penetración, y solo frena).
+    pub barrier: Option<BarrierParams>,
 }
 
 impl Default for NewtonParams {
@@ -57,6 +64,7 @@ impl Default for NewtonParams {
             max_backtracks: 8,
             lm_mu0: 1e-6,
             lm_max: 4,
+            barrier: None,
         }
     }
 }
@@ -71,6 +79,10 @@ pub struct NewtonWorkspace {
     pub pattern: Option<SymbolicSparseColMat<usize>>,
     pub slots: AssemblyMap,
     pub theta_prev: Vec<f64>,
+    /// Bloques de CONTACTO (`(max, min)`) que el patrón ha ido acumulando: la
+    /// barrera acopla nodos que ningún elemento fijo acopla, así que el patrón
+    /// CRECE. Solo crece (la unión se conserva entre muestras del recorrido).
+    pub contact_blocks: std::collections::BTreeSet<(usize, usize)>,
 }
 
 impl std::fmt::Debug for NewtonWorkspace {
@@ -94,6 +106,14 @@ pub struct SampleReport {
     pub lm_used: bool,
     /// ¿La CCD recortó algún paso?
     pub toi_limited: bool,
+    /// Máximo, entre iteraciones, de pares de la barrera dentro de `d̂`.
+    pub barrier_pairs: usize,
+    /// Pares excluidos de la muestra por empezar a `d < 1e-3·d̂` (guarda de
+    /// factibilidad; ver [`barrier`]).
+    pub barrier_excluded: usize,
+    /// Veces que hubo que reconstruir el patrón y el símbolo porque un par de
+    /// contacto acopló nodos fuera del patrón.
+    pub pattern_rebuilds: usize,
 }
 
 /// Acumulado de [`SampleReport`] a lo largo de UN recorrido: lo que la sesión
@@ -291,6 +311,25 @@ fn norma_inf(v: &[Vector3<f64>]) -> f64 {
     v.iter().flat_map(|g| g.iter()).fold(0.0, |m, c| m.max(c.abs()))
 }
 
+/// Construye el patrón (símbolo incluido) del workspace: los bloques de los
+/// términos MÁS la unión acumulada de bloques de contacto. Con `contact_blocks`
+/// vacío es exactamente el patrón de siempre.
+fn construir_patron(terms: &[Box<dyn EnergyTerm>], n: usize, ws: &mut NewtonWorkspace) {
+    let mut pb = PatternBuilder::new();
+    for t in terms {
+        t.pattern(&mut pb);
+    }
+    for &(a, b) in &ws.contact_blocks {
+        pb.add_block(a, b);
+    }
+    ws.slots = pb.build(n);
+    let pat = ws.slots.symbolic();
+    ws.symbolic = Some(
+        SymbolicLlt::try_new(pat.as_ref(), Side::Lower).expect("análisis simbólico del patrón"),
+    );
+    ws.pattern = Some(pat);
+}
+
 /// Una muestra del recorrido: minimiza `Φ` desde `state.positions` con Newton y
 /// actualiza posiciones y velocidades de `state`.
 ///
@@ -320,22 +359,27 @@ pub fn solve_sample(
     let mut report = SampleReport::default();
 
     let terms = build_terms(state, hinges, mat, p, pinned, targets, progress);
-    // Patrón y símbolo: UNA vez por recorrido (la malla no cambia).
+    // Patrón y símbolo: UNA vez por recorrido (la malla no cambia); solo CRECE si
+    // un par de la barrera acopla nodos que ningún elemento acopla.
     if ws.symbolic.is_none() || ws.slots.n_dofs() != 3 * n {
-        let mut pb = PatternBuilder::new();
-        for t in &terms {
-            t.pattern(&mut pb);
-        }
-        ws.slots = pb.build(n);
-        let pat = ws.slots.symbolic();
-        ws.symbolic = Some(
-            SymbolicLlt::try_new(pat.as_ref(), Side::Lower).expect("análisis simbólico del patrón"),
-        );
-        ws.pattern = Some(pat);
+        construir_patron(&terms, n, ws);
     }
-    let (Some(sym), Some(pat)) = (ws.symbolic.clone(), ws.pattern.clone()) else {
-        unreachable!("símbolo y patrón recién construidos")
-    };
+    let (sym, pat) = (
+        ws.symbolic.clone().expect("símbolo recién construido"),
+        ws.pattern.clone().expect("patrón recién construido"),
+    );
+
+    // Barrera (None = nada de lo que sigue se ejecuta: el solver es el de siempre).
+    let mut barrera = p.barrier.map(|bp| {
+        BarrierContext::new(
+            mesh,
+            BarrierSetup::new(&bp, ccd.contact_gap, mat.k_stretch),
+            &state.bars,
+        )
+    });
+    if let Some(b) = barrera.as_mut() {
+        report.barrier_excluded = b.begin_sample(&state.positions);
+    }
 
     // Longitud característica (barra media) y tolerancias absolutas.
     let largo = if state.bars.is_empty() {
@@ -360,12 +404,24 @@ pub fn solve_sample(
     for _ in 0..p.max_iters {
         let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
         let mut g = gradient(&terms, &x, &ctx);
+        // Barrera: pares dentro de d̂ EN ESTE x (se recalculan cada iteración).
+        let evals = match &barrera {
+            Some(b) => {
+                let pares = b.active(&x);
+                report.barrier_pairs = report.barrier_pairs.max(pares.len());
+                let evals = b.derivatives(&pares, &x);
+                BarrierContext::add_gradient(&evals, &mut g);
+                evals
+            }
+            None => Vec::new(),
+        };
         values.fill(0.0);
         {
             let mut h = HessianAssembler::sparse(&ws.slots, &mut values);
             for t in &terms {
                 t.add_hessian(&x, &ctx, &mut h);
             }
+            BarrierContext::add_hessian(&evals, &mut h);
         }
         ws.slots.apply_dirichlet(&mut values, &mut g, pinned);
         report.grad_inf = norma_inf(&g);
@@ -374,8 +430,16 @@ pub fn solve_sample(
         }
 
         let rhs = Mat::from_fn(3 * n, 1, |r, _| -g[r / 3][r % 3]);
-        let phi0 = potential(&terms, &x, &ctx);
-        let phi = |y: &[Point3<f64>]| potential(&terms, y, &ctx);
+        // Φ de cada prueba de Armijo INCLUYE la barrera, con sus pares recalculados
+        // en el punto de prueba (con `None` es `potential` a secas).
+        let phi = |y: &[Point3<f64>]| {
+            let e = potential(&terms, y, &ctx);
+            match &barrera {
+                Some(b) => e + b.energy(y),
+                None => e,
+            }
+        };
+        let phi0 = phi(&x);
 
         // Newton puro primero; LM (μ ×10) solo si el Cholesky o Armijo fallan.
         let mut aceptado: Option<(Vec<Vector3<f64>>, f64)> = None;
@@ -435,6 +499,10 @@ pub fn solve_sample(
     {
         let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
         let mut g = gradient(&terms, &x, &ctx);
+        if let Some(b) = &barrera {
+            let evals = b.derivatives(&b.active(&x), &x);
+            BarrierContext::add_gradient(&evals, &mut g);
+        }
         for (gi, fijo) in g.iter_mut().zip(pinned) {
             if *fijo {
                 *gi = Vector3::zeros();
@@ -865,5 +933,117 @@ mod tests {
         let (e_uni, e_sch) =
             (potential(&uni, &m.state.positions, &ctx), potential(&sch, &m.state.positions, &ctx));
         assert!((e_uni - e_sch).abs() > 1e-9, "los objetivos deben diferir: {e_uni} vs {e_sch}");
+    }
+
+    // ---- Barrera de contacto (F2): integración en solve_sample ----
+
+    use crate::ccd::ContactKind;
+    use barrier::{pair_gap, BarrierContext, BarrierSetup};
+
+    /// Montaje casi plegado del todo: bisagra `Bending` en reposo EN el diedro
+    /// actual (a `π − δ`), así que sin barrera el estado ya es un mínimo. Las
+    /// aristas `0–2` y `1–3` quedan a ≈ `0.83 δ` una de otra.
+    fn casi_cerrado(delta: f64) -> Montaje {
+        let phi = PI - delta;
+        let mut m = montaje(phi, 1.0);
+        m.hinges = vec![bisagra(HingeKind::Bending, theta_en(phi))];
+        m.ccd = CcdParams { contact_gap: 0.025, ..CcdParams::default() };
+        m
+    }
+
+    fn con_barrera(dhat_over_gap: f64) -> NewtonParams {
+        NewtonParams {
+            barrier: Some(BarrierParams { dhat_over_gap, kappa_over_kstretch: 1.0 }),
+            ..NewtonParams::default()
+        }
+    }
+
+    /// Distancia entre las aristas `0–2` y `1–3` (el par que cierra el montaje).
+    fn d_aristas(x: &[Point3<f64>]) -> f64 {
+        pair_gap(ContactKind::EdgeEdge, &[x[0], x[2], x[1], x[3]])
+    }
+
+    /// Patrón con los bloques de contacto entre los cuatro nodos ya declarados
+    /// (la 2.6 hace que esto no haga falta: el patrón crece solo).
+    fn ws_con_contactos() -> NewtonWorkspace {
+        let mut ws = NewtonWorkspace::default();
+        for a in 0..4 {
+            for b in 0..=a {
+                ws.contact_blocks.insert((a, b));
+            }
+        }
+        ws
+    }
+
+    /// `barrier: None` es el solver de siempre; y `Some` SIN ningún par dentro de
+    /// `d̂` (papel casi plano, `d̂ = 1e-3`) da exactamente lo mismo, bit a bit.
+    #[test]
+    fn sin_pares_dentro_de_dhat_la_barrera_no_cambia_ni_un_bit() {
+        let th = theta_en(1.0);
+        let (mut a, mut b) = (montaje(1.0, th.signum()), montaje(1.0, th.signum()));
+        let (pa, pb) = (NewtonParams::default(), con_barrera(1.0));
+        assert!(pa.barrier.is_none());
+        let pinned = vec![false; 4];
+        let (mut wa, mut wb) = (NewtonWorkspace::default(), NewtonWorkspace::default());
+        let (ra, rb) = (
+            resolver(&mut a, 0.5, &pa, &mut wa, &pinned),
+            resolver(&mut b, 0.5, &pb, &mut wb, &pinned),
+        );
+        assert_eq!(a.state.positions, b.state.positions);
+        assert_eq!(a.state.velocities, b.state.velocities);
+        assert_eq!((ra.iters, ra.grad_inf), (rb.iters, rb.grad_inf));
+        assert_eq!((rb.barrier_pairs, rb.barrier_excluded, rb.pattern_rebuilds), (0, 0, 0));
+    }
+
+    /// Con un par a `d < d̂` la barrera lo REPELE: la distancia sube, la energía
+    /// total (Φ + barrera) baja y la muestra lo informa. Sin barrera el estado
+    /// (ya un mínimo de Φ) no se mueve: el efecto es de la barrera.
+    #[test]
+    fn un_par_dentro_de_dhat_reduce_la_energia_y_se_aleja_del_contacto() {
+        let pinned = vec![false; 4];
+        let mut sin = casi_cerrado(0.06);
+        let d0 = d_aristas(&sin.state.positions);
+        assert!(d0 < 0.1, "el par debe estar dentro de d̂ = 0.1: {d0}");
+        resolver(&mut sin, 0.5, &NewtonParams::default(), &mut ws_con_contactos(), &pinned);
+        assert!((d_aristas(&sin.state.positions) - d0).abs() < 1e-9, "sin barrera no se mueve");
+
+        let mut con = casi_cerrado(0.06);
+        let p = con_barrera(4.0);
+        let setup = BarrierSetup::new(&p.barrier.unwrap(), con.ccd.contact_gap, con.mat.k_stretch);
+        let total = |m: &Montaje, prev: &[f64]| {
+            let terms =
+                build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned, &FoldTargets::Uniform, 0.5);
+            let ctx = TermCtx { progress: 0.5, theta_prev: prev };
+            let mut barrera = BarrierContext::new(&m.mesh, setup, &m.state.bars);
+            barrera.begin_sample(&m.state.positions);
+            potential(&terms, &m.state.positions, &ctx) + barrera.energy(&m.state.positions)
+        };
+        let prev = vec![theta_en(PI - 0.06)];
+        let antes = total(&con, &prev);
+        let r = resolver(&mut con, 0.5, &p, &mut ws_con_contactos(), &pinned);
+        let despues = total(&con, &prev);
+        assert!(r.barrier_pairs >= 1, "{r:?}");
+        assert!(r.iters >= 1, "{r:?}");
+        assert!(
+            d_aristas(&con.state.positions) > d0 * 1.05,
+            "no se aleja: {d0} -> {}",
+            d_aristas(&con.state.positions)
+        );
+        assert!(despues < antes, "energía total {antes} -> {despues}");
+        assert!(con.state.positions.iter().all(|q| q.coords.iter().all(|c| c.is_finite())));
+    }
+
+    /// Guarda de factibilidad: un par que EMPIEZA a `d < 1e-3·d̂` se excluye de la
+    /// muestra y se cuenta; la muestra no produce inf ni NaN.
+    #[test]
+    fn un_par_que_empieza_por_debajo_del_suelo_se_excluye_y_se_cuenta() {
+        // δ = 1e-5 ⇒ d ≈ 8e-6 < suelo = 1e-3·0.1 = 1e-4.
+        let mut m = casi_cerrado(1e-5);
+        assert!(d_aristas(&m.state.positions) < 1e-4);
+        let r = resolver(&mut m, 0.5, &con_barrera(4.0), &mut ws_con_contactos(), &[false; 4]);
+        assert!(r.barrier_excluded >= 1, "{r:?}");
+        assert!(r.grad_inf.is_finite());
+        assert!(m.state.positions.iter().all(|q| q.coords.iter().all(|c| c.is_finite())));
+        assert!(m.state.velocities.iter().all(|v| v.iter().all(|c| c.is_finite())));
     }
 }
