@@ -1716,6 +1716,13 @@ pub struct FoldTrajectory {
 }
 
 impl FoldTrajectory {
+    /// Los fotogramas calculados hasta ahora (solo lectura): `frame_data()[k]` es la
+    /// forma en `progress = k / samples`. Los usa el calendario de objetivos
+    /// del Newton, que mide el diedro de cada bisagra sobre cada fotograma.
+    pub fn frame_data(&self) -> &[Vec<Point3<f64>>] {
+        &self.frames
+    }
+
     /// Escribe en `out` la forma correspondiente a `progress ∈ [0, 1]`,
     /// interpolando entre los dos fotogramas que lo rodean.
     ///

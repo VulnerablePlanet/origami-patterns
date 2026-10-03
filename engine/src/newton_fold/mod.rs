@@ -6,6 +6,7 @@ pub mod assembly;
 pub mod dihedral_hessian;
 pub mod energy;
 pub mod line_search;
+pub mod targets;
 
 use crate::ccd::{active_contacts, CcdParams, CollisionMesh};
 use crate::physics::{dihedral_angle, dihedral_toward, Hinge, HingeKind, Material, PhysicsState};
