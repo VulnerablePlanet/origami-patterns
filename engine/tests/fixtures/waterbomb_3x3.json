@@ -1,0 +1,795 @@
+{
+  "vertices": [
+    {
+      "position": [
+        0.0,
+        0.0
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.0,
+        0.29999999999969995
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.0,
+        0.6000000000003
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.0,
+        0.8999999999999999
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.15000000000029998,
+        0.15000000000029998
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.15000000000029998,
+        0.44999999999999996
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.15000000000029998,
+        0.7499999999996999
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.29999999999969995,
+        0.0
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.29999999999969995,
+        0.29999999999969995
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.29999999999969995,
+        0.6000000000003
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.29999999999969995,
+        0.8999999999999999
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.44999999999999996,
+        0.15000000000029998
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.44999999999999996,
+        0.44999999999999996
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.44999999999999996,
+        0.7499999999996999
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.6000000000003,
+        0.0
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.6000000000003,
+        0.29999999999969995
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.6000000000003,
+        0.6000000000003
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.6000000000003,
+        0.8999999999999999
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.7499999999996999,
+        0.15000000000029998
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.7499999999996999,
+        0.44999999999999996
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.7499999999996999,
+        0.7499999999996999
+      ],
+      "is_boundary": false
+    },
+    {
+      "position": [
+        0.8999999999999999,
+        0.0
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.8999999999999999,
+        0.29999999999969995
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.8999999999999999,
+        0.6000000000003
+      ],
+      "is_boundary": true
+    },
+    {
+      "position": [
+        0.8999999999999999,
+        0.8999999999999999
+      ],
+      "is_boundary": true
+    }
+  ],
+  "creases": [
+    {
+      "v0": 0,
+      "v1": 1,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 0,
+      "v1": 4,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 0,
+      "v1": 7,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 1,
+      "v1": 2,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 1,
+      "v1": 4,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 1,
+      "v1": 5,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 1,
+      "v1": 8,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 2,
+      "v1": 3,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 2,
+      "v1": 5,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 2,
+      "v1": 6,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 2,
+      "v1": 9,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 3,
+      "v1": 6,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 3,
+      "v1": 10,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 4,
+      "v1": 7,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 4,
+      "v1": 8,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 5,
+      "v1": 8,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 5,
+      "v1": 9,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 6,
+      "v1": 9,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 6,
+      "v1": 10,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 7,
+      "v1": 8,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 7,
+      "v1": 11,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 7,
+      "v1": 14,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 8,
+      "v1": 9,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 8,
+      "v1": 11,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 8,
+      "v1": 12,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 8,
+      "v1": 15,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 9,
+      "v1": 10,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 9,
+      "v1": 12,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 9,
+      "v1": 13,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 9,
+      "v1": 16,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 10,
+      "v1": 13,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 10,
+      "v1": 17,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 11,
+      "v1": 14,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 11,
+      "v1": 15,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 12,
+      "v1": 15,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 12,
+      "v1": 16,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 13,
+      "v1": 16,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 13,
+      "v1": 17,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 14,
+      "v1": 15,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 14,
+      "v1": 18,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 14,
+      "v1": 21,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 15,
+      "v1": 16,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 15,
+      "v1": 18,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 15,
+      "v1": 19,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 15,
+      "v1": 22,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 16,
+      "v1": 17,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 16,
+      "v1": 19,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 16,
+      "v1": 20,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 16,
+      "v1": 23,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 17,
+      "v1": 20,
+      "assignment": "Valley",
+      "target_fold_angle": 3.1101767270538954
+    },
+    {
+      "v0": 17,
+      "v1": 24,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 18,
+      "v1": 21,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 18,
+      "v1": 22,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 19,
+      "v1": 22,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 19,
+      "v1": 23,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 20,
+      "v1": 23,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 20,
+      "v1": 24,
+      "assignment": "Mountain",
+      "target_fold_angle": -3.1101767270538954
+    },
+    {
+      "v0": 21,
+      "v1": 22,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 22,
+      "v1": 23,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    },
+    {
+      "v0": 23,
+      "v1": 24,
+      "assignment": "Border",
+      "target_fold_angle": 0.0
+    }
+  ],
+  "faces": [
+    {
+      "vertices": [
+        0,
+        4,
+        1
+      ]
+    },
+    {
+      "vertices": [
+        0,
+        7,
+        4
+      ]
+    },
+    {
+      "vertices": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "vertices": [
+        1,
+        5,
+        2
+      ]
+    },
+    {
+      "vertices": [
+        1,
+        8,
+        5
+      ]
+    },
+    {
+      "vertices": [
+        2,
+        5,
+        9
+      ]
+    },
+    {
+      "vertices": [
+        2,
+        6,
+        3
+      ]
+    },
+    {
+      "vertices": [
+        2,
+        9,
+        6
+      ]
+    },
+    {
+      "vertices": [
+        3,
+        6,
+        10
+      ]
+    },
+    {
+      "vertices": [
+        4,
+        7,
+        8
+      ]
+    },
+    {
+      "vertices": [
+        5,
+        8,
+        9
+      ]
+    },
+    {
+      "vertices": [
+        6,
+        9,
+        10
+      ]
+    },
+    {
+      "vertices": [
+        7,
+        11,
+        8
+      ]
+    },
+    {
+      "vertices": [
+        7,
+        14,
+        11
+      ]
+    },
+    {
+      "vertices": [
+        8,
+        11,
+        15
+      ]
+    },
+    {
+      "vertices": [
+        8,
+        12,
+        9
+      ]
+    },
+    {
+      "vertices": [
+        8,
+        15,
+        12
+      ]
+    },
+    {
+      "vertices": [
+        9,
+        12,
+        16
+      ]
+    },
+    {
+      "vertices": [
+        9,
+        13,
+        10
+      ]
+    },
+    {
+      "vertices": [
+        9,
+        16,
+        13
+      ]
+    },
+    {
+      "vertices": [
+        10,
+        13,
+        17
+      ]
+    },
+    {
+      "vertices": [
+        11,
+        14,
+        15
+      ]
+    },
+    {
+      "vertices": [
+        12,
+        15,
+        16
+      ]
+    },
+    {
+      "vertices": [
+        13,
+        16,
+        17
+      ]
+    },
+    {
+      "vertices": [
+        14,
+        18,
+        15
+      ]
+    },
+    {
+      "vertices": [
+        14,
+        21,
+        18
+      ]
+    },
+    {
+      "vertices": [
+        15,
+        18,
+        22
+      ]
+    },
+    {
+      "vertices": [
+        15,
+        19,
+        16
+      ]
+    },
+    {
+      "vertices": [
+        15,
+        22,
+        19
+      ]
+    },
+    {
+      "vertices": [
+        16,
+        19,
+        23
+      ]
+    },
+    {
+      "vertices": [
+        16,
+        20,
+        17
+      ]
+    },
+    {
+      "vertices": [
+        16,
+        23,
+        20
+      ]
+    },
+    {
+      "vertices": [
+        17,
+        20,
+        24
+      ]
+    },
+    {
+      "vertices": [
+        18,
+        21,
+        22
+      ]
+    },
+    {
+      "vertices": [
+        19,
+        22,
+        23
+      ]
+    },
+    {
+      "vertices": [
+        20,
+        23,
+        24
+      ]
+    }
+  ]
+}
