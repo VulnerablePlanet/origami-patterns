@@ -17,7 +17,8 @@
 //! que el Newton sí garantiza hoy (regresión), para que mejorar el modelo de
 //! energía en el SDD siguiente se note y no se pueda empeorar sin querer.
 
-use engine::cp::CreasePattern;
+use engine::bar_hinge::reconstruct_positions;
+use engine::cp::{CreaseAssignment, CreasePattern};
 use engine::newton_fold::fold_fraction;
 use engine::physics::{max_bar_strain, Material, PhysicsParams, PhysicsSession, SolverKind};
 use nalgebra::Point3;
@@ -142,6 +143,33 @@ fn waterbomb_3x3_newton_fija_lo_que_garantiza_hoy() {
     let st = n.sesion.newton_stats;
     assert!(st.lm_samples <= 12, "LM explosivo: {st:?}");
     assert!(st.iters_max <= n.sesion.newton_params.max_iters);
+}
+
+// ---------------------------------------------------------------------------
+// F0 — la métrica a ±π
+// ---------------------------------------------------------------------------
+
+/// El ancla de la NEB (todas las creases a ±π con el signo del dibujo,
+/// `reconstruct_positions`) es un pliegue TOTALMENTE cerrado: su fracción tiene
+/// que ser 1.000. Antes de `dihedral_toward` daba 0.729 en el waterbomb 3×3
+/// porque a ±π exactos el signo de `atan2` es ruido (13 de 48 pliegues con el
+/// signo contrario al del objetivo y fracción 0 en cada uno).
+#[test]
+fn el_ancla_neb_del_waterbomb_3x3_cuenta_como_totalmente_plegada() {
+    let cp = CreasePattern::from_json_str(WATERBOMB_3X3).unwrap();
+    let s = sesion(WATERBOMB_3X3, SolverKind::Newton);
+    let objetivo: Vec<f64> = cp
+        .creases
+        .iter()
+        .map(|c| match c.assignment {
+            CreaseAssignment::Mountain => -std::f64::consts::PI,
+            CreaseAssignment::Valley => std::f64::consts::PI,
+            _ => 0.0,
+        })
+        .collect();
+    let ancla = reconstruct_positions(&cp, &objetivo);
+    let f = fold_fraction(&ancla, &s.hinges);
+    assert!((f - 1.0).abs() < 1e-9, "fraccion del ancla {f:.3} (antes de la correccion 0.729)");
 }
 
 // ---------------------------------------------------------------------------

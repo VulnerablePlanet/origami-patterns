@@ -8,7 +8,7 @@ pub mod energy;
 pub mod line_search;
 
 use crate::ccd::{active_contacts, CcdParams, CollisionMesh};
-use crate::physics::{dihedral_angle, Hinge, HingeKind, Material, PhysicsState};
+use crate::physics::{dihedral_angle, dihedral_toward, Hinge, HingeKind, Material, PhysicsState};
 use assembly::{AssemblyMap, HessianAssembler, PatternBuilder};
 use energy::{wrap_pi, BarTerm, EnergyTerm, HingeTerm, InertiaTerm, TermCtx};
 use faer::linalg::solvers::Solve;
@@ -135,7 +135,8 @@ pub(crate) fn unwrap_hinge_angles(x: &[Point3<f64>], hinges: &[Hinge], theta_pre
 }
 
 /// Fracción de plegado: media, sobre las bisagras `Fold` con `target_angle ≠ 0`,
-/// de `clamp(θ·sgn(t)/|t|, 0, 1)`. 0 si no hay ninguna.
+/// de `clamp(θ·sgn(t)/|t|, 0, 1)`. 0 si no hay ninguna. Con θ a menos de
+/// [`crate::physics::FOLD_CLOSED_EPS`] de ±π cuenta hacia el lado del objetivo.
 pub fn fold_fraction(pos: &[Point3<f64>], hinges: &[Hinge]) -> f64 {
     let (mut suma, mut n) = (0.0, 0usize);
     for h in hinges {
@@ -143,7 +144,9 @@ pub fn fold_fraction(pos: &[Point3<f64>], hinges: &[Hinge]) -> f64 {
         if h.kind != HingeKind::Fold || t == 0.0 || !t.is_finite() {
             continue;
         }
-        let theta = dihedral_angle(pos, h.i, h.j, h.flap_a, h.flap_b);
+        // A ±π el signo de `atan2` es ruido: se orienta hacia el del objetivo
+        // (`dihedral_toward`); un diedro a π−1e-3 del lado contrario NO se toca.
+        let theta = dihedral_toward(dihedral_angle(pos, h.i, h.j, h.flap_a, h.flap_b), t);
         suma += (theta / t).clamp(0.0, 1.0);
         n += 1;
     }
@@ -519,6 +522,31 @@ mod tests {
         ];
         assert!((fold_fraction(&x, &mezcla) - 0.75).abs() < 1e-12);
         assert_eq!(fold_fraction(&x, &[]), 0.0);
+    }
+
+    /// F0-2: a ±π el signo de `atan2` es ruido y la fracción debe ser 1.0 con
+    /// el objetivo de CUALQUIER signo (las 4 combinaciones objetivo/diedro).
+    /// Y el epsilon queda fijado por AMBOS lados: a π−1e-3 con signo contrario
+    /// es un cierre físico al revés y NO se enmascara.
+    #[test]
+    fn fold_fraction_en_pi_no_depende_del_signo_de_atan2() {
+        let objetivo = 0.99 * PI;
+        for phi in [PI, -PI] {
+            let x = dos_triangulos_en(phi);
+            for t in [objetivo, -objetivo] {
+                let f = fold_fraction(&x, &[bisagra(HingeKind::Fold, t)]);
+                assert!((f - 1.0).abs() < 1e-12, "phi={phi} t={t}: {f}");
+            }
+        }
+        // Ruido de 1e-12 respecto de π: sigue siendo «cerrado» hacia el objetivo.
+        let x = dos_triangulos_en(PI - 1e-12);
+        assert!((fold_fraction(&x, &[bisagra(HingeKind::Fold, -objetivo)]) - 1.0).abs() < 1e-12);
+        // Cierre físico al revés a ~1e-3 de π: sin atajo.
+        let x = dos_triangulos_en(PI - 1e-3);
+        let th = theta_en(PI - 1e-3);
+        assert!(th.abs() > 3.1, "el montaje debe dar un theta cercano a ±pi: {th}");
+        let contrario = -th.signum() * objetivo;
+        assert_eq!(fold_fraction(&x, &[bisagra(HingeKind::Fold, contrario)]), 0.0);
     }
 
     /// Mapa de 2 nodos (6 dof) con solo los bloques diagonales, de valor `diag`.
