@@ -287,7 +287,15 @@ impl<'a> BarrierContext<'a> {
     /// Energía total de la barrera en `x` (`+∞` si un par no excluido está a
     /// `d ≤ 0`: una prueba de Armijo que cruza el contacto se rechaza sola).
     pub fn energy(&self, x: &[Point3<f64>]) -> f64 {
-        self.active(x).iter().map(|p| pair_energy(p.kind, &p.points(x), p.rest, &self.setup)).sum()
+        self.energy_of(&self.active(x), x)
+    }
+
+    /// Energía de unos pares YA calculados para `x` (los de [`Self::active`]).
+    /// Es la misma suma, en el mismo orden, que [`Self::energy`]: BIT A BIT el
+    /// mismo valor, sin repetir la fase amplia. El solver la usa para `Φ(x)` al
+    /// empezar cada iteración, donde los pares de `x` ya están en la mano.
+    pub fn energy_of(&self, pares: &[ActivePair], x: &[Point3<f64>]) -> f64 {
+        pares.iter().map(|p| pair_energy(p.kind, &p.points(x), p.rest, &self.setup)).sum()
     }
 
     /// Gradiente y Hessiano PSD de cada par. Los pares con algo no finito se

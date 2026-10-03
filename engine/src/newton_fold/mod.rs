@@ -50,6 +50,13 @@ pub struct NewtonParams {
     /// apagada: el solver es BIT A BIT el de siempre (la CCD sigue siendo la
     /// única garantía de no penetración, y solo frena).
     pub barrier: Option<BarrierParams>,
+    /// Muestra de IMAGEN DE BANDA (la NEB): solo importan las posiciones. Se
+    /// omiten el gradiente final del informe (con la barrera es otra evaluación
+    /// completa de derivadas por par) y la anulación de velocidades por
+    /// contacto, que la NEB descarta. Las posiciones son BIT A BIT las mismas;
+    /// `SampleReport::grad_inf` queda en el último valor del bucle. Medido en el
+    /// 3×3: ese final era el 12 % del tiempo de la relajación Newton.
+    pub band_image: bool,
 }
 
 impl Default for NewtonParams {
@@ -65,6 +72,7 @@ impl Default for NewtonParams {
             lm_mu0: 1e-6,
             lm_max: 4,
             barrier: None,
+            band_image: false,
         }
     }
 }
@@ -103,8 +111,14 @@ pub struct NewtonTimers {
     pub patron_simbolico: std::time::Duration,
     /// Gradiente de los términos.
     pub gradiente: std::time::Duration,
-    /// Barrera: pares activos, derivadas y su gradiente/Hessiano/energía.
-    pub barrera: std::time::Duration,
+    /// Barrera: pares activos (fase amplia + filtro, `begin_sample` incluido).
+    pub barrera_activos: std::time::Duration,
+    /// Barrera: derivadas por par (Jet), su gradiente y su Hessiano.
+    pub barrera_derivadas: std::time::Duration,
+    /// Barrera: energía en la búsqueda lineal (recalcula los pares activos).
+    pub barrera_energia: std::time::Duration,
+    /// Clonado del símbolo de Cholesky y del patrón al empezar la muestra.
+    pub clon_simbolico: std::time::Duration,
     /// ENSAMBLADO del Hessiano de los términos (sin la barrera).
     pub hessiano: std::time::Duration,
     /// Factorización de Cholesky numérica (incluye reintentos con LM).
@@ -127,7 +141,10 @@ impl NewtonTimers {
         self.terminos
             + self.patron_simbolico
             + self.gradiente
-            + self.barrera
+            + self.barrera_activos
+            + self.barrera_derivadas
+            + self.barrera_energia
+            + self.clon_simbolico
             + self.hessiano
             + self.factorizacion
             + self.resolucion
@@ -448,10 +465,12 @@ pub fn solve_sample(
         construir_patron(&terms, n, ws);
         toc(c, &mut t.patron_simbolico);
     }
+    let c = tic(on);
     let (mut sym, mut pat) = (
         ws.symbolic.clone().expect("símbolo recién construido"),
         ws.pattern.clone().expect("patrón recién construido"),
     );
+    toc(c, &mut t.clon_simbolico);
 
     // Barrera (None = nada de lo que sigue se ejecuta: el solver es el de siempre).
     let mut barrera = p.barrier.map(|bp| {
@@ -464,7 +483,7 @@ pub fn solve_sample(
     if let Some(b) = barrera.as_mut() {
         let c = tic(on);
         report.barrier_excluded = b.begin_sample(&state.positions);
-        toc(c, &mut t.barrera);
+        toc(c, &mut t.barrera_activos);
     }
 
     // Longitud característica (barra media) y tolerancias absolutas.
@@ -495,18 +514,20 @@ pub fn solve_sample(
         let mut g = gradient(&terms, &x, &ctx);
         toc(c, &mut t.gradiente);
         // Barrera: pares dentro de d̂ EN ESTE x (se recalculan cada iteración).
-        let c = tic(on);
-        let evals = match &barrera {
+        let (evals, pares) = match &barrera {
             Some(b) => {
+                let c = tic(on);
                 let pares = b.active(&x);
+                toc(c, &mut t.barrera_activos);
                 report.barrier_pairs = report.barrier_pairs.max(pares.len());
+                let c = tic(on);
                 let evals = b.derivatives(&pares, &x);
                 BarrierContext::add_gradient(&evals, &mut g);
-                evals
+                toc(c, &mut t.barrera_derivadas);
+                (evals, pares)
             }
-            None => Vec::new(),
+            None => (Vec::new(), Vec::new()),
         };
-        toc(c, &mut t.barrera);
         // Patrón CRECIENTE: si algún par acopla nodos fuera del patrón se amplía con
         // la unión acumulada y se rehace el símbolo (re-análisis simbólico). Solo
         // ocurre cuando un par NUEVO aparece; el resto del recorrido lo reutiliza.
@@ -531,7 +552,7 @@ pub fn solve_sample(
             toc(c, &mut t.hessiano);
             let c = tic(on);
             BarrierContext::add_hessian(&evals, &mut h);
-            toc(c, &mut t.barrera);
+            toc(c, &mut t.barrera_derivadas);
         }
         ws.slots.apply_dirichlet(&mut values, &mut g, pinned);
         report.grad_inf = norma_inf(&g);
@@ -562,7 +583,21 @@ pub fn solve_sample(
                 None => e,
             }
         };
-        let phi0 = phi(&x);
+        // Φ(x): los pares de `x` ya están calculados, no se repite la fase amplia.
+        let phi0 = {
+            let c = tic(on);
+            let e = potential(&terms, &x, &ctx);
+            toc(c, &mut t.busqueda_phi);
+            match &barrera {
+                Some(b) => {
+                    let c = tic(on);
+                    let v = e + b.energy_of(&pares, &x);
+                    toc(c, &mut t.barrera_energia);
+                    v
+                }
+                None => e,
+            }
+        };
 
         // Newton puro primero; LM (μ ×10) solo si el Cholesky o Armijo fallan.
         let mut aceptado: Option<(Vec<Vector3<f64>>, f64)> = None;
@@ -603,7 +638,7 @@ pub fn solve_sample(
                 t.busqueda_ccd += total.saturating_sub(evaluaciones);
             }
             t.busqueda_phi += phi_t.take();
-            t.barrera += phi_b.take();
+            t.barrera_energia += phi_b.take();
             report.toi_limited |= ls.toi_limited;
             match ls.outcome {
                 LineSearchOutcome::Step { alpha } => {
@@ -635,7 +670,9 @@ pub fn solve_sample(
 
     // Gradiente final (el del bucle es el de la iteración anterior).
     let c_cola = tic(on);
-    {
+    if p.band_image {
+        state.positions = x;
+    } else {
         let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
         let mut g = gradient(&terms, &x, &ctx);
         if let Some(b) = &barrera {
@@ -648,17 +685,17 @@ pub fn solve_sample(
             }
         }
         report.grad_inf = norma_inf(&g);
-    }
 
-    // Velocidades por diferencias: `v = (x₁ − x₀)/h`; nulas en los fijos y en los
-    // nodos de contacto (parada inelástica LOCAL, como `advance_with_ccd`).
-    for i in 0..n {
-        state.velocities[i] = if pinned[i] { Vector3::zeros() } else { (x[i] - x0[i]) / p.h };
-    }
-    state.positions = x;
-    for c in active_contacts(mesh, &state.positions, ccd.contact_gap) {
-        for v in c.nodes {
-            state.velocities[v] = Vector3::zeros();
+        // Velocidades por diferencias: `v = (x₁ − x₀)/h`; nulas en los fijos y en
+        // los nodos de contacto (parada inelástica LOCAL, como `advance_with_ccd`).
+        for i in 0..n {
+            state.velocities[i] = if pinned[i] { Vector3::zeros() } else { (x[i] - x0[i]) / p.h };
+        }
+        state.positions = x;
+        for c in active_contacts(mesh, &state.positions, ccd.contact_gap) {
+            for v in c.nodes {
+                state.velocities[v] = Vector3::zeros();
+            }
         }
     }
     toc(c_cola, &mut t.cola);
@@ -668,7 +705,10 @@ pub fn solve_sample(
         acc.terminos += t.terminos;
         acc.patron_simbolico += t.patron_simbolico;
         acc.gradiente += t.gradiente;
-        acc.barrera += t.barrera;
+        acc.barrera_activos += t.barrera_activos;
+        acc.barrera_derivadas += t.barrera_derivadas;
+        acc.barrera_energia += t.barrera_energia;
+        acc.clon_simbolico += t.clon_simbolico;
         acc.hessiano += t.hessiano;
         acc.factorizacion += t.factorizacion;
         acc.resolucion += t.resolucion;
@@ -1178,6 +1218,49 @@ mod tests {
         assert_eq!(a.state.velocities, b.state.velocities);
         assert_eq!((ra.iters, ra.grad_inf), (rb.iters, rb.grad_inf));
         assert_eq!((rb.barrier_pairs, rb.barrier_excluded, rb.pattern_rebuilds), (0, 0, 0));
+    }
+
+    /// `energy_of(active(x))` es BIT A BIT `energy(x)`: el solver puede reutilizar
+    /// los pares de la iteración para `Φ(x)` sin cambiar un solo bit.
+    #[test]
+    fn energy_of_los_pares_activos_es_la_energia_a_secas() {
+        let m = casi_cerrado(0.06);
+        let p = con_barrera(4.0);
+        let setup = BarrierSetup::new(&p.barrier.unwrap(), m.ccd.contact_gap, m.mat.k_stretch);
+        let mut b = BarrierContext::new(&m.mesh, setup, &m.state.bars);
+        b.begin_sample(&m.state.positions);
+        let x = &m.state.positions;
+        let pares = b.active(x);
+        assert!(!pares.is_empty(), "el montaje debe tener un par dentro de d̂");
+        assert_eq!(b.energy_of(&pares, x).to_bits(), b.energy(x).to_bits());
+        // Y contra una suma INDEPENDIENTE (no pasa por `energy_of`).
+        let aparte: f64 = pares
+            .iter()
+            .map(|q| {
+                let pts: [Point3<f64>; 4] = std::array::from_fn(|k| x[q.nodes[k]]);
+                barrier::pair_energy(q.kind, &pts, q.rest, &setup)
+            })
+            .sum();
+        assert_eq!(b.energy_of(&pares, x).to_bits(), aparte.to_bits());
+    }
+
+    /// El modo `band_image` solo omite el informe final y las velocidades: las
+    /// POSICIONES y las iteraciones son bit a bit las de siempre, con barrera.
+    #[test]
+    fn band_image_conserva_las_posiciones_bit_a_bit() {
+        let pinned = vec![false; 4];
+        let normal = con_barrera(4.0);
+        let banda = NewtonParams { band_image: true, ..normal };
+        let (mut a, mut b) = (casi_cerrado(0.06), casi_cerrado(0.06));
+        let ra = resolver(&mut a, 0.5, &normal, &mut ws_con_contactos(), &pinned);
+        let rb = resolver(&mut b, 0.5, &banda, &mut ws_con_contactos(), &pinned);
+        for (u, v) in a.state.positions.iter().zip(&b.state.positions) {
+            for k in 0..3 {
+                assert_eq!(u[k].to_bits(), v[k].to_bits());
+            }
+        }
+        assert_eq!((ra.iters, ra.barrier_pairs), (rb.iters, rb.barrier_pairs));
+        assert!(ra.iters >= 1);
     }
 
     /// Con un par a `d < d̂` la barrera lo REPELE: la distancia sube, la energía

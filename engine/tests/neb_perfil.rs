@@ -52,7 +52,10 @@ fn muestra_del_perfil(p: &BandProfile, total: Duration, newton: bool) {
         fila("  newton: terminos (build_terms)", n.terminos, total);
         fila("  newton: patron + analisis simbolico", n.patron_simbolico, total);
         fila("  newton: gradiente", n.gradiente, total);
-        fila("  newton: barrera (pares, derivadas, energia)", n.barrera, total);
+        fila("  newton: barrera, pares activos (fase amplia)", n.barrera_activos, total);
+        fila("  newton: barrera, derivadas por par (Jet) + ensamblado", n.barrera_derivadas, total);
+        fila("  newton: barrera, energia en la busqueda lineal", n.barrera_energia, total);
+        fila("  newton: clon del simbolo y del patron", n.clon_simbolico, total);
         fila("  newton: ensamblado del Hessiano", n.hessiano, total);
         fila("  newton: factorizacion Cholesky", n.factorizacion, total);
         fila("  newton: resolucion triangular", n.resolucion, total);
@@ -118,8 +121,12 @@ fn perfil_neb() {
     sesion.band_profile = Some(BandProfile::default());
     assert!(sesion.begin_refinement(&cp), "la NEB debe arrancar");
     let t0 = Instant::now();
+    // Un `step` = una imagen: se cronometra cada una para el coste POR MUESTRA.
+    let mut ms = Vec::new();
     while sesion.is_refining() {
+        let t = Instant::now();
         sesion.step();
+        ms.push(1e3 * s(t.elapsed()));
     }
     let total = t0.elapsed();
     let p = sesion.band_profile.expect("perfil");
@@ -154,6 +161,22 @@ fn perfil_neb() {
         "[calidad] {pico} | extremo fraccion {:.4} estirado {:.4} % | penetraciones en la banda {pen}",
         fold_fraction(ultima, &sesion.hinges),
         max_bar_strain(ultima, &sesion.state.bars) * 100.0
+    );
+    let por_pasada = MUESTRAS - 2;
+    let media = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+    let mut ord = ms.clone();
+    ord.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let q = |f: f64| ord[((ord.len() - 1) as f64 * f) as usize];
+    let n2 = (2 * por_pasada).min(ms.len());
+    println!(
+        "[ms/imagen] n {} | media {:.3} | p50 {:.3} | p95 {:.3} | max {:.3} | media 1as 2 pasadas {:.3} | media resto {:.3}",
+        ms.len(),
+        media(&ms),
+        q(0.5),
+        q(0.95),
+        q(1.0),
+        media(&ms[..n2]),
+        media(&ms[n2..])
     );
     let st = sesion.band_newton_stats;
     if newton {

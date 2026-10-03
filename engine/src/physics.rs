@@ -2435,6 +2435,8 @@ impl PhysicsSession {
                 let params = crate::newton_fold::NewtonParams {
                     inertia_carry: 0.0,
                     barrier: Some(barrera),
+                    band_image: true,
+                    grad_tol: BAND_GRAD_TOL,
                     ..self.newton_params
                 };
                 ws.theta_prev.clear();
@@ -3159,6 +3161,21 @@ pub fn max_bar_strain(positions: &[Point3<f64>], bars: &[Bar]) -> f64 {
 /// Ojo con lo que significa cruzarlo: que la forma en pantalla no es isométrica,
 /// NO que el patrón sea imposible. Ver [`PhysicsSession::fold_distortion`].
 pub const DISTORTION_WARNING: f64 = 0.02;
+
+/// Tolerancia del gradiente del Newton de la banda ([`BandRelaxer::Newton`]),
+/// relativa a `k_stretch·L` como `NewtonParams::grad_tol`.
+///
+/// Cada imagen se relaja de nuevo en cada una de las decenas o cientos de
+/// pasadas de la NEB: resolverla a `1e-8` es sobre-resolver un punto fijo que se
+/// vuelve a mover en la pasada siguiente. Medido (3×3, celda d4/k0.1, 2026-10-03,
+/// `engine/tests/neb_perfil.rs`): de `1e-8` a `1e-3` el pico (16.757 % → 9.241 %),
+/// el extremo (0.00 %), las penetraciones (0) y el desenlace NO cambian, y el
+/// tiempo baja de 2.79 s a 1.43 s (iteraciones de Newton 19470 → 3723). Se fija
+/// en `1e-6` —tres órdenes de magnitud por debajo de donde se mira (un
+/// residuo de fuerza de 1e-6 veces la de una barra estirada su propia
+/// longitud, ~1e-4 % de estirado)— por prudencia, no por haber hallado el
+/// límite: 2.20 s (−21 %).
+const BAND_GRAD_TOL: f64 = 1e-6;
 
 /// Barridos de proyección por cada visita a una imagen de la banda, y pasadas
 /// completas sobre la banda entera. Ver [`BandRefine`].
@@ -3935,5 +3952,64 @@ mod tests {
         let despues = max_bar_strain(&x, &s.state.bars);
         assert!(despues < antes, "el estirado debia bajar: {antes} -> {despues}");
         assert!(inf.iters >= 1, "debio iterar: {inf:?}");
+    }
+
+    /// La tolerancia de banda (`BAND_GRAD_TOL`) no empeora la imagen frente a la
+    /// del solver (`1e-8`): el estirado resultante difiere menos de 1e-4 (0.01 %)
+    /// y no necesita más iteraciones.
+    #[test]
+    fn la_tolerancia_de_banda_no_empeora_la_imagen() {
+        let cp = CreasePattern::from_json_str(include_str!("../tests/fixtures/waterbomb_3x3.json"))
+            .unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        s.precompute_trajectory(120);
+        let imagen = s.trajectory.as_ref().unwrap().frame_data()[100].clone();
+        let bending: Vec<Hinge> =
+            s.hinges.iter().filter(|h| h.kind == HingeKind::Bending).cloned().collect();
+        let barrera =
+            crate::newton_fold::BarrierParams { dhat_over_gap: 4.0, kappa_over_kstretch: 1.0 };
+        s.band_relaxer = BandRelaxer::Newton(barrera);
+        let (x_banda, inf_banda) =
+            s.relax_band_image(&imagen, &bending, &mut Default::default(), None);
+        let inf_banda = inf_banda.unwrap();
+
+        // La misma imagen con la tolerancia estricta del solver.
+        let mut est = PhysicsState {
+            positions: imagen.clone(),
+            velocities: vec![Vector3::zeros(); s.state.masses.len()],
+            masses: s.state.masses.clone(),
+            bars: s.state.bars.clone(),
+        };
+        let estricta = crate::newton_fold::NewtonParams {
+            inertia_carry: 0.0,
+            barrier: Some(barrera),
+            band_image: true,
+            ..s.newton_params
+        };
+        assert!(estricta.grad_tol < BAND_GRAD_TOL);
+        let inf_estricta = crate::newton_fold::solve_sample(
+            &mut est,
+            &bending,
+            &s.material,
+            &s.mesh,
+            &s.ccd,
+            s.safety,
+            &s.pinned,
+            0.0,
+            &estricta,
+            &crate::newton_fold::targets::FoldTargets::Uniform,
+            &mut Default::default(),
+        );
+        let (a, b) = (
+            max_bar_strain(&x_banda, &s.state.bars),
+            max_bar_strain(&est.positions, &s.state.bars),
+        );
+        assert!((a - b).abs() < 1e-4, "estirado de banda {a} vs estricto {b}");
+        assert!(inf_banda.iters <= inf_estricta.iters, "{inf_banda:?} vs {inf_estricta:?}");
     }
 }
