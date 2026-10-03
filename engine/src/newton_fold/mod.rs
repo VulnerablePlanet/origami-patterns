@@ -364,7 +364,7 @@ pub fn solve_sample(
     if ws.symbolic.is_none() || ws.slots.n_dofs() != 3 * n {
         construir_patron(&terms, n, ws);
     }
-    let (sym, pat) = (
+    let (mut sym, mut pat) = (
         ws.symbolic.clone().expect("símbolo recién construido"),
         ws.pattern.clone().expect("patrón recién construido"),
     );
@@ -402,7 +402,9 @@ pub fn solve_sample(
     let mut values = vec![0.0; ws.slots.nnz()];
 
     for _ in 0..p.max_iters {
-        let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
+        // Copia local: `ctx` no puede tomar prestado `ws` mientras el patrón crece.
+        let theta_iter = ws.theta_prev.clone();
+        let ctx = TermCtx { progress, theta_prev: &theta_iter };
         let mut g = gradient(&terms, &x, &ctx);
         // Barrera: pares dentro de d̂ EN ESTE x (se recalculan cada iteración).
         let evals = match &barrera {
@@ -415,6 +417,18 @@ pub fn solve_sample(
             }
             None => Vec::new(),
         };
+        // Patrón CRECIENTE: si algún par acopla nodos fuera del patrón se amplía con
+        // la unión acumulada y se rehace el símbolo (re-análisis simbólico). Solo
+        // ocurre cuando un par NUEVO aparece; el resto del recorrido lo reutiliza.
+        let falta = BarrierContext::missing_blocks(&evals, &ws.slots);
+        if !falta.is_empty() {
+            ws.contact_blocks.extend(falta);
+            construir_patron(&terms, n, ws);
+            sym = ws.symbolic.clone().expect("símbolo recién construido");
+            pat = ws.pattern.clone().expect("patrón recién construido");
+            values = vec![0.0; ws.slots.nnz()];
+            report.pattern_rebuilds += 1;
+        }
         values.fill(0.0);
         {
             let mut h = HessianAssembler::sparse(&ws.slots, &mut values);
@@ -1045,5 +1059,70 @@ mod tests {
         assert!(r.grad_inf.is_finite());
         assert!(m.state.positions.iter().all(|q| q.coords.iter().all(|c| c.is_finite())));
         assert!(m.state.velocities.iter().all(|v| v.iter().all(|c| c.is_finite())));
+    }
+
+    /// Dos papeles INDEPENDIENTES (sin ningún elemento que acople sus nodos), el
+    /// de arriba a altura `h` sobre el de abajo, que queda fijo.
+    fn dos_papeles_apilados(h: f64) -> (Montaje, Vec<bool>) {
+        let v = |x: f64, y: f64| Vertex { position: Point2::new(x, y), is_boundary: true };
+        let cp = CreasePattern {
+            vertices: vec![
+                v(0.0, 0.0),
+                v(2.0, 0.0),
+                v(0.0, 2.0),
+                v(0.2, 0.2),
+                v(1.2, 0.2),
+                v(0.2, 1.2),
+            ],
+            creases: vec![],
+            faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
+        };
+        let mut state = PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).unwrap();
+        for p in state.positions.iter_mut().skip(3) {
+            p.z = h;
+        }
+        let m = Montaje {
+            state,
+            hinges: vec![],
+            mesh: crate::ccd::collision_mesh(&cp),
+            ccd: CcdParams { contact_gap: 0.025, ..CcdParams::default() },
+            mat: Material::default(),
+        };
+        (m, vec![true, true, true, false, false, false])
+    }
+
+    /// El patrón CRECE con los contactos: un par entre nodos que ningún elemento
+    /// acopla (los dos papeles) no hace pánico, la muestra converge, el papel de
+    /// arriba se separa y las reconstrucciones están acotadas. En la muestra
+    /// siguiente, con el patrón ya ampliado, no hace falta ninguna.
+    #[test]
+    fn el_patron_crece_con_los_contactos_sin_panico() {
+        let (mut m, pinned) = dos_papeles_apilados(0.05);
+        let p = con_barrera(4.0);
+        let mut ws = NewtonWorkspace::default();
+        let z0 = m.state.positions[3].z;
+        let r = resolver(&mut m, 0.0, &p, &mut ws, &pinned);
+        assert!(r.barrier_pairs >= 1, "{r:?}");
+        assert!(r.pattern_rebuilds >= 1 && r.pattern_rebuilds <= 3, "{r:?}");
+        assert!(r.iters >= 1 && r.grad_inf.is_finite(), "{r:?}");
+        assert!(m.state.positions[3].z > z0, "el papel de arriba debe separarse");
+        assert!(ws.contact_blocks.iter().any(|&(a, b)| a >= 3 && b < 3), "bloques entre papeles");
+        // La unión solo crece y se conserva: la siguiente muestra no reconstruye.
+        let bloques = ws.contact_blocks.len();
+        let r2 = resolver(&mut m, 0.0, &p, &mut ws, &pinned);
+        assert_eq!(r2.pattern_rebuilds, 0, "{r2:?}");
+        assert!(ws.contact_blocks.len() >= bloques);
+        // Los papeles siguen sin atravesarse.
+        assert!(!crate::ccd::self_intersects(&m.mesh, &m.state.positions));
+    }
+
+    /// Sin barrera el patrón NO se toca (ni se reconstruye) aunque haya contactos.
+    #[test]
+    fn sin_barrera_el_patron_no_crece() {
+        let (mut m, pinned) = dos_papeles_apilados(0.05);
+        let mut ws = NewtonWorkspace::default();
+        let r = resolver(&mut m, 0.0, &NewtonParams::default(), &mut ws, &pinned);
+        assert_eq!((r.barrier_pairs, r.barrier_excluded, r.pattern_rebuilds), (0, 0, 0));
+        assert!(ws.contact_blocks.is_empty());
     }
 }
