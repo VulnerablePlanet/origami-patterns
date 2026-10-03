@@ -97,7 +97,7 @@ pub(crate) fn wrap_pi(a: f64) -> f64 {
 /// Bisagra `½ k (θ_u − θ*)²`, con `θ_u` el diedro DESENVUELTO respecto de
 /// `ctx.theta_prev[idx]` y `θ*` el objetivo de la bisagra (`Fold`: el mismo
 /// empuje dirigido que el XPBD; `Bending`: su ángulo de reposo).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HingeTerm {
     /// Índice de la bisagra (para `ctx.theta_prev`).
     pub idx: usize,

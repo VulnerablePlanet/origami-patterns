@@ -3,10 +3,12 @@
 
 use engine::cp::CreasePattern;
 use engine::newton_fold::fold_fraction;
+use engine::newton_fold::targets::{FoldTargets, ScheduleError, TargetSchedule};
 use engine::physics::{Material, PhysicsParams, PhysicsSession, SolverKind};
 use nalgebra::Point3;
 
 const NON_RIGID: &str = include_str!("fixtures/non_rigid.json");
+const MIURA_4X4: &str = include_str!("fixtures/miura_4x4.json");
 
 /// Sesión lista para plegar y con el recorrido ya construido a `samples`
 /// muestras por el camino de física, con el solver que se pida.
@@ -296,4 +298,155 @@ fn coste_del_newton() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// F1 — calendario de objetivos en la sesión (cambio `modelo-energia-plegado`)
+// ---------------------------------------------------------------------------
+
+/// Sesión Miura 4×4 recién creada: trae el camino RÍGIDO como recorrido, del
+/// que sale el calendario.
+fn miura() -> PhysicsSession {
+    let cp = CreasePattern::from_json_str(MIURA_4X4).unwrap();
+    PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+        .unwrap()
+}
+
+/// Fotogramas del recorrido de una sesión, muestreado a `samples + 1` puntos.
+fn fotogramas(s: &PhysicsSession, samples: usize) -> Vec<Vec<Point3<f64>>> {
+    let t = s.trajectory.as_ref().expect("hay recorrido");
+    let mut out = vec![Point3::origin(); s.state.positions.len()];
+    (0..=samples)
+        .map(|k| {
+            t.write_into(k as f64 / samples as f64, &mut out);
+            out.clone()
+        })
+        .collect()
+}
+
+/// Un calendario de UNA bisagra (no es el de ningún patrón real).
+fn calendario_ajeno() -> TargetSchedule {
+    use engine::physics::{Hinge, HingeKind};
+    let (c, s) = (1.0f64.cos(), 1.0f64.sin());
+    let f = |phi: (f64, f64)| {
+        vec![
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.2, 0.0, 0.0),
+            Point3::new(0.7, 0.9, 0.0),
+            Point3::new(0.6, -0.9 * phi.0, 0.9 * phi.1),
+        ]
+    };
+    let h = Hinge {
+        i: 0,
+        j: 1,
+        flap_a: 2,
+        flap_b: 3,
+        rest_angle: 3.0,
+        target_angle: 3.0,
+        kind: HingeKind::Fold,
+    };
+    TargetSchedule::from_frames(&[f((1.0, 0.0)), f((c, s))], &[h]).unwrap_or_else(|_| {
+        // El signo del diedro depende del convenio: con el contrario, el objetivo también.
+        TargetSchedule::from_frames(
+            &[f((1.0, 0.0)), f((c, s))],
+            &[Hinge { target_angle: -3.0, ..h }],
+        )
+        .unwrap()
+    })
+}
+
+/// GARANTIZA: el calendario por defecto es `Uniform`, y fijar uno de otro número
+/// de bisagras se rechaza SIN cambiar nada.
+#[test]
+fn set_fold_targets_valida_el_numero_de_bisagras() {
+    let mut s = miura();
+    assert_eq!(s.fold_targets, FoldTargets::Uniform);
+    let ajeno = calendario_ajeno();
+    assert_ne!(ajeno.n_hinges(), s.hinges.len());
+    let e = s.set_fold_targets(FoldTargets::Schedule(ajeno)).unwrap_err();
+    assert!(matches!(e, ScheduleError::HingeCount { got: 1, .. }), "{e:?}");
+    assert_eq!(s.fold_targets, FoldTargets::Uniform, "un rechazo no cambia el estado");
+    // Uniform siempre vale; un calendario del tamaño justo también.
+    s.set_fold_targets(FoldTargets::Uniform).unwrap();
+    let sch = s.fold_targets_from_trajectory().expect("hay recorrido").expect("valida");
+    s.set_fold_targets(FoldTargets::Schedule(sch.clone())).unwrap();
+    assert_eq!(s.fold_targets, FoldTargets::Schedule(sch));
+}
+
+/// GARANTIZA: sin recorrido no hay calendario; y `adopt_...` degrada a
+/// `Uniform` (sin pánico) cuando el recorrido no vale.
+#[test]
+fn si_el_recorrido_no_valida_se_degrada_a_uniforme() {
+    let cp = CreasePattern::from_json_str(NON_RIGID).unwrap();
+    let mut s =
+        PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+            .unwrap();
+    // `non_rigid` no tiene camino rígido: el recorrido es de física y empieza
+    // con UN fotograma (el plano); un calendario necesita al menos dos.
+    s.fold_targets = FoldTargets::Schedule(calendario_ajeno());
+    let e = s.adopt_fold_targets_from_trajectory().unwrap_err();
+    assert!(matches!(e, ScheduleError::TooFewFrames { got: 1 }), "{e:?}");
+    assert_eq!(s.fold_targets, FoldTargets::Uniform, "un calendario inválido se degrada");
+    s.solver = SolverKind::Newton;
+    s.precompute_trajectory(6);
+    let frames = fotogramas(&s, 6);
+    assert!(frames.iter().flatten().all(|p| p.coords.iter().all(|c| c.is_finite())));
+}
+
+/// GARANTIZA: un calendario AJENO metido a mano en el campo (saltándose el
+/// setter) no rompe el Newton ni lo cambia: la sesión sigue con objetivo
+/// uniforme, idéntica bit a bit y sin NaN.
+#[test]
+fn un_calendario_ajeno_no_se_aplica_en_el_newton() {
+    let corre = |ft: FoldTargets| {
+        let mut s = miura();
+        s.solver = SolverKind::Newton;
+        s.fold_targets = ft;
+        s.precompute_trajectory(8);
+        fotogramas(&s, 8)
+    };
+    let uniforme = corre(FoldTargets::Uniform);
+    let ajeno = corre(FoldTargets::Schedule(calendario_ajeno()));
+    assert!(ajeno.iter().flatten().all(|p| p.coords.iter().all(|c| c.is_finite())));
+    assert_eq!(huella(&uniforme), huella(&ajeno));
+}
+
+/// GARANTIZA (P1): con un calendario puesto, el XPBD sigue IDÉNTICO bit a bit
+/// (el calendario solo se lee en la rama Newton de `relax_sample`), y
+/// `begin_trajectory` no lo resetea.
+#[test]
+fn xpbd_con_calendario_puesto_es_bit_a_bit_el_mismo() {
+    let corre = |con_calendario: bool| {
+        let mut s = miura();
+        if con_calendario {
+            let sch = s.fold_targets_from_trajectory().unwrap().unwrap();
+            s.set_fold_targets(FoldTargets::Schedule(sch)).unwrap();
+        }
+        s.solver = SolverKind::Xpbd;
+        s.precompute_trajectory(10);
+        if con_calendario {
+            assert!(matches!(s.fold_targets, FoldTargets::Schedule(_)), "no se resetea");
+        }
+        fotogramas(&s, 10)
+    };
+    assert_eq!(huella(&corre(false)), huella(&corre(true)));
+}
+
+/// GARANTIZA: con `Newton`, un calendario del camino rígido CAMBIA el recorrido
+/// (si no, no estaría leyéndose) y lo deja finito.
+#[test]
+fn newton_con_calendario_cambia_el_recorrido_y_es_finito() {
+    let corre = |con_calendario: bool| {
+        let mut s = miura();
+        if con_calendario {
+            let sch = s.fold_targets_from_trajectory().unwrap().unwrap();
+            s.set_fold_targets(FoldTargets::Schedule(sch)).unwrap();
+        }
+        s.solver = SolverKind::Newton;
+        s.precompute_trajectory(10);
+        fotogramas(&s, 10)
+    };
+    let (uni, cal) = (corre(false), corre(true));
+    assert!(cal.iter().flatten().all(|p| p.coords.iter().all(|c| c.is_finite())));
+    assert_ne!(huella(&uni), huella(&cal), "el calendario no se está leyendo");
 }

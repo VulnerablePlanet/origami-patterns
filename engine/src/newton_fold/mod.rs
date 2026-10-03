@@ -18,6 +18,7 @@ use faer::sparse::{SparseColMatRef, SymbolicSparseColMat};
 use faer::{Mat, Side};
 use line_search::{armijo_toi, LineSearchOutcome};
 use nalgebra::{Point3, Vector3};
+use targets::FoldTargets;
 
 /// Parámetros del solver (ver el diseño). Los valores por defecto son los
 /// INICIALES de la calibración (`h = 8/60` = `RELAX_PER_ADVANCE·dt`, `γ = 0.2`),
@@ -212,6 +213,28 @@ fn factor_con_mu(
     Llt::try_new_with_symbolic(sym.clone(), mat, Side::Lower).ok()
 }
 
+/// Término de la bisagra `idx`. Con `Uniform` es `HingeTerm::new` tal cual. Con
+/// un calendario, las bisagras `Fold` toman su objetivo del calendario al mando
+/// `progress` y su `k` sube ×[`targets::SCHEDULE_K_FOLD_SCALE`]; las `Bending`
+/// no cambian. Un calendario de OTRO número de bisagras no se aplica (el
+/// recorrido sigue con objetivo uniforme: nunca se indexa fuera).
+pub(crate) fn hinge_term(
+    idx: usize,
+    h: &Hinge,
+    mat: &Material,
+    targets: &FoldTargets,
+    progress: f64,
+) -> HingeTerm {
+    let mut t = HingeTerm::new(idx, h, mat);
+    if let FoldTargets::Schedule(s) = targets {
+        if h.kind == HingeKind::Fold && idx < s.n_hinges() {
+            t.target = Some(s.at(idx, progress));
+            t.k *= s.k_fold_scale();
+        }
+    }
+    t
+}
+
 /// Términos de Φ para una muestra: barras, bisagras e inercia (con `x̃ = xₙ +
 /// h·γ·vₙ`; los nodos fijos se predicen quietos).
 pub(crate) fn build_terms(
@@ -220,7 +243,15 @@ pub(crate) fn build_terms(
     mat: &Material,
     p: &NewtonParams,
     pinned: &[bool],
+    targets: &FoldTargets,
+    progress: f64,
 ) -> Vec<Box<dyn EnergyTerm>> {
+    // Un calendario de otro número de bisagras no es de esta malla: se ignora
+    // entero (y no solo en las bisagras que «caben»).
+    let targets = match targets {
+        FoldTargets::Schedule(s) if s.n_hinges() != hinges.len() => &FoldTargets::Uniform,
+        t => t,
+    };
     let mut terms: Vec<Box<dyn EnergyTerm>> = Vec::new();
     for b in &state.bars {
         terms.push(Box::new(BarTerm {
@@ -231,7 +262,7 @@ pub(crate) fn build_terms(
         }));
     }
     for (idx, h) in hinges.iter().enumerate() {
-        terms.push(Box::new(HingeTerm::new(idx, h, mat)));
+        terms.push(Box::new(hinge_term(idx, h, mat, targets, progress)));
     }
     for (n, pos) in state.positions.iter().enumerate() {
         let fijo = pinned.get(n).copied().unwrap_or(false);
@@ -277,6 +308,7 @@ pub fn solve_sample(
     pinned: &[bool],
     progress: f64,
     p: &NewtonParams,
+    targets: &FoldTargets,
     ws: &mut NewtonWorkspace,
 ) -> SampleReport {
     let n = state.positions.len();
@@ -285,7 +317,7 @@ pub fn solve_sample(
     let pinned = &pinned_full[..];
     let mut report = SampleReport::default();
 
-    let terms = build_terms(state, hinges, mat, p, pinned);
+    let terms = build_terms(state, hinges, mat, p, pinned, targets, progress);
     // Patrón y símbolo: UNA vez por recorrido (la malla no cambia).
     if ws.symbolic.is_none() || ws.slots.n_dofs() != 3 * n {
         let mut pb = PatternBuilder::new();
@@ -626,7 +658,19 @@ mod tests {
         ws: &mut NewtonWorkspace,
         pinned: &[bool],
     ) -> SampleReport {
-        solve_sample(&mut m.state, &m.hinges, &m.mat, &m.mesh, &m.ccd, 0.9, pinned, progress, p, ws)
+        solve_sample(
+            &mut m.state,
+            &m.hinges,
+            &m.mat,
+            &m.mesh,
+            &m.ccd,
+            0.9,
+            pinned,
+            progress,
+            p,
+            &FoldTargets::Uniform,
+            ws,
+        )
     }
 
     /// N3 descenso: con el diedro más allá de π/2 (Hessiano exacto indefinido) la
@@ -638,7 +682,8 @@ mod tests {
         let mut m = montaje(2.2, th.signum());
         let (p, pinned) = (NewtonParams::default(), vec![false; 4]);
         let mut ws = NewtonWorkspace::default();
-        let terms = build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned);
+        let terms =
+            build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned, &FoldTargets::Uniform, 0.5);
         let prev = vec![th];
         let ctx = TermCtx { progress: 0.5, theta_prev: &prev };
         let antes = potential(&terms, &m.state.positions, &ctx);
@@ -734,6 +779,7 @@ mod tests {
                 &[],
                 k as f64 / n as f64,
                 &p,
+                &FoldTargets::Uniform,
                 &mut ws,
             );
             iters += r.iters;
@@ -746,5 +792,76 @@ mod tests {
             ms / iters.max(1) as f64,
             fold_fraction(&state.positions, &hinges)
         );
+    }
+
+    // ---- Calendario de objetivos: de dónde sale cada término de bisagra ----
+
+    fn calendario_de_una_bisagra(s: f64) -> targets::TargetSchedule {
+        let frames = vec![dos_triangulos_en(0.0), dos_triangulos_en(0.5), dos_triangulos_en(1.0)];
+        targets::TargetSchedule::from_frames(&frames, &[bisagra(HingeKind::Fold, s * 0.99 * PI)])
+            .unwrap()
+    }
+
+    #[test]
+    fn hinge_term_uniforme_es_el_de_siempre() {
+        let mat = Material::default();
+        let h = bisagra(HingeKind::Fold, PI);
+        let viejo = HingeTerm::new(2, &h, &mat);
+        let t = hinge_term(2, &h, &mat, &FoldTargets::Uniform, 0.4);
+        assert_eq!(t, viejo, "con Uniform el término es idéntico (k incluido)");
+        assert_eq!(t.target, None);
+    }
+
+    #[test]
+    fn hinge_term_con_calendario_fija_objetivo_y_sube_k_solo_en_fold() {
+        let mat = Material::default();
+        let s = theta_en(0.5).signum();
+        let sch = calendario_de_una_bisagra(s);
+        let esperado = sch.at(0, 0.5);
+        let ft = FoldTargets::Schedule(sch);
+        let fold = bisagra(HingeKind::Fold, s * 0.99 * PI);
+        let t = hinge_term(0, &fold, &mat, &ft, 0.5);
+        assert_eq!(t.target, Some(esperado));
+        assert_eq!(t.k, HingeTerm::new(0, &fold, &mat).k * targets::SCHEDULE_K_FOLD_SCALE);
+        // Bending: sin cambio.
+        let bend = bisagra(HingeKind::Bending, 0.3);
+        assert_eq!(hinge_term(0, &bend, &mat, &ft, 0.5), HingeTerm::new(0, &bend, &mat));
+        // Un calendario de otro tamaño NO se aplica (degrada a Uniform, sin pánico).
+        let ajena = bisagra(HingeKind::Fold, s * 0.99 * PI);
+        assert_eq!(hinge_term(3, &ajena, &mat, &ft, 0.5), HingeTerm::new(3, &ajena, &mat));
+    }
+
+    #[test]
+    fn build_terms_ignora_un_calendario_de_otro_numero_de_bisagras() {
+        let s = theta_en(1.0).signum();
+        let mut m = montaje(1.0, s);
+        // Dos bisagras en la sesión; el calendario es de UNA.
+        m.hinges.push(bisagra(HingeKind::Fold, s * PI));
+        let ft = FoldTargets::Schedule(calendario_de_una_bisagra(s));
+        let (p, pinned) = (NewtonParams::default(), vec![false; 4]);
+        let uni = build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned, &FoldTargets::Uniform, 0.5);
+        let ajeno = build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned, &ft, 0.5);
+        let prev = vec![theta_en(1.0); 2];
+        let ctx = TermCtx { progress: 0.5, theta_prev: &prev };
+        assert_eq!(
+            potential(&uni, &m.state.positions, &ctx),
+            potential(&ajeno, &m.state.positions, &ctx)
+        );
+    }
+
+    #[test]
+    fn build_terms_con_calendario_cambia_el_objetivo_pero_no_la_cuenta_de_terminos() {
+        let s = theta_en(1.0).signum();
+        let m = montaje(1.0, s);
+        let (p, pinned) = (NewtonParams::default(), vec![false; 4]);
+        let uni = build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned, &FoldTargets::Uniform, 0.5);
+        let ft = FoldTargets::Schedule(calendario_de_una_bisagra(s));
+        let sch = build_terms(&m.state, &m.hinges, &m.mat, &p, &pinned, &ft, 0.5);
+        assert_eq!(uni.len(), sch.len());
+        let prev = vec![theta_en(1.0)];
+        let ctx = TermCtx { progress: 0.5, theta_prev: &prev };
+        let (e_uni, e_sch) =
+            (potential(&uni, &m.state.positions, &ctx), potential(&sch, &m.state.positions, &ctx));
+        assert!((e_uni - e_sch).abs() > 1e-9, "los objetivos deben diferir: {e_uni} vs {e_sch}");
     }
 }

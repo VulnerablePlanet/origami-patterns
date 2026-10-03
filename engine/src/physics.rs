@@ -1490,6 +1490,12 @@ pub struct PhysicsSession {
     pub solver: SolverKind,
     /// Parámetros del solver de Newton (solo se leen con [`SolverKind::Newton`]).
     pub newton_params: crate::newton_fold::NewtonParams,
+    /// Objetivo de cada pliegue en el Newton: el uniforme de siempre o un
+    /// calendario por pliegue (ver [`crate::newton_fold::targets`]). Se lee SOLO
+    /// en la rama Newton de [`Self::relax_sample`] (el XPBD no lo mira) y
+    /// [`Self::begin_trajectory`] NO lo resetea: el calendario sale de OTRO
+    /// recorrido (el rígido) y hay que poder fijarlo antes de recalcular.
+    pub fold_targets: crate::newton_fold::targets::FoldTargets,
     /// Estado del Newton que sobrevive entre las muestras de UN recorrido
     /// (símbolo del Cholesky, ángulos desenvueltos). `None` hasta la primera
     /// muestra; [`Self::begin_trajectory`] lo reinicia.
@@ -1814,6 +1820,7 @@ impl PhysicsSession {
             relax_per_advance: RELAX_PER_ADVANCE,
             solver: SolverKind::default(),
             newton_params: crate::newton_fold::NewtonParams::default(),
+            fold_targets: crate::newton_fold::targets::FoldTargets::default(),
             newton: None,
             newton_stats: crate::newton_fold::NewtonStats::default(),
             steps_since_advance: 0,
@@ -1954,6 +1961,61 @@ impl PhysicsSession {
         self.sample_trajectory();
     }
 
+    /// Fija el objetivo de los pliegues del Newton. Un calendario de OTRO número
+    /// de bisagras que el de la sesión se rechaza sin cambiar nada.
+    pub fn set_fold_targets(
+        &mut self,
+        targets: crate::newton_fold::targets::FoldTargets,
+    ) -> Result<(), crate::newton_fold::targets::ScheduleError> {
+        use crate::newton_fold::targets::{FoldTargets, ScheduleError};
+        if let FoldTargets::Schedule(s) = &targets {
+            if s.n_hinges() != self.hinges.len() {
+                return Err(ScheduleError::HingeCount {
+                    expected: self.hinges.len(),
+                    got: s.n_hinges(),
+                });
+            }
+        }
+        self.fold_targets = targets;
+        Ok(())
+    }
+
+    /// Calendario de objetivos que sale del recorrido que la sesión TIENE ahora
+    /// (típicamente el rígido, recién construido por `folded_from_pattern`):
+    /// mide el diedro de cada bisagra de la sesión sobre cada fotograma. `None`
+    /// si no hay recorrido; `Some(Err)` si no valida (ver
+    /// [`crate::newton_fold::targets::TargetSchedule::from_frames`]).
+    pub fn fold_targets_from_trajectory(
+        &self,
+    ) -> Option<
+        Result<
+            crate::newton_fold::targets::TargetSchedule,
+            crate::newton_fold::targets::ScheduleError,
+        >,
+    > {
+        let t = self.trajectory.as_ref()?;
+        Some(crate::newton_fold::targets::TargetSchedule::from_frames(t.frame_data(), &self.hinges))
+    }
+
+    /// Adopta como objetivo el calendario de [`Self::fold_targets_from_trajectory`].
+    /// Si no hay recorrido o no valida, la sesión DEGRADA a objetivo uniforme (no
+    /// se queda con uno viejo, que sería de otro recorrido) y devuelve el motivo.
+    pub fn adopt_fold_targets_from_trajectory(
+        &mut self,
+    ) -> Result<(), crate::newton_fold::targets::ScheduleError> {
+        use crate::newton_fold::targets::{FoldTargets, ScheduleError};
+        let calendario = self
+            .fold_targets_from_trajectory()
+            .unwrap_or(Err(ScheduleError::TooFewFrames { got: 0 }));
+        match calendario {
+            Ok(s) => self.set_fold_targets(FoldTargets::Schedule(s)),
+            Err(e) => {
+                self.fold_targets = FoldTargets::Uniform;
+                Err(e)
+            }
+        }
+    }
+
     /// Calcula el recorrido ENTERO ahora mismo, bloqueando.
     ///
     /// Es [`Self::begin_trajectory`] llevado hasta el final de un tirón: lo que
@@ -1997,6 +2059,7 @@ impl PhysicsSession {
                     &self.pinned,
                     progress,
                     &self.newton_params,
+                    &self.fold_targets,
                     &mut ws,
                 );
                 self.newton_stats.record(&informe);
