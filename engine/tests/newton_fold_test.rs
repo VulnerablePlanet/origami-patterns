@@ -7,7 +7,7 @@
 //! | criterio | umbral de la spec        | Newton medido      | estado        |
 //! |----------|--------------------------|--------------------|---------------|
 //! | P5       | waterbomb 3×3 ≥0.85 / ≤3 % | 0.372 / 7.26 %   | `#[ignore]`   |
-//! | P6       | Miura 4×4 ≥0.95 / ≤1 %   | 0.969 / 1.43 %     | `#[ignore]`   |
+//! | P6       | Miura 4×4 ≥0.95 / ≤1 %   | 0.969 / 1.43 % (uniforme); 0.989 / 0.376 % (calendario) | activo (calendario) |
 //! | P7       | non_rigid: 0 tramos en contra | 0 (XPBD: 1)   | activo        |
 //! | N8       | ≤20 iteraciones/muestra  | máx. 20 (non_rigid), 16 (waterbomb) | activo |
 //! | N8 coste | p95 ≤6 ms, ≤1.5 s        | 3×3: 4.8 ms, 270 ms; 6×6: 26.7 ms, 1659 ms | `#[ignore]` |
@@ -85,7 +85,20 @@ struct Recorrido {
 }
 
 fn recorre(json: &str, solver: SolverKind, muestras: usize) -> Recorrido {
-    let mut s = sesion(json, solver);
+    recorre_sesion(sesion(json, solver), muestras)
+}
+
+/// Como [`recorre`] pero con el calendario de objetivos del camino RÍGIDO que
+/// trae la sesión recién creada (`folded_from_pattern`), tomado ANTES de que
+/// `precompute_trajectory` lo sustituya por el de física (cambio
+/// `modelo-energia-plegado`, F1).
+fn recorre_con_calendario(json: &str, muestras: usize) -> Recorrido {
+    let mut s = sesion(json, SolverKind::Newton);
+    s.adopt_fold_targets_from_trajectory().expect("el camino rígido da un calendario válido");
+    recorre_sesion(s, muestras)
+}
+
+fn recorre_sesion(mut s: PhysicsSession, muestras: usize) -> Recorrido {
     s.precompute_trajectory(muestras);
     let tr = s.trajectory.as_ref().expect("hay recorrido");
     let mut out = vec![Point3::origin(); s.state.positions.len()];
@@ -208,20 +221,57 @@ fn el_ancla_neb_del_waterbomb_3x3_cuenta_como_totalmente_plegada() {
 // ---------------------------------------------------------------------------
 
 /// Criterio P6 de la spec, con sus umbrales ORIGINALES: Miura 4×4 forzado al
-/// camino de física con fracción ≥ 0.95 y estirado ≤ 1 %.
+/// camino de física con fracción ≥ 0.95 y estirado ≤ 1 %. ACTIVO desde el
+/// calendario de objetivos (cambio `modelo-energia-plegado`, F1).
 ///
-/// MEDIDO: 0.969 / 1.43 %. La fracción cumple pero el estirado NO (1.43 % >
-/// 1 %); XPBD tampoco llega (0.935 / 1.13 %). El estirado del Miura viene del
-/// mismo modelo de energía (pesos `k_fold`/`k_stretch`), así que va al SDD
-/// siguiente.
+/// # Procedencia
+///
+/// Con objetivo UNIFORME el Newton da 0.969 / 1.43 % (la fracción cumple, el
+/// estirado no; XPBD 0.935 / 1.13 %). Con el calendario del camino rígido y
+/// `k_fold` ×10 (`SCHEDULE_K_FOLD_SCALE`) —el objetivo de cada pliegue deja de
+/// ser el uniforme `signo·π·progreso` y pasa a ser el ángulo que ese pliegue
+/// lleva en el fotograma rígido— se mide lo de la tabla de
+/// `p6_miura_4x4_calendario_vs_uniforme`.
 #[test]
-#[ignore = "P6: la fraccion cumple (0.969) pero el estirado no (1.43 % frente a <=1 %); \
-            depende del modelo de energia, SDD aparte"]
 fn p6_miura_4x4_forzado_cumple_los_umbrales_de_la_spec() {
-    let r = recorre(MIURA_4X4, SolverKind::Newton, 120);
+    let r = recorre_con_calendario(MIURA_4X4, 120);
     assert!(r.finito);
     assert!(r.fraccion >= 0.95, "fraccion {:.3} < 0.95", r.fraccion);
     assert!(r.estirado <= 0.01, "estirado {:.2} % > 1 %", r.estirado * 100.0);
+}
+
+/// Mide P6 con objetivo uniforme y con calendario, los imprime y fija la mejora.
+///
+/// # MEDIDO (ci, 120 muestras, 2026-10-03, rama `feat/modelo-energia`;
+/// `cargo test -p engine --profile ci --test newton_fold_test p6_miura_4x4_calendario -- --nocapture`)
+///
+/// | objetivo   | fracción | estirado | iters máx. | LM | TOI |
+/// |------------|----------|----------|------------|----|-----|
+/// | uniforme   | 0.9689   | 1.434 %  | 5          | 0  | —   |
+/// | calendario | 0.9892   | 0.376 %  | 4          | 0  | 0   |
+///
+/// El diseño esperaba ~0.996 / 0.45 % (medido con otra configuración en la
+/// exploración); la medida de esta rama es 0.989 / 0.376 %: algo menos plegado
+/// y menos estirado, y cumple P6 (≥ 0.95 / ≤ 1 %) con margen en las dos.
+#[test]
+fn p6_miura_4x4_calendario_vs_uniforme() {
+    let u = recorre(MIURA_4X4, SolverKind::Newton, 120);
+    let c = recorre_con_calendario(MIURA_4X4, 120);
+    println!("P6 uniforme : fraccion {:.4} estirado {:.3} %", u.fraccion, u.estirado * 100.0);
+    println!(
+        "P6 calendario: fraccion {:.4} estirado {:.3} % iters_max {} lm {} toi {}",
+        c.fraccion,
+        c.estirado * 100.0,
+        c.sesion.newton_stats.iters_max,
+        c.sesion.newton_stats.lm_samples,
+        c.sesion.newton_stats.toi_samples
+    );
+    // El uniforme sigue siendo EXACTAMENTE el de F0 (el calendario es opt-in).
+    assert!((u.fraccion - 0.9689).abs() < 5e-4 && (u.estirado - 0.01434).abs() < 5e-5);
+    // El calendario mejora las DOS cosas, no una a costa de la otra.
+    assert!(c.fraccion > u.fraccion, "{:.4} vs {:.4}", c.fraccion, u.fraccion);
+    assert!(c.estirado < u.estirado, "{:.4} vs {:.4}", c.estirado, u.estirado);
+    assert!(c.finito && c.sesion.newton_stats.iters_max <= 20, "N8");
 }
 
 /// GARANTIZA lo que el Newton cumple HOY en el Miura 4×4 forzado a física: la
