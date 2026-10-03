@@ -99,6 +99,20 @@ pub enum GuideAxis {
     Horizontal,
 }
 
+/// Eje del VOLTEO del papel (espejo en el plano).
+///
+/// El nombre va por lo que el usuario ve, que es el convenio de cualquier editor
+/// de dibujo y el contrario al que sugiere la geometría: `Horizontal` voltea de
+/// IZQUIERDA A DERECHA —espejo respecto a una recta VERTICAL— y `Vertical` de
+/// ARRIBA ABAJO. Se dice aquí porque es la confusión clásica.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlipAxis {
+    /// Espejo izquierda↔derecha: `x' = ancho − x`.
+    Horizontal,
+    /// Espejo arriba↔abajo: `y' = alto − y`.
+    Vertical,
+}
+
 /// Guía de alineación: snapeable, nunca pliega, no pertenece a capas.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Guide {
@@ -564,6 +578,78 @@ impl EditorDocument {
     /// cuatro esquinas).
     pub fn paper_outline(&self) -> Vec<(f64, f64)> {
         self.paper.outline()
+    }
+
+    /// VOLTEA el papel y todo lo dibujado en él, en espejo respecto al centro de
+    /// la hoja.
+    ///
+    /// # Por qué existe
+    ///
+    /// Porque rotar a mano no es lo mismo: un giro no produce un espejo, y hay
+    /// dos necesidades reales que solo el espejo cubre. Reutilizar un patrón
+    /// reflejado es una operación de origami de toda la vida (el modelo espejo),
+    /// y un patrón que entra de un fichero ajeno puede venir en el sentido
+    /// contrario al que se quiere trabajar.
+    ///
+    /// # Lo que NO hace: cambiar montaña por valle
+    ///
+    /// El reflejo con las asignaciones INTACTAS da el modelo ESPEJO, que es lo
+    /// que un origamista espera al voltear un patrón. Cambiar M/V además sería
+    /// DAR LA VUELTA A LA HOJA, que es otra operación distinta: mirar el mismo
+    /// modelo por detrás. Son dos cosas y esta es la primera.
+    ///
+    /// # Lo que hay que voltear y se olvida
+    ///
+    /// Los trazos son lo evidente. Lo que un volteo a medias se deja:
+    ///
+    /// - El CONTORNO del papel cortado, y además invertido de orden: un reflejo
+    ///   cambia el sentido de giro del polígono, y `paper_cut` recorta por
+    ///   semiplanos, que sí depende de él.
+    /// - Las GUÍAS, cada una en su eje (una guía vertical se mueve al voltear en
+    ///   horizontal; una horizontal, no).
+    /// - El ÁNGULO de una restricción `Angle`, que cambia de SIGNO: un reflejo
+    ///   invierte los ángulos orientados. Sin esto, voltear dejaría el solver
+    ///   persiguiendo un ángulo que ya no existe en el dibujo.
+    /// - El EJE de una restricción `Symmetric`, igual que las guías.
+    ///
+    /// La rejilla no se toca: es una ayuda de dibujo anclada al papel, y el papel
+    /// ocupa la misma caja antes y después.
+    pub fn flip(&mut self, axis: FlipAxis) {
+        let (w, h) = self.paper_extent();
+        let espejo = |p: (f64, f64)| match axis {
+            FlipAxis::Horizontal => (w - p.0, p.1),
+            FlipAxis::Vertical => (p.0, h - p.1),
+        };
+        for e in self.elements.iter_mut() {
+            match &mut e.kind {
+                ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 } => {
+                    *p1 = espejo(*p1);
+                    *p2 = espejo(*p2);
+                }
+            }
+        }
+        if let Paper::Polygon { outline } = &mut self.paper {
+            let mut reflejado: Vec<(f64, f64)> = outline.iter().copied().map(espejo).collect();
+            reflejado.reverse();
+            *outline = reflejado;
+        }
+        let en_su_eje = |eje: GuideAxis, posicion: f64| match (axis, eje) {
+            (FlipAxis::Horizontal, GuideAxis::Vertical) => w - posicion,
+            (FlipAxis::Vertical, GuideAxis::Horizontal) => h - posicion,
+            _ => posicion,
+        };
+        for g in self.guides.iter_mut() {
+            g.position = en_su_eje(g.axis, g.position);
+        }
+        for c in self.constraints.iter_mut() {
+            match c {
+                Constraint::Angle { degrees, .. } => *degrees = -*degrees,
+                Constraint::Symmetric { axis: eje, position, .. } => {
+                    *position = en_su_eje(*eje, *position);
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn grid_divisions(&self) -> u32 {
@@ -1807,6 +1893,85 @@ mod tests {
         assert_eq!(d.guides()[0].position, 1.0, "la guía se recorta");
         // Papel inválido se rechaza sin tocar nada.
         assert!(d.set_paper(Paper::Rect { width: 0.0, height: 1.0 }).is_err());
+    }
+
+    /// GARANTIZA que voltear en horizontal es un ESPEJO izquierda-derecha y que
+    /// voltear dos veces devuelve el dibujo intacto.
+    ///
+    /// La ida y vuelta es la prueba barata que caza media docena de errores de
+    /// signo a la vez.
+    #[test]
+    fn voltear_es_un_espejo_y_dos_veces_no_cambia_nada() {
+        let mut d = EditorDocument::new(4.0, 8).unwrap();
+        d.add_crease((1.0, 0.5), (3.0, 2.5), SegmentAssignment::Mountain).unwrap().unwrap();
+        let antes = d.elements().to_vec();
+
+        d.flip(FlipAxis::Horizontal);
+        let ElementKind::Crease { p1, p2, .. } = d.elements()[0].kind else {
+            panic!("sigue siendo un pliegue")
+        };
+        assert_eq!(p1, (3.0, 0.5), "x' = 4 - 1");
+        assert_eq!(p2, (1.0, 2.5), "x' = 4 - 3; la y no se toca");
+
+        d.flip(FlipAxis::Horizontal);
+        assert_eq!(d.elements(), antes.as_slice(), "ida y vuelta: el dibujo vuelve igual");
+    }
+
+    /// GARANTIZA que voltear NO cambia montaña por valle.
+    ///
+    /// El reflejo con las asignaciones intactas da el modelo ESPEJO, que es lo que
+    /// un origamista espera al voltear un patrón. Cambiar M/V sería dar la vuelta
+    /// a la HOJA, que es otra operación — y hacerlo aquí, en silencio, convertiría
+    /// un volteo de vista en una reasignación del patrón entero.
+    #[test]
+    fn voltear_no_cambia_montana_por_valle() {
+        let mut d = EditorDocument::new(4.0, 8).unwrap();
+        d.add_crease((1.0, 0.0), (1.0, 4.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((2.0, 0.0), (2.0, 4.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.flip(FlipAxis::Vertical);
+        let clases: Vec<SegmentAssignment> = d
+            .elements()
+            .iter()
+            .filter_map(|e| match e.kind {
+                ElementKind::Crease { assignment, .. } => Some(assignment),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(clases, vec![SegmentAssignment::Mountain, SegmentAssignment::Valley]);
+    }
+
+    /// GARANTIZA que las GUÍAS se voltean, y solo las de su eje.
+    ///
+    /// Es lo primero que un volteo a medias se deja: el dibujo aparece espejado y
+    /// las guías se quedan donde estaban, así que dejan de marcar lo que marcaban.
+    #[test]
+    fn voltear_arrastra_las_guias_de_su_eje_y_deja_las_otras() {
+        let mut d = EditorDocument::new(4.0, 8).unwrap();
+        let v = d.add_guide(GuideAxis::Vertical, 1.0).unwrap();
+        let hh = d.add_guide(GuideAxis::Horizontal, 1.0).unwrap();
+        d.flip(FlipAxis::Horizontal);
+        let pos = |id| d.guides().iter().find(|g| g.id == id).unwrap().position;
+        assert_eq!(pos(v), 3.0, "la guía VERTICAL se mueve al voltear en horizontal");
+        assert_eq!(pos(hh), 1.0, "la HORIZONTAL no: el volteo no la cruza");
+    }
+
+    /// GARANTIZA que el ángulo de una restricción `Angle` cambia de SIGNO.
+    ///
+    /// Un reflejo invierte los ángulos ORIENTADOS. Sin esto, voltear deja el
+    /// solver persiguiendo un ángulo que ya no existe en el dibujo, y el usuario
+    /// ve restricciones violadas sin haber tocado nada.
+    #[test]
+    fn voltear_invierte_el_signo_del_angulo_de_una_restriccion() {
+        use crate::constraints::Constraint;
+        let mut d = EditorDocument::new(4.0, 8).unwrap();
+        let a = d.add_crease((0.0, 0.0), (1.0, 0.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b = d.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.add_constraint(Constraint::Angle { a, b, degrees: 45.0 });
+        d.flip(FlipAxis::Horizontal);
+        let Constraint::Angle { degrees, .. } = d.constraints()[0] else {
+            panic!("sigue siendo un ángulo")
+        };
+        assert_eq!(degrees, -45.0, "el reflejo invierte el ángulo orientado");
     }
 
     /// GARANTIZA (6.9): la huella de validación cambia SOLO con la geometría

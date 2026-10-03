@@ -1702,6 +1702,22 @@ impl FoldTrajectory {
     }
 }
 
+/// Lo que quien llama YA sabe del plegado rígido de un patrón, para que
+/// [`PhysicsSession::folded_from_pattern_with`] no lo vuelva a preguntar.
+///
+/// Preguntarlo es `bar_hinge_solve`, y es CARO: medido con un patrón de la
+/// comunidad de 886 creases, 105 s en release para concluir que el papel es
+/// rígido. El paso a 3D lo preguntaba dos veces seguidas —al validar y otra vez
+/// aquí dentro— sobre el mismo patrón.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RigidHint {
+    /// No se sabe: se pregunta.
+    Unknown,
+    /// `bar_hinge_solve` con la configuración POR DEFECTO ya devolvió `Err`
+    /// sobre este mismo patrón (típicamente, al validarlo).
+    SolveFailed,
+}
+
 impl PhysicsSession {
     /// Construye la sesión en reposo (plano) desde un CP.
     pub fn from_pattern(
@@ -1771,6 +1787,23 @@ impl PhysicsSession {
         params: &PhysicsParams,
         material: Material,
     ) -> Result<Self, PhysicsError> {
+        Self::folded_from_pattern_with(cp, params, material, RigidHint::Unknown)
+    }
+
+    /// [`Self::folded_from_pattern`] con lo que quien llama ya sabe del plegado
+    /// rígido. Ver [`RigidHint`].
+    ///
+    /// La pista solo se usa si es APLICABLE: `SolveFailed` habla del solver
+    /// sobre los objetivos DEL PATRÓN, y aquí se pregunta sobre ±0,99·π (ver
+    /// [`rigid_targets`]). Si no coinciden, la respuesta podría no ser la misma
+    /// y se vuelve a preguntar en vez de fiarse. Con los patrones del editor
+    /// coinciden siempre: `planar` pone esos mismos objetivos.
+    pub fn folded_from_pattern_with(
+        cp: &CreasePattern,
+        params: &PhysicsParams,
+        material: Material,
+        hint: RigidHint,
+    ) -> Result<Self, PhysicsError> {
         let mut session = Self::from_pattern(cp, params, material)?;
         for h in session.hinges.iter_mut() {
             if h.kind == HingeKind::Fold {
@@ -1790,7 +1823,9 @@ impl PhysicsSession {
         // tiene, esa es la buena y no hay nada que simular: ver
         // [`rigid_trajectory`]. Si no, se construye por física a trozos —
         // ver [`Self::begin_trajectory`] para por qué no de una vez.
-        match rigid_trajectory(cp) {
+        let ya_se_sabe = hint == RigidHint::SolveFailed && rigid_targets_match(cp);
+        let rigida = if ya_se_sabe { None } else { rigid_trajectory(cp) };
+        match rigida {
             Some(t) => {
                 session.trajectory = Some(t);
                 session.building = None;
@@ -1914,6 +1949,13 @@ impl PhysicsSession {
                 self.newton = Some(ws);
             }
         }
+    }
+
+    /// ¿Se está calculando el recorrido AHORA? Es lo que el visor enseña como
+    /// «plegando…». No es `!trajectory_is_ready()`: una sesión sin recorrido
+    /// tampoco está lista, y no por eso está calculando nada.
+    pub fn is_building_trajectory(&self) -> bool {
+        self.building.is_some()
     }
 
     /// Calcula UNA muestra más del recorrido. Sin nada pendiente, no hace nada.
@@ -2989,16 +3031,7 @@ const RIGID_FOLD_ANGLE: f64 = 0.99 * std::f64::consts::PI;
 /// lazos, no que el papel no se atraviese. Es el mismo contrato que ya tenía el
 /// visor rígido, ahora también bajo el mando de plegado.
 fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
-    use crate::cp::CreaseAssignment;
-    let mut objetivo = cp.clone();
-    for c in objetivo.creases.iter_mut() {
-        c.target_fold_angle = match c.assignment {
-            // Convenio de `planar`: montaña negativa, valle positivo.
-            CreaseAssignment::Mountain => -RIGID_FOLD_ANGLE,
-            CreaseAssignment::Valley => RIGID_FOLD_ANGLE,
-            _ => c.target_fold_angle,
-        };
-    }
+    let objetivo = rigid_targets(cp);
     let traj =
         crate::bar_hinge::bar_hinge_solve(&objetivo, &crate::bar_hinge::BarHingeConfig::default())
             .ok()?;
@@ -3045,6 +3078,34 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     }
     let samples = frames.len() - 1;
     Some(FoldTrajectory { frames, samples })
+}
+
+/// El patrón con los objetivos sobre los que pregunta [`rigid_trajectory`]:
+/// ±[`RIGID_FOLD_ANGLE`] según la asignación, y el resto tal cual.
+fn rigid_targets(cp: &CreasePattern) -> CreasePattern {
+    use crate::cp::CreaseAssignment;
+    let mut objetivo = cp.clone();
+    for c in objetivo.creases.iter_mut() {
+        c.target_fold_angle = match c.assignment {
+            // Convenio de `planar`: montaña negativa, valle positivo.
+            CreaseAssignment::Mountain => -RIGID_FOLD_ANGLE,
+            CreaseAssignment::Valley => RIGID_FOLD_ANGLE,
+            _ => c.target_fold_angle,
+        };
+    }
+    objetivo
+}
+
+/// ¿Los objetivos del patrón son YA los de [`rigid_targets`]? Entonces el solver
+/// que corrió sobre el patrón y el que correría [`rigid_trajectory`] son la
+/// misma llamada, y su respuesta se puede reutilizar. Comparación EXACTA: una
+/// pista se usa solo cuando no hay duda.
+fn rigid_targets_match(cp: &CreasePattern) -> bool {
+    rigid_targets(cp)
+        .creases
+        .iter()
+        .zip(&cp.creases)
+        .all(|(a, b)| a.target_fold_angle.to_bits() == b.target_fold_angle.to_bits())
 }
 
 /// ¿Se ve mejor el papel por el otro lado? Cuenta cuántos pliegues acaban en el

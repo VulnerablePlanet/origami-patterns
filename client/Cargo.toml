@@ -148,4 +148,8 @@ js-sys = "0.3"
 web-sys = { version = "0.3", features = [
     "Window", "Document", "Storage", "Blob", "BlobPropertyBag", "Url",
     "HtmlAnchorElement", "HtmlElement",
+    # Selector de archivos del navegador (import): el usuario elige en un
+    # evento del DOM y los bytes llegan por `FileReader`, no de vuelta de la
+    # llamada. Ver `file_io::platform::open_bytes` en wasm.
+    "HtmlInputElement", "File", "FileList", "FileReader",
 ] }

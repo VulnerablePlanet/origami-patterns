@@ -24,8 +24,8 @@ use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
-    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GridSpec,
-    GuideAxis, Paper,
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, FlipAxis, GridFamilies,
+    GridSpec, GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
 use editor_core::stage::DesignStage;
@@ -726,6 +726,39 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             ui.weak(format!("Recortado: {} lados ({w:.2} x {h:.2})", outline.len()));
         }
     }
+    // VOLTEAR: espejo del papel y de todo lo dibujado. No es lo mismo que girar
+    // la vista, y por eso son dos controles distintos: girar mira el mismo dibujo
+    // desde otro ángulo, voltear CAMBIA el dibujo — da el modelo ESPEJO, que es
+    // una pieza del oficio (reutilizar un patrón reflejado) y también la salida
+    // para un patrón que entra de un fichero ajeno en el sentido contrario.
+    //
+    // No cambia montaña por valle: eso sería dar la vuelta a la HOJA, otra
+    // operación. El texto de ayuda lo dice, porque es la duda que salta.
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label("Voltear");
+        if ui
+            .button("⇄")
+            .on_hover_text(
+                "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+            )
+            .clicked()
+        {
+            document.flip(FlipAxis::Horizontal);
+            mutated = true;
+        }
+        if ui
+            .button("⇅")
+            .on_hover_text(
+                "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+            )
+            .clicked()
+        {
+            document.flip(FlipAxis::Vertical);
+            mutated = true;
+        }
+    });
+
     // EMPEZAR DE CERO: siempre visible — es la red de seguridad de una
     // herramienta destructiva. Deja la hoja en blanco (cuadrada, sin trazos ni
     // guías); la lógica vive en `EditorDocument::reset_to_blank_sheet`, aquí solo

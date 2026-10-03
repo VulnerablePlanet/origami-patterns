@@ -47,6 +47,13 @@ pub enum FileAction {
     // ORIPA) lo decide `sniff_format` por el CONTENIDO, nunca por la
     // extensión (Decisión 6 del diseño).
     ImportPattern,
+    /// Pegar el contenido en vez de abrir un fichero. Era el UNICO camino del
+    /// navegador cuando alli no habia selector; ahora que lo hay, se queda como
+    /// entrada propia porque sigue siendo util en las dos plataformas: copiar
+    /// un FOLD de un foro y pegarlo no exige guardarlo antes en disco.
+    ///
+    /// Solo sirve para formatos de TEXTO: un PNG o un PDF no se pegan.
+    PastePattern,
     ExportFold,
     // Los tres exports del PATRÓN llevan el perfil en la propia acción, no en
     // una preferencia del documento: color o impresión depende de a dónde va el
@@ -133,7 +140,14 @@ mod platform {
     /// después cuál de las dos es, la extensión solo acota el diálogo.
     /// Abre BYTES. Es la primitiva, igual que `save_bytes` lo es al escribir:
     /// un PNG no es texto, y el texto SI es un caso particular de los bytes.
-    pub fn open_bytes(filter_name: &str, exts: &[&str]) -> Result<Option<Vec<u8>>, String> {
+    /// El `sender` solo lo usa el navegador (ver el modulo wasm): aqui el
+    /// dialogo es BLOQUEANTE y devuelve los bytes en el acto. Esta en la firma
+    /// para que el despacho sea UNO solo y no dos ramas con `cfg`.
+    pub fn open_bytes(
+        filter_name: &str,
+        exts: &[&str],
+        _sender: &std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    ) -> Result<Option<Vec<u8>>, String> {
         let Some(path) = rfd::FileDialog::new().add_filter(filter_name, exts).pick_file() else {
             return Ok(None);
         };
@@ -205,10 +219,66 @@ mod platform {
 
     /// En wasm no hay diálogo síncrono de apertura: el camino es la ventana
     /// de pegado (el llamador la abre al recibir `None`).
-    /// En wasm no hay dialogo sincrono, igual que con el texto. Y hay una
-    /// consecuencia que se declara aqui: un binario TAMPOCO se puede pegar en
-    /// la ventana de pegado, asi que en el navegador un PNG se queda fuera.
-    pub fn open_bytes(_filter_name: &str, _exts: &[&str]) -> Result<Option<Vec<u8>>, String> {
+    /// Abre el selector de archivos DEL NAVEGADOR y manda los bytes por el
+    /// canal cuando el usuario elige.
+    ///
+    /// No puede devolver los bytes: el usuario elige en un evento del DOM, que
+    /// ocurre despues de que esta funcion haya terminado. De ahi el canal.
+    ///
+    /// Los cierres se `forget`ean a proposito. Es una fuga consciente y
+    /// acotada: si se soltaran al salir de la funcion, el DOM llamaria a un
+    /// puntero muerto cuando el usuario elija el fichero. El coste es un
+    /// puñado de bytes por importacion, frente a un fallo seguro.
+    pub fn open_bytes(
+        _filter_name: &str,
+        exts: &[&str],
+        sender: &std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    ) -> Result<Option<Vec<u8>>, String> {
+        use wasm_bindgen::closure::Closure;
+        use wasm_bindgen::JsCast;
+
+        let document = web_sys::window()
+            .and_then(|w| w.document())
+            .ok_or_else(|| "sin documento en el navegador".to_string())?;
+        let input = document
+            .create_element("input")
+            .map_err(|_| "no se pudo crear el selector".to_string())?
+            .dyn_into::<web_sys::HtmlInputElement>()
+            .map_err(|_| "el selector no es un input".to_string())?;
+        input.set_type("file");
+        let accept: Vec<String> = exts.iter().map(|e| format!(".{e}")).collect();
+        input.set_accept(&accept.join(","));
+
+        let entrada = input.clone();
+        let canal = sender.clone();
+        let al_elegir = Closure::<dyn FnMut()>::new(move || {
+            let Some(fichero) = entrada.files().and_then(|f| f.get(0)) else { return };
+            let Ok(lector) = web_sys::FileReader::new() else {
+                let _ = canal.send(Err("el navegador no da FileReader".to_string()));
+                return;
+            };
+            let leido = lector.clone();
+            let canal_lectura = canal.clone();
+            let al_cargar = Closure::<dyn FnMut()>::new(move || match leido.result() {
+                Ok(buffer) => {
+                    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                    let _ = canal_lectura.send(Ok(bytes));
+                }
+                Err(_) => {
+                    let _ = canal_lectura.send(Err("lectura fallida".to_string()));
+                }
+            });
+            lector.set_onload(Some(al_cargar.as_ref().unchecked_ref()));
+            al_cargar.forget();
+            if lector.read_as_array_buffer(&fichero).is_err() {
+                let _ = canal.send(Err("no se pudo leer el fichero".to_string()));
+            }
+        });
+        input.set_onchange(Some(al_elegir.as_ref().unchecked_ref()));
+        al_elegir.forget();
+        input.click();
+
+        // Los bytes llegaran por el canal, no por aqui.
         Ok(None)
     }
 
@@ -275,6 +345,7 @@ pub fn handle_file_actions(
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     mut paste: ResMut<PasteImportRes>,
+    mut pick: ResMut<FilePickRes>,
     mut status: ResMut<FileStatusRes>,
 ) {
     let Some(act) = action.0.take() else {
@@ -357,6 +428,12 @@ pub fn handle_file_actions(
                 Err(e) => done(&mut status, &format!("no se pudo rasterizar: {e}")),
             }
         }
+        FileAction::PastePattern => {
+            paste.open = true;
+            paste.kind = IncomingKind::Pattern;
+            paste.text.clear();
+            paste.error = None;
+        }
         FileAction::OpenProject | FileAction::ImportPattern => {
             let kind = if act == FileAction::OpenProject {
                 IncomingKind::Project
@@ -370,7 +447,10 @@ pub fn handle_file_actions(
                 IncomingKind::Project => ("origami", &["origami"]),
                 IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg", "png", "pdf"]),
             };
-            match platform::open_bytes(filter_name, exts) {
+            // El navegador necesita saber QUE se estaba abriendo: sus bytes
+            // llegan sueltos por el canal, en otra vuelta del bucle.
+            pick.kind = kind;
+            match platform::open_bytes(filter_name, exts, &pick.sender) {
                 Ok(Some(bytes)) => match parse_incoming_bytes(&bytes, kind) {
                     Ok((doc, prefs, note)) => {
                         adopt_document(
@@ -386,16 +466,10 @@ pub fn handle_file_actions(
                     }
                     Err(e) => done(&mut status, &e),
                 },
-                // Sin diálogo síncrono (wasm) o cancelado: en wasm se abre la
-                // ventana de pegado.
-                Ok(None) => {
-                    if cfg!(target_arch = "wasm32") {
-                        paste.open = true;
-                        paste.kind = kind;
-                        paste.text.clear();
-                        paste.error = None;
-                    }
-                }
+                // Cancelado (nativo) o selector ya abierto (navegador, cuyos
+                // bytes llegaran por el canal a `poll_picked_file`): en ninguno
+                // de los dos casos hay nada que hacer aqui.
+                Ok(None) => {}
                 Err(e) => done(&mut status, &format!("no se pudo abrir: {e}")),
             }
         }
@@ -591,58 +665,129 @@ fn document_from_pattern(
     // Y la geometría YA importada (creases traducidas/simplificadas,
     // no las crudas del `.cp`/FOLD) — de ahí que se lea aquí, tras
     // construir el documento, y no antes.
-    let rebuilt = doc
-        .to_crease_pattern()
-        .map_err(|e| format!("el patrón importado no vuelve a planarizar: {e}"))?;
-    let vertices: Vec<(f64, f64)> =
-        rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
-    let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
-        .creases
-        .iter()
-        .map(|c| {
-            let a = rebuilt.vertices[c.v0].position;
-            let b = rebuilt.vertices[c.v1].position;
-            ((a.x, a.y), (b.x, b.y))
-        })
-        .collect();
-    let (spec, grid_notes) =
-        editor_core::grid_inference::infer_grid_spec(doc.paper_extent(), &vertices, &segments);
-    doc.set_grid_spec(spec);
-
-    if imported
-        .notes
-        .iter()
-        .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
-    {
-        avisos.push(
-            "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
-                .to_string(),
-        );
-    }
-
-    // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
-    // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
-    // patrón puede sacar columnas y quedarse sin filas. Quien ve un
-    // eje sin snap merece saber por qué tanto como quien no ve
-    // rejilla ninguna.
-    //
-    // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
-    // misma razón son un aviso, no tres.
-    if !grid_notes.is_empty() {
-        let mut motivos: Vec<&str> = grid_notes
+    // Que la rejilla no se pueda inferir NO puede abortar la importacion. La
+    // rejilla es una ayuda de DIBUJO; abrir el patron es la funcion. Un patron
+    // ajeno a medio rematar —con un pliegue que muere en el aire— es justo lo
+    // que se quiere abrir EN EL EDITOR, que es donde se remata. Cuando esto
+    // abortaba, el usuario veia «no carga» y en realidad habia cargado.
+    let rebuilt = match doc.to_crease_pattern() {
+        Ok(cp) => Some(cp),
+        Err(e) => {
+            avisos.push(format!(
+                "el patrón abre pero AÚN NO PLIEGA ({e}); la rejilla no se ha podido inferir"
+            ));
+            None
+        }
+    };
+    if let Some(rebuilt) = rebuilt {
+        let vertices: Vec<(f64, f64)> =
+            rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
+        let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
+            .creases
             .iter()
-            .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
-                reason.as_str()
+            .map(|c| {
+                let a = rebuilt.vertices[c.v0].position;
+                let b = rebuilt.vertices[c.v1].position;
+                ((a.x, a.y), (b.x, b.y))
             })
             .collect();
-        motivos.sort_unstable();
-        motivos.dedup();
-        let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
-            "sin rejilla"
-        } else {
-            "sin rejilla en algún eje"
+        let (spec, grid_notes) =
+            editor_core::grid_inference::infer_grid_spec(doc.paper_extent(), &vertices, &segments);
+
+        // SIN REJILLA EXACTA, REJILLA DE ESCALA — Y SE DECIDE POR FAMILIA, NO
+        // POR REJILLA ENTERA. Un patron del metodo del arbol no cae en ninguna y
+        // nunca va a caer, asi que la inferencia devuelve `Off` y hace bien:
+        // decir «la rejilla es esta» seria mentir. Pero dejar el lienzo sin NI UNA
+        // linea de referencia deja al usuario sin nada con lo que medir.
+        //
+        // Por FAMILIA porque el caso mixto existe y es el que se cuela: un patron
+        // puede sacar filas y quedarse sin columnas (`vertical: 0`), y entonces el
+        // eje caido se quedaba pelado mientras el otro tenia lineas. Cazado por
+        // `un_patron_sin_rejilla_exacta_recibe_una_de_escala`, que con el criterio
+        // «solo si cae la rejilla entera» pasaba de largo.
+        //
+        // Las diagonales se dejan COMO SALIERON: inventarlas sugiere un box
+        // pleating que este patron no es.
+        let inferidas = match spec {
+            editor_core::document::GridSpec::Explicit(f) => f,
+            _ => editor_core::document::GridFamilies { vertical: 0, horizontal: 0, diag45: 0 },
         };
-        avisos.push(format!("{alcance} ({})", motivos.join("; ")));
+        let escala = editor_core::grid_inference::grid_by_scale(doc.paper_extent(), &vertices);
+        // UNA division no es una rejilla: son los BORDES del papel. El eje queda
+        // sin ni una linea por dentro, que es justo lo que se esta arreglando, asi
+        // que cuenta como caido. Y no se pierde nada al sustituirlo: un «1» exacto
+        // no describe ninguna estructura interior que valga la pena conservar.
+        let sin_lineas = |n: u32| n <= 1;
+        let puestas = editor_core::document::GridFamilies {
+            vertical: if sin_lineas(inferidas.vertical) {
+                escala.vertical
+            } else {
+                inferidas.vertical
+            },
+            horizontal: if sin_lineas(inferidas.horizontal) {
+                escala.horizontal
+            } else {
+                inferidas.horizontal
+            },
+            diag45: inferidas.diag45,
+        };
+        let de_escala = puestas != inferidas;
+        doc.set_grid_families(puestas);
+
+        if imported
+            .notes
+            .iter()
+            .any(|n| matches!(n, editor_core::import::ImportNote::PaperInferred { .. }))
+        {
+            avisos.push(
+                "papel inferido de la caja envolvente (puede ser menor que el real: revísalo)"
+                    .to_string(),
+            );
+        }
+
+        // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
+        // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
+        // patrón puede sacar columnas y quedarse sin filas. Quien ve un
+        // eje sin snap merece saber por qué tanto como quien no ve
+        // rejilla ninguna.
+        //
+        // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
+        // misma razón son un aviso, no tres.
+        if !grid_notes.is_empty() {
+            let mut motivos: Vec<&str> = grid_notes
+                .iter()
+                .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
+                    reason.as_str()
+                })
+                .collect();
+            motivos.sort_unstable();
+            motivos.dedup();
+            let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
+                "sin rejilla"
+            } else {
+                "sin rejilla en algún eje"
+            };
+            // Y se dice QUE HACER. Un patron del metodo del arbol (los de Lang)
+            // no cae en ninguna rejilla y nunca va a caer: sus coordenadas no son
+            // fracciones del papel. Sin esta linea, el usuario lee «sin rejilla»
+            // y concluye que el editor no le deja dibujar, cuando el panel de
+            // Rejilla se la pone de un clic — y el snap que de verdad sirve en un
+            // patron asi es el de OBJETO (extremo, interseccion, punto medio, y
+            // cualquier punto sobre la linea con Ctrl), que no necesita rejilla.
+            let puesta = if de_escala {
+                let f = doc.grid_families();
+                format!(
+                    "; se deja una de {}x{} A LA ESCALA del patrón para poder dibujar (no es su rejilla:                      el patrón no cae en ninguna), ajustable en el panel Rejilla",
+                    f.vertical, f.horizontal
+                )
+            } else {
+                "; puedes poner una a mano en el panel Rejilla".to_string()
+            };
+            avisos.push(format!(
+                "{alcance} ({}){puesta} — y el snap de extremo/intersección/punto medio funciona sin rejilla",
+                motivos.join("; ")
+            ));
+        }
     }
 
     let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
@@ -682,11 +827,23 @@ fn parse_incoming_bytes(
                 formats::pdf_import::PdfNote::BorderIgnored { count } => format!(
                     "{count} trazo(s) negros cerrados ignorados: no envuelven al patron (un sello o un logotipo)"
                 ),
+                formats::pdf_import::PdfNote::SolidBlackAsMountain { count } => format!(
+                    "{count} trazo(s) negros continuos del interior leidos como MONTANA (el fichero distingue por guion); revisalos"
+                ),
                 formats::pdf_import::PdfNote::DashConvention => {
                     "el patron distingue por GUION: los trazos negros continuos se han leido como borde, revisa si alguno era montana".to_string()
                 }
                 formats::pdf_import::PdfNote::HealedGaps { count } => format!(
                     "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
+                ),
+                formats::pdf_import::PdfNote::AuxiliaryIgnored { count } => format!(
+                    "{count} trazo(s) GRISES ignorados: son lineas de construccion, no pliegues"
+                ),
+                formats::pdf_import::PdfNote::WeldedTJunction { count } => format!(
+                    "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
+                ),
+                formats::pdf_import::PdfNote::TrimmedOvershoot { count, longest } => format!(
+                    "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
                 ),
             })
             .collect();
@@ -711,6 +868,69 @@ fn parse_incoming_bytes(
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "el archivo no es texto ni un PNG reconocible".to_string())?;
     parse_incoming(text, kind)
+}
+
+/// Puente del selector de archivos del NAVEGADOR hacia la ECS.
+///
+/// En el navegador el usuario elige el fichero en un evento del DOM y los
+/// bytes llegan despues, en otra vuelta del bucle: no hay forma de devolverlos
+/// desde la llamada que abre el dialogo. El resultado viaja por canal y un
+/// sistema lo recoge, que es el MISMO patron que `InferenceChannelRes` usa para
+/// la IA — y por la misma razon: `Resource` exige `Send + Sync` y un
+/// `mpsc::Receiver` es `Send` pero no `Sync`, de ahi el `Mutex`.
+///
+/// En nativo el dialogo es bloqueante y este canal no se usa nunca; existe en
+/// los dos objetivos para no llenar el despacho de `cfg`.
+#[derive(Resource)]
+pub struct FilePickRes {
+    sender: std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    /// Que se estaba abriendo cuando se lanzo el selector: los bytes llegan
+    /// sueltos y hay que saber si son un proyecto o un patron.
+    kind: IncomingKind,
+}
+
+impl Default for FilePickRes {
+    fn default() -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        Self { sender, receiver: std::sync::Mutex::new(receiver), kind: IncomingKind::Pattern }
+    }
+}
+
+/// Recoge el fichero que el usuario eligio en el navegador y lo adopta.
+///
+/// Corre siempre: en nativo el canal esta vacio y el sistema no hace nada.
+#[allow(clippy::too_many_arguments)]
+pub fn poll_picked_file(
+    pick: Res<FilePickRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut status: ResMut<FileStatusRes>,
+) {
+    let Ok(rx) = pick.receiver.lock() else { return };
+    let Ok(mensaje) = rx.try_recv() else { return };
+    drop(rx);
+    match mensaje {
+        Ok(bytes) => match parse_incoming_bytes(&bytes, pick.kind) {
+            Ok((doc, prefs, note)) => {
+                adopt_document(
+                    doc,
+                    prefs,
+                    &mut document,
+                    &mut history,
+                    &mut selection,
+                    &mut view,
+                    &mut feedback,
+                );
+                status.0 = Some(loaded_message(note));
+            }
+            Err(e) => status.0 = Some(e),
+        },
+        Err(e) => status.0 = Some(format!("no se pudo leer el archivo: {e}")),
+    }
 }
 
 /// Ventana de pegado (wasm) + diálogo de recuperación del autosave. Corre en
@@ -919,6 +1139,16 @@ mod tests {
     /// documento resultante es la INFERIDA de la geometría del patrón
     /// importado (Front B) — no una heredada de ningún documento previo. Un
     /// pliegue en x=1/4 solo encaja en una rejilla de 4 columnas.
+    ///
+    /// # Por qué las FILAS ya no son 1
+    ///
+    /// Lo eran, y era incidental al fixture: sus `y` solo tocan los bordes del
+    /// papel, así que «1 división» es exacta y a la vez no dibuja NI UNA línea por
+    /// dentro. Eso deja un eje pelado —el defecto que el usuario reportó—, y desde
+    /// entonces un eje sin líneas interiores se rellena a la ESCALA del patrón. Lo
+    /// que este test defiende, que la rejilla sale del PATRÓN y no se hereda, sigue
+    /// en pie: las COLUMNAS, que son su corazón, siguen saliendo exactas del
+    /// pliegue a x=0,25.
     #[test]
     fn importar_un_patron_usa_la_rejilla_inferida_no_una_heredada() {
         let fold_text = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1],[0.25,0],[0.25,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[4,5]],"edges_assignment":["B","B","B","B","M"]}"#;
@@ -928,11 +1158,79 @@ mod tests {
             doc.grid_spec(),
             editor_core::document::GridSpec::Explicit(editor_core::document::GridFamilies {
                 vertical: 4,
-                horizontal: 1,
+                horizontal: 4,
                 diag45: 0,
             }),
-            "la rejilla se INFIERE del pliegue a x=0.25 (4 columnas): no es la que tendría \
-             cualquier documento previo abierto en el editor"
+            "las COLUMNAS se INFIEREN del pliegue a x=0.25 (4, exactas) y no son las de \
+             ningún documento previo; las FILAS se rellenan a la ESCALA porque «1» no \
+             dibuja ninguna línea interior"
+        );
+    }
+
+    /// GARANTIZA que un patron SIN rejilla exacta no se queda sin cuadricula.
+    ///
+    /// Un patron del metodo del arbol —los de Lang— no cae en ninguna rejilla y
+    /// nunca va a caer: medido en su `dragon_drop`, la coordenada 0,045459 no
+    /// ajusta a ninguna fraccion con denominador <= 512. La inferencia devuelve
+    /// `Off` y hace bien. Pero dejar el lienzo sin NI UNA linea de referencia deja
+    /// al usuario sin nada con lo que medir, y el patron hay que poder editarlo.
+    ///
+    /// Se pone una a la ESCALA del patron, y el aviso dice lo que es: ayuda de
+    /// dibujo, no la rejilla del patron. La diferencia entre inferir y adivinar
+    /// esta en lo que se le CUENTA al usuario.
+    #[test]
+    fn un_patron_sin_rejilla_exacta_recibe_una_de_escala() {
+        // Pliegues en coordenadas irracionales: no hay fraccion que valga.
+        let r2 = std::f64::consts::SQRT_2;
+        let fold_text = format!(
+            r#"{{"vertices_coords":[[0,0],[10,0],[10,10],[0,10],[{a},0],[{a},10],[{b},0],[{b},10]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[4,5],[6,7]],"edges_assignment":["B","B","B","B","M","V"]}}"#,
+            a = r2,
+            b = 3.0 * r2
+        );
+        let (doc, _prefs, note) =
+            parse_incoming(&fold_text, IncomingKind::Pattern).expect("importa");
+        let fams = doc.grid_families();
+        assert_ne!(
+            doc.grid_spec(),
+            editor_core::document::GridSpec::Off,
+            "no se deja al usuario sin cuadricula"
+        );
+        assert!(fams.vertical >= 4 && fams.horizontal >= 4, "la cuadricula es usable: {fams:?}");
+        assert_eq!(fams.diag45, 0, "las diagonales NO se inventan");
+        let n = note.expect("y se avisa");
+        let bajo = n.to_lowercase();
+        assert!(
+            bajo.contains("escala") && bajo.contains("no es su rejilla"),
+            "el aviso dice que es una ayuda de dibujo, no la rejilla del patron: {n}"
+        );
+    }
+
+    /// GARANTIZA que un patron que NO PLIEGA se abre igualmente.
+    ///
+    /// La inferencia de rejilla necesita re-planarizar el documento, y un
+    /// patron ajeno con un pliegue colgante no re-planariza. Eso hacia que una
+    /// funcion ACCESORIA —la ayuda de dibujo— abortara la funcion ESENCIAL:
+    /// abrir el patron. El usuario veia «no carga» cuando en realidad habia
+    /// cargado y se tiraba a la basura.
+    ///
+    /// Un patron a medio rematar es justo lo que se quiere abrir EN EL EDITOR,
+    /// que es donde se remata.
+    #[test]
+    fn un_patron_que_no_pliega_se_abre_igual() {
+        // Cuadrado de papel y un pliegue suelto en el centro que no toca nada:
+        // sus dos extremos cuelgan.
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="1" x2="3" y2="2" stroke="#ff0000"/>
+        </svg>"##;
+        let (doc, _prefs, note) = parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern)
+            .expect("un patron con un pliegue colgante SE ABRE");
+        assert_eq!(doc.paper_extent(), (4.0, 4.0), "el papel es el cuadrado");
+        let n = note.expect("y se avisa de que aun no pliega");
+        let bajo = n.to_lowercase();
+        assert!(
+            bajo.contains("pliega") || bajo.contains("planariza"),
+            "el aviso dice por que no plegara todavia: {n}"
         );
     }
 

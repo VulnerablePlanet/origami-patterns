@@ -28,6 +28,7 @@
 //! geometría en `engine::planar` y el veredicto en `validate_crease_pattern`.
 
 pub mod app;
+pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;
 pub mod collision_feedback;
@@ -45,6 +46,7 @@ pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
 pub mod input_map;
+pub mod physics_pacing;
 pub mod picking;
 pub mod presets;
 pub mod selection;
