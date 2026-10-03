@@ -1457,10 +1457,31 @@ pub enum SolverKind {
 /// Con qué se relaja CADA IMAGEN de la banda del afinado (la NEB de
 /// [`PhysicsSession::begin_refinement`]).
 ///
-/// EXPERIMENTAL (cambio `modelo-energia-plegado`, tarea 3.2): existe para medir
-/// si un Newton con barrera de contacto puede sustituir al XPBD en ese paso
-/// (criterio E2). `Xpbd` es el valor por defecto y es BIT A BIT el relajador de
-/// siempre (lo fija `engine/tests/neb_huella_test.rs`).
+/// Es el selector de la variante C del cambio `modelo-energia-plegado`: ¿puede
+/// un Newton implícito con barrera de contacto hacer el trabajo del XPBD en el
+/// paso que se lleva el 97 % del tiempo del afinado? `Xpbd` es el valor por
+/// DEFECTO y es BIT A BIT el relajador de siempre (lo fijan la huella FNV del
+/// XPBD de la sesión y `engine/tests/neb_huella_test.rs`).
+///
+/// # Por qué XPBD sigue siendo el defecto
+///
+/// Lo medido en el gate (2026-10-03, waterbomb 3×3, perfil `ci`,
+/// `engine/tests/contact_barrier_experiment.rs`):
+///
+/// - CALIDAD: `Newton` la mejora. Cinco de las nueve celdas de la rejilla de la
+///   barrera dejan el pico de estirado en 9.24–10.56 % frente al 11.53 % del
+///   XPBD, con el mismo extremo (0.00 %), cero penetraciones y desenlace
+///   `Adopted`.
+/// - TIEMPO: el criterio E2 (≤ 0.5·T_x) NO se cumplía: 0.69–1.16·T_x en la NEB
+///   3×3, y en 6×6 el Newton costaba 18–19 ms por imagen frente a 4.9–5.9 ms
+///   del XPBD (3.5×; el criterio C.2 pide ≤ 2×).
+/// - El perfil por bloques ([`BandProfile`], `engine/tests/neb_perfil.rs`)
+///   corrigió la lectura del gate: el coste «común» de la NEB (CCD, ventanas de
+///   reparación, resto) es ~3 % en el 3×3; casi todo el tiempo ES la
+///   relajación, con XPBD y con Newton.
+///
+/// Mientras C.2 no se cumpla con los umbrales sin reinterpretar, el defecto
+/// no cambia. Revertir es no tocar nada: no hay otro interruptor.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum BandRelaxer {
     /// `BAND_SWEEPS` barridos de XPBD con contactos (el de siempre).
@@ -1469,6 +1490,39 @@ pub enum BandRelaxer {
     /// Una minimización de Newton implícito por imagen —solo bisagras de
     /// flexión, sin objetivo de pliegue— con la barrera de contacto dada.
     Newton(crate::newton_fold::BarrierParams),
+}
+
+/// Perfil por bloques del afinado de la banda (la NEB): dónde se va el tiempo.
+///
+/// Instrumentación de MEDIDA del cambio `modelo-energia-plegado` (variante C):
+/// está apagada (`PhysicsSession::band_profile = None`, sin una sola llamada al
+/// reloj) y, encendida, no cambia ningún resultado (lo fija
+/// `engine/tests/neb_huella_test.rs`). Se lee con
+/// `engine/tests/neb_perfil.rs`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BandProfile {
+    /// `refine_step` entero, sumado sobre todas las imágenes.
+    pub pasos: std::time::Duration,
+    /// Imágenes relajadas.
+    pub imagenes: usize,
+    /// `relax_band_image` entera (el relajador, sea XPBD o Newton).
+    pub relajacion: std::time::Duration,
+    /// Solo con XPBD: `active_contacts` previo a los barridos.
+    pub xpbd_contactos: std::time::Duration,
+    /// Solo con XPBD: los `BAND_SWEEPS` barridos.
+    pub xpbd_barridos: std::time::Duration,
+    /// `advance_with_ccd` que audita el desplazamiento de cada imagen.
+    pub ccd: std::time::Duration,
+    /// Ventanas de comprobación: `repair_band` sobre la candidata.
+    pub ventana_reparacion: std::time::Duration,
+    /// Ventanas de comprobación: Möller sobre toda la candidata y su estirado.
+    pub ventana_chequeo: std::time::Duration,
+    /// Estirado máximo de la banda al cerrar cada pasada.
+    pub pasada_estirado: std::time::Duration,
+    /// `finish_refinement` (reparación final, juicio y adopción).
+    pub cierre: std::time::Duration,
+    /// Desglose del Newton (a cero con XPBD).
+    pub newton: crate::newton_fold::NewtonTimers,
 }
 
 /// Sesión de simulación física: todo el estado necesario para avanzar el papel.
@@ -1525,6 +1579,10 @@ pub struct PhysicsSession {
     /// Lo que ha hecho el Newton en las imágenes del último afinado (a cero con
     /// [`BandRelaxer::Xpbd`]). Se reinicia al empezar cada afinado.
     pub band_newton_stats: crate::newton_fold::NewtonStats,
+    /// Perfil por bloques del afinado. `None` (lo normal) = sin relojes; con
+    /// `Some(Default::default())` antes de [`Self::begin_refinement`] se acumula.
+    /// Ver [`BandProfile`].
+    pub band_profile: Option<BandProfile>,
     /// Pasos dados desde el último avance del objetivo. Interno del ritmo de la
     /// animación.
     pub steps_since_advance: u32,
@@ -1851,6 +1909,7 @@ impl PhysicsSession {
             newton_stats: crate::newton_fold::NewtonStats::default(),
             band_relaxer: BandRelaxer::default(),
             band_newton_stats: crate::newton_fold::NewtonStats::default(),
+            band_profile: None,
             steps_since_advance: 0,
             pending_relax: 0,
             trajectory: None,
@@ -2288,6 +2347,9 @@ impl PhysicsSession {
             newton_ws: Default::default(),
         });
         self.band_newton_stats = crate::newton_fold::NewtonStats::default();
+        if self.band_profile.is_some() {
+            self.band_profile = Some(BandProfile::default());
+        }
         true
     }
 
@@ -2327,6 +2389,7 @@ impl PhysicsSession {
         image: &[Point3<f64>],
         bending: &[Hinge],
         ws: &mut crate::newton_fold::NewtonWorkspace,
+        mut prof: Option<&mut BandProfile>,
     ) -> (Vec<Point3<f64>>, Option<crate::newton_fold::SampleReport>) {
         let mut est = PhysicsState {
             positions: image.to_vec(),
@@ -2342,7 +2405,12 @@ impl PhysicsSession {
                     isometry_passes: 1,
                     ..self.integrator
                 };
+                let c = prof.is_some().then(std::time::Instant::now);
                 let contacts = active_contacts(&self.mesh, &est.positions, self.contact_thickness);
+                if let (Some(c), Some(p)) = (c, prof.as_deref_mut()) {
+                    p.xpbd_contactos += c.elapsed();
+                }
+                let c = prof.is_some().then(std::time::Instant::now);
                 for _ in 0..BAND_SWEEPS {
                     for v in est.velocities.iter_mut() {
                         *v = Vector3::zeros();
@@ -2357,6 +2425,9 @@ impl PhysicsSession {
                         &contacts,
                         self.contact_thickness,
                     );
+                }
+                if let (Some(c), Some(p)) = (c, prof) {
+                    p.xpbd_barridos += c.elapsed();
                 }
                 (est.positions, None)
             }
@@ -2391,6 +2462,12 @@ impl PhysicsSession {
         let Some(mut r) = self.refining.take() else {
             return;
         };
+        // Perfil: se saca de `self` para poder pasarlo a `relax_band_image(&self)`.
+        let mut perfil = self.band_profile.take();
+        let t_paso = perfil.is_some().then(std::time::Instant::now);
+        if perfil.is_some() && r.newton_ws.timers.is_none() {
+            r.newton_ws.timers = Some(Default::default());
+        }
         let ultima = r.band.len() - 1;
         let i = r.next;
 
@@ -2411,7 +2488,13 @@ impl PhysicsSession {
         // FUERZA REAL: un tramo de relajación sobre la variedad rígida —barras
         // duras y paneles planos, SIN objetivo de pliegue—, con los contactos
         // puestos para que respete el grosor del papel. Ver [`Self::relax_band_image`].
-        let (relajada, informe) = self.relax_band_image(&r.band[i], &r.bending, &mut r.newton_ws);
+        let t_relaja = perfil.is_some().then(std::time::Instant::now);
+        let (relajada, informe) =
+            self.relax_band_image(&r.band[i], &r.bending, &mut r.newton_ws, perfil.as_mut());
+        if let (Some(c), Some(p)) = (t_relaja, perfil.as_mut()) {
+            p.relajacion += c.elapsed();
+            p.imagenes += 1;
+        }
         if let Some(inf) = informe {
             self.band_newton_stats.record(&inf);
         }
@@ -2438,7 +2521,11 @@ impl PhysicsSession {
             masses: self.state.masses.clone(),
             bars: self.state.bars.clone(),
         };
+        let t_ccd = perfil.is_some().then(std::time::Instant::now);
         advance_with_ccd(&mut estado, &self.mesh, &propuesta, &self.ccd, self.safety);
+        if let (Some(c), Some(p)) = (t_ccd, perfil.as_mut()) {
+            p.ccd += c.elapsed();
+        }
         r.band[i] = estado.positions;
 
         r.next += 1;
@@ -2453,8 +2540,12 @@ impl PhysicsSession {
             // grande, llegaba a las 300 y terminaba en 2.69 %. Un detector que
             // castiga al mediano y deja pasar al grande está mal calibrado, no
             // está detectando nada.
+            let t_peor = perfil.is_some().then(std::time::Instant::now);
             let peor =
                 r.band.iter().map(|p| max_bar_strain(p, &self.state.bars)).fold(0.0_f64, f64::max);
+            if let (Some(c), Some(p)) = (t_peor, perfil.as_mut()) {
+                p.pasada_estirado += c.elapsed();
+            }
             // CADA VENTANA se guarda una candidata, ya reparada y comprobada.
             //
             // Guardar simplemente «la de menor estirado» no vale, y está medido:
@@ -2468,13 +2559,21 @@ impl PhysicsSession {
             // Comprobar cuesta —es cuadrático en triángulos— y por eso se hace
             // una vez por ventana y no por pasada.
             if r.pass % BAND_STALL_WINDOW == 0 {
+                let t_rep = perfil.is_some().then(std::time::Instant::now);
                 let mut candidata = r.band.clone();
                 repair_band(&self.mesh, &mut candidata, &r.original);
+                if let (Some(c), Some(p)) = (t_rep, perfil.as_mut()) {
+                    p.ventana_reparacion += c.elapsed();
+                }
+                let t_chk = perfil.is_some().then(std::time::Instant::now);
                 let limpia = !band_interior_self_intersects(&self.mesh, &candidata);
                 let suyo = candidata
                     .iter()
                     .map(|p| max_bar_strain(p, &self.state.bars))
                     .fold(0.0_f64, f64::max);
+                if let (Some(c), Some(p)) = (t_chk, perfil.as_mut()) {
+                    p.ventana_chequeo += c.elapsed();
+                }
                 if limpia && suyo < r.mejor {
                     r.mejor = suyo;
                     r.la_mejor = candidata;
@@ -2488,8 +2587,17 @@ impl PhysicsSession {
             }
             let _ = peor;
         }
+        if let (Some(c), Some(p)) = (t_paso, perfil.as_mut()) {
+            p.pasos += c.elapsed();
+            p.newton = r.newton_ws.timers.unwrap_or_default();
+        }
+        self.band_profile = perfil;
         if r.pass >= BAND_PASSES || r.stalled >= BAND_STALL_WINDOWS {
+            let t_cierre = self.band_profile.is_some().then(std::time::Instant::now);
             self.finish_refinement(r);
+            if let (Some(c), Some(p)) = (t_cierre, self.band_profile.as_mut()) {
+                p.cierre += c.elapsed();
+            }
         } else {
             self.refining = Some(r);
         }
@@ -3812,7 +3920,7 @@ mod tests {
         assert!(antes > 0.01, "la imagen de partida debe estar sucia: {antes}");
 
         let mut ws = Default::default();
-        let (x, inf) = s.relax_band_image(&imagen, &bending, &mut ws);
+        let (x, inf) = s.relax_band_image(&imagen, &bending, &mut ws, None);
         assert!(inf.is_none(), "con Xpbd no hay informe de Newton");
         assert_eq!(x.len(), imagen.len());
 
@@ -3821,7 +3929,7 @@ mod tests {
             kappa_over_kstretch: 1.0,
         });
         let mut ws = Default::default();
-        let (x, inf) = s.relax_band_image(&imagen, &bending, &mut ws);
+        let (x, inf) = s.relax_band_image(&imagen, &bending, &mut ws, None);
         let inf = inf.expect("con Newton hay informe");
         assert!(x.iter().all(|p| p.coords.iter().all(|c| c.is_finite())), "NaN en la imagen");
         let despues = max_bar_strain(&x, &s.state.bars);

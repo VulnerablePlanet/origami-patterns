@@ -83,6 +83,72 @@ pub struct NewtonWorkspace {
     /// barrera acopla nodos que ningún elemento fijo acopla, así que el patrón
     /// CRECE. Solo crece (la unión se conserva entre muestras del recorrido).
     pub contact_blocks: std::collections::BTreeSet<(usize, usize)>,
+    /// Cronómetros por bloque de [`solve_sample`]. `None` (lo normal) = NO se
+    /// llama a ningún reloj y el solver es el de siempre; con `Some` se acumulan
+    /// los tiempos (medida del cambio `modelo-energia-plegado`, ver
+    /// [`NewtonTimers`]). Nunca altera un resultado.
+    pub timers: Option<NewtonTimers>,
+}
+
+/// Tiempo acumulado por bloque dentro de [`solve_sample`] (solo se rellena si
+/// `NewtonWorkspace::timers` es `Some`). No es un criterio: es el perfil que
+/// dice DÓNDE se va el tiempo del Newton (ver `engine/tests/neb_perfil.rs`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NewtonTimers {
+    /// `solve_sample` entera.
+    pub total: std::time::Duration,
+    /// Construcción de los términos de energía.
+    pub terminos: std::time::Duration,
+    /// Patrón disperso + ANÁLISIS SIMBÓLICO (primera muestra y reconstrucciones).
+    pub patron_simbolico: std::time::Duration,
+    /// Gradiente de los términos.
+    pub gradiente: std::time::Duration,
+    /// Barrera: pares activos, derivadas y su gradiente/Hessiano/energía.
+    pub barrera: std::time::Duration,
+    /// ENSAMBLADO del Hessiano de los términos (sin la barrera).
+    pub hessiano: std::time::Duration,
+    /// Factorización de Cholesky numérica (incluye reintentos con LM).
+    pub factorizacion: std::time::Duration,
+    /// Resolución triangular `d = −H⁻¹g`.
+    pub resolucion: std::time::Duration,
+    /// Búsqueda lineal: evaluaciones de Φ (sin la barrera, que va en `barrera`).
+    pub busqueda_phi: std::time::Duration,
+    /// Búsqueda lineal: la CCD que acota el paso.
+    pub busqueda_ccd: std::time::Duration,
+    /// Cola de la muestra: gradiente final y contactos que anulan velocidades.
+    pub cola: std::time::Duration,
+    /// Iteraciones de Newton aceptadas (suma).
+    pub iters: usize,
+}
+
+impl NewtonTimers {
+    /// Suma de los bloques medidos (el resto de `total` es «sin atribuir»).
+    pub fn atribuido(&self) -> std::time::Duration {
+        self.terminos
+            + self.patron_simbolico
+            + self.gradiente
+            + self.barrera
+            + self.hessiano
+            + self.factorizacion
+            + self.resolucion
+            + self.busqueda_phi
+            + self.busqueda_ccd
+            + self.cola
+    }
+}
+
+/// Arranca un cronómetro solo si hay perfil (sin perfil no hay llamada al reloj).
+#[inline]
+fn tic(on: bool) -> Option<std::time::Instant> {
+    on.then(std::time::Instant::now)
+}
+
+/// Suma lo transcurrido desde `tic` a `acc` (no hace nada sin cronómetro).
+#[inline]
+fn toc(t: Option<std::time::Instant>, acc: &mut std::time::Duration) {
+    if let Some(t) = t {
+        *acc += t.elapsed();
+    }
 }
 
 impl std::fmt::Debug for NewtonWorkspace {
@@ -366,12 +432,21 @@ pub fn solve_sample(
     let pinned_full: Vec<bool> = (0..n).map(|i| pinned.get(i).copied().unwrap_or(false)).collect();
     let pinned = &pinned_full[..];
     let mut report = SampleReport::default();
+    // Cronómetros por bloque: `None` = sin reloj (el camino de siempre).
+    let mut tm = ws.timers.take();
+    let on = tm.is_some();
+    let mut t = NewtonTimers::default();
+    let t_total = tic(on);
 
+    let c = tic(on);
     let terms = build_terms(state, hinges, mat, p, pinned, targets, progress);
+    toc(c, &mut t.terminos);
     // Patrón y símbolo: UNA vez por recorrido (la malla no cambia); solo CRECE si
     // un par de la barrera acopla nodos que ningún elemento acopla.
     if ws.symbolic.is_none() || ws.slots.n_dofs() != 3 * n {
+        let c = tic(on);
         construir_patron(&terms, n, ws);
+        toc(c, &mut t.patron_simbolico);
     }
     let (mut sym, mut pat) = (
         ws.symbolic.clone().expect("símbolo recién construido"),
@@ -387,7 +462,9 @@ pub fn solve_sample(
         )
     });
     if let Some(b) = barrera.as_mut() {
+        let c = tic(on);
         report.barrier_excluded = b.begin_sample(&state.positions);
+        toc(c, &mut t.barrera);
     }
 
     // Longitud característica (barra media) y tolerancias absolutas.
@@ -414,8 +491,11 @@ pub fn solve_sample(
         // Copia local: `ctx` no puede tomar prestado `ws` mientras el patrón crece.
         let theta_iter = ws.theta_prev.clone();
         let ctx = TermCtx { progress, theta_prev: &theta_iter };
+        let c = tic(on);
         let mut g = gradient(&terms, &x, &ctx);
+        toc(c, &mut t.gradiente);
         // Barrera: pares dentro de d̂ EN ESTE x (se recalculan cada iteración).
+        let c = tic(on);
         let evals = match &barrera {
             Some(b) => {
                 let pares = b.active(&x);
@@ -426,13 +506,16 @@ pub fn solve_sample(
             }
             None => Vec::new(),
         };
+        toc(c, &mut t.barrera);
         // Patrón CRECIENTE: si algún par acopla nodos fuera del patrón se amplía con
         // la unión acumulada y se rehace el símbolo (re-análisis simbólico). Solo
         // ocurre cuando un par NUEVO aparece; el resto del recorrido lo reutiliza.
         let falta = BarrierContext::missing_blocks(&evals, &ws.slots);
         if !falta.is_empty() {
             ws.contact_blocks.extend(falta);
+            let c = tic(on);
             construir_patron(&terms, n, ws);
+            toc(c, &mut t.patron_simbolico);
             sym = ws.symbolic.clone().expect("símbolo recién construido");
             pat = ws.pattern.clone().expect("patrón recién construido");
             values = vec![0.0; ws.slots.nnz()];
@@ -440,11 +523,15 @@ pub fn solve_sample(
         }
         values.fill(0.0);
         {
+            let c = tic(on);
             let mut h = HessianAssembler::sparse(&ws.slots, &mut values);
-            for t in &terms {
-                t.add_hessian(&x, &ctx, &mut h);
+            for term in &terms {
+                term.add_hessian(&x, &ctx, &mut h);
             }
+            toc(c, &mut t.hessiano);
+            let c = tic(on);
             BarrierContext::add_hessian(&evals, &mut h);
+            toc(c, &mut t.barrera);
         }
         ws.slots.apply_dirichlet(&mut values, &mut g, pinned);
         report.grad_inf = norma_inf(&g);
@@ -455,10 +542,23 @@ pub fn solve_sample(
         let rhs = Mat::from_fn(3 * n, 1, |r, _| -g[r / 3][r % 3]);
         // Φ de cada prueba de Armijo INCLUYE la barrera, con sus pares recalculados
         // en el punto de prueba (con `None` es `potential` a secas).
+        let phi_t = std::cell::Cell::new(std::time::Duration::ZERO);
+        let phi_b = std::cell::Cell::new(std::time::Duration::ZERO);
         let phi = |y: &[Point3<f64>]| {
+            let c = tic(on);
             let e = potential(&terms, y, &ctx);
+            if let Some(c) = c {
+                phi_t.set(phi_t.get() + c.elapsed());
+            }
             match &barrera {
-                Some(b) => e + b.energy(y),
+                Some(b) => {
+                    let c = tic(on);
+                    let v = e + b.energy(y);
+                    if let Some(c) = c {
+                        phi_b.set(phi_b.get() + c.elapsed());
+                    }
+                    v
+                }
                 None => e,
             }
         };
@@ -470,14 +570,20 @@ pub fn solve_sample(
         for intento in 0..=p.lm_max {
             let mu = mu_del_intento(intento, p.lm_mu0);
             report.lm_used |= mu > 0.0;
-            let Some(llt) = factor_con_mu(&sym, &pat, &ws.slots, &values, &inercia, mu) else {
+            let c = tic(on);
+            let llt = factor_con_mu(&sym, &pat, &ws.slots, &values, &inercia, mu);
+            toc(c, &mut t.factorizacion);
+            let Some(llt) = llt else {
                 continue;
             };
+            let c = tic(on);
             let sol = llt.solve(&rhs);
+            toc(c, &mut t.resolucion);
             let d: Vec<Vector3<f64>> = (0..n)
                 .map(|i| Vector3::new(sol[(3 * i, 0)], sol[(3 * i + 1, 0)], sol[(3 * i + 2, 0)]))
                 .collect();
             let slope: f64 = g.iter().zip(&d).map(|(a, b)| a.dot(b)).sum();
+            let c = tic(on);
             let ls = armijo_toi(
                 &x,
                 &d,
@@ -490,6 +596,14 @@ pub fn solve_sample(
                 p.armijo_c1,
                 p.max_backtracks,
             );
+            if let Some(c) = c {
+                // La búsqueda entera menos las evaluaciones de Φ = la CCD.
+                let total = c.elapsed();
+                let evaluaciones = phi_t.get() + phi_b.get();
+                t.busqueda_ccd += total.saturating_sub(evaluaciones);
+            }
+            t.busqueda_phi += phi_t.take();
+            t.barrera += phi_b.take();
             report.toi_limited |= ls.toi_limited;
             match ls.outcome {
                 LineSearchOutcome::Step { alpha } => {
@@ -513,12 +627,14 @@ pub fn solve_sample(
         // Se actualiza al ACEPTAR cada iteración (continuidad en ±π).
         unwrap_hinge_angles(&x, hinges, &mut ws.theta_prev);
         report.iters += 1;
+        t.iters += 1;
         if alpha * norma_inf(&d) <= step_tol {
             break;
         }
     }
 
     // Gradiente final (el del bucle es el de la iteración anterior).
+    let c_cola = tic(on);
     {
         let ctx = TermCtx { progress, theta_prev: &ws.theta_prev };
         let mut g = gradient(&terms, &x, &ctx);
@@ -545,6 +661,23 @@ pub fn solve_sample(
             state.velocities[v] = Vector3::zeros();
         }
     }
+    toc(c_cola, &mut t.cola);
+    if let Some(acc) = tm.as_mut() {
+        toc(t_total, &mut t.total);
+        acc.total += t.total;
+        acc.terminos += t.terminos;
+        acc.patron_simbolico += t.patron_simbolico;
+        acc.gradiente += t.gradiente;
+        acc.barrera += t.barrera;
+        acc.hessiano += t.hessiano;
+        acc.factorizacion += t.factorizacion;
+        acc.resolucion += t.resolucion;
+        acc.busqueda_phi += t.busqueda_phi;
+        acc.busqueda_ccd += t.busqueda_ccd;
+        acc.cola += t.cola;
+        acc.iters += t.iters;
+    }
+    ws.timers = tm;
     report
 }
 
@@ -787,6 +920,35 @@ mod tests {
         assert!(r.iters >= 1 && r.iters <= p.max_iters, "{r:?}");
         assert!(!r.lm_used, "con la PSD proyectada LM no hace falta: {r:?}");
         assert!(r.grad_inf.is_finite());
+    }
+
+    /// Los cronómetros por bloque NO cambian el resultado (bit a bit) y
+    /// acumulan: `total > 0`, las iteraciones coinciden con el informe y la suma
+    /// de los bloques no excede el total.
+    #[test]
+    fn los_cronometros_no_cambian_el_resultado_y_acumulan() {
+        let th = theta_en(2.2);
+        let (p, pinned) = (NewtonParams::default(), vec![false; 4]);
+        let mut a = montaje(2.2, th.signum());
+        let mut ws_a = NewtonWorkspace::default();
+        let ra = resolver(&mut a, 0.5, &p, &mut ws_a, &pinned);
+        assert!(ws_a.timers.is_none(), "sin perfil no se crea nada");
+
+        let mut b = montaje(2.2, th.signum());
+        let mut ws_b =
+            NewtonWorkspace { timers: Some(NewtonTimers::default()), ..Default::default() };
+        let rb = resolver(&mut b, 0.5, &p, &mut ws_b, &pinned);
+        assert_eq!(ra, rb);
+        for (u, v) in a.state.positions.iter().zip(&b.state.positions) {
+            for k in 0..3 {
+                assert_eq!(u[k].to_bits(), v[k].to_bits());
+            }
+        }
+        let t = ws_b.timers.expect("el perfil se conserva");
+        assert!(t.total > std::time::Duration::ZERO);
+        assert_eq!(t.iters, rb.iters);
+        assert!(t.atribuido() <= t.total, "{:?} > {:?}", t.atribuido(), t.total);
+        assert!(t.factorizacion > std::time::Duration::ZERO);
     }
 
     /// Los nodos fijos no se mueven ni cogen velocidad.
