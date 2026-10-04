@@ -42,13 +42,58 @@ fn huella(frames: &[Vec<Point3<f64>>]) -> u64 {
     h
 }
 
-/// GARANTIZA (P1/P3): con `SolverKind::Xpbd` el recorrido es IDÉNTICO BIT A BIT
-/// al que producía el código previo a introducir `relax_sample`. La huella
-/// dorada se calculó sobre el commit anterior a este cambio.
+/// Referencia del recorrido XPBD (fotograma, x, y, z), grabada sobre el commit
+/// anterior a introducir `relax_sample`.
+const XPBD_REFERENCIA: &str = include_str!("fixtures/xpbd_recorrido_referencia.txt");
+
+/// Tolerancia absoluta de la comparación con la referencia (papel de lado ~10).
+///
+/// POR QUÉ NO UNA HUELLA BIT A BIT: la huella FNV grabada en Windows fallaba en
+/// el CI (Linux x86_64) porque `sin`/`cos`/`atan2` salen de la libm de cada
+/// plataforma y difieren en el último bit. MEDIDO (mismo código, Windows vs
+/// contenedor `rust:1.97.1`): el fotograma 0-8 coincide exacto y la diferencia
+/// crece con el recorrido (6e-17 en el 9, 2e-13 en el 14, 1.8e-7 en el 19): el
+/// XPBD amplifica el último bit. 1e-4 deja ~500x de margen sobre lo medido y
+/// sigue siendo órdenes de magnitud MENOR que cualquier cambio real del
+/// algoritmo (otro `relax_per_advance` o restricción mueve vértices décimas).
+const XPBD_TOL: f64 = 1e-4;
+
+/// GARANTIZA (P1/P3): con `SolverKind::Xpbd` el recorrido es el que producía el
+/// código previo a introducir `relax_sample`, dentro de `XPBD_TOL` (no bit a bit:
+/// ver la tolerancia).
 #[test]
-fn xpbd_conserva_el_recorrido_bit_a_bit() {
+fn xpbd_conserva_el_recorrido() {
     let frames = recorrido(20, |_| {});
-    assert_eq!(huella(&frames), 4526933774460512457, "el recorrido XPBD cambió");
+    let referencia: Vec<(usize, [f64; 3])> = XPBD_REFERENCIA
+        .lines()
+        .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+        .map(|l| {
+            let mut it = l.split_whitespace();
+            let k: usize = it.next().unwrap().parse().unwrap();
+            let mut c = [0.0; 3];
+            for v in c.iter_mut() {
+                *v = it.next().unwrap().parse().unwrap();
+            }
+            (k, c)
+        })
+        .collect();
+    let obtenido: Vec<(usize, [f64; 3])> = frames
+        .iter()
+        .enumerate()
+        .flat_map(|(k, f)| f.iter().map(move |p| (k, [p.x, p.y, p.z])))
+        .collect();
+    assert_eq!(obtenido.len(), referencia.len(), "mismo número de vértices y fotogramas");
+    let mut peor = 0.0f64;
+    for ((k, a), (kr, b)) in obtenido.iter().zip(&referencia) {
+        assert_eq!(k, kr, "fotograma desalineado");
+        for i in 0..3 {
+            peor = peor.max((a[i] - b[i]).abs());
+        }
+    }
+    assert!(
+        peor <= XPBD_TOL,
+        "el recorrido XPBD cambió: desviación máxima {peor:e} > {XPBD_TOL:e}"
+    );
 }
 
 /// GARANTIZA: `SolverKind::Xpbd` es el valor por defecto de la sesión (este lote
