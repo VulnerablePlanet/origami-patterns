@@ -615,6 +615,47 @@ pub fn straight_cross_vertices(cp: &CreasePattern) -> Vec<VertexId> {
         .collect()
 }
 
+/// Vértices INTERIORES donde el papel es RÍGIDO por pura geometría local: los
+/// que explican un `rigid_dof == Some(0)`. Responde DÓNDE, que el conteo de GDL
+/// no dice.
+///
+/// Dos casos, los mismos que el aviso del cliente describe al usuario (contando
+/// solo pliegues reales, montaña o valle):
+/// - grado 2 con los dos pliegues EN ÁNGULO (una V): sin recta que gire, no hay
+///   movimiento posible. Dos pliegues colineales sí giran (son una recta).
+/// - grado 3 sin ningún par colineal (tres direcciones distintas). Con un par
+///   colineal (una T) el papel sí gira por la recta, así que no se acusa.
+///
+/// Es una condición SUFICIENTE y local: puede haber otros bloqueos globales que
+/// no aparecen aquí; en ese caso la lista sale vacía y el aviso no inventa un
+/// sitio. Reutiliza `COLLINEAR_TOL` (misma noción de «opuestas» que
+/// [`straight_cross_vertices`]).
+pub fn rigid_blocking_vertices(cp: &CreasePattern) -> Vec<VertexId> {
+    cp.interior_vertices()
+        .filter(|&v| {
+            // Direcciones unitarias de los pliegues REALES que salen de `v`.
+            let dirs: Vec<_> = cp
+                .vertex_star(v)
+                .into_iter()
+                .filter(|&c| cp.creases[c].assignment.is_fold())
+                .filter_map(|c| {
+                    let ci = &cp.creases[c];
+                    let otro = if ci.v0 == v { ci.v1 } else { ci.v0 };
+                    let d = cp.vertices[otro].position - cp.vertices[v].position;
+                    let n = d.norm();
+                    (n > 0.0).then(|| d / n)
+                })
+                .collect();
+            let opuestas = |a: usize, b: usize| (dirs[a] + dirs[b]).norm() <= COLLINEAR_TOL;
+            match dirs.len() {
+                2 => !opuestas(0, 1),
+                3 => !(opuestas(0, 1) || opuestas(0, 2) || opuestas(1, 2)),
+                _ => false,
+            }
+        })
+        .collect()
+}
+
 /// Cuántos pliegues puede tener este patrón A MEDIO DOBLAR a la vez sin estirar
 /// el papel. Cota superior.
 ///

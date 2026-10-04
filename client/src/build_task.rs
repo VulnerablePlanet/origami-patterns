@@ -83,7 +83,9 @@ pub enum BuildComputation {
     Physics {
         session: Box<PhysicsSession>,
         cp: CreasePattern,
-        report: ValidationReport,
+        // En caja: el informe creció con `rigid_blockers` y el enum pasaba del
+        // umbral de `large_enum_variant`.
+        report: Box<ValidationReport>,
         reason: PhysicsReason,
     },
     /// No valida por otra causa (colisión, …). Lleva el CP para localizar cada
@@ -155,7 +157,12 @@ fn physics(
 ) -> BuildComputation {
     let params = PhysicsParams::default();
     match PhysicsSession::folded_from_pattern_with(&cp, &params, Material::default(), hint) {
-        Ok(session) => BuildComputation::Physics { session: Box::new(session), cp, report, reason },
+        Ok(session) => BuildComputation::Physics {
+            session: Box::new(session),
+            cp,
+            report: Box::new(report),
+            reason,
+        },
         Err(err) => BuildComputation::Failed(format!("No se pudo plegar: {err}")),
     }
 }

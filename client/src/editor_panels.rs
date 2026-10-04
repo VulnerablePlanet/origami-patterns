@@ -331,30 +331,29 @@ pub fn editor_panels(
     // Diálogo de violaciones del último "Simular en 3D".
     let mut open = rejection.0.is_some();
     if let Some(info) = &rejection.0 {
-        egui::Window::new("El patrón no valida").open(&mut open).default_width(380.0).show(
-            ctx,
-            |ui| {
-                ui.label(&info.summary);
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for (text, position) in &info.items {
-                        match position {
-                            Some(p) => {
-                                let link = ui
-                                    .link(format!("• {text}"))
-                                    .on_hover_text("click: localizar en el lienzo");
-                                if link.clicked() {
-                                    focus.0 = Some(*p);
-                                }
-                            }
-                            None => {
-                                ui.label(format!("• {text}"));
+        // Un aviso (el plegado salió adelante) no «no valida»: título aparte.
+        let title = if info.warning { "Detalle del aviso" } else { "El patrón no valida" };
+        egui::Window::new(title).open(&mut open).default_width(380.0).show(ctx, |ui| {
+            ui.label(&info.summary);
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (text, position) in &info.items {
+                    match position {
+                        Some(p) => {
+                            let link = ui
+                                .link(format!("• {text}"))
+                                .on_hover_text("click: localizar en el lienzo");
+                            if link.clicked() {
+                                focus.0 = Some(*p);
                             }
                         }
+                        None => {
+                            ui.label(format!("• {text}"));
+                        }
                     }
-                });
-            },
-        );
+                }
+            });
+        });
     }
     if !open {
         rejection.0 = None;

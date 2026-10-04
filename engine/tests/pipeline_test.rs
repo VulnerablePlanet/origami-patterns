@@ -191,3 +191,52 @@ fn the_same_star_passes_the_local_stage_once_the_blb_crease_flips() {
     assert_eq!(report.local_flat_foldability, StageStatus::Passed);
     assert!(report.flat_fold_violations.is_empty());
 }
+
+/// Hoja cuadrada con UN vértice interior de grado 2 (una V hacia dos esquinas):
+/// el papel es rígido ahí, y el informe debe decir DÓNDE además de cuántos GDL.
+fn v_sheet() -> CreasePattern {
+    CreasePattern::from_json_str(
+        r#"{
+      "vertices": [
+        { "position": [0.0, 0.0], "is_boundary": true },
+        { "position": [4.0, 0.0], "is_boundary": true },
+        { "position": [4.0, 4.0], "is_boundary": true },
+        { "position": [0.0, 4.0], "is_boundary": true },
+        { "position": [2.0, 2.0], "is_boundary": false }
+      ],
+      "creases": [
+        { "v0": 0, "v1": 1, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 1, "v1": 2, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 2, "v1": 3, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 3, "v1": 0, "assignment": "Border", "target_fold_angle": 0.0 },
+        { "v0": 4, "v1": 0, "assignment": "Mountain", "target_fold_angle": -3.14159265 },
+        { "v0": 4, "v1": 1, "assignment": "Valley", "target_fold_angle": 3.14159265 }
+      ],
+      "faces": [
+        { "vertices": [0, 1, 4] },
+        { "vertices": [1, 2, 3, 0, 4] }
+      ]
+    }"#,
+    )
+    .unwrap()
+}
+
+/// El informe nombra el vértice que bloquea, con su posición de papel.
+#[test]
+fn a_rigid_sheet_reports_where_it_blocks() {
+    let report = validate_crease_pattern(&v_sheet(), &ValidationConfig::default());
+    assert_eq!(report.rigid_dof, Some(0));
+    assert_eq!(report.rigid_blockers.len(), 1, "{:?}", report.rigid_blockers);
+    let b = &report.rigid_blockers[0];
+    assert_eq!(b.vertex, 4);
+    assert_eq!(b.degree, 2);
+    assert_eq!(b.position, (2.0, 2.0));
+}
+
+/// Un patrón que SI pliega no acusa a nadie.
+#[test]
+fn a_foldable_pattern_reports_no_blockers() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
+    assert!(report.rigid_blockers.is_empty());
+}

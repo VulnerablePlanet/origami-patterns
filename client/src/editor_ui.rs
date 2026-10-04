@@ -394,6 +394,9 @@ pub struct EditorContextMenuRes(pub Option<(f32, f32)>);
 /// es por vértice (click en el diálogo → foco en el lienzo).
 #[derive(Debug, Clone)]
 pub struct RejectionInfo {
+    /// `true` si es el detalle de un AVISO (el plegado salió adelante) y no de
+    /// un rechazo: solo cambia el título del diálogo.
+    pub warning: bool,
     pub summary: String,
     /// (descripción, posición de papel si aplica).
     pub items: Vec<(String, Option<(f64, f64)>)>,
@@ -1192,6 +1195,50 @@ pub fn editor_fold_physics(
     out.feedback.0 = BuildFeedback::Computing;
 }
 
+/// «1 vertice» / «N vertices»: la cuenta de bloqueos del aviso de 0 GDL.
+fn plural_vertices(n: usize) -> String {
+    if n == 1 {
+        "1 vertice".to_string()
+    } else {
+        format!("{n} vertices")
+    }
+}
+
+/// El detalle LOCALIZABLE del aviso de 0 GDL, para el diálogo del editor: un
+/// ítem por vértice bloqueante, con su posición para ir a él en el lienzo (igual
+/// que las violaciones de Kawasaki/Maekawa). `None` si no hay nada que señalar.
+fn physics_rejection(report: &ValidationReport, reason: PhysicsReason) -> Option<RejectionInfo> {
+    if reason != PhysicsReason::NotRigid
+        || report.rigid_dof != Some(0)
+        || report.rigid_blockers.is_empty()
+    {
+        return None;
+    }
+    let items = report
+        .rigid_blockers
+        .iter()
+        .map(|b| {
+            let texto = if b.degree == 2 {
+                "Vertice con 2 pliegues en angulo (una V): no gira. Haz que alguno cruce \
+                 RECTO el vertice y siga hasta el otro lado del papel, o anade un cuarto \
+                 pliegue."
+            } else {
+                "Vertice con 3 pliegues en direcciones distintas: no gira. Haz que alguno \
+                 cruce RECTO el vertice, o anade un cuarto pliegue."
+            };
+            (texto.to_string(), Some(b.position))
+        })
+        .collect();
+    Some(RejectionInfo {
+        warning: true,
+        summary: format!(
+            "Papel RIGIDO (0 GDL): {} sin giro. Se simula con FISICA (aproximado).",
+            plural_vertices(report.rigid_blockers.len())
+        ),
+        items,
+    })
+}
+
 /// El aviso de un plegado por FÍSICA, que SALIÓ ADELANTE (ámbar, no rojo).
 fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<String> {
     if reason == PhysicsReason::NotRigid {
@@ -1199,11 +1246,21 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
         // no lo hubo. El aviso NOMBRA el motivo, que no es el mismo en los dos
         // extremos del conteo de GDL; ver `ValidationReport::rigid_dof`.
         return Some(match report.rigid_dof {
-            Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
-                        con 3 en direcciones distintas, no gira. Haz que alguno cruce \
-                        RECTO el vertice, o anade un cuarto. Se simula con FISICA \
-                        (aproximado)"
-                .to_string(),
+            // Mensaje CORTO: este texto va en la barra de estado, y uno largo se
+            // salia de la ventana. La explicacion entera (que hacer) va en el
+            // dialogo, ver `physics_rejection`.
+            Some(0) => match report.rigid_blockers.first() {
+                Some(first) => format!(
+                    "Papel RIGIDO (0 GDL): {} sin giro, el primero en ({:.2}, {:.2}). Se \
+                     simula con FISICA. Detalle: abre el editor (E).",
+                    plural_vertices(report.rigid_blockers.len()),
+                    first.position.0,
+                    first.position.1
+                ),
+                None => "Papel RIGIDO (0 GDL): un vertice no gira. Se simula con FISICA \
+                         (aproximado)."
+                    .to_string(),
+            },
             Some(n) if n > 1 => format!(
                 "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
                  (aproximado)"
@@ -2173,7 +2230,8 @@ pub fn editor_build_finish(
                 refinement_tried: false,
                 refining_last_frame: None,
             });
-            out.rejection.0 = None;
+            // Los vertices que bloquean (0 GDL) quedan como aviso localizable.
+            out.rejection.0 = physics_rejection(&report, reason);
             // Un 3D nuevo: lo anotado antes ya no lo describe, lo de ahora sí.
             out.built.invalidate();
             if let Some(request) = request {
@@ -2244,7 +2302,11 @@ fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
         | PlanarError::CutTooShort { x, y } => Some((*x, *y)),
         _ => None,
     };
-    RejectionInfo { summary: err.to_string(), items: vec![(err.to_string(), position)] }
+    RejectionInfo {
+        warning: false,
+        summary: err.to_string(),
+        items: vec![(err.to_string(), position)],
+    }
 }
 
 /// Detalle estructurado del informe de validación: una entrada por violación
@@ -2353,7 +2415,7 @@ fn rejection_from_report(
         1 => items[0].0.clone(),
         n => format!("{n} problemas de validación (ver diálogo)"),
     };
-    RejectionInfo { summary, items }
+    RejectionInfo { warning: false, summary, items }
 }
 
 /// Órbita de reserva si no había cámara guardada (imposible en la práctica:
@@ -2987,5 +3049,79 @@ mod reuse_tests {
         world.run_system_once(editor_build).unwrap();
         assert!(in_viewer(&world) && !computing(&world), "reutiliza el rígido");
         assert!(world.resource::<PhysicsSessionRes>().0.is_none());
+    }
+}
+
+/// El aviso de 0 GDL: CORTO en la barra y con el detalle localizable en el
+/// diálogo. Funciones puras: no hace falta un `World`.
+#[cfg(test)]
+mod warning_tests {
+    use super::*;
+    use engine::validate::RigidBlocker;
+
+    fn report(blockers: Vec<RigidBlocker>) -> ValidationReport {
+        ValidationReport {
+            kawasaki: StageStatus::Passed,
+            kawasaki_violations: Vec::new(),
+            maekawa: StageStatus::Passed,
+            maekawa_violations: Vec::new(),
+            local_flat_foldability: StageStatus::Passed,
+            flat_fold_violations: Vec::new(),
+            rigid_foldability: StageStatus::Failed,
+            rigid_dof: Some(0),
+            rigid_blockers: blockers,
+            collision_free: StageStatus::Skipped,
+            is_valid: false,
+        }
+    }
+
+    fn blocker(vertex: usize, x: f64, y: f64, degree: usize) -> RigidBlocker {
+        RigidBlocker { vertex, position: (x, y), degree }
+    }
+
+    /// El aviso nombra CUÁNTOS vértices bloquean y DÓNDE está el primero, y cabe
+    /// en una línea corta (el original pasaba de 200 caracteres y se salía).
+    #[test]
+    fn the_zero_dof_warning_names_the_count_and_the_first_position() {
+        let r = report(vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 3.0, 2)]);
+        let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(text.contains("2 vertices"), "{text}");
+        assert!(text.contains("(1.50, 2.25)"), "{text}");
+        assert!(text.chars().count() < 140, "demasiado largo: {} chars", text.chars().count());
+    }
+
+    #[test]
+    fn a_single_blocker_is_named_in_singular() {
+        let r = report(vec![blocker(7, 1.0, 1.0, 3)]);
+        let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(text.contains("1 vertice "), "{text}");
+    }
+
+    /// Sin bloqueos localizados el aviso no inventa ningún sitio.
+    #[test]
+    fn without_blockers_the_warning_points_nowhere() {
+        let r = report(Vec::new());
+        let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(!text.contains("el primero"), "{text}");
+        assert!(physics_rejection(&r, PhysicsReason::NotRigid).is_none());
+    }
+
+    /// Cada bloqueo es un ítem LOCALIZABLE del diálogo, en su posición.
+    #[test]
+    fn each_blocker_becomes_a_locatable_dialog_item() {
+        let r = report(vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 4.0, 3)]);
+        let info = physics_rejection(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(info.warning);
+        let pos: Vec<_> = info.items.iter().map(|(_, p)| *p).collect();
+        assert_eq!(pos, vec![Some((1.5, 2.25)), Some((3.0, 4.0))]);
+        assert!(info.items[0].0.contains("2 pliegues"));
+        assert!(info.items[1].0.contains("3 pliegues"));
+    }
+
+    /// Solo el camino NotRigid con 0 GDL abre este detalle.
+    #[test]
+    fn other_reasons_open_no_dialog() {
+        let r = report(vec![blocker(7, 1.0, 1.0, 2)]);
+        assert!(physics_rejection(&r, PhysicsReason::Requested).is_none());
     }
 }
