@@ -5,7 +5,9 @@
 //! persistir en PostgreSQL: los CPs inválidos también tienen valor como dataset
 //! futuro.
 
-use crate::bar_hinge::{bar_hinge_solve, BarHingeConfig, FoldTrajectory, RigidFoldError};
+use crate::bar_hinge::{
+    bar_hinge_solve, rigid_blocking_vertices, BarHingeConfig, FoldTrajectory, RigidFoldError,
+};
 use crate::collision::{moller_intersect, IntersectResult, Triangle3};
 use crate::cp::{CreasePattern, Face, VertexId};
 use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
@@ -45,6 +47,17 @@ pub enum StageStatus {
     Skipped,
 }
 
+/// Un vértice interior que deja el papel rígido: lo que hace localizable el
+/// aviso de 0 GDL en el lienzo.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RigidBlocker {
+    pub vertex: VertexId,
+    /// Posición en el papel sin plegar (x, y).
+    pub position: (f64, f64),
+    /// Cuántos pliegues reales (montaña/valle) concurren: 2 o 3.
+    pub degree: usize,
+}
+
 #[derive(Debug)]
 pub struct ValidationReport {
     pub kawasaki: StageStatus,
@@ -76,6 +89,11 @@ pub struct ValidationReport {
     /// plegadas en vez de una. Sin este dato el cliente solo podía adivinar, y
     /// adivinaba mal — le echaba la culpa a la malla densa siempre.
     pub rigid_dof: Option<usize>,
+    /// DÓNDE está el bloqueo cuando `rigid_dof == Some(0)`: los vértices
+    /// interiores rígidos por geometría local (ver
+    /// [`rigid_blocking_vertices`]). Vacío en cualquier otro caso, y también si
+    /// el bloqueo no es local: mejor no señalar nada que señalar un sitio falso.
+    pub rigid_blockers: Vec<RigidBlocker>,
     pub collision_free: StageStatus,
     /// true solo si todas las etapas obligatorias pasan. Un CP con
     /// `is_valid == false` NUNCA se muestra al usuario.
@@ -161,6 +179,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             flat_fold_violations: Vec::new(),
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
+            rigid_blockers: Vec::new(),
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -185,6 +204,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             flat_fold_violations: Vec::new(),
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
+            rigid_blockers: Vec::new(),
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -210,6 +230,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             flat_fold_violations,
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
+            rigid_blockers: Vec::new(),
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -233,6 +254,8 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
         Err(RigidFoldError::NotSingleDof { detected }) => Some(*detected),
         Err(_) => None,
     };
+    // Solo con 0 GDL tiene sentido preguntar DÓNDE.
+    let rigid_blockers = if dof == Some(0) { blockers_of(cp) } else { Vec::new() };
     let trajectory = match &resultado {
         Ok(t) if t.dof == 1 => t,
         _ => {
@@ -245,6 +268,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
                 flat_fold_violations,
                 rigid_foldability: StageStatus::Failed,
                 rigid_dof: dof,
+                rigid_blockers,
                 collision_free: StageStatus::Skipped,
                 is_valid: false,
             };
@@ -273,10 +297,27 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
         flat_fold_violations,
         rigid_foldability: StageStatus::Passed,
         rigid_dof: Some(1),
+        rigid_blockers: Vec::new(),
         collision_free,
         is_valid,
     };
     Validated { report, rigid: Some(resultado) }
+}
+
+/// Los vértices rígidos de `cp` con su posición y grado, para el informe.
+fn blockers_of(cp: &CreasePattern) -> Vec<RigidBlocker> {
+    rigid_blocking_vertices(cp)
+        .into_iter()
+        .map(|v| {
+            let p = cp.vertices[v].position;
+            let degree = cp
+                .creases
+                .iter()
+                .filter(|c| c.assignment.is_fold() && (c.v0 == v || c.v1 == v))
+                .count();
+            RigidBlocker { vertex: v, position: (p.x, p.y), degree }
+        })
+        .collect()
 }
 
 /// Busca penetración entre paneles NO adyacentes en un frame.
