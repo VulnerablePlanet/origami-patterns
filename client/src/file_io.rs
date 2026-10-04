@@ -706,7 +706,7 @@ fn document_from_pattern_localizando(
             None
         }
     };
-    if let Some(rebuilt) = rebuilt {
+    if let Some(rebuilt) = rebuilt.as_ref() {
         let vertices: Vec<(f64, f64)> =
             rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
         let segments: Vec<((f64, f64), (f64, f64))> = rebuilt
@@ -818,8 +818,10 @@ fn document_from_pattern_localizando(
     }
 
     let mut faltan = None;
-    if localizar {
-        let atascados = formats::raster_import::angled_degree_two(&rebuilt);
+    // Sin patron planarizado no hay vertices que medir, y el usuario ya tiene el
+    // aviso de «aun no pliega» con el motivo.
+    if let (true, Some(rebuilt)) = (localizar, rebuilt.as_ref()) {
+        let atascados = formats::raster_import::angled_degree_two(rebuilt);
         if !atascados.is_empty() {
             let (texto, info) = faltan_pliegues(&atascados);
             avisos.push(texto);
