@@ -2220,6 +2220,9 @@ pub fn editor_build_finish(
             framed.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             saved.0 = Some(framed);
             model.0 = *new_model;
+            // El rígido nuevo gobierna la escena: una sesión de física de un
+            // plegado anterior le robaría el slider y la malla (`physics.0` manda).
+            physics.0 = None;
             out.feedback.0 = BuildFeedback::Built;
             out.built.invalidate();
             if let Some(request) = request {
@@ -2937,5 +2940,52 @@ mod reuse_tests {
         let world = finish_with_verdict(BuildComputation::Failed("no se pudo".into()));
         let built = world.resource::<Built3dRes>();
         assert!(built.reusable(&doc(), BuildRequest::Rigid).is_none());
+    }
+
+    /// GARANTIZA: un plegado RÍGIDO nuevo gobierna la escena. Si la sesión de
+    /// física de un plegado anterior sobrevive, el slider y la malla obedecen a
+    /// ELLA (`physics.0` manda sobre el modelo) y el patrón nuevo no se mueve.
+    /// Y la reutilización posterior de ese rígido tampoco la resucita.
+    #[test]
+    fn a_rigid_build_drops_the_old_physics_session_and_reuse_keeps_it_off() {
+        use crate::app::{PhysicsSessionRes, PhysicsView};
+        let mut world = world(doc(), EditorDocument::default(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        with_3d_resources(&mut world);
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let session = engine::physics::PhysicsSession::folded_from_pattern(
+            &cp,
+            &engine::physics::PhysicsParams::default(),
+            engine::physics::Material::default(),
+        )
+        .unwrap();
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        });
+        // Veredicto rígido ya decidido: el finish aplica un `Ready`.
+        let model =
+            crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        world.resource_mut::<EditorBuildTaskRes>().start_with_verdict(
+            doc(),
+            BuildRequest::Rigid,
+            BuildComputation::Ready(Box::new(model)),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while computing(&world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(world.resource::<PhysicsSessionRes>().0.is_none(), "el rígido gobierna");
+        // Volver al editor y reutilizar: la física sigue apagada.
+        world.resource_mut::<EditorStageRes>().0.back_to_editor();
+        world.resource_mut::<ViewTransitionRes>().0 = ViewTransition::settled_2d(0.3);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(in_viewer(&world) && !computing(&world), "reutiliza el rígido");
+        assert!(world.resource::<PhysicsSessionRes>().0.is_none());
     }
 }

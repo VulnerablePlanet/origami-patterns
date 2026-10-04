@@ -762,6 +762,7 @@ fn cycle_candidates(
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
     mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     // Botón y tecla son la MISMA entrada (4.4): el reader se drena ANTES de
     // los gates para que un click durante un gesto se descarte igual que una
@@ -805,6 +806,9 @@ fn cycle_candidates(
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
             built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
         }
         Err(err) => warn!("el candidato no resolvió trayectoria: {err}"),
     }
@@ -836,6 +840,7 @@ fn select_predefined_shape(
     mut orbit: ResMut<OrbitRes>,
     mut anim: ResMut<FoldAnimationRes>,
     mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     // Botón y tecla son la MISMA entrada (4.4); drenado antes de los gates,
     // igual que en `cycle_candidates`.
@@ -879,6 +884,9 @@ fn select_predefined_shape(
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
             built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
         }
         Err(err) => warn!("el preset {} no resolvió trayectoria: {err}", shape.display_name()),
     }
@@ -957,6 +965,7 @@ fn consume_inference_response(
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
     mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
@@ -1004,6 +1013,9 @@ fn consume_inference_response(
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
             built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
             candidates.0 = new_candidates;
             state.0 = InferenceState::Loaded;
         }
@@ -2263,5 +2275,72 @@ mod built_invalidation_tests {
         world.run_system_once(physics_mode_toggle).unwrap();
         assert!(world.resource::<PhysicsSessionRes>().0.is_some(), "la sesión se montó");
         assert!(!still_reusable(&world));
+    }
+
+    /// Monta una sesión de física VIVA (la de un plegado por física anterior).
+    fn with_live_physics(world: &mut World) {
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let session = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("el Miura monta sesión");
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        });
+    }
+
+    fn physics_is_off(world: &World) -> bool {
+        world.resource::<PhysicsSessionRes>().0.is_none()
+    }
+
+    /// Un modelo 3D NUEVO debe gobernar la escena: si la sesión de física vieja
+    /// sobrevive, el slider y la malla obedecen a ELLA (`physics.0` manda sobre
+    /// el modelo) y el patrón nuevo no se mueve. Esa era la causa de patrones
+    /// que «no pliegan» tras haber plegado otro por física.
+    #[test]
+    fn loading_a_preset_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        press(&mut world, KeyCode::Digit1);
+        world.run_system_once(select_predefined_shape).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    #[test]
+    fn cycling_candidates_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        press(&mut world, KeyCode::PageDown);
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    #[test]
+    fn an_inference_response_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        let body = serde_json::json!({
+            "candidates": [{ "params": PredefinedShape::Dome.params().to_vec() }]
+        })
+        .to_string();
+        world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
+        world.run_system_once(consume_inference_response).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    /// CONTROL: sin sustituir el modelo, la sesión viva se conserva.
+    #[test]
+    fn a_quiet_frame_keeps_the_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        world.run_system_once(select_predefined_shape).unwrap();
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(!physics_is_off(&world));
     }
 }
