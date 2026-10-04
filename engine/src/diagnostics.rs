@@ -29,16 +29,18 @@ pub const MIN_ASKED_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// al pedido: por debajo es ruido alrededor del plano.
 pub const REVERSED_MIN_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
 
-/// Anchura (radianes, ~14°) de la zona alrededor de ±π en la que un pliegue
-/// cuenta como CERRADO. Ahí +θ y −θ son el mismo estado físico: las dos caras
-/// quedan casi apiladas y el ángulo diedro salta de +π a −π con un
-/// desplazamiento mínimo.
+/// Distancia a ±π (radianes) dentro de la cual un pliegue cuenta como cerrado
+/// EN ±π EXACTO, donde +π y −π son el mismo estado físico.
 ///
-/// 0.25 sale de MEDIR, no de elegir: los 151 pliegues que el diagnóstico daba
-/// «al revés» en el Bookman estaban todos en |θ| > 2.9 rad (π − 2.9 = 0.24) y
-/// el «al revés» real era 0. Más ancho empezaría a tragarse pliegues de verdad
-/// a medio cerrar.
-pub const FOLD_CLOSED_BAND_RAD: f64 = 0.25;
+/// Es 1e-9 y no una banda ancha: un pliegue cerrado hacia el lado CONTRARIO
+/// (objetivo +π, medido −3.05) es el estado espejo, otro distinto. Medido en
+/// la rama `feat/modelo-energia` (`physics::FOLD_CLOSED_EPS`, `dihedral_toward`):
+/// el ruido del ancla en ±π es ≤ 2.2e-15 y un pliegue cerrado físico nunca
+/// queda a menos de 3.2e-4 de π. Los 151 falsos «al revés» del Bookman son del
+/// ancla, que está en ±π exacto.
+///
+/// TODO: unificar con `physics::FOLD_CLOSED_EPS` cuando las ramas se unan.
+pub const FOLD_CLOSED_BAND_RAD: f64 = 1e-9;
 
 /// El ángulo diedro `actual` visto en la rama del objetivo.
 ///
@@ -207,13 +209,13 @@ mod tests {
     }
 
     /// GARANTIZA: el envoltorio ±π NO es «al revés». Un pliegue cerrado mide
-    /// +π o −π según de qué lado se pase de la coplanaridad, y es el MISMO
-    /// estado físico: objetivo +π con −3.05 medido es un pliegue cerrado.
+    /// +π o −π según de qué lado salga el ruido del ancla, y solo en ±π EXACTO
+    /// son el MISMO estado físico.
     #[test]
     fn the_pi_wrap_is_the_same_closed_state_in_all_four_signs() {
         let pi = std::f64::consts::PI;
         for pedido in [pi, -pi] {
-            for medido in [3.05, -3.05, pi - 0.001, 0.001 - pi] {
+            for medido in [pi - 1e-12, 1e-12 - pi, pi, -pi] {
                 assert_eq!(
                     classify(pedido, pedido, medido),
                     FoldStatus::Reached,
@@ -234,6 +236,10 @@ mod tests {
         // Objetivo +-90° con el pliegue casi cerrado al lado CONTRARIO: real.
         assert_eq!(classify(pi / 2.0, pi / 2.0, -3.05), FoldStatus::Reversed);
         assert_eq!(classify(-pi / 2.0, -pi / 2.0, 3.05), FoldStatus::Reversed);
+        // Objetivo +-π con el pliegue cerrado al lado CONTRARIO (-3.05): son dos
+        // estados distintos (espejo), no el envoltorio.
+        assert_eq!(classify(pi, pi, -3.05), FoldStatus::Reversed);
+        assert_eq!(classify(-pi, -pi, 3.05), FoldStatus::Reversed);
         assert_eq!(classify(pi, pi, -2.8), FoldStatus::Reversed);
         assert_eq!(classify(-pi, -pi, 2.8), FoldStatus::Reversed);
     }
@@ -243,14 +249,15 @@ mod tests {
     #[test]
     fn the_unwrapped_angle_gives_a_coherent_achieved_ratio() {
         let pi = std::f64::consts::PI;
-        let a = fold_angle_toward(pi, pi, -3.05);
-        assert!((a - (-3.05 + 2.0 * pi)).abs() < 1e-12, "{a}");
+        let medido = 1e-12 - pi;
+        let a = fold_angle_toward(pi, pi, medido);
+        assert!((a - (medido + 2.0 * pi)).abs() < 1e-12, "{a}");
         let hecho =
-            CreaseDiagnosis { crease: 0, asked: pi, actual: a, status: classify(pi, pi, -3.05) }
+            CreaseDiagnosis { crease: 0, asked: pi, actual: a, status: classify(pi, pi, medido) }
                 .achieved();
-        assert!((hecho - 1.03).abs() < 0.01, "{hecho}");
+        assert!((hecho - 1.0).abs() < 1e-9, "{hecho}");
         // Fuera de la zona de cierre no se toca.
-        assert_eq!(fold_angle_toward(pi, pi, -2.8), -2.8);
+        assert_eq!(fold_angle_toward(pi, pi, -3.05), -3.05);
         assert_eq!(fold_angle_toward(pi / 2.0, pi / 2.0, -pi / 2.0), -pi / 2.0);
     }
 }
