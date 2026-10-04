@@ -724,17 +724,22 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     // acumularlo desplazaria las aristas mas lejanas al origen hasta caer fuera
     // de su linea.
     let (px, py) = ink_peaks(&image);
-    let (divs_x, divs_y) = fit_divisions(&px, &py, (minx as f64, ancho), (miny as f64, alto))
-        .unwrap_or((
-            (ancho / lattice.pitch_x).round().max(1.0),
-            (alto / lattice.pitch_y).round().max(1.0),
-        ));
+    let ajuste = fit_divisions(&px, &py, (minx as f64, ancho), (miny as f64, alto));
+    let (divs_x, divs_y) = ajuste.unwrap_or((
+        (ancho / lattice.pitch_x).round().max(1.0),
+        (alto / lattice.pitch_y).round().max(1.0),
+    ));
     let step_x = ancho / divs_x;
     let step_y = alto / divs_y;
     if step_x < MIN_RELIABLE_PITCH || step_y < MIN_RELIABLE_PITCH {
         notes.push(RasterNote::PitchTooFine { pitch: step_x.min(step_y) });
     }
 
+    // Con la rejilla AJUSTADA las celdas son cuadradas por construccion
+    // (`fit_divisions` exige que el alto sea un numero entero de pasos), asi que
+    // la geometria emitida usa UN solo paso exacto: el del eje x. Sin ajuste se
+    // conserva el paso de cada eje, como siempre.
+    let exact_step = (step_x, if ajuste.is_some() { step_x } else { step_y });
     let at_x = |i: f64| minx as f64 + i * step_x;
     let at_y = |j: f64| miny as f64 + j * step_y;
     let mut segments: Vec<ColoredSeg> = Vec::new();
@@ -851,7 +856,24 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut creases: Vec<Crease> = Vec::new();
     let quantize = |v: f64| (v / 1e-6).round() as i64;
+    // Del pixel a la geometria EXACTA: todo extremo es un nudo de la rejilla o
+    // el centro de una celda (donde se parten las diagonales de dos colores), o
+    // sea un multiplo de MEDIO paso. Se redondea a ese multiplo y se emite como
+    // `origen + indice * paso`: con la misma expresion para el mismo punto, la
+    // planarizacion (que cuantiza a 1e-12) los une sin holguras, y la
+    // imprecision del pixel (celdas de 24,34 x 24,36 px) no llega al patron.
+    let exacto = |p: (f64, f64)| {
+        let medio = |v: f64, origen: f64, paso: f64, n: f64| {
+            let k = ((v - origen) / paso * 2.0).round().clamp(0.0, 2.0 * n);
+            origen + k / 2.0 * paso
+        };
+        (
+            medio(p.0, minx as f64, exact_step.0, divs_x),
+            medio(p.1, miny as f64, exact_step.1, divs_y),
+        )
+    };
     for (a, b, assignment) in segments {
+        let (a, b) = if ajuste.is_some() { (exacto(a), exacto(b)) } else { (a, b) };
         let mut id_of = |p: (f64, f64)| {
             *index.entry((quantize(p.0), quantize(-p.1))).or_insert_with(|| {
                 vertices.push(Vertex {
@@ -1201,6 +1223,72 @@ mod tests {
         assert!(diagonal, "la diagonal de la celda (1,1) debe entrar como valle");
     }
 
+    /// GARANTIZA que las coordenadas salen EXACTAS: un papel de 400 x 401 px con
+    /// 8 divisiones (celdas de 50 x 50,125 px, NO cuadradas en el pixel) debe
+    /// importarse con celdas CUADRADAS en coordenadas de papel, nudos en
+    /// `origen + indice * paso` y un vertice de grado 4 (vertical + las dos
+    /// diagonales de arriba) que cumple Kawasaki con residuo ~0. Con la
+    /// geometria del pixel el residuo era ~1e-3 rad: imprecision del import, no
+    /// del dibujo.
+    #[test]
+    fn la_rejilla_detectada_emite_coordenadas_exactas_con_celdas_cuadradas() {
+        let (w, h, a) = (420usize, 421usize, 10usize);
+        let (ancho, alto) = (400usize, 401usize);
+        let mut rgba = vec![255u8; w * h * 4];
+        let mut pon = |x: usize, y: usize, c: [u8; 3]| {
+            let i = (y * w + x) * 4;
+            rgba[i..i + 3].copy_from_slice(&c);
+        };
+        for t in 0..=ancho {
+            pon(a + t, a, [20, 20, 20]);
+            pon(a + t, a + alto, [20, 20, 20]);
+        }
+        for t in 0..=alto {
+            pon(a, a + t, [20, 20, 20]);
+            pon(a + ancho, a + t, [20, 20, 20]);
+        }
+        for k in 1..8 {
+            for t in 0..=alto {
+                pon(a + 50 * k, a + t, [255, 0, 0]);
+            }
+        }
+        // Vertice (4, 4): la vertical ya pasa; las dos diagonales hacia arriba.
+        let ny = |j: f64| a as f64 + j * alto as f64 / 8.0;
+        let (cx, cy) = ((a + 200) as f64, ny(4.0));
+        for (fx, fy) in [(250.0, ny(3.0)), (150.0, ny(3.0))] {
+            let (ex, ey) = (fx + a as f64, fy);
+            let n = 200;
+            for s in 0..=n {
+                let f = s as f64 / n as f64;
+                let (x, y) = (cx + (ex - cx) * f, cy + (ey - cy) * f);
+                for g in 0..2 {
+                    pon(x.round() as usize + g, y.round() as usize, [0, 0, 255]);
+                }
+            }
+        }
+        let out = parse_png(&a_png(w, h, &rgba)).expect("importa");
+        let paso = 50.0;
+        for v in &out.cp.vertices {
+            let i = (v.position.x - a as f64) / paso;
+            let j = (-v.position.y - a as f64) / paso;
+            assert!((i - i.round()).abs() < 1e-9, "x fuera del nudo: {}", v.position.x);
+            assert!((j - j.round()).abs() < 1e-9, "y fuera del nudo: {}", v.position.y);
+        }
+        // Solo el vertice (4, 4): los otros extremos de las diagonales son nudos
+        // de grado 3 que el propio dibujo sintetico deja sin cerrar.
+        let centro = out
+            .cp
+            .vertices
+            .iter()
+            .position(|v| {
+                (v.position.x - 210.0).abs() < 1e-9 && (v.position.y + 210.0).abs() < 1e-9
+            })
+            .expect("el vertice (4, 4)");
+        let sectores = out.cp.fold_sector_angles(centro);
+        assert_eq!(sectores.len(), 4, "vertical + dos diagonales = 4 pliegues");
+        let residuo = (sectores[0] - sectores[1] + sectores[2] - sectores[3]).abs();
+        assert!(residuo < 1e-9, "Kawasaki exacto, residuo {residuo}");
+    }
     /// Un patron en rejilla (verticales rojas cada 20 px, 16 divisiones) mas
     /// una linea azul INCLINADA de pendiente `dy/dx` que empieza en (30, 30) y
     /// mide `largo` px en horizontal. La inclinada no es ni recta ni a 45°: el
@@ -1662,6 +1750,8 @@ mod tests {
         let g2 = angled_degree_two(&planar);
         let g3 = grado_3_sin_par_colineal(&planar);
         let maekawa = engine::maekawa::maekawa_check(&planar).err().unwrap_or_default();
+        let kawasaki = engine::kawasaki::kawasaki_check(&planar, 1e-9).err().map_or(0, |v| v.len());
+        println!("hutao: kawasaki={kawasaki}");
         println!(
             "hutao: c={} grado2={g2:?} grado3={g3:?} maekawa={maekawa:?}",
             planar.creases.len()
@@ -1675,8 +1765,12 @@ mod tests {
     #[test]
     #[ignore = "usa el PNG real del GenericMan16 en CARPETA_REAL"]
     fn real_el_genericman16_no_cambia() {
-        let (v, c, cobertura, _, _, _) = mide_real("6393e21bde2f38ae8719da00_GenericMan16.png");
+        let (v, c, cobertura, _, kawasaki, _) =
+            mide_real("6393e21bde2f38ae8719da00_GenericMan16.png");
         assert_eq!((v, c), (551, 650));
+        // Antes 32 vertices violaban Kawasaki (residuo max 2,6e-3 rad): era la
+        // imprecision del pixel (celdas de 24,34 x 24,36), no del dibujo.
+        assert_eq!(kawasaki, 0, "con coordenadas exactas Kawasaki debe pasar");
         assert!(cobertura >= FULLY_RECOGNIZED, "cobertura {cobertura}");
     }
 }
