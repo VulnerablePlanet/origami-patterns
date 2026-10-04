@@ -655,9 +655,23 @@ fn sample_edge(
     b: (f64, f64),
     agreement: f64,
 ) -> Option<CreaseAssignment> {
+    sample_edge_n(image, paleta, a, b, agreement, SAMPLES_PER_EDGE)
+}
+
+/// [`sample_edge`] con un numero de muestras propio: las mitades de una
+/// diagonal llevan la mitad, para que la densidad (una muestra cada ~1,4 px
+/// en el hutao) y la fraccion exigida sean las mismas que las de la entera.
+fn sample_edge_n(
+    image: &Image,
+    paleta: &Paleta,
+    a: (f64, f64),
+    b: (f64, f64),
+    agreement: f64,
+    samples: usize,
+) -> Option<CreaseAssignment> {
     let mut votes = [0usize; 3];
-    for k in 0..SAMPLES_PER_EDGE {
-        let t = (k as f64 + 0.5) / SAMPLES_PER_EDGE as f64;
+    for k in 0..samples {
+        let t = (k as f64 + 0.5) / samples as f64;
         let px = a.0 + (b.0 - a.0) * t;
         let py = a.1 + (b.1 - a.1) * t;
         let mut best: Option<CreaseAssignment> = None;
@@ -683,7 +697,7 @@ fn sample_edge(
             _ => {}
         }
     }
-    let needed = (SAMPLES_PER_EDGE as f64 * agreement).ceil() as usize;
+    let needed = (samples as f64 * agreement).ceil() as usize;
     let (i, &n) = votes.iter().enumerate().max_by_key(|(_, &n)| n)?;
     if n < needed {
         return None;
@@ -754,8 +768,30 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
             let (x0, x1) = (at_x(i as f64), at_x(i as f64 + 1.0));
             let (y0, y1) = (at_y(j as f64), at_y(j as f64 + 1.0));
             for (a, b) in [((x0, y0), (x1, y1)), ((x1, y0), (x0, y1))] {
-                if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
-                    segments.push((a, b, kind));
+                // Una diagonal puede llevar DOS colores: montana hasta el centro
+                // de la celda y valle desde el (el hutao real tiene cuatro asi;
+                // el centro es un vertice de grado 4 con 3 valles y 1 montana,
+                // que cumple Maekawa). Entera da 11 muestras de un color y 9
+                // del otro, no llega a las 12 exigidas y se perdia, dejando
+                // nudos de tres pliegues sin par colineal. Si las dos MITADES
+                // se leen y difieren, se importan las dos mitades; si no, la
+                // diagonal entera como siempre. Bajar el 60 % para que ganase
+                // el color con 11 la habria leido ENTERA de un solo color, con
+                // la mitad equivocada: no habria bloqueo pero si un Maekawa roto.
+                let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+                let half = SAMPLES_PER_EDGE / 2;
+                let k1 = sample_edge_n(&image, &paleta, a, mid, EDGE_AGREEMENT, half);
+                let k2 = sample_edge_n(&image, &paleta, mid, b, EDGE_AGREEMENT, half);
+                match (k1, k2) {
+                    (Some(k1), Some(k2)) if k1 != k2 => {
+                        segments.push((a, mid, k1));
+                        segments.push((mid, b, k2));
+                    }
+                    _ => {
+                        if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
+                            segments.push((a, b, kind));
+                        }
+                    }
                 }
             }
         }
@@ -1324,6 +1360,26 @@ mod tests {
         }
     }
 
+    /// Una recta de `grosor` px (en perpendicular al eje mayor) entre dos puntos.
+    fn linea_gruesa(
+        rgba: &mut [u8],
+        p: (usize, usize),
+        q: (usize, usize),
+        c: [u8; 3],
+        grosor: usize,
+    ) {
+        let lado = 340usize;
+        let n = p.0.abs_diff(q.0).max(p.1.abs_diff(q.1)).max(1);
+        for t in 0..=n {
+            let f = t as f64 / n as f64;
+            let x = (p.0 as f64 + (q.0 as f64 - p.0 as f64) * f).round() as usize;
+            let y = (p.1 as f64 + (q.1 as f64 - p.1 as f64) * f).round() as usize;
+            for g in 0..grosor {
+                pinta(rgba, lado, x + g, y, c);
+            }
+        }
+    }
+
     /// ¿Hay un pliegue de `k` entre dos puntos (en pixeles de imagen; el patron
     /// lleva el eje `y` invertido)?
     fn hay_pliegue(out: &RasterOutcome, k: CreaseAssignment, p: (f64, f64), q: (f64, f64)) -> bool {
@@ -1334,6 +1390,53 @@ mod tests {
             let (a, b) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
             c.assignment == k && (cerca(a, p) && cerca(b, q) || cerca(a, q) && cerca(b, p))
         })
+    }
+
+    /// GARANTIZA que una diagonal de celda de DOS COLORES —montana hasta el
+    /// centro, valle desde el— se lee en sus dos mitades. El hutao real tiene
+    /// cuatro celdas asi (el centro es un vertice de grado 4, 3 valles y 1
+    /// montana, que cumple Maekawa): la diagonal entera daba 11 muestras de un
+    /// color y 9 del otro, no llegaba a las 12 necesarias y se perdia entera,
+    /// dejando en cada extremo un nudo de tres pliegues sin par colineal, un
+    /// vertice que no se puede plegar.
+    #[test]
+    fn una_diagonal_de_dos_colores_se_lee_por_mitades() {
+        for grosor in [2usize, 4] {
+            let mut rgba = lienzo_de_rejilla(false, None);
+            let (rojo, azul) =
+                (tinta(false, CreaseAssignment::Mountain), tinta(false, CreaseAssignment::Valley));
+            // Celda de (50,50) a (70,70): la `/` azul entera y la `\` partida en
+            // el centro (60,60), roja la primera mitad y azul la segunda.
+            linea_gruesa(&mut rgba, (70, 50), (50, 70), azul, grosor);
+            linea_gruesa(&mut rgba, (50, 50), (60, 60), rojo, grosor);
+            linea_gruesa(&mut rgba, (60, 60), (70, 70), azul, grosor);
+            let out = parse_png(&a_png(340, 340, &rgba)).expect("importa");
+            assert!(
+                hay_pliegue(&out, CreaseAssignment::Mountain, (50.0, 50.0), (60.0, 60.0)),
+                "la mitad roja debe entrar como montana (grosor {grosor})"
+            );
+            assert!(
+                hay_pliegue(&out, CreaseAssignment::Valley, (60.0, 60.0), (70.0, 70.0)),
+                "la mitad azul debe entrar como valle (grosor {grosor})"
+            );
+            assert!(
+                hay_pliegue(&out, CreaseAssignment::Valley, (70.0, 50.0), (50.0, 70.0)),
+                "la diagonal azul entera debe seguir entrando (grosor {grosor})"
+            );
+        }
+    }
+
+    /// GARANTIZA que las dos diagonales de una celda, cruzadas en X, cada una
+    /// de UN color, se siguen leyendo enteras: partir por mitades solo se hace
+    /// cuando la diagonal tiene dos colores.
+    #[test]
+    fn dos_diagonales_cruzadas_de_un_color_siguen_enteras() {
+        let mut rgba = lienzo_de_rejilla(false, None);
+        linea_gruesa(&mut rgba, (50, 50), (70, 70), tinta(false, CreaseAssignment::Mountain), 3);
+        linea_gruesa(&mut rgba, (70, 50), (50, 70), tinta(false, CreaseAssignment::Valley), 3);
+        let out = parse_png(&a_png(340, 340, &rgba)).expect("importa");
+        assert!(hay_pliegue(&out, CreaseAssignment::Mountain, (50.0, 50.0), (70.0, 70.0)));
+        assert!(hay_pliegue(&out, CreaseAssignment::Valley, (70.0, 50.0), (50.0, 70.0)));
     }
 
     /// GARANTIZA que las pendientes racionales pequenas entre nudos entran, en
@@ -1503,6 +1606,68 @@ mod tests {
         assert!(cobertura >= FULLY_RECOGNIZED, "cobertura {cobertura}");
         assert!(atascados.is_empty(), "nudos de grado 2 en angulo: {atascados:?}");
         assert_eq!((kawasaki, maekawa), (0, 0), "Kawasaki/Maekawa deben pasar");
+    }
+
+    /// Los vertices interiores de grado 3 SIN ningun par colineal: tres
+    /// pliegues que no incluyen una recta que atraviese el vertice no tienen
+    /// movimiento rigido (mismo criterio que el 0 GDL del motor, pero solo
+    /// topologico y sin pasar por la validacion completa, que tarda minutos).
+    fn grado_3_sin_par_colineal(cp: &CreasePattern) -> Vec<(f64, f64)> {
+        let mut vecinos: Vec<Vec<usize>> = vec![Vec::new(); cp.vertices.len()];
+        for c in &cp.creases {
+            if !matches!(c.assignment, CreaseAssignment::Border | CreaseAssignment::Flat) {
+                vecinos[c.v0].push(c.v1);
+                vecinos[c.v1].push(c.v0);
+            }
+        }
+        let mut out = Vec::new();
+        for (i, v) in cp.vertices.iter().enumerate() {
+            if v.is_boundary || vecinos[i].len() != 3 {
+                continue;
+            }
+            let dir = |j: usize| {
+                let d = cp.vertices[j].position - v.position;
+                d / d.norm().max(f64::MIN_POSITIVE)
+            };
+            let d: Vec<_> = vecinos[i].iter().map(|&j| dir(j)).collect();
+            let colineal = |a: usize, b: usize| {
+                (d[a].x * d[b].y - d[a].y * d[b].x).abs() <= COLLINEAR_SIN && d[a].dot(&d[b]) < 0.0
+            };
+            if !(colineal(0, 1) || colineal(0, 2) || colineal(1, 2)) {
+                out.push((v.position.x, v.position.y));
+            }
+        }
+        out
+    }
+
+    /// El hutao real: cuatro celdas llevan las DOS diagonales cruzadas en X y
+    /// la de debajo perdia el voto (11 muestras de un color, 9 de otro, y hacian
+    /// falta 12): seis vertices de grado 3 que bloqueaban el plegado. Ahora
+    /// ninguno. Depende del archivo del usuario: `#[ignore]`.
+    #[test]
+    #[ignore = "usa el PNG real del hutao en CARPETA_REAL"]
+    fn real_el_hutao_no_tiene_vertices_que_bloqueen() {
+        let bytes = std::fs::read(format!("{CARPETA_REAL}/63f6f6353b61ea261d6bee40_hutao.png"))
+            .expect("el PNG real");
+        let out = parse_png(&bytes).expect("importa");
+        let imported = editor_core::import::document_from_crease_pattern_with(
+            &out.cp,
+            &editor_core::import::ImportOptions {
+                grid_divisions: 1,
+                paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+            },
+        )
+        .expect("documento");
+        let planar = imported.document.to_crease_pattern().expect("planariza");
+        let g2 = angled_degree_two(&planar);
+        let g3 = grado_3_sin_par_colineal(&planar);
+        let maekawa = engine::maekawa::maekawa_check(&planar).err().unwrap_or_default();
+        println!(
+            "hutao: c={} grado2={g2:?} grado3={g3:?} maekawa={maekawa:?}",
+            planar.creases.len()
+        );
+        assert!(g2.is_empty(), "grado 2 en angulo: {g2:?}");
+        assert!(g3.is_empty(), "grado 3 sin par colineal: {g3:?}");
     }
 
     /// El GenericMan16 NO debe cambiar con las pendientes nuevas: v551, c650,
