@@ -461,33 +461,71 @@ fn status_bar(
                     );
                 }
             }
-            // ROJO solo cuando NO hay resultado; ÁMBAR cuando lo hay con
-            // salvedades. Un plegado por física que funcionó pintado de rojo y
-            // rotulado «rechazado» enseña a ignorar los avisos.
+            // «Calculando» es corto y va en la fila; el rechazo y el aviso son
+            // texto LARGO y van abajo, ajustados al ancho (ver `feedback_note`).
             match &editor_feedback.0 {
-                BuildFeedback::Rejected(reason) => {
-                    ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 90, 80),
-                        format!("Construir 3D rechazado: {reason}"),
-                    );
-                }
-                BuildFeedback::Warning(reason) => {
-                    ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 170, 60),
-                        format!("Aviso: {reason}"),
-                    );
-                }
                 BuildFeedback::Computing => {
                     ui.separator();
                     ui.spinner();
                     ui.label("Calculando el plegado…");
                 }
-                BuildFeedback::Idle | BuildFeedback::Built => {}
+                BuildFeedback::Rejected(_)
+                | BuildFeedback::Warning(_)
+                | BuildFeedback::Idle
+                | BuildFeedback::Built => {}
             }
         });
+        // El mensaje del ultimo build, en SU PROPIA FILA y ajustado al ancho: en
+        // la misma fila (`ui.horizontal`) una frase larga no se parte y se salia
+        // de la ventana, sobre todo en la web y con ventanas estrechas. Va en un
+        // area con scroll de alto acotado para que un texto de cientos de
+        // caracteres no se coma la pantalla; el texto es COMPLETO, nunca cortado.
+        if let Some((kind, text)) = feedback_note(&editor_feedback.0) {
+            egui::ScrollArea::vertical()
+                .max_height(NOTE_MAX_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(kind.color())).wrap());
+                });
+        }
     });
+}
+
+/// Alto maximo de la fila del mensaje antes de pasar a scroll (puntos egui).
+const NOTE_MAX_HEIGHT: f32 = 84.0;
+
+/// Gravedad de un mensaje de la barra de estado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteKind {
+    /// Rojo: no hay resultado.
+    Rejected,
+    /// Ambar: hay resultado, con salvedades.
+    Warning,
+}
+
+impl NoteKind {
+    fn color(self) -> egui::Color32 {
+        match self {
+            NoteKind::Rejected => egui::Color32::from_rgb(230, 90, 80),
+            NoteKind::Warning => egui::Color32::from_rgb(230, 170, 60),
+        }
+    }
+}
+
+/// El texto COMPLETO que la barra enseña para un `BuildFeedback`, con su
+/// gravedad; `None` si no hay mensaje de texto que mostrar.
+///
+/// ROJO solo cuando NO hay resultado; ÁMBAR cuando lo hay con salvedades. Un
+/// plegado por física que funcionó pintado de rojo y rotulado «rechazado»
+/// enseña a ignorar los avisos.
+fn feedback_note(feedback: &BuildFeedback) -> Option<(NoteKind, String)> {
+    match feedback {
+        BuildFeedback::Rejected(reason) => {
+            Some((NoteKind::Rejected, format!("Construir 3D rechazado: {reason}")))
+        }
+        BuildFeedback::Warning(reason) => Some((NoteKind::Warning, format!("Aviso: {reason}"))),
+        BuildFeedback::Computing | BuildFeedback::Idle | BuildFeedback::Built => None,
+    }
 }
 
 /// Ventana de ayuda: refleja el estado puro [`HelpOverlay`] y le devuelve el
@@ -522,5 +560,35 @@ pub fn toggle_help(
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleHelp);
     if keys.just_pressed(KeyCode::KeyH) || button {
         overlay.0.toggle();
+    }
+}
+
+#[cfg(test)]
+mod feedback_note_tests {
+    use super::*;
+
+    /// El texto largo llega ENTERO a la barra (se ajusta, no se corta) y con la
+    /// gravedad correcta.
+    #[test]
+    fn a_long_warning_is_shown_whole_in_amber() {
+        let largo = "palabra ".repeat(80);
+        let (kind, text) = feedback_note(&BuildFeedback::Warning(largo.clone())).unwrap();
+        assert_eq!(kind, NoteKind::Warning);
+        assert_eq!(text, format!("Aviso: {largo}"));
+    }
+
+    #[test]
+    fn a_rejection_is_red_and_prefixed() {
+        let (kind, text) = feedback_note(&BuildFeedback::Rejected("no pliega".into())).unwrap();
+        assert_eq!(kind, NoteKind::Rejected);
+        assert_eq!(text, "Construir 3D rechazado: no pliega");
+    }
+
+    /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.
+    #[test]
+    fn states_without_text_reserve_no_row() {
+        for f in [BuildFeedback::Idle, BuildFeedback::Built, BuildFeedback::Computing] {
+            assert!(feedback_note(&f).is_none());
+        }
     }
 }
