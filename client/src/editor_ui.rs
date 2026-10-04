@@ -62,7 +62,7 @@ use crate::app::{
     ViewTransitionRes,
 };
 use crate::build_task::{
-    BuildComputation, BuildPoll, BuildRequest, EditorBuildTaskRes, PhysicsReason,
+    BuildComputation, BuildPoll, BuildRequest, Built3dRes, EditorBuildTaskRes, PhysicsReason,
 };
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
@@ -425,6 +425,64 @@ pub struct BuildOutcome<'w> {
     pub feedback: ResMut<'w, EditorFeedbackRes>,
     pub rejection: ResMut<'w, EditorRejectionRes>,
     pub stage: ResMut<'w, EditorStageRes>,
+    /// Origen del 3D en memoria (ver [`Built3dRes`]).
+    pub built: ResMut<'w, Built3dRes>,
+    pub transition: ResMut<'w, ViewTransitionRes>,
+    pub draw_gesture: ResMut<'w, EditorGestureRes>,
+}
+
+/// Sale del editor hacia el visor 3D: el MISMO camino para una construcción
+/// recién terminada y para un 3D reutilizado (mismo escenario, mismo gesto).
+fn leave_editor_for_viewer(
+    stage: &mut EditorStageRes,
+    draw_gesture: &mut EditorGestureRes,
+    transition: &mut ViewTransitionRes,
+) {
+    stage.0.to_viewer();
+    draw_gesture.0 = None;
+    if transition.0.target() == ViewMode::TwoD {
+        transition.0.toggle();
+    }
+}
+
+/// Si el 3D en memoria es EXACTAMENTE lo que produciría construir `document`
+/// con `request`, sale al visor sin recalcular y devuelve `true`.
+///
+/// Conserva el plegado, el recorrido precalculado y el afinado que ya costaron
+/// segundos (ver [`Built3dRes`]). El encuadre de cámara no se toca: al entrar al
+/// editor `view_toggle` guardó la órbita del 3D y al volver la restaura.
+fn reuse_built(out: &mut BuildOutcome, document: &EditorDocument, request: BuildRequest) -> bool {
+    reuse_built_parts(
+        &out.built,
+        document,
+        request,
+        &mut out.feedback,
+        &mut out.rejection,
+        &mut out.stage,
+        &mut out.draw_gesture,
+        &mut out.transition,
+    )
+}
+
+/// El núcleo de [`reuse_built`] sobre recursos sueltos (así se prueba sin Bevy).
+#[allow(clippy::too_many_arguments)]
+fn reuse_built_parts(
+    built: &Built3dRes,
+    document: &EditorDocument,
+    request: BuildRequest,
+    feedback: &mut EditorFeedbackRes,
+    rejection: &mut EditorRejectionRes,
+    stage: &mut EditorStageRes,
+    draw_gesture: &mut EditorGestureRes,
+    transition: &mut ViewTransitionRes,
+) -> bool {
+    let Some(shown) = built.reusable(document, request) else {
+        return false;
+    };
+    feedback.0 = shown.clone();
+    rejection.0 = None;
+    leave_editor_for_viewer(stage, draw_gesture, transition);
+    true
 }
 
 /// Estado de las herramientas CON PANEL PROPIO (axiomas, árbol) más las
@@ -1063,8 +1121,7 @@ pub fn editor_fold_physics(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     mut build_task: ResMut<EditorBuildTaskRes>,
-    mut feedback: ResMut<EditorFeedbackRes>,
-    mut rejection: ResMut<EditorRejectionRes>,
+    mut out: BuildOutcome,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
     if !mode.0 || !(button || keys.just_pressed(KeyCode::F6)) {
@@ -1074,11 +1131,15 @@ pub fn editor_fold_physics(
     if build_task.is_computing() {
         return;
     }
+    // ¿Ya está plegado por física ESTE dibujo? Entonces no se recalcula nada.
+    if reuse_built(&mut out, &document.0, BuildRequest::Physics) {
+        return;
+    }
     let cp = match document.0.to_crease_pattern() {
         Ok(cp) => cp,
         Err(err) => {
-            feedback.0 = BuildFeedback::Rejected(err.to_string());
-            rejection.0 = Some(rejection_from_planar_error(&err));
+            out.feedback.0 = BuildFeedback::Rejected(err.to_string());
+            out.rejection.0 = Some(rejection_from_planar_error(&err));
             return;
         }
     };
@@ -1091,9 +1152,9 @@ pub fn editor_fold_physics(
     //
     // Lo que sí se conserva es DECIRLO: el informe se guarda entero y el
     // diálogo lo enseña como aviso localizable en el lienzo.
-    rejection.0 = None;
+    out.rejection.0 = None;
     build_task.start(cp, document.0.clone(), BuildRequest::Physics);
-    feedback.0 = BuildFeedback::Computing;
+    out.feedback.0 = BuildFeedback::Computing;
 }
 
 /// El aviso de un plegado por FÍSICA, que SALIÓ ADELANTE (ámbar, no rojo).
@@ -1959,6 +2020,12 @@ pub fn editor_build(
     if build_task.is_computing() {
         return;
     }
+    // 0. ¿Ya está construido ESTE dibujo? Volver del editor sin tocarlo no debe
+    //    pagar otra vez validación, recorrido y afinado: se sale al visor con
+    //    lo que sigue en memoria.
+    if reuse_built(&mut out, &document.0, BuildRequest::Rigid) {
+        return;
+    }
     // 1. Planarización (geometría del engine; el error es explicable en
     //    términos del trazado y NO cambia de documento).
     let cp = match document.0.to_crease_pattern() {
@@ -2003,9 +2070,7 @@ pub fn editor_build_finish(
     camera: Single<&Projection, With<Camera3d>>,
     mode: Res<EditorModeRes>,
     mut build_task: ResMut<EditorBuildTaskRes>,
-    mut transition: ResMut<ViewTransitionRes>,
     mut saved: ResMut<SavedOrbitRes>,
-    mut draw_gesture: ResMut<EditorGestureRes>,
     mut model: ResMut<FoldModelRes>,
     mut history_3d: ResMut<HistoryRes>,
     mut selection: ResMut<SelectionRes>,
@@ -2015,6 +2080,8 @@ pub fn editor_build_finish(
     mut physics: ResMut<crate::app::PhysicsSessionRes>,
     mut out: BuildOutcome,
 ) {
+    // Se lee ANTES de `poll`: al entregar el resultado, la tarea se suelta.
+    let request = build_task.pending_request();
     let computation = match build_task.poll(&document.0, mode.0) {
         BuildPoll::Idle | BuildPoll::Computing => return,
         BuildPoll::Stale => {
@@ -2072,15 +2139,18 @@ pub fn editor_build_finish(
                 refining_last_frame: None,
             });
             out.rejection.0 = None;
-            // Salida a 3D por el MISMO camino que el plegado rígido.
-            out.stage.0.to_viewer();
-            draw_gesture.0 = None;
-            if transition.0.target() == ViewMode::TwoD {
-                transition.0.toggle();
+            // Un 3D nuevo: lo anotado antes ya no lo describe, lo de ahora sí.
+            out.built.invalidate();
+            if let Some(request) = request {
+                out.built.record(document.0.clone(), request, out.feedback.0.clone());
             }
+            // Salida a 3D por el MISMO camino que el plegado rígido.
+            leave_editor_for_viewer(&mut out.stage, &mut out.draw_gesture, &mut out.transition);
         }
         BuildComputation::Invalid { cp, report } => {
             warn!("simular en 3D: el patrón no valida: {report:?}");
+            // Un rechazo no deja copia que luego se salte la construcción.
+            out.built.invalidate();
             let info = rejection_from_report(&cp, &report);
             out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
             out.rejection.0 = Some(info);
@@ -2090,6 +2160,7 @@ pub fn editor_build_finish(
             // de física montarse; si no, se rechaza explicando, sin panic ni
             // documento a medias.
             warn!("construir 3D: no se pudo construir: {err}");
+            out.built.invalidate();
             out.rejection.0 = None;
             out.feedback.0 = BuildFeedback::Rejected(err);
         }
@@ -2114,13 +2185,16 @@ pub fn editor_build_finish(
             framed.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             saved.0 = Some(framed);
             model.0 = *new_model;
+            // El rígido nuevo gobierna la escena: una sesión de física de un
+            // plegado anterior le robaría el slider y la malla (`physics.0` manda).
+            physics.0 = None;
             out.feedback.0 = BuildFeedback::Built;
-            // Salida del modo editor hacia 3D (mismo camino que la tecla E).
-            out.stage.0.to_viewer();
-            draw_gesture.0 = None;
-            if transition.0.target() == ViewMode::TwoD {
-                transition.0.toggle();
+            out.built.invalidate();
+            if let Some(request) = request {
+                out.built.record(document.0.clone(), request, BuildFeedback::Built);
             }
+            // Salida del modo editor hacia 3D (mismo camino que la tecla E).
+            leave_editor_for_viewer(&mut out.stage, &mut out.draw_gesture, &mut out.transition);
         }
     }
 }
@@ -2611,5 +2685,272 @@ pub fn draw_editor(
                 }
             }
         }
+    }
+}
+
+/// «Editor 2D» → «Simular en 3D» sin haber tocado el dibujo no debe recalcular
+/// nada: validación, recorrido y afinado cuestan segundos. Los tests corren los
+/// SISTEMAS REALES (`editor_build`, `editor_fold_physics`) con un `World` mínimo.
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use crate::build_task::Built3dRes;
+    use crate::view_transition::ViewTransition;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
+    use engine::planar::SegmentAssignment;
+
+    fn doc() -> EditorDocument {
+        let mut d = EditorDocument::default();
+        d.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        d
+    }
+
+    /// Editor abierto con `document`, y el 3D anotado como construido desde
+    /// `built_from` con `request`.
+    fn world(document: EditorDocument, built_from: EditorDocument, request: BuildRequest) -> World {
+        AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        let mut world = World::new();
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorDocumentRes(document));
+        world.insert_resource(EditorModeRes(true));
+        world.init_resource::<EditorBuildTaskRes>();
+        // Asentada en 2D, como al estar en el editor.
+        world.insert_resource(ViewTransitionRes(ViewTransition::settled_2d(0.3)));
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorFeedbackRes>();
+        world.init_resource::<EditorRejectionRes>();
+        world.init_resource::<EditorStageRes>();
+        let mut built = Built3dRes::default();
+        built.record(built_from, request, BuildFeedback::Warning("aviso de ayer".into()));
+        world.insert_resource(built);
+        world
+    }
+
+    fn in_viewer(world: &World) -> bool {
+        world.resource::<EditorStageRes>().0.current() == DesignStage::Viewer
+            && world.resource::<ViewTransitionRes>().0.target() == ViewMode::ThreeD
+    }
+
+    fn computing(world: &World) -> bool {
+        world.resource::<EditorBuildTaskRes>().is_computing()
+    }
+
+    /// GARANTIZA: Enter con el documento idéntico sale al visor SIN lanzar
+    /// ninguna construcción, y devuelve el veredicto que se mostró entonces.
+    #[test]
+    fn enter_on_an_unchanged_document_goes_to_the_viewer_without_building() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(in_viewer(&world), "sale al visor por el mismo camino de salida");
+        assert!(!computing(&world), "no recalcula");
+        assert_eq!(
+            world.resource::<EditorFeedbackRes>().0,
+            BuildFeedback::Warning("aviso de ayer".into())
+        );
+        assert!(world.resource::<EditorGestureRes>().0.is_none());
+    }
+
+    /// GARANTIZA: si el documento cambió, se reconstruye como siempre.
+    #[test]
+    fn enter_on_an_edited_document_builds_again() {
+        let mut edited = doc();
+        edited.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let mut world = world(edited, doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(&world));
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: lo construido por física no sirve a Enter (otro tipo), y
+    /// viceversa: cada tipo reutiliza solo lo suyo.
+    #[test]
+    fn a_physics_build_is_not_reused_by_enter() {
+        let mut world = world(doc(), doc(), BuildRequest::Physics);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(&world));
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: F6 con el documento idéntico y construido por física también
+    /// sale sin recalcular.
+    #[test]
+    fn f6_on_an_unchanged_document_goes_to_the_viewer_without_building() {
+        let mut world = world(doc(), doc(), BuildRequest::Physics);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        world.run_system_once(editor_fold_physics).unwrap();
+        assert!(in_viewer(&world));
+        assert!(!computing(&world));
+    }
+
+    /// GARANTIZA: F6 sobre algo construido en rígido calcula la física.
+    #[test]
+    fn f6_after_a_rigid_build_builds_the_physics() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        world.run_system_once(editor_fold_physics).unwrap();
+        assert!(computing(&world));
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: sin nada anotado (tras un preset, un rechazo, …) se calcula.
+    #[test]
+    fn an_invalidated_copy_builds_again() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(&world));
+    }
+
+    /// Añade lo que pide `editor_build_finish` (cámara 3D, modelo, historial…).
+    fn with_3d_resources(world: &mut World) {
+        use crate::app::{
+            CollisionHighlightRes, DragFeedbackRes, FoldAnimationRes, HistoryRes, OrbitRes,
+            PhysicsSessionRes, SelectionRes,
+        };
+        let model =
+            crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        world.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
+        world.insert_resource(FoldModelRes(model));
+        world.init_resource::<SavedOrbitRes>();
+        world.init_resource::<SelectionRes>();
+        world.init_resource::<DragFeedbackRes>();
+        world.init_resource::<CollisionHighlightRes>();
+        world.init_resource::<FoldAnimationRes>();
+        world.init_resource::<PhysicsSessionRes>();
+        world.insert_resource(OrbitRes(crate::camera_controller::OrbitState::default()));
+        world.spawn((Camera3d::default(), Projection::default()));
+    }
+
+    /// Lanza la construcción con Enter y espera a que `editor_build_finish` la
+    /// recoja.
+    fn build_and_finish(world: &mut World) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(world), "la construcción debía lanzarse");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while computing(world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!computing(world), "la construcción debía terminar");
+    }
+
+    /// GARANTIZA: lo que una construcción TERMINADA deja en pantalla se anota, y
+    /// el siguiente Enter con el mismo documento no vuelve a calcular. Recorre el
+    /// ciclo real: Enter → tarea → `editor_build_finish` → volver al editor →
+    /// Enter.
+    #[test]
+    fn a_finished_build_is_recorded_and_the_next_enter_reuses_it() {
+        let mut world = world(doc(), EditorDocument::default(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        with_3d_resources(&mut world);
+        build_and_finish(&mut world);
+        let fb = world.resource::<EditorFeedbackRes>().0.clone();
+        assert!(in_viewer(&world), "el patrón construyó y se salió al visor: {fb:?}");
+        // De vuelta en el editor, sin tocar el dibujo.
+        world.resource_mut::<EditorStageRes>().0.back_to_editor();
+        world.resource_mut::<ViewTransitionRes>().0 = ViewTransition::settled_2d(0.3);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(!computing(&world), "mismo documento: no recalcula");
+        assert!(in_viewer(&world));
+    }
+
+    /// Pone en vuelo un veredicto ya decidido, sobre un documento con copia
+    /// anotada, y deja que `editor_build_finish` lo recoja.
+    fn finish_with_verdict(verdict: BuildComputation) -> World {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        with_3d_resources(&mut world);
+        world.resource_mut::<EditorBuildTaskRes>().start_with_verdict(
+            doc(),
+            BuildRequest::Rigid,
+            verdict,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while computing(&world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!computing(&world));
+        world
+    }
+
+    /// GARANTIZA: un rechazo (el patrón no valida) no deja una copia que luego
+    /// se salte la construcción.
+    #[test]
+    fn an_invalid_verdict_leaves_no_copy() {
+        let cp =
+            engine::cp::CreasePattern::from_json_str(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        let report = engine::validate::validate_crease_pattern(
+            &cp,
+            &engine::validate::ValidationConfig::default(),
+        );
+        let world = finish_with_verdict(BuildComputation::Invalid { cp, report });
+        let built = world.resource::<Built3dRes>();
+        assert!(built.reusable(&doc(), BuildRequest::Rigid).is_none());
+        assert!(!in_viewer(&world), "un rechazo no sale al visor");
+    }
+
+    /// GARANTIZA: un fallo defensivo (trayectoria o sesión) tampoco la deja.
+    #[test]
+    fn a_failed_verdict_leaves_no_copy() {
+        let world = finish_with_verdict(BuildComputation::Failed("no se pudo".into()));
+        let built = world.resource::<Built3dRes>();
+        assert!(built.reusable(&doc(), BuildRequest::Rigid).is_none());
+    }
+
+    /// GARANTIZA: un plegado RÍGIDO nuevo gobierna la escena. Si la sesión de
+    /// física de un plegado anterior sobrevive, el slider y la malla obedecen a
+    /// ELLA (`physics.0` manda sobre el modelo) y el patrón nuevo no se mueve.
+    /// Y la reutilización posterior de ese rígido tampoco la resucita.
+    #[test]
+    fn a_rigid_build_drops_the_old_physics_session_and_reuse_keeps_it_off() {
+        use crate::app::{PhysicsSessionRes, PhysicsView};
+        let mut world = world(doc(), EditorDocument::default(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        with_3d_resources(&mut world);
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let session = engine::physics::PhysicsSession::folded_from_pattern(
+            &cp,
+            &engine::physics::PhysicsParams::default(),
+            engine::physics::Material::default(),
+        )
+        .unwrap();
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        });
+        // Veredicto rígido ya decidido: el finish aplica un `Ready`.
+        let model =
+            crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        world.resource_mut::<EditorBuildTaskRes>().start_with_verdict(
+            doc(),
+            BuildRequest::Rigid,
+            BuildComputation::Ready(Box::new(model)),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while computing(&world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(world.resource::<PhysicsSessionRes>().0.is_none(), "el rígido gobierna");
+        // Volver al editor y reutilizar: la física sigue apagada.
+        world.resource_mut::<EditorStageRes>().0.back_to_editor();
+        world.resource_mut::<ViewTransitionRes>().0 = ViewTransition::settled_2d(0.3);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(in_viewer(&world) && !computing(&world), "reutiliza el rígido");
+        assert!(world.resource::<PhysicsSessionRes>().0.is_none());
     }
 }

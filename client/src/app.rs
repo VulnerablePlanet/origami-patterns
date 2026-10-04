@@ -377,6 +377,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorFeedbackRes>()
             .init_resource::<crate::fold_diagnosis::FoldDiagnosisRes>()
             .init_resource::<crate::build_task::EditorBuildTaskRes>()
+            .init_resource::<crate::build_task::Built3dRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
@@ -768,6 +769,8 @@ fn cycle_candidates(
     mut feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     // Botón y tecla son la MISMA entrada (4.4): el reader se drena ANTES de
     // los gates para que un click durante un gesto se descarte igual que una
@@ -809,6 +812,11 @@ fn cycle_candidates(
             let (fov_y, aspect) = perspective_params(&camera);
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
+            // El 3D ya no sale del documento del editor (ver `Built3dRes`).
+            built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
         }
         Err(err) => warn!("el candidato no resolvió trayectoria: {err}"),
     }
@@ -839,6 +847,8 @@ fn select_predefined_shape(
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
     mut anim: ResMut<FoldAnimationRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     // Botón y tecla son la MISMA entrada (4.4); drenado antes de los gates,
     // igual que en `cycle_candidates`.
@@ -880,6 +890,11 @@ fn select_predefined_shape(
             let (fov_y, aspect) = perspective_params(&camera);
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
+            // El 3D ya no sale del documento del editor (ver `Built3dRes`).
+            built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
         }
         Err(err) => warn!("el preset {} no resolvió trayectoria: {err}", shape.display_name()),
     }
@@ -957,6 +972,8 @@ fn consume_inference_response(
     mut feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
@@ -1002,6 +1019,11 @@ fn consume_inference_response(
             let (fov_y, aspect) = perspective_params(&camera);
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
+            // El 3D ya no sale del documento del editor (ver `Built3dRes`).
+            built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
             candidates.0 = new_candidates;
             state.0 = InferenceState::Loaded;
         }
@@ -1307,6 +1329,7 @@ fn physics_mode_toggle(
     keys: Res<ButtonInput<KeyCode>>,
     model: Res<FoldModelRes>,
     mut session: ResMut<PhysicsSessionRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::SimulatePhysics);
     if !(button || keys.just_pressed(KeyCode::F5)) {
@@ -1327,6 +1350,9 @@ fn physics_mode_toggle(
     };
     match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
         Ok(s) => {
+            // Una sesión nueva descarta el plegado y el afinado anteriores: lo
+            // anotado ya no describe lo que hay en memoria (ver `Built3dRes`).
+            built.invalidate();
             session.0 = Some(PhysicsView {
                 session: s,
                 cp,
@@ -2202,5 +2228,195 @@ mod afinado_tests {
         let nota = nota_del_afinado(Some(RefinementOutcome::NoCleanBand { antes: 0.1181 }))
             .expect("no poder usar nada también hay que decirlo");
         assert!(!nota.contains("no basto"), "no es el mismo motivo: {nota}");
+    }
+}
+
+/// La copia que dice «el 3D en memoria sale de ESTE documento» (`Built3dRes`)
+/// tiene que morir en CADA camino que sustituye el modelo o la sesión de física
+/// sin tocar el documento del editor. Si no, «Simular en 3D» enseñaría el
+/// preset en vez del patrón del usuario.
+///
+/// Cada test corre el SISTEMA REAL con un `World` mínimo, no una réplica: lo que
+/// se prueba es que el sistema invalida, no que un helper lo haga.
+#[cfg(test)]
+mod built_invalidation_tests {
+    use super::*;
+    use crate::build_task::{BuildRequest, Built3dRes};
+    use crate::editor::BuildFeedback;
+    use crate::fold_model::MIURA_3X3_JSON;
+    use crate::presets::PredefinedShape;
+    use bevy::ecs::system::RunSystemOnce;
+    use editor_core::document::EditorDocument;
+
+    fn miura_model() -> FoldModel {
+        FoldModel::from_json(MIURA_3X3_JSON).expect("el fixture debe resolver")
+    }
+
+    /// Mundo mínimo para los sistemas que sustituyen el modelo 3D: vista 3D
+    /// asentada, sin gesto, un candidato, y el 3D anotado como «construido».
+    fn world() -> World {
+        let mut world = World::new();
+        let model = miura_model();
+        world.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
+        world.insert_resource(FoldModelRes(model));
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.init_resource::<GestureRes>();
+        world.insert_resource(PresetRes(InputPreset::default()));
+        world.init_resource::<SelectionRes>();
+        world.init_resource::<DragFeedbackRes>();
+        world.init_resource::<CollisionHighlightRes>();
+        world.init_resource::<FoldAnimationRes>();
+        world.init_resource::<PhysicsSessionRes>();
+        world.init_resource::<InferenceStateRes>();
+        world.init_resource::<InferenceChannelRes>();
+        world.insert_resource(OrbitRes(OrbitState::default()));
+        let json = serde_json::json!({
+            "candidates": [
+                { "params": PredefinedShape::Dome.params().to_vec() },
+                { "params": PredefinedShape::Bridge.params().to_vec() },
+            ]
+        })
+        .to_string();
+        world.insert_resource(CandidatesRes(CandidateSet::from_infer_response(&json)));
+        world.spawn((Camera3d::default(), Projection::default()));
+        let mut built = Built3dRes::default();
+        built.record(EditorDocument::default(), BuildRequest::Rigid, BuildFeedback::Built);
+        world.insert_resource(built);
+        world
+    }
+
+    fn press(world: &mut World, key: KeyCode) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+    }
+
+    fn still_reusable(world: &World) -> bool {
+        world
+            .resource::<Built3dRes>()
+            .reusable(&EditorDocument::default(), BuildRequest::Rigid)
+            .is_some()
+    }
+
+    /// CONTROL: un frame sin ninguna tecla no invalida. Sin esto los demás tests
+    /// pasarían aunque `still_reusable` estuviera roto.
+    #[test]
+    fn a_quiet_frame_keeps_the_copy() {
+        let mut world = world();
+        assert!(still_reusable(&world));
+        world.run_system_once(select_predefined_shape).unwrap();
+        world.run_system_once(cycle_candidates).unwrap();
+        world.run_system_once(physics_mode_toggle).unwrap();
+        assert!(still_reusable(&world), "sin entrada no cambia el 3D");
+    }
+
+    /// GARANTIZA: las teclas 1/2 (presets) invalidan la copia.
+    #[test]
+    fn loading_a_preset_invalidates_the_copy() {
+        let mut world = world();
+        press(&mut world, KeyCode::Digit1);
+        world.run_system_once(select_predefined_shape).unwrap();
+        assert!(!still_reusable(&world));
+    }
+
+    /// GARANTIZA: cambiar de candidato (PageUp/PageDown) invalida la copia.
+    #[test]
+    fn cycling_candidates_invalidates_the_copy() {
+        let mut world = world();
+        press(&mut world, KeyCode::PageDown);
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(!still_reusable(&world));
+    }
+
+    /// GARANTIZA: un candidato de IA que llega de `/infer` (tecla G) invalida la
+    /// copia.
+    #[test]
+    fn an_inference_response_invalidates_the_copy() {
+        let mut world = world();
+        let body = serde_json::json!({
+            "candidates": [{ "params": PredefinedShape::Dome.params().to_vec() }]
+        })
+        .to_string();
+        world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
+        world.run_system_once(consume_inference_response).unwrap();
+        assert!(!still_reusable(&world));
+    }
+
+    /// GARANTIZA: reiniciar la física (F5) invalida la copia: la sesión nueva
+    /// descarta el plegado y el afinado de la anterior.
+    #[test]
+    fn restarting_the_physics_invalidates_the_copy() {
+        let mut world = world();
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        assert!(world.resource::<PhysicsSessionRes>().0.is_some(), "la sesión se montó");
+        assert!(!still_reusable(&world));
+    }
+
+    /// Monta una sesión de física VIVA (la de un plegado por física anterior).
+    fn with_live_physics(world: &mut World) {
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let session = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("el Miura monta sesión");
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        });
+    }
+
+    fn physics_is_off(world: &World) -> bool {
+        world.resource::<PhysicsSessionRes>().0.is_none()
+    }
+
+    /// Un modelo 3D NUEVO debe gobernar la escena: si la sesión de física vieja
+    /// sobrevive, el slider y la malla obedecen a ELLA (`physics.0` manda sobre
+    /// el modelo) y el patrón nuevo no se mueve. Esa era la causa de patrones
+    /// que «no pliegan» tras haber plegado otro por física.
+    #[test]
+    fn loading_a_preset_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        press(&mut world, KeyCode::Digit1);
+        world.run_system_once(select_predefined_shape).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    #[test]
+    fn cycling_candidates_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        press(&mut world, KeyCode::PageDown);
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    #[test]
+    fn an_inference_response_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        let body = serde_json::json!({
+            "candidates": [{ "params": PredefinedShape::Dome.params().to_vec() }]
+        })
+        .to_string();
+        world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
+        world.run_system_once(consume_inference_response).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    /// CONTROL: sin sustituir el modelo, la sesión viva se conserva.
+    #[test]
+    fn a_quiet_frame_keeps_the_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        world.run_system_once(select_predefined_shape).unwrap();
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(!physics_is_off(&world));
     }
 }
