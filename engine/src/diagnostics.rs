@@ -29,6 +29,34 @@ pub const MIN_ASKED_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
 /// al pedido: por debajo es ruido alrededor del plano.
 pub const REVERSED_MIN_RAD: f64 = 5.0 * std::f64::consts::PI / 180.0;
 
+/// Anchura (radianes, ~14°) de la zona alrededor de ±π en la que un pliegue
+/// cuenta como CERRADO. Ahí +θ y −θ son el mismo estado físico: las dos caras
+/// quedan casi apiladas y el ángulo diedro salta de +π a −π con un
+/// desplazamiento mínimo.
+///
+/// 0.25 sale de MEDIR, no de elegir: los 151 pliegues que el diagnóstico daba
+/// «al revés» en el Bookman estaban todos en |θ| > 2.9 rad (π − 2.9 = 0.24) y
+/// el «al revés» real era 0. Más ancho empezaría a tragarse pliegues de verdad
+/// a medio cerrar.
+pub const FOLD_CLOSED_BAND_RAD: f64 = 0.25;
+
+/// El ángulo diedro `actual` visto en la rama del objetivo `asked`.
+///
+/// El diedro vive en (−π, π], pero un pliegue cerrado cruza ese corte sin que
+/// el papel haga nada: objetivo +π con −3.05 medido es un pliegue cerrado, no
+/// uno doblado al revés. Si `actual` cae en la zona de cierre (|θ| > π − banda)
+/// se devuelve en el SENTIDO del objetivo (θ ∓ 2π); si no, tal cual. Lo único
+/// que se corrige es el corte: un −π/2 frente a +π/2 es un «al revés» real y no
+/// se toca.
+pub fn fold_angle_toward(asked: f64, actual: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    if actual.abs() > pi - FOLD_CLOSED_BAND_RAD && actual.signum() != asked.signum() {
+        actual + 2.0 * pi * asked.signum()
+    } else {
+        actual
+    }
+}
+
 /// Qué hace un pliegue frente a lo que se le pide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FoldStatus {
@@ -69,6 +97,8 @@ pub fn classify(asked: f64, actual: f64) -> FoldStatus {
     if asked.abs() < MIN_ASKED_RAD {
         return FoldStatus::Idle;
     }
+    // El corte de ±π no es un «al revés»: ver `fold_angle_toward`.
+    let actual = fold_angle_toward(asked, actual);
     // Lo que se dobla EN EL SENTIDO pedido (negativo si va al revés).
     let a_favor = actual * asked.signum();
     if a_favor < -REVERSED_MIN_RAD {
@@ -101,7 +131,10 @@ pub fn diagnose_folds(
         .filter_map(|h| {
             let crease = *indice.get(&(h.i.min(h.j), h.i.max(h.j)))?;
             let asked = h.target_angle * p;
-            let actual = dihedral_angle(positions, h.i, h.j, h.flap_a, h.flap_b);
+            // Desenvuelto hacia el objetivo, para que `achieved()` sea coherente
+            // con el estado (y no un −97 % sobre un pliegue cerrado).
+            let actual =
+                fold_angle_toward(asked, dihedral_angle(positions, h.i, h.j, h.flap_a, h.flap_b));
             Some(CreaseDiagnosis { crease, asked, actual, status: classify(asked, actual) })
         })
         .collect()
@@ -152,5 +185,50 @@ mod tests {
             // Casi nada pedido: no se juzga.
             assert_eq!(classify(signo * 2.0 * GRADO, 0.0), FoldStatus::Idle);
         }
+    }
+
+    /// GARANTIZA: el envoltorio ±π NO es «al revés». Un pliegue cerrado mide
+    /// +π o −π según de qué lado se pase de la coplanaridad, y es el MISMO
+    /// estado físico: objetivo +π con −3.05 medido es un pliegue cerrado.
+    #[test]
+    fn the_pi_wrap_is_the_same_closed_state_in_all_four_signs() {
+        let pi = std::f64::consts::PI;
+        for pedido in [pi, -pi] {
+            for medido in [3.05, -3.05, pi - 0.001, 0.001 - pi] {
+                assert_eq!(
+                    classify(pedido, medido),
+                    FoldStatus::Reached,
+                    "pedido {pedido:.2}, medido {medido}"
+                );
+            }
+        }
+    }
+
+    /// GARANTIZA: la regla del envoltorio no se traga el «al revés» REAL: a
+    /// ±90° los dos sentidos son estados físicos distintos, y también a un
+    /// ángulo grande pero fuera de la zona de cierre (aquí −2.8 con +π).
+    #[test]
+    fn a_real_reversal_is_still_reversed() {
+        let pi = std::f64::consts::PI;
+        assert_eq!(classify(pi / 2.0, -pi / 2.0), FoldStatus::Reversed);
+        assert_eq!(classify(-pi / 2.0, pi / 2.0), FoldStatus::Reversed);
+        assert_eq!(classify(pi, -2.8), FoldStatus::Reversed);
+        assert_eq!(classify(-pi, 2.8), FoldStatus::Reversed);
+    }
+
+    /// GARANTIZA: lo «alcanzado» que se enseña es coherente con el estado: el
+    /// ángulo desenvuelto da ~100 %, no un −97 % absurdo.
+    #[test]
+    fn the_unwrapped_angle_gives_a_coherent_achieved_ratio() {
+        let pi = std::f64::consts::PI;
+        let a = fold_angle_toward(pi, -3.05);
+        assert!((a - (-3.05 + 2.0 * pi)).abs() < 1e-12, "{a}");
+        let hecho =
+            CreaseDiagnosis { crease: 0, asked: pi, actual: a, status: classify(pi, -3.05) }
+                .achieved();
+        assert!((hecho - 1.03).abs() < 0.01, "{hecho}");
+        // Fuera de la zona de cierre no se toca.
+        assert_eq!(fold_angle_toward(pi, -2.8), -2.8);
+        assert_eq!(fold_angle_toward(pi / 2.0, -pi / 2.0), -pi / 2.0);
     }
 }
