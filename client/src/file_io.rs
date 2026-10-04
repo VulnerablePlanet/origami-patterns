@@ -928,6 +928,26 @@ fn parse_incoming_bytes_localizando(bytes: &[u8], kind: IncomingKind) -> Result<
                 formats::pdf_import::PdfNote::WeldedTJunction { count } => format!(
                     "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
                 ),
+                formats::pdf_import::PdfNote::MergedNearbyVertices { count, longest } => format!(
+                    "{count} vertice(s) fundidos con otro que tenian a un pelo (el mayor se movio {longest:.3}): eran el mismo punto dibujado dos veces"
+                ),
+                formats::pdf_import::PdfNote::SplitAtNearbyVertex { count, longest } => format!(
+                    "{count} trazo(s) partidos en un vertice que caia a un pelo sin tocarlos (el mayor se movio {longest:.3}): ahora comparten vertice de verdad"
+                ),
+                formats::pdf_import::PdfNote::AuxiliaryAtBlockingVertex { positions } => {
+                    let donde = positions
+                        .iter()
+                        .take(3)
+                        .map(|(x, y)| format!("({x:.1}, {y:.1})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let mas = positions.len().saturating_sub(3);
+                    format!(
+                        "{} linea(s) GRISES de construccion parten de un vertice que BLOQUEA el plegado, en {donde}{}: no se han convertido en pliegue; si el autor queria uno ahi, dibujalo tu",
+                        positions.len(),
+                        if mas > 0 { format!(" y {mas} mas") } else { String::new() }
+                    )
+                }
                 formats::pdf_import::PdfNote::TrimmedOvershoot { count, longest } => format!(
                     "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
                 ),
@@ -1330,6 +1350,57 @@ mod tests {
         assert!(
             bajo.contains("pliega") || bajo.contains("planariza"),
             "el aviso dice por que no plegara todavia: {n}"
+        );
+    }
+
+    /// PDF minimo con un content stream (los tests de aviso del import PDF).
+    fn pdf_de(contenido: &str) -> Vec<u8> {
+        format!("%PDF-1.3\n<< /Length {} >>\nstream\n{}\nendstream\n", contenido.len(), contenido)
+            .into_bytes()
+    }
+
+    /// GARANTIZA que las reparaciones de vertices cercanos del PDF se CUENTAN al
+    /// usuario: mover geometria ajena no puede ser invisible.
+    #[test]
+    fn un_pdf_con_un_vertice_a_un_pelo_avisa_de_la_reparacion() {
+        let contenido = concat!(
+            "0 0 0 RG [] 0 d\n",
+            "0 0 m 100 0 l 100 100 l 0 100 l 0 0 l S\n",
+            "1 0 0 RG\n",
+            "0 40 m 100 40 l S\n",
+            "0 90 m 50 40.03 l 100 90 l S\n",
+        );
+        let (_doc, _prefs, note) =
+            parse_incoming_bytes(&pdf_de(contenido), IncomingKind::Pattern).expect("importa");
+        let n = note.expect("se avisa");
+        assert!(
+            n.contains("partidos en un vertice que caia a un pelo") && n.contains("0.030"),
+            "el aviso dice cuantos y cuanto se movio: {n}"
+        );
+    }
+
+    /// GARANTIZA que una auxiliar gris en un vertice bloqueante se SENALA con su
+    /// posicion y se dice que no se hizo pliegue.
+    #[test]
+    fn un_pdf_con_una_auxiliar_en_un_vertice_bloqueante_dice_donde() {
+        let contenido = concat!(
+            "0 0 0 RG [] 0 d\n",
+            "0 0 m 100 0 l 100 100 l 0 100 l 0 0 l S\n",
+            "1 0 0 RG\n",
+            "10 10 m 50 50 l S\n",
+            "90 20 m 50 50 l S\n",
+            "40 90 m 50 50 l S\n",
+            "0 0 0 0.5 K\n",
+            "50 50 m 50 20 l S\n",
+        );
+        let (_doc, _prefs, note) =
+            parse_incoming_bytes(&pdf_de(contenido), IncomingKind::Pattern).expect("importa");
+        let n = note.expect("se avisa");
+        assert!(
+            n.contains("BLOQUEA")
+                && n.contains("(50.0, 50.0)")
+                && n.contains("no se han convertido"),
+            "el aviso localiza el vertice y dice que la auxiliar no es pliegue: {n}"
         );
     }
 
