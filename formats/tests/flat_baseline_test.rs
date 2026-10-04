@@ -1007,3 +1007,244 @@ fn el_sidecar_se_parsea() {
     assert_eq!(s.blocking, vec![3, 7]);
     assert_eq!(s.aux_positions, vec![(280.815, 314.408), (94.074, 314.408)]);
 }
+
+// ============================================================ F0-D: diagnostico
+//
+// Contraste de `engine::flat_diagnosis::diagnose_flat` con las medidas de esta
+// linea base. El helper de holonomia de arriba (con `atan2`, local al test) es el
+// ORACULO: los dos deben marcar los MISMOS vertices con el MISMO umbral.
+
+use engine::flat_diagnosis::{
+    diagnose_flat, DiagnoseConfig, FlatIssue, FlatVerdict, HolonomyKind, HOLONOMY_REL_TOLERANCE,
+};
+
+fn holonomy_culprits(issues: &[FlatIssue]) -> Vec<VertexId> {
+    let mut v: Vec<VertexId> = issues
+        .iter()
+        .filter_map(|i| match i {
+            FlatIssue::VertexHolonomy { vertex, .. } => Some(*vertex),
+            _ => None,
+        })
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+fn local_fold_vertices(issues: &[FlatIssue]) -> Vec<VertexId> {
+    let mut v: Vec<VertexId> = issues
+        .iter()
+        .filter_map(|i| match i {
+            FlatIssue::LocalFlatFold { vertex, .. } => Some(*vertex),
+            _ => None,
+        })
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// Vertices culpables segun el helper de la linea base con el umbral D* de B.5.
+fn oracle_culprits(cp: &CreasePattern) -> Vec<VertexId> {
+    let d = paper_diameter(cp);
+    let mut v: Vec<VertexId> = holonomies(cp, d)
+        .into_iter()
+        .filter(|h| h.displacement > HOLONOMY_REL_TOLERANCE * d)
+        .map(|h| h.vertex)
+        .collect();
+    v.sort_unstable();
+    v
+}
+
+/// Las dos mitades del teorema sobre un patron: (1) sin culpables, el desarrollo del
+/// motor cierra con la tolerancia del informe; (2) si el desarrollo del motor falla a
+/// 1e-9·D con `FoldMismatch`, hay un vertice con holonomia por encima de `tau/n`
+/// (contrapositiva de la cota `desajuste <= suma de desplazamientos`).
+fn assert_theorem(name: &str, cp: &CreasePattern) {
+    let d = diagnose_flat(cp, &DiagnoseConfig::default());
+    let holo_free = holonomy_culprits(&d.issues).is_empty();
+    let degenerate_free = !d.issues.iter().any(|i| matches!(i, FlatIssue::DegenerateCrease { .. }));
+    if holo_free && degenerate_free {
+        assert!(
+            reflected_fold_frame(cp, d.frame_tolerance).is_ok(),
+            "{name}: sin holonomia pero el desarrollo del motor no cierra a {:.3e}",
+            d.frame_tolerance
+        );
+    }
+    let tau = 1e-9 * d.scale;
+    if let Err(ReflectedFrameError::FoldMismatch { crease, .. }) = reflected_fold_frame(cp, tau) {
+        let n = cp.interior_vertices().count().max(1) as f64;
+        let strict = DiagnoseConfig { rel_tolerance: tau / (n * d.scale), ..Default::default() };
+        let strict_report = diagnose_flat(cp, &strict);
+        assert!(
+            !holonomy_culprits(&strict_report.issues).is_empty(),
+            "{name}: FoldMismatch en la crease {crease} sin ningun vertice con holonomia"
+        );
+    }
+}
+
+/// CI: sobre los 6 generados, el diagnostico marca los mismos vertices que el helper,
+/// cumple el teorema en ambos sentidos y da el veredicto medido en la linea base.
+#[test]
+fn el_diagnostico_coincide_con_el_helper_en_los_generados() {
+    for (name, cp) in generated() {
+        let d = diagnose_flat(&cp, &DiagnoseConfig::default());
+        assert_eq!(holonomy_culprits(&d.issues), oracle_culprits(&cp), "{name}: culpables");
+        assert_theorem(&name, &cp);
+        // (c) de la linea base: las violaciones locales a 1e-6 rad son las mismas.
+        let expected: Vec<VertexId> = match local_flat_foldability_check(&cp, LOCAL_TOL_FINE) {
+            Ok(()) => Vec::new(),
+            Err(vs) => vs.iter().map(|x| x.vertex).collect(),
+        };
+        assert_eq!(local_fold_vertices(&d.issues), expected, "{name}: violaciones locales");
+        // Veredicto medido: solo el Miura mal asignado (6 BLB-gen) no es plano.
+        let want =
+            if name == "miura_4x4_beta12" { FlatVerdict::NotFlat } else { FlatVerdict::Flat };
+        assert_eq!(d.verdict, want, "{name}: {:?}", d.issues);
+        assert!(d.frame.is_some(), "{name}: el desarrollo cierra (frame Some)");
+    }
+}
+
+/// D.3 sobre los generados: el frame coincide con `reflected_fold_frame` y el volteo
+/// de las caras es la paridad del camino (cara 0 sin voltear; una crease Flat une
+/// caras con el mismo volteo y una M/V, con volteo contrario).
+#[test]
+fn el_frame_del_diagnostico_coincide_con_el_desarrollo_del_motor() {
+    for (name, cp) in generated() {
+        let d = diagnose_flat(&cp, &DiagnoseConfig::default());
+        let frame = d.frame.as_ref().expect("frame");
+        let oracle = reflected_fold_frame(&cp, d.frame_tolerance).expect("el motor cierra");
+        for (v, (a, b)) in frame.positions.iter().zip(&oracle.positions).enumerate() {
+            let dist = ((a.x - b.x).powi(2) + (a.y - b.y).powi(2)).sqrt();
+            assert!(dist <= d.frame_tolerance.max(1e-9), "{name}: vertice {v} a {dist}");
+        }
+        assert!(!frame.face_flipped[0], "{name}: la cara 0 no se voltea");
+        for c in &cp.creases {
+            if c.assignment == CreaseAssignment::Border {
+                continue;
+            }
+            let shared: Vec<usize> = cp
+                .faces
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.vertices.contains(&c.v0) && f.vertices.contains(&c.v1))
+                .map(|(i, _)| i)
+                .collect();
+            if let [a, b] = shared[..] {
+                let same = frame.face_flipped[a] == frame.face_flipped[b];
+                assert_eq!(same, c.assignment == CreaseAssignment::Flat, "{name}: crease {c:?}");
+            }
+        }
+    }
+}
+
+/// D.7 sobre patrones generados: perturbar k = 1, 2, 3 vertices interiores no
+/// adyacentes => el informe los contiene y esta dentro de la union de sus N[v].
+#[test]
+fn mutacion_en_los_generados_queda_en_la_vecindad_cerrada() {
+    for (name, cp) in generated() {
+        if name == "miura_4x4_beta12" || name == "tree_star_5" {
+            continue; // el primero ya viola BLB-gen; el segundo no tiene vertices de grado alto
+        }
+        let interior: Vec<VertexId> = cp.interior_vertices().collect();
+        let adjacent = |a: VertexId, b: VertexId| {
+            cp.creases.iter().any(|c| (c.v0 == a && c.v1 == b) || (c.v0 == b && c.v1 == a))
+        };
+        // Elegir, de forma determinista, hasta 3 vertices interiores no adyacentes.
+        let mut chosen: Vec<VertexId> = Vec::new();
+        for &v in &interior {
+            if chosen.len() == 3 {
+                break;
+            }
+            if chosen.iter().all(|&u| !adjacent(u, v)) {
+                chosen.push(v);
+            }
+        }
+        for k in 1..=chosen.len() {
+            let pick = &chosen[..k];
+            let mut bad = cp.clone();
+            for (i, &v) in pick.iter().enumerate() {
+                bad.vertices[v].position.x += 0.011 + 0.002 * i as f64;
+                bad.vertices[v].position.y -= 0.007;
+            }
+            let d = diagnose_flat(&bad, &DiagnoseConfig::default());
+            let culprits = holonomy_culprits(&d.issues);
+            for v in pick {
+                assert!(culprits.contains(v), "{name}: {v} falta en {culprits:?}");
+            }
+            let mut allowed: Vec<VertexId> = Vec::new();
+            for &v in pick {
+                allowed.push(v);
+                for c in &bad.creases {
+                    if c.v0 == v {
+                        allowed.push(c.v1);
+                    }
+                    if c.v1 == v {
+                        allowed.push(c.v0);
+                    }
+                }
+            }
+            for r in culprits.iter().chain(local_fold_vertices(&d.issues).iter()) {
+                assert!(allowed.contains(r), "{name}: {r} fuera de la union de N[v]");
+            }
+        }
+    }
+}
+
+/// F0-D sobre el corpus de terceros (#[ignore], FOLD de `ORIGAMI_FOLD_DIR`): imprime
+/// que localiza el diagnostico en cada patron frente a la linea base, exige que los
+/// culpables coincidan con el helper y que el tiempo sea < 1 s.
+#[test]
+#[ignore = "corpus local: lee los FOLD exportados de ORIGAMI_FOLD_DIR"]
+fn flat_diagnosis_corpus() {
+    let dir = fold_dir();
+    let (third, skipped) = load_third_party(&dir);
+    for s in &skipped {
+        eprintln!("{s}");
+    }
+    let mut worst = std::time::Duration::ZERO;
+    for (name, cp, sc) in &third {
+        let t = std::time::Instant::now();
+        let d = diagnose_flat(cp, &DiagnoseConfig::default());
+        let elapsed = t.elapsed();
+        worst = worst.max(elapsed);
+        let holo = holonomy_culprits(&d.issues);
+        let odd = d
+            .issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    FlatIssue::VertexHolonomy { kind: HolonomyKind::OddReflection { .. }, .. }
+                )
+            })
+            .count();
+        let count = |f: fn(&FlatIssue) -> bool| d.issues.iter().filter(|i| f(i)).count();
+        let blocking_flagged: Vec<VertexId> =
+            sc.blocking.iter().copied().filter(|b| holo.contains(b)).collect();
+        eprintln!(
+            "{name}: veredicto {:?}; frame {}; holonomia {} (impares {odd}); localFlatFold {}; degeneradas {}; ciclos {}; no-isometricos {}; no conexo {}; bloqueantes del sidecar {:?} (con holonomia: {:?}); tol frame {:.3e}·D; tiempo {:?}",
+            d.verdict,
+            if d.frame.is_some() { "Some" } else { "None" },
+            holo.len(),
+            local_fold_vertices(&d.issues).len(),
+            count(|i| matches!(i, FlatIssue::DegenerateCrease { .. })),
+            count(|i| matches!(i, FlatIssue::CycleMismatch { .. })),
+            count(|i| matches!(i, FlatIssue::NotIsometric { .. })),
+            count(|i| matches!(i, FlatIssue::DisconnectedPaper { .. })),
+            sc.blocking,
+            blocking_flagged,
+            d.frame_tolerance / d.scale,
+            elapsed
+        );
+        assert_eq!(holo, oracle_culprits(cp), "{name}: culpables distintos del helper");
+        assert_theorem(name, cp);
+        assert!(elapsed < std::time::Duration::from_secs(1), "{name}: {elapsed:?} >= 1 s");
+    }
+    eprintln!("tiempo del peor patron: {worst:?}");
+    // Contraste con la tabla de la linea base (#2355): Bookman es EXACTO.
+    if let Some((_, cp, _)) = third.iter().find(|(n, _, _)| n == "bookman") {
+        let d = diagnose_flat(cp, &DiagnoseConfig::default());
+        assert!(d.issues.is_empty(), "bookman debe ser exacto: {:?}", d.issues);
+        assert_eq!(d.verdict, FlatVerdict::Flat);
+        assert!(d.frame.is_some());
+    }
+}
