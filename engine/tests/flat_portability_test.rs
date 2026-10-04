@@ -145,3 +145,60 @@ fn los_modulos_protegidos_no_usan_funciones_prohibidas() {
     }
     assert!(failures.is_empty(), "funciones prohibidas (I7):\n{}", failures.join("\n"));
 }
+
+// ---------------------------------------------------------------------------
+// Atribución MIT del código portado de Flat-Folder (lote F1-A, tarea 1A.1).
+// ---------------------------------------------------------------------------
+
+/// Commit de Flat-Folder del que se porta (`THIRD_PARTY_NOTICES.md`).
+const FLAT_FOLDER_COMMIT: &str = "d50004815fb738d009e5b87b2307fbaefa717ef0";
+
+/// ¿Lleva el fuente la cabecera MIT completa de Flat-Folder? Exige el copyright, el
+/// commit de origen y el texto de la licencia (no basta con nombrarla).
+fn has_mit_header(src: &str) -> bool {
+    let head: String = src.lines().take(45).collect::<Vec<_>>().join("\n");
+    head.contains("Copyright (c) 2022 Jason S. Ku")
+        && head.contains(FLAT_FOLDER_COMMIT)
+        && head.contains("Permission is hereby granted, free of charge")
+        && head.contains("THE SOFTWARE IS PROVIDED \"AS IS\"")
+        && head.contains("THIRD_PARTY_NOTICES.md")
+}
+
+#[test]
+fn el_detector_de_cabecera_mit_distingue_la_presente_de_la_ausente() {
+    // Rojo por mutación: sin cabecera, con la cabecera recortada o sin el commit, NO pasa.
+    assert!(!has_mit_header("//! solo un comentario\nfn main() {}"));
+    assert!(!has_mit_header("// Copyright (c) 2022 Jason S. Ku\n// MIT\n"));
+    let sin_commit = "// Copyright (c) 2022 Jason S. Ku\n// Permission is hereby granted, free of charge\n// THE SOFTWARE IS PROVIDED \"AS IS\"\n// THIRD_PARTY_NOTICES.md\n";
+    assert!(!has_mit_header(sin_commit));
+    let completa = format!("// Copyright (c) 2022 Jason S. Ku\n// commit {FLAT_FOLDER_COMMIT}\n// Permission is hereby granted, free of charge\n// THE SOFTWARE IS PROVIDED \"AS IS\"\n// THIRD_PARTY_NOTICES.md\n");
+    assert!(has_mit_header(&completa));
+}
+
+#[test]
+fn todo_archivo_de_flat_layers_lleva_la_cabecera_mit() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src").join("flat_layers");
+    let mut files = Vec::new();
+    rust_files(&dir, &mut files);
+    // El esqueleto de 1A.1: mod, math, overlay, sweep_status, variables, constraints,
+    // solver, state.
+    assert!(files.len() >= 8, "faltan archivos de flat_layers: {files:?}");
+    let mut missing = Vec::new();
+    for f in &files {
+        let src = std::fs::read_to_string(f).expect("lee el fuente");
+        if !has_mit_header(&src) {
+            missing.push(f.display().to_string());
+        }
+    }
+    assert!(missing.is_empty(), "sin cabecera MIT de Flat-Folder:\n{}", missing.join("\n"));
+}
+
+#[test]
+fn los_avisos_de_terceros_citan_flat_folder() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("THIRD_PARTY_NOTICES.md");
+    let text = std::fs::read_to_string(&root).expect("THIRD_PARTY_NOTICES.md en la raíz");
+    assert!(text.contains("Flat-Folder"));
+    assert!(text.contains("Copyright (c) 2022 Jason S. Ku"));
+    assert!(text.contains(FLAT_FOLDER_COMMIT));
+    assert!(text.contains("Permission is hereby granted, free of charge"));
+}

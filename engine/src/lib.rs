@@ -15,6 +15,7 @@ pub mod design;
 pub mod faces;
 pub mod flat_diagnosis;
 pub mod flat_fold;
+pub mod flat_layers;
 pub mod fold_state;
 pub mod kawasaki;
 pub mod layer_order;
