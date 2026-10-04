@@ -28,7 +28,7 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
-use crate::physics_pacing::{physics_progress, PhysicsProgress};
+use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -172,12 +172,33 @@ fn fold_bar(
                             .text(format!("Plegando por fisica… {:.0}%", hecho * 100.0)),
                     );
                 }
-                Some(PhysicsProgress::Refining) => {
+                Some(PhysicsProgress::Refining { fraction, status }) => {
+                    // El tiempo transcurrido sale del reloj de egui (vale en
+                    // nativo y en web) con el instante de arranque guardado en
+                    // su memoria temporal.
+                    let ahora = ctx.input(|i| i.time);
+                    let id = egui::Id::new("refine_started_at");
+                    let inicio = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || ahora));
+                    let nota = refining_note(
+                        fraction,
+                        &status,
+                        std::time::Duration::from_secs_f64((ahora - inicio).max(0.0)),
+                    );
                     ui.separator();
                     ui.spinner();
-                    ui.label("Afinando el plegado…");
+                    ui.add(
+                        egui::ProgressBar::new(nota.fraction)
+                            .desired_width(260.0)
+                            .text(nota.bar_text),
+                    );
+                    ui.weak(nota.detail);
+                    // Avisa al motor gráfico: sin entrada del usuario la barra no
+                    // se repintaría y el tiempo transcurrido se quedaría congelado.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
                 }
-                None => {}
+                None => {
+                    ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("refine_started_at")));
+                }
             }
             if slider.changed() {
                 match physics.0.as_mut() {

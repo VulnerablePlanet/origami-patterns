@@ -1485,6 +1485,25 @@ pub enum RefinementOutcome {
     },
 }
 
+/// Lo que lleva hecho un afinado en marcha. Ver
+/// [`PhysicsSession::refinement_status`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RefinementStatus {
+    /// Pasadas completas terminadas.
+    pub pass: u32,
+    /// Tope de pasadas: el afinado NUNCA pasa de aquí, pero suele parar antes.
+    pub max_passes: u32,
+    /// Pico de estirado del recorrido de partida, como fracción.
+    pub baseline: f64,
+    /// Mejor pico de estirado que la banda ha llegado a tener (limpia), como
+    /// fracción. Empieza igual que `baseline`.
+    pub best: f64,
+    /// Ventanas seguidas sin ganar lo suficiente.
+    pub stalled_windows: u32,
+    /// Ventanas flojas seguidas que hacen parar al afinado.
+    pub max_stalled_windows: u32,
+}
+
 /// Refinado del recorrido por el MÉTODO DE LA CUERDA, sobre una tabla aparte.
 ///
 /// # Cómo se mueven las imágenes, y por qué NO se reparametriza
@@ -2100,6 +2119,22 @@ impl PhysicsSession {
         let por_pasada = (r.band.len().saturating_sub(2)).max(1) as f64;
         let hechas = r.pass as f64 + (r.next.saturating_sub(1) as f64 / por_pasada);
         Some((hechas / BAND_PASSES as f64).clamp(0.0, 1.0))
+    }
+
+    /// Cuenta del afinado en marcha, para que la interfaz diga algo más útil que
+    /// una fracción: el afinado termina por ESTANCAMIENTO casi siempre antes del
+    /// tope de pasadas, así que `pass / max_passes` es una COTA SUPERIOR del
+    /// trabajo que falta, no una predicción. `None` si no hay afinado.
+    pub fn refinement_status(&self) -> Option<RefinementStatus> {
+        let r = self.refining.as_ref()?;
+        Some(RefinementStatus {
+            pass: r.pass,
+            max_passes: BAND_PASSES,
+            baseline: r.baseline,
+            best: r.mejor,
+            stalled_windows: r.stalled,
+            max_stalled_windows: BAND_STALL_WINDOWS,
+        })
     }
 
     /// Un trocito de refinado: relaja UNA imagen. Al completar la pasada,
@@ -3294,6 +3329,41 @@ mod tests {
             creases: vec![],
             faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
         }
+    }
+
+    /// GARANTIZA: `refinement_status` cuenta lo que el afinado lleva hecho
+    /// (pasada, tope, estirado de partida y mejor) y los topes salen de las
+    /// constantes que el afinado usa de verdad; sin afinado, `None`.
+    #[test]
+    fn refinement_status_reports_pass_best_and_caps() {
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/non_rigid.json")).unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        assert_eq!(s.refinement_status(), None, "sin afinado no hay estado");
+        s.refining = Some(BandRefine {
+            band: vec![Vec::new(); 5],
+            bending: Vec::new(),
+            pass: 40,
+            next: 1,
+            baseline: 0.12,
+            mejor: 0.08,
+            la_mejor: Vec::new(),
+            al_abrir_ventana: 0.09,
+            stalled: 1,
+            original: Vec::new(),
+        });
+        let st = s.refinement_status().expect("afinando");
+        assert_eq!(st.pass, 40);
+        assert_eq!(st.max_passes, BAND_PASSES);
+        assert_eq!(st.baseline, 0.12);
+        assert_eq!(st.best, 0.08);
+        assert_eq!(st.stalled_windows, 1);
+        assert_eq!(st.max_stalled_windows, BAND_STALL_WINDOWS);
     }
 
     /// El segundo triángulo ATRAVIESA al primero: sus vértices caen a ambos
