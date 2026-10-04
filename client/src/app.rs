@@ -325,10 +325,13 @@ impl Plugin for ClientPlugin {
         app.add_systems(
             Update,
             (
+                // Primero sanea: los demás nunca ven un foco de otro patrón.
+                crate::fold_diagnosis::sanitize_crease_focus,
                 crate::fold_diagnosis::physics_crease_pick,
                 crate::fold_diagnosis::editor_center_on_focus,
                 crate::fold_diagnosis::draw_crease_focus_2d,
-            ),
+            )
+                .chain(),
         );
         app.add_plugins(EguiPlugin::default())
             .init_resource::<SelectionRes>()
