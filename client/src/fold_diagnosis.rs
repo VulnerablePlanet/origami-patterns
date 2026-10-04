@@ -75,6 +75,58 @@ pub fn current_diagnoses(physics: &PhysicsSessionRes) -> Option<Vec<CreaseDiagno
     Some(diagnose_folds(&view.cp, &s.hinges, s.positions(), s.fold_progress))
 }
 
+/// Tolerancia absoluta con que un extremo del foco debe coincidir con el del
+/// patrón vivo. Los extremos del foco se COPIAN de ese patrón, así que el mismo
+/// patrón coincide al bit; esto solo absorbe un re-guardado con redondeo.
+const FOCUS_ENDPOINT_TOL: f64 = 1e-9;
+
+/// ¿Sigue valiendo el foco frente al patrón de la sesión de física viva?
+///
+/// Vale si hay sesión y la crease que el foco nombra (`diagnosis.crease`) existe
+/// en ese patrón, sigue siendo un pliegue y tiene los MISMOS extremos (en
+/// cualquier orden). Se eligió comparar el contenido y no una identidad de
+/// sesión por tres razones: no obliga a quien crea o sustituye la sesión a
+/// acordarse de nada (hay muchos caminos y se añadirán más), es O(1) (un acceso
+/// por índice, solo si hay foco) y es lo que de verdad importa: si el pliegue
+/// sigue ahí, seguir apuntándolo es correcto aunque la sesión se haya
+/// reiniciado sobre el mismo patrón (F5); si no, el foco apuntaría a un trazo
+/// que ya no existe.
+pub fn focus_still_valid(focus: &CreaseFocus, cp: Option<&engine::cp::CreasePattern>) -> bool {
+    let Some(cp) = cp else {
+        return false;
+    };
+    let Some(c) = cp.creases.get(focus.diagnosis.crease) else {
+        return false;
+    };
+    if !c.assignment.is_fold() {
+        return false;
+    }
+    let (Some(va), Some(vb)) = (cp.vertices.get(c.v0), cp.vertices.get(c.v1)) else {
+        return false;
+    };
+    let cerca = |p: (f64, f64), q: (f64, f64)| {
+        (p.0 - q.0).abs() <= FOCUS_ENDPOINT_TOL && (p.1 - q.1).abs() <= FOCUS_ENDPOINT_TOL
+    };
+    let (pa, pb) = ((va.position.x, va.position.y), (vb.position.x, vb.position.y));
+    (cerca(focus.a, pa) && cerca(focus.b, pb)) || (cerca(focus.a, pb) && cerca(focus.b, pa))
+}
+
+/// SANEA el foco cada frame: si ya no vale frente a la sesión viva, lo suelta
+/// (y con él la petición pendiente de centrar). `enabled` es una preferencia
+/// del usuario y no se toca. Así ningún camino que sustituya o apague la sesión
+/// tiene que limpiar el diagnóstico.
+pub fn sanitize_crease_focus(physics: Res<PhysicsSessionRes>, mut diag: ResMut<FoldDiagnosisRes>) {
+    // Lectura sin `DerefMut`: no marca el recurso como cambiado cada frame.
+    let Some(focus) = diag.focus else {
+        return;
+    };
+    let cp = physics.0.as_ref().map(|v| &v.cp);
+    if !focus_still_valid(&focus, cp) {
+        diag.focus = None;
+        diag.center_on_enter = false;
+    }
+}
+
 /// Clic en el visor con física: fija el pliegue más cercano (o suelta el foco
 /// si no hay ninguno cerca). Un ARRASTRE no cuenta: es para mover la cámara.
 #[allow(clippy::too_many_arguments)]
@@ -232,5 +284,91 @@ mod tests {
         let trazos = [((0.0, 0.0), (2.0, 2.0))];
         assert!(on_selected_stroke((0.5, 0.5), (1.0, 1.0), &trazos, 2.0));
         assert!(!on_selected_stroke((0.0, 2.0), (1.0, 1.0), &trazos, 2.0));
+    }
+
+    const MIURA: &str = include_str!("../../engine/tests/fixtures/miura_3x3.json");
+    const OTRO: &str = include_str!("../../engine/tests/fixtures/single_vertex_miura.json");
+
+    fn vista(json: &str) -> crate::app::PhysicsView {
+        use engine::physics::{Material, PhysicsParams, PhysicsSession};
+        let cp = engine::cp::CreasePattern::from_json_str(json).unwrap();
+        let session = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        crate::app::PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        }
+    }
+
+    /// Un foco sobre el primer pliegue del patrón dado.
+    fn foco_en(cp: &engine::cp::CreasePattern) -> CreaseFocus {
+        let k = cp.creases.iter().position(|c| c.assignment.is_fold()).unwrap();
+        let c = &cp.creases[k];
+        let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+        let diagnosis = current_diagnoses_of(cp, k);
+        CreaseFocus { a: (a.x, a.y), b: (b.x, b.y), diagnosis }
+    }
+
+    fn current_diagnoses_of(_cp: &engine::cp::CreasePattern, k: usize) -> CreaseDiagnosis {
+        CreaseDiagnosis { crease: k, asked: 0.0, actual: 0.0, status: FoldStatus::Idle }
+    }
+
+    fn mundo(view: Option<crate::app::PhysicsView>, focus: Option<CreaseFocus>) -> World {
+        let mut w = World::new();
+        w.insert_resource(PhysicsSessionRes(view));
+        w.insert_resource(FoldDiagnosisRes { enabled: true, focus, center_on_enter: true });
+        w
+    }
+
+    fn sanear(w: &mut World) {
+        use bevy::ecs::system::RunSystemOnce;
+        w.run_system_once(sanitize_crease_focus).unwrap();
+    }
+
+    /// GARANTIZA: sin sesión de física el foco desaparece (y la petición de
+    /// centrar), pero la preferencia `enabled` se conserva.
+    #[test]
+    fn no_session_clears_focus_but_keeps_enabled() {
+        let v = vista(MIURA);
+        let foco = foco_en(&v.cp);
+        let mut w = mundo(None, Some(foco));
+        sanear(&mut w);
+        let d = w.resource::<FoldDiagnosisRes>();
+        assert!(d.focus.is_none());
+        assert!(!d.center_on_enter);
+        assert!(d.enabled);
+    }
+
+    /// GARANTIZA: si la sesión se sustituye por la de OTRO patrón, el foco del
+    /// anterior se suelta.
+    #[test]
+    fn a_session_of_another_pattern_clears_focus() {
+        let foco = foco_en(&vista(MIURA).cp);
+        let mut w = mundo(Some(vista(OTRO)), Some(foco));
+        sanear(&mut w);
+        let d = w.resource::<FoldDiagnosisRes>();
+        assert!(d.focus.is_none());
+        assert!(!d.center_on_enter);
+        assert!(d.enabled);
+    }
+
+    /// CONTROL: la misma sesión (o una reiniciada sobre el MISMO patrón) deja el
+    /// foco intacto.
+    #[test]
+    fn the_same_pattern_keeps_focus() {
+        let foco = foco_en(&vista(MIURA).cp);
+        let mut w = mundo(Some(vista(MIURA)), Some(foco));
+        sanear(&mut w);
+        let d = w.resource::<FoldDiagnosisRes>();
+        assert_eq!(d.focus, Some(foco));
+        assert!(d.center_on_enter, "no se toca la petición de centrar");
+        assert!(d.enabled);
     }
 }
