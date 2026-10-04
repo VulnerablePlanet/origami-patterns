@@ -11,7 +11,10 @@
 //! 2. Se detecta el PASO de la rejilla proyectando la tinta sobre cada eje: un
 //!    patron de caja tiene sus lineas en posiciones periodicas.
 //! 3. Cada arista candidata de la rejilla se muestrea a lo largo de su eje y se
-//!    clasifica por MAYORIA de color.
+//!    clasifica por MAYORIA de color. Ademas de las rectas y las diagonales de
+//!    celda, se leen los tramos entre nudos con pendientes racionales pequenas
+//!    (hasta 3 celdas por eje: 1:2, 2:1, 1:3, 3:1, 2:3, 3:2) con un criterio mas
+//!    estricto; ver [`MAX_OBLIQUE_CELLS`].
 //!
 //! El paso 3 es asi, y no comparando colores exactos, por una medicion: en el
 //! patron real el 8,55 % de los pixeles son MEZCLAS de antialiasing — mas del
@@ -251,6 +254,9 @@ pub enum RasterNote {
     /// Ni una montana ni un valle: el patron entro solo con contorno. Suele
     /// significar que venia en blanco y negro, donde el color no distingue.
     NoFolds,
+    /// Tras el import quedan vertices INTERIORES con solo dos pliegues, en
+    /// angulo. Ver [`angled_degree_two`].
+    AngledDegreeTwo { positions: Vec<(f64, f64)> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -311,6 +317,47 @@ impl std::fmt::Display for RasterError {
             }
         }
     }
+}
+
+/// Seno minimo entre dos pliegues para decir que forman ANGULO y no son uno
+/// solo partido en el nudo (unos 0,6 grados).
+const COLLINEAR_SIN: f64 = 1e-2;
+
+/// Los vertices INTERIORES con exactamente dos pliegues (montana o valle) que NO son colineales, en las coordenadas del patron.
+///
+/// Un vertice asi tiene 0 grados de libertad al plegar en rigido: dos pliegues
+/// en angulo solo pueden cerrarse plegando el papel por los dos a la vez, y
+/// Kawasaki ya lo prohibe. En el Bookman, cuatro de ellos (los de las lineas
+/// fuera de rejilla que no se leian) dejaban el patron PLANO en 3D. Suele
+/// significar un pliegue que falta. Los de borde y los colineales (un pliegue
+/// largo partido en un nudo) no cuentan.
+///
+/// Solo es exacto sobre un patron PLANAR (donde los cruces ya son vertices):
+/// el del import crudo lo es en los nudos de la rejilla, que son los unicos
+/// vertices que tiene.
+pub fn angled_degree_two(cp: &CreasePattern) -> Vec<(f64, f64)> {
+    let mut vecinos: Vec<Vec<usize>> = vec![Vec::new(); cp.vertices.len()];
+    for c in &cp.creases {
+        if !matches!(c.assignment, CreaseAssignment::Border | CreaseAssignment::Flat) {
+            vecinos[c.v0].push(c.v1);
+            vecinos[c.v1].push(c.v0);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, v) in cp.vertices.iter().enumerate() {
+        if v.is_boundary || vecinos[i].len() != 2 {
+            continue;
+        }
+        let dir = |j: usize| {
+            let d = cp.vertices[j].position - v.position;
+            d / d.norm().max(f64::MIN_POSITIVE)
+        };
+        let (a, b) = (dir(vecinos[i][0]), dir(vecinos[i][1]));
+        if (a.x * b.y - a.y * b.x).abs() > COLLINEAR_SIN {
+            out.push((v.position.x, v.position.y));
+        }
+    }
+    out
 }
 
 /// Un segmento ya clasificado: sus extremos en pixeles y su asignacion.
@@ -446,6 +493,28 @@ fn ink_coverage(image: &Image, segments: &[ColoredSeg]) -> f64 {
         return 1.0;
     }
     explicada as f64 / tinta as f64
+}
+
+/// Hasta cuantas celdas, en cada eje, mide un tramo OBLICUO entre nudos. Con 3
+/// entran las pendientes 1:2, 2:1, 1:3, 3:1 (las del Bookman), mas 2:3 y 3:2, y
+/// salen las que ya no son «pequenas». No es arbitrario: cada cota mas anade
+/// candidatos O(cota^2) por nudo y, sobre todo, mas ocasiones de que una linea
+/// real casi paralela a un candidato (un 45 grados, un 1:2 vecino) lo apoye por
+/// casualidad. Medido contra el GenericMan16, que no debe cambiar.
+const MAX_OBLIQUE_CELLS: i64 = 3;
+
+/// Un tramo oblicuo exige que casi TODAS sus muestras tengan tinta de su color.
+/// Mas que las rectas ([`EDGE_AGREEMENT`]): una recta cae sobre la rejilla y
+/// una oblicua cruza lineas ajenas en un angulo bajo, y con el 60 % bastaria
+/// una linea vecina casi paralela para inventar un pliegue.
+const OBLIQUE_AGREEMENT: f64 = 0.9;
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
 }
 
 /// Muestras por arista. Veinte bastan para decidir por mayoria y mantienen el
@@ -584,6 +653,7 @@ fn sample_edge(
     paleta: &Paleta,
     a: (f64, f64),
     b: (f64, f64),
+    agreement: f64,
 ) -> Option<CreaseAssignment> {
     let mut votes = [0usize; 3];
     for k in 0..SAMPLES_PER_EDGE {
@@ -613,7 +683,7 @@ fn sample_edge(
             _ => {}
         }
     }
-    let needed = (SAMPLES_PER_EDGE as f64 * EDGE_AGREEMENT).ceil() as usize;
+    let needed = (SAMPLES_PER_EDGE as f64 * agreement).ceil() as usize;
     let (i, &n) = votes.iter().enumerate().max_by_key(|(_, &n)| n)?;
     if n < needed {
         return None;
@@ -659,7 +729,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         for j in 0..divs_y as usize {
             let a = (at_x(i as f64), at_y(j as f64));
             let b = (at_x(i as f64), at_y(j as f64 + 1.0));
-            if let Some(kind) = sample_edge(&image, &paleta, a, b) {
+            if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
                 segments.push((a, b, kind));
             }
         }
@@ -668,7 +738,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         for i in 0..divs_x as usize {
             let a = (at_x(i as f64), at_y(j as f64));
             let b = (at_x(i as f64 + 1.0), at_y(j as f64));
-            if let Some(kind) = sample_edge(&image, &paleta, a, b) {
+            if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
                 segments.push((a, b, kind));
             }
         }
@@ -684,8 +754,37 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
             let (x0, x1) = (at_x(i as f64), at_x(i as f64 + 1.0));
             let (y0, y1) = (at_y(j as f64), at_y(j as f64 + 1.0));
             for (a, b) in [((x0, y0), (x1, y1)), ((x1, y0), (x0, y1))] {
-                if let Some(kind) = sample_edge(&image, &paleta, a, b) {
+                if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
                     segments.push((a, b, kind));
+                }
+            }
+        }
+    }
+
+    // Las PENDIENTES RACIONALES PEQUENAS entre nudos de la rejilla: del nudo
+    // (i, j) al (i + p, j + q) con p y q primos entre si y a lo sumo
+    // `MAX_OBLIQUE_CELLS`. El Bookman las usa en las esquinas inferiores (1:2,
+    // 1:3, 2:1) y sin ellas le quedan nudos de grado 2 que no se pliegan.
+    //
+    // Solo vectores PRIMITIVOS: el (2, 4) pasa por el nudo (1, 2) y se lee como
+    // dos (1, 2), de modo que nunca se solapan dos candidatos, y los pliegues
+    // quedan partidos en los nudos donde se cruzan con otros (lo que la
+    // planarizacion exige). Se excluyen las rectas y las diagonales de celda,
+    // que ya se leyeron arriba.
+    let (nx, ny) = (divs_x as i64, divs_y as i64);
+    let max = MAX_OBLIQUE_CELLS;
+    for p in -max..=max {
+        for q in 1..=max {
+            if gcd(p.abs(), q) != 1 || p == 0 || p.abs() == q {
+                continue;
+            }
+            for j in 0..=ny - q {
+                for i in (-p).max(0)..=(nx - p).min(nx) {
+                    let a = (at_x(i as f64), at_y(j as f64));
+                    let b = (at_x((i + p) as f64), at_y((j + q) as f64));
+                    if let Some(kind) = sample_edge(&image, &paleta, a, b, OBLIQUE_AGREEMENT) {
+                        segments.push((a, b, kind));
+                    }
                 }
             }
         }
@@ -709,6 +808,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         notes.push(RasterNote::NoFolds);
     }
 
+    // (El aviso de los vertices de grado 2 se anade tras construir el patron.)
     // Vertices unicos por posicion cuantizada, y el eje `y` INVERTIDO: en una
     // imagen crece hacia abajo y en el documento hacia arriba.
     let mut index: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
@@ -735,11 +835,13 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         }
     }
 
-    Ok(RasterOutcome {
-        cp: CreasePattern { vertices, creases, faces: Vec::new() },
-        notes,
-        coverage,
-    })
+    let cp = CreasePattern { vertices, creases, faces: Vec::new() };
+    let atascados = angled_degree_two(&cp);
+    if !atascados.is_empty() {
+        notes.push(RasterNote::AngledDegreeTwo { positions: atascados });
+    }
+
+    Ok(RasterOutcome { cp, notes, coverage })
 }
 
 #[cfg(test)]
@@ -1121,11 +1223,13 @@ mod tests {
     }
 
     /// GARANTIZA que un patron entendido CASI entero abre, pero AVISA de lo que
-    /// no entro: el Bookman real, medido, explica el 96,6 % de su tinta (le
-    /// faltan 6 lineas de pendiente 1:2 y 1:3). Tirarlo entero seria peor.
+    /// no entro: el Bookman real, medido, explicaba el 96,6 % de su tinta (le
+    /// faltaban 6 lineas de pendiente 1:2 y 1:3, que ya se leen). Aqui la
+    /// inclinada es 1:5, FUERA del limite de [`MAX_OBLIQUE_CELLS`]. Tirarlo
+    /// entero seria peor.
     #[test]
     fn un_patron_casi_entero_abre_con_un_aviso() {
-        let out = parse_png(&rejilla_con_inclinada(2, 1, 60)).expect("abre");
+        let out = parse_png(&rejilla_con_inclinada(5, 1, 60)).expect("abre");
         assert!(
             out.coverage >= RECOGNIZED_MIN && out.coverage < FULLY_RECOGNIZED,
             "cobertura {}",
@@ -1155,5 +1259,259 @@ mod tests {
         let img = lineas_verticales(200, 20, 3);
         let l = detect_lattice(&img).expect("una imagen con rectas periodicas tiene rejilla");
         assert!((l.pitch_x - 20.0).abs() < 0.5, "paso esperado ~20, detectado {}", l.pitch_x);
+    }
+
+    /// Color de un pliegue segun el fondo: el rojo y el azul de ORIPA sobre
+    /// claro, los de Material (mas claros) sobre oscuro.
+    fn tinta(oscuro: bool, k: CreaseAssignment) -> [u8; 3] {
+        match (oscuro, k) {
+            (false, CreaseAssignment::Mountain) => [255, 0, 0],
+            (false, _) => [0, 0, 255],
+            (true, CreaseAssignment::Mountain) => [229, 115, 115],
+            (true, _) => [33, 150, 243],
+        }
+    }
+
+    /// Lienzo de 340 px con el papel de 10 a 330, claro u oscuro, con contorno y
+    /// la rejilla de 20 px (16 divisiones) FIJADA por verticales rojas, mas la
+    /// rejilla tenue de un papel oscuro cuando toca. `vertical_corta` = (k, y)
+    /// corta la vertical k a la altura y, para dejar un nudo con pocos pliegues.
+    fn lienzo_de_rejilla(oscuro: bool, vertical_corta: Option<(usize, usize)>) -> Vec<u8> {
+        let (lado, a, b) = (340usize, 10usize, 330usize);
+        let mut rgba = if oscuro {
+            let mut v = Vec::with_capacity(lado * lado * 4);
+            for _ in 0..lado * lado {
+                v.extend_from_slice(&[37, 37, 37, 255]);
+            }
+            for k in 1..16 {
+                for t in a..=b {
+                    pinta(&mut v, lado, a + 20 * k, t, [54, 54, 54]);
+                    pinta(&mut v, lado, t, a + 20 * k, [54, 54, 54]);
+                }
+            }
+            for t in a..=b {
+                for (x, y) in [(t, a), (t, b), (a, t), (b, t)] {
+                    pinta(&mut v, lado, x, y, [176, 176, 176]);
+                }
+            }
+            v
+        } else {
+            lienzo_con_contorno(lado, a, b)
+        };
+        let rojo = tinta(oscuro, CreaseAssignment::Mountain);
+        for k in 1..16 {
+            let hasta = match vertical_corta {
+                Some((kc, y)) if kc == k => y,
+                _ => b,
+            };
+            for y in a..=hasta {
+                pinta(&mut rgba, lado, a + 20 * k, y, rojo);
+            }
+        }
+        rgba
+    }
+
+    /// Una recta de 2 px de grosor entre dos puntos de imagen.
+    fn linea(rgba: &mut [u8], p: (usize, usize), q: (usize, usize), c: [u8; 3]) {
+        let lado = 340usize;
+        let n = p.0.abs_diff(q.0).max(p.1.abs_diff(q.1)).max(1);
+        for t in 0..=n {
+            let f = t as f64 / n as f64;
+            let x = (p.0 as f64 + (q.0 as f64 - p.0 as f64) * f).round() as usize;
+            let y = (p.1 as f64 + (q.1 as f64 - p.1 as f64) * f).round() as usize;
+            pinta(rgba, lado, x, y, c);
+            pinta(rgba, lado, x + 1, y, c);
+        }
+    }
+
+    /// ¿Hay un pliegue de `k` entre dos puntos (en pixeles de imagen; el patron
+    /// lleva el eje `y` invertido)?
+    fn hay_pliegue(out: &RasterOutcome, k: CreaseAssignment, p: (f64, f64), q: (f64, f64)) -> bool {
+        let cerca = |v: nalgebra::Point2<f64>, t: (f64, f64)| {
+            (v.x - t.0).abs() < 1.5 && (v.y + t.1).abs() < 1.5
+        };
+        out.cp.creases.iter().any(|c| {
+            let (a, b) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+            c.assignment == k && (cerca(a, p) && cerca(b, q) || cerca(a, q) && cerca(b, p))
+        })
+    }
+
+    /// GARANTIZA que las pendientes racionales pequenas entre nudos entran, en
+    /// fondo claro y oscuro: el Bookman real las usa (1:2, 1:3, 2:1) en las
+    /// esquinas inferiores y sin ellas queda con vertices de grado 2 que no se
+    /// pliegan.
+    #[test]
+    fn las_pendientes_1_a_2_y_1_a_3_entre_nudos_entran() {
+        for oscuro in [false, true] {
+            let mut rgba = lienzo_de_rejilla(oscuro, None);
+            let azul = tinta(oscuro, CreaseAssignment::Valley);
+            let roja = tinta(oscuro, CreaseAssignment::Mountain);
+            linea(&mut rgba, (110, 110), (130, 150), azul); // 1:2
+            linea(&mut rgba, (190, 110), (250, 130), roja); // 3:1
+            linea(&mut rgba, (110, 210), (130, 270), azul); // 1:3
+            linea(&mut rgba, (190, 210), (230, 230), roja); // 2:1
+            let out = parse_png(&a_png(340, 340, &rgba)).expect("importa");
+            let v = CreaseAssignment::Valley;
+            let m = CreaseAssignment::Mountain;
+            assert!(hay_pliegue(&out, v, (110.0, 110.0), (130.0, 150.0)), "1:2 (oscuro={oscuro})");
+            assert!(hay_pliegue(&out, m, (190.0, 110.0), (250.0, 130.0)), "3:1 (oscuro={oscuro})");
+            assert!(hay_pliegue(&out, v, (110.0, 210.0), (130.0, 270.0)), "1:3 (oscuro={oscuro})");
+            assert!(hay_pliegue(&out, m, (190.0, 210.0), (230.0, 230.0)), "2:1 (oscuro={oscuro})");
+            assert!(out.coverage >= FULLY_RECOGNIZED, "cobertura {}", out.coverage);
+        }
+    }
+
+    /// GARANTIZA que las inclinadas NO se inventan: ni la rejilla gris de un
+    /// papel oscuro ni una diagonal a 45 grados producen un pliegue oblicuo (una
+    /// 1:2 solapada con la diagonal, o un pliegue sobre la rejilla tenue, serian
+    /// pliegues falsos que cambian la fisica del patron).
+    #[test]
+    fn la_rejilla_y_las_diagonales_no_producen_pliegues_oblicuos() {
+        let oblicuos = |out: &RasterOutcome| -> usize {
+            out.cp
+                .creases
+                .iter()
+                .filter(|c| {
+                    let (a, b) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+                    let (dx, dy) = ((a.x - b.x).abs(), (a.y - b.y).abs());
+                    dx > 1.5 && dy > 1.5 && (dx - dy).abs() > 1.5
+                })
+                .count()
+        };
+        for oscuro in [false, true] {
+            let mut rgba = lienzo_de_rejilla(oscuro, None);
+            let azul = tinta(oscuro, CreaseAssignment::Valley);
+            linea(&mut rgba, (110, 110), (150, 150), azul); // dos celdas a 45 grados
+            linea(&mut rgba, (210, 110), (270, 170), azul); // tres celdas a 45 grados
+            let out = parse_png(&a_png(340, 340, &rgba)).expect("importa");
+            assert_eq!(oblicuos(&out), 0, "pliegue oblicuo inventado (oscuro={oscuro})");
+        }
+    }
+
+    /// GARANTIZA que un nudo INTERIOR que se queda con dos pliegues EN ANGULO se
+    /// avisa con su posicion: es el 0 GDL que deja plano el patron (Bookman:
+    /// cuatro nudos asi). Aqui la vertical k=8 acaba en el nudo (170,110) y de
+    /// el sale una 1:2: dos pliegues en angulo y nada mas.
+    #[test]
+    fn un_nudo_interior_de_grado_2_en_angulo_se_avisa_con_su_posicion() {
+        let mut rgba = lienzo_de_rejilla(false, Some((8, 110)));
+        linea(&mut rgba, (170, 110), (190, 150), tinta(false, CreaseAssignment::Valley));
+        let out = parse_png(&a_png(340, 340, &rgba)).expect("importa");
+        let pos = out
+            .notes
+            .iter()
+            .find_map(|n| match n {
+                RasterNote::AngledDegreeTwo { positions } => Some(positions.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("debia avisar de los vertices de grado 2: {:?}", out.notes));
+        assert_eq!(pos.len(), 1, "solo el nudo (170,110): {pos:?}");
+        assert!((pos[0].0 - 170.0).abs() < 1.5 && (pos[0].1 + 110.0).abs() < 1.5, "{pos:?}");
+    }
+
+    /// GARANTIZA los limites de la deteccion: ni los vertices de borde ni los
+    /// de dos pliegues COLINEALES (un pliegue largo partido en un nudo) cuentan.
+    #[test]
+    fn angled_degree_two_ignora_bordes_y_colineales() {
+        let v = |x: f64, y: f64, b: bool| Vertex {
+            position: nalgebra::Point2::new(x, y),
+            is_boundary: b,
+        };
+        let c = |v0, v1| Crease {
+            v0,
+            v1,
+            assignment: CreaseAssignment::Valley,
+            target_fold_angle: 0.0,
+        };
+        // 0: interior con dos pliegues en angulo; 3: interior con dos colineales;
+        // 6: vertice de borde con dos en angulo.
+        let cp = CreasePattern {
+            vertices: vec![
+                v(0.0, 0.0, false),
+                v(1.0, 0.0, true),
+                v(0.0, 1.0, true),
+                v(5.0, 5.0, false),
+                v(6.0, 5.0, true),
+                v(4.0, 5.0, true),
+                v(9.0, 0.0, true),
+                v(9.0, 1.0, true),
+                v(10.0, 0.0, true),
+            ],
+            creases: vec![c(0, 1), c(0, 2), c(3, 4), c(3, 5), c(6, 7), c(6, 8)],
+            faces: Vec::new(),
+        };
+        assert_eq!(angled_degree_two(&cp), vec![(0.0, 0.0)]);
+    }
+
+    /// Carpeta de los patrones reales de la comunidad (los baja el usuario; no
+    /// estan en el repositorio, por eso los tests que los usan van `#[ignore]`:
+    /// `cargo test -p formats real -- --ignored --nocapture`).
+    const CARPETA_REAL: &str = r"C:\Users\sergi\OneDrive\Pictures\origami";
+
+    /// Importa un PNG real y devuelve (v, c del patron PLANARIZADO —las cifras
+    /// que da el editor—, cobertura, nudos de grado 2 en
+    /// angulo del patron planarizado, avisos de Kawasaki, avisos de Maekawa).
+    fn mide_real(nombre: &str) -> (usize, usize, f64, Vec<(f64, f64)>, usize, usize) {
+        let bytes = std::fs::read(format!("{CARPETA_REAL}/{nombre}")).expect("el PNG real");
+        let t0 = std::time::Instant::now();
+        let out = parse_png(&bytes).expect("importa");
+        println!("parse_png: {:?}", t0.elapsed());
+        let imported = editor_core::import::document_from_crease_pattern_with(
+            &out.cp,
+            &editor_core::import::ImportOptions {
+                grid_divisions: 1,
+                paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+            },
+        )
+        .expect("documento");
+        println!("documento: {:?}", t0.elapsed());
+        let planar = imported.document.to_crease_pattern().expect("planariza");
+        println!("planariza: {:?}", t0.elapsed());
+        // Solo Kawasaki y Maekawa: la validacion completa (rigidez, orden de
+        // capas) tarda minutos en debug sobre un patron de 480 pliegues.
+        let kawasaki = engine::kawasaki::kawasaki_check(&planar, 1e-9).err().map_or(0, |v| v.len());
+        let maekawa = engine::maekawa::maekawa_check(&planar).err().map_or(0, |v| v.len());
+        println!(
+            "{nombre}: v={} c={} cobertura={:.4} notas={:?} | planar v={} c={} | kawasaki={kawasaki} maekawa={maekawa}",
+            out.cp.vertices.len(),
+            out.cp.creases.len(),
+            out.coverage,
+            out.notes,
+            planar.vertices.len(),
+            planar.creases.len(),
+        );
+        (
+            planar.vertices.len(),
+            planar.creases.len(),
+            out.coverage,
+            angled_degree_two(&planar),
+            kawasaki,
+            maekawa,
+        )
+    }
+
+    /// El Bookman real: con las 6 lineas de las esquinas (1:2, 1:3, 2:1) entra
+    /// completo, sin nudos de grado 2 en angulo y con Kawasaki y Maekawa limpios.
+    /// Antes: v=357, c=476, cobertura 0,966 y cuatro nudos que dejaban el patron
+    /// plano en 3D. Depende del archivo del usuario: `#[ignore]`.
+    #[test]
+    #[ignore = "usa el PNG real del Bookman en CARPETA_REAL"]
+    fn real_el_bookman_entra_completo_y_sin_nudos_de_grado_2() {
+        let (_, c, cobertura, atascados, kawasaki, maekawa) =
+            mide_real("6a7217b012d08a4fd799b072_BookmanCreasePattern.png");
+        assert_eq!(c, 482, "debia importar los 6 pliegues que faltaban");
+        assert!(cobertura >= FULLY_RECOGNIZED, "cobertura {cobertura}");
+        assert!(atascados.is_empty(), "nudos de grado 2 en angulo: {atascados:?}");
+        assert_eq!((kawasaki, maekawa), (0, 0), "Kawasaki/Maekawa deben pasar");
+    }
+
+    /// El GenericMan16 NO debe cambiar con las pendientes nuevas: v551, c650,
+    /// cobertura 1,00.
+    #[test]
+    #[ignore = "usa el PNG real del GenericMan16 en CARPETA_REAL"]
+    fn real_el_genericman16_no_cambia() {
+        let (v, c, cobertura, _, _, _) = mide_real("6393e21bde2f38ae8719da00_GenericMan16.png");
+        assert_eq!((v, c), (551, 650));
+        assert!(cobertura >= FULLY_RECOGNIZED, "cobertura {cobertura}");
     }
 }

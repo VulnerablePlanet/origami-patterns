@@ -20,7 +20,8 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorSelectionRes, EditorViewRes,
+    EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorRejectionRes, EditorSelectionRes,
+    EditorViewRes, RejectionInfo,
 };
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
@@ -347,6 +348,7 @@ pub fn handle_file_actions(
     mut paste: ResMut<PasteImportRes>,
     mut pick: ResMut<FilePickRes>,
     mut status: ResMut<FileStatusRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
 ) {
     let Some(act) = action.0.take() else {
         return;
@@ -451,8 +453,12 @@ pub fn handle_file_actions(
             // llegan sueltos por el canal, en otra vuelta del bucle.
             pick.kind = kind;
             match platform::open_bytes(filter_name, exts, &pick.sender) {
-                Ok(Some(bytes)) => match parse_incoming_bytes(&bytes, kind) {
-                    Ok((doc, prefs, note)) => {
+                Ok(Some(bytes)) => match parse_incoming_bytes_localizando(&bytes, kind) {
+                    Ok((doc, prefs, note, faltan)) => {
+                        // El dialogo de violaciones lista los vertices con su
+                        // posicion; un import SIN problema limpia el del
+                        // anterior para no dejar avisos de otro patron.
+                        rejection.0 = faltan;
                         adopt_document(
                             doc,
                             prefs,
@@ -635,8 +641,29 @@ fn parse_incoming(
 /// dia diverjan.
 fn document_from_pattern(
     cp: &engine::cp::CreasePattern,
-    mut avisos: Vec<String>,
+    avisos: Vec<String>,
 ) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
+    let (doc, prefs, note, _) = document_from_pattern_localizando(cp, avisos, false)?;
+    Ok((doc, prefs, note))
+}
+
+/// Un documento importado, sus preferencias de vista, el aviso de la barra de
+/// estado y, si se pidio, los vertices que bloquean el plegado (localizables).
+type Importado =
+    (EditorDocument, Option<formats::project::ViewPrefs>, Option<String>, Option<RejectionInfo>);
+
+/// Lo mismo que [`document_from_pattern`], y si `localizar` es cierto, ademas
+/// busca en el patron YA PLANARIZADO los vertices interiores con dos pliegues
+/// en angulo (0 GDL: bloquean el plegado) y los devuelve como un
+/// [`RejectionInfo`] con su POSICION DE PAPEL, listo para el dialogo del
+/// editor que enfoca el lienzo. Se mide sobre el documento y no sobre el CP
+/// crudo del importador porque el papel se traslada al importar: las
+/// coordenadas que ve el usuario son las del documento.
+fn document_from_pattern_localizando(
+    cp: &engine::cp::CreasePattern,
+    mut avisos: Vec<String>,
+    localizar: bool,
+) -> Result<Importado, String> {
     // `PaperFallback::BoundingBox` (Front A): a diferencia de
     // presets/candidatos del VAE (que siguen en modo ESTRICTO, un CP
     // sin Border ahí es un bug del generador), un patrón de la
@@ -790,8 +817,57 @@ fn document_from_pattern(
         }
     }
 
+    let mut faltan = None;
+    if localizar {
+        let atascados = formats::raster_import::angled_degree_two(&rebuilt);
+        if !atascados.is_empty() {
+            let (texto, info) = faltan_pliegues(&atascados);
+            avisos.push(texto);
+            faltan = Some(info);
+        }
+    }
+
     let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
-    Ok((doc, None, note))
+    Ok((doc, None, note, faltan))
+}
+
+/// Cuantas posiciones se escriben en el aviso de la barra de estado; el resto
+/// se localiza desde el dialogo.
+const POSICIONES_EN_EL_AVISO: usize = 6;
+
+/// El aviso de los vertices que bloquean el plegado: el texto de la barra de
+/// estado y el detalle localizable (un item por vertice, con su posicion).
+fn faltan_pliegues(posiciones: &[(f64, f64)]) -> (String, RejectionInfo) {
+    let n = posiciones.len();
+    let mut lista: Vec<String> = posiciones
+        .iter()
+        .take(POSICIONES_EN_EL_AVISO)
+        .map(|(x, y)| format!("({x:.1}, {y:.1})"))
+        .collect();
+    if n > POSICIONES_EN_EL_AVISO {
+        lista.push("…".to_string());
+    }
+    let texto = format!(
+        "Faltan pliegues: {n} vértice(s) con 2 pliegues en ángulo (bloquean el plegado) en {}",
+        lista.join(", ")
+    );
+    let items = posiciones
+        .iter()
+        .map(|&(x, y)| {
+            (format!("vértice con 2 pliegues en ángulo en ({x:.1}, {y:.1})"), Some((x, y)))
+        })
+        .collect();
+    // Es un AVISO: el patron se abrio igual. Solo cambia el titulo del dialogo.
+    let info = RejectionInfo {
+        warning: true,
+        summary: format!(
+            "Faltan pliegues: {n} vértice(s) interiores con solo 2 pliegues en ángulo. Un vértice \
+             así no puede plegarse (0 grados de libertad) y deja el patrón plano en 3D; suele ser \
+             un pliegue que no se leyó de la imagen. Click en uno para localizarlo en el lienzo."
+        ),
+        items,
+    };
+    (texto, info)
 }
 
 /// La firma de un PNG. Un binario no puede pasar por [`sniff_format`], que mira
@@ -808,10 +884,18 @@ const PDF_MAGIC: [u8; 4] = [0x25, 0x50, 0x44, 0x46];
 /// El orden importa: primero la firma binaria y luego el texto. Al reves, un
 /// PNG cuyos primeros bytes fueran validos en UTF-8 acabaria en el parser
 /// equivocado.
+#[cfg(test)]
 fn parse_incoming_bytes(
     bytes: &[u8],
     kind: IncomingKind,
 ) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
+    let (doc, prefs, note, _) = parse_incoming_bytes_localizando(bytes, kind)?;
+    Ok((doc, prefs, note))
+}
+
+/// [`parse_incoming_bytes`] con el cuarto elemento: los vertices que bloquean
+/// el plegado, localizables en el lienzo (hoy solo el import de PNG los da).
+fn parse_incoming_bytes_localizando(bytes: &[u8], kind: IncomingKind) -> Result<Importado, String> {
     if bytes.starts_with(&PDF_MAGIC) {
         let out = formats::pdf_import::parse_pdf(bytes).map_err(|e| e.to_string())?;
         let avisos = out
@@ -847,31 +931,35 @@ fn parse_incoming_bytes(
                 ),
             })
             .collect();
-        return document_from_pattern(&out.cp, avisos);
+        return document_from_pattern_localizando(&out.cp, avisos, false);
     }
     if bytes.starts_with(&PNG_MAGIC) {
         let out = formats::raster_import::parse_png(bytes).map_err(|e| e.to_string())?;
         let avisos = out
             .notes
             .iter()
-            .map(|n| match n {
-                formats::raster_import::RasterNote::PitchTooFine { pitch } => format!(
+            .filter_map(|n| match n {
+                formats::raster_import::RasterNote::PitchTooFine { pitch } => Some(format!(
                     "la rejilla detectada es muy fina ({pitch:.1} px por celda): la lectura de colores puede fallar"
-                ),
-                formats::raster_import::RasterNote::PartlyRecognized { coverage } => format!(
-                    "se reconocio el {:.0} % del dibujo: las lineas que no siguen la rejilla (ni rectas ni a 45 grados) no se importaron; revisa el patron",
+                )),
+                formats::raster_import::RasterNote::PartlyRecognized { coverage } => Some(format!(
+                    "se reconocio el {:.0} % del dibujo: las lineas que no siguen la rejilla (ni rectas ni con una pendiente pequena) no se importaron; revisa el patron",
                     coverage * 100.0
-                ),
-                formats::raster_import::RasterNote::NoFolds => {
+                )),
+                formats::raster_import::RasterNote::NoFolds => Some(
                     "no se reconocio ninguna montana ni valle: si el patron viene en blanco y negro, el color no los distingue".to_string()
-                }
+                ),
+                // Su texto y su localizacion los da `faltan_pliegues`, medidos
+                // sobre el documento ya importado (coordenadas de papel).
+                formats::raster_import::RasterNote::AngledDegreeTwo { .. } => None,
             })
             .collect();
-        return document_from_pattern(&out.cp, avisos);
+        return document_from_pattern_localizando(&out.cp, avisos, true);
     }
     let text = std::str::from_utf8(bytes)
         .map_err(|_| "el archivo no es texto ni un PNG reconocible".to_string())?;
-    parse_incoming(text, kind)
+    let (doc, prefs, note) = parse_incoming(text, kind)?;
+    Ok((doc, prefs, note, None))
 }
 
 /// Puente del selector de archivos del NAVEGADOR hacia la ECS.
@@ -913,13 +1001,18 @@ pub fn poll_picked_file(
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     mut status: ResMut<FileStatusRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
 ) {
     let Ok(rx) = pick.receiver.lock() else { return };
     let Ok(mensaje) = rx.try_recv() else { return };
     drop(rx);
     match mensaje {
-        Ok(bytes) => match parse_incoming_bytes(&bytes, pick.kind) {
-            Ok((doc, prefs, note)) => {
+        // El MISMO import localizador que el dialogo nativo: en la web es por
+        // aqui por donde llegan los bytes, y sin esto el aviso de los vertices
+        // que bloquean no saldria justo donde mas se usa.
+        Ok(bytes) => match parse_incoming_bytes_localizando(&bytes, pick.kind) {
+            Ok((doc, prefs, note, faltan)) => {
+                rejection.0 = faltan;
                 adopt_document(
                     doc,
                     prefs,
@@ -1360,5 +1453,74 @@ mod tests {
         let (_doc, _prefs, note) = parse_incoming(fold_text, IncomingKind::Pattern)
             .expect("el FOLD con Border cerrado importa en modo estricto (misma caja)");
         assert_eq!(note, None, "con Border declarado no hay papel que inferir, ni aviso que dar");
+    }
+
+    /// Un cuadrado de 4 con un nudo interior (1,1) que solo tiene dos pliegues
+    /// en angulo: uno a la esquina (0,0) y otro al borde derecho (4,1). Es el
+    /// 0 GDL del Bookman en pequeno.
+    fn patron_con_nudo_atascado() -> engine::cp::CreasePattern {
+        use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+        let v = |x: f64, y: f64, b: bool| Vertex {
+            position: nalgebra::Point2::new(x, y),
+            is_boundary: b,
+        };
+        let c = |v0, v1, a| Crease { v0, v1, assignment: a, target_fold_angle: 0.0 };
+        let (b, m, va) =
+            (CreaseAssignment::Border, CreaseAssignment::Mountain, CreaseAssignment::Valley);
+        CreasePattern {
+            vertices: vec![
+                v(0.0, 0.0, true),
+                v(4.0, 0.0, true),
+                v(4.0, 4.0, true),
+                v(0.0, 4.0, true),
+                v(1.0, 1.0, false),
+                v(4.0, 1.0, true),
+            ],
+            creases: vec![c(0, 1, b), c(1, 2, b), c(2, 3, b), c(3, 0, b), c(0, 4, m), c(4, 5, va)],
+            faces: Vec::new(),
+        }
+    }
+
+    /// GARANTIZA que un import PNG con vertices de grado 2 en angulo AVISA
+    /// diciendo cuantos son y DONDE (coordenadas de papel), y deja el detalle
+    /// estructurado para el dialogo que enfoca el lienzo.
+    #[test]
+    fn los_vertices_que_bloquean_el_plegado_se_avisan_con_su_posicion() {
+        let (_doc, _prefs, note, info) =
+            document_from_pattern_localizando(&patron_con_nudo_atascado(), Vec::new(), true)
+                .expect("importa");
+        let note = note.expect("debe haber aviso");
+        assert!(
+            note.contains("Faltan pliegues: 1 vértice(s) con 2 pliegues en ángulo")
+                && note.contains("(1.0, 1.0)"),
+            "el aviso debe decir cuantos y donde: {note}"
+        );
+        let info = info.expect("detalle localizable");
+        assert_eq!(info.items.len(), 1);
+        let (_, pos) = &info.items[0];
+        let (x, y) = pos.expect("con posicion de papel");
+        assert!((x - 1.0).abs() < 1e-6 && (y - 1.0).abs() < 1e-6, "({x}, {y})");
+    }
+
+    /// GARANTIZA que sin pedirlo (FOLD, `.cp`, SVG, PDF) no hay aviso ni
+    /// detalle: la deteccion es del import de PNG.
+    #[test]
+    fn sin_localizar_no_hay_aviso_de_vertices() {
+        let (_doc, _prefs, note, info) =
+            document_from_pattern_localizando(&patron_con_nudo_atascado(), Vec::new(), false)
+                .expect("importa");
+        assert_eq!(note, None);
+        assert!(info.is_none());
+    }
+
+    /// GARANTIZA que la lista de la barra de estado se acota: con muchos
+    /// vertices dice cuantos son y pone puntos suspensivos, y el detalle los
+    /// lleva TODOS.
+    #[test]
+    fn el_aviso_acota_la_lista_pero_el_detalle_lleva_todos() {
+        let pos: Vec<(f64, f64)> = (0..10).map(|i| (f64::from(i), 0.5)).collect();
+        let (texto, info) = faltan_pliegues(&pos);
+        assert!(texto.contains("10 vértice(s)") && texto.ends_with('…'), "{texto}");
+        assert_eq!(info.items.len(), 10);
     }
 }
