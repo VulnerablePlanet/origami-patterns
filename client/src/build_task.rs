@@ -52,6 +52,7 @@ use engine::validate::{
     validate_and_solve, StageStatus, Validated, ValidationConfig, ValidationReport,
 };
 
+use crate::editor::BuildFeedback;
 use crate::fold_model::FoldModel;
 
 /// Qué pidió el usuario.
@@ -159,10 +160,79 @@ fn physics(
     }
 }
 
+/// Lo que el 3D en memoria sabe de SU origen: el documento del editor del que
+/// salió, el tipo de construcción y el veredicto que se mostró.
+///
+/// # Por qué existe
+///
+/// «Editor 2D» ↔ «Simular en 3D» reconstruía todo desde cero aunque el dibujo
+/// no se hubiera tocado: validar, resolver la trayectoria o montar la física y,
+/// después, el precálculo del recorrido y el afinado NEB, que en un patrón
+/// grande cuestan segundos o decenas de segundos. Y mientras tanto el modelo 3D
+/// y la sesión de física seguían intactos en memoria, esperando.
+///
+/// Se compara el DOCUMENTO COMPLETO (`EditorDocument: PartialEq`, lo mismo que
+/// hace [`EditorBuildTaskRes::poll`]) y NO `validation_hash`: ese hash solo
+/// cubre la geometría que se valida, y el papel o un volteo cambian el 3D sin
+/// moverlo. Si se cambia algo y se deshace, el documento vuelve a ser igual y la
+/// copia vuelve a servir.
+///
+/// # La trampa
+///
+/// El modelo 3D (y la sesión de física) pueden sustituirse SIN tocar el
+/// documento del editor: presets 1/2, candidatos de IA, resultado del VAE, el
+/// reinicio de la física con F5. En cada uno de esos caminos la copia se
+/// INVALIDA con [`Built3dRes::invalidate`]; si no, «Simular en 3D» enseñaría el
+/// preset en vez del patrón del usuario.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BuiltFrom {
+    document: EditorDocument,
+    request: BuildRequest,
+    feedback: BuildFeedback,
+}
+
+/// El origen del 3D que está en memoria (ver [`BuiltFrom`]); `None` = no se
+/// sabe, así que la siguiente construcción se calcula.
+#[derive(Resource, Default, Debug)]
+pub struct Built3dRes(Option<BuiltFrom>);
+
+impl Built3dRes {
+    /// Anota el 3D que acaba de aplicarse. Un `Rigid` que acabó en física cuenta
+    /// como `Rigid`: es lo que el usuario pidió, y pedirlo otra vez da lo mismo.
+    pub fn record(
+        &mut self,
+        document: EditorDocument,
+        request: BuildRequest,
+        feedback: BuildFeedback,
+    ) {
+        self.0 = Some(BuiltFrom { document, request, feedback });
+    }
+
+    /// Olvida el origen: el 3D en memoria ya no describe ningún documento.
+    pub fn invalidate(&mut self) {
+        self.0 = None;
+    }
+
+    /// Si el 3D en memoria es EXACTAMENTE lo que produciría construir `document`
+    /// con `request`, el veredicto que se mostró entonces; si no, `None` y hay
+    /// que calcular.
+    pub fn reusable(
+        &self,
+        document: &EditorDocument,
+        request: BuildRequest,
+    ) -> Option<&BuildFeedback> {
+        self.0
+            .as_ref()
+            .filter(|built| built.request == request && built.document == *document)
+            .map(|built| &built.feedback)
+    }
+}
+
 /// Una construcción en vuelo y el documento que la originó.
 pub struct PendingBuild {
     task: Task<BuildComputation>,
     snapshot: EditorDocument,
+    request: BuildRequest,
 }
 
 /// Construcción 3D en curso (como mucho una).
@@ -187,12 +257,32 @@ impl EditorBuildTaskRes {
     /// Lanza el cálculo de `cp`, que sale de `snapshot`.
     pub fn start(&mut self, cp: CreasePattern, snapshot: EditorDocument, request: BuildRequest) {
         let task = AsyncComputeTaskPool::get().spawn(async move { compute_build(cp, request) });
-        self.0 = Some(PendingBuild { task, snapshot });
+        self.0 = Some(PendingBuild { task, snapshot, request });
+    }
+
+    /// Solo para tests: pone en vuelo una construcción con el veredicto ya
+    /// decidido, para ejercitar el camino de `editor_build_finish` que no se
+    /// puede provocar con un dibujo (rechazos por colisión, fallos defensivos).
+    #[cfg(test)]
+    pub fn start_with_verdict(
+        &mut self,
+        snapshot: EditorDocument,
+        request: BuildRequest,
+        verdict: BuildComputation,
+    ) {
+        let task = AsyncComputeTaskPool::get().spawn(async move { verdict });
+        self.0 = Some(PendingBuild { task, snapshot, request });
     }
 
     /// ¿Hay una construcción en vuelo?
     pub fn is_computing(&self) -> bool {
         self.0.is_some()
+    }
+
+    /// Qué se pidió en la construcción en vuelo, si la hay. Se lee ANTES de
+    /// `poll`, que al entregar el resultado suelta la tarea.
+    pub fn pending_request(&self) -> Option<BuildRequest> {
+        self.0.as_ref().map(|pending| pending.request)
     }
 
     /// Mira la tarea sin bloquear. `current` es el documento de AHORA y
@@ -333,5 +423,66 @@ mod tests {
         res.start(miura(), doc.clone(), BuildRequest::Rigid);
         assert!(matches!(res.poll(&doc, false), BuildPoll::Stale));
         assert!(!res.is_computing());
+    }
+
+    /// GARANTIZA: con el documento IDÉNTICO y el mismo tipo de construcción, el
+    /// 3D en memoria se reutiliza y devuelve el veredicto que se mostró.
+    #[test]
+    fn the_same_document_and_request_reuses_the_built_3d() {
+        let doc = doc_with_a_crease();
+        let mut built = Built3dRes::default();
+        built.record(doc.clone(), BuildRequest::Rigid, BuildFeedback::Built);
+        assert_eq!(built.reusable(&doc, BuildRequest::Rigid), Some(&BuildFeedback::Built));
+    }
+
+    /// GARANTIZA: sin nada anotado, siempre se calcula.
+    #[test]
+    fn nothing_recorded_means_build() {
+        let built = Built3dRes::default();
+        assert!(built.reusable(&doc_with_a_crease(), BuildRequest::Rigid).is_none());
+    }
+
+    /// GARANTIZA: otro tipo de construcción no reutiliza (rígido y física dan
+    /// resultados distintos del mismo dibujo).
+    #[test]
+    fn a_different_request_rebuilds() {
+        let doc = doc_with_a_crease();
+        let mut built = Built3dRes::default();
+        built.record(doc.clone(), BuildRequest::Rigid, BuildFeedback::Built);
+        assert!(built.reusable(&doc, BuildRequest::Physics).is_none());
+    }
+
+    /// GARANTIZA: cualquier cambio en el documento reconstruye, y deshacerlo
+    /// (documento igual otra vez) vuelve a reutilizar.
+    #[test]
+    fn an_edit_rebuilds_and_undoing_it_reuses_again() {
+        let doc = doc_with_a_crease();
+        let mut built = Built3dRes::default();
+        built.record(doc.clone(), BuildRequest::Rigid, BuildFeedback::Built);
+        let mut edited = doc.clone();
+        edited.add_crease((0.0, 1.0), (1.0, 0.0), SegmentAssignment::Valley).unwrap();
+        assert!(built.reusable(&edited, BuildRequest::Rigid).is_none());
+        assert!(built.reusable(&doc, BuildRequest::Rigid).is_some(), "deshecho = igual");
+    }
+
+    /// GARANTIZA: invalidar olvida el origen (presets, candidatos, rechazos).
+    #[test]
+    fn invalidating_forgets_the_origin() {
+        let doc = doc_with_a_crease();
+        let mut built = Built3dRes::default();
+        built.record(doc.clone(), BuildRequest::Physics, BuildFeedback::Idle);
+        built.invalidate();
+        assert!(built.reusable(&doc, BuildRequest::Physics).is_none());
+    }
+
+    /// GARANTIZA: la tarea en vuelo recuerda qué se pidió, para anotarlo al
+    /// entregar el resultado.
+    #[test]
+    fn the_pending_build_remembers_its_request() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        let mut res = EditorBuildTaskRes::default();
+        assert_eq!(res.pending_request(), None);
+        res.start(miura(), doc_with_a_crease(), BuildRequest::Physics);
+        assert_eq!(res.pending_request(), Some(BuildRequest::Physics));
     }
 }
