@@ -313,6 +313,40 @@ fn params_for(max_states: usize) -> LayerParams {
     LayerParams { max_states, ..LayerParams::default() }
 }
 
+/// ¿La asignación de un estado resuelto cumple TODAS las restricciones (la transitividad sin
+/// reducir incluida)? Comprobación independiente de la búsqueda: reconstruye el problema y
+/// pregunta a `infer` por cada restricción.
+fn state_satisfies_everything(s: &engine::flat_layers::job::SolvedLayers) -> bool {
+    use engine::flat_layers::constraints::for_each_transitivity;
+    use engine::flat_layers::solver::{Inference, Propagator};
+    let g = s.graph();
+    let Ok(problem) = LayerProblem::build(g) else { return false };
+    let zeros = vec![0usize; s.solution.components.len()];
+    let Some(ba) = s.solution.assignment(&zeros, problem.bf.len()) else { return false };
+    let pr = Propagator::new(g, &problem);
+    let c = &problem.constraints;
+    let mut forced = Vec::new();
+    let mut ok = true;
+    let mut check = |ty: ConstraintType, faces: &[u32]| {
+        if !matches!(pr.infer(ty, faces, &ba, &mut forced), Ok(i) if i != Inference::Conflict) {
+            ok = false;
+        }
+    };
+    for f in &c.taco_taco {
+        check(ConstraintType::TacoTaco, f);
+    }
+    for f in &c.taco_tortilla {
+        check(ConstraintType::TacoTortilla, f);
+    }
+    for f in &c.tortilla_tortilla {
+        check(ConstraintType::TortillaTortilla, f);
+    }
+    for_each_transitivity(&problem.bf, g, None, |a, b, t| {
+        check(ConstraintType::Transitivity, &[a, b, t]);
+    });
+    ok
+}
+
 /// FNV-1a de 32 bits sobre las pilas por celda, con las celdas ordenadas como listas (no
 /// depende de la numeración): la misma huella que escribe `ff_solve_dump.mjs`.
 fn state_digest(state: &LayerState) -> String {
@@ -781,6 +815,14 @@ fn run_set(root: &std::path::Path, set: &str) -> SetReport {
 /// Compara las cifras del port con el oráculo `FF_OVERLAY_ORACLE`: un TSV generado por
 /// `engine/tests/oracle/ff_overlay_dump.mjs` con el JS de Flat-Folder sobre los mismos
 /// archivos. Devuelve las discrepancias.
+/// Ejemplos en los que el port se aparta DELIBERADAMENTE del JS d500048 (ver `mod.rs`,
+/// desviación 6): dos aristas colineales del mismo par de caras sumaban dos veces sus caras al
+/// recorrer las celdas, y salían celdas con caras repetidas (786 variables donde el CSV
+/// publicado, de una versión posterior de Flat-Folder, da 782, y 4826 donde da 4825). Con la
+/// corrección el port da EXACTAMENTE las cifras del CSV publicado.
+const DELIBERATE_JS_DEVIATIONS: [&str; 2] =
+    ["instagram/282_kei_Circus.fold", "instagram/288_xiao_Skating_Girl.fold"];
+
 fn compare_with_js(ours: &[String], oracle_path: &std::path::Path) -> Vec<String> {
     let text = std::fs::read_to_string(oracle_path).expect("lee FF_OVERLAY_ORACLE");
     let theirs: std::collections::BTreeMap<&str, &str> =
@@ -790,6 +832,10 @@ fn compare_with_js(ours: &[String], oracle_path: &std::path::Path) -> Vec<String
         let (key, val) = line.split_once('\t').unwrap();
         match theirs.get(key) {
             Some(&want) if want == val => {}
+            // El JS revienta (TypeError) con aristas colineales del mismo par de caras; el port las
+            // trata como un pliegue (ver `mod.rs`, desviación 6) y da resultado: no es discrepancia.
+            Some(&"ERR") => {}
+            Some(_) if DELIBERATE_JS_DEVIATIONS.contains(&key) => {}
             Some(&want) => bad.push(format!("{key}: port {val:?} != JS {want:?}")),
             None => bad.push(format!("{key}: sin línea en el oráculo JS")),
         }
@@ -1059,5 +1105,131 @@ fn flat_layers_unsatisfiable_oracle() {
         _ => {
             eprintln!("SALTADO el contraste exacto con el JS: FF_PREPARE_ORACLE no apunta a un TSV")
         }
+    }
+}
+
+/// Casos CÍCLICOS de Flat-Folder (`FF_EXAMPLES_DIR`): el port da `Solved` con un estado cuyo
+/// orden entre celdas tiene un ciclo (válido: cada celda es un orden total). Medido con el JS
+/// (primer estado, 350 caras o menos): 50 de 230 diseños de instagram; los de este test son
+/// los más pequeños. Si `FF_SOLVE_ORACLE` apunta al TSV del JS, el primer estado (huella) es
+/// idéntico al de Flat-Folder.
+#[test]
+#[ignore = "necesita FF_EXAMPLES_DIR (la carpeta examples de Flat-Folder)"]
+fn flat_layers_cyclic_oracle() {
+    let Some(root) = examples_dir() else {
+        eprintln!("SALTADO: FF_EXAMPLES_DIR no apunta a la carpeta examples de Flat-Folder");
+        return;
+    };
+    let names = [
+        "instagram/006_ku_Thirds_Pinwheel.fold",
+        "instagram/102_traditionaloripa_Pinwheel.fold",
+        "instagram/007_ku_Pinwheel_Pockets.fold",
+        "grids/002_brown_2x2_D1.fold",
+        "grids/026_brown_4x4_A4.fold",
+        "grids/320_brown_4x4_D60.fold",
+    ];
+    let oracle: Option<std::collections::BTreeMap<String, String>> =
+        std::env::var_os("FF_SOLVE_ORACLE")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|t| {
+                t.lines()
+                    .filter_map(|l| l.split_once('\t'))
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect()
+            });
+    let mut checked = 0usize;
+    for name in names {
+        let path = root.join(name);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("  saltado (no existe): {name}");
+            continue;
+        };
+        let raw = parse_raw_fold(&text).unwrap_or_else(|| panic!("{name}: FOLD ilegible"));
+        let (positions, flipped) = ff_folded_positions(&raw)
+            .unwrap_or_else(|| panic!("{name}: el desarrollo no cubre todos los vértices"));
+        let input = FlatInput { positions, edges: raw.ev.clone(), faces: raw.fv.clone() };
+        let faces = input.faces.len();
+        let mut job =
+            FlatLayerJob::from_input(input, raw_marks(&raw), flipped, params_for(solve_lim()));
+        while job.step(u64::MAX) != JobStatus::Done {}
+        let s = match job.into_result() {
+            Some(Ok(FlatLayers::Solved(s))) => s,
+            other => panic!("{name}: debía estar resuelto: {other:?}"),
+        };
+        assert!(s.state.has_global_cycle(faces), "{name}: el primer estado debía ser cíclico");
+        assert!(s.state.stacks.iter().all(|st| !st.is_empty()));
+        let line = format!(
+            "OK\t|{}|\t{}",
+            s.solution.counts().iter().map(usize::to_string).collect::<Vec<_>>().join("|"),
+            state_digest(&s.state)
+        );
+        if let Some(o) = &oracle {
+            match o.get(name) {
+                Some(want) => assert_eq!(&line, want, "{name}: distinto del JS"),
+                None => {
+                    eprintln!("  {name}: sin línea en el oráculo (¿más caras que FF_MAX_FACES?)")
+                }
+            }
+        }
+        eprintln!("  {name}: {faces} caras, estado cíclico, {line}");
+        checked += 1;
+    }
+    assert!(checked >= 1, "no se comprobó ningún caso cíclico");
+}
+
+/// El corpus de terceros ya importado (FOLD exportados en `ORIGAMI_FOLD_DIR`, defecto
+/// `C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0\`): qué dice F0 + F1 de cada
+/// patrón. `ORIGAMI_WORK_CAP` (propagaciones por componente; 5_000_000 por defecto) acota la
+/// búsqueda. Solo imprime y comprueba lo que NO depende de la medición: que no haya pánico y
+/// que el resultado sea reproducible; los veredictos van al informe del lote.
+#[test]
+#[ignore = "corpus local: lee los FOLD exportados de ORIGAMI_FOLD_DIR"]
+fn flat_layers_corpus() {
+    let dir = std::env::var_os("ORIGAMI_FOLD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+    let cap: u64 =
+        std::env::var("ORIGAMI_WORK_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000_000);
+    let mut seen = 0usize;
+    for name in ["bookman", "genericman16", "hutao", "dragon_drop_cp"] {
+        let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.fold"))) else {
+            eprintln!("SALTADO: no existe {name}.fold en {}", dir.display());
+            continue;
+        };
+        let cp = formats::fold::from_fold(&text).unwrap_or_else(|e| panic!("{name}: {e:?}")).cp;
+        let params = LayerParams { work_cap: Some(cap), ..LayerParams::default() };
+        let t = std::time::Instant::now();
+        let r = engine::flat_layers::job::solve_flat_layers(&cp, &params);
+        let elapsed = t.elapsed();
+        let summary = match &r {
+            Ok(FlatLayers::Solved(s)) => {
+                assert!(state_satisfies_everything(s), "{name}: el estado viola una restricción");
+                format!(
+                    "Solved: {} variables, {} componentes, estado {}, ciclico={}, restricciones OK",
+                    s.stats.variables,
+                    s.stats.components,
+                    state_digest(&s.state),
+                    s.state.has_global_cycle(cp.faces.len())
+                )
+            }
+            Ok(FlatLayers::Unsatisfiable(u)) => format!("Unsatisfiable: {u:?}")
+                .chars()
+                .take(160)
+                .collect::<String>(),
+            Ok(FlatLayers::TooHard { component, size, explored, found }) => format!(
+                "TooHard: componente {component} de {size} variables, {explored} propagaciones, {found} estados"
+            ),
+            Err(e) => format!("Error previo: {e:?}").chars().take(160).collect::<String>(),
+        };
+        eprintln!("  {name} ({} caras): {summary} [{elapsed:?}]", cp.faces.len());
+        // Reproducible: la misma entrada da el mismo resultado.
+        let again = engine::flat_layers::job::solve_flat_layers(&cp, &params);
+        assert_eq!(format!("{r:?}"), format!("{again:?}"), "{name}: resultado no reproducible");
+        seen += 1;
+    }
+    if seen == 0 {
+        eprintln!("SALTADO: ORIGAMI_FOLD_DIR no tiene los FOLD del corpus");
     }
 }

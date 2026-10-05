@@ -608,8 +608,20 @@ pub fn cells_faces(
     let mut sf_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
     for (i, pair) in sp.iter().enumerate() {
         let mut sf = Vec::new();
+        // DESVIACIÓN del original: de varias aristas de un segmento que separan las MISMAS
+        // caras (trozos colineales de un pliegue, partido por vértices rectos de grado 2) solo
+        // cuenta una. Flat-Folder las suma todas, y entonces la diferencia simétrica de la
+        // travesía las cancela o las repite (celdas con caras duplicadas) y el solver revienta.
+        let mut seen: Vec<Vec<usize>> = Vec::new();
         for &ei in &se[i] {
-            sf.extend(ef.get(ei).ok_or(OverlayError::BadIndex)?.iter().copied());
+            let faces = ef.get(ei).ok_or(OverlayError::BadIndex)?;
+            let mut key = faces.clone();
+            key.sort_unstable();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key);
+            sf.extend(faces.iter().copied());
         }
         let key = if pair[0] < pair[1] { (pair[0], pair[1]) } else { (pair[1], pair[0]) };
         sf_map.insert(key, sf);

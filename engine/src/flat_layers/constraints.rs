@@ -312,6 +312,14 @@ fn fill_edge_edge(
             continue;
         }
         let (f1, f2, f3, f4) = (fa[0], fa[1], fb[0], fb[1]);
+        // DESVIACIÓN del original: dos aristas que separan el MISMO par de caras son trozos de
+        // un solo pliegue (un vértice recto de grado 2 a mitad del pliegue, que es como salen
+        // los pliegues de un patrón importado) y entre sí no imponen nada. Flat-Folder las
+        // empareja igualmente, saca una restricción con una cara repetida y revienta con un
+        // `TypeError` al buscar la variable del par (f, f).
+        if (f1 == f3 && f2 == f4) || (f1 == f4 && f2 == f3) {
+            continue;
+        }
         let ov = |a: usize, b: usize| check_overlap(bf, a, b) as u8;
         let choice = (ov(f1, f2) << 2) | (ov(f1, f3) << 1) | ov(f1, f4);
         let u = |x: usize| x as u32;

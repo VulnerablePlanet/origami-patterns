@@ -20,7 +20,10 @@ use engine::flat_layers::solver::{
 use engine::flat_layers::state::{LayerState, StateError};
 use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph};
 use engine::fold_state::{FoldFrame, FoldState};
-use engine::layer_order::{count_valid_layer_orders, exact_layer_order, flat_state_check};
+use engine::layer_order::{
+    count_valid_layer_orders, enumerate_valid_layer_orders, exact_layer_order, flat_state_check,
+    induced_assignment,
+};
 use nalgebra::{Point2, Point3};
 use std::f64::consts::PI;
 
@@ -715,4 +718,269 @@ fn la_tira_enrollada_tiene_dos_estados_como_los_dos_ordenes_de_layer_order() {
     }
     assert!(s.state_at(&[0, 2]).is_err(), "no hay tercer estado");
     assert!(s.state_at(&[0]).is_err());
+}
+
+// ================================================================================ 1D.6
+
+/// Cuadrado de lado 1 en tercios con cuatro brazos giratorios (un molinete): cuatro
+/// triángulos, cuatro paralelogramos y el cuadrado central. Nueve caras, cuatro vértices
+/// interiores de grado 4 con simetría de giro de 90 grados.
+///
+/// `mv` son las asignaciones de las 12 creases interiores en el orden de `INNER`. Se buscó
+/// por fuerza bruta entre las 4096 combinaciones: solo 16 se resuelven y de ellas solo DOS
+/// (una el negativo de la otra) dan un estado CÍCLICO: la que se usa aquí.
+fn thirds_pinwheel(mv: &[CreaseAssignment; 12]) -> CreasePattern {
+    let t = 1.0 / 3.0;
+    let pts = [
+        (0.0, 0.0),
+        (0.0, 2.0 * t),
+        (0.0, 1.0),
+        (t, 0.0),
+        (t, t),
+        (t, 2.0 * t),
+        (2.0 * t, t),
+        (2.0 * t, 2.0 * t),
+        (2.0 * t, 1.0),
+        (1.0, 0.0),
+        (1.0, t),
+        (1.0, 1.0),
+    ];
+    let boundary = [0, 1, 2, 3, 8, 9, 10, 11];
+    let vertices =
+        pts.iter().enumerate().map(|(i, &(x, y))| vertex(x, y, boundary.contains(&i))).collect();
+    const BORDER: [(usize, usize); 8] =
+        [(0, 3), (3, 9), (9, 10), (10, 11), (11, 8), (8, 2), (2, 1), (1, 0)];
+    const INNER: [(usize, usize); 12] = [
+        (6, 9),
+        (3, 6),
+        (7, 10),
+        (7, 11),
+        (6, 7),
+        (0, 4),
+        (1, 4),
+        (4, 6),
+        (5, 8),
+        (2, 5),
+        (5, 7),
+        (4, 5),
+    ];
+    let mut creases: Vec<Crease> = BORDER.iter().map(|&(a, b)| crease(a, b, Border)).collect();
+    for (k, &(a, b)) in INNER.iter().enumerate() {
+        creases.push(crease(a, b, mv[k]));
+    }
+    let faces = [
+        vec![0, 4, 1],
+        vec![3, 9, 6],
+        vec![4, 6, 7, 5],
+        vec![0, 3, 6, 4],
+        vec![2, 5, 8],
+        vec![6, 9, 10, 7],
+        vec![1, 4, 5, 2],
+        vec![5, 7, 11, 8],
+        vec![7, 10, 11],
+    ]
+    .into_iter()
+    .map(|vertices| Face { vertices })
+    .collect();
+    CreasePattern { vertices, creases, faces }
+}
+
+/// La asignación cíclica del molinete (la otra solución cíclica es su negativo).
+fn cyclic_pinwheel() -> CreasePattern {
+    let bits = 3769u32;
+    let mv: [CreaseAssignment; 12] =
+        std::array::from_fn(|i| if (bits >> i) & 1 == 1 { Mountain } else { Valley });
+    thirds_pinwheel(&mv)
+}
+
+#[test]
+fn el_molinete_de_tercios_es_solved_con_un_estado_ciclico_donde_layer_order_no_puede() {
+    let cp = cyclic_pinwheel();
+    assert_eq!(cp.faces.len(), 9);
+    let s = solved(solve_flat_layers(&cp, &LayerParams::default()));
+    // Cada celda es un orden total (verificado al construir el estado)...
+    assert!(s.state.stacks.iter().all(|st| !st.is_empty()));
+    // ...pero el orden entre celdas da un ciclo: ninguna permutación de las 9 caras lo respeta.
+    assert!(s.state.has_global_cycle(9), "el estado debía ser cíclico");
+    // layer_order es ciego a M/V y exige un orden TOTAL de las caras: SÍ encuentra órdenes
+    // totales (84), pero ninguno realiza las M/V de este patrón (la asignación inducida por
+    // el orden, que es lo único que ese módulo sabe leer, es siempre otra). El estado que
+    // realiza ESTAS M/V es cíclico, y solo flat_layers puede darlo.
+    let frame = fold_frame_of(&cp);
+    let flat = flat_state_check(&cp, &frame, 1e-9).expect("estado plano");
+    let orders = enumerate_valid_layer_orders(&cp, &flat).expect("enumera");
+    assert!(!orders.is_empty());
+    let realizing = orders
+        .iter()
+        .filter(|cert| {
+            let induced = induced_assignment(&cp, &flat, cert).expect("asignación inducida");
+            cp.creases.iter().zip(&induced).all(|(c, i)| match c.assignment {
+                Mountain | Valley => c.assignment == *i,
+                _ => true,
+            })
+        })
+        .count();
+    assert_eq!(realizing, 0, "ningún orden total realiza las M/V del molinete cíclico");
+}
+
+#[test]
+fn el_molinete_ciclico_tambien_se_troza_igual_y_su_negativo_es_el_mismo_estado_invertido() {
+    let cp = cyclic_pinwheel();
+    let a = run_to_end(job_of(&cp, marks_of_cp(&cp), params(1, None)), u64::MAX);
+    let b = run_to_end(job_of(&cp, marks_of_cp(&cp), params(1, None)), 1);
+    assert_eq!(solved(a), solved(b));
+    // El negativo (todas las M/V intercambiadas) es la otra solución cíclica.
+    let neg = {
+        let mut cp = cp.clone();
+        for c in &mut cp.creases {
+            c.assignment = match c.assignment {
+                Mountain => Valley,
+                Valley => Mountain,
+                other => other,
+            };
+        }
+        cp
+    };
+    let sn = solved(solve_flat_layers(&neg, &LayerParams::default()));
+    assert!(sn.state.has_global_cycle(9));
+}
+
+#[test]
+fn de_las_4096_asignaciones_del_molinete_solo_dieciseis_se_resuelven_y_solo_dos_son_ciclicas() {
+    let mut resolved = 0;
+    let mut cyclic = 0;
+    for bits in 0u32..4096 {
+        let mv: [CreaseAssignment; 12] =
+            std::array::from_fn(|i| if (bits >> i) & 1 == 1 { Mountain } else { Valley });
+        let cp = thirds_pinwheel(&mv);
+        let p = LayerParams { work_cap: Some(100_000), ..LayerParams::default() };
+        if let Ok(FlatLayers::Solved(s)) = solve_flat_layers(&cp, &p) {
+            resolved += 1;
+            if s.state.has_global_cycle(9) {
+                cyclic += 1;
+            }
+        }
+    }
+    assert_eq!((resolved, cyclic), (16, 2));
+}
+
+// ============================================================== entradas de patrones reales
+
+/// El libro con el pliegue partido en dos aristas por un vértice de grado 2 (recto) en su punto
+/// medio: así salen los pliegues de los patrones importados (un vértice en cada nodo de la
+/// rejilla), y las dos aristas colineales separan el MISMO par de caras.
+fn book_with_split_crease() -> CreasePattern {
+    let vertices = vec![
+        vertex(0.0, 0.0, true),
+        vertex(0.5, 0.0, true),
+        vertex(1.0, 0.0, true),
+        vertex(1.0, 1.0, true),
+        vertex(0.5, 1.0, true),
+        vertex(0.0, 1.0, true),
+        vertex(0.5, 0.5, false),
+    ];
+    let creases = vec![
+        crease(0, 1, Border),
+        crease(1, 2, Border),
+        crease(2, 3, Border),
+        crease(3, 4, Border),
+        crease(4, 5, Border),
+        crease(5, 0, Border),
+        crease(1, 6, Valley),
+        crease(6, 4, Valley),
+    ];
+    let faces =
+        vec![Face { vertices: vec![0, 1, 6, 4, 5] }, Face { vertices: vec![1, 2, 3, 4, 6] }];
+    CreasePattern { vertices, creases, faces }
+}
+
+#[test]
+fn un_pliegue_partido_por_un_vertice_recto_no_rompe_las_restricciones() {
+    // Flat-Folder se cae aquí (TypeError: el par de una restricción tomaba la misma cara dos
+    // veces); las dos aristas son partes de UN pliegue y entre sí no imponen nada.
+    let cp = book_with_split_crease();
+    let s = solved(solve_flat_layers(&cp, &LayerParams::default()));
+    assert_eq!(s.stats.variables, 1, "un solo par de caras solapadas");
+    assert_eq!(s.states(), 1);
+    assert_eq!(s.stats.taco_taco + s.stats.taco_tortilla + s.stats.tortilla_tortilla, 0);
+    // Y es el mismo estado que el del libro sin vértice intermedio.
+    let plain = solved(solve_flat_layers(&book(), &LayerParams::default()));
+    assert_eq!(s.state.stacks, plain.state.stacks);
+}
+
+/// El Z de tres paneles con un vértice recto a mitad de CADA pliegue.
+fn z_fold_split() -> CreasePattern {
+    let mut vertices = Vec::new();
+    for x in [0.0, 1.0, 2.0, 3.0] {
+        vertices.push(vertex(x, 0.0, true)); // 0..3 abajo
+    }
+    for x in [0.0, 1.0, 2.0, 3.0] {
+        vertices.push(vertex(x, 1.0, true)); // 4..7 arriba
+    }
+    vertices.push(vertex(1.0, 0.5, false)); // 8
+    vertices.push(vertex(2.0, 0.5, false)); // 9
+    let creases = vec![
+        crease(0, 1, Border),
+        crease(1, 2, Border),
+        crease(2, 3, Border),
+        crease(4, 5, Border),
+        crease(5, 6, Border),
+        crease(6, 7, Border),
+        crease(0, 4, Border),
+        crease(3, 7, Border),
+        crease(1, 8, Valley),
+        crease(8, 5, Valley),
+        crease(2, 9, Mountain),
+        crease(9, 6, Mountain),
+    ];
+    let faces = vec![
+        Face { vertices: vec![0, 1, 8, 5, 4] },
+        Face { vertices: vec![1, 2, 9, 6, 5, 8] },
+        Face { vertices: vec![2, 3, 7, 6, 9] },
+    ];
+    CreasePattern { vertices, creases, faces }
+}
+
+#[test]
+fn las_aristas_colineales_de_un_mismo_pliegue_no_duplican_caras_en_las_celdas() {
+    for (name, split, plain) in
+        [("libro", book_with_split_crease(), book()), ("z", z_fold_split(), z_fold())]
+    {
+        let g = pipeline(&split).graph;
+        let h = pipeline(&plain).graph;
+        for (c, faces) in g.cells_faces.iter().enumerate() {
+            let mut sorted = faces.clone();
+            sorted.dedup();
+            assert_eq!(&sorted, faces, "{name}: la celda {c} repite una cara: {faces:?}");
+        }
+        let mut a = g.cells_faces.clone();
+        let mut b = h.cells_faces.clone();
+        a.sort();
+        b.sort();
+        assert_eq!(a, b, "{name}: las celdas deben ser las del patrón sin vértice recto");
+        let s = solved(solve_flat_layers(&split, &LayerParams::default()));
+        let p = solved(solve_flat_layers(&plain, &LayerParams::default()));
+        let mut sa = s.state.stacks.clone();
+        let mut sb = p.state.stacks.clone();
+        sa.sort();
+        sb.sort();
+        assert_eq!(sa, sb, "{name}: mismo estado con y sin el vértice recto");
+    }
+}
+
+#[test]
+fn dos_aristas_del_mismo_par_de_caras_en_un_segmento_cuentan_una_sola_vez() {
+    // Un cuadrado con un solo segmento de borde que lleva DOS aristas colineales que separan
+    // el mismo par de caras (0, 1) (un pliegue partido por un vértice recto). Alternar las
+    // caras de cada arista las cancelaría o las repetiría: la celda debe quedar con {0, 1}.
+    let p = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let sp = [[0, 1], [1, 2], [2, 3], [3, 0]];
+    let se = vec![vec![0, 1], vec![2], vec![3], vec![4]];
+    let ef = vec![vec![0, 1], vec![0, 1], vec![0], vec![1], vec![0]];
+    let cp = vec![vec![0, 1, 2, 3]];
+    let sc = vec![vec![0], vec![0], vec![0], vec![0]];
+    let (cf, fc) =
+        engine::flat_layers::overlay::cells_faces(&ef, 2, &p, &sp, &se, &cp, &sc).expect("celdas");
+    assert_eq!(cf, vec![vec![0, 1]], "la celda no debe repetir caras");
+    assert_eq!(fc, vec![vec![0], vec![0]]);
 }

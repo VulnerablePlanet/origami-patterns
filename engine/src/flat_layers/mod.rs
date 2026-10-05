@@ -38,6 +38,12 @@
 //!    binaria que preveía el design: con un `eps` grueso el comparador no es un orden total
 //!    coherente y el resultado depende de la forma del árbol (medido: 3 de 741 ejemplos de
 //!    Flat-Folder daban otro `eps_i` con la lista ordenada; con el AVL, los 741 coinciden).
+//! 6. Dos aristas colineales que separan el MISMO par de caras (un vértice recto de grado 2 a
+//!    mitad de un pliegue, como en los patrones importados) no generan restricción entre sí.
+//!    Flat-Folder las empareja y revienta con un `TypeError`; aquí son trozos de un pliegue.
+//!    Por la misma razón, en `cells_faces` varias aristas de un segmento que separan las mismas
+//!    caras cuentan una sola vez (Flat-Folder las suma y la diferencia simétrica de la travesía
+//!    las cancela o duplica caras en las celdas).
 //!
 //! Este módulo es ADITIVO: `layer_order`, `LayerCertificate` y `box_pleating` no se tocan.
 
