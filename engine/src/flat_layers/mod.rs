@@ -44,6 +44,10 @@
 //!    Por la misma razón, en `cells_faces` varias aristas de un segmento que separan las mismas
 //!    caras cuentan una sola vez (Flat-Folder las suma y la diferencia simétrica de la travesía
 //!    las cancela o duplica caras en las celdas).
+//! 7. El overlay es REANUDABLE ([`OverlayBuilder`]): cada paso es un barrido del `eps`
+//!    adaptativo, las celdas o las caras por celda, y el grafo es idéntico al de una pasada
+//!    (741/741 ejemplos contra el JS). Flat-Folder lo hace de una vez; aquí un paso no pasa de
+//!    ~12 ms en el patrón mayor medido (1428 caras).
 //!
 //! Este módulo es ADITIVO: `layer_order`, `LayerCertificate` y `box_pleating` no se tocan.
 
@@ -60,8 +64,8 @@ use crate::cp::CreasePattern;
 use crate::flat_diagnosis::FlatFrame;
 use crate::flat_layers::math::Pt;
 use crate::flat_layers::overlay::{
-    cells_faces, edges_faces_to_ef_fe, lines_to_points_segments, points_segments_to_faces,
-    OverlayError,
+    cells_faces, edges_faces_to_ef_fe, points_segments_to_faces, OverlayError, PointsSegments,
+    PointsSegmentsBuilder,
 };
 
 /// Entrada del port: el estado plano como listas planas, sin tipos del CP.
@@ -145,40 +149,127 @@ impl OverlayGraph {
 }
 
 /// `get_cell` de `compute.js`: puntos, segmentos y celdas del estado plano, y la relación
-/// cara <-> celda. Nunca entra en pánico.
+/// cara <-> celda. Nunca entra en pánico. Es [`OverlayBuilder`] llevado hasta el final.
 pub fn build_overlay(input: &FlatInput) -> Result<OverlayGraph, OverlayError> {
-    let n = input.positions.len();
-    if input.edges.iter().any(|e| e[0] >= n || e[1] >= n)
-        || input.faces.iter().any(|f| f.iter().any(|&v| v >= n))
-    {
-        return Err(OverlayError::BadIndex);
+    let mut b = OverlayBuilder::new(input)?;
+    loop {
+        if let Some(g) = b.step()? {
+            return Ok(g);
+        }
     }
-    let lines: Vec<[Pt; 2]> =
-        input.edges.iter().map(|e| [input.positions[e[0]], input.positions[e[1]]]).collect();
-    let ps = lines_to_points_segments(&lines)?;
-    let (_, cells) = points_segments_to_faces(&ps.points, &ps.segments_points);
-    let (segments_cells, cells_segments) = edges_faces_to_ef_fe(&ps.segments_points, &cells)?;
-    let (edges_faces, faces_edges) = edges_faces_to_ef_fe(&input.edges, &input.faces)?;
-    let (cells_faces, faces_cells) = cells_faces(
-        &edges_faces,
-        input.faces.len(),
-        &ps.points,
-        &ps.segments_points,
-        &ps.segments_edges,
-        &cells,
-        &segments_cells,
-    )?;
-    Ok(OverlayGraph {
-        eps_i: ps.eps_i,
-        points: ps.points,
-        segments_points: ps.segments_points,
-        segments_edges: ps.segments_edges,
-        cells_points: cells,
-        segments_cells,
-        cells_segments,
-        edges_faces,
-        faces_edges,
-        cells_faces,
-        faces_cells,
-    })
+}
+
+/// Etapa de [`OverlayBuilder`].
+#[derive(Debug, Clone)]
+enum OverlayStage {
+    /// Puntos y segmentos con el `eps` adaptativo (un barrido por paso).
+    Points(PointsSegmentsBuilder),
+    /// Celdas y relaciones arista <-> cara (barato).
+    Cells(PointsSegments),
+    /// Caras por celda: lo último.
+    Faces(Box<CellsDone>),
+    Done,
+}
+
+/// Lo que hay al terminar la etapa de celdas.
+#[derive(Debug, Clone)]
+struct CellsDone {
+    ps: PointsSegments,
+    cells: Vec<Vec<usize>>,
+    segments_cells: Vec<Vec<usize>>,
+    cells_segments: Vec<Vec<usize>>,
+    edges_faces: Vec<Vec<usize>>,
+    faces_edges: Vec<Vec<usize>>,
+}
+
+/// [`build_overlay`] TROCEADO y reanudable: cada [`step`](OverlayBuilder::step) es una unidad
+/// de trabajo acotada (un barrido del `eps` adaptativo, las celdas, o las caras por celda) y el
+/// grafo final es EXACTAMENTE el de `build_overlay` (que es este constructor llevado hasta el
+/// final). Medido: el barrido es lo que domina el overlay y cuesta ~10 ms en un patrón de 1400
+/// caras, frente a los ~40 ms del conjunto.
+#[derive(Debug, Clone)]
+pub struct OverlayBuilder {
+    input: FlatInput,
+    stage: OverlayStage,
+}
+
+impl OverlayBuilder {
+    /// Falla de entrada con índices fuera de rango, sin líneas o con coordenadas no finitas.
+    pub fn new(input: &FlatInput) -> Result<OverlayBuilder, OverlayError> {
+        let n = input.positions.len();
+        if input.edges.iter().any(|e| e[0] >= n || e[1] >= n)
+            || input.faces.iter().any(|f| f.iter().any(|&v| v >= n))
+        {
+            return Err(OverlayError::BadIndex);
+        }
+        let lines: Vec<[Pt; 2]> =
+            input.edges.iter().map(|e| [input.positions[e[0]], input.positions[e[1]]]).collect();
+        Ok(OverlayBuilder {
+            input: input.clone(),
+            stage: OverlayStage::Points(PointsSegmentsBuilder::new(lines)?),
+        })
+    }
+
+    /// Una unidad de trabajo. `Ok(None)` = sigue; `Ok(Some(grafo))` = terminó (más pasos dan
+    /// [`OverlayError::Finished`]). Tras un error el constructor queda terminado.
+    pub fn step(&mut self) -> Result<Option<OverlayGraph>, OverlayError> {
+        match std::mem::replace(&mut self.stage, OverlayStage::Done) {
+            OverlayStage::Done => Err(OverlayError::Finished),
+            OverlayStage::Points(mut b) => {
+                match b.step()? {
+                    Some(ps) => self.stage = OverlayStage::Cells(ps),
+                    None => self.stage = OverlayStage::Points(b),
+                }
+                Ok(None)
+            }
+            OverlayStage::Cells(ps) => {
+                let (_, cells) = points_segments_to_faces(&ps.points, &ps.segments_points);
+                let (segments_cells, cells_segments) =
+                    edges_faces_to_ef_fe(&ps.segments_points, &cells)?;
+                let (edges_faces, faces_edges) =
+                    edges_faces_to_ef_fe(&self.input.edges, &self.input.faces)?;
+                self.stage = OverlayStage::Faces(Box::new(CellsDone {
+                    ps,
+                    cells,
+                    segments_cells,
+                    cells_segments,
+                    edges_faces,
+                    faces_edges,
+                }));
+                Ok(None)
+            }
+            OverlayStage::Faces(d) => {
+                let CellsDone {
+                    ps,
+                    cells,
+                    segments_cells,
+                    cells_segments,
+                    edges_faces,
+                    faces_edges,
+                } = *d;
+                let (cells_faces, faces_cells) = cells_faces(
+                    &edges_faces,
+                    self.input.faces.len(),
+                    &ps.points,
+                    &ps.segments_points,
+                    &ps.segments_edges,
+                    &cells,
+                    &segments_cells,
+                )?;
+                Ok(Some(OverlayGraph {
+                    eps_i: ps.eps_i,
+                    points: ps.points,
+                    segments_points: ps.segments_points,
+                    segments_edges: ps.segments_edges,
+                    cells_points: cells,
+                    segments_cells,
+                    cells_segments,
+                    edges_faces,
+                    faces_edges,
+                    cells_faces,
+                    faces_cells,
+                }))
+            }
+        }
+    }
 }

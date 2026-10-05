@@ -202,3 +202,81 @@ fn una_entrada_con_indices_fuera_de_rango_no_entra_en_panico() {
     };
     assert_eq!(build_overlay(&input), Err(OverlayError::BadIndex));
 }
+
+// ================================================================================ 1E.4
+
+use engine::flat_layers::OverlayBuilder;
+
+/// Los fixtures del módulo (cuadrado en cuatro, libro y los cuatro gadgets de box pleating).
+fn all_inputs() -> Vec<(&'static str, FlatInput)> {
+    let (acc, _) = accordion_strip(&[2, 1, 3], 2, 0.5).expect("construye");
+    let (cross, _) = pleat_crossover([2, 1, 3], [2, 1, 3], 0.5).expect("construye");
+    let (split, _) = pleat_split(1, 0.5).expect("construye");
+    let (clause, _) = pleat_clause(1, 1.0).expect("construye");
+    let mut out = Vec::new();
+    for (name, cp) in [
+        ("cuadrado en cuatro", quarter_fold()),
+        ("libro", book()),
+        ("acordeón", acc),
+        ("crossover", cross),
+        ("split", split),
+        ("clause", clause),
+    ] {
+        out.push((name, overlay_of(&cp).0));
+    }
+    out
+}
+
+#[test]
+fn el_overlay_troceado_da_exactamente_el_grafo_de_una_vez_y_en_varias_unidades() {
+    for (name, input) in all_inputs() {
+        let whole = build_overlay(&input).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut b = OverlayBuilder::new(&input).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let mut units = 0usize;
+        let sliced = loop {
+            units += 1;
+            assert!(units < 1000, "{name}: el troceo no termina");
+            if let Some(g) = b.step().unwrap_or_else(|e| panic!("{name}: {e:?}")) {
+                break g;
+            }
+        };
+        assert_eq!(sliced, whole, "{name}: el troceado difiere de build_overlay");
+        // Al menos un intento de eps, el grafo de celdas y las caras por celda.
+        assert!(units >= 3, "{name}: el overlay debía tener varias unidades, tuvo {units}");
+        // Terminado: más pasos son un error tipado, no un pánico ni otro grafo.
+        assert_eq!(b.step(), Err(OverlayError::Finished), "{name}");
+    }
+}
+
+#[test]
+fn el_overlay_troceado_falla_antes_de_empezar_con_entradas_malas_y_no_entra_en_panico() {
+    let bad = FlatInput {
+        positions: vec![[0.0, 0.0], [1.0, 0.0]],
+        edges: vec![[0, 5]],
+        faces: vec![vec![0, 1]],
+    };
+    assert!(matches!(OverlayBuilder::new(&bad), Err(OverlayError::BadIndex)));
+    let empty = FlatInput { positions: vec![], edges: vec![], faces: vec![] };
+    assert!(matches!(OverlayBuilder::new(&empty), Err(OverlayError::Empty)));
+    let nan = FlatInput {
+        positions: vec![[0.0, 0.0], [f64::NAN, 1.0]],
+        edges: vec![[0, 1]],
+        faces: vec![],
+    };
+    assert!(matches!(OverlayBuilder::new(&nan), Err(OverlayError::NonFinite)));
+    // Un extremo suelto no tiene grafo estable: el error sale en algún paso, nunca un pánico.
+    let loose =
+        FlatInput { positions: vec![[0.0, 0.0], [1.0, 1.0]], edges: vec![[0, 1]], faces: vec![] };
+    let mut b = OverlayBuilder::new(&loose).expect("la entrada es válida");
+    let mut r = None;
+    for _ in 0..1000 {
+        match b.step() {
+            Ok(None) => {}
+            other => {
+                r = Some(other);
+                break;
+            }
+        }
+    }
+    assert_eq!(r, Some(Err(OverlayError::Unstable)));
+}

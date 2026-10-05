@@ -33,7 +33,7 @@
 //!
 //! # El resultado no depende del troceo
 //!
-//! Cada fase cuenta sus unidades de trabajo (las atómicas, una; la asignación inicial, una
+//! Cada fase cuenta sus unidades de trabajo (las atómicas, una; el overlay, una por barrido del `eps`, más dos; la asignación inicial, una
 //! por variable; la búsqueda, una por propagación) y `step(1)` repetido da lo MISMO, bit a
 //! bit, que `step(u64::MAX)`.
 
@@ -49,15 +49,25 @@ use crate::flat_layers::solver::{
     SearchError, SolverError, Unsatisfiable,
 };
 use crate::flat_layers::state::{LayerState, StateError};
-use crate::flat_layers::{build_overlay, FlatInput, OverlayGraph, OverlayStats};
+use crate::flat_layers::{FlatInput, OverlayBuilder, OverlayGraph, OverlayStats};
+
+/// Tope por defecto de la búsqueda: propagaciones POR COMPONENTE (una unidad = una propagación),
+/// fijado con la medición de F1-E (`sdd/estado-plano-con-capas/thresholds`).
+///
+/// MEDIDO sobre 584 ejemplos locales de Flat-Folder (<= 3000 caras, primer estado): ninguno
+/// necesita más de 63 propagaciones (p99: 17). Una propagación cuesta de mediana 41 µs (p90 189
+/// µs) hasta 400 caras y 4.7 ms en el patrón mayor medido (1428 caras, 216164 variables): el tope
+/// acota la búsqueda a unos 4.7 s nativos en ese peor caso medido (y a ~40 ms en el típico).
+/// Es un margen de 16x sobre el máximo observado. Determinista: cuenta unidades, nunca tiempo.
+pub const DEFAULT_WORK_CAP: u64 = 1_000;
 
 /// Parámetros de [`solve_flat_layers`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LayerParams {
     /// Estados que se buscan por componente (1 = el primero; más = «todos los estados» con tope).
     pub max_states: usize,
-    /// Tope de propagaciones POR COMPONENTE (`None` = sin tope). El valor por defecto del
-    /// editor se fija con la medición de F1-E; hasta entonces lo inyecta quien llama.
+    /// Tope de propagaciones POR COMPONENTE. Por defecto `Some(DEFAULT_WORK_CAP)`; `None` =
+    /// sin tope (hay que pedirlo: [`LayerParams::without_cap`]).
     pub work_cap: Option<u64>,
     /// Tolerancia relativa del diagnóstico plano (× diámetro del papel).
     pub rel_tolerance: f64,
@@ -67,9 +77,17 @@ impl Default for LayerParams {
     fn default() -> Self {
         LayerParams {
             max_states: 1,
-            work_cap: None,
+            work_cap: Some(DEFAULT_WORK_CAP),
             rel_tolerance: DiagnoseConfig::default().rel_tolerance,
         }
+    }
+}
+
+impl LayerParams {
+    /// Los mismos parámetros SIN tope de trabajo (la búsqueda puede no terminar nunca en un
+    /// patrón explosivo: solo para oráculos y mediciones).
+    pub fn without_cap(self) -> LayerParams {
+        LayerParams { work_cap: None, ..self }
     }
 }
 
@@ -188,6 +206,7 @@ pub struct FlatLayerJob {
     flipped: Vec<bool>,
     phase: LayerPhase,
     units_done: u64,
+    overlay: Option<OverlayBuilder>,
     graph: Option<OverlayGraph>,
     problem: Option<LayerProblem>,
     memory: Option<PropagatorMemory>,
@@ -252,6 +271,7 @@ impl FlatLayerJob {
             flipped,
             phase: LayerPhase::Overlay,
             units_done: 0,
+            overlay: None,
             graph: None,
             problem: None,
             memory: None,
@@ -306,9 +326,26 @@ impl FlatLayerJob {
         }
     }
 
+    /// UNA unidad del overlay (un barrido del `eps`, las celdas o las caras por celda): el
+    /// grafo sale idéntico al de `build_overlay`, pero ningún paso cuesta más que un barrido.
     fn do_overlay(&mut self) -> u64 {
-        match build_overlay(&self.input) {
-            Ok(g) => {
+        if self.overlay.is_none() {
+            match OverlayBuilder::new(&self.input) {
+                Ok(b) => self.overlay = Some(b),
+                Err(e) => {
+                    self.finish(Err(LayerError::Overlay(e)));
+                    return 1;
+                }
+            }
+        }
+        let Some(builder) = self.overlay.as_mut() else {
+            self.finish(Err(LayerError::Solver(SolverError::BadInput)));
+            return 1;
+        };
+        match builder.step() {
+            Ok(None) => {}
+            Ok(Some(g)) => {
+                self.overlay = None;
                 self.graph = Some(g);
                 self.phase = LayerPhase::Problem;
             }

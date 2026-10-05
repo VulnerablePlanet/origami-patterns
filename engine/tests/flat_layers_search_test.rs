@@ -11,7 +11,7 @@ use engine::flat_diagnosis::flat_frame;
 use engine::flat_layers::constraints::{for_each_transitivity, ConstraintType, Constraints};
 use engine::flat_layers::job::{
     solve_flat_layers, FlatLayerJob, FlatLayers, JobStatus, LayerError, LayerParams, LayerPhase,
-    Unsatisfiability,
+    Unsatisfiability, DEFAULT_WORK_CAP,
 };
 use engine::flat_layers::solver::{
     marks_of_cp, prepare, seed_assignment, solve, EdgeMark, GuessStatus, GuessVars, Inference,
@@ -983,4 +983,98 @@ fn dos_aristas_del_mismo_par_de_caras_en_un_segmento_cuentan_una_sola_vez() {
         engine::flat_layers::overlay::cells_faces(&ef, 2, &p, &sp, &se, &cp, &sc).expect("celdas");
     assert_eq!(cf, vec![vec![0, 1]], "la celda no debe repetir caras");
     assert_eq!(fc, vec![vec![0], vec![0]]);
+}
+
+// ================================================================================ 1E.4
+
+/// Cuadrícula de n x n cuadrados unidad con TODAS las creases interiores sin asignar: el
+/// peor caso de enumeración (los ejemplos «grids» de Flat-Folder: 4x4 da cientos de miles).
+fn unit_grid(n: usize) -> CreasePattern {
+    let id = |i: usize, j: usize| (n + 1) * j + i;
+    let mut vertices = Vec::new();
+    for j in 0..=n {
+        for i in 0..=n {
+            let boundary = i == 0 || i == n || j == 0 || j == n;
+            vertices.push(vertex(i as f64, j as f64, boundary));
+        }
+    }
+    let mut creases = Vec::new();
+    for j in 0..=n {
+        for i in 0..n {
+            let a = if j == 0 || j == n { Border } else { Valley };
+            creases.push(crease(id(i, j), id(i + 1, j), a));
+        }
+    }
+    for i in 0..=n {
+        for j in 0..n {
+            let a = if i == 0 || i == n { Border } else { Valley };
+            creases.push(crease(id(i, j), id(i, j + 1), a));
+        }
+    }
+    let mut faces = Vec::new();
+    for j in 0..n {
+        for i in 0..n {
+            faces.push(Face {
+                vertices: vec![id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)],
+            });
+        }
+    }
+    CreasePattern { vertices, creases, faces }
+}
+
+#[test]
+fn por_defecto_la_busqueda_lleva_el_tope_medido_y_sin_tope_se_pide_explicito() {
+    assert_eq!(DEFAULT_WORK_CAP, 1_000);
+    assert_eq!(LayerParams::default().work_cap, Some(DEFAULT_WORK_CAP));
+    assert_eq!(LayerParams::default().max_states, 1, "el editor pide el primer estado");
+    let free = LayerParams::default().without_cap();
+    assert_eq!(free.work_cap, None);
+    assert_eq!(free.max_states, 1, "sin tope no cambia lo demás");
+}
+
+#[test]
+fn con_el_tope_por_defecto_una_busqueda_explosiva_es_too_hard_exacto_y_sin_tope_termina() {
+    let cp = unit_grid(4);
+    // El primer estado (lo que pide el editor) cabe de sobra en el tope por defecto.
+    let first = solved(run_to_end(job_of(&cp, unseeded(&cp), LayerParams::default()), u64::MAX));
+    assert_eq!(first.states(), 1);
+    // Todos los estados (hasta un millón) NO caben: el tope por defecto lo corta en seco, con
+    // exactamente DEFAULT_WORK_CAP propagaciones, y de la misma forma troceado o no.
+    let greedy = LayerParams { max_states: 1_000_000, ..LayerParams::default() };
+    let a = run_to_end(job_of(&cp, unseeded(&cp), greedy), u64::MAX);
+    let b = run_to_end(job_of(&cp, unseeded(&cp), greedy), 7);
+    match (&a, &b) {
+        (
+            Ok(FlatLayers::TooHard { explored: e1, found: f1, .. }),
+            Ok(FlatLayers::TooHard { explored: e2, found: f2, .. }),
+        ) => {
+            assert_eq!(*e1, DEFAULT_WORK_CAP, "el tope por defecto se agota exacto");
+            assert_eq!((e1, f1), (e2, f2), "TooHard no reproducible bit a bit");
+        }
+        other => panic!("el tope por defecto debía cortar la búsqueda: {other:?}"),
+    }
+    // Pedir «sin tope» es explícito y funciona (con un máximo de estados razonable).
+    let free = LayerParams { max_states: 50, ..LayerParams::default().without_cap() };
+    let s = solved(run_to_end(job_of(&cp, unseeded(&cp), free), u64::MAX));
+    assert_eq!(s.states(), 50);
+}
+
+#[test]
+fn el_overlay_del_job_se_trocea_en_varias_unidades_y_el_resultado_no_cambia() {
+    let cp = unit_grid(3);
+    let marks = marks_of_cp(&cp);
+    let mut job = job_of(&cp, marks.clone(), LayerParams::default());
+    let mut overlay_steps = 0u64;
+    while job.phase() == LayerPhase::Overlay {
+        assert_ne!(job.step(1), JobStatus::Done, "no debía terminar en el overlay");
+        overlay_steps += 1;
+        assert!(overlay_steps < 1000);
+    }
+    assert!(overlay_steps >= 3, "el overlay debía tener varias unidades: {overlay_steps}");
+    assert_eq!(job.units_done(), overlay_steps, "cada paso de 1 unidad gasta exactamente 1");
+    // Terminar de una vez da lo mismo que un job que nunca se troceó.
+    while job.step(u64::MAX) != JobStatus::Done {}
+    let sliced = job.into_result().expect("terminó");
+    let whole = run_to_end(job_of(&cp, marks, LayerParams::default()), u64::MAX);
+    assert_eq!(format!("{sliced:?}"), format!("{whole:?}"));
 }

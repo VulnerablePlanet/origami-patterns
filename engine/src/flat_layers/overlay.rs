@@ -69,6 +69,8 @@ pub enum OverlayError {
     BadIndex,
     /// Ningún segmento tiene una sola celda: no hay por dónde empezar el recorrido de caras.
     NoBorderSegment,
+    /// Se pidió otro paso a un constructor troceado que ya había terminado.
+    Finished,
 }
 
 /// Resultado de `L_2_V_EV_EL`: puntos, segmentos, líneas por segmento y `eps_i`.
@@ -94,47 +96,117 @@ fn all_finite(lines: &[[Pt; 2]]) -> bool {
 
 /// `L_2_V_EV_EL`: puntos y segmentos con el `eps` adaptativo.
 pub fn lines_to_points_segments(lines: &[[Pt; 2]]) -> Result<PointsSegments, OverlayError> {
-    if lines.is_empty() {
-        return Err(OverlayError::Empty);
-    }
-    if !all_finite(lines) {
-        return Err(OverlayError::NonFinite);
-    }
-    let d = min_line_length(lines);
-    let k = 3usize; // repetir hasta que el nº de rasgos se repita lo bastante
-    let n = 25u32;
-    let (mut k_, mut i_) = (0usize, 1u32);
-    let (mut n_v, mut n_e, mut count) = (0usize, 0usize, 0usize);
-    for i in 3..(n + 3) {
-        let eps = d / (1u64 << i) as f64;
-        if eps < FLOAT_EPS {
-            break;
-        }
-        let Some((v, ev, _)) = lines_eps_to_points_segments(lines, eps) else {
-            n_v = 0;
-            n_e = 0;
-            count = 0;
-            continue;
-        };
-        count = if v.len() == n_v && ev.len() == n_e { count + 1 } else { 1 };
-        n_v = v.len();
-        n_e = ev.len();
-        if count <= k_ {
-            continue;
-        }
-        k_ = count;
-        i_ = i;
-        if k_ == k {
-            break;
+    let mut b = PointsSegmentsBuilder::new(lines.to_vec())?;
+    loop {
+        if let Some(ps) = b.step()? {
+            return Ok(ps);
         }
     }
-    let eps_i = (i_ + 1).saturating_sub(k_ as u32);
-    let eps = d / (1u64 << eps_i) as f64;
-    match lines_eps_to_points_segments(lines, eps) {
-        Some((points, segments_points, segments_edges)) => {
-            Ok(PointsSegments { points, segments_points, segments_edges, eps_i })
+}
+
+/// Repeticiones del número de rasgos que fijan el `eps` (el `k` de Flat-Folder).
+const EPS_REPEATS: usize = 3;
+/// Exponentes de `eps` que se prueban como máximo (el `n` de Flat-Folder).
+const EPS_TRIES: u32 = 25;
+
+/// Fase de [`PointsSegmentsBuilder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EpsStage {
+    /// Probando exponentes de `eps` (un barrido completo por paso).
+    Attempts,
+    /// `eps` fijado: falta el barrido que da el resultado.
+    Final,
+    Done,
+}
+
+/// `L_2_V_EV_EL` TROCEADO: cada [`step`](PointsSegmentsBuilder::step) hace UN barrido
+/// (`lines_eps_to_points_segments`) y devuelve el control; el resultado es EXACTAMENTE el de
+/// [`lines_to_points_segments`] (que es este mismo constructor llevado hasta el final), porque
+/// los barridos y su orden son los mismos. Un barrido en un patrón de 1400 caras cuesta ~10 ms;
+/// el conjunto, ~40 ms.
+#[derive(Debug, Clone)]
+pub struct PointsSegmentsBuilder {
+    lines: Vec<[Pt; 2]>,
+    d: f64,
+    /// Próximo exponente a probar.
+    i: u32,
+    /// Mayor racha de repeticiones vista y el exponente en que se vio.
+    k_: usize,
+    i_: u32,
+    n_v: usize,
+    n_e: usize,
+    count: usize,
+    stage: EpsStage,
+}
+
+impl PointsSegmentsBuilder {
+    /// Falla de entrada si no hay líneas o alguna coordenada no es finita.
+    pub fn new(lines: Vec<[Pt; 2]>) -> Result<PointsSegmentsBuilder, OverlayError> {
+        if lines.is_empty() {
+            return Err(OverlayError::Empty);
         }
-        None => Err(OverlayError::Unstable),
+        if !all_finite(&lines) {
+            return Err(OverlayError::NonFinite);
+        }
+        let d = min_line_length(&lines);
+        Ok(PointsSegmentsBuilder {
+            lines,
+            d,
+            i: 3,
+            k_: 0,
+            i_: 1,
+            n_v: 0,
+            n_e: 0,
+            count: 0,
+            stage: EpsStage::Attempts,
+        })
+    }
+
+    /// Un barrido. `Ok(None)` = sigue; `Ok(Some(..))` = terminó (más pasos dan
+    /// [`OverlayError::Finished`]).
+    pub fn step(&mut self) -> Result<Option<PointsSegments>, OverlayError> {
+        match self.stage {
+            EpsStage::Done => Err(OverlayError::Finished),
+            EpsStage::Final => self.finish().map(Some),
+            EpsStage::Attempts => {
+                let i = self.i;
+                let eps = self.d / (1u64 << i.min(63)) as f64;
+                if i >= EPS_TRIES + 3 || eps < FLOAT_EPS {
+                    return self.finish().map(Some);
+                }
+                self.i += 1;
+                let Some((v, ev, _)) = lines_eps_to_points_segments(&self.lines, eps) else {
+                    self.n_v = 0;
+                    self.n_e = 0;
+                    self.count = 0;
+                    return Ok(None);
+                };
+                self.count =
+                    if v.len() == self.n_v && ev.len() == self.n_e { self.count + 1 } else { 1 };
+                self.n_v = v.len();
+                self.n_e = ev.len();
+                if self.count > self.k_ {
+                    self.k_ = self.count;
+                    self.i_ = i;
+                    if self.k_ == EPS_REPEATS {
+                        self.stage = EpsStage::Final;
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn finish(&mut self) -> Result<PointsSegments, OverlayError> {
+        self.stage = EpsStage::Done;
+        let eps_i = (self.i_ + 1).saturating_sub(self.k_ as u32);
+        let eps = self.d / (1u64 << eps_i.min(63)) as f64;
+        match lines_eps_to_points_segments(&self.lines, eps) {
+            Some((points, segments_points, segments_edges)) => {
+                Ok(PointsSegments { points, segments_points, segments_edges, eps_i })
+            }
+            None => Err(OverlayError::Unstable),
+        }
     }
 }
 
