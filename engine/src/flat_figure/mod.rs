@@ -24,9 +24,11 @@
 //!
 //! Las posiciones `(x, y)` son las del overlay (las del estado plano plegado); solo cambia `z`.
 
+pub mod thickness;
 pub mod triangulate;
 pub mod zfield;
 
+pub use thickness::paper_thickness;
 pub use zfield::{
     build_flat_figure, build_flat_figure_with, FigureNode, FigureOptions, FigureStats,
     FigureTriangle, FlatFigure, PaperRef, ZFieldError, ZNote,
