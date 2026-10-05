@@ -113,10 +113,17 @@ pub struct SolvedLayers {
     pub solution: ComponentSolutions,
     pub stats: LayerStats,
     graph: OverlayGraph,
+    input: FlatInput,
     bf: Vec<u64>,
 }
 
 impl SolvedLayers {
+    /// La entrada sobre la que se resolvió: el patrón YA convexificado y desarrollado (puede
+    /// tener más aristas y caras que el original). Es la que casa con [`SolvedLayers::graph`].
+    pub fn input(&self) -> &FlatInput {
+        &self.input
+    }
+
     /// El grafo de solapamiento del estado.
     pub fn graph(&self) -> &OverlayGraph {
         &self.graph
@@ -503,6 +510,7 @@ impl FlatLayerJob {
             solution,
             stats,
             graph,
+            input: self.input.clone(),
             bf: problem.bf,
         })))
     }

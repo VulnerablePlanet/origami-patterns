@@ -120,89 +120,94 @@ fn split_sides(t: SideTri, out: &mut Vec<[usize; 3]>) {
 
 /// Triangula un lazo simple y antihorario. No añade nada si, quitados los colineales, no queda
 /// polígono (una astilla dentro de `eps`).
+///
+/// Los colineales se quitan DURANTE el recorte, no solo al principio: al cortar una oreja, un
+/// vértice puede quedar entre sus nuevos vecinos sobre una recta (un triángulo de área casi 0
+/// que Möller trata como coplanar). Sus puntos pasan al lado que ahora lo atraviesa y el
+/// abanico del último paso los reparte, así que la malla sigue siendo conforme.
 fn triangulate_loop(
     points: &[Pt],
     lp: &[usize],
     eps: f64,
     out: &mut Vec<[usize; 3]>,
 ) -> Result<(), TriangulationError> {
-    // 1. Quitar los colineales, acumulando sus puntos en el lado que pasa a ser de sus vecinos.
-    let mut idx: Vec<usize> = lp.to_vec();
-    let mut between: Vec<Vec<usize>> = vec![Vec::new(); idx.len()];
+    let idx: Vec<usize> = lp.to_vec();
+    // `bd[i]`: puntos colineales entre el vértice `i` y su siguiente en el anillo.
+    let mut bd: Vec<Vec<usize>> = vec![Vec::new(); idx.len()];
+    let mut ring: Vec<usize> = (0..idx.len()).collect(); // posiciones en `idx`
+    let pt = |i: usize| points[idx[i]];
     loop {
-        let mut changed = false;
+        // 1. Quitar los colineales, acumulando sus puntos en el lado que pasa a ser de sus vecinos.
         let mut k = 0;
-        while idx.len() >= 3 && k < idx.len() {
-            let n = idx.len();
-            if collinear_between(points, idx[(k + n - 1) % n], idx[k], idx[(k + 1) % n], eps) {
-                let q = idx.remove(k);
-                let after = between.remove(k);
-                let prev = if k == 0 { between.len() - 1 } else { k - 1 };
-                between[prev].push(q);
-                between[prev].extend(after);
-                changed = true;
+        while ring.len() >= 3 && k < ring.len() {
+            let m = ring.len();
+            let (pi, qi, ni) = (ring[(k + m - 1) % m], ring[k], ring[(k + 1) % m]);
+            if collinear_between(points, idx[pi], idx[qi], idx[ni], eps) {
+                let after = std::mem::take(&mut bd[qi]);
+                bd[pi].push(idx[qi]);
+                bd[pi].extend(after);
+                ring.remove(k);
+                k = k.saturating_sub(1);
             } else {
                 k += 1;
             }
         }
-        if !changed {
-            break;
-        }
-    }
-    let n0 = idx.len();
-    if n0 < 3 {
-        return Ok(());
-    }
-
-    // 2. Recorte de orejas sobre los vértices que quedan.
-    let mut ring: Vec<usize> = (0..n0).collect(); // posiciones en `idx`
-    let mut tris: Vec<[usize; 3]> = Vec::with_capacity(n0 - 2); // posiciones en `idx`
-    while ring.len() > 3 {
         let m = ring.len();
-        let mut found = None;
-        for k in 0..m {
-            let (a, b, c) = (ring[(k + m - 1) % m], ring[k], ring[(k + 1) % m]);
-            let (pa, pb, pc) = (points[idx[a]], points[idx[b]], points[idx[c]]);
-            if cross(pa, pb, pc) <= 0.0 {
-                continue;
-            }
-            let blocked = ring.iter().any(|&r| {
-                if r == a || r == b || r == c {
-                    return false;
-                }
-                let p = points[idx[r]];
-                cross(pa, pb, p) >= 0.0 && cross(pb, pc, p) >= 0.0 && cross(pc, pa, p) >= 0.0
-            });
-            if !blocked {
-                found = Some(k);
-                break;
-            }
+        if m < 3 {
+            return Ok(());
         }
-        let k = found.ok_or(TriangulationError::NoEar)?;
-        tris.push([ring[(k + m - 1) % m], ring[k], ring[(k + 1) % m]]);
-        ring.remove(k);
-    }
-    let t = [ring[0], ring[1], ring[2]];
-    if cross(points[idx[t[0]]], points[idx[t[1]]], points[idx[t[2]]]) > 0.0 {
-        tris.push(t);
-    }
-
-    // 3. Repartir los puntos colineales de los lados originales (`pos -> pos + 1`).
-    for t in tris {
-        let side = |u: usize, v: usize| -> Vec<usize> {
-            if v == (u + 1) % n0 {
-                between[u].clone()
-            } else {
-                Vec::new()
+        if m == 3 {
+            let (a, b, c) = (ring[0], ring[1], ring[2]);
+            if cross(pt(a), pt(b), pt(c)) > 0.0 {
+                let st = SideTri {
+                    v: [idx[a], idx[b], idx[c]],
+                    pts: [bd[a].clone(), bd[b].clone(), bd[c].clone()],
+                };
+                split_sides(st, out);
             }
+            return Ok(());
+        }
+        // 2. Primera oreja: convexa y sin otro vértice dentro. Un vértice a menos de `eps` del
+        // borde de la oreja cuenta como dentro (el redondeo de un punto que está EXACTAMENTE en la
+        // diagonal lo deja a un lado u otro: cortar esa oreja deja un polígono que se toca a sí
+        // mismo y acaba en triángulos de área 0). Si así no hay ninguna, se prueba sin margen.
+        let find_ear = |margin: f64| -> Option<usize> {
+            for k in 0..m {
+                let (a, b, c) = (ring[(k + m - 1) % m], ring[k], ring[(k + 1) % m]);
+                let (pa, pb, pc) = (pt(a), pt(b), pt(c));
+                if cross(pa, pb, pc) <= 0.0 {
+                    continue;
+                }
+                let side = |u: Pt, v: Pt, p: Pt| -> bool {
+                    let len =
+                        ((v[0] - u[0]) * (v[0] - u[0]) + (v[1] - u[1]) * (v[1] - u[1])).sqrt();
+                    cross(u, v, p) >= -margin * len
+                };
+                let blocked = ring.iter().any(|&r| {
+                    if r == a || r == b || r == c {
+                        return false;
+                    }
+                    let p = pt(r);
+                    side(pa, pb, p) && side(pb, pc, p) && side(pc, pa, p)
+                });
+                if !blocked {
+                    return Some(k);
+                }
+            }
+            None
         };
+        let found = find_ear(eps).or_else(|| find_ear(0.0));
+        let k = found.ok_or(TriangulationError::NoEar)?;
+        let (a, b, c) = (ring[(k + m - 1) % m], ring[k], ring[(k + 1) % m]);
+        // El lado `c -> a` es una diagonal: sin puntos.
         let st = SideTri {
-            v: [idx[t[0]], idx[t[1]], idx[t[2]]],
-            pts: [side(t[0], t[1]), side(t[1], t[2]), side(t[2], t[0])],
+            v: [idx[a], idx[b], idx[c]],
+            pts: [bd[a].clone(), bd[b].clone(), Vec::new()],
         };
         split_sides(st, out);
+        bd[a].clear();
+        ring.remove(k);
     }
-    Ok(())
 }
 
 /// Triangula la celda `cycle` (puntos del overlay, en el orden del recorrido de su borde).

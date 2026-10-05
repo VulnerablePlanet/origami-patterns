@@ -11,13 +11,11 @@
 use editor_core::generators;
 use engine::ccd::{self_intersects, CollisionMesh};
 use engine::cp::CreasePattern;
-use engine::flat_diagnosis::flat_frame;
 use engine::flat_figure::{
     build_flat_figure, build_flat_figure_with, FigureOptions, FlatFigure, ZNote,
 };
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::flat_layers::state::LayerState;
-use engine::flat_layers::FlatInput;
 use engine::physics::contact_thickness_for;
 use nalgebra::Point3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -54,9 +52,6 @@ struct Outcome {
 
 fn figure_of(cp: &CreasePattern) -> Result<Outcome, String> {
     let t0 = Instant::now();
-    let frame =
-        flat_frame(cp, 1e-7).map_err(|d| format!("NotFlat ({} hallazgos)", d.issues.len()))?;
-    let input = FlatInput::from_cp(cp, &frame);
     let solved = match solve_flat_layers(cp, &LayerParams::default()) {
         Ok(FlatLayers::Solved(s)) => s,
         Ok(FlatLayers::Unsatisfiable(u)) => return Err(format!("Unsatisfiable {u:?}")),
@@ -65,7 +60,7 @@ fn figure_of(cp: &CreasePattern) -> Result<Outcome, String> {
     };
     let t1 = Instant::now();
     let thickness = contact_thickness_for(paper_side(cp));
-    let fig = build_flat_figure(&input, solved.graph(), &solved.state, thickness)
+    let fig = build_flat_figure(solved.input(), solved.graph(), &solved.state, thickness)
         .map_err(|e| format!("sin figura: {e:?}").chars().take(120).collect::<String>())?;
     Ok(Outcome {
         fig,
@@ -226,21 +221,19 @@ fn los_patrones_generados_dan_figura_sin_atravesarse() {
 fn sin_steiner_las_capas_del_waterbomb_quedan_coplanares_y_con_steiner_no() {
     for n in [3usize, 5] {
         let cp = cp_of(generators::waterbomb(n, 1.0), "waterbomb");
-        let frame = flat_frame(&cp, 1e-7).expect("plano");
-        let input = FlatInput::from_cp(&cp, &frame);
         let Ok(FlatLayers::Solved(s)) = solve_flat_layers(&cp, &LayerParams::default()) else {
             panic!("waterbomb {n} debia resolverse")
         };
         let thickness = contact_thickness_for(paper_side(&cp));
         let plain = build_flat_figure_with(
-            &input,
+            s.input(),
             s.graph(),
             &s.state,
             FigureOptions { thickness, steiner: false },
         )
         .expect("figura sin Steiner");
         assert!(strata_violations(&plain, &s.state) > 0, "waterbomb {n}: sin Steiner debia fallar");
-        let full = build_flat_figure(&input, s.graph(), &s.state, thickness).expect("figura");
+        let full = build_flat_figure(s.input(), s.graph(), &s.state, thickness).expect("figura");
         assert!(full.stats.steiner > 0);
         assert_eq!(strata_violations(&full, &s.state), 0);
         let (mesh, pos) = mesh_of(&full);

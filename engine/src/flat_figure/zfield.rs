@@ -48,7 +48,11 @@ pub enum ZNote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZFieldError {
     /// Entradas incoherentes entre sí (pilas, celdas, caras, índices).
-    BadInput,
+    BadInput(&'static str),
+    /// La pila de una celda no tiene las caras de la celda (estado de otro patrón).
+    StackMismatch { cell: usize },
+    /// Una cara de la pila no tiene nodo en una esquina de su celda.
+    MissingNode { cell: usize, face: usize },
     /// El grosor no es un número finito positivo.
     BadThickness,
     /// Un vértice del patrón no tiene punto en el overlay.
@@ -222,7 +226,7 @@ pub fn build_flat_figure_with(
                 let f = f as usize;
                 match (node_of(a, f), node_of(b, f), node_of(d, f)) {
                     (Some(x), Some(y), Some(z)) => corner.push([x, y, z]),
-                    _ => return Err(ZFieldError::BadInput),
+                    _ => return Err(ZFieldError::MissingNode { cell: c, face: f }),
                 }
             }
             let heights: Vec<[u32; 3]> =
@@ -307,7 +311,9 @@ impl<'a> Context<'a> {
             || graph.faces_edges.len() != nf
             || graph.segments_edges.len() != graph.segments_points.len()
         {
-            return Err(ZFieldError::BadInput);
+            return Err(ZFieldError::BadInput(
+                "tamanos incoherentes entre pilas, celdas, aristas y caras",
+            ));
         }
         if input.edges.iter().any(|e| e[0] >= nv || e[1] >= nv)
             || input.faces.iter().any(|f| f.iter().any(|&v| v >= nv))
@@ -319,7 +325,9 @@ impl<'a> Context<'a> {
                 .any(|s| s[0] >= graph.points.len() || s[1] >= graph.points.len())
             || graph.cells_points.iter().any(|c| c.iter().any(|&p| p >= graph.points.len()))
         {
-            return Err(ZFieldError::BadInput);
+            return Err(ZFieldError::BadInput(
+                "indices fuera de rango en el patron o en el overlay",
+            ));
         }
         // Cada pila contiene exactamente las caras de su celda.
         for (c, stack) in state.stacks.iter().enumerate() {
@@ -328,7 +336,7 @@ impl<'a> Context<'a> {
             a.sort_unstable();
             b.sort_unstable();
             if a != b || a.iter().any(|&f| f >= nf) {
-                return Err(ZFieldError::BadInput);
+                return Err(ZFieldError::StackMismatch { cell: c });
             }
         }
         // `eps` del overlay: d / 2^eps_i con d el segmento más corto del estado plegado.
@@ -336,7 +344,7 @@ impl<'a> Context<'a> {
             input.edges.iter().map(|e| [input.positions[e[0]], input.positions[e[1]]]).collect();
         let d = min_line_length(&lines);
         if !(d.is_finite() && d > 0.0) {
-            return Err(ZFieldError::BadInput);
+            return Err(ZFieldError::BadInput("no hay un segmento mas corto finito y positivo"));
         }
         let mut eps = d;
         for _ in 0..graph.eps_i {
@@ -347,7 +355,7 @@ impl<'a> Context<'a> {
         for (s, es) in graph.segments_edges.iter().enumerate() {
             for &e in es {
                 if e >= ne {
-                    return Err(ZFieldError::BadInput);
+                    return Err(ZFieldError::BadInput("una arista de un segmento no existe"));
                 }
                 edge_points[e].extend_from_slice(&graph.segments_points[s]);
             }

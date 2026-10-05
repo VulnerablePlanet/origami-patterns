@@ -267,3 +267,47 @@ fn square_dir(t: f64) -> (f64, f64) {
         (-1.0 + 2.0 * (t - 3.0), -1.0)
     }
 }
+
+#[test]
+fn una_oreja_que_queda_colineal_tras_un_recorte_se_reparte_sin_triangulos_de_area_cero() {
+    // Celda real (instagram/295): al cortar p8 el vértice 1 queda entre 0 y 2 sobre una recta
+    // y la oreja (0, 1, 2) tenía área ~1e-17: Möller la trata como coplanar entre capas.
+    let p = [
+        [0.5000000000000001, 0.2783121635129695],
+        [0.5089745962155605, 0.2834936490538912],
+        [0.5535254037844397, 0.30921506979639896],
+        [0.49999999999999967, 0.4019237886466881],
+        [0.5000000000000002, 0.2886751345948128],
+        [0.5179491924311205, 0.2679491924311258],
+    ];
+    let cycle = [5, 1, 2, 3, 4, 0];
+    let t = triangulate_cell(&p, &cycle, 0.0075).expect("triangula");
+    for tri in &t {
+        let (a, b, c) = (p[tri[0]], p[tri[1]], p[tri[2]]);
+        let a2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert!(a2 > 1e-6, "triangulo casi degenerado {tri:?}: {a2}");
+    }
+    let counts = edge_counts(&t);
+    let boundary: Vec<(usize, usize)> =
+        counts.iter().filter(|(_, &n)| n == 1).map(|(&e, _)| e).collect();
+    assert_eq!(boundary, expected_boundary(&cycle));
+}
+
+#[test]
+fn un_vertice_exactamente_sobre_la_diagonal_de_una_oreja_no_deja_triangulos_degenerados() {
+    // Celda real (instagram/267): p12 esta sobre la diagonal p11-p15; cortar primero la oreja
+    // (p11, p0, p15) dejaba un poligono que se toca a si mismo.
+    let p = [
+        [0.5, 0.20710678118657255],
+        [0.49999999999999967, 0.3786796564403766],
+        [0.4696699141100914, 0.36611652351683577],
+        [0.4644660940672642, 0.3786796564403778],
+        [0.43933982822018064, 0.3535533905932939],
+    ];
+    let cycle = [0, 1, 2, 3, 4];
+    let t = triangulate_cell(&p, &cycle, 0.0075).expect("triangula");
+    for tri in &t {
+        assert!(area2(&p, *tri) > 1e-6, "triangulo casi degenerado {tri:?}");
+    }
+    check(&p, &cycle, &t, 1e-6);
+}

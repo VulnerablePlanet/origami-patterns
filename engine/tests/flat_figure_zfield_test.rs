@@ -535,7 +535,7 @@ fn entradas_malas_son_errores_tipados_nunca_panico() {
     let other = built(&z_fold());
     assert_eq!(
         build_flat_figure(&b.input, &b.graph, &other.state, b.thickness).unwrap_err(),
-        ZFieldError::BadInput
+        ZFieldError::StackMismatch { cell: 0 }
     );
     // Posiciones de vértices que faltan.
     let mut short = b.input.clone();
@@ -567,4 +567,32 @@ fn la_malla_de_colision_de_triangulos_dados_detecta_el_cruce_y_deja_pasar_lo_sep
     // Un índice fuera de rango descarta el triángulo en vez de entrar en pánico.
     let bad = CollisionMesh::from_triangles(vec![[0, 1, 9]], &flat);
     assert!(bad.triangles.is_empty());
+}
+
+#[test]
+fn un_patron_con_una_cara_concava_usa_la_entrada_del_job_ya_convexificada() {
+    // Papel en L (una sola cara concava): el job la parte con una diagonal plana, y la entrada
+    // de la figura es ESA (`SolvedLayers::input`), no la del patron original.
+    let vertices = vec![
+        vertex(0.0, 0.0, true),
+        vertex(2.0, 0.0, true),
+        vertex(2.0, 1.0, true),
+        vertex(1.0, 1.0, true),
+        vertex(1.0, 2.0, true),
+        vertex(0.0, 2.0, true),
+    ];
+    let creases: Vec<Crease> = (0..6).map(|i| crease(i, (i + 1) % 6, Border)).collect();
+    let cp = CreasePattern { vertices, creases, faces: vec![Face { vertices: (0..6).collect() }] };
+    let FlatLayers::Solved(s) = solve_flat_layers(&cp, &LayerParams::default()).expect("capas")
+    else {
+        panic!("debia resolverse")
+    };
+    assert_eq!(s.input().faces.len(), 2, "la cara concava se parte en dos");
+    let thickness = contact_thickness_for(2.0);
+    let fig = build_flat_figure(s.input(), s.graph(), &s.state, thickness).expect("figura");
+    assert!(!fig.triangles.is_empty());
+    // Con la entrada del patron SIN convexificar no encaja con el overlay: error, no panico.
+    let frame = flat_frame(&cp, 1e-7).expect("plano");
+    let raw = FlatInput::from_cp(&cp, &frame);
+    assert!(build_flat_figure(&raw, s.graph(), &s.state, thickness).is_err());
 }
