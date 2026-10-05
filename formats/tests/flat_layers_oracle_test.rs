@@ -29,10 +29,14 @@ use engine::flat_layers::constraints::{
     build_constraints, count_transitivity, taco_tortilla_components, ConstraintCounts,
     ConstraintType,
 };
+use engine::flat_layers::job::{
+    FlatLayerJob, FlatLayers, JobStatus, LayerParams, Unsatisfiability,
+};
 use engine::flat_layers::math::Pt;
 use engine::flat_layers::solver::{
     marks_of_cp, prepare, seed_assignment, EdgeMark, LayerProblem, PrepareError,
 };
+use engine::flat_layers::state::LayerState;
 use engine::flat_layers::variables::variables_of;
 use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph, OverlayStats};
 use std::path::PathBuf;
@@ -297,6 +301,97 @@ fn la_preparacion_de_los_generados_coincide_con_flat_folder() {
     }
 }
 
+// ----------------------------------------------------------- búsqueda y estado (F1-D)
+
+/// Estados por componente que se buscan como máximo: `FF_SOLVE_LIM` (20 por defecto, el mismo
+/// que usa `ff_solve_dump.mjs`).
+fn solve_lim() -> usize {
+    std::env::var("FF_SOLVE_LIM").ok().and_then(|v| v.parse().ok()).unwrap_or(20)
+}
+
+fn params_for(max_states: usize) -> LayerParams {
+    LayerParams { max_states, ..LayerParams::default() }
+}
+
+/// FNV-1a de 32 bits sobre las pilas por celda, con las celdas ordenadas como listas (no
+/// depende de la numeración): la misma huella que escribe `ff_solve_dump.mjs`.
+fn state_digest(state: &LayerState) -> String {
+    let mut cells: Vec<&Vec<u32>> = state.stacks.iter().collect();
+    cells.sort();
+    let mut h: u32 = 2166136261;
+    let mut mix = |x: u32| h = (h ^ x).wrapping_mul(16777619);
+    for stack in cells {
+        mix(stack.len() as u32 + 0x10000);
+        for &f in stack {
+            mix(f + 1);
+        }
+    }
+    format!("{h:08x}")
+}
+
+/// La línea (sin el nombre) que escribe `ff_solve_dump.mjs`:
+///   `OK \t |n0|n1|...| \t huella` · `UNSAT` · `UNSATC \t componente` · `ERR`
+fn solve_line(mut job: FlatLayerJob) -> String {
+    while job.step(u64::MAX) != JobStatus::Done {}
+    match job.into_result() {
+        Some(Ok(FlatLayers::Solved(s))) => {
+            let counts: Vec<String> = s.solution.counts().iter().map(usize::to_string).collect();
+            format!("OK\t|{}|\t{}", counts.join("|"), state_digest(&s.state))
+        }
+        Some(Ok(FlatLayers::Unsatisfiable(Unsatisfiability::Constraint(_)))) => "UNSAT".to_string(),
+        Some(Ok(FlatLayers::Unsatisfiable(Unsatisfiability::Component { component, .. }))) => {
+            format!("UNSATC\t{component}")
+        }
+        Some(Ok(FlatLayers::TooHard { .. })) | Some(Err(_)) | None => "ERR".to_string(),
+    }
+}
+
+fn solve_line_of_cp(cp: &CreasePattern, max_states: usize) -> String {
+    let frame = flat_frame(cp, 1e-7).unwrap_or_else(|d| panic!("sin frame: {:?}", d.issues));
+    let input = FlatInput::from_cp(cp, &frame);
+    let job = FlatLayerJob::from_input(
+        input.clone(),
+        marks_of_cp(cp),
+        frame.face_flipped.clone(),
+        params_for(max_states),
+    );
+    solve_line(job)
+}
+
+#[test]
+fn la_busqueda_y_el_primer_estado_de_los_generados_coinciden_con_flat_folder() {
+    // Cifras del JS de Flat-Folder (commit d500048, `ff_solve_dump.mjs`, lim 20) sobre el FOLD
+    // exportado del MISMO patrón: soluciones por componente y huella del primer estado
+    // (independiente de la numeración de celdas y de la isometría del desarrollo).
+    let cases: [(&str, CreasePattern, &str); 6] = [
+        ("acordeón", cp_of(generators::accordion(4, 2, 3, 1.0), "acordeón"), "OK\t|1|\t73c96d53"),
+        (
+            "miura 4x4",
+            cp_of(generators::miura(4, 4, 0.9, 0.6, 0.5), "miura 4x4"),
+            "OK\t|1|\t419397bd",
+        ),
+        (
+            "miura beta 1.2",
+            cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+            "UNSAT",
+        ),
+        ("tree_star 5", cp_of(generators::tree_star(5, 1.0), "tree_star 5"), "OK\t|1|\t4fb61eee"),
+        (
+            "waterbomb 3",
+            cp_of(generators::waterbomb(3, 1.0), "waterbomb 3"),
+            "OK\t|1|20|\t346f095d",
+        ),
+        (
+            "waterbomb 5",
+            cp_of(generators::waterbomb(5, 1.0), "waterbomb 5"),
+            "OK\t|1|20|\t96092ca1",
+        ),
+    ];
+    for (what, cp, expected) in cases {
+        assert_eq!(solve_line_of_cp(&cp, 20), expected, "{what}");
+    }
+}
+
 // ------------------------------------------------------------------ ejemplos locales
 
 fn examples_dir() -> Option<PathBuf> {
@@ -549,6 +644,8 @@ struct SetReport {
     constraint_errors: Vec<String>,
     /// Líneas `conjunto/archivo`, un tabulador y `OK|UNSAT|ERR ...` de la preparación del solver (F1-C).
     prepare_lines: Vec<String>,
+    /// Líneas `conjunto/archivo \t OK|UNSAT|UNSATC|ERR ...` de la búsqueda y el estado (F1-D).
+    solve_lines: Vec<String>,
 }
 
 /// Tope de caras para medir restricciones en el oráculo (la transitividad crece como F^3):
@@ -660,6 +757,13 @@ fn run_set(root: &std::path::Path, set: &str) -> SetReport {
         if input.faces.len() <= max_faces() {
             let line = prepare_line(&graph, &raw_marks(&raw), &ff_flipped);
             rep.prepare_lines.push(format!("{set}/{name}	{line}"));
+            let line = solve_line(FlatLayerJob::from_input(
+                input.clone(),
+                raw_marks(&raw),
+                ff_flipped.clone(),
+                params_for(solve_lim()),
+            ));
+            rep.solve_lines.push(format!("{set}/{name}\t{line}"));
         }
         let counts_match =
             (st.vertices, st.edges, st.faces) == (row.vertices, row.edges, row.faces);
@@ -728,6 +832,7 @@ fn flat_layers_csv_oracle() {
         total.csv_reduced_differs += r.csv_reduced_differs;
         total.constraint_errors.extend(r.constraint_errors);
         total.prepare_lines.extend(r.prepare_lines);
+        total.solve_lines.extend(r.solve_lines);
     }
     assert!(
         total.compared >= 20,
@@ -852,6 +957,35 @@ fn flat_layers_csv_oracle() {
         _ => eprintln!(
             "SALTADO el contraste exacto con el JS: FF_PREPARE_ORACLE no apunta a un TSV \
              (genéralo con engine/tests/oracle/ff_prepare_dump.mjs)"
+        ),
+    }
+    // Búsqueda y estado (lote F1-D): componentes resueltas, estados hallados por componente
+    // (hasta `FF_SOLVE_LIM`, 20 por defecto) y huella del PRIMER estado, contra el JS
+    // (`FF_SOLVE_ORACLE`, TSV de `engine/tests/oracle/ff_solve_dump.mjs`).
+    let ok = total.solve_lines.iter().filter(|l| l.contains("\tOK\t")).count();
+    let unsat = total.solve_lines.iter().filter(|l| l.contains("\tUNSAT")).count();
+    eprintln!(
+        "búsqueda: {} ejemplos (<= {} caras, lim {}): {ok} con estado, {unsat} insatisfacibles",
+        total.solve_lines.len(),
+        max_faces(),
+        solve_lim()
+    );
+    match std::env::var_os("FF_SOLVE_ORACLE").map(PathBuf::from) {
+        Some(p) if p.is_file() => {
+            let bad = compare_with_js(&total.solve_lines, &p);
+            for b in bad.iter().take(20) {
+                eprintln!("  DISCREPANCIA CON EL JS: {b}");
+            }
+            assert!(bad.is_empty(), "{} discrepancias con el JS de Flat-Folder", bad.len());
+            eprintln!(
+                "JS de Flat-Folder: {} de {} ejemplos con los mismos estados y el mismo primer estado",
+                total.solve_lines.len(),
+                total.solve_lines.len()
+            );
+        }
+        _ => eprintln!(
+            "SALTADO el contraste exacto con el JS: FF_SOLVE_ORACLE no apunta a un TSV \
+             (genéralo con engine/tests/oracle/ff_solve_dump.mjs)"
         ),
     }
 }
