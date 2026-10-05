@@ -59,6 +59,12 @@ pub enum ZFieldError {
     MissingVertexPoint { vertex: usize },
     /// Una celda no se triangula.
     Triangulation { cell: usize, error: TriangulationError },
+    /// Un pellizco que arrastra un punto INTERIOR de una cara ([`ZNote::InteriorContact`]) y la
+    /// figura resultante viola las capas o se atraviesa: no hay figura (nunca se inventa una).
+    Pinch { point: usize, faces: Vec<usize> },
+    /// La figura construida no cumple el orden de capas o se atraviesa y ningún pellizco lo
+    /// explica: no hay figura. El texto dice qué comprobación falló.
+    ZInfeasible(&'static str),
 }
 
 /// Cifras de la construcción.

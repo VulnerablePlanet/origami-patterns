@@ -14,14 +14,14 @@ use engine::ccd::{self_intersects, CollisionMesh};
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::flat_diagnosis::flat_frame;
 use engine::flat_figure::{
-    build_flat_figure, build_flat_figure_with, FigureOptions, FlatFigure, PaperRef, ZFieldError,
+    build_flat_figure, build_flat_figure_with, paper_thickness, verify_strata, FigureOptions,
+    FlatFigure, PaperRef, ZFieldError,
 };
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::flat_layers::state::LayerState;
 use engine::flat_layers::FlatInput;
 use engine::physics::contact_thickness_for;
 use nalgebra::{Point2, Point3};
-use std::collections::BTreeMap;
 
 use CreaseAssignment::{Border, Mountain, Valley};
 
@@ -260,17 +260,6 @@ struct Built {
     thickness: f64,
 }
 
-fn paper_side(cp: &CreasePattern) -> f64 {
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for v in &cp.vertices {
-        lo[0] = lo[0].min(v.position.x);
-        lo[1] = lo[1].min(v.position.y);
-        hi[0] = hi[0].max(v.position.x);
-        hi[1] = hi[1].max(v.position.y);
-    }
-    (hi[0] - lo[0]).max(hi[1] - lo[1])
-}
-
 fn built(cp: &CreasePattern) -> Built {
     let frame = flat_frame(cp, 1e-7).unwrap_or_else(|d| panic!("sin frame: {:?}", d.issues));
     let input = FlatInput::from_cp(cp, &frame);
@@ -283,7 +272,7 @@ fn built(cp: &CreasePattern) -> Built {
         input,
         graph: s.graph().clone(),
         state: s.state.clone(),
-        thickness: contact_thickness_for(paper_side(cp)),
+        thickness: paper_thickness(cp),
     }
 }
 
@@ -299,42 +288,9 @@ fn mesh_of(fig: &FlatFigure) -> (CollisionMesh, Vec<Point3<f64>>) {
     (CollisionMesh::from_triangles(tris, &flat), pos)
 }
 
-/// Agrupa los triángulos que cubren el MISMO triángulo del plano (mismos tres puntos) y exige
-/// que, para cada pareja con orden de capas, el centroide de la de arriba esté MÁS ALTO.
+/// Violaciones del orden de capas, con la verificación de la biblioteca (`verify_strata`).
 fn strata_violations(fig: &FlatFigure, state: &LayerState) -> Vec<String> {
-    let pos = fig.positions_3d();
-    let mut groups: BTreeMap<[u32; 3], Vec<usize>> = BTreeMap::new();
-    for (i, t) in fig.triangles.iter().enumerate() {
-        let mut key = t.nodes.map(|n| fig.nodes[n as usize].point);
-        key.sort_unstable();
-        groups.entry(key).or_default().push(i);
-    }
-    let zc = |i: usize| -> f64 {
-        fig.triangles[i].nodes.iter().map(|&n| pos[n as usize].z).sum::<f64>() / 3.0
-    };
-    let mut bad = Vec::new();
-    for (key, members) in &groups {
-        for (a, &i) in members.iter().enumerate() {
-            for &j in &members[a + 1..] {
-                let (fi, fj) = (fig.triangles[i].face as usize, fig.triangles[j].face as usize);
-                match state.above(fi, fj) {
-                    Some(true) if zc(i) <= zc(j) => bad.push(format!(
-                        "{key:?}: cara {fi} sobre {fj} pero z {} <= {}",
-                        zc(i),
-                        zc(j)
-                    )),
-                    Some(false) if zc(j) <= zc(i) => bad.push(format!(
-                        "{key:?}: cara {fj} sobre {fi} pero z {} <= {}",
-                        zc(j),
-                        zc(i)
-                    )),
-                    None => bad.push(format!("{key:?}: caras {fi} y {fj} sin orden")),
-                    _ => {}
-                }
-            }
-        }
-    }
-    bad
+    verify_strata(fig, state).iter().map(|v| format!("{v:?}")).collect()
 }
 
 fn xy_area2(fig: &FlatFigure, t: &engine::flat_figure::FigureTriangle) -> f64 {

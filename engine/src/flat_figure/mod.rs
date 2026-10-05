@@ -26,9 +26,13 @@
 
 pub mod thickness;
 pub mod triangulate;
+pub mod verify;
 pub mod zfield;
 
 pub use thickness::paper_thickness;
+pub use verify::{
+    certify_figure, figure_self_intersects, verify_strata, StrataViolation, StrataViolationKind,
+};
 pub use zfield::{
     build_flat_figure, build_flat_figure_with, FigureNode, FigureOptions, FigureStats,
     FigureTriangle, FlatFigure, PaperRef, ZFieldError, ZNote,

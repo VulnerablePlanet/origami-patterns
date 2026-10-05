@@ -12,11 +12,11 @@ use editor_core::generators;
 use engine::ccd::{self_intersects, CollisionMesh};
 use engine::cp::CreasePattern;
 use engine::flat_figure::{
-    build_flat_figure, build_flat_figure_with, FigureOptions, FlatFigure, ZNote,
+    build_flat_figure, build_flat_figure_with, certify_figure, paper_thickness, verify_strata,
+    FigureOptions, FlatFigure, ZNote,
 };
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::flat_layers::state::LayerState;
-use engine::physics::contact_thickness_for;
 use nalgebra::Point3;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -29,17 +29,6 @@ fn cp_of(
     doc.unwrap_or_else(|e| panic!("{what}: {e}"))
         .to_crease_pattern()
         .unwrap_or_else(|e| panic!("{what} no planariza: {e}"))
-}
-
-fn paper_side(cp: &CreasePattern) -> f64 {
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for v in &cp.vertices {
-        lo[0] = lo[0].min(v.position.x);
-        lo[1] = lo[1].min(v.position.y);
-        hi[0] = hi[0].max(v.position.x);
-        hi[1] = hi[1].max(v.position.y);
-    }
-    (hi[0] - lo[0]).max(hi[1] - lo[1])
 }
 
 /// Capas y figura de un patrón. `Err` con el motivo si no hay figura.
@@ -59,7 +48,7 @@ fn figure_of(cp: &CreasePattern) -> Result<Outcome, String> {
         Err(e) => return Err(format!("{e:?}").chars().take(80).collect()),
     };
     let t1 = Instant::now();
-    let thickness = contact_thickness_for(paper_side(cp));
+    let thickness = paper_thickness(cp);
     let fig = build_flat_figure(solved.input(), solved.graph(), &solved.state, thickness)
         .map_err(|e| format!("sin figura: {e:?}").chars().take(120).collect::<String>())?;
     Ok(Outcome {
@@ -77,34 +66,9 @@ fn mesh_of(fig: &FlatFigure) -> (CollisionMesh, Vec<Point3<f64>>) {
     (CollisionMesh::from_triangles(tris, &flat), pos)
 }
 
-/// Violaciones del orden de capas entre triángulos que cubren el MISMO triángulo del plano
-/// (independiente de la construcción: lee solo la malla y el estado).
+/// Violaciones del orden de capas, con la verificación de la biblioteca (`verify_strata`).
 fn strata_violations(fig: &FlatFigure, state: &LayerState) -> usize {
-    let pos = fig.positions_3d();
-    let mut groups: BTreeMap<[u32; 3], Vec<usize>> = BTreeMap::new();
-    for (i, t) in fig.triangles.iter().enumerate() {
-        let mut key = t.nodes.map(|n| fig.nodes[n as usize].point);
-        key.sort_unstable();
-        groups.entry(key).or_default().push(i);
-    }
-    let zc = |i: usize| -> f64 {
-        fig.triangles[i].nodes.iter().map(|&n| pos[n as usize].z).sum::<f64>() / 3.0
-    };
-    let mut bad = 0;
-    for members in groups.values() {
-        for (a, &i) in members.iter().enumerate() {
-            for &j in &members[a + 1..] {
-                let (fi, fj) = (fig.triangles[i].face as usize, fig.triangles[j].face as usize);
-                match state.above(fi, fj) {
-                    Some(true) if zc(i) <= zc(j) => bad += 1,
-                    Some(false) if zc(j) <= zc(i) => bad += 1,
-                    None => bad += 1,
-                    _ => {}
-                }
-            }
-        }
-    }
-    bad
+    verify_strata(fig, state).len()
 }
 
 /// Pendientes `|Δz| / longitud horizontal` de las aristas de la malla (cada arista una vez).
@@ -189,6 +153,7 @@ fn report(name: &str, o: &Outcome, cp: &CreasePattern) -> String {
 fn assert_correct_figure(name: &str, cp: &CreasePattern, o: &Outcome) {
     let f = &o.fig;
     assert_eq!(strata_violations(f, &o.state), 0, "{name}: orden de capas violado");
+    assert_eq!(certify_figure(f, &o.state), Ok(()), "{name}: la figura no se certifica");
     let (mesh, pos) = mesh_of(f);
     assert!(!self_intersects(&mesh, &pos), "{name}: la figura se autointersecta");
     for v in 0..cp.vertices.len() {
@@ -224,7 +189,7 @@ fn sin_steiner_las_capas_del_waterbomb_quedan_coplanares_y_con_steiner_no() {
         let Ok(FlatLayers::Solved(s)) = solve_flat_layers(&cp, &LayerParams::default()) else {
             panic!("waterbomb {n} debia resolverse")
         };
-        let thickness = contact_thickness_for(paper_side(&cp));
+        let thickness = paper_thickness(&cp);
         let plain = build_flat_figure_with(
             s.input(),
             s.graph(),
