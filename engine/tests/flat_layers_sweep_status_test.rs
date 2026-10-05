@@ -84,7 +84,15 @@ fn el_estado_del_barrido_coincide_con_el_modelo_ingenuo() {
         };
         match rng.next() % 6 {
             0 | 1 => {
-                // insertar una recta nueva que pasa por (px, y)
+                // Insertar una recta nueva que pasa por (px, y). Se evita crear dos rectas
+                // a menos de 2·EPS: la equivalencia de una sonda con DOS elementos no es
+                // transitiva y el resultado dependería de la forma del árbol (justo lo que
+                // reproduce el port; aquí se compara contra un modelo de orden coherente).
+                let near =
+                    model.items.iter().any(|&e| (px - x_at(a[e as usize], y)).abs() < 2.0 * EPS);
+                if near && model.find(&a, px, y).is_none() {
+                    continue;
+                }
                 let id = a.len() as u32;
                 a.push(px / (1.0 + K * y));
                 let got = st.insert(id, cmp(&a));
@@ -129,7 +137,8 @@ fn el_estado_del_barrido_coincide_con_el_modelo_ingenuo() {
                 checked[4] += 1;
             }
         }
-        assert_eq!(st.as_slice(), model.items.as_slice(), "contenido en el paso {step}");
+        assert_eq!(st.to_vec(), model.items, "contenido en el paso {step}");
+        assert!(st.is_balanced(), "el árbol dejó de ser AVL en el paso {step}");
         assert_eq!(st.len(), model.items.len());
     }
     assert!(checked.iter().take(5).all(|&n| n > 500), "cobertura de operaciones: {checked:?}");
@@ -150,4 +159,60 @@ fn vacio_y_un_elemento() {
     assert_eq!(st.prev(|_| 1), Some(7));
     assert_eq!(st.remove_prev(|_| 1), Some(7));
     assert!(st.is_empty());
+}
+
+/// FIDELIDAD al AVL de Flat-Folder con un comparador INCOHERENTE (la equivalencia con
+/// tolerancia no es transitiva): el resultado depende de la forma del árbol, así que solo
+/// un port fiel (rotaciones, intercambio de contenidos al borrar, nodos libres) da lo mismo.
+///
+/// La secuencia (LCG de 32 bits, 6000 operaciones) y el resumen FNV-1a de TODOS los
+/// resultados y del recorrido final salen del JS de Flat-Folder (`avl.js`, commit d500048)
+/// con el mismo generador: ver `engine/tests/oracle/avl_digest.mjs`. (El primer intento, una
+/// lista ordenada con búsqueda binaria, daba otro `eps_i` en 3 de los 741 ejemplos de
+/// Flat-Folder: por eso el estado del barrido es un AVL.)
+#[test]
+fn el_avl_es_fiel_al_de_flat_folder_con_un_comparador_incoherente() {
+    const EPS: f64 = 0.7;
+    let comp = |x: u32, e: u32| -> i32 {
+        if ((x as f64 - e as f64).abs() / 10.0) < EPS {
+            0
+        } else if x < e {
+            -1
+        } else {
+            1
+        }
+    };
+    let mut st = SweepStatus::<u32>::new();
+    let mut lcg: u32 = 12345;
+    let mut next = || {
+        lcg = lcg.wrapping_mul(1664525).wrapping_add(1013904223);
+        lcg
+    };
+    let (mut h, prime) = (0xcbf29ce484222325u64, 0x100000001b3u64);
+    let mut feed = |v: Option<u32>| {
+        h = (h ^ v.map_or(0, |v| v as u64 + 1)).wrapping_mul(prime);
+    };
+    for step in 0..6000 {
+        let r = next();
+        let x = (r >> 8) % 1000;
+        let op = (r >> 4) % 6;
+        let cmp = |e: &u32| comp(x, *e);
+        let res = match op {
+            0 | 1 => st.insert(x, cmp),
+            2 => st.next(cmp),
+            3 => st.prev(cmp),
+            4 => st.remove_next(cmp),
+            _ if step % 2 == 0 => st.remove(cmp),
+            _ => st.remove_prev(cmp),
+        };
+        feed(res);
+        assert!(st.is_balanced(), "el árbol dejó de ser AVL en el paso {step}");
+    }
+    let inorder = st.to_vec();
+    for &v in &inorder {
+        feed(Some(v));
+    }
+    assert_eq!(st.len(), 15);
+    assert_eq!(&inorder[..8], &[6, 209, 257, 269, 299, 320, 366, 425]);
+    assert_eq!(h, 2076701277061005444u64);
 }
