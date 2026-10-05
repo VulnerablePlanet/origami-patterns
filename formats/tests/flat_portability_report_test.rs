@@ -13,6 +13,7 @@
 use editor_core::generators;
 use engine::cp::CreasePattern;
 use engine::flat_diagnosis::{diagnose_flat, DiagnoseConfig};
+use engine::flat_figure::build_flat_figure;
 use engine::flat_layers::job::{FlatLayers, LayerParams};
 use engine::flat_layers::{build_overlay, FlatInput};
 use std::fmt::Write as _;
@@ -146,6 +147,7 @@ fn report_of(name: &str, cp: &CreasePattern, out: &mut String) {
                 h.0,
                 h2.0
             );
+            report_figure(name, cp, &s, out);
         }
         Ok(other) => {
             let text: String = format!("{other:?}").chars().take(200).collect();
@@ -168,5 +170,65 @@ fn flat_portability_report() {
     match std::env::var_os("FLAT_REPORT_OUT") {
         Some(path) => std::fs::write(path, out).expect("no se pudo escribir el informe"),
         None => eprintln!("{out}"),
+    }
+}
+
+/// La figura final (F2): alturas enteras, posiciones y triángulos, como bits.
+fn report_figure(
+    name: &str,
+    cp: &CreasePattern,
+    s: &engine::flat_layers::job::SolvedLayers,
+    out: &mut String,
+) {
+    let side = {
+        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+        for v in &cp.vertices {
+            lo = [lo[0].min(v.position.x), lo[1].min(v.position.y)];
+            hi = [hi[0].max(v.position.x), hi[1].max(v.position.y)];
+        }
+        (hi[0] - lo[0]).max(hi[1] - lo[1])
+    };
+    let thickness = engine::physics::contact_thickness_for(side);
+    match build_flat_figure(s.input(), s.graph(), &s.state, thickness) {
+        Ok(f) => {
+            let mut h = Fnv::new();
+            for n in &f.nodes {
+                h.mix(u64::from(n.point));
+                h.mix(u64::from(n.k));
+            }
+            let mut ht = Fnv::new();
+            for t in &f.triangles {
+                ht.mix(u64::from(t.face));
+                for &n in &t.nodes {
+                    ht.mix(u64::from(n));
+                }
+            }
+            let _ = writeln!(
+                out,
+                "figure {name} nodes={} tris={} steiner={} pinch={} maxk={} thickness={:016x}                  nodesdigest={:016x} trisdigest={:016x}",
+                f.nodes.len(),
+                f.triangles.len(),
+                f.stats.steiner,
+                f.stats.pinch_points,
+                f.stats.max_k,
+                f.thickness.to_bits(),
+                h.0,
+                ht.0
+            );
+            for (i, p) in f.points.iter().enumerate() {
+                let _ = writeln!(
+                    out,
+                    "fpoint {name} {i} {:016x} {:016x}",
+                    p[0].to_bits(),
+                    p[1].to_bits()
+                );
+            }
+            for (i, z) in f.positions_3d().iter().enumerate() {
+                let _ = writeln!(out, "fz {name} {i} {:016x}", z.z.to_bits());
+            }
+        }
+        Err(e) => {
+            let _ = writeln!(out, "figure {name} error {e:?}");
+        }
     }
 }

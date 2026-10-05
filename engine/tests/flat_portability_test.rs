@@ -135,6 +135,12 @@ fn los_modulos_protegidos_no_usan_funciones_prohibidas() {
         files.iter().any(|f| f.ends_with("flat_diagnosis.rs")),
         "la guardia debe cubrir flat_diagnosis.rs: {files:?}"
     );
+    for name in ["zfield.rs", "triangulate.rs"] {
+        assert!(
+            files.iter().any(|f| f.ends_with(name) && f.to_string_lossy().contains("flat_figure")),
+            "la guardia debe cubrir flat_figure/{name}: {files:?}"
+        );
+    }
     let mut failures = Vec::new();
     for f in &files {
         let src = std::fs::read_to_string(f).expect("lee el fuente");
