@@ -27,8 +27,12 @@ use engine::cp::CreasePattern;
 use engine::flat_diagnosis::flat_frame;
 use engine::flat_layers::constraints::{
     build_constraints, count_transitivity, taco_tortilla_components, ConstraintCounts,
+    ConstraintType,
 };
 use engine::flat_layers::math::Pt;
+use engine::flat_layers::solver::{
+    marks_of_cp, prepare, seed_assignment, EdgeMark, LayerProblem, PrepareError,
+};
 use engine::flat_layers::variables::variables_of;
 use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph, OverlayStats};
 use std::path::PathBuf;
@@ -175,6 +179,122 @@ fn los_demas_patrones_generados_coinciden_con_flat_folder() {
         &cp_of(generators::tree_star(5, 1.0), "tree_star 5"),
         [28, 9, 6, 0, 56, 50],
     );
+}
+
+// ------------------------------------------------------------- preparación del solver (F1-C)
+
+/// Las marcas M/V de las aristas de un FOLD crudo (`edges_assignment`).
+fn raw_marks(raw: &RawFold) -> Vec<EdgeMark> {
+    raw.ea
+        .iter()
+        .map(|a| match a.as_str() {
+            "M" => EdgeMark::Mountain,
+            "V" => EdgeMark::Valley,
+            _ => EdgeMark::Other,
+        })
+        .collect()
+}
+
+fn constraint_name(ty: ConstraintType) -> &'static str {
+    match ty {
+        ConstraintType::TacoTaco => "taco-taco",
+        ConstraintType::TacoTortilla => "taco-tortilla",
+        ConstraintType::TortillaTortilla => "tortilla-tortilla",
+        ConstraintType::Transitivity => "transitivity",
+    }
+}
+
+fn join_u32(v: &[u32]) -> String {
+    v.iter().map(u32::to_string).collect::<Vec<_>>().join(",")
+}
+
+/// La línea (sin el nombre) que escribe `engine/tests/oracle/ff_prepare_dump.mjs` para el
+/// resultado de `initial_assignment` + `get_components` del port:
+///   `OK \t variables \t taco-taco \t taco-tortilla \t tortilla-tortilla \t transitividad \t
+///   reducida \t componentes \t asignadas \t |tamaño|tamaño|...`
+///   `UNSAT \t tipo \t caras-de-la-restricción \t caras-en-conflicto`
+///   `ERR` si el port da un error de entrada (el JS lanza una excepción).
+fn prepare_line(g: &OverlayGraph, marks: &[EdgeMark], flipped: &[bool]) -> String {
+    let Ok(problem) = LayerProblem::build(g) else { return "ERR".to_string() };
+    let Ok(ba0) = seed_assignment(g, &problem, marks, flipped) else {
+        return "ERR".to_string();
+    };
+    match prepare(g, &problem, ba0) {
+        Ok(p) => {
+            let c = problem.constraints.counts();
+            let assigned = p.assignment.iter().filter(|&&a| a != 0).count();
+            let sizes: Vec<String> = p.components.iter().map(|c| c.len().to_string()).collect();
+            format!(
+                "OK\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t|{}|",
+                problem.bf.len(),
+                c.taco_taco,
+                c.taco_tortilla,
+                c.tortilla_tortilla,
+                p.trans.triples(),
+                p.trans.reduced_triples(),
+                p.components.len(),
+                assigned,
+                sizes.join("|")
+            )
+        }
+        Err(PrepareError::Unsatisfiable(u)) => format!(
+            "UNSAT\t{}\t{}\t{}",
+            constraint_name(u.constraint),
+            join_u32(&u.faces),
+            join_u32(&u.conflict_faces)
+        ),
+        Err(_) => "ERR".to_string(),
+    }
+}
+
+/// Un patrón generado: grafo con el estado plano de `flat_diagnosis`, marcas del CP.
+fn prepare_line_of_cp(cp: &CreasePattern) -> String {
+    let frame = flat_frame(cp, 1e-7).unwrap_or_else(|d| panic!("sin frame: {:?}", d.issues));
+    let input = FlatInput::from_cp(cp, &frame);
+    let graph = build_overlay(&input).unwrap_or_else(|e| panic!("sin overlay: {e:?}"));
+    prepare_line(&graph, &marks_of_cp(cp), &frame.face_flipped)
+}
+
+#[test]
+fn la_preparacion_de_los_generados_coincide_con_flat_folder() {
+    // Cifras del JS de Flat-Folder (commit d500048, `ff_prepare_dump.mjs`) sobre el FOLD
+    // exportado del MISMO patrón. Miura con beta 1.2 es el fixture mal asignado: FF dice
+    // «Unable to resolve taco-tortilla».
+    let cases: [(&str, CreasePattern, &str); 6] = [
+        (
+            "acordeón",
+            cp_of(generators::accordion(4, 2, 3, 1.0), "acordeón"),
+            "OK\t6\t1\t0\t0\t4\t4\t1\t6\t|6|",
+        ),
+        (
+            "miura 4x4",
+            cp_of(generators::miura(4, 4, 0.9, 0.6, 0.5), "miura 4x4"),
+            "OK\t120\t38\t72\t0\t560\t488\t1\t120\t|120|",
+        ),
+        (
+            "miura beta 1.2",
+            cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+            "UNSAT\ttaco-tortilla\t0,1,4\t0,1,4",
+        ),
+        (
+            "tree_star 5",
+            cp_of(generators::tree_star(5, 1.0), "tree_star 5"),
+            "OK\t28\t9\t6\t0\t56\t50\t1\t28\t|28|",
+        ),
+        (
+            "waterbomb 3",
+            cp_of(generators::waterbomb(3, 1.0), "waterbomb 3"),
+            "OK\t630\t372\t0\t0\t7140\t7140\t2\t334\t|334|296|",
+        ),
+        (
+            "waterbomb 5",
+            cp_of(generators::waterbomb(5, 1.0), "waterbomb 5"),
+            "OK\t4950\t3230\t0\t0\t161700\t161700\t2\t1734\t|1734|3216|",
+        ),
+    ];
+    for (what, cp, expected) in cases {
+        assert_eq!(prepare_line_of_cp(&cp), expected, "{what}");
+    }
 }
 
 // ------------------------------------------------------------------ ejemplos locales
@@ -326,7 +446,7 @@ fn parse_raw_fold(text: &str) -> Option<RawFold> {
 /// Solo vive en este test: en producción el estado plano lo da `flat_diagnosis`, que
 /// difiere en una isometría y en el ruido del último bit; el `eps` adaptativo depende de
 /// ese ruido, así que para reproducir el CSV hay que inyectar las posiciones de Flat-Folder.
-fn ff_folded_positions(raw: &RawFold) -> Option<Vec<Pt>> {
+fn ff_folded_positions(raw: &RawFold) -> Option<(Vec<Pt>, Vec<bool>)> {
     use engine::flat_layers::math::{add, distsq, dot, mul, perp, sub, unit};
     use std::collections::{BTreeMap, BTreeSet};
     let (v, fv) = (&raw.v, &raw.fv);
@@ -343,6 +463,7 @@ fn ff_folded_positions(raw: &RawFold) -> Option<Vec<Pt>> {
         }
     }
     let mut vf: Vec<Option<Pt>> = vec![None; v.len()];
+    let mut ff: Vec<bool> = vec![false; fv.len()];
     let f0 = fv.first()?;
     let (v1, v2) = (*f0.first()?, *f0.get(1)?);
     vf[v1] = Some(v[v1]);
@@ -356,6 +477,7 @@ fn ff_folded_positions(raw: &RawFold) -> Option<Vec<Pt>> {
         if !seen.insert(fi) {
             continue;
         }
+        ff[fi] = !s;
         let f = &fv[fi];
         let x = unit(sub(v[i2], v[i1]));
         let y = perp(x);
@@ -391,7 +513,7 @@ fn ff_folded_positions(raw: &RawFold) -> Option<Vec<Pt>> {
             vi = vj;
         }
     }
-    vf.into_iter().collect()
+    Some((vf.into_iter().collect::<Option<Vec<_>>>()?, ff))
 }
 
 /// Resultado de recorrer un conjunto de ejemplos.
@@ -425,6 +547,8 @@ struct SetReport {
     csv_reduced_differs: usize,
     /// Errores del port al construir variables o restricciones (nunca debería haber).
     constraint_errors: Vec<String>,
+    /// Líneas `conjunto/archivo`, un tabulador y `OK|UNSAT|ERR ...` de la preparación del solver (F1-C).
+    prepare_lines: Vec<String>,
 }
 
 /// Tope de caras para medir restricciones en el oráculo (la transitividad crece como F^3):
@@ -484,7 +608,7 @@ fn run_set(root: &std::path::Path, set: &str) -> SetReport {
             rep.skipped.push(format!("{name}: FOLD ilegible"));
             continue;
         };
-        let Some(positions) = ff_folded_positions(&raw) else {
+        let Some((positions, ff_flipped)) = ff_folded_positions(&raw) else {
             rep.skipped
                 .push(format!("{name}: el desarrollo de Flat-Folder no cubre todos los vértices"));
             continue;
@@ -532,6 +656,10 @@ fn run_set(root: &std::path::Path, set: &str) -> SetReport {
                     rep.constraint_errors.push(format!("{set}/{name}: {e}"));
                 }
             }
+        }
+        if input.faces.len() <= max_faces() {
+            let line = prepare_line(&graph, &raw_marks(&raw), &ff_flipped);
+            rep.prepare_lines.push(format!("{set}/{name}	{line}"));
         }
         let counts_match =
             (st.vertices, st.edges, st.faces) == (row.vertices, row.edges, row.faces);
@@ -599,6 +727,7 @@ fn flat_layers_csv_oracle() {
         total.csv_solver_bad.extend(r.csv_solver_bad);
         total.csv_reduced_differs += r.csv_reduced_differs;
         total.constraint_errors.extend(r.constraint_errors);
+        total.prepare_lines.extend(r.prepare_lines);
     }
     assert!(
         total.compared >= 20,
@@ -696,4 +825,105 @@ fn flat_layers_csv_oracle() {
         "{} discrepancias con el CSV",
         total.csv_solver_bad.len()
     );
+    // Preparación del solver (lote F1-C): `initial_assignment` + `get_components` contra el JS
+    // (`FF_PREPARE_ORACLE`, TSV de `engine/tests/oracle/ff_prepare_dump.mjs`). Las seis cifras
+    // del CSV, la reducida incluida (que el CSV publicado no reproduce, el JS sí), las
+    // componentes y las caras en conflicto de los insatisfacibles.
+    let unsat = total.prepare_lines.iter().filter(|l| l.contains("\tUNSAT\t")).count();
+    eprintln!(
+        "preparación: {} ejemplos (<= {} caras), {} insatisfacibles",
+        total.prepare_lines.len(),
+        max_faces(),
+        unsat
+    );
+    match std::env::var_os("FF_PREPARE_ORACLE").map(PathBuf::from) {
+        Some(p) if p.is_file() => {
+            let bad = compare_with_js(&total.prepare_lines, &p);
+            for b in bad.iter().take(20) {
+                eprintln!("  DISCREPANCIA CON EL JS: {b}");
+            }
+            assert!(bad.is_empty(), "{} discrepancias con el JS de Flat-Folder", bad.len());
+            eprintln!(
+                "JS de Flat-Folder: {} de {} ejemplos con la misma preparación",
+                total.prepare_lines.len(),
+                total.prepare_lines.len()
+            );
+        }
+        _ => eprintln!(
+            "SALTADO el contraste exacto con el JS: FF_PREPARE_ORACLE no apunta a un TSV \
+             (genéralo con engine/tests/oracle/ff_prepare_dump.mjs)"
+        ),
+    }
+}
+
+/// Las 12 instancias insatisfacibles publicadas por Flat-Folder (`examples/unsatisfiable`):
+/// el port las detecta TODAS como `Unsatisfiable`, con caras en conflicto no vacías y, si
+/// `FF_PREPARE_ORACLE` apunta al TSV del JS, idénticas a las de Flat-Folder (tipo de
+/// restricción, caras y caras en conflicto). `FF_MAX_FACES_UNSAT` (1000 por defecto) acota
+/// el tamaño.
+#[test]
+#[ignore = "necesita FF_EXAMPLES_DIR (la carpeta examples de Flat-Folder)"]
+fn flat_layers_unsatisfiable_oracle() {
+    let Some(root) = examples_dir() else {
+        eprintln!("SALTADO: FF_EXAMPLES_DIR no apunta a la carpeta examples de Flat-Folder");
+        return;
+    };
+    let max: usize =
+        std::env::var("FF_MAX_FACES_UNSAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+    let dir = root.join("unsatisfiable");
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        eprintln!("SALTADO: no hay {}", dir.display());
+        return;
+    };
+    let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    files.sort();
+    let mut lines = Vec::new();
+    let mut detected = 0usize;
+    let mut checked = 0usize;
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if !name.ends_with(".fold") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).expect("lee el ejemplo");
+        let raw = parse_raw_fold(&text).unwrap_or_else(|| panic!("{name}: FOLD ilegible"));
+        if raw.fv.len() > max {
+            eprintln!("  saltado por tamaño ({} caras): {name}", raw.fv.len());
+            continue;
+        }
+        let (positions, flipped) = ff_folded_positions(&raw)
+            .unwrap_or_else(|| panic!("{name}: el desarrollo no cubre todos los vértices"));
+        let input = FlatInput { positions, edges: raw.ev.clone(), faces: raw.fv.clone() };
+        let graph = build_overlay(&input).unwrap_or_else(|e| panic!("{name}: overlay {e:?}"));
+        let line = prepare_line(&graph, &raw_marks(&raw), &flipped);
+        checked += 1;
+        eprintln!("  {name}: {}", line.chars().take(110).collect::<String>());
+        let fields: Vec<&str> = line.split('\t').collect();
+        if fields.first() == Some(&"UNSAT") {
+            detected += 1;
+            assert!(
+                fields.get(3).is_some_and(|c| !c.is_empty()),
+                "{name}: caras en conflicto vacías"
+            );
+        }
+        lines.push(format!("unsatisfiable/{name}\t{line}"));
+    }
+    assert!(checked >= 1, "no se comprobó ninguna instancia");
+    assert_eq!(detected, checked, "el port debe detectar TODAS como insatisfacibles");
+    eprintln!("insatisfacibles detectadas: {detected} de {checked}");
+    match std::env::var_os("FF_PREPARE_ORACLE").map(PathBuf::from) {
+        Some(p) if p.is_file() => {
+            let bad = compare_with_js(&lines, &p);
+            for b in bad.iter().take(20) {
+                eprintln!("  DISCREPANCIA CON EL JS: {b}");
+            }
+            assert!(bad.is_empty(), "{} discrepancias con el JS de Flat-Folder", bad.len());
+            eprintln!(
+                "JS de Flat-Folder: {checked} de {checked} con las mismas caras en conflicto"
+            );
+        }
+        _ => {
+            eprintln!("SALTADO el contraste exacto con el JS: FF_PREPARE_ORACLE no apunta a un TSV")
+        }
+    }
 }
