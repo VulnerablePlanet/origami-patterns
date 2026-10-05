@@ -1,4 +1,36 @@
-//! Detección de formato por CONTENIDO (puro: sin Bevy, sin E/S, sin hilos).
+//! Detección de formato por CONTENIDO (puro: sin Bevy, sin E/S, sin hilos; compila
+//! en `wasm32-unknown-unknown`, es determinista y NUNCA entra en pánico).
+//!
+//! # Orden de decisión de [`detect`]
+//!
+//! 0. Vacío o solo blancos (tolera BOM UTF-8) → `Unknown(Empty)`.
+//! 1. Firmas binarias, la primera que coincide gana: PDF y PNG (soportados),
+//!    JPEG, GIF, WebP, BMP (con cabecera DIB válida), TIFF, HEIF/AVIF, EPS
+//!    binario, ZIP (refinado OOXML por la primera entrada), gzip, UTF-16.
+//! 2. UTF-8 (BOM tolerado, ver [`text_payload`]); si no lo es →
+//!    `Unknown(Binary)` con los 4 primeros bytes, refinado por extensión.
+//! 3. Texto, sobre el contenido sin blancos iniciales: `%!PS` → PostScript;
+//!    `<` → raíz XML (escáner propio de ≤ 64 KiB: svg → SVG; `java` → `.opx` o
+//!    XML de serialización Java; html; otra → XML no SVG); `{`/`[` → JSON
+//!    (clave FOLD de primer nivel → FOLD; `version` + `document` → proyecto
+//!    `.origami`; otro → JSON no FOLD; roto → JSON inválido con línea y
+//!    columna); DXF (`0`/`SECTION`, ANTES que `.cp`); regla `.cp` (≥ [`R_CP`]
+//!    de las primeras 1000 líneas no vacías son 5 números con el primero 0..=9);
+//!    el resto → `Unknown(Text)`.
+//!
+//! # La extensión
+//!
+//! El CONTENIDO manda (I2): la extensión solo REFINA resultados genéricos
+//! (contenedor, binario desconocido, XML/JSON sin forma, texto desconocido):
+//! delata un nativo sin especificación pública (`.opx`, `.ori`, `.orh`, `.bps`,
+//! `.tmd5`) o denuncia «se llama .cp pero su contenido no lo es». Nunca
+//! contradice una firma o una forma positiva.
+//!
+//! # `.opx` y la licencia
+//!
+//! ORIPA es GPL-3.0: aquí no hay código ni estructuras suyas. El `.opx` se
+//! reconoce por rasgos GENÉRICOS (raíz `<java>` de la serialización del JDK y
+//! la extensión) y no se parsea su contenido.
 
 /// Los cinco formatos que el editor sabe importar.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -554,9 +586,108 @@ fn is_fold_key(k: &str) -> bool {
         || k == "edgeOrders"
 }
 
+fn skip_ws(b: &[u8], mut i: usize) -> usize {
+    while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+        i += 1;
+    }
+    i
+}
+
+/// `b[i]` es la comilla de apertura; devuelve el índice posterior a la de cierre.
+fn skip_string(b: &[u8], mut i: usize) -> Option<usize> {
+    i += 1;
+    loop {
+        match *b.get(i)? {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            _ => i += 1,
+        }
+    }
+}
+
+/// Salta un valor JSON (sin validarlo del todo) y devuelve el índice posterior.
+fn skip_value(b: &[u8], mut i: usize) -> Option<usize> {
+    match *b.get(i)? {
+        b'"' => skip_string(b, i),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            loop {
+                match *b.get(i)? {
+                    b'"' => i = skip_string(b, i)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        i += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        i += 1;
+                        if depth == 0 {
+                            return Some(i);
+                        }
+                    }
+                    _ => i += 1,
+                }
+            }
+        }
+        _ => {
+            while b
+                .get(i)
+                .is_some_and(|c| !matches!(c, b',' | b'}' | b']') && !c.is_ascii_whitespace())
+            {
+                i += 1;
+            }
+            Some(i)
+        }
+    }
+}
+
+/// Camino RÁPIDO (F1-9): recorre las claves de primer nivel a mano y sale en
+/// cuanto una es clave FOLD y su valor está completo. Un FOLD empieza por
+/// `file_spec`/`file_creator`, así que casi siempre es O(1). Cualquier
+/// irregularidad (valor truncado, JSON roto) devuelve `false` y decide después
+/// el camino completo, que sí informa de línea y columna.
+fn has_fold_key_fast(text: &str) -> bool {
+    let b = text.as_bytes();
+    let scan = || -> Option<bool> {
+        let mut i = skip_ws(b, 0);
+        if *b.get(i)? != b'{' {
+            return None;
+        }
+        i += 1;
+        loop {
+            i = skip_ws(b, i);
+            match *b.get(i)? {
+                b'}' => return Some(false),
+                b'"' => {}
+                _ => return None,
+            }
+            let fin = skip_string(b, i)?;
+            let clave = std::str::from_utf8(b.get(i + 1..fin - 1)?).ok()?;
+            i = skip_ws(b, fin);
+            if *b.get(i)? != b':' {
+                return None;
+            }
+            i = skip_value(b, skip_ws(b, i + 1))?;
+            if is_fold_key(clave) {
+                return Some(true);
+            }
+            i = skip_ws(b, i);
+            match *b.get(i)? {
+                b',' => i += 1,
+                b'}' => return Some(false),
+                _ => return None,
+            }
+        }
+    };
+    scan().unwrap_or(false)
+}
+
 fn classify_json(text: &str, ext: Option<&str>) -> Detected {
     use serde::de::IgnoredAny;
     use std::collections::BTreeMap;
+    if has_fold_key_fast(text) {
+        return Detected::Supported(FormatKind::Fold);
+    }
     // Una pasada que solo asigna las CLAVES de primer nivel (sin árbol).
     match serde_json::from_str::<BTreeMap<String, IgnoredAny>>(text) {
         Ok(claves) => {
@@ -1041,6 +1172,33 @@ mod tests {
     );
     fila!(fold_llamado_cp_sigue_siendo_fold, t(FOLD_MIN), Some("x.cp"), Clase::S(FormatKind::Fold));
 
+    fila!(
+        fold_tras_clave_con_cadena_traicionera,
+        t("{\"a\":\"}{[\\\"\",\"b\":{\"x\":[1,{\"y\":2}]},\"vertices_coords\":[]}"),
+        None,
+        Clase::S(FormatKind::Fold)
+    );
+    fila!(
+        clave_fold_anidada_no_cuenta,
+        t("{\"x\":{\"vertices_coords\":1},\"y\":[\"edges_vertices\"]}"),
+        None,
+        Clase::U(UnsupportedKind::JsonNotFold)
+    );
+    // Decisión de coste (F1-9): una clave FOLD con su valor completo basta. Si
+    // el resto está roto, `from_fold` lo dirá con línea y columna (error tipado).
+    fila!(
+        fold_con_basura_al_final_lo_decide_from_fold,
+        t("{\"vertices_coords\":[[0,0]], oops"),
+        None,
+        Clase::S(FormatKind::Fold)
+    );
+    fila!(
+        valor_fold_truncado_es_json_invalido,
+        t("{\"a\":1,\"vertices_coords\":[[0,0],"),
+        None,
+        Clase::U(UnsupportedKind::JsonInvalid)
+    );
+
     #[test]
     fn json_truncado_da_linea_y_columna() {
         let r = razon(&detect(b"{\"vertices_coords\": [", None));
@@ -1083,6 +1241,386 @@ mod tests {
     fn texto_llamado_cp_lo_dice() {
         let r = razon(&detect(b"hola mundo\n", Some("x.cp")));
         assert!(r.contains("se llama .cp"), "{r}");
+    }
+
+    // ---- F1.8: propiedades (I2, I3) ----
+
+    const PNG_SIG: [u8; 8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+
+    /// Una muestra de cada tipo soportado, con su extensión natural.
+    fn soportados() -> Vec<(Vec<u8>, FormatKind, &'static str)> {
+        vec![
+            (t(FOLD_MIN), FormatKind::Fold, "fold"),
+            (t("2 0 0 1 1\n3 0 0 1 0\n"), FormatKind::Cp, "cp"),
+            (t(SVG_HUTAO), FormatKind::Svg, "svg"),
+            (con_relleno(&PNG_SIG), FormatKind::Png, "png"),
+            (b"%PDF-1.7\n".to_vec(), FormatKind::Pdf, "pdf"),
+        ]
+    }
+
+    /// Una muestra de cada tipo conocido cuyo resultado NO depende de la extensión.
+    fn conocidos_independientes() -> Vec<(Vec<u8>, UnsupportedKind)> {
+        vec![
+            (con_relleno(&[0xFF, 0xD8, 0xFF, 0xE0]), UnsupportedKind::Jpeg),
+            (con_relleno(b"GIF89a"), UnsupportedKind::Gif),
+            (bmp(), UnsupportedKind::Bmp),
+            (con_relleno(&[0x49, 0x49, 0x2A, 0x00]), UnsupportedKind::Tiff),
+            (heif(b"avif"), UnsupportedKind::HeifAvif),
+            (con_relleno(&[0xC5, 0xD0, 0xD3, 0xC6]), UnsupportedKind::PostScript),
+            (zip("[Content_Types].xml"), UnsupportedKind::OfficeDocument),
+            (vec![0xFF, 0xFE, b'a', 0], UnsupportedKind::Utf16Text),
+            (t("<!DOCTYPE html><html/>"), UnsupportedKind::Html),
+            (t("{\"a\":1}"), UnsupportedKind::JsonNotFold),
+            (t("{\"vertices_coords\": ["), UnsupportedKind::JsonInvalid),
+            (t("{\"version\":1,\"name\":\"x\",\"document\":{}}"), UnsupportedKind::OrigamiProject),
+            (t("  0\nSECTION\n  2\nHEADER\n"), UnsupportedKind::Dxf),
+        ]
+    }
+
+    #[test]
+    fn el_contenido_manda_sobre_la_extension() {
+        let exts: Vec<&str> = PATTERN_EXTENSIONS
+            .iter()
+            .copied()
+            .chain(DETECTABLE_EXTENSIONS.iter().copied())
+            .collect();
+        for (bytes, kind, _) in soportados() {
+            for e in &exts {
+                let nombre = format!("muestra.{e}");
+                assert_eq!(
+                    detect(&bytes, Some(&nombre)),
+                    Detected::Supported(kind),
+                    "{kind:?} con extensión .{e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn la_pista_no_cambia_las_filas_independientes_de_la_extension() {
+        for (bytes, kind, ext) in soportados() {
+            let natural = format!("m.{ext}");
+            assert_eq!(detect(&bytes, None), detect(&bytes, Some(&natural)), "{kind:?}");
+            assert_eq!(detect(&bytes, None), detect(&bytes, Some("m.dat")), "{kind:?}");
+        }
+        for (bytes, kind) in conocidos_independientes() {
+            assert_eq!(detect(&bytes, None), detect(&bytes, Some("m.dat")), "{kind:?}");
+            assert_eq!(clase(&detect(&bytes, None)), Clase::U(kind));
+        }
+    }
+
+    #[test]
+    fn ninguna_fila_de_tipo_conocido_cae_en_unknown() {
+        for (bytes, _, _) in soportados() {
+            assert!(!matches!(detect(&bytes, None), Detected::Unknown(_)));
+        }
+        for (bytes, _) in conocidos_independientes() {
+            assert!(!matches!(detect(&bytes, None), Detected::Unknown(_)));
+        }
+    }
+
+    /// LCG propio (sin dependencias): semilla fija, resultados reproducibles.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+
+    #[test]
+    fn diez_mil_entradas_aleatorias_sin_panico_y_deterministas() {
+        const PREFIJOS: [&[u8]; 14] = [
+            b"<",
+            b"<?xml ",
+            b"<!DOCTYPE ",
+            b"{",
+            b"[",
+            b"PK\x03\x04",
+            b"BM",
+            b"RIFF",
+            b"%!PS",
+            b"%PDF",
+            b"  0\nSECTION\n",
+            b"\xEF\xBB\xBF",
+            b"\x89PNG",
+            b"",
+        ];
+        const NOMBRES: [Option<&str>; 5] =
+            [None, Some("a.cp"), Some("a.opx"), Some("a"), Some("C:\\x.y\\z.FOLD")];
+        const ALFABETO: &[u8] = b"<>{}[]\"'-! \n0123456789.";
+        let mut g = Lcg(0xC0FFEE);
+        for _ in 0..10_000 {
+            let largo = (g.next() % 300) as usize;
+            let mut b = PREFIJOS[(g.next() % PREFIJOS.len() as u64) as usize].to_vec();
+            while b.len() < largo {
+                // Mezcla de bytes cualesquiera y de texto imprimible/delimitadores.
+                let r = g.next();
+                b.push(if r.is_multiple_of(3) {
+                    ALFABETO[(r >> 2) as usize % ALFABETO.len()]
+                } else {
+                    (r >> 4) as u8
+                });
+            }
+            let nombre = NOMBRES[(g.next() % 5) as usize];
+            assert_eq!(detect(&b, nombre), detect(&b, nombre), "no determinista");
+        }
+    }
+
+    // ---- F1.9: medición de R_CP ----
+
+    /// TODOS los textos `.cp` inline del repo (cp.rs ×5, pattern_import_test ×1,
+    /// cliente ×4, copiados como literales: formats no depende de client).
+    fn cp_del_repo() -> Vec<(&'static str, String)> {
+        let t22 = (22.5_f64).to_radians().tan();
+        vec![
+            ("cp.rs cut_de_oripa", "1 0.0 0.0 1.0 0.0\n".to_string()),
+            ("cp.rs codigo_desconocido", "7 0.0 0.0 1.0 0.0\n".to_string()),
+            (
+                "cp.rs seis_tokens",
+                "2 0.0 0.0 1.0 1.0\n3 0.0 0.0 1.0 1.0 9.9\n2 1.0 1.0 0.0 0.0\n".to_string(),
+            ),
+            (
+                "cp.rs token_no_numerico",
+                "2 0.0 0.0 1.0 1.0\n2 x 0.0 1.0 1.0\n3 1.0 1.0 0.0 0.0\n".to_string(),
+            ),
+            ("cp.rs codigo_9", "9 0.0 0.0 1.0 0.0\n".to_string()),
+            (
+                "pattern_import_test",
+                "2 0.5 0.5 0.0 0.0\n3 0.5 0.5 1.0 0.0\n2 0.5 0.5 1.0 1.0\n3 0.5 0.5 0.0 1.0\n"
+                    .to_string(),
+            ),
+            (
+                "client sniff",
+                "2 0.0 0.0 1.0 1.0\n3 0.0 0.0 1.0 1.0\n".to_string(),
+            ),
+            (
+                "client contorno",
+                "1 0.0 0.0 1.0 0.0\n1 1.0 0.0 1.0 1.0\n1 1.0 1.0 0.0 1.0\n1 0.0 1.0 0.0 0.0\n"
+                    .to_string(),
+            ),
+            (
+                "client cp con 22.5",
+                format!("1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1\n9 0 0 1 1\n2 0 0 1 {t22}\n"),
+            ),
+            (
+                "client dos lineas",
+                "2 0.5 0.5 0.0 0.0\n3 0.5 0.5 1.0 1.0\n".to_string(),
+            ),
+        ]
+    }
+
+    /// Texto que NO es un `.cp`, de los que alguien pegaría o abriría por error.
+    fn corpus_negativo() -> Vec<(&'static str, &'static str)> {
+        vec![
+            (
+                "markdown",
+                "# Título\n\nUn párrafo con **negrita** y una lista:\n\n- uno\n- dos\n\n```\ncargo test\n```\n",
+            ),
+            ("csv con espacios", "a b c\n1 2 3\n4 5 6\n7 8 9\n"),
+            (
+                "codigo rust",
+                "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n",
+            ),
+            (
+                "texto libre",
+                "hola mundo\nesto no es un patrón de pliegues\nsino una nota cualquiera\n",
+            ),
+            ("dxf", "  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n  0\nEOF\n"),
+            (
+                "ls -l",
+                "total 8\n-rw-r--r-- 1 u g 1024 Oct  4 10:00 a.txt\ndrwxr-xr-x 2 u g 4096 Oct  4 10:00 dir\n",
+            ),
+            ("tabla de 4 numeros", "1 2 3 4\n5 6 7 8\n9 8 7 6\n"),
+            (
+                "log con una linea numerica",
+                "inicio de la simulación\n3 0.1 0.2 0.3 0.4\nfin sin errores\n",
+            ),
+            ("tabla de 6 columnas", "1 2 3 4 5 6\n2 3 4 5 6 7\n"),
+        ]
+    }
+
+    #[test]
+    fn cp_fixtures_del_repo_son_cp() {
+        let mut min_real = f64::MAX;
+        for (nombre, texto) in cp_del_repo() {
+            let (v, t) = cp_lines(&texto);
+            let r = v as f64 / t as f64;
+            println!("real {nombre}: V={v} T={t} V/T={r:.3}");
+            min_real = min_real.min(r);
+            assert_eq!(
+                detect(texto.as_bytes(), None),
+                Detected::Supported(FormatKind::Cp),
+                "{nombre}"
+            );
+        }
+        assert!(min_real >= 2.0 / 3.0 - 1e-12, "mínimo medido {min_real}");
+    }
+
+    #[test]
+    fn corpus_negativo_queda_por_debajo_de_r_cp() {
+        let mut max_neg = 0.0_f64;
+        for (nombre, texto) in corpus_negativo() {
+            let (v, t) = cp_lines(texto);
+            let r = if t == 0 { 0.0 } else { v as f64 / t as f64 };
+            println!("negativo {nombre}: V={v} T={t} V/T={r:.3}");
+            max_neg = max_neg.max(r);
+            assert!(
+                !matches!(detect(texto.as_bytes(), None), Detected::Supported(FormatKind::Cp)),
+                "{nombre} no debe ser .cp"
+            );
+        }
+        println!("máximo negativo = {max_neg:.3}, R_CP = {R_CP}");
+        assert!(max_neg < R_CP);
+    }
+
+    /// Límite declarado: una tabla de 5 columnas cuyo primer valor es un entero
+    /// 0..=9 ES indistinguible de un `.cp` por la forma. El modal ofrece la
+    /// salida inversa («Abrir igualmente»), pero aquí el coste es abrir basura.
+    #[test]
+    fn limite_declarado_tabla_de_cinco_columnas_parece_cp() {
+        assert_eq!(detect(b"1 2.5 3 4 5\n2 3 4 5 6\n", None), Detected::Supported(FormatKind::Cp));
+    }
+
+    /// Tabla de umbrales sobre `.cp` reales de la comunidad (fuera del repo).
+    /// `ORIGAMI_CP_DIR=<dir> cargo test -p formats -- --ignored --nocapture cp_threshold_table`
+    #[test]
+    #[ignore = "necesita ORIGAMI_CP_DIR con .cp reales"]
+    fn cp_threshold_table() {
+        let Some(dir) = std::env::var_os("ORIGAMI_CP_DIR") else {
+            println!("SALTADO: ORIGAMI_CP_DIR no definida");
+            return;
+        };
+        let Ok(entradas) = std::fs::read_dir(&dir) else {
+            println!("SALTADO: no se puede leer {dir:?}");
+            return;
+        };
+        let mut n = 0;
+        for e in entradas.flatten() {
+            let ruta = e.path();
+            if ruta.extension().and_then(|x| x.to_str()) != Some("cp") {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&ruta) else { continue };
+            let Some(texto) = text_payload(&bytes) else {
+                println!("{:?}: no es UTF-8", ruta.file_name());
+                continue;
+            };
+            let (v, t) = cp_lines(texto);
+            let codigos: Vec<i64> = texto
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !is_comment(l) && is_cp_line(l))
+                .filter_map(|l| l.split_whitespace().next()?.parse::<f64>().ok())
+                .map(|c| c as i64)
+                .collect();
+            println!(
+                "{:?}: T={t} V={v} V/T={:.3} codigo min={:?} max={:?} -> {:?}",
+                ruta.file_name(),
+                if t == 0 { 0.0 } else { v as f64 / t as f64 },
+                codigos.iter().min(),
+                codigos.iter().max(),
+                clase(&detect(&bytes, ruta.file_name().and_then(|f| f.to_str()))),
+            );
+            n += 1;
+        }
+        println!("{n} archivos .cp medidos");
+    }
+
+    // ---- F1.10: corpus local y coste (se saltan si faltan las variables) ----
+
+    fn archivos(var: &str) -> Option<Vec<std::path::PathBuf>> {
+        let Some(dir) = std::env::var_os(var) else {
+            println!("SALTADO: {var} no definida");
+            return None;
+        };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            println!("SALTADO: no se puede leer {dir:?}");
+            return None;
+        };
+        let mut v: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+        v.sort();
+        Some(v)
+    }
+
+    fn ext_ruta(p: &std::path::Path) -> String {
+        p.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase()
+    }
+
+    /// `ORIGAMI_CORPUS_DIR`: svg → Svg, pdf → Pdf, png → Png (con y sin nombre).
+    #[test]
+    #[ignore = "necesita ORIGAMI_CORPUS_DIR"]
+    fn corpus_local_se_clasifica() {
+        let Some(lista) = archivos("ORIGAMI_CORPUS_DIR") else { return };
+        let mut vistos = 0;
+        for p in lista {
+            let esperado = match ext_ruta(&p).as_str() {
+                "svg" => FormatKind::Svg,
+                "pdf" => FormatKind::Pdf,
+                "png" => FormatKind::Png,
+                _ => continue,
+            };
+            let bytes = std::fs::read(&p).expect("leer");
+            let nombre = p.file_name().and_then(|f| f.to_str());
+            assert_eq!(detect(&bytes, nombre), Detected::Supported(esperado), "{p:?}");
+            assert_eq!(detect(&bytes, None), Detected::Supported(esperado), "{p:?} sin nombre");
+            println!("OK {nombre:?} -> {esperado:?}");
+            vistos += 1;
+        }
+        println!("{vistos} archivos del corpus clasificados");
+    }
+
+    /// `ORIGAMI_FOLD_DIR`: todos los `.fold` son Fold y detect cuesta ≤ 10 % de `from_fold`.
+    #[test]
+    #[ignore = "necesita ORIGAMI_FOLD_DIR"]
+    fn fold_local_se_clasifica_y_detect_es_barato() {
+        use std::time::Instant;
+        let Some(lista) = archivos("ORIGAMI_FOLD_DIR") else { return };
+        let mut mayor: Option<(usize, String)> = None;
+        for p in lista {
+            if ext_ruta(&p) != "fold" {
+                continue;
+            }
+            let texto = std::fs::read_to_string(&p).expect("leer");
+            let nombre = p.file_name().and_then(|f| f.to_str());
+            assert_eq!(
+                detect(texto.as_bytes(), nombre),
+                Detected::Supported(FormatKind::Fold),
+                "{p:?}"
+            );
+            println!("OK {nombre:?} ({} bytes) -> Fold", texto.len());
+            if mayor.as_ref().is_none_or(|(n, _)| texto.len() > *n) {
+                mayor = Some((texto.len(), texto));
+            }
+        }
+        let Some((n, texto)) = mayor else {
+            println!("SALTADO: sin .fold");
+            return;
+        };
+        let mejor = |f: &dyn Fn()| {
+            (0..30)
+                .map(|_| {
+                    let t0 = Instant::now();
+                    f();
+                    t0.elapsed()
+                })
+                .min()
+                .expect("30 medidas")
+        };
+        let d = mejor(&|| {
+            std::hint::black_box(detect(texto.as_bytes(), None));
+        });
+        let f = mejor(&|| {
+            let _ = std::hint::black_box(crate::fold::from_fold(&texto));
+        });
+        println!(
+            "mayor = {n} bytes: detect {d:?}, from_fold {f:?}, razón {:.4}",
+            d.as_secs_f64() / f.as_secs_f64()
+        );
+        assert!(
+            d.as_secs_f64() <= 0.10 * f.as_secs_f64(),
+            "detect {d:?} > 10 % de from_fold {f:?}"
+        );
     }
 
     #[test]

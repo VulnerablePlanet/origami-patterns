@@ -5,6 +5,10 @@
 //! La comparativa de los cinco importadores —qué familia de patrón admite
 //! cada uno, qué infiere y qué rechaza— está en `docs/import-formats.md`.
 //!
+//! - [`detect`] — clasifica unos bytes por su CONTENIDO (firmas y forma del
+//!   texto) ANTES de elegir importador: soportado, reconocido-pero-no-soportado
+//!   (con motivo y sugerencia concretos) o desconocido. Puro, sin pánico, wasm32.
+//!   El orden de decisión está en su doc-comment.
 //! - [`cp`] — el formato `.cp` de ORIPA: texto plano, un segmento por línea,
 //!   sin cabecera. La trampa: `CUT` de ORIPA (código 1) es el CONTORNO del
 //!   papel (`Border`), no el `Cut` (kirigami) de este proyecto — ver el
