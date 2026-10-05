@@ -1,7 +1,7 @@
 # ADR-0011: Figura final calculada, no simulada
 
 ## Estado
-BORRADOR (2026-10-05). Se cierra al terminar F2 (z por punto y figura). Cambio
+ACEPTADO (2026-10-05), cerrado al terminar F2 (z por punto y figura). Cambio
 SDD `estado-plano-con-capas`. Relacionado con el [ADR-0001](0001-maekawa-scope.md)
 y el [ADR-0009](0009-kawasaki-avisa-no-veta.md), que NO se modifican.
 
@@ -35,9 +35,15 @@ motor (Rust puro, sin Bevy), y la simulación física queda como otra vía disti
    caras, restricciones taco-taco/taco-tortilla/tortilla-tortilla/transitividad,
    propagación y búsqueda. El resultado es tipado:
    `Solved | Unsatisfiable | TooHard`, y nunca un orden inventado o parcial.
-3. **F2 — z por punto del overlay** (pendiente). Con el orden de capas por celda se
-   asigna una z entera por punto (k·ε) mediante un camino más largo sobre el
-   grafo abajo-arriba; (x, y) quedan EXACTOS. Sin programación lineal (la
+3. **F2 — z por punto del overlay** (`engine::flat_figure`). Con el orden de capas por celda se
+   asigna una z entera por punto (k·grosor) mediante un camino más largo sobre el
+   grafo abajo-arriba (Tarjan iterativo para los pellizcos); (x, y) quedan EXACTOS.
+   Cada celda se triangula una vez (conforme) y donde dos capas consecutivas quedarían
+   coplanares se añade un punto de Steiner. Una verificación INDEPENDIENTE
+   (`certify_figure`: orden estricto de capas por triángulo y `self_intersects` del
+   contacto de la física) decide si hay figura; `FinalFigureJob` (reanudable, con
+   presupuesto por unidades) solo entrega `Figure` tras certificarla, y si no hay,
+   devuelve `NotFlat | Unsatisfiable | TooHard | Pinch | Failed`. Sin programación lineal (la
    alternativa de z por vértice con LP puede ser inviable con estados válidos y
    añade una dependencia), y sin z por cara (rompe el papel en los pliegues y es
    imposible con órdenes cíclicos).
@@ -92,6 +98,34 @@ los taparía y movería el patrón sin que el usuario lo supiera.
   / 66 ms; 100 caras / 1890 variables / 14 ms), hutao `Unsatisfiable` y dragon
   `NotFlat`, que son errores reales de su dibujo.
 
+## Evidencia (F2, medida)
+Perfil `ci` nativo; detalle y procedencia en engram (`sdd/estado-plano-con-capas/figura-afilado`,
+`.../thresholds` §9–12).
+
+- **Grosor.** `l` = barra media del modelo de la física (`paper_thickness`), de modo que
+  figura y contacto coinciden EXACTAMENTE (grosor = `contact_thickness_for(l)` = 1e-3·l). La
+  `l` inicial (lado mayor del papel) era una escala equivocada en patrones subdivididos:
+  con la barra media la figura de Bookman es ~9 veces menos afilada con la misma combinatoria.
+- **Corrección.** Barrido de Flat-Folder (213 figuras de ≤ 350 caras: 171 acíclicas + 42
+  cíclicas; 24 son `NotFlat`): 0 autointersecciones, 0 estratos violados, 0 contactos
+  interiores. Bookman y GenericMan16 certificados; hutao `Unsatisfiable`, dragon `NotFlat`.
+  Escenarios de box pleating (acordeón, crossover, split, clause) y los seis casos cíclicos de
+  F1 dan figura certificada. Error de vértice ≤ ply·grosor.
+- **Afilado** (pendiente máxima de las aristas de la malla): Bookman 0.34, GenericMan16 0.19,
+  waterbomb 5 0.24; barrido: mediana 0.30, p90 2.15, máx 24.98.
+- **Estirado** (`figure_bar_strain`: deformación máxima de barra frente al reposo de la
+  física): generados ≤ 0.0016 %, Bookman 0.110 %, GenericMan16 0.184 %; barrido: mediana
+  0.05 %, p90 1.3 %, máx 43.6 % (un diseño de 288 caras); 13 de 213 figuras (6 %) superan el 2 %
+  de aviso de la física. Se REPORTA, no se exige y no se baja `eps`: es el precio de separar
+  k capas en barras cortas.
+- **Rendimiento.** F0 + F1 + F2 + verificación con `FinalFigureJob`: waterbomb 5 0.083 s,
+  Bookman 0.11 s, GenericMan16 0.04 s (objetivo < 1 s; margen > 8x). F2 sola: ≤ 14 ms en
+  cualquier diseño de ≤ 350 caras. El resto del coste es F1.
+- **Portabilidad.** El informe de F0–F2 (5 991 líneas, f64 como bits) es IDÉNTICO bit a bit
+  entre Windows y Linux (Docker `rust:1.97.1`, `cmp`). Por eso las huellas de la figura son
+  EXACTAS, sin tolerancia (`formats/tests/flat_figure_golden_test.rs`: generados en CI, Bookman
+  y GenericMan16 en un test local).
+
 ## Consecuencias
 - Para un patrón plano-plegable hay una figura calculada, comprobable y
   reproducible; para el resto hay un diagnóstico que nombra el vértice, la
@@ -114,7 +148,16 @@ los taparía y movería el patrón sin que el usuario lo supiera.
 - **Un solver propio en lugar del port.** Reproduce el problema NP-duro sin el
   oráculo; el port permite contrastar bit a bit.
 
-## Pendiente de cierre (F2)
-La figura (z por punto, triangulación conforme, verificación independiente sin
-autointersecciones) y su medición de «afilado». Hasta entonces este ADR describe
-la dirección y lo ya medido, no la figura.
+## Lo que NO resuelve este ADR
+- **F3 (cliente).** Mostrar la figura en el editor: F1 sigue teniendo fases atómicas que en
+  patrones grandes superan un frame (`problem` 240–390 ms, `components` 1.4–2.2 s, una
+  propagación hasta 630 ms en un patrón de 1428 caras); el presupuesto por frame (inicial
+  12 ms) y si hace falta trocear más o usar un worker se decide en F3.1.
+- **F4 (recorrido animado).** Llevar el papel del plano a la figura sin atravesarse (ancla en
+  `vertex_z`, contacto con toi local) son spikes con parada y revisión del usuario; esta
+  figura es su ancla pero NO lo promete.
+- **La cola del estirado.** Los diseños con estirado > 2 % (6 % del barrido) se dibujarían
+  con barras visiblemente estiradas respecto al papel; se informa al usuario, no se corrige
+  aquí.
+- **WebAssembly.** `cargo check` en wasm32 pasa y la proporción wasm/nativo de F1 se midió
+  (1.0–1.41), pero las huellas de la figura no se han contrastado ejecutando wasm.
