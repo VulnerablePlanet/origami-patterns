@@ -513,6 +513,7 @@ pub struct InitialAssignment {
     pos: usize,
     applied: bool,
     depth: u32,
+    units: u64,
     done: bool,
     error: Option<PrepareError>,
 }
@@ -537,6 +538,7 @@ impl InitialAssignment {
             pos: 0,
             applied: false,
             depth: 0,
+            units: 0,
             done: false,
             error: None,
         }
@@ -545,6 +547,11 @@ impl InitialAssignment {
     /// La asignación actual (completa cuando `step` devolvió `Done`).
     pub fn assignment(&self) -> &[u8] {
         &self.ba
+    }
+
+    /// Variables procesadas hasta ahora (la unidad de trabajo de `step`).
+    pub fn units(&self) -> u64 {
+        self.units
     }
 
     /// Niveles de anchura cerrados hasta ahora.
@@ -595,6 +602,7 @@ impl InitialAssignment {
                     return Ok(InitialStatus::Running);
                 }
                 units += 1;
+                self.units += 1;
                 let (i, _) = self.level[self.pos];
                 self.pos += 1;
                 if let Err(e) = self.process(pr, i, &mut list, &mut forced) {
@@ -686,4 +694,461 @@ pub fn prepare(
     let components = pr.get_components(ia.assignment())?;
     let trans = pr.trans();
     Ok(Prepared { assignment: ia.into_assignment(), components, trans })
+}
+
+// ============================================================================ búsqueda (F1-D)
+//
+// `guess_vars` y `solve` de Flat-Folder (solver.js), como máquinas de estados con pila
+// explícita y un tope de trabajo DETERMINISTA: la unidad es una propagación (una llamada a
+// `propagate`), nunca el tiempo. Mismo recorrido que el original: se prueba el valor 1 de la
+// primera variable sin asignar, se propaga, y al retroceder se prueba el 2. El resultado (y el
+// punto exacto en que se agota el tope) no depende de cómo se trocee en pasos.
+
+/// Memoria de trabajo del [`Propagator`] que sobrevive entre pasos.
+///
+/// El `Propagator` toma prestados el grafo y el problema; un job reanudable que posee sus
+/// datos no puede guardarlo entre llamadas a `step` sin referencias a sí mismo. Se separa
+/// lo que sí se puede guardar (la memoria de la transitividad y la cifra acumulada) y cada
+/// paso reconstruye el `Propagator` con [`Propagator::resume`] y lo devuelve con
+/// [`Propagator::suspend`].
+#[derive(Debug, Clone)]
+pub struct PropagatorMemory {
+    scratch: TransitivityScratch,
+    third: Vec<u32>,
+    trans: TransitivityCount,
+}
+
+impl PropagatorMemory {
+    pub fn new(g: &OverlayGraph) -> Self {
+        PropagatorMemory {
+            scratch: TransitivityScratch::new(g.faces_cells.len(), g.cells_points.len()),
+            third: Vec::new(),
+            trans: TransitivityCount { all: 0, reduced: 0 },
+        }
+    }
+
+    /// Las cifras de transitividad acumuladas (ver [`Propagator::trans`]).
+    pub fn trans(&self) -> TransitivityCount {
+        self.trans
+    }
+}
+
+impl<'a> Propagator<'a> {
+    /// Reconstruye el propagador con la memoria de un paso anterior.
+    pub fn resume(g: &'a OverlayGraph, p: &'a LayerProblem, mem: PropagatorMemory) -> Self {
+        Propagator { g, p, scratch: mem.scratch, third: mem.third, trans: mem.trans }
+    }
+
+    /// Devuelve la memoria de trabajo para guardarla hasta el paso siguiente.
+    pub fn suspend(self) -> PropagatorMemory {
+        PropagatorMemory { scratch: self.scratch, third: self.third, trans: self.trans }
+    }
+}
+
+/// Estado de [`GuessVars::step`] y de [`LayerSearch::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuessStatus {
+    Running,
+    Done,
+}
+
+/// Por qué la búsqueda no terminó con soluciones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchError {
+    /// Entrada incoherente (nunca un pánico).
+    Solver(SolverError),
+    /// La componente no tiene ninguna asignación válida; `faces` son las caras de sus
+    /// variables (ordenadas, sin repetir).
+    Unsatisfiable { component: usize, faces: Vec<u32> },
+    /// Se agotó el tope de trabajo de la componente: ni «sin solución» ni una solución.
+    TooHard { component: usize, size: usize, explored: u64, found: usize },
+}
+
+impl From<SolverError> for SearchError {
+    fn from(e: SolverError) -> Self {
+        SearchError::Solver(e)
+    }
+}
+
+/// Fallo de una componente.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GuessError {
+    Solver(SolverError),
+    /// Tope agotado tras `explored` propagaciones con `found` soluciones ya halladas.
+    TooHard {
+        explored: u64,
+        found: usize,
+    },
+}
+
+impl From<SolverError> for GuessError {
+    fn from(e: SolverError) -> Self {
+        GuessError::Solver(e)
+    }
+}
+
+/// `guess_vars` de una componente como máquina de estados con pila explícita.
+#[derive(Debug, Clone)]
+pub struct GuessVars {
+    vars: Vec<usize>,
+    guesses: Vec<Vec<usize>>,
+    solutions: Vec<Vec<u8>>,
+    lim: usize,
+    cap: Option<u64>,
+    idx: usize,
+    backtracking: bool,
+    units: u64,
+    checked: bool,
+    done: bool,
+    error: Option<GuessError>,
+}
+
+impl GuessVars {
+    /// `vars` = las variables de la componente (`G`); `lim` = cuántas soluciones como máximo
+    /// (mínimo 1); `cap` = tope de propagaciones de ESTA componente (`None` = sin tope).
+    pub fn new(vars: Vec<usize>, lim: usize, cap: Option<u64>) -> Self {
+        GuessVars {
+            vars,
+            guesses: Vec::new(),
+            solutions: Vec::new(),
+            lim: lim.max(1),
+            cap,
+            idx: 0,
+            backtracking: false,
+            units: 0,
+            checked: false,
+            done: false,
+            error: None,
+        }
+    }
+
+    /// Propagaciones hechas hasta ahora (la unidad de trabajo).
+    pub fn units(&self) -> u64 {
+        self.units
+    }
+
+    /// Soluciones encontradas hasta ahora.
+    pub fn solutions(&self) -> &[Vec<u8>] {
+        &self.solutions
+    }
+
+    pub fn into_solutions(self) -> Vec<Vec<u8>> {
+        self.solutions
+    }
+
+    /// ¿Hay que parar ANTES de la próxima propagación? Por tope (error) o por presupuesto del
+    /// paso (`Running`). No toca el estado, así que reanudar repite la misma comprobación.
+    fn gate(&self, spent: u64, max_units: u64) -> Option<Result<GuessStatus, GuessError>> {
+        if let Some(cap) = self.cap {
+            if self.units >= cap {
+                return Some(Err(GuessError::TooHard {
+                    explored: self.units,
+                    found: self.solutions.len(),
+                }));
+            }
+        }
+        if spent >= max_units {
+            return Some(Ok(GuessStatus::Running));
+        }
+        None
+    }
+
+    /// Avanza hasta `max_units` propagaciones (mínimo 1). `Err(TooHard)` cuando va a hacer la
+    /// propagación número `cap + 1`; el resultado NO depende de cómo se trocee.
+    ///
+    /// `ba` es la asignación compartida: al terminar con el límite de soluciones alcanzado
+    /// conserva la última solución asignada (como el original); al agotar todas las
+    /// alternativas queda como estaba.
+    pub fn step(
+        &mut self,
+        pr: &mut Propagator<'_>,
+        ba: &mut [u8],
+        max_units: u64,
+    ) -> Result<GuessStatus, GuessError> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        if self.done {
+            return Ok(GuessStatus::Done);
+        }
+        let result = self.run(pr, ba, max_units.max(1));
+        if let Err(e) = &result {
+            self.error = Some(e.clone());
+        }
+        result
+    }
+
+    fn run(
+        &mut self,
+        pr: &mut Propagator<'_>,
+        ba: &mut [u8],
+        max_units: u64,
+    ) -> Result<GuessStatus, GuessError> {
+        if !self.checked {
+            if ba.len() != pr.p.bf.len() || self.vars.iter().any(|&v| v >= ba.len()) {
+                return Err(SolverError::BadInput.into());
+            }
+            self.checked = true;
+        }
+        let mut spent = 0u64;
+        loop {
+            if self.backtracking {
+                let Some(last) = self.guesses.last() else {
+                    // Sin más apuestas que deshacer: todas las alternativas agotadas.
+                    self.done = true;
+                    return Ok(GuessStatus::Done);
+                };
+                let Some(&first) = last.first() else {
+                    return Err(SolverError::BadInput.into());
+                };
+                let a = ba[first];
+                if a == 1 {
+                    // Lo siguiente es probar el valor 2: una propagación.
+                    if let Some(r) = self.gate(spent, max_units) {
+                        return r;
+                    }
+                }
+                let guess = self.guesses.pop().unwrap_or_default();
+                // `idx` vuelve a la variable de la apuesta (puede estar en `len`).
+                while self.vars.get(self.idx) != Some(&first) {
+                    if self.idx == 0 {
+                        return Err(SolverError::BadInput.into());
+                    }
+                    self.idx -= 1;
+                }
+                // Deshace la apuesta: la primera variable y todo lo que propagó.
+                for &i in &guess {
+                    ba[i] = 0;
+                }
+                if a == 1 {
+                    let var = self.vars[self.idx];
+                    let b = pr.propagate(var, 2, ba)?;
+                    self.units += 1;
+                    spent += 1;
+                    if !b.is_empty() {
+                        self.guesses.push(b);
+                        self.backtracking = false;
+                        self.idx += 1;
+                    } else {
+                        self.guesses.push(vec![var]);
+                        ba[var] = 2;
+                    }
+                }
+            } else if self.idx == self.vars.len() {
+                let sol: Vec<u8> = self.vars.iter().map(|&v| ba[v]).collect();
+                self.solutions.push(sol);
+                if self.solutions.len() >= self.lim {
+                    self.done = true;
+                    return Ok(GuessStatus::Done);
+                }
+                self.backtracking = true;
+            } else {
+                let var = self.vars[self.idx];
+                if ba[var] == 0 {
+                    if let Some(r) = self.gate(spent, max_units) {
+                        return r;
+                    }
+                    let b = pr.propagate(var, 1, ba)?;
+                    self.units += 1;
+                    spent += 1;
+                    if !b.is_empty() {
+                        self.guesses.push(b);
+                    } else {
+                        self.guesses.push(vec![var]);
+                        ba[var] = 1;
+                        self.backtracking = true;
+                    }
+                }
+                self.idx += 1;
+            }
+        }
+    }
+}
+
+/// Soluciones por componente (`GA`): la 0 es lo ya asignado (una sola «solución»).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComponentSolutions {
+    /// `GB`: las variables de cada componente.
+    pub components: Vec<Vec<usize>>,
+    /// `GA`: por componente, sus soluciones; cada una da el valor (1 o 2) de cada variable de
+    /// la componente, en el orden de `components[i]`.
+    pub solutions: Vec<Vec<Vec<u8>>>,
+}
+
+impl ComponentSolutions {
+    /// Soluciones de cada componente.
+    pub fn counts(&self) -> Vec<usize> {
+        self.solutions.iter().map(|s| s.len()).collect()
+    }
+
+    /// Estados plegados = producto de las soluciones por componente (saturado en `u128`).
+    pub fn state_count(&self) -> u128 {
+        self.solutions.iter().fold(1u128, |acc, s| acc.saturating_mul(s.len() as u128))
+    }
+
+    /// La asignación completa del estado que toma la solución `choice[i]` de cada componente
+    /// (`BF_GB_GA_GI_2_edges`). `None` si `choice` no encaja.
+    pub fn assignment(&self, choice: &[usize], variables: usize) -> Option<Vec<u8>> {
+        if choice.len() != self.solutions.len() || self.components.len() != self.solutions.len() {
+            return None;
+        }
+        let mut out = vec![0u8; variables];
+        for ((comp, sols), &c) in self.components.iter().zip(&self.solutions).zip(choice) {
+            let sol = sols.get(c)?;
+            if sol.len() != comp.len() {
+                return None;
+            }
+            for (&v, &a) in comp.iter().zip(sol) {
+                *out.get_mut(v)? = a;
+            }
+        }
+        Some(out)
+    }
+}
+
+/// `solve`: busca soluciones componente a componente (la más pequeña primero).
+#[derive(Debug, Clone)]
+pub struct LayerSearch {
+    components: Vec<Vec<usize>>,
+    ba: Vec<u8>,
+    lim: usize,
+    cap: Option<u64>,
+    next: usize,
+    guess: Option<GuessVars>,
+    solutions: Vec<Vec<Vec<u8>>>,
+    error: Option<SearchError>,
+    done: bool,
+    units: u64,
+}
+
+impl LayerSearch {
+    /// `components` son las de [`Prepared`] (la 0 = lo asignado) y `ba` la asignación tras
+    /// la preparación.
+    pub fn new(components: Vec<Vec<usize>>, ba: Vec<u8>, lim: usize, cap: Option<u64>) -> Self {
+        let mut solutions = Vec::new();
+        if let Some(c0) = components.first() {
+            let values = c0.iter().map(|&i| ba.get(i).copied().unwrap_or(0)).collect();
+            solutions.push(vec![values]);
+        }
+        LayerSearch {
+            components,
+            ba,
+            lim: lim.max(1),
+            cap,
+            next: 1,
+            guess: None,
+            solutions,
+            error: None,
+            done: false,
+            units: 0,
+        }
+    }
+
+    /// Propagaciones hechas en total.
+    pub fn units(&self) -> u64 {
+        self.units
+    }
+
+    /// `(componentes libres resueltas, componentes libres)`.
+    pub fn progress(&self) -> (usize, usize) {
+        let total = self.components.len().saturating_sub(1);
+        (self.next.saturating_sub(1).min(total), total)
+    }
+
+    fn fail(&mut self, e: SearchError) -> SearchError {
+        self.error = Some(e.clone());
+        e
+    }
+
+    /// Avanza hasta `max_units` propagaciones (mínimo 1) por la componente en curso y las
+    /// siguientes. Un error es definitivo: llamadas posteriores devuelven el mismo.
+    pub fn step(
+        &mut self,
+        pr: &mut Propagator<'_>,
+        max_units: u64,
+    ) -> Result<GuessStatus, SearchError> {
+        if let Some(e) = &self.error {
+            return Err(e.clone());
+        }
+        if self.done {
+            return Ok(GuessStatus::Done);
+        }
+        let mut budget = max_units.max(1);
+        loop {
+            if self.guess.is_none() {
+                let Some(vars) = self.components.get(self.next) else {
+                    self.done = true;
+                    return Ok(GuessStatus::Done);
+                };
+                self.guess = Some(GuessVars::new(vars.clone(), self.lim, self.cap));
+            }
+            let Some(g) = self.guess.as_mut() else { return Ok(GuessStatus::Running) };
+            let before = g.units();
+            let r = g.step(pr, &mut self.ba, budget);
+            let used = g.units() - before;
+            self.units += used;
+            budget = budget.saturating_sub(used);
+            match r {
+                Ok(GuessStatus::Running) => return Ok(GuessStatus::Running),
+                Ok(GuessStatus::Done) => {
+                    let sols = self.guess.take().map(GuessVars::into_solutions).unwrap_or_default();
+                    if sols.is_empty() {
+                        let faces = self.component_faces(pr, self.next);
+                        return Err(
+                            self.fail(SearchError::Unsatisfiable { component: self.next, faces })
+                        );
+                    }
+                    self.solutions.push(sols);
+                    self.next += 1;
+                }
+                Err(GuessError::Solver(e)) => return Err(self.fail(SearchError::Solver(e))),
+                Err(GuessError::TooHard { explored, found }) => {
+                    let size = self.components.get(self.next).map_or(0, Vec::len);
+                    return Err(self.fail(SearchError::TooHard {
+                        component: self.next,
+                        size,
+                        explored,
+                        found,
+                    }));
+                }
+            }
+            if budget == 0 {
+                return Ok(GuessStatus::Running);
+            }
+        }
+    }
+
+    /// Las caras de las variables de la componente `c`, ordenadas y sin repetir.
+    fn component_faces(&self, pr: &Propagator<'_>, c: usize) -> Vec<u32> {
+        let mut faces: BTreeSet<u32> = BTreeSet::new();
+        for &v in self.components.get(c).map_or(&[][..], |x| &x[..]) {
+            if let Some(&key) = pr.p.bf.get(v) {
+                let (a, b) = unpair_key(key);
+                faces.insert(a);
+                faces.insert(b);
+            }
+        }
+        faces.into_iter().collect()
+    }
+
+    /// Las soluciones (solo tiene sentido tras `Done`).
+    pub fn into_solutions(self) -> ComponentSolutions {
+        ComponentSolutions { components: self.components, solutions: self.solutions }
+    }
+}
+
+/// `solve` de una vez: todas las componentes con el límite `lim` de soluciones por componente
+/// y el tope `cap` de propagaciones por componente.
+pub fn solve(
+    g: &OverlayGraph,
+    problem: &LayerProblem,
+    prepared: &Prepared,
+    lim: usize,
+    cap: Option<u64>,
+) -> Result<ComponentSolutions, SearchError> {
+    let mut pr = Propagator::resume(g, problem, PropagatorMemory::new(g));
+    let mut search =
+        LayerSearch::new(prepared.components.clone(), prepared.assignment.clone(), lim, cap);
+    search.step(&mut pr, u64::MAX)?;
+    Ok(search.into_solutions())
 }

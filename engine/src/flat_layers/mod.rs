@@ -42,6 +42,7 @@
 //! Este módulo es ADITIVO: `layer_order`, `LayerCertificate` y `box_pleating` no se tocan.
 
 pub mod constraints;
+pub mod job;
 pub mod math;
 pub mod overlay;
 pub mod solver;
