@@ -34,7 +34,7 @@ pub use job::{
     FinalFigure, FinalFigureFailure, FinalFigureJob, FinalFigureOutcome, FinalFigureParams,
     FinalPhase, FinalStatus,
 };
-pub use thickness::paper_thickness;
+pub use thickness::{figure_bar_strain, paper_thickness};
 pub use verify::{
     certify_figure, figure_self_intersects, verify_strata, StrataViolation, StrataViolationKind,
 };

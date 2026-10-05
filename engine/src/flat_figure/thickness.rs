@@ -22,6 +22,7 @@
 //! ya sabe tratar. Nunca pánico ni un grosor no finito.
 
 use crate::cp::CreasePattern;
+use crate::flat_figure::zfield::FlatFigure;
 use crate::physics::{contact_thickness_for, PhysicsParams, PhysicsState};
 
 /// Grosor del papel de la figura: `contact_thickness_for(barra media)`.
@@ -54,4 +55,32 @@ fn longest_side(cp: &CreasePattern) -> f64 {
     } else {
         0.0
     }
+}
+
+/// Deformación máxima de barra de la figura frente al reposo de la física (2C.1).
+///
+/// Mide lo mismo que [`crate::physics::max_bar_strain`] sobre las barras del modelo de la
+/// física del patrón (perímetro y diagonales de cada cara), pero con las posiciones de la
+/// FIGURA: cada vértice en su nodo, `(x, y)` del estado plano plegado y `z = k·grosor`. La
+/// figura no es un plegado rígido (las capas se separan un grosor), así que algo de estirado es
+/// inevitable; esta cifra dice cuánto. Se REPORTA, no se exige (decisión #2353).
+///
+/// `None` si el modelo de la física no se puede construir o ninguna barra tiene sus dos
+/// extremos en la figura. Una barra con un vértice sin nodo se ignora.
+pub fn figure_bar_strain(cp: &CreasePattern, fig: &FlatFigure) -> Option<f64> {
+    let state = PhysicsState::rest_from_pattern(cp, &PhysicsParams::default()).ok()?;
+    let pos = fig.positions_3d();
+    let mut worst: Option<f64> = None;
+    for b in &state.bars {
+        if b.rest_length <= 0.0 {
+            continue;
+        }
+        let (Some(a), Some(c)) = (fig.vertex_node(b.i), fig.vertex_node(b.j)) else { continue };
+        let (Some(pa), Some(pc)) = (pos.get(a as usize), pos.get(c as usize)) else { continue };
+        let d = pc - pa;
+        let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+        let strain = (len - b.rest_length).abs() / b.rest_length;
+        worst = Some(worst.map_or(strain, |w| w.max(strain)));
+    }
+    worst
 }

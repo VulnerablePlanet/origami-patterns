@@ -12,8 +12,8 @@ use editor_core::generators;
 use engine::ccd::{self_intersects, CollisionMesh};
 use engine::cp::CreasePattern;
 use engine::flat_figure::{
-    build_flat_figure, build_flat_figure_with, certify_figure, paper_thickness, verify_strata,
-    FigureOptions, FlatFigure, ZNote,
+    build_flat_figure, build_flat_figure_with, certify_figure, figure_bar_strain, paper_thickness,
+    verify_strata, FigureOptions, FlatFigure, ZNote,
 };
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::flat_layers::state::LayerState;
@@ -121,7 +121,7 @@ fn report(name: &str, o: &Outcome, cp: &CreasePattern) -> String {
          k vertice max {} steiner {} pellizcos {} (interior {interior}) vertices anadidos {} \
          celdas vacias {} | self_intersects {intersects} estratos_malos {bad} | error de \
          vertice max {:.3e} = {:.1} esc. (cota ply·eps = {:.3e}) offset {:.2e} | pendiente max \
-         {:.2} p50 {:.3} p90 {:.2} p99 {:.2} >1: {:.1}% cota k·eps/d_min {:.2} | F0+F1 {:.3}s F2 {:.3}s",
+         {:.2} p50 {:.3} p90 {:.2} p99 {:.2} >1: {:.1}% cota k·eps/d_min {:.2} | estirado max de barra {} | F0+F1 {:.3}s F2 {:.3}s",
         cp.faces.len(),
         s.nodes,
         s.triangles,
@@ -143,6 +143,7 @@ fn report(name: &str, o: &Outcome, cp: &CreasePattern) -> String {
         percentile(&sl, 0.99),
         over1 * 100.0,
         f64::from(s.max_k) * f.thickness / d_min,
+        figure_bar_strain(cp, f).map_or("n/d".to_string(), |x| format!("{:.3e} ({:.4}%)", x, x * 100.0)),
         o.f012_secs,
         o.f2_secs
     )
@@ -207,6 +208,33 @@ fn sin_steiner_las_capas_del_waterbomb_quedan_coplanares_y_con_steiner_no() {
 }
 
 #[test]
+fn la_deformacion_de_barra_de_la_figura_es_la_del_modelo_de_la_fisica() {
+    use engine::physics::{PhysicsParams, PhysicsState};
+    for n in [3usize, 5] {
+        let cp = cp_of(generators::waterbomb(n, 1.0), "waterbomb");
+        let o = figure_of(&cp).expect("figura");
+        let strain = figure_bar_strain(&cp, &o.fig).expect("deformacion");
+        // Cuenta independiente: cada barra del modelo de la fisica frente a su reposo.
+        let state =
+            PhysicsState::rest_from_pattern(&cp, &PhysicsParams::default()).expect("fisica");
+        let pos = o.fig.positions_3d();
+        let mut expected = 0.0f64;
+        for b in &state.bars {
+            let (a, c) = (o.fig.vertex_node(b.i), o.fig.vertex_node(b.j));
+            let (a, c) = (a.expect("nodo"), c.expect("nodo"));
+            let d = pos[c as usize] - pos[a as usize];
+            let len = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt();
+            expected = expected.max((len - b.rest_length).abs() / b.rest_length);
+        }
+        assert_eq!(strain.to_bits(), expected.to_bits(), "waterbomb {n}");
+        // Las capas separadas estiran las barras un poco, pero muy por debajo del umbral de
+        // aviso de la fisica (2 %): el grosor es 1e-3 de la barra media.
+        assert!(strain > 0.0, "waterbomb {n}: sin capas apiladas no hay estirado");
+        assert!(strain < engine::physics::DISTORTION_WARNING, "waterbomb {n}: {strain}");
+    }
+}
+
+#[test]
 fn el_miura_mal_asignado_no_da_figura() {
     // beta = 1.2 es Unsatisfiable en F1: nunca se inventa una figura.
     let cp = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
@@ -265,6 +293,9 @@ fn flat_figure_ff_sweep() {
     let mut total_f2 = 0.0;
     let mut worst = (0.0f64, String::new());
     let mut slope_max: Vec<f64> = Vec::new();
+    let mut strain_max: Vec<f64> = Vec::new();
+    let mut worst_strain = (0.0f64, String::new(), 0usize);
+    let mut over_warning = 0usize;
     let mut pinch_designs = 0usize;
     for set in sets.split(',') {
         let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(set))
@@ -319,6 +350,14 @@ fn flat_figure_ff_sweep() {
                     }
                     let (sl, _) = slopes(&o.fig);
                     slope_max.push(sl.last().copied().unwrap_or(0.0));
+                    let strain = figure_bar_strain(&cp, &o.fig).unwrap_or(0.0);
+                    strain_max.push(strain);
+                    if strain > worst_strain.0 {
+                        worst_strain = (strain, key.clone(), cp.faces.len());
+                    }
+                    if strain > engine::physics::DISTORTION_WARNING {
+                        over_warning += 1;
+                    }
                     if verbose || bad > 0 || hits {
                         eprintln!("{}", report(&key, &o, &cp));
                     }
@@ -335,6 +374,7 @@ fn flat_figure_ff_sweep() {
     }
     steiner_examples.sort();
     slope_max.sort_by(|a, b| a.total_cmp(b));
+    strain_max.sort_by(|a, b| a.total_cmp(b));
     eprintln!("RESUMEN ({sets}, <= {max_faces} caras): {tally:#?}");
     eprintln!("disenos con pellizco (SCC): {pinch_designs}");
     eprintln!("InteriorContact: {interior_examples:?}");
@@ -349,5 +389,16 @@ fn flat_figure_ff_sweep() {
         percentile(&slope_max, 0.5),
         percentile(&slope_max, 0.9),
         slope_max.last().copied().unwrap_or(0.0)
+    );
+    eprintln!(
+        "estirado max de barra por diseno ({} figuras): mediana {:.3e} p90 {:.3e} max {:.3e}",
+        strain_max.len(),
+        percentile(&strain_max, 0.5),
+        percentile(&strain_max, 0.9),
+        strain_max.last().copied().unwrap_or(0.0)
+    );
+    eprintln!(
+        "estirado: {over_warning} figuras por encima del 2 % de aviso de la fisica; el peor, {:.3e} en {} ({} caras)",
+        worst_strain.0, worst_strain.1, worst_strain.2
     );
 }
