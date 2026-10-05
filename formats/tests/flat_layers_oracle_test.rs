@@ -25,7 +25,11 @@
 use editor_core::generators;
 use engine::cp::CreasePattern;
 use engine::flat_diagnosis::flat_frame;
+use engine::flat_layers::constraints::{
+    build_constraints, count_transitivity, taco_tortilla_components, ConstraintCounts,
+};
 use engine::flat_layers::math::Pt;
+use engine::flat_layers::variables::variables_of;
 use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph, OverlayStats};
 use std::path::PathBuf;
 
@@ -127,6 +131,52 @@ fn el_acordeon_y_el_tree_star_coinciden_con_flat_folder() {
     assert_eq!(canonical_cells(&g), vec![vec![0, 1, 2, 3, 4, 5, 6, 7], vec![6, 7]]);
 }
 
+// ------------------------------------------- variables y restricciones (lote F1-B)
+
+/// Cifras del solver del JS de Flat-Folder (commit d500048, `ff_constraints_dump.mjs`) sobre
+/// el FOLD exportado del MISMO patrón: `[variables, taco-taco, taco-tortilla,
+/// tortilla-tortilla, transitividad, reducida]`.
+fn assert_solver_figures(what: &str, cp: &CreasePattern, expected: [u64; 6]) {
+    let (_, g) = overlay_of(cp);
+    assert_eq!(solver_figures(&g), Ok(expected), "{what}");
+}
+
+#[test]
+fn el_waterbomb_5_tiene_4950_variables_3230_taco_taco_y_161700_transitividades() {
+    // 100 caras sobre una sola celda: C(100,2) = 4950 pares y C(100,3) = 161700 ternas.
+    let cp = cp_of(generators::waterbomb(5, 1.0), "waterbomb 5");
+    assert_solver_figures("waterbomb 5", &cp, [4950, 3230, 0, 0, 161700, 161700]);
+}
+
+#[test]
+fn los_demas_patrones_generados_coinciden_con_flat_folder() {
+    assert_solver_figures(
+        "waterbomb 3",
+        &cp_of(generators::waterbomb(3, 1.0), "waterbomb 3"),
+        [630, 372, 0, 0, 7140, 7140],
+    );
+    assert_solver_figures(
+        "miura 4x4",
+        &cp_of(generators::miura(4, 4, 0.9, 0.6, 0.5), "miura 4x4"),
+        [120, 38, 72, 0, 560, 488],
+    );
+    assert_solver_figures(
+        "miura beta 1.2",
+        &cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+        [120, 38, 72, 0, 560, 488],
+    );
+    assert_solver_figures(
+        "acordeón",
+        &cp_of(generators::accordion(4, 2, 3, 1.0), "acordeón"),
+        [6, 1, 0, 0, 4, 4],
+    );
+    assert_solver_figures(
+        "tree_star 5",
+        &cp_of(generators::tree_star(5, 1.0), "tree_star 5"),
+        [28, 9, 6, 0, 56, 50],
+    );
+}
+
 // ------------------------------------------------------------------ ejemplos locales
 
 fn examples_dir() -> Option<PathBuf> {
@@ -141,6 +191,8 @@ struct CsvRow {
     faces: usize,
     /// Valor del CSV: `2^eps_i`.
     eps: u64,
+    /// `variables, taco-taco, taco-tortilla, tortilla-tortilla, transitivity, reduced_trans`.
+    solver: [u64; 6],
 }
 
 /// Las columnas se cuentan DESDE LA DERECHA (autor y título pueden llevar comas):
@@ -161,6 +213,8 @@ fn parse_csv(text: &str) -> Vec<(String, CsvRow)> {
         else {
             continue;
         };
+        let solver =
+            [num(12), num(11), num(10), num(9), num(8), num(7)].map(|x| x.unwrap_or(u64::MAX));
         rows.push((
             f[0].trim().to_string(),
             CsvRow {
@@ -168,6 +222,7 @@ fn parse_csv(text: &str) -> Vec<(String, CsvRow)> {
                 edges: edges as usize,
                 faces: faces as usize,
                 eps,
+                solver,
             },
         ));
     }
@@ -183,8 +238,14 @@ setup_sec,solve_sec\n\
 002,Ku,J. A B,extra,19,36,18,8,117,21,88,0,420,214,3,no limit,9,|1|3|3|,0.0072,0.0004\n";
     let rows = parse_csv(text);
     assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0].1, CsvRow { vertices: 23, edges: 42, faces: 20, eps: 8 });
-    assert_eq!(rows[1].1, CsvRow { vertices: 19, edges: 36, faces: 18, eps: 8 });
+    assert_eq!(
+        rows[0].1,
+        CsvRow { vertices: 23, edges: 42, faces: 20, eps: 8, solver: [158, 42, 116, 0, 724, 444] }
+    );
+    assert_eq!(
+        rows[1].1,
+        CsvRow { vertices: 19, edges: 36, faces: 18, eps: 8, solver: [117, 21, 88, 0, 420, 214] }
+    );
 }
 
 /// Envuelve en comillas cada NÚMERO del JSON: `serde_json` sin `float_roundtrip` redondea
@@ -352,6 +413,46 @@ struct SetReport {
     csv_other_eps: usize,
     /// Líneas `conjunto/archivo \t eps_i \t puntos \t segmentos \t celdas`.
     stats_lines: Vec<String>,
+    /// Líneas `conjunto/archivo`, y las seis cifras (variables, taco-taco, taco-tortilla,
+    /// tortilla-tortilla, transitividad, reducida) separadas por tabuladores
+    /// (solo ejemplos con <= `max_faces()` caras).
+    constraint_lines: Vec<String>,
+    /// Filas del CSV con el MISMO archivo (vértices, aristas, caras y eps) cuyas cifras del
+    /// solver se comprobaron, y las que no coinciden.
+    csv_solver_checked: usize,
+    csv_solver_bad: Vec<String>,
+    /// Filas del mismo archivo cuya columna `reduced_trans` difiere (informativo).
+    csv_reduced_differs: usize,
+    /// Errores del port al construir variables o restricciones (nunca debería haber).
+    constraint_errors: Vec<String>,
+}
+
+/// Tope de caras para medir restricciones en el oráculo (la transitividad crece como F^3):
+/// `FF_MAX_FACES`, 120 por defecto (el mismo que usa `ff_constraints_dump.mjs`).
+fn max_faces() -> usize {
+    std::env::var("FF_MAX_FACES").ok().and_then(|v| v.parse().ok()).unwrap_or(120)
+}
+
+/// Las cifras del solver del CSV con el port: `[variables, taco-taco, taco-tortilla,
+/// tortilla-tortilla, transitividad, reducida]`.
+fn solver_figures(graph: &OverlayGraph) -> Result<[u64; 6], String> {
+    let bf = variables_of(graph);
+    let c = build_constraints(graph, &bf).map_err(|e| format!("{e:?}"))?;
+    let ConstraintCounts { taco_taco, taco_tortilla, tortilla_tortilla } = c.counts();
+    let cc = taco_tortilla_components(&c, graph.faces_cells.len());
+    let t = count_transitivity(&bf, graph, Some(&cc));
+    Ok([
+        bf.len() as u64,
+        taco_taco as u64,
+        taco_tortilla as u64,
+        tortilla_tortilla as u64,
+        t.triples(),
+        t.reduced_triples(),
+    ])
+}
+
+fn figures_line(name: &str, f: &[u64; 6]) -> String {
+    format!("{name}\t{}\t{}\t{}\t{}\t{}\t{}", f[0], f[1], f[2], f[3], f[4], f[5])
 }
 
 /// Un directorio de ejemplos (`instagram`, `grids`) contra su CSV. El CSV publica `eps`
@@ -402,6 +503,36 @@ fn run_set(root: &std::path::Path, set: &str) -> SetReport {
             "{set}/{name}\t{}\t{}\t{}\t{}",
             st.eps_i, st.points, st.segments, st.cells
         ));
+        if input.faces.len() <= max_faces() {
+            match solver_figures(&graph) {
+                Ok(f) => {
+                    rep.constraint_lines.push(figures_line(&format!("{set}/{name}"), &f));
+                    let same_file = (st.vertices, st.edges, st.faces)
+                        == (row.vertices, row.edges, row.faces)
+                        && (1u64 << st.eps_i) == row.eps;
+                    if same_file {
+                        rep.csv_solver_checked += 1;
+                        // La columna `reduced_trans` del CSV publicado NO se reproduce ni con el
+                        // JS de Flat-Folder d500048 (medido: difiere en ~90 % de las filas, con
+                        // las otras cinco columnas idénticas): es de otra versión del algoritmo.
+                        // Se cuenta aparte y se contrasta contra el JS.
+                        if f[5] != row.solver[5] {
+                            rep.csv_reduced_differs += 1;
+                        }
+                        if f[..5] != row.solver[..5] {
+                            rep.csv_solver_bad
+                                .push(format!("{set}/{name}: port {f:?} != CSV {:?}", row.solver));
+                        }
+                    }
+                }
+                Err(e) => {
+                    // Flat-Folder revienta (TypeError) cuando un par de una restricción no es
+                    // variable; el port da un error tipado. El oráculo JS marca esas filas `ERR`.
+                    rep.constraint_lines.push(format!("{set}/{name}\tERR"));
+                    rep.constraint_errors.push(format!("{set}/{name}: {e}"));
+                }
+            }
+        }
         let counts_match =
             (st.vertices, st.edges, st.faces) == (row.vertices, row.edges, row.faces);
         if !counts_match {
@@ -463,6 +594,11 @@ fn flat_layers_csv_oracle() {
         total.csv_stale_counts += r.csv_stale_counts;
         total.csv_other_eps += r.csv_other_eps;
         total.stats_lines.extend(r.stats_lines);
+        total.constraint_lines.extend(r.constraint_lines);
+        total.csv_solver_checked += r.csv_solver_checked;
+        total.csv_solver_bad.extend(r.csv_solver_bad);
+        total.csv_reduced_differs += r.csv_reduced_differs;
+        total.constraint_errors.extend(r.constraint_errors);
     }
     assert!(
         total.compared >= 20,
@@ -496,4 +632,68 @@ fn flat_layers_csv_oracle() {
              (genéralo con engine/tests/oracle/ff_overlay_dump.mjs)"
         ),
     }
+
+    // Variables y restricciones (lote F1-B). El oráculo EXACTO es el JS de Flat-Folder
+    // (`FF_CONSTRAINTS_ORACLE`, TSV de `engine/tests/oracle/ff_constraints_dump.mjs`); el CSV
+    // publicado solo se exige en las cinco columnas que reproduce, en las filas del MISMO
+    // archivo, y una fila que difiera debe coincidir con el JS (CSV de otra versión).
+    eprintln!(
+        "solver: {} ejemplos medidos (<= {} caras); CSV: {} filas del mismo archivo \
+         comprobadas (variables, taco-taco, taco-tortilla, tortilla-tortilla, transitividad), \
+         {} discrepancias; reduced_trans distinta en {} (el CSV no la reproduce ni con el JS)",
+        total.constraint_lines.len(),
+        max_faces(),
+        total.csv_solver_checked,
+        total.csv_solver_bad.len(),
+        total.csv_reduced_differs
+    );
+    // Un par sin variable es un error tipado en el port y un TypeError en Flat-Folder: las
+    // filas `ERR` se contrastan con el JS (medido: 1 en 611, `347_morisawa_Raccoon`).
+    for e in &total.constraint_errors {
+        eprintln!("  error de restricciones (¿también en el JS?): {e}");
+    }
+    assert!(
+        total.constraint_errors.len() * 100 <= total.constraint_lines.len(),
+        "demasiados errores al construir restricciones: {:?}",
+        total.constraint_errors
+    );
+    assert!(
+        total.constraint_lines.len() >= 20,
+        "se esperaban >= 20 ejemplos con restricciones, hubo {}",
+        total.constraint_lines.len()
+    );
+    let js_checked = match std::env::var_os("FF_CONSTRAINTS_ORACLE").map(PathBuf::from) {
+        Some(p) if p.is_file() => {
+            let bad = compare_with_js(&total.constraint_lines, &p);
+            for b in bad.iter().take(20) {
+                eprintln!("  DISCREPANCIA CON EL JS: {b}");
+            }
+            assert!(bad.is_empty(), "{} discrepancias con el JS de Flat-Folder", bad.len());
+            eprintln!(
+                "JS de Flat-Folder: {} de {} ejemplos con las mismas cifras del solver",
+                total.constraint_lines.len(),
+                total.constraint_lines.len()
+            );
+            true
+        }
+        _ => {
+            eprintln!(
+                "SALTADO el contraste exacto con el JS: FF_CONSTRAINTS_ORACLE no apunta a un TSV \
+                 (genéralo con engine/tests/oracle/ff_constraints_dump.mjs)"
+            );
+            false
+        }
+    };
+    for b in total.csv_solver_bad.iter().take(20) {
+        eprintln!("  DISCREPANCIA CON EL CSV (fila de otra versión si el JS coincide): {b}");
+    }
+    // Sin JS no hay forma de explicar una fila distinta: se tolera <= 1 % (medido: 1 de 298,
+    // `282_kei_Circus`, cuyo CSV da 782 variables y el JS de Flat-Folder, igual que el port, 786).
+    let allowed =
+        if js_checked { total.csv_solver_checked / 20 } else { total.csv_solver_checked / 100 };
+    assert!(
+        total.csv_solver_bad.len() <= allowed,
+        "{} discrepancias con el CSV",
+        total.csv_solver_bad.len()
+    );
 }
