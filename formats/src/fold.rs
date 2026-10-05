@@ -9,6 +9,8 @@
 //! toma x,y), asignaciones en cualquier caja, `faces_vertices` opcional
 //! (muchos CP reales no lo traen; el editor re-deriva caras con planarize).
 
+mod plane;
+
 use editor_core::import::ImportNote;
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use serde::{Deserialize, Serialize};
@@ -17,10 +19,39 @@ use serde::{Deserialize, Serialize};
 pub enum FoldError {
     Json(String),
     MissingField(&'static str),
-    BadVertex { edge: usize, vertex: usize },
-    BadCoordinate { vertex: usize },
-    UnknownAssignment { edge: usize, value: String },
+    BadVertex {
+        edge: usize,
+        vertex: usize,
+    },
+    BadCoordinate {
+        vertex: usize,
+    },
+    UnknownAssignment {
+        edge: usize,
+        value: String,
+    },
+    /// El frame elegido es un modelo PLEGADO (`foldedForm`) y el archivo no
+    /// trae ningún `creasePattern`. `frame` usa la numeración GLOBAL de FOLD
+    /// (la raíz es el frame 0, `file_frames[i]` es el frame `i+1`).
+    FoldedFormOnly {
+        frame: usize,
+    },
+    /// Los vértices se alejan de su plano ajustado más que un grosor de papel
+    /// (`Z_FLAT_RATIO`): parece un modelo plegado en 3D, no un patrón.
+    /// `spread` es la distancia máxima al plano; `relative` la misma relativa
+    /// a la diagonal del papel.
+    NonPlanar {
+        spread: f64,
+        relative: f64,
+    },
 }
+
+/// Umbral de «papel plano»: distancia máxima de los vértices a su plano
+/// ajustado, relativa a la diagonal. Es el grosor del papel del motor
+/// (`engine::physics::contact_thickness_for(1.0)`, con un test que lo
+/// vigila): por debajo, la altura es indistinguible de una hoja plana; un
+/// modelo plegado queda a 0.1–1 de la diagonal, dos décadas por encima.
+pub const Z_FLAT_RATIO: f64 = 1e-3;
 
 impl std::fmt::Display for FoldError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -36,6 +67,15 @@ impl std::fmt::Display for FoldError {
             FoldError::UnknownAssignment { edge, value } => {
                 write!(f, "asignación FOLD desconocida en la arista {edge}: {value:?}")
             }
+            FoldError::FoldedFormOnly { frame } => write!(
+                f,
+                "el frame {frame} es un modelo PLEGADO (foldedForm), no un patrón de pliegues,                  y el archivo no trae ningún creasePattern"
+            ),
+            FoldError::NonPlanar { spread, relative } => write!(
+                f,
+                "los vértices se alejan hasta {spread:.4} de su plano ({:.1} % del tamaño del                  papel): parece un modelo plegado en 3D, no un patrón de pliegues",
+                relative * 100.0
+            ),
         }
     }
 }
@@ -55,6 +95,11 @@ struct FoldFile {
     /// para reescalar — ver el doc-comment del módulo y `from_fold`.
     #[serde(skip_serializing_if = "Option::is_none")]
     frame_unit: Option<String>,
+    /// Clases del ARCHIVO (FOLD 1.2 `file_classes`: `singleModel`,
+    /// `multiModel`, `animation`, `diagrams`). Solo se LEE: `to_fold` nunca
+    /// lo emite (salida byte-idéntica a la de antes de existir el campo).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_classes: Option<Vec<String>>,
     vertices_coords: Option<Vec<Vec<f64>>>,
     edges_vertices: Option<Vec<[usize; 2]>>,
     edges_assignment: Option<Vec<String>>,
@@ -127,21 +172,40 @@ impl From<&Frame> for FrameFields {
     }
 }
 
+/// ¿Esta lista de clases (las PROPIAS de un frame: no se heredan) contiene
+/// `class`?
+fn has_class(classes: Option<&[String]>, class: &str) -> bool {
+    classes.unwrap_or(&[]).iter().any(|c| c == class)
+}
+
 /// Índice (en `frames`) del frame elegido para importar, o `None` para usar
 /// la raíz directamente. Orden (Requirement "resolución de frames FOLD"):
 /// 1) el primer frame cuyo `frame_classes` contenga `"creasePattern"`;
-/// 2) si ninguno, el frame 0 (`frames[0]`) cuando SÍ hay frames declarados;
-/// 3) si no hay `file_frames`, la raíz.
-fn select_frame(frames: &[Frame]) -> Option<usize> {
-    if let Some(i) = frames.iter().position(|f| {
-        f.frame_classes.as_deref().unwrap_or(&[]).iter().any(|c| c == "creasePattern")
-    }) {
+/// 2) si ninguno y la RAÍZ declara `creasePattern`, la raíz;
+/// 3) si hay frames y `frames[0]` es un `foldedForm` sin `creasePattern`, y la
+///    raíz NO es un `foldedForm` y trae `vertices_coords`, la raíz (antes se
+///    importaba el modelo plegado como si fuera el patrón);
+/// 4) si hay frames, el frame 0 (`frames[0]`);
+/// 5) si no hay `file_frames`, la raíz.
+fn select_frame(
+    frames: &[Frame],
+    root_classes: Option<&[String]>,
+    root_has_coords: bool,
+) -> Option<usize> {
+    if let Some(i) =
+        frames.iter().position(|f| has_class(f.frame_classes.as_deref(), "creasePattern"))
+    {
         return Some(i);
     }
-    if !frames.is_empty() {
-        return Some(0);
+    if has_class(root_classes, "creasePattern") {
+        return None;
     }
-    None
+    let first = frames.first()?;
+    let first_is_folded = has_class(first.frame_classes.as_deref(), "foldedForm");
+    if first_is_folded && !has_class(root_classes, "foldedForm") && root_has_coords {
+        return None;
+    }
+    Some(0)
 }
 
 /// Resuelve el frame elegido (`start`) CAMPO A CAMPO contra su cadena de
@@ -219,6 +283,7 @@ pub fn to_fold(cp: &CreasePattern) -> String {
         // Exportamos siempre un único frame (la raíz): sin unidad declarada
         // ni `file_frames` — ver el doc-comment de ambos campos en `FoldFile`.
         frame_unit: None,
+        file_classes: None,
         vertices_coords: Some(
             cp.vertices.iter().map(|v| vec![v.position.x, v.position.y]).collect(),
         ),
@@ -254,10 +319,40 @@ pub fn to_fold(cp: &CreasePattern) -> String {
 pub struct FoldOutcome {
     pub cp: CreasePattern,
     pub notes: Vec<ImportNote>,
+    /// Avisos propios de FOLD (campo aparte de `notes` a propósito: el
+    /// cliente empareja `ImportNote` y las notas nuevas no deben tocarlo).
+    pub fold_notes: Vec<FoldNote>,
+}
+
+/// Avisos de calidad del import FOLD que la UI debe mostrar (nunca silenciar).
+#[derive(Debug, Clone, PartialEq)]
+pub enum FoldNote {
+    /// Las coordenadas traían una altura despreciable (por debajo de un
+    /// grosor de papel): el patrón se importó proyectado a su plano ajustado.
+    /// `spread` es la distancia máxima de los vértices al plano; `relative`
+    /// la misma relativa a la diagonal del papel.
+    NonPlanarCoords { spread: f64, relative: f64 },
+    /// `file_classes` declara `multiModel`: solo se importó UN modelo.
+    MultiModel { frame: usize },
+    /// `file_classes` declara `diagrams` o `animation`: se importó el frame
+    /// elegido como patrón, pero el archivo es otra cosa.
+    FileClass { class: String, frame: usize },
 }
 
 /// Importa un FOLD como `CreasePattern`. Ver la tolerancia documentada en el
-/// módulo. Las caras ausentes quedan vacías: el camino del editor re-deriva
+/// módulo.
+///
+/// # Criterio de plano
+///
+/// Si algún vértice trae altura (3 componentes), se ajusta un plano por tres
+/// vértices deterministas (A lejano del centroide, B lejano de A, C lejano de
+/// la recta AB) y se mide la DISTANCIA MÁXIMA de los vértices a él, relativa
+/// a la diagonal `L` de la caja envolvente. Hasta `1e-12·L` es un plano
+/// exacto (una lámina plana INCLINADA importa sin aviso); hasta
+/// [`Z_FLAT_RATIO`]·`L` importa con [`FoldNote::NonPlanarCoords`]; por encima
+/// es [`FoldError::NonPlanar`]. Las coordenadas importadas son las del plano
+/// ajustado en una base ortonormal diestra (una isometría: conserva
+/// longitudes y ángulos); con el plano horizontal son las (x, y) literales. Las caras ausentes quedan vacías: el camino del editor re-deriva
 /// caras con `planarize` de todos modos (vía `editor_core::import`).
 pub fn from_fold(json: &str) -> Result<FoldOutcome, FoldError> {
     let file: FoldFile = serde_json::from_str(json).map_err(|e| FoldError::Json(e.to_string()))?;
@@ -266,7 +361,24 @@ pub fn from_fold(json: &str) -> Result<FoldOutcome, FoldError> {
     // FOLD"): ver `select_frame`/`resolve_frame`. Sin `file_frames`, esto es
     // un paso transparente — `chosen` es `None` y `resolved` es la raíz tal
     // cual, mismo comportamiento que antes de este cambio.
-    let chosen = select_frame(file.file_frames.as_deref().unwrap_or(&[]));
+    let chosen = select_frame(
+        file.file_frames.as_deref().unwrap_or(&[]),
+        file.frame_classes.as_deref(),
+        file.vertices_coords.is_some(),
+    );
+    // Clases PROPIAS del frame elegido (la raíz usa `frame_classes`), y su
+    // numeración GLOBAL (raíz = 0, `file_frames[i]` = i+1).
+    let chosen_frame_id = chosen.map_or(0, |i| i + 1);
+    let file_classes = file.file_classes.clone();
+    let chosen_classes: Option<Vec<String>> = match chosen {
+        None => file.frame_classes.clone(),
+        Some(i) => file.file_frames.as_deref().and_then(|fr| fr.get(i)?.frame_classes.clone()),
+    };
+    if has_class(chosen_classes.as_deref(), "foldedForm")
+        && !has_class(chosen_classes.as_deref(), "creasePattern")
+    {
+        return Err(FoldError::FoldedFormOnly { frame: chosen_frame_id });
+    }
     let root = FrameFields {
         frame_inherit: false, // la raíz no tiene padre del que heredar.
         frame_parent: None,
@@ -287,13 +399,44 @@ pub fn from_fold(json: &str) -> Result<FoldOutcome, FoldError> {
     // el caso PARCIAL antes de este cambio.
     let assignments = resolved.edges_assignment.unwrap_or_default();
 
-    let mut vertices = Vec::with_capacity(coords.len());
     for (i, c) in coords.iter().enumerate() {
         if c.len() < 2 || !c[0].is_finite() || !c[1].is_finite() {
             return Err(FoldError::BadCoordinate { vertex: i });
         }
+    }
+
+    // Criterio de plano (ver el doc-comment de la función): sin altura en
+    // ningún vértice no hay comprobación y las (x, y) pasan LITERALES.
+    let mut fold_notes = Vec::new();
+    let positions: Vec<[f64; 2]> = match plane::planarity(&coords) {
+        None => coords.iter().map(|c| [c[0], c[1]]).collect(),
+        Some(fit) => {
+            if fit.spread > Z_FLAT_RATIO * fit.length {
+                return Err(FoldError::NonPlanar { spread: fit.spread, relative: fit.relative() });
+            }
+            if fit.spread > plane::EXACT_RATIO * fit.length {
+                fold_notes.push(FoldNote::NonPlanarCoords {
+                    spread: fit.spread,
+                    relative: fit.relative(),
+                });
+            }
+            plane::project_to_plane(&coords, fit.normal)
+        }
+    };
+    // `file_classes` (FOLD 1.2): lo que el ARCHIVO dice ser. Se avisa, no se
+    // veta: el frame elegido sigue siendo un patrón importable.
+    for class in file_classes.iter().flatten() {
+        match class.as_str() {
+            "multiModel" => fold_notes.push(FoldNote::MultiModel { frame: chosen_frame_id }),
+            "diagrams" | "animation" => fold_notes
+                .push(FoldNote::FileClass { class: class.clone(), frame: chosen_frame_id }),
+            _ => {}
+        }
+    }
+    let mut vertices = Vec::with_capacity(coords.len());
+    for p in positions {
         vertices.push(Vertex {
-            position: nalgebra::Point2::new(c[0], c[1]),
+            position: nalgebra::Point2::new(p[0], p[1]),
             // Provisional: se recalcula abajo con las aristas B/C.
             is_boundary: false,
         });
@@ -345,7 +488,7 @@ pub fn from_fold(json: &str) -> Result<FoldOutcome, FoldError> {
         notes.push(ImportNote::DeclaredUnit(unit));
     }
 
-    Ok(FoldOutcome { cp: CreasePattern { vertices, creases, faces }, notes })
+    Ok(FoldOutcome { cp: CreasePattern { vertices, creases, faces }, notes, fold_notes })
 }
 
 #[cfg(test)]
@@ -615,5 +758,387 @@ mod tests {
         assert_eq!(cp.creases[1].assignment, CreaseAssignment::Valley);
         assert_eq!(cp.creases[2].assignment, CreaseAssignment::Flat, "sin asignación: U -> Flat");
         assert_eq!(cp.creases[3].assignment, CreaseAssignment::Flat, "sin asignación: U -> Flat");
+    }
+
+    /// GUARDIA de no regresion (F2.1): la salida de `to_fold` es BYTE A BYTE
+    /// la de antes de F2. El literal se capturo ANTES de tocar `FoldFile`;
+    /// los campos nuevos (`file_classes`) son solo de lectura y no se emiten.
+    #[test]
+    fn to_fold_literal_no_cambia() {
+        let v =
+            |x: f64, y: f64| Vertex { position: nalgebra::Point2::new(x, y), is_boundary: true };
+        let cp = CreasePattern {
+            vertices: vec![v(0.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)],
+            creases: vec![
+                Crease {
+                    v0: 0,
+                    v1: 1,
+                    assignment: CreaseAssignment::Border,
+                    target_fold_angle: 0.0,
+                },
+                Crease {
+                    v0: 1,
+                    v1: 2,
+                    assignment: CreaseAssignment::Mountain,
+                    target_fold_angle: -std::f64::consts::PI,
+                },
+            ],
+            faces: vec![Face { vertices: vec![0, 1, 2] }],
+        };
+        let esperado = r#"{
+  "file_spec": 1.2,
+  "file_creator": "origami-patterns",
+  "frame_classes": [
+    "creasePattern"
+  ],
+  "vertices_coords": [
+    [
+      0.0,
+      0.0
+    ],
+    [
+      1.0,
+      0.0
+    ],
+    [
+      0.0,
+      1.0
+    ]
+  ],
+  "edges_vertices": [
+    [
+      0,
+      1
+    ],
+    [
+      1,
+      2
+    ]
+  ],
+  "edges_assignment": [
+    "B",
+    "M"
+  ],
+  "edges_foldAngle": [
+    0.0,
+    -180.0
+  ],
+  "faces_vertices": [
+    [
+      0,
+      1,
+      2
+    ]
+  ]
+}"#;
+        assert_eq!(to_fold(&cp), esperado);
+    }
+    // ---- F2.2 / F2.3: seleccion de frame y modelo plegado -------------------
+
+    /// Cuerpo comun de los fixtures: un cuadrado de lado `lado` con borde.
+    fn cuadrado(lado: f64) -> String {
+        format!(
+            r#""vertices_coords": [[0,0],[{l},0],[{l},{l}],[0,{l}]],
+            "edges_vertices": [[0,1],[1,2],[2,3],[3,0]],
+            "edges_assignment": ["B","B","B","B"]"#,
+            l = lado
+        )
+    }
+
+    /// GARANTIZA la regla 2 de `select_frame`: la RAIZ declara `creasePattern`
+    /// y `file_frames[0]` es `foldedForm` -> se importa la RAIZ (antes se
+    /// importaba el modelo plegado en silencio).
+    #[test]
+    fn raiz_crease_pattern_gana_a_un_frame_plegado() {
+        let json = format!(
+            r#"{{
+            "frame_classes": ["creasePattern"],
+            {raiz},
+            "file_frames": [{{ "frame_classes": ["foldedForm"], {plegado} }}]
+        }}"#,
+            raiz = cuadrado(1.0),
+            plegado = cuadrado(9.0)
+        );
+        let cp = from_fold(&json).expect("importa la raiz").cp;
+        assert!(cp.vertices.iter().all(|v| v.position.x <= 1.0), "lado 1 = raiz, no el 9 plegado");
+    }
+
+    /// GARANTIZA la regla 3: raiz SIN clase + `file_frames[0]` `foldedForm`
+    /// -> la raiz (tiene coordenadas y no es un plegado).
+    #[test]
+    fn raiz_sin_clase_gana_a_un_frame_plegado() {
+        let json = format!(
+            r#"{{ {raiz}, "file_frames": [{{ "frame_classes": ["foldedForm"], {plegado} }}] }}"#,
+            raiz = cuadrado(1.0),
+            plegado = cuadrado(9.0)
+        );
+        let cp = from_fold(&json).expect("importa la raiz").cp;
+        assert!(cp.vertices.iter().all(|v| v.position.x <= 1.0));
+    }
+
+    /// GARANTIZA la regla 3 (negativa): si la raiz no trae `vertices_coords`
+    /// no hay raiz que importar -> frame 1 plegado -> `FoldedFormOnly{1}`.
+    #[test]
+    fn raiz_sin_coordenadas_con_frame_plegado_es_error_del_frame_1() {
+        let json = format!(
+            r#"{{ "file_frames": [{{ "frame_classes": ["foldedForm"], {plegado} }}] }}"#,
+            plegado = cuadrado(9.0)
+        );
+        assert!(matches!(from_fold(&json), Err(FoldError::FoldedFormOnly { frame: 1 })));
+    }
+
+    /// GARANTIZA la regla 5: sin frames, se importa la raiz como siempre.
+    #[test]
+    fn sin_frames_se_importa_la_raiz() {
+        let json = format!("{{ {} }}", cuadrado(2.0));
+        assert_eq!(from_fold(&json).expect("raiz").cp.vertices.len(), 4);
+    }
+
+    /// GARANTIZA la regla 1: un frame con `creasePattern` se elige aunque la
+    /// raiz tambien lo declare (igual que antes de F2).
+    #[test]
+    fn frame_con_crease_pattern_se_elige_antes_que_la_raiz() {
+        let json = format!(
+            r#"{{
+            "frame_classes": ["creasePattern"], {raiz},
+            "file_frames": [{{ "frame_classes": ["creasePattern"], {otro} }}]
+        }}"#,
+            raiz = cuadrado(1.0),
+            otro = cuadrado(5.0)
+        );
+        let cp = from_fold(&json).expect("importa").cp;
+        assert!(cp.vertices.iter().any(|v| v.position.x == 5.0), "el frame, no la raiz");
+    }
+
+    /// GARANTIZA F2-3: una raiz `foldedForm` sin frames es un veto con la
+    /// numeracion global (raiz = frame 0).
+    #[test]
+    fn raiz_folded_form_sin_frames_es_folded_form_only_0() {
+        let json = format!(r#"{{ "frame_classes": ["foldedForm"], {} }}"#, cuadrado(1.0));
+        assert!(matches!(from_fold(&json), Err(FoldError::FoldedFormOnly { frame: 0 })));
+    }
+
+    /// GARANTIZA que un frame que declara AMBAS clases NO es un veto.
+    #[test]
+    fn frame_con_ambas_clases_no_es_veto() {
+        let json =
+            format!(r#"{{ "frame_classes": ["creasePattern","foldedForm"], {} }}"#, cuadrado(1.0));
+        assert!(from_fold(&json).is_ok());
+    }
+
+    /// GARANTIZA que el mensaje del veto es concreto (se ve ya en la barra).
+    #[test]
+    fn folded_form_only_display_es_concreto() {
+        let msg = FoldError::FoldedFormOnly { frame: 1 }.to_string();
+        assert!(msg.contains("foldedForm") && msg.contains("creasePattern"), "{msg}");
+        assert!(msg.contains("frame 1"), "{msg}");
+    }
+    // ---- F2.6: criterio de plano integrado en from_fold ---------------------
+
+    /// FOLD de un cuadrado con las alturas dadas (z por vertice) y borde.
+    fn cuadrado_3d(p: [[f64; 3]; 4]) -> String {
+        format!(
+            r#"{{
+            "vertices_coords": [[{},{},{}],[{},{},{}],[{},{},{}],[{},{},{}]],
+            "edges_vertices": [[0,1],[1,2],[2,3],[3,0]],
+            "edges_assignment": ["B","B","B","B"]
+        }}"#,
+            p[0][0],
+            p[0][1],
+            p[0][2],
+            p[1][0],
+            p[1][1],
+            p[1][2],
+            p[2][0],
+            p[2][1],
+            p[2][2],
+            p[3][0],
+            p[3][1],
+            p[3][2]
+        )
+    }
+
+    fn lado(cp: &CreasePattern, k: usize) -> f64 {
+        let c = &cp.creases[k];
+        (cp.vertices[c.v0].position - cp.vertices[c.v1].position).norm()
+    }
+
+    /// GARANTIZA (I1): el fixture laxo `[x,y,0]` importa con las x,y de
+    /// siempre, BIT A BIT, y sin nota nueva.
+    #[test]
+    fn plano_horizontal_a_cero_importa_identico_y_sin_nota() {
+        let json =
+            cuadrado_3d([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0]]);
+        let out = from_fold(&json).expect("importa");
+        assert!(out.fold_notes.is_empty());
+        assert_eq!(out.cp.vertices[2].position, nalgebra::Point2::new(2.0, 2.0));
+        assert_eq!(out.cp.vertices[1].position, nalgebra::Point2::new(2.0, 0.0));
+    }
+
+    /// GARANTIZA: un plano z = 5 constante importa sin nota (la altura
+    /// constante no es «no planar») y con las x,y literales.
+    #[test]
+    fn plano_horizontal_a_z_5_importa_sin_nota() {
+        let json =
+            cuadrado_3d([[0.0, 0.0, 5.0], [2.0, 0.0, 5.0], [2.0, 2.0, 5.0], [0.0, 2.0, 5.0]]);
+        let out = from_fold(&json).expect("importa");
+        assert!(out.fold_notes.is_empty());
+        assert_eq!(out.cp.vertices[2].position, nalgebra::Point2::new(2.0, 2.0));
+    }
+
+    /// GARANTIZA: una lamina plana INCLINADA exacta (z = x) importa sin nota
+    /// y por una ISOMETRIA: el cuadrado de lado 2 sale de lado 2.
+    #[test]
+    fn lamina_inclinada_exacta_importa_con_isometria() {
+        let s = std::f64::consts::SQRT_2;
+        let a = 2.0 / s;
+        let json = cuadrado_3d([[0.0, 0.0, 0.0], [a, 0.0, a], [a, 2.0, a], [0.0, 2.0, 0.0]]);
+        let out = from_fold(&json).expect("la lamina inclinada es un patron valido");
+        assert!(out.fold_notes.is_empty(), "plano exacto: sin nota {:?}", out.fold_notes);
+        for k in 0..4 {
+            assert!((lado(&out.cp, k) - 2.0).abs() < 1e-9, "lado {k}: {}", lado(&out.cp, k));
+        }
+    }
+
+    /// GARANTIZA: un plano vertical (y = 0) importa sin nota conservando las
+    /// longitudes.
+    #[test]
+    fn plano_vertical_importa_conservando_longitudes() {
+        let json =
+            cuadrado_3d([[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 0.0, 4.0], [0.0, 0.0, 4.0]]);
+        let out = from_fold(&json).expect("importa");
+        assert!(out.fold_notes.is_empty());
+        let lados: Vec<f64> = (0..4).map(|k| lado(&out.cp, k)).collect();
+        for (l, e) in lados.iter().zip([3.0, 4.0, 3.0, 4.0]) {
+            assert!((l - e).abs() < 1e-9, "{lados:?}");
+        }
+    }
+
+    /// GARANTIZA: altura despreciable (1e-4 de la diagonal, por debajo del
+    /// grosor de papel) -> importa Y avisa con `NonPlanarCoords`.
+    #[test]
+    fn altura_despreciable_importa_con_nota() {
+        let h = 1e-4 * 2.0f64.sqrt();
+        let json = cuadrado_3d([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, h]]);
+        let out = from_fold(&json).expect("importa");
+        match out.fold_notes.as_slice() {
+            [FoldNote::NonPlanarCoords { spread, relative }] => {
+                assert!(*spread > 0.0);
+                assert!((1e-4 / 3.0..=1e-4 * 3.0).contains(relative), "relative = {relative}");
+            }
+            otro => panic!("se esperaba una NonPlanarCoords, salio {otro:?}"),
+        }
+    }
+
+    /// GARANTIZA (medicion del design): ruido de 0.1·Z_FLAT·L sobre un plano
+    /// INCLINADO no se sobre-rechaza: el ajuste por tres vertices importa.
+    #[test]
+    fn ruido_decimo_de_z_flat_sobre_plano_inclinado_importa() {
+        // Rejilla 5x5 sobre z = 0.3x + 0.2y con ruido deterministico ±eps.
+        let l_aprox = (16.0f64 + 16.0 + (0.3f64 * 4.0 + 0.2 * 4.0).powi(2)).sqrt();
+        let eps = 0.1 * Z_FLAT_RATIO * l_aprox;
+        let mut coords = Vec::new();
+        let mut aristas = Vec::new();
+        for k in 0..25usize {
+            let (i, j) = ((k / 5) as f64, (k % 5) as f64);
+            let ruido = if k % 3 == 0 {
+                eps
+            } else if k % 3 == 1 {
+                -eps
+            } else {
+                0.0
+            };
+            coords.push(format!("[{i},{j},{}]", 0.3 * i + 0.2 * j + ruido));
+            if k % 5 != 4 {
+                aristas.push(format!("[{k},{}]", k + 1));
+            }
+        }
+        let json = format!(
+            r#"{{"vertices_coords": [{}], "edges_vertices": [{}], "edges_assignment": [{}]}}"#,
+            coords.join(","),
+            aristas.join(","),
+            vec![r#""M""#; aristas.len()].join(",")
+        );
+        assert!(from_fold(&json).is_ok(), "el ruido de 0.1·Z_FLAT no debe rechazarse");
+    }
+
+    /// GARANTIZA: un modelo plegado (alturas lejos de un plano) es un veto
+    /// con el % en el mensaje.
+    #[test]
+    fn modelo_plegado_es_error_no_planar() {
+        let json =
+            cuadrado_3d([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.3], [0.0, 1.0, 0.0]]);
+        let err = from_fold(&json).expect_err("no es un patron plano");
+        match &err {
+            FoldError::NonPlanar { relative, .. } => assert!(*relative > Z_FLAT_RATIO),
+            otro => panic!("se esperaba NonPlanar, salio {otro:?}"),
+        }
+        let msg = err.to_string();
+        assert!(msg.contains('%') && msg.contains("plegado"), "{msg}");
+    }
+
+    /// GARANTIZA: con TODOS los vertices de 2 componentes no hay comprobacion
+    /// ni nota (el camino de siempre).
+    #[test]
+    fn dos_componentes_no_se_comprueban() {
+        let json = format!("{{ {} }}", cuadrado(2.0));
+        let out = from_fold(&json).expect("importa");
+        assert!(out.fold_notes.is_empty());
+        assert_eq!(out.cp.vertices[2].position, nalgebra::Point2::new(2.0, 2.0));
+    }
+
+    /// GARANTIZA: Z_FLAT_RATIO coincide con el grosor del papel del motor
+    /// (`PAPER_THICKNESS_RATIO` es privado: se lee por `contact_thickness_for`).
+    #[test]
+    fn z_flat_ratio_es_el_grosor_de_papel_del_motor() {
+        assert_eq!(Z_FLAT_RATIO, engine::physics::contact_thickness_for(1.0));
+    }
+    // ---- F2.7: file_classes -> notas -----------------------------------------
+
+    fn con_file_classes(clases: &str) -> String {
+        format!(r#"{{ "file_classes": {clases}, {} }}"#, cuadrado(1.0))
+    }
+
+    /// GARANTIZA F2-4: `multiModel` avisa de que solo se importo un modelo.
+    #[test]
+    fn multi_model_emite_nota() {
+        let out = from_fold(&con_file_classes(r#"["multiModel"]"#)).expect("importa");
+        assert_eq!(out.fold_notes, vec![FoldNote::MultiModel { frame: 0 }]);
+    }
+
+    /// GARANTIZA F2-4: `diagrams` y `animation` avisan con su clase.
+    #[test]
+    fn diagrams_y_animation_emiten_file_class() {
+        for clase in ["diagrams", "animation"] {
+            let out = from_fold(&con_file_classes(&format!(r#"["{clase}"]"#))).expect("importa");
+            assert_eq!(
+                out.fold_notes,
+                vec![FoldNote::FileClass { class: clase.to_string(), frame: 0 }]
+            );
+        }
+    }
+
+    /// GARANTIZA: `file_classes` vacio, ausente o `singleModel` -> sin nota.
+    #[test]
+    fn file_classes_inocuas_no_emiten_nota() {
+        for json in [
+            con_file_classes("[]"),
+            con_file_classes(r#"["singleModel"]"#),
+            format!("{{ {} }}", cuadrado(1.0)),
+        ] {
+            assert!(from_fold(&json).expect("importa").fold_notes.is_empty());
+        }
+    }
+
+    /// GARANTIZA: el numero de frame de la nota es el del frame ELEGIDO.
+    #[test]
+    fn la_nota_lleva_el_frame_elegido() {
+        let json = format!(
+            r#"{{ "file_classes": ["multiModel"],
+                 "file_frames": [{{ "frame_classes": ["creasePattern"], {} }}] }}"#,
+            cuadrado(1.0)
+        );
+        let out = from_fold(&json).expect("importa");
+        assert_eq!(out.fold_notes, vec![FoldNote::MultiModel { frame: 1 }]);
     }
 }
