@@ -310,7 +310,8 @@ fn solve_lim() -> usize {
 }
 
 fn params_for(max_states: usize) -> LayerParams {
-    LayerParams { max_states, ..LayerParams::default() }
+    // Los oráculos comparan contra Flat-Folder, que no tiene tope: sin tope.
+    LayerParams { max_states, ..LayerParams::default().without_cap() }
 }
 
 /// ¿La asignación de un estado resuelto cumple TODAS las restricciones (la transitividad sin
@@ -494,6 +495,63 @@ setup_sec,solve_sec\n\
     assert_eq!(
         rows[1].1,
         CsvRow { vertices: 19, edges: 36, faces: 18, eps: 8, solver: [117, 21, 88, 0, 420, 214] }
+    );
+}
+
+/// Las columnas finales del CSV que el lote F1-E contrasta con el port: `limited`, `states` y
+/// `component_assignments` (se cuentan desde la derecha, igual que en `parse_csv`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CsvStates {
+    /// `no limit` o el tope por componente con el que se generó la fila.
+    limited: String,
+    /// Estados plegados (producto de las soluciones por componente), tal cual en el CSV.
+    states: String,
+    /// `|n0|n1|...|`: soluciones por componente.
+    assignments: String,
+}
+
+fn parse_csv_states(text: &str) -> Vec<(String, CsvStates)> {
+    let mut rows = Vec::new();
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        let n = f.len();
+        if n < 19 {
+            continue;
+        }
+        rows.push((
+            f[0].trim().to_string(),
+            CsvStates {
+                limited: f[n - 5].trim().to_string(),
+                states: f[n - 4].trim().to_string(),
+                assignments: f[n - 3].trim().to_string(),
+            },
+        ));
+    }
+    rows
+}
+
+#[test]
+fn el_csv_publica_estados_y_soluciones_por_componente() {
+    let text = "number,author,title,vertices,edges,faces,eps,variables,taco-taco,taco-tortilla,\
+tortilla-tortilla,transitivity,reduced_trans,components,limited,states,component_assignments,\
+setup_sec,solve_sec\n\
+001,Traditional,Sailboat,23,42,20,8,158,42,116,0,724,444,2,no limit,4,|1|4|,0.0151,0.0007\n\
+002,Ku,J. A B,extra,19,36,18,8,117,21,88,0,420,214,3,10000,10000,|1|10000|,0.0072,0.0004\n";
+    let rows = parse_csv_states(text);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].0, "001");
+    assert_eq!(
+        rows[0].1,
+        CsvStates { limited: "no limit".into(), states: "4".into(), assignments: "|1|4|".into() }
+    );
+    assert_eq!(rows[1].0, "002");
+    assert_eq!(
+        rows[1].1,
+        CsvStates {
+            limited: "10000".into(),
+            states: "10000".into(),
+            assignments: "|1|10000|".into()
+        }
     );
 }
 
@@ -1232,4 +1290,399 @@ fn flat_layers_corpus() {
     if seen == 0 {
         eprintln!("SALTADO: ORIGAMI_FOLD_DIR no tiene los FOLD del corpus");
     }
+}
+
+// ------------------------------------------------------- estados y rendimiento (F1-E)
+
+/// Un ejemplo local de Flat-Folder listo para el port, con sus filas del CSV.
+struct LocalExample {
+    /// `conjunto/archivo`.
+    key: String,
+    row: CsvRow,
+    csv: CsvStates,
+    /// `setup_sec` y `solve_sec` publicados.
+    csv_secs: (f64, f64),
+    input: FlatInput,
+    marks: Vec<EdgeMark>,
+    flipped: Vec<bool>,
+}
+
+impl LocalExample {
+    fn job(&self, params: LayerParams) -> FlatLayerJob {
+        FlatLayerJob::from_input(
+            self.input.clone(),
+            self.marks.clone(),
+            self.flipped.clone(),
+            params,
+        )
+    }
+}
+
+/// Los ejemplos de `set` con fila en el CSV y a lo sumo `max_faces` caras, en orden de nombre.
+fn load_examples(root: &std::path::Path, set: &str, max_faces: usize) -> Vec<LocalExample> {
+    let Ok(csv) = std::fs::read_to_string(root.join(format!("{set}_data.csv"))) else {
+        eprintln!("SALTADO {set}: sin {set}_data.csv");
+        return Vec::new();
+    };
+    let rows = parse_csv(&csv);
+    let states = parse_csv_states(&csv);
+    let secs: std::collections::BTreeMap<String, (f64, f64)> = csv
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split(',').collect();
+            let n = f.len();
+            (n >= 19).then(|| {
+                let sec = |i: usize| f[n - i].trim().parse().unwrap_or(f64::NAN);
+                (f[0].trim().to_string(), (sec(2), sec(1)))
+            })
+        })
+        .collect();
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(set))
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    files.sort();
+    let mut out = Vec::new();
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if !name.ends_with(".fold") {
+            continue;
+        }
+        let number: String = name.chars().take(3).collect();
+        let (Some((_, row)), Some((_, st)), Some(&csv_secs)) = (
+            rows.iter().find(|(n, _)| *n == number),
+            states.iter().find(|(n, _)| *n == number),
+            secs.get(&number),
+        ) else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Some(raw) = parse_raw_fold(&text) else { continue };
+        if raw.fv.len() > max_faces {
+            continue;
+        }
+        let Some((positions, flipped)) = ff_folded_positions(&raw) else { continue };
+        out.push(LocalExample {
+            key: format!("{set}/{name}"),
+            row: *row,
+            csv: st.clone(),
+            csv_secs,
+            marks: raw_marks(&raw),
+            input: FlatInput { positions, edges: raw.ev.clone(), faces: raw.fv.clone() },
+            flipped,
+        });
+    }
+    out
+}
+
+/// ¿Es el MISMO archivo que el de la fila del CSV? (vértices, aristas, caras y `eps`).
+fn same_file_as_csv(ex: &LocalExample, solved: &engine::flat_layers::job::SolvedLayers) -> bool {
+    let o = solved.stats.overlay;
+    (o.vertices, o.edges, o.faces) == (ex.row.vertices, ex.row.edges, ex.row.faces)
+        && (1u64 << o.eps_i) == ex.row.eps
+}
+
+/// Columna `states` del CSV: los estados por componente con el MISMO tope que el CSV
+/// (`FF_STATES_LIM`, 10000 por defecto), en las filas del mismo archivo. Exige
+/// `component_assignments` y `states` IDÉNTICOS a los publicados. `FF_STATES_MAX_FACES`
+/// (120 por defecto) acota el tamaño.
+#[test]
+#[ignore = "necesita FF_EXAMPLES_DIR (la carpeta examples de Flat-Folder)"]
+fn flat_layers_csv_states_oracle() {
+    let Some(root) = examples_dir() else {
+        eprintln!("SALTADO: FF_EXAMPLES_DIR no apunta a la carpeta examples de Flat-Folder");
+        return;
+    };
+    let max_faces: usize =
+        std::env::var("FF_STATES_MAX_FACES").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    let lim: usize =
+        std::env::var("FF_STATES_LIM").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let (mut compared, mut stale, mut limited_rows, mut capped_rows) =
+        (0usize, 0usize, 0usize, 0usize);
+    let mut bad: Vec<String> = Vec::new();
+    let started = std::time::Instant::now();
+    for set in ["instagram", "grids"] {
+        for ex in load_examples(&root, set, max_faces) {
+            let mut job = ex.job(params_for(lim));
+            while job.step(u64::MAX) != JobStatus::Done {}
+            let Some(Ok(FlatLayers::Solved(s))) = job.into_result() else {
+                bad.push(format!("{}: sin estado", ex.key));
+                continue;
+            };
+            if !same_file_as_csv(&ex, &s) {
+                stale += 1;
+                continue;
+            }
+            compared += 1;
+            let ours: Vec<usize> = s.solution.counts();
+            let csv_counts: Vec<u128> = ex
+                .csv
+                .assignments
+                .split('|')
+                .filter(|x| !x.is_empty())
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if ex.csv.limited != "no limit" {
+                limited_rows += 1;
+            }
+            // Una componente en nuestro tope solo puede compararse como «el CSV da al menos
+            // tanto»; las demás (y los estados totales, si ninguna toca el tope) por igualdad.
+            let capped = ours.contains(&lim);
+            let same_len = ours.len() == csv_counts.len();
+            let ok = same_len
+                && ours.iter().zip(&csv_counts).all(|(&n, &c)| {
+                    if n == lim {
+                        c >= lim as u128
+                    } else {
+                        c == n as u128
+                    }
+                })
+                && (capped || s.states().to_string() == ex.csv.states);
+            if capped {
+                capped_rows += 1;
+            }
+            if !ok {
+                bad.push(format!(
+                    "{}: port {ours:?} / {} != CSV {} / {}",
+                    ex.key,
+                    s.states(),
+                    ex.csv.assignments,
+                    ex.csv.states
+                ));
+            }
+        }
+    }
+    eprintln!(
+        "estados: {compared} filas del mismo archivo comparadas (<= {max_faces} caras, tope {lim}), \
+         {limited_rows} con tope en el CSV, {capped_rows} tocan nuestro tope (comparadas como «al menos»), {stale} de otra versión, {} discrepancias, {:?}",
+        bad.len(),
+        started.elapsed()
+    );
+    for b in bad.iter().take(20) {
+        eprintln!("  DISCREPANCIA: {b}");
+    }
+    assert!(compared >= 20, "se esperaban >= 20 filas comparables, hubo {compared}");
+    assert!(bad.is_empty(), "{} discrepancias con el CSV", bad.len());
+}
+
+/// Rendimiento del PRIMER estado (`max_states = 1`, sin tope) sobre los ejemplos locales:
+/// mediana y p90 del tiempo total (overlay + problema + asignación inicial + búsqueda +
+/// estado), con el tiempo del CSV (setup+solve del JS, todos los estados) de las MISMAS filas
+/// al lado. `FF_PERF_MAX_FACES` (400 por defecto) y `FF_PERF_MIN_FACES` (0) acotan el tamaño; `FF_PERF_OUT` escribe un
+/// TSV `ejemplo caras variables ms unidades unidades_de_busqueda csv_ms`. Cada ejemplo rápido
+/// (< 1 s) se corre DOS veces y se exige el mismo resultado (determinismo).
+#[test]
+#[ignore = "necesita FF_EXAMPLES_DIR; mide tiempos: ejecutar con --profile ci y --nocapture"]
+fn flat_layers_perf() {
+    let Some(root) = examples_dir() else {
+        eprintln!("SALTADO: FF_EXAMPLES_DIR no apunta a la carpeta examples de Flat-Folder");
+        return;
+    };
+    let max_faces: usize =
+        std::env::var("FF_PERF_MAX_FACES").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
+    let min_faces: usize =
+        std::env::var("FF_PERF_MIN_FACES").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut ms: Vec<f64> = Vec::new();
+    let mut csv_total: Vec<f64> = Vec::new();
+    let mut tsv = String::new();
+    let mut max_search_units = 0u64;
+    let mut max_overlay = (0.0f64, String::new(), 0usize);
+    let mut max_overlay_step = (0.0f64, String::new(), 0usize);
+    let mut slowest = (String::new(), 0.0f64);
+    for set in ["instagram", "grids"] {
+        for ex in load_examples(&root, set, max_faces) {
+            if ex.input.faces.len() <= min_faces {
+                continue;
+            }
+            let t = std::time::Instant::now();
+            let mut job = ex.job(params_for(1));
+            let mut search_from: Option<u64> = None;
+            // El overlay es de varias unidades (un barrido del eps por paso): se mide el total
+            // y el paso más caro.
+            let mut overlay_step = 0.0f64;
+            while job.phase() == engine::flat_layers::job::LayerPhase::Overlay {
+                let s = std::time::Instant::now();
+                if job.step(1) == JobStatus::Done {
+                    break;
+                }
+                overlay_step = overlay_step.max(s.elapsed().as_secs_f64() * 1000.0);
+            }
+            if overlay_step > max_overlay_step.0 {
+                max_overlay_step = (overlay_step, ex.key.clone(), ex.input.faces.len());
+            }
+            let overlay_ms = t.elapsed().as_secs_f64() * 1000.0;
+            if overlay_ms > max_overlay.0 {
+                max_overlay = (overlay_ms, ex.key.clone(), ex.input.faces.len());
+            }
+            while job.step(256) != JobStatus::Done {
+                if search_from.is_none()
+                    && job.phase() == engine::flat_layers::job::LayerPhase::Search
+                {
+                    search_from = Some(job.units_done());
+                }
+            }
+            let elapsed = t.elapsed().as_secs_f64() * 1000.0;
+            let units = job.units_done();
+            let result = job.into_result();
+            let Some(Ok(FlatLayers::Solved(s))) = result else {
+                eprintln!("  {}: sin estado ({result:?})", ex.key);
+                continue;
+            };
+            if !same_file_as_csv(&ex, &s) {
+                continue;
+            }
+            let search_units = units.saturating_sub(search_from.unwrap_or(units));
+            max_search_units = max_search_units.max(search_units);
+            if elapsed < 1000.0 {
+                let mut again = ex.job(params_for(1));
+                while again.step(u64::MAX) != JobStatus::Done {}
+                let Some(Ok(FlatLayers::Solved(s2))) = again.into_result() else {
+                    panic!("{}: la segunda corrida no resolvió", ex.key);
+                };
+                assert_eq!(state_digest(&s.state), state_digest(&s2.state), "{}", ex.key);
+                assert_eq!(s.solution.counts(), s2.solution.counts(), "{}", ex.key);
+            }
+            if elapsed > slowest.1 {
+                slowest = (ex.key.clone(), elapsed);
+            }
+            let csv_ms = (ex.csv_secs.0 + ex.csv_secs.1) * 1000.0;
+            ms.push(elapsed);
+            csv_total.push(csv_ms);
+            tsv.push_str(&format!(
+                "{}\t{}\t{}\t{elapsed:.3}\t{units}\t{search_units}\t{csv_ms:.1}\n",
+                ex.key,
+                ex.input.faces.len(),
+                s.stats.variables,
+            ));
+        }
+    }
+    let quantile = |v: &[f64], q: f64| -> f64 {
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        s.get(((s.len().max(1) - 1) as f64 * q) as usize).copied().unwrap_or(f64::NAN)
+    };
+    eprintln!(
+        "rendimiento ({} ejemplos del mismo archivo, <= {max_faces} caras, primer estado):\n  \
+         port: mediana {:.1} ms, p90 {:.1} ms, máx {:.1} ms ({})\n  \
+         CSV (JS, setup+solve, todos los estados): mediana {:.1} ms, p90 {:.1} ms\n  \
+         unidades de búsqueda máximas en un ejemplo: {max_search_units}
+           overlay entero más caro: {:.1} ms en {} ({} caras); paso de overlay más caro:          {:.1} ms en {} ({} caras)",
+        ms.len(),
+        quantile(&ms, 0.5),
+        quantile(&ms, 0.9),
+        quantile(&ms, 1.0),
+        slowest.0,
+        quantile(&csv_total, 0.5),
+        quantile(&csv_total, 0.9),
+        max_overlay.0,
+        max_overlay.1,
+        max_overlay.2,
+        max_overlay_step.0,
+        max_overlay_step.1,
+        max_overlay_step.2,
+    );
+    if let Some(out) = std::env::var_os("FF_PERF_OUT") {
+        std::fs::write(out, tsv).expect("escribe FF_PERF_OUT");
+    }
+    assert!(min_faces > 0 || ms.len() >= 20, "se esperaban >= 20 ejemplos, hubo {}", ms.len());
+}
+
+/// Coste de UNA propagación de la búsqueda (la unidad del tope `work_cap`) en los ejemplos
+/// locales: para cada ejemplo se prepara el job hasta la fase de búsqueda y se le deja buscar
+/// hasta `max_states = 10000` con un tope de `FF_RATE_CAP` unidades (2000 por defecto), midiendo
+/// el tiempo de la búsqueda. Imprime la distribución de µs por unidad y cuántos ejemplos
+/// agotan el tope. `FF_RATE_MAX_FACES` (400) y `FF_RATE_MIN_FACES` (0) acotan el tamaño;
+/// `FF_RATE_OUT` escribe `ejemplo caras variables unidades ms resultado`.
+#[test]
+#[ignore = "necesita FF_EXAMPLES_DIR; mide tiempos: ejecutar con --profile ci y --nocapture"]
+fn flat_layers_search_rate() {
+    let Some(root) = examples_dir() else {
+        eprintln!("SALTADO: FF_EXAMPLES_DIR no apunta a la carpeta examples de Flat-Folder");
+        return;
+    };
+    let env = |k: &str, d: usize| -> usize {
+        std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d)
+    };
+    let (max_faces, min_faces, cap) =
+        (env("FF_RATE_MAX_FACES", 400), env("FF_RATE_MIN_FACES", 0), env("FF_RATE_CAP", 2000));
+    let mut tsv = String::new();
+    let mut rates: Vec<f64> = Vec::new();
+    let (mut measured, mut capped) = (0usize, 0usize);
+    for set in ["instagram", "grids"] {
+        for ex in load_examples(&root, set, max_faces) {
+            if ex.input.faces.len() <= min_faces {
+                continue;
+            }
+            let params = LayerParams {
+                max_states: 10_000,
+                work_cap: Some(cap as u64),
+                ..LayerParams::default()
+            };
+            let mut job = ex.job(params);
+            // Hasta la fase de búsqueda (un paso de 1 unidad no se pasa de fase).
+            while job.phase() != engine::flat_layers::job::LayerPhase::Search {
+                if job.step(1) == JobStatus::Done {
+                    break;
+                }
+            }
+            if job.phase() != engine::flat_layers::job::LayerPhase::Search {
+                continue;
+            }
+            let before = job.units_done();
+            let t = std::time::Instant::now();
+            while job.step(u64::MAX) != JobStatus::Done {}
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let units = job.units_done() - before;
+            let kind = match job.into_result() {
+                Some(Ok(FlatLayers::Solved(s))) if !same_file_as_csv(&ex, &s) => continue,
+                Some(Ok(FlatLayers::Solved(_))) => "Solved",
+                Some(Ok(FlatLayers::TooHard { .. })) => {
+                    capped += 1;
+                    "TooHard"
+                }
+                _ => continue,
+            };
+            if units >= 50 {
+                rates.push(ms * 1000.0 / units as f64);
+            }
+            measured += 1;
+            tsv.push_str(&format!(
+                "{}\t{}\t{}\t{units}\t{ms:.3}\t{kind}\n",
+                ex.key,
+                ex.input.faces.len(),
+                ex.row.faces
+            ));
+        }
+    }
+    rates.sort_by(|a, b| a.total_cmp(b));
+    let q = |q: f64| rates.get(((rates.len().max(1) - 1) as f64 * q) as usize).copied();
+    eprintln!(
+        "búsqueda: {measured} ejemplos, {capped} agotan el tope de {cap} unidades; µs por \
+         unidad (ejemplos con >= 50 unidades, {}): mediana {:?}, p90 {:?}, máx {:?}",
+        rates.len(),
+        q(0.5),
+        q(0.9),
+        q(1.0)
+    );
+    if let Some(out) = std::env::var_os("FF_RATE_OUT") {
+        std::fs::write(out, tsv).expect("escribe FF_RATE_OUT");
+    }
+}
+
+/// Objetivo de rendimiento de F1-E: el waterbomb 5 (100 caras, 4950 variables, 161700
+/// transitividades) da su primer estado en menos de 1 s nativo (perfil `ci`). Medido: ver
+/// `sdd/estado-plano-con-capas/thresholds`; el margen es de más de dos órdenes de magnitud, por
+/// eso el test no es frágil en un CI lento.
+#[test]
+fn el_waterbomb_5_da_su_primer_estado_en_menos_de_un_segundo() {
+    let cp = cp_of(generators::waterbomb(5, 1.0), "waterbomb 5");
+    let t = std::time::Instant::now();
+    let r = engine::flat_layers::job::solve_flat_layers(&cp, &LayerParams::default());
+    let elapsed = t.elapsed();
+    eprintln!("waterbomb 5, primer estado con el tope por defecto: {elapsed:?}");
+    match r {
+        Ok(FlatLayers::Solved(s)) => assert_eq!(s.stats.variables, 4950),
+        other => panic!("el waterbomb 5 debía resolverse: {:?}", other.map(|_| ())),
+    }
+    assert!(elapsed.as_secs_f64() < 1.0, "tardó {elapsed:?}");
 }
