@@ -24,11 +24,16 @@
 //!
 //! Las posiciones `(x, y)` son las del overlay (las del estado plano plegado); solo cambia `z`.
 
+pub mod job;
 pub mod thickness;
 pub mod triangulate;
 pub mod verify;
 pub mod zfield;
 
+pub use job::{
+    FinalFigure, FinalFigureFailure, FinalFigureJob, FinalFigureOutcome, FinalFigureParams,
+    FinalPhase, FinalStatus,
+};
 pub use thickness::paper_thickness;
 pub use verify::{
     certify_figure, figure_self_intersects, verify_strata, StrataViolation, StrataViolationKind,

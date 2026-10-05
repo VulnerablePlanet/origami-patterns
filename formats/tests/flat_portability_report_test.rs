@@ -180,15 +180,8 @@ fn report_figure(
     s: &engine::flat_layers::job::SolvedLayers,
     out: &mut String,
 ) {
-    let side = {
-        let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-        for v in &cp.vertices {
-            lo = [lo[0].min(v.position.x), lo[1].min(v.position.y)];
-            hi = [hi[0].max(v.position.x), hi[1].max(v.position.y)];
-        }
-        (hi[0] - lo[0]).max(hi[1] - lo[1])
-    };
-    let thickness = engine::physics::contact_thickness_for(side);
+    // El grosor es el de la barra media del modelo de la fisica (2B.2), no el lado del papel.
+    let thickness = engine::flat_figure::paper_thickness(cp);
     match build_flat_figure(s.input(), s.graph(), &s.state, thickness) {
         Ok(f) => {
             let mut h = Fnv::new();
@@ -215,6 +208,8 @@ fn report_figure(
                 h.0,
                 ht.0
             );
+            let verdict = engine::flat_figure::certify_figure(&f, &s.state);
+            let _ = writeln!(out, "certify {name} {verdict:?}");
             for (i, p) in f.points.iter().enumerate() {
                 let _ = writeln!(
                     out,
