@@ -1,0 +1,499 @@
+//! Oráculo parcial del port de Flat-Folder (cambio `estado-plano-con-capas`, lote F1-A,
+//! tarea 1A.6): grafo de solapamiento de los patrones generados y de los ejemplos locales
+//! de Flat-Folder.
+//!
+//! * Los patrones GENERADOS (waterbomb 3 y 5, Miura x2, acordeón, tree_star 5) corren
+//!   siempre. Las cifras esperadas son las que da el JS de Flat-Folder (commit d500048,
+//!   `V_FV_EV_EA_2_Vf_Ff` + `L_2_V_EV_EL` + celdas) sobre el MISMO CP exportado a FOLD: el
+//!   desarrollo plano del JS y el de `flat_diagnosis` difieren en una isometría, y los
+//!   conteos y la partición caras/celdas son invariantes a ella (las celdas se comparan
+//!   como CONJUNTO de listas de caras, sin depender de su numeración).
+//! * Los ejemplos de Flat-Folder NO están en el repositorio: el test `#[ignore]`
+//!   `flat_layers_csv_oracle` los lee de `FF_EXAMPLES_DIR` (la carpeta `examples` de su
+//!   repositorio) y salta con un mensaje si falta. Usa el desarrollo plano del PROPIO
+//!   Flat-Folder (portado aquí, solo para el oráculo), porque el `eps` adaptativo depende del
+//!   último bit de las posiciones.
+//!
+//!   MEDIDO (F1-A): el port da lo MISMO que el JS de Flat-Folder (commit d500048) en los 741
+//!   ejemplos (eps_i, puntos, segmentos y celdas; `FF_OVERLAY_ORACLE` con el TSV de
+//!   `engine/tests/oracle/ff_overlay_dump.mjs`). En cambio el CSV PUBLICADO no es un oráculo
+//!   exacto del `eps`: ni el propio JS lo reproduce en ~150 filas (archivos con otros
+//!   vértices/aristas que la fila, u otro `eps`: otra versión del algoritmo o del
+//!   desarrollo). Por eso el CSV solo se exige como cordura (>= 70 % de filas idénticas) y el
+//!   contraste exacto es contra el JS.
+
+use editor_core::generators;
+use engine::cp::CreasePattern;
+use engine::flat_diagnosis::flat_frame;
+use engine::flat_layers::math::Pt;
+use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph, OverlayStats};
+use std::path::PathBuf;
+
+fn cp_of(
+    doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
+    what: &str,
+) -> CreasePattern {
+    doc.unwrap_or_else(|e| panic!("{what}: {e}"))
+        .to_crease_pattern()
+        .unwrap_or_else(|e| panic!("{what} no planariza: {e}"))
+}
+
+fn overlay_of(cp: &CreasePattern) -> (FlatInput, OverlayGraph) {
+    let frame = flat_frame(cp, 1e-7).unwrap_or_else(|d| panic!("sin frame: {:?}", d.issues));
+    let input = FlatInput::from_cp(cp, &frame);
+    let graph = build_overlay(&input).unwrap_or_else(|e| panic!("sin overlay: {e:?}"));
+    (input, graph)
+}
+
+/// Las listas de caras de las celdas, ordenadas (independiente de la numeración).
+fn canonical_cells(g: &OverlayGraph) -> Vec<Vec<usize>> {
+    let mut c = g.cells_faces.clone();
+    c.sort();
+    c
+}
+
+fn stats(
+    vertices: usize,
+    edges: usize,
+    faces: usize,
+    points: usize,
+    segments: usize,
+    cells: usize,
+    eps_i: u32,
+) -> OverlayStats {
+    OverlayStats { vertices, edges, faces, points, segments, cells, eps_i }
+}
+
+fn range(n: usize) -> Vec<usize> {
+    (0..n).collect()
+}
+
+#[test]
+fn el_waterbomb_5_son_cien_caras_sobre_una_sola_celda() {
+    // Flat-Folder: vertices 61, edges 160, faces 100, points 3, segments 3, cells 1, eps 3.
+    let cp = cp_of(generators::waterbomb(5, 1.0), "waterbomb 5");
+    let (input, g) = overlay_of(&cp);
+    assert_eq!(g.stats(&input), stats(61, 160, 100, 3, 3, 1, 3));
+    assert_eq!(canonical_cells(&g), vec![range(100)]);
+}
+
+#[test]
+fn el_waterbomb_3_pliega_a_un_triangulo_de_36_capas() {
+    let cp = cp_of(generators::waterbomb(3, 1.0), "waterbomb 3");
+    let (input, g) = overlay_of(&cp);
+    assert_eq!(g.stats(&input), stats(25, 60, 36, 3, 3, 1, 3));
+    assert_eq!(canonical_cells(&g), vec![range(36)]);
+}
+
+#[test]
+fn el_miura_4x4_da_ocho_celdas_como_flat_folder() {
+    // Flat-Folder (miura(4,4,0.9,0.6,0.5)): points 11, segments 18, cells 8, eps 4.
+    let cp = cp_of(generators::miura(4, 4, 0.9, 0.6, 0.5), "miura 4x4");
+    let (input, g) = overlay_of(&cp);
+    assert_eq!(g.stats(&input), stats(25, 40, 16, 11, 18, 8, 4));
+    let mut expected: Vec<Vec<usize>> = vec![
+        vec![0, 1, 2, 3],
+        range(8),
+        range(12),
+        range(16),
+        (4..12).collect(),
+        (4..16).collect(),
+        (8..16).collect(),
+        (12..16).collect(),
+    ];
+    expected.sort();
+    assert_eq!(canonical_cells(&g), expected);
+}
+
+#[test]
+fn el_miura_con_beta_12_tiene_la_misma_estructura_con_otro_eps() {
+    // El fixture «mal asignado» de 1C.4 (viola BLB local) tiene la MISMA geometría de
+    // celdas: el defecto está en la asignación, no en el solapamiento. Flat-Folder: eps 3.
+    let cp = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
+    let (input, g) = overlay_of(&cp);
+    assert_eq!(g.stats(&input), stats(25, 40, 16, 11, 18, 8, 3));
+}
+
+#[test]
+fn el_acordeon_y_el_tree_star_coinciden_con_flat_folder() {
+    let acc = cp_of(generators::accordion(4, 2, 3, 1.0), "acordeon");
+    let (input, g) = overlay_of(&acc);
+    assert_eq!(g.stats(&input), stats(10, 13, 4, 4, 4, 1, 3));
+    assert_eq!(canonical_cells(&g), vec![range(4)]);
+
+    let star = cp_of(generators::tree_star(5, 1.0), "tree_star 5");
+    let (input, g) = overlay_of(&star);
+    assert_eq!(g.stats(&input), stats(9, 16, 8, 4, 5, 2, 3));
+    assert_eq!(canonical_cells(&g), vec![vec![0, 1, 2, 3, 4, 5, 6, 7], vec![6, 7]]);
+}
+
+// ------------------------------------------------------------------ ejemplos locales
+
+fn examples_dir() -> Option<PathBuf> {
+    std::env::var_os("FF_EXAMPLES_DIR").map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+/// Columnas del CSV de Flat-Folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CsvRow {
+    vertices: usize,
+    edges: usize,
+    faces: usize,
+    /// Valor del CSV: `2^eps_i`.
+    eps: u64,
+}
+
+/// Las columnas se cuentan DESDE LA DERECHA (autor y título pueden llevar comas):
+/// `vertices, edges, faces, eps, variables, taco-taco, taco-tortilla, tortilla-tortilla,
+/// transitivity, reduced_trans, components, limited, states, component_assignments,
+/// setup_sec, solve_sec`.
+fn parse_csv(text: &str) -> Vec<(String, CsvRow)> {
+    let mut rows = Vec::new();
+    for line in text.lines().skip(1) {
+        let f: Vec<&str> = line.split(',').collect();
+        let n = f.len();
+        if n < 19 {
+            continue;
+        }
+        let num = |i: usize| f[n - i].trim().parse::<u64>().ok();
+        let (Some(vertices), Some(edges), Some(faces), Some(eps)) =
+            (num(16), num(15), num(14), num(13))
+        else {
+            continue;
+        };
+        rows.push((
+            f[0].trim().to_string(),
+            CsvRow {
+                vertices: vertices as usize,
+                edges: edges as usize,
+                faces: faces as usize,
+                eps,
+            },
+        ));
+    }
+    rows
+}
+
+#[test]
+fn el_csv_se_lee_desde_la_derecha() {
+    let text = "number,author,title,vertices,edges,faces,eps,variables,taco-taco,taco-tortilla,\
+tortilla-tortilla,transitivity,reduced_trans,components,limited,states,component_assignments,\
+setup_sec,solve_sec\n\
+001,Traditional,Sailboat,23,42,20,8,158,42,116,0,724,444,2,no limit,4,|1|4|,0.0151,0.0007\n\
+002,Ku,J. A B,extra,19,36,18,8,117,21,88,0,420,214,3,no limit,9,|1|3|3|,0.0072,0.0004\n";
+    let rows = parse_csv(text);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1, CsvRow { vertices: 23, edges: 42, faces: 20, eps: 8 });
+    assert_eq!(rows[1].1, CsvRow { vertices: 19, edges: 36, faces: 18, eps: 8 });
+}
+
+/// Envuelve en comillas cada NÚMERO del JSON: `serde_json` sin `float_roundtrip` redondea
+/// mal 1 ulp al leer decimales, y el `eps` adaptativo del barrido depende del último bit.
+/// Los números se leen luego con `str::parse`, que sí redondea bien.
+fn quote_numbers(text: &str) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + text.len() / 4);
+    let (mut i, mut in_str) = (0usize, false);
+    while i < b.len() {
+        let c = b[i] as char;
+        if in_str {
+            out.push(c);
+            if c == '\\' && i + 1 < b.len() {
+                out.push(b[i + 1] as char);
+                i += 1;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+            i += 1;
+        } else if c.is_ascii_digit() || c == '-' {
+            let start = i;
+            while i < b.len() && matches!(b[i] as char, '0'..='9' | '-' | '+' | '.' | 'e' | 'E') {
+                i += 1;
+            }
+            out.push('"');
+            out.push_str(&text[start..i]);
+            out.push('"');
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Un FOLD de Flat-Folder sin pasar por el import del editor: vértices, aristas,
+/// asignaciones y caras tal cual vienen en el archivo.
+struct RawFold {
+    v: Vec<Pt>,
+    ev: Vec<[usize; 2]>,
+    ea: Vec<String>,
+    fv: Vec<Vec<usize>>,
+}
+
+fn parse_raw_fold(text: &str) -> Option<RawFold> {
+    let j: serde_json::Value = serde_json::from_str(&quote_numbers(text)).ok()?;
+    let num = |v: &serde_json::Value| -> Option<f64> { v.as_str()?.parse().ok() };
+    let idx = |v: &serde_json::Value| -> Option<usize> { v.as_str()?.parse().ok() };
+    let v = j["vertices_coords"]
+        .as_array()?
+        .iter()
+        .map(|p| Some([num(&p[0])?, num(&p[1])?]))
+        .collect::<Option<Vec<_>>>()?;
+    let ev = j["edges_vertices"]
+        .as_array()?
+        .iter()
+        .map(|e| Some([idx(&e[0])?, idx(&e[1])?]))
+        .collect::<Option<Vec<_>>>()?;
+    let ea = j["edges_assignment"]
+        .as_array()?
+        .iter()
+        .map(|a| a.as_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()?;
+    let fv = j["faces_vertices"]
+        .as_array()?
+        .iter()
+        .map(|f| f.as_array()?.iter().map(idx).collect::<Option<Vec<_>>>())
+        .collect::<Option<Vec<_>>>()?;
+    Some(RawFold { v, ev, ea, fv })
+}
+
+/// Port de `V_FV_EV_EA_2_Vf_Ff` de Flat-Folder: el desarrollo plano QUE USA EL ORÁCULO.
+/// Solo vive en este test: en producción el estado plano lo da `flat_diagnosis`, que
+/// difiere en una isometría y en el ruido del último bit; el `eps` adaptativo depende de
+/// ese ruido, así que para reproducir el CSV hay que inyectar las posiciones de Flat-Folder.
+fn ff_folded_positions(raw: &RawFold) -> Option<Vec<Pt>> {
+    use engine::flat_layers::math::{add, distsq, dot, mul, perp, sub, unit};
+    use std::collections::{BTreeMap, BTreeSet};
+    let (v, fv) = (&raw.v, &raw.fv);
+    let mut ea_map: BTreeMap<(usize, usize), &str> = BTreeMap::new();
+    for (i, e) in raw.ev.iter().enumerate() {
+        let key = if e[0] < e[1] { (e[0], e[1]) } else { (e[1], e[0]) };
+        ea_map.insert(key, raw.ea.get(i)?.as_str());
+    }
+    let mut ef_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (i, f) in fv.iter().enumerate() {
+        for (j, &v1) in f.iter().enumerate() {
+            let v2 = f[(j + 1) % f.len()];
+            ef_map.insert((v2, v1), i);
+        }
+    }
+    let mut vf: Vec<Option<Pt>> = vec![None; v.len()];
+    let f0 = fv.first()?;
+    let (v1, v2) = (*f0.first()?, *f0.get(1)?);
+    vf[v1] = Some(v[v1]);
+    vf[v2] = Some(v[v2]);
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    let mut q: Vec<(usize, usize, usize, f64, bool)> = vec![(0, v1, v2, f64::INFINITY, true)];
+    let mut next = 0usize;
+    while next < q.len() {
+        let (fi, i1, i2, _, s) = q[next];
+        next += 1;
+        if !seen.insert(fi) {
+            continue;
+        }
+        let f = &fv[fi];
+        let x = unit(sub(v[i2], v[i1]));
+        let y = perp(x);
+        let xf = unit(sub(vf[i2]?, vf[i1]?));
+        let yf = perp(xf);
+        let mut vi = *f.last()?;
+        for &vj in f {
+            if vf[vj].is_none() {
+                let w = sub(v[vj], v[i1]);
+                let dx = mul(xf, dot(w, x));
+                let dy = mul(yf, dot(w, y) * if s { 1.0 } else { -1.0 });
+                vf[vj] = Some(add(add(dx, dy), vf[i1]?));
+            }
+            let len = distsq(v[vi], v[vj]);
+            let other = ef_map.get(&(vi, vj)).copied();
+            let key = if vi < vj { (vi, vj) } else { (vj, vi) };
+            let a = ea_map.get(&key).copied().unwrap_or("");
+            let new_s = if matches!(a, "M" | "V" | "U") { !s } else { s };
+            if let Some(g) = other {
+                if !seen.contains(&g) {
+                    q.push((g, vi, vj, len, new_s));
+                    let mut i = q.len() - 1;
+                    while i > next {
+                        if q[i - 1].3 < len {
+                            q.swap(i, i - 1);
+                        } else {
+                            break;
+                        }
+                        i -= 1;
+                    }
+                }
+            }
+            vi = vj;
+        }
+    }
+    vf.into_iter().collect()
+}
+
+/// Resultado de recorrer un conjunto de ejemplos.
+#[derive(Default)]
+struct SetReport {
+    /// Ejemplos con grafo de solapamiento calculado.
+    compared: usize,
+    /// Ejemplos saltados (con su causa).
+    skipped: Vec<String>,
+    /// El grafo no se pudo construir: un fallo del port (nunca debería haber).
+    overlay_errors: Vec<String>,
+    /// Filas del CSV que coinciden en vértices, aristas, caras Y `eps`.
+    csv_full_match: usize,
+    /// El archivo no tiene los mismos vértices/aristas/caras que la fila del CSV (el CSV
+    /// publicado es de otra versión de los archivos).
+    csv_stale_counts: usize,
+    /// Mismos conteos pero otro `eps` (el CSV es de otra versión del algoritmo o del
+    /// desarrollo plano).
+    csv_other_eps: usize,
+    /// Líneas `conjunto/archivo \t eps_i \t puntos \t segmentos \t celdas`.
+    stats_lines: Vec<String>,
+}
+
+/// Un directorio de ejemplos (`instagram`, `grids`) contra su CSV. El CSV publica `eps`
+/// como `2^eps_i`.
+fn run_set(root: &std::path::Path, set: &str) -> SetReport {
+    let mut rep = SetReport::default();
+    let csv_path = root.join(format!("{set}_data.csv"));
+    let Ok(csv) = std::fs::read_to_string(&csv_path) else {
+        rep.skipped.push(format!("{set}: sin {}", csv_path.display()));
+        return rep;
+    };
+    let rows = parse_csv(&csv);
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join(set))
+        .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    files.sort();
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if !name.ends_with(".fold") {
+            continue;
+        }
+        let number = name.chars().take(3).collect::<String>();
+        let Some((_, row)) = rows.iter().find(|(n, _)| *n == number) else {
+            rep.skipped.push(format!("{name}: sin fila en el CSV"));
+            continue;
+        };
+        let text = std::fs::read_to_string(&path).expect("lee el ejemplo");
+        let Some(raw) = parse_raw_fold(&text) else {
+            rep.skipped.push(format!("{name}: FOLD ilegible"));
+            continue;
+        };
+        let Some(positions) = ff_folded_positions(&raw) else {
+            rep.skipped
+                .push(format!("{name}: el desarrollo de Flat-Folder no cubre todos los vértices"));
+            continue;
+        };
+        let input = FlatInput { positions, edges: raw.ev.clone(), faces: raw.fv.clone() };
+        let graph = match build_overlay(&input) {
+            Ok(g) => g,
+            Err(e) => {
+                rep.overlay_errors.push(format!("{name}: {e:?}"));
+                continue;
+            }
+        };
+        rep.compared += 1;
+        let st = graph.stats(&input);
+        rep.stats_lines.push(format!(
+            "{set}/{name}\t{}\t{}\t{}\t{}",
+            st.eps_i, st.points, st.segments, st.cells
+        ));
+        let counts_match =
+            (st.vertices, st.edges, st.faces) == (row.vertices, row.edges, row.faces);
+        if !counts_match {
+            rep.csv_stale_counts += 1;
+        } else if (1u64 << st.eps_i) != row.eps {
+            rep.csv_other_eps += 1;
+        } else {
+            rep.csv_full_match += 1;
+        }
+    }
+    rep
+}
+
+/// Compara las cifras del port con el oráculo `FF_OVERLAY_ORACLE`: un TSV generado por
+/// `engine/tests/oracle/ff_overlay_dump.mjs` con el JS de Flat-Folder sobre los mismos
+/// archivos. Devuelve las discrepancias.
+fn compare_with_js(ours: &[String], oracle_path: &std::path::Path) -> Vec<String> {
+    let text = std::fs::read_to_string(oracle_path).expect("lee FF_OVERLAY_ORACLE");
+    let theirs: std::collections::BTreeMap<&str, &str> =
+        text.lines().filter_map(|l| l.split_once('\t')).collect();
+    let mut bad = Vec::new();
+    for line in ours {
+        let (key, val) = line.split_once('\t').unwrap();
+        match theirs.get(key) {
+            Some(&want) if want == val => {}
+            Some(&want) => bad.push(format!("{key}: port {val:?} != JS {want:?}")),
+            None => bad.push(format!("{key}: sin línea en el oráculo JS")),
+        }
+    }
+    bad
+}
+
+#[test]
+#[ignore = "necesita FF_EXAMPLES_DIR (la carpeta examples de Flat-Folder)"]
+fn flat_layers_csv_oracle() {
+    let Some(root) = examples_dir() else {
+        eprintln!("SALTADO: FF_EXAMPLES_DIR no apunta a la carpeta examples de Flat-Folder");
+        return;
+    };
+    let mut total = SetReport::default();
+    for set in ["instagram", "grids"] {
+        let r = run_set(&root, set);
+        eprintln!(
+            "{set}: comparados {}, saltados {}, errores de overlay {}; CSV: coincide en todo {}, \
+             archivo distinto del CSV {}, mismo archivo y otro eps {}",
+            r.compared,
+            r.skipped.len(),
+            r.overlay_errors.len(),
+            r.csv_full_match,
+            r.csv_stale_counts,
+            r.csv_other_eps
+        );
+        for s in r.skipped.iter().take(5) {
+            eprintln!("  saltado: {s}");
+        }
+        total.compared += r.compared;
+        total.overlay_errors.extend(r.overlay_errors);
+        total.csv_full_match += r.csv_full_match;
+        total.csv_stale_counts += r.csv_stale_counts;
+        total.csv_other_eps += r.csv_other_eps;
+        total.stats_lines.extend(r.stats_lines);
+    }
+    assert!(
+        total.compared >= 20,
+        "se esperaban >= 20 ejemplos comparables, hubo {}",
+        total.compared
+    );
+    assert!(total.overlay_errors.is_empty(), "el port falla: {:?}", total.overlay_errors);
+    // El CSV publicado NO es un oráculo exacto del `eps` (ver la cabecera): se exige solo que
+    // la mayoría coincida, como comprobación de cordura.
+    assert!(
+        total.csv_full_match * 10 >= total.compared * 7,
+        "el CSV coincide en {} de {}",
+        total.csv_full_match,
+        total.compared
+    );
+    // El oráculo EXACTO es el JS de Flat-Folder sobre los mismos archivos.
+    match std::env::var_os("FF_OVERLAY_ORACLE").map(PathBuf::from) {
+        Some(p) if p.is_file() => {
+            let bad = compare_with_js(&total.stats_lines, &p);
+            for b in bad.iter().take(20) {
+                eprintln!("  DISCREPANCIA CON EL JS: {b}");
+            }
+            assert!(bad.is_empty(), "{} discrepancias con el JS de Flat-Folder", bad.len());
+            eprintln!(
+                "JS de Flat-Folder: {} de {} ejemplos idénticos",
+                total.compared, total.compared
+            );
+        }
+        _ => eprintln!(
+            "SALTADO el contraste exacto con el JS: FF_OVERLAY_ORACLE no apunta a un TSV \
+             (genéralo con engine/tests/oracle/ff_overlay_dump.mjs)"
+        ),
+    }
+}
