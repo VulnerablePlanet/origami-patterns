@@ -829,6 +829,52 @@ pub fn detect(bytes: &[u8], name_hint: Option<&str>) -> Detected {
     }
 }
 
+/// Veto de CONTENIDO de un FOLD como alerta tipada: `FoldedFormOnly` →
+/// [`UnsupportedKind::FoldedForm`], `NonPlanar` → [`UnsupportedKind::Folded3d`]
+/// (con el % del papel en el `reason`). `None` para las malformaciones (JSON
+/// roto, campo ausente...): siguen siendo errores de la barra de estado.
+///
+/// Emparejamiento NO exhaustivo (`if let`): una variante nueva de
+/// `FoldError` cae en `None` en vez de romper la compilación.
+pub fn unsupported_from_fold(e: &crate::fold::FoldError) -> Option<Unsupported> {
+    use crate::fold::FoldError;
+    if matches!(e, FoldError::FoldedFormOnly { .. }) {
+        return Some(Unsupported::new(UnsupportedKind::FoldedForm, None));
+    }
+    if let FoldError::NonPlanar { spread, relative } = e {
+        let detalle = format!(
+            "los vértices se alejan hasta {spread:.4} de su plano, el {:.1} % del tamaño del papel",
+            relative * 100.0
+        );
+        return Some(Unsupported::new(UnsupportedKind::Folded3d, Some(detalle)));
+    }
+    None
+}
+
+/// Veto de contenido de un SVG: solo trae una imagen incrustada.
+pub fn unsupported_from_svg(e: &crate::svg_import::SvgError) -> Option<Unsupported> {
+    use crate::svg_import::SvgError;
+    if let SvgError::EmbeddedImageOnly { count } = e {
+        let detalle = format!("{count} imagen(es) incrustada(s)");
+        return Some(Unsupported::new(UnsupportedKind::SvgImageOnly, Some(detalle)));
+    }
+    None
+}
+
+/// Veto de contenido de un PDF: sin dibujo vectorial.
+pub fn unsupported_from_pdf(e: &crate::pdf_import::PdfError) -> Option<Unsupported> {
+    use crate::pdf_import::PdfError;
+    matches!(e, PdfError::NoVectorContent)
+        .then(|| Unsupported::new(UnsupportedKind::PdfWithoutVectors, None))
+}
+
+/// Veto de contenido de un PNG: sin rejilla regular de pliegues.
+pub fn unsupported_from_raster(e: &crate::raster_import::RasterError) -> Option<Unsupported> {
+    use crate::raster_import::RasterError;
+    matches!(e, RasterError::NoLattice)
+        .then(|| Unsupported::new(UnsupportedKind::PngWithoutGrid, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1644,5 +1690,79 @@ mod tests {
             comprobar(k.label(), &u.reason, &u.suggestion, &mut vistos);
         }
         assert_eq!(UnknownKind::ALL.len(), 3);
+    }
+    // ---- F2.10: convergencia de los vetos de contenido ---------------------
+
+    use crate::fold::FoldError;
+    use crate::pdf_import::PdfError;
+    use crate::raster_import::RasterError;
+    use crate::svg_import::SvgError;
+
+    fn tipo(u: Option<Unsupported>) -> Option<UnsupportedKind> {
+        u.map(|u| u.kind)
+    }
+
+    #[test]
+    fn folded_form_only_converge_a_folded_form() {
+        let u = unsupported_from_fold(&FoldError::FoldedFormOnly { frame: 1 }).expect("veto");
+        assert_eq!(u.kind, UnsupportedKind::FoldedForm);
+        assert!(!u.reason.is_empty() && !u.suggestion.is_empty());
+    }
+
+    #[test]
+    fn non_planar_converge_a_folded_3d_con_el_porcentaje() {
+        let e = FoldError::NonPlanar { spread: 0.3, relative: 0.212 };
+        let u = unsupported_from_fold(&e).expect("veto");
+        assert_eq!(u.kind, UnsupportedKind::Folded3d);
+        assert!(u.reason.contains("21.2 %"), "el % va en el reason: {}", u.reason);
+    }
+
+    #[test]
+    fn embedded_image_only_converge_a_svg_image_only() {
+        let u = unsupported_from_svg(&SvgError::EmbeddedImageOnly { count: 2 });
+        assert_eq!(tipo(u), Some(UnsupportedKind::SvgImageOnly));
+    }
+
+    #[test]
+    fn pdf_sin_vectores_converge() {
+        let u = unsupported_from_pdf(&PdfError::NoVectorContent);
+        assert_eq!(tipo(u), Some(UnsupportedKind::PdfWithoutVectors));
+    }
+
+    #[test]
+    fn png_sin_rejilla_converge() {
+        let u = unsupported_from_raster(&RasterError::NoLattice);
+        assert_eq!(tipo(u), Some(UnsupportedKind::PngWithoutGrid));
+    }
+
+    /// Las MALFORMACIONES no son vetos de contenido: siguen siendo errores de
+    /// la barra de estado (`None`).
+    #[test]
+    fn las_malformaciones_no_convergen() {
+        assert!(unsupported_from_fold(&FoldError::Json("x".into())).is_none());
+        assert!(unsupported_from_fold(&FoldError::MissingField("vertices_coords")).is_none());
+        assert!(unsupported_from_fold(&FoldError::BadCoordinate { vertex: 0 }).is_none());
+        assert!(unsupported_from_svg(&SvgError::NoSegments).is_none());
+        assert!(unsupported_from_svg(&SvgError::Xml("x".into())).is_none());
+        assert!(unsupported_from_raster(&RasterError::Empty).is_none());
+        assert!(unsupported_from_raster(&RasterError::Png("x".into())).is_none());
+    }
+
+    /// Cada veto del parser coincide con lo que `UnsupportedKind::label` dice
+    /// (la UI muestra el mismo tipo venga de `detect` o de un parser).
+    #[test]
+    fn los_vetos_usan_etiquetas_unicas_y_conocidas() {
+        let kinds = [
+            tipo(unsupported_from_fold(&FoldError::FoldedFormOnly { frame: 0 })),
+            tipo(unsupported_from_fold(&FoldError::NonPlanar { spread: 1.0, relative: 0.5 })),
+            tipo(unsupported_from_svg(&SvgError::EmbeddedImageOnly { count: 1 })),
+            tipo(unsupported_from_pdf(&PdfError::NoVectorContent)),
+            tipo(unsupported_from_raster(&RasterError::NoLattice)),
+        ];
+        let etiquetas: Vec<_> = kinds.iter().map(|k| k.expect("veto").label()).collect();
+        let mut unicas = etiquetas.clone();
+        unicas.sort_unstable();
+        unicas.dedup();
+        assert_eq!(unicas.len(), etiquetas.len());
     }
 }

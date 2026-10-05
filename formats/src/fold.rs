@@ -1141,4 +1141,46 @@ mod tests {
         let out = from_fold(&json).expect("importa");
         assert_eq!(out.fold_notes, vec![FoldNote::MultiModel { frame: 1 }]);
     }
+    /// MEDICION F2.11 (`#[ignore]`, corpus local): los `.fold` exportados que
+    /// el usuario tiene en `ORIGAMI_FOLD_DIR` importan igual que antes: sin
+    /// nota nueva y con spread de plano 0 (son 2D). Se salta con mensaje si
+    /// la variable o el directorio no existen.
+    /// Ejecutar: `ORIGAMI_FOLD_DIR=... cargo test -p formats -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "corpus local: ORIGAMI_FOLD_DIR"]
+    fn corpus_fold_local_importa_sin_notas_nuevas() {
+        let Some(dir) = std::env::var_os("ORIGAMI_FOLD_DIR") else {
+            eprintln!("ORIGAMI_FOLD_DIR no definida: se salta");
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            eprintln!("{dir:?} no existe: se salta");
+            return;
+        };
+        let mut vistos = 0;
+        for e in entries.flatten() {
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("fold") {
+                continue;
+            }
+            let texto = std::fs::read_to_string(&path).expect("legible");
+            let out = from_fold(&texto).unwrap_or_else(|e| panic!("{path:?} no importa: {e}"));
+            // Spread medido sobre las coordenadas crudas (0 = todas 2D o coplanares).
+            let crudo: serde_json::Value = serde_json::from_str(&texto).expect("json");
+            let coords: Vec<Vec<f64>> =
+                serde_json::from_value(crudo["vertices_coords"].clone()).unwrap_or_default();
+            let spread = plane::planarity(&coords).map_or(0.0, |f| f.spread);
+            eprintln!(
+                "{:?}: {} vertices, {} aristas, spread {spread}, fold_notes {:?}",
+                path.file_name().unwrap_or_default(),
+                out.cp.vertices.len(),
+                out.cp.creases.len(),
+                out.fold_notes
+            );
+            assert!(out.fold_notes.is_empty(), "{path:?}: nota nueva {:?}", out.fold_notes);
+            assert_eq!(spread, 0.0, "{path:?}");
+            vistos += 1;
+        }
+        eprintln!("{vistos} archivos .fold");
+    }
 }
