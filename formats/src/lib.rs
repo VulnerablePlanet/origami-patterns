@@ -38,6 +38,7 @@
 //!   archivo editado a mano jamás cuela invariantes rotos.
 
 pub mod cp;
+pub mod detect;
 pub mod fold;
 pub mod pdf;
 pub mod pdf_import;
