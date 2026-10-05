@@ -65,6 +65,10 @@ pub enum OverlayError {
     Unstable,
     /// Una cara recorre una arista que no está en la lista de aristas.
     MissingEdge { face: usize, v1: usize, v2: usize },
+    /// Un índice de vértice o de arista fuera de rango.
+    BadIndex,
+    /// Ningún segmento tiene una sola celda: no hay por dónde empezar el recorrido de caras.
+    NoBorderSegment,
 }
 
 /// Resultado de `L_2_V_EV_EL`: puntos, segmentos, líneas por segmento y `eps_i`.
@@ -571,4 +575,136 @@ pub fn edges_faces_to_ef_fe(
         fe.push(e);
     }
     Ok((ef, fe))
+}
+
+/// `(CF, FC)`: caras de cada celda y celdas de cada cara.
+pub type CellFaces = (Vec<Vec<usize>>, Vec<Vec<usize>>);
+
+/// `EF_FV_P_SP_SE_CP_SC_2_CF_FC`: las caras que cubren cada celda (`CF`) y las celdas que
+/// cubre cada cara (`FC`).
+///
+/// Se parte de un segmento del borde del grafo (el más largo con una sola celda): la celda
+/// de ese lado está cubierta por todas las caras que acotan el segmento. Después, un
+/// recorrido en anchura cruza de celda en celda y, al cruzar un segmento, cada cara que lo
+/// acota entra o sale del conjunto (diferencia simétrica). Las listas de `CF` quedan
+/// ordenadas ascendentemente.
+///
+/// El recorrido es el del original, incluido el reordenado de la cola por longitud del
+/// segmento que se cruza (una inserción que no es un orden total: se porta tal cual para
+/// que el orden de visita, y con él `CF`, sea el mismo).
+pub fn cells_faces(
+    ef: &[Vec<usize>],
+    num_faces: usize,
+    p: &[Pt],
+    sp: &[[usize; 2]],
+    se: &[Vec<usize>],
+    cp: &[Vec<usize>],
+    sc: &[Vec<usize>],
+) -> Result<CellFaces, OverlayError> {
+    if sp.len() != se.len() || sp.len() != sc.len() {
+        return Err(OverlayError::BadIndex);
+    }
+    // Caras que acotan cada segmento (por clave de par numérico).
+    let mut sf_map: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (i, pair) in sp.iter().enumerate() {
+        let mut sf = Vec::new();
+        for &ei in &se[i] {
+            sf.extend(ef.get(ei).ok_or(OverlayError::BadIndex)?.iter().copied());
+        }
+        let key = if pair[0] < pair[1] { (pair[0], pair[1]) } else { (pair[1], pair[0]) };
+        sf_map.insert(key, sf);
+    }
+    // Celda a cada lado de un segmento dirigido: `(p2, p1)` -> celda que lo recorre p1 -> p2.
+    let mut sc_map: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+    for (i, cell) in cp.iter().enumerate() {
+        let Some(&last) = cell.last() else {
+            continue;
+        };
+        let mut p1 = last;
+        for &p2 in cell {
+            sc_map.insert((p2, p1), i);
+            p1 = p2;
+        }
+    }
+    let dist = |a: usize, b: usize| -> Result<f64, OverlayError> {
+        match (p.get(a), p.get(b)) {
+            (Some(&pa), Some(&pb)) => Ok(distsq(pa, pb)),
+            _ => Err(OverlayError::BadIndex),
+        }
+    };
+    let mut cf: Vec<Vec<usize>> = vec![Vec::new(); cp.len()];
+    let mut queue: Vec<(usize, f64)> = Vec::new();
+    {
+        // Segmento del borde del grafo con que arrancar la búsqueda.
+        let mut best: Option<(usize, usize, f64)> = None;
+        let mut d = -1.0;
+        for (i, cells) in sc.iter().enumerate() {
+            if cells.len() == 1 {
+                let d_ = dist(sp[i][0], sp[i][1])?;
+                if d_ > d {
+                    best = Some((i, cells[0], d_));
+                    d = d_;
+                }
+            }
+        }
+        let Some((si, ci, d)) = best else {
+            return Err(OverlayError::NoBorderSegment);
+        };
+        let key =
+            if sp[si][0] < sp[si][1] { (sp[si][0], sp[si][1]) } else { (sp[si][1], sp[si][0]) };
+        *cf.get_mut(ci).ok_or(OverlayError::BadIndex)? =
+            sf_map.get(&key).cloned().unwrap_or_default();
+        queue.push((ci, d));
+    }
+    let mut next = 0usize;
+    let mut seen: BTreeSet<usize> = BTreeSet::new();
+    while next < queue.len() {
+        let ci = queue[next].0;
+        next += 1;
+        if !seen.insert(ci) {
+            continue;
+        }
+        let cell = &cp[ci];
+        let Some(&last) = cell.last() else {
+            continue;
+        };
+        let mut p1 = last;
+        for &p2 in cell {
+            if let Some(&cj) = sc_map.get(&(p1, p2)) {
+                if !seen.contains(&cj) {
+                    let d = dist(p1, p2)?;
+                    queue.push((cj, d));
+                    // Reordenado literal del original: `for (i = len-2; i > next; --i)`.
+                    let mut i = queue.len() - 2;
+                    while i > next {
+                        if queue[i].1 < d {
+                            queue.swap(i + 1, i);
+                        }
+                        i -= 1;
+                    }
+                    let mut c_f: BTreeSet<usize> = cf[ci].iter().copied().collect();
+                    let key = if p1 < p2 { (p1, p2) } else { (p2, p1) };
+                    if let Some(faces) = sf_map.get(&key) {
+                        for &f in faces {
+                            if !c_f.remove(&f) {
+                                c_f.insert(f);
+                            }
+                        }
+                    }
+                    cf[cj] = c_f.into_iter().collect();
+                }
+            }
+            p1 = p2;
+        }
+    }
+    let mut fc: Vec<Vec<usize>> = vec![Vec::new(); num_faces];
+    for (ci, c_f) in cf.iter_mut().enumerate() {
+        c_f.sort_unstable();
+        for &f in c_f.iter() {
+            if let Some(cells) = fc.get_mut(f) {
+                cells.push(ci);
+            }
+        }
+    }
+    Ok((cf, fc))
 }
