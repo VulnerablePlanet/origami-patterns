@@ -447,8 +447,207 @@ fn zip_kind(bytes: &[u8], ext: Option<&str>) -> Detected {
     refine_generic(UnsupportedKind::Zip, ext, detalles)
 }
 
-/// Clasificación del texto (paso 3). Se completa en las tareas F1.5–F1.7.
-fn classify_text(_text: &str, ext: Option<&str>) -> Detected {
+/// Ventana en la que se busca la raíz XML (los prólogos reales caben de sobra).
+const XML_WINDOW: usize = 64 * 1024;
+/// Líneas no vacías que se examinan para la regla `.cp` (coste acotado).
+const CP_MAX_LINES: usize = 1000;
+/// Fracción mínima de líneas válidas para decidir que es `.cp`. Medida en F1.9.
+pub(crate) const R_CP: f64 = 0.5;
+
+fn find(b: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
+    b.get(from..)?.windows(pat.len()).position(|w| w == pat).map(|p| p + from)
+}
+
+/// Salta una declaración `<!…>` (DOCTYPE) respetando comillas y el subconjunto
+/// interno entre corchetes. Devuelve el índice posterior al `>` de cierre.
+fn skip_decl(b: &[u8], mut i: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut comilla: Option<u8> = None;
+    loop {
+        let c = *b.get(i)?;
+        i += 1;
+        if let Some(q) = comilla {
+            if c == q {
+                comilla = None;
+            }
+            continue;
+        }
+        match c {
+            b'"' | b'\'' => comilla = Some(c),
+            b'[' => depth += 1,
+            b']' => depth = depth.saturating_sub(1),
+            b'>' if depth == 0 => return Some(i),
+            _ => {}
+        }
+    }
+}
+
+/// Nombre local (sin prefijo `ns:`, en minúsculas) de la primera etiqueta de
+/// apertura, saltando prólogo, comentarios y DOCTYPE. `None` si no hay raíz en
+/// los primeros 64 KiB.
+fn xml_root(text: &str) -> Option<String> {
+    let b = text.as_bytes();
+    let b = b.get(..b.len().min(XML_WINDOW))?;
+    let mut i = 0usize;
+    loop {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        if *b.get(i)? != b'<' {
+            return None;
+        }
+        if at(b, i, b"<?") {
+            i = find(b, i + 2, b"?>")? + 2;
+        } else if at(b, i, b"<!--") {
+            i = find(b, i + 4, b"-->")? + 3;
+        } else if at(b, i, b"<!") {
+            i = skip_decl(b, i + 2)?;
+        } else {
+            let start = i + 1;
+            let mut j = start;
+            while b.get(j).is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b'>' | b'/')) {
+                j += 1;
+            }
+            let name = std::str::from_utf8(b.get(start..j)?).ok()?;
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if local.is_empty() {
+                return None;
+            }
+            return Some(local.to_lowercase());
+        }
+    }
+}
+
+fn classify_xml(text: &str, ext: Option<&str>) -> Detected {
+    match xml_root(text).as_deref() {
+        None => unknown_text(ext),
+        Some("svg") => Detected::Supported(FormatKind::Svg),
+        Some("html") => Detected::Unsupported(Unsupported::new(UnsupportedKind::Html, None)),
+        Some("java") => {
+            // Rasgos GENÉRICOS (raíz de la serialización del JDK + extensión):
+            // no se lee ni se reproduce nada de ORIPA (GPL).
+            let cabecera = text.as_bytes();
+            let cabecera = cabecera.get(..cabecera.len().min(4096)).unwrap_or(cabecera);
+            let rastro = String::from_utf8_lossy(cabecera).to_lowercase().contains("oripa");
+            if rastro && ext != Some("opx") {
+                return Detected::Unsupported(Unsupported::new(
+                    UnsupportedKind::OripaOpx,
+                    Some("la palabra «oripa» aparece en el prólogo".to_string()),
+                ));
+            }
+            refine_generic(
+                UnsupportedKind::XmlOther,
+                ext,
+                vec!["raíz <java>: serialización Java (XMLEncoder) del JDK".to_string()],
+            )
+        }
+        Some(otra) => {
+            refine_generic(UnsupportedKind::XmlOther, ext, vec![format!("raíz <{otra}>")])
+        }
+    }
+}
+
+/// Claves de primer nivel de un FOLD (prefijos de la especificación 1.2).
+fn is_fold_key(k: &str) -> bool {
+    ["file_", "frame_", "vertices_", "edges_", "faces_"].iter().any(|p| k.starts_with(p))
+        || k == "faceOrders"
+        || k == "edgeOrders"
+}
+
+fn classify_json(text: &str, ext: Option<&str>) -> Detected {
+    use serde::de::IgnoredAny;
+    use std::collections::BTreeMap;
+    // Una pasada que solo asigna las CLAVES de primer nivel (sin árbol).
+    match serde_json::from_str::<BTreeMap<String, IgnoredAny>>(text) {
+        Ok(claves) => {
+            if claves.keys().any(|k| is_fold_key(k)) {
+                Detected::Supported(FormatKind::Fold)
+            } else if claves.contains_key("version") && claves.contains_key("document") {
+                Detected::Unsupported(Unsupported::new(UnsupportedKind::OrigamiProject, None))
+            } else {
+                refine_generic(UnsupportedKind::JsonNotFold, ext, Vec::new())
+            }
+        }
+        Err(e) => {
+            if text.starts_with('[') && serde_json::from_str::<IgnoredAny>(text).is_ok() {
+                return refine_generic(UnsupportedKind::JsonNotFold, ext, Vec::new());
+            }
+            refine_generic(
+                UnsupportedKind::JsonInvalid,
+                ext,
+                vec![format!("línea {}, columna {}", e.line(), e.column())],
+            )
+        }
+    }
+}
+
+fn is_dxf(text: &str) -> bool {
+    let mut lineas = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    lineas.next() == Some("0") && lineas.next().is_some_and(|l| l.eq_ignore_ascii_case("SECTION"))
+}
+
+fn is_comment(l: &str) -> bool {
+    l.starts_with('#') || l.starts_with("//") || l.starts_with(';')
+}
+
+/// Línea `.cp` válida: exactamente 5 números finitos, el primero un entero 0..=9.
+fn is_cp_line(l: &str) -> bool {
+    let mut n = 0usize;
+    for (i, tok) in l.split_whitespace().enumerate() {
+        match tok.parse::<f64>() {
+            Ok(v) if v.is_finite() => {
+                if i == 0 && !(v.fract() == 0.0 && (0.0..=9.0).contains(&v)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        n = i + 1;
+    }
+    n == 5
+}
+
+/// Cuenta (válidas V, totales T) sobre las primeras `CP_MAX_LINES` líneas no
+/// vacías, sin contar los comentarios en T.
+pub(crate) fn cp_lines(text: &str) -> (usize, usize) {
+    let (mut v, mut t) = (0usize, 0usize);
+    for l in text.lines().map(str::trim).filter(|l| !l.is_empty()).take(CP_MAX_LINES) {
+        if is_comment(l) {
+            continue;
+        }
+        t += 1;
+        if is_cp_line(l) {
+            v += 1;
+        }
+    }
+    (v, t)
+}
+
+fn is_cp(text: &str) -> bool {
+    let (v, t) = cp_lines(text);
+    v >= 1 && (v as f64) / (t as f64) >= R_CP
+}
+
+/// Paso 3: forma del texto. Orden fijo: PostScript, XML, JSON, DXF, `.cp`.
+fn classify_text(text: &str, ext: Option<&str>) -> Detected {
+    let t = text.trim_start();
+    if t.starts_with("%!PS") {
+        let epsf = t.lines().next().is_some_and(|l| l.contains("EPSF"));
+        let detalle = epsf.then(|| "EPS".to_string());
+        return Detected::Unsupported(Unsupported::new(UnsupportedKind::PostScript, detalle));
+    }
+    if t.starts_with('<') {
+        return classify_xml(t, ext);
+    }
+    if t.starts_with('{') || t.starts_with('[') {
+        return classify_json(t, ext);
+    }
+    if is_dxf(t) {
+        return Detected::Unsupported(Unsupported::new(UnsupportedKind::Dxf, None));
+    }
+    if is_cp(t) {
+        return Detected::Supported(FormatKind::Cp);
+    }
     unknown_text(ext)
 }
 
@@ -725,6 +924,165 @@ mod tests {
             Detected::Unknown(u) => assert!(u.reason.contains("00 13 37 42"), "{}", u.reason),
             otro => panic!("{otro:?}"),
         }
+    }
+
+    // ---- F1.5: PostScript y XML ----
+
+    const SVG_HUTAO: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- Generator: algo -->\n<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\">\n<svg xmlns=\"http://www.w3.org/2000/svg\"><line x1=\"0\" y1=\"0\" x2=\"1\" y2=\"1\"/></svg>";
+    const OPX: &str = "<?xml version=\"1.0\"?><java version=\"1.8\" class=\"java.beans.XMLDecoder\"><object class=\"ejemplo.Sintetico\"/></java>";
+
+    fn t(s: &str) -> Vec<u8> {
+        s.as_bytes().to_vec()
+    }
+
+    fila!(svg_con_prologo, t(SVG_HUTAO), None, Clase::S(FormatKind::Svg));
+    fila!(
+        svg_con_prefijo,
+        t("<svg:svg xmlns:svg=\"http://www.w3.org/2000/svg\"/>"),
+        None,
+        Clase::S(FormatKind::Svg)
+    );
+    fila!(
+        svg_con_doctype_y_subconjunto_interno,
+        t("<!DOCTYPE svg [ <!ENTITY a \"<b>\"> <!ENTITY c \"d\"> ]>\n<svg/>"),
+        None,
+        Clase::S(FormatKind::Svg)
+    );
+    fila!(opx_con_extension, t(OPX), Some("x.opx"), Clase::U(UnsupportedKind::OripaOpx));
+    fila!(opx_sin_extension_es_xml_java, t(OPX), None, Clase::U(UnsupportedKind::XmlOther));
+    fila!(
+        opx_sin_extension_con_rastro_oripa,
+        t("<?xml version=\"1.0\"?><java class=\"java.beans.XMLDecoder\"><object class=\"oripa.Doc\"/></java>"),
+        None,
+        Clase::U(UnsupportedKind::OripaOpx)
+    );
+    fila!(kml, t("<kml><Placemark/></kml>"), None, Clase::U(UnsupportedKind::XmlOther));
+    fila!(
+        html_con_doctype,
+        t("<!DOCTYPE html><html><body/></html>"),
+        None,
+        Clase::U(UnsupportedKind::Html)
+    );
+    fila!(html_sin_doctype, t("<HTML><body/></HTML>"), None, Clase::U(UnsupportedKind::Html));
+    fila!(menor_sin_raiz, t("<"), None, Clase::K(UnknownKind::Text));
+    fila!(
+        comentario_sin_cierre,
+        t("<!-- nunca se cierra <svg>"),
+        None,
+        Clase::K(UnknownKind::Text)
+    );
+    fila!(
+        eps_de_texto,
+        t("%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 1 1\n"),
+        None,
+        Clase::U(UnsupportedKind::PostScript)
+    );
+    fila!(
+        prologo_enorme_no_cuelga,
+        {
+            let mut v = t("<?xml version=\"1.0\"?><!-- ");
+            v.resize(v.len() + 200 * 1024, b'x');
+            v.extend_from_slice(b" --><svg/>");
+            v
+        },
+        None,
+        Clase::K(UnknownKind::Text)
+    );
+
+    fn razon(d: &Detected) -> String {
+        match d {
+            Detected::Unsupported(u) => u.reason.clone(),
+            Detected::Unknown(u) => u.reason.clone(),
+            Detected::Supported(_) => String::new(),
+        }
+    }
+
+    #[test]
+    fn razones_con_dato_concreto_en_xml() {
+        assert!(razon(&detect(b"<kml><a/></kml>", None)).contains("kml"));
+        assert!(razon(&detect(OPX.as_bytes(), None)).contains("serialización Java (XMLEncoder)"));
+    }
+
+    // ---- F1.6: JSON ----
+
+    const FOLD_MIN: &str = "{\"vertices_coords\":[[0,0],[1,0]],\"edges_vertices\":[[0,1]]}";
+
+    fila!(fold_minimo, t(FOLD_MIN), None, Clase::S(FormatKind::Fold));
+    fila!(
+        fold_con_bom,
+        {
+            let mut v = vec![0xEF, 0xBB, 0xBF];
+            v.extend_from_slice(FOLD_MIN.as_bytes());
+            v
+        },
+        None,
+        Clase::S(FormatKind::Fold)
+    );
+    fila!(
+        fold_solo_con_file_spec,
+        t("{\"file_spec\":1.2,\"file_creator\":\"x\"}"),
+        None,
+        Clase::S(FormatKind::Fold)
+    );
+    fila!(json_ajeno, t("{\"a\":1}"), None, Clase::U(UnsupportedKind::JsonNotFold));
+    fila!(json_ajeno_bps, t("{\"a\":1}"), Some("x.bps"), Clase::U(UnsupportedKind::BoxPleatingBps));
+    fila!(array_json, t("[1,2,3]"), None, Clase::U(UnsupportedKind::JsonNotFold));
+    fila!(
+        proyecto_origami,
+        t("{\"version\":1,\"name\":\"x\",\"document\":{}}"),
+        None,
+        Clase::U(UnsupportedKind::OrigamiProject)
+    );
+    fila!(
+        json_truncado,
+        t("{\"vertices_coords\": ["),
+        None,
+        Clase::U(UnsupportedKind::JsonInvalid)
+    );
+    fila!(fold_llamado_cp_sigue_siendo_fold, t(FOLD_MIN), Some("x.cp"), Clase::S(FormatKind::Fold));
+
+    #[test]
+    fn json_truncado_da_linea_y_columna() {
+        let r = razon(&detect(b"{\"vertices_coords\": [", None));
+        assert!(r.contains("línea") && r.contains("columna"), "{r}");
+    }
+
+    // ---- F1.7: DXF, regla .cp, desconocido y refinado ----
+
+    fila!(cp_minimo, t("2 0 0 1 1\n3 0 0 1 0\n"), None, Clase::S(FormatKind::Cp));
+    fila!(
+        dxf_no_es_cp,
+        t("  0\nSECTION\n  2\nHEADER\n  0\nENDSEC\n"),
+        None,
+        Clase::U(UnsupportedKind::Dxf)
+    );
+    fila!(
+        cp_con_una_linea_de_seis_tokens,
+        t("1 0 0 1 1\n2 0 0 1 0 9\n3 1 1 0 1\n"),
+        None,
+        Clase::S(FormatKind::Cp)
+    );
+    fila!(
+        cp_con_comentarios,
+        t("# cabecera\n// otra\n; y otra\n1 0 0 1 1\n"),
+        None,
+        Clase::S(FormatKind::Cp)
+    );
+    fila!(texto_libre, t("hola mundo\nesto no es un patrón\n"), None, Clase::K(UnknownKind::Text));
+    fila!(
+        texto_libre_llamado_cp,
+        t("hola mundo\nesto no es un patrón\n"),
+        Some("x.cp"),
+        Clase::K(UnknownKind::Text)
+    );
+    fila!(texto_ori, t("hola mundo\n"), Some("a.ori"), Clase::U(UnsupportedKind::OrieditaOri));
+    fila!(texto_orh, t("hola mundo\n"), Some("a.orh"), Clase::U(UnsupportedKind::OrihimeOrh));
+    fila!(texto_tmd5, t("hola mundo\n"), Some("a.tmd5"), Clase::U(UnsupportedKind::TreeMaker));
+
+    #[test]
+    fn texto_llamado_cp_lo_dice() {
+        let r = razon(&detect(b"hola mundo\n", Some("x.cp")));
+        assert!(r.contains("se llama .cp"), "{r}");
     }
 
     #[test]
