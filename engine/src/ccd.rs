@@ -480,6 +480,39 @@ pub fn collision_mesh(cp: &CreasePattern) -> CollisionMesh {
     }
 }
 
+impl CollisionMesh {
+    /// Malla de colisión de triángulos YA dados (la figura final de `flat_figure`), en vez de
+    /// triangular las caras de un patrón. ADITIVO: `collision_mesh` no cambia.
+    ///
+    /// `reference` son las posiciones con las que se decide la forma de los BVH (aquí, el
+    /// plano: la agrupación es una decisión sobre vecindad en el papel). Un triángulo con un
+    /// índice fuera de rango se descarta antes que entrar en pánico.
+    pub fn from_triangles(triangles: Vec<[VertexId; 3]>, reference: &[Point3<f64>]) -> Self {
+        let triangles: Vec<[VertexId; 3]> =
+            triangles.into_iter().filter(|t| t.iter().all(|&v| v < reference.len())).collect();
+        let mut edge_set: BTreeSet<(VertexId, VertexId)> = BTreeSet::new();
+        for tri in &triangles {
+            for e in 0..3 {
+                let (a, b) = (tri[e], tri[(e + 1) % 3]);
+                if a != b {
+                    edge_set.insert((a.min(b), a.max(b)));
+                }
+            }
+        }
+        let edges: Vec<[VertexId; 2]> = edge_set.into_iter().map(|(a, b)| [a, b]).collect();
+        let tri_boxes: Vec<Aabb> =
+            triangles.iter().map(|t| Aabb::swept(t, reference, reference)).collect();
+        let edge_boxes: Vec<Aabb> =
+            edges.iter().map(|e| Aabb::swept(e, reference, reference)).collect();
+        CollisionMesh {
+            tri_bvh: BvhTopology::build(&tri_boxes),
+            edge_bvh: BvhTopology::build(&edge_boxes),
+            triangles,
+            edges,
+        }
+    }
+}
+
 /// Caja alineada a ejes.
 #[derive(Debug, Clone, Copy)]
 struct Aabb {
