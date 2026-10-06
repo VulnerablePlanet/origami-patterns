@@ -30,12 +30,14 @@
 //! #2387); aqui se resuelven contra el, no contra el patron original.
 
 mod run;
+mod serve;
 mod wire;
 
 use engine::cp::CreasePattern;
 use serde::{Deserialize, Serialize};
 
 pub use run::{run_job, CHUNK};
+pub use serve::{serve_request, PROGRESS_MIN_MS};
 pub use wire::{decode, encode, fingerprint, WireError};
 
 /// Version del cable. Se sube con CUALQUIER cambio de los mensajes: el worker publica

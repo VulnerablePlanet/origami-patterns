@@ -1,0 +1,21 @@
+[package]
+name = "figure-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Web Worker (segundo binario wasm, solo el motor, sin Bevy) que calcula la figura final fuera del hilo de la ventana. En nativo es un binario vacio para que test y clippy del workspace compilen."
+publish = false
+
+[[bin]]
+name = "figure-worker"
+path = "src/main.rs"
+
+[dependencies]
+figure-protocol = { path = "../figure-protocol" }
+
+# Solo en wasm32: el binario nativo es un `main` vacio y no arrastra nada de la web.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "DedicatedWorkerGlobalScope", "WorkerGlobalScope", "MessageEvent", "Performance",
+] }
