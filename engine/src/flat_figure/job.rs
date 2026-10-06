@@ -15,7 +15,7 @@
 //! construcción o de entrada) sale como `Failed`.
 
 use crate::cp::CreasePattern;
-use crate::flat_diagnosis::FlatDiagnosis;
+use crate::flat_diagnosis::{convexify, flat_frame, FlatDiagnosis};
 use crate::flat_figure::paper_thickness;
 use crate::flat_figure::verify::certify_figure;
 use crate::flat_figure::zfield::{build_flat_figure, FlatFigure, ZFieldError};
@@ -63,6 +63,9 @@ pub struct FinalFigure {
     /// El estado de capas de la figura (para verificarla y para el ancla de F4).
     pub state: LayerState,
     pub layers: LayerStats,
+    /// Volteo de cada cara del patrón CONVEXIFICADO (los índices de `triangles[..].face`): la
+    /// cara quedó boca abajo en el estado plano. Sirve para pintar anverso y reverso.
+    pub face_flipped: Vec<bool>,
 }
 
 /// Fallos sin variante propia en [`FinalFigureOutcome`].
@@ -107,6 +110,9 @@ enum Stage {
 /// F0 → F1 → F2 reanudable.
 pub struct FinalFigureJob {
     thickness: f64,
+    rel_tolerance: f64,
+    /// El patrón convexificado que usan las capas y la figura (`None` si no se pudo).
+    convex: Option<CreasePattern>,
     stage: Stage,
     units: u64,
     outcome: Option<FinalFigureOutcome>,
@@ -131,7 +137,14 @@ impl FinalFigureJob {
     /// gastar trabajo (el primer `step` ya devuelve `Done`).
     pub fn new(cp: &CreasePattern, params: FinalFigureParams) -> FinalFigureJob {
         let thickness = params.thickness.unwrap_or_else(|| paper_thickness(cp));
-        let mut job = FinalFigureJob { thickness, stage: Stage::Finished, units: 0, outcome: None };
+        let mut job = FinalFigureJob {
+            thickness,
+            rel_tolerance: params.layers.rel_tolerance,
+            convex: convexify(cp, params.layers.rel_tolerance).ok(),
+            stage: Stage::Finished,
+            units: 0,
+            outcome: None,
+        };
         if !(thickness.is_finite() && thickness > 0.0) {
             job.outcome = Some(from_figure_error(ZFieldError::BadThickness));
             return job;
@@ -141,6 +154,14 @@ impl FinalFigureJob {
             Err(e) => job.outcome = Some(from_layer_error(e)),
         }
         job
+    }
+
+    /// El patrón CONVEXIFICADO sobre el que trabajan las capas y la figura: los índices de cara
+    /// de la figura y de `Unsatisfiability` son los suyos (trampa #2387). Disponible desde el
+    /// arranque; `None` si el patrón no se pudo convexificar (entonces el resultado es un fallo
+    /// previo y no lleva índices que resolver).
+    pub fn convex_input(&self) -> Option<&CreasePattern> {
+        self.convex.as_ref()
     }
 
     /// La fase en curso (`None` si ya terminó).
@@ -227,11 +248,28 @@ impl FinalFigureJob {
                     self.units += 1;
                     budget = budget.saturating_sub(1);
                     match certify_figure(&fig, &solved.state) {
-                        Ok(()) => self.finish(FinalFigureOutcome::Figure(Box::new(FinalFigure {
-                            figure: *fig,
-                            state: solved.state.clone(),
-                            layers: solved.stats,
-                        }))),
+                        Ok(()) => {
+                            // El mismo desarrollo que hicieron las capas (función pura y
+                            // determinista del patrón convexificado): no cambia ni un bit.
+                            let face_flipped = self
+                                .convex
+                                .as_ref()
+                                .and_then(|c| flat_frame(c, self.rel_tolerance).ok())
+                                .map(|f| f.face_flipped);
+                            match face_flipped {
+                                Some(face_flipped) => {
+                                    self.finish(FinalFigureOutcome::Figure(Box::new(FinalFigure {
+                                        figure: *fig,
+                                        state: solved.state.clone(),
+                                        layers: solved.stats,
+                                        face_flipped,
+                                    })))
+                                }
+                                None => self.finish(from_layer_error(LayerError::Solver(
+                                    SolverError::BadInput,
+                                ))),
+                            }
+                        }
                         Err(e) => self.finish(from_figure_error(e)),
                     }
                 }

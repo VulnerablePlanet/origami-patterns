@@ -209,3 +209,39 @@ fn flat_figure_cyclic_corpus() {
         "se esperaban >= 3 estados ciclicos (o ninguno si falta el corpus)"
     );
 }
+
+// ------------------------------------------------------- F3-W1 (W.1): lo que el worker necesita
+
+#[test]
+fn la_figura_lleva_el_volteo_de_cada_cara_del_patron_convexificado() {
+    // El cliente pinta anverso y reverso por `face_flipped`; los indices de cara de la figura
+    // son los del CP CONVEXIFICADO (trampa #2387), asi que el volteo ha de ser el de ESE patron.
+    use engine::flat_diagnosis::{convexify, flat_frame};
+    let cp = cp_of(generators::waterbomb(3, 1.0), "waterbomb 3");
+    let tol = LayerParams::default().rel_tolerance;
+    let convex = convexify(&cp, tol).expect("waterbomb 3 convexifica");
+    let esperado = flat_frame(&convex, tol).expect("frame").face_flipped;
+    let (outcome, ..) = run(&cp, FinalFigureParams::default(), u64::MAX);
+    let FinalFigureOutcome::Figure(fig) = outcome else { panic!("debia dar figura") };
+    assert_eq!(fig.face_flipped, esperado);
+    assert!(esperado.iter().any(|&b| b) && esperado.iter().any(|&b| !b), "debe haber de ambos");
+    // Todo triangulo apunta a una cara con volteo conocido.
+    assert!(fig.figure.triangles.iter().all(|t| (t.face as usize) < fig.face_flipped.len()));
+}
+
+#[test]
+fn convex_input_esta_desde_el_arranque_y_es_el_patron_convexificado() {
+    use engine::flat_diagnosis::convexify;
+    let cp = cp_of(generators::waterbomb(3, 1.0), "waterbomb 3");
+    let mut job = FinalFigureJob::new(&cp, FinalFigureParams::default());
+    let tol = LayerParams::default().rel_tolerance;
+    let convex = convexify(&cp, tol).unwrap();
+    {
+        let got = job.convex_input().expect("desde la fase Layers");
+        assert_eq!(got.vertices.len(), convex.vertices.len());
+        assert_eq!(got.faces.len(), convex.faces.len());
+        assert_eq!(got.creases.len(), convex.creases.len());
+    }
+    while let FinalStatus::Running { .. } = job.step(u64::MAX) {}
+    assert!(job.convex_input().is_some(), "tambien al terminar");
+}
