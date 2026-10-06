@@ -28,3 +28,20 @@ members = ["engine", "data", "ai-service", "client", "persistence", "editor-core
 inherits = "release"
 debug-assertions = true
 overflow-checks = true
+
+# Perfil de DESARROLLO (`trunk serve`, `cargo run`): el MOTOR optimizado, el resto en debug.
+#
+# Es REQUISITO del Web Worker de la figura final (`figure-worker`), no una comodidad. Medido
+# en el spike de F3 (Chromium, la misma figura): sin esto el worker del perfil `dev` tarda 15
+# veces mas (Bookman 3,08 s contra 0,23 s; waterbomb 5 0,91 s contra 0,22 s); optimizar solo
+# las dependencias (`"*"`) NO ayuda (Bookman 4,35 s): el coste esta en el codigo del motor.
+# `debug-assertions` y `overflow-checks` siguen puestos (como en `[profile.ci]`), y las huellas
+# doradas salen identicas con y sin esto.
+#
+# CONFLICTO PREVISTO al fusionar con `f339b40` (cadena fix/3d-sin-reconstruir, y de ahi
+# `prueba/todo-junto`): esa rama anade el MISMO bloque `[profile.dev.package.engine]` (y otro
+# `"*"`) al final de este fichero. Se resuelve QUEDANDOSE CON SU version (es un superconjunto:
+# trae el comentario largo y el bloque de las dependencias); la de esta rama es solo el minimo
+# para que el worker no dependa de esa cadena.
+[profile.dev.package.engine]
+opt-level = 3

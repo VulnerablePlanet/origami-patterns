@@ -154,6 +154,29 @@ client:wasm-build:
   script:
     - cargo build --target wasm32-unknown-unknown -p client
 
+# Puerta de compatibilidad WASM del WEB WORKER de la figura final (`figure-worker`, segundo
+# binario wasm: solo el motor via `figure-protocol`, sin Bevy). Separado de `client:wasm-build`
+# a proposito: no necesita ninguna libreria grafica ni compila el cliente, y si el motor deja de
+# compilar a wasm32 (una dependencia con `std::time::Instant`, `getrandom` sin feature `js`...)
+# el fallo apunta al worker y no queda mezclado con el de Bevy. En el CI NO hay navegador: las
+# huellas del worker en Chromium se verifican en local (tarea W.7, ver
+# `figure-protocol/tests/wasm_fixtures_test.rs`). Corre en el runner local (sin cuota).
+#
+# `cargo build` y no `check`: enlaza el `.wasm` de verdad (un binario wasm que no enlaza no
+# se ve con `check`). Se compila con el perfil `dev` de la raiz, que ya optimiza el motor.
+figure-worker:wasm-build:
+  stage: test
+  image: rust:1.97.1
+  cache:
+    key: cargo-$CI_JOB_NAME
+    paths:
+      - target/
+      - .cargo/registry/
+  before_script:
+    - rustup target add wasm32-unknown-unknown
+  script:
+    - cargo build --target wasm32-unknown-unknown -p figure-worker
+
 # Fase 3.6: tests de integración de la persistencia contra un PostgreSQL REAL.
 # `engine:test` ya compila y corre `persistence`, pero ahí sus tests de
 # integración SALTAN (sin `DATABASE_URL`); este job los ejercita de verdad:
