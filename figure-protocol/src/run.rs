@@ -11,6 +11,7 @@ use engine::flat_figure::{
     figure_bar_strain, FinalFigure, FinalFigureJob, FinalFigureOutcome, FinalFigureParams,
     FinalPhase, FinalStatus, ZNote,
 };
+use engine::flat_fold::FlatFoldViolationKind;
 use engine::flat_layers::job::{LayerParams, LayerPhase, Unsatisfiability};
 
 /// Unidades de trabajo por paso del job. Fijo y en UNIDADES (nunca tiempo): asi el resultado y
@@ -255,7 +256,7 @@ fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
             },
             FlatIssue::LocalFlatFold { vertex, kind } => Culprit {
                 cause: CulpritCause::LocalFlatFold,
-                text: format!("vertice {vertex}: no es plano-plegable por si solo ({kind:?})"),
+                text: format!("vertice {vertex}: no es plano-plegable por si solo ({})", kind_text(kind)),
                 geom: vertex_geom(cp, *vertex),
             },
             FlatIssue::CycleMismatch { crease, distance } => Culprit {
@@ -277,4 +278,36 @@ fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
             },
         })
         .collect()
+}
+
+/// Texto de un fallo local de vertice con los `f64` REDONDEADOS (`{:.3e}`).
+///
+/// `{:?}` imprimiria los floats enteros, y los que salen de `flat_fold` (residuo de Kawasaki,
+/// sectores) dependen de `atan2`: medido en W.7, el motor da UN ULTIMO DIGITO distinto en wasm y
+/// en nativo. Con el texto redondeado, el informe de un patron no plano es identico byte a byte
+/// en las dos plataformas, y tres cifras bastan para que el usuario lea la magnitud.
+fn kind_text(kind: &FlatFoldViolationKind) -> String {
+    let list = |xs: &[f64]| xs.iter().map(|x| format!("{x:.3e}")).collect::<Vec<_>>().join(", ");
+    match kind {
+        FlatFoldViolationKind::Kawasaki { residual } => {
+            format!("Kawasaki {{ residual: {residual:.3e} }}")
+        }
+        FlatFoldViolationKind::BigLittleBig { creases, little, neighbours, shared } => format!(
+            "BigLittleBig {{ creases: {creases:?}, little: {little:.3e}, neighbours: ({:.3e}, {:.3e}), shared: {shared:?} }}",
+            neighbours.0, neighbours.1
+        ),
+        FlatFoldViolationKind::GeneralizedBigLittleBig {
+            creases,
+            equal_sector,
+            run_len,
+            mountains,
+            valleys,
+        } => format!(
+            "GeneralizedBigLittleBig {{ creases: {creases:?}, equal_sector: {equal_sector:.3e}, run_len: {run_len}, mountains: {mountains}, valleys: {valleys} }}"
+        ),
+        FlatFoldViolationKind::CrimpStuck { creases, sectors } => {
+            format!("CrimpStuck {{ creases: {creases:?}, sectors: [{}] }}", list(sectors))
+        }
+        other => format!("{other:?}"),
+    }
 }

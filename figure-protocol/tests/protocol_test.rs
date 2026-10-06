@@ -318,3 +318,33 @@ fn el_informe_de_la_figura_lleva_volteo_estirado_y_notas() {
     assert!(m.triangles.iter().all(|t| (t[0] as usize) < m.face_flipped.len()));
     assert!(m.bar_strain.is_some_and(|s| (0.0..0.02).contains(&s)));
 }
+
+#[test]
+fn el_texto_de_un_culpable_local_no_imprime_floats_con_todos_sus_digitos() {
+    // Medido en W.7 (Chromium contra nativo): el motor (`flat_fold`, que usa `atan2`) da el residuo
+    // de Kawasaki y los sectores con distinto ULTIMO digito en wasm y en nativo. Si el texto los
+    // imprime enteros (`{:?}`), el informe `Done` de un patron no plano difiere byte a byte entre
+    // plataformas. El texto debe redondear (`{:.3e}`, como el resto de culpables).
+    let mut cp = cp_of(generators::waterbomb(5, 1.0), "waterbomb 5");
+    let v = (0..cp.vertices.len())
+        .find(|&v| !cp.vertices[v].is_boundary)
+        .expect("hay un vertice interior");
+    cp.vertices[v].position.x += 0.013;
+    cp.vertices[v].position.y -= 0.007;
+    let report = report_of(&request(1, cp));
+    let FigureVerdict::NotFlat { culprits } = &report.verdict else {
+        panic!("{:?}", report.verdict)
+    };
+    let locales: Vec<_> =
+        culprits.iter().filter(|c| matches!(c.cause, CulpritCause::LocalFlatFold)).collect();
+    assert!(!locales.is_empty(), "debia haber culpables locales");
+    for c in locales {
+        let mut run = 0usize;
+        let mut longest = 0usize;
+        for ch in c.text.chars() {
+            run = if ch.is_ascii_digit() || ch == '.' { run + 1 } else { 0 };
+            longest = longest.max(run);
+        }
+        assert!(longest <= 6, "numero con demasiados digitos en: {}", c.text);
+    }
+}
