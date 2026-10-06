@@ -1,0 +1,18 @@
+[package]
+name = "figure-protocol"
+version = "0.1.0"
+edition = "2021"
+description = "Protocolo ventana <-> worker de la figura final (F3): mensajes, cable binario exacto y el bucle run_job compartido. Rust puro, sin Bevy ni web-sys; compila nativo y a wasm32."
+
+[dependencies]
+engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+# Cable BINARIO exacto: f64 como 8 bytes little-endian (los BITS), enteros varint. JAMAS
+# serde_json con floats (no es exacto: #2394) ni `serde_json/float_roundtrip` (cambia el import
+# FOLD). Esta es la UNICA crate del workspace que depende de postcard.
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+
+[dev-dependencies]
+editor-core = { path = "../editor-core" }
+formats = { path = "../formats" }
+nalgebra = "0.33"

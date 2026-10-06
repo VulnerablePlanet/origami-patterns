@@ -1,0 +1,235 @@
+//! Protocolo ventana <-> worker de la figura final (cambio `estado-plano-con-capas`, F3-W1).
+//!
+//! La figura final (`engine::flat_figure::FinalFigureJob`) puede costar cientos de milisegundos
+//! y, en patrones grandes, segundos: no se calcula en el hilo de la ventana. En la web corre en un
+//! Web Worker (segundo binario wasm solo del motor) y en nativo en un hilo del pool de tareas.
+//! Esta crate es lo COMPARTIDO por los dos mundos:
+//!
+//! * los mensajes ([`FigureRequest`], [`WorkerMsg`], [`FigureReport`]) y su cable binario
+//!   ([`encode`] / [`decode`]);
+//! * [`run_job`], el UNICO bucle que ejecuta el job (el mismo codigo en el worker y en el hilo
+//!   nativo: mismo resultado por construccion);
+//! * [`fingerprint`], la huella FNV de una malla (la de las huellas doradas del motor).
+//!
+//! # El cable es BINARIO y los `f64` viajan como BITS
+//!
+//! PROHIBIDO `serde_json` con floats entre la ventana y el worker, y PROHIBIDO activar
+//! `serde_json/float_roundtrip` en el grafo del workspace. Medido (#2394): el JSON por defecto no
+//! es exacto (94 112 de 1e6 floats aleatorios cambian; el CP del waterbomb 5 cambia 36 de 282 y
+//! su huella pasa a `0x950af60fada17f9e`), y `float_roundtrip`, una vez activado, cambia el
+//! import FOLD (la huella de Bookman pasa a `0xd029fe2f60f493e1`). El cable usa `postcard`: f64
+//! como 8 bytes little-endian (los bits, con `-0.0`, subnormales y payload de NaN), enteros
+//! varint. Esta crate es la UNICA que depende de `postcard`. Los tests de `tests/` lo vigilan con
+//! las huellas doradas.
+//!
+//! # Culpables en coordenadas de PAPEL
+//!
+//! Cuando no hay figura, el informe lleva los culpables ya resueltos a geometria del papel
+//! (vertices, creases y caras del patron), de modo que la interfaz los pinta sin mapear indices.
+//! Los indices de cara de los resultados del motor son los del patron CONVEXIFICADO (trampa
+//! #2387); aqui se resuelven contra el, no contra el patron original.
+
+mod run;
+mod wire;
+
+use engine::cp::CreasePattern;
+use serde::{Deserialize, Serialize};
+
+pub use run::{run_job, CHUNK};
+pub use wire::{decode, encode, fingerprint, WireError};
+
+/// Version del cable. Se sube con CUALQUIER cambio de los mensajes: el worker publica
+/// `Ready { protocol }` al arrancar y la ventana lo compara (un worker en cache con otro
+/// protocolo hablaria otro idioma).
+pub const PROTOCOL: u32 = 1;
+
+/// Peticion de una figura.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FigureRequest {
+    pub protocol: u32,
+    /// Identificador del trabajo: los resultados de un `job` viejo se descartan.
+    pub job: u64,
+    pub cp: CreasePattern,
+    /// Tope de propagaciones por componente. `None` = el de por defecto del motor.
+    pub work_cap: Option<u64>,
+    /// Altura de un escalon. `None` = el grosor de la fisica (`paper_thickness`).
+    pub thickness: Option<f64>,
+}
+
+impl PartialEq for FigureRequest {
+    /// Igualdad BIT A BIT (`-0.0 != 0.0`, un NaN es igual a si mismo si tiene los mismos bits):
+    /// es la que importa para un cable exacto.
+    fn eq(&self, other: &Self) -> bool {
+        self.protocol == other.protocol
+            && self.job == other.job
+            && self.work_cap == other.work_cap
+            && self.thickness.map(f64::to_bits) == other.thickness.map(f64::to_bits)
+            && cp_bits_eq(&self.cp, &other.cp)
+    }
+}
+
+fn cp_bits_eq(a: &CreasePattern, b: &CreasePattern) -> bool {
+    a.vertices.len() == b.vertices.len()
+        && a.creases.len() == b.creases.len()
+        && a.faces.len() == b.faces.len()
+        && a.vertices.iter().zip(&b.vertices).all(|(p, q)| {
+            p.position.x.to_bits() == q.position.x.to_bits()
+                && p.position.y.to_bits() == q.position.y.to_bits()
+                && p.is_boundary == q.is_boundary
+        })
+        && a.creases.iter().zip(&b.creases).all(|(c, d)| {
+            c.v0 == d.v0
+                && c.v1 == d.v1
+                && c.assignment == d.assignment
+                && c.target_fold_angle.to_bits() == d.target_fold_angle.to_bits()
+        })
+        && a.faces.iter().zip(&b.faces).all(|(f, g)| f.vertices == g.vertices)
+}
+
+/// Fase del trabajo, en orden. Es la `FinalPhase` del motor sin sus tipos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum PhaseTag {
+    Overlay,
+    Problem,
+    Seed,
+    InitialAssignment,
+    Components,
+    Search,
+    Figure,
+    Verify,
+}
+
+/// Lo que el worker publica hacia la ventana.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum WorkerMsg {
+    /// El worker esta listo (los mensajes enviados antes de que registre su `onmessage` se
+    /// pierden: la ventana encola hasta recibir esto).
+    Ready { protocol: u32 },
+    /// Avance: la fase en curso y las unidades gastadas (monotono).
+    Progress { job: u64, phase: PhaseTag, units: u64 },
+    /// El trabajo termino (con figura o con la causa por la que no la hay).
+    Done { job: u64, report: FigureReport },
+    /// El worker murio (panico) o no entendio la peticion.
+    Crashed { job: Option<u64>, message: String },
+}
+
+/// Informe de un trabajo terminado.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureReport {
+    pub job: u64,
+    /// Unidades de trabajo gastadas en total.
+    pub units: u64,
+    pub verdict: FigureVerdict,
+}
+
+/// El veredicto. SOLO `Figure` lleva malla (invariante I8: sin figura certificada no hay malla).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FigureVerdict {
+    Figure(Box<FigureMesh>),
+    /// El papel no tiene estado plano: los culpables lo localizan.
+    NotFlat {
+        culprits: Vec<Culprit>,
+    },
+    /// Ninguna asignacion de capas cumple las restricciones.
+    Unsatisfiable {
+        culprits: Vec<Culprit>,
+        constraint: String,
+    },
+    /// El tope de trabajo se agoto (determinista: cuenta propagaciones, no tiempo).
+    TooHard {
+        component: u32,
+        size: u32,
+        explored: u64,
+        found: u32,
+    },
+    /// Un pellizco hace que la figura se atraviese.
+    Pinch {
+        culprits: Vec<Culprit>,
+    },
+    /// Un fallo sin variante propia.
+    Failed {
+        message: String,
+    },
+}
+
+/// La malla de la figura, en f64 EXACTOS (la ventana baja a f32 solo para pintar).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureMesh {
+    /// Un escalon de altura.
+    pub thickness: f64,
+    /// Puntos `(x, y)` del estado plano plegado.
+    pub points: Vec<[f64; 2]>,
+    /// `(punto, k)`: la altura de un nodo es `z = k * thickness`.
+    pub nodes: Vec<[u32; 2]>,
+    /// `(cara, n0, n1, n2)`: tres nodos antihorarios en el plano.
+    pub triangles: Vec<[u32; 4]>,
+    /// Volteo de cada cara del patron convexificado (los `cara` de `triangles`): boca abajo en
+    /// el estado plano. Sirve para pintar anverso y reverso.
+    pub face_flipped: Vec<bool>,
+    /// Avisos que no impiden la figura.
+    pub notes: Vec<String>,
+    pub stats: MeshStats,
+    /// Estirado maximo de barra frente al reposo de la fisica (fraccion; `None` si no se pudo
+    /// medir). Dato del aviso ambar (`DISTORTION_WARNING` = 0.02).
+    pub bar_strain: Option<f64>,
+}
+
+/// Cifras de la construccion de la malla.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MeshStats {
+    pub points: u64,
+    pub cells: u64,
+    pub nodes: u64,
+    pub triangles: u64,
+    pub steiner: u64,
+    pub pinch_points: u64,
+    pub merged_nodes: u64,
+    pub max_faces_at_point: u32,
+    pub max_stack: u32,
+    pub max_k: u32,
+    pub max_vertex_k: u32,
+    pub vertex_points_added: u64,
+    pub empty_cells: u64,
+    pub max_vertex_offset: f64,
+    pub overlay_eps: f64,
+}
+
+/// Por que un elemento del papel es culpable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CulpritCause {
+    /// Patron mal formado (indices fuera de rango, posiciones no finitas, arista sin crease).
+    Malformed,
+    DegenerateCrease,
+    /// El desarrollo no cierra alrededor de un vertice.
+    Holonomy,
+    /// El vertice no es plano-plegable por si solo (Maekawa / Kawasaki / BLB).
+    LocalFlatFold,
+    /// Un lazo que no cierra (cortes, agujeros).
+    CycleMismatch,
+    /// El papel toca consigo mismo en un vertice sin crease que lo una.
+    NotIsometric,
+    NonConvexFace,
+    DisconnectedPaper,
+    /// Cara implicada en una restriccion de capas que ninguna asignacion cumple.
+    UnsatisfiableFace,
+    /// Cara implicada en un pellizco.
+    PinchFace,
+}
+
+/// Un culpable: la causa, un texto para la persona y su geometria en el PAPEL.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Culprit {
+    pub cause: CulpritCause,
+    pub text: String,
+    pub geom: CulpritGeom,
+}
+
+/// Geometria de un culpable en coordenadas del papel SIN plegar.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CulpritGeom {
+    Point([f64; 2]),
+    Segment([[f64; 2]; 2]),
+    Polygon(Vec<[f64; 2]>),
+    /// Sin lugar en el papel (p. ej. papel no conexo, o un vertice que ni existe).
+    None,
+}
