@@ -15,7 +15,8 @@
     3. Arranque del worker hasta `Ready` (los bytes son los de `ready.bin`).
     4. Cancelacion: `terminate()` a mitad de Bookman y nuevo worker hasta `Ready`; luego el
        resultado del worker nuevo vuelve a ser el correcto.
-    5. La ventana sigue pintando (`requestAnimationFrame`) mientras el worker calcula Bookman.
+    5. La ventana sigue viva mientras el worker calcula Bookman: fotogramas (`requestAnimationFrame`)
+       y un latido de `setTimeout` de 4 ms (mide el bloqueo real del hilo).
   No decodifica postcard: el primer byte de un mensaje es su variante (0 Ready, 1 Progress,
   2 Done, 3 Crashed), suficiente para saber cuando acaba un trabajo.
 -->
@@ -158,10 +159,22 @@
             if (alive) requestAnimationFrame(tick);
           };
           requestAnimationFrame(tick);
+          // Latido de hilo: un `setTimeout` de 4 ms; su mayor hueco mide cuanto se bloquea el hilo
+          // de la ventana (un rAF lo estrangula el navegador si la pestana no esta en primer plano).
+          let beats = 0;
+          let maxBeatGap = 0;
+          let lastBeat = performance.now();
+          const beat = setInterval(() => {
+            const now = performance.now();
+            beats++;
+            maxBeatGap = Math.max(maxBeatGap, now - lastBeat);
+            lastBeat = now;
+          }, 4);
           const r = await run(w.worker, bReq);
+          clearInterval(beat);
           alive = false;
           w.worker.terminate();
-          result.frames = { frames, maxGapMs: maxGap, computeMs: r.ms, progress: r.progress };
+          result.frames = { frames, maxGapMs: maxGap, beats, maxBeatGapMs: maxBeatGap, computeMs: r.ms, progress: r.progress };
           log("fotogramas " + JSON.stringify(result.frames));
         }
         result.done = true;
