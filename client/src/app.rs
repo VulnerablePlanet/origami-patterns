@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
+use crate::app_screen::ScreenSet;
 use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
@@ -323,6 +324,9 @@ impl Plugin for ClientPlugin {
         // (`ui::workspace_ui`). Los systems de `Update` solo consumen los
         // mensajes/recursos que ese pass publica.
         app.add_plugins(EguiPlugin::default())
+            // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
+            // recogida de respuestas del almacén. Ver `app_screen`.
+            .add_plugins(crate::app_screen::AppScreenPlugin)
             .init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()
@@ -378,7 +382,10 @@ impl Plugin for ClientPlugin {
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
-            .add_systems(PreUpdate, editor_ui::sync_editor_mode_from_stage)
+            .add_systems(
+                PreUpdate,
+                editor_ui::sync_editor_mode_from_stage.in_set(ScreenSet::Editor),
+            )
             .add_systems(
                 EguiPrimaryContextPass,
                 // El hover se publica al FINAL: egui solo conoce sus áreas
@@ -390,7 +397,9 @@ impl Plugin for ClientPlugin {
                     file_io::poll_picked_file,
                     ui::publish_hover,
                 )
-                    .chain(),
+                    .chain()
+                    // Las ventanas y paneles del editor solo existen en su pantalla.
+                    .in_set(ScreenSet::Editor),
             )
             .add_systems(
                 Update,
@@ -491,7 +500,10 @@ impl Plugin for ClientPlugin {
                     )
                         .chain(),
                 )
-                    .chain(),
+                    .chain()
+                    // TODO el editor (R-6): en la lista de proyectos ningún atajo
+                    // suyo actúa sobre un documento que no se ve.
+                    .in_set(ScreenSet::Editor),
             );
     }
 }

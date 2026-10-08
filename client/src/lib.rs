@@ -28,6 +28,7 @@
 //! geometría en `engine::planar` y el veredicto en `validate_crease_pattern`.
 
 pub mod app;
+pub mod app_screen;
 pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;
