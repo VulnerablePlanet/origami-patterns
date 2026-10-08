@@ -90,6 +90,27 @@ pub struct Card {
     pub highlighted: bool,
 }
 
+/// La carpeta de proyectos no se puede usar: la pantalla no enseña la lista, enseña
+/// esto. NUNCA se crea otra carpeta en silencio (PM-LOC-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootProblem {
+    /// Lo que pasa, en una frase para el usuario.
+    pub message: String,
+    /// El motivo técnico (se enseña como detalle).
+    pub detail: String,
+    /// La carpeta por defecto, si el usuario quiere usarla.
+    pub default_dir: Option<std::path::PathBuf>,
+    /// ¿Tiene sentido «Reintentar»?
+    pub can_retry: bool,
+}
+
+/// Lo que el usuario eligió ante un [`RootProblem`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootChoice {
+    Retry,
+    UseDefault,
+}
+
 /// Lo que el usuario pidió en el último fotograma pintado.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
@@ -135,6 +156,8 @@ pub struct ProjectsScreenRes {
     intents: Vec<Intent>,
     /// Falta dar el foco inicial.
     focus_pending: bool,
+    root_problem: Option<RootProblem>,
+    root_choice: Option<RootChoice>,
 }
 
 impl Default for ProjectsScreenRes {
@@ -152,6 +175,8 @@ impl Default for ProjectsScreenRes {
             highlight: None,
             intents: Vec::new(),
             focus_pending: true,
+            root_problem: None,
+            root_choice: None,
         }
     }
 }
@@ -203,6 +228,24 @@ impl ProjectsScreenRes {
         if index < self.notices.len() {
             self.notices.remove(index);
         }
+    }
+
+    pub fn root_problem(&self) -> Option<&RootProblem> {
+        self.root_problem.as_ref()
+    }
+
+    pub fn set_root_problem(&mut self, problem: Option<RootProblem>) {
+        self.root_problem = problem;
+        self.focus_pending = true;
+    }
+
+    /// El usuario eligió qué hacer con la carpeta inaccesible.
+    pub fn choose_root(&mut self, choice: RootChoice) {
+        self.root_choice = Some(choice);
+    }
+
+    pub fn take_root_choice(&mut self) -> Option<RootChoice> {
+        self.root_choice.take()
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -502,6 +545,10 @@ const CARD_HEIGHT: f32 = 84.0;
 
 /// Pinta y anota lo pedido; no ejecuta nada.
 pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: UtcMillis) {
+    if let Some(problem) = state.root_problem().cloned() {
+        paint_root_problem(ctx, state, &problem);
+        return;
+    }
     let cards = state.cards(now);
     let busy = state.is_busy();
     let focus = std::mem::take(&mut state.focus_pending);
@@ -560,6 +607,37 @@ pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: U
     });
     for intent in requested {
         state.request(intent);
+    }
+}
+
+/// «No se encuentra tu carpeta de proyectos»: ni lista ni «Nuevo proyecto» (no hay
+/// dónde guardar), solo las salidas. La de por defecto la elige el usuario; nunca se
+/// salta sola.
+fn paint_root_problem(ctx: &egui::Context, state: &mut ProjectsScreenRes, problem: &RootProblem) {
+    let mut choice = None;
+    egui::CentralPanel::default().frame(screen_frame(ctx)).show(ctx, |ui| {
+        ui.heading("No se encuentra tu carpeta de proyectos");
+        ui.add_space(8.0);
+        ui.label(&problem.message);
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Detalles").show(ui, |ui| {
+            ui.weak(&problem.detail);
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if problem.can_retry && ui.button("Reintentar").clicked() {
+                choice = Some(RootChoice::Retry);
+            }
+            if let Some(dir) = &problem.default_dir {
+                let label = format!("Usar la carpeta por defecto ({})", dir.display());
+                if ui.button(label).clicked() {
+                    choice = Some(RootChoice::UseDefault);
+                }
+            }
+        });
+    });
+    if let Some(choice) = choice {
+        state.choose_root(choice);
     }
 }
 

@@ -141,3 +141,57 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
     assert!(despues.egui_editor > antes.egui_editor);
     assert_eq!(despues.update_projects, antes.update_projects);
 }
+
+/// T14.2: el arranque REAL con proyectos. El cliente completo, con el almacen en
+/// su hilo sobre una carpeta temporal: la app empieza en la lista, «Nuevo
+/// proyecto» abre el editor con un proyecto en DISCO, y «‹ Proyectos» lo guarda y
+/// vuelve. Lo unico que no cubre es la GPU y una ventana de verdad.
+#[test]
+fn el_arranque_con_proyectos_crea_abre_y_vuelve_sobre_el_disco() {
+    use client::project_session::{HeaderAction, ProjectSessionRes};
+    use client::projects_startup::ProjectsStartupPlugin;
+    use client::projects_ui::{Intent, ProjectsScreenRes};
+    use project_store::root::PlatformDirs;
+    use std::time::{Duration, Instant};
+
+    let raiz = std::env::temp_dir().join(format!("origami-arranque-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&raiz);
+    let dirs = PlatformDirs {
+        data_dir: Some(raiz.join("datos")),
+        config_dir: Some(raiz.join("config")),
+        document_dir: None,
+    };
+    let proyectos = raiz.join("datos").join("Origami Patterns").join("proyectos");
+
+    let mut app = app();
+    let root = client::project_store::startup::resolve_startup_root(&dirs);
+    app.add_plugins(ProjectsStartupPlugin::new(root, dirs));
+    app.finish();
+    app.cleanup();
+
+    let hasta = |app: &mut App, ok: &dyn Fn(&App) -> bool, que: &str| {
+        let limite = Instant::now() + Duration::from_secs(30);
+        while !ok(app) {
+            assert!(Instant::now() < limite, "no llego: {que}");
+            app.update();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+
+    hasta(&mut app, &|a| screen(a) == AppScreen::Projects, "la lista");
+    // La lista llega del hilo (vacia: primer arranque).
+    hasta(&mut app, &|a| a.world().resource::<ProjectsScreenRes>().is_loaded(), "la lista cargada");
+    app.world_mut().resource_mut::<ProjectsScreenRes>().request(Intent::New);
+    hasta(&mut app, &|a| matches!(screen(a), AppScreen::Editor(Some(_))), "el editor");
+
+    let AppScreen::Editor(Some(id)) = screen(&app) else { unreachable!() };
+    assert!(proyectos.join(id.as_dir_name()).join("project.origami").is_file());
+    assert_eq!(app.world().resource::<ProjectSessionRes>().id(), Some(id));
+
+    // «‹ Proyectos»: guarda, libera y vuelve a la lista.
+    app.world_mut().resource_mut::<ProjectSessionRes>().apply(HeaderAction::Back);
+    hasta(&mut app, &|a| screen(a) == AppScreen::Projects, "volver a la lista");
+    assert!(!app.world().resource::<ProjectSessionRes>().is_active());
+
+    let _ = std::fs::remove_dir_all(&raiz);
+}

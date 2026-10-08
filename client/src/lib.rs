@@ -47,11 +47,15 @@ pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
 pub mod input_map;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod legacy_autosave;
 pub mod physics_pacing;
 pub mod picking;
 pub mod presets;
 pub mod project_session;
 pub mod project_store;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod projects_startup;
 pub mod projects_ui;
 pub mod projects_view;
 pub mod selection;
