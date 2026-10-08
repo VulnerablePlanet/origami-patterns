@@ -11,6 +11,7 @@
 //! guardó antes recibimos `Conflict` en vez de pisarla (INV-3).
 
 use bevy::prelude::*;
+use bevy::window::{WindowCloseRequested, WindowPlugin};
 use bevy_egui::egui;
 use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
@@ -681,6 +682,41 @@ pub fn project_leave_driver(
     }
 }
 
+/// Cierre de la ventana. Con `close_when_requested: false` Bevy ya no cierra
+/// solo, así que la salida es cosa nuestra:
+///
+/// - SIN proyecto del almacén (el arranque actual): sale al instante, igual que
+///   antes de existir este sistema;
+/// - CON proyecto: se despide (guardar, liberar) y sale al confirmarse o, como
+///   mucho, a los [`EXIT_WAIT_SECS`] si el almacén no contesta.
+pub fn handle_close_requested(
+    mut requests: MessageReader<WindowCloseRequested>,
+    mut session: ResMut<ProjectSessionRes>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if requests.read().next().is_none() {
+        return;
+    }
+    // Con proyecto, la despedida (guardar y liberar) acaba en `Exit`; sin él, no hay
+    // nada que esperar y se sale ya.
+    if !session.begin_leave(AfterLeave::Exit) {
+        exit.write(AppExit::Success);
+    }
+}
+
+/// El plugin de ventana del cliente: el cierre lo gobierna la sesión del
+/// proyecto (ver [`handle_close_requested`]), no Bevy.
+pub fn window_plugin() -> WindowPlugin {
+    WindowPlugin {
+        primary_window: Some(Window {
+            title: "Origami Patterns — visor 3D".into(),
+            ..Default::default()
+        }),
+        close_when_requested: false,
+        ..Default::default()
+    }
+}
+
 /// ¿Es Alt+Flecha izquierda? («‹ Proyectos»)
 pub fn is_back_shortcut(alt_held: bool, left_just_pressed: bool) -> bool {
     alt_held && left_just_pressed
@@ -705,9 +741,14 @@ impl Plugin for ProjectSessionPlugin {
     fn build(&self, app: &mut App) {
         use crate::app_screen::ScreenSet;
         app.init_resource::<ProjectSessionRes>()
+            .add_message::<WindowCloseRequested>()
             .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
             .add_systems(Update, project_back_shortcut.in_set(ScreenSet::Editor))
             .add_systems(Update, project_session_replies.after(poll_store_replies))
+            .add_systems(
+                Update,
+                handle_close_requested.before(project_leave_driver).after(project_session_replies),
+            )
             .add_systems(Update, project_leave_driver.after(project_session_replies));
     }
 }
@@ -1731,5 +1772,179 @@ mod header_tests {
                 });
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+    use crate::project_store::StoreReplyMsg;
+    use engine::planar::SegmentAssignment;
+    use project_store::block_on::block_on;
+    use project_store::{Fault, Op};
+    use std::time::Duration;
+
+    fn editado() -> EditorDocument {
+        let mut doc = EditorDocument::default();
+        doc.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        doc
+    }
+
+    /// App sin ventana con el plugin de sesion. `con_almacen_vivo` decide si las
+    /// respuestas del almacen se recogen (`poll_store_replies`) o no (colgado).
+    fn app(con_almacen_vivo: bool) -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<Exited>()
+            .init_resource::<EditorDocumentRes>()
+            .init_resource::<EditorViewRes>()
+            .add_message::<StoreReplyMsg>()
+            .insert_non_send_resource(StoreClientRes::inline())
+            .add_plugins(ProjectSessionPlugin);
+        if con_almacen_vivo {
+            app.add_systems(Update, poll_store_replies);
+        }
+        app
+    }
+
+    fn open_project(app: &mut App, writable: bool) -> ProjectId {
+        let (id, fingerprint) = {
+            let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+            client.submit(StoreRequest::Create { name: Some("Grulla".into()) });
+            let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
+                panic!("Create")
+            };
+            client.submit(StoreRequest::SetSession { active: Some(meta.id) });
+            client.drain();
+            let opened = block_on(client.inline_store().unwrap().open(meta.id)).unwrap().unwrap();
+            (meta.id, opened.fingerprint)
+        };
+        *app.world_mut().resource_mut::<ProjectSessionRes>() =
+            ProjectSessionRes::begin(id, writable, fingerprint, EditorDocument::default(), None);
+        id
+    }
+
+    /// Se anota si hubo una peticion de salir: `AppExit` solo vive unos fotogramas.
+    #[derive(Resource, Default)]
+    struct Exited(bool);
+
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs_f32(secs));
+        app.update();
+        if app.should_exit().is_some() {
+            app.world_mut().resource_mut::<Exited>().0 = true;
+        }
+    }
+
+    fn close_window(app: &mut App) {
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut().write_message(WindowCloseRequested { window });
+    }
+
+    fn exited(app: &App) -> bool {
+        app.world().resource::<Exited>().0
+    }
+
+    #[test]
+    fn la_ventana_del_cliente_no_se_cierra_sola() {
+        let plugin = window_plugin();
+        assert!(!plugin.close_when_requested, "el cierre lo gobierna la sesion del proyecto");
+        assert!(plugin.primary_window.is_some());
+    }
+
+    /// Comportamiento ACTUAL: sin proyecto del almacen, cerrar la ventana sale
+    /// al instante, sin esperar nada.
+    #[test]
+    fn sin_proyecto_cerrar_sale_en_el_mismo_frame() {
+        let mut app = app(true);
+        frame(&mut app, 0.016);
+        assert!(!exited(&app), "no sale solo");
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        assert!(exited(&app));
+    }
+
+    #[test]
+    fn con_guardado_pendiente_guarda_y_luego_sale() {
+        let mut app = app(true);
+        let id = open_project(&mut app, true);
+        let doc = editado();
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc.clone();
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        assert!(!exited(&app), "primero hay que esperar a que el almacen confirme el guardado");
+        for _ in 0..4 {
+            frame(&mut app, 0.016);
+        }
+        assert!(exited(&app));
+        let client = app.world().non_send_resource::<StoreClientRes>();
+        let en_disco = block_on(client.inline_store().unwrap().open(id)).unwrap().unwrap();
+        assert_eq!(en_disco.file.document, doc, "salio DESPUES de guardar");
+        assert_eq!(block_on(client.inline_store().unwrap().session()).unwrap().active, None);
+    }
+
+    #[test]
+    fn con_el_almacen_colgado_sale_a_los_dos_segundos() {
+        let mut app = app(false);
+        open_project(&mut app, true);
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado();
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        frame(&mut app, 1.0);
+        assert!(!exited(&app), "a ~1 s todavia espera");
+        frame(&mut app, 0.9);
+        assert!(!exited(&app), "a ~1.9 s todavia espera");
+        frame(&mut app, 0.2);
+        assert!(exited(&app), "a los 2 s sale aunque el almacen no conteste");
+    }
+
+    #[test]
+    fn si_el_guardado_falla_al_cerrar_sale_igualmente_y_no_retiene_al_usuario() {
+        let mut app = app(true);
+        open_project(&mut app, true);
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado();
+        {
+            let client = app.world().non_send_resource::<StoreClientRes>();
+            client.inline_store().unwrap().vfs().inject(
+                Op::Write,
+                "project.origami",
+                Fault::Quota,
+                None,
+            );
+        }
+        close_window(&mut app);
+        for _ in 0..4 {
+            frame(&mut app, 0.016);
+        }
+        assert!(exited(&app));
+    }
+
+    #[test]
+    fn un_proyecto_de_solo_lectura_sale_sin_esperar_a_guardar() {
+        let mut app = app(false);
+        open_project(&mut app, false);
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        assert!(exited(&app));
+    }
+
+    #[test]
+    fn cerrar_mientras_se_vuelve_a_proyectos_cambia_el_destino_a_salir() {
+        let mut app = app(false);
+        open_project(&mut app, true);
+        app.world_mut().resource_mut::<ProjectSessionRes>().apply(HeaderAction::Back);
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        let session = app.world().resource::<ProjectSessionRes>();
+        assert_eq!(session.leaving().map(Leaving::then), Some(AfterLeave::Exit));
+    }
+
+    #[test]
+    fn el_cierre_con_la_sesion_vacia_no_toca_el_almacen() {
+        let mut app = app(true);
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        assert!(exited(&app));
+        assert!(app.world_mut().non_send_resource_mut::<StoreClientRes>().drain().is_empty());
     }
 }

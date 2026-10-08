@@ -5,13 +5,7 @@ use client::app::ClientPlugin;
 
 fn main() {
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Origami Patterns — visor 3D".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
+        .add_plugins(DefaultPlugins.set(client::project_session::window_plugin()))
         .add_plugins(ClientPlugin)
         .run();
 }
