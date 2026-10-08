@@ -75,6 +75,8 @@ pub enum StoreRequest {
     Purge {
         id: ProjectId,
     },
+    /// Borra de verdad lo que lleva más de 30 días en la papelera.
+    PurgeExpired,
     Export {
         id: ProjectId,
     },
@@ -116,6 +118,7 @@ pub enum StoreReply {
     Trashed(ProjectMeta),
     Restored(ProjectMeta),
     Purged,
+    PurgedExpired(Vec<ProjectId>),
     Exported(Vec<u8>),
     Imported(ProjectMeta),
     Session(SessionState),

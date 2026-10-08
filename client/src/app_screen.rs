@@ -568,6 +568,53 @@ mod tests {
         assert_eq!(w.resource::<FileStatusRes>().0, None);
     }
 
+    /// De extremo a extremo: «Eliminar» en la pantalla de proyectos manda el proyecto a
+    /// la papelera SIN diálogo, deja el aviso y «Deshacer» lo devuelve.
+    #[test]
+    fn eliminar_y_deshacer_desde_la_pantalla_de_proyectos() {
+        let mut app = app_en_proyectos();
+        let a = {
+            let mut c = almacen(&mut app);
+            c.submit(StoreRequest::Create { name: Some("A".into()) });
+            let StoreReply::Created(meta) = c
+                .drain()
+                .into_iter()
+                .find_map(|e| e.result.ok().filter(|r| matches!(r, StoreReply::Created(_))))
+                .expect("Created")
+            else {
+                unreachable!()
+            };
+            meta.id
+        };
+        // La visita ya pidió su lista (vacía) antes de crear A: se vuelve a pedir.
+        app.world_mut().resource_mut::<ProjectsScreenRes>().leave_visit();
+        for _ in 0..3 {
+            app.update();
+        }
+        let en_la_lista =
+            app.world().resource::<ProjectsScreenRes>().cards(project_store::UtcMillis(0));
+        assert_eq!(en_la_lista.len(), 1, "A está en la lista antes de eliminar");
+        pedir(&mut app, Intent::Delete(a));
+        app.update();
+        app.update();
+        let (avisos, ofrece) = {
+            let state = app.world().resource::<ProjectsScreenRes>();
+            (state.toasts.items().len(), state.toasts.items().first().map(|t| t.id))
+        };
+        assert_eq!(avisos, 1, "un aviso con Deshacer");
+        assert!(app
+            .world()
+            .resource::<ProjectsScreenRes>()
+            .cards(project_store::UtcMillis(0))
+            .is_empty());
+        pedir(&mut app, Intent::UndoToast(ofrece.unwrap()));
+        for _ in 0..4 {
+            app.update();
+        }
+        let state = app.world().resource::<ProjectsScreenRes>();
+        assert_eq!(state.cards(project_store::UtcMillis(0)).len(), 1, "vuelve a la lista");
+        assert!(state.toasts.items().is_empty());
+    }
     /// Doble clic en «Nuevo proyecto»: UN proyecto en el almacen.
     #[test]
     fn dos_clics_en_nuevo_proyecto_crean_uno_solo() {

@@ -137,6 +137,31 @@ pub enum Intent {
     Import,
     Open(ProjectId),
     DismissNotice(usize),
+    Delete(ProjectId),
+    Restore(ProjectId),
+    Export(ProjectId),
+    UndoToast(u64),
+    DismissToast(u64),
+    ShowTrash,
+    ShowProjects,
+    AskPurge(ProjectId),
+    AskEmptyTrash,
+    ConfirmYes,
+    ConfirmNo,
+}
+
+/// Qué lista enseña la pantalla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListView {
+    Projects,
+    Trash,
+}
+
+/// Lo que se pregunta antes de borrar para siempre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Confirm {
+    Purge { id: ProjectId, name: String },
+    EmptyTrash { count: usize },
 }
 
 /// Para qué se creó un proyecto.
@@ -151,6 +176,11 @@ enum Tag {
     ImportProject { batch: u64, name: String },
     ImportCreate { batch: u64, name: String, pattern: Box<crate::file_io::PatternImport> },
     ImportSave { batch: u64, name: String, id: ProjectId, note: Option<String> },
+    Trash { id: ProjectId, name: String },
+    Restore { name: String },
+    Purge { id: ProjectId },
+    PurgeExpired,
+    Export { name: String },
 }
 
 /// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
@@ -185,6 +215,13 @@ pub struct ProjectsScreenRes {
     batches: HashMap<u64, ImportBatch>,
     next_batch: u64,
     import_requested: bool,
+    /// Avisos no modales con «Deshacer».
+    pub toasts: crate::toasts::ToastsRes,
+    view: ListView,
+    confirm: Option<Confirm>,
+    export_ready: Option<(String, Vec<u8>)>,
+    focused: Option<ProjectId>,
+    toasts_held: Vec<u64>,
 }
 
 impl Default for ProjectsScreenRes {
@@ -207,6 +244,12 @@ impl Default for ProjectsScreenRes {
             batches: HashMap::new(),
             next_batch: 1,
             import_requested: false,
+            toasts: crate::toasts::ToastsRes::default(),
+            view: ListView::Projects,
+            confirm: None,
+            export_ready: None,
+            focused: None,
+            toasts_held: Vec::new(),
         }
     }
 }
@@ -555,6 +598,40 @@ impl ProjectsScreenRes {
                     None,
                 );
             }
+            (Tag::Trash { id, name }, Ok(StoreReply::Trashed(meta))) => {
+                self.replace_meta(meta);
+                if self.resume == Some(id) {
+                    self.resume = None;
+                }
+                self.toasts.push_undo(format!("Se eliminó «{name}»."), id);
+            }
+            (Tag::Trash { name, .. }, Err(e)) => {
+                self.push_notice(Level::Error, format!("No se pudo eliminar «{name}»: {e}"), None);
+            }
+            (Tag::Restore { .. }, Ok(StoreReply::Restored(meta))) => self.replace_meta(meta),
+            (Tag::Restore { name }, Err(e)) => {
+                self.push_notice(Level::Error, format!("No se pudo restaurar «{name}»: {e}"), None);
+            }
+            (Tag::Purge { id }, Ok(StoreReply::Purged)) => {
+                self.projects.retain(|p| p.meta.id != id);
+            }
+            (Tag::Purge { id }, Err(e)) => {
+                let name = self.name_of(id).unwrap_or_else(|| "el proyecto".to_string());
+                let text = format!("No se pudo eliminar «{name}» para siempre: {e}");
+                self.push_notice(Level::Error, text, None);
+            }
+            // Lo vencido ya se purgó (o no se pudo: da igual): se relee la lista.
+            (Tag::PurgeExpired, _) => {
+                let req = client.submit(StoreRequest::List);
+                self.track(req, Tag::List);
+            }
+            (Tag::Export { name }, Ok(StoreReply::Exported(bytes))) => {
+                self.export_ready =
+                    Some((crate::project_session::export_file_name(&name), bytes.clone()));
+            }
+            (Tag::Export { name }, Err(e)) => {
+                self.push_notice(Level::Error, format!("No se pudo exportar «{name}»: {e}"), None);
+            }
             // Una respuesta de otro tipo para esa petición no existe.
             _ => {}
         }
@@ -580,6 +657,180 @@ impl ProjectsScreenRes {
             }
             // Ya recuperado antes, o sin nada dentro: sin aviso.
             MigrationOutcome::AlreadyMigrated | MigrationOutcome::Empty => {}
+        }
+    }
+
+    // ---- Papelera (T15.2 / T15.3) ----
+
+    pub fn view(&self) -> ListView {
+        self.view
+    }
+
+    fn name_of(&self, id: ProjectId) -> Option<String> {
+        self.projects.iter().find(|p| p.meta.id == id).map(|p| p.meta.name.as_str().to_string())
+    }
+
+    /// Pone al día la ficha de un proyecto con la que devolvió el almacén.
+    fn replace_meta(&mut self, meta: &project_store::ProjectMeta) {
+        if let Some(p) = self.projects.iter_mut().find(|p| p.meta.id == meta.id) {
+            p.meta = meta.clone();
+        }
+    }
+
+    /// Eliminar SIN diálogo: el proyecto va a la papelera y un aviso ofrece
+    /// «Deshacer» (PM-DEL-1). `false` si no hizo nada.
+    pub fn delete_project(&mut self, id: ProjectId, client: &mut StoreClientRes) -> bool {
+        // El proyecto que se está abriendo no se puede mandar a la papelera a la vez.
+        if self.flow == Flow::Opening(id) {
+            return false;
+        }
+        let name = self.name_of(id).unwrap_or_else(|| "el proyecto".to_string());
+        let req = client.submit(StoreRequest::Trash { id });
+        self.track(req, Tag::Trash { id, name });
+        true
+    }
+
+    /// Sacar un proyecto de la papelera.
+    pub fn restore_project(&mut self, id: ProjectId, client: &mut StoreClientRes) {
+        let name = self.name_of(id).unwrap_or_else(|| "el proyecto".to_string());
+        let req = client.submit(StoreRequest::Restore { id });
+        self.track(req, Tag::Restore { name });
+    }
+
+    /// Se pulsó el botón de un aviso («Deshacer»): restaura UNA vez.
+    pub fn press_toast(&mut self, toast: u64, client: &mut StoreClientRes) {
+        if let Some(crate::toasts::ToastAction::Undo(id)) = self.toasts.press_action(toast) {
+            self.restore_project(id, client);
+        }
+    }
+
+    /// Abre la vista «Papelera»: primero purga lo vencido y luego relee la lista.
+    pub fn show_trash(&mut self, client: &mut StoreClientRes) {
+        self.view = ListView::Trash;
+        self.confirm = None;
+        let req = client.submit(StoreRequest::PurgeExpired);
+        self.track(req, Tag::PurgeExpired);
+    }
+
+    pub fn show_projects(&mut self) {
+        self.view = ListView::Projects;
+        self.confirm = None;
+    }
+
+    /// Cuántos proyectos hay en la papelera.
+    pub fn trash_count(&self) -> usize {
+        self.projects.iter().filter(|p| p.meta.trashed_at.is_some()).count()
+    }
+
+    pub fn trash_rows(&self, now: UtcMillis) -> Vec<crate::projects_view::TrashRow> {
+        crate::projects_view::trash_rows(&self.projects, now)
+    }
+
+    /// Pide los bytes de un proyecto (activo o de la papelera) para exportarlo.
+    pub fn export_project(&mut self, id: ProjectId, client: &mut StoreClientRes) {
+        let name = self.name_of(id).unwrap_or_else(|| "proyecto".to_string());
+        let req = client.submit(StoreRequest::Export { id });
+        self.track(req, Tag::Export { name });
+    }
+
+    /// El `.origami` ya leído, listo para «Guardar como…»: nombre de archivo y bytes.
+    pub fn take_export(&mut self) -> Option<(String, Vec<u8>)> {
+        self.export_ready.take()
+    }
+
+    fn is_trashed(&self, id: ProjectId) -> bool {
+        self.projects.iter().any(|p| p.meta.id == id && p.meta.trashed_at.is_some())
+    }
+
+    /// «Eliminar definitivamente»: pide confirmación, no borra todavía.
+    pub fn ask_purge(&mut self, id: ProjectId) {
+        if !self.is_trashed(id) {
+            return;
+        }
+        if let Some(name) = self.name_of(id) {
+            self.confirm = Some(Confirm::Purge { id, name });
+        }
+    }
+
+    /// «Vaciar la papelera»: pide confirmación, no borra todavía.
+    pub fn ask_empty_trash(&mut self) {
+        let count = self.projects.iter().filter(|p| p.meta.trashed_at.is_some()).count();
+        if count > 0 {
+            self.confirm = Some(Confirm::EmptyTrash { count });
+        }
+    }
+
+    pub fn confirming(&self) -> Option<&Confirm> {
+        self.confirm.as_ref()
+    }
+
+    pub fn confirm_no(&mut self) {
+        self.confirm = None;
+    }
+
+    /// El usuario confirmó: ejecuta lo preguntado.
+    pub fn confirm_yes(&mut self, client: &mut StoreClientRes) {
+        let ids: Vec<ProjectId> = match self.confirm.take() {
+            Some(Confirm::Purge { id, .. }) => vec![id],
+            Some(Confirm::EmptyTrash { .. }) => self
+                .projects
+                .iter()
+                .filter(|p| p.meta.trashed_at.is_some())
+                .map(|p| p.meta.id)
+                .collect(),
+            None => return,
+        };
+        for id in ids {
+            let req = client.submit(StoreRequest::Purge { id });
+            self.track(req, Tag::Purge { id });
+        }
+    }
+
+    /// El pintado anota qué tarjeta tiene el foco (para que Supr y F2 sepan sobre cuál).
+    pub fn focus_card(&mut self, id: Option<ProjectId>) {
+        self.focused = id;
+    }
+
+    pub fn focused_card(&self) -> Option<ProjectId> {
+        self.focused
+    }
+
+    /// El pintado anota qué avisos tienen el cursor o el foco encima.
+    pub fn hold_toasts(&mut self, ids: Vec<u64>) {
+        self.toasts_held = ids;
+    }
+
+    /// Hace correr el tiempo de los avisos (los retenidos no gastan). La retención
+    /// vale para UN fotograma: el pintado la vuelve a anotar en cada uno.
+    pub fn tick_toasts(&mut self, dt: f32) {
+        let held = std::mem::take(&mut self.toasts_held);
+        self.toasts.tick(dt, &held);
+    }
+
+    /// Ejecuta una petición del usuario.
+    pub fn apply_intent(&mut self, intent: Intent, now: f64, client: &mut StoreClientRes) {
+        match intent {
+            Intent::New => {
+                self.new_project(now, client);
+            }
+            Intent::Import => self.request_import_dialog(),
+            Intent::Open(id) => {
+                self.open_project(id, client);
+            }
+            Intent::DismissNotice(i) => self.dismiss_notice(i),
+            Intent::Delete(id) => {
+                self.delete_project(id, client);
+            }
+            Intent::Restore(id) => self.restore_project(id, client),
+            Intent::Export(id) => self.export_project(id, client),
+            Intent::UndoToast(id) => self.press_toast(id, client),
+            Intent::DismissToast(id) => self.toasts.dismiss(id),
+            Intent::ShowTrash => self.show_trash(client),
+            Intent::ShowProjects => self.show_projects(),
+            Intent::AskPurge(id) => self.ask_purge(id),
+            Intent::AskEmptyTrash => self.ask_empty_trash(),
+            Intent::ConfirmYes => self.confirm_yes(client),
+            Intent::ConfirmNo => self.confirm_no(),
         }
     }
 
@@ -621,6 +872,19 @@ impl ProjectsScreenRes {
 
     fn take_intents(&mut self) -> Vec<Intent> {
         std::mem::take(&mut self.intents)
+    }
+}
+
+/// Qué hace una tecla sobre la lista: Supr elimina la tarjeta con el foco (solo en
+/// la lista de proyectos: en la papelera borrar para siempre exige confirmación).
+pub fn key_intent(
+    view: ListView,
+    focused: Option<ProjectId>,
+    delete_pressed: bool,
+) -> Option<Intent> {
+    match (view, focused, delete_pressed) {
+        (ListView::Projects, Some(id), true) => Some(Intent::Delete(id)),
+        _ => None,
     }
 }
 
@@ -721,19 +985,16 @@ pub fn projects_actions(
         if ctrl && keys.just_pressed(KeyCode::KeyN) {
             state.request(Intent::New);
         }
-    }
-    for intent in state.take_intents() {
-        match intent {
-            Intent::New => {
-                state.new_project(now, &mut client);
-            }
-            Intent::Import => state.request_import_dialog(),
-            Intent::Open(id) => {
-                state.open_project(id, &mut client);
-            }
-            Intent::DismissNotice(i) => state.dismiss_notice(i),
+        if let Some(intent) =
+            key_intent(state.view(), state.focused_card(), keys.just_pressed(KeyCode::Delete))
+        {
+            state.request(intent);
         }
     }
+    for intent in state.take_intents() {
+        state.apply_intent(intent, now, &mut client);
+    }
+    state.tick_toasts(time.delta_secs());
 }
 
 /// Pinta la pantalla de proyectos.
@@ -748,143 +1009,8 @@ fn now_ms() -> UtcMillis {
     SystemClock.now()
 }
 
-/// El relleno es OPACO a propósito: por detrás del lienzo de egui sigue la
-/// escena 3D del editor, y en la lista de proyectos no debe asomar nada de ella.
-pub fn screen_frame(ctx: &egui::Context) -> egui::Frame {
-    let mut fill = ctx.style().visuals.panel_fill;
-    fill = egui::Color32::from_rgb(fill.r(), fill.g(), fill.b());
-    egui::Frame::new().fill(fill).inner_margin(24.0)
-}
-
-const CARD_WIDTH: f32 = 220.0;
-const CARD_HEIGHT: f32 = 84.0;
-
-/// Pinta y anota lo pedido; no ejecuta nada.
-pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: UtcMillis) {
-    if let Some(problem) = state.root_problem().cloned() {
-        paint_root_problem(ctx, state, &problem);
-        return;
-    }
-    let cards = state.cards(now);
-    let busy = state.is_busy();
-    let focus = std::mem::take(&mut state.focus_pending);
-    let mut requested = Vec::new();
-    egui::CentralPanel::default().frame(screen_frame(ctx)).show(ctx, |ui| {
-        ui.heading("Tus proyectos");
-        ui.add_space(8.0);
-        let has_resume = cards.first().is_some_and(|c| c.kind == CardKind::Resume);
-        ui.horizontal(|ui| {
-            let new = ui.add_enabled(!busy, egui::Button::new("+ Nuevo proyecto"));
-            if focus && !has_resume {
-                new.request_focus();
-            }
-            if new.clicked() {
-                requested.push(Intent::New);
-            }
-            ui.weak("Ctrl+N");
-            if ui.add_enabled(!busy, egui::Button::new("Importar…")).clicked() {
-                requested.push(Intent::Import);
-            }
-        });
-        ui.add_space(8.0);
-        for (i, notice) in state.notices().iter().enumerate() {
-            ui.horizontal(|ui| {
-                let color = match notice.level {
-                    Level::Info => egui::Color32::LIGHT_GRAY,
-                    Level::Warning => egui::Color32::from_rgb(220, 170, 60),
-                    Level::Error => egui::Color32::from_rgb(220, 90, 80),
-                };
-                ui.colored_label(color, &notice.text);
-                if let Some(id) = notice.open {
-                    if ui.button("Abrir").clicked() {
-                        requested.push(Intent::Open(id));
-                    }
-                }
-                if ui.small_button("✕").on_hover_text("Cerrar este aviso").clicked() {
-                    requested.push(Intent::DismissNotice(i));
-                }
-            });
-        }
-        ui.separator();
-        if cards.is_empty() {
-            ui.add_space(24.0);
-            if state.is_loaded() {
-                ui.label("Aún no tienes proyectos");
-                ui.weak("Crea el primero con «+ Nuevo proyecto».");
-            } else {
-                ui.weak("Cargando tus proyectos…");
-            }
-            return;
-        }
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for card in &cards {
-                    paint_card(ui, card, busy, focus, &mut requested);
-                }
-            });
-        });
-    });
-    for intent in requested {
-        state.request(intent);
-    }
-}
-
-/// «No se encuentra tu carpeta de proyectos»: ni lista ni «Nuevo proyecto» (no hay
-/// dónde guardar), solo las salidas. La de por defecto la elige el usuario; nunca se
-/// salta sola.
-fn paint_root_problem(ctx: &egui::Context, state: &mut ProjectsScreenRes, problem: &RootProblem) {
-    let mut choice = None;
-    egui::CentralPanel::default().frame(screen_frame(ctx)).show(ctx, |ui| {
-        ui.heading("No se encuentra tu carpeta de proyectos");
-        ui.add_space(8.0);
-        ui.label(&problem.message);
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new("Detalles").show(ui, |ui| {
-            ui.weak(&problem.detail);
-        });
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            if problem.can_retry && ui.button("Reintentar").clicked() {
-                choice = Some(RootChoice::Retry);
-            }
-            if let Some(dir) = &problem.default_dir {
-                let label = format!("Usar la carpeta por defecto ({})", dir.display());
-                if ui.button(label).clicked() {
-                    choice = Some(RootChoice::UseDefault);
-                }
-            }
-        });
-    });
-    if let Some(choice) = choice {
-        state.choose_root(choice);
-    }
-}
-
-fn paint_card(ui: &mut egui::Ui, card: &Card, busy: bool, focus: bool, out: &mut Vec<Intent>) {
-    let mut title = card.name.clone();
-    if card.kind == CardKind::Resume {
-        title = format!("Reanudar · {title}");
-    }
-    let mut detail = card.when.clone();
-    if card.locked_elsewhere {
-        detail.push_str(" · Abierto en otra ventana");
-    }
-    if card.damaged.is_some() {
-        detail.push_str(" · Dañado");
-    }
-    let text = egui::RichText::new(format!("{title}\n{detail}"));
-    let mut button = egui::Button::new(text).min_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT));
-    if card.highlighted {
-        button = button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 160, 220)));
-    }
-    let response = ui.add_enabled(!busy, button);
-    if focus && card.kind == CardKind::Resume {
-        response.request_focus();
-    }
-    if response.clicked() {
-        out.push(Intent::Open(card.id));
-    }
-}
+mod paint;
+pub use paint::{paint_projects, screen_frame};
 
 /// Cablea la pantalla de proyectos en la app.
 pub struct ProjectsPlugin;
@@ -904,18 +1030,24 @@ impl Plugin for ProjectsPlugin {
 }
 
 #[cfg(test)]
+mod tests_papelera;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use project_store::block_on::block_on;
     use project_store::{Locks, VPath, Vfs};
 
-    fn client() -> StoreClientRes {
+    pub(super) fn client() -> StoreClientRes {
         StoreClientRes::inline()
     }
 
     /// Entrega al estado todo lo que el almacén fue contestando hasta que se
     /// queda quieto; devuelve el proyecto si llegó a abrirse.
-    fn pump(state: &mut ProjectsScreenRes, client: &mut StoreClientRes) -> Option<PendingOpen> {
+    pub(super) fn pump(
+        state: &mut ProjectsScreenRes,
+        client: &mut StoreClientRes,
+    ) -> Option<PendingOpen> {
         let mut opened = None;
         for _ in 0..40 {
             let envelopes = client.drain();
@@ -932,7 +1064,7 @@ mod tests {
     }
 
     /// Un proyecto ya creado en el almacén (sin pasar por la pantalla).
-    fn existing(client: &mut StoreClientRes, name: &str) -> ProjectId {
+    pub(super) fn existing(client: &mut StoreClientRes, name: &str) -> ProjectId {
         client.submit(StoreRequest::Create { name: Some(name.into()) });
         let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
             panic!("Created")
@@ -940,7 +1072,7 @@ mod tests {
         meta.id
     }
 
-    fn listed(state: &mut ProjectsScreenRes, client: &mut StoreClientRes) {
+    pub(super) fn listed(state: &mut ProjectsScreenRes, client: &mut StoreClientRes) {
         state.leave_visit();
         state.visit(client);
         pump(state, client);

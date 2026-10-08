@@ -619,6 +619,24 @@ pub fn projects_import_dialog(
     state.import_files(files, &mut client);
 }
 
+/// «Exportar» desde la pantalla de proyectos (una tarjeta o la papelera): el estado ya
+/// leyó el `.origami` y aquí se abre el «Guardar como…». Solo escritorio.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn projects_export_dialog(mut state: ResMut<crate::projects_ui::ProjectsScreenRes>) {
+    let Some((file_name, bytes)) = state.take_export() else { return };
+    match platform::save_bytes(&file_name, "origami", "application/json", &bytes) {
+        Ok(true) => {
+            state.toasts.push_info(format!("Se exportó «{file_name}»."));
+        }
+        Ok(false) => {}
+        Err(e) => state.push_notice(
+            crate::projects_ui::Level::Error,
+            format!("No se pudo exportar «{file_name}»: {e}"),
+            None,
+        ),
+    }
+}
+
 /// Entrega al usuario el `.origami` que dejó listo «Exportar .origami…»: en escritorio
 /// el «Guardar como…» propio de una acción explícita, en la web una descarga.
 pub fn export_dialog(

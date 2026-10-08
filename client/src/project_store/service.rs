@@ -33,6 +33,7 @@ impl<V: Vfs, C: Clock, I: IdSource, L: Locks> StoreService<V, C, I, L> {
                 store.purge(id).await?;
                 StoreReply::Purged
             }
+            Rq::PurgeExpired => StoreReply::PurgedExpired(store.purge_expired().await?),
             Rq::Export { id } => StoreReply::Exported(store.export(id).await?),
             Rq::Import { bytes, suggested } => {
                 StoreReply::Imported(store.import(&bytes, &suggested).await?)

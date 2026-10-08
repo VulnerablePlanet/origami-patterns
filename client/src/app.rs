@@ -515,7 +515,11 @@ impl Plugin for ClientPlugin {
         // Importar desde la pantalla de proyectos abre un selector de archivos (solo
         // escritorio: la web aún no tiene pantalla de proyectos).
         #[cfg(not(target_arch = "wasm32"))]
-        app.add_systems(Update, file_io::projects_import_dialog.in_set(ScreenSet::Projects));
+        app.add_systems(
+            Update,
+            (file_io::projects_import_dialog, file_io::projects_export_dialog)
+                .in_set(ScreenSet::Projects),
+        );
         #[cfg(target_arch = "wasm32")]
         app.init_resource::<file_io::RecoveryRes>()
             .add_systems(Startup, file_io::check_recovery_on_startup)

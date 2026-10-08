@@ -6,7 +6,7 @@
 //! proyectos guardados en el mismo milisegundo cambiarían de sitio de un
 //! refresco al siguiente y la lista «bailaría».
 
-use project_store::{ListedProject, UtcMillis};
+use project_store::{trash_days_left, ListedProject, ProjectId, UtcMillis};
 
 /// Los proyectos ACTIVOS en el orden de la lista: el modificado más
 /// recientemente primero y, a igual fecha, por `ProjectId` (un orden total y
@@ -18,6 +18,45 @@ pub fn ordered_projects(projects: &[ListedProject]) -> Vec<&ListedProject> {
         b.meta.modified_at.cmp(&a.meta.modified_at).then_with(|| a.meta.id.cmp(&b.meta.id))
     });
     visible
+}
+
+/// Una fila de la vista «Papelera».
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrashRow {
+    pub id: ProjectId,
+    pub name: String,
+    pub days_left: u32,
+    /// «Se elimina hoy» / «Se elimina en 1 día» / «Se elimina en N días».
+    pub label: String,
+}
+
+/// «Se elimina en N días»; con 0 días, «Se elimina hoy».
+pub fn days_label(days: u32) -> String {
+    match days {
+        0 => "Se elimina hoy".to_string(),
+        1 => "Se elimina en 1 día".to_string(),
+        n => format!("Se elimina en {n} días"),
+    }
+}
+
+/// Los proyectos de la papelera, el eliminado más recientemente primero (empate
+/// por id), con los días que les quedan.
+pub fn trash_rows(projects: &[ListedProject], now: UtcMillis) -> Vec<TrashRow> {
+    let mut trashed: Vec<(UtcMillis, &ListedProject)> =
+        projects.iter().filter_map(|p| p.meta.trashed_at.map(|at| (at, p))).collect();
+    trashed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.meta.id.cmp(&b.1.meta.id)));
+    trashed
+        .into_iter()
+        .map(|(at, p)| {
+            let days_left = trash_days_left(at, now);
+            TrashRow {
+                id: p.meta.id,
+                name: p.meta.name.as_str().to_string(),
+                days_left,
+                label: days_label(days_left),
+            }
+        })
+        .collect()
 }
 
 const SECOND_MS: i64 = 1_000;
@@ -157,5 +196,62 @@ mod tests {
     fn un_reloj_atrasado_no_inventa_un_dentro_de() {
         let ahora = UtcMillis(1_000);
         assert_eq!(relative_time(ahora, UtcMillis(5_000_000)), "hace unos segundos");
+    }
+
+    // ---- Papelera (T15.3) ----
+
+    #[test]
+    fn los_dias_restantes_se_dicen_en_espanol_y_con_cero_es_hoy() {
+        assert_eq!(days_label(0), "Se elimina hoy");
+        assert_eq!(days_label(1), "Se elimina en 1 día");
+        assert_eq!(days_label(2), "Se elimina en 2 días");
+        assert_eq!(days_label(30), "Se elimina en 30 días");
+    }
+
+    const DAY: i64 = 86_400_000;
+
+    #[test]
+    fn la_papelera_ensena_solo_lo_eliminado_con_el_mas_reciente_primero() {
+        let id = ids(4);
+        let now = 100 * DAY;
+        let lista = [
+            listed(id[0], "activo", 1, None),
+            listed(id[1], "viejo", 1, Some(now - 20 * DAY)),
+            listed(id[2], "nuevo", 1, Some(now - DAY)),
+            listed(id[3], "medio", 1, Some(now - 10 * DAY)),
+        ];
+        let rows = trash_rows(&lista, UtcMillis(now));
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["nuevo", "medio", "viejo"]);
+        let days: Vec<_> = rows.iter().map(|r| r.days_left).collect();
+        assert_eq!(days, [29, 20, 10]);
+        assert_eq!(rows[0].label, "Se elimina en 29 días");
+    }
+
+    #[test]
+    fn el_ultimo_dia_dice_se_elimina_hoy_y_un_reloj_atrasado_no_pasa_de_30() {
+        let id = ids(2);
+        let now = 100 * DAY;
+        let lista = [
+            // Le quedan 12 h: sigue siendo «1 día»; con 0 ms restantes, «hoy».
+            listed(id[0], "casi", 1, Some(now - 30 * DAY + DAY / 2)),
+            listed(id[1], "hoy", 1, Some(now - 30 * DAY)),
+        ];
+        let rows = trash_rows(&lista, UtcMillis(now));
+        let by_name = |n: &str| rows.iter().find(|r| r.name == n).unwrap().clone();
+        assert_eq!(by_name("casi").days_left, 1);
+        assert_eq!(by_name("hoy").days_left, 0);
+        assert_eq!(by_name("hoy").label, "Se elimina hoy");
+        let futuro = [listed(id[0], "futuro", 1, Some(now + 50 * DAY))];
+        assert_eq!(trash_rows(&futuro, UtcMillis(now))[0].days_left, 30);
+    }
+
+    #[test]
+    fn los_empates_de_la_papelera_se_deshacen_por_id() {
+        let id = ids(2);
+        let lista = [listed(id[1], "b", 1, Some(5 * DAY)), listed(id[0], "a", 1, Some(5 * DAY))];
+        let names: Vec<_> =
+            trash_rows(&lista, UtcMillis(6 * DAY)).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["a", "b"]);
     }
 }

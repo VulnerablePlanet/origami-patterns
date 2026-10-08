@@ -1,0 +1,451 @@
+//! El PINTADO de la pantalla de proyectos: egui sobre el estado de `ProjectsScreenRes`.
+//! Solo pinta y anota lo pedido (`Intent`); no ejecuta nada.
+
+use super::*;
+use crate::toasts::ToastAction;
+
+/// El relleno es OPACO a propósito: por detrás del lienzo de egui sigue la
+/// escena 3D del editor, y en la lista de proyectos no debe asomar nada de ella.
+pub fn screen_frame(ctx: &egui::Context) -> egui::Frame {
+    let mut fill = ctx.style().visuals.panel_fill;
+    fill = egui::Color32::from_rgb(fill.r(), fill.g(), fill.b());
+    egui::Frame::new().fill(fill).inner_margin(24.0)
+}
+
+const CARD_WIDTH: f32 = 220.0;
+const CARD_HEIGHT: f32 = 84.0;
+
+const WARNING: egui::Color32 = egui::Color32::from_rgb(220, 170, 60);
+const ERROR: egui::Color32 = egui::Color32::from_rgb(220, 90, 80);
+
+/// Pinta y anota lo pedido; no ejecuta nada.
+pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: UtcMillis) {
+    if let Some(problem) = state.root_problem().cloned() {
+        paint_root_problem(ctx, state, &problem);
+        return;
+    }
+    let mut requested = Vec::new();
+    let mut focused = None;
+    egui::CentralPanel::default().frame(screen_frame(ctx)).show(ctx, |ui| match state.view() {
+        ListView::Projects => paint_list(ui, state, now, &mut requested, &mut focused),
+        ListView::Trash => paint_trash(ui, state, now, &mut requested),
+    });
+    paint_confirm(ctx, state, &mut requested);
+    paint_toasts(ctx, state, &mut requested);
+    state.focus_card(focused);
+    for intent in requested {
+        state.request(intent);
+    }
+}
+
+fn paint_notices(ui: &mut egui::Ui, state: &ProjectsScreenRes, out: &mut Vec<Intent>) {
+    for (i, notice) in state.notices().iter().enumerate() {
+        ui.horizontal(|ui| {
+            let color = match notice.level {
+                Level::Info => egui::Color32::LIGHT_GRAY,
+                Level::Warning => WARNING,
+                Level::Error => ERROR,
+            };
+            ui.colored_label(color, &notice.text);
+            if let Some(id) = notice.open {
+                if ui.button("Abrir").clicked() {
+                    out.push(Intent::Open(id));
+                }
+            }
+            if ui.small_button("✕").on_hover_text("Cerrar este aviso").clicked() {
+                out.push(Intent::DismissNotice(i));
+            }
+        });
+    }
+}
+
+/// La lista de proyectos activos.
+fn paint_list(
+    ui: &mut egui::Ui,
+    state: &mut ProjectsScreenRes,
+    now: UtcMillis,
+    requested: &mut Vec<Intent>,
+    focused: &mut Option<ProjectId>,
+) {
+    let cards = state.cards(now);
+    let busy = state.is_busy();
+    let focus = std::mem::take(&mut state.focus_pending);
+    ui.heading("Tus proyectos");
+    ui.add_space(8.0);
+    let has_resume = cards.first().is_some_and(|c| c.kind == CardKind::Resume);
+    ui.horizontal(|ui| {
+        let new = ui.add_enabled(!busy, egui::Button::new("+ Nuevo proyecto"));
+        if focus && !has_resume {
+            new.request_focus();
+        }
+        if new.clicked() {
+            requested.push(Intent::New);
+        }
+        ui.weak("Ctrl+N");
+        if ui.add_enabled(!busy, egui::Button::new("Importar…")).clicked() {
+            requested.push(Intent::Import);
+        }
+        let in_trash = state.trash_count();
+        let label = if in_trash > 0 { format!("Papelera ({in_trash})") } else { "Papelera".into() };
+        if ui.button(label).clicked() {
+            requested.push(Intent::ShowTrash);
+        }
+    });
+    ui.add_space(8.0);
+    paint_notices(ui, state, requested);
+    ui.separator();
+    if cards.is_empty() {
+        ui.add_space(24.0);
+        if state.is_loaded() {
+            ui.label("Aún no tienes proyectos");
+            ui.weak("Crea el primero con «+ Nuevo proyecto».");
+        } else {
+            ui.weak("Cargando tus proyectos…");
+        }
+        return;
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for card in &cards {
+                paint_card(ui, card, busy, focus, requested, focused);
+            }
+        });
+    });
+}
+
+fn paint_card(
+    ui: &mut egui::Ui,
+    card: &Card,
+    busy: bool,
+    focus: bool,
+    out: &mut Vec<Intent>,
+    focused: &mut Option<ProjectId>,
+) {
+    let mut title = card.name.clone();
+    if card.kind == CardKind::Resume {
+        title = format!("Reanudar · {title}");
+    }
+    let mut detail = card.when.clone();
+    if card.locked_elsewhere {
+        detail.push_str(" · Abierto en otra ventana");
+    }
+    if card.damaged.is_some() {
+        detail.push_str(" · Dañado");
+    }
+    let text = egui::RichText::new(format!("{title}\n{detail}"));
+    let mut button = egui::Button::new(text).min_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT));
+    if card.highlighted {
+        button = button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 160, 220)));
+    }
+    ui.vertical(|ui| {
+        let response = ui.add_enabled(!busy, button);
+        if focus && card.kind == CardKind::Resume {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            *focused = Some(card.id);
+        }
+        if response.clicked() {
+            out.push(Intent::Open(card.id));
+        }
+        // Las mismas acciones con el botón derecho y con «⋯».
+        response.context_menu(|ui| card_menu(ui, card, out));
+        ui.menu_button("⋯", |ui| card_menu(ui, card, out)).response.on_hover_text("Más acciones");
+    });
+}
+
+/// Las acciones de una tarjeta (menú «⋯»).
+fn card_menu(ui: &mut egui::Ui, card: &Card, out: &mut Vec<Intent>) {
+    if card.damaged.is_none() && ui.button("Exportar…").clicked() {
+        out.push(Intent::Export(card.id));
+        ui.close();
+    }
+    if ui.button("Eliminar").clicked() {
+        out.push(Intent::Delete(card.id));
+        ui.close();
+    }
+}
+
+/// La vista «Papelera»: cada proyecto con los días que le quedan.
+fn paint_trash(
+    ui: &mut egui::Ui,
+    state: &mut ProjectsScreenRes,
+    now: UtcMillis,
+    requested: &mut Vec<Intent>,
+) {
+    let rows = state.trash_rows(now);
+    ui.heading("Papelera");
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        if ui.button("‹ Proyectos").clicked() {
+            requested.push(Intent::ShowProjects);
+        }
+        if !rows.is_empty() && ui.button("Vaciar la papelera").clicked() {
+            requested.push(Intent::AskEmptyTrash);
+        }
+    });
+    ui.weak("Los proyectos eliminados se conservan 30 días y después se borran.");
+    ui.add_space(8.0);
+    paint_notices(ui, state, requested);
+    ui.separator();
+    if rows.is_empty() {
+        ui.add_space(24.0);
+        ui.label("La papelera está vacía");
+        return;
+    }
+    egui::ScrollArea::vertical().show(ui, |ui| {
+        for row in &rows {
+            ui.horizontal(|ui| {
+                ui.strong(&row.name);
+                let color = if row.days_left == 0 { WARNING } else { egui::Color32::GRAY };
+                ui.colored_label(color, &row.label);
+                if ui.button("Restaurar").clicked() {
+                    requested.push(Intent::Restore(row.id));
+                }
+                if ui.button("Exportar").clicked() {
+                    requested.push(Intent::Export(row.id));
+                }
+                if ui.button("Eliminar definitivamente").clicked() {
+                    requested.push(Intent::AskPurge(row.id));
+                }
+            });
+        }
+    });
+}
+
+/// La pregunta antes de borrar para siempre. «Cancelar» es lo que tiene el foco y
+/// Escape también cancela: lo irreversible nunca es la salida por accidente.
+fn paint_confirm(ctx: &egui::Context, state: &ProjectsScreenRes, out: &mut Vec<Intent>) {
+    let Some(confirm) = state.confirming() else { return };
+    let text = match confirm {
+        Confirm::Purge { name, .. } => {
+            format!("¿Eliminar «{name}» para siempre? No se puede deshacer.")
+        }
+        Confirm::EmptyTrash { count } => {
+            let projects =
+                if *count == 1 { "1 proyecto".to_string() } else { format!("{count} proyectos") };
+            format!("¿Vaciar la papelera? Se eliminarán {projects} para siempre.")
+        }
+    };
+    egui::Window::new("Confirmar")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.label(text);
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancelar");
+                if cancel.clicked() {
+                    out.push(Intent::ConfirmNo);
+                }
+                if !ctx.memory(|m| m.focused().is_some()) {
+                    cancel.request_focus();
+                }
+                if ui.button("Eliminar para siempre").clicked() {
+                    out.push(Intent::ConfirmYes);
+                }
+            });
+        });
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        out.push(Intent::ConfirmNo);
+    }
+}
+
+/// Los avisos con acciones, abajo a la derecha. Los que tienen el cursor o el
+/// foco encima se anotan para que su cuenta atrás se detenga.
+fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Vec<Intent>) {
+    if state.toasts.items().is_empty() {
+        state.hold_toasts(Vec::new());
+        return;
+    }
+    let mut held = Vec::new();
+    egui::Area::new(egui::Id::new("projects_toasts"))
+        .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            for toast in state.toasts.items() {
+                let frame = egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(&toast.text);
+                        if let Some(ToastAction::Undo(_)) = &toast.action {
+                            let undo = ui.button("Deshacer");
+                            if undo.clicked() {
+                                out.push(Intent::UndoToast(toast.id));
+                            }
+                            if undo.has_focus() {
+                                held.push(toast.id);
+                            }
+                        }
+                        if ui.small_button("✕").on_hover_text("Cerrar").clicked() {
+                            out.push(Intent::DismissToast(toast.id));
+                        }
+                    });
+                });
+                if frame.response.contains_pointer() && !held.contains(&toast.id) {
+                    held.push(toast.id);
+                }
+            }
+        });
+    state.hold_toasts(held);
+}
+
+/// «No se encuentra tu carpeta de proyectos»: ni lista ni «Nuevo proyecto» (no hay
+/// dónde guardar), solo las salidas. La de por defecto la elige el usuario; nunca se
+/// salta sola.
+fn paint_root_problem(ctx: &egui::Context, state: &mut ProjectsScreenRes, problem: &RootProblem) {
+    let mut choice = None;
+    egui::CentralPanel::default().frame(screen_frame(ctx)).show(ctx, |ui| {
+        ui.heading("No se encuentra tu carpeta de proyectos");
+        ui.add_space(8.0);
+        ui.label(&problem.message);
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new("Detalles").show(ui, |ui| {
+            ui.weak(&problem.detail);
+        });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            if problem.can_retry && ui.button("Reintentar").clicked() {
+                choice = Some(RootChoice::Retry);
+            }
+            if let Some(dir) = &problem.default_dir {
+                let label = format!("Usar la carpeta por defecto ({})", dir.display());
+                if ui.button(label).clicked() {
+                    choice = Some(RootChoice::UseDefault);
+                }
+            }
+        });
+    });
+    if let Some(choice) = choice {
+        state.choose_root(choice);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{client, existing, listed, pump};
+    use super::*;
+
+    /// Todo el texto que una pasada de egui dejó pintado (nombres, botones, avisos).
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    /// Pinta DOS fotogramas (el primero no conoce los tamaños) y devuelve el texto.
+    fn pintado(state: &mut ProjectsScreenRes) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let full = ctx.run(egui::RawInput::default(), |ctx| {
+                paint_projects(ctx, state, UtcMillis(0));
+            });
+            out = texts(&full.shapes);
+        }
+        out
+    }
+
+    fn contiene(textos: &[String], parte: &str) -> bool {
+        textos.iter().any(|t| t.contains(parte))
+    }
+
+    #[test]
+    fn la_lista_ofrece_ir_a_la_papelera_y_enseña_los_proyectos() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "Grulla"), "{t:?}");
+        assert!(contiene(&t, "Papelera"), "{t:?}");
+        assert!(!contiene(&t, "Restaurar"), "esto es la lista, no la papelera");
+    }
+
+    #[test]
+    fn tras_eliminar_el_aviso_ofrece_deshacer() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.delete_project(id, &mut c);
+        pump(&mut state, &mut c);
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "Se eliminó «Grulla»"), "{t:?}");
+        assert!(contiene(&t, "Deshacer"), "{t:?}");
+    }
+
+    #[test]
+    fn la_papelera_enseña_cada_proyecto_con_sus_acciones() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.delete_project(id, &mut c);
+        pump(&mut state, &mut c);
+        state.show_trash(&mut c);
+        pump(&mut state, &mut c);
+        let t = pintado(&mut state);
+        for esperado in
+            ["Grulla", "Se elimina en 30 días", "Restaurar", "Exportar", "Eliminar definitivamente"]
+        {
+            assert!(contiene(&t, esperado), "falta «{esperado}»: {t:?}");
+        }
+        assert!(contiene(&t, "Vaciar la papelera"), "{t:?}");
+    }
+
+    #[test]
+    fn una_papelera_sin_nada_lo_dice() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        listed(&mut state, &mut c);
+        state.show_trash(&mut c);
+        pump(&mut state, &mut c);
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "La papelera está vacía"), "{t:?}");
+        assert!(!contiene(&t, "Vaciar la papelera"), "nada que vaciar");
+    }
+
+    #[test]
+    fn la_confirmacion_de_borrado_definitivo_se_pinta_con_cancelar() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.delete_project(id, &mut c);
+        pump(&mut state, &mut c);
+        state.show_trash(&mut c);
+        pump(&mut state, &mut c);
+        state.ask_purge(id);
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "para siempre"), "{t:?}");
+        assert!(contiene(&t, "Cancelar"), "{t:?}");
+        assert!(contiene(&t, "Grulla"), "{t:?}");
+    }
+
+    /// Con el cursor sobre el aviso, el pintado lo anota como retenido (y por tanto
+    /// su «Deshacer» no caduca mientras se lee).
+    #[test]
+    fn el_cursor_sobre_un_aviso_lo_retiene() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.delete_project(id, &mut c);
+        pump(&mut state, &mut c);
+        let ctx = egui::Context::default();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        for hover in [false, true, true] {
+            let mut input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            if hover {
+                input.events.push(egui::Event::PointerMoved(egui::pos2(770.0, 580.0)));
+            }
+            let _ = ctx.run(input, |ctx| paint_projects(ctx, &mut state, UtcMillis(0)));
+            if !hover {
+                assert!(state.toasts_held.is_empty(), "sin cursor no se retiene");
+            }
+        }
+        assert_eq!(state.toasts_held.len(), 1, "con el cursor encima se retiene");
+    }
+}
