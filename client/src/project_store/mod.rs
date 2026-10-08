@@ -77,6 +77,12 @@ pub enum StoreRequest {
     },
     /// Borra de verdad lo que lleva más de 30 días en la papelera.
     PurgeExpired,
+    /// Lee las preferencias (`prefs.json`).
+    Prefs,
+    /// Guarda el orden elegido en la lista (lee, cambia solo `sort` y escribe).
+    SetSort {
+        sort: String,
+    },
     Export {
         id: ProjectId,
     },
@@ -119,6 +125,8 @@ pub enum StoreReply {
     Restored(ProjectMeta),
     Purged,
     PurgedExpired(Vec<ProjectId>),
+    Prefs(project_store::Prefs),
+    PrefsSet,
     Exported(Vec<u8>),
     Imported(ProjectMeta),
     Session(SessionState),

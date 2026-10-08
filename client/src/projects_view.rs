@@ -12,12 +12,7 @@ use project_store::{trash_days_left, ListedProject, ProjectId, UtcMillis};
 /// recientemente primero y, a igual fecha, por `ProjectId` (un orden total y
 /// estable que no depende del orden en que el almacén los devolvió).
 pub fn ordered_projects(projects: &[ListedProject]) -> Vec<&ListedProject> {
-    let mut visible: Vec<&ListedProject> =
-        projects.iter().filter(|p| p.meta.trashed_at.is_none()).collect();
-    visible.sort_by(|a, b| {
-        b.meta.modified_at.cmp(&a.meta.modified_at).then_with(|| a.meta.id.cmp(&b.meta.id))
-    });
-    visible
+    sorted_projects(projects, SortOrder::Modified)
 }
 
 /// Una fila de la vista «Papelera».
@@ -57,6 +52,170 @@ pub fn trash_rows(projects: &[ListedProject], now: UtcMillis) -> Vec<TrashRow> {
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Búsqueda (T16.1): sin mayúsculas ni diacríticos, sin dependencias
+// ---------------------------------------------------------------------------
+
+/// Minúsculas y sin diacríticos: «Ñandú» → «nandu», «Vacío» → «vacio». Cubre
+/// Latin-1 y Latin Extendido-A (U+00C0–U+017F) más los acentos combinados
+/// (U+0300–U+036F); lo demás pasa por `to_lowercase` tal cual. Propio a propósito:
+/// `unicode-normalization` no entra por una tabla que cabe en una pantalla.
+pub fn fold(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars().flat_map(char::to_lowercase) {
+        fold_char(c, &mut out);
+    }
+    out
+}
+
+/// Pliega UNA letra ya en minúscula.
+fn fold_char(c: char, out: &mut String) {
+    let folded: &str = match c {
+        'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
+        'æ' => "ae",
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => "c",
+        'ď' | 'đ' | 'ð' => "d",
+        'è'..='ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => "e",
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' => "g",
+        'ĥ' | 'ħ' => "h",
+        'ì'..='ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => "i",
+        'ĳ' => "ij",
+        'ĵ' => "j",
+        'ķ' | 'ĸ' => "k",
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' => "l",
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ŋ' => "n",
+        'ò'..='ö' | 'ø' | 'ō' | 'ŏ' | 'ő' => "o",
+        'œ' => "oe",
+        'ŕ' | 'ŗ' | 'ř' => "r",
+        'ś' | 'ŝ' | 'ş' | 'š' | 'ſ' => "s",
+        'ß' => "ss",
+        'ţ' | 'ť' | 'ŧ' => "t",
+        'þ' => "th",
+        'ù'..='ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => "u",
+        'ŵ' => "w",
+        'ý' | 'ÿ' | 'ŷ' => "y",
+        'ź' | 'ż' | 'ž' => "z",
+        // Acentos combinados (texto en NFD): se descartan.
+        '\u{0300}'..='\u{036f}' => "",
+        other => {
+            out.push(other);
+            return;
+        }
+    };
+    out.push_str(folded);
+}
+
+/// ¿El nombre contiene lo buscado? Vacío (o solo espacios) lo acepta todo.
+pub fn matches_query(name: &str, query: &str) -> bool {
+    let query = fold(query.trim());
+    query.is_empty() || fold(name).contains(&query)
+}
+
+/// Lo que se dice cuando la búsqueda no encuentra nada.
+pub fn no_results_message(query: &str) -> String {
+    format!("Ningún proyecto coincide con «{}».", query.trim())
+}
+
+// ---------------------------------------------------------------------------
+// Orden (T16.2)
+// ---------------------------------------------------------------------------
+
+/// Cómo se ordena la lista de proyectos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortOrder {
+    /// Lo modificado más recientemente primero (el de siempre).
+    #[default]
+    Modified,
+    /// Por nombre, «natural»: «Sin título 2» antes que «Sin título 10».
+    Name,
+    /// Lo creado más recientemente primero.
+    Created,
+}
+
+impl SortOrder {
+    pub const ALL: [SortOrder; 3] = [SortOrder::Modified, SortOrder::Name, SortOrder::Created];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortOrder::Modified => "Más recientes",
+            SortOrder::Name => "Nombre",
+            SortOrder::Created => "Fecha de creación",
+        }
+    }
+
+    /// Cómo viaja en `prefs.json`.
+    pub fn as_pref(self) -> &'static str {
+        match self {
+            SortOrder::Modified => "modified",
+            SortOrder::Name => "name",
+            SortOrder::Created => "created",
+        }
+    }
+
+    /// Lo contrario; algo desconocido o ausente es el orden por defecto (una
+    /// preferencia ilegible nunca es un error).
+    pub fn from_pref(pref: Option<&str>) -> SortOrder {
+        SortOrder::ALL.into_iter().find(|o| Some(o.as_pref()) == pref).unwrap_or_default()
+    }
+}
+
+/// Comparación NATURAL de dos textos ya plegados: los grupos de dígitos se comparan
+/// por su valor («2» < «10»), sin desbordar con números larguísimos (se comparan
+/// como texto, por longitud y luego por dígitos). Si todo empata en valor («a02» y
+/// «a2»), decide el texto crudo: el orden es total y no depende de quién llegó antes.
+pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let (mut left, mut right) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (left.peek().copied(), right.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let run = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut digits = String::new();
+                    while let Some(c) = it.next_if(char::is_ascii_digit) {
+                        digits.push(c);
+                    }
+                    digits.trim_start_matches('0').to_string()
+                };
+                let (ra, rb) = (run(&mut left), run(&mut right));
+                match ra.len().cmp(&rb.len()).then_with(|| ra.cmp(&rb)) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+            }
+            (Some(x), Some(y)) => {
+                match x.cmp(&y) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+                left.next();
+                right.next();
+            }
+        }
+    }
+}
+
+/// Los proyectos ACTIVOS en el orden pedido. Todos los órdenes son totales: el
+/// empate final es el `ProjectId`.
+pub fn sorted_projects(projects: &[ListedProject], order: SortOrder) -> Vec<&ListedProject> {
+    let mut visible: Vec<(String, &ListedProject)> = projects
+        .iter()
+        .filter(|p| p.meta.trashed_at.is_none())
+        .map(|p| (fold(p.meta.name.as_str()), p))
+        .collect();
+    visible.sort_by(|(fa, a), (fb, b)| {
+        let primary = match order {
+            SortOrder::Modified => b.meta.modified_at.cmp(&a.meta.modified_at),
+            SortOrder::Created => b.meta.created_at.cmp(&a.meta.created_at),
+            SortOrder::Name => natural_cmp(fa, fb),
+        };
+        primary.then_with(|| a.meta.id.cmp(&b.meta.id))
+    });
+    visible.into_iter().map(|(_, p)| p).collect()
 }
 
 const SECOND_MS: i64 = 1_000;
@@ -253,5 +412,219 @@ mod tests {
         let names: Vec<_> =
             trash_rows(&lista, UtcMillis(6 * DAY)).into_iter().map(|r| r.name).collect();
         assert_eq!(names, ["a", "b"]);
+    }
+
+    // ---- Búsqueda (T16.1) ----
+
+    /// Cada grupo: lo que debe quedar y TODAS las letras (mayúsculas y minúsculas) de
+    /// U+00C0–U+017F que pliegan a eso. Es el oráculo independiente de la tabla.
+    const GRUPOS: &[(&str, &str)] = &[
+        ("a", "àáâãäåāăąÀÁÂÃÄÅĀĂĄ"),
+        ("c", "çćĉċčÇĆĈĊČ"),
+        ("d", "ďđðĎĐÐ"),
+        ("e", "èéêëēĕėęěÈÉÊËĒĔĖĘĚ"),
+        ("g", "ĝğġģĜĞĠĢ"),
+        ("h", "ĥħĤĦ"),
+        ("i", "ìíîïĩīĭįıÌÍÎÏĨĪĬĮİ"),
+        ("j", "ĵĴ"),
+        ("k", "ķĸĶ"),
+        ("l", "ĺļľŀłĹĻĽĿŁ"),
+        ("n", "ñńņňŉŋÑŃŅŇŊ"),
+        ("o", "òóôõöøōŏőÒÓÔÕÖØŌŎŐ"),
+        ("r", "ŕŗřŔŖŘ"),
+        ("s", "śŝşšſŚŜŞŠ"),
+        ("t", "ţťŧŢŤŦ"),
+        ("u", "ùúûüũūŭůűųÙÚÛÜŨŪŬŮŰŲ"),
+        ("w", "ŵŴ"),
+        ("y", "ýÿŷÝŸŶ"),
+        ("z", "źżžŹŻŽ"),
+        ("ae", "æÆ"),
+        ("oe", "œŒ"),
+        ("ij", "ĳĲ"),
+        ("ss", "ß"),
+        ("th", "þÞ"),
+    ];
+
+    #[test]
+    fn la_tabla_pliega_cada_letra_de_latin_1_y_extendido_a() {
+        for (esperado, letras) in GRUPOS {
+            for letra in letras.chars() {
+                assert_eq!(
+                    fold(&letra.to_string()),
+                    *esperado,
+                    "U+{:04X} «{letra}» debía plegar a «{esperado}»",
+                    letra as u32
+                );
+            }
+        }
+    }
+
+    /// Ninguna letra del rango se queda sin plegar: lo que no está en un grupo tiene
+    /// que ser `×` o `÷` (que no son letras y pasan tal cual).
+    #[test]
+    fn el_rango_u00c0_a_u017f_esta_completo() {
+        let cubiertas: Vec<char> = GRUPOS.iter().flat_map(|(_, l)| l.chars()).collect();
+        for cp in 0x00C0u32..=0x017F {
+            let c = char::from_u32(cp).unwrap();
+            if c == '×' || c == '÷' {
+                assert_eq!(fold(&c.to_string()), c.to_string(), "no es una letra: no se toca");
+                continue;
+            }
+            assert!(cubiertas.contains(&c), "U+{cp:04X} «{c}» falta en la tabla");
+        }
+    }
+
+    #[test]
+    fn el_pliegue_baja_a_minusculas_y_respeta_lo_demas() {
+        assert_eq!(fold("Ñandú"), "nandu");
+        assert_eq!(fold("VACÍO"), "vacio");
+        assert_eq!(fold("Sin título 10"), "sin titulo 10");
+        assert_eq!(fold("Grulla 鶴 №3"), "grulla 鶴 №3", "lo que no es latino pasa tal cual");
+        assert_eq!(fold(""), "");
+    }
+
+    #[test]
+    fn los_acentos_combinados_tambien_se_quitan() {
+        assert_eq!(fold("e\u{301}"), "e", "e + acento combinado (NFD)");
+        assert_eq!(fold("n\u{303}"), "n");
+        assert_eq!(fold("İ"), "i", "la I con punto minuscula a i + punto combinado");
+        assert_eq!(fold("a\u{300}b\u{36f}"), "ab", "los dos extremos del bloque combinado");
+        assert_eq!(fold("a\u{2ff}"), "a\u{2ff}", "y nada fuera de él");
+    }
+
+    #[test]
+    fn buscar_vac_encuentra_vacio_y_viceversa() {
+        assert!(matches_query("Vacío", "vac"));
+        assert!(matches_query("Vacio", "vacío"));
+        assert!(matches_query("Ñandú", "NANDU"));
+        assert!(matches_query("Mi grulla", "grulla"));
+        assert!(matches_query("Mi grulla", "i gru"), "contiene, no solo empieza");
+        assert!(!matches_query("Rana", "grulla"));
+    }
+
+    #[test]
+    fn la_busqueda_vacia_lo_acepta_todo_y_los_espacios_alrededor_no_cuentan() {
+        assert!(matches_query("Rana", ""));
+        assert!(matches_query("Rana", "   "));
+        assert!(matches_query("Rana", "  ran "));
+        assert!(!matches_query("Rana", " ran a"), "los espacios de dentro sí cuentan");
+    }
+
+    #[test]
+    fn sin_resultados_el_mensaje_nombra_lo_buscado() {
+        let m = no_results_message("  grulla ");
+        assert!(m.contains("«grulla»"), "{m}");
+        assert!(m.contains("Ningún proyecto"), "{m}");
+    }
+
+    // ---- Orden (T16.2) ----
+
+    #[test]
+    fn natural_cmp_compara_los_numeros_por_valor() {
+        use std::cmp::Ordering::*;
+        assert_eq!(natural_cmp("sin titulo 2", "sin titulo 10"), Less);
+        assert_eq!(natural_cmp("sin titulo 10", "sin titulo 2"), Greater);
+        assert_eq!(natural_cmp("a9z", "a10"), Less);
+        assert_eq!(natural_cmp("a", "a1"), Less, "el prefijo va antes");
+        assert_eq!(natural_cmp("abc", "abd"), Less);
+        assert_eq!(natural_cmp("x", "x"), Equal);
+        assert_eq!(natural_cmp("", "a"), Less);
+    }
+
+    #[test]
+    fn natural_cmp_es_un_orden_total_aunque_los_ceros_empaten_en_valor() {
+        use std::cmp::Ordering::*;
+        // 02 y 2 valen lo mismo: el desempate es el texto, y es antisimétrico.
+        assert_ne!(natural_cmp("a02", "a2"), Equal);
+        assert_eq!(natural_cmp("a02", "a2"), natural_cmp("a2", "a02").reverse());
+        assert_eq!(natural_cmp("a1b", "a01b").reverse(), natural_cmp("a01b", "a1b"));
+        assert_eq!(natural_cmp("a007", "a8"), Less);
+    }
+
+    #[test]
+    fn natural_cmp_no_desborda_con_numeros_enormes() {
+        use std::cmp::Ordering::*;
+        let enorme = "9".repeat(60);
+        let mayor = format!("1{}", "0".repeat(60));
+        assert_eq!(natural_cmp(&format!("p{enorme}"), &format!("p{mayor}")), Less);
+        assert_eq!(natural_cmp(&format!("p{mayor}"), &format!("p{enorme}")), Greater);
+    }
+
+    fn con_creacion(id: ProjectId, name: &str, created: i64, modified: i64) -> ListedProject {
+        let mut p = listed(id, name, modified, None);
+        p.meta.created_at = UtcMillis(created);
+        p
+    }
+
+    fn nombres_en(order: SortOrder, lista: &[ListedProject]) -> Vec<String> {
+        names(&sorted_projects(lista, order))
+    }
+
+    #[test]
+    fn por_nombre_sin_titulo_2_va_antes_que_sin_titulo_10() {
+        let id = ids(4);
+        let lista = [
+            listed(id[0], "Sin título 10", 1, None),
+            listed(id[1], "Sin título 2", 1, None),
+            listed(id[2], "Sin título 1", 1, None),
+            listed(id[3], "árbol", 1, None),
+        ];
+        assert_eq!(
+            nombres_en(SortOrder::Name, &lista),
+            ["árbol", "Sin título 1", "Sin título 2", "Sin título 10"],
+            "sin mayúsculas ni acentos: «árbol» antes que «Sin»"
+        );
+    }
+
+    #[test]
+    fn por_nombre_ignora_mayusculas_y_acentos() {
+        let id = ids(3);
+        let lista = [
+            listed(id[0], "barco", 1, None),
+            listed(id[1], "Ávila", 1, None),
+            listed(id[2], "Zorro", 1, None),
+        ];
+        assert_eq!(nombres_en(SortOrder::Name, &lista), ["Ávila", "barco", "Zorro"]);
+    }
+
+    #[test]
+    fn por_creacion_lo_mas_nuevo_primero_y_modificado_sigue_siendo_el_de_siempre() {
+        let id = ids(3);
+        let lista = [
+            con_creacion(id[0], "a", 100, 900),
+            con_creacion(id[1], "b", 300, 100),
+            con_creacion(id[2], "c", 200, 500),
+        ];
+        assert_eq!(nombres_en(SortOrder::Created, &lista), ["b", "c", "a"]);
+        assert_eq!(nombres_en(SortOrder::Modified, &lista), ["a", "c", "b"]);
+    }
+
+    #[test]
+    fn todos_los_ordenes_desempatan_por_id_y_dejan_fuera_la_papelera() {
+        let id = ids(3);
+        let lista = [
+            con_creacion(id[2], "mismo", 5, 5),
+            con_creacion(id[0], "mismo", 5, 5),
+            listed(id[1], "fuera", 5, Some(9)),
+        ];
+        for order in SortOrder::ALL {
+            let ordenados = sorted_projects(&lista, order);
+            let got: Vec<_> = ordenados.iter().map(|p| p.meta.id).collect();
+            assert_eq!(got, [id[0], id[2]], "{order:?}");
+        }
+    }
+
+    #[test]
+    fn el_orden_viaja_como_texto_y_lo_desconocido_es_el_de_siempre() {
+        for order in SortOrder::ALL {
+            assert_eq!(SortOrder::from_pref(Some(order.as_pref())), order);
+            assert!(!order.label().is_empty());
+        }
+        assert_eq!(SortOrder::from_pref(None), SortOrder::Modified);
+        assert_eq!(SortOrder::from_pref(Some("al_azar")), SortOrder::Modified);
+        let mut etiquetas: Vec<_> = SortOrder::ALL.iter().map(|o| o.label()).collect();
+        etiquetas.sort();
+        etiquetas.dedup();
+        assert_eq!(etiquetas.len(), 3, "etiquetas distintas");
     }
 }

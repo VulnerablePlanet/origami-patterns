@@ -31,7 +31,7 @@ use crate::project_store::{
     poll_store_replies, ReqId, StoreClientRes, StoreEnvelope, StoreReply, StoreReplyMsg,
     StoreRequest,
 };
-use crate::projects_view::{ordered_projects, relative_time};
+use crate::projects_view::{matches_query, relative_time, sorted_projects};
 
 /// Dos «Nuevo proyecto» más seguidos que esto son el mismo clic (antirrebote).
 pub const NEW_DEBOUNCE_SECS: f64 = 0.1;
@@ -150,6 +150,8 @@ pub enum Intent {
     AskEmptyTrash,
     ConfirmYes,
     ConfirmNo,
+    SetOrder(crate::projects_view::SortOrder),
+    Search(String),
     BeginRename(ProjectId),
     RenameConfirm,
     RenameCancel,
@@ -187,6 +189,8 @@ enum Tag {
     PurgeExpired,
     Export { name: String },
     Rename { id: ProjectId },
+    Prefs,
+    SetSort,
 }
 
 /// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
@@ -231,6 +235,9 @@ pub struct ProjectsScreenRes {
     rename: crate::rename::RenameState,
     /// Falta dar el foco al cuadro de texto del renombrado.
     rename_focus_pending: bool,
+    query: String,
+    order: crate::projects_view::SortOrder,
+    prefs_requested: bool,
 }
 
 impl Default for ProjectsScreenRes {
@@ -261,6 +268,9 @@ impl Default for ProjectsScreenRes {
             toasts_held: Vec::new(),
             rename: crate::rename::RenameState::default(),
             rename_focus_pending: false,
+            query: String::new(),
+            order: crate::projects_view::SortOrder::default(),
+            prefs_requested: false,
         }
     }
 }
@@ -287,6 +297,12 @@ impl ProjectsScreenRes {
         self.track(list, Tag::List);
         let session = client.submit(StoreRequest::Session);
         self.track(session, Tag::Session);
+        // El orden elegido se lee una vez por ejecución.
+        if !self.prefs_requested {
+            self.prefs_requested = true;
+            let prefs = client.submit(StoreRequest::Prefs);
+            self.track(prefs, Tag::Prefs);
+        }
     }
 
     /// Se sale de la pantalla (hacia el editor).
@@ -521,6 +537,11 @@ impl ProjectsScreenRes {
                 );
             }
             (Tag::Session, Ok(StoreReply::Session(state))) => self.resume = state.active,
+            (Tag::Prefs, Ok(StoreReply::Prefs(prefs))) => {
+                self.order = crate::projects_view::SortOrder::from_pref(prefs.sort.as_deref());
+            }
+            // Guardar o leer las preferencias nunca es un error para el usuario.
+            (Tag::Prefs | Tag::SetSort, _) => {}
             (Tag::Create, Ok(StoreReply::Created(meta))) => {
                 self.highlight = Some(meta.id);
                 self.begin_open(meta.id, client);
@@ -783,6 +804,45 @@ impl ProjectsScreenRes {
         self.rename.cancel();
     }
 
+    // ---- Búsqueda y orden (T16.1 / T16.2) ----
+
+    pub fn query(&self) -> &str {
+        &self.query
+    }
+
+    pub fn set_query(&mut self, text: &str) {
+        self.query = text.to_string();
+    }
+
+    pub fn order(&self) -> crate::projects_view::SortOrder {
+        self.order
+    }
+
+    /// Cambia el orden y lo guarda en `prefs.json`. Que no se pueda guardar NO es un
+    /// error: el orden vale igual hasta cerrar.
+    pub fn set_order(
+        &mut self,
+        order: crate::projects_view::SortOrder,
+        client: &mut StoreClientRes,
+    ) {
+        self.order = order;
+        let req = client.submit(StoreRequest::SetSort { sort: order.as_pref().to_string() });
+        self.track(req, Tag::SetSort);
+    }
+
+    /// Lo que se dice en lugar de la lista cuando no hay tarjetas que enseñar.
+    pub fn list_message(&self) -> Option<String> {
+        if !self.loaded || !self.cards(UtcMillis(0)).is_empty() {
+            return None;
+        }
+        let any_active = self.projects.iter().any(|p| p.meta.trashed_at.is_none());
+        Some(if any_active {
+            crate::projects_view::no_results_message(&self.query)
+        } else {
+            "Aún no tienes proyectos".to_string()
+        })
+    }
+
     /// Cuántos proyectos hay en la papelera.
     pub fn trash_count(&self) -> usize {
         self.projects.iter().filter(|p| p.meta.trashed_at.is_some()).count()
@@ -902,12 +962,17 @@ impl ProjectsScreenRes {
             }
             Intent::RenameConfirm => self.confirm_rename(client),
             Intent::RenameCancel => self.cancel_rename(),
+            Intent::SetOrder(order) => self.set_order(order, client),
+            Intent::Search(text) => self.set_query(&text),
         }
     }
 
     /// Las tarjetas, en orden: «Reanudar» primero y luego la lista.
     pub fn cards(&self, now: UtcMillis) -> Vec<Card> {
-        let ordered = ordered_projects(&self.projects);
+        let ordered: Vec<&ListedProject> = sorted_projects(&self.projects, self.order)
+            .into_iter()
+            .filter(|p| matches_query(p.meta.name.as_str(), &self.query))
+            .collect();
         let resume = self
             .resume
             .filter(|id| ordered.iter().any(|p| p.meta.id == *id && p.health == Health::Ok));
@@ -1127,6 +1192,9 @@ mod tests_papelera;
 mod tests_rename;
 
 #[cfg(test)]
+mod tests_orden;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use project_store::block_on::block_on;
@@ -1336,7 +1404,7 @@ mod tests {
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());
         state.visit(&mut c);
         state.visit(&mut c);
-        assert_eq!(c.drain().len(), 2, "List y Session, una vez");
+        assert_eq!(c.drain().len(), 3, "List, Session y Prefs, una vez");
     }
 
     #[test]

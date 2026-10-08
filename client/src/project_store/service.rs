@@ -33,6 +33,13 @@ impl<V: Vfs, C: Clock, I: IdSource, L: Locks> StoreService<V, C, I, L> {
                 store.purge(id).await?;
                 StoreReply::Purged
             }
+            Rq::Prefs => StoreReply::Prefs(store.prefs().await),
+            Rq::SetSort { sort } => {
+                let mut prefs = store.prefs().await;
+                prefs.sort = Some(sort);
+                store.set_prefs(&prefs).await?;
+                StoreReply::PrefsSet
+            }
             Rq::PurgeExpired => StoreReply::PurgedExpired(store.purge_expired().await?),
             Rq::Export { id } => StoreReply::Exported(store.export(id).await?),
             Rq::Import { bytes, suggested } => {

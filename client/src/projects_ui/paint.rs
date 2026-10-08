@@ -92,15 +92,22 @@ fn paint_list(
         }
     });
     ui.add_space(8.0);
+    paint_search_and_order(ui, state);
+    ui.add_space(4.0);
     paint_notices(ui, state, requested);
     ui.separator();
     if cards.is_empty() {
         ui.add_space(24.0);
-        if state.is_loaded() {
-            ui.label("Aún no tienes proyectos");
-            ui.weak("Crea el primero con «+ Nuevo proyecto».");
-        } else {
-            ui.weak("Cargando tus proyectos…");
+        match state.list_message() {
+            Some(message) => {
+                ui.label(&message);
+                if state.query().trim().is_empty() {
+                    ui.weak("Crea el primero con «+ Nuevo proyecto».");
+                }
+            }
+            None => {
+                ui.weak("Cargando tus proyectos…");
+            }
         }
         return;
     }
@@ -119,6 +126,32 @@ fn paint_list(
     if let Some(text) = rename_text {
         state.set_rename_text(&text);
     }
+}
+
+/// El cuadro de búsqueda (filtra al escribir) y el selector de orden.
+fn paint_search_and_order(ui: &mut egui::Ui, state: &mut ProjectsScreenRes) {
+    use crate::projects_view::SortOrder;
+    ui.horizontal(|ui| {
+        let mut query = state.query().to_string();
+        let search = egui::TextEdit::singleline(&mut query)
+            .hint_text("Buscar proyectos…")
+            .desired_width(240.0);
+        if ui.add(search).changed() {
+            state.set_query(&query);
+        }
+        let mut order = state.order();
+        egui::ComboBox::from_id_salt("orden_de_proyectos").selected_text(order.label()).show_ui(
+            ui,
+            |ui| {
+                for option in SortOrder::ALL {
+                    ui.selectable_value(&mut order, option, option.label());
+                }
+            },
+        );
+        if order != state.order() {
+            state.request(Intent::SetOrder(order));
+        }
+    });
 }
 
 /// El cuadro de texto que sustituye a la tarjeta mientras se renombra. Enter o
@@ -535,5 +568,38 @@ mod tests {
             frame_con(&ctx, &mut state, vec![tecla(key)]);
             assert_eq!(state.take_intents(), vec![esperado], "{key:?}");
         }
+    }
+
+    // ---- Búsqueda y orden (T16.1 / T16.2) ----
+
+    #[test]
+    fn la_lista_ofrece_buscar_y_elegir_el_orden() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "Buscar proyectos"), "{t:?}");
+        assert!(contiene(&t, "Más recientes"), "el orden actual: {t:?}");
+    }
+
+    #[test]
+    fn una_busqueda_sin_resultados_enseña_el_mensaje_y_no_las_tarjetas() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.set_query("zzz");
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "Ningún proyecto coincide con «zzz»"), "{t:?}");
+        assert!(!contiene(&t, "Grulla\n"), "la tarjeta no se pinta: {t:?}");
+    }
+
+    #[test]
+    fn el_orden_elegido_se_ve_en_el_selector() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.set_order(crate::projects_view::SortOrder::Name, &mut c);
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "Nombre"), "{t:?}");
     }
 }
