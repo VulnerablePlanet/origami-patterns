@@ -26,6 +26,8 @@ pub enum RasterError {
     BadSize { width: u32, height: u32 },
     /// El codificador PNG falló al serializar el buffer.
     Encode(String),
+    /// El PNG no se pudo decodificar (corrupto, truncado o de un tipo no soportado).
+    Decode(String),
 }
 
 impl std::fmt::Display for RasterError {
@@ -35,6 +37,7 @@ impl std::fmt::Display for RasterError {
                 write!(f, "tamaño de imagen inválido: {width}x{height}")
             }
             RasterError::Encode(e) => write!(f, "no se pudo codificar el PNG: {e}"),
+            RasterError::Decode(e) => write!(f, "no se pudo decodificar el PNG: {e}"),
         }
     }
 }
@@ -65,6 +68,43 @@ impl Default for RasterOptions {
             background: Some((255, 255, 255)),
         }
     }
+}
+
+/// PNG decodificado a RGBA de 8 bits: `(ancho, alto, píxeles)` en filas de arriba
+/// abajo, 4 bytes por píxel y alfa NO premultiplicado (el que guarda el PNG).
+pub fn decode_png_rgba8(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), RasterError> {
+    let fail = |e: png::DecodingError| RasterError::Decode(e.to_string());
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    // Paleta y escala de grises se EXPANDEN a RGB(A) y los 16 bits se bajan a 8:
+    // lo que sale de `to_png` ya es RGBA8, pero un PNG ajeno puede ser cualquiera.
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().map_err(fail)?;
+    // El tope de la miniatura/exports propios; por encima es un fallo de entrada
+    // (y `output_buffer_size` ya rechaza lo que desborda `usize`).
+    let (w, h) = reader.info().size();
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE {
+        return Err(RasterError::BadSize { width: w, height: h });
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| RasterError::Decode("tamaño de búfer desconocido".into()))?;
+    let mut buf = vec![0u8; size];
+    let frame = reader.next_frame(&mut buf).map_err(fail)?;
+    let pixels = &buf[..frame.buffer_size()];
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => pixels.to_vec(),
+        png::ColorType::Rgb => {
+            pixels.chunks_exact(3).flat_map(|p| [p[0], p[1], p[2], 255]).collect()
+        }
+        png::ColorType::GrayscaleAlpha => {
+            pixels.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect()
+        }
+        png::ColorType::Grayscale => {
+            pixels.chunks_exact(1).flat_map(|p| [p[0], p[0], p[0], 255]).collect()
+        }
+        other => return Err(RasterError::Decode(format!("tipo de color no soportado: {other:?}"))),
+    };
+    Ok((frame.width, frame.height, rgba))
 }
 
 /// Límite de tamaño: 16384² son ~1 GB de RGBA. Por encima no es un export, es
@@ -315,6 +355,54 @@ mod tests {
             to_png(&d, &RasterOptions { width_px: MAX_SIDE + 1, ..RasterOptions::default() }),
             Err(RasterError::BadSize { .. })
         ));
+    }
+
+    /// GARANTIZA la vuelta de `to_png`: mismas dimensiones y píxeles RGBA reales
+    /// (fondo blanco opaco en la esquina; tinta de pliegue en el centro).
+    #[test]
+    fn decode_png_rgba8_round_trips_to_png() {
+        let opts = RasterOptions { width_px: 128, ..RasterOptions::default() };
+        let png = to_png(&doc(), &opts).expect("png");
+        let (w, h, rgba) = decode_png_rgba8(&png).expect("decodifica");
+        assert_eq!((w, h), png_size(&png));
+        assert_eq!(rgba.len(), (w * h * 4) as usize);
+        assert_eq!(&rgba[..4], &[255, 255, 255, 255], "esquina: papel blanco opaco");
+        let centro = ((h / 2 * w + w / 2) * 4) as usize;
+        assert_ne!(
+            &rgba[centro..centro + 3],
+            &[255, 255, 255],
+            "el cruce de diagonales lleva tinta"
+        );
+    }
+
+    /// El fondo transparente sobrevive a la decodificación: el alfa NO se pierde.
+    #[test]
+    fn decode_png_rgba8_keeps_alpha() {
+        let opts = RasterOptions { width_px: 64, background: None, ..RasterOptions::default() };
+        let (_, _, rgba) = decode_png_rgba8(&to_png(&doc(), &opts).unwrap()).unwrap();
+        assert_eq!(rgba[3], 0, "esquina transparente");
+    }
+
+    /// GARANTIZA que un PNG roto devuelve error TIPADO, nunca `panic`: vacío,
+    /// basura, truncado a media imagen y con los datos corrompidos.
+    #[test]
+    fn decode_png_rgba8_rejects_corrupt_input_without_panic() {
+        let png =
+            to_png(&doc(), &RasterOptions { width_px: 64, ..RasterOptions::default() }).unwrap();
+        assert!(matches!(decode_png_rgba8(&[]), Err(RasterError::Decode(_))));
+        assert!(matches!(decode_png_rgba8(b"no soy un png"), Err(RasterError::Decode(_))));
+        assert!(matches!(decode_png_rgba8(&png[..png.len() / 2]), Err(RasterError::Decode(_))));
+        let mut roto = png.clone();
+        let n = roto.len();
+        for b in &mut roto[n / 2..n - 12] {
+            *b ^= 0xA5;
+        }
+        assert!(matches!(decode_png_rgba8(&roto), Err(RasterError::Decode(_))));
+        // Cabecera válida con dimensiones absurdas: error, no reservar memoria.
+        let mut gigante = png[..33].to_vec();
+        gigante[16..20].copy_from_slice(&u32::MAX.to_be_bytes());
+        gigante[20..24].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(matches!(decode_png_rgba8(&gigante), Err(RasterError::Decode(_))));
     }
 
     /// GARANTIZA que se puede pedir fondo TRANSPARENTE (para componer la imagen
