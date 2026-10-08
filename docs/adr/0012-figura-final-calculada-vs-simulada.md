@@ -1,4 +1,4 @@
-# ADR-0011: Figura final calculada, no simulada
+# ADR-0012: Figura final calculada, no simulada
 
 ## Estado
 ACEPTADO (2026-10-05), cerrado al terminar F2 (z por punto y figura). Cambio
