@@ -13,18 +13,37 @@
 use bevy::prelude::*;
 use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
-use project_store::{Fingerprint, ProjectId, ThumbPolicy};
+use project_store::{Fingerprint, ProjectId, StoreError, ThumbPolicy};
 
 use crate::editor_ui::{EditorDocumentRes, EditorViewRes};
-use crate::project_store::{ReqId, StoreClientRes, StoreRequest};
+use crate::project_store::{
+    poll_store_replies, ReqId, StoreClientRes, StoreEnvelope, StoreReply, StoreReplyMsg,
+    StoreRequest,
+};
 
 /// Cada cuánto se mira si hay algo que guardar.
 pub const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
 
-/// Un guardado enviado y aún sin respuesta.
+/// Un guardado enviado y aún sin respuesta, con LO QUE se envió: al llegar la
+/// respuesta, «lo guardado» es esto, no lo que haya en pantalla ya (el usuario
+/// pudo seguir dibujando mientras tanto).
 #[derive(Debug, Clone)]
 struct InFlight {
     req: Option<ReqId>,
+    document: EditorDocument,
+    view: Option<ViewPrefs>,
+}
+
+/// Por qué el último guardado no se completó. El documento SIGUE en memoria
+/// (INV-3): esto solo decide qué le dice la interfaz al usuario.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SaveProblem {
+    /// Otra ventana guardó antes: la huella del disco no es la que teníamos.
+    Conflict { current: Fingerprint },
+    /// El proyecto se movió a la papelera desde otra ventana.
+    InTrash,
+    /// Fallo de disco, cuota u otro: se reintenta en el siguiente periodo.
+    Failed(String),
 }
 
 /// El proyecto abierto en el editor. Vacío (`id == None`) = sin proyecto.
@@ -36,6 +55,7 @@ pub struct ProjectSessionRes {
     last_saved: Option<EditorDocument>,
     last_view: Option<ViewPrefs>,
     in_flight: Option<InFlight>,
+    problem: Option<SaveProblem>,
     elapsed: f32,
 }
 
@@ -56,6 +76,7 @@ impl ProjectSessionRes {
             last_saved: Some(document),
             last_view: view,
             in_flight: None,
+            problem: None,
             elapsed: 0.0,
         }
     }
@@ -78,6 +99,42 @@ impl ProjectSessionRes {
 
     pub fn has_in_flight(&self) -> bool {
         self.in_flight.is_some()
+    }
+
+    /// Un conflicto o una papelera NO se arreglan reintentando: hace falta que el
+    /// usuario decida. Un fallo de disco sí puede ser transitorio.
+    fn blocks_autosave(&self) -> bool {
+        matches!(self.problem, Some(SaveProblem::Conflict { .. } | SaveProblem::InTrash))
+    }
+
+    pub fn problem(&self) -> Option<&SaveProblem> {
+        self.problem.as_ref()
+    }
+
+    /// Aplica la respuesta del almacén a un guardado. Las que no son de nuestro
+    /// guardado en vuelo se ignoran (devuelve `false`).
+    pub fn on_reply(&mut self, reply: &StoreEnvelope) -> bool {
+        let Some(flight) = &self.in_flight else { return false };
+        if flight.req != Some(reply.id) {
+            return false;
+        }
+        let flight = self.in_flight.take().expect("comprobado arriba");
+        match &reply.result {
+            Ok(StoreReply::Saved(saved)) => {
+                self.fingerprint = Some(saved.fingerprint);
+                self.last_saved = Some(flight.document);
+                self.last_view = flight.view;
+                self.problem = None;
+            }
+            Err(StoreError::Conflict { current }) => {
+                self.problem = Some(SaveProblem::Conflict { current: *current });
+            }
+            Err(StoreError::InTrash) => self.problem = Some(SaveProblem::InTrash),
+            Err(other) => self.problem = Some(SaveProblem::Failed(other.to_string())),
+            // Una respuesta de otro tipo a un Save no existe; se deja como error.
+            Ok(_) => self.problem = Some(SaveProblem::Failed("respuesta inesperada".into())),
+        }
+        true
     }
 
     /// El id del guardado en vuelo, si ya se envió.
@@ -105,9 +162,28 @@ impl ProjectSessionRes {
             return None;
         }
         self.elapsed = 0.0;
-        if !self.writable || self.in_flight.is_some() || !self.is_dirty(document, view) {
+        if !self.writable
+            || self.in_flight.is_some()
+            || self.blocks_autosave()
+            || !self.is_dirty(document, view)
+        {
             return None;
         }
+        self.save_request(document, view, ThumbPolicy::Skip)
+    }
+
+    /// «Sobrescribir» tras un conflicto: guarda YA lo que hay en pantalla sin
+    /// exigir la huella (la decisión es del usuario). No hace nada si no se puede.
+    pub fn overwrite(
+        &mut self,
+        document: &EditorDocument,
+        view: Option<ViewPrefs>,
+    ) -> Option<StoreRequest> {
+        if !self.writable || self.in_flight.is_some() {
+            return None;
+        }
+        self.problem = None;
+        self.fingerprint = None;
         self.save_request(document, view, ThumbPolicy::Skip)
     }
 
@@ -125,7 +201,7 @@ impl ProjectSessionRes {
         thumb: ThumbPolicy,
     ) -> Option<StoreRequest> {
         let id = self.id?;
-        self.in_flight = Some(InFlight { req: None });
+        self.in_flight = Some(InFlight { req: None, document: document.clone(), view });
         Some(StoreRequest::Save {
             id,
             document: Box::new(document.clone()),
@@ -157,6 +233,17 @@ pub fn project_autosave_tick(
     }
 }
 
+/// Aplica a la sesión las respuestas del almacén. Corre en CUALQUIER pantalla,
+/// como `poll_store_replies`: una respuesta tardía no debe perderse.
+pub fn project_session_replies(
+    mut messages: MessageReader<StoreReplyMsg>,
+    mut session: ResMut<ProjectSessionRes>,
+) {
+    for message in messages.read() {
+        session.on_reply(&message.0);
+    }
+}
+
 /// Cablea la sesión del proyecto en la app.
 pub struct ProjectSessionPlugin;
 
@@ -164,7 +251,8 @@ impl Plugin for ProjectSessionPlugin {
     fn build(&self, app: &mut App) {
         use crate::app_screen::ScreenSet;
         app.init_resource::<ProjectSessionRes>()
-            .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor));
+            .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
+            .add_systems(Update, project_session_replies.after(poll_store_replies));
     }
 }
 
@@ -341,5 +429,263 @@ mod system_tests {
         app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc;
         frame(&mut app, AUTOSAVE_PERIOD_SECS + 1.0);
         assert!(drain(&mut app).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+    use crate::project_store::StoreReplyMsg;
+    use engine::planar::SegmentAssignment;
+    use project_store::block_on::block_on;
+    use project_store::{Fault, IdSource, Op, RandomIdsForTests, StoreError};
+    use std::time::Duration;
+
+    fn pid() -> ProjectId {
+        RandomIdsForTests::new(4).new_id()
+    }
+
+    fn crease(doc: &mut EditorDocument, a: (f64, f64), b: (f64, f64)) {
+        doc.add_crease(a, b, SegmentAssignment::Mountain).unwrap().unwrap();
+    }
+
+    /// Una sesion con un guardado ya enviado (id 3) de `editado`.
+    fn session_with_save_in_flight() -> (ProjectSessionRes, EditorDocument) {
+        let mut s = ProjectSessionRes::begin(
+            pid(),
+            true,
+            Fingerprint::of(b"abierto"),
+            EditorDocument::default(),
+            None,
+        );
+        let mut editado = EditorDocument::default();
+        crease(&mut editado, (0.1, 0.1), (0.9, 0.9));
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado, None).is_some());
+        s.attach(ReqId(3));
+        (s, editado)
+    }
+
+    fn envelope(id: u64, result: Result<StoreReply, StoreError>) -> StoreEnvelope {
+        StoreEnvelope { id: ReqId(id), result }
+    }
+
+    fn saved(fp: Fingerprint, s: &ProjectSessionRes) -> StoreReply {
+        let meta = project_store::ProjectMeta {
+            id: s.id().unwrap(),
+            name: project_store::ProjectName::parse("X").unwrap(),
+            created_at: project_store::UtcMillis(0),
+            modified_at: project_store::UtcMillis(0),
+            trashed_at: None,
+            format_version: 1,
+            revision: 1,
+        };
+        StoreReply::Saved(project_store::Saved { fingerprint: fp, meta, cache_stale: false })
+    }
+
+    #[test]
+    fn saved_actualiza_la_huella_y_lo_enviado_pasa_a_ser_lo_guardado() {
+        let (mut s, editado) = session_with_save_in_flight();
+        let nueva = Fingerprint::of(b"guardado");
+        let reply = envelope(3, Ok(saved(nueva, &s)));
+        assert!(s.on_reply(&reply));
+        assert_eq!(s.fingerprint(), Some(nueva));
+        assert!(!s.has_in_flight());
+        assert_eq!(s.problem(), None);
+        assert!(!s.is_dirty(&editado, None), "lo enviado ya esta guardado");
+        // Lo dibujado MIENTRAS volaba el guardado sigue pendiente.
+        let mut mas = editado.clone();
+        crease(&mut mas, (0.2, 0.8), (0.8, 0.2));
+        assert!(s.is_dirty(&mas, None));
+    }
+
+    #[test]
+    fn una_respuesta_ajena_se_ignora() {
+        let (mut s, editado) = session_with_save_in_flight();
+        let ajena = envelope(99, Ok(saved(Fingerprint::of(b"otra"), &s)));
+        assert!(!s.on_reply(&ajena));
+        assert!(!s.on_reply(&envelope(ReqId::BACKGROUND.0, Ok(StoreReply::Released))));
+        assert!(s.has_in_flight());
+        assert!(s.is_dirty(&editado, None));
+        assert_eq!(s.fingerprint(), Some(Fingerprint::of(b"abierto")));
+    }
+
+    #[test]
+    fn conflicto_deja_el_aviso_no_reintenta_y_conserva_el_documento() {
+        let (mut s, editado) = session_with_save_in_flight();
+        let otra = Fingerprint::of(b"otra ventana");
+        assert!(s.on_reply(&envelope(3, Err(StoreError::Conflict { current: otra }))));
+        assert_eq!(s.problem(), Some(&SaveProblem::Conflict { current: otra }));
+        assert!(!s.has_in_flight());
+        assert!(s.is_dirty(&editado, None), "el documento sigue sin guardar, en memoria");
+        // Reintentar a ciegas pisaria a la otra ventana: no se hace.
+        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS * 5.0, &editado, None), None);
+    }
+
+    #[test]
+    fn papelera_deja_el_aviso_y_no_reintenta() {
+        let (mut s, editado) = session_with_save_in_flight();
+        assert!(s.on_reply(&envelope(3, Err(StoreError::InTrash))));
+        assert_eq!(s.problem(), Some(&SaveProblem::InTrash));
+        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS * 5.0, &editado, None), None);
+    }
+
+    #[test]
+    fn un_fallo_de_disco_es_error_y_se_reintenta_en_el_siguiente_periodo() {
+        for fallo in [StoreError::Io("disco".into()), StoreError::QuotaExceeded] {
+            let (mut s, editado) = session_with_save_in_flight();
+            assert!(s.on_reply(&envelope(3, Err(fallo.clone()))));
+            assert_eq!(s.problem(), Some(&SaveProblem::Failed(fallo.to_string())));
+            assert!(!s.has_in_flight());
+            assert!(s.is_dirty(&editado, None));
+            assert!(
+                matches!(
+                    s.tick(AUTOSAVE_PERIOD_SECS, &editado, None),
+                    Some(StoreRequest::Save { .. })
+                ),
+                "un fallo transitorio se reintenta"
+            );
+        }
+    }
+
+    #[test]
+    fn un_guardado_correcto_borra_el_error_anterior() {
+        let (mut s, editado) = session_with_save_in_flight();
+        s.on_reply(&envelope(3, Err(StoreError::Io("x".into()))));
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado, None).is_some());
+        s.attach(ReqId(4));
+        let ok = saved(Fingerprint::of(b"ok"), &s);
+        s.on_reply(&envelope(4, Ok(ok)));
+        assert_eq!(s.problem(), None);
+    }
+
+    #[test]
+    fn sobrescribir_tras_un_conflicto_guarda_sin_huella_esperada() {
+        let (mut s, editado) = session_with_save_in_flight();
+        s.on_reply(&envelope(
+            3,
+            Err(StoreError::Conflict { current: Fingerprint::of(b"otra ventana") }),
+        ));
+        let Some(StoreRequest::Save { expected, thumb, .. }) = s.overwrite(&editado, None) else {
+            panic!("debio pedir un Save")
+        };
+        assert_eq!(expected, None, "sobrescribir = sin huella esperada");
+        assert_eq!(thumb, ThumbPolicy::Skip);
+        assert_eq!(s.problem(), None);
+        assert!(s.has_in_flight());
+    }
+
+    // ---- De extremo a extremo, con MemVfs y fallos inyectados ----
+
+    fn app_with_project() -> (App, ProjectId) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<EditorDocumentRes>()
+            .init_resource::<EditorViewRes>()
+            .add_message::<StoreReplyMsg>()
+            .insert_non_send_resource(StoreClientRes::inline())
+            .add_systems(Update, poll_store_replies)
+            .add_plugins(ProjectSessionPlugin);
+        let (id, fingerprint) = {
+            let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+            client.submit(StoreRequest::Create { name: Some("Grulla".into()) });
+            let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
+                panic!("Create")
+            };
+            let opened = block_on(client.inline_store().unwrap().open(meta.id)).unwrap().unwrap();
+            (meta.id, opened.fingerprint)
+        };
+        *app.world_mut().resource_mut::<ProjectSessionRes>() =
+            ProjectSessionRes::begin(id, true, fingerprint, EditorDocument::default(), None);
+        (app, id)
+    }
+
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs_f32(secs));
+        app.update();
+    }
+
+    /// Dibuja algo en el editor (el documento de la ECS).
+    fn draw(app: &mut App) -> EditorDocument {
+        let mut doc = EditorDocument::default();
+        crease(&mut doc, (0.1, 0.1), (0.9, 0.9));
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc.clone();
+        doc
+    }
+
+    fn session(app: &App) -> &ProjectSessionRes {
+        app.world().resource::<ProjectSessionRes>()
+    }
+
+    type MemStore = project_store::DirStore<
+        project_store::MemVfs,
+        crate::project_store::env::SystemClock,
+        crate::project_store::env::UuidIds,
+    >;
+
+    fn store_of(app: &App) -> &MemStore {
+        app.world().non_send_resource::<StoreClientRes>().inline_store().unwrap()
+    }
+
+    /// Un periodo de autoguardado y los frames necesarios para que la
+    /// respuesta llegue y se aplique.
+    fn autosave_round(app: &mut App) {
+        frame(app, AUTOSAVE_PERIOD_SECS + 1.0);
+        frame(app, 0.0);
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_el_guardado_correcto_actualiza_la_huella() {
+        let (mut app, id) = app_with_project();
+        let antes = session(&app).fingerprint();
+        let doc = draw(&mut app);
+        autosave_round(&mut app);
+        assert!(!session(&app).has_in_flight(), "la respuesta debio aplicarse");
+        assert_eq!(session(&app).problem(), None);
+        assert_ne!(session(&app).fingerprint(), antes);
+        assert!(!session(&app).is_dirty(&doc, None));
+        let en_disco = block_on(store_of(&app).open(id)).unwrap().unwrap();
+        assert_eq!(Some(en_disco.fingerprint), session(&app).fingerprint());
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_un_disco_lleno_da_error_y_el_documento_sigue_en_memoria() {
+        let (mut app, id) = app_with_project();
+        let doc = draw(&mut app);
+        store_of(&app).vfs().inject(Op::Write, "project.origami", Fault::Quota, None);
+        autosave_round(&mut app);
+        assert_eq!(
+            session(&app).problem(),
+            Some(&SaveProblem::Failed(StoreError::QuotaExceeded.to_string()))
+        );
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, doc, "documento intacto");
+        // Se libera espacio: el siguiente periodo lo guarda solo.
+        store_of(&app).vfs().clear_faults();
+        autosave_round(&mut app);
+        assert_eq!(session(&app).problem(), None);
+        let en_disco = block_on(store_of(&app).open(id)).unwrap().unwrap();
+        assert_eq!(en_disco.file.document, doc);
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_otra_ventana_que_guardo_antes_da_conflicto_sin_pisarla() {
+        let (mut app, id) = app_with_project();
+        draw(&mut app);
+        // Otra ventana guarda su version antes que nosotros.
+        let mut ajeno = EditorDocument::default();
+        crease(&mut ajeno, (0.3, 0.3), (0.7, 0.7));
+        block_on(store_of(&app).save(id, &ajeno, None, None, ThumbPolicy::Skip)).unwrap().unwrap();
+        autosave_round(&mut app);
+        assert!(matches!(session(&app).problem(), Some(SaveProblem::Conflict { .. })));
+        let en_disco = block_on(store_of(&app).open(id)).unwrap().unwrap();
+        assert_eq!(en_disco.file.document, ajeno, "NO se piso lo de la otra ventana");
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_un_proyecto_en_la_papelera_avisa_sin_guardar() {
+        let (mut app, id) = app_with_project();
+        draw(&mut app);
+        block_on(store_of(&app).trash(id)).unwrap().unwrap();
+        autosave_round(&mut app);
+        assert_eq!(session(&app).problem(), Some(&SaveProblem::InTrash));
     }
 }
