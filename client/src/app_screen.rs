@@ -625,4 +625,217 @@ mod tests {
         assert!(app.world().resource::<EditorDocumentRes>().0.is_empty(), "nada de A en B");
         assert_eq!(app.world().resource::<ProjectSessionRes>().id(), Some(b));
     }
+
+    // ---- «Proyecto nuevo» con un proyecto abierto (T14.5): guarda y crea ----
+    //
+    // Sustituye a la confirmación «¿Empezar un proyecto nuevo?» de !31. Aquel
+    // diálogo existía para que el autoguardado no escribiera un vacío encima del
+    // trabajo; con proyectos, el trabajo se GUARDA en su proyecto y el nuevo es
+    // otro proyecto, así que no hay nada que descartar ni que confirmar.
+
+    use crate::file_io::{FileAction, FileActionRes, FilePickRes};
+    use crate::project_session::{AfterLeave, LeaveStep, AUTOSAVE_PERIOD_SECS};
+    use project_store::block_on::block_on;
+    use project_store::{Fault, Op, ThumbPolicy};
+    use std::time::Duration;
+
+    fn app_editando() -> App {
+        let mut app = app_en_proyectos();
+        app.init_resource::<FilePickRes>()
+            .add_systems(Update, crate::file_io::handle_file_actions.in_set(ScreenSet::Editor));
+        app
+    }
+
+    fn trazo(doc: &mut EditorDocument, a: (f64, f64), b: (f64, f64)) {
+        doc.add_crease(a, b, SegmentAssignment::Mountain).unwrap().unwrap();
+    }
+
+    /// Un proyecto «A» con un pliegue guardado, abierto en el editor con un segundo
+    /// pliegue SIN guardar. Devuelve su id y el documento que hay en pantalla.
+    fn editando_a(app: &mut App) -> (ProjectId, EditorDocument) {
+        let mut guardado = EditorDocument::default();
+        trazo(&mut guardado, (0.1, 0.1), (0.9, 0.9));
+        let a = {
+            let mut c = almacen(app);
+            c.submit(StoreRequest::Create { name: Some("A".into()) });
+            let Ok(StoreReply::Created(meta)) = c.drain().remove(0).result else {
+                panic!("Created")
+            };
+            block_on(c.inline_store().unwrap().save(
+                meta.id,
+                &guardado,
+                None,
+                None,
+                ThumbPolicy::Skip,
+            ))
+            .unwrap()
+            .unwrap();
+            meta.id
+        };
+        app.update(); // la pantalla pide su lista
+        pedir(app, Intent::Open(a));
+        hasta_el_editor(app);
+        assert_eq!(screen(app), AppScreen::Editor(Some(a)));
+        let mut editado = guardado;
+        trazo(&mut editado, (0.2, 0.8), (0.8, 0.2));
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado.clone();
+        (a, editado)
+    }
+
+    fn nuevo_proyecto(app: &mut App) {
+        app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::NewProject);
+    }
+
+    fn avanzar(app: &mut App, fotogramas: usize) {
+        for _ in 0..fotogramas {
+            app.update();
+        }
+    }
+
+    fn en_disco(app: &App, id: ProjectId) -> EditorDocument {
+        let c = app.world().non_send_resource::<StoreClientRes>();
+        block_on(c.inline_store().unwrap().open(id)).unwrap().unwrap().file.document
+    }
+
+    fn proyectos_en_el_almacen(app: &mut App) -> usize {
+        let mut c = almacen(app);
+        c.submit(StoreRequest::List);
+        let Ok(StoreReply::Listed(lista)) = c.drain().pop().unwrap().result else { panic!("List") };
+        lista.len()
+    }
+
+    /// INV-2 / PM-NEW-1: guarda el actual y abre uno vacío; el anterior conserva
+    /// sus pliegues y no hay ningún diálogo.
+    #[test]
+    fn proyecto_nuevo_guarda_el_actual_y_abre_uno_vacio_y_el_anterior_conserva_sus_pliegues() {
+        let mut app = app_editando();
+        let (a, editado) = editando_a(&mut app);
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+
+        let AppScreen::Editor(Some(b)) = screen(&app) else { panic!("{:?}", screen(&app)) };
+        assert_ne!(b, a, "es OTRO proyecto");
+        let w = app.world();
+        assert!(w.resource::<EditorDocumentRes>().0.is_empty(), "el nuevo empieza vacio");
+        assert_eq!(w.resource::<ProjectSessionRes>().id(), Some(b));
+        assert!(!w.resource::<NewProjectConfirmRes>().0, "sin dialogo de confirmacion");
+        assert_eq!(en_disco(&app, a), editado, "A conserva TODO, tambien lo no guardado antes");
+        assert_eq!(proyectos_en_el_almacen(&mut app), 2);
+    }
+
+    /// Si el guardado falla no se crea nada y A sigue siendo el proyecto abierto.
+    #[test]
+    fn proyecto_nuevo_si_falla_el_guardado_no_crea_nada() {
+        let mut app = app_editando();
+        let (a, editado) = editando_a(&mut app);
+        almacen(&mut app).inline_store().unwrap().vfs().inject(
+            Op::Write,
+            "project.origami",
+            Fault::Quota,
+            None,
+        );
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+
+        assert_eq!(screen(&app), AppScreen::Editor(Some(a)), "se queda en A");
+        let w = app.world();
+        let sesion = w.resource::<ProjectSessionRes>();
+        assert_eq!(sesion.id(), Some(a));
+        assert!(sesion.leaving().is_some_and(|l| l.failed().is_some()), "con el aviso del fallo");
+        assert_eq!(w.resource::<EditorDocumentRes>().0, editado, "el trabajo sigue en pantalla");
+        assert_eq!(proyectos_en_el_almacen(&mut app), 1, "NO se creo el proyecto nuevo");
+    }
+
+    /// El autoguardado jamas escribe un vacio sobre el anterior (ni durante el
+    /// salto de A a B ni despues).
+    #[test]
+    fn proyecto_nuevo_el_autoguardado_nunca_escribe_un_vacio_sobre_el_anterior() {
+        let mut app = app_editando();
+        let (a, editado) = editando_a(&mut app);
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+        let tras_la_despedida = {
+            let c = app.world().non_send_resource::<StoreClientRes>();
+            block_on(c.inline_store().unwrap().open(a)).unwrap().unwrap().fingerprint
+        };
+        for _ in 0..5 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(AUTOSAVE_PERIOD_SECS + 1.0));
+            app.update();
+        }
+        let c = app.world().non_send_resource::<StoreClientRes>();
+        let ahora = block_on(c.inline_store().unwrap().open(a)).unwrap().unwrap();
+        assert_eq!(ahora.file.document, editado, "A sigue con sus pliegues");
+        assert_eq!(ahora.fingerprint, tras_la_despedida, "y nadie lo reescribio");
+    }
+
+    /// Con el proyecto actual vacío también crea otro (sin preguntar).
+    #[test]
+    fn proyecto_nuevo_con_el_actual_vacio_crea_otro() {
+        let mut app = app_editando();
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        let AppScreen::Editor(Some(a)) = screen(&app) else { panic!("editor") };
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+        let AppScreen::Editor(Some(b)) = screen(&app) else { panic!("editor") };
+        assert_ne!(a, b);
+        assert_eq!(proyectos_en_el_almacen(&mut app), 2);
+    }
+
+    /// Un proyecto en solo lectura no se guarda al salir, pero el nuevo se crea.
+    #[test]
+    fn proyecto_nuevo_desde_solo_lectura_crea_otro_sin_guardar_el_ajeno() {
+        let mut app = app_editando();
+        let (a, ajeno) = editando_a(&mut app);
+        // Se pasa A a solo lectura (otra ventana lo tiene).
+        *app.world_mut().resource_mut::<ProjectSessionRes>() = ProjectSessionRes::begin(
+            a,
+            false,
+            project_store::Fingerprint::of(b"x"),
+            EditorDocument::default(),
+            None,
+        );
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+        let AppScreen::Editor(Some(b)) = screen(&app) else { panic!("editor") };
+        assert_ne!(a, b);
+        assert_eq!(proyectos_en_el_almacen(&mut app), 2);
+        assert_ne!(en_disco(&app, a), ajeno, "lo que estaba en pantalla de un ajeno no se guarda");
+    }
+
+    #[test]
+    fn la_despedida_hacia_proyecto_nuevo_termina_con_ese_destino() {
+        let mut s = ProjectSessionRes::begin(
+            RandomIdsForTests::new(2).new_id(),
+            true,
+            project_store::Fingerprint::of(b"x"),
+            EditorDocument::default(),
+            None,
+        );
+        assert!(s.begin_leave(AfterLeave::NewProject));
+        let doc = EditorDocument::default();
+        let LeaveStep::Submit(_) = s.leave_step(0.016, &doc, None) else { panic!("Save") };
+        assert_eq!(s.leaving().map(|l| l.then()), Some(AfterLeave::NewProject));
+        // Un cierre de ventana durante la despedida manda: se sale.
+        assert!(s.begin_leave(AfterLeave::Exit));
+        assert_eq!(s.leaving().map(|l| l.then()), Some(AfterLeave::Exit));
+    }
+
+    /// Sin proyecto del almacén (la web, hasta F5) se conserva el comportamiento
+    /// de !31: con trazos pide confirmación y no descarta.
+    #[test]
+    fn sin_proyecto_del_almacen_proyecto_nuevo_conserva_la_confirmacion_de_31() {
+        let mut app = app_editando();
+        request(&mut app, Transition::OpenProject(ids().0)); // editor sin sesion del almacen
+        app.update();
+        let mut doc = EditorDocument::default();
+        trazo(&mut doc, (0.1, 0.1), (0.4, 0.3));
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc.clone();
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 3);
+        assert!(app.world().resource::<NewProjectConfirmRes>().0, "pregunta antes de descartar");
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, doc, "no descarta");
+    }
 }

@@ -120,6 +120,11 @@ pub struct AutosaveRes {
 
 /// `true` mientras el diálogo «¿Empezar un proyecto nuevo?» está abierto. El
 /// documento NO cambia hasta que el usuario responde.
+///
+/// Solo vive SIN proyecto del almacén (la web, hasta que F5 le dé el suyo): con un
+/// proyecto abierto, «Proyecto nuevo» guarda el actual y crea otro, sin diálogo
+/// (`AfterLeave::NewProject`). Los tests de esta confirmación (los de !31) siguen
+/// valiendo para ese camino.
 #[derive(Resource, Default)]
 pub struct NewProjectConfirmRes(pub bool);
 
@@ -396,6 +401,7 @@ pub fn handle_file_actions(
     mut stage: ResMut<EditorStageRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut confirm: ResMut<NewProjectConfirmRes>,
+    mut project: Option<ResMut<crate::project_session::ProjectSessionRes>>,
 ) {
     let Some(act) = action.0.take() else {
         return;
@@ -407,6 +413,14 @@ pub fn handle_file_actions(
         // ella, el autoguardado escribía el vacío encima en <= 20 s y la
         // recuperación ignora los autosaves vacíos: pérdida irreversible.
         FileAction::NewProject => {
+            // Con un proyecto del almacén abierto no hay nada que descartar ni que
+            // confirmar: se GUARDA el actual (despedida) y se crea otro. Sustituye a la
+            // confirmación de !31, que existía para que el autoguardado no pisara con un
+            // vacío un trabajo sin proyecto donde guardarlo.
+            if let Some(project) = project.as_mut().filter(|p| p.is_active()) {
+                project.begin_leave(crate::project_session::AfterLeave::NewProject);
+                return;
+            }
             if needs_new_project_confirmation(&document.0) {
                 confirm.0 = true;
             } else {

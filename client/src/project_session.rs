@@ -46,6 +46,9 @@ pub enum AfterLeave {
     ToProjects,
     /// Cerrar la aplicación.
     Exit,
+    /// Empezar un proyecto nuevo (guardando antes el actual): «Proyecto nuevo» del
+    /// menú Archivo con un proyecto del almacén abierto.
+    NewProject,
 }
 
 /// La despedida del proyecto abierto: guardar, liberar y soltar la sesión.
@@ -678,6 +681,7 @@ pub fn project_session_replies(
 /// La despedida del proyecto: guarda, libera y vuelve a la lista (o cierra).
 /// Corre en CUALQUIER pantalla: el cierre de ventana puede llegar en las dos y,
 /// sin despedida en curso, no hace nada.
+#[allow(clippy::too_many_arguments)]
 pub fn project_leave_driver(
     time: Res<Time>,
     document: Res<EditorDocumentRes>,
@@ -685,6 +689,7 @@ pub fn project_leave_driver(
     mut session: ResMut<ProjectSessionRes>,
     mut client: Option<NonSendMut<StoreClientRes>>,
     screen: Option<ResMut<AppScreenRes>>,
+    projects: Option<ResMut<crate::projects_ui::ProjectsScreenRes>>,
     mut exit: MessageWriter<AppExit>,
 ) {
     if session.leaving().is_none() {
@@ -712,6 +717,12 @@ pub fn project_leave_driver(
                 }
                 AfterLeave::Exit => {
                     exit.write(AppExit::Success);
+                }
+                AfterLeave::NewProject => {
+                    // El anterior ya está guardado y libre: ahora sí, el nuevo.
+                    if let (Some(client), Some(mut projects)) = (&mut client, projects) {
+                        projects.begin_create(client);
+                    }
                 }
             }
         }
