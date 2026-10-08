@@ -280,6 +280,13 @@ pub enum EditorTool {
 #[derive(Resource, Default)]
 pub struct EditorToolRes(pub EditorTool);
 
+/// ¿Pasar a `new` vacía la selección? Lista EXPLÍCITA de las herramientas que
+/// crean geometría. No es «cualquier cambio»: las de navegación (la Mano) y
+/// Seleccionar la conservan.
+fn tool_clears_selection(new: EditorTool) -> bool {
+    matches!(new, EditorTool::Draw | EditorTool::Axiom)
+}
+
 /// Radio de PICK de un nodo del árbol, en fracción del lado del papel: el mismo
 /// criterio proporcional que el resto del editor, para que el agarre no cambie
 /// de tamaño aparente al cambiar el tamaño de la hoja.
@@ -1610,12 +1617,12 @@ pub fn editor_tool_switch(
     }
     if let Some(t) = requested {
         if t != tool.0 {
-            // La selección es de la herramienta Seleccionar (criterio ORIPA/Figma:
-            // el resaltado pertenece a la herramienta que lo creó). Al salir hacia
-            // Dibujar o Axioma se vacía, con su hover: de lo contrario el trazo
-            // seguiría marcado sin que nada pudiera actuar sobre él. Volver a
-            // Seleccionar entra limpio; quedarse en ella no pasa por aquí.
-            if tool.0 == EditorTool::Select {
+            // La selección se vacía (con su hover) solo al pasar a una herramienta
+            // que CREA geometría (ver `tool_clears_selection`): con ella activa el
+            // trazo seguiría marcado sin que nada pudiera actuar sobre él. La
+            // MANO (navegación, cuando exista) conserva la selección A PROPÓSITO:
+            // mover la vista no cambia lo seleccionado (criterio Figma/ORIPA).
+            if tool_clears_selection(t) {
                 selection.0.clear();
                 selection.0.set_hover(None);
             }
@@ -3215,5 +3222,15 @@ mod tool_switch_tests {
         let mut world = world(EditorTool::Select);
         press(&mut world, KeyCode::KeyS);
         assert_eq!(world.resource::<EditorSelectionRes>().0.selected(), &[1]);
+    }
+
+    /// GARANTIZA la REGLA: solo las herramientas que CREAN geometría (Dibujar,
+    /// Axioma) vaciaban la selección; Seleccionar la conserva. Una herramienta de
+    /// navegación (la Mano, cuando exista) no debe añadirse a esta lista.
+    #[test]
+    fn solo_las_herramientas_que_crean_geometria_vacian_la_seleccion() {
+        assert!(tool_clears_selection(EditorTool::Draw));
+        assert!(tool_clears_selection(EditorTool::Axiom));
+        assert!(!tool_clears_selection(EditorTool::Select));
     }
 }
