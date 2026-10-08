@@ -492,6 +492,7 @@ impl Plugin for ClientPlugin {
                         // I/O de archivos y autoguardado (6.5): consumen la
                         // acción de menú pendiente y persisten en background.
                         file_io::handle_file_actions,
+                        file_io::export_dialog,
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
                         generators_ui::handle_generator,

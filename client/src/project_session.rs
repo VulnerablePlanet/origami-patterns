@@ -37,6 +37,8 @@ struct InFlight {
     view: Option<ViewPrefs>,
     /// ¿Es el guardado de despedida (volver / cerrar)?
     for_leave: bool,
+    /// ¿Es el guardado que fuerza «Exportar .origami»?
+    for_export: bool,
 }
 
 /// Adónde se va al terminar de despedirse del proyecto.
@@ -186,6 +188,19 @@ impl SaveProblem {
     }
 }
 
+/// En qué punto está «Exportar .origami…» (guardar lo pendiente y luego pedir los bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ExportPhase {
+    #[default]
+    Idle,
+    /// Pedido: falta decidir si hay que guardar antes.
+    Wanted,
+    /// Se envió el guardado forzado y se espera su respuesta.
+    Saving,
+    /// Se pidieron los bytes (con el id de la petición cuando ya se envió).
+    Exporting(Option<ReqId>),
+}
+
 /// El proyecto abierto en el editor. Vacío (`id == None`) = sin proyecto.
 #[derive(Resource, Debug, Default)]
 pub struct ProjectSessionRes {
@@ -202,6 +217,8 @@ pub struct ProjectSessionRes {
     elapsed: f32,
     /// Nombre del proyecto en el almacén (para nombrar el archivo al exportar).
     name: String,
+    export: ExportPhase,
+    export_result: Option<Result<Vec<u8>, String>>,
 }
 
 impl ProjectSessionRes {
@@ -226,6 +243,8 @@ impl ProjectSessionRes {
             overwrite_requested: false,
             elapsed: 0.0,
             name: String::new(),
+            export: ExportPhase::Idle,
+            export_result: None,
         }
     }
 
@@ -237,6 +256,47 @@ impl ProjectSessionRes {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Pide exportar el proyecto a un `.origami` (guardando antes lo que haya).
+    pub fn request_export(&mut self) {
+        if self.id.is_some() && self.export == ExportPhase::Idle {
+            self.export = ExportPhase::Wanted;
+            self.export_result = None;
+        }
+    }
+
+    /// Un paso del export; devuelve la petición que toca enviar (y hay que `attach`ar).
+    pub fn export_step(
+        &mut self,
+        document: &EditorDocument,
+        view: Option<ViewPrefs>,
+    ) -> Option<StoreRequest> {
+        if self.export != ExportPhase::Wanted {
+            return None;
+        }
+        let id = self.id?;
+        // Un guardado en vuelo se espera: no se solapan dos `Save`.
+        if self.in_flight.is_some() {
+            return None;
+        }
+        // En solo lectura no hay nada propio que guardar: se exporta lo que hay.
+        let must_save = self.writable && (self.is_dirty(document, view) || self.problem.is_some());
+        if must_save {
+            self.export = ExportPhase::Saving;
+            let request = self.save_request(document, view, ThumbPolicy::Skip, false);
+            if let Some(flight) = &mut self.in_flight {
+                flight.for_export = true;
+            }
+            return request;
+        }
+        self.export = ExportPhase::Exporting(None);
+        Some(StoreRequest::Export { id })
+    }
+
+    /// El resultado del export, una sola vez.
+    pub fn take_export_result(&mut self) -> Option<Result<Vec<u8>, String>> {
+        self.export_result.take()
     }
 
     pub fn id(&self) -> Option<ProjectId> {
@@ -272,12 +332,24 @@ impl ProjectSessionRes {
     /// Aplica la respuesta del almacén a un guardado. Las que no son de nuestro
     /// guardado en vuelo se ignoran (devuelve `false`).
     pub fn on_reply(&mut self, reply: &StoreEnvelope) -> bool {
+        if let ExportPhase::Exporting(Some(req)) = self.export {
+            if reply.id == req {
+                self.export = ExportPhase::Idle;
+                self.export_result = Some(match &reply.result {
+                    Ok(StoreReply::Exported(bytes)) => Ok(bytes.clone()),
+                    Ok(_) => Err("respuesta inesperada del almacén".to_string()),
+                    Err(e) => Err(format!("No se pudo exportar el proyecto: {e}")),
+                });
+                return true;
+            }
+        }
         let Some(flight) = &self.in_flight else { return false };
         if flight.req != Some(reply.id) {
             return false;
         }
         let flight = self.in_flight.take().expect("comprobado arriba");
         let for_leave = flight.for_leave;
+        let for_export = flight.for_export;
         match &reply.result {
             Ok(StoreReply::Saved(saved)) => {
                 self.fingerprint = Some(saved.fingerprint);
@@ -292,6 +364,18 @@ impl ProjectSessionRes {
             Err(other) => self.problem = Some(SaveProblem::Failed(other.to_string())),
             // Una respuesta de otro tipo a un Save no existe; se deja como error.
             Ok(_) => self.problem = Some(SaveProblem::Failed("respuesta inesperada".into())),
+        }
+        if for_export {
+            match &self.problem {
+                None => self.export = ExportPhase::Wanted,
+                Some(problem) => {
+                    self.export = ExportPhase::Idle;
+                    self.export_result = Some(Err(format!(
+                        "No se pudo guardar el proyecto antes de exportarlo: {}",
+                        problem.describe()
+                    )));
+                }
+            }
         }
         if for_leave {
             if let Some(leaving) = &mut self.leaving {
@@ -560,6 +644,10 @@ impl ProjectSessionRes {
 
     /// Anota el id con el que se envió el guardado en vuelo.
     pub fn attach(&mut self, req: ReqId) {
+        if self.export == ExportPhase::Exporting(None) {
+            self.export = ExportPhase::Exporting(Some(req));
+            return;
+        }
         if let Some(flight) = &mut self.in_flight {
             flight.req = Some(req);
         }
@@ -573,7 +661,13 @@ impl ProjectSessionRes {
         for_leave: bool,
     ) -> Option<StoreRequest> {
         let id = self.id?;
-        self.in_flight = Some(InFlight { req: None, document: document.clone(), view, for_leave });
+        self.in_flight = Some(InFlight {
+            req: None,
+            document: document.clone(),
+            view,
+            for_leave,
+            for_export: false,
+        });
         Some(StoreRequest::Save {
             id,
             document: Box::new(document.clone()),
@@ -582,6 +676,21 @@ impl ProjectSessionRes {
             thumb,
         })
     }
+}
+
+/// Lo que Windows no admite en un nombre de archivo (y es mala idea en cualquier SO).
+const INVALID_FILE_CHARS: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+
+/// El nombre de archivo para exportar un proyecto.
+pub fn export_file_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| if c.is_control() || INVALID_FILE_CHARS.contains(&c) { '_' } else { c })
+        .collect();
+    let cleaned = cleaned.trim();
+    // Solo puntos (o nada) no es un nombre de archivo utilizable.
+    let base = if cleaned.chars().all(|c| c == '.') { "proyecto" } else { cleaned };
+    format!("{base}.origami")
 }
 
 /// La vista del editor tal como viaja en el `.origami`.
@@ -644,10 +753,55 @@ pub struct ProjectHeaderParams<'w> {
 }
 
 impl ProjectHeaderParams<'_> {
+    /// ¿Hay un proyecto del almacén abierto? Decide qué ofrece el menú Archivo.
+    pub fn in_store_mode(&self) -> bool {
+        self.session.is_active()
+    }
+
     /// Pinta el encabezado del proyecto (nada si no hay proyecto abierto).
     pub fn paint(&mut self, ui: &mut egui::Ui) {
         let view = view_prefs(&self.view);
         paint_project_header(ui, &mut self.session, &self.document.0, view);
+    }
+}
+
+/// Un `.origami` listo para entregar al usuario (la ventana de «Guardar como…»
+/// la abre otro sistema, para poder probar este sin diálogos).
+#[derive(Resource, Default, Debug)]
+pub struct ExportReadyRes(pub Option<ExportReady>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportReady {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// «Exportar .origami…»: guarda lo pendiente, pide los bytes del archivo guardado
+/// y los deja listos. Si algo falla, lo dice en la barra de estado.
+pub fn project_export_driver(
+    document: Res<EditorDocumentRes>,
+    view: Res<EditorViewRes>,
+    mut session: ResMut<ProjectSessionRes>,
+    mut ready: ResMut<ExportReadyRes>,
+    status: Option<ResMut<crate::file_io::FileStatusRes>>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    if let Some(mut client) = client {
+        if let Some(request) = session.export_step(&document.0, view_prefs(&view)) {
+            let req = client.submit(request);
+            session.attach(req);
+        }
+    }
+    match session.take_export_result() {
+        Some(Ok(bytes)) => {
+            ready.0 = Some(ExportReady { file_name: export_file_name(session.name()), bytes });
+        }
+        Some(Err(why)) => {
+            if let Some(mut status) = status {
+                status.0 = Some(why);
+            }
+        }
+        None => {}
     }
 }
 
@@ -788,6 +942,11 @@ impl Plugin for ProjectSessionPlugin {
     fn build(&self, app: &mut App) {
         use crate::app_screen::ScreenSet;
         app.init_resource::<ProjectSessionRes>()
+            .init_resource::<ExportReadyRes>()
+            .add_systems(
+                Update,
+                project_export_driver.after(project_session_replies).in_set(ScreenSet::Editor),
+            )
             .add_message::<WindowCloseRequested>()
             .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
             .add_systems(Update, project_back_shortcut.in_set(ScreenSet::Editor))
@@ -2072,5 +2231,150 @@ mod close_tests {
         frame(&mut app, 0.016);
         assert!(exited(&app));
         assert!(app.world_mut().non_send_resource_mut::<StoreClientRes>().drain().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod export_tests {
+    use super::*;
+    use engine::planar::SegmentAssignment;
+    use project_store::{IdSource, RandomIdsForTests};
+
+    fn pid() -> ProjectId {
+        RandomIdsForTests::new(8).new_id()
+    }
+
+    fn fp() -> Fingerprint {
+        Fingerprint::of(b"abierto")
+    }
+
+    fn editado() -> EditorDocument {
+        let mut doc = EditorDocument::default();
+        doc.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        doc
+    }
+
+    fn sesion(writable: bool) -> ProjectSessionRes {
+        ProjectSessionRes::begin(pid(), writable, fp(), EditorDocument::default(), None)
+            .named("Grulla")
+    }
+
+    fn envelope(id: u64, result: Result<StoreReply, StoreError>) -> StoreEnvelope {
+        StoreEnvelope { id: ReqId(id), result }
+    }
+
+    fn saved_ok(s: &ProjectSessionRes) -> Result<StoreReply, StoreError> {
+        let meta = project_store::ProjectMeta {
+            id: s.id().unwrap(),
+            name: project_store::ProjectName::parse("Grulla").unwrap(),
+            created_at: project_store::UtcMillis(0),
+            modified_at: project_store::UtcMillis(0),
+            trashed_at: None,
+            format_version: 1,
+            revision: 1,
+        };
+        Ok(StoreReply::Saved(project_store::Saved {
+            fingerprint: Fingerprint::of(b"guardado"),
+            meta,
+            cache_stale: false,
+        }))
+    }
+
+    /// PM-EXP-1: con cambios sin guardar, exportar FUERZA el guardado y solo
+    /// entonces pide los bytes guardados.
+    #[test]
+    fn exportar_con_cambios_guarda_primero_y_luego_pide_el_export() {
+        let mut s = sesion(true);
+        let doc = editado();
+        s.request_export();
+        let Some(StoreRequest::Save { thumb, .. }) = s.export_step(&doc, None) else {
+            panic!("debio guardar antes de exportar")
+        };
+        assert_eq!(thumb, ThumbPolicy::Skip);
+        s.attach(ReqId(7));
+        // Mientras guarda, no pide nada más.
+        assert_eq!(s.export_step(&doc, None), None);
+        let ok = saved_ok(&s);
+        assert!(s.on_reply(&envelope(7, ok)));
+        let Some(StoreRequest::Export { id }) = s.export_step(&doc, None) else {
+            panic!("debio pedir el export tras guardar")
+        };
+        assert_eq!(Some(id), s.id());
+        s.attach(ReqId(8));
+        assert!(s.take_export_result().is_none(), "aun no ha llegado");
+        s.on_reply(&envelope(8, Ok(StoreReply::Exported(b"bytes".to_vec()))));
+        assert_eq!(s.take_export_result(), Some(Ok(b"bytes".to_vec())));
+        assert_eq!(s.take_export_result(), None, "se entrega una sola vez");
+        assert_eq!(s.export_step(&doc, None), None, "vuelve a reposo");
+    }
+
+    #[test]
+    fn exportar_sin_cambios_no_guarda_y_pide_el_export_directo() {
+        let mut s = sesion(true);
+        let doc = EditorDocument::default();
+        s.request_export();
+        assert!(matches!(s.export_step(&doc, None), Some(StoreRequest::Export { .. })));
+    }
+
+    /// Si el guardado forzado falla NO se exporta lo antiguo como si fuera lo actual.
+    #[test]
+    fn si_el_guardado_forzado_falla_no_se_exporta_y_se_dice_por_que() {
+        let mut s = sesion(true);
+        let doc = editado();
+        s.request_export();
+        let Some(StoreRequest::Save { .. }) = s.export_step(&doc, None) else { panic!("Save") };
+        s.attach(ReqId(7));
+        s.on_reply(&envelope(7, Err(StoreError::QuotaExceeded)));
+        let Some(Err(motivo)) = s.take_export_result() else { panic!("debio fallar") };
+        assert!(motivo.contains("guardar"), "{motivo}");
+        assert_eq!(s.export_step(&doc, None), None, "no se pide el export");
+    }
+
+    #[test]
+    fn en_solo_lectura_exporta_lo_guardado_sin_intentar_guardar() {
+        let mut s = sesion(false);
+        let doc = editado();
+        s.request_export();
+        assert!(matches!(s.export_step(&doc, None), Some(StoreRequest::Export { .. })));
+    }
+
+    #[test]
+    fn con_un_guardado_en_vuelo_espera_su_respuesta() {
+        let mut s = sesion(true);
+        let doc = editado();
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &doc, None).is_some());
+        s.attach(ReqId(3));
+        s.request_export();
+        assert_eq!(s.export_step(&doc, None), None);
+    }
+
+    #[test]
+    fn sin_proyecto_no_hay_nada_que_exportar() {
+        let mut s = ProjectSessionRes::default();
+        s.request_export();
+        assert_eq!(s.export_step(&EditorDocument::default(), None), None);
+    }
+
+    #[test]
+    fn un_error_del_export_llega_como_texto() {
+        let mut s = sesion(true);
+        let doc = EditorDocument::default();
+        s.request_export();
+        s.export_step(&doc, None);
+        s.attach(ReqId(9));
+        s.on_reply(&envelope(9, Err(StoreError::NotFound)));
+        assert!(matches!(s.take_export_result(), Some(Err(_))));
+    }
+
+    #[test]
+    fn nombres_de_archivo_saneados() {
+        assert_eq!(export_file_name("Grulla"), "Grulla.origami");
+        assert_eq!(export_file_name("a/b\\c:d*e?f\"g<h>i|j"), "a_b_c_d_e_f_g_h_i_j.origami");
+        assert_eq!(export_file_name("  Mi grulla  "), "Mi grulla.origami");
+        assert_eq!(export_file_name("   "), "proyecto.origami");
+        assert_eq!(export_file_name(""), "proyecto.origami");
+        assert_eq!(export_file_name("ñandú"), "ñandú.origami");
+        assert_eq!(export_file_name("con\u{7}control"), "con_control.origami");
+        assert_eq!(export_file_name("..."), "proyecto.origami", "solo puntos no es un nombre");
     }
 }

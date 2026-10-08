@@ -54,6 +54,8 @@ pub enum FileAction {
     NewProjectCancel,
     OpenProject,
     SaveProject,
+    /// Sacar el proyecto abierto a un `.origami` (guarda antes lo pendiente).
+    ExportProject,
     // Sustituye al antiguo `ImportFold` (Fase 5, Front E): una ÚNICA entrada
     // para patrones de la comunidad — el formato exacto (FOLD o `.cp` de
     // ORIPA) lo decide `sniff_format` por el CONTENIDO, nunca por la
@@ -468,6 +470,10 @@ pub fn handle_file_actions(
         }
         FileAction::NewProjectCancel => confirm.0 = false,
         FileAction::NewProjectDiscard | FileAction::NewProjectExportThenStart => {}
+        FileAction::ExportProject => match project.as_mut().filter(|p| p.is_active()) {
+            Some(project) => project.request_export(),
+            None => done(&mut status, "no hay ningún proyecto abierto que exportar"),
+        },
         FileAction::SaveProject => {
             let json = project_json(&document, &view);
             match platform::save_text("proyecto.origami", "origami", &json) {
@@ -573,6 +579,22 @@ pub fn handle_file_actions(
             }
         }
     }
+}
+
+/// Entrega al usuario el `.origami` que dejó listo «Exportar .origami…»: en escritorio
+/// el «Guardar como…» propio de una acción explícita, en la web una descarga.
+pub fn export_dialog(
+    mut ready: ResMut<crate::project_session::ExportReadyRes>,
+    mut status: ResMut<FileStatusRes>,
+) {
+    let Some(export) = ready.0.take() else { return };
+    status.0 =
+        match platform::save_bytes(&export.file_name, "origami", "application/json", &export.bytes)
+        {
+            Ok(true) => Some("proyecto exportado".to_string()),
+            Ok(false) => None,
+            Err(e) => Some(format!("no se pudo exportar: {e}")),
+        };
 }
 
 /// Formato de un patrón detectado por el CONTENIDO (Fase 5, Front E,

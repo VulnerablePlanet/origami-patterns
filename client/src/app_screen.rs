@@ -592,9 +592,9 @@ mod tests {
             let ids: Vec<_> = c
                 .drain()
                 .into_iter()
-                .map(|e| match e.result {
-                    Ok(StoreReply::Created(m)) => m.id,
-                    other => panic!("Created, no {other:?}"),
+                .filter_map(|e| match e.result {
+                    Ok(StoreReply::Created(m)) => Some(m.id),
+                    _ => None,
                 })
                 .collect();
             block_on(c.inline_store().unwrap().save(
@@ -658,9 +658,16 @@ mod tests {
         let a = {
             let mut c = almacen(app);
             c.submit(StoreRequest::Create { name: Some("A".into()) });
-            let Ok(StoreReply::Created(meta)) = c.drain().remove(0).result else {
-                panic!("Created")
-            };
+            // Entre las respuestas pueden colarse la lista y la sesión que la pantalla
+            // pidió al entrar (el orden entre sistemas de un mismo fotograma no está fijado).
+            let meta = c
+                .drain()
+                .into_iter()
+                .find_map(|e| match e.result {
+                    Ok(StoreReply::Created(m)) => Some(m),
+                    _ => None,
+                })
+                .expect("Created");
             block_on(c.inline_store().unwrap().save(
                 meta.id,
                 &guardado,
@@ -837,5 +844,73 @@ mod tests {
         avanzar(&mut app, 3);
         assert!(app.world().resource::<NewProjectConfirmRes>().0, "pregunta antes de descartar");
         assert_eq!(app.world().resource::<EditorDocumentRes>().0, doc, "no descarta");
+    }
+
+    // ---- «Exportar .origami…» de extremo a extremo (T14.6) ----
+
+    use crate::project_session::{ExportReady, ExportReadyRes};
+
+    /// PM-EXP-1: exportar desde el editor con cambios sin guardar FUERZA el
+    /// guardado y entrega exactamente los bytes del archivo guardado.
+    #[test]
+    fn exportar_con_cambios_sin_guardar_fuerza_el_guardado_y_entrega_el_archivo() {
+        let mut app = app_editando();
+        app.init_resource::<ExportReadyRes>();
+        let (a, editado) = editando_a(&mut app);
+        assert_ne!(en_disco(&app, a), editado, "partimos de un cambio sin guardar");
+        app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::ExportProject);
+        avanzar(&mut app, 20);
+
+        assert_eq!(en_disco(&app, a), editado, "se guardó antes de exportar");
+        let ExportReady { file_name, bytes } =
+            app.world().resource::<ExportReadyRes>().0.clone().expect("hay export listo");
+        assert_eq!(file_name, "A.origami");
+        let en_el_almacen = {
+            let mut c = almacen(&mut app);
+            c.submit(StoreRequest::Export { id: a });
+            let Ok(StoreReply::Exported(b)) = c.drain().pop().unwrap().result else {
+                panic!("Exported")
+            };
+            b
+        };
+        assert_eq!(bytes, en_el_almacen, "byte a byte lo que hay guardado");
+    }
+
+    /// Si el guardado forzado falla, no se entrega un archivo viejo como si fuera
+    /// lo actual: se avisa.
+    #[test]
+    fn exportar_con_el_guardado_fallido_no_entrega_nada_y_avisa() {
+        let mut app = app_editando();
+        app.init_resource::<ExportReadyRes>();
+        let (_a, _) = editando_a(&mut app);
+        almacen(&mut app).inline_store().unwrap().vfs().inject(
+            Op::Write,
+            "project.origami",
+            Fault::Quota,
+            None,
+        );
+        app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::ExportProject);
+        avanzar(&mut app, 20);
+        assert!(app.world().resource::<ExportReadyRes>().0.is_none());
+        let aviso = app.world().resource::<FileStatusRes>().0.clone().unwrap_or_default();
+        assert!(aviso.contains("No se pudo guardar"), "{aviso}");
+    }
+
+    /// Sin proyecto abierto no hay nada que exportar y se dice.
+    #[test]
+    fn exportar_sin_proyecto_abierto_avisa() {
+        let mut app = app_editando();
+        app.init_resource::<ExportReadyRes>();
+        request(&mut app, Transition::OpenProject(ids().0));
+        app.update();
+        app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::ExportProject);
+        avanzar(&mut app, 3);
+        assert!(app
+            .world()
+            .resource::<FileStatusRes>()
+            .0
+            .as_deref()
+            .unwrap_or("")
+            .contains("ningún"));
     }
 }

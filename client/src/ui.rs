@@ -295,6 +295,37 @@ fn export_menu(
     });
 }
 
+/// Una entrada del menú Archivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMenuEntry {
+    Item(&'static str, crate::file_io::FileAction),
+    Separator,
+}
+
+/// Las entradas de la parte de PROYECTO del menú Archivo (los exports de patrón
+/// con perfil van aparte, debajo).
+///
+/// Con un proyecto del almacén abierto, «Abrir proyecto…» y «Guardar proyecto…»
+/// desaparecen: abrir es la pantalla de proyectos y guardar es implícito.
+/// «Exportar .origami…» es la acción EXPLÍCITA de sacar una copia a un archivo.
+/// Sin proyecto del almacén (la web hasta F5) el menú es el de siempre.
+pub fn file_menu_entries(store_mode: bool) -> Vec<FileMenuEntry> {
+    use crate::file_io::FileAction;
+    use FileMenuEntry::{Item, Separator};
+    let mut entries = vec![Item("Nuevo proyecto", FileAction::NewProject)];
+    if store_mode {
+        entries.push(Item("Exportar .origami…", FileAction::ExportProject));
+    } else {
+        entries.push(Item("Abrir proyecto…", FileAction::OpenProject));
+        entries.push(Item("Guardar proyecto…", FileAction::SaveProject));
+    }
+    entries.push(Separator);
+    entries.push(Item("Importar patrón…", FileAction::ImportPattern));
+    entries.push(Item("Pegar patrón…", FileAction::PastePattern));
+    entries.push(Item("Exportar FOLD…", FileAction::ExportFold));
+    entries
+}
+
 #[allow(clippy::too_many_arguments)]
 fn top_bar(
     ctx: &egui::Context,
@@ -309,6 +340,7 @@ fn top_bar(
     use crate::file_io::FileAction;
     let generate_enabled =
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
+    let store_mode = project.in_store_mode();
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             // «‹ Proyectos» y el estado del guardado: solo con un proyecto abierto.
@@ -333,13 +365,14 @@ fn top_bar(
                             ui.close();
                         }
                     };
-                    item(ui, "Nuevo proyecto", FileAction::NewProject);
-                    item(ui, "Abrir proyecto…", FileAction::OpenProject);
-                    item(ui, "Guardar proyecto…", FileAction::SaveProject);
-                    ui.separator();
-                    item(ui, "Importar patrón…", FileAction::ImportPattern);
-                    item(ui, "Pegar patrón…", FileAction::PastePattern);
-                    item(ui, "Exportar FOLD…", FileAction::ExportFold);
+                    for entry in file_menu_entries(store_mode) {
+                        match entry {
+                            FileMenuEntry::Item(label, action) => item(ui, label, action),
+                            FileMenuEntry::Separator => {
+                                ui.separator();
+                            }
+                        }
+                    }
                 }
                 ui.separator();
                 // Los tres exports del PATRÓN piden perfil, porque el convenio
@@ -594,6 +627,86 @@ mod feedback_note_tests {
     fn states_without_text_reserve_no_row() {
         for f in [BuildFeedback::Idle, BuildFeedback::Built, BuildFeedback::Computing] {
             assert!(feedback_note(&f).is_none());
+        }
+    }
+
+    // ---- Menú Archivo (T14.6) ----
+
+    fn acciones(entries: &[FileMenuEntry]) -> Vec<crate::file_io::FileAction> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                FileMenuEntry::Item(_, a) => Some(*a),
+                FileMenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    fn etiquetas(entries: &[FileMenuEntry]) -> Vec<&'static str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                FileMenuEntry::Item(l, _) => Some(*l),
+                FileMenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    /// PM-IMP-1 / PM-EXP-1: con proyecto del almacén, «Abrir proyecto…» y «Guardar
+    /// proyecto…» desaparecen y aparece «Exportar .origami…».
+    #[test]
+    fn con_proyecto_del_almacen_el_menu_no_ofrece_abrir_ni_guardar_proyecto() {
+        use crate::file_io::FileAction;
+        let entradas = file_menu_entries(true);
+        let acc = acciones(&entradas);
+        assert!(!acc.contains(&FileAction::OpenProject));
+        assert!(!acc.contains(&FileAction::SaveProject));
+        assert!(acc.contains(&FileAction::ExportProject));
+        assert!(acc.contains(&FileAction::NewProject));
+        let l = etiquetas(&entradas);
+        assert!(l.contains(&"Nuevo proyecto") && l.contains(&"Exportar .origami…"), "{l:?}");
+        assert!(!l.contains(&"Abrir proyecto…") && !l.contains(&"Guardar proyecto…"));
+    }
+
+    /// Los imports de patrón y el export FOLD siguen en los dos menús.
+    #[test]
+    fn importar_pegar_y_exportar_fold_siguen_en_los_dos_menus() {
+        use crate::file_io::FileAction;
+        for store_mode in [true, false] {
+            let acc = acciones(&file_menu_entries(store_mode));
+            for esperada in
+                [FileAction::ImportPattern, FileAction::PastePattern, FileAction::ExportFold]
+            {
+                assert!(acc.contains(&esperada), "{esperada:?} (store_mode={store_mode})");
+            }
+        }
+    }
+
+    /// Sin proyecto del almacén (la web hasta F5) el menú es el de siempre.
+    #[test]
+    fn sin_proyecto_del_almacen_el_menu_conserva_abrir_y_guardar() {
+        use crate::file_io::FileAction;
+        let acc = acciones(&file_menu_entries(false));
+        assert!(acc.contains(&FileAction::OpenProject) && acc.contains(&FileAction::SaveProject));
+        assert!(!acc.contains(&FileAction::ExportProject));
+    }
+
+    /// Ninguna entrada de proyecto es un diálogo: son acciones pendientes que
+    /// ejecuta `handle_file_actions` (el camino feliz no pregunta nada).
+    #[test]
+    fn cada_entrada_de_proyecto_es_una_accion_sin_dialogo_propio() {
+        use crate::file_io::FileAction;
+        for store_mode in [true, false] {
+            for entry in file_menu_entries(store_mode) {
+                if let FileMenuEntry::Item(_, action) = entry {
+                    assert!(!matches!(
+                        action,
+                        FileAction::NewProjectDiscard
+                            | FileAction::NewProjectExportThenStart
+                            | FileAction::NewProjectCancel
+                    ));
+                }
+            }
         }
     }
 }
