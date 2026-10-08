@@ -59,6 +59,7 @@ pub mod projects_startup;
 pub mod projects_ui;
 pub mod projects_view;
 pub mod selection;
+pub mod toasts;
 pub mod ui;
 pub mod ui_panel;
 pub mod view_transition;
