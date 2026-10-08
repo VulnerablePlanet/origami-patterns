@@ -283,7 +283,10 @@ fn paint_card(
         rect.min + egui::vec2(8.0, 8.0),
         egui::vec2(CARD_WIDTH - 16.0, THUMB_HEIGHT),
     );
-    paint_thumb(painter, thumb_rect, thumb);
+    match &card.damaged {
+        Some(reason) => paint_damaged_body(painter, thumb_rect, reason),
+        None => paint_thumb(painter, thumb_rect, thumb),
+    }
     let name_rect = egui::Rect::from_min_size(
         rect.min + egui::vec2(8.0, THUMB_HEIGHT + 14.0),
         egui::vec2(CARD_WIDTH - 16.0, 20.0),
@@ -323,6 +326,37 @@ fn paint_card(
     ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
         ui.menu_button("⋯", |ui| card_menu(ui, card, out)).response.on_hover_text("Más acciones");
     });
+    // Un proyecto dañado no se abre: su fila ofrece lo único que tiene sentido hacer.
+    if card.damaged.is_some() {
+        let rows = egui::Rect::from_min_size(
+            rect.min + egui::vec2(8.0, THUMB_HEIGHT - 18.0),
+            egui::vec2(CARD_WIDTH - 16.0, 24.0),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
+            ui.horizontal(|ui| {
+                for action in card.row_actions() {
+                    if ui.small_button(action.label()).clicked() {
+                        out.push(match action {
+                            RowAction::ExportRaw => Intent::Export(card.id),
+                            RowAction::Delete => Intent::Delete(card.id),
+                        });
+                    }
+                }
+            });
+        });
+    }
+}
+
+/// El hueco de la miniatura de un proyecto dañado: el error, a la vista y sin diálogo.
+fn paint_damaged_body(painter: &egui::Painter, area: egui::Rect, reason: &str) {
+    painter.rect_filled(area, 4.0, egui::Color32::from_rgb(60, 30, 30));
+    let galley = painter.layout(
+        format!("No se puede abrir: {reason}"),
+        egui::FontId::proportional(12.0),
+        ERROR,
+        area.width() - 12.0,
+    );
+    painter.with_clip_rect(area).galley(area.min + egui::vec2(6.0, 4.0), galley, ERROR);
 }
 
 /// El hueco de la miniatura: la imagen ajustada, o un papel mientras no hay.
@@ -863,5 +897,26 @@ mod tests {
         let intents = state.take_intents();
         assert!(intents.contains(&Intent::BeginRename(id)), "{intents:?}");
         assert!(!intents.contains(&Intent::Open(id)), "no abre al renombrar: {intents:?}");
+    }
+
+    /// T17.3: los botones de la fila dañada hacen lo que dicen (y no abren la tarjeta).
+    #[test]
+    fn los_botones_de_la_fila_danada_piden_exportar_y_eliminar_sin_abrir() {
+        use super::super::tests_danado::danado;
+        for (boton, esperado) in [("Exportar bruto", true), ("Eliminar", false)] {
+            let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+            let id = danado(&mut c);
+            listed(&mut state, &mut c);
+            let ctx = egui::Context::default();
+            frame_en(&ctx, &mut state, 0.0, vec![]);
+            let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+            let pos = posicion_de(&full.shapes, boton);
+            frame_en(&ctx, &mut state, 0.2, pulsar(pos));
+            frame_en(&ctx, &mut state, 0.3, vec![]);
+            let intents = state.take_intents();
+            let pedido = if esperado { Intent::Export(id) } else { Intent::Delete(id) };
+            assert!(intents.contains(&pedido), "{boton}: {intents:?}");
+            assert!(!intents.contains(&Intent::Open(id)), "{boton} no abre: {intents:?}");
+        }
     }
 }

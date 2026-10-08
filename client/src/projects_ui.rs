@@ -94,6 +94,35 @@ pub struct Card {
     pub renaming: bool,
 }
 
+/// Lo que se ofrece EN LA FILA de un proyecto dañado (T17.3), en lugar de abrirlo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowAction {
+    /// Sacar los bytes tal cual están, para intentar rescatarlos a mano.
+    ExportRaw,
+    Delete,
+}
+
+impl RowAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            RowAction::ExportRaw => "Exportar bruto",
+            RowAction::Delete => "Eliminar",
+        }
+    }
+}
+
+impl Card {
+    /// Las acciones de la fila de una tarjeta DAÑADA; vacío si está sana (sus acciones
+    /// son las del menú «⋯»).
+    pub fn row_actions(&self) -> Vec<RowAction> {
+        if self.damaged.is_some() {
+            vec![RowAction::ExportRaw, RowAction::Delete]
+        } else {
+            Vec::new()
+        }
+    }
+}
+
 /// La carpeta de proyectos no se puede usar: la pantalla no enseña la lista, enseña
 /// esto. NUNCA se crea otra carpeta en silencio (PM-LOC-4).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1318,6 +1347,9 @@ mod tests_rename;
 
 #[cfg(test)]
 mod tests_orden;
+
+#[cfg(test)]
+mod tests_danado;
 
 #[cfg(test)]
 mod tests_thumbs;
