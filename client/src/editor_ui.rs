@@ -275,6 +275,13 @@ pub enum EditorTool {
 #[derive(Resource, Default)]
 pub struct EditorToolRes(pub EditorTool);
 
+/// ¿Pasar a `new` vacía la selección? Lista EXPLÍCITA de las herramientas que
+/// crean geometría. No es «cualquier cambio»: las de navegación (la Mano) y
+/// Seleccionar la conservan.
+fn tool_clears_selection(new: EditorTool) -> bool {
+    matches!(new, EditorTool::Draw | EditorTool::Axiom)
+}
+
 /// Radio de PICK de un nodo del árbol, en fracción del lado del papel: el mismo
 /// criterio proporcional que el resto del editor, para que el agarre no cambie
 /// de tamaño aparente al cambiar el tamaño de la hoja.
@@ -444,6 +451,17 @@ fn leave_editor_for_viewer(
     stage.0.to_viewer();
     draw_gesture.0 = None;
     if transition.0.target() == ViewMode::TwoD {
+        transition.0.toggle();
+    }
+}
+
+/// Lleva al editor 2D (fase Patrón) desde donde se esté: el MISMO camino para
+/// «Editar patrón actual» y para todo lo que TRAE un patrón nuevo al editor
+/// (importar, abrir proyecto). Si se estaba en el visor 3D, lanza la transición
+/// hacia 2D; si ya se estaba en 2D, la deja quieta (no hay viaje que hacer).
+pub(crate) fn enter_pattern_editor(stage: &mut EditorStageRes, transition: &mut ViewTransitionRes) {
+    stage.0.go(DesignStage::Pattern);
+    if transition.0.target() == ViewMode::ThreeD {
         transition.0.toggle();
     }
 }
@@ -1093,10 +1111,7 @@ pub fn edit_current_pattern(
                 &mut feedback,
             );
             // Traer un patrón al editor es, por definición, ir a AJUSTARLO.
-            stage.0.go(DesignStage::Pattern);
-            if transition.0.target() == ViewMode::ThreeD {
-                transition.0.toggle();
-            }
+            enter_pattern_editor(&mut stage, &mut transition);
         }
         Err(err) => {
             // `ImportError` no implementa `Display` (es un enum estructural del
@@ -1513,6 +1528,7 @@ pub fn editor_tool_switch(
     mut select_gesture: ResMut<EditorSelectGestureRes>,
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut axiom: ResMut<EditorAxiomToolRes>,
+    mut selection: ResMut<EditorSelectionRes>,
 ) {
     let mut requested: Option<EditorTool> = None;
     for msg in actions.read() {
@@ -1570,6 +1586,15 @@ pub fn editor_tool_switch(
     }
     if let Some(t) = requested {
         if t != tool.0 {
+            // La selección se vacía (con su hover) solo al pasar a una herramienta
+            // que CREA geometría (ver `tool_clears_selection`): con ella activa el
+            // trazo seguiría marcado sin que nada pudiera actuar sobre él. La
+            // MANO (navegación, cuando exista) conserva la selección A PROPÓSITO:
+            // mover la vista no cambia lo seleccionado (criterio Figma/ORIPA).
+            if tool_clears_selection(t) {
+                selection.0.clear();
+                selection.0.set_hover(None);
+            }
             tool.0 = t;
             draw_gesture.0 = None;
             select_gesture.0 = None;
@@ -3088,5 +3113,89 @@ mod warning_tests {
     fn other_reasons_open_no_dialog() {
         let r = report(vec![blocker(7, 1.0, 1.0, 2)]);
         assert!(physics_rejection(&r, PhysicsReason::Requested).is_none());
+    }
+}
+
+/// La selección es de la herramienta Seleccionar: al salir de ella se vacía.
+#[cfg(test)]
+mod tool_switch_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Editor en la herramienta `tool` con un trazo seleccionado (y otro bajo
+    /// el cursor).
+    fn world(tool: EditorTool) -> World {
+        let mut world = World::new();
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorModeRes(true));
+        world.insert_resource(EditorToolRes(tool));
+        world.init_resource::<EditorPenRes>();
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorSelectGestureRes>();
+        world.init_resource::<EditorContextMenuRes>();
+        world.init_resource::<EditorAxiomToolRes>();
+        let mut selection = EditorSelectionRes::default();
+        selection.0.select_exact(&[1]);
+        selection.0.set_hover(Some(2));
+        world.insert_resource(selection);
+        world
+    }
+
+    fn press(world: &mut World, key: KeyCode) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        world.run_system_once(editor_tool_switch).unwrap();
+    }
+
+    fn vacia(world: &World) -> bool {
+        let s = &world.resource::<EditorSelectionRes>().0;
+        s.is_empty() && s.hovered().is_none()
+    }
+
+    /// GARANTIZA: Seleccionar → Dibujar (tecla D) deja la selección vacía.
+    #[test]
+    fn pasar_de_seleccionar_a_dibujar_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyD);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: elegir pluma (V) activa Dibujar y también vacía la selección.
+    #[test]
+    fn elegir_pluma_desde_seleccionar_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyV);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: Seleccionar → Axioma (tecla A) vacía la selección: el
+    /// axioma trabaja con rectas y no debe dejar un trazo resaltado de antes.
+    #[test]
+    fn pasar_de_seleccionar_a_axioma_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyA);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Axiom);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: quedarse en Seleccionar (S estando ya en ella) NO toca la
+    /// selección: borrar, reasignar y mover dependen de ella.
+    #[test]
+    fn pulsar_s_estando_en_seleccionar_conserva_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyS);
+        assert_eq!(world.resource::<EditorSelectionRes>().0.selected(), &[1]);
+    }
+
+    /// GARANTIZA la REGLA: solo las herramientas que CREAN geometría (Dibujar,
+    /// Axioma) vaciaban la selección; Seleccionar la conserva. Una herramienta de
+    /// navegación (la Mano, cuando exista) no debe añadirse a esta lista.
+    #[test]
+    fn solo_las_herramientas_que_crean_geometria_vacian_la_seleccion() {
+        assert!(tool_clears_selection(EditorTool::Draw));
+        assert!(tool_clears_selection(EditorTool::Axiom));
+        assert!(!tool_clears_selection(EditorTool::Select));
     }
 }
