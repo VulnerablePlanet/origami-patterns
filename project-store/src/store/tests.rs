@@ -1,0 +1,320 @@
+//! Tests de `DirStore` sobre `MemVfs`: la batería de contrato (un test por
+//! escenario) y lo que SOLO se puede comprobar con la inyección de fallos y los
+//! contadores de `MemVfs`.
+
+use super::*;
+use crate::block_on::block_on;
+use crate::contract::{self, new_store, random_document, rich_document, T0};
+use crate::error::VfsError;
+use crate::mem_vfs::{Fault, MemVfs, Op};
+use crate::vpath::VPath;
+use std::future::Future;
+
+fn run<T>(f: impl Future<Output = T>) -> T {
+    block_on(f).expect("MemVfs resuelve al instante")
+}
+
+fn path(id: ProjectId, name: &str) -> VPath {
+    VPath::root().join(&id.as_dir_name()).unwrap().join(name).unwrap()
+}
+
+// ------------------------------------------------- contrato sobre MemVfs
+
+macro_rules! contract_tests {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[test]
+            fn $name() {
+                run(contract::$name(MemVfs::new()));
+            }
+        )*
+    };
+}
+
+contract_tests!(
+    create_and_untitled_numbering,
+    untitled_numbering_counts_the_trash,
+    create_with_explicit_names,
+    list_is_most_recent_first,
+    list_ignores_what_is_not_a_project,
+    list_rebuilds_a_missing_meta,
+    rebuilt_projects_without_a_useful_name_are_recovered,
+    list_rebuilds_a_foreign_or_future_meta,
+    damaged_origami_is_listed_not_fatal,
+    missing_thumbnail_never_blocks,
+    save_and_open_roundtrip,
+    save_and_open_keeps_every_f64_bit,
+    save_rejects_missing_and_trashed,
+    save_with_a_stale_fingerprint_conflicts,
+    the_origami_carries_the_stores_name,
+    rename_keeps_modified_at_and_validates,
+    export_returns_the_stored_bytes,
+    import_creates_a_new_project,
+    import_of_invalid_files_leaves_no_residue,
+    import_over_the_limit_is_too_large,
+    thumbnails_respect_the_size_caps,
+);
+
+// ------------------------------------------------ solo con MemVfs: lecturas
+
+/// PS-CT-1: con `meta.json` válido, `list` es O(N) lecturas de `meta.json` y NO
+/// abre ningún `.origami` ni miniatura.
+#[test]
+fn list_with_valid_meta_never_opens_the_origami_files() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        for _ in 0..5 {
+            store.create(None).await.unwrap();
+        }
+        store.vfs().reset_read_counts();
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.len(), 5);
+        assert_eq!(store.vfs().read_count("project.origami"), 0, "ningún .origami abierto");
+        assert_eq!(store.vfs().read_count("thumb.png"), 0);
+        assert_eq!(store.vfs().read_count("meta.json"), 5, "una lectura de meta por proyecto");
+    });
+}
+
+/// Un `.origami` con `meta.json` válido SÍ se abre cuando hace falta reconstruir.
+#[test]
+fn list_opens_the_origami_only_to_rebuild() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let a = store.create(None).await.unwrap();
+        store.create(None).await.unwrap();
+        store.vfs().remove_file(&path(a.id, META_FILE)).await.unwrap();
+        store.vfs().reset_read_counts();
+        store.list().await.unwrap();
+        assert_eq!(store.vfs().read_count("project.origami"), 1, "solo el que perdió el meta");
+    });
+}
+
+/// Un fallo de E/S en un proyecto concreto no tumba `list`: aparece «dañado».
+#[test]
+fn an_io_error_on_one_project_does_not_fail_the_list() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let ok = store.create(Some("Sano")).await.unwrap();
+        let mal = store.create(Some("Enfermo")).await.unwrap();
+        store.vfs().remove_file(&path(mal.id, META_FILE)).await.unwrap();
+        store.vfs().inject(
+            Op::Read,
+            &format!("{}/project.origami", mal.id.as_dir_name()),
+            Fault::Io("sector defectuoso".into()),
+            None,
+        );
+        let listed = store.list().await.expect("la lista no falla");
+        assert_eq!(listed.len(), 2);
+        let p = listed.iter().find(|p| p.meta.id == mal.id).unwrap();
+        assert!(matches!(&p.health, Health::Damaged(r) if r.contains("sector defectuoso")));
+        assert_eq!(listed.iter().find(|p| p.meta.id == ok.id).unwrap().health, Health::Ok);
+    });
+}
+
+// ------------------------------------------- T4.4: escritura interrumpida
+
+/// PS-ATOM-1: un corte a mitad de escribir (`.tmp` truncado) o justo antes del
+/// rename deja la ÚLTIMA versión íntegra; `init` barre el `.tmp` huérfano.
+#[test]
+fn an_interrupted_write_leaves_the_last_intact_version() {
+    for fault in [Fault::TruncatedWrite { after_bytes: 50 }, Fault::BeforeRename] {
+        run(async {
+            let (store, clock) = new_store(MemVfs::new()).await;
+            let m = store.create(Some("Cruz")).await.unwrap();
+            let v1 = rich_document();
+            clock.0.advance(1_000);
+            let s1 = store.save(m.id, &v1, None, None, ThumbPolicy::Skip).await.unwrap();
+
+            store.vfs().inject(Op::Write, "project.origami", fault.clone(), Some(1));
+            clock.0.advance(1_000);
+            let v2 = random_document(3, 20);
+            let err = store.save(m.id, &v2, None, Some(s1.fingerprint), ThumbPolicy::Skip).await;
+            assert!(matches!(err, Err(StoreError::Io(_))), "{fault:?}: {err:?}");
+
+            let opened = store.open(m.id).await.expect("open devuelve la última versión íntegra");
+            assert_eq!(opened.file.document, v1, "{fault:?}");
+            assert_eq!(opened.fingerprint, s1.fingerprint);
+            assert_eq!(store.list().await.unwrap()[0].meta.revision, 1, "meta sin tocar");
+            assert!(store.vfs().file_keys().iter().any(|k| k.ends_with(".tmp")), "queda un .tmp");
+
+            // El huérfano se barre en `init`.
+            let report = store.init().await.unwrap();
+            assert_eq!(report.swept_tmp, 1, "{fault:?}");
+            assert!(!store.vfs().file_keys().iter().any(|k| k.ends_with(".tmp")));
+
+            // Y se puede seguir guardando con la misma huella (nada cambió).
+            let s2 = store.save(m.id, &v2, None, Some(s1.fingerprint), ThumbPolicy::Skip).await;
+            assert_eq!(store.open(m.id).await.unwrap().file.document, v2);
+            assert_eq!(s2.unwrap().meta.revision, 2);
+        });
+    }
+}
+
+/// El `save` siguiente también barre los `.tmp` de SU carpeta.
+#[test]
+fn the_next_save_sweeps_orphan_tmp_files() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(None).await.unwrap();
+        store.vfs().inject(Op::Write, "project.origami", Fault::BeforeRename, Some(1));
+        assert!(store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.is_err());
+        assert!(store.vfs().file_keys().iter().any(|k| k.ends_with(".tmp")));
+        store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+        assert!(!store.vfs().file_keys().iter().any(|k| k.ends_with(".tmp")));
+    });
+}
+
+/// INV-3 / PS-ATOM-1: disco lleno ⇒ `QuotaExceeded` y el `.origami` previo intacto.
+#[test]
+fn a_full_disk_keeps_the_previous_origami() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(None).await.unwrap();
+        let s1 = store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+        store.vfs().inject(Op::Write, "project.origami", Fault::Quota, Some(1));
+        let err = store.save(m.id, &random_document(1, 3), None, None, ThumbPolicy::Skip).await;
+        assert_eq!(err, Err(StoreError::QuotaExceeded));
+        let opened = store.open(m.id).await.unwrap();
+        assert_eq!(opened.file.document, rich_document());
+        assert_eq!(opened.fingerprint, s1.fingerprint);
+    });
+}
+
+/// PS-CT-3: un fallo en `meta.json` DESPUÉS de escribir el `.origami`: el
+/// documento está guardado, `open` abre y `list` no falla (la caché se atrasa).
+#[test]
+fn a_meta_failure_after_the_origami_still_opens_and_lists() {
+    run(async {
+        let (store, clock) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Cruz")).await.unwrap();
+        store.vfs().inject(Op::Write, "meta.json", Fault::Io("antivirus".into()), Some(1));
+        clock.0.advance(9_000);
+        let doc = rich_document();
+        let saved = store.save(m.id, &doc, None, None, ThumbPolicy::Skip).await.expect("no falla");
+        assert!(saved.cache_stale, "se avisa de que la caché quedó atrás");
+
+        let opened = store.open(m.id).await.unwrap();
+        assert_eq!(opened.file.document, doc, "el documento SÍ se guardó");
+        assert_eq!(opened.fingerprint, saved.fingerprint, "la huella del cliente es la buena");
+        let listed = store.list().await.expect("list no falla");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].meta.modified_at, UtcMillis(T0), "meta.json quedó con la fecha vieja");
+        assert_eq!(listed[0].health, Health::Ok);
+    });
+}
+
+/// PS-CT-3: un corte tras escribir `meta.json` del RENOMBRADO y antes de tocar
+/// el `.origami`: el listado muestra el nombre nuevo y el proyecto abre.
+#[test]
+fn a_rename_without_touching_the_origami_lists_the_new_name_and_opens() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Viejo")).await.unwrap();
+        store.rename(m.id, "Nuevo").await.unwrap();
+        assert_eq!(store.list().await.unwrap()[0].meta.name.as_str(), "Nuevo");
+        let opened = store.open(m.id).await.expect("abre sin error");
+        assert_eq!(opened.file.name, "Viejo", "el .origami aún lleva el nombre viejo…");
+        assert_eq!(opened.meta.name.as_str(), "Nuevo", "…pero el nombre del almacén es el nuevo");
+    });
+}
+
+/// `rename` con el disco fallando devuelve el error y NO cambia el nombre.
+#[test]
+fn a_failed_rename_changes_nothing() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Viejo")).await.unwrap();
+        store.vfs().inject(Op::Write, "meta.json", Fault::Quota, Some(1));
+        assert_eq!(store.rename(m.id, "Nuevo").await, Err(StoreError::QuotaExceeded));
+        assert_eq!(store.list().await.unwrap()[0].meta.name.as_str(), "Viejo");
+    });
+}
+
+// ------------------------------------------- creación e importación atómicas
+
+/// Si crear falla a medias, no queda carpeta (ni `.origami` suelto).
+#[test]
+fn a_failed_create_leaves_no_folder() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        store.vfs().inject(Op::Write, "meta.json", Fault::Quota, Some(1));
+        assert_eq!(store.create(None).await, Err(StoreError::QuotaExceeded));
+        assert!(store.vfs().file_keys().is_empty(), "{:?}", store.vfs().file_keys());
+        assert!(store.vfs().dir_keys().is_empty(), "{:?}", store.vfs().dir_keys());
+        // Y el siguiente crea «Sin título 1» (no quedó nada que cuente).
+        assert_eq!(store.create(None).await.unwrap().name.as_str(), "Sin título 1");
+    });
+}
+
+#[test]
+fn a_failed_import_leaves_no_folder() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let bytes = rich_document_bytes();
+        store.vfs().inject(Op::Write, "project.origami", Fault::Quota, Some(1));
+        assert_eq!(store.import(&bytes, "x").await, Err(StoreError::QuotaExceeded));
+        assert!(store.vfs().dir_keys().is_empty());
+        assert!(store.vfs().file_keys().is_empty());
+    });
+}
+
+fn rich_document_bytes() -> Vec<u8> {
+    save_project("rico", &rich_document(), None).into_bytes()
+}
+
+// --------------------------------------------------------------- varios
+
+/// Un `Vfs` que falla al listar la raíz no hace caer `init`/`list` con pánico.
+#[test]
+fn listing_errors_are_typed() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        store.vfs().inject(Op::ListDir, "", Fault::Permission, Some(1));
+        assert!(matches!(store.list().await, Err(StoreError::Io(_))));
+        assert!(store.list().await.unwrap().is_empty(), "y se recupera");
+    });
+}
+
+/// `thumbnail` de un id sin carpeta da `None`, no error (es una caché).
+#[test]
+fn thumbnail_of_an_unknown_project_is_none() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let id = store.create(None).await.unwrap().id;
+        store.vfs().remove_dir_all(&VPath::root().join(&id.as_dir_name()).unwrap()).await.unwrap();
+        assert_eq!(store.thumbnail(id).await, Ok(None));
+    });
+}
+
+/// La fecha de reconstrucción sale de la fecha del ARCHIVO (el «reloj del disco»).
+#[test]
+fn a_rebuilt_meta_uses_the_files_mtime() {
+    run(async {
+        let vfs = MemVfs::new();
+        vfs.set_now(123_456);
+        let (store, _) = new_store(vfs).await;
+        let m = store.create(Some("Cruz")).await.unwrap();
+        // Una escritura posterior del .origami cambia su mtime en el disco simulado.
+        store.vfs().set_now(777_000);
+        let bytes = store.export(m.id).await.unwrap();
+        store.vfs().write_atomic(&path(m.id, PROJECT_FILE), &bytes).await.unwrap();
+        store.vfs().remove_file(&path(m.id, META_FILE)).await.unwrap();
+        let r = &store.list().await.unwrap()[0];
+        assert_eq!(
+            (r.meta.created_at, r.meta.modified_at),
+            (UtcMillis(777_000), UtcMillis(777_000))
+        );
+    });
+}
+
+/// Los errores del puerto llegan como `StoreError` tipado, no como `panic`.
+#[test]
+fn vfs_errors_surface_as_store_errors() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(None).await.unwrap();
+        store.vfs().inject(Op::Read, "project.origami", Fault::Permission, Some(1));
+        assert!(matches!(store.open(m.id).await, Err(StoreError::Io(_))));
+        let _ = VfsError::NotFound; // el tipo del puerto sigue siendo el de `Vfs`
+    });
+}

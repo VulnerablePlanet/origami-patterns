@@ -17,11 +17,15 @@
 
 pub mod block_on;
 pub mod clock;
+#[cfg(any(test, feature = "contract"))]
+pub mod contract;
 pub mod error;
 pub mod fingerprint;
 pub mod id;
 pub mod mem_vfs;
 pub mod meta;
+pub mod store;
+pub mod thumb;
 pub mod vfs;
 pub mod vpath;
 
@@ -31,5 +35,7 @@ pub use fingerprint::Fingerprint;
 pub use id::{IdSource, ProjectId, RandomIdsForTests};
 pub use mem_vfs::{Fault, MemVfs, Op};
 pub use meta::{Health, ListedProject, ProjectMeta, ProjectName};
+pub use store::{DirStore, InitReport, OpenedProject, Saved};
+pub use thumb::{Thumb, ThumbPolicy};
 pub use vfs::{DirEntry, Vfs};
 pub use vpath::{PathError, Segment, VPath};

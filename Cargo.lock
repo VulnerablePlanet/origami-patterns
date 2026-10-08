@@ -4835,6 +4835,7 @@ name = "project-store"
 version = "0.1.0"
 dependencies = [
  "editor-core",
+ "engine",
  "formats",
  "project-store",
  "serde",
