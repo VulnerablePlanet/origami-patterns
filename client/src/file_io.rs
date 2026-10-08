@@ -18,9 +18,11 @@
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 
+use crate::app::ViewTransitionRes;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorSelectionRes, EditorViewRes,
+    enter_pattern_editor, EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes,
+    EditorSelectionRes, EditorStageRes, EditorViewRes,
 };
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
@@ -347,6 +349,8 @@ pub fn handle_file_actions(
     mut paste: ResMut<PasteImportRes>,
     mut pick: ResMut<FilePickRes>,
     mut status: ResMut<FileStatusRes>,
+    mut stage: ResMut<EditorStageRes>,
+    mut transition: ResMut<ViewTransitionRes>,
 ) {
     let Some(act) = action.0.take() else {
         return;
@@ -462,6 +466,9 @@ pub fn handle_file_actions(
                             &mut view,
                             &mut feedback,
                         );
+                        // Abrir o importar es traer un documento a AJUSTARLO: se va
+                        // al editor 2D aunque se estuviera en el visor 3D.
+                        enter_pattern_editor(&mut stage, &mut transition);
                         done(&mut status, &loaded_message(note));
                     }
                     Err(e) => done(&mut status, &e),
@@ -929,6 +936,8 @@ pub fn poll_picked_file(
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     mut status: ResMut<FileStatusRes>,
+    mut stage: ResMut<EditorStageRes>,
+    mut transition: ResMut<ViewTransitionRes>,
 ) {
     let Ok(rx) = pick.receiver.lock() else { return };
     let Ok(mensaje) = rx.try_recv() else { return };
@@ -945,6 +954,7 @@ pub fn poll_picked_file(
                     &mut view,
                     &mut feedback,
                 );
+                enter_pattern_editor(&mut stage, &mut transition);
                 status.0 = Some(loaded_message(note));
             }
             Err(e) => status.0 = Some(e),
@@ -966,6 +976,8 @@ pub fn file_windows(
     mut view: ResMut<EditorViewRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     mut status: ResMut<FileStatusRes>,
+    mut stage: ResMut<EditorStageRes>,
+    mut transition: ResMut<ViewTransitionRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
@@ -1001,6 +1013,7 @@ pub fn file_windows(
                             &mut view,
                             &mut feedback,
                         );
+                        enter_pattern_editor(&mut stage, &mut transition);
                         status.0 = Some(loaded_message(note));
                         paste.open = false;
                         paste.text.clear();
@@ -1035,6 +1048,7 @@ pub fn file_windows(
                                     &mut view,
                                     &mut feedback,
                                 );
+                                enter_pattern_editor(&mut stage, &mut transition);
                                 status.0 =
                                     Some("sesión recuperada (tecla E para editarla)".to_string());
                             }
@@ -1427,5 +1441,62 @@ mod tests {
         let (_doc, _prefs, note) = parse_incoming(fold_text, IncomingKind::Pattern)
             .expect("el FOLD con Border cerrado importa en modo estricto (misma caja)");
         assert_eq!(note, None, "con Border declarado no hay papel que inferir, ni aviso que dar");
+    }
+
+    // -----------------------------------------------------------------------
+    // Importar lleva al editor 2D
+    // -----------------------------------------------------------------------
+
+    const FOLD_CUADRADO: &str = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0]],"edges_assignment":["B","B","B","B"]}"#;
+
+    /// Mundo con el usuario en el VISOR 3D, el estado de partida del reporte.
+    fn world_en_el_visor() -> World {
+        use crate::app::ViewTransitionRes;
+        use crate::editor_ui::{EditorStageRes, EditorViewRes};
+        use crate::view_transition::ViewTransition;
+        let mut world = World::new();
+        world.init_resource::<FilePickRes>();
+        world.init_resource::<EditorDocumentRes>();
+        world.init_resource::<EditorHistoryRes>();
+        world.init_resource::<EditorSelectionRes>();
+        world.init_resource::<EditorViewRes>();
+        world.init_resource::<EditorFeedbackRes>();
+        world.init_resource::<FileStatusRes>();
+        world.init_resource::<EditorStageRes>();
+        // `new` arranca asentada en 3D.
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.resource_mut::<EditorStageRes>().0.to_viewer();
+        world
+    }
+
+    fn en_editor_2d(world: &World) -> bool {
+        use crate::app::ViewTransitionRes;
+        use crate::editor_ui::EditorStageRes;
+        use crate::view_transition::ViewMode;
+        use editor_core::stage::DesignStage;
+        world.resource::<EditorStageRes>().0.current() == DesignStage::Pattern
+            && world.resource::<ViewTransitionRes>().0.target() == ViewMode::TwoD
+    }
+
+    /// GARANTIZA: un patrón elegido en el selector del navegador, estando en el
+    /// visor 3D, lleva al editor 2D (fase Patrón) para verlo.
+    #[test]
+    fn importar_un_patron_desde_el_visor_lleva_al_editor_2d() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = world_en_el_visor();
+        world.resource::<FilePickRes>().sender.send(Ok(FOLD_CUADRADO.as_bytes().to_vec())).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        assert!(en_editor_2d(&world), "tras importar hay que estar en el editor 2D");
+    }
+
+    /// GARANTIZA: un import que FALLA no cambia de vista.
+    #[test]
+    fn un_import_fallido_no_cambia_de_vista() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = world_en_el_visor();
+        world.resource::<FilePickRes>().sender.send(Ok(b"esto no es un patron".to_vec())).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        assert!(!en_editor_2d(&world));
+        assert!(world.resource::<FileStatusRes>().0.is_some(), "el fallo se avisa");
     }
 }

@@ -462,6 +462,17 @@ fn leave_editor_for_viewer(
     }
 }
 
+/// Lleva al editor 2D (fase Patrón) desde donde se esté: el MISMO camino para
+/// «Editar patrón actual» y para todo lo que TRAE un patrón nuevo al editor
+/// (importar, abrir proyecto). Si se estaba en el visor 3D, lanza la transición
+/// hacia 2D; si ya se estaba en 2D, la deja quieta (no hay viaje que hacer).
+pub(crate) fn enter_pattern_editor(stage: &mut EditorStageRes, transition: &mut ViewTransitionRes) {
+    stage.0.go(DesignStage::Pattern);
+    if transition.0.target() == ViewMode::ThreeD {
+        transition.0.toggle();
+    }
+}
+
 /// Si el 3D en memoria es EXACTAMENTE lo que produciría construir `document`
 /// con `request`, sale al visor sin recalcular y devuelve `true`.
 ///
@@ -1128,10 +1139,7 @@ pub fn edit_current_pattern(
                 &mut feedback,
             );
             // Traer un patrón al editor es, por definición, ir a AJUSTARLO.
-            stage.0.go(DesignStage::Pattern);
-            if transition.0.target() == ViewMode::ThreeD {
-                transition.0.toggle();
-            }
+            enter_pattern_editor(&mut stage, &mut transition);
         }
         Err(err) => {
             // `ImportError` no implementa `Display` (es un enum estructural del
