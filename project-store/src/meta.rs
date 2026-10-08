@@ -141,6 +141,10 @@ pub struct ListedProject {
     pub health: Health,
     /// Otra instancia lo tiene abierto. En F1 siempre `false` (los bloqueos llegan en F2).
     pub locked_elsewhere: bool,
+    /// `meta.json` ausente o ilegible: `meta` se reconstruyó EN MEMORIA desde el
+    /// `.origami` y NO se escribió (`list` solo lee). Quien quiera que la próxima
+    /// lista no repita el trabajo llama a `DirStore::persist_rebuilt_meta`.
+    pub cache_stale: bool,
 }
 
 #[cfg(test)]

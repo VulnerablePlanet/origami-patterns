@@ -7,9 +7,9 @@
 //! cargo test -p project-store --release --test measure_f2 -- --ignored --nocapture
 //! ```
 //!
-//! Umbral (PS-META-4): `list` de 200 proyectos ≤ 100 ms. Se miden DOS rutas:
-//! la normal (todos los `meta.json` válidos) y la reconstrucción total (se han
-//! perdido todos los `meta.json` y hay que releer los 200 `.origami`).
+//! Umbrales: ruta normal ≤ 100 ms (PS-META-4); reconstrucción con `list` SOLA
+//! ≤ 300 ms (objetivo propio, decisión A: `list` no escribe, los `meta.json`
+//! reconstruidos se persisten aparte y SIN fsync, y eso se mide por separado).
 //!
 //! Qué NO mide: caché de disco FRÍA (recién arrancado el equipo) ni un
 //! antivirus agresivo: el tempdir está recién escrito, así que el sistema de
@@ -26,6 +26,8 @@ use project_store::{
 use std::time::{Duration, Instant};
 
 const UMBRAL: Duration = Duration::from_millis(100);
+/// Objetivo propio de la ruta de reconstrucción (`list` SOLA, sin escribir).
+const UMBRAL_RECONSTRUCCION: Duration = Duration::from_millis(300);
 
 fn holder(pid: u32) -> LockHolder {
     LockHolder { pid, instance_id: format!("i{pid}"), started_at: UtcMillis(1) }
@@ -106,7 +108,11 @@ fn list_de_200_proyectos_en_disco_real_con_insignia_de_bloqueo() {
         println!("MEDIDA coste de la insignia (mediana): {:?}", normal.saturating_sub(solo_lista));
 
         // ---- Ruta 2: reconstrucción total (se pierden TODOS los meta.json).
+        // Decisión A: `list` SOLO LEE. Se mide la lista sola y, aparte, la
+        // persistencia posterior (escritura atómica SIN fsync).
+        let fsyncs_antes = store.vfs().fsync_count();
         let mut rebuild = Vec::new();
+        let mut persistencia = Vec::new();
         for _ in 0..5 {
             for id in &ids {
                 std::fs::remove_file(dir.path().join(id.as_dir_name()).join("meta.json")).unwrap();
@@ -115,11 +121,29 @@ fn list_de_200_proyectos_en_disco_real_con_insignia_de_bloqueo() {
             let l = store.list_with_locks(&yo).await.unwrap();
             rebuild.push(t.elapsed());
             assert_eq!(l.len(), 200);
+            assert!(l.iter().all(|p| p.cache_stale), "todos reconstruidos en memoria");
+            assert!(
+                ids.iter().all(|id| !dir.path().join(id.as_dir_name()).join("meta.json").exists()),
+                "list no escribió ningún meta.json"
+            );
+            let metas: Vec<_> = l.into_iter().map(|p| p.meta).collect();
+            let t = Instant::now();
+            let n = store.persist_rebuilt_meta(&metas).await;
+            persistencia.push(t.elapsed());
+            assert_eq!(n, 200);
+            assert_eq!(store.vfs().fsync_count(), fsyncs_antes, "persistir no pidió fsync");
         }
         let reconstruccion =
-            resumen("RUTA RECONSTRUCCIÓN TOTAL list_with_locks(200), sin meta.json", rebuild);
+            resumen("RUTA RECONSTRUCCIÓN list_with_locks(200) SOLA, sin meta.json", rebuild);
+        let persistir =
+            resumen("PERSISTENCIA de 200 meta.json (tmp+rename SIN fsync), aparte", persistencia);
+        // Tras persistir, la lista vuelve a la ruta normal.
+        let t = Instant::now();
+        let l = store.list_with_locks(&yo).await.unwrap();
+        println!("MEDIDA list(200) tras persistir (vuelve a la ruta normal): {:?}", t.elapsed());
+        assert!(l.iter().all(|p| !p.cache_stale));
 
-        // ---- Dónde se va el tiempo de la reconstrucción: ¿leer+parsear o escribir?
+        // ---- Referencia: ese mismo coste CON fsync (lo que era antes de la decisión A).
         use project_store::{VPath, Vfs};
         let vfs = store.vfs();
         let ruta = |id: ProjectId, f: &str| {
@@ -127,24 +151,33 @@ fn list_de_200_proyectos_en_disco_real_con_insignia_de_bloqueo() {
         };
         let t = Instant::now();
         for id in &ids {
+            vfs.write_atomic(&ruta(*id, "meta.json"), b"{}").await.unwrap();
+        }
+        println!("MEDIDA (referencia) 200 escrituras atómicas CON fsync: {:?}", t.elapsed());
+        for id in &ids {
+            // Se deja cada meta.json como estaba para no falsear lo que sigue.
+            std::fs::remove_file(dir.path().join(id.as_dir_name()).join("meta.json")).unwrap();
+        }
+        let metas: Vec<_> = store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
+        store.persist_rebuilt_meta(&metas).await;
+
+        // ---- Desglose de la lista sola: leer + parsear los 200 .origami.
+        let t = Instant::now();
+        for id in &ids {
             let b = vfs.read(&ruta(*id, "project.origami")).await.unwrap().unwrap();
             formats::project::load_project(std::str::from_utf8(&b).unwrap()).unwrap();
         }
         println!("MEDIDA (desglose) leer + parsear los 200 project.origami: {:?}", t.elapsed());
-        let t = Instant::now();
-        for id in &ids {
-            vfs.write_atomic(&ruta(*id, "meta.json"), b"{}").await.unwrap();
-        }
-        println!(
-            "MEDIDA (desglose) 200 escrituras atómicas pequeñas (tmp+fsync+rename): {:?}",
-            t.elapsed()
-        );
 
-        let veredicto = |d: Duration| if d <= UMBRAL { "CUMPLE" } else { "NO CUMPLE" };
+        let veredicto =
+            |d: Duration, u: Duration| if d <= u { "CUMPLE" } else { "NO CUMPLE" };
         println!(
-            "VEREDICTO umbral {UMBRAL:?}: normal (mediana) {} · reconstrucción total (mediana) {}",
-            veredicto(normal),
-            veredicto(reconstruccion)
+            "VEREDICTO normal (mediana) {:?} vs {UMBRAL:?}: {} · reconstrucción list SOLA (mediana) {:?} vs {UMBRAL_RECONSTRUCCION:?}: {} · persistencia aparte (mediana) {:?} (sin umbral)",
+            normal,
+            veredicto(normal, UMBRAL),
+            reconstruccion,
+            veredicto(reconstruccion, UMBRAL_RECONSTRUCCION),
+            persistir
         );
     })
     .unwrap();

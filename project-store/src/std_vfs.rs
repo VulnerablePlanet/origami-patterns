@@ -23,6 +23,8 @@ pub struct StdVfs {
     rename: RenameFn,
     retry_delays_ms: [u64; 3],
     tmp_counter: AtomicU64,
+    /// Cuántas veces se pidió durabilidad (`sync_all` de archivo o de carpeta).
+    syncs: AtomicU64,
 }
 
 /// Traduce un error de `std::io` al del puerto. «Disco lleno» y «cuota» son
@@ -43,6 +45,7 @@ impl StdVfs {
             rename: Box::new(|from, to| std::fs::rename(from, to)),
             retry_delays_ms: RENAME_RETRY_DELAYS_MS,
             tmp_counter: AtomicU64::new(0),
+            syncs: AtomicU64::new(0),
         }
     }
 
@@ -60,6 +63,12 @@ impl StdVfs {
     }
 
     /// La raíz real en disco.
+    /// Cuántos `sync_all` ha pedido este adaptador (archivo o carpeta): lo que
+    /// distingue `write_atomic` de `write_atomic_cache`, que no deja huella en disco.
+    pub fn fsync_count(&self) -> u64 {
+        self.syncs.load(Ordering::Relaxed)
+    }
+
     pub fn root(&self) -> &std::path::Path {
         &self.root
     }
@@ -110,20 +119,11 @@ fn millis(t: std::time::SystemTime) -> UtcMillis {
     UtcMillis(ms)
 }
 
-impl Vfs for StdVfs {
-    async fn read(&self, path: &VPath) -> Result<Option<Vec<u8>>, VfsError> {
-        let real = self.real(path);
-        if real.is_dir() {
-            return Err(VfsError::Io("es un directorio".to_string()));
-        }
-        match std::fs::read(&real) {
-            Ok(b) => Ok(Some(b)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(map_io(&e)),
-        }
-    }
-
-    async fn write_atomic(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError> {
+impl StdVfs {
+    /// Temporal en la misma carpeta + escritura + `rename`. `durable` pide ademas
+    /// `sync_all` del archivo y de la carpeta; sin el, el `rename` sigue siendo
+    /// atomico (nunca queda a medias) pero un apagon puede dejar la version anterior.
+    fn write_tmp_rename(&self, path: &VPath, bytes: &[u8], durable: bool) -> Result<(), VfsError> {
         use std::io::Write;
         let dest = self.real(path);
         let (Some(parent), Some(name)) = (dest.parent(), dest.file_name()) else {
@@ -154,7 +154,14 @@ impl Vfs for StdVfs {
             return Err(VfsError::Io("no se pudo crear un archivo temporal libre".to_string()));
         };
 
-        let written = f.write_all(bytes).and_then(|()| f.sync_all());
+        let written = f.write_all(bytes).and_then(|()| {
+            if durable {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                f.sync_all()
+            } else {
+                Ok(())
+            }
+        });
         drop(f);
         if let Err(e) = written {
             let _ = std::fs::remove_file(&tmp);
@@ -162,7 +169,10 @@ impl Vfs for StdVfs {
         }
         match self.rename_with_retries(&tmp, &dest) {
             Ok(()) => {
-                sync_dir(parent);
+                if durable {
+                    self.syncs.fetch_add(1, Ordering::Relaxed);
+                    sync_dir(parent);
+                }
                 Ok(())
             }
             Err(e) => {
@@ -170,6 +180,28 @@ impl Vfs for StdVfs {
                 Err(map_io(&e))
             }
         }
+    }
+}
+
+impl Vfs for StdVfs {
+    async fn read(&self, path: &VPath) -> Result<Option<Vec<u8>>, VfsError> {
+        let real = self.real(path);
+        if real.is_dir() {
+            return Err(VfsError::Io("es un directorio".to_string()));
+        }
+        match std::fs::read(&real) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(map_io(&e)),
+        }
+    }
+
+    async fn write_atomic(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError> {
+        self.write_tmp_rename(path, bytes, true)
+    }
+
+    async fn write_atomic_cache(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError> {
+        self.write_tmp_rename(path, bytes, false)
     }
 
     async fn list_dir(&self, dir: &VPath) -> Result<Vec<DirEntry>, VfsError> {
@@ -352,6 +384,38 @@ mod atomic_tests {
         run(v.write_atomic(&p(&["a.txt"]), b"dos distinto")).unwrap();
         assert_eq!(run(v.read(&p(&["a.txt"]))), Ok(Some(b"dos distinto".to_vec())));
         assert_eq!(nombres(d.path()), vec!["a.txt"], "ningún .tmp queda");
+    }
+
+    /// `write_atomic` pide durabilidad (fsync del archivo); `write_atomic_cache`
+    /// NO: es la vía de las cachés reconstruibles (decisión A, gate T10.1).
+    #[test]
+    fn write_atomic_cache_no_pide_fsync_y_write_atomic_si() {
+        let d = tempfile::tempdir().unwrap();
+        let v = StdVfs::new(d.path());
+        run(v.write_atomic(&p(&["a.txt"]), b"uno")).unwrap();
+        let tras_durable = v.fsync_count();
+        assert!(tras_durable >= 1, "write_atomic hace fsync");
+        run(v.write_atomic_cache(&p(&["a.txt"]), b"dos")).unwrap();
+        run(v.write_atomic_cache(&p(&["b.txt"]), b"nuevo")).unwrap();
+        assert_eq!(v.fsync_count(), tras_durable, "la caché no pide durabilidad");
+    }
+
+    /// Sin fsync NO se pierde la atomicidad: reemplaza, no deja `.tmp` y, si el
+    /// `rename` falla, el destino sigue íntegro y el temporal se borra.
+    #[test]
+    fn write_atomic_cache_conserva_el_rename_atomico() {
+        let d = tempfile::tempdir().unwrap();
+        let v = StdVfs::new(d.path());
+        run(v.write_atomic_cache(&p(&["m.json"]), b"uno")).unwrap();
+        run(v.write_atomic_cache(&p(&["m.json"]), b"dos distinto")).unwrap();
+        assert_eq!(run(v.read(&p(&["m.json"]))), Ok(Some(b"dos distinto".to_vec())));
+        assert_eq!(nombres(d.path()), vec!["m.json"], "ningún .tmp queda");
+
+        let roto = StdVfs::new(d.path())
+            .with_rename_for_tests(|_, _| Err(io::Error::other("disco raro")), [0, 0, 0]);
+        assert!(run(roto.write_atomic_cache(&p(&["m.json"]), b"NUEVO")).is_err());
+        assert_eq!(run(v.read(&p(&["m.json"]))), Ok(Some(b"dos distinto".to_vec())));
+        assert_eq!(nombres(d.path()), vec!["m.json"], "el .tmp se borró");
     }
 
     /// El temporal vive en la MISMA carpeta (si no, `rename` no sería atómico),

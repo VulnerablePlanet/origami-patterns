@@ -38,6 +38,7 @@ contract_tests!(
     list_is_most_recent_first,
     list_ignores_what_is_not_a_project,
     list_rebuilds_a_missing_meta,
+    list_never_writes_and_the_rebuilt_meta_is_persisted_apart,
     rebuilt_projects_without_a_useful_name_are_recovered,
     list_rebuilds_a_foreign_or_future_meta,
     damaged_origami_is_listed_not_fatal,
@@ -425,5 +426,121 @@ fn a_migration_that_cannot_be_recorded_leaves_no_project_behind() {
             store.migrate_legacy("cwd:x", &bytes).await,
             Ok(crate::store::MigrationOutcome::Migrated(_))
         ));
+    });
+}
+
+// ------------------------------- decisión A: `list` no escribe (L10b)
+
+/// (a) `list` con 3 `meta.json` perdidos: CERO escrituras de cualquier tipo y
+/// los tres metas correctos, señalados como pendientes.
+#[test]
+fn list_without_meta_json_performs_zero_writes() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let mut perdidos = Vec::new();
+        for n in ["Uno", "Dos", "Tres"] {
+            let m = store.create(Some(n)).await.unwrap();
+            store.vfs().remove_file(&path(m.id, META_FILE)).await.unwrap();
+            perdidos.push(m.id);
+        }
+        store.vfs().reset_write_counts();
+        let listed = store.list().await.unwrap();
+        assert_eq!(store.vfs().total_writes(), 0, "list no escribe NADA");
+        assert_eq!(listed.len(), 3);
+        for p in &listed {
+            assert!(p.cache_stale && p.health == Health::Ok);
+            assert!(perdidos.contains(&p.meta.id));
+        }
+        let mut nombres: Vec<_> = listed.iter().map(|p| p.meta.name.as_str()).collect();
+        nombres.sort();
+        assert_eq!(nombres, ["Dos", "Tres", "Uno"]);
+        // También `list_with_locks`.
+        store.list_with_locks(&crate::locks::MemLocks::new("yo")).await.unwrap();
+        assert_eq!(store.vfs().total_writes(), 0);
+    });
+}
+
+/// Un proyecto dañado no se marca para persistir: no hay meta real que guardar.
+#[test]
+fn damaged_projects_are_not_flagged_for_persisting() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(None).await.unwrap();
+        store.vfs().put(&path(m.id, PROJECT_FILE), b"{ esto no es un proyecto");
+        store.vfs().remove_file(&path(m.id, META_FILE)).await.unwrap();
+        let listed = store.list().await.unwrap();
+        assert!(matches!(listed[0].health, Health::Damaged(_)));
+        assert!(!listed[0].cache_stale);
+    });
+}
+
+/// (b) La persistencia escribe los metas SIN durabilidad y la segunda `list`
+/// ya no abre ningún `.origami`.
+#[test]
+fn persisting_writes_the_metas_without_durability_and_the_next_list_is_cheap() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        for _ in 0..3 {
+            let m = store.create(None).await.unwrap();
+            store.vfs().remove_file(&path(m.id, META_FILE)).await.unwrap();
+        }
+        let pendientes: Vec<ProjectMeta> =
+            store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
+        store.vfs().reset_write_counts();
+        assert_eq!(store.persist_rebuilt_meta(&pendientes).await, 3);
+        assert_eq!(store.vfs().write_count("meta.json"), 3);
+        assert_eq!(store.vfs().cache_write_count(), 3, "las tres, por la vía sin fsync");
+        assert_eq!(store.vfs().total_writes(), 3, "y nada más");
+
+        store.vfs().reset_read_counts();
+        let listed = store.list().await.unwrap();
+        assert!(listed.iter().all(|p| !p.cache_stale));
+        assert_eq!(store.vfs().read_count(".origami"), 0, "ya no reconstruye");
+    });
+}
+
+/// (c) Si entre la lista y la persistencia el `.origami` cambió (aunque su
+/// `meta.json` siga ausente porque el del `save` falló), NO se escribe un meta
+/// con la fecha vieja.
+#[test]
+fn persisting_skips_a_meta_whose_origami_changed_in_between() {
+    run(async {
+        let (store, clock) = new_store(MemVfs::new()).await;
+        store.vfs().set_now(T0);
+        let m = store.create(None).await.unwrap();
+        store.vfs().remove_file(&path(m.id, META_FILE)).await.unwrap();
+        let viejos: Vec<ProjectMeta> =
+            store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
+
+        // Otro save: el .origami cambia (reloj del disco avanzado), pero su
+        // meta.json falla y queda ausente.
+        store.vfs().set_now(T0 + 5_000);
+        clock.0.set(T0 + 5_000);
+        let abierto = store.open(m.id).await.unwrap();
+        store.vfs().inject(Op::Write, "meta.json", Fault::Quota, Some(1));
+        let s =
+            store.save(m.id, &abierto.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
+        assert!(s.cache_stale);
+        assert!(store.vfs().peek(&path(m.id, META_FILE)).is_none());
+
+        assert_eq!(store.persist_rebuilt_meta(&viejos).await, 0);
+        assert!(store.vfs().peek(&path(m.id, META_FILE)).is_none(), "no escribió el meta viejo");
+    });
+}
+
+/// La persistencia es caché: un fallo de escritura no es un error y el resto se escribe.
+#[test]
+fn a_failing_cache_write_does_not_stop_the_others() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let a = store.create(None).await.unwrap();
+        let b = store.create(None).await.unwrap();
+        for m in [&a, &b] {
+            store.vfs().remove_file(&path(m.id, META_FILE)).await.unwrap();
+        }
+        let pendientes: Vec<ProjectMeta> =
+            store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
+        store.vfs().inject(Op::Write, "meta.json", Fault::Io("antivirus".into()), Some(1));
+        assert_eq!(store.persist_rebuilt_meta(&pendientes).await, 1);
     });
 }

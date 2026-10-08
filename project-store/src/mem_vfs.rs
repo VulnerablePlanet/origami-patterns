@@ -65,6 +65,9 @@ struct State {
     dirs: BTreeMap<String, i64>,
     rules: Vec<Rule>,
     reads: BTreeMap<String, usize>,
+    writes: BTreeMap<String, usize>,
+    /// Cuántas de las escrituras se pidieron SIN durabilidad (`write_atomic_cache`).
+    cache_writes: usize,
     now: i64,
 }
 
@@ -107,6 +110,28 @@ impl MemVfs {
 
     pub fn reset_read_counts(&self) {
         self.state.borrow_mut().reads.clear();
+    }
+
+    /// Cuántas escrituras (`write_atomic` o `write_atomic_cache`) se han pedido
+    /// sobre rutas que terminan en `suffix`, con o sin éxito. `put` no cuenta.
+    pub fn write_count(&self, suffix: &str) -> usize {
+        self.state.borrow().writes.iter().filter(|(k, _)| k.ends_with(suffix)).map(|(_, n)| n).sum()
+    }
+
+    /// Escrituras pedidas en total (cualquier ruta).
+    pub fn total_writes(&self) -> usize {
+        self.state.borrow().writes.values().sum()
+    }
+
+    /// Cuántas escrituras se pidieron sin durabilidad (`write_atomic_cache`).
+    pub fn cache_write_count(&self) -> usize {
+        self.state.borrow().cache_writes
+    }
+
+    pub fn reset_write_counts(&self) {
+        let mut st = self.state.borrow_mut();
+        st.writes.clear();
+        st.cache_writes = 0;
     }
 
     /// Planta un archivo tal cual (creando los directorios), SIN pasar por
@@ -189,6 +214,7 @@ impl Vfs for MemVfs {
 
     async fn write_atomic(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError> {
         let key = path.to_key();
+        *self.state.borrow_mut().writes.entry(key.clone()).or_insert(0) += 1;
         if path.is_root() {
             return Err(VfsError::Io("la raíz no es un archivo".to_string()));
         }
@@ -219,6 +245,11 @@ impl Vfs for MemVfs {
         }
         st.files.insert(key, FileEntry { bytes: bytes.to_vec(), modified: now });
         Ok(())
+    }
+
+    async fn write_atomic_cache(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError> {
+        self.state.borrow_mut().cache_writes += 1;
+        self.write_atomic(path, bytes).await
     }
 
     async fn list_dir(&self, dir: &VPath) -> Result<Vec<DirEntry>, VfsError> {

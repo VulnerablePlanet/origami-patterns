@@ -29,6 +29,16 @@ pub trait Vfs {
     /// El directorio padre debe existir.
     async fn write_atomic(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError>;
 
+    /// Como `write_atomic` (todo o nada, `rename` atómico) pero SIN pedir
+    /// durabilidad: el contenido es una CACHÉ reconstruible, así que no merece el
+    /// fsync (medido: 1,27 s de 1,56 s al reescribir 200 `meta.json`). Si el
+    /// equipo se apaga justo después el archivo puede quedar con el contenido
+    /// anterior o ausente, nunca a medias. Por defecto = `write_atomic`: un
+    /// adaptador sin noción de fsync (OPFS) no tiene nada que relajar.
+    async fn write_atomic_cache(&self, path: &VPath, bytes: &[u8]) -> Result<(), VfsError> {
+        self.write_atomic(path, bytes).await
+    }
+
     /// Entradas directas del directorio (no recursivo). `NotFound` si no existe.
     async fn list_dir(&self, dir: &VPath) -> Result<Vec<DirEntry>, VfsError>;
 

@@ -201,7 +201,8 @@ pub async fn list_ignores_what_is_not_a_project<V: Vfs>(vfs: V) {
     assert_eq!(store.open(vacia).await, Err(StoreError::NotFound));
 }
 
-/// PS-META-2: sin `meta.json` se reconstruye desde el `.origami` y se reescribe.
+/// PS-META-2: sin `meta.json` se reconstruye desde el `.origami` (en memoria:
+/// `list` solo lee; ver `list_never_writes_and_the_rebuilt_meta_is_persisted_apart`).
 pub async fn list_rebuilds_a_missing_meta<V: Vfs>(vfs: V) {
     let (store, _) = new_store(vfs).await;
     let m = store.create(Some("Grulla")).await.unwrap();
@@ -215,9 +216,10 @@ pub async fn list_rebuilds_a_missing_meta<V: Vfs>(vfs: V) {
     assert_eq!(r.meta.name.as_str(), "Grulla", "el nombre sale del .origami");
     assert_eq!(r.meta.created_at, r.meta.modified_at, "las dos, la fecha del archivo");
     assert_eq!((r.meta.trashed_at, r.meta.revision), (None, 0));
+    assert!(r.cache_stale, "se señala como pendiente de persistir");
     assert!(
-        store.vfs().read(&project_path(m.id, META_FILE)).await.unwrap().is_some(),
-        "el meta.json se reescribió"
+        store.vfs().read(&project_path(m.id, META_FILE)).await.unwrap().is_none(),
+        "list no escribe el meta.json"
     );
 }
 
@@ -239,11 +241,47 @@ pub async fn rebuilt_projects_without_a_useful_name_are_recovered<V: Vfs>(vfs: V
         store.list().await.unwrap().iter().map(|p| p.meta.name.as_str().to_string()).collect();
     nombres.sort();
     assert_eq!(nombres, ["Recuperado", "Recuperado 2", "Recuperado 3", "Recuperado 4"]);
-    // Y ya quedó escrito: una segunda lista no cambia los nombres.
+    // Persistidos los metas, una segunda lista no cambia los nombres.
+    let pendientes: Vec<_> = store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
+    assert_eq!(store.persist_rebuilt_meta(&pendientes).await, 4);
     let mut otra: Vec<String> =
         store.list().await.unwrap().iter().map(|p| p.meta.name.as_str().to_string()).collect();
     otra.sort();
     assert_eq!(otra, nombres);
+}
+
+/// Decisión A (gate T10.1): `list` NO escribe. Los `meta.json` reconstruidos se
+/// devuelven en memoria marcados `cache_stale` y una operación aparte los
+/// persiste; esa operación no pisa un `meta.json` que otro `save` escribió
+/// entre medias.
+pub async fn list_never_writes_and_the_rebuilt_meta_is_persisted_apart<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let m = store.create(Some("Grulla")).await.unwrap();
+    let meta_path = project_path(m.id, META_FILE);
+    store.vfs().remove_file(&meta_path).await.unwrap();
+
+    let listed = store.list().await.unwrap();
+    assert!(listed[0].cache_stale);
+    assert!(store.vfs().read(&meta_path).await.unwrap().is_none(), "list no escribió");
+    let pendientes: Vec<ProjectMeta> =
+        listed.iter().filter(|p| p.cache_stale).map(|p| p.meta.clone()).collect();
+
+    assert_eq!(store.persist_rebuilt_meta(&pendientes).await, 1);
+    assert!(store.vfs().read(&meta_path).await.unwrap().is_some(), "ahora sí está en disco");
+    let otra = store.list().await.unwrap();
+    assert!(!otra[0].cache_stale, "la segunda lista ya no reconstruye");
+    assert_eq!(otra[0].meta, pendientes[0]);
+
+    // Se pierde otra vez; entre la lista y la persistencia llega un `save`.
+    store.vfs().remove_file(&meta_path).await.unwrap();
+    let viejos: Vec<ProjectMeta> =
+        store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
+    let abierto = store.open(m.id).await.unwrap();
+    let guardado =
+        store.save(m.id, &abierto.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
+    assert_eq!(store.persist_rebuilt_meta(&viejos).await, 0, "no pisa el meta.json nuevo");
+    let en_disco = store.vfs().read(&meta_path).await.unwrap().unwrap();
+    assert_eq!(en_disco, guardado.meta.to_json().into_bytes());
 }
 
 /// PS-META-2: `meta` con `id` distinto de la carpeta, o de un `schema` mayor,
@@ -973,6 +1011,7 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     list_is_most_recent_first(make()).await;
     list_ignores_what_is_not_a_project(make()).await;
     list_rebuilds_a_missing_meta(make()).await;
+    list_never_writes_and_the_rebuilt_meta_is_persisted_apart(make()).await;
     rebuilt_projects_without_a_useful_name_are_recovered(make()).await;
     list_rebuilds_a_foreign_or_future_meta(make()).await;
     damaged_origami_is_listed_not_fatal(make()).await;

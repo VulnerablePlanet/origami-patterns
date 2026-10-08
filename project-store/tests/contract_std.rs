@@ -35,6 +35,7 @@ contract_tests!(
     list_is_most_recent_first,
     list_ignores_what_is_not_a_project,
     list_rebuilds_a_missing_meta,
+    list_never_writes_and_the_rebuilt_meta_is_persisted_apart,
     rebuilt_projects_without_a_useful_name_are_recovered,
     list_rebuilds_a_foreign_or_future_meta,
     damaged_origami_is_listed_not_fatal,

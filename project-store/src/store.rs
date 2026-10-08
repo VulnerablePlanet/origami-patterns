@@ -205,7 +205,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
 
     /// Reconstruye los metadatos de un proyecto SIN `meta.json` válido a partir
     /// de su `project.origami` (PS-META-2). `taken` = nombres ya en uso.
-    /// `Health::Damaged` si el archivo no se entiende (no se reescribe nada).
+    /// `Health::Damaged` si el archivo no se entiende. NO escribe nada.
     async fn rebuild_meta(
         &self,
         id: ProjectId,
@@ -239,8 +239,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
             format_version: file.version,
             revision: 0,
         };
-        // Es una caché: si no se puede reescribir, la próxima lista reconstruye otra vez.
-        let _ = self.write_meta(&meta).await;
+        // NO se escribe: `list` solo lee (ver `persist_rebuilt_meta`).
         (meta, Health::Ok)
     }
 
@@ -258,11 +257,42 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         Ok(all.into_iter().find(|p| p.meta.id == id).map(|p| (p.meta, p.health)))
     }
 
+    /// Persiste los `meta.json` que `list` reconstruyó en memoria (los marcados
+    /// `cache_stale`). Operación APARTE de `list` (que solo lee) y SIN fsync
+    /// (`write_atomic_cache`): son una caché reconstruible, el `rename` sigue
+    /// siendo atómico. Devuelve cuántos escribió.
+    ///
+    /// Entre la lista y esta llamada el proyecto pudo cambiar: se omite todo
+    /// meta cuyo `meta.json` YA exista y se entienda (otro `save` lo escribió: no
+    /// se pisa) o cuyo `.origami` ya no tenga la fecha con la que se reconstruyó
+    /// (cambió: el meta está viejo). Un fallo de escritura es de caché: no
+    /// detiene a los demás.
+    pub async fn persist_rebuilt_meta(&self, metas: &[ProjectMeta]) -> usize {
+        let mut written = 0;
+        for meta in metas {
+            let Ok(origami) = Self::file(meta.id, PROJECT_FILE) else { continue };
+            if !matches!(self.vfs.modified_ms(&origami).await, Ok(Some(t)) if t == meta.modified_at)
+            {
+                continue;
+            }
+            if self.read_meta(meta.id).await.is_some() {
+                continue;
+            }
+            let Ok(path) = Self::file(meta.id, META_FILE) else { continue };
+            if self.vfs.write_atomic_cache(&path, meta.to_json().as_bytes()).await.is_ok() {
+                written += 1;
+            }
+        }
+        written
+    }
+
     // ---------------------------------------------------------------- list
 
     /// Todos los proyectos (activos Y en la papelera: `meta.trashed_at` lo
     /// dice), del más reciente al más antiguo. Lee `meta.json` de cada uno y
-    /// NO abre ningún `.origami` mientras el `meta.json` sea válido.
+    /// NO abre ningún `.origami` mientras el `meta.json` sea válido. Solo LEE: lo
+    /// reconstruido en memoria sale con `cache_stale` y se persiste aparte con
+    /// `persist_rebuilt_meta` (consulta sin efectos, CQS).
     pub async fn list(&self) -> Result<Vec<ListedProject>, StoreError> {
         let mut listed: Vec<ListedProject> = Vec::new();
         let mut to_rebuild: Vec<(ProjectId, UtcMillis)> = Vec::new();
@@ -275,14 +305,22 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
                 Err(e) => {
                     let health = Health::Damaged(e.to_string());
                     let meta = damaged_meta(id, self.clock.now());
-                    listed.push(ListedProject { meta, health, locked_elsewhere: false });
+                    listed.push(ListedProject {
+                        meta,
+                        health,
+                        locked_elsewhere: false,
+                        cache_stale: false,
+                    });
                     continue;
                 }
             };
             match self.read_meta(id).await {
-                Some(meta) => {
-                    listed.push(ListedProject { meta, health: Health::Ok, locked_elsewhere: false })
-                }
+                Some(meta) => listed.push(ListedProject {
+                    meta,
+                    health: Health::Ok,
+                    locked_elsewhere: false,
+                    cache_stale: false,
+                }),
                 None => to_rebuild.push((id, mtime)),
             }
         }
@@ -292,7 +330,8 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         for (id, mtime) in to_rebuild {
             let (meta, health) = self.rebuild_meta(id, mtime, &taken).await;
             taken.insert(meta.name.as_str().to_string());
-            listed.push(ListedProject { meta, health, locked_elsewhere: false });
+            let cache_stale = health == Health::Ok;
+            listed.push(ListedProject { meta, health, locked_elsewhere: false, cache_stale });
         }
 
         listed.sort_by(|a, b| {
