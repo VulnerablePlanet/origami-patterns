@@ -1,7 +1,9 @@
 # ADR-0004 — Persistencia por archivos (no SQLite), FOLD como intercambio
 
 - **Estado:** aceptada (Fase 6.5, 2026-07-22; decisión de producto tomada en
-  la planificación de Fase 6).
+  la planificación de Fase 6). **Los puntos 3 y 4 quedan ENMENDADOS por el
+  [ADR-0013](0013-almacen-local-de-proyectos.md)** (almacén local de proyectos);
+  los puntos 1 y 2 siguen vigentes.
 - **Contexto:** la investigación (§4, §10) propone **SQLite** (`rusqlite`)
   para el almacenamiento de proyectos. El flujo diario del proyecto es el
   visor WEB (`trunk serve` → navegador), y `rusqlite` **no compila a
@@ -15,13 +17,17 @@
    completo del editor + metadatos + preferencias de vista), no SQLite.
 2. **FOLD 1.2 como interoperabilidad**: import tolerante / export bien
    formado. **SVG** para el patrón como imagen.
-3. **Persistencia por plataforma**, sobre el mismo crate puro `formats`
+3. **Persistencia por plataforma** *(enmendado por el ADR-0013: en escritorio ya no
+   hay un diálogo y un autosave global, sino un almacén de proyectos; la web
+   conserva lo siguiente hasta su propio almacén)*, sobre el mismo crate puro `formats`
    (string ↔ tipos):
    - **Nativo**: diálogos `rfd` bloqueantes + `std::fs`; autosave a
      `origami-autosave.origami`.
    - **WASM**: exportar = descarga del navegador (Blob + anchor);
      abrir/importar = ventana de PEGADO del JSON; autosave a `localStorage`.
-4. **Autoguardado con recuperación explícita**: cada 20 s se persiste el
+4. **Autoguardado con recuperación explícita** *(enmendado por el ADR-0013: en
+   escritorio el autoguardado es el de cada proyecto y el autosave global se migra
+   a «Recuperado»; la web conserva este diálogo hasta su propio almacén)*: cada 20 s se persiste el
    documento si cambió; al arrancar, si hay un autosave con contenido, un
    diálogo ofrece recuperarlo o descartarlo — **nunca** se restaura en
    silencio.

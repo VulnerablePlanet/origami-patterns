@@ -1,0 +1,141 @@
+# ADR-0013 — Almacén local de proyectos por plataforma
+
+- **Estado:** aceptada (2026-10-08). **ENMIENDA los puntos 3 y 4 del
+  [ADR-0004](0004-persistencia-archivos.md)** (persistencia por plataforma y
+  autoguardado): los puntos 1 y 2 (proyectos = archivos `.origami`, FOLD como
+  intercambio) siguen intactos. No altera el ADR-0010. Es compatible con el
+  ADR-0011 («Identidad en escritorio y web»): ver «Relación con la identidad».
+- **Contexto:** hoy no hay «proyectos». Hay un único autoguardado global
+  (relativo al directorio de trabajo en nativo, `localStorage` de ≤ 5 MiB en
+  web), «Guardar» es siempre un diálogo de archivo y el nombre es el fijo
+  `proyecto.origami`. Quien trabaja en varias cosas pierde avance o lo sobrescribe,
+  y el autoguardado depende de desde dónde se lance la aplicación. El usuario
+  necesita una **lista de proyectos** que no pierda trabajo. Las decisiones se
+  apoyan en mediciones, no en suposiciones:
+  - el lector JSON por defecto de `serde_json` NO devuelve los mismos `f64`
+    (99 de 100 documentos de 10 pliegues no volvían iguales al releerlos; ≈ 9,4 %
+    de los `f64` aleatorios), así que `load_project` usa un lector exacto propio;
+  - tamaños: ≈ 380 B por pliegue (343 KB con 900), miniatura de ≈ 0,9 KB vacía;
+  - `list` con 200 proyectos: 29,6 ms por la ruta normal; 1,56 s si hay que
+    reescribir 200 `meta.json` con `fsync` dentro de la propia consulta;
+  - en Windows un archivo bloqueado por el SO no se puede leer desde otro
+    manejador (error 33), de ahí un `lock.json` hermano para dar el titular.
+
+## Decisión
+
+1. **Un proyecto = una carpeta `<uuid v4>/`** con `project.origami` (formato v1
+   INTACTO, fuente de verdad), `meta.json` y `thumb.png` (cachés
+   reconstruibles). El nombre no es único ni se usa como nombre de archivo.
+
+2. **Ubicación.**
+   - **Escritorio:** por defecto `dirs::data_dir()/Origami Patterns/proyectos`
+     (Windows `%APPDATA%\Origami Patterns\proyectos`). El usuario PUEDE cambiarla
+     desde la app: el ajuste vive en `dirs::config_dir()/Origami Patterns/config.json`,
+     FUERA de la carpeta de proyectos. La app **recomienda**
+     `Documentos\Origami Patterns` (`~/Documentos/Origami Patterns` en Linux) para
+     que los proyectos entren en la copia de seguridad (OneDrive, etc.). Al cambiar
+     de carpeta se ofrece **«Mover mis proyectos»** o **«Empezar en la carpeta
+     nueva»**; la configuración solo cambia cuando la operación termina bien y la
+     carpeta antigua NO se borra sin confirmación explícita. Si al mover aparece
+     el mismo `ProjectId` en el destino, **se conserva el de `modified_at` más
+     reciente** y se informa (la otra versión sigue en la carpeta antigua).
+     **NUNCA la carpeta de instalación** (no es escribible sin administrador y se
+     borra al desinstalar o actualizar) ni el directorio de trabajo.
+   - Si la carpeta configurada desaparece (un USB desconectado), **no se crea otra
+     en silencio**: la pantalla de proyectos dice «No se encuentra tu carpeta de
+     proyectos» y decide el usuario (reintentar, elegir otra, usar la de por
+     defecto sin borrar la configuración anterior).
+   - **Web:** OPFS `origami-patterns/proyectos` + `navigator.storage.persist()`,
+     sin servidor hasta que exista el login (un adaptador de servidor futuro iría
+     detrás del mismo puerto). Hasta que llegue (fase F5) la web conserva su
+     autoguardado en `localStorage` y su diálogo de recuperación al arrancar.
+
+3. **Las reglas viven en un crate puro `project-store`**
+   (`DirStore<V: Vfs, C: Clock, I: IdSource>`) sobre 7 primitivas de archivo
+   asíncronas. Adaptadores: memoria (`MemVfs`, con inyección de fallos), `std::fs`
+   (`StdVfs`), OPFS (F5); IndexedDB solo si F5 encuentra un navegador objetivo sin
+   `createWritable`. Una **batería de contrato** común corre contra todos. Enmienda
+   el punto 3 del ADR-0004: la persistencia ya no es «un diálogo de archivo por
+   plataforma» sino un almacén con una única lógica.
+
+4. **Escritura atómica** (enmienda el punto 4 del ADR-0004): `tmp + fsync + rename`
+   en escritorio (con tres reintentos 20/40/80 ms ante `PermissionDenied` del
+   antivirus), `createWritable`/`close` en OPFS. Un `.tmp` huérfano se barre en el
+   arranque y en el siguiente `save`, **pero solo si tiene más de 5 minutos**: uno
+   reciente puede ser la escritura en vuelo de OTRA instancia y barrerlo la haría
+   fallar (error real medido al arrancar dos instancias sobre la misma carpeta).
+   **`list` solo lee**: los `meta.json` que hay que reconstruir se devuelven en
+   memoria marcados como pendientes y los persiste una operación aparte, DESPUÉS de
+   contestar, sin `fsync` (son caché reconstruible; el `rename` sigue siendo atómico).
+
+5. **Un escritor por proyecto:** bloqueo del sistema operativo (`File::try_lock`)
+   en escritorio y Web Locks en el navegador. Si está ocupado, se abre en **solo
+   lectura**. **«Abrir igualmente»** no roba el bloqueo: usa concurrencia
+   optimista por huella de contenido; el segundo en guardar recibe `Conflict` y
+   puede «Guardar como copia», «Sobrescribir» o «Exportar». Nada se pierde en
+   silencio.
+
+6. **Papelera = estado** (`trashed_at`, no se mueve la carpeta), 30 días, con reloj
+   inyectable. Un reloj atrasado nunca purga.
+
+7. **`load_project` lee los `f64` con un lector JSON exacto propio** (gramática
+   RFC 8259 estricta); NO se activa `float_roundtrip` en `serde_json`.
+
+8. **Autoguardado por proyecto** (cada 20 s si hubo cambios, con la huella leída al
+   abrir), con guardado final al volver a la lista o al cerrar la ventana (espera
+   máxima de 2 s al cerrar; al volver, 5 s antes de avisar de que el almacén no
+   responde, sin cambiar de pantalla ni descartar nada). El autoguardado global
+   anterior se **migra una vez** a un proyecto «Recuperado» y el original no se
+   toca nunca. Tras un cierre inesperado, el proyecto activo se ofrece como tarjeta
+   «Reanudar». Enmienda el punto 4 del ADR-0004: ya no hay diálogo de recuperación
+   al arrancar en escritorio; la migración y «Reanudar» lo sustituyen.
+
+9. **«Abrir proyecto…» y «Guardar proyecto…» pasan a ser «Importar» y «Exportar
+   `.origami`»:** abrir es la pantalla de proyectos, guardar es implícito, y
+   exportar es la acción explícita de sacar una copia (fuerza antes un guardado).
+   «Proyecto nuevo» desde el editor guarda el actual y crea otro; **sustituye** la
+   confirmación «¿Empezar un proyecto nuevo?» introducida en !31, que existía para
+   que el autoguardado no pisara con un vacío un trabajo sin proyecto donde
+   guardarse. Importar un FOLD, CP, SVG, PDF o PNG desde la pantalla de proyectos
+   crea un proyecto nuevo cada uno.
+
+## Justificación / alternativas descartadas
+
+- **SQLite:** no compila a `wasm32` (ADR-0004) y un único archivo es un punto único
+  de corrupción.
+- **Un archivo índice único:** si se corrompe, se pierde la lista; aquí cada
+  carpeta se explica a sí misma y `meta.json` se reconstruye.
+- **Papelera como carpeta:** OPFS no mueve directorios y un movimiento a medias
+  deja el proyecto en dos sitios.
+- **PID + latido para el bloqueo:** deja huérfanos y reutiliza PIDs; el bloqueo del
+  SO se libera solo cuando el proceso muere.
+- **Carpeta de instalación como almacén:** no escribible y se borra al actualizar.
+- **Almacén en servidor ahora:** exige backend e identidad, y el login está aparcado.
+- **`States` de Bevy:** `bevy_state` no está compilado; las pantallas son un recurso.
+- **`deserialize_with` por campo** para los `f64`: no cubre el documento completo.
+- **Conservar ambas versiones al mover** (mismo id en el destino): duplica la lista
+  sin que el usuario lo haya pedido.
+
+## Consecuencias
+
+- Los datos son `.origami` normales y exportables; volver a una build anterior los
+  lee (rollback sin migración).
+- Perder el `meta.json` de un proyecto en papelera lo devuelve a activos
+  (dirección segura).
+- Web: sin `persist()` el navegador puede borrar todo el origen; habrá aviso
+  único, pie permanente y «Exportar todo» (F5).
+- Windows: el perfil móvil (`%APPDATA%` itinerante) sincroniza al cerrar sesión;
+  los proyectos pesan ≤ 350 KB y el usuario puede mover la carpeta. Las unidades de
+  red no son fiables para el bloqueo y se advierte al elegirlas.
+- Entre el guardado de despedida y la apertura del proyecto siguiente hay unos
+  milisegundos en los que el editor muestra el documento anterior con la sesión ya
+  vacía: nada se autoguarda en ese hueco (por diseño) y lo que se dibujara ahí no
+  entraría en ninguno de los dos proyectos.
+- `persistence` (PostgreSQL) sigue siendo solo del VAE.
+
+## Relación con la identidad (ADR-0011)
+
+Sin cuentas en este cambio. El `ProjectId` (UUID v4) y el puerto `Vfs` son el
+enganche de una sincronización futura, sin código de sincronización hoy.
+`session.json.active` permite, al volver del login, **reabrir el proyecto activo**,
+sin tocar el ADR-0011 («Identidad en escritorio y web»).
