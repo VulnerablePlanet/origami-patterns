@@ -227,6 +227,8 @@ pub struct ProjectSessionRes {
     rename_req: Option<ReqId>,
     /// Lo que el encabezado dice del último renombrado (vacío revertido, fallo).
     rename_notice: Option<String>,
+    /// Flujos de recuperación (T17.2): «Abrir igualmente», copia y exportar lo propio.
+    recover: recover::RecoverState,
 }
 
 impl ProjectSessionRes {
@@ -258,6 +260,7 @@ impl ProjectSessionRes {
             rename_request: None,
             rename_req: None,
             rename_notice: None,
+            recover: recover::RecoverState::default(),
         }
     }
 
@@ -358,6 +361,9 @@ impl ProjectSessionRes {
     /// guardado en vuelo se ignoran (devuelve `false`).
     pub fn on_reply(&mut self, reply: &StoreEnvelope) -> bool {
         if self.on_rename_reply(reply) {
+            return true;
+        }
+        if self.recover.copy != recover::CopyPhase::Idle && self.on_copy_reply(reply) {
             return true;
         }
         if let ExportPhase::Exporting(Some(req)) = self.export {
@@ -509,11 +515,8 @@ impl ProjectSessionRes {
         }
         let conflict = matches!(self.problem, Some(SaveProblem::Conflict { .. }));
         let Some(leaving) = &self.leaving else {
-            let mut actions = vec![HeaderAction::Back];
-            if conflict && self.writable {
-                actions.push(HeaderAction::Overwrite);
-            }
-            return actions;
+            // «Sobrescribir» ante un conflicto vive en el banner (T17.2), con las demás salidas.
+            return vec![HeaderAction::Back];
         };
         if leaving.failed.is_none() {
             // Guardando para salir: no hay nada que pulsar.
@@ -944,6 +947,31 @@ pub fn project_export_driver(
     }
 }
 
+/// Lleva adelante lo que el banner pidió: la copia (crear → guardar → soltar el
+/// original, bloquear la copia) y «Exportar» MI versión. Corre en cualquier pantalla,
+/// como el resto de conductores: un paso ya decidido no debe quedarse sin enviar.
+pub fn project_recovery_driver(
+    document: Res<EditorDocumentRes>,
+    view: Res<EditorViewRes>,
+    mut session: ResMut<ProjectSessionRes>,
+    mut ready: ResMut<ExportReadyRes>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    let view = view_prefs(&view);
+    if let Some(mut client) = client {
+        if let Some(request) = session.copy_step(&document.0, view) {
+            let req = client.submit(request);
+            session.attach_copy(req);
+        }
+        for request in session.take_followups() {
+            client.submit(request);
+        }
+    }
+    if let Some(bytes) = session.take_memory_export(&document.0, view) {
+        ready.0 = Some(ExportReady { file_name: export_file_name(session.name()), bytes });
+    }
+}
+
 /// Envía el `rename` que el encabezado dejó decidido. Corre en cualquier pantalla:
 /// una petición ya decidida no debe quedarse sin enviar si el usuario sale.
 pub fn project_rename_driver(
@@ -1108,6 +1136,12 @@ impl Plugin for ProjectSessionPlugin {
             .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
             .add_systems(Update, project_back_shortcut.in_set(ScreenSet::Editor))
             .add_systems(Update, project_rename_driver.before(project_session_replies))
+            .add_systems(Update, project_recovery_driver.after(project_session_replies))
+            .add_systems(
+                bevy_egui::EguiPrimaryContextPass,
+                // Bajo la barra superior (menú Archivo + encabezado), no encima.
+                recover::project_banner_ui.after(crate::ui::workspace_ui).in_set(ScreenSet::Editor),
+            )
             .add_systems(Update, project_session_replies.after(poll_store_replies))
             .add_systems(
                 Update,
@@ -1122,6 +1156,15 @@ impl Plugin for ProjectSessionPlugin {
             );
     }
 }
+
+mod recover;
+
+#[cfg(test)]
+mod tests_recover_e2e;
+pub use recover::{copy_name, Banner, BannerAction};
+
+#[cfg(test)]
+mod tests_recover;
 
 #[cfg(test)]
 mod tests_rename;
@@ -2127,12 +2170,12 @@ mod header_tests {
     }
 
     #[test]
-    fn con_proyecto_el_boton_es_volver_y_con_conflicto_tambien_sobrescribir() {
+    fn con_proyecto_el_boton_es_volver_y_con_conflicto_sigue_siendo_solo_volver() {
         let mut s = session(true);
         assert_eq!(s.header_actions(), vec![HeaderAction::Back]);
         assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
         fail(&mut s, StoreError::Conflict { current: Fingerprint::of(b"otra") });
-        assert_eq!(s.header_actions(), vec![HeaderAction::Back, HeaderAction::Overwrite]);
+        assert_eq!(s.header_actions(), vec![HeaderAction::Back], "Sobrescribir vive en el banner");
     }
 
     #[test]
