@@ -74,6 +74,8 @@ pub struct Saved {
 pub struct InitReport {
     /// `.tmp` huérfanos barridos (restos de una escritura interrumpida).
     pub swept_tmp: usize,
+    /// Proyectos de la papelera que ya llevaban 30 días y se eliminaron.
+    pub purged: usize,
 }
 
 pub struct DirStore<V: Vfs, C: Clock, I: IdSource> {
@@ -149,7 +151,10 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         for id in self.project_ids().await? {
             swept += self.sweep_tmp(&Self::dir(id)?).await;
         }
-        Ok(InitReport { swept_tmp: swept })
+        // Lo vencido en la papelera se elimina al arrancar. Un fallo aquí no impide
+        // arrancar: se reintenta la próxima vez.
+        let purged = self.purge_expired().await.map_or(0, |p| p.len());
+        Ok(InitReport { swept_tmp: swept, purged })
     }
 
     /// Borra los `*.tmp` (archivos) de un directorio. Mejor esfuerzo: un resto
@@ -491,6 +496,12 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         Ok(decode_png_rgba8(&bytes).ok().map(|(width, height, rgba)| Thumb { width, height, rgba }))
     }
 }
+
+mod lifecycle;
+pub use lifecycle::{
+    trash_days_left, MigrationOutcome, Prefs, SessionState, MIGRATED_FILE, PREFS_FILE,
+    SESSION_FILE, TRASH_RETENTION_MS,
+};
 
 #[cfg(test)]
 mod tests;

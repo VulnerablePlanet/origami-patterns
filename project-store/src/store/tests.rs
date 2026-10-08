@@ -55,6 +55,15 @@ contract_tests!(
     thumbnails_respect_the_size_caps,
     list_marks_locked_projects_without_taking_the_lock,
     optimistic_concurrency_end_to_end,
+    trash_and_restore_keep_the_folder_and_the_dates,
+    purge_only_works_from_the_trash,
+    purge_expired_boundary_is_exact,
+    a_backwards_clock_never_purges,
+    purge_expired_only_sweeps_what_is_provably_expired,
+    init_purges_expired_projects,
+    session_and_prefs_roundtrip_and_tolerate_garbage,
+    migrate_legacy_creates_recovered_projects_once,
+    migrate_legacy_rejects_damaged_and_empty,
 );
 
 // ------------------------------------------------ solo con MemVfs: lecturas
@@ -318,5 +327,103 @@ fn vfs_errors_surface_as_store_errors() {
         store.vfs().inject(Op::Read, "project.origami", Fault::Permission, Some(1));
         assert!(matches!(store.open(m.id).await, Err(StoreError::Io(_))));
         let _ = VfsError::NotFound; // el tipo del puerto sigue siendo el de `Vfs`
+    });
+}
+
+// ------------------------------------------------------ T8.2: purga a medias
+
+/// Un fallo al borrar `project.origami` (lo PRIMERO que se borra) no cambia
+/// nada: sigue en la papelera, entero, y la purga se reintenta.
+#[test]
+fn a_purge_that_fails_on_the_origami_changes_nothing_and_can_be_retried() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Cruz")).await.unwrap();
+        store.trash(m.id).await.unwrap();
+        store.vfs().inject(Op::Remove, "project.origami", Fault::Io("antivirus".into()), Some(1));
+
+        assert!(matches!(store.purge(m.id).await, Err(StoreError::Io(_))));
+        let listed = store.list().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].meta.trashed_at.is_some(), "sigue en la papelera");
+        assert!(store.vfs().peek(&path(m.id, PROJECT_FILE)).is_some());
+        assert!(store.vfs().peek(&path(m.id, META_FILE)).is_some());
+
+        store.purge(m.id).await.expect("el reintento sí");
+        assert!(store.list().await.unwrap().is_empty());
+    });
+}
+
+/// Orden de borrado: `project.origami` primero. Si falla el resto, la carpeta
+/// ya no se lista (no queda un «medio borrado» ACTIVO) y el siguiente arranque
+/// la barre porque su `meta.json` dice «papelera vencida».
+#[test]
+fn a_purge_that_fails_after_the_origami_leaves_no_listed_half_project_and_is_swept_later() {
+    run(async {
+        let (store, clock) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Cruz")).await.unwrap();
+        store.trash(m.id).await.unwrap();
+        clock.0.advance(TRASH_RETENTION_MS);
+        // Falla el borrado de la CARPETA (la ruta termina en el uuid), no el del archivo.
+        store.vfs().inject(Op::Remove, &m.id.as_dir_name(), Fault::Io("bloqueada".into()), Some(1));
+
+        assert_eq!(store.purge_expired().await.unwrap(), vec![m.id], "el proyecto ya no existe");
+        assert!(store.list().await.unwrap().is_empty(), "no se lista ni como activo ni como nada");
+        assert!(
+            store.vfs().peek(&path(m.id, PROJECT_FILE)).is_none(),
+            "el .origami se borró primero"
+        );
+        assert!(store.vfs().peek(&path(m.id, META_FILE)).is_some(), "el resto sigue en disco");
+
+        // Siguiente arranque: se barre el resto (y no se vuelve a contar).
+        assert_eq!(store.purge_expired().await.unwrap(), vec![]);
+        assert!(store.vfs().peek(&path(m.id, META_FILE)).is_none());
+        assert!(store.vfs().dir_keys().is_empty(), "ni la carpeta queda");
+    });
+}
+
+/// La purga manual de un proyecto cuya carpeta no se puede borrar del todo
+/// también lo hace desaparecer (el `.origami` ya no está).
+#[test]
+fn a_manual_purge_removes_the_origami_even_if_the_folder_cleanup_fails() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(None).await.unwrap();
+        store.trash(m.id).await.unwrap();
+        store.vfs().inject(Op::Remove, &m.id.as_dir_name(), Fault::Io("x".into()), Some(1));
+        store.purge(m.id).await.unwrap();
+        assert!(store.list().await.unwrap().is_empty());
+        assert_eq!(store.export(m.id).await, Err(StoreError::NotFound));
+    });
+}
+
+/// PS-ATOM-1 / PS-META-2: un fallo al escribir `meta.json` al mandar a la
+/// papelera no deja el proyecto a medias: el error sale y sigue activo.
+#[test]
+fn a_failed_trash_leaves_the_project_active() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let m = store.create(None).await.unwrap();
+        store.vfs().inject(Op::Write, "meta.json", Fault::Quota, Some(1));
+        assert_eq!(store.trash(m.id).await, Err(StoreError::QuotaExceeded));
+        assert!(store.list().await.unwrap()[0].meta.trashed_at.is_none());
+    });
+}
+
+/// La migración no deja un proyecto huérfano si no puede registrarse.
+#[test]
+fn a_migration_that_cannot_be_recorded_leaves_no_project_behind() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let bytes = save_project("autosave", &rich_document(), None).into_bytes();
+        store.vfs().inject(Op::Write, "migrated.json", Fault::Quota, Some(1));
+        assert_eq!(store.migrate_legacy("cwd:x", &bytes).await, Err(StoreError::QuotaExceeded));
+        assert!(store.list().await.unwrap().is_empty(), "sin registro no hay proyecto");
+        assert!(store.vfs().dir_keys().is_empty(), "ni carpeta");
+        // Y se puede reintentar.
+        assert!(matches!(
+            store.migrate_legacy("cwd:x", &bytes).await,
+            Ok(crate::store::MigrationOutcome::Migrated(_))
+        ));
     });
 }

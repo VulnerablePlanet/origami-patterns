@@ -52,6 +52,15 @@ contract_tests!(
     thumbnails_respect_the_size_caps,
     list_marks_locked_projects_without_taking_the_lock,
     optimistic_concurrency_end_to_end,
+    trash_and_restore_keep_the_folder_and_the_dates,
+    purge_only_works_from_the_trash,
+    purge_expired_boundary_is_exact,
+    a_backwards_clock_never_purges,
+    purge_expired_only_sweeps_what_is_provably_expired,
+    init_purges_expired_projects,
+    session_and_prefs_roundtrip_and_tolerate_garbage,
+    migrate_legacy_creates_recovered_projects_once,
+    migrate_legacy_rejects_damaged_and_empty,
 );
 
 #[test]
@@ -128,4 +137,35 @@ fn list_with_locks_sees_the_real_os_lock() {
         let abierto = store.open(a.id).await.unwrap();
         store.save(a.id, &abierto.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
     });
+}
+
+/// PM-MIG-1: el autosave antiguo NUNCA se toca. El almacén solo recibe sus
+/// bytes: tras migrar, el archivo original sigue idéntico, con la misma fecha.
+#[test]
+fn migrating_a_legacy_autosave_never_touches_the_original() {
+    use project_store::MigrationOutcome;
+    let dir = tempfile::tempdir().unwrap();
+    let almacen = dir.path().join("proyectos");
+    std::fs::create_dir(&almacen).unwrap();
+    let original = dir.path().join("origami-autosave.origami");
+    let bytes = formats::project::save_project("autosave", &contract::rich_document(), None);
+    std::fs::write(&original, &bytes).unwrap();
+    let antes = std::fs::metadata(&original).unwrap().modified().unwrap();
+
+    let store = DirStore::new(
+        StdVfs::new(&almacen),
+        ManualClock::new(1_800_000_000_000),
+        RandomIdsForTests::new(4),
+    );
+    run(async {
+        store.init().await.unwrap();
+        let leido = std::fs::read(&original).unwrap();
+        let r = store.migrate_legacy("cwd:origami-autosave.origami", &leido).await.unwrap();
+        assert!(matches!(r, MigrationOutcome::Migrated(_)));
+        let otra_vez = store.migrate_legacy("cwd:origami-autosave.origami", &leido).await.unwrap();
+        assert_eq!(otra_vez, MigrationOutcome::AlreadyMigrated);
+    });
+    assert_eq!(std::fs::read(&original).unwrap(), bytes.as_bytes(), "bytes idénticos");
+    assert_eq!(std::fs::metadata(&original).unwrap().modified().unwrap(), antes, "misma fecha");
+    assert!(almacen.join("migrated.json").is_file());
 }

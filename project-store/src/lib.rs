@@ -45,7 +45,10 @@ pub use mem_vfs::{Fault, MemVfs, Op};
 pub use meta::{Health, ListedProject, ProjectMeta, ProjectName};
 #[cfg(not(target_arch = "wasm32"))]
 pub use std_vfs::StdVfs;
-pub use store::{DirStore, InitReport, OpenedProject, Saved};
+pub use store::{
+    trash_days_left, DirStore, InitReport, MigrationOutcome, OpenedProject, Prefs, Saved,
+    SessionState, TRASH_RETENTION_MS,
+};
 pub use thumb::{Thumb, ThumbPolicy};
 pub use vfs::{DirEntry, Vfs};
 pub use vpath::{PathError, Segment, VPath};

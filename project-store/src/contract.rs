@@ -680,6 +680,289 @@ pub async fn optimistic_concurrency_end_to_end<V: Vfs>(vfs: V) {
     assert_eq!(store.open(m.id).await.unwrap().file.document, doc_b);
 }
 
+// ----------------------------------------------- F2: papelera, sesión, migración
+
+use crate::store::{MIGRATED_FILE, PREFS_FILE, SESSION_FILE, TRASH_RETENTION_MS};
+
+/// PS-TRASH-2/3 (T8.1): `trash` y `restore` son estados; la carpeta no se mueve.
+pub async fn trash_and_restore_keep_the_folder_and_the_dates<V: Vfs>(vfs: V) {
+    let (store, clock) = new_store(vfs).await;
+    let a = store.create(Some("Grulla")).await.unwrap();
+    let b = store.create(Some("Rana")).await.unwrap();
+    clock.0.advance(5_000);
+    store.save(a.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+    let antes = store.list().await.unwrap().into_iter().find(|p| p.meta.id == a.id).unwrap().meta;
+    clock.0.advance(7_000);
+
+    let t = store.trash(a.id).await.unwrap();
+    assert_eq!(t.trashed_at, Some(clock.now()));
+    assert_eq!(t.modified_at, antes.modified_at, "papelera no cuenta como modificación");
+    let dir = VPath::root().join(&a.id.as_dir_name()).unwrap();
+    assert!(store.vfs().modified_ms(&dir).await.unwrap().is_some(), "la carpeta NO se mueve");
+    // Sigue en el listado (la vista de activos filtra por `trashed_at`), exportable y abrible.
+    let listado = store.list().await.unwrap();
+    let la = listado.iter().find(|p| p.meta.id == a.id).unwrap();
+    assert_eq!(la.meta.trashed_at, Some(clock.now()));
+    assert!(listado.iter().find(|p| p.meta.id == b.id).unwrap().meta.trashed_at.is_none());
+    assert_eq!(
+        store.export(a.id).await.unwrap(),
+        store.vfs().read(&project_path(a.id, PROJECT_FILE)).await.unwrap().unwrap()
+    );
+    assert!(store.open(a.id).await.is_ok());
+    // En la papelera no se guarda.
+    assert_eq!(
+        store.save(a.id, &rich_document(), None, None, ThumbPolicy::Skip).await,
+        Err(StoreError::InTrash)
+    );
+    // Repetir no cambia la fecha original.
+    clock.0.advance(1_000);
+    assert_eq!(store.trash(a.id).await.unwrap().trashed_at, t.trashed_at);
+
+    // Restaurar: vuelve igual que estaba.
+    clock.0.advance(1_000);
+    let r = store.restore(a.id).await.unwrap();
+    assert_eq!(r.trashed_at, None);
+    assert_eq!((r.name.as_str(), r.modified_at), ("Grulla", antes.modified_at));
+    assert_eq!(r.revision, antes.revision);
+    store.save(a.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+
+    // Errores tipados.
+    assert_eq!(store.restore(a.id).await, Err(StoreError::NotInTrash));
+    assert_eq!(store.trash(foreign_id(1)).await, Err(StoreError::NotFound));
+    assert_eq!(store.restore(foreign_id(1)).await, Err(StoreError::NotFound));
+}
+
+/// PS-TRASH-5 (T8.1): `purge` solo desde la papelera; borra por completo.
+pub async fn purge_only_works_from_the_trash<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let a = store.create(None).await.unwrap();
+    assert_eq!(store.purge(a.id).await, Err(StoreError::NotInTrash));
+    assert_eq!(store.list().await.unwrap().len(), 1, "el activo sigue ahí");
+    assert_eq!(store.purge(foreign_id(2)).await, Err(StoreError::NotFound));
+
+    store.trash(a.id).await.unwrap();
+    store.purge(a.id).await.unwrap();
+    assert!(store.list().await.unwrap().is_empty());
+    assert_eq!(store.export(a.id).await, Err(StoreError::NotFound));
+    let dir = VPath::root().join(&a.id.as_dir_name()).unwrap();
+    assert_eq!(store.vfs().modified_ms(&dir).await.unwrap(), None, "ni la carpeta queda");
+}
+
+/// PS-TRASH-4 (T8.2): el límite es EXACTO, `T+30d−1ms` sigue y `T+30d` purga.
+pub async fn purge_expired_boundary_is_exact<V: Vfs>(vfs: V) {
+    assert_eq!(TRASH_RETENTION_MS, 2_592_000_000, "30 × 24 h en ms");
+    let (store, clock) = new_store(vfs).await;
+    let vencido = store.create(Some("Vencido")).await.unwrap();
+    let activo = store.create(Some("Activo")).await.unwrap();
+    store.trash(vencido.id).await.unwrap();
+    let t0 = clock.now().0;
+    // Otro que entra en la papelera más tarde: no vence con el primero.
+    clock.0.set(t0 + 1_000);
+    let tardio = store.create(Some("Tardío")).await.unwrap();
+    store.trash(tardio.id).await.unwrap();
+
+    clock.0.set(t0 + TRASH_RETENTION_MS - 1);
+    assert_eq!(store.purge_expired().await.unwrap(), vec![], "29 d 23 h 59 min… sigue");
+    assert_eq!(store.list().await.unwrap().len(), 3);
+
+    clock.0.set(t0 + TRASH_RETENTION_MS);
+    assert_eq!(store.purge_expired().await.unwrap(), vec![vencido.id], "justo 30 d: purga");
+    let quedan: Vec<ProjectId> = store.list().await.unwrap().iter().map(|p| p.meta.id).collect();
+    assert!(quedan.contains(&activo.id) && quedan.contains(&tardio.id) && quedan.len() == 2);
+    assert_eq!(store.export(vencido.id).await, Err(StoreError::NotFound));
+
+    // El tardío vence 1 s después.
+    clock.0.set(t0 + 1_000 + TRASH_RETENTION_MS);
+    assert_eq!(store.purge_expired().await.unwrap(), vec![tardio.id]);
+    assert_eq!(store.purge_expired().await.unwrap(), vec![], "nada más que purgar");
+}
+
+/// PS-TRASH-4 (T8.2): un reloj atrasado NUNCA purga.
+pub async fn a_backwards_clock_never_purges<V: Vfs>(vfs: V) {
+    let (store, clock) = new_store(vfs).await;
+    let a = store.create(None).await.unwrap();
+    store.trash(a.id).await.unwrap();
+    let t0 = clock.now().0;
+    for ahora in [t0 - 1, t0 - TRASH_RETENTION_MS, t0 - 10 * TRASH_RETENTION_MS, i64::MIN / 2] {
+        clock.0.set(ahora);
+        assert_eq!(store.purge_expired().await.unwrap(), vec![], "reloj en {ahora}");
+    }
+    assert_eq!(store.list().await.unwrap().len(), 1);
+}
+
+/// PS-TRASH-4 (T8.2): lo que no es un proyecto vencido no se toca.
+pub async fn purge_expired_only_sweeps_what_is_provably_expired<V: Vfs>(vfs: V) {
+    let (store, clock) = new_store(vfs).await;
+    let vfs = store.vfs();
+    let t0 = clock.now().0;
+    let en_papelera = |id: ProjectId, desde: i64| ProjectMeta {
+        id,
+        name: crate::meta::ProjectName::parse("Resto").unwrap(),
+        created_at: UtcMillis(t0),
+        modified_at: UtcMillis(t0),
+        trashed_at: Some(UtcMillis(desde)),
+        format_version: 1,
+        revision: 0,
+    };
+    let solo_meta = |n: u64| {
+        let id = foreign_id(10 + n);
+        let dir = VPath::root().join(&id.as_dir_name()).unwrap();
+        (id, dir)
+    };
+
+    // (1) Sin `.origami` y SIN `meta.json`: ajeno, no se toca.
+    let (_, dir1) = solo_meta(1);
+    vfs.create_dir_all(&dir1).await.unwrap();
+    vfs.write_atomic(&dir1.join("notas.txt").unwrap(), b"mio").await.unwrap();
+    // (2) Sin `.origami`, meta de papelera VENCIDA: resto de una purga a medias, se barre.
+    let (id2, dir2) = solo_meta(2);
+    vfs.create_dir_all(&dir2).await.unwrap();
+    let vencida = en_papelera(id2, t0 - TRASH_RETENTION_MS);
+    vfs.write_atomic(&dir2.join(META_FILE).unwrap(), vencida.to_json().as_bytes()).await.unwrap();
+    // (3) Sin `.origami`, meta de papelera NO vencida: no se toca.
+    let (id3, dir3) = solo_meta(3);
+    vfs.create_dir_all(&dir3).await.unwrap();
+    let reciente = en_papelera(id3, t0);
+    vfs.write_atomic(&dir3.join(META_FILE).unwrap(), reciente.to_json().as_bytes()).await.unwrap();
+    // (4) Sin `.origami`, meta ACTIVA (sin papelera): no se toca.
+    let (id4, dir4) = solo_meta(4);
+    vfs.create_dir_all(&dir4).await.unwrap();
+    let mut activa = en_papelera(id4, t0 - TRASH_RETENTION_MS);
+    activa.trashed_at = None;
+    vfs.write_atomic(&dir4.join(META_FILE).unwrap(), activa.to_json().as_bytes()).await.unwrap();
+
+    store.purge_expired().await.unwrap();
+    assert!(vfs.modified_ms(&dir1.join("notas.txt").unwrap()).await.unwrap().is_some());
+    assert_eq!(vfs.modified_ms(&dir2).await.unwrap(), None, "el resto vencido se barre");
+    assert!(vfs.modified_ms(&dir3.join(META_FILE).unwrap()).await.unwrap().is_some());
+    assert!(vfs.modified_ms(&dir4.join(META_FILE).unwrap()).await.unwrap().is_some());
+}
+
+/// `init` purga lo vencido al arrancar (PS-TRASH-4) y lo cuenta.
+pub async fn init_purges_expired_projects<V: Vfs>(vfs: V) {
+    let (store, clock) = new_store(vfs).await;
+    let a = store.create(None).await.unwrap();
+    store.trash(a.id).await.unwrap();
+    clock.0.advance(TRASH_RETENTION_MS);
+    let report = store.init().await.unwrap();
+    assert_eq!(report.purged, 1);
+    assert!(store.list().await.unwrap().is_empty());
+}
+
+/// T8.3: `session.json` y `prefs.json`; lo corrupto da el valor por defecto.
+pub async fn session_and_prefs_roundtrip_and_tolerate_garbage<V: Vfs>(vfs: V) {
+    use crate::store::{Prefs, SessionState};
+    let (store, _) = new_store(vfs).await;
+    assert_eq!(store.session().await, SessionState::default());
+    assert_eq!(store.prefs().await, Prefs::default());
+
+    let a = store.create(None).await.unwrap();
+    store.set_session(Some(a.id)).await.unwrap();
+    assert_eq!(store.session().await.active, Some(a.id));
+    store.set_session(None).await.unwrap();
+    assert_eq!(store.session().await.active, None);
+
+    let prefs = Prefs { sort: Some("nombre".to_string()), durability_ack: true };
+    store.set_prefs(&prefs).await.unwrap();
+    assert_eq!(store.prefs().await, prefs);
+
+    // Basura, JSON de otra forma o un id peligroso: valor por defecto, sin error.
+    for basura in [&b"no es json"[..], b"[]", b"{\"active\": \"../x\"}", b"", b"\xff\xfe"] {
+        let s = VPath::root().join(SESSION_FILE).unwrap();
+        store.vfs().write_atomic(&s, basura).await.unwrap();
+        assert_eq!(store.session().await, SessionState::default(), "{basura:?}");
+    }
+    for basura in [&b"no es json"[..], b"[1]", b"{\"durability_ack\": 3}"] {
+        let p = VPath::root().join(PREFS_FILE).unwrap();
+        store.vfs().write_atomic(&p, basura).await.unwrap();
+        assert_eq!(store.prefs().await, Prefs::default(), "{basura:?}");
+    }
+    // Campos desconocidos y faltantes se toleran.
+    let p = VPath::root().join(PREFS_FILE).unwrap();
+    store.vfs().write_atomic(&p, b"{\"sort\":\"creado\",\"futuro\":1}").await.unwrap();
+    assert_eq!(store.prefs().await, Prefs { sort: Some("creado".into()), durability_ack: false });
+    // Estos archivos no son proyectos.
+    assert_eq!(store.list().await.unwrap().len(), 1);
+}
+
+fn legacy_bytes(creases: usize) -> Vec<u8> {
+    save_project("autosave", &random_document(77, creases), None).into_bytes()
+}
+
+/// PM-MIG-1 (T8.4): válido y no vacío ⇒ «Recuperado»; idempotente; el
+/// contenido cambiado ⇒ «Recuperado 2».
+pub async fn migrate_legacy_creates_recovered_projects_once<V: Vfs>(vfs: V) {
+    use crate::fingerprint::Fingerprint;
+    use crate::store::MigrationOutcome;
+    let (store, clock) = new_store(vfs).await;
+    let v1 = legacy_bytes(4);
+
+    let MigrationOutcome::Migrated(m) = store.migrate_legacy("cwd:autosave", &v1).await.unwrap()
+    else {
+        panic!("debía migrar");
+    };
+    assert_eq!(m.name.as_str(), "Recuperado");
+    assert_eq!(store.open(m.id).await.unwrap().file.document, random_document(77, 4));
+
+    // `migrated.json` apunta al proyecto con la huella y la longitud del original.
+    let bytes =
+        store.vfs().read(&VPath::root().join(MIGRATED_FILE).unwrap()).await.unwrap().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let e = &json.as_array().unwrap()[0];
+    assert_eq!(e["origin"], "cwd:autosave");
+    assert_eq!(e["hash"], Fingerprint::of(&v1).to_string());
+    assert_eq!(e["len"], v1.len());
+    assert_eq!(e["project"], m.id.as_dir_name());
+    assert_eq!(e["at"], clock.now().0);
+
+    // Lo mismo desde el mismo origen: nada nuevo.
+    assert_eq!(
+        store.migrate_legacy("cwd:autosave", &v1).await.unwrap(),
+        MigrationOutcome::AlreadyMigrated
+    );
+    assert_eq!(store.list().await.unwrap().len(), 1);
+
+    // Contenido cambiado (el usuario siguió trabajando con la build vieja).
+    let v2 = legacy_bytes(6);
+    let MigrationOutcome::Migrated(m2) = store.migrate_legacy("cwd:autosave", &v2).await.unwrap()
+    else {
+        panic!("debía migrar");
+    };
+    assert_eq!(m2.name.as_str(), "Recuperado 2");
+    // El mismo contenido desde OTRO origen es otra pareja (origen, huella).
+    let MigrationOutcome::Migrated(m3) = store.migrate_legacy("exe:autosave", &v1).await.unwrap()
+    else {
+        panic!("otro origen migra");
+    };
+    assert_eq!(m3.name.as_str(), "Recuperado 3");
+    assert_eq!(store.list().await.unwrap().len(), 3);
+}
+
+/// PM-MIG-1 (T8.4): corrupto ⇒ `Damaged`, vacío ⇒ `Empty`; en ambos casos no
+/// se crea nada ni se registra (se podrá reintentar).
+pub async fn migrate_legacy_rejects_damaged_and_empty<V: Vfs>(vfs: V) {
+    use crate::store::MigrationOutcome;
+    let (store, _) = new_store(vfs).await;
+    for roto in [&b"no es un proyecto"[..], b"", b"{\"version\": 99}", b"\xff\xfe\x00"] {
+        let r = store.migrate_legacy("cwd:autosave", roto).await.unwrap();
+        assert!(matches!(r, MigrationOutcome::Damaged(_)), "{roto:?}: {r:?}");
+    }
+    let vacio = save_project("autosave", &EditorDocument::default(), None).into_bytes();
+    assert_eq!(
+        store.migrate_legacy("cwd:autosave", &vacio).await.unwrap(),
+        MigrationOutcome::Empty
+    );
+    assert!(store.list().await.unwrap().is_empty(), "no se creó nada");
+    assert_eq!(
+        store.vfs().read(&VPath::root().join(MIGRATED_FILE).unwrap()).await.unwrap(),
+        None,
+        "no se registró nada"
+    );
+    // Demasiado grande: se rechaza antes de parsear.
+    let enorme = vec![b' '; crate::store::MAX_IMPORT_BYTES + 1];
+    assert_eq!(store.migrate_legacy("cwd:autosave", &enorme).await, Err(StoreError::TooLarge));
+}
+
 // ----------------------------------------------------------------- todo
 
 /// Todos los escenarios, cada uno con un `Vfs` nuevo de `make`.
@@ -707,4 +990,13 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     thumbnails_respect_the_size_caps(make()).await;
     list_marks_locked_projects_without_taking_the_lock(make()).await;
     optimistic_concurrency_end_to_end(make()).await;
+    trash_and_restore_keep_the_folder_and_the_dates(make()).await;
+    purge_only_works_from_the_trash(make()).await;
+    purge_expired_boundary_is_exact(make()).await;
+    a_backwards_clock_never_purges(make()).await;
+    purge_expired_only_sweeps_what_is_provably_expired(make()).await;
+    init_purges_expired_projects(make()).await;
+    session_and_prefs_roundtrip_and_tolerate_garbage(make()).await;
+    migrate_legacy_creates_recovered_projects_once(make()).await;
+    migrate_legacy_rejects_damaged_and_empty(make()).await;
 }

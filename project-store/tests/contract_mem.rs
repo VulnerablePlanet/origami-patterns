@@ -48,6 +48,15 @@ contract_tests!(
     thumbnails_respect_the_size_caps,
     list_marks_locked_projects_without_taking_the_lock,
     optimistic_concurrency_end_to_end,
+    trash_and_restore_keep_the_folder_and_the_dates,
+    purge_only_works_from_the_trash,
+    purge_expired_boundary_is_exact,
+    a_backwards_clock_never_purges,
+    purge_expired_only_sweeps_what_is_provably_expired,
+    init_purges_expired_projects,
+    session_and_prefs_roundtrip_and_tolerate_garbage,
+    migrate_legacy_creates_recovered_projects_once,
+    migrate_legacy_rejects_damaged_and_empty,
 );
 
 /// `run_all` es lo que ejecutará cada adaptador de una vez: tiene que cubrir
