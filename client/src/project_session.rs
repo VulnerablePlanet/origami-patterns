@@ -219,6 +219,14 @@ pub struct ProjectSessionRes {
     name: String,
     export: ExportPhase,
     export_result: Option<Result<Vec<u8>, String>>,
+    /// Renombrado en línea desde el encabezado.
+    rename: crate::rename::RenameState,
+    rename_focus_pending: bool,
+    /// La petición de `rename` ya decidida, a la espera de que un sistema la envíe.
+    rename_request: Option<StoreRequest>,
+    rename_req: Option<ReqId>,
+    /// Lo que el encabezado dice del último renombrado (vacío revertido, fallo).
+    rename_notice: Option<String>,
 }
 
 impl ProjectSessionRes {
@@ -245,6 +253,11 @@ impl ProjectSessionRes {
             name: String::new(),
             export: ExportPhase::Idle,
             export_result: None,
+            rename: crate::rename::RenameState::default(),
+            rename_focus_pending: false,
+            rename_request: None,
+            rename_req: None,
+            rename_notice: None,
         }
     }
 
@@ -332,6 +345,9 @@ impl ProjectSessionRes {
     /// Aplica la respuesta del almacén a un guardado. Las que no son de nuestro
     /// guardado en vuelo se ignoran (devuelve `false`).
     pub fn on_reply(&mut self, reply: &StoreEnvelope) -> bool {
+        if self.on_rename_reply(reply) {
+            return true;
+        }
         if let ExportPhase::Exporting(Some(req)) = self.export {
             if reply.id == req {
                 self.export = ExportPhase::Idle;
@@ -642,6 +658,77 @@ impl ProjectSessionRes {
         }
     }
 
+    // ---- Renombrado desde el encabezado (T15.4) ----
+
+    /// Empieza a editar el nombre del proyecto abierto. No si no hay proyecto o si
+    /// está abierto en solo lectura (otra ventana lo tiene).
+    pub fn begin_rename(&mut self) -> bool {
+        let Some(id) = self.id.filter(|_| self.writable) else { return false };
+        self.rename.begin(id, &self.name);
+        self.rename_focus_pending = true;
+        self.rename_notice = None;
+        true
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        self.rename.is_editing()
+    }
+
+    pub fn rename_text(&self) -> Option<&str> {
+        self.rename.buffer()
+    }
+
+    pub fn set_rename_text(&mut self, text: &str) {
+        self.rename.set_buffer(text);
+    }
+
+    /// Enter o perder el foco. Deja UNA petición de `rename` lista (o un aviso).
+    pub fn confirm_rename(&mut self) {
+        use crate::rename::RenameOutcome;
+        match self.rename.confirm() {
+            RenameOutcome::Rename { id, name } => {
+                self.rename_request = Some(StoreRequest::Rename { id, name });
+            }
+            RenameOutcome::Reverted { notice } => self.rename_notice = Some(notice),
+            RenameOutcome::Nothing | RenameOutcome::Unchanged => {}
+        }
+    }
+
+    pub fn cancel_rename(&mut self) {
+        self.rename.cancel();
+    }
+
+    /// La petición de `rename` pendiente de enviar.
+    pub fn take_rename_request(&mut self) -> Option<StoreRequest> {
+        self.rename_request.take()
+    }
+
+    /// Anota el id con el que se envió el `rename`.
+    pub fn attach_rename(&mut self, req: ReqId) {
+        self.rename_req = Some(req);
+    }
+
+    pub fn rename_notice(&self) -> Option<&str> {
+        self.rename_notice.as_deref()
+    }
+
+    /// La respuesta al `rename` enviado desde el encabezado.
+    fn on_rename_reply(&mut self, reply: &StoreEnvelope) -> bool {
+        if self.rename_req != Some(reply.id) {
+            return false;
+        }
+        self.rename_req = None;
+        match &reply.result {
+            Ok(StoreReply::Renamed(meta)) if Some(meta.id) == self.id => {
+                self.name = meta.name.as_str().to_string();
+                self.rename_notice = None;
+            }
+            Ok(_) => {}
+            Err(e) => self.rename_notice = Some(format!("No se pudo renombrar el proyecto: {e}")),
+        }
+        true
+    }
+
     /// Anota el id con el que se envió el guardado en vuelo.
     pub fn attach(&mut self, req: ReqId) {
         if self.export == ExportPhase::Exporting(None) {
@@ -714,6 +801,7 @@ pub fn paint_project_header(
             clicked = Some(action);
         }
     }
+    paint_project_name(ui, session);
     let color = match indicator {
         SaveIndicator::Saved => egui::Color32::from_rgb(90, 160, 90),
         SaveIndicator::Saving | SaveIndicator::Unsaved => egui::Color32::from_rgb(200, 160, 60),
@@ -740,6 +828,40 @@ pub fn paint_project_header(
     }
     if let Some(action) = clicked {
         session.apply(action);
+    }
+}
+
+/// El nombre del proyecto en el encabezado: doble clic para renombrarlo. Mientras
+/// se edita: Enter o perder el foco confirman, Escape cancela.
+fn paint_project_name(ui: &mut egui::Ui, session: &mut ProjectSessionRes) {
+    if session.is_renaming() {
+        let mut text = session.rename_text().unwrap_or_default().to_string();
+        let edit = egui::TextEdit::singleline(&mut text)
+            .char_limit(crate::rename::NAME_LIMIT)
+            .desired_width(220.0);
+        let response = ui.add(edit);
+        if std::mem::take(&mut session.rename_focus_pending) {
+            response.request_focus();
+        }
+        session.set_rename_text(&text);
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            session.cancel_rename();
+        } else if response.lost_focus() {
+            session.confirm_rename();
+        }
+        return;
+    }
+    let name = ui.add(
+        egui::Label::new(egui::RichText::new(session.name()).strong()).sense(egui::Sense::click()),
+    );
+    if session.writable() {
+        let name = name.on_hover_text("Doble clic para cambiar el nombre");
+        if name.double_clicked() {
+            session.begin_rename();
+        }
+    }
+    if let Some(notice) = session.rename_notice() {
+        ui.colored_label(egui::Color32::from_rgb(220, 170, 60), notice);
     }
 }
 
@@ -802,6 +924,19 @@ pub fn project_export_driver(
             }
         }
         None => {}
+    }
+}
+
+/// Envía el `rename` que el encabezado dejó decidido. Corre en cualquier pantalla:
+/// una petición ya decidida no debe quedarse sin enviar si el usuario sale.
+pub fn project_rename_driver(
+    mut session: ResMut<ProjectSessionRes>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    let Some(mut client) = client else { return };
+    if let Some(request) = session.take_rename_request() {
+        let req = client.submit(request);
+        session.attach_rename(req);
     }
 }
 
@@ -955,6 +1090,7 @@ impl Plugin for ProjectSessionPlugin {
             .add_message::<WindowCloseRequested>()
             .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
             .add_systems(Update, project_back_shortcut.in_set(ScreenSet::Editor))
+            .add_systems(Update, project_rename_driver.before(project_session_replies))
             .add_systems(Update, project_session_replies.after(poll_store_replies))
             .add_systems(
                 Update,
@@ -969,6 +1105,9 @@ impl Plugin for ProjectSessionPlugin {
             );
     }
 }
+
+#[cfg(test)]
+mod tests_rename;
 
 #[cfg(test)]
 mod tests {
@@ -1445,7 +1584,7 @@ mod leave_tests {
     }
 
     /// Una sesion abierta sobre el documento vacio.
-    fn session() -> ProjectSessionRes {
+    pub(super) fn session() -> ProjectSessionRes {
         ProjectSessionRes::begin(pid(), true, fp(), EditorDocument::default(), None)
     }
 

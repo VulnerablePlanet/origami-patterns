@@ -256,13 +256,19 @@ fn no_se_puede_pedir_borrar_para_siempre_un_proyecto_activo() {
 
 // ---- Peticiones del usuario (botones y teclas) ----
 
+const SUPR: ListKeys = ListKeys { delete: true, f2: false };
+
 #[test]
 fn supr_elimina_la_tarjeta_con_el_foco_solo_en_la_lista() {
     let id = existing(&mut client(), "x");
-    assert_eq!(key_intent(ListView::Projects, Some(id), true), Some(Intent::Delete(id)));
-    assert_eq!(key_intent(ListView::Projects, None, true), None, "sin tarjeta con foco");
-    assert_eq!(key_intent(ListView::Projects, Some(id), false), None, "sin pulsar");
-    assert_eq!(key_intent(ListView::Trash, Some(id), true), None, "en la papelera, no");
+    assert_eq!(key_intent(ListView::Projects, Some(id), SUPR, false), Some(Intent::Delete(id)));
+    assert_eq!(key_intent(ListView::Projects, None, SUPR, false), None, "sin tarjeta con foco");
+    assert_eq!(
+        key_intent(ListView::Projects, Some(id), ListKeys::default(), false),
+        None,
+        "sin pulsar"
+    );
+    assert_eq!(key_intent(ListView::Trash, Some(id), SUPR, false), None, "en la papelera, no");
 }
 
 #[test]

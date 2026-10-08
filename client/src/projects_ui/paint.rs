@@ -104,13 +104,40 @@ fn paint_list(
         }
         return;
     }
+    let mut rename_text = state.rename_text().map(str::to_string);
+    let rename_focus = std::mem::take(&mut state.rename_focus_pending);
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
             for card in &cards {
-                paint_card(ui, card, busy, focus, requested, focused);
+                match (&mut rename_text, card.renaming) {
+                    (Some(text), true) => paint_rename(ui, text, rename_focus, requested),
+                    _ => paint_card(ui, card, busy, focus, requested, focused),
+                }
             }
         });
     });
+    if let Some(text) = rename_text {
+        state.set_rename_text(&text);
+    }
+}
+
+/// El cuadro de texto que sustituye a la tarjeta mientras se renombra. Enter o
+/// perder el foco confirman; Escape cancela (y se mira primero: Escape también
+/// quita el foco).
+fn paint_rename(ui: &mut egui::Ui, text: &mut String, focus: bool, out: &mut Vec<Intent>) {
+    let edit = egui::TextEdit::singleline(text)
+        .char_limit(crate::rename::NAME_LIMIT)
+        .desired_width(CARD_WIDTH)
+        .margin(egui::vec2(8.0, 8.0));
+    let response = ui.add_sized(egui::vec2(CARD_WIDTH, CARD_HEIGHT), edit);
+    if focus {
+        response.request_focus();
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        out.push(Intent::RenameCancel);
+    } else if response.lost_focus() {
+        out.push(Intent::RenameConfirm);
+    }
 }
 
 fn paint_card(
@@ -156,6 +183,10 @@ fn paint_card(
 
 /// Las acciones de una tarjeta (menú «⋯»).
 fn card_menu(ui: &mut egui::Ui, card: &Card, out: &mut Vec<Intent>) {
+    if card.damaged.is_none() && ui.button("Renombrar").clicked() {
+        out.push(Intent::BeginRename(card.id));
+        ui.close();
+    }
     if card.damaged.is_none() && ui.button("Exportar…").clicked() {
         out.push(Intent::Export(card.id));
         ui.close();
@@ -447,5 +478,62 @@ mod tests {
             }
         }
         assert_eq!(state.toasts_held.len(), 1, "con el cursor encima se retiene");
+    }
+
+    // ---- Renombrado en línea (T15.4) ----
+
+    fn frame_con(ctx: &egui::Context, state: &mut ProjectsScreenRes, events: Vec<egui::Event>) {
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let input = egui::RawInput { screen_rect: Some(pantalla), events, ..Default::default() };
+        let _ = ctx.run(input, |ctx| paint_projects(ctx, state, UtcMillis(0)));
+    }
+
+    fn tecla(key: egui::Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn renombrando() -> (ProjectsScreenRes, ProjectId) {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        assert!(state.begin_rename(id));
+        (state, id)
+    }
+
+    #[test]
+    fn al_renombrar_la_tarjeta_enseña_un_cuadro_de_texto_con_lo_escrito_y_el_foco() {
+        let (mut state, _) = renombrando();
+        state.set_rename_text("Garza nueva");
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            frame_con(&ctx, &mut state, vec![]);
+        }
+        let full = ctx.run(egui::RawInput::default(), |ctx| {
+            paint_projects(ctx, &mut state, UtcMillis(0));
+        });
+        assert!(contiene(&texts(&full.shapes), "Garza nueva"));
+        assert!(ctx.memory(|m| m.focused().is_some()), "el cuadro de texto tiene el foco");
+    }
+
+    #[test]
+    fn enter_confirma_y_escape_cancela() {
+        for (key, esperado) in
+            [(egui::Key::Enter, Intent::RenameConfirm), (egui::Key::Escape, Intent::RenameCancel)]
+        {
+            let (mut state, _) = renombrando();
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                frame_con(&ctx, &mut state, vec![]);
+            }
+            assert!(state.take_intents().is_empty(), "sin pulsar nada no se pide nada");
+            frame_con(&ctx, &mut state, vec![tecla(key)]);
+            assert_eq!(state.take_intents(), vec![esperado], "{key:?}");
+        }
     }
 }

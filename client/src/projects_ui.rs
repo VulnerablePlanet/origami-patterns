@@ -90,6 +90,8 @@ pub struct Card {
     pub locked_elsewhere: bool,
     pub damaged: Option<String>,
     pub highlighted: bool,
+    /// Se está editando su nombre.
+    pub renaming: bool,
 }
 
 /// La carpeta de proyectos no se puede usar: la pantalla no enseña la lista, enseña
@@ -148,6 +150,9 @@ pub enum Intent {
     AskEmptyTrash,
     ConfirmYes,
     ConfirmNo,
+    BeginRename(ProjectId),
+    RenameConfirm,
+    RenameCancel,
 }
 
 /// Qué lista enseña la pantalla.
@@ -181,6 +186,7 @@ enum Tag {
     Purge { id: ProjectId },
     PurgeExpired,
     Export { name: String },
+    Rename { id: ProjectId },
 }
 
 /// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
@@ -222,6 +228,9 @@ pub struct ProjectsScreenRes {
     export_ready: Option<(String, Vec<u8>)>,
     focused: Option<ProjectId>,
     toasts_held: Vec<u64>,
+    rename: crate::rename::RenameState,
+    /// Falta dar el foco al cuadro de texto del renombrado.
+    rename_focus_pending: bool,
 }
 
 impl Default for ProjectsScreenRes {
@@ -250,6 +259,8 @@ impl Default for ProjectsScreenRes {
             export_ready: None,
             focused: None,
             toasts_held: Vec::new(),
+            rename: crate::rename::RenameState::default(),
+            rename_focus_pending: false,
         }
     }
 }
@@ -625,6 +636,11 @@ impl ProjectsScreenRes {
                 let req = client.submit(StoreRequest::List);
                 self.track(req, Tag::List);
             }
+            (Tag::Rename { .. }, Ok(StoreReply::Renamed(meta))) => self.replace_meta(meta),
+            (Tag::Rename { id }, Err(e)) => {
+                let name = self.name_of(id).unwrap_or_else(|| "el proyecto".to_string());
+                self.push_notice(Level::Error, format!("No se pudo renombrar «{name}»: {e}"), None);
+            }
             (Tag::Export { name }, Ok(StoreReply::Exported(bytes))) => {
                 self.export_ready =
                     Some((crate::project_session::export_file_name(&name), bytes.clone()));
@@ -715,6 +731,56 @@ impl ProjectsScreenRes {
     pub fn show_projects(&mut self) {
         self.view = ListView::Projects;
         self.confirm = None;
+    }
+
+    // ---- Renombrado en línea (T15.4) ----
+
+    /// Empieza a editar el nombre de una tarjeta (F2, doble clic, menú «⋯»). Solo
+    /// proyectos activos y sanos.
+    pub fn begin_rename(&mut self, id: ProjectId) -> bool {
+        let current = self
+            .projects
+            .iter()
+            .find(|p| p.meta.id == id && p.meta.trashed_at.is_none() && p.health == Health::Ok)
+            .map(|p| p.meta.name.as_str().to_string());
+        let Some(current) = current else { return false };
+        self.rename.begin(id, &current);
+        self.rename_focus_pending = true;
+        true
+    }
+
+    pub fn renaming(&self, id: ProjectId) -> bool {
+        self.rename.editing(id)
+    }
+
+    pub fn is_renaming(&self) -> bool {
+        self.rename.is_editing()
+    }
+
+    pub fn rename_text(&self) -> Option<&str> {
+        self.rename.buffer()
+    }
+
+    pub fn set_rename_text(&mut self, text: &str) {
+        self.rename.set_buffer(text);
+    }
+
+    /// Enter o perder el foco: confirma (UNA llamada a `rename`, ninguna si no cambia).
+    pub fn confirm_rename(&mut self, client: &mut StoreClientRes) {
+        use crate::rename::RenameOutcome;
+        match self.rename.confirm() {
+            RenameOutcome::Rename { id, name } => {
+                let req = client.submit(StoreRequest::Rename { id, name });
+                self.track(req, Tag::Rename { id });
+            }
+            RenameOutcome::Reverted { notice } => self.push_notice(Level::Warning, notice, None),
+            RenameOutcome::Nothing | RenameOutcome::Unchanged => {}
+        }
+    }
+
+    /// Escape.
+    pub fn cancel_rename(&mut self) {
+        self.rename.cancel();
     }
 
     /// Cuántos proyectos hay en la papelera.
@@ -831,6 +897,11 @@ impl ProjectsScreenRes {
             Intent::AskEmptyTrash => self.ask_empty_trash(),
             Intent::ConfirmYes => self.confirm_yes(client),
             Intent::ConfirmNo => self.confirm_no(),
+            Intent::BeginRename(id) => {
+                self.begin_rename(id);
+            }
+            Intent::RenameConfirm => self.confirm_rename(client),
+            Intent::RenameCancel => self.cancel_rename(),
         }
     }
 
@@ -851,6 +922,7 @@ impl ProjectsScreenRes {
                 _ => None,
             },
             highlighted: self.highlight == Some(p.meta.id),
+            renaming: self.renaming(p.meta.id),
         };
         let mut cards = Vec::with_capacity(ordered.len());
         if let Some(p) = resume.and_then(|id| ordered.iter().find(|p| p.meta.id == id)) {
@@ -880,12 +952,25 @@ impl ProjectsScreenRes {
 pub fn key_intent(
     view: ListView,
     focused: Option<ProjectId>,
-    delete_pressed: bool,
+    keys: ListKeys,
+    renaming: bool,
 ) -> Option<Intent> {
-    match (view, focused, delete_pressed) {
-        (ListView::Projects, Some(id), true) => Some(Intent::Delete(id)),
+    // Mientras se escribe un nombre, las teclas son del cuadro de texto.
+    if renaming || view != ListView::Projects {
+        return None;
+    }
+    match (focused, keys.delete, keys.f2) {
+        (Some(id), true, _) => Some(Intent::Delete(id)),
+        (Some(id), false, true) => Some(Intent::BeginRename(id)),
         _ => None,
     }
+}
+
+/// Las teclas de la lista que se pulsaron en este fotograma.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListKeys {
+    pub delete: bool,
+    pub f2: bool,
 }
 
 /// El nombre de proyecto que sugiere un archivo: su nombre sin la extensión,
@@ -985,9 +1070,15 @@ pub fn projects_actions(
         if ctrl && keys.just_pressed(KeyCode::KeyN) {
             state.request(Intent::New);
         }
-        if let Some(intent) =
-            key_intent(state.view(), state.focused_card(), keys.just_pressed(KeyCode::Delete))
-        {
+        if let Some(intent) = key_intent(
+            state.view(),
+            state.focused_card(),
+            ListKeys {
+                delete: keys.just_pressed(KeyCode::Delete),
+                f2: keys.just_pressed(KeyCode::F2),
+            },
+            state.is_renaming(),
+        ) {
             state.request(intent);
         }
     }
@@ -1031,6 +1122,9 @@ impl Plugin for ProjectsPlugin {
 
 #[cfg(test)]
 mod tests_papelera;
+
+#[cfg(test)]
+mod tests_rename;
 
 #[cfg(test)]
 mod tests {

@@ -58,6 +58,7 @@ pub mod project_store;
 pub mod projects_startup;
 pub mod projects_ui;
 pub mod projects_view;
+pub mod rename;
 pub mod selection;
 pub mod toasts;
 pub mod ui;
