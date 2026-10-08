@@ -150,6 +150,14 @@ impl HeaderAction {
 /// Cuánto se espera al almacén al cerrar la ventana antes de salir igualmente.
 pub const EXIT_WAIT_SECS: f32 = 2.0;
 
+/// Cuánto se espera al almacén al volver a la lista antes de avisar de que no
+/// responde (sin cambiar de pantalla ni descartar nada).
+pub const BACK_WAIT_SECS: f32 = 5.0;
+
+/// El aviso cuando el almacén no contesta a tiempo al volver.
+const STORE_UNRESPONSIVE: &str =
+    "El almacén de proyectos no responde. Tu trabajo sigue aquí, en memoria.";
+
 /// Por qué el último guardado no se completó. El documento SIGUE en memoria
 /// (INV-3): esto solo decide qué le dice la interfaz al usuario.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -272,7 +280,11 @@ impl ProjectSessionRes {
         if for_leave {
             if let Some(leaving) = &mut self.leaving {
                 match &self.problem {
-                    None => leaving.saved = true,
+                    None => {
+                        leaving.saved = true;
+                        // Si el aviso era «no responde», la respuesta tardía lo anula.
+                        leaving.failed = None;
+                    }
                     Some(problem) => leaving.failed = Some(problem.describe()),
                 }
             }
@@ -459,6 +471,16 @@ impl ProjectSessionRes {
         if give_up || leaving.discard || nothing_to_save {
             return self.finish_leave(id, then);
         }
+        // Volver a la lista tampoco espera para siempre: pasado el tope se avisa
+        // (sin soltar ni descartar nada) y se ofrece lo mismo que ante un fallo.
+        if then != AfterLeave::Exit
+            && self.in_flight.is_some()
+            && leaving.failed.is_none()
+            && leaving.waited >= BACK_WAIT_SECS
+        {
+            leaving.failed = Some(STORE_UNRESPONSIVE.to_string());
+            return LeaveStep::Wait;
+        }
         if leaving.failed.is_some() || self.in_flight.is_some() {
             return LeaveStep::Wait;
         }
@@ -485,6 +507,7 @@ impl ProjectSessionRes {
         if let Some(leaving) = &mut self.leaving {
             leaving.failed = None;
             leaving.confirming_discard = false;
+            leaving.waited = 0.0;
             self.problem = None;
             if overwrite {
                 self.fingerprint = None;
@@ -1429,6 +1452,85 @@ mod leave_tests {
         s.cancel_leave();
         assert!(s.leaving().is_none());
         assert!(s.is_active());
+    }
+
+    /// T14.0b: «Volver» no espera para siempre a un almacén colgado. Pasado el
+    /// tope NO cambia de pantalla ni descarta nada: enseña el mismo aviso que un
+    /// guardado fallido (Reintentar / Seguir editando / Volver sin guardar).
+    #[test]
+    fn volver_con_el_almacen_colgado_avisa_al_tope_sin_soltar_ni_descartar() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        // Casi en el tope: sigue esperando, sin aviso.
+        assert_eq!(s.leave_step(BACK_WAIT_SECS - 0.5, &doc, None), LeaveStep::Wait);
+        assert!(s.leaving().unwrap().failed().is_none());
+        // Se cumple el tope: aviso, y NADA se suelta ni se descarta.
+        assert_eq!(s.leave_step(0.5, &doc, None), LeaveStep::Wait);
+        let leaving = s.leaving().unwrap();
+        assert!(leaving.failed().is_some_and(|t| t.contains("no responde")), "{leaving:?}");
+        assert!(s.is_active() && s.is_dirty(&doc, None), "el documento y la sesión siguen");
+        // Mismos botones que un guardado fallido.
+        assert_eq!(
+            s.header_actions(),
+            vec![HeaderAction::RetryLeave, HeaderAction::KeepEditing, HeaderAction::AskDiscard]
+        );
+        // Y descartar sigue exigiendo confirmación.
+        s.confirm_discard();
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait);
+        s.ask_discard();
+        s.confirm_discard();
+        assert!(matches!(s.leave_step(0.016, &doc, None), LeaveStep::Finish { .. }));
+    }
+
+    #[test]
+    fn tras_el_tope_seguir_editando_cancela_y_reintentar_vuelve_a_esperar() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        s.leave_step(BACK_WAIT_SECS, &doc, None);
+        assert!(s.leaving().unwrap().failed().is_some());
+        s.retry_leave(false);
+        assert!(s.leaving().unwrap().failed().is_none());
+        // El guardado viejo sigue en vuelo: se espera otro tope completo.
+        assert_eq!(s.leave_step(BACK_WAIT_SECS - 0.5, &doc, None), LeaveStep::Wait);
+        assert!(s.leaving().unwrap().failed().is_none());
+        s.leave_step(0.5, &doc, None);
+        assert!(s.leaving().unwrap().failed().is_some());
+        s.cancel_leave();
+        assert!(s.leaving().is_none() && s.is_active());
+    }
+
+    #[test]
+    fn si_la_respuesta_llega_tarde_y_es_buena_la_despedida_termina() {
+        let mut s = session();
+        let doc = editado();
+        let id = s.id().unwrap();
+        leave_and_submit(&mut s, &doc);
+        s.leave_step(BACK_WAIT_SECS, &doc, None);
+        assert!(s.leaving().unwrap().failed().is_some());
+        let ok = saved_reply(&s, Fingerprint::of(b"tarde"));
+        assert!(s.on_reply(&envelope(5, ok)));
+        assert!(s.leaving().unwrap().failed().is_none(), "el aviso de espera ya no procede");
+        assert_eq!(
+            s.leave_step(0.016, &doc, None),
+            LeaveStep::Finish { id, then: AfterLeave::ToProjects }
+        );
+    }
+
+    #[test]
+    fn el_tope_de_volver_no_afecta_a_cerrar_la_ventana() {
+        // Salir tiene su propio tope (2 s) y sale igualmente: no se queda con aviso.
+        let mut s = session();
+        let doc = editado();
+        let id = s.id().unwrap();
+        s.begin_leave(AfterLeave::Exit);
+        let LeaveStep::Submit(_) = s.leave_step(0.016, &doc, None) else { panic!("Save") };
+        s.attach(ReqId(5));
+        assert_eq!(
+            s.leave_step(EXIT_WAIT_SECS, &doc, None),
+            LeaveStep::Finish { id, then: AfterLeave::Exit }
+        );
     }
 
     #[test]
