@@ -1,0 +1,168 @@
+//! Miniaturas perezosas (T16.3): solo se piden las de las tarjetas que se ven (más
+//! una pantalla), una vez cada una, y se invalidan cuando el proyecto cambia.
+
+use super::tests::{client, existing, listed, pump};
+use super::*;
+use project_store::{Health, IdSource, ProjectMeta, ProjectName, RandomIdsForTests};
+
+fn proyecto(id: ProjectId, n: usize, modified: i64) -> ListedProject {
+    ListedProject {
+        meta: ProjectMeta {
+            id,
+            name: ProjectName::parse(&format!("P{n:03}")).unwrap(),
+            created_at: UtcMillis(0),
+            modified_at: UtcMillis(modified),
+            trashed_at: None,
+            format_version: 1,
+            revision: 0,
+        },
+        health: Health::Ok,
+        locked_elsewhere: false,
+        cache_stale: false,
+    }
+}
+
+/// `n` proyectos inventados (sin pasar por el almacén: rasterizar 200 miniaturas en
+/// depuración tardaría minutos y aquí no se prueba el rasterizador). Con fechas
+/// distintas, así que la lista (más recientes primero) es P{n-1}, ..., P000.
+fn lista(n: usize) -> (ProjectsScreenRes, StoreClientRes, Vec<ProjectId>) {
+    let src = RandomIdsForTests::new(41);
+    let ids: Vec<ProjectId> = (0..n).map(|_| src.new_id()).collect();
+    let state = ProjectsScreenRes {
+        projects: ids.iter().enumerate().map(|(i, id)| proyecto(*id, i, i as i64)).collect(),
+        loaded: true,
+        ..Default::default()
+    };
+    (state, client(), ids)
+}
+
+fn respuestas(state: &mut ProjectsScreenRes, c: &mut StoreClientRes) -> usize {
+    let envelopes = c.drain();
+    let n = envelopes.len();
+    for e in envelopes {
+        state.on_reply(&e, c);
+    }
+    n
+}
+
+#[test]
+fn con_200_proyectos_solo_se_piden_las_del_recorte() {
+    let (mut state, mut c, _) = lista(200);
+    state.set_viewport(0..16);
+    assert_eq!(state.request_thumbs(&mut c), 16);
+    assert_eq!(c.drain().len(), 16, "y al almacén solo llegaron esas 16");
+}
+
+#[test]
+fn pedir_otra_vez_lo_mismo_no_repite_peticiones_ni_las_pendientes() {
+    let (mut state, mut c, _) = lista(200);
+    state.set_viewport(0..16);
+    state.request_thumbs(&mut c);
+    assert_eq!(state.request_thumbs(&mut c), 0, "ya pendientes");
+    respuestas(&mut state, &mut c);
+    assert_eq!(state.request_thumbs(&mut c), 0, "ya resueltas");
+    assert!(c.drain().is_empty());
+}
+
+#[test]
+fn al_desplazarse_solo_se_piden_las_nuevas() {
+    let (mut state, mut c, _) = lista(200);
+    state.set_viewport(0..16);
+    state.request_thumbs(&mut c);
+    respuestas(&mut state, &mut c);
+    state.set_viewport(8..24);
+    assert_eq!(state.request_thumbs(&mut c), 8, "las de 16..24");
+}
+
+#[test]
+fn un_recorte_fuera_de_la_lista_no_pide_nada() {
+    let (mut state, mut c, _) = lista(10);
+    state.set_viewport(500..600);
+    assert_eq!(state.request_thumbs(&mut c), 0);
+    state.set_viewport(8..600);
+    assert_eq!(state.request_thumbs(&mut c), 2, "solo las que existen");
+}
+
+#[test]
+fn sin_respuesta_esta_pendiente_y_sin_miniatura_se_pinta_el_papel() {
+    let (mut state, mut c, ids) = lista(3);
+    state.set_viewport(0..3);
+    state.request_thumbs(&mut c);
+    assert!(state.thumb_pending(ids[0]));
+    assert!(state.thumb_image(ids[0]).is_none());
+    respuestas(&mut state, &mut c); // los proyectos inventados no tienen miniatura
+    assert!(!state.thumb_pending(ids[0]), "resuelta: ya no se espera");
+    assert!(state.thumb_image(ids[0]).is_none(), "no existe: marcador de papel");
+}
+
+#[test]
+fn una_miniatura_real_llega_decodificada() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla"); // al crear se genera su miniatura
+    listed(&mut state, &mut c);
+    state.set_viewport(0..1);
+    assert_eq!(state.request_thumbs(&mut c), 1);
+    pump(&mut state, &mut c);
+    let thumb = state.thumb_image(id).expect("llegó");
+    assert!(thumb.width > 0 && thumb.width <= 256 && thumb.height > 0);
+    assert_eq!(thumb.rgba.len(), (thumb.width * thumb.height * 4) as usize);
+}
+
+#[test]
+fn si_el_proyecto_cambia_la_miniatura_vieja_se_descarta_y_se_vuelve_a_pedir() {
+    let (mut state, mut c, ids) = lista(3);
+    state.set_viewport(0..3);
+    state.request_thumbs(&mut c);
+    respuestas(&mut state, &mut c);
+    assert_eq!(state.request_thumbs(&mut c), 0);
+    // El proyecto 1 se guardó más tarde (otra fecha de modificación).
+    state.projects[1].meta.modified_at = UtcMillis(1_000);
+    assert_eq!(state.request_thumbs(&mut c), 1, "solo el que cambió");
+    assert!(state.thumb_pending(ids[1]), "y mientras llega, pendiente");
+}
+
+#[test]
+fn un_proyecto_danado_no_pide_miniatura() {
+    let (mut state, mut c, _) = lista(3);
+    state.projects[0].health = Health::Damaged("roto".into());
+    state.set_viewport(0..3);
+    assert_eq!(state.request_thumbs(&mut c), 2);
+}
+
+#[test]
+fn la_busqueda_y_el_orden_cambian_que_tarjetas_hay_en_el_recorte() {
+    let (mut state, mut c, _) = lista(50);
+    state.set_query("P04"); // P040..P049: 10 proyectos
+    state.set_viewport(0..100);
+    assert_eq!(state.request_thumbs(&mut c), 10, "solo las que pasan el filtro");
+}
+
+#[test]
+fn la_respuesta_de_un_proyecto_ya_cambiado_no_pisa_la_nueva_peticion() {
+    let (mut state, mut c, ids) = lista(1);
+    state.set_viewport(0..1);
+    state.request_thumbs(&mut c);
+    let vieja = c.drain();
+    state.projects[0].meta.modified_at = UtcMillis(9_999);
+    state.request_thumbs(&mut c); // pide de nuevo con la fecha nueva
+    for e in vieja {
+        state.on_reply(&e, &mut c); // llega la respuesta de la petición vieja
+    }
+    assert!(state.thumb_pending(ids[0]), "sigue esperando la buena");
+}
+
+#[test]
+fn al_releer_la_lista_se_sueltan_las_miniaturas_de_lo_que_ya_no_esta() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla");
+    listed(&mut state, &mut c);
+    state.set_viewport(0..1);
+    state.request_thumbs(&mut c);
+    pump(&mut state, &mut c);
+    assert!(state.thumb_image(id).is_some());
+    c.submit(StoreRequest::Trash { id });
+    c.submit(StoreRequest::Purge { id });
+    c.drain();
+    listed(&mut state, &mut c);
+    assert!(state.thumbs.is_empty(), "no se acumula memoria de proyectos borrados");
+}

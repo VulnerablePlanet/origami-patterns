@@ -191,6 +191,39 @@ enum Tag {
     Rename { id: ProjectId },
     Prefs,
     SetSort,
+    Thumb { id: ProjectId, stamp: UtcMillis },
+}
+
+/// La miniatura de un proyecto en la pantalla. `stamp` es la fecha de modificación con
+/// la que se pidió: si el proyecto cambia, la miniatura vieja ya no vale.
+#[derive(Debug)]
+struct ThumbSlot {
+    stamp: UtcMillis,
+    state: ThumbState,
+}
+
+enum ThumbState {
+    Pending,
+    /// No hay miniatura (o no se pudo leer): se pinta el marcador de papel.
+    Paper,
+    Ready {
+        thumb: project_store::Thumb,
+        texture: Option<egui::TextureHandle>,
+    },
+}
+
+impl std::fmt::Debug for ThumbState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ThumbState::Pending => f.write_str("Pending"),
+            ThumbState::Paper => f.write_str("Paper"),
+            ThumbState::Ready { thumb, texture } => f
+                .debug_struct("Ready")
+                .field("size", &(thumb.width, thumb.height))
+                .field("texture", &texture.is_some())
+                .finish(),
+        }
+    }
 }
 
 /// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
@@ -238,6 +271,8 @@ pub struct ProjectsScreenRes {
     query: String,
     order: crate::projects_view::SortOrder,
     prefs_requested: bool,
+    thumbs: HashMap<ProjectId, ThumbSlot>,
+    viewport: std::ops::Range<usize>,
 }
 
 impl Default for ProjectsScreenRes {
@@ -271,6 +306,8 @@ impl Default for ProjectsScreenRes {
             query: String::new(),
             order: crate::projects_view::SortOrder::default(),
             prefs_requested: false,
+            thumbs: HashMap::new(),
+            viewport: 0..0,
         }
     }
 }
@@ -527,6 +564,8 @@ impl ProjectsScreenRes {
         match (tag, &envelope.result) {
             (Tag::List, Ok(StoreReply::Listed(list))) => {
                 self.projects = list.clone();
+                let alive: std::collections::HashSet<_> = list.iter().map(|p| p.meta.id).collect();
+                self.thumbs.retain(|id, _| alive.contains(id));
                 self.loaded = true;
             }
             (Tag::List, Err(e)) => {
@@ -540,6 +579,11 @@ impl ProjectsScreenRes {
             (Tag::Prefs, Ok(StoreReply::Prefs(prefs))) => {
                 self.order = crate::projects_view::SortOrder::from_pref(prefs.sort.as_deref());
             }
+            (Tag::Thumb { id, stamp }, Ok(StoreReply::Thumbnail(thumb))) => {
+                self.thumb_arrived(id, stamp, thumb.clone());
+            }
+            // Es una caché: sin miniatura se pinta el papel, nunca un error.
+            (Tag::Thumb { id, stamp }, Err(_)) => self.thumb_arrived(id, stamp, None),
             // Guardar o leer las preferencias nunca es un error para el usuario.
             (Tag::Prefs | Tag::SetSort, _) => {}
             (Tag::Create, Ok(StoreReply::Created(meta))) => {
@@ -841,6 +885,85 @@ impl ProjectsScreenRes {
         } else {
             "Aún no tienes proyectos".to_string()
         })
+    }
+
+    // ---- Miniaturas perezosas (T16.3) ----
+
+    /// El pintado anota qué tarjetas (por posición en la lista) hay que tener
+    /// listas: lo visible más una pantalla de margen.
+    pub fn set_viewport(&mut self, range: std::ops::Range<usize>) {
+        self.viewport = range;
+    }
+
+    /// Pide la miniatura de las tarjetas del recorte que aún no la tienen (o cuya
+    /// miniatura quedó vieja). Devuelve cuántas pidió.
+    pub fn request_thumbs(&mut self, client: &mut StoreClientRes) -> usize {
+        let cards = self.cards(UtcMillis(0));
+        let end = self.viewport.end.min(cards.len());
+        let start = self.viewport.start.min(end);
+        let mut wanted = Vec::new();
+        for card in &cards[start..end] {
+            let Some(p) = self.projects.iter().find(|p| p.meta.id == card.id) else { continue };
+            if p.health != Health::Ok {
+                continue;
+            }
+            let stamp = p.meta.modified_at;
+            // Ya hay (o se espera) una miniatura de ESTA versión del proyecto.
+            if self.thumbs.get(&card.id).is_some_and(|slot| slot.stamp == stamp) {
+                continue;
+            }
+            wanted.push((card.id, stamp));
+        }
+        for (id, stamp) in &wanted {
+            let req = client.submit(StoreRequest::Thumbnail { id: *id });
+            self.track(req, Tag::Thumb { id: *id, stamp: *stamp });
+            self.thumbs.insert(*id, ThumbSlot { stamp: *stamp, state: ThumbState::Pending });
+        }
+        wanted.len()
+    }
+
+    /// La miniatura de un proyecto, si ya llegó y existe.
+    pub fn thumb_image(&self, id: ProjectId) -> Option<&project_store::Thumb> {
+        match self.thumbs.get(&id).map(|s| &s.state) {
+            Some(ThumbState::Ready { thumb, .. }) => Some(thumb),
+            _ => None,
+        }
+    }
+
+    /// ¿Se está esperando su miniatura?
+    pub fn thumb_pending(&self, id: ProjectId) -> bool {
+        matches!(self.thumbs.get(&id).map(|s| &s.state), Some(ThumbState::Pending))
+    }
+
+    /// La textura ya subida a la GPU (la sube el pintado, una vez).
+    pub fn thumb_texture(&self, id: ProjectId) -> Option<&egui::TextureHandle> {
+        match self.thumbs.get(&id).map(|s| &s.state) {
+            Some(ThumbState::Ready { texture, .. }) => texture.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn set_thumb_texture(&mut self, id: ProjectId, handle: egui::TextureHandle) {
+        if let Some(ThumbSlot { state: ThumbState::Ready { texture, .. }, .. }) =
+            self.thumbs.get_mut(&id)
+        {
+            *texture = Some(handle);
+        }
+    }
+
+    /// Llegó (o falló) la miniatura pedida con esa fecha. Si mientras tanto se pidió
+    /// otra más nueva, esta respuesta ya no vale.
+    fn thumb_arrived(
+        &mut self,
+        id: ProjectId,
+        stamp: UtcMillis,
+        thumb: Option<project_store::Thumb>,
+    ) {
+        let Some(slot) = self.thumbs.get_mut(&id).filter(|s| s.stamp == stamp) else { return };
+        slot.state = match thumb {
+            Some(thumb) => ThumbState::Ready { thumb, texture: None },
+            None => ThumbState::Paper,
+        };
     }
 
     /// Cuántos proyectos hay en la papelera.
@@ -1151,6 +1274,8 @@ pub fn projects_actions(
         state.apply_intent(intent, now, &mut client);
     }
     state.tick_toasts(time.delta_secs());
+    // Las miniaturas de lo que se ve (y una pantalla de margen), una vez cada una.
+    state.request_thumbs(&mut client);
 }
 
 /// Pinta la pantalla de proyectos.
@@ -1193,6 +1318,32 @@ mod tests_rename;
 
 #[cfg(test)]
 mod tests_orden;
+
+#[cfg(test)]
+mod tests_thumbs;
+
+#[cfg(test)]
+pub(crate) mod tests_thumbs_support {
+    use super::*;
+    use project_store::{Health, ProjectMeta, ProjectName};
+
+    pub fn proyecto(id: ProjectId, n: usize) -> ListedProject {
+        ListedProject {
+            meta: ProjectMeta {
+                id,
+                name: ProjectName::parse(&format!("P{n:03}")).unwrap(),
+                created_at: UtcMillis(0),
+                modified_at: UtcMillis(n as i64),
+                trashed_at: None,
+                format_version: 1,
+                revision: 0,
+            },
+            health: Health::Ok,
+            locked_elsewhere: false,
+            cache_stale: false,
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

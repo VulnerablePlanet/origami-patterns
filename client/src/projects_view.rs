@@ -218,6 +218,37 @@ pub fn sorted_projects(projects: &[ListedProject], order: SortOrder) -> Vec<&Lis
     visible.into_iter().map(|(_, p)| p).collect()
 }
 
+// ---------------------------------------------------------------------------
+// Miniaturas perezosas (T16.3): qué tarjetas piden su miniatura
+// ---------------------------------------------------------------------------
+
+/// Los índices de tarjeta (en la lista ya filtrada y ordenada) que caen dentro del
+/// recorte visible de un rejilla de `cols` columnas con filas de `row_height`, MÁS
+/// `margin` píxeles por arriba y por abajo (una pantalla de margen para que al
+/// desplazarse la miniatura ya esté lista). `scroll_top` es lo desplazado y
+/// `view_height` el alto visible. Lógica pura: se prueba con 200 proyectos sin egui.
+pub fn visible_range(
+    total: usize,
+    cols: usize,
+    row_height: f32,
+    scroll_top: f32,
+    view_height: f32,
+    margin: f32,
+) -> std::ops::Range<usize> {
+    let cols = cols.max(1);
+    if row_height <= 0.0 {
+        return 0..total;
+    }
+    let top = (scroll_top - margin).max(0.0);
+    let bottom = (scroll_top + view_height + margin).max(0.0);
+    // Las filas que cruzan [top, bottom): la primera por abajo, la última por arriba.
+    let first_row = (top / row_height).floor() as usize;
+    let end_row = (bottom / row_height).ceil() as usize;
+    let start = first_row.saturating_mul(cols).min(total);
+    let end = end_row.saturating_mul(cols).min(total);
+    start..end.max(start)
+}
+
 const SECOND_MS: i64 = 1_000;
 const MINUTE_MS: i64 = 60 * SECOND_MS;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
@@ -626,5 +657,50 @@ mod tests {
         etiquetas.sort();
         etiquetas.dedup();
         assert_eq!(etiquetas.len(), 3, "etiquetas distintas");
+    }
+
+    // ---- Miniaturas perezosas (T16.3) ----
+
+    const FILA: f32 = 150.0;
+
+    #[test]
+    fn el_recorte_visible_son_las_filas_que_cruzan_la_ventana() {
+        // 4 columnas, ventana de 600 px = 4 filas exactas; sin margen.
+        assert_eq!(visible_range(200, 4, FILA, 0.0, 600.0, 0.0), 0..16);
+        // Desplazado media fila: cruza 5 filas (la 0 a medias y la 4 a medias).
+        assert_eq!(visible_range(200, 4, FILA, 75.0, 600.0, 0.0), 0..20);
+        // Desplazado 3 filas justas.
+        assert_eq!(visible_range(200, 4, FILA, 450.0, 600.0, 0.0), 12..28);
+    }
+
+    #[test]
+    fn el_margen_añade_una_pantalla_por_cada_lado_sin_salirse_de_la_lista() {
+        // Con margen de una pantalla (600 px): 4 filas antes y 4 después.
+        assert_eq!(visible_range(200, 4, FILA, 1500.0, 600.0, 600.0), 24..72);
+        // Arriba no hay filas negativas ni se pasa del final.
+        assert_eq!(visible_range(200, 4, FILA, 0.0, 600.0, 600.0), 0..32);
+        assert_eq!(visible_range(200, 4, FILA, 7400.0, 600.0, 600.0), 180..200);
+    }
+
+    #[test]
+    fn con_200_proyectos_solo_se_piden_visibles_mas_una_pantalla() {
+        let r = visible_range(200, 4, FILA, 3000.0, 600.0, 600.0);
+        assert!(r.len() <= (4 + 1 + 8) * 4, "{r:?}");
+        assert!(r.len() < 200 / 3, "muchísimo menos que los 200: {r:?}");
+        assert!(r.contains(&80), "lo visible está dentro (fila 20 = índice 80)");
+    }
+
+    #[test]
+    fn casos_limite_no_entran_en_panico() {
+        assert_eq!(visible_range(0, 4, FILA, 0.0, 600.0, 600.0), 0..0, "lista vacía");
+        assert_eq!(
+            visible_range(10, 0, FILA, 0.0, 600.0, 0.0),
+            visible_range(10, 1, FILA, 0.0, 600.0, 0.0),
+            "0 columnas se lee como 1"
+        );
+        assert_eq!(visible_range(10, 3, 0.0, 0.0, 600.0, 0.0), 0..10, "fila sin alto: todo");
+        assert_eq!(visible_range(10, 3, FILA, -50.0, 600.0, 0.0), 0..10, "desplazamiento negativo");
+        assert_eq!(visible_range(10, 3, FILA, 0.0, 0.0, 0.0), 0..0, "ventana sin alto: nada");
+        assert_eq!(visible_range(10, 3, FILA, 1.0e9, 600.0, 0.0), 10..10, "pasado el final");
     }
 }

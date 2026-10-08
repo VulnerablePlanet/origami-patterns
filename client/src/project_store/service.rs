@@ -33,6 +33,7 @@ impl<V: Vfs, C: Clock, I: IdSource, L: Locks> StoreService<V, C, I, L> {
                 store.purge(id).await?;
                 StoreReply::Purged
             }
+            Rq::Thumbnail { id } => StoreReply::Thumbnail(store.thumbnail(id).await?),
             Rq::Prefs => StoreReply::Prefs(store.prefs().await),
             Rq::SetSort { sort } => {
                 let mut prefs = store.prefs().await;

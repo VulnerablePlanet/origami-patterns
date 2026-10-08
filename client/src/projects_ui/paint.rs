@@ -2,6 +2,7 @@
 //! Solo pinta y anota lo pedido (`Intent`); no ejecuta nada.
 
 use super::*;
+use crate::projects_view::visible_range;
 use crate::toasts::ToastAction;
 
 /// El relleno es OPACO a propósito: por detrás del lienzo de egui sigue la
@@ -13,7 +14,9 @@ pub fn screen_frame(ctx: &egui::Context) -> egui::Frame {
 }
 
 const CARD_WIDTH: f32 = 220.0;
-const CARD_HEIGHT: f32 = 84.0;
+const CARD_HEIGHT: f32 = 178.0;
+const THUMB_HEIGHT: f32 = 112.0;
+const GAP: f32 = 12.0;
 
 const WARNING: egui::Color32 = egui::Color32::from_rgb(220, 170, 60);
 const ERROR: egui::Color32 = egui::Color32::from_rgb(220, 90, 80);
@@ -113,18 +116,72 @@ fn paint_list(
     }
     let mut rename_text = state.rename_text().map(str::to_string);
     let rename_focus = std::mem::take(&mut state.rename_focus_pending);
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        ui.horizontal_wrapped(|ui| {
-            for card in &cards {
+    // La rejilla se pinta a mano para pintar (y pedir miniaturas de) solo lo que se
+    // ve: con cientos de proyectos no se tocan los que quedan fuera de pantalla.
+    let cols = (((ui.available_width() + GAP) / (CARD_WIDTH + GAP)).floor() as usize).max(1);
+    let row_height = CARD_HEIGHT + GAP;
+    let rows = cards.len().div_ceil(cols);
+    let mut wanted = 0..0;
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show_viewport(ui, |ui, viewport| {
+        ui.set_min_height(rows as f32 * row_height);
+        let origin = ui.min_rect().min;
+        let (top, height) = (viewport.min.y, viewport.height());
+        let painted = visible_range(cards.len(), cols, row_height, top, height, 0.0);
+        // Una pantalla de margen por arriba y por abajo para las miniaturas.
+        wanted = visible_range(cards.len(), cols, row_height, top, height, height);
+        for index in painted {
+            let card = &cards[index];
+            let (row, col) = (index / cols, index % cols);
+            let offset = egui::vec2(col as f32 * (CARD_WIDTH + GAP), row as f32 * row_height);
+            let rect =
+                egui::Rect::from_min_size(origin + offset, egui::vec2(CARD_WIDTH, CARD_HEIGHT));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 match (&mut rename_text, card.renaming) {
                     (Some(text), true) => paint_rename(ui, text, rename_focus, requested),
-                    _ => paint_card(ui, card, busy, focus, requested, focused),
+                    _ => {
+                        let thumb = thumb_for(ui.ctx(), state, card.id);
+                        paint_card(ui, card, &thumb, busy, focus, requested, focused);
+                    }
                 }
-            }
-        });
+            });
+        }
     });
+    state.set_viewport(wanted);
     if let Some(text) = rename_text {
         state.set_rename_text(&text);
+    }
+}
+
+/// Lo que se pinta en el hueco de la miniatura.
+enum ThumbPaint {
+    Image {
+        id: egui::TextureId,
+        size: egui::Vec2,
+    },
+    /// Aún no hay (o no existe): un papel.
+    Paper,
+}
+
+/// La textura de la miniatura de `id`, subiéndola a la GPU la primera vez.
+fn thumb_for(ctx: &egui::Context, state: &mut ProjectsScreenRes, id: ProjectId) -> ThumbPaint {
+    if state.thumb_texture(id).is_none() {
+        if let Some(thumb) = state.thumb_image(id) {
+            let size = [thumb.width as usize, thumb.height as usize];
+            let image = egui::ColorImage::from_rgba_unmultiplied(size, &thumb.rgba);
+            let handle = ctx.load_texture(
+                format!("miniatura-{}", id.as_dir_name()),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            state.set_thumb_texture(id, handle);
+        }
+    }
+    match (state.thumb_texture(id), state.thumb_image(id)) {
+        (Some(texture), Some(thumb)) => ThumbPaint::Image {
+            id: texture.id(),
+            size: egui::vec2(thumb.width as f32, thumb.height as f32),
+        },
+        _ => ThumbPaint::Paper,
     }
 }
 
@@ -173,9 +230,12 @@ fn paint_rename(ui: &mut egui::Ui, text: &mut String, focus: bool, out: &mut Vec
     }
 }
 
+/// Una tarjeta: miniatura arriba, nombre y fecha debajo. Clic o Enter abren; doble
+/// clic sobre el nombre lo renombra; «⋯» y el botón derecho dan las demás acciones.
 fn paint_card(
     ui: &mut egui::Ui,
     card: &Card,
+    thumb: &ThumbPaint,
     busy: bool,
     focus: bool,
     out: &mut Vec<Intent>,
@@ -192,26 +252,104 @@ fn paint_card(
     if card.damaged.is_some() {
         detail.push_str(" · Dañado");
     }
-    let text = egui::RichText::new(format!("{title}\n{detail}"));
-    let mut button = egui::Button::new(text).min_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT));
-    if card.highlighted {
-        button = button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 160, 220)));
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, format!("{title}. {detail}"))
+    });
+    if focus && card.kind == CardKind::Resume {
+        response.request_focus();
     }
-    ui.vertical(|ui| {
-        let response = ui.add_enabled(!busy, button);
-        if focus && card.kind == CardKind::Resume {
-            response.request_focus();
+    if response.has_focus() {
+        *focused = Some(card.id);
+    }
+    if response.clicked() && !busy {
+        out.push(Intent::Open(card.id));
+    }
+
+    let visuals = ui.visuals().clone();
+    let painter = ui.painter();
+    let fill =
+        if response.hovered() { visuals.widgets.hovered.bg_fill } else { visuals.faint_bg_color };
+    painter.rect_filled(rect, 6.0, fill);
+    if card.highlighted {
+        let stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 160, 220));
+        painter.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
+    }
+    if response.has_focus() {
+        painter.rect_stroke(rect, 6.0, visuals.selection.stroke, egui::StrokeKind::Outside);
+    }
+    let thumb_rect = egui::Rect::from_min_size(
+        rect.min + egui::vec2(8.0, 8.0),
+        egui::vec2(CARD_WIDTH - 16.0, THUMB_HEIGHT),
+    );
+    paint_thumb(painter, thumb_rect, thumb);
+    let name_rect = egui::Rect::from_min_size(
+        rect.min + egui::vec2(8.0, THUMB_HEIGHT + 14.0),
+        egui::vec2(CARD_WIDTH - 16.0, 20.0),
+    );
+    painter.with_clip_rect(name_rect).text(
+        name_rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        &title,
+        egui::FontId::proportional(15.0),
+        visuals.text_color(),
+    );
+    let detail_rect = egui::Rect::from_min_size(
+        name_rect.left_bottom() + egui::vec2(0.0, 2.0),
+        egui::vec2(CARD_WIDTH - 16.0, 16.0),
+    );
+    painter.with_clip_rect(detail_rect).text(
+        detail_rect.left_center(),
+        egui::Align2::LEFT_CENTER,
+        &detail,
+        egui::FontId::proportional(12.0),
+        visuals.weak_text_color(),
+    );
+    // Doble clic sobre el nombre: renombrar. Un clic solo no hace nada (abrir es de
+    // la tarjeta); por eso el nombre es una zona aparte, encima de la tarjeta.
+    if card.damaged.is_none() {
+        let name = ui.interact(name_rect, response.id.with("nombre"), egui::Sense::click());
+        if name.on_hover_text("Doble clic para cambiar el nombre").double_clicked() {
+            out.push(Intent::BeginRename(card.id));
         }
-        if response.has_focus() {
-            *focused = Some(card.id);
-        }
-        if response.clicked() {
-            out.push(Intent::Open(card.id));
-        }
-        // Las mismas acciones con el botón derecho y con «⋯».
-        response.context_menu(|ui| card_menu(ui, card, out));
+    }
+    // Las mismas acciones con el botón derecho y con «⋯».
+    response.context_menu(|ui| card_menu(ui, card, out));
+    let menu_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.max.x - 36.0, rect.min.y + 10.0),
+        egui::vec2(28.0, 24.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
         ui.menu_button("⋯", |ui| card_menu(ui, card, out)).response.on_hover_text("Más acciones");
     });
+}
+
+/// El hueco de la miniatura: la imagen ajustada, o un papel mientras no hay.
+fn paint_thumb(painter: &egui::Painter, area: egui::Rect, thumb: &ThumbPaint) {
+    match thumb {
+        ThumbPaint::Image { id, size } => {
+            let scale = (area.width() / size.x).min(area.height() / size.y);
+            let fitted = egui::Rect::from_center_size(area.center(), *size * scale);
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(*id, fitted, uv, egui::Color32::WHITE);
+        }
+        ThumbPaint::Paper => {
+            let side = area.height().min(area.width()) - 10.0;
+            let sheet = egui::Rect::from_center_size(area.center(), egui::vec2(side, side));
+            painter.rect_filled(sheet, 2.0, egui::Color32::from_rgb(245, 242, 235));
+            let line = egui::Stroke::new(1.0_f32, egui::Color32::from_gray(190));
+            painter.rect_stroke(sheet, 2.0, line, egui::StrokeKind::Inside);
+            painter.line_segment([sheet.right_top(), sheet.left_bottom()], line);
+            painter.text(
+                sheet.center_bottom() - egui::vec2(0.0, 6.0),
+                egui::Align2::CENTER_BOTTOM,
+                "papel",
+                egui::FontId::proportional(11.0),
+                egui::Color32::from_gray(140),
+            );
+        }
+    }
 }
 
 /// Las acciones de una tarjeta (menú «⋯»).
@@ -408,8 +546,10 @@ mod tests {
     fn pintado(state: &mut ProjectsScreenRes) -> Vec<String> {
         let ctx = egui::Context::default();
         let mut out = Vec::new();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
         for _ in 0..2 {
-            let full = ctx.run(egui::RawInput::default(), |ctx| {
+            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            let full = ctx.run(input, |ctx| {
                 paint_projects(ctx, state, UtcMillis(0));
             });
             out = texts(&full.shapes);
@@ -601,5 +741,127 @@ mod tests {
         state.set_order(crate::projects_view::SortOrder::Name, &mut c);
         let t = pintado(&mut state);
         assert!(contiene(&t, "Nombre"), "{t:?}");
+    }
+
+    // ---- Miniaturas (T16.3) ----
+
+    #[test]
+    fn el_pintado_anota_el_recorte_visible_y_sin_miniatura_se_pinta_el_papel() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        let t = pintado(&mut state);
+        assert!(!state.viewport.is_empty(), "el pintado dijo qué tarjetas se ven");
+        assert!(contiene(&t, "papel"), "marcador mientras no hay miniatura: {t:?}");
+    }
+
+    #[test]
+    fn con_la_miniatura_llegada_se_sube_una_textura_y_no_se_pinta_el_papel() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        pintado(&mut state);
+        assert_eq!(state.request_thumbs(&mut c), 1);
+        pump(&mut state, &mut c);
+        assert!(state.thumb_image(id).is_some());
+        let t = pintado(&mut state);
+        assert!(state.thumb_texture(id).is_some(), "textura subida");
+        assert!(!contiene(&t, "papel"), "con miniatura no hace falta el marcador: {t:?}");
+    }
+
+    #[test]
+    fn con_200_proyectos_el_pintado_no_recorta_mas_que_lo_que_cabe() {
+        let (mut state, _c) = (ProjectsScreenRes::default(), client());
+        let src = project_store::RandomIdsForTests::new(3);
+        use project_store::IdSource;
+        state.projects = (0..200)
+            .map(|i| {
+                let mut p = crate::projects_ui::tests_thumbs_support::proyecto(src.new_id(), i);
+                p.meta.modified_at = UtcMillis(i as i64);
+                p
+            })
+            .collect();
+        state.loaded = true;
+        pintado(&mut state);
+        let r = state.viewport.clone();
+        assert!(!r.is_empty() && r.len() < 100, "recorte razonable: {r:?}");
+    }
+
+    // ---- Interacción con la tarjeta ----
+
+    /// La posición de un texto pintado (el centro de su caja).
+    fn posicion_de(shapes: &[egui::epaint::ClippedShape], parte: &str) -> egui::Pos2 {
+        fn walk(shape: &egui::Shape, parte: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(parte) => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, parte)),
+                _ => None,
+            }
+        }
+        shapes.iter().find_map(|s| walk(&s.shape, parte)).unwrap_or_else(|| panic!("sin «{parte}»"))
+    }
+
+    fn pulsar(pos: egui::Pos2) -> Vec<egui::Event> {
+        let boton = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), boton(true), boton(false)]
+    }
+
+    fn frame_en(
+        ctx: &egui::Context,
+        state: &mut ProjectsScreenRes,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let input = egui::RawInput {
+            screen_rect: Some(pantalla),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| paint_projects(ctx, state, UtcMillis(0)))
+    }
+
+    fn una_tarjeta() -> (ProjectsScreenRes, ProjectId) {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        (state, id)
+    }
+
+    #[test]
+    fn un_clic_en_la_tarjeta_la_abre() {
+        let (mut state, id) = una_tarjeta();
+        let ctx = egui::Context::default();
+        frame_en(&ctx, &mut state, 0.0, vec![]);
+        let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+        // Un punto de la miniatura (encima del nombre), no del texto.
+        let nombre = posicion_de(&full.shapes, "Grulla");
+        let sobre_la_miniatura = nombre - egui::vec2(0.0, 60.0);
+        frame_en(&ctx, &mut state, 0.2, pulsar(sobre_la_miniatura));
+        frame_en(&ctx, &mut state, 0.3, vec![]);
+        assert!(state.take_intents().contains(&Intent::Open(id)));
+    }
+
+    #[test]
+    fn doble_clic_en_el_nombre_renombra_y_no_abre() {
+        let (mut state, id) = una_tarjeta();
+        let ctx = egui::Context::default();
+        frame_en(&ctx, &mut state, 0.0, vec![]);
+        let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+        let nombre = posicion_de(&full.shapes, "Grulla");
+        frame_en(&ctx, &mut state, 0.2, pulsar(nombre));
+        frame_en(&ctx, &mut state, 0.3, pulsar(nombre));
+        frame_en(&ctx, &mut state, 0.4, vec![]);
+        let intents = state.take_intents();
+        assert!(intents.contains(&Intent::BeginRename(id)), "{intents:?}");
+        assert!(!intents.contains(&Intent::Open(id)), "no abre al renombrar: {intents:?}");
     }
 }

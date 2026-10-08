@@ -77,6 +77,10 @@ pub enum StoreRequest {
     },
     /// Borra de verdad lo que lleva más de 30 días en la papelera.
     PurgeExpired,
+    /// La miniatura decodificada de un proyecto (caché: puede no existir).
+    Thumbnail {
+        id: ProjectId,
+    },
     /// Lee las preferencias (`prefs.json`).
     Prefs,
     /// Guarda el orden elegido en la lista (lee, cambia solo `sort` y escribe).
@@ -125,6 +129,7 @@ pub enum StoreReply {
     Restored(ProjectMeta),
     Purged,
     PurgedExpired(Vec<ProjectId>),
+    Thumbnail(Option<project_store::Thumb>),
     Prefs(project_store::Prefs),
     PrefsSet,
     Exported(Vec<u8>),
