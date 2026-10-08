@@ -369,7 +369,6 @@ impl Plugin for ClientPlugin {
             .init_resource::<ui::CommandPaletteRes>()
             .init_resource::<file_io::FileActionRes>()
             .init_resource::<file_io::PasteImportRes>()
-            .init_resource::<file_io::RecoveryRes>()
             .init_resource::<file_io::NewProjectConfirmRes>()
             .init_resource::<file_io::AutosaveRes>()
             .init_resource::<file_io::FileStatusRes>()
@@ -382,7 +381,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, (setup, file_io::check_recovery_on_startup))
+            .add_systems(Startup, setup)
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
@@ -493,7 +492,6 @@ impl Plugin for ClientPlugin {
                         // I/O de archivos y autoguardado (6.5): consumen la
                         // acción de menú pendiente y persisten en background.
                         file_io::handle_file_actions,
-                        file_io::autosave_tick,
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
                         generators_ui::handle_generator,
@@ -509,6 +507,14 @@ impl Plugin for ClientPlugin {
                     // suyo actúa sobre un documento que no se ve.
                     .in_set(ScreenSet::Editor),
             );
+
+        // Solo la web, hasta que llegue su almacén de proyectos (F5): el navegador
+        // sigue con el autoguardado de `localStorage` y su recuperación al arrancar.
+        // En escritorio el autoguardado es el del proyecto (`project_session`).
+        #[cfg(target_arch = "wasm32")]
+        app.init_resource::<file_io::RecoveryRes>()
+            .add_systems(Startup, file_io::check_recovery_on_startup)
+            .add_systems(Update, file_io::autosave_tick.in_set(ScreenSet::Editor));
     }
 }
 

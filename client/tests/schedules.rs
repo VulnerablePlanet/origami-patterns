@@ -195,3 +195,38 @@ fn el_arranque_con_proyectos_crea_abre_y_vuelve_sobre_el_disco() {
 
     let _ = std::fs::remove_dir_all(&raiz);
 }
+
+/// T14.4: ya no queda ninguna escritura relativa al directorio de trabajo. El
+/// editor antiguo (sin proyecto) escribia `origami-autosave.origami` junto al cwd
+/// cada 20 s; ahora el autoguardado va SIEMPRE al proyecto de la sesion, y sin
+/// sesion no se escribe nada. Un documento con trazos, 3 periodos de autoguardado
+/// y el cwd sigue limpio.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn sin_proyecto_el_editor_no_escribe_nada_junto_al_directorio_de_trabajo() {
+    use bevy::time::TimeUpdateStrategy;
+    use std::time::Duration;
+
+    let legado = std::path::Path::new("origami-autosave.origami");
+    let _ = std::fs::remove_file(legado);
+
+    let mut app = app();
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_secs(21)));
+    // El reloj virtual recorta cada paso a 250 ms: sin esto 21 s serian 0,25 s.
+    app.world_mut().resource_mut::<Time<Virtual>>().set_max_delta(Duration::from_secs(60));
+    app.finish();
+    app.cleanup();
+    {
+        let mut doc = app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>();
+        doc.0
+            .add_crease((0.1, 0.1), (0.9, 0.9), engine::planar::SegmentAssignment::Mountain)
+            .unwrap()
+            .unwrap();
+    }
+    for _ in 0..4 {
+        app.update();
+    }
+    let escrito = legado.exists();
+    let _ = std::fs::remove_file(legado);
+    assert!(!escrito, "el editor volvio a escribir el autoguardado global junto al cwd");
+}

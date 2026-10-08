@@ -1,15 +1,17 @@
-//! Menú Archivo, autoguardado y recuperación (Fase 6.5, parte 2).
+//! Menú Archivo e importación de patrones (Fase 6.5, parte 2).
 //!
 //! Adaptador de PLATAFORMA sobre el crate puro `formats` (string ↔ tipos):
 //! - **Nativo**: diálogos `rfd` bloqueantes (modal estándar de escritorio) y
-//!   `std::fs`; el autoguardado va a `origami-autosave.origami` junto al
-//!   directorio de trabajo.
+//!   `std::fs`. Ya NO hay autoguardado global: cada proyecto se guarda en el
+//!   almacén (`project_session`), y el archivo antiguo se migra a «Recuperado»
+//!   (`legacy_autosave`) sin tocarlo.
 //! - **WASM** (el flujo diario): exportar = DESCARGA del navegador
 //!   (Blob + anchor); abrir/importar = ventana de PEGADO (decisión
 //!   documentada: cero glue async frágil — un `<input file>` asíncrono no
 //!   aporta nada que un pegado no dé); el autoguardado va a localStorage.
-//! - La RECUPERACIÓN al arrancar es simétrica: si hay autosave, un diálogo
-//!   ofrece restaurarlo o descartarlo (nunca se restaura en silencio).
+//! - La RECUPERACIÓN al arrancar (diálogo de «Sesión anterior encontrada») sigue
+//!   SOLO en la web, hasta que F5 le dé almacén de proyectos: allí es lo que hoy
+//!   protege el trabajo. Nunca se restaura en silencio.
 //!
 //! Cargar un proyecto/FOLD RESETEA el historial con el documento cargado
 //! (mismo criterio de documento-nuevo que el resto) y aplica las
@@ -32,9 +34,9 @@ use formats::style::ExportProfile;
 /// Clave/nombre del autoguardado en cada plataforma.
 #[cfg(target_arch = "wasm32")]
 const AUTOSAVE_KEY: &str = "origami-autosave";
-#[cfg(not(target_arch = "wasm32"))]
-const AUTOSAVE_FILE: &str = "origami-autosave.origami";
-/// Segundos entre comprobaciones de autoguardado (solo escribe si cambió).
+/// Segundos entre comprobaciones de autoguardado (solo escribe si cambió). Solo la web:
+/// en escritorio el autoguardado es el del proyecto (`project_session`).
+#[cfg(target_arch = "wasm32")]
 const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
 
 /// Acción del menú Archivo pendiente de ejecutar (la emite la barra de menú
@@ -101,14 +103,18 @@ pub struct PasteImportRes {
     pub error: Option<String>,
 }
 
-/// Autoguardado pendiente de decisión del usuario (arranque con autosave).
+/// Autoguardado pendiente de decisión del usuario (arranque con autosave). Solo la web.
+#[cfg(target_arch = "wasm32")]
 #[derive(Resource, Default)]
 pub struct RecoveryRes(pub Option<String>);
 
-/// Acumulador del temporizador de autoguardado + último estado guardado.
+/// Acumulador del temporizador de autoguardado + último estado guardado. Solo la web:
+/// en escritorio no tiene contenido (el autoguardado es el del proyecto).
 #[derive(Resource, Default)]
 pub struct AutosaveRes {
+    #[cfg(target_arch = "wasm32")]
     elapsed: f32,
+    #[cfg(target_arch = "wasm32")]
     last_saved: Option<EditorDocument>,
 }
 
@@ -157,8 +163,6 @@ pub struct FileStatusRes(pub Option<String>);
 
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
-    use super::AUTOSAVE_FILE;
-
     /// Guarda BYTES. Es la primitiva: el PDF y el PNG son binarios, y el texto
     /// no es más que un caso particular suyo.
     pub fn save_bytes(
@@ -197,18 +201,6 @@ mod platform {
             return Ok(None);
         };
         std::fs::read(&path).map(Some).map_err(|e| e.to_string())
-    }
-
-    pub fn autosave_write(json: &str) {
-        let _ = std::fs::write(AUTOSAVE_FILE, json);
-    }
-
-    pub fn autosave_read() -> Option<String> {
-        std::fs::read_to_string(AUTOSAVE_FILE).ok()
-    }
-
-    pub fn autosave_clear() {
-        let _ = std::fs::remove_file(AUTOSAVE_FILE);
     }
 }
 
@@ -1055,7 +1047,7 @@ pub fn poll_picked_file(
 pub fn file_windows(
     mut contexts: EguiContexts,
     mut paste: ResMut<PasteImportRes>,
-    mut recovery: ResMut<RecoveryRes>,
+    #[cfg(target_arch = "wasm32")] mut recovery: ResMut<RecoveryRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut selection: ResMut<EditorSelectionRes>,
@@ -1144,6 +1136,7 @@ pub fn file_windows(
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     if let Some(json) = recovery.0.clone() {
         egui::Window::new("Sesión anterior encontrada")
             .collapsible(false)
@@ -1182,6 +1175,7 @@ pub fn file_windows(
     Ok(())
 }
 
+#[cfg(target_arch = "wasm32")]
 /// Arranque: si hay autoguardado NO VACÍO, se ofrece recuperarlo (nunca se
 /// restaura en silencio; un autosave del documento vacío no molesta).
 pub fn check_recovery_on_startup(mut recovery: ResMut<RecoveryRes>) {
@@ -1194,6 +1188,7 @@ pub fn check_recovery_on_startup(mut recovery: ResMut<RecoveryRes>) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 /// Autoguardado periódico: cada [`AUTOSAVE_PERIOD_SECS`] comprueba si el
 /// documento cambió desde lo último guardado y solo entonces escribe.
 pub fn autosave_tick(
