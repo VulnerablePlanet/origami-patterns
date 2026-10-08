@@ -40,6 +40,7 @@ use crate::file_io::{
 use crate::generators_ui::EditorGeneratorRes;
 use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
+use crate::projects_ui::{adopt_opened, PendingOpenRes};
 use crate::ui::UiHoverRes;
 
 /// La pantalla activa.
@@ -74,6 +75,11 @@ impl Default for AppScreenRes {
 }
 
 impl AppScreenRes {
+    /// Una app que arranca en esta pantalla.
+    pub fn starting_at(screen: AppScreen) -> Self {
+        AppScreenRes { screen, pending: Vec::new() }
+    }
+
     pub fn screen(&self) -> AppScreen {
         self.screen
     }
@@ -179,6 +185,13 @@ pub fn apply_screen_transition(world: &mut World) {
                 // Entrar SIEMPRE parte de cero, también viniendo de otro proyecto.
                 reset_session_resources(world);
                 world.resource_mut::<AppScreenRes>().screen = AppScreen::Editor(Some(id));
+                // El proyecto leído por la pantalla de proyectos entra en el editor ya
+                // limpio, y su sesión se abre DESPUÉS del reinicio.
+                let pending =
+                    world.get_resource_mut::<PendingOpenRes>().and_then(|mut p| p.0.take());
+                if let Some(opened) = pending.filter(|o| o.id == id) {
+                    adopt_opened(world, opened);
+                }
             }
             // Volver NO limpia: quien guarda al salir aún necesita el documento.
             Transition::BackToProjects => {
@@ -476,5 +489,140 @@ mod tests {
         pulsar_ctrl_z(&mut app);
         app.update();
         assert!(app.world().resource::<EditorDocumentRes>().0.is_empty(), "en Editor si deshace");
+    }
+
+    // ---- La pantalla de proyectos de extremo a extremo (T14.2) ----
+
+    use crate::project_session::{view_prefs, ProjectSessionPlugin};
+    use crate::project_store::{StoreClientRes, StoreReply, StoreRequest};
+    use crate::projects_ui::{Intent, ProjectsPlugin, ProjectsScreenRes};
+
+    /// Una app en la pantalla de proyectos, con el almacen en memoria.
+    fn app_en_proyectos() -> App {
+        let mut app = app();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ViewTransitionRes>()
+            .init_resource::<SavedOrbitRes>()
+            .insert_non_send_resource(StoreClientRes::inline())
+            .add_plugins((ProjectSessionPlugin, ProjectsPlugin));
+        request(&mut app, Transition::BackToProjects);
+        app.update();
+        app
+    }
+
+    fn pedir(app: &mut App, intent: Intent) {
+        app.world_mut().resource_mut::<ProjectsScreenRes>().request(intent);
+    }
+
+    /// Fotogramas hasta que la pantalla deja de ser `Projects` (o se agota).
+    fn hasta_el_editor(app: &mut App) {
+        for _ in 0..30 {
+            app.update();
+            if matches!(screen(app), AppScreen::Editor(_)) {
+                return;
+            }
+        }
+    }
+
+    fn almacen(app: &mut App) -> Mut<'_, StoreClientRes> {
+        app.world_mut().non_send_resource_mut::<StoreClientRes>()
+    }
+
+    /// PM-NEW-1 / PM-OPEN-1: «Nuevo proyecto» deja el editor abierto con
+    /// «Sin título 1», un documento vacío, la sesión abierta sobre lo cargado
+    /// (nada «sin guardar») y la vista asentada en el editor 2D.
+    #[test]
+    fn nuevo_proyecto_desde_la_pantalla_entra_al_editor_con_la_sesion_abierta() {
+        let mut app = app_en_proyectos();
+        // Un resto de la visita anterior que NO debe sobrevivir.
+        app.world_mut().resource_mut::<FileStatusRes>().0 = Some("resto".into());
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+
+        let AppScreen::Editor(Some(id)) = screen(&app) else { panic!("{:?}", screen(&app)) };
+        let w = app.world();
+        let sesion = w.resource::<ProjectSessionRes>();
+        assert_eq!(
+            (sesion.id(), sesion.writable(), sesion.name()),
+            (Some(id), true, "Sin título 1")
+        );
+        assert!(w.resource::<EditorDocumentRes>().0.is_empty());
+        let vista = view_prefs(w.resource::<EditorViewRes>());
+        assert!(
+            !sesion.is_dirty(&w.resource::<EditorDocumentRes>().0, vista),
+            "lo recien abierto no consta como cambiado"
+        );
+        assert!(!w.resource::<EditorHistoryRes>().0.can_undo());
+        assert!(w.resource::<ViewTransitionRes>().0.is_settled_2d(), "editor 2D asentado");
+        assert_eq!(w.resource::<FileStatusRes>().0, None);
+    }
+
+    /// Doble clic en «Nuevo proyecto»: UN proyecto en el almacen.
+    #[test]
+    fn dos_clics_en_nuevo_proyecto_crean_uno_solo() {
+        let mut app = app_en_proyectos();
+        pedir(&mut app, Intent::New);
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        for _ in 0..5 {
+            app.update();
+        }
+        almacen(&mut app).submit(StoreRequest::List);
+        let respuestas = almacen(&mut app).drain();
+        let Ok(StoreReply::Listed(lista)) = &respuestas.last().unwrap().result else {
+            panic!("Listed")
+        };
+        assert_eq!(lista.len(), 1, "un solo proyecto");
+    }
+
+    /// Abrir uno que ya existe con trazos lo carga tal cual, y abrir otro despues
+    /// no arrastra nada del primero.
+    #[test]
+    fn abrir_un_proyecto_existente_carga_su_documento_y_el_siguiente_no_arrastra_nada() {
+        use project_store::block_on::block_on;
+        use project_store::ThumbPolicy;
+        let mut app = app_en_proyectos();
+        let mut con_trazo = EditorDocument::default();
+        con_trazo.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        let (a, b) = {
+            let mut c = almacen(&mut app);
+            c.submit(StoreRequest::Create { name: Some("A".into()) });
+            c.submit(StoreRequest::Create { name: Some("B".into()) });
+            let ids: Vec<_> = c
+                .drain()
+                .into_iter()
+                .map(|e| match e.result {
+                    Ok(StoreReply::Created(m)) => m.id,
+                    other => panic!("Created, no {other:?}"),
+                })
+                .collect();
+            block_on(c.inline_store().unwrap().save(
+                ids[0],
+                &con_trazo,
+                None,
+                None,
+                ThumbPolicy::Skip,
+            ))
+            .unwrap()
+            .unwrap();
+            (ids[0], ids[1])
+        };
+        // La pantalla pide su lista al entrar: un fotograma antes de pulsar.
+        app.update();
+        pedir(&mut app, Intent::Open(a));
+        hasta_el_editor(&mut app);
+        assert_eq!(screen(&app), AppScreen::Editor(Some(a)));
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, con_trazo);
+
+        // Volver a la lista (sin pasar por la despedida) y abrir B.
+        request(&mut app, Transition::BackToProjects);
+        app.update();
+        app.update();
+        pedir(&mut app, Intent::Open(b));
+        hasta_el_editor(&mut app);
+        assert_eq!(screen(&app), AppScreen::Editor(Some(b)));
+        assert!(app.world().resource::<EditorDocumentRes>().0.is_empty(), "nada de A en B");
+        assert_eq!(app.world().resource::<ProjectSessionRes>().id(), Some(b));
     }
 }

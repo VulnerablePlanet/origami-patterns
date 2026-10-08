@@ -89,6 +89,17 @@ impl StoreClientRes {
         }
     }
 
+    /// Los bloqueos del backend en memoria: un test toma una `peer` para simular a
+    /// OTRA ventana con el proyecto abierto.
+    #[doc(hidden)]
+    pub fn inline_locks(&self) -> Option<&MemLocks> {
+        match &self.backend {
+            Backend::Inline(b) => Some(&b.service.locks),
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Thread(_) => None,
+        }
+    }
+
     /// El almacén en memoria, para preparar o inspeccionar escenarios en tests.
     #[doc(hidden)]
     pub fn inline_store(&self) -> Option<&DirStore<MemVfs, SystemClock, UuidIds>> {

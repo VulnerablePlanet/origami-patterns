@@ -1,0 +1,840 @@
+//! La pantalla de PROYECTOS (versión mínima de F3): la lista de tarjetas, crear
+//! uno nuevo, abrir uno y «Reanudar». F4 le añade miniaturas, búsqueda, papelera
+//! y renombrado; aquí está lo imprescindible para trabajar con proyectos.
+//!
+//! Dos mitades, como el resto del cliente:
+//!
+//! - [`ProjectsScreenRes`] es la MÁQUINA DE ESTADOS: recibe respuestas del
+//!   almacén, decide la siguiente petición y, cuando un proyecto ya está
+//!   cargado, entrega un [`PendingOpen`]. No sabe de egui ni de Bevy.
+//! - [`paint_projects`] solo PINTA y anota lo que el usuario pidió
+//!   ([`Intent`]); un sistema de `Update` lo ejecuta. Un botón nunca hace
+//!   trabajo por su cuenta (mismo contrato que `ui.rs`).
+//!
+//! Abrir un proyecto son tres pasos encadenados, cada uno una petición al
+//! almacén (nada espera dentro de un frame): `Acquire` (el bloqueo de edición),
+//! `Open` (leer el documento) y, al llegar, la transición de pantalla. Si el
+//! bloqueo lo tiene otra ventana, se abre igualmente pero en SOLO LECTURA.
+
+use bevy::prelude::*;
+use bevy_egui::{egui, EguiContexts};
+use editor_core::document::EditorDocument;
+use formats::project::ViewPrefs;
+use project_store::{Fingerprint, Health, ListedProject, ProjectId, StoreError, UtcMillis};
+use std::collections::HashMap;
+
+use crate::app_screen::{AppScreenRes, ScreenSet, Transition};
+use crate::project_store::env::SystemClock;
+use crate::project_store::{
+    poll_store_replies, ReqId, StoreClientRes, StoreEnvelope, StoreReply, StoreReplyMsg,
+    StoreRequest,
+};
+use crate::projects_view::{ordered_projects, relative_time};
+
+/// Dos «Nuevo proyecto» más seguidos que esto son el mismo clic (antirrebote).
+pub const NEW_DEBOUNCE_SECS: f64 = 0.1;
+
+/// Un proyecto ya leído del almacén, listo para que el editor lo adopte.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingOpen {
+    pub id: ProjectId,
+    pub name: String,
+    /// `false` = lo tiene abierto otra ventana: se mira, no se edita.
+    pub writable: bool,
+    pub fingerprint: Fingerprint,
+    pub document: EditorDocument,
+    pub view: Option<ViewPrefs>,
+    /// Lo que el editor debe decir al llegar (p. ej. «solo lectura»).
+    pub message: Option<String>,
+}
+
+/// El documento recién abierto, a la espera de que la transición de pantalla lo
+/// adopte (después de vaciar los recursos de sesión del proyecto anterior).
+#[derive(Resource, Default, Debug)]
+pub struct PendingOpenRes(pub Option<PendingOpen>);
+
+/// Gravedad de un aviso de la pantalla de proyectos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+/// Un aviso no modal de la pantalla de proyectos.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notice {
+    pub text: String,
+    pub level: Level,
+    /// Un botón «Abrir» que lleva a este proyecto.
+    pub open: Option<ProjectId>,
+}
+
+/// Qué es una tarjeta de la lista.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    /// El proyecto que estaba abierto al cerrarse la aplicación sin despedirse.
+    Resume,
+    Project,
+}
+
+/// Una tarjeta ya lista para pintar.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Card {
+    pub kind: CardKind,
+    pub id: ProjectId,
+    pub name: String,
+    pub when: String,
+    pub locked_elsewhere: bool,
+    pub damaged: Option<String>,
+    pub highlighted: bool,
+}
+
+/// Lo que el usuario pidió en el último fotograma pintado.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Intent {
+    New,
+    Open(ProjectId),
+    DismissNotice(usize),
+}
+
+/// Para qué se creó un proyecto.
+#[derive(Debug, Clone, PartialEq)]
+enum Tag {
+    List,
+    Session,
+    Create,
+    Acquire { id: ProjectId },
+    Open { id: ProjectId, writable: bool },
+}
+
+/// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
+/// que un doble clic abra UN proyecto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Idle,
+    Creating,
+    Opening(ProjectId),
+}
+
+#[derive(Resource, Debug)]
+pub struct ProjectsScreenRes {
+    projects: Vec<ListedProject>,
+    loaded: bool,
+    /// El proyecto activo según `session.json`: candidato a «Reanudar».
+    resume: Option<ProjectId>,
+    notices: Vec<Notice>,
+    flow: Flow,
+    tags: HashMap<ReqId, Tag>,
+    last_new_at: Option<f64>,
+    /// Ya se pidió la lista en esta visita a la pantalla.
+    visiting: bool,
+    /// Ya se entregó un proyecto: la pantalla está a punto de cambiar.
+    entering: bool,
+    highlight: Option<ProjectId>,
+    intents: Vec<Intent>,
+    /// Falta dar el foco inicial.
+    focus_pending: bool,
+}
+
+impl Default for ProjectsScreenRes {
+    fn default() -> Self {
+        ProjectsScreenRes {
+            projects: Vec::new(),
+            loaded: false,
+            resume: None,
+            notices: Vec::new(),
+            flow: Flow::Idle,
+            tags: HashMap::new(),
+            last_new_at: None,
+            visiting: false,
+            entering: false,
+            highlight: None,
+            intents: Vec::new(),
+            focus_pending: true,
+        }
+    }
+}
+
+impl ProjectsScreenRes {
+    fn track(&mut self, req: ReqId, tag: Tag) {
+        self.tags.insert(req, tag);
+    }
+
+    /// Se acaba de entrar en la pantalla: pide la lista y el proyecto activo.
+    /// Una visita ya iniciada no se repite.
+    pub fn visit(&mut self, client: &mut StoreClientRes) {
+        if self.visiting {
+            return;
+        }
+        self.visiting = true;
+        self.entering = false;
+        self.flow = Flow::Idle;
+        self.focus_pending = true;
+        let list = client.submit(StoreRequest::List);
+        self.track(list, Tag::List);
+        let session = client.submit(StoreRequest::Session);
+        self.track(session, Tag::Session);
+    }
+
+    /// Se sale de la pantalla (hacia el editor).
+    pub fn leave_visit(&mut self) {
+        self.visiting = false;
+    }
+
+    pub fn is_visiting(&self) -> bool {
+        self.visiting
+    }
+
+    /// ¿Hay un «crear / abrir» en marcha (o ya entregado)?
+    pub fn is_busy(&self) -> bool {
+        self.flow != Flow::Idle || self.entering
+    }
+
+    pub fn notices(&self) -> &[Notice] {
+        &self.notices
+    }
+
+    pub fn push_notice(&mut self, level: Level, text: impl Into<String>, open: Option<ProjectId>) {
+        self.notices.push(Notice { text: text.into(), level, open });
+    }
+
+    pub fn dismiss_notice(&mut self, index: usize) {
+        if index < self.notices.len() {
+            self.notices.remove(index);
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
+    }
+
+    /// «+ Nuevo proyecto»: crea «Sin título N» y lo abre. `now` en segundos
+    /// (reloj de Bevy, inyectable). `false` si no hizo nada: ya hay algo en
+    /// marcha o es el mismo clic de hace nada (antirrebote).
+    pub fn new_project(&mut self, now: f64, client: &mut StoreClientRes) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        if self.last_new_at.is_some_and(|t| now - t < NEW_DEBOUNCE_SECS) {
+            return false;
+        }
+        self.last_new_at = Some(now);
+        self.begin_create(client);
+        true
+    }
+
+    /// Crea un proyecto vacío y lo abre (sin comprobar antirrebote: lo usa
+    /// también «Proyecto nuevo» desde el editor).
+    pub fn begin_create(&mut self, client: &mut StoreClientRes) {
+        self.flow = Flow::Creating;
+        let req = client.submit(StoreRequest::Create { name: None });
+        self.track(req, Tag::Create);
+    }
+
+    /// Abre un proyecto de la lista. `false` si no se puede (ya hay algo en
+    /// marcha, está dañado o no existe).
+    pub fn open_project(&mut self, id: ProjectId, client: &mut StoreClientRes) -> bool {
+        if self.is_busy() {
+            return false;
+        }
+        if let Some(p) = self.projects.iter().find(|p| p.meta.id == id) {
+            if let Health::Damaged(reason) = &p.health {
+                let text = format!(
+                    "«{}» está dañado y no se puede abrir ({reason}).",
+                    p.meta.name.as_str()
+                );
+                self.push_notice(Level::Error, text, None);
+                return false;
+            }
+        }
+        self.begin_open(id, client);
+        true
+    }
+
+    fn begin_open(&mut self, id: ProjectId, client: &mut StoreClientRes) {
+        self.flow = Flow::Opening(id);
+        let req = client.submit(StoreRequest::Acquire { id });
+        self.track(req, Tag::Acquire { id });
+    }
+
+    fn fail(&mut self, text: String) {
+        self.flow = Flow::Idle;
+        self.push_notice(Level::Error, text, None);
+    }
+
+    /// Aplica una respuesta del almacén. Devuelve el proyecto cuando ya está
+    /// leído y toca entrar en el editor. Las respuestas que no son nuestras
+    /// (guardados de la sesión, etc.) se ignoran.
+    pub fn on_reply(
+        &mut self,
+        envelope: &StoreEnvelope,
+        client: &mut StoreClientRes,
+    ) -> Option<PendingOpen> {
+        let tag = self.tags.remove(&envelope.id)?;
+        match (tag, &envelope.result) {
+            (Tag::List, Ok(StoreReply::Listed(list))) => {
+                self.projects = list.clone();
+                self.loaded = true;
+            }
+            (Tag::List, Err(e)) => {
+                self.push_notice(
+                    Level::Error,
+                    format!("No se pudo leer tu lista de proyectos: {e}"),
+                    None,
+                );
+            }
+            (Tag::Session, Ok(StoreReply::Session(state))) => self.resume = state.active,
+            (Tag::Create, Ok(StoreReply::Created(meta))) => {
+                self.highlight = Some(meta.id);
+                self.begin_open(meta.id, client);
+            }
+            (Tag::Create, Err(e)) => self.fail(format!("No se pudo crear el proyecto: {e}")),
+            (Tag::Acquire { id }, Ok(StoreReply::Acquired)) => {
+                let req = client.submit(StoreRequest::Open { id });
+                self.track(req, Tag::Open { id, writable: true });
+            }
+            (Tag::Acquire { id }, Err(StoreError::Locked { .. })) => {
+                // Otra ventana lo está editando: se abre para MIRAR.
+                let req = client.submit(StoreRequest::Open { id });
+                self.track(req, Tag::Open { id, writable: false });
+            }
+            (Tag::Acquire { .. }, Err(e)) => {
+                self.fail(format!("No se pudo abrir el proyecto: {e}"));
+            }
+            (Tag::Open { id, writable }, Ok(StoreReply::Opened(opened))) => {
+                if writable {
+                    // Para «Reanudar» si la aplicación se cierra de golpe.
+                    client.submit(StoreRequest::SetSession { active: Some(id) });
+                }
+                self.flow = Flow::Idle;
+                self.entering = true;
+                let message = (!writable).then(|| {
+                    "Este proyecto está abierto en otra ventana. Estás en modo solo lectura."
+                        .to_string()
+                });
+                return Some(PendingOpen {
+                    id,
+                    name: opened.meta.name.as_str().to_string(),
+                    writable,
+                    fingerprint: opened.fingerprint,
+                    document: opened.file.document.clone(),
+                    view: opened.file.view,
+                    message,
+                });
+            }
+            (Tag::Open { id, writable }, Err(e)) => {
+                if writable {
+                    client.submit(StoreRequest::Release { id });
+                }
+                self.fail(format!("No se pudo abrir el proyecto: {e}"));
+            }
+            // Una respuesta de otro tipo para esa petición no existe.
+            _ => {}
+        }
+        None
+    }
+
+    /// Las tarjetas, en orden: «Reanudar» primero y luego la lista.
+    pub fn cards(&self, now: UtcMillis) -> Vec<Card> {
+        let ordered = ordered_projects(&self.projects);
+        let resume = self
+            .resume
+            .filter(|id| ordered.iter().any(|p| p.meta.id == *id && p.health == Health::Ok));
+        let card = |p: &ListedProject, kind: CardKind| Card {
+            kind,
+            id: p.meta.id,
+            name: p.meta.name.as_str().to_string(),
+            when: relative_time(now, p.meta.modified_at),
+            locked_elsewhere: p.locked_elsewhere,
+            damaged: match &p.health {
+                Health::Damaged(reason) => Some(reason.clone()),
+                _ => None,
+            },
+            highlighted: self.highlight == Some(p.meta.id),
+        };
+        let mut cards = Vec::with_capacity(ordered.len());
+        if let Some(p) = resume.and_then(|id| ordered.iter().find(|p| p.meta.id == id)) {
+            cards.push(card(p, CardKind::Resume));
+        }
+        cards.extend(
+            ordered
+                .iter()
+                .filter(|p| Some(p.meta.id) != resume)
+                .map(|p| card(p, CardKind::Project)),
+        );
+        cards
+    }
+
+    /// El usuario pidió algo en el fotograma pintado (lo ejecuta `Update`).
+    pub fn request(&mut self, intent: Intent) {
+        self.intents.push(intent);
+    }
+
+    fn take_intents(&mut self) -> Vec<Intent> {
+        std::mem::take(&mut self.intents)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entrar al editor con el proyecto leído
+// ---------------------------------------------------------------------------
+
+/// Adopta el proyecto abierto en el editor. Se llama JUSTO después de vaciar
+/// los recursos de sesión del proyecto anterior (`apply_screen_transition`): el
+/// documento llega a un editor limpio y la sesión del almacén se abre DESPUÉS,
+/// sobre lo que se acaba de cargar (así nada ve «sin guardar» lo recién abierto).
+///
+/// También deja la vista y la cámara como en un arranque: el editor 2D asentado,
+/// sin la órbita guardada de la visita anterior.
+pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
+    use crate::app::{SavedOrbitRes, ViewTransitionRes};
+    use crate::editor_ui::{EditorDocumentRes, EditorHistoryRes, EditorViewRes};
+    use crate::file_io::{editor_view_for, FileStatusRes};
+    use crate::history::{History, DEFAULT_CAPACITY};
+    use crate::project_session::ProjectSessionRes;
+
+    let PendingOpen { id, name, writable, fingerprint, document, view, message } = opened;
+    world.resource_mut::<EditorHistoryRes>().0 = History::new(document.clone(), DEFAULT_CAPACITY);
+    world.resource_mut::<EditorViewRes>().0 = Some(editor_view_for(view, &document));
+    // «Lo guardado» incluye la vista con la que se abre (la del proyecto o el
+    // encuadre del papel): si no, un proyecto recién abierto ya constaría como
+    // «cambiado» y se reescribiría a los 20 s sin que nadie tocara nada.
+    let adopted_view = crate::project_session::view_prefs(world.resource::<EditorViewRes>());
+    *world.resource_mut::<ViewTransitionRes>() = ViewTransitionRes::default();
+    *world.resource_mut::<SavedOrbitRes>() = SavedOrbitRes::default();
+    *world.resource_mut::<ProjectSessionRes>() =
+        ProjectSessionRes::begin(id, writable, fingerprint, document.clone(), adopted_view)
+            .named(name);
+    world.resource_mut::<EditorDocumentRes>().0 = document;
+    world.resource_mut::<FileStatusRes>().0 = message;
+}
+
+// ---------------------------------------------------------------------------
+// Sistemas
+// ---------------------------------------------------------------------------
+
+/// Entra y sale de la visita a la pantalla de proyectos: al entrar pide la lista
+/// y el proyecto activo. Corre en cualquier pantalla.
+pub fn projects_visit(
+    screen: Res<AppScreenRes>,
+    mut state: ResMut<ProjectsScreenRes>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    if crate::app_screen::AppScreen::Projects != screen.screen() {
+        state.leave_visit();
+        return;
+    }
+    if let Some(mut client) = client {
+        state.visit(&mut client);
+    }
+}
+
+/// Aplica las respuestas del almacén a la pantalla de proyectos y, si un
+/// proyecto ya está leído, pide entrar en él. Corre en cualquier pantalla.
+pub fn projects_replies(
+    mut messages: MessageReader<StoreReplyMsg>,
+    mut state: ResMut<ProjectsScreenRes>,
+    mut pending: ResMut<PendingOpenRes>,
+    mut screen: ResMut<AppScreenRes>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    let Some(mut client) = client else { return };
+    for message in messages.read() {
+        if let Some(opened) = state.on_reply(&message.0, &mut client) {
+            let id = opened.id;
+            pending.0 = Some(opened);
+            screen.request(Transition::OpenProject(id));
+        }
+    }
+}
+
+/// Ejecuta lo que el usuario pidió: botones (`Intent`) y Ctrl+N.
+pub fn projects_actions(
+    time: Res<Time>,
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut state: ResMut<ProjectsScreenRes>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    let Some(mut client) = client else { return };
+    let now = time.elapsed_secs_f64();
+    if let Some(keys) = keys {
+        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+        if ctrl && keys.just_pressed(KeyCode::KeyN) {
+            state.request(Intent::New);
+        }
+    }
+    for intent in state.take_intents() {
+        match intent {
+            Intent::New => {
+                state.new_project(now, &mut client);
+            }
+            Intent::Open(id) => {
+                state.open_project(id, &mut client);
+            }
+            Intent::DismissNotice(i) => state.dismiss_notice(i),
+        }
+    }
+}
+
+/// Pinta la pantalla de proyectos.
+pub fn projects_ui(mut contexts: EguiContexts, mut state: ResMut<ProjectsScreenRes>) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    paint_projects(ctx, &mut state, now_ms());
+    Ok(())
+}
+
+fn now_ms() -> UtcMillis {
+    use project_store::Clock;
+    SystemClock.now()
+}
+
+/// El relleno es OPACO a propósito: por detrás del lienzo de egui sigue la
+/// escena 3D del editor, y en la lista de proyectos no debe asomar nada de ella.
+pub fn screen_frame(ctx: &egui::Context) -> egui::Frame {
+    let mut fill = ctx.style().visuals.panel_fill;
+    fill = egui::Color32::from_rgb(fill.r(), fill.g(), fill.b());
+    egui::Frame::new().fill(fill).inner_margin(24.0)
+}
+
+const CARD_WIDTH: f32 = 220.0;
+const CARD_HEIGHT: f32 = 84.0;
+
+/// Pinta y anota lo pedido; no ejecuta nada.
+pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: UtcMillis) {
+    let cards = state.cards(now);
+    let busy = state.is_busy();
+    let focus = std::mem::take(&mut state.focus_pending);
+    let mut requested = Vec::new();
+    egui::CentralPanel::default().frame(screen_frame(ctx)).show(ctx, |ui| {
+        ui.heading("Tus proyectos");
+        ui.add_space(8.0);
+        let has_resume = cards.first().is_some_and(|c| c.kind == CardKind::Resume);
+        ui.horizontal(|ui| {
+            let new = ui.add_enabled(!busy, egui::Button::new("+ Nuevo proyecto"));
+            if focus && !has_resume {
+                new.request_focus();
+            }
+            if new.clicked() {
+                requested.push(Intent::New);
+            }
+            ui.weak("Ctrl+N");
+        });
+        ui.add_space(8.0);
+        for (i, notice) in state.notices().iter().enumerate() {
+            ui.horizontal(|ui| {
+                let color = match notice.level {
+                    Level::Info => egui::Color32::LIGHT_GRAY,
+                    Level::Warning => egui::Color32::from_rgb(220, 170, 60),
+                    Level::Error => egui::Color32::from_rgb(220, 90, 80),
+                };
+                ui.colored_label(color, &notice.text);
+                if let Some(id) = notice.open {
+                    if ui.button("Abrir").clicked() {
+                        requested.push(Intent::Open(id));
+                    }
+                }
+                if ui.small_button("✕").on_hover_text("Cerrar este aviso").clicked() {
+                    requested.push(Intent::DismissNotice(i));
+                }
+            });
+        }
+        ui.separator();
+        if cards.is_empty() {
+            ui.add_space(24.0);
+            if state.is_loaded() {
+                ui.label("Aún no tienes proyectos");
+                ui.weak("Crea el primero con «+ Nuevo proyecto».");
+            } else {
+                ui.weak("Cargando tus proyectos…");
+            }
+            return;
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for card in &cards {
+                    paint_card(ui, card, busy, focus, &mut requested);
+                }
+            });
+        });
+    });
+    for intent in requested {
+        state.request(intent);
+    }
+}
+
+fn paint_card(ui: &mut egui::Ui, card: &Card, busy: bool, focus: bool, out: &mut Vec<Intent>) {
+    let mut title = card.name.clone();
+    if card.kind == CardKind::Resume {
+        title = format!("Reanudar · {title}");
+    }
+    let mut detail = card.when.clone();
+    if card.locked_elsewhere {
+        detail.push_str(" · Abierto en otra ventana");
+    }
+    if card.damaged.is_some() {
+        detail.push_str(" · Dañado");
+    }
+    let text = egui::RichText::new(format!("{title}\n{detail}"));
+    let mut button = egui::Button::new(text).min_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT));
+    if card.highlighted {
+        button = button.stroke(egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 160, 220)));
+    }
+    let response = ui.add_enabled(!busy, button);
+    if focus && card.kind == CardKind::Resume {
+        response.request_focus();
+    }
+    if response.clicked() {
+        out.push(Intent::Open(card.id));
+    }
+}
+
+/// Cablea la pantalla de proyectos en la app.
+pub struct ProjectsPlugin;
+
+impl Plugin for ProjectsPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ProjectsScreenRes>()
+            .init_resource::<PendingOpenRes>()
+            .add_systems(Update, projects_visit)
+            .add_systems(Update, projects_replies.after(poll_store_replies))
+            .add_systems(Update, projects_actions.in_set(ScreenSet::Projects))
+            .add_systems(
+                bevy_egui::EguiPrimaryContextPass,
+                projects_ui.in_set(ScreenSet::Projects),
+            );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use project_store::block_on::block_on;
+    use project_store::{Locks, VPath, Vfs};
+
+    fn client() -> StoreClientRes {
+        StoreClientRes::inline()
+    }
+
+    /// Entrega al estado todo lo que el almacén fue contestando hasta que se
+    /// queda quieto; devuelve el proyecto si llegó a abrirse.
+    fn pump(state: &mut ProjectsScreenRes, client: &mut StoreClientRes) -> Option<PendingOpen> {
+        let mut opened = None;
+        for _ in 0..40 {
+            let envelopes = client.drain();
+            if envelopes.is_empty() {
+                break;
+            }
+            for e in envelopes {
+                if let Some(p) = state.on_reply(&e, client) {
+                    opened = Some(p);
+                }
+            }
+        }
+        opened
+    }
+
+    /// Un proyecto ya creado en el almacén (sin pasar por la pantalla).
+    fn existing(client: &mut StoreClientRes, name: &str) -> ProjectId {
+        client.submit(StoreRequest::Create { name: Some(name.into()) });
+        let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
+            panic!("Created")
+        };
+        meta.id
+    }
+
+    fn listed(state: &mut ProjectsScreenRes, client: &mut StoreClientRes) {
+        state.leave_visit();
+        state.visit(client);
+        pump(state, client);
+    }
+
+    /// PM-NEW-1: «Nuevo proyecto» crea «Sin título 1» y lo abre sin diálogo.
+    #[test]
+    fn nuevo_proyecto_crea_sin_titulo_1_y_lo_entrega_abierto_y_editable() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        assert!(state.new_project(0.0, &mut c));
+        let open = pump(&mut state, &mut c).expect("el proyecto nuevo llega abierto");
+        assert_eq!(open.name, "Sin título 1");
+        assert!(open.writable && open.message.is_none());
+        assert!(open.document.is_empty());
+        // Queda como proyecto activo para «Reanudar».
+        c.submit(StoreRequest::Session);
+        let Ok(StoreReply::Session(s)) = c.drain().remove(0).result else { panic!("Session") };
+        assert_eq!(s.active, Some(open.id));
+    }
+
+    /// El segundo «Nuevo proyecto» mientras el primero está en marcha no crea otro.
+    #[test]
+    fn un_doble_clic_en_nuevo_crea_un_solo_proyecto() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        assert!(state.new_project(0.0, &mut c));
+        assert!(!state.new_project(0.01, &mut c), "ya hay uno en marcha");
+        assert!(!state.new_project(5.0, &mut c), "tampoco despues: sigue en marcha");
+        pump(&mut state, &mut c);
+        listed(&mut state, &mut c);
+        assert_eq!(state.cards(UtcMillis(0)).len(), 1, "un solo proyecto");
+    }
+
+    /// El antirrebote es de 100 ms aunque el flujo anterior ya haya terminado.
+    #[test]
+    fn el_antirrebote_de_nuevo_proyecto_es_de_100_ms() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        assert!(state.new_project(10.0, &mut c));
+        pump(&mut state, &mut c);
+        state.leave_visit();
+        state.visit(&mut c); // vuelve a la pantalla: nada en marcha
+        pump(&mut state, &mut c);
+        assert!(!state.new_project(10.0 + NEW_DEBOUNCE_SECS - 0.001, &mut c), "mismo clic");
+        assert!(state.new_project(10.0 + NEW_DEBOUNCE_SECS + 0.001, &mut c), "ya es otro");
+    }
+
+    #[test]
+    fn abrir_un_proyecto_existente_lo_entrega_con_su_documento() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        assert!(state.open_project(id, &mut c));
+        let open = pump(&mut state, &mut c).expect("abre");
+        assert_eq!((open.id, open.name.as_str(), open.writable), (id, "Grulla", true));
+    }
+
+    #[test]
+    fn un_doble_clic_en_una_tarjeta_abre_un_solo_proyecto() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        assert!(state.open_project(id, &mut c));
+        assert!(!state.open_project(id, &mut c), "el segundo clic se ignora");
+        let mut abiertos = 0;
+        for e in c.drain() {
+            if state.on_reply(&e, &mut c).is_some() {
+                abiertos += 1;
+            }
+        }
+        abiertos += usize::from(pump(&mut state, &mut c).is_some());
+        assert_eq!(abiertos, 1);
+    }
+
+    /// PS-LOCK-1: otra ventana lo tiene => se abre, pero para MIRAR.
+    #[test]
+    fn si_otra_ventana_lo_tiene_abre_en_solo_lectura_con_mensaje() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        let otra = c.inline_locks().unwrap().peer("otra ventana");
+        block_on(otra.acquire(id)).unwrap().unwrap();
+        listed(&mut state, &mut c);
+        assert!(state.open_project(id, &mut c));
+        let open = pump(&mut state, &mut c).expect("abre igualmente");
+        assert!(!open.writable);
+        assert!(open.message.as_deref().is_some_and(|m| m.contains("solo lectura")), "{open:?}");
+        // Y NO se marca como proyecto activo: no es suyo.
+        c.submit(StoreRequest::Session);
+        let Ok(StoreReply::Session(s)) = c.drain().remove(0).result else { panic!("Session") };
+        assert_eq!(s.active, None);
+    }
+
+    /// Un proyecto dañado no entra al editor y no se llega a pedir.
+    #[test]
+    fn un_proyecto_danado_no_se_abre_y_se_explica() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Roto");
+        let file = VPath::root().join(&id.as_dir_name()).unwrap().join("project.origami").unwrap();
+        block_on(c.inline_store().unwrap().vfs().write_atomic(&file, b"esto no es json"))
+            .unwrap()
+            .unwrap();
+        // Sin `meta.json` el listado tiene que leer el `.origami`, y ahi se ve roto.
+        let meta = VPath::root().join(&id.as_dir_name()).unwrap().join("meta.json").unwrap();
+        block_on(c.inline_store().unwrap().vfs().remove_file(&meta)).unwrap().unwrap();
+        listed(&mut state, &mut c);
+        assert!(!state.open_project(id, &mut c));
+        assert!(!state.is_busy());
+        assert_eq!(state.notices().len(), 1);
+        assert_eq!(state.notices()[0].level, Level::Error);
+        assert!(state.notices()[0].text.contains("dañado"));
+        assert!(c.drain().is_empty(), "no se pidió nada al almacén");
+    }
+
+    /// Si leer falla DESPUES de tomar el bloqueo, el bloqueo se suelta.
+    #[test]
+    fn si_abrir_falla_se_suelta_el_bloqueo_y_se_avisa() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        let file = VPath::root().join(&id.as_dir_name()).unwrap().join("project.origami").unwrap();
+        block_on(c.inline_store().unwrap().vfs().remove_file(&file)).unwrap().unwrap();
+        assert!(state.open_project(id, &mut c));
+        assert!(pump(&mut state, &mut c).is_none());
+        assert!(!state.is_busy(), "se puede intentar otra cosa");
+        assert_eq!(state.notices().last().unwrap().level, Level::Error);
+        // Otra ventana puede tomarlo: no quedó retenido.
+        let otra = c.inline_locks().unwrap().peer("otra");
+        assert!(block_on(otra.acquire(id)).unwrap().is_ok(), "el bloqueo se soltó");
+    }
+
+    /// PM-NAV-1: con un proyecto activo en `session.json`, «Reanudar» va primero.
+    #[test]
+    fn con_proyecto_activo_la_tarjeta_reanudar_va_la_primera() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let viejo = existing(&mut c, "Viejo");
+        c.inline_store().unwrap().vfs().set_now(1_000);
+        let reciente = existing(&mut c, "Reciente");
+        c.submit(StoreRequest::SetSession { active: Some(viejo) });
+        c.drain();
+        listed(&mut state, &mut c);
+        let tarjetas = state.cards(UtcMillis(2_000));
+        let tipos: Vec<_> = tarjetas.iter().map(|t| (t.kind, t.id)).collect();
+        assert_eq!(tipos, vec![(CardKind::Resume, viejo), (CardKind::Project, reciente)]);
+        assert_eq!(tarjetas.iter().filter(|t| t.id == viejo).count(), 1, "sin duplicar");
+    }
+
+    #[test]
+    fn sin_proyecto_activo_no_hay_reanudar() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Uno");
+        listed(&mut state, &mut c);
+        assert!(state.cards(UtcMillis(0)).iter().all(|t| t.kind == CardKind::Project));
+    }
+
+    /// Un proyecto activo que ya no esta en la lista (papelera) no se ofrece.
+    #[test]
+    fn reanudar_ignora_un_activo_que_ya_no_esta_en_la_lista() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let id = existing(&mut c, "Uno");
+        c.submit(StoreRequest::SetSession { active: Some(id) });
+        c.submit(StoreRequest::Trash { id });
+        c.drain();
+        listed(&mut state, &mut c);
+        assert!(state.cards(UtcMillis(0)).is_empty());
+    }
+
+    #[test]
+    fn la_lista_se_pide_una_sola_vez_por_visita() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        state.visit(&mut c);
+        state.visit(&mut c);
+        assert_eq!(c.drain().len(), 2, "List y Session, una vez");
+    }
+
+    #[test]
+    fn el_relleno_de_la_pantalla_es_opaco_para_tapar_la_escena() {
+        let ctx = egui::Context::default();
+        assert_eq!(screen_frame(&ctx).fill.a(), 255);
+    }
+
+    #[test]
+    fn pintar_sin_proyectos_y_con_ellos_no_entra_en_panico() {
+        let ctx = egui::Context::default();
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                paint_projects(ctx, &mut state, UtcMillis(0));
+            });
+        }
+        existing(&mut c, "Uno");
+        listed(&mut state, &mut c);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            paint_projects(ctx, &mut state, UtcMillis(10_000));
+        });
+    }
+}

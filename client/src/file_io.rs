@@ -348,6 +348,26 @@ mod platform {
 // Systems
 // ---------------------------------------------------------------------------
 
+/// La vista con la que abre un documento: la guardada en el proyecto o, sin ella,
+/// el encuadre del papel.
+pub(crate) fn editor_view_for(
+    prefs: Option<formats::project::ViewPrefs>,
+    loaded: &EditorDocument,
+) -> EditorView {
+    match prefs {
+        Some(v) => EditorView {
+            center: v.center,
+            half_extent: v.half_extent,
+            // La rotación de la vista NO se persiste (no está en `ViewPrefs`):
+            // un proyecto abre siempre con el papel RECTO, que es lo predecible.
+            // Girar la hoja es una ayuda de trabajo del momento, no una
+            // propiedad del documento.
+            rotation: 0.0,
+        },
+        None => EditorView::reset(loaded.paper_extent()),
+    }
+}
+
 /// Adopta un documento cargado por el camino de documento-nuevo del editor:
 /// historial reseteado, selección limpia, vista aplicada (o encuadre).
 #[allow(clippy::too_many_arguments)]
@@ -363,18 +383,7 @@ pub(crate) fn adopt_document(
     history.0 = History::new(loaded.clone(), DEFAULT_CAPACITY);
     selection.0.clear();
     selection.0.set_hover(None);
-    view.0 = match view_prefs {
-        Some(v) => Some(EditorView {
-            center: v.center,
-            half_extent: v.half_extent,
-            // La rotación de la vista NO se persiste (no está en `ViewPrefs`):
-            // un proyecto abre siempre con el papel RECTO, que es lo predecible.
-            // Girar la hoja es una ayuda de trabajo del momento, no una
-            // propiedad del documento.
-            rotation: 0.0,
-        }),
-        None => Some(EditorView::reset(loaded.paper_extent())),
-    };
+    view.0 = Some(editor_view_for(view_prefs, &loaded));
     feedback.0 = BuildFeedback::Idle;
     document.0 = loaded;
 }

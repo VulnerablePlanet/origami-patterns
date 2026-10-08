@@ -197,6 +197,8 @@ pub struct ProjectSessionRes {
     /// El usuario pidió «Sobrescribir» desde el encabezado.
     overwrite_requested: bool,
     elapsed: f32,
+    /// Nombre del proyecto en el almacén (para nombrar el archivo al exportar).
+    name: String,
 }
 
 impl ProjectSessionRes {
@@ -220,7 +222,18 @@ impl ProjectSessionRes {
             leaving: None,
             overwrite_requested: false,
             elapsed: 0.0,
+            name: String::new(),
         }
+    }
+
+    /// Le pone nombre a la sesión recién abierta.
+    pub fn named(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn id(&self) -> Option<ProjectId> {
