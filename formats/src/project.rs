@@ -74,8 +74,11 @@ pub fn save_project(name: &str, document: &EditorDocument, view: Option<ViewPref
 /// OBLIGATORIA. La vista se sanea aparte (una vista rara no corrompe nada:
 /// se descarta y se abre encuadrado).
 pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
+    // Lector EXACTO, no `serde_json::from_str`: el por defecto relee mal ~9 % de
+    // los `f64` (ver `exact_json`). Solo cambia la LECTURA; el formato v1 no.
+    let value = crate::exact_json::parse(json).map_err(|e| ProjectError::Json(e.to_string()))?;
     let mut file: ProjectFile =
-        serde_json::from_str(json).map_err(|e| ProjectError::Json(e.to_string()))?;
+        serde_json::from_value(value).map_err(|e| ProjectError::Json(e.to_string()))?;
     if file.version > PROJECT_VERSION {
         return Err(ProjectError::UnsupportedVersion {
             found: file.version,
