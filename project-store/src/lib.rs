@@ -24,6 +24,8 @@ pub mod fingerprint;
 pub mod id;
 pub mod mem_vfs;
 pub mod meta;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod std_vfs;
 pub mod store;
 pub mod thumb;
 pub mod vfs;
@@ -35,6 +37,8 @@ pub use fingerprint::Fingerprint;
 pub use id::{IdSource, ProjectId, RandomIdsForTests};
 pub use mem_vfs::{Fault, MemVfs, Op};
 pub use meta::{Health, ListedProject, ProjectMeta, ProjectName};
+#[cfg(not(target_arch = "wasm32"))]
+pub use std_vfs::StdVfs;
 pub use store::{DirStore, InitReport, OpenedProject, Saved};
 pub use thumb::{Thumb, ThumbPolicy};
 pub use vfs::{DirEntry, Vfs};
