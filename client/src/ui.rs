@@ -101,6 +101,7 @@ pub fn workspace_ui(
     mut physics: ResMut<crate::app::PhysicsSessionRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
+    mut project: crate::project_session::ProjectHeaderParams,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -115,6 +116,7 @@ pub fn workspace_ui(
         &editor_feedback,
         &mut file_action,
         &mut generator,
+        &mut project,
         &mut writer,
     );
     fold_bar(ctx, &editor_mode, &mut model, &mut physics);
@@ -301,6 +303,7 @@ fn top_bar(
     editor_feedback: &EditorFeedbackRes,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
+    project: &mut crate::project_session::ProjectHeaderParams,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     use crate::file_io::FileAction;
@@ -308,6 +311,8 @@ fn top_bar(
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
+            // «‹ Proyectos» y el estado del guardado: solo con un proyecto abierto.
+            project.paint(ui);
             ui.menu_button("Ayuda", |ui| {
                 for spec in ui_panel::actions_in(Surface::Ayuda) {
                     if ui.button(spec.label).clicked() {

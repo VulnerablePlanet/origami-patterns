@@ -11,6 +11,7 @@
 //! guardó antes recibimos `Conflict` en vez de pisarla (INV-3).
 
 use bevy::prelude::*;
+use bevy_egui::egui;
 use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
 use project_store::{Fingerprint, ProjectId, StoreError, ThumbPolicy};
@@ -89,6 +90,62 @@ pub enum LeaveStep {
     Finish { id: ProjectId, then: AfterLeave },
 }
 
+/// Lo que dice el indicador del encabezado del editor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveIndicator {
+    Saved,
+    Saving,
+    Unsaved,
+    ReadOnly,
+    Error,
+}
+
+impl SaveIndicator {
+    pub fn label(self) -> &'static str {
+        match self {
+            SaveIndicator::Saved => "Guardado",
+            SaveIndicator::Saving => "Guardando…",
+            SaveIndicator::Unsaved => "Sin guardar",
+            SaveIndicator::ReadOnly => "Solo lectura",
+            SaveIndicator::Error => "Error",
+        }
+    }
+}
+
+/// Un botón del encabezado del proyecto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderAction {
+    /// «‹ Proyectos».
+    Back,
+    /// Guardar ya, pisando lo que guardó la otra ventana.
+    Overwrite,
+    /// Tras fallar la despedida: volver a intentarlo.
+    RetryLeave,
+    /// Tras fallar la despedida por un conflicto: pisar y volver.
+    OverwriteLeave,
+    /// Tras fallar la despedida: quedarse editando.
+    KeepEditing,
+    /// «Volver sin guardar» (pide confirmación).
+    AskDiscard,
+    ConfirmDiscard,
+    CancelDiscard,
+}
+
+impl HeaderAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            HeaderAction::Back => "‹ Proyectos",
+            HeaderAction::Overwrite => "Sobrescribir",
+            HeaderAction::RetryLeave => "Reintentar",
+            HeaderAction::OverwriteLeave => "Sobrescribir y volver",
+            HeaderAction::KeepEditing => "Seguir editando",
+            HeaderAction::AskDiscard => "Volver sin guardar",
+            HeaderAction::ConfirmDiscard => "Sí, descartar los cambios",
+            HeaderAction::CancelDiscard => "Cancelar",
+        }
+    }
+}
+
 /// Cuánto se espera al almacén al cerrar la ventana antes de salir igualmente.
 pub const EXIT_WAIT_SECS: f32 = 2.0;
 
@@ -128,6 +185,8 @@ pub struct ProjectSessionRes {
     in_flight: Option<InFlight>,
     problem: Option<SaveProblem>,
     leaving: Option<Leaving>,
+    /// El usuario pidió «Sobrescribir» desde el encabezado.
+    overwrite_requested: bool,
     elapsed: f32,
 }
 
@@ -150,6 +209,7 @@ impl ProjectSessionRes {
             in_flight: None,
             problem: None,
             leaving: None,
+            overwrite_requested: false,
             elapsed: 0.0,
         }
     }
@@ -239,6 +299,10 @@ impl ProjectSessionRes {
         document: &EditorDocument,
         view: Option<ViewPrefs>,
     ) -> Option<StoreRequest> {
+        if self.overwrite_requested {
+            self.overwrite_requested = false;
+            return self.overwrite(document, view);
+        }
         self.elapsed += dt;
         if self.elapsed < AUTOSAVE_PERIOD_SECS {
             return None;
@@ -268,6 +332,78 @@ impl ProjectSessionRes {
         self.problem = None;
         self.fingerprint = None;
         self.save_request(document, view, ThumbPolicy::Skip, false)
+    }
+
+    /// El estado del guardado para el encabezado. `None` sin proyecto abierto.
+    /// Manda lo más importante: solo lectura, luego un guardado en vuelo (también
+    /// un reintento tras un error) y luego el error pendiente.
+    pub fn indicator(
+        &self,
+        document: &EditorDocument,
+        view: Option<ViewPrefs>,
+    ) -> Option<SaveIndicator> {
+        self.id?;
+        Some(if !self.writable {
+            SaveIndicator::ReadOnly
+        } else if self.in_flight.is_some() {
+            SaveIndicator::Saving
+        } else if self.problem.is_some() {
+            SaveIndicator::Error
+        } else if self.is_dirty(document, view) {
+            SaveIndicator::Unsaved
+        } else {
+            SaveIndicator::Saved
+        })
+    }
+
+    /// El texto largo del problema, para mostrarlo junto al indicador.
+    pub fn problem_text(&self) -> Option<String> {
+        self.problem.as_ref().map(SaveProblem::describe)
+    }
+
+    /// Los botones que toca enseñar en el encabezado ahora mismo.
+    pub fn header_actions(&self) -> Vec<HeaderAction> {
+        if self.id.is_none() {
+            return Vec::new();
+        }
+        let conflict = matches!(self.problem, Some(SaveProblem::Conflict { .. }));
+        let Some(leaving) = &self.leaving else {
+            let mut actions = vec![HeaderAction::Back];
+            if conflict && self.writable {
+                actions.push(HeaderAction::Overwrite);
+            }
+            return actions;
+        };
+        if leaving.failed.is_none() {
+            // Guardando para salir: no hay nada que pulsar.
+            return Vec::new();
+        }
+        if leaving.confirming_discard {
+            return vec![HeaderAction::ConfirmDiscard, HeaderAction::CancelDiscard];
+        }
+        let mut actions = vec![HeaderAction::RetryLeave];
+        if conflict {
+            actions.push(HeaderAction::OverwriteLeave);
+        }
+        actions.push(HeaderAction::KeepEditing);
+        actions.push(HeaderAction::AskDiscard);
+        actions
+    }
+
+    /// Ejecuta un botón del encabezado.
+    pub fn apply(&mut self, action: HeaderAction) {
+        match action {
+            HeaderAction::Back => {
+                self.begin_leave(AfterLeave::ToProjects);
+            }
+            HeaderAction::Overwrite => self.overwrite_requested = true,
+            HeaderAction::RetryLeave => self.retry_leave(false),
+            HeaderAction::OverwriteLeave => self.retry_leave(true),
+            HeaderAction::KeepEditing => self.cancel_leave(),
+            HeaderAction::AskDiscard => self.ask_discard(),
+            HeaderAction::ConfirmDiscard => self.confirm_discard(),
+            HeaderAction::CancelDiscard => self.cancel_discard(),
+        }
     }
 
     pub fn leaving(&self) -> Option<&Leaving> {
@@ -411,6 +547,68 @@ impl ProjectSessionRes {
 /// La vista del editor tal como viaja en el `.origami`.
 pub fn view_prefs(view: &EditorViewRes) -> Option<ViewPrefs> {
     view.0.map(|v| ViewPrefs { center: v.center, half_extent: v.half_extent })
+}
+
+/// Pinta el encabezado del proyecto (botón «‹ Proyectos», indicador de guardado
+/// y las acciones del momento). Sin proyecto abierto no pinta NADA: el editor de
+/// siempre queda igual.
+pub fn paint_project_header(
+    ui: &mut egui::Ui,
+    session: &mut ProjectSessionRes,
+    document: &EditorDocument,
+    view: Option<ViewPrefs>,
+) {
+    let Some(indicator) = session.indicator(document, view) else { return };
+    let mut clicked = None;
+    for action in session.header_actions() {
+        if ui.button(action.label()).clicked() {
+            clicked = Some(action);
+        }
+    }
+    let color = match indicator {
+        SaveIndicator::Saved => egui::Color32::from_rgb(90, 160, 90),
+        SaveIndicator::Saving | SaveIndicator::Unsaved => egui::Color32::from_rgb(200, 160, 60),
+        SaveIndicator::ReadOnly => egui::Color32::GRAY,
+        SaveIndicator::Error => egui::Color32::from_rgb(210, 70, 60),
+    };
+    let label = ui.colored_label(color, indicator.label());
+    // El detalle (por qué falló) en un globo, y a la vista si se está saliendo.
+    let detail = session
+        .leaving()
+        .and_then(|l| l.failed().map(str::to_string))
+        .or_else(|| session.problem_text());
+    if let Some(detail) = detail {
+        label.on_hover_text(&detail);
+        if session.leaving().is_some() {
+            ui.colored_label(egui::Color32::from_rgb(210, 70, 60), detail);
+        }
+    }
+    if session.leaving().is_some_and(Leaving::confirming_discard) {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 70, 60),
+            "Se perderán los cambios sin guardar.",
+        );
+    }
+    if let Some(action) = clicked {
+        session.apply(action);
+    }
+}
+
+/// Lo que el encabezado del editor necesita para pintar la sesión: un solo
+/// parámetro de sistema en vez de tres (Bevy admite 16 por sistema).
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct ProjectHeaderParams<'w> {
+    session: ResMut<'w, ProjectSessionRes>,
+    document: Res<'w, EditorDocumentRes>,
+    view: Res<'w, EditorViewRes>,
+}
+
+impl ProjectHeaderParams<'_> {
+    /// Pinta el encabezado del proyecto (nada si no hay proyecto abierto).
+    pub fn paint(&mut self, ui: &mut egui::Ui) {
+        let view = view_prefs(&self.view);
+        paint_project_header(ui, &mut self.session, &self.document.0, view);
+    }
 }
 
 /// Autoguardado por proyecto: cada [`AUTOSAVE_PERIOD_SECS`], si el documento
@@ -1328,5 +1526,210 @@ mod leave_tests {
         frame(&mut app, 0.016);
         assert!(app.world().resource::<ProjectSessionRes>().leaving().is_none());
         assert!(matches!(screen(&app), AppScreen::Editor(None)));
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+    use engine::planar::SegmentAssignment;
+    use project_store::{IdSource, RandomIdsForTests};
+
+    fn pid() -> ProjectId {
+        RandomIdsForTests::new(8).new_id()
+    }
+
+    fn editado() -> EditorDocument {
+        let mut doc = EditorDocument::default();
+        doc.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        doc
+    }
+
+    fn session(writable: bool) -> ProjectSessionRes {
+        ProjectSessionRes::begin(
+            pid(),
+            writable,
+            Fingerprint::of(b"abierto"),
+            EditorDocument::default(),
+            None,
+        )
+    }
+
+    fn fail(s: &mut ProjectSessionRes, error: StoreError) {
+        s.attach(ReqId(1));
+        s.on_reply(&StoreEnvelope { id: ReqId(1), result: Err(error) });
+    }
+
+    #[test]
+    fn sin_proyecto_no_hay_indicador_ni_botones() {
+        let s = ProjectSessionRes::default();
+        assert_eq!(s.indicator(&editado(), None), None);
+        assert!(s.header_actions().is_empty());
+    }
+
+    #[test]
+    fn guardado_cuando_lo_que_se_ve_es_lo_que_hay_en_disco() {
+        let s = session(true);
+        assert_eq!(s.indicator(&EditorDocument::default(), None), Some(SaveIndicator::Saved));
+    }
+
+    #[test]
+    fn sin_guardar_cuando_hay_cambios() {
+        let s = session(true);
+        assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Unsaved));
+        // Tambien un cambio solo de vista.
+        let vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 0.9 });
+        assert_eq!(s.indicator(&EditorDocument::default(), vista), Some(SaveIndicator::Unsaved));
+    }
+
+    #[test]
+    fn guardando_mientras_hay_un_guardado_en_vuelo() {
+        let mut s = session(true);
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
+        assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Saving));
+    }
+
+    #[test]
+    fn solo_lectura_manda_sobre_todo_lo_demas() {
+        let s = session(false);
+        assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::ReadOnly));
+    }
+
+    #[test]
+    fn error_por_conflicto_papelera_o_disco_y_manda_sobre_sin_guardar() {
+        for error in [
+            StoreError::Conflict { current: Fingerprint::of(b"otra") },
+            StoreError::InTrash,
+            StoreError::QuotaExceeded,
+            StoreError::Io("disco".into()),
+        ] {
+            let mut s = session(true);
+            assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
+            fail(&mut s, error);
+            assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Error));
+            assert!(s.problem_text().is_some());
+        }
+    }
+
+    #[test]
+    fn un_reintento_tras_un_error_dice_guardando_y_si_vuelve_a_fallar_error() {
+        let mut s = session(true);
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
+        fail(&mut s, StoreError::Io("disco".into()));
+        assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Error));
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
+        assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Saving));
+        fail(&mut s, StoreError::Io("disco".into()));
+        assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Error));
+    }
+
+    #[test]
+    fn las_etiquetas_son_las_del_encabezado() {
+        assert_eq!(SaveIndicator::Saved.label(), "Guardado");
+        assert_eq!(SaveIndicator::Saving.label(), "Guardando…");
+        assert_eq!(SaveIndicator::Unsaved.label(), "Sin guardar");
+        assert_eq!(SaveIndicator::ReadOnly.label(), "Solo lectura");
+        assert_eq!(SaveIndicator::Error.label(), "Error");
+        assert_eq!(HeaderAction::Back.label(), "‹ Proyectos");
+    }
+
+    #[test]
+    fn con_proyecto_el_boton_es_volver_y_con_conflicto_tambien_sobrescribir() {
+        let mut s = session(true);
+        assert_eq!(s.header_actions(), vec![HeaderAction::Back]);
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
+        fail(&mut s, StoreError::Conflict { current: Fingerprint::of(b"otra") });
+        assert_eq!(s.header_actions(), vec![HeaderAction::Back, HeaderAction::Overwrite]);
+    }
+
+    #[test]
+    fn pulsar_volver_empieza_la_despedida_y_los_botones_se_apartan() {
+        let mut s = session(true);
+        s.apply(HeaderAction::Back);
+        assert_eq!(s.leaving().map(Leaving::then), Some(AfterLeave::ToProjects));
+        assert!(s.header_actions().is_empty(), "guardando: nada que pulsar");
+    }
+
+    #[test]
+    fn tras_fallar_la_despedida_se_ofrece_reintentar_seguir_o_volver_sin_guardar() {
+        let mut s = session(true);
+        s.apply(HeaderAction::Back);
+        let LeaveStep::Submit(_) = s.leave_step(0.0, &editado(), None) else { panic!("Save") };
+        fail(&mut s, StoreError::Io("disco".into()));
+        assert_eq!(
+            s.header_actions(),
+            vec![HeaderAction::RetryLeave, HeaderAction::KeepEditing, HeaderAction::AskDiscard]
+        );
+        // «Volver sin guardar» pide confirmacion: solo quedan confirmar/cancelar.
+        s.apply(HeaderAction::AskDiscard);
+        assert_eq!(
+            s.header_actions(),
+            vec![HeaderAction::ConfirmDiscard, HeaderAction::CancelDiscard]
+        );
+        s.apply(HeaderAction::CancelDiscard);
+        assert_eq!(s.header_actions().len(), 3);
+        // Reintentar vuelve a guardar; seguir editando abandona la despedida.
+        s.apply(HeaderAction::RetryLeave);
+        assert!(matches!(s.leave_step(0.0, &editado(), None), LeaveStep::Submit(_)));
+        fail(&mut s, StoreError::Io("disco".into()));
+        s.apply(HeaderAction::KeepEditing);
+        assert!(s.leaving().is_none());
+        assert_eq!(s.header_actions(), vec![HeaderAction::Back]);
+    }
+
+    #[test]
+    fn un_conflicto_al_despedirse_ofrece_sobrescribir_y_volver() {
+        let mut s = session(true);
+        s.apply(HeaderAction::Back);
+        let LeaveStep::Submit(_) = s.leave_step(0.0, &editado(), None) else { panic!("Save") };
+        fail(&mut s, StoreError::Conflict { current: Fingerprint::of(b"otra") });
+        assert!(s.header_actions().contains(&HeaderAction::OverwriteLeave));
+        s.apply(HeaderAction::OverwriteLeave);
+        let LeaveStep::Submit(StoreRequest::Save { expected, .. }) =
+            s.leave_step(0.0, &editado(), None)
+        else {
+            panic!("debio reintentar")
+        };
+        assert_eq!(expected, None);
+    }
+
+    #[test]
+    fn sobrescribir_pedido_desde_el_encabezado_guarda_sin_huella_en_el_siguiente_tick() {
+        let mut s = session(true);
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
+        fail(&mut s, StoreError::Conflict { current: Fingerprint::of(b"otra") });
+        s.apply(HeaderAction::Overwrite);
+        // No hace falta esperar al periodo.
+        let Some(StoreRequest::Save { expected, .. }) = s.tick(0.016, &editado(), None) else {
+            panic!("debio guardar ya")
+        };
+        assert_eq!(expected, None);
+        assert_eq!(s.problem(), None);
+    }
+
+    /// El pintado de egui no entra en panico en ningun estado.
+    #[test]
+    fn pintar_el_encabezado_en_cada_estado_no_entra_en_panico() {
+        let doc = editado();
+        let mut estados = vec![ProjectSessionRes::default(), session(true), session(false)];
+        let mut con_error = session(true);
+        con_error.tick(AUTOSAVE_PERIOD_SECS, &doc, None);
+        fail(&mut con_error, StoreError::Conflict { current: Fingerprint::of(b"otra") });
+        estados.push(con_error);
+        let mut despidiendose = session(true);
+        despidiendose.apply(HeaderAction::Back);
+        despidiendose.leave_step(0.0, &doc, None);
+        fail(&mut despidiendose, StoreError::Io("x".into()));
+        despidiendose.apply(HeaderAction::AskDiscard);
+        estados.push(despidiendose);
+
+        let ctx = egui::Context::default();
+        for mut estado in estados {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    paint_project_header(ui, &mut estado, &doc, None);
+                });
+            });
+        }
     }
 }
