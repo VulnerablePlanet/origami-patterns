@@ -27,6 +27,10 @@ pub mod id;
 pub mod locks;
 pub mod mem_vfs;
 pub mod meta;
+pub mod relocate;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod root;
+pub mod settings;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod std_vfs;
 pub mod store;
