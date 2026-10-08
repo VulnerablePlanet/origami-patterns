@@ -326,6 +326,14 @@ pub fn file_menu_entries(store_mode: bool) -> Vec<FileMenuEntry> {
     entries
 }
 
+/// ¿Está habilitada una entrada del menú Archivo? En solo lectura (T17.1) las que
+/// meten un patrón en el documento se apagan; exportar y empezar otro proyecto no
+/// cambian el abierto y siguen vivas.
+pub fn file_entry_enabled(action: crate::file_io::FileAction, writable: bool) -> bool {
+    use crate::file_io::FileAction;
+    writable || !matches!(action, FileAction::ImportPattern | FileAction::PastePattern)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn top_bar(
     ctx: &egui::Context,
@@ -341,6 +349,7 @@ fn top_bar(
     let generate_enabled =
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
     let store_mode = project.in_store_mode();
+    let writable = project.allows_edits();
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             // «‹ Proyectos» y el estado del guardado: solo con un proyecto abierto.
@@ -360,7 +369,8 @@ fn top_bar(
                 // clausura; los exports de abajo lo necesitan otra vez.
                 {
                     let mut item = |ui: &mut egui::Ui, label: &str, action: FileAction| {
-                        if ui.button(label).clicked() {
+                        let enabled = file_entry_enabled(action, writable);
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                             file_action.0 = Some(action);
                             ui.close();
                         }
@@ -382,7 +392,8 @@ fn top_bar(
                 export_menu(ui, file_action, "Exportar SVG", FileAction::ExportSvg);
             });
             // Insertar (6.8): generadores paramétricos.
-            crate::generators_ui::insert_menu(ui, generator);
+            // En solo lectura el menú Insertar se ve apagado (T17.1).
+            ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
             ui.separator();
             toolbar(ui, editor_mode, editor_feedback, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
@@ -707,6 +718,25 @@ mod feedback_note_tests {
                     ));
                 }
             }
+        }
+    }
+
+    /// T17.1: en solo lectura no se puede meter un patrón en el documento, pero sí
+    /// exportar o empezar otro proyecto; con el proyecto escribible todo está vivo.
+    #[test]
+    fn en_solo_lectura_el_menu_apaga_lo_que_modifica_el_documento() {
+        use crate::file_io::FileAction;
+        for apagada in [FileAction::ImportPattern, FileAction::PastePattern] {
+            assert!(!file_entry_enabled(apagada, false), "{apagada:?}");
+            assert!(file_entry_enabled(apagada, true), "{apagada:?}");
+        }
+        for viva in [
+            FileAction::NewProject,
+            FileAction::ExportProject,
+            FileAction::ExportFold,
+            FileAction::OpenProject,
+        ] {
+            assert!(file_entry_enabled(viva, false), "{viva:?}");
         }
     }
 }

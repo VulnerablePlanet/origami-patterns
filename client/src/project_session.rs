@@ -324,6 +324,18 @@ impl ProjectSessionRes {
         self.writable
     }
 
+    /// ¿Se puede editar el documento? Sin proyecto del almacén, sí (el editor de
+    /// siempre); con uno, solo si se abrió escribible.
+    pub fn allows_edits(&self) -> bool {
+        self.id.is_none() || self.writable
+    }
+
+    /// Lo último que se guardó (o se abrió): el documento al que vuelve un proyecto
+    /// de solo lectura si algo lo toca.
+    pub fn last_saved(&self) -> Option<&EditorDocument> {
+        self.last_saved.as_ref()
+    }
+
     pub fn fingerprint(&self) -> Option<Fingerprint> {
         self.fingerprint
     }
@@ -878,6 +890,11 @@ impl ProjectHeaderParams<'_> {
     /// ¿Hay un proyecto del almacén abierto? Decide qué ofrece el menú Archivo.
     pub fn in_store_mode(&self) -> bool {
         self.session.is_active()
+    }
+
+    /// ¿Se puede modificar el documento abierto? (Falso en solo lectura.)
+    pub fn allows_edits(&self) -> bool {
+        self.session.allows_edits()
     }
 
     /// Pinta el encabezado del proyecto (nada si no hay proyecto abierto).

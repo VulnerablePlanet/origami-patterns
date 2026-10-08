@@ -434,7 +434,7 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_camera,
                         step_frame,
                         undo_redo,
-                        editor_ui::editor_undo_redo,
+                        editor_ui::editor_undo_redo.run_if(crate::read_only::editor_writable),
                         cycle_candidates,
                         select_predefined_shape,
                     )
@@ -451,23 +451,24 @@ impl Plugin for ClientPlugin {
                         // La vista y las GUÍAS van antes que las herramientas:
                         // el gesto de guía reclama el LMB (6.4).
                         editor_ui::editor_view_input,
-                        editor_ui::editor_guide_input,
-                        editor_ui::editor_draw_input,
-                        editor_ui::editor_select_input,
-                        editor_ui::editor_axiom_input,
+                        editor_ui::editor_guide_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_draw_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_select_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_axiom_input.run_if(crate::read_only::editor_writable),
                         // FASE ÁRBOL agrupada: el tuple llegaba a 21 sistemas y
                         // Bevy admite 20. Agrupar por SIGNIFICADO —lo que es del
                         // árbol, junto— en vez de partir por donde cayó el corte.
                         (
                             editor_ui::editor_stage_input,
-                            editor_ui::editor_tree_input,
-                            editor_ui::editor_design_from_tree,
+                            editor_ui::editor_tree_input.run_if(crate::read_only::editor_writable),
+                            editor_ui::editor_design_from_tree
+                                .run_if(crate::read_only::editor_writable),
                         )
                             .chain(),
                         // Lanzar y recoger la construcción 3D, en ese orden.
                         (editor_ui::editor_build, editor_ui::editor_build_finish).chain(),
                         editor_ui::editor_fold_physics,
-                        editor_ui::edit_current_pattern,
+                        editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
                         physics_mode_toggle,
                         camera_input,
@@ -495,11 +496,13 @@ impl Plugin for ClientPlugin {
                         file_io::export_dialog,
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
-                        generators_ui::handle_generator,
+                        generators_ui::handle_generator.run_if(crate::read_only::editor_writable),
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,
+                        // Red de seguridad del solo lectura (R-8): lo último, tras todo mutador.
+                        crate::read_only::enforce_read_only,
                     )
                         .chain(),
                 )

@@ -66,6 +66,7 @@ pub fn editor_panels(
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
     mut panels: EditorToolPanels,
+    session: Res<crate::project_session::ProjectSessionRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -110,6 +111,11 @@ pub fn editor_panels(
         });
         ui.separator();
 
+        // Solo lectura (T17.1): el resto del panel se ve pero no se puede tocar. La
+        // herramienta y la fase de arriba siguen vivas (mirar no cambia el documento).
+        if !session.allows_edits() {
+            ui.disable();
+        }
         // FASE ÁRBOL (8.10): el panel es SUYO entero. Lo que se quería arreglar
         // es exactamente esto — el árbol vivía apretado entre la pluma y las
         // capas, que no pintan nada mientras describes la forma del modelo.
