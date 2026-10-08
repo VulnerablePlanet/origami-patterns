@@ -1548,6 +1548,7 @@ pub fn editor_tool_switch(
     mut select_gesture: ResMut<EditorSelectGestureRes>,
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut axiom: ResMut<EditorAxiomToolRes>,
+    mut selection: ResMut<EditorSelectionRes>,
 ) {
     let mut requested: Option<EditorTool> = None;
     for msg in actions.read() {
@@ -1601,6 +1602,15 @@ pub fn editor_tool_switch(
     }
     if let Some(t) = requested {
         if t != tool.0 {
+            // La selección es de la herramienta Seleccionar (criterio ORIPA/Figma:
+            // el resaltado pertenece a la herramienta que lo creó). Al salir hacia
+            // Dibujar o Axioma se vacía, con su hover: de lo contrario el trazo
+            // seguiría marcado sin que nada pudiera actuar sobre él. Volver a
+            // Seleccionar entra limpio; quedarse en ella no pasa por aquí.
+            if tool.0 == EditorTool::Select {
+                selection.0.clear();
+                selection.0.set_hover(None);
+            }
             tool.0 = t;
             draw_gesture.0 = None;
             select_gesture.0 = None;
@@ -3123,5 +3133,79 @@ mod warning_tests {
     fn other_reasons_open_no_dialog() {
         let r = report(vec![blocker(7, 1.0, 1.0, 2)]);
         assert!(physics_rejection(&r, PhysicsReason::Requested).is_none());
+    }
+}
+
+/// La selección es de la herramienta Seleccionar: al salir de ella se vacía.
+#[cfg(test)]
+mod tool_switch_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Editor en la herramienta `tool` con un trazo seleccionado (y otro bajo
+    /// el cursor).
+    fn world(tool: EditorTool) -> World {
+        let mut world = World::new();
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorModeRes(true));
+        world.insert_resource(EditorToolRes(tool));
+        world.init_resource::<EditorPenRes>();
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorSelectGestureRes>();
+        world.init_resource::<EditorContextMenuRes>();
+        world.init_resource::<EditorAxiomToolRes>();
+        let mut selection = EditorSelectionRes::default();
+        selection.0.select_exact(&[1]);
+        selection.0.set_hover(Some(2));
+        world.insert_resource(selection);
+        world
+    }
+
+    fn press(world: &mut World, key: KeyCode) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        world.run_system_once(editor_tool_switch).unwrap();
+    }
+
+    fn vacia(world: &World) -> bool {
+        let s = &world.resource::<EditorSelectionRes>().0;
+        s.is_empty() && s.hovered().is_none()
+    }
+
+    /// GARANTIZA: Seleccionar → Dibujar (tecla D) deja la selección vacía.
+    #[test]
+    fn pasar_de_seleccionar_a_dibujar_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyD);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: elegir pluma (V) activa Dibujar y también vacía la selección.
+    #[test]
+    fn elegir_pluma_desde_seleccionar_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyV);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: Seleccionar → Axioma (tecla A) vacía la selección: el
+    /// axioma trabaja con rectas y no debe dejar un trazo resaltado de antes.
+    #[test]
+    fn pasar_de_seleccionar_a_axioma_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyA);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Axiom);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: quedarse en Seleccionar (S estando ya en ella) NO toca la
+    /// selección: borrar, reasignar y mover dependen de ella.
+    #[test]
+    fn pulsar_s_estando_en_seleccionar_conserva_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyS);
+        assert_eq!(world.resource::<EditorSelectionRes>().0.selected(), &[1]);
     }
 }
