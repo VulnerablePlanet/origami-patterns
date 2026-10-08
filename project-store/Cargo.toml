@@ -1,0 +1,28 @@
+[package]
+name = "project-store"
+version = "0.1.0"
+edition = "2021"
+description = "Almacén de proyectos del editor (gestión de proyectos): dominio, puerto Vfs y lógica única DirStore — Rust puro, sin Bevy ni web-sys"
+
+[lib]
+name = "project_store"
+
+[features]
+# Batería de contrato genérica (`contract`): la que DEBE pasar cada adaptador
+# del puerto `Vfs`. Se compila en los tests del propio crate y para quien la
+# pida (los adaptadores de `client`).
+contract = []
+
+[dependencies]
+# SIN generador de azar: los ids los da un `IdSource` inyectado (en producción
+# `client` usa `uuid` con `v4`). Así el dominio no arrastra `getrandom` a wasm32.
+uuid = { version = "1", default-features = false, features = ["std", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+formats = { path = "../formats" }
+editor-core = { path = "../editor-core" }
+
+[dev-dependencies]
+tempfile = "3"
+# Los tests de integración usan la batería de contrato, que vive tras la feature.
+project-store = { path = ".", features = ["contract"] }
