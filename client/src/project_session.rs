@@ -15,6 +15,7 @@ use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
 use project_store::{Fingerprint, ProjectId, StoreError, ThumbPolicy};
 
+use crate::app_screen::{AppScreenRes, Transition};
 use crate::editor_ui::{EditorDocumentRes, EditorViewRes};
 use crate::project_store::{
     poll_store_replies, ReqId, StoreClientRes, StoreEnvelope, StoreReply, StoreReplyMsg,
@@ -32,7 +33,64 @@ struct InFlight {
     req: Option<ReqId>,
     document: EditorDocument,
     view: Option<ViewPrefs>,
+    /// ¿Es el guardado de despedida (volver / cerrar)?
+    for_leave: bool,
 }
+
+/// Adónde se va al terminar de despedirse del proyecto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterLeave {
+    /// A la lista de proyectos.
+    ToProjects,
+    /// Cerrar la aplicación.
+    Exit,
+}
+
+/// La despedida del proyecto abierto: guardar, liberar y soltar la sesión.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Leaving {
+    then: AfterLeave,
+    /// El guardado de despedida ya se confirmó.
+    saved: bool,
+    /// Segundos desde que se pidió (para el tope al cerrar la ventana).
+    waited: f32,
+    /// El guardado de despedida falló: se queda en el editor con aviso.
+    failed: Option<String>,
+    /// El usuario pulsó «Volver sin guardar» y falta su confirmación.
+    confirming_discard: bool,
+    /// Confirmado: se sale tirando lo no guardado.
+    discard: bool,
+}
+
+impl Leaving {
+    pub fn then(&self) -> AfterLeave {
+        self.then
+    }
+
+    /// El motivo por el que no se pudo guardar al despedirse.
+    pub fn failed(&self) -> Option<&str> {
+        self.failed.as_deref()
+    }
+
+    pub fn confirming_discard(&self) -> bool {
+        self.confirming_discard
+    }
+}
+
+/// Lo que toca hacer en este fotograma para despedirse del proyecto.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LeaveStep {
+    /// Nada: esperando una respuesta o una decisión del usuario.
+    Wait,
+    /// Enviar este guardado de despedida (y llamar a `attach` con su id).
+    Submit(StoreRequest),
+    /// Listo: la sesión ya quedó vacía. Quien llama libera el proyecto, borra
+    /// la sesión activa del almacén y ejecuta `then`.
+    Finish { id: ProjectId, then: AfterLeave },
+}
+
+/// Cuánto se espera al almacén al cerrar la ventana antes de salir igualmente.
+pub const EXIT_WAIT_SECS: f32 = 2.0;
 
 /// Por qué el último guardado no se completó. El documento SIGUE en memoria
 /// (INV-3): esto solo decide qué le dice la interfaz al usuario.
@@ -46,6 +104,19 @@ pub enum SaveProblem {
     Failed(String),
 }
 
+impl SaveProblem {
+    /// El texto que ve el usuario.
+    pub fn describe(&self) -> String {
+        match self {
+            SaveProblem::Conflict { .. } => "Este proyecto cambió en otra ventana.".into(),
+            SaveProblem::InTrash => {
+                "Este proyecto se movió a la papelera desde otra ventana.".into()
+            }
+            SaveProblem::Failed(why) => why.clone(),
+        }
+    }
+}
+
 /// El proyecto abierto en el editor. Vacío (`id == None`) = sin proyecto.
 #[derive(Resource, Debug, Default)]
 pub struct ProjectSessionRes {
@@ -56,6 +127,7 @@ pub struct ProjectSessionRes {
     last_view: Option<ViewPrefs>,
     in_flight: Option<InFlight>,
     problem: Option<SaveProblem>,
+    leaving: Option<Leaving>,
     elapsed: f32,
 }
 
@@ -77,6 +149,7 @@ impl ProjectSessionRes {
             last_view: view,
             in_flight: None,
             problem: None,
+            leaving: None,
             elapsed: 0.0,
         }
     }
@@ -119,6 +192,7 @@ impl ProjectSessionRes {
             return false;
         }
         let flight = self.in_flight.take().expect("comprobado arriba");
+        let for_leave = flight.for_leave;
         match &reply.result {
             Ok(StoreReply::Saved(saved)) => {
                 self.fingerprint = Some(saved.fingerprint);
@@ -133,6 +207,14 @@ impl ProjectSessionRes {
             Err(other) => self.problem = Some(SaveProblem::Failed(other.to_string())),
             // Una respuesta de otro tipo a un Save no existe; se deja como error.
             Ok(_) => self.problem = Some(SaveProblem::Failed("respuesta inesperada".into())),
+        }
+        if for_leave {
+            if let Some(leaving) = &mut self.leaving {
+                match &self.problem {
+                    None => leaving.saved = true,
+                    Some(problem) => leaving.failed = Some(problem.describe()),
+                }
+            }
         }
         true
     }
@@ -165,11 +247,12 @@ impl ProjectSessionRes {
         if !self.writable
             || self.in_flight.is_some()
             || self.blocks_autosave()
+            || self.leaving.is_some()
             || !self.is_dirty(document, view)
         {
             return None;
         }
-        self.save_request(document, view, ThumbPolicy::Skip)
+        self.save_request(document, view, ThumbPolicy::Skip, false)
     }
 
     /// «Sobrescribir» tras un conflicto: guarda YA lo que hay en pantalla sin
@@ -184,7 +267,119 @@ impl ProjectSessionRes {
         }
         self.problem = None;
         self.fingerprint = None;
-        self.save_request(document, view, ThumbPolicy::Skip)
+        self.save_request(document, view, ThumbPolicy::Skip, false)
+    }
+
+    pub fn leaving(&self) -> Option<&Leaving> {
+        self.leaving.as_ref()
+    }
+
+    /// Pide despedirse del proyecto (volver a la lista o cerrar la aplicación).
+    /// Sin proyecto no hay de qué despedirse (`false`). Si ya se está saliendo
+    /// hacia la lista y llega un cierre de ventana, el cierre manda.
+    pub fn begin_leave(&mut self, then: AfterLeave) -> bool {
+        if self.id.is_none() {
+            return false;
+        }
+        match &mut self.leaving {
+            Some(leaving) => {
+                if then == AfterLeave::Exit && leaving.then != AfterLeave::Exit {
+                    leaving.then = AfterLeave::Exit;
+                    leaving.waited = 0.0;
+                }
+            }
+            None => {
+                self.leaving = Some(Leaving {
+                    then,
+                    saved: false,
+                    waited: 0.0,
+                    failed: None,
+                    confirming_discard: false,
+                    discard: false,
+                });
+            }
+        }
+        true
+    }
+
+    /// Un paso de la despedida. Se llama cada fotograma mientras `leaving()` sea
+    /// `Some`.
+    pub fn leave_step(
+        &mut self,
+        dt: f32,
+        document: &EditorDocument,
+        view: Option<ViewPrefs>,
+    ) -> LeaveStep {
+        let Some(id) = self.id else { return LeaveStep::Wait };
+        let Some(leaving) = &mut self.leaving else { return LeaveStep::Wait };
+        leaving.waited += dt;
+        let then = leaving.then;
+        // Al cerrar la ventana no se espera para siempre a un almacén colgado, ni
+        // se retiene al usuario por un fallo de guardado: es la última palabra.
+        let give_up = then == AfterLeave::Exit
+            && (leaving.waited >= EXIT_WAIT_SECS || leaving.failed.is_some());
+        let nothing_to_save = !self.writable;
+        if give_up || leaving.discard || nothing_to_save {
+            return self.finish_leave(id, then);
+        }
+        if leaving.failed.is_some() || self.in_flight.is_some() {
+            return LeaveStep::Wait;
+        }
+        if leaving.saved && !self.is_dirty(document, view) {
+            return self.finish_leave(id, then);
+        }
+        // Guardar al despedirse regenera la miniatura (solo aquí y al crear).
+        match self.save_request(document, view, ThumbPolicy::regenerate(), true) {
+            Some(request) => LeaveStep::Submit(request),
+            None => LeaveStep::Wait,
+        }
+    }
+
+    /// La despedida terminó: la sesión queda VACÍA, de modo que nada vuelva a
+    /// escribir en este proyecto (ni un vacío por encima, al entrar en otro).
+    fn finish_leave(&mut self, id: ProjectId, then: AfterLeave) -> LeaveStep {
+        *self = ProjectSessionRes::default();
+        LeaveStep::Finish { id, then }
+    }
+
+    /// «Reintentar» tras un fallo al despedirse. Con `overwrite`, ignorando la
+    /// huella (el usuario eligió pisar lo de la otra ventana).
+    pub fn retry_leave(&mut self, overwrite: bool) {
+        if let Some(leaving) = &mut self.leaving {
+            leaving.failed = None;
+            leaving.confirming_discard = false;
+            self.problem = None;
+            if overwrite {
+                self.fingerprint = None;
+            }
+        }
+    }
+
+    /// «Seguir editando»: abandona la despedida fallida.
+    pub fn cancel_leave(&mut self) {
+        if self.leaving.as_ref().is_some_and(|l| l.failed.is_some()) {
+            self.leaving = None;
+        }
+    }
+
+    /// «Volver sin guardar»: pide confirmación (no descarta nada todavía).
+    pub fn ask_discard(&mut self) {
+        if let Some(leaving) = self.leaving.as_mut().filter(|l| l.failed.is_some()) {
+            leaving.confirming_discard = true;
+        }
+    }
+
+    pub fn cancel_discard(&mut self) {
+        if let Some(leaving) = &mut self.leaving {
+            leaving.confirming_discard = false;
+        }
+    }
+
+    /// Confirma descartar lo no guardado. Solo vale tras [`Self::ask_discard`].
+    pub fn confirm_discard(&mut self) {
+        if let Some(leaving) = self.leaving.as_mut().filter(|l| l.confirming_discard) {
+            leaving.discard = true;
+        }
     }
 
     /// Anota el id con el que se envió el guardado en vuelo.
@@ -199,9 +394,10 @@ impl ProjectSessionRes {
         document: &EditorDocument,
         view: Option<ViewPrefs>,
         thumb: ThumbPolicy,
+        for_leave: bool,
     ) -> Option<StoreRequest> {
         let id = self.id?;
-        self.in_flight = Some(InFlight { req: None, document: document.clone(), view });
+        self.in_flight = Some(InFlight { req: None, document: document.clone(), view, for_leave });
         Some(StoreRequest::Save {
             id,
             document: Box::new(document.clone()),
@@ -244,6 +440,66 @@ pub fn project_session_replies(
     }
 }
 
+/// La despedida del proyecto: guarda, libera y vuelve a la lista (o cierra).
+/// Corre en CUALQUIER pantalla: el cierre de ventana puede llegar en las dos y,
+/// sin despedida en curso, no hace nada.
+pub fn project_leave_driver(
+    time: Res<Time>,
+    document: Res<EditorDocumentRes>,
+    view: Res<EditorViewRes>,
+    mut session: ResMut<ProjectSessionRes>,
+    mut client: Option<NonSendMut<StoreClientRes>>,
+    screen: Option<ResMut<AppScreenRes>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if session.leaving().is_none() {
+        return;
+    }
+    match session.leave_step(time.delta_secs(), &document.0, view_prefs(&view)) {
+        LeaveStep::Wait => {}
+        LeaveStep::Submit(request) => {
+            if let Some(client) = &mut client {
+                let req = client.submit(request);
+                session.attach(req);
+            }
+        }
+        LeaveStep::Finish { id, then } => {
+            // El proyecto queda libre y deja de ser el «activo» para «Reanudar».
+            if let Some(client) = &mut client {
+                client.submit(StoreRequest::Release { id });
+                client.submit(StoreRequest::SetSession { active: None });
+            }
+            match then {
+                AfterLeave::ToProjects => {
+                    if let Some(mut screen) = screen {
+                        screen.request(Transition::BackToProjects);
+                    }
+                }
+                AfterLeave::Exit => {
+                    exit.write(AppExit::Success);
+                }
+            }
+        }
+    }
+}
+
+/// ¿Es Alt+Flecha izquierda? («‹ Proyectos»)
+pub fn is_back_shortcut(alt_held: bool, left_just_pressed: bool) -> bool {
+    alt_held && left_just_pressed
+}
+
+/// Alt+← pide volver a la lista de proyectos.
+pub fn project_back_shortcut(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut session: ResMut<ProjectSessionRes>,
+) {
+    let Some(keys) = keys else { return };
+    let alt = keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight);
+    if is_back_shortcut(alt, keys.just_pressed(KeyCode::ArrowLeft)) {
+        session.begin_leave(AfterLeave::ToProjects);
+    }
+}
+
 /// Cablea la sesión del proyecto en la app.
 pub struct ProjectSessionPlugin;
 
@@ -252,7 +508,9 @@ impl Plugin for ProjectSessionPlugin {
         use crate::app_screen::ScreenSet;
         app.init_resource::<ProjectSessionRes>()
             .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
-            .add_systems(Update, project_session_replies.after(poll_store_replies));
+            .add_systems(Update, project_back_shortcut.in_set(ScreenSet::Editor))
+            .add_systems(Update, project_session_replies.after(poll_store_replies))
+            .add_systems(Update, project_leave_driver.after(project_session_replies));
     }
 }
 
@@ -687,5 +945,388 @@ mod reply_tests {
         block_on(store_of(&app).trash(id)).unwrap().unwrap();
         autosave_round(&mut app);
         assert_eq!(session(&app).problem(), Some(&SaveProblem::InTrash));
+    }
+}
+
+#[cfg(test)]
+mod leave_tests {
+    use super::*;
+    use crate::app_screen::{AppScreen, AppScreenPlugin};
+    use engine::planar::SegmentAssignment;
+    use project_store::block_on::block_on;
+    use project_store::{Fault, IdSource, Op, RandomIdsForTests};
+    use std::time::Duration;
+
+    fn pid() -> ProjectId {
+        RandomIdsForTests::new(6).new_id()
+    }
+
+    fn fp() -> Fingerprint {
+        Fingerprint::of(b"abierto")
+    }
+
+    fn editado() -> EditorDocument {
+        let mut doc = EditorDocument::default();
+        doc.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        doc
+    }
+
+    fn envelope(id: u64, result: Result<StoreReply, StoreError>) -> StoreEnvelope {
+        StoreEnvelope { id: ReqId(id), result }
+    }
+
+    fn saved_reply(s: &ProjectSessionRes, fp: Fingerprint) -> Result<StoreReply, StoreError> {
+        let meta = project_store::ProjectMeta {
+            id: s.id().unwrap(),
+            name: project_store::ProjectName::parse("X").unwrap(),
+            created_at: project_store::UtcMillis(0),
+            modified_at: project_store::UtcMillis(0),
+            trashed_at: None,
+            format_version: 1,
+            revision: 1,
+        };
+        Ok(StoreReply::Saved(project_store::Saved { fingerprint: fp, meta, cache_stale: false }))
+    }
+
+    /// Una sesion abierta sobre el documento vacio.
+    fn session() -> ProjectSessionRes {
+        ProjectSessionRes::begin(pid(), true, fp(), EditorDocument::default(), None)
+    }
+
+    /// Pide despedirse y devuelve el guardado de despedida (ya con id 5).
+    fn leave_and_submit(s: &mut ProjectSessionRes, doc: &EditorDocument) -> StoreRequest {
+        assert!(s.begin_leave(AfterLeave::ToProjects));
+        let LeaveStep::Submit(request) = s.leave_step(0.016, doc, None) else {
+            panic!("debio enviar el guardado de despedida")
+        };
+        s.attach(ReqId(5));
+        request
+    }
+
+    #[test]
+    fn sin_proyecto_no_hay_de_que_despedirse() {
+        let mut s = ProjectSessionRes::default();
+        assert!(!s.begin_leave(AfterLeave::ToProjects));
+        assert!(s.leaving().is_none());
+    }
+
+    #[test]
+    fn volver_guarda_con_miniatura_y_solo_al_confirmarse_termina_y_suelta_la_sesion() {
+        let mut s = session();
+        let doc = editado();
+        let id = s.id().unwrap();
+        let StoreRequest::Save { id: to, thumb, expected, .. } = leave_and_submit(&mut s, &doc)
+        else {
+            panic!("no es un Save")
+        };
+        assert_eq!(to, id);
+        assert_eq!(thumb, ThumbPolicy::regenerate(), "al salir se regenera la miniatura");
+        assert_eq!(expected, Some(fp()));
+        // Hasta que el almacen confirme, NO se vuelve ni se suelta nada.
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait);
+        assert!(s.is_active());
+        let ok = saved_reply(&s, Fingerprint::of(b"nuevo"));
+        assert!(s.on_reply(&envelope(5, ok)));
+        assert_eq!(
+            s.leave_step(0.016, &doc, None),
+            LeaveStep::Finish { id, then: AfterLeave::ToProjects }
+        );
+        assert!(!s.is_active(), "la sesion queda vacia: el autosave ya no puede escribir");
+        assert!(s.leaving().is_none());
+        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS * 3.0, &doc, None), None);
+    }
+
+    #[test]
+    fn volver_sin_cambios_guarda_igualmente_para_regenerar_la_miniatura() {
+        let mut s = session();
+        let doc = EditorDocument::default();
+        assert!(!s.is_dirty(&doc, None));
+        let StoreRequest::Save { thumb, .. } = leave_and_submit(&mut s, &doc) else {
+            panic!("no es un Save")
+        };
+        assert_eq!(thumb, ThumbPolicy::regenerate());
+    }
+
+    #[test]
+    fn un_proyecto_de_solo_lectura_vuelve_sin_guardar() {
+        let mut s = ProjectSessionRes::begin(pid(), false, fp(), EditorDocument::default(), None);
+        let id = s.id().unwrap();
+        s.begin_leave(AfterLeave::ToProjects);
+        assert_eq!(
+            s.leave_step(0.016, &editado(), None),
+            LeaveStep::Finish { id, then: AfterLeave::ToProjects }
+        );
+    }
+
+    #[test]
+    fn si_el_guardado_falla_se_queda_con_aviso_y_la_sesion_intacta() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        assert!(s.on_reply(&envelope(5, Err(StoreError::QuotaExceeded))));
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait);
+        assert!(s.is_active(), "NO se suelta el proyecto si no se pudo guardar");
+        let leaving = s.leaving().unwrap();
+        assert_eq!(leaving.failed(), Some(StoreError::QuotaExceeded.to_string().as_str()));
+        assert!(s.is_dirty(&doc, None), "el documento sigue en memoria");
+    }
+
+    #[test]
+    fn volver_sin_guardar_exige_confirmacion() {
+        let mut s = session();
+        let doc = editado();
+        let id = s.id().unwrap();
+        leave_and_submit(&mut s, &doc);
+        s.on_reply(&envelope(5, Err(StoreError::Io("disco".into()))));
+        // Confirmar sin haber preguntado no vale.
+        s.confirm_discard();
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait);
+        // Preguntar tampoco descarta todavia.
+        s.ask_discard();
+        assert!(s.leaving().unwrap().confirming_discard());
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait);
+        // Cancelar la pregunta devuelve al aviso.
+        s.cancel_discard();
+        s.confirm_discard();
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait);
+        // Preguntar y confirmar: se vuelve sin guardar.
+        s.ask_discard();
+        s.confirm_discard();
+        assert_eq!(
+            s.leave_step(0.016, &doc, None),
+            LeaveStep::Finish { id, then: AfterLeave::ToProjects }
+        );
+        assert!(!s.is_active());
+    }
+
+    #[test]
+    fn no_se_puede_descartar_si_no_ha_fallado_el_guardado() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        s.ask_discard();
+        s.confirm_discard();
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait, "el guardado sigue en vuelo");
+        assert!(s.is_active());
+    }
+
+    #[test]
+    fn reintentar_vuelve_a_guardar_y_sobrescribir_lo_hace_sin_huella() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        s.on_reply(&envelope(
+            5,
+            Err(StoreError::Conflict { current: Fingerprint::of(b"otra ventana") }),
+        ));
+        assert!(s.leaving().unwrap().failed().is_some());
+        s.retry_leave(true);
+        let LeaveStep::Submit(StoreRequest::Save { expected, thumb, .. }) =
+            s.leave_step(0.016, &doc, None)
+        else {
+            panic!("debio reintentar el guardado")
+        };
+        assert_eq!(expected, None, "sobrescribir = sin huella esperada");
+        assert_eq!(thumb, ThumbPolicy::regenerate());
+        s.attach(ReqId(6));
+        let ok = saved_reply(&s, Fingerprint::of(b"ok"));
+        s.on_reply(&envelope(6, ok));
+        assert!(matches!(s.leave_step(0.016, &doc, None), LeaveStep::Finish { .. }));
+    }
+
+    #[test]
+    fn lo_dibujado_durante_el_guardado_de_despedida_se_guarda_antes_de_soltar() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        let mut mas = doc.clone();
+        mas.add_crease((0.2, 0.8), (0.8, 0.2), SegmentAssignment::Valley).unwrap().unwrap();
+        let ok = saved_reply(&s, Fingerprint::of(b"uno"));
+        s.on_reply(&envelope(5, ok));
+        // Hay cambios nuevos: no se suelta, se vuelve a guardar.
+        let LeaveStep::Submit(StoreRequest::Save { document, .. }) =
+            s.leave_step(0.016, &mas, None)
+        else {
+            panic!("debio guardar otra vez")
+        };
+        assert_eq!(*document, mas);
+        assert!(s.is_active());
+    }
+
+    #[test]
+    fn con_un_autoguardado_en_vuelo_espera_su_respuesta_antes_de_guardar() {
+        let mut s = ProjectSessionRes::begin(pid(), true, fp(), EditorDocument::default(), None);
+        let doc = editado();
+        assert!(s.tick(AUTOSAVE_PERIOD_SECS, &doc, None).is_some());
+        s.attach(ReqId(3));
+        s.begin_leave(AfterLeave::ToProjects);
+        assert_eq!(s.leave_step(0.016, &doc, None), LeaveStep::Wait, "no se solapan dos Save");
+        let ok = saved_reply(&s, Fingerprint::of(b"auto"));
+        s.on_reply(&envelope(3, ok));
+        // Ya con la huella nueva, el guardado de despedida (miniatura) la usa.
+        let LeaveStep::Submit(StoreRequest::Save { expected, .. }) =
+            s.leave_step(0.016, &doc, None)
+        else {
+            panic!("debio guardar")
+        };
+        assert_eq!(expected, Some(Fingerprint::of(b"auto")));
+    }
+
+    #[test]
+    fn mientras_se_despide_el_autoguardado_calla() {
+        let mut s = session();
+        s.begin_leave(AfterLeave::ToProjects);
+        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS * 3.0, &editado(), None), None);
+    }
+
+    #[test]
+    fn seguir_editando_cancela_una_despedida_fallida_pero_no_una_en_curso() {
+        let mut s = session();
+        let doc = editado();
+        leave_and_submit(&mut s, &doc);
+        s.cancel_leave();
+        assert!(s.leaving().is_some(), "en curso, sin fallo: no se cancela");
+        s.on_reply(&envelope(5, Err(StoreError::Io("x".into()))));
+        s.cancel_leave();
+        assert!(s.leaving().is_none());
+        assert!(s.is_active());
+    }
+
+    #[test]
+    fn el_atajo_de_volver_es_alt_flecha_izquierda() {
+        assert!(is_back_shortcut(true, true));
+        assert!(!is_back_shortcut(false, true));
+        assert!(!is_back_shortcut(true, false));
+    }
+
+    // ---- De extremo a extremo ----
+
+    fn app_with_project() -> (App, ProjectId) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<EditorDocumentRes>()
+            .init_resource::<EditorViewRes>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_non_send_resource(StoreClientRes::inline())
+            .add_plugins((AppScreenPlugin, ProjectSessionPlugin));
+        let (id, fingerprint) = {
+            let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+            client.submit(StoreRequest::Create { name: Some("Grulla".into()) });
+            let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
+                panic!("Create")
+            };
+            client.submit(StoreRequest::SetSession { active: Some(meta.id) });
+            client.drain();
+            let opened = block_on(client.inline_store().unwrap().open(meta.id)).unwrap().unwrap();
+            (meta.id, opened.fingerprint)
+        };
+        *app.world_mut().resource_mut::<ProjectSessionRes>() =
+            ProjectSessionRes::begin(id, true, fingerprint, EditorDocument::default(), None);
+        (app, id)
+    }
+
+    fn frame(app: &mut App, secs: f32) {
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs_f32(secs));
+        app.update();
+    }
+
+    fn store_of(
+        app: &App,
+    ) -> &project_store::DirStore<
+        project_store::MemVfs,
+        crate::project_store::env::SystemClock,
+        crate::project_store::env::UuidIds,
+    > {
+        app.world().non_send_resource::<StoreClientRes>().inline_store().unwrap()
+    }
+
+    fn screen(app: &App) -> AppScreen {
+        app.world().resource::<AppScreenRes>().screen()
+    }
+
+    fn draw(app: &mut App) -> EditorDocument {
+        let doc = editado();
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc.clone();
+        doc
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_volver_guarda_libera_borra_la_sesion_activa_y_cambia_de_pantalla() {
+        let (mut app, id) = app_with_project();
+        let doc = draw(&mut app);
+        app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+        for _ in 0..6 {
+            frame(&mut app, 0.016);
+        }
+        assert_eq!(screen(&app), AppScreen::Projects);
+        assert!(!app.world().resource::<ProjectSessionRes>().is_active());
+        let en_disco = block_on(store_of(&app).open(id)).unwrap().unwrap();
+        assert_eq!(en_disco.file.document, doc, "se guardo antes de volver");
+        assert!(
+            block_on(store_of(&app).thumbnail(id)).unwrap().unwrap().is_some(),
+            "y se regenero la miniatura"
+        );
+        assert_eq!(
+            block_on(store_of(&app).session()).unwrap().active,
+            None,
+            "ya no hay que reanudarlo"
+        );
+        // Volver NO limpia el documento (quien guarda aun lo necesitaba).
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, doc);
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_si_el_disco_falla_se_queda_en_el_editor_y_descartar_pide_confirmacion()
+    {
+        let (mut app, _) = app_with_project();
+        let doc = draw(&mut app);
+        store_of(&app).vfs().inject(Op::Write, "project.origami", Fault::Quota, None);
+        app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+        for _ in 0..6 {
+            frame(&mut app, 0.016);
+        }
+        assert!(matches!(screen(&app), AppScreen::Editor(None)), "se queda en el editor");
+        {
+            let session = app.world().resource::<ProjectSessionRes>();
+            assert!(session.is_active());
+            assert!(session.leaving().unwrap().failed().is_some());
+        }
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, doc);
+        // «Volver sin guardar»: primero pregunta, luego vuelve.
+        app.world_mut().resource_mut::<ProjectSessionRes>().ask_discard();
+        frame(&mut app, 0.016);
+        assert!(matches!(screen(&app), AppScreen::Editor(None)), "aun no confirmo");
+        app.world_mut().resource_mut::<ProjectSessionRes>().confirm_discard();
+        for _ in 0..3 {
+            frame(&mut app, 0.016);
+        }
+        assert_eq!(screen(&app), AppScreen::Projects);
+        assert!(!app.world().resource::<ProjectSessionRes>().is_active());
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_alt_flecha_izquierda_empieza_a_despedirse() {
+        let (mut app, _) = app_with_project();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::AltLeft);
+            keys.press(KeyCode::ArrowLeft);
+        }
+        frame(&mut app, 0.016);
+        assert!(app.world().resource::<ProjectSessionRes>().leaving().is_some());
+    }
+
+    #[test]
+    fn de_extremo_a_extremo_alt_flecha_sin_proyecto_no_hace_nada() {
+        let (mut app, _) = app_with_project();
+        *app.world_mut().resource_mut::<ProjectSessionRes>() = ProjectSessionRes::default();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::AltLeft);
+            keys.press(KeyCode::ArrowLeft);
+        }
+        frame(&mut app, 0.016);
+        assert!(app.world().resource::<ProjectSessionRes>().leaving().is_none());
+        assert!(matches!(screen(&app), AppScreen::Editor(None)));
     }
 }

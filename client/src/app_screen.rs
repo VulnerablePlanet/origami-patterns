@@ -38,6 +38,7 @@ use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
 };
 use crate::generators_ui::EditorGeneratorRes;
+use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
 use crate::ui::UiHoverRes;
 
@@ -152,6 +153,8 @@ macro_rules! for_each_session_resource {
             NewProjectConfirmRes,
             PasteImportRes,
             UiHoverRes,
+            // El proyecto del almacén al que pertenece todo lo anterior.
+            ProjectSessionRes,
         )
     };
 }
@@ -339,6 +342,65 @@ mod tests {
         assert!(w.resource::<EditorGridViewRes>().show, "vuelve al valor de arranque");
         assert!(!w.resource::<EditorClipboardRes>().0.is_empty(), "el portapapeles se CONSERVA");
         assert_eq!(w.resource::<AppScreenRes>().screen(), AppScreen::Editor(Some(b)));
+    }
+
+    /// PM-NAV-2: entrar en B suelta la sesión de A. Si no, el documento de B
+    /// (vacío tras el reinicio) parecería «cambiado» respecto de lo guardado de A
+    /// y el autoguardado escribiría un VACÍO sobre A.
+    #[test]
+    fn entrar_en_b_suelta_la_sesion_de_a_y_el_autosave_no_escribe_un_vacio_sobre_a() {
+        use crate::project_session::{ProjectSessionPlugin, AUTOSAVE_PERIOD_SECS};
+        use crate::project_store::{StoreClientRes, StoreReply, StoreRequest};
+        use project_store::block_on::block_on;
+        use project_store::ThumbPolicy;
+        use std::time::Duration;
+
+        let (_, b) = ids();
+        let mut app = app();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_non_send_resource(StoreClientRes::inline())
+            .add_plugins(ProjectSessionPlugin);
+
+        // A existe en disco con un pliegue guardado.
+        let mut guardado = EditorDocument::default();
+        guardado.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+        let (a, fingerprint) = {
+            let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+            client.submit(StoreRequest::Create { name: Some("A".into()) });
+            let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
+                panic!("Create")
+            };
+            let store = client.inline_store().unwrap();
+            let saved = block_on(store.save(meta.id, &guardado, None, None, ThumbPolicy::Skip))
+                .unwrap()
+                .unwrap();
+            (meta.id, saved.fingerprint)
+        };
+        // Se esta editando A (con un cambio mas, sin guardar)...
+        *app.world_mut().resource_mut::<ProjectSessionRes>() =
+            ProjectSessionRes::begin(a, true, fingerprint, guardado.clone(), None);
+        let mut editado = guardado.clone();
+        editado.add_crease((0.2, 0.8), (0.8, 0.2), SegmentAssignment::Valley).unwrap().unwrap();
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado;
+        // ...y se pasa a B sin que nadie haya cerrado la sesion de A.
+        request(&mut app, Transition::BackToProjects);
+        request(&mut app, Transition::OpenProject(b));
+        app.update();
+        assert!(!app.world().resource::<ProjectSessionRes>().is_active(), "sesion de A suelta");
+        assert!(app.world().resource::<EditorDocumentRes>().0.is_empty());
+
+        // Pasan varios periodos de autoguardado en B.
+        for _ in 0..5 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(AUTOSAVE_PERIOD_SECS + 1.0));
+            app.update();
+        }
+        let client = app.world().non_send_resource::<StoreClientRes>();
+        let en_disco = block_on(client.inline_store().unwrap().open(a)).unwrap().unwrap();
+        assert_eq!(en_disco.file.document, guardado, "A conserva su ultimo guardado, no un vacio");
+        assert_eq!(en_disco.fingerprint, fingerprint, "y nadie lo reescribio");
     }
 
     /// Pasar de un proyecto a otro sin pasar por la lista tambien limpia.
