@@ -327,6 +327,8 @@ impl Plugin for ClientPlugin {
             // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
             // recogida de respuestas del almacén. Ver `app_screen`.
             .add_plugins(crate::app_screen::AppScreenPlugin)
+            // La sesión del proyecto abierto: autoguardado por proyecto, volver, cierre.
+            .add_plugins(crate::project_session::ProjectSessionPlugin)
             .init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()

@@ -50,6 +50,7 @@ pub mod input_map;
 pub mod physics_pacing;
 pub mod picking;
 pub mod presets;
+pub mod project_session;
 pub mod project_store;
 pub mod selection;
 pub mod ui;
