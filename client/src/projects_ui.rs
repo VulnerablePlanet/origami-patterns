@@ -224,7 +224,10 @@ impl ProjectsScreenRes {
         }
         self.visiting = true;
         self.entering = false;
-        self.flow = Flow::Idle;
+        // Un «crear» que ya salió (Proyecto nuevo desde el editor) sigue su curso.
+        if self.flow != Flow::Creating {
+            self.flow = Flow::Idle;
+        }
         self.focus_pending = true;
         let list = client.submit(StoreRequest::List);
         self.track(list, Tag::List);

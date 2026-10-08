@@ -127,10 +127,13 @@
 - Windows: el perfil móvil (`%APPDATA%` itinerante) sincroniza al cerrar sesión;
   los proyectos pesan ≤ 350 KB y el usuario puede mover la carpeta. Las unidades de
   red no son fiables para el bloqueo y se advierte al elegirlas.
-- Entre el guardado de despedida y la apertura del proyecto siguiente hay unos
-  milisegundos en los que el editor muestra el documento anterior con la sesión ya
-  vacía: nada se autoguarda en ese hueco (por diseño) y lo que se dibujara ahí no
-  entraría en ninguno de los dos proyectos.
+- Entre el guardado de despedida y la apertura del proyecto siguiente NO queda
+  hueco editable: al terminar la despedida la pantalla pasa a la lista en ese
+  mismo fotograma (`AppScreenRes::show_projects_now`) y la despedida corre
+  después de todo el editor, de modo que ningún gesto de edición cae con la
+  sesión vacía. «Proyecto nuevo» crea el proyecto desde la lista y entra al
+  editor ya con él. Lo que se edita mientras se guarda la despedida se vuelve a
+  guardar en el proyecto de origen (el guardado se repite hasta que coincide).
 - `persistence` (PostgreSQL) sigue siendo solo del VAE.
 
 ## Relación con la identidad (ADR-0011)

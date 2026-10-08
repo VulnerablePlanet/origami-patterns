@@ -17,7 +17,7 @@ use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
 use project_store::{Fingerprint, ProjectId, StoreError, ThumbPolicy};
 
-use crate::app_screen::{AppScreenRes, Transition};
+use crate::app_screen::AppScreenRes;
 use crate::editor_ui::{EditorDocumentRes, EditorViewRes};
 use crate::project_store::{
     poll_store_replies, ReqId, StoreClientRes, StoreEnvelope, StoreReply, StoreReplyMsg,
@@ -863,12 +863,17 @@ pub fn project_leave_driver(
                 client.submit(StoreRequest::Release { id });
                 client.submit(StoreRequest::SetSession { active: None });
             }
-            match then {
-                AfterLeave::ToProjects => {
-                    if let Some(mut screen) = screen {
-                        screen.request(Transition::BackToProjects);
-                    }
+            // La sesión ya está vacía: el editor deja de correr YA (T15.0), no en el
+            // próximo fotograma ni cuando B se abra; así no hay hueco en el que una
+            // edición no vaya a ningún proyecto. La salida de la aplicación no cambia
+            // de pantalla.
+            if then != AfterLeave::Exit {
+                if let Some(mut screen) = screen {
+                    screen.show_projects_now();
                 }
+            }
+            match then {
+                AfterLeave::ToProjects => {}
                 AfterLeave::Exit => {
                     exit.write(AppExit::Success);
                 }
@@ -955,7 +960,13 @@ impl Plugin for ProjectSessionPlugin {
                 Update,
                 handle_close_requested.before(project_leave_driver).after(project_session_replies),
             )
-            .add_systems(Update, project_leave_driver.after(project_session_replies));
+            // La despedida corre DESPUÉS de todo el editor: al terminar deja la sesión
+            // vacía y cambia de pantalla, y ningún sistema de edición debe correr
+            // todavía en ese fotograma con la sesión vacía (T15.0).
+            .add_systems(
+                Update,
+                project_leave_driver.after(project_session_replies).after(ScreenSet::Editor),
+            );
     }
 }
 

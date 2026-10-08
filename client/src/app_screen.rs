@@ -89,6 +89,16 @@ impl AppScreenRes {
         self.pending.push(transition);
     }
 
+    /// Pasa a la lista de proyectos AHORA, sin esperar al próximo fotograma. Lo usa
+    /// la despedida del proyecto: en cuanto la sesión queda vacía el editor debe
+    /// dejar de correr en ese mismo fotograma (los sistemas de `ScreenSet::Editor`
+    /// que van después ya no se ejecutan), o un gesto de edición caería en el hueco
+    /// sin proyecto y no iría a ninguno. Volver NO limpia el documento: quien guarda
+    /// al salir ya lo hizo.
+    pub fn show_projects_now(&mut self) {
+        self.screen = AppScreen::Projects;
+    }
+
     /// ¿Hay cambios por aplicar? (para que la UI no dibuje a medias)
     pub fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -812,6 +822,109 @@ mod tests {
         assert_ne!(en_disco(&app, a), ajeno, "lo que estaba en pantalla de un ajeno no se guarda");
     }
 
+    // ---- T15.0: ningun gesto de edicion cae en el hueco entre A y B ----
+    //
+    // Entre el guardado de despedida de A y la apertura de B la sesion del almacen
+    // esta VACIA. Si el editor siguiera activo, lo dibujado ahi no iria a ningun
+    // proyecto. El cierre es estructural: en cuanto la despedida termina, la
+    // pantalla deja de ser el editor en ESE MISMO fotograma, y los sistemas que
+    // editan (todos del conjunto `ScreenSet::Editor`) dejan de correr.
+
+    #[derive(Resource, Default)]
+    struct EdicionesSinSesion(usize);
+
+    /// Un gesto de dibujo simulado: cada fotograma en que el editor corre, intenta
+    /// editar. Si lo hace sin proyecto en la sesion, esa edicion se perderia.
+    fn gesto_de_dibujo(
+        session: Res<ProjectSessionRes>,
+        mut perdidas: ResMut<EdicionesSinSesion>,
+        mut doc: ResMut<EditorDocumentRes>,
+    ) {
+        if session.id().is_none() {
+            perdidas.0 += 1;
+            trazo(&mut doc.0, (0.3, 0.3), (0.6, 0.7));
+        }
+    }
+
+    fn con_gesto(app: &mut App) {
+        app.init_resource::<EdicionesSinSesion>()
+            .add_systems(Update, gesto_de_dibujo.in_set(ScreenSet::Editor));
+    }
+
+    #[test]
+    fn t15_0_proyecto_nuevo_no_deja_editar_entre_a_y_b() {
+        let mut app = app_editando();
+        con_gesto(&mut app);
+        let (_a, _) = editando_a(&mut app);
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+        assert!(matches!(screen(&app), AppScreen::Editor(Some(_))), "llego a B");
+        assert_eq!(
+            app.world().resource::<EdicionesSinSesion>().0,
+            0,
+            "ninguna edicion en el hueco sin proyecto"
+        );
+    }
+
+    #[test]
+    fn t15_0_volver_a_la_lista_no_deja_editar_con_la_sesion_vacia() {
+        let mut app = app_editando();
+        con_gesto(&mut app);
+        let (_a, _) = editando_a(&mut app);
+        app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+        avanzar(&mut app, 30);
+        assert_eq!(screen(&app), AppScreen::Projects);
+        assert_eq!(app.world().resource::<EdicionesSinSesion>().0, 0);
+    }
+
+    /// Lo que corre DESPUES de la despedida en el mismo fotograma (el pintado de
+    /// egui es otro schedule y comprueba la pantalla al ejecutarse) tampoco ve el
+    /// editor con la sesion vacia: la pantalla cambia en el acto.
+    #[test]
+    fn t15_0_lo_que_corre_tras_la_despedida_en_el_mismo_fotograma_ya_no_es_editor() {
+        let mut app = app_editando();
+        app.init_resource::<EdicionesSinSesion>().add_systems(
+            Update,
+            gesto_de_dibujo
+                .run_if(crate::app_screen::in_editor)
+                .after(crate::project_session::project_leave_driver),
+        );
+        let (_a, _) = editando_a(&mut app);
+        nuevo_proyecto(&mut app);
+        avanzar(&mut app, 30);
+        assert_eq!(app.world().resource::<EdicionesSinSesion>().0, 0);
+    }
+
+    /// El orden es parte del arreglo: la despedida corre tras TODO el editor, de modo
+    /// que un sistema del editor que pretenda ir despues de ella es un ciclo (y Bevy
+    /// lo rechaza al construir el horario).
+    #[test]
+    #[should_panic]
+    fn t15_0_ningun_sistema_del_editor_puede_ir_despues_de_la_despedida() {
+        let mut app = app_editando();
+        app.init_resource::<EdicionesSinSesion>().add_systems(
+            Update,
+            gesto_de_dibujo
+                .in_set(ScreenSet::Editor)
+                .after(crate::project_session::project_leave_driver),
+        );
+        app.update();
+    }
+
+    /// Lo que se edita MIENTRAS se guarda la despedida no se pierde: el guardado se
+    /// repite hasta que lo guardado coincide con lo que hay en pantalla.
+    #[test]
+    fn t15_0_lo_editado_durante_la_despedida_se_guarda_en_a() {
+        let mut app = app_editando();
+        let (a, mut editado) = editando_a(&mut app);
+        app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+        app.update(); // sale el primer guardado, queda en vuelo
+        trazo(&mut editado, (0.5, 0.1), (0.5, 0.9));
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado.clone();
+        avanzar(&mut app, 30);
+        assert_eq!(screen(&app), AppScreen::Projects);
+        assert_eq!(en_disco(&app, a), editado, "el trazo hecho al despedirse esta en A");
+    }
     #[test]
     fn la_despedida_hacia_proyecto_nuevo_termina_con_ese_destino() {
         let mut s = ProjectSessionRes::begin(
