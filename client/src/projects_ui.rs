@@ -20,7 +20,9 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
-use project_store::{Fingerprint, Health, ListedProject, ProjectId, StoreError, UtcMillis};
+use project_store::{
+    Fingerprint, Health, ListedProject, MigrationOutcome, ProjectId, StoreError, UtcMillis,
+};
 use std::collections::HashMap;
 
 use crate::app_screen::{AppScreenRes, ScreenSet, Transition};
@@ -127,6 +129,7 @@ enum Tag {
     Create,
     Acquire { id: ProjectId },
     Open { id: ProjectId, writable: bool },
+    Migrate,
 }
 
 /// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
@@ -301,6 +304,17 @@ impl ProjectsScreenRes {
         self.track(req, Tag::Acquire { id });
     }
 
+    /// Ofrece un autoguardado antiguo al almacén (PM-MIG-1).
+    pub fn submit_migration(
+        &mut self,
+        client: &mut StoreClientRes,
+        origin: String,
+        bytes: Vec<u8>,
+    ) {
+        let req = client.submit(StoreRequest::MigrateLegacy { origin, bytes });
+        self.track(req, Tag::Migrate);
+    }
+
     fn fail(&mut self, text: String) {
         self.flow = Flow::Idle;
         self.push_notice(Level::Error, text, None);
@@ -372,10 +386,40 @@ impl ProjectsScreenRes {
                 }
                 self.fail(format!("No se pudo abrir el proyecto: {e}"));
             }
+            (Tag::Migrate, Ok(StoreReply::Migrated(outcome))) => self.on_migrated(outcome),
+            (Tag::Migrate, Err(e)) => {
+                self.push_notice(
+                    Level::Warning,
+                    format!("No se pudo recuperar tu copia automática anterior: {e}"),
+                    None,
+                );
+            }
             // Una respuesta de otro tipo para esa petición no existe.
             _ => {}
         }
         None
+    }
+
+    fn on_migrated(&mut self, outcome: &MigrationOutcome) {
+        match outcome {
+            MigrationOutcome::Migrated(meta) => {
+                self.highlight = Some(meta.id);
+                // La lista ya pedida no lo trae: se vuelve a pedir en la próxima visita.
+                self.visiting = false;
+                let text =
+                    format!("Se recuperó tu trabajo anterior como «{}».", meta.name.as_str());
+                self.push_notice(Level::Info, text, Some(meta.id));
+            }
+            MigrationOutcome::Damaged(_) => {
+                self.push_notice(
+                    Level::Warning,
+                    "Se encontró una copia automática dañada y se conservó sin tocar.",
+                    None,
+                );
+            }
+            // Ya recuperado antes, o sin nada dentro: sin aviso.
+            MigrationOutcome::AlreadyMigrated | MigrationOutcome::Empty => {}
+        }
     }
 
     /// Las tarjetas, en orden: «Reanudar» primero y luego la lista.
@@ -914,5 +958,100 @@ mod tests {
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             paint_projects(ctx, &mut state, UtcMillis(10_000));
         });
+    }
+
+    // ---- T14.3: migración del autoguardado global ----
+
+    fn autoguardado(con_trazo: bool) -> Vec<u8> {
+        let mut doc = EditorDocument::default();
+        if con_trazo {
+            doc.add_crease((0.1, 0.1), (0.9, 0.9), engine::planar::SegmentAssignment::Mountain)
+                .unwrap()
+                .unwrap();
+        }
+        formats::project::save_project("autosave", &doc, None).into_bytes()
+    }
+
+    fn migrar(state: &mut ProjectsScreenRes, c: &mut StoreClientRes, origen: &str, bytes: Vec<u8>) {
+        state.submit_migration(c, origen.to_string(), bytes);
+        pump(state, c);
+    }
+
+    /// PM-MIG-1: un autoguardado válido y no vacío se recupera UNA vez, con aviso
+    /// y un «Abrir» que lleva a él.
+    #[test]
+    fn un_autoguardado_valido_se_recupera_una_vez_con_aviso_y_abrir() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        migrar(&mut state, &mut c, "C:/viejo/a.origami", autoguardado(true));
+        assert_eq!(state.notices().len(), 1);
+        let aviso = &state.notices()[0];
+        assert_eq!(aviso.level, Level::Info);
+        assert!(aviso.text.contains("Se recuperó tu trabajo anterior como «Recuperado»"));
+        let id = aviso.open.expect("lleva un Abrir");
+        listed(&mut state, &mut c);
+        let tarjetas = state.cards(UtcMillis(0));
+        assert_eq!(tarjetas.len(), 1);
+        assert_eq!((tarjetas[0].id, tarjetas[0].name.as_str()), (id, "Recuperado"));
+        assert!(tarjetas[0].highlighted);
+
+        // Repetir (mismo origen y contenido) no crea otro ni avisa.
+        migrar(&mut state, &mut c, "C:/viejo/a.origami", autoguardado(true));
+        assert_eq!(state.notices().len(), 1, "sin aviso nuevo");
+        listed(&mut state, &mut c);
+        assert_eq!(state.cards(UtcMillis(0)).len(), 1, "sin proyecto nuevo");
+    }
+
+    /// Cambiado el contenido, es otro «Recuperado».
+    #[test]
+    fn un_contenido_distinto_da_otro_recuperado() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        migrar(&mut state, &mut c, "a", autoguardado(true));
+        let mut otro = EditorDocument::default();
+        otro.add_crease((0.2, 0.2), (0.5, 0.9), engine::planar::SegmentAssignment::Valley)
+            .unwrap()
+            .unwrap();
+        migrar(
+            &mut state,
+            &mut c,
+            "a",
+            formats::project::save_project("autosave", &otro, None).into_bytes(),
+        );
+        listed(&mut state, &mut c);
+        let mut nombres: Vec<_> = state.cards(UtcMillis(0)).into_iter().map(|t| t.name).collect();
+        nombres.sort();
+        assert_eq!(nombres, ["Recuperado", "Recuperado 2"]);
+    }
+
+    #[test]
+    fn un_autoguardado_vacio_no_crea_nada_ni_avisa() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        migrar(&mut state, &mut c, "a", autoguardado(false));
+        assert!(state.notices().is_empty());
+        listed(&mut state, &mut c);
+        assert!(state.cards(UtcMillis(0)).is_empty());
+    }
+
+    #[test]
+    fn un_autoguardado_danado_avisa_y_no_crea_nada() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        migrar(&mut state, &mut c, "a", b"{ esto no es un proyecto".to_vec());
+        assert_eq!(state.notices().len(), 1);
+        assert_eq!(state.notices()[0].level, Level::Warning);
+        assert!(state.notices()[0].text.contains("dañada y se conservó sin tocar"));
+        assert_eq!(state.notices()[0].open, None);
+        listed(&mut state, &mut c);
+        assert!(state.cards(UtcMillis(0)).is_empty());
+    }
+
+    /// Tras recuperar, la siguiente visita vuelve a pedir la lista (para que el
+    /// «Recuperado» aparezca aunque la primera lista llegara antes).
+    #[test]
+    fn recuperar_hace_que_la_lista_se_vuelva_a_pedir() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        state.visit(&mut c);
+        pump(&mut state, &mut c);
+        assert!(state.is_visiting());
+        migrar(&mut state, &mut c, "a", autoguardado(true));
+        assert!(!state.is_visiting(), "la proxima pasada pide la lista otra vez");
     }
 }

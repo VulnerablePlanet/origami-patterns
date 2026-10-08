@@ -28,8 +28,8 @@ pub mod startup;
 use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;
 use project_store::{
-    Fingerprint, ListedProject, OpenedProject, ProjectId, ProjectMeta, Saved, SessionState,
-    StoreError, ThumbPolicy,
+    Fingerprint, ListedProject, MigrationOutcome, OpenedProject, ProjectId, ProjectMeta, Saved,
+    SessionState, StoreError, ThumbPolicy,
 };
 
 pub use client::{poll_store_replies, StoreClientRes, StoreReplyMsg};
@@ -92,6 +92,12 @@ pub enum StoreRequest {
     Release {
         id: ProjectId,
     },
+    /// Migra un autoguardado global anterior (sus bytes) a un proyecto «Recuperado».
+    /// `origin` identifica de dónde salió: con la huella, evita migrarlo dos veces.
+    MigrateLegacy {
+        origin: String,
+        bytes: Vec<u8>,
+    },
     /// Persistir los `meta.json` que `List` reconstruyó en memoria. Lo encola el
     /// propio backend DESPUÉS de responder a cada `List` con pendientes.
     PersistMeta {
@@ -117,6 +123,7 @@ pub enum StoreReply {
     Acquired,
     Released,
     MetaPersisted { written: usize },
+    Migrated(MigrationOutcome),
 }
 
 /// La respuesta con el id de la petición a la que contesta.

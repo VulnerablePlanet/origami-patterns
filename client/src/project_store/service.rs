@@ -50,6 +50,9 @@ impl<V: Vfs, C: Clock, I: IdSource, L: Locks> StoreService<V, C, I, L> {
                 self.locks.release(id).await;
                 StoreReply::Released
             }
+            Rq::MigrateLegacy { origin, bytes } => {
+                StoreReply::Migrated(store.migrate_legacy(&origin, &bytes).await?)
+            }
             Rq::PersistMeta { metas } => {
                 StoreReply::MetaPersisted { written: store.persist_rebuilt_meta(&metas).await }
             }
