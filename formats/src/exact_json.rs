@@ -512,7 +512,7 @@ mod tests {
             5e-324, // el subnormal más pequeño
             1e-320,
             f64::from_bits(0x000F_FFFF_FFFF_FFFF), // máximo subnormal
-            2.2250738585072014e-308, // MIN_POSITIVE
+            2.2250738585072014e-308,               // MIN_POSITIVE
             f64::MAX,
             f64::MIN,
             f64::EPSILON,
