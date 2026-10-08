@@ -52,6 +52,7 @@ pub mod picking;
 pub mod presets;
 pub mod project_session;
 pub mod project_store;
+pub mod projects_view;
 pub mod selection;
 pub mod ui;
 pub mod ui_panel;
