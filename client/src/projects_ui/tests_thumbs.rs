@@ -3,6 +3,7 @@
 
 use super::tests::{client, existing, listed, pump};
 use super::*;
+use project_store::block_on::block_on;
 use project_store::{Health, IdSource, ProjectMeta, ProjectName, RandomIdsForTests};
 
 fn proyecto(id: ProjectId, n: usize, modified: i64) -> ListedProject {
@@ -165,4 +166,52 @@ fn al_releer_la_lista_se_sueltan_las_miniaturas_de_lo_que_ya_no_esta() {
     c.drain();
     listed(&mut state, &mut c);
     assert!(state.thumbs.is_empty(), "no se acumula memoria de proyectos borrados");
+}
+
+// ---- Cuándo se regenera la miniatura (T16.4) ----
+//
+// Sale del almacén (`ThumbPolicy`): al crear, al salir del proyecto y al importar se
+// regenera; el autoguardado NUNCA (rasterizar cuesta ~150 ms en depuración cada 20 s).
+// Aquí se cuentan las escrituras de `thumb.png` desde la pantalla.
+
+fn escrituras_de_miniatura(c: &StoreClientRes) -> usize {
+    c.inline_store().unwrap().vfs().write_count("thumb.png")
+}
+
+#[test]
+fn crear_un_proyecto_regenera_su_miniatura_una_vez() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    assert_eq!(escrituras_de_miniatura(&c), 0);
+    state.new_project(0.0, &mut c);
+    pump(&mut state, &mut c);
+    assert_eq!(escrituras_de_miniatura(&c), 1);
+}
+
+#[test]
+fn importar_un_origami_regenera_su_miniatura() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let bytes = formats::project::save_project("Grulla", &Default::default(), None).into_bytes();
+    state.import_files(
+        vec![IncomingFile { name: "grulla.origami".into(), bytes: Ok(bytes) }],
+        &mut c,
+    );
+    pump(&mut state, &mut c);
+    assert_eq!(escrituras_de_miniatura(&c), 1);
+}
+
+#[test]
+fn importar_un_patron_deja_la_miniatura_del_contenido_no_la_del_papel_vacio() {
+    const FOLD: &str = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[0,2]],"edges_assignment":["B","B","B","B","V"]}"#;
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let vacio = existing(&mut c, "Vacío");
+    state.import_files(
+        vec![IncomingFile { name: "cuadrado.fold".into(), bytes: Ok(FOLD.as_bytes().to_vec()) }],
+        &mut c,
+    );
+    pump(&mut state, &mut c);
+    listed(&mut state, &mut c);
+    let importado = state.projects.iter().find(|p| p.meta.id != vacio).unwrap().meta.id;
+    let store = c.inline_store().unwrap();
+    let miniatura = |id| block_on(store.thumbnail(id)).unwrap().unwrap().expect("tiene miniatura");
+    assert_ne!(miniatura(importado), miniatura(vacio), "la del patrón no es la del papel vacío");
 }

@@ -746,6 +746,42 @@ mod tests {
         (a, editado)
     }
 
+    /// T16.4: la miniatura se regenera al crear y al salir, y NUNCA en el autoguardado.
+    #[test]
+    fn la_miniatura_se_regenera_al_crear_y_al_salir_pero_no_en_el_autoguardado() {
+        let mut app = app_en_proyectos();
+        let miniaturas =
+            |app: &mut App| almacen(app).inline_store().unwrap().vfs().write_count("thumb.png");
+        let guardados = |app: &mut App| {
+            almacen(app).inline_store().unwrap().vfs().write_count("project.origami")
+        };
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        avanzar(&mut app, 3);
+        assert_eq!(miniaturas(&mut app), 1, "al crear");
+
+        // Se dibuja y el autoguardado corre varias veces: guarda, pero sin miniatura.
+        let antes = guardados(&mut app);
+        let mut doc = EditorDocument::default();
+        trazo(&mut doc, (0.2, 0.2), (0.8, 0.8));
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc;
+        for _ in 0..4 {
+            app.world_mut()
+                .resource_mut::<Time>()
+                .advance_by(Duration::from_secs_f32(AUTOSAVE_PERIOD_SECS + 1.0));
+            app.update();
+            app.update();
+        }
+        assert!(guardados(&mut app) > antes, "el autoguardado sí guardó el proyecto");
+        assert_eq!(miniaturas(&mut app), 1, "pero no regeneró la miniatura");
+
+        // Al volver a la lista, sí.
+        app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+        avanzar(&mut app, 10);
+        assert_eq!(screen(&app), AppScreen::Projects);
+        assert_eq!(miniaturas(&mut app), 2, "al salir");
+    }
+
     fn nuevo_proyecto(app: &mut App) {
         app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::NewProject);
     }
