@@ -372,6 +372,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<file_io::FileActionRes>()
             .init_resource::<file_io::PasteImportRes>()
             .init_resource::<file_io::RecoveryRes>()
+            .init_resource::<file_io::NewProjectConfirmRes>()
             .init_resource::<file_io::AutosaveRes>()
             .init_resource::<file_io::FileStatusRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()

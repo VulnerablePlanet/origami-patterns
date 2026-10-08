@@ -42,6 +42,14 @@ const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAction {
     NewProject,
+    // Respuestas del diálogo de confirmación de «Proyecto nuevo» (solo las
+    // emite `file_windows`; el menú emite únicamente `NewProject`).
+    /// Descartar el patrón actual y empezar en blanco.
+    NewProjectDiscard,
+    /// Exportar el patrón actual a `.origami` y, SOLO si se guardó, empezar.
+    NewProjectExportThenStart,
+    /// Cerrar el diálogo sin tocar el documento.
+    NewProjectCancel,
     OpenProject,
     SaveProject,
     // Sustituye al antiguo `ImportFold` (Fase 5, Front E): una ÚNICA entrada
@@ -102,6 +110,41 @@ pub struct RecoveryRes(pub Option<String>);
 pub struct AutosaveRes {
     elapsed: f32,
     last_saved: Option<EditorDocument>,
+}
+
+/// `true` mientras el diálogo «¿Empezar un proyecto nuevo?» está abierto. El
+/// documento NO cambia hasta que el usuario responde.
+#[derive(Resource, Default)]
+pub struct NewProjectConfirmRes(pub bool);
+
+/// ¿«Proyecto nuevo» destruiría trabajo? Mismo criterio de «vacío» que el
+/// autoguardado y la recuperación ([`EditorDocument::is_empty`]): un documento
+/// vacío no pierde nada, así que se empieza sin preguntar.
+pub fn needs_new_project_confirmation(doc: &EditorDocument) -> bool {
+    !doc.is_empty()
+}
+
+/// Serializa el proyecto actual (documento + vista) como `.origami`.
+fn project_json(document: &EditorDocumentRes, view: &EditorViewRes) -> String {
+    formats::project::save_project(
+        "proyecto",
+        &document.0,
+        view.0
+            .map(|v| formats::project::ViewPrefs { center: v.center, half_extent: v.half_extent }),
+    )
+}
+
+/// Cambia a un documento en blanco y lo avisa en la barra de estado.
+fn start_blank_project(
+    document: &mut EditorDocumentRes,
+    history: &mut EditorHistoryRes,
+    selection: &mut EditorSelectionRes,
+    view: &mut EditorViewRes,
+    feedback: &mut EditorFeedbackRes,
+    status: &mut FileStatusRes,
+) {
+    adopt_document(EditorDocument::default(), None, document, history, selection, view, feedback);
+    status.0 = Some("proyecto nuevo".to_string());
 }
 
 /// Mensaje de estado del último I/O (visible en la barra de estado).
@@ -352,33 +395,67 @@ pub fn handle_file_actions(
     mut rejection: ResMut<EditorRejectionRes>,
     mut stage: ResMut<EditorStageRes>,
     mut transition: ResMut<ViewTransitionRes>,
+    mut confirm: ResMut<NewProjectConfirmRes>,
 ) {
     let Some(act) = action.0.take() else {
         return;
     };
     let done = |s: &mut FileStatusRes, msg: &str| s.0 = Some(msg.to_string());
     match act {
+        // «Proyecto nuevo» NO descarta trabajo en silencio: con pliegues abre la
+        // confirmación y el documento queda INTACTO hasta que se responda. Sin
+        // ella, el autoguardado escribía el vacío encima en <= 20 s y la
+        // recuperación ignora los autosaves vacíos: pérdida irreversible.
         FileAction::NewProject => {
-            adopt_document(
-                EditorDocument::default(),
-                None,
+            if needs_new_project_confirmation(&document.0) {
+                confirm.0 = true;
+            } else {
+                start_blank_project(
+                    &mut document,
+                    &mut history,
+                    &mut selection,
+                    &mut view,
+                    &mut feedback,
+                    &mut status,
+                );
+            }
+        }
+        // Las respuestas solo valen con el diálogo abierto: una acción suelta
+        // no puede destruir nada.
+        FileAction::NewProjectDiscard if confirm.0 => {
+            confirm.0 = false;
+            start_blank_project(
                 &mut document,
                 &mut history,
                 &mut selection,
                 &mut view,
                 &mut feedback,
+                &mut status,
             );
-            done(&mut status, "proyecto nuevo");
         }
+        FileAction::NewProjectExportThenStart if confirm.0 => {
+            let json = project_json(&document, &view);
+            match platform::save_text("proyecto.origami", "origami", &json) {
+                Ok(true) => {
+                    confirm.0 = false;
+                    start_blank_project(
+                        &mut document,
+                        &mut history,
+                        &mut selection,
+                        &mut view,
+                        &mut feedback,
+                        &mut status,
+                    );
+                }
+                // Cerró el selector sin guardar: NO se descarta, el diálogo sigue.
+                Ok(false) => {}
+                Err(e) => done(&mut status, &format!("no se pudo guardar: {e}")),
+            }
+        }
+        FileAction::NewProjectCancel => confirm.0 = false,
+        FileAction::NewProjectDiscard | FileAction::NewProjectExportThenStart => {}
         FileAction::SaveProject => {
-            let json = formats::project::save_project(
-                "proyecto",
-                &document.0,
-                view.0.map(|v| formats::project::ViewPrefs {
-                    center: v.center,
-                    half_extent: v.half_extent,
-                }),
-            );
+            let json = project_json(&document, &view);
             match platform::save_text("proyecto.origami", "origami", &json) {
                 Ok(true) => done(&mut status, "proyecto guardado"),
                 Ok(false) => {}
@@ -1076,8 +1153,38 @@ pub fn file_windows(
     mut status: ResMut<FileStatusRes>,
     mut stage: ResMut<EditorStageRes>,
     mut transition: ResMut<ViewTransitionRes>,
+    confirm: Res<NewProjectConfirmRes>,
+    mut action: ResMut<FileActionRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
+
+    // Confirmación de «Proyecto nuevo»: el documento NO cambia hasta que se
+    // responde; los botones solo emiten la acción que `handle_file_actions`
+    // ejecuta (así la lógica se prueba sin egui).
+    if confirm.0 {
+        let trazos = document.0.len();
+        egui::Window::new("¿Empezar un proyecto nuevo?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Vas a empezar un proyecto nuevo. Se descartará el patrón actual \
+                     ({trazos} trazos). ¿Quieres exportarlo antes?"
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Exportar .origami y empezar").clicked() {
+                        action.0 = Some(FileAction::NewProjectExportThenStart);
+                    }
+                    if ui.button("Descartar y empezar").clicked() {
+                        action.0 = Some(FileAction::NewProjectDiscard);
+                    }
+                    if ui.button("Cancelar").clicked() {
+                        action.0 = Some(FileAction::NewProjectCancel);
+                    }
+                });
+            });
+    }
 
     if paste.open {
         let mut open = true;
@@ -1655,6 +1762,104 @@ mod tests {
         world.resource::<FilePickRes>().sender.send(Ok(FOLD_CUADRADO.as_bytes().to_vec())).unwrap();
         world.run_system_once(poll_picked_file).unwrap();
         assert!(en_editor_2d(&world), "tras importar hay que estar en el editor 2D");
+    }
+
+    /// Mundo listo para `handle_file_actions`, con un pliegue dibujado si
+    /// `con_trabajo`.
+    fn world_de_archivo(con_trabajo: bool) -> World {
+        use crate::file_io::{FileActionRes, NewProjectConfirmRes, PasteImportRes};
+        use engine::planar::SegmentAssignment;
+        let mut world = world_en_el_visor();
+        world.init_resource::<FileActionRes>();
+        world.init_resource::<NewProjectConfirmRes>();
+        world.init_resource::<PasteImportRes>();
+        if con_trabajo {
+            let mut doc = world.resource_mut::<EditorDocumentRes>();
+            doc.0.add_crease((0.1, 0.1), (0.4, 0.3), SegmentAssignment::Mountain).unwrap().unwrap();
+            assert!(!doc.0.is_empty());
+        }
+        world
+    }
+
+    fn lanzar(world: &mut World, accion: FileAction) {
+        use bevy::ecs::system::RunSystemOnce;
+        world.resource_mut::<FileActionRes>().0 = Some(accion);
+        world.run_system_once(handle_file_actions).unwrap();
+    }
+
+    /// GARANTIZA: la decisión es el criterio de «vacío» del autoguardado.
+    #[test]
+    fn la_confirmacion_solo_se_pide_con_trabajo() {
+        let vacio = EditorDocument::default();
+        assert!(!needs_new_project_confirmation(&vacio));
+        let mut con = EditorDocument::default();
+        con.add_crease((0.1, 0.1), (0.4, 0.3), engine::planar::SegmentAssignment::Mountain)
+            .unwrap();
+        assert!(needs_new_project_confirmation(&con));
+    }
+
+    /// GARANTIZA (el bug): «Proyecto nuevo» con pliegues NO descarta nada; abre
+    /// la confirmación y el documento queda intacto (así el autoguardado no
+    /// tiene un vacío que escribir encima del trabajo).
+    #[test]
+    fn proyecto_nuevo_con_pliegues_pide_confirmacion_y_no_descarta() {
+        let mut world = world_de_archivo(true);
+        let antes = world.resource::<EditorDocumentRes>().0.clone();
+        lanzar(&mut world, FileAction::NewProject);
+        assert_eq!(world.resource::<EditorDocumentRes>().0, antes, "documento intacto");
+        assert!(world.resource::<NewProjectConfirmRes>().0, "diálogo abierto");
+    }
+
+    /// GARANTIZA: con el documento vacío se empieza directo, sin preguntar.
+    #[test]
+    fn proyecto_nuevo_con_documento_vacio_empieza_directo() {
+        let mut world = world_de_archivo(false);
+        lanzar(&mut world, FileAction::NewProject);
+        assert!(!world.resource::<NewProjectConfirmRes>().0, "sin diálogo");
+        assert_eq!(
+            world.resource::<FileStatusRes>().0.as_deref(),
+            Some("proyecto nuevo"),
+            "empezó"
+        );
+    }
+
+    /// GARANTIZA: «Cancelar» cierra el diálogo y deja el documento intacto.
+    #[test]
+    fn cancelar_deja_el_documento_intacto() {
+        let mut world = world_de_archivo(true);
+        let antes = world.resource::<EditorDocumentRes>().0.clone();
+        lanzar(&mut world, FileAction::NewProject);
+        lanzar(&mut world, FileAction::NewProjectCancel);
+        assert_eq!(world.resource::<EditorDocumentRes>().0, antes);
+        assert!(!world.resource::<NewProjectConfirmRes>().0, "diálogo cerrado");
+    }
+
+    /// GARANTIZA: «Descartar y empezar» deja el documento vacío y cierra.
+    #[test]
+    fn descartar_vacia_el_documento() {
+        let mut world = world_de_archivo(true);
+        lanzar(&mut world, FileAction::NewProject);
+        lanzar(&mut world, FileAction::NewProjectDiscard);
+        assert!(world.resource::<EditorDocumentRes>().0.is_empty());
+        assert!(!world.resource::<NewProjectConfirmRes>().0, "diálogo cerrado");
+    }
+
+    /// GARANTIZA: mientras el diálogo está abierto el autoguardado no
+    /// sobrescribe con un vacío (el documento sigue siendo el del trabajo).
+    #[test]
+    fn el_autoguardado_no_ve_un_vacio_mientras_se_confirma() {
+        let mut world = world_de_archivo(true);
+        lanzar(&mut world, FileAction::NewProject);
+        assert!(!world.resource::<EditorDocumentRes>().0.is_empty());
+    }
+
+    /// GARANTIZA: un `NewProjectDiscard` suelto (sin diálogo abierto) no
+    /// destruye nada: solo vale como respuesta al diálogo.
+    #[test]
+    fn descartar_sin_dialogo_abierto_no_hace_nada() {
+        let mut world = world_de_archivo(true);
+        lanzar(&mut world, FileAction::NewProjectDiscard);
+        assert!(!world.resource::<EditorDocumentRes>().0.is_empty());
     }
 
     /// GARANTIZA: un import que FALLA no cambia de vista.
