@@ -544,3 +544,34 @@ fn a_failing_cache_write_does_not_stop_the_others() {
         assert_eq!(store.persist_rebuilt_meta(&pendientes).await, 1);
     });
 }
+
+// ------------------------------------- T14.0a: el barrido respeta lo reciente
+
+/// Causa raíz de un fallo intermitente medido en el cliente: una segunda
+/// instancia que ARRANCA barría el `.tmp` de una escritura EN VUELO de la
+/// primera, y el `rename` de esta daba `NotFound`. `init` solo barre lo viejo
+/// (más de `TMP_GRACE_MS`): un `.tmp` reciente puede ser de alguien que escribe.
+#[test]
+fn init_does_not_sweep_a_recent_tmp_that_may_be_an_inflight_write() {
+    run(async {
+        let (store, clock) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Cruz")).await.unwrap();
+        store.vfs().set_now(clock.0.now().0);
+        store.vfs().inject(Op::Write, "project.origami", Fault::BeforeRename, Some(1));
+        assert!(store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.is_err());
+        let hay_tmp = |s: &contract::TestStore<MemVfs>| {
+            s.vfs().file_keys().iter().any(|k| k.ends_with(".tmp"))
+        };
+        assert!(hay_tmp(&store));
+
+        // Recién escrito: podría ser de otra instancia que está guardando.
+        clock.0.advance(TMP_GRACE_MS - 1);
+        assert_eq!(store.init().await.unwrap().swept_tmp, 0);
+        assert!(hay_tmp(&store), "un .tmp reciente no se barre");
+
+        // Cumplido el plazo, ya es un huérfano.
+        clock.0.advance(1);
+        assert_eq!(store.init().await.unwrap().swept_tmp, 1);
+        assert!(!hay_tmp(&store));
+    });
+}

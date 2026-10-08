@@ -43,6 +43,10 @@ pub const THUMB_FILE: &str = "thumb.png";
 pub const MAX_IMPORT_BYTES: usize = 64 * 1024 * 1024;
 
 /// Prefijo de los nombres automáticos: «Sin título N».
+/// Un `.tmp` más reciente que esto puede ser una escritura EN VUELO de otra
+/// instancia: el barrido de `init`/`save` no lo toca (T14.0a). 5 minutos.
+pub const TMP_GRACE_MS: i64 = 5 * 60 * 1000;
+
 pub const UNTITLED: &str = "Sin título";
 /// Base de los proyectos reconstruidos o migrados: «Recuperado», «Recuperado 2»…
 pub const RECOVERED: &str = "Recuperado";
@@ -157,13 +161,24 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         Ok(InitReport { swept_tmp: swept, purged })
     }
 
-    /// Borra los `*.tmp` (archivos) de un directorio. Mejor esfuerzo: un resto
-    /// que no se puede borrar no impide nada.
+    /// Borra los `*.tmp` (archivos) huérfanos de un directorio. Mejor esfuerzo: un
+    /// resto que no se puede borrar no impide nada. Solo toca lo que lleva más de
+    /// [`TMP_GRACE_MS`] escrito: uno reciente puede ser la escritura en vuelo de
+    /// OTRA instancia (su `rename` fallaría con `NotFound`), y uno con fecha
+    /// futura (reloj raro) tampoco se toca.
     async fn sweep_tmp(&self, dir: &VPath) -> usize {
+        let now = self.clock.now();
         let Ok(entries) = self.vfs.list_dir(dir).await else { return 0 };
         let mut swept = 0;
         for e in entries.into_iter().filter(|e| !e.is_dir && e.name.ends_with(".tmp")) {
             if let Ok(path) = dir.join(&e.name) {
+                let age = match self.vfs.modified_ms(&path).await {
+                    Ok(Some(m)) => now.0 - m.0,
+                    _ => continue,
+                };
+                if age < TMP_GRACE_MS {
+                    continue;
+                }
                 if self.vfs.remove_file(&path).await.is_ok() {
                     swept += 1;
                 }

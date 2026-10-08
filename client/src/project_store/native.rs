@@ -212,6 +212,33 @@ mod tests {
         assert!(matches!(r[0].result, Err(StoreError::Locked { .. })), "{:?}", r[0].result);
     }
 
+    /// T14.0a: una instancia que ARRANCA no puede romper los guardados de otra
+    /// que ya trabaja. Causa raíz medida: `init` barría TODO `*.tmp`, también el
+    /// de una escritura en vuelo de la otra instancia (su `rename` daba
+    /// `NotFound`). Aquí hay una carrera de verdad: `a` crea proyectos mientras
+    /// `b` arranca una y otra vez sobre la misma carpeta. Lento: `--ignored`.
+    #[test]
+    #[ignore = "reproductor de carrera: cientos de arranques concurrentes"]
+    fn arrancar_otra_instancia_no_rompe_los_guardados_en_vuelo() {
+        for ronda in 0..150 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut a = StoreClientRes::threaded(dir.path().to_path_buf()).unwrap();
+            for _ in 0..8 {
+                a.submit(StoreRequest::Create { name: None });
+            }
+            let mut b = StoreClientRes::threaded(dir.path().to_path_buf()).unwrap();
+            let respuestas = esperar(&mut a, 8);
+            for r in &respuestas {
+                assert!(
+                    matches!(r.result, Ok(StoreReply::Created(_))),
+                    "ronda {ronda}: {:?}",
+                    r.result
+                );
+            }
+            b.shutdown();
+        }
+    }
+
     /// Cierre limpio: tras `shutdown` el hilo terminó y soltó el bloqueo; pedir
     /// después no hace `panic`.
     #[test]
