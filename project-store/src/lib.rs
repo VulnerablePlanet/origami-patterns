@@ -15,14 +15,21 @@
 //! plataforma solo implementa las siete primitivas del puerto; el resto no se
 //! reescribe.
 
+pub mod block_on;
 pub mod clock;
 pub mod error;
 pub mod fingerprint;
 pub mod id;
+pub mod mem_vfs;
 pub mod meta;
+pub mod vfs;
+pub mod vpath;
 
 pub use clock::{Clock, ManualClock, UtcMillis};
 pub use error::{StoreError, VfsError};
 pub use fingerprint::Fingerprint;
 pub use id::{IdSource, ProjectId, RandomIdsForTests};
+pub use mem_vfs::{Fault, MemVfs, Op};
 pub use meta::{Health, ListedProject, ProjectMeta, ProjectName};
+pub use vfs::{DirEntry, Vfs};
+pub use vpath::{PathError, Segment, VPath};
