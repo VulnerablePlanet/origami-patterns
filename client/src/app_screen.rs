@@ -913,4 +913,14 @@ mod tests {
             .unwrap_or("")
             .contains("ningún"));
     }
+
+    /// «Importar…» desde la pantalla de proyectos pide el selector de archivos (que
+    /// abre otro sistema; aquí no hay diálogos).
+    #[test]
+    fn importar_desde_la_pantalla_de_proyectos_pide_el_selector() {
+        let mut app = app_en_proyectos();
+        pedir(&mut app, Intent::Import);
+        app.update();
+        assert!(app.world_mut().resource_mut::<ProjectsScreenRes>().take_import_request());
+    }
 }

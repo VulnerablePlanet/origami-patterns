@@ -199,6 +199,26 @@ mod platform {
     /// El `sender` solo lo usa el navegador (ver el modulo wasm): aqui el
     /// dialogo es BLOQUEANTE y devuelve los bytes en el acto. Esta en la firma
     /// para que el despacho sea UNO solo y no dos ramas con `cfg`.
+    /// Varios archivos a la vez (importar a la pantalla de proyectos). Cada uno trae su
+    /// nombre y sus bytes, o la causa de que no se pudiera leer.
+    pub fn pick_files() -> Vec<(String, Result<Vec<u8>, String>)> {
+        let Some(paths) = rfd::FileDialog::new()
+            .add_filter("proyectos y patrones", &["origami", "fold", "cp", "svg", "png", "pdf"])
+            .pick_files()
+        else {
+            return Vec::new();
+        };
+        paths
+            .into_iter()
+            .map(|path| {
+                let name =
+                    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+                (name, bytes)
+            })
+            .collect()
+    }
+
     pub fn open_bytes(
         filter_name: &str,
         exts: &[&str],
@@ -581,6 +601,24 @@ pub fn handle_file_actions(
     }
 }
 
+/// Abre el selector de archivos cuando la pantalla de proyectos pidió «Importar…» y
+/// le entrega lo elegido. Solo escritorio (la web aún no tiene pantalla de proyectos).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn projects_import_dialog(
+    mut state: ResMut<crate::projects_ui::ProjectsScreenRes>,
+    client: Option<NonSendMut<crate::project_store::StoreClientRes>>,
+) {
+    if !state.take_import_request() {
+        return;
+    }
+    let Some(mut client) = client else { return };
+    let files = platform::pick_files()
+        .into_iter()
+        .map(|(name, bytes)| crate::projects_ui::IncomingFile { name, bytes })
+        .collect();
+    state.import_files(files, &mut client);
+}
+
 /// Entrega al usuario el `.origami` que dejó listo «Exportar .origami…»: en escritorio
 /// el «Guardar como…» propio de una acción explícita, en la web una descarga.
 pub fn export_dialog(
@@ -913,6 +951,41 @@ fn document_from_pattern(
 
     let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
     Ok((doc, None, note))
+}
+
+/// Qué es un archivo que llega a la pantalla de proyectos.
+pub(crate) enum IncomingPlan {
+    /// Un `.origami`: el almacén lo valida y lo importa tal cual.
+    Project,
+    /// Un patrón de otro formato (FOLD, `.cp`, SVG, PDF, PNG), ya convertido a
+    /// documento, con los avisos de la conversión.
+    Pattern(Box<PatternImport>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PatternImport {
+    pub document: EditorDocument,
+    pub view: Option<formats::project::ViewPrefs>,
+    pub note: Option<String>,
+}
+
+/// Decide qué es un archivo entrante y, si es un patrón, lo convierte. Reutiliza el
+/// camino de import del editor (`parse_incoming_bytes`: firma binaria primero, luego
+/// olfateo del CONTENIDO), así que los avisos de «no soportado» son los de siempre.
+///
+/// Un `.origami` se reconoce por la extensión y también por el contenido (un
+/// proyecto renombrado sigue siendo un proyecto). Lo que falla devuelve la causa en
+/// español y NO crea nada.
+pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, String> {
+    let is_origami_name =
+        name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("origami"));
+    let is_project_content =
+        std::str::from_utf8(bytes).is_ok_and(|text| formats::project::load_project(text).is_ok());
+    if is_origami_name || is_project_content {
+        return Ok(IncomingPlan::Project);
+    }
+    let (document, view, note) = parse_incoming_bytes(bytes, IncomingKind::Pattern)?;
+    Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note })))
 }
 
 /// La firma de un PNG. Un binario no puede pasar por [`sniff_format`], que mira

@@ -113,10 +113,28 @@ pub enum RootChoice {
     UseDefault,
 }
 
+/// Un archivo que el usuario eligió para importar: su nombre y sus bytes (o por qué
+/// no se pudo leer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingFile {
+    pub name: String,
+    pub bytes: Result<Vec<u8>, String>,
+}
+
+/// Los archivos de UNA importación. Se avisa UNA vez al terminar el último.
+#[derive(Debug, Default)]
+struct ImportBatch {
+    pending: usize,
+    created: Vec<(ProjectId, String)>,
+    notes: Vec<(String, String)>,
+    failed: Vec<(String, String)>,
+}
+
 /// Lo que el usuario pidió en el último fotograma pintado.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
     New,
+    Import,
     Open(ProjectId),
     DismissNotice(usize),
 }
@@ -130,6 +148,9 @@ enum Tag {
     Acquire { id: ProjectId },
     Open { id: ProjectId, writable: bool },
     Migrate,
+    ImportProject { batch: u64, name: String },
+    ImportCreate { batch: u64, name: String, pattern: Box<crate::file_io::PatternImport> },
+    ImportSave { batch: u64, name: String, id: ProjectId, note: Option<String> },
 }
 
 /// En qué punto del «crear / abrir» se está. Solo uno a la vez: es lo que hace
@@ -161,6 +182,9 @@ pub struct ProjectsScreenRes {
     focus_pending: bool,
     root_problem: Option<RootProblem>,
     root_choice: Option<RootChoice>,
+    batches: HashMap<u64, ImportBatch>,
+    next_batch: u64,
+    import_requested: bool,
 }
 
 impl Default for ProjectsScreenRes {
@@ -180,6 +204,9 @@ impl Default for ProjectsScreenRes {
             focus_pending: true,
             root_problem: None,
             root_choice: None,
+            batches: HashMap::new(),
+            next_batch: 1,
+            import_requested: false,
         }
     }
 }
@@ -304,6 +331,101 @@ impl ProjectsScreenRes {
         self.track(req, Tag::Acquire { id });
     }
 
+    /// «Importar…» se pulsó: lo atiende quien abre el selector de archivos.
+    pub fn request_import_dialog(&mut self) {
+        self.import_requested = true;
+    }
+
+    pub fn take_import_request(&mut self) -> bool {
+        std::mem::take(&mut self.import_requested)
+    }
+
+    /// Importa los archivos elegidos (PM-IMP-1): CADA UNO crea un proyecto nuevo y NO
+    /// se abre; se destaca en la lista. Un `.origami` lo importa el almacén; FOLD,
+    /// CP, SVG, PDF y PNG se convierten a documento y se guardan en un proyecto
+    /// recién creado. Lo que falla no crea nada y se cuenta en UN solo aviso al final.
+    pub fn import_files(&mut self, files: Vec<IncomingFile>, client: &mut StoreClientRes) {
+        use crate::file_io::{plan_incoming, IncomingPlan};
+        if files.is_empty() {
+            return;
+        }
+        let batch_id = self.next_batch;
+        self.next_batch += 1;
+        self.batches.insert(batch_id, ImportBatch { pending: files.len(), ..Default::default() });
+        for file in files {
+            let IncomingFile { name, bytes } = file;
+            let plan = bytes.and_then(|b| plan_incoming(&name, &b).map(|p| (p, b)));
+            match plan {
+                Ok((IncomingPlan::Project, bytes)) => {
+                    let suggested = file_stem(&name).unwrap_or_else(|| "Proyecto".to_string());
+                    let req = client.submit(StoreRequest::Import { bytes, suggested });
+                    self.track(req, Tag::ImportProject { batch: batch_id, name });
+                }
+                Ok((IncomingPlan::Pattern(pattern), _)) => {
+                    let req = client.submit(StoreRequest::Create { name: file_stem(&name) });
+                    self.track(req, Tag::ImportCreate { batch: batch_id, name, pattern });
+                }
+                Err(why) => self.import_failed(batch_id, name, why),
+            }
+        }
+        self.import_finished_if_done(batch_id);
+    }
+
+    fn import_failed(&mut self, batch: u64, name: String, why: String) {
+        if let Some(b) = self.batches.get_mut(&batch) {
+            b.failed.push((name, why));
+            b.pending = b.pending.saturating_sub(1);
+        }
+    }
+
+    fn import_created(&mut self, batch: u64, id: ProjectId, name: String, note: Option<String>) {
+        if let Some(b) = self.batches.get_mut(&batch) {
+            if let Some(note) = note {
+                b.notes.push((name.clone(), note));
+            }
+            b.created.push((id, name));
+            b.pending = b.pending.saturating_sub(1);
+        }
+    }
+
+    /// Si ya terminaron todos los archivos del lote, avisa (una vez) y refresca la lista.
+    fn import_finished_if_done(&mut self, batch: u64) {
+        if self.batches.get(&batch).is_none_or(|b| b.pending > 0) {
+            return;
+        }
+        let Some(done) = self.batches.remove(&batch) else { return };
+        if let Some((last, _)) = done.created.last() {
+            self.highlight = Some(*last);
+            self.visiting = false; // la lista se vuelve a pedir
+        }
+        match done.created.as_slice() {
+            [] => {}
+            [(id, name)] => {
+                self.push_notice(Level::Info, format!("Se importó «{name}»."), Some(*id));
+            }
+            many => {
+                self.push_notice(
+                    Level::Info,
+                    format!("Se importaron {} proyectos.", many.len()),
+                    None,
+                );
+            }
+        }
+        for (name, note) in &done.notes {
+            self.push_notice(Level::Warning, format!("«{name}»: {note}"), None);
+        }
+        if !done.failed.is_empty() {
+            let detail: Vec<String> =
+                done.failed.iter().map(|(name, why)| format!("«{name}» ({why})")).collect();
+            let text = if done.failed.len() == 1 {
+                format!("No se pudo importar {}.", detail[0])
+            } else {
+                format!("No se pudieron importar {} archivos: {}.", detail.len(), detail.join("; "))
+            };
+            self.push_notice(Level::Error, text, None);
+        }
+    }
+
     /// Ofrece un autoguardado antiguo al almacén (PM-MIG-1).
     pub fn submit_migration(
         &mut self,
@@ -386,6 +508,42 @@ impl ProjectsScreenRes {
                 }
                 self.fail(format!("No se pudo abrir el proyecto: {e}"));
             }
+            (Tag::ImportProject { batch, .. }, Ok(StoreReply::Imported(meta))) => {
+                self.import_created(batch, meta.id, meta.name.as_str().to_string(), None);
+                self.import_finished_if_done(batch);
+            }
+            (Tag::ImportProject { batch, name }, Err(e)) => {
+                self.import_failed(batch, name, e.to_string());
+                self.import_finished_if_done(batch);
+            }
+            (Tag::ImportCreate { batch, name, pattern }, Ok(StoreReply::Created(meta))) => {
+                let crate::file_io::PatternImport { document, view, note } = *pattern;
+                let id = meta.id;
+                let req = client.submit(StoreRequest::Save {
+                    id,
+                    document: Box::new(document),
+                    view,
+                    expected: None,
+                    thumb: project_store::ThumbPolicy::regenerate(),
+                });
+                self.track(req, Tag::ImportSave { batch, name, id, note });
+            }
+            (Tag::ImportCreate { batch, name, .. }, Err(e)) => {
+                self.import_failed(batch, name, e.to_string());
+                self.import_finished_if_done(batch);
+            }
+            (Tag::ImportSave { batch, name, id, note }, Ok(StoreReply::Saved(_))) => {
+                self.import_created(batch, id, name, note);
+                self.import_finished_if_done(batch);
+            }
+            (Tag::ImportSave { batch, name, id, .. }, Err(e)) => {
+                // Quedó un proyecto vacío sin su contenido: no se deja (a la papelera y
+                // fuera). Nada de un import fallido debe quedarse en la lista.
+                client.submit(StoreRequest::Trash { id });
+                client.submit(StoreRequest::Purge { id });
+                self.import_failed(batch, name, e.to_string());
+                self.import_finished_if_done(batch);
+            }
             (Tag::Migrate, Ok(StoreReply::Migrated(outcome))) => self.on_migrated(outcome),
             (Tag::Migrate, Err(e)) => {
                 self.push_notice(
@@ -461,6 +619,16 @@ impl ProjectsScreenRes {
     fn take_intents(&mut self) -> Vec<Intent> {
         std::mem::take(&mut self.intents)
     }
+}
+
+/// El nombre de proyecto que sugiere un archivo: su nombre sin la extensión,
+/// recortado y como mucho 120 caracteres. `None` si no queda nada (entonces el
+/// almacén pone «Sin título N»).
+fn file_stem(file_name: &str) -> Option<String> {
+    let stem = file_name.rsplit_once('.').map_or(file_name, |(stem, _)| stem);
+    let trimmed: String = stem.trim().chars().take(120).collect();
+    let trimmed = trimmed.trim().to_string();
+    (!trimmed.is_empty()).then_some(trimmed)
 }
 
 // ---------------------------------------------------------------------------
@@ -556,6 +724,7 @@ pub fn projects_actions(
             Intent::New => {
                 state.new_project(now, &mut client);
             }
+            Intent::Import => state.request_import_dialog(),
             Intent::Open(id) => {
                 state.open_project(id, &mut client);
             }
@@ -610,6 +779,9 @@ pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: U
                 requested.push(Intent::New);
             }
             ui.weak("Ctrl+N");
+            if ui.add_enabled(!busy, egui::Button::new("Importar…")).clicked() {
+                requested.push(Intent::Import);
+            }
         });
         ui.add_space(8.0);
         for (i, notice) in state.notices().iter().enumerate() {
@@ -1053,5 +1225,249 @@ mod tests {
         assert!(state.is_visiting());
         migrar(&mut state, &mut c, "a", autoguardado(true));
         assert!(!state.is_visiting(), "la proxima pasada pide la lista otra vez");
+    }
+
+    // ---- T14.7: importar desde la pantalla de proyectos (PM-IMP-1) ----
+
+    const FOLD_CUADRADO: &str = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[0,2]],"edges_assignment":["B","B","B","B","V"]}"#;
+    const CP_CUADRADO: &str = "1 -200 -200 200 -200\n1 200 -200 200 200\n1 200 200 -200 200\n1 -200 200 -200 -200\n2 -200 -200 200 200\n";
+
+    fn archivo(nombre: &str, bytes: &[u8]) -> IncomingFile {
+        IncomingFile { name: nombre.to_string(), bytes: Ok(bytes.to_vec()) }
+    }
+
+    fn con_un_trazo() -> EditorDocument {
+        let mut doc = EditorDocument::default();
+        doc.add_crease((0.2, 0.2), (0.8, 0.8), engine::planar::SegmentAssignment::Mountain)
+            .unwrap()
+            .unwrap();
+        doc
+    }
+
+    fn importar(state: &mut ProjectsScreenRes, c: &mut StoreClientRes, files: Vec<IncomingFile>) {
+        state.import_files(files, c);
+        assert!(pump(state, c).is_none(), "importar NUNCA abre el proyecto");
+    }
+
+    fn nombres(state: &ProjectsScreenRes) -> Vec<String> {
+        let mut n: Vec<_> = state.cards(UtcMillis(0)).into_iter().map(|t| t.name).collect();
+        n.sort();
+        n
+    }
+
+    /// Cada formato crea un proyecto NUEVO, con el nombre del archivo, sin abrirlo.
+    #[test]
+    fn fold_cp_svg_y_origami_crean_cada_uno_un_proyecto_nuevo_con_el_nombre_del_archivo() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let svg = formats::svg::to_svg_with(&con_un_trazo(), formats::style::ExportProfile::Color);
+        let origami = formats::project::save_project("", &con_un_trazo(), None);
+        importar(
+            &mut state,
+            &mut c,
+            vec![
+                archivo("cuadrado.fold", FOLD_CUADRADO.as_bytes()),
+                archivo("diagonal.cp", CP_CUADRADO.as_bytes()),
+                archivo("dibujo.svg", svg.as_bytes()),
+                archivo("grulla.origami", origami.as_bytes()),
+            ],
+        );
+        listed(&mut state, &mut c);
+        assert_eq!(nombres(&state), ["cuadrado", "diagonal", "dibujo", "grulla"]);
+        // Los de patron guardaron su documento (no son proyectos vacios).
+        for tarjeta in state.cards(UtcMillis(0)) {
+            c.submit(StoreRequest::Open { id: tarjeta.id });
+            let Ok(StoreReply::Opened(abierto)) = c.drain().pop().unwrap().result else {
+                panic!("Opened")
+            };
+            assert!(!abierto.file.document.is_empty(), "{} quedo vacio", tarjeta.name);
+        }
+        // Un solo aviso de exito por archivo/lote, y el ultimo creado destacado.
+        assert!(state.notices().iter().all(|n| n.level != Level::Error), "{:?}", state.notices());
+    }
+
+    /// El PDF y el PNG pasan por sus importadores (la firma binaria manda).
+    #[test]
+    fn un_pdf_propio_crea_un_proyecto_y_un_png_roto_falla_por_su_importador() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let mut doc = EditorDocument::new(2.0, 8).unwrap();
+        doc.add_crease((0.5, 0.0), (0.5, 2.0), engine::planar::SegmentAssignment::Mountain)
+            .unwrap()
+            .unwrap();
+        doc.add_crease((0.0, 1.0), (2.0, 1.0), engine::planar::SegmentAssignment::Valley)
+            .unwrap()
+            .unwrap();
+        let pdf = formats::pdf::to_pdf(
+            &doc,
+            &formats::pdf::PdfOptions {
+                profile: formats::style::ExportProfile::Color,
+                legend: false,
+                ..Default::default()
+            },
+        );
+        let mut png_roto = vec![0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+        png_roto.extend_from_slice(&[0u8; 32]);
+        importar(
+            &mut state,
+            &mut c,
+            vec![archivo("hoja.pdf", &pdf), archivo("foto.png", &png_roto)],
+        );
+        listed(&mut state, &mut c);
+        assert_eq!(nombres(&state), ["hoja"], "el PDF creo su proyecto");
+        let errores: Vec<_> = state.notices().iter().filter(|n| n.level == Level::Error).collect();
+        assert_eq!(errores.len(), 1);
+        assert!(errores[0].text.contains("foto.png") && errores[0].text.contains("PNG"));
+    }
+
+    /// Un PNG con rejilla propia entra por el importador de imagenes.
+    #[test]
+    fn un_png_con_rejilla_reconocible_crea_un_proyecto() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let mut doc = EditorDocument::new(2.0, 8).unwrap();
+        for i in 1..8 {
+            let x = f64::from(i) * 0.25;
+            doc.add_crease((x, 0.0), (x, 2.0), engine::planar::SegmentAssignment::Mountain)
+                .unwrap()
+                .unwrap();
+            doc.add_crease((0.0, x), (2.0, x), engine::planar::SegmentAssignment::Valley)
+                .unwrap()
+                .unwrap();
+        }
+        let png = formats::raster::to_png(&doc, &formats::raster::RasterOptions::default())
+            .expect("exporta");
+        importar(&mut state, &mut c, vec![archivo("rejilla.png", &png)]);
+        listed(&mut state, &mut c);
+        assert_eq!(nombres(&state), ["rejilla"], "{:?}", state.notices());
+    }
+
+    /// Un archivo que no es nada falla con causa, y NO crea proyecto.
+    #[test]
+    fn un_archivo_invalido_avisa_con_la_causa_y_no_crea_nada() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("basura.fold", b"esto no es un patron")]);
+        listed(&mut state, &mut c);
+        assert!(state.cards(UtcMillis(0)).is_empty(), "no se creo nada");
+        assert_eq!(state.notices().len(), 1);
+        assert_eq!(state.notices()[0].level, Level::Error);
+        assert!(state.notices()[0].text.contains("basura.fold"), "{}", state.notices()[0].text);
+    }
+
+    #[test]
+    fn un_origami_ilegible_no_crea_carpeta_residual() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("roto.origami", b"{ no es json")]);
+        listed(&mut state, &mut c);
+        assert!(state.cards(UtcMillis(0)).is_empty());
+        let errores: Vec<_> = state.notices().iter().filter(|n| n.level == Level::Error).collect();
+        assert_eq!(errores.len(), 1);
+        assert!(errores[0].text.contains("roto.origami"));
+    }
+
+    /// Varios archivos: se importan todos los buenos y los fallidos van en UN aviso.
+    #[test]
+    fn varios_archivos_importan_los_buenos_y_un_unico_aviso_con_los_fallidos() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(
+            &mut state,
+            &mut c,
+            vec![
+                archivo("bueno1.fold", FOLD_CUADRADO.as_bytes()),
+                archivo("malo1.fold", b"no"),
+                archivo("bueno2.cp", CP_CUADRADO.as_bytes()),
+                archivo("malo2.origami", b"tampoco"),
+            ],
+        );
+        listed(&mut state, &mut c);
+        assert_eq!(nombres(&state), ["bueno1", "bueno2"]);
+        let errores: Vec<_> = state.notices().iter().filter(|n| n.level == Level::Error).collect();
+        assert_eq!(errores.len(), 1, "UN solo aviso de fallos: {:?}", state.notices());
+        assert!(
+            errores[0].text.contains("malo1.fold") && errores[0].text.contains("malo2.origami")
+        );
+        assert!(errores[0].text.contains('2'), "dice cuantos: {}", errores[0].text);
+    }
+
+    /// Un archivo que no se pudo leer del disco cuenta como fallido con su causa.
+    #[test]
+    fn un_archivo_ilegible_del_disco_es_un_fallido_con_causa() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(
+            &mut state,
+            &mut c,
+            vec![IncomingFile { name: "x.fold".into(), bytes: Err("acceso denegado".into()) }],
+        );
+        let aviso = &state.notices()[0];
+        assert_eq!(aviso.level, Level::Error);
+        assert!(aviso.text.contains("acceso denegado"), "{}", aviso.text);
+    }
+
+    /// Los avisos de la conversion (no soportado, papel inferido...) llegan al usuario.
+    #[test]
+    fn los_avisos_de_la_conversion_se_conservan() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        // Un .cp sin contorno: el papel se infiere de la caja envolvente (aviso).
+        importar(&mut state, &mut c, vec![archivo("suelto.cp", b"2 0 0 100 100\n3 0 100 100 0\n")]);
+        let avisos: Vec<_> = state.notices().iter().filter(|n| n.level == Level::Warning).collect();
+        assert!(
+            avisos.iter().any(|n| n.text.contains("suelto") && n.text.contains("papel")),
+            "{:?}",
+            state.notices()
+        );
+    }
+
+    #[test]
+    fn un_origami_renombrado_se_reconoce_por_su_contenido() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let origami = formats::project::save_project("Interno", &con_un_trazo(), None);
+        importar(&mut state, &mut c, vec![archivo("copia.txt", origami.as_bytes())]);
+        listed(&mut state, &mut c);
+        assert_eq!(nombres(&state), ["Interno"], "conserva el nombre interno");
+    }
+
+    #[test]
+    fn el_nombre_sugerido_sale_del_archivo() {
+        assert_eq!(file_stem("Mi grulla.origami").as_deref(), Some("Mi grulla"));
+        assert_eq!(file_stem("sin_extension").as_deref(), Some("sin_extension"));
+        assert_eq!(file_stem("  .fold"), None);
+        assert_eq!(file_stem("a.b.c.cp").as_deref(), Some("a.b.c"));
+        assert_eq!(file_stem(&format!("{}.cp", "x".repeat(300))).unwrap().chars().count(), 120);
+    }
+
+    #[test]
+    fn sin_archivos_no_pasa_nada() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        state.import_files(Vec::new(), &mut c);
+        assert!(state.notices().is_empty() && c.drain().is_empty());
+    }
+
+    #[test]
+    fn importar_pide_una_vez_el_selector() {
+        let mut state = ProjectsScreenRes::default();
+        assert!(!state.take_import_request());
+        state.request_import_dialog();
+        assert!(state.take_import_request());
+        assert!(!state.take_import_request(), "se atiende una sola vez");
+    }
+
+    /// Si el guardado del contenido falla DESPUÉS de crear el proyecto, el proyecto
+    /// vacío no se queda en la lista: un import fallido no crea nada.
+    #[test]
+    fn si_falla_el_guardado_del_import_no_queda_un_proyecto_vacio() {
+        use project_store::{Fault, Op};
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        state.import_files(vec![archivo("patron.fold", FOLD_CUADRADO.as_bytes())], &mut c);
+        // El proyecto ya se creó (el almacén en memoria contesta al instante); antes de
+        // que el estado vea `Created` y pida el `Save`, el disco se llena.
+        c.inline_store().unwrap().vfs().inject(Op::Write, "project.origami", Fault::Quota, None);
+        pump(&mut state, &mut c);
+        c.inline_store().unwrap().vfs().clear_faults();
+        listed(&mut state, &mut c);
+        assert!(
+            state.cards(UtcMillis(0)).is_empty(),
+            "queda un proyecto vacio: {:?}",
+            nombres(&state)
+        );
+        let errores: Vec<_> = state.notices().iter().filter(|n| n.level == Level::Error).collect();
+        assert_eq!(errores.len(), 1);
+        assert!(errores[0].text.contains("patron.fold"));
     }
 }

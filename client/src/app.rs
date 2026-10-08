@@ -512,6 +512,10 @@ impl Plugin for ClientPlugin {
         // Solo la web, hasta que llegue su almacén de proyectos (F5): el navegador
         // sigue con el autoguardado de `localStorage` y su recuperación al arrancar.
         // En escritorio el autoguardado es el del proyecto (`project_session`).
+        // Importar desde la pantalla de proyectos abre un selector de archivos (solo
+        // escritorio: la web aún no tiene pantalla de proyectos).
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(Update, file_io::projects_import_dialog.in_set(ScreenSet::Projects));
         #[cfg(target_arch = "wasm32")]
         app.init_resource::<file_io::RecoveryRes>()
             .add_systems(Startup, file_io::check_recovery_on_startup)
