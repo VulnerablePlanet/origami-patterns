@@ -18,6 +18,7 @@
 use crate::clock::{Clock, ManualClock, UtcMillis};
 use crate::error::StoreError;
 use crate::id::{IdSource, ProjectId, RandomIdsForTests};
+use crate::locks::{Locks, MemLocks};
 use crate::meta::{Health, ProjectMeta};
 use crate::store::{DirStore, META_FILE, PROJECT_FILE, THUMB_FILE};
 use crate::thumb::ThumbPolicy;
@@ -606,6 +607,79 @@ pub async fn thumbnails_respect_the_size_caps<V: Vfs>(vfs: V) {
     assert_eq!(store.thumbnail(m.id).await, Ok(None));
 }
 
+// ------------------------------------------------------------- F2: bloqueo
+
+/// PS-LOCK-3 (T7.3): `list_with_locks` marca los proyectos abiertos por OTRA
+/// instancia; `list`, `export` y `save` no toman ni exigen el bloqueo.
+pub async fn list_marks_locked_projects_without_taking_the_lock<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let a = store.create(None).await.unwrap();
+    let b = store.create(None).await.unwrap();
+    let ventana_a = MemLocks::new("ventana A");
+    let ventana_b = ventana_a.peer("ventana B");
+    ventana_a.acquire(a.id).await.unwrap();
+
+    let flags = |listed: Vec<crate::meta::ListedProject>| {
+        let mut f: Vec<(ProjectId, bool)> =
+            listed.iter().map(|p| (p.meta.id, p.locked_elsewhere)).collect();
+        f.sort();
+        f
+    };
+    let mut esperado_b = vec![(a.id, true), (b.id, false)];
+    esperado_b.sort();
+    assert_eq!(flags(store.list_with_locks(&ventana_b).await.unwrap()), esperado_b);
+    // Quien lo tiene no lo ve «ocupado»: es suyo.
+    let mut esperado_a = vec![(a.id, false), (b.id, false)];
+    esperado_a.sort();
+    assert_eq!(flags(store.list_with_locks(&ventana_a).await.unwrap()), esperado_a);
+    // `list` a secas no consulta bloqueos.
+    assert!(store.list().await.unwrap().iter().all(|p| !p.locked_elsewhere));
+
+    // Mirar no tomó nada: el proyecto libre sigue libre para quien lo pida.
+    assert!(!ventana_a.is_locked_elsewhere(b.id).await);
+    // `export` y `save` funcionan con el proyecto bloqueado por otro y no lo tocan.
+    store.export(a.id).await.unwrap();
+    store.save(a.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+    assert!(ventana_b.is_locked_elsewhere(a.id).await, "A sigue siendo el titular");
+    ventana_a.release(a.id).await;
+    ventana_b.acquire(a.id).await.unwrap();
+}
+
+/// PS-LOCK-2 (T7.4): A y B abren el mismo proyecto («Abrir igualmente»), A
+/// guarda y B recibe `Conflict` SIN que se escriba nada; B puede conservar los
+/// dos trabajos («copia») o sobrescribir con `expected: None`.
+pub async fn optimistic_concurrency_end_to_end<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let m = store.create(Some("Grulla")).await.unwrap();
+    let abierto_a = store.open(m.id).await.unwrap();
+    let abierto_b = store.open(m.id).await.unwrap();
+    assert_eq!(abierto_a.fingerprint, abierto_b.fingerprint);
+
+    // A guarda primero.
+    let doc_a = random_document(1, 3);
+    let guardado_a = store
+        .save(m.id, &doc_a, None, Some(abierto_a.fingerprint), ThumbPolicy::Skip)
+        .await
+        .unwrap();
+    let en_disco = store.export(m.id).await.unwrap();
+
+    // B, con la huella VIEJA, choca. Nada se escribe.
+    let doc_b = random_document(2, 5);
+    let r = store.save(m.id, &doc_b, None, Some(abierto_b.fingerprint), ThumbPolicy::Skip).await;
+    assert_eq!(r, Err(StoreError::Conflict { current: guardado_a.fingerprint }));
+    assert_eq!(store.export(m.id).await.unwrap(), en_disco, "el conflicto no escribió");
+
+    // «Guardar como copia»: ni A ni B pierden nada.
+    let copia = store.create(Some("Grulla (copia)")).await.unwrap();
+    store.save(copia.id, &doc_b, None, None, ThumbPolicy::Skip).await.unwrap();
+    assert_eq!(store.open(m.id).await.unwrap().file.document, doc_a);
+    assert_eq!(store.open(copia.id).await.unwrap().file.document, doc_b);
+
+    // «Sobrescribir»: `expected: None` no comprueba y gana B.
+    store.save(m.id, &doc_b, None, None, ThumbPolicy::Skip).await.unwrap();
+    assert_eq!(store.open(m.id).await.unwrap().file.document, doc_b);
+}
+
 // ----------------------------------------------------------------- todo
 
 /// Todos los escenarios, cada uno con un `Vfs` nuevo de `make`.
@@ -631,4 +705,6 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     import_of_invalid_files_leaves_no_residue(make()).await;
     import_over_the_limit_is_too_large(make()).await;
     thumbnails_respect_the_size_caps(make()).await;
+    list_marks_locked_projects_without_taking_the_lock(make()).await;
+    optimistic_concurrency_end_to_end(make()).await;
 }

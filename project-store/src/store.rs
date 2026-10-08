@@ -23,6 +23,7 @@ use crate::clock::{Clock, UtcMillis};
 use crate::error::StoreError;
 use crate::fingerprint::Fingerprint;
 use crate::id::{IdSource, ProjectId};
+use crate::locks::Locks;
 use crate::meta::{Health, ListedProject, ProjectMeta, ProjectName};
 use crate::thumb::{render_png, Thumb, ThumbPolicy};
 use crate::vfs::Vfs;
@@ -292,6 +293,19 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         listed.sort_by(|a, b| {
             b.meta.modified_at.cmp(&a.meta.modified_at).then_with(|| a.meta.id.cmp(&b.meta.id))
         });
+        Ok(listed)
+    }
+
+    /// Como `list`, pero marca `locked_elsewhere` en los proyectos que OTRA
+    /// instancia tiene abiertos para editar. Solo MIRA los bloqueos.
+    pub async fn list_with_locks<L: Locks>(
+        &self,
+        locks: &L,
+    ) -> Result<Vec<ListedProject>, StoreError> {
+        let mut listed = self.list().await?;
+        for p in &mut listed {
+            p.locked_elsewhere = locks.is_locked_elsewhere(p.meta.id).await;
+        }
         Ok(listed)
     }
 

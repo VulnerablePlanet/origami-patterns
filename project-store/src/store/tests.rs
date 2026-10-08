@@ -53,6 +53,8 @@ contract_tests!(
     import_of_invalid_files_leaves_no_residue,
     import_over_the_limit_is_too_large,
     thumbnails_respect_the_size_caps,
+    list_marks_locked_projects_without_taking_the_lock,
+    optimistic_concurrency_end_to_end,
 );
 
 // ------------------------------------------------ solo con MemVfs: lecturas

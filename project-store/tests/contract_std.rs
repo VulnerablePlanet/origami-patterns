@@ -50,6 +50,8 @@ contract_tests!(
     import_of_invalid_files_leaves_no_residue,
     import_over_the_limit_is_too_large,
     thumbnails_respect_the_size_caps,
+    list_marks_locked_projects_without_taking_the_lock,
+    optimistic_concurrency_end_to_end,
 );
 
 #[test]
@@ -92,5 +94,38 @@ fn orphan_tmp_files_are_swept_by_init_and_save() {
         std::fs::write(proyecto.join("meta.json.2-0.tmp"), b"{").unwrap();
         store.save(meta.id, &opened.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
         assert!(!proyecto.join("meta.json.2-0.tmp").exists(), "save también barre");
+    });
+}
+
+/// PS-LOCK-3 sobre disco: la insignia sale del bloqueo REAL del sistema
+/// operativo, y mirar la lista no toma el bloqueo.
+#[test]
+fn list_with_locks_sees_the_real_os_lock() {
+    use project_store::{FileLocks, LockHolder, Locks, UtcMillis};
+    let dir = tempfile::tempdir().unwrap();
+    let store = DirStore::new(
+        StdVfs::new(dir.path()),
+        ManualClock::new(1_800_000_000_000),
+        RandomIdsForTests::new(9),
+    );
+    let holder = |pid| LockHolder { pid, instance_id: format!("i{pid}"), started_at: UtcMillis(1) };
+    let ventana_a = FileLocks::new(dir.path(), holder(1));
+    let ventana_b = FileLocks::new(dir.path(), holder(2));
+    run(async {
+        store.init().await.unwrap();
+        let a = store.create(None).await.unwrap();
+        let b = store.create(None).await.unwrap();
+        ventana_a.acquire(a.id).await.unwrap();
+
+        let vistos = store.list_with_locks(&ventana_b).await.unwrap();
+        assert!(vistos.iter().find(|p| p.meta.id == a.id).unwrap().locked_elsewhere);
+        assert!(!vistos.iter().find(|p| p.meta.id == b.id).unwrap().locked_elsewhere);
+        // No se tomó nada: A sigue de titular, y B (libre) lo puede tomar B.
+        assert!(ventana_b.acquire(a.id).await.is_err());
+        ventana_b.acquire(b.id).await.unwrap();
+        // `save` y `export` funcionan con el proyecto bloqueado por otro.
+        store.export(a.id).await.unwrap();
+        let abierto = store.open(a.id).await.unwrap();
+        store.save(a.id, &abierto.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
     });
 }

@@ -20,8 +20,11 @@ pub mod clock;
 #[cfg(any(test, feature = "contract"))]
 pub mod contract;
 pub mod error;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file_locks;
 pub mod fingerprint;
 pub mod id;
+pub mod locks;
 pub mod mem_vfs;
 pub mod meta;
 #[cfg(not(target_arch = "wasm32"))]
@@ -33,8 +36,11 @@ pub mod vpath;
 
 pub use clock::{Clock, ManualClock, UtcMillis};
 pub use error::{StoreError, VfsError};
+#[cfg(not(target_arch = "wasm32"))]
+pub use file_locks::{FileLocks, LockHolder};
 pub use fingerprint::Fingerprint;
 pub use id::{IdSource, ProjectId, RandomIdsForTests};
+pub use locks::{Locks, MemLocks};
 pub use mem_vfs::{Fault, MemVfs, Op};
 pub use meta::{Health, ListedProject, ProjectMeta, ProjectName};
 #[cfg(not(target_arch = "wasm32"))]
