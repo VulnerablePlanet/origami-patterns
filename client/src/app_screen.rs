@@ -1072,13 +1072,13 @@ mod tests {
         assert_eq!(bytes, en_el_almacen, "byte a byte lo que hay guardado");
     }
 
-    /// Si el guardado forzado falla, no se entrega un archivo viejo como si fuera
-    /// lo actual: se avisa.
+    /// W2: si el guardado forzado falla, «Exportar .origami» entrega IGUAL lo que
+    /// hay en pantalla (desde memoria): justo cuando el disco falla es cuando hace falta.
     #[test]
-    fn exportar_con_el_guardado_fallido_no_entrega_nada_y_avisa() {
+    fn exportar_con_el_guardado_fallido_entrega_la_version_en_memoria() {
         let mut app = app_editando();
         app.init_resource::<ExportReadyRes>();
-        let (_a, _) = editando_a(&mut app);
+        let (_a, editado) = editando_a(&mut app);
         almacen(&mut app).inline_store().unwrap().vfs().inject(
             Op::Write,
             "project.origami",
@@ -1087,9 +1087,10 @@ mod tests {
         );
         app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::ExportProject);
         avanzar(&mut app, 20);
-        assert!(app.world().resource::<ExportReadyRes>().0.is_none());
-        let aviso = app.world().resource::<FileStatusRes>().0.clone().unwrap_or_default();
-        assert!(aviso.contains("No se pudo guardar"), "{aviso}");
+        let listo = app.world().resource::<ExportReadyRes>().0.clone().expect("entrega el archivo");
+        let texto = std::str::from_utf8(&listo.bytes).unwrap();
+        let archivo = formats::project::load_project(texto).unwrap();
+        assert_eq!(archivo.document, editado, "es la version de la pantalla, no la del disco");
     }
 
     /// Sin proyecto abierto no hay nada que exportar y se dice.

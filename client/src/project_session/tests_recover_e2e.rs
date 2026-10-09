@@ -178,3 +178,24 @@ fn exportar_mi_version_entrega_un_origami_con_lo_de_la_pantalla() {
     let file = formats::project::load_project(std::str::from_utf8(&ready.bytes).unwrap()).unwrap();
     assert_eq!(file.document, mia, "MI versión, no la del disco");
 }
+
+#[test]
+fn restaurar_desde_el_banner_saca_el_proyecto_de_la_papelera_y_guarda_lo_mio() {
+    let (mut app, id) = app_con_proyecto(true);
+    let mut mia = EditorDocument::default();
+    crease(&mut mia, (0.1, 0.1), (0.9, 0.9));
+    pone_documento(&mut app, &mia);
+    block_on(store_of(&app).trash(id)).unwrap().unwrap();
+    frame(&mut app, AUTOSAVE_PERIOD_SECS + 1.0);
+    frame(&mut app, 0.0);
+    assert_eq!(session(&app).problem(), Some(&SaveProblem::InTrash));
+    app.world_mut().resource_mut::<ProjectSessionRes>().apply_banner(BannerAction::Restore);
+    for _ in 0..6 {
+        frame(&mut app, 0.016);
+    }
+    assert_eq!(session(&app).problem(), None);
+    let meta = block_on(store_of(&app).open(id)).unwrap().unwrap().meta;
+    assert_eq!(meta.trashed_at, None, "ya no esta en la papelera");
+    let en_disco = block_on(store_of(&app).open(id)).unwrap().unwrap();
+    assert_eq!(en_disco.file.document, mia, "y lo guardado es MI version");
+}

@@ -28,6 +28,8 @@ pub enum BannerAction {
     Overwrite,
     /// Conflicto o papelera: sacar a un archivo MI versión (la de la pantalla).
     ExportMine,
+    /// Papelera: sacar el proyecto de la papelera y reintentar el guardado.
+    Restore,
     /// Quitar un aviso informativo.
     Dismiss,
 }
@@ -43,6 +45,7 @@ impl BannerAction {
             BannerAction::Overwrite => "Sobrescribir",
             BannerAction::ExportMine => "Exportar",
             BannerAction::Dismiss => "Entendido",
+            BannerAction::Restore => "Restaurar",
         }
     }
 }
@@ -90,6 +93,10 @@ pub(super) struct RecoverState {
     pub(super) followups: Vec<StoreRequest>,
     /// Se pidió exportar MI versión (la de la pantalla).
     pub(super) export_mine: bool,
+    /// Se pidió «Restaurar» de la papelera (falta enviar la petición).
+    pub(super) restore_wanted: bool,
+    /// La petición de restaurar ya enviada, a la espera de respuesta.
+    pub(super) restore_req: Option<ReqId>,
 }
 
 /// El nombre de la copia: «<nombre> (copia)», recortado para no pasar de 120.
@@ -165,6 +172,14 @@ impl ProjectSessionRes {
                      sigue aquí, en memoria."
                 ),
                 warning: true,
+                actions: vec![BannerAction::Restore, BannerAction::ExportMine],
+            }),
+            Some(SaveProblem::Failed(why)) => Some(Banner {
+                text: format!(
+                    "{lead}No se pudo guardar tu trabajo: {why} Tu versión sigue aquí, en \
+                     memoria, y se reintentará. Si el problema continúa, sácala a un archivo."
+                ),
+                warning: true,
                 actions: vec![BannerAction::ExportMine],
             }),
             _ => r.notice.as_ref().map(|n| Banner {
@@ -209,6 +224,13 @@ impl ProjectSessionRes {
             }
             BannerAction::ExportMine => self.recover.export_mine = true,
             BannerAction::Dismiss => self.recover.notice = None,
+            BannerAction::Restore => {
+                if self.problem == Some(SaveProblem::InTrash) && self.recover.restore_req.is_none()
+                {
+                    self.recover.notice = None;
+                    self.recover.restore_wanted = true;
+                }
+            }
         }
     }
 
@@ -266,6 +288,43 @@ impl ProjectSessionRes {
             return None;
         }
         Some(formats::project::save_project(&self.name, document, view).into_bytes())
+    }
+
+    /// W2: la petición de «Restaurar» pendiente de enviar (y de anotar con
+    /// [`Self::attach_restore`]).
+    pub fn restore_step(&mut self) -> Option<StoreRequest> {
+        if !self.recover.restore_wanted {
+            return None;
+        }
+        self.recover.restore_wanted = false;
+        match (self.id, &self.problem) {
+            (Some(id), Some(SaveProblem::InTrash)) => Some(StoreRequest::Restore { id }),
+            _ => None,
+        }
+    }
+
+    pub fn attach_restore(&mut self, req: ReqId) {
+        self.recover.restore_req = Some(req);
+    }
+
+    /// La respuesta a «Restaurar». Restaurado, el problema se va y el guardado se
+    /// reintenta YA (no tras otro periodo entero). `true` si era suya.
+    pub(super) fn on_restore_reply(&mut self, reply: &StoreEnvelope) -> bool {
+        if self.recover.restore_req != Some(reply.id) {
+            return false;
+        }
+        self.recover.restore_req = None;
+        match &reply.result {
+            Ok(StoreReply::Restored(_)) => {
+                self.problem = None;
+                self.elapsed = AUTOSAVE_PERIOD_SECS;
+            }
+            Ok(_) => self.recover.notice = Some("No se pudo restaurar el proyecto.".into()),
+            Err(e) => {
+                self.recover.notice = Some(format!("No se pudo restaurar el proyecto: {e}"));
+            }
+        }
+        true
     }
 
     fn copy_failed(&mut self, why: impl std::fmt::Display) {

@@ -151,23 +151,90 @@ fn un_conflicto_ofrece_copia_sobrescribir_y_exportar() {
 }
 
 #[test]
-fn un_proyecto_en_la_papelera_solo_ofrece_exportar_lo_propio() {
+fn un_proyecto_en_la_papelera_ofrece_restaurar_y_exportar_lo_propio() {
     let mut s = sesion(true);
     s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None);
     s.attach(ReqId(1));
     s.on_reply(&envelope(1, Err(StoreError::InTrash)));
     let b = s.banner().expect("banner");
     assert!(b.text.contains("papelera"), "{}", b.text);
-    assert_eq!(b.actions, vec![BannerAction::ExportMine]);
+    assert_eq!(b.actions, vec![BannerAction::Restore, BannerAction::ExportMine]);
 }
 
+/// W2: un fallo de disco, cuota o «ya no existe» NO deja al usuario sin salida:
+/// el banner le ofrece sacar SU versión (la de memoria) a un archivo.
 #[test]
-fn un_fallo_de_disco_no_saca_banner_lo_cuenta_el_indicador() {
+fn un_fallo_de_guardado_ofrece_exportar_lo_propio_desde_memoria() {
+    for fallo in
+        [StoreError::Io("disco lleno".into()), StoreError::QuotaExceeded, StoreError::NotFound]
+    {
+        let mut s = sesion(true);
+        let doc = editado();
+        s.tick(AUTOSAVE_PERIOD_SECS, &doc, None);
+        s.attach(ReqId(1));
+        s.on_reply(&envelope(1, Err(fallo.clone())));
+        let b = s.banner().expect("hay banner con el fallo");
+        assert!(b.warning, "{fallo:?}");
+        assert!(b.text.contains("memoria"), "{}", b.text);
+        assert_eq!(b.actions, vec![BannerAction::ExportMine], "{fallo:?}");
+        s.apply_banner(BannerAction::ExportMine);
+        let bytes = s.take_memory_export(&doc, None).expect("bytes");
+        let file = formats::project::load_project(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(file.document, doc);
+    }
+}
+
+// ---- Restaurar de la papelera (W2) ----
+
+fn en_papelera() -> ProjectSessionRes {
     let mut s = sesion(true);
     s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None);
     s.attach(ReqId(1));
-    s.on_reply(&envelope(1, Err(StoreError::Io("disco lleno".into()))));
-    assert_eq!(s.banner(), None);
+    s.on_reply(&envelope(1, Err(StoreError::InTrash)));
+    assert_eq!(s.problem(), Some(&SaveProblem::InTrash));
+    s
+}
+
+#[test]
+fn restaurar_pide_sacarlo_de_la_papelera_y_al_confirmarse_reintenta_el_guardado() {
+    let mut s = en_papelera();
+    assert_eq!(s.restore_step(), None, "nadie lo pidió");
+    s.apply_banner(BannerAction::Restore);
+    assert_eq!(s.restore_step(), Some(StoreRequest::Restore { id: pid(1) }));
+    s.attach_restore(ReqId(30));
+    assert_eq!(s.restore_step(), None, "una sola petición");
+    assert_eq!(s.problem(), Some(&SaveProblem::InTrash), "hasta que responda sigue igual");
+    assert!(s.on_reply(&envelope(30, Ok(StoreReply::Restored(meta_de(pid(1), "Grulla"))))));
+    assert_eq!(s.problem(), None);
+    // El guardado se reintenta ya, sin esperar otro periodo entero.
+    let Some(StoreRequest::Save { id, document, .. }) = s.tick(0.0, &editado(), None) else {
+        panic!("debio reintentar el guardado")
+    };
+    assert_eq!(id, pid(1));
+    assert_eq!(*document, editado());
+}
+
+#[test]
+fn si_restaurar_falla_sigue_en_la_papelera_y_lo_dice() {
+    let mut s = en_papelera();
+    s.apply_banner(BannerAction::Restore);
+    s.restore_step();
+    s.attach_restore(ReqId(30));
+    assert!(s.on_reply(&envelope(30, Err(StoreError::NotFound))));
+    assert_eq!(s.problem(), Some(&SaveProblem::InTrash));
+    let b = s.banner().expect("banner");
+    assert!(b.text.contains("No se pudo restaurar"), "{}", b.text);
+    assert_eq!(b.actions, vec![BannerAction::Restore, BannerAction::ExportMine]);
+}
+
+#[test]
+fn restaurar_solo_vale_con_el_proyecto_en_la_papelera() {
+    let mut s = con_conflicto();
+    s.apply_banner(BannerAction::Restore);
+    assert_eq!(s.restore_step(), None);
+    let mut sano = sesion(true);
+    sano.apply_banner(BannerAction::Restore);
+    assert_eq!(sano.restore_step(), None);
 }
 
 /// Política de miniatura de «Sobrescribir» (T17.2): es un guardado A MITAD DE SESIÓN,
@@ -411,6 +478,48 @@ mod pintado {
         for esperado in ["cambió en otra ventana", "Guardar como copia", "Sobrescribir", "Exportar"]
         {
             assert!(contiene(&t, esperado), "falta «{esperado}»: {t:?}");
+        }
+    }
+}
+
+mod pintado_w2 {
+    use super::*;
+    use bevy_egui::egui;
+
+    fn textos(banner: &Banner) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 700.0));
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            let full = ctx.run(input, |ctx| {
+                super::super::recover::paint_banner(ctx, banner);
+            });
+            out.clear();
+            full.shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        }
+        out
+    }
+
+    #[test]
+    fn el_banner_de_fallo_enseña_exportar_y_el_de_papelera_restaurar() {
+        let mut s = sesion(true);
+        s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None);
+        s.attach(ReqId(1));
+        s.on_reply(&envelope(1, Err(StoreError::QuotaExceeded)));
+        let t = textos(&s.banner().unwrap());
+        assert!(t.iter().any(|x| x == "Exportar"), "{t:?}");
+        assert!(t.iter().any(|x| x.contains("No se pudo guardar tu trabajo")), "{t:?}");
+        let t = textos(&super::en_papelera().banner().unwrap());
+        for esperado in ["Restaurar", "Exportar"] {
+            assert!(t.iter().any(|x| x == esperado), "falta «{esperado}»: {t:?}");
         }
     }
 }

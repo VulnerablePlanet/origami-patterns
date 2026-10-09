@@ -368,6 +368,9 @@ impl ProjectSessionRes {
         if self.on_rename_reply(reply) {
             return true;
         }
+        if self.recover.restore_req.is_some() && self.on_restore_reply(reply) {
+            return true;
+        }
         if self.recover.copy != recover::CopyPhase::Idle && self.on_copy_reply(reply) {
             return true;
         }
@@ -389,6 +392,8 @@ impl ProjectSessionRes {
         let flight = self.in_flight.take().expect("comprobado arriba");
         let for_leave = flight.for_leave;
         let for_export = flight.for_export;
+        // Si el guardado previo al export falla, se entrega la versión de MEMORIA.
+        let memory = for_export.then(|| (flight.document.clone(), flight.view));
         match &reply.result {
             Ok(StoreReply::Saved(saved)) => {
                 self.fingerprint = Some(saved.fingerprint);
@@ -407,12 +412,17 @@ impl ProjectSessionRes {
         if for_export {
             match &self.problem {
                 None => self.export = ExportPhase::Wanted,
-                Some(problem) => {
+                Some(_) => {
+                    // Justo cuando el guardado falla es cuando el usuario necesita
+                    // sacar su trabajo: se entrega lo de la pantalla, no lo del disco.
                     self.export = ExportPhase::Idle;
-                    self.export_result = Some(Err(format!(
-                        "No se pudo guardar el proyecto antes de exportarlo: {}",
-                        problem.describe()
-                    )));
+                    self.export_result = Some(match memory {
+                        Some((document, view)) => {
+                            Ok(formats::project::save_project(&self.name, &document, view)
+                                .into_bytes())
+                        }
+                        None => Err("No se pudo guardar el proyecto antes de exportarlo.".into()),
+                    });
                 }
             }
         }
@@ -1001,6 +1011,10 @@ pub fn project_recovery_driver(
 ) {
     let view = view_prefs(&view);
     if let Some(mut client) = client {
+        if let Some(request) = session.restore_step() {
+            let req = client.submit(request);
+            session.attach_restore(req);
+        }
         if let Some(request) = session.copy_step(&document.0, view) {
             let req = client.submit(request);
             session.attach_copy(req);
@@ -2739,18 +2753,31 @@ mod export_tests {
         assert!(matches!(s.export_step(&doc, None), Some(StoreRequest::Export { .. })));
     }
 
-    /// Si el guardado forzado falla NO se exporta lo antiguo como si fuera lo actual.
+    /// W2: si el guardado forzado falla NO se exporta lo antiguo del disco, pero
+    /// tampoco se deja al usuario sin salida: se entrega SU versión, la de memoria.
     #[test]
-    fn si_el_guardado_forzado_falla_no_se_exporta_y_se_dice_por_que() {
-        let mut s = sesion(true);
-        let doc = editado();
-        s.request_export();
-        let Some(StoreRequest::Save { .. }) = s.export_step(&doc, None) else { panic!("Save") };
-        s.attach(ReqId(7));
-        s.on_reply(&envelope(7, Err(StoreError::QuotaExceeded)));
-        let Some(Err(motivo)) = s.take_export_result() else { panic!("debio fallar") };
-        assert!(motivo.contains("guardar"), "{motivo}");
-        assert_eq!(s.export_step(&doc, None), None, "no se pide el export");
+    fn si_el_guardado_forzado_falla_se_exporta_la_version_en_memoria() {
+        for fallo in [
+            StoreError::QuotaExceeded,
+            StoreError::NotFound,
+            StoreError::Io("disco lleno".into()),
+            StoreError::InTrash,
+            StoreError::Conflict { current: Fingerprint::of(b"otra ventana") },
+        ] {
+            let mut s = sesion(true);
+            let doc = editado();
+            s.request_export();
+            let Some(StoreRequest::Save { .. }) = s.export_step(&doc, None) else { panic!("Save") };
+            s.attach(ReqId(7));
+            s.on_reply(&envelope(7, Err(fallo.clone())));
+            let Some(Ok(bytes)) = s.take_export_result() else {
+                panic!("debio exportar: {fallo:?}")
+            };
+            let file =
+                formats::project::load_project(std::str::from_utf8(&bytes).unwrap()).unwrap();
+            assert_eq!(file.document, doc, "{fallo:?}: la version de la pantalla");
+            assert_eq!(s.export_step(&doc, None), None, "no se pide el export al disco");
+        }
     }
 
     #[test]
