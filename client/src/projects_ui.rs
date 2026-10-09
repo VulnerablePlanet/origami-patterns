@@ -48,6 +48,8 @@ pub struct PendingOpen {
     pub view: Option<ViewPrefs>,
     /// Lo que el editor debe decir al llegar (p. ej. «solo lectura»).
     pub message: Option<String>,
+    /// Recién creado con «+ Nuevo proyecto»: el nombre entra en edición en línea.
+    pub rename_on_open: bool,
 }
 
 /// El documento recién abierto, a la espera de que la transición de pantalla lo
@@ -311,6 +313,8 @@ pub struct ProjectsScreenRes {
     import_requested: bool,
     /// El resumen de la última importación terminada (lo recoge quien no pinta los avisos).
     import_report: Option<String>,
+    /// El proyecto recién creado con «+ Nuevo proyecto», hasta que se entra en él.
+    just_created: Option<ProjectId>,
     /// Avisos no modales con «Deshacer».
     pub toasts: crate::toasts::ToastsRes,
     view: ListView,
@@ -355,6 +359,7 @@ impl Default for ProjectsScreenRes {
             next_batch: 1,
             import_requested: false,
             import_report: None,
+            just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
             view: ListView::Projects,
             confirm: None,
@@ -680,6 +685,7 @@ impl ProjectsScreenRes {
     }
 
     fn fail(&mut self, summary: &str, error: &StoreError) {
+        self.just_created = None;
         self.flow = Flow::Idle;
         self.push_failure(summary, error);
     }
@@ -714,6 +720,7 @@ impl ProjectsScreenRes {
             (Tag::Prefs | Tag::SetSort, _) => {}
             (Tag::Create, Ok(StoreReply::Created(meta))) => {
                 self.highlight = Some(meta.id);
+                self.just_created = Some(meta.id);
                 self.begin_open(meta.id, client);
             }
             (Tag::Create, Err(e)) => self.fail("No se pudo crear el proyecto.", e),
@@ -748,6 +755,7 @@ impl ProjectsScreenRes {
                     document: opened.file.document.clone(),
                     view: opened.file.view,
                     message,
+                    rename_on_open: self.just_created.take() == Some(id),
                 });
             }
             (Tag::Open { id, writable }, Err(e)) => {
@@ -1352,7 +1360,8 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     use crate::history::{History, DEFAULT_CAPACITY};
     use crate::project_session::ProjectSessionRes;
 
-    let PendingOpen { id, name, writable, fingerprint, document, view, message } = opened;
+    let PendingOpen { id, name, writable, fingerprint, document, view, message, rename_on_open } =
+        opened;
     world.resource_mut::<EditorHistoryRes>().0 = History::new(document.clone(), DEFAULT_CAPACITY);
     world.resource_mut::<EditorViewRes>().0 = Some(editor_view_for(view, &document));
     // «Lo guardado» incluye la vista con la que se abre (la del proyecto o el
@@ -1364,6 +1373,10 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     *world.resource_mut::<ProjectSessionRes>() =
         ProjectSessionRes::begin(id, writable, fingerprint, document.clone(), adopted_view)
             .named(name);
+    if rename_on_open && writable {
+        // «+ Nuevo proyecto»: el nombre queda en edición; Escape conserva «Sin título N».
+        world.resource_mut::<ProjectSessionRes>().begin_rename();
+    }
     world.resource_mut::<EditorDocumentRes>().0 = document;
     world.resource_mut::<FileStatusRes>().0 = message;
 }
@@ -1630,6 +1643,21 @@ mod tests {
         assert!(state.open_project(id, &mut c));
         let open = pump(&mut state, &mut c).expect("abre");
         assert_eq!((open.id, open.name.as_str(), open.writable), (id, "Grulla", true));
+    }
+
+    /// PM-NEW-1 (S1): un proyecto recién CREADO se entrega pidiendo poner el
+    /// nombre en edición; uno existente, no.
+    #[test]
+    fn solo_el_proyecto_recien_creado_pide_editar_su_nombre() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        assert!(state.new_project(0.0, &mut c));
+        let nuevo = pump(&mut state, &mut c).expect("entra al nuevo");
+        assert!(nuevo.rename_on_open, "el nombre queda en edicion");
+        let id = existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        assert!(state.open_project(id, &mut c));
+        let abierto = pump(&mut state, &mut c).expect("abre");
+        assert!(!abierto.rename_on_open, "abrir uno existente no renombra");
     }
 
     #[test]

@@ -1224,4 +1224,44 @@ mod tests {
         app.update();
         assert!(!app.world().resource::<DropRes>().hovering());
     }
+
+    // ---- S1: el nombre del proyecto nuevo queda en edicion (PM-NEW-1) ----
+
+    #[test]
+    fn un_proyecto_nuevo_entra_con_el_nombre_en_edicion_y_escape_conserva_sin_titulo() {
+        use crate::project_session::ProjectSessionRes;
+        let mut app = app_en_proyectos();
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        {
+            let s = app.world().resource::<ProjectSessionRes>();
+            assert!(s.is_renaming(), "el nombre esta en edicion");
+            assert_eq!(s.rename_text(), Some("Sin título 1"));
+        }
+        app.world_mut().resource_mut::<ProjectSessionRes>().cancel_rename();
+        let s = app.world().resource::<ProjectSessionRes>();
+        assert!(!s.is_renaming());
+        assert_eq!(s.name(), "Sin título 1", "Escape conserva el nombre por defecto");
+    }
+
+    #[test]
+    fn abrir_un_proyecto_existente_no_pone_el_nombre_en_edicion() {
+        use crate::project_session::ProjectSessionRes;
+        let mut app = app_en_proyectos();
+        let a = {
+            let mut c = almacen(&mut app);
+            c.submit(StoreRequest::Create { name: Some("Grulla".into()) });
+            c.drain()
+                .into_iter()
+                .find_map(|e| match e.result {
+                    Ok(StoreReply::Created(m)) => Some(m.id),
+                    _ => None,
+                })
+                .expect("Created")
+        };
+        app.update();
+        pedir(&mut app, Intent::Open(a));
+        hasta_el_editor(&mut app);
+        assert!(!app.world().resource::<ProjectSessionRes>().is_renaming());
+    }
 }
