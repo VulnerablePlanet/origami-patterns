@@ -91,3 +91,31 @@ fn moves_between_two_real_folders_skipping_what_another_process_holds() {
         assert!(!origen.path().join("session.json").exists(), "el archivo propio que viajó");
     });
 }
+
+/// S2 con carpetas reales: un proyecto que cambió en el origen tras la copia NO se borra.
+#[test]
+fn does_not_delete_a_project_edited_in_the_source_after_copying() {
+    let origen = tempfile::tempdir().unwrap();
+    let destino = tempfile::tempdir().unwrap();
+    let src = store(origen.path(), 5);
+    let dst = store(destino.path(), 6);
+    let yo = FileLocks::new(origen.path(), holder(333));
+    run(async {
+        src.init().await.unwrap();
+        let a = src.create(Some("Grulla")).await.unwrap().id;
+        let b = src.create(Some("Rana")).await.unwrap().id;
+        src.save(a, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+        src.save(b, &random_document(3, 5), None, None, ThumbPolicy::Skip).await.unwrap();
+        let informe = relocate(src.vfs(), dst.vfs(), &yo).await.unwrap();
+        assert!(informe.succeeded(), "{informe:?}");
+        // Otra instancia que sigue apuntando a la carpeta vieja edita `a` despues.
+        src.save(a, &random_document(7, 2), None, None, ThumbPolicy::Skip).await.unwrap();
+        let borrado = delete_old_copy(src.vfs(), &informe, Confirmed::by_explicit_user_action())
+            .await
+            .unwrap();
+        assert_eq!(borrado.kept_changed, vec![a]);
+        assert_eq!(borrado.removed_projects, vec![b]);
+        assert!(origen.path().join(a.as_dir_name()).join("project.origami").is_file());
+        assert!(!origen.path().join(b.as_dir_name()).exists());
+    });
+}

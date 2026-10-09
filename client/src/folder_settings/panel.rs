@@ -3,7 +3,7 @@
 //! lo ejecuta es `FolderSettingsRes::apply`, sin egui por medio.
 
 use bevy_egui::egui;
-use project_store::relocate::RelocateReport;
+use project_store::relocate::{DeleteReport, RelocateReport};
 use project_store::root::PathWarning;
 
 use super::{DeleteStage, Done, FolderSettingsRes, FolderState, Work};
@@ -82,6 +82,21 @@ pub fn report_lines(report: &RelocateReport) -> Vec<String> {
     lines
 }
 
+/// Las líneas que cuentan lo que NO se borró de la copia antigua porque el original
+/// cambió después de copiarlo (S2). Vacío si se borró todo lo que tocaba.
+pub fn delete_lines(deleted: &DeleteReport) -> Vec<String> {
+    match deleted.kept_changed.len() {
+        0 => Vec::new(),
+        1 => vec!["1 proyecto cambió en la carpeta antigua después de copiarlo: se conservó \
+                   allí. Vuelve a mover tus proyectos para llevarte la versión nueva."
+            .to_string()],
+        n => vec![format!(
+            "{n} proyectos cambiaron en la carpeta antigua después de copiarlos: se \
+             conservaron allí. Vuelve a mover tus proyectos para llevarte las versiones nuevas."
+        )],
+    }
+}
+
 const WARNING: egui::Color32 = egui::Color32::from_rgb(220, 170, 60);
 const ERROR: egui::Color32 = egui::Color32::from_rgb(220, 90, 80);
 
@@ -145,6 +160,9 @@ fn paint_done(ui: &mut egui::Ui, done: &Done, out: &mut Vec<FolderAction>) {
                         "Se borró la copia antigua ({}).",
                         project_count(deleted.removed_projects.len())
                     ));
+                    for line in delete_lines(deleted) {
+                        ui.colored_label(WARNING, line);
+                    }
                     for failure in &deleted.failed {
                         ui.colored_label(
                             ERROR,

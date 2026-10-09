@@ -32,6 +32,10 @@ pub struct RelocateFailure {
 pub struct RelocateReport {
     /// Copiados al destino y VERIFICADOS por huella.
     pub copied: Vec<ProjectId>,
+    /// La huella de `project.origami` del ORIGEN en el momento de copiarlo. Al
+    /// borrar la copia antigua se revalida: si otra instancia lo editó después, no
+    /// se borra (S2).
+    pub fingerprints: std::collections::BTreeMap<ProjectId, Fingerprint>,
     /// Abiertos por otra instancia: no se tocan (se enumeran para el usuario).
     pub skipped_locked: Vec<ProjectId>,
     /// Ya estaban en el destino con un `modified_at` igual o más reciente: se
@@ -75,7 +79,7 @@ async fn modified_of<V: Vfs>(vfs: &V, dir: &VPath) -> Option<UtcMillis> {
 
 /// Copia UN proyecto: `project.origami` (releído y comparado por huella), luego
 /// `meta.json`, luego la miniatura (una caché: su fallo no cuenta).
-async fn copy_one<A: Vfs, B: Vfs>(from: &A, to: &B, dir: &VPath) -> Result<(), String> {
+async fn copy_one<A: Vfs, B: Vfs>(from: &A, to: &B, dir: &VPath) -> Result<Fingerprint, String> {
     let origami = dir.join(PROJECT_FILE).map_err(|e| e.to_string())?;
     let bytes = from
         .read(&origami)
@@ -91,7 +95,8 @@ async fn copy_one<A: Vfs, B: Vfs>(from: &A, to: &B, dir: &VPath) -> Result<(), S
         .await
         .map_err(|e| format!("no se pudo releer {PROJECT_FILE}: {e}"))?
         .unwrap_or_default();
-    if Fingerprint::of(&written) != Fingerprint::of(&bytes) {
+    let fingerprint = Fingerprint::of(&bytes);
+    if Fingerprint::of(&written) != fingerprint {
         return Err("la huella del destino no coincide con la del original".to_string());
     }
     // `meta.json` lleva el nombre y la papelera: perderlo cambia el proyecto.
@@ -107,7 +112,7 @@ async fn copy_one<A: Vfs, B: Vfs>(from: &A, to: &B, dir: &VPath) -> Result<(), S
     if let Ok(Some(t)) = from.read(&thumb).await {
         let _ = to.write_atomic(&thumb, &t).await;
     }
-    Ok(())
+    Ok(fingerprint)
 }
 
 /// Copia todos los proyectos (activos y en papelera) de `from` a `to`.
@@ -158,7 +163,8 @@ pub async fn relocate<A: Vfs, B: Vfs, L: Locks>(
             }
         }
         match copy_one(from, to, &dir).await {
-            Ok(()) => {
+            Ok(fingerprint) => {
+                report.fingerprints.insert(id, fingerprint);
                 report.copied.push(id);
                 if existed {
                     report.replaced_destination.push(id);
@@ -215,13 +221,17 @@ impl Confirmed {
 pub struct DeleteReport {
     pub removed_projects: Vec<ProjectId>,
     pub removed_files: Vec<String>,
+    /// Copiados que NO se borraron porque el original cambió (o no se pudo
+    /// comprobar) desde que se copió: el usuario los sigue teniendo en la carpeta antigua.
+    pub kept_changed: Vec<ProjectId>,
     pub failed: Vec<RelocateFailure>,
 }
 
 /// Borra del ORIGEN lo que `relocate` copió y verificó: las carpetas
 /// `<uuid>` de `report.copied` y los archivos propios que viajaron. No borra
 /// la raíz, ni archivos ajenos, ni proyectos omitidos o que se conservaron del
-/// destino. Exige un movimiento sin fallos.
+/// destino, y NO los que cambiaron en el origen tras copiarlos (S2). Exige un
+/// movimiento sin fallos.
 pub async fn delete_old_copy<A: Vfs>(
     from: &A,
     report: &RelocateReport,
@@ -234,7 +244,24 @@ pub async fn delete_old_copy<A: Vfs>(
     }
     let mut out = DeleteReport::default();
     for id in &report.copied {
-        match from.remove_dir_all(&VPath::root().join(&id.as_dir_name())?).await {
+        let dir = VPath::root().join(&id.as_dir_name())?;
+        // Otra instancia que siga apuntando a la carpeta vieja pudo editar el
+        // proyecto DESPUÉS de copiarlo: si la huella ya no es la copiada (o no
+        // consta cuál era), borrarlo perdería esa edición. Se conserva y se dice.
+        match from.read(&dir.join(PROJECT_FILE)?).await {
+            Ok(Some(now)) => {
+                if report.fingerprints.get(id) != Some(&Fingerprint::of(&now)) {
+                    out.kept_changed.push(*id);
+                    continue;
+                }
+            }
+            Ok(None) | Err(VfsError::NotFound) => {}
+            Err(e) => {
+                out.failed.push(failure(&id.as_dir_name(), e));
+                continue;
+            }
+        }
+        match from.remove_dir_all(&dir).await {
             Ok(()) => out.removed_projects.push(*id),
             Err(VfsError::NotFound) => {}
             Err(e) => out.failed.push(failure(&id.as_dir_name(), e)),
@@ -640,6 +667,73 @@ mod tests {
             let e = delete_old_copy(f.src.vfs(), &r, Confirmed::by_explicit_user_action()).await;
             assert!(e.is_err());
             assert_eq!(f.src.list().await.unwrap().len(), 2, "el origen sigue entero");
+        });
+    }
+
+    // ------------------------------------------------ S2: revalidar la huella
+
+    #[test]
+    fn el_informe_guarda_la_huella_del_origen_de_cada_copiado() {
+        run(async {
+            let f = fixture().await;
+            let r = relocate(f.src.vfs(), f.dst.vfs(), &no_locks()).await.unwrap();
+            assert_eq!(r.fingerprints.len(), r.copied.len());
+            for id in [f.activo, f.papelera] {
+                let origen = bytes(f.src.vfs(), &file(id, PROJECT_FILE)).await.unwrap();
+                assert_eq!(r.fingerprints.get(&id), Some(&Fingerprint::of(&origen)), "{id:?}");
+            }
+        });
+    }
+
+    /// Otra instancia apuntando a la raíz vieja editó el proyecto DESPUÉS de copiarlo:
+    /// borrar la carpeta antigua lo perdería. No se borra y se dice.
+    #[test]
+    fn no_borra_un_proyecto_que_cambio_en_el_origen_despues_de_copiarlo() {
+        run(async {
+            let f = fixture().await;
+            let r = relocate(f.src.vfs(), f.dst.vfs(), &no_locks()).await.unwrap();
+            f.src
+                .save(f.activo, &random_document(9, 3), None, None, ThumbPolicy::Skip)
+                .await
+                .unwrap();
+            let d = delete_old_copy(f.src.vfs(), &r, Confirmed::by_explicit_user_action())
+                .await
+                .unwrap();
+            assert_eq!(d.kept_changed, vec![f.activo]);
+            assert_eq!(d.removed_projects, vec![f.papelera], "el que no cambió sí se borra");
+            assert!(f.src.open(f.activo).await.is_ok(), "lo editado sigue en el origen");
+        });
+    }
+
+    #[test]
+    fn sin_huella_registrada_no_se_borra_lo_que_no_se_puede_comprobar() {
+        run(async {
+            let f = fixture().await;
+            let forjado = RelocateReport { copied: vec![f.activo], ..Default::default() };
+            let d = delete_old_copy(f.src.vfs(), &forjado, Confirmed::by_explicit_user_action())
+                .await
+                .unwrap();
+            assert_eq!(d.kept_changed, vec![f.activo]);
+            assert!(d.removed_projects.is_empty());
+            assert!(f.src.open(f.activo).await.is_ok());
+        });
+    }
+
+    #[test]
+    fn un_original_ya_desaparecido_no_es_un_cambio() {
+        run(async {
+            let f = fixture().await;
+            let r = relocate(f.src.vfs(), f.dst.vfs(), &no_locks()).await.unwrap();
+            f.src
+                .vfs()
+                .remove_dir_all(&VPath::root().join(&f.activo.as_dir_name()).unwrap())
+                .await
+                .unwrap();
+            let d = delete_old_copy(f.src.vfs(), &r, Confirmed::by_explicit_user_action())
+                .await
+                .unwrap();
+            assert!(d.kept_changed.is_empty());
+            assert!(d.failed.is_empty());
         });
     }
 

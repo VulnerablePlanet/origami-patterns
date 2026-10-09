@@ -1,9 +1,9 @@
 //! El pintado del panel «Carpeta de proyectos…» y su traducción a acciones (T18.2).
 
-use super::panel::{paint_folder_panel, report_lines, FolderAction};
+use super::panel::{delete_lines, paint_folder_panel, report_lines, FolderAction};
 use super::*;
 use bevy_egui::egui;
-use project_store::relocate::RelocateFailure;
+use project_store::relocate::{DeleteReport, RelocateFailure};
 use project_store::root::PathWarning;
 use project_store::{IdSource, ProjectId, RandomIdsForTests};
 
@@ -139,6 +139,19 @@ fn el_informe_cuenta_lo_omitido_lo_conservado_lo_sustituido_y_lo_que_fallo() {
     assert!(todo.contains("prefs.json") && todo.contains("disco lleno"), "{todo}");
     assert_eq!(lines.len(), 4, "{lines:?}");
     assert!(lines[1].contains("ya estaba"), "{lines:?}");
+}
+
+#[test]
+fn lo_que_cambio_en_el_origen_se_cuenta_en_el_resultado_del_borrado() {
+    let limpio = DeleteReport { removed_projects: vec![id(1)], ..Default::default() };
+    assert_eq!(delete_lines(&limpio), Vec::<String>::new());
+    let uno = DeleteReport { kept_changed: vec![id(2)], ..Default::default() };
+    let t = delete_lines(&uno).join("\n");
+    assert!(t.contains("1 proyecto") && t.contains("cambió"), "{t}");
+    assert!(t.contains("se conservó"), "{t}");
+    let dos = DeleteReport { kept_changed: vec![id(2), id(3)], ..Default::default() };
+    let t = delete_lines(&dos).join("\n");
+    assert!(t.contains("2 proyectos") && t.contains("cambiaron"), "{t}");
 }
 
 // ---- Estados ----
