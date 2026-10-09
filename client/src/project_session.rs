@@ -125,8 +125,6 @@ impl SaveIndicator {
 pub enum HeaderAction {
     /// «‹ Proyectos».
     Back,
-    /// Guardar ya, pisando lo que guardó la otra ventana.
-    Overwrite,
     /// Tras fallar la despedida: volver a intentarlo.
     RetryLeave,
     /// Tras fallar la despedida por un conflicto: pisar y volver.
@@ -145,7 +143,6 @@ impl HeaderAction {
     pub fn label(self) -> &'static str {
         match self {
             HeaderAction::Back => "‹ Proyectos",
-            HeaderAction::Overwrite => "Sobrescribir",
             HeaderAction::RetryLeave => "Reintentar",
             HeaderAction::OverwriteLeave => "Sobrescribir y volver",
             HeaderAction::KeepEditing => "Seguir editando",
@@ -217,7 +214,7 @@ pub struct ProjectSessionRes {
     in_flight: Option<InFlight>,
     problem: Option<SaveProblem>,
     leaving: Option<Leaving>,
-    /// El usuario pidió «Sobrescribir» desde el encabezado.
+    /// El usuario pidió «Sobrescribir» desde el banner del conflicto.
     overwrite_requested: bool,
     elapsed: f32,
     /// Nombre del proyecto en el almacén (para nombrar el archivo al exportar).
@@ -559,7 +556,6 @@ impl ProjectSessionRes {
             HeaderAction::Back => {
                 self.begin_leave(AfterLeave::ToProjects);
             }
-            HeaderAction::Overwrite => self.overwrite_requested = true,
             HeaderAction::RetryLeave => self.retry_leave(false),
             HeaderAction::OverwriteLeave => self.retry_leave(true),
             HeaderAction::KeepEditing => self.cancel_leave(),
@@ -822,16 +818,37 @@ impl ProjectSessionRes {
 /// Lo que Windows no admite en un nombre de archivo (y es mala idea en cualquier SO).
 const INVALID_FILE_CHARS: [char; 9] = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
 
+/// ¿Reserva Windows este nombre? Cuenta lo anterior al primer punto («con.txt» también),
+/// sin distinguir mayúsculas: CON, PRN, AUX, NUL, COM1–9 y LPT1–9.
+fn is_reserved_windows_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end().to_ascii_uppercase();
+    match stem.as_str() {
+        "CON" | "PRN" | "AUX" | "NUL" => true,
+        _ => {
+            let numbered = |prefix: &str| {
+                stem.strip_prefix(prefix).is_some_and(|n| matches!(n.as_bytes(), [b'1'..=b'9']))
+            };
+            numbered("COM") || numbered("LPT")
+        }
+    }
+}
+
 /// El nombre de archivo para exportar un proyecto.
 pub fn export_file_name(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| if c.is_control() || INVALID_FILE_CHARS.contains(&c) { '_' } else { c })
         .collect();
-    let cleaned = cleaned.trim();
-    // Solo puntos (o nada) no es un nombre de archivo utilizable.
-    let base = if cleaned.chars().all(|c| c == '.') { "proyecto" } else { cleaned };
-    format!("{base}.origami")
+    // Windows no admite puntos ni espacios al final de un nombre.
+    let cleaned = cleaned.trim().trim_end_matches(['.', ' ']);
+    // Nada (o solo puntos) no es un nombre de archivo utilizable.
+    if cleaned.is_empty() {
+        return "proyecto.origami".to_string();
+    }
+    if is_reserved_windows_name(cleaned) {
+        return format!("_{cleaned}.origami");
+    }
+    format!("{cleaned}.origami")
 }
 
 /// La vista del editor tal como viaja en el `.origami`.
@@ -2324,11 +2341,11 @@ mod header_tests {
     }
 
     #[test]
-    fn sobrescribir_pedido_desde_el_encabezado_guarda_sin_huella_en_el_siguiente_tick() {
+    fn sobrescribir_pedido_desde_el_banner_guarda_sin_huella_en_el_siguiente_tick() {
         let mut s = session(true);
         assert!(s.tick(AUTOSAVE_PERIOD_SECS, &editado(), None).is_some());
         fail(&mut s, StoreError::Conflict { current: Fingerprint::of(b"otra") });
-        s.apply(HeaderAction::Overwrite);
+        s.apply_banner(BannerAction::Overwrite);
         // No hace falta esperar al periodo.
         let Some(StoreRequest::Save { expected, .. }) = s.tick(0.016, &editado(), None) else {
             panic!("debio guardar ya")
@@ -2826,5 +2843,40 @@ mod export_tests {
         assert_eq!(export_file_name("ñandú"), "ñandú.origami");
         assert_eq!(export_file_name("con\u{7}control"), "con_control.origami");
         assert_eq!(export_file_name("..."), "proyecto.origami", "solo puntos no es un nombre");
+    }
+
+    /// S6: Windows reserva estos nombres (con o sin extensión, sin distinguir
+    /// mayúsculas) y no admite puntos ni espacios finales.
+    #[test]
+    fn nombres_de_archivo_sin_reservados_de_windows_ni_finales_invalidos() {
+        let casos = [
+            ("CON", "_CON.origami"),
+            ("con", "_con.origami"),
+            ("Prn", "_Prn.origami"),
+            ("AUX", "_AUX.origami"),
+            ("nul", "_nul.origami"),
+            ("COM1", "_COM1.origami"),
+            ("com9", "_com9.origami"),
+            ("LPT1", "_LPT1.origami"),
+            ("lpt9", "_lpt9.origami"),
+            ("CON.txt", "_CON.txt.origami"),
+            ("nul.v2", "_nul.v2.origami"),
+            ("  con  ", "_con.origami"),
+            // Parecidos que SI son nombres válidos.
+            ("COM0", "COM0.origami"),
+            ("COM10", "COM10.origami"),
+            ("CONSOLA", "CONSOLA.origami"),
+            ("Mi CON", "Mi CON.origami"),
+            ("LPT", "LPT.origami"),
+            // Puntos y espacios finales.
+            ("Grulla.", "Grulla.origami"),
+            ("Grulla. .", "Grulla.origami"),
+            ("Grulla . ", "Grulla.origami"),
+            (" . ", "proyecto.origami"),
+            ("con.", "_con.origami"),
+        ];
+        for (entrada, esperado) in casos {
+            assert_eq!(export_file_name(entrada), esperado, "entrada {entrada:?}");
+        }
     }
 }
