@@ -523,6 +523,9 @@ impl Plugin for ClientPlugin {
             (file_io::projects_import_dialog, file_io::projects_export_dialog)
                 .in_set(ScreenSet::Projects),
         );
+        // Soltar archivos sobre la ventana importa, en la lista y en el editor (PM-IMP-1).
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_plugins(crate::file_drop::FileDropPlugin);
         #[cfg(target_arch = "wasm32")]
         app.init_resource::<file_io::RecoveryRes>()
             .add_systems(Startup, file_io::check_recovery_on_startup)

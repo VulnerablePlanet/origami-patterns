@@ -309,6 +309,8 @@ pub struct ProjectsScreenRes {
     batches: HashMap<u64, ImportBatch>,
     next_batch: u64,
     import_requested: bool,
+    /// El resumen de la última importación terminada (lo recoge quien no pinta los avisos).
+    import_report: Option<String>,
     /// Avisos no modales con «Deshacer».
     pub toasts: crate::toasts::ToastsRes,
     view: ListView,
@@ -352,6 +354,7 @@ impl Default for ProjectsScreenRes {
             batches: HashMap::new(),
             next_batch: 1,
             import_requested: false,
+            import_report: None,
             toasts: crate::toasts::ToastsRes::default(),
             view: ListView::Projects,
             confirm: None,
@@ -569,6 +572,11 @@ impl ProjectsScreenRes {
         std::mem::take(&mut self.import_requested)
     }
 
+    /// El resumen de la última importación terminada, una sola vez.
+    pub fn take_import_report(&mut self) -> Option<String> {
+        self.import_report.take()
+    }
+
     /// Importa los archivos elegidos (PM-IMP-1): CADA UNO crea un proyecto nuevo y NO
     /// se abre; se destaca en la lista. Un `.origami` lo importa el almacén; FOLD,
     /// CP, SVG, PDF y PNG se convierten a documento y se guardan en un proyecto
@@ -623,6 +631,7 @@ impl ProjectsScreenRes {
             return;
         }
         let Some(done) = self.batches.remove(&batch) else { return };
+        let first_notice = self.notices.len();
         if let Some((last, _)) = done.created.last() {
             self.highlight = Some(*last);
             self.visiting = false; // la lista se vuelve a pedir
@@ -653,6 +662,10 @@ impl ProjectsScreenRes {
             };
             self.push_notice(Level::Error, text, None);
         }
+        // El mismo resumen, para quien no pinta los avisos de la lista (el editor).
+        let texts: Vec<&str> =
+            self.notices[first_notice..].iter().map(|n| n.text.as_str()).collect();
+        self.import_report = (!texts.is_empty()).then(|| texts.join(" "));
     }
 
     /// Ofrece un autoguardado antiguo al almacén (PM-MIG-1).
@@ -2010,6 +2023,28 @@ mod tests {
             errores[0].text.contains("malo1.fold") && errores[0].text.contains("malo2.origami")
         );
         assert!(errores[0].text.contains('2'), "dice cuantos: {}", errores[0].text);
+    }
+
+    /// El resumen de cada importación queda disponible UNA vez (lo usa el editor,
+    /// donde no se pintan los avisos de la lista).
+    #[test]
+    fn cada_importacion_deja_un_resumen_que_se_entrega_una_sola_vez() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        assert_eq!(state.take_import_report(), None);
+        importar(&mut state, &mut c, vec![archivo("uno.fold", FOLD_CUADRADO.as_bytes())]);
+        let resumen = state.take_import_report().expect("resumen");
+        assert!(resumen.contains("Se importó «uno.fold»"), "{resumen}");
+        assert_eq!(state.take_import_report(), None, "una sola vez");
+        importar(
+            &mut state,
+            &mut c,
+            vec![archivo("bueno.cp", CP_CUADRADO.as_bytes()), archivo("malo.fold", b"no")],
+        );
+        let resumen = state.take_import_report().expect("resumen");
+        assert!(
+            resumen.contains("Se importó «bueno.cp»") && resumen.contains("malo.fold"),
+            "{resumen}"
+        );
     }
 
     /// Un archivo que no se pudo leer del disco cuenta como fallido con su causa.

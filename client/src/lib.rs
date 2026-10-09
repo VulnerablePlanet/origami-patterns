@@ -39,6 +39,8 @@ pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod editor_view;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file_drop;
 pub mod file_io;
 pub mod fold_animation;
 pub mod fold_fraction;

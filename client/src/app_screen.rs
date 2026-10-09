@@ -1120,4 +1120,108 @@ mod tests {
         app.update();
         assert!(app.world_mut().resource_mut::<ProjectsScreenRes>().take_import_request());
     }
+
+    // ---- W3: arrastrar y soltar para importar (PM-IMP-1) ----
+
+    const FOLD_SOLTADO: &str = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[0,2]],"edges_assignment":["B","B","B","B","V"]}"#;
+
+    fn con_arrastre(mut app: App) -> App {
+        app.add_plugins(crate::file_drop::FileDropPlugin);
+        app
+    }
+
+    fn soltar(app: &mut App, rutas: &[std::path::PathBuf]) {
+        let window = app.world_mut().spawn_empty().id();
+        for path_buf in rutas {
+            app.world_mut().write_message(bevy::window::FileDragAndDrop::DroppedFile {
+                window,
+                path_buf: path_buf.clone(),
+            });
+        }
+    }
+
+    fn proyectos_en_disco(app: &mut App) -> usize {
+        let c = almacen(app);
+        block_on(c.inline_store().unwrap().list()).unwrap().unwrap().len()
+    }
+
+    /// Fotogramas (con una espera corta: el archivo se lee en un hilo) hasta que `listo`.
+    fn hasta(app: &mut App, listo: impl Fn(&mut App) -> bool) -> bool {
+        for _ in 0..400 {
+            app.update();
+            if listo(app) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn soltar_archivos_en_la_lista_importa_los_buenos_sin_abrirlos_y_avisa_de_los_fallidos() {
+        let mut app = con_arrastre(app_en_proyectos());
+        let dir = tempfile::tempdir().unwrap();
+        let bueno = dir.path().join("cuadrado.fold");
+        let malo = dir.path().join("roto.fold");
+        std::fs::write(&bueno, FOLD_SOLTADO).unwrap();
+        std::fs::write(&malo, "no es un patron").unwrap();
+        soltar(&mut app, &[bueno, malo]);
+        assert!(hasta(&mut app, |app| proyectos_en_disco(app) == 1), "el archivo bueno se importo");
+        avanzar(&mut app, 5);
+        assert_eq!(screen(&app), AppScreen::Projects, "importar NUNCA abre el proyecto");
+        let state = app.world().resource::<ProjectsScreenRes>();
+        let errores: Vec<_> = state
+            .notices()
+            .iter()
+            .filter(|n| n.level == crate::projects_ui::Level::Error)
+            .collect();
+        assert_eq!(errores.len(), 1, "UN solo aviso: {:?}", state.notices());
+        assert!(errores[0].text.contains("roto.fold"), "{}", errores[0].text);
+        assert_eq!(
+            app.world().resource::<FileStatusRes>().0,
+            None,
+            "en la lista los avisos son los suyos; la barra de estado del editor no se toca"
+        );
+    }
+
+    /// DECISION: en el editor soltar importa como proyecto NUEVO y no toca el
+    /// documento abierto.
+    #[test]
+    fn soltar_un_archivo_en_el_editor_lo_importa_como_proyecto_nuevo_sin_tocar_el_documento() {
+        let mut app = con_arrastre(app_en_proyectos());
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        let mut abierto = EditorDocument::default();
+        trazo(&mut abierto, (0.2, 0.2), (0.8, 0.8));
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = abierto.clone();
+        let antes = proyectos_en_disco(&mut app);
+        let dir = tempfile::tempdir().unwrap();
+        let archivo = dir.path().join("grulla.fold");
+        std::fs::write(&archivo, FOLD_SOLTADO).unwrap();
+        soltar(&mut app, &[archivo]);
+        assert!(hasta(&mut app, |app| proyectos_en_disco(app) == antes + 1));
+        avanzar(&mut app, 3);
+        assert!(matches!(screen(&app), AppScreen::Editor(_)), "sigue en el editor");
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, abierto, "documento intacto");
+        let estado = app.world().resource::<FileStatusRes>().0.clone().unwrap_or_default();
+        assert!(
+            estado.contains("Se importó «grulla.fold»"),
+            "se dice en la barra de estado: {estado}"
+        );
+    }
+
+    #[test]
+    fn la_indicacion_sigue_al_arrastre_encima_de_la_ventana() {
+        use crate::file_drop::DropRes;
+        use bevy::window::FileDragAndDrop;
+        let mut app = con_arrastre(app_en_proyectos());
+        let window = app.world_mut().spawn_empty().id();
+        app.world_mut()
+            .write_message(FileDragAndDrop::HoveredFile { window, path_buf: "x.fold".into() });
+        app.update();
+        assert!(app.world().resource::<DropRes>().hovering());
+        app.world_mut().write_message(FileDragAndDrop::HoveredFileCanceled { window });
+        app.update();
+        assert!(!app.world().resource::<DropRes>().hovering());
+    }
 }
