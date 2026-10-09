@@ -43,6 +43,8 @@ pub mod file_io;
 pub mod fold_animation;
 pub mod fold_fraction;
 pub mod fold_model;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod folder_settings;
 pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
