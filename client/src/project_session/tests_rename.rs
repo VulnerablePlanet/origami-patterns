@@ -182,7 +182,7 @@ fn textos(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
 }
 
 fn pasada(ctx: &egui::Context, s: &mut ProjectSessionRes, events: Vec<egui::Event>) -> Vec<String> {
-    let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2000.0, 600.0));
     let input = egui::RawInput { screen_rect: Some(pantalla), events, ..Default::default() };
     let doc = EditorDocument::default();
     let full = ctx.run(input, |ctx| {
@@ -271,4 +271,29 @@ fn el_nombre_de_otro_proyecto_no_cambia_el_de_la_sesion() {
     };
     s.on_reply(&respuesta(8, Ok(StoreReply::Renamed(meta))));
     assert_eq!(s.name(), "Grulla");
+}
+
+/// W1: el aviso de cierre con el guardado fallido se PINTA, con sus salidas.
+#[test]
+fn al_cerrar_con_fallo_el_encabezado_enseña_el_aviso_y_las_salidas() {
+    use engine::planar::SegmentAssignment;
+    let mut doc = EditorDocument::default();
+    doc.add_crease((0.1, 0.1), (0.9, 0.9), SegmentAssignment::Mountain).unwrap().unwrap();
+    let mut s = sesion();
+    s.begin_leave(AfterLeave::Exit);
+    let LeaveStep::Submit(_) = s.leave_step(0.016, &doc, None) else { panic!("Save") };
+    s.attach(crate::project_store::ReqId(1));
+    s.leave_step(EXIT_WAIT_SECS, &doc, None);
+    let ctx = egui::Context::default();
+    let t = pasada(&ctx, &mut s, vec![]);
+    for wanted in ["Reintentar", "Exportar mi versión…", "Seguir editando", "Salir sin guardar"]
+    {
+        assert!(t.iter().any(|x| x == wanted), "falta «{wanted}» en {t:?}");
+    }
+    assert!(t.iter().any(|x| x.contains("sigue abierta")), "{t:?}");
+    s.apply(HeaderAction::AskDiscard);
+    let t = pasada(&ctx, &mut s, vec![]);
+    assert!(t.iter().any(|x| x == "Sí, salir sin guardar"), "{t:?}");
+    assert!(t.iter().any(|x| x == "Cancelar"), "{t:?}");
+    assert!(t.iter().any(|x| x.contains("Se perderán")), "{t:?}");
 }

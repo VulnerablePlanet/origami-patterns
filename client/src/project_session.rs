@@ -67,6 +67,8 @@ pub struct Leaving {
     confirming_discard: bool,
     /// Confirmado: se sale tirando lo no guardado.
     discard: bool,
+    /// Falta pedir el foco para la opción segura de la confirmación.
+    focus_cancel: bool,
 }
 
 impl Leaving {
@@ -135,6 +137,8 @@ pub enum HeaderAction {
     AskDiscard,
     ConfirmDiscard,
     CancelDiscard,
+    /// Al cerrar con el guardado fallido: sacar a un archivo la versión de la pantalla.
+    ExportMine,
 }
 
 impl HeaderAction {
@@ -148,6 +152,7 @@ impl HeaderAction {
             HeaderAction::AskDiscard => "Volver sin guardar",
             HeaderAction::ConfirmDiscard => "Sí, descartar los cambios",
             HeaderAction::CancelDiscard => "Cancelar",
+            HeaderAction::ExportMine => "Exportar mi versión…",
         }
     }
 }
@@ -529,6 +534,10 @@ impl ProjectSessionRes {
         if conflict {
             actions.push(HeaderAction::OverwriteLeave);
         }
+        // Al cerrar, lo propio se puede sacar a un archivo antes de decidir.
+        if leaving.then == AfterLeave::Exit {
+            actions.push(HeaderAction::ExportMine);
+        }
         actions.push(HeaderAction::KeepEditing);
         actions.push(HeaderAction::AskDiscard);
         actions
@@ -547,7 +556,24 @@ impl ProjectSessionRes {
             HeaderAction::AskDiscard => self.ask_discard(),
             HeaderAction::ConfirmDiscard => self.confirm_discard(),
             HeaderAction::CancelDiscard => self.cancel_discard(),
+            HeaderAction::ExportMine => self.recover.export_mine = true,
         }
+    }
+
+    /// El texto de un botón del encabezado en el contexto actual: «descartar» dice
+    /// «Salir» al cerrar la aplicación y «Volver» al ir a la lista.
+    pub fn action_label(&self, action: HeaderAction) -> &'static str {
+        let exiting = self.leaving.as_ref().is_some_and(|l| l.then == AfterLeave::Exit);
+        match (action, exiting) {
+            (HeaderAction::AskDiscard, true) => "Salir sin guardar",
+            (HeaderAction::ConfirmDiscard, true) => "Sí, salir sin guardar",
+            _ => action.label(),
+        }
+    }
+
+    /// ¿Toca pedir el foco para la opción segura de la confirmación? Una sola vez.
+    pub fn take_focus_cancel(&mut self) -> bool {
+        self.leaving.as_mut().is_some_and(|l| std::mem::take(&mut l.focus_cancel))
     }
 
     pub fn leaving(&self) -> Option<&Leaving> {
@@ -576,6 +602,7 @@ impl ProjectSessionRes {
                     failed: None,
                     confirming_discard: false,
                     discard: false,
+                    focus_cancel: false,
                 });
             }
         }
@@ -591,24 +618,25 @@ impl ProjectSessionRes {
         view: Option<ViewPrefs>,
     ) -> LeaveStep {
         let Some(id) = self.id else { return LeaveStep::Wait };
+        // Qué hay en juego se mide ANTES de tomar `leaving` (préstamo mutable).
+        let dirty = self.is_dirty(document, view);
         let Some(leaving) = &mut self.leaving else { return LeaveStep::Wait };
         leaving.waited += dt;
         let then = leaving.then;
-        // Al cerrar la ventana no se espera para siempre a un almacén colgado, ni
-        // se retiene al usuario por un fallo de guardado: es la última palabra.
-        let give_up = then == AfterLeave::Exit
+        // Al cerrar la ventana solo se sale sin avisar si NO hay nada que perder
+        // (W1, INV-3): con cambios sin guardar, un fallo o un almacén que no
+        // contesta dejan la ventana abierta con aviso; salir lo decide el usuario.
+        let nothing_at_risk = then == AfterLeave::Exit
+            && !dirty
             && (leaving.waited >= EXIT_WAIT_SECS || leaving.failed.is_some());
         let nothing_to_save = !self.writable;
-        if give_up || leaving.discard || nothing_to_save {
+        if nothing_at_risk || leaving.discard || nothing_to_save {
             return self.finish_leave(id, then);
         }
-        // Volver a la lista tampoco espera para siempre: pasado el tope se avisa
-        // (sin soltar ni descartar nada) y se ofrece lo mismo que ante un fallo.
-        if then != AfterLeave::Exit
-            && self.in_flight.is_some()
-            && leaving.failed.is_none()
-            && leaving.waited >= BACK_WAIT_SECS
-        {
+        // Ni volver a la lista ni cerrar esperan para siempre: pasado su tope se
+        // avisa (sin soltar ni descartar nada) y se ofrece lo mismo que ante un fallo.
+        let limit = if then == AfterLeave::Exit { EXIT_WAIT_SECS } else { BACK_WAIT_SECS };
+        if self.in_flight.is_some() && leaving.failed.is_none() && leaving.waited >= limit {
             leaving.failed = Some(STORE_UNRESPONSIVE.to_string());
             return LeaveStep::Wait;
         }
@@ -657,6 +685,7 @@ impl ProjectSessionRes {
     pub fn ask_discard(&mut self) {
         if let Some(leaving) = self.leaving.as_mut().filter(|l| l.failed.is_some()) {
             leaving.confirming_discard = true;
+            leaving.focus_cancel = true;
         }
     }
 
@@ -812,7 +841,12 @@ pub fn paint_project_header(
     let Some(indicator) = session.indicator(document, view) else { return };
     let mut clicked = None;
     for action in session.header_actions() {
-        if ui.button(action.label()).clicked() {
+        let button = ui.button(session.action_label(action));
+        // Ante la confirmación de descartar, el foco empieza en la salida SEGURA.
+        if action == HeaderAction::CancelDiscard && session.take_focus_cancel() {
+            button.request_focus();
+        }
+        if button.clicked() {
             clicked = Some(action);
         }
     }
@@ -834,6 +868,14 @@ pub fn paint_project_header(
         if session.leaving().is_some() {
             ui.colored_label(egui::Color32::from_rgb(210, 70, 60), detail);
         }
+    }
+    if session.leaving().is_some_and(|l| l.then() == AfterLeave::Exit && l.failed().is_some())
+        && !session.leaving().is_some_and(Leaving::confirming_discard)
+    {
+        ui.colored_label(
+            egui::Color32::from_rgb(210, 70, 60),
+            "La aplicación sigue abierta para no perder tu trabajo.",
+        );
     }
     if session.leaving().is_some_and(Leaving::confirming_discard) {
         ui.colored_label(
@@ -1912,18 +1954,56 @@ mod leave_tests {
     }
 
     #[test]
-    fn el_tope_de_volver_no_afecta_a_cerrar_la_ventana() {
-        // Salir tiene su propio tope (2 s) y sale igualmente: no se queda con aviso.
+    fn el_tope_de_cerrar_es_el_suyo_y_con_trabajo_sin_guardar_avisa_en_vez_de_salir() {
+        // Salir tiene su propio tope (2 s, no 5): pasado, AVISA y se queda (W1).
         let mut s = session();
         let doc = editado();
-        let id = s.id().unwrap();
         s.begin_leave(AfterLeave::Exit);
         let LeaveStep::Submit(_) = s.leave_step(0.016, &doc, None) else { panic!("Save") };
         s.attach(ReqId(5));
+        assert_eq!(s.leave_step(EXIT_WAIT_SECS, &doc, None), LeaveStep::Wait);
+        assert!(s.leaving().unwrap().failed().is_some());
+        assert_eq!(s.leave_step(100.0, &doc, None), LeaveStep::Wait, "no sale solo jamas");
+    }
+
+    #[test]
+    fn con_el_documento_limpio_el_tope_de_cerrar_si_deja_salir() {
+        let mut s = session();
+        let id = s.id().unwrap();
+        let limpio = EditorDocument::default();
+        s.begin_leave(AfterLeave::Exit);
+        let LeaveStep::Submit(_) = s.leave_step(0.016, &limpio, None) else { panic!("Save") };
+        s.attach(ReqId(5));
         assert_eq!(
-            s.leave_step(EXIT_WAIT_SECS, &doc, None),
+            s.leave_step(EXIT_WAIT_SECS, &limpio, None),
             LeaveStep::Finish { id, then: AfterLeave::Exit }
         );
+    }
+
+    #[test]
+    fn los_textos_de_descartar_dependen_de_si_se_vuelve_o_se_sale() {
+        let mut s = session();
+        s.begin_leave(AfterLeave::ToProjects);
+        assert_eq!(s.action_label(HeaderAction::AskDiscard), "Volver sin guardar");
+        assert_eq!(s.action_label(HeaderAction::ConfirmDiscard), "Sí, descartar los cambios");
+        s.begin_leave(AfterLeave::Exit);
+        assert_eq!(s.action_label(HeaderAction::AskDiscard), "Salir sin guardar");
+        assert_eq!(s.action_label(HeaderAction::ConfirmDiscard), "Sí, salir sin guardar");
+        assert_eq!(s.action_label(HeaderAction::RetryLeave), "Reintentar");
+    }
+
+    #[test]
+    fn al_pedir_confirmacion_el_foco_pide_la_opcion_segura_una_sola_vez() {
+        let mut s = session();
+        let doc = editado();
+        s.begin_leave(AfterLeave::Exit);
+        let LeaveStep::Submit(_) = s.leave_step(0.016, &doc, None) else { panic!("Save") };
+        s.attach(ReqId(5));
+        s.leave_step(EXIT_WAIT_SECS, &doc, None);
+        assert!(!s.take_focus_cancel(), "sin confirmacion no hay foco que dar");
+        s.apply(HeaderAction::AskDiscard);
+        assert!(s.take_focus_cancel());
+        assert!(!s.take_focus_cancel(), "una sola vez");
     }
 
     #[test]
@@ -2379,7 +2459,7 @@ mod close_tests {
     }
 
     #[test]
-    fn con_el_almacen_colgado_sale_a_los_dos_segundos() {
+    fn con_el_almacen_colgado_avisa_a_los_dos_segundos_y_no_sale() {
         let mut app = app(false);
         open_project(&mut app, true);
         app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado();
@@ -2387,30 +2467,163 @@ mod close_tests {
         frame(&mut app, 0.016);
         frame(&mut app, 1.0);
         assert!(!exited(&app), "a ~1 s todavia espera");
+        assert!(leaving_failed(&app).is_none(), "a ~1 s todavia no avisa");
         frame(&mut app, 0.9);
-        assert!(!exited(&app), "a ~1.9 s todavia espera");
+        assert!(leaving_failed(&app).is_none(), "a ~1.9 s todavia no avisa");
         frame(&mut app, 0.2);
-        assert!(exited(&app), "a los 2 s sale aunque el almacen no conteste");
+        assert!(leaving_failed(&app).is_some(), "a los 2 s avisa de que el almacen no responde");
+        for _ in 0..30 {
+            frame(&mut app, 1.0);
+        }
+        assert!(!exited(&app), "con trabajo sin guardar NUNCA sale solo");
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, editado());
+    }
+
+    fn leaving_failed(app: &App) -> Option<String> {
+        app.world()
+            .resource::<ProjectSessionRes>()
+            .leaving()
+            .and_then(|l| l.failed().map(str::to_string))
+    }
+
+    /// El disco rechaza el guardado (cuota) `times` veces (`None` = siempre).
+    fn inject_quota(app: &App, times: Option<usize>) {
+        let client = app.world().non_send_resource::<StoreClientRes>();
+        client.inline_store().unwrap().vfs().inject(
+            Op::Write,
+            "project.origami",
+            Fault::Quota,
+            times,
+        );
+    }
+
+    /// Cierra la ventana con un documento editado y el disco averiado, y deja
+    /// pasar unos fotogramas.
+    fn close_with_broken_disk(app: &mut App, times: Option<usize>) {
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado();
+        inject_quota(app, times);
+        close_window(app);
+        for _ in 0..8 {
+            frame(app, 0.016);
+        }
+    }
+
+    fn press(app: &mut App, action: HeaderAction) {
+        app.world_mut().resource_mut::<ProjectSessionRes>().apply(action);
+    }
+
+    /// W1 (INV-3): un guardado fallido al cerrar NO pierde el trabajo: la ventana
+    /// se queda abierta, con aviso y con las salidas.
+    #[test]
+    fn si_el_guardado_falla_al_cerrar_no_sale_y_conserva_el_documento() {
+        let mut app = app(true);
+        open_project(&mut app, true);
+        close_with_broken_disk(&mut app, None);
+        assert!(!exited(&app), "no se sale con trabajo sin guardar");
+        assert!(leaving_failed(&app).is_some(), "se avisa del fallo");
+        assert_eq!(app.world().resource::<EditorDocumentRes>().0, editado());
+        let actions = app.world().resource::<ProjectSessionRes>().header_actions();
+        for wanted in [
+            HeaderAction::RetryLeave,
+            HeaderAction::ExportMine,
+            HeaderAction::KeepEditing,
+            HeaderAction::AskDiscard,
+        ] {
+            assert!(actions.contains(&wanted), "{wanted:?} en {actions:?}");
+        }
     }
 
     #[test]
-    fn si_el_guardado_falla_al_cerrar_sale_igualmente_y_no_retiene_al_usuario() {
+    fn un_segundo_clic_en_la_x_no_salta_la_confirmacion() {
         let mut app = app(true);
         open_project(&mut app, true);
-        app.world_mut().resource_mut::<EditorDocumentRes>().0 = editado();
-        {
-            let client = app.world().non_send_resource::<StoreClientRes>();
-            client.inline_store().unwrap().vfs().inject(
-                Op::Write,
-                "project.origami",
-                Fault::Quota,
-                None,
-            );
+        close_with_broken_disk(&mut app, None);
+        close_window(&mut app);
+        for _ in 0..8 {
+            frame(&mut app, 3.0);
         }
+        assert!(!exited(&app), "la X otra vez no equivale a descartar");
+        press(&mut app, HeaderAction::AskDiscard);
         close_window(&mut app);
         for _ in 0..4 {
             frame(&mut app, 0.016);
         }
+        assert!(!exited(&app), "ni siquiera con la confirmacion abierta");
+    }
+
+    #[test]
+    fn salir_sin_guardar_exige_confirmar_y_entonces_sale() {
+        let mut app = app(true);
+        open_project(&mut app, true);
+        close_with_broken_disk(&mut app, None);
+        // Confirmar sin haber pedido antes no hace nada.
+        press(&mut app, HeaderAction::ConfirmDiscard);
+        frame(&mut app, 0.016);
+        assert!(!exited(&app));
+        press(&mut app, HeaderAction::AskDiscard);
+        frame(&mut app, 0.016);
+        assert!(!exited(&app), "pedir salir no sale: pide confirmacion");
+        press(&mut app, HeaderAction::CancelDiscard);
+        frame(&mut app, 0.016);
+        assert!(!exited(&app));
+        press(&mut app, HeaderAction::AskDiscard);
+        press(&mut app, HeaderAction::ConfirmDiscard);
+        frame(&mut app, 0.016);
+        assert!(exited(&app));
+    }
+
+    #[test]
+    fn exportar_mi_version_al_cerrar_entrega_el_documento_en_pantalla() {
+        let mut app = app(true);
+        open_project(&mut app, true);
+        close_with_broken_disk(&mut app, None);
+        press(&mut app, HeaderAction::ExportMine);
+        frame(&mut app, 0.016);
+        let ready = app.world_mut().resource_mut::<ExportReadyRes>().0.take();
+        let ready = ready.expect("debio entregar el archivo");
+        assert_eq!(ready.file_name, "proyecto.origami", "la sesion de prueba no tiene nombre");
+        assert_eq!(
+            ready.bytes,
+            formats::project::save_project("", &editado(), None).into_bytes(),
+            "los bytes son los del documento en pantalla"
+        );
+        assert!(!exited(&app), "exportar no cierra la ventana");
+    }
+
+    #[test]
+    fn reintentar_tras_el_fallo_guarda_y_sale() {
+        let mut app = app(true);
+        open_project(&mut app, true);
+        close_with_broken_disk(&mut app, Some(1));
+        assert!(!exited(&app));
+        press(&mut app, HeaderAction::RetryLeave);
+        for _ in 0..8 {
+            frame(&mut app, 0.016);
+        }
+        assert!(exited(&app), "al reintentar con el disco sano se guarda y se sale");
+    }
+
+    /// Sin nada que perder, un fallo del almacen tampoco retiene a nadie.
+    #[test]
+    fn sin_cambios_pendientes_un_fallo_al_cerrar_no_retiene() {
+        let mut app = app(true);
+        open_project(&mut app, true);
+        inject_quota(&app, None);
+        close_window(&mut app);
+        for _ in 0..8 {
+            frame(&mut app, 0.016);
+        }
+        assert!(exited(&app));
+    }
+
+    #[test]
+    fn sin_cambios_pendientes_con_el_almacen_colgado_sale_a_los_dos_segundos() {
+        let mut app = app(false);
+        open_project(&mut app, true);
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        assert!(!exited(&app));
+        frame(&mut app, 2.1);
         assert!(exited(&app));
     }
 
