@@ -136,6 +136,35 @@
   guardar en el proyecto de origen (el guardado se repite hasta que coincide).
 - `persistence` (PostgreSQL) sigue siendo solo del VAE.
 
+## Riesgos aceptados
+
+- **Insignia «solo lectura» y `try_lock` momentáneo.** Saber si otra instancia
+  tiene un proyecto (`is_locked_elsewhere`) toma un `try_lock` exclusivo durante
+  un instante. Si otra instancia hace su `acquire` justo en ese instante, esta
+  puede ver un `WouldBlock` espurio y pintar «solo lectura» sin que lo sea. Es
+  muy improbable (ventana de microsegundos), solo afecta a la insignia de la
+  lista (el bloqueo real lo decide `acquire` al abrir) y el siguiente refresco
+  la corrige. Se acepta en lugar de reintentar, que añadiría latencia a
+  `list` (O(N), PS-CT-1).
+- **`list` marca sano un `.origami` corrupto con `meta.json` válido.** `list` no
+  abre los `.origami` (coste O(N) acotado, PS-CT-1): confía en `meta.json`. Un
+  proyecto cuyo `project.origami` esté dañado pero cuyo `meta.json` se lea bien
+  aparece como sano hasta que se abre o se reconstruye; `open` devuelve un error
+  tipado y la interfaz lo trata (tarjeta dañada, «Exportar bruto», «Eliminar»).
+  Esto es una tensión conocida con la lectura literal de PS-META-3 («un dañado
+  se señala en la lista»): se cumple para lo detectable sin abrir (meta ausente
+  o ilegible) y se difiere el resto a la apertura.
+- **Borrar la copia antigua compara solo `project.origami`.** La revalidación de
+  la huella (S2) protege el contenido; un renombrado hecho en otra instancia
+  sobre la carpeta vieja (solo cambia `meta.json`) no se detecta y se pierde al
+  borrar. Se acepta: el nombre se recupera de la copia nueva y el borrado exige
+  confirmación explícita.
+- **Cerrar la ventana con el almacén colgado o el guardado fallido NO sale.**
+  Decisión deliberada (INV-3, «nada se pierde en silencio»): con cambios sin
+  guardar la ventana queda abierta con «Reintentar», «Exportar mi versión…» y
+  «Salir sin guardar» (con confirmación). El coste es que un almacén que no
+  responde nunca deja salir sin una decisión del usuario.
+
 ## Relación con la identidad (ADR-0011)
 
 Sin cuentas en este cambio. El `ProjectId` (UUID v4) y el puerto `Vfs` son el
