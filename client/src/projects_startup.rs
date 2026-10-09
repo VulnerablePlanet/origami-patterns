@@ -14,7 +14,11 @@
 use bevy::prelude::*;
 use project_store::root::PlatformDirs;
 
-use crate::app_screen::{AppScreen, AppScreenRes};
+use crate::app_screen::{AppScreen, AppScreenRes, ScreenSet};
+use crate::folder_settings::driver::{
+    folder_settings_driver, folder_settings_ui, FolderInflight, FolderIo,
+};
+use crate::folder_settings::{FolderEnv, FolderSettingsRes};
 use crate::project_store::startup::{platform_dirs, resolve_startup_root, StartupRoot};
 use crate::project_store::StoreClientRes;
 use crate::projects_ui::{Level, ProjectsScreenRes, RootChoice, RootProblem};
@@ -47,8 +51,40 @@ impl Plugin for ProjectsStartupPlugin {
         // La app NO arranca en un documento anónimo: arranca en la lista.
         app.insert_resource(AppScreenRes::starting_at(AppScreen::Projects))
             .insert_resource(RootDirsRes(self.dirs.clone()))
-            .add_systems(Update, projects_root_choice);
+            .insert_resource(FolderSettingsRes::new(
+                folder_env(&self.root, &self.dirs),
+                self.dirs.document_dir.as_deref(),
+            ))
+            .init_resource::<FolderIo>()
+            .init_resource::<FolderInflight>()
+            .add_systems(Update, projects_root_choice)
+            .add_systems(Update, folder_settings_driver.after(projects_root_choice))
+            .add_systems(
+                bevy_egui::EguiPrimaryContextPass,
+                folder_settings_ui
+                    .in_set(ScreenSet::Projects)
+                    .after(crate::projects_ui::projects_ui),
+            );
         install_root(app.world_mut(), self.root.clone());
+    }
+}
+
+/// El entorno del ajuste «Carpeta de proyectos…» a partir de lo que resolvió el arranque.
+fn folder_env(root: &StartupRoot, dirs: &PlatformDirs) -> FolderEnv {
+    use project_store::root::{config_dir_for_settings, default_projects_dir};
+    let current_root = match root {
+        StartupRoot::Ready { path, .. } | StartupRoot::Unavailable { path, .. } => path.clone(),
+        StartupRoot::NoDataDir { .. } => std::path::PathBuf::new(),
+    };
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
+    FolderEnv {
+        current_root,
+        default_dir: default_projects_dir(dirs).ok(),
+        config_dir: config_dir_for_settings(dirs),
+        install_dir,
     }
 }
 
@@ -58,6 +94,9 @@ pub fn install_root(world: &mut World, root: StartupRoot) {
         StartupRoot::Ready { path, warning, .. } => match StoreClientRes::threaded(path.clone()) {
             Ok(client) => {
                 world.insert_non_send_resource(client);
+                if let Some(mut folder) = world.get_resource_mut::<FolderSettingsRes>() {
+                    folder.switched(path.clone());
+                }
                 let mut state = world.get_resource_or_init::<ProjectsScreenRes>();
                 state.set_root_problem(None);
                 if let Some(warning) = warning {
@@ -102,6 +141,12 @@ pub fn projects_root_choice(world: &mut World) {
         RootChoice::Retry => {
             let dirs = world.resource::<RootDirsRes>().0.clone();
             resolve_startup_root(&dirs)
+        }
+        RootChoice::ChooseOther => {
+            // El selector, la comprobación y el cambio de carpeta los lleva el conductor
+            // del ajuste (`folder_settings`), que adopta la carpeta válida sin preguntar.
+            world.resource_mut::<FolderSettingsRes>().begin_recovery();
+            return;
         }
         RootChoice::UseDefault => {
             let default_dir = world

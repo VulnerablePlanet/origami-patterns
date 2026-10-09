@@ -338,3 +338,92 @@ fn una_copia_ya_borrada_no_se_puede_volver_a_borrar() {
         FolderState::Done(Done::Moved { delete: DeleteStage::Deleted(_), .. })
     ));
 }
+
+// ---- Recuperar una carpeta que ya no está (T18.5) ----
+
+#[test]
+fn recuperar_pide_el_selector_sin_abrir_el_panel() {
+    let mut p = panel();
+    p.begin_recovery();
+    assert!(!p.is_open(), "es la pantalla «No se encuentra tu carpeta», no el panel");
+    assert!(p.take_dialog_request());
+    assert_eq!(*p.state(), FolderState::Choosing);
+}
+
+/// No hay nada que mover (la carpeta vieja no está): una carpeta válida se adopta
+/// directamente, sin pasar por «Mover / Empezar».
+#[test]
+fn recuperar_con_una_carpeta_valida_empieza_en_ella_sin_preguntar() {
+    let mut p = panel();
+    p.begin_recovery();
+    p.take_dialog_request();
+    p.dialog_result(Some(nueva()));
+    p.take_job();
+    p.on_result(FolderResult::Validated { path: nueva(), verdict: Ok(PathVerdict::default()) });
+    assert_eq!(*p.state(), FolderState::Working(Work::Starting(nueva())));
+    assert_eq!(p.take_job(), Some(FolderJob::Start { to: nueva() }));
+    p.on_result(FolderResult::Started { to: nueva() });
+    assert_eq!(p.take_switch(), Some(nueva()));
+}
+
+#[test]
+fn recuperar_con_una_carpeta_rechazada_se_queda_con_la_causa_y_sin_cambios() {
+    let mut p = panel();
+    p.begin_recovery();
+    p.take_dialog_request();
+    p.dialog_result(Some(PathBuf::from("/programa/x")));
+    p.take_job();
+    p.on_result(FolderResult::Validated {
+        path: PathBuf::from("/programa/x"),
+        verdict: Err(PathRejection::InsideInstallDir),
+    });
+    assert!(matches!(p.state(), FolderState::Picked { verdict: Err(_), .. }));
+    assert_eq!(p.take_job(), None);
+    assert_eq!(p.take_switch(), None);
+    // Y se puede volver a elegir otra.
+    p.begin_recovery();
+    assert!(p.take_dialog_request());
+}
+
+#[test]
+fn el_panel_normal_no_adopta_la_carpeta_sin_preguntar() {
+    // Contrapunto: fuera de la recuperación SÍ hay que elegir Mover o Empezar.
+    let p = con_carpeta_valida();
+    assert!(matches!(p.state(), FolderState::Picked { verdict: Ok(_), .. }));
+}
+
+// ---- Trabajo perdido y notas ----
+
+#[test]
+fn un_hilo_que_muere_sin_contestar_es_un_fallo_y_la_ruta_no_cambia() {
+    let mut p = con_carpeta_valida();
+    p.choose_move();
+    p.take_job();
+    assert!(p.is_working());
+    p.job_lost();
+    assert!(!p.is_working());
+    let FolderState::Failed { message, .. } = p.state().clone() else { panic!("{:?}", p.state()) };
+    assert!(message.contains("interrumpió"), "{message}");
+    assert_eq!(p.take_switch(), None);
+    // Sin trabajo en marcha no hace nada.
+    let mut q = panel();
+    q.job_lost();
+    assert_eq!(*q.state(), FolderState::Idle);
+}
+
+#[test]
+fn la_nota_de_rechazo_es_la_causa_o_el_fallo_y_nada_mas() {
+    let mut p = panel();
+    assert_eq!(p.rejection_note(), None);
+    p.open();
+    p.begin_choose();
+    p.dialog_result(Some(PathBuf::from("/programa/x")));
+    p.take_job();
+    p.on_result(FolderResult::Validated {
+        path: PathBuf::from("/programa/x"),
+        verdict: Err(PathRejection::InsideInstallDir),
+    });
+    assert!(p.rejection_note().unwrap().contains("instalación"));
+    let q = con_carpeta_valida();
+    assert_eq!(q.rejection_note(), None, "una carpeta válida no es un rechazo");
+}

@@ -88,6 +88,11 @@ fn paint_list(
         if ui.add_enabled(!busy, egui::Button::new("Importar…")).clicked() {
             requested.push(Intent::Import);
         }
+        // Solo escritorio: la web no tiene carpeta de proyectos que elegir.
+        #[cfg(not(target_arch = "wasm32"))]
+        if ui.button("Carpeta de proyectos…").clicked() {
+            requested.push(Intent::OpenFolderSettings);
+        }
         let in_trash = state.trash_count();
         let label = if in_trash > 0 { format!("Papelera ({in_trash})") } else { "Papelera".into() };
         if ui.button(label).clicked() {
@@ -535,6 +540,9 @@ fn paint_root_problem(ctx: &egui::Context, state: &mut ProjectsScreenRes, proble
         ui.heading("No se encuentra tu carpeta de proyectos");
         ui.add_space(8.0);
         ui.label(&problem.message);
+        if let Some(note) = state.root_note() {
+            ui.colored_label(WARNING, note);
+        }
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Detalles").show(ui, |ui| {
             ui.weak(&problem.detail);
@@ -543,6 +551,11 @@ fn paint_root_problem(ctx: &egui::Context, state: &mut ProjectsScreenRes, proble
         ui.horizontal(|ui| {
             if problem.can_retry && ui.button("Reintentar").clicked() {
                 choice = Some(RootChoice::Retry);
+            }
+            // Elegir otra carpeta: solo escritorio (la web no tiene carpeta que elegir).
+            #[cfg(not(target_arch = "wasm32"))]
+            if ui.button("Elegir otra carpeta…").clicked() {
+                choice = Some(RootChoice::ChooseOther);
             }
             if let Some(dir) = &problem.default_dir {
                 let label = format!("Usar la carpeta por defecto ({})", dir.display());

@@ -142,6 +142,8 @@ pub struct RootProblem {
 pub enum RootChoice {
     Retry,
     UseDefault,
+    /// «Elegir otra»: abre el selector de carpetas (solo escritorio).
+    ChooseOther,
 }
 
 /// Un archivo que el usuario eligió para importar: su nombre y sus bytes (o por qué
@@ -184,6 +186,8 @@ pub enum Intent {
     BeginRename(ProjectId),
     RenameConfirm,
     RenameCancel,
+    /// «Carpeta de proyectos…» (solo escritorio).
+    OpenFolderSettings,
 }
 
 /// Qué lista enseña la pantalla.
@@ -284,6 +288,12 @@ pub struct ProjectsScreenRes {
     focus_pending: bool,
     root_problem: Option<RootProblem>,
     root_choice: Option<RootChoice>,
+    /// Lo que se añade a «No se encuentra tu carpeta»: por qué no sirvió la elegida.
+    root_note: Option<String>,
+    /// Se pulsó «Carpeta de proyectos…» (lo atiende `folder_settings`).
+    folder_requested: bool,
+    /// El ajuste de carpeta está moviendo proyectos: nada de abrir ni crear.
+    folder_busy: bool,
     batches: HashMap<u64, ImportBatch>,
     next_batch: u64,
     import_requested: bool,
@@ -321,6 +331,9 @@ impl Default for ProjectsScreenRes {
             focus_pending: true,
             root_problem: None,
             root_choice: None,
+            root_note: None,
+            folder_requested: false,
+            folder_busy: false,
             batches: HashMap::new(),
             next_batch: 1,
             import_requested: false,
@@ -382,7 +395,7 @@ impl ProjectsScreenRes {
 
     /// ¿Hay un «crear / abrir» en marcha (o ya entregado)?
     pub fn is_busy(&self) -> bool {
-        self.flow != Flow::Idle || self.entering
+        self.flow != Flow::Idle || self.entering || self.folder_busy
     }
 
     pub fn notices(&self) -> &[Notice] {
@@ -415,6 +428,47 @@ impl ProjectsScreenRes {
 
     pub fn take_root_choice(&mut self) -> Option<RootChoice> {
         self.root_choice.take()
+    }
+
+    /// La nota que acompaña a la pantalla «No se encuentra tu carpeta» (por qué no
+    /// sirvió la carpeta que se eligió).
+    pub fn root_note(&self) -> Option<&str> {
+        self.root_note.as_deref()
+    }
+
+    pub fn set_root_note(&mut self, note: Option<String>) {
+        self.root_note = note;
+    }
+
+    /// ¿Se pidió abrir «Carpeta de proyectos…»? (una sola vez)
+    pub fn take_folder_request(&mut self) -> bool {
+        std::mem::take(&mut self.folder_requested)
+    }
+
+    /// El ajuste «Carpeta de proyectos…» avisa de que está trabajando.
+    pub fn set_folder_busy(&mut self, busy: bool) {
+        self.folder_busy = busy;
+    }
+
+    /// El almacén cambió de carpeta: lo que se sabía de la anterior ya no vale. La
+    /// próxima visita vuelve a pedir la lista. Se conservan los avisos.
+    pub fn reset_for_new_root(&mut self) {
+        self.projects.clear();
+        self.loaded = false;
+        self.resume = None;
+        self.flow = Flow::Idle;
+        self.tags.clear();
+        self.visiting = false;
+        self.entering = false;
+        self.highlight = None;
+        self.thumbs.clear();
+        self.viewport = 0..0;
+        self.view = ListView::Projects;
+        self.confirm = None;
+        self.export_ready = None;
+        self.batches.clear();
+        self.rename.cancel();
+        self.focus_pending = true;
     }
 
     pub fn is_loaded(&self) -> bool {
@@ -1114,6 +1168,7 @@ impl ProjectsScreenRes {
             }
             Intent::RenameConfirm => self.confirm_rename(client),
             Intent::RenameCancel => self.cancel_rename(),
+            Intent::OpenFolderSettings => self.folder_requested = true,
             Intent::SetOrder(order) => self.set_order(order, client),
             Intent::Search(text) => self.set_query(&text),
         }
@@ -1350,6 +1405,9 @@ mod tests_orden;
 
 #[cfg(test)]
 mod tests_danado;
+
+#[cfg(test)]
+mod tests_carpeta;
 
 #[cfg(test)]
 mod tests_thumbs;

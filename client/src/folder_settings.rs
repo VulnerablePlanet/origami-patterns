@@ -141,6 +141,8 @@ pub struct FolderSettingsRes {
     job: Option<FolderJob>,
     /// El resultado de un movimiento mientras se borra la copia antigua.
     parked: Option<Done>,
+    /// Se elige carpeta porque la anterior no está (T18.5), no desde el panel.
+    recovery: bool,
     dialog_wanted: bool,
     explorer_wanted: bool,
     switch_to: Option<PathBuf>,
@@ -155,6 +157,7 @@ impl FolderSettingsRes {
             recommended: recommended_documents_dir(document_dir),
             job: None,
             parked: None,
+            recovery: false,
             dialog_wanted: false,
             explorer_wanted: false,
             switch_to: None,
@@ -175,6 +178,7 @@ impl FolderSettingsRes {
 
     /// Abre el panel (siempre empieza limpio).
     pub fn open(&mut self) {
+        self.recovery = false;
         self.open = true;
         if !matches!(self.state, FolderState::Working(_)) {
             self.state = FolderState::Idle;
@@ -195,6 +199,28 @@ impl FolderSettingsRes {
     /// ¿Hay un trabajo en marcha (el panel no admite más órdenes)?
     pub fn is_busy(&self) -> bool {
         matches!(self.state, FolderState::Working(_) | FolderState::Choosing)
+    }
+
+    /// ¿Hay un trabajo en marcha en su hilo?
+    pub fn is_working(&self) -> bool {
+        matches!(self.state, FolderState::Working(_))
+    }
+
+    /// El hilo del trabajo terminó sin contestar: se cuenta como fallo y la ruta no cambia.
+    pub fn job_lost(&mut self) {
+        if self.is_working() {
+            self.failed("El trabajo se interrumpió sin terminar.".to_string(), None);
+            self.parked = None;
+        }
+    }
+
+    /// Por qué no sirvió lo último que se eligió (rechazo o fallo), si no sirvió.
+    pub fn rejection_note(&self) -> Option<String> {
+        match &self.state {
+            FolderState::Picked { verdict: Err(why), .. } => Some(why.to_string()),
+            FolderState::Failed { message, .. } => Some(message.clone()),
+            _ => None,
+        }
     }
 
     /// La carpeta que se RECOMIENDA, salvo que ya sea la actual.
@@ -241,6 +267,18 @@ impl FolderSettingsRes {
         if let Some(path) = self.recommended().map(Path::to_path_buf) {
             self.start_validating(path);
         }
+    }
+
+    /// «Elegir otra» en la pantalla «No se encuentra tu carpeta de proyectos»: pide el
+    /// selector y, si la carpeta sirve, la adopta SIN preguntar (no hay nada que mover).
+    pub fn begin_recovery(&mut self) {
+        if self.is_busy() {
+            return;
+        }
+        self.recovery = true;
+        self.open = false;
+        self.state = FolderState::Choosing;
+        self.dialog_wanted = true;
     }
 
     /// «Abrir en el explorador»: pide abrir la carpeta actual (una sola vez).
@@ -340,7 +378,11 @@ impl FolderSettingsRes {
         let FolderState::Working(work) = self.state.clone() else { return };
         match (work, result) {
             (Work::Validating(p), FolderResult::Validated { path, verdict }) if p == path => {
+                let adopt = self.recovery && verdict.is_ok();
                 self.state = FolderState::Picked { path, verdict };
+                if adopt {
+                    self.choose_start();
+                }
             }
             (Work::Moving(p), FolderResult::Moved { to, report }) if p == to => {
                 if report.succeeded() {
@@ -487,3 +529,13 @@ mod tests_state;
 
 #[cfg(test)]
 mod tests_jobs;
+
+pub mod panel;
+
+#[cfg(test)]
+mod tests_panel;
+
+pub mod driver;
+
+#[cfg(test)]
+mod tests_driver;
