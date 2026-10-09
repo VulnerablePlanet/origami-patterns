@@ -49,6 +49,7 @@ pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
 pub mod input_map;
+pub mod keyboard;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod legacy_autosave;
 pub mod physics_pacing;

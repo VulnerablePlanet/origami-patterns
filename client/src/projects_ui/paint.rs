@@ -2,6 +2,7 @@
 //! Solo pinta y anota lo pedido (`Intent`); no ejecuta nada.
 
 use super::*;
+use crate::keyboard::{grid_move, NavKey, Stop};
 use crate::projects_view::visible_range;
 use crate::toasts::ToastAction;
 
@@ -59,6 +60,12 @@ fn paint_notices(ui: &mut egui::Ui, state: &ProjectsScreenRes, out: &mut Vec<Int
                 out.push(Intent::DismissNotice(i));
             }
         });
+        // El error técnico, plegado: la frase de arriba basta para la mayoría.
+        if let Some(details) = &notice.details {
+            ui.collapsing("Detalles", |ui| {
+                ui.weak(details);
+            });
+        }
     }
 }
 
@@ -76,8 +83,12 @@ fn paint_list(
     ui.heading("Tus proyectos");
     ui.add_space(8.0);
     let has_resume = cards.first().is_some_and(|c| c.kind == CardKind::Resume);
+    let mut stop: Option<Stop> = None;
     ui.horizontal(|ui| {
         let new = ui.add_enabled(!busy, egui::Button::new("+ Nuevo proyecto"));
+        if new.has_focus() {
+            stop = Some(Stop::NewProject);
+        }
         if focus && !has_resume {
             new.request_focus();
         }
@@ -85,25 +96,40 @@ fn paint_list(
             requested.push(Intent::New);
         }
         ui.weak("Ctrl+N");
-        if ui.add_enabled(!busy, egui::Button::new("Importar…")).clicked() {
+        let import = ui.add_enabled(!busy, egui::Button::new("Importar…"));
+        if import.has_focus() {
+            stop = Some(Stop::Import);
+        }
+        if import.clicked() {
             requested.push(Intent::Import);
         }
         // Solo escritorio: la web no tiene carpeta de proyectos que elegir.
         #[cfg(not(target_arch = "wasm32"))]
-        if ui.button("Carpeta de proyectos…").clicked() {
-            requested.push(Intent::OpenFolderSettings);
+        {
+            let folder = ui.button("Carpeta de proyectos…");
+            if folder.has_focus() {
+                stop = Some(Stop::FolderSettings);
+            }
+            if folder.clicked() {
+                requested.push(Intent::OpenFolderSettings);
+            }
         }
         let in_trash = state.trash_count();
         let label = if in_trash > 0 { format!("Papelera ({in_trash})") } else { "Papelera".into() };
-        if ui.button(label).clicked() {
+        let trash = ui.button(label);
+        if trash.has_focus() {
+            stop = Some(Stop::Trash);
+        }
+        if trash.clicked() {
             requested.push(Intent::ShowTrash);
         }
     });
     ui.add_space(8.0);
-    paint_search_and_order(ui, state);
+    stop = paint_search_and_order(ui, state).or(stop);
     ui.add_space(4.0);
     paint_notices(ui, state, requested);
     ui.separator();
+    state.focused_stop = stop;
     if cards.is_empty() {
         ui.add_space(24.0);
         match state.list_message() {
@@ -134,23 +160,53 @@ fn paint_list(
         let painted = visible_range(cards.len(), cols, row_height, top, height, 0.0);
         // Una pantalla de margen por arriba y por abajo para las miniaturas.
         wanted = visible_range(cards.len(), cols, row_height, top, height, height);
-        for index in painted {
-            let card = &cards[index];
+        let rect_of = |index: usize| {
             let (row, col) = (index / cols, index % cols);
             let offset = egui::vec2(col as f32 * (CARD_WIDTH + GAP), row as f32 * row_height);
-            let rect =
-                egui::Rect::from_min_size(origin + offset, egui::vec2(CARD_WIDTH, CARD_HEIGHT));
+            egui::Rect::from_min_size(origin + offset, egui::vec2(CARD_WIDTH, CARD_HEIGHT))
+        };
+        // La tarjeta a la que hay que dar el foco (flechas, o tras eliminar la que lo
+        // tenía). Si aún no está pintada, se desplaza hasta ella y entra el próximo
+        // fotograma.
+        let target = state.focus_target().and_then(|id| cards.iter().position(|c| c.id == id));
+        match target {
+            Some(i) if !painted.contains(&i) => ui.scroll_to_rect(rect_of(i), None),
+            Some(_) => {}
+            None => state.focus_target = None,
+        }
+        for index in painted {
+            let card = &cards[index];
+            let rect = rect_of(index);
+            let focus_here = target == Some(index);
             ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                 match (&mut rename_text, card.renaming) {
                     (Some(text), true) => paint_rename(ui, text, rename_focus, requested),
                     _ => {
                         let thumb = thumb_for(ui.ctx(), state, card.id);
-                        paint_card(ui, card, &thumb, busy, focus, requested, focused);
+                        paint_card(ui, card, &thumb, busy, focus, focus_here, requested, focused);
                     }
                 }
             });
+            if focus_here {
+                ui.scroll_to_rect(rect, None);
+                state.focus_target = None;
+            }
+        }
+        // Flechas, Inicio y Fin: se mueven por la cuadrícula desde la tarjeta con foco.
+        if let (Some(id), Some(key)) = (*focused, nav_key(ui)) {
+            if let Some(from) = cards.iter().position(|c| c.id == id) {
+                let to = grid_move(from, cards.len(), cols, key);
+                if to != from {
+                    requested.push(Intent::FocusCard(cards[to].id));
+                }
+            }
         }
     });
+    if let Some(id) = *focused {
+        if let Some(i) = cards.iter().position(|c| c.id == id) {
+            state.focused_stop = Some(Stop::Card(i));
+        }
+    }
     state.set_viewport(wanted);
     if let Some(text) = rename_text {
         state.set_rename_text(&text);
@@ -191,29 +247,41 @@ fn thumb_for(ctx: &egui::Context, state: &mut ProjectsScreenRes, id: ProjectId) 
 }
 
 /// El cuadro de búsqueda (filtra al escribir) y el selector de orden.
-fn paint_search_and_order(ui: &mut egui::Ui, state: &mut ProjectsScreenRes) {
+/// Devuelve qué puesto de la fila tiene el foco, si alguno.
+fn paint_search_and_order(ui: &mut egui::Ui, state: &mut ProjectsScreenRes) -> Option<Stop> {
     use crate::projects_view::SortOrder;
+    let mut stop = None;
     ui.horizontal(|ui| {
         let mut query = state.query().to_string();
         let search = egui::TextEdit::singleline(&mut query)
             .hint_text("Buscar proyectos…")
             .desired_width(240.0);
-        if ui.add(search).changed() {
+        let response = ui.add(search);
+        if std::mem::take(&mut state.search_focus_pending) {
+            response.request_focus();
+        }
+        if response.has_focus() {
+            stop = Some(Stop::Search);
+        }
+        if response.changed() {
             state.set_query(&query);
         }
         let mut order = state.order();
-        egui::ComboBox::from_id_salt("orden_de_proyectos").selected_text(order.label()).show_ui(
-            ui,
-            |ui| {
+        let combo = egui::ComboBox::from_id_salt("orden_de_proyectos")
+            .selected_text(order.label())
+            .show_ui(ui, |ui| {
                 for option in SortOrder::ALL {
                     ui.selectable_value(&mut order, option, option.label());
                 }
-            },
-        );
+            });
+        if combo.response.has_focus() {
+            stop = Some(Stop::Sort);
+        }
         if order != state.order() {
             state.request(Intent::SetOrder(order));
         }
     });
+    stop
 }
 
 /// El cuadro de texto que sustituye a la tarjeta mientras se renombra. Enter o
@@ -235,14 +303,32 @@ fn paint_rename(ui: &mut egui::Ui, text: &mut String, focus: bool, out: &mut Vec
     }
 }
 
+/// La tecla de movimiento por la cuadrícula pulsada en este fotograma (la consume).
+fn nav_key(ui: &egui::Ui) -> Option<NavKey> {
+    const KEYS: [(egui::Key, NavKey); 6] = [
+        (egui::Key::ArrowLeft, NavKey::Left),
+        (egui::Key::ArrowRight, NavKey::Right),
+        (egui::Key::ArrowUp, NavKey::Up),
+        (egui::Key::ArrowDown, NavKey::Down),
+        (egui::Key::Home, NavKey::Home),
+        (egui::Key::End, NavKey::End),
+    ];
+    ui.input_mut(|i| {
+        KEYS.iter()
+            .find_map(|(key, nav)| i.consume_key(egui::Modifiers::NONE, *key).then_some(*nav))
+    })
+}
+
 /// Una tarjeta: miniatura arriba, nombre y fecha debajo. Clic o Enter abren; doble
 /// clic sobre el nombre lo renombra; «⋯» y el botón derecho dan las demás acciones.
+#[allow(clippy::too_many_arguments)]
 fn paint_card(
     ui: &mut egui::Ui,
     card: &Card,
     thumb: &ThumbPaint,
     busy: bool,
     focus: bool,
+    focus_here: bool,
     out: &mut Vec<Intent>,
     focused: &mut Option<ProjectId>,
 ) {
@@ -262,11 +348,22 @@ fn paint_card(
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, format!("{title}. {detail}"))
     });
-    if focus && card.kind == CardKind::Resume {
+    if (focus && card.kind == CardKind::Resume) || focus_here {
         response.request_focus();
     }
     if response.has_focus() {
         *focused = Some(card.id);
+        // Las flechas son de la cuadrícula (las gestiona `paint_list`), no del foco de egui.
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
     }
     if response.clicked() && !busy {
         out.push(Intent::Open(card.id));

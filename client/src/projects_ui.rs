@@ -70,6 +70,8 @@ pub struct Notice {
     pub level: Level,
     /// Un botón «Abrir» que lleva a este proyecto.
     pub open: Option<ProjectId>,
+    /// El detalle técnico (el error del almacén), plegado bajo «Detalles».
+    pub details: Option<String>,
 }
 
 /// Qué es una tarjeta de la lista.
@@ -188,6 +190,10 @@ pub enum Intent {
     RenameCancel,
     /// «Carpeta de proyectos…» (solo escritorio).
     OpenFolderSettings,
+    /// Lleva el foco a una tarjeta (flechas, o tras eliminar la que lo tenía).
+    FocusCard(ProjectId),
+    /// Ctrl+F.
+    FocusSearch,
 }
 
 /// Qué lista enseña la pantalla.
@@ -294,6 +300,12 @@ pub struct ProjectsScreenRes {
     folder_requested: bool,
     /// El ajuste de carpeta está moviendo proyectos: nada de abrir ni crear.
     folder_busy: bool,
+    /// La tarjeta a la que el pintado debe dar el foco (y llevar a la vista).
+    focus_target: Option<ProjectId>,
+    /// Falta dar el foco al cuadro de búsqueda (Ctrl+F).
+    search_focus_pending: bool,
+    /// El puesto con el foco en el último fotograma (para el orden de Tab y los tests).
+    focused_stop: Option<crate::keyboard::Stop>,
     batches: HashMap<u64, ImportBatch>,
     next_batch: u64,
     import_requested: bool,
@@ -334,6 +346,9 @@ impl Default for ProjectsScreenRes {
             root_note: None,
             folder_requested: false,
             folder_busy: false,
+            focus_target: None,
+            search_focus_pending: false,
+            focused_stop: None,
             batches: HashMap::new(),
             next_batch: 1,
             import_requested: false,
@@ -403,7 +418,18 @@ impl ProjectsScreenRes {
     }
 
     pub fn push_notice(&mut self, level: Level, text: impl Into<String>, open: Option<ProjectId>) {
-        self.notices.push(Notice { text: text.into(), level, open });
+        self.notices.push(Notice { text: text.into(), level, open, details: None });
+    }
+
+    /// Un fallo del almacén: la frase clara arriba y el error técnico plegado en
+    /// «Detalles» (un aviso nunca es un volcado de errores).
+    pub fn push_failure(&mut self, summary: impl Into<String>, error: impl std::fmt::Display) {
+        self.notices.push(Notice {
+            text: summary.into(),
+            level: Level::Error,
+            open: None,
+            details: Some(error.to_string()),
+        });
     }
 
     pub fn dismiss_notice(&mut self, index: usize) {
@@ -443,6 +469,16 @@ impl ProjectsScreenRes {
     /// ¿Se pidió abrir «Carpeta de proyectos…»? (una sola vez)
     pub fn take_folder_request(&mut self) -> bool {
         std::mem::take(&mut self.folder_requested)
+    }
+
+    /// La tarjeta a la que hay que dar el foco, si hay una pendiente.
+    pub fn focus_target(&self) -> Option<ProjectId> {
+        self.focus_target
+    }
+
+    /// El puesto con el foco en el último fotograma pintado.
+    pub fn focused_stop(&self) -> Option<crate::keyboard::Stop> {
+        self.focused_stop
     }
 
     /// El ajuste «Carpeta de proyectos…» avisa de que está trabajando.
@@ -630,9 +666,9 @@ impl ProjectsScreenRes {
         self.track(req, Tag::Migrate);
     }
 
-    fn fail(&mut self, text: String) {
+    fn fail(&mut self, summary: &str, error: &StoreError) {
         self.flow = Flow::Idle;
-        self.push_notice(Level::Error, text, None);
+        self.push_failure(summary, error);
     }
 
     /// Aplica una respuesta del almacén. Devuelve el proyecto cuando ya está
@@ -651,13 +687,7 @@ impl ProjectsScreenRes {
                 self.thumbs.retain(|id, _| alive.contains(id));
                 self.loaded = true;
             }
-            (Tag::List, Err(e)) => {
-                self.push_notice(
-                    Level::Error,
-                    format!("No se pudo leer tu lista de proyectos: {e}"),
-                    None,
-                );
-            }
+            (Tag::List, Err(e)) => self.push_failure("No se pudo leer tu lista de proyectos.", e),
             (Tag::Session, Ok(StoreReply::Session(state))) => self.resume = state.active,
             (Tag::Prefs, Ok(StoreReply::Prefs(prefs))) => {
                 self.order = crate::projects_view::SortOrder::from_pref(prefs.sort.as_deref());
@@ -673,7 +703,7 @@ impl ProjectsScreenRes {
                 self.highlight = Some(meta.id);
                 self.begin_open(meta.id, client);
             }
-            (Tag::Create, Err(e)) => self.fail(format!("No se pudo crear el proyecto: {e}")),
+            (Tag::Create, Err(e)) => self.fail("No se pudo crear el proyecto.", e),
             (Tag::Acquire { id }, Ok(StoreReply::Acquired)) => {
                 let req = client.submit(StoreRequest::Open { id });
                 self.track(req, Tag::Open { id, writable: true });
@@ -684,7 +714,7 @@ impl ProjectsScreenRes {
                 self.track(req, Tag::Open { id, writable: false });
             }
             (Tag::Acquire { .. }, Err(e)) => {
-                self.fail(format!("No se pudo abrir el proyecto: {e}"));
+                self.fail("No se pudo abrir el proyecto.", e);
             }
             (Tag::Open { id, writable }, Ok(StoreReply::Opened(opened))) => {
                 if writable {
@@ -711,7 +741,7 @@ impl ProjectsScreenRes {
                 if writable {
                     client.submit(StoreRequest::Release { id });
                 }
-                self.fail(format!("No se pudo abrir el proyecto: {e}"));
+                self.fail("No se pudo abrir el proyecto.", e);
             }
             (Tag::ImportProject { batch, .. }, Ok(StoreReply::Imported(meta))) => {
                 self.import_created(batch, meta.id, meta.name.as_str().to_string(), None);
@@ -758,26 +788,39 @@ impl ProjectsScreenRes {
                 );
             }
             (Tag::Trash { id, name }, Ok(StoreReply::Trashed(meta))) => {
+                // Si la tarjeta eliminada tenía el foco, el teclado no se queda en el
+                // aire: pasa a la que ocupa su lugar (o a «+ Nuevo proyecto»).
+                let had_focus = self.focused == Some(id);
+                let before: Vec<ProjectId> =
+                    self.cards(UtcMillis(0)).iter().map(|c| c.id).collect();
                 self.replace_meta(meta);
+                if had_focus {
+                    let after: Vec<ProjectId> =
+                        self.cards(UtcMillis(0)).iter().map(|c| c.id).collect();
+                    let removed = before.iter().position(|c| *c == id).unwrap_or(0);
+                    match crate::keyboard::neighbor_after_removal(removed, after.len()) {
+                        Some(i) => self.focus_target = Some(after[i]),
+                        None => self.focus_pending = true,
+                    }
+                }
                 if self.resume == Some(id) {
                     self.resume = None;
                 }
                 self.toasts.push_undo(format!("Se eliminó «{name}»."), id);
             }
             (Tag::Trash { name, .. }, Err(e)) => {
-                self.push_notice(Level::Error, format!("No se pudo eliminar «{name}»: {e}"), None);
+                self.push_failure(format!("No se pudo eliminar «{name}»."), e);
             }
             (Tag::Restore { .. }, Ok(StoreReply::Restored(meta))) => self.replace_meta(meta),
             (Tag::Restore { name }, Err(e)) => {
-                self.push_notice(Level::Error, format!("No se pudo restaurar «{name}»: {e}"), None);
+                self.push_failure(format!("No se pudo restaurar «{name}»."), e);
             }
             (Tag::Purge { id }, Ok(StoreReply::Purged)) => {
                 self.projects.retain(|p| p.meta.id != id);
             }
             (Tag::Purge { id }, Err(e)) => {
                 let name = self.name_of(id).unwrap_or_else(|| "el proyecto".to_string());
-                let text = format!("No se pudo eliminar «{name}» para siempre: {e}");
-                self.push_notice(Level::Error, text, None);
+                self.push_failure(format!("No se pudo eliminar «{name}» para siempre."), e);
             }
             // Lo vencido ya se purgó (o no se pudo: da igual): se relee la lista.
             (Tag::PurgeExpired, _) => {
@@ -787,14 +830,14 @@ impl ProjectsScreenRes {
             (Tag::Rename { .. }, Ok(StoreReply::Renamed(meta))) => self.replace_meta(meta),
             (Tag::Rename { id }, Err(e)) => {
                 let name = self.name_of(id).unwrap_or_else(|| "el proyecto".to_string());
-                self.push_notice(Level::Error, format!("No se pudo renombrar «{name}»: {e}"), None);
+                self.push_failure(format!("No se pudo renombrar «{name}»."), e);
             }
             (Tag::Export { name }, Ok(StoreReply::Exported(bytes))) => {
                 self.export_ready =
                     Some((crate::project_session::export_file_name(&name), bytes.clone()));
             }
             (Tag::Export { name }, Err(e)) => {
-                self.push_notice(Level::Error, format!("No se pudo exportar «{name}»: {e}"), None);
+                self.push_failure(format!("No se pudo exportar «{name}»."), e);
             }
             // Una respuesta de otro tipo para esa petición no existe.
             _ => {}
@@ -1169,6 +1212,8 @@ impl ProjectsScreenRes {
             Intent::RenameConfirm => self.confirm_rename(client),
             Intent::RenameCancel => self.cancel_rename(),
             Intent::OpenFolderSettings => self.folder_requested = true,
+            Intent::FocusCard(id) => self.focus_target = Some(id),
+            Intent::FocusSearch => self.search_focus_pending = true,
             Intent::SetOrder(order) => self.set_order(order, client),
             Intent::Search(text) => self.set_query(&text),
         }
@@ -1235,6 +1280,27 @@ pub fn key_intent(
         (Some(id), true, _) => Some(Intent::Delete(id)),
         (Some(id), false, true) => Some(Intent::BeginRename(id)),
         _ => None,
+    }
+}
+
+/// Qué hace Escape sobre la pantalla de proyectos. Escape también lo gastan, antes que
+/// esto, el renombrado en línea (cancela) y la confirmación de borrado (Cancelar):
+/// mientras uno de los dos está activo no hace nada más.
+pub fn escape_intent(
+    view: ListView,
+    renaming: bool,
+    confirming: bool,
+    search_focused: bool,
+    query_empty: bool,
+) -> Option<Intent> {
+    if renaming || confirming {
+        return None;
+    }
+    match view {
+        ListView::Trash => Some(Intent::ShowProjects),
+        ListView::Projects => {
+            (search_focused && !query_empty).then(|| Intent::Search(String::new()))
+        }
     }
 }
 
@@ -1342,6 +1408,22 @@ pub fn projects_actions(
         if ctrl && keys.just_pressed(KeyCode::KeyN) {
             state.request(Intent::New);
         }
+        // Ctrl+F lleva el foco a la búsqueda (solo existe en la lista de proyectos).
+        if ctrl && keys.just_pressed(KeyCode::KeyF) && state.view() == ListView::Projects {
+            state.request(Intent::FocusSearch);
+        }
+        if keys.just_pressed(KeyCode::Escape) {
+            let searching = state.focused_stop() == Some(crate::keyboard::Stop::Search);
+            if let Some(intent) = escape_intent(
+                state.view(),
+                state.is_renaming(),
+                state.confirming().is_some(),
+                searching,
+                state.query().is_empty(),
+            ) {
+                state.request(intent);
+            }
+        }
         if let Some(intent) = key_intent(
             state.view(),
             state.focused_card(),
@@ -1408,6 +1490,12 @@ mod tests_danado;
 
 #[cfg(test)]
 mod tests_carpeta;
+
+#[cfg(test)]
+mod tests_teclado;
+
+#[cfg(test)]
+mod tests_detalles;
 
 #[cfg(test)]
 mod tests_thumbs;
