@@ -12,7 +12,7 @@
 //! el estado y su lógica.
 
 use project_store::root::{
-    config_dir_for_settings, default_projects_dir, resolve_root, PlatformDirs, RootError,
+    config_dir_for_settings, default_projects_dir, resolve_root_checked, PlatformDirs, RootError,
     RootResolution,
 };
 use project_store::settings::load_settings;
@@ -43,6 +43,12 @@ pub fn platform_dirs() -> PlatformDirs {
 /// Decide la carpeta de proyectos. Solo LEE `config.json` (no lo crea ni lo
 /// toca) y no crea ninguna carpeta de proyectos.
 pub fn resolve_startup_root(dirs: &PlatformDirs) -> StartupRoot {
+    resolve_startup_root_in(dirs, &install_dir())
+}
+
+/// Como [`resolve_startup_root`] con la carpeta de instalación inyectable (para probarla).
+/// Revalida la carpeta de `config.json` con las reglas de instalación (S3, INV-8).
+pub fn resolve_startup_root_in(dirs: &PlatformDirs, install_dir: &std::path::Path) -> StartupRoot {
     let (settings, warning) = match config_dir_for_settings(dirs) {
         Some(config_dir) => {
             // Una carpeta de configuración inexistente se lee como «sin ajustes».
@@ -53,7 +59,7 @@ pub fn resolve_startup_root(dirs: &PlatformDirs) -> StartupRoot {
         }
         None => (Default::default(), None),
     };
-    match resolve_root(&settings, dirs) {
+    match resolve_root_checked(&settings, dirs, install_dir) {
         Ok(RootResolution::Default(path)) => StartupRoot::Ready { path, custom: false, warning },
         Ok(RootResolution::Custom(path)) => StartupRoot::Ready { path, custom: true, warning },
         Ok(RootResolution::Unavailable { path, reason }) => {
@@ -61,6 +67,15 @@ pub fn resolve_startup_root(dirs: &PlatformDirs) -> StartupRoot {
         }
         Err(e @ RootError::NoDataDir) => StartupRoot::NoDataDir { message: e.to_string() },
     }
+}
+
+/// La carpeta donde está el ejecutable (la «carpeta de instalación»). Vacía si el
+/// sistema no la da: entonces ninguna regla de instalación puede dispararse.
+pub fn install_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -113,6 +128,45 @@ mod tests {
         assert_eq!(r, StartupRoot::Ready { path: elegida, custom: true, warning: None });
     }
 
+    /// S3 (INV-8): un `config.json` editado a mano que apunta DENTRO de la instalación
+    /// no se acepta al arrancar: pantalla «No se encuentra tu carpeta…» con la causa,
+    /// sin crear nada y sin tocar `config.json`.
+    #[test]
+    fn una_carpeta_dentro_de_la_instalacion_pide_decidir_con_la_causa_y_no_toca_nada() {
+        let e = entorno();
+        let instalacion = e._raiz.path().join("programa");
+        let dentro = instalacion.join("mis-proyectos");
+        std::fs::create_dir_all(&dentro).unwrap();
+        let ajustes = AppSettings { projects_dir: Some(dentro.clone()), ..Default::default() };
+        let json = ajustes.to_json();
+        escribir_config(&e, &json);
+        let r = resolve_startup_root_in(&e.dirs, &instalacion);
+        let StartupRoot::Unavailable { path, reason, default_dir } = r else {
+            panic!("se esperaba Unavailable, salió {r:?}")
+        };
+        assert_eq!(path, dentro);
+        assert!(reason.contains("instalación"), "la causa: {reason}");
+        assert_eq!(default_dir, Some(por_defecto(&e)));
+        assert_eq!(std::fs::read_dir(&dentro).unwrap().count(), 0, "no se creó nada dentro");
+        assert!(!e.dirs.data_dir.as_ref().unwrap().exists(), "ni otra raíz");
+        let cfg = e.dirs.config_dir.as_ref().unwrap().join("Origami Patterns/config.json");
+        assert_eq!(std::fs::read_to_string(cfg).unwrap(), json, "config.json intacto");
+    }
+
+    #[test]
+    fn una_carpeta_fuera_de_la_instalacion_arranca_como_siempre() {
+        let e = entorno();
+        let instalacion = e._raiz.path().join("programa");
+        std::fs::create_dir_all(&instalacion).unwrap();
+        let elegida = e._raiz.path().join("mis-proyectos");
+        std::fs::create_dir_all(&elegida).unwrap();
+        let ajustes = AppSettings { projects_dir: Some(elegida.clone()), ..Default::default() };
+        escribir_config(&e, &ajustes.to_json());
+        assert_eq!(
+            resolve_startup_root_in(&e.dirs, &instalacion),
+            StartupRoot::Ready { path: elegida, custom: true, warning: None }
+        );
+    }
     #[test]
     fn una_carpeta_inaccesible_pide_decidir_y_no_crea_otra_raiz() {
         let e = entorno();

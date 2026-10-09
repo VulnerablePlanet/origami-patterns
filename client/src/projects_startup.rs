@@ -76,10 +76,7 @@ fn folder_env(root: &StartupRoot, dirs: &PlatformDirs) -> FolderEnv {
         StartupRoot::Ready { path, .. } | StartupRoot::Unavailable { path, .. } => path.clone(),
         StartupRoot::NoDataDir { .. } => std::path::PathBuf::new(),
     };
-    let install_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
-        .unwrap_or_default();
+    let install_dir = crate::project_store::startup::install_dir();
     FolderEnv {
         current_root,
         default_dir: default_projects_dir(dirs).ok(),

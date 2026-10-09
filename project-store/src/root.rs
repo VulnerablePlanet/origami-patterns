@@ -114,6 +114,28 @@ pub fn resolve_root(
     })
 }
 
+/// Como [`resolve_root`], pero revalida la carpeta ELEGIDA con las reglas de
+/// `validate_projects_dir` que no dependen de «la carpeta actual» (INV-8): un
+/// `config.json` editado a mano que apunta dentro de la instalación se rechaza al
+/// arrancar igual que se rechazaría en el selector. Una carpeta rechazada es
+/// `Unavailable` con la causa; no se crea, ni se mueve, ni se borra nada.
+pub fn resolve_root_checked(
+    settings: &AppSettings,
+    dirs: &PlatformDirs,
+    install_dir: &Path,
+) -> Result<RootResolution, RootError> {
+    let resolution = resolve_root(settings, dirs)?;
+    if let RootResolution::Custom(path) = &resolution {
+        if let Err(rejection) = validate_core(path, None, install_dir, is_network_path) {
+            return Ok(RootResolution::Unavailable {
+                path: path.clone(),
+                reason: rejection.to_string(),
+            });
+        }
+    }
+    Ok(resolution)
+}
+
 /// Por qué una carpeta candidata no sirve (mensajes en español para la UI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathRejection {
@@ -188,6 +210,17 @@ pub(crate) fn validate_with(
     install_dir: &Path,
     is_network: impl Fn(&Path) -> bool,
 ) -> Result<PathVerdict, PathRejection> {
+    validate_core(candidate, Some(current_root), install_dir, is_network)
+}
+
+/// El cuerpo común. Sin `current_root` (la carpeta ya ELEGIDA, al arrancar) solo
+/// rigen las reglas que no dependen de «la carpeta actual».
+fn validate_core(
+    candidate: &Path,
+    current_root: Option<&Path>,
+    install_dir: &Path,
+    is_network: impl Fn(&Path) -> bool,
+) -> Result<PathVerdict, PathRejection> {
     use std::io::ErrorKind;
 
     if candidate.as_os_str().is_empty() {
@@ -235,14 +268,16 @@ pub(crate) fn validate_with(
     // de `app`, y `app/../app/x` sí lo está.
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let install = canon(install_dir);
-    let root = canon(current_root);
-    if resolved.starts_with(&install) {
+    let root = current_root.map(canon);
+    // Sin carpeta de instalación conocida (ruta vacía) no hay regla que aplicar:
+    // una ruta vacía es prefijo de TODAS.
+    if !install_dir.as_os_str().is_empty() && resolved.starts_with(&install) {
         return Err(PathRejection::InsideInstallDir);
     }
-    if resolved.starts_with(&root) {
+    if root.as_ref().is_some_and(|root| resolved.starts_with(root)) {
         return Err(PathRejection::InsideCurrentRoot);
     }
-    if root.starts_with(&resolved) {
+    if root.as_ref().is_some_and(|root| root.starts_with(&resolved)) {
         return Err(PathRejection::ContainsCurrentRoot);
     }
     // Si la carpeta aún no existe, lo que importa es poder crearla: se prueba
@@ -326,6 +361,77 @@ mod tests {
         assert_eq!(count(&datos), 0, "no se creó la raíz por defecto");
     }
 
+    // ------------------------------------------- S3: revalidar al arrancar
+
+    #[test]
+    fn una_carpeta_guardada_dentro_de_la_instalacion_se_rechaza_al_arrancar() {
+        let t = tempfile::tempdir().unwrap();
+        let instalacion = t.path().join("programa");
+        let dentro = instalacion.join("mis-proyectos");
+        fs::create_dir_all(&dentro).unwrap();
+        let datos = t.path().join("datos");
+        let r =
+            resolve_root_checked(&settings(Some(&dentro)), &dirs_with_data(&datos), &instalacion)
+                .unwrap();
+        let RootResolution::Unavailable { path, reason } = r else { panic!("{r:?}") };
+        assert_eq!(path, dentro);
+        assert!(reason.contains("instalación"), "{reason}");
+        assert_eq!(count(&dentro), 0, "no se tocó nada");
+        assert!(!datos.exists(), "ni se creó otra raíz");
+    }
+
+    #[test]
+    fn la_propia_carpeta_de_instalacion_tambien_se_rechaza() {
+        let t = tempfile::tempdir().unwrap();
+        let instalacion = t.path().join("programa");
+        fs::create_dir_all(&instalacion).unwrap();
+        let r = resolve_root_checked(
+            &settings(Some(&instalacion)),
+            &dirs_with_data(t.path()),
+            &instalacion,
+        )
+        .unwrap();
+        assert!(matches!(r, RootResolution::Unavailable { .. }), "{r:?}");
+    }
+
+    #[test]
+    fn una_carpeta_valida_fuera_de_la_instalacion_sigue_siendo_custom() {
+        let t = tempfile::tempdir().unwrap();
+        let instalacion = t.path().join("programa");
+        // `programa2` NO está dentro de `programa` (se compara por componentes).
+        let hermana = t.path().join("programa2");
+        fs::create_dir_all(&instalacion).unwrap();
+        fs::create_dir_all(&hermana).unwrap();
+        let r = resolve_root_checked(
+            &settings(Some(&hermana)),
+            &dirs_with_data(t.path()),
+            &instalacion,
+        )
+        .unwrap();
+        assert_eq!(r, RootResolution::Custom(hermana));
+    }
+
+    #[test]
+    fn sin_carpeta_de_instalacion_conocida_no_se_rechaza_nada_por_ella() {
+        let t = tempfile::tempdir().unwrap();
+        let mia = t.path().join("mis proyectos");
+        fs::create_dir(&mia).unwrap();
+        let r =
+            resolve_root_checked(&settings(Some(&mia)), &dirs_with_data(t.path()), Path::new(""))
+                .unwrap();
+        assert_eq!(r, RootResolution::Custom(mia));
+    }
+    #[test]
+    fn sin_ajuste_o_con_ruta_ausente_se_comporta_como_resolve_root() {
+        let t = tempfile::tempdir().unwrap();
+        let instalacion = t.path().join("programa");
+        let sin = resolve_root_checked(&settings(None), &dirs_with_data(t.path()), &instalacion);
+        assert_eq!(sin, resolve_root(&settings(None), &dirs_with_data(t.path())));
+        let usb = t.path().join("usb");
+        let ausente =
+            resolve_root_checked(&settings(Some(&usb)), &dirs_with_data(t.path()), &instalacion);
+        assert_eq!(ausente, resolve_root(&settings(Some(&usb)), &dirs_with_data(t.path())));
+    }
     #[test]
     fn una_ruta_guardada_que_es_un_archivo_es_unavailable() {
         let t = tempfile::tempdir().unwrap();
