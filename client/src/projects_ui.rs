@@ -160,6 +160,48 @@ pub struct IncomingFile {
     pub bytes: Result<Vec<u8>, String>,
 }
 
+/// Lo más que se importa de una vez. Más que cualquier uso real; es un tope para que un
+/// arrastre accidental (una carpeta entera de PDF) no deje la aplicación decodificando
+/// minutos.
+pub const MAX_IMPORT_FILES: usize = 24;
+
+/// Un archivo ya decodificado (o con la causa de por qué no se pudo), de vuelta del hilo.
+struct Planned {
+    batch: u64,
+    name: String,
+    result: Result<(crate::file_io::IncomingPlan, Vec<u8>), String>,
+}
+
+fn plan_one(batch: u64, name: String, bytes: Vec<u8>) -> Planned {
+    let result = crate::file_io::plan_incoming(&name, &bytes).map(|plan| (plan, bytes));
+    Planned { batch, name, result }
+}
+
+/// El canal por el que vuelven los archivos decodificados en otro hilo. En las pruebas y
+/// en la web (sin hilos) se decodifica en línea.
+struct Planner {
+    inline: bool,
+    tx: std::sync::mpsc::Sender<Planned>,
+    rx: std::sync::Mutex<std::sync::mpsc::Receiver<Planned>>,
+}
+
+impl Planner {
+    fn new() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Planner {
+            inline: cfg!(any(test, target_arch = "wasm32")),
+            tx,
+            rx: std::sync::Mutex::new(rx),
+        }
+    }
+}
+
+impl std::fmt::Debug for Planner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Planner").field("inline", &self.inline).finish()
+    }
+}
+
 /// Los archivos de UNA importación. Se avisa UNA vez al terminar el último.
 #[derive(Debug, Default)]
 struct ImportBatch {
@@ -352,6 +394,7 @@ pub struct ProjectsScreenRes {
     /// El puesto con el foco en el último fotograma (para el orden de Tab y los tests).
     focused_stop: Option<crate::keyboard::Stop>,
     batches: HashMap<u64, ImportBatch>,
+    planner: Planner,
     next_batch: u64,
     import_requested: bool,
     /// El resumen de la última importación terminada (lo recoge quien no pinta los avisos).
@@ -400,6 +443,7 @@ impl Default for ProjectsScreenRes {
             search_focus_pending: false,
             focused_stop: None,
             batches: HashMap::new(),
+            planner: Planner::new(),
             next_batch: 1,
             import_requested: false,
             import_report: None,
@@ -643,31 +687,101 @@ impl ProjectsScreenRes {
     /// se abre; se destaca en la lista. Un `.origami` lo importa el almacén; FOLD,
     /// CP, SVG, PDF y PNG se convierten a documento y se guardan en un proyecto
     /// recién creado. Lo que falla no crea nada y se cuenta en UN solo aviso al final.
-    pub fn import_files(&mut self, files: Vec<IncomingFile>, client: &mut StoreClientRes) {
-        use crate::file_io::{plan_incoming, IncomingPlan};
+    ///
+    /// Decodificar un PNG o un PDF grande cuesta decenas de milisegundos o más: NO se
+    /// hace aquí (el hilo que pinta), sino en un hilo aparte; [`Self::poll_planned`]
+    /// recoge lo que va terminando. Hay un tope de [`MAX_IMPORT_FILES`] archivos por
+    /// lote; el resto se avisa (soltar 500 archivos por error no debe colgar nada).
+    pub fn import_files(&mut self, mut files: Vec<IncomingFile>, client: &mut StoreClientRes) {
         if files.is_empty() {
             return;
+        }
+        if files.len() > MAX_IMPORT_FILES {
+            let rest = files.len() - MAX_IMPORT_FILES;
+            files.truncate(MAX_IMPORT_FILES);
+            let text = format!(
+                "Se importan solo los primeros {MAX_IMPORT_FILES} archivos de cada vez; \
+                 {rest} no se importaron. Vuelve a elegirlos para importar el resto."
+            );
+            self.push_notice(Level::Warning, text, None);
         }
         let batch_id = self.next_batch;
         self.next_batch += 1;
         self.batches.insert(batch_id, ImportBatch { pending: files.len(), ..Default::default() });
+        let mut jobs = Vec::new();
         for file in files {
             let IncomingFile { name, bytes } = file;
-            let plan = bytes.and_then(|b| plan_incoming(&name, &b).map(|p| (p, b)));
-            match plan {
-                Ok((IncomingPlan::Project, bytes)) => {
-                    let suggested = file_stem(&name).unwrap_or_else(|| "Proyecto".to_string());
-                    let req = client.submit(StoreRequest::Import { bytes, suggested });
-                    self.track(req, Tag::ImportProject { batch: batch_id, name });
-                }
-                Ok((IncomingPlan::Pattern(pattern), _)) => {
-                    let req = client.submit(StoreRequest::Create { name: file_stem(&name) });
-                    self.track(req, Tag::ImportCreate { batch: batch_id, name, pattern });
-                }
+            match bytes {
+                Ok(bytes) => jobs.push((name, bytes)),
                 Err(why) => self.import_failed(batch_id, name, why),
             }
         }
+        if self.planner.inline {
+            for (name, bytes) in jobs {
+                let planned = plan_one(batch_id, name, bytes);
+                self.on_planned(planned, client);
+            }
+        } else if !jobs.is_empty() {
+            let tx = self.planner.tx.clone();
+            std::thread::spawn(move || {
+                for (name, bytes) in jobs {
+                    // Si la aplicación ya cerró, nadie escucha: no es un error.
+                    if tx.send(plan_one(batch_id, name, bytes)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         self.import_finished_if_done(batch_id);
+    }
+
+    /// Recoge lo que el hilo de decodificación ya terminó y lo pasa al almacén.
+    pub fn poll_planned(&mut self, client: &mut StoreClientRes) {
+        let ready: Vec<Planned> = match self.planner.rx.lock() {
+            Ok(rx) => rx.try_iter().collect(),
+            Err(_) => return,
+        };
+        for planned in ready {
+            self.on_planned(planned, client);
+        }
+    }
+
+    fn on_planned(&mut self, planned: Planned, client: &mut StoreClientRes) {
+        use crate::file_io::IncomingPlan;
+        let Planned { batch, name, result } = planned;
+        match result {
+            Ok((IncomingPlan::Project, bytes)) => {
+                let suggested = file_stem(&name).unwrap_or_else(|| "Proyecto".to_string());
+                let req = client.submit(StoreRequest::Import { bytes, suggested });
+                self.track(req, Tag::ImportProject { batch, name });
+            }
+            Ok((IncomingPlan::Pattern(pattern), _)) => {
+                let req = client.submit(StoreRequest::Create { name: file_stem(&name) });
+                self.track(req, Tag::ImportCreate { batch, name, pattern });
+            }
+            Err(why) => self.import_failed(batch, name, why),
+        }
+        self.import_finished_if_done(batch);
+    }
+
+    /// Cuántos archivos de una importación están todavía en marcha.
+    pub fn importing(&self) -> usize {
+        self.batches.values().map(|b| b.pending).sum()
+    }
+
+    /// «Importando N archivos…» mientras hay alguno en marcha.
+    pub fn importing_text(&self) -> Option<String> {
+        match self.importing() {
+            0 => None,
+            1 => Some("Importando 1 archivo…".to_string()),
+            n => Some(format!("Importando {n} archivos…")),
+        }
+    }
+
+    /// Decodifica en un hilo aparte (lo normal en la app). Las pruebas síncronas usan
+    /// el modo en línea; las del hilo lo piden con esto.
+    pub fn use_planning_thread(&mut self) {
+        self.planner.inline = false;
     }
 
     fn import_failed(&mut self, batch: u64, name: String, why: String) {
@@ -1491,6 +1605,19 @@ pub fn projects_replies(
     }
 }
 
+/// Recoge lo que el hilo de importación ya decodificó. Corre en CUALQUIER pantalla (un
+/// archivo soltado en el editor también se importa).
+pub fn projects_plan_poll(
+    mut state: ResMut<ProjectsScreenRes>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    if state.importing() == 0 {
+        return;
+    }
+    let Some(mut client) = client else { return };
+    state.poll_planned(&mut client);
+}
+
 /// Ejecuta lo que el usuario pidió: botones (`Intent`) y Ctrl+N.
 pub fn projects_actions(
     time: Res<Time>,
@@ -1564,6 +1691,7 @@ impl Plugin for ProjectsPlugin {
         app.init_resource::<ProjectsScreenRes>()
             .init_resource::<PendingOpenRes>()
             .add_systems(Update, projects_visit)
+            .add_systems(Update, projects_plan_poll.before(projects_replies))
             .add_systems(Update, projects_replies.after(poll_store_replies))
             .add_systems(Update, projects_actions.in_set(ScreenSet::Projects))
             .add_systems(
@@ -1599,6 +1727,9 @@ mod tests_thumbs;
 
 #[cfg(test)]
 mod tests_refresco;
+
+#[cfg(test)]
+mod tests_import_hilo;
 
 #[cfg(test)]
 pub(crate) mod tests_thumbs_support {

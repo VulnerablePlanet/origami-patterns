@@ -124,6 +124,13 @@ fn paint_list(
             requested.push(Intent::ShowTrash);
         }
     });
+    if let Some(text) = state.importing_text() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(text);
+        });
+    }
     ui.add_space(8.0);
     stop = paint_search_and_order(ui, state).or(stop);
     ui.add_space(4.0);
@@ -757,6 +764,19 @@ mod tests {
         {
             assert!(*ancho <= CARD_WIDTH - 16.0, "«{texto}» mide {ancho} y no cabe en la tarjeta");
         }
+    }
+
+    /// LOW 2: mientras se importa, la lista lo dice.
+    #[test]
+    fn la_lista_dice_que_esta_importando() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        listed(&mut state, &mut c);
+        state.batches.insert(1, ImportBatch { pending: 3, ..Default::default() });
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "Importando 3 archivos…"), "{t:?}");
+        state.batches.clear();
+        let t = pintado(&mut state);
+        assert!(!contiene(&t, "Importando"), "{t:?}");
     }
     #[test]
     fn la_lista_ofrece_ir_a_la_papelera_y_enseña_los_proyectos() {

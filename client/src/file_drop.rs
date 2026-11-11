@@ -12,10 +12,12 @@
 //! AL documento abierto sigue teniendo Archivo > «Importar patrón…». El resultado
 //! se dice en la barra de estado del editor.
 //!
-//! Los bytes se leen en un hilo aparte (un PDF grande no debe congelar el
-//! fotograma) y llegan por un canal; el sistema que los entrega los recoge cuando
-//! están. La lógica (traducir eventos, leer, entregar) es pura y se prueba sin
-//! ventana; el pintado de la indicación es un humo headless.
+//! Los bytes se leen en un hilo aparte y llegan por un canal; la DECODIFICACIÓN
+//! (PNG, PDF, SVG…) también va en otro hilo, dentro de `ProjectsScreenRes::import_files`,
+//! con un tope de archivos por lote: un PDF grande no congela el fotograma. El sistema
+//! que entrega los archivos los recoge cuando están. La lógica (traducir eventos, leer,
+//! entregar) es pura y se prueba sin ventana; el pintado de la indicación es un humo
+//! headless.
 
 use std::path::PathBuf;
 use std::sync::{mpsc, Mutex};
