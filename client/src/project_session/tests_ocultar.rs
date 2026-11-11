@@ -126,3 +126,89 @@ fn adoptar_algo_que_no_es_un_guardado_no_hace_nada() {
     assert!(!s.adopt_hide_save(ReqId(9), &StoreRequest::List));
     assert!(!s.has_in_flight());
 }
+
+#[test]
+fn la_clave_solo_cambia_con_lo_que_afecta_a_la_peticion() {
+    let mut s = sesion(true);
+    let k0 = s.hide_key();
+    assert_eq!(s.hide_key(), k0, "leerla no la cambia");
+    // El reloj del autoguardado corre cada fotograma y NO afecta a la petición.
+    s.tick(0.1, &limpio(), None);
+    assert_eq!(s.hide_key(), k0);
+    // Un guardado en vuelo sí.
+    let doc = sucio();
+    assert!(s.tick(AUTOSAVE_PERIOD_SECS + 1.0, &doc, None).is_some());
+    s.attach(ReqId(5));
+    let k1 = s.hide_key();
+    assert_ne!(k1, k0);
+    // Su respuesta (huella nueva, nada en vuelo) también.
+    let saved = project_store::Saved {
+        fingerprint: Fingerprint::of(b"v2"),
+        meta: crate::projects_ui::tests_thumbs_support::proyecto(pid(), 1).meta,
+        cache_stale: false,
+    };
+    s.on_reply(&StoreEnvelope { id: ReqId(5), result: Ok(StoreReply::Saved(saved)) });
+    assert_ne!(s.hide_key(), k1);
+    assert_ne!(sesion(false).hide_key(), k0, "solo lectura");
+}
+
+#[test]
+fn lo_preparado_es_actual_solo_si_coincide_todo() {
+    let s = sesion(true);
+    let doc = sucio();
+    let req = s.hide_save(&doc, None).unwrap();
+    assert!(s.hide_request_is_current(&req, &doc, None));
+    let mut otro = doc.clone();
+    otro.add_crease((0.2, 0.2), (0.4, 0.8), SegmentAssignment::Valley).unwrap().unwrap();
+    assert!(!s.hide_request_is_current(&req, &otro, None), "documento distinto");
+    let distinta = ProjectSessionRes::begin(pid(), true, Fingerprint::of(b"v9"), limpio(), None);
+    assert!(!distinta.hide_request_is_current(&req, &doc, None), "huella distinta");
+    assert!(!s.hide_request_is_current(&StoreRequest::List, &doc, None));
+}
+
+/// Medición (no es un test de corrección): coste POR FOTOGRAMA del guardado de
+/// emergencia con un documento grande, antes (clonar cada fotograma) y después
+/// (clave + `plan`). `cargo test -p client --release -- --ignored --nocapture medicion_hide`
+#[test]
+#[ignore = "medicion: ejecutar en release"]
+fn medicion_hide_coste_por_fotograma() {
+    use crate::web_tabs::HideArming;
+    use std::time::Instant;
+    let mut doc = EditorDocument::default();
+    let mut puestos = 0;
+    for i in 0..900 {
+        let y = 0.05 + 0.9 * (i as f64) / 900.0;
+        if matches!(doc.add_crease((0.05, y), (0.95, y), SegmentAssignment::Mountain), Ok(Some(_)))
+        {
+            puestos += 1;
+        }
+    }
+    let s = sesion(true);
+    let n = 200u32;
+
+    let t = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(s.hide_save(&doc, None));
+    }
+    let antes = t.elapsed().as_secs_f64() * 1e3 / f64::from(n);
+
+    let armed = s.hide_save(&doc, None).unwrap();
+    let mut arming = HideArming::default();
+    arming.plan(&s.hide_key(), false, false, || false);
+    arming.record(true);
+    let t = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(arming.plan(&s.hide_key(), false, true, || false));
+    }
+    let quieto = t.elapsed().as_secs_f64() * 1e3 / f64::from(n);
+
+    let t = Instant::now();
+    for _ in 0..n {
+        std::hint::black_box(s.hide_request_is_current(&armed, &doc, None));
+    }
+    let espurio = t.elapsed().as_secs_f64() * 1e3 / f64::from(n);
+    println!(
+        "MEDICION hide ({puestos} pliegues): antes {antes:.4} ms/fotograma; \
+         despues quieto {quieto:.6} ms; aviso espurio (comparar) {espurio:.4} ms"
+    );
+}

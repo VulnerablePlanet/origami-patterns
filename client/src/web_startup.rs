@@ -16,12 +16,12 @@ use bevy::prelude::*;
 use crate::app_screen::{AppScreen, AppScreenRes};
 use crate::editor_ui::{EditorDocumentRes, EditorViewRes};
 use crate::legacy_autosave::{web_migration_step, web_source, WebMigration};
-use crate::project_session::{project_autosave_tick, view_prefs, ProjectSessionRes};
+use crate::project_session::{project_autosave_tick, view_prefs, HideKey, ProjectSessionRes};
 use crate::project_store::{poll_store_replies, web_events, StoreClientRes};
 use crate::projects_ui::{projects_visit, ProjectsScreenRes};
 use crate::web_import::{projects_import_dialog, projects_import_poll, ProjectsPickRes};
 use crate::web_storage::{memory_mode, WebStoragePlugin};
-use crate::web_tabs::RefreshPolicy;
+use crate::web_tabs::{HideArming, RefreshPolicy};
 
 pub struct WebStartupPlugin;
 
@@ -100,18 +100,29 @@ fn adopt_hide_save(mut session: ResMut<ProjectSessionRes>) {
 }
 
 /// Deja preparada la petición de guardado para el momento de ocultarse la página.
-/// Solo se recalcula en los fotogramas en que cambia el documento, la vista o la
-/// sesión.
+/// Recalcularla CLONA el documento entero, así que solo se hace cuando algo que la
+/// afecta cambió (decide [`HideArming`]): `session.is_changed()` NO sirve de filtro,
+/// porque el autoguardado toma la sesión mutable cada fotograma.
 fn arm_hide_save(
     document: Res<EditorDocumentRes>,
     view: Res<EditorViewRes>,
     session: Res<ProjectSessionRes>,
     client: Option<NonSendMut<StoreClientRes>>,
+    mut arming: Local<HideArming<HideKey>>,
 ) {
-    if !(document.is_changed() || view.is_changed() || session.is_changed()) {
+    let Some(mut client) = client else { return };
+    let prefs = view_prefs(&view);
+    let touched = document.is_changed() || view.is_changed();
+    let key = session.hide_key();
+    let due = arming.plan(&key, touched, web_events::hide_is_armed(), || {
+        web_events::armed_is_current(|armed| {
+            session.hide_request_is_current(armed, &document.0, prefs)
+        })
+    });
+    if !due {
         return;
     }
-    let Some(mut client) = client else { return };
-    let request = session.hide_save(&document.0, view_prefs(&view));
+    let request = session.hide_save(&document.0, prefs);
+    arming.record(request.is_some());
     web_events::arm_hide(request, || client.reserve_id());
 }

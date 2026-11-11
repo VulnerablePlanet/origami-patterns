@@ -130,6 +130,16 @@ pub fn arm_hide(request: Option<StoreRequest>, reserve: impl FnOnce() -> ReqId) 
     });
 }
 
+/// ¿Lo preparado ahora coincide con lo que `is_current` dice? Sin copiar nada.
+pub fn armed_is_current(is_current: impl FnOnce(&StoreRequest) -> bool) -> bool {
+    HIDE.with(|slot| slot.borrow().armed().is_some_and(|(_, request)| is_current(request)))
+}
+
+/// ¿Hay algo preparado ahora mismo?
+pub fn hide_is_armed() -> bool {
+    HIDE.with(|slot| slot.borrow().is_armed())
+}
+
 /// El guardado de emergencia que ya salió y la sesión aún no conoce.
 pub fn take_fired_hide() -> Option<Hide> {
     HIDE.with(|slot| slot.borrow_mut().take_fired())

@@ -124,6 +124,55 @@ impl<T> HideSlot<T> {
     }
 }
 
+/// Decide cuándo hay que RECALCULAR la petición de emergencia (la que clona el
+/// documento entero). `K` resume lo de la sesión que afecta a la petición.
+///
+/// Antes se recalculaba cada fotograma con la sesión «cambiada» (y casi siempre lo
+/// está: el autoguardado la toma mutable): 60 copias del documento por segundo.
+/// Ahora solo se recalcula si cambió la clave, el documento o la vista, o si lo
+/// preparado ya salió (la maleta se llevó) y toca preparar otra.
+#[derive(Debug)]
+pub struct HideArming<K> {
+    key: Option<K>,
+    armed: bool,
+}
+
+impl<K> Default for HideArming<K> {
+    fn default() -> Self {
+        HideArming { key: None, armed: false }
+    }
+}
+
+impl<K: PartialEq + Clone> HideArming<K> {
+    /// ¿Hay que recalcular ahora? `slot_armed`: lo que hay preparado en este
+    /// momento. `armed_is_current` solo se evalúa cuando lo único que avisa es el
+    /// documento o la vista (un aviso espurio de Bevy): si lo preparado ya coincide,
+    /// no se copia nada. Quien recalcule debe llamar luego a [`Self::record`].
+    pub fn plan(
+        &mut self,
+        key: &K,
+        doc_or_view_changed: bool,
+        slot_armed: bool,
+        armed_is_current: impl FnOnce() -> bool,
+    ) -> bool {
+        let key_changed = self.key.as_ref() != Some(key);
+        let departed = self.armed && !slot_armed;
+        if !(key_changed || departed || doc_or_view_changed) {
+            return false;
+        }
+        if !key_changed && !departed && self.armed && armed_is_current() {
+            return false;
+        }
+        self.key = Some(key.clone());
+        true
+    }
+
+    /// Anota si el último recálculo dejó algo preparado.
+    pub fn record(&mut self, armed: bool) {
+        self.armed = armed;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -265,5 +314,85 @@ mod tests {
         let mut v = 0;
         assert!(slot.fire(|t| v = *t));
         assert_eq!(v, 2);
+    }
+
+    // --- HideArming ----------------------------------------------------------
+
+    /// Simula `n` fotogramas y cuenta cuántas veces habría que copiar el documento.
+    fn recalculos(
+        arming: &mut HideArming<u32>,
+        key: u32,
+        changed: bool,
+        slot_armed: bool,
+        frames: usize,
+        outcome: bool,
+    ) -> usize {
+        let mut copies = 0;
+        for _ in 0..frames {
+            if arming.plan(&key, changed, slot_armed, || false) {
+                copies += 1;
+                arming.record(outcome);
+            }
+        }
+        copies
+    }
+
+    #[test]
+    fn sin_cambios_no_se_vuelve_a_copiar_el_documento() {
+        let mut a = HideArming::default();
+        assert_eq!(recalculos(&mut a, 1, false, false, 1, true), 1, "la primera vez prepara");
+        assert_eq!(
+            recalculos(&mut a, 1, false, true, 600, true),
+            0,
+            "10 s a 60 fps: ninguna copia"
+        );
+    }
+
+    #[test]
+    fn un_cambio_del_documento_recalcula_con_el_documento_nuevo() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, true);
+        assert_eq!(recalculos(&mut a, 1, true, true, 1, true), 1);
+        assert_eq!(recalculos(&mut a, 1, false, true, 30, true), 0, "y vuelve a quedarse quieto");
+    }
+
+    #[test]
+    fn un_aviso_espurio_con_lo_preparado_al_dia_no_copia() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, true);
+        assert!(!a.plan(&1, true, true, || true), "Bevy avisa, pero el documento es el mismo");
+        assert!(a.plan(&1, true, true, || false), "avisa y de verdad cambió");
+    }
+
+    #[test]
+    fn tras_guardar_sin_cambios_se_desarma() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, true);
+        // El guardado confirmado cambia la clave (huella, en vuelo): se recalcula y
+        // `hide_save` devuelve None, que se anota como «nada preparado».
+        assert_eq!(recalculos(&mut a, 2, false, true, 1, false), 1);
+        assert_eq!(recalculos(&mut a, 2, false, false, 120, false), 0, "ya sin nada: quieto");
+    }
+
+    #[test]
+    fn un_cambio_de_clave_recalcula() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, true);
+        assert_eq!(recalculos(&mut a, 7, false, true, 1, true), 1);
+    }
+
+    #[test]
+    fn si_lo_preparado_salio_se_vuelve_a_preparar() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, true);
+        // La maleta se envió (el slot ya no está armado) y la clave no cambió.
+        assert_eq!(recalculos(&mut a, 1, false, false, 1, true), 1);
+    }
+
+    #[test]
+    fn sin_nada_preparado_y_sin_cambios_no_recalcula_en_bucle() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, false);
+        assert_eq!(recalculos(&mut a, 1, false, false, 300, false), 0);
     }
 }

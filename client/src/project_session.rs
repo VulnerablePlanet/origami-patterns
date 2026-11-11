@@ -207,6 +207,18 @@ enum ExportPhase {
     Exporting(Option<ReqId>),
 }
 
+/// Lo de la sesión que afecta a la petición de guardado de emergencia (ver
+/// [`ProjectSessionRes::hide_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HideKey {
+    id: Option<ProjectId>,
+    writable: bool,
+    in_flight: bool,
+    blocked: bool,
+    leaving: bool,
+    fingerprint: Option<Fingerprint>,
+}
+
 /// El proyecto abierto en el editor. Vacío (`id == None`) = sin proyecto.
 #[derive(Resource, Debug, Default)]
 pub struct ProjectSessionRes {
@@ -528,6 +540,38 @@ impl ProjectSessionRes {
             expected: self.fingerprint,
             thumb: ThumbPolicy::Skip,
         })
+    }
+
+    /// Resume lo de la sesión que decide si hay petición de emergencia y cuál es:
+    /// si cambia, hay que recalcularla; si no, lo ya preparado sigue valiendo. El
+    /// documento y la vista se vigilan aparte. NO incluye el reloj del autoguardado.
+    pub fn hide_key(&self) -> HideKey {
+        HideKey {
+            id: self.id,
+            writable: self.writable,
+            in_flight: self.in_flight.is_some(),
+            blocked: self.blocks_autosave(),
+            leaving: self.leaving.is_some(),
+            fingerprint: self.fingerprint,
+        }
+    }
+
+    /// ¿La petición de emergencia ya preparada es exactamente la que se prepararía
+    /// ahora? Compara sin copiar el documento.
+    pub fn hide_request_is_current(
+        &self,
+        request: &StoreRequest,
+        document: &EditorDocument,
+        view: Option<ViewPrefs>,
+    ) -> bool {
+        let StoreRequest::Save { id, document: armed, view: armed_view, expected, .. } = request
+        else {
+            return false;
+        };
+        self.id == Some(*id)
+            && *expected == self.fingerprint
+            && *armed_view == view
+            && **armed == *document
     }
 
     /// Anota como «en vuelo» un guardado de emergencia que ya salió (por el id
