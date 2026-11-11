@@ -313,6 +313,9 @@ enum Tag {
     Create,
     Acquire { id: ProjectId },
     Open { id: ProjectId, writable: bool },
+    // Un «crear / abrir» al que se dejó de esperar (tope de FLOW_TIMEOUT_SECS): su
+    // respuesta aún puede llegar y, si trae un bloqueo propio, hay que soltarlo (L19d).
+    Abandoned(Box<Tag>),
     Migrate,
     ImportProject { batch: u64, name: String },
     ImportCreate { batch: u64, name: String, pattern: Box<crate::file_io::PatternImport> },
@@ -396,6 +399,9 @@ pub struct ProjectsScreenRes {
     flow_secs: f32,
     /// Ya se entregó un proyecto: la pantalla está a punto de cambiar.
     entering: bool,
+    /// El proyecto escribible ya entregado al editor: su bloqueo es el vivo y ninguna
+    /// respuesta tardía de ese mismo id puede soltarlo.
+    entering_id: Option<ProjectId>,
     highlight: Option<ProjectId>,
     intents: Vec<Intent>,
     /// Falta dar el foco inicial.
@@ -456,6 +462,7 @@ impl Default for ProjectsScreenRes {
             load_failed: false,
             flow_secs: 0.0,
             entering: false,
+            entering_id: None,
             highlight: None,
             intents: Vec::new(),
             focus_pending: true,
@@ -505,6 +512,7 @@ impl ProjectsScreenRes {
         self.visiting = true;
         self.list_stale = false; // esta visita ya pide la lista
         self.entering = false;
+        self.entering_id = None;
         // Un «crear» que ya salió (Proyecto nuevo desde el editor) sigue su curso.
         if self.flow != Flow::Creating {
             self.flow = Flow::Idle;
@@ -562,8 +570,8 @@ impl ProjectsScreenRes {
 
     /// Hace correr el reloj del «crear / abrir». Si el almacén no contesta en
     /// [`FLOW_TIMEOUT_SECS`] (su hilo murió, o el disco no responde), se deja de esperar:
-    /// aviso, y la pantalla vuelve a admitir clics. Lo que contestara después se
-    /// ignora (ya no tiene a quién entregarse).
+    /// aviso, y la pantalla vuelve a admitir clics. Lo que contestara después no se
+    /// entrega a nadie, pero si trae un bloqueo propio se SUELTA (`on_late_reply`).
     pub fn tick_flow(&mut self, dt: f32) {
         if self.flow == Flow::Idle {
             self.flow_secs = 0.0;
@@ -573,7 +581,12 @@ impl ProjectsScreenRes {
         if self.flow_secs < FLOW_TIMEOUT_SECS {
             return;
         }
-        self.tags.retain(|_, t| !matches!(t, Tag::Create | Tag::Acquire { .. } | Tag::Open { .. }));
+        // No se tira la etiqueta: la respuesta tardía debe poder soltar su bloqueo.
+        for tag in self.tags.values_mut() {
+            if matches!(tag, Tag::Create | Tag::Acquire { .. } | Tag::Open { .. }) {
+                *tag = Tag::Abandoned(Box::new(tag.clone()));
+            }
+        }
         self.flow = Flow::Idle;
         self.flow_secs = 0.0;
         self.just_created = None;
@@ -693,6 +706,7 @@ impl ProjectsScreenRes {
         self.tags.clear();
         self.visiting = false;
         self.entering = false;
+        self.entering_id = None;
         self.highlight = None;
         self.thumbs.clear();
         self.viewport = 0..0;
@@ -998,6 +1012,7 @@ impl ProjectsScreenRes {
                 self.just_created = Some(meta.id);
                 self.begin_open(meta.id, client);
             }
+            (Tag::Abandoned(inner), result) => self.on_late_reply(*inner, result, client),
             (Tag::Create, Err(e)) => self.fail("No se pudo crear el proyecto.", e),
             (Tag::Acquire { id }, Ok(StoreReply::Acquired)) => {
                 let req = client.submit(StoreRequest::Open { id });
@@ -1018,6 +1033,7 @@ impl ProjectsScreenRes {
                 }
                 self.flow = Flow::Idle;
                 self.entering = true;
+                self.entering_id = writable.then_some(id);
                 let message = (!writable).then(|| {
                     "Este proyecto está abierto en otra ventana. Estás en modo solo lectura."
                         .to_string()
@@ -1151,6 +1167,34 @@ impl ProjectsScreenRes {
             _ => {}
         }
         None
+    }
+
+    /// La respuesta de un «crear / abrir» al que ya no se esperaba (L19d). Nunca cambia de
+    /// pantalla ni toca la sesión; solo suelta el bloqueo propio que pudiera traer:
+    /// `Acquired`, o un `Opened`/error de una apertura escribible. Un `Created` no lo
+    /// toma, pero deja vieja la lista. El bloqueo es UNO por proyecto y ventana
+    /// (`acquire` es idempotente): si el usuario ya reabrió ese mismo proyecto, o lo tiene
+    /// entregado, es el de ESE flujo y no se suelta.
+    fn on_late_reply(
+        &mut self,
+        tag: Tag,
+        result: &Result<StoreReply, StoreError>,
+        client: &mut StoreClientRes,
+    ) {
+        let held = match (tag, result) {
+            (Tag::Create, Ok(StoreReply::Created(_))) => {
+                self.list_stale = true;
+                None
+            }
+            (Tag::Acquire { id }, Ok(StoreReply::Acquired)) => Some(id),
+            (Tag::Open { id, writable: true }, _) => Some(id),
+            _ => None,
+        };
+        let Some(id) = held else { return };
+        let reused = self.flow == Flow::Opening(id) || self.entering_id == Some(id);
+        if !reused {
+            client.submit(StoreRequest::Release { id });
+        }
     }
 
     fn on_migrated(&mut self, outcome: &MigrationOutcome) {

@@ -176,6 +176,21 @@
   el sistema en dar el error. Si se midiera como problema real, el siguiente paso es
   resolver en un hilo y arrancar en un estado «cargando».
 
+### Respuesta tardía tras el tope de espera (L19d)
+
+La pantalla de proyectos deja de esperar un «crear / abrir» a los 15 s
+(`FLOW_TIMEOUT_SECS`). El riesgo: un almacén lento que contesta DESPUÉS con un
+`Acquired` (o un `Opened` escribible) dejaría el bloqueo del SO tomado hasta cerrar la
+aplicación, y otra ventana abriría ese proyecto en solo lectura. Por eso, al vencer el
+tope las etiquetas pendientes no se descartan: pasan a `Tag::Abandoned`, y su respuesta
+tardía NO cambia de pantalla ni toca la sesión; solo envía `Release` si trae un
+bloqueo propio (`Acquired`, `Opened` o error de una apertura escribible). Una respuesta
+de solo lectura no lo trae y no manda nada; un `Created` tardío no toma bloqueo y solo
+deja vieja la lista. Como el bloqueo es uno por proyecto y ventana (`acquire` es
+idempotente), si el usuario ya reabrió ese mismo proyecto (o lo tiene entregado al
+editor), el bloqueo es el de ese flujo y la respuesta vieja NO lo suelta. «Abrir
+igualmente», «Guardar como copia» y la importación no adquieren bloqueo por esta vía.
+
 ## Relación con la identidad (ADR-0011)
 
 Sin cuentas en este cambio. El `ProjectId` (UUID v4) y el puerto `Vfs` son el

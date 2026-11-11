@@ -173,3 +173,110 @@ fn un_error_del_arranque_del_almacen_se_muestra() {
     state.on_reply(&bien, &mut c);
     assert_eq!(state.notices().len(), 1);
 }
+
+// ---- L19d: la respuesta que llega TARDE no deja un bloqueo huérfano ----
+
+/// ¿Sigue el bloqueo del almacén en memoria tomado por «nosotros»? (Otra ventana no
+/// puede tomarlo; si estuviera libre, esta lo toma y el test ya no mira nada más.)
+fn bloqueado(c: &StoreClientRes, id: ProjectId) -> bool {
+    use project_store::Locks;
+    let otra = c.inline_locks().unwrap().peer("testigo");
+    project_store::block_on::block_on(otra.acquire(id)).unwrap().is_err()
+}
+
+#[test]
+fn una_respuesta_tardia_escribible_libera_su_bloqueo_y_no_cambia_la_pantalla() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla");
+    listed(&mut state, &mut c);
+    assert!(state.open_project(id, &mut c));
+    assert!(bloqueado(&c, id), "el almacén ya tomó el bloqueo");
+    state.tick_flow(FLOW_TIMEOUT_SECS + 1.0);
+    // La respuesta (Acquired) llega después del tope.
+    assert!(pump(&mut state, &mut c).is_none(), "no entra en ningún proyecto");
+    assert!(!bloqueado(&c, id), "el bloqueo tardío se soltó");
+    assert!(!state.is_busy());
+}
+
+#[test]
+fn una_apertura_tardia_ya_leida_tambien_libera_su_bloqueo() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla");
+    listed(&mut state, &mut c);
+    assert!(state.open_project(id, &mut c));
+    // Acquired llega a tiempo; el Open sale y su respuesta se queda sin entregar.
+    let acquired = c.drain();
+    for e in &acquired {
+        assert!(state.on_reply(e, &mut c).is_none());
+    }
+    assert!(bloqueado(&c, id));
+    state.tick_flow(FLOW_TIMEOUT_SECS + 1.0);
+    assert!(pump(&mut state, &mut c).is_none());
+    assert!(!bloqueado(&c, id), "el Opened tardío soltó el bloqueo");
+}
+
+#[test]
+fn una_respuesta_tardia_de_solo_lectura_no_suelta_el_bloqueo_de_otra_ventana() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla");
+    listed(&mut state, &mut c);
+    let otra = c.inline_locks().unwrap().peer("otra ventana");
+    project_store::block_on::block_on(project_store::Locks::acquire(&otra, id)).unwrap().unwrap();
+    assert!(state.open_project(id, &mut c));
+    // Locked: se abre para mirar (Open sin bloqueo propio).
+    for e in c.drain() {
+        assert!(state.on_reply(&e, &mut c).is_none());
+    }
+    state.tick_flow(FLOW_TIMEOUT_SECS + 1.0);
+    let antes = c.submit(StoreRequest::List).0;
+    assert!(pump(&mut state, &mut c).is_none());
+    let despues = c.submit(StoreRequest::List).0;
+    assert_eq!(despues, antes + 1, "una respuesta sin bloqueo propio no manda ningún Release");
+    assert!(bloqueado(&c, id), "el bloqueo ajeno sigue intacto: no se mandó ningún Release");
+}
+
+#[test]
+fn reabrir_el_mismo_proyecto_tras_el_tope_deja_un_solo_bloqueo_vivo() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla");
+    listed(&mut state, &mut c);
+    assert!(state.open_project(id, &mut c));
+    state.tick_flow(FLOW_TIMEOUT_SECS + 1.0);
+    // El usuario lo vuelve a pedir ANTES de que llegue la respuesta vieja.
+    assert!(state.open_project(id, &mut c));
+    let opened = pump(&mut state, &mut c).expect("la reapertura entra");
+    assert!(opened.writable && opened.id == id);
+    assert!(bloqueado(&c, id), "el bloqueo de la reapertura NO se soltó con la respuesta vieja");
+}
+
+#[test]
+fn un_crear_tardio_no_abre_nada_y_refresca_la_lista() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    listed(&mut state, &mut c);
+    assert!(state.new_project(0.0, &mut c));
+    state.tick_flow(FLOW_TIMEOUT_SECS + 1.0);
+    assert!(pump(&mut state, &mut c).is_none(), "no abre un proyecto que ya no se esperaba");
+    assert!(state.list_stale, "el proyecto creado tarde aún no está en la lista");
+    assert!(!state.is_busy());
+}
+
+#[test]
+fn una_respuesta_tardia_no_suelta_el_bloqueo_del_proyecto_ya_entregado() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let id = existing(&mut c, "Grulla");
+    listed(&mut state, &mut c);
+    assert!(state.open_project(id, &mut c));
+    state.tick_flow(FLOW_TIMEOUT_SECS + 1.0);
+    assert!(state.open_project(id, &mut c));
+    // Las dos respuestas Acquired: la vieja (r1) y la de la reapertura (r2). Se entrega
+    // primero la nueva (un orden que el hilo no debería dar, pero no se confía en él).
+    let mut replies = c.drain();
+    let vieja = replies.remove(0);
+    for e in replies {
+        assert!(state.on_reply(&e, &mut c).is_none());
+    }
+    let opened = pump(&mut state, &mut c).expect("la reapertura entra");
+    assert!(opened.writable);
+    assert!(state.on_reply(&vieja, &mut c).is_none());
+    assert!(bloqueado(&c, id), "la respuesta vieja NO suelta el bloqueo del proyecto entregado");
+}
