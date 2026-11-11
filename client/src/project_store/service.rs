@@ -55,6 +55,12 @@ impl<V: Vfs, C: Clock, I: IdSource, L: Locks> StoreService<V, C, I, L> {
                 store.set_session(active).await?;
                 StoreReply::SessionSet
             }
+            Rq::AckDurability => {
+                let mut prefs = store.prefs().await;
+                prefs.durability_ack = true;
+                store.set_prefs(&prefs).await?;
+                StoreReply::PrefsSet
+            }
             Rq::Acquire { id } => {
                 self.locks.acquire(id).await?;
                 StoreReply::Acquired

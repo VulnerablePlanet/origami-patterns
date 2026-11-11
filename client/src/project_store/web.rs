@@ -541,9 +541,14 @@ async fn handle_one(
     if let (true, Some(trigger)) = (ok, candidate) {
         if shared.policy.borrow_mut().should_ask(trigger) {
             let status = shared.status.clone();
+            // Mientras el navegador pregunta al usuario (Firefox) no se avisa de que
+            // la persistencia «no está concedida»: aún se está decidiendo.
+            status.borrow_mut().persist_pending = true;
             spawn_local(async move {
                 let granted = request_persist().await;
-                status.borrow_mut().durability = Some(Durability::from_answers(false, granted));
+                let mut status = status.borrow_mut();
+                status.persist_pending = false;
+                status.durability = Some(Durability::from_answers(false, granted));
             });
         }
     }

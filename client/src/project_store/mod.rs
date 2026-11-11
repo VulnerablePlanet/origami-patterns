@@ -115,6 +115,9 @@ pub enum StoreRequest {
     Release {
         id: ProjectId,
     },
+    /// El usuario aceptó el aviso de durabilidad del navegador (`durability_ack` en
+    /// `prefs.json`, sin tocar el resto de las preferencias).
+    AckDurability,
     /// Migra un autoguardado global anterior (sus bytes) a un proyecto «Recuperado».
     /// `origin` identifica de dónde salió: con la huella, evita migrarlo dos veces.
     MigrateLegacy {

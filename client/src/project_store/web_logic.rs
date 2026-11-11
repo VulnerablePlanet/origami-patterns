@@ -110,11 +110,19 @@ pub struct WebStorageStatus {
     pub durability: Option<Durability>,
     /// Se superó el 80 % de la cuota (PS-SIZE-1).
     pub quota_alarm: bool,
+    /// Se pidió `persist()` y el navegador aún no contestó (Firefox espera al
+    /// usuario): no es momento de avisar de que no está concedido.
+    pub persist_pending: bool,
 }
 
 impl Default for WebStorageStatus {
     fn default() -> Self {
-        WebStorageStatus { mode: StorageMode::Probing, durability: None, quota_alarm: false }
+        WebStorageStatus {
+            mode: StorageMode::Probing,
+            durability: None,
+            quota_alarm: false,
+            persist_pending: false,
+        }
     }
 }
 

@@ -78,7 +78,7 @@ fn si_abrir_opfs_falla_es_modo_memoria_con_la_causa_del_fallo() {
 // --- avisos -----------------------------------------------------------------
 
 fn status(mode: StorageMode, alarm: bool) -> WebStorageStatus {
-    WebStorageStatus { mode, durability: None, quota_alarm: alarm }
+    WebStorageStatus { mode, durability: None, quota_alarm: alarm, persist_pending: false }
 }
 
 #[test]

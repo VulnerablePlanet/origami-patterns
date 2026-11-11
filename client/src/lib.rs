@@ -71,6 +71,7 @@ pub mod toasts;
 pub mod ui;
 pub mod ui_panel;
 pub mod view_transition;
+pub mod web_durability;
 pub mod web_import;
 #[cfg(target_arch = "wasm32")]
 pub mod web_startup;

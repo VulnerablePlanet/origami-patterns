@@ -16,6 +16,8 @@ use bevy_egui::{egui, EguiContexts};
 
 use crate::project_store::web_logic::{banner_for, BannerLevel, StorageMode, WebStorageStatus};
 use crate::project_store::StoreClientRes;
+use crate::projects_ui::ProjectsScreenRes;
+use crate::web_durability::{durability_view, NOTICE_TEXT};
 
 /// Lo último que dijo el backend del navegador sobre su almacenamiento.
 #[derive(Resource, Default, Debug, Clone, PartialEq)]
@@ -67,15 +69,81 @@ pub fn storage_banner(mut contexts: EguiContexts, status: Res<WebStorageRes>) ->
     Ok(())
 }
 
+/// Pie permanente de la lista de proyectos (T21.4): el estado de la durabilidad, el
+/// aviso único con «Entendido» y «Exportar todo». La decisión de qué enseñar es de
+/// `web_durability::durability_view` (probada en nativo); aquí solo se pinta.
+pub fn durability_footer(
+    mut contexts: EguiContexts,
+    status: Res<WebStorageRes>,
+    projects: Option<ResMut<ProjectsScreenRes>>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) -> Result {
+    let (Some(mut projects), Some(mut client)) = (projects, client) else { return Ok(()) };
+    let view =
+        durability_view(&status.0, projects.durability_ack(), projects.active_project_count());
+    let Some(footer) = view.footer else { return Ok(()) };
+    let ctx = contexts.ctx_mut()?;
+    egui::TopBottomPanel::bottom("durability_footer")
+        .frame(
+            egui::Frame::new()
+                .fill(ctx.style().visuals.faint_bg_color)
+                .inner_margin(egui::Margin::symmetric(12, 6)),
+        )
+        .show(ctx, |ui| {
+            if view.notice {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(WARNING_FILL, NOTICE_TEXT);
+                    if ui.button("Entendido").clicked() {
+                        projects.ack_durability(&mut client);
+                    }
+                });
+                ui.separator();
+            }
+            ui.horizontal_wrapped(|ui| {
+                let text = egui::RichText::new(footer.text).small();
+                ui.label(if footer.warning { text.color(WARNING_FILL) } else { text.weak() });
+                let running = projects.export_all_running();
+                let button = egui::Button::new("Exportar todo");
+                if ui.add_enabled(footer.can_export_all && !running, button).clicked() {
+                    projects.begin_export_all();
+                }
+                if running {
+                    ui.weak(format!("Exportando… faltan {}", projects.export_all_pending()));
+                }
+            });
+        });
+    Ok(())
+}
+
+/// Avanza «Exportar todo»: una descarga cada pocos cientos de milisegundos para que
+/// el navegador no las bloquee como ráfaga. La descarga en sí la hace
+/// `file_io::projects_export_dialog`, que recoge cada `.origami` según llega.
+pub fn export_all_driver(
+    time: Res<Time>,
+    projects: Option<ResMut<ProjectsScreenRes>>,
+    client: Option<NonSendMut<StoreClientRes>>,
+) {
+    let (Some(mut projects), Some(mut client)) = (projects, client) else { return };
+    if projects.export_all_running() {
+        projects.tick_export_all(time.elapsed().as_millis() as i64, &mut client);
+    }
+}
+
 /// Cablea el estado y el aviso del almacenamiento del navegador.
 pub struct WebStoragePlugin;
 
 impl Plugin for WebStoragePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WebStorageRes>().add_systems(Update, sync_web_storage).add_systems(
-            bevy_egui::EguiPrimaryContextPass,
-            storage_banner.before(crate::projects_ui::projects_ui).before(crate::ui::workspace_ui),
-        );
+        app.init_resource::<WebStorageRes>()
+            .add_systems(Update, (sync_web_storage, export_all_driver))
+            .add_systems(
+                bevy_egui::EguiPrimaryContextPass,
+                (
+                    storage_banner.before(crate::ui::workspace_ui),
+                    durability_footer.run_if(crate::app_screen::in_projects),
+                )
+                    .before(crate::projects_ui::projects_ui),
+            );
     }
 }
 

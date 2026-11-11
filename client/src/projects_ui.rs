@@ -328,6 +328,7 @@ enum Tag {
     Rename { id: ProjectId },
     Prefs,
     SetSort,
+    AckDurability,
     Thumb { id: ProjectId, stamp: UtcMillis },
 }
 
@@ -441,6 +442,10 @@ pub struct ProjectsScreenRes {
     query: String,
     order: crate::projects_view::SortOrder,
     prefs_requested: bool,
+    /// `durability_ack` de `prefs.json`; `None` hasta leer las preferencias (T21.4).
+    durability_ack: Option<bool>,
+    /// «Exportar todo» en marcha (T21.4).
+    export_all: crate::web_durability::ExportAll,
     thumbs: HashMap<ProjectId, ThumbSlot>,
     viewport: std::ops::Range<usize>,
     /// Contador de «pasadas» de miniaturas (marca el uso de cada hueco).
@@ -491,6 +496,8 @@ impl Default for ProjectsScreenRes {
             query: String::new(),
             order: crate::projects_view::SortOrder::default(),
             prefs_requested: false,
+            durability_ack: None,
+            export_all: crate::web_durability::ExportAll::default(),
             thumbs: HashMap::new(),
             viewport: 0..0,
             thumb_tick: 0,
@@ -1008,6 +1015,7 @@ impl ProjectsScreenRes {
             }
             (Tag::Session, Ok(StoreReply::Session(state))) => self.resume = state.active,
             (Tag::Prefs, Ok(StoreReply::Prefs(prefs))) => {
+                self.durability_ack = Some(prefs.durability_ack);
                 self.order = crate::projects_view::SortOrder::from_pref(prefs.sort.as_deref());
             }
             (Tag::Thumb { id, stamp }, Ok(StoreReply::Thumbnail(thumb))) => {
@@ -1016,7 +1024,7 @@ impl ProjectsScreenRes {
             // Es una caché: sin miniatura se pinta el papel, nunca un error.
             (Tag::Thumb { id, stamp }, Err(_)) => self.thumb_arrived(id, stamp, None),
             // Guardar o leer las preferencias nunca es un error para el usuario.
-            (Tag::Prefs | Tag::SetSort, _) => {}
+            (Tag::Prefs | Tag::SetSort | Tag::AckDurability, _) => {}
             (Tag::Create, Ok(StoreReply::Created(meta))) => {
                 self.highlight = Some(meta.id);
                 self.just_created = Some(meta.id);
@@ -1505,6 +1513,58 @@ impl ProjectsScreenRes {
         };
     }
 
+    /// `durability_ack` de `prefs.json` (T21.4): `None` mientras no se hayan leído.
+    pub fn durability_ack(&self) -> Option<bool> {
+        self.durability_ack
+    }
+
+    /// El usuario pulsó «Entendido»: desaparece el aviso y se guarda para siempre.
+    pub fn ack_durability(&mut self, client: &mut StoreClientRes) {
+        self.durability_ack = Some(true);
+        let req = client.submit(StoreRequest::AckDurability);
+        self.track(req, Tag::AckDurability);
+    }
+
+    /// Cuántos proyectos activos hay (la papelera no cuenta).
+    pub fn active_project_count(&self) -> usize {
+        self.projects.iter().filter(|p| p.meta.trashed_at.is_none()).count()
+    }
+
+    /// Empieza «Exportar todo»: una descarga por proyecto activo (también los dañados,
+    /// en bruto), escalonadas por [`Self::tick_export_all`]. `false` si ya estaba en
+    /// marcha o no hay nada que exportar.
+    pub fn begin_export_all(&mut self) -> bool {
+        if self.export_all.is_running() {
+            return false;
+        }
+        let ids: Vec<ProjectId> = sorted_projects(&self.projects, self.order)
+            .into_iter()
+            .filter(|p| p.meta.trashed_at.is_none())
+            .map(|p| p.meta.id)
+            .collect();
+        if ids.is_empty() {
+            return false;
+        }
+        self.export_all = crate::web_durability::ExportAll::new(ids);
+        true
+    }
+
+    pub fn export_all_running(&self) -> bool {
+        self.export_all.is_running()
+    }
+
+    /// Cuántos faltan por pedir.
+    pub fn export_all_pending(&self) -> usize {
+        self.export_all.remaining()
+    }
+
+    /// Pide la siguiente exportación si ya toca (`now_ms` en milisegundos).
+    pub fn tick_export_all(&mut self, now_ms: i64, client: &mut StoreClientRes) {
+        if let Some(id) = self.export_all.next(now_ms) {
+            self.export_project(id, client);
+        }
+    }
+
     /// Cuántos proyectos hay en la papelera.
     pub fn trash_count(&self) -> usize {
         self.projects.iter().filter(|p| p.meta.trashed_at.is_some()).count()
@@ -1959,6 +2019,9 @@ mod tests_thumbs;
 
 #[cfg(test)]
 mod tests_refresco;
+
+#[cfg(test)]
+mod tests_durabilidad;
 
 #[cfg(test)]
 mod tests_import_hilo;
