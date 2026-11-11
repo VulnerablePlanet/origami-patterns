@@ -71,7 +71,10 @@ struct MigratedEntry {
     /// `fnv1a64:<hex>` (la misma huella que la concurrencia optimista).
     hash: String,
     len: u64,
-    project: ProjectId,
+    /// El proyecto creado; `None` si la copia estaba dañada y solo se anotó como vista
+    /// (S4: su aviso sale una vez).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project: Option<ProjectId>,
     at: UtcMillis,
 }
 
@@ -223,13 +226,24 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
             return Ok(MigrationOutcome::AlreadyMigrated);
         }
 
-        let text = match std::str::from_utf8(bytes) {
-            Ok(t) => t,
-            Err(_) => return Ok(MigrationOutcome::Damaged("el archivo no es texto UTF-8".into())),
-        };
-        let file = match load_project(text) {
+        let parsed = std::str::from_utf8(bytes)
+            .map_err(|_| "el archivo no es texto UTF-8".to_string())
+            .and_then(|t| load_project(t).map_err(|e| e.to_string()));
+        let file = match parsed {
             Ok(f) => f,
-            Err(e) => return Ok(MigrationOutcome::Damaged(e.to_string())),
+            Err(why) => {
+                // Dañada: se anota como VISTA (sin proyecto) para que el aviso salga una
+                // sola vez. Si no se puede anotar, avisará otra vez: no es un error.
+                entries.push(MigratedEntry {
+                    origin: origin.to_string(),
+                    hash,
+                    len: fingerprint.len,
+                    project: None,
+                    at: self.clock.now(),
+                });
+                let _ = self.write_root_json(MIGRATED_FILE, &entries).await;
+                return Ok(MigrationOutcome::Damaged(why));
+            }
         };
         if file.document.is_empty() {
             return Ok(MigrationOutcome::Empty);
@@ -241,7 +255,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
             origin: origin.to_string(),
             hash,
             len: fingerprint.len,
-            project: meta.id,
+            project: Some(meta.id),
             at: self.clock.now(),
         });
         if let Err(e) = self.write_root_json(MIGRATED_FILE, &entries).await {

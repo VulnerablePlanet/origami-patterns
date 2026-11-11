@@ -1065,14 +1065,53 @@ pub async fn migrate_legacy_rejects_damaged_and_empty<V: Vfs>(vfs: V) {
         MigrationOutcome::Empty
     );
     assert!(store.list().await.unwrap().is_empty(), "no se creó nada");
-    assert_eq!(
-        store.vfs().read(&VPath::root().join(MIGRATED_FILE).unwrap()).await.unwrap(),
-        None,
-        "no se registró nada"
-    );
+    // Lo dañado se anota como VISTO (S4: el aviso sale una vez), sin proyecto; lo
+    // vacío no se anota (no hay aviso que callar).
+    let bytes =
+        store.vfs().read(&VPath::root().join(MIGRATED_FILE).unwrap()).await.unwrap().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let entries = json.as_array().unwrap();
+    assert_eq!(entries.len(), 4, "las cuatro dañadas, ni la vacía: {json}");
+    assert!(entries.iter().all(|e| e["project"].is_null()), "sin proyecto: {json}");
+    assert!(entries.iter().all(|e| e["origin"] == "cwd:autosave"));
     // Demasiado grande: se rechaza antes de parsear.
     let enorme = vec![b' '; crate::store::MAX_IMPORT_BYTES + 1];
     assert_eq!(store.migrate_legacy("cwd:autosave", &enorme).await, Err(StoreError::TooLarge));
+}
+
+/// S4: una copia automática corrupta avisa UNA vez («dañada»), no en cada carga: se
+/// anota como vista por (origen, huella). El original no se toca (el almacén solo
+/// recibe sus bytes) y otro origen o contenido distinto vuelve a avisar.
+pub async fn migrate_legacy_warns_once_about_a_damaged_copy<V: Vfs>(vfs: V) {
+    use crate::store::MigrationOutcome;
+    let (store, _) = new_store(vfs).await;
+    let roto = b"no es un proyecto";
+    assert!(matches!(
+        store.migrate_legacy("cwd:autosave", roto).await.unwrap(),
+        MigrationOutcome::Damaged(_)
+    ));
+    assert_eq!(
+        store.migrate_legacy("cwd:autosave", roto).await.unwrap(),
+        MigrationOutcome::AlreadyMigrated,
+        "la segunda vez no avisa"
+    );
+    // Otro origen, o el mismo origen con otro contenido roto: avisa de nuevo.
+    assert!(matches!(
+        store.migrate_legacy("exe:autosave", roto).await.unwrap(),
+        MigrationOutcome::Damaged(_)
+    ));
+    assert!(matches!(
+        store.migrate_legacy("cwd:autosave", b"sigue roto").await.unwrap(),
+        MigrationOutcome::Damaged(_)
+    ));
+    assert!(store.list().await.unwrap().is_empty(), "nunca crea nada");
+
+    // Y una copia que se REPARA (mismo origen, contenido bueno) sí se migra.
+    let bueno = legacy_bytes(3);
+    assert!(matches!(
+        store.migrate_legacy("cwd:autosave", &bueno).await.unwrap(),
+        MigrationOutcome::Migrated(_)
+    ));
 }
 
 // ----------------------------------------------------------------- todo
@@ -1115,4 +1154,5 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     clear_session_only_clears_its_own_project(make()).await;
     migrate_legacy_creates_recovered_projects_once(make()).await;
     migrate_legacy_rejects_damaged_and_empty(make()).await;
+    migrate_legacy_warns_once_about_a_damaged_copy(make()).await;
 }

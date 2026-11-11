@@ -65,6 +65,7 @@ contract_tests!(
     clear_session_only_clears_its_own_project,
     migrate_legacy_creates_recovered_projects_once,
     migrate_legacy_rejects_damaged_and_empty,
+    migrate_legacy_warns_once_about_a_damaged_copy,
 );
 
 #[test]
