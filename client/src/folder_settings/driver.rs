@@ -107,8 +107,13 @@ pub struct FolderInflight {
 pub fn switch_root(world: &mut World, path: PathBuf) {
     match StoreClientRes::threaded(path.clone()) {
         Ok(client) => {
-            // Sustituir el recurso suelta el almacén anterior, que se cierra limpio.
+            // El almacén anterior se jubila SIN esperarlo: el hilo principal no se
+            // bloquea con un disco lento, y lo que tuviera en cola se termina aparte.
+            let old = world.remove_non_send_resource::<StoreClientRes>();
             world.insert_non_send_resource(client);
+            if let Some(old) = old {
+                old.retire();
+            }
             if let Some(mut projects) = world.get_resource_mut::<ProjectsScreenRes>() {
                 projects.reset_for_new_root();
                 projects.set_root_problem(None);

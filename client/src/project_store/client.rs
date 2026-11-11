@@ -89,6 +89,16 @@ impl StoreClientRes {
         }
     }
 
+    /// Jubila el almacén sin bloquear al que llama (ver `ThreadBackend::retire`): lo que
+    /// ya estaba en cola se termina en otro hilo. Para cambiar de carpeta.
+    pub fn retire(self) {
+        match self.backend {
+            Backend::Inline(_) => {}
+            #[cfg(not(target_arch = "wasm32"))]
+            Backend::Thread(t) => t.retire(),
+        }
+    }
+
     /// Los bloqueos del backend en memoria: un test toma una `peer` para simular a
     /// OTRA ventana con el proyecto abierto.
     #[doc(hidden)]

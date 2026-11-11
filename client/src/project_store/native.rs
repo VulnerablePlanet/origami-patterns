@@ -41,6 +41,23 @@ impl ThreadBackend {
         Ok(ThreadBackend { jobs, replies, worker: Some(worker) })
     }
 
+    /// Un trabajador de mentira, parado hasta que el test lo suelte (simula un disco
+    /// lento) y que marca `done` al terminar.
+    #[cfg(test)]
+    pub(super) fn blocked_worker_for_tests(
+        release: Receiver<()>,
+        done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        let (jobs, job_rx) = channel::<Job>();
+        let (_reply_tx, replies) = channel::<StoreEnvelope>();
+        let worker = std::thread::spawn(move || {
+            let _ = release.recv();
+            while let Ok(Job::Request(..)) = job_rx.recv() {}
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        ThreadBackend { jobs, replies, worker: Some(worker) }
+    }
+
     pub fn submit(&self, id: ReqId, request: StoreRequest) {
         // Si el hilo ya terminó (cierre), la petición se pierde: no hay a quién
         // contestar. Nunca bloquea ni hace `panic`.
@@ -58,6 +75,28 @@ impl ThreadBackend {
         match self.worker.take() {
             Some(handle) => handle.join().is_ok(),
             None => true,
+        }
+    }
+
+    /// Jubila el backend SIN esperar: avisa al hilo y deja que otro hilo lo espere. El
+    /// hilo trabajador sigue sacando lo que tenía en cola (no se pierde nada) y suelta
+    /// sus bloqueos al terminar, pero quien llama no se queda esperando al disco. Es lo
+    /// que hace falta al cambiar de carpeta: el hilo principal no puede bloquearse con
+    /// un disco o una unidad de red lentos.
+    pub fn retire(mut self) {
+        let _ = self.jobs.send(Job::Shutdown);
+        // El receptor de respuestas viaja con el hilo que espera: si se soltara aquí, el
+        // trabajador vería «el cliente ya no escucha» tras su primera respuesta y
+        // abandonaría lo que le quedaba en cola.
+        let replies = std::mem::replace(&mut self.replies, channel().1);
+        if let Some(handle) = self.worker.take() {
+            // Si no se pudo crear el hilo, `drop` de `handle` lo despega: igual termina solo.
+            let _ = std::thread::Builder::new().name("origami-project-store-retire".into()).spawn(
+                move || {
+                    let _ = handle.join();
+                    drop(replies);
+                },
+            );
         }
     }
 }
@@ -236,6 +275,55 @@ mod tests {
                 );
             }
             b.shutdown();
+        }
+    }
+
+    /// LOW 3 (L19c): jubilar el almacén anterior NO espera al hilo (con un disco lento,
+    /// el hilo principal se quedaba parado en el `join`).
+    #[test]
+    fn jubilar_el_almacen_no_espera_al_hilo_trabajador() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::channel;
+        use std::sync::Arc;
+        let (release_tx, release_rx) = channel::<()>();
+        let done = Arc::new(AtomicBool::new(false));
+        let backend = ThreadBackend::blocked_worker_for_tests(release_rx, done.clone());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            backend.retire();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(2)).expect("retire no debe esperar al hilo");
+        assert!(!done.load(Ordering::SeqCst), "el hilo seguía ocupado");
+        // Cuando el disco responde, el hilo termina lo suyo en segundo plano.
+        release_tx.send(()).unwrap();
+        let limite = Instant::now() + Duration::from_secs(5);
+        while !done.load(Ordering::SeqCst) {
+            assert!(Instant::now() < limite, "el hilo no terminó");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// Lo que estaba en cola al jubilar SE TERMINA: no se pierde ninguna operación.
+    #[test]
+    fn lo_que_estaba_en_cola_al_jubilar_llega_al_disco() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = StoreClientRes::threaded(dir.path().to_path_buf()).unwrap();
+        for _ in 0..5 {
+            a.submit(StoreRequest::Create { name: None });
+        }
+        a.retire();
+        // Un almacén nuevo sobre la misma carpeta acaba viendo los cinco.
+        let mut b = StoreClientRes::threaded(dir.path().to_path_buf()).unwrap();
+        let limite = Instant::now() + Duration::from_secs(20);
+        loop {
+            b.submit(StoreRequest::List);
+            let r = esperar(&mut b, 1);
+            if matches!(&r[0].result, Ok(StoreReply::Listed(l)) if l.len() == 5) {
+                break;
+            }
+            assert!(Instant::now() < limite, "las cinco creaciones no llegaron: {:?}", r[0]);
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 
