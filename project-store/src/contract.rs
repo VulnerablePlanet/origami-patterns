@@ -533,6 +533,30 @@ pub async fn export_returns_the_stored_bytes<V: Vfs>(vfs: V) {
     assert_eq!(store.export(foreign_id(60)).await, Err(StoreError::NotFound));
 }
 
+/// M1 (L19c): tras renombrar, el `.origami` EXPORTADO lleva el nombre actual por dentro
+/// (si no, al reimportarlo manda el nombre interno viejo). Solo cambia ese campo: el
+/// documento y la vista salen idénticos, y sin renombrar los bytes son TAL CUAL.
+pub async fn export_carries_the_current_name<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let m = store.create(Some("Original")).await.unwrap();
+    let doc = rich_document();
+    store.save(m.id, &doc, None, None, ThumbPolicy::Skip).await.unwrap();
+    let stored = store.vfs().read(&project_path(m.id, PROJECT_FILE)).await.unwrap().unwrap();
+    assert_eq!(store.export(m.id).await.unwrap(), stored, "sin renombrar, tal cual");
+
+    store.rename(m.id, "Renombrado").await.unwrap();
+    let bytes = store.export(m.id).await.unwrap();
+    let file = load_project(std::str::from_utf8(&bytes).unwrap()).unwrap();
+    assert_eq!(file.name, "Renombrado", "el nombre interno es el actual");
+    assert_eq!(file.document, doc, "el documento, intacto");
+    // El almacén NO reescribe su propio archivo: solo la copia exportada.
+    let after = store.vfs().read(&project_path(m.id, PROJECT_FILE)).await.unwrap().unwrap();
+    assert_eq!(after, stored, "export no escribe en el almacén");
+    // Ida y vuelta: al reimportarlo manda el nombre NUEVO.
+    let again = store.import(&bytes, "Original").await.unwrap();
+    assert_eq!(again.name.as_str(), "Renombrado");
+}
+
 /// PS-CT-5: `import` crea un proyecto NUEVO.
 pub async fn import_creates_a_new_project<V: Vfs>(vfs: V) {
     let (store, _) = new_store(vfs).await;
@@ -1023,6 +1047,7 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     the_origami_carries_the_stores_name(make()).await;
     rename_keeps_modified_at_and_validates(make()).await;
     export_returns_the_stored_bytes(make()).await;
+    export_carries_the_current_name(make()).await;
     import_creates_a_new_project(make()).await;
     import_of_invalid_files_leaves_no_residue(make()).await;
     import_over_the_limit_is_too_large(make()).await;

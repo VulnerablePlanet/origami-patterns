@@ -513,10 +513,23 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
 
     // ------------------------------------------------------ export/import
 
-    /// Los bytes de `project.origami` TAL CUAL (sin re-serializar), de un
-    /// proyecto activo, en la papelera o dañado.
+    /// Los bytes de `project.origami` de un proyecto activo, en la papelera o dañado.
+    /// TAL CUAL, salvo un caso: si el proyecto se renombró después de su último
+    /// guardado, la COPIA exportada lleva el nombre actual por dentro (si no, al
+    /// reimportarla mandaría el nombre viejo). Solo cambia ese campo (`with_name`); el
+    /// archivo del almacén no se toca (no cambia su huella ni molesta a otra ventana).
     pub async fn export(&self, id: ProjectId) -> Result<Vec<u8>, StoreError> {
-        self.vfs.read(&Self::file(id, PROJECT_FILE)?).await?.ok_or(StoreError::NotFound)
+        let bytes =
+            self.vfs.read(&Self::file(id, PROJECT_FILE)?).await?.ok_or(StoreError::NotFound)?;
+        // Sin meta (o ilegible) no hay nombre fiable: se entregan los bytes tal cual.
+        let Some(meta) = self.read_meta(id).await else { return Ok(bytes) };
+        let patched = std::str::from_utf8(&bytes).ok().and_then(|text| {
+            let current = formats::project::load_project(text).ok()?;
+            (current.name != meta.name.as_str())
+                .then(|| formats::project::with_name(text, meta.name.as_str()))
+                .flatten()
+        });
+        Ok(patched.map_or(bytes, String::into_bytes))
     }
 
     /// Crea un proyecto NUEVO (id nuevo, nunca sobrescribe) desde los bytes de

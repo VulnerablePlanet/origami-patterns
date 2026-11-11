@@ -42,6 +42,7 @@ contract_tests!(
     the_origami_carries_the_stores_name,
     rename_keeps_modified_at_and_validates,
     export_returns_the_stored_bytes,
+    export_carries_the_current_name,
     import_creates_a_new_project,
     import_of_invalid_files_leaves_no_residue,
     import_over_the_limit_is_too_large,
