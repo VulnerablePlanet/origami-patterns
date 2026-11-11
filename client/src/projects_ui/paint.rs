@@ -146,6 +146,15 @@ fn paint_list(
                     ui.weak("Crea el primero con «+ Nuevo proyecto».");
                 }
             }
+            None if state.load_failed() => {
+                ui.colored_label(
+                    egui::Color32::from_rgb(210, 70, 60),
+                    "No se pudo cargar tu lista de proyectos.",
+                );
+                if ui.button("Reintentar").clicked() {
+                    requested.push(Intent::RetryList);
+                }
+            }
             None => {
                 ui.weak("Cargando tus proyectos…");
             }

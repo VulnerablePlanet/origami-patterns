@@ -41,7 +41,7 @@ fn crear_un_proyecto_que_falla_deja_el_detalle_aparte() {
 }
 
 #[test]
-fn eliminar_restaurar_renombrar_y_exportar_un_inexistente_cuentan_su_detalle() {
+fn eliminar_restaurar_y_exportar_un_inexistente_dicen_la_causa() {
     let (mut state, mut c) = (ProjectsScreenRes::default(), client());
     listed(&mut state, &mut c);
     let id = desconocido();
@@ -53,8 +53,12 @@ fn eliminar_restaurar_renombrar_y_exportar_un_inexistente_cuentan_su_detalle() {
     assert_eq!(textos.len(), 3, "{textos:?}");
     for aviso in state.notices() {
         assert!(aviso.text.ends_with('.'), "frase clara: {}", aviso.text);
-        assert!(aviso.details.is_some(), "{aviso:?}");
     }
+    // Eliminar y exportar cuentan el detalle técnico aparte; restaurar uno que ya no
+    // existe (se purgó) lo dice con palabras, sin volcado de error (L19c).
+    let con_detalle = state.notices().iter().filter(|n| n.details.is_some()).count();
+    assert_eq!(con_detalle, 2, "{:?}", state.notices());
+    assert!(textos.iter().any(|t| t.contains("para siempre")), "{textos:?}");
 }
 
 mod pintado {

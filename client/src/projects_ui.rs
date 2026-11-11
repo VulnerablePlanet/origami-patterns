@@ -36,6 +36,13 @@ use crate::projects_view::{matches_query, relative_time, sorted_projects};
 /// Dos «Nuevo proyecto» más seguidos que esto son el mismo clic (antirrebote).
 pub const NEW_DEBOUNCE_SECS: f64 = 0.1;
 
+/// Cuántos avisos como máximo conserva la lista (los más recientes).
+pub const MAX_NOTICES: usize = 5;
+/// Segundos que dura un aviso informativo.
+pub const NOTICE_INFO_SECS: f32 = 20.0;
+/// Segundos de espera a que el almacén conteste a «crear / abrir» antes de rendirse.
+pub const FLOW_TIMEOUT_SECS: f32 = 15.0;
+
 /// Un proyecto ya leído del almacén, listo para que el editor lo adopte.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PendingOpen {
@@ -74,6 +81,8 @@ pub struct Notice {
     pub open: Option<ProjectId>,
     /// El detalle técnico (el error del almacén), plegado bajo «Detalles».
     pub details: Option<String>,
+    /// Segundos que le quedan antes de desaparecer solo (`None`: se queda hasta cerrarlo).
+    pub ttl: Option<f32>,
 }
 
 /// Qué es una tarjeta de la lista.
@@ -240,6 +249,8 @@ pub enum Intent {
     FocusCard(ProjectId),
     /// Ctrl+F.
     FocusSearch,
+    /// «Reintentar» tras no poder leer la lista.
+    RetryList,
 }
 
 /// Qué lista enseña la pantalla.
@@ -379,6 +390,10 @@ pub struct ProjectsScreenRes {
     /// La lista pedida ya no vale (terminó una importación o una migración): hay que
     /// pedirla de nuevo SIN volver a «entrar» en la pantalla (H1).
     list_stale: bool,
+    /// La lista no se pudo leer: la pantalla ofrece «Reintentar» en vez de «Cargando…».
+    load_failed: bool,
+    /// Segundos que lleva en marcha el «crear / abrir» actual.
+    flow_secs: f32,
     /// Ya se entregó un proyecto: la pantalla está a punto de cambiar.
     entering: bool,
     highlight: Option<ProjectId>,
@@ -438,6 +453,8 @@ impl Default for ProjectsScreenRes {
             last_new_at: None,
             visiting: false,
             list_stale: false,
+            load_failed: false,
+            flow_secs: 0.0,
             entering: false,
             highlight: None,
             intents: Vec::new(),
@@ -531,23 +548,85 @@ impl ProjectsScreenRes {
         self.flow != Flow::Idle || self.entering || self.folder_busy
     }
 
+    /// ¿Falló la primera lectura de la lista? (La pantalla ofrece «Reintentar».)
+    pub fn load_failed(&self) -> bool {
+        self.load_failed
+    }
+
+    /// «Reintentar»: vuelve a pedir la lista.
+    fn retry_list(&mut self, client: &mut StoreClientRes) {
+        self.load_failed = false;
+        let list = client.submit(StoreRequest::List);
+        self.track(list, Tag::List);
+    }
+
+    /// Hace correr el reloj del «crear / abrir». Si el almacén no contesta en
+    /// [`FLOW_TIMEOUT_SECS`] (su hilo murió, o el disco no responde), se deja de esperar:
+    /// aviso, y la pantalla vuelve a admitir clics. Lo que contestara después se
+    /// ignora (ya no tiene a quién entregarse).
+    pub fn tick_flow(&mut self, dt: f32) {
+        if self.flow == Flow::Idle {
+            self.flow_secs = 0.0;
+            return;
+        }
+        self.flow_secs += dt;
+        if self.flow_secs < FLOW_TIMEOUT_SECS {
+            return;
+        }
+        self.tags.retain(|_, t| !matches!(t, Tag::Create | Tag::Acquire { .. } | Tag::Open { .. }));
+        self.flow = Flow::Idle;
+        self.flow_secs = 0.0;
+        self.just_created = None;
+        self.push_notice(
+            Level::Warning,
+            "El almacén de proyectos no responde. Inténtalo de nuevo; si sigue igual, \
+             reinicia la aplicación (tu trabajo guardado está a salvo).",
+            None,
+        );
+    }
+
     pub fn notices(&self) -> &[Notice] {
         &self.notices
     }
 
     pub fn push_notice(&mut self, level: Level, text: impl Into<String>, open: Option<ProjectId>) {
-        self.notices.push(Notice { text: text.into(), level, open, details: None });
+        // Los informativos caducan solos; los avisos y errores se quedan hasta que se
+        // cierran (el usuario debe poder leerlos), pero con tope y sin repetidos.
+        let ttl = (level == Level::Info).then_some(NOTICE_INFO_SECS);
+        self.add_notice(Notice { text: text.into(), level, open, details: None, ttl });
     }
 
     /// Un fallo del almacén: la frase clara arriba y el error técnico plegado en
     /// «Detalles» (un aviso nunca es un volcado de errores).
     pub fn push_failure(&mut self, summary: impl Into<String>, error: impl std::fmt::Display) {
-        self.notices.push(Notice {
+        self.add_notice(Notice {
             text: summary.into(),
             level: Level::Error,
             open: None,
             details: Some(error.to_string()),
+            ttl: None,
         });
+    }
+
+    /// Añade un aviso: uno IGUAL a otro ya visible lo sustituye (sube al final, no se
+    /// duplica) y nunca hay más de [`MAX_NOTICES`] (se van los más antiguos).
+    fn add_notice(&mut self, notice: Notice) {
+        self.notices.retain(|n| {
+            !(n.text == notice.text && n.level == notice.level && n.open == notice.open)
+        });
+        self.notices.push(notice);
+        let extra = self.notices.len().saturating_sub(MAX_NOTICES);
+        self.notices.drain(..extra);
+    }
+
+    /// Hace correr el reloj de los avisos informativos.
+    pub fn tick_notices(&mut self, dt: f32) {
+        for notice in &mut self.notices {
+            if let Some(ttl) = &mut notice.ttl {
+                *ttl -= dt;
+            }
+        }
+        self.notices.retain(|n| n.ttl.is_none_or(|t| t > 0.0));
     }
 
     pub fn dismiss_notice(&mut self, index: usize) {
@@ -648,6 +727,7 @@ impl ProjectsScreenRes {
     /// también «Proyecto nuevo» desde el editor).
     pub fn begin_create(&mut self, client: &mut StoreClientRes) {
         self.flow = Flow::Creating;
+        self.flow_secs = 0.0;
         let req = client.submit(StoreRequest::Create { name: None });
         self.track(req, Tag::Create);
     }
@@ -674,6 +754,7 @@ impl ProjectsScreenRes {
 
     fn begin_open(&mut self, id: ProjectId, client: &mut StoreClientRes) {
         self.flow = Flow::Opening(id);
+        self.flow_secs = 0.0;
         let req = client.submit(StoreRequest::Acquire { id });
         self.track(req, Tag::Acquire { id });
     }
@@ -816,26 +897,22 @@ impl ProjectsScreenRes {
             return;
         }
         let Some(done) = self.batches.remove(&batch) else { return };
-        let first_notice = self.notices.len();
         if let Some((last, _)) = done.created.last() {
             self.highlight = Some(*last);
             self.list_stale = true; // la lista se vuelve a pedir
         }
+        // Lo que se dice, en orden. (No se lee de `notices`: ese buzón tiene tope y
+        // agrupa repetidos, así que sus posiciones no son estables.)
+        let mut said: Vec<(Level, String, Option<ProjectId>)> = Vec::new();
         match done.created.as_slice() {
             [] => {}
-            [(id, name)] => {
-                self.push_notice(Level::Info, format!("Se importó «{name}»."), Some(*id));
-            }
+            [(id, name)] => said.push((Level::Info, format!("Se importó «{name}»."), Some(*id))),
             many => {
-                self.push_notice(
-                    Level::Info,
-                    format!("Se importaron {} proyectos.", many.len()),
-                    None,
-                );
+                said.push((Level::Info, format!("Se importaron {} proyectos.", many.len()), None))
             }
         }
         for (name, note) in &done.notes {
-            self.push_notice(Level::Warning, format!("«{name}»: {note}"), None);
+            said.push((Level::Warning, format!("«{name}»: {note}"), None));
         }
         if !done.failed.is_empty() {
             let detail: Vec<String> =
@@ -845,12 +922,14 @@ impl ProjectsScreenRes {
             } else {
                 format!("No se pudieron importar {} archivos: {}.", detail.len(), detail.join("; "))
             };
-            self.push_notice(Level::Error, text, None);
+            said.push((Level::Error, text, None));
         }
         // El mismo resumen, para quien no pinta los avisos de la lista (el editor).
-        let texts: Vec<&str> =
-            self.notices[first_notice..].iter().map(|n| n.text.as_str()).collect();
+        let texts: Vec<&str> = said.iter().map(|(_, text, _)| text.as_str()).collect();
         self.import_report = (!texts.is_empty()).then(|| texts.join(" "));
+        for (level, text, open) in said {
+            self.push_notice(level, text, open);
+        }
     }
 
     /// Ofrece un autoguardado antiguo al almacén (PM-MIG-1).
@@ -868,6 +947,10 @@ impl ProjectsScreenRes {
         self.just_created = None;
         self.flow = Flow::Idle;
         self.push_failure(summary, error);
+        // «No existe»: la lista que se enseña está vieja (otra ventana lo borró).
+        if matches!(error, StoreError::NotFound) {
+            self.list_stale = true;
+        }
     }
 
     /// Aplica una respuesta del almacén. Devuelve el proyecto cuando ya está
@@ -885,8 +968,12 @@ impl ProjectsScreenRes {
                 let alive: std::collections::HashSet<_> = list.iter().map(|p| p.meta.id).collect();
                 self.thumbs.retain(|id, _| alive.contains(id));
                 self.loaded = true;
+                self.load_failed = false;
             }
-            (Tag::List, Err(e)) => self.push_failure("No se pudo leer tu lista de proyectos.", e),
+            (Tag::List, Err(e)) => {
+                self.load_failed = !self.loaded;
+                self.push_failure("No se pudo leer tu lista de proyectos.", e);
+            }
             (Tag::Session, Ok(StoreReply::Session(state))) => self.resume = state.active,
             (Tag::Prefs, Ok(StoreReply::Prefs(prefs))) => {
                 self.order = crate::projects_view::SortOrder::from_pref(prefs.sort.as_deref());
@@ -1013,6 +1100,18 @@ impl ProjectsScreenRes {
                 self.push_failure(format!("No se pudo eliminar «{name}»."), e);
             }
             (Tag::Restore { .. }, Ok(StoreReply::Restored(meta))) => self.replace_meta(meta),
+            (Tag::Restore { name }, Err(StoreError::NotFound)) => {
+                // «Deshacer» tarde: otra ventana (o el plazo de la papelera) ya lo purgó.
+                self.push_notice(
+                    Level::Warning,
+                    format!(
+                        "«{name}» ya no está en la papelera: se eliminó para siempre y no se \
+                         puede restaurar."
+                    ),
+                    None,
+                );
+                self.list_stale = true;
+            }
             (Tag::Restore { name }, Err(e)) => {
                 self.push_failure(format!("No se pudo restaurar «{name}»."), e);
             }
@@ -1469,6 +1568,7 @@ impl ProjectsScreenRes {
             Intent::OpenFolderSettings => self.folder_requested = true,
             Intent::FocusCard(id) => self.focus_target = Some(id),
             Intent::FocusSearch => self.search_focus_pending = true,
+            Intent::RetryList => self.retry_list(client),
             Intent::SetOrder(order) => self.set_order(order, client),
             Intent::Search(text) => self.set_query(&text),
         }
@@ -1678,6 +1778,16 @@ pub fn projects_plan_poll(
     state.poll_planned(&mut client);
 }
 
+/// El reloj de la pantalla de proyectos: avisos con «Deshacer», avisos informativos y el
+/// tope de espera del «crear / abrir». Corre en CUALQUIER pantalla (un «Deshacer» pedido
+/// y luego abandonado en el editor no debe quedarse congelado).
+pub fn projects_clock(time: Res<Time>, mut state: ResMut<ProjectsScreenRes>) {
+    let dt = time.delta_secs();
+    state.tick_toasts(dt);
+    state.tick_notices(dt);
+    state.tick_flow(dt);
+}
+
 /// Ejecuta lo que el usuario pidió: botones (`Intent`) y Ctrl+N.
 pub fn projects_actions(
     time: Res<Time>,
@@ -1723,7 +1833,6 @@ pub fn projects_actions(
     for intent in state.take_intents() {
         state.apply_intent(intent, now, &mut client);
     }
-    state.tick_toasts(time.delta_secs());
     // Las miniaturas de lo que se ve (y una pantalla de margen), una vez cada una.
     state.request_thumbs(&mut client);
 }
@@ -1751,6 +1860,7 @@ impl Plugin for ProjectsPlugin {
         app.init_resource::<ProjectsScreenRes>()
             .init_resource::<PendingOpenRes>()
             .add_systems(Update, projects_visit)
+            .add_systems(Update, projects_clock)
             .add_systems(Update, projects_plan_poll.before(projects_replies))
             .add_systems(Update, projects_replies.after(poll_store_replies))
             .add_systems(Update, projects_actions.in_set(ScreenSet::Projects))
@@ -1790,6 +1900,9 @@ mod tests_refresco;
 
 #[cfg(test)]
 mod tests_import_hilo;
+
+#[cfg(test)]
+mod tests_avisos;
 
 #[cfg(test)]
 pub(crate) mod tests_thumbs_support {
