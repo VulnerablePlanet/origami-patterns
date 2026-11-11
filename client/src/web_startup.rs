@@ -15,6 +15,7 @@ use bevy::prelude::*;
 
 use crate::app_screen::{AppScreen, AppScreenRes};
 use crate::editor_ui::{EditorDocumentRes, EditorViewRes};
+use crate::legacy_autosave::{web_migration_step, web_source, WebMigration};
 use crate::project_session::{project_autosave_tick, view_prefs, ProjectSessionRes};
 use crate::project_store::{poll_store_replies, web_events, StoreClientRes};
 use crate::projects_ui::{projects_visit, ProjectsScreenRes};
@@ -37,6 +38,8 @@ impl Plugin for WebStartupPlugin {
             // pantalla.
             .add_systems(Update, projects_import_dialog.in_set(ScreenSet::Projects))
             .add_systems(Update, projects_import_poll)
+            // El autoguardado antiguo de `localStorage` pasa a ser un «Recuperado».
+            .add_systems(Update, web_migrate_legacy)
             // Avisos de otras pestañas y foco: ANTES de la visita, que es quien
             // vuelve a pedir la lista si quedó vieja.
             .add_systems(Update, web_tabs_refresh.before(projects_visit))
@@ -51,6 +54,22 @@ impl Plugin for WebStartupPlugin {
                 arm_hide_save.after(project_autosave_tick).run_if(not(memory_mode)),
             );
         app.insert_non_send_resource(StoreClientRes::web());
+    }
+}
+
+/// Ofrece al almacén el autoguardado antiguo de `localStorage` (T21.5) en cuanto se
+/// sabe que hay OPFS. Una vez por carga: el almacén no duplica lo ya migrado y el
+/// original NO se borra. En modo memoria no se migra (esa copia es la red de seguridad).
+fn web_migrate_legacy(world: &mut World, mut done: Local<bool>) {
+    let mode = world.resource::<crate::web_storage::WebStorageRes>().0.mode.clone();
+    match web_migration_step(&mode, *done) {
+        WebMigration::Wait => {}
+        WebMigration::Skip => *done = true,
+        WebMigration::Run => {
+            *done = true;
+            let source = web_source(crate::file_io::legacy_web_autosave());
+            crate::legacy_autosave::start_migration_from(world, source.into_iter().collect());
+        }
     }
 }
 

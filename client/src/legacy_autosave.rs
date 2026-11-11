@@ -14,8 +14,10 @@
 //! - el cliente solo RECOGE los bytes; decidir si valen (válido, no vacío,
 //!   repetido) es del almacén.
 //!
-//! La fuente web (`localStorage["origami-autosave"]`) llega en L21 (T21.5); este
-//! módulo es solo de escritorio y la web con OPFS no migra nada todavía.
+//! La fuente web es `localStorage["origami-autosave"]` (T21.5, PS-WEB-3): con OPFS
+//! disponible se ofrece al almacén igual que en escritorio y NO se borra (la decisión
+//! de si vale la toma el almacén). Sin OPFS (modo memoria) no se migra: ese
+//! `localStorage` sigue siendo la red de seguridad y se recupera con «Sesión anterior».
 
 use bevy::prelude::*;
 use std::path::{Path, PathBuf};
@@ -32,6 +34,40 @@ pub struct LegacySource {
     /// De dónde salió (la ruta canónica): junto con la huella, evita migrarlo dos veces.
     pub origin: String,
     pub bytes: Vec<u8>,
+}
+
+/// De dónde sale el autoguardado de la web: junto con la huella evita migrarlo dos veces.
+pub const WEB_ORIGIN: &str = "localStorage:origami-autosave";
+
+/// El autoguardado antiguo de la web, a partir de lo que dijo `localStorage` (texto
+/// del `.origami`). Vacío o ausente ⇒ nada que ofrecer. No decide si es válido.
+pub fn web_source(raw: Option<String>) -> Option<LegacySource> {
+    let text = raw?;
+    (!text.trim().is_empty())
+        .then(|| LegacySource { origin: WEB_ORIGIN.to_string(), bytes: text.into_bytes() })
+}
+
+/// Qué toca hacer con la migración de la web en este momento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebMigration {
+    /// El navegador aún está decidiendo qué almacén usa.
+    Wait,
+    /// Hay OPFS y no se ha migrado en esta carga: ofrecerlo al almacén.
+    Run,
+    /// Ya se hizo, o no hay almacén donde migrar (modo memoria).
+    Skip,
+}
+
+pub fn web_migration_step(
+    mode: &crate::project_store::web_logic::StorageMode,
+    done: bool,
+) -> WebMigration {
+    use crate::project_store::web_logic::StorageMode;
+    match (mode, done) {
+        (_, true) | (StorageMode::Memory { .. }, _) => WebMigration::Skip,
+        (StorageMode::Probing, false) => WebMigration::Wait,
+        (StorageMode::Opfs, false) => WebMigration::Run,
+    }
 }
 
 /// Los autoguardados antiguos que hay en estas carpetas, sin repetir el mismo
@@ -102,6 +138,107 @@ mod tests {
         let p = dir.join(LEGACY_FILE);
         std::fs::write(&p, contenido).unwrap();
         p
+    }
+
+    // --- fuente web (T21.5) ---------------------------------------------------
+
+    #[test]
+    fn la_fuente_web_lleva_los_bytes_y_su_origen() {
+        let fuente = web_source(Some("contenido".to_string())).unwrap();
+        assert_eq!(fuente.bytes, b"contenido");
+        assert_eq!(fuente.origin, WEB_ORIGIN);
+    }
+
+    #[test]
+    fn sin_autoguardado_o_vacio_no_hay_fuente_web() {
+        assert_eq!(web_source(None), None);
+        assert_eq!(web_source(Some(String::new())), None);
+        assert_eq!(web_source(Some("  \n ".to_string())), None);
+    }
+
+    #[test]
+    fn la_migracion_web_espera_al_almacen_y_solo_corre_con_opfs_una_vez() {
+        use crate::project_store::web_logic::StorageMode;
+        let memoria = StorageMode::Memory { reason: "x".into() };
+        assert_eq!(web_migration_step(&StorageMode::Probing, false), WebMigration::Wait);
+        assert_eq!(web_migration_step(&StorageMode::Opfs, false), WebMigration::Run);
+        assert_eq!(web_migration_step(&StorageMode::Opfs, true), WebMigration::Skip);
+        assert_eq!(web_migration_step(&memoria, false), WebMigration::Skip, "sin OPFS no se migra");
+        assert_eq!(web_migration_step(&StorageMode::Probing, true), WebMigration::Skip);
+    }
+
+    fn app_de_migracion() -> App {
+        use crate::app_screen::AppScreenPlugin;
+        use crate::projects_ui::ProjectsPlugin;
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .insert_non_send_resource(StoreClientRes::inline())
+            .add_plugins((AppScreenPlugin, ProjectsPlugin));
+        app
+    }
+
+    fn texto_de_autoguardado() -> String {
+        let mut doc = editor_core::document::EditorDocument::default();
+        doc.add_crease((0.1, 0.1), (0.9, 0.9), engine::planar::SegmentAssignment::Mountain)
+            .unwrap()
+            .unwrap();
+        formats::project::save_project("autosave", &doc, None)
+    }
+
+    fn proyectos_en_el_almacen(app: &App) -> usize {
+        let client = app.world().non_send_resource::<StoreClientRes>();
+        let listados = project_store::block_on::block_on(client.inline_store().unwrap().list());
+        listados.unwrap().unwrap().len()
+    }
+
+    /// El autoguardado de la web acaba como UN «Recuperado» con aviso y «Abrir»; ofrecerlo
+    /// otra vez (cada carga de la página lo hará) no duplica nada.
+    #[test]
+    fn el_autoguardado_web_se_recupera_una_vez_aunque_se_ofrezca_siempre() {
+        let mut app = app_de_migracion();
+        let texto = texto_de_autoguardado();
+        start_migration_from(
+            app.world_mut(),
+            web_source(Some(texto.clone())).into_iter().collect(),
+        );
+        for _ in 0..3 {
+            app.update();
+        }
+        let avisos = app.world().resource::<ProjectsScreenRes>().notices().to_vec();
+        assert_eq!(avisos.len(), 1, "{avisos:?}");
+        assert!(avisos[0].text.contains("Recuperado") && avisos[0].open.is_some());
+        assert_eq!(proyectos_en_el_almacen(&app), 1);
+
+        // La página se recarga y vuelve a ofrecer el mismo texto.
+        start_migration_from(app.world_mut(), web_source(Some(texto)).into_iter().collect());
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(proyectos_en_el_almacen(&app), 1, "repetida no duplica");
+        assert_eq!(app.world().resource::<ProjectsScreenRes>().notices().len(), 1);
+    }
+
+    #[test]
+    fn un_autoguardado_web_corrupto_avisa_y_no_crea_nada() {
+        let mut app = app_de_migracion();
+        start_migration_from(
+            app.world_mut(),
+            web_source(Some("{ esto no es un proyecto".to_string())).into_iter().collect(),
+        );
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(proyectos_en_el_almacen(&app), 0);
+        assert_eq!(app.world().resource::<ProjectsScreenRes>().notices().len(), 1);
+    }
+
+    #[test]
+    fn sin_fuentes_la_migracion_web_no_toca_nada() {
+        let mut app = app_de_migracion();
+        start_migration_from(app.world_mut(), web_source(None).into_iter().collect());
+        app.update();
+        assert_eq!(proyectos_en_el_almacen(&app), 0);
     }
 
     #[test]

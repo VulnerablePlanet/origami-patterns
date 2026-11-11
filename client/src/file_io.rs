@@ -620,6 +620,13 @@ pub fn projects_import_dialog(
     state.import_files(files, &mut client);
 }
 
+/// El autoguardado antiguo de la web (`localStorage`), tal cual, para migrarlo a un
+/// proyecto «Recuperado» (T21.5). Solo lee: jamás lo borra.
+#[cfg(target_arch = "wasm32")]
+pub fn legacy_web_autosave() -> Option<String> {
+    platform::autosave_read()
+}
+
 /// «Exportar» desde la pantalla de proyectos (una tarjeta o la papelera): el estado ya
 /// leyó el `.origami` y aquí se entrega: «Guardar como…» en escritorio, descarga en el
 /// navegador.

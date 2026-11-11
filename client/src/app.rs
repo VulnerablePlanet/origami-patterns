@@ -536,7 +536,7 @@ impl Plugin for ClientPlugin {
         // gestor trabaja en memoria): el autoguardado antiguo de `localStorage` y su
         // recuperación al arrancar son lo único que protege el trabajo. Con OPFS el
         // autoguardado es el del proyecto (`project_session`) y esto no corre.
-        // TODO(L21): migrar `localStorage["origami-autosave"]` a «Recuperado» (PS-WEB-3).
+        // Con OPFS, `web_startup::web_migrate_legacy` migra ese `localStorage` a «Recuperado» (PS-WEB-3).
         #[cfg(target_arch = "wasm32")]
         app.init_resource::<file_io::RecoveryRes>()
             .add_systems(
