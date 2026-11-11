@@ -273,7 +273,8 @@ fn el_nombre_de_otro_proyecto_no_cambia_el_de_la_sesion() {
     assert_eq!(s.name(), "Grulla");
 }
 
-/// W1: el aviso de cierre con el guardado fallido se PINTA, con sus salidas.
+/// W1/M4: el aviso de cierre con el guardado fallido se PINTA (en su diálogo: una ventana
+/// necesita un fotograma para medirse), con sus salidas.
 #[test]
 fn al_cerrar_con_fallo_el_encabezado_enseña_el_aviso_y_las_salidas() {
     use engine::planar::SegmentAssignment;
@@ -285,6 +286,7 @@ fn al_cerrar_con_fallo_el_encabezado_enseña_el_aviso_y_las_salidas() {
     s.attach(crate::project_store::ReqId(1));
     s.leave_step(EXIT_WAIT_SECS, &doc, None);
     let ctx = egui::Context::default();
+    pasada(&ctx, &mut s, vec![]);
     let t = pasada(&ctx, &mut s, vec![]);
     for wanted in ["Reintentar", "Exportar mi versión…", "Seguir editando", "Salir sin guardar"]
     {
@@ -292,6 +294,7 @@ fn al_cerrar_con_fallo_el_encabezado_enseña_el_aviso_y_las_salidas() {
     }
     assert!(t.iter().any(|x| x.contains("sigue abierta")), "{t:?}");
     s.apply(HeaderAction::AskDiscard);
+    pasada(&ctx, &mut s, vec![]);
     let t = pasada(&ctx, &mut s, vec![]);
     assert!(t.iter().any(|x| x == "Sí, salir sin guardar"), "{t:?}");
     assert!(t.iter().any(|x| x == "Cancelar"), "{t:?}");

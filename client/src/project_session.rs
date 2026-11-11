@@ -864,6 +864,9 @@ pub fn view_prefs(view: &EditorViewRes) -> Option<ViewPrefs> {
     view.0.map(|v| ViewPrefs { center: v.center, half_extent: v.half_extent })
 }
 
+/// El id de la ventana del aviso de cierre o despedida fallida.
+pub(crate) const LEAVE_DIALOG_ID: &str = "leave_dialog";
+
 /// Pinta el encabezado del proyecto (botón «‹ Proyectos», indicador de guardado
 /// y las acciones del momento). Sin proyecto abierto no pinta NADA: el editor de
 /// siempre queda igual.
@@ -874,15 +877,16 @@ pub fn paint_project_header(
     view: Option<ViewPrefs>,
 ) {
     let Some(indicator) = session.indicator(document, view) else { return };
+    // Si la despedida falló, las salidas viven en un DIÁLOGO (con ajuste de línea), no
+    // en esta fila, que a 800 px no cabe. Aquí queda solo el estado.
+    let dialog = session.leave_dialog();
     let mut clicked = None;
-    for action in session.header_actions() {
-        let button = ui.button(session.action_label(action));
-        // Ante la confirmación de descartar, el foco empieza en la salida SEGURA.
-        if action == HeaderAction::CancelDiscard && session.take_focus_cancel() {
-            button.request_focus();
-        }
-        if button.clicked() {
-            clicked = Some(action);
+    if dialog.is_none() {
+        for action in session.header_actions() {
+            let button = ui.button(session.action_label(action));
+            if button.clicked() {
+                clicked = Some(action);
+            }
         }
     }
     paint_project_name(ui, session);
@@ -893,34 +897,100 @@ pub fn paint_project_header(
         SaveIndicator::Error => egui::Color32::from_rgb(210, 70, 60),
     };
     let label = ui.colored_label(color, indicator.label());
-    // El detalle (por qué falló) en un globo, y a la vista si se está saliendo.
-    let detail = session
-        .leaving()
-        .and_then(|l| l.failed().map(str::to_string))
-        .or_else(|| session.problem_text());
-    if let Some(detail) = detail {
+    // El detalle (por qué falló) en un globo.
+    if let Some(detail) = session.problem_text() {
         label.on_hover_text(&detail);
-        if session.leaving().is_some() {
-            ui.colored_label(egui::Color32::from_rgb(210, 70, 60), detail);
+    }
+    if let Some(dialog) = dialog {
+        if let Some(action) = paint_leave_dialog(ui.ctx(), session, &dialog) {
+            clicked = Some(action);
         }
-    }
-    if session.leaving().is_some_and(|l| l.then() == AfterLeave::Exit && l.failed().is_some())
-        && !session.leaving().is_some_and(Leaving::confirming_discard)
-    {
-        ui.colored_label(
-            egui::Color32::from_rgb(210, 70, 60),
-            "La aplicación sigue abierta para no perder tu trabajo.",
-        );
-    }
-    if session.leaving().is_some_and(Leaving::confirming_discard) {
-        ui.colored_label(
-            egui::Color32::from_rgb(210, 70, 60),
-            "Se perderán los cambios sin guardar.",
-        );
     }
     if let Some(action) = clicked {
         session.apply(action);
     }
+}
+
+/// Una línea del diálogo de despedida: el texto y si es una advertencia (en rojo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DialogLine {
+    pub text: String,
+    pub danger: bool,
+}
+
+/// El contenido del diálogo que sale cuando no se pudo guardar al despedirse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaveDialog {
+    pub lines: Vec<DialogLine>,
+    pub actions: Vec<HeaderAction>,
+}
+
+impl ProjectSessionRes {
+    /// El diálogo de la despedida fallida (cerrar la ventana o volver a la lista con el
+    /// guardado fallando, o sin respuesta del almacén). `None` si no toca.
+    pub fn leave_dialog(&self) -> Option<LeaveDialog> {
+        let leaving = self.leaving()?;
+        let why = leaving.failed()?;
+        let mut lines = vec![DialogLine { text: why.to_string(), danger: true }];
+        if leaving.confirming_discard() {
+            lines.push(DialogLine {
+                text: "Se perderán los cambios sin guardar.".into(),
+                danger: true,
+            });
+        } else if leaving.then() == AfterLeave::Exit {
+            lines.push(DialogLine {
+                text: "La aplicación sigue abierta para no perder tu trabajo.".into(),
+                danger: false,
+            });
+        }
+        Some(LeaveDialog { lines, actions: self.header_actions() })
+    }
+}
+
+/// Pinta el diálogo centrado y devuelve el botón pulsado. El texto se ajusta al ancho
+/// disponible (nunca más que la pantalla) y los botones pasan a otra fila si no caben.
+/// El foco empieza en la salida segura: «Seguir editando» (o «Cancelar» al confirmar).
+fn paint_leave_dialog(
+    ctx: &egui::Context,
+    session: &mut ProjectSessionRes,
+    dialog: &LeaveDialog,
+) -> Option<HeaderAction> {
+    let mut pressed = None;
+    let ancho = (ctx.content_rect().width() - 48.0).clamp(200.0, 460.0);
+    egui::Window::new("No se pudo guardar tu trabajo")
+        .id(egui::Id::new(LEAVE_DIALOG_ID))
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            ui.set_max_width(ancho);
+            for line in &dialog.lines {
+                let color = if line.danger {
+                    egui::Color32::from_rgb(210, 70, 60)
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.add(egui::Label::new(egui::RichText::new(&line.text).color(color)).wrap());
+            }
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                for action in &dialog.actions {
+                    let button = ui.button(session.action_label(*action));
+                    let safe =
+                        matches!(action, HeaderAction::KeepEditing | HeaderAction::CancelDiscard);
+                    if safe && !ctx.memory(|m| m.focused().is_some()) {
+                        button.request_focus();
+                    }
+                    if *action == HeaderAction::CancelDiscard && session.take_focus_cancel() {
+                        button.request_focus();
+                    }
+                    if button.clicked() {
+                        pressed = Some(*action);
+                    }
+                }
+            });
+        });
+    pressed
 }
 
 /// El nombre del proyecto en el encabezado: doble clic para renombrarlo. Mientras
@@ -1249,6 +1319,9 @@ mod tests_recover;
 
 #[cfg(test)]
 mod tests_rename;
+
+#[cfg(test)]
+mod tests_dialogo;
 
 #[cfg(test)]
 mod tests {
