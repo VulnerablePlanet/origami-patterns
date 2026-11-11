@@ -728,6 +728,11 @@ fn step_frame(
     if !transition.0.is_settled_3d() {
         return;
     }
+    // Alt+← es «volver a la lista de proyectos» (atajo EXCLUSIVO): no es además un
+    // frame atrás. Con Alt, ni ← ni → mueven la trayectoria.
+    if keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight) {
+        return;
+    }
     let mut delta = 0isize;
     if keys.just_pressed(KeyCode::ArrowRight) {
         delta += 1;
@@ -2259,6 +2264,42 @@ mod built_invalidation_tests {
 
     fn press(world: &mut World, key: KeyCode) {
         world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+    }
+
+    /// L19c: Alt+← es «volver a la lista de proyectos» y NO además «un frame atrás» en
+    /// el visor 3D (un atajo, una acción).
+    #[test]
+    fn alt_flecha_izquierda_no_avanza_la_trayectoria_en_el_visor_3d() {
+        let mut world = world();
+        // Un paso adelante para tener hacia dónde retroceder.
+        press(&mut world, KeyCode::ArrowRight);
+        world.run_system_once(step_frame).unwrap();
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ArrowRight);
+        let antes = world.resource::<FoldModelRes>().0.snapshot();
+        press(&mut world, KeyCode::AltLeft);
+        press(&mut world, KeyCode::ArrowLeft);
+        world.run_system_once(step_frame).unwrap();
+        assert!(
+            world.resource::<FoldModelRes>().0.snapshot() == antes,
+            "Alt+← no debe retroceder un frame"
+        );
+        // Control: ← a secas sí retrocede.
+        let mut world = world_with_one_step();
+        let antes = world.resource::<FoldModelRes>().0.snapshot();
+        press(&mut world, KeyCode::ArrowLeft);
+        world.run_system_once(step_frame).unwrap();
+        assert!(world.resource::<FoldModelRes>().0.snapshot() != antes, "← a secas retrocede");
+    }
+
+    fn world_with_one_step() -> World {
+        let mut world = world();
+        press(&mut world, KeyCode::ArrowRight);
+        world.run_system_once(step_frame).unwrap();
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ArrowRight);
+        keys.clear();
+        world
     }
 
     fn still_reusable(world: &World) -> bool {
