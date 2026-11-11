@@ -115,9 +115,19 @@ fn adoptar_con_otro_en_vuelo_no_hace_nada() {
     let doc = sucio();
     s.tick(AUTOSAVE_PERIOD_SECS + 1.0, &doc, None).unwrap();
     s.attach(ReqId(5));
-    let request = StoreRequest::Session;
+    // Un Save de verdad: lo que lo frena es el guardado en vuelo, no el tipo.
+    let request = sesion(true).hide_save(&doc, None).unwrap();
     assert!(!s.adopt_hide_save(ReqId(9), &request));
     assert_eq!(s.in_flight_req(), Some(ReqId(5)));
+}
+
+#[test]
+fn durante_la_despedida_no_hay_guardado_de_emergencia() {
+    let mut s = sesion(true);
+    let doc = sucio();
+    assert!(s.hide_save(&doc, None).is_some());
+    assert!(s.begin_leave(AfterLeave::ToProjects));
+    assert_eq!(s.hide_save(&doc, None), None, "la despedida ya guarda por su cuenta");
 }
 
 #[test]
@@ -164,6 +174,55 @@ fn lo_preparado_es_actual_solo_si_coincide_todo() {
     let distinta = ProjectSessionRes::begin(pid(), true, Fingerprint::of(b"v9"), limpio(), None);
     assert!(!distinta.hide_request_is_current(&req, &doc, None), "huella distinta");
     assert!(!s.hide_request_is_current(&StoreRequest::List, &doc, None));
+}
+
+#[test]
+fn cada_condicion_de_la_peticion_cambia_la_clave() {
+    let base = sesion(true).hide_key();
+    // Otro proyecto (misma huella, mismo modo).
+    let otro = ProjectSessionRes::begin(
+        RandomIdsForTests::new(92).new_id(),
+        true,
+        Fingerprint::of(b"v1"),
+        limpio(),
+        None,
+    );
+    assert_ne!(otro.hide_key(), base, "id");
+    // Otra huella, sin nada en vuelo.
+    let huella = ProjectSessionRes::begin(pid(), true, Fingerprint::of(b"v7"), limpio(), None);
+    assert_ne!(huella.hide_key(), base, "huella");
+    // Un problema que bloquea (el conflicto deja en vuelo y huella como estaban).
+    let mut s = sesion(true);
+    let doc = sucio();
+    s.tick(AUTOSAVE_PERIOD_SECS + 1.0, &doc, None).unwrap();
+    s.attach(ReqId(5));
+    let conflicto = Err(StoreError::Conflict { current: Fingerprint::of(b"otro") });
+    assert!(s.on_reply(&StoreEnvelope { id: ReqId(5), result: conflicto }));
+    assert_ne!(s.hide_key(), base, "bloqueo por conflicto");
+    // Despedida en curso.
+    let mut s = sesion(true);
+    assert!(s.begin_leave(AfterLeave::ToProjects));
+    assert_ne!(s.hide_key(), base, "despedida");
+}
+
+#[test]
+fn lo_preparado_deja_de_ser_actual_si_cambia_el_proyecto_o_la_vista() {
+    let s = sesion(true);
+    let doc = sucio();
+    let vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 1.0 });
+    let req = s.hide_save(&doc, vista).unwrap();
+    assert!(s.hide_request_is_current(&req, &doc, vista));
+    let otra_vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 2.0 });
+    assert!(!s.hide_request_is_current(&req, &doc, otra_vista), "vista distinta");
+    assert!(!s.hide_request_is_current(&req, &doc, None), "sin vista");
+    let otro = ProjectSessionRes::begin(
+        RandomIdsForTests::new(92).new_id(),
+        true,
+        Fingerprint::of(b"v1"),
+        limpio(),
+        None,
+    );
+    assert!(!otro.hide_request_is_current(&req, &doc, vista), "otro proyecto");
 }
 
 /// Medición (no es un test de corrección): coste POR FOTOGRAMA del guardado de

@@ -316,6 +316,39 @@ mod tests {
         assert_eq!(v, 2);
     }
 
+    // Los umbrales con su valor LITERAL: los tests de arriba los derivan de la
+    // constante y no notarían que alguien la cambia (mutación L21b).
+    #[test]
+    fn los_umbrales_son_dos_segundos_y_trescientos_milisegundos() {
+        let mut p = RefreshPolicy::new();
+        assert!(p.plan(eventos(false, true), 10_000, true));
+        assert!(!p.plan(eventos(false, true), 11_999, true));
+        assert!(p.plan(eventos(false, true), 12_000, true));
+        let mut p = RefreshPolicy::new();
+        assert!(p.plan(eventos(true, false), 1_000, true));
+        assert!(!p.plan(eventos(true, false), 1_299, true));
+        assert!(p.plan(PageEvents::default(), 1_300, true));
+    }
+
+    #[test]
+    fn dos_refrescos_en_el_mismo_milisegundo_no_se_repiten() {
+        let mut p = RefreshPolicy::new();
+        assert!(p.plan(eventos(false, true), 10_000, true));
+        assert!(!p.plan(eventos(false, true), 10_000, true), "el reloj no retrocedió");
+    }
+
+    #[test]
+    fn un_aviso_retenido_se_descarta_al_irse_al_editor() {
+        let mut p = RefreshPolicy::new();
+        assert!(p.plan(eventos(true, false), 1_000, true));
+        assert!(!p.plan(eventos(true, false), 1_100, true), "retenido por la ventana");
+        assert!(!p.plan(PageEvents::default(), 1_150, false), "en el editor no refresca");
+        assert!(
+            !p.plan(PageEvents::default(), 9_000, true),
+            "al volver la lista se carga sola: el retenido ya no cuenta"
+        );
+    }
+
     // --- HideArming ----------------------------------------------------------
 
     /// Simula `n` fotogramas y cuenta cuántas veces habría que copiar el documento.
@@ -362,6 +395,22 @@ mod tests {
         recalculos(&mut a, 1, false, false, 1, true);
         assert!(!a.plan(&1, true, true, || true), "Bevy avisa, pero el documento es el mismo");
         assert!(a.plan(&1, true, true, || false), "avisa y de verdad cambió");
+    }
+
+    #[test]
+    fn un_cambio_de_clave_recalcula_aunque_lo_preparado_parezca_al_dia() {
+        // Un guardado en vuelo cambia la clave y exige DESARMAR, aunque el documento
+        // preparado siga siendo el de pantalla.
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, true);
+        assert!(a.plan(&2, true, true, || true));
+    }
+
+    #[test]
+    fn sin_nada_preparado_un_cambio_del_documento_siempre_recalcula() {
+        let mut a = HideArming::default();
+        recalculos(&mut a, 1, false, false, 1, false);
+        assert!(a.plan(&1, true, false, || true), "no hay maleta que comparar");
     }
 
     #[test]
