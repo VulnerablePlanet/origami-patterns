@@ -319,6 +319,22 @@ fn nav_key(ui: &egui::Ui) -> Option<NavKey> {
     })
 }
 
+/// El texto de la insignia de un proyecto que otra ventana tiene abierto.
+const BADGE_OTHER_WINDOW: &str = "Abierto en otra ventana";
+
+/// Una insignia (píldora con fondo) en `pos`, sobre la miniatura: su propia línea, que
+/// nunca compite con la fecha por el ancho de la tarjeta.
+fn paint_badge(painter: &egui::Painter, pos: egui::Pos2, text: &str) {
+    let galley = painter.layout_no_wrap(
+        text.to_string(),
+        egui::FontId::proportional(11.0),
+        egui::Color32::WHITE,
+    );
+    let rect = egui::Rect::from_min_size(pos, galley.size() + egui::vec2(12.0, 4.0));
+    painter.rect_filled(rect, 8.0, egui::Color32::from_rgba_unmultiplied(40, 40, 40, 215));
+    painter.galley(rect.min + egui::vec2(6.0, 2.0), galley, egui::Color32::WHITE);
+}
+
 /// Una tarjeta: miniatura arriba, nombre y fecha debajo. Clic o Enter abren; doble
 /// clic sobre el nombre lo renombra; «⋯» y el botón derecho dan las demás acciones.
 #[allow(clippy::too_many_arguments)]
@@ -337,9 +353,6 @@ fn paint_card(
         title = format!("Reanudar · {title}");
     }
     let mut detail = card.when.clone();
-    if card.locked_elsewhere {
-        detail.push_str(" · Abierto en otra ventana");
-    }
     if card.damaged.is_some() {
         detail.push_str(" · Dañado");
     }
@@ -349,7 +362,12 @@ fn paint_card(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, format!("{title}. {detail}"))
+        let other = if card.locked_elsewhere { ". Abierto en otra ventana" } else { "" };
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            !busy,
+            format!("{title}. {detail}{other}"),
+        )
     });
     if (focus && card.kind == CardKind::Resume) || focus_here {
         response.request_focus();
@@ -391,6 +409,9 @@ fn paint_card(
     match &card.damaged {
         Some(reason) => paint_damaged_body(painter, thumb_rect, reason),
         None => paint_thumb(painter, thumb_rect, thumb),
+    }
+    if card.locked_elsewhere {
+        paint_badge(painter, thumb_rect.left_top() + egui::vec2(6.0, 6.0), BADGE_OTHER_WINDOW);
     }
     let name_rect = egui::Rect::from_min_size(
         rect.min + egui::vec2(8.0, THUMB_HEIGHT + 14.0),
@@ -699,6 +720,44 @@ mod tests {
         textos.iter().any(|t| t.contains(parte))
     }
 
+    /// LOW 1 (L19c): «Abierto en otra ventana» no se pega a la fecha (juntos medían
+    /// 242 px y la tarjeta da 204): va aparte, como insignia, y NINGÚN texto de la
+    /// tarjeta es más ancho que el espacio que tiene.
+    #[test]
+    fn la_insignia_de_otra_ventana_no_se_recorta() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        existing(&mut c, "Grulla");
+        listed(&mut state, &mut c);
+        state.projects[0].locked_elsewhere = true;
+        let ctx = egui::Context::default();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0));
+        let mut anchos: Vec<(String, f32)> = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            let full = ctx.run(input, |ctx| paint_projects(ctx, &mut state, UtcMillis(0)));
+            anchos.clear();
+            fn walk(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+                match shape {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_string(), t.galley.size().x))
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            full.shapes.iter().for_each(|s| walk(&s.shape, &mut anchos));
+        }
+        let insignia = anchos.iter().find(|(t, _)| t.contains("otra ventana")).expect("insignia");
+        assert!(
+            !insignia.0.contains("hace") && !insignia.0.contains("ahora"),
+            "aparte de la fecha"
+        );
+        for (texto, ancho) in
+            anchos.iter().filter(|(t, _)| t.contains("otra ventana") || t.contains("hace"))
+        {
+            assert!(*ancho <= CARD_WIDTH - 16.0, "«{texto}» mide {ancho} y no cabe en la tarjeta");
+        }
+    }
     #[test]
     fn la_lista_ofrece_ir_a_la_papelera_y_enseña_los_proyectos() {
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());
