@@ -173,7 +173,10 @@ fn eliminar_definitivamente_pide_confirmacion_y_cancelar_no_borra() {
     state.show_trash(&mut c);
     pump(&mut state, &mut c);
     state.ask_purge(grulla);
-    assert_eq!(state.confirming(), Some(&Confirm::Purge { id: grulla, name: "Grulla".into() }));
+    assert_eq!(
+        state.confirming(),
+        Some(&Confirm::Purge { id: grulla, name: "Grulla".into(), elsewhere: false })
+    );
     assert!(c.drain().is_empty(), "preguntar no pide nada al almacén");
     state.confirm_no();
     assert!(state.confirming().is_none());
@@ -208,7 +211,7 @@ fn vaciar_la_papelera_borra_todo_lo_eliminado_y_nada_mas() {
     state.show_trash(&mut c);
     pump(&mut state, &mut c);
     state.ask_empty_trash();
-    assert_eq!(state.confirming(), Some(&Confirm::EmptyTrash { count: 2 }));
+    assert_eq!(state.confirming(), Some(&Confirm::EmptyTrash { count: 2, elsewhere: 0 }));
     assert_eq!(en_el_almacen(&mut c).len(), 3, "preguntar no borra");
     state.confirm_yes(&mut c);
     pump(&mut state, &mut c);
@@ -329,4 +332,29 @@ fn el_foco_de_tarjeta_se_recuerda() {
     assert_eq!(state.focused_card(), Some(id));
     state.focus_card(None);
     assert_eq!(state.focused_card(), None);
+}
+
+/// M3 (L19c): purgar lo que otra ventana tiene abierto avisa antes (esa ventana
+/// seguiría editando algo que va a desaparecer).
+#[test]
+fn eliminar_definitivamente_avisa_si_otra_ventana_lo_tiene_abierto() {
+    let (mut state, mut c, [grulla, rana, _]) = tres();
+    state.delete_project(grulla, &mut c);
+    state.delete_project(rana, &mut c);
+    pump(&mut state, &mut c);
+    state.show_trash(&mut c);
+    pump(&mut state, &mut c);
+    // Sin otra ventana: el texto de siempre, sin la advertencia.
+    state.ask_purge(grulla);
+    let normal = state.confirming().unwrap().text();
+    assert!(!normal.contains("otra ventana"), "{normal}");
+    // Con otra ventana encima de «Rana»:
+    state.projects.iter_mut().find(|p| p.meta.id == rana).unwrap().locked_elsewhere = true;
+    state.ask_purge(rana);
+    let aviso = state.confirming().unwrap().text();
+    assert!(aviso.contains("Rana") && aviso.contains("abierto en otra ventana"), "{aviso}");
+    // Y vaciar la papelera cuenta cuántos están abiertos fuera.
+    state.ask_empty_trash();
+    let vaciar = state.confirming().unwrap().text();
+    assert!(vaciar.contains("1 de ellos") && vaciar.contains("otra ventana"), "{vaciar}");
 }

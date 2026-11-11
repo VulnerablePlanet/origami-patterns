@@ -173,6 +173,9 @@ pub enum SaveProblem {
     Conflict { current: Fingerprint },
     /// El proyecto se movió a la papelera desde otra ventana.
     InTrash,
+    /// El proyecto ya no existe (se purgó o se borró desde otra ventana): no hay a dónde
+    /// guardar; solo copiar o exportar lo que hay en memoria.
+    Gone,
     /// Fallo de disco, cuota u otro: se reintenta en el siguiente periodo.
     Failed(String),
 }
@@ -185,6 +188,7 @@ impl SaveProblem {
             SaveProblem::InTrash => {
                 "Este proyecto se movió a la papelera desde otra ventana.".into()
             }
+            SaveProblem::Gone => "Este proyecto ya no existe.".into(),
             SaveProblem::Failed(why) => why.clone(),
         }
     }
@@ -352,7 +356,10 @@ impl ProjectSessionRes {
     /// Un conflicto o una papelera NO se arreglan reintentando: hace falta que el
     /// usuario decida. Un fallo de disco sí puede ser transitorio.
     fn blocks_autosave(&self) -> bool {
-        matches!(self.problem, Some(SaveProblem::Conflict { .. } | SaveProblem::InTrash))
+        matches!(
+            self.problem,
+            Some(SaveProblem::Conflict { .. } | SaveProblem::InTrash | SaveProblem::Gone)
+        )
     }
 
     pub fn problem(&self) -> Option<&SaveProblem> {
@@ -402,6 +409,7 @@ impl ProjectSessionRes {
                 self.problem = Some(SaveProblem::Conflict { current: *current });
             }
             Err(StoreError::InTrash) => self.problem = Some(SaveProblem::InTrash),
+            Err(StoreError::NotFound) => self.problem = Some(SaveProblem::Gone),
             Err(other) => self.problem = Some(SaveProblem::Failed(other.to_string())),
             // Una respuesta de otro tipo a un Save no existe; se deja como error.
             Ok(_) => self.problem = Some(SaveProblem::Failed("respuesta inesperada".into())),

@@ -558,16 +558,7 @@ fn paint_trash(
 /// Escape también cancela: lo irreversible nunca es la salida por accidente.
 fn paint_confirm(ctx: &egui::Context, state: &ProjectsScreenRes, out: &mut Vec<Intent>) {
     let Some(confirm) = state.confirming() else { return };
-    let text = match confirm {
-        Confirm::Purge { name, .. } => {
-            format!("¿Eliminar «{name}» para siempre? No se puede deshacer.")
-        }
-        Confirm::EmptyTrash { count } => {
-            let projects =
-                if *count == 1 { "1 proyecto".to_string() } else { format!("{count} proyectos") };
-            format!("¿Vaciar la papelera? Se eliminarán {projects} para siempre.")
-        }
-    };
+    let text = confirm.text();
     egui::Window::new("Confirmar")
         .collapsible(false)
         .resizable(false)

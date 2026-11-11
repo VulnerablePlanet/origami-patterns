@@ -161,13 +161,34 @@ fn un_proyecto_en_la_papelera_ofrece_restaurar_y_exportar_lo_propio() {
     assert_eq!(b.actions, vec![BannerAction::Restore, BannerAction::ExportMine]);
 }
 
-/// W2: un fallo de disco, cuota o «ya no existe» NO deja al usuario sin salida:
+/// M3 (L19c): «ya no existe» (se purgó o se borró desde otra ventana) se trata como la
+/// papelera: no se reintenta eternamente y se ofrece guardar su versión como COPIA o
+/// sacarla a un archivo.
+#[test]
+fn un_proyecto_que_ya_no_existe_ofrece_copia_y_exportar_y_no_reintenta() {
+    let mut s = sesion(true);
+    let doc = editado();
+    s.tick(AUTOSAVE_PERIOD_SECS, &doc, None);
+    s.attach(ReqId(1));
+    s.on_reply(&envelope(1, Err(StoreError::NotFound)));
+    let b = s.banner().expect("banner");
+    assert!(b.warning && b.text.contains("ya no existe"), "{}", b.text);
+    assert!(b.text.contains("memoria"), "{}", b.text);
+    assert_eq!(b.actions, vec![BannerAction::SaveCopy, BannerAction::ExportMine]);
+    // No se reintenta periodo tras periodo contra un proyecto que no está.
+    assert!(s.tick(AUTOSAVE_PERIOD_SECS * 3.0, &doc, None).is_none(), "sin reintentos");
+    // «Guardar como copia» arranca el flujo de la copia.
+    s.apply_banner(BannerAction::SaveCopy);
+    let Some(StoreRequest::Create { .. }) = s.copy_step(&doc, None) else {
+        panic!("la copia empieza creando un proyecto")
+    };
+}
+
+/// W2: un fallo de disco o de cuota NO deja al usuario sin salida:
 /// el banner le ofrece sacar SU versión (la de memoria) a un archivo.
 #[test]
 fn un_fallo_de_guardado_ofrece_exportar_lo_propio_desde_memoria() {
-    for fallo in
-        [StoreError::Io("disco lleno".into()), StoreError::QuotaExceeded, StoreError::NotFound]
-    {
+    for fallo in [StoreError::Io("disco lleno".into()), StoreError::QuotaExceeded] {
         let mut s = sesion(true);
         let doc = editado();
         s.tick(AUTOSAVE_PERIOD_SECS, &doc, None);

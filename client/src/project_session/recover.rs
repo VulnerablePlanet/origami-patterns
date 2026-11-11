@@ -174,6 +174,14 @@ impl ProjectSessionRes {
                 warning: true,
                 actions: vec![BannerAction::Restore, BannerAction::ExportMine],
             }),
+            Some(SaveProblem::Gone) => Some(Banner {
+                text: format!(
+                    "{lead}Este proyecto ya no existe (se eliminó desde otra ventana). Tu versión \
+                     sigue aquí, en memoria: guárdala como una copia o sácala a un archivo."
+                ),
+                warning: true,
+                actions: vec![BannerAction::SaveCopy, BannerAction::ExportMine],
+            }),
             Some(SaveProblem::Failed(why)) => Some(Banner {
                 text: format!(
                     "{lead}No se pudo guardar tu trabajo: {why} Tu versión sigue aquí, en \
@@ -212,7 +220,8 @@ impl ProjectSessionRes {
             }
             BannerAction::ExportCopy => self.request_export(),
             BannerAction::SaveCopy => {
-                let conflict = matches!(self.problem, Some(SaveProblem::Conflict { .. }));
+                let conflict =
+                    matches!(self.problem, Some(SaveProblem::Conflict { .. } | SaveProblem::Gone));
                 if conflict && self.recover.copy == CopyPhase::Idle {
                     self.recover.notice = None;
                     self.recover.copy = CopyPhase::Wanted;
@@ -358,6 +367,7 @@ impl ProjectSessionRes {
                 match &reply.result {
                     Ok(StoreReply::Saved(saved)) => {
                         let old = self.id;
+                        let gone = self.problem == Some(SaveProblem::Gone);
                         self.id = Some(id);
                         self.writable = true;
                         self.fingerprint = Some(saved.fingerprint);
@@ -376,10 +386,17 @@ impl ProjectSessionRes {
                         }
                         self.recover.followups.push(StoreRequest::Acquire { id });
                         self.recover.followups.push(StoreRequest::SetSession { active: Some(id) });
-                        self.recover.notice = Some(format!(
-                            "Se guardó tu versión como «{name}». Sigues trabajando en la copia; \
-                             el original conserva lo que guardó la otra ventana."
-                        ));
+                        self.recover.notice = Some(if gone {
+                            format!(
+                                "Se guardó tu versión como «{name}». Sigues trabajando en la \
+                                 copia; el original ya no existe."
+                            )
+                        } else {
+                            format!(
+                                "Se guardó tu versión como «{name}». Sigues trabajando en la \
+                                 copia; el original conserva lo que guardó la otra ventana."
+                            )
+                        });
                     }
                     other => {
                         // La copia quedó vacía: no se deja a medias en la lista.

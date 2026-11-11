@@ -210,8 +210,46 @@ pub enum ListView {
 /// Lo que se pregunta antes de borrar para siempre.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Confirm {
-    Purge { id: ProjectId, name: String },
-    EmptyTrash { count: usize },
+    /// `elsewhere`: otra ventana lo tiene abierto ahora mismo.
+    Purge { id: ProjectId, name: String, elsewhere: bool },
+    /// `elsewhere`: cuántos de ellos están abiertos en otra ventana.
+    EmptyTrash { count: usize, elsewhere: usize },
+}
+
+impl Confirm {
+    /// La pregunta que ve el usuario. Si otra ventana tiene abierto lo que se va a
+    /// borrar, se dice: esa ventana seguiría editando algo que va a desaparecer.
+    pub fn text(&self) -> String {
+        match self {
+            Confirm::Purge { name, elsewhere, .. } => {
+                let mut text = format!("¿Eliminar «{name}» para siempre? No se puede deshacer.");
+                if *elsewhere {
+                    text.push_str(&format!(
+                        " «{name}» está abierto en otra ventana: allí dejará de poder guardarse."
+                    ));
+                }
+                text
+            }
+            Confirm::EmptyTrash { count, elsewhere } => {
+                let projects = if *count == 1 {
+                    "1 proyecto".to_string()
+                } else {
+                    format!("{count} proyectos")
+                };
+                let mut text =
+                    format!("¿Vaciar la papelera? Se eliminarán {projects} para siempre.");
+                if *elsewhere > 0 {
+                    let cuantos = if *elsewhere == 1 {
+                        "1 de ellos está abierto".to_string()
+                    } else {
+                        format!("{elsewhere} de ellos están abiertos")
+                    };
+                    text.push_str(&format!(" {cuantos} en otra ventana."));
+                }
+                text
+            }
+        }
+    }
 }
 
 /// Para qué se creó un proyecto.
@@ -1163,15 +1201,18 @@ impl ProjectsScreenRes {
             return;
         }
         if let Some(name) = self.name_of(id) {
-            self.confirm = Some(Confirm::Purge { id, name });
+            let elsewhere = self.projects.iter().any(|p| p.meta.id == id && p.locked_elsewhere);
+            self.confirm = Some(Confirm::Purge { id, name, elsewhere });
         }
     }
 
     /// «Vaciar la papelera»: pide confirmación, no borra todavía.
     pub fn ask_empty_trash(&mut self) {
-        let count = self.projects.iter().filter(|p| p.meta.trashed_at.is_some()).count();
+        let trashed = || self.projects.iter().filter(|p| p.meta.trashed_at.is_some());
+        let count = trashed().count();
+        let elsewhere = trashed().filter(|p| p.locked_elsewhere).count();
         if count > 0 {
-            self.confirm = Some(Confirm::EmptyTrash { count });
+            self.confirm = Some(Confirm::EmptyTrash { count, elsewhere });
         }
     }
 
