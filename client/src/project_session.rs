@@ -501,6 +501,53 @@ impl ProjectSessionRes {
         self.save_request(document, view, ThumbPolicy::Skip, false)
     }
 
+    /// El guardado de EMERGENCIA al ocultarse o cerrarse la página (PM-AUTO-1, web):
+    /// el mismo criterio que el autoguardado (se puede escribir, ningún otro
+    /// guardado en vuelo, sin problema que bloquee, sin despedida en curso, el
+    /// documento cambió) pero SIN esperar al periodo y sin miniatura, para que
+    /// quepa en el poco tiempo que le queda a la página. No cambia el estado: quien
+    /// lo envíe de verdad debe llamar a [`Self::adopt_hide_save`].
+    pub fn hide_save(
+        &self,
+        document: &EditorDocument,
+        view: Option<ViewPrefs>,
+    ) -> Option<StoreRequest> {
+        let id = self.id?;
+        if !self.writable
+            || self.in_flight.is_some()
+            || self.blocks_autosave()
+            || self.leaving.is_some()
+            || !self.is_dirty(document, view)
+        {
+            return None;
+        }
+        Some(StoreRequest::Save {
+            id,
+            document: Box::new(document.clone()),
+            view,
+            expected: self.fingerprint,
+            thumb: ThumbPolicy::Skip,
+        })
+    }
+
+    /// Anota como «en vuelo» un guardado de emergencia que ya salió (por el id
+    /// reservado `req`), para que su respuesta ponga al día la huella. Si ya había
+    /// otro guardado en vuelo no hace nada y devuelve `false`.
+    pub fn adopt_hide_save(&mut self, req: ReqId, request: &StoreRequest) -> bool {
+        let StoreRequest::Save { document, view, .. } = request else { return false };
+        if self.in_flight.is_some() {
+            return false;
+        }
+        self.in_flight = Some(InFlight {
+            req: Some(req),
+            document: (**document).clone(),
+            view: *view,
+            for_leave: false,
+            for_export: false,
+        });
+        true
+    }
+
     /// El estado del guardado para el encabezado. `None` sin proyecto abierto.
     /// Manda lo más importante: solo lectura, luego un guardado en vuelo (también
     /// un reintento tras un error) y luego el error pendiente.
@@ -1336,6 +1383,9 @@ mod tests_rename;
 
 #[cfg(test)]
 mod tests_dialogo;
+
+#[cfg(test)]
+mod tests_ocultar;
 
 #[cfg(test)]
 mod tests {

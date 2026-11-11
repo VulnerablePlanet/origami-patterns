@@ -530,6 +530,16 @@ impl ProjectsScreenRes {
         }
     }
 
+    /// Otra pestaña cambió algún proyecto (T21.2): la lista que se ve quedó vieja y
+    /// se vuelve a pedir en el siguiente fotograma, SIN re-entrar en la pantalla (el
+    /// mismo camino ligero que la migración o la importación). Fuera de la pantalla
+    /// no hace nada: al volver se pide la lista de todos modos.
+    pub fn mark_list_stale(&mut self) {
+        if self.visiting {
+            self.list_stale = true;
+        }
+    }
+
     /// Vuelve a pedir la lista si quedó vieja (terminó una importación o una
     /// migración) estando ya en la pantalla. Es SOLO eso: no toca el «crear / abrir»
     /// en marcha, ni el foco, ni un renombrado (H1 + M2).

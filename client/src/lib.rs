@@ -75,3 +75,4 @@ pub mod web_import;
 #[cfg(target_arch = "wasm32")]
 pub mod web_startup;
 pub mod web_storage;
+pub mod web_tabs;

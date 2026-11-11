@@ -26,6 +26,10 @@ pub mod service;
 pub mod startup;
 #[cfg(target_arch = "wasm32")]
 pub mod web;
+#[cfg(target_arch = "wasm32")]
+pub mod web_events;
+#[cfg(target_arch = "wasm32")]
+pub mod web_locks;
 pub mod web_logic;
 
 use editor_core::document::EditorDocument;

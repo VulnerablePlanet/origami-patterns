@@ -178,6 +178,9 @@ web-sys = { version = "0.3", features = [
     "FileSystemHandleKind", "FileSystemDirectoryHandle", "FileSystemFileHandle",
     "FileSystemWritableFileStream", "WritableStream", "FileSystemGetFileOptions",
     "FileSystemGetDirectoryOptions", "FileSystemRemoveOptions", "DomException",
+    # Avisos entre pestañas (T21.2): `BroadcastChannel` es estable (sin unstable_apis);
+    # `visibilitychange`, `focus` y `pagehide` van por `addEventListener` y `Reflect`.
+    "BroadcastChannel",
 ] }
 
 [dev-dependencies]

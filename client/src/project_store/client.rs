@@ -65,7 +65,10 @@ impl StoreClientRes {
     /// (el estado se consulta con [`StoreClientRes::web_status`]).
     #[cfg(target_arch = "wasm32")]
     pub fn web() -> Self {
-        StoreClientRes { backend: Backend::Web(super::web::WebBackend::start()), next_id: 1 }
+        let backend = super::web::WebBackend::start();
+        // Manejadores del DOM (avisos entre pestañas, guardado al ocultarse).
+        super::web_events::install(backend.clone());
+        StoreClientRes { backend: Backend::Web(backend), next_id: 1 }
     }
 
     /// El estado del almacenamiento del navegador; `None` si el backend no es el web.
@@ -78,6 +81,14 @@ impl StoreClientRes {
     }
 
     /// Encola una petición y devuelve su id.
+    /// Reserva un id para una petición que enviará OTRO (el manejador del DOM de la
+    /// web, que no puede tocar este recurso): el id no se reutiliza.
+    pub fn reserve_id(&mut self) -> ReqId {
+        let id = ReqId(self.next_id);
+        self.next_id += 1;
+        id
+    }
+
     pub fn submit(&mut self, request: StoreRequest) -> ReqId {
         let id = ReqId(self.next_id);
         self.next_id += 1;
@@ -229,6 +240,15 @@ mod tests {
             panic!("se esperaba Created, llegó {:?}", respuestas[0].result)
         };
         assert_eq!(meta.name.as_str(), "Grulla");
+    }
+
+    #[test]
+    fn un_id_reservado_no_se_reutiliza_ni_es_el_de_segundo_plano() {
+        let mut c = StoreClientRes::inline();
+        let a = c.reserve_id();
+        let b = c.reserve_id();
+        let enviado = c.submit(StoreRequest::List);
+        assert!(a != ReqId::BACKGROUND && a < b && b < enviado);
     }
 
     #[test]

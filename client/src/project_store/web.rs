@@ -27,10 +27,11 @@
 
 use super::env::{SystemClock, UuidIds};
 use super::service::StoreService;
+use super::web_locks::WebLocks;
 use super::web_logic::{
-    apply_estimate, choose_backend, drive, map_dom_error, memory_after_open_failure,
-    persist_candidate, BackendChoice, Capabilities, Replies, StorageMode, Throttle, WebQueue,
-    WebStorageStatus, QUOTA_CHECK_EVERY_MS,
+    apply_estimate, choose_backend, drive, is_catalog_change, map_dom_error,
+    memory_after_open_failure, persist_candidate, BackendChoice, Capabilities, Replies,
+    StorageMode, Throttle, WebQueue, WebStorageStatus, QUOTA_CHECK_EVERY_MS,
 };
 use super::{ReqId, StoreEnvelope, StoreReply, StoreRequest};
 use js_sys::{Reflect, Uint8Array};
@@ -379,7 +380,7 @@ async fn estimate() -> (Option<f64>, Option<f64>) {
 // El backend
 // ---------------------------------------------------------------------------
 
-type OpfsService = StoreService<OpfsVfs, SystemClock, UuidIds, MemLocks>;
+type OpfsService = StoreService<OpfsVfs, SystemClock, UuidIds, WebLocks>;
 type MemService = StoreService<MemVfs, SystemClock, UuidIds, MemLocks>;
 
 /// El servicio real: OPFS, o memoria si el navegador no deja.
@@ -410,6 +411,7 @@ struct Shared {
     quota: RefCell<Throttle>,
 }
 
+#[derive(Clone)]
 pub struct WebBackend {
     shared: Rc<Shared>,
 }
@@ -460,7 +462,7 @@ async fn init(shared: Rc<Shared>) {
     let (service, mode) = match choice {
         Ok(vfs) => {
             let store = project_store::DirStore::new(vfs, SystemClock, UuidIds);
-            (AnyService::Opfs(StoreService::new(store, MemLocks::new("web"))), StorageMode::Opfs)
+            (AnyService::Opfs(StoreService::new(store, WebLocks::new())), StorageMode::Opfs)
         }
         Err(BackendChoice::Memory { reason }) => {
             let store = project_store::DirStore::new(MemVfs::new(), SystemClock, UuidIds);
@@ -525,11 +527,16 @@ async fn handle_one(
     request: StoreRequest,
 ) -> Result<StoreReply, StoreError> {
     let candidate = persist_candidate(&request);
+    let notify = is_catalog_change(&request);
     let result = service.handle(request).await;
     if !matches!(service, AnyService::Opfs(_)) {
         return result;
     }
     let ok = result.is_ok();
+    if ok && notify {
+        // Las demás pestañas refrescan su lista (PM-TABS-1).
+        super::web_events::notify_catalog_changed();
+    }
     let quota_hit = matches!(result, Err(StoreError::QuotaExceeded));
     if let (true, Some(trigger)) = (ok, candidate) {
         if shared.policy.borrow_mut().should_ask(trigger) {

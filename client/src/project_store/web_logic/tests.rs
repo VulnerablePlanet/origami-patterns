@@ -353,3 +353,113 @@ fn un_lote_de_uno_se_entrega_de_inmediato() {
     let mut c = BatchCollector::new(1);
     assert_eq!(c.put(0, 5), Some(vec![5]));
 }
+
+// --- Web Locks ---------------------------------------------------------------
+
+fn pid(seed: u64) -> project_store::ProjectId {
+    use project_store::IdSource;
+    project_store::RandomIdsForTests::new(seed).new_id()
+}
+
+#[test]
+fn el_nombre_del_bloqueo_lleva_el_prefijo_y_vuelve_al_id() {
+    let id = pid(1);
+    let name = lock_name(id);
+    assert!(name.starts_with(LOCK_PREFIX));
+    assert!(name.ends_with(&id.as_dir_name()));
+    assert_eq!(project_of_lock(&name), Some(id));
+}
+
+#[test]
+fn un_bloqueo_ajeno_o_mal_formado_no_es_un_proyecto() {
+    assert_eq!(project_of_lock("otra-app/lo-que-sea"), None);
+    assert_eq!(project_of_lock(LOCK_PREFIX), None);
+    assert_eq!(project_of_lock(&format!("{LOCK_PREFIX}../x")), None);
+    assert_eq!(project_of_lock(&format!("{LOCK_PREFIX}{}", "A".repeat(36))), None);
+}
+
+#[test]
+fn ocupado_en_otra_pestana_solo_si_lo_tiene_otro() {
+    let (a, b) = (pid(1), pid(2));
+    let held = vec![lock_name(a)];
+    let none = HashSet::new();
+    let mine_a: HashSet<_> = [a].into_iter().collect();
+    assert!(locked_elsewhere(&held, &none, a), "lo tiene otra pestaña");
+    assert!(!locked_elsewhere(&held, &mine_a, a), "lo tengo yo: no es de otra");
+    assert!(!locked_elsewhere(&held, &none, b), "nadie tiene b");
+}
+
+#[test]
+fn los_bloqueos_ajenos_a_la_aplicacion_se_ignoran() {
+    let a = pid(1);
+    let held = vec!["otra-app/x".to_string(), "otro".to_string()];
+    assert!(!locked_elsewhere(&held, &HashSet::new(), a));
+}
+
+#[test]
+fn la_consulta_de_bloqueos_vale_un_instante_y_se_puede_invalidar() {
+    let mut snap = HeldSnapshot::default();
+    assert!(snap.fresh(0).is_none(), "sin consulta no hay nada");
+    snap.store(1_000, vec!["x".into()]);
+    assert_eq!(snap.fresh(1_000), Some(&["x".to_string()][..]));
+    assert!(snap.fresh(1_000 + HELD_TTL_MS - 1).is_some());
+    assert!(snap.fresh(1_000 + HELD_TTL_MS).is_none(), "caduca justo en el TTL");
+    snap.store(2_000, vec![]);
+    snap.invalidate();
+    assert!(snap.fresh(2_000).is_none());
+}
+
+#[test]
+fn un_reloj_que_retrocede_invalida_la_consulta() {
+    let mut snap = HeldSnapshot::default();
+    snap.store(5_000, vec![]);
+    assert!(snap.fresh(4_000).is_none());
+}
+
+// --- avisos entre pestañas -----------------------------------------------------
+
+#[test]
+fn lo_que_cambia_la_lista_de_otra_pestana_avisa() {
+    let id = pid(3);
+    let doc = Box::new(editor_core::document::EditorDocument::default());
+    for r in [
+        StoreRequest::Create { name: None },
+        StoreRequest::Save {
+            id,
+            document: doc,
+            view: None,
+            expected: None,
+            thumb: ThumbPolicy::Skip,
+        },
+        StoreRequest::Rename { id, name: "x".into() },
+        StoreRequest::Trash { id },
+        StoreRequest::Restore { id },
+        StoreRequest::Purge { id },
+        StoreRequest::PurgeExpired,
+        StoreRequest::Import { bytes: vec![], suggested: "x".into() },
+        StoreRequest::MigrateLegacy { origin: "o".into(), bytes: vec![] },
+        StoreRequest::Acquire { id },
+        StoreRequest::Release { id },
+    ] {
+        assert!(is_catalog_change(&r), "{r:?} debe avisar");
+    }
+}
+
+#[test]
+fn lo_que_solo_lee_o_es_propio_no_avisa() {
+    let id = pid(3);
+    for r in [
+        StoreRequest::List,
+        StoreRequest::Open { id },
+        StoreRequest::Thumbnail { id },
+        StoreRequest::Prefs,
+        StoreRequest::SetSort { sort: "n".into() },
+        StoreRequest::Export { id },
+        StoreRequest::Session,
+        StoreRequest::SetSession { active: Some(id) },
+        StoreRequest::ClearSession { id },
+        StoreRequest::PersistMeta { metas: vec![] },
+    ] {
+        assert!(!is_catalog_change(&r), "{r:?} no debe avisar");
+    }
+}

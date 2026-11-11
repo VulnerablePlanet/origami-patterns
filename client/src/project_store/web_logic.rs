@@ -12,9 +12,9 @@
 
 use super::service::follow_up;
 use super::{ReqId, StoreEnvelope, StoreReply, StoreRequest};
-use project_store::{quota_alarm, Durability, PersistTrigger, StoreError, VfsError};
+use project_store::{quota_alarm, Durability, PersistTrigger, ProjectId, StoreError, VfsError};
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::rc::Rc;
 
@@ -358,3 +358,84 @@ impl<T> BatchCollector<T> {
 
 #[cfg(test)]
 mod tests;
+
+// ---------------------------------------------------------------------------
+// Web Locks: nombres, quién tiene qué y la caché de `locks.query()`
+// ---------------------------------------------------------------------------
+
+/// Prefijo de los bloqueos de ESTA aplicación en `navigator.locks` (el origen se
+/// comparte con otras páginas del ADR-0010: no se pisan nombres ajenos).
+pub const LOCK_PREFIX: &str = "origami-projects/";
+
+/// El nombre del Web Lock de un proyecto.
+pub fn lock_name(id: ProjectId) -> String {
+    format!("{LOCK_PREFIX}{}", id.as_dir_name())
+}
+
+/// El proyecto al que pertenece un bloqueo, si es de los nuestros.
+pub fn project_of_lock(name: &str) -> Option<ProjectId> {
+    ProjectId::parse(name.strip_prefix(LOCK_PREFIX)?).ok()
+}
+
+/// ¿Lo tiene OTRA pestaña? `held` son los nombres que `locks.query()` dice
+/// tomados (de todas las pestañas, también la nuestra); `mine`, los que esta
+/// pestaña tiene. Ocupado = alguien lo tiene Y no somos nosotros.
+pub fn locked_elsewhere(held: &[String], mine: &HashSet<ProjectId>, id: ProjectId) -> bool {
+    !mine.contains(&id) && held.iter().any(|name| project_of_lock(name) == Some(id))
+}
+
+/// El resultado de la última `locks.query()`, reutilizable un instante: la lista
+/// pregunta por cada proyecto y 200 consultas al navegador serían absurdas.
+#[derive(Debug, Clone, Default)]
+pub struct HeldSnapshot {
+    at_ms: Option<i64>,
+    names: Vec<String>,
+}
+
+/// Cuánto vale una consulta de bloqueos ya hecha.
+pub const HELD_TTL_MS: i64 = 500;
+
+impl HeldSnapshot {
+    pub fn store(&mut self, now_ms: i64, names: Vec<String>) {
+        self.at_ms = Some(now_ms);
+        self.names = names;
+    }
+
+    /// Los nombres, si la consulta es reciente; `None` ⇒ hay que preguntar.
+    pub fn fresh(&self, now_ms: i64) -> Option<&[String]> {
+        let at = self.at_ms?;
+        (now_ms >= at && now_ms - at < HELD_TTL_MS).then_some(self.names.as_slice())
+    }
+
+    /// Olvida la consulta (se acaba de tomar o soltar un bloqueo propio).
+    pub fn invalidate(&mut self) {
+        self.at_ms = None;
+        self.names.clear();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Avisos entre pestañas
+// ---------------------------------------------------------------------------
+
+/// ¿Esta petición, si sale bien, cambia lo que OTRA pestaña ve en su lista
+/// (proyectos, nombres, fechas, papelera o la insignia «Abierto en otra
+/// pestaña»)? Si sí, se avisa por `BroadcastChannel` (PM-TABS-1). Lo que solo
+/// LEE, las miniaturas, la sesión y las preferencias propias no avisan: sería
+/// ruido que provocaría listados inútiles en todas las pestañas.
+pub fn is_catalog_change(request: &StoreRequest) -> bool {
+    matches!(
+        request,
+        StoreRequest::Create { .. }
+            | StoreRequest::Save { .. }
+            | StoreRequest::Rename { .. }
+            | StoreRequest::Trash { .. }
+            | StoreRequest::Restore { .. }
+            | StoreRequest::Purge { .. }
+            | StoreRequest::PurgeExpired
+            | StoreRequest::Import { .. }
+            | StoreRequest::MigrateLegacy { .. }
+            | StoreRequest::Acquire { .. }
+            | StoreRequest::Release { .. }
+    )
+}

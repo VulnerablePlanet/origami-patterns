@@ -172,3 +172,38 @@ fn la_tarjeta_que_se_esta_abriendo_lo_dice() {
     let abriendo: Vec<_> = cards.iter().filter(|c| c.opening).map(|c| c.id).collect();
     assert_eq!(abriendo, [ids[0]], "solo la tarjeta que se abre");
 }
+
+/// T21.2: un aviso de otra pestaña vuelve a pedir la lista, sin re-entrar.
+#[test]
+fn un_aviso_de_otra_pestana_refresca_la_lista_sin_reentrar() {
+    let (mut app, _) = app_con(&["Grulla"]);
+    assert_eq!(estado(&mut app).cards(UtcMillis(0)).len(), 1);
+    // Otra pestaña crea un proyecto: aquí no se ve hasta que llegue el aviso.
+    con_cliente(&mut app, |_, c| existing(c, "De otra pestaña"));
+    app.update();
+    assert_eq!(estado(&mut app).cards(UtcMillis(0)).len(), 1, "sin aviso no hay refresco");
+    estado(&mut app).mark_list_stale();
+    for _ in 0..2 {
+        app.update();
+    }
+    assert_eq!(estado(&mut app).cards(UtcMillis(0)).len(), 2, "el aviso refresca la lista");
+}
+
+/// T21.2: refrescar por un aviso no apaga el guardián de «ocupado» (H1).
+#[test]
+fn un_aviso_de_otra_pestana_durante_la_apertura_no_apaga_el_guardian() {
+    let (mut app, ids) = app_con(&["Grulla"]);
+    con_cliente(&mut app, |state, c| state.begin_open(ids[0], c));
+    assert!(estado(&mut app).is_busy());
+    estado(&mut app).mark_list_stale();
+    app.update();
+    assert!(estado(&mut app).is_busy());
+}
+
+/// T21.2: fuera de la pantalla no se acumula nada (al volver se pide la lista igual).
+#[test]
+fn un_aviso_fuera_de_la_pantalla_no_deja_la_lista_por_pedir() {
+    let mut state = ProjectsScreenRes::default();
+    state.mark_list_stale();
+    assert!(!state.list_stale);
+}
