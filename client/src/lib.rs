@@ -71,3 +71,4 @@ pub mod toasts;
 pub mod ui;
 pub mod ui_panel;
 pub mod view_transition;
+pub mod web_storage;

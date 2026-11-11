@@ -169,6 +169,15 @@ web-sys = { version = "0.3", features = [
     # evento del DOM y los bytes llegan por `FileReader`, no de vuelta de la
     # llamada. Ver `file_io::platform::open_bytes` en wasm.
     "HtmlInputElement", "File", "FileList", "FileReader",
+    # Almacén de proyectos en el navegador (OPFS, cambio `gestion-de-proyectos` F5):
+    # solo las features que usa `project_store::web`, ninguna inestable (sin
+    # `web_sys_unstable_apis`). `Navigator` y `StorageManager` dan `getDirectory`,
+    # `persist`, `persisted` y `estimate`; el resto, carpetas, archivos y la
+    # escritura atómica (`createWritable` → `close`/`abort`).
+    "Navigator", "StorageManager", "StorageEstimate", "FileSystemHandle",
+    "FileSystemHandleKind", "FileSystemDirectoryHandle", "FileSystemFileHandle",
+    "FileSystemWritableFileStream", "WritableStream", "FileSystemGetFileOptions",
+    "FileSystemGetDirectoryOptions", "FileSystemRemoveOptions", "DomException",
 ] }
 
 [dev-dependencies]

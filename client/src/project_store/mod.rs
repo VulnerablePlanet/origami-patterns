@@ -24,6 +24,9 @@ pub mod native;
 pub mod service;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod startup;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
+pub mod web_logic;
 
 use editor_core::document::EditorDocument;
 use formats::project::ViewPrefs;

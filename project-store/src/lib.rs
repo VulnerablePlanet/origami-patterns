@@ -19,6 +19,7 @@ pub mod block_on;
 pub mod clock;
 #[cfg(any(test, feature = "contract"))]
 pub mod contract;
+pub mod durability;
 pub mod error;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_locks;
@@ -39,6 +40,9 @@ pub mod vfs;
 pub mod vpath;
 
 pub use clock::{Clock, ManualClock, UtcMillis};
+pub use durability::{
+    quota_alarm, usage_ratio, Durability, PersistPolicy, PersistTrigger, QUOTA_WARN_RATIO,
+};
 pub use error::{StoreError, VfsError};
 #[cfg(not(target_arch = "wasm32"))]
 pub use file_locks::{FileLocks, LockHolder};

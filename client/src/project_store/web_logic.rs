@@ -1,0 +1,360 @@
+//! La LÓGICA del backend del navegador, sin una sola llamada a `web-sys`.
+//!
+//! No hay runner wasm en el CI, así que todo lo que pueda decidirse sin el
+//! navegador vive aquí y se prueba en nativo: la cola FIFO que atiende una
+//! petición cada vez, el mapeo de `DOMException` a `VfsError`, la elección entre
+//! OPFS y el modo memoria, cuándo pedir `persist()` y cuándo estimar la cuota, y
+//! qué aviso enseñar. El módulo `web` (solo wasm32) es la parte fina que llama al
+//! navegador y consume estas funciones.
+//!
+//! Analogía de obra: aquí está el cuaderno de obra y el plan de turnos; en `web`
+//! están los operarios, que solo ejecutan lo que el cuaderno dice.
+
+use super::service::follow_up;
+use super::{ReqId, StoreEnvelope, StoreReply, StoreRequest};
+use project_store::{quota_alarm, Durability, PersistTrigger, StoreError, VfsError};
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::Future;
+use std::rc::Rc;
+
+// ---------------------------------------------------------------------------
+// Errores del navegador → errores del puerto
+// ---------------------------------------------------------------------------
+
+/// Traduce una `DOMException` (su `name` y `message`) al error del puerto `Vfs`.
+///
+/// - `NotFoundError` ⇒ `NotFound` (el archivo o la carpeta no existe).
+/// - `QuotaExceededError` ⇒ `QuotaExceeded`. Algunos navegadores lo dan con otro
+///   nombre y «quota» en el mensaje: también cuenta.
+/// - `NotAllowedError`/`SecurityError` ⇒ `PermissionDenied` (permisos o modo
+///   privado que veta el almacén).
+/// - Lo demás ⇒ `Io` con nombre y mensaje, para el «Detalles» de la interfaz.
+pub fn map_dom_error(name: &str, message: &str) -> VfsError {
+    match name {
+        "NotFoundError" => VfsError::NotFound,
+        "QuotaExceededError" => VfsError::QuotaExceeded,
+        "NotAllowedError" | "SecurityError" => VfsError::PermissionDenied,
+        _ if message.to_lowercase().contains("quota") => VfsError::QuotaExceeded,
+        _ => VfsError::Io(format!("{name}: {message}")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Qué almacén usar
+// ---------------------------------------------------------------------------
+
+/// Lo que el navegador ofrece, detectado sin abrir nada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    /// `navigator.storage.getDirectory` existe (OPFS).
+    pub has_directory: bool,
+    /// `FileSystemFileHandle.prototype.createWritable` existe (Safari lo trae
+    /// desde la 26; sin él no hay escritura atómica).
+    pub has_create_writable: bool,
+}
+
+/// El almacén que se usará.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendChoice {
+    Opfs,
+    /// Sin OPFS utilizable: el gestor funciona en memoria y avisa en rojo.
+    Memory {
+        reason: String,
+    },
+}
+
+/// Elige el almacén. Sin las dos capacidades NO se intenta OPFS: una escritura
+/// sin `createWritable` no sería atómica y un corte dejaría el proyecto a medias.
+pub fn choose_backend(caps: &Capabilities) -> BackendChoice {
+    if !caps.has_directory {
+        return BackendChoice::Memory {
+            reason: "el navegador no ofrece el almacenamiento privado de archivos (OPFS)".into(),
+        };
+    }
+    if !caps.has_create_writable {
+        return BackendChoice::Memory {
+            reason:
+                "el navegador no puede escribir archivos de forma atómica (falta createWritable)"
+                    .into(),
+        };
+    }
+    BackendChoice::Opfs
+}
+
+/// El modo memoria que resulta de que abrir OPFS fallara (modo privado, permisos).
+pub fn memory_after_open_failure(error: &VfsError) -> BackendChoice {
+    BackendChoice::Memory { reason: format!("no se pudo abrir el almacén del navegador: {error}") }
+}
+
+// ---------------------------------------------------------------------------
+// Estado visible del almacenamiento
+// ---------------------------------------------------------------------------
+
+/// En qué almacén está trabajando la web.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageMode {
+    /// Aún se está comprobando qué ofrece el navegador.
+    Probing,
+    Opfs,
+    Memory {
+        reason: String,
+    },
+}
+
+/// Lo que la interfaz necesita saber del almacenamiento del navegador.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WebStorageStatus {
+    pub mode: StorageMode,
+    /// `None` hasta que el navegador contesta a `persisted()`.
+    pub durability: Option<Durability>,
+    /// Se superó el 80 % de la cuota (PS-SIZE-1).
+    pub quota_alarm: bool,
+}
+
+impl Default for WebStorageStatus {
+    fn default() -> Self {
+        WebStorageStatus { mode: StorageMode::Probing, durability: None, quota_alarm: false }
+    }
+}
+
+/// Gravedad de un aviso de almacenamiento.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BannerLevel {
+    Error,
+    Warning,
+}
+
+/// Un aviso permanente sobre el almacenamiento.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageBanner {
+    pub level: BannerLevel,
+    pub text: &'static str,
+    /// La causa técnica, tras «Detalles».
+    pub detail: Option<String>,
+}
+
+/// El aviso que toca enseñar, si toca. El modo memoria manda sobre la cuota: sin
+/// almacén no hay espacio que vigilar.
+pub fn banner_for(status: &WebStorageStatus) -> Option<StorageBanner> {
+    match &status.mode {
+        StorageMode::Memory { reason } => Some(StorageBanner {
+            level: BannerLevel::Error,
+            text: "Tu navegador no permite guardar proyectos: exporta tu trabajo",
+            detail: Some(reason.clone()),
+        }),
+        _ if status.quota_alarm => Some(StorageBanner {
+            level: BannerLevel::Warning,
+            text: "Queda poco espacio en el navegador: exporta tus proyectos a archivos y \
+                   elimina los que no uses",
+            detail: None,
+        }),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Cuándo pedir `persist()` y cuándo estimar la cuota
+// ---------------------------------------------------------------------------
+
+/// Lo que ESTA petición sería, si sale bien, para pedir `persist()`: se calcula
+/// ANTES de ejecutarla (la petición se consume al atenderla y un `Save` lleva el
+/// documento entero: no se clona solo para esto).
+pub fn persist_candidate(request: &StoreRequest) -> Option<PersistTrigger> {
+    match request {
+        StoreRequest::Create { .. } | StoreRequest::Import { .. } => {
+            Some(PersistTrigger::FirstProject)
+        }
+        StoreRequest::Save { .. } => Some(PersistTrigger::FirstSave),
+        _ => None,
+    }
+}
+
+/// ¿Esta respuesta es el momento de pedir `persist()`? Cuando ya hay algo que
+/// proteger: se creó o importó un proyecto, o se guardó uno, y salió bien.
+pub fn persist_trigger(
+    request: &StoreRequest,
+    result: &Result<StoreReply, StoreError>,
+) -> Option<PersistTrigger> {
+    if result.is_err() {
+        return None;
+    }
+    persist_candidate(request)
+}
+
+/// Limita lo a menudo que se consulta `estimate()` (cuesta una ida y vuelta al
+/// navegador y los guardados llegan cada 20 s).
+#[derive(Debug, Clone, Copy)]
+pub struct Throttle {
+    every_ms: i64,
+    last: Option<i64>,
+}
+
+impl Throttle {
+    pub fn new(every_ms: i64) -> Self {
+        Throttle { every_ms, last: None }
+    }
+
+    /// ¿Toca? La primera vez siempre; después, pasado el intervalo. Un reloj que
+    /// retrocede cuenta como «toca» (mejor consultar de más que no avisar).
+    pub fn due(&mut self, now_ms: i64) -> bool {
+        let due = match self.last {
+            None => true,
+            Some(last) => now_ms < last || now_ms - last >= self.every_ms,
+        };
+        if due {
+            self.last = Some(now_ms);
+        }
+        due
+    }
+
+    /// Fuerza que la próxima consulta toque (p. ej. tras un `QuotaExceeded`).
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+}
+
+/// Cada cuánto se consulta la cuota como mucho.
+pub const QUOTA_CHECK_EVERY_MS: i64 = 60_000;
+
+/// Aplica una lectura de `estimate()` al estado.
+pub fn apply_estimate(status: &mut WebStorageStatus, usage: Option<f64>, quota: Option<f64>) {
+    status.quota_alarm = quota_alarm(usage, quota);
+}
+
+// ---------------------------------------------------------------------------
+// La cola FIFO
+// ---------------------------------------------------------------------------
+
+type Job = (ReqId, StoreRequest);
+
+/// La cola de peticiones del backend del navegador.
+///
+/// El navegador no tiene hilos como el escritorio, pero el almacén exige lo
+/// mismo: UNA petición en vuelo cada vez, en orden de llegada (dos escrituras
+/// solapadas del mismo proyecto serían un desastre). La cola lo garantiza con un
+/// único «conductor» que va sacando trabajo y esperando a cada uno.
+///
+/// Hasta que el almacén está listo (se está comprobando qué ofrece el navegador)
+/// las peticiones esperan, sin perderse.
+#[derive(Debug, Default)]
+pub struct WebQueue {
+    items: VecDeque<Job>,
+    ready: bool,
+    driver: bool,
+}
+
+impl WebQueue {
+    pub fn new() -> Self {
+        WebQueue::default()
+    }
+
+    /// Encola. Devuelve `true` si quien llama debe LANZAR el conductor (está listo,
+    /// no hay otro y hay trabajo).
+    pub fn enqueue(&mut self, id: ReqId, request: StoreRequest) -> bool {
+        self.items.push_back((id, request));
+        self.claim_driver()
+    }
+
+    /// El almacén ya está listo. Devuelve `true` si hay trabajo esperando y hay que
+    /// lanzar el conductor.
+    pub fn set_ready(&mut self) -> bool {
+        self.ready = true;
+        self.claim_driver()
+    }
+
+    fn claim_driver(&mut self) -> bool {
+        if self.ready && !self.driver && !self.items.is_empty() {
+            self.driver = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Lo siguiente que debe atender el conductor. Si no queda nada, el conductor se
+    /// da de baja EN EL MISMO PASO (un solo hilo: ninguna petición nueva puede
+    /// colarse entre «no hay nada» y «me voy»).
+    pub fn next_or_release(&mut self) -> Option<Job> {
+        let next = self.items.pop_front();
+        if next.is_none() {
+            self.driver = false;
+        }
+        next
+    }
+
+    /// Trabajo de segundo plano que va DELANTE de lo que ya espera (persistir los
+    /// `meta.json` reconstruidos justo después del `List` que los encontró).
+    pub fn push_front_background(&mut self, request: StoreRequest) {
+        self.items.push_front((ReqId::BACKGROUND, request));
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
+/// Las respuestas listas para que `poll_store_replies` las recoja.
+pub type Replies = Rc<RefCell<VecDeque<StoreEnvelope>>>;
+
+/// El conductor: atiende la cola de una petición en una, esperando a cada una
+/// antes de sacar la siguiente. `handle` es el servicio real; aquí no sabe de
+/// navegadores, así que se prueba en nativo con un ejecutor manual.
+pub async fn drive<H, Fut>(queue: Rc<RefCell<WebQueue>>, replies: Replies, handle: H)
+where
+    H: Fn(StoreRequest) -> Fut,
+    Fut: Future<Output = Result<StoreReply, StoreError>>,
+{
+    loop {
+        let next = queue.borrow_mut().next_or_release();
+        let Some((id, request)) = next else { return };
+        let result = handle(request).await;
+        let extra = follow_up(&result);
+        replies.borrow_mut().push_back(StoreEnvelope { id, result });
+        if let Some(extra) = extra {
+            queue.borrow_mut().push_front_background(extra);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Importar varios archivos desde el selector del navegador
+// ---------------------------------------------------------------------------
+
+/// Junta los archivos de UNA selección: el navegador los lee de uno en uno y la
+/// importación necesita el lote completo (para avisar una sola vez). Entrega el
+/// lote cuando llega el último, sea cual sea el orden de llegada.
+#[derive(Debug)]
+pub struct BatchCollector<T> {
+    expected: usize,
+    slots: Vec<Option<T>>,
+}
+
+impl<T> BatchCollector<T> {
+    pub fn new(expected: usize) -> Self {
+        BatchCollector { expected, slots: (0..expected).map(|_| None).collect() }
+    }
+
+    /// Anota el archivo `index`. Devuelve el lote entero, EN EL ORDEN DE LA
+    /// SELECCIÓN, cuando ya están todos. Un índice fuera de rango o repetido se
+    /// ignora.
+    pub fn put(&mut self, index: usize, item: T) -> Option<Vec<T>> {
+        let slot = self.slots.get_mut(index)?;
+        if slot.is_some() {
+            return None;
+        }
+        *slot = Some(item);
+        if self.slots.iter().filter(|s| s.is_some()).count() == self.expected {
+            Some(self.slots.iter_mut().filter_map(Option::take).collect())
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

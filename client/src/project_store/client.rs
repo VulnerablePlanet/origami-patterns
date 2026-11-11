@@ -30,6 +30,9 @@ enum Backend {
     /// Hilo trabajador con el almacén en disco (solo escritorio).
     #[cfg(not(target_arch = "wasm32"))]
     Thread(super::native::ThreadBackend),
+    /// OPFS del navegador (o memoria si no hay), con una cola FIFO (solo wasm32).
+    #[cfg(target_arch = "wasm32")]
+    Web(super::web::WebBackend),
 }
 
 pub struct StoreClientRes {
@@ -58,6 +61,22 @@ impl StoreClientRes {
         })
     }
 
+    /// Almacén del NAVEGADOR: OPFS con cola FIFO, o memoria si el navegador no deja
+    /// (el estado se consulta con [`StoreClientRes::web_status`]).
+    #[cfg(target_arch = "wasm32")]
+    pub fn web() -> Self {
+        StoreClientRes { backend: Backend::Web(super::web::WebBackend::start()), next_id: 1 }
+    }
+
+    /// El estado del almacenamiento del navegador; `None` si el backend no es el web.
+    pub fn web_status(&self) -> Option<super::web_logic::WebStorageStatus> {
+        #[cfg(target_arch = "wasm32")]
+        if let Backend::Web(w) = &self.backend {
+            return Some(w.status());
+        }
+        None
+    }
+
     /// Encola una petición y devuelve su id.
     pub fn submit(&mut self, request: StoreRequest) -> ReqId {
         let id = ReqId(self.next_id);
@@ -66,6 +85,8 @@ impl StoreClientRes {
             Backend::Inline(b) => b.run(id, request),
             #[cfg(not(target_arch = "wasm32"))]
             Backend::Thread(t) => t.submit(id, request),
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(w) => w.submit(id, request),
         }
         id
     }
@@ -76,6 +97,8 @@ impl StoreClientRes {
             Backend::Inline(b) => b.replies.drain(..).collect(),
             #[cfg(not(target_arch = "wasm32"))]
             Backend::Thread(t) => t.drain(),
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(w) => w.drain(),
         }
     }
 
@@ -86,6 +109,8 @@ impl StoreClientRes {
             Backend::Inline(_) => true,
             #[cfg(not(target_arch = "wasm32"))]
             Backend::Thread(t) => t.shutdown(),
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(_) => true,
         }
     }
 
@@ -96,6 +121,8 @@ impl StoreClientRes {
             Backend::Inline(_) => {}
             #[cfg(not(target_arch = "wasm32"))]
             Backend::Thread(t) => t.retire(),
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(_) => {}
         }
     }
 
@@ -107,6 +134,8 @@ impl StoreClientRes {
             Backend::Inline(b) => Some(&b.service.locks),
             #[cfg(not(target_arch = "wasm32"))]
             Backend::Thread(_) => None,
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(_) => None,
         }
     }
 
@@ -117,6 +146,8 @@ impl StoreClientRes {
             Backend::Inline(b) => Some(&b.service.store),
             #[cfg(not(target_arch = "wasm32"))]
             Backend::Thread(_) => None,
+            #[cfg(target_arch = "wasm32")]
+            Backend::Web(_) => None,
         }
     }
 }
