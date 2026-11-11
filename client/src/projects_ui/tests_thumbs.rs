@@ -215,3 +215,98 @@ fn importar_un_patron_deja_la_miniatura_del_contenido_no_la_del_papel_vacio() {
     let miniatura = |id| block_on(store.thumbnail(id)).unwrap().unwrap().expect("tiene miniatura");
     assert_ne!(miniatura(importado), miniatura(vacio), "la del patrón no es la del papel vacío");
 }
+
+// ---- LOW 4 (L19c): la memoria de las miniaturas está acotada ----
+
+fn miniatura_de_prueba() -> project_store::Thumb {
+    project_store::Thumb { width: 64, height: 64, rgba: vec![200; 64 * 64 * 4] }
+}
+
+#[test]
+fn tras_subir_la_textura_la_copia_de_cpu_se_libera() {
+    let (mut state, mut c, ids) = lista(1);
+    state.set_viewport(0..1);
+    state.request_thumbs(&mut c);
+    let stamp = state.projects[0].meta.modified_at;
+    state.thumb_arrived(ids[0], stamp, Some(miniatura_de_prueba()));
+    assert_eq!(
+        state.thumb_cpu_bytes(),
+        64 * 64 * 4,
+        "recién llegada: los píxeles esperan la subida"
+    );
+    let ctx = egui::Context::default();
+    let _ = ctx.run(Default::default(), |ctx| {
+        let handle = ctx.load_texture(
+            "t",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [64, 64],
+                &state.thumb_image(ids[0]).unwrap().rgba,
+            ),
+            egui::TextureOptions::LINEAR,
+        );
+        state.set_thumb_texture(ids[0], handle);
+    });
+    assert_eq!(state.thumb_cpu_bytes(), 0, "ya está en la GPU: sobra la copia de CPU");
+    assert!(state.thumb_texture(ids[0]).is_some());
+    // Y el tamaño sigue sabiéndose (para pintarla con su proporción).
+    let t = state.thumb_image(ids[0]).expect("sigue el tamaño");
+    assert_eq!((t.width, t.height), (64, 64));
+}
+
+/// Recorrer la lista de punta a punta con 2000 proyectos no hace crecer la memoria: las
+/// texturas de las tarjetas lejanas se sueltan (LRU con tope).
+#[test]
+fn con_2000_proyectos_recorridos_la_memoria_retenida_esta_acotada() {
+    let (mut state, mut c, _) = lista(2000);
+    let ctx = egui::Context::default();
+    let mut texturas_vivas = 0usize;
+    let mut pico = 0usize;
+    for inicio in (0..2000).step_by(16) {
+        state.set_viewport(inicio..(inicio + 16).min(2000));
+        state.request_thumbs(&mut c);
+        // El almacén contestaría «no hay» (proyectos inventados): se inyecta la miniatura.
+        let pendientes: Vec<(ProjectId, UtcMillis)> = state
+            .thumbs
+            .iter()
+            .filter(|(_, s)| matches!(s.state, ThumbState::Pending))
+            .map(|(id, s)| (*id, s.stamp))
+            .collect();
+        for (id, stamp) in pendientes {
+            state.thumb_arrived(id, stamp, Some(miniatura_de_prueba()));
+            let _ = ctx.run(Default::default(), |ctx| {
+                let thumb = state.thumb_image(id).unwrap();
+                let image = egui::ColorImage::from_rgba_unmultiplied([64, 64], &thumb.rgba);
+                let handle =
+                    ctx.load_texture(format!("m-{id:?}"), image, egui::TextureOptions::LINEAR);
+                state.set_thumb_texture(id, handle);
+            });
+        }
+        texturas_vivas = state
+            .thumbs
+            .values()
+            .filter(|s| matches!(&s.state, ThumbState::Ready { texture: Some(_), .. }))
+            .count();
+        pico = pico.max(texturas_vivas).max(state.thumb_slots());
+        assert_eq!(state.thumb_cpu_bytes(), 0);
+    }
+    let _ = texturas_vivas;
+    assert!(
+        pico <= MAX_THUMB_SLOTS,
+        "pico de {pico} miniaturas retenidas (tope {MAX_THUMB_SLOTS})"
+    );
+}
+
+#[test]
+fn las_miniaturas_del_recorte_visible_nunca_se_expulsan() {
+    let (mut state, mut c, _) = lista(200);
+    for inicio in (0..200).step_by(16) {
+        state.set_viewport(inicio..inicio + 16);
+        state.request_thumbs(&mut c);
+    }
+    state.set_viewport(184..200);
+    state.request_thumbs(&mut c);
+    let visibles = state.cards(UtcMillis(0))[184..200].iter().map(|c| c.id).collect::<Vec<_>>();
+    for id in visibles {
+        assert!(state.thumbs.contains_key(&id), "la tarjeta visible conserva su hueco");
+    }
+}

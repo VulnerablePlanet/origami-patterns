@@ -317,11 +317,17 @@ enum Tag {
     Thumb { id: ProjectId, stamp: UtcMillis },
 }
 
+/// Cuántas miniaturas se retienen como máximo (texturas incluidas), además del recorte
+/// visible. Cubre varias pantallas de scroll; más allá se sueltan las menos recientes.
+pub const MAX_THUMB_SLOTS: usize = 96;
+
 /// La miniatura de un proyecto en la pantalla. `stamp` es la fecha de modificación con
 /// la que se pidió: si el proyecto cambia, la miniatura vieja ya no vale.
 #[derive(Debug)]
 struct ThumbSlot {
     stamp: UtcMillis,
+    /// Cuándo se vio por última vez (el orden de expulsión: la menos reciente primero).
+    used: u64,
     state: ThumbState,
 }
 
@@ -416,6 +422,8 @@ pub struct ProjectsScreenRes {
     prefs_requested: bool,
     thumbs: HashMap<ProjectId, ThumbSlot>,
     viewport: std::ops::Range<usize>,
+    /// Contador de «pasadas» de miniaturas (marca el uso de cada hueco).
+    thumb_tick: u64,
 }
 
 impl Default for ProjectsScreenRes {
@@ -461,6 +469,7 @@ impl Default for ProjectsScreenRes {
             prefs_requested: false,
             thumbs: HashMap::new(),
             viewport: 0..0,
+            thumb_tick: 0,
         }
     }
 }
@@ -1214,13 +1223,18 @@ impl ProjectsScreenRes {
     }
 
     /// Pide la miniatura de las tarjetas del recorte que aún no la tienen (o cuya
-    /// miniatura quedó vieja). Devuelve cuántas pidió.
+    /// miniatura quedó vieja). Devuelve cuántas pidió. Además marca como «usadas» las
+    /// del recorte y expulsa las menos recientes si se pasa del tope de memoria.
     pub fn request_thumbs(&mut self, client: &mut StoreClientRes) -> usize {
         let cards = self.cards(UtcMillis(0));
         let end = self.viewport.end.min(cards.len());
         let start = self.viewport.start.min(end);
+        self.thumb_tick += 1;
         let mut wanted = Vec::new();
         for card in &cards[start..end] {
+            if let Some(slot) = self.thumbs.get_mut(&card.id) {
+                slot.used = self.thumb_tick;
+            }
             let Some(p) = self.projects.iter().find(|p| p.meta.id == card.id) else { continue };
             if p.health != Health::Ok {
                 continue;
@@ -1235,9 +1249,51 @@ impl ProjectsScreenRes {
         for (id, stamp) in &wanted {
             let req = client.submit(StoreRequest::Thumbnail { id: *id });
             self.track(req, Tag::Thumb { id: *id, stamp: *stamp });
-            self.thumbs.insert(*id, ThumbSlot { stamp: *stamp, state: ThumbState::Pending });
+            self.thumbs.insert(
+                *id,
+                ThumbSlot { stamp: *stamp, used: self.thumb_tick, state: ThumbState::Pending },
+            );
         }
+        let visible: std::collections::HashSet<ProjectId> =
+            cards[start..end].iter().map(|c| c.id).collect();
+        self.evict_thumbs(&visible);
         wanted.len()
+    }
+
+    /// Suelta los huecos de miniatura menos recientes (su textura y su copia de CPU)
+    /// hasta caber en [`MAX_THUMB_SLOTS`]. Los `keep` (el recorte visible) no se tocan.
+    /// Una miniatura expulsada vuelve a pedirse al volver a verse (viene del disco).
+    fn evict_thumbs(&mut self, keep: &std::collections::HashSet<ProjectId>) {
+        while self.thumbs.len() > MAX_THUMB_SLOTS {
+            let oldest = self
+                .thumbs
+                .iter()
+                .filter(|(id, _)| !keep.contains(id))
+                .min_by_key(|(_, slot)| slot.used)
+                .map(|(id, _)| *id);
+            match oldest {
+                Some(id) => {
+                    self.thumbs.remove(&id);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Cuántos huecos de miniatura se retienen ahora mismo.
+    pub fn thumb_slots(&self) -> usize {
+        self.thumbs.len()
+    }
+
+    /// Bytes de píxeles que se guardan en CPU esperando su subida a la GPU.
+    pub fn thumb_cpu_bytes(&self) -> usize {
+        self.thumbs
+            .values()
+            .map(|s| match &s.state {
+                ThumbState::Ready { thumb, .. } => thumb.rgba.len(),
+                _ => 0,
+            })
+            .sum()
     }
 
     /// La miniatura de un proyecto, si ya llegó y existe.
@@ -1261,11 +1317,15 @@ impl ProjectsScreenRes {
         }
     }
 
+    /// Guarda la textura ya subida y SUELTA la copia de píxeles de CPU: en la GPU ya
+    /// está, y 2000 proyectos × 256 KB de RGBA no deben quedarse en memoria. Se
+    /// conserva el tamaño (para pintarla con su proporción).
     pub fn set_thumb_texture(&mut self, id: ProjectId, handle: egui::TextureHandle) {
-        if let Some(ThumbSlot { state: ThumbState::Ready { texture, .. }, .. }) =
+        if let Some(ThumbSlot { state: ThumbState::Ready { thumb, texture }, .. }) =
             self.thumbs.get_mut(&id)
         {
             *texture = Some(handle);
+            thumb.rgba = Vec::new();
         }
     }
 
