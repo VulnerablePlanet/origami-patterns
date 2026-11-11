@@ -223,6 +223,23 @@ mod tests {
     }
 
     #[test]
+    fn la_pausa_es_de_700_ms_exactos() {
+        let v = ids(2);
+        let mut e = ExportAll::new(v.clone());
+        assert_eq!(e.next(5_000), Some(v[0]));
+        assert_eq!(e.next(5_699), None);
+        assert_eq!(e.next(5_700), Some(v[1]));
+    }
+
+    #[test]
+    fn en_el_mismo_milisegundo_no_toca_otra_descarga() {
+        let v = ids(2);
+        let mut e = ExportAll::new(v.clone());
+        assert_eq!(e.next(5_000), Some(v[0]));
+        assert_eq!(e.next(5_000), None, "el reloj no retrocedió, solo no avanzó");
+    }
+
+    #[test]
     fn exportar_todo_sin_proyectos_no_corre() {
         let mut e = ExportAll::new(vec![]);
         assert!(!e.is_running());

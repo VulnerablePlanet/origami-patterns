@@ -5,7 +5,6 @@ use super::*;
 use crate::project_session::export_file_name;
 use crate::projects_view::SortOrder;
 use project_store::block_on::block_on;
-use project_store::VPath;
 
 fn con(nombres: &[&str]) -> (ProjectsScreenRes, StoreClientRes, Vec<ProjectId>) {
     let (mut state, mut c) = (ProjectsScreenRes::default(), client());
@@ -89,6 +88,19 @@ fn exportar_todo_pide_un_proyecto_activo_cada_vez_y_escalona() {
 }
 
 #[test]
+fn exportar_todo_sigue_el_orden_de_la_lista() {
+    let (mut state, mut c, _) = con(&["A", "B", "C"]);
+    state.set_order(SortOrder::Name, &mut c);
+    pump(&mut state, &mut c);
+    assert!(state.begin_export_all());
+    let mut nombres = Vec::new();
+    for i in 0..3 {
+        nombres.push(exportados(&mut state, &mut c, 10_000 + i * 1_000).unwrap());
+    }
+    assert_eq!(nombres, [export_file_name("A"), export_file_name("B"), export_file_name("C")]);
+}
+
+#[test]
 fn exportar_todo_no_arranca_dos_veces_ni_sin_proyectos() {
     let (mut vacia, _, _) = con(&[]);
     assert!(!vacia.begin_export_all());
@@ -100,12 +112,13 @@ fn exportar_todo_no_arranca_dos_veces_ni_sin_proyectos() {
 
 #[test]
 fn un_proyecto_danado_tambien_se_exporta_en_bruto() {
-    let (mut state, mut c, ids) = con(&["Sano", "Roto"]);
-    let roto = VPath::root().join(&ids[1].as_dir_name()).unwrap().join("project.origami").unwrap();
-    block_on(project_store::Vfs::write_atomic(c.inline_store().unwrap().vfs(), &roto, b"{ roto"))
-        .unwrap()
-        .unwrap();
+    let (mut state, mut c, _) = con(&["Sano"]);
+    super::tests_danado::danado(&mut c);
     listed(&mut state, &mut c);
+    assert!(
+        state.projects.iter().any(|p| matches!(p.health, Health::Damaged(_))),
+        "el fixture debe estar dañado de verdad (sin meta.json)"
+    );
     assert!(state.begin_export_all());
     assert_eq!(state.export_all_pending(), 2);
 }

@@ -431,6 +431,28 @@ fn a_migration_that_cannot_be_recorded_leaves_no_project_behind() {
     });
 }
 
+/// La huella decide por sí sola: dos autoguardados del MISMO origen y de la MISMA
+/// longitud pero distinto contenido son dos migraciones (la longitud no basta).
+#[test]
+fn migrate_legacy_same_origin_same_length_different_content_migrates_twice() {
+    run(async {
+        let (store, _) = new_store(MemVfs::new()).await;
+        let a = save_project("autosave A", &rich_document(), None).into_bytes();
+        let b = save_project("autosave B", &rich_document(), None).into_bytes();
+        assert_eq!(a.len(), b.len(), "el fixture debe ser de la misma longitud");
+        assert_ne!(a, b);
+        assert!(matches!(
+            store.migrate_legacy("web:x", &a).await,
+            Ok(crate::store::MigrationOutcome::Migrated(_))
+        ));
+        assert!(matches!(
+            store.migrate_legacy("web:x", &b).await,
+            Ok(crate::store::MigrationOutcome::Migrated(_))
+        ));
+        assert_eq!(store.list().await.unwrap().len(), 2);
+    });
+}
+
 // ------------------------------- decisión A: `list` no escribe (L10b)
 
 /// (a) `list` con 3 `meta.json` perdidos: CERO escrituras de cualquier tipo y

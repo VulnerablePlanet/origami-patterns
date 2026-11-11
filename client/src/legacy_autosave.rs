@@ -147,6 +147,8 @@ mod tests {
         let fuente = web_source(Some("contenido".to_string())).unwrap();
         assert_eq!(fuente.bytes, b"contenido");
         assert_eq!(fuente.origin, WEB_ORIGIN);
+        // Va a `migrated.json` junto con la huella: cambiarlo duplicaría lo ya migrado.
+        assert_eq!(WEB_ORIGIN, "localStorage:origami-autosave");
     }
 
     #[test]

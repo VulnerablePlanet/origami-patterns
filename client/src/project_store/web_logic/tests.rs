@@ -379,6 +379,31 @@ fn un_bloqueo_ajeno_o_mal_formado_no_es_un_proyecto() {
 }
 
 #[test]
+fn el_prefijo_y_el_ttl_son_protocolo_y_se_fijan_con_su_valor_literal() {
+    // Otras pestañas (y versiones) toman los bloqueos con ESTE nombre: cambiarlo
+    // rompe la exclusión mutua sin que ningún test derivado de la constante lo vea.
+    assert_eq!(LOCK_PREFIX, "origami-projects/");
+    assert!(lock_name(pid(1)).starts_with("origami-projects/"));
+    assert_eq!(HELD_TTL_MS, 500);
+}
+
+#[test]
+fn un_uuid_sin_prefijo_o_con_el_prefijo_repetido_no_es_nuestro() {
+    let id = pid(1);
+    assert_eq!(project_of_lock(&id.as_dir_name()), None, "sin prefijo");
+    let doble = format!("{LOCK_PREFIX}{LOCK_PREFIX}{}", id.as_dir_name());
+    assert_eq!(project_of_lock(&doble), None, "prefijo repetido");
+}
+
+#[test]
+fn basta_con_que_uno_de_los_bloqueos_sea_el_del_proyecto() {
+    let (a, b) = (pid(1), pid(2));
+    let held = vec!["otra-app/x".to_string(), lock_name(b), lock_name(a)];
+    assert!(locked_elsewhere(&held, &HashSet::new(), a));
+    assert!(locked_elsewhere(&held, &HashSet::new(), b));
+}
+
+#[test]
 fn ocupado_en_otra_pestana_solo_si_lo_tiene_otro() {
     let (a, b) = (pid(1), pid(2));
     let held = vec![lock_name(a)];
