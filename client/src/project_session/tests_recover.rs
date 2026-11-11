@@ -604,3 +604,35 @@ fn la_espera_de_la_copia_al_salir_tiene_tope() {
     let paso = s.leave_step(EXIT_WAIT_SECS + 1.0, &mia, None);
     assert_ne!(paso, LeaveStep::Wait, "pasado el tope sigue el camino de siempre: {paso:?}");
 }
+
+/// S3: que OTRA pestaña tenga el archivo ocupado no es un fallo del disco: el
+/// banner alarmante («No se pudo guardar tu trabajo…») no sale, el indicador no se
+/// pone en rojo («Error»), el texto propio queda en el globo y el siguiente periodo
+/// lo reintenta solo.
+#[test]
+fn ocupado_en_otra_pestana_se_reintenta_sin_banner_ni_error_rojo() {
+    let mut s = sesion(true);
+    let doc = editado();
+    s.tick(AUTOSAVE_PERIOD_SECS, &doc, None);
+    s.attach(ReqId(1));
+    s.on_reply(&envelope(1, Err(StoreError::Busy)));
+
+    assert_eq!(s.problem(), Some(&SaveProblem::Busy));
+    assert!(s.banner().is_none(), "sin banner alarmante: {:?}", s.banner());
+    assert_eq!(s.indicator(&doc, None), Some(SaveIndicator::Unsaved));
+    let texto = s.problem_text().expect("el globo explica por qué");
+    assert!(texto.contains("ocupado en otra pestaña"), "{texto}");
+    assert!(
+        matches!(s.tick(AUTOSAVE_PERIOD_SECS, &doc, None), Some(StoreRequest::Save { .. })),
+        "se reintenta en el siguiente periodo"
+    );
+    // Reintentado y guardado: el aviso desaparece.
+    s.attach(ReqId(2));
+    let saved = Saved {
+        fingerprint: Fingerprint::of(b"ok"),
+        meta: meta_de(pid(1), "Grulla"),
+        cache_stale: false,
+    };
+    s.on_reply(&envelope(2, Ok(StoreReply::Saved(saved))));
+    assert_eq!(s.problem(), None);
+}

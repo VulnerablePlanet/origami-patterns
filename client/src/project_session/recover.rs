@@ -182,6 +182,7 @@ impl ProjectSessionRes {
                 warning: true,
                 actions: vec![BannerAction::SaveCopy, BannerAction::ExportMine],
             }),
+            Some(SaveProblem::Busy) => None,
             Some(SaveProblem::Failed(why)) => Some(Banner {
                 text: format!(
                     "{lead}No se pudo guardar tu trabajo: {why} Tu versión sigue aquí, en \

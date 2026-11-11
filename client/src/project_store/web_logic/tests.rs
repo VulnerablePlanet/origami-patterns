@@ -31,11 +31,20 @@ fn una_cuota_con_otro_nombre_sigue_siendo_cuota() {
 #[test]
 fn lo_desconocido_conserva_nombre_y_mensaje_en_io() {
     assert_eq!(
-        map_dom_error("InvalidStateError", "archivo en uso"),
-        VfsError::Io("InvalidStateError: archivo en uso".to_string())
+        map_dom_error("DataCloneError", "no se pudo copiar"),
+        VfsError::Io("DataCloneError: no se pudo copiar".to_string())
     );
     // Un NotFound NO se confunde con otra cosa por el texto del mensaje.
     assert_eq!(map_dom_error("NotFoundError", "quota"), VfsError::NotFound);
+}
+
+/// S3: Firefox rechaza un `createWritable` concurrente con `NoModificationAllowedError`
+/// (y otros con `InvalidStateError`): es otra pestaña escribiendo el mismo archivo,
+/// pasa solo; no es un fallo de E/S.
+#[test]
+fn un_archivo_ocupado_por_otra_pestana_es_reintentable() {
+    assert_eq!(map_dom_error("NoModificationAllowedError", "x"), VfsError::Busy);
+    assert_eq!(map_dom_error("InvalidStateError", "archivo en uso"), VfsError::Busy);
 }
 
 // --- qué almacén ----------------------------------------------------------

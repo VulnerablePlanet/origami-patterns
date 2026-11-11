@@ -35,6 +35,7 @@ pub fn map_dom_error(name: &str, message: &str) -> VfsError {
         "NotFoundError" => VfsError::NotFound,
         "QuotaExceededError" => VfsError::QuotaExceeded,
         "NotAllowedError" | "SecurityError" => VfsError::PermissionDenied,
+        "NoModificationAllowedError" | "InvalidStateError" => VfsError::Busy,
         _ if message.to_lowercase().contains("quota") => VfsError::QuotaExceeded,
         _ => VfsError::Io(format!("{name}: {message}")),
     }

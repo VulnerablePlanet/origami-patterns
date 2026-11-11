@@ -178,6 +178,9 @@ pub enum SaveProblem {
     Gone,
     /// Fallo de disco, cuota u otro: se reintenta en el siguiente periodo.
     Failed(String),
+    /// Otra pestaña tiene el archivo ocupado (S3): se reintenta en el siguiente periodo
+    /// sin alarmar al usuario.
+    Busy,
 }
 
 impl SaveProblem {
@@ -190,6 +193,7 @@ impl SaveProblem {
             }
             SaveProblem::Gone => "Este proyecto ya no existe.".into(),
             SaveProblem::Failed(why) => why.clone(),
+            SaveProblem::Busy => StoreError::Busy.to_string(),
         }
     }
 }
@@ -422,6 +426,7 @@ impl ProjectSessionRes {
             }
             Err(StoreError::InTrash) => self.problem = Some(SaveProblem::InTrash),
             Err(StoreError::NotFound) => self.problem = Some(SaveProblem::Gone),
+            Err(StoreError::Busy) => self.problem = Some(SaveProblem::Busy),
             Err(other) => self.problem = Some(SaveProblem::Failed(other.to_string())),
             // Una respuesta de otro tipo a un Save no existe; se deja como error.
             Ok(_) => self.problem = Some(SaveProblem::Failed("respuesta inesperada".into())),
@@ -605,6 +610,9 @@ impl ProjectSessionRes {
             SaveIndicator::ReadOnly
         } else if self.in_flight.is_some() {
             SaveIndicator::Saving
+        } else if matches!(self.problem, Some(SaveProblem::Busy)) {
+            // Otra pestaña lo tiene ocupado: no es un error, se reintenta solo.
+            SaveIndicator::Unsaved
         } else if self.problem.is_some() {
             SaveIndicator::Error
         } else if self.is_dirty(document, view) {

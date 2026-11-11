@@ -14,6 +14,9 @@ pub enum VfsError {
     /// Sin espacio o sin cuota (disco lleno, `QuotaExceededError` en el navegador).
     QuotaExceeded,
     PermissionDenied,
+    /// El archivo lo está usando OTRA pestaña o ventana (`NoModificationAllowedError`,
+    /// `InvalidStateError` al pedir una escritura concurrente): pasa solo; se reintenta.
+    Busy,
     Io(String),
 }
 
@@ -23,6 +26,7 @@ impl std::fmt::Display for VfsError {
             VfsError::NotFound => write!(f, "no existe"),
             VfsError::QuotaExceeded => write!(f, "no hay espacio disponible"),
             VfsError::PermissionDenied => write!(f, "permiso denegado"),
+            VfsError::Busy => write!(f, "el archivo está en uso en otra pestaña"),
             VfsError::Io(e) => write!(f, "error de entrada/salida: {e}"),
         }
     }
@@ -54,6 +58,8 @@ pub enum StoreError {
         current: Fingerprint,
     },
     QuotaExceeded,
+    /// El almacenamiento está ocupado por otra pestaña: reintentable, no es un fallo.
+    Busy,
     Io(String),
 }
 
@@ -77,6 +83,12 @@ impl std::fmt::Display for StoreError {
                 write!(f, "El proyecto cambió en otra ventana desde que lo abriste.")
             }
             StoreError::QuotaExceeded => write!(f, "No hay espacio para guardar."),
+            StoreError::Busy => {
+                write!(
+                    f,
+                    "El proyecto está ocupado en otra pestaña; se reintentará en unos segundos."
+                )
+            }
             StoreError::Io(e) => write!(f, "No se pudo acceder al almacenamiento: {e}"),
         }
     }
@@ -91,6 +103,7 @@ impl From<VfsError> for StoreError {
             VfsError::QuotaExceeded => StoreError::QuotaExceeded,
             VfsError::PermissionDenied => StoreError::Io("permiso denegado".to_string()),
             VfsError::Io(e) => StoreError::Io(e),
+            VfsError::Busy => StoreError::Busy,
         }
     }
 }
@@ -117,9 +130,21 @@ mod tests {
         );
     }
 
-    /// Los doce errores existen y cada `Display` está en español y no vacío.
+    /// S3: lo que otra pestaña tiene ocupado se reintenta, y se explica como tal
+    /// (no como un fallo genérico de E/S).
     #[test]
-    fn los_doce_errores_se_explican_en_castellano() {
+    fn ocupado_por_otra_pestana_es_reintentable_y_tiene_texto_propio() {
+        assert_eq!(StoreError::from(VfsError::Busy), StoreError::Busy);
+        assert_eq!(
+            StoreError::Busy.to_string(),
+            "El proyecto está ocupado en otra pestaña; se reintentará en unos segundos."
+        );
+        assert!(VfsError::Busy.to_string().contains("otra pestaña"));
+    }
+
+    /// Los trece errores existen y cada `Display` está en español y no vacío.
+    #[test]
+    fn los_trece_errores_se_explican_en_castellano() {
         let todos = [
             StoreError::NotFound,
             StoreError::InTrash,
@@ -133,8 +158,9 @@ mod tests {
             StoreError::Conflict { current: Fingerprint::of(b"x") },
             StoreError::QuotaExceeded,
             StoreError::Io("x".into()),
+            StoreError::Busy,
         ];
-        assert_eq!(todos.len(), 12);
+        assert_eq!(todos.len(), 13);
         for e in &todos {
             let texto = e.to_string();
             assert!(texto.chars().count() > 10, "{e:?}");
