@@ -343,6 +343,9 @@ fn paint_card(
     if card.damaged.is_some() {
         detail.push_str(" · Dañado");
     }
+    if card.opening {
+        detail = "Abriendo…".to_string();
+    }
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(CARD_WIDTH, CARD_HEIGHT), egui::Sense::click());
     response.widget_info(|| {

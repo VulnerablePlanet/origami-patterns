@@ -131,6 +131,18 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
 
     // Y de vuelta al editor con un proyecto.
     let id = RandomIdsForTests::new(1).new_id();
+    // El proyecto ya leído por la pantalla de proyectos (sin él, la transición no entra).
+    app.world_mut().resource_mut::<client::projects_ui::PendingOpenRes>().0 =
+        Some(client::projects_ui::PendingOpen {
+            id,
+            name: "P".into(),
+            writable: true,
+            fingerprint: project_store::Fingerprint { len: 0, hash: 0 },
+            document: editor_core::document::EditorDocument::default(),
+            view: None,
+            message: None,
+            rename_on_open: false,
+        });
     app.world_mut().resource_mut::<AppScreenRes>().request(Transition::OpenProject(id));
     app.update();
     assert_eq!(screen(&app), AppScreen::Editor(Some(id)));

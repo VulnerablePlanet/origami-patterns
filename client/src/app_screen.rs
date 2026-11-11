@@ -192,6 +192,15 @@ pub fn apply_screen_transition(world: &mut World) {
     for transition in pending {
         match transition {
             Transition::OpenProject(id) => {
+                // Con la pantalla de proyectos montada, solo se entra con el proyecto
+                // ya leído que coincide: una petición duplicada o vieja no reinicia
+                // el editor sin una sesión que adoptar.
+                let sin_pendiente = world
+                    .get_resource::<PendingOpenRes>()
+                    .is_some_and(|p| p.0.as_ref().is_none_or(|o| o.id != id));
+                if sin_pendiente {
+                    continue;
+                }
                 // Entrar SIEMPRE parte de cero, también viniendo de otro proyecto.
                 reset_session_resources(world);
                 world.resource_mut::<AppScreenRes>().screen = AppScreen::Editor(Some(id));
@@ -231,7 +240,7 @@ impl Plugin for AppScreenPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::app::{OrbitRes, SavedOrbitRes, ViewTransitionRes};
     use crate::camera_controller::OrbitState;
@@ -249,7 +258,7 @@ mod tests {
 
     /// Un `App` sin ventana con el cableado de pantallas y todos los recursos de
     /// sesión inicializados (la misma lista que usa el reinicio).
-    fn app() -> App {
+    pub(crate) fn app() -> App {
         let mut app = App::new();
         app.add_plugins(AppScreenPlugin);
         macro_rules! init_all {
@@ -1031,7 +1040,8 @@ mod tests {
     #[test]
     fn sin_proyecto_del_almacen_proyecto_nuevo_conserva_la_confirmacion_de_31() {
         let mut app = app_editando();
-        request(&mut app, Transition::OpenProject(ids().0)); // editor sin sesion del almacen
+        // Un editor sin sesion del almacen (no hay proyecto leido que adoptar).
+        app.world_mut().resource_mut::<AppScreenRes>().screen = AppScreen::Editor(Some(ids().0));
         app.update();
         let mut doc = EditorDocument::default();
         trazo(&mut doc, (0.1, 0.1), (0.4, 0.3));
@@ -1098,7 +1108,7 @@ mod tests {
     fn exportar_sin_proyecto_abierto_avisa() {
         let mut app = app_editando();
         app.init_resource::<ExportReadyRes>();
-        request(&mut app, Transition::OpenProject(ids().0));
+        app.world_mut().resource_mut::<AppScreenRes>().screen = AppScreen::Editor(Some(ids().0));
         app.update();
         app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::ExportProject);
         avanzar(&mut app, 3);

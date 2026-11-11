@@ -96,6 +96,8 @@ pub struct Card {
     pub highlighted: bool,
     /// Se está editando su nombre.
     pub renaming: bool,
+    /// El almacén la está abriendo ahora mismo («Abriendo…» en la tarjeta).
+    pub opening: bool,
 }
 
 /// Lo que se ofrece EN LA FILA de un proyecto dañado (T17.3), en lugar de abrirlo.
@@ -288,6 +290,9 @@ pub struct ProjectsScreenRes {
     last_new_at: Option<f64>,
     /// Ya se pidió la lista en esta visita a la pantalla.
     visiting: bool,
+    /// La lista pedida ya no vale (terminó una importación o una migración): hay que
+    /// pedirla de nuevo SIN volver a «entrar» en la pantalla (H1).
+    list_stale: bool,
     /// Ya se entregó un proyecto: la pantalla está a punto de cambiar.
     entering: bool,
     highlight: Option<ProjectId>,
@@ -343,6 +348,7 @@ impl Default for ProjectsScreenRes {
             tags: HashMap::new(),
             last_new_at: None,
             visiting: false,
+            list_stale: false,
             entering: false,
             highlight: None,
             intents: Vec::new(),
@@ -389,6 +395,7 @@ impl ProjectsScreenRes {
             return;
         }
         self.visiting = true;
+        self.list_stale = false; // esta visita ya pide la lista
         self.entering = false;
         // Un «crear» que ya salió (Proyecto nuevo desde el editor) sigue su curso.
         if self.flow != Flow::Creating {
@@ -405,6 +412,18 @@ impl ProjectsScreenRes {
             let prefs = client.submit(StoreRequest::Prefs);
             self.track(prefs, Tag::Prefs);
         }
+    }
+
+    /// Vuelve a pedir la lista si quedó vieja (terminó una importación o una
+    /// migración) estando ya en la pantalla. Es SOLO eso: no toca el «crear / abrir»
+    /// en marcha, ni el foco, ni un renombrado (H1 + M2).
+    pub fn refresh_list_if_stale(&mut self, client: &mut StoreClientRes) {
+        if !self.visiting || !self.list_stale {
+            return;
+        }
+        self.list_stale = false;
+        let list = client.submit(StoreRequest::List);
+        self.track(list, Tag::List);
     }
 
     /// Se sale de la pantalla (hacia el editor).
@@ -639,7 +658,7 @@ impl ProjectsScreenRes {
         let first_notice = self.notices.len();
         if let Some((last, _)) = done.created.last() {
             self.highlight = Some(*last);
-            self.visiting = false; // la lista se vuelve a pedir
+            self.list_stale = true; // la lista se vuelve a pedir
         }
         match done.created.as_slice() {
             [] => {}
@@ -870,8 +889,8 @@ impl ProjectsScreenRes {
         match outcome {
             MigrationOutcome::Migrated(meta) => {
                 self.highlight = Some(meta.id);
-                // La lista ya pedida no lo trae: se vuelve a pedir en la próxima visita.
-                self.visiting = false;
+                // La lista ya pedida no lo trae: se vuelve a pedir (sin re-entrar).
+                self.list_stale = true;
                 let text =
                     format!("Se recuperó tu trabajo anterior como «{}».", meta.name.as_str());
                 self.push_notice(Level::Info, text, Some(meta.id));
@@ -1261,6 +1280,7 @@ impl ProjectsScreenRes {
             },
             highlighted: self.highlight == Some(p.meta.id),
             renaming: self.renaming(p.meta.id),
+            opening: self.flow == Flow::Opening(p.meta.id),
         };
         let mut cards = Vec::with_capacity(ordered.len());
         if let Some(p) = resume.and_then(|id| ordered.iter().find(|p| p.meta.id == id)) {
@@ -1398,6 +1418,7 @@ pub fn projects_visit(
     }
     if let Some(mut client) = client {
         state.visit(&mut client);
+        state.refresh_list_if_stale(&mut client);
     }
 }
 
@@ -1413,6 +1434,15 @@ pub fn projects_replies(
     let Some(mut client) = client else { return };
     for message in messages.read() {
         if let Some(opened) = state.on_reply(&message.0, &mut client) {
+            // Ya hay uno entregado y sin adoptar: el segundo (no debería existir) no lo
+            // pisa. Si traía un bloqueo propio, se suelta; el del mismo proyecto es el
+            // del primero y NO se toca.
+            if let Some(first) = &pending.0 {
+                if opened.writable && opened.id != first.id {
+                    client.submit(StoreRequest::Release { id: opened.id });
+                }
+                continue;
+            }
             let id = opened.id;
             pending.0 = Some(opened);
             screen.request(Transition::OpenProject(id));
@@ -1525,6 +1555,9 @@ mod tests_detalles;
 
 #[cfg(test)]
 mod tests_thumbs;
+
+#[cfg(test)]
+mod tests_refresco;
 
 #[cfg(test)]
 pub(crate) mod tests_thumbs_support {
@@ -1882,7 +1915,7 @@ mod tests {
         assert!(state.cards(UtcMillis(0)).is_empty());
     }
 
-    /// Tras recuperar, la siguiente visita vuelve a pedir la lista (para que el
+    /// Tras recuperar, la lista se vuelve a pedir sin re-entrar (para que el
     /// «Recuperado» aparezca aunque la primera lista llegara antes).
     #[test]
     fn recuperar_hace_que_la_lista_se_vuelva_a_pedir() {
@@ -1891,7 +1924,12 @@ mod tests {
         pump(&mut state, &mut c);
         assert!(state.is_visiting());
         migrar(&mut state, &mut c, "a", autoguardado(true));
-        assert!(!state.is_visiting(), "la proxima pasada pide la lista otra vez");
+        // Sigue «dentro» de la pantalla (no se re-entra) y la lista queda por pedir.
+        assert!(state.is_visiting() && state.list_stale);
+        state.refresh_list_if_stale(&mut c);
+        assert!(!state.list_stale);
+        pump(&mut state, &mut c);
+        assert_eq!(state.cards(UtcMillis(0)).len(), 1, "el «Recuperado» aparece");
     }
 
     // ---- T14.7: importar desde la pantalla de proyectos (PM-IMP-1) ----
