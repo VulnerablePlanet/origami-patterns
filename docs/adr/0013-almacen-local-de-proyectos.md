@@ -222,11 +222,56 @@ decide cada plataforma:
   80 % de la cuota (`project_store::durability`, lógica pura).
 - Lo que sigue siendo solo de escritorio: carpeta configurable y explorador, arrastrar
   y soltar de winit y los diálogos `rfd`.
-- Los bloqueos entre pestañas (Web Locks), `BroadcastChannel`, el cierre de pestaña
-  (`visibilitychange`/`pagehide`), el aviso único y el pie de durabilidad, «Exportar
-  todo» y la migración de `localStorage` llegan en L21; hasta entonces el bloqueo es
-  `MemLocks` (solo cubre la misma pestaña) y el guardado ante el cierre es el
-  autoguardado de 20 s.
+
+### Varias pestañas, cierre de pestaña, durabilidad y migración (F5, lote L21)
+
+- **Bloqueo entre pestañas: Web Locks** (`web_locks::WebLocks`, implementa `Locks`).
+  `navigator.locks.request(nombre, {ifAvailable: true}, cb)` por `Reflect` (las
+  bindings tipadas son inestables y no se quiere `web_sys_unstable_apis`). El bloqueo
+  vive mientras la promesa del callback siga pendiente: su `resolve` se guarda en un
+  `thread_local!` (retrollamada de JS: R-10) y `release` lo llama. El navegador lo
+  suelta solo si la pestaña muere. `locks.query()` alimenta la insignia «Abierto en
+  otra pestaña», con caché de 500 ms (la lista pregunta por cada proyecto). Sin
+  `navigator.locks` degrada a `MemLocks` (ninguna exclusión entre pestañas).
+- **Sin bloqueo, la última NO gana.** Medido con dos `DirStore` sobre el mismo
+  `MemVfs` (`project-store/tests/two_stores.rs`): la pestaña que guarda con una huella
+  vieja recibe `Conflict` y no escribe. Lo afirmado en L20 («la última gana») era
+  falso. Solo gana la última si el usuario elige «Sobrescribir» (`expected: None`).
+  Queda una ventana mínima (leer la huella y escribir no son atómicos entre pestañas);
+  el bloqueo la estrecha porque solo UNA pestaña edita por proyecto.
+- **`BroadcastChannel("origami-projects")`.** Crear, guardar, renombrar, eliminar,
+  restaurar, purgar, importar, migrar y tomar o soltar un bloqueo avisan
+  (`web_logic::is_catalog_change`); las demás pestañas, si miran la lista, vuelven a
+  pedirla con el refresco ligero (`mark_list_stale` → `refresh_list_if_stale`, nunca
+  re-entrar en la pantalla). Al recuperar el foco se refresca si pasaron ≥ 2 s. Las
+  ráfagas se funden (300 ms). La decisión es `web_tabs::RefreshPolicy` (pura).
+- **Guardado de emergencia al ocultarse o cerrarse** (`visibilitychange→hidden`,
+  `pagehide`). Una pestaña oculta NO recibe `requestAnimationFrame`: no habrá más
+  fotogramas de Bevy. Por eso la petición `Save` (sin miniatura) se deja PREPARADA en
+  cada fotograma con cambios (`web_tabs::HideSlot`, `ProjectSessionRes::hide_save`) y
+  el manejador del DOM solo la envía, con un `ReqId` reservado
+  (`StoreClientRes::reserve_id`). Al volver los fotogramas, la sesión la ADOPTA
+  (`adopt_hide_save`, antes de procesar respuestas) para que la huella nueva llegue.
+  Coste aceptado: un clon del documento por fotograma con cambios mientras haya algo
+  sin guardar. Es de mejor esfuerzo: si el navegador mata la página antes de que OPFS
+  confirme, queda el último autoguardado (≤ 20 s).
+- **Durabilidad visible** (`web_durability`, pura). Aviso ÚNICO con «Entendido»
+  (`StoreRequest::AckDurability` → `durability_ack` en `prefs.json`) solo si `persist()`
+  no está concedido, hay proyectos, el navegador no está preguntando al usuario y las
+  preferencias ya se leyeron. Pie permanente en la lista con el estado y «Exportar
+  todo».
+- **«Exportar todo» = varias descargas escalonadas** (700 ms), una `.origami` por
+  proyecto activo (también los dañados, en bruto). No se hace un único archivo: sin
+  crates nuevos sería un zip propio, que el import no lee, mientras que un `.origami`
+  suelto se reimporta tal cual. El escalonado evita que el navegador bloquee la ráfaga.
+- **Migración de `localStorage["origami-autosave"]`**: con OPFS se ofrece al almacén
+  una vez por carga (`legacy_autosave::web_source`), igual que en escritorio
+  («Recuperado» una vez, aviso con «Abrir», original intacto, repetida no duplica).
+  En modo memoria no se migra: ese `localStorage` sigue siendo la red de seguridad.
+- **Sin `IdbVfs`.** Los navegadores objetivo (Chrome/Edge, Firefox, Safari 26) tienen
+  `createWritable`; Safari < 26 cae al modo memoria con aviso rojo. La tarea queda
+  abierta solo si la checklist de navegador (ítems 72–95) demuestra lo contrario.
+- Features de `web-sys` añadidas en L21: solo `BroadcastChannel`. Todas estables.
 
 ## Relación con la identidad (ADR-0011)
 
