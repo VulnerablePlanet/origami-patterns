@@ -64,6 +64,7 @@ contract_tests!(
     purge_expired_only_sweeps_what_is_provably_expired,
     init_purges_expired_projects,
     session_and_prefs_roundtrip_and_tolerate_garbage,
+    clear_session_only_clears_its_own_project,
     migrate_legacy_creates_recovered_projects_once,
     migrate_legacy_rejects_damaged_and_empty,
 );

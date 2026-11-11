@@ -182,6 +182,15 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         self.write_root_json(SESSION_FILE, &SessionState { active }).await
     }
 
+    /// Borra el «proyecto activo» SOLO si es `id` (al despedirse de él): el marcador
+    /// que dejó otra ventana con otro proyecto abierto no se toca.
+    pub async fn clear_session_if(&self, id: ProjectId) -> Result<(), StoreError> {
+        if self.session().await.active == Some(id) {
+            self.set_session(None).await?;
+        }
+        Ok(())
+    }
+
     /// Preferencias. Ausentes o corruptas ⇒ las de por defecto, sin error.
     pub async fn prefs(&self) -> Prefs {
         self.read_root_json(PREFS_FILE).await.unwrap_or_default()

@@ -47,6 +47,10 @@ impl<V: Vfs, C: Clock, I: IdSource, L: Locks> StoreService<V, C, I, L> {
                 StoreReply::Imported(store.import(&bytes, &suggested).await?)
             }
             Rq::Session => StoreReply::Session(store.session().await),
+            Rq::ClearSession { id } => {
+                store.clear_session_if(id).await?;
+                StoreReply::SessionSet
+            }
             Rq::SetSession { active } => {
                 store.set_session(active).await?;
                 StoreReply::SessionSet

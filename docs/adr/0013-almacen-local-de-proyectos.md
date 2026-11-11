@@ -164,6 +164,17 @@
   guardar la ventana queda abierta con «Reintentar», «Exportar mi versión…» y
   «Salir sin guardar» (con confirmación). El coste es que un almacén que no
   responde nunca deja salir sin una decisión del usuario.
+- **La carpeta de proyectos se resuelve antes de la primera ventana.**
+  `resolve_startup_root` (leer `config.json`, comprobar que la carpeta existe y se
+  puede escribir) corre en `Plugin::build`, ANTES de que existan la ventana y el
+  bucle de pintado: no congela ningún fotograma, solo retrasa la aparición de la
+  ventana lo que tarde ese puñado de llamadas al disco (milisegundos en un disco
+  local). Hacerlo asíncrono obligaría a arrancar sin saber la raíz (el ajuste
+  «Carpeta de proyectos…», el almacén y la migración dependen de ella) y a una
+  pantalla intermedia de «Abriendo tu carpeta…»; se difiere. El coste conocido es una
+  carpeta en una unidad de red que no responde: la ventana tarda en salir lo que tarde
+  el sistema en dar el error. Si se midiera como problema real, el siguiente paso es
+  resolver en un hilo y arrancar en un estado «cargando».
 
 ## Relación con la identidad (ADR-0011)
 

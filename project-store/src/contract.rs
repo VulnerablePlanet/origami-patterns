@@ -911,6 +911,21 @@ pub async fn init_purges_expired_projects<V: Vfs>(vfs: V) {
     assert!(store.list().await.unwrap().is_empty());
 }
 
+/// L19c: `clear_session_if` solo borra el «proyecto activo» si es el que se cierra: otra
+/// ventana con OTRO proyecto abierto conserva su marcador de «Reanudar».
+pub async fn clear_session_only_clears_its_own_project<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let a = store.create(None).await.unwrap();
+    let b = store.create(None).await.unwrap();
+    store.set_session(Some(a.id)).await.unwrap();
+    store.clear_session_if(b.id).await.unwrap();
+    assert_eq!(store.session().await.active, Some(a.id), "el de otra ventana sigue");
+    store.clear_session_if(a.id).await.unwrap();
+    assert_eq!(store.session().await.active, None);
+    // Sin marcador no escribe nada ni falla.
+    store.clear_session_if(a.id).await.unwrap();
+}
+
 /// T8.3: `session.json` y `prefs.json`; lo corrupto da el valor por defecto.
 pub async fn session_and_prefs_roundtrip_and_tolerate_garbage<V: Vfs>(vfs: V) {
     use crate::store::{Prefs, SessionState};
@@ -1061,6 +1076,7 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     purge_expired_only_sweeps_what_is_provably_expired(make()).await;
     init_purges_expired_projects(make()).await;
     session_and_prefs_roundtrip_and_tolerate_garbage(make()).await;
+    clear_session_only_clears_its_own_project(make()).await;
     migrate_legacy_creates_recovered_projects_once(make()).await;
     migrate_legacy_rejects_damaged_and_empty(make()).await;
 }

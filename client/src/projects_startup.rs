@@ -36,6 +36,8 @@ pub struct ProjectsStartupPlugin {
 impl ProjectsStartupPlugin {
     /// El arranque real: pregunta al sistema dónde están las carpetas.
     pub fn from_system() -> Self {
+        // Corre en `Plugin::build`, antes de la ventana: no congela ningún fotograma (ver
+        // ADR-0013, «Riesgos aceptados»).
         let dirs = platform_dirs();
         ProjectsStartupPlugin { root: resolve_startup_root(&dirs), dirs }
     }

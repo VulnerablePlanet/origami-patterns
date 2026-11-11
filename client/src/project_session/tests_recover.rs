@@ -544,3 +544,63 @@ mod pintado_w2 {
         }
     }
 }
+
+/// L19c: salir (cerrar la ventana) DURANTE «Guardar como copia» no deja una copia vacía
+/// visible en la lista: la despedida espera a que la copia termine (con su documento
+/// dentro) y solo entonces se despide.
+#[test]
+fn salir_durante_guardar_como_copia_espera_a_que_la_copia_termine() {
+    let mut s = con_conflicto();
+    let mia = editado();
+    s.apply_banner(BannerAction::SaveCopy);
+    let Some(StoreRequest::Create { .. }) = s.copy_step(&mia, None) else { panic!("Create") };
+    s.attach_copy(ReqId(20));
+    // El usuario cierra la ventana con la copia creándose.
+    assert!(s.begin_leave(AfterLeave::Exit));
+    assert_eq!(s.leave_step(0.016, &mia, None), LeaveStep::Wait, "no se va con la copia a medias");
+    assert!(s.is_active(), "la sesión sigue");
+    // Llega «creada»: toca guardar en ella; la despedida sigue esperando.
+    let nuevo = pid(2);
+    s.on_reply(&envelope(20, Ok(StoreReply::Created(meta_de(nuevo, "Grulla (copia)")))));
+    let Some(StoreRequest::Save { .. }) = s.copy_step(&mia, None) else { panic!("Save") };
+    s.attach_copy(ReqId(21));
+    assert_eq!(s.leave_step(0.016, &mia, None), LeaveStep::Wait);
+    // La copia queda guardada: ahora sí se despide, de LA COPIA (que tiene el documento).
+    let saved = Saved {
+        fingerprint: Fingerprint::of(b"copia"),
+        meta: meta_de(nuevo, "Grulla (copia)"),
+        cache_stale: false,
+    };
+    s.on_reply(&envelope(21, Ok(StoreReply::Saved(saved))));
+    // Ahora sí se despide, y de LA COPIA (que tiene el documento): guarda por última vez...
+    let LeaveStep::Submit(StoreRequest::Save { id, .. }) = s.leave_step(0.016, &mia, None) else {
+        panic!("debio guardar al despedirse")
+    };
+    assert_eq!(id, nuevo);
+    s.attach(ReqId(30));
+    let saved = Saved {
+        fingerprint: Fingerprint::of(b"copia2"),
+        meta: meta_de(nuevo, "Grulla (copia)"),
+        cache_stale: false,
+    };
+    s.on_reply(&envelope(30, Ok(StoreReply::Saved(saved))));
+    // ...y se va de la copia, no del original.
+    match s.leave_step(0.016, &mia, None) {
+        LeaveStep::Finish { id, .. } => assert_eq!(id, nuevo),
+        other => panic!("debio despedirse de la copia: {other:?}"),
+    }
+}
+
+/// Si el almacén no contesta nunca, la espera tiene tope (no se queda para siempre).
+#[test]
+fn la_espera_de_la_copia_al_salir_tiene_tope() {
+    let mut s = con_conflicto();
+    let mia = editado();
+    s.apply_banner(BannerAction::SaveCopy);
+    s.copy_step(&mia, None);
+    s.attach_copy(ReqId(20));
+    s.begin_leave(AfterLeave::Exit);
+    assert_eq!(s.leave_step(0.016, &mia, None), LeaveStep::Wait);
+    let paso = s.leave_step(EXIT_WAIT_SECS + 1.0, &mia, None);
+    assert_ne!(paso, LeaveStep::Wait, "pasado el tope sigue el camino de siempre: {paso:?}");
+}

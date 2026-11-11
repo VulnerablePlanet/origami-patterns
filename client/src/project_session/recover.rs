@@ -243,6 +243,20 @@ impl ProjectSessionRes {
         }
     }
 
+    /// ¿Hay una «Guardar como copia» a medias (creada o guardándose)? Salir ahora dejaría
+    /// una copia vacía en la lista: la despedida espera a que termine.
+    pub(super) fn copy_in_flight(&self) -> bool {
+        matches!(self.recover.copy, CopyPhase::Creating { .. } | CopyPhase::Saving { .. })
+    }
+
+    /// Una copia que aún no salió (pedida pero sin enviar) se descarta al despedirse:
+    /// no ha creado nada que dejar a medias.
+    pub(super) fn cancel_unsent_copy(&mut self) {
+        if self.recover.copy == CopyPhase::Wanted {
+            self.recover.copy = CopyPhase::Idle;
+        }
+    }
+
     /// El siguiente paso de «Guardar como copia»: la petición que toca enviar (y
     /// hay que anotar con [`Self::attach_copy`]).
     pub fn copy_step(

@@ -961,6 +961,14 @@ impl ProjectsScreenRes {
         envelope: &StoreEnvelope,
         client: &mut StoreClientRes,
     ) -> Option<PendingOpen> {
+        // Un fallo del trabajo en segundo plano (el `init` del almacén al arrancar): no
+        // lo pidió nadie, así que nadie más lo contaría.
+        if envelope.id == ReqId::BACKGROUND {
+            if let Err(e) = &envelope.result {
+                self.push_failure("El almacén de proyectos tuvo un problema al arrancar.", e);
+            }
+            return None;
+        }
         let tag = self.tags.remove(&envelope.id)?;
         match (tag, &envelope.result) {
             (Tag::List, Ok(StoreReply::Listed(list))) => {

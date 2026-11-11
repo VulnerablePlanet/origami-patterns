@@ -151,3 +151,25 @@ fn los_avisos_con_deshacer_siguen_corriendo_en_el_editor() {
         "el aviso caducó aunque no se esté en la lista"
     );
 }
+
+// ---- Errores de trabajo en segundo plano (el `init` del almacén) ----
+
+#[test]
+fn un_error_del_arranque_del_almacen_se_muestra() {
+    let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+    let env = StoreEnvelope {
+        id: ReqId::BACKGROUND,
+        result: Err(StoreError::Io("no se pudo barrer la carpeta".into())),
+    };
+    state.on_reply(&env, &mut c);
+    let aviso = &state.notices()[0];
+    assert!(aviso.text.contains("arrancar"), "{aviso:?}");
+    assert!(aviso.details.as_deref().is_some_and(|d| d.contains("barrer")), "{aviso:?}");
+    // Lo que sale bien en segundo plano no avisa de nada.
+    let bien = StoreEnvelope {
+        id: ReqId::BACKGROUND,
+        result: Ok(StoreReply::MetaPersisted { written: 2 }),
+    };
+    state.on_reply(&bien, &mut c);
+    assert_eq!(state.notices().len(), 1);
+}

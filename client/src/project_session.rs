@@ -601,6 +601,7 @@ impl ProjectSessionRes {
         if self.id.is_none() {
             return false;
         }
+        self.cancel_unsent_copy();
         match &mut self.leaving {
             Some(leaving) => {
                 if then == AfterLeave::Exit && leaving.then != AfterLeave::Exit {
@@ -634,9 +635,16 @@ impl ProjectSessionRes {
         let Some(id) = self.id else { return LeaveStep::Wait };
         // Qué hay en juego se mide ANTES de tomar `leaving` (préstamo mutable).
         let dirty = self.is_dirty(document, view);
+        let copying = self.copy_in_flight();
         let Some(leaving) = &mut self.leaving else { return LeaveStep::Wait };
         leaving.waited += dt;
         let then = leaving.then;
+        // Con una «Guardar como copia» a medias no se sale: se dejaría una copia vacía en
+        // la lista. Se espera a que termine (tiene tope, como todo lo demás).
+        let copy_limit = if then == AfterLeave::Exit { EXIT_WAIT_SECS } else { BACK_WAIT_SECS };
+        if copying && leaving.waited < copy_limit {
+            return LeaveStep::Wait;
+        }
         // Al cerrar la ventana solo se sale sin avisar si NO hay nada que perder
         // (W1, INV-3): con cambios sin guardar, un fallo o un almacén que no
         // contesta dejan la ventana abierta con aviso; salir lo decide el usuario.
@@ -1180,6 +1188,8 @@ pub fn project_leave_driver(
     if session.leaving().is_none() {
         return;
     }
+    // Antes de despedirse (la despedida vacía la sesión): ¿era la que edita?
+    let editing = session.writable();
     match session.leave_step(time.delta_secs(), &document.0, view_prefs(&view)) {
         LeaveStep::Wait => {}
         LeaveStep::Submit(request) => {
@@ -1192,7 +1202,11 @@ pub fn project_leave_driver(
             // El proyecto queda libre y deja de ser el «activo» para «Reanudar».
             if let Some(client) = &mut client {
                 client.submit(StoreRequest::Release { id });
-                client.submit(StoreRequest::SetSession { active: None });
+                // Solo quien EDITABA quita el marcador de «Reanudar», y solo si es el suyo:
+                // una ventana de solo lectura, o con otro proyecto, no borra el de la otra.
+                if editing {
+                    client.submit(StoreRequest::ClearSession { id });
+                }
             }
             // La sesión ya está vacía: el editor deja de correr YA (T15.0), no en el
             // próximo fotograma ni cuando B se abra; así no hay hueco en el que una
@@ -2532,6 +2546,52 @@ mod close_tests {
         app.world().resource::<Exited>().0
     }
 
+    /// L19c: cerrar una ventana de SOLO LECTURA no borra el «Reanudar» de la otra ventana
+    /// (que es quien tiene el proyecto abierto para editar).
+    #[test]
+    fn cerrar_una_ventana_de_solo_lectura_no_borra_el_reanudar_de_la_otra() {
+        let mut app = app(true);
+        let id = open_project(&mut app, false);
+        close_window(&mut app);
+        frame(&mut app, 0.016);
+        frame(&mut app, 0.016);
+        assert!(exited(&app), "sin nada que guardar se sale");
+        let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+        client.submit(StoreRequest::Session);
+        let Ok(StoreReply::Session(s)) = client.drain().pop().unwrap().result else {
+            panic!("Session")
+        };
+        assert_eq!(s.active, Some(id), "el marcador de la otra ventana sigue");
+    }
+
+    /// Y una ventana que edita OTRO proyecto tampoco borra el marcador ajeno.
+    #[test]
+    fn despedirse_de_un_proyecto_no_borra_el_activo_de_otro() {
+        let mut app = app(true);
+        let propio = open_project(&mut app, true);
+        let ajeno = {
+            let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+            client.submit(StoreRequest::Create { name: Some("Ajeno".into()) });
+            let Ok(StoreReply::Created(meta)) = client.drain().remove(0).result else {
+                panic!("Create")
+            };
+            client.submit(StoreRequest::SetSession { active: Some(meta.id) });
+            client.drain();
+            meta.id
+        };
+        assert_ne!(propio, ajeno);
+        close_window(&mut app);
+        for _ in 0..4 {
+            frame(&mut app, 0.016);
+        }
+        assert!(exited(&app));
+        let mut client = app.world_mut().non_send_resource_mut::<StoreClientRes>();
+        client.submit(StoreRequest::Session);
+        let Ok(StoreReply::Session(s)) = client.drain().pop().unwrap().result else {
+            panic!("Session")
+        };
+        assert_eq!(s.active, Some(ajeno), "el marcador de la otra ventana sigue");
+    }
     #[test]
     fn la_ventana_del_cliente_no_se_cierra_sola() {
         let plugin = window_plugin();

@@ -95,6 +95,10 @@ pub enum StoreRequest {
         suggested: String,
     },
     Session,
+    /// Borra el proyecto activo solo si es `id` (al despedirse de él).
+    ClearSession {
+        id: ProjectId,
+    },
     SetSession {
         active: Option<ProjectId>,
     },
