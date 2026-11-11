@@ -10,8 +10,8 @@
 //!   documentada: cero glue async frágil — un `<input file>` asíncrono no
 //!   aporta nada que un pegado no dé); el autoguardado va a localStorage.
 //! - La RECUPERACIÓN al arrancar (diálogo de «Sesión anterior encontrada») sigue
-//!   SOLO en la web, hasta que F5 le dé almacén de proyectos: allí es lo que hoy
-//!   protege el trabajo. Nunca se restaura en silencio.
+//!   SOLO en la web cuyo navegador no ofrece OPFS (modo memoria): allí es lo único
+//!   que protege el trabajo; con OPFS el autoguardado es el del proyecto.
 //!
 //! Cargar un proyecto/FOLD RESETEA el historial con el documento cargado
 //! (mismo criterio de documento-nuevo que el resto) y aplica las
@@ -123,8 +123,9 @@ pub struct AutosaveRes {
 /// `true` mientras el diálogo «¿Empezar un proyecto nuevo?» está abierto. El
 /// documento NO cambia hasta que el usuario responde.
 ///
-/// Solo vive SIN proyecto del almacén (la web, hasta que F5 le dé el suyo): con un
-/// proyecto abierto, «Proyecto nuevo» guarda el actual y crea otro, sin diálogo
+/// Solo vive SIN proyecto del almacén (el modo memoria de la web también tiene uno
+/// abierto en el editor): con un proyecto abierto, «Proyecto nuevo» guarda el actual y
+/// crea otro, sin diálogo
 /// (`AfterLeave::NewProject`). Los tests de esta confirmación (los de !31) siguen
 /// valiendo para ese camino.
 #[derive(Resource, Default)]
@@ -602,7 +603,7 @@ pub fn handle_file_actions(
 }
 
 /// Abre el selector de archivos cuando la pantalla de proyectos pidió «Importar…» y
-/// le entrega lo elegido. Solo escritorio (la web aún no tiene pantalla de proyectos).
+/// le entrega lo elegido. Solo escritorio (en la web lo hace `web_import`).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn projects_import_dialog(
     mut state: ResMut<crate::projects_ui::ProjectsScreenRes>,
@@ -620,8 +621,8 @@ pub fn projects_import_dialog(
 }
 
 /// «Exportar» desde la pantalla de proyectos (una tarjeta o la papelera): el estado ya
-/// leyó el `.origami` y aquí se abre el «Guardar como…». Solo escritorio.
-#[cfg(not(target_arch = "wasm32"))]
+/// leyó el `.origami` y aquí se entrega: «Guardar como…» en escritorio, descarga en el
+/// navegador.
 pub fn projects_export_dialog(mut state: ResMut<crate::projects_ui::ProjectsScreenRes>) {
     let Some((file_name, bytes)) = state.take_export() else { return };
     match platform::save_bytes(&file_name, "origami", "application/json", &bytes) {
@@ -1303,9 +1304,14 @@ pub fn file_windows(
 }
 
 #[cfg(target_arch = "wasm32")]
-/// Arranque: si hay autoguardado NO VACÍO, se ofrece recuperarlo (nunca se
-/// restaura en silencio; un autosave del documento vacío no molesta).
-pub fn check_recovery_on_startup(mut recovery: ResMut<RecoveryRes>) {
+/// Arranque del modo SIN almacén (la web cuyo navegador no ofrece OPFS): si hay
+/// autoguardado NO VACÍO, se ofrece recuperarlo (nunca se restaura en silencio; un
+/// autosave del documento vacío no molesta). Corre UNA vez, cuando se sabe que se
+/// trabaja en memoria (`run_if(memory_mode)`).
+pub fn check_recovery_in_memory_mode(mut done: Local<bool>, mut recovery: ResMut<RecoveryRes>) {
+    if std::mem::replace(&mut *done, true) {
+        return;
+    }
     if let Some(json) = platform::autosave_read() {
         let is_meaningful =
             formats::project::load_project(&json).map(|f| !f.document.is_empty()).unwrap_or(false);

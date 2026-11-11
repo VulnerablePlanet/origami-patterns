@@ -3,9 +3,7 @@
 //!
 //! Va aparte de `ClientPlugin` a propósito: el plugin del cliente no toca el disco
 //! (los tests lo montan sin ventana ni carpeta), y quien quiere proyectos de
-//! verdad —`main.rs`— añade este además. En la web (F5 aún no existe) NO se
-//! añade: el navegador sigue arrancando en el editor con su autoguardado de
-//! `localStorage`, que es lo que hoy protege el trabajo de quien usa la web.
+//! verdad —`main.rs`— añade este además. La web tiene el suyo (`web_startup`).
 //!
 //! Regla de fondo: si la carpeta elegida ya no está, NO se crea otra en
 //! silencio. La pantalla de proyectos enseña «No se encuentra tu carpeta de

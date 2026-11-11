@@ -308,7 +308,7 @@ pub enum FileMenuEntry {
 /// Con un proyecto del almacén abierto, «Abrir proyecto…» y «Guardar proyecto…»
 /// desaparecen: abrir es la pantalla de proyectos y guardar es implícito.
 /// «Exportar .origami…» es la acción EXPLÍCITA de sacar una copia a un archivo.
-/// Sin proyecto del almacén (la web hasta F5) el menú es el de siempre.
+/// Sin proyecto del almacén (solo el modo anterior a los proyectos) el menú es el de siempre.
 pub fn file_menu_entries(store_mode: bool) -> Vec<FileMenuEntry> {
     use crate::file_io::FileAction;
     use FileMenuEntry::{Item, Separator};
@@ -693,7 +693,7 @@ mod feedback_note_tests {
         }
     }
 
-    /// Sin proyecto del almacén (la web hasta F5) el menú es el de siempre.
+    /// Sin proyecto del almacén (solo el modo anterior a los proyectos) el menú es el de siempre.
     #[test]
     fn sin_proyecto_del_almacen_el_menu_conserva_abrir_y_guardar() {
         use crate::file_io::FileAction;

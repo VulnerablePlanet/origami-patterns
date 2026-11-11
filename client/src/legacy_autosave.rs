@@ -14,9 +14,8 @@
 //! - el cliente solo RECOGE los bytes; decidir si valen (válido, no vacío,
 //!   repetido) es del almacén.
 //!
-//! La fuente web (`localStorage["origami-autosave"]`) llega con el almacén web
-//! (F5, T21.5): hasta entonces el navegador sigue usando ese autoguardado
-//! directamente y este módulo es solo de escritorio.
+//! La fuente web (`localStorage["origami-autosave"]`) llega en L21 (T21.5); este
+//! módulo es solo de escritorio y la web con OPFS no migra nada todavía.
 
 use bevy::prelude::*;
 use std::path::{Path, PathBuf};

@@ -47,8 +47,9 @@
      defecto sin borrar la configuración anterior).
    - **Web:** OPFS `origami-patterns/proyectos` + `navigator.storage.persist()`,
      sin servidor hasta que exista el login (un adaptador de servidor futuro iría
-     detrás del mismo puerto). Hasta que llegue (fase F5) la web conserva su
-     autoguardado en `localStorage` y su diálogo de recuperación al arrancar.
+     detrás del mismo puerto). Desde F5 (L20) la web arranca en «Tus proyectos» sobre
+     OPFS; el autoguardado de `localStorage` y su diálogo de recuperación se
+     conservan SOLO si el navegador no ofrece OPFS (modo memoria, ver «Web»).
 
 3. **Las reglas viven en un crate puro `project-store`**
    (`DirStore<V: Vfs, C: Clock, I: IdSource>`) sobre 7 primitivas de archivo
@@ -190,6 +191,42 @@ deja vieja la lista. Como el bloqueo es uno por proyecto y ventana (`acquire` es
 idempotente), si el usuario ya reabrió ese mismo proyecto (o lo tiene entregado al
 editor), el bloqueo es el de ese flujo y la respuesta vieja NO lo suelta. «Abrir
 igualmente», «Guardar como copia» y la importación no adquieren bloqueo por esta vía.
+
+## Web: OPFS y modo memoria (F5, lote L20)
+
+La web usa el mismo gestor que el escritorio. Lo que cambia es el adaptador y lo que
+decide cada plataforma:
+
+- **`OpfsVfs`** (`client/src/project_store/web.rs`, solo wasm32) implementa las siete
+  primitivas sobre `navigator.storage.getDirectory()` → `origami-patterns/proyectos`.
+  La escritura es `createWritable` → `write` → `close` (el contenido se confirma al
+  cerrar); si algo falla, `abort()` y el archivo anterior queda íntegro, y si el
+  archivo era NUEVO se borra para no dejar un proyecto vacío. `QuotaExceededError`
+  ⇒ `QuotaExceeded`; `NotFoundError` ⇒ `NotFound`/`None`. OPFS no da fecha a las
+  carpetas: `modified_ms` de una carpeta devuelve «existe» (0), que es todo lo que
+  el almacén pregunta de ellas.
+- **Cola FIFO con un conductor `spawn_local`** (`web_logic::WebQueue` + `drive`):
+  una petición en vuelo cada vez, igual que el hilo del escritorio, y el trabajo de
+  segundo plano (`PersistMeta` tras un `List`) va delante de lo que ya espera. Hasta
+  que el navegador se ha comprobado (milisegundos) las peticiones esperan sin
+  perderse.
+- **Sin OPFS utilizable ⇒ modo memoria.** Si falta `getDirectory` o `createWritable`
+  (Safari < 26), o abrir OPFS falla (modo privado), el gestor sigue funcionando sobre
+  `MemVfs` con un aviso ROJO permanente («Tu navegador no permite guardar proyectos:
+  exporta tu trabajo»). Solo en ese modo se conserva el autoguardado antiguo de
+  `localStorage` y su recuperación: es lo único que protege el trabajo. NO se
+  implementa `IdbVfs` (decisión del usuario).
+- **`persist()` se pide con trabajo que proteger** (primer proyecto o primer guardado),
+  no al arrancar, y una sola vez, en una tarea APARTE (Firefox espera al usuario y no
+  debe frenar la cola). `persisted()`/`estimate()` fijan `Durability` y el aviso del
+  80 % de la cuota (`project_store::durability`, lógica pura).
+- Lo que sigue siendo solo de escritorio: carpeta configurable y explorador, arrastrar
+  y soltar de winit y los diálogos `rfd`.
+- Los bloqueos entre pestañas (Web Locks), `BroadcastChannel`, el cierre de pestaña
+  (`visibilitychange`/`pagehide`), el aviso único y el pie de durabilidad, «Exportar
+  todo» y la migración de `localStorage` llegan en L21; hasta entonces el bloqueo es
+  `MemLocks` (solo cubre la misma pestaña) y el guardado ante el cierre es el
+  autoguardado de 20 s.
 
 ## Relación con la identidad (ADR-0011)
 

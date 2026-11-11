@@ -1035,7 +1035,7 @@ pub(crate) mod tests {
         assert_eq!(s.leaving().map(|l| l.then()), Some(AfterLeave::Exit));
     }
 
-    /// Sin proyecto del almacén (la web, hasta F5) se conserva el comportamiento
+    /// Sin proyecto del almacén se conserva el comportamiento
     /// de !31: con trazos pide confirmación y no descarta.
     #[test]
     fn sin_proyecto_del_almacen_proyecto_nuevo_conserva_la_confirmacion_de_31() {

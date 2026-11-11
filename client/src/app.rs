@@ -520,24 +520,35 @@ impl Plugin for ClientPlugin {
                     .in_set(ScreenSet::Editor),
             );
 
-        // Solo la web, hasta que llegue su almacén de proyectos (F5): el navegador
-        // sigue con el autoguardado de `localStorage` y su recuperación al arrancar.
-        // En escritorio el autoguardado es el del proyecto (`project_session`).
-        // Importar desde la pantalla de proyectos abre un selector de archivos (solo
-        // escritorio: la web aún no tiene pantalla de proyectos).
+        // «Exportar» desde la lista entrega el `.origami` en las dos plataformas
+        // («Guardar como…» en escritorio, descarga en el navegador).
+        app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
+        // «Importar…» desde la lista: en escritorio un selector bloqueante (`rfd`); en la
+        // web el selector del navegador, que `WebStartupPlugin` cablea con su canal.
         #[cfg(not(target_arch = "wasm32"))]
-        app.add_systems(
-            Update,
-            (file_io::projects_import_dialog, file_io::projects_export_dialog)
-                .in_set(ScreenSet::Projects),
-        );
+        app.add_systems(Update, file_io::projects_import_dialog.in_set(ScreenSet::Projects));
         // Soltar archivos sobre la ventana importa, en la lista y en el editor (PM-IMP-1).
+        // Solo escritorio: el arrastre llega por winit, que en el navegador no lo da
+        // (allí se importa con el selector).
         #[cfg(not(target_arch = "wasm32"))]
         app.add_plugins(crate::file_drop::FileDropPlugin);
+        // Red de seguridad de la web SIN almacén (el navegador no ofrece OPFS y el
+        // gestor trabaja en memoria): el autoguardado antiguo de `localStorage` y su
+        // recuperación al arrancar son lo único que protege el trabajo. Con OPFS el
+        // autoguardado es el del proyecto (`project_session`) y esto no corre.
+        // TODO(L21): migrar `localStorage["origami-autosave"]` a «Recuperado» (PS-WEB-3).
         #[cfg(target_arch = "wasm32")]
         app.init_resource::<file_io::RecoveryRes>()
-            .add_systems(Startup, file_io::check_recovery_on_startup)
-            .add_systems(Update, file_io::autosave_tick.in_set(ScreenSet::Editor));
+            .add_systems(
+                Update,
+                file_io::check_recovery_in_memory_mode.run_if(crate::web_storage::memory_mode),
+            )
+            .add_systems(
+                Update,
+                file_io::autosave_tick
+                    .in_set(ScreenSet::Editor)
+                    .run_if(crate::web_storage::memory_mode),
+            );
     }
 }
 
