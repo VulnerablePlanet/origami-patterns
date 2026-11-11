@@ -389,6 +389,14 @@ impl Plugin for ClientPlugin {
                 PreUpdate,
                 editor_ui::sync_editor_mode_from_stage.in_set(ScreenSet::Editor),
             )
+            // El teclado es de egui mientras un campo de texto lo quiere (H2). Después
+            // de que Bevy lea las teclas y antes de cualquier sistema del editor.
+            .add_systems(
+                PreUpdate,
+                crate::input_gate::gate_keyboard_for_egui
+                    .after(bevy::input::InputSystems)
+                    .in_set(ScreenSet::Editor),
+            )
             .add_systems(
                 EguiPrimaryContextPass,
                 // El hover se publica al FINAL: egui solo conoce sus áreas

@@ -242,3 +242,131 @@ fn sin_proyecto_el_editor_no_escribe_nada_junto_al_directorio_de_trabajo() {
     let _ = std::fs::remove_file(legado);
     assert!(!escrito, "el editor volvio a escribir el autoguardado global junto al cwd");
 }
+
+/// H2 (L19c): con un campo de texto de egui con el foco, los atajos del editor NO
+/// actúan (escribir «Sin título» no cambia de herramienta ni borra la selección).
+/// Sin foco, siguen funcionando. Va por el `ClientPlugin` REAL: lo que se prueba es
+/// el cableado, no una función suelta.
+mod teclado_y_campos_de_texto {
+    use super::*;
+    use bevy::input::keyboard::{Key, KeyboardInput};
+    use bevy::input::ButtonState;
+    use bevy_egui::{egui, EguiContext};
+    use client::editor_ui::{EditorTool, EditorToolRes};
+
+    fn pulsar(app: &mut App, tecla: KeyCode) {
+        app.world_mut().write_message(KeyboardInput {
+            key_code: tecla,
+            logical_key: Key::Unidentified(bevy::input::keyboard::NativeKey::Unidentified),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+    }
+
+    /// Un campo de texto de egui con el foco, repintado cada fotograma (si no se pinta,
+    /// egui le quita el foco). Va tras el cierre del pase de `bevy_egui` y antes de que
+    /// este publique `EguiWantsInput`.
+    fn campo_enfocado(mut contextos: Query<&mut EguiContext>, mut texto: Local<String>) {
+        for mut ctx in &mut contextos {
+            let _ = ctx.get_mut().run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::singleline(&mut *texto).id(egui::Id::new("campo")))
+                        .request_focus();
+                });
+            });
+        }
+    }
+
+    /// Un contexto de egui con un campo de texto que TIENE el foco.
+    fn con_campo_enfocado(app: &mut App) {
+        app.world_mut().spawn(EguiContext::default());
+        app.add_systems(
+            PostUpdate,
+            campo_enfocado
+                .after(bevy_egui::EguiPostUpdateSet::EndPass)
+                .before(bevy_egui::EguiPostUpdateSet::ProcessOutput),
+        );
+        // Dos fotogramas: el campo pide el foco y egui lo concede al siguiente pase.
+        app.update();
+        app.update();
+        assert!(app
+            .world()
+            .resource::<bevy_egui::input::EguiWantsInput>()
+            .wants_any_keyboard_input());
+    }
+
+    fn editor_listo() -> App {
+        let mut app = super::app();
+        app.finish();
+        app.cleanup();
+        app.update();
+        assert!(matches!(screen(&app), AppScreen::Editor(None)));
+        assert_eq!(app.world().resource::<EditorToolRes>().0, EditorTool::Draw);
+        app
+    }
+
+    #[test]
+    fn sin_foco_en_un_campo_la_tecla_s_cambia_a_seleccionar() {
+        let mut app = editor_listo();
+        pulsar(&mut app, KeyCode::KeyS);
+        app.update();
+        assert_eq!(app.world().resource::<EditorToolRes>().0, EditorTool::Select);
+    }
+
+    #[test]
+    fn con_foco_en_un_campo_de_texto_las_teclas_no_son_atajos() {
+        let mut app = editor_listo();
+        con_campo_enfocado(&mut app);
+        app.update(); // egui publica que quiere el teclado (al final del fotograma)
+        pulsar(&mut app, KeyCode::KeyS);
+        app.update();
+        assert_eq!(
+            app.world().resource::<EditorToolRes>().0,
+            EditorTool::Draw,
+            "escribir una «s» en un campo no cambia de herramienta"
+        );
+    }
+
+    /// E/S/D/A/M/V/X/F/Retroceso/Supr/espacio: ninguna cambia herramienta, pluma ni
+    /// documento con el foco en un campo; y SIN foco, M cambia la pluma (control).
+    #[test]
+    fn con_foco_en_un_campo_ninguna_tecla_del_editor_cambia_nada() {
+        use client::editor_ui::{EditorDocumentRes, EditorPenRes};
+        use engine::planar::SegmentAssignment;
+        let teclas = [
+            KeyCode::KeyE,
+            KeyCode::KeyS,
+            KeyCode::KeyD,
+            KeyCode::KeyA,
+            KeyCode::KeyM,
+            KeyCode::KeyV,
+            KeyCode::KeyX,
+            KeyCode::KeyF,
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Space,
+        ];
+        // Control: sin foco, la «V» pasa a valle.
+        let mut libre = editor_listo();
+        pulsar(&mut libre, KeyCode::KeyV);
+        libre.update();
+        assert_eq!(libre.world().resource::<EditorPenRes>().0, SegmentAssignment::Valley);
+
+        let mut app = editor_listo();
+        con_campo_enfocado(&mut app);
+        let documento = app.world().resource::<EditorDocumentRes>().0.clone();
+        for tecla in teclas {
+            pulsar(&mut app, tecla);
+            app.update();
+            assert_eq!(app.world().resource::<EditorToolRes>().0, EditorTool::Draw, "{tecla:?}");
+            assert_eq!(
+                app.world().resource::<EditorPenRes>().0,
+                SegmentAssignment::Mountain,
+                "{tecla:?}"
+            );
+            assert!(app.world().resource::<EditorDocumentRes>().0 == documento, "{tecla:?}");
+        }
+    }
+}
