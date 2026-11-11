@@ -349,6 +349,41 @@ pub async fn damaged_origami_is_listed_not_fatal<V: Vfs>(vfs: V) {
     assert_eq!(store.export(no_utf8).await.unwrap(), vec![0xff, 0xfe, 0x00, 0x9f]);
 }
 
+/// Un `project.origami` de 0 bytes SIN `meta.json` es el resto de una creación
+/// que murió entre abrir el archivo y escribirlo (OPFS: `getFileHandle(create)`
+/// y la pestaña cerrada antes de `close()`): no es un proyecto «dañado» para
+/// siempre, es una carpeta sin proyecto (se ignora, como PS-META-3). Con
+/// `meta.json` válido, en cambio, SÍ hay un proyecto: truncado, y se lista (abrirlo da el error tipado).
+pub async fn empty_origami_without_meta_is_not_a_project<V: Vfs>(vfs: V) {
+    let (store, _) = new_store(vfs).await;
+    let ok = store.create(Some("Real")).await.unwrap();
+
+    let resto = foreign_id(40);
+    plant(store.vfs(), resto, b"", None).await;
+    let truncado = foreign_id(41);
+    let meta = ProjectMeta {
+        id: truncado,
+        name: crate::meta::ProjectName::parse("Truncado").unwrap(),
+        created_at: UtcMillis(T0),
+        modified_at: UtcMillis(T0),
+        trashed_at: None,
+        format_version: 1,
+        revision: 0,
+    };
+    plant(store.vfs(), truncado, b"", Some(&meta)).await;
+
+    let listed = store.list().await.unwrap();
+    assert!(listed.iter().all(|p| p.meta.id != resto), "el resto vacío no se lista");
+    assert!(listed.iter().any(|p| p.meta.id == truncado), "con meta sí se lista");
+    assert_eq!(listed.iter().filter(|p| p.meta.id == ok.id).count(), 1);
+    assert_eq!(listed.len(), 2);
+
+    assert_eq!(store.open(resto).await, Err(StoreError::NotFound));
+    assert!(matches!(store.open(truncado).await, Err(StoreError::Format(_))));
+    // No se borra en `list` ni en `open`.
+    assert_eq!(store.vfs().read(&project_path(resto, PROJECT_FILE)).await.unwrap(), Some(vec![]));
+}
+
 /// PS-META-2: la miniatura ausente no bloquea nada.
 pub async fn missing_thumbnail_never_blocks<V: Vfs>(vfs: V) {
     let (store, _) = new_store(vfs).await;
@@ -1054,6 +1089,7 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     rebuilt_projects_without_a_useful_name_are_recovered(make()).await;
     list_rebuilds_a_foreign_or_future_meta(make()).await;
     damaged_origami_is_listed_not_fatal(make()).await;
+    empty_origami_without_meta_is_not_a_project(make()).await;
     missing_thumbnail_never_blocks(make()).await;
     save_and_open_roundtrip(make()).await;
     save_and_open_keeps_every_f64_bit(make()).await;

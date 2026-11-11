@@ -39,6 +39,7 @@ contract_tests!(
     rebuilt_projects_without_a_useful_name_are_recovered,
     list_rebuilds_a_foreign_or_future_meta,
     damaged_origami_is_listed_not_fatal,
+    empty_origami_without_meta_is_not_a_project,
     missing_thumbnail_never_blocks,
     save_and_open_roundtrip,
     save_and_open_keeps_every_f64_bit,

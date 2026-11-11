@@ -42,6 +42,7 @@ contract_tests!(
     rebuilt_projects_without_a_useful_name_are_recovered,
     list_rebuilds_a_foreign_or_future_meta,
     damaged_origami_is_listed_not_fatal,
+    empty_origami_without_meta_is_not_a_project,
     missing_thumbnail_never_blocks,
     save_and_open_roundtrip,
     save_and_open_keeps_every_f64_bit,
@@ -597,5 +598,41 @@ fn init_does_not_sweep_a_recent_tmp_that_may_be_an_inflight_write() {
         clock.0.advance(1);
         assert_eq!(store.init().await.unwrap().swept_tmp, 1);
         assert!(!hay_tmp(&store));
+    });
+}
+
+// ------------- S1: el `.origami` vacío sin meta es un resto, y el barrido lo retira
+
+/// Un `project.origami` de 0 bytes sin `meta.json` válido es lo que deja una
+/// creación que murió entre abrir el archivo y cerrarlo. El barrido de `init` lo
+/// retira, con el MISMO plazo de gracia que los `.tmp` (podría ser la creación EN
+/// VUELO de otra pestaña), y NUNCA si hay `meta.json` válido (ahí hay un proyecto
+/// truncado, que el usuario ve «dañado» y decide).
+#[test]
+fn init_sweeps_an_empty_origami_without_meta_only_after_the_grace_period() {
+    run(async {
+        let (store, clock) = new_store(MemVfs::new()).await;
+        let resto = store.create(Some("Resto")).await.unwrap();
+        let truncado = store.create(Some("Truncado")).await.unwrap();
+        store.vfs().set_now(clock.0.now().0);
+        for m in [&resto, &truncado] {
+            store.vfs().write_atomic(&path(m.id, PROJECT_FILE), b"").await.unwrap();
+        }
+        store.vfs().remove_file(&path(resto.id, META_FILE)).await.unwrap();
+        let vfs = store.vfs();
+        let existe = |id| {
+            let p = path(id, PROJECT_FILE);
+            async move { vfs.read(&p).await.unwrap().is_some() }
+        };
+
+        clock.0.advance(TMP_GRACE_MS - 1);
+        assert_eq!(store.init().await.unwrap().swept_tmp, 0);
+        assert!(existe(resto.id).await, "reciente: puede ser una creación en vuelo");
+
+        clock.0.advance(1);
+        assert_eq!(store.init().await.unwrap().swept_tmp, 1);
+        assert!(!existe(resto.id).await, "vencido y sin meta: se retira");
+        assert!(existe(truncado.id).await, "con meta válido NO se toca");
+        assert!(store.list().await.unwrap().iter().all(|p| p.meta.id != resto.id));
     });
 }

@@ -154,6 +154,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         let mut swept = self.sweep_tmp(&root).await;
         for id in self.project_ids().await? {
             swept += self.sweep_tmp(&Self::dir(id)?).await;
+            swept += self.sweep_empty_origami(id).await;
         }
         // Lo vencido en la papelera se elimina al arrancar. Un fallo aquí no impide
         // arrancar: se reintenta la próxima vez.
@@ -185,6 +186,26 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
             }
         }
         swept
+    }
+
+    /// Retira el `project.origami` de 0 bytes de un proyecto SIN `meta.json` válido
+    /// (S1): el resto de una creación cuya pestaña murió antes de cerrar el archivo.
+    /// Mismo plazo de gracia que los `.tmp` (podría ser la creación EN VUELO de otra
+    /// pestaña) y nunca si hay `meta.json` válido: ahí hay un proyecto truncado
+    /// que el usuario ve «dañado» y decide él. Mejor esfuerzo; devuelve 1 si lo retiró.
+    async fn sweep_empty_origami(&self, id: ProjectId) -> usize {
+        let Ok(path) = Self::file(id, PROJECT_FILE) else { return 0 };
+        let age = match self.vfs.modified_ms(&path).await {
+            Ok(Some(m)) => self.clock.now().0 - m.0,
+            _ => return 0,
+        };
+        if age < TMP_GRACE_MS || self.read_meta(id).await.is_some() {
+            return 0;
+        }
+        match self.vfs.read(&path).await {
+            Ok(Some(b)) if b.is_empty() => usize::from(self.vfs.remove_file(&path).await.is_ok()),
+            _ => 0,
+        }
     }
 
     /// Ids de las carpetas con nombre válido (lo demás no es un proyecto).
@@ -221,25 +242,32 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
     /// Reconstruye los metadatos de un proyecto SIN `meta.json` válido a partir
     /// de su `project.origami` (PS-META-2). `taken` = nombres ya en uso.
     /// `Health::Damaged` si el archivo no se entiende. NO escribe nada.
+    /// `None` si el archivo está VACÍO (0 bytes): sin `meta.json` válido (el caso
+    /// de aquí) es el resto de una creación que murió antes de escribirlo, no un
+    /// proyecto (S1).
     async fn rebuild_meta(
         &self,
         id: ProjectId,
         file_mtime: UtcMillis,
         taken: &BTreeSet<String>,
-    ) -> (ProjectMeta, Health) {
+    ) -> Option<(ProjectMeta, Health)> {
         let bytes = match self.vfs.read(&Self::file(id, PROJECT_FILE).unwrap_or_default()).await {
+            Ok(Some(b)) if b.is_empty() => return None,
             Ok(Some(b)) => b,
             Ok(None) => {
-                return (damaged_meta(id, file_mtime), Health::Damaged("falta el archivo".into()))
+                return Some((
+                    damaged_meta(id, file_mtime),
+                    Health::Damaged("falta el archivo".into()),
+                ))
             }
-            Err(e) => return (damaged_meta(id, file_mtime), Health::Damaged(e.to_string())),
+            Err(e) => return Some((damaged_meta(id, file_mtime), Health::Damaged(e.to_string()))),
         };
         let parsed = std::str::from_utf8(&bytes)
             .map_err(|_| ProjectError::Json("el archivo no es texto UTF-8".to_string()))
             .and_then(load_project);
         let file = match parsed {
             Ok(f) => f,
-            Err(e) => return (damaged_meta(id, file_mtime), Health::Damaged(e.to_string())),
+            Err(e) => return Some((damaged_meta(id, file_mtime), Health::Damaged(e.to_string()))),
         };
         let name = if is_junk(&file.name) { None } else { ProjectName::clamp(&file.name) }
             .unwrap_or_else(|| {
@@ -255,7 +283,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
             revision: 0,
         };
         // NO se escribe: `list` solo lee (ver `persist_rebuilt_meta`).
-        (meta, Health::Ok)
+        Some((meta, Health::Ok))
     }
 
     /// Metadatos del proyecto: `None` si la carpeta no tiene `project.origami`
@@ -343,7 +371,9 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         let mut taken: BTreeSet<String> =
             listed.iter().map(|p| p.meta.name.as_str().to_string()).collect();
         for (id, mtime) in to_rebuild {
-            let (meta, health) = self.rebuild_meta(id, mtime, &taken).await;
+            let Some((meta, health)) = self.rebuild_meta(id, mtime, &taken).await else {
+                continue; // `.origami` vacío y sin `meta.json`: resto de una creación truncada
+            };
             taken.insert(meta.name.as_str().to_string());
             let cache_stale = health == Health::Ok;
             listed.push(ListedProject { meta, health, locked_elsewhere: false, cache_stale });
@@ -440,6 +470,9 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
     pub async fn open(&self, id: ProjectId) -> Result<OpenedProject, StoreError> {
         let bytes =
             self.vfs.read(&Self::file(id, PROJECT_FILE)?).await?.ok_or(StoreError::NotFound)?;
+        if bytes.is_empty() && self.read_meta(id).await.is_none() {
+            return Err(StoreError::NotFound); // resto de una creación truncada (S1)
+        }
         let fingerprint = Fingerprint::of(&bytes);
         let text = std::str::from_utf8(&bytes)
             .map_err(|_| ProjectError::Json("el archivo no es texto UTF-8".to_string()))?;
