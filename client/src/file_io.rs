@@ -1089,7 +1089,7 @@ pub(crate) struct PatternImport {
 }
 
 /// Decide qué es un archivo entrante y, si es un patrón, lo convierte. Reutiliza el
-/// camino de import del editor (`parse_incoming_bytes`: firma binaria primero, luego
+/// camino de import del editor (`parse_incoming_bytes_localizando`: firma binaria primero, luego
 /// olfateo del CONTENIDO), así que los avisos de «no soportado» son los de siempre.
 ///
 /// Un `.origami` se reconoce por la extensión y también por el contenido (un
@@ -1103,7 +1103,10 @@ pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, St
     if is_origami_name || is_project_content {
         return Ok(IncomingPlan::Project);
     }
-    let (document, view, note) = parse_incoming_bytes(bytes, IncomingKind::Pattern)?;
+    // El camino que localiza: el aviso de los pliegues que faltan va en la nota, que es
+    // lo que la pantalla de proyectos muestra (aqui no hay lienzo que enfocar).
+    let (document, view, note, _faltan) =
+        parse_incoming_bytes_localizando(bytes, IncomingKind::Pattern)?;
     Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note })))
 }
 
