@@ -86,8 +86,16 @@ mod browser {
     use wasm_bindgen::closure::Closure;
     use wasm_bindgen::JsCast;
 
-    /// Las extensiones que acepta la importación (las mismas que en escritorio).
-    const ACCEPT: &str = ".origami,.fold,.cp,.svg,.png,.pdf";
+    /// Las extensiones que acepta la importación (las mismas que en escritorio):
+    /// el proyecto, los cinco formatos que se importan y los que `detect` sabe
+    /// avisar como no soportados, para que la alerta se pueda ver.
+    fn accept() -> String {
+        std::iter::once("origami")
+            .chain(crate::file_io::pattern_picker_exts())
+            .map(|e| format!(".{e}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 
     /// Abre el `<input type=file multiple>` del navegador. Los archivos se leen de
     /// uno en uno con `FileReader`; cuando llega el último, el LOTE entero va al
@@ -107,7 +115,7 @@ mod browser {
             .map_err(|_| "el selector no es un input".to_string())?;
         input.set_type("file");
         input.set_multiple(true);
-        input.set_accept(ACCEPT);
+        input.set_accept(&accept());
 
         let entrada = input.clone();
         let canal = sender.clone();
