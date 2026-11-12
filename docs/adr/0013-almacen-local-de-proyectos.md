@@ -273,6 +273,39 @@ decide cada plataforma:
   abierta solo si la checklist de navegador (ítems 72–95) demuestra lo contrario.
 - Features de `web-sys` añadidas en L21: solo `BroadcastChannel`. Todas estables.
 
+### Cierre de L21 (lote L21c)
+
+- **`project.origami` de 0 bytes (S1).** En OPFS un archivo NUEVO solo se puede nombrar con
+  `getFileHandle(create)`; la API estable no tiene un «renombrar» del escritor, así que
+  `OpfsVfs::write_atomic` no puede escribir primero en otro sitio y nombrar después. Si la
+  pestaña muere entre `create` y `close()` queda el archivo vacío. Se resuelve en el
+  almacén (común a todas las plataformas): un `.origami` vacío SIN `meta.json` válido no es
+  un proyecto (`list` lo ignora, `open` da `NotFound`) y el barrido de `init` lo retira
+  pasado el mismo plazo de gracia que los `.tmp` (`TMP_GRACE_MS`: podría ser la creación EN
+  VUELO de otra pestaña). Con `meta.json` válido NO se toca: es un proyecto truncado que
+  el usuario ve y decide. Sobre un archivo que ya existe, `createWritable` conserva el
+  contenido anterior hasta `close()`: allí no hay ventana.
+- **Guardado en vuelo al cerrar la pestaña (S2).** Riesgo aceptado: `hide_save` no
+  prepara nada si ya hay un guardado en vuelo. Si la pestaña se cierra durante un
+  autoguardado, lo editado DESPUÉS de la instantánea de ese guardado se pierde; la
+  ventana dura lo que tarde un guardado (milisegundos con proyectos de ≤ 350 KB). Es de
+  mejor esfuerzo, igual que el resto del guardado de emergencia; el contenido ya guardado
+  queda íntegro.
+- **Archivo ocupado por otra pestaña (S3).** `NoModificationAllowedError` e
+  `InvalidStateError` (Firefox rechaza un `createWritable` concurrente) se traducen a
+  `VfsError::Busy` / `StoreError::Busy` («El proyecto está ocupado en otra pestaña; se
+  reintentará en unos segundos»). La sesión lo anota como `SaveProblem::Busy`: sin banner
+  alarmante, indicador «Sin guardar» (no «Error») con el texto en el globo, y el siguiente
+  periodo lo reintenta solo.
+- **Copia automática antigua corrupta (S4).** Su aviso «dañada» sale UNA vez: se anota en
+  `migrated.json` como vista (origen + huella). El original sigue sin tocarse.
+- **Descarga y revocación del object URL (S5).** `save_bytes` revoca la URL con 1 s de
+  retardo (`setTimeout`): Safari puede abortar una descarga cuya URL se revoca justo
+  tras `click()`, y «Exportar todo» hace una por proyecto.
+- **`persist()` que no responde (S6).** Si pasan 30 s sin que `persist()` resuelva se
+  considera no pendiente para que el aviso único pueda salir (el pie siempre estuvo
+  visible).
+
 ## Relación con la identidad (ADR-0011)
 
 Sin cuentas en este cambio. El `ProjectId` (UUID v4) y el puerto `Vfs` son el

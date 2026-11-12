@@ -237,6 +237,10 @@ impl Vfs for OpfsVfs {
         let dir = self.parent_of(path).await?;
         let (handle, created) = match Self::file_handle(&dir, name, false).await {
             Ok(handle) => (handle, false),
+            // Un archivo NUEVO solo se puede nombrar con `getFileHandle(create)` (la API estable
+            // no tiene «renombrar»): hasta `close()` queda vacío, y si la pestaña muere ahí
+            // queda un `project.origami` de 0 bytes. No se evita aquí: el almacén lo trata como
+            // carpeta sin proyecto y su barrido lo retira (S1, ADR-0013).
             Err(e) if is_not_found(&e) => {
                 (Self::file_handle(&dir, name, true).await.map_err(dom_error)?, true)
             }
