@@ -9,6 +9,45 @@
 stages:
   - test
 
+# CUÁNDO hay pipeline: en los MR, en `main` y a mano. NO en cada push.
+#
+# El grupo está en el plan Free de GitLab.com: 400 minutos de cómputo al mes
+# para los runners compartidos. Medido: cada pipeline de este fichero cuesta de
+# 31 a 40 minutos (ocho jobs, y el cliente compila Bevy dos veces), así que la
+# cuota da para unos 11 al mes. Y se lanzaban en CADA push a CUALQUIER rama:
+# 55 en septiembre de 2026. Julio, agosto y septiembre acabaron la cuota (407,
+# 402 y 440 minutos), y al acabarla los jobs fallan con
+# `stuck_pending_no_matching_runners`: no llegan ni a empezar, y el MR se queda
+# sin verificar.
+#
+# - `merge_request_event`: la verificación que importa es la del MR, que es lo
+#   que se va a mergear. Una rama de prueba o de spike sin MR no gasta nada.
+# - `main`: la verificación DESPUÉS del merge, que es la que dice que `main`
+#   está sano.
+# - `web` / `api`: el botón «Run pipeline» (o `glab ci run`), para verificar
+#   una rama sin MR cuando haga falta. Explícito, no por defecto.
+#
+# Sin más reglas que casen, no hay pipeline: eso es lo que ahorra.
+#
+# Lo que NO se hace, a propósito: saltar el CI cuando «solo cambia la
+# documentación». GitLab no sabe decir «todo menos docs/»: habría que enumerar
+# todas las rutas de CÓDIGO, y la que se olvidase —un fixture cargado con
+# `include_str!`, `data/`, `ai-service/`…— dejaría un cambio de código SIN CI
+# y sin que nada avise. Es exactamente el fallo silencioso que esta puerta
+# existe para impedir, y lo que se ahorraría es poco.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+
+# Un push nuevo CANCELA el pipeline anterior de la misma rama o MR, en vez de
+# dejarlo correr entero para verificar un commit que ya nadie va a mergear. Es
+# seguro en todos los jobs: ninguno publica ni migra nada fuera del pipeline
+# (`db:migrate` va contra un PostgreSQL efímero de servicio).
+default:
+  interruptible: true
+
 # La imagen oficial `rust` fija CARGO_HOME=/usr/local/cargo, FUERA de
 # $CI_PROJECT_DIR — y la cache de GitLab solo admite rutas bajo el project
 # dir, así que cachear `.cargo/registry/` sin esto no captura NADA (el
