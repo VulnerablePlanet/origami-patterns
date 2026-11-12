@@ -24,8 +24,8 @@ use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
 use editor_core::constraints::{self, Constraint, ConstraintStatus, PointRef, SolverConfig};
 use editor_core::document::{
-    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, GridFamilies, GridSpec,
-    GuideAxis, Paper,
+    Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, FlipAxis, GridFamilies,
+    GridSpec, GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
 use editor_core::stage::DesignStage;
@@ -49,6 +49,15 @@ enum LayerOp {
     Remove(u64),
 }
 
+/// Iconos de la interfaz. Viven aquí, con nombre, para que un test compruebe
+/// que las fuentes de egui TIENEN glifo para cada uno: un carácter sin glifo
+/// no da error, se pinta como un cuadro vacío, y así estuvieron los botones de
+/// voltear (⇄ U+21C4, ⇅ U+21C5) y el punto de estado de las restricciones
+/// (● U+25CF). Ver `every_ui_icon_has_a_glyph`.
+const FLIP_H_ICON: &str = "↔";
+const FLIP_V_ICON: &str = "↕";
+const STATUS_DOT: &str = "⏺";
+
 /// Panel izquierdo + menú contextual + diálogo de violaciones.
 #[allow(clippy::too_many_arguments)]
 pub fn editor_panels(
@@ -66,6 +75,7 @@ pub fn editor_panels(
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
     mut panels: EditorToolPanels,
+    session: Res<crate::project_session::ProjectSessionRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -99,6 +109,7 @@ pub fn editor_panels(
             tool_button(ui, EditorTool::Select, "Sel (S)", UiAction::ToolSelect);
             tool_button(ui, EditorTool::Draw, "Dibujar (D)", UiAction::ToolDraw);
             tool_button(ui, EditorTool::Axiom, "Axiomas (A)", UiAction::ToolAxiom);
+            tool_button(ui, EditorTool::Hand, "Mano (H)", UiAction::ToolHand);
             ui.separator();
             if ui
                 .selectable_label(current == DesignStage::Tree, "Arbol (T)")
@@ -110,6 +121,11 @@ pub fn editor_panels(
         });
         ui.separator();
 
+        // Solo lectura (T17.1): el resto del panel se ve pero no se puede tocar. La
+        // herramienta y la fase de arriba siguen vivas (mirar no cambia el documento).
+        if !session.allows_edits() {
+            ui.disable();
+        }
         // FASE ÁRBOL (8.10): el panel es SUYO entero. Lo que se quería arreglar
         // es exactamente esto — el árbol vivía apretado entre la pluma y las
         // capas, que no pintan nada mientras describes la forma del modelo.
@@ -119,11 +135,16 @@ pub fn editor_panels(
             }
             ui.add_space(6.0);
             ui.separator();
-            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0);
+            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
             mutated |= paper_mutated;
             if paper_reset {
                 rejection.0 = None;
                 feedback.0 = BuildFeedback::Idle;
+                // La VISTA también vuelve al inicio: sin giro, encuadrando la
+                // hoja nueva (ver `EditorView::reset`, que la reconstruye en el
+                // siguiente fotograma). Si no, la hoja en blanco aparecía girada
+                // y con el zoom y el encuadre del patrón anterior.
+                panels.view.0 = None;
             }
             return;
         }
@@ -161,11 +182,13 @@ pub fn editor_panels(
         // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
         ui.add_space(6.0);
         ui.separator();
-        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0);
+        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
         mutated |= paper_mutated;
         if paper_reset {
             rejection.0 = None;
             feedback.0 = BuildFeedback::Idle;
+            // Ver el mismo bloque en la fase Árbol: la vista vuelve al inicio.
+            panels.view.0 = None;
         }
 
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
@@ -331,30 +354,29 @@ pub fn editor_panels(
     // Diálogo de violaciones del último "Simular en 3D".
     let mut open = rejection.0.is_some();
     if let Some(info) = &rejection.0 {
-        egui::Window::new("El patrón no valida").open(&mut open).default_width(380.0).show(
-            ctx,
-            |ui| {
-                ui.label(&info.summary);
-                ui.separator();
-                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
-                    for (text, position) in &info.items {
-                        match position {
-                            Some(p) => {
-                                let link = ui
-                                    .link(format!("• {text}"))
-                                    .on_hover_text("click: localizar en el lienzo");
-                                if link.clicked() {
-                                    focus.0 = Some(*p);
-                                }
-                            }
-                            None => {
-                                ui.label(format!("• {text}"));
+        // Un aviso (el plegado salió adelante) no «no valida»: título aparte.
+        let title = if info.warning { "Detalle del aviso" } else { "El patrón no valida" };
+        egui::Window::new(title).open(&mut open).default_width(380.0).show(ctx, |ui| {
+            ui.label(&info.summary);
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                for (text, position) in &info.items {
+                    match position {
+                        Some(p) => {
+                            let link = ui
+                                .link(format!("• {text}"))
+                                .on_hover_text("click: localizar en el lienzo");
+                            if link.clicked() {
+                                focus.0 = Some(*p);
                             }
                         }
+                        None => {
+                            ui.label(format!("• {text}"));
+                        }
                     }
-                });
-            },
-        );
+                }
+            });
+        });
     }
     if !open {
         rejection.0 = None;
@@ -571,9 +593,9 @@ fn constraints_panel(
 fn status_badge(status: Option<ConstraintStatus>) -> (&'static str, egui::Color32) {
     match status {
         None => ("○", egui::Color32::GRAY),
-        Some(ConstraintStatus::Satisfied) => ("●", egui::Color32::from_rgb(80, 200, 100)),
-        Some(ConstraintStatus::Redundant) => ("●", egui::Color32::from_rgb(230, 200, 60)),
-        Some(ConstraintStatus::Violated) => ("●", egui::Color32::from_rgb(230, 80, 60)),
+        Some(ConstraintStatus::Satisfied) => (STATUS_DOT, egui::Color32::from_rgb(80, 200, 100)),
+        Some(ConstraintStatus::Redundant) => (STATUS_DOT, egui::Color32::from_rgb(230, 200, 60)),
+        Some(ConstraintStatus::Violated) => (STATUS_DOT, egui::Color32::from_rgb(230, 80, 60)),
     }
 }
 
@@ -678,11 +700,32 @@ fn color_legend(ui: &mut egui::Ui) {
     ui.weak("Ninguno impide plegar en 3D: describen si el vértice puede APLANARSE.");
 }
 
+/// Iconos de los botones de giro. Con nombre para que un test compruebe que las
+/// fuentes de egui TIENEN glifo para ellos: uno sin glifo no da error, se pinta
+/// como un cuadro vacío (medido con egui 0.33.3: ↺ y ↻ sí lo tienen).
+const ROTATE_CCW_ICON: &str = "↺ 15°";
+const ROTATE_CW_ICON: &str = "↻ 15°";
+
+/// Lado admisible del papel en el panel: solo POSITIVO, sin tope.
+///
+/// Había un tope de 64 y dos fallos encadenados. Un patrón importado vive en la
+/// escala de su fichero (484 px de lado el Bookman, 373 pt el dragón de Lang),
+/// y en egui 0.33 un `DragValue` con rango RECORTA el valor al dibujarse
+/// (`clamp_existing_to_range`, activo por defecto) y lo da por cambiado. Así que
+/// solo con mostrar el panel el papel pasaba a 64 y `set_paper` recortaba la
+/// geometría a esa esquina. De ahí también el `clamp_existing_to_range(false)`:
+/// MOSTRAR el panel no puede editar el documento, pase lo que pase con el rango.
+const PAPER_SIDE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=f64::MAX;
+
 /// Panel de PAPEL (7.0): forma (cuadrado/rectángulo) y tamaño. Aplicar recorta
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
 /// Devuelve si mutó el documento.
-fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool) {
+fn paper_panel(
+    ui: &mut egui::Ui,
+    document: &mut EditorDocument,
+    view: &mut Option<crate::editor_view::EditorView>,
+) -> (bool, bool) {
     let mut mutated = false;
     // Empezar de cero limpia TAMBIÉN el diagnóstico del último rechazo: su
     // marcador rosa señala un punto de un dibujo que ya no existe, y dejarlo
@@ -700,7 +743,14 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             let mut s = *size;
             ui.horizontal(|ui| {
                 ui.label("Lado");
-                if ui.add(egui::DragValue::new(&mut s).speed(0.05).range(0.1..=64.0)).changed()
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut s)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed()
                     && document.set_paper(Paper::Square { size: s }).is_ok()
                 {
                     mutated = true;
@@ -712,11 +762,23 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             let mut changed = false;
             ui.horizontal(|ui| {
                 ui.label("Ancho");
-                changed |=
-                    ui.add(egui::DragValue::new(&mut nw).speed(0.05).range(0.1..=64.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut nw)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed();
                 ui.label("Alto");
-                changed |=
-                    ui.add(egui::DragValue::new(&mut nh).speed(0.05).range(0.1..=64.0)).changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut nh)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .changed();
             });
             if changed && document.set_paper(Paper::Rect { width: nw, height: nh }).is_ok() {
                 mutated = true;
@@ -726,6 +788,60 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             ui.weak(format!("Recortado: {} lados ({w:.2} x {h:.2})", outline.len()));
         }
     }
+    // VOLTEAR: espejo del papel y de todo lo dibujado. No es lo mismo que girar
+    // la vista, y por eso son dos controles distintos: girar mira el mismo dibujo
+    // desde otro ángulo, voltear CAMBIA el dibujo — da el modelo ESPEJO, que es
+    // una pieza del oficio (reutilizar un patrón reflejado) y también la salida
+    // para un patrón que entra de un fichero ajeno en el sentido contrario.
+    //
+    // No cambia montaña por valle: eso sería dar la vuelta a la HOJA, otra
+    // operación. El texto de ayuda lo dice, porque es la duda que salta.
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.label("Voltear");
+        if ui
+            .button(FLIP_H_ICON)
+            .on_hover_text(
+                "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+            )
+            .clicked()
+        {
+            document.flip(FlipAxis::Horizontal);
+            mutated = true;
+        }
+        if ui
+            .button(FLIP_V_ICON)
+            .on_hover_text(
+                "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+            )
+            .clicked()
+        {
+            document.flip(FlipAxis::Vertical);
+            mutated = true;
+        }
+    });
+
+    // GIRO DE LA VISTA, de 15 en 15 grados (ver `EditorView::rotated_by_steps`).
+    // Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
+    // arbitrario no sirve para nada en un patrón. Gira la VISTA, no el dibujo,
+    // como girar el papel real sobre la mesa.
+    if let Some(v) = view.as_mut() {
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.label("Vista");
+            if ui.button(ROTATE_CCW_ICON).on_hover_text("gira la vista 15° (Shift+R)").clicked() {
+                *v = v.rotated_by_steps(-1);
+            }
+            if ui.button(ROTATE_CW_ICON).on_hover_text("gira la vista 15° (R)").clicked() {
+                *v = v.rotated_by_steps(1);
+            }
+            if ui.button("0°").on_hover_text("endereza la vista").clicked() {
+                *v = v.with_rotation(0.0);
+            }
+            ui.monospace(format!("{:>4}°", v.rotation_degrees()));
+        });
+    }
+
     // EMPEZAR DE CERO: siempre visible — es la red de seguridad de una
     // herramienta destructiva. Deja la hoja en blanco (cuadrada, sin trazos ni
     // guías); la lógica vive en `EditorDocument::reset_to_blank_sheet`, aquí solo
@@ -738,7 +854,7 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> (bool, bool)
             "hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)",
         )
         .clicked()
-        && document.reset_to_blank_sheet(w.max(h)).is_ok()
+        && document.reset_to_blank_sheet().is_ok()
     {
         mutated = true;
         reset = true;
@@ -1053,6 +1169,42 @@ fn current_hint(s: DesignStage) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// GARANTIZA: MOSTRAR el panel del papel no cambia el documento.
+    ///
+    /// El tamaño se editaba con un `DragValue` de rango 0,1..=64, y en egui 0.33
+    /// `clamp_existing_to_range` viene a `true`: al DIBUJARSE recorta el valor al
+    /// rango y lo da por cambiado. Medido: 484 → 64 con `changed() == true`. Un
+    /// patrón importado vive en la escala de su fichero (484 px de lado el
+    /// Bookman), así que abrirlo llamaba a `set_paper(64)`, que recorta la
+    /// geometría a la caja nueva: solo quedaba la esquina de 64×64. El dragón se
+    /// salvaba por tener papel POLIGONAL, que no muestra ese control.
+    #[test]
+    fn showing_the_paper_panel_never_shrinks_a_big_imported_paper() {
+        use editor_core::document::{EditorDocument, ElementKind};
+        use engine::planar::SegmentAssignment;
+        for mut doc in [
+            EditorDocument::new(484.0, 1).unwrap(),
+            EditorDocument::with_rect_paper(484.0, 300.0, 1).unwrap(),
+        ] {
+            let extent = doc.paper_extent();
+            doc.add_crease((0.0, 0.0), extent, SegmentAssignment::Mountain).unwrap();
+            let ctx = egui::Context::default();
+            let mut mutado = false;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    mutado = super::paper_panel(ui, &mut doc, &mut None).0;
+                });
+            });
+            assert!(!mutado, "mostrar el panel no es editar");
+            assert_eq!(doc.paper_extent(), extent, "el papel conserva su tamaño");
+            let llega = doc
+                .elements()
+                .iter()
+                .any(|e| matches!(e.kind, ElementKind::Crease { p2, .. } if p2 == extent));
+            assert!(llega, "el pliegue sigue llegando a la esquina opuesta: no se recortó");
+        }
+    }
+
     use super::*;
 
     /// GARANTIZA (tarea 5.7, Decisión 1 del diseño de importación de
@@ -1066,5 +1218,27 @@ mod tests {
     fn apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar() {
         assert_eq!(toggled_grid_spec(true), GridSpec::Off);
         assert_eq!(toggled_grid_spec(false), GridSpec::Inherit);
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    /// GARANTIZA: cada icono de la interfaz tiene glifo en las fuentes que trae
+    /// egui. Un carácter sin glifo no falla: se pinta como un cuadro vacío, y
+    /// nadie lo nota hasta que lo ve en pantalla. Medido con egui 0.33.3: ⇄, ⇅
+    /// y ● no lo tienen; ↔, ↕, ⏺, ↺ y ↻ sí.
+    #[test]
+    fn every_ui_icon_has_a_glyph() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            for icono in [FLIP_H_ICON, FLIP_V_ICON, STATUS_DOT, ROTATE_CCW_ICON, ROTATE_CW_ICON] {
+                for c in icono.chars() {
+                    let tiene = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c));
+                    assert!(tiene, "sin glifo en las fuentes de egui: {c} (U+{:04X})", c as u32);
+                }
+            }
+        });
     }
 }

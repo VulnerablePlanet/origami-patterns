@@ -47,6 +47,11 @@ pub enum PdfNote {
     /// Un trazo con curvas (`c`, `v`, `y`). El motor no pliega curvas: el tramo
     /// se descarta y se dice, en vez de aplanarlo e inventar geometria.
     CurvedPath,
+    /// Trazos negros CONTINUOS del interior reclasificados como MONTANA: el
+    /// fichero usa el convenio del guion y un contorno de papel son cuatro
+    /// lados, no ciento setenta. Se dice porque es una interpretacion, no un
+    /// dato del fichero.
+    SolidBlackAsMountain { count: usize },
     /// El fichero usa el convenio del GUION pero no salio ninguna montana: los
     /// trazos negros continuos se leyeron como borde y alguno podria ser una
     /// montana. El negro continuo es ambiguo y eso se dice, no se adivina.
@@ -59,10 +64,33 @@ pub enum PdfNote {
     /// del papel (un logotipo, un sello). Se ignoran y el papel se infiere de
     /// la caja envolvente.
     BorderIgnored { count: usize },
+    /// Trazos en GRIS NEUTRO ignorados: son lineas de construccion, no
+    /// pliegues. Colarlos como montana metería en el patron pliegues que el
+    /// autor no dibujo, asi que se dejan fuera y se dice cuantos.
+    AuxiliaryIgnored { count: usize },
+    /// Trazos RECORTADOS hasta el vertice por el que pasaban: se dibujaron mas
+    /// largos de lo debido y asomaban por el otro lado. Se dice cuantos y cuanto
+    /// era el rabillo mas largo, porque recortar es borrar dibujo del autor.
+    TrimmedOvershoot { count: usize, longest: f64 },
+    /// Trazos PARTIDOS para que un extremo que muere sobre ellos comparta
+    /// vertice de verdad. Se dice cuantos: cambia la topologia del dibujo, y
+    /// callarlo seria soldar el patron del usuario a sus espaldas.
+    WeldedTJunction { count: usize },
     /// Trazos de borde PODADOS por tener un extremo libre: anotaciones, firmas
     /// o pies de pagina. Se dice cuantos, porque podar es destruir geometria y
     /// callarlo seria decidir por el usuario.
     PrunedAnnotation { count: usize },
+    /// Vertices FUNDIDOS con otro a un pelo: el mismo punto del patron dibujado
+    /// dos veces, con un salto de imprecision. Se dice cuantos y cuanto se movio
+    /// el mas desplazado (`longest`, en unidades del dibujo).
+    MergedNearbyVertices { count: usize, longest: f64 },
+    /// Trazos PARTIDOS en un vertice que caia a un pelo de ellos sin tocarlos.
+    /// `longest` es lo que hubo que mover el trazo para que pasara por el vertice.
+    SplitAtNearbyVertex { count: usize, longest: f64 },
+    /// Lineas GRISES auxiliares que parten de un vertice que BLOQUEA el plegado
+    /// (grado 3 sin par colineal). No se convierten en pliegue —seria inventarlo—
+    /// pero se dice donde estan, para que el usuario decida.
+    AuxiliaryAtBlockingVertex { positions: Vec<(f64, f64)> },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -177,6 +205,24 @@ fn tokenize(text: &str) -> Vec<Token> {
     out
 }
 
+/// Un trazo GRIS —poco saturado y de luminosidad media— es una linea AUXILIAR,
+/// no un pliegue. Lo dice la leyenda de la comunidad («gray lines represent
+/// auxiliary lines») y lo emite este mismo proyecto: el perfil de Color pinta las
+/// auxiliares en #738c9e.
+///
+/// Los umbrales estan MEDIDOS contra los colores que hay que separar, no elegidos
+/// a ojo. Saturacion (max-min de los canales): auxiliar de este proyecto 0,17;
+/// gris al 50 % del `dragon_drop` 0,00; y el MARRON de Lang, que si es pliegue,
+/// 0,29. El corte en 0,20 deja margen por los dos lados. La luminosidad excluye
+/// el negro (contorno del papel) y el blanco (invisible).
+fn es_auxiliar(state: &State) -> bool {
+    let (r, g, b) = state.color;
+    let (alto, bajo) = (r.max(g).max(b), r.min(g).min(b));
+    let saturacion = alto - bajo;
+    let luminosidad = (r + g + b) / 3.0;
+    saturacion <= 0.20 && (0.15..=0.85).contains(&luminosidad)
+}
+
 /// Que pliegue representa un trazo: manda el COLOR si cae en la leyenda, y si
 /// no decide el GUION. Es lo que exige un PDF real de Lang, cuyos trazos son
 /// verde y marron y se distinguen por la discontinuidad.
@@ -244,8 +290,23 @@ fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
 }
 
 /// Importa un PDF vectorial como `CreasePattern`. Ver los limites del modulo.
+/// Proyecta `p` sobre el segmento `a`-`b`: devuelve el punto mas cercano y la
+/// distancia. Se usa en dos sitios porque en un PDF los CRUCES NO SON
+/// VERTICES, y la unica forma de saber si un extremo muere sobre otro trazo es
+/// medir contra el SEGMENTO, no contra sus puntas.
+fn proyectar(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> ((f64, f64), f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l2 = dx * dx + dy * dy;
+    let t =
+        if l2 <= 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) };
+    let q = (a.0 + t * dx, a.1 + t * dy);
+    (q, ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt())
+}
+
 pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut notes: Vec<PdfNote> = Vec::new();
+    let mut auxiliares = 0usize;
+    let mut auxiliares_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
     let mut vio_dibujo = false;
 
@@ -290,9 +351,18 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                             let v = &nums[nums.len() - 3..];
                             st.color = (v[0], v[1], v[2]);
                         }
-                        "G" if !nums.is_empty() => {
+                        "G" | "g" if !nums.is_empty() => {
                             let g = nums[nums.len() - 1];
                             st.color = (g, g, g);
+                        }
+                        // CMYK. NO es un extra: el `dragon_drop` de Lang no trae
+                        // ni un color RGB —cero `RG`, cero `G`— y pinta sus 305
+                        // tramos con `K`. Sin esto todo entra negro y la
+                        // asignacion se inventa.
+                        "K" | "k" if nums.len() >= 4 => {
+                            let v = &nums[nums.len() - 4..];
+                            let canal = |x: f64| ((1.0 - x) * (1.0 - v[3])).clamp(0.0, 1.0);
+                            st.color = (canal(v[0]), canal(v[1]), canal(v[2]));
                         }
                         "m" if nums.len() >= 2 => {
                             let p = st.ctm.apply((nums[nums.len() - 2], nums[nums.len() - 1]));
@@ -351,6 +421,10 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                                 if !notes.contains(&PdfNote::CurvedPath) {
                                     notes.push(PdfNote::CurvedPath);
                                 }
+                            } else if es_auxiliar(&st) {
+                                auxiliares += pending.len();
+                                auxiliares_segs.extend(pending.iter().copied());
+                                pending.clear();
                             } else {
                                 let kind = classify(&st);
                                 for (a, b) in pending.drain(..) {
@@ -458,6 +532,40 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     // cerrado sobrevive (todos sus vertices tienen grado 2); una firma suelta
     // se cae entera. Los pliegues NO se podan: un pliegue que muere en el aire
     // es un problema del patron, no ruido nuestro, y el editor ya lo dice.
+    // MORIR SOBRE OTRO TRAZO ES UNA TERMINACION LEGITIMA. Un pliegue que cruza
+    // el papel de lado a lado acaba justo en la linea del contorno, y en un PDF
+    // los CRUCES NO SON VERTICES: no comparte vertice con nadie, luego la poda
+    // por grado se lo comia. Medido en el `dragon_drop` de Lang: 65 trazos
+    // podados, entre ellos casi todas sus montanas.
+    //
+    // El cruce tiene que caer en el INTERIOR del otro trazo, no en su punta.
+    // Esa es la diferencia con una firma dibujada como polilinea: sus tramos se
+    // tocan punta con punta, no se cruzan, asi que la poda sigue limpiandola.
+    // Se mide UNA vez, contra el dibujo entero, antes de podar nada.
+    let anclados: std::collections::HashSet<(i64, i64)> = {
+        let tolerancia = escala * 2e-4;
+        let mut set = std::collections::HashSet::new();
+        for (i, (a, b, _)) in segments.iter().enumerate() {
+            for p in [a, b] {
+                let cruza = segments.iter().enumerate().any(|(j, (c, d, _))| {
+                    if j == i {
+                        return false;
+                    }
+                    let (q, dist) = proyectar(*p, *c, *d);
+                    let lejos_de = |e: &(f64, f64)| {
+                        ((q.0 - e.0).powi(2) + (q.1 - e.1).powi(2)).sqrt() > tolerancia
+                    };
+                    dist <= tolerancia && lejos_de(c) && lejos_de(d)
+                });
+                if cruza {
+                    set.insert((quantize(p.0), quantize(p.1)));
+                }
+            }
+        }
+        set
+    };
+    let en_cruce = |p: &(f64, f64)| anclados.contains(&(quantize(p.0), quantize(p.1)));
+
     let mut podados = 0usize;
     loop {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
@@ -475,7 +583,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
             let ga = grado.get(&(quantize(a.0), quantize(a.1))).copied().unwrap_or(0);
             let gb = grado.get(&(quantize(b.0), quantize(b.1))).copied().unwrap_or(0);
-            ga >= 2 && gb >= 2
+            (ga >= 2 || en_cruce(a)) && (gb >= 2 || en_cruce(b))
         });
         podados += antes - segments.len();
         if segments.len() == antes {
@@ -538,31 +646,96 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     // los CRUCES no son vertices: un extremo que muere sobre otro trazo esta a
     // distancia cero de ese SEGMENTO y lejos de cualquier vertice.
     let mut curados = 0usize;
+    let tolerancia = escala * 2e-4;
+    let clave = |p: &(f64, f64)| (quantize(p.0), quantize(p.1));
+    let separacion =
+        |p: &(f64, f64), q: &(f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+
+    // FASE 1: LOS EXTREMOS, ENTRE SI. Dos extremos sueltos a un pelo uno del
+    // otro son el mismo punto del patron dibujado dos veces, y se juntan ANTES
+    // de proyectar sobre trazos.
+    //
+    // El orden no es un detalle. Medido en el `dragon_drop` de Lang: una recta a
+    // 45° partida en dos tramos con 0,067 de salto: cada extremo se proyectaba
+    // sobre la RECTA DEL OTRO —son paralelas— y acababan igual de separados que
+    // al empezar, solo que cruzados. Proyectar contra una copia y mover los dos
+    // a la vez no cura nada; hay que resolver el GRUPO y darle un solo destino.
     {
-        let tolerancia = escala * 2e-4;
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
         for (a, b, _) in segments.iter() {
-            *grado.entry((quantize(a.0), quantize(a.1))).or_default() += 1;
-            *grado.entry((quantize(b.0), quantize(b.1))).or_default() += 1;
+            *grado.entry(clave(a)).or_default() += 1;
+            *grado.entry(clave(b)).or_default() += 1;
+        }
+        let mut puntos: Vec<(f64, f64)> = segments.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+        // Orden lexicografico: el destino de un grupo no puede depender de en que
+        // orden venian los trazos en el fichero.
+        puntos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        puntos.dedup_by(|p, q| clave(p) == clave(q));
+        let suelto = |p: &(f64, f64)| grado.get(&clave(p)).copied().unwrap_or(0) == 1;
+
+        let mut destino: std::collections::HashMap<(i64, i64), (f64, f64)> =
+            std::collections::HashMap::new();
+        for p in puntos.iter() {
+            if !suelto(p) || destino.contains_key(&clave(p)) {
+                continue;
+            }
+            let grupo: Vec<(f64, f64)> = puntos
+                .iter()
+                .copied()
+                .filter(|q| clave(q) != clave(p) && separacion(p, q) <= tolerancia)
+                .collect();
+            if grupo.is_empty() {
+                continue;
+            }
+            // Un vertice DE VERDAD (grado > 1) manda: el suelto se pega a el. Es
+            // lo contrario de mover geometria que ya estaba bien conectada.
+            let fijo = grupo
+                .iter()
+                .filter(|q| !suelto(q))
+                .min_by(|x, y| separacion(p, x).total_cmp(&separacion(p, y)))
+                .copied();
+            let sueltos: Vec<(f64, f64)> =
+                std::iter::once(*p).chain(grupo.iter().copied().filter(suelto)).collect();
+            let objetivo = fijo.unwrap_or_else(|| {
+                let n = sueltos.len() as f64;
+                (
+                    sueltos.iter().map(|q| q.0).sum::<f64>() / n,
+                    sueltos.iter().map(|q| q.1).sum::<f64>() / n,
+                )
+            });
+            for q in sueltos {
+                destino.insert(clave(&q), objetivo);
+            }
+        }
+        for (a, b, _) in segments.iter_mut() {
+            for p in [&mut *a, &mut *b] {
+                if let Some(q) = destino.get(&(quantize(p.0), quantize(p.1))) {
+                    if clave(p) != clave(q) {
+                        curados += 1;
+                    }
+                    *p = *q;
+                }
+            }
+        }
+    }
+
+    // FASE 2: EL EXTREMO SOBRE EL TRAZO. Lo que queda suelto y muere en el
+    // INTERIOR de otro trazo se proyecta sobre el. Los que mueren en una PUNTA
+    // ya los cerro la fase 1, y volver a tratarlos aqui es justo el error que
+    // cruzaba los pares.
+    {
+        let mut grado: std::collections::HashMap<(i64, i64), usize> =
+            std::collections::HashMap::new();
+        for (a, b, _) in segments.iter() {
+            *grado.entry(clave(a)).or_default() += 1;
+            *grado.entry(clave(b)).or_default() += 1;
         }
         let copia: Vec<ColoredSeg> = segments.clone();
-        let proyectar = |p: (f64, f64), a: (f64, f64), b: (f64, f64)| {
-            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-            let l2 = dx * dx + dy * dy;
-            let t = if l2 <= 0.0 {
-                0.0
-            } else {
-                (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0)
-            };
-            let q = (a.0 + t * dx, a.1 + t * dy);
-            (q, ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt())
-        };
         for (i, seg) in segments.iter_mut().enumerate() {
             for extremo in 0..2 {
                 let p = if extremo == 0 { seg.0 } else { seg.1 };
-                let g = grado.get(&(quantize(p.0), quantize(p.1))).copied().unwrap_or(0);
-                if g != 1 {
+                if grado.get(&clave(&p)).copied().unwrap_or(0) != 1 {
                     continue; // ya conecta con algo
                 }
                 let mut mejor: Option<((f64, f64), f64)> = None;
@@ -571,7 +744,8 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                         continue;
                     }
                     let (q, d) = proyectar(p, *a, *b);
-                    if d <= tolerancia && mejor.is_none_or(|(_, md)| d < md) {
+                    let interior = separacion(&q, a) > tolerancia && separacion(&q, b) > tolerancia;
+                    if d <= tolerancia && interior && mejor.is_none_or(|(_, md)| d < md) {
                         mejor = Some((q, d));
                     }
                 }
@@ -586,14 +760,215 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
         }
     }
+    if auxiliares > 0 {
+        notes.push(PdfNote::AuxiliaryIgnored { count: auxiliares });
+    }
     if curados > 0 {
         notes.push(PdfNote::HealedGaps { count: curados });
     }
 
+    // FASE 3: EL RABILLO. Un trazo dibujado mas largo de lo debido atraviesa un
+    // vertice y ASOMA por el otro lado. Lo que asoma no toca nada, y `planar` lo
+    // rechaza con razon: un pliegue que muere en papel virgen no pliega.
+    //
+    // El criterio NO es que la punta este cerca del vertice —en el `dragon_drop`
+    // de Lang el rabillo mide 0,526, siete veces la tolerancia— sino que el TRAZO
+    // PASE por el vertice, a 0,0075 de su recta, y que lo que asome sea un
+    // RABILLO. El tope del 20 % del largo es lo que separa un rabillo de dibujo
+    // de medio pliegue: borrar geometria hasta que «pliegue» seria falsear el
+    // patron, asi que media linea suelta se queda suelta y el editor la arregla.
+    let mut recortados = 0usize;
+    let mut rabillo_mayor = 0.0f64;
+    {
+        let mut grado: std::collections::HashMap<(i64, i64), usize> =
+            std::collections::HashMap::new();
+        for (a, b, _) in segments.iter() {
+            *grado.entry(clave(a)).or_default() += 1;
+            *grado.entry(clave(b)).or_default() += 1;
+        }
+        let nudos: Vec<(f64, f64)> = {
+            let mut v: Vec<(f64, f64)> = segments
+                .iter()
+                .flat_map(|(a, b, _)| [*a, *b])
+                .filter(|p| grado.get(&clave(p)).copied().unwrap_or(0) >= 2)
+                .collect();
+            v.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+            v.dedup_by(|p, q| clave(p) == clave(q));
+            v
+        };
+        for seg in segments.iter_mut() {
+            for extremo in 0..2 {
+                let (p, otro) = if extremo == 0 { (seg.0, seg.1) } else { (seg.1, seg.0) };
+                if grado.get(&clave(&p)).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                let largo = separacion(&p, &otro);
+                let mut mejor: Option<((f64, f64), f64)> = None;
+                for nudo in nudos.iter() {
+                    let (q, d) = proyectar(*nudo, p, otro);
+                    let rabillo = separacion(&p, &q);
+                    // Fuera de la recta, ya pegado, mas alla del otro extremo, o
+                    // demasiado grande para ser un rabillo.
+                    if d > tolerancia
+                        || rabillo <= tolerancia
+                        || rabillo > largo * 0.2
+                        || separacion(&q, &otro) <= tolerancia
+                    {
+                        continue;
+                    }
+                    if mejor.is_none_or(|(_, r)| rabillo < r) {
+                        mejor = Some((*nudo, rabillo));
+                    }
+                }
+                if let Some((nudo, rabillo)) = mejor {
+                    if extremo == 0 {
+                        seg.0 = nudo;
+                    } else {
+                        seg.1 = nudo;
+                    }
+                    recortados += 1;
+                    rabillo_mayor = rabillo_mayor.max(rabillo);
+                }
+            }
+        }
+    }
+    if recortados > 0 {
+        notes.push(PdfNote::TrimmedOvershoot { count: recortados, longest: rabillo_mayor });
+    }
+
+    // SOLDADURA DE ENCUENTROS. Curar el hueco mueve el extremo encima del trazo
+    // vecino, pero el ANFITRION sigue de una pieza: el extremo queda apoyado en
+    // una linea que nadie ha partido y `planar` lo rechaza por colgante. Su
+    // tolerancia es `RELATIVE_EPSILON`, 1e-12 RELATIVO, y el ruido de un dibujo
+    // real esta cinco ordenes de magnitud por encima — medido en el
+    // `dragon_drop` de Lang: 17 extremos sueltos, 16 a menos del 0,02 %. De ahi
+    // que el corte se haga AQUI, que es donde se conoce la escala del dibujo.
+    //
+    // Se parte por el extremo EXACTO, no por su proyeccion, igual que hace
+    // `planar::pair_split_points` con los T-junction y por la misma razon:
+    // reutilizar el punto que ya existe no deja deriva entre las dos mitades.
+    //
+    // Solo sueldan los extremos LIBRES. Uno que ya conecta con algo no esta
+    // colgando, y partir por el seria reinterpretar un dibujo que se entiende.
+    let mut soldados = 0usize;
+    {
+        let mut grado: std::collections::HashMap<(i64, i64), usize> =
+            std::collections::HashMap::new();
+        for (a, b, _) in segments.iter() {
+            *grado.entry((quantize(a.0), quantize(a.1))).or_default() += 1;
+            *grado.entry((quantize(b.0), quantize(b.1))).or_default() += 1;
+        }
+        let libres: Vec<(f64, f64)> = segments
+            .iter()
+            .flat_map(|(a, b, _)| [*a, *b])
+            .filter(|p| grado.get(&(quantize(p.0), quantize(p.1))).copied().unwrap_or(0) == 1)
+            .collect();
+        let mut partidos: Vec<ColoredSeg> = Vec::with_capacity(segments.len());
+        for (a, b, k) in segments.iter() {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l2 = dx * dx + dy * dy;
+            let mut cortes: Vec<(f64, (f64, f64))> = Vec::new();
+            for p in libres.iter() {
+                let (q, d) = proyectar(*p, *a, *b);
+                let lejos_de = |e: &(f64, f64)| {
+                    ((q.0 - e.0).powi(2) + (q.1 - e.1).powi(2)).sqrt() > tolerancia
+                };
+                // Fuera del alcance, o cayendo en una PUNTA del anfitrion: en la
+                // punta no hay nada que partir, y ese caso lo cierra el curado
+                // pegando los dos extremos.
+                if d > tolerancia || !lejos_de(a) || !lejos_de(b) || l2 <= 0.0 {
+                    continue;
+                }
+                cortes.push((((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, *p));
+            }
+            if cortes.is_empty() {
+                partidos.push((*a, *b, *k));
+                continue;
+            }
+            cortes.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mut cadena = vec![*a];
+            for (_, p) in cortes {
+                let ultimo = *cadena.last().expect("la cadena arranca con un punto");
+                if quantize(p.0) == quantize(ultimo.0) && quantize(p.1) == quantize(ultimo.1) {
+                    continue; // dos extremos libres en el mismo sitio: un solo corte
+                }
+                cadena.push(p);
+            }
+            cadena.push(*b);
+            soldados += cadena.len() - 2;
+            for tramo in cadena.windows(2) {
+                partidos.push((tramo[0], tramo[1], *k));
+            }
+        }
+        segments = partidos;
+    }
+    if soldados > 0 {
+        notes.push(PdfNote::WeldedTJunction { count: soldados });
+    }
+
+    // FASE 4: LOS VERTICES, ENTRE SI Y CONTRA LOS TRAZOS. Todo lo anterior cura
+    // extremos SUELTOS (grado 1). Pero un vertice de grado >= 2 tambien puede
+    // quedar a un pelo de otro vertice, o de un trazo al que no toca, y entonces
+    // no hay extremo que curar: son dos rasgos que el autor dibujo como UNO.
+    // `planarize` los acaba separando en microtramos (en el `dragon_drop` de Lang
+    // son 137 pliegues de menos de 0,01) y cada uno deja un vertice de grado 2 en
+    // angulo, que no tiene recta alrededor de la que girar: bloquea el plegado.
+    let (fusionados, mayor_fusion, partidos_cerca, mayor_partido) =
+        curar_vertices_cercanos(&mut segments, escala * TOLERANCIA_VERTICES, paso);
+    if fusionados > 0 {
+        notes.push(PdfNote::MergedNearbyVertices { count: fusionados, longest: mayor_fusion });
+    }
+    if partidos_cerca > 0 {
+        notes.push(PdfNote::SplitAtNearbyVertex { count: partidos_cerca, longest: mayor_partido });
+    }
+
+    // EL NEGRO CONTINUO DE DENTRO ES UNA MONTANA. Cuando el fichero usa el
+    // convenio del guion (hay valles) pero no sale ni una montana, es que sus
+    // montanas van en negro continuo — como el `dragon_drop` de Lang, que
+    // entraba con 0 montanas y 170 «bordes». Un contorno de papel son CUATRO
+    // lados: 170 no es un contorno.
+    //
+    // Se reclasifica lo que NO toca el borde de la caja. Lo que esta en el
+    // perimetro sigue siendo borde, que es lo que un contorno es por
+    // definicion: la frontera del patron.
     if !segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Mountain))
         && segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Valley))
     {
-        notes.push(PdfNote::DashConvention);
+        let (mut minx, mut maxx, mut miny, mut maxy) =
+            (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+        for (a, b, _) in segments.iter() {
+            for p in [a, b] {
+                minx = minx.min(p.0);
+                maxx = maxx.max(p.0);
+                miny = miny.min(p.1);
+                maxy = maxy.max(p.1);
+            }
+        }
+        let margen = ((maxx - minx) + (maxy - miny)) * 1e-4;
+        // Un trazo es contorno si YACE SOBRE una de las cuatro rectas del
+        // borde, no si las toca. La diferencia importa: un pliegue que cruza el
+        // papel de lado a lado toca el borde en sus DOS extremos y no por eso
+        // es un contorno.
+        let sobre_el_borde = |a: &(f64, f64), b: &(f64, f64)| {
+            let pegado =
+                |u: f64, v: f64, r: f64| (u - r).abs() <= margen && (v - r).abs() <= margen;
+            pegado(a.0, b.0, minx)
+                || pegado(a.0, b.0, maxx)
+                || pegado(a.1, b.1, miny)
+                || pegado(a.1, b.1, maxy)
+        };
+        let mut reclasificados = 0usize;
+        for (a, b, k) in segments.iter_mut() {
+            if matches!(k, CreaseAssignment::Border) && !sobre_el_borde(a, b) {
+                *k = CreaseAssignment::Mountain;
+                reclasificados += 1;
+            }
+        }
+        if reclasificados > 0 {
+            notes.push(PdfNote::SolidBlackAsMountain { count: reclasificados });
+        } else {
+            notes.push(PdfNote::DashConvention);
+        }
     }
 
     // PEGADO AL BORDE. El papel se derivara de la caja envolvente, y un extremo
@@ -616,7 +991,6 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         // contorno, como el PDF real de Lang— asi que si aqui se usara una
         // tolerancia mas fina, los extremos que mueren en el borde seguirian
         // colgando mientras los de dentro ya estarian curados.
-        let tolerancia = escala * 2e-4;
         let pegar = |v: &mut f64, lo: f64, hi: f64| {
             if (*v - lo).abs() <= tolerancia {
                 *v = lo;
@@ -653,13 +1027,546 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         creases.push(Crease { v0, v1, assignment, target_fold_angle: 0.0 });
     }
 
-    Ok(PdfOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes })
+    let cp = CreasePattern { vertices, creases, faces: Vec::new() };
+
+    // LAS AUXILIARES QUE PARTEN DE UN VERTICE BLOQUEANTE. Una linea gris no es un
+    // pliegue y no se convierte en uno. Pero medido en el `dragon_drop` de Lang,
+    // los dos vertices que aun bloquean tras el curado son de grado 3 sin par
+    // colineal y de cada uno parte una de esas lineas grises: el autor dejo ahi
+    // una referencia, y quiza un pliegue sin dibujar. Se SENALA donde, que es lo
+    // que le sirve al usuario para decidir.
+    //
+    // El criterio de bloqueo es el del motor (`rigid_blocking_vertices`), no una
+    // copia: si cambia alli, cambia aqui. Solo cuentan los vertices que no tocan
+    // el contorno, porque los del borde no son interiores.
+    if !auxiliares_segs.is_empty() {
+        let bloqueantes: Vec<(f64, f64)> = engine::bar_hinge::rigid_blocking_vertices(&cp)
+            .into_iter()
+            .filter(|&v| {
+                !cp.creases.iter().any(|c| {
+                    (c.v0 == v || c.v1 == v) && matches!(c.assignment, CreaseAssignment::Border)
+                })
+            })
+            .map(|v| (cp.vertices[v].position.x, cp.vertices[v].position.y))
+            .collect();
+        let alcance = escala * TOLERANCIA_VERTICES;
+        let mut posiciones: Vec<(f64, f64)> = Vec::new();
+        for b in bloqueantes.iter() {
+            let toca = auxiliares_segs.iter().any(|(p, q)| {
+                [p, q].iter().any(|e| ((e.0 - b.0).powi(2) + (e.1 - b.1).powi(2)).sqrt() <= alcance)
+            });
+            if toca {
+                posiciones.push(*b);
+            }
+        }
+        if !posiciones.is_empty() {
+            notes.push(PdfNote::AuxiliaryAtBlockingVertex { positions: posiciones });
+        }
+    }
+
+    Ok(PdfOutcome { cp, notes })
+}
+
+/// Tolerancia RELATIVA (al lado mayor del dibujo) con la que se unen vertices
+/// cercanos: 5e-4.
+///
+/// MEDIDA en el `dragon_drop` de Lang (escala 371, paso de rejilla 16,97), sobre
+/// el dibujo ya curado de extremos y ANTES de unir nada. Las distancias de un
+/// vertice de grado >= 2 a lo mas cercano que no toca son:
+///
+/// - vertice a vertice: 0,016 (cuatro pares), y despues 0,485, 0,526 y 0,88;
+/// - vertice a interior de trazo: una nube continua de 0,001 a 0,065 (unas 120
+///   medidas) y despues un SALTO limpio hasta 0,338, 0,348, 0,485, 0,526 y 0,79.
+///
+/// Hay dos poblaciones: el ruido de dibujo llega hasta 0,065 y lo siguiente que
+/// existe esta a 0,338, cinco veces mas lejos. 5e-4 son 0,185: 2,8 veces el
+/// ruido mayor y 1,8 por debajo del primer rasgo que no lo es, en mitad del
+/// hueco. Es el 1,1 % del paso de rejilla (16,97), asi que no funde lineas de
+/// rejilla vecinas.
+///
+/// Barrido del resultado completo (planarizado) en bloqueantes: con 2e-4
+/// (0,074), 5e-4 y 1e-3 salen 6, los tres iguales — 0,074 ya cubre todo el
+/// ruido. Subir a 1,6e-3 (0,6) da 4 y a 3,5e-3 (1,3) da 2, pero lo que se
+/// consigue es fundir 0,485-0,88 de distancia, que ya es rasgo y no ruido; y 1,3
+/// es el 7,7 % del paso de rejilla. Esos bloqueantes se quedan para el usuario.
+const TOLERANCIA_VERTICES: f64 = 5e-4;
+
+/// Funde vertices de grado >= 2 que estan a <= `tau` uno de otro y parte los
+/// trazos sobre cuyo interior cae un vertice a <= `tau` sin tocarlo.
+///
+/// Devuelve `(fusionados, mayor desplazamiento al fundir, partidos, mayor
+/// desplazamiento al partir)`.
+fn curar_vertices_cercanos(
+    segments: &mut Vec<ColoredSeg>,
+    tau: f64,
+    paso: f64,
+) -> (usize, f64, usize, f64) {
+    let clave = |p: &(f64, f64)| ((p.0 / paso).round() as i64, (p.1 / paso).round() as i64);
+    let dist = |p: &(f64, f64), q: &(f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+    let grados = |segs: &[ColoredSeg]| {
+        let mut g: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
+        for (a, b, _) in segs {
+            *g.entry(clave(a)).or_default() += 1;
+            *g.entry(clave(b)).or_default() += 1;
+        }
+        g
+    };
+
+    // FUSION. El representante de un grupo es el vertice de MAYOR grado (el que
+    // ya esta bien conectado es el que menos se mueve) y, a igualdad, el primero
+    // en orden lexicografico: el resultado no puede depender del orden de los
+    // trazos en el fichero. Se agrupa contra el REPRESENTANTE, no en cadena: una
+    // fila de vertices a tau de su vecino no puede arrastrarse entera.
+    let mut fusionados = 0usize;
+    let mut mayor_fusion = 0.0f64;
+    {
+        let grado = grados(segments);
+        let mut puntos: Vec<(f64, f64)> = segments.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+        puntos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        puntos.dedup_by(|p, q| clave(p) == clave(q));
+        let g = |p: &(f64, f64)| grado.get(&clave(p)).copied().unwrap_or(0);
+        let mut nudos: Vec<(f64, f64)> = puntos.into_iter().filter(|p| g(p) >= 2).collect();
+        nudos.sort_by(|p, q| g(q).cmp(&g(p)).then(p.0.total_cmp(&q.0)).then(p.1.total_cmp(&q.1)));
+        let mut destino: std::collections::HashMap<(i64, i64), (f64, f64)> =
+            std::collections::HashMap::new();
+        let mut absorbido = vec![false; nudos.len()];
+        for i in 0..nudos.len() {
+            if absorbido[i] {
+                continue;
+            }
+            for j in (i + 1)..nudos.len() {
+                if !absorbido[j] && dist(&nudos[i], &nudos[j]) <= tau {
+                    absorbido[j] = true;
+                    destino.insert(clave(&nudos[j]), nudos[i]);
+                    fusionados += 1;
+                    mayor_fusion = mayor_fusion.max(dist(&nudos[i], &nudos[j]));
+                }
+            }
+        }
+        if !destino.is_empty() {
+            for (a, b, _) in segments.iter_mut() {
+                for p in [&mut *a, &mut *b] {
+                    if let Some(q) = destino.get(&clave(p)) {
+                        *p = *q;
+                    }
+                }
+            }
+            // Los trazos que se quedaron en un punto, y los que ahora coinciden
+            // con otro, sobran: aguas abajo el duplicado hace PANICAR a
+            // `editor_core::import`.
+            let mut vistos: std::collections::HashSet<((i64, i64), (i64, i64))> =
+                std::collections::HashSet::new();
+            segments.retain(|(a, b, _)| {
+                let (mut p, mut q) = (clave(a), clave(b));
+                if p == q {
+                    return false;
+                }
+                if q < p {
+                    std::mem::swap(&mut p, &mut q);
+                }
+                vistos.insert((p, q))
+            });
+        }
+    }
+
+    // PARTIDO. Un vertice que cae a <= tau del INTERIOR de un trazo que no toca
+    // lo parte, igual que hace la soldadura con los extremos libres, y por la
+    // misma razon: se parte por el vertice EXACTO, no por su proyeccion.
+    let mut partidos = 0usize;
+    let mut mayor_partido = 0.0f64;
+    {
+        let grado = grados(segments);
+        let mut nudos: Vec<(f64, f64)> = segments
+            .iter()
+            .flat_map(|(a, b, _)| [*a, *b])
+            .filter(|p| grado.get(&clave(p)).copied().unwrap_or(0) >= 2)
+            .collect();
+        nudos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
+        nudos.dedup_by(|p, q| clave(p) == clave(q));
+        let mut resultado: Vec<ColoredSeg> = Vec::with_capacity(segments.len());
+        for (a, b, k) in segments.iter() {
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l2 = dx * dx + dy * dy;
+            let mut cortes: Vec<(f64, (f64, f64), f64)> = Vec::new();
+            for p in nudos.iter() {
+                let (q, d) = proyectar(*p, *a, *b);
+                if l2 <= 0.0 || d > tau || dist(&q, a) <= tau || dist(&q, b) <= tau {
+                    continue;
+                }
+                cortes.push((((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, *p, d));
+            }
+            if cortes.is_empty() {
+                resultado.push((*a, *b, *k));
+                continue;
+            }
+            cortes.sort_by(|x, y| x.0.total_cmp(&y.0));
+            let mut cadena = vec![*a];
+            for (_, p, d) in cortes {
+                if clave(&p) == clave(cadena.last().expect("la cadena arranca con un punto")) {
+                    continue;
+                }
+                cadena.push(p);
+                partidos += 1;
+                mayor_partido = mayor_partido.max(d);
+            }
+            cadena.push(*b);
+            for tramo in cadena.windows(2) {
+                resultado.push((tramo[0], tramo[1], *k));
+            }
+        }
+        *segments = resultado;
+    }
+    (fusionados, mayor_fusion, partidos, mayor_partido)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use engine::cp::CreaseAssignment;
+
+    /// GARANTIZA que el color CMYK se lee. Es EL caso real, no un extra.
+    ///
+    /// MEDIDO en el `dragon_drop` de Lang: el fichero no trae NI UN color RGB
+    /// —cero `RG`, cero `G`— y pinta sus 305 tramos con el operador `K`, que es
+    /// CMYK. Sin esto, todo entra negro y la asignacion se INVENTA: el patron
+    /// llegaba con 222 «montanas» donde el fichero dice rojo 94 (montana), azul
+    /// 81 (valle), verde 55 y marron 67 (por guion) y negro 6 (contorno).
+    ///
+    /// Los colores del test son los del fichero, exactos.
+    #[test]
+    fn el_color_cmyk_del_pdf_de_lang_se_lee() {
+        // El negro va como CONTORNO CERRADO: un trazo negro suelto es una
+        // anotacion por las reglas de este importador, y con razon.
+        let contenido = concat!(
+            "0 0.87 0.83 0 K []0 d
+",
+            "10 10 m 90 90 l S
+",
+            "0.65 0.55 0 0 K
+",
+            "10 90 m 90 10 l S
+",
+            "0 0 0 1 K
+",
+            "0 0 m 100 0 l 100 100 l 0 100 l 0 0 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        let cuenta =
+            |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
+        assert_eq!(
+            cuenta(CreaseAssignment::Mountain),
+            1,
+            "el rojo CMYK (0,0.87,0.83,0) es montana"
+        );
+        assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el azul CMYK (0.65,0.55,0,0) es valle");
+        assert!(
+            (largo(&out, CreaseAssignment::Border) - 400.0).abs() < 1e-9,
+            "el negro CMYK (0,0,0,1) es el contorno del papel: perimetro 400, no {}",
+            largo(&out, CreaseAssignment::Border)
+        );
+        assert!(
+            !out.notes.iter().any(|n| matches!(n, PdfNote::SolidBlackAsMountain { .. })),
+            "con los colores leidos no hace falta adivinar nada: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que un GRIS NEUTRO es una linea AUXILIAR y no un pliegue.
+    ///
+    /// En el `dragon_drop` de Lang hay dos tramos en gris al 50 % (`0 0 0 0.5 K`)
+    /// entre 305. No son pliegues: son referencias de construccion. Colarlos como
+    /// montana mete en el patron dos pliegues que el autor no dibujo, y eso
+    /// cambia lo que el motor pliega.
+    #[test]
+    fn el_gris_neutro_es_auxiliar_y_no_pliega() {
+        let contenido = concat!(
+            "0 0.87 0.83 0 K []0 d
+",
+            "0 0 m 100 0 l S
+",
+            "0 0 0 0.5 K
+",
+            "0 10 m 100 10 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        assert_eq!(out.cp.creases.len(), 1, "solo el rojo es pliegue");
+        assert!(
+            out.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryIgnored { count: 1 })),
+            "y se dice que se ignoro una auxiliar: {:?}",
+            out.notes
+        );
+    }
+
+    /// Longitud total de los trazos de una clase. Contar TRAZOS no vale como
+    /// invariante: la soldadura parte un lado del contorno en dos cuando un
+    /// pliegue muere sobre el, y el contorno sigue siendo el mismo cuadrado. La
+    /// longitud no cambia; el numero de trazos si.
+    fn largo(out: &PdfOutcome, clase: CreaseAssignment) -> f64 {
+        out.cp
+            .creases
+            .iter()
+            .filter(|c| c.assignment == clase)
+            .map(|c| {
+                let (p, q) = (out.cp.vertices[c.v0].position, out.cp.vertices[c.v1].position);
+                ((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt()
+            })
+            .sum()
+    }
+
+    /// GARANTIZA que un trazo que se PASA de largo se recorta hasta el vertice
+    /// por el que pasa.
+    ///
+    /// EL CASO REAL, el ultimo extremo suelto del `dragon_drop` de Lang: un valle
+    /// dibujado 0,526 mas largo de lo debido, que atraviesa un nudo de cuatro
+    /// montanas y asoma por el otro lado. El rabillo que asoma no toca nada, y
+    /// `planar` lo rechaza — con razon: un pliegue que muere en papel virgen no
+    /// pliega. Recortarlo es la unica lectura que respeta el dibujo.
+    ///
+    /// La distancia del nudo a la recta del valle es 0,0075; el rabillo, 0,526.
+    /// Por eso el criterio NO es que la punta este cerca del nudo, sino que el
+    /// TRAZO pase por el y lo que asoma sea un rabillo.
+    #[test]
+    fn un_trazo_que_se_pasa_de_largo_se_recorta_en_el_nudo() {
+        // Dos montanas que mueren en (50,50) y un valle que pasa por ahi y asoma
+        // 1 por arriba: un rabillo del 2,4 % de su largo.
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d
+",
+            "0 0 m 50 50 l S
+",
+            "100 0 m 50 50 l S
+",
+            "0 0 1 RG
+",
+            "50 51 m 50 10 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        assert_eq!(out.cp.creases.len(), 3, "siguen siendo tres trazos");
+        assert_eq!(out.cp.vertices.len(), 4, "el rabillo desaparece: no hay quinto vertice");
+        let mut grado = vec![0usize; out.cp.vertices.len()];
+        for c in out.cp.creases.iter() {
+            grado[c.v0] += 1;
+            grado[c.v1] += 1;
+        }
+        assert!(grado.contains(&3), "el nudo pasa a grado 3: {grado:?}");
+    }
+
+    /// GARANTIZA que recortar es para RABILLOS: media linea no se borra.
+    ///
+    /// Es la mitad negativa de la regla anterior, y la que impide que «que
+    /// pliegue» se consiga a base de tirar geometria. Aqui lo que asoma es el
+    /// 43 % del trazo: eso no es un rabillo de dibujo, es un pliegue que el
+    /// autor dibujo y que el editor tendra que arreglar a mano.
+    #[test]
+    fn media_linea_no_es_un_rabillo_y_no_se_recorta() {
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d
+",
+            "0 0 m 50 50 l S
+",
+            "100 0 m 50 50 l S
+",
+            "0 0 1 RG
+",
+            "50 80 m 50 10 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        assert_eq!(out.cp.vertices.len(), 5, "el trazo se queda entero, con su extremo suelto");
+    }
+
+    /// GARANTIZA que dos extremos sueltos a un pelo uno del otro se juntan en UN
+    /// punto, no se cruzan.
+    ///
+    /// EL FALLO QUE CIERRA, medido en el `dragon_drop` de Lang: una recta a 45°
+    /// dibujada en dos tramos, montana arriba y valle abajo, con 0,067 de salto
+    /// entre ellos. Cada extremo se proyectaba sobre la RECTA DEL OTRO —son
+    /// paralelas— y acababan igual de separados que al empezar, solo que
+    /// cruzados. La causa: medir contra una copia y mover LOS DOS a la vez.
+    ///
+    /// Por eso los extremos se juntan ENTRE SI antes de proyectar sobre trazos.
+    #[test]
+    fn dos_extremos_sueltos_se_juntan_en_uno_y_no_se_cruzan() {
+        // Dos tramos PARALELOS a 45°, con un salto de 0,01 entre el final del
+        // primero y el arranque del segundo (la escala es 100: tolerancia 0,02).
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d
+",
+            "0 0 m 50 50 l S
+",
+            "0 0 1 RG
+",
+            "50.01 50 m 100.01 100 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        assert_eq!(out.cp.creases.len(), 2, "siguen siendo dos tramos");
+        assert_eq!(
+            out.cp.vertices.len(),
+            3,
+            "tres vertices: el encuentro es UNO, no dos que se rozan"
+        );
+        let mut grado = vec![0usize; out.cp.vertices.len()];
+        for c in out.cp.creases.iter() {
+            grado[c.v0] += 1;
+            grado[c.v1] += 1;
+        }
+        assert!(grado.contains(&2), "el encuentro tiene grado 2: {grado:?}");
+    }
+
+    /// GARANTIZA que un extremo que muere SOBRE otro trazo lo PARTE.
+    ///
+    /// Curar el hueco no basta. Mover el extremo encima del anfitrion lo deja
+    /// apoyado en un trazo que NADIE ha partido, y ahi se queda colgando: en un
+    /// PDF los cruces no son vertices, y `engine::planar` solo resuelve el
+    /// encuentro si cae dentro de `RELATIVE_EPSILON` (1e-12 relativo), cinco
+    /// ordenes de magnitud por debajo del ruido de un dibujo real.
+    ///
+    /// Medido en el `dragon_drop` de Lang: 17 extremos sueltos por dentro, 16 de
+    /// ellos a menos del 0,02 % de la escala. Eran encuentros sin partir.
+    #[test]
+    fn un_extremo_que_muere_sobre_un_trazo_lo_parte() {
+        // Una horizontal larga y una vertical que muere en su mitad, con un
+        // microhueco de dibujo (0,01 sobre una escala de 100).
+        let contenido = concat!("1 0 0 RG [] 0 d\n", "0 0 m 100 0 l S\n", "50 0.01 m 50 100 l S\n");
+        let pdf = format!(
+            "%PDF-1.3\n<< /Length {} >>\nstream\n{}\nendstream\n",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+
+        assert_eq!(out.cp.creases.len(), 3, "el anfitrion se parte en el punto de encuentro");
+        let mut grado = vec![0usize; out.cp.vertices.len()];
+        for c in out.cp.creases.iter() {
+            grado[c.v0] += 1;
+            grado[c.v1] += 1;
+        }
+        assert!(
+            grado.contains(&3),
+            "el encuentro es un vertice de grado 3, no dos trazos que se rozan: {grado:?}"
+        );
+        assert_eq!(out.cp.vertices.len(), 4, "cuatro vertices: tres puntas y el encuentro");
+    }
+
+    /// GARANTIZA que la soldadura NO inventa uniones: un extremo que muere LEJOS
+    /// de todo sigue colgando, y el anfitrion sigue entero.
+    ///
+    /// Es la mitad negativa de la regla anterior. Sin ella, subir la tolerancia
+    /// hasta que «todo pliegue» pasaria inadvertido, y soldar un hueco real es
+    /// inventar un pliegue que el autor no dibujo.
+    #[test]
+    fn un_hueco_de_verdad_no_se_suelda() {
+        // La vertical se queda a 5 de la horizontal: un 5 % de la escala.
+        let contenido = concat!("1 0 0 RG [] 0 d\n", "0 0 m 100 0 l S\n", "50 5 m 50 100 l S\n");
+        let pdf = format!(
+            "%PDF-1.3\n<< /Length {} >>\nstream\n{}\nendstream\n",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        assert_eq!(out.cp.creases.len(), 2, "no hay nada que partir: el hueco es real");
+    }
+
+    /// GARANTIZA que el negro CONTINUO del interior es una MONTANA, no un
+    /// borde.
+    ///
+    /// Medido sobre el `dragon_drop` de Lang: usa negro continuo para las
+    /// montanas y negro discontinuo para los valles, y entraba con 0 montanas
+    /// y 170 «bordes». Un contorno de papel son CUATRO lados; 170 no es un
+    /// contorno. Lo que esta dentro del papel y va continuo es una montana.
+    #[test]
+    fn el_negro_continuo_de_dentro_es_montana_no_borde() {
+        let contenido = concat!(
+            "0 0 0 RG [] 0 d
+",
+            "0 0 m 100 0 l 100 100 l 0 100 l 0 0 l S
+",
+            "30 0 m 30 100 l S
+",
+            "0 0 0 RG [2 2] 0 d
+",
+            "70 0 m 70 100 l S
+",
+        );
+        let pdf = format!(
+            "%PDF-1.3
+<< /Length {} >>
+stream
+{}
+endstream
+",
+            contenido.len(),
+            contenido
+        );
+        let out = parse_pdf(pdf.as_bytes()).expect("importa");
+        let cuenta =
+            |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
+        assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el discontinuo es valle");
+        assert_eq!(
+            cuenta(CreaseAssignment::Mountain),
+            1,
+            "el continuo de DENTRO es montana, no borde"
+        );
+        assert!(
+            (largo(&out, CreaseAssignment::Border) - 400.0).abs() < 1e-9,
+            "el borde sigue siendo el contorno del cuadrado: perimetro 400, no {}",
+            largo(&out, CreaseAssignment::Border)
+        );
+    }
 
     /// GARANTIZA que una ANOTACION suelta no se cuela como borde del papel.
     ///
@@ -705,11 +1612,231 @@ endstream
             min_y >= -0.001,
             "la firma suelta a y=-20 debe podarse; el papel empieza en 0: {min_y}"
         );
-        assert_eq!(
-            out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).count(),
-            4,
-            "sobreviven los cuatro lados del cuadrado, nada mas"
+        assert!(
+            (largo(&out, CreaseAssignment::Border) - 400.0).abs() < 1e-9,
+            "sobrevive el cuadrado y nada mas: perimetro 400, no {}",
+            largo(&out, CreaseAssignment::Border)
         );
+    }
+
+    /// PDF minimo con un content stream: lo que usan los tests de curado.
+    fn pdf_de(contenido: &str) -> Vec<u8> {
+        format!("%PDF-1.3\n<< /Length {} >>\nstream\n{}\nendstream\n", contenido.len(), contenido)
+            .into_bytes()
+    }
+
+    /// Grado de cada vertice del resultado.
+    fn grados(out: &PdfOutcome) -> Vec<usize> {
+        let mut grado = vec![0usize; out.cp.vertices.len()];
+        for c in out.cp.creases.iter() {
+            grado[c.v0] += 1;
+            grado[c.v1] += 1;
+        }
+        grado
+    }
+
+    /// GARANTIZA que un vertice de grado 2 que cae a un pelo de un trazo SIN
+    /// tocarlo PARTE ese trazo.
+    ///
+    /// EL CASO REAL del `dragon_drop` de Lang: 137 pliegues de menos de 0,01 los
+    /// crea la planarizacion cuando un vertice cae a <= 0,075 de otro trazo sin
+    /// tocarlo. El curado de extremos solo mira los de grado 1, y estos tienen
+    /// grado 2: dos pliegues en V que no se enganchan al anfitrion.
+    #[test]
+    fn un_vertice_que_cae_a_un_pelo_de_un_trazo_lo_parte() {
+        // Anfitrion horizontal y una V cuyo vertice queda 0,03 por encima, sin
+        // tocarlo (escala 100).
+        let contenido =
+            concat!("1 0 0 RG [] 0 d\n", "0 0 m 100 0 l S\n", "0 50 m 50 0.03 l 100 50 l S\n",);
+        let out = parse_pdf(&pdf_de(contenido)).expect("importa");
+        assert_eq!(out.cp.creases.len(), 4, "el anfitrion se parte en el vertice: 2 + 2");
+        assert!(grados(&out).contains(&4), "el vertice es de grado 4: {:?}", grados(&out));
+        assert!(
+            out.notes.iter().any(|n| matches!(
+                n,
+                PdfNote::SplitAtNearbyVertex { count: 1, longest } if (*longest - 0.03).abs() < 1e-9
+            )),
+            "y se dice cuantos y cuanto se movio: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que dos vertices de grado 2 a un pelo uno del otro se FUNDEN.
+    #[test]
+    fn dos_vertices_de_grado_dos_a_un_pelo_se_funden() {
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d\n",
+            "0 0 m 50 50 l 100 0 l S\n",
+            "0 100 m 50.03 50 l 100 100 l S\n",
+        );
+        let out = parse_pdf(&pdf_de(contenido)).expect("importa");
+        assert_eq!(out.cp.creases.len(), 4, "siguen siendo cuatro trazos");
+        assert_eq!(out.cp.vertices.len(), 5, "cuatro puntas y UN centro, no dos que se rozan");
+        assert!(grados(&out).contains(&4), "el centro es de grado 4: {:?}", grados(&out));
+        assert!(
+            out.notes.iter().any(|n| matches!(
+                n,
+                PdfNote::MergedNearbyVertices { count: 1, longest } if (*longest - 0.03).abs() < 1e-9
+            )),
+            "se dice cuantos y el mayor desplazamiento: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que la tolerancia es RELATIVA al dibujo: el mismo patron diez
+    /// veces mayor (y su imprecision tambien) se cura igual, y uno diez veces
+    /// menor, con el mismo salto proporcional, tambien.
+    #[test]
+    fn la_tolerancia_de_vertices_es_relativa_al_dibujo() {
+        for k in [0.1f64, 10.0] {
+            let contenido = format!(
+                "1 0 0 RG [] 0 d\n0 0 m {} 0 l S\n0 {} m {} {} l {} {} l S\n",
+                100.0 * k,
+                50.0 * k,
+                50.0 * k,
+                0.03 * k,
+                100.0 * k,
+                50.0 * k
+            );
+            let out = parse_pdf(&pdf_de(&contenido)).expect("importa");
+            assert_eq!(out.cp.creases.len(), 4, "escala {k}: el anfitrion se parte");
+        }
+    }
+
+    /// GARANTIZA que un vertice LEJANO (3 % del dibujo) queda intacto: dos
+    /// rasgos distintos no se funden ni se parten.
+    #[test]
+    fn un_vertice_lejano_queda_intacto() {
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d\n",
+            "0 0 m 50 50 l 100 0 l S\n",
+            "0 100 m 50 53 l 100 100 l S\n",
+        );
+        let out = parse_pdf(&pdf_de(contenido)).expect("importa");
+        assert_eq!(out.cp.vertices.len(), 6, "dos centros distintos: 4 puntas + 2");
+        assert_eq!(out.cp.creases.len(), 4);
+        assert!(
+            !out.notes.iter().any(|n| matches!(
+                n,
+                PdfNote::MergedNearbyVertices { .. } | PdfNote::SplitAtNearbyVertex { .. }
+            )),
+            "no hay nada que decir: {:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que un rasgo REAL a distancia mayor que la tolerancia no se
+    /// toca: un vertice a 2 % del dibujo de un trazo es un rasgo del patron, y
+    /// unirlo es inventar un pliegue.
+    #[test]
+    fn un_rasgo_real_a_mas_de_la_tolerancia_no_se_une() {
+        let contenido =
+            concat!("1 0 0 RG [] 0 d\n", "0 0 m 100 0 l S\n", "0 50 m 50 2 l 100 50 l S\n",);
+        let out = parse_pdf(&pdf_de(contenido)).expect("importa");
+        assert_eq!(out.cp.creases.len(), 3, "el anfitrion sigue entero");
+        assert!(
+            !out.notes.iter().any(|n| matches!(n, PdfNote::SplitAtNearbyVertex { .. })),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que una auxiliar GRIS que parte de un vertice bloqueante no se
+    /// convierte en pliegue, pero se DICE donde esta.
+    ///
+    /// EL CASO REAL: los dos ultimos bloqueantes del `dragon_drop` son vertices de
+    /// grado 3 sin par colineal de los que parte una linea gris de construccion.
+    /// Anadirla como valle los desbloquea, pero es inventar un pliegue que el
+    /// autor marco como referencia: se avisa y que decida el usuario.
+    #[test]
+    fn una_auxiliar_gris_en_un_vertice_bloqueante_se_senala_y_no_se_pliega() {
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d\n",
+            "0 0 m 50 50 l S\n",
+            "100 10 m 50 50 l S\n",
+            "40 100 m 50 50 l S\n",
+            "0 0 0 0.5 K\n",
+            "50 50 m 50 0 l S\n",
+        );
+        let out = parse_pdf(&pdf_de(contenido)).expect("importa");
+        assert_eq!(out.cp.creases.len(), 3, "la auxiliar NO es pliegue");
+        let posiciones = out.notes.iter().find_map(|n| match n {
+            PdfNote::AuxiliaryAtBlockingVertex { positions } => Some(positions.clone()),
+            _ => None,
+        });
+        let posiciones = posiciones.expect("se avisa de la auxiliar en el vertice bloqueante");
+        assert_eq!(posiciones.len(), 1);
+        assert!((posiciones[0].0 - 50.0).abs() < 1e-6 && (posiciones[0].1 - 50.0).abs() < 1e-6);
+    }
+
+    /// Y la mitad negativa: en una T (par colineal) no bloquea nada, asi que no
+    /// hay nada que senalar.
+    #[test]
+    fn una_auxiliar_en_un_vertice_que_no_bloquea_no_se_senala() {
+        let contenido = concat!(
+            "1 0 0 RG [] 0 d\n",
+            "0 50 m 100 50 l S\n",
+            "50 50 m 50 100 l S\n",
+            "0 0 0 0.5 K\n",
+            "50 50 m 50 0 l S\n",
+        );
+        let out = parse_pdf(&pdf_de(contenido)).expect("importa");
+        assert!(
+            !out.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryAtBlockingVertex { .. })),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    /// El PDF REAL de Lang, medido de extremo a extremo (planarizado y todo). Es
+    /// `#[ignore]` porque el fichero es del usuario y no vive en el repo.
+    #[test]
+    #[ignore = "necesita dragon_drop_cp.pdf en OneDrive del usuario"]
+    fn el_dragon_de_lang_queda_con_pocos_vertices_bloqueantes() {
+        let ruta =
+            std::path::Path::new("C:/Users/sergi/OneDrive/Pictures/origami/dragon_drop_cp.pdf");
+        let bytes = std::fs::read(ruta).expect("el PDF del dragon");
+        let out = parse_pdf(&bytes).expect("importa");
+        let imp = editor_core::import::document_from_crease_pattern_with(
+            &out.cp,
+            &editor_core::import::ImportOptions {
+                grid_divisions: 1,
+                paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+            },
+        )
+        .expect("documento");
+        let cp = imp.document.to_crease_pattern().expect("planariza");
+        let bloqueantes = engine::bar_hinge::rigid_blocking_vertices(&cp);
+        let micro = cp
+            .creases
+            .iter()
+            .filter(|c| {
+                let (p, q) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+                (p - q).norm() < 0.01
+            })
+            .count();
+        eprintln!(
+            "DRAGON bloqueantes={} pliegues={} micro<0.01={} notas={:?}",
+            bloqueantes.len(),
+            cp.creases.len(),
+            micro,
+            out.notes
+        );
+        // Medido: 66 antes de la fase de vertices, 6 despues. Los 6 son los dos de
+        // grado 3 con una auxiliar gris (senalados en una nota) y cuatro cuya
+        // separacion (0,485 a 0,88) ya es rasgo del dibujo y no se une.
+        assert_eq!(bloqueantes.len(), 6, "bloqueantes: {}", bloqueantes.len());
+        assert_eq!(micro, 0, "ya no quedan microtramos < 0,01");
+        assert!(
+            out.notes.iter().any(|n| matches!(
+                n,
+                PdfNote::AuxiliaryAtBlockingVertex { positions } if positions.len() == 2
+            )),
+            "las dos auxiliares grises se senalan: {:?}",
+            out.notes
+        );
+        assert!(out.notes.iter().any(|n| matches!(n, PdfNote::SplitAtNearbyVertex { .. })));
+        assert!(out.notes.iter().any(|n| matches!(n, PdfNote::MergedNearbyVertices { .. })));
     }
 
     /// GARANTIZA EL CIRCULO con el propio export: lo que escribe [`crate::pdf`]

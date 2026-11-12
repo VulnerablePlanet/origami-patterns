@@ -8,7 +8,8 @@
 //! aquí es lo que es genuinamente del CLIENT:
 //!
 //! - los helpers de LAYOUT de render (papel del engine (x, y) → plano XZ de
-//!   Bevy con y = 0, mismo convenio que `view_transition`);
+//!   Bevy con y = 0 y la y del papel hacia −Z, mismo convenio que
+//!   `view_transition`);
 //! - el [`BuildFeedback`] del último "Construir 3D" (estado de UI, no de
 //!   documento).
 //!
@@ -25,21 +26,29 @@ use editor_core::document::GuideAxis;
 // ---------------------------------------------------------------------------
 
 /// Punto de papel (coordenadas del engine) desde un impacto del rayo del
-/// cursor contra el plano y = 0 de render.
+/// cursor contra el plano y = 0 de render. Inverso exacto de
+/// [`paper_point_to_render`].
 pub fn paper_point_from_hit(hit: Vec3) -> (f64, f64) {
-    (f64::from(hit.x), f64::from(hit.z))
+    (f64::from(hit.x), -f64::from(hit.z))
 }
 
 /// Punto de papel → posición de render sobre el plano del suelo.
+///
+/// ES LA FRONTERA documento→mundo, y la y se NIEGA aquí: la cámara cenital
+/// tiene el «arriba» de pantalla en −Z, así que sin el signo la y del documento
+/// bajaba en pantalla mientras los exports y el import de PNG la tratan hacia
+/// arriba. Ninguna cámara lo arregla (un reflejo no es una rotación): tiene que
+/// ser el mapeo. Todo lo que pasa de papel a mundo pasa por aquí o por
+/// `fold_model::engine_to_render`, que comparte el convenio.
 pub fn paper_point_to_render(p: (f64, f64)) -> Vec3 {
-    Vec3::new(p.0 as f32, 0.0, p.1 as f32)
+    Vec3::new(p.0 as f32, 0.0, -p.1 as f32)
 }
 
 /// Esquinas del papel en coordenadas de render (para dibujar el contorno y
 /// encuadrar la cámara cenital del modo editor con `top_down_orbit`).
 pub fn paper_corners_layout(paper_size: f64) -> [Vec3; 4] {
-    let s = paper_size as f32;
-    [Vec3::new(0.0, 0.0, 0.0), Vec3::new(s, 0.0, 0.0), Vec3::new(s, 0.0, s), Vec3::new(0.0, 0.0, s)]
+    let s = paper_size;
+    [(0.0, 0.0), (s, 0.0), (s, s), (0.0, s)].map(paper_point_to_render)
 }
 
 /// Pares (inicio, fin) de las líneas INTERIORES de la rejilla de snap en
@@ -58,23 +67,22 @@ pub fn grid_lines_layout_extent(
     step_x: Option<f64>,
     step_y: Option<f64>,
 ) -> Vec<(Vec3, Vec3)> {
-    let (w, h) = (extent.0 as f32, extent.1 as f32);
+    let (w, h) = extent;
     let mut lines = Vec::new();
+    let segment = |a, b| (paper_point_to_render(a), paper_point_to_render(b));
     // Cada familia con SU paso: las columnas parten el ancho y las filas el alto,
     // y una puede estar activa sin la otra.
     if let Some(sx) = step_x.filter(|s| *s > 0.0) {
-        let sx = sx as f32;
         let mut x = sx;
         while x < w - sx * 0.5 {
-            lines.push((Vec3::new(x, 0.0, 0.0), Vec3::new(x, 0.0, h)));
+            lines.push(segment((x, 0.0), (x, h)));
             x += sx;
         }
     }
     if let Some(sy) = step_y.filter(|s| *s > 0.0) {
-        let sy = sy as f32;
         let mut y = sy;
         while y < h - sy * 0.5 {
-            lines.push((Vec3::new(0.0, 0.0, y), Vec3::new(w, 0.0, y)));
+            lines.push(segment((0.0, y), (w, y)));
             y += sy;
         }
     }
@@ -104,7 +112,7 @@ pub fn grid_diagonals_layout_extent(extent: (f64, f64), step: f64) -> Vec<(Vec3,
             return None;
         }
         let y = |x: f64| if sign > 0.0 { x + c } else { -x + c };
-        Some((Vec3::new(lo as f32, 0.0, y(lo) as f32), Vec3::new(hi as f32, 0.0, y(hi) as f32)))
+        Some((paper_point_to_render((lo, y(lo))), paper_point_to_render((hi, y(hi)))))
     };
     // c = m·step para cada familia (rango que cubre el rectángulo).
     let m_lo = (-w / step).floor() as i64;
@@ -150,28 +158,15 @@ pub enum BuildFeedback {
     Warning(String),
     /// El último intento construyó y cargó el documento 3D.
     Built,
+    /// Hay un intento EN VUELO: validación y trayectoria corren en segundo
+    /// plano (ver `build_task`). La barra de estado lo dice con un spinner.
+    Computing,
 }
 
 impl BuildFeedback {
     pub fn is_rejected(&self) -> bool {
         matches!(self, BuildFeedback::Rejected(_))
     }
-}
-
-/// Punto del TIRADOR DE ROTACIÓN en coordenadas de papel: la esquina superior
-/// derecha del papel, separada hacia AFUERA por la diagonal.
-///
-/// Va fuera de la hoja a propósito (no tapa el dibujo) y se separa en función de
-/// la semiextensión de la VISTA, así que conserva su tamaño aparente con
-/// cualquier zoom. Es puro: la posición solo depende del papel y del zoom.
-pub fn rotate_handle_point(
-    paper_extent: (f64, f64),
-    view_half_extent: f64,
-    gap: f64,
-) -> (f64, f64) {
-    let (w, h) = paper_extent;
-    let d = view_half_extent * gap;
-    (w + d, h + d)
 }
 
 /// ¿Un arrastre que empieza en `p` debe crear una GUÍA, y de qué eje?
@@ -201,6 +196,17 @@ pub fn guide_band_axis(
     }
 }
 
+/// ¿Cae el punto en el LIENZO, más allá del papel y de su banda de regla?
+///
+/// Ahí no empieza ningún trazo: uno empezado en mitad del lienzo se recortaba
+/// al papel y aparecía pegado a un borde, sin que nadie lo hubiera dibujado
+/// ahí. (Esta zona fue también la «manito» automática; la sustituye la
+/// herramienta Mano, ver `input_map::editor_hand_active`.)
+pub fn pointer_beyond_paper(p: (f64, f64), extent: (f64, f64), band: f64) -> bool {
+    let (w, h) = extent;
+    p.0 < -band || p.0 > w + band || p.1 < -band || p.1 > h + band
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,9 +221,10 @@ mod tests {
     fn layout_helpers_share_render_convention() {
         let corners = paper_corners_layout(2.0);
         assert!(corners.iter().all(|c| c.y == 0.0), "el papel vive en y = 0");
-        assert_eq!(corners[2], Vec3::new(2.0, 0.0, 2.0));
-        assert_eq!(paper_point_from_hit(Vec3::new(0.5, 0.0, 1.25)), (0.5, 1.25));
-        assert_eq!(paper_point_to_render((0.5, 1.25)), Vec3::new(0.5, 0.0, 1.25));
+        // La y del documento va a −Z: la cámara cenital tiene el «arriba» en −Z.
+        assert_eq!(corners[2], Vec3::new(2.0, 0.0, -2.0));
+        assert_eq!(paper_point_from_hit(Vec3::new(0.5, 0.0, -1.25)), (0.5, 1.25));
+        assert_eq!(paper_point_to_render((0.5, 1.25)), Vec3::new(0.5, 0.0, -1.25));
         // Rejilla 8×8: 7 líneas verticales + 7 horizontales, todas en y = 0.
         let grid = grid_lines_layout(2.0, 8);
         assert_eq!(grid.len(), 14);
@@ -236,7 +243,7 @@ mod tests {
             assert!(a.y == 0.0 && b.y == 0.0, "en el plano del papel");
             for p in [a, b] {
                 assert!(p.x >= -1e-4 && p.x <= 2.0 + 1e-4, "x dentro del papel: {}", p.x);
-                assert!(p.z >= -1e-4 && p.z <= 2.0 + 1e-4, "z dentro del papel: {}", p.z);
+                assert!(-p.z >= -1e-4 && -p.z <= 2.0 + 1e-4, "y dentro del papel: {}", -p.z);
             }
             let (dx, dz) = (b.x - a.x, b.z - a.z);
             assert!((dx.abs() - dz.abs()).abs() < 1e-4, "pendiente ±1 (|dx|=|dz|)");
@@ -307,5 +314,58 @@ mod tests {
         assert_eq!(guide_band_axis((-1.0, 1.0), BAND_EXT, BAND, DEAD), None, "lejos: nada");
         // Esquina diagonal: las dos bandas coinciden, el eje sería ambiguo.
         assert_eq!(guide_band_axis((-0.08, -0.08), BAND_EXT, BAND, DEAD), None);
+    }
+
+    /// GARANTIZA que el LIENZO —más allá del papel y de su banda de regla— es
+    /// zona de CÁMARA, y que el papel y la banda no lo son.
+    ///
+    /// Las tres capas tienen dueño y no se pisan: el papel es de la herramienta,
+    /// la banda es de las guías y el lienzo es de la manito. Si esta frontera se
+    /// moviera, o la manito se comería el gesto de dibujar en el borde —el más
+    /// común del origami— o las guías dejarían de poder crearse.
+    #[test]
+    fn the_canvas_beyond_the_ruler_band_is_neither_paper_nor_band() {
+        let extent = (2.0, 2.0);
+        let band = 0.16; // 8 % de 2.0, como en el editor
+
+        // Dentro del papel: de la herramienta.
+        assert!(!pointer_beyond_paper((1.0, 1.0), extent, band));
+        assert!(!pointer_beyond_paper((0.0, 0.0), extent, band), "la esquina es papel");
+        // En la banda de regla: de las guías.
+        assert!(!pointer_beyond_paper((-0.10, 1.0), extent, band));
+        assert!(!pointer_beyond_paper((1.0, 2.10), extent, band));
+        // Más allá: el lienzo, donde no empieza ningún trazo.
+        assert!(pointer_beyond_paper((-0.30, 1.0), extent, band));
+        assert!(pointer_beyond_paper((2.40, 1.0), extent, band));
+        assert!(pointer_beyond_paper((1.0, -0.30), extent, band));
+        assert!(pointer_beyond_paper((1.0, 2.40), extent, band));
+    }
+
+    /// GARANTIZA que la manito y las guías no se solapan: todo punto que crea
+    /// guía queda FUERA de la zona de cámara.
+    ///
+    /// Es la mitad que evita la regresión silenciosa — una manito demasiado
+    /// ancha se tragaría la banda y las guías dejarían de existir sin que
+    /// ningún test se quejara.
+    #[test]
+    fn the_canvas_never_overlaps_the_guide_band() {
+        let extent = (2.0, 2.0);
+        let (band, dead) = (0.12, 0.04);
+        let total = band + dead;
+        for k in 0..40 {
+            let t = k as f64 / 39.0;
+            for p in [
+                (-(dead + t * band) - 1e-9, 1.0),
+                (2.0 + dead + t * band + 1e-9, 1.0),
+                (1.0, -(dead + t * band) - 1e-9),
+            ] {
+                if guide_band_axis(p, extent, total, dead).is_some() {
+                    assert!(
+                        !pointer_beyond_paper(p, extent, total),
+                        "{p:?} crea guia Y es lienzo: las dos zonas se pisan"
+                    );
+                }
+            }
+        }
     }
 }

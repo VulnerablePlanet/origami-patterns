@@ -28,9 +28,9 @@
 //! plegado (`fold_animation::FoldAnimation`), desde 3.5 `G` dispara una
 //! petición EN VIVO de generación de candidatos al endpoint `/infer` del
 //! ai-service (`app::request_inference`) — todas elegidas precisamente por no
-//! colisionar con nada de lo anterior — y desde 4.4 `H` alterna el overlay de
-//! ayuda con el mapa completo. Desde 4.1 `E` alterna el MODO EDITOR 2D
-//! (mientras está activo, Tab se ignora) con sus teclas propias — arrastre
+//! colisionar con nada de lo anterior — y desde 4.4 `?` alterna el overlay de
+//! ayuda con el mapa completo (antes era `H`, hoy la herramienta Mano).
+//! Desde 4.1 `E` alterna el MODO EDITOR 2D (mientras está activo, Tab se ignora) con sus teclas propias — arrastre
 //! LMB dibuja, RMB borra el trazo cercano, `M`/`V` eligen la pluma
 //! montaña/valle, `C` reasigna el trazo cercano, Enter construye el 3D y
 //! Ctrl+Z/Y deshacen sobre el historial del sketch —, también elegidas por no
@@ -340,9 +340,12 @@ pub fn generate_requested(key_g_pressed: bool, already_loading: bool) -> bool {
 /// rubber-band, guías), así que no puede panear también. `Espacio` mantenido es
 /// el estándar de facto de los editores gráficos (Photoshop, Figma, Illustrator,
 /// Inkscape, Blender): mientras está pulsado el LMB panea y NINGUNA herramienta
-/// dibuja ni selecciona; al soltarlo todo vuelve a la normalidad. No es un modo
-/// pegajoso (la Fase 5.8 retiró la herramienta «mano» justo por serlo) y
-/// funciona en trackpad, donde el botón central es inalcanzable (Fase 5.0).
+/// dibuja ni selecciona; al soltarlo todo vuelve a la normalidad. Funciona en
+/// trackpad, donde el botón central es inalcanzable (Fase 5.0). Es la mano
+/// TEMPORAL; la permanente es la herramienta Mano (H), ver
+/// [`editor_hand_active`]. (La Fase 5.8 retiró una «mano» del VISOR 3D porque
+/// allí desplazaba el modelo cuando lo esperado era orbitarlo; en el editor 2D
+/// el papel es plano y desplazarlo es justo lo esperado.)
 ///
 /// UNA definición: la consultan tanto el paneo como las herramientas que ceden
 /// el botón. En el editor 2D `Espacio` NO colisiona con Plegar/Pausar, que está
@@ -379,6 +382,54 @@ pub fn history_action(
     } else {
         HistoryAction::None
     }
+}
+
+/// El cursor que pide el LIENZO del editor. Lo traduce `app::drag_cursor` al
+/// del sistema; aquí no hay tipos de Bevy, como en el resto del módulo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasCursor {
+    Default,
+    /// Mano abierta: aquí se puede arrastrar la cámara.
+    Grab,
+    /// Mano cerrada: se está arrastrando.
+    Grabbing,
+}
+
+/// El cursor del lienzo del editor, o `None` si no le toca decidir.
+///
+/// - `dragging`: se está arrastrando la cámara (paneo en curso).
+/// - `over_ui`: el puntero está sobre un panel de egui.
+/// - `hand_active`: la mano está activa ([`editor_hand_active`]).
+/// - `current_is_ours`: el cursor actual es uno de los nuestros (mano).
+///
+/// Sobre la interfaz NO se escribe un cursor que no sea nuestro: `bevy_egui`
+/// solo escribe el suyo cuando CAMBIA (el de redimensionar el borde de un panel,
+/// el de texto), así que pisarlo lo borraría para siempre. Pero la mano que
+/// traíamos del lienzo SÍ se quita: si no, se quedaba puesta sobre la barra
+/// lateral y la cabecera, anunciando un gesto que ahí no existe.
+pub fn canvas_cursor(
+    dragging: bool,
+    over_ui: bool,
+    hand_active: bool,
+    current_is_ours: bool,
+) -> Option<CanvasCursor> {
+    if dragging {
+        return Some(CanvasCursor::Grabbing);
+    }
+    if over_ui {
+        return current_is_ours.then_some(CanvasCursor::Default);
+    }
+    Some(if hand_active { CanvasCursor::Grab } else { CanvasCursor::Default })
+}
+
+/// ¿La MANO está activa? Con la herramienta Mano (H) o con Espacio mantenido.
+/// Con ella, el botón izquierdo mueve el papel desde cualquier sitio.
+///
+/// Sustituye a la manito automática fuera del papel, que cambiaba lo que hace
+/// el botón izquierdo según donde cayera el puntero —papel, banda de regla o
+/// lienzo—, con una frontera que no se ve. Ahora lo decide la herramienta.
+pub fn editor_hand_active(tool_is_hand: bool, space_pressed: bool) -> bool {
+    tool_is_hand || editor_pan_modifier(space_pressed)
 }
 
 #[cfg(test)]
@@ -789,5 +840,52 @@ mod tests {
         // Sin Ctrl, las teclas sueltas NO tocan el historial (se escriben letras).
         assert_eq!(history_action(false, false, true, true, false, false), Nada, "Z/Y sueltas");
         assert_eq!(history_action(true, false, false, false, false, false), Nada, "Ctrl solo");
+    }
+
+    /// GARANTIZA: sobre la INTERFAZ (barra lateral, cabecera) no hay manito.
+    /// El panel se dibuja encima del lienzo, y debajo el puntero cae fuera del
+    /// papel: la zona de paneo. El arrastre ya respetaba la interfaz, pero el
+    /// cursor no, y anunciaba un gesto que ahí no existe.
+    #[test]
+    fn over_the_ui_there_is_no_hand() {
+        // Veníamos del lienzo con la manito puesta: se quita.
+        assert_eq!(canvas_cursor(false, true, true, true), Some(CanvasCursor::Default));
+    }
+
+    /// GARANTIZA: sobre la interfaz, un cursor que NO es nuestro (el de
+    /// redimensionar el borde del panel, el de texto) no se toca. `bevy_egui`
+    /// solo lo escribe cuando cambia, así que pisarlo lo borraría para siempre.
+    #[test]
+    fn over_the_ui_the_ui_cursor_is_left_alone() {
+        assert_eq!(canvas_cursor(false, true, true, false), None);
+        assert_eq!(canvas_cursor(false, true, false, false), None);
+    }
+
+    /// GARANTIZA: mientras se ARRASTRA, la mano cerrada se mantiene aunque el
+    /// puntero pase por encima de un panel: el gesto sigue vivo.
+    #[test]
+    fn a_drag_in_progress_keeps_the_closed_hand_everywhere() {
+        for over_ui in [false, true] {
+            assert_eq!(canvas_cursor(true, over_ui, false, true), Some(CanvasCursor::Grabbing));
+        }
+    }
+
+    /// GARANTIZA: en el lienzo, mano abierta cuando la mano está ACTIVA
+    /// (herramienta Mano o Espacio) y cursor normal si no.
+    #[test]
+    fn on_the_canvas_the_hand_shows_when_the_hand_is_active() {
+        assert_eq!(canvas_cursor(false, false, true, false), Some(CanvasCursor::Grab));
+        assert_eq!(canvas_cursor(false, false, false, true), Some(CanvasCursor::Default));
+    }
+
+    /// GARANTIZA: la mano está activa con la HERRAMIENTA Mano (H) o con
+    /// Espacio mantenido, y con ninguna de las dos no. Sustituye a la manito
+    /// automática fuera del papel, que cambiaba lo que hace el botón izquierdo
+    /// según donde cayera el puntero, con una frontera que no se ve.
+    #[test]
+    fn the_hand_is_the_hand_tool_or_space() {
+        assert!(editor_hand_active(true, false), "herramienta Mano");
+        assert!(editor_hand_active(false, true), "Espacio mantenido");
+        assert!(!editor_hand_active(false, false), "ni una ni otra");
     }
 }

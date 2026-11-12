@@ -11,6 +11,13 @@ dist = "dist"
 release = false
 
 [watch]
+# QUÉ se vigila: el cliente Y los crates del workspace de los que depende. Por
+# defecto Trunk vigila solo la carpeta del `index.html` (`client/`), así que un
+# cambio en el motor o en un importador NO recompilaba la web: pasó con un
+# arreglo del importador de PNG (en `formats/`), que ya estaba en la rama y la
+# web seguía sirviendo el wasm de antes. Si el cliente gana una dependencia de
+# ruta nueva en su Cargo.toml, va también aquí.
+watch = [".", "../engine", "../editor-core", "../formats", "../data"]
 # No re-triggerear el build por artefactos de compilación ni por el propio
 # dist generado.
 ignore = ["../target", "dist"]

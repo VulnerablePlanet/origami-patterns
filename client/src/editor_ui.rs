@@ -61,10 +61,12 @@ use crate::app::{
     FoldModelRes, HistoryRes, OrbitRes, PaperSurface, SavedOrbitRes, SelectionRes,
     ViewTransitionRes,
 };
+use crate::build_task::{
+    BuildComputation, BuildPoll, BuildRequest, Built3dRes, EditorBuildTaskRes, PhysicsReason,
+};
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
 use crate::fold_animation::FoldAnimation;
-use crate::fold_model::FoldModel;
 use crate::gizmo_arc;
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map;
@@ -83,7 +85,7 @@ use editor_core::snapping::{self, SnapConfig, SnapKind};
 use editor_core::stage::{DesignStage, StageFlow};
 use editor_core::tree_sketch;
 use engine::planar::{PlanarError, SegmentAssignment};
-use engine::validate::{validate_crease_pattern, StageStatus, ValidationConfig, ValidationReport};
+use engine::validate::{StageStatus, ValidationReport};
 
 /// Colores del modo editor. Los trazos usan LOS MISMOS tonos montaña/valle
 /// que `fold_model::crease_base_color` (coherencia visual con la vista 2D del
@@ -105,9 +107,6 @@ const PAPER_SURFACE_DROP_RATIO: f32 = 0.004;
 /// `hoja < rejilla < pliegues` con separación suficiente a cualquier tamaño.
 const GRID_DEPTH_RATIO: f32 = 0.002;
 
-/// Radio de agarre del tirador de rotación, en PÍXELES: así se agarra igual de
-/// fácil con cualquier zoom.
-const ROTATE_HANDLE_PX: f32 = 18.0;
 /// Tolerancia (fracción del lado) para considerar que un trazo yace SOBRE el
 /// borde del papel y por tanto no es un pliegue.
 const BORDER_OVERLAP_RATIO: f64 = 1e-6;
@@ -116,10 +115,6 @@ const BORDER_OVERLAP_RATIO: f64 = 1e-6;
 /// entera ya no hay ningún tope del que alejarse; se conserva porque una vista
 /// en escorzo sigue siendo la que mejor lee un papel doblado.
 const DEFAULT_FOLDED_PITCH: f32 = -0.6;
-/// Separación del tirador respecto a la esquina del papel, como fracción de la
-/// semiextensión de la vista (fuera de la hoja, para no tapar el dibujo).
-/// Color del tirador de rotación (cian, como el indicador de snap).
-const ROTATE_HANDLE_COLOR: Color = Color::srgb(0.25, 0.75, 0.85);
 
 const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.88, 0.88, 0.90);
 const GRID_COLOR: Color = Color::srgb(0.22, 0.22, 0.25);
@@ -273,10 +268,19 @@ pub enum EditorTool {
     Draw,
     Select,
     Axiom,
+    /// MANO: el botón izquierdo mueve el papel. Ver `input_map::editor_hand_active`.
+    Hand,
 }
 
 #[derive(Resource, Default)]
 pub struct EditorToolRes(pub EditorTool);
+
+/// ¿Pasar a `new` vacía la selección? Lista EXPLÍCITA de las herramientas que
+/// crean geometría. No es «cualquier cambio»: las de navegación (la Mano) y
+/// Seleccionar la conservan.
+fn tool_clears_selection(new: EditorTool) -> bool {
+    matches!(new, EditorTool::Draw | EditorTool::Axiom)
+}
 
 /// Radio de PICK de un nodo del árbol, en fracción del lado del papel: el mismo
 /// criterio proporcional que el resto del editor, para que el agarre no cambie
@@ -392,6 +396,9 @@ pub struct EditorContextMenuRes(pub Option<(f32, f32)>);
 /// es por vértice (click en el diálogo → foco en el lienzo).
 #[derive(Debug, Clone)]
 pub struct RejectionInfo {
+    /// `true` si es el detalle de un AVISO (el plegado salió adelante) y no de
+    /// un rechazo: solo cambia el título del diálogo.
+    pub warning: bool,
     pub summary: String,
     /// (descripción, posición de papel si aplica).
     pub items: Vec<(String, Option<(f64, f64)>)>,
@@ -420,15 +427,6 @@ pub struct GuideDrag {
 #[derive(Resource, Default)]
 pub struct EditorGuideGestureRes(pub Option<GuideDrag>);
 
-/// Arrastre del TIRADOR DE ROTACIÓN del papel (esquina). Guarda el ángulo de
-/// pantalla con el que se agarró y la rotación que la vista tenía entonces, para
-/// que el papel siga al cursor sin saltos.
-#[derive(Debug, Clone, Copy)]
-pub struct RotateDrag {
-    pub grab_angle: f32,
-    pub start_rotation: f64,
-}
-
 /// Salida del intento de construir: qué contar al usuario y si hay que delegar
 /// en la física. Agrupados en un `SystemParam` porque `editor_build` tocaba el
 /// TOPE DE 16 parámetros de Bevy (misma solución que `SelectToolState` en 6.4).
@@ -436,8 +434,76 @@ pub struct RotateDrag {
 pub struct BuildOutcome<'w> {
     pub feedback: ResMut<'w, EditorFeedbackRes>,
     pub rejection: ResMut<'w, EditorRejectionRes>,
-    pub pending_physics: ResMut<'w, PendingPhysicsFoldRes>,
     pub stage: ResMut<'w, EditorStageRes>,
+    /// Origen del 3D en memoria (ver [`Built3dRes`]).
+    pub built: ResMut<'w, Built3dRes>,
+    pub transition: ResMut<'w, ViewTransitionRes>,
+    pub draw_gesture: ResMut<'w, EditorGestureRes>,
+}
+
+/// Sale del editor hacia el visor 3D: el MISMO camino para una construcción
+/// recién terminada y para un 3D reutilizado (mismo escenario, mismo gesto).
+fn leave_editor_for_viewer(
+    stage: &mut EditorStageRes,
+    draw_gesture: &mut EditorGestureRes,
+    transition: &mut ViewTransitionRes,
+) {
+    stage.0.to_viewer();
+    draw_gesture.0 = None;
+    if transition.0.target() == ViewMode::TwoD {
+        transition.0.toggle();
+    }
+}
+
+/// Lleva al editor 2D (fase Patrón) desde donde se esté: el MISMO camino para
+/// «Editar patrón actual» y para todo lo que TRAE un patrón nuevo al editor
+/// (importar, abrir proyecto). Si se estaba en el visor 3D, lanza la transición
+/// hacia 2D; si ya se estaba en 2D, la deja quieta (no hay viaje que hacer).
+pub(crate) fn enter_pattern_editor(stage: &mut EditorStageRes, transition: &mut ViewTransitionRes) {
+    stage.0.go(DesignStage::Pattern);
+    if transition.0.target() == ViewMode::ThreeD {
+        transition.0.toggle();
+    }
+}
+
+/// Si el 3D en memoria es EXACTAMENTE lo que produciría construir `document`
+/// con `request`, sale al visor sin recalcular y devuelve `true`.
+///
+/// Conserva el plegado, el recorrido precalculado y el afinado que ya costaron
+/// segundos (ver [`Built3dRes`]). El encuadre de cámara no se toca: al entrar al
+/// editor `view_toggle` guardó la órbita del 3D y al volver la restaura.
+fn reuse_built(out: &mut BuildOutcome, document: &EditorDocument, request: BuildRequest) -> bool {
+    reuse_built_parts(
+        &out.built,
+        document,
+        request,
+        &mut out.feedback,
+        &mut out.rejection,
+        &mut out.stage,
+        &mut out.draw_gesture,
+        &mut out.transition,
+    )
+}
+
+/// El núcleo de [`reuse_built`] sobre recursos sueltos (así se prueba sin Bevy).
+#[allow(clippy::too_many_arguments)]
+fn reuse_built_parts(
+    built: &Built3dRes,
+    document: &EditorDocument,
+    request: BuildRequest,
+    feedback: &mut EditorFeedbackRes,
+    rejection: &mut EditorRejectionRes,
+    stage: &mut EditorStageRes,
+    draw_gesture: &mut EditorGestureRes,
+    transition: &mut ViewTransitionRes,
+) -> bool {
+    let Some(shown) = built.reusable(document, request) else {
+        return false;
+    };
+    feedback.0 = shown.clone();
+    rejection.0 = None;
+    leave_editor_for_viewer(stage, draw_gesture, transition);
+    true
 }
 
 /// Estado de las herramientas CON PANEL PROPIO (axiomas, árbol) más las
@@ -450,18 +516,8 @@ pub struct EditorToolPanels<'w> {
     pub tree: ResMut<'w, EditorTreeRes>,
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
+    pub view: ResMut<'w, EditorViewRes>,
 }
-
-/// «`Enter` no pudo plegar rígido; hazlo por física». Es un recurso y no un
-/// `UiActionMsg` porque un mismo system no puede leer y escribir el mismo tipo
-/// de mensaje en Bevy (accesos en conflicto), y `editor_build` ya lee acciones.
-#[derive(Resource, Default)]
-pub struct PendingPhysicsFoldRes(pub bool);
-
-/// Gesto de rotación en curso. Mientras exista RECLAMA el botón izquierdo, igual
-/// que el gesto de guía: girar la hoja no puede dibujar un trazo a la vez.
-#[derive(Resource, Default)]
-pub struct EditorRotateGestureRes(pub Option<RotateDrag>);
 
 /// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.
 ///
@@ -623,12 +679,11 @@ pub fn editor_view_input(
     document: Res<EditorDocumentRes>,
     mut view: ResMut<EditorViewRes>,
     mut pan: ResMut<EditorPanGestureRes>,
-    mut rotate: ResMut<EditorRotateGestureRes>,
     mut cursor_out: ResMut<EditorCursorRes>,
+    tool: Res<EditorToolRes>,
 ) {
     if !mode.0 || !transition.0.is_settled_2d() {
         pan.0 = None;
-        rotate.0 = None;
         cursor_out.0 = None;
         return;
     }
@@ -660,53 +715,28 @@ pub fn editor_view_input(
         view.0 = Some(v.zoom_at(target, factor, extent));
     }
 
-    // TIRADOR DE ROTACIÓN (esquina del papel): agarrarlo con el izquierdo gira
-    // la VISTA, no la geometría — el documento sigue en sus coordenadas y el
-    // picking, que va por rayo de cámara, se adapta solo. El ángulo se mide en
-    // PANTALLA alrededor del centro del papel, que es lo que hace que la hoja
-    // siga al cursor sin importar cuánto se haya girado ya.
-    let handle_paper =
-        editor::rotate_handle_point(extent, v.half_extent, crate::editor_view::ROTATE_HANDLE_GAP);
-    let handle_world = editor::paper_point_to_render(handle_paper);
-    let center_world = editor::paper_point_to_render(v.center);
-    let screen_of = |p: Vec3| camera.world_to_viewport(camera_transform, p).ok();
+    // GIRO DE LA VISTA con el teclado: R en sentido horario, Shift+R en el otro,
+    // de 15 en 15 grados (`EditorView::rotated_by_steps`). Sustituye al tirador
+    // de la esquina, que giraba a mano alzada. Con Ctrl no: no es un atajo.
+    let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+    if keys.just_pressed(KeyCode::KeyR) && !ctrl {
+        let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
+        view.0 = Some(v.rotated_by_steps(if shift { -1 } else { 1 }));
+    }
     let cursor_px = window.cursor_position();
-    if buttons.just_pressed(MouseButton::Left) && !ui_hover.0 && rotate.0.is_none() {
-        if let (Some(hpx), Some(cpx), Some(ppx)) =
-            (screen_of(handle_world), cursor_px, screen_of(center_world))
-        {
-            if hpx.distance(cpx) <= ROTATE_HANDLE_PX {
-                let d = cpx - ppx;
-                rotate.0 =
-                    Some(RotateDrag { grab_angle: d.y.atan2(d.x), start_rotation: v.rotation });
-            }
-        }
-    }
-    if let Some(drag) = rotate.0 {
-        if buttons.pressed(MouseButton::Left) {
-            if let (Some(cpx), Some(ppx)) = (cursor_px, screen_of(center_world)) {
-                let d = cpx - ppx;
-                // Convenio: en pantalla la y crece hacia ABAJO, y un yaw mayor
-                // gira el papel en sentido horario; por eso el delta entra con
-                // signo POSITIVO y la hoja acompaña al cursor.
-                let delta = f64::from(d.y.atan2(d.x) - drag.grab_angle);
-                view.0 = Some(v.with_rotation(drag.start_rotation + delta));
-            }
-            return; // el tirador RECLAMA el puntero: ni paneo ni zoom mientras gira
-        }
-        rotate.0 = None;
-    }
 
-    // Paneo con MMB **o** con ESPACIO + botón izquierdo (ver
-    // `input_map::editor_pan_modifier`: Espacio reclama el LMB, que en el editor
-    // es la herramienta). Ambos re-anclan el punto agarrado bajo el cursor, así
-    // que el papel «se pega» al puntero.
-    let space_pan = input_map::editor_pan_modifier(keys.pressed(KeyCode::Space));
-    let pan_pressed =
-        buttons.pressed(MouseButton::Middle) || (space_pan && buttons.pressed(MouseButton::Left));
+    // Paneo con MMB **o** con la MANO + botón izquierdo: la herramienta Mano (H)
+    // o Espacio mantenido (ver `input_map::editor_hand_active`). Ambos re-anclan
+    // el punto agarrado bajo el cursor, así que el papel «se pega» al puntero.
+    let hand =
+        input_map::editor_hand_active(tool.0 == EditorTool::Hand, keys.pressed(KeyCode::Space));
+    // Un arrastre YA empezado sigue aunque el puntero cruce un panel; lo que no
+    // se hace es EMPEZAR uno sobre la interfaz.
+    let pan_pressed = buttons.pressed(MouseButton::Middle)
+        || (hand && buttons.pressed(MouseButton::Left) && (pan.0.is_some() || !ui_hover.0));
     let pan_started = (buttons.just_pressed(MouseButton::Middle)
-        || (space_pan && buttons.just_pressed(MouseButton::Left))
-        || (space_pan && buttons.pressed(MouseButton::Left) && pan.0.is_none()))
+        || (hand && buttons.just_pressed(MouseButton::Left))
+        || (hand && buttons.pressed(MouseButton::Left) && pan.0.is_none()))
         && !ui_hover.0;
     if pan_started {
         pan.0 = cursor_px;
@@ -739,12 +769,12 @@ pub fn editor_view_input(
 /// Ancho de la banda de regla alrededor del papel (fracción del lado): un
 /// arrastre que EMPIEZA ahí crea una guía (vertical desde la banda
 /// izquierda/derecha, horizontal desde la superior/inferior).
-const RULER_BAND_RATIO: f64 = 0.06;
+pub const RULER_BAND_RATIO: f64 = 0.06;
 /// Zona MUERTA entre el papel y la banda de regla (fracción del lado): ahí el
 /// clic es de la herramienta. Sin ella, empezar un trazo en el borde —el gesto
 /// más común del origami— creaba una guía en cuanto el cursor caía un píxel
 /// fuera del papel.
-const RULER_DEAD_ZONE_RATIO: f64 = 0.02;
+pub const RULER_DEAD_ZONE_RATIO: f64 = 0.02;
 
 /// Entrada de GUÍAS (6.4), ANTES de las herramientas en la cadena: arrastrar
 /// desde la banda de regla crea una guía; arrastrar una guía existente la
@@ -762,10 +792,11 @@ pub fn editor_guide_input(
     mut document: ResMut<EditorDocumentRes>,
     mut gesture: ResMut<EditorGuideGestureRes>,
     mut history: ResMut<EditorHistoryRes>,
+    tool: Res<EditorToolRes>,
 ) {
-    // El paneo con Espacio reclama el LMB (ver `input_map::editor_pan_modifier`):
-    // arrastrar la vista desde la banda de regla no debe crear una guía.
-    if input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
+    // La MANO reclama el LMB (ver `input_map::editor_hand_active`): arrastrar la
+    // vista desde la banda de regla no debe crear una guía.
+    if input_map::editor_hand_active(tool.0 == EditorTool::Hand, keys.pressed(KeyCode::Space)) {
         return;
     }
     use editor_core::document::GuideAxis;
@@ -885,7 +916,6 @@ pub fn editor_draw_input(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     guide_gesture: Res<EditorGuideGestureRes>,
-    rotate_gesture: Res<EditorRotateGestureRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut gesture: ResMut<EditorGestureRes>,
     pen: Res<EditorPenRes>,
@@ -896,10 +926,7 @@ pub fn editor_draw_input(
     // herramienta no arranca ni continúa nada con el LMB. Lo MISMO vale para el
     // paneo con Espacio (`input_map::editor_pan_modifier`): el LMB es suyo
     // mientras dure, o dibujaríamos un trazo al arrastrar la vista.
-    if guide_gesture.0.is_some()
-        || rotate_gesture.0.is_some()
-        || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space))
-    {
+    if guide_gesture.0.is_some() || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
         gesture.0 = None;
         return;
     }
@@ -942,6 +969,19 @@ pub fn editor_draw_input(
     // crudos viven en el gesto; el snap es del modelo (preview y add).
     if buttons.just_pressed(MouseButton::Left) && !over_ui {
         if let Some(p) = cursor {
+            // Un clic en el LIENZO —fuera del papel y de la banda de regla— es
+            // de la CÁMARA, no de la pluma: ahí manda la manito. Se comprueba
+            // aquí, en el instante de pulsar, y no consultando un gesto ajeno,
+            // para que el resultado no dependa de en qué orden corran los
+            // systems: la decisión la toma quien recibe el clic.
+            //
+            // Además arregla algo que ya estaba mal: un trazo empezado en mitad
+            // del lienzo se recortaba al papel y aparecía pegado a un borde, sin
+            // que nadie lo hubiera dibujado ahí.
+            let band = document.0.paper_size() * (RULER_BAND_RATIO + RULER_DEAD_ZONE_RATIO);
+            if editor::pointer_beyond_paper(p, document.0.paper_extent(), band) {
+                return;
+            }
             gesture.0 = Some(DrawGesture { start: p, current: p });
         }
         return;
@@ -1072,10 +1112,7 @@ pub fn edit_current_pattern(
                 &mut feedback,
             );
             // Traer un patrón al editor es, por definición, ir a AJUSTARLO.
-            stage.0.go(DesignStage::Pattern);
-            if transition.0.target() == ViewMode::ThreeD {
-                transition.0.toggle();
-            }
+            enter_pattern_editor(&mut stage, &mut transition);
         }
         Err(err) => {
             // `ImportError` no implementa `Display` (es un enum estructural del
@@ -1094,40 +1131,34 @@ pub fn edit_current_pattern(
 /// que haya nada malo en el patrón. Aquí se relaja hacia los ángulos objetivo
 /// con `engine::physics`, sin exigir 1 GDL.
 ///
-/// Lo que SÍ se sigue exigiendo es KAWASAKI: es geometría dura (si los ángulos
-/// alternos no se compensan, ninguna asignación M/V pliega ese vértice) y
-/// dejarlo pasar sería fabricar un plegado inexistente. Maekawa y la
-/// plano-plegabilidad local siguen siendo avisos (ADR-0001): la física los
-/// delata distorsionando, no fingiendo.
-#[allow(clippy::too_many_arguments)]
+/// Solo LANZA: validar y montar la sesión corre en segundo plano (ver
+/// `build_task`) y lo recoge [`editor_build_finish`], igual que `Enter`.
 pub fn editor_fold_physics(
     mut actions: MessageReader<UiActionMsg>,
     keys: Res<ButtonInput<KeyCode>>,
     // Derivado de la fase: solo lectura (ver `editor_build`).
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
-    camera: Single<&Projection, With<Camera3d>>,
-    mut saved: ResMut<SavedOrbitRes>,
-    mut transition: ResMut<ViewTransitionRes>,
-    mut session: ResMut<crate::app::PhysicsSessionRes>,
-    mut feedback: ResMut<EditorFeedbackRes>,
-    mut rejection: ResMut<EditorRejectionRes>,
-    mut draw_gesture: ResMut<EditorGestureRes>,
-    mut pending_physics: ResMut<PendingPhysicsFoldRes>,
-    mut stage: ResMut<EditorStageRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
+    mut out: BuildOutcome,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
-    // La petición pendiente viene de `editor_build`: `Enter` no pudo plegar
-    // rígido y delega aquí. Se consume siempre, haya o no plegado.
-    let from_enter = std::mem::take(&mut pending_physics.0);
-    if !mode.0 || !(button || from_enter || keys.just_pressed(KeyCode::F6)) {
+    if !mode.0 || !(button || keys.just_pressed(KeyCode::F6)) {
+        return;
+    }
+    // Una construcción a la vez (ver `editor_build`).
+    if build_task.is_computing() {
+        return;
+    }
+    // ¿Ya está plegado por física ESTE dibujo? Entonces no se recalcula nada.
+    if reuse_built(&mut out, &document.0, BuildRequest::Physics) {
         return;
     }
     let cp = match document.0.to_crease_pattern() {
         Ok(cp) => cp,
         Err(err) => {
-            feedback.0 = BuildFeedback::Rejected(err.to_string());
-            rejection.0 = Some(rejection_from_planar_error(&err));
+            out.feedback.0 = BuildFeedback::Rejected(err.to_string());
+            out.rejection.0 = Some(rejection_from_planar_error(&err));
             return;
         }
     };
@@ -1140,76 +1171,110 @@ pub fn editor_fold_physics(
     //
     // Lo que sí se conserva es DECIRLO: el informe se guarda entero y el
     // diálogo lo enseña como aviso localizable en el lienzo.
-    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
-    rejection.0 = None;
-    match engine::physics::PhysicsSession::folded_from_pattern(
-        &cp,
-        &engine::physics::PhysicsParams::default(),
-        engine::physics::Material::default(),
-    ) {
-        Ok(s) => {
-            // Reencuadre diferido, igual que «Simular en 3D»: `view_toggle`
-            // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
-            // con la órbita CENITAL del editor, mirando el papel a plomo: se
-            // entra al 3D sin ver nada del relieve.
-            let (fov_y, aspect) = perspective_params(&camera);
-            let folded: Vec<Vec3> =
-                s.positions().iter().map(crate::fold_model::engine_to_render).collect();
-            let mut framed = saved.0.unwrap_or(orbit_fallback());
-            framed.pitch = DEFAULT_FOLDED_PITCH;
-            framed.frame_points(&folded, fov_y, aspect, 0.5);
-            saved.0 = Some(framed);
-            // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
-            // para que se lea como lo que es. El anterior empezaba por «Plegado
-            // APROXIMADO» y hablaba del teorema antes que del papel; leído desde
-            // el otro lado sonaba a «esto ha salido mal», cuando lo que dice es
-            // que la figura no se dejará aplastar del todo. El plegado en 3D
-            // funciona igual — medido: vértices que violan Maekawa los resuelve
-            // `bar_hinge_solve` con trayectoria completa.
-            //
-            // Kawasaki entra en el mismo saco desde 6.2, y por el mismo motivo:
-            // habla de APLANAR. Va primero porque es la condición de ángulos, y
-            // un vértice que la viola no aplana ni cambiándole la asignación
-            // M/V — mientras que Maekawa sí se arregla con la tecla C.
-            let aviso =
-                match (report.kawasaki_violations.first(), report.maekawa_violations.first()) {
-                    (Some(k), _) => Some(format!(
-                        "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
-                     vertice no cierran (Kawasaki, residuo {:.2e}). Es una propiedad de tu \
-                     dibujo, no un fallo — el origami complejo lo hace constantemente.",
-                        k.residual
-                    )),
-                    (None, Some(v)) => Some(format!(
-                        "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
-                     {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
-                     propiedad de tu dibujo, no un fallo.",
-                        v.mountains, v.valleys
-                    )),
-                    (None, None) => None,
-                };
-            feedback.0 = match aviso {
-                Some(t) => BuildFeedback::Warning(t),
-                None => BuildFeedback::Idle,
+    out.rejection.0 = None;
+    build_task.start(cp, document.0.clone(), BuildRequest::Physics);
+    out.feedback.0 = BuildFeedback::Computing;
+}
+
+/// «1 vertice» / «N vertices»: la cuenta de bloqueos del aviso de 0 GDL.
+fn plural_vertices(n: usize) -> String {
+    if n == 1 {
+        "1 vertice".to_string()
+    } else {
+        format!("{n} vertices")
+    }
+}
+
+/// El detalle LOCALIZABLE del aviso de 0 GDL, para el diálogo del editor: un
+/// ítem por vértice bloqueante, con su posición para ir a él en el lienzo (igual
+/// que las violaciones de Kawasaki/Maekawa). `None` si no hay nada que señalar.
+fn physics_rejection(report: &ValidationReport, reason: PhysicsReason) -> Option<RejectionInfo> {
+    if reason != PhysicsReason::NotRigid
+        || report.rigid_dof != Some(0)
+        || report.rigid_blockers.is_empty()
+    {
+        return None;
+    }
+    let items = report
+        .rigid_blockers
+        .iter()
+        .map(|b| {
+            let texto = if b.degree == 2 {
+                "Vertice con 2 pliegues en angulo (una V): no gira. Haz que alguno cruce \
+                 RECTO el vertice y siga hasta el otro lado del papel, o anade un cuarto \
+                 pliegue."
+            } else {
+                "Vertice con 3 pliegues en direcciones distintas: no gira. Haz que alguno \
+                 cruce RECTO el vertice, o anade un cuarto pliegue."
             };
-            session.0 = Some(crate::app::PhysicsView {
-                session: s,
-                cp,
-                distortion_checked: false,
-                refinement_tried: false,
-                refining_last_frame: None,
-            });
-            rejection.0 = None;
-            // Salida a 3D por el MISMO camino que «Simular en 3D».
-            stage.0.to_viewer();
-            draw_gesture.0 = None;
-            if transition.0.target() == ViewMode::TwoD {
-                transition.0.toggle();
-            }
-        }
-        Err(err) => {
-            warn!("plegado por fisica rechazado: {err}");
-            feedback.0 = BuildFeedback::Rejected(format!("No se pudo plegar: {err}"));
-        }
+            (texto.to_string(), Some(b.position))
+        })
+        .collect();
+    Some(RejectionInfo {
+        warning: true,
+        summary: format!(
+            "Papel RIGIDO (0 GDL): {} sin giro. Se simula con FISICA (aproximado).",
+            plural_vertices(report.rigid_blockers.len())
+        ),
+        items,
+    })
+}
+
+/// El aviso de un plegado por FÍSICA, que SALIÓ ADELANTE (ámbar, no rojo).
+fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<String> {
+    if reason == PhysicsReason::NotRigid {
+        // Se pidió el camino rígido: lo que el usuario necesita saber es POR QUÉ
+        // no lo hubo. El aviso NOMBRA el motivo, que no es el mismo en los dos
+        // extremos del conteo de GDL; ver `ValidationReport::rigid_dof`.
+        return Some(match report.rigid_dof {
+            // Mensaje CORTO: este texto va en la barra de estado, y uno largo se
+            // salia de la ventana. La explicacion entera (que hacer) va en el
+            // dialogo, ver `physics_rejection`.
+            Some(0) => match report.rigid_blockers.first() {
+                Some(first) => format!(
+                    "Papel RIGIDO (0 GDL): {} sin giro, el primero en ({:.2}, {:.2}). Se \
+                     simula con FISICA. Detalle: abre el editor (E).",
+                    plural_vertices(report.rigid_blockers.len()),
+                    first.position.0,
+                    first.position.1
+                ),
+                None => "Papel RIGIDO (0 GDL): un vertice no gira. Se simula con FISICA \
+                         (aproximado)."
+                    .to_string(),
+            },
+            Some(n) if n > 1 => format!(
+                "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
+                 (aproximado)"
+            ),
+            _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+        });
+    }
+    // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
+    // para que se lea como lo que es. El anterior empezaba por «Plegado
+    // APROXIMADO» y hablaba del teorema antes que del papel; leído desde
+    // el otro lado sonaba a «esto ha salido mal», cuando lo que dice es
+    // que la figura no se dejará aplastar del todo. El plegado en 3D
+    // funciona igual — medido: vértices que violan Maekawa los resuelve
+    // `bar_hinge_solve` con trayectoria completa.
+    //
+    // Kawasaki entra en el mismo saco desde 6.2, y por el mismo motivo:
+    // habla de APLANAR. Va primero porque es la condición de ángulos, y
+    // un vértice que la viola no aplana ni cambiándole la asignación
+    // M/V — mientras que Maekawa sí se arregla con la tecla C.
+    match (report.kawasaki_violations.first(), report.maekawa_violations.first()) {
+        (Some(k), _) => Some(format!(
+            "Esta figura se pliega, pero no se aplanara del todo: los angulos de un \
+             vertice no cierran (Kawasaki, residuo {:.2e}). Es una propiedad de tu \
+             dibujo, no un fallo — el origami complejo lo hace constantemente.",
+            k.residual
+        )),
+        (None, Some(v)) => Some(format!(
+            "Esta figura se pliega, pero no se aplanara del todo: un vertice junta \
+             {}M/{}V y para aplanarse tendria que haber dos de diferencia. Es una \
+             propiedad de tu dibujo, no un fallo.",
+            v.mountains, v.valleys
+        )),
+        (None, None) => None,
     }
 }
 
@@ -1464,6 +1529,7 @@ pub fn editor_tool_switch(
     mut select_gesture: ResMut<EditorSelectGestureRes>,
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut axiom: ResMut<EditorAxiomToolRes>,
+    mut selection: ResMut<EditorSelectionRes>,
 ) {
     let mut requested: Option<EditorTool> = None;
     for msg in actions.read() {
@@ -1471,6 +1537,7 @@ pub fn editor_tool_switch(
             UiAction::ToolSelect => requested = Some(EditorTool::Select),
             UiAction::ToolDraw => requested = Some(EditorTool::Draw),
             UiAction::ToolAxiom => requested = Some(EditorTool::Axiom),
+            UiAction::ToolHand => requested = Some(EditorTool::Hand),
             _ => {}
         }
     }
@@ -1490,6 +1557,9 @@ pub fn editor_tool_switch(
         }
         if keys.just_pressed(KeyCode::KeyA) {
             requested = Some(EditorTool::Axiom);
+        }
+        if keys.just_pressed(KeyCode::KeyH) {
+            requested = Some(EditorTool::Hand);
         }
 
         // PLUMA (M/V/X). Antes vivían dentro de `editor_draw_input`, GATEADAS a
@@ -1517,6 +1587,15 @@ pub fn editor_tool_switch(
     }
     if let Some(t) = requested {
         if t != tool.0 {
+            // La selección se vacía (con su hover) solo al pasar a una herramienta
+            // que CREA geometría (ver `tool_clears_selection`): con ella activa el
+            // trazo seguiría marcado sin que nada pudiera actuar sobre él. La
+            // MANO (navegación, cuando exista) conserva la selección A PROPÓSITO:
+            // mover la vista no cambia lo seleccionado (criterio Figma/ORIPA).
+            if tool_clears_selection(t) {
+                selection.0.clear();
+                selection.0.set_hover(None);
+            }
             tool.0 = t;
             draw_gesture.0 = None;
             select_gesture.0 = None;
@@ -1670,7 +1749,6 @@ pub fn editor_select_input(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform)>,
     guide_gesture: Res<EditorGuideGestureRes>,
-    rotate_gesture: Res<EditorRotateGestureRes>,
     mut state: SelectToolState,
 ) {
     let SelectToolState {
@@ -1686,10 +1764,7 @@ pub fn editor_select_input(
     } = &mut state;
     // El gesto de guía (6.4) y el paneo con Espacio reclaman el puntero (ver
     // editor_draw_input).
-    if guide_gesture.0.is_some()
-        || rotate_gesture.0.is_some()
-        || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space))
-    {
+    if guide_gesture.0.is_some() || input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
         gesture.0 = None;
         return;
     }
@@ -1996,31 +2071,23 @@ pub fn editor_undo_redo(
 
 /// `Enter` (o el botón "Construir 3D"): sketch → `to_crease_pattern` →
 /// validación local OBLIGATORIA → `FoldModel::from_cp`, por el MISMO camino
-/// de documento-nuevo que candidatos (2.8) y presets (3.3): selección,
-/// feedback, resaltado, historial 3D y animación desde cero, reencuadre de
-/// cámara y salida del modo editor hacia 3D. Cualquier rechazo deja el sketch
-/// INTACTO y el motivo consultable en [`EditorFeedbackRes`] (más log; el
-/// color del botón lo pinta `ui::button_visuals`).
-#[allow(clippy::too_many_arguments)]
+/// de documento-nuevo que candidatos (2.8) y presets (3.3). Cualquier rechazo
+/// deja el sketch INTACTO y el motivo consultable en [`EditorFeedbackRes`]
+/// (más log; el color del botón lo pinta `ui::button_visuals`).
+///
+/// Este system solo hace lo BARATO (planarizar y mirar que haya algo que
+/// plegar) y LANZA lo caro —validación y trayectoria— como tarea de fondo; lo
+/// recoge [`editor_build_finish`]. Ver `build_task` para el porqué.
 pub fn editor_build(
     keys: Res<ButtonInput<KeyCode>>,
     mut actions: MessageReader<UiActionMsg>,
     document: Res<EditorDocumentRes>,
-    camera: Single<&Projection, With<Camera3d>>,
     // `Res` y NO `ResMut` a propósito: este flag lo DERIVA
     // `sync_editor_mode_from_stage` de la fase. Pedirlo mutable seria dejar la
     // puerta abierta a una segunda fuente de verdad, que es justo lo que el
     // refactor de fases quito. Ahora lo impide el compilador.
     mode: Res<EditorModeRes>,
-    mut transition: ResMut<ViewTransitionRes>,
-    mut saved: ResMut<SavedOrbitRes>,
-    mut draw_gesture: ResMut<EditorGestureRes>,
-    mut model: ResMut<FoldModelRes>,
-    mut history_3d: ResMut<HistoryRes>,
-    mut selection: ResMut<SelectionRes>,
-    mut drag_feedback: ResMut<DragFeedbackRes>,
-    mut highlight: ResMut<CollisionHighlightRes>,
-    mut anim: ResMut<FoldAnimationRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
     mut out: BuildOutcome,
 ) {
     // Drenado incondicional del reader, mismo criterio que el resto.
@@ -2029,6 +2096,17 @@ pub fn editor_build(
         return;
     }
     if !(keys.just_pressed(KeyCode::Enter) || button) {
+        return;
+    }
+    // Una construcción a la vez: un segundo `Enter` mientras calcula no
+    // lanza otra (competirían por el mismo hueco y la CPU).
+    if build_task.is_computing() {
+        return;
+    }
+    // 0. ¿Ya está construido ESTE dibujo? Volver del editor sin tocarlo no debe
+    //    pagar otra vez validación, recorrido y afinado: se sale al visor con
+    //    lo que sigue en memoria.
+    if reuse_built(&mut out, &document.0, BuildRequest::Rigid) {
         return;
     }
     // 1. Planarización (geometría del engine; el error es explicable en
@@ -2057,10 +2135,48 @@ pub fn editor_build(
     }
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
     //    plegado sin `validate_crease_pattern`; misma puerta que candidatos
-    //    y presets). El detalle por violación va al diálogo (6.3), con
-    //    click-para-localizar el vértice en el lienzo.
-    let report = validate_crease_pattern(&cp, &ValidationConfig::default());
-    if !report.is_valid {
+    //    y presets) + trayectoria: la parte CARA, en segundo plano.
+    build_task.start(cp, document.0.clone(), BuildRequest::Rigid);
+    out.feedback.0 = BuildFeedback::Computing;
+}
+
+/// Recoge la construcción que lanzó [`editor_build`] cuando termina, y aplica
+/// su veredicto por el MISMO camino de documento-nuevo que candidatos (2.8) y
+/// presets (3.3): selección, feedback, resaltado, historial 3D y animación
+/// desde cero, reencuadre de cámara y salida del modo editor hacia 3D.
+///
+/// Si el dibujo cambió o se salió del editor mientras calculaba, el resultado
+/// se descarta: describe un documento que ya no es el de la pantalla.
+#[allow(clippy::too_many_arguments)]
+pub fn editor_build_finish(
+    document: Res<EditorDocumentRes>,
+    camera: Single<&Projection, With<Camera3d>>,
+    mode: Res<EditorModeRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
+    mut saved: ResMut<SavedOrbitRes>,
+    mut model: ResMut<FoldModelRes>,
+    mut history_3d: ResMut<HistoryRes>,
+    mut selection: ResMut<SelectionRes>,
+    mut drag_feedback: ResMut<DragFeedbackRes>,
+    mut highlight: ResMut<CollisionHighlightRes>,
+    mut anim: ResMut<FoldAnimationRes>,
+    mut physics: ResMut<crate::app::PhysicsSessionRes>,
+    mut out: BuildOutcome,
+) {
+    // Se lee ANTES de `poll`: al entregar el resultado, la tarea se suelta.
+    let request = build_task.pending_request();
+    let computation = match build_task.poll(&document.0, mode.0) {
+        BuildPoll::Idle | BuildPoll::Computing => return,
+        BuildPoll::Stale => {
+            // «Calculando» ya no describe nada: el intento se abandonó.
+            if out.feedback.0 == BuildFeedback::Computing {
+                out.feedback.0 = BuildFeedback::Idle;
+            }
+            return;
+        }
+        BuildPoll::Done(computation) => computation,
+    };
+    match computation {
         // ¿El ÚNICO impedimento es que no pliega RÍGIDO? Entonces no es un
         // patrón malo: es origami que no pertenece a la clase 1-GDL —como todo
         // el origami complejo—. En vez de rechazarlo, se pliega por FÍSICA
@@ -2082,41 +2198,63 @@ pub fn editor_build(
         //
         // Las colisiones SÍ siguen siendo veto: eso es papel atravesando papel,
         // y no hay forma honesta de enseñarlo.
-        let only_rigid = report.collision_free != StageStatus::Failed
-            && report.rigid_foldability == StageStatus::Failed;
-        if only_rigid {
-            out.pending_physics.0 = true;
-            out.rejection.0 = None;
-            // El aviso NOMBRA el motivo, que no es el mismo en los dos extremos
-            // del conteo de GDL; ver `ValidationReport::rigid_dof`.
-            out.feedback.0 = BuildFeedback::Rejected(match report.rigid_dof {
-                Some(0) => "Papel RIGIDO aqui (0 GDL): un vertice con 2 pliegues en angulo, o \
-                            con 3 en direcciones distintas, no gira. Haz que alguno cruce \
-                            RECTO el vertice, o anade un cuarto. Se simula con FISICA \
-                            (aproximado)"
-                    .to_string(),
-                Some(n) if n > 1 => format!(
-                    "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
-                     (aproximado)"
-                ),
-                _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+        BuildComputation::Physics { session: sesion, cp, report, reason } => {
+            // Reencuadre diferido, igual que el camino rígido: `view_toggle`
+            // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
+            // con la órbita CENITAL del editor, mirando el papel a plomo: se
+            // entra al 3D sin ver nada del relieve.
+            let (fov_y, aspect) = perspective_params(&camera);
+            let folded: Vec<Vec3> =
+                sesion.positions().iter().map(crate::fold_model::engine_to_render).collect();
+            let mut framed = saved.0.unwrap_or(orbit_fallback());
+            framed.pitch = DEFAULT_FOLDED_PITCH;
+            framed.frame_points(&folded, fov_y, aspect, 0.5);
+            saved.0 = Some(framed);
+            out.feedback.0 = match physics_warning(&report, reason) {
+                Some(t) => BuildFeedback::Warning(t),
+                None => BuildFeedback::Idle,
+            };
+            physics.0 = Some(crate::app::PhysicsView {
+                session: *sesion,
+                cp,
+                distortion_checked: false,
+                refinement_tried: false,
+                refining_last_frame: None,
             });
-            return;
+            // Los vertices que bloquean (0 GDL) quedan como aviso localizable.
+            out.rejection.0 = physics_rejection(&report, reason);
+            // Un 3D nuevo: lo anotado antes ya no lo describe, lo de ahora sí.
+            out.built.invalidate();
+            if let Some(request) = request {
+                out.built.record(document.0.clone(), request, out.feedback.0.clone());
+            }
+            // Salida a 3D por el MISMO camino que el plegado rígido.
+            leave_editor_for_viewer(&mut out.stage, &mut out.draw_gesture, &mut out.transition);
         }
-        warn!("simular en 3D: el patrón no valida: {report:?}");
-        let info = rejection_from_report(&cp, &report);
-        out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
-        out.rejection.0 = Some(info);
-        return;
-    }
-    out.rejection.0 = None;
-    // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
-    match FoldModel::from_cp(cp) {
-        Ok(new_model) => {
+        BuildComputation::Invalid { cp, report } => {
+            warn!("simular en 3D: el patrón no valida: {report:?}");
+            // Un rechazo no deja copia que luego se salte la construcción.
+            out.built.invalidate();
+            let info = rejection_from_report(&cp, &report);
+            out.feedback.0 = BuildFeedback::Rejected(info.summary.clone());
+            out.rejection.0 = Some(info);
+        }
+        BuildComputation::Failed(err) => {
+            // Defensivo: un CP validado debe resolver trayectoria, y una sesión
+            // de física montarse; si no, se rechaza explicando, sin panic ni
+            // documento a medias.
+            warn!("construir 3D: no se pudo construir: {err}");
+            out.built.invalidate();
+            out.rejection.0 = None;
+            out.feedback.0 = BuildFeedback::Rejected(err);
+        }
+        BuildComputation::Ready(new_model) => {
+            // 3. Trayectoria + documento nuevo (mismo camino que 2.8/3.3).
             info!(
                 "construir 3D: documento de {} elementos cargado como documento 3D",
                 document.0.len()
             );
+            out.rejection.0 = None;
             selection.0 = SelectionState::default();
             drag_feedback.0 = None;
             highlight.0.clear();
@@ -2130,20 +2268,17 @@ pub fn editor_build(
             let mut framed = saved.0.unwrap_or(orbit_fallback());
             framed.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             saved.0 = Some(framed);
-            model.0 = new_model;
+            model.0 = *new_model;
+            // El rígido nuevo gobierna la escena: una sesión de física de un
+            // plegado anterior le robaría el slider y la malla (`physics.0` manda).
+            physics.0 = None;
             out.feedback.0 = BuildFeedback::Built;
-            // Salida del modo editor hacia 3D (mismo camino que la tecla E).
-            out.stage.0.to_viewer();
-            draw_gesture.0 = None;
-            if transition.0.target() == ViewMode::TwoD {
-                transition.0.toggle();
+            out.built.invalidate();
+            if let Some(request) = request {
+                out.built.record(document.0.clone(), request, BuildFeedback::Built);
             }
-        }
-        Err(err) => {
-            // Defensivo: un CP validado debe resolver trayectoria; si no, se
-            // rechaza explicando, sin panic ni documento a medias.
-            warn!("construir 3D: el patrón validó pero no resolvió trayectoria: {err}");
-            out.feedback.0 = BuildFeedback::Rejected(err);
+            // Salida del modo editor hacia 3D (mismo camino que la tecla E).
+            leave_editor_for_viewer(&mut out.stage, &mut out.draw_gesture, &mut out.transition);
         }
     }
 }
@@ -2158,7 +2293,11 @@ fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
         | PlanarError::CutTooShort { x, y } => Some((*x, *y)),
         _ => None,
     };
-    RejectionInfo { summary: err.to_string(), items: vec![(err.to_string(), position)] }
+    RejectionInfo {
+        warning: false,
+        summary: err.to_string(),
+        items: vec![(err.to_string(), position)],
+    }
 }
 
 /// Detalle estructurado del informe de validación: una entrada por violación
@@ -2267,7 +2406,7 @@ fn rejection_from_report(
         1 => items[0].0.clone(),
         n => format!("{n} problemas de validación (ver diálogo)"),
     };
-    RejectionInfo { summary, items }
+    RejectionInfo { warning: false, summary, items }
 }
 
 /// Órbita de reserva si no había cámara guardada (imposible en la práctica:
@@ -2370,7 +2509,6 @@ pub fn draw_editor(
     tree: Res<EditorTreeRes>,
     grid_view: Res<EditorGridViewRes>,
     keys: Res<ButtonInput<KeyCode>>,
-    view: Res<EditorViewRes>,
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
@@ -2390,12 +2528,31 @@ pub fn draw_editor(
         // el medio (encima de las H/V). El orden de profundidad del editor es
         // hoja < rejilla < pliegues, y todos los desniveles escalan con el papel.
         let sink = Vec3::new(0.0, -grid_depth_offset(&document.0), 0.0);
+        // La rejilla se RECORTA al contorno del papel, no a su caja envolvente.
+        // Con papel rectangular da lo mismo —la caja ES el papel—, pero en
+        // cuanto se corta, la hoja pasa a ser un polígono y la rejilla se salía
+        // por los trozos que ya no existen. Una referencia dibujada sobre papel
+        // inexistente invita a dibujar donde no se puede.
+        let contorno = document.0.paper_outline();
+        let mut pintar = |a: Vec3, b: Vec3, color| {
+            for (i, f) in editor_core::paper_cut::clip_segment_pieces(
+                &contorno,
+                editor::paper_point_from_hit(a),
+                editor::paper_point_from_hit(b),
+            ) {
+                gizmos.line(
+                    editor::paper_point_to_render(i) + sink,
+                    editor::paper_point_to_render(f) + sink,
+                    color,
+                );
+            }
+        };
         for (a, b) in editor::grid_lines_layout_extent(extent, steps.vertical, steps.horizontal) {
-            gizmos.line(a + sink, b + sink, GRID_COLOR);
+            pintar(a, b, GRID_COLOR);
         }
         if let Some(sd) = steps.diag45 {
             for (a, b) in editor::grid_diagonals_layout_extent(extent, sd) {
-                gizmos.line(a + sink, b + sink, GRID_DIAGONAL_COLOR);
+                pintar(a, b, GRID_DIAGONAL_COLOR);
             }
         }
     }
@@ -2408,24 +2565,6 @@ pub fn draw_editor(
     };
     let corners: Vec<_> =
         document.0.paper_outline().into_iter().map(editor::paper_point_to_render).collect();
-    // Tirador de ROTACIÓN en la esquina: un aro con un radio hacia la esquina,
-    // para que se lea como «agarra y gira». Su tamaño acompaña al zoom.
-    if let Some(v) = view.0 {
-        let h = editor::rotate_handle_point(
-            document.0.paper_extent(),
-            v.half_extent,
-            crate::editor_view::ROTATE_HANDLE_GAP,
-        );
-        let c = editor::paper_point_to_render(h);
-        let r = (v.half_extent * 0.035) as f32;
-        gizmos.circle(
-            Isometry3d::new(c, Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-            r,
-            ROTATE_HANDLE_COLOR,
-        );
-        let corner = editor::paper_point_to_render(document.0.paper_extent());
-        gizmos.line(c, corner, ROTATE_HANDLE_COLOR);
-    }
     for i in 0..corners.len() {
         gizmos.line(corners[i], corners[(i + 1) % corners.len()], outline_color);
     }
@@ -2634,5 +2773,430 @@ pub fn draw_editor(
                 }
             }
         }
+    }
+}
+
+/// «Editor 2D» → «Simular en 3D» sin haber tocado el dibujo no debe recalcular
+/// nada: validación, recorrido y afinado cuestan segundos. Los tests corren los
+/// SISTEMAS REALES (`editor_build`, `editor_fold_physics`) con un `World` mínimo.
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use crate::build_task::Built3dRes;
+    use crate::view_transition::ViewTransition;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::tasks::{AsyncComputeTaskPool, TaskPool};
+    use engine::planar::SegmentAssignment;
+
+    fn doc() -> EditorDocument {
+        let mut d = EditorDocument::default();
+        d.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap();
+        d
+    }
+
+    /// Editor abierto con `document`, y el 3D anotado como construido desde
+    /// `built_from` con `request`.
+    fn world(document: EditorDocument, built_from: EditorDocument, request: BuildRequest) -> World {
+        AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        let mut world = World::new();
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorDocumentRes(document));
+        world.insert_resource(EditorModeRes(true));
+        world.init_resource::<EditorBuildTaskRes>();
+        // Asentada en 2D, como al estar en el editor.
+        world.insert_resource(ViewTransitionRes(ViewTransition::settled_2d(0.3)));
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorFeedbackRes>();
+        world.init_resource::<EditorRejectionRes>();
+        world.init_resource::<EditorStageRes>();
+        let mut built = Built3dRes::default();
+        built.record(built_from, request, BuildFeedback::Warning("aviso de ayer".into()));
+        world.insert_resource(built);
+        world
+    }
+
+    fn in_viewer(world: &World) -> bool {
+        world.resource::<EditorStageRes>().0.current() == DesignStage::Viewer
+            && world.resource::<ViewTransitionRes>().0.target() == ViewMode::ThreeD
+    }
+
+    fn computing(world: &World) -> bool {
+        world.resource::<EditorBuildTaskRes>().is_computing()
+    }
+
+    /// GARANTIZA: Enter con el documento idéntico sale al visor SIN lanzar
+    /// ninguna construcción, y devuelve el veredicto que se mostró entonces.
+    #[test]
+    fn enter_on_an_unchanged_document_goes_to_the_viewer_without_building() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(in_viewer(&world), "sale al visor por el mismo camino de salida");
+        assert!(!computing(&world), "no recalcula");
+        assert_eq!(
+            world.resource::<EditorFeedbackRes>().0,
+            BuildFeedback::Warning("aviso de ayer".into())
+        );
+        assert!(world.resource::<EditorGestureRes>().0.is_none());
+    }
+
+    /// GARANTIZA: si el documento cambió, se reconstruye como siempre.
+    #[test]
+    fn enter_on_an_edited_document_builds_again() {
+        let mut edited = doc();
+        edited.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap();
+        let mut world = world(edited, doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(&world));
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: lo construido por física no sirve a Enter (otro tipo), y
+    /// viceversa: cada tipo reutiliza solo lo suyo.
+    #[test]
+    fn a_physics_build_is_not_reused_by_enter() {
+        let mut world = world(doc(), doc(), BuildRequest::Physics);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(&world));
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: F6 con el documento idéntico y construido por física también
+    /// sale sin recalcular.
+    #[test]
+    fn f6_on_an_unchanged_document_goes_to_the_viewer_without_building() {
+        let mut world = world(doc(), doc(), BuildRequest::Physics);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        world.run_system_once(editor_fold_physics).unwrap();
+        assert!(in_viewer(&world));
+        assert!(!computing(&world));
+    }
+
+    /// GARANTIZA: F6 sobre algo construido en rígido calcula la física.
+    #[test]
+    fn f6_after_a_rigid_build_builds_the_physics() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        world.run_system_once(editor_fold_physics).unwrap();
+        assert!(computing(&world));
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: sin nada anotado (tras un preset, un rechazo, …) se calcula.
+    #[test]
+    fn an_invalidated_copy_builds_again() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(&world));
+    }
+
+    /// Añade lo que pide `editor_build_finish` (cámara 3D, modelo, historial…).
+    fn with_3d_resources(world: &mut World) {
+        use crate::app::{
+            CollisionHighlightRes, DragFeedbackRes, FoldAnimationRes, HistoryRes, OrbitRes,
+            PhysicsSessionRes, SelectionRes,
+        };
+        let model =
+            crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        world.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
+        world.insert_resource(FoldModelRes(model));
+        world.init_resource::<SavedOrbitRes>();
+        world.init_resource::<SelectionRes>();
+        world.init_resource::<DragFeedbackRes>();
+        world.init_resource::<CollisionHighlightRes>();
+        world.init_resource::<FoldAnimationRes>();
+        world.init_resource::<PhysicsSessionRes>();
+        world.insert_resource(OrbitRes(crate::camera_controller::OrbitState::default()));
+        world.spawn((Camera3d::default(), Projection::default()));
+    }
+
+    /// Lanza la construcción con Enter y espera a que `editor_build_finish` la
+    /// recoja.
+    fn build_and_finish(world: &mut World) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(computing(world), "la construcción debía lanzarse");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while computing(world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!computing(world), "la construcción debía terminar");
+    }
+
+    /// GARANTIZA: lo que una construcción TERMINADA deja en pantalla se anota, y
+    /// el siguiente Enter con el mismo documento no vuelve a calcular. Recorre el
+    /// ciclo real: Enter → tarea → `editor_build_finish` → volver al editor →
+    /// Enter.
+    #[test]
+    fn a_finished_build_is_recorded_and_the_next_enter_reuses_it() {
+        let mut world = world(doc(), EditorDocument::default(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        with_3d_resources(&mut world);
+        build_and_finish(&mut world);
+        let fb = world.resource::<EditorFeedbackRes>().0.clone();
+        assert!(in_viewer(&world), "el patrón construyó y se salió al visor: {fb:?}");
+        // De vuelta en el editor, sin tocar el dibujo.
+        world.resource_mut::<EditorStageRes>().0.back_to_editor();
+        world.resource_mut::<ViewTransitionRes>().0 = ViewTransition::settled_2d(0.3);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Enter);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(!computing(&world), "mismo documento: no recalcula");
+        assert!(in_viewer(&world));
+    }
+
+    /// Pone en vuelo un veredicto ya decidido, sobre un documento con copia
+    /// anotada, y deja que `editor_build_finish` lo recoja.
+    fn finish_with_verdict(verdict: BuildComputation) -> World {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        with_3d_resources(&mut world);
+        world.resource_mut::<EditorBuildTaskRes>().start_with_verdict(
+            doc(),
+            BuildRequest::Rigid,
+            verdict,
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while computing(&world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(!computing(&world));
+        world
+    }
+
+    /// GARANTIZA: un rechazo (el patrón no valida) no deja una copia que luego
+    /// se salte la construcción.
+    #[test]
+    fn an_invalid_verdict_leaves_no_copy() {
+        let cp =
+            engine::cp::CreasePattern::from_json_str(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        let report = engine::validate::validate_crease_pattern(
+            &cp,
+            &engine::validate::ValidationConfig::default(),
+        );
+        let world = finish_with_verdict(BuildComputation::Invalid { cp, report });
+        let built = world.resource::<Built3dRes>();
+        assert!(built.reusable(&doc(), BuildRequest::Rigid).is_none());
+        assert!(!in_viewer(&world), "un rechazo no sale al visor");
+    }
+
+    /// GARANTIZA: un fallo defensivo (trayectoria o sesión) tampoco la deja.
+    #[test]
+    fn a_failed_verdict_leaves_no_copy() {
+        let world = finish_with_verdict(BuildComputation::Failed("no se pudo".into()));
+        let built = world.resource::<Built3dRes>();
+        assert!(built.reusable(&doc(), BuildRequest::Rigid).is_none());
+    }
+
+    /// GARANTIZA: un plegado RÍGIDO nuevo gobierna la escena. Si la sesión de
+    /// física de un plegado anterior sobrevive, el slider y la malla obedecen a
+    /// ELLA (`physics.0` manda sobre el modelo) y el patrón nuevo no se mueve.
+    /// Y la reutilización posterior de ese rígido tampoco la resucita.
+    #[test]
+    fn a_rigid_build_drops_the_old_physics_session_and_reuse_keeps_it_off() {
+        use crate::app::{PhysicsSessionRes, PhysicsView};
+        let mut world = world(doc(), EditorDocument::default(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        with_3d_resources(&mut world);
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let session = engine::physics::PhysicsSession::folded_from_pattern(
+            &cp,
+            &engine::physics::PhysicsParams::default(),
+            engine::physics::Material::default(),
+        )
+        .unwrap();
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        });
+        // Veredicto rígido ya decidido: el finish aplica un `Ready`.
+        let model =
+            crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        world.resource_mut::<EditorBuildTaskRes>().start_with_verdict(
+            doc(),
+            BuildRequest::Rigid,
+            BuildComputation::Ready(Box::new(model)),
+        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while computing(&world) && std::time::Instant::now() < deadline {
+            world.run_system_once(editor_build_finish).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(world.resource::<PhysicsSessionRes>().0.is_none(), "el rígido gobierna");
+        // Volver al editor y reutilizar: la física sigue apagada.
+        world.resource_mut::<EditorStageRes>().0.back_to_editor();
+        world.resource_mut::<ViewTransitionRes>().0 = ViewTransition::settled_2d(0.3);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(in_viewer(&world) && !computing(&world), "reutiliza el rígido");
+        assert!(world.resource::<PhysicsSessionRes>().0.is_none());
+    }
+}
+
+/// El aviso de 0 GDL: CORTO en la barra y con el detalle localizable en el
+/// diálogo. Funciones puras: no hace falta un `World`.
+#[cfg(test)]
+mod warning_tests {
+    use super::*;
+    use engine::validate::RigidBlocker;
+
+    fn report(blockers: Vec<RigidBlocker>) -> ValidationReport {
+        ValidationReport {
+            kawasaki: StageStatus::Passed,
+            kawasaki_violations: Vec::new(),
+            maekawa: StageStatus::Passed,
+            maekawa_violations: Vec::new(),
+            local_flat_foldability: StageStatus::Passed,
+            flat_fold_violations: Vec::new(),
+            rigid_foldability: StageStatus::Failed,
+            rigid_dof: Some(0),
+            rigid_blockers: blockers,
+            collision_free: StageStatus::Skipped,
+            is_valid: false,
+        }
+    }
+
+    fn blocker(vertex: usize, x: f64, y: f64, degree: usize) -> RigidBlocker {
+        RigidBlocker { vertex, position: (x, y), degree }
+    }
+
+    /// El aviso nombra CUÁNTOS vértices bloquean y DÓNDE está el primero, y cabe
+    /// en una línea corta (el original pasaba de 200 caracteres y se salía).
+    #[test]
+    fn the_zero_dof_warning_names_the_count_and_the_first_position() {
+        let r = report(vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 3.0, 2)]);
+        let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(text.contains("2 vertices"), "{text}");
+        assert!(text.contains("(1.50, 2.25)"), "{text}");
+        assert!(text.chars().count() < 140, "demasiado largo: {} chars", text.chars().count());
+    }
+
+    #[test]
+    fn a_single_blocker_is_named_in_singular() {
+        let r = report(vec![blocker(7, 1.0, 1.0, 3)]);
+        let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(text.contains("1 vertice "), "{text}");
+    }
+
+    /// Sin bloqueos localizados el aviso no inventa ningún sitio.
+    #[test]
+    fn without_blockers_the_warning_points_nowhere() {
+        let r = report(Vec::new());
+        let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(!text.contains("el primero"), "{text}");
+        assert!(physics_rejection(&r, PhysicsReason::NotRigid).is_none());
+    }
+
+    /// Cada bloqueo es un ítem LOCALIZABLE del diálogo, en su posición.
+    #[test]
+    fn each_blocker_becomes_a_locatable_dialog_item() {
+        let r = report(vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 4.0, 3)]);
+        let info = physics_rejection(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(info.warning);
+        let pos: Vec<_> = info.items.iter().map(|(_, p)| *p).collect();
+        assert_eq!(pos, vec![Some((1.5, 2.25)), Some((3.0, 4.0))]);
+        assert!(info.items[0].0.contains("2 pliegues"));
+        assert!(info.items[1].0.contains("3 pliegues"));
+    }
+
+    /// Solo el camino NotRigid con 0 GDL abre este detalle.
+    #[test]
+    fn other_reasons_open_no_dialog() {
+        let r = report(vec![blocker(7, 1.0, 1.0, 2)]);
+        assert!(physics_rejection(&r, PhysicsReason::Requested).is_none());
+    }
+}
+
+/// La selección es de la herramienta Seleccionar: al salir de ella se vacía.
+#[cfg(test)]
+mod tool_switch_tests {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Editor en la herramienta `tool` con un trazo seleccionado (y otro bajo
+    /// el cursor).
+    fn world(tool: EditorTool) -> World {
+        let mut world = World::new();
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorModeRes(true));
+        world.insert_resource(EditorToolRes(tool));
+        world.init_resource::<EditorPenRes>();
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorSelectGestureRes>();
+        world.init_resource::<EditorContextMenuRes>();
+        world.init_resource::<EditorAxiomToolRes>();
+        let mut selection = EditorSelectionRes::default();
+        selection.0.select_exact(&[1]);
+        selection.0.set_hover(Some(2));
+        world.insert_resource(selection);
+        world
+    }
+
+    fn press(world: &mut World, key: KeyCode) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+        world.run_system_once(editor_tool_switch).unwrap();
+    }
+
+    fn vacia(world: &World) -> bool {
+        let s = &world.resource::<EditorSelectionRes>().0;
+        s.is_empty() && s.hovered().is_none()
+    }
+
+    /// GARANTIZA: Seleccionar → Dibujar (tecla D) deja la selección vacía.
+    #[test]
+    fn pasar_de_seleccionar_a_dibujar_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyD);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: elegir pluma (V) activa Dibujar y también vacía la selección.
+    #[test]
+    fn elegir_pluma_desde_seleccionar_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyV);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: Seleccionar → Axioma (tecla A) vacía la selección: el
+    /// axioma trabaja con rectas y no debe dejar un trazo resaltado de antes.
+    #[test]
+    fn pasar_de_seleccionar_a_axioma_vacia_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyA);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Axiom);
+        assert!(vacia(&world));
+    }
+
+    /// GARANTIZA: quedarse en Seleccionar (S estando ya en ella) NO toca la
+    /// selección: borrar, reasignar y mover dependen de ella.
+    #[test]
+    fn pulsar_s_estando_en_seleccionar_conserva_la_seleccion() {
+        let mut world = world(EditorTool::Select);
+        press(&mut world, KeyCode::KeyS);
+        assert_eq!(world.resource::<EditorSelectionRes>().0.selected(), &[1]);
+    }
+
+    /// GARANTIZA la REGLA: solo las herramientas que CREAN geometría (Dibujar,
+    /// Axioma) vaciaban la selección; Seleccionar la conserva. Una herramienta de
+    /// navegación (la Mano, cuando exista) no debe añadirse a esta lista.
+    #[test]
+    fn solo_las_herramientas_que_crean_geometria_vacian_la_seleccion() {
+        assert!(tool_clears_selection(EditorTool::Draw));
+        assert!(tool_clears_selection(EditorTool::Axiom));
+        assert!(!tool_clears_selection(EditorTool::Select));
     }
 }

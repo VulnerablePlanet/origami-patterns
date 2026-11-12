@@ -407,3 +407,149 @@ mod tests {
         );
     }
 }
+
+/// Trozos del segmento `a→b` que caen DENTRO del contorno, en orden desde `a`.
+///
+/// A diferencia de [`clip_segment`], no exige contorno convexo: parte el
+/// segmento por cada cruce con el borde y se queda con los tramos cuyo punto
+/// medio está dentro. Un contorno cóncavo puede devolver VARIOS trozos, que es
+/// justo lo que hace falta para dibujar una línea de rejilla sobre un papel
+/// recortado.
+///
+/// # Para qué
+///
+/// La rejilla del editor se pintaba sobre la CAJA ENVOLVENTE del papel. Con
+/// papel rectangular da igual —la caja ES el papel—, pero en cuanto se corta, la
+/// hoja pasa a ser un polígono y la rejilla se salía por los trozos que ya no
+/// existen. El código lo declaraba como límite cosmético, y dejó de serlo el día
+/// que cortar se volvió una herramienta de uso normal: la rejilla es la
+/// referencia para dibujar, y una referencia sobre papel inexistente invita a
+/// dibujar donde no se puede.
+pub fn clip_segment_pieces(outline: &[Point], a: Point, b: Point) -> Vec<(Point, Point)> {
+    if outline.len() < 3 {
+        return Vec::new();
+    }
+    let d = (b.0 - a.0, b.1 - a.1);
+    let largo = d.0.hypot(d.1);
+    if largo <= 0.0 {
+        return Vec::new();
+    }
+    // Parámetros de corte: los extremos más cada cruce con un lado.
+    let mut ts = vec![0.0_f64, 1.0];
+    for i in 0..outline.len() {
+        let p = outline[i];
+        let q = outline[(i + 1) % outline.len()];
+        let e = (q.0 - p.0, q.1 - p.1);
+        let den = d.0 * e.1 - d.1 * e.0;
+        if den.abs() <= f64::EPSILON {
+            continue; // paralelo: no aporta corte
+        }
+        let t = ((p.0 - a.0) * e.1 - (p.1 - a.1) * e.0) / den;
+        let u = ((p.0 - a.0) * d.1 - (p.1 - a.1) * d.0) / den;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&u) {
+            ts.push(t);
+        }
+    }
+    ts.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    let punto = |t: f64| (a.0 + d.0 * t, a.1 + d.1 * t);
+    // Tolerancia en el PARÁMETRO: descarta trozos de longitud despreciable.
+    let min_t = (1e-9 / largo).min(1e-6);
+    let mut trozos = Vec::new();
+    for par in ts.windows(2) {
+        let (t0, t1) = (par[0], par[1]);
+        if t1 - t0 <= min_t {
+            continue;
+        }
+        if point_in_polygon(outline, punto((t0 + t1) * 0.5)) {
+            trozos.push((punto(t0), punto(t1)));
+        }
+    }
+    // Une los trozos contiguos: un cruce tangente parte el segmento sin que
+    // ninguno de los dos lados salga del papel, y dibujarlo en dos gizmos con
+    // una costura invisible no aporta nada.
+    let mut unidos: Vec<(Point, Point)> = Vec::new();
+    for (i, f) in trozos {
+        match unidos.last_mut() {
+            Some(ultimo) if (ultimo.1 .0 - i.0).hypot(ultimo.1 .1 - i.1) <= 1e-9 => ultimo.1 = f,
+            _ => unidos.push((i, f)),
+        }
+    }
+    unidos
+}
+
+/// ¿Está el punto dentro del polígono? Cruce de rayos, válido para cóncavos.
+fn point_in_polygon(outline: &[Point], p: Point) -> bool {
+    let mut dentro = false;
+    let n = outline.len();
+    for i in 0..n {
+        let a = outline[i];
+        let b = outline[(i + 1) % n];
+        if (a.1 > p.1) != (b.1 > p.1) {
+            let x = a.0 + (p.1 - a.1) / (b.1 - a.1) * (b.0 - a.0);
+            if p.0 < x {
+                dentro = !dentro;
+            }
+        }
+    }
+    dentro
+}
+
+#[cfg(test)]
+mod tests_recorte {
+    use super::*;
+
+    /// GARANTIZA que la rejilla se recorta al papel: un tramo que sale del
+    /// contorno se devuelve cortado, y el que está entero fuera no se devuelve.
+    ///
+    /// Es lo que arregla la rejilla flotando tras un corte. Antes se pintaba
+    /// sobre la CAJA ENVOLVENTE, y con papel rectangular daba igual —la caja ES
+    /// el papel—, pero en cuanto se corta, la hoja pasa a ser un polígono y la
+    /// referencia para dibujar quedaba sobre papel que ya no existe.
+    #[test]
+    fn grid_lines_are_clipped_to_the_paper_outline() {
+        // Triángulo: mitad de un cuadrado de lado 2 cortado por su diagonal.
+        let contorno = vec![(0.0, 0.0), (2.0, 0.0), (0.0, 2.0)];
+
+        // Un tramo horizontal a media altura cruza la diagonal: se corta.
+        let t = clip_segment_pieces(&contorno, (0.0, 1.0), (2.0, 1.0));
+        assert_eq!(t.len(), 1, "un solo trozo dentro");
+        assert!((t[0].0 .0 - 0.0).abs() < 1e-9);
+        assert!((t[0].1 .0 - 1.0).abs() < 1e-9, "se corta en la diagonal, x = 1");
+
+        // Un tramo entero en el lado eliminado no devuelve nada.
+        assert!(
+            clip_segment_pieces(&contorno, (1.5, 1.5), (1.9, 1.9)).is_empty(),
+            "fuera del papel no se pinta"
+        );
+
+        // Y uno entero dentro sale intacto.
+        let d = clip_segment_pieces(&contorno, (0.2, 0.2), (0.6, 0.6));
+        assert_eq!(d.len(), 1);
+        assert!((d[0].0 .0 - 0.2).abs() < 1e-9 && (d[0].1 .0 - 0.6).abs() < 1e-9);
+    }
+
+    /// GARANTIZA que un contorno CÓNCAVO devuelve VARIOS trozos.
+    ///
+    /// `clip_segment` —el del corte— no sirve para esto: trabaja por semiplanos
+    /// y exige convexidad. La rejilla no puede permitírselo, porque un papel
+    /// recortado dos veces deja de ser convexo y ahí una línea entra, sale y
+    /// vuelve a entrar.
+    #[test]
+    fn a_concave_outline_yields_several_pieces() {
+        // «U»: cuadrado de lado 3 con una muesca rectangular en el centro.
+        let contorno = vec![
+            (0.0, 0.0),
+            (3.0, 0.0),
+            (3.0, 3.0),
+            (2.0, 3.0),
+            (2.0, 1.0),
+            (1.0, 1.0),
+            (1.0, 3.0),
+            (0.0, 3.0),
+        ];
+        let t = clip_segment_pieces(&contorno, (0.0, 2.0), (3.0, 2.0));
+        assert_eq!(t.len(), 2, "la muesca parte la linea en dos: {t:?}");
+        assert!((t[0].1 .0 - 1.0).abs() < 1e-9, "el primer trozo acaba en la muesca");
+        assert!((t[1].0 .0 - 2.0).abs() < 1e-9, "el segundo arranca al otro lado");
+    }
+}
