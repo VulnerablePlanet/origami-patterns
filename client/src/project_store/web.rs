@@ -29,9 +29,10 @@ use super::env::{SystemClock, UuidIds};
 use super::service::StoreService;
 use super::web_locks::WebLocks;
 use super::web_logic::{
-    apply_estimate, choose_backend, drive, is_catalog_change, map_dom_error,
-    memory_after_open_failure, persist_candidate, BackendChoice, Capabilities, Replies,
-    StorageMode, Throttle, WebQueue, WebStorageStatus, QUOTA_CHECK_EVERY_MS,
+    apply_estimate, begin_persist_wait, choose_backend, drive, end_persist_wait,
+    expire_persist_wait, is_catalog_change, map_dom_error, memory_after_open_failure,
+    persist_candidate, BackendChoice, Capabilities, Replies, StorageMode, Throttle, WebQueue,
+    WebStorageStatus, QUOTA_CHECK_EVERY_MS,
 };
 use super::{ReqId, StoreEnvelope, StoreReply, StoreRequest};
 use js_sys::{Reflect, Uint8Array};
@@ -444,7 +445,10 @@ impl WebBackend {
     }
 
     pub fn status(&self) -> WebStorageStatus {
-        self.shared.status.borrow().clone()
+        // Cada consulta (una por fotograma) caduca la espera de `persist()` que no responde (S6).
+        let mut status = self.shared.status.borrow_mut();
+        expire_persist_wait(&mut status, Clock::now(&SystemClock).0);
+        status.clone()
     }
 }
 
@@ -543,11 +547,11 @@ async fn handle_one(
             let status = shared.status.clone();
             // Mientras el navegador pregunta al usuario (Firefox) no se avisa de que
             // la persistencia «no está concedida»: aún se está decidiendo.
-            status.borrow_mut().persist_pending = true;
+            begin_persist_wait(&mut status.borrow_mut(), Clock::now(&SystemClock).0);
             spawn_local(async move {
                 let granted = request_persist().await;
                 let mut status = status.borrow_mut();
-                status.persist_pending = false;
+                end_persist_wait(&mut status);
                 status.durability = Some(Durability::from_answers(false, granted));
             });
         }

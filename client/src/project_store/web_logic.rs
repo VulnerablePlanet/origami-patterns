@@ -114,6 +114,8 @@ pub struct WebStorageStatus {
     /// Se pidió `persist()` y el navegador aún no contestó (Firefox espera al
     /// usuario): no es momento de avisar de que no está concedido.
     pub persist_pending: bool,
+    /// Desde cuándo (ms) espera `persist()`; solo tiene valor mientras `persist_pending`.
+    pub persist_started_ms: Option<i64>,
 }
 
 impl Default for WebStorageStatus {
@@ -123,6 +125,7 @@ impl Default for WebStorageStatus {
             durability: None,
             quota_alarm: false,
             persist_pending: false,
+            persist_started_ms: None,
         }
     }
 }
@@ -159,6 +162,32 @@ pub fn banner_for(status: &WebStorageStatus) -> Option<StorageBanner> {
             detail: None,
         }),
         _ => None,
+    }
+}
+
+/// Cuánto se espera a que `persist()` resuelva antes de dejar de considerarlo pendiente.
+/// Firefox espera al usuario (puede ignorar el diálogo); pasado este tiempo el aviso
+/// único puede salir igualmente (S6). Si `persist()` contesta más tarde, se aplica.
+pub const PERSIST_WAIT_TIMEOUT_MS: i64 = 30_000;
+
+/// Anota que se pide `persist()` ahora.
+pub fn begin_persist_wait(status: &mut WebStorageStatus, now_ms: i64) {
+    status.persist_pending = true;
+    status.persist_started_ms = Some(now_ms);
+}
+
+/// `persist()` contestó (o falló): ya no se espera.
+pub fn end_persist_wait(status: &mut WebStorageStatus) {
+    status.persist_pending = false;
+    status.persist_started_ms = None;
+}
+
+/// Si la espera de `persist()` pasó el tope, deja de estar pendiente. Un reloj que
+/// retrocede no la expira (se espera de más antes que avisar de menos).
+pub fn expire_persist_wait(status: &mut WebStorageStatus, now_ms: i64) {
+    let Some(started) = status.persist_started_ms else { return };
+    if status.persist_pending && now_ms >= started && now_ms - started >= PERSIST_WAIT_TIMEOUT_MS {
+        end_persist_wait(status);
     }
 }
 

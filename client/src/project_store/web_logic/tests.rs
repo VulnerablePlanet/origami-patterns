@@ -87,7 +87,13 @@ fn si_abrir_opfs_falla_es_modo_memoria_con_la_causa_del_fallo() {
 // --- avisos -----------------------------------------------------------------
 
 fn status(mode: StorageMode, alarm: bool) -> WebStorageStatus {
-    WebStorageStatus { mode, durability: None, quota_alarm: alarm, persist_pending: false }
+    WebStorageStatus {
+        mode,
+        durability: None,
+        quota_alarm: alarm,
+        persist_pending: false,
+        persist_started_ms: None,
+    }
 }
 
 #[test]
@@ -496,4 +502,67 @@ fn lo_que_solo_lee_o_es_propio_no_avisa() {
     ] {
         assert!(!is_catalog_change(&r), "{r:?} no debe avisar");
     }
+}
+
+// --- persist() que no resuelve (S6) ----------------------------------------
+
+fn esperando_persist(desde: i64) -> WebStorageStatus {
+    let mut s = WebStorageStatus::default();
+    begin_persist_wait(&mut s, desde);
+    s
+}
+
+#[test]
+fn begin_y_end_marcan_la_espera_de_persist() {
+    let mut s = esperando_persist(1_000);
+    assert!(s.persist_pending);
+    assert_eq!(s.persist_started_ms, Some(1_000));
+    end_persist_wait(&mut s);
+    assert!(!s.persist_pending);
+    assert_eq!(s.persist_started_ms, None);
+}
+
+#[test]
+fn la_espera_de_persist_caduca_justo_al_cumplirse_el_tope() {
+    let mut s = esperando_persist(1_000);
+    expire_persist_wait(&mut s, 1_000 + PERSIST_WAIT_TIMEOUT_MS - 1);
+    assert!(s.persist_pending, "a un milisegundo del tope sigue esperando");
+    expire_persist_wait(&mut s, 1_000 + PERSIST_WAIT_TIMEOUT_MS);
+    assert!(!s.persist_pending, "cumplido el tope deja de estar pendiente");
+    assert_eq!(s.persist_started_ms, None);
+}
+
+#[test]
+fn el_tope_de_persist_es_de_treinta_segundos() {
+    assert_eq!(PERSIST_WAIT_TIMEOUT_MS, 30_000);
+}
+
+#[test]
+fn un_reloj_que_retrocede_no_caduca_la_espera() {
+    let mut s = esperando_persist(50_000);
+    expire_persist_wait(&mut s, 10_000);
+    assert!(s.persist_pending);
+}
+
+#[test]
+fn sin_espera_en_curso_caducar_no_toca_nada() {
+    let mut s = WebStorageStatus::default();
+    let antes = s.clone();
+    expire_persist_wait(&mut s, 10_000_000);
+    assert_eq!(s, antes);
+}
+
+#[test]
+fn caducada_la_espera_el_aviso_unico_puede_salir() {
+    use crate::web_durability::durability_view;
+    use project_store::Durability;
+    let mut s = WebStorageStatus {
+        mode: StorageMode::Opfs,
+        durability: Some(Durability::BestEffort),
+        ..WebStorageStatus::default()
+    };
+    begin_persist_wait(&mut s, 0);
+    assert!(!durability_view(&s, Some(false), 2).notice, "mientras espera, no");
+    expire_persist_wait(&mut s, PERSIST_WAIT_TIMEOUT_MS);
+    assert!(durability_view(&s, Some(false), 2).notice, "tras el tope, sí");
 }
