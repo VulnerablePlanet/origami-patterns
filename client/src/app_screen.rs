@@ -31,8 +31,8 @@ use crate::editor_ui::{
     EditorAxiomToolRes, EditorConstraintStateRes, EditorContextMenuRes, EditorCursorRes,
     EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGestureRes, EditorGridViewRes,
     EditorGuideGestureRes, EditorHistoryRes, EditorLiveValidationRes, EditorPanGestureRes,
-    EditorPenRes, EditorRejectionRes, EditorRotateGestureRes, EditorSelectGestureRes,
-    EditorSelectionRes, EditorStageRes, EditorToolRes, EditorTreeRes, EditorViewRes,
+    EditorPenRes, EditorRejectionRes, EditorSelectGestureRes, EditorSelectionRes, EditorStageRes,
+    EditorToolRes, EditorTreeRes, EditorViewRes,
 };
 use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
@@ -148,7 +148,6 @@ macro_rules! for_each_session_resource {
             EditorFocusRes,
             EditorViewRes,
             EditorGuideGestureRes,
-            EditorRotateGestureRes,
             EditorPanGestureRes,
             EditorCursorRes,
             EditorGestureRes,

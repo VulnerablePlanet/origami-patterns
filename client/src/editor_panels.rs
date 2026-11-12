@@ -74,7 +74,6 @@ pub fn editor_panels(
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut rejection: ResMut<EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
-    mut view: ResMut<crate::editor_ui::EditorViewRes>,
     mut panels: EditorToolPanels,
     session: Res<crate::project_session::ProjectSessionRes>,
     mut writer: MessageWriter<UiActionMsg>,
@@ -136,7 +135,7 @@ pub fn editor_panels(
             }
             ui.add_space(6.0);
             ui.separator();
-            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut view.0);
+            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
             mutated |= paper_mutated;
             if paper_reset {
                 rejection.0 = None;
@@ -145,7 +144,7 @@ pub fn editor_panels(
                 // hoja nueva (ver `EditorView::reset`, que la reconstruye en el
                 // siguiente fotograma). Si no, la hoja en blanco aparecía girada
                 // y con el zoom y el encuadre del patrón anterior.
-                view.0 = None;
+                panels.view.0 = None;
             }
             return;
         }
@@ -183,13 +182,13 @@ pub fn editor_panels(
         // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
         ui.add_space(6.0);
         ui.separator();
-        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut view.0);
+        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
         mutated |= paper_mutated;
         if paper_reset {
             rejection.0 = None;
             feedback.0 = BuildFeedback::Idle;
             // Ver el mismo bloque en la fase Árbol: la vista vuelve al inicio.
-            view.0 = None;
+            panels.view.0 = None;
         }
 
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.

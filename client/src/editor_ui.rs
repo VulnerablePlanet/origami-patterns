@@ -516,6 +516,7 @@ pub struct EditorToolPanels<'w> {
     pub tree: ResMut<'w, EditorTreeRes>,
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
+    pub view: ResMut<'w, EditorViewRes>,
 }
 
 /// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.
