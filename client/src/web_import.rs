@@ -90,8 +90,8 @@ mod browser {
     /// el proyecto, los cinco formatos que se importan y los que `detect` sabe
     /// avisar como no soportados, para que la alerta se pueda ver.
     fn accept() -> String {
-        std::iter::once("origami")
-            .chain(crate::file_io::pattern_picker_exts())
+        crate::file_io::all_picker_exts()
+            .into_iter()
             .map(|e| format!(".{e}"))
             .collect::<Vec<_>>()
             .join(",")

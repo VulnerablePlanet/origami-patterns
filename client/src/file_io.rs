@@ -28,7 +28,7 @@ use crate::editor_ui::{
 };
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
-use crate::import_alert::{ImportAlert, ImportAlertRes, ImportFailure, FORCE_NOTICE};
+use crate::import_alert::{ImportAlert, ImportAlertRes, ImportFailure};
 use editor_core::document::EditorDocument;
 use formats::style::ExportProfile;
 
@@ -208,8 +208,7 @@ mod platform {
     /// Varios archivos a la vez (importar a la pantalla de proyectos). Cada uno trae su
     /// nombre y sus bytes, o la causa de que no se pudiera leer.
     pub fn pick_files() -> Vec<(String, Result<Vec<u8>, String>)> {
-        let mut exts = vec!["origami"];
-        exts.extend(super::pattern_picker_exts());
+        let exts = super::all_picker_exts();
         // Dos filtros: lo que se importa y «Todos los archivos». Sin el segundo, un
         // archivo de un tipo que `detect` no conoce no se puede ni elegir, y así nunca
         // se vería la alerta que explica por qué no se abre.
@@ -731,28 +730,35 @@ pub fn export_dialog(
         };
 }
 
-/// Extensiones que ofrecen los selectores de archivo de un patrón: las cinco que
-/// se importan Y las que `detect` sabe reconocer. Sin las segundas el usuario no
-/// podría elegir un `.opx` o un `.jpg` y nunca vería la alerta de «no soportado».
-pub(crate) fn pattern_picker_exts() -> Vec<&'static str> {
-    formats::detect::PATTERN_EXTENSIONS
-        .iter()
-        .chain(formats::detect::DETECTABLE_EXTENSIONS.iter())
-        .copied()
-        .collect()
+/// El registro de importadores. En producción es el de `formats`; las pruebas pueden
+/// sustituirlo para demostrar que un formato nuevo entra por TODOS los caminos sin tocar
+/// este archivo.
+fn registry() -> formats::registry::Registry {
+    #[cfg(test)]
+    if let Some(r) = REGISTRY_OVERRIDE.with(std::cell::Cell::get) {
+        return r;
+    }
+    formats::registry::REGISTRY
 }
 
-/// El error de un importador soportado: si es un veto de CONTENIDO (modelo
-/// plegado, SVG solo imagen, PDF sin vectores, PNG sin rejilla) sale como alerta
-/// tipada (diálogo); una malformación sigue siendo su error de siempre (barra).
-fn import_error<E: std::fmt::Display>(
-    e: &E,
-    veto: impl Fn(&E) -> Option<formats::detect::Unsupported>,
-) -> ImportFailure {
-    match veto(e) {
-        Some(u) => ImportFailure::Alert(Box::new(ImportAlert::from_unsupported(&u))),
-        None => ImportFailure::Error(e.to_string()),
-    }
+#[cfg(test)]
+thread_local! {
+    static REGISTRY_OVERRIDE: std::cell::Cell<Option<formats::registry::Registry>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Extensiones que ofrecen los selectores de archivo de un patrón: las que se importan Y
+/// las que `detect` sabe reconocer. Salen del registro: un formato nuevo aparece solo.
+/// Sin las segundas el usuario no podría elegir un `.opx` o un `.jpg` y nunca vería la
+/// alerta de «no soportado».
+pub(crate) fn pattern_picker_exts() -> Vec<&'static str> {
+    registry().picker_extensions()
+}
+
+/// Lo que ofrece un selector que acepta TODO (la lista de proyectos y el navegador): el
+/// proyecto, los patrones y lo reconocible.
+pub(crate) fn all_picker_exts() -> Vec<&'static str> {
+    registry().all_picker_extensions()
 }
 
 /// Lleva un fallo a donde el usuario lo ve: una ALERTA abre el diálogo modal (y deja
@@ -795,25 +801,6 @@ fn parse_incoming(
     kind: IncomingKind,
 ) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
     parse_incoming_bytes(text.as_bytes(), kind)
-}
-
-/// Los avisos de un `.cp`: líneas malformadas y cortes del modelo plegado.
-fn cp_avisos(out: &formats::cp::CpOutcome) -> Vec<String> {
-    let rotas =
-        out.notes.iter().filter(|n| matches!(n, formats::cp::CpNote::MalformedLine { .. })).count();
-    let modelo = out
-        .notes
-        .iter()
-        .filter(|n| matches!(n, formats::cp::CpNote::UnsupportedCutModel { .. }))
-        .count();
-    let mut avisos = Vec::new();
-    if rotas > 0 {
-        avisos.push(format!("{rotas} línea(s) descartada(s) por malformadas"));
-    }
-    if modelo > 0 {
-        avisos.push(format!("{modelo} corte(s) del modelo plegado (código 9) ignorado(s)"));
-    }
-    avisos
 }
 
 /// Un documento importado, sus preferencias de vista, el aviso de la barra de
@@ -1094,10 +1081,28 @@ fn parse_incoming_bytes(
     Ok((doc, prefs, note))
 }
 
-/// El import de un archivo: UN solo camino para el diálogo, el selector del navegador,
-/// el pegado y (por `plan_incoming`) la lista y el arrastre. `detect` decide por el
-/// CONTENIDO —el nombre solo refina—; un tipo no soportado, vetado o no reconocido sale
-/// como ALERTA, y una malformación como error.
+/// Una alerta del registro (tipo no soportado, vetado o no reconocido) o una malformación,
+/// en el tipo del cliente. Los bytes solo sirven para «Abrir igualmente como .cp» de un
+/// texto no reconocido.
+fn failure(e: formats::registry::ImportError, bytes: &[u8]) -> ImportFailure {
+    use formats::registry::ImportError;
+    match e {
+        ImportError::Unsupported(u) => {
+            ImportFailure::Alert(Box::new(ImportAlert::from_unsupported(&u)))
+        }
+        ImportError::Unknown(u) => {
+            ImportFailure::Alert(Box::new(ImportAlert::from_unknown(&u, bytes)))
+        }
+        ImportError::Malformed(m) => ImportFailure::Error(m),
+    }
+}
+
+/// El import de un archivo: UNA llamada al registro para el diálogo, el selector del
+/// navegador, el pegado y (por `plan_incoming`) la lista y el arrastre. `detect` decide por
+/// el CONTENIDO —el nombre solo refina—; un tipo no soportado, vetado o no reconocido sale
+/// como ALERTA, y una malformación como error. Qué formatos hay, cómo se importa cada uno y
+/// cómo dice sus avisos es cosa del registro de `formats`: aquí no hay un `match` por
+/// formato.
 ///
 /// El cuarto elemento son los vertices que bloquean el plegado, localizables en el
 /// lienzo (hoy solo el import de PNG los da).
@@ -1106,193 +1111,22 @@ fn import_bytes_con_nombre(
     kind: IncomingKind,
     name: Option<&str>,
 ) -> Result<Importado, ImportFailure> {
-    use formats::detect::{detect, Detected, FormatKind};
-    // Un proyecto (`.origami`) no es un patron: su camino no pasa por `detect`.
-    if kind == IncomingKind::Project {
-        let text = formats::detect::text_payload(bytes).ok_or_else(|| {
-            ImportFailure::Error(
-                "el archivo no es texto UTF-8: un proyecto .origami es JSON".to_string(),
-            )
-        })?;
-        let file = formats::project::load_project(text)
-            .map_err(|e| ImportFailure::Error(e.to_string()))?;
-        return Ok((file.document, file.view, None, None));
+    use formats::registry::{ImportOutcome, Scope};
+    let scope = if kind == IncomingKind::Project { Scope::Project } else { Scope::Pattern };
+    match registry().import(bytes, name, scope).map_err(|e| failure(e, bytes))? {
+        ImportOutcome::Pattern(p) => {
+            Ok(document_from_pattern_localizando(&p.cp, p.warnings, p.locate_blocking)?)
+        }
+        ImportOutcome::Project(file) => Ok((file.document, file.view, None, None)),
     }
-    let formato = match detect(bytes, name) {
-        Detected::Supported(f) => f,
-        Detected::Unsupported(u) => {
-            return Err(ImportFailure::Alert(Box::new(ImportAlert::from_unsupported(&u))))
-        }
-        // Texto sin forma conocida: ALERTA con «Abrir igualmente como .cp» (ya no se
-        // intenta como `.cp` en silencio: quien lo abre a la fuerza lo decide).
-        Detected::Unknown(u) => {
-            return Err(ImportFailure::Alert(Box::new(ImportAlert::from_unknown(&u, bytes))))
-        }
-    };
-    if formato == FormatKind::Pdf {
-        let out = formats::pdf_import::parse_pdf(bytes)
-            .map_err(|e| import_error(&e, formats::detect::unsupported_from_pdf))?;
-        let avisos = out
-            .notes
-            .iter()
-            .map(|n| match n {
-                formats::pdf_import::PdfNote::CurvedPath => {
-                    "un trazo con curvas se descarto entero: el motor no pliega curvas".to_string()
-                }
-                formats::pdf_import::PdfNote::PrunedAnnotation { count } => format!(
-                    "{count} trazo(s) sueltos ignorados (firma, pie o anotacion, no son papel)"
-                ),
-                formats::pdf_import::PdfNote::BorderIgnored { count } => format!(
-                    "{count} trazo(s) negros cerrados ignorados: no envuelven al patron (un sello o un logotipo)"
-                ),
-                formats::pdf_import::PdfNote::SolidBlackAsMountain { count } => format!(
-                    "{count} trazo(s) negros continuos del interior leidos como MONTANA (el fichero distingue por guion); revisalos"
-                ),
-                formats::pdf_import::PdfNote::DashConvention => {
-                    "el patron distingue por GUION: los trazos negros continuos se han leido como borde, revisa si alguno era montana".to_string()
-                }
-                formats::pdf_import::PdfNote::HealedGaps { count } => format!(
-                    "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
-                ),
-                formats::pdf_import::PdfNote::AuxiliaryIgnored { count } => format!(
-                    "{count} trazo(s) GRISES ignorados: son lineas de construccion, no pliegues"
-                ),
-                formats::pdf_import::PdfNote::WeldedTJunction { count } => format!(
-                    "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
-                ),
-                formats::pdf_import::PdfNote::MergedNearbyVertices { count, longest } => format!(
-                    "{count} vertice(s) fundidos con otro que tenian a un pelo (el mayor se movio {longest:.3}): eran el mismo punto dibujado dos veces"
-                ),
-                formats::pdf_import::PdfNote::SplitAtNearbyVertex { count, longest } => format!(
-                    "{count} trazo(s) partidos en un vertice que caia a un pelo sin tocarlos (el mayor se movio {longest:.3}): ahora comparten vertice de verdad"
-                ),
-                formats::pdf_import::PdfNote::AuxiliaryAtBlockingVertex { positions } => {
-                    let donde = positions
-                        .iter()
-                        .take(3)
-                        .map(|(x, y)| format!("({x:.1}, {y:.1})"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let mas = positions.len().saturating_sub(3);
-                    format!(
-                        "{} linea(s) GRISES de construccion parten de un vertice que BLOQUEA el plegado, en {donde}{}: no se han convertido en pliegue; si el autor queria uno ahi, dibujalo tu",
-                        positions.len(),
-                        if mas > 0 { format!(" y {mas} mas") } else { String::new() }
-                    )
-                }
-                formats::pdf_import::PdfNote::TrimmedOvershoot { count, longest } => format!(
-                    "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
-                ),
-            })
-            .collect();
-        return Ok(document_from_pattern_localizando(&out.cp, avisos, false)?);
-    }
-    if formato == FormatKind::Png {
-        let out = formats::raster_import::parse_png(bytes)
-            .map_err(|e| import_error(&e, formats::detect::unsupported_from_raster))?;
-        let avisos = out
-            .notes
-            .iter()
-            .filter_map(|n| match n {
-                formats::raster_import::RasterNote::PitchTooFine { pitch } => Some(format!(
-                    "la rejilla detectada es muy fina ({pitch:.1} px por celda): la lectura de colores puede fallar"
-                )),
-                formats::raster_import::RasterNote::PartlyRecognized { coverage } => Some(format!(
-                    "se reconocio el {:.0} % del dibujo: las lineas que no siguen la rejilla (ni rectas ni con una pendiente pequena) no se importaron; revisa el patron",
-                    coverage * 100.0
-                )),
-                formats::raster_import::RasterNote::NoFolds => Some(
-                    "no se reconocio ninguna montana ni valle: si el patron viene en blanco y negro, el color no los distingue".to_string()
-                ),
-                // Su texto y su localizacion los da `faltan_pliegues`, medidos
-                // sobre el documento ya importado (coordenadas de papel).
-                formats::raster_import::RasterNote::AngledDegreeTwo { .. } => None,
-            })
-            .collect();
-        return Ok(document_from_pattern_localizando(&out.cp, avisos, true)?);
-    }
-    // Los formatos de TEXTO: `detect` solo los da sobre UTF-8 válido.
-    let text = formats::detect::text_payload(bytes).ok_or_else(|| {
-        ImportFailure::Error("el archivo no es texto ni un PNG reconocible".to_string())
-    })?;
-    // TODOS los avisos del import llegan a la barra de estado, no solo el del papel.
-    // Las specs que los crearon se titulan «sin rejilla es un resultado OBSERVABLE» y
-    // «se reporta, NUNCA es silencioso»: una nota emitida y descartada aquí es silencio
-    // para quien importa. Sin esto, un patrón a 22.5° abre sin rejilla (ADR-0006) y el
-    // usuario concluye que la rejilla está rota.
-    let mut avisos: Vec<String> = Vec::new();
-    let cp = match formato {
-        FormatKind::Fold => {
-            let out = formats::fold::from_fold(text)
-                .map_err(|e| import_error(&e, formats::detect::unsupported_from_fold))?;
-            for n in &out.notes {
-                if let editor_core::import::ImportNote::DeclaredUnit(u) = n {
-                    // La unidad NO reescala nada (Front C): el documento no tiene
-                    // tamaño físico y el PDF declara el IMPRESO. Se dice y decide el
-                    // usuario.
-                    avisos.push(format!("unidad declarada «{u}»: no se reescala"));
-                }
-            }
-            // Las notas propias de FOLD (altura despreciable proyectada, varios
-            // modelos, un archivo con diagramas…) también se muestran: se reporta,
-            // nunca es silencioso.
-            avisos.extend(out.fold_notes.iter().map(formats::fold::FoldNote::text));
-            out.cp
-        }
-        FormatKind::Svg => {
-            let out = formats::svg_import::parse(text)
-                .map_err(|e| import_error(&e, formats::detect::unsupported_from_svg))?;
-            for n in &out.notes {
-                avisos.push(match n {
-                    formats::svg_import::SvgNote::CurvedPath { command } => format!(
-                        "un path con curvas (comando {command}) se descarto entero: el motor no pliega curvas"
-                    ),
-                    formats::svg_import::SvgNote::UnknownStroke { color } => {
-                        format!("trazos de color no reconocido ignorados ({color})")
-                    }
-                    formats::svg_import::SvgNote::UnsupportedStroke { color } => {
-                        format!("trazos fuera de alcance ignorados ({color}): cortes y pliegues libres")
-                    }
-                    formats::svg_import::SvgNote::UnsupportedTransform { name } => {
-                        format!("transformacion no soportada ({name}): la geometria puede entrar desplazada")
-                    }
-                    formats::svg_import::SvgNote::DashConvention => {
-                        "el patron distingue por GUION: los trazos negros continuos se han leido como borde, revisa si alguno era montana".to_string()
-                    }
-                    formats::svg_import::SvgNote::AllBlack => {
-                        "todo el patron viene en negro: no se distinguen montanas de valles (perfil de Impresion)".to_string()
-                    }
-                });
-            }
-            avisos.extend(out.content_notes.iter().map(formats::svg_import::SvgContentNote::text));
-            out.cp
-        }
-        // PNG y PDF ya salieron arriba; solo queda el `.cp`.
-        FormatKind::Cp | FormatKind::Png | FormatKind::Pdf => {
-            let out = formats::cp::parse(text);
-            avisos.extend(cp_avisos(&out));
-            out.cp
-        }
-    };
-    Ok(document_from_pattern_localizando(&cp, avisos, false)?)
 }
 
 /// «Abrir igualmente como .cp»: el usuario sabe que un texto no reconocido ES un `.cp`
-/// y lo abre bajo su criterio. Se avisa de que revise el resultado, y si no hay NI UN
-/// pliegue se dice (no se abre un documento vacío).
+/// y lo abre bajo su criterio. El registro avisa de que se revise el resultado, y si no
+/// hay NI UN pliegue lo dice (no se abre un documento vacío).
 fn import_forced_cp(bytes: &[u8]) -> Result<Importado, ImportFailure> {
-    let text = formats::detect::text_payload(bytes).ok_or_else(|| {
-        ImportFailure::Error("el archivo no es texto UTF-8: no se puede leer como .cp".to_string())
-    })?;
-    let out = formats::cp::parse(text);
-    if out.cp.creases.is_empty() {
-        return Err(ImportFailure::Error(
-            "no se encontró ni una línea con forma de pliegue: no es un .cp".to_string(),
-        ));
-    }
-    let mut avisos = vec![FORCE_NOTICE.to_string()];
-    avisos.extend(cp_avisos(&out));
-    Ok(document_from_pattern_localizando(&out.cp, avisos, false)?)
+    let p = registry().import_as_cp(bytes).map_err(|e| failure(e, bytes))?;
+    Ok(document_from_pattern_localizando(&p.cp, p.warnings, false)?)
 }
 
 /// Puente del selector de archivos del NAVEGADOR hacia la ECS.
@@ -2406,8 +2240,88 @@ mod tests {
         }
         let mut total = Vec::new();
         recorrer(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut total);
-        let suma: usize = total.iter().map(|(_, n)| n).sum();
-        assert_eq!(suma, 2, "llamadas a cp::parse: {total:?}");
-        assert!(total.iter().all(|(f, _)| f.ends_with("file_io.rs")), "{total:?}");
+        // Desde el registro, el cliente NO parsea `.cp`: los dos puntos previstos viven en
+        // `formats::importers` (con su propia guardia).
+        assert!(total.is_empty(), "el cliente llama a cp::parse: {total:?}");
+    }
+
+    // ---- Lote C: el registro es el único camino ----
+
+    use formats::registry::{
+        ImportError, ImportInput, ImportOutcome, Importer, PatternImport, Registry,
+    };
+
+    /// Un formato de juguete que SOLO existe en este test: empieza por `FAKE1`.
+    struct Falso;
+    impl Importer for Falso {
+        fn name(&self) -> &'static str {
+            "Falso de prueba"
+        }
+        fn kinds(&self) -> &'static [formats::detect::FormatKind] {
+            &[]
+        }
+        fn extensions(&self) -> &'static [&'static str] {
+            &["fk1"]
+        }
+        fn claims(&self, input: &ImportInput<'_>) -> bool {
+            input.bytes.starts_with(b"FAKE1")
+        }
+        fn import(&self, _input: &ImportInput<'_>) -> Result<ImportOutcome, ImportError> {
+            let cp =
+                formats::cp::parse("1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\n").cp;
+            Ok(ImportOutcome::Pattern(PatternImport {
+                cp,
+                warnings: vec!["formato falso importado".to_string()],
+                locate_blocking: false,
+            }))
+        }
+    }
+
+    static CON_FALSO: &[&dyn Importer] = &[
+        &Falso,
+        &formats::importers::FoldImporter,
+        &formats::importers::CpImporter,
+        &formats::importers::OrigamiImporter,
+    ];
+
+    /// Pone el registro de prueba y lo quita al salir (aunque el test falle).
+    struct RegistroDePrueba;
+    impl RegistroDePrueba {
+        fn con_falso() -> Self {
+            REGISTRY_OVERRIDE.with(|c| c.set(Some(Registry::new(CON_FALSO))));
+            RegistroDePrueba
+        }
+    }
+    impl Drop for RegistroDePrueba {
+        fn drop(&mut self) {
+            REGISTRY_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+
+    /// LA prueba de escalabilidad: un formato registrado SOLO en el test se importa por el
+    /// diálogo/selector del editor, el pegado, la lista de proyectos y el arrastre, y
+    /// aparece en las extensiones de todos los selectores, sin tocar el cliente.
+    #[test]
+    fn un_formato_nuevo_entra_por_todos_los_caminos_sin_tocar_el_cliente() {
+        let registro = RegistroDePrueba::con_falso();
+        let bytes = b"FAKE1 un archivo de juguete";
+        // Selector nativo / navegador del editor.
+        let f = OpenedFile { name: "x.fk1".into(), bytes: bytes.to_vec() };
+        let (_, _, nota, _) = import_picked(&f, IncomingKind::Pattern).expect("selector");
+        assert!(nota.expect("aviso").contains("formato falso importado"));
+        // Pegado (sin nombre).
+        assert!(import_bytes_con_nombre(bytes, IncomingKind::Pattern, None).is_ok(), "pegado");
+        // Lista de proyectos y arrastre.
+        let Ok(IncomingPlan::Pattern(p)) = plan_incoming("x.fk1", bytes) else {
+            panic!("la lista lo importa");
+        };
+        assert!(p.note.expect("aviso en la lista").contains("formato falso importado"));
+        // Las extensiones de TODOS los selectores salen del registro.
+        assert!(pattern_picker_exts().contains(&"fk1"), "selector de patrones");
+        assert!(all_picker_exts().contains(&"fk1"), "lista y navegador");
+        // Sin el registro de prueba, ese formato no existe.
+        drop(registro);
+        assert!(import_bytes_con_nombre(bytes, IncomingKind::Pattern, None).is_err());
+        assert!(!pattern_picker_exts().contains(&"fk1"));
     }
 }

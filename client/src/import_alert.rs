@@ -25,9 +25,6 @@ pub const TITLE_MANY: &str = "Estos archivos no se pueden abrir";
 pub const OK_LABEL: &str = "Entendido";
 /// El botón del texto no reconocido.
 pub const FORCE_LABEL: &str = "Abrir igualmente como .cp";
-/// Aviso que acompaña a un archivo abierto a la fuerza.
-pub const FORCE_NOTICE: &str =
-    "el texto no tiene forma de .cp reconocible: se ha abierto como .cp, revisa el resultado";
 /// Ancho máximo del contenido del diálogo: legible a 800 px de ventana y sin
 /// líneas kilométricas en una grande.
 pub const MAX_WIDTH: f32 = 460.0;
