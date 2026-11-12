@@ -707,6 +707,7 @@ pub(crate) mod tests {
     fn app_editando() -> App {
         let mut app = app_en_proyectos();
         app.init_resource::<FilePickRes>()
+            .init_resource::<crate::import_alert::ImportAlertRes>()
             .add_systems(Update, crate::file_io::handle_file_actions.in_set(ScreenSet::Editor));
         app
     }
