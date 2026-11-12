@@ -7,6 +7,11 @@ description = "Motor de geometría y validación física para crease patterns r�
 [dependencies]
 # Álgebra lineal; sin dependencias de física externas (la validación es código propio).
 nalgebra = { version = "0.33", features = ["serde-serialize"] }
+# SOLO para el paso de Newton de `bar_hinge` (QR con pivoteo de columnas): la
+# SVD densa de nalgebra tardaba 1,6 s por paso con un patrón de 886 creases, y
+# la QR de faer 88 ms. `default-features = false` a propósito: la de serie trae
+# `rayon`, que en wasm32 no puede lanzar hilos. Ver `qr_step_if_full_rank`.
+faer = { version = "0.24", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
+use crate::app_screen::ScreenSet;
 use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
@@ -26,6 +27,7 @@ use crate::generators_ui;
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
+use crate::physics_pacing;
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
 use crate::selection::SelectionState;
@@ -321,7 +323,28 @@ impl Plugin for ClientPlugin {
         // `EguiPrimaryContextPass`, donde corre TODO el pintado de UI
         // (`ui::workspace_ui`). Los systems de `Update` solo consumen los
         // mensajes/recursos que ese pass publica.
+        app.add_systems(
+            Update,
+            (
+                // Primero sanea: los demás nunca ven un foco de otro patrón.
+                crate::fold_diagnosis::sanitize_crease_focus,
+                crate::fold_diagnosis::physics_crease_pick,
+                crate::fold_diagnosis::editor_center_on_focus,
+                crate::fold_diagnosis::draw_crease_focus_2d,
+            )
+                .chain()
+                // Son del editor (incluido su visor 3D): en la lista de proyectos
+                // no hay foco que sanear ni pliegue que pulsar.
+                .in_set(ScreenSet::Editor),
+        );
         app.add_plugins(EguiPlugin::default())
+            // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
+            // recogida de respuestas del almacén. Ver `app_screen`.
+            .add_plugins(crate::app_screen::AppScreenPlugin)
+            // La sesión del proyecto abierto: autoguardado por proyecto, volver, cierre.
+            .add_plugins(crate::project_session::ProjectSessionPlugin)
+            // La pantalla de proyectos: lista, nuevo, abrir, reanudar.
+            .add_plugins(crate::projects_ui::ProjectsPlugin)
             .init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()
@@ -332,6 +355,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceStateRes>()
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
+            .init_resource::<file_io::FilePickRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
             .init_resource::<ui::UiFreeAreaRes>()
@@ -353,28 +377,40 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorFocusRes>()
             .init_resource::<editor_ui::EditorViewRes>()
             .init_resource::<editor_ui::EditorGuideGestureRes>()
-            .init_resource::<editor_ui::EditorRotateGestureRes>()
-            .init_resource::<editor_ui::PendingPhysicsFoldRes>()
             .init_resource::<editor_ui::EditorPanGestureRes>()
             .init_resource::<editor_ui::EditorCursorRes>()
             .init_resource::<ui::CommandPaletteRes>()
             .init_resource::<file_io::FileActionRes>()
             .init_resource::<file_io::PasteImportRes>()
-            .init_resource::<file_io::RecoveryRes>()
+            .init_resource::<file_io::NewProjectConfirmRes>()
             .init_resource::<file_io::AutosaveRes>()
             .init_resource::<file_io::FileStatusRes>()
             .init_resource::<editor_ui::EditorHistoryRes>()
             .init_resource::<editor_ui::EditorGestureRes>()
             .init_resource::<editor_ui::EditorPenRes>()
             .init_resource::<editor_ui::EditorFeedbackRes>()
+            .init_resource::<crate::fold_diagnosis::FoldDiagnosisRes>()
+            .init_resource::<crate::build_task::EditorBuildTaskRes>()
+            .init_resource::<crate::build_task::Built3dRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, (setup, file_io::check_recovery_on_startup))
+            .add_systems(Startup, setup)
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
-            .add_systems(PreUpdate, editor_ui::sync_editor_mode_from_stage)
+            .add_systems(
+                PreUpdate,
+                editor_ui::sync_editor_mode_from_stage.in_set(ScreenSet::Editor),
+            )
+            // El teclado es de egui mientras un campo de texto lo quiere (H2). Después
+            // de que Bevy lea las teclas y antes de cualquier sistema del editor.
+            .add_systems(
+                PreUpdate,
+                crate::input_gate::gate_keyboard_for_egui
+                    .after(bevy::input::InputSystems)
+                    .in_set(ScreenSet::Editor),
+            )
             .add_systems(
                 EguiPrimaryContextPass,
                 // El hover se publica al FINAL: egui solo conoce sus áreas
@@ -383,9 +419,12 @@ impl Plugin for ClientPlugin {
                     ui::workspace_ui,
                     editor_panels::editor_panels,
                     file_io::file_windows,
+                    file_io::poll_picked_file,
                     ui::publish_hover,
                 )
-                    .chain(),
+                    .chain()
+                    // Las ventanas y paneles del editor solo existen en su pantalla.
+                    .in_set(ScreenSet::Editor),
             )
             .add_systems(
                 Update,
@@ -417,7 +456,7 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_camera,
                         step_frame,
                         undo_redo,
-                        editor_ui::editor_undo_redo,
+                        editor_ui::editor_undo_redo.run_if(crate::read_only::editor_writable),
                         cycle_candidates,
                         select_predefined_shape,
                     )
@@ -434,22 +473,24 @@ impl Plugin for ClientPlugin {
                         // La vista y las GUÍAS van antes que las herramientas:
                         // el gesto de guía reclama el LMB (6.4).
                         editor_ui::editor_view_input,
-                        editor_ui::editor_guide_input,
-                        editor_ui::editor_draw_input,
-                        editor_ui::editor_select_input,
-                        editor_ui::editor_axiom_input,
+                        editor_ui::editor_guide_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_draw_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_select_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_axiom_input.run_if(crate::read_only::editor_writable),
                         // FASE ÁRBOL agrupada: el tuple llegaba a 21 sistemas y
                         // Bevy admite 20. Agrupar por SIGNIFICADO —lo que es del
                         // árbol, junto— en vez de partir por donde cayó el corte.
                         (
                             editor_ui::editor_stage_input,
-                            editor_ui::editor_tree_input,
-                            editor_ui::editor_design_from_tree,
+                            editor_ui::editor_tree_input.run_if(crate::read_only::editor_writable),
+                            editor_ui::editor_design_from_tree
+                                .run_if(crate::read_only::editor_writable),
                         )
                             .chain(),
-                        editor_ui::editor_build,
+                        // Lanzar y recoger la construcción 3D, en ese orden.
+                        (editor_ui::editor_build, editor_ui::editor_build_finish).chain(),
                         editor_ui::editor_fold_physics,
-                        editor_ui::edit_current_pattern,
+                        editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
                         physics_mode_toggle,
                         camera_input,
@@ -474,18 +515,53 @@ impl Plugin for ClientPlugin {
                         // I/O de archivos y autoguardado (6.5): consumen la
                         // acción de menú pendiente y persisten en background.
                         file_io::handle_file_actions,
-                        file_io::autosave_tick,
+                        file_io::export_dialog,
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
-                        generators_ui::handle_generator,
+                        generators_ui::handle_generator.run_if(crate::read_only::editor_writable),
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,
+                        // Red de seguridad del solo lectura (R-8): lo último, tras todo mutador.
+                        crate::read_only::enforce_read_only,
                     )
                         .chain(),
                 )
-                    .chain(),
+                    .chain()
+                    // TODO el editor (R-6): en la lista de proyectos ningún atajo
+                    // suyo actúa sobre un documento que no se ve.
+                    .in_set(ScreenSet::Editor),
+            );
+
+        // «Exportar» desde la lista entrega el `.origami` en las dos plataformas
+        // («Guardar como…» en escritorio, descarga en el navegador).
+        app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
+        // «Importar…» desde la lista: en escritorio un selector bloqueante (`rfd`); en la
+        // web el selector del navegador, que `WebStartupPlugin` cablea con su canal.
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(Update, file_io::projects_import_dialog.in_set(ScreenSet::Projects));
+        // Soltar archivos sobre la ventana importa, en la lista y en el editor (PM-IMP-1).
+        // Solo escritorio: el arrastre llega por winit, que en el navegador no lo da
+        // (allí se importa con el selector).
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_plugins(crate::file_drop::FileDropPlugin);
+        // Red de seguridad de la web SIN almacén (el navegador no ofrece OPFS y el
+        // gestor trabaja en memoria): el autoguardado antiguo de `localStorage` y su
+        // recuperación al arrancar son lo único que protege el trabajo. Con OPFS el
+        // autoguardado es el del proyecto (`project_session`) y esto no corre.
+        // Con OPFS, `web_startup::web_migrate_legacy` migra ese `localStorage` a «Recuperado» (PS-WEB-3).
+        #[cfg(target_arch = "wasm32")]
+        app.init_resource::<file_io::RecoveryRes>()
+            .add_systems(
+                Update,
+                file_io::check_recovery_in_memory_mode.run_if(crate::web_storage::memory_mode),
+            )
+            .add_systems(
+                Update,
+                file_io::autosave_tick
+                    .in_set(ScreenSet::Editor)
+                    .run_if(crate::web_storage::memory_mode),
             );
     }
 }
@@ -677,6 +753,11 @@ fn step_frame(
     if !transition.0.is_settled_3d() {
         return;
     }
+    // Alt+← es «volver a la lista de proyectos» (atajo EXCLUSIVO): no es además un
+    // frame atrás. Con Alt, ni ← ni → mueven la trayectoria.
+    if keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight) {
+        return;
+    }
     let mut delta = 0isize;
     if keys.just_pressed(KeyCode::ArrowRight) {
         delta += 1;
@@ -756,6 +837,8 @@ fn cycle_candidates(
     mut feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     // Botón y tecla son la MISMA entrada (4.4): el reader se drena ANTES de
     // los gates para que un click durante un gesto se descarte igual que una
@@ -797,6 +880,11 @@ fn cycle_candidates(
             let (fov_y, aspect) = perspective_params(&camera);
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
+            // El 3D ya no sale del documento del editor (ver `Built3dRes`).
+            built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
         }
         Err(err) => warn!("el candidato no resolvió trayectoria: {err}"),
     }
@@ -827,6 +915,8 @@ fn select_predefined_shape(
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
     mut anim: ResMut<FoldAnimationRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     // Botón y tecla son la MISMA entrada (4.4); drenado antes de los gates,
     // igual que en `cycle_candidates`.
@@ -868,6 +958,11 @@ fn select_predefined_shape(
             let (fov_y, aspect) = perspective_params(&camera);
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
+            // El 3D ya no sale del documento del editor (ver `Built3dRes`).
+            built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
         }
         Err(err) => warn!("el preset {} no resolvió trayectoria: {err}", shape.display_name()),
     }
@@ -945,6 +1040,8 @@ fn consume_inference_response(
     mut feedback: ResMut<DragFeedbackRes>,
     mut highlight: ResMut<CollisionHighlightRes>,
     mut orbit: ResMut<OrbitRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
 ) {
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
         return;
@@ -990,6 +1087,11 @@ fn consume_inference_response(
             let (fov_y, aspect) = perspective_params(&camera);
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
+            // El 3D ya no sale del documento del editor (ver `Built3dRes`).
+            built.invalidate();
+            // La sesión de física vieja pertenece al patrón anterior: si
+            // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
+            physics.0 = None;
             candidates.0 = new_candidates;
             state.0 = InferenceState::Loaded;
         }
@@ -1099,6 +1201,10 @@ fn drag_cursor(
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     window: Single<(Entity, Option<&CursorIcon>), With<PrimaryWindow>>,
+    editor_mode: Res<crate::editor_ui::EditorModeRes>,
+    editor_tool: Res<crate::editor_ui::EditorToolRes>,
+    editor_pan: Res<crate::editor_ui::EditorPanGestureRes>,
+    ui_hover: Res<ui::UiHoverRes>,
     mut commands: Commands,
 ) {
     let (entity, current) = *window;
@@ -1107,7 +1213,29 @@ fn drag_cursor(
         && matches!(gesture.0, ActiveGesture::None)
         && !matches!(input_map::drag_action(preset.0, pointer), CameraDragAction::None)
         && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
-    let icon = if moving_camera { SystemCursorIcon::Grabbing } else { SystemCursorIcon::Default };
+    // LA MANO DEL EDITOR 2D: con la herramienta Mano o con Espacio, el puntero
+    // anuncia que el botón izquierdo mueve el papel. Abierta al pasar, cerrada
+    // al arrastrar. Sobre la INTERFAZ, nunca: ver `input_map::canvas_cursor`.
+    let icon = if moving_camera {
+        SystemCursorIcon::Grabbing
+    } else if editor_mode.0 && transition.0.is_settled_2d() {
+        let ours = matches!(
+            current,
+            Some(CursorIcon::System(SystemCursorIcon::Grab | SystemCursorIcon::Grabbing))
+        );
+        let hand = input_map::editor_hand_active(
+            editor_tool.0 == crate::editor_ui::EditorTool::Hand,
+            keys.pressed(KeyCode::Space),
+        );
+        match input_map::canvas_cursor(editor_pan.0.is_some(), ui_hover.0, hand, ours) {
+            None => return, // el cursor es de egui: no se toca
+            Some(input_map::CanvasCursor::Default) => SystemCursorIcon::Default,
+            Some(input_map::CanvasCursor::Grab) => SystemCursorIcon::Grab,
+            Some(input_map::CanvasCursor::Grabbing) => SystemCursorIcon::Grabbing,
+        }
+    } else {
+        SystemCursorIcon::Default
+    };
     let wanted = CursorIcon::System(icon);
     // Solo se escribe si CAMBIA: `CursorIcon` se consume por `Changed`, y
     // reinsertarlo cada frame dispararía una llamada al backend de ventana en
@@ -1269,6 +1397,7 @@ fn physics_mode_toggle(
     keys: Res<ButtonInput<KeyCode>>,
     model: Res<FoldModelRes>,
     mut session: ResMut<PhysicsSessionRes>,
+    mut built: ResMut<crate::build_task::Built3dRes>,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::SimulatePhysics);
     if !(button || keys.just_pressed(KeyCode::F5)) {
@@ -1289,6 +1418,9 @@ fn physics_mode_toggle(
     };
     match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
         Ok(s) => {
+            // Una sesión nueva descarta el plegado y el afinado anteriores: lo
+            // anotado ya no describe lo que hay en memoria (ver `Built3dRes`).
+            built.invalidate();
             session.0 = Some(PhysicsView {
                 session: s,
                 cp,
@@ -1307,7 +1439,7 @@ fn physics_mode_toggle(
 /// menos de dos décimas—, que es el umbral por debajo del cual un mando se
 /// siente inmediato. Subirlo más no mejora la sensación y sí el coste por frame
 /// en patrones grandes, donde cada paso lleva XPBD y detección continua.
-const PHYSICS_STEPS_PER_FRAME: usize = 8;
+pub const PHYSICS_STEPS_PER_FRAME: usize = 8;
 
 /// Si hay sesión física activa, avanza un frame y vuelca sus posiciones en la
 /// malla del papel. Reusa la triangulación de la malla de colisión de la sesión
@@ -1343,11 +1475,20 @@ fn sync_physics_mesh(
     //   siete son los que quitan la TURBULENCIA — un intento anterior de
     //   arreglarlo bajando esto a un paso conservaba el ritmo y conservaba
     //   también la turbulencia, porque atacaba el síntoma equivocado.
-    for _ in 0..PHYSICS_STEPS_PER_FRAME {
+    //
+    // Y con PRESUPUESTO para el trabajo APLAZABLE —construir y afinar el
+    // recorrido—, donde un paso es una muestra entera: medido, 60 ms con un
+    // patrón de 886 creases, así que ocho eran medio segundo por fotograma y la
+    // vista parecía colgada. Ver `physics_pacing`.
+    let deferrable = sess.is_building_trajectory() || sess.is_refining();
+    let inicio = bevy::platform::time::Instant::now();
+    let mut dados = 0;
+    while physics_pacing::keep_stepping(dados, inicio.elapsed(), deferrable) {
         if sess.is_settled() {
             break;
         }
         sess.step();
+        dados += 1;
     }
     // Con el recorrido ya calculado se puede medir cuánto se aleja de isométrico
     // la forma que se va a enseñar. El texto habla del SIMULADOR y no del
@@ -1920,6 +2061,9 @@ fn draw_overlay(
     transition: Res<ViewTransitionRes>,
     editor_mode: Res<EditorModeRes>,
     camera: Single<&GlobalTransform, With<Camera3d>>,
+    diag: Res<crate::fold_diagnosis::FoldDiagnosisRes>,
+    editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
+    editor_selection: Res<crate::editor_ui::EditorSelectionRes>,
     mut gizmos: Gizmos,
 ) {
     // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
@@ -1940,15 +2084,54 @@ fn draw_overlay(
     if let Some(view) = physics.0.as_ref() {
         let positions: Vec<Vec3> =
             view.session.positions().iter().map(fold_model::engine_to_render).collect();
-        for crease in &view.cp.creases {
-            if let Some(base) = fold_model::crease_base_color(crease.assignment) {
-                let color = crease_color(base, false, false);
-                gizmos.line(
-                    fold_model::toward_eye(positions[crease.v0], eye),
-                    fold_model::toward_eye(positions[crease.v1], eye),
-                    color,
-                );
-            }
+        // DIAGNÓSTICO (2a): con él activo, cada pliegue se pinta por lo que HACE
+        // frente a lo que pide el mando. Ver `crate::fold_diagnosis`.
+        let estado: std::collections::HashMap<usize, engine::diagnostics::FoldStatus> =
+            if diag.enabled {
+                crate::fold_diagnosis::current_diagnoses(&physics)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|d| (d.crease, d.status))
+                    .collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+        // ENLACE desde el patrón (2c): los trazos seleccionados en el editor.
+        let trazos: Vec<crate::crease_link::PaperSegment> = editor_selection
+            .0
+            .selected()
+            .iter()
+            .filter_map(|&id| match editor_doc.0.element(id)?.kind {
+                editor_core::document::ElementKind::Crease { p1, p2, .. } => Some((p1, p2)),
+                _ => None,
+            })
+            .collect();
+        let lado = editor_doc.0.paper_size();
+        for (k, crease) in view.cp.creases.iter().enumerate() {
+            let Some(base) = fold_model::crease_base_color(crease.assignment) else {
+                continue;
+            };
+            let (pa, pb) =
+                (view.cp.vertices[crease.v0].position, view.cp.vertices[crease.v1].position);
+            let (a, b) = ((pa.x, pa.y), (pb.x, pb.y));
+            let con_foco = diag.focus.is_some_and(|f| f.diagnosis.crease == k);
+            let color = if con_foco {
+                Color::WHITE
+            } else if !trazos.is_empty()
+                && crate::fold_diagnosis::on_selected_stroke(a, b, &trazos, lado)
+            {
+                Color::srgb(0.2, 0.85, 1.0)
+            } else if let Some(&s) = estado.get(&k) {
+                let c = crate::fold_diagnosis::status_color(s, base);
+                Color::srgb(c[0], c[1], c[2])
+            } else {
+                crease_color(base, false, false)
+            };
+            gizmos.line(
+                fold_model::toward_eye(positions[crease.v0], eye),
+                fold_model::toward_eye(positions[crease.v1], eye),
+                color,
+            );
         }
         return;
     }
@@ -2113,5 +2296,231 @@ mod afinado_tests {
         let nota = nota_del_afinado(Some(RefinementOutcome::NoCleanBand { antes: 0.1181 }))
             .expect("no poder usar nada también hay que decirlo");
         assert!(!nota.contains("no basto"), "no es el mismo motivo: {nota}");
+    }
+}
+
+/// La copia que dice «el 3D en memoria sale de ESTE documento» (`Built3dRes`)
+/// tiene que morir en CADA camino que sustituye el modelo o la sesión de física
+/// sin tocar el documento del editor. Si no, «Simular en 3D» enseñaría el
+/// preset en vez del patrón del usuario.
+///
+/// Cada test corre el SISTEMA REAL con un `World` mínimo, no una réplica: lo que
+/// se prueba es que el sistema invalida, no que un helper lo haga.
+#[cfg(test)]
+mod built_invalidation_tests {
+    use super::*;
+    use crate::build_task::{BuildRequest, Built3dRes};
+    use crate::editor::BuildFeedback;
+    use crate::fold_model::MIURA_3X3_JSON;
+    use crate::presets::PredefinedShape;
+    use bevy::ecs::system::RunSystemOnce;
+    use editor_core::document::EditorDocument;
+
+    fn miura_model() -> FoldModel {
+        FoldModel::from_json(MIURA_3X3_JSON).expect("el fixture debe resolver")
+    }
+
+    /// Mundo mínimo para los sistemas que sustituyen el modelo 3D: vista 3D
+    /// asentada, sin gesto, un candidato, y el 3D anotado como «construido».
+    fn world() -> World {
+        let mut world = World::new();
+        let model = miura_model();
+        world.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
+        world.insert_resource(FoldModelRes(model));
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.init_resource::<GestureRes>();
+        world.insert_resource(PresetRes(InputPreset::default()));
+        world.init_resource::<SelectionRes>();
+        world.init_resource::<DragFeedbackRes>();
+        world.init_resource::<CollisionHighlightRes>();
+        world.init_resource::<FoldAnimationRes>();
+        world.init_resource::<PhysicsSessionRes>();
+        world.init_resource::<InferenceStateRes>();
+        world.init_resource::<InferenceChannelRes>();
+        world.insert_resource(OrbitRes(OrbitState::default()));
+        let json = serde_json::json!({
+            "candidates": [
+                { "params": PredefinedShape::Dome.params().to_vec() },
+                { "params": PredefinedShape::Bridge.params().to_vec() },
+            ]
+        })
+        .to_string();
+        world.insert_resource(CandidatesRes(CandidateSet::from_infer_response(&json)));
+        world.spawn((Camera3d::default(), Projection::default()));
+        let mut built = Built3dRes::default();
+        built.record(EditorDocument::default(), BuildRequest::Rigid, BuildFeedback::Built);
+        world.insert_resource(built);
+        world
+    }
+
+    fn press(world: &mut World, key: KeyCode) {
+        world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+    }
+
+    /// L19c: Alt+← es «volver a la lista de proyectos» y NO además «un frame atrás» en
+    /// el visor 3D (un atajo, una acción).
+    #[test]
+    fn alt_flecha_izquierda_no_avanza_la_trayectoria_en_el_visor_3d() {
+        let mut world = world();
+        // Un paso adelante para tener hacia dónde retroceder.
+        press(&mut world, KeyCode::ArrowRight);
+        world.run_system_once(step_frame).unwrap();
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ArrowRight);
+        let antes = world.resource::<FoldModelRes>().0.snapshot();
+        press(&mut world, KeyCode::AltLeft);
+        press(&mut world, KeyCode::ArrowLeft);
+        world.run_system_once(step_frame).unwrap();
+        assert!(
+            world.resource::<FoldModelRes>().0.snapshot() == antes,
+            "Alt+← no debe retroceder un frame"
+        );
+        // Control: ← a secas sí retrocede.
+        let mut world = world_with_one_step();
+        let antes = world.resource::<FoldModelRes>().0.snapshot();
+        press(&mut world, KeyCode::ArrowLeft);
+        world.run_system_once(step_frame).unwrap();
+        assert!(world.resource::<FoldModelRes>().0.snapshot() != antes, "← a secas retrocede");
+    }
+
+    fn world_with_one_step() -> World {
+        let mut world = world();
+        press(&mut world, KeyCode::ArrowRight);
+        world.run_system_once(step_frame).unwrap();
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ArrowRight);
+        keys.clear();
+        world
+    }
+
+    fn still_reusable(world: &World) -> bool {
+        world
+            .resource::<Built3dRes>()
+            .reusable(&EditorDocument::default(), BuildRequest::Rigid)
+            .is_some()
+    }
+
+    /// CONTROL: un frame sin ninguna tecla no invalida. Sin esto los demás tests
+    /// pasarían aunque `still_reusable` estuviera roto.
+    #[test]
+    fn a_quiet_frame_keeps_the_copy() {
+        let mut world = world();
+        assert!(still_reusable(&world));
+        world.run_system_once(select_predefined_shape).unwrap();
+        world.run_system_once(cycle_candidates).unwrap();
+        world.run_system_once(physics_mode_toggle).unwrap();
+        assert!(still_reusable(&world), "sin entrada no cambia el 3D");
+    }
+
+    /// GARANTIZA: las teclas 1/2 (presets) invalidan la copia.
+    #[test]
+    fn loading_a_preset_invalidates_the_copy() {
+        let mut world = world();
+        press(&mut world, KeyCode::Digit1);
+        world.run_system_once(select_predefined_shape).unwrap();
+        assert!(!still_reusable(&world));
+    }
+
+    /// GARANTIZA: cambiar de candidato (PageUp/PageDown) invalida la copia.
+    #[test]
+    fn cycling_candidates_invalidates_the_copy() {
+        let mut world = world();
+        press(&mut world, KeyCode::PageDown);
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(!still_reusable(&world));
+    }
+
+    /// GARANTIZA: un candidato de IA que llega de `/infer` (tecla G) invalida la
+    /// copia.
+    #[test]
+    fn an_inference_response_invalidates_the_copy() {
+        let mut world = world();
+        let body = serde_json::json!({
+            "candidates": [{ "params": PredefinedShape::Dome.params().to_vec() }]
+        })
+        .to_string();
+        world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
+        world.run_system_once(consume_inference_response).unwrap();
+        assert!(!still_reusable(&world));
+    }
+
+    /// GARANTIZA: reiniciar la física (F5) invalida la copia: la sesión nueva
+    /// descarta el plegado y el afinado de la anterior.
+    #[test]
+    fn restarting_the_physics_invalidates_the_copy() {
+        let mut world = world();
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        assert!(world.resource::<PhysicsSessionRes>().0.is_some(), "la sesión se montó");
+        assert!(!still_reusable(&world));
+    }
+
+    /// Monta una sesión de física VIVA (la de un plegado por física anterior).
+    fn with_live_physics(world: &mut World) {
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let session = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .expect("el Miura monta sesión");
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
+            session,
+            cp,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        });
+    }
+
+    fn physics_is_off(world: &World) -> bool {
+        world.resource::<PhysicsSessionRes>().0.is_none()
+    }
+
+    /// Un modelo 3D NUEVO debe gobernar la escena: si la sesión de física vieja
+    /// sobrevive, el slider y la malla obedecen a ELLA (`physics.0` manda sobre
+    /// el modelo) y el patrón nuevo no se mueve. Esa era la causa de patrones
+    /// que «no pliegan» tras haber plegado otro por física.
+    #[test]
+    fn loading_a_preset_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        press(&mut world, KeyCode::Digit1);
+        world.run_system_once(select_predefined_shape).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    #[test]
+    fn cycling_candidates_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        press(&mut world, KeyCode::PageDown);
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    #[test]
+    fn an_inference_response_drops_the_old_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        let body = serde_json::json!({
+            "candidates": [{ "params": PredefinedShape::Dome.params().to_vec() }]
+        })
+        .to_string();
+        world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
+        world.run_system_once(consume_inference_response).unwrap();
+        assert!(physics_is_off(&world));
+    }
+
+    /// CONTROL: sin sustituir el modelo, la sesión viva se conserva.
+    #[test]
+    fn a_quiet_frame_keeps_the_physics_session() {
+        let mut world = world();
+        with_live_physics(&mut world);
+        world.run_system_once(select_predefined_shape).unwrap();
+        world.run_system_once(cycle_candidates).unwrap();
+        assert!(!physics_is_off(&world));
     }
 }

@@ -7,7 +7,7 @@ Visor 3D interactivo de crease patterns rígidamente plegables (Bevy 0.18,
 Desde la Fase 4.4 las funciones de IA y los presets son asistencia OPCIONAL:
 un panel de botones on-screen (esquina superior derecha) expone Generar (G),
 candidato anterior/siguiente (RePág/AvPág), domo/puente (1/2) y plegar/pausar
-(Espacio); la tecla `H` (o el botón "?") alterna un overlay con el mapa
+(Espacio); la tecla `?` (o el botón "?") alterna un overlay con el mapa
 completo de atajos, incluidos los de cámara. Cada botón dispara EXACTAMENTE
 el mismo camino de código que su atajo (catálogo puro en `src/ui_panel.rs`,
 adaptador Bevy en `src/ui.rs`), y el botón Generar se deshabilita mientras

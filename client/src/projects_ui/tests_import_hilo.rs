@@ -1,0 +1,90 @@
+//! LOW 2 (L19c): decodificar lo que se importa (PNG, PDF, SVG…) NO ocurre en el hilo
+//! que pinta. `import_files` reparte el trabajo a un hilo y el sistema de sondeo lo
+//! recoge; mientras tanto la lista dice que está importando. Y hay un tope de archivos
+//! por lote: el resto se avisa, no se traga en silencio.
+
+use super::tests::{client, listed};
+use super::*;
+use std::time::{Duration, Instant};
+
+const FOLD: &str = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[0,2]],"edges_assignment":["B","B","B","B","V"]}"#;
+
+fn fold(nombre: &str) -> IncomingFile {
+    IncomingFile { name: nombre.into(), bytes: Ok(FOLD.as_bytes().to_vec()) }
+}
+
+/// Un estado cuyo planificador va en un HILO (como en la app real).
+fn con_hilo() -> (ProjectsScreenRes, StoreClientRes) {
+    let mut state = ProjectsScreenRes::default();
+    state.use_planning_thread();
+    (state, client())
+}
+
+/// Sondea hasta que acaba todo (el hilo + las respuestas del almacén) o se agota el tope.
+fn hasta_terminar(state: &mut ProjectsScreenRes, c: &mut StoreClientRes) {
+    let limite = Instant::now() + Duration::from_secs(20);
+    while state.importing() > 0 && Instant::now() < limite {
+        state.poll_planned(c);
+        for e in c.drain() {
+            state.on_reply(&e, c);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(state.importing(), 0, "la importación no terminó");
+}
+
+#[test]
+fn importar_no_decodifica_ni_pide_nada_al_almacen_en_el_hilo_que_llama() {
+    let (mut state, mut c) = con_hilo();
+    state.import_files(vec![fold("a.fold"), fold("b.fold")], &mut c);
+    assert_eq!(state.importing(), 2, "dos archivos en marcha");
+    assert!(c.drain().is_empty(), "nada llega al almacén hasta que el hilo termina de decodificar");
+    assert_eq!(state.importing_text().as_deref(), Some("Importando 2 archivos…"));
+}
+
+#[test]
+fn lo_decodificado_por_el_hilo_acaba_creando_los_proyectos() {
+    let (mut state, mut c) = con_hilo();
+    state.import_files(vec![fold("a.fold"), fold("b.fold")], &mut c);
+    hasta_terminar(&mut state, &mut c);
+    listed(&mut state, &mut c);
+    assert_eq!(state.cards(UtcMillis(0)).len(), 2);
+    assert_eq!(state.importing_text(), None);
+    assert!(
+        state.notices().iter().any(|n| n.text.contains("Se importaron 2")),
+        "{:?}",
+        state.notices()
+    );
+}
+
+#[test]
+fn un_archivo_ilegible_o_invalido_se_cuenta_sin_parar_al_resto() {
+    let (mut state, mut c) = con_hilo();
+    let roto = IncomingFile { name: "roto.fold".into(), bytes: Ok(b"{ no es un patron".to_vec()) };
+    let mal = IncomingFile { name: "carpeta".into(), bytes: Err("es una carpeta".into()) };
+    state.import_files(vec![fold("a.fold"), roto, mal], &mut c);
+    hasta_terminar(&mut state, &mut c);
+    listed(&mut state, &mut c);
+    assert_eq!(state.cards(UtcMillis(0)).len(), 1);
+    assert!(state
+        .notices()
+        .iter()
+        .any(|n| n.level == Level::Error && n.text.contains("2 archivos")));
+}
+
+#[test]
+fn mas_archivos_que_el_tope_se_avisa_y_solo_se_importa_el_tope() {
+    let (mut state, mut c) = con_hilo();
+    let muchos: Vec<_> = (0..MAX_IMPORT_FILES + 5).map(|i| fold(&format!("p{i}.fold"))).collect();
+    state.import_files(muchos, &mut c);
+    assert_eq!(state.importing(), MAX_IMPORT_FILES);
+    hasta_terminar(&mut state, &mut c);
+    listed(&mut state, &mut c);
+    assert_eq!(state.cards(UtcMillis(0)).len(), MAX_IMPORT_FILES);
+    let aviso = state.notices().iter().find(|n| n.level == Level::Warning && n.text.contains("5"));
+    assert!(
+        aviso.is_some_and(|n| n.text.contains("solo")),
+        "avisa del resto: {:?}",
+        state.notices()
+    );
+}

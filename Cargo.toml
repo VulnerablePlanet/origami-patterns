@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "figure-protocol", "figure-worker"]
+members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store", "figure-protocol", "figure-worker"]
 
 # Perfil de la CI: OPTIMIZADO pero con las comprobaciones de debug PUESTAS.
 #
@@ -29,19 +29,33 @@ inherits = "release"
 debug-assertions = true
 overflow-checks = true
 
-# Perfil de DESARROLLO (`trunk serve`, `cargo run`): el MOTOR optimizado, el resto en debug.
+# Perfil de DESARROLLO (`cargo run -p client`, el del README): el MOTOR
+# optimizado; el resto, en debug.
 #
-# Es REQUISITO del Web Worker de la figura final (`figure-worker`), no una comodidad. Medido
-# en el spike de F3 (Chromium, la misma figura): sin esto el worker del perfil `dev` tarda 15
-# veces mas (Bookman 3,08 s contra 0,23 s; waterbomb 5 0,91 s contra 0,22 s); optimizar solo
-# las dependencias (`"*"`) NO ayuda (Bookman 4,35 s): el coste esta en el codigo del motor.
-# `debug-assertions` y `overflow-checks` siguen puestos (como en `[profile.ci]`), y las huellas
-# doradas salen identicas con y sin esto.
+# Medido con un patrón de la comunidad (el `dragon_drop` de Lang, 886 creases):
+# una muestra del recorrido por física tarda 5,64 s en debug contra 60 ms en
+# release — 94 veces. El visor da varias por fotograma, así que en debug cada
+# fotograma tardaba del orden de 45 s y la aplicación parecía colgada.
 #
-# CONFLICTO PREVISTO al fusionar con `f339b40` (cadena fix/3d-sin-reconstruir, y de ahi
-# `prueba/todo-junto`): esa rama anade el MISMO bloque `[profile.dev.package.engine]` (y otro
-# `"*"`) al final de este fichero. Se resuelve QUEDANDOSE CON SU version (es un superconjunto:
-# trae el comentario largo y el bloque de las dependencias); la de esta rama es solo el minimo
-# para que el worker no dependa de esa cadena.
+# SOLO `engine`, y está medido que basta: 57 ms por muestra, lo mismo que
+# optimizando TODAS las dependencias (63 ms). El álgebra de `nalgebra` es
+# genérica y se compila DENTRO de `engine`, así que hereda su nivel. Optimizar
+# también las dependencias (`[profile.dev.package."*"]`) era lo que se hizo
+# primero, y mató el CI: obliga a compilar Bevy entero optimizado, y
+# `client:wasm-build` pasó de ~15 min a superar el tope de 60 de GitLab.
+#
+# `debug-assertions` y `overflow-checks` NO se tocan (siguen puestos, como en
+# `dev`): el motor está lleno de `debug_assert!` que sostienen invariantes de
+# geometría, y esa red es lo que se quiere conservar al desarrollar. Es la misma
+# decisión que `[profile.ci]`, y trae su mismo aviso: optimizar CAMBIA la coma
+# flotante, y los tests de afinado son sensibles a ella.
+#
+# Es además REQUISITO del Web Worker de la figura final (`figure-worker`) en
+# `trunk serve`. Medido en el spike de F3 (Chromium, la misma figura): sin esto
+# el worker tarda 15 veces más (Bookman 3,08 s contra 0,23 s; waterbomb 5 0,91 s
+# contra 0,22 s), y las huellas doradas salen idénticas con y sin esto.
+#
+# Precio: depurar paso a paso DENTRO del motor ve variables optimizadas. Para
+# eso, comentar el bloque.
 [profile.dev.package.engine]
 opt-level = 3
