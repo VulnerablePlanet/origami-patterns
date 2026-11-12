@@ -370,3 +370,38 @@ mod teclado_y_campos_de_texto {
         }
     }
 }
+
+/// Integracion del diagnostico de pliegues con las pantallas: sus systems son del
+/// EDITOR. En la lista de proyectos no pueden tocar el foco (ni pulsar pliegues en un
+/// visor que no se ve): se probo con el foco de un pliegue que NO existe en la sesion
+/// fisica, que `sanitize_crease_focus` borraria si corriera.
+#[test]
+fn el_diagnostico_de_pliegues_solo_corre_en_el_editor() {
+    use client::fold_diagnosis::{CreaseFocus, FoldDiagnosisRes};
+    use engine::diagnostics::{CreaseDiagnosis, FoldStatus};
+
+    let mut app = app();
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.world_mut().resource_mut::<AppScreenRes>().request(Transition::BackToProjects);
+    app.update();
+    assert_eq!(screen(&app), AppScreen::Projects);
+
+    app.world_mut().resource_mut::<FoldDiagnosisRes>().focus = Some(CreaseFocus {
+        a: (0.0, 0.0),
+        b: (1.0, 1.0),
+        diagnosis: CreaseDiagnosis {
+            crease: 0,
+            asked: 1.0,
+            actual: 1.0,
+            status: FoldStatus::Reached,
+        },
+    });
+    app.update();
+    app.update();
+    assert!(
+        app.world().resource::<FoldDiagnosisRes>().focus.is_some(),
+        "el diagnostico corrio en la pantalla de proyectos"
+    );
+}

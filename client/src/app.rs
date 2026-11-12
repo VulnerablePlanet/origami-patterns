@@ -332,7 +332,10 @@ impl Plugin for ClientPlugin {
                 crate::fold_diagnosis::editor_center_on_focus,
                 crate::fold_diagnosis::draw_crease_focus_2d,
             )
-                .chain(),
+                .chain()
+                // Son del editor (incluido su visor 3D): en la lista de proyectos
+                // no hay foco que sanear ni pliegue que pulsar.
+                .in_set(ScreenSet::Editor),
         );
         app.add_plugins(EguiPlugin::default())
             // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
