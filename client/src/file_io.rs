@@ -39,6 +39,10 @@ const AUTOSAVE_KEY: &str = "origami-autosave";
 #[cfg(target_arch = "wasm32")]
 const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
 
+/// Cuánto se espera antes de revocar la URL de una descarga (S5): ver la prueba.
+#[cfg(any(target_arch = "wasm32", test))]
+const REVOKE_URL_DELAY_MS: i32 = 1_000;
+
 /// Acción del menú Archivo pendiente de ejecutar (la emite la barra de menú
 /// en el pass de egui; la consume [`handle_file_actions`] en Update).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +278,19 @@ mod platform {
         anchor.set_href(&url);
         anchor.set_download(suggested);
         anchor.click();
-        let _ = web_sys::Url::revoke_object_url(&url);
+        // Revocar justo tras `click()` hace que Safari aborte la descarga: se espera.
+        let revoke_url = url.clone();
+        let revoke = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = web_sys::Url::revoke_object_url(&revoke_url);
+        });
+        let scheduled = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            revoke.unchecked_ref(),
+            super::REVOKE_URL_DELAY_MS,
+        );
+        if scheduled.is_err() {
+            // Sin temporizador: mejor revocar ya (el comportamiento de siempre) que filtrar el Blob.
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
         Ok(true)
     }
 
@@ -1358,6 +1374,14 @@ pub fn autosave_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S5: Safari puede abortar una descarga si se revoca su URL nada más `click()`;
+    /// «Exportar todo» hace una por proyecto. Se espera lo bastante para que el
+    /// navegador la haya leído y no tanto como para retener el Blob indefinidamente.
+    #[test]
+    fn la_url_de_descarga_se_revoca_con_retardo_suficiente_pero_acotado() {
+        assert!((1_000..=10_000).contains(&REVOKE_URL_DELAY_MS), "{REVOKE_URL_DELAY_MS} ms");
+    }
 
     /// GARANTIZA (tarea 5.3, spec `pattern-import` "despacho por contenido,
     /// no por extensión"): el primer carácter no blanco `{` se reconoce
