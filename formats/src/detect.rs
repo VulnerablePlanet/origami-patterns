@@ -285,7 +285,7 @@ fn unknown_texts(kind: UnknownKind) -> (&'static str, &'static str) {
     match kind {
         UnknownKind::Text => (
             "no es FOLD, ni SVG, ni .cp (ninguna mayoría de líneas con 5 números)",
-            "si sabes que es un .cp, pulsa «Abrir igualmente como .cp»; si no, exporta desde el programa de origen",
+            "si sabes que es un .cp, ábrelo con Archivo, Importar patrón y pulsa «Abrir igualmente como .cp» en el aviso; si no, exporta desde el programa de origen",
         ),
         UnknownKind::Binary => (
             "no coincide con ninguna firma conocida",
@@ -1764,5 +1764,16 @@ mod tests {
         unicas.sort_unstable();
         unicas.dedup();
         assert_eq!(unicas.len(), etiquetas.len());
+    }
+
+    /// F3.6: la sugerencia del texto no reconocido nombra el botón REAL y dónde
+    /// está (no promete un botón que el usuario no ve).
+    #[test]
+    fn la_sugerencia_del_texto_desconocido_nombra_el_boton_y_donde_esta() {
+        let Detected::Unknown(u) = detect(b"hola mundo, esto no es un patron", None) else {
+            panic!("texto desconocido");
+        };
+        assert!(u.suggestion.contains("Abrir igualmente como .cp"), "{}", u.suggestion);
+        assert!(u.suggestion.contains("Importar patrón"), "{}", u.suggestion);
     }
 }

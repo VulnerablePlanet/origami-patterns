@@ -86,6 +86,21 @@ pub enum SvgContentNote {
     OpacityIgnored { count: usize },
 }
 
+impl SvgContentNote {
+    /// El aviso en texto para el usuario (barra de estado y avisos de la lista).
+    pub fn text(&self) -> String {
+        match self {
+            SvgContentNote::EmbeddedImage { count } => format!(
+                "{count} imagen(es) incrustada(s) ignorada(s): son píxeles, no trazos que plegar"
+            ),
+            SvgContentNote::OpacityIgnored { count } => format!(
+                "{count} pliegue(s) con opacidad menor que 1: la opacidad se ignora y el \
+                 pliegue entra completo"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SvgError {
     Xml(String),
@@ -897,5 +912,13 @@ mod tests {
             <g opacity="0.5"><line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/></g>
         </svg>"##;
         assert!(parse(svg).expect("importa").content_notes.is_empty());
+    }
+
+    #[test]
+    fn los_avisos_de_contenido_del_svg_se_dicen_en_texto() {
+        let t = SvgContentNote::EmbeddedImage { count: 3 }.text();
+        assert!(t.contains('3') && t.contains("imagen"), "{t}");
+        let t = SvgContentNote::OpacityIgnored { count: 2 }.text();
+        assert!(t.contains('2') && t.contains("opacidad"), "{t}");
     }
 }
