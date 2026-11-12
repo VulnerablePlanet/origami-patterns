@@ -56,11 +56,11 @@ pub fn view_plane_delta(
 }
 
 /// Convierte un delta en coordenadas de render de Bevy (Y hacia arriba) a
-/// coordenadas del engine (pliegue en Z): el intercambio (x, y, z) → (x, z, y),
-/// inverso exacto de `fold_model::engine_to_render` (la permutación es
-/// involutiva).
+/// coordenadas del engine (pliegue en Z): (x, y, z) → (x, −z, y), inverso
+/// exacto de `fold_model::engine_to_render` (la rotación inversa, no la misma:
+/// ya no es una permutación involutiva).
 pub fn render_delta_to_engine(delta: Vec3) -> Vector3<f64> {
-    Vector3::new(delta.x as f64, delta.z as f64, delta.y as f64)
+    Vector3::new(delta.x as f64, -delta.z as f64, delta.y as f64)
 }
 
 /// Feedback de un drag proyectado, para la UI (2.4: log + gizmo simple; el
@@ -147,12 +147,12 @@ mod tests {
         assert!(view_plane_delta(&sideways, &curr, near_anchor, forward).is_none());
     }
 
-    /// GARANTIZA: la conversión render→engine es el intercambio (x,y,z)→(x,z,y),
-    /// inverso exacto de `engine_to_render` (round-trip identidad).
+    /// GARANTIZA: la conversión render→engine es (x,y,z)→(x,−z,y), inverso
+    /// exacto de `engine_to_render` (round-trip identidad).
     #[test]
     fn render_engine_delta_roundtrip() {
         let d = render_delta_to_engine(Vec3::new(1.0, 2.0, 3.0));
-        assert_eq!((d.x, d.y, d.z), (1.0, 3.0, 2.0));
+        assert_eq!((d.x, d.y, d.z), (1.0, -3.0, 2.0));
         let back = crate::fold_model::engine_to_render(&nalgebra::Point3::new(d.x, d.y, d.z));
         assert_eq!(back, Vec3::new(1.0, 2.0, 3.0));
     }

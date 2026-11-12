@@ -15,7 +15,7 @@
 //! predefinidas domo/puente (3.3) y los sketches del editor manual (4.1)
 //! pasan OBLIGATORIAMENTE por la validación local del engine antes de poder
 //! mostrarse. Desde 4.4 la IA y los presets son asistencia OPCIONAL relegada
-//! a un panel de acciones y un overlay de ayuda (tecla `H`): cada botón
+//! a un panel de acciones y un overlay de ayuda (tecla `?`): cada botón
 //! dispara EXACTAMENTE el mismo camino de código que su atajo (mensaje
 //! `ui::UiActionMsg` fundido con la tecla sobre el mismo predicado puro de
 //! `input_map`). Desde 6.0 esa UI se pinta con egui (`bevy_egui`, workspace
@@ -28,26 +28,53 @@
 //! geometría en `engine::planar` y el veredicto en `validate_crease_pattern`.
 
 pub mod app;
+pub mod app_screen;
+pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;
 pub mod collision_feedback;
+pub mod crease_link;
 pub mod drag;
 pub mod editor;
 pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod editor_view;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod file_drop;
 pub mod file_io;
 pub mod fold_animation;
+pub mod fold_diagnosis;
 pub mod fold_fraction;
 pub mod fold_model;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod folder_settings;
 pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
+pub mod input_gate;
 pub mod input_map;
+pub mod keyboard;
+pub mod legacy_autosave;
+pub mod physics_pacing;
 pub mod picking;
 pub mod presets;
+pub mod project_session;
+pub mod project_store;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod projects_startup;
+pub mod projects_ui;
+pub mod projects_view;
+pub mod read_only;
+pub mod rename;
 pub mod selection;
+pub mod toasts;
 pub mod ui;
 pub mod ui_panel;
 pub mod view_transition;
+pub mod web_durability;
+pub mod web_import;
+#[cfg(target_arch = "wasm32")]
+pub mod web_startup;
+pub mod web_storage;
+pub mod web_tabs;

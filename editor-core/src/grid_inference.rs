@@ -277,9 +277,133 @@ pub fn infer_grid_spec(
     (spec, notes)
 }
 
+/// Rejilla A LA ESCALA DEL PATRON, para cuando [`infer_grid_spec`] no encuentra
+/// ninguna EXACTA.
+///
+/// # Por que existe
+///
+/// Un patron del metodo del arbol —los de Lang— no cae en rejilla y nunca va a
+/// caer: sus coordenadas no son fracciones del papel. Medido en su `dragon_drop`:
+/// la coordenada 0,045459 no ajusta a ninguna fraccion con denominador <= 512.
+/// Ahi `infer_grid_spec` devuelve `Off` y hace bien, porque decir «la rejilla es
+/// esta» seria mentir.
+///
+/// Pero quedarse sin NINGUNA linea de referencia deja al usuario sin nada con lo
+/// que medir a ojo, y el patron hay que poder editarlo igual. Esto da una
+/// cuadricula HONESTA: no es la del patron —no la hay— sino una a su MISMA
+/// ESCALA, sacada del espaciado tipico de su propia geometria.
+///
+/// # Por que la MEDIANA del espaciado y no una cifra fija
+///
+/// Un 16 fijo puede quedar ridiculo en los dos sentidos: gigante en un patron de
+/// 60 pliegues por lado, o inutilmente fino en uno de cuatro. La mediana de los
+/// huecos entre coordenadas distintas mide el tamano del detalle que el autor
+/// dibujo, que es exactamente la escala a la que se va a editar.
+///
+/// Se toma la MEDIANA y no la media porque un patron real trae huecos enormes
+/// —de un extremo del papel al otro— que arrastran la media y dejan una rejilla
+/// absurdamente gruesa. Es el mismo criterio, y por la misma razon, que el
+/// `fundamental_pitch` del importador de PNG.
+///
+/// El resultado se acota a `[4, 64]`: por debajo no ayuda a medir y por encima el
+/// lienzo se vuelve una mancha. Las diagonales quedan APAGADAS: inventarlas
+/// sugiere un box pleating que este patron no es.
+pub fn grid_by_scale(paper_extent: (f64, f64), vertices: &[(f64, f64)]) -> GridFamilies {
+    let divisiones = |lado: f64, coords: &mut Vec<f64>| -> u32 {
+        if lado <= 0.0 || coords.len() < 2 {
+            return DEFAULT_FALLBACK_DIVISIONS;
+        }
+        coords.sort_by(f64::total_cmp);
+        let minimo = lado * GRID_TOLERANCE.max(1e-9);
+        let mut huecos: Vec<f64> =
+            coords.windows(2).map(|p| p[1] - p[0]).filter(|d| *d > minimo).collect();
+        if huecos.is_empty() {
+            return DEFAULT_FALLBACK_DIVISIONS;
+        }
+        huecos.sort_by(f64::total_cmp);
+        let paso = huecos[huecos.len() / 2];
+        ((lado / paso).round() as i64).clamp(4, 64) as u32
+    };
+    let mut xs: Vec<f64> = vertices.iter().map(|v| v.0).collect();
+    let mut ys: Vec<f64> = vertices.iter().map(|v| v.1).collect();
+    GridFamilies {
+        vertical: divisiones(paper_extent.0, &mut xs),
+        horizontal: divisiones(paper_extent.1, &mut ys),
+        diag45: 0,
+    }
+}
+
+/// Divisiones de la rejilla de escala cuando no hay geometria de la que medir
+/// (patron vacio o de un solo punto). 16 es un preset del panel y un termino
+/// medio razonable; no pretende ser mas que eso.
+pub const DEFAULT_FALLBACK_DIVISIONS: u32 = 16;
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA que la rejilla de ESCALA sale del espaciado del patron.
+    ///
+    /// Un patron cuyo detalle mas repetido mide un doceavo del papel recibe una
+    /// cuadricula de 12, no una cifra fija: es la escala a la que se va a editar.
+    #[test]
+    fn la_rejilla_de_escala_sale_del_espaciado_del_patron() {
+        let papel = (12.0, 12.0);
+        // Coordenadas cada 1.0 sobre un papel de 12: doce divisiones.
+        let vertices: Vec<(f64, f64)> = (0..=12).map(|i| (f64::from(i), f64::from(i))).collect();
+        let f = grid_by_scale(papel, &vertices);
+        assert_eq!((f.vertical, f.horizontal), (12, 12));
+        assert_eq!(f.diag45, 0, "las diagonales NO se inventan: sugerirían box pleating");
+    }
+
+    /// GARANTIZA que manda la MEDIANA y no la media.
+    ///
+    /// Un patron real trae huecos enormes —de un extremo del papel al otro— junto
+    /// a su detalle fino. Con la media, un solo hueco grande deja una rejilla
+    /// absurdamente gruesa; con la mediana, el detalle sigue mandando. Es el mismo
+    /// criterio que el `fundamental_pitch` del importador de PNG.
+    #[test]
+    fn un_hueco_enorme_no_engorda_la_rejilla() {
+        let papel = (100.0, 100.0);
+        // Nueve huecos de 1.0 y uno de 90: la media es 9.9 (≈10 divisiones), la
+        // mediana es 1.0 (100 divisiones, que el tope baja a 64).
+        let mut xs: Vec<f64> = (0..=9).map(f64::from).collect();
+        xs.push(99.0);
+        let vertices: Vec<(f64, f64)> = xs.iter().map(|x| (*x, *x)).collect();
+        let f = grid_by_scale(papel, &vertices);
+        assert!(
+            f.vertical >= 32,
+            "con la mediana la rejilla es FINA ({}); con la media saldría ~10",
+            f.vertical
+        );
+    }
+
+    /// GARANTIZA que sin geometria de la que medir no se devuelve basura: ni 0
+    /// divisiones (que `set_grid_families` rechazaría) ni un numero absurdo.
+    #[test]
+    fn sin_geometria_la_rejilla_de_escala_cae_en_el_defecto() {
+        let f = grid_by_scale((10.0, 10.0), &[]);
+        assert_eq!(
+            (f.vertical, f.horizontal),
+            (DEFAULT_FALLBACK_DIVISIONS, DEFAULT_FALLBACK_DIVISIONS)
+        );
+        let g = grid_by_scale((10.0, 10.0), &[(1.0, 1.0)]);
+        assert_eq!(
+            (g.vertical, g.horizontal),
+            (DEFAULT_FALLBACK_DIVISIONS, DEFAULT_FALLBACK_DIVISIONS)
+        );
+    }
+
+    /// GARANTIZA el TOPE por arriba: un patron con detalle microscopico no
+    /// convierte el lienzo en una mancha.
+    #[test]
+    fn la_rejilla_de_escala_tiene_tope() {
+        let papel = (100.0, 100.0);
+        let vertices: Vec<(f64, f64)> =
+            (0..=200).map(|i| (f64::from(i) * 0.01, f64::from(i) * 0.01)).collect();
+        let f = grid_by_scale(papel, &vertices);
+        assert_eq!((f.vertical, f.horizontal), (64, 64), "acotada a 64");
+    }
 
     /// GARANTIZA (spec grid-inference, "inferencia por fracciones
     /// continuas"): vértices que caen en una rejilla de 16 divisiones por

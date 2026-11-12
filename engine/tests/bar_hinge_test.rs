@@ -4,7 +4,8 @@
 
 use engine::analytic::collinear_from_zigzag;
 use engine::bar_hinge::{
-    bar_hinge_solve, vertex_loop_closure_residual, BarHingeConfig, RigidFoldError,
+    bar_hinge_solve, rigid_blocking_vertices, vertex_loop_closure_residual, BarHingeConfig,
+    RigidFoldError,
 };
 use engine::cp::{CreaseId, CreasePattern, VertexId};
 
@@ -196,4 +197,76 @@ fn a_blank_sheet_is_refused_by_name_instead_of_crashing() {
         matches!(err, RigidFoldError::NoFoldCreases),
         "se esperaba NoFoldCreases, se obtuvo {err:?}"
     );
+}
+
+/// Hoja con un vértice INTERIOR en (0.5, 0.5) del que salen los pliegues dados
+/// (cada uno termina en su propio vértice de borde, en `puntas`). Sin caras:
+/// `rigid_blocking_vertices` solo mira la estrella del vértice.
+fn star_cp(puntas: &[(f64, f64)]) -> CreasePattern {
+    use engine::cp::{Crease, CreaseAssignment, Vertex};
+    let mut vertices =
+        vec![Vertex { position: nalgebra::Point2::new(0.5, 0.5), is_boundary: false }];
+    let mut creases = Vec::new();
+    for (i, &(x, y)) in puntas.iter().enumerate() {
+        vertices.push(Vertex { position: nalgebra::Point2::new(x, y), is_boundary: true });
+        creases.push(Crease {
+            v0: 0,
+            v1: i + 1,
+            assignment: if i % 2 == 0 {
+                CreaseAssignment::Mountain
+            } else {
+                CreaseAssignment::Valley
+            },
+            target_fold_angle: 0.0,
+        });
+    }
+    CreasePattern { vertices, creases, faces: Vec::new() }
+}
+
+/// El caso del Bookman: dos pliegues EN ANGULO (una V) en un vertice interior
+/// no giran. Hay que devolver ese vertice, con su posicion en el papel.
+#[test]
+fn a_degree_two_vertex_with_creases_at_an_angle_blocks() {
+    let cp = star_cp(&[(0.0, 0.0), (1.0, 0.0)]);
+    assert_eq!(rigid_blocking_vertices(&cp), vec![0]);
+}
+
+/// Dos pliegues que forman UNA RECTA si giran (cruzan recto): no bloquean.
+#[test]
+fn a_degree_two_vertex_with_a_straight_line_does_not_block() {
+    let cp = star_cp(&[(0.0, 0.5), (1.0, 0.5)]);
+    assert!(rigid_blocking_vertices(&cp).is_empty());
+}
+
+/// Tres pliegues en tres direcciones distintas (sin ningun par colineal): lo
+/// que el aviso describe como «no gira».
+#[test]
+fn a_degree_three_vertex_with_three_distinct_directions_blocks() {
+    let cp = star_cp(&[(1.0, 0.5), (0.0, 1.0), (0.0, 0.0)]);
+    assert_eq!(rigid_blocking_vertices(&cp), vec![0]);
+}
+
+/// Una T (dos colineales y uno suelto) SI gira por la recta: no se acusa.
+#[test]
+fn a_degree_three_vertex_with_a_collinear_pair_does_not_block() {
+    let cp = star_cp(&[(0.0, 0.5), (1.0, 0.5), (0.5, 1.0)]);
+    assert!(rigid_blocking_vertices(&cp).is_empty());
+}
+
+/// Un vertice de borde nunca bloquea (no es interior), y los de grado 4 no son
+/// de este criterio.
+#[test]
+fn boundary_and_degree_four_vertices_are_not_blockers() {
+    let mut cp = star_cp(&[(0.0, 0.0), (1.0, 0.0)]);
+    cp.vertices[0].is_boundary = true;
+    assert!(rigid_blocking_vertices(&cp).is_empty());
+    let cp4 = star_cp(&[(1.0, 0.5), (0.5, 1.0), (0.0, 0.5), (0.5, 0.0)]);
+    assert!(rigid_blocking_vertices(&cp4).is_empty());
+}
+
+/// El Miura 3x3 pliega rigido: ningun vertice suyo bloquea.
+#[test]
+fn miura_has_no_blockers() {
+    let cp = CreasePattern::from_json_str(MIURA_3X3).unwrap();
+    assert!(rigid_blocking_vertices(&cp).is_empty());
 }

@@ -1,17 +1,18 @@
-//! Punto de entrada nativo del visor 3D (el target WASM llega en Fase 3).
+//! Punto de entrada del visor 3D.
 
 use bevy::prelude::*;
 use client::app::ClientPlugin;
 
 fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Origami Patterns — visor 3D".into(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        }))
-        .add_plugins(ClientPlugin)
-        .run();
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins.set(client::project_session::window_plugin()))
+        .add_plugins(ClientPlugin);
+    // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
+    // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
+    // rojo permanente si el navegador no lo ofrece).
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::projects_startup::ProjectsStartupPlugin::from_system());
+    #[cfg(target_arch = "wasm32")]
+    app.add_plugins(client::web_startup::WebStartupPlugin);
+    app.run();
 }

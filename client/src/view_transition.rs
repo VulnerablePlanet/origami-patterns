@@ -138,9 +138,13 @@ pub fn ease_smoothstep(t: f64) -> f64 {
 
 /// Layout 2D del patrón: las coordenadas de PAPEL de `cp.vertices[].position`
 /// llevadas al convenio de render (papel sobre el "suelo" XZ de Bevy, misma
-/// permutación que `fold_model::engine_to_render` con z = 0).
+/// frontera que el editor: `editor::paper_point_to_render`, que coincide con
+/// `fold_model::engine_to_render` con z = 0).
 pub fn flat_layout_positions(cp: &CreasePattern) -> Vec<Vec3> {
-    cp.vertices.iter().map(|v| Vec3::new(v.position.x as f32, 0.0, v.position.y as f32)).collect()
+    cp.vertices
+        .iter()
+        .map(|v| crate::editor::paper_point_to_render((v.position.x, v.position.y)))
+        .collect()
 }
 
 /// Mezcla las posiciones de render entre el 3D actual y el layout 2D.
@@ -205,7 +209,8 @@ impl Default for FreeArea {
 /// 3. **Centrado en el ÁREA LIBRE** (`free`), no en el viewport completo.
 ///
 /// Mapeo (con yaw 0 y pitch −90°): pantalla-horizontal ↔ mundo **X**,
-/// pantalla-vertical ↔ mundo **−Z**; y el papel entra como `(px, py) → (x, z)`.
+/// pantalla-vertical ↔ mundo **−Z**; y el papel entra como `(px, py) → (x, −z)`
+/// (ver `editor::paper_point_to_render`), así que su y SUBE en pantalla.
 pub fn editor_top_down_orbit(
     center: Vec3,
     half_extent: f32,
@@ -427,6 +432,35 @@ mod tests {
         let center = (min + max) * 0.5;
         assert!((orbit.target - center).length() < 1e-5, "encuadra el centro del patrón");
         assert!(orbit.eye().y > 0.0, "la cámara queda por encima del papel");
+    }
+
+    /// GARANTIZA (orientación): con la vista del editor recta, la y del
+    /// DOCUMENTO sube en PANTALLA y la x va a la derecha, que es como la dibujan
+    /// los tres exports y como la lee el import de PNG. Antes la y bajaba: el
+    /// patrón se veía en espejo respecto a sus propios ficheros.
+    #[test]
+    fn document_y_points_up_on_screen() {
+        let orbit = editor_top_down_orbit(Vec3::ZERO, 1.0, 0.0, FOV, 1.0, FreeArea::default());
+        let (right, up) = (orbit.rotation() * Vec3::X, orbit.rotation() * Vec3::Y);
+        let o = crate::editor::paper_point_to_render((0.0, 0.0));
+        let doc_x = crate::editor::paper_point_to_render((1.0, 0.0)) - o;
+        let doc_y = crate::editor::paper_point_to_render((0.0, 1.0)) - o;
+        assert!(doc_y.dot(up) > 0.99, "y del documento hacia ARRIBA: {}", doc_y.dot(up));
+        assert!(doc_x.dot(right) > 0.99, "x del documento a la DERECHA: {}", doc_x.dot(right));
+    }
+
+    /// GARANTIZA: el layout plano del 3D coincide con el del editor y con
+    /// `engine_to_render` en z = 0 (la transición 2D↔3D no voltea el patrón).
+    #[test]
+    fn flat_layout_matches_editor_and_engine() {
+        let model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
+        let layout = flat_layout_positions(&model.cp);
+        for (v, p) in model.cp.vertices.iter().zip(&layout) {
+            let (x, y) = (v.position.x, v.position.y);
+            assert_eq!(*p, crate::editor::paper_point_to_render((x, y)));
+            let e = crate::fold_model::engine_to_render(&nalgebra::Point3::new(x, y, 0.0));
+            assert_eq!(*p, e);
+        }
     }
 
     // --- Cámara del editor 2D (papel recto, ajustado y centrado) -------------

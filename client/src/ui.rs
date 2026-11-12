@@ -28,6 +28,7 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
+use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -98,8 +99,10 @@ pub fn workspace_ui(
     mut palette: ResMut<CommandPaletteRes>,
     mut model: ResMut<crate::app::FoldModelRes>,
     mut physics: ResMut<crate::app::PhysicsSessionRes>,
+    mut diagnosis: ResMut<crate::fold_diagnosis::FoldDiagnosisRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
+    mut project: crate::project_session::ProjectHeaderParams,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -114,9 +117,10 @@ pub fn workspace_ui(
         &editor_feedback,
         &mut file_action,
         &mut generator,
+        &mut project,
         &mut writer,
     );
-    fold_bar(ctx, &editor_mode, &mut model, &mut physics);
+    fold_bar(ctx, &editor_mode, &mut model, &mut physics, &mut diagnosis, &mut writer);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
@@ -139,6 +143,8 @@ fn fold_bar(
     editor_mode: &EditorModeRes,
     model: &mut crate::app::FoldModelRes,
     physics: &mut crate::app::PhysicsSessionRes,
+    diagnosis: &mut crate::fold_diagnosis::FoldDiagnosisRes,
+    writer: &mut MessageWriter<UiActionMsg>,
 ) {
     if editor_mode.0 {
         return; // en el editor 2D no hay nada que plegar
@@ -157,6 +163,48 @@ fn fold_bar(
             );
             ui.monospace(format!("{:>3.0}%", fraction * 100.0));
             ui.weak(if physics_active { "(fisica)" } else { "(rigido)" });
+            // Lo que la física calcula por DETRÁS. Con un patrón grande el
+            // recorrido tarda segundos en completarse y, sin esto, la vista
+            // parecía colgada. Ver `physics_pacing`.
+            let progreso = physics.0.as_ref().and_then(|v| physics_progress(&v.session));
+            match progreso {
+                Some(PhysicsProgress::Building(hecho)) => {
+                    ui.separator();
+                    ui.spinner();
+                    ui.add(
+                        egui::ProgressBar::new(hecho as f32)
+                            .desired_width(160.0)
+                            .text(format!("Plegando por fisica… {:.0}%", hecho * 100.0)),
+                    );
+                }
+                Some(PhysicsProgress::Refining { fraction, status }) => {
+                    // El tiempo transcurrido sale del reloj de egui (vale en
+                    // nativo y en web) con el instante de arranque guardado en
+                    // su memoria temporal.
+                    let ahora = ctx.input(|i| i.time);
+                    let id = egui::Id::new("refine_started_at");
+                    let inicio = ctx.data_mut(|d| *d.get_temp_mut_or_insert_with(id, || ahora));
+                    let nota = refining_note(
+                        fraction,
+                        &status,
+                        std::time::Duration::from_secs_f64((ahora - inicio).max(0.0)),
+                    );
+                    ui.separator();
+                    ui.spinner();
+                    ui.add(
+                        egui::ProgressBar::new(nota.fraction)
+                            .desired_width(260.0)
+                            .text(nota.bar_text),
+                    );
+                    ui.weak(nota.detail);
+                    // Avisa al motor gráfico: sin entrada del usuario la barra no
+                    // se repintaría y el tiempo transcurrido se quedaría congelado.
+                    ctx.request_repaint_after(std::time::Duration::from_millis(500));
+                }
+                None => {
+                    ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("refine_started_at")));
+                }
+            }
             if slider.changed() {
                 match physics.0.as_mut() {
                     Some(view) => view.session.set_fold_progress(fraction),
@@ -164,6 +212,52 @@ fn fold_bar(
                 }
             }
         });
+        // DIAGNÓSTICO DE PLEGADO (2a + 2c): solo con física, que es donde un
+        // pliegue puede no hacer lo que se le pide (el camino rígido llega por
+        // construcción). Ver `crate::fold_diagnosis`.
+        if physics_active {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut diagnosis.enabled, "Diagnóstico de pliegues").on_hover_text(
+                    "pinta cada pliegue segun lo que hace frente a lo que pide el mando:                      verde alcanza, ambar se queda corto, morado se dobla al reves",
+                );
+                if diagnosis.enabled {
+                    if let Some(ds) = crate::fold_diagnosis::current_diagnoses(physics) {
+                        let r = engine::diagnostics::DiagnosisSummary::of(&ds);
+                        ui.colored_label(
+                            egui::Color32::from_rgb(64, 204, 89),
+                            format!("{} alcanzan", r.reached),
+                        );
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 166, 26),
+                            format!("{} cortos", r.short),
+                        );
+                        ui.colored_label(
+                            egui::Color32::from_rgb(191, 89, 242),
+                            format!("{} al revés", r.reversed),
+                        );
+                    }
+                    ui.weak("· pulsa un pliegue para ver su detalle");
+                }
+                if let Some(f) = diagnosis.focus {
+                    ui.separator();
+                    ui.label(format!(
+                        "Pliegue seleccionado: {}",
+                        crate::fold_diagnosis::status_text(&f.diagnosis)
+                    ));
+                    if ui
+                        .button("Ver en el patrón (E)")
+                        .on_hover_text("abre el editor centrado en el trazo de este pliegue")
+                        .clicked()
+                    {
+                        diagnosis.center_on_enter = true;
+                        writer.write(UiActionMsg(UiAction::ToggleEditor));
+                    }
+                    if ui.small_button("✕").on_hover_text("quitar la selección").clicked() {
+                        diagnosis.focus = None;
+                    }
+                }
+            });
+        }
     });
 }
 
@@ -271,6 +365,45 @@ fn export_menu(
     });
 }
 
+/// Una entrada del menú Archivo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMenuEntry {
+    Item(&'static str, crate::file_io::FileAction),
+    Separator,
+}
+
+/// Las entradas de la parte de PROYECTO del menú Archivo (los exports de patrón
+/// con perfil van aparte, debajo).
+///
+/// Con un proyecto del almacén abierto, «Abrir proyecto…» y «Guardar proyecto…»
+/// desaparecen: abrir es la pantalla de proyectos y guardar es implícito.
+/// «Exportar .origami…» es la acción EXPLÍCITA de sacar una copia a un archivo.
+/// Sin proyecto del almacén (solo el modo anterior a los proyectos) el menú es el de siempre.
+pub fn file_menu_entries(store_mode: bool) -> Vec<FileMenuEntry> {
+    use crate::file_io::FileAction;
+    use FileMenuEntry::{Item, Separator};
+    let mut entries = vec![Item("Nuevo proyecto", FileAction::NewProject)];
+    if store_mode {
+        entries.push(Item("Exportar .origami…", FileAction::ExportProject));
+    } else {
+        entries.push(Item("Abrir proyecto…", FileAction::OpenProject));
+        entries.push(Item("Guardar proyecto…", FileAction::SaveProject));
+    }
+    entries.push(Separator);
+    entries.push(Item("Importar patrón…", FileAction::ImportPattern));
+    entries.push(Item("Pegar patrón…", FileAction::PastePattern));
+    entries.push(Item("Exportar FOLD…", FileAction::ExportFold));
+    entries
+}
+
+/// ¿Está habilitada una entrada del menú Archivo? En solo lectura (T17.1) las que
+/// meten un patrón en el documento se apagan; exportar y empezar otro proyecto no
+/// cambian el abierto y siguen vivas.
+pub fn file_entry_enabled(action: crate::file_io::FileAction, writable: bool) -> bool {
+    use crate::file_io::FileAction;
+    writable || !matches!(action, FileAction::ImportPattern | FileAction::PastePattern)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn top_bar(
     ctx: &egui::Context,
@@ -279,13 +412,18 @@ fn top_bar(
     editor_feedback: &EditorFeedbackRes,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
+    project: &mut crate::project_session::ProjectHeaderParams,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     use crate::file_io::FileAction;
     let generate_enabled =
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
+    let store_mode = project.in_store_mode();
+    let writable = project.allows_edits();
     egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
+            // «‹ Proyectos» y el estado del guardado: solo con un proyecto abierto.
+            project.paint(ui);
             ui.menu_button("Ayuda", |ui| {
                 for spec in ui_panel::actions_in(Surface::Ayuda) {
                     if ui.button(spec.label).clicked() {
@@ -301,17 +439,20 @@ fn top_bar(
                 // clausura; los exports de abajo lo necesitan otra vez.
                 {
                     let mut item = |ui: &mut egui::Ui, label: &str, action: FileAction| {
-                        if ui.button(label).clicked() {
+                        let enabled = file_entry_enabled(action, writable);
+                        if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
                             file_action.0 = Some(action);
                             ui.close();
                         }
                     };
-                    item(ui, "Nuevo proyecto", FileAction::NewProject);
-                    item(ui, "Abrir proyecto…", FileAction::OpenProject);
-                    item(ui, "Guardar proyecto…", FileAction::SaveProject);
-                    ui.separator();
-                    item(ui, "Importar patrón…", FileAction::ImportPattern);
-                    item(ui, "Exportar FOLD…", FileAction::ExportFold);
+                    for entry in file_menu_entries(store_mode) {
+                        match entry {
+                            FileMenuEntry::Item(label, action) => item(ui, label, action),
+                            FileMenuEntry::Separator => {
+                                ui.separator();
+                            }
+                        }
+                    }
                 }
                 ui.separator();
                 // Los tres exports del PATRÓN piden perfil, porque el convenio
@@ -321,7 +462,8 @@ fn top_bar(
                 export_menu(ui, file_action, "Exportar SVG", FileAction::ExportSvg);
             });
             // Insertar (6.8): generadores paramétricos.
-            crate::generators_ui::insert_menu(ui, generator);
+            // En solo lectura el menú Insertar se ve apagado (T17.1).
+            ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
             ui.separator();
             toolbar(ui, editor_mode, editor_feedback, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
@@ -369,8 +511,11 @@ fn toolbar(
         if !visible {
             continue;
         }
-        let clicked = if spec.action == UiAction::BuildFromSketch && editor_feedback.0.is_rejected()
-        {
+        let building = spec.action == UiAction::BuildFromSketch;
+        let clicked = if building && editor_feedback.0 == BuildFeedback::Computing {
+            // Un segundo clic no lanzaría nada (ver `editor_build`): se dice.
+            ui.add_enabled(false, egui::Button::new(spec.label)).clicked()
+        } else if building && editor_feedback.0.is_rejected() {
             ui.add(egui::Button::new(spec.label).fill(BUTTON_ERROR_FILL)).clicked()
         } else {
             ui.selectable_label(active, spec.label).clicked()
@@ -435,32 +580,75 @@ fn status_bar(
                     );
                 }
             }
-            // ROJO solo cuando NO hay resultado; ÁMBAR cuando lo hay con
-            // salvedades. Un plegado por física que funcionó pintado de rojo y
-            // rotulado «rechazado» enseña a ignorar los avisos.
+            // «Calculando» es corto y va en la fila; el rechazo y el aviso son
+            // texto LARGO y van abajo, ajustados al ancho (ver `feedback_note`).
             match &editor_feedback.0 {
-                BuildFeedback::Rejected(reason) => {
+                BuildFeedback::Computing => {
                     ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 90, 80),
-                        format!("Construir 3D rechazado: {reason}"),
-                    );
+                    ui.spinner();
+                    ui.label("Calculando el plegado…");
                 }
-                BuildFeedback::Warning(reason) => {
-                    ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 170, 60),
-                        format!("Aviso: {reason}"),
-                    );
-                }
-                BuildFeedback::Idle | BuildFeedback::Built => {}
+                BuildFeedback::Rejected(_)
+                | BuildFeedback::Warning(_)
+                | BuildFeedback::Idle
+                | BuildFeedback::Built => {}
             }
         });
+        // El mensaje del ultimo build, en SU PROPIA FILA y ajustado al ancho: en
+        // la misma fila (`ui.horizontal`) una frase larga no se parte y se salia
+        // de la ventana, sobre todo en la web y con ventanas estrechas. Va en un
+        // area con scroll de alto acotado para que un texto de cientos de
+        // caracteres no se coma la pantalla; el texto es COMPLETO, nunca cortado.
+        if let Some((kind, text)) = feedback_note(&editor_feedback.0) {
+            egui::ScrollArea::vertical()
+                .max_height(NOTE_MAX_HEIGHT)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.add(egui::Label::new(egui::RichText::new(text).color(kind.color())).wrap());
+                });
+        }
     });
 }
 
+/// Alto maximo de la fila del mensaje antes de pasar a scroll (puntos egui).
+const NOTE_MAX_HEIGHT: f32 = 84.0;
+
+/// Gravedad de un mensaje de la barra de estado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoteKind {
+    /// Rojo: no hay resultado.
+    Rejected,
+    /// Ambar: hay resultado, con salvedades.
+    Warning,
+}
+
+impl NoteKind {
+    fn color(self) -> egui::Color32 {
+        match self {
+            NoteKind::Rejected => egui::Color32::from_rgb(230, 90, 80),
+            NoteKind::Warning => egui::Color32::from_rgb(230, 170, 60),
+        }
+    }
+}
+
+/// El texto COMPLETO que la barra enseña para un `BuildFeedback`, con su
+/// gravedad; `None` si no hay mensaje de texto que mostrar.
+///
+/// ROJO solo cuando NO hay resultado; ÁMBAR cuando lo hay con salvedades. Un
+/// plegado por física que funcionó pintado de rojo y rotulado «rechazado»
+/// enseña a ignorar los avisos.
+fn feedback_note(feedback: &BuildFeedback) -> Option<(NoteKind, String)> {
+    match feedback {
+        BuildFeedback::Rejected(reason) => {
+            Some((NoteKind::Rejected, format!("Construir 3D rechazado: {reason}")))
+        }
+        BuildFeedback::Warning(reason) => Some((NoteKind::Warning, format!("Aviso: {reason}"))),
+        BuildFeedback::Computing | BuildFeedback::Idle | BuildFeedback::Built => None,
+    }
+}
+
 /// Ventana de ayuda: refleja el estado puro [`HelpOverlay`] y le devuelve el
-/// cierre por la `X` de la ventana (única mutación local; `H` y el menú van
+/// cierre por la `X` de la ventana (única mutación local; `?` y el menú van
 /// por [`toggle_help`], el camino común).
 fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
     let mut open = overlay.is_visible();
@@ -480,16 +668,150 @@ fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
     }
 }
 
-/// `H` (o el ítem de menú / botón "?") alterna la ayuda. SIN gates de vista o
+/// `?` (o el ítem de menú / botón "?") alterna la ayuda. SIN gates de vista o
 /// gesto: la ayuda debe poder consultarse en cualquier momento. El estado de
 /// verdad es [`HelpOverlayRes`] (puro); la ventana egui solo lo refleja.
+///
+/// Se lee el CARÁCTER `?` (tecla LÓGICA), no una tecla física: en un teclado
+/// español es Shift+' y en uno inglés Shift+/, y las dos llegan como `?`. La H,
+/// que era la tecla de la ayuda, es ahora la herramienta Mano (como en Figma).
 pub fn toggle_help(
-    keys: Res<ButtonInput<KeyCode>>,
+    keys: Res<ButtonInput<bevy::input::keyboard::Key>>,
     mut actions: MessageReader<UiActionMsg>,
     mut overlay: ResMut<HelpOverlayRes>,
 ) {
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleHelp);
-    if keys.just_pressed(KeyCode::KeyH) || button {
+    let pregunta = bevy::input::keyboard::Key::Character("?".into());
+    if keys.just_pressed(pregunta) || button {
         overlay.0.toggle();
+    }
+}
+
+#[cfg(test)]
+mod feedback_note_tests {
+    use super::*;
+
+    /// El texto largo llega ENTERO a la barra (se ajusta, no se corta) y con la
+    /// gravedad correcta.
+    #[test]
+    fn a_long_warning_is_shown_whole_in_amber() {
+        let largo = "palabra ".repeat(80);
+        let (kind, text) = feedback_note(&BuildFeedback::Warning(largo.clone())).unwrap();
+        assert_eq!(kind, NoteKind::Warning);
+        assert_eq!(text, format!("Aviso: {largo}"));
+    }
+
+    #[test]
+    fn a_rejection_is_red_and_prefixed() {
+        let (kind, text) = feedback_note(&BuildFeedback::Rejected("no pliega".into())).unwrap();
+        assert_eq!(kind, NoteKind::Rejected);
+        assert_eq!(text, "Construir 3D rechazado: no pliega");
+    }
+
+    /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.
+    #[test]
+    fn states_without_text_reserve_no_row() {
+        for f in [BuildFeedback::Idle, BuildFeedback::Built, BuildFeedback::Computing] {
+            assert!(feedback_note(&f).is_none());
+        }
+    }
+
+    // ---- Menú Archivo (T14.6) ----
+
+    fn acciones(entries: &[FileMenuEntry]) -> Vec<crate::file_io::FileAction> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                FileMenuEntry::Item(_, a) => Some(*a),
+                FileMenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    fn etiquetas(entries: &[FileMenuEntry]) -> Vec<&'static str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                FileMenuEntry::Item(l, _) => Some(*l),
+                FileMenuEntry::Separator => None,
+            })
+            .collect()
+    }
+
+    /// PM-IMP-1 / PM-EXP-1: con proyecto del almacén, «Abrir proyecto…» y «Guardar
+    /// proyecto…» desaparecen y aparece «Exportar .origami…».
+    #[test]
+    fn con_proyecto_del_almacen_el_menu_no_ofrece_abrir_ni_guardar_proyecto() {
+        use crate::file_io::FileAction;
+        let entradas = file_menu_entries(true);
+        let acc = acciones(&entradas);
+        assert!(!acc.contains(&FileAction::OpenProject));
+        assert!(!acc.contains(&FileAction::SaveProject));
+        assert!(acc.contains(&FileAction::ExportProject));
+        assert!(acc.contains(&FileAction::NewProject));
+        let l = etiquetas(&entradas);
+        assert!(l.contains(&"Nuevo proyecto") && l.contains(&"Exportar .origami…"), "{l:?}");
+        assert!(!l.contains(&"Abrir proyecto…") && !l.contains(&"Guardar proyecto…"));
+    }
+
+    /// Los imports de patrón y el export FOLD siguen en los dos menús.
+    #[test]
+    fn importar_pegar_y_exportar_fold_siguen_en_los_dos_menus() {
+        use crate::file_io::FileAction;
+        for store_mode in [true, false] {
+            let acc = acciones(&file_menu_entries(store_mode));
+            for esperada in
+                [FileAction::ImportPattern, FileAction::PastePattern, FileAction::ExportFold]
+            {
+                assert!(acc.contains(&esperada), "{esperada:?} (store_mode={store_mode})");
+            }
+        }
+    }
+
+    /// Sin proyecto del almacén (solo el modo anterior a los proyectos) el menú es el de siempre.
+    #[test]
+    fn sin_proyecto_del_almacen_el_menu_conserva_abrir_y_guardar() {
+        use crate::file_io::FileAction;
+        let acc = acciones(&file_menu_entries(false));
+        assert!(acc.contains(&FileAction::OpenProject) && acc.contains(&FileAction::SaveProject));
+        assert!(!acc.contains(&FileAction::ExportProject));
+    }
+
+    /// Ninguna entrada de proyecto es un diálogo: son acciones pendientes que
+    /// ejecuta `handle_file_actions` (el camino feliz no pregunta nada).
+    #[test]
+    fn cada_entrada_de_proyecto_es_una_accion_sin_dialogo_propio() {
+        use crate::file_io::FileAction;
+        for store_mode in [true, false] {
+            for entry in file_menu_entries(store_mode) {
+                if let FileMenuEntry::Item(_, action) = entry {
+                    assert!(!matches!(
+                        action,
+                        FileAction::NewProjectDiscard
+                            | FileAction::NewProjectExportThenStart
+                            | FileAction::NewProjectCancel
+                    ));
+                }
+            }
+        }
+    }
+
+    /// T17.1: en solo lectura no se puede meter un patrón en el documento, pero sí
+    /// exportar o empezar otro proyecto; con el proyecto escribible todo está vivo.
+    #[test]
+    fn en_solo_lectura_el_menu_apaga_lo_que_modifica_el_documento() {
+        use crate::file_io::FileAction;
+        for apagada in [FileAction::ImportPattern, FileAction::PastePattern] {
+            assert!(!file_entry_enabled(apagada, false), "{apagada:?}");
+            assert!(file_entry_enabled(apagada, true), "{apagada:?}");
+        }
+        for viva in [
+            FileAction::NewProject,
+            FileAction::ExportProject,
+            FileAction::ExportFold,
+            FileAction::OpenProject,
+        ] {
+            assert!(file_entry_enabled(viva, false), "{viva:?}");
+        }
     }
 }

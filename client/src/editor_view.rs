@@ -23,9 +23,8 @@ pub const ZOOM_PER_LINE: f64 = 0.9;
 /// líneas: aplicar `ZOOM_PER_LINE^delta` sobre píxeles daba `0.9^100 ≈ 3e-5`, un
 /// zoom violento de un solo golpe. Ver `MouseScrollUnit`.
 pub const PIXELS_PER_LINE: f64 = 50.0;
-/// Separación del tirador de rotación respecto a la esquina del papel, como
-/// fracción de la semiextensión de la vista.
-pub const ROTATE_HANDLE_GAP: f64 = 0.07;
+/// Paso de giro de la vista, en grados. Ver [`EditorView::rotated_by_steps`].
+pub const ROTATION_STEP_DEG: f64 = 15.0;
 /// Tope de «líneas» que un solo fotograma puede aportar al zoom: un golpe de
 /// trackpad no puede teletransportar la vista.
 pub const MAX_ZOOM_LINES_PER_FRAME: f64 = 3.0;
@@ -105,6 +104,30 @@ impl EditorView {
 
     /// Gira la vista al ángulo dado (radianes), normalizado a `[0, 2π)`. No
     /// finito ⇒ se ignora (nunca una vista corrupta).
+    /// Gira la vista `steps` pasos de [`ROTATION_STEP_DEG`] (positivo: sentido
+    /// horario en pantalla, como el yaw). El ángulo actual se ajusta ANTES al
+    /// múltiplo más cercano: el imán no deja ángulos sueltos.
+    ///
+    /// Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
+    /// arbitrario no sirve para nada en un patrón de origami, y 15° da todos los
+    /// que sí (22,5° no, pero esos se dibujan; la VISTA no los necesita).
+    pub fn rotated_by_steps(self, steps: i32) -> Self {
+        let paso = ROTATION_STEP_DEG.to_radians();
+        let actual = (self.rotation / paso).round();
+        self.with_rotation((actual + f64::from(steps)) * paso)
+    }
+
+    /// El ángulo de la vista en grados enteros, en (−180, 180]: 345° se lee
+    /// −15°, que es como lo piensa quien lo gira.
+    pub fn rotation_degrees(&self) -> i32 {
+        let g = self.rotation.to_degrees().round() as i32 % 360;
+        if g > 180 {
+            g - 360
+        } else {
+            g
+        }
+    }
+
     pub fn with_rotation(self, rotation: f64) -> Self {
         if !rotation.is_finite() {
             return self;
@@ -113,12 +136,33 @@ impl EditorView {
         EditorView { rotation: rotation.rem_euclid(tau), ..self }
     }
 
-    /// Semiextensión que la cámara debe encuadrar para que el papel quepa ENTERO
-    /// estando la vista girada: al rotar, el cuadrado de vista ocupa en pantalla
-    /// su caja envolvente, que crece con `|cos| + |sin|` (máximo √2 a 45°). Sin
-    /// esto, girar recortaría las esquinas del papel.
+    /// Semiextensión que la cámara encuadra. NO depende de la rotación, y es
+    /// justo lo que hace que girar el papel no lo mueva de sitio.
+    ///
+    /// # Lo que hacía antes, y por qué se quitó
+    ///
+    /// Devolvía `half_extent · (|cos| + |sin|)` para que el papel cupiera ENTERO
+    /// con la vista girada: al rotar, el cuadrado de vista ocupa en pantalla su
+    /// caja envolvente, que crece hasta √2 a 45°. La intención era buena y el
+    /// efecto, malo — el encuadre crecía un 41 % mientras girabas, así que **el
+    /// papel parecía encogerse**. Y no solo eso: la distancia de cámara sale de
+    /// esta misma cifra, y la corrección que centra el papel en el área libre de
+    /// los paneles se escala con ella, así que la hoja además se DESPLAZABA. Los
+    /// dos síntomas que se ven como «rota sobre una esquina y se encoge» salían
+    /// de aquí.
+    ///
+    /// Girar el lienzo es mirar el mismo papel desde otro ángulo: ni se acerca
+    /// ni se aleja ni se mueve. Es lo que hace cualquier herramienta de dibujo
+    /// con su rotación de vista.
+    ///
+    /// # El precio, dicho
+    ///
+    /// Con el encuadre inicial —que llena el área a propósito— girar 45° saca
+    /// las esquinas del papel fuera de la vista. Se recupera con la rueda o con
+    /// `F`. Es el mismo trato que ofrecen esas herramientas, y preferible a que
+    /// la hoja baile cada vez que se toca el tirador.
     pub fn framed_half_extent(&self) -> f64 {
-        self.half_extent * (self.rotation.cos().abs() + self.rotation.sin().abs())
+        self.half_extent
     }
 
     /// Esquinas del rectángulo de vista (para encuadrar la cámara).
@@ -219,19 +263,27 @@ mod tests {
         }
     }
 
-    /// GARANTIZA: al girar, la cámara encuadra MÁS (la caja envolvente del
-    /// cuadrado girado) para que las esquinas del papel no se recorten; a 45°
-    /// el factor es exactamente sqrt(2).
+    /// GARANTIZA que girar la vista NO cambia el encuadre: el papel se queda
+    /// donde está y del tamaño que está.
+    ///
+    /// Antes esto pedía lo contrario —que el encuadre CRECIERA con el giro, para
+    /// que las esquinas no se recortaran— y la intención era buena, pero el
+    /// efecto era que el papel se encogía un 41 % al llegar a 45°, y encima se
+    /// desplazaba, porque la corrección que lo centra en el área libre se escala
+    /// con esta misma cifra. Girar el lienzo es mirar el mismo papel desde otro
+    /// ángulo: ni se acerca, ni se aleja, ni se mueve.
     #[test]
-    fn framed_extent_grows_so_corners_are_never_clipped() {
+    fn rotating_the_view_never_changes_the_framing() {
         let v = EditorView::reset(PAPER);
-        assert!((v.framed_half_extent() - v.half_extent).abs() < 1e-12, "recto: sin extra");
-        let diag = v.with_rotation(std::f64::consts::FRAC_PI_4);
-        let expected = v.half_extent * std::f64::consts::SQRT_2;
-        assert!((diag.framed_half_extent() - expected).abs() < 1e-9, "a 45 grados, sqrt(2)");
-        for k in 1..16 {
-            let r = v.with_rotation(k as f64 * 0.4);
-            assert!(r.framed_half_extent() >= r.half_extent - 1e-12, "nunca recorta");
+        let recto = v.framed_half_extent();
+        assert!((recto - v.half_extent).abs() < 1e-12, "recto: el encuadre es el propio");
+        for k in 0..24 {
+            let r = v.with_rotation(k as f64 * 0.27);
+            assert!(
+                (r.framed_half_extent() - recto).abs() < 1e-12,
+                "a {:.2} rad el encuadre cambio: el papel se movio al girar",
+                r.rotation
+            );
         }
     }
 
@@ -309,5 +361,33 @@ mod tests {
             pico = pico.max((c - (agarre - offset)).abs());
         }
         assert!(pico > 0.5, "el esquema de re-anclaje con retraso 2 DEBE oscilar; pico {pico}");
+    }
+
+    /// GARANTIZA: el giro va de 15 en 15 grados, en los dos sentidos, y una
+    /// vuelta entera son 24 pasos (vuelve exactamente a 0).
+    #[test]
+    fn rotation_steps_are_fifteen_degrees() {
+        let v = EditorView::reset(PAPER);
+        assert_eq!(v.rotated_by_steps(1).rotation_degrees(), 15);
+        assert_eq!(v.rotated_by_steps(-1).rotation_degrees(), -15, "345° se lee −15°");
+        assert_eq!(v.rotated_by_steps(6).rotation_degrees(), 90);
+        assert_eq!(v.rotated_by_steps(12).rotation_degrees(), 180);
+        let mut w = v;
+        for _ in 0..24 {
+            w = w.rotated_by_steps(1);
+        }
+        assert_eq!(w.rotation_degrees(), 0, "una vuelta entera");
+        assert!(w.rotation.abs() < 1e-9 || (w.rotation - std::f64::consts::TAU).abs() < 1e-9);
+    }
+
+    /// GARANTIZA: un ángulo que NO es múltiplo de 15 (una vista girada antes de
+    /// este cambio, en la misma sesión) se ajusta al múltiplo más cercano ANTES
+    /// de dar el paso: el imán no deja ángulos sueltos.
+    #[test]
+    fn a_free_angle_snaps_to_the_nearest_multiple_first() {
+        let v = EditorView::reset(PAPER).with_rotation(7f64.to_radians());
+        assert_eq!(v.rotated_by_steps(1).rotation_degrees(), 15);
+        let v = EditorView::reset(PAPER).with_rotation(9f64.to_radians());
+        assert_eq!(v.rotated_by_steps(1).rotation_degrees(), 30);
     }
 }
