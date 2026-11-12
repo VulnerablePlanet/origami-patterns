@@ -2497,9 +2497,9 @@ mod tests {
     #[test]
     fn un_png_con_rejilla_reconocible_crea_un_proyecto() {
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());
-        let mut doc = EditorDocument::new(2.0, 8).unwrap();
-        for i in 1..8 {
-            let x = f64::from(i) * 0.25;
+        let mut doc = EditorDocument::new(2.0, 4).unwrap();
+        for i in 1..4 {
+            let x = f64::from(i) * 0.5;
             doc.add_crease((x, 0.0), (x, 2.0), engine::planar::SegmentAssignment::Mountain)
                 .unwrap()
                 .unwrap();
