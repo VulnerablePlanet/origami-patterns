@@ -12,6 +12,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
 use bevy_egui::{EguiPlugin, EguiPrimaryContextPass};
 
+use crate::app_screen::ScreenSet;
 use crate::camera_controller::OrbitState;
 use crate::candidates::{self, CandidateSet};
 use crate::collision_feedback::{self, CollisionHighlight};
@@ -334,6 +335,13 @@ impl Plugin for ClientPlugin {
                 .chain(),
         );
         app.add_plugins(EguiPlugin::default())
+            // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
+            // recogida de respuestas del almacén. Ver `app_screen`.
+            .add_plugins(crate::app_screen::AppScreenPlugin)
+            // La sesión del proyecto abierto: autoguardado por proyecto, volver, cierre.
+            .add_plugins(crate::project_session::ProjectSessionPlugin)
+            // La pantalla de proyectos: lista, nuevo, abrir, reanudar.
+            .add_plugins(crate::projects_ui::ProjectsPlugin)
             .init_resource::<SelectionRes>()
             .init_resource::<GestureRes>()
             .init_resource::<DragFeedbackRes>()
@@ -371,7 +379,6 @@ impl Plugin for ClientPlugin {
             .init_resource::<ui::CommandPaletteRes>()
             .init_resource::<file_io::FileActionRes>()
             .init_resource::<file_io::PasteImportRes>()
-            .init_resource::<file_io::RecoveryRes>()
             .init_resource::<file_io::NewProjectConfirmRes>()
             .init_resource::<file_io::AutosaveRes>()
             .init_resource::<file_io::FileStatusRes>()
@@ -385,11 +392,22 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, (setup, file_io::check_recovery_on_startup))
+            .add_systems(Startup, setup)
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
-            .add_systems(PreUpdate, editor_ui::sync_editor_mode_from_stage)
+            .add_systems(
+                PreUpdate,
+                editor_ui::sync_editor_mode_from_stage.in_set(ScreenSet::Editor),
+            )
+            // El teclado es de egui mientras un campo de texto lo quiere (H2). Después
+            // de que Bevy lea las teclas y antes de cualquier sistema del editor.
+            .add_systems(
+                PreUpdate,
+                crate::input_gate::gate_keyboard_for_egui
+                    .after(bevy::input::InputSystems)
+                    .in_set(ScreenSet::Editor),
+            )
             .add_systems(
                 EguiPrimaryContextPass,
                 // El hover se publica al FINAL: egui solo conoce sus áreas
@@ -401,7 +419,9 @@ impl Plugin for ClientPlugin {
                     file_io::poll_picked_file,
                     ui::publish_hover,
                 )
-                    .chain(),
+                    .chain()
+                    // Las ventanas y paneles del editor solo existen en su pantalla.
+                    .in_set(ScreenSet::Editor),
             )
             .add_systems(
                 Update,
@@ -433,7 +453,7 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_camera,
                         step_frame,
                         undo_redo,
-                        editor_ui::editor_undo_redo,
+                        editor_ui::editor_undo_redo.run_if(crate::read_only::editor_writable),
                         cycle_candidates,
                         select_predefined_shape,
                     )
@@ -450,23 +470,24 @@ impl Plugin for ClientPlugin {
                         // La vista y las GUÍAS van antes que las herramientas:
                         // el gesto de guía reclama el LMB (6.4).
                         editor_ui::editor_view_input,
-                        editor_ui::editor_guide_input,
-                        editor_ui::editor_draw_input,
-                        editor_ui::editor_select_input,
-                        editor_ui::editor_axiom_input,
+                        editor_ui::editor_guide_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_draw_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_select_input.run_if(crate::read_only::editor_writable),
+                        editor_ui::editor_axiom_input.run_if(crate::read_only::editor_writable),
                         // FASE ÁRBOL agrupada: el tuple llegaba a 21 sistemas y
                         // Bevy admite 20. Agrupar por SIGNIFICADO —lo que es del
                         // árbol, junto— en vez de partir por donde cayó el corte.
                         (
                             editor_ui::editor_stage_input,
-                            editor_ui::editor_tree_input,
-                            editor_ui::editor_design_from_tree,
+                            editor_ui::editor_tree_input.run_if(crate::read_only::editor_writable),
+                            editor_ui::editor_design_from_tree
+                                .run_if(crate::read_only::editor_writable),
                         )
                             .chain(),
                         // Lanzar y recoger la construcción 3D, en ese orden.
                         (editor_ui::editor_build, editor_ui::editor_build_finish).chain(),
                         editor_ui::editor_fold_physics,
-                        editor_ui::edit_current_pattern,
+                        editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
                         physics_mode_toggle,
                         camera_input,
@@ -491,18 +512,53 @@ impl Plugin for ClientPlugin {
                         // I/O de archivos y autoguardado (6.5): consumen la
                         // acción de menú pendiente y persisten en background.
                         file_io::handle_file_actions,
-                        file_io::autosave_tick,
+                        file_io::export_dialog,
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
-                        generators_ui::handle_generator,
+                        generators_ui::handle_generator.run_if(crate::read_only::editor_writable),
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,
+                        // Red de seguridad del solo lectura (R-8): lo último, tras todo mutador.
+                        crate::read_only::enforce_read_only,
                     )
                         .chain(),
                 )
-                    .chain(),
+                    .chain()
+                    // TODO el editor (R-6): en la lista de proyectos ningún atajo
+                    // suyo actúa sobre un documento que no se ve.
+                    .in_set(ScreenSet::Editor),
+            );
+
+        // «Exportar» desde la lista entrega el `.origami` en las dos plataformas
+        // («Guardar como…» en escritorio, descarga en el navegador).
+        app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
+        // «Importar…» desde la lista: en escritorio un selector bloqueante (`rfd`); en la
+        // web el selector del navegador, que `WebStartupPlugin` cablea con su canal.
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(Update, file_io::projects_import_dialog.in_set(ScreenSet::Projects));
+        // Soltar archivos sobre la ventana importa, en la lista y en el editor (PM-IMP-1).
+        // Solo escritorio: el arrastre llega por winit, que en el navegador no lo da
+        // (allí se importa con el selector).
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_plugins(crate::file_drop::FileDropPlugin);
+        // Red de seguridad de la web SIN almacén (el navegador no ofrece OPFS y el
+        // gestor trabaja en memoria): el autoguardado antiguo de `localStorage` y su
+        // recuperación al arrancar son lo único que protege el trabajo. Con OPFS el
+        // autoguardado es el del proyecto (`project_session`) y esto no corre.
+        // Con OPFS, `web_startup::web_migrate_legacy` migra ese `localStorage` a «Recuperado» (PS-WEB-3).
+        #[cfg(target_arch = "wasm32")]
+        app.init_resource::<file_io::RecoveryRes>()
+            .add_systems(
+                Update,
+                file_io::check_recovery_in_memory_mode.run_if(crate::web_storage::memory_mode),
+            )
+            .add_systems(
+                Update,
+                file_io::autosave_tick
+                    .in_set(ScreenSet::Editor)
+                    .run_if(crate::web_storage::memory_mode),
             );
     }
 }
@@ -692,6 +748,11 @@ fn step_frame(
     mut history: ResMut<HistoryRes>,
 ) {
     if !transition.0.is_settled_3d() {
+        return;
+    }
+    // Alt+← es «volver a la lista de proyectos» (atajo EXCLUSIVO): no es además un
+    // frame atrás. Con Alt, ni ← ni → mueven la trayectoria.
+    if keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight) {
         return;
     }
     let mut delta = 0isize;
@@ -2293,6 +2354,42 @@ mod built_invalidation_tests {
 
     fn press(world: &mut World, key: KeyCode) {
         world.resource_mut::<ButtonInput<KeyCode>>().press(key);
+    }
+
+    /// L19c: Alt+← es «volver a la lista de proyectos» y NO además «un frame atrás» en
+    /// el visor 3D (un atajo, una acción).
+    #[test]
+    fn alt_flecha_izquierda_no_avanza_la_trayectoria_en_el_visor_3d() {
+        let mut world = world();
+        // Un paso adelante para tener hacia dónde retroceder.
+        press(&mut world, KeyCode::ArrowRight);
+        world.run_system_once(step_frame).unwrap();
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::ArrowRight);
+        let antes = world.resource::<FoldModelRes>().0.snapshot();
+        press(&mut world, KeyCode::AltLeft);
+        press(&mut world, KeyCode::ArrowLeft);
+        world.run_system_once(step_frame).unwrap();
+        assert!(
+            world.resource::<FoldModelRes>().0.snapshot() == antes,
+            "Alt+← no debe retroceder un frame"
+        );
+        // Control: ← a secas sí retrocede.
+        let mut world = world_with_one_step();
+        let antes = world.resource::<FoldModelRes>().0.snapshot();
+        press(&mut world, KeyCode::ArrowLeft);
+        world.run_system_once(step_frame).unwrap();
+        assert!(world.resource::<FoldModelRes>().0.snapshot() != antes, "← a secas retrocede");
+    }
+
+    fn world_with_one_step() -> World {
+        let mut world = world();
+        press(&mut world, KeyCode::ArrowRight);
+        world.run_system_once(step_frame).unwrap();
+        let mut keys = world.resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(KeyCode::ArrowRight);
+        keys.clear();
+        world
     }
 
     fn still_reusable(world: &World) -> bool {

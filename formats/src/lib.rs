@@ -38,6 +38,7 @@
 //!   archivo editado a mano jamás cuela invariantes rotos.
 
 pub mod cp;
+mod exact_json;
 pub mod fold;
 pub mod pdf;
 pub mod pdf_import;

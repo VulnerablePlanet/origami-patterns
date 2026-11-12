@@ -1,15 +1,17 @@
-//! Menú Archivo, autoguardado y recuperación (Fase 6.5, parte 2).
+//! Menú Archivo e importación de patrones (Fase 6.5, parte 2).
 //!
 //! Adaptador de PLATAFORMA sobre el crate puro `formats` (string ↔ tipos):
 //! - **Nativo**: diálogos `rfd` bloqueantes (modal estándar de escritorio) y
-//!   `std::fs`; el autoguardado va a `origami-autosave.origami` junto al
-//!   directorio de trabajo.
+//!   `std::fs`. Ya NO hay autoguardado global: cada proyecto se guarda en el
+//!   almacén (`project_session`), y el archivo antiguo se migra a «Recuperado»
+//!   (`legacy_autosave`) sin tocarlo.
 //! - **WASM** (el flujo diario): exportar = DESCARGA del navegador
 //!   (Blob + anchor); abrir/importar = ventana de PEGADO (decisión
 //!   documentada: cero glue async frágil — un `<input file>` asíncrono no
 //!   aporta nada que un pegado no dé); el autoguardado va a localStorage.
-//! - La RECUPERACIÓN al arrancar es simétrica: si hay autosave, un diálogo
-//!   ofrece restaurarlo o descartarlo (nunca se restaura en silencio).
+//! - La RECUPERACIÓN al arrancar (diálogo de «Sesión anterior encontrada») sigue
+//!   SOLO en la web cuyo navegador no ofrece OPFS (modo memoria): allí es lo único
+//!   que protege el trabajo; con OPFS el autoguardado es el del proyecto.
 //!
 //! Cargar un proyecto/FOLD RESETEA el historial con el documento cargado
 //! (mismo criterio de documento-nuevo que el resto) y aplica las
@@ -32,10 +34,14 @@ use formats::style::ExportProfile;
 /// Clave/nombre del autoguardado en cada plataforma.
 #[cfg(target_arch = "wasm32")]
 const AUTOSAVE_KEY: &str = "origami-autosave";
-#[cfg(not(target_arch = "wasm32"))]
-const AUTOSAVE_FILE: &str = "origami-autosave.origami";
-/// Segundos entre comprobaciones de autoguardado (solo escribe si cambió).
+/// Segundos entre comprobaciones de autoguardado (solo escribe si cambió). Solo la web:
+/// en escritorio el autoguardado es el del proyecto (`project_session`).
+#[cfg(target_arch = "wasm32")]
 const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
+
+/// Cuánto se espera antes de revocar la URL de una descarga (S5): ver la prueba.
+#[cfg(any(target_arch = "wasm32", test))]
+const REVOKE_URL_DELAY_MS: i32 = 1_000;
 
 /// Acción del menú Archivo pendiente de ejecutar (la emite la barra de menú
 /// en el pass de egui; la consume [`handle_file_actions`] en Update).
@@ -52,6 +58,8 @@ pub enum FileAction {
     NewProjectCancel,
     OpenProject,
     SaveProject,
+    /// Sacar el proyecto abierto a un `.origami` (guarda antes lo pendiente).
+    ExportProject,
     // Sustituye al antiguo `ImportFold` (Fase 5, Front E): una ÚNICA entrada
     // para patrones de la comunidad — el formato exacto (FOLD o `.cp` de
     // ORIPA) lo decide `sniff_format` por el CONTENIDO, nunca por la
@@ -101,19 +109,29 @@ pub struct PasteImportRes {
     pub error: Option<String>,
 }
 
-/// Autoguardado pendiente de decisión del usuario (arranque con autosave).
+/// Autoguardado pendiente de decisión del usuario (arranque con autosave). Solo la web.
+#[cfg(target_arch = "wasm32")]
 #[derive(Resource, Default)]
 pub struct RecoveryRes(pub Option<String>);
 
-/// Acumulador del temporizador de autoguardado + último estado guardado.
+/// Acumulador del temporizador de autoguardado + último estado guardado. Solo la web:
+/// en escritorio no tiene contenido (el autoguardado es el del proyecto).
 #[derive(Resource, Default)]
 pub struct AutosaveRes {
+    #[cfg(target_arch = "wasm32")]
     elapsed: f32,
+    #[cfg(target_arch = "wasm32")]
     last_saved: Option<EditorDocument>,
 }
 
 /// `true` mientras el diálogo «¿Empezar un proyecto nuevo?» está abierto. El
 /// documento NO cambia hasta que el usuario responde.
+///
+/// Solo vive SIN proyecto del almacén (el modo memoria de la web también tiene uno
+/// abierto en el editor): con un proyecto abierto, «Proyecto nuevo» guarda el actual y
+/// crea otro, sin diálogo
+/// (`AfterLeave::NewProject`). Los tests de esta confirmación (los de !31) siguen
+/// valiendo para ese camino.
 #[derive(Resource, Default)]
 pub struct NewProjectConfirmRes(pub bool);
 
@@ -157,8 +175,6 @@ pub struct FileStatusRes(pub Option<String>);
 
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
-    use super::AUTOSAVE_FILE;
-
     /// Guarda BYTES. Es la primitiva: el PDF y el PNG son binarios, y el texto
     /// no es más que un caso particular suyo.
     pub fn save_bytes(
@@ -188,6 +204,26 @@ mod platform {
     /// El `sender` solo lo usa el navegador (ver el modulo wasm): aqui el
     /// dialogo es BLOQUEANTE y devuelve los bytes en el acto. Esta en la firma
     /// para que el despacho sea UNO solo y no dos ramas con `cfg`.
+    /// Varios archivos a la vez (importar a la pantalla de proyectos). Cada uno trae su
+    /// nombre y sus bytes, o la causa de que no se pudiera leer.
+    pub fn pick_files() -> Vec<(String, Result<Vec<u8>, String>)> {
+        let Some(paths) = rfd::FileDialog::new()
+            .add_filter("proyectos y patrones", &["origami", "fold", "cp", "svg", "png", "pdf"])
+            .pick_files()
+        else {
+            return Vec::new();
+        };
+        paths
+            .into_iter()
+            .map(|path| {
+                let name =
+                    path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+                (name, bytes)
+            })
+            .collect()
+    }
+
     pub fn open_bytes(
         filter_name: &str,
         exts: &[&str],
@@ -197,18 +233,6 @@ mod platform {
             return Ok(None);
         };
         std::fs::read(&path).map(Some).map_err(|e| e.to_string())
-    }
-
-    pub fn autosave_write(json: &str) {
-        let _ = std::fs::write(AUTOSAVE_FILE, json);
-    }
-
-    pub fn autosave_read() -> Option<String> {
-        std::fs::read_to_string(AUTOSAVE_FILE).ok()
-    }
-
-    pub fn autosave_clear() {
-        let _ = std::fs::remove_file(AUTOSAVE_FILE);
     }
 }
 
@@ -254,7 +278,19 @@ mod platform {
         anchor.set_href(&url);
         anchor.set_download(suggested);
         anchor.click();
-        let _ = web_sys::Url::revoke_object_url(&url);
+        // Revocar justo tras `click()` hace que Safari aborte la descarga: se espera.
+        let revoke_url = url.clone();
+        let revoke = wasm_bindgen::closure::Closure::once_into_js(move || {
+            let _ = web_sys::Url::revoke_object_url(&revoke_url);
+        });
+        let scheduled = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+            revoke.unchecked_ref(),
+            super::REVOKE_URL_DELAY_MS,
+        );
+        if scheduled.is_err() {
+            // Sin temporizador: mejor revocar ya (el comportamiento de siempre) que filtrar el Blob.
+            let _ = web_sys::Url::revoke_object_url(&url);
+        }
         Ok(true)
     }
 
@@ -348,6 +384,26 @@ mod platform {
 // Systems
 // ---------------------------------------------------------------------------
 
+/// La vista con la que abre un documento: la guardada en el proyecto o, sin ella,
+/// el encuadre del papel.
+pub(crate) fn editor_view_for(
+    prefs: Option<formats::project::ViewPrefs>,
+    loaded: &EditorDocument,
+) -> EditorView {
+    match prefs {
+        Some(v) => EditorView {
+            center: v.center,
+            half_extent: v.half_extent,
+            // La rotación de la vista NO se persiste (no está en `ViewPrefs`):
+            // un proyecto abre siempre con el papel RECTO, que es lo predecible.
+            // Girar la hoja es una ayuda de trabajo del momento, no una
+            // propiedad del documento.
+            rotation: 0.0,
+        },
+        None => EditorView::reset(loaded.paper_extent()),
+    }
+}
+
 /// Adopta un documento cargado por el camino de documento-nuevo del editor:
 /// historial reseteado, selección limpia, vista aplicada (o encuadre).
 #[allow(clippy::too_many_arguments)]
@@ -363,18 +419,7 @@ pub(crate) fn adopt_document(
     history.0 = History::new(loaded.clone(), DEFAULT_CAPACITY);
     selection.0.clear();
     selection.0.set_hover(None);
-    view.0 = match view_prefs {
-        Some(v) => Some(EditorView {
-            center: v.center,
-            half_extent: v.half_extent,
-            // La rotación de la vista NO se persiste (no está en `ViewPrefs`):
-            // un proyecto abre siempre con el papel RECTO, que es lo predecible.
-            // Girar la hoja es una ayuda de trabajo del momento, no una
-            // propiedad del documento.
-            rotation: 0.0,
-        }),
-        None => Some(EditorView::reset(loaded.paper_extent())),
-    };
+    view.0 = Some(editor_view_for(view_prefs, &loaded));
     feedback.0 = BuildFeedback::Idle;
     document.0 = loaded;
 }
@@ -396,6 +441,7 @@ pub fn handle_file_actions(
     mut stage: ResMut<EditorStageRes>,
     mut transition: ResMut<ViewTransitionRes>,
     mut confirm: ResMut<NewProjectConfirmRes>,
+    mut project: Option<ResMut<crate::project_session::ProjectSessionRes>>,
 ) {
     let Some(act) = action.0.take() else {
         return;
@@ -407,6 +453,14 @@ pub fn handle_file_actions(
         // ella, el autoguardado escribía el vacío encima en <= 20 s y la
         // recuperación ignora los autosaves vacíos: pérdida irreversible.
         FileAction::NewProject => {
+            // Con un proyecto del almacén abierto no hay nada que descartar ni que
+            // confirmar: se GUARDA el actual (despedida) y se crea otro. Sustituye a la
+            // confirmación de !31, que existía para que el autoguardado no pisara con un
+            // vacío un trabajo sin proyecto donde guardarlo.
+            if let Some(project) = project.as_mut().filter(|p| p.is_active()) {
+                project.begin_leave(crate::project_session::AfterLeave::NewProject);
+                return;
+            }
             if needs_new_project_confirmation(&document.0) {
                 confirm.0 = true;
             } else {
@@ -454,6 +508,10 @@ pub fn handle_file_actions(
         }
         FileAction::NewProjectCancel => confirm.0 = false,
         FileAction::NewProjectDiscard | FileAction::NewProjectExportThenStart => {}
+        FileAction::ExportProject => match project.as_mut().filter(|p| p.is_active()) {
+            Some(project) => project.request_export(),
+            None => done(&mut status, "no hay ningún proyecto abierto que exportar"),
+        },
         FileAction::SaveProject => {
             let json = project_json(&document, &view);
             match platform::save_text("proyecto.origami", "origami", &json) {
@@ -563,6 +621,65 @@ pub fn handle_file_actions(
             }
         }
     }
+}
+
+/// Abre el selector de archivos cuando la pantalla de proyectos pidió «Importar…» y
+/// le entrega lo elegido. Solo escritorio (en la web lo hace `web_import`).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn projects_import_dialog(
+    mut state: ResMut<crate::projects_ui::ProjectsScreenRes>,
+    client: Option<NonSendMut<crate::project_store::StoreClientRes>>,
+) {
+    if !state.take_import_request() {
+        return;
+    }
+    let Some(mut client) = client else { return };
+    let files = platform::pick_files()
+        .into_iter()
+        .map(|(name, bytes)| crate::projects_ui::IncomingFile { name, bytes })
+        .collect();
+    state.import_files(files, &mut client);
+}
+
+/// El autoguardado antiguo de la web (`localStorage`), tal cual, para migrarlo a un
+/// proyecto «Recuperado» (T21.5). Solo lee: jamás lo borra.
+#[cfg(target_arch = "wasm32")]
+pub fn legacy_web_autosave() -> Option<String> {
+    platform::autosave_read()
+}
+
+/// «Exportar» desde la pantalla de proyectos (una tarjeta o la papelera): el estado ya
+/// leyó el `.origami` y aquí se entrega: «Guardar como…» en escritorio, descarga en el
+/// navegador.
+pub fn projects_export_dialog(mut state: ResMut<crate::projects_ui::ProjectsScreenRes>) {
+    let Some((file_name, bytes)) = state.take_export() else { return };
+    match platform::save_bytes(&file_name, "origami", "application/json", &bytes) {
+        Ok(true) => {
+            state.toasts.push_info(format!("Se exportó «{file_name}»."));
+        }
+        Ok(false) => {}
+        Err(e) => state.push_notice(
+            crate::projects_ui::Level::Error,
+            format!("No se pudo exportar «{file_name}»: {e}"),
+            None,
+        ),
+    }
+}
+
+/// Entrega al usuario el `.origami` que dejó listo «Exportar .origami…»: en escritorio
+/// el «Guardar como…» propio de una acción explícita, en la web una descarga.
+pub fn export_dialog(
+    mut ready: ResMut<crate::project_session::ExportReadyRes>,
+    mut status: ResMut<FileStatusRes>,
+) {
+    let Some(export) = ready.0.take() else { return };
+    status.0 =
+        match platform::save_bytes(&export.file_name, "origami", "application/json", &export.bytes)
+        {
+            Ok(true) => Some("proyecto exportado".to_string()),
+            Ok(false) => None,
+            Err(e) => Some(format!("no se pudo exportar: {e}")),
+        };
 }
 
 /// Formato de un patrón detectado por el CONTENIDO (Fase 5, Front E,
@@ -955,6 +1072,41 @@ fn faltan_pliegues(posiciones: &[(f64, f64)]) -> (String, RejectionInfo) {
     (texto, info)
 }
 
+/// Qué es un archivo que llega a la pantalla de proyectos.
+pub(crate) enum IncomingPlan {
+    /// Un `.origami`: el almacén lo valida y lo importa tal cual.
+    Project,
+    /// Un patrón de otro formato (FOLD, `.cp`, SVG, PDF, PNG), ya convertido a
+    /// documento, con los avisos de la conversión.
+    Pattern(Box<PatternImport>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct PatternImport {
+    pub document: EditorDocument,
+    pub view: Option<formats::project::ViewPrefs>,
+    pub note: Option<String>,
+}
+
+/// Decide qué es un archivo entrante y, si es un patrón, lo convierte. Reutiliza el
+/// camino de import del editor (`parse_incoming_bytes`: firma binaria primero, luego
+/// olfateo del CONTENIDO), así que los avisos de «no soportado» son los de siempre.
+///
+/// Un `.origami` se reconoce por la extensión y también por el contenido (un
+/// proyecto renombrado sigue siendo un proyecto). Lo que falla devuelve la causa en
+/// español y NO crea nada.
+pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, String> {
+    let is_origami_name =
+        name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("origami"));
+    let is_project_content =
+        std::str::from_utf8(bytes).is_ok_and(|text| formats::project::load_project(text).is_ok());
+    if is_origami_name || is_project_content {
+        return Ok(IncomingPlan::Project);
+    }
+    let (document, view, note) = parse_incoming_bytes(bytes, IncomingKind::Pattern)?;
+    Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note })))
+}
+
 /// La firma de un PNG. Un binario no puede pasar por [`sniff_format`], que mira
 /// caracteres: se reconoce por sus bytes.
 const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
@@ -1144,7 +1296,7 @@ pub fn poll_picked_file(
 pub fn file_windows(
     mut contexts: EguiContexts,
     mut paste: ResMut<PasteImportRes>,
-    mut recovery: ResMut<RecoveryRes>,
+    #[cfg(target_arch = "wasm32")] mut recovery: ResMut<RecoveryRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut selection: ResMut<EditorSelectionRes>,
@@ -1233,6 +1385,7 @@ pub fn file_windows(
         }
     }
 
+    #[cfg(target_arch = "wasm32")]
     if let Some(json) = recovery.0.clone() {
         egui::Window::new("Sesión anterior encontrada")
             .collapsible(false)
@@ -1271,9 +1424,15 @@ pub fn file_windows(
     Ok(())
 }
 
-/// Arranque: si hay autoguardado NO VACÍO, se ofrece recuperarlo (nunca se
-/// restaura en silencio; un autosave del documento vacío no molesta).
-pub fn check_recovery_on_startup(mut recovery: ResMut<RecoveryRes>) {
+#[cfg(target_arch = "wasm32")]
+/// Arranque del modo SIN almacén (la web cuyo navegador no ofrece OPFS): si hay
+/// autoguardado NO VACÍO, se ofrece recuperarlo (nunca se restaura en silencio; un
+/// autosave del documento vacío no molesta). Corre UNA vez, cuando se sabe que se
+/// trabaja en memoria (`run_if(memory_mode)`).
+pub fn check_recovery_in_memory_mode(mut done: Local<bool>, mut recovery: ResMut<RecoveryRes>) {
+    if std::mem::replace(&mut *done, true) {
+        return;
+    }
     if let Some(json) = platform::autosave_read() {
         let is_meaningful =
             formats::project::load_project(&json).map(|f| !f.document.is_empty()).unwrap_or(false);
@@ -1283,6 +1442,7 @@ pub fn check_recovery_on_startup(mut recovery: ResMut<RecoveryRes>) {
     }
 }
 
+#[cfg(target_arch = "wasm32")]
 /// Autoguardado periódico: cada [`AUTOSAVE_PERIOD_SECS`] comprueba si el
 /// documento cambió desde lo último guardado y solo entonces escribe.
 pub fn autosave_tick(
@@ -1312,6 +1472,14 @@ pub fn autosave_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// S5: Safari puede abortar una descarga si se revoca su URL nada más `click()`;
+    /// «Exportar todo» hace una por proyecto. Se espera lo bastante para que el
+    /// navegador la haya leído y no tanto como para retener el Blob indefinidamente.
+    #[test]
+    fn la_url_de_descarga_se_revoca_con_retardo_suficiente_pero_acotado() {
+        assert!((1_000..=10_000).contains(&REVOKE_URL_DELAY_MS), "{REVOKE_URL_DELAY_MS} ms");
+    }
 
     /// GARANTIZA (tarea 5.3, spec `pattern-import` "despacho por contenido,
     /// no por extensión"): el primer carácter no blanco `{` se reconoce

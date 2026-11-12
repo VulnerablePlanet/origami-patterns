@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats"]
+members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store"]
 
 # Perfil de la CI: OPTIMIZADO pero con las comprobaciones de debug PUESTAS.
 #

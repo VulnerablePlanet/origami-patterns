@@ -13,6 +13,14 @@ editor-core = { path = "../editor-core" }
 # I/O del editor (6.5): FOLD/SVG/proyecto como string ↔ tipos, puro. Dónde
 # vive el string (archivo, localStorage, descarga) lo decide este crate.
 formats = { path = "../formats" }
+# Almacén local de proyectos (cambio `gestion-de-proyectos`): dominio, puerto de
+# archivos y lógica única `DirStore`. Rust puro; las plataformas solo aportan
+# su adaptador (`StdVfs`, OPFS más adelante).
+project-store = { path = "../project-store" }
+# Ids de proyecto: UUID v4. `project-store` no trae generador de azar (recibe un
+# `IdSource`); el cliente lo aporta con esta crate. En wasm32 la feature `js`
+# (abajo) delega en `crypto.getRandomValues`.
+uuid = { version = "1", default-features = false, features = ["std", "v4"] }
 # Gramática Miura-ori 1-GDL (Fase 3.3): mapea vectores de parámetros curados a
 # los CP de las formas predefinidas domo/puente. Su lib es Rust puro
 # WASM-compatible (solo sus binarios `generate`/`evaluate` usan fs/clap, que
@@ -109,6 +117,10 @@ features = [
 # allí el export es descarga del navegador y el import es pegado.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = "0.15"
+# Carpetas del sistema (datos, configuración, documentos) para ubicar la carpeta
+# de proyectos. Solo escritorio: `project-store` no la pide, `PlatformDirs` la
+# rellena el cliente.
+dirs = "7"
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.
@@ -140,6 +152,11 @@ features = ["webgl2"]
 # build nativo.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { version = "0.2", features = ["js"] }
+# `uuid` v4 en el navegador: azar de `crypto.getRandomValues` (la misma vía que
+# `getrandom` de arriba).
+uuid = { version = "1", default-features = false, features = ["js"] }
+# Ejecutor de futuros del almacén en el navegador (`spawn_local`, adaptador OPFS).
+wasm-bindgen-futures = "0.4"
 # Persistencia y export en el navegador (6.5): localStorage para el
 # autoguardado y Blob+anchor para descargar FOLD/SVG/proyecto. Ya están en
 # el árbol vía bevy (wasm); aquí solo se activan las APIs concretas.
@@ -152,4 +169,20 @@ web-sys = { version = "0.3", features = [
     # evento del DOM y los bytes llegan por `FileReader`, no de vuelta de la
     # llamada. Ver `file_io::platform::open_bytes` en wasm.
     "HtmlInputElement", "File", "FileList", "FileReader",
+    # Almacén de proyectos en el navegador (OPFS, cambio `gestion-de-proyectos` F5):
+    # solo las features que usa `project_store::web`, ninguna inestable (sin
+    # `web_sys_unstable_apis`). `Navigator` y `StorageManager` dan `getDirectory`,
+    # `persist`, `persisted` y `estimate`; el resto, carpetas, archivos y la
+    # escritura atómica (`createWritable` → `close`/`abort`).
+    "Navigator", "StorageManager", "StorageEstimate", "FileSystemHandle",
+    "FileSystemHandleKind", "FileSystemDirectoryHandle", "FileSystemFileHandle",
+    "FileSystemWritableFileStream", "WritableStream", "FileSystemGetFileOptions",
+    "FileSystemGetDirectoryOptions", "FileSystemRemoveOptions", "DomException",
+    # Avisos entre pestañas (T21.2): `BroadcastChannel` es estable (sin unstable_apis);
+    # `visibilitychange`, `focus` y `pagehide` van por `addEventListener` y `Reflect`.
+    "BroadcastChannel",
 ] }
+
+[dev-dependencies]
+# Carpetas temporales para probar el hilo de disco y la resolución de la raíz.
+tempfile = "3"

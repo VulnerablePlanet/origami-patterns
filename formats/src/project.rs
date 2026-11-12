@@ -74,8 +74,11 @@ pub fn save_project(name: &str, document: &EditorDocument, view: Option<ViewPref
 /// OBLIGATORIA. La vista se sanea aparte (una vista rara no corrompe nada:
 /// se descarta y se abre encuadrado).
 pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
+    // Lector EXACTO, no `serde_json::from_str`: el por defecto relee mal ~9 % de
+    // los `f64` (ver `exact_json`). Solo cambia la LECTURA; el formato v1 no.
+    let value = crate::exact_json::parse(json).map_err(|e| ProjectError::Json(e.to_string()))?;
     let mut file: ProjectFile =
-        serde_json::from_str(json).map_err(|e| ProjectError::Json(e.to_string()))?;
+        serde_json::from_value(value).map_err(|e| ProjectError::Json(e.to_string()))?;
     if file.version > PROJECT_VERSION {
         return Err(ProjectError::UnsupportedVersion {
             found: file.version,
@@ -98,6 +101,41 @@ pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
     Ok(file)
 }
 
+/// El mismo proyecto con otro nombre INTERNO, sin re-serializar nada más: solo se
+/// reescribe la línea `  "name": …` del nivel superior (la que escribe `save_project`),
+/// así el resto de bytes —documento y vista— sale tal cual. Se verifica leyendo el
+/// resultado: si el texto no tiene esa forma (a mano, compacto) o el resultado no es el
+/// mismo proyecto con el nombre pedido, devuelve `None` y quien llama conserva los
+/// bytes originales.
+pub fn with_name(json: &str, name: &str) -> Option<String> {
+    let before = load_project(json).ok()?;
+    let mut out = String::with_capacity(json.len() + name.len());
+    let mut patched = false;
+    for line in json.split_inclusive('\n') {
+        match line.strip_prefix("  \"name\":") {
+            Some(rest) if !patched => {
+                let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                let comma = rest.trim_end_matches(['\r', '\n']).ends_with(',');
+                out.push_str("  \"name\": ");
+                out.push_str(&serde_json::to_string(name).ok()?);
+                if comma {
+                    out.push(',');
+                }
+                out.push_str(ending);
+                patched = true;
+            }
+            _ => out.push_str(line),
+        }
+    }
+    let after = load_project(&out).ok()?;
+    (patched
+        && after.name == name
+        && after.version == before.version
+        && after.document == before.document
+        && after.view == before.view)
+        .then_some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +152,35 @@ mod tests {
         d.set_layer_locked(extra, true).unwrap();
         d.add_guide(GuideAxis::Vertical, 0.7).unwrap();
         d
+    }
+
+    /// M1: `with_name` cambia SOLO el nombre; el resto de bytes sale idéntico.
+    #[test]
+    fn with_name_solo_cambia_el_nombre_interno() {
+        let doc = rich_document();
+        let json = save_project("Original", &doc, None);
+        let nuevo = with_name(&json, "Grulla «2» \"x\"").expect("forma conocida");
+        let file = load_project(&nuevo).unwrap();
+        assert_eq!(file.name, "Grulla «2» \"x\"");
+        assert_eq!(file.document, doc);
+        // Todo lo demás, byte a byte: igual salvo la línea del nombre.
+        let resto = |s: &str| {
+            s.lines().filter(|l| !l.starts_with("  \"name\":")).collect::<Vec<_>>().join("\n")
+        };
+        assert_eq!(resto(&nuevo), resto(&json));
+    }
+
+    #[test]
+    fn with_name_no_inventa_si_el_texto_no_tiene_la_forma() {
+        let doc = rich_document();
+        // Compacto (a mano): no hay línea de nombre que reescribir.
+        let compacto = serde_json::to_string(
+            &serde_json::from_str::<serde_json::Value>(&save_project("A", &doc, None)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(with_name(&compacto, "B"), None);
+        // Ni un archivo que no es un proyecto.
+        assert_eq!(with_name("{ no es un proyecto", "B"), None);
     }
 
     /// GARANTIZA el round-trip del proyecto: save → load devuelve un
