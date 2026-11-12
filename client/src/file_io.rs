@@ -62,7 +62,7 @@ pub enum FileAction {
     ExportProject,
     // Sustituye al antiguo `ImportFold` (Fase 5, Front E): una ÚNICA entrada
     // para patrones de la comunidad — el formato exacto (FOLD o `.cp` de
-    // ORIPA) lo decide `sniff_format` por el CONTENIDO, nunca por la
+    // ORIPA) lo decide `formats::detect` por el CONTENIDO, nunca por la
     // extensión (Decisión 6 del diseño).
     ImportPattern,
     /// Pegar el contenido en vez de abrir un fichero. Era el UNICO camino del
@@ -87,7 +87,7 @@ pub struct FileActionRes(pub Option<FileAction>);
 
 /// Qué tipo de contenido se está cargando (Fase 5, Front E, Decisión 6 del
 /// diseño): un proyecto `.origami` completo, o un PATRÓN cuyo formato exacto
-/// (FOLD o `.cp` de ORIPA) decide [`sniff_format`] por el CONTENIDO — nunca
+/// (FOLD o `.cp` de ORIPA) decide [`formats::detect::detect`] por el CONTENIDO — nunca
 /// por la extensión. Sustituye al antiguo `PasteImportRes::as_project: bool`:
 /// con dos formatos de patrón posibles detrás de la misma entrada de menú,
 /// un `bool` ya no basta para distinguir "qué se está pegando" de "qué
@@ -207,8 +207,10 @@ mod platform {
     /// Varios archivos a la vez (importar a la pantalla de proyectos). Cada uno trae su
     /// nombre y sus bytes, o la causa de que no se pudiera leer.
     pub fn pick_files() -> Vec<(String, Result<Vec<u8>, String>)> {
+        let mut exts = vec!["origami"];
+        exts.extend(super::pattern_picker_exts());
         let Some(paths) = rfd::FileDialog::new()
-            .add_filter("proyectos y patrones", &["origami", "fold", "cp", "svg", "png", "pdf"])
+            .add_filter("proyectos, patrones y formatos reconocidos", &exts)
             .pick_files()
         else {
             return Vec::new();
@@ -583,9 +585,12 @@ pub fn handle_file_actions(
             // Filtro nativo: un proyecto es SIEMPRE `.origami`; un patrón
             // acepta las dos extensiones de la comunidad (Decisión 6) — el
             // olfateo del contenido decide después cuál de las dos es.
+            // Un patrón ofrece TAMBIÉN lo que `detect` sabe avisar como no
+            // soportado: si el diálogo no deja elegirlo, nunca se ve la alerta.
+            let pattern_exts = pattern_picker_exts();
             let (filter_name, exts): (&str, &[&str]) = match kind {
                 IncomingKind::Project => ("origami", &["origami"]),
-                IncomingKind::Pattern => ("patrón", &["fold", "cp", "svg", "png", "pdf"]),
+                IncomingKind::Pattern => ("patrón y formatos reconocidos", &pattern_exts),
             };
             // El navegador necesita saber QUE se estaba abriendo: sus bytes
             // llegan sueltos por el canal, en otra vuelta del bucle.
@@ -682,43 +687,38 @@ pub fn export_dialog(
         };
 }
 
-/// Formato de un patrón detectado por el CONTENIDO (Fase 5, Front E,
-/// Decisión 6 del diseño): con AUTORIDAD sobre cualquier extensión de
-/// fichero — un `.fold` renombrado con contenido `.cp` (o viceversa) se
-/// procesa por lo que CONTIENE. Es también el único despacho posible al
-/// pegar en wasm (`file_windows`, más abajo): ahí no hay ni fichero ni
-/// extensión de la que tirar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SniffedFormat {
-    Fold,
-    Cp,
-    Svg,
+/// Extensiones que ofrecen los selectores de archivo de un patrón: las cinco que
+/// se importan Y las que `detect` sabe reconocer. Sin las segundas el usuario no
+/// podría elegir un `.opx` o un `.jpg` y nunca vería la alerta de «no soportado».
+pub(crate) fn pattern_picker_exts() -> Vec<&'static str> {
+    formats::detect::PATTERN_EXTENSIONS
+        .iter()
+        .chain(formats::detect::DETECTABLE_EXTENSIONS.iter())
+        .copied()
+        .collect()
 }
 
-/// Que formato es, MIRANDO EL CONTENIDO. Es lo unico que puede decidir en el
-/// pegado de wasm, donde no hay nombre de fichero, y por eso manda sobre la
-/// extension tambien cuando la hay: un `.fold` renombrado a `.cp` sigue siendo
-/// un FOLD.
-///
-/// - `<` es XML: un SVG (o un `<?xml ...?>` delante, que empieza igual).
-/// - `{` es JSON: un FOLD.
-/// - un entero pequeno de primer token es un `.cp` de ORIPA (sus codigos de
-///   tipo de linea van de 0 a 9).
-fn sniff_format(text: &str) -> Option<SniffedFormat> {
-    let trimmed = text.trim_start();
-    if trimmed.starts_with("<") {
-        return Some(SniffedFormat::Svg);
-    }
-    if trimmed.starts_with("{") {
-        return Some(SniffedFormat::Fold);
-    }
-    trimmed
-        .split_whitespace()
-        .next()?
-        .parse::<i64>()
-        .ok()
-        .filter(|code| (0..=9).contains(code))
-        .map(|_| SniffedFormat::Cp)
+/// La alerta de un tipo RECONOCIDO que no se importa: qué es, por qué y qué
+/// hacer. Es el texto de la barra de estado, del aviso único de la lista de
+/// proyectos y del error del pegado: un solo formato para todos los caminos.
+fn unsupported_alert(u: &formats::detect::Unsupported) -> String {
+    format!("«{}» no está soportado: {}. {}", u.kind.label(), u.reason, u.suggestion)
+}
+
+/// Lo que no se reconoce. Misma forma que [`unsupported_alert`] pero sin
+/// afirmar que sea un diagrama conocido.
+fn unknown_alert(u: &formats::detect::Unknown) -> String {
+    format!("{}: {}. {}", u.kind.label(), u.reason, u.suggestion)
+}
+
+/// El error de un importador soportado: si es un veto de CONTENIDO (modelo
+/// plegado, SVG solo imagen, PDF sin vectores, PNG sin rejilla) sale como alerta
+/// tipada; una malformación sigue siendo su error de siempre.
+fn import_error<E: std::fmt::Display>(
+    e: &E,
+    veto: impl Fn(&E) -> Option<formats::detect::Unsupported>,
+) -> String {
+    veto(e).map_or_else(|| e.to_string(), |u| unsupported_alert(&u))
 }
 
 /// Mensaje de estado tras cargar un documento (Decisión 5.1 del diseño): una
@@ -760,9 +760,25 @@ fn parse_incoming(
             // usuario concluye que la rejilla está rota.
             let mut avisos: Vec<String> = Vec::new();
 
-            let cp = match sniff_format(text) {
-                Some(SniffedFormat::Fold) => {
-                    let out = formats::fold::from_fold(text).map_err(|e| e.to_string())?;
+            use formats::detect::{detect, Detected, FormatKind, UnknownKind};
+            // El CONTENIDO decide (sin nombre: pegar no tiene). Lo reconocido
+            // pero no soportado se avisa aquí, antes de elegir importador.
+            let formato = match detect(text.as_bytes(), None) {
+                Detected::Supported(f) => Some(f),
+                Detected::Unsupported(u) => return Err(unsupported_alert(&u)),
+                Detected::Unknown(u) if u.kind != UnknownKind::Text => {
+                    return Err(unknown_alert(&u));
+                }
+                // Texto sin forma conocida: se intenta como `.cp` (su parser
+                // es tolerante línea a línea) y solo si no hay NI UN pliegue
+                // se alerta. Pendiente (F3): «Abrir igualmente» como acción.
+                Detected::Unknown(_) => None,
+            };
+
+            let cp = match formato {
+                Some(FormatKind::Fold) => {
+                    let out = formats::fold::from_fold(text)
+                        .map_err(|e| import_error(&e, formats::detect::unsupported_from_fold))?;
                     for n in &out.notes {
                         if let editor_core::import::ImportNote::DeclaredUnit(u) = n {
                             // La unidad NO reescala nada (Front C): el
@@ -778,8 +794,9 @@ fn parse_incoming(
                 // parser es tolerante LÍNEA A LÍNEA (spec `pattern-import`)
                 // y reportará cada una rota, en vez de rechazar el fichero
                 // entero por un olfateo dudoso.
-                Some(SniffedFormat::Svg) => {
-                    let out = formats::svg_import::parse(text).map_err(|e| e.to_string())?;
+                Some(FormatKind::Svg) => {
+                    let out = formats::svg_import::parse(text)
+                        .map_err(|e| import_error(&e, formats::detect::unsupported_from_svg))?;
                     for n in &out.notes {
                         avisos.push(match n {
                             formats::svg_import::SvgNote::CurvedPath { command } => format!(
@@ -804,8 +821,32 @@ fn parse_incoming(
                     }
                     out.cp
                 }
-                Some(SniffedFormat::Cp) | None => {
+                // PNG y PDF son binarios: `detect` no los da sobre texto UTF-8
+                // que no empiece por su firma, y si llegaran aquí no tendrían
+                // importador de texto.
+                Some(FormatKind::Png | FormatKind::Pdf) => {
+                    return Err("el contenido no es un PNG ni un PDF válido".to_string());
+                }
+                Some(FormatKind::Cp) | None => {
                     let out = formats::cp::parse(text);
+                    if formato.is_none() && out.cp.creases.is_empty() {
+                        let u = formats::detect::Unknown {
+                            kind: UnknownKind::Text,
+                            reason:
+                                "no es FOLD, SVG ni .cp: ninguna línea tiene la forma de un pliegue"
+                                    .to_string(),
+                            suggestion:
+                                "exporta el patrón desde su programa como FOLD, .cp, SVG, PNG o PDF"
+                                    .to_string(),
+                        };
+                        return Err(unknown_alert(&u));
+                    }
+                    if formato.is_none() {
+                        avisos.push(
+                            "el texto no tiene forma de .cp reconocible: se ha abierto como .cp, revisa el resultado"
+                                .to_string(),
+                        );
+                    }
                     let rotas = out
                         .notes
                         .iter()
@@ -1106,24 +1147,17 @@ pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, St
     // El camino que localiza: el aviso de los pliegues que faltan va en la nota, que es
     // lo que la pantalla de proyectos muestra (aqui no hay lienzo que enfocar).
     let (document, view, note, _faltan) =
-        parse_incoming_bytes_localizando(bytes, IncomingKind::Pattern)?;
+        parse_incoming_bytes_con_nombre(bytes, IncomingKind::Pattern, Some(name))?;
     Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note })))
 }
 
-/// La firma de un PNG. Un binario no puede pasar por [`sniff_format`], que mira
-/// caracteres: se reconoce por sus bytes.
-const PNG_MAGIC: [u8; 8] = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-
-/// La firma de un PDF: `%PDF`.
-const PDF_MAGIC: [u8; 4] = [0x25, 0x50, 0x44, 0x46];
-
 /// La VIA BINARIA del import. Un PNG no es texto, asi que el archivo se lee
-/// siempre como BYTES y aqui se decide: firma de PNG al importador de imagenes,
-/// y si no, se interpreta como texto y sigue por el olfateo de siempre.
+/// siempre como BYTES y aqui se decide con `formats::detect`: firma de PDF o PNG
+/// a su importador, un tipo reconocido pero no soportado (o desconocido
+/// binario/vacio) a su ALERTA, y el texto sigue por el despacho de contenido.
 ///
-/// El orden importa: primero la firma binaria y luego el texto. Al reves, un
-/// PNG cuyos primeros bytes fueran validos en UTF-8 acabaria en el parser
-/// equivocado.
+/// El orden importa: primero la firma binaria y luego el texto, y `detect` lo
+/// garantiza (sus firmas van antes que cualquier mirada al texto).
 #[cfg(test)]
 fn parse_incoming_bytes(
     bytes: &[u8],
@@ -1136,8 +1170,34 @@ fn parse_incoming_bytes(
 /// [`parse_incoming_bytes`] con el cuarto elemento: los vertices que bloquean
 /// el plegado, localizables en el lienzo (hoy solo el import de PNG los da).
 fn parse_incoming_bytes_localizando(bytes: &[u8], kind: IncomingKind) -> Result<Importado, String> {
-    if bytes.starts_with(&PDF_MAGIC) {
-        let out = formats::pdf_import::parse_pdf(bytes).map_err(|e| e.to_string())?;
+    parse_incoming_bytes_con_nombre(bytes, kind, None)
+}
+
+/// [`parse_incoming_bytes_localizando`] con el NOMBRE del archivo cuando se
+/// tiene: solo REFINA a `detect` (un `.orh` binario sin firma, un `.cp` que no lo
+/// es); el contenido manda siempre.
+fn parse_incoming_bytes_con_nombre(
+    bytes: &[u8],
+    kind: IncomingKind,
+    name: Option<&str>,
+) -> Result<Importado, String> {
+    use formats::detect::{detect, Detected, FormatKind, UnknownKind};
+    // Un proyecto (`.origami`) no es un patron: su camino no pasa por `detect`.
+    let formato = if kind == IncomingKind::Pattern {
+        match detect(bytes, name) {
+            Detected::Supported(f) => Some(f),
+            Detected::Unsupported(u) => return Err(unsupported_alert(&u)),
+            Detected::Unknown(u) if u.kind != UnknownKind::Text => {
+                return Err(unknown_alert(&u));
+            }
+            Detected::Unknown(_) => None,
+        }
+    } else {
+        None
+    };
+    if formato == Some(FormatKind::Pdf) {
+        let out = formats::pdf_import::parse_pdf(bytes)
+            .map_err(|e| import_error(&e, formats::detect::unsupported_from_pdf))?;
         let avisos = out
             .notes
             .iter()
@@ -1193,8 +1253,9 @@ fn parse_incoming_bytes_localizando(bytes: &[u8], kind: IncomingKind) -> Result<
             .collect();
         return document_from_pattern_localizando(&out.cp, avisos, false);
     }
-    if bytes.starts_with(&PNG_MAGIC) {
-        let out = formats::raster_import::parse_png(bytes).map_err(|e| e.to_string())?;
+    if formato == Some(FormatKind::Png) {
+        let out = formats::raster_import::parse_png(bytes)
+            .map_err(|e| import_error(&e, formats::detect::unsupported_from_raster))?;
         let avisos = out
             .notes
             .iter()
@@ -1484,32 +1545,88 @@ mod tests {
         assert!((1_000..=10_000).contains(&REVOKE_URL_DELAY_MS), "{REVOKE_URL_DELAY_MS} ms");
     }
 
-    /// GARANTIZA (tarea 5.3, spec `pattern-import` "despacho por contenido,
-    /// no por extensión"): el primer carácter no blanco `{` se reconoce
-    /// como FOLD, con espacio en blanco delante incluido (el pegado de un
-    /// usuario rara vez empieza limpio en la columna 0).
-    #[test]
-    fn sniff_reconoce_fold_por_primer_caracter_no_blanco() {
-        assert_eq!(sniff_format("{\"a\":1}"), Some(SniffedFormat::Fold));
-        assert_eq!(sniff_format("\n\n  { \"a\": 1 }"), Some(SniffedFormat::Fold));
+    // ── Detección por contenido (SDD formatos-de-la-comunidad): TODOS los
+    // caminos de import pasan por `formats::detect` y lo no soportado se
+    // AVISA con una alerta explícita (tipo, motivo y qué hacer). Sustituyen a
+    // los tres `sniff_*` (la clasificación vive y se prueba en `formats::detect`). ──
+
+    const JPEG: [u8; 12] = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F', 0, 1];
+    const OPX: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<java version="1.8.0" class="java.beans.XMLDecoder"><object class="oripa.Doc"/></java>"#;
+    const FOLD_PLEGADO: &str = r#"{"frame_classes":["foldedForm"],"vertices_coords":[[0,0],[1,0],[1,1]],"edges_vertices":[[0,1],[1,2],[2,0]],"edges_assignment":["B","B","B"]}"#;
+    const SVG_SOLO_IMAGEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA" width="4" height="4"/></svg>"#;
+
+    fn es_alerta(err: &str, tipo: &str) {
+        assert!(err.contains("no está soportado"), "dice que no está soportado: {err}");
+        assert!(err.contains(tipo), "nombra el tipo detectado ({tipo}): {err}");
     }
 
-    /// GARANTIZA (tarea 5.3, triangulación): sin `{` inicial, un primer
-    /// token que es un entero de un dígito (el tipo `OriLine.Type` de una
-    /// línea `.cp`) se reconoce como `.cp`.
+    /// Un JPEG por la vía binaria: antes salía «no es texto ni un PNG reconocible».
     #[test]
-    fn sniff_reconoce_cp_por_primer_token_entero_pequeno() {
-        assert_eq!(sniff_format("2 0.0 0.0 1.0 1.0\n3 0.0 0.0 1.0 1.0\n"), Some(SniffedFormat::Cp));
+    fn un_jpeg_se_avisa_como_no_soportado_con_su_tipo() {
+        let err = parse_incoming_bytes(&JPEG, IncomingKind::Pattern).expect_err("no importa");
+        es_alerta(&err, "JPG");
+        assert!(err.contains("FOLD") || err.contains("SVG") || err.contains("PNG"), "{err}");
     }
 
-    /// GARANTIZA: un contenido que no empieza por `{` ni por un entero de un
-    /// dígito no se reconoce como ninguno de los dos formatos — el llamador
-    /// decide, esta función no adivina.
+    /// Pegar (sin archivo ni extensión) también pasa por `detect`.
     #[test]
-    fn sniff_no_reconoce_texto_sin_forma_valida() {
-        assert_eq!(sniff_format("hola mundo"), None);
-        assert_eq!(sniff_format(""), None);
-        assert_eq!(sniff_format("   "), None);
+    fn pegar_un_opx_se_avisa_como_no_soportado() {
+        let err = parse_incoming(OPX, IncomingKind::Pattern).expect_err("no importa");
+        es_alerta(&err, "ORIPA");
+    }
+
+    /// La pantalla de proyectos (`plan_incoming`) lo ve igual: el aviso único
+    /// lleva la causa. El nombre refina binarios sin firma (`.orh`).
+    #[test]
+    fn la_lista_de_proyectos_recibe_la_alerta_con_la_causa() {
+        es_alerta(&plan_incoming("a.jpg", &JPEG).err().expect("falla"), "JPG");
+        es_alerta(&plan_incoming("a.opx", OPX.as_bytes()).err().expect("falla"), "ORIPA");
+        let orh = [0x00u8, 0x13, 0x37, 0x42, 0xFF, 0xFE, 0x80, 0x81];
+        es_alerta(&plan_incoming("a.orh", &orh).err().expect("falla"), "Orihime");
+    }
+
+    /// Los vetos de CONTENIDO de un formato soportado también son alertas.
+    #[test]
+    fn los_vetos_de_contenido_son_alertas_tipadas() {
+        let e = plan_incoming("m.fold", FOLD_PLEGADO.as_bytes()).err().expect("falla");
+        es_alerta(&e, "Modelo plegado");
+        let e = parse_incoming(SVG_SOLO_IMAGEN, IncomingKind::Pattern).expect_err("falla");
+        es_alerta(&e, "imagen");
+        let e = parse_incoming_bytes(b"%PDF-1.4\n%%EOF\n", IncomingKind::Pattern);
+        assert!(e.is_err(), "un PDF sin dibujo no importa");
+    }
+
+    /// Lo desconocido se explica (no «0 segmentos» ni el parser equivocado).
+    #[test]
+    fn lo_desconocido_dice_que_no_se_reconoce() {
+        let e = parse_incoming("hola mundo, esto no es un patrón", IncomingKind::Pattern)
+            .expect_err("falla");
+        assert!(e.contains("no reconocido"), "{e}");
+        let e =
+            parse_incoming_bytes(&[0, 0x13, 0x37, 0x42], IncomingKind::Pattern).expect_err("falla");
+        assert!(e.contains("no reconocido"), "{e}");
+        let e = parse_incoming_bytes(b"   \n", IncomingKind::Pattern).expect_err("falla");
+        assert!(e.contains("vacío"), "{e}");
+    }
+
+    /// Un proyecto abierto como PROYECTO sigue su camino sin pasar por `detect`.
+    #[test]
+    fn un_proyecto_no_pasa_por_la_deteccion_de_patrones() {
+        assert!(parse_incoming("{\"no\":\"proyecto\"}", IncomingKind::Project).is_err());
+    }
+
+    /// El filtro de los selectores incluye lo que `detect` sabe avisar: sin
+    /// esto el usuario nunca podría elegir un `.opx` para ver la alerta.
+    #[test]
+    fn los_selectores_ofrecen_todo_lo_detectable() {
+        let ext = pattern_picker_exts();
+        for e in formats::detect::PATTERN_EXTENSIONS
+            .iter()
+            .chain(formats::detect::DETECTABLE_EXTENSIONS.iter())
+        {
+            assert!(ext.contains(e), "falta .{e}");
+        }
     }
 
     /// GARANTIZA (tarea 5.4, spec `pattern-import`, escenario "pegar

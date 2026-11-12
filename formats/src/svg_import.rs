@@ -72,11 +72,30 @@ pub enum SvgNote {
     AllBlack,
 }
 
+/// Aviso de CONTENIDO del SVG (campo aparte de [`SvgNote`] a proposito: el
+/// cliente empareja `SvgNote` exhaustivamente y una variante nueva romperia
+/// su compilacion). Nunca se calla.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SvgContentNote {
+    /// El SVG trae `count` elemento(s) `<image>`: se ignoran (son pixeles, no
+    /// geometria).
+    EmbeddedImage { count: usize },
+    /// `count` pliegue(s) de montana/valle con opacidad < 1. Origami Simulator
+    /// usa la opacidad como angulo de plegado parcial; aqui el pliegue se lee
+    /// completo.
+    OpacityIgnored { count: usize },
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SvgError {
     Xml(String),
     /// Ni una recta con color de la leyenda: no hay patron que importar.
     NoSegments,
+    /// No hay ninguna recta, pero SI `count` imagen(es) incrustada(s): el
+    /// SVG es una foto envuelta en XML, no un patron vectorial.
+    EmbeddedImageOnly {
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for SvgError {
@@ -86,6 +105,11 @@ impl std::fmt::Display for SvgError {
             SvgError::NoSegments => write!(
                 f,
                 "el SVG no tiene ninguna recta con color de la leyenda (montaña roja, valle azul, contorno negro)"
+            ),
+            SvgError::EmbeddedImageOnly { count } => write!(
+                f,
+                "el SVG solo contiene {count} imagen(es) incrustada(s) y ninguna recta: son píxeles, \
+                 no un patrón vectorial"
             ),
         }
     }
@@ -97,6 +121,8 @@ impl std::fmt::Display for SvgError {
 pub struct SvgOutcome {
     pub cp: CreasePattern,
     pub notes: Vec<SvgNote>,
+    /// Avisos de contenido (imagen incrustada, opacidad ignorada).
+    pub content_notes: Vec<SvgContentNote>,
 }
 
 /// Matriz afin de SVG `[[a c e], [b d f], [0 0 1]]`.
@@ -241,6 +267,38 @@ fn dashed(node: roxmltree::Node) -> bool {
         }
     }
     false
+}
+
+/// Una opacidad SVG (`0.5` o `50%`) como fraccion; `None` si no se entiende.
+fn parse_opacity(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    match t.strip_suffix('%') {
+        Some(p) => p.trim().parse::<f64>().ok().map(|v| v / 100.0),
+        None => t.parse::<f64>().ok(),
+    }
+    .filter(|v| v.is_finite())
+}
+
+/// La opacidad MINIMA que declara el propio elemento: atributos `opacity` y
+/// `stroke-opacity`, y esas mismas propiedades dentro de `style`. La de un
+/// grupo ANCESTRO no se mira (limite declarado: Origami Simulator pone la
+/// opacidad en cada pliegue).
+fn opacity_of(node: roxmltree::Node) -> Option<f64> {
+    let mut found: Vec<f64> = Vec::new();
+    for name in ["opacity", "stroke-opacity"] {
+        found.extend(node.attribute(name).and_then(parse_opacity));
+    }
+    if let Some(style) = node.attribute("style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("opacity") || k.eq_ignore_ascii_case("stroke-opacity") {
+                    found.extend(parse_opacity(v));
+                }
+            }
+        }
+    }
+    found.into_iter().min_by(f64::total_cmp)
 }
 
 fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
@@ -451,8 +509,15 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     let doc = roxmltree::Document::parse(text).map_err(|e| SvgError::Xml(e.to_string()))?;
     let mut notes: Vec<SvgNote> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
+    // Contadores de los avisos de CONTENIDO (ver `SvgContentNote`).
+    let mut images = 0usize;
+    let mut partial_opacity = 0usize;
 
     for node in doc.descendants().filter(|n| n.is_element()) {
+        if node.tag_name().name() == "image" {
+            images += 1;
+            continue;
+        }
         // La GEOMETRIA primero: si el elemento no es una forma recta que
         // sepamos leer, su color no se mira — asi un `<text>` gris no genera un
         // aviso de trazo desconocido.
@@ -472,6 +537,13 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         };
         match significado {
             Some(Meaning::Assignment(a)) => {
+                // La opacidad parcial solo importa en lo que PLIEGA: en un
+                // borde o una faceta no es un angulo de plegado.
+                if matches!(a, CreaseAssignment::Mountain | CreaseAssignment::Valley)
+                    && opacity_of(node).is_some_and(|o| o < 1.0 - 1e-9)
+                {
+                    partial_opacity += 1;
+                }
                 let t = effective_transform(node, &mut notes);
                 for (p, q) in geom {
                     // Transformar PRIMERO y voltear el eje `y` DESPUES: la
@@ -488,7 +560,18 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     }
 
     if segments.is_empty() {
+        // Sin rectas: si hay imagen, es una foto envuelta en XML y se dice.
+        if images > 0 {
+            return Err(SvgError::EmbeddedImageOnly { count: images });
+        }
         return Err(SvgError::NoSegments);
+    }
+    let mut content_notes = Vec::new();
+    if images > 0 {
+        content_notes.push(SvgContentNote::EmbeddedImage { count: images });
+    }
+    if partial_opacity > 0 {
+        content_notes.push(SvgContentNote::OpacityIgnored { count: partial_opacity });
     }
 
     if segments.iter().all(|(_, _, a)| matches!(a, CreaseAssignment::Border)) {
@@ -523,7 +606,11 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         }
     }
 
-    Ok(SvgOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes })
+    Ok(SvgOutcome {
+        cp: CreasePattern { vertices, creases, faces: Vec::new() },
+        notes,
+        content_notes,
+    })
 }
 
 #[cfg(test)]
@@ -687,5 +774,128 @@ mod tests {
             assert_eq!(out.cp.creases.len(), 1, "color {color}");
             assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain, "color {color}");
         }
+    }
+    // ---- F2.8 / F2.9: avisos de contenido (imagen, opacidad) ---------------
+
+    /// GARANTIZA F2-6: un SVG que solo trae una imagen NO es `NoSegments`:
+    /// es una foto envuelta en XML, y el mensaje lo dice.
+    #[test]
+    fn svg_solo_imagen_es_embedded_image_only() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <image href="data:image/png;base64,AAAA" width="10" height="10"/>
+        </svg>"##;
+        let err = parse(svg).expect_err("no hay patron");
+        assert_eq!(err, SvgError::EmbeddedImageOnly { count: 1 });
+        assert!(err.to_string().contains("imagen"), "{err}");
+    }
+
+    /// GARANTIZA que el elemento `image` se cuenta con prefijo de espacio de
+    /// nombres y con el atributo `xlink:href` de los SVG antiguos.
+    #[test]
+    fn imagen_con_prefijo_y_xlink_se_cuenta() {
+        let svg = r##"<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <s:image xlink:href="data:image/png;base64,AAAA"/>
+            <s:image xlink:href="data:image/png;base64,BBBB"/>
+        </s:svg>"##;
+        assert_eq!(
+            parse(svg).expect_err("solo imagenes"),
+            SvgError::EmbeddedImageOnly { count: 2 }
+        );
+    }
+
+    /// GARANTIZA: rectas + imagen importa y avisa de que la imagen se ignora.
+    #[test]
+    fn rectas_mas_imagen_importa_y_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <image href="data:image/png;base64,AAAA"/>
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        assert_eq!(out.cp.creases.len(), 1);
+        assert_eq!(out.content_notes, vec![SvgContentNote::EmbeddedImage { count: 1 }]);
+    }
+
+    /// GARANTIZA I1: sin imagen ni opacidad, `content_notes` esta vacio y el
+    /// import es el de siempre.
+    #[test]
+    fn sin_imagen_ni_opacidad_no_hay_content_notes() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+        </svg>"##;
+        assert!(parse(svg).expect("importa").content_notes.is_empty());
+    }
+
+    /// Una linea roja con el atributo o la declaracion de opacidad dados.
+    fn con_opacidad(atributos: &str) -> Result<SvgOutcome, SvgError> {
+        parse(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">
+                <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000" {atributos}/>
+            </svg>"##
+        ))
+    }
+
+    /// GARANTIZA F2-7: la opacidad < 1 en un pliegue de montana se avisa, por
+    /// atributo `opacity`, `stroke-opacity` o dentro de `style`; con numero o %.
+    #[test]
+    fn opacidad_parcial_se_avisa_en_todas_sus_formas() {
+        for atributos in [
+            r#"opacity="0.5""#,
+            r#"stroke-opacity="0.25""#,
+            r#"style="stroke-opacity:50%""#,
+            r#"style="fill:none; opacity: 0.5""#,
+            r#"opacity="50%""#,
+        ] {
+            let out = con_opacidad(atributos).expect("importa");
+            assert_eq!(
+                out.content_notes,
+                vec![SvgContentNote::OpacityIgnored { count: 1 }],
+                "{atributos}"
+            );
+            assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain);
+        }
+    }
+
+    /// GARANTIZA: opacidad 1 (o ausente) no avisa.
+    #[test]
+    fn opacidad_total_no_se_avisa() {
+        for atributos in
+            [r#"opacity="1""#, r#"stroke-opacity="1.0""#, r#"style="opacity:100%""#, ""]
+        {
+            let out = con_opacidad(atributos).expect("importa");
+            assert!(out.content_notes.is_empty(), "{atributos}: {:?}", out.content_notes);
+        }
+    }
+
+    /// GARANTIZA: se cuenta UN aviso por pliegue (elemento), tomando el minimo
+    /// de sus opacidades.
+    #[test]
+    fn opacidad_cuenta_elementos_con_el_minimo() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000" opacity="0.5" stroke-opacity="1"/>
+            <line x1="0" y1="1" x2="1" y2="1" stroke="#0000ff" stroke-opacity="0.2"/>
+            <line x1="0" y1="2" x2="1" y2="2" stroke="#0000ff"/>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        assert_eq!(out.content_notes, vec![SvgContentNote::OpacityIgnored { count: 2 }]);
+    }
+
+    /// GARANTIZA: la opacidad de un elemento que NO es montana/valle (el
+    /// borde negro) no se avisa: no es un angulo de plegado.
+    #[test]
+    fn opacidad_de_un_borde_no_se_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#000000" opacity="0.5"/>
+            <line x1="0" y1="1" x2="1" y2="1" stroke="#ff0000"/>
+        </svg>"##;
+        assert!(parse(svg).expect("importa").content_notes.is_empty());
+    }
+
+    /// LIMITE DECLARADO (S): la opacidad de un grupo ancestro no se considera.
+    #[test]
+    fn opacidad_de_un_grupo_ancestro_no_se_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <g opacity="0.5"><line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/></g>
+        </svg>"##;
+        assert!(parse(svg).expect("importa").content_notes.is_empty());
     }
 }
