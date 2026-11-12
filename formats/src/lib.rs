@@ -9,6 +9,9 @@
 //!   texto) ANTES de elegir importador: soportado, reconocido-pero-no-soportado
 //!   (con motivo y sugerencia concretos) o desconocido. Puro, sin pánico, wasm32.
 //!   El orden de decisión está en su doc-comment.
+//! - [`registry`] — el REGISTRO de importadores: el punto único por el que entra un
+//!   archivo (`Registry::import`). Cada formato soportado es un `Importer` en
+//!   [`importers`]; añadir uno es un módulo y una entrada. Ver su doc-comment.
 //! - [`cp`] — el formato `.cp` de ORIPA: texto plano, un segmento por línea,
 //!   sin cabecera. La trampa: `CUT` de ORIPA (código 1) es el CONTORNO del
 //!   papel (`Border`), no el `Cut` (kirigami) de este proyecto — ver el
@@ -45,11 +48,13 @@ pub mod cp;
 pub mod detect;
 mod exact_json;
 pub mod fold;
+pub mod importers;
 pub mod pdf;
 pub mod pdf_import;
 pub mod project;
 pub mod raster;
 pub mod raster_import;
+pub mod registry;
 pub mod style;
 pub mod svg;
 pub mod svg_import;
