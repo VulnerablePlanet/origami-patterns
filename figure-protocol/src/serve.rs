@@ -4,12 +4,17 @@
 //! (decodificar, comprobar el protocolo, correr el job, ritmo del progreso, empaquetar el
 //! resultado) vive aqui, en Rust puro, y se prueba en nativo sin navegador.
 
-use crate::{decode, encode, run_job, FigureRequest, WorkerMsg, PROTOCOL};
+use crate::{
+    decode, encode, run_job, run_job_and_track, track_messages, FigureRequest, RunProgress,
+    TrackOutcome, TrackRequest, WorkerMsg, PROTOCOL,
+};
+use engine::fold_track::FoldTrackParams;
+use std::cell::RefCell;
 
 /// Separacion minima entre dos mensajes `Progress` (ms del reloj inyectado).
 pub const PROGRESS_MIN_MS: f64 = 50.0;
 
-/// Atiende un mensaje del cable: `bytes` es un [`FigureRequest`] codificado.
+/// Atiende un mensaje del cable: `bytes` es un [`FigureRequest`] o un [`TrackRequest`] codificado.
 ///
 /// * `now_ms` es un reloj en milisegundos (en el worker, `performance.now()`). SOLO marca el
 ///   ritmo de los mensajes de progreso: nunca entra en la logica del calculo, asi que el
@@ -21,13 +26,19 @@ pub const PROGRESS_MIN_MS: f64 = 50.0;
 /// No entra en panico con bytes arbitrarios. Un trabajo a la vez: es sincrono (la cancelacion en
 /// la web es `terminate()` del worker, por eso `keep_going` es siempre `true`).
 pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: impl FnMut(Vec<u8>)) {
-    let req: FigureRequest = match decode(bytes) {
-        Ok(req) => req,
-        Err(e) => {
-            post(encode(&WorkerMsg::Crashed { job: None, message: e.to_string() }));
-            return;
-        }
-    };
+    // Una `FigureRequest` estricta, o una `TrackRequest` (la misma mas los parametros de la pista:
+    // en una `FigureRequest` sobrarian bytes).
+    let (req, track): (FigureRequest, Option<FoldTrackParams>) =
+        match decode::<FigureRequest>(bytes) {
+            Ok(req) => (req, None),
+            Err(first) => match decode::<TrackRequest>(bytes) {
+                Ok(t) => (t.figure, Some(t.track)),
+                Err(_) => {
+                    post(encode(&WorkerMsg::Crashed { job: None, message: first.to_string() }));
+                    return;
+                }
+            },
+        };
     if req.protocol != PROTOCOL {
         post(encode(&WorkerMsg::Crashed {
             job: Some(req.job),
@@ -40,20 +51,61 @@ pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: im
     }
     let job = req.job;
     let mut last = now_ms();
-    let report = run_job(
-        &req,
-        |phase, units| {
+    let Some(track) = track else {
+        let report = run_job(
+            &req,
+            |phase, units| {
+                let now = now_ms();
+                if now - last >= PROGRESS_MIN_MS {
+                    last = now;
+                    post(encode(&WorkerMsg::Progress { job, phase, units }));
+                }
+            },
+            || true,
+        );
+        match report {
+            Some(report) => post(encode(&WorkerMsg::Done { job, report })),
+            None => post(encode(&WorkerMsg::Crashed {
+                job: Some(job),
+                message: "el trabajo se cancelo".to_string(),
+            })),
+        }
+        return;
+    };
+
+    // Figura y pista: el `Done` de la figura sale en cuanto esta, antes de calcular la pista.
+    let post = RefCell::new(&mut post);
+    let clock = RefCell::new((&mut now_ms, last));
+    let treq = TrackRequest { figure: req, track };
+    let out = run_job_and_track(
+        &treq,
+        |report| post.borrow_mut()(encode(&WorkerMsg::Done { job, report: report.clone() })),
+        |p| {
+            let (now_ms, last) = &mut *clock.borrow_mut();
             let now = now_ms();
-            if now - last >= PROGRESS_MIN_MS {
-                last = now;
-                post(encode(&WorkerMsg::Progress { job, phase, units }));
+            if now - *last < PROGRESS_MIN_MS {
+                return;
             }
+            *last = now;
+            let msg = match p {
+                RunProgress::Figure { phase, units } => WorkerMsg::Progress { job, phase, units },
+                RunProgress::Track { phase, units, fold_t } => {
+                    WorkerMsg::TrackProgress { job, phase, units, fold_t: fold_t as f32 }
+                }
+            };
+            post.borrow_mut()(encode(&msg));
         },
         || true,
     );
-    match report {
-        Some(report) => post(encode(&WorkerMsg::Done { job, report })),
-        None => post(encode(&WorkerMsg::Crashed {
+    match out {
+        Some(TrackOutcome { track: Some(track), .. }) => {
+            for msg in track_messages(job, &track) {
+                post.borrow_mut()(encode(&msg));
+            }
+        }
+        // sin figura certificada no hay pista: el `Done` ya lo dijo todo
+        Some(_) => {}
+        None => post.borrow_mut()(encode(&WorkerMsg::Crashed {
             job: Some(job),
             message: "el trabajo se cancelo".to_string(),
         })),

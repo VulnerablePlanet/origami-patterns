@@ -3,7 +3,7 @@
 
 use crate::{
     Culprit, CulpritCause, CulpritGeom, FigureMesh, FigureReport, FigureRequest, FigureVerdict,
-    MeshStats, PhaseTag,
+    MeshStats, PhaseTag, TrackRequest,
 };
 use engine::cp::CreasePattern;
 use engine::flat_diagnosis::{FlatIssue, MalformedKind};
@@ -13,6 +13,7 @@ use engine::flat_figure::{
 };
 use engine::flat_fold::FlatFoldViolationKind;
 use engine::flat_layers::job::{LayerParams, LayerPhase, Unsatisfiability};
+use engine::fold_track::{FoldTrack, FoldTrackJob, TrackPhase, TrackStep};
 
 /// Unidades de trabajo por paso del job. Fijo y en UNIDADES (nunca tiempo): asi el resultado y
 /// la cadencia del progreso no dependen de la maquina. (El resultado ademas no depende del
@@ -43,9 +44,20 @@ fn tag(phase: FinalPhase) -> PhaseTag {
 /// asunto de quien recibe el mensaje.)
 pub fn run_job(
     req: &FigureRequest,
+    progress: impl FnMut(PhaseTag, u64),
+    keep_going: impl FnMut() -> bool,
+) -> Option<FigureReport> {
+    run_figure(req, progress, keep_going).map(|(report, _)| report)
+}
+
+/// La figura certificada con el patron convexificado sobre el que se hizo.
+type CertifiedFigure = (CreasePattern, Box<FinalFigure>);
+
+fn run_figure(
+    req: &FigureRequest,
     mut progress: impl FnMut(PhaseTag, u64),
     mut keep_going: impl FnMut() -> bool,
-) -> Option<FigureReport> {
+) -> Option<(FigureReport, Option<CertifiedFigure>)> {
     let defaults = LayerParams::default();
     let layers = LayerParams {
         work_cap: match req.work_cap {
@@ -66,12 +78,72 @@ pub fn run_job(
         }
     }
     let units = job.units_done();
-    let base = job.convex_input().unwrap_or(&req.cp);
+    let convex = job.convex_input().cloned();
+    let base = convex.as_ref().unwrap_or(&req.cp);
     let verdict = match job.outcome() {
         Some(outcome) => verdict_of(outcome, &req.cp, base),
         None => FigureVerdict::Failed { message: "el trabajo termino sin resultado".to_string() },
     };
-    Some(FigureReport { job: req.job, units, verdict })
+    let certified = match (job.into_outcome(), convex) {
+        (Some(FinalFigureOutcome::Figure(f)), Some(convex)) => Some((convex, f)),
+        _ => None,
+    };
+    Some((FigureReport { job: req.job, units, verdict }, certified))
+}
+
+/// Avance de [`run_job_and_track`]: primero la figura, despues la pista.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RunProgress {
+    Figure { phase: PhaseTag, units: u64 },
+    Track { phase: TrackPhase, units: u64, fold_t: f64 },
+}
+
+/// Lo que sale de [`run_job_and_track`]: el informe de la figura y, si hubo figura certificada,
+/// su pista (con el veredicto que sea: completa, parcial o no disponible).
+#[derive(Debug, Clone)]
+pub struct TrackOutcome {
+    pub report: FigureReport,
+    pub track: Option<FoldTrack>,
+}
+
+/// Unidades de trabajo de la pista por paso (fijo y en UNIDADES, como [`CHUNK`]).
+pub const TRACK_CHUNK: u64 = 64;
+
+/// La figura y, tras certificarla, su pista de plegado. El mismo bucle en el worker y en el hilo
+/// nativo.
+///
+/// * `on_figure` recibe el informe de la figura en cuanto esta (antes de calcular la pista): es
+///   el `Done` que la ventana espera.
+/// * `keep_going()` se consulta antes de cada paso de las dos etapas; `false` corta y devuelve
+///   `None` (cancelacion nativa).
+pub fn run_job_and_track(
+    req: &TrackRequest,
+    mut on_figure: impl FnMut(&FigureReport),
+    mut progress: impl FnMut(RunProgress),
+    mut keep_going: impl FnMut() -> bool,
+) -> Option<TrackOutcome> {
+    let (report, certified) = run_figure(
+        &req.figure,
+        |phase, units| progress(RunProgress::Figure { phase, units }),
+        &mut keep_going,
+    )?;
+    on_figure(&report);
+    let Some((convex, figure)) = certified else {
+        return Some(TrackOutcome { report, track: None });
+    };
+    let mut job = FoldTrackJob::new(&convex, &figure.figure, req.track);
+    loop {
+        if !keep_going() {
+            return None;
+        }
+        match job.step(TRACK_CHUNK) {
+            TrackStep::Running { phase, units_done, fold_t } => {
+                progress(RunProgress::Track { phase, units: units_done, fold_t });
+            }
+            TrackStep::Done => break,
+        }
+    }
+    Some(TrackOutcome { report, track: job.into_outcome() })
 }
 
 fn verdict_of(
