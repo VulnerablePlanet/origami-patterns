@@ -21,7 +21,7 @@
 use std::cell::RefCell;
 use std::sync::mpsc::Sender;
 
-use figure_protocol::{decode, encode, FigureRequest, WorkerMsg, PROTOCOL};
+use figure_protocol::{decode, encode, TrackRequest, WorkerMsg, PROTOCOL};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen::JsCast;
 use web_sys::{Blob, BlobPropertyBag, ErrorEvent, MessageEvent, Url, Worker};
@@ -147,8 +147,8 @@ fn spawn(sender: Sender<WorkerMsg>) -> Result<WorkerHandle, String> {
 }
 
 /// Manda la petición al worker (levantándolo si hace falta).
-pub fn start(req: FigureRequest, sender: Sender<WorkerMsg>) -> Handle {
-    let job = req.job;
+pub fn start(req: TrackRequest, sender: Sender<WorkerMsg>) -> Handle {
+    let job = req.figure.job;
     let bytes = encode(&req);
     WORKER.with(|cell| {
         let mut slot = cell.borrow_mut();

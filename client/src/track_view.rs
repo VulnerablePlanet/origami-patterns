@@ -1,0 +1,346 @@
+//! La PISTA de plegado vista por la barra (cambio `estado-plano-con-capas`, lote «barra»).
+//!
+//! Puro: de una [`FoldTrack`] del motor y la posición `u ∈ [0, 1]` de la barra a lo que hay que
+//! pintar, sin ECS ni assets. Los sistemas de Bevy que lo usan viven en `final_figure_view`.
+//!
+//! # Una sola conversión de la pista al visor
+//!
+//! [`TrackPose::render`] es el ÚNICO sitio que lleva un punto de la pista (convenio de la figura,
+//! ver `engine::fold_track`) a coordenadas de render: el movimiento rígido que apoya el
+//! fotograma t = 0 sobre el papel del visor (`FoldTrack::rigid_to_paper`) y después
+//! `engine_to_render`. Ni la malla de la pista ni la figura certificada (modos de capas) pintan
+//! un punto sin pasar por ahí.
+
+use bevy::prelude::Vec3;
+use engine::fold_track::FoldTrack;
+use nalgebra::Point3;
+
+use crate::fold_model::engine_to_render;
+
+/// Tolerancia con que la barra cuenta como «al 100 %».
+pub const END_EPS: f64 = 1e-6;
+
+/// Cuánto avanza la barra con cada línea de rueda sobre una pista (continuo: 33 líneas de punta a
+/// punta, la mitad de brusco que la física).
+pub const SCROLL_PER_LINE: f64 = 0.03;
+
+/// ¿La barra está al 100 %?
+pub fn at_end(u: f64) -> bool {
+    u >= 1.0 - END_EPS
+}
+
+/// La barra tras `lines` líneas de rueda, acotada a `[0, 1]`.
+pub fn scrolled(bar: f64, lines: f64) -> f64 {
+    (bar + lines * SCROLL_PER_LINE).clamp(0.0, 1.0)
+}
+
+/// Qué pasa con la barra al adoptar la pista.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Adoption {
+    /// Posición de la barra sobre la pista.
+    pub bar: f64,
+    /// ¿Sigue reproduciéndose (la reproducción que ya había pasa a la pista)?
+    pub play: bool,
+}
+
+/// Política de cambio «plegado de siempre» → pista: se ADOPTA en cuanto está y la barra CONSERVA su
+/// valor (la fracción que marcaba el motor de siempre) y su reproducción: nada salta si estaba a
+/// medias.
+pub fn adoption(engine_fraction: f64, was_playing: bool) -> Adoption {
+    Adoption { bar: engine_fraction.clamp(0.0, 1.0), play: was_playing }
+}
+
+/// Movimiento rígido de la pista al papel del visor (la conversión única).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackPose {
+    rot: [[f64; 3]; 3],
+    trans: [f64; 3],
+}
+
+impl TrackPose {
+    /// La pose de `track` (`None` si no tiene fotogramas).
+    pub fn of(track: &FoldTrack) -> Option<TrackPose> {
+        let (rot, trans) = track.rigid_to_paper()?;
+        Some(TrackPose { rot, trans })
+    }
+
+    /// Un punto de la pista (convenio de la figura) a coordenadas de render: movimiento rígido al
+    /// papel del visor y z ESPEJADA. MEDIDO (test `mountains_and_valleys_keep_their_on_screen_sense`):
+    /// sin el espejo el diedro de cada pliegue sale con el signo contrario al del plegado de siempre
+    /// (la figura es la imagen en espejo en z de la física, como ya notó la figura final). El papel
+    /// plano no se mueve (z = 0) y el anverso del patrón sigue arriba, porque el devanado de los
+    /// triángulos es el del papel.
+    pub fn render(&self, p: [f64; 3]) -> Vec3 {
+        let r = &self.rot;
+        let q = Point3::new(
+            r[0][0] * p[0] + r[0][1] * p[1] + r[0][2] * p[2] + self.trans[0],
+            r[1][0] * p[0] + r[1][1] * p[1] + r[1][2] * p[2] + self.trans[1],
+            -(r[2][0] * p[0] + r[2][1] * p[1] + r[2][2] * p[2] + self.trans[2]),
+        );
+        engine_to_render(&q)
+    }
+}
+
+/// Posiciones de render de todos los nodos con la barra en `u`: interpolación lineal de los dos
+/// fotogramas que da `locate` (longitud de arco). Con `u = 1` es EXACTAMENTE el último fotograma.
+pub fn frame_positions(track: &FoldTrack, pose: &TrackPose, u: f64) -> Option<Vec<Vec3>> {
+    let (k0, k1, a) = track.locate(u as f32)?;
+    let (f0, f1) = (track.frame(k0), track.frame(k1));
+    let a = f64::from(a);
+    Some(
+        (0..track.node_count())
+            .map(|i| {
+                let lerp = |c: usize| {
+                    let (x, y) = (f64::from(f0[3 * i + c]), f64::from(f1[3 * i + c]));
+                    (1.0 - a) * x + a * y
+                };
+                pose.render([lerp(0), lerp(1), lerp(2)])
+            })
+            .collect(),
+    )
+}
+
+/// Triángulos de la pista como índices de nodo.
+pub fn triangle_indices(track: &FoldTrack) -> Vec<[usize; 3]> {
+    track.triangles.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect()
+}
+
+/// Triángulos que se atraviesan con la barra en `u`: los del fotograma más cercano (con `u = 1`,
+/// el último, que nunca se atraviesa).
+pub fn penetrating_at(track: &FoldTrack, u: f64) -> &[u32] {
+    match track.locate(u as f32) {
+        Some((k0, k1, a)) => track.penetrating(if a < 0.5 { k0 } else { k1 }),
+        None => &[],
+    }
+}
+
+/// El aviso del traspaso, o `None` si no hay.
+pub fn penetration_text(count: usize) -> Option<&'static str> {
+    (count > 0).then_some(
+        "En este punto del plegado el papel se atraviesa en la zona marcada. En la figura final \
+         no ocurre.",
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fold_model::FoldModel;
+    use editor_core::document::EditorDocument;
+    use editor_core::generators;
+    use engine::cp::{CreaseAssignment, CreasePattern};
+    use engine::fold_track::{FoldTrackParams, TrackStatus};
+    use figure_protocol::{run_job_and_track, FigureRequest, TrackRequest, PROTOCOL};
+    use std::sync::OnceLock;
+
+    pub(crate) fn track_of(doc: &EditorDocument) -> FoldTrack {
+        let cp = doc.to_crease_pattern().unwrap();
+        let req = TrackRequest {
+            figure: FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp,
+                work_cap: None,
+                thickness: None,
+            },
+            track: FoldTrackParams::default(),
+        };
+        let out = run_job_and_track(&req, |_| {}, |_| {}, || true).expect("sin cancelar");
+        out.track.expect("figura certificada: hay pista")
+    }
+
+    fn miura_doc() -> EditorDocument {
+        generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap()
+    }
+
+    fn miura() -> &'static FoldTrack {
+        static T: OnceLock<FoldTrack> = OnceLock::new();
+        T.get_or_init(|| track_of(&miura_doc()))
+    }
+
+    fn wb3() -> &'static FoldTrack {
+        static T: OnceLock<FoldTrack> = OnceLock::new();
+        T.get_or_init(|| track_of(&generators::waterbomb(3, 1.0).unwrap()))
+    }
+
+    // ------------------------------------------------------------ la barra
+
+    /// GARANTIZA: la barra solo cuenta como «al 100 %» en el extremo, y la rueda la acota.
+    #[test]
+    fn the_bar_is_at_the_end_only_at_one_and_scrolling_is_clamped() {
+        assert!(at_end(1.0));
+        assert!(!at_end(0.999));
+        assert!(!at_end(0.0));
+        assert!((scrolled(0.5, 2.0) - (0.5 + 2.0 * SCROLL_PER_LINE)).abs() < 1e-12);
+        assert_eq!(scrolled(0.99, 10.0), 1.0, "no pasa de 1");
+        assert_eq!(scrolled(0.01, -10.0), 0.0, "no baja de 0");
+    }
+
+    /// GARANTIZA: al adoptar la pista la barra conserva su valor y su reproducción.
+    #[test]
+    fn adopting_the_track_keeps_the_bar_value_and_playback() {
+        assert_eq!(adoption(0.37, true), Adoption { bar: 0.37, play: true });
+        assert_eq!(adoption(0.37, false), Adoption { bar: 0.37, play: false });
+        assert_eq!(adoption(1.5, false).bar, 1.0);
+        assert_eq!(adoption(-0.2, false).bar, 0.0);
+    }
+
+    // ------------------------------------------------------------ el recorrido
+
+    /// GARANTIZA: Miura 4×4 tiene pista completa (la premisa de los demás tests).
+    #[test]
+    fn miura_has_a_complete_track() {
+        assert_eq!(miura().status, TrackStatus::Complete);
+        assert!(miura().frame_count() > 10);
+    }
+
+    /// GARANTIZA: con la barra al 100 % se ve EXACTAMENTE el último fotograma de la pista (la
+    /// figura certificada), sin interpolar.
+    #[test]
+    fn the_bar_at_one_is_exactly_the_certified_last_frame() {
+        let t = miura();
+        let pose = TrackPose::of(t).unwrap();
+        let shown = frame_positions(t, &pose, 1.0).unwrap();
+        let last = t.frame(t.frame_count() - 1);
+        for (i, p) in shown.iter().enumerate() {
+            let expect = pose.render([
+                f64::from(last[3 * i]),
+                f64::from(last[3 * i + 1]),
+                f64::from(last[3 * i + 2]),
+            ]);
+            assert_eq!(*p, expect, "nodo {i}");
+        }
+    }
+
+    /// GARANTIZA: con la barra a 0 el papel está plano sobre el plano del visor y en su sitio.
+    #[test]
+    fn the_bar_at_zero_is_the_flat_paper_in_place() {
+        let t = miura();
+        let pose = TrackPose::of(t).unwrap();
+        let shown = frame_positions(t, &pose, 0.0).unwrap();
+        let tol = 2e-3 * t.diagonal as f32;
+        for (p, paper) in shown.iter().zip(&t.paper) {
+            assert!(p.y.abs() < tol, "plano: y de render = {}", p.y);
+            assert!((p.x - paper[0]).abs() < tol && (p.z + paper[1]).abs() < tol, "en su sitio");
+        }
+    }
+
+    /// GARANTIZA: entre dos posiciones de la barra los puntos son continuos (sin saltos a ojo).
+    #[test]
+    fn nearby_bar_positions_move_the_paper_a_little() {
+        let t = miura();
+        let pose = TrackPose::of(t).unwrap();
+        let a = frame_positions(t, &pose, 0.50).unwrap();
+        let b = frame_positions(t, &pose, 0.51).unwrap();
+        let worst = a.iter().zip(&b).map(|(p, q)| p.distance(*q)).fold(0.0_f32, f32::max);
+        assert!(worst < 0.05 * t.diagonal as f32, "salto de {worst}");
+    }
+
+    /// Ángulo diedro con signo en el pliegue `(v0, v1)` entre las caras `fa` y `fb`, con `normal(f)`
+    /// la normal de cada cara y `pos(v)` la posición de cada vértice (invariante a movimientos
+    /// rígidos, cambia de signo en un espejo).
+    fn signed_dihedral(
+        cp: &CreasePattern,
+        crease: (usize, usize),
+        pos: &dyn Fn(usize) -> Vec3,
+        normal: &dyn Fn(usize) -> Vec3,
+    ) -> Option<f32> {
+        let consecutive = |verts: &[usize], a, b| {
+            let n = verts.len();
+            (0..n).find(|&i| verts[i] == a && verts[(i + 1) % n] == b)
+        };
+        let (a, b) = crease;
+        let fa = cp.faces.iter().position(|f| consecutive(&f.vertices, a, b).is_some())?;
+        let fb = cp.faces.iter().position(|f| consecutive(&f.vertices, b, a).is_some())?;
+        let e = (pos(b) - pos(a)).normalize();
+        let (na, nb) = (normal(fa), normal(fb));
+        Some(na.cross(nb).dot(e).atan2(na.dot(nb)))
+    }
+
+    /// GARANTIZA (convenio de z): montaña y valle tienen el MISMO sentido en pantalla en la pista
+    /// que en el plegado de siempre (a mitad de plegado; al 100 % el diedro es ±π y su signo es
+    /// ruido): el signo del diedro de cada pliegue
+    /// coincide.
+    #[test]
+    fn mountains_and_valleys_keep_their_on_screen_sense() {
+        let doc = miura_doc();
+        let cp = doc.to_crease_pattern().unwrap();
+        let rigid = {
+            let mut m = FoldModel::from_cp(cp.clone()).expect("el rigido pliega el Miura");
+            m.set_fraction(0.4);
+            m.current_positions()
+        };
+        let t = miura();
+        let pose = TrackPose::of(t).unwrap();
+        let shown = frame_positions(t, &pose, 0.4).unwrap();
+        // vértice del patrón -> nodo de la pista (por su posición en el papel)
+        let node_of: Vec<usize> = cp
+            .vertices
+            .iter()
+            .map(|v| {
+                t.paper
+                    .iter()
+                    .position(|p| {
+                        (f64::from(p[0]) - v.position.x).abs() < 1e-4
+                            && (f64::from(p[1]) - v.position.y).abs() < 1e-4
+                    })
+                    .expect("cada vertice del patron es un nodo de la pista")
+            })
+            .collect();
+        let rigid_normal = |f: usize| {
+            let v = &cp.faces[f].vertices;
+            (rigid[v[1]] - rigid[v[0]]).cross(rigid[v[2]] - rigid[v[0]]).normalize()
+        };
+        let track_normal = |f: usize| {
+            let tri =
+                t.tri_face.iter().position(|&x| x as usize == f).expect("cara con triangulos");
+            let n = t.triangles[tri].map(|i| shown[i as usize]);
+            (n[1] - n[0]).cross(n[2] - n[0]).normalize()
+        };
+        let mut checked = 0;
+        for c in cp.creases.iter().filter(|c| c.assignment.is_fold()) {
+            let r = signed_dihedral(&cp, (c.v0, c.v1), &|v| rigid[v], &rigid_normal);
+            let k = signed_dihedral(&cp, (c.v0, c.v1), &|v| shown[node_of[v]], &track_normal);
+            let (Some(r), Some(k)) = (r, k) else { continue };
+            let mid = |a: f32| (0.15..2.9).contains(&a.abs());
+            if !mid(r) || !mid(k) {
+                continue;
+            }
+            assert_eq!(r.signum(), k.signum(), "pliegue {:?}: rigido {r}, pista {k}", c.assignment);
+            checked += 1;
+        }
+        assert!(checked >= 10, "se comprobaron pocos pliegues: {checked}");
+        // y hay de las dos clases
+        assert!(cp.creases.iter().any(|c| c.assignment == CreaseAssignment::Mountain));
+        assert!(cp.creases.iter().any(|c| c.assignment == CreaseAssignment::Valley));
+    }
+
+    // ------------------------------------------------------------ traspaso
+
+    /// GARANTIZA: los triángulos que se atraviesan son los del fotograma más cercano, y con la
+    /// barra al 100 % no hay ninguno.
+    #[test]
+    fn penetration_follows_the_nearest_frame_and_is_empty_at_the_end() {
+        let t = wb3();
+        let k = (0..t.frame_count()).find(|&k| !t.penetrating(k).is_empty()).expect("wb3 traspasa");
+        assert_eq!(penetrating_at(t, f64::from(t.arc[k])), t.penetrating(k));
+        assert!(penetrating_at(t, 1.0).is_empty(), "en la figura final nunca hay rojo");
+    }
+
+    /// GARANTIZA: el aviso del traspaso solo existe si hay triángulos que se atraviesan.
+    #[test]
+    fn the_penetration_text_only_exists_with_penetration() {
+        assert!(penetration_text(0).is_none());
+        let text = penetration_text(3).unwrap();
+        assert!(text.contains("se atraviesa"), "{text}");
+    }
+
+    /// GARANTIZA: los índices de triángulo son los de la pista, en el mismo orden.
+    #[test]
+    fn the_triangle_indices_are_the_tracks() {
+        let t = miura();
+        let tris = triangle_indices(t);
+        assert_eq!(tris.len(), t.triangles.len());
+        assert_eq!(tris[0], t.triangles[0].map(|i| i as usize));
+    }
+}

@@ -76,6 +76,7 @@ pub mod read_only;
 pub mod rename;
 pub mod selection;
 pub mod toasts;
+pub mod track_view;
 pub mod ui;
 pub mod ui_panel;
 pub mod view_transition;
