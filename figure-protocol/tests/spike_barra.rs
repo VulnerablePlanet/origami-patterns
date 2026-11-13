@@ -368,6 +368,8 @@ struct Params {
     yield_tau: f64,
     refac: usize,
     mu: f64,
+    ka: f64,
+    ds: bool,
 }
 
 impl Params {
@@ -389,6 +391,8 @@ impl Params {
             yield_tau: env_f("YIELD", 3.0),
             refac: env_u("REFAC", 1),
             mu: env_f("MU", 1e-8),
+            ka: env_f("KA", 0.0),
+            ds: env_u("DS", 0) == 1,
         }
     }
 }
@@ -404,10 +408,15 @@ struct Model<'a> {
     sim: &'a Sim,
     p: Params,
     sky: std::cell::RefCell<Skyline>,
+    /// Área en papel y en la figura por triángulo; peso de lámina discreta por bisagra.
+    area: Vec<(f64, f64)>,
+    ds_w: Vec<f64>,
 }
 
 struct Eval {
     e: f64,
+    /// barras, área, pliegues, caras, contacto
+    parts: [f64; 5],
     g: Vec<V3>,
     th: Vec<f64>,
 }
@@ -429,7 +438,33 @@ impl<'a> Model<'a> {
             link(h.c, h.d);
         }
         let sky = Skyline::new(nn, &adj);
-        Model { sim, p, sky: std::cell::RefCell::new(sky) }
+        let area: Vec<(f64, f64)> = sim
+            .tris
+            .iter()
+            .map(|t| {
+                let ap = 0.5 * cross2(sim.paper[t[0]], sim.paper[t[1]], sim.paper[t[2]]).abs();
+                let af = 0.5 * (sim.fig[t[1]] - sim.fig[t[0]]).cross(&(sim.fig[t[2]] - sim.fig[t[0]])).norm();
+                (ap, af)
+            })
+            .collect();
+        // lámina discreta (Grinspun 2003): 3·le² / (A1 + A2) en papel, normalizado para que un
+        // triángulo equilátero de lado le dé el mismo peso que `le` (=> independiente de la malla)
+        let mut opp: HashMap<(usize, usize), f64> = HashMap::new();
+        for (ti, t) in sim.tris.iter().enumerate() {
+            for e in 0..3 {
+                let (a, b) = (t[e], t[(e + 1) % 3]);
+                *opp.entry((a.min(b), a.max(b))).or_default() += area[ti].0;
+            }
+        }
+        let ds_w = sim
+            .hinges
+            .iter()
+            .map(|h| {
+                let a2 = opp.get(&(h.a.min(h.b), h.a.max(h.b))).copied().unwrap_or(1.0).max(1e-300);
+                3.0 * h.le * h.le / a2
+            })
+            .collect();
+        Model { sim, p, sky: std::cell::RefCell::new(sky), area, ds_w }
     }
 
     fn rest(&self, t: f64, lp: f64, lf: f64) -> f64 {
@@ -441,12 +476,12 @@ impl<'a> Model<'a> {
             HKind::Flat => t.max(0.0).powf(self.p.pf) * h.theta_fig,
         }
     }
-    fn kh(&self, h: &Hinge) -> f64 {
-        let k = match h.kind {
-            HKind::Crease(_) => self.p.kc,
-            HKind::Flat => self.p.kf,
-        };
-        k * h.le
+    fn kh(&self, hi: usize, h: &Hinge) -> f64 {
+        match h.kind {
+            HKind::Crease(_) => self.p.kc * h.le,
+            HKind::Flat if self.p.ds => self.p.kf * self.ds_w[hi],
+            HKind::Flat => self.p.kf * h.le,
+        }
     }
 
     fn contact_term(&self, pr: &CPair, x: &[V3]) -> Option<(f64, V3, [f64; 4])> {
@@ -483,6 +518,7 @@ impl<'a> Model<'a> {
         let sim = self.sim;
         let mut e = 0.0;
         let mut g = vec![V3::zeros(); x.len()];
+        let mut parts = [0.0; 5];
         let mut sky = self.sky.borrow_mut();
         if hess {
             sky.zero();
@@ -497,6 +533,7 @@ impl<'a> Model<'a> {
             let k = self.p.kb / lp.max(1e-6);
             let n = d / l;
             e += 0.5 * k * (l - lr) * (l - lr);
+            parts[0] += 0.5 * k * (l - lr) * (l - lr);
             let f = k * (l - lr);
             g[a] -= n * f;
             g[b] += n * f;
@@ -509,14 +546,46 @@ impl<'a> Model<'a> {
                 sky.add(b, a, &(-m));
             }
         }
+        if self.p.ka > 0.0 {
+            // membrana: área de cada triángulo (impide el colapso de triángulos alargados)
+            for (ti, tr) in sim.tris.iter().enumerate() {
+                let (ap, af) = self.area[ti];
+                let a0 = ap + t.max(0.0).powf(self.p.pl) * (af - ap);
+                let (xi, xj, xk) = (x[tr[0]], x[tr[1]], x[tr[2]]);
+                let c = (xj - xi).cross(&(xk - xi));
+                let cn = c.norm();
+                if cn < 1e-300 || a0 < 1e-300 {
+                    continue;
+                }
+                let n = c / cn;
+                let a = 0.5 * cn;
+                let k = self.p.ka / a0;
+                e += 0.5 * k * (a - a0) * (a - a0);
+                parts[1] += 0.5 * k * (a - a0) * (a - a0);
+                let ga = [n.cross(&(xk - xj)) * 0.5, n.cross(&(xi - xk)) * 0.5, n.cross(&(xj - xi)) * 0.5];
+                let f = k * (a - a0);
+                for q in 0..3 {
+                    g[tr[q]] += ga[q] * f;
+                }
+                if hess {
+                    for p in 0..3 {
+                        for q in 0..=p {
+                            let m = ga[p] * ga[q].transpose() * k;
+                            sky.add(tr[p], tr[q], &m);
+                        }
+                    }
+                }
+            }
+        }
         let mut th = cur.to_vec();
         for (hi, h) in sim.hinges.iter().enumerate() {
             let Some((t0, gr)) = dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]) else { continue };
             let tt = unwrap(t0, cur[hi]);
             th[hi] = tt;
-            let w = self.kh(h);
+            let w = self.kh(hi, h);
             let r = tt - self.target(h, t);
             e += 0.5 * w * r * r;
+            parts[if matches!(h.kind, HKind::Crease(_)) { 2 } else { 3 }] += 0.5 * w * r * r;
             let ids = [h.c, h.d, h.a, h.b];
             for q in 0..4 {
                 g[ids[q]] += gr[q] * (w * r);
@@ -548,6 +617,7 @@ impl<'a> Model<'a> {
                 let k = self.p.kcon;
                 let r = d - h0;
                 e += 0.5 * k * r * r;
+                parts[4] += 0.5 * k * r * r;
                 for q in 0..4 {
                     g[pr.nodes[q]] += n * (k * r * w[q]);
                 }
@@ -563,7 +633,7 @@ impl<'a> Model<'a> {
         if hess {
             sky.add_marquardt(mu, 1e-9);
         }
-        Eval { e, g, th }
+        Eval { e, parts, g, th }
     }
 
     /// Relaja a la configuración de equilibrio con objetivo `t`, desde `x`. Devuelve
@@ -782,6 +852,19 @@ fn build_track(m: &Model, start: Vec<V3>, cur0: Vec<f64>, t0: f64, t1: f64, cont
             log.push_str(&format!("     t={t:.4} fotogramas {} disp {:.3}%·D it {it} g {gm:.1e}\n", frames.len(), 100.0 * disp));
         }
     }
+    {
+        let ev = m.eval(&x, &cur, t, &pairs, false, 0.0);
+        let gm = ev.g.iter().map(|v| v.norm()).fold(0.0, f64::max);
+        let mut bins = [0usize; 4];
+        for (hi, h) in sim.hinges.iter().enumerate() {
+            if let HKind::Crease(_) = h.kind {
+                let a = (ev.th[hi] - m.target(h, t)).abs().to_degrees();
+                bins[if a < 10.0 { 0 } else if a < 90.0 { 1 } else if a < 170.0 { 2 } else { 3 }] += 1;
+            }
+        }
+        log.push_str(&format!("     final t={t:.3}: energía barras {:.3e} área {:.3e} pliegues {:.3e} caras {:.3e} contacto {:.3e}; |g| {gm:.1e}; bisagras de pliegue por |θ-θ*|: <10° {} 10-90° {} 90-170° {} >170° {}
+", ev.parts[0], ev.parts[1], ev.parts[2], ev.parts[3], ev.parts[4], bins[0], bins[1], bins[2], bins[3]));
+    }
     st.secs = tm.elapsed().as_secs_f64();
     (frames, st)
 }
@@ -822,6 +905,25 @@ fn rms_aligned(x: &[V3], y: &[V3]) -> f64 {
     let r = vt.transpose() * d * u.transpose();
     let s: f64 = x.iter().zip(y).map(|(p, q)| (r * (p - cx) - (q - cy)).norm_squared()).sum();
     (s / n).sqrt()
+}
+
+/// `src` movido rígidamente (Kabsch, sin reflexión) para ajustarse a `dst`.
+fn align_to(src: &[V3], dst: &[V3]) -> Vec<V3> {
+    let n = src.len() as f64;
+    let cs = src.iter().fold(V3::zeros(), |a, p| a + p) / n;
+    let cd = dst.iter().fold(V3::zeros(), |a, p| a + p) / n;
+    let mut hm = Matrix3::zeros();
+    for (p, q) in src.iter().zip(dst) {
+        hm += (p - cs) * (q - cd).transpose();
+    }
+    let svd = hm.svd(true, true);
+    let (u, vt) = (svd.u.unwrap(), svd.v_t.unwrap());
+    let mut d = Matrix3::identity();
+    if (vt.transpose() * u.transpose()).determinant() < 0.0 {
+        d[(2, 2)] = -1.0;
+    }
+    let r = vt.transpose() * d * u.transpose();
+    src.iter().map(|p| r * (p - cs) + cd).collect()
 }
 
 fn signs_ok(sim: &Sim, x: &[V3]) -> (usize, usize) {
@@ -1145,7 +1247,56 @@ fn spike_barra() {
                     let cur = cur_of(&sim, &sim.fig, |h| h.theta_fig);
                     let (mut fr, st) = build_track(&model, sim.fig.clone(), cur, 1.0, 0.0, contact, &mut log);
                     fr.reverse();
+                    let amp = env_f("PERTURB", 0.0);
+                    if amp > 0.0 {
+                        // ¿mínimo o silla? perturbación pseudoaleatoria del estado final (t=0) y relajación larga
+                        let mut seed: u64 = 0x9E3779B97F4A7C15;
+                        let mut rnd = || {
+                            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                            ((seed >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+                        };
+                        let mut xp: Vec<V3> = fr[0].x.iter().map(|v| v + V3::new(rnd(), rnd(), rnd()) * amp).collect();
+                        let mut cp = cur_of(&sim, &xp, |_| 0.0);
+                        let mut m2 = Model::new(&sim, p.clone());
+                        m2.p.iters = env_u("PITERS", 2000);
+                        let (it, gm) = m2.relax(&mut xp, &mut cp, 0.0, &[], None);
+                        let (r0, r1) = (rms_aligned(&fr[0].x, &flat), rms_aligned(&xp, &flat));
+                        let mut per: HashMap<usize, f64> = HashMap::new();
+                        for h in &sim.hinges {
+                            if let HKind::Crease(c) = h.kind {
+                                let th = dihedral(&xp[h.c], &xp[h.d], &xp[h.a], &xp[h.b]).map(|v| v.0.abs()).unwrap_or(9.0);
+                                let e = per.entry(c).or_insert(0.0);
+                                *e = e.max(th);
+                            }
+                        }
+                        let open = per.values().filter(|&&v| v < 10f64.to_radians()).count();
+                        log.push_str(&format!("     PERTURBACIÓN {amp:.1e}·D: RMS al plano {:.3}%·D -> {:.3}%·D tras {it} iteraciones (|g| {gm:.1e}); pliegues abiertos {open}/{}
+", 100.0 * r0, 100.0 * r1, per.len()));
+                    }
                     (fr, st)
+                }
+                "C" => {
+                    // B y, delante, un tramo de INTERPOLACIÓN LINEAL (no física) del plano al primer
+                    // fotograma de B, con pasos de a lo sumo `dmax`. Se mide como cualquier tramo.
+                    let cur = cur_of(&sim, &sim.fig, |h| h.theta_fig);
+                    let (mut fr, st) = build_track(&model, sim.fig.clone(), cur, 1.0, 0.0, contact, &mut log);
+                    fr.reverse();
+                    let x0 = fr[0].x.clone();
+                    let flat = align_to(&flat, &x0);
+                    let span = x0.iter().zip(&flat).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
+                    let n = (span / p.dmax).ceil().max(1.0) as usize;
+                    let tl = env_f("TLERP", 0.2);
+                    let mut out: Vec<Frame> = (0..n)
+                        .map(|k| {
+                            let s = k as f64 / n as f64;
+                            Frame { t: tl * s, x: flat.iter().zip(&x0).map(|(a, b)| a + (b - a) * s).collect(), snap: false }
+                        })
+                        .collect();
+                    for f in fr {
+                        out.push(Frame { t: tl + (1.0 - tl) * f.t, ..f });
+                    }
+                    log.push_str(&format!("     C: tramo lineal plano -> B(0) de {n} fotogramas (salto total {:.2}%·D), t en [0, {tl}]\n", 100.0 * span));
+                    (out, st)
                 }
                 "none" => continue,
                 other => panic!("candidato desconocido {other}"),
