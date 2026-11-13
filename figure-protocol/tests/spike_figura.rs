@@ -430,33 +430,127 @@ pub fn build_thick(ctx: &Ctx, o: &Opts) -> Option<Thick> {
     }
     // ancho de franja, acotado por la cara
     let mut n_clamped = 0;
-    for b in bands.iter_mut() {
-        let net = match b.kind {
-            EKind::Fold => (b.r_enc - b.dl[0].min(b.dl[1])).max(0.0),
-            EKind::Border => b.r_enc,
+    let set_widths = |bands: &mut Vec<Band>, n_clamped: &mut usize| {
+        *n_clamped = 0;
+        for b in bands.iter_mut() {
+            let net = match b.kind {
+                EKind::Fold => (b.r_enc - b.dl[0].min(b.dl[1])).max(0.0),
+                EKind::Border => b.r_enc,
+            };
+            let mut w = b.delta.max(b.r_enc) + (o.wb * tau).max(o.kw * net);
+            let c = &ctx.cpc.creases[b.crease];
+            let (pa, pb) = (ctx.cpc.vertices[c.v0].position, ctx.cpc.vertices[c.v1].position);
+            let len = (pb - pa).norm();
+            b.clamped = false;
+            for &f in &b.faces {
+                let hmax = ctx.cpc.faces[f]
+                    .vertices
+                    .iter()
+                    .map(|&v| (cross2(pa, pb, ctx.cpc.vertices[v].position) / len).abs())
+                    .fold(0.0, f64::max);
+                if w > 0.45 * hmax {
+                    w = 0.45 * hmax;
+                    b.clamped = true;
+                }
+            }
+            if b.clamped {
+                *n_clamped += 1;
+                b.delta = b.delta.min(0.5 * w);
+                b.dl = [b.dl[0].min(0.5 * w), b.dl[1].min(0.5 * w)];
+            }
+            b.w = w;
+        }
+    };
+    set_widths(&mut bands, &mut n_clamped);
+
+    // ----------------------------------------- envoltura por PUNTO (conos de los vértices)
+    // Un vértice cuyas caras abarcan las alturas [lo, hi] en su punto P es un CONO: todas sus
+    // caras convergen a un único nodo. Lo que haya en P con TODAS sus alturas dentro de (lo, hi)
+    // (otro vértice que cae en P, o un pliegue/borde que pasa por P) está envuelto por el cono y
+    // se retranquea L + G (L = radio del cono).
+    let nv = ctx.cpc.vertices.len();
+    let mut vfaces: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for (f, fc) in ctx.cpc.faces.iter().enumerate() {
+        for &v in &fc.vertices {
+            vfaces[v].push(f);
+        }
+    }
+    let corner_l = |bands: &Vec<Band>, f: usize, v: usize| -> (f64, Vector2<f64>) {
+        let poly = face_poly(ctx, f);
+        let np = poly.len();
+        let k = poly.iter().position(|&u| u == v).unwrap();
+        let pts: Vec<Point2<f64>> = poly.iter().map(|&u| ctx.cpc.vertices[u].position).collect();
+        let (kp, kn) = ((k + np - 1) % np, k);
+        let band_k = |k: usize| {
+            let (u, w) = (poly[k], poly[(k + 1) % np]);
+            crease_of.get(&(u.min(w), u.max(w))).and_then(|c| band_of.get(c)).copied()
         };
-        let mut w = b.delta.max(b.r_enc) + (o.wb * tau).max(o.kw * net);
-        let c = &ctx.cpc.creases[b.crease];
-        let (pa, pb) = (ctx.cpc.vertices[c.v0].position, ctx.cpc.vertices[c.v1].position);
-        let len = (pb - pa).norm();
-        for &f in &b.faces {
-            let hmax = ctx.cpc.faces[f]
-                .vertices
-                .iter()
-                .map(|&v| (cross2(pa, pb, ctx.cpc.vertices[v].position) / len).abs())
-                .fold(0.0, f64::max);
-            if w > 0.45 * hmax {
-                w = 0.45 * hmax;
-                b.clamped = true;
+        let wmax = [band_k(kp), band_k(kn)].iter().flatten().map(|&bi| bands[bi].w).fold(0.0, f64::max);
+        let el = |k: usize| (pts[(k + 1) % np] - pts[k]).norm();
+        let l = if wmax > 0.0 && o.rv > 0.0 { (2.0 * o.rv * wmax).min(0.4 * el(kp)).min(0.4 * el(kn)) } else { 0.0 };
+        let pv = pts[k];
+        let bis = ((pts[kp] - pv).normalize() + (pts[(k + 1) % np] - pv).normalize()).normalize();
+        (l, lin(&maps[f], bis))
+    };
+    let vpos: Vec<Option<Point2<f64>>> =
+        (0..nv).map(|v| vfaces[v].first().map(|&f| maps[f].apply(ctx.cpc.vertices[v].position))).collect();
+    let mut vreq: Vec<(f64, Vector2<f64>)> = vec![(0.0, Vector2::zeros()); nv];
+    let (mut n_pt_v, mut n_pt_e, mut n_pt_conf) = (0usize, 0usize, 0usize);
+    for v in 0..nv {
+        let Some(pv) = vpos[v] else { continue };
+        let hv: Vec<f64> = vfaces[v].iter().map(|&f| hts.h(f, ctx.cpc.vertices[v].position)).collect();
+        let lo = hv.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi = hv.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        if hi - lo < 1.5 * tau {
+            continue;
+        }
+        let lv = vfaces[v].iter().map(|&f| corner_l(&bands, f, v).0).fold(0.0, f64::max);
+        let inside = |z: f64| z > lo + 0.25 * tau && z < hi - 0.25 * tau;
+        let outside = |z: f64| z < lo - 0.25 * tau || z > hi + 0.25 * tau;
+        for u in 0..nv {
+            if u == v {
+                continue;
+            }
+            let Some(pu) = vpos[u] else { continue };
+            if (pu - pv).norm() > tol || vfaces[u].iter().any(|f| vfaces[v].contains(f)) {
+                continue;
+            }
+            let hu: Vec<f64> = vfaces[u].iter().map(|&f| hts.h(f, ctx.cpc.vertices[u].position)).collect();
+            if hu.iter().all(|&z| inside(z)) {
+                let dir = vfaces[u].iter().map(|&f| corner_l(&bands, f, u).1).fold(Vector2::zeros(), |a, b| a + b);
+                if dir.norm() < 1e-6 {
+                    n_pt_conf += 1;
+                    continue;
+                }
+                let need = lv + o.g * tau;
+                if need > vreq[u].0 {
+                    vreq[u] = (need, dir.normalize());
+                }
+                n_pt_v += 1;
+            } else if !hu.iter().all(|&z| outside(z)) {
+                n_pt_conf += 1;
             }
         }
-        if b.clamped {
-            n_clamped += 1;
-            b.delta = b.delta.min(0.5 * w);
-            b.dl = [b.dl[0].min(0.5 * w), b.dl[1].min(0.5 * w)];
+        for b in bands.iter_mut() {
+            if b.faces.iter().any(|f| vfaces[v].contains(f)) {
+                continue;
+            }
+            let dj = b.seg[1] - b.seg[0];
+            let lj = dj.norm();
+            let lam = (pv - b.seg[0]).dot(&(dj / lj));
+            if ((pv - b.seg[0]).dot(&b.n_in)).abs() > tol || lam < tol || lam > lj - tol {
+                continue;
+            }
+            let hb: Vec<f64> = b.faces.iter().map(|&f| hts.h(f, maps[f].inverse().apply(pv))).collect();
+            if hb.iter().all(|&z| inside(z)) {
+                b.r_enc = b.r_enc.max(lv + o.g * tau);
+                n_pt_e += 1;
+            } else if !hb.iter().all(|&z| outside(z)) {
+                n_pt_conf += 1;
+            }
         }
-        b.w = w;
     }
+    set_widths(&mut bands, &mut n_clamped);
 
     // --------------------------------------------- descomposición en franjas (papel)
     let mut by_face_b: Vec<Vec<([Point2<f64>; 3], [Point3<f64>; 3])>> = vec![Vec::new(); ctx.cpc.faces.len()];
@@ -588,13 +682,6 @@ pub fn build_thick(ctx: &Ctx, o: &Opts) -> Option<Thick> {
     // Desplazamiento de cada VÉRTICE: cero, salvo que su imagen caiga sobre un pliegue que
     // envuelve a todas sus caras (la esquina de una capa metida en un pliegue): entonces se
     // retranquea como una arista envuelta (r_envolvente + G).
-    let nv = ctx.cpc.vertices.len();
-    let mut vfaces: Vec<Vec<usize>> = vec![Vec::new(); nv];
-    for (f, fc) in ctx.cpc.faces.iter().enumerate() {
-        for &v in &fc.vertices {
-            vfaces[v].push(f);
-        }
-    }
     let mut vdisp = vec![Vector2::zeros(); nv];
     let mut n_vencl = 0;
     for v in 0..nv {
@@ -632,6 +719,9 @@ pub fn build_thick(ctx: &Ctx, o: &Opts) -> Option<Thick> {
                 atb += nn * *s;
             }
             vdisp[v] = ata.try_inverse().map(|inv| inv * atb).unwrap_or(Vector2::zeros());
+        }
+        if vreq[v].0 > vdisp[v].norm() {
+            vdisp[v] = vreq[v].1 * vreq[v].0;
         }
     }
     // esquinas de cada cara (vértice, posición en papel, radio del cono)
@@ -751,7 +841,7 @@ pub fn build_thick(ctx: &Ctx, o: &Opts) -> Option<Thick> {
     let rmax = bands.iter().map(|b| b.r).fold(0.0, f64::max);
     let depth_max = bands.iter().map(|b| b.enclosed_by.len()).max().unwrap_or(0);
     log.push_str(&format!(
-        "   bandas: {} pliegues plegados, {} bordes; relaciones de envoltura {}, envolventes máx por arista {}; retranqueo máx {:.1}τ; Δz máx de pliegue {:.1}τ; franjas acotadas por la cara {}; vértices metidos en un pliegue {}\n",
+        "   bandas: {} pliegues plegados, {} bordes; relaciones de envoltura {}, envolventes máx por arista {}; retranqueo máx {:.1}τ; Δz máx de pliegue {:.1}τ; franjas acotadas por la cara {}; vértices metidos en un pliegue {}; envueltos por un cono: vértices {}, aristas {}, conflictos {}\n",
         folds,
         nb - folds,
         n_encl,
@@ -759,7 +849,10 @@ pub fn build_thick(ctx: &Ctx, o: &Opts) -> Option<Thick> {
         rmax / tau,
         bands.iter().map(|b| b.dz_max).fold(0.0, f64::max) / tau,
         n_clamped,
-        n_vencl
+        n_vencl,
+        n_pt_v,
+        n_pt_e,
+        n_pt_conf
     ));
     Some(Thick {
         paper: m.paper.clone(),
@@ -1019,6 +1112,30 @@ fn spike_figura_sin_pellizcos() {
                 let f = |v: usize| format!("n{v}[k{} {:?} papel {:.4},{:.4} z {:.2}τ]", th.node_kind[v], th.node_faces[v], th.paper[v].x, th.paper[v].y, th.x[v].z / ctx.thickness);
                 let [i, j, k, l] = ct.nodes;
                 log.push_str(&format!("     cerca {:?} d={:.3}τ: {} | {} {} {}\n", ct.kind, contact_dist(ct.kind, ct.nodes, &th.x) / ctx.thickness, f(i), f(j), f(k), f(l)));
+            }
+        }
+        if std::env::var("DIAG").is_ok() {
+            let tau = ctx.thickness;
+            let f = |v: usize| format!("n{v}[k{} {:?} papel {:.4},{:.4} xyz {:.4},{:.4},{:.2}τ]", th.node_kind[v], th.node_faces[v], th.paper[v].x, th.paper[v].y, th.x[v].x, th.x[v].y, th.x[v].z / tau);
+            let mut mc = [0usize; 4];
+            for &(a, b) in &g.moller_pairs {
+                let k = th.tris[a].iter().chain(th.tris[b].iter()).map(|&v| th.node_kind[v]).max().unwrap();
+                mc[k as usize] += 1;
+            }
+            log.push_str(&format!("   Möller por clase (máx de los 6 nodos): interior {}, franja {}, pliegue {}, vértice {}\n", mc[0], mc[1], mc[2], mc[3]));
+            for &(a, b) in g.moller_pairs.iter().step_by((g.moller_pairs.len() / 8).max(1)).take(8) {
+                let (ta, tb) = (th.tris[a], th.tris[b]);
+                log.push_str(&format!("     Möller cara {} vs {}: {} {} {} | {} {} {}\n", th.tri_face[a], th.tri_face[b], f(ta[0]), f(ta[1]), f(ta[2]), f(tb[0]), f(tb[1]), f(tb[2])));
+            }
+            let edges = edges_of(&th.tris, &th.paper);
+            let mut es: Vec<(f64, usize, usize, f64)> = edges
+                .iter()
+                .filter(|e| e.2 >= 1e-3 * ctx.d)
+                .map(|&(a, b, lp)| (((th.x[a] - th.x[b]).norm() - lp) / lp, a, b, lp))
+                .collect();
+            es.sort_by(|p, q| q.0.abs().partial_cmp(&p.0.abs()).unwrap());
+            for &(s, a, b, lp) in es.iter().take(8) {
+                log.push_str(&format!("     estirado {:+.2}% largo {:.1}τ: {} — {}\n", 100.0 * s, lp / tau, f(a), f(b)));
             }
         }
         print!("{log}");
