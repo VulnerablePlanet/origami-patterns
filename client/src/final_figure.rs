@@ -368,9 +368,10 @@ impl Default for FinalFigureRes {
     }
 }
 
-/// ¿La vista 3D enseña la figura final por defecto (si hay una vigente)? Si no la hay, o
-/// mientras calcula, se ve el plegado de siempre.
-pub const SHOW_FIGURE_BY_DEFAULT: bool = true;
+/// ¿La vista 3D enseña la figura final por defecto? NO: la barra de plegado de siempre es lo que
+/// se ve; la figura es OPCIONAL y se enciende con «Ver la figura final». Aunque se encienda, si no
+/// hay figura vigente, o mientras calcula, se ve el plegado de siempre.
+pub const SHOW_FIGURE_BY_DEFAULT: bool = false;
 
 impl Drop for FinalFigureRes {
     fn drop(&mut self) {
@@ -771,6 +772,68 @@ mod tests {
         assert!(displayed_mesh(&failed, true, false, 7).is_none());
         let computing = FigureState::Computing { job: 1, hash: 7, phase: None, units: 0 };
         assert!(displayed_mesh(&computing, true, false, 7).is_none());
+    }
+
+    fn tiny_ready(hash: u64) -> FigureState {
+        let mesh = figure_protocol::FigureMesh {
+            thickness: 0.01,
+            points: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            nodes: vec![[0, 0], [1, 0], [2, 0]],
+            triangles: vec![[0, 0, 1, 2]],
+            face_flipped: vec![false],
+            notes: vec![],
+            stats: figure_protocol::MeshStats::default(),
+            bar_strain: None,
+        };
+        FigureState::Ready { hash, mesh: Arc::new(mesh) }
+    }
+
+    /// GARANTIZA: la barra de plegado de siempre es lo que se ve por defecto. Una figura vigente
+    /// NO sustituye al plegado animado (ni lo oculta) hasta que el usuario enciende el conmutador,
+    /// y al apagarlo todo vuelve al estado anterior.
+    #[test]
+    fn a_current_figure_does_not_replace_the_animated_fold_until_toggled_on() {
+        use crate::app::PaperSurface;
+        use crate::editor_ui::editor_visibility;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::mesh::PrimitiveTopology;
+
+        let mut world = World::new();
+        world.insert_resource(EditorModeRes(false));
+        let mut meshes = Assets::<Mesh>::default();
+        let handle = meshes.add(Mesh::new(
+            PrimitiveTopology::TriangleList,
+            bevy::asset::RenderAssetUsages::default(),
+        ));
+        world.insert_resource(meshes);
+        world.insert_resource(FinalFigureMeshRes(handle));
+        let mut res = FinalFigureRes::default();
+        res.state = tiny_ready(7);
+        res.current_hash = Some(7);
+        world.insert_resource(res);
+        let surface = world.spawn((FinalFigureSurface, Visibility::Hidden)).id();
+        let paper = world.spawn((PaperSurface, Visibility::Inherited)).id();
+
+        let step = |world: &mut World| {
+            world.run_system_once(sync_final_figure_mesh).unwrap();
+            world.run_system_once(editor_visibility).unwrap();
+        };
+        step(&mut world);
+        assert!(!world.resource::<FinalFigureRes>().displayed, "apagada por defecto");
+        assert_eq!(*world.get::<Visibility>(paper).unwrap(), Visibility::Inherited);
+        assert_eq!(*world.get::<Visibility>(surface).unwrap(), Visibility::Hidden);
+
+        world.resource_mut::<FinalFigureRes>().show = true;
+        step(&mut world);
+        assert!(world.resource::<FinalFigureRes>().displayed);
+        assert_eq!(*world.get::<Visibility>(paper).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(surface).unwrap(), Visibility::Inherited);
+
+        world.resource_mut::<FinalFigureRes>().show = false;
+        step(&mut world);
+        assert!(!world.resource::<FinalFigureRes>().displayed);
+        assert_eq!(*world.get::<Visibility>(paper).unwrap(), Visibility::Inherited);
+        assert_eq!(*world.get::<Visibility>(surface).unwrap(), Visibility::Hidden);
     }
 
     // ------------------------------------------------------------ el canal y el backend
