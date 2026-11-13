@@ -15,6 +15,8 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use figure_protocol::{CulpritGeom, PhaseTag};
 
+use crate::appearance::{ModeKind, RenderAppearance, ViewMode};
+use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
 use crate::final_figure::{Blame, FigureFailure, FigureState, FinalFigureRes};
 use crate::final_figure_mesh::LayerMode;
@@ -49,6 +51,8 @@ pub fn final_figure_panel(
     mut contexts: EguiContexts,
     mode: Res<EditorModeRes>,
     mut figure: ResMut<FinalFigureRes>,
+    mut appearance: ResMut<RenderAppearance>,
+    status: Res<AppearanceStatus>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -116,12 +120,114 @@ pub fn final_figure_panel(
                     ctx.request_repaint_after(std::time::Duration::from_millis(200));
                 }
             }
+            ui.separator();
+            // Se edita una COPIA y solo se escribe si algo cambió: así el recurso no se marca
+            // como modificado cada fotograma.
+            let mut edited = appearance.clone();
+            appearance_section(ui, &mut edited, figure.displayed, status.max_layers);
+            if edited != *appearance {
+                *appearance = edited;
+            }
         });
     if let Some(PanelAction::ViewInPattern(point)) = action {
         figure.focus_on_enter = point;
         writer.write(UiActionMsg(UiAction::ToggleEditor));
     }
     Ok(())
+}
+
+/// Un cuadrito de color de la leyenda.
+fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3]) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
+    ui.painter().rect_stroke(
+        rect,
+        2.0,
+        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
+        egui::StrokeKind::Inside,
+    );
+}
+
+/// «Aspecto del papel»: selector de modo, ajustes del modo y leyenda. Solo toca la apariencia
+/// (recurso de la app): nada de esto modifica el documento ni se guarda en el `.origami`.
+fn appearance_section(
+    ui: &mut egui::Ui,
+    appearance: &mut RenderAppearance,
+    figure_displayed: bool,
+    max_layers: Option<u32>,
+) {
+    egui::CollapsingHeader::new("Aspecto del papel").default_open(false).show(ui, |ui| {
+        ui.weak("Solo cambia cómo se ve; no modifica el patrón ni se guarda en el archivo.");
+        for mode in ViewMode::ALL {
+            let reason = RenderAppearance::unavailable_reason(mode, figure_displayed);
+            let response = ui.add_enabled(
+                reason.is_none(),
+                egui::RadioButton::new(appearance.mode == mode, mode.label()),
+            );
+            if response.clicked() {
+                appearance.mode = mode;
+            }
+            if let Some(reason) = reason {
+                response.on_disabled_hover_text(reason);
+            }
+        }
+        let mode = appearance.mode;
+        ui.label(mode.explanation());
+        if let Some(reason) = RenderAppearance::unavailable_reason(mode, figure_displayed) {
+            ui.colored_label(egui::Color32::from_rgb(255, 166, 26), reason);
+        }
+        let kind = match mode.kind() {
+            ModeKind::Physical => "Refleja la geometría del papel.",
+            ModeKind::Illustrative => "Ilustrativo: ayuda a leer, no mide.",
+        };
+        if mode != ViewMode::Natural {
+            ui.weak(kind);
+        }
+        match mode {
+            ViewMode::FrontBack => {
+                ui.horizontal(|ui| {
+                    ui.label("Anverso");
+                    ui.color_edit_button_srgb(&mut appearance.front_color);
+                    ui.label("Reverso");
+                    ui.color_edit_button_srgb(&mut appearance.back_color);
+                });
+                ui.checkbox(&mut appearance.shade_front_back, "Con luz difusa (se lee el relieve)");
+            }
+            ViewMode::FaceOrientation => {
+                ui.add(egui::Slider::new(&mut appearance.ambient, 0.0..=1.0).text("Ambiente"));
+                ui.add(egui::Slider::new(&mut appearance.diffuse, 0.0..=1.0).text("Difusa"));
+            }
+            ViewMode::LayerAlpha => {
+                ui.add(
+                    egui::Slider::new(&mut appearance.alpha_per_layer, 0.02..=0.9)
+                        .text("Opacidad por capa"),
+                );
+            }
+            ViewMode::LayerDensity | ViewMode::Natural => {}
+        }
+        if mode != ViewMode::Natural && ui.small_button("Valores iniciales").clicked() {
+            *appearance = RenderAppearance { mode, ..RenderAppearance::default() };
+        }
+        // Leyenda: solo de lo que de verdad se está pintando.
+        if appearance.effective_mode(figure_displayed) == mode && mode != ViewMode::Natural {
+            ui.separator();
+            if mode.needs_figure() {
+                match max_layers {
+                    Some(max) => ui.label(format!("Máximo en esta figura: {max} capas.")),
+                    None => ui.label("Calculando las capas…"),
+                };
+            }
+            for entry in crate::appearance::legend(appearance, mode, max_layers) {
+                ui.horizontal(|ui| {
+                    swatch(ui, entry.color);
+                    ui.label(entry.label);
+                });
+            }
+            if mode.needs_figure() {
+                ui.weak("El color indica cuántas capas hay, no cuál está encima.");
+            }
+        }
+    });
 }
 
 /// El aviso de por qué no hay figura. Devuelve lo que pidió el usuario.
