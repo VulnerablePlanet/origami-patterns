@@ -2285,7 +2285,7 @@ pub fn editor_build_finish(
 
 /// Detalle estructurado de un error de planarización: los que llevan (x, y)
 /// dan item localizable en el lienzo.
-fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
+pub(crate) fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
     let position = match err {
         PlanarError::ConflictingOverlap { x, y, .. }
         | PlanarError::DanglingCrease { x, y }
@@ -2472,9 +2472,13 @@ pub fn editor_paper_surface(
 
 pub fn editor_visibility(
     mode: Res<EditorModeRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
     mut papers: Query<&mut Visibility, With<PaperSurface>>,
 ) {
-    let target = if mode.0 { Visibility::Hidden } else { Visibility::Inherited };
+    // Con la figura final a la vista, el plegado animado se esconde (la figura es otra vista del
+    // mismo papel; las dos juntas se mezclarían).
+    let target =
+        if mode.0 || figure.displayed { Visibility::Hidden } else { Visibility::Inherited };
     for mut visibility in &mut papers {
         if *visibility != target {
             *visibility = target;

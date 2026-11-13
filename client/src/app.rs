@@ -394,8 +394,9 @@ impl Plugin for ClientPlugin {
             .init_resource::<crate::build_task::Built3dRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
+            .init_resource::<crate::final_figure::FinalFigureRes>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, setup)
+            .add_systems(Startup, (setup, crate::final_figure::setup_final_figure))
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
@@ -420,6 +421,8 @@ impl Plugin for ClientPlugin {
                     editor_panels::editor_panels,
                     file_io::file_windows,
                     file_io::poll_picked_file,
+                    // Panel de la figura final (vista 3D): antes del hover, que va al final.
+                    crate::final_figure_ui::final_figure_panel,
                     ui::publish_hover,
                 )
                     .chain()
@@ -504,6 +507,17 @@ impl Plugin for ClientPlugin {
                         // (después de sync_paper_mesh, que en modo física no toca
                         // nada porque el modelo rígido no cambia).
                         sync_physics_mesh,
+                        // Figura final (F3-C): recoge el cálculo, lo (re)lanza si el patrón cambió,
+                        // vuelca la malla y marca el error en el 2D. ANTES de `editor_visibility`,
+                        // que esconde el plegado animado cuando se enseña la figura.
+                        (
+                            crate::final_figure::poll_final_figure,
+                            crate::final_figure::drive_final_figure,
+                            crate::final_figure::sync_final_figure_mesh,
+                            crate::final_figure_ui::draw_figure_failure_2d,
+                            crate::final_figure_ui::figure_focus_on_enter,
+                        )
+                            .chain(),
                         editor_ui::editor_visibility,
                         editor_ui::editor_paper_surface,
                         draw_overlay,
@@ -2064,8 +2078,14 @@ fn draw_overlay(
     diag: Res<crate::fold_diagnosis::FoldDiagnosisRes>,
     editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
     editor_selection: Res<crate::editor_ui::EditorSelectionRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
     mut gizmos: Gizmos,
 ) {
+    // Con la FIGURA FINAL a la vista, las líneas de pliegue del modelo animado (que sigue
+    // oculto debajo) serían un patrón fantasma encima de otra forma.
+    if figure.displayed {
+        return;
+    }
     // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
     // empatar en profundidad con la superficie sobre la que viven. Ver
     // `fold_model::toward_eye`.

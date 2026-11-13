@@ -43,6 +43,11 @@ pub mod editor_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_drop;
 pub mod file_io;
+pub mod final_figure;
+pub mod final_figure_mesh;
+pub mod final_figure_ui;
+#[cfg(target_arch = "wasm32")]
+pub mod final_figure_web;
 pub mod fold_animation;
 pub mod fold_diagnosis;
 pub mod fold_fraction;

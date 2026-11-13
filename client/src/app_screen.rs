@@ -37,6 +37,7 @@ use crate::editor_ui::{
 use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
 };
+use crate::final_figure::FinalFigureRes;
 use crate::generators_ui::EditorGeneratorRes;
 use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
@@ -157,6 +158,8 @@ macro_rules! for_each_session_resource {
             // El 3D construido desde este documento.
             EditorBuildTaskRes,
             Built3dRes,
+            // La figura final calculada de ESTE documento (y su cálculo en vuelo).
+            FinalFigureRes,
             PhysicsSessionRes,
             FoldAnimationRes,
             SelectionRes,
