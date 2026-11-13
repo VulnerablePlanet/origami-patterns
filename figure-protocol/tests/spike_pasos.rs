@@ -325,6 +325,10 @@ pub struct LineBlock {
     pub comps_straddle: usize,
     /// Cara que bloquea (otro lado o a caballo de la recta) y cuántas veces.
     pub blockers: BTreeMap<usize, usize>,
+    /// Componentes a un solo lado de la recta: (lado, caras).
+    pub sided: Vec<(i8, Vec<usize>)>,
+    pub n: [f64; 2],
+    pub o: f64,
 }
 
 fn find(p: &mut Vec<usize>, x: usize) -> usize {
@@ -441,6 +445,13 @@ impl Ctx {
                 members.entry(comp[f]).or_default().push(f);
             }
             let mut roots: Vec<usize> = side.keys().copied().collect();
+            blk.n = n;
+            blk.o = o;
+            for (&c, &s) in &side {
+                if s != 0 {
+                    blk.sided.push((s, members[&c].clone()));
+                }
+            }
             roots.sort_unstable();
             for &c0 in &roots {
                 let s0 = side[&c0];
@@ -952,7 +963,19 @@ pub fn paper_tris(ctx: &Ctx, st: &FlatSt, fig: &FlatFigure) -> PaperTris {
         for i in 0..3 {
             let n = t.nodes[i] as usize;
             let q = fig.points[fig.nodes[n].point as usize];
-            pp[i] = inv[f].apply(Point2::new(q[0], q[1]));
+            // Punto de papel CANÓNICO: el mismo venga de la cara que venga (los puntos del
+            // overlay llevan el error de su `eps`, y una arista compartida se rompería).
+            let raw = inv[f].apply(Point2::new(q[0], q[1]));
+            pp[i] = match fig.nodes[n].paper {
+                engine::flat_figure::PaperRef::Vertex(v) => ctx.cpc.vertices[v].position,
+                engine::flat_figure::PaperRef::Crease { crease } => {
+                    let c = &ctx.cpc.creases[crease];
+                    let (a, b) = (ctx.cpc.vertices[c.v0].position, ctx.cpc.vertices[c.v1].position);
+                    let t = ((raw - a).dot(&(b - a)) / (b - a).norm_squared()).clamp(0.0, 1.0);
+                    a + (b - a) * t
+                }
+                _ => raw,
+            };
             p3[i] = pos3[n];
         }
         by_face[f].push((pp, p3));
@@ -1197,9 +1220,13 @@ pub fn common_mesh(ctx: &Ctx, a: &PaperTris, b: &PaperTris) -> SegMesh {
 
 /// Pares de triángulos NO adyacentes que se atraviesan (Möller, eps 1e-12), rejilla 3D.
 pub fn penetrations(tris: &[[usize; 3]], pos: &[Point3<f64>]) -> usize {
+    pen_pairs(tris, pos).len()
+}
+
+pub fn pen_pairs(tris: &[[usize; 3]], pos: &[Point3<f64>]) -> Vec<(usize, usize)> {
     let n = tris.len();
     if n == 0 {
-        return 0;
+        return Vec::new();
     }
     let bx: Vec<[f64; 6]> = tris
         .iter()
@@ -1231,7 +1258,7 @@ pub fn penetrations(tris: &[[usize; 3]], pos: &[Point3<f64>]) -> usize {
             }
         }
     }
-    let mut count = 0;
+    let mut count: Vec<(usize, usize)> = Vec::new();
     for (&(gx, gy, gz), list) in &grid {
         for i in 0..list.len() {
             for j in i + 1..list.len() {
@@ -1258,11 +1285,12 @@ pub fn penetrations(tris: &[[usize; 3]], pos: &[Point3<f64>]) -> usize {
                 let t0 = [pos[ta[0]], pos[ta[1]], pos[ta[2]]];
                 let t1 = [pos[tb[0]], pos[tb[1]], pos[tb[2]]];
                 if moller_intersect(&t0, &t1, 1e-12) == IntersectResult::Penetrating {
-                    count += 1;
+                    count.push((a.min(b), a.max(b)));
                 }
             }
         }
     }
+    count.sort_unstable();
     count
 }
 
@@ -1349,14 +1377,36 @@ pub fn segment(
     }
     let sigma = sigma.signum();
     let mu = if mv.up { 1.0 } else { -1.0 };
-    // Altura del eje: la corrección final de X debe ALEJARLO del resto (arriba si sube).
-    let mut za = if mv.up { f64::MAX } else { f64::MIN };
-    for k in 0..nn {
-        if class[k] == 1 {
-            let mid = 0.5 * (m.p0[k].z + m.p1[k].z);
-            za = if mv.up { za.min(mid) } else { za.max(mid) };
+    let axis = std::env::var("AXIS").unwrap_or("min".into());
+    let hinge_rot = std::env::var("HINGE").map(|v| v == "rot").unwrap_or(false);
+    let rigid = std::env::var("CORR").map(|v| v == "rigid").unwrap_or(false);
+    let moving = |k: usize| class[k] == 1 || (hinge_rot && class[k] == 2);
+    // Altura del eje. "min": la corrección final de X lo ALEJA del resto; "hinge": la media
+    // de los nodos de bisagra; "top": por encima (o debajo) de todo.
+    let za = match axis.as_str() {
+        "hinge" => {
+            let hz: Vec<f64> = (0..nn).filter(|&k| class[k] == 2).map(|k| m.p0[k].z).collect();
+            hz.iter().sum::<f64>() / hz.len().max(1) as f64
         }
-    }
+        "top" => {
+            let all = m.p0.iter().chain(m.p1.iter()).map(|p| p.z);
+            if mv.up {
+                all.fold(f64::MIN, f64::max) + ctx.thickness
+            } else {
+                all.fold(f64::MAX, f64::min) - ctx.thickness
+            }
+        }
+        _ => {
+            let mut za = if mv.up { f64::MAX } else { f64::MIN };
+            for k in 0..nn {
+                if class[k] == 1 {
+                    let mid = 0.5 * (m.p0[k].z + m.p1[k].z);
+                    za = if mv.up { za.min(mid) } else { za.max(mid) };
+                }
+            }
+            za
+        }
+    };
     let n3 = Vector3::new(mv.n[0], mv.n[1], 0.0);
     let rot = |q: &Point3<f64>, phi: f64| -> Point3<f64> {
         let s = mv.n[0] * q.x + mv.n[1] * q.y - mv.o;
@@ -1370,13 +1420,35 @@ pub fn segment(
     let pi = std::f64::consts::PI;
     let corr: Vec<Vector3<f64>> =
         (0..nn).map(|k| m.p1[k] - rot(&m.p0[k], sigma * mu * pi)).collect();
+    let xs: Vec<usize> = (0..nn).filter(|&k| moving(k)).collect();
+    let cbar: Vector3<f64> =
+        xs.iter().fold(Vector3::zeros(), |a, &k| a + corr[k]) / xs.len().max(1) as f64;
+    let (cmin, cmax) = xs.iter().fold((f64::MAX, f64::MIN), |(a, b), &k| (a.min(corr[k].z), b.max(corr[k].z)));
+    println!(
+        "     cinemática: eje {axis} (z={za:.3e}), bisagra {}, corrección {}: z de la corrección de X {cmin:.3e}..{cmax:.3e} ({:.1}..{:.1} grosores), xy máx {:.1e}",
+        if hinge_rot { "gira" } else { "lineal" },
+        if rigid { "rígida + asentado" } else { "por nodo" },
+        cmin / ctx.thickness,
+        cmax / ctx.thickness,
+        xs.iter().map(|&k| (corr[k] - Vector3::new(0.0, 0.0, corr[k].z)).norm()).fold(0.0, f64::max)
+    );
+    let settle = if rigid { pi / 4.0 } else { 0.0 };
     let frame_at = |theta: f64| -> Vec<Point3<f64>> {
         let w = (2.0 * theta / pi).min(1.0);
-        let lin = theta / pi;
+        let lin = (theta / pi).min(1.0);
+        let u = if settle > 0.0 { ((theta - pi) / settle).clamp(0.0, 1.0) } else { 0.0 };
         (0..nn)
-            .map(|k| match class[k] {
-                1 => rot(&m.p0[k], sigma * mu * theta) + corr[k] * w,
-                _ => m.p0[k] + (m.p1[k] - m.p0[k]) * lin,
+            .map(|k| {
+                if moving(k) {
+                    let th = theta.min(pi);
+                    if rigid {
+                        rot(&m.p0[k], sigma * mu * th) + cbar * w + (corr[k] - cbar) * u
+                    } else {
+                        rot(&m.p0[k], sigma * mu * th) + corr[k] * w
+                    }
+                } else {
+                    m.p0[k] + (m.p1[k] - m.p0[k]) * lin
+                }
             })
             .collect()
     };
@@ -1388,7 +1460,13 @@ pub fn segment(
     let stat = |p: &[Point3<f64>]| format!("{:?}", first_time_of_impact(&cm, p, p, &params));
     let static0 = stat(&m.p0);
     let static1 = stat(&m.p1);
+    println!("     malla {} nodos/{} tri, no conformes {}, celdas fallidas {}; CCD estática {static0} / {static1}; construir {:.0} ms", nn, m.tris.len(), m.nonmanifold_edges, m.failed_cells, build_ms);
+    let mut ccd_calls = 0usize;
     let mut thetas: Vec<f64> = (0..=base).map(|k| pi * k as f64 / base as f64).collect();
+    if settle > 0.0 {
+        let ns = (base / 4).max(2);
+        thetas.extend((1..=ns).map(|k| pi + settle * k as f64 / ns as f64));
+    }
     let mut i = 0;
     let (mut ccd_bad, mut ccd_indet) = (0, 0);
     let mut frames: Vec<Vec<Point3<f64>>> = vec![frame_at(thetas[0])];
@@ -1396,9 +1474,18 @@ pub fn segment(
         let next = frame_at(thetas[i + 1]);
         let r = first_time_of_impact(&cm, &frames[i], &next, &params);
         let width = thetas[i + 1] - thetas[i];
-        if r != CcdResult::Safe && width > pi / (base as f64 * 64.0) {
+        let refine: f64 = std::env::var("REFINE").ok().and_then(|s| s.parse().ok()).unwrap_or(8.0);
+        ccd_calls += 1;
+        if r != CcdResult::Safe && width > pi / (base as f64 * refine) {
             thetas.insert(i + 1, 0.5 * (thetas[i] + thetas[i + 1]));
             continue;
+        }
+        if r != CcdResult::Safe && ccd_bad + ccd_indet < 4 {
+            println!(
+                "       tramo dudoso θ {:.4}..{:.4} rad: {r:?}",
+                thetas[i],
+                thetas[i + 1]
+            );
         }
         match r {
             CcdResult::Safe => {}
@@ -1408,6 +1495,7 @@ pub fn segment(
         frames.push(next);
         i += 1;
     }
+    println!("     CCD: {ccd_calls} consultas en {:.0} ms; tramos finales {}", tc.elapsed().as_secs_f64() * 1e3, frames.len() - 1);
     let mut rep = SegReport {
         nodes: nn,
         tris: m.tris.len(),
@@ -1421,6 +1509,54 @@ pub fn segment(
         build_ms,
         ..Default::default()
     };
+    // Diagnóstico: la figura de partida tal cual, triángulos degenerados de la malla común, y
+    // pares por fotograma clasificados (X-X, X-resto, resto-resto; con nodos de bisagra = h).
+    let ra_tris: Vec<[usize; 3]> = ra
+        .figure
+        .triangles
+        .iter()
+        .map(|t| [t.nodes[0] as usize, t.nodes[1] as usize, t.nodes[2] as usize])
+        .collect();
+    let deg = m
+        .tris
+        .iter()
+        .filter(|t| {
+            let p = &frames[0];
+            (p[t[1]] - p[t[0]]).cross(&(p[t[2]] - p[t[0]])).norm() == 0.0
+        })
+        .count();
+    let tri_cls = |t: usize| -> u8 {
+        let fs = m.tri_face[t];
+        let hinge = m.tris[t].iter().any(|&v| class[v] == 2);
+        (if mv.x[fs] { 1 } else { 0 }) + if hinge { 2 } else { 0 }
+    };
+    let mut line = String::new();
+    for (k, f) in frames.iter().enumerate() {
+        let pp = pen_pairs(&m.tris, f);
+        let mut cls: BTreeMap<String, usize> = BTreeMap::new();
+        for &(a, b) in &pp {
+            let (x, y) = (tri_cls(a), tri_cls(b));
+            let nm = |c: u8| match c {
+                0 => "R",
+                1 => "X",
+                2 => "Rh",
+                _ => "Xh",
+            };
+            let key = if x <= y {
+                format!("{}-{}", nm(x), nm(y))
+            } else {
+                format!("{}-{}", nm(y), nm(x))
+            };
+            *cls.entry(key).or_default() += 1;
+        }
+        if k == 0 || k + 1 == frames.len() || (!pp.is_empty() && k % 3 == 0) {
+            line.push_str(&format!(" [{k}]{}:{cls:?}", pp.len()));
+        }
+    }
+    println!(
+        "     figura de partida tal cual: {} pares; degenerados en la malla común {deg}; por fotograma:{line}",
+        penetrations(&ra_tris, &ra.figure.positions_3d())
+    );
     for f in &frames {
         let p = penetrations(&m.tris, f);
         if p > 0 {
@@ -1481,6 +1617,121 @@ fn spike_pista_simple() {
                 r.bytes / 1024
             );
             sta = s.state_after.clone();
+        }
+    }
+}
+
+// ================================================================ pasos NO simples (Q2)
+
+/// Q2 (a): ¿el solver rígido converge en el patrón SIN los pasos simples ya deshechos (el
+/// subpatrón que queda por plegar en el atasco)? Referencia: el patrón entero.
+#[test]
+#[ignore = "spike F4-T1: Q2 rígido"]
+fn spike_q2_rigido() {
+    use engine::bar_hinge::{bar_hinge_solve, BarHingeConfig};
+    for (name, cp) in cases() {
+        let Some(ctx) = prepare(&name, &cp) else { continue };
+        let (steps, _, _) = decompose(&ctx, false);
+        let undone: BTreeSet<usize> = steps.iter().flat_map(|s| s.mv.hinges.iter().copied()).collect();
+        for (label, skip) in [("patrón entero", BTreeSet::new()), ("sin los pasos simples", undone.clone())] {
+            let mut c = ctx.cpc.clone();
+            for (i, cr) in c.creases.iter_mut().enumerate() {
+                if skip.contains(&i) {
+                    cr.assignment = CreaseAssignment::Flat;
+                    cr.target_fold_angle = 0.0;
+                } else {
+                    cr.target_fold_angle = match cr.assignment {
+                        CreaseAssignment::Mountain => -0.99 * std::f64::consts::PI,
+                        CreaseAssignment::Valley => 0.99 * std::f64::consts::PI,
+                        _ => 0.0,
+                    };
+                }
+            }
+            let t0 = Instant::now();
+            let r = bar_hinge_solve(&c, &BarHingeConfig::default());
+            println!(
+                "== {name} [{label}] ({} pliegues M/V activos): bar_hinge_solve -> {} en {:.0} ms",
+                c.creases.iter().filter(|x| x.assignment.is_fold()).count(),
+                match &r {
+                    Ok(t) => format!("OK dof={} {} fotogramas", t.dof, t.frames.len()),
+                    Err(e) => format!("Err({e})"),
+                },
+                t0.elapsed().as_secs_f64() * 1e3
+            );
+        }
+    }
+}
+
+/// Q2 (b): en el atasco, girar RÍGIDAMENTE la componente emparedada de cada recta (el
+/// candidato a pliegue invertido) unos grados, hacia arriba y hacia abajo: pares que se
+/// atraviesan en la malla fina del estado.
+#[test]
+#[ignore = "spike F4-T1: Q2 emparedado"]
+fn spike_q2_emparedado() {
+    for (name, cp) in cases() {
+        let Some(ctx) = prepare(&name, &cp) else { continue };
+        let (steps, real, stuck) = decompose(&ctx, false);
+        let Some(blocks) = stuck else { continue };
+        let st = steps.last().map(|s| s.state_after.clone()).unwrap_or(ctx.final_state.clone());
+        let r = real.last().unwrap();
+        let fig = &r.figure;
+        let pos = fig.positions_3d();
+        let tris: Vec<[usize; 3]> =
+            fig.triangles.iter().map(|t| [t.nodes[0] as usize, t.nodes[1] as usize, t.nodes[2] as usize]).collect();
+        let mut node_faces: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); pos.len()];
+        for t in &fig.triangles {
+            for &n in &t.nodes {
+                node_faces[n as usize].insert(t.face as usize);
+            }
+        }
+        let p0 = penetrations(&tris, &pos);
+        println!("== {name}: atasco tras {} pasos; figura del atasco {} nodos/{} tri, {} pares que se atraviesan", steps.len(), pos.len(), tris.len(), p0);
+        let _ = st;
+        for (li, b) in blocks.iter().enumerate() {
+            if b.blockers.is_empty() {
+                continue;
+            }
+            for (side, faces) in &b.sided {
+                let xs: BTreeSet<usize> = faces.iter().copied().collect();
+                if xs.len() == ctx.cpc.faces.len() {
+                    continue;
+                }
+                let class: Vec<u8> = node_faces
+                    .iter()
+                    .map(|fs| {
+                        let x = fs.iter().filter(|f| xs.contains(f)).count();
+                        if x == fs.len() { 1 } else if x == 0 { 0 } else { 2 }
+                    })
+                    .collect();
+                let hinge_z: Vec<f64> = (0..pos.len()).filter(|&k| class[k] == 2).map(|k| pos[k].z).collect();
+                let za = hinge_z.iter().sum::<f64>() / hinge_z.len().max(1) as f64;
+                let mut line = String::new();
+                for up in [true, false] {
+                    for deg in [1.0f64, 5.0, 30.0, 90.0] {
+                        let phi = (*side as f64) * if up { 1.0 } else { -1.0 } * deg.to_radians();
+                        let moved: Vec<Point3<f64>> = (0..pos.len())
+                            .map(|k| {
+                                if class[k] != 1 {
+                                    return pos[k];
+                                }
+                                let q = pos[k];
+                                let s = b.n[0] * q.x + b.n[1] * q.y - b.o;
+                                let along = Vector3::new(q.x, q.y, 0.0) - Vector3::new(b.n[0], b.n[1], 0.0) * s;
+                                let h = q.z - za;
+                                let (c, sn) = (phi.cos(), phi.sin());
+                                Point3::from(along + Vector3::new(b.n[0], b.n[1], 0.0) * (s * c - h * sn) + Vector3::new(0.0, 0.0, za + s * sn + h * c))
+                            })
+                            .collect();
+                        line.push_str(&format!(" {}{deg:.0}°:{}", if up { "↑" } else { "↓" }, penetrations(&tris, &moved)));
+                    }
+                }
+                println!(
+                    "   recta {li} (pliegues {:?}): componente lado {side} de {} caras {:?}; pares que se atraviesan al girarla rígida:{line}",
+                    b.creases,
+                    faces.len(),
+                    faces
+                );
+            }
         }
     }
 }
