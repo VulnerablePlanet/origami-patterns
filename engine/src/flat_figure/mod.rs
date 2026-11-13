@@ -39,6 +39,7 @@ pub use verify::{
     certify_figure, figure_self_intersects, verify_strata, StrataViolation, StrataViolationKind,
 };
 pub use zfield::{
-    build_flat_figure, build_flat_figure_with, FigureNode, FigureOptions, FigureStats,
+    build_flat_figure, build_flat_figure_split, build_flat_figure_with, FigureNode, FigureOptions,
+    FigureStats,
     FigureTriangle, FlatFigure, PaperRef, ZFieldError, ZNote,
 };

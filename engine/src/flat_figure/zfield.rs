@@ -165,11 +165,41 @@ pub fn build_flat_figure_with(
     state: &LayerState,
     options: FigureOptions,
 ) -> Result<FlatFigure, ZFieldError> {
+    build_inner(input, graph, state, options, false)
+}
+
+/// EXPERIMENTAL (spike F4-T1c «figura sin pellizcos»): la figura «EXPLOTADA». Igual que
+/// [`build_flat_figure_with`], pero en cada punto del overlay las dos caras de un pliegue
+/// PLEGADO (orientaciones opuestas en el estado plano) tienen nodos DISTINTOS, y un vértice da un
+/// nodo por grupo de caras unidas por pliegues no plegados. Así el grafo «abajo → arriba» de un
+/// punto no tiene el ciclo del pliegue que envuelve una capa, y cada cara recibe su altura de capa
+/// propia en el contorno. La malla resultante NO es conexa en los pliegues plegados: es el campo
+/// de alturas por cara del que parte la figura con grosor.
+pub fn build_flat_figure_split(
+    input: &FlatInput,
+    graph: &OverlayGraph,
+    state: &LayerState,
+    options: FigureOptions,
+) -> Result<FlatFigure, ZFieldError> {
+    build_inner(input, graph, state, options, true)
+}
+
+fn build_inner(
+    input: &FlatInput,
+    graph: &OverlayGraph,
+    state: &LayerState,
+    options: FigureOptions,
+    split: bool,
+) -> Result<FlatFigure, ZFieldError> {
     let thickness = options.thickness;
     if !(thickness.is_finite() && thickness > 0.0) {
         return Err(ZFieldError::BadThickness);
     }
-    let ctx = Context::new(input, graph, state)?;
+    let mut ctx = Context::new(input, graph, state)?;
+    if split {
+        ctx.split = Some(Split::new(input, graph));
+    }
+    let ctx = ctx;
     let mut stats = FigureStats {
         points: ctx.points.len(),
         cells: ctx.cells.len(),
@@ -301,6 +331,69 @@ struct Context<'a> {
     /// Celdas que tienen cada punto como esquina.
     point_cells: Vec<Vec<usize>>,
     max_vertex_offset: f64,
+    /// Modo explotado (experimental): ver [`build_flat_figure_split`].
+    split: Option<Split>,
+}
+
+/// Datos del modo explotado: qué aristas son pliegues PLEGADOS y las caras de cada vértice.
+struct Split {
+    /// Arista con dos caras de orientación opuesta en el estado plano.
+    folded: Vec<bool>,
+    /// Por vértice: aristas incidentes.
+    vertex_edges: Vec<Vec<usize>>,
+}
+
+impl Split {
+    fn new(input: &FlatInput, graph: &OverlayGraph) -> Split {
+        let flipped: Vec<bool> = input
+            .faces
+            .iter()
+            .map(|f| {
+                let mut a = 0.0;
+                for k in 0..f.len() {
+                    let p = input.positions[f[k]];
+                    let q = input.positions[f[(k + 1) % f.len()]];
+                    a += p[0] * q[1] - q[0] * p[1];
+                }
+                a < 0.0
+            })
+            .collect();
+        let folded = graph
+            .edges_faces
+            .iter()
+            .map(|fs| fs.len() == 2 && flipped[fs[0]] != flipped[fs[1]])
+            .collect();
+        let mut vertex_edges = vec![Vec::new(); input.positions.len()];
+        for (e, ends) in input.edges.iter().enumerate() {
+            vertex_edges[ends[0]].push(e);
+            vertex_edges[ends[1]].push(e);
+        }
+        Split { folded, vertex_edges }
+    }
+
+    /// Representante (la menor cara) del grupo de `f` alrededor del vértice `v`: caras unidas
+    /// por aristas de `v` que NO son pliegues plegados.
+    fn vertex_group(&self, graph: &OverlayGraph, v: usize, f: usize) -> usize {
+        let mut seen = vec![f];
+        let mut i = 0;
+        while i < seen.len() {
+            let g = seen[i];
+            i += 1;
+            for &e in &self.vertex_edges[v] {
+                if self.folded[e] {
+                    continue;
+                }
+                let fs = &graph.edges_faces[e];
+                if fs.len() == 2 && fs.contains(&g) {
+                    let h = if fs[0] == g { fs[1] } else { fs[0] };
+                    if !seen.contains(&h) {
+                        seen.push(h);
+                    }
+                }
+            }
+        }
+        seen.into_iter().min().unwrap_or(f)
+    }
 }
 
 impl<'a> Context<'a> {
@@ -502,6 +595,7 @@ impl<'a> Context<'a> {
             vertex_point,
             point_cells,
             max_vertex_offset,
+            split: None,
         })
     }
 }
@@ -515,13 +609,19 @@ enum NodeKey {
     Crease(usize, usize),
     Border(usize, usize),
     Interior(usize, usize),
+    /// Modo explotado: vértice `v`, grupo de caras de representante `g`.
+    VertexGroup(usize, usize),
+    /// Modo explotado: punto `p` del pliegue plegado `e`, del lado de la cara `f`.
+    Side(usize, usize, usize),
 }
 
 impl NodeKey {
     fn paper(self) -> PaperRef {
         match self {
-            NodeKey::Vertex(v) => PaperRef::Vertex(v),
-            NodeKey::Crease(e, _) | NodeKey::Border(e, _) => PaperRef::Crease { crease: e },
+            NodeKey::Vertex(v) | NodeKey::VertexGroup(v, _) => PaperRef::Vertex(v),
+            NodeKey::Crease(e, _) | NodeKey::Border(e, _) | NodeKey::Side(e, _, _) => {
+                PaperRef::Crease { crease: e }
+            }
             NodeKey::Interior(f, _) => PaperRef::Interior { face: f },
         }
     }
@@ -548,10 +648,18 @@ impl PointGraph {
         }
         let key_of = |f: usize| -> NodeKey {
             if let Some(&v) = ctx.input.faces[f].iter().find(|&&v| ctx.vertex_point[v] == Some(p)) {
+                if let Some(sp) = &ctx.split {
+                    return NodeKey::VertexGroup(v, sp.vertex_group(g, v, f));
+                }
                 return NodeKey::Vertex(v);
             }
             for &e in &g.faces_edges[f] {
                 if ctx.edge_points[e].binary_search(&p).is_ok() {
+                    if let Some(sp) = &ctx.split {
+                        if sp.folded[e] {
+                            return NodeKey::Side(e, p, f);
+                        }
+                    }
                     return if g.edges_faces[e].len() >= 2 {
                         NodeKey::Crease(e, p)
                     } else {

@@ -13,7 +13,7 @@
 
 #[path = "spike_pasos.rs"]
 #[allow(dead_code)]
-mod pasos;
+pub(crate) mod pasos;
 
 use engine::ccd::{
     active_contacts, closest_barycentric, closest_segment_params, first_time_of_impact, CcdParams,
