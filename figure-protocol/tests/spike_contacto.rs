@@ -62,6 +62,7 @@ struct Sim {
     paper: Vec<Point2<f64>>,
     tris: Vec<[usize; 3]>,
     tri_face: Vec<usize>,
+    node_faces: Vec<Vec<usize>>,
     edges: Vec<(usize, usize, f64, f64)>, // a, b, largo en papel, largo en la figura
     hinges: Vec<Hinge>,
     cm: CollisionMesh,
@@ -163,6 +164,7 @@ fn build_sim(ctx: &Ctx) -> Sim {
     Sim {
         paper: m.paper.clone(),
         tri_face: m.tri_face.clone(),
+        node_faces: m.node_faces.clone(),
         tris,
         edges,
         hinges,
@@ -191,6 +193,8 @@ struct Params {
     gap_ccd: f64,
     lsweeps: usize,
     polish: usize,
+    lenfig: bool,
+    redetect: usize,
 }
 
 impl Params {
@@ -208,6 +212,8 @@ impl Params {
             gap_ccd: env_f("GAP", 0.25),
             lsweeps: env_u("LSWEEPS", 4),
             polish: env_u("POLISH", 40),
+            lenfig: env_u("LENFIG", 1) == 1,
+            redetect: env_u("REDETECT", 0),
         }
     }
 }
@@ -297,8 +303,9 @@ struct Solver<'a> {
 }
 
 impl<'a> Solver<'a> {
-    fn project(&self, x: &mut [Point3<f64>], hinges: &mut [Hinge], s: f64, pairs: &[Pair], h: f64) {
+    fn project(&self, x: &mut [Point3<f64>], hinges: &mut [Hinge], s: f64, pairs0: &[Pair], h: f64) {
         let p = &self.p;
+        let mut pairs: Vec<Pair> = pairs0.to_vec();
         let dbg = std::env::var("DBG").is_ok();
         let x_in: Vec<Point3<f64>> = if dbg { x.to_vec() } else { Vec::new() };
         let dmax = |x: &[Point3<f64>]| x.iter().zip(&x_in).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
@@ -306,9 +313,19 @@ impl<'a> Solver<'a> {
             if dbg && it < 6 {
                 println!("      it {it}: desplazamiento {:.3e} pen {}", dmax(x), penetrations(&self.sim.tris, x));
             }
+            if p.redetect > 0 && it > 0 && it % p.redetect == 0 {
+                // nuevos pares con el lado del iterado actual; los ya conocidos CONSERVAN su lado
+                let old: HashMap<(bool, [usize; 4]), Pair> =
+                    pairs.iter().map(|q| ((q.kind == ContactKind::VertexFace, q.nodes), *q)).collect();
+                pairs = self
+                    .detect(x, h)
+                    .into_iter()
+                    .map(|q| old.get(&(q.kind == ContactKind::VertexFace, q.nodes)).copied().unwrap_or(q))
+                    .collect();
+            }
             // aristas
             for &(a, b, lp, lf) in &self.sim.edges {
-                let rest = lp + (lf - lp) * s;
+                let rest = if self.p.lenfig { lp + (lf - lp) * s } else { lp };
                 let d = x[b] - x[a];
                 let l = d.norm();
                 if l < 1e-300 {
@@ -341,24 +358,24 @@ impl<'a> Solver<'a> {
                 x[hg.a] += g[2] * lam;
                 x[hg.b] += g[3] * lam;
             }
-            self.contacts(x, pairs, h);
+            self.contacts(x, &pairs, h);
             for _ in 1..p.lsweeps {
                 self.lengths(x, s);
-                self.contacts(x, pairs, h);
+                self.contacts(x, &pairs, h);
             }
         }
         for _ in 0..p.polish {
             self.lengths(x, s);
-            self.contacts(x, pairs, h);
+            self.contacts(x, &pairs, h);
         }
         for _ in 0..4 {
-            self.contacts(x, pairs, h);
+            self.contacts(x, &pairs, h);
         }
     }
 
     fn lengths(&self, x: &mut [Point3<f64>], s: f64) {
         for &(a, b, lp, lf) in &self.sim.edges {
-            let rest = lp + (lf - lp) * s;
+            let rest = if self.p.lenfig { lp + (lf - lp) * s } else { lp };
             let d = x[b] - x[a];
             let l = d.norm();
             if l < 1e-300 {
@@ -397,6 +414,203 @@ impl<'a> Solver<'a> {
             })
             .collect()
     }
+}
+
+/// Caras de cada lado de un par: VF = caras del vértice / cara del triángulo; EE = caras que
+/// comparten cada arista.
+fn pair_faces(sim: &Sim, kind: ContactKind, n: [usize; 4]) -> (Vec<usize>, Vec<usize>) {
+    let inter = |a: usize, b: usize| -> Vec<usize> {
+        sim.node_faces[a].iter().copied().filter(|f| sim.node_faces[b].contains(f)).collect()
+    };
+    match kind {
+        ContactKind::VertexFace => {
+            let tf: Vec<usize> = {
+                let mut v = inter(n[1], n[2]);
+                v.retain(|f| sim.node_faces[n[3]].contains(f));
+                v
+            };
+            (sim.node_faces[n[0]].clone(), tf)
+        }
+        ContactKind::EdgeEdge => (inter(n[0], n[1]), inter(n[2], n[3])),
+    }
+}
+
+/// Lado (+1: el lado A va ENCIMA en z de la figura) según el orden de capas de la figura.
+/// `Err(1)` = órdenes contradictorios entre las caras de los dos lados; `Err(2)` = sin orden.
+fn order_side(ctx: &Ctx, sim: &Sim, kind: ContactKind, n: [usize; 4]) -> Result<f64, usize> {
+    let (fa, fb) = pair_faces(sim, kind, n);
+    let mut got: Option<bool> = None;
+    for &f in &fa {
+        for &g in &fb {
+            if f == g {
+                continue;
+            }
+            let k = engine::flat_layers::math::pair_key(f as u32, g as u32);
+            if let Some(&lo_above) = ctx.final_state.order.get(&k) {
+                let a_above = if f < g { lo_above } else { !lo_above };
+                match got {
+                    None => got = Some(a_above),
+                    Some(x) if x != a_above => return Err(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+    got.map(|a| if a { 1.0 } else { -1.0 }).ok_or(2)
+}
+
+/// «Asentado» de la figura (v2): cada par que se TOCA (distancia < eps/2) se separa con el
+/// lado que dice el ORDEN DE CAPAS: si las caras de los dos lados tienen un orden coherente, en
+/// vertical (+z = encima); si un lado ENVUELVE al otro (orden contradictorio: tiene caras encima
+/// y debajo del otro lado: un pliegue que abraza una capa que llega a su borde), se mete hacia
+/// dentro de su papel (en horizontal) SOLO el lado envuelto; sin orden (a tope, lado a lado), los
+/// dos hacia dentro. Desplazamiento por nodo y ronda acotado por `eps`.
+fn relax_figure(ctx: &Ctx, sim: &Sim, x: &mut [Point3<f64>], eps: f64, rounds: usize) -> (usize, [usize; 4]) {
+    let mut node_tris: Vec<Vec<usize>> = vec![Vec::new(); x.len()];
+    for (ti, t) in sim.tris.iter().enumerate() {
+        for &v in t {
+            node_tris[v].push(ti);
+        }
+    }
+    let mut moved = std::collections::BTreeSet::new();
+    let mut cls = [0usize; 4]; // vertical, envuelto, a tope, ambos envuelven
+    for round in 0..rounds {
+        let touch = active_contacts(&sim.cm, x, 0.5 * eps);
+        if touch.is_empty() {
+            break;
+        }
+        let y = x.to_vec();
+        let inset = |v: usize| -> Vector3<f64> {
+            let ts = &node_tris[v];
+            let c = ts.iter().fold(Vector3::zeros(), |a, &t| {
+                a + (y[sim.tris[t][0]].coords + y[sim.tris[t][1]].coords + y[sim.tris[t][2]].coords) / 3.0
+            }) / ts.len().max(1) as f64;
+            let mut dir = c - y[v].coords;
+            dir.z = 0.0;
+            if dir.norm() > 1e-300 {
+                dir.normalize()
+            } else {
+                Vector3::zeros()
+            }
+        };
+        let mut acc: Vec<Vector3<f64>> = vec![Vector3::zeros(); x.len()];
+        for t in &touch {
+            let (fa, fb) = pair_faces(sim, t.kind, t.nodes);
+            let (mut a_up, mut a_dn) = (false, false);
+            let (mut b_up_rel, mut b_dn_rel) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
+            for &f in &fa {
+                for &g in &fb {
+                    if f == g {
+                        continue;
+                    }
+                    if let Some(&lo_above) = ctx.final_state.order.get(&engine::flat_layers::math::pair_key(f as u32, g as u32)) {
+                        let f_above = if f < g { lo_above } else { !lo_above };
+                        if f_above {
+                            a_up = true;
+                            b_dn_rel.insert(g);
+                        } else {
+                            a_dn = true;
+                            b_up_rel.insert(g);
+                        }
+                    }
+                }
+            }
+            let (na, nb): (Vec<usize>, Vec<usize>) = match t.kind {
+                ContactKind::VertexFace => (vec![t.nodes[0]], t.nodes[1..].to_vec()),
+                ContactKind::EdgeEdge => (t.nodes[..2].to_vec(), t.nodes[2..].to_vec()),
+            };
+            // nodos de un lado CERCA del otro lado (los que se tocan de verdad)
+            let near = |ns: &[usize], other: &[usize]| -> Vec<usize> {
+                ns.iter()
+                    .copied()
+                    .filter(|&v| other.iter().any(|&o| (y[v] - y[o]).norm() < 4.0 * eps) || ns.len() == 1)
+                    .collect()
+            };
+            // ¿B envuelve a A? (A tiene caras encima Y debajo de B) — mirado desde A
+            let a_wrapped_by_b = a_up && a_dn; // A queda encima de unas caras de B y debajo de otras
+            if a_up != a_dn {
+                cls[0] += 1;
+                let s = if a_up { 1.0 } else { -1.0 } * env_f("RELAX_V", 1.0);
+                for &v in &na {
+                    acc[v] += Vector3::z() * (0.5 * s);
+                }
+                for &v in &nb {
+                    acc[v] -= Vector3::z() * (0.5 * s);
+                }
+            } else if a_wrapped_by_b {
+                // A está entre caras de B: A es el envuelto si sus caras son pocas (una capa)
+                // y B tiene caras a los dos lados. Se mete A hacia dentro.
+                let b_wraps = !b_up_rel.is_empty() && !b_dn_rel.is_empty();
+                if b_wraps {
+                    cls[1] += 1;
+                    for v in near(&na, &nb) {
+                        acc[v] += inset(v);
+                    }
+                } else {
+                    cls[3] += 1;
+                    for v in near(&nb, &na) {
+                        acc[v] += inset(v);
+                    }
+                }
+            } else {
+                cls[2] += 1;
+                for v in near(&na, &nb).into_iter().chain(near(&nb, &na)) {
+                    acc[v] += inset(v);
+                }
+            }
+        }
+        let _ = round;
+        for (v, a) in acc.iter().enumerate() {
+            if a.norm() > 1e-300 {
+                x[v] += a.normalize() * eps;
+                moved.insert(v);
+            }
+        }
+    }
+    (moved.len(), cls)
+}
+
+/// Distancia mínima entre primitivas no adyacentes (de las que están a menos de `r`).
+fn min_gap(sim: &Sim, x: &[Point3<f64>], r: f64) -> (f64, usize) {
+    let cs = active_contacts(&sim.cm, x, r);
+    let mut m = f64::MAX;
+    for c in &cs {
+        let [i, j, k, l] = c.nodes;
+        let d = match c.kind {
+            ContactKind::VertexFace => engine::ccd::point_triangle_gap(&x[i], &x[j], &x[k], &x[l]),
+            ContactKind::EdgeEdge => engine::ccd::segment_segment_gap(&x[i], &x[j], &x[k], &x[l]),
+        };
+        m = m.min(d);
+    }
+    (m, cs.len())
+}
+
+/// Punto de partida: la figura, o la figura ASENTADA si `RELAX` > 0 (en grosores por ronda).
+fn settled_start(ctx: &Ctx, sim: &Sim, log: &mut String) -> Vec<Point3<f64>> {
+    let mut x = sim.fig.clone();
+    let relax = env_f("RELAX", 0.0);
+    if relax > 0.0 {
+        let rounds = env_u("RELAX_ROUNDS", 4);
+        let t0 = Instant::now();
+        let (moved, cls) = relax_figure(ctx, sim, &mut x, relax * ctx.thickness, rounds);
+        let rms = (x.iter().zip(&sim.fig).map(|(a, b)| (a - b).norm_squared()).sum::<f64>() / x.len() as f64).sqrt();
+        let dmax = x.iter().zip(&sim.fig).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
+        let (g, n) = min_gap(sim, &x, 0.5 * ctx.thickness);
+        let touch = active_contacts(&sim.cm, &x, 1e-9 * ctx.d).len();
+        let (smax, sp99) = strains(sim, &x, 1e-3 * ctx.d);
+        log.push_str(&format!(
+            "   ASENTADO ({relax}·grosor x {rounds} rondas): {moved} nodos movidos (pares: vertical {}, envuelto {}, a tope {}, ambiguo {}), máx {:.2} grosores; RMS a la figura {:.2e}·D; pares que se tocan {touch}; pares a < 0,5 grosor {n}, distancia mínima {:.3} grosores; Möller {} pares; estirado máx {:.2}% p99 {:.2}%; {:.0} ms\n",
+            cls[0], cls[1], cls[2], cls[3],
+            dmax / ctx.thickness,
+            rms / ctx.d,
+            g / ctx.thickness,
+            penetrations(&sim.tris, &x),
+            100.0 * smax,
+            100.0 * sp99,
+            t0.elapsed().as_secs_f64() * 1e3
+        ));
+    }
+    x
 }
 
 // ------------------------------------------------------------------ medidas
@@ -460,7 +674,7 @@ struct Report {
 }
 
 /// Recorre s de 1 a 0 (y `settle` fotogramas en s=0). Devuelve fotogramas y el informe.
-fn run(solver: &Solver, ctx: &Ctx, log: &mut String) -> (Vec<Vec<Point3<f64>>>, Vec<f64>, Report) {
+fn run(solver: &Solver, ctx: &Ctx, start: &[Point3<f64>], log: &mut String) -> (Vec<Vec<Point3<f64>>>, Vec<f64>, Report) {
     let sim = solver.sim;
     let p = &solver.p;
     let tau = solver.thick;
@@ -468,26 +682,33 @@ fn run(solver: &Solver, ctx: &Ctx, log: &mut String) -> (Vec<Vec<Point3<f64>>>, 
     let mut rep = Report::default();
     let t0 = Instant::now();
     let mut cert = 0.0f64;
-    let mut x = sim.fig.clone();
+    let mut x = start.to_vec();
     let mut hinges = sim.hinges.clone();
     let mut frames = vec![x.clone()];
-    let mut ss = vec![1.0];
-    let mut s = 1.0f64;
+    let fwd = std::env::var("DIR").map(|v| v == "fwd").unwrap_or(false);
+    let s_end = if fwd { 1.0 } else { 0.0 };
+    let mut ss = vec![if fwd { 0.0 } else { 1.0 }];
+    let mut s = ss[0];
+    for h in hinges.iter_mut() {
+        if let Some((th, _)) = dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]) {
+            h.cur = unwrap(th, if fwd { 0.0 } else { h.theta_fig });
+        }
+    }
     let ds0 = 1.0 / p.frames as f64;
     let ds_min = ds0 / (1u64 << p.max_split) as f64;
     let mut ds = ds0;
     let mut settle_left = p.settle;
     // Holgura: separación de contacto τ en la figura, `slack·τ` en cuanto se sale de ella.
     let hsep = |s: f64| tau * (1.0 + (p.slack - 1.0) * (4.0 * (1.0 - s)).min(1.0));
-    let mut next_log = 0.9;
+    let mut next_log = 0.1;
     loop {
-        if s <= 0.0 {
+        if s == s_end {
             if settle_left == 0 {
                 break;
             }
             settle_left -= 1;
         }
-        let s1 = (s - ds).max(0.0);
+        let s1 = if fwd { (s + ds).min(1.0) } else { (s - ds).max(0.0) };
         let h = hsep(s1);
         let pairs = solver.detect(&x, h);
         rep.pairs_max = rep.pairs_max.max(pairs.len());
@@ -511,14 +732,20 @@ fn run(solver: &Solver, ctx: &Ctx, log: &mut String) -> (Vec<Vec<Point3<f64>>>, 
             frames.push(x.clone());
             ss.push(s);
             ds = (ds * 2.0).min(ds0);
-            if s < next_log {
+            if std::env::var("TRACE").is_ok() {
+                let mx = hinges.iter().filter(|h| matches!(h.kind, HKind::Crease(_))).map(|h| h.cur.abs()).fold(0.0, f64::max);
+                let mn = hinges.iter().filter(|h| matches!(h.kind, HKind::Crease(_))).map(|h| h.cur.abs()).fold(9.0, f64::min);
+                let fl = hinges.iter().filter(|h| h.kind == HKind::Flat).map(|h| h.cur.abs()).fold(0.0, f64::max);
+                log.push_str(&format!("      s={s:.4} |θ| pliegues {mn:.3}..{mx:.3}, caras máx {fl:.3}, desplazamiento {:.2e}·D\n", rep.disp_max));
+            }
+            if (if fwd { s } else { 1.0 - s }) > next_log {
                 log.push_str(&format!(
                     "   s={s:.3}: fotogramas {}, pares {}, estirado {:.2}%\n",
                     frames.len(),
                     pairs.len(),
                     100.0 * smax
                 ));
-                next_log -= 0.1;
+                next_log += 0.1;
             }
             continue;
         }
@@ -550,7 +777,7 @@ fn run(solver: &Solver, ctx: &Ctx, log: &mut String) -> (Vec<Vec<Point3<f64>>>, 
         }
         ds *= 0.5;
         rep.splits += 1;
-        if s <= 0.0 {
+        if s == s_end {
             settle_left += 1;
         }
     }
@@ -613,6 +840,68 @@ fn describe(name: &str, ctx: &Ctx, sim: &Sim, log: &mut String) {
             }
         }
     }
+    // Pares NO adyacentes que en la figura se tocan (distancia < 1e-9·D): la CCD no puede
+    // certificar ningún tramo que los mueva entre sí (d0 = 0 => Collision en toi 0).
+    let touch = active_contacts(&sim.cm, &sim.fig, 1e-9 * ctx.d);
+    let tvf = touch.iter().filter(|c| c.kind == ContactKind::VertexFace).count();
+    if std::env::var("SHOWTOUCH").is_ok() {
+        let fmt = |v: usize| format!("n{v}[{:.4},{:.4},{:.1}τ]", sim.fig[v].x, sim.fig[v].y, sim.fig[v].z / ctx.thickness);
+        for t in touch.iter().filter(|c| c.kind == ContactKind::VertexFace).step_by(97).take(8) {
+            let [i, j, k, l] = t.nodes;
+            log.push_str(&format!("     toca: {} caras {:?} vs tri {} {} {} caras {:?}; lado {:?}\n", fmt(i), sim.node_faces[i], fmt(j), fmt(k), fmt(l), pair_faces(sim, t.kind, t.nodes).1, order_side(ctx, sim, t.kind, t.nodes)));
+        }
+    }
+    let tnodes: std::collections::BTreeSet<usize> = touch.iter().flat_map(|c| c.nodes).collect();
+    let coinc = {
+        let mut n = 0;
+        for i in 0..sim.fig.len() {
+            for j in i + 1..sim.fig.len() {
+                if (sim.fig[i] - sim.fig[j]).norm() < 1e-9 * ctx.d {
+                    n += 1;
+                }
+            }
+        }
+        n
+    };
+    // ¿«encima» en el orden = +z en la figura? Pares VF a 0,5..1,5 grosores con proyección interior.
+    let (mut ok, mut bad) = (0, 0);
+    for t in active_contacts(&sim.cm, &sim.fig, 1.5 * ctx.thickness) {
+        if t.kind != ContactKind::VertexFace {
+            continue;
+        }
+        let x = &sim.fig;
+        let [i, j, k, l] = t.nodes;
+        let bc = closest_barycentric(&x[i], &x[j], &x[k], &x[l]);
+        if !bc.iter().all(|&w| w > 1e-6) {
+            continue;
+        }
+        let q = x[j].coords * bc[0] + x[k].coords * bc[1] + x[l].coords * bc[2];
+        let dz = x[i].z - q.z;
+        if dz.abs() < 0.5 * ctx.thickness {
+            continue;
+        }
+        if let Ok(s) = order_side(ctx, sim, t.kind, t.nodes) {
+            if s * dz > 0.0 {
+                ok += 1;
+            } else {
+                bad += 1;
+            }
+        }
+    }
+    log.push_str(&format!("   comprobación «encima = +z»: {ok} pares de acuerdo, {bad} al revés\n"));
+    let mut cls = [0usize; 3];
+    for t in &touch {
+        cls[order_side(ctx, sim, t.kind, t.nodes).map(|_| 0).unwrap_or_else(|e| e)] += 1;
+    }
+    log.push_str(&format!("   de ellos: con lado por el orden de capas {}, orden contradictorio {}, sin orden (a tope, lado a lado) {}\n", cls[0], cls[1], cls[2]));
+    log.push_str(&format!(
+        "   pares que se TOCAN en la figura (<1e-9·D): {} (VF {}, EE {}), {} nodos implicados; pares de nodos distintos en el mismo punto 3D: {}\n",
+        touch.len(),
+        tvf,
+        touch.len() - tvf,
+        tnodes.len(),
+        coinc
+    ));
     let fl: Vec<f64> = sim.hinges.iter().filter(|h| h.kind == HKind::Flat).map(|h| h.theta_fig.abs()).collect();
     let (smax, sp99) = strains(sim, &sim.fig, 1e-3 * ctx.d);
     log.push_str(&format!(
@@ -641,6 +930,17 @@ fn summarize(name: &str, ctx: &Ctx, sim: &Sim, frames: &[Vec<Point3<f64>>], rep:
     let last = &frames[rep.frames - 1];
     let flat: Vec<Point3<f64>> = sim.paper.iter().map(|p| Point3::new(p.x, p.y, 0.0)).collect();
     let rms_flat = rms_aligned(last, &flat) / ctx.d;
+    let rms_fig = rms_aligned(last, &sim.fig) / ctx.d;
+    let mut sign_ok: HashMap<usize, bool> = HashMap::new();
+    for h in &sim.hinges {
+        if let HKind::Crease(c) = h.kind {
+            let th = dihedral(&last[h.c], &last[h.d], &last[h.a], &last[h.b]).map(|v| v.0).unwrap_or(0.0);
+            let good = th * h.theta_fig > 0.0 && th.abs() > std::f64::consts::FRAC_PI_2;
+            let e = sign_ok.entry(c).or_insert(true);
+            *e = *e && good;
+        }
+    }
+    let signs = sign_ok.values().filter(|&&b| b).count();
     // pliegues del patrón desplegados (todas sus aristas con |θ| < 10°) al final
     let mut per: HashMap<usize, f64> = HashMap::new();
     for h in &sim.hinges {
@@ -655,7 +955,7 @@ fn summarize(name: &str, ctx: &Ctx, sim: &Sim, frames: &[Vec<Point3<f64>>], rep:
     let _ = hinges_end;
     let bytes = frames.len() * sim.paper.len() * 12 + sim.tris.len() * 12;
     log.push_str(&format!(
-        "   RESULTADO {name}: s alcanzado {:.4} ({}); fotogramas {}, particiones {}; CCD Safe {} / Collision {} / Indeterminate {}; fotogramas con penetración {}; estirado máx en vuelo {:.2}% p99 {:.2}%, al final {:.2}%; desplazamiento máx/fotograma {:.3}%·D; pares de contacto máx {}; RMS del último fotograma al papel plano {:.3}%·D; pliegues del patrón desplegados (<10°) {}/{} (peor {:.1}°); construir {:.2} s, certificar {:.2} s; pista {} KB (f32)\n",
+        "   RESULTADO {name}: s alcanzado {:.4} ({}); fotogramas {}, particiones {}; CCD Safe {} / Collision {} / Indeterminate {}; fotogramas con penetración {}; estirado máx en vuelo {:.2}% p99 {:.2}%, al final {:.2}%; desplazamiento máx/fotograma {:.3}%·D; pares de contacto máx {}; RMS del último fotograma al papel plano {:.3}%·D, a la figura {:.3}%·D; pliegues con el signo de la figura y >90° {}/{}; pliegues del patrón desplegados (<10°) {}/{} (peor {:.1}°); construir {:.2} s, certificar {:.2} s; pista {} KB (f32)\n",
         rep.s_reached,
         rep.stopped.clone().unwrap_or("completa".into()),
         rep.frames,
@@ -670,6 +970,9 @@ fn summarize(name: &str, ctx: &Ctx, sim: &Sim, frames: &[Vec<Point3<f64>>], rep:
         100.0 * rep.disp_max,
         rep.pairs_max,
         100.0 * rms_flat,
+        100.0 * rms_fig,
+        signs,
+        sign_ok.len(),
         open,
         per.len(),
         worst.to_degrees(),
@@ -734,6 +1037,21 @@ fn bounds(h: &Hinge, s: f64, unilateral: bool) -> (f64, f64) {
     }
 }
 
+/// Hacia delante: la rampa es un SUELO (|θ| ≥ s·|θ_fig|, sin pasar de |θ_fig|).
+fn bounds_fwd(h: &Hinge, s: f64, unilateral: bool) -> (f64, f64) {
+    let t = h.theta_fig * s;
+    match h.kind {
+        HKind::Crease(_) if unilateral => {
+            if h.theta_fig >= 0.0 {
+                (t, h.theta_fig)
+            } else {
+                (h.theta_fig, t)
+            }
+        }
+        _ => (t, t),
+    }
+}
+
 // ------------------------------------------------------------------ peldaños
 
 /// Peldaños 1, 2, 4 y 5: desplegar TODO el patrón desde la figura.
@@ -752,14 +1070,16 @@ fn spike_contacto_desplegar() {
         log.push_str(&format!("   parámetros {p:?}; figura {:.0} ms, malla {:.0} ms\n", ctx.figure_ms, mesh_ms));
         print!("{log}");
         log.clear();
+        let fwd = std::env::var("DIR").map(|v| v == "fwd").unwrap_or(false);
         let unilateral = std::env::var("HMODE").map(|v| v != "eq").unwrap_or(true);
         let solver = Solver {
             sim: &sim,
             p: p.clone(),
             thick: ctx.thickness,
-            target: Box::new(move |h: &Hinge, s: f64| bounds(h, s, unilateral)),
+            target: Box::new(move |h: &Hinge, s: f64| if fwd { bounds_fwd(h, s, unilateral) } else { bounds(h, s, unilateral) }),
         };
-        let (frames, _ss, rep) = run(&solver, &ctx, &mut log);
+        let start = if fwd { sim.paper.iter().map(|p| Point3::new(p.x, p.y, 0.0)).collect() } else { settled_start(&ctx, &sim, &mut log) };
+        let (frames, _ss, rep) = run(&solver, &ctx, &start, &mut log);
         summarize(&name, &ctx, &sim, &frames, &rep, None, &mut log);
         print!("{log}");
         let k = frames.len().saturating_sub(1);
