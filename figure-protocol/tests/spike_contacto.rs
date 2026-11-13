@@ -202,7 +202,7 @@ impl Params {
         Params {
             iters: env_u("ITERS", 60),
             k_len: env_f("KLEN", 1.0),
-            k_crease: env_f("KCREASE", 0.5),
+            k_crease: env_f("KCREASE", 0.2),
             k_flat: env_f("KFLAT", 0.05),
             slack: env_f("SLACK", 1.0),
             detect: env_f("DETECT", 4.0),
@@ -210,10 +210,10 @@ impl Params {
             max_split: env_u("SPLIT", 5),
             settle: env_u("SETTLE", 40),
             gap_ccd: env_f("GAP", 0.25),
-            lsweeps: env_u("LSWEEPS", 4),
+            lsweeps: env_u("LSWEEPS", 10),
             polish: env_u("POLISH", 40),
             lenfig: env_u("LENFIG", 1) == 1,
-            redetect: env_u("REDETECT", 0),
+            redetect: env_u("REDETECT", 5),
         }
     }
 }
@@ -300,6 +300,8 @@ struct Solver<'a> {
     thick: f64,
     /// Objetivo de ángulo por bisagra en función del avance s ∈ [0,1] (1 = figura).
     target: Box<dyn Fn(&Hinge, f64) -> (f64, f64) + 'a>,
+    /// Suelo de separación de cada par, fijado la PRIMERA vez que se ve (no decae).
+    floors: std::cell::RefCell<HashMap<(bool, [usize; 4]), f64>>,
 }
 
 impl<'a> Solver<'a> {
@@ -410,7 +412,12 @@ impl<'a> Solver<'a> {
             .map(|c| {
                 let pr0 = Pair { kind: c.kind, nodes: c.nodes, side: side_of(c.kind, c.nodes, x), floor: f64::MAX };
                 let (d, _, _) = pair_geom(&pr0, x);
-                Pair { floor: 0.9 * d.abs(), ..pr0 }
+                let fl = *self
+                    .floors
+                    .borrow_mut()
+                    .entry((c.kind == ContactKind::VertexFace, c.nodes))
+                    .or_insert((0.9 * d.abs()).min(h));
+                Pair { floor: fl, ..pr0 }
             })
             .collect()
     }
@@ -762,6 +769,27 @@ fn run(solver: &Solver, ctx: &Ctx, start: &[Point3<f64>], log: &mut String) -> (
                 rep.pen_frames += 1;
             }
             rep.stopped = Some(why);
+            {
+                use engine::ccd::{broad_phase_candidates, edge_edge_toi, point_triangle_gap, segment_segment_gap, vertex_face_toi};
+                let (vf, ee) = broad_phase_candidates(&sim.cm, &x, &y);
+                let mut shown = 0;
+                for (v, ti) in vf {
+                    let t = sim.cm.triangles[ti];
+                    let r = vertex_face_toi(&x[v], &y[v], &x[t[0]], &y[t[0]], &x[t[1]], &y[t[1]], &x[t[2]], &y[t[2]], &params);
+                    if r != CcdResult::Safe && shown < 4 {
+                        shown += 1;
+                        log.push_str(&format!("     CCD VF n{v} (caras {:?}) vs tri {:?} (cara {}): {r:?}, d0 {:.3}τ d1 {:.3}τ; papel {:.4},{:.4}\n", sim.node_faces[v], t, sim.tri_face[ti], point_triangle_gap(&x[v], &x[t[0]], &x[t[1]], &x[t[2]]) / tau, point_triangle_gap(&y[v], &y[t[0]], &y[t[1]], &y[t[2]]) / tau, sim.paper[v].x, sim.paper[v].y));
+                    }
+                }
+                for (i, j) in ee {
+                    let (e1, e2) = (sim.cm.edges[i], sim.cm.edges[j]);
+                    let r = edge_edge_toi(&x[e1[0]], &y[e1[0]], &x[e1[1]], &y[e1[1]], &x[e2[0]], &y[e2[0]], &x[e2[1]], &y[e2[1]], &params);
+                    if r != CcdResult::Safe && shown < 8 {
+                        shown += 1;
+                        log.push_str(&format!("     CCD EE {:?} vs {:?}: {r:?}, d0 {:.3}τ d1 {:.3}τ; papel {:.4},{:.4} / {:.4},{:.4}\n", e1, e2, segment_segment_gap(&x[e1[0]], &x[e1[1]], &x[e2[0]], &x[e2[1]]) / tau, segment_segment_gap(&y[e1[0]], &y[e1[1]], &y[e2[0]], &y[e2[1]]) / tau, sim.paper[e1[0]].x, sim.paper[e1[0]].y, sim.paper[e2[0]].x, sim.paper[e2[0]].y));
+                    }
+                }
+            }
             let pp = pen_pairs(&sim.tris, &y);
             let area = |t: [usize; 3], z: &[Point3<f64>]| 0.5 * (z[t[1]] - z[t[0]]).cross(&(z[t[2]] - z[t[0]])).norm();
             let parea = |t: [usize; 3]| 0.5 * cross2(sim.paper[t[0]], sim.paper[t[1]], sim.paper[t[2]]).abs();
@@ -1076,6 +1104,7 @@ fn spike_contacto_desplegar() {
             sim: &sim,
             p: p.clone(),
             thick: ctx.thickness,
+            floors: Default::default(),
             target: Box::new(move |h: &Hinge, s: f64| if fwd { bounds_fwd(h, s, unilateral) } else { bounds(h, s, unilateral) }),
         };
         let start = if fwd { sim.paper.iter().map(|p| Point3::new(p.x, p.y, 0.0)).collect() } else { settled_start(&ctx, &sim, &mut log) };
@@ -1085,7 +1114,8 @@ fn spike_contacto_desplegar() {
         let k = frames.len().saturating_sub(1);
         let mut pk = picks(frames.len(), 8);
         pk.push(k);
-        let hl: Vec<usize> = Vec::new();
-        draw_frames(&format!("{OUT}\\{name}_desplegar.png"), &sim, &frames, &pk, &hl);
+        let hl: Vec<usize> = pen_pairs(&sim.tris, &frames[k]).into_iter().flat_map(|(a, b)| [a, b]).collect();
+        let tag = std::env::var("TAG").unwrap_or(if fwd { "plegar".into() } else { "desplegar".into() });
+        draw_frames(&format!("{OUT}\\{name}_{tag}.png"), &sim, &frames, &pk, &hl);
     }
 }
