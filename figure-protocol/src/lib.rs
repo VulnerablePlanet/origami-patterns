@@ -31,19 +31,21 @@
 
 mod run;
 mod serve;
+mod track;
 mod wire;
 
 use engine::cp::CreasePattern;
 use serde::{Deserialize, Serialize};
 
-pub use run::{run_job, CHUNK};
+pub use run::{run_job, run_job_and_track, RunProgress, TrackOutcome, CHUNK, TRACK_CHUNK};
 pub use serve::{serve_request, PROGRESS_MIN_MS};
+pub use track::{track_messages, TrackAssembler, TrackChunk, TrackHeader, TRACK_CHUNK_FLOATS};
 pub use wire::{decode, encode, fingerprint, WireError};
 
 /// Version del cable. Se sube con CUALQUIER cambio de los mensajes: el worker publica
 /// `Ready { protocol }` al arrancar y la ventana lo compara (un worker en cache con otro
 /// protocolo hablaria otro idioma).
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +70,19 @@ impl PartialEq for FigureRequest {
             && self.thickness.map(f64::to_bits) == other.thickness.map(f64::to_bits)
             && cp_bits_eq(&self.cp, &other.cp)
     }
+}
+
+/// Peticion de una figura Y su pista de plegado. Es una `FigureRequest` seguida de los parametros
+/// de la pista: el worker calcula la figura (publica `Done` como siempre) y, si sale una figura
+/// certificada, la pista (`TrackProgress`, `TrackHeader`, `TrackChunk`.., `TrackDone`).
+///
+/// Cable: los bytes de una `TrackRequest` son los de su `FigureRequest` mas los parametros, asi que
+/// `serve_request` distingue una de otra porque una `FigureRequest` decodificada estricta no
+/// admite bytes sobrantes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackRequest {
+    pub figure: FigureRequest,
+    pub track: engine::fold_track::FoldTrackParams,
 }
 
 fn cp_bits_eq(a: &CreasePattern, b: &CreasePattern) -> bool {
@@ -113,6 +128,19 @@ pub enum WorkerMsg {
     Done { job: u64, report: FigureReport },
     /// El worker murio (panico) o no entendio la peticion.
     Crashed { job: Option<u64>, message: String },
+    /// Avance de la pista: fase, unidades de trabajo (monotono) y `t` por el que va el
+    /// desplegado (1 al empezar, 0 al acabar). Solo tras el `Done` de la figura.
+    TrackProgress { job: u64, phase: engine::fold_track::TrackPhase, units: u64, fold_t: f32 },
+    /// La malla de la pista (siempre, aunque no haya fotogramas).
+    TrackHeader { job: u64, header: Box<TrackHeader> },
+    /// Fotogramas consecutivos de la pista.
+    TrackChunk { job: u64, chunk: Box<TrackChunk> },
+    /// La pista termino: veredicto y metricas. Es el ultimo mensaje del trabajo.
+    TrackDone {
+        job: u64,
+        status: engine::fold_track::TrackStatus,
+        metrics: Box<engine::fold_track::TrackMetrics>,
+    },
 }
 
 /// Informe de un trabajo terminado.
