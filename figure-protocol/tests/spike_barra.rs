@@ -276,6 +276,14 @@ impl Skyline {
             self.rows[i][i - f] += mu;
         }
     }
+    /// Marquardt: H + μ·(diag(H) + suelo).
+    fn add_marquardt(&mut self, mu: f64, floor: f64) {
+        for i in 0..self.n {
+            let f = self.first[i];
+            let d = self.rows[i][i - f];
+            self.rows[i][i - f] += mu * (d.max(0.0) + floor);
+        }
+    }
     fn factor(&mut self) -> bool {
         for i in 0..self.n {
             let fi = self.first[i];
@@ -358,6 +366,8 @@ struct Params {
     kcon: f64,
     gap: f64,
     yield_tau: f64,
+    refac: usize,
+    mu: f64,
 }
 
 impl Params {
@@ -377,6 +387,8 @@ impl Params {
             kcon: env_f("KCON", 0.0),
             gap: env_f("CGAP", 1.0),
             yield_tau: env_f("YIELD", 3.0),
+            refac: env_u("REFAC", 1),
+            mu: env_f("MU", 1e-8),
         }
     }
 }
@@ -549,57 +561,81 @@ impl<'a> Model<'a> {
             }
         }
         if hess {
-            sky.add_diag(mu);
+            sky.add_marquardt(mu, 1e-9);
         }
         Eval { e, g, th }
     }
 
     /// Relaja a la configuración de equilibrio con objetivo `t`, desde `x`. Devuelve
     /// (iteraciones, |g|∞ final). Si `rec` está, guarda cada iterado aceptado.
+    ///
+    /// Gauss-Newton con amortiguamiento de Marquardt PEQUEÑO y fijo + búsqueda lineal con
+    /// retroceso (Armijo). Newton MODIFICADO: el factor se reutiliza `refac` pasos.
     fn relax(&self, x: &mut Vec<V3>, cur: &mut Vec<f64>, t: f64, pairs: &[CPair], mut rec: Option<&mut Vec<Vec<V3>>>) -> (usize, f64) {
-        let mut mu = 1e-10;
+        let mut mu = self.p.mu;
         let mut it = 0;
         let mut ev = self.eval(x, cur, t, pairs, false, 0.0);
         let mut gmax = ev.g.iter().map(|v| v.norm()).fold(0.0, f64::max);
-        while it < self.p.iters && gmax > self.p.gtol {
-            it += 1;
-            let mut accepted = false;
-            for _ in 0..12 {
+        let refac = self.p.refac.max(1);
+        let mut age = usize::MAX;
+        let mut fails = 0;
+        while it < self.p.iters && gmax > self.p.gtol && fails < 8 {
+            if age >= refac {
                 let _ = self.eval(x, cur, t, pairs, true, mu);
-                let ok = self.sky.borrow_mut().factor();
-                if !ok {
+                if !self.sky.borrow_mut().factor() {
                     mu = (mu * 10.0).max(1e-12);
+                    fails += 1;
                     continue;
                 }
-                let neg: Vec<V3> = ev.g.iter().map(|v| -v).collect();
-                let mut dx = self.sky.borrow().solve(&neg);
-                let mx = dx.iter().map(|v| v.norm()).fold(0.0, f64::max);
-                if !mx.is_finite() {
+                age = 0;
+            }
+            it += 1;
+            let neg: Vec<V3> = ev.g.iter().map(|v| -v).collect();
+            let mut dx = self.sky.borrow().solve(&neg);
+            let mx = dx.iter().map(|v| v.norm()).fold(0.0, f64::max);
+            let gd: f64 = dx.iter().zip(&ev.g).map(|(a, b)| a.dot(b)).sum();
+            if !mx.is_finite() || !(gd < 0.0) {
+                if age > 0 {
+                    age = usize::MAX;
+                } else {
                     mu *= 10.0;
-                    continue;
+                    age = usize::MAX;
+                    fails += 1;
                 }
-                if mx > self.p.stepcap {
-                    let s = self.p.stepcap / mx;
-                    dx.iter_mut().for_each(|v| *v *= s);
-                }
-                let xn: Vec<V3> = x.iter().zip(&dx).map(|(a, b)| a + b).collect();
+                continue;
+            }
+            let mut sc = 1.0;
+            if mx > self.p.stepcap {
+                sc = self.p.stepcap / mx;
+            }
+            let mut alpha = sc;
+            let mut accepted = false;
+            for _ in 0..24 {
+                let xn: Vec<V3> = x.iter().zip(&dx).map(|(a, b)| a + b * alpha).collect();
                 let en = self.eval(&xn, cur, t, pairs, false, 0.0);
-                if en.e <= ev.e {
+                if en.e <= ev.e + 1e-4 * alpha * gd {
                     *x = xn;
                     *cur = en.th.clone();
                     ev = en;
-                    mu = (mu / 3.0).max(1e-14);
                     accepted = true;
                     break;
                 }
-                mu *= 6.0;
+                alpha *= 0.5;
             }
             gmax = ev.g.iter().map(|v| v.norm()).fold(0.0, f64::max);
-            if let Some(r) = rec.as_deref_mut() {
-                r.push(x.clone());
-            }
-            if !accepted {
-                break;
+            if accepted {
+                age += 1;
+                fails = 0;
+                if let Some(r) = rec.as_deref_mut() {
+                    r.push(x.clone());
+                }
+            } else if age > 0 {
+                age = usize::MAX;
+            } else {
+                // ni con el factor fresco baja: más amortiguamiento
+                mu *= 10.0;
+                age = usize::MAX;
+                fails += 1;
             }
         }
         (it, gmax)
@@ -618,11 +654,16 @@ fn detect_pairs(sim: &Sim, x: &[V3], r: f64, known: &mut HashMap<(bool, [usize; 
                 Some(&s) => s,
                 None => {
                     let pr = CPair { kind: c.kind, nodes: c.nodes, side: 1.0 };
-                    let m = Model::dummy_side(&pr, x)?;
+                    // par pellizcado (casi a distancia 0 al verlo por primera vez): lado DESCONOCIDO, no empuja
+                    let d = Model::dummy_side(&pr, x)?;
+                    let m = if d.abs() < 0.25 * sim.tau { 0.0 } else { d.signum() };
                     known.insert(key, m);
                     m
                 }
             };
+            if side == 0.0 {
+                return None;
+            }
             Some(CPair { kind: c.kind, nodes: c.nodes, side })
         })
         .collect()
@@ -642,11 +683,11 @@ impl<'a> Model<'a> {
                 (x[i] * (1.0 - s) + x[j] * s, x[k] * (1.0 - u) + x[l] * u, (x[j] - x[i]).cross(&(x[l] - x[k])))
             }
         };
-        let d = (pt - q).dot(&n);
-        if d.abs() < 1e-300 {
+        let nn = n.norm();
+        if nn < 1e-300 {
             None
         } else {
-            Some(d.signum())
+            Some((pt - q).dot(&n) / nn)
         }
     }
 }
@@ -803,6 +844,7 @@ struct TrackReport {
     rms_end_fig: f64,
     rms_start_flat: f64,
     signs: (usize, usize),
+    open0: (usize, usize, f64),
     disp_max: f64,
     disp_max_t: f64,
     disp_p99: f64,
@@ -834,6 +876,18 @@ fn measure(ctx: &Ctx, sim: &Sim, fr: &[Frame]) -> TrackReport {
     r.rms_start_flat = rms_aligned(&fr[0].x, &flat);
     r.rms_end_fig = rms_aligned(&fr[fr.len() - 1].x, &sim.fig);
     r.signs = signs_ok(sim, &fr[fr.len() - 1].x);
+    {
+        let x0 = &fr[0].x;
+        let mut per: HashMap<usize, f64> = HashMap::new();
+        for h in &sim.hinges {
+            if let HKind::Crease(c) = h.kind {
+                let th = dihedral(&x0[h.c], &x0[h.d], &x0[h.a], &x0[h.b]).map(|v| v.0.abs()).unwrap_or(9.0);
+                let e = per.entry(c).or_insert(0.0);
+                *e = e.max(th);
+            }
+        }
+        r.open0 = (per.values().filter(|&&v| v < 10f64.to_radians()).count(), per.len(), per.values().cloned().fold(0.0, f64::max));
+    }
     let mut dmaxes = Vec::new();
     for k in 1..fr.len() {
         let d = fr[k].x.iter().zip(&fr[k - 1].x).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
@@ -913,7 +967,7 @@ fn report_line(name: &str, cand: &str, st: &BuildStats, r: &TrackReport, sim: &S
         .collect();
     let snaps: Vec<String> = st.snaps.iter().take(8).map(|s| format!("t={:.4}:{:.2}%", s.0, 100.0 * s.1)).collect();
     format!(
-        "   RESULTADO {name} [{cand}]: fotogramas {} (saltos: {} con {} intermedios {:?}); RMS final a la figura {:.3}%·D, inicial al plano {:.3}%·D; signos {}/{}; desplazamiento máx {:.3}%·D (t={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (t={:.3}, papel ({:.2};{:.2})) p99 máx {:.2}% (t={:.3}) mediana de p99 {:.2}%; TRASPASO pico {} pares (t={:.3}), integral {:.1} pares·t, {:.1}% de fotogramas, primer t {:?}, último t {:?}, en t=1 {} pares; zonas {:?}; construir {:.2} s ({} resoluciones, {} iteraciones LM, {} reintentos, {} sin converger, |g| peor {:.1e}); medir {:.2} s; pista {} KB (f32)\n",
+        "   RESULTADO {name} [{cand}]: fotogramas {} (saltos: {} con {} intermedios {:?}); RMS final a la figura {:.3}%·D, inicial al plano {:.3}%·D; signos {}/{}; pliegues abiertos (<10°) en t=0 {}/{} (peor {:.0}°); desplazamiento máx {:.3}%·D (t={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (t={:.3}, papel ({:.2};{:.2})) p99 máx {:.2}% (t={:.3}) mediana de p99 {:.2}%; TRASPASO pico {} pares (t={:.3}), integral {:.1} pares·t, {:.1}% de fotogramas, primer t {:?}, último t {:?}, en t=1 {} pares; zonas {:?}; construir {:.2} s ({} resoluciones, {} iteraciones LM, {} reintentos, {} sin converger, |g| peor {:.1e}); medir {:.2} s; pista {} KB (f32)\n",
         r.frames,
         st.snaps.len(),
         r.snap_frames,
@@ -922,6 +976,9 @@ fn report_line(name: &str, cand: &str, st: &BuildStats, r: &TrackReport, sim: &S
         100.0 * r.rms_start_flat,
         r.signs.0,
         r.signs.1,
+        r.open0.0,
+        r.open0.1,
+        r.open0.2.to_degrees(),
         100.0 * r.disp_max,
         r.disp_max_t,
         100.0 * r.disp_p99,
@@ -1010,6 +1067,25 @@ fn draw_strip(path: &str, sim: &Sim, fr: &[Frame], ts: &[f64], rep: &TrackReport
 
 fn describe(name: &str, ctx: &Ctx, sim: &Sim, model_ms: f64) -> String {
     let fig_pen = penetrations(&sim.tris, &p3(&sim.fig));
+    // calidad: altura mínima de cada triángulo (en papel y en la figura), en unidades de D
+    let hmin = |x: &dyn Fn(usize) -> V3, t: &[usize; 3]| {
+        let mut h = f64::MAX;
+        for e in 0..3 {
+            let (a, b, c) = (x(t[e]), x(t[(e + 1) % 3]), x(t[(e + 2) % 3]));
+            let l = (b - a).norm();
+            if l > 0.0 {
+                h = h.min((b - a).cross(&(c - a)).norm() / l);
+            }
+        }
+        h
+    };
+    let pap = |i: usize| V3::new(sim.paper[i].x, sim.paper[i].y, 0.0);
+    let fg = |i: usize| sim.fig[i];
+    let hp: Vec<f64> = sim.tris.iter().map(|t| hmin(&pap, t)).collect();
+    let hf: Vec<f64> = sim.tris.iter().map(|t| hmin(&fg, t)).collect();
+    let cnt = |v: &[f64], th: f64| v.iter().filter(|&&h| h < th).count();
+    let qual = format!("   calidad: altura mín en papel {:.1e}·D (< 1e-4: {}, < 1e-3: {}), en la figura {:.1e}·D (< 1e-4: {}, < 1e-3: {})
+", hp.iter().cloned().fold(f64::MAX, f64::min), cnt(&hp, 1e-4), cnt(&hp, 1e-3), hf.iter().cloned().fold(f64::MAX, f64::min), cnt(&hf, 1e-4), cnt(&hf, 1e-3));
     let (smax, sp99, _) = strains_of(sim, &sim.fig, 1e-3);
     let creases = sim.hinges.iter().filter(|h| matches!(h.kind, HKind::Crease(_))).count();
     let flat_max = sim.hinges.iter().filter(|h| h.kind == HKind::Flat).map(|h| h.theta_fig.abs()).fold(0.0, f64::max);
@@ -1027,7 +1103,7 @@ fn describe(name: &str, ctx: &Ctx, sim: &Sim, model_ms: f64) -> String {
         sim.tau,
         ctx.figure_ms,
         model_ms
-    )
+    ) + &qual
 }
 
 fn cur_of(sim: &Sim, x: &[V3], seed: impl Fn(&Hinge) -> f64) -> Vec<f64> {
@@ -1071,6 +1147,7 @@ fn spike_barra() {
                     fr.reverse();
                     (fr, st)
                 }
+                "none" => continue,
                 other => panic!("candidato desconocido {other}"),
             };
             print!("{log}");
@@ -1080,11 +1157,12 @@ fn spike_barra() {
             draw_strip(&format!("{OUT}\\{name}_{cand}{tag}_tira.png"), &sim, &frames, &ts, &rep);
             if std::env::var("SERIE").is_ok() {
                 // serie por fotograma: t, desplazamiento, estirado p99, traspaso
-                let mut s = String::from("k t snap disp%D strainmax% strainp99% pen\n");
+                let mut s = String::from("k t snap disp%D strainmax% strainp99% pen hmin3D\n");
                 for (k, f) in frames.iter().enumerate() {
                     let d = if k == 0 { 0.0 } else { f.x.iter().zip(&frames[k - 1].x).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max) };
                     let (mx, p99, _) = strains_of(&sim, &f.x, 1e-3);
-                    s.push_str(&format!("{k} {:.5} {} {:.4} {:.3} {:.3} {}\n", f.t, f.snap as u8, 100.0 * d, 100.0 * mx, 100.0 * p99, rep.pen_per_frame[k].len()));
+                    let hm = sim.tris.iter().map(|t| { let mut h = f64::MAX; for e in 0..3 { let (a, b, c) = (f.x[t[e]], f.x[t[(e + 1) % 3]], f.x[t[(e + 2) % 3]]); let l = (b - a).norm(); if l > 0.0 { h = h.min((b - a).cross(&(c - a)).norm() / l); } } h }).fold(f64::MAX, f64::min);
+                    s.push_str(&format!("{k} {:.5} {} {:.4} {:.3} {:.3} {} {:.2e}\n", f.t, f.snap as u8, 100.0 * d, 100.0 * mx, 100.0 * p99, rep.pen_per_frame[k].len(), hm));
                 }
                 std::fs::write(format!("{OUT}\\{name}_{cand}{tag}_serie.txt"), s).ok();
             }
