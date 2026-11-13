@@ -911,7 +911,7 @@ fn strain_stats(edges: &[(usize, usize, f64)], x: &[Point3<f64>], min_len: f64) 
     if v.is_empty() {
         return (0.0, 0.0, 0.0);
     }
-    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v.sort_by(|a, b| a.total_cmp(b));
     let p99 = v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)];
     let frac = v.iter().filter(|&&s| s > 0.005).count() as f64 / v.len() as f64;
     (*v.last().unwrap(), p99, frac)
@@ -1003,6 +1003,11 @@ fn classify(th: &Thick, n: [usize; 4]) -> usize {
 }
 
 fn report(name: &str, ctx: &Ctx, th: &Thick, g: &Gate, c: f64, log: &mut String) {
+    let nan = th.x.iter().filter(|p| !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())).count();
+    if nan > 0 {
+        log.push_str(&format!("   AVISO: {nan} nodos con posición NO finita (se cuentan como estirado NaN)
+"));
+    }
     let mut cls = [0usize; 4];
     for ct in &g.close_pairs {
         cls[classify(th, ct.nodes)] += 1;
