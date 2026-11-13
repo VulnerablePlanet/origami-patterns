@@ -307,3 +307,35 @@ fn la_unica_conversion_lleva_t0_al_papel() {
         + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
     assert!((det - 1.0).abs() < 1e-9);
 }
+
+/// MEDIDO (perfil de test, motor optimizado): waterbomb 5 = 21.986 unidades, 8,6-10,3 s,
+/// pista completa con estirado p99 en vuelo de 2,57 % (el de la propia figura). Es lento para
+/// el CI: se mide a mano.
+#[test]
+#[ignore = "lento (~10 s): waterbomb 5 completo"]
+fn el_waterbomb_5_da_pista_completa() {
+    let (convex, fig) = figure_of(&waterbomb(5));
+    let (track, secs) = run_track(&convex, &fig, None);
+    assert_complete("waterbomb_5", &track, &fig);
+    assert!(track.metrics.work_units < engine::fold_track::DEFAULT_WORK_CAP, "{secs}");
+}
+
+/// Corpus local (no va al repo): GenericMan16 y Bookman se rinden como la grulla.
+#[test]
+#[ignore = "corpus local: lee los FOLD de ORIGAMI_FOLD_DIR"]
+fn genericman16_y_bookman_se_rinden_dentro_del_presupuesto() {
+    let dir = std::env::var("ORIGAMI_FOLD_DIR")
+        .unwrap_or_else(|_| r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0".to_string());
+    for name in ["genericman16", "bookman"] {
+        let Ok(text) = std::fs::read_to_string(format!("{dir}/{name}.fold")) else {
+            eprintln!("SALTADO: no existe {name}.fold en {dir}");
+            continue;
+        };
+        let cp = formats::fold::from_fold(&text).unwrap().cp;
+        let (convex, fig) = figure_of(&cp);
+        let (track, secs) = run_track(&convex, &fig, None);
+        println!("{name}: {secs:.1} s {:?} {:?}", track.status, track.metrics.work_units);
+        assert!(matches!(track.status, TrackStatus::Unavailable { .. }), "{name}");
+        assert!(track.metrics.work_units <= track.metrics.work_cap, "{name}");
+    }
+}
