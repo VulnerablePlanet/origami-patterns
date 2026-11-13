@@ -1,0 +1,736 @@
+//! Apariencia del plegado 3D (cambio `color-y-sombreado-3d`): modos de color y sombreado del
+//! papel, SEPARADOS del modelo.
+//!
+//! Principio rector del documento de investigación: «los colores explican el origami; no
+//! sustituyen su geometría». Por eso:
+//!
+//! * [`RenderAppearance`] es un recurso de la APP (no de la sesión, no del documento): cambiarlo
+//!   no marca nada como modificado y no viaja dentro del `.origami`. Vive en memoria; persistirlo
+//!   como preferencia de la app queda pendiente.
+//! * Todo lo de este módulo es PURO (sin ECS ni assets): del modelo (posiciones, normales,
+//!   `face_flipped`, pila de capas) a colores. Los sistemas de Bevy que lo pintan viven en
+//!   [`crate::appearance_render`].
+//! * Cada modo se etiqueta como FÍSICO o ILUSTRATIVO ([`ViewMode::kind`]) y los colores jamás se
+//!   usan para deducir el orden de las capas: el conteo de capas sale de la GEOMETRÍA.
+//!
+//! # Cómo se da un color distinto a cada lado del papel
+//!
+//! `StandardMaterial` tiene un solo `base_color`. En vez de un shader propio (no verificable en
+//! WebGL2 sin pantalla) cada superficie se pinta con DOS entidades que comparten posiciones: una
+//! con `cull_mode = Back` (enseña el lado hacia el que apunta la normal, el que da el devanado
+//! antihorario) y otra con `cull_mode = Front` (enseña el lado opuesto). Cada una lleva sus
+//! colores por vértice. La GPU decide qué lado ve la cámara — jamás el índice de la cara.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use bevy::prelude::{Color, Resource, Vec3};
+use figure_protocol::FigureMesh;
+
+use crate::final_figure_mesh::{node_render_position, LayerMode};
+
+/// Color propuesto para el anverso (guía §4.1: paleta propuesta, no un estándar).
+pub const FRONT_COLOR: [u8; 3] = [0xE8, 0xDC, 0xC7];
+/// Color propuesto para el reverso.
+pub const BACK_COLOR: [u8; 3] = [0x6B, 0x8B, 0xA4];
+/// Base neutra del modo «Orientación» (no distingue lados: eso es el otro modo).
+pub const NEUTRAL_COLOR: [u8; 3] = [0xD4, 0xD4, 0xD4];
+/// Luz ambiente inicial del modelo de Lambert (guía §4.2).
+pub const AMBIENT: f32 = 0.35;
+/// Luz difusa inicial.
+pub const DIFFUSE: f32 = 0.65;
+/// Opacidad por capa inicial de `overlay-alpha` (guía §10.2).
+pub const ALPHA_PER_LAYER: f32 = 0.20;
+/// Posición de la luz clave (la MISMA con la que `app::setup` coloca la `DirectionalLight`).
+pub const LIGHT_POSITION: Vec3 = Vec3::new(4.0, 8.0, 4.0);
+
+/// Dirección HACIA la luz, unitaria.
+pub fn light_direction() -> Vec3 {
+    LIGHT_POSITION.normalize()
+}
+
+/// Cómo se pinta el papel en 3D.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    /// El material de siempre (PBR con las luces de la escena).
+    #[default]
+    Natural,
+    /// Dos tonos: anverso y reverso del papel.
+    FrontBack,
+    /// Luz difusa según la normal de cada cara (facetado).
+    FaceOrientation,
+    /// Mapa de densidad: cuántas capas hay en cada región (solo con la figura final).
+    LayerDensity,
+    /// Gris de transparencia acumulada por capas (solo con la figura final).
+    LayerAlpha,
+}
+
+/// Qué clase de afirmación hace un modo (guía §12.3: «los modos se etiquetan»).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeKind {
+    /// Refleja la geometría tal cual.
+    Physical,
+    /// Es una convención de dibujo: ayuda a leer, no mide.
+    Illustrative,
+}
+
+impl ViewMode {
+    /// Todos los modos, en el orden del selector.
+    pub const ALL: [ViewMode; 5] = [
+        ViewMode::Natural,
+        ViewMode::FrontBack,
+        ViewMode::FaceOrientation,
+        ViewMode::LayerDensity,
+        ViewMode::LayerAlpha,
+    ];
+
+    /// Nombre en el selector.
+    pub fn label(self) -> &'static str {
+        match self {
+            ViewMode::Natural => "Papel natural",
+            ViewMode::FrontBack => "Anverso / reverso",
+            ViewMode::FaceOrientation => "Orientación de las caras",
+            ViewMode::LayerDensity => "Densidad de capas",
+            ViewMode::LayerAlpha => "Capas por transparencia",
+        }
+    }
+
+    /// Una línea que explica qué enseña.
+    pub fn explanation(self) -> &'static str {
+        match self {
+            ViewMode::Natural => "El material de siempre, con las luces de la escena.",
+            ViewMode::FrontBack => {
+                "Dos tonos: el lado que ves es el anverso o el reverso del papel, según hacia \
+                 dónde mire cada cara."
+            }
+            ViewMode::FaceOrientation => {
+                "Cada cara se ilumina según su normal (luz difusa): lee el relieve como un \
+                 diagrama facetado."
+            }
+            ViewMode::LayerDensity => {
+                "Color por número de capas de papel en cada región. Indica cuántas capas hay, no \
+                 cuál está encima."
+            }
+            ViewMode::LayerAlpha => {
+                "Gris que resulta de apilar n capas translúcidas sobre blanco. Indica cuántas \
+                 capas hay, no cuál está encima."
+            }
+        }
+    }
+
+    /// Físico o ilustrativo.
+    pub fn kind(self) -> ModeKind {
+        match self {
+            ViewMode::Natural | ViewMode::FrontBack | ViewMode::LayerDensity => ModeKind::Physical,
+            ViewMode::FaceOrientation | ViewMode::LayerAlpha => ModeKind::Illustrative,
+        }
+    }
+
+    /// Si necesita la figura final (la única malla que trae las capas).
+    pub fn needs_figure(self) -> bool {
+        matches!(self, ViewMode::LayerDensity | ViewMode::LayerAlpha)
+    }
+}
+
+/// Los ajustes de apariencia. Recurso de la APP: no es del documento ni de la sesión.
+#[derive(Resource, Debug, Clone, PartialEq)]
+pub struct RenderAppearance {
+    pub mode: ViewMode,
+    pub front_color: [u8; 3],
+    pub back_color: [u8; 3],
+    /// En «Anverso / reverso»: aplicar también la luz difusa para que se lea el relieve.
+    pub shade_front_back: bool,
+    pub ambient: f32,
+    pub diffuse: f32,
+    pub alpha_per_layer: f32,
+}
+
+impl Default for RenderAppearance {
+    fn default() -> Self {
+        Self {
+            mode: ViewMode::default(),
+            front_color: FRONT_COLOR,
+            back_color: BACK_COLOR,
+            shade_front_back: true,
+            ambient: AMBIENT,
+            diffuse: DIFFUSE,
+            alpha_per_layer: ALPHA_PER_LAYER,
+        }
+    }
+}
+
+impl RenderAppearance {
+    /// Por qué `mode` no se puede usar ahora (`None` = disponible).
+    pub fn unavailable_reason(mode: ViewMode, figure_displayed: bool) -> Option<&'static str> {
+        if mode.needs_figure() && !figure_displayed {
+            Some(
+                "Necesita la figura final: activa «Ver la figura final». El plegado animado no \
+                 sabe cuántas capas hay en cada región.",
+            )
+        } else {
+            None
+        }
+    }
+
+    /// El modo que de verdad se pinta: si el elegido no está disponible, el natural (la elección
+    /// del usuario se conserva, pero no se pinta nada engañoso).
+    pub fn effective_mode(&self, figure_displayed: bool) -> ViewMode {
+        if Self::unavailable_reason(self.mode, figure_displayed).is_some() {
+            ViewMode::Natural
+        } else {
+            self.mode
+        }
+    }
+}
+
+/// Intensidad de Lambert, `clamp(ambiente + difuso · max(0, n·l), 0, 1)` (guía §4.2). Depende de
+/// la NORMAL, nunca del índice de la cara.
+pub fn lambert(normal: Vec3, light: Vec3, ambient: f32, diffuse: f32) -> f32 {
+    (ambient + diffuse * normal.dot(light).max(0.0)).clamp(0.0, 1.0)
+}
+
+/// Gris (0..=255) de `layers` capas negras de opacidad `alpha` sobre blanco:
+/// `round(255 · (1 − α)^n)` (guía §5.1). `alpha` se acota a [0, 1].
+pub fn gray_for_layers(layers: u32, alpha: f32) -> u8 {
+    let a = f64::from(alpha.clamp(0.0, 1.0));
+    let n = i32::try_from(layers).unwrap_or(i32::MAX);
+    (255.0 * (1.0 - a).powi(n)).round() as u8
+}
+
+/// Escala secuencial de la densidad: 1 capa = claro, `max` capas = oscuro (luminancia siempre
+/// decreciente). `layers` se acota a [1, max].
+pub fn density_color(layers: u32, max: u32) -> [u8; 3] {
+    const STOPS: [[f32; 3]; 3] = [[255.0, 242.0, 178.0], [228.0, 87.0, 46.0], [46.0, 26.0, 71.0]];
+    let t = if max <= 1 { 0.0 } else { (layers.clamp(1, max) - 1) as f32 / (max - 1) as f32 };
+    let (a, b, u) =
+        if t < 0.5 { (STOPS[0], STOPS[1], t * 2.0) } else { (STOPS[1], STOPS[2], (t - 0.5) * 2.0) };
+    let mix = |i: usize| (a[i] + (b[i] - a[i]) * u).round() as u8;
+    [mix(0), mix(1), mix(2)]
+}
+
+/// Color de vértice (lineal, como espera Bevy) de un tono sRGB multiplicado por `intensity`.
+pub fn vertex_color(srgb: [u8; 3], intensity: f32) -> [f32; 4] {
+    let lin = Color::srgb_u8(srgb[0], srgb[1], srgb[2]).to_linear();
+    [lin.red * intensity, lin.green * intensity, lin.blue * intensity, 1.0]
+}
+
+/// Los dos colores de una cara: `[0]` para el lado que enseña la superficie de culling
+/// `Back` (el de la normal `n`), `[1]` para el opuesto (`-n`).
+///
+/// `flipped`: la cara está boca abajo en el estado plano (el reverso del papel es el que
+/// mira hacia donde apunta `n`). `layers`/`max_layers`: capas de su región (solo los modos de
+/// capas los miran).
+pub fn face_colors(
+    app: &RenderAppearance,
+    mode: ViewMode,
+    normal: Vec3,
+    flipped: bool,
+    layers: u32,
+    max_layers: u32,
+) -> [[f32; 4]; 2] {
+    let light = light_direction();
+    let lit = |n: Vec3| lambert(n, light, app.ambient, app.diffuse);
+    match mode {
+        ViewMode::Natural => [[1.0; 4]; 2],
+        ViewMode::FrontBack => {
+            let (toward_n, away) = if flipped {
+                (app.back_color, app.front_color)
+            } else {
+                (app.front_color, app.back_color)
+            };
+            let (k0, k1) =
+                if app.shade_front_back { (lit(normal), lit(-normal)) } else { (1.0, 1.0) };
+            [vertex_color(toward_n, k0), vertex_color(away, k1)]
+        }
+        ViewMode::FaceOrientation => {
+            [vertex_color(NEUTRAL_COLOR, lit(normal)), vertex_color(NEUTRAL_COLOR, lit(-normal))]
+        }
+        ViewMode::LayerDensity => {
+            let c = vertex_color(density_color(layers, max_layers), 1.0);
+            [c, c]
+        }
+        ViewMode::LayerAlpha => {
+            let g = gray_for_layers(layers, app.alpha_per_layer);
+            let c = vertex_color([g, g, g], 1.0);
+            [c, c]
+        }
+    }
+}
+
+/// Buffers de las dos superficies de un mismo papel (sombreado plano: tres vértices por
+/// triángulo). Posiciones, normales e índices son comunes; los colores se reparten por lado.
+#[derive(Debug, Default, PartialEq)]
+pub struct SideBuffers {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
+    /// Colores de la superficie `Back`-culled (lado de la normal).
+    pub colors_toward: Vec<[f32; 4]>,
+    /// Colores de la superficie `Front`-culled (lado opuesto).
+    pub colors_away: Vec<[f32; 4]>,
+}
+
+/// Buffers del papel animado a partir de la malla que ya escriben el modelo rígido y la física
+/// (posiciones y normales por vértice, tres seguidos por triángulo). El devanado de cada triángulo
+/// es el de la cara del patrón (antihorario visto desde el anverso), así que no hay `flipped`.
+pub fn paper_side_buffers(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    app: &RenderAppearance,
+    mode: ViewMode,
+) -> SideBuffers {
+    let mut out = SideBuffers::default();
+    for (tri, (p, n)) in positions.chunks_exact(3).zip(normals.chunks_exact(3)).enumerate() {
+        let normal = Vec3::from(n[0]);
+        let [toward, away] = face_colors(app, mode, normal, false, 1, 1);
+        for i in 0..3 {
+            out.indices.push((tri * 3 + i) as u32);
+            out.positions.push(p[i]);
+            out.normals.push(n[i]);
+            out.colors_toward.push(toward);
+            out.colors_away.push(away);
+        }
+    }
+    out
+}
+
+/// Capas de papel en la región de cada triángulo de `mesh` (alineado con `mesh.triangles`).
+///
+/// El motor triangula CADA celda una sola vez y replica esa triangulación en todas las capas de
+/// su pila (`flat_figure::zfield`), así que los triángulos con la misma terna de PUNTOS son la
+/// pila de una región. Se cuentan CARAS distintas — no triángulos —, de modo que una cara
+/// subdividida en la malla cuenta una vez. Es un dato geométrico: no dice qué capa está encima.
+pub fn layer_counts(mesh: &FigureMesh) -> Vec<u32> {
+    let key_of = |tri: &[u32; 4]| -> Option<[u32; 3]> {
+        let mut k = [0_u32; 3];
+        for (slot, &n) in k.iter_mut().zip(&tri[1..]) {
+            *slot = mesh.nodes.get(n as usize)?[0];
+        }
+        k.sort_unstable();
+        Some(k)
+    };
+    let mut stacks: BTreeMap<[u32; 3], BTreeSet<u32>> = BTreeMap::new();
+    for tri in &mesh.triangles {
+        if let Some(k) = key_of(tri) {
+            stacks.entry(k).or_default().insert(tri[0]);
+        }
+    }
+    mesh.triangles
+        .iter()
+        .map(|tri| {
+            key_of(tri).and_then(|k| stacks.get(&k)).map_or(1, |faces| faces.len().max(1) as u32)
+        })
+        .collect()
+}
+
+/// Buffers de la figura final con los colores de `mode`, y el máximo real de capas. Un triángulo
+/// con un nodo fuera de rango se OMITE (la malla viene de un cable).
+pub fn figure_side_buffers(
+    mesh: &FigureMesh,
+    layer_mode: LayerMode,
+    app: &RenderAppearance,
+    mode: ViewMode,
+) -> (SideBuffers, u32) {
+    let counts = layer_counts(mesh);
+    let max_layers = counts.iter().copied().max().unwrap_or(1);
+    let mut out = SideBuffers::default();
+    for (tri, &layers) in mesh.triangles.iter().zip(&counts) {
+        let corners = [tri[1], tri[2], tri[3]];
+        let Some(p) = corners
+            .map(|n| node_render_position(mesh, n, layer_mode))
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
+        let flipped = mesh.face_flipped.get(tri[0] as usize).copied().unwrap_or(false);
+        let [toward, away] = face_colors(app, mode, normal, flipped, layers, max_layers);
+        for pos in &p {
+            out.indices.push(out.positions.len() as u32);
+            out.positions.push(pos.to_array());
+            out.normals.push(normal.to_array());
+            out.colors_toward.push(toward);
+            out.colors_away.push(away);
+        }
+    }
+    (out, max_layers)
+}
+
+/// Una muestra de la leyenda: color (sRGB) y texto con unidades.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegendEntry {
+    pub color: [u8; 3],
+    pub label: String,
+}
+
+/// «1 capa» / «n capas».
+fn layers_label(n: u32) -> String {
+    if n == 1 {
+        "1 capa".to_owned()
+    } else {
+        format!("{n} capas")
+    }
+}
+
+/// Color sRGB que se ve al pintar `srgb` con intensidad `k` (sin mapa de tonos).
+fn shaded_srgb(srgb: [u8; 3], k: f32) -> [u8; 3] {
+    let [r, g, b, _] = vertex_color(srgb, k);
+    use bevy::color::ColorToPacked;
+    bevy::color::Srgba::from(bevy::color::LinearRgba::new(r, g, b, 1.0)).to_u8_array_no_alpha()
+}
+
+/// La leyenda de `mode`, con los MISMOS colores que se pintan. En los modos de capas, `max_layers`
+/// es el máximo real de la figura (sin él no hay leyenda: no se inventa una escala).
+pub fn legend(app: &RenderAppearance, mode: ViewMode, max_layers: Option<u32>) -> Vec<LegendEntry> {
+    let entry = |color, label: String| LegendEntry { color, label };
+    match mode {
+        ViewMode::Natural => Vec::new(),
+        ViewMode::FrontBack => vec![
+            entry(app.front_color, "Anverso".to_owned()),
+            entry(app.back_color, "Reverso".to_owned()),
+        ],
+        ViewMode::FaceOrientation => [0.0_f32, 1.0 / 3.0, 2.0 / 3.0, 1.0]
+            .into_iter()
+            .map(|t| {
+                let k = (app.ambient + app.diffuse * t).clamp(0.0, 1.0);
+                let label = match t {
+                    0.0 => format!("Sin luz directa: {:.0} %", k * 100.0),
+                    1.0 => format!("De cara a la luz: {:.0} %", k * 100.0),
+                    _ => format!("{:.0} %", k * 100.0),
+                };
+                entry(shaded_srgb(NEUTRAL_COLOR, k), label)
+            })
+            .collect(),
+        ViewMode::LayerDensity => {
+            let Some(max) = max_layers else { return Vec::new() };
+            let steps: Vec<u32> = if max <= 8 {
+                (1..=max).collect()
+            } else {
+                let mut v: Vec<u32> = (0..8).map(|i| 1 + (max - 1) * i / 7).collect();
+                v.dedup();
+                v
+            };
+            steps.into_iter().map(|n| entry(density_color(n, max), layers_label(n))).collect()
+        }
+        ViewMode::LayerAlpha => {
+            let Some(max) = max_layers else { return Vec::new() };
+            (1..=max.min(6))
+                .map(|n| {
+                    let g = gray_for_layers(n, app.alpha_per_layer);
+                    entry([g, g, g], format!("{} → #{g:02X}{g:02X}{g:02X}", layers_label(n)))
+                })
+                .collect()
+        }
+    }
+}
+
+/// Trozos de una línea discontinua de `a` a `b`: `dash` de longitud trazada y `gap` en blanco,
+/// empezando y terminando con trazo (accesibilidad: el valle se distingue sin depender del
+/// color, guía §3.4).
+pub fn dash_segments(a: Vec3, b: Vec3, dash: f32, gap: f32) -> Vec<(Vec3, Vec3)> {
+    let len = a.distance(b);
+    if !(len.is_finite() && dash > 0.0 && gap >= 0.0) || len <= dash {
+        return vec![(a, b)];
+    }
+    let dir = (b - a) / len;
+    let mut out = Vec::new();
+    let mut t = 0.0;
+    while t < len {
+        let end = (t + dash).min(len);
+        out.push((a + dir * t, a + dir * end));
+        t = end + gap;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor_core::generators;
+    use figure_protocol::{run_job, FigureRequest, FigureVerdict, MeshStats, PROTOCOL};
+
+    fn lin(c: [u8; 3]) -> [f32; 4] {
+        vertex_color(c, 1.0)
+    }
+
+    /// Igualdad de colores con la tolerancia del redondeo de f32.
+    fn close(a: [f32; 4], b: [f32; 4]) {
+        for i in 0..4 {
+            assert!((a[i] - b[i]).abs() < 1e-5, "{a:?} != {b:?}");
+        }
+    }
+
+    /// Una figura a mano: cada triángulo `(cara, punto, punto, punto)` a la altura k dada.
+    /// Los nodos son `(punto, k)` con `k` = cara, así que dos caras sobre los mismos puntos son
+    /// dos capas.
+    fn stacked(tris: &[(u32, [u32; 3])], flipped: Vec<bool>) -> FigureMesh {
+        let mut nodes = Vec::new();
+        let mut triangles = Vec::new();
+        for &(face, pts) in tris {
+            let mut ids = [0_u32; 3];
+            for (slot, p) in ids.iter_mut().zip(pts) {
+                *slot = nodes.len() as u32;
+                nodes.push([p, face]);
+            }
+            triangles.push([face, ids[0], ids[1], ids[2]]);
+        }
+        FigureMesh {
+            thickness: 0.1,
+            points: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            nodes,
+            triangles,
+            face_flipped: flipped,
+            notes: vec![],
+            stats: MeshStats::default(),
+            bar_strain: None,
+        }
+    }
+
+    fn real_figure(doc: editor_core::document::EditorDocument) -> FigureMesh {
+        let cp = doc.to_crease_pattern().unwrap();
+        let req = FigureRequest { protocol: PROTOCOL, job: 1, cp, work_cap: None, thickness: None };
+        match run_job(&req, |_, _| {}, || true).unwrap().verdict {
+            FigureVerdict::Figure(m) => *m,
+            other => panic!("debe dar figura: {other:?}"),
+        }
+    }
+
+    /// GARANTIZA (C11): la intensidad depende SOLO de la normal: de cara a la luz vale
+    /// ambiente + difuso (1.0), de espaldas vale el ambiente, y es monótona entre medias.
+    #[test]
+    fn lambert_depends_on_the_normal_only() {
+        let l = light_direction();
+        assert!((lambert(l, l, AMBIENT, DIFFUSE) - 1.0).abs() < 1e-6);
+        assert!((lambert(-l, l, AMBIENT, DIFFUSE) - AMBIENT).abs() < 1e-6);
+        let perp = l.any_orthonormal_vector();
+        assert!((lambert(perp, l, AMBIENT, DIFFUSE) - AMBIENT).abs() < 1e-6);
+        let tilted = (l + perp).normalize();
+        let k = lambert(tilted, l, AMBIENT, DIFFUSE);
+        assert!(k > AMBIENT && k < 1.0, "k = {k}");
+        // Y se acota a [0, 1] aunque los parámetros se pasen de rosca.
+        assert_eq!(lambert(l, l, 0.9, 0.9), 1.0);
+    }
+
+    /// GARANTIZA (C05, guía §5.1): la tabla de grises con α = 0,20 y la cota de α.
+    #[test]
+    fn gray_for_layers_matches_the_guide_table() {
+        let got: Vec<u8> = (0..=5).map(|n| gray_for_layers(n, 0.20)).collect();
+        assert_eq!(got, vec![255, 204, 163, 131, 104, 84]);
+        assert_eq!(gray_for_layers(3, 0.0), 255);
+        assert_eq!(gray_for_layers(1, 1.0), 0);
+        assert_eq!(gray_for_layers(2, 7.0), 0, "alfa fuera de rango se acota");
+    }
+
+    /// GARANTIZA: la escala de densidad es monótona (más capas = más oscuro) y llega a sus
+    /// extremos; con un solo nivel no divide por cero.
+    #[test]
+    fn density_scale_darkens_monotonically() {
+        let luma = |c: [u8; 3]| u32::from(c[0]) * 3 + u32::from(c[1]) * 6 + u32::from(c[2]);
+        let max = 9;
+        let mut last = u32::MAX;
+        for n in 1..=max {
+            let l = luma(density_color(n, max));
+            assert!(l < last, "n = {n}: la luminancia debe bajar");
+            last = l;
+        }
+        assert_eq!(density_color(1, max), [255, 242, 178]);
+        assert_eq!(density_color(max, max), [46, 26, 71]);
+        assert_eq!(density_color(1, 1), [255, 242, 178]);
+        assert_eq!(density_color(99, max), density_color(max, max), "se acota al máximo");
+    }
+
+    /// GARANTIZA (C10): el color del lado depende de la orientación REAL: invertir la normal
+    /// intercambia los lados, y `flipped` intercambia anverso y reverso. Sin sombreado, el color
+    /// es EXACTAMENTE el de la paleta.
+    #[test]
+    fn front_back_follows_orientation_not_index() {
+        let app = RenderAppearance { shade_front_back: false, ..RenderAppearance::default() };
+        let up = Vec3::Y;
+        let a = face_colors(&app, ViewMode::FrontBack, up, false, 1, 1);
+        assert_eq!(a[0], lin(FRONT_COLOR), "el lado de la normal es el anverso");
+        assert_eq!(a[1], lin(BACK_COLOR));
+        let b = face_colors(&app, ViewMode::FrontBack, up, true, 1, 1);
+        assert_eq!(b[0], lin(BACK_COLOR), "una cara boca abajo enseña el reverso hacia arriba");
+        assert_eq!(b[1], lin(FRONT_COLOR));
+        // La misma cara con la normal invertida: los lados se intercambian.
+        let c = face_colors(&app, ViewMode::FrontBack, -up, true, 1, 1);
+        assert_eq!(c, b, "sin sombreado la normal no cambia el color de cada lado");
+    }
+
+    /// GARANTIZA: con sombreado, el lado `n` se ilumina con `n` y el opuesto con `-n`.
+    #[test]
+    fn the_opposite_side_is_lit_with_the_opposite_normal() {
+        let app = RenderAppearance::default();
+        let l = light_direction();
+        let [toward, away] = face_colors(&app, ViewMode::FrontBack, l, false, 1, 1);
+        close(toward, vertex_color(FRONT_COLOR, 1.0));
+        close(away, vertex_color(BACK_COLOR, AMBIENT));
+        let [t2, a2] = face_colors(&app, ViewMode::FaceOrientation, l, false, 1, 1);
+        close(t2, vertex_color(NEUTRAL_COLOR, 1.0));
+        close(a2, vertex_color(NEUTRAL_COLOR, AMBIENT));
+    }
+
+    /// GARANTIZA: los modos de capas colorean igual los dos lados, con la escala de su leyenda.
+    #[test]
+    fn layer_modes_paint_both_sides_alike() {
+        let app = RenderAppearance::default();
+        let d = face_colors(&app, ViewMode::LayerDensity, Vec3::Y, false, 3, 6);
+        assert_eq!(d[0], d[1]);
+        assert_eq!(d[0], lin(density_color(3, 6)));
+        let a = face_colors(&app, ViewMode::LayerAlpha, Vec3::Y, true, 3, 6);
+        assert_eq!(a[0], a[1]);
+        assert_eq!(a[0], lin([131, 131, 131]));
+    }
+
+    /// GARANTIZA (C06): una cara subdividida en dos triángulos cuenta UNA capa, y dos caras
+    /// apiladas sobre los mismos puntos cuentan dos. Los grises del color no intervienen.
+    #[test]
+    fn counts_material_faces_not_mesh_triangles() {
+        // Cara 0 partida en dos triángulos de la misma región; cara 1 apilada solo sobre el primero.
+        let m = stacked(&[(0, [0, 1, 2]), (0, [1, 3, 2]), (1, [0, 1, 2])], vec![false, false]);
+        assert_eq!(layer_counts(&m), vec![2, 1, 2]);
+        // La terna en otro orden es la misma región.
+        let m = stacked(&[(0, [0, 1, 2]), (1, [2, 0, 1])], vec![false, false]);
+        assert_eq!(layer_counts(&m), vec![2, 2]);
+    }
+
+    /// GARANTIZA: sobre una figura REAL el máximo de capas por región es el `max_stack` que
+    /// calculó el motor, en dos patrones distintos (la prueba de que la derivación es fiel).
+    #[test]
+    fn max_layers_equals_the_engine_max_stack() {
+        for doc in [
+            generators::waterbomb(3, 1.0).unwrap(),
+            generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap(),
+        ] {
+            let m = real_figure(doc);
+            let counts = layer_counts(&m);
+            assert_eq!(counts.len(), m.triangles.len());
+            let max = counts.iter().copied().max().unwrap();
+            assert_eq!(max, m.stats.max_stack, "max_stack del motor");
+            assert!(max >= 2, "un plegado plano apila");
+        }
+    }
+
+    /// GARANTIZA: en la figura, `face_flipped` cambia qué color mira hacia arriba, y el modo de
+    /// capas informa el máximo real.
+    #[test]
+    fn figure_buffers_use_the_flip_of_each_face() {
+        let app = RenderAppearance { shade_front_back: false, ..RenderAppearance::default() };
+        let m = stacked(&[(0, [0, 1, 2]), (1, [0, 1, 2])], vec![false, true]);
+        let (b, max) = figure_side_buffers(&m, LayerMode::RealThickness, &app, ViewMode::FrontBack);
+        assert_eq!(max, 2);
+        assert_eq!(b.positions.len(), 6);
+        assert_eq!(b.indices, vec![0, 1, 2, 3, 4, 5]);
+        assert_eq!(b.colors_toward[0], lin(FRONT_COLOR));
+        assert_eq!(b.colors_away[0], lin(BACK_COLOR));
+        assert_eq!(b.colors_toward[3], lin(BACK_COLOR), "la cara 1 está boca abajo");
+        assert_eq!(b.colors_away[3], lin(FRONT_COLOR));
+    }
+
+    /// GARANTIZA: un triángulo con un nodo fuera de rango se omite sin entrar en pánico y deja
+    /// los buffers alineados.
+    #[test]
+    fn figure_buffers_skip_out_of_range_triangles() {
+        let mut m = stacked(&[(0, [0, 1, 2])], vec![false]);
+        m.triangles.push([0, 0, 1, 99]);
+        let (b, _) = figure_side_buffers(
+            &m,
+            LayerMode::RealThickness,
+            &RenderAppearance::default(),
+            ViewMode::FaceOrientation,
+        );
+        assert_eq!(b.positions.len(), 3);
+        assert_eq!(b.colors_toward.len(), 3);
+        assert_eq!(b.colors_away.len(), 3);
+    }
+
+    /// GARANTIZA (C11): el papel animado reparte colores por la normal de su triángulo.
+    #[test]
+    fn paper_buffers_shade_each_triangle_by_its_normal() {
+        let app = RenderAppearance::default();
+        let l = light_direction();
+        let pos = vec![[0.0; 3]; 6];
+        let mut normals = vec![l.to_array(); 3];
+        normals.extend(vec![(-l).to_array(); 3]);
+        let b = paper_side_buffers(&pos, &normals, &app, ViewMode::FaceOrientation);
+        close(b.colors_toward[0], vertex_color(NEUTRAL_COLOR, 1.0));
+        close(b.colors_toward[3], vertex_color(NEUTRAL_COLOR, AMBIENT));
+        assert_eq!(b.colors_away.len(), 6);
+    }
+
+    /// GARANTIZA (C12): cambiar la apariencia no toca nada del modelo, y un modo que pide la
+    /// figura cae a «natural» sin ella (pero el usuario lo conserva elegido).
+    #[test]
+    fn availability_and_fallback() {
+        let app = RenderAppearance { mode: ViewMode::LayerDensity, ..RenderAppearance::default() };
+        assert!(RenderAppearance::unavailable_reason(ViewMode::LayerDensity, false).is_some());
+        assert!(RenderAppearance::unavailable_reason(ViewMode::LayerDensity, true).is_none());
+        assert!(RenderAppearance::unavailable_reason(ViewMode::FrontBack, false).is_none());
+        assert_eq!(app.effective_mode(false), ViewMode::Natural);
+        assert_eq!(app.effective_mode(true), ViewMode::LayerDensity);
+        assert_eq!(app.mode, ViewMode::LayerDensity, "la elección se conserva");
+    }
+
+    /// GARANTIZA: la leyenda enseña los MISMOS colores que se pintan, con unidades «capas» y el
+    /// máximo real; sin máximo (figura aún sin calcular) no inventa escala.
+    #[test]
+    fn the_legend_matches_what_is_painted() {
+        let app = RenderAppearance::default();
+        assert!(legend(&app, ViewMode::Natural, None).is_empty());
+        let fb = legend(&app, ViewMode::FrontBack, None);
+        assert_eq!(fb.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Anverso", "Reverso"]);
+        assert_eq!((fb[0].color, fb[1].color), (FRONT_COLOR, BACK_COLOR));
+
+        assert!(legend(&app, ViewMode::LayerDensity, None).is_empty());
+        let d = legend(&app, ViewMode::LayerDensity, Some(4));
+        assert_eq!(d.len(), 4);
+        assert_eq!(d[0].label, "1 capa");
+        assert_eq!(d[3].label, "4 capas");
+        assert_eq!(d[3].color, density_color(4, 4));
+        let big = legend(&app, ViewMode::LayerDensity, Some(40));
+        assert_eq!(big.len(), 8, "se cuantiza a 8 muestras");
+        assert_eq!(big.last().unwrap().label, "40 capas", "el máximo real siempre aparece");
+
+        let a = legend(&app, ViewMode::LayerAlpha, Some(9));
+        assert_eq!(a.len(), 6);
+        assert_eq!(a[2].label, "3 capas → #838383");
+        assert_eq!(a[2].color, [131, 131, 131]);
+
+        let o = legend(&app, ViewMode::FaceOrientation, None);
+        assert_eq!(o.len(), 4);
+        assert!(o[0].color[0] < o[3].color[0], "de la sombra a la luz");
+        assert_eq!(o[3].color, NEUTRAL_COLOR, "ambiente + difuso = 1 reproduce la base");
+    }
+
+    /// GARANTIZA: cada modo declara si es físico o ilustrativo y todos tienen texto.
+    #[test]
+    fn every_mode_is_labelled() {
+        for m in ViewMode::ALL {
+            assert!(!m.label().is_empty() && !m.explanation().is_empty());
+        }
+        assert_eq!(ViewMode::FrontBack.kind(), ModeKind::Physical);
+        assert_eq!(ViewMode::FaceOrientation.kind(), ModeKind::Illustrative);
+        assert_eq!(ViewMode::LayerAlpha.kind(), ModeKind::Illustrative);
+    }
+
+    /// GARANTIZA: los trozos del trazo discontinuo cubren la línea, caben en ella y alternan.
+    #[test]
+    fn dashes_stay_on_the_line_and_alternate() {
+        let a = Vec3::ZERO;
+        let b = Vec3::new(1.0, 0.0, 0.0);
+        let segs = dash_segments(a, b, 0.1, 0.05);
+        assert!(segs.len() > 3);
+        assert_eq!(segs[0].0, a);
+        assert!((segs.last().unwrap().1 - b).length() < 1e-6, "termina en b");
+        for w in segs.windows(2) {
+            assert!(w[1].0.x > w[0].1.x, "hay hueco entre trazos");
+        }
+        for (p, q) in &segs {
+            assert!(p.x >= 0.0 && q.x <= 1.0 + 1e-6 && p.y == 0.0 && q.y == 0.0);
+        }
+        // Línea más corta que un trazo, o parámetros degenerados: una sola línea, sin bucle infinito.
+        assert_eq!(dash_segments(a, Vec3::new(0.05, 0.0, 0.0), 0.1, 0.05).len(), 1);
+        assert_eq!(dash_segments(a, b, 0.0, 0.05), vec![(a, b)]);
+        assert_eq!(dash_segments(a, Vec3::splat(f32::NAN), 0.1, 0.05).len(), 1);
+    }
+}

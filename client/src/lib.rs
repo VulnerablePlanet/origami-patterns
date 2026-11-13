@@ -29,6 +29,8 @@
 
 pub mod app;
 pub mod app_screen;
+pub mod appearance;
+pub mod appearance_render;
 pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;

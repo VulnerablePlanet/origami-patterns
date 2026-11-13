@@ -2473,15 +2473,29 @@ pub fn editor_paper_surface(
 pub fn editor_visibility(
     mode: Res<EditorModeRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
+    appearance: Res<crate::appearance::RenderAppearance>,
     mut papers: Query<&mut Visibility, With<PaperSurface>>,
+    mut sides: Query<
+        &mut Visibility,
+        (With<crate::appearance_render::PaperSide>, Without<PaperSurface>),
+    >,
 ) {
     // Con la figura final a la vista, el plegado animado se esconde (la figura es otra vista del
-    // mismo papel; las dos juntas se mezclarían).
-    let target =
-        if mode.0 || figure.displayed { Visibility::Hidden } else { Visibility::Inherited };
+    // mismo papel; las dos juntas se mezclarían). El papel natural y los dos lados del modo de
+    // apariencia son excluyentes: ver `appearance_render`.
+    let shown = !(mode.0 || figure.displayed);
+    let (natural, own) = crate::appearance_render::side_visibility(
+        shown,
+        appearance.effective_mode(figure.displayed),
+    );
     for mut visibility in &mut papers {
-        if *visibility != target {
-            *visibility = target;
+        if *visibility != natural {
+            *visibility = natural;
+        }
+    }
+    for mut visibility in &mut sides {
+        if *visibility != own {
+            *visibility = own;
         }
     }
 }

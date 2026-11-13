@@ -1,0 +1,299 @@
+//! Sistemas de Bevy que pintan la apariencia del 3D (cambio `color-y-sombreado-3d`). Adaptadores
+//! finos sobre [`crate::appearance`], que es donde está la lógica pura y probada.
+//!
+//! Cada superficie (el papel animado y la figura final) tiene DOS entidades «de lado», cada una
+//! con su malla, un material SIN iluminación y color por vértice: una con culling `Back` (enseña
+//! el lado de la normal) y otra con culling `Front` (el opuesto). La GPU elige qué lado ve la
+//! cámara, así que el color depende de la orientación real y no del índice de la cara, y sirve
+//! igual en nativo y en WebGL2. El color ya trae la luz de Lambert horneada (la calcula
+//! [`crate::appearance::lambert`]), y por eso la cámara pasa a `Tonemapping::None` mientras un
+//! modo propio está activo: sin ello el mapa de tonos desplazaría los hex de la leyenda.
+//!
+//! Ninguno de estos sistemas pide `ResMut` de la sesión ni del documento: pintar no modifica.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::prelude::*;
+use bevy::render::render_resource::Face;
+
+use crate::app::PaperMesh;
+use crate::appearance::{
+    figure_side_buffers, paper_side_buffers, RenderAppearance, SideBuffers, ViewMode,
+};
+use crate::editor_ui::EditorModeRes;
+use crate::final_figure::{displayed_mesh, FinalFigureRes};
+
+/// Marca de las dos entidades de lado del papel animado.
+#[derive(Component)]
+pub struct PaperSide;
+
+/// Marca de las dos entidades de lado de la figura final.
+#[derive(Component)]
+pub struct FigureSide;
+
+/// Las mallas de lado: `[0]` = culling `Back` (lado de la normal), `[1]` = culling `Front`.
+#[derive(Resource)]
+pub struct AppearanceMeshes {
+    pub paper: [Handle<Mesh>; 2],
+    pub figure: [Handle<Mesh>; 2],
+}
+
+/// Lo que la última pasada construyó (para no repintar si nada cambió) y el dato que la leyenda
+/// necesita: el máximo real de capas de la figura.
+#[derive(Resource, Default)]
+pub struct AppearanceStatus {
+    /// Máximo de capas por región de la figura mostrada (`None` si no hay figura a la vista).
+    pub max_layers: Option<u32>,
+    paper_key: Option<(ViewMode, RenderAppearance, Vec<[f32; 3]>)>,
+    figure_key: Option<(u64, crate::final_figure_mesh::LayerMode, ViewMode, RenderAppearance)>,
+}
+
+fn empty_mesh() -> Mesh {
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+}
+
+/// Arranque: las cuatro mallas y las cuatro entidades (ocultas hasta que un modo las pida).
+pub fn setup_appearance_surfaces(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let material = |cull: Face| StandardMaterial {
+        base_color: Color::WHITE,
+        unlit: true,
+        cull_mode: Some(cull),
+        double_sided: false,
+        ..default()
+    };
+    let toward = materials.add(material(Face::Back));
+    let away = materials.add(material(Face::Front));
+    let paper = [meshes.add(empty_mesh()), meshes.add(empty_mesh())];
+    let figure = [meshes.add(empty_mesh()), meshes.add(empty_mesh())];
+    for (handles, is_paper) in [(&paper, true), (&figure, false)] {
+        for (mesh, mat) in handles.iter().zip([&toward, &away]) {
+            let bundle = (Mesh3d(mesh.clone()), MeshMaterial3d(mat.clone()), Visibility::Hidden);
+            if is_paper {
+                commands.spawn((PaperSide, bundle));
+            } else {
+                commands.spawn((FigureSide, bundle));
+            }
+        }
+    }
+    commands.insert_resource(AppearanceMeshes { paper, figure });
+}
+
+/// Vuelca `buffers` en las dos mallas de lado.
+fn write_side_meshes(meshes: &mut Assets<Mesh>, handles: &[Handle<Mesh>; 2], b: &SideBuffers) {
+    for (handle, colors) in handles.iter().zip([&b.colors_toward, &b.colors_away]) {
+        if let Some(mesh) = meshes.get_mut(handle) {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, b.positions.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, b.normals.clone());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors.clone());
+            mesh.insert_indices(Indices::U32(b.indices.clone()));
+        }
+    }
+}
+
+fn float3(mesh: &Mesh, id: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; 3]> {
+    match mesh.attribute(id) {
+        Some(VertexAttributeValues::Float32x3(v)) => v.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Pinta el papel ANIMADO (modelo rígido o física) en los modos propios. Lee la malla que ya
+/// escriben `sync_paper_mesh`/`sync_physics_mesh` — por eso corre DESPUÉS de ellos — y solo
+/// reconstruye cuando cambian las posiciones o los ajustes.
+pub fn sync_paper_appearance(
+    appearance: Res<RenderAppearance>,
+    figure: Res<FinalFigureRes>,
+    editor: Res<EditorModeRes>,
+    paper: Res<PaperMesh>,
+    handles: Res<AppearanceMeshes>,
+    mut status: ResMut<AppearanceStatus>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let mode = appearance.effective_mode(figure.displayed);
+    if mode == ViewMode::Natural || editor.0 || figure.displayed {
+        status.paper_key = None;
+        return;
+    }
+    let Some(source) = meshes.get(&paper.0) else {
+        return;
+    };
+    let positions = float3(source, Mesh::ATTRIBUTE_POSITION);
+    let normals = float3(source, Mesh::ATTRIBUTE_NORMAL);
+    if status
+        .paper_key
+        .as_ref()
+        .is_some_and(|(m, a, p)| *m == mode && *a == *appearance && *p == positions)
+    {
+        return;
+    }
+    let buffers = paper_side_buffers(&positions, &normals, &appearance, mode);
+    write_side_meshes(&mut meshes, &handles.paper, &buffers);
+    status.paper_key = Some((mode, appearance.clone(), positions));
+}
+
+/// Pinta la FIGURA FINAL en los modos propios y publica su máximo real de capas.
+pub fn sync_figure_appearance(
+    appearance: Res<RenderAppearance>,
+    figure: Res<FinalFigureRes>,
+    editor: Res<EditorModeRes>,
+    handles: Res<AppearanceMeshes>,
+    mut status: ResMut<AppearanceStatus>,
+    mut meshes: ResMut<Assets<Mesh>>,
+) {
+    let hash = figure.current_hash.unwrap_or(0);
+    let Some(mesh) = displayed_mesh(&figure.state, figure.show, editor.0, hash) else {
+        status.max_layers = None;
+        status.figure_key = None;
+        return;
+    };
+    let mode = appearance.effective_mode(true);
+    let key = (hash, figure.layer_mode, mode, appearance.clone());
+    if status.figure_key.as_ref() == Some(&key) {
+        return;
+    }
+    let (buffers, max_layers) = figure_side_buffers(mesh, figure.layer_mode, &appearance, mode);
+    if mode != ViewMode::Natural {
+        write_side_meshes(&mut meshes, &handles.figure, &buffers);
+    }
+    status.max_layers = Some(max_layers);
+    status.figure_key = Some(key);
+}
+
+/// Sin mapa de tonos mientras un modo propio está a la vista (3D): los colores ya llevan su luz y
+/// la leyenda cita hex exactos. Con el modo natural se restituye el de siempre.
+pub fn apply_tonemapping(
+    appearance: Res<RenderAppearance>,
+    figure: Res<FinalFigureRes>,
+    editor: Res<EditorModeRes>,
+    mut cameras: Query<&mut Tonemapping, With<Camera3d>>,
+) {
+    let own = !editor.0 && appearance.effective_mode(figure.displayed) != ViewMode::Natural;
+    let target = if own { Tonemapping::None } else { Tonemapping::TonyMcMapface };
+    for mut tonemapping in &mut cameras {
+        if *tonemapping != target {
+            *tonemapping = target;
+        }
+    }
+}
+
+/// Visibilidad de una superficie `(natural, de lados)` según si se enseña y el modo efectivo.
+pub fn side_visibility(shown: bool, mode: ViewMode) -> (Visibility, Visibility) {
+    let own = mode != ViewMode::Natural;
+    let vis = |on: bool| if on { Visibility::Inherited } else { Visibility::Hidden };
+    (vis(shown && !own), vis(shown && own))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::PaperSurface;
+    use crate::fold_model;
+    use bevy::ecs::system::RunSystemOnce;
+    use editor_core::generators;
+    use nalgebra::Point3;
+
+    fn colors_len(meshes: &Assets<Mesh>, h: &Handle<Mesh>) -> usize {
+        match meshes.get(h).and_then(|m| m.attribute(Mesh::ATTRIBUTE_COLOR)) {
+            Some(VertexAttributeValues::Float32x4(v)) => v.len(),
+            _ => 0,
+        }
+    }
+
+    /// GARANTIZA: el patrón plano mira hacia ARRIBA con su devanado (la normal de cada triángulo
+    /// del abanico es +Y de render), que es lo que da por supuesto el culling `Back` = anverso.
+    #[test]
+    fn a_flat_pattern_faces_up_so_back_culling_shows_the_front() {
+        let cp = generators::miura(3, 3, 0.9, 0.6, 0.5).unwrap().to_crease_pattern().unwrap();
+        let positions: Vec<Vec3> = cp
+            .vertices
+            .iter()
+            .map(|v| fold_model::engine_to_render(&Point3::new(v.position.x, v.position.y, 0.0)))
+            .collect();
+        let tris = fold_model::triangulate_fan(&cp);
+        let b = fold_model::build_mesh_buffers(&tris, &positions);
+        assert!(!b.normals.is_empty());
+        for n in &b.normals {
+            assert!((Vec3::from(*n) - Vec3::Y).length() < 1e-4, "normal {n:?}");
+        }
+    }
+
+    /// GARANTIZA: con un modo propio, el papel animado se pinta en las DOS mallas de lado, el
+    /// natural se esconde y los lados se enseñan; con el natural, al revés. Y pintar no
+    /// reconstruye si nada cambió.
+    #[test]
+    fn own_modes_swap_which_paper_is_visible_and_paint_both_sides() {
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut paper_mesh = empty_mesh();
+        paper_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        );
+        paper_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        let paper = PaperMesh(meshes.add(paper_mesh));
+        let handles = AppearanceMeshes {
+            paper: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+            figure: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+        };
+        let sides = handles.paper.clone();
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(handles);
+        world.insert_resource(AppearanceStatus::default());
+        world.insert_resource(crate::editor_ui::EditorModeRes(false));
+        world.insert_resource(FinalFigureRes::default());
+        world.insert_resource(RenderAppearance::default());
+        let natural = world.spawn((PaperSurface, Visibility::Inherited)).id();
+        let side = world.spawn((PaperSide, Visibility::Hidden)).id();
+
+        let step = |world: &mut World| {
+            world.run_system_once(sync_paper_appearance).unwrap();
+            world.run_system_once(crate::editor_ui::editor_visibility).unwrap();
+        };
+        step(&mut world);
+        assert_eq!(colors_len(world.resource::<Assets<Mesh>>(), &sides[0]), 0, "natural: no pinta");
+        assert_eq!(*world.get::<Visibility>(natural).unwrap(), Visibility::Inherited);
+        assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
+
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::FrontBack;
+        step(&mut world);
+        let meshes = world.resource::<Assets<Mesh>>();
+        assert_eq!(colors_len(meshes, &sides[0]), 3);
+        assert_eq!(colors_len(meshes, &sides[1]), 3);
+        assert_eq!(*world.get::<Visibility>(natural).unwrap(), Visibility::Hidden);
+        assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Inherited);
+
+        // Un modo que pide la figura, sin figura a la vista: vuelve el papel natural.
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::LayerDensity;
+        step(&mut world);
+        assert_eq!(*world.get::<Visibility>(natural).unwrap(), Visibility::Inherited);
+        assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
+    }
+
+    /// GARANTIZA: el mapa de tonos solo se quita mientras un modo propio está a la vista.
+    #[test]
+    fn tonemapping_is_off_only_while_an_own_mode_is_shown() {
+        let mut world = World::new();
+        world.insert_resource(crate::editor_ui::EditorModeRes(false));
+        world.insert_resource(FinalFigureRes::default());
+        world.insert_resource(RenderAppearance::default());
+        let cam = world.spawn((Camera3d::default(), Tonemapping::TonyMcMapface)).id();
+        world.run_system_once(apply_tonemapping).unwrap();
+        assert_eq!(*world.get::<Tonemapping>(cam).unwrap(), Tonemapping::TonyMcMapface);
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::FaceOrientation;
+        world.run_system_once(apply_tonemapping).unwrap();
+        assert_eq!(*world.get::<Tonemapping>(cam).unwrap(), Tonemapping::None);
+        world.insert_resource(crate::editor_ui::EditorModeRes(true));
+        world.run_system_once(apply_tonemapping).unwrap();
+        assert_eq!(
+            *world.get::<Tonemapping>(cam).unwrap(),
+            Tonemapping::TonyMcMapface,
+            "2D intacto"
+        );
+    }
+}

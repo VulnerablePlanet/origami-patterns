@@ -395,8 +395,18 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .init_resource::<crate::final_figure::FinalFigureRes>()
+            // La apariencia del 3D es de la APP, no de la sesión: ver `appearance`.
+            .init_resource::<crate::appearance::RenderAppearance>()
+            .init_resource::<crate::appearance_render::AppearanceStatus>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, (setup, crate::final_figure::setup_final_figure))
+            .add_systems(
+                Startup,
+                (
+                    setup,
+                    crate::final_figure::setup_final_figure,
+                    crate::appearance_render::setup_appearance_surfaces,
+                ),
+            )
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
@@ -2047,6 +2057,28 @@ fn update_picking(
 }
 
 /// Color de una crease según su estado de interacción.
+/// Longitud del trazo y del hueco (unidades de mundo) del valle discontinuo.
+const VALLEY_DASH: f32 = 0.06;
+const VALLEY_GAP: f32 = 0.04;
+
+/// Dibuja un pliegue. El VALLE va discontinuo y la montaña continua: el patrón de trazo distingue
+/// los dos sin depender del rojo y el azul (accesibilidad, guía §3.4). Los demás, continuos.
+fn crease_line(
+    gizmos: &mut Gizmos,
+    assignment: engine::cp::CreaseAssignment,
+    a: Vec3,
+    b: Vec3,
+    color: Color,
+) {
+    if assignment == engine::cp::CreaseAssignment::Valley {
+        for (p, q) in crate::appearance::dash_segments(a, b, VALLEY_DASH, VALLEY_GAP) {
+            gizmos.line(p, q, color);
+        }
+    } else {
+        gizmos.line(a, b, color);
+    }
+}
+
 fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
     if hovered {
         Color::srgb(1.0, 0.9, 0.2)
@@ -2147,7 +2179,9 @@ fn draw_overlay(
             } else {
                 crease_color(base, false, false)
             };
-            gizmos.line(
+            crease_line(
+                &mut gizmos,
+                crease.assignment,
                 fold_model::toward_eye(positions[crease.v0], eye),
                 fold_model::toward_eye(positions[crease.v1], eye),
                 color,
@@ -2168,7 +2202,9 @@ fn draw_overlay(
         let hovered = selection.0.hovered() == Some(target);
         let selected = selection.0.is_selected(target);
         let color = crease_color(base, hovered, selected);
-        gizmos.line(
+        crease_line(
+            &mut gizmos,
+            crease.assignment,
             fold_model::toward_eye(positions[crease.v0], eye),
             fold_model::toward_eye(positions[crease.v1], eye),
             color,

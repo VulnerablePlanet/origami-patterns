@@ -551,7 +551,12 @@ pub fn sync_final_figure_mesh(
     mesh_res: Res<FinalFigureMeshRes>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut figure: ResMut<FinalFigureRes>,
+    appearance: Res<crate::appearance::RenderAppearance>,
     mut surfaces: Query<&mut Visibility, With<FinalFigureSurface>>,
+    mut sides: Query<
+        &mut Visibility,
+        (With<crate::appearance_render::FigureSide>, Without<FinalFigureSurface>),
+    >,
 ) {
     let hash = figure.current_hash.unwrap_or(0);
     let shown = displayed_mesh(&figure.state, figure.show, mode.0, hash).cloned();
@@ -559,10 +564,16 @@ pub fn sync_final_figure_mesh(
     if figure.displayed != displayed {
         figure.displayed = displayed;
     }
-    let target = if displayed { Visibility::Inherited } else { Visibility::Hidden };
+    let (natural, own) =
+        crate::appearance_render::side_visibility(displayed, appearance.effective_mode(displayed));
     for mut visibility in &mut surfaces {
-        if *visibility != target {
-            *visibility = target;
+        if *visibility != natural {
+            *visibility = natural;
+        }
+    }
+    for mut visibility in &mut sides {
+        if *visibility != own {
+            *visibility = own;
         }
     }
     let Some(mesh) = shown else {
@@ -799,6 +810,7 @@ mod tests {
         use bevy::mesh::PrimitiveTopology;
 
         let mut world = World::new();
+        world.insert_resource(crate::appearance::RenderAppearance::default());
         world.insert_resource(EditorModeRes(false));
         let mut meshes = Assets::<Mesh>::default();
         let handle = meshes.add(Mesh::new(
