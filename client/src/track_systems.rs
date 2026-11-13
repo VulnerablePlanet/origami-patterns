@@ -1,0 +1,375 @@
+//! Los sistemas de Bevy de la PISTA de plegado (cambio `estado-plano-con-capas`, lote «barra»):
+//! adoptar la pista en la barra, pintarla en la malla del papel y marcar en rojo el traspaso.
+//!
+//! La pista NO es otra superficie: escribe en la MISMA malla del papel que el plegado de siempre
+//! (`PaperMesh`), igual que la física, y mientras gobierna ([`FinalFigureRes::drives`]) el
+//! plegado de siempre calla (`sync_paper_mesh`, `sync_physics_mesh`). Así el papel es uno solo y
+//! los modos de apariencia (anverso/reverso, orientación) funcionan en todo el recorrido.
+//!
+//! Nada de aquí pide `ResMut` del documento ni de la sesión: el visor no marca nada como
+//! modificado.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+
+use crate::app::{FoldAnimationRes, FoldModelRes, PaperMesh, PhysicsSessionRes, ViewTransitionRes};
+use crate::editor_ui::EditorModeRes;
+use crate::final_figure::FinalFigureRes;
+use crate::fold_model::{build_mesh_buffers, MeshBuffers};
+use crate::track_view::{self, Adoption};
+
+/// Cuánto se separan, a cada lado del papel, los triángulos rojos del traspaso (fracción de la
+/// diagonal del papel).
+const PENETRATION_LIFT_RATIO: f32 = 0.002;
+
+/// La entidad que pinta en rojo los triángulos que se atraviesan.
+#[derive(Component)]
+pub struct PenetrationOverlay;
+
+/// Malla de la entidad [`PenetrationOverlay`].
+#[derive(Resource)]
+pub struct PenetrationMeshRes(pub Handle<Mesh>);
+
+/// ¿La pista gobierna el papel del 3D ahora? Solo con una pista completa del patrón de ahora, en
+/// la vista 3D y ya asentada (durante la transición 2D↔3D manda el plegado de siempre, que es el
+/// que sabe mezclarse con el patrón plano).
+pub fn drives_paper(figure: &FinalFigureRes, in_editor_2d: bool, settled_3d: bool) -> bool {
+    !in_editor_2d && settled_3d && figure.complete_track().is_some()
+}
+
+/// Adopta la pista en la barra la primera vez que hay una completa para este patrón: la barra
+/// CONSERVA su valor ([`track_view::adoption`]). Devuelve la adopción hecha, si la hubo.
+pub fn adopt(
+    figure: &mut FinalFigureRes,
+    engine_fraction: f64,
+    engine_playing: bool,
+) -> Option<Adoption> {
+    let hash = figure.current_hash?;
+    if figure.complete_track().is_none() || figure.adopted == Some(hash) {
+        return None;
+    }
+    let adoption = track_view::adoption(engine_fraction, engine_playing);
+    figure.adopted = Some(hash);
+    figure.bar = adoption.bar;
+    Some(adoption)
+}
+
+/// Triángulos rojos del traspaso: cada uno de `tris` (índices de la malla) dos veces, subido
+/// `lift` por cada lado de su normal (una copia con el devanado invertido), para que se vean
+/// desde los dos lados del papel y no peleen en profundidad con él.
+pub fn penetration_buffers(tris: &[[usize; 3]], positions: &[Vec3], lift: f32) -> MeshBuffers {
+    let mut out = MeshBuffers {
+        positions: Vec::with_capacity(tris.len() * 6),
+        normals: Vec::with_capacity(tris.len() * 6),
+        indices: Vec::with_capacity(tris.len() * 6),
+    };
+    for tri in tris {
+        let [a, b, c] = tri.map(|i| positions[i]);
+        let n = (b - a).cross(c - a).normalize_or_zero();
+        for (sign, corners) in [(1.0, [a, b, c]), (-1.0, [a, c, b])] {
+            for p in corners {
+                out.indices.push(out.positions.len() as u32);
+                out.positions.push((p + n * (sign * lift)).to_array());
+                out.normals.push((n * sign).to_array());
+            }
+        }
+    }
+    out
+}
+
+/// Arranque: la entidad (oculta) y su material rojo sin iluminación.
+pub fn setup_track_view(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let handle =
+        meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+    commands.spawn((
+        PenetrationOverlay,
+        Mesh3d(handle.clone()),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(0.92, 0.12, 0.10),
+            unlit: true,
+            cull_mode: None,
+            double_sided: true,
+            ..default()
+        })),
+        Visibility::Hidden,
+    ));
+    commands.insert_resource(PenetrationMeshRes(handle));
+}
+
+/// Sistema: la primera vez que hay pista completa para el patrón, la barra la adopta (y la
+/// reproducción que hubiera pasa a ella). Después del sondeo del cálculo y antes de pintar.
+pub fn adopt_track_bar(
+    mut figure: ResMut<FinalFigureRes>,
+    model: Res<FoldModelRes>,
+    mut physics: ResMut<PhysicsSessionRes>,
+    mut anim: ResMut<FoldAnimationRes>,
+) {
+    // Sin pista nueva que adoptar no se pide acceso mutable: la barra no se marca cada fotograma.
+    if figure.complete_track().is_none() || figure.adopted == figure.current_hash {
+        return;
+    }
+    let (fraction, physics_playing) = match physics.0.as_ref() {
+        Some(view) => (view.session.fold_progress, view.session.is_animating()),
+        None => (model.0.fraction(), false),
+    };
+    let playing = physics_playing || anim.0.is_playing();
+    if let Some(adoption) = adopt(&mut figure, fraction, playing) {
+        anim.0.seek(adoption.bar);
+        if adoption.play {
+            anim.0.play();
+        }
+        if let Some(view) = physics.0.as_mut() {
+            view.session.set_animating(false);
+        }
+    }
+}
+
+/// Qué se pintó la última vez (para no reconstruir si nada cambió).
+#[derive(Default, PartialEq)]
+pub struct PaintKey {
+    hash: u64,
+    bar: u64,
+}
+
+/// Sistema: con la pista al mando, vuelca el fotograma de la barra en la malla del papel y marca
+/// en rojo el traspaso; al soltar el mando, devuelve el papel al plegado de siempre.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_track_view(
+    mode: Res<EditorModeRes>,
+    transition: Res<ViewTransitionRes>,
+    paper: Res<PaperMesh>,
+    overlay: Res<PenetrationMeshRes>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut model: ResMut<FoldModelRes>,
+    mut figure: ResMut<FinalFigureRes>,
+    mut overlays: Query<&mut Visibility, With<PenetrationOverlay>>,
+    mut painted: Local<Option<PaintKey>>,
+) {
+    let drives = drives_paper(&figure, mode.0, transition.0.is_settled_3d());
+    if figure.drives != drives {
+        figure.drives = drives;
+        *painted = None;
+        if !drives {
+            // El modelo rígido solo reescribe la malla si cambió: se le hace saber que la
+            // malla ya no es suya.
+            model.set_changed();
+        }
+    }
+    let hide = |overlays: &mut Query<&mut Visibility, With<PenetrationOverlay>>| {
+        for mut visibility in overlays {
+            if *visibility != Visibility::Hidden {
+                *visibility = Visibility::Hidden;
+            }
+        }
+    };
+    let Some((track, pose)) = figure.complete_track().filter(|_| drives) else {
+        hide(&mut overlays);
+        if figure.penetrating != 0 {
+            figure.penetrating = 0;
+        }
+        return;
+    };
+    let (track, pose, bar) = (track.clone(), *pose, figure.bar);
+    let hash = figure.current_hash.unwrap_or_default();
+    let key = PaintKey { hash, bar: bar.to_bits() };
+    if painted.as_ref() != Some(&key) {
+        *painted = Some(key);
+        let Some(positions) = track_view::frame_positions(&track, &pose, bar) else { return };
+        let triangles = track_view::triangle_indices(&track);
+        let buffers = build_mesh_buffers(&triangles, &positions);
+        if let Some(mesh) = meshes.get_mut(&paper.0) {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
+            mesh.insert_indices(Indices::U32(buffers.indices));
+        }
+        let hit: Vec<[usize; 3]> = track_view::penetrating_at(&track, bar)
+            .iter()
+            .filter_map(|&t| triangles.get(t as usize).copied())
+            .collect();
+        let lift = PENETRATION_LIFT_RATIO * track.diagonal as f32;
+        let red = penetration_buffers(&hit, &positions, lift);
+        if let Some(mesh) = meshes.get_mut(&overlay.0) {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, red.positions);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, red.normals);
+            mesh.insert_indices(Indices::U32(red.indices));
+        }
+        if figure.penetrating != hit.len() {
+            figure.penetrating = hit.len();
+        }
+    }
+    let target = if figure.penetrating > 0 { Visibility::Inherited } else { Visibility::Hidden };
+    for mut visibility in &mut overlays {
+        if *visibility != target {
+            *visibility = target;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::final_figure::TrackState;
+    use crate::track_view::TrackPose;
+    use engine::fold_track::{FoldTrack, TrackStatus};
+    use std::sync::Arc;
+
+    fn one_frame_track() -> FoldTrack {
+        FoldTrack {
+            status: TrackStatus::Complete,
+            metrics: Default::default(),
+            diagonal: 1.0,
+            paper: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            frames: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            fold_t: vec![1.0],
+            arc: vec![1.0],
+            pen_offsets: vec![],
+            pen_tris: vec![],
+        }
+    }
+
+    fn with_track(hash: u64) -> FinalFigureRes {
+        let track = one_frame_track();
+        let pose = TrackPose::of(&track).unwrap();
+        let mut figure = FinalFigureRes::default();
+        figure.track = TrackState::Complete { hash, track: Arc::new(track), pose };
+        figure.current_hash = Some(hash);
+        figure
+    }
+
+    // ------------------------------------------------------------ quién gobierna
+
+    /// GARANTIZA: la pista gobierna solo con una pista completa DEL PATRÓN DE AHORA, en 3D y ya
+    /// asentado; en el 2D, en una transición o con el patrón cambiado manda el plegado de siempre.
+    #[test]
+    fn the_track_drives_only_when_complete_current_3d_and_settled() {
+        let mut figure = with_track(7);
+        assert!(drives_paper(&figure, false, true));
+        assert!(!drives_paper(&figure, true, true), "editor 2D");
+        assert!(!drives_paper(&figure, false, false), "transicion en curso");
+        figure.current_hash = Some(8);
+        assert!(!drives_paper(&figure, false, true), "patron cambiado");
+        let mut approx = FinalFigureRes::default();
+        approx.current_hash = Some(7);
+        assert!(!drives_paper(&approx, false, true), "sin pista");
+    }
+
+    // ------------------------------------------------------------ adoptar
+
+    /// GARANTIZA: al llegar la pista la barra la ADOPTA una sola vez por patrón y conserva el
+    /// valor (y la reproducción) que marcaba el plegado de siempre; sin pista no adopta.
+    #[test]
+    fn the_bar_adopts_the_track_once_keeping_its_value() {
+        let mut none = FinalFigureRes::default();
+        none.current_hash = Some(7);
+        assert_eq!(adopt(&mut none, 0.4, false), None, "sin pista");
+        let mut figure = with_track(7);
+        let a = adopt(&mut figure, 0.4, true).expect("adopta");
+        assert_eq!(a, Adoption { bar: 0.4, play: true });
+        assert_eq!(figure.bar, 0.4);
+        assert_eq!(figure.adopted, Some(7));
+        figure.bar = 0.9; // el usuario mueve la barra
+        assert_eq!(adopt(&mut figure, 0.4, false), None, "una vez por patron");
+        assert_eq!(figure.bar, 0.9, "no pisa lo que el usuario hizo");
+        figure.track = with_track(8).track.clone();
+        figure.current_hash = Some(8);
+        assert!(adopt(&mut figure, 0.1, false).is_some(), "otro patron: adopta de nuevo");
+        assert_eq!(figure.bar, 0.1);
+    }
+
+    // ------------------------------------------------------------ el rojo
+
+    /// GARANTIZA: cada triángulo del traspaso sale dos veces (una a cada lado), subido `lift` por
+    /// su normal y con el devanado invertido en la copia de abajo.
+    #[test]
+    fn each_penetrating_triangle_is_painted_on_both_sides_lifted_off_the_paper() {
+        let pos = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -1.0)];
+        // devanado a-b-c con normal +Y
+        let b = penetration_buffers(&[[0, 1, 2]], &pos, 0.01);
+        assert_eq!(b.positions.len(), 6);
+        assert_eq!(b.indices, (0..6).collect::<Vec<u32>>());
+        assert!((b.positions[0][1] - 0.01).abs() < 1e-6, "arriba");
+        assert!((b.positions[3][1] + 0.01).abs() < 1e-6, "abajo");
+        assert_eq!(Vec3::from(b.normals[0]), Vec3::Y);
+        assert_eq!(Vec3::from(b.normals[3]), -Vec3::Y);
+        assert!(penetration_buffers(&[], &pos, 0.01).positions.is_empty());
+    }
+
+    /// Dos fotogramas de un triángulo; en el primero (barra a 0) el triángulo 0 se atraviesa.
+    fn two_frame_track() -> FoldTrack {
+        FoldTrack {
+            frames: vec![
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, // fotograma 0: plano
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.5, 0.0, 1.0, 0.0, // fotograma 1: figura
+            ],
+            fold_t: vec![0.0, 1.0],
+            arc: vec![0.0, 1.0],
+            pen_offsets: vec![0, 1, 1],
+            pen_tris: vec![0],
+            ..one_frame_track()
+        }
+    }
+
+    /// GARANTIZA, con el sistema real: con la pista al mando la malla del papel es el fotograma
+    /// de la barra, el rojo aparece solo donde hay traspaso (nunca con la barra al 100 %) y al
+    /// soltar el mando el overlay se esconde y el modelo rígido vuelve a escribir.
+    #[test]
+    fn the_system_paints_the_bar_frame_and_marks_penetration_only_in_flight() {
+        use crate::app::{FoldModelRes, PaperMesh, ViewTransitionRes};
+        use crate::fold_model::{FoldModel, MIURA_3X3_JSON};
+        use crate::view_transition::ViewTransition;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let new_mesh = || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let paper = PaperMesh(meshes.add(new_mesh()));
+        let paper_handle = paper.0.clone();
+        world.insert_resource(PenetrationMeshRes(meshes.add(new_mesh())));
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(EditorModeRes(false));
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
+        let mut figure = with_track(7);
+        let track = two_frame_track();
+        let pose = TrackPose::of(&track).unwrap();
+        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.bar = 0.0;
+        world.insert_resource(figure);
+        let overlay = world.spawn((PenetrationOverlay, Visibility::Hidden)).id();
+
+        world.run_system_once(sync_track_view).unwrap();
+        let vertices =
+            |w: &World| w.resource::<Assets<Mesh>>().get(&paper_handle).unwrap().count_vertices();
+        assert!(world.resource::<FinalFigureRes>().drives);
+        assert_eq!(vertices(&world), 3, "la malla del papel es la de la pista");
+        assert_eq!(world.resource::<FinalFigureRes>().penetrating, 1);
+        assert_eq!(
+            *world.get::<Visibility>(overlay).unwrap(),
+            Visibility::Inherited,
+            "rojo en vuelo"
+        );
+
+        world.resource_mut::<FinalFigureRes>().bar = 1.0;
+        world.run_system_once(sync_track_view).unwrap();
+        assert_eq!(world.resource::<FinalFigureRes>().penetrating, 0);
+        assert_eq!(
+            *world.get::<Visibility>(overlay).unwrap(),
+            Visibility::Hidden,
+            "al 100 % nunca rojo"
+        );
+
+        world.resource_mut::<FinalFigureRes>().current_hash = Some(99); // otro patron
+        world.clear_trackers();
+        world.run_system_once(sync_track_view).unwrap();
+        assert!(!world.resource::<FinalFigureRes>().drives);
+        assert!(world.resource_ref::<FoldModelRes>().is_changed(), "el rigido recupera la malla");
+    }
+}

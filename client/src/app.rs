@@ -404,6 +404,7 @@ impl Plugin for ClientPlugin {
                 (
                     setup,
                     crate::final_figure::setup_final_figure,
+                    crate::track_systems::setup_track_view,
                     crate::appearance_render::setup_appearance_surfaces,
                 ),
             )
@@ -523,6 +524,8 @@ impl Plugin for ClientPlugin {
                         (
                             crate::final_figure::poll_final_figure,
                             crate::final_figure::drive_final_figure,
+                            crate::track_systems::adopt_track_bar,
+                            crate::track_systems::sync_track_view,
                             crate::final_figure::sync_final_figure_mesh,
                             crate::final_figure_ui::draw_figure_failure_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
@@ -1142,11 +1145,22 @@ fn fold_animation_input(
     mut anim: ResMut<FoldAnimationRes>,
     model: Res<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
     // Botón "Plegar/Pausar" y Espacio son la MISMA entrada (4.4); drenado
     // antes de los gates, igual que en `cycle_candidates`.
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleFoldPlayback);
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    // Con la PISTA al mando, «Plegar/Pausar» reproduce la barra desde donde esté (también si la
+    // movieron a mano).
+    if figure.drives {
+        if keys.just_pressed(KeyCode::Space) || button {
+            let bar = figure.bar;
+            anim.0.seek(bar);
+            anim.0.toggle();
+        }
         return;
     }
     // Con una sesión de FÍSICA, «Plegar/Pausar» arranca o detiene SU animación.
@@ -1297,7 +1311,23 @@ fn fold_scroll(
     mut model: ResMut<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
     mut physics: ResMut<PhysicsSessionRes>,
+    mut figure: ResMut<crate::final_figure::FinalFigureRes>,
 ) {
+    // Con la PISTA al mando la rueda mueve la barra de forma continua (sin los saltos de frame
+    // del modelo rígido) y, como siempre, pausa la reproducción. Ctrl+rueda sigue siendo zoom.
+    if figure.drives {
+        *residual = 0.0;
+        if transition.0.is_settled_3d() && matches!(gesture.0, ActiveGesture::None) {
+            let pointer = pointer_state(&buttons, &keys);
+            if let input_map::ScrollAction::Fold(lines) =
+                input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll))
+            {
+                anim.0.interrupt_for_manual_control();
+                figure.bar = crate::track_view::scrolled(figure.bar, f64::from(lines));
+            }
+        }
+        return;
+    }
     // Con una sesión de FÍSICA activa la rueda pliega ESA: `fold_progress` es la
     // fracción de plegado, el mismo papel que la posición fraccional sobre la
     // trayectoria rígida. Fijarla a mano detiene el avance automático — el
@@ -1349,11 +1379,17 @@ fn animate_fold(
     mut anim: ResMut<FoldAnimationRes>,
     mut model: ResMut<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
+    mut figure: ResMut<crate::final_figure::FinalFigureRes>,
 ) {
     if !transition.0.is_settled_3d() || !matches!(gesture.0, ActiveGesture::None) {
         return;
     }
     if !anim.0.is_playing() {
+        return;
+    }
+    // Con la PISTA al mando la reproducción mueve la barra, no el modelo rígido.
+    if figure.drives {
+        figure.bar = anim.0.tick(time.delta_secs_f64());
         return;
     }
     let position = anim.0.tick(time.delta_secs_f64());
@@ -1390,7 +1426,12 @@ fn sync_paper_mesh(
     physics: Res<PhysicsSessionRes>,
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
+    // Con la PISTA al mando la malla es suya (`track_systems::sync_track_view`).
+    if figure.drives {
+        return;
+    }
     // Mientras hay sesión de FÍSICA, la malla es SUYA. Los dos systems escriben
     // el mismo asset, así que sin esta guarda el modelo rígido —que sigue siendo
     // el patrón anterior— la sobrescribe en cuanto la física deja de emitir, y
@@ -1473,7 +1514,13 @@ fn sync_physics_mesh(
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
+    // Con la PISTA al mando la física calla: ni integra ni escribe la malla, y con ella el
+    // recorrido que estaba construyendo deja de gastar CPU. Si la pista se suelta, sigue.
+    if figure.drives {
+        return;
+    }
     let Some(view) = session.0.as_mut() else {
         return;
     };
@@ -1658,9 +1705,11 @@ fn interaction_input(
     transition: Res<ViewTransitionRes>,
     mut history: ResMut<HistoryRes>,
     mut drag: ResMut<LeftDragRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
-    if !transition.0.is_settled_3d() {
+    // Con la pista al mando el modelo rígido está oculto: nada que agarrar.
+    if !transition.0.is_settled_3d() || figure.drives {
         return;
     }
     if buttons.just_released(MouseButton::Left) {
@@ -2023,6 +2072,7 @@ fn update_picking(
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     drag: Res<LeftDragRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
@@ -2030,7 +2080,11 @@ fn update_picking(
     // SELECCIÓN existente se conserva intacta. Con el cursor sobre la UI de
     // egui tampoco: ese click y ese hover son de la UI, no de la escena que
     // queda detrás.
-    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() || ui_hover.0 {
+    if !matches!(gesture.0, ActiveGesture::None)
+        || !transition.0.is_settled_3d()
+        || ui_hover.0
+        || figure.drives
+    {
         if selection.0.hovered().is_some() {
             selection.0.set_hover(None);
         }
@@ -2115,7 +2169,7 @@ fn draw_overlay(
 ) {
     // Con la FIGURA FINAL a la vista, las líneas de pliegue del modelo animado (que sigue
     // oculto debajo) serían un patrón fantasma encima de otra forma.
-    if figure.displayed {
+    if figure.displayed || figure.drives {
         return;
     }
     // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
@@ -2578,5 +2632,120 @@ mod built_invalidation_tests {
         world.run_system_once(select_predefined_shape).unwrap();
         world.run_system_once(cycle_candidates).unwrap();
         assert!(!physics_is_off(&world));
+    }
+}
+
+/// La barra con la PISTA al mando: la reproducción, la rueda y el teclado mueven la barra de la
+/// pista y no el modelo rígido, y el plegado de siempre no escribe la malla del papel.
+#[cfg(test)]
+mod track_routing_tests {
+    use super::*;
+    use crate::final_figure::FinalFigureRes;
+    use crate::fold_model::MIURA_3X3_JSON;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+
+    fn world(drives: bool, bar: f64) -> World {
+        let mut world = World::new();
+        let model = FoldModel::from_json(MIURA_3X3_JSON).expect("el fixture debe resolver");
+        world.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
+        world.insert_resource(FoldModelRes(model));
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.insert_resource(ButtonInput::<MouseButton>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.init_resource::<GestureRes>();
+        world.insert_resource(PresetRes(InputPreset::default()));
+        world.init_resource::<FoldAnimationRes>();
+        world.init_resource::<PhysicsSessionRes>();
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(AccumulatedMouseScroll::default());
+        let mut figure = FinalFigureRes::default();
+        figure.drives = drives;
+        figure.bar = bar;
+        world.insert_resource(figure);
+        world
+    }
+
+    fn bar(world: &World) -> f64 {
+        world.resource::<FinalFigureRes>().bar
+    }
+
+    fn rigid_fraction(world: &World) -> f64 {
+        world.resource::<FoldModelRes>().0.fraction()
+    }
+
+    /// GARANTIZA: reproduciendo, la animación mueve la BARRA (y deja el modelo rígido quieto)
+    /// cuando la pista manda; sin pista mueve el modelo de siempre.
+    #[test]
+    fn playback_moves_the_bar_when_the_track_drives_and_the_model_otherwise() {
+        for drives in [true, false] {
+            let mut w = world(drives, 0.2);
+            {
+                let mut anim = w.resource_mut::<FoldAnimationRes>();
+                anim.0.seek(0.2);
+                anim.0.play();
+            }
+            w.resource_mut::<Time<()>>().advance_by(std::time::Duration::from_millis(500));
+            w.run_system_once(animate_fold).unwrap();
+            if drives {
+                assert!((bar(&w) - 0.4).abs() < 1e-9, "la barra avanza: {}", bar(&w));
+                assert_eq!(rigid_fraction(&w), 0.0, "el rigido no se toca");
+            } else {
+                assert!(rigid_fraction(&w) > 0.0, "el rigido avanza");
+                assert_eq!(bar(&w), 0.2, "la barra no se toca");
+            }
+        }
+    }
+
+    /// GARANTIZA: Espacio reproduce la barra DESDE DONDE ESTÉ (aunque la movieran a mano).
+    #[test]
+    fn space_plays_the_bar_from_where_it_is() {
+        let mut w = world(true, 0.6);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+        w.run_system_once(fold_animation_input).unwrap();
+        let anim = &w.resource::<FoldAnimationRes>().0;
+        assert!(anim.is_playing());
+        assert_eq!(anim.position(), 0.6);
+    }
+
+    /// GARANTIZA: la rueda mueve la barra de forma continua, pausa la reproducción y no toca el
+    /// modelo rígido; Ctrl+rueda no la mueve (es zoom).
+    #[test]
+    fn the_wheel_moves_the_bar_continuously_and_pauses_playback() {
+        let mut w = world(true, 0.2);
+        w.resource_mut::<FoldAnimationRes>().0.play();
+        w.insert_resource(AccumulatedMouseScroll {
+            unit: MouseScrollUnit::Line,
+            delta: Vec2::new(0.0, 2.0),
+        });
+        w.run_system_once(fold_scroll).unwrap();
+        let expected = 0.2 + 2.0 * crate::track_view::SCROLL_PER_LINE;
+        assert!((bar(&w) - expected).abs() < 1e-9, "{}", bar(&w));
+        assert!(!w.resource::<FoldAnimationRes>().0.is_playing(), "el control manual pausa");
+        assert_eq!(rigid_fraction(&w), 0.0);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        let before = bar(&w);
+        w.run_system_once(fold_scroll).unwrap();
+        assert_eq!(bar(&w), before, "Ctrl+rueda es zoom");
+    }
+
+    /// GARANTIZA: con la pista al mando el plegado rígido NO escribe la malla del papel (la
+    /// pisaría); en cuanto la suelta, vuelve a escribirla.
+    #[test]
+    fn the_rigid_fold_does_not_write_the_paper_mesh_while_the_track_drives() {
+        for drives in [true, false] {
+            let mut w = world(drives, 0.0);
+            let mut meshes = Assets::<Mesh>::default();
+            let handle = meshes.add(Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::default(),
+            ));
+            w.insert_resource(meshes);
+            w.insert_resource(PaperMesh(handle.clone()));
+            w.run_system_once(sync_paper_mesh).unwrap();
+            let written = w.resource::<Assets<Mesh>>().get(&handle).unwrap().count_vertices() > 0;
+            assert_eq!(written, !drives, "drives = {drives}");
+        }
     }
 }

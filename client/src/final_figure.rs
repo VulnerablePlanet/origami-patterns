@@ -537,6 +537,11 @@ pub struct FinalFigureRes {
     pub bar: f64,
     /// Huella del patrón para el que la barra ya adoptó la pista.
     pub adopted: Option<u64>,
+    /// ¿La pista gobierna el papel del 3D ahora? (lo fija `sync_track_view`; lo leen la barra, la
+    /// rueda, la física y el overlay).
+    pub drives: bool,
+    /// Triángulos que se atraviesan en el fotograma que se ve (lo fija `sync_track_view`).
+    pub penetrating: usize,
     /// Lo último calculado completo.
     cache: Option<Cached>,
     /// El patrón que se pidió (para resolver a geometría los pliegues que no abren).
@@ -562,6 +567,8 @@ impl Default for FinalFigureRes {
             focus_on_enter: None,
             bar: 0.0,
             adopted: None,
+            drives: false,
+            penetrating: 0,
             cache: None,
             request_cp: None,
             assembler: TrackAssembler::new(),

@@ -84,6 +84,16 @@ pub fn command_palette_toggle(
     }
 }
 
+/// Lo que la BARRA DE PLEGADO lee y escribe: el modelo rígido, la física y la pista. Va empaquetado
+/// para que `workspace_ui` no pase de los 16 parámetros que admite un sistema de Bevy.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct FoldBarParams<'w> {
+    model: ResMut<'w, crate::app::FoldModelRes>,
+    physics: ResMut<'w, crate::app::PhysicsSessionRes>,
+    figure: ResMut<'w, crate::final_figure::FinalFigureRes>,
+    anim: ResMut<'w, crate::app::FoldAnimationRes>,
+}
+
 /// Pinta el workspace completo (menú, panel de acciones, barra de estado,
 /// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
 #[allow(clippy::too_many_arguments)]
@@ -97,8 +107,7 @@ pub fn workspace_ui(
     file_status: Res<crate::file_io::FileStatusRes>,
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
-    mut model: ResMut<crate::app::FoldModelRes>,
-    mut physics: ResMut<crate::app::PhysicsSessionRes>,
+    mut bar: FoldBarParams,
     mut diagnosis: ResMut<crate::fold_diagnosis::FoldDiagnosisRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
@@ -120,7 +129,7 @@ pub fn workspace_ui(
         &mut project,
         &mut writer,
     );
-    fold_bar(ctx, &editor_mode, &mut model, &mut physics, &mut diagnosis, &mut writer);
+    fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
@@ -141,17 +150,22 @@ pub fn workspace_ui(
 fn fold_bar(
     ctx: &egui::Context,
     editor_mode: &EditorModeRes,
-    model: &mut crate::app::FoldModelRes,
-    physics: &mut crate::app::PhysicsSessionRes,
+    bar: &mut FoldBarParams,
     diagnosis: &mut crate::fold_diagnosis::FoldDiagnosisRes,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     if editor_mode.0 {
         return; // en el editor 2D no hay nada que plegar
     }
-    let (mut fraction, physics_active) = match physics.0.as_ref() {
-        Some(view) => (view.session.fold_progress, true),
-        None => (model.0.fraction(), false),
+    // Con la PISTA al mando la barra es la de la pista; si no, la del motor de siempre.
+    let drives = bar.figure.drives;
+    let (mut fraction, physics_active) = if drives {
+        (bar.figure.bar, false)
+    } else {
+        match bar.physics.0.as_ref() {
+            Some(view) => (view.session.fold_progress, true),
+            None => (bar.model.0.fraction(), false),
+        }
     };
     egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
@@ -162,11 +176,21 @@ fn fold_bar(
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             );
             ui.monospace(format!("{:>3.0}%", fraction * 100.0));
-            ui.weak(if physics_active { "(fisica)" } else { "(rigido)" });
+            ui.weak(if drives {
+                "(plegado completo)"
+            } else if physics_active {
+                "(fisica)"
+            } else {
+                "(rigido)"
+            });
             // Lo que la física calcula por DETRÁS. Con un patrón grande el
             // recorrido tarda segundos en completarse y, sin esto, la vista
             // parecía colgada. Ver `physics_pacing`.
-            let progreso = physics.0.as_ref().and_then(|v| physics_progress(&v.session));
+            let progreso = if drives {
+                None
+            } else {
+                bar.physics.0.as_ref().and_then(|v| physics_progress(&v.session))
+            };
             match progreso {
                 Some(PhysicsProgress::Building(hecho)) => {
                     ui.separator();
@@ -206,9 +230,15 @@ fn fold_bar(
                 }
             }
             if slider.changed() {
-                match physics.0.as_mut() {
-                    Some(view) => view.session.set_fold_progress(fraction),
-                    None => model.0.set_fraction(fraction),
+                if drives {
+                    // La barra manda sobre la reproducción: arrastrarla la pausa.
+                    bar.anim.0.pause();
+                    bar.figure.bar = fraction.clamp(0.0, 1.0);
+                } else {
+                    match bar.physics.0.as_mut() {
+                        Some(view) => view.session.set_fold_progress(fraction),
+                        None => bar.model.0.set_fraction(fraction),
+                    }
                 }
             }
         });
@@ -221,7 +251,7 @@ fn fold_bar(
                     "pinta cada pliegue segun lo que hace frente a lo que pide el mando:                      verde alcanza, ambar se queda corto, morado se dobla al reves",
                 );
                 if diagnosis.enabled {
-                    if let Some(ds) = crate::fold_diagnosis::current_diagnoses(physics) {
+                    if let Some(ds) = crate::fold_diagnosis::current_diagnoses(&bar.physics) {
                         let r = engine::diagnostics::DiagnosisSummary::of(&ds);
                         ui.colored_label(
                             egui::Color32::from_rgb(64, 204, 89),
