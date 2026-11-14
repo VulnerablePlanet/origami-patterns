@@ -1790,6 +1790,151 @@ mod tests {
         assert!(started < Duration::from_millis(250), "pedir no debe bloquear el fotograma");
     }
 
+    /// DEFECTO ABIERTO (#[ignore], rojo medido): el MISMO patron da otra figura segun el ORDEN de
+    /// sus vertices y pliegues. La grulla del FOLD tal cual da 1692 triangulos y pista COMPLETA de
+    /// 9 etapas (1343 fotogramas); la misma grulla tras pasar por un documento (que `planarize`
+    /// renumera) da 1656 triangulos y una pista PARCIAL: la etapa 8 de 9 se rinde y la barra solo
+    /// recorre el tramo final («solo se mueve la cabeza»). NO son los angulos objetivo: con
+    /// ±pi canonicos el resultado es identico al del documento, y el motor ignora el 0 o ±0,99·pi
+    /// al hacer la figura.
+    #[test]
+    #[ignore = "defecto abierto: la figura/pista de la grulla depende del orden del patron"]
+    fn the_figure_does_not_depend_on_the_vertex_order() {
+        let Ok(json) = std::fs::read_to_string(r"C:\Users\sergi\Downloads\crane.fold") else {
+            eprintln!("sin crane.fold: test omitido");
+            return;
+        };
+        let cp = formats::fold::from_fold(&json).unwrap().cp;
+        let doc = editor_core::import::document_from_crease_pattern(&cp, 4).unwrap();
+        let rt = doc.to_crease_pattern().unwrap();
+        let figura = |c: &CreasePattern| {
+            let req = figure_protocol::FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp: c.clone(),
+                work_cap: None,
+                thickness: None,
+            };
+            match figure_protocol::run_job(&req, |_, _| {}, || true).unwrap().verdict {
+                FigureVerdict::Figure(m) => (fingerprint(&m), m.triangles.len()),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            figura(&cp),
+            figura(&rt),
+            "la misma figura con el orden del FOLD y el del documento"
+        );
+    }
+
+    /// MEDIDA (#[ignore]): la pista de la grulla por el camino de la app, ESPERANDO hasta 20 min,
+    /// y cuanto se mueve el papel en cada tramo de la barra (RMS de los nodos entre hitos y
+    /// fraccion de nodos que se mueven mas de 0,2 % de la diagonal).
+    #[test]
+    #[ignore = "medida local de minutos: lee el FOLD de la grulla del usuario (CRANE_FOLD)"]
+    fn crane_track_per_stage_motion() {
+        pool();
+        let path = std::env::var("CRANE_FOLD")
+            .unwrap_or_else(|_| r"C:\Users\sergi\Downloads\crane.fold".to_string());
+        let Ok(json) = std::fs::read_to_string(&path) else {
+            eprintln!("sin {path}: se salta la medida");
+            return;
+        };
+        let cp = formats::fold::from_fold(&json).expect("la grulla importa").cp;
+        let doc = editor_core::import::document_from_crease_pattern(&cp, 4).expect("documento");
+        let mut res = FinalFigureRes::default();
+        let t0 = Instant::now();
+        if std::env::var("CRANE_VIA").as_deref() == Ok("canon") {
+            // El patron del documento con los angulos canonicos: ±pi en M/V, 0 en lo demas.
+            let mut c = doc.to_crease_pattern().unwrap();
+            for k in &mut c.creases {
+                k.target_fold_angle = match k.assignment {
+                    engine::cp::CreaseAssignment::Mountain => -std::f64::consts::PI,
+                    engine::cp::CreaseAssignment::Valley => std::f64::consts::PI,
+                    _ => 0.0,
+                };
+            }
+            eprintln!("VIA: documento con angulos canonicos ±pi");
+            res.request(1, c);
+        } else if std::env::var("CRANE_VIA").as_deref() == Ok("direct") {
+            // El patron del FOLD tal cual (ángulos objetivo 0), sin pasar por el documento.
+            eprintln!("VIA: directo (FOLD sin ángulos)");
+            res.request(1, cp.clone());
+        } else {
+            eprintln!("VIA: documento (camino de la app)");
+            drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        }
+        let deadline = Instant::now() + Duration::from_secs(1200);
+        while res.is_busy() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+            res.poll();
+        }
+        eprintln!("GRULLA: calculado en {:?}; busy={}", t0.elapsed(), res.is_busy());
+        let track = match &res.track {
+            TrackState::Complete { track, .. } => {
+                eprintln!("PISTA: Complete");
+                track.clone()
+            }
+            TrackState::Partial { track, why, .. } => {
+                eprintln!("PISTA: Partial: {}", why.summary);
+                track.clone()
+            }
+            TrackState::Approximate { why, .. } => {
+                eprintln!("PISTA: Approximate: {}", why.summary);
+                return;
+            }
+            other => {
+                eprintln!("PISTA: {other:?}");
+                return;
+            }
+        };
+        let m = &track.metrics;
+        eprintln!(
+            "status {:?}; etapas {}; hitos {}; fotogramas {}; nodos {}; failure {:?}",
+            track.status,
+            m.stages,
+            m.milestones.len(),
+            track.frame_count(),
+            track.node_count(),
+            m.failure
+        );
+        let n = track.node_count();
+        let diag = track.diagonal as f32;
+        eprintln!("hito  op                u      frame  rms(%D)  moviles(%)  [tramo desde el hito anterior]");
+        let mut prev: Option<usize> = None;
+        for ms in &m.milestones {
+            let k = ms.frame as usize;
+            let (rms, moved) = match prev {
+                Some(p) => {
+                    let (a, b) = (track.frame(p), track.frame(k));
+                    let (mut s, mut c) = (0.0f64, 0usize);
+                    for i in 0..n {
+                        let d = ((a[3 * i] - b[3 * i]).powi(2)
+                            + (a[3 * i + 1] - b[3 * i + 1]).powi(2)
+                            + (a[3 * i + 2] - b[3 * i + 2]).powi(2))
+                        .sqrt();
+                        s += f64::from(d * d);
+                        if d > 0.002 * diag {
+                            c += 1;
+                        }
+                    }
+                    ((s / n as f64).sqrt() / f64::from(diag) * 100.0, c as f64 / n as f64 * 100.0)
+                }
+                None => (0.0, 0.0),
+            };
+            eprintln!(
+                "{:>3}  {:<16} {:>6.3}  {:>5}  {:>7.2}  {:>9.1}",
+                ms.index,
+                format!("{:?}", ms.op).chars().take(16).collect::<String>(),
+                ms.u,
+                ms.frame,
+                rms,
+                moved
+            );
+            prev = Some(k);
+        }
+    }
+
     // ------------------------------------------------------------ pista por etapas
 
     /// GARANTIZA: el aviso de etapa del motor se guarda (es la etapa `k` de `N` en curso), el

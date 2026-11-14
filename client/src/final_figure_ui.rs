@@ -142,7 +142,11 @@ pub fn fold_panel(
                                  mientras el patrón no cambie.",
                             );
                         }
-                        ui.weak("La barra sigue funcionando con el plegado de siempre.");
+                        ui.weak(
+                            "Mientras se calcula, la barra muestra una vista previa APROXIMADA \
+                             (puede plegar unos lados más que otros). Al terminar, recorre el \
+                             plegado exacto.",
+                        );
                         if ui
                             .small_button("Cancelar")
                             .on_hover_text(
