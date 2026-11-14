@@ -398,13 +398,52 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     use tramo::*;
     let tb = std::time::Instant::now();
     let mut mesh = build_tmesh(ctx, hi, lo);
+    // grupo que se mueve: caras cuyo mapa al plano cambia entre los dos hitos (el resto, quieto)
+    let moving: Vec<bool> = {
+        let same: Vec<bool> = (0..ctx.cpc.faces.len())
+            .map(|f| {
+                let (a, b) = (hi.st.maps[f], lo.st.maps[f]);
+                (0..2).all(|i| (0..2).all(|j| (a.m[i][j] - b.m[i][j]).abs() < 1e-9) && (a.t[i] - b.t[i]).abs() < 1e-9 * ctx.d)
+            })
+            .collect();
+        let nsame = same.iter().filter(|b| **b).count();
+        same.iter().map(|&s| if 2 * nsame >= same.len() { !s } else { s }).collect()
+    };
+    // HOLGURA (OPEN=fracción): los pliegues plegados en los dos hitos que tocan una cara que se
+    // solapa con el grupo se abren un poco en vuelo (bump sin(πs)) y se vuelven a cerrar
+    if let Ok(o) = std::env::var("OPEN") {
+        let amt: f64 = o.parse().unwrap();
+        let mut near = vec![false; ctx.cpc.faces.len()];
+        for k in hi.st.order.keys() {
+            let (a, b) = engine::flat_layers::math::unpair_key(*k);
+            let (a, b) = (a as usize, b as usize);
+            if moving[a] != moving[b] {
+                near[if moving[a] { b } else { a }] = true;
+            }
+        }
+        let mut nopen = 0;
+        for h in mesh.hinges.iter_mut() {
+            if let Some(c) = h.crease {
+                let fs = &ctx.topo.crease_faces[c];
+                if hi.asg[c].is_fold() && lo.asg[c].is_fold() && fs.iter().any(|&f| near[f] && !moving[f]) {
+                    h.cal.open = amt;
+                    nopen += 1;
+                }
+            }
+        }
+        println!("   {label}: holgura {amt} en {nopen} bisagras de pliegues que envuelven al grupo");
+    }
     if let Some(c) = &cal {
         apply_cal(&mut mesh, c);
     }
     let build_s = tb.elapsed().as_secs_f64();
     let pen_hi = pen_pairs(&mesh.tris, &p3(&mesh.x_hi)).len();
     let pen_lo = pen_pairs(&mesh.tris, &p3(&mesh.x_lo)).len();
-    let moving: Vec<usize> = (0..ctx.cpc.creases.len()).filter(|&c| hi.asg[c] != lo.asg[c]).collect();
+    let changed: Vec<usize> = (0..ctx.cpc.creases.len()).filter(|&c| hi.asg[c] != lo.asg[c]).collect();
+    let mut p = p;
+    if let Some(it) = std::env::var(format!("ITERS_{}", label.split_whitespace().next().unwrap_or(""))).ok().and_then(|v| v.parse().ok()) {
+        p.iters = it;
+    }
     let model = Model { m: &mesh, p: p.clone() };
     let cur0 = initial_cur(&mesh, &mesh.x_hi);
     let guide = std::env::var(format!("RIGID_{}", label.split_whitespace().next().unwrap_or(""))).ok().and_then(|c| make_guide(ctx, hi, &mesh, c.parse().ok()?));
@@ -415,6 +454,8 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let end = &frames.last().unwrap().x;
     let rms = rms_aligned(end, &mesh.x_lo);
     let (sg_ok, sg_n, sg_bad) = signs_at(&mesh, end, lo);
+    let sg_hito = signs_at(&mesh, &mesh.x_lo, lo).2;
+    let sg_ok_rel = sg_bad.iter().all(|c| sg_hito.contains(c));
     // medidas por fotograma
     let tm = std::time::Instant::now();
     let mut disps = Vec::new();
@@ -435,6 +476,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let (mut pen_peak, mut pen_peak_s, mut pen_frames) = (0usize, 0.0, 0usize);
     let (mut deep_peak, mut deep_peak_s, mut deep_frames) = (0usize, 0.0, 0usize);
     let (mut mot_max, mut mot_p99) = (0.0f64, 0.0f64);
+    let mut cls = [0usize; 3];
     let tau = ctx.thickness / ctx.d;
     let mut face_hits: std::collections::BTreeMap<usize, usize> = Default::default();
     let n = frames.len();
@@ -471,6 +513,10 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
             deep_peak = deep.len();
             deep_peak_s = f.s;
         }
+        for &(a, b) in &deep {
+            let (xa, xb) = (moving[mesh.tri_face[a]], moving[mesh.tri_face[b]]);
+            cls[if xa && xb { 0 } else if xa || xb { 1 } else { 2 }] += 1;
+        }
         if !deep.is_empty() {
             deep_frames += 1;
         }
@@ -496,12 +542,12 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         .collect();
     let (r, t) = kabsch(end, &mesh.x_lo);
     let join = end.iter().zip(&mesh.x_lo).map(|(p, q)| (r * p + t - q).norm()).fold(0.0, f64::max);
-    let ok = rms <= 5e-3 && sg_ok == sg_n && !st.capped;
+    let ok = rms <= 5e-3 && (sg_ok == sg_n || sg_ok_rel) && !st.capped;
     let bytes = n * mesh.paper.len() * 12;
     let line = format!(
-        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; estirado PROPIO del movimiento máx {:.2}% p99 máx {:.3}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (corte > τ) pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
-        moving.len(),
-        moving,
+        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?} (malos ya en el propio hito lo {:?}), E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; estirado PROPIO del movimiento máx {:.2}% p99 máx {:.3}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (corte > τ) pico {} pares (s={:.3}), {:.1}% de fotogramas, pares·fotograma grupo-grupo {} grupo-resto {} resto-resto {}, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
+        changed.len(),
+        changed,
         mesh.paper.len(),
         mesh.tris.len(),
         mesh.merged,
@@ -516,6 +562,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         sg_ok,
         sg_n,
         sg_bad,
+        signs_at(&mesh, &mesh.x_lo, lo).2,
         st.energy_end,
         st.gmax_end,
         n,
@@ -540,6 +587,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         deep_peak,
         deep_peak_s,
         100.0 * deep_frames as f64 / n as f64,
+        cls[0], cls[1], cls[2],
         zones,
         build_s,
         st.secs,
@@ -945,4 +993,91 @@ fn etapas_fase_b_tramos() {
             }
         }
     }
+}
+
+/// T0: ángulo de las bisagras del ala bajo el GIRO RÍGIDO del grupo frente al objetivo.
+#[test]
+#[ignore = "spike F4-T1e: diagnóstico del ala"]
+fn etapas_diag_ala() {
+    let (_cp, ctx) = crane();
+    let mut log = Vec::new();
+    let chain = crane_chain(&ctx, &mut log);
+    let (hi, lo) = (&chain[9], &chain[8]);
+    let mesh = tramo::build_tmesh(&ctx, hi, lo);
+    let g = make_guide(&ctx, hi, &mesh, 59).unwrap();
+    let mut stats: std::collections::BTreeMap<usize, (usize, usize, f64)> = Default::default();
+    for &s in &[0.75f64, 0.5, 0.25, 0.0] {
+        let r = g.rotate(&mesh.x_hi, g.sign * std::f64::consts::PI * (1.0 - s));
+        let model = tramo::Model { m: &mesh, p: tramo::Params::default() };
+        let cur = tramo::initial_cur(&mesh, &mesh.x_hi);
+        // ángulos siguiendo el giro desde s = 1 en 20 pasos (desenrollado continuo)
+        let mut cur2 = cur.clone();
+        for k in 1..=20 {
+            let rr = g.rotate(&mesh.x_hi, g.sign * std::f64::consts::PI * (1.0 - s) * k as f64 / 20.0);
+            for (hi_i, h) in mesh.hinges.iter().enumerate() {
+                if let Some((t, _)) = tramo::dihedral(&rr[h.c], &rr[h.d], &rr[h.a], &rr[h.b]) {
+                    cur2[hi_i] = tramo::unwrap(t, cur2[hi_i]);
+                }
+            }
+        }
+        let _ = r;
+        for (hi_i, h) in mesh.hinges.iter().enumerate() {
+            let Some(c) = h.crease else { continue };
+            if hi.asg[c] == lo.asg[c] {
+                continue;
+            }
+            let tgt = model.target(h, s);
+            let e = stats.entry(c).or_insert((0, 0, 0.0));
+            e.0 += 1;
+            if (cur2[hi_i] - tgt).abs() > 0.5 {
+                e.1 += 1;
+            }
+            e.2 = e.2.max((cur2[hi_i] - tgt).abs());
+        }
+        let _ = cur;
+        println!("s={s}: hecho");
+    }
+    for (c, (n, bad, mx)) in &stats {
+        println!("pliegue {c} ({:?}): {n} bisagras·s, {bad} lejos del objetivo (>0,5 rad), peor {mx:.2} rad", hi.asg[*c]);
+    }
+}
+
+/// T0: energía en s = 0 del hito exacto y del giro rígido de π, y relajación desde el giro.
+#[test]
+#[ignore = "spike F4-T1e: diagnóstico del ala 2"]
+fn etapas_diag_ala2() {
+    let (_cp, ctx) = crane();
+    let mut log = Vec::new();
+    let chain = crane_chain(&ctx, &mut log);
+    let (hi, lo) = (&chain[9], &chain[8]);
+    let mesh = tramo::build_tmesh(&ctx, hi, lo);
+    let g = make_guide(&ctx, hi, &mesh, 59).unwrap();
+    let mut p = tramo::Params::default();
+    p.gtol = 1e-7;
+    let model = tramo::Model { m: &mesh, p };
+    // cur siguiendo el giro (desenrollado continuo)
+    let mut cur = tramo::initial_cur(&mesh, &mesh.x_hi);
+    let mut xr = mesh.x_hi.clone();
+    for k in 1..=40 {
+        xr = g.rotate(&mesh.x_hi, g.sign * std::f64::consts::PI * k as f64 / 40.0);
+        for (i, h) in mesh.hinges.iter().enumerate() {
+            if let Some((t, _)) = tramo::dihedral(&xr[h.c], &xr[h.d], &xr[h.a], &xr[h.b]) {
+                cur[i] = tramo::unwrap(t, cur[i]);
+            }
+        }
+    }
+    let curlo: Vec<f64> = mesh.hinges.iter().map(|h| h.th_lo).collect();
+    let e_lo = model.eval(&mesh.x_lo, &curlo, 0.0, None).e;
+    let e_rot = model.eval(&xr, &cur, 0.0, None).e;
+    println!("E(hito lo) {e_lo:.3e}; E(giro rígido π) {e_rot:.3e}; RMS giro->lo {:.3}%·D", 100.0 * tramo::rms_aligned(&xr, &mesh.x_lo));
+    // bisagras peor servidas en el giro
+    let mut worst: Vec<(f64, usize)> = mesh.hinges.iter().enumerate().map(|(i, h)| ((cur[i] - model.target(h, 0.0)).abs(), i)).collect();
+    worst.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for &(d, i) in worst.iter().take(8) {
+        let h = &mesh.hinges[i];
+        println!("   bisagra {i} pliegue {:?} ({:?}->{:?}) θ_hi {:.2} θ_lo {:.2} giro {:.2} |Δ| {d:.2}", h.crease, h.crease.map(|c| hi.asg[c]), h.crease.map(|c| lo.asg[c]), h.th_hi, h.th_lo, cur[i]);
+    }
+    let (fr, st) = tramo::march(&model, xr.clone(), cur.clone(), 0.0, 0.0);
+    let end = &fr.last().unwrap().x;
+    println!("relajado desde el giro: E {:.3e} |g| {:.1e}, RMS a lo {:.3}%·D, {} pasos", st.energy_end, st.gmax_end, 100.0 * tramo::rms_aligned(end, &mesh.x_lo), st.lm_steps);
 }

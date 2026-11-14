@@ -781,6 +781,7 @@ pub fn march_guided(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f
     let mut sky = Skyline::new(m.m.paper.len(), &adj);
     let step_cost = 1 + sky.flops() / 1_000_000;
     let mut st = MarchStats { step_cost, ..Default::default() };
+    let xstart = x0.clone();
     let mut x = x0;
     let mut cur = cur0;
     let mut s = s_from;
@@ -793,6 +794,7 @@ pub fn march_guided(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f
         }
         let sn = if s - dt <= s_to + 1e-12 { s_to } else { s - dt };
         let guess = match guide {
+            Some(g) if std::env::var("GUIDE_ABS").is_ok() => g.rotate(&xstart, g.sign * std::f64::consts::PI * (s_from - sn)),
             Some(g) => g.rotate(&x, g.sign * std::f64::consts::PI * (s - sn)),
             None => x.clone(),
         };
