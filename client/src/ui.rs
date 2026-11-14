@@ -29,6 +29,9 @@ use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
+use crate::track_stages::{
+    milestone_marks, next_milestone, stage_at, tick_under_pointer, tick_x, StageMark,
+};
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -167,16 +170,45 @@ fn fold_bar(
             None => (bar.model.0.fraction(), false),
         }
     };
+    // Las ETAPAS de la pista (hitos planos certificados): marcas sobre la barra. Una pista de una
+    // sola etapa no las tiene.
+    let marks = if drives {
+        bar.figure.playable_track().map(|(t, _)| milestone_marks(t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let partial = drives && bar.figure.is_partial();
+    let mut jump_to = None;
     egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label("Plegado");
+            if !marks.is_empty() {
+                if ui.small_button("‹ etapa").on_hover_text("lleva la barra a la etapa anterior").clicked()
+                {
+                    jump_to = next_milestone(&marks, fraction, false);
+                }
+                // El carril más largo deja sitio a las marcas.
+                ui.spacing_mut().slider_width = 320.0;
+            }
             let slider = ui.add(
                 egui::Slider::new(&mut fraction, 0.0..=1.0)
                     .show_value(false)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             );
+            if !marks.is_empty() {
+                draw_stage_ticks(ui, &slider, &marks);
+                if ui.small_button("etapa ›").on_hover_text("lleva la barra a la etapa siguiente").clicked()
+                {
+                    jump_to = next_milestone(&marks, fraction, true);
+                }
+            }
             ui.monospace(format!("{:>3.0}%", fraction * 100.0));
-            ui.weak(if drives {
+            if let Some(mark) = stage_at(&marks, fraction).and_then(|m| m.label()) {
+                ui.weak(mark);
+            }
+            ui.weak(if partial {
+                "(tramo parcial: una etapa no se pudo animar)"
+            } else if drives {
                 "(plegado completo)"
             } else if physics_active {
                 "(fisica)"
@@ -229,7 +261,12 @@ fn fold_bar(
                     ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("refine_started_at")));
                 }
             }
-            if slider.changed() {
+            if let Some(target) = jump_to {
+                // «Etapa anterior/siguiente»: como arrastrar la barra, pero a un hito.
+                bar.anim.0.pause();
+                bar.anim.0.seek(target);
+                bar.figure.bar = target.clamp(0.0, 1.0);
+            } else if slider.changed() {
                 if drives {
                     // La barra manda sobre la reproducción: arrastrarla la pausa.
                     bar.anim.0.pause();
@@ -289,6 +326,30 @@ fn fold_bar(
             });
         }
     });
+}
+
+/// Pinta una marca vertical sobre el deslizador de la barra en cada hito interior de la pista y,
+/// al pasar el puntero junto a una, dice de qué etapa es («Etapa 3 de 9: pliegue invertido»).
+/// Solo dibuja y lee el puntero: no cambia la barra.
+fn draw_stage_ticks(ui: &egui::Ui, slider: &egui::Response, marks: &[StageMark]) {
+    let rect = slider.rect;
+    let rail = (rect.left(), rect.right(), rect.height());
+    let color = ui.visuals().weak_text_color();
+    for mark in marks.iter().filter(|m| m.is_interior()) {
+        let x = tick_x(rail.0, rail.1, rail.2, mark.u);
+        let (top, bottom) = (rect.center().y - 6.0, rect.center().y + 6.0);
+        ui.painter().line_segment(
+            [egui::pos2(x, top), egui::pos2(x, bottom)],
+            egui::Stroke::new(1.5_f32, color),
+        );
+    }
+    if let Some(pointer) = slider.hover_pos() {
+        if let Some(label) =
+            tick_under_pointer(marks, rail, pointer.x, 6.0).and_then(StageMark::label)
+        {
+            slider.clone().on_hover_text(label);
+        }
+    }
 }
 
 /// Ventana del command palette (Ctrl+K): buscador + catálogo filtrado.

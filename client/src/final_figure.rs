@@ -33,12 +33,14 @@ use figure_protocol::{
 
 use crate::appearance::LayerSupport;
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
+use crate::track_stages::{failure_items, failure_summary};
 use crate::track_view::TrackPose;
 
 #[cfg(not(target_arch = "wasm32"))]
 mod backend {
     //! Backend NATIVO: una tarea del pool de Bevy con cancelación por `AtomicBool`.
     use super::*;
+    use crate::track_disk_cache::TrackDiskCache;
     use bevy::tasks::AsyncComputeTaskPool;
     use figure_protocol::{track_messages, RunProgress, TrackOutcome};
     use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -84,22 +86,51 @@ mod backend {
 
     /// Lanza el cálculo de `req` (la figura y, tras certificarla, su pista) con el bucle único
     /// del motor. Publica por el canal lo mismo que el worker web: `Progress`, `Done` de la
-    /// figura, `TrackProgress` y los mensajes de la pista.
-    pub fn start(req: TrackRequest, sender: Sender<WorkerMsg>) -> Handle {
+    /// figura, `TrackStage` y `TrackProgress` de la pista y los mensajes de la pista.
+    ///
+    /// Con `disk`, el cálculo (siempre en el hilo del pool, nunca en el de la ventana) primero
+    /// busca la pista del patrón `hash` en la caché de disco: si está, solo calcula la figura (1 s)
+    /// y entrega la pista guardada; si no, la calcula y, si sale COMPLETA, la guarda DESPUÉS de
+    /// entregarla (la ventana no espera al disco).
+    pub fn start(
+        req: TrackRequest,
+        sender: Sender<WorkerMsg>,
+        disk: Option<TrackDiskCache>,
+        hash: u64,
+    ) -> Handle {
         let job = req.figure.job;
         start_task(job, sender, move |tx, cancel| {
             let (mut last_figure, mut last_track) = (0u64, 0u64);
-            let outcome = figure_protocol::run_job_and_track(
+            let keep_going = || !cancel.load(Ordering::Relaxed);
+            let on_figure_progress = |phase, units: u64, last: &mut u64| {
+                if units >= *last + PROGRESS_STEP {
+                    *last = units;
+                    let _ = tx.send(WorkerMsg::Progress { job, phase, units });
+                }
+            };
+            if let Some(track) = disk.as_ref().and_then(|d| d.load(hash)) {
+                let report = figure_protocol::run_job(
+                    &req.figure,
+                    |phase, units| on_figure_progress(phase, units, &mut last_figure),
+                    keep_going,
+                )?;
+                let has_figure = matches!(report.verdict, FigureVerdict::Figure(_));
+                let _ = tx.send(WorkerMsg::Done { job, report });
+                if has_figure {
+                    for msg in track_messages(job, &track) {
+                        let _ = tx.send(msg);
+                    }
+                }
+                return Some(());
+            }
+            let outcome = figure_protocol::run_job_and_track_staged(
                 &req,
                 |report| {
                     let _ = tx.send(WorkerMsg::Done { job, report: report.clone() });
                 },
                 |progress| match progress {
-                    RunProgress::Figure { phase, units }
-                        if units >= last_figure + PROGRESS_STEP =>
-                    {
-                        last_figure = units;
-                        let _ = tx.send(WorkerMsg::Progress { job, phase, units });
+                    RunProgress::Figure { phase, units } => {
+                        on_figure_progress(phase, units, &mut last_figure)
                     }
                     RunProgress::Track { phase, units, fold_t }
                         if units >= last_track + PROGRESS_STEP =>
@@ -114,12 +145,19 @@ mod backend {
                     }
                     _ => {}
                 },
-                || !cancel.load(Ordering::Relaxed),
+                |stage, stages| {
+                    let _ = tx.send(WorkerMsg::TrackStage { job, stage, stages });
+                },
+                keep_going,
             )?;
             // Sin figura certificada no hay pista: el `Done` de la figura ya lo dijo todo.
             if let TrackOutcome { track: Some(track), .. } = outcome {
                 for msg in track_messages(job, &track) {
                     let _ = tx.send(msg);
+                }
+                if let Some(disk) = &disk {
+                    // Un disco lleno o sin permiso solo significa que la próxima vez se recalcula.
+                    let _ = disk.store(hash, &track);
                 }
             }
             Some(())
@@ -396,11 +434,15 @@ pub enum TrackState {
     /// Sin pista (aún no hay figura certificada, o no la hay).
     Pending,
     /// La figura ya está y la pista se calcula; `fold_t` es el `t` por el que va el desplegado
-    /// (1 al empezar, 0 al acabar).
-    Computing { job: u64, hash: u64, fold_t: f32 },
+    /// (1 al empezar, 0 al acabar) y `stage` la etapa en curso (`k` de `N`, en el orden de
+    /// CÁLCULO: la 1 es la que acaba en la figura) si la pista es por etapas.
+    Computing { job: u64, hash: u64, fold_t: f32, stage: Option<(u32, u32)> },
     /// Pista completa de t = 0 a t = 1, con su pose en el visor.
     Complete { hash: u64, track: Arc<FoldTrack>, pose: TrackPose },
-    /// No hay pista completa: la barra usa el plegado de siempre y se avisa.
+    /// Una etapa no salió: la pista cubre solo del final de esa etapa a la figura (la barra
+    /// recorre ese tramo y lo dice). `why` es el aviso de la etapa, con sus pliegues.
+    Partial { hash: u64, track: Arc<FoldTrack>, pose: TrackPose, why: Approximation },
+    /// No hay pista recorrible: la barra usa el plegado de siempre y se avisa.
     Approximate { hash: u64, why: Approximation },
 }
 
@@ -411,6 +453,7 @@ impl TrackState {
             TrackState::Pending => None,
             TrackState::Computing { hash, .. }
             | TrackState::Complete { hash, .. }
+            | TrackState::Partial { hash, .. }
             | TrackState::Approximate { hash, .. } => Some(*hash),
         }
     }
@@ -419,12 +462,15 @@ impl TrackState {
 /// Lo que hay que decirle al usuario sobre el plegado del patrón actual.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Notice<'a> {
-    /// Calculando; `progress` ∈ [0, 1).
-    Computing { progress: f32, phase: Option<PhaseTag> },
+    /// Calculando; `progress` ∈ [0, 1) y, si la pista es por etapas, la etapa `k` de `N`.
+    Computing { progress: f32, phase: Option<PhaseTag>, stage: Option<(u32, u32)> },
     /// El patrón tiene un error (culpa del dibujo): los avisos localizados.
     PatternError(&'a FigureFailure),
     /// El patrón es válido pero el plegado completo no está disponible (no es culpa del dibujo).
     Approximate { summary: &'a str, items: &'a [FailureItem] },
+    /// Una etapa del plegado no se pudo animar; la barra recorre el resto. Sus pliegues se marcan
+    /// en el patrón.
+    StageFailed { summary: &'a str, items: &'a [FailureItem] },
 }
 
 /// El aviso del patrón de huella `doc_hash`, o `None` si todo va bien (pista completa o reposo).
@@ -446,15 +492,30 @@ pub fn notice<'a>(
             TrackState::Approximate { hash, why } if current(*hash) => {
                 Some(Notice::Approximate { summary: &why.summary, items: &why.items })
             }
-            _ => {
-                Some(Notice::Computing { progress: computing_progress(state, track), phase: None })
+            TrackState::Partial { hash, why, .. } if current(*hash) => {
+                Some(Notice::StageFailed { summary: &why.summary, items: &why.items })
             }
+            _ => Some(Notice::Computing {
+                progress: computing_progress(state, track),
+                phase: None,
+                stage: stage_of(track),
+            }),
         },
-        FigureState::Computing { phase, .. } => {
-            Some(Notice::Computing { progress: computing_progress(state, track), phase: *phase })
-        }
+        FigureState::Computing { phase, .. } => Some(Notice::Computing {
+            progress: computing_progress(state, track),
+            phase: *phase,
+            stage: None,
+        }),
         // Reposo o resultado de un patrón anterior: en cuanto el sistema lo vea, calcula.
-        _ => Some(Notice::Computing { progress: 0.0, phase: None }),
+        _ => Some(Notice::Computing { progress: 0.0, phase: None, stage: None }),
+    }
+}
+
+/// La etapa en curso de una pista que se calcula por etapas.
+fn stage_of(track: &TrackState) -> Option<(u32, u32)> {
+    match track {
+        TrackState::Computing { stage, .. } => *stage,
+        _ => None,
     }
 }
 
@@ -514,6 +575,27 @@ struct Cached {
     track: TrackState,
 }
 
+/// Dónde se guarda la pista calculada (recurso de la APP, no de la sesión: cambiar de proyecto no
+/// lo toca). Sin caché de disco (por defecto, los tests y la web) la pista solo se recuerda en
+/// memoria mientras dura la sesión.
+#[derive(Resource, Clone, Default)]
+pub struct TrackDiskRes {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub cache: Option<crate::track_disk_cache::TrackDiskCache>,
+}
+
+impl TrackDiskRes {
+    /// La caché real de escritorio: junto a los datos de la aplicación, con el límite por
+    /// defecto. Sin carpeta de datos del sistema, no hay caché.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_system() -> TrackDiskRes {
+        use crate::track_disk_cache::{default_dir, TrackDiskCache, DEFAULT_LIMIT_BYTES};
+        let cache = default_dir(dirs::data_dir().as_deref())
+            .map(|dir| TrackDiskCache::new(dir, DEFAULT_LIMIT_BYTES));
+        TrackDiskRes { cache }
+    }
+}
+
 /// Recurso de SESIÓN con el estado de la figura, el de su pista y el canal con el cálculo.
 #[derive(Resource)]
 pub struct FinalFigureRes {
@@ -539,6 +621,12 @@ pub struct FinalFigureRes {
     pub drives: bool,
     /// Triángulos que se atraviesan en el fotograma que se ve (lo fija `sync_track_view`).
     pub penetrating: usize,
+    /// Casilla «Marcar traspaso»: ¿se pinta en rojo el papel que se atraviesa en el fotograma
+    /// que se ve? Por defecto sí. Solo cambia lo que se ve, no el cálculo.
+    pub mark_penetration: bool,
+    /// Huella del patrón cuyo cálculo CANCELÓ el usuario (para no relanzarlo solo y ofrecer
+    /// «Calcular de nuevo»).
+    pub cancelled_hash: Option<u64>,
     /// Lo último calculado completo.
     cache: Option<Cached>,
     /// El patrón que se pidió (para resolver a geometría los pliegues que no abren).
@@ -564,6 +652,8 @@ impl Default for FinalFigureRes {
             adopted: None,
             drives: false,
             penetrating: 0,
+            mark_penetration: true,
+            cancelled_hash: None,
             cache: None,
             request_cp: None,
             assembler: TrackAssembler::new(),
@@ -628,6 +718,25 @@ impl FinalFigureRes {
         }
     }
 
+    /// La pista que la barra puede recorrer del patrón de ahora: la completa o, si una etapa no
+    /// salió, la parcial.
+    pub fn playable_track(&self) -> Option<(&Arc<FoldTrack>, &TrackPose)> {
+        match (&self.track, self.current_hash) {
+            (TrackState::Partial { hash, track, pose, .. }, Some(now)) if *hash == now => {
+                Some((track, pose))
+            }
+            _ => self.complete_track(),
+        }
+    }
+
+    /// ¿La pista que recorre la barra es solo un tramo (una etapa no salió)?
+    pub fn is_partial(&self) -> bool {
+        matches!(
+            (&self.track, self.current_hash),
+            (TrackState::Partial { hash, .. }, Some(now)) if *hash == now
+        )
+    }
+
     /// Cancela el cálculo en vuelo (si lo hay) y deja el estado en reposo.
     pub fn cancel(&mut self) {
         if let Some(handle) = self.handle.take() {
@@ -640,19 +749,78 @@ impl FinalFigureRes {
         }
     }
 
-    /// Pide la figura y la pista de `cp`, que sale del patrón de huella `hash`. El estado pasa a
-    /// «calculando» EN EL MISMO FOTOGRAMA. Si ya hay un cálculo en vuelo, se cancela.
+    /// «Cancelar» del panel: corta el cálculo y NO lo relanza solo mientras el patrón no cambie.
+    /// La barra queda con el plegado de siempre y el panel ofrece «Calcular de nuevo».
+    pub fn cancel_by_user(&mut self) {
+        let Some(hash) = self.state.hash().or_else(|| self.track.hash()) else { return };
+        if !self.is_busy() {
+            return;
+        }
+        if let Some(handle) = self.handle.take() {
+            backend::cancel(handle);
+        }
+        self.assembler = TrackAssembler::new();
+        self.cancelled_hash = Some(hash);
+        let why = format!(
+            "{APPROXIMATE_HEAD} Cancelaste el cálculo del plegado completo; la barra usa el \
+             plegado de siempre."
+        );
+        match &self.state {
+            // La figura ya está: solo se pierde la pista.
+            FigureState::Ready { .. } => {
+                self.track = TrackState::Approximate {
+                    hash,
+                    why: Approximation { summary: why, items: Vec::new() },
+                };
+            }
+            _ => {
+                self.state = FigureState::Failed {
+                    hash,
+                    failure: FigureFailure {
+                        blame: Blame::Engine,
+                        summary: why,
+                        items: Vec::new(),
+                    },
+                };
+                self.track = TrackState::Pending;
+            }
+        }
+    }
+
+    /// «Calcular de nuevo»: olvida lo cancelado y deja que el sistema vuelva a pedir el cálculo.
+    pub fn restart(&mut self) {
+        self.cancel();
+        self.cancelled_hash = None;
+        self.state = FigureState::Idle;
+        self.track = TrackState::Pending;
+    }
+
+    /// Pide la figura y la pista de `cp` (sin caché de disco; los tests). Ver [`Self::request_with`].
     pub fn request(&mut self, hash: u64, cp: CreasePattern) {
+        self.request_with(hash, cp, &TrackDiskRes::default());
+    }
+
+    /// Pide la figura y la pista de `cp`, que sale del patrón de huella `hash`. El estado pasa a
+    /// «calculando» EN EL MISMO FOTOGRAMA. Si ya hay un cálculo en vuelo, se cancela. Con caché de
+    /// disco (solo escritorio) la pista de un patrón ya calculado no se recalcula.
+    pub fn request_with(&mut self, hash: u64, cp: CreasePattern, disk: &TrackDiskRes) {
         self.cancel();
         self.next_job += 1;
         let job = self.next_job;
         self.state = FigureState::Computing { job, hash, phase: None, units: 0 };
         self.track = TrackState::Pending;
+        self.cancelled_hash = None;
         self.assembler = TrackAssembler::new();
         self.request_cp = Some(Arc::new(cp.clone()));
         let figure = FigureRequest { protocol: PROTOCOL, job, cp, work_cap: None, thickness: None };
         let req = TrackRequest { figure, track: FoldTrackParams::default() };
-        self.handle = Some(backend::start(req, self.sender.clone()));
+        #[cfg(not(target_arch = "wasm32"))]
+        let handle = backend::start(req, self.sender.clone(), disk.cache.clone(), hash);
+        #[cfg(target_arch = "wasm32")]
+        let handle = backend::start(req, self.sender.clone());
+        #[cfg(target_arch = "wasm32")]
+        let _ = (disk, hash);
+        self.handle = Some(handle);
     }
 
     /// Fija un fallo inmediato (el dibujo no se puede convertir en patrón).
@@ -711,8 +879,18 @@ impl FinalFigureRes {
                     self.finish_figure(job, report)
                 }
                 WorkerMsg::TrackProgress { job, fold_t, .. } if job == current => {
-                    if let TrackState::Computing { hash, .. } = self.track {
-                        self.track = TrackState::Computing { job, hash, fold_t };
+                    if let TrackState::Computing { hash, stage, .. } = self.track {
+                        self.track = TrackState::Computing { job, hash, fold_t, stage };
+                    }
+                }
+                WorkerMsg::TrackStage { job, stage, stages } if job == current => {
+                    if let TrackState::Computing { hash, fold_t, .. } = self.track {
+                        self.track = TrackState::Computing {
+                            job,
+                            hash,
+                            fold_t,
+                            stage: Some((stage, stages)),
+                        };
                     }
                 }
                 WorkerMsg::TrackDone { job, .. } if job == current => {
@@ -765,7 +943,7 @@ impl FinalFigureRes {
                 if let FigureVerdict::Figure(mesh) = report.verdict {
                     self.state = FigureState::Ready { hash, mesh: Arc::new(*mesh) };
                     // La pista llega a continuación por el mismo canal.
-                    self.track = TrackState::Computing { job, hash, fold_t: 1.0 };
+                    self.track = TrackState::Computing { job, hash, fold_t: 1.0, stage: None };
                 }
             }
         }
@@ -790,6 +968,23 @@ fn finished_track(hash: u64, track: Option<FoldTrack>, cp: Option<&CreasePattern
             return TrackState::Complete { hash, track: Arc::new(track), pose };
         }
     }
+    // Una etapa por etapas que no salió: se dice cuál y se marcan sus pliegues. Si queda un tramo
+    // (las etapas más plegadas, hasta la figura) la barra lo recorre; si no, la barra de siempre.
+    if let Some(failure) = track.metrics.failure.clone() {
+        let playable =
+            matches!(track.status, TrackStatus::Partial { .. }) && track.frame_count() > 0;
+        let why = Approximation {
+            summary: failure_summary(&failure, playable),
+            items: cp.map(|cp| failure_items(cp, &failure)).unwrap_or_default(),
+        };
+        return if playable {
+            // Sin fotograma plano no hay movimiento rígido al papel: la pista ya viene en el
+            // convenio de la figura.
+            TrackState::Partial { hash, track: Arc::new(track), pose: TrackPose::identity(), why }
+        } else {
+            TrackState::Approximate { hash, why }
+        };
+    }
     let why = match cp {
         Some(cp) => approximation_of(&track.status, cp),
         None => Approximation { summary: APPROXIMATE_HEAD.to_string(), items: Vec::new() },
@@ -802,13 +997,19 @@ fn finished_track(hash: u64, track: Option<FoldTrack>, cp: Option<&CreasePattern
 pub fn drive_final_figure(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
+    disk: Res<TrackDiskRes>,
     mut figure: ResMut<FinalFigureRes>,
 ) {
-    drive_once(&document.0, mode.0, &mut figure);
+    drive_once(&document.0, mode.0, &mut figure, &disk);
 }
 
 /// El paso testeable de [`drive_final_figure`].
-pub fn drive_once(document: &EditorDocument, in_editor_2d: bool, figure: &mut FinalFigureRes) {
+pub fn drive_once(
+    document: &EditorDocument,
+    in_editor_2d: bool,
+    figure: &mut FinalFigureRes,
+    disk: &TrackDiskRes,
+) {
     let hash = document.validation_hash();
     if figure.current_hash != Some(hash) {
         figure.current_hash = Some(hash);
@@ -830,7 +1031,7 @@ pub fn drive_once(document: &EditorDocument, in_editor_2d: bool, figure: &mut Fi
                 return;
             }
             match document.to_crease_pattern() {
-                Ok(cp) => figure.request(hash, cp),
+                Ok(cp) => figure.request_with(hash, cp, disk),
                 Err(err) => figure.fail_now(hash, failure_of_planar(&err)),
             }
         }
@@ -1188,23 +1389,23 @@ mod tests {
         pool();
         let mut res = FinalFigureRes::default();
         let doc = wb3_doc();
-        drive_once(&doc, true, &mut res);
+        drive_once(&doc, true, &mut res, &TrackDiskRes::default());
         assert!(matches!(res.state, FigureState::Idle), "en el 2D no se calcula");
-        drive_once(&doc, false, &mut res);
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
         let first = match res.state {
             FigureState::Computing { job, .. } => job,
             ref other => panic!("{other:?}"),
         };
-        drive_once(&doc, false, &mut res);
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job == first));
         settle(&mut res);
         assert!(matches!(res.state, FigureState::Ready { .. }));
-        drive_once(&doc, false, &mut res);
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
         assert!(matches!(res.state, FigureState::Ready { .. }), "mismo patron: sin recalcular");
-        drive_once(&miura_doc(), false, &mut res);
+        drive_once(&miura_doc(), false, &mut res, &TrackDiskRes::default());
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job != first));
         // Editar en el 2D mientras calcula lo cancela.
-        drive_once(&wb3_doc(), true, &mut res);
+        drive_once(&wb3_doc(), true, &mut res, &TrackDiskRes::default());
         assert!(matches!(res.state, FigureState::Idle), "{:?}", res.state);
     }
 
@@ -1217,6 +1418,7 @@ mod tests {
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(EditorDocumentRes(wb3_doc()));
         world.insert_resource(FinalFigureRes::default());
+        world.insert_resource(TrackDiskRes::default());
         world.clear_trackers();
         world.run_system_once(drive_final_figure).unwrap();
         assert!(!world.resource_ref::<EditorDocumentRes>().is_changed());
@@ -1321,7 +1523,7 @@ mod tests {
             notice(&ready(7), &approx_state(), Some(7)),
             Some(Notice::Approximate { summary: "s", .. })
         ));
-        let running = TrackState::Computing { job: 1, hash: 7, fold_t: 0.5 };
+        let running = TrackState::Computing { job: 1, hash: 7, fold_t: 0.5, stage: None };
         assert!(matches!(notice(&ready(7), &running, Some(7)), Some(Notice::Computing { .. })));
         let busy_figure = FigureState::Computing { job: 1, hash: 7, phase: None, units: 0 };
         assert!(matches!(notice(&busy_figure, &pending, Some(7)), Some(Notice::Computing { .. })));
@@ -1350,7 +1552,7 @@ mod tests {
         let p0 = computing_progress(&fig(None), &pending);
         let p1 = computing_progress(&fig(Some(PhaseTag::Search)), &pending);
         let p2 = computing_progress(&fig(Some(PhaseTag::Verify)), &pending);
-        let t = |fold_t| TrackState::Computing { job: 1, hash: 7, fold_t };
+        let t = |fold_t| TrackState::Computing { job: 1, hash: 7, fold_t, stage: None };
         let q0 = computing_progress(&ready(7), &t(1.0));
         let q1 = computing_progress(&ready(7), &t(0.5));
         let q2 = computing_progress(&ready(7), &t(0.0));
@@ -1555,7 +1757,7 @@ mod tests {
         let doc = editor_core::import::document_from_crease_pattern(&cp, 4).expect("documento");
         let mut res = FinalFigureRes::default();
         let t0 = Instant::now();
-        drive_once(&doc, false, &mut res);
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
         let started = t0.elapsed();
         settle(&mut res);
         let total = t0.elapsed();
@@ -1586,5 +1788,215 @@ mod tests {
             other => eprintln!("GRULLA pista: {other:?}"),
         }
         assert!(started < Duration::from_millis(250), "pedir no debe bloquear el fotograma");
+    }
+
+    // ------------------------------------------------------------ pista por etapas
+
+    /// GARANTIZA: el aviso de etapa del motor se guarda (es la etapa `k` de `N` en curso), el
+    /// progreso posterior NO lo borra, y el de otro `job` se descarta.
+    #[test]
+    fn the_stage_in_progress_is_recorded_and_survives_progress_messages() {
+        let mut res = computing_res(3, 9);
+        let tx = res.event_sender();
+        tx.send(WorkerMsg::Done { job: 3, report: wb3_report(3) }).unwrap();
+        tx.send(WorkerMsg::TrackStage { job: 3, stage: 2, stages: 9 }).unwrap();
+        res.poll();
+        assert!(matches!(res.track, TrackState::Computing { stage: Some((2, 9)), .. }));
+        tx.send(WorkerMsg::TrackProgress {
+            job: 3,
+            phase: engine::fold_track::TrackPhase::Stage,
+            units: 500,
+            fold_t: 0.3,
+        })
+        .unwrap();
+        tx.send(WorkerMsg::TrackStage { job: 99, stage: 8, stages: 9 }).unwrap();
+        res.poll();
+        assert!(matches!(res.track, TrackState::Computing { stage: Some((2, 9)), .. }));
+        match notice(&res.state, &res.track, Some(9)) {
+            Some(Notice::Computing { stage: Some((2, 9)), progress, .. }) => {
+                assert!(progress > 0.25 && progress < 1.0, "{progress}")
+            }
+            other => panic!("{other:?}"),
+        }
+        tx.send(WorkerMsg::TrackStage { job: 3, stage: 3, stages: 9 }).unwrap();
+        res.poll();
+        assert!(matches!(res.track, TrackState::Computing { stage: Some((3, 9)), .. }));
+    }
+
+    fn stage_failure() -> engine::fold_track::StageFailure {
+        engine::fold_track::StageFailure {
+            stage: 2,
+            stages: 9,
+            kind: engine::fold_track::StageFailKind::Blocked,
+            op: Some(engine::flat_milestones::OperationKind::Inverted),
+            creases: vec![],
+            faces: vec![],
+        }
+    }
+
+    /// El patrón de `wb3_doc` con los índices de dos de sus pliegues.
+    fn two_folds() -> (CreasePattern, Vec<u32>) {
+        let cp = cp_of(&wb3_doc());
+        let folds: Vec<u32> = (0..cp.creases.len() as u32)
+            .filter(|&i| cp.creases[i as usize].assignment.is_fold())
+            .take(2)
+            .collect();
+        (cp, folds)
+    }
+
+    /// GARANTIZA: una pista PARCIAL por etapas (una etapa no salió) la recorre la barra: es
+    /// recorrible, NO es completa, avisa con la etapa y marca sus pliegues en el patrón.
+    #[test]
+    fn a_partial_staged_track_is_playable_and_names_the_failed_stage() {
+        let (cp, folds) = two_folds();
+        let mut track = one_frame_track();
+        track.status =
+            TrackStatus::Partial { reason: TrackLimit::BudgetExhausted { t_reached: 0.5 } };
+        track.metrics.failure =
+            Some(engine::fold_track::StageFailure { creases: folds.clone(), ..stage_failure() });
+        let mut res = FinalFigureRes::default();
+        res.state = ready(9);
+        res.current_hash = Some(9);
+        res.track = finished_track(9, Some(track), Some(&cp));
+        assert!(matches!(res.track, TrackState::Partial { hash: 9, .. }), "{:?}", res.track);
+        assert!(res.playable_track().is_some(), "la barra la recorre");
+        assert!(res.complete_track().is_none(), "pero no es completa");
+        assert!(res.is_partial());
+        match notice(&res.state, &res.track, Some(9)) {
+            Some(Notice::StageFailed { summary, items }) => {
+                assert!(summary.contains("La etapa 2 de 9 no se pudo animar"), "{summary}");
+                assert_eq!(items.len(), folds.len(), "los pliegues de la etapa, en el documento");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// GARANTIZA: sin fotogramas no hay tramo que recorrer: la etapa fallida da una aproximación
+    /// que la nombra (con la barra de siempre), no una pista parcial vacía.
+    #[test]
+    fn a_failed_stage_without_frames_is_an_approximation_that_names_it() {
+        let (cp, folds) = two_folds();
+        let mut track = empty_track(TrackStatus::Unavailable {
+            reason: TrackLimit::BudgetExhausted { t_reached: 1.0 },
+        });
+        track.metrics.failure =
+            Some(engine::fold_track::StageFailure { creases: folds, ..stage_failure() });
+        match finished_track(9, Some(track), Some(&cp)) {
+            TrackState::Approximate { why, .. } => {
+                assert!(
+                    why.summary.contains("La etapa 2 de 9 no se pudo animar"),
+                    "{}",
+                    why.summary
+                );
+                assert!(why.summary.contains("plegado de siempre"), "{}", why.summary);
+                assert_eq!(why.items.len(), 2);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// GARANTIZA: una pista parcial de UNA sola etapa (sin etapa fallida) sigue siendo una
+    /// aproximación: su primer fotograma no es el papel plano y la pose no valdría.
+    #[test]
+    fn a_partial_single_stage_track_stays_an_approximation() {
+        let (cp, _) = two_folds();
+        let mut track = one_frame_track();
+        track.status =
+            TrackStatus::Partial { reason: TrackLimit::BudgetExhausted { t_reached: 0.5 } };
+        assert!(matches!(
+            finished_track(9, Some(track), Some(&cp)),
+            TrackState::Approximate { .. }
+        ));
+    }
+
+    /// GARANTIZA: «Cancelar» corta el cálculo y NO lo relanza solo (el patrón no cambió); el aviso
+    /// lo dice; «Calcular de nuevo» lo deja pedir otra vez.
+    #[test]
+    fn cancelling_by_the_user_does_not_restart_by_itself() {
+        pool();
+        let mut res = FinalFigureRes::default();
+        res.current_hash = Some(1);
+        res.request(1, cp_of(&wb3_doc()));
+        res.cancel_by_user();
+        assert!(!res.is_busy(), "cancelado");
+        assert_eq!(res.cancelled_hash, Some(1));
+        assert_eq!(decide(&res.state, &res.track, 1), Step::Nothing, "no se relanza solo");
+        match notice(&res.state, &res.track, Some(1)) {
+            Some(Notice::Approximate { summary, .. }) => {
+                assert!(summary.contains("Cancelaste"), "{summary}")
+            }
+            other => panic!("{other:?}"),
+        }
+        // un patrón distinto SÍ calcula
+        assert!(matches!(decide(&res.state, &res.track, 2), Step::Start { .. }));
+        res.restart();
+        assert_eq!(res.cancelled_hash, None);
+        assert_eq!(decide(&res.state, &res.track, 1), Step::Start { cancel_first: false });
+    }
+
+    /// GARANTIZA: cancelar con la figura ya hecha CONSERVA la figura (solo se pierde la pista).
+    #[test]
+    fn cancelling_after_the_figure_keeps_the_figure() {
+        let mut res = computing_res(3, 9);
+        let tx = res.event_sender();
+        tx.send(WorkerMsg::Done { job: 3, report: wb3_report(3) }).unwrap();
+        res.poll();
+        res.cancel_by_user();
+        assert!(matches!(res.state, FigureState::Ready { hash: 9, .. }), "{:?}", res.state);
+        assert!(matches!(res.track, TrackState::Approximate { hash: 9, .. }), "{:?}", res.track);
+    }
+
+    /// GARANTIZA: «Marcar traspaso» viene activada por defecto.
+    #[test]
+    fn the_penetration_marks_are_on_by_default() {
+        assert!(FinalFigureRes::default().mark_penetration);
+    }
+
+    /// GARANTIZA (nativo): la pista COMPLETA se guarda en disco tras calcularse y un pedido
+    /// posterior la LEE de ahí (no la recalcula): se prueba guardando una pista distinta bajo la
+    /// huella y viendo que es la que llega.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_track_is_saved_to_disk_and_reused_on_the_next_request() {
+        use crate::track_disk_cache::TrackDiskCache;
+        pool();
+        let t = tempfile::tempdir().unwrap();
+        let cache = TrackDiskCache::new(t.path().join("pistas"), 64 * 1024 * 1024);
+        let disk = TrackDiskRes { cache: Some(cache.clone()) };
+        let mut first = FinalFigureRes::default();
+        first.current_hash = Some(5);
+        first.request_with(5, cp_of(&wb3_doc()), &disk);
+        settle(&mut first);
+        let computed = match &first.track {
+            TrackState::Complete { track, .. } => track.clone(),
+            other => panic!("{other:?}"),
+        };
+        // El guardado ocurre en el hilo del cálculo, tras entregar la pista.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !cache.path_of(5).exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(cache.path_of(5).exists(), "la pista completa se guardó");
+        // Una pista reconocible bajo la misma huella: si llega, vino del disco.
+        let mut marked = (*computed).clone();
+        marked.diagonal = 123.5;
+        cache.store(5, &marked).unwrap();
+        let mut second = FinalFigureRes::default();
+        second.current_hash = Some(5);
+        second.request_with(5, cp_of(&wb3_doc()), &disk);
+        settle(&mut second);
+        assert_eq!(mesh_hash(&second), WB3_GOLDEN, "la figura se calcula igual");
+        match &second.track {
+            TrackState::Complete { track, .. } => assert_eq!(track.diagonal, 123.5),
+            other => panic!("{other:?}"),
+        }
+        // y sin caché la pista es la calculada
+        let mut third = FinalFigureRes::default();
+        third.request(5, cp_of(&wb3_doc()));
+        settle(&mut third);
+        match &third.track {
+            TrackState::Complete { track, .. } => assert_eq!(track.diagonal, computed.diagonal),
+            other => panic!("{other:?}"),
+        }
     }
 }

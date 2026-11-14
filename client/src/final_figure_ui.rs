@@ -23,7 +23,7 @@ use crate::appearance::{
 use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
 use crate::final_figure::{notice, FailureItem, FinalFigureRes, Notice};
-use crate::track_view::penetration_text;
+use crate::track_stages::penetration_summary;
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 
@@ -56,11 +56,15 @@ pub enum Tone {
 }
 
 /// Título y tono de un aviso.
-pub fn notice_title(notice: &Notice) -> (&'static str, Tone) {
+pub fn notice_title(notice: &Notice) -> (String, Tone) {
     match notice {
-        Notice::Computing { .. } => ("Calculando el plegado completo…", Tone::Info),
-        Notice::PatternError(_) => ("El patrón tiene un error", Tone::Error),
-        Notice::Approximate { .. } => ("Plegado aproximado", Tone::Warning),
+        Notice::Computing { stage: Some((k, n)), .. } => {
+            (format!("Calculando el plegado: etapa {k} de {n}"), Tone::Info)
+        }
+        Notice::Computing { .. } => ("Calculando el plegado completo…".to_string(), Tone::Info),
+        Notice::PatternError(_) => ("El patrón tiene un error".to_string(), Tone::Error),
+        Notice::Approximate { .. } => ("Plegado aproximado".to_string(), Tone::Warning),
+        Notice::StageFailed { .. } => ("Plegado parcial".to_string(), Tone::Warning),
     }
 }
 
@@ -69,7 +73,11 @@ pub fn notice_title(notice: &Notice) -> (&'static str, Tone) {
 pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
     match notice(&figure.state, &figure.track, figure.current_hash)? {
         Notice::PatternError(failure) => Some((Tone::Error, &failure.items)),
-        Notice::Approximate { items, .. } if !items.is_empty() => Some((Tone::Warning, items)),
+        Notice::Approximate { items, .. } | Notice::StageFailed { items, .. }
+            if !items.is_empty() =>
+        {
+            Some((Tone::Warning, items))
+        }
         _ => None,
     }
 }
@@ -86,6 +94,10 @@ fn tone_color(tone: Tone) -> egui::Color32 {
 enum PanelAction {
     /// «Ver en el patrón», con el punto a enfocar si lo hay.
     ViewInPattern(Option<(f64, f64)>),
+    /// «Cancelar» el cálculo en marcha.
+    Cancel,
+    /// «Calcular de nuevo» lo que se canceló.
+    Restart,
 }
 
 /// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
@@ -102,6 +114,10 @@ pub fn fold_panel(
         return Ok(()); // en el editor 2D no hay plegado que enseñar
     }
     let mut action = None;
+    // Lo que el panel cambia en el recurso se decide con COPIAS y se escribe al final, solo si
+    // cambió: así el recurso no se marca como modificado cada fotograma.
+    let cancelled = figure.cancelled_hash.is_some() && figure.cancelled_hash == figure.current_hash;
+    let mut mark_penetration = figure.mark_penetration;
     egui::Window::new("Plegado")
         .anchor(egui::Align2::LEFT_TOP, [8.0, 44.0])
         .resizable(false)
@@ -111,34 +127,64 @@ pub fn fold_panel(
             if let Some(n) = notice(&figure.state, &figure.track, figure.current_hash) {
                 let (title, tone) = notice_title(&n);
                 match n {
-                    Notice::Computing { progress, phase } => {
+                    Notice::Computing { progress, phase, stage } => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label(title);
+                            ui.label(&title);
                         });
                         ui.add(egui::ProgressBar::new(progress).desired_width(220.0));
                         if let Some(phase) = phase {
                             ui.weak(phase_label(phase));
                         }
+                        if stage.is_some() {
+                            ui.weak(
+                                "Es un cálculo único (puede tardar unos minutos): se guarda \
+                                 mientras el patrón no cambie.",
+                            );
+                        }
                         ui.weak("La barra sigue funcionando con el plegado de siempre.");
+                        if ui
+                            .small_button("Cancelar")
+                            .on_hover_text(
+                                "detiene el cálculo; la barra sigue con el plegado de siempre",
+                            )
+                            .clicked()
+                        {
+                            action = Some(PanelAction::Cancel);
+                        }
                         // Sin entrada del usuario egui no repintaría y el aviso se quedaría quieto.
                         ctx.request_repaint_after(std::time::Duration::from_millis(200));
                     }
                     Notice::PatternError(failure) => {
-                        action = notice_ui(ui, title, tone, &failure.summary, &failure.items, true);
+                        action =
+                            notice_ui(ui, &title, tone, &failure.summary, &failure.items, true);
                     }
                     Notice::Approximate { summary, items } => {
-                        action = notice_ui(ui, title, tone, summary, items, false);
+                        action = notice_ui(ui, &title, tone, summary, items, false);
+                        if cancelled && ui.small_button("Calcular de nuevo").clicked() {
+                            action = Some(PanelAction::Restart);
+                        }
+                    }
+                    Notice::StageFailed { summary, items } => {
+                        action = notice_ui(ui, &title, tone, summary, items, !items.is_empty());
                     }
                 }
                 ui.separator();
             }
-            // El traspaso del fotograma que se ve (solo existe en vuelo, nunca al 100 %).
-            if figure.drives {
-                if let Some(text) = penetration_text(figure.penetrating) {
-                    ui.colored_label(egui::Color32::from_rgb(235, 60, 50), text);
-                    ui.separator();
-                }
+            // El traspaso: un indicador compacto del recorrido (no un aviso fijo) y la casilla
+            // para el rojo del fotograma que se ve. Nunca hay rojo al 100 %.
+            let overlap = figure
+                .drives
+                .then(|| figure.playable_track())
+                .flatten()
+                .and_then(|(track, _)| penetration_summary(&track.metrics));
+            if let Some(text) = overlap {
+                ui.small(text);
+                ui.checkbox(&mut mark_penetration, "Marcar traspaso").on_hover_text(
+                    "pinta en rojo, sobre el papel, lo que se atraviesa en el fotograma que se ve. \
+                     En la figura final no ocurre.",
+                );
+                ui.separator();
             }
             // Se edita una COPIA y solo se escribe si algo cambió: así el recurso no se marca
             // como modificado cada fotograma.
@@ -153,9 +199,17 @@ pub fn fold_panel(
                 *appearance = edited;
             }
         });
-    if let Some(PanelAction::ViewInPattern(point)) = action {
-        figure.focus_on_enter = point;
-        writer.write(UiActionMsg(UiAction::ToggleEditor));
+    if mark_penetration != figure.mark_penetration {
+        figure.mark_penetration = mark_penetration;
+    }
+    match action {
+        Some(PanelAction::ViewInPattern(point)) => {
+            figure.focus_on_enter = point;
+            writer.write(UiActionMsg(UiAction::ToggleEditor));
+        }
+        Some(PanelAction::Cancel) => figure.cancel_by_user(),
+        Some(PanelAction::Restart) => figure.restart(),
+        None => {}
     }
     Ok(())
 }
@@ -446,11 +500,74 @@ mod tests {
     fn each_notice_has_its_own_title_and_tone() {
         let failure =
             crate::final_figure::failure_of_planar(&engine::planar::PlanarError::Disconnected);
-        let computing = Notice::Computing { progress: 0.1, phase: None };
+        let computing = Notice::Computing { progress: 0.1, phase: None, stage: None };
         let approx = Notice::Approximate { summary: "s", items: &[] };
-        assert_eq!(notice_title(&computing), ("Calculando el plegado completo…", Tone::Info));
+        assert_eq!(
+            notice_title(&computing),
+            ("Calculando el plegado completo…".to_string(), Tone::Info)
+        );
         assert_eq!(notice_title(&Notice::PatternError(&failure)).1, Tone::Error);
-        assert_eq!(notice_title(&approx), ("Plegado aproximado", Tone::Warning));
+        assert_eq!(notice_title(&approx), ("Plegado aproximado".to_string(), Tone::Warning));
+    }
+
+    /// GARANTIZA: con una pista por etapas el título dice en qué etapa va («etapa k de N»), y la
+    /// etapa que no salió tiene su propio aviso ámbar.
+    #[test]
+    fn the_staged_computation_says_which_stage_it_is_on() {
+        let staged = Notice::Computing { progress: 0.4, phase: None, stage: Some((3, 9)) };
+        assert_eq!(
+            notice_title(&staged),
+            ("Calculando el plegado: etapa 3 de 9".to_string(), Tone::Info)
+        );
+        let failed = Notice::StageFailed { summary: "s", items: &[] };
+        assert_eq!(notice_title(&failed), ("Plegado parcial".to_string(), Tone::Warning));
+    }
+
+    /// GARANTIZA: los pliegues de la etapa que no salió se marcan en el patrón en ÁMBAR.
+    #[test]
+    fn the_failed_stage_creases_are_marked_in_amber() {
+        use crate::final_figure::{Approximation, FigureState, TrackState};
+        use crate::track_view::TrackPose;
+        let item = FailureItem {
+            text: "t".into(),
+            detail: String::new(),
+            geom: CulpritGeom::Segment([[0.0, 0.0], [1.0, 1.0]]),
+        };
+        let track = engine::fold_track::FoldTrack {
+            status: engine::fold_track::TrackStatus::Complete,
+            metrics: Default::default(),
+            diagonal: 1.0,
+            paper: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            frames: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            fold_t: vec![1.0],
+            arc: vec![1.0],
+            pen_offsets: vec![],
+            pen_tris: vec![],
+        };
+        let pose = TrackPose::of(&track).unwrap();
+        let mesh = std::sync::Arc::new(figure_protocol::FigureMesh {
+            thickness: 0.01,
+            points: vec![],
+            nodes: vec![],
+            triangles: vec![],
+            face_flipped: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            bar_strain: None,
+        });
+        let mut figure = FinalFigureRes::default();
+        figure.state = FigureState::Ready { hash: 7, mesh };
+        figure.current_hash = Some(7);
+        figure.track = TrackState::Partial {
+            hash: 7,
+            track: std::sync::Arc::new(track),
+            pose,
+            why: Approximation { summary: "s".into(), items: vec![item] },
+        };
+        let (tone, items) = marks(&figure).expect("la etapa que no salio se marca");
+        assert_eq!((tone, items.len()), (Tone::Warning, 1));
     }
 
     /// GARANTIZA: en el patrón 2D solo se marca un problema LOCALIZADO del patrón de ahora: rojo

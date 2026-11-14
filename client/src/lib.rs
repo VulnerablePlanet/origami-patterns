@@ -76,7 +76,10 @@ pub mod read_only;
 pub mod rename;
 pub mod selection;
 pub mod toasts;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod track_disk_cache;
 pub mod track_layers;
+pub mod track_stages;
 pub mod track_systems;
 pub mod track_view;
 pub mod ui;

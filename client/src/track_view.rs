@@ -59,6 +59,13 @@ pub struct TrackPose {
 }
 
 impl TrackPose {
+    /// La pose de una pista PARCIAL: sin fotograma plano no hay movimiento rígido al papel que
+    /// calcular, y la pista ya está en el convenio de la figura (plano `(x, y)`, `z` hacia arriba),
+    /// que es el del visor salvo la z espejada de [`TrackPose::render`]: la identidad.
+    pub fn identity() -> TrackPose {
+        TrackPose { rot: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], trans: [0.0; 3] }
+    }
+
     /// La pose de `track` (`None` si no tiene fotogramas).
     pub fn of(track: &FoldTrack) -> Option<TrackPose> {
         let (rot, trans) = track.rigid_to_paper()?;
@@ -182,14 +189,6 @@ pub fn crease_edges(track: &FoldTrack, cp: &CreasePattern) -> Vec<CreaseEdge> {
     out
 }
 
-/// El aviso del traspaso, o `None` si no hay.
-pub fn penetration_text(count: usize) -> Option<&'static str> {
-    (count > 0).then_some(
-        "En este punto del plegado el papel se atraviesa en la zona marcada. En la figura final \
-         no ocurre.",
-    )
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -251,6 +250,26 @@ pub(crate) mod tests {
         assert_eq!(adoption(0.37, false), Adoption { bar: 0.37, play: false });
         assert_eq!(adoption(1.5, false).bar, 1.0);
         assert_eq!(adoption(-0.2, false).bar, 0.0);
+    }
+
+    /// GARANTIZA: la pose identidad (pista parcial) coincide con la pose calculada de una pista
+    /// cuyo fotograma plano ya está sobre el papel: no mueve nada y conserva el espejo de z.
+    #[test]
+    fn the_identity_pose_matches_a_track_already_lying_on_the_paper() {
+        let mut flat = miura().clone();
+        // El fotograma 0 sobre el papel (x, y, 0): el ajuste rígido es la identidad.
+        let n = flat.node_count();
+        for i in 0..n {
+            flat.frames[3 * i] = flat.paper[i][0];
+            flat.frames[3 * i + 1] = flat.paper[i][1];
+            flat.frames[3 * i + 2] = 0.0;
+        }
+        let fitted = TrackPose::of(&flat).unwrap();
+        let identity = TrackPose::identity();
+        for p in [[0.3, 0.4, 0.0], [0.1, 0.9, 0.02], [0.7, 0.2, -0.05]] {
+            let (a, b) = (fitted.render(p), identity.render(p));
+            assert!((a - b).length() < 1e-4, "{a:?} {b:?}");
+        }
     }
 
     // ------------------------------------------------------------ el recorrido
@@ -393,14 +412,6 @@ pub(crate) mod tests {
         let k = (0..t.frame_count()).find(|&k| !t.penetrating(k).is_empty()).expect("wb3 traspasa");
         assert_eq!(penetrating_at(t, f64::from(t.arc[k])), t.penetrating(k));
         assert!(penetrating_at(t, 1.0).is_empty(), "en la figura final nunca hay rojo");
-    }
-
-    /// GARANTIZA: el aviso del traspaso solo existe si hay triángulos que se atraviesan.
-    #[test]
-    fn the_penetration_text_only_exists_with_penetration() {
-        assert!(penetration_text(0).is_none());
-        let text = penetration_text(3).unwrap();
-        assert!(text.contains("se atraviesa"), "{text}");
     }
 
     /// GARANTIZA: `frame_positions_into` da lo mismo que `frame_positions` y REUSA el búfer: no

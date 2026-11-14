@@ -39,11 +39,18 @@ pub struct PenetrationOverlay;
 #[derive(Resource)]
 pub struct PenetrationMeshRes(pub Handle<Mesh>);
 
-/// ¿La pista gobierna el papel del 3D ahora? Solo con una pista completa del patrón de ahora, en
-/// la vista 3D y ya asentada (durante la transición 2D↔3D manda el plegado de siempre, que es el
-/// que sabe mezclarse con el patrón plano).
+/// ¿La pista gobierna el papel del 3D ahora? Solo con una pista recorrible (completa o el tramo
+/// parcial de una etapa que no salió) del patrón de ahora, en la vista 3D y ya asentada (durante
+/// la transición 2D↔3D manda el plegado de siempre, que es el que sabe mezclarse con el patrón
+/// plano).
 pub fn drives_paper(figure: &FinalFigureRes, in_editor_2d: bool, settled_3d: bool) -> bool {
-    !in_editor_2d && settled_3d && figure.complete_track().is_some()
+    !in_editor_2d && settled_3d && figure.playable_track().is_some()
+}
+
+/// ¿Se pinta el rojo del traspaso? Con algo que se atraviesa en el fotograma que se ve Y la
+/// casilla «Marcar traspaso» activada.
+pub fn overlay_visible(penetrating: usize, mark_penetration: bool) -> bool {
+    penetrating > 0 && mark_penetration
 }
 
 /// Adopta la pista en la barra la primera vez que hay una completa para este patrón: la barra
@@ -54,7 +61,7 @@ pub fn adopt(
     engine_playing: bool,
 ) -> Option<Adoption> {
     let hash = figure.current_hash?;
-    if figure.complete_track().is_none() || figure.adopted == Some(hash) {
+    if figure.playable_track().is_none() || figure.adopted == Some(hash) {
         return None;
     }
     let adoption = track_view::adoption(engine_fraction, engine_playing);
@@ -118,7 +125,7 @@ pub fn adopt_track_bar(
     mut anim: ResMut<FoldAnimationRes>,
 ) {
     // Sin pista nueva que adoptar no se pide acceso mutable: la barra no se marca cada fotograma.
-    if figure.complete_track().is_none() || figure.adopted == figure.current_hash {
+    if figure.playable_track().is_none() || figure.adopted == figure.current_hash {
         return;
     }
     let (fraction, physics_playing) = match physics.0.as_ref() {
@@ -202,14 +209,16 @@ pub fn build_track_cache(
     document: Res<EditorDocumentRes>,
     mut cache: ResMut<TrackCache>,
 ) {
-    let Some((track, pose)) = figure.complete_track() else { return };
+    let Some((track, pose)) = figure.playable_track() else { return };
     let Some(hash) = figure.current_hash else { return };
     if cache.hash == Some(hash) {
         return;
     }
     let cp = document.0.to_crease_pattern().ok();
+    // Las capas son de la figura certificada y se pintan sobre la pista COMPLETA: con un tramo
+    // parcial no hay modos de capas.
     let mesh = match &figure.state {
-        FigureState::Ready { hash: h, mesh } if *h == hash => Some(mesh),
+        FigureState::Ready { hash: h, mesh } if *h == hash && !figure.is_partial() => Some(mesh),
         _ => None,
     };
     *cache = TrackCache::build(hash, track, cp.as_ref(), mesh.map(|m| (&**m, pose)));
@@ -283,7 +292,7 @@ pub fn sync_track_view(
         }
     }
     // Modos de capas: la figura certificada sustituye al papel solo con la barra al 100 %.
-    let layers = layer_support(drives, figure.bar);
+    let layers = layer_support(drives && figure.complete_track().is_some(), figure.bar);
     if figure.layers != layers {
         figure.layers = layers;
     }
@@ -305,7 +314,7 @@ pub fn sync_track_view(
                 }
             }
         };
-    let Some((track, pose)) = figure.complete_track().filter(|_| drives) else {
+    let Some((track, pose)) = figure.playable_track().filter(|_| drives) else {
         hide(&mut overlays);
         if figure.penetrating != 0 {
             figure.penetrating = 0;
@@ -362,7 +371,11 @@ pub fn sync_track_view(
             }
         }
     }
-    let target = if figure.penetrating > 0 { Visibility::Inherited } else { Visibility::Hidden };
+    let target = if overlay_visible(figure.penetrating, figure.mark_penetration) {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
     for mut visibility in &mut overlays {
         if *visibility != target {
             *visibility = target;
@@ -418,6 +431,143 @@ mod tests {
         let mut approx = FinalFigureRes::default();
         approx.current_hash = Some(7);
         assert!(!drives_paper(&approx, false, true), "sin pista");
+    }
+
+    /// La Miura 4x4 plegada solo hasta su hito de 12 pliegues: 3 etapas SIMPLES forzadas con
+    /// `StageMode::Always` (~0,1 s). Devuelve el patrón del documento, la pista por etapas y la
+    /// figura certificada.
+    fn staged_miura() -> (engine::cp::CreasePattern, FoldTrack, FigureMesh) {
+        use engine::flat_figure::{
+            FinalFigureJob, FinalFigureOutcome, FinalFigureParams, FinalStatus,
+        };
+        use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+        use engine::fold_track::{FoldTrackParams, StageMode};
+        use figure_protocol::{
+            run_job_and_track, FigureRequest, FigureVerdict, TrackRequest, PROTOCOL,
+        };
+        let base = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5)
+            .unwrap()
+            .to_crease_pattern()
+            .unwrap();
+        let mut job = FinalFigureJob::new(&base, FinalFigureParams::default());
+        while let FinalStatus::Running { .. } = job.step(u64::MAX) {}
+        let (convex, fig) = match (job.convex_input().cloned(), job.into_outcome()) {
+            (Some(c), Some(FinalFigureOutcome::Figure(f))) => (c, *f),
+            _ => panic!("la Miura tiene figura"),
+        };
+        let mut chain = MilestoneJob::new(&convex, &fig, MilestoneParams::default()).unwrap();
+        while let MilestoneStep::Running { .. } = chain.step(u64::MAX) {}
+        let chain = chain.into_outcome().unwrap();
+        let mut cp = base.clone();
+        for (c, a) in cp.creases.iter_mut().zip(&chain.milestones[3].assignment) {
+            c.assignment = *a;
+            c.target_fold_angle = match a {
+                CreaseAssignment::Mountain => -std::f64::consts::PI,
+                CreaseAssignment::Valley => std::f64::consts::PI,
+                _ => 0.0,
+            };
+        }
+        let req = TrackRequest {
+            figure: FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp: cp.clone(),
+                work_cap: None,
+                thickness: None,
+            },
+            track: FoldTrackParams { staged: StageMode::Always, ..FoldTrackParams::default() },
+        };
+        let mut mesh = None;
+        let out = run_job_and_track(
+            &req,
+            |report| {
+                if let FigureVerdict::Figure(m) = &report.verdict {
+                    mesh = Some((**m).clone());
+                }
+            },
+            |_| {},
+            || true,
+        )
+        .expect("sin cancelar");
+        (cp, out.track.expect("hay pista"), mesh.expect("hay figura"))
+    }
+
+    /// GARANTIZA (punto 6): una pista de VARIAS etapas (misma forma de `FoldTrack`) funciona con
+    /// todo lo que cuelga de la pista: el caché (triángulos, pliegues del documento sobre la
+    /// pista, UV de la textura, capas por color), los fotogramas de la barra y el rojo del
+    /// traspaso; y sus marcas de etapa caen EXACTAMENTE en el fotograma del hito.
+    #[test]
+    fn a_staged_track_works_with_every_view_mode() {
+        use crate::track_stages::milestone_marks;
+        let (cp, track, mesh) = staged_miura();
+        assert_eq!(track.status, TrackStatus::Complete);
+        assert_eq!(track.metrics.stages, 3, "pista de tres etapas");
+        let pose = TrackPose::of(&track).expect("pista con fotogramas");
+        let cache = TrackCache::build(1, &track, Some(&cp), Some((&mesh, &pose)));
+        // aspecto «natural» + pliegues: triángulos, pliegues del documento y UV de textura
+        assert_eq!(cache.triangles.len(), track.triangles.len());
+        assert_eq!(cache.uvs.len(), 3 * track.triangles.len(), "textura: 3 UV por triángulo");
+        assert!(!cache.creases.is_empty(), "las líneas de pliegue caen sobre la pista");
+        // modo «capas por color»: una capa por triángulo y al menos una capa
+        assert_eq!(cache.layers.per_triangle.len(), track.triangles.len());
+        assert!(cache.layers.max >= 1);
+        // la barra: en cualquier punto hay una posición por nodo; al 100 % es la figura exacta
+        for u in [0.0, 0.37, 1.0] {
+            let shown = track_view::frame_positions(&track, &pose, u).expect("fotograma");
+            assert_eq!(shown.len(), track.node_count());
+        }
+        assert_eq!(track_view::penetrating_at(&track, 1.0).len(), 0, "al 100 % nunca hay rojo");
+        // las marcas de etapa: crecientes, dos interiores, y en ellas la barra enseña el hito
+        let marks = milestone_marks(&track);
+        assert_eq!(marks.len(), 4, "papel, dos hitos intermedios y la figura");
+        assert!(marks.windows(2).all(|w| w[0].u < w[1].u), "{marks:?}");
+        assert_eq!(marks.iter().filter(|m| m.is_interior()).count(), 2);
+        for (mark, ms) in marks.iter().zip(&track.metrics.milestones) {
+            let at_mark = track_view::frame_positions(&track, &pose, mark.u).unwrap();
+            let at_frame = track.frame(ms.frame as usize);
+            for (i, p) in at_mark.iter().enumerate() {
+                let expect = pose.render([
+                    f64::from(at_frame[3 * i]),
+                    f64::from(at_frame[3 * i + 1]),
+                    f64::from(at_frame[3 * i + 2]),
+                ]);
+                assert!((*p - expect).length() < 1e-4, "hito {}", mark.index);
+            }
+        }
+    }
+
+    /// GARANTIZA: el tramo parcial de una etapa que no salió TAMBIÉN gobierna el papel (la barra
+    /// lo recorre), pero no habilita los modos de capas (no es la figura completa).
+    #[test]
+    fn a_partial_track_also_drives_the_paper_but_not_the_layer_modes() {
+        let track = one_frame_track();
+        let mut figure = FinalFigureRes::default();
+        figure.track = TrackState::Partial {
+            hash: 7,
+            pose: TrackPose::identity(),
+            track: Arc::new(track),
+            why: crate::final_figure::Approximation { summary: "s".into(), items: vec![] },
+        };
+        figure.current_hash = Some(7);
+        assert!(drives_paper(&figure, false, true));
+        assert!(!drives_paper(&figure, true, true), "en el editor 2D no");
+        assert!(figure.complete_track().is_none());
+        assert_eq!(
+            layer_support(figure.complete_track().is_some(), 1.0),
+            crate::appearance::LayerSupport::NeedsCompleteFold
+        );
+        // y la barra la adopta como a cualquier pista recorrible
+        assert!(adopt(&mut figure, 0.3, false).is_some());
+    }
+
+    /// GARANTIZA: el rojo del traspaso se pinta solo con algo que se atraviesa Y la casilla
+    /// «Marcar traspaso» activada.
+    #[test]
+    fn the_red_shows_only_with_penetration_and_the_checkbox_on() {
+        assert!(overlay_visible(3, true));
+        assert!(!overlay_visible(3, false), "casilla apagada");
+        assert!(!overlay_visible(0, true), "nada que marcar");
+        assert!(!overlay_visible(0, false));
     }
 
     // ------------------------------------------------------------ adoptar

@@ -395,6 +395,9 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .init_resource::<crate::final_figure::FinalFigureRes>()
+            // Dónde se guarda la pista calculada: sin caché de disco salvo que el arranque
+            // (`main`) la ponga; es de la APP, no de la sesión.
+            .init_resource::<crate::final_figure::TrackDiskRes>()
             // La apariencia del 3D es de la APP, no de la sesión: ver `appearance`.
             .init_resource::<crate::appearance::RenderAppearance>()
             .init_resource::<crate::appearance_render::AppearanceStatus>()
