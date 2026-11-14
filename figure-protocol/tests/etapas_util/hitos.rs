@@ -52,6 +52,20 @@ pub fn realize_hito(
     asg: Vec<CreaseAssignment>,
     expected: Option<&HashMap<u64, bool>>,
 ) -> Result<Hito, String> {
+    realize_hito_rel(ctx, name, asg, expected, &[])
+}
+
+/// [`realize_hito`] con los mapas del hito VECINO (`old`): el orden esperado de un par se da en
+/// el marco del vecino; si en el marco del hito nuevo esas caras salen VOLTEADAS (el marco ancla
+/// una cara del grupo que se deshace y lo quieto aparece reflejado), «encima» y «debajo» se
+/// intercambian: el orden físico se conserva (F4-T1f; ORIENT=0 restaura lo anterior).
+pub fn realize_hito_rel(
+    ctx: &Ctx,
+    name: &str,
+    asg: Vec<CreaseAssignment>,
+    expected: Option<&HashMap<u64, bool>>,
+    old: &[Aff],
+) -> Result<Hito, String> {
     let t0 = Instant::now();
     let cp = cp_with(ctx, &asg);
     let params = FinalFigureParams { thickness: Some(ctx.thickness), ..Default::default() };
@@ -87,9 +101,12 @@ pub fn realize_hito(
     let mut disagree = 0;
     let mut imposed = false;
     if let Some(exp) = expected {
+        let orient = std::env::var("ORIENT").map(|v| v != "0").unwrap_or(true) && !old.is_empty();
         let mut merged = st.order.clone();
         for (k, v) in &st.order {
             if let Some(e) = exp.get(k) {
+                let (a, _) = engine::flat_layers::math::unpair_key(*k);
+                let e = &(if orient && st.maps[a as usize].det() * old[a as usize].det() < 0.0 { !*e } else { *e });
                 if e != v {
                     disagree += 1;
                     merged.insert(*k, *e);
@@ -267,6 +284,7 @@ pub fn realize_undo(
     x: &[bool],
     exp: &HashMap<u64, bool>,
     max_tries: usize,
+    old: &[Aff],
 ) -> Result<(Hito, Vec<usize>, usize), String> {
     let internal: Vec<usize> = ctx
         .topo
@@ -306,7 +324,7 @@ pub fn realize_undo(
         if tries > max_tries {
             break;
         }
-        match realize_hito(ctx, name, a, Some(exp)) {
+        match realize_hito_rel(ctx, name, a, Some(exp), old) {
             Ok(h) => return Ok((h, flipped, tries)),
             Err(e) => last_err = e,
         }

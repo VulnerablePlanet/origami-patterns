@@ -66,7 +66,7 @@ fn etapas_hitos() {
         match undo_reflect(&ctx, h, c0, face) {
             Ok((asg, x, exp)) => {
                 let nx = x.iter().filter(|b| **b).count();
-                match realize_undo(&ctx, &format!("sin_{c0}"), asg, &x, &exp, 4096) {
+                match realize_undo(&ctx, &format!("sin_{c0}"), asg, &x, &exp, 4096, &h.st.maps) {
                     Ok((nh, flipped, tries)) => {
                         println!(
                             "deshacer recta de {c0}: X {nx} caras {:?}; volteados {:?} ({tries} intentos); quedan {} plegados; pila {} figura {} nodos/{} tri; orden distinto del esperado {} (impuesto {}); {:.0} ms",
@@ -265,7 +265,7 @@ fn undo_step(ctx: &Ctx, h: &Hito, cands: &[usize], face: Option<usize>, name: &s
         .find(|&c| h.asg[c].is_fold() && undo_reflect(ctx, h, c, face).is_ok())
         .ok_or(format!("{name}: ninguna recta de {cands:?} deja la cara {face:?} a un lado"))?;
     let (asg, x, exp) = undo_reflect(ctx, h, c0, face)?;
-    let (nh, flipped, tries) = realize_undo(ctx, name, asg, &x, &exp, 4096)?;
+    let (nh, flipped, tries) = realize_undo(ctx, name, asg, &x, &exp, 4096, &h.st.maps)?;
     let xs: Vec<usize> = (0..x.len()).filter(|&f| x[f]).collect();
     let desc = format!(
         "{name}: recta de {c0}, X {} caras {:?}, volteados {:?} ({tries} intentos), quedan {} plegados, pila {}, figura {} nodos/{} tri, orden resto-resto cambiado por el resolvedor {} (impuesto {}), {:.0} ms",
@@ -1191,7 +1191,7 @@ fn auto_chain(ctx: &Ctx, log: &mut Vec<String>) -> (Vec<Hito>, usize, usize) {
         for (a, c, f) in &cands {
             explored += 1;
             let Ok((asg, x, exp)) = undo_reflect(ctx, h, *c, Some(*f)) else { continue };
-            match realize_undo(ctx, &format!("auto{}", chain.len()), asg, &x, &exp, 256) {
+            match realize_undo(ctx, &format!("auto{}", chain.len()), asg, &x, &exp, 256, &h.st.maps) {
                 Ok((nh, flipped, tries)) => {
                     realizations += tries;
                     let xs: Vec<usize> = (0..x.len()).filter(|&g| x[g]).collect();
