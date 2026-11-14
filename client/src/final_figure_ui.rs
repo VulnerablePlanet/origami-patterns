@@ -17,7 +17,9 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use figure_protocol::{CulpritGeom, PhaseTag};
 
-use crate::appearance::{LayerSupport, ModeKind, RenderAppearance, ViewMode};
+use crate::appearance::{
+    is_translucent, LayerSupport, ModeKind, RenderAppearance, ViewMode, MIN_PAPER_OPACITY,
+};
 use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
 use crate::final_figure::{notice, FailureItem, FinalFigureRes, Notice};
@@ -229,7 +231,24 @@ fn appearance_section(
             ViewMode::LayerDensity | ViewMode::LayerColor | ViewMode::Natural => {}
         }
         if mode != ViewMode::Natural && ui.small_button("Valores iniciales").clicked() {
-            *appearance = RenderAppearance { mode, ..RenderAppearance::default() };
+            // La opacidad es de toda la vista, no del modo: se conserva.
+            *appearance = RenderAppearance {
+                mode,
+                paper_opacity: appearance.paper_opacity,
+                ..RenderAppearance::default()
+            };
+        }
+        ui.separator();
+        ui.add(
+            egui::Slider::new(&mut appearance.paper_opacity, MIN_PAPER_OPACITY..=1.0)
+                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
+                .text("Opacidad del papel"),
+        );
+        if is_translucent(appearance.paper_opacity) {
+            ui.weak(
+                "Ilustrativo: deja ver los pliegues y las capas que quedan dentro. Con varias \
+                 capas el color mezclado no dice cuál está delante (lee las capas al 100 %).",
+            );
         }
         // Leyenda: solo de lo que de verdad se está pintando.
         if appearance.effective_mode(support) == mode && mode != ViewMode::Natural {

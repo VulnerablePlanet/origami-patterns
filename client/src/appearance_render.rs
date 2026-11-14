@@ -17,9 +17,10 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use bevy::render::render_resource::Face;
 
-use crate::app::PaperMesh;
+use crate::app::{PaperMesh, PaperSurface};
 use crate::appearance::{
-    figure_side_buffers, paper_side_buffers, RenderAppearance, SideBuffers, ViewMode,
+    apply_opacity, clamp_opacity, figure_side_buffers, is_translucent, paper_side_buffers,
+    RenderAppearance, SideBuffers, ViewMode,
 };
 use crate::editor_ui::EditorModeRes;
 use crate::final_figure::FinalFigureRes;
@@ -40,6 +41,41 @@ pub struct AppearanceMeshes {
     pub figure: [Handle<Mesh>; 2],
 }
 
+/// Los materiales de las entidades de lado (comparten los dos lados del papel y de la figura).
+#[derive(Resource)]
+pub struct AppearanceMaterials {
+    pub toward: Handle<StandardMaterial>,
+    pub away: Handle<StandardMaterial>,
+}
+
+/// Sistema: aplica la «Opacidad del papel» al material del papel natural y a los de los lados.
+/// Solo toca los materiales cuando la opacidad CAMBIA (no hay trabajo por fotograma), y al volver
+/// al 100 % los deja como estaban sin translucidez.
+pub fn apply_paper_opacity(
+    appearance: Res<RenderAppearance>,
+    sides: Res<AppearanceMaterials>,
+    natural: Query<&MeshMaterial3d<StandardMaterial>, With<PaperSurface>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut status: ResMut<AppearanceStatus>,
+) {
+    let opacity = clamp_opacity(appearance.paper_opacity);
+    if status.opacity_applied == Some(opacity.to_bits()) {
+        return;
+    }
+    // Al arrancar (nada aplicado) y al 100 % no hay nada que cambiar: el material es el de
+    // siempre. Se anota igual para no volver a mirar.
+    let first_and_opaque = status.opacity_applied.is_none() && !is_translucent(opacity);
+    if !first_and_opaque {
+        let handles = natural.iter().map(|m| &m.0).chain([&sides.toward, &sides.away]);
+        for handle in handles {
+            if let Some(material) = materials.get_mut(handle) {
+                apply_opacity(material, opacity);
+            }
+        }
+    }
+    status.opacity_applied = Some(opacity.to_bits());
+}
+
 /// Lo que la última pasada construyó (para no repintar si nada cambió) y el dato que la leyenda
 /// necesita: el máximo real de capas de la figura.
 #[derive(Resource, Default)]
@@ -48,6 +84,8 @@ pub struct AppearanceStatus {
     pub max_layers: Option<u32>,
     /// Máximo real de capas que usa «Capas por color» (`None` = no se está pintando).
     pub layer_color_max: Option<u32>,
+    /// La opacidad (bits de f32) ya aplicada a los materiales; `None` = ninguna todavía.
+    opacity_applied: Option<u32>,
     paper_key: Option<(ViewMode, RenderAppearance, Vec<[f32; 3]>)>,
     figure_key: Option<(u64, ViewMode, RenderAppearance)>,
 }
@@ -84,6 +122,7 @@ pub fn setup_appearance_surfaces(
         }
     }
     commands.insert_resource(AppearanceMeshes { paper, figure });
+    commands.insert_resource(AppearanceMaterials { toward, away });
 }
 
 /// Vuelca `buffers` en las dos mallas de lado.
@@ -352,6 +391,59 @@ mod tests {
         world.resource_mut::<FinalFigureRes>().layers = LayerSupport::NeedsCompleteFold;
         world.run_system_once(sync_paper_appearance).unwrap();
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None);
+    }
+
+    /// GARANTIZA, con el sistema real: la opacidad llega al material del papel natural y a los dos
+    /// de los lados; solo se toca cuando CAMBIA (con el mismo valor no se reescribe nada); y al
+    /// volver al 100 % los tres quedan opacos con alfa 1.
+    #[test]
+    fn opacity_reaches_all_three_materials_only_when_it_changes_and_restores_at_full() {
+        use bevy::color::Alpha;
+        let mut world = World::new();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let natural = materials.add(StandardMaterial::default());
+        let toward = materials.add(StandardMaterial::default());
+        let away = materials.add(StandardMaterial::default());
+        world.insert_resource(materials);
+        world.insert_resource(AppearanceMaterials { toward: toward.clone(), away: away.clone() });
+        world.insert_resource(RenderAppearance::default());
+        world.insert_resource(AppearanceStatus::default());
+        world.spawn((PaperSurface, MeshMaterial3d(natural.clone())));
+        let alphas = |w: &World| {
+            let m = w.resource::<Assets<StandardMaterial>>();
+            [&natural, &toward, &away].map(|h| {
+                let mat = m.get(h).unwrap();
+                (mat.base_color.alpha(), mat.alpha_mode)
+            })
+        };
+
+        world.run_system_once(apply_paper_opacity).unwrap();
+        assert_eq!(alphas(&world), [(1.0, AlphaMode::Opaque); 3], "al 100 % nada cambia");
+
+        world.resource_mut::<RenderAppearance>().paper_opacity = 0.4;
+        world.run_system_once(apply_paper_opacity).unwrap();
+        for (alpha, mode) in alphas(&world) {
+            assert!((alpha - 0.4).abs() < 1e-6);
+            assert_eq!(mode, AlphaMode::Blend);
+        }
+
+        // Con el mismo valor no se vuelve a escribir: un valor puesto a mano sobrevive.
+        world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&natural)
+            .unwrap()
+            .base_color
+            .set_alpha(0.9);
+        world.run_system_once(apply_paper_opacity).unwrap();
+        assert!((alphas(&world)[0].0 - 0.9).abs() < 1e-6, "sin cambios no se toca");
+
+        world.resource_mut::<RenderAppearance>().paper_opacity = 1.0;
+        world.run_system_once(apply_paper_opacity).unwrap();
+        assert_eq!(
+            alphas(&world),
+            [(1.0, AlphaMode::Opaque); 3],
+            "de vuelta al material de siempre"
+        );
     }
 
     /// GARANTIZA: el mapa de tonos solo se quita mientras un modo propio está a la vista.

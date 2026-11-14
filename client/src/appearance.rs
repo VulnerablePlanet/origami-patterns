@@ -142,10 +142,43 @@ impl ViewMode {
     }
 }
 
+/// Opacidad mínima del papel (hasta ahí se puede hacer translúcido: por debajo la hoja deja de
+/// leerse como papel).
+pub const MIN_PAPER_OPACITY: f32 = 0.25;
+
+/// La opacidad acotada a `[MIN_PAPER_OPACITY, 1]`; un valor no finito es 1 (opaco).
+pub fn clamp_opacity(opacity: f32) -> f32 {
+    if opacity.is_finite() {
+        opacity.clamp(MIN_PAPER_OPACITY, 1.0)
+    } else {
+        1.0
+    }
+}
+
+/// ¿El papel se dibuja translúcido? Al 100 % no: el material es el de siempre.
+pub fn is_translucent(opacity: f32) -> bool {
+    clamp_opacity(opacity) < 1.0
+}
+
+/// Aplica la opacidad del papel a un material: translúcido = mezcla alfa (sin escribir
+/// profundidad: el papel no se tapa a sí mismo y se ve lo que queda dentro); al 100 % se deja
+/// EXACTAMENTE como estaba sin translucidez (`Opaque` y alfa 1), así que el render no cambia.
+pub fn apply_opacity(material: &mut bevy::prelude::StandardMaterial, opacity: f32) {
+    use bevy::color::Alpha;
+    use bevy::prelude::AlphaMode;
+    let opacity = clamp_opacity(opacity);
+    material.base_color.set_alpha(opacity);
+    material.alpha_mode =
+        if is_translucent(opacity) { AlphaMode::Blend } else { AlphaMode::Opaque };
+}
+
 /// Los ajustes de apariencia. Recurso de la APP: no es del documento ni de la sesión.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct RenderAppearance {
     pub mode: ViewMode,
+    /// Opacidad del papel, de [`MIN_PAPER_OPACITY`] a 1 (por defecto 1 = sin translucidez). Vale
+    /// para todos los modos. ILUSTRATIVA: no mide nada, solo deja ver lo que hay dentro.
+    pub paper_opacity: f32,
     pub front_color: [u8; 3],
     pub back_color: [u8; 3],
     /// En «Anverso / reverso»: aplicar también la luz difusa para que se lea el relieve.
@@ -159,6 +192,7 @@ impl Default for RenderAppearance {
     fn default() -> Self {
         Self {
             mode: ViewMode::default(),
+            paper_opacity: 1.0,
             front_color: FRONT_COLOR,
             back_color: BACK_COLOR,
             shade_front_back: true,
@@ -980,6 +1014,51 @@ mod tests {
         assert_eq!(app.effective_mode(NeedsBarAtEnd), ViewMode::LayerColor);
         assert_eq!(app.effective_mode(NeedsCompleteFold), ViewMode::Natural);
         assert!(ViewMode::ALL.contains(&ViewMode::LayerColor));
+    }
+
+    /// GARANTIZA: la opacidad se acota a [25 %, 100 %] (un valor no finito es opaco) y solo por
+    /// debajo del 100 % cuenta como translúcida.
+    #[test]
+    fn opacity_is_clamped_and_only_below_one_is_translucent() {
+        assert_eq!(clamp_opacity(0.5), 0.5);
+        assert_eq!(clamp_opacity(0.0), MIN_PAPER_OPACITY);
+        assert_eq!(clamp_opacity(7.0), 1.0);
+        assert_eq!(clamp_opacity(f32::NAN), 1.0);
+        assert!(!is_translucent(1.0) && !is_translucent(f32::NAN) && !is_translucent(3.0));
+        assert!(is_translucent(0.99) && is_translucent(0.0));
+        assert_eq!(RenderAppearance::default().paper_opacity, 1.0, "por defecto, sin cambio");
+    }
+
+    /// GARANTIZA: translúcido = mezcla alfa con la opacidad pedida (acotada) y SIN tocar el color
+    /// del material; al volver al 100 % el material queda idéntico al original (opaco, alfa 1):
+    /// ni material ni coste distintos.
+    #[test]
+    fn full_opacity_restores_the_original_material_exactly() {
+        use bevy::color::Alpha;
+        use bevy::prelude::{AlphaMode, StandardMaterial};
+        let original = StandardMaterial {
+            base_color: Color::srgb(0.93, 0.91, 0.86),
+            perceptual_roughness: 0.9,
+            cull_mode: None,
+            double_sided: true,
+            ..Default::default()
+        };
+        let mut m = original.clone();
+        apply_opacity(&mut m, 0.4);
+        assert_eq!(m.alpha_mode, AlphaMode::Blend);
+        assert!((m.base_color.alpha() - 0.4).abs() < 1e-6);
+        assert_eq!(
+            m.base_color.to_srgba().red,
+            original.base_color.to_srgba().red,
+            "el color no cambia"
+        );
+        apply_opacity(&mut m, 0.0);
+        assert!((m.base_color.alpha() - MIN_PAPER_OPACITY).abs() < 1e-6, "se acota");
+        apply_opacity(&mut m, 1.0);
+        assert_eq!(m.alpha_mode, AlphaMode::Opaque);
+        assert_eq!(m.base_color, original.base_color);
+        assert_eq!(m.alpha_mode, original.alpha_mode);
+        assert_eq!((m.cull_mode, m.double_sided), (original.cull_mode, original.double_sided));
     }
 
     /// GARANTIZA: cada modo declara si es físico o ilustrativo y todos tienen texto.

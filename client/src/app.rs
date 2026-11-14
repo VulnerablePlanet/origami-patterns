@@ -534,6 +534,7 @@ impl Plugin for ClientPlugin {
                             crate::appearance_render::sync_paper_appearance,
                             crate::appearance_render::sync_figure_appearance,
                             crate::appearance_render::apply_tonemapping,
+                            crate::appearance_render::apply_paper_opacity,
                             crate::final_figure_ui::draw_figure_failure_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
                         )

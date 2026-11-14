@@ -196,6 +196,7 @@ fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
         "sync_paper_appearance",
         "sync_figure_appearance",
         "apply_tonemapping",
+        "apply_paper_opacity",
     ] {
         debe(&update, nombre, "Update");
     }
