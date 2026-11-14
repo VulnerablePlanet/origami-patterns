@@ -478,6 +478,16 @@ pub struct Params {
     pub max_steps: u64,
     /// Largo mínimo para la rigidez kb/L de una barra (las astillas no dominan el Hessiano).
     pub lfloor: f64,
+    /// F4-T1f: nodos de la parte QUIETA del tramo (todas sus caras con el mismo mapa en los dos
+    /// hitos) atados por resorte a una trayectoria prescrita entre `x_hi` y `x_lo` (vacío = sin
+    /// atar). `pin_k` = rigidez del resorte; `pin_lin` = peso lineal en `s` (si no, `s^power`,
+    /// el mismo calendario que los largos de reposo).
+    pub pin: Vec<bool>,
+    pub pin_k: f64,
+    pub pin_lin: bool,
+    /// Trayectoria prescrita de los nodos atados (si no está vacía, en lugar de la interpolación
+    /// lineal `x_lo + w·(x_hi − x_lo)`): `pin_lo` es el extremo en s = 0.
+    pub pin_lo: Vec<V3>,
 }
 
 impl Default for Params {
@@ -497,6 +507,10 @@ impl Default for Params {
             mu: 1e-8,
             max_steps: 200_000,
             lfloor: std::env::var("LFLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-3),
+            pin: Vec::new(),
+            pin_k: 0.0,
+            pin_lin: false,
+            pin_lo: Vec::new(),
         }
     }
 }
@@ -531,6 +545,21 @@ impl<'a> Model<'a> {
     }
     fn w(&self, s: f64) -> f64 {
         s.clamp(0.0, 1.0).powf(self.p.power)
+    }
+    pub fn pin_w(&self, s: f64) -> f64 {
+        if self.p.pin_lin {
+            s.clamp(0.0, 1.0)
+        } else {
+            self.w(s)
+        }
+    }
+    pub fn pinned(&self, i: usize) -> bool {
+        self.p.pin_k > 0.0 && self.p.pin.get(i).copied().unwrap_or(false)
+    }
+    /// Posición prescrita del nodo atado `i` en `s`.
+    pub fn pin_target(&self, i: usize, s: f64) -> V3 {
+        let lo = if self.p.pin_lo.is_empty() { self.m.x_lo[i] } else { self.p.pin_lo[i] };
+        lo + (self.m.x_hi[i] - lo) * self.pin_w(s)
     }
     pub fn target(&self, h: &Hinge, s: f64) -> f64 {
         match h.crease {
@@ -634,6 +663,20 @@ impl<'a> Model<'a> {
                         let mm = gr[p] * gr[q].transpose() * w;
                         sk.add(ids[p], ids[q], &mm);
                     }
+                }
+            }
+        }
+        if self.p.pin_k > 0.0 {
+            let k = self.p.pin_k;
+            for i in 0..x.len() {
+                if !self.pinned(i) {
+                    continue;
+                }
+                let d = x[i] - self.pin_target(i, s);
+                e += 0.5 * k * d.norm_squared();
+                g[i] += d * k;
+                if let Some((sk, _)) = sky.as_mut() {
+                    sk.add(i, i, &(Matrix3::identity() * k));
                 }
             }
         }
@@ -793,11 +836,16 @@ pub fn march_guided(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f
             break;
         }
         let sn = if s - dt <= s_to + 1e-12 { s_to } else { s - dt };
-        let guess = match guide {
+        let mut guess = match guide {
             Some(g) if std::env::var("GUIDE_ABS").is_ok() => g.rotate(&xstart, g.sign * std::f64::consts::PI * (s_from - sn)),
             Some(g) => g.rotate(&x, g.sign * std::f64::consts::PI * (s - sn)),
             None => x.clone(),
         };
+        for i in 0..guess.len() {
+            if m.pinned(i) {
+                guess[i] = m.pin_target(i, sn);
+            }
+        }
         let mut r = Relax::start(m, guess, cur.clone(), sn);
         while !r.finished(m) {
             r.step(m, &mut sky);

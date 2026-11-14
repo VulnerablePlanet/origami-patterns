@@ -444,6 +444,60 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     if let Some(it) = std::env::var(format!("ITERS_{}", label.split_whitespace().next().unwrap_or(""))).ok().and_then(|v| v.parse().ok()) {
         p.iters = it;
     }
+    // F4-T1f: nodos QUIETOS (todas sus caras quietas) y su informe entre hitos
+    let tau = ctx.thickness / ctx.d;
+    let qn: Vec<bool> = {
+        let mut fs: Vec<Vec<usize>> = vec![Vec::new(); mesh.paper.len()];
+        for (t, tri) in mesh.tris.iter().enumerate() {
+            for &v in tri {
+                fs[v].push(mesh.tri_face[t]);
+            }
+        }
+        fs.iter().map(|f| !f.is_empty() && f.iter().all(|&f| !moving[f])).collect()
+    };
+    let qidx: Vec<usize> = (0..qn.len()).filter(|&i| qn[i]).collect();
+    println!("   {label}: {}", quiet_report(&mesh, &moving, &qn, tau));
+    // ANILLO de cada cara: distancia (en caras vecinas por un pliegue) al grupo que se mueve;
+    // 0 = se mueve, 1 = toca al grupo por un pliegue (la «solapa» que lo envuelve), ...
+    let nf = ctx.cpc.faces.len();
+    let ring: Vec<usize> = {
+        let mut r = vec![usize::MAX; nf];
+        let mut q = std::collections::VecDeque::new();
+        for f in 0..nf {
+            if moving[f] {
+                r[f] = 0;
+                q.push_back(f);
+            }
+        }
+        while let Some(f) = q.pop_front() {
+            for &c in &ctx.topo.face_creases[f] {
+                for &g in &ctx.topo.crease_faces[c] {
+                    if r[g] == usize::MAX {
+                        r[g] = r[f] + 1;
+                        q.push_back(g);
+                    }
+                }
+            }
+        }
+        r
+    };
+    // PIN=k: la parte quieta sigue la interpolación lineal entre hitos (resorte de rigidez k);
+    // PIN_RING=r deja SUELTAS las caras quietas de anillo ≤ r (la solapa que envuelve al grupo)
+    if let Some(k) = std::env::var("PIN").ok().and_then(|v| v.parse::<f64>().ok()) {
+        let rmax: usize = std::env::var("PIN_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut pin = qn.clone();
+        for (t, tri) in mesh.tris.iter().enumerate() {
+            if ring[mesh.tri_face[t]] <= rmax {
+                for &v in tri {
+                    pin[v] = false;
+                }
+            }
+        }
+        println!("   {label}: PIN k={k:e}, sueltas las caras de anillo ≤ {rmax}: {} nodos atados de {} quietos", pin.iter().filter(|b| **b).count(), qidx.len());
+        p.pin = pin;
+        p.pin_k = k;
+        p.pin_lin = std::env::var("PIN_W").map(|v| v == "lin").unwrap_or(false);
+    }
     let model = Model { m: &mesh, p: p.clone() };
     let cur0 = initial_cur(&mesh, &mesh.x_hi);
     let guide = std::env::var(format!("RIGID_{}", label.split_whitespace().next().unwrap_or(""))).ok().and_then(|c| make_guide(ctx, hi, &mesh, c.parse().ok()?));
@@ -477,7 +531,17 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let (mut deep_peak, mut deep_peak_s, mut deep_frames) = (0usize, 0.0, 0usize);
     let (mut mot_max, mut mot_p99) = (0.0f64, 0.0f64);
     let mut cls = [0usize; 3];
-    let tau = ctx.thickness / ctx.d;
+    // F4-T1f: desvío de lo quieto respecto de la interpolación lineal (crudo y tras alinear),
+    // traspaso resto-resto con lo quieto CONGELADO en esa interpolación, y clase de cada par
+    // resto-resto profundo según sus huecos en los hitos
+    let (mut qdev_raw, mut qdev_al, mut qdev_alz) = (0.0f64, 0.0f64, 0.0f64);
+    let (mut frz_peak, mut frz_sum, mut frz_frames) = (0usize, 0usize, 0usize);
+    let mut qcls = [0usize; 4];
+    let mut rrr = [0usize; 3];
+    let mut qcls_cache: std::collections::HashMap<(usize, usize), usize> = Default::default();
+    let (mut rr_peak, mut mr_peak, mut mm_peak) = (0usize, 0usize, 0usize);
+    let (mut rr_frames, mut mr_frames) = (0usize, 0usize);
+    let pw = |s: f64| if p.pin_lin { s.clamp(0.0, 1.0) } else { s.clamp(0.0, 1.0).powf(p.power) };
     let mut face_hits: std::collections::BTreeMap<usize, usize> = Default::default();
     let n = frames.len();
     for (k, f) in frames.iter().enumerate() {
@@ -513,9 +577,47 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
             deep_peak = deep.len();
             deep_peak_s = f.s;
         }
+        let mut fc = [0usize; 3];
         for &(a, b) in &deep {
             let (xa, xb) = (moving[mesh.tri_face[a]], moving[mesh.tri_face[b]]);
-            cls[if xa && xb { 0 } else if xa || xb { 1 } else { 2 }] += 1;
+            let c = if xa && xb { 0 } else if xa || xb { 1 } else { 2 };
+            cls[c] += 1;
+            fc[c] += 1;
+            if c == 2 {
+                let rm = ring[mesh.tri_face[a]].min(ring[mesh.tri_face[b]]);
+                rrr[(rm.max(1) - 1).min(2)] += 1;
+                let key = (a.min(b), a.max(b));
+                let qc = *qcls_cache.entry(key).or_insert_with(|| quiet_pair_class(&mesh, a, b, tau));
+                qcls[qc] += 1;
+            }
+        }
+        mm_peak = mm_peak.max(fc[0]);
+        mr_peak = mr_peak.max(fc[1]);
+        rr_peak = rr_peak.max(fc[2]);
+        rr_frames += (fc[2] > 0) as usize;
+        mr_frames += (fc[1] > 0) as usize;
+        if !qidx.is_empty() {
+            let w = pw(f.s);
+            let tgt: Vec<tramo::V3> = (0..mesh.paper.len()).map(|i| mesh.x_lo[i] + (mesh.x_hi[i] - mesh.x_lo[i]) * w).collect();
+            for &i in &qidx {
+                qdev_raw = qdev_raw.max((f.x[i] - tgt[i]).norm());
+            }
+            let (r, t) = kabsch_sub(&tgt, &f.x, &qidx);
+            let mut xf = f.x.clone();
+            for &i in &qidx {
+                let al = r * tgt[i] + t;
+                let dv = f.x[i] - al;
+                qdev_al = qdev_al.max(dv.norm());
+                qdev_alz = qdev_alz.max((r.transpose() * dv).z.abs());
+                xf[i] = al;
+            }
+            let fz = pen_pairs(&mesh.tris, &p3(&xf))
+                .iter()
+                .filter(|&&(a, b)| !moving[mesh.tri_face[a]] && !moving[mesh.tri_face[b]] && cross_depth(&mesh, &xf, a, b) > tau)
+                .count();
+            frz_peak = frz_peak.max(fz);
+            frz_sum += fz;
+            frz_frames += (fz > 0) as usize;
         }
         if !deep.is_empty() {
             deep_frames += 1;
@@ -601,7 +703,156 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         tm.elapsed().as_secs_f64(),
         bytes / 1024
     );
+    let qq_tot = qcls.iter().sum::<usize>().max(1) as f64;
+    let line = format!(
+        "{line}\n   T1f {label}: PROFUNDO por clase: resto-resto pico {rr_peak} ({:.1}% fot.) | móvil-resto pico {mr_peak} ({:.1}% fot.) | móvil-móvil pico {mm_peak}; integral rr {} mr {} mm {}; pares rr según sus huecos en los hitos: invierten {:.1}% | se tocan (<τ) {:.1}% | separados ≥τ {:.1}% | sin solape {:.1}%; rr por anillo mínimo del par (1 = solapa que toca al grupo) 1: {} 2: {} ≥3: {}; desvío de lo quieto respecto de la interpolación lineal: crudo {:.1} τ, alineado {:.1} τ (z {:.1} τ); rr con lo quieto CONGELADO en la interpolación: pico {frz_peak}, integral {frz_sum}, {:.1}% fot.{}",
+        100.0 * rr_frames as f64 / n as f64,
+        100.0 * mr_frames as f64 / n as f64,
+        cls[2],
+        cls[1],
+        cls[0],
+        100.0 * qcls[0] as f64 / qq_tot,
+        100.0 * qcls[1] as f64 / qq_tot,
+        100.0 * qcls[2] as f64 / qq_tot,
+        100.0 * qcls[3] as f64 / qq_tot,
+        rrr[0],
+        rrr[1],
+        rrr[2],
+        qdev_raw / tau,
+        qdev_al / tau,
+        qdev_alz / tau,
+        100.0 * frz_frames as f64 / n as f64,
+        if p.pin_k > 0.0 { format!(" [PIN k={:e} {}]", p.pin_k, if p.pin_lin { "lineal" } else { "s^4" }) } else { String::new() }
+    );
     TramoOut { label: label.into(), mesh, frames, pen, line, ok }
+}
+
+/// F4-T1f: huecos con signo `z_b − z_a` (mín, máx) en puntos de muestra (baricéntricos fijos de
+/// los dos triángulos) donde los dos cubren el mismo (x, y) en la configuración `x`. `None` si
+/// no comparten ningún punto de muestra (no se solapan en planta).
+fn pair_gap(m: &tramo::TMesh, x: &[tramo::V3], a: usize, b: usize) -> Option<(f64, f64)> {
+    let (ta, tb) = (m.tris[a], m.tris[b]);
+    let pa = ta.map(|v| nalgebra::Point2::new(x[v].x, x[v].y));
+    let pb = tb.map(|v| nalgebra::Point2::new(x[v].x, x[v].y));
+    const W: [[f64; 3]; 10] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.5, 0.5, 0.0],
+        [0.0, 0.5, 0.5],
+        [0.5, 0.0, 0.5],
+        [4.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0],
+        [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0],
+        [1.0 / 6.0, 1.0 / 6.0, 4.0 / 6.0],
+    ];
+    let mut samples = Vec::with_capacity(20);
+    for p in [&pa, &pb] {
+        for w in &W {
+            samples.push(nalgebra::Point2::from(p[0].coords * w[0] + p[1].coords * w[1] + p[2].coords * w[2]));
+        }
+    }
+    let (mut lo, mut hi, mut any) = (f64::MAX, f64::MIN, false);
+    for p in samples {
+        let la = bary(&pa, p);
+        let lb = bary(&pb, p);
+        if !(la.iter().chain(&lb).all(|v| v.is_finite())) {
+            continue;
+        }
+        let e = -1e-7;
+        if la.iter().any(|&v| v < e) || lb.iter().any(|&v| v < e) {
+            continue;
+        }
+        let za: f64 = (0..3).map(|i| la[i] * x[ta[i]].z).sum();
+        let zb: f64 = (0..3).map(|i| lb[i] * x[tb[i]].z).sum();
+        lo = lo.min(zb - za);
+        hi = hi.max(zb - za);
+        any = true;
+    }
+    any.then_some((lo, hi))
+}
+
+/// Clase de un par de triángulos quietos según su hueco en los dos hitos: 0 = el orden se
+/// INVIERTE (o el signo cambia dentro de un extremo), 1 = mismo orden pero a menos de τ en algún
+/// extremo (capas que se tocan / pellizco), 2 = separados ≥ τ y mismo orden en los dos extremos
+/// (la interpolación lineal NO puede cruzarlos), 3 = no se solapan en planta en algún extremo.
+fn quiet_pair_class(m: &tramo::TMesh, a: usize, b: usize, tau: f64) -> usize {
+    let (Some(h), Some(l)) = (pair_gap(m, &m.x_hi, a, b), pair_gap(m, &m.x_lo, a, b)) else { return 3 };
+    // tocarse (hueco 0 en una arista) no es invertir: el signo lo da el lado que no es 0
+    let z0 = 1e-3 * tau;
+    let sgn = |g: (f64, f64)| if g.0 >= -z0 && g.1 > z0 { 1 } else if g.1 <= z0 && g.0 < -z0 { -1 } else if g.0.abs() <= z0 && g.1.abs() <= z0 { 2 } else { 0 };
+    let (sh, sl) = (sgn(h), sgn(l));
+    if sh == 0 || sl == 0 || (sh != sl && sh != 2 && sl != 2) {
+        return 0;
+    }
+    if sh == 2 || sl == 2 {
+        return 1;
+    }
+    let mn = |g: (f64, f64)| g.0.abs().min(g.1.abs());
+    if mn(h) < 0.99 * tau || mn(l) < 0.99 * tau {
+        1
+    } else {
+        2
+    }
+}
+
+/// Kabsch sobre un subconjunto de nodos: (R, t) que lleva `src[i]` sobre `dst[i]`, i ∈ `sel`.
+fn kabsch_sub(src: &[tramo::V3], dst: &[tramo::V3], sel: &[usize]) -> (nalgebra::Matrix3<f64>, tramo::V3) {
+    let a: Vec<tramo::V3> = sel.iter().map(|&i| src[i]).collect();
+    let b: Vec<tramo::V3> = sel.iter().map(|&i| dst[i]).collect();
+    tramo::kabsch(&a, &b)
+}
+
+/// F4-T1f: la parte QUIETA de un tramo entre sus dos hitos: cuántos nodos y caras cambian de
+/// altura y cuánto (en τ), y el traspaso profundo resto-resto de la interpolación LINEAL de las
+/// posiciones entre los dos hitos (sin solver).
+fn quiet_report(m: &tramo::TMesh, moving: &[bool], qn: &[bool], tau: f64) -> String {
+    let nn = m.paper.len();
+    let q: Vec<usize> = (0..nn).filter(|&i| qn[i]).collect();
+    let (mut dzmax, mut dxymax) = (0.0f64, 0.0f64);
+    let mut hist: std::collections::BTreeMap<i64, usize> = Default::default();
+    let mut changed_node = vec![false; nn];
+    for &i in &q {
+        let d = m.x_lo[i] - m.x_hi[i];
+        dzmax = dzmax.max(d.z.abs());
+        dxymax = dxymax.max((d.x * d.x + d.y * d.y).sqrt());
+        *hist.entry((d.z / tau).round() as i64).or_default() += 1;
+        changed_node[i] = d.z.abs() > 0.5 * tau;
+    }
+    let mut qfaces: BTreeSet<usize> = BTreeSet::new();
+    let mut chfaces: BTreeSet<usize> = BTreeSet::new();
+    for (t, tri) in m.tris.iter().enumerate() {
+        let f = m.tri_face[t];
+        if moving[f] {
+            continue;
+        }
+        qfaces.insert(f);
+        if tri.iter().any(|&v| changed_node[v]) {
+            chfaces.insert(f);
+        }
+    }
+    let mut lerp = Vec::new();
+    for w in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        let xw: Vec<tramo::V3> = (0..nn).map(|i| m.x_lo[i] + (m.x_hi[i] - m.x_lo[i]) * w).collect();
+        let pp = pen_pairs(&m.tris, &tramo::p3(&xw));
+        let qq = pp
+            .iter()
+            .filter(|&&(a, b)| !moving[m.tri_face[a]] && !moving[m.tri_face[b]] && cross_depth(m, &xw, a, b) > tau)
+            .count();
+        lerp.push(format!("w={w}: {qq}"));
+    }
+    format!(
+        "QUIETO (τ = {tau:.3e}·D): {} nodos quietos de {nn}; |Δxy| máx {:.2e} τ; |Δz| máx {:.1} τ; nodos que cambian de escalón {} ({:.1}%); caras quietas {} de las que cambian de altura {}; Δz/τ histograma {:?}; traspaso profundo resto-resto de la interpolación LINEAL entre hitos {}",
+        q.len(),
+        dxymax / tau,
+        dzmax / tau,
+        changed_node.iter().filter(|b| **b).count(),
+        100.0 * changed_node.iter().filter(|b| **b).count() as f64 / q.len().max(1) as f64,
+        qfaces.len(),
+        chfaces.len(),
+        hist,
+        lerp.join(", ")
+    )
 }
 
 /// LARGO del segmento en que se cortan dos triángulos que se atraviesan (Möller ya dijo que
