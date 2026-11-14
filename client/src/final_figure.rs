@@ -1575,6 +1575,16 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+        match &res.track {
+            TrackState::Approximate { why, .. } => {
+                eprintln!("GRULLA pista: aproximada: {}", why.summary);
+                eprintln!("  {} pliegues senalados", why.items.len());
+            }
+            TrackState::Complete { track, .. } => {
+                eprintln!("GRULLA pista: completa, {} fotogramas", track.frame_count());
+            }
+            other => eprintln!("GRULLA pista: {other:?}"),
+        }
         assert!(started < Duration::from_millis(250), "pedir no debe bloquear el fotograma");
     }
 }
