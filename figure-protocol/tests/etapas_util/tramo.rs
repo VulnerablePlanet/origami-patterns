@@ -278,7 +278,28 @@ fn hinge_angle(x: &[V3], h: &Hinge, a: Option<CreaseAssignment>) -> f64 {
 pub fn build_tmesh(ctx: &Ctx, hi: &Hito, lo: &Hito) -> TMesh {
     let pa = paper_tris(ctx, &hi.st, &hi.fig);
     let pb = paper_tris(ctx, &lo.st, &lo.fig);
-    let m = common_mesh(ctx, &pa, &pb);
+    // MESH=hi: la malla del hito MÁS plegado (sin superponer la del otro); las posiciones del
+    // hito menos plegado se interpolan de su figura en esos nodos (no es exacta en lo)
+    let hi_mesh = std::env::var("MESH").map(|v| v == "hi").unwrap_or(false);
+    let mut m = if hi_mesh { common_mesh(ctx, &pa, &pa) } else { common_mesh(ctx, &pa, &pb) };
+    if hi_mesh {
+        for i in 0..m.paper.len() {
+            let p = m.paper[i];
+            let mut best: Option<(f64, nalgebra::Point3<f64>)> = None;
+            for &f in &m.node_faces[i] {
+                for t in &pb.by_face[f] {
+                    let l = bary(&t.0, p);
+                    let worst = l[0].min(l[1]).min(l[2]);
+                    if best.as_ref().map_or(true, |b| worst > b.0) {
+                        best = Some((worst, interp(t, p)));
+                    }
+                }
+            }
+            if let Some((_, q)) = best {
+                m.p1[i] = q;
+            }
+        }
+    }
     let d = ctx.d;
     let s = 1.0 / d;
     let paper0: Vec<Point2<f64>> = m.paper.iter().map(|p| Point2::new(p.x * s, p.y * s)).collect();
@@ -470,8 +491,8 @@ impl Default for Params {
             dt0: 0.01,
             dtmin: 1.0 / 1280.0,
             dmax: 0.01,
-            iters: 40,
-            gtol: 1e-9,
+            iters: std::env::var("ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(40),
+            gtol: std::env::var("GTOL").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-9),
             stepcap: 0.01,
             mu: 1e-8,
             max_steps: 200_000,

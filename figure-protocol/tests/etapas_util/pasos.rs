@@ -849,14 +849,14 @@ fn clip_poly(subject: &[Point2<f64>], clip: [Point2<f64>; 3]) -> Vec<Point2<f64>
     out
 }
 
-fn bary(t: &[Point2<f64>; 3], p: Point2<f64>) -> [f64; 3] {
+pub fn bary(t: &[Point2<f64>; 3], p: Point2<f64>) -> [f64; 3] {
     let d = cross2(t[0], t[1], t[2]);
     let l0 = cross2(p, t[1], t[2]) / d;
     let l1 = cross2(t[0], p, t[2]) / d;
     [l0, l1, 1.0 - l0 - l1]
 }
 
-fn interp(t: &([Point2<f64>; 3], [Point3<f64>; 3]), p: Point2<f64>) -> Point3<f64> {
+pub fn interp(t: &([Point2<f64>; 3], [Point3<f64>; 3]), p: Point2<f64>) -> Point3<f64> {
     let l = bary(&t.0, p);
     Point3::from(t.1[0].coords * l[0] + t.1[1].coords * l[1] + t.1[2].coords * l[2])
 }
