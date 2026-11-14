@@ -694,7 +694,21 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
                 p.pin = pin;
                 p.pin_soft = soft;
                 p.pin_ksoft = ek;
-                p.env_side = nside.iter().map(|&s| (f64::from(s) * sign) as i8).collect();
+                // ENV_DECAY=1: el giro decae con el anillo (anillo 1 entero, anillo R = 1/R): la
+                // solapa se abre junto al grupo y se dobla hacia lo atado, en vez de girar rígida
+                let decay = envk("ENV_DECAY").as_deref() == Some("1");
+                let mut nring = vec![usize::MAX; nside.len()];
+                for (t, tri) in mesh.tris.iter().enumerate() {
+                    for &v in tri {
+                        nring[v] = nring[v].min(ring[mesh.tri_face[t]]);
+                    }
+                }
+                p.env_side = (0..nside.len())
+                    .map(|i| {
+                        let w = if decay && nring[i] >= 1 { 1.0 - (nring[i] - 1) as f64 / rr as f64 } else { 1.0 };
+                        f64::from(nside[i]) * sign * w
+                    })
+                    .collect();
                 p.env_p = pp;
                 p.env_u = u;
                 p.env_phi = phi;
@@ -721,6 +735,61 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
                 println!("   {label}: GUÍA INVERTIDO: sin lomo (ningún pliegue plegado entre las dos mitades)");
             }
         }
+    }
+    // CON=k: contacto de barrera limitado a pares de triángulos QUIETOS separados ≥ τ y con el
+    // mismo orden en los dos hitos (la interpolación nunca los cruza); al menos un nodo suelto.
+    if let Some(ck) = envk("CON").and_then(|v| v.parse::<f64>().ok()).filter(|k| *k > 0.0) {
+        let tc = std::time::Instant::now();
+        let delta: f64 = envk("CON_DELTA").and_then(|v| v.parse().ok()).unwrap_or(0.5) * tau;
+        let free = |i: usize| !p.pin.get(i).copied().unwrap_or(false);
+        let qt: Vec<usize> = (0..mesh.tris.len()).filter(|&t| !moving[mesh.tri_face[t]]).collect();
+        let bb: Vec<[f64; 4]> = mesh
+            .tris
+            .iter()
+            .map(|t| {
+                let xs = t.map(|v| mesh.x_hi[v]);
+                [xs.iter().map(|q| q.x).fold(f64::MAX, f64::min), xs.iter().map(|q| q.x).fold(f64::MIN, f64::max), xs.iter().map(|q| q.y).fold(f64::MAX, f64::min), xs.iter().map(|q| q.y).fold(f64::MIN, f64::max)]
+            })
+            .collect();
+        let mut con = Vec::new();
+        let mut npairs = 0usize;
+        for (ii, &a) in qt.iter().enumerate() {
+            for &b in &qt[ii + 1..] {
+                let (ba, bbx) = (bb[a], bb[b]);
+                if ba[1] < bbx[0] || bbx[1] < ba[0] || ba[3] < bbx[2] || bbx[3] < ba[2] {
+                    continue;
+                }
+                let (ta, tb) = (mesh.tris[a], mesh.tris[b]);
+                if ta.iter().any(|v| tb.contains(v)) || !(ta.iter().chain(&tb).any(|&v| free(v))) {
+                    continue;
+                }
+                if quiet_pair_class(&mesh, a, b, tau) != 2 {
+                    continue;
+                }
+                let Some(g) = pair_gap(&mesh, &mesh.x_hi, a, b) else { continue };
+                // b encima de a si el hueco z_b − z_a es positivo
+                let b_above = g.0 > 0.0;
+                let side = |t: [usize; 3], other: [usize; 3]| {
+                    let (x0, x1, x2) = (mesh.x_hi[t[0]], mesh.x_hi[t[1]], mesh.x_hi[t[2]]);
+                    let n = (x1 - x0).cross(&(x2 - x0));
+                    let c = (mesh.x_hi[other[0]] + mesh.x_hi[other[1]] + mesh.x_hi[other[2]]) / 3.0;
+                    if n.dot(&(c - x0)) >= 0.0 { 1.0 } else { -1.0 }
+                };
+                let _ = b_above;
+                let (sa, sb) = (side(ta, tb), side(tb, ta));
+                for &v in &tb {
+                    con.push((v, ta, sa));
+                }
+                for &v in &ta {
+                    con.push((v, tb, sb));
+                }
+                npairs += 1;
+            }
+        }
+        println!("   {label}: CONTACTO de barrera: {npairs} pares de orden conocido, {} restricciones vértice-triángulo, k {ck:e}, δ {:.2} τ ({:.2} s)", con.len(), delta / tau, tc.elapsed().as_secs_f64());
+        p.con = con;
+        p.con_k = ck;
+        p.con_delta = delta;
     }
     let model = Model { m: &mesh, p: p.clone() };
     let cur0 = initial_cur(&mesh, &mesh.x_hi);

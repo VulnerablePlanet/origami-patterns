@@ -496,11 +496,18 @@ pub struct Params {
     /// = +1 / −1 si el nodo es de la mitad de arriba / abajo de la solapa envolvente (0 = no); la
     /// mitad gira `±env_phi·b(s)` alrededor del lomo (punto `env_p`, dirección `env_u`), con
     /// `b` = 0 -> 1 en s ∈ [1, 1−a], 1 en medio, 1 -> 0 en [a, 0] (rampas suaves).
-    pub env_side: Vec<i8>,
+    pub env_side: Vec<f64>,
     pub env_p: V3,
     pub env_u: V3,
     pub env_phi: f64,
     pub env_a: f64,
+    /// F4-T1f lote 2: CONTACTO DE BARRERA LIMITADO a pares de orden conocido y constante en el
+    /// tramo: (vértice, triángulo, signo) exige `signo·n̂·(x_v − x_t0) ≥ con_delta` cuando la
+    /// proyección del vértice cae dentro del triángulo (penalización cuadrática `con_k`). El
+    /// lado lo fija el ORDEN de los hitos, no la posición actual: no hay efecto túnel posible.
+    pub con: Vec<(usize, [usize; 3], f64)>,
+    pub con_k: f64,
+    pub con_delta: f64,
 }
 
 impl Default for Params {
@@ -531,6 +538,9 @@ impl Default for Params {
             env_u: V3::zeros(),
             env_phi: 0.0,
             env_a: 0.25,
+            con: Vec::new(),
+            con_k: 0.0,
+            con_delta: 0.0,
         }
     }
 }
@@ -561,6 +571,11 @@ impl<'a> Model<'a> {
         for h in &self.m.hinges {
             link(h.c, h.d);
         }
+        for &(v, t, _) in &self.p.con {
+            for &u in &t {
+                link(v, u);
+            }
+        }
         adj
     }
     fn w(&self, s: f64) -> f64 {
@@ -580,11 +595,11 @@ impl<'a> Model<'a> {
     pub fn pin_target(&self, i: usize, s: f64) -> V3 {
         let lo = if self.p.pin_lo.is_empty() { self.m.x_lo[i] } else { self.p.pin_lo[i] };
         let q = lo + (self.m.x_hi[i] - lo) * self.pin_w(s);
-        let side = self.p.env_side.get(i).copied().unwrap_or(0);
-        if side == 0 || self.p.env_phi == 0.0 {
+        let side = self.p.env_side.get(i).copied().unwrap_or(0.0);
+        if side == 0.0 || self.p.env_phi == 0.0 {
             return q;
         }
-        let phi = f64::from(side) * self.p.env_phi * self.env_b(s);
+        let phi = side * self.p.env_phi * self.env_b(s);
         let (c, sn) = (phi.cos(), phi.sin());
         let (p, u) = (self.p.env_p, self.p.env_u);
         let v = q - p;
@@ -598,7 +613,7 @@ impl<'a> Model<'a> {
         t * t * (3.0 - 2.0 * t)
     }
     pub fn env_node(&self, i: usize) -> bool {
-        self.p.env_side.get(i).copied().unwrap_or(0) != 0
+        self.p.env_side.get(i).copied().unwrap_or(0.0) != 0.0
     }
     pub fn target(&self, h: &Hinge, s: f64) -> f64 {
         match h.crease {
@@ -717,6 +732,62 @@ impl<'a> Model<'a> {
                 g[i] += d * k;
                 if let Some((sk, _)) = sky.as_mut() {
                     sk.add(i, i, &(Matrix3::identity() * k));
+                }
+            }
+        }
+        if self.p.con_k > 0.0 {
+            let (k, dl) = (self.p.con_k, self.p.con_delta);
+            for &(v, t, sg) in &self.p.con {
+                let (x0, x1, x2, xv) = (x[t[0]], x[t[1]], x[t[2]], x[v]);
+                let (e1, e2) = (x1 - x0, x2 - x0);
+                let n = e1.cross(&e2);
+                let l = n.norm();
+                if l < 1e-300 {
+                    continue;
+                }
+                let w = xv - x0;
+                let nn = n.dot(&w);
+                let d = sg * nn / l;
+                if d >= dl {
+                    continue;
+                }
+                // ¿la proyección del vértice cae dentro del triángulo? (margen 5 %)
+                let q = w - n * (nn / (l * l));
+                let b1 = q.cross(&e2).dot(&n) / (l * l);
+                let b2 = e1.cross(&q).dot(&n) / (l * l);
+                let eps = -0.05;
+                if b1 < eps || b2 < eps || 1.0 - b1 - b2 < eps {
+                    continue;
+                }
+                let nh = n / l;
+                // ∂N y ∂L respecto de (x0, x1, x2, xv)
+                let dn1 = e2.cross(&w);
+                let dn2 = w.cross(&e1);
+                let dnv = n;
+                let dn0 = -dn1 - dn2 - n;
+                let dl1 = e2.cross(&nh);
+                let dl2 = nh.cross(&e1);
+                let dl0 = -dl1 - dl2;
+                let r = nn / l;
+                let jd = [
+                    (dn0 - dl0 * r) * (sg / l),
+                    (dn1 - dl1 * r) * (sg / l),
+                    (dn2 - dl2 * r) * (sg / l),
+                    dnv * (sg / l),
+                ];
+                let ids = [t[0], t[1], t[2], v];
+                let viol = dl - d;
+                e += 0.5 * k * viol * viol;
+                for q in 0..4 {
+                    g[ids[q]] -= jd[q] * (k * viol);
+                }
+                if let Some((sk, _)) = sky.as_mut() {
+                    for p in 0..4 {
+                        for q in 0..=p {
+                            let mm = jd[p] * jd[q].transpose() * k;
+                            sk.add(ids[p], ids[q], &mm);
+                        }
+                    }
                 }
             }
         }
