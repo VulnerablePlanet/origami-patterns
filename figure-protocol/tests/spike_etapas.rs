@@ -545,8 +545,21 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
                     }
                 }
             }
-            let nh = (0..qn.len()).filter(|&i| fs[i].0 && fs[i].1).inspect(|&i| pin[i] = true).count();
-            println!("   {label}: PIN_HINGE: {nh} nodos de bisagra atados");
+            // PIN_HINGE_K=k': la bisagra atada con un resorte BLANDO k' en vez del rígido
+            let hk = envk("PIN_HINGE_K").and_then(|v| v.parse::<f64>().ok());
+            let hn: Vec<usize> = (0..qn.len()).filter(|&i| fs[i].0 && fs[i].1).collect();
+            if let Some(hk) = hk {
+                p.pin_soft = vec![false; qn.len()];
+                for &i in &hn {
+                    p.pin_soft[i] = true;
+                }
+                p.pin_ksoft = hk;
+            } else {
+                for &i in &hn {
+                    pin[i] = true;
+                }
+            }
+            println!("   {label}: PIN_HINGE: {} nodos de bisagra atados{}", hn.len(), hk.map(|k| format!(" con resorte blando {k:e}")).unwrap_or_default());
         }
         for (t, tri) in mesh.tris.iter().enumerate() {
             let r = ring[mesh.tri_face[t]];
@@ -566,6 +579,148 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         p.pin = pin;
         p.pin_k = k;
         p.pin_lin = std::env::var("PIN_W").map(|v| v == "lin").unwrap_or(false);
+        // ENV=R: guía de PLIEGUE INVERTIDO. Solapa envolvente = caras quietas de anillo 1..R; su
+        // mitad de arriba / abajo (por el orden con el grupo en el hito, o por z si no se solapan);
+        // lomo = recta ajustada a los pliegues plegados entre una cara de arriba y una de abajo.
+        // Las dos mitades giran ±ENV_PHI·b(s) alrededor del lomo (abrir, pasar, cerrar); los
+        // pliegues que cambian pasan en s ∈ [a, 1−a] (ENV_A = a); la solapa va atada a esa
+        // trayectoria con ENV_K y es el predictor de cada fotograma.
+        if let Some(rr) = envk("ENV").and_then(|v| v.parse::<usize>().ok()) {
+            let phi: f64 = envk("ENV_PHI").and_then(|v| v.parse().ok()).unwrap_or(0.3);
+            let a: f64 = envk("ENV_A").and_then(|v| v.parse().ok()).unwrap_or(0.25);
+            let ek: f64 = envk("ENV_K").and_then(|v| v.parse().ok()).unwrap_or(1e6);
+            let nfc = ctx.cpc.faces.len();
+            let ef: Vec<bool> = (0..nfc).map(|f| !moving[f] && ring[f] >= 1 && ring[f] <= rr).collect();
+            // z medio de cada cara y del grupo en el hito hi
+            let mut zf = vec![(0.0f64, 0usize); nfc];
+            for (t, tri) in mesh.tris.iter().enumerate() {
+                for &v in tri {
+                    let e = &mut zf[mesh.tri_face[t]];
+                    e.0 += mesh.x_hi[v].z;
+                    e.1 += 1;
+                }
+            }
+            let zx = {
+                let (s, n) = (0..nfc).filter(|&f| moving[f]).fold((0.0, 0), |acc, f| (acc.0 + zf[f].0, acc.1 + zf[f].1));
+                s / n.max(1) as f64
+            };
+            let mut vote = vec![0i64; nfc];
+            for (kk, v) in &hi.st.order {
+                let (fa, fb) = engine::flat_layers::math::unpair_key(*kk);
+                let (fa, fb) = (fa as usize, fb as usize);
+                // `v` = «fa encima de fb»
+                if ef[fa] && moving[fb] {
+                    vote[fa] += if *v { 1 } else { -1 };
+                } else if ef[fb] && moving[fa] {
+                    vote[fb] += if *v { -1 } else { 1 };
+                }
+            }
+            let side_f: Vec<i8> = (0..nfc)
+                .map(|f| {
+                    if !ef[f] {
+                        0
+                    } else if vote[f] != 0 {
+                        vote[f].signum() as i8
+                    } else if zf[f].0 / zf[f].1.max(1) as f64 >= zx {
+                        1
+                    } else {
+                        -1
+                    }
+                })
+                .collect();
+            // lomo: pliegues plegados en hi entre una cara de arriba y una de abajo de la solapa
+            let pos = ctx.positions(&hi.st);
+            let mut pts: Vec<nalgebra::Point2<f64>> = Vec::new();
+            let mut spine_c = Vec::new();
+            for (c, fs) in ctx.topo.crease_faces.iter().enumerate() {
+                if fs.len() == 2 && hi.asg[c].is_fold() && side_f[fs[0]] * side_f[fs[1]] == -1 {
+                    let cr = &ctx.cpc.creases[c];
+                    pts.push(pos[cr.v0] / ctx.d);
+                    pts.push(pos[cr.v1] / ctx.d);
+                    spine_c.push(c);
+                }
+            }
+            if pts.len() >= 2 {
+                let cen = pts.iter().fold(nalgebra::Vector2::zeros(), |acc, q| acc + q.coords) / pts.len() as f64;
+                let (mut sxx, mut sxy, mut syy) = (0.0, 0.0, 0.0);
+                for q in &pts {
+                    let d = q.coords - cen;
+                    sxx += d.x * d.x;
+                    sxy += d.x * d.y;
+                    syy += d.y * d.y;
+                }
+                let ang = 0.5 * (2.0 * sxy).atan2(sxx - syy);
+                let u = tramo::V3::new(ang.cos(), ang.sin(), 0.0);
+                let off = pts.iter().map(|q| { let d = q.coords - cen; (d.x * u.y - d.y * u.x).abs() }).fold(0.0, f64::max);
+                let pp = tramo::V3::new(cen.x, cen.y, zx);
+                // nodos: todas sus caras en la solapa y del mismo lado
+                let mut nside = vec![0i8; mesh.paper.len()];
+                let mut mixed = vec![false; mesh.paper.len()];
+                for (t, tri) in mesh.tris.iter().enumerate() {
+                    let sf = side_f[mesh.tri_face[t]];
+                    for &v in tri {
+                        if sf == 0 || (nside[v] != 0 && nside[v] != sf) {
+                            mixed[v] = true;
+                        } else {
+                            nside[v] = sf;
+                        }
+                    }
+                }
+                for i in 0..nside.len() {
+                    if mixed[i] {
+                        nside[i] = 0;
+                    }
+                }
+                // signo: la mitad de arriba sube
+                let up: Vec<usize> = (0..nside.len()).filter(|&i| nside[i] == 1).collect();
+                let zc = |phi: f64| {
+                    up.iter()
+                        .map(|&i| {
+                            let v = mesh.x_hi[i] - pp;
+                            let (c, s) = (phi.cos(), phi.sin());
+                            (pp + v * c + u.cross(&v) * s + u * (u.dot(&v) * (1.0 - c))).z
+                        })
+                        .sum::<f64>()
+                };
+                let sign = if zc(0.1) >= zc(0.0) { 1.0 } else { -1.0 };
+                let mut pin = std::mem::take(&mut p.pin);
+                let mut soft = if p.pin_soft.is_empty() { vec![false; nside.len()] } else { std::mem::take(&mut p.pin_soft) };
+                for i in 0..nside.len() {
+                    if nside[i] != 0 {
+                        pin[i] = false;
+                        soft[i] = true;
+                    }
+                }
+                p.pin = pin;
+                p.pin_soft = soft;
+                p.pin_ksoft = ek;
+                p.env_side = nside.iter().map(|&s| (f64::from(s) * sign) as i8).collect();
+                p.env_p = pp;
+                p.env_u = u;
+                p.env_phi = phi;
+                p.env_a = a;
+                for h in mesh.hinges.iter_mut() {
+                    if let Some(c) = h.crease {
+                        if hi.asg[c] != lo.asg[c] {
+                            h.cal = tramo::Cal { s0: a, s1: 1.0 - a, open: 0.0 };
+                        }
+                    }
+                }
+                println!(
+                    "   {label}: GUÍA INVERTIDO anillo ≤ {rr}: solapa {} caras (arriba {} abajo {}), {} nodos girando ({} arriba), lomo {} pliegues {:?} (dispersión {:.1} τ), φ {phi} rad, a {a}, k {ek:e}",
+                    ef.iter().filter(|b| **b).count(),
+                    side_f.iter().filter(|&&s| s == 1).count(),
+                    side_f.iter().filter(|&&s| s == -1).count(),
+                    nside.iter().filter(|&&s| s != 0).count(),
+                    up.len(),
+                    spine_c.len(),
+                    spine_c,
+                    off / tau
+                );
+            } else {
+                println!("   {label}: GUÍA INVERTIDO: sin lomo (ningún pliegue plegado entre las dos mitades)");
+            }
+        }
     }
     let model = Model { m: &mesh, p: p.clone() };
     let cur0 = initial_cur(&mesh, &mesh.x_hi);
@@ -608,6 +763,8 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let mut qcls = [0usize; 4];
     let mut rrr = [0usize; 3];
     let mut cutl: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut touch_cache: std::collections::HashMap<(usize, usize), bool> = Default::default();
+    let (mut red_peak, mut red_sum, mut red_frames) = (0usize, 0usize, 0usize);
     let mut qcls_cache: std::collections::HashMap<(usize, usize), usize> = Default::default();
     let (mut rr_peak, mut mr_peak, mut mm_peak) = (0usize, 0usize, 0usize);
     let (mut rr_frames, mut mr_frames) = (0usize, 0usize);
@@ -648,12 +805,25 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
             deep_peak_s = f.s;
         }
         let mut fc = [0usize; 3];
+        let mut nred = 0usize;
         for &(a, b) in &deep {
             let (xa, xb) = (moving[mesh.tri_face[a]], moving[mesh.tri_face[b]]);
             let c = if xa && xb { 0 } else if xa || xb { 1 } else { 2 };
             cls[c] += 1;
             fc[c] += 1;
-            cutl[c].push(cross_depth(&mesh, &f.x, a, b) / tau);
+            let cut = cross_depth(&mesh, &f.x, a, b) / tau;
+            cutl[c].push(cut);
+            // ROJO (umbral visual propuesto): corte > 5τ y el par no se toca en ningún hito
+            if cut > 5.0 {
+                let key = (a.min(b), a.max(b));
+                let touch = *touch_cache.entry(key).or_insert_with(|| {
+                    let t = |x: &[tramo::V3]| pair_gap(&mesh, x, a, b).is_some_and(|g| g.0 < tau && g.1 > -tau);
+                    t(&mesh.x_hi) || t(&mesh.x_lo)
+                });
+                if !touch {
+                    nred += 1;
+                }
+            }
             if c == 2 {
                 let rm = ring[mesh.tri_face[a]].min(ring[mesh.tri_face[b]]);
                 rrr[(rm.max(1) - 1).min(2)] += 1;
@@ -662,6 +832,9 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
                 qcls[qc] += 1;
             }
         }
+        red_peak = red_peak.max(nred);
+        red_sum += nred;
+        red_frames += (nred > 0) as usize;
         mm_peak = mm_peak.max(fc[0]);
         mr_peak = mr_peak.max(fc[1]);
         rr_peak = rr_peak.max(fc[2]);
@@ -817,7 +990,10 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         100.0 * frz_frames as f64 / n as f64,
         if p.pin_k > 0.0 { format!(" [PIN k={:e} {}]", p.pin_k, if p.pin_lin { "lineal" } else { "s^4" }) } else { String::new() }
     );
-    let line = format!("{line}\n   T1f {label}: {cuts}");
+    let line = format!(
+        "{line}\n   T1f {label}: {cuts}\n   T1f {label}: ROJO (corte > 5τ y par que no se toca en ningún hito): pico {red_peak}, integral {red_sum}, {:.1}% fot.",
+        100.0 * red_frames as f64 / n as f64
+    );
     TramoOut { label: label.into(), mesh, frames, pen, line, ok }
 }
 

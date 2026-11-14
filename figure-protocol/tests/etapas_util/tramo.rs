@@ -492,6 +492,15 @@ pub struct Params {
     /// separarse lo que la geometría le obligue, pero vuelve a su interpolación si nada la empuja.
     pub pin_soft: Vec<bool>,
     pub pin_ksoft: f64,
+    /// F4-T1f lote 2: guía de PLIEGUE INVERTIDO «abrir la solapa, pasar, cerrar». `env_side[i]`
+    /// = +1 / −1 si el nodo es de la mitad de arriba / abajo de la solapa envolvente (0 = no); la
+    /// mitad gira `±env_phi·b(s)` alrededor del lomo (punto `env_p`, dirección `env_u`), con
+    /// `b` = 0 -> 1 en s ∈ [1, 1−a], 1 en medio, 1 -> 0 en [a, 0] (rampas suaves).
+    pub env_side: Vec<i8>,
+    pub env_p: V3,
+    pub env_u: V3,
+    pub env_phi: f64,
+    pub env_a: f64,
 }
 
 impl Default for Params {
@@ -517,6 +526,11 @@ impl Default for Params {
             pin_lo: Vec::new(),
             pin_soft: Vec::new(),
             pin_ksoft: 0.0,
+            env_side: Vec::new(),
+            env_p: V3::zeros(),
+            env_u: V3::zeros(),
+            env_phi: 0.0,
+            env_a: 0.25,
         }
     }
 }
@@ -565,7 +579,26 @@ impl<'a> Model<'a> {
     /// Posición prescrita del nodo atado `i` en `s`.
     pub fn pin_target(&self, i: usize, s: f64) -> V3 {
         let lo = if self.p.pin_lo.is_empty() { self.m.x_lo[i] } else { self.p.pin_lo[i] };
-        lo + (self.m.x_hi[i] - lo) * self.pin_w(s)
+        let q = lo + (self.m.x_hi[i] - lo) * self.pin_w(s);
+        let side = self.p.env_side.get(i).copied().unwrap_or(0);
+        if side == 0 || self.p.env_phi == 0.0 {
+            return q;
+        }
+        let phi = f64::from(side) * self.p.env_phi * self.env_b(s);
+        let (c, sn) = (phi.cos(), phi.sin());
+        let (p, u) = (self.p.env_p, self.p.env_u);
+        let v = q - p;
+        p + v * c + u.cross(&v) * sn + u * (u.dot(&v) * (1.0 - c))
+    }
+    /// Apertura relativa de la solapa en `s` (0 en los hitos, 1 en el paso del grupo).
+    pub fn env_b(&self, s: f64) -> f64 {
+        let a = self.p.env_a.max(1e-9);
+        let t = if s >= 1.0 - a { (1.0 - s) / a } else if s <= a { s / a } else { 1.0 };
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+    pub fn env_node(&self, i: usize) -> bool {
+        self.p.env_side.get(i).copied().unwrap_or(0) != 0
     }
     pub fn target(&self, h: &Hinge, s: f64) -> f64 {
         match h.crease {
@@ -849,7 +882,7 @@ pub fn march_guided(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f
             None => x.clone(),
         };
         for i in 0..guess.len() {
-            if m.pinned(i) {
+            if m.pinned(i) || (m.env_node(i) && m.p.pin_ksoft > 0.0) {
                 guess[i] = m.pin_target(i, sn);
             }
         }
