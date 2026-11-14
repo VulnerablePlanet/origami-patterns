@@ -338,6 +338,29 @@ pub fn build_mesh_buffers(triangles: &[[usize; 3]], positions: &[Vec3]) -> MeshB
     buffers
 }
 
+/// Como [`build_mesh_buffers`] pero ESCRIBIENDO en `out_positions` y `out_normals` (se vacían y se
+/// rellenan, reusando su capacidad): mover la barra de la pista no reserva memoria por fotograma.
+/// Los índices de `build_mesh_buffers` son siempre `0..3·triángulos` y no se repiten aquí.
+pub fn fill_flat_shaded(
+    triangles: &[[usize; 3]],
+    positions: &[Vec3],
+    out_positions: &mut Vec<[f32; 3]>,
+    out_normals: &mut Vec<[f32; 3]>,
+) {
+    out_positions.clear();
+    out_normals.clear();
+    out_positions.reserve(triangles.len() * 3);
+    out_normals.reserve(triangles.len() * 3);
+    for tri in triangles {
+        let [a, b, c] = [positions[tri[0]], positions[tri[1]], positions[tri[2]]];
+        let normal = (b - a).cross(c - a).normalize_or_zero().to_array();
+        for p in [a, b, c] {
+            out_positions.push(p.to_array());
+            out_normals.push(normal);
+        }
+    }
+}
+
 /// Color de referencia por asignación de crease (montaña/valle bien
 /// diferenciadas; la vista 2D de 2.6 reutilizará esta convención).
 pub fn crease_base_color(assignment: CreaseAssignment) -> Option<[f32; 3]> {
@@ -356,6 +379,33 @@ pub fn crease_base_color(assignment: CreaseAssignment) -> Option<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA: `fill_flat_shaded` da EXACTAMENTE las posiciones y normales de
+    /// `build_mesh_buffers` (con los índices siendo `0..3n`), y al repetirse REUSA los búferes
+    /// (sin reservar memoria nueva).
+    #[test]
+    fn fill_flat_shaded_matches_build_mesh_buffers_and_reuses_the_buffers() {
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.5),
+        ];
+        let tris = [[0, 1, 2], [1, 3, 2]];
+        let expect = build_mesh_buffers(&tris, &positions);
+        assert_eq!(expect.indices, (0..6).collect::<Vec<u32>>());
+        let (mut p, mut n) = (Vec::new(), Vec::new());
+        fill_flat_shaded(&tris, &positions, &mut p, &mut n);
+        assert_eq!((&p, &n), (&expect.positions, &expect.normals));
+        let (pp, np) = (p.as_ptr(), n.as_ptr());
+        let moved = [positions[0] + Vec3::Y, positions[1], positions[2], positions[3]];
+        fill_flat_shaded(&tris, &moved, &mut p, &mut n);
+        let again = build_mesh_buffers(&tris, &moved);
+        assert_eq!((&p, &n), (&again.positions, &again.normals));
+        assert_eq!((p.as_ptr(), n.as_ptr()), (pp, np), "sin reservar de nuevo");
+        fill_flat_shaded(&[], &moved, &mut p, &mut n);
+        assert!(p.is_empty() && n.is_empty());
+    }
 
     /// GARANTIZA: el fixture Miura 3×3 carga, la trayectoria resuelve con
     /// frames no vacíos y el stepping satura en ambos extremos sin panic.

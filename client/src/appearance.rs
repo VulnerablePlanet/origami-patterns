@@ -438,22 +438,49 @@ pub fn paper_side_buffers(
     layers: Option<(&[u32], u32)>,
 ) -> SideBuffers {
     let mut out = SideBuffers::default();
-    for (tri, (p, n)) in positions.chunks_exact(3).zip(normals.chunks_exact(3)).enumerate() {
+    paper_side_colors_into(
+        &mut out.colors_toward,
+        &mut out.colors_away,
+        normals,
+        app,
+        mode,
+        layers,
+    );
+    let n = out.colors_toward.len();
+    out.positions = positions[..n.min(positions.len())].to_vec();
+    out.normals = normals[..n.min(normals.len())].to_vec();
+    out.indices = (0..n as u32).collect();
+    out
+}
+
+/// Solo los COLORES de [`paper_side_buffers`], escritos en `toward` y `away` (se vacían y se
+/// rellenan reusando su capacidad): las posiciones, normales e índices de la malla de los lados
+/// son los mismos que los del papel, así que no hace falta copiarlos para recolorear. Un color
+/// por vértice (tres por triángulo), en el orden de `normals`.
+pub fn paper_side_colors_into(
+    toward: &mut Vec<[f32; 4]>,
+    away: &mut Vec<[f32; 4]>,
+    normals: &[[f32; 3]],
+    app: &RenderAppearance,
+    mode: ViewMode,
+    layers: Option<(&[u32], u32)>,
+) {
+    toward.clear();
+    away.clear();
+    toward.reserve(normals.len());
+    away.reserve(normals.len());
+    for (tri, n) in normals.chunks_exact(3).enumerate() {
         let normal = Vec3::from(n[0]);
         let (layer, max) = match layers {
             Some((per_triangle, max)) => (per_triangle.get(tri).copied().unwrap_or(0), max),
             None => (if mode == ViewMode::LayerColor { 0 } else { 1 }, 1),
         };
-        let [toward, away] = face_colors(app, mode, normal, false, layer, max);
-        for i in 0..3 {
-            out.indices.push((tri * 3 + i) as u32);
-            out.positions.push(p[i]);
-            out.normals.push(n[i]);
-            out.colors_toward.push(toward);
-            out.colors_away.push(away);
+        let [color_toward, color_away] = face_colors(app, mode, normal, false, layer, max);
+        for _ in 0..3 {
+            toward.push(color_toward);
+            away.push(color_away);
         }
     }
-    out
 }
 
 /// Capas de papel en la región de cada triángulo de `mesh` (alineado con `mesh.triangles`).
@@ -1063,6 +1090,26 @@ mod tests {
         assert_eq!(m.base_color, original.base_color);
         assert_eq!(m.alpha_mode, original.alpha_mode);
         assert_eq!((m.cull_mode, m.double_sided), (original.cull_mode, original.double_sided));
+    }
+
+    /// GARANTIZA: recolorear sin copiar la geometría da los mismos colores que `paper_side_buffers`
+    /// (un color por vértice, tres por triángulo) y reusa los búferes entre llamadas.
+    #[test]
+    fn paper_side_colors_into_matches_the_full_buffers_and_reuses_the_vectors() {
+        let app = RenderAppearance::default();
+        let l = light_direction();
+        let pos = vec![[0.0; 3]; 6];
+        let mut normals = vec![l.to_array(); 3];
+        normals.extend(vec![(-l).to_array(); 3]);
+        let full = paper_side_buffers(&pos, &normals, &app, ViewMode::FrontBack, None);
+        assert_eq!(full.indices, (0..6).collect::<Vec<u32>>());
+        let (mut t, mut a) = (Vec::new(), Vec::new());
+        paper_side_colors_into(&mut t, &mut a, &normals, &app, ViewMode::FrontBack, None);
+        assert_eq!((&t, &a), (&full.colors_toward, &full.colors_away));
+        let (pt, pa) = (t.as_ptr(), a.as_ptr());
+        paper_side_colors_into(&mut t, &mut a, &normals, &app, ViewMode::FaceOrientation, None);
+        assert_eq!((t.as_ptr(), a.as_ptr()), (pt, pa), "sin reservar de nuevo");
+        assert_eq!(t.len(), 6);
     }
 
     /// GARANTIZA: cada modo declara si es físico o ilustrativo y todos tienen texto.

@@ -19,10 +19,10 @@ use crate::app::{
     crease_line, FoldAnimationRes, FoldModelRes, PaperMesh, PhysicsSessionRes, ViewTransitionRes,
 };
 use crate::appearance::RenderAppearance;
-use crate::appearance_render::{side_visibility, FigureSide};
+use crate::appearance_render::{set_float3, set_sequential_indices, side_visibility, FigureSide};
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
 use crate::final_figure::{layer_support, FigureState, FinalFigureRes};
-use crate::fold_model::{build_mesh_buffers, crease_base_color, toward_eye, MeshBuffers};
+use crate::fold_model::{crease_base_color, fill_flat_shaded, toward_eye, MeshBuffers};
 use crate::track_layers::{self, TrackLayers};
 use crate::track_view::{self, Adoption, TrackPose};
 use figure_protocol::FigureMesh;
@@ -152,6 +152,9 @@ pub struct TrackCache {
     pub uvs: Vec<[f32; 2]>,
     /// Posiciones de render del fotograma que se ve (las escribe `sync_track_view`).
     pub positions: Vec<Vec3>,
+    /// Búferes de trabajo del sombreado plano (se reusan en cada fotograma).
+    pub(crate) scratch_positions: Vec<[f32; 3]>,
+    pub(crate) scratch_normals: Vec<[f32; 3]>,
 }
 
 impl TrackCache {
@@ -174,6 +177,8 @@ impl TrackCache {
                 .map(|(mesh, pose)| track_layers::track_layers(track, pose, mesh))
                 .unwrap_or_default(),
             positions: Vec::with_capacity(track.node_count()),
+            scratch_positions: Vec::new(),
+            scratch_normals: Vec::new(),
         }
     }
 
@@ -322,32 +327,39 @@ pub fn sync_track_view(
         if !track_view::frame_positions_into(&track, &pose, bar, &mut cache.positions) {
             return;
         }
-        let (positions, triangles) = (&cache.positions, &cache.triangles);
-        let buffers = build_mesh_buffers(triangles, positions);
+        // Posiciones y normales por fotograma, en búferes que se reusan; los índices
+        // (0..3n) y las UV no dependen de la barra y solo se escriben si faltan.
+        fill_flat_shaded(
+            &cache.triangles,
+            &cache.positions,
+            &mut cache.scratch_positions,
+            &mut cache.scratch_normals,
+        );
         if let Some(mesh) = meshes.get_mut(&paper.0) {
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
-            mesh.insert_indices(Indices::U32(buffers.indices));
-            // Las UV son de la pista (no de la barra): se escriben solo si faltan o no encajan.
+            set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &cache.scratch_positions);
+            set_float3(mesh, Mesh::ATTRIBUTE_NORMAL, &cache.scratch_normals);
+            set_sequential_indices(mesh, cache.scratch_positions.len());
             if new_pattern
                 || mesh.attribute(Mesh::ATTRIBUTE_UV_0).map(|a| a.len()) != Some(cache.uvs.len())
             {
                 mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, cache.uvs.clone());
             }
         }
-        let hit: Vec<[usize; 3]> = track_view::penetrating_at(&track, bar)
-            .iter()
-            .filter_map(|&t| triangles.get(t as usize).copied())
-            .collect();
-        let lift = PENETRATION_LIFT_RATIO * track.diagonal as f32;
-        let red = penetration_buffers(&hit, positions, lift);
-        if let Some(mesh) = meshes.get_mut(&overlay.0) {
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, red.positions);
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, red.normals);
-            mesh.insert_indices(Indices::U32(red.indices));
-        }
-        if figure.penetrating != hit.len() {
-            figure.penetrating = hit.len();
+        // El traspaso: casi siempre no hay ninguno, y entonces no se toca la malla roja.
+        let hit_ids = track_view::penetrating_at(&track, bar);
+        if !(hit_ids.is_empty() && figure.penetrating == 0 && !new_pattern) {
+            let hit: Vec<[usize; 3]> =
+                hit_ids.iter().filter_map(|&t| cache.triangles.get(t as usize).copied()).collect();
+            let lift = PENETRATION_LIFT_RATIO * track.diagonal as f32;
+            let red = penetration_buffers(&hit, &cache.positions, lift);
+            if let Some(mesh) = meshes.get_mut(&overlay.0) {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, red.positions);
+                mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, red.normals);
+                mesh.insert_indices(Indices::U32(red.indices));
+            }
+            if figure.penetrating != hit.len() {
+                figure.penetrating = hit.len();
+            }
         }
     }
     let target = if figure.penetrating > 0 { Visibility::Inherited } else { Visibility::Hidden };
@@ -517,6 +529,179 @@ mod tests {
         let layers = &world.resource::<TrackCache>().layers;
         assert_eq!(layers.per_triangle.len(), triangles);
         assert_eq!(layers.max, max_stack);
+    }
+
+    /// MEDIDA (no es una puerta): CPU por fotograma al mover la barra sobre una pista real, con
+    /// el papel natural y con un modo de colores, frente al camino anterior (reservar y rehacer
+    /// todo cada fotograma). Es un build DEBUG (los tests no corren en release en este crate): el
+    /// release es un orden de magnitud menor. Se lanza a mano:
+    /// `cargo test -p client -j 2 --lib measure_track_frame_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "medida de rendimiento, se lanza a mano"]
+    fn measure_track_frame_cost() {
+        use crate::appearance::ViewMode;
+        use crate::appearance_render::{sync_paper_appearance, AppearanceMeshes, AppearanceStatus};
+        use crate::final_figure::FigureState;
+        use crate::fold_model::{FoldModel, MIURA_3X3_JSON};
+        use crate::view_transition::ViewTransition;
+        use editor_core::generators;
+        use std::time::Instant;
+
+        // Una pista SINTÉTICA de malla grande (rejilla n×n que se ondula): las reales de los
+        // generadores tienen pocos nodos; la grulla o un waterbomb grande llegan a 900–2000.
+        let grid = |n: usize| {
+            let at = |i: usize, j: usize| (j * n + i) as u32;
+            let paper: Vec<[f32; 2]> = (0..n * n)
+                .map(|k| [(k % n) as f32 / (n - 1) as f32, (k / n) as f32 / (n - 1) as f32])
+                .collect();
+            let mut triangles = Vec::new();
+            for j in 0..n - 1 {
+                for i in 0..n - 1 {
+                    triangles.push([at(i, j), at(i + 1, j), at(i + 1, j + 1)]);
+                    triangles.push([at(i, j), at(i + 1, j + 1), at(i, j + 1)]);
+                }
+            }
+            let flat: Vec<f32> = paper.iter().flat_map(|p| [p[0], p[1], 0.0]).collect();
+            let folded: Vec<f32> = paper
+                .iter()
+                .flat_map(|p| [p[0], p[1], 0.2 * (p[0] * 9.0).sin() * (p[1] * 7.0).cos()])
+                .collect();
+            FoldTrack {
+                status: TrackStatus::Complete,
+                metrics: Default::default(),
+                diagonal: std::f64::consts::SQRT_2,
+                tri_face: vec![0; triangles.len()],
+                triangles,
+                paper,
+                frames: [flat, folded].concat(),
+                fold_t: vec![0.0, 1.0],
+                arc: vec![0.0, 1.0],
+                pen_offsets: vec![],
+                pen_tris: vec![],
+            }
+        };
+        let mut cases: Vec<(String, figure_protocol::FigureMesh, FoldTrack)> = Vec::new();
+        for (name, doc) in [
+            ("miura 4x4", generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap()),
+            ("waterbomb 3", generators::waterbomb(3, 1.0).unwrap()),
+            ("waterbomb 5", generators::waterbomb(5, 1.0).unwrap()),
+        ] {
+            let (mesh, track) = crate::track_layers::tests::real(doc);
+            cases.push((name.to_string(), mesh, track));
+        }
+        let empty_figure = || figure_protocol::FigureMesh {
+            thickness: 0.01,
+            points: vec![],
+            nodes: vec![],
+            triangles: vec![],
+            face_flipped: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            bar_strain: None,
+        };
+        for n in [30, 45] {
+            cases.push((format!("sintetica {n}x{n}"), empty_figure(), grid(n)));
+        }
+        for (name, mesh, track) in cases {
+            if track.status != TrackStatus::Complete {
+                println!("{name}: sin pista completa ({:?}), se omite", track.status);
+                continue;
+            }
+            let pose = TrackPose::of(&track).unwrap();
+            let (nodes, tris) = (track.node_count(), track.triangles.len());
+
+            // Camino ANTERIOR (el de antes de este lote): posiciones, triángulos y búferes nuevos
+            // en cada fotograma, insertados por valor, y el traspaso rehecho siempre.
+            let new_mesh =
+                || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+            let (mut old_mesh, mut old_overlay) = (new_mesh(), new_mesh());
+            let frames = 300;
+            let started = Instant::now();
+            for i in 0..frames {
+                let u = f64::from(i) / f64::from(frames - 1);
+                let positions = crate::track_view::frame_positions(&track, &pose, u).unwrap();
+                let tris = crate::track_view::triangle_indices(&track);
+                let b = crate::fold_model::build_mesh_buffers(&tris, &positions);
+                old_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, b.positions);
+                old_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, b.normals);
+                old_mesh.insert_indices(Indices::U32(b.indices));
+                let hit: Vec<[usize; 3]> = crate::track_view::penetrating_at(&track, u)
+                    .iter()
+                    .filter_map(|&t| tris.get(t as usize).copied())
+                    .collect();
+                let red = penetration_buffers(&hit, &positions, 0.002 * track.diagonal as f32);
+                old_overlay.insert_attribute(Mesh::ATTRIBUTE_POSITION, red.positions);
+                old_overlay.insert_attribute(Mesh::ATTRIBUTE_NORMAL, red.normals);
+                old_overlay.insert_indices(Indices::U32(red.indices));
+            }
+            let before = started.elapsed().as_secs_f64() * 1e6 / f64::from(frames);
+
+            let mut world = World::new();
+            let mut meshes = Assets::<Mesh>::default();
+            let new_mesh =
+                || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+            let paper = PaperMesh(meshes.add(new_mesh()));
+            world.insert_resource(PenetrationMeshRes(meshes.add(new_mesh())));
+            world.insert_resource(AppearanceMeshes {
+                paper: [meshes.add(new_mesh()), meshes.add(new_mesh())],
+                figure: [meshes.add(new_mesh()), meshes.add(new_mesh())],
+            });
+            world.insert_resource(meshes);
+            world.insert_resource(paper);
+            world.insert_resource(EditorModeRes(false));
+            world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+            world.insert_resource(RenderAppearance::default());
+            world.insert_resource(AppearanceStatus::default());
+            world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
+            let mut figure = FinalFigureRes::default();
+            figure.current_hash = Some(7);
+            figure.state = FigureState::Ready { hash: 7, mesh: Arc::new(mesh) };
+            figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+            world.insert_resource(figure);
+            world.init_resource::<TrackCache>();
+            let paint = world.register_system(sync_track_view);
+            let recolor = world.register_system(sync_paper_appearance);
+
+            let time = |world: &mut World, name: &str, with_modes: bool| {
+                let mut spent = Vec::with_capacity(frames as usize);
+                for i in 0..frames {
+                    world.resource_mut::<FinalFigureRes>().bar =
+                        f64::from(i) / f64::from(frames - 1);
+                    let started = Instant::now();
+                    world.run_system(paint).unwrap();
+                    if with_modes {
+                        world.run_system(recolor).unwrap();
+                    }
+                    spent.push(started.elapsed().as_secs_f64() * 1e6);
+                }
+                spent.sort_by(f64::total_cmp);
+                let mean = spent.iter().sum::<f64>() / spent.len() as f64;
+                println!(
+                    "{name}: media {mean:.0} us, p95 {:.0} us, max {:.0} us",
+                    spent[spent.len() * 95 / 100],
+                    spent[spent.len() - 1]
+                );
+                mean
+            };
+            println!("== {name}: {nodes} nodos, {tris} triangulos (build debug) ==");
+            println!("camino anterior (solo posiciones + malla): media {before:.0} us");
+            world.run_system(paint).unwrap(); // primer fotograma: construye la caché
+            let natural = time(&mut world, "papel natural        ", false);
+            world.resource_mut::<RenderAppearance>().mode = ViewMode::FrontBack;
+            let colored = time(&mut world, "anverso/reverso      ", true);
+            // Parado (la barra no cambia): no debe hacer nada.
+            let started = Instant::now();
+            for _ in 0..1000 {
+                world.run_system(paint).unwrap();
+                world.run_system(recolor).unwrap();
+            }
+            println!(
+                "parado (barra quieta): {:.1} us por fotograma",
+                started.elapsed().as_secs_f64() * 1e6 / 1000.0
+            );
+            println!("mejora del natural frente al camino anterior: x{:.1}", before / natural);
+            let _ = colored;
+        }
     }
 
     /// GARANTIZA: los tramos de pliegue salen en las posiciones del fotograma mostrado, y los que

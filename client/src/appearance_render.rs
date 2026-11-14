@@ -19,7 +19,7 @@ use bevy::render::render_resource::Face;
 
 use crate::app::{PaperMesh, PaperSurface};
 use crate::appearance::{
-    apply_opacity, clamp_opacity, figure_side_buffers, is_translucent, paper_side_buffers,
+    apply_opacity, clamp_opacity, figure_side_buffers, is_translucent, paper_side_colors_into,
     RenderAppearance, SideBuffers, ViewMode,
 };
 use crate::editor_ui::EditorModeRes;
@@ -119,7 +119,13 @@ pub struct AppearanceStatus {
     opacity_applied: Option<u32>,
     /// Si la textura de grano está puesta en el material natural (`None` = aún no se decidió).
     texture_applied: Option<bool>,
-    paper_key: Option<(ViewMode, RenderAppearance, Vec<[f32; 3]>)>,
+    /// Lo que se pintó en el papel: modo y ajustes, y (abajo) las posiciones y normales con que se
+    /// pintó y los colores resultantes. Son búferes que se REUSAN: recolorear no reserva memoria.
+    paper_key: Option<(ViewMode, RenderAppearance)>,
+    paper_positions: Vec<[f32; 3]>,
+    paper_normals: Vec<[f32; 3]>,
+    paper_colors_toward: Vec<[f32; 4]>,
+    paper_colors_away: Vec<[f32; 4]>,
     figure_key: Option<(u64, ViewMode, RenderAppearance)>,
 }
 
@@ -164,19 +170,42 @@ pub fn setup_appearance_surfaces(
 fn write_side_meshes(meshes: &mut Assets<Mesh>, handles: &[Handle<Mesh>; 2], b: &SideBuffers) {
     for (handle, colors) in handles.iter().zip([&b.colors_toward, &b.colors_away]) {
         if let Some(mesh) = meshes.get_mut(handle) {
-            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, b.positions.clone());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, b.normals.clone());
-            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors.clone());
-            mesh.insert_indices(Indices::U32(b.indices.clone()));
+            set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &b.positions);
+            set_float3(mesh, Mesh::ATTRIBUTE_NORMAL, &b.normals);
+            set_float4(mesh, Mesh::ATTRIBUTE_COLOR, colors);
+            set_sequential_indices(mesh, b.positions.len());
         }
     }
 }
 
-fn float3(mesh: &Mesh, id: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; 3]> {
-    match mesh.attribute(id) {
-        Some(VertexAttributeValues::Float32x3(v)) => v.clone(),
-        _ => Vec::new(),
+/// Escribe `data` en el atributo `id` de `mesh` REUSANDO el búfer que ya tiene (sin reservar memoria
+/// si el largo cabe); si no existe o no es de este tipo, lo inserta.
+pub(crate) fn set_float3(mesh: &mut Mesh, id: bevy::mesh::MeshVertexAttribute, data: &[[f32; 3]]) {
+    if let Some(VertexAttributeValues::Float32x3(buffer)) = mesh.attribute_mut(id.id) {
+        buffer.clear();
+        buffer.extend_from_slice(data);
+    } else {
+        mesh.insert_attribute(id, data.to_vec());
     }
+}
+
+/// Como [`set_float3`] para colores `[f32; 4]`.
+pub(crate) fn set_float4(mesh: &mut Mesh, id: bevy::mesh::MeshVertexAttribute, data: &[[f32; 4]]) {
+    if let Some(VertexAttributeValues::Float32x4(buffer)) = mesh.attribute_mut(id.id) {
+        buffer.clear();
+        buffer.extend_from_slice(data);
+    } else {
+        mesh.insert_attribute(id, data.to_vec());
+    }
+}
+
+/// Índices `0..count` (sombreado plano: tres vértices por triángulo). Si la malla ya los tiene con
+/// ese largo NO se reescriben: nunca cambian mientras el número de vértices sea el mismo.
+pub(crate) fn set_sequential_indices(mesh: &mut Mesh, count: usize) {
+    if matches!(mesh.indices(), Some(Indices::U32(v)) if v.len() == count) {
+        return;
+    }
+    mesh.insert_indices(Indices::U32((0..count as u32).collect()));
 }
 
 /// Pinta el papel ANIMADO (modelo rígido o física) en los modos propios. Lee la malla que ya
@@ -195,7 +224,9 @@ pub fn sync_paper_appearance(
 ) {
     let mode = appearance.effective_mode(figure.layers);
     if mode == ViewMode::Natural || editor.0 || figure.displayed {
-        status.paper_key = None;
+        if status.paper_key.is_some() {
+            status.paper_key = None;
+        }
         if status.layer_color_max.is_some() {
             status.layer_color_max = None;
         }
@@ -214,18 +245,41 @@ pub fn sync_paper_appearance(
     let Some(source) = meshes.get(&paper.0) else {
         return;
     };
-    let positions = float3(source, Mesh::ATTRIBUTE_POSITION);
-    let normals = float3(source, Mesh::ATTRIBUTE_NORMAL);
-    if status
-        .paper_key
-        .as_ref()
-        .is_some_and(|(m, a, p)| *m == mode && *a == *appearance && *p == positions)
+    let (
+        Some(VertexAttributeValues::Float32x3(positions)),
+        Some(VertexAttributeValues::Float32x3(normals)),
+    ) = (source.attribute(Mesh::ATTRIBUTE_POSITION), source.attribute(Mesh::ATTRIBUTE_NORMAL))
+    else {
+        return;
+    };
+    // Sin copiar nada: solo se compara. Parado, esto es una comparación de memoria y ya.
+    if status.paper_key.as_ref().is_some_and(|(m, a)| *m == mode && *a == *appearance)
+        && status.paper_positions == *positions
     {
         return;
     }
-    let buffers = paper_side_buffers(&positions, &normals, &appearance, mode, layers);
-    write_side_meshes(&mut meshes, &handles.paper, &buffers);
-    status.paper_key = Some((mode, appearance.clone(), positions));
+    let st = &mut *status;
+    st.paper_positions.clone_from(positions);
+    st.paper_normals.clone_from(normals);
+    paper_side_colors_into(
+        &mut st.paper_colors_toward,
+        &mut st.paper_colors_away,
+        &st.paper_normals,
+        &appearance,
+        mode,
+        layers,
+    );
+    st.paper_key = Some((mode, appearance.clone()));
+    for (handle, colors) in
+        handles.paper.iter().zip([&st.paper_colors_toward, &st.paper_colors_away])
+    {
+        if let Some(mesh) = meshes.get_mut(handle) {
+            set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &st.paper_positions);
+            set_float3(mesh, Mesh::ATTRIBUTE_NORMAL, &st.paper_normals);
+            set_float4(mesh, Mesh::ATTRIBUTE_COLOR, colors);
+            set_sequential_indices(mesh, st.paper_positions.len());
+        }
+    }
 }
 
 /// Pinta la FIGURA FINAL en los modos propios y publica su máximo real de capas.
@@ -479,6 +533,49 @@ mod tests {
             [(1.0, AlphaMode::Opaque); 3],
             "de vuelta al material de siempre"
         );
+    }
+
+    /// GARANTIZA: escribir atributos e índices en una malla REUSA sus búferes (nada de reservar
+    /// memoria por fotograma al mover la barra), inserta si faltan y reemplaza si cambia el largo.
+    #[test]
+    fn mesh_writers_reuse_the_buffers() {
+        let mut mesh = empty_mesh();
+        let ptr3 = |m: &Mesh| match m.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(v)) => (v.as_ptr() as usize, v.len()),
+            _ => (0, 0),
+        };
+        let a = [[1.0, 2.0, 3.0]; 6];
+        set_float3(&mut mesh, Mesh::ATTRIBUTE_POSITION, &a);
+        let (p0, n0) = ptr3(&mesh);
+        assert_eq!(n0, 6);
+        let b = [[4.0, 5.0, 6.0]; 6];
+        set_float3(&mut mesh, Mesh::ATTRIBUTE_POSITION, &b);
+        assert_eq!(ptr3(&mesh), (p0, 6), "mismo búfer");
+        match mesh.attribute(Mesh::ATTRIBUTE_POSITION) {
+            Some(VertexAttributeValues::Float32x3(v)) => assert_eq!(v[0], [4.0, 5.0, 6.0]),
+            _ => panic!("sin atributo"),
+        }
+        set_float3(&mut mesh, Mesh::ATTRIBUTE_POSITION, &b[..3]);
+        assert_eq!(ptr3(&mesh).1, 3, "cambia el largo");
+
+        set_float4(&mut mesh, Mesh::ATTRIBUTE_COLOR, &[[0.5; 4]; 3]);
+        set_float4(&mut mesh, Mesh::ATTRIBUTE_COLOR, &[[0.25; 4]; 3]);
+        match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+            Some(VertexAttributeValues::Float32x4(v)) => assert_eq!(v, &vec![[0.25; 4]; 3]),
+            _ => panic!("sin colores"),
+        }
+
+        set_sequential_indices(&mut mesh, 3);
+        let idx = |m: &Mesh| match m.indices() {
+            Some(Indices::U32(v)) => (v.as_ptr() as usize, v.clone()),
+            _ => (0, vec![]),
+        };
+        let (i0, v0) = idx(&mesh);
+        assert_eq!(v0, vec![0, 1, 2]);
+        set_sequential_indices(&mut mesh, 3);
+        assert_eq!(idx(&mesh).0, i0, "mismo largo: no se reescribe");
+        set_sequential_indices(&mut mesh, 6);
+        assert_eq!(idx(&mesh).1, vec![0, 1, 2, 3, 4, 5]);
     }
 
     /// GARANTIZA, con el sistema real: la textura de grano se pone SOLO con el modo natural a la
