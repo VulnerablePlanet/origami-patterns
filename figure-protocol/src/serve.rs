@@ -5,7 +5,7 @@
 //! resultado) vive aqui, en Rust puro, y se prueba en nativo sin navegador.
 
 use crate::{
-    decode, encode, run_job, run_job_and_track, track_messages, FigureRequest, RunProgress,
+    decode, encode, run_job, run_job_and_track_staged, track_messages, FigureRequest, RunProgress,
     TrackOutcome, TrackRequest, WorkerMsg, PROTOCOL,
 };
 use engine::fold_track::FoldTrackParams;
@@ -77,7 +77,7 @@ pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: im
     let post = RefCell::new(&mut post);
     let clock = RefCell::new((&mut now_ms, last));
     let treq = TrackRequest { figure: req, track };
-    let out = run_job_and_track(
+    let out = run_job_and_track_staged(
         &treq,
         |report| post.borrow_mut()(encode(&WorkerMsg::Done { job, report: report.clone() })),
         |p| {
@@ -95,6 +95,7 @@ pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: im
             };
             post.borrow_mut()(encode(&msg));
         },
+        |stage, stages| post.borrow_mut()(encode(&WorkerMsg::TrackStage { job, stage, stages })),
         || true,
     );
     match out {

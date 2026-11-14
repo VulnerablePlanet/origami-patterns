@@ -37,7 +37,10 @@ mod wire;
 use engine::cp::CreasePattern;
 use serde::{Deserialize, Serialize};
 
-pub use run::{run_job, run_job_and_track, RunProgress, TrackOutcome, CHUNK, TRACK_CHUNK};
+pub use run::{
+    run_job, run_job_and_track, run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK,
+    TRACK_CHUNK,
+};
 pub use serve::{serve_request, PROGRESS_MIN_MS};
 pub use track::{track_messages, TrackAssembler, TrackChunk, TrackHeader, TRACK_CHUNK_FLOATS};
 pub use wire::{decode, encode, fingerprint, WireError};
@@ -45,7 +48,10 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// Version del cable. Se sube con CUALQUIER cambio de los mensajes: el worker publica
 /// `Ready { protocol }` al arrancar y la ventana lo compara (un worker en cache con otro
 /// protocolo hablaria otro idioma).
-pub const PROTOCOL: u32 = 2;
+///
+/// 3: pista por etapas. `FoldTrackParams` lleva `staged` y `staged_cap`, `TrackMetrics` los hitos
+/// y la etapa que fallo, y `WorkerMsg::TrackStage` (al final) avisa de la etapa en calculo.
+pub const PROTOCOL: u32 = 3;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,6 +147,10 @@ pub enum WorkerMsg {
         status: engine::fold_track::TrackStatus,
         metrics: Box<engine::fold_track::TrackMetrics>,
     },
+    /// La pista por etapas empieza a calcular la etapa `stage` de `stages` (1 = la primera que
+    /// se calcula, la que acaba en la figura; el orden de CALCULO, no el de la barra). Solo
+    /// con pista por etapas, tras el `Done` de la figura.
+    TrackStage { job: u64, stage: u32, stages: u32 },
 }
 
 /// Informe de un trabajo terminado.

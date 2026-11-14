@@ -118,8 +118,21 @@ pub const TRACK_CHUNK: u64 = 64;
 ///   `None` (cancelacion nativa).
 pub fn run_job_and_track(
     req: &TrackRequest,
+    on_figure: impl FnMut(&FigureReport),
+    progress: impl FnMut(RunProgress),
+    keep_going: impl FnMut() -> bool,
+) -> Option<TrackOutcome> {
+    run_job_and_track_staged(req, on_figure, progress, |_, _| {}, keep_going)
+}
+
+/// Como [`run_job_and_track`], y `on_stage(etapa, etapas)` avisa cada vez que la pista por
+/// etapas empieza a calcular otra («etapa 3 de 6», en el orden de CALCULO: la primera es la de la
+/// figura). Una pista de una sola etapa no lo llama nunca.
+pub fn run_job_and_track_staged(
+    req: &TrackRequest,
     mut on_figure: impl FnMut(&FigureReport),
     mut progress: impl FnMut(RunProgress),
+    mut on_stage: impl FnMut(u32, u32),
     mut keep_going: impl FnMut() -> bool,
 ) -> Option<TrackOutcome> {
     let (report, certified) = run_figure(
@@ -131,7 +144,8 @@ pub fn run_job_and_track(
     let Some((convex, figure)) = certified else {
         return Some(TrackOutcome { report, track: None });
     };
-    let mut job = FoldTrackJob::new(&convex, &figure.figure, req.track);
+    let mut job = FoldTrackJob::with_layers(&convex, &figure, req.track);
+    let mut stage = None;
     loop {
         if !keep_going() {
             return None;
@@ -139,6 +153,13 @@ pub fn run_job_and_track(
         match job.step(TRACK_CHUNK) {
             TrackStep::Running { phase, units_done, fold_t } => {
                 progress(RunProgress::Track { phase, units: units_done, fold_t });
+                let now = job.stage_progress();
+                if now != stage {
+                    stage = now;
+                    if let Some((n, of)) = now {
+                        on_stage(n, of);
+                    }
+                }
             }
             TrackStep::Done => break,
         }

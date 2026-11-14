@@ -3,7 +3,7 @@
 
 use editor_core::generators;
 use engine::cp::CreasePattern;
-use engine::fold_track::{FoldTrack, FoldTrackParams, TrackLimit, TrackStatus};
+use engine::fold_track::{FoldTrack, FoldTrackParams, StageMode, TrackLimit, TrackStatus};
 use figure_protocol::{
     decode, encode, run_job_and_track, serve_request, FigureRequest, FigureVerdict, RunProgress,
     TrackAssembler, TrackOutcome, TrackRequest, WorkerMsg, PROTOCOL, TRACK_CHUNK_FLOATS,
@@ -116,7 +116,10 @@ fn una_pista_grande_sale_en_varios_trozos_acotados() {
 
 #[test]
 fn la_grulla_sale_como_pista_no_disponible_sin_fotogramas() {
-    let msgs = serve(&encode(&request(crane(), 3)));
+    // sin etapas: con ellas (por defecto) la grulla sale completa en minutos
+    let mut req = request(crane(), 3);
+    req.track.staged = StageMode::Off;
+    let msgs = serve(&encode(&req));
     assert!(matches!(
         msgs.iter().find(|m| matches!(m, WorkerMsg::Done { .. })),
         Some(WorkerMsg::Done { report, .. }) if matches!(report.verdict, FigureVerdict::Figure(_))
@@ -149,9 +152,44 @@ fn bytes_ilegibles_o_protocolo_distinto_son_crashed() {
 #[test]
 fn una_peticion_de_pista_sin_sus_parametros_es_una_peticion_de_figura() {
     let good = encode(&request(miura(), 4));
-    let msgs = serve(&good[..good.len() - 1]);
+    let params = encode(&FoldTrackParams::default()).len();
+    let msgs = serve(&good[..good.len() - params]);
     assert!(msgs.iter().any(|m| matches!(m, WorkerMsg::Done { .. })));
     assert!(!msgs.iter().any(|m| matches!(m, WorkerMsg::TrackDone { .. })));
+    // cortada a medias, ni una cosa ni la otra
+    let msgs = serve(&good[..good.len() - 1]);
+    assert!(matches!(msgs.as_slice(), [WorkerMsg::Crashed { job: None, .. }]));
+}
+
+/// La pista por etapas por el cable: los avisos `TrackStage` (1..n en el orden de calculo) salen
+/// tras el `Done`, y las metricas con los hitos viajan en `TrackDone` y se reconstruyen igual.
+#[test]
+fn la_pista_por_etapas_avisa_de_cada_etapa_y_lleva_los_hitos() {
+    let mut req = request(waterbomb3(), 6);
+    req.track.staged = StageMode::Always;
+    let msgs = serve(&encode(&req));
+    let stages: Vec<(u32, u32)> = msgs
+        .iter()
+        .filter_map(|m| match m {
+            WorkerMsg::TrackStage { job: 6, stage, stages } => Some((*stage, *stages)),
+            _ => None,
+        })
+        .collect();
+    assert!(!stages.is_empty(), "sin avisos de etapa");
+    let n = stages[0].1;
+    assert!(stages.iter().all(|s| s.1 == n && (1..=n).contains(&s.0)));
+    assert!(stages.windows(2).all(|w| w[0].0 < w[1].0), "{stages:?}");
+    let done = msgs.iter().position(|m| matches!(m, WorkerMsg::Done { .. })).unwrap();
+    let first = msgs.iter().position(|m| matches!(m, WorkerMsg::TrackStage { .. })).unwrap();
+    assert!(done < first);
+    let track = assemble(&msgs).expect("pista");
+    // cualquiera que sea el veredicto, las metricas llegan enteras
+    let direct = msgs.iter().find_map(|m| match m {
+        WorkerMsg::TrackDone { metrics, .. } => Some((**metrics).clone()),
+        _ => None,
+    });
+    assert_eq!(Some(track.metrics.clone()), direct);
+    assert!(track.metrics.stages > 0);
 }
 
 #[test]
