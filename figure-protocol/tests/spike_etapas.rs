@@ -352,6 +352,48 @@ fn apply_cal(m: &mut tramo::TMesh, spec: &str) {
     }
 }
 
+/// Guía rígida del pliegue simple de la recta del pliegue `c0` en el hito `hi`: el grupo X (la
+/// componente menor a un lado) gira alrededor de la recta, por encima si X está encima del resto.
+fn make_guide(ctx: &Ctx, hi: &Hito, mesh: &tramo::TMesh, c0: usize) -> Option<tramo::Guide> {
+    let (_, x, _) = undo_reflect(ctx, hi, c0, None).ok()?;
+    let lc = line_comps(ctx, &hi.st, c0)?;
+    let nn = mesh.paper.len();
+    let mut faces: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nn];
+    for (t, tri) in mesh.tris.iter().enumerate() {
+        for &v in tri {
+            faces[v].insert(mesh.tri_face[t]);
+        }
+    }
+    let xnode: Vec<bool> = faces.iter().map(|fs| !fs.is_empty() && fs.iter().all(|&f| x[f])).collect();
+    let hinge: Vec<usize> = (0..nn).filter(|&i| faces[i].iter().any(|&f| x[f]) && faces[i].iter().any(|&f| !x[f])).collect();
+    let za = hinge.iter().map(|&i| mesh.x_hi[i].z).sum::<f64>() / hinge.len().max(1) as f64;
+    let n = tramo::V3::new(lc.n[0], lc.n[1], 0.0);
+    let p = n * (lc.o / ctx.d) + tramo::V3::new(0.0, 0.0, za);
+    let u = tramo::V3::new(-lc.n[1], lc.n[0], 0.0);
+    // ¿X encima del resto donde se solapan?
+    let (mut up, mut down) = (0, 0);
+    for (k, v) in &hi.st.order {
+        let (a, b) = engine::flat_layers::math::unpair_key(*k);
+        let (a, b) = (a as usize, b as usize);
+        if x[a] != x[b] {
+            let a_above = *v;
+            if x[a] == a_above { up += 1 } else { down += 1 }
+        }
+    }
+    let mut g = tramo::Guide { xnode, p, u, sign: 1.0 };
+    let zc = |g: &tramo::Guide| {
+        let r = g.rotate(&mesh.x_hi, std::f64::consts::FRAC_PI_2);
+        let xs: Vec<f64> = (0..nn).filter(|&i| g.xnode[i]).map(|i| r[i].z).collect();
+        xs.iter().sum::<f64>() / xs.len().max(1) as f64
+    };
+    let want_up = up >= down;
+    if (zc(&g) > za) != want_up {
+        g.sign = -1.0;
+    }
+    println!("   guía: X {} caras, encima {up} debajo {down}, eje z {za:.4}", x.iter().filter(|b| **b).count());
+    Some(g)
+}
+
 fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, p: tramo::Params) -> TramoOut {
     use tramo::*;
     let tb = std::time::Instant::now();
@@ -365,7 +407,11 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let moving: Vec<usize> = (0..ctx.cpc.creases.len()).filter(|&c| hi.asg[c] != lo.asg[c]).collect();
     let model = Model { m: &mesh, p: p.clone() };
     let cur0 = initial_cur(&mesh, &mesh.x_hi);
-    let (frames, st) = march(&model, mesh.x_hi.clone(), cur0, 1.0, 0.0);
+    let guide = std::env::var(format!("RIGID_{}", label.split_whitespace().next().unwrap_or(""))).ok().and_then(|c| make_guide(ctx, hi, &mesh, c.parse().ok()?));
+    if let Some(g) = &guide {
+        println!("   {label}: guía rígida, {} nodos giran, signo {}", g.xnode.iter().filter(|b| **b).count(), g.sign);
+    }
+    let (frames, st) = march_guided(&model, mesh.x_hi.clone(), cur0, 1.0, 0.0, guide.as_ref());
     let end = &frames.last().unwrap().x;
     let rms = rms_aligned(end, &mesh.x_lo);
     let (sg_ok, sg_n, sg_bad) = signs_at(&mesh, end, lo);

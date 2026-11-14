@@ -746,6 +746,36 @@ fn max_disp(a: &[V3], b: &[V3]) -> f64 {
 /// Desde `x0` (con ángulos `cur0`) en `s_from` hasta `s_to` (< s_from). Fotogramas de s_from
 /// hacia s_to.
 pub fn march(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f64) -> (Vec<Frame>, MarchStats) {
+    march_guided(m, x0, cur0, s_from, s_to, None)
+}
+
+/// Guía de un pliegue SIMPLE: los nodos del grupo X giran rígidamente alrededor del eje (punto
+/// `p`, dirección `u`) como predictor de cada resolución; el solver solo relaja.
+pub struct Guide {
+    pub xnode: Vec<bool>,
+    pub p: V3,
+    pub u: V3,
+    pub sign: f64,
+}
+
+impl Guide {
+    pub fn rotate(&self, x: &[V3], phi: f64) -> Vec<V3> {
+        let (c, s) = (phi.cos(), phi.sin());
+        x.iter()
+            .enumerate()
+            .map(|(i, q)| {
+                if !self.xnode[i] {
+                    return *q;
+                }
+                let v = q - self.p;
+                let r = v * c + self.u.cross(&v) * s + self.u * (self.u.dot(&v) * (1.0 - c));
+                self.p + r
+            })
+            .collect()
+    }
+}
+
+pub fn march_guided(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f64, guide: Option<&Guide>) -> (Vec<Frame>, MarchStats) {
     let t0 = Instant::now();
     let adj = m.adjacency();
     let mut sky = Skyline::new(m.m.paper.len(), &adj);
@@ -762,7 +792,11 @@ pub fn march(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f64) -> 
             break;
         }
         let sn = if s - dt <= s_to + 1e-12 { s_to } else { s - dt };
-        let mut r = Relax::start(m, x.clone(), cur.clone(), sn);
+        let guess = match guide {
+            Some(g) => g.rotate(&x, g.sign * std::f64::consts::PI * (s - sn)),
+            None => x.clone(),
+        };
+        let mut r = Relax::start(m, guess, cur.clone(), sn);
         while !r.finished(m) {
             r.step(m, &mut sky);
             st.lm_steps += 1;
