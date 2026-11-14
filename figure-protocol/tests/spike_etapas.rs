@@ -1,0 +1,621 @@
+//! SPIKE F4-T1e «plegado por etapas» (cambio `estado-plano-con-capas`): la pista de plegado
+//! partida en TRAMOS entre ESTADOS PLANOS intermedios certificados (hitos).
+//!
+//! Arnés de medición (`#[ignore]`), no producción. Ver engram
+//! `sdd/estado-plano-con-capas/spike-etapas`.
+#![allow(clippy::all)]
+
+#[path = "etapas_util/pasos.rs"]
+mod pu;
+#[path = "etapas_util/hitos.rs"]
+mod hitos;
+#[path = "etapas_util/tramo.rs"]
+mod tramo;
+
+use engine::cp::{CreaseAssignment, CreasePattern};
+use hitos::*;
+use pu::*;
+use std::collections::BTreeSet;
+
+fn out_dir() -> Option<String> {
+    std::env::var("OUT").ok()
+}
+
+/// Lista las rectas del estado con alguna componente a un lado (candidatas a deshacer).
+fn print_sided(ctx: &Ctx, h: &Hito) {
+    let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+    for c in h.folded() {
+        let Some(lc) = line_comps(ctx, &h.st, c) else { continue };
+        let mut hs = lc.hs.clone();
+        hs.sort();
+        if !seen.insert(hs.clone()) {
+            continue;
+        }
+        let nf = ctx.cpc.faces.len();
+        let mut desc = Vec::new();
+        for (&comp, &s) in &lc.side {
+            let faces: Vec<usize> = (0..nf).filter(|&f| lc.comp[f] == comp).collect();
+            let a: f64 = faces.iter().map(|&f| face_area(&ctx.cpc, f)).sum();
+            desc.push(format!("[lado {s} {:.1}% {}caras {:?}]", 100.0 * a, faces.len(), if faces.len() <= 20 { faces.clone() } else { vec![] }));
+        }
+        let sided = lc.side.values().any(|&s| s != 0);
+        println!("   recta{} pliegues {:?}: {}", if sided { " CON LADO" } else { "" }, hs, desc.join(" "));
+    }
+}
+
+/// Cadena de hitos por reflexión: `CHAIN="59,91,17,19"` (cada uno: deshacer la recta de ese
+/// pliegue; `c:f` = la componente que contiene la cara f).
+#[test]
+#[ignore = "spike F4-T1e: hitos"]
+fn etapas_hitos() {
+    let (_cp, ctx) = crane();
+    let chain = std::env::var("CHAIN").unwrap_or_default();
+    let asg0: Vec<CreaseAssignment> = ctx.cpc.creases.iter().map(|c| c.assignment).collect();
+    let mut hs: Vec<Hito> = vec![realize_hito(&ctx, "H_final", asg0, None).expect("final")];
+    for tok in chain.split(',').filter(|s| !s.is_empty()) {
+        let mut it = tok.split(':');
+        let cands: Vec<usize> = it.next().unwrap().split('/').map(|s| s.parse().unwrap()).collect();
+        let face: Option<usize> = it.next().map(|s| s.parse().unwrap());
+        let h = hs.last().unwrap();
+        // el primer pliegue de la lista que siga plegado y cuya recta deje la cara a un lado
+        let c0 = cands
+            .iter()
+            .copied()
+            .find(|&c| h.asg[c].is_fold() && undo_reflect(&ctx, h, c, face).is_ok())
+            .unwrap_or(cands[0]);
+        match undo_reflect(&ctx, h, c0, face) {
+            Ok((asg, x, exp)) => {
+                let nx = x.iter().filter(|b| **b).count();
+                match realize_undo(&ctx, &format!("sin_{c0}"), asg, &x, &exp, 4096) {
+                    Ok((nh, flipped, tries)) => {
+                        println!(
+                            "deshacer recta de {c0}: X {nx} caras {:?}; volteados {:?} ({tries} intentos); quedan {} plegados; pila {} figura {} nodos/{} tri; orden distinto del esperado {} (impuesto {}); {:.0} ms",
+                            (0..x.len()).filter(|&f| x[f]).collect::<Vec<_>>(),
+                            flipped,
+                            nh.folded().len(),
+                            nh.fig.stats.max_stack,
+                            nh.fig.nodes.len(),
+                            nh.fig.triangles.len(),
+                            nh.order_disagree,
+                            nh.order_imposed,
+                            nh.ms
+                        );
+                        hs.push(nh);
+                    }
+                    Err(e) => {
+                        println!("deshacer recta de {c0}: X {nx} caras -> NO REALIZA: {e}");
+                        break;
+                    }
+                }
+            }
+            Err(e) => {
+                println!("deshacer recta de {c0}: {e}");
+                break;
+            }
+        }
+    }
+    let last = hs.last().unwrap();
+    println!("ultimo hito: {} plegados {:?}", last.folded().len(), last.folded());
+    print_sided(&ctx, last);
+    if let Some(out) = out_dir() {
+        let mut panels = Vec::new();
+        for h in &hs {
+            panels.push(ctx.cp_panel(&h.st, &[], &[], true));
+        }
+        draw_panels(&format!("{out}/hitos_plegados.png"), &panels, hs.len().min(6), 300);
+        draw_labeled(&format!("{out}/hito_ultimo_cp.png"), &ctx, &last.asg, 1500);
+    }
+}
+
+fn crane() -> (CreasePattern, Ctx) {
+    let path = std::env::var("CRANE").unwrap_or(CRANE_DEFAULT.into());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let cp = formats::fold::from_fold(&text).unwrap().cp;
+    let ctx = prepare("crane", &cp).unwrap();
+    (cp, ctx)
+}
+
+/// Inventario: el patrón convexificado de la grulla, sus pliegues y las rectas del atasco.
+#[test]
+#[ignore = "spike F4-T1e: inventario"]
+fn etapas_inventario() {
+    let (cp, ctx) = crane();
+    println!(
+        "original {}v/{}c/{}f; convexificado {}v/{}c/{}f; D {:.4}; grosor {:.3e}",
+        cp.vertices.len(),
+        cp.creases.len(),
+        cp.faces.len(),
+        ctx.cpc.vertices.len(),
+        ctx.cpc.creases.len(),
+        ctx.cpc.faces.len(),
+        ctx.d,
+        ctx.thickness
+    );
+    for (i, c) in ctx.cpc.creases.iter().enumerate() {
+        let (a, b) = (ctx.cpc.vertices[c.v0].position, ctx.cpc.vertices[c.v1].position);
+        println!(
+            "c{i:>3} {} v{}({:.4},{:.4}) - v{}({:.4},{:.4}) caras {:?} plegado {}",
+            short(c.assignment),
+            c.v0,
+            a.x,
+            a.y,
+            c.v1,
+            b.x,
+            b.y,
+            ctx.topo.crease_faces[i],
+            ctx.is_folded(&ctx.final_state, i)
+        );
+    }
+    let (steps, real, stuck) = decompose(&ctx, true);
+    let st = steps.last().map(|s| s.state_after.clone()).unwrap_or(ctx.final_state.clone());
+    let _ = real;
+    if let Some(blocks) = stuck {
+        for b in &blocks {
+            let sided: Vec<String> =
+                b.sided.iter().map(|(s, f)| format!("lado{s}:{}caras{:?}", f.len(), f)).collect();
+            println!(
+                "recta n=({:.3},{:.3}) o={:.4} pliegues {:?} +{} -{} caballo {} bloquean {:?} {}",
+                b.n[0],
+                b.n[1],
+                b.o,
+                b.creases,
+                b.comps_pos,
+                b.comps_neg,
+                b.comps_straddle,
+                b.blockers,
+                sided.join(" ")
+            );
+        }
+    }
+    let rem: BTreeSet<usize> = ctx.folded(&st).into_iter().collect();
+    println!("plegados tras el ala: {} {:?}", rem.len(), rem);
+    if let Ok(out) = std::env::var("OUT") {
+        let asg: Vec<CreaseAssignment> = ctx.cpc.creases.iter().map(|c| c.assignment).collect();
+        draw_labeled(&format!("{out}/crane_cp_indices.png"), &ctx, &asg, 1500);
+    }
+}
+
+/// Segmentos de un dígito en «7 segmentos» (caja 0..1 × 0..2, y hacia abajo).
+fn digit_segs(d: u8) -> Vec<((f64, f64), (f64, f64))> {
+    let s = [
+        ((0.0, 0.0), (1.0, 0.0)), // a arriba
+        ((1.0, 0.0), (1.0, 1.0)), // b
+        ((1.0, 1.0), (1.0, 2.0)), // c
+        ((0.0, 2.0), (1.0, 2.0)), // d abajo
+        ((0.0, 1.0), (0.0, 2.0)), // e
+        ((0.0, 0.0), (0.0, 1.0)), // f
+        ((0.0, 1.0), (1.0, 1.0)), // g
+    ];
+    let on: &[usize] = match d {
+        0 => &[0, 1, 2, 3, 4, 5],
+        1 => &[1, 2],
+        2 => &[0, 1, 6, 4, 3],
+        3 => &[0, 1, 6, 2, 3],
+        4 => &[5, 6, 1, 2],
+        5 => &[0, 5, 6, 2, 3],
+        6 => &[0, 5, 6, 4, 2, 3],
+        7 => &[0, 1, 2],
+        8 => &[0, 1, 2, 3, 4, 5, 6],
+        _ => &[0, 1, 2, 3, 5, 6],
+    };
+    on.iter().map(|&i| s[i]).collect()
+}
+
+/// El patrón en papel, grande, con el índice de cada pliegue en su punto medio (M rojo, V azul,
+/// F gris claro, borde negro).
+pub fn draw_labeled(path: &str, ctx: &Ctx, asg: &[CreaseAssignment], size: u32) {
+    use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke, Transform};
+    let mut pm = Pixmap::new(size, size).unwrap();
+    pm.fill(Color::WHITE);
+    let s = (size as f64 - 40.0) / 1.0;
+    let tr = |x: f64, y: f64| (20.0 + (x * s) as f32, size as f32 - 20.0 - (y * s) as f32);
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    let line = |pm: &mut Pixmap, a: (f32, f32), b: (f32, f32), c: [u8; 4], w: f32, paint: &mut Paint| {
+        let mut pb = PathBuilder::new();
+        pb.move_to(a.0, a.1);
+        pb.line_to(b.0, b.1);
+        if let Some(p) = pb.finish() {
+            paint.set_color_rgba8(c[0], c[1], c[2], c[3]);
+            pm.stroke_path(&p, paint, &Stroke { width: w, ..Stroke::default() }, Transform::identity(), None);
+        }
+    };
+    for (i, c) in ctx.cpc.creases.iter().enumerate() {
+        let (a, b) = (ctx.cpc.vertices[c.v0].position, ctx.cpc.vertices[c.v1].position);
+        let col = match asg[i] {
+            CreaseAssignment::Mountain => [220, 0, 0, 255],
+            CreaseAssignment::Valley => [0, 0, 230, 255],
+            CreaseAssignment::Border => [0, 0, 0, 255],
+            _ => [200, 200, 200, 255],
+        };
+        line(&mut pm, tr(a.x, a.y), tr(b.x, b.y), col, 2.0, &mut paint);
+        if asg[i] == CreaseAssignment::Border {
+            continue;
+        }
+        let m = tr(0.5 * (a.x + b.x), 0.5 * (a.y + b.y));
+        let txt = format!("{i}");
+        let (w, h) = (5.0f32, 5.0f32);
+        let x0 = m.0 - (txt.len() as f32) * (w + 3.0) * 0.5;
+        for (k, ch) in txt.bytes().enumerate() {
+            for ((x1, y1), (x2, y2)) in digit_segs(ch - b'0') {
+                let ox = x0 + k as f32 * (w + 3.0);
+                let oy = m.1 - h;
+                line(
+                    &mut pm,
+                    (ox + x1 as f32 * w, oy + y1 as f32 * h),
+                    (ox + x2 as f32 * w, oy + y2 as f32 * h),
+                    [0, 120, 0, 255],
+                    1.4,
+                    &mut paint,
+                );
+            }
+        }
+    }
+    pm.save_png(path).unwrap();
+}
+
+// ================================================================== cadena y pista
+
+/// Deshace una recta (ver `etapas_hitos`): el primer pliegue de `cands` aún plegado cuya recta
+/// deja la componente `face` (o la menor) a un lado.
+fn undo_step(ctx: &Ctx, h: &Hito, cands: &[usize], face: Option<usize>, name: &str) -> Result<(Hito, String), String> {
+    let c0 = cands
+        .iter()
+        .copied()
+        .find(|&c| h.asg[c].is_fold() && undo_reflect(ctx, h, c, face).is_ok())
+        .ok_or(format!("{name}: ninguna recta de {cands:?} deja la cara {face:?} a un lado"))?;
+    let (asg, x, exp) = undo_reflect(ctx, h, c0, face)?;
+    let (nh, flipped, tries) = realize_undo(ctx, name, asg, &x, &exp, 4096)?;
+    let xs: Vec<usize> = (0..x.len()).filter(|&f| x[f]).collect();
+    let desc = format!(
+        "{name}: recta de {c0}, X {} caras {:?}, volteados {:?} ({tries} intentos), quedan {} plegados, pila {}, figura {} nodos/{} tri, orden resto-resto cambiado por el resolvedor {} (impuesto {}), {:.0} ms",
+        xs.len(),
+        xs,
+        flipped,
+        nh.folded().len(),
+        nh.fig.stats.max_stack,
+        nh.fig.nodes.len(),
+        nh.fig.triangles.len(),
+        nh.order_disagree,
+        nh.order_imposed,
+        nh.ms
+    );
+    Ok((nh, desc))
+}
+
+/// La cadena A MANO de la grulla (fase A): índices 0 = papel ... 9 = grulla. La elección de
+/// QUÉ recta deshacer en cada paso es humana (conocimiento de la grulla); la reescritura del
+/// estado (reflexión + búsqueda de volteos M/V + capas) es genérica.
+fn crane_chain(ctx: &Ctx, log: &mut Vec<String>) -> Vec<Hito> {
+    let l1: Vec<usize> = vec![2, 3, 5, 20, 42, 43, 44, 45, 48, 49, 53, 54, 76, 77];
+    let l2: Vec<usize> = vec![10, 13, 28, 30, 56, 57, 64, 65, 80, 86, 90, 99, 100, 105, 106, 109, 110, 113];
+    let steps: Vec<(&str, Vec<usize>, Option<usize>)> = vec![
+        ("sin el ala", vec![59], None),
+        ("sin la cabeza", vec![91], None),
+        ("sin el cuello", vec![17], None),
+        ("sin la cola", vec![19], None),
+        ("estrechado 1", l1.clone(), Some(6)),
+        ("estrechado 2", l1, Some(0)),
+        ("estrechado 3", l2.clone(), Some(16)),
+        ("estrechado 4 = base pájaro", l2, Some(10)),
+    ];
+    let asg0: Vec<CreaseAssignment> = ctx.cpc.creases.iter().map(|c| c.assignment).collect();
+    let mut chain = vec![realize_hito(ctx, "grulla", asg0, None).expect("grulla")];
+    for (name, cands, face) in steps {
+        let (h, d) = undo_step(ctx, chain.last().unwrap(), &cands, face, name).expect(name);
+        log.push(d);
+        chain.push(h);
+    }
+    let flat: Vec<CreaseAssignment> = ctx
+        .cpc
+        .creases
+        .iter()
+        .map(|c| if c.assignment == CreaseAssignment::Border { c.assignment } else { CreaseAssignment::Flat })
+        .collect();
+    match realize_hito(ctx, "papel", flat, None) {
+        Ok(h) => chain.push(h),
+        Err(e) => panic!("papel: {e}"),
+    }
+    chain.reverse();
+    chain
+}
+
+struct TramoOut {
+    label: String,
+    mesh: tramo::TMesh,
+    frames: Vec<tramo::Frame>,
+    pen: Vec<Vec<usize>>,
+    line: String,
+    ok: bool,
+}
+
+fn face_center(ctx: &Ctx, f: usize) -> (f64, f64) {
+    let vs = &ctx.cpc.faces[f].vertices;
+    let c = vs.iter().fold(nalgebra::Vector2::zeros(), |a, &v| a + ctx.cpc.vertices[v].position.coords) / vs.len() as f64;
+    (c.x, c.y)
+}
+
+/// Calendario interno del tramo (opción a), por variable de entorno `CAL_<k>`:
+/// `"c1/c2/...=s0:s1:open;..."` para los pliegues dados.
+fn apply_cal(m: &mut tramo::TMesh, spec: &str) {
+    for part in spec.split(';').filter(|s| !s.is_empty()) {
+        let (cs, v) = part.split_once('=').unwrap();
+        let nums: Vec<f64> = v.split(':').map(|s| s.parse().unwrap()).collect();
+        let set: BTreeSet<usize> = cs.split('/').map(|s| s.parse().unwrap()).collect();
+        for h in m.hinges.iter_mut() {
+            if let Some(c) = h.crease {
+                if set.contains(&c) {
+                    h.cal = tramo::Cal { s0: nums[0], s1: nums[1], open: nums.get(2).copied().unwrap_or(0.0) };
+                }
+            }
+        }
+    }
+}
+
+fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, p: tramo::Params) -> TramoOut {
+    use tramo::*;
+    let tb = std::time::Instant::now();
+    let mut mesh = build_tmesh(ctx, hi, lo);
+    if let Some(c) = &cal {
+        apply_cal(&mut mesh, c);
+    }
+    let build_s = tb.elapsed().as_secs_f64();
+    let pen_hi = pen_pairs(&mesh.tris, &p3(&mesh.x_hi)).len();
+    let pen_lo = pen_pairs(&mesh.tris, &p3(&mesh.x_lo)).len();
+    let moving: Vec<usize> = (0..ctx.cpc.creases.len()).filter(|&c| hi.asg[c] != lo.asg[c]).collect();
+    let model = Model { m: &mesh, p: p.clone() };
+    let cur0 = initial_cur(&mesh, &mesh.x_hi);
+    let (frames, st) = march(&model, mesh.x_hi.clone(), cur0, 1.0, 0.0);
+    let end = &frames.last().unwrap().x;
+    let rms = rms_aligned(end, &mesh.x_lo);
+    let (sg_ok, sg_n, sg_bad) = signs_at(&mesh, end, lo);
+    // medidas por fotograma
+    let tm = std::time::Instant::now();
+    let mut disps = Vec::new();
+    let (mut dmax, mut dmax_s) = (0.0f64, 0.0);
+    for k in 1..frames.len() {
+        let d = frames[k].x.iter().zip(&frames[k - 1].x).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
+        disps.push(d);
+        if d > dmax {
+            dmax = d;
+            dmax_s = frames[k].s;
+        }
+    }
+    let mut ds = disps.clone();
+    ds.sort_by(|a, b| a.total_cmp(b));
+    let dp99 = if ds.is_empty() { 0.0 } else { ds[((ds.len() as f64 * 0.99) as usize).min(ds.len() - 1)] };
+    let (mut smax, mut smax_s, mut smax_at, mut sp99, mut sp99_s) = (0.0f64, 0.0, (0.0, 0.0), 0.0f64, 0.0);
+    let mut pen: Vec<Vec<usize>> = Vec::new();
+    let (mut pen_peak, mut pen_peak_s, mut pen_frames) = (0usize, 0.0, 0usize);
+    let mut face_hits: std::collections::BTreeMap<usize, usize> = Default::default();
+    let n = frames.len();
+    for (k, f) in frames.iter().enumerate() {
+        let (mx, p99, ei) = strains(&mesh, &f.x, 1e-3);
+        if k > 0 && k + 1 < n {
+            if mx > smax {
+                smax = mx;
+                smax_s = f.s;
+                let e = mesh.edges[ei];
+                let mp = (mesh.paper[e.a].coords + mesh.paper[e.b].coords) * 0.5 * ctx.d;
+                smax_at = (mp.x, mp.y);
+            }
+            if p99 > sp99 {
+                sp99 = p99;
+                sp99_s = f.s;
+            }
+        }
+        let pp = pen_pairs(&mesh.tris, &p3(&f.x));
+        if pp.len() > pen_peak {
+            pen_peak = pp.len();
+            pen_peak_s = f.s;
+        }
+        if !pp.is_empty() {
+            pen_frames += 1;
+        }
+        let mut tl: Vec<usize> = pp.iter().flat_map(|&(a, b)| [a, b]).collect();
+        tl.sort_unstable();
+        tl.dedup();
+        for &t in &tl {
+            *face_hits.entry(mesh.tri_face[t]).or_default() += 1;
+        }
+        pen.push(tl);
+    }
+    let (_, sp99_hi, _) = strains(&mesh, &mesh.x_hi, 1e-3);
+    let (_, sp99_lo, _) = strains(&mesh, &mesh.x_lo, 1e-3);
+    let mut top: Vec<(usize, usize)> = face_hits.iter().map(|(&f, &c)| (c, f)).collect();
+    top.sort_by(|a, b| b.cmp(a));
+    let zones: Vec<String> = top
+        .iter()
+        .take(6)
+        .map(|&(c, f)| {
+            let (x, y) = face_center(ctx, f);
+            format!("cara{f}({x:.2};{y:.2})x{c}")
+        })
+        .collect();
+    let (r, t) = kabsch(end, &mesh.x_lo);
+    let join = end.iter().zip(&mesh.x_lo).map(|(p, q)| (r * p + t - q).norm()).fold(0.0, f64::max);
+    let ok = rms <= 5e-3 && sg_ok == sg_n && !st.capped;
+    let bytes = n * mesh.paper.len() * 12;
+    let line = format!(
+        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; TRASPASO pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
+        moving.len(),
+        moving,
+        mesh.paper.len(),
+        mesh.tris.len(),
+        mesh.nonmanifold,
+        mesh.failed_cells,
+        pen_hi,
+        pen_lo,
+        if ok { "SÍ" } else { "NO" },
+        100.0 * rms,
+        100.0 * join,
+        sg_ok,
+        sg_n,
+        sg_bad,
+        st.energy_end,
+        st.gmax_end,
+        n,
+        frames.iter().filter(|f| f.snap).count(),
+        st.jumps.iter().map(|j| format!("s={:.3}:{:.1}%", j.0, 100.0 * j.1)).collect::<Vec<_>>(),
+        100.0 * dmax,
+        dmax_s,
+        100.0 * dp99,
+        100.0 * smax,
+        smax_s,
+        smax_at.0,
+        smax_at.1,
+        100.0 * sp99,
+        sp99_s,
+        100.0 * sp99_hi,
+        100.0 * sp99_lo,
+        pen_peak,
+        pen_peak_s,
+        100.0 * pen_frames as f64 / n as f64,
+        zones,
+        build_s,
+        st.secs,
+        st.solves,
+        st.lm_steps,
+        st.step_cost,
+        st.units,
+        st.retries,
+        st.unconverged,
+        if st.capped { ", TOPE" } else { "" },
+        tm.elapsed().as_secs_f64(),
+        bytes / 1024
+    );
+    TramoOut { label: label.into(), mesh, frames, pen, line, ok }
+}
+
+/// Fase A: hitos a mano y pista por tramos. `SEL="9,8,7,5,1,0"` (índices de la cadena, de la
+/// grulla al papel), `ONLY="k1,k2"` (tramos a correr, 0 = el primero de SEL).
+#[test]
+#[ignore = "spike F4-T1e: fase A"]
+fn etapas_fase_a() {
+    let (_cp, ctx) = crane();
+    let mut log = Vec::new();
+    let t0 = std::time::Instant::now();
+    let chain = crane_chain(&ctx, &mut log);
+    let hitos_s = t0.elapsed().as_secs_f64();
+    for l in &log {
+        println!("  {l}");
+    }
+    for (i, h) in chain.iter().enumerate() {
+        let tris: Vec<[usize; 3]> = h.fig.triangles.iter().map(|t| [t.nodes[0] as usize, t.nodes[1] as usize, t.nodes[2] as usize]).collect();
+        println!(
+            "H{i} {}: {} pliegues plegados, pila {}, figura {} nodos/{} tri, Möller {} pares ({:.0} ms)",
+            h.name,
+            h.folded().len(),
+            h.fig.stats.max_stack,
+            h.fig.nodes.len(),
+            h.fig.triangles.len(),
+            pen_pairs(&tris, &h.fig.positions_3d()).len(),
+            h.ms
+        );
+    }
+    println!("cadena de hitos en {hitos_s:.2} s");
+    let sel: Vec<usize> = std::env::var("SEL").unwrap_or("9,8,7,5,1,0".into()).split(',').map(|s| s.parse().unwrap()).collect();
+    let only: Option<BTreeSet<usize>> = std::env::var("ONLY").ok().map(|s| s.split(',').map(|x| x.parse().unwrap()).collect());
+    let mut p = tramo::Params::default();
+    if let Ok(v) = std::env::var("MAX_STEPS") {
+        p.max_steps = v.parse().unwrap();
+    }
+    let jobs: Vec<(usize, usize, usize)> = (0..sel.len() - 1)
+        .filter(|k| only.as_ref().map_or(true, |o| o.contains(k)))
+        .map(|k| (k, sel[k], sel[k + 1]))
+        .collect();
+    let threads: usize = std::env::var("THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+    let results: std::sync::Mutex<Vec<(usize, TramoOut)>> = std::sync::Mutex::new(Vec::new());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let Some(&(k, a, b)) = jobs.get(i) else { break };
+                let label = format!("T{k} H{a}->H{b} ({} -> {})", chain[a].name, chain[b].name);
+                let cal = std::env::var(format!("CAL_{k}")).ok();
+                let out = run_tramo(&ctx, &chain[a], &chain[b], &label, cal, p.clone());
+                println!("{}", out.line);
+                results.lock().unwrap().push((k, out));
+            });
+        }
+    });
+    let mut res = results.into_inner().unwrap();
+    res.sort_by_key(|r| r.0);
+    println!("tramos que llegan: {}/{}", res.iter().filter(|r| r.1.ok).count(), res.len());
+    if let Some(out) = out_dir() {
+        for (k, r) in &res {
+            draw_tramo(&format!("{out}/tramo_{k}.png"), r, 8);
+        }
+        if res.len() == sel.len() - 1 {
+            draw_global(&format!("{out}/crane_etapas_tira.png"), &res);
+        }
+    }
+}
+
+fn tri_panel(m: &tramo::TMesh, x: &[tramo::V3], hl: &[usize], hito: bool) -> Panel {
+    let pr = |p: &tramo::V3| nalgebra::Point2::new(p.x - 0.5 * p.y, 0.35 * p.y + 0.8 * p.z + 0.2 * p.x);
+    let depth = |p: &tramo::V3| p.x + p.y - p.z;
+    let mut order: Vec<usize> = (0..m.tris.len()).collect();
+    let dz: Vec<f64> = m.tris.iter().map(|t| t.iter().map(|&v| depth(&x[v])).sum::<f64>()).collect();
+    order.sort_by(|a, b| dz[*b].partial_cmp(&dz[*a]).unwrap());
+    let mut pan = Panel { fills: Vec::new(), segs: Vec::new() };
+    for &ti in &order {
+        let t = m.tris[ti];
+        let n = (x[t[1]] - x[t[0]]).cross(&(x[t[2]] - x[t[0]]));
+        let shade = if n.norm() > 0.0 { 0.5 + 0.5 * n.normalize().z.abs() } else { 0.5 };
+        let col = if hl.binary_search(&ti).is_ok() {
+            [230, 30, 30, 255]
+        } else if n.z >= 0.0 {
+            [(120.0 * shade) as u8 + 60, (160.0 * shade) as u8 + 60, 255, 235]
+        } else {
+            [255, (200.0 * shade) as u8 + 40, (120.0 * shade) as u8, 235]
+        };
+        pan.fills.push((t.iter().map(|&v| pr(&x[v])).collect(), col));
+        let ec = if hito { [0, 0, 0, 160] } else { [50, 50, 50, 50] };
+        for e in 0..3 {
+            pan.segs.push((pr(&x[t[e]]), pr(&x[t[(e + 1) % 3]]), ec, if hito { 0.8 } else { 0.4 }));
+        }
+    }
+    pan
+}
+
+/// Fotogramas repartidos por longitud de arco (desplazamiento acumulado) de un tramo.
+fn pick_by_arc(frames: &[tramo::Frame], count: usize) -> Vec<usize> {
+    let mut arc = vec![0.0f64];
+    for k in 1..frames.len() {
+        let d = frames[k].x.iter().zip(&frames[k - 1].x).map(|(a, b)| (a - b).norm()).fold(0.0, f64::max);
+        arc.push(arc[k - 1] + d);
+    }
+    let tot = *arc.last().unwrap();
+    (0..count)
+        .map(|i| {
+            let u = tot * i as f64 / (count - 1).max(1) as f64;
+            arc.iter().position(|&a| a >= u - 1e-15).unwrap_or(frames.len() - 1)
+        })
+        .collect()
+}
+
+fn draw_tramo(path: &str, r: &TramoOut, count: usize) {
+    let ks = pick_by_arc(&r.frames, count);
+    let n = r.frames.len();
+    let panels: Vec<Panel> = ks.iter().rev().map(|&k| tri_panel(&r.mesh, &r.frames[k].x, &r.pen[k], k == 0 || k + 1 == n)).collect();
+    draw_panels(path, &panels, count, 300);
+}
+
+/// La pista completa, del papel a la grulla (los tramos se reproducen al revés).
+fn draw_global(path: &str, res: &[(usize, TramoOut)]) {
+    let mut panels = Vec::new();
+    for (_, r) in res.iter().rev() {
+        let ks = pick_by_arc(&r.frames, 5);
+        let n = r.frames.len();
+        for (j, &k) in ks.iter().rev().enumerate() {
+            if j == 0 && !panels.is_empty() {
+                continue; // el hito ya está como último panel del tramo anterior
+            }
+            panels.push(tri_panel(&r.mesh, &r.frames[k].x, &r.pen[k], k == 0 || k + 1 == n));
+        }
+    }
+    let cols = 9.min(panels.len());
+    draw_panels(path, &panels, cols, 260);
+}

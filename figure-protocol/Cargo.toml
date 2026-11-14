@@ -16,3 +16,5 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 editor-core = { path = "../editor-core" }
 formats = { path = "../formats" }
 nalgebra = "0.33"
+# SOLO los spikes (dibujos de diagnóstico); ya está en el grafo vía `formats`.
+tiny-skia = "0.12"
