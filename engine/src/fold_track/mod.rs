@@ -56,6 +56,7 @@ mod measure;
 mod mesh;
 mod model;
 
+pub(crate) use mesh::paper_diagonal as paper_diagonal_of;
 pub use mesh::MeshProblem;
 
 use crate::cp::CreasePattern;

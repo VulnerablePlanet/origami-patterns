@@ -18,6 +18,7 @@ pub mod flat_diagnosis;
 pub mod flat_figure;
 pub mod flat_fold;
 pub mod flat_layers;
+pub mod flat_milestones;
 pub mod fold_state;
 pub mod fold_track;
 pub mod kawasaki;
