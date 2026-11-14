@@ -23,6 +23,7 @@ use crate::appearance::{
 };
 use crate::editor_ui::EditorModeRes;
 use crate::final_figure::FinalFigureRes;
+use crate::track_systems::TrackCache;
 
 /// Marca de las dos entidades de lado del papel animado.
 #[derive(Component)]
@@ -45,6 +46,8 @@ pub struct AppearanceMeshes {
 pub struct AppearanceStatus {
     /// Máximo de capas por región de la figura mostrada (`None` si no hay figura a la vista).
     pub max_layers: Option<u32>,
+    /// Máximo real de capas que usa «Capas por color» (`None` = no se está pintando).
+    pub layer_color_max: Option<u32>,
     paper_key: Option<(ViewMode, RenderAppearance, Vec<[f32; 3]>)>,
     figure_key: Option<(u64, ViewMode, RenderAppearance)>,
 }
@@ -105,19 +108,34 @@ fn float3(mesh: &Mesh, id: bevy::mesh::MeshVertexAttribute) -> Vec<[f32; 3]> {
 /// Pinta el papel ANIMADO (modelo rígido o física) en los modos propios. Lee la malla que ya
 /// escriben `sync_paper_mesh`/`sync_physics_mesh` — por eso corre DESPUÉS de ellos — y solo
 /// reconstruye cuando cambian las posiciones o los ajustes.
+#[allow(clippy::too_many_arguments)]
 pub fn sync_paper_appearance(
     appearance: Res<RenderAppearance>,
     figure: Res<FinalFigureRes>,
     editor: Res<EditorModeRes>,
     paper: Res<PaperMesh>,
     handles: Res<AppearanceMeshes>,
+    cache: Res<TrackCache>,
     mut status: ResMut<AppearanceStatus>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let mode = appearance.effective_mode(figure.layers);
     if mode == ViewMode::Natural || editor.0 || figure.displayed {
         status.paper_key = None;
+        if status.layer_color_max.is_some() {
+            status.layer_color_max = None;
+        }
         return;
+    }
+    // La capa de cada triángulo (solo «Capas por color»): dato de la pista, calculado una vez.
+    let layers = (mode == ViewMode::LayerColor
+        && figure.drives
+        && cache.hash == figure.current_hash
+        && !cache.layers.per_triangle.is_empty())
+    .then_some((cache.layers.per_triangle.as_slice(), cache.layers.max));
+    let layer_max = layers.map(|(_, max)| max);
+    if status.layer_color_max != layer_max {
+        status.layer_color_max = layer_max;
     }
     let Some(source) = meshes.get(&paper.0) else {
         return;
@@ -131,7 +149,7 @@ pub fn sync_paper_appearance(
     {
         return;
     }
-    let buffers = paper_side_buffers(&positions, &normals, &appearance, mode);
+    let buffers = paper_side_buffers(&positions, &normals, &appearance, mode, layers);
     write_side_meshes(&mut meshes, &handles.paper, &buffers);
     status.paper_key = Some((mode, appearance.clone(), positions));
 }
@@ -248,6 +266,7 @@ mod tests {
         world.insert_resource(crate::editor_ui::EditorModeRes(false));
         world.insert_resource(FinalFigureRes::default());
         world.insert_resource(RenderAppearance::default());
+        world.init_resource::<TrackCache>();
         let natural = world.spawn((PaperSurface, Visibility::Inherited)).id();
         let side = world.spawn((PaperSide, Visibility::Hidden)).id();
 
@@ -273,6 +292,66 @@ mod tests {
         step(&mut world);
         assert_eq!(*world.get::<Visibility>(natural).unwrap(), Visibility::Inherited);
         assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
+    }
+
+    /// GARANTIZA, con el sistema real: «Capas por color» pinta el papel de la pista con el color de
+    /// la capa de cada triángulo (el dato de la caché) aunque la barra NO esté al 100 %, publica el
+    /// máximo real para la leyenda, y sin la pista al mando no pinta nada.
+    #[test]
+    fn layer_color_paints_the_track_paper_by_the_cached_layer_before_the_end() {
+        use crate::appearance::{layer_color, vertex_color, LayerSupport};
+        use crate::track_layers::TrackLayers;
+        use crate::track_systems::TrackCache;
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut paper_mesh = empty_mesh();
+        paper_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        );
+        paper_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        let paper = PaperMesh(meshes.add(paper_mesh));
+        let handles = AppearanceMeshes {
+            paper: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+            figure: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+        };
+        let sides = handles.paper.clone();
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(handles);
+        world.insert_resource(AppearanceStatus::default());
+        world.insert_resource(crate::editor_ui::EditorModeRes(false));
+        world.insert_resource(RenderAppearance {
+            mode: ViewMode::LayerColor,
+            ..RenderAppearance::default()
+        });
+        let mut figure = FinalFigureRes::default();
+        figure.drives = true;
+        figure.current_hash = Some(7);
+        figure.layers = LayerSupport::NeedsBarAtEnd; // a medias: sigue disponible
+        world.insert_resource(figure);
+        world.insert_resource(TrackCache {
+            hash: Some(7),
+            layers: TrackLayers { per_triangle: vec![3], max: 4 },
+            ..Default::default()
+        });
+
+        world.run_system_once(sync_paper_appearance).unwrap();
+        let color = |w: &World| match w
+            .resource::<Assets<Mesh>>()
+            .get(&sides[0])
+            .and_then(|m| m.attribute(Mesh::ATTRIBUTE_COLOR))
+        {
+            Some(VertexAttributeValues::Float32x4(v)) => v.first().copied(),
+            _ => None,
+        };
+        assert_eq!(color(&world), Some(vertex_color(layer_color(3, 4), 1.0)));
+        assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, Some(4));
+
+        // Sin la pista al mando el modo cae a natural: no se pinta y no se publica máximo.
+        world.resource_mut::<FinalFigureRes>().layers = LayerSupport::NeedsCompleteFold;
+        world.run_system_once(sync_paper_appearance).unwrap();
+        assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None);
     }
 
     /// GARANTIZA: el mapa de tonos solo se quita mientras un modo propio está a la vista.

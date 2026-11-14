@@ -75,6 +75,7 @@ pub mod read_only;
 pub mod rename;
 pub mod selection;
 pub mod toasts;
+pub mod track_layers;
 pub mod track_systems;
 pub mod track_view;
 pub mod ui;

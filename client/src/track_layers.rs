@@ -1,0 +1,320 @@
+//! Qué capa de la pila es cada triángulo de la pista (cambio `color-y-sombreado-3d`, modo «Capas
+//! por color»). Puro: de la figura certificada y la pista a un número de capa por triángulo.
+//!
+//! # De dónde sale el dato (no se deduce de ningún color)
+//!
+//! La figura trae, por triángulo, sus tres nodos `(punto, k)` con `z = k·grosor`: el `k` es el
+//! orden REAL de apilado que calculó el motor. La malla de la pista (`engine::fold_track`) nace de
+//! esos mismos triángulos (cada triángulo de la figura es una celda; si hace falta se subdivide),
+//! con el mismo índice de cara. Así que a cada triángulo de la pista le toca el triángulo de la
+//! figura de SU cara que lo contiene, medido en la figura plegada (el último fotograma de la
+//! pista ES la figura).
+//!
+//! # Qué cuenta como «capa n»
+//!
+//! La n-ésima capa CONTANDO DESDE ABAJO en la región donde está ese triángulo (la pila que forman
+//! las caras apiladas sobre los mismos puntos), «abajo» tal como se ve en pantalla. Una región con
+//! 3 capas pinta 1, 2 y 3 aunque otra de la figura tenga 6. El máximo real de la figura es
+//! `stats.max_stack`.
+
+use std::collections::{BTreeMap, HashMap};
+
+use figure_protocol::FigureMesh;
+
+use crate::track_view::TrackPose;
+use engine::fold_track::FoldTrack;
+
+/// Capa de cada triángulo de la pista y el máximo real.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrackLayers {
+    /// Capa (1 = la de más abajo de su región) de cada triángulo de la pista; 0 = sin dato.
+    pub per_triangle: Vec<u32>,
+    /// El mayor número de capas de una región.
+    pub max: u32,
+}
+
+/// Para cada triángulo de la figura: `(posición contando desde la k más baja, capas de su región)`.
+///
+/// La región es la terna de PUNTOS del triángulo (el motor triangula cada celda una vez y la replica
+/// en cada capa de su pila). Se cuentan CARAS distintas, no triángulos. Un nodo fuera de rango da
+/// `(1, 1)`: la malla viene de un cable.
+pub fn figure_layer_ranks(mesh: &FigureMesh) -> Vec<(u32, u32)> {
+    let key_of = |tri: &[u32; 4]| -> Option<[u32; 3]> {
+        let mut k = [0_u32; 3];
+        for (slot, &n) in k.iter_mut().zip(&tri[1..]) {
+            *slot = mesh.nodes.get(n as usize)?[0];
+        }
+        k.sort_unstable();
+        Some(k)
+    };
+    // Los tres nodos de un triángulo NO comparten k (cada nodo lleva el k de su cara en SU punto,
+    // y las pilas de los puntos vecinos difieren): la altura de la cara es la suma de los tres,
+    // que ordena igual que cualquier esquina porque las capas de una región no se cruzan.
+    let height_of = |tri: &[u32; 4]| -> Option<u32> {
+        let mut sum = 0_u32;
+        for &n in &tri[1..] {
+            sum = sum.checked_add(mesh.nodes.get(n as usize)?[1])?;
+        }
+        Some(sum)
+    };
+    // Región -> (cara -> su k): cada cara cuenta una vez por región.
+    let mut stacks: BTreeMap<[u32; 3], BTreeMap<u32, u32>> = BTreeMap::new();
+    for tri in &mesh.triangles {
+        if let (Some(key), Some(k)) = (key_of(tri), height_of(tri)) {
+            stacks.entry(key).or_default().insert(tri[0], k);
+        }
+    }
+    mesh.triangles
+        .iter()
+        .map(|tri| {
+            let (Some(key), Some(k)) = (key_of(tri), height_of(tri)) else { return (1, 1) };
+            let Some(stack) = stacks.get(&key) else { return (1, 1) };
+            let below = stack.iter().filter(|&(&f, &kf)| (kf, f) < (k, tri[0])).count();
+            (below as u32 + 1, stack.len().max(1) as u32)
+        })
+        .collect()
+}
+
+/// «Abajo» tal como se ve: ¿la k mayor queda MÁS ALTA en pantalla? (El visor espeja z, ver
+/// [`TrackPose::render`]; si la k mayor quedara más baja, el orden de las capas se invierte.)
+pub fn top_is_high_k(pose: &TrackPose, thickness: f64) -> bool {
+    thickness <= 0.0 || pose.render([0.0, 0.0, thickness]).y >= pose.render([0.0, 0.0, 0.0]).y
+}
+
+/// ¿Un triángulo de la figura (esquinas `c`, en el plano plegado) contiene el punto `p`?
+fn contains(c: &[[f64; 2]; 3], p: [f64; 2]) -> bool {
+    let side =
+        |a: [f64; 2], b: [f64; 2]| (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]);
+    let s = [side(c[0], c[1]), side(c[1], c[2]), side(c[2], c[0])];
+    let tol = 1e-9;
+    s.iter().all(|&v| v >= -tol) || s.iter().all(|&v| v <= tol)
+}
+
+/// La capa de cada triángulo de `track`. `mesh` es la figura de la que salió y `pose` la conversión
+/// al visor (de ella sale qué es «abajo» en pantalla). Un triángulo sin triángulo de figura que lo
+/// contenga queda en 0.
+pub fn track_layers(track: &FoldTrack, pose: &TrackPose, mesh: &FigureMesh) -> TrackLayers {
+    let ranks = figure_layer_ranks(mesh);
+    let max = ranks.iter().map(|&(_, count)| count).max().unwrap_or(0);
+    let top_is_high_k = top_is_high_k(pose, mesh.thickness);
+    // Esquinas de cada triángulo de la figura, agrupados por cara.
+    let corners = |tri: &[u32; 4]| -> Option<[[f64; 2]; 3]> {
+        let mut c = [[0.0; 2]; 3];
+        for (slot, &n) in c.iter_mut().zip(&tri[1..]) {
+            *slot = *mesh.points.get(mesh.nodes.get(n as usize)?[0] as usize)?;
+        }
+        Some(c)
+    };
+    type FaceTriangles = Vec<(usize, [[f64; 2]; 3])>;
+    let mut by_face: HashMap<u32, FaceTriangles> = HashMap::new();
+    for (i, tri) in mesh.triangles.iter().enumerate() {
+        if let Some(c) = corners(tri) {
+            by_face.entry(tri[0]).or_default().push((i, c));
+        }
+    }
+    let per_triangle = if track.frame_count() == 0 {
+        vec![0; track.triangles.len()]
+    } else {
+        // El último fotograma de la pista ES la figura: sus x, y están en el plano plegado.
+        let last = track.frame(track.frame_count() - 1);
+        track
+            .triangles
+            .iter()
+            .zip(&track.tri_face)
+            .map(|(tri, face)| {
+                let at =
+                    |i: u32| [f64::from(last[3 * i as usize]), f64::from(last[3 * i as usize + 1])];
+                let (a, b, c) = (at(tri[0]), at(tri[1]), at(tri[2]));
+                let centroid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
+                let Some(candidates) = by_face.get(face) else { return 0 };
+                let hit = candidates.iter().find(|(_, c)| contains(c, centroid)).or_else(|| {
+                    // Fuera por redondeo: el más cercano de la cara.
+                    let dist = |c: &[[f64; 2]; 3]| {
+                        let m = [
+                            (c[0][0] + c[1][0] + c[2][0]) / 3.0,
+                            (c[0][1] + c[1][1] + c[2][1]) / 3.0,
+                        ];
+                        (m[0] - centroid[0]).powi(2) + (m[1] - centroid[1]).powi(2)
+                    };
+                    candidates.iter().min_by(|x, y| dist(&x.1).total_cmp(&dist(&y.1)))
+                });
+                let Some(&(i, _)) = hit else { return 0 };
+                let (rank, count) = ranks[i];
+                if top_is_high_k {
+                    rank
+                } else {
+                    count + 1 - rank
+                }
+            })
+            .collect()
+    };
+    TrackLayers { per_triangle, max }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use editor_core::generators;
+    use figure_protocol::{
+        run_job_and_track, FigureRequest, FigureVerdict, TrackRequest, PROTOCOL,
+    };
+    use std::collections::BTreeSet;
+
+    /// Una figura a mano: cada triángulo `(cara, k, puntos)`; los nodos son `(punto, k)`.
+    fn stacked(tris: &[(u32, u32, [u32; 3])]) -> FigureMesh {
+        let mut nodes = Vec::new();
+        let mut triangles = Vec::new();
+        for &(face, k, pts) in tris {
+            let mut ids = [0_u32; 3];
+            for (slot, p) in ids.iter_mut().zip(pts) {
+                *slot = nodes.len() as u32;
+                nodes.push([p, k]);
+            }
+            triangles.push([face, ids[0], ids[1], ids[2]]);
+        }
+        FigureMesh {
+            thickness: 0.1,
+            points: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]],
+            nodes,
+            triangles,
+            face_flipped: vec![false; 8],
+            notes: vec![],
+            stats: Default::default(),
+            bar_strain: None,
+        }
+    }
+
+    /// Figura y pista reales de un documento.
+    pub(crate) fn real(doc: editor_core::document::EditorDocument) -> (FigureMesh, FoldTrack) {
+        let cp = doc.to_crease_pattern().unwrap();
+        let req = TrackRequest {
+            figure: FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp,
+                work_cap: None,
+                thickness: None,
+            },
+            track: Default::default(),
+        };
+        let out = run_job_and_track(&req, |_| {}, |_| {}, || true).expect("sin cancelar");
+        let FigureVerdict::Figure(mesh) = out.report.verdict else { panic!("debe dar figura") };
+        (*mesh, out.track.expect("hay pista"))
+    }
+
+    /// GARANTIZA: el rango sale del k REAL (no del orden de los triángulos): con las caras dadas
+    /// en desorden, la de k más bajo es la capa 1; una cara partida en dos triángulos cuenta una
+    /// vez; y una región con una sola capa es `(1, 1)`.
+    #[test]
+    fn rank_follows_the_real_k_not_the_order_of_the_triangles() {
+        // Región {0,1,2}: caras 5 (k=3), 7 (k=0), 6 (k=2) en desorden. Región {1,3,2}: solo la 5.
+        let m =
+            stacked(&[(5, 3, [0, 1, 2]), (7, 0, [0, 1, 2]), (6, 2, [2, 0, 1]), (5, 3, [1, 3, 2])]);
+        assert_eq!(figure_layer_ranks(&m), vec![(3, 3), (1, 3), (2, 3), (1, 1)]);
+        // Una cara subdividida (dos triángulos de la misma región y la misma cara): una capa.
+        let m = stacked(&[(0, 0, [0, 1, 2]), (0, 0, [0, 1, 2]), (1, 1, [0, 1, 2])]);
+        assert_eq!(figure_layer_ranks(&m), vec![(1, 2), (1, 2), (2, 2)]);
+        // Un nodo fuera de rango no entra en pánico.
+        let mut m = stacked(&[(0, 0, [0, 1, 2])]);
+        m.triangles.push([0, 0, 1, 99]);
+        assert_eq!(figure_layer_ranks(&m)[1], (1, 1));
+    }
+
+    /// GARANTIZA, sobre figuras REALES: cada triángulo de la pista recibe una capa, la capa nunca
+    /// pasa del máximo, y el máximo es el `max_stack` que calculó el motor.
+    #[test]
+    fn every_track_triangle_gets_a_layer_and_the_max_is_the_engines() {
+        for doc in [
+            generators::waterbomb(3, 1.0).unwrap(),
+            generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap(),
+        ] {
+            let (mesh, track) = real(doc);
+            let pose = TrackPose::of(&track).unwrap();
+            let layers = track_layers(&track, &pose, &mesh);
+            assert_eq!(layers.per_triangle.len(), track.triangles.len());
+            assert!(layers.per_triangle.iter().all(|&l| l >= 1), "triangulos sin capa");
+            assert_eq!(layers.max, mesh.stats.max_stack, "max_stack del motor");
+            assert!(layers.max >= 2);
+            assert!(layers.per_triangle.iter().all(|&l| l <= layers.max));
+        }
+    }
+
+    /// GARANTIZA (el sentido «abajo»): en la figura TAL COMO SE VE, de dos triángulos apilados
+    /// sobre el mismo punto el de número de capa mayor queda más alto. Si el espejo de z de la
+    /// conversión al visor se invirtiera, la leyenda «capa 1 (abajo)» mentiría y este test lo caza.
+    #[test]
+    fn higher_layer_numbers_are_higher_on_screen() {
+        for doc in [
+            generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap(),
+            generators::waterbomb(3, 1.0).unwrap(),
+        ] {
+            let (mesh, track) = real(doc);
+            let pose = TrackPose::of(&track).unwrap();
+            // La figura tal como se pinta: cada nodo en `pose.render([x, y, k·grosor])`. (El último
+            // fotograma de la pista NO sirve para medir alturas: un nodo de la malla de la pista es
+            // un solo punto del papel y no puede estar a dos alturas a la vez.)
+            let top = top_is_high_k(&pose, mesh.thickness);
+            let ranks = figure_layer_ranks(&mesh);
+            let layer_of = |i: usize| if top { ranks[i].0 } else { ranks[i].1 + 1 - ranks[i].0 };
+            // Triángulos apilados = misma terna de puntos. Se comparan SUS nodos en cada punto
+            // compartido: el de la capa mayor debe quedar más alto en pantalla.
+            let key = |t: &[u32; 4]| {
+                let mut k = [0_u32; 3];
+                for (s, &n) in k.iter_mut().zip(&t[1..]) {
+                    *s = mesh.nodes[n as usize][0];
+                }
+                k.sort_unstable();
+                k
+            };
+            let height_at = |t: &[u32; 4], point: u32| -> Option<f32> {
+                let n = t[1..].iter().find(|&&n| mesh.nodes[n as usize][0] == point)?;
+                let [pt, k] = mesh.nodes[*n as usize];
+                let [x, y] = mesh.points[pt as usize];
+                Some(pose.render([x, y, f64::from(k) * mesh.thickness]).y)
+            };
+            let (mut checked, mut wrong) = (0, 0);
+            for (i, a) in mesh.triangles.iter().enumerate() {
+                for (j, b) in mesh.triangles.iter().enumerate() {
+                    if layer_of(i) >= layer_of(j) || key(a) != key(b) {
+                        continue;
+                    }
+                    for &n in &a[1..] {
+                        let point = mesh.nodes[n as usize][0];
+                        if let (Some(ya), Some(yb)) = (height_at(a, point), height_at(b, point)) {
+                            checked += 1;
+                            // Igual es legítimo: en un pliegue las dos caras comparten el nodo.
+                            if ya > yb {
+                                wrong += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(checked >= 10, "se compararon pocos nodos: {checked}");
+            assert_eq!(wrong, 0, "{wrong} de {checked} nodos con la capa mayor mas baja");
+        }
+    }
+
+    /// GARANTIZA: dentro de una región de una figura real las alturas de sus caras (suma de los k
+    /// de sus nodos) son todas distintas: sin empates el rango «n-ésima desde abajo» está bien
+    /// definido.
+    #[test]
+    fn faces_in_a_stack_have_distinct_heights() {
+        let (mesh, _) = real(generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap());
+        let mut stacks: BTreeMap<[u32; 3], Vec<(u32, u32)>> = BTreeMap::new();
+        for t in &mesh.triangles {
+            let mut key = [0_u32; 3];
+            for (s, &n) in key.iter_mut().zip(&t[1..]) {
+                *s = mesh.nodes[n as usize][0];
+            }
+            key.sort_unstable();
+            let h: u32 = t[1..].iter().map(|&n| mesh.nodes[n as usize][1]).sum();
+            stacks.entry(key).or_default().push((t[0], h));
+        }
+        for (key, members) in &stacks {
+            let faces: BTreeSet<u32> = members.iter().map(|m| m.0).collect();
+            let heights: BTreeSet<u32> = members.iter().map(|m| m.1).collect();
+            assert_eq!(faces.len(), heights.len(), "region {key:?}: {members:?}");
+        }
+    }
+}

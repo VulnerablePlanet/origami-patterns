@@ -21,9 +21,11 @@ use crate::app::{
 use crate::appearance::RenderAppearance;
 use crate::appearance_render::{side_visibility, FigureSide};
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
-use crate::final_figure::{layer_support, FinalFigureRes};
+use crate::final_figure::{layer_support, FigureState, FinalFigureRes};
 use crate::fold_model::{build_mesh_buffers, crease_base_color, toward_eye, MeshBuffers};
-use crate::track_view::{self, Adoption};
+use crate::track_layers::{self, TrackLayers};
+use crate::track_view::{self, Adoption, TrackPose};
+use figure_protocol::FigureMesh;
 
 /// Cuánto se separan, a cada lado del papel, los triángulos rojos del traspaso (fracción de la
 /// diagonal del papel).
@@ -144,18 +146,29 @@ pub struct TrackCache {
     pub hash: Option<u64>,
     pub triangles: Vec<[usize; 3]>,
     pub creases: Vec<track_view::CreaseEdge>,
+    /// Capa de cada triángulo (modo «Capas por color»); vacío si la figura aún no está.
+    pub layers: TrackLayers,
     /// Posiciones de render del fotograma que se ve (las escribe `sync_track_view`).
     pub positions: Vec<Vec3>,
 }
 
 impl TrackCache {
     /// Lo derivado de `track`; `cp` es el patrón del documento (sin él no hay pliegues que
-    /// dibujar, pero el papel se pinta igual).
-    pub fn build(hash: u64, track: &FoldTrack, cp: Option<&CreasePattern>) -> TrackCache {
+    /// dibujar, pero el papel se pinta igual) y `figure` la figura certificada con su pose (sin
+    /// ella no hay capas que colorear).
+    pub fn build(
+        hash: u64,
+        track: &FoldTrack,
+        cp: Option<&CreasePattern>,
+        figure: Option<(&FigureMesh, &TrackPose)>,
+    ) -> TrackCache {
         TrackCache {
             hash: Some(hash),
             triangles: track_view::triangle_indices(track),
             creases: cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default(),
+            layers: figure
+                .map(|(mesh, pose)| track_layers::track_layers(track, pose, mesh))
+                .unwrap_or_default(),
             positions: Vec::with_capacity(track.node_count()),
         }
     }
@@ -180,13 +193,17 @@ pub fn build_track_cache(
     document: Res<EditorDocumentRes>,
     mut cache: ResMut<TrackCache>,
 ) {
-    let Some((track, _)) = figure.complete_track() else { return };
+    let Some((track, pose)) = figure.complete_track() else { return };
     let Some(hash) = figure.current_hash else { return };
     if cache.hash == Some(hash) {
         return;
     }
     let cp = document.0.to_crease_pattern().ok();
-    *cache = TrackCache::build(hash, track, cp.as_ref());
+    let mesh = match &figure.state {
+        FigureState::Ready { hash: h, mesh } if *h == hash => Some(mesh),
+        _ => None,
+    };
+    *cache = TrackCache::build(hash, track, cp.as_ref(), mesh.map(|m| (&**m, pose)));
 }
 
 /// Sistema: los pliegues (montaña continua, valle discontinuo) sobre el papel del fotograma que
@@ -285,7 +302,7 @@ pub fn sync_track_view(
         *painted = Some(key);
         // Los triángulos no cambian con la barra: se calculan una vez por pista (`build_track_cache`).
         if cache.hash != Some(hash) {
-            *cache = TrackCache::build(hash, &track, None);
+            *cache = TrackCache::build(hash, &track, None, None);
         }
         let cache = &mut *cache;
         if !track_view::frame_positions_into(&track, &pose, bar, &mut cache.positions) {
@@ -449,6 +466,37 @@ mod tests {
             Some(7),
             "sin pista de esa huella no se toca"
         );
+    }
+
+    /// GARANTIZA: la caché lleva la capa de cada triángulo cuando la figura de ese patrón está
+    /// lista (con el máximo real del motor), y queda sin capas —no inventadas— cuando no lo está.
+    #[test]
+    fn the_cache_carries_the_layers_only_when_the_figure_is_ready() {
+        use crate::final_figure::FigureState;
+        use bevy::ecs::system::RunSystemOnce;
+        use editor_core::generators;
+        let doc = generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        let (mesh, track) = crate::track_layers::tests::real(doc.clone());
+        let pose = TrackPose::of(&track).unwrap();
+        let triangles = track.triangles.len();
+        let max_stack = mesh.stats.max_stack;
+        let mut figure = with_track(7);
+        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        let mut world = World::new();
+        world.insert_resource(figure);
+        world.insert_resource(EditorDocumentRes(doc));
+        world.init_resource::<TrackCache>();
+
+        world.run_system_once(build_track_cache).unwrap();
+        assert!(world.resource::<TrackCache>().layers.per_triangle.is_empty(), "sin figura lista");
+
+        world.insert_resource(TrackCache::default());
+        world.resource_mut::<FinalFigureRes>().state =
+            FigureState::Ready { hash: 7, mesh: Arc::new(mesh) };
+        world.run_system_once(build_track_cache).unwrap();
+        let layers = &world.resource::<TrackCache>().layers;
+        assert_eq!(layers.per_triangle.len(), triangles);
+        assert_eq!(layers.max, max_stack);
     }
 
     /// GARANTIZA: los tramos de pliegue salen en las posiciones del fotograma mostrado, y los que

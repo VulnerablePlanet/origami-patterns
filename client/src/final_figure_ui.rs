@@ -141,7 +141,12 @@ pub fn fold_panel(
             // Se edita una COPIA y solo se escribe si algo cambió: así el recurso no se marca
             // como modificado cada fotograma.
             let mut edited = appearance.clone();
-            appearance_section(ui, &mut edited, figure.layers, status.max_layers);
+            let max_layers = if edited.mode == ViewMode::LayerColor {
+                status.layer_color_max
+            } else {
+                status.max_layers
+            };
+            appearance_section(ui, &mut edited, figure.layers, max_layers);
             if edited != *appearance {
                 *appearance = edited;
             }
@@ -195,6 +200,7 @@ fn appearance_section(
         }
         let kind = match mode.kind() {
             ModeKind::Physical => "Refleja la geometría del papel.",
+            ModeKind::LayerOrder => "Refleja el orden real de capas.",
             ModeKind::Illustrative => "Ilustrativo: ayuda a leer, no mide.",
         };
         if mode != ViewMode::Natural {
@@ -220,7 +226,7 @@ fn appearance_section(
                         .text("Opacidad por capa"),
                 );
             }
-            ViewMode::LayerDensity | ViewMode::Natural => {}
+            ViewMode::LayerDensity | ViewMode::LayerColor | ViewMode::Natural => {}
         }
         if mode != ViewMode::Natural && ui.small_button("Valores iniciales").clicked() {
             *appearance = RenderAppearance { mode, ..RenderAppearance::default() };
@@ -228,7 +234,8 @@ fn appearance_section(
         // Leyenda: solo de lo que de verdad se está pintando.
         if appearance.effective_mode(support) == mode && mode != ViewMode::Natural {
             ui.separator();
-            if mode.needs_figure() {
+            let counts_layers = mode.needs_figure() || mode == ViewMode::LayerColor;
+            if counts_layers {
                 match max_layers {
                     Some(max) => ui.label(format!("Máximo en esta figura: {max} capas.")),
                     None => ui.label("Calculando las capas…"),
@@ -240,7 +247,13 @@ fn appearance_section(
                     ui.label(entry.label);
                 });
             }
-            if mode.needs_figure() {
+            if mode == ViewMode::LayerColor {
+                ui.weak(
+                    "Capa 1 = la de más abajo de cada zona, contando desde abajo. Color = capa \
+                     final de esa cara: durante el plegado cada cara conserva el color que \
+                     tendrá al final.",
+                );
+            } else if mode.needs_figure() {
                 ui.weak("El color indica cuántas capas hay, no cuál está encima.");
             }
         }
