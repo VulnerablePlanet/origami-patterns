@@ -277,9 +277,9 @@ pub fn realize_undo(
         .map(|(c, _)| c)
         .collect();
     let k = internal.len();
-    let mut masks: Vec<u64> = if k <= 20 { (0..(1u64 << k)).collect() } else { vec![0, (1u64 << k.min(63)) - 1] };
+    let mut masks: Vec<u64> = if k <= 20 { (0..(1u64 << k)).collect() } else { vec![0, 1] };
     // primero ninguno, luego todos, luego por número de volteos (y de todos hacia abajo)
-    let full = if k >= 64 { u64::MAX } else { (1u64 << k) - 1 };
+    let full = if k > 20 { 1 } else { (1u64 << k) - 1 };
     masks.sort_by_key(|&mk| {
         let ones = mk.count_ones() as usize;
         (ones.min(k - ones), mk != 0 && mk != full, ones)
@@ -290,7 +290,8 @@ pub fn realize_undo(
         let mut a = asg.clone();
         let mut flipped = Vec::new();
         for (i, &c) in internal.iter().enumerate() {
-            if mk >> i & 1 == 1 {
+            let flip = if k > 20 { mk == 1 } else { mk >> i & 1 == 1 };
+            if flip {
                 a[c] = match a[c] {
                     CreaseAssignment::Mountain => CreaseAssignment::Valley,
                     _ => CreaseAssignment::Mountain,

@@ -420,7 +420,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         if !pp.is_empty() {
             pen_frames += 1;
         }
-        let deep: Vec<(usize, usize)> = pp.iter().copied().filter(|&(a, b)| cross_depth(&mesh, &f.x, a, b) > 0.5 * tau).collect();
+        let deep: Vec<(usize, usize)> = pp.iter().copied().filter(|&(a, b)| cross_depth(&mesh, &f.x, a, b) > tau).collect();
         if deep.len() > deep_peak {
             deep_peak = deep.len();
             deep_peak_s = f.s;
@@ -453,7 +453,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let ok = rms <= 5e-3 && sg_ok == sg_n && !st.capped;
     let bytes = n * mesh.paper.len() * 12;
     let line = format!(
-        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; estirado PROPIO del movimiento máx {:.2}% p99 máx {:.3}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (>τ/2) pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
+        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; estirado PROPIO del movimiento máx {:.2}% p99 máx {:.3}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (corte > τ) pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
         moving.len(),
         moving,
         mesh.paper.len(),
@@ -510,24 +510,41 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     TramoOut { label: label.into(), mesh, frames, pen, line, ok }
 }
 
-/// Profundidad de cruce de dos triángulos que se atraviesan: para cada uno, lo que sus vértices
-/// asoman al lado MENOR del plano del otro; el mayor de los dos. Un pellizco (capas a distancia
-/// 0 que un redondeo cruza) da ~0; una solapa que atraviesa una capa da su recorrido.
+/// LARGO del segmento en que se cortan dos triángulos que se atraviesan (Möller ya dijo que
+/// sí). Un pellizco (capas a distancia 0 que un redondeo cruza en una esquina) da un segmento
+/// diminuto; una solapa que atraviesa una capa da un corte del tamaño de los triángulos.
 fn cross_depth(m: &tramo::TMesh, x: &[tramo::V3], a: usize, b: usize) -> f64 {
-    let side = |t: [usize; 3], o: [usize; 3]| -> f64 {
-        let n = (x[o[1]] - x[o[0]]).cross(&(x[o[2]] - x[o[0]]));
-        let nn = n.norm();
-        if nn == 0.0 {
-            return 0.0;
-        }
-        let n = n / nn;
-        let s: Vec<f64> = t.iter().map(|&v| (x[v] - x[o[0]]).dot(&n)).collect();
-        let pos = s.iter().cloned().fold(0.0, f64::max);
-        let neg = -s.iter().cloned().fold(0.0, f64::min);
-        pos.min(neg)
-    };
     let (ta, tb) = (m.tris[a], m.tris[b]);
-    side(ta, tb).max(side(tb, ta))
+    let na = (x[ta[1]] - x[ta[0]]).cross(&(x[ta[2]] - x[ta[0]]));
+    let nb = (x[tb[1]] - x[tb[0]]).cross(&(x[tb[2]] - x[tb[0]]));
+    let d = na.cross(&nb);
+    if d.norm() < 1e-300 {
+        return 0.0;
+    }
+    let d = d.normalize();
+    // intervalo (proyectado sobre d) de la parte de `t` que cae en el plano del otro (n, p0)
+    let interval = |t: [usize; 3], n: &tramo::V3, p0: &tramo::V3| -> Option<(f64, f64)> {
+        let s: Vec<f64> = t.iter().map(|&v| (x[v] - p0).dot(n)).collect();
+        let mut pts: Vec<f64> = Vec::new();
+        for e in 0..3 {
+            let (i, j) = (e, (e + 1) % 3);
+            if s[i] == 0.0 {
+                pts.push(x[t[i]].dot(&d));
+            }
+            if (s[i] > 0.0 && s[j] < 0.0) || (s[i] < 0.0 && s[j] > 0.0) {
+                let u = s[i] / (s[i] - s[j]);
+                pts.push((x[t[i]] + (x[t[j]] - x[t[i]]) * u).dot(&d));
+            }
+        }
+        if pts.is_empty() {
+            return None;
+        }
+        let lo = pts.iter().cloned().fold(f64::MAX, f64::min);
+        let hi = pts.iter().cloned().fold(f64::MIN, f64::max);
+        Some((lo, hi))
+    };
+    let (Some(ia), Some(ib)) = (interval(ta, &nb, &x[tb[0]]), interval(tb, &na, &x[ta[0]])) else { return 0.0 };
+    (ia.1.min(ib.1) - ia.0.max(ib.0)).max(0.0)
 }
 
 /// Fase A: hitos a mano y pista por tramos. `SEL="9,8,7,5,1,0"` (índices de la cadena, de la
@@ -563,10 +580,14 @@ fn etapas_fase_a() {
     if let Ok(v) = std::env::var("MAX_STEPS") {
         p.max_steps = v.parse().unwrap();
     }
-    let jobs: Vec<(usize, usize, usize)> = (0..sel.len() - 1)
+    let mut jobs: Vec<(usize, usize, usize)> = (0..sel.len() - 1)
         .filter(|k| only.as_ref().map_or(true, |o| o.contains(k)))
         .map(|k| (k, sel[k], sel[k + 1]))
         .collect();
+    if let Ok(o) = std::env::var("ORDER") {
+        let ord: Vec<usize> = o.split(',').map(|s| s.parse().unwrap()).collect();
+        jobs.sort_by_key(|j| ord.iter().position(|&k| k == j.0).unwrap_or(usize::MAX));
+    }
     let threads: usize = std::env::var("THREADS").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
     let results: std::sync::Mutex<Vec<(usize, TramoOut)>> = std::sync::Mutex::new(Vec::new());
     let next = std::sync::atomic::AtomicUsize::new(0);
