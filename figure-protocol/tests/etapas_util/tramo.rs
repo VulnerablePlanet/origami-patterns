@@ -229,6 +229,8 @@ pub struct Hinge {
     pub th_lo: f64,
     pub le: f64,
     pub cal: Cal,
+    /// 0 = bisagra apagada (un ala es una aguja: el diedro no está definido).
+    pub wgt: f64,
 }
 
 pub struct TMesh {
@@ -243,6 +245,8 @@ pub struct TMesh {
     /// (papel, hi, lo) por triángulo.
     pub area: Vec<(f64, f64, f64)>,
     pub nonmanifold: usize,
+    pub merged: usize,
+    pub dropped: usize,
     pub failed_cells: usize,
 }
 
@@ -277,16 +281,88 @@ pub fn build_tmesh(ctx: &Ctx, hi: &Hito, lo: &Hito) -> TMesh {
     let m = common_mesh(ctx, &pa, &pb);
     let d = ctx.d;
     let s = 1.0 / d;
-    let paper: Vec<Point2<f64>> = m.paper.iter().map(|p| Point2::new(p.x * s, p.y * s)).collect();
-    let x_hi: Vec<V3> = m.p0.iter().map(|p| p.coords * s).collect();
-    let x_lo: Vec<V3> = m.p1.iter().map(|p| p.coords * s).collect();
-    let mut tris = m.tris.clone();
-    for t in tris.iter_mut() {
-        if cross2(paper[t[0]], paper[t[1]], paper[t[2]]) < 0.0 {
-            t.swap(1, 2);
+    let paper0: Vec<Point2<f64>> = m.paper.iter().map(|p| Point2::new(p.x * s, p.y * s)).collect();
+    // LIMPIEZA de astillas (la superposición de dos triangulaciones deja aristas de 1e-9·D):
+    // colapso de aristas de papel < MERGE·D hacia el nodo de más rango (vértice del patrón >
+    // nodo de pliegue > interior). Constante declarada, igual para todos los tramos.
+    let merge: f64 = std::env::var("MERGE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let nn0 = paper0.len();
+    let rank: Vec<u8> = (0..nn0)
+        .map(|i| {
+            let p = m.paper[i];
+            if ctx.cpc.vertices.iter().any(|v| (v.position - p).norm() < 1e-9 * d) {
+                2
+            } else if m.node_faces[i].len() >= 2 {
+                1
+            } else {
+                0
+            }
+        })
+        .collect();
+    let mut rep: Vec<usize> = (0..nn0).collect();
+    fn root(r: &mut Vec<usize>, x: usize) -> usize {
+        let mut a = x;
+        while r[a] != a {
+            a = r[a];
+        }
+        r[x] = a;
+        a
+    }
+    let mut short: Vec<(f64, usize, usize)> = Vec::new();
+    for t in &m.tris {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            let l = (paper0[a] - paper0[b]).norm();
+            if l < merge {
+                short.push((l, a.min(b), a.max(b)));
+            }
         }
     }
-    let tri_face = m.tri_face.clone();
+    short.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)).then(x.2.cmp(&y.2)));
+    short.dedup();
+    for (_, a, b) in short {
+        let (ra, rb) = (root(&mut rep, a), root(&mut rep, b));
+        if ra == rb {
+            continue;
+        }
+        if (paper0[ra] - paper0[rb]).norm() >= merge || (rank[ra] == 2 && rank[rb] == 2) {
+            continue;
+        }
+        let (keep, drop) =
+            if (rank[ra], std::cmp::Reverse(ra)) >= (rank[rb], std::cmp::Reverse(rb)) { (ra, rb) } else { (rb, ra) };
+        rep[drop] = keep;
+    }
+    let mut newid = vec![usize::MAX; nn0];
+    let mut paper = Vec::new();
+    let mut x_hi: Vec<V3> = Vec::new();
+    let mut x_lo: Vec<V3> = Vec::new();
+    for i in 0..nn0 {
+        if root(&mut rep, i) == i {
+            newid[i] = paper.len();
+            paper.push(paper0[i]);
+            x_hi.push(m.p0[i].coords * s);
+            x_lo.push(m.p1[i].coords * s);
+        }
+    }
+    let mut tris = Vec::new();
+    let mut tri_face = Vec::new();
+    let mut dropped = 0usize;
+    for (ti, t) in m.tris.iter().enumerate() {
+        let n: Vec<usize> = t.iter().map(|&v| newid[root(&mut rep, v)]).collect();
+        let a0 = cross2(paper0[t[0]], paper0[t[1]], paper0[t[2]]);
+        let a1 = cross2(paper[n[0]], paper[n[1]], paper[n[2]]);
+        if n[0] == n[1] || n[1] == n[2] || n[0] == n[2] || a0 * a1 <= 0.0 {
+            dropped += 1;
+            continue;
+        }
+        let mut tt = [n[0], n[1], n[2]];
+        if a1 < 0.0 {
+            tt.swap(1, 2);
+        }
+        tris.push(tt);
+        tri_face.push(m.tri_face[ti]);
+    }
+    let merged = nn0 - paper.len();
     let area = tris
         .iter()
         .map(|t| {
@@ -324,7 +400,10 @@ pub fn build_tmesh(ctx: &Ctx, hi: &Hito, lo: &Hito) -> TMesh {
                 .find(|c| ctx.topo.face_creases[f2].contains(c))
                 .filter(|&c| hi.asg[c].is_fold() || lo.asg[c].is_fold())
         };
-        let mut h = Hinge { a, b, c: t1.1, d: t2.1, crease, th_hi: 0.0, th_lo: 0.0, le: lp, cal: Cal::default() };
+        let hmin = |o: usize| (cross2(paper[a], paper[b], paper[o]).abs() / lp.max(1e-300)).min(1.0);
+        let wh = hmin(t1.1).min(hmin(t2.1));
+        let hfloor: f64 = std::env::var("HMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-4);
+        let mut h = Hinge { a, b, c: t1.1, d: t2.1, crease, th_hi: 0.0, th_lo: 0.0, le: lp, cal: Cal::default(), wgt: if wh < hfloor { 0.0 } else { 1.0 } };
         let (ah, al) = match crease {
             Some(c) => (Some(hi.asg[c]), Some(lo.asg[c])),
             None => (None, None),
@@ -345,7 +424,9 @@ pub fn build_tmesh(ctx: &Ctx, hi: &Hito, lo: &Hito) -> TMesh {
         x_hi,
         x_lo,
         area,
-        nonmanifold: m.nonmanifold_edges,
+        nonmanifold: em.values().filter(|l| l.len() > 2).count(),
+        merged,
+        dropped,
         failed_cells: m.failed_cells,
     }
 }
@@ -368,6 +449,8 @@ pub struct Params {
     pub mu: f64,
     /// Tope de pasos de Gauss-Newton del tramo.
     pub max_steps: u64,
+    /// Largo mínimo para la rigidez kb/L de una barra (las astillas no dominan el Hessiano).
+    pub lfloor: f64,
 }
 
 impl Default for Params {
@@ -386,6 +469,7 @@ impl Default for Params {
             stepcap: 0.01,
             mu: 1e-8,
             max_steps: 200_000,
+            lfloor: std::env::var("LFLOOR").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-3),
         }
     }
 }
@@ -453,7 +537,7 @@ impl<'a> Model<'a> {
             if l < 1e-300 {
                 continue;
             }
-            let k = self.p.kb / ed.lp.max(1e-6);
+            let k = self.p.kb / ed.lp.max(self.p.lfloor);
             let n = dv / l;
             e += 0.5 * k * (l - lr) * (l - lr);
             let f = k * (l - lr);
@@ -470,7 +554,12 @@ impl<'a> Model<'a> {
         }
         if self.p.ka > 0.0 {
             for (ti, tr) in m.tris.iter().enumerate() {
-                let (_, ah, al) = m.area[ti];
+                let (ap, ah, al) = m.area[ti];
+                // las agujas de área casi nula no llevan membrana (la rigidez ka/A explota);
+                // sus aristas siguen con barras
+                if ap < 1e-7 {
+                    continue;
+                }
                 let a0 = al + ws * (ah - al);
                 let (xi, xj, xk) = (x[tr[0]], x[tr[1]], x[tr[2]]);
                 let c = (xj - xi).cross(&(xk - xi));
@@ -502,7 +591,10 @@ impl<'a> Model<'a> {
             let Some((t0, gr)) = dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]) else { continue };
             let tt = unwrap(t0, cur[hi]);
             th[hi] = tt;
-            let w = self.kh(h);
+            let w = self.kh(h) * h.wgt;
+            if w == 0.0 {
+                continue;
+            }
             let r = tt - self.target(h, s);
             e += 0.5 * w * r * r;
             let ids = [h.c, h.d, h.a, h.b];
@@ -649,6 +741,15 @@ pub fn march(m: &Model, x0: Vec<V3>, cur0: Vec<f64>, s_from: f64, s_to: f64) -> 
             st.lm_steps += 1;
         }
         st.solves += 1;
+        if st.solves % 50 == 0 && std::env::var("PROG").is_ok() {
+            eprintln!(
+                "   [{} nodos] s={sn:.4} dt={dt:.5} resoluciones {} pasos {} ({:.0} s)",
+                m.m.paper.len(),
+                st.solves,
+                st.lm_steps,
+                t0.elapsed().as_secs_f64()
+            );
+        }
         let disp = max_disp(&r.x, &x);
         if disp > m.p.dmax && dt > m.p.dtmin * 1.0001 {
             dt *= 0.5;
@@ -786,7 +887,7 @@ pub fn signs_at(m: &TMesh, x: &[V3], lo: &Hito) -> (usize, usize, Vec<usize>) {
     let mut ok: BTreeMap<usize, bool> = BTreeMap::new();
     for h in &m.hinges {
         let Some(c) = h.crease else { continue };
-        let th = dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]).map(|v| v.0).unwrap_or(0.0);
+        let th = hinge_angle(x, h, Some(lo.asg[c]).filter(|a| a.is_fold()));
         let good = if lo.asg[c].is_fold() {
             th * h.th_lo > 0.0 && th.abs() > std::f64::consts::FRAC_PI_2
         } else {

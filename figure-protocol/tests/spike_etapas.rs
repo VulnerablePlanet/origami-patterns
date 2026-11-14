@@ -387,6 +387,8 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let (mut smax, mut smax_s, mut smax_at, mut sp99, mut sp99_s) = (0.0f64, 0.0, (0.0, 0.0), 0.0f64, 0.0);
     let mut pen: Vec<Vec<usize>> = Vec::new();
     let (mut pen_peak, mut pen_peak_s, mut pen_frames) = (0usize, 0.0, 0usize);
+    let (mut deep_peak, mut deep_peak_s, mut deep_frames) = (0usize, 0.0, 0usize);
+    let tau = ctx.thickness / ctx.d;
     let mut face_hits: std::collections::BTreeMap<usize, usize> = Default::default();
     let n = frames.len();
     for (k, f) in frames.iter().enumerate() {
@@ -412,7 +414,15 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         if !pp.is_empty() {
             pen_frames += 1;
         }
-        let mut tl: Vec<usize> = pp.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let deep: Vec<(usize, usize)> = pp.iter().copied().filter(|&(a, b)| cross_depth(&mesh, &f.x, a, b) > 0.5 * tau).collect();
+        if deep.len() > deep_peak {
+            deep_peak = deep.len();
+            deep_peak_s = f.s;
+        }
+        if !deep.is_empty() {
+            deep_frames += 1;
+        }
+        let mut tl: Vec<usize> = deep.iter().flat_map(|&(a, b)| [a, b]).collect();
         tl.sort_unstable();
         tl.dedup();
         for &t in &tl {
@@ -437,11 +447,13 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let ok = rms <= 5e-3 && sg_ok == sg_n && !st.capped;
     let bytes = n * mesh.paper.len() * 12;
     let line = format!(
-        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; TRASPASO pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
+        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (>τ/2) pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
         moving.len(),
         moving,
         mesh.paper.len(),
         mesh.tris.len(),
+        mesh.merged,
+        mesh.dropped,
         mesh.nonmanifold,
         mesh.failed_cells,
         pen_hi,
@@ -471,6 +483,9 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         pen_peak,
         pen_peak_s,
         100.0 * pen_frames as f64 / n as f64,
+        deep_peak,
+        deep_peak_s,
+        100.0 * deep_frames as f64 / n as f64,
         zones,
         build_s,
         st.secs,
@@ -485,6 +500,26 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         bytes / 1024
     );
     TramoOut { label: label.into(), mesh, frames, pen, line, ok }
+}
+
+/// Profundidad de cruce de dos triángulos que se atraviesan: para cada uno, lo que sus vértices
+/// asoman al lado MENOR del plano del otro; el mayor de los dos. Un pellizco (capas a distancia
+/// 0 que un redondeo cruza) da ~0; una solapa que atraviesa una capa da su recorrido.
+fn cross_depth(m: &tramo::TMesh, x: &[tramo::V3], a: usize, b: usize) -> f64 {
+    let side = |t: [usize; 3], o: [usize; 3]| -> f64 {
+        let n = (x[o[1]] - x[o[0]]).cross(&(x[o[2]] - x[o[0]]));
+        let nn = n.norm();
+        if nn == 0.0 {
+            return 0.0;
+        }
+        let n = n / nn;
+        let s: Vec<f64> = t.iter().map(|&v| (x[v] - x[o[0]]).dot(&n)).collect();
+        let pos = s.iter().cloned().fold(0.0, f64::max);
+        let neg = -s.iter().cloned().fold(0.0, f64::min);
+        pos.min(neg)
+    };
+    let (ta, tb) = (m.tris[a], m.tris[b]);
+    side(ta, tb).max(side(tb, ta))
 }
 
 /// Fase A: hitos a mano y pista por tramos. `SEL="9,8,7,5,1,0"` (índices de la cadena, de la
@@ -618,4 +653,144 @@ fn draw_global(path: &str, res: &[(usize, TramoOut)]) {
     }
     let cols = 9.min(panels.len());
     draw_panels(path, &panels, cols, 260);
+}
+
+/// Diagnóstico de la malla común de cada tramo: aristas cortas, astillas, coste del Cholesky.
+#[test]
+#[ignore = "spike F4-T1e: mallas"]
+fn etapas_mallas() {
+    let (_cp, ctx) = crane();
+    let mut log = Vec::new();
+    let chain = crane_chain(&ctx, &mut log);
+    let sel: Vec<usize> = std::env::var("SEL").unwrap_or("9,8,7,5,1,0".into()).split(',').map(|s| s.parse().unwrap()).collect();
+    for k in 0..sel.len() - 1 {
+        let m = tramo::build_tmesh(&ctx, &chain[sel[k]], &chain[sel[k + 1]]);
+        let model = tramo::Model { m: &m, p: tramo::Params::default() };
+        let sky = tramo::Skyline::new(m.paper.len(), &model.adjacency());
+        let lmin = m.edges.iter().map(|e| e.lp).fold(f64::MAX, f64::min);
+        let cnt = |t: f64| m.edges.iter().filter(|e| e.lp < t).count();
+        let amin = m.area.iter().map(|a| a.0).fold(f64::MAX, f64::min);
+        let acnt = |t: f64| m.area.iter().filter(|a| a.0 < t).count();
+        println!(
+            "T{k} H{}->H{}: {} nodos {} tri {} aristas (fusionados {} nodos, triángulos quitados {}, no conformes {}); lp mín {:.1e}, <1e-5 {}, <1e-4 {}, <1e-3 {}; área mín {:.1e}, <1e-10 {}, <1e-8 {}, <1e-6 {}; Cholesky {} Mflop",
+            sel[k], sel[k + 1], m.paper.len(), m.tris.len(), m.edges.len(), m.merged, m.dropped, m.nonmanifold, lmin, cnt(1e-5), cnt(1e-4), cnt(1e-3), amin, acnt(1e-10), acnt(1e-8), acnt(1e-6), sky.flops() / 1_000_000
+        );
+    }
+}
+
+// ================================================================== fase B: hitos automáticos
+
+/// Candidatos a deshacer en un estado: cada recta de pliegues plegados y cada componente a un
+/// lado que no sea todo el papel, ordenados por área (la menor primero).
+fn undo_candidates(ctx: &Ctx, h: &Hito) -> Vec<(f64, usize, usize)> {
+    let nf = ctx.cpc.faces.len();
+    let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+    let mut out = Vec::new();
+    for c in h.folded() {
+        let Some(lc) = line_comps(ctx, &h.st, c) else { continue };
+        let mut hs = lc.hs.clone();
+        hs.sort();
+        if !seen.insert(hs) {
+            continue;
+        }
+        for (&comp, &s) in &lc.side {
+            if s == 0 {
+                continue;
+            }
+            let faces: Vec<usize> = (0..nf).filter(|&f| lc.comp[f] == comp).collect();
+            if faces.len() == nf {
+                continue;
+            }
+            let a: f64 = faces.iter().map(|&f| face_area(&ctx.cpc, f)).sum();
+            out.push((a, c, faces[0]));
+        }
+    }
+    out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    out
+}
+
+/// Cadena AUTOMÁTICA: desde la figura, deshacer por reflexión el grupo de capas MENOR que dé un
+/// estado plano certificado (oráculo: Maekawa + capas), hasta que no quede ninguno; el último
+/// estado es el «colapso» que se despliega al papel de una vez. Sin conocimiento del patrón.
+fn auto_chain(ctx: &Ctx, log: &mut Vec<String>) -> (Vec<Hito>, usize, usize) {
+    let asg0: Vec<CreaseAssignment> = ctx.cpc.creases.iter().map(|c| c.assignment).collect();
+    let mut chain = vec![realize_hito(ctx, "figura", asg0, None).expect("figura")];
+    let (mut explored, mut realizations) = (0usize, 0usize);
+    loop {
+        let h = chain.last().unwrap();
+        let cands = undo_candidates(ctx, h);
+        let mut next = None;
+        for (a, c, f) in &cands {
+            explored += 1;
+            let Ok((asg, x, exp)) = undo_reflect(ctx, h, *c, Some(*f)) else { continue };
+            match realize_undo(ctx, &format!("auto{}", chain.len()), asg, &x, &exp, 256) {
+                Ok((nh, flipped, tries)) => {
+                    realizations += tries;
+                    let xs: Vec<usize> = (0..x.len()).filter(|&g| x[g]).collect();
+                    log.push(format!(
+                        "paso {}: recta de {c}, X {} caras ({:.1}% del papel) {:?}, volteados {:?}, quedan {} plegados",
+                        chain.len(),
+                        xs.len(),
+                        100.0 * a / ctx.paper_area(),
+                        xs,
+                        flipped,
+                        nh.folded().len()
+                    ));
+                    next = Some(nh);
+                    break;
+                }
+                Err(_) => realizations += 1,
+            }
+        }
+        match next {
+            Some(nh) => chain.push(nh),
+            None => {
+                log.push(format!(
+                    "sin más grupos que deshacer: {} candidatos; quedan {} plegados (colapso)",
+                    cands.len(),
+                    h.folded().len()
+                ));
+                break;
+            }
+        }
+        if chain.len() > 200 {
+            break;
+        }
+    }
+    let flat: Vec<CreaseAssignment> = ctx
+        .cpc
+        .creases
+        .iter()
+        .map(|c| if c.assignment == CreaseAssignment::Border { c.assignment } else { CreaseAssignment::Flat })
+        .collect();
+    if chain.last().unwrap().folded().len() > 0 {
+        chain.push(realize_hito(ctx, "papel", flat, None).expect("papel"));
+    }
+    chain.reverse();
+    (chain, explored, realizations)
+}
+
+#[test]
+#[ignore = "spike F4-T1e: fase B"]
+fn etapas_fase_b() {
+    for (name, cp) in cases() {
+        let Some(ctx) = prepare(&name, &cp) else { continue };
+        let t0 = std::time::Instant::now();
+        let mut log = Vec::new();
+        let (chain, explored, real) = auto_chain(&ctx, &mut log);
+        let secs = t0.elapsed().as_secs_f64();
+        println!(
+            "== {name}: {} pliegues plegados en la figura; {} hitos (con papel y figura), {} candidatos explorados, {} realizaciones, {:.2} s",
+            chain.last().unwrap().folded().len(),
+            chain.len(),
+            explored,
+            real,
+            secs
+        );
+        for l in &log {
+            println!("   {l}");
+        }
+        let counts: Vec<usize> = chain.iter().map(|h| h.folded().len()).collect();
+        println!("   plegados por hito (papel -> figura): {counts:?}");
+    }
 }
