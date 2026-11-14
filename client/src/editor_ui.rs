@@ -2484,10 +2484,8 @@ pub fn editor_visibility(
     // mismo papel; las dos juntas se mezclarían). El papel natural y los dos lados del modo de
     // apariencia son excluyentes: ver `appearance_render`.
     let shown = !(mode.0 || figure.displayed);
-    let (natural, own) = crate::appearance_render::side_visibility(
-        shown,
-        appearance.effective_mode(figure.displayed),
-    );
+    let (natural, own) =
+        crate::appearance_render::side_visibility(shown, appearance.effective_mode(figure.layers));
     for mut visibility in &mut papers {
         if *visibility != natural {
             *visibility = natural;

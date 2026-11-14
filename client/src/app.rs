@@ -403,7 +403,6 @@ impl Plugin for ClientPlugin {
                 Startup,
                 (
                     setup,
-                    crate::final_figure::setup_final_figure,
                     crate::track_systems::setup_track_view,
                     crate::appearance_render::setup_appearance_surfaces,
                 ),
@@ -432,8 +431,8 @@ impl Plugin for ClientPlugin {
                     editor_panels::editor_panels,
                     file_io::file_windows,
                     file_io::poll_picked_file,
-                    // Panel de la figura final (vista 3D): antes del hover, que va al final.
-                    crate::final_figure_ui::final_figure_panel,
+                    // Panel «Plegado» (vista 3D): antes del hover, que va al final.
+                    crate::final_figure_ui::fold_panel,
                     ui::publish_hover,
                 )
                     .chain()
@@ -518,15 +517,19 @@ impl Plugin for ClientPlugin {
                         // (después de sync_paper_mesh, que en modo física no toca
                         // nada porque el modelo rígido no cambia).
                         sync_physics_mesh,
-                        // Figura final (F3-C): recoge el cálculo, lo (re)lanza si el patrón cambió,
-                        // vuelca la malla y marca el error en el 2D. ANTES de `editor_visibility`,
-                        // que esconde el plegado animado cuando se enseña la figura.
+                        // Pista de plegado: recoge el cálculo, lo (re)lanza si el patrón cambió, la barra
+                        // la adopta y se vuelca en la malla del papel; marca el problema en el 2D. ANTES
+                        // de `editor_visibility`, que esconde el papel cuando se enseña la figura de capas.
                         (
                             crate::final_figure::poll_final_figure,
                             crate::final_figure::drive_final_figure,
                             crate::track_systems::adopt_track_bar,
                             crate::track_systems::sync_track_view,
-                            crate::final_figure::sync_final_figure_mesh,
+                            // Los modos de apariencia leen la malla que ya escribieron el plegado de
+                            // siempre, la física o la pista, por eso van DESPUÉS.
+                            crate::appearance_render::sync_paper_appearance,
+                            crate::appearance_render::sync_figure_appearance,
+                            crate::appearance_render::apply_tonemapping,
                             crate::final_figure_ui::draw_figure_failure_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
                         )

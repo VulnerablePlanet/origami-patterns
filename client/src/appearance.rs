@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bevy::prelude::{Color, Resource, Vec3};
 use figure_protocol::FigureMesh;
 
-use crate::final_figure_mesh::{node_render_position, LayerMode};
+use crate::track_view::TrackPose;
 
 /// Color propuesto para el anverso (guía §4.1: paleta propuesta, no un estándar).
 pub const FRONT_COLOR: [u8; 3] = [0xE8, 0xDC, 0xC7];
@@ -158,23 +158,42 @@ impl Default for RenderAppearance {
     }
 }
 
+/// Si la vista 3D puede pintar los modos que cuentan capas: solo cuando la barra está al 100 %
+/// sobre un plegado completo (ahí la malla ES la figura certificada y el conteo es válido).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayerSupport {
+    /// La barra está al 100 % de una pista completa.
+    Available,
+    /// No hay plegado completo de este patrón (o todavía se calcula).
+    #[default]
+    NeedsCompleteFold,
+    /// Hay plegado completo, pero la barra no está al 100 %.
+    NeedsBarAtEnd,
+}
+
 impl RenderAppearance {
     /// Por qué `mode` no se puede usar ahora (`None` = disponible).
-    pub fn unavailable_reason(mode: ViewMode, figure_displayed: bool) -> Option<&'static str> {
-        if mode.needs_figure() && !figure_displayed {
-            Some(
-                "Necesita la figura final: activa «Ver la figura final». El plegado animado no \
-                 sabe cuántas capas hay en cada región.",
-            )
-        } else {
-            None
+    pub fn unavailable_reason(mode: ViewMode, support: LayerSupport) -> Option<&'static str> {
+        if !mode.needs_figure() {
+            return None;
+        }
+        match support {
+            LayerSupport::Available => None,
+            LayerSupport::NeedsCompleteFold => Some(
+                "Necesita el plegado completo del patrón, que ahora no está disponible: solo con \
+                 la figura final se sabe cuántas capas hay en cada región.",
+            ),
+            LayerSupport::NeedsBarAtEnd => Some(
+                "Lleva la barra de plegado al 100 %: solo con la figura final se sabe cuántas \
+                 capas hay en cada región.",
+            ),
         }
     }
 
     /// El modo que de verdad se pinta: si el elegido no está disponible, el natural (la elección
     /// del usuario se conserva, pero no se pinta nada engañoso).
-    pub fn effective_mode(&self, figure_displayed: bool) -> ViewMode {
-        if Self::unavailable_reason(self.mode, figure_displayed).is_some() {
+    pub fn effective_mode(&self, support: LayerSupport) -> ViewMode {
+        if Self::unavailable_reason(self.mode, support).is_some() {
             ViewMode::Natural
         } else {
             self.mode
@@ -322,11 +341,20 @@ pub fn layer_counts(mesh: &FigureMesh) -> Vec<u32> {
         .collect()
 }
 
+/// Posición de render del nodo `node` de la figura (índice en `mesh.nodes`), si existe: la `z` es
+/// `k·grosor` y el punto pasa por la MISMA conversión que la pista ([`TrackPose::render`]), así
+/// que la figura coincide con el último fotograma de la barra.
+fn figure_point(mesh: &FigureMesh, node: u32, pose: &TrackPose) -> Option<Vec3> {
+    let [point, k] = *mesh.nodes.get(node as usize)?;
+    let [x, y] = *mesh.points.get(point as usize)?;
+    Some(pose.render([x, y, f64::from(k) * mesh.thickness]))
+}
+
 /// Buffers de la figura final con los colores de `mode`, y el máximo real de capas. Un triángulo
 /// con un nodo fuera de rango se OMITE (la malla viene de un cable).
 pub fn figure_side_buffers(
     mesh: &FigureMesh,
-    layer_mode: LayerMode,
+    pose: &TrackPose,
     app: &RenderAppearance,
     mode: ViewMode,
 ) -> (SideBuffers, u32) {
@@ -335,10 +363,8 @@ pub fn figure_side_buffers(
     let mut out = SideBuffers::default();
     for (tri, &layers) in mesh.triangles.iter().zip(&counts) {
         let corners = [tri[1], tri[2], tri[3]];
-        let Some(p) = corners
-            .map(|n| node_render_position(mesh, n, layer_mode))
-            .into_iter()
-            .collect::<Option<Vec<_>>>()
+        let Some(p) =
+            corners.map(|n| figure_point(mesh, n, pose)).into_iter().collect::<Option<Vec<_>>>()
         else {
             continue;
         };
@@ -617,7 +643,7 @@ mod tests {
     fn figure_buffers_use_the_flip_of_each_face() {
         let app = RenderAppearance { shade_front_back: false, ..RenderAppearance::default() };
         let m = stacked(&[(0, [0, 1, 2]), (1, [0, 1, 2])], vec![false, true]);
-        let (b, max) = figure_side_buffers(&m, LayerMode::RealThickness, &app, ViewMode::FrontBack);
+        let (b, max) = figure_side_buffers(&m, &pose(), &app, ViewMode::FrontBack);
         assert_eq!(max, 2);
         assert_eq!(b.positions.len(), 6);
         assert_eq!(b.indices, vec![0, 1, 2, 3, 4, 5]);
@@ -635,7 +661,7 @@ mod tests {
         m.triangles.push([0, 0, 1, 99]);
         let (b, _) = figure_side_buffers(
             &m,
-            LayerMode::RealThickness,
+            &pose(),
             &RenderAppearance::default(),
             ViewMode::FaceOrientation,
         );
@@ -658,16 +684,43 @@ mod tests {
         assert_eq!(b.colors_away.len(), 6);
     }
 
-    /// GARANTIZA (C12): cambiar la apariencia no toca nada del modelo, y un modo que pide la
-    /// figura cae a «natural» sin ella (pero el usuario lo conserva elegido).
+    /// Un pose cualquiera (identidad práctica): la de una pista de un triángulo.
+    fn pose() -> TrackPose {
+        let track = engine::fold_track::FoldTrack {
+            status: engine::fold_track::TrackStatus::Complete,
+            metrics: Default::default(),
+            diagonal: 1.0,
+            paper: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            frames: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            fold_t: vec![1.0],
+            arc: vec![1.0],
+            pen_offsets: vec![],
+            pen_tris: vec![],
+        };
+        TrackPose::of(&track).unwrap()
+    }
+
+    /// GARANTIZA (C12): cambiar la apariencia no toca nada del modelo, y un modo que cuenta capas
+    /// cae a «natural» salvo con la barra al 100 % sobre un plegado completo (pero el usuario lo
+    /// conserva elegido), con el motivo que corresponde a cada caso.
     #[test]
     fn availability_and_fallback() {
+        use LayerSupport::*;
         let app = RenderAppearance { mode: ViewMode::LayerDensity, ..RenderAppearance::default() };
-        assert!(RenderAppearance::unavailable_reason(ViewMode::LayerDensity, false).is_some());
-        assert!(RenderAppearance::unavailable_reason(ViewMode::LayerDensity, true).is_none());
-        assert!(RenderAppearance::unavailable_reason(ViewMode::FrontBack, false).is_none());
-        assert_eq!(app.effective_mode(false), ViewMode::Natural);
-        assert_eq!(app.effective_mode(true), ViewMode::LayerDensity);
+        let why = |s| RenderAppearance::unavailable_reason(ViewMode::LayerDensity, s);
+        assert!(why(Available).is_none());
+        assert!(why(NeedsCompleteFold).unwrap().contains("plegado completo"));
+        assert!(why(NeedsBarAtEnd).unwrap().contains("100 %"));
+        assert_ne!(why(NeedsCompleteFold), why(NeedsBarAtEnd), "dos motivos distintos");
+        for s in [Available, NeedsCompleteFold, NeedsBarAtEnd] {
+            assert!(RenderAppearance::unavailable_reason(ViewMode::FrontBack, s).is_none());
+            assert!(RenderAppearance::unavailable_reason(ViewMode::FaceOrientation, s).is_none());
+        }
+        assert_eq!(app.effective_mode(NeedsCompleteFold), ViewMode::Natural);
+        assert_eq!(app.effective_mode(NeedsBarAtEnd), ViewMode::Natural);
+        assert_eq!(app.effective_mode(Available), ViewMode::LayerDensity);
         assert_eq!(app.mode, ViewMode::LayerDensity, "la elección se conserva");
     }
 

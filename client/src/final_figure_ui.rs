@@ -1,25 +1,27 @@
-//! Interfaz de la figura final (cambio `estado-plano-con-capas`, F3-C2): el panel del 3D, el
-//! aviso de por qué no hay figura y el resaltado del error en el patrón 2D.
+//! Interfaz del plegado completo (cambio `estado-plano-con-capas`): el panel «Plegado» del 3D, los
+//! avisos de por qué no hay pista y el resaltado del problema en el patrón 2D.
 //!
-//! * [`final_figure_panel`] (egui, solo en la vista 3D): el conmutador «Ver la figura final», el
-//!   modo de capas («Grosor real» / «Capas separadas (×20)»), «Calculando la figura…» mientras el
-//!   motor trabaja y, si no hay figura, el aviso con los sitios culpables y «Ver en el patrón».
-//! * [`draw_figure_failure_2d`] (gizmos, solo en el editor 2D): marca en rojo los sitios del
-//!   patrón donde el motor localizó el error, mientras el patrón siga siendo el que falló.
+//! * [`fold_panel`] (egui, solo en la vista 3D): «Calculando el plegado completo…» con su
+//!   progreso, el aviso de traspaso en la zona marcada, el aviso de error del patrón o de plegado
+//!   completo no disponible (con «Ver en el patrón») y «Aspecto del papel».
+//! * [`draw_figure_failure_2d`] (gizmos, solo en el editor 2D): marca los sitios del patrón donde
+//!   está el problema (rojo si es un error del dibujo, ámbar si es un límite del plegado).
 //! * [`figure_focus_on_enter`]: «Ver en el patrón» lleva al 2D con ese sitio enfocado.
 //!
-//! Dos casos con textos distintos (ver `Blame`): «el patrón tiene un error aquí» (culpa del
-//! dibujo) frente a «no hemos podido calcularlo» (límite del motor: no se culpa a quien dibuja).
+//! Dos casos con textos distintos (ver `Notice`): «el patrón tiene un error aquí» (culpa del
+//! dibujo) frente a «el plegado completo todavía no está disponible» (límite nuestro: no se culpa
+//! a quien dibuja). No hay botón ni vista aparte de la figura final: es lo que se ve con la
+//! barra al 100 %.
 
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use figure_protocol::{CulpritGeom, PhaseTag};
 
-use crate::appearance::{ModeKind, RenderAppearance, ViewMode};
+use crate::appearance::{LayerSupport, ModeKind, RenderAppearance, ViewMode};
 use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
-use crate::final_figure::{Blame, FigureFailure, FigureState, FinalFigureRes};
-use crate::final_figure_mesh::LayerMode;
+use crate::final_figure::{notice, FailureItem, FinalFigureRes, Notice};
+use crate::track_view::penetration_text;
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 
@@ -40,14 +42,52 @@ pub fn phase_label(phase: PhaseTag) -> &'static str {
     }
 }
 
+/// Tono de un aviso (el color con que se pinta).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    /// Error del dibujo.
+    Error,
+    /// Límite del plegado: no es culpa del dibujo.
+    Warning,
+    /// Calculando.
+    Info,
+}
+
+/// Título y tono de un aviso.
+pub fn notice_title(notice: &Notice) -> (&'static str, Tone) {
+    match notice {
+        Notice::Computing { .. } => ("Calculando el plegado completo…", Tone::Info),
+        Notice::PatternError(_) => ("El patrón tiene un error", Tone::Error),
+        Notice::Approximate { .. } => ("Plegado aproximado", Tone::Warning),
+    }
+}
+
+/// Lo que hay que marcar en el patrón 2D: el tono y los sitios localizados del aviso del patrón
+/// de ahora (`None` si no hay nada que marcar).
+pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
+    match notice(&figure.state, &figure.track, figure.current_hash)? {
+        Notice::PatternError(failure) => Some((Tone::Error, &failure.items)),
+        Notice::Approximate { items, .. } if !items.is_empty() => Some((Tone::Warning, items)),
+        _ => None,
+    }
+}
+
+fn tone_color(tone: Tone) -> egui::Color32 {
+    match tone {
+        Tone::Error => egui::Color32::from_rgb(235, 90, 80),
+        Tone::Warning => egui::Color32::from_rgb(255, 166, 26),
+        Tone::Info => egui::Color32::from_gray(190),
+    }
+}
+
 /// Qué pidió el usuario en el panel.
 enum PanelAction {
     /// «Ver en el patrón», con el punto a enfocar si lo hay.
     ViewInPattern(Option<(f64, f64)>),
 }
 
-/// El panel de la figura final, anclado arriba a la izquierda de la vista 3D.
-pub fn final_figure_panel(
+/// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
+pub fn fold_panel(
     mut contexts: EguiContexts,
     mode: Res<EditorModeRes>,
     mut figure: ResMut<FinalFigureRes>,
@@ -57,74 +97,51 @@ pub fn final_figure_panel(
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     if mode.0 {
-        return Ok(()); // en el editor 2D la figura no se enseña
+        return Ok(()); // en el editor 2D no hay plegado que enseñar
     }
     let mut action = None;
-    egui::Window::new("Figura final")
+    egui::Window::new("Plegado")
         .anchor(egui::Align2::LEFT_TOP, [8.0, 44.0])
         .resizable(false)
         .default_width(280.0)
         .show(ctx, |ui| {
             ui.set_max_width(300.0);
-            ui.checkbox(&mut figure.show, "Ver la figura final").on_hover_text(
-                "el papel plegado plano, calculado con sus capas, en lugar del plegado animado",
-            );
-            if figure.show {
-                ui.horizontal(|ui| {
-                    ui.radio_value(&mut figure.layer_mode, LayerMode::RealThickness, "Grosor real");
-                    ui.radio_value(
-                        &mut figure.layer_mode,
-                        LayerMode::Separated,
-                        "Capas separadas (×20)",
-                    );
-                });
-            }
-            ui.separator();
-            let current = figure.current_hash;
-            match &figure.state {
-                FigureState::Computing { phase, .. } => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Calculando la figura…");
-                    });
-                    if let Some(phase) = phase {
-                        ui.weak(phase_label(*phase));
+            if let Some(n) = notice(&figure.state, &figure.track, figure.current_hash) {
+                let (title, tone) = notice_title(&n);
+                match n {
+                    Notice::Computing { progress, phase } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(title);
+                        });
+                        ui.add(egui::ProgressBar::new(progress).desired_width(220.0));
+                        if let Some(phase) = phase {
+                            ui.weak(phase_label(phase));
+                        }
+                        ui.weak("La barra sigue funcionando con el plegado de siempre.");
+                        // Sin entrada del usuario egui no repintaría y el aviso se quedaría quieto.
+                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
                     }
-                    // Sin entrada del usuario egui no repintaría y el aviso se quedaría quieto.
-                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                }
-                FigureState::Ready { hash, mesh } if Some(*hash) == current => {
-                    ui.label(format!(
-                        "Figura lista: {} capas, {} triángulos.",
-                        mesh.stats.max_k + 1,
-                        mesh.triangles.len()
-                    ));
-                    if let Some(strain) =
-                        mesh.bar_strain.filter(|s| *s > engine::physics::DISTORTION_WARNING)
-                    {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(255, 166, 26),
-                            format!("La figura estira el papel un {:.1} %.", strain * 100.0),
-                        );
+                    Notice::PatternError(failure) => {
+                        action = notice_ui(ui, title, tone, &failure.summary, &failure.items, true);
+                    }
+                    Notice::Approximate { summary, items } => {
+                        action = notice_ui(ui, title, tone, summary, items, false);
                     }
                 }
-                FigureState::Failed { hash, failure } if Some(*hash) == current => {
-                    action = failure_ui(ui, failure);
-                }
-                // Reposo o figura de un patrón anterior: en cuanto el sistema lo vea, calcula.
-                _ => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label("Calculando la figura…");
-                    });
-                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                ui.separator();
+            }
+            // El traspaso del fotograma que se ve (solo existe en vuelo, nunca al 100 %).
+            if figure.drives {
+                if let Some(text) = penetration_text(figure.penetrating) {
+                    ui.colored_label(egui::Color32::from_rgb(235, 60, 50), text);
+                    ui.separator();
                 }
             }
-            ui.separator();
             // Se edita una COPIA y solo se escribe si algo cambió: así el recurso no se marca
             // como modificado cada fotograma.
             let mut edited = appearance.clone();
-            appearance_section(ui, &mut edited, figure.displayed, status.max_layers);
+            appearance_section(ui, &mut edited, figure.layers, status.max_layers);
             if edited != *appearance {
                 *appearance = edited;
             }
@@ -153,13 +170,13 @@ fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3]) {
 fn appearance_section(
     ui: &mut egui::Ui,
     appearance: &mut RenderAppearance,
-    figure_displayed: bool,
+    support: LayerSupport,
     max_layers: Option<u32>,
 ) {
     egui::CollapsingHeader::new("Aspecto del papel").default_open(false).show(ui, |ui| {
         ui.weak("Solo cambia cómo se ve; no modifica el patrón ni se guarda en el archivo.");
         for mode in ViewMode::ALL {
-            let reason = RenderAppearance::unavailable_reason(mode, figure_displayed);
+            let reason = RenderAppearance::unavailable_reason(mode, support);
             let response = ui.add_enabled(
                 reason.is_none(),
                 egui::RadioButton::new(appearance.mode == mode, mode.label()),
@@ -173,7 +190,7 @@ fn appearance_section(
         }
         let mode = appearance.mode;
         ui.label(mode.explanation());
-        if let Some(reason) = RenderAppearance::unavailable_reason(mode, figure_displayed) {
+        if let Some(reason) = RenderAppearance::unavailable_reason(mode, support) {
             ui.colored_label(egui::Color32::from_rgb(255, 166, 26), reason);
         }
         let kind = match mode.kind() {
@@ -209,7 +226,7 @@ fn appearance_section(
             *appearance = RenderAppearance { mode, ..RenderAppearance::default() };
         }
         // Leyenda: solo de lo que de verdad se está pintando.
-        if appearance.effective_mode(figure_displayed) == mode && mode != ViewMode::Natural {
+        if appearance.effective_mode(support) == mode && mode != ViewMode::Natural {
             ui.separator();
             if mode.needs_figure() {
                 match max_layers {
@@ -230,16 +247,19 @@ fn appearance_section(
     });
 }
 
-/// El aviso de por qué no hay figura. Devuelve lo que pidió el usuario.
-fn failure_ui(ui: &mut egui::Ui, failure: &FigureFailure) -> Option<PanelAction> {
-    let (color, head) = match failure.blame {
-        Blame::Pattern => (egui::Color32::from_rgb(235, 90, 80), "El patrón tiene un error"),
-        Blame::Engine => (egui::Color32::from_rgb(255, 166, 26), "No hemos podido calcularlo"),
-    };
-    ui.colored_label(color, egui::RichText::new(head).strong());
-    ui.label(&failure.summary);
+/// Un aviso con título, resumen y los sitios del patrón. Devuelve lo que pidió el usuario.
+fn notice_ui(
+    ui: &mut egui::Ui,
+    title: &str,
+    tone: Tone,
+    summary: &str,
+    items: &[FailureItem],
+    view_button: bool,
+) -> Option<PanelAction> {
+    ui.colored_label(tone_color(tone), egui::RichText::new(title).strong());
+    ui.label(summary);
     let mut action = None;
-    for item in failure.items.iter().take(MAX_LISTED) {
+    for item in items.iter().take(MAX_LISTED) {
         ui.horizontal_wrapped(|ui| {
             ui.label(format!("• {}", item.text)).on_hover_text(&item.detail);
             if let Some(p) = item.focus_point() {
@@ -252,25 +272,25 @@ fn failure_ui(ui: &mut egui::Ui, failure: &FigureFailure) -> Option<PanelAction>
             }
         });
     }
-    if failure.items.len() > MAX_LISTED {
+    if items.len() > MAX_LISTED {
         ui.weak(format!(
             "… y {} más (todos están marcados en el patrón)",
-            failure.items.len() - MAX_LISTED
+            items.len() - MAX_LISTED
         ));
     }
-    if failure.blame == Blame::Pattern
+    if view_button
         && ui
             .button("Ver en el patrón")
             .on_hover_text("abre el editor con el error marcado")
             .clicked()
     {
-        let first = failure.items.iter().find_map(|i| i.focus_point());
+        let first = items.iter().find_map(|i| i.focus_point());
         action = Some(PanelAction::ViewInPattern(first));
     }
     action
 }
 
-/// En el editor 2D: marca los sitios culpables mientras el patrón siga siendo el que falló.
+/// En el editor 2D: marca los sitios del problema mientras el patrón siga siendo el del aviso.
 pub fn draw_figure_failure_2d(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
@@ -281,20 +301,20 @@ pub fn draw_figure_failure_2d(
     if !mode.0 {
         return;
     }
-    let FigureState::Failed { hash, failure } = &figure.state else {
+    let Some((tone, items)) = marks(&figure) else {
         return;
     };
-    if failure.blame != Blame::Pattern || Some(*hash) != figure.current_hash {
-        return;
-    }
     let size = document.0.paper_size() as f32;
     let lift = Vec3::Y * (size * 0.003);
     let radius = size * 0.012;
     let pulse = 0.65 + 0.35 * (time.elapsed_secs() * 4.0).sin().abs();
     let fade = 0.5 * (1.0 - pulse);
-    let color = Color::srgb(1.0, 0.2 + fade, 0.2 + fade);
+    let color = match tone {
+        Tone::Warning => Color::srgb(1.0, 0.65 + fade * 0.3, 0.1 + fade),
+        _ => Color::srgb(1.0, 0.2 + fade, 0.2 + fade),
+    };
     let at = |p: &[f64; 2]| crate::editor::paper_point_to_render((p[0], p[1])) + lift;
-    for item in &failure.items {
+    for item in items {
         match &item.geom {
             CulpritGeom::Point(p) => {
                 let c = at(p);
@@ -382,5 +402,67 @@ mod tests {
         assert_eq!(world.resource::<EditorFocusRes>().0, Some((0.25, 0.75)));
         assert!(world.resource::<EditorViewRes>().0.is_some(), "la vista se centra");
         assert!(world.resource::<FinalFigureRes>().focus_on_enter.is_none(), "consumido");
+    }
+
+    /// GARANTIZA: cada aviso tiene su título y su tono: el error del dibujo no se confunde con el
+    /// plegado aproximado ni con el cálculo en marcha.
+    #[test]
+    fn each_notice_has_its_own_title_and_tone() {
+        let failure =
+            crate::final_figure::failure_of_planar(&engine::planar::PlanarError::Disconnected);
+        let computing = Notice::Computing { progress: 0.1, phase: None };
+        let approx = Notice::Approximate { summary: "s", items: &[] };
+        assert_eq!(notice_title(&computing), ("Calculando el plegado completo…", Tone::Info));
+        assert_eq!(notice_title(&Notice::PatternError(&failure)).1, Tone::Error);
+        assert_eq!(notice_title(&approx), ("Plegado aproximado", Tone::Warning));
+    }
+
+    /// GARANTIZA: en el patrón 2D solo se marca un problema LOCALIZADO del patrón de ahora: rojo
+    /// si es un error del dibujo, ámbar si es un límite del plegado; nada si no hay sitios, si es
+    /// de otro patrón o si ya hay pista completa.
+    #[test]
+    fn only_current_located_problems_are_marked_in_the_pattern() {
+        use crate::final_figure::{failure_of_planar, Approximation, FigureState, TrackState};
+        use engine::planar::PlanarError;
+        let located = failure_of_planar(&PlanarError::DanglingCrease { x: 0.25, y: 0.5 });
+        let mut figure = FinalFigureRes::default();
+        figure.state = FigureState::Failed { hash: 7, failure: located };
+        figure.current_hash = Some(7);
+        let (tone, items) = marks(&figure).expect("error localizado");
+        assert_eq!((tone, items.len()), (Tone::Error, 1));
+        figure.current_hash = Some(8);
+        assert!(marks(&figure).is_none(), "patron cambiado");
+        figure.current_hash = Some(7);
+        figure.state =
+            FigureState::Failed { hash: 7, failure: failure_of_planar(&PlanarError::Disconnected) };
+        let (_, items) = marks(&figure).expect("hay aviso del patron");
+        assert!(items.iter().all(|i| i.focus_point().is_none()), "sin ubicacion: nada que pintar");
+        let item = FailureItem {
+            text: "t".into(),
+            detail: String::new(),
+            geom: CulpritGeom::Segment([[0.0, 0.0], [1.0, 1.0]]),
+        };
+        let mesh = std::sync::Arc::new(figure_protocol::FigureMesh {
+            thickness: 0.01,
+            points: vec![],
+            nodes: vec![],
+            triangles: vec![],
+            face_flipped: vec![],
+            notes: vec![],
+            stats: Default::default(),
+            bar_strain: None,
+        });
+        figure.state = FigureState::Ready { hash: 7, mesh };
+        figure.track = TrackState::Approximate {
+            hash: 7,
+            why: Approximation { summary: "s".into(), items: vec![item] },
+        };
+        let (tone, items) = marks(&figure).expect("pliegues que no abren");
+        assert_eq!((tone, items.len()), (Tone::Warning, 1));
+        figure.track = TrackState::Approximate {
+            hash: 7,
+            why: Approximation { summary: "s".into(), items: vec![] },
+        };
+        assert!(marks(&figure).is_none(), "sin sitios no hay marca");
     }
 }

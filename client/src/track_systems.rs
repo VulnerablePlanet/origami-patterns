@@ -14,8 +14,10 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use crate::app::{FoldAnimationRes, FoldModelRes, PaperMesh, PhysicsSessionRes, ViewTransitionRes};
+use crate::appearance::RenderAppearance;
+use crate::appearance_render::{side_visibility, FigureSide};
 use crate::editor_ui::EditorModeRes;
-use crate::final_figure::FinalFigureRes;
+use crate::final_figure::{layer_support, FinalFigureRes};
 use crate::fold_model::{build_mesh_buffers, MeshBuffers};
 use crate::track_view::{self, Adoption};
 
@@ -147,7 +149,9 @@ pub fn sync_track_view(
     mut meshes: ResMut<Assets<Mesh>>,
     mut model: ResMut<FoldModelRes>,
     mut figure: ResMut<FinalFigureRes>,
-    mut overlays: Query<&mut Visibility, With<PenetrationOverlay>>,
+    mut overlays: Query<&mut Visibility, (With<PenetrationOverlay>, Without<FigureSide>)>,
+    mut sides: Query<&mut Visibility, (With<FigureSide>, Without<PenetrationOverlay>)>,
+    appearance: Res<RenderAppearance>,
     mut painted: Local<Option<PaintKey>>,
 ) {
     let drives = drives_paper(&figure, mode.0, transition.0.is_settled_3d());
@@ -160,13 +164,29 @@ pub fn sync_track_view(
             model.set_changed();
         }
     }
-    let hide = |overlays: &mut Query<&mut Visibility, With<PenetrationOverlay>>| {
-        for mut visibility in overlays {
-            if *visibility != Visibility::Hidden {
-                *visibility = Visibility::Hidden;
-            }
+    // Modos de capas: la figura certificada sustituye al papel solo con la barra al 100 %.
+    let layers = layer_support(drives, figure.bar);
+    if figure.layers != layers {
+        figure.layers = layers;
+    }
+    let displayed = appearance.mode.needs_figure() && figure.layers_figure().is_some();
+    if figure.displayed != displayed {
+        figure.displayed = displayed;
+    }
+    let (_, own) = side_visibility(displayed, appearance.effective_mode(figure.layers));
+    for mut visibility in &mut sides {
+        if *visibility != own {
+            *visibility = own;
         }
-    };
+    }
+    let hide =
+        |overlays: &mut Query<&mut Visibility, (With<PenetrationOverlay>, Without<FigureSide>)>| {
+            for mut visibility in overlays {
+                if *visibility != Visibility::Hidden {
+                    *visibility = Visibility::Hidden;
+                }
+            }
+        };
     let Some((track, pose)) = figure.complete_track().filter(|_| drives) else {
         hide(&mut overlays);
         if figure.penetrating != 0 {
@@ -336,6 +356,7 @@ mod tests {
         world.insert_resource(paper);
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.insert_resource(RenderAppearance::default());
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
         let mut figure = with_track(7);
         let track = two_frame_track();
@@ -371,5 +392,66 @@ mod tests {
         world.run_system_once(sync_track_view).unwrap();
         assert!(!world.resource::<FinalFigureRes>().drives);
         assert!(world.resource_ref::<FoldModelRes>().is_changed(), "el rigido recupera la malla");
+    }
+
+    /// GARANTIZA, con el sistema real: un modo de capas pinta la figura certificada (y esconde el
+    /// papel) SOLO con la barra al 100 % de una pista completa; a medias, o con un modo que no
+    /// cuenta capas, el papel sigue siendo la malla de la pista.
+    #[test]
+    fn layer_modes_show_the_figure_only_with_the_bar_at_the_end() {
+        use crate::app::{FoldModelRes, PaperMesh, ViewTransitionRes};
+        use crate::appearance::{LayerSupport, ViewMode};
+        use crate::final_figure::FigureState;
+        use crate::fold_model::{FoldModel, MIURA_3X3_JSON};
+        use crate::view_transition::ViewTransition;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let new_mesh = || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let paper = PaperMesh(meshes.add(new_mesh()));
+        world.insert_resource(PenetrationMeshRes(meshes.add(new_mesh())));
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(EditorModeRes(false));
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
+        world.insert_resource(RenderAppearance {
+            mode: ViewMode::LayerDensity,
+            ..Default::default()
+        });
+        let mut figure = with_track(7);
+        figure.state = FigureState::Ready {
+            hash: 7,
+            mesh: Arc::new(figure_protocol::FigureMesh {
+                thickness: 0.01,
+                points: vec![],
+                nodes: vec![],
+                triangles: vec![],
+                face_flipped: vec![],
+                notes: vec![],
+                stats: Default::default(),
+                bar_strain: None,
+            }),
+        };
+        figure.bar = 0.5;
+        world.insert_resource(figure);
+        let side = world.spawn((FigureSide, Visibility::Hidden)).id();
+
+        world.run_system_once(sync_track_view).unwrap();
+        let f = world.resource::<FinalFigureRes>();
+        assert_eq!((f.layers, f.displayed), (LayerSupport::NeedsBarAtEnd, false));
+        assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
+
+        world.resource_mut::<FinalFigureRes>().bar = 1.0;
+        world.run_system_once(sync_track_view).unwrap();
+        let f = world.resource::<FinalFigureRes>();
+        assert_eq!((f.layers, f.displayed), (LayerSupport::Available, true));
+        assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Inherited);
+
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::FrontBack;
+        world.run_system_once(sync_track_view).unwrap();
+        assert!(!world.resource::<FinalFigureRes>().displayed, "ese modo pinta el papel");
+        assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
     }
 }

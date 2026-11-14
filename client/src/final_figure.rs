@@ -1,4 +1,4 @@
-//! La FIGURA FINAL plegada plana, conectada a la app (cambio `estado-plano-con-capas`, F3-C1/C2).
+//! El plegado completo conectado a la app (cambio `estado-plano-con-capas`): la figura final y su pista.
 //!
 //! El motor ya sabe calcular la figura plana certificada (`flat_diagnosis` → `flat_layers` →
 //! `flat_figure`, con el protocolo y el bucle único de `figure-protocol`). Este módulo la
@@ -15,7 +15,8 @@
 //!   dibujo) o, si el motor no pudo con él, que no es culpa de quien dibuja.
 //!
 //! La figura es de SOLO LECTURA: ningún sistema de aquí pide `ResMut` del documento ni de la
-//! sesión (pedirlo la marcaría como modificada). Ver `final_figure_mesh` para el convenio de z.
+//! sesión (pedirlo la marcaría como modificada). La conversión de la pista al visor (y el convenio
+//! de z) vive en `track_view`.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -30,8 +31,8 @@ use figure_protocol::{
     TrackAssembler, TrackRequest, WorkerMsg, PROTOCOL,
 };
 
+use crate::appearance::LayerSupport;
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
-use crate::final_figure_mesh::{figure_buffers, LayerMode};
 use crate::track_view::TrackPose;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -493,19 +494,15 @@ pub fn decide(state: &FigureState, track: &TrackState, doc_hash: u64) -> Step {
     }
 }
 
-/// La malla que hay que PINTAR, o `None`. Invariante I8: sin figura certificada y vigente no hay
-/// malla. Vigente = su huella es la del patrón de ahora; y solo se pinta en la vista 3D.
-pub fn displayed_mesh(
-    state: &FigureState,
-    show: bool,
-    in_editor_2d: bool,
-    doc_hash: u64,
-) -> Option<&Arc<FigureMesh>> {
-    match state {
-        FigureState::Ready { hash, mesh } if show && !in_editor_2d && *hash == doc_hash => {
-            Some(mesh)
-        }
-        _ => None,
+/// Qué modos de capas admite la vista: solo con la pista al mando Y la barra al 100 % (ahí la
+/// malla es la figura certificada y el conteo de capas es válido).
+pub fn layer_support(drives: bool, bar: f64) -> LayerSupport {
+    if !drives {
+        LayerSupport::NeedsCompleteFold
+    } else if crate::track_view::at_end(bar) {
+        LayerSupport::Available
+    } else {
+        LayerSupport::NeedsBarAtEnd
     }
 }
 
@@ -523,12 +520,12 @@ pub struct FinalFigureRes {
     pub state: FigureState,
     /// La pista de plegado que recorre la barra.
     pub track: TrackState,
-    /// ¿Se enseña la figura en lugar del plegado animado? (conmutador del panel).
-    pub show: bool,
-    pub layer_mode: LayerMode,
+    /// Qué modos de capas admite la vista ahora (lo fija `sync_track_view`).
+    pub layers: LayerSupport,
     /// Huella del patrón en el último fotograma (la fija `drive_final_figure`).
     pub current_hash: Option<u64>,
-    /// Lo que pinta ahora el visor (lo fija `sync_final_figure_mesh`; lo lee quien tiene que
+    /// ¿El visor pinta la figura certificada (modo de capas) en lugar del papel? (lo fija
+    /// `sync_track_view`; lo lee quien tiene que
     /// esconder el plegado animado).
     pub displayed: bool,
     /// «Ver en el patrón»: al llegar al 2D, enfocar este punto (consumido por una vez).
@@ -547,7 +544,6 @@ pub struct FinalFigureRes {
     /// El patrón que se pidió (para resolver a geometría los pliegues que no abren).
     request_cp: Option<Arc<CreasePattern>>,
     assembler: TrackAssembler,
-    built_key: Option<(u64, LayerMode)>,
     next_job: u64,
     sender: Sender<WorkerMsg>,
     receiver: Mutex<Receiver<WorkerMsg>>,
@@ -560,10 +556,9 @@ impl Default for FinalFigureRes {
         FinalFigureRes {
             state: FigureState::Idle,
             track: TrackState::Pending,
-            show: SHOW_FIGURE_BY_DEFAULT,
-            layer_mode: LayerMode::default(),
             current_hash: None,
             displayed: false,
+            layers: LayerSupport::default(),
             focus_on_enter: None,
             bar: 0.0,
             adopted: None,
@@ -572,7 +567,6 @@ impl Default for FinalFigureRes {
             cache: None,
             request_cp: None,
             assembler: TrackAssembler::new(),
-            built_key: None,
             next_job: 0,
             sender,
             receiver: Mutex::new(receiver),
@@ -580,11 +574,6 @@ impl Default for FinalFigureRes {
         }
     }
 }
-
-/// ¿La vista 3D enseña la figura final por defecto? NO: la barra de plegado de siempre es lo que
-/// se ve; la figura es OPCIONAL y se enciende con «Ver la figura final». Aunque se encienda, si no
-/// hay figura vigente, o mientras calcula, se ve el plegado de siempre.
-pub const SHOW_FIGURE_BY_DEFAULT: bool = false;
 
 impl Drop for FinalFigureRes {
     fn drop(&mut self) {
@@ -611,6 +600,20 @@ impl FinalFigureRes {
         match (&self.state, &self.track) {
             (FigureState::Computing { job, .. }, _) => Some(*job),
             (_, TrackState::Computing { job, .. }) => Some(*job),
+            _ => None,
+        }
+    }
+
+    /// La figura certificada (con la pose que la lleva al visor) que pintan los modos de capas:
+    /// solo con soporte disponible y la figura vigente del patrón de ahora.
+    pub fn layers_figure(&self) -> Option<(&Arc<FigureMesh>, &TrackPose)> {
+        let (_, pose) = self.complete_track()?;
+        match &self.state {
+            FigureState::Ready { hash, mesh }
+                if self.layers == LayerSupport::Available && Some(*hash) == self.current_hash =>
+            {
+                Some((mesh, pose))
+            }
             _ => None,
         }
     }
@@ -839,90 +842,6 @@ pub fn poll_final_figure(mut figure: ResMut<FinalFigureRes>) {
     figure.poll();
 }
 
-/// La entidad que pinta la figura final.
-#[derive(Component)]
-pub struct FinalFigureSurface;
-
-/// Malla de la entidad [`FinalFigureSurface`].
-#[derive(Resource)]
-pub struct FinalFigureMeshRes(pub Handle<Mesh>);
-
-/// Arranque: la entidad (oculta) y su material (color de papel × color por vértice).
-pub fn setup_final_figure(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    use bevy::asset::RenderAssetUsages;
-    use bevy::mesh::PrimitiveTopology;
-    let handle =
-        meshes.add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
-    commands.spawn((
-        FinalFigureSurface,
-        Mesh3d(handle.clone()),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color: Color::srgb(0.93, 0.91, 0.86),
-            perceptual_roughness: 0.9,
-            cull_mode: None,
-            double_sided: true,
-            ..default()
-        })),
-        Visibility::Hidden,
-    ));
-    commands.insert_resource(FinalFigureMeshRes(handle));
-}
-
-/// Sistema: vuelca la figura vigente a la malla y la enseña; si no hay, la esconde y no deja
-/// malla (I8). Solo reconstruye los buffers cuando cambia la figura o el modo de capas.
-pub fn sync_final_figure_mesh(
-    mode: Res<EditorModeRes>,
-    mesh_res: Res<FinalFigureMeshRes>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut figure: ResMut<FinalFigureRes>,
-    appearance: Res<crate::appearance::RenderAppearance>,
-    mut surfaces: Query<&mut Visibility, With<FinalFigureSurface>>,
-    mut sides: Query<
-        &mut Visibility,
-        (With<crate::appearance_render::FigureSide>, Without<FinalFigureSurface>),
-    >,
-) {
-    let hash = figure.current_hash.unwrap_or(0);
-    let shown = displayed_mesh(&figure.state, figure.show, mode.0, hash).cloned();
-    let displayed = shown.is_some();
-    if figure.displayed != displayed {
-        figure.displayed = displayed;
-    }
-    let (natural, own) =
-        crate::appearance_render::side_visibility(displayed, appearance.effective_mode(displayed));
-    for mut visibility in &mut surfaces {
-        if *visibility != natural {
-            *visibility = natural;
-        }
-    }
-    for mut visibility in &mut sides {
-        if *visibility != own {
-            *visibility = own;
-        }
-    }
-    let Some(mesh) = shown else {
-        figure.built_key = None;
-        return;
-    };
-    let key = (hash, figure.layer_mode);
-    if figure.built_key == Some(key) {
-        return;
-    }
-    let buffers = figure_buffers(&mesh, figure.layer_mode);
-    if let Some(target) = meshes.get_mut(&mesh_res.0) {
-        use bevy::mesh::Indices;
-        target.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
-        target.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
-        target.insert_attribute(Mesh::ATTRIBUTE_COLOR, buffers.colors);
-        target.insert_indices(Indices::U32(buffers.indices));
-        figure.built_key = Some(key);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,81 +1031,37 @@ mod tests {
     }
 
     /// GARANTIZA (I8): sin figura vigente no hay malla; con ella, solo en 3D y con el conmutador.
+    /// GARANTIZA: los modos de capas piden la pista al mando Y la barra al 100 %, y dicen cuál
+    /// de las dos cosas falta.
     #[test]
-    fn a_mesh_is_displayed_only_for_a_current_figure_in_3d() {
-        let state = ready(7);
-        assert!(displayed_mesh(&state, true, false, 7).is_some());
-        assert!(displayed_mesh(&state, true, false, 8).is_none(), "patron cambiado: obsoleta");
-        assert!(displayed_mesh(&state, true, true, 7).is_none(), "en el editor 2D no se pinta");
-        assert!(displayed_mesh(&state, false, false, 7).is_none(), "conmutador apagado");
-        assert!(displayed_mesh(&FigureState::Idle, true, false, 0).is_none());
-        let failed = FigureState::Failed { hash: 7, failure: failure_of_crash("x") };
-        assert!(displayed_mesh(&failed, true, false, 7).is_none());
-        let computing = FigureState::Computing { job: 1, hash: 7, phase: None, units: 0 };
-        assert!(displayed_mesh(&computing, true, false, 7).is_none());
+    fn layer_support_needs_a_complete_fold_and_the_bar_at_the_end() {
+        assert_eq!(layer_support(false, 1.0), LayerSupport::NeedsCompleteFold);
+        assert_eq!(layer_support(true, 0.99), LayerSupport::NeedsBarAtEnd);
+        assert_eq!(layer_support(true, 0.0), LayerSupport::NeedsBarAtEnd);
+        assert_eq!(layer_support(true, 1.0), LayerSupport::Available);
     }
 
-    fn tiny_ready(hash: u64) -> FigureState {
-        let mesh = figure_protocol::FigureMesh {
-            thickness: 0.01,
-            points: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
-            nodes: vec![[0, 0], [1, 0], [2, 0]],
-            triangles: vec![[0, 0, 1, 2]],
-            face_flipped: vec![false],
-            notes: vec![],
-            stats: figure_protocol::MeshStats::default(),
-            bar_strain: None,
-        };
-        FigureState::Ready { hash, mesh: Arc::new(mesh) }
-    }
-
-    /// GARANTIZA: la barra de plegado de siempre es lo que se ve por defecto. Una figura vigente
-    /// NO sustituye al plegado animado (ni lo oculta) hasta que el usuario enciende el conmutador,
-    /// y al apagarlo todo vuelve al estado anterior.
+    /// GARANTIZA: los modos de capas pintan la figura certificada solo con el soporte disponible
+    /// y la figura vigente del patrón de ahora.
     #[test]
-    fn a_current_figure_does_not_replace_the_animated_fold_until_toggled_on() {
-        use crate::app::PaperSurface;
-        use crate::editor_ui::editor_visibility;
-        use bevy::ecs::system::RunSystemOnce;
-        use bevy::mesh::PrimitiveTopology;
-
-        let mut world = World::new();
-        world.insert_resource(crate::appearance::RenderAppearance::default());
-        world.insert_resource(EditorModeRes(false));
-        let mut meshes = Assets::<Mesh>::default();
-        let handle = meshes.add(Mesh::new(
-            PrimitiveTopology::TriangleList,
-            bevy::asset::RenderAssetUsages::default(),
-        ));
-        world.insert_resource(meshes);
-        world.insert_resource(FinalFigureMeshRes(handle));
+    fn the_layers_figure_exists_only_when_supported_and_current() {
         let mut res = FinalFigureRes::default();
-        res.state = tiny_ready(7);
-        res.current_hash = Some(7);
-        world.insert_resource(res);
-        let surface = world.spawn((FinalFigureSurface, Visibility::Hidden)).id();
-        let paper = world.spawn((PaperSurface, Visibility::Inherited)).id();
-
-        let step = |world: &mut World| {
-            world.run_system_once(sync_final_figure_mesh).unwrap();
-            world.run_system_once(editor_visibility).unwrap();
+        res.state = ready(7);
+        res.track = TrackState::Complete {
+            hash: 7,
+            track: Arc::new(one_frame_track()),
+            pose: TrackPose::of(&one_frame_track()).unwrap(),
         };
-        step(&mut world);
-        assert!(!world.resource::<FinalFigureRes>().displayed, "apagada por defecto");
-        assert_eq!(*world.get::<Visibility>(paper).unwrap(), Visibility::Inherited);
-        assert_eq!(*world.get::<Visibility>(surface).unwrap(), Visibility::Hidden);
-
-        world.resource_mut::<FinalFigureRes>().show = true;
-        step(&mut world);
-        assert!(world.resource::<FinalFigureRes>().displayed);
-        assert_eq!(*world.get::<Visibility>(paper).unwrap(), Visibility::Hidden);
-        assert_eq!(*world.get::<Visibility>(surface).unwrap(), Visibility::Inherited);
-
-        world.resource_mut::<FinalFigureRes>().show = false;
-        step(&mut world);
-        assert!(!world.resource::<FinalFigureRes>().displayed);
-        assert_eq!(*world.get::<Visibility>(paper).unwrap(), Visibility::Inherited);
-        assert_eq!(*world.get::<Visibility>(surface).unwrap(), Visibility::Hidden);
+        res.current_hash = Some(7);
+        res.layers = LayerSupport::Available;
+        assert!(res.layers_figure().is_some());
+        res.layers = LayerSupport::NeedsBarAtEnd;
+        assert!(res.layers_figure().is_none(), "barra a medias");
+        res.layers = LayerSupport::Available;
+        res.state = ready(6);
+        assert!(res.layers_figure().is_none(), "figura de otro patron");
+        res.state = FigureState::Idle;
+        assert!(res.layers_figure().is_none(), "sin figura");
     }
 
     // ------------------------------------------------------------ el canal y el backend

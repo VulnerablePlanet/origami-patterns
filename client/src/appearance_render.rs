@@ -1,7 +1,7 @@
 //! Sistemas de Bevy que pintan la apariencia del 3D (cambio `color-y-sombreado-3d`). Adaptadores
 //! finos sobre [`crate::appearance`], que es donde está la lógica pura y probada.
 //!
-//! Cada superficie (el papel animado y la figura final) tiene DOS entidades «de lado», cada una
+//! Cada superficie (el papel animado y la figura final de los modos de capas) tiene DOS entidades «de lado», cada una
 //! con su malla, un material SIN iluminación y color por vértice: una con culling `Back` (enseña
 //! el lado de la normal) y otra con culling `Front` (el opuesto). La GPU elige qué lado ve la
 //! cámara, así que el color depende de la orientación real y no del índice de la cara, y sirve
@@ -22,7 +22,7 @@ use crate::appearance::{
     figure_side_buffers, paper_side_buffers, RenderAppearance, SideBuffers, ViewMode,
 };
 use crate::editor_ui::EditorModeRes;
-use crate::final_figure::{displayed_mesh, FinalFigureRes};
+use crate::final_figure::FinalFigureRes;
 
 /// Marca de las dos entidades de lado del papel animado.
 #[derive(Component)]
@@ -46,7 +46,7 @@ pub struct AppearanceStatus {
     /// Máximo de capas por región de la figura mostrada (`None` si no hay figura a la vista).
     pub max_layers: Option<u32>,
     paper_key: Option<(ViewMode, RenderAppearance, Vec<[f32; 3]>)>,
-    figure_key: Option<(u64, crate::final_figure_mesh::LayerMode, ViewMode, RenderAppearance)>,
+    figure_key: Option<(u64, ViewMode, RenderAppearance)>,
 }
 
 fn empty_mesh() -> Mesh {
@@ -114,7 +114,7 @@ pub fn sync_paper_appearance(
     mut status: ResMut<AppearanceStatus>,
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
-    let mode = appearance.effective_mode(figure.displayed);
+    let mode = appearance.effective_mode(figure.layers);
     if mode == ViewMode::Natural || editor.0 || figure.displayed {
         status.paper_key = None;
         return;
@@ -146,20 +146,20 @@ pub fn sync_figure_appearance(
     mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let hash = figure.current_hash.unwrap_or(0);
-    let Some(mesh) = displayed_mesh(&figure.state, figure.show, editor.0, hash) else {
+    // Solo los modos que cuentan capas pintan la figura; los demás pintan la malla del papel.
+    let painted = appearance.mode.needs_figure() && !editor.0;
+    let Some((mesh, pose)) = figure.layers_figure().filter(|_| painted) else {
         status.max_layers = None;
         status.figure_key = None;
         return;
     };
-    let mode = appearance.effective_mode(true);
-    let key = (hash, figure.layer_mode, mode, appearance.clone());
+    let mode = appearance.effective_mode(figure.layers);
+    let key = (hash, mode, appearance.clone());
     if status.figure_key.as_ref() == Some(&key) {
         return;
     }
-    let (buffers, max_layers) = figure_side_buffers(mesh, figure.layer_mode, &appearance, mode);
-    if mode != ViewMode::Natural {
-        write_side_meshes(&mut meshes, &handles.figure, &buffers);
-    }
+    let (buffers, max_layers) = figure_side_buffers(mesh, pose, &appearance, mode);
+    write_side_meshes(&mut meshes, &handles.figure, &buffers);
     status.max_layers = Some(max_layers);
     status.figure_key = Some(key);
 }
@@ -172,7 +172,7 @@ pub fn apply_tonemapping(
     editor: Res<EditorModeRes>,
     mut cameras: Query<&mut Tonemapping, With<Camera3d>>,
 ) {
-    let own = !editor.0 && appearance.effective_mode(figure.displayed) != ViewMode::Natural;
+    let own = !editor.0 && appearance.effective_mode(figure.layers) != ViewMode::Natural;
     let target = if own { Tonemapping::None } else { Tonemapping::TonyMcMapface };
     for mut tonemapping in &mut cameras {
         if *tonemapping != target {

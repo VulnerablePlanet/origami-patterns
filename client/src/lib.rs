@@ -46,7 +46,6 @@ pub mod editor_view;
 pub mod file_drop;
 pub mod file_io;
 pub mod final_figure;
-pub mod final_figure_mesh;
 pub mod final_figure_ui;
 #[cfg(target_arch = "wasm32")]
 pub mod final_figure_web;
