@@ -410,8 +410,48 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         // de las caras conservaba el mapa, se invertía la etiqueta: en el estrechado x4 y en el
         // colapso «resto» eran caras que SÍ se mueven). MOVE_MAJ=1 restaura lo anterior.
         let nsame = same.iter().filter(|b| **b).count();
-        let maj = std::env::var("MOVE_MAJ").is_ok();
-        same.iter().map(|&s| if !maj || 2 * nsame >= same.len() { !s } else { s }).collect()
+        if std::env::var("MOVE_MAJ").is_ok() {
+            same.iter().map(|&s| if 2 * nsame >= same.len() { !s } else { s }).collect()
+        } else {
+            // las caras se agrupan por su movimiento RELATIVO C_f = lo_f ∘ hi_f⁻¹; el grupo de
+            // más área es lo QUIETO. Si su C no es la identidad (el marco del hito ancla una cara
+            // que se mueve), x_lo se re-expresa en el marco de lo quieto: C⁻¹ en el plano y, si C
+            // invierte (det < 0), z -> c − z (giro de π alrededor de la recta: movimiento propio)
+            let nf = ctx.cpc.faces.len();
+            let cs: Vec<Aff> = (0..nf).map(|f| lo.st.maps[f].compose(&hi.st.maps[f].inverse())).collect();
+            let q = |v: f64| (v * 1e6).round() as i64;
+            let key = |a: &Aff| [q(a.m[0][0]), q(a.m[0][1]), q(a.m[1][0]), q(a.m[1][1]), q(a.t[0] / ctx.d), q(a.t[1] / ctx.d)];
+            let mut groups: std::collections::BTreeMap<[i64; 6], (f64, Vec<usize>)> = Default::default();
+            for f in 0..nf {
+                let e = groups.entry(key(&cs[f])).or_insert((0.0, Vec::new()));
+                e.0 += face_area(&ctx.cpc, f);
+                e.1.push(f);
+            }
+            let (_, (_, gf)) = groups.iter().max_by(|a, b| a.1 .0.total_cmp(&b.1 .0)).unwrap();
+            let mv: Vec<bool> = (0..nf).map(|f| !gf.contains(&f)).collect();
+            let c = cs[gf[0]];
+            let ident = key(&c) == key(&Aff { m: [[1.0, 0.0], [0.0, 1.0]], t: [0.0, 0.0] });
+            if !ident {
+                let ci = c.inverse();
+                let mut gn = vec![true; mesh.paper.len()];
+                for (t, tri) in mesh.tris.iter().enumerate() {
+                    if mv[mesh.tri_face[t]] {
+                        for &v in tri {
+                            gn[v] = false;
+                        }
+                    }
+                }
+                let flip = c.det() < 0.0;
+                let sel: Vec<usize> = (0..gn.len()).filter(|&i| gn[i]).collect();
+                let cz = sel.iter().map(|&i| mesh.x_hi[i].z + mesh.x_lo[i].z).sum::<f64>() / sel.len().max(1) as f64;
+                for x in mesh.x_lo.iter_mut() {
+                    let pp = ci.apply(nalgebra::Point2::new(x.x * ctx.d, x.y * ctx.d));
+                    *x = tramo::V3::new(pp.x / ctx.d, pp.y / ctx.d, if flip { cz - x.z } else { x.z });
+                }
+                println!("   {label}: lo quieto ({} caras de {nf}) se mueve en el marco del hito (det {:+.0}): x_lo re-expresado en su marco", gf.len(), c.det());
+            }
+            mv
+        }
     };
     // HOLGURA (OPEN=fracción): los pliegues plegados en los dos hitos que tocan una cara que se
     // solapa con el grupo se abren un poco en vuelo (bump sin(πs)) y se vuelven a cerrar
@@ -509,7 +549,8 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
             println!("   {label}: PIN_HINGE: {nh} nodos de bisagra atados");
         }
         for (t, tri) in mesh.tris.iter().enumerate() {
-            if ring[mesh.tri_face[t]] <= rmax {
+            let r = ring[mesh.tri_face[t]];
+            if r >= 1 && r <= rmax {
                 for &v in tri {
                     pin[v] = false;
                 }
@@ -566,6 +607,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let (mut frz_peak, mut frz_sum, mut frz_frames) = (0usize, 0usize, 0usize);
     let mut qcls = [0usize; 4];
     let mut rrr = [0usize; 3];
+    let mut cutl: [Vec<f64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut qcls_cache: std::collections::HashMap<(usize, usize), usize> = Default::default();
     let (mut rr_peak, mut mr_peak, mut mm_peak) = (0usize, 0usize, 0usize);
     let (mut rr_frames, mut mr_frames) = (0usize, 0usize);
@@ -611,6 +653,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
             let c = if xa && xb { 0 } else if xa || xb { 1 } else { 2 };
             cls[c] += 1;
             fc[c] += 1;
+            cutl[c].push(cross_depth(&mesh, &f.x, a, b) / tau);
             if c == 2 {
                 let rm = ring[mesh.tri_face[a]].min(ring[mesh.tri_face[b]]);
                 rrr[(rm.max(1) - 1).min(2)] += 1;
@@ -732,6 +775,28 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         bytes / 1024
     );
     let qq_tot = qcls.iter().sum::<usize>().max(1) as f64;
+    // largo del corte (en τ) de los pares profundos por clase: percentiles y cuántos pares·fot.
+    // pasarían cada umbral
+    let cut_desc = |v: &mut Vec<f64>| -> String {
+        if v.is_empty() {
+            return "—".into();
+        }
+        v.sort_by(|a, b| a.total_cmp(b));
+        let pc = |p: f64| v[((v.len() as f64 * p) as usize).min(v.len() - 1)];
+        let over = |t: f64| v.iter().filter(|&&x| x > t).count();
+        format!(
+            "p50 {:.1} p90 {:.1} p99 {:.1} máx {:.0}; >2τ {} >5τ {} >10τ {} >50τ {}",
+            pc(0.5),
+            pc(0.9),
+            pc(0.99),
+            v[v.len() - 1],
+            over(2.0),
+            over(5.0),
+            over(10.0),
+            over(50.0)
+        )
+    };
+    let cuts = format!("CORTE/τ mm [{}] | mr [{}] | rr [{}]", cut_desc(&mut cutl[0]), cut_desc(&mut cutl[1]), cut_desc(&mut cutl[2]));
     let line = format!(
         "{line}\n   T1f {label}: PROFUNDO por clase: resto-resto pico {rr_peak} ({:.1}% fot.) | móvil-resto pico {mr_peak} ({:.1}% fot.) | móvil-móvil pico {mm_peak}; integral rr {} mr {} mm {}; pares rr según sus huecos en los hitos: invierten {:.1}% | se tocan (<τ) {:.1}% | separados ≥τ {:.1}% | sin solape {:.1}%; rr por anillo mínimo del par (1 = solapa que toca al grupo) 1: {} 2: {} ≥3: {}; desvío de lo quieto respecto de la interpolación lineal: crudo {:.1} τ, alineado {:.1} τ (z {:.1} τ); rr con lo quieto CONGELADO en la interpolación: pico {frz_peak}, integral {frz_sum}, {:.1}% fot.{}",
         100.0 * rr_frames as f64 / n as f64,
@@ -752,6 +817,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         100.0 * frz_frames as f64 / n as f64,
         if p.pin_k > 0.0 { format!(" [PIN k={:e} {}]", p.pin_k, if p.pin_lin { "lineal" } else { "s^4" }) } else { String::new() }
     );
+    let line = format!("{line}\n   T1f {label}: {cuts}");
     TramoOut { label: label.into(), mesh, frames, pen, line, ok }
 }
 
