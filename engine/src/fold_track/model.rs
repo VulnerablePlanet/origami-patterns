@@ -42,6 +42,20 @@ pub(crate) struct Params {
     pub stepcap: f64,
     /// Amortiguamiento inicial de Marquardt.
     pub mu: f64,
+    /// Largo mínimo con que se calcula la rigidez `kb/L` de una barra (en la pista de una etapa
+    /// 1e-6; en los tramos por etapas 1e-3: las astillas no dominan el Hessiano).
+    pub lfloor: f64,
+    /// Los triángulos de área de papel menor que esto no llevan membrana (0 = todos la llevan).
+    pub area_floor: f64,
+}
+
+impl Params {
+    /// Constantes de un TRAMO por etapas (medidas en el spike `plegado-por-etapas`): gradiente
+    /// admitido 1e-6 (da el mismo empalme que 1e-7, ≤ 0,008 %·D, con 2,5x menos pasos), barras
+    /// con rigidez fijada a partir de 1e-3·D y sin membrana en las agujas de área < 1e-7.
+    pub fn staged() -> Params {
+        Params { gtol: 1e-6, lfloor: 1e-3, area_floor: 1e-7, ..Params::default() }
+    }
 }
 
 impl Default for Params {
@@ -59,6 +73,8 @@ impl Default for Params {
             gtol: 1e-9,
             stepcap: 0.01,
             mu: 1e-8,
+            lfloor: 1e-6,
+            area_floor: 0.0,
         }
     }
 }
@@ -70,8 +86,8 @@ pub(crate) fn cross2(a: Point2<f64>, b: Point2<f64>, c: Point2<f64>) -> f64 {
 pub(crate) struct Model {
     pub mesh: Arc<SimMesh>,
     pub p: Params,
-    /// Área en el papel y en la figura por triángulo.
-    area: Vec<(f64, f64)>,
+    /// Área en el papel, en la figura y en el estado menos plegado por triángulo.
+    area: Vec<(f64, f64, f64)>,
 }
 
 pub(crate) struct Eval {
@@ -92,7 +108,11 @@ impl Model {
                     * (mesh.fig[t[1]] - mesh.fig[t[0]])
                         .cross(&(mesh.fig[t[2]] - mesh.fig[t[0]]))
                         .norm();
-                (ap, af)
+                let al = match &mesh.lo {
+                    Some(lo) => 0.5 * (lo[t[1]] - lo[t[0]]).cross(&(lo[t[2]] - lo[t[0]])).norm(),
+                    None => ap,
+                };
+                (ap, af, al)
             })
             .collect();
         Model { mesh, p, area }
@@ -116,14 +136,14 @@ impl Model {
         adj
     }
 
-    fn rest(&self, t: f64, lp: f64, lf: f64) -> f64 {
-        lp + t.max(0.0).powf(self.p.power) * (lf - lp)
+    fn rest(&self, t: f64, ll: f64, lf: f64) -> f64 {
+        ll + t.max(0.0).powf(self.p.power) * (lf - ll)
     }
 
     pub fn target(&self, h: &Hinge, t: f64) -> f64 {
         match h.kind {
-            HKind::Crease(_) => t * h.theta_fig,
-            HKind::Flat => t.max(0.0).powf(self.p.power) * h.theta_fig,
+            HKind::Crease(_) => h.theta_lo + t * (h.theta_fig - h.theta_lo),
+            HKind::Flat => h.theta_lo + t.max(0.0).powf(self.p.power) * (h.theta_fig - h.theta_lo),
         }
     }
 
@@ -151,13 +171,13 @@ impl Model {
         }
         for ed in &mesh.edges {
             let (a, b) = (ed.a, ed.b);
-            let lr = self.rest(t, ed.lp, ed.lf);
+            let lr = self.rest(t, ed.ll, ed.lf);
             let dv = x[b] - x[a];
             let l = dv.norm();
             if l < 1e-300 {
                 continue;
             }
-            let k = self.p.kb / ed.lp.max(1e-6);
+            let k = self.p.kb / ed.lp.max(self.p.lfloor);
             let n = dv / l;
             e += 0.5 * k * (l - lr) * (l - lr);
             let f = k * (l - lr);
@@ -175,8 +195,13 @@ impl Model {
         if self.p.ka > 0.0 {
             // membrana: área de cada triángulo (impide el colapso de triángulos alargados)
             for (ti, tr) in mesh.tris.iter().enumerate() {
-                let (ap, af) = self.area[ti];
-                let a0 = ap + t.max(0.0).powf(self.p.power) * (af - ap);
+                let (ap, af, al) = self.area[ti];
+                // las agujas de área casi nula no llevan membrana (la rigidez ka/A explota); sus
+                // aristas siguen con barras
+                if ap < self.p.area_floor {
+                    continue;
+                }
+                let a0 = al + t.max(0.0).powf(self.p.power) * (af - al);
                 let (xi, xj, xk) = (x[tr[0]], x[tr[1]], x[tr[2]]);
                 let c = (xj - xi).cross(&(xk - xi));
                 let cn = c.norm();
@@ -211,7 +236,10 @@ impl Model {
             let Some((t0, gr)) = dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]) else { continue };
             let tt = unwrap(t0, cur[hi]);
             th[hi] = tt;
-            let w = self.kh(h);
+            let w = self.kh(h) * h.wgt;
+            if w == 0.0 {
+                continue;
+            }
             let r = tt - self.target(h, t);
             e += 0.5 * w * r * r;
             let ids = [h.c, h.d, h.a, h.b];

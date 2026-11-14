@@ -1,0 +1,355 @@
+//! Pista por etapas (`FoldTrackJob::with_layers`): Miura y waterbomb siguen dando la pista de
+//! UNA etapa; la grulla, que una etapa no puede, sale por etapas entre estados planos.
+//!
+//! La grulla completa tarda minutos: su prueba es `#[ignore]` con la medida documentada. El CI
+//! cubre el modo por etapas con Miura y waterbomb 3 forzados (`StageMode::Always`, ~1 s) y la
+//! política de la grulla con un tope pequeño.
+
+use editor_core::generators;
+use engine::cp::CreasePattern;
+use engine::flat_figure::{
+    FinalFigure, FinalFigureJob, FinalFigureOutcome, FinalFigureParams, FinalStatus,
+};
+use engine::fold_track::{
+    FoldTrack, FoldTrackJob, FoldTrackParams, OperationKind, StageFailKind, StageMode, TrackLimit,
+    TrackStatus, TrackStep, CONTINUITY_MAX, FLAT_RMS_MAX,
+};
+use std::time::Instant;
+
+fn miura_4x4() -> CreasePattern {
+    generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap().to_crease_pattern().unwrap()
+}
+
+fn waterbomb(n: usize) -> CreasePattern {
+    generators::waterbomb(n, 1.0).unwrap().to_crease_pattern().unwrap()
+}
+
+fn crane() -> CreasePattern {
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/crane.fold"))
+            .unwrap();
+    formats::fold::from_fold(&text).unwrap().cp
+}
+
+fn figure_of(cp: &CreasePattern) -> (CreasePattern, FinalFigure) {
+    let mut job = FinalFigureJob::new(cp, FinalFigureParams::default());
+    while let FinalStatus::Running { .. } = job.step(u64::MAX) {}
+    let convex = job.convex_input().expect("convexificable").clone();
+    match job.into_outcome().unwrap() {
+        FinalFigureOutcome::Figure(f) => (convex, *f),
+        other => {
+            panic!("sin figura: {:?}", format!("{other:?}").chars().take(200).collect::<String>())
+        }
+    }
+}
+
+fn run_with(
+    cp: &CreasePattern,
+    fig: &FinalFigure,
+    params: FoldTrackParams,
+    chunk: u64,
+) -> (FoldTrack, f64) {
+    let t0 = Instant::now();
+    let mut job = FoldTrackJob::with_layers(cp, fig, params);
+    while let TrackStep::Running { .. } = job.step(chunk) {}
+    (job.into_outcome().unwrap(), t0.elapsed().as_secs_f64())
+}
+
+fn always() -> FoldTrackParams {
+    FoldTrackParams { staged: StageMode::Always, ..FoldTrackParams::default() }
+}
+
+#[test]
+#[ignore = "medida"]
+fn medida_etapas() {
+    for (name, cp) in
+        [("miura_4x4", miura_4x4()), ("waterbomb_3", waterbomb(3)), ("crane", crane())]
+    {
+        let (convex, fig) = figure_of(&cp);
+        let (track, secs) = run_with(&convex, &fig, FoldTrackParams::default(), 64);
+        println!("== {name}: pista {secs:.2}s\n   {:?}\n   {:?}", track.status, track.metrics);
+    }
+}
+
+/// Lo que toda pista por etapas COMPLETA promete.
+fn assert_staged_complete(name: &str, track: &FoldTrack, fig: &FinalFigure) {
+    let m = &track.metrics;
+    assert_eq!(track.status, TrackStatus::Complete, "{name}: {:?} {m:?}", track.status);
+    assert!(m.stages >= 1 && m.milestones.len() == m.stages as usize + 1, "{name}: {m:?}");
+    assert!(m.pen_measured && m.pen_end == 0, "{name}");
+    assert!(m.rms_flat <= FLAT_RMS_MAX / 2.0, "{name}: rms_flat {:e}", m.rms_flat);
+    assert!(m.disp_max <= CONTINUITY_MAX, "{name}: salto {:e}", m.disp_max);
+    // empalmes entre etapas y estirado propio del movimiento
+    assert!(m.seam_max < 2e-3, "{name}: empalme {:e}", m.seam_max);
+    assert!(
+        m.strain_motion_p99_max < 5e-3,
+        "{name}: estirado propio {:e}",
+        m.strain_motion_p99_max
+    );
+    assert!(m.failure.is_none());
+    // arco monotono de 0 a 1 y t de 0 a 1
+    assert_eq!(track.arc[0], 0.0);
+    assert!((track.arc.last().unwrap() - 1.0).abs() < 1e-6);
+    assert!(track.arc.windows(2).all(|w| w[0] <= w[1]));
+    assert_eq!(track.fold_t[0], 0.0);
+    assert_eq!(*track.fold_t.last().unwrap(), 1.0);
+    assert!(track.fold_t.windows(2).all(|w| w[0] <= w[1]), "{name}: t no monotono");
+    assert_eq!(track.frames.len(), track.frame_count() * 3 * track.node_count());
+    // el ultimo fotograma es la figura certificada: cada nodo cae sobre un punto de la figura
+    let last = track.frame(track.frame_count() - 1);
+    let pos = fig.figure.positions_3d();
+    let d = track.diagonal;
+    let mut worst = 0.0f64;
+    for i in 0..track.node_count() {
+        let q = [f64::from(last[3 * i]), f64::from(last[3 * i + 1]), f64::from(last[3 * i + 2])];
+        let best = pos
+            .iter()
+            .map(|c| ((c.x - q[0]).powi(2) + (c.y - q[1]).powi(2) + (c.z - q[2]).powi(2)).sqrt())
+            .fold(f64::MAX, f64::min);
+        worst = worst.max(best);
+    }
+    assert!(worst < 1e-6 * d, "{name}: la figura se aleja {worst:e}");
+    // hitos: fotograma y posicion de la barra crecientes, el primero el papel y el ultimo la figura
+    let ms = &m.milestones;
+    assert_eq!((ms[0].frame, ms[0].u, ms[0].folded, ms[0].op), (0, 0.0, 0, None), "{name}");
+    let l = ms.last().unwrap();
+    assert_eq!((l.frame as usize, l.u), (track.frame_count() - 1, 1.0), "{name}");
+    assert!(ms.windows(2).all(|w| w[0].frame < w[1].frame && w[0].u < w[1].u), "{name}: {ms:?}");
+    assert!(ms.windows(2).all(|w| w[0].folded < w[1].folded), "{name}");
+    assert!(ms[1..].iter().all(|h| h.op.is_some() && !h.creases.is_empty()), "{name}");
+    assert_eq!(m.stage_units.len(), m.stages as usize);
+}
+
+/// Sin regresion: con las etapas ACTIVADAS (la politica por defecto) Miura y waterbomb 3 salen en
+/// UNA etapa, con la MISMA pista que sin capas (bit a bit) y sin hitos.
+#[test]
+fn miura_y_waterbomb_siguen_dando_la_pista_de_una_etapa() {
+    for (name, cp) in [("miura_4x4", miura_4x4()), ("waterbomb_3", waterbomb(3))] {
+        let (convex, fig) = figure_of(&cp);
+        let (auto, _) = run_with(&convex, &fig, FoldTrackParams::default(), 64);
+        let (off, _) = run_with(
+            &convex,
+            &fig,
+            FoldTrackParams { staged: StageMode::Off, ..FoldTrackParams::default() },
+            64,
+        );
+        assert_eq!(auto, off, "{name}");
+        assert_eq!(auto.status, TrackStatus::Complete, "{name}");
+        assert_eq!(auto.metrics.stages, 0);
+        assert!(auto.metrics.milestones.is_empty());
+        let mut plain = FoldTrackJob::new(&convex, &fig.figure, FoldTrackParams::default());
+        while let TrackStep::Running { .. } = plain.step(64) {}
+        assert_eq!(auto, plain.into_outcome().unwrap(), "{name}: ni los bytes cambian");
+    }
+}
+
+#[test]
+fn la_pista_por_etapas_no_depende_del_troceo_y_los_pasos_son_acotados() {
+    let (convex, fig) = miura_tres_etapas();
+    let (a, b, c) = (
+        run_with(&convex, &fig, always(), 1).0,
+        run_with(&convex, &fig, always(), 64).0,
+        run_with(&convex, &fig, always(), u64::MAX).0,
+    );
+    assert_eq!(a, b);
+    assert_eq!(b, c);
+    // cada paso avanza y cancelar es soltar el job
+    let mut job = FoldTrackJob::with_layers(&convex, &fig, always());
+    let mut last = 0;
+    let mut seen_stage = false;
+    for _ in 0..60 {
+        match job.step(1) {
+            TrackStep::Running { units_done, fold_t, .. } => {
+                assert!(units_done > last);
+                assert!((0.0..=1.0).contains(&fold_t));
+                last = units_done;
+                seen_stage |= job.stage_progress().is_some();
+            }
+            TrackStep::Done => break,
+        }
+    }
+    assert!(seen_stage, "nunca informo de la etapa");
+    drop(job);
+}
+
+/// Un tope pequeño para los HITOS: sin cadena no hay etapas, y el aviso dice que pliegues quedaron
+/// sin explicar (indices del patron convexificado).
+#[test]
+fn una_cadena_que_no_llega_al_papel_localiza_los_pliegues_sin_explicar() {
+    let (convex, fig) = figure_of(&waterbomb(3));
+    // la cadena del waterbomb 3 cuesta ~840 unidades
+    let params = FoldTrackParams { staged_cap: Some(100), ..always() };
+    let (track, _) = run_with(&convex, &fig, params, 4);
+    let f = track.metrics.failure.as_ref().unwrap_or_else(|| panic!("{:?}", track.status));
+    assert_eq!(f.kind, StageFailKind::NoMilestones);
+    assert!(!f.creases.is_empty());
+    let folded: Vec<u32> = convex
+        .creases
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.assignment.is_fold())
+        .map(|(i, _)| i as u32)
+        .collect();
+    assert!(f.creases.iter().all(|c| folded.contains(c)));
+    match &track.status {
+        TrackStatus::Unavailable { reason: TrackLimit::Blocked { stuck_creases, .. } } => {
+            assert_eq!(*stuck_creases, f.creases);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(track.frames.is_empty());
+}
+
+/// Un tope de trabajo que corta a media pista: PARCIAL del hito alcanzado a la figura, con la
+/// etapa que no salio (su operacion, pliegues y caras) en `metrics.failure`.
+#[test]
+fn una_etapa_que_no_sale_da_pista_parcial_y_la_localiza() {
+    let (convex, fig) = miura_tres_etapas();
+    let (full, _) = run_with(&convex, &fig, always(), 64);
+    let stages = full.metrics.stages;
+    // el tope deja pasar la cadena y las dos primeras etapas calculadas, pero no la tercera
+    // (la primera de la barra: `stage_units[0]`)
+    // (la medida por fotograma cuesta ~1 unidad por fotograma y va al final)
+    let measure = full.frame_count() as u64;
+    let cap = full.metrics.work_units - measure - full.metrics.stage_units[0] / 2;
+    let (track, _) =
+        run_with(&convex, &fig, FoldTrackParams { staged_cap: Some(cap), ..always() }, 8);
+    let TrackStatus::Partial { reason: TrackLimit::BudgetExhausted { t_reached } } = &track.status
+    else {
+        panic!("{:?} {:?}", track.status, track.metrics);
+    };
+    let f = track.metrics.failure.as_ref().expect("etapa localizada");
+    assert_eq!(f.kind, StageFailKind::Budget);
+    assert_eq!(f.stages, stages);
+    assert_eq!((f.stage, f.stages), (1, stages), "etapa {}/{}", f.stage, f.stages);
+    assert!(f.op.is_some() && !f.creases.is_empty(), "{f:?}");
+    // la pista cubre del hito siguiente a la etapa que fallo hasta la figura
+    assert_eq!(track.fold_t[0], *t_reached);
+    assert!((f64::from(*t_reached) - f64::from(f.stage) / f64::from(stages)).abs() < 1e-6);
+    assert_eq!(*track.fold_t.last().unwrap(), 1.0);
+    assert_eq!(track.frame(track.frame_count() - 1), full.frame(full.frame_count() - 1));
+    // los hitos que recorre: del que empieza la pista (el de la etapa que fallo, mas plegado) a
+    // la figura
+    let ms = &track.metrics.milestones;
+    assert_eq!(ms.len(), stages as usize, "{ms:?}");
+    assert_eq!((ms[0].frame, ms[0].index), (0, f.stage), "{ms:?}");
+    let l = ms.last().unwrap();
+    assert_eq!((l.frame as usize, l.u), (track.frame_count() - 1, 1.0));
+    assert!(ms.windows(2).all(|w| w[0].frame < w[1].frame));
+    assert!(track.metrics.work_units <= cap + 64, "{}", track.metrics.work_units);
+    assert!(!track.metrics.pen_measured);
+}
+
+/// MEDIDO (perfil de test, motor optimizado): con el presupuesto por defecto la grulla se rinde a
+/// una etapa por coste (~5.000 unidades, 2,5 s) y pasa a etapas: con un tope de 12.000 no llega a
+/// acabar la primera etapa (la cabeza cuesta ~116.000) y lo dice, con la operacion y sus pliegues.
+#[test]
+fn la_grulla_pasa_a_etapas_y_un_tope_corto_localiza_la_primera_etapa() {
+    let (convex, fig) = figure_of(&crane());
+    let params = FoldTrackParams { staged_cap: Some(12_000), ..FoldTrackParams::default() };
+    let t0 = Instant::now();
+    let (track, secs) = run_with(&convex, &fig, params, 64);
+    let f = track.metrics.failure.as_ref().unwrap_or_else(|| panic!("{:?}", track.status));
+    assert_eq!(f.kind, StageFailKind::Budget);
+    // la cadena de la grulla son 9 etapas y la que falla es la ULTIMA de la barra
+    assert_eq!((f.stage, f.stages), (9, 9), "{f:?}");
+    assert_eq!(f.op, Some(OperationKind::Inverted));
+    assert!(!f.creases.is_empty() && !f.faces.is_empty());
+    assert!(matches!(track.status, TrackStatus::Unavailable { .. }), "{:?}", track.status);
+    assert!(track.metrics.work_units <= 12_000 + 200, "{}", track.metrics.work_units);
+    assert!(secs < 120.0 && t0.elapsed().as_secs_f64() < 120.0, "tardo {secs} s");
+}
+
+/// MEDIDO (perfil de test, motor optimizado, otro agente compilando a la vez): la grulla por etapas
+/// da pista COMPLETA en 9 etapas con 534.000 unidades, ~280 s; empalmes <= 0,08 %·D, estirado
+/// propio p99 <= 0,09 %, rms al papel 3e-5·D, 0 pares Moller en la figura. Lenta: se mide a mano.
+#[test]
+#[ignore = "lenta (~5 min): la grulla completa por etapas"]
+fn la_grulla_da_pista_completa_por_etapas() {
+    let (convex, fig) = figure_of(&crane());
+    let (track, secs) = run_with(&convex, &fig, FoldTrackParams::default(), 64);
+    assert_staged_complete("grulla", &track, &fig);
+    let m = &track.metrics;
+    assert_eq!(m.stages, 9);
+    let kinds: Vec<_> = m.milestones.iter().skip(1).map(|h| h.op.unwrap()).collect();
+    assert_eq!(kinds[0], OperationKind::Collapse);
+    assert!(m.work_units < 1_000_000, "{} unidades", m.work_units);
+    assert!(m.milestones.iter().map(|h| h.folded).eq([0, 39, 45, 53, 61, 69, 79, 87, 94, 102]));
+    assert!(secs < 900.0, "{secs} s");
+}
+
+/// El patron con la asignacion de un hito de la cadena (para probar etapas SIMPLES y rapidas).
+fn pattern_of_milestone(cp: &CreasePattern, fig: &FinalFigure, k: usize) -> CreasePattern {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+    let mut job = MilestoneJob::new(cp, fig, MilestoneParams::default()).unwrap();
+    while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+    let chain = job.into_outcome().unwrap();
+    let mut out = cp.clone();
+    for (c, a) in out.creases.iter_mut().zip(&chain.milestones[k].assignment) {
+        c.assignment = *a;
+        c.target_fold_angle = match a {
+            engine::cp::CreaseAssignment::Mountain => -std::f64::consts::PI,
+            engine::cp::CreaseAssignment::Valley => std::f64::consts::PI,
+            _ => 0.0,
+        };
+    }
+    out
+}
+
+/// La Miura 4x4 plegada solo hasta su hito de 12 pliegues: 3 etapas SIMPLES (con guia rigida, y
+/// reintento sin ella si la guia no sirve). MEDIDO: 0,1 s.
+fn miura_tres_etapas() -> (CreasePattern, FinalFigure) {
+    let (cp, fig) = figure_of(&miura_4x4());
+    figure_of(&pattern_of_milestone(&cp, &fig, 3))
+}
+
+#[test]
+fn tres_etapas_simples_dan_pista_completa_con_hitos_empalmes_y_estirado_acotados() {
+    let (convex, fig) = miura_tres_etapas();
+    let (track, _) = run_with(&convex, &fig, always(), 64);
+    assert_staged_complete("miura_12", &track, &fig);
+    assert_eq!(track.metrics.stages, 3);
+    assert!(track.metrics.milestones[1..].iter().all(|h| h.op == Some(OperationKind::Simple)));
+    assert_eq!(
+        track.metrics.milestones.iter().map(|h| h.folded).collect::<Vec<_>>(),
+        vec![0, 4, 8, 12]
+    );
+}
+
+/// El colapso final (la base pajaro de la grulla: 39 pliegues, una sola etapa sin guia) sale
+/// entero en ~2,5 s.
+#[test]
+fn la_base_pajaro_se_despliega_al_papel_como_un_colapso() {
+    let (cp, fig) = figure_of(&crane());
+    let base = pattern_of_milestone(&cp, &fig, 1);
+    let (convex, fig) = figure_of(&base);
+    let (track, _) = run_with(&convex, &fig, always(), 64);
+    assert_staged_complete("base_pajaro", &track, &fig);
+    assert_eq!(track.metrics.stages, 1);
+    assert_eq!(track.metrics.milestones[1].op, Some(OperationKind::Collapse));
+    assert_eq!(track.metrics.milestones[1].folded, 39);
+}
+
+/// MEDIDO: la Miura 4x4 entera forzada a etapas se detiene en su primera etapa calculada (una
+/// INVERTIDA, 3 pliegues voltean): sin llegar a su hito (RMS 10,8 %·D). La pista no promete mas de
+/// lo que tiene: o sale completa, o dice que etapa y que pliegues.
+#[test]
+fn una_etapa_invertida_que_no_llega_se_localiza() {
+    let (convex, fig) = figure_of(&miura_4x4());
+    let (track, _) = run_with(&convex, &fig, always(), 64);
+    match &track.metrics.failure {
+        None => assert_staged_complete("miura", &track, &fig),
+        Some(f) => {
+            assert_eq!(f.kind, StageFailKind::Blocked, "{f:?}");
+            assert_eq!(f.op, Some(OperationKind::Inverted));
+            assert!(!f.creases.is_empty() && !f.faces.is_empty());
+            match &track.status {
+                TrackStatus::Unavailable { reason: TrackLimit::Blocked { stuck_creases, .. } }
+                | TrackStatus::Partial { reason: TrackLimit::Blocked { stuck_creases, .. } } => {
+                    assert_eq!(*stuck_creases, f.creases);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}

@@ -55,13 +55,16 @@ mod math;
 mod measure;
 mod mesh;
 mod model;
+mod stage;
+mod staged;
 
 pub(crate) use mesh::paper_diagonal as paper_diagonal_of;
 pub use mesh::MeshProblem;
 
 use crate::cp::CreasePattern;
-use crate::flat_figure::FlatFigure;
+use crate::flat_figure::{FinalFigure, FlatFigure};
 use crate::flat_layers::job::LayerParams;
+pub use crate::flat_milestones::OperationKind;
 use math::{Skyline, V3};
 use mesh::{build_mesh, SimMesh};
 use model::{Model, Params, Relax};
@@ -87,11 +90,40 @@ const PROJECTION_FACTOR: f64 = 3.0;
 /// Ángulo (rad) por debajo del cual un pliegue cuenta como abierto.
 const OPEN_ANGLE: f64 = 10.0 * std::f64::consts::PI / 180.0;
 
+/// Tope de trabajo del modo POR ETAPAS, en unidades, contando también lo que gastó el intento de
+/// una sola etapa. MEDIDO (perfil de test, motor optimizado): la grulla cuesta ~0,52 M unidades
+/// (126 s de CPU); el tope deja ~3x de margen. Una unidad ≈ 0,25–0,5 ms.
+pub const DEFAULT_STAGED_CAP: u64 = 1_500_000;
+
 /// Parámetros públicos de [`FoldTrackJob`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoldTrackParams {
-    /// Tope de unidades de trabajo. `None` = [`DEFAULT_WORK_CAP`].
+    /// Tope de unidades de trabajo del intento de UNA etapa. `None` = [`DEFAULT_WORK_CAP`].
     pub work_cap: Option<u64>,
+    /// ¿Pasar al modo por etapas? Solo tiene efecto con [`FoldTrackJob::with_layers`] (hacen
+    /// falta las capas de la figura).
+    pub staged: StageMode,
+    /// Tope de unidades del modo por etapas. `None` = [`DEFAULT_STAGED_CAP`].
+    pub staged_cap: Option<u64>,
+}
+
+/// Política del modo por etapas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageMode {
+    /// Solo una etapa.
+    Off,
+    /// Una etapa primero; si se bloquea o cuesta demasiado (`Blocked`, `TooExpensive`,
+    /// `BudgetExhausted`, `Discontinuous`), por etapas. La política por defecto: Miura y
+    /// waterbomb salen en una etapa; la grulla, por etapas.
+    Auto,
+    /// Directamente por etapas (pruebas y mediciones).
+    Always,
+}
+
+impl Default for FoldTrackParams {
+    fn default() -> Self {
+        FoldTrackParams { work_cap: None, staged: StageMode::Auto, staged_cap: None }
+    }
 }
 
 /// Fases del job.
@@ -103,6 +135,10 @@ pub enum TrackPhase {
     Unfold,
     /// Traspaso y estirado por fotograma.
     Measure,
+    /// Cadena de hitos (estados planos intermedios) del modo por etapas.
+    Milestones,
+    /// Malla y desplegado de una etapa entre dos hitos (ver [`FoldTrackJob::stage_progress`]).
+    Stage,
 }
 
 /// Estado de [`FoldTrackJob::step`].
@@ -203,6 +239,67 @@ pub struct TrackMetrics {
     /// Trabajo gastado y tope.
     pub work_units: u64,
     pub work_cap: u64,
+    /// Etapas de la pista (0 = una sola, sin hitos intermedios).
+    pub stages: u32,
+    /// Hitos de la pista por etapas, de menos a más plegado (vacío en la de una sola etapa).
+    pub milestones: Vec<TrackMilestone>,
+    /// Unidades de trabajo gastadas en cada etapa, en el orden de la barra (papel → figura).
+    pub stage_units: Vec<u64>,
+    /// Mayor percentil 99 del estirado PROPIO del movimiento de una etapa (respecto del largo de
+    /// reposo interpolado entre sus dos hitos, sin el estirado que ya trae la figura de cada hito
+    /// por los escalones de grosor) y mayor salto en un empalme entre etapas (fracción de D).
+    pub strain_motion_p99_max: f64,
+    pub seam_max: f64,
+    /// La etapa que falló, si la pista por etapas no llegó (con la causa en `status`).
+    pub failure: Option<StageFailure>,
+}
+
+/// Un hito de la pista por etapas: un estado plano certificado por el que pasa la barra.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrackMilestone {
+    /// 0 = papel plano; el último es la figura.
+    pub index: u32,
+    /// Fotograma donde la pista está en este hito, su posición en la barra (`arc`) y su `t`.
+    pub frame: u32,
+    pub u: f32,
+    pub t: f32,
+    /// Pliegues plegados en este hito.
+    pub folded: u32,
+    /// La operación que lleva a este hito desde el anterior (menos plegado): `None` en el papel.
+    pub op: Option<OperationKind>,
+    /// Pliegues que esa operación pliega y caras del grupo que se mueve (índices del patrón
+    /// CONVEXIFICADO; vacío el grupo en el colapso).
+    pub creases: Vec<u32>,
+    pub faces: Vec<u32>,
+}
+
+/// Por qué falló una etapa o el modo por etapas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StageFailKind {
+    /// No se pudo encadenar hasta el papel: `creases` son los pliegues sin explicar.
+    NoMilestones,
+    /// La etapa terminó sin llegar a su hito: `creases` son los que no abrieron.
+    Blocked,
+    /// Se agotó el presupuesto de trabajo durante la etapa.
+    Budget,
+    /// Un salto dentro de la etapa supera [`CONTINUITY_MAX`].
+    Discontinuous,
+    /// No se pudo construir la malla de la etapa.
+    BadMesh,
+}
+
+/// La etapa que no salió, localizada. Los índices son del patrón CONVEXIFICADO (el de
+/// `FinalFigureJob::convex_input`), no del patrón del documento.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StageFailure {
+    /// Etapa (1 = la primera de la barra, desde el papel) y total de etapas.
+    pub stage: u32,
+    pub stages: u32,
+    pub kind: StageFailKind,
+    /// La operación de la etapa (qué se plegaba), si la hay.
+    pub op: Option<OperationKind>,
+    pub creases: Vec<u32>,
+    pub faces: Vec<u32>,
 }
 
 /// La pista: malla común, fotogramas por nodo y traspaso por fotograma.
@@ -324,7 +421,7 @@ struct Frame {
     snap: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct UnfoldStats {
     solves: u32,
     lm_steps: u64,
@@ -348,6 +445,12 @@ struct Unfold {
     relax: Option<(Relax, f64)>,
     stats: UnfoldStats,
     units_at_start: u64,
+    /// Solo en una etapa: la guía rígida (pliegue simple) y el estado inicial absoluto.
+    guide: Option<stage::Guide>,
+    start: Vec<V3>,
+    /// Solo en una etapa: ¿se llegó a t = 0 y se está afinando el último equilibrio?
+    staged: bool,
+    polish: Option<(Relax, u32)>,
 }
 
 struct Measuring {
@@ -364,6 +467,10 @@ enum Stage {
     Mesh(Box<CreasePattern>, Box<FlatFigure>),
     Unfold(Box<Unfold>),
     Measure(Box<Measuring>),
+    /// Modo por etapas: cadena de hitos.
+    Milestones(Box<crate::flat_milestones::MilestoneJob>),
+    /// Modo por etapas: malla de la próxima etapa (`staged::Run::next`).
+    Next,
     Finished,
 }
 
@@ -377,6 +484,13 @@ pub struct FoldTrackJob {
     fold_t: f64,
     /// El desplegado proyecta un coste inabordable: rendirse al cerrar el paso.
     projection_stop: Option<u64>,
+    /// Las capas de la figura, para pasar al modo por etapas (solo con `with_layers`).
+    layers: Option<Box<(CreasePattern, FinalFigure)>>,
+    params: FoldTrackParams,
+    /// El modo por etapas en curso.
+    staged: Option<Box<staged::Run>>,
+    /// El resultado de una sola etapa (sin pista) que el modo por etapas puede sustituir.
+    fallback: Option<FoldTrack>,
 }
 
 fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
@@ -398,6 +512,9 @@ fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> Fol
 impl FoldTrackJob {
     /// Arranca el job. `cp` es el patrón CONVEXIFICADO sobre el que se hizo la figura
     /// (`FinalFigureJob::convex_input`), `figure` la figura certificada.
+    ///
+    /// SOLO una etapa: sin las capas de la figura no hay hitos que encadenar. Para el modo por
+    /// etapas, [`FoldTrackJob::with_layers`].
     pub fn new(cp: &CreasePattern, figure: &FlatFigure, params: FoldTrackParams) -> FoldTrackJob {
         FoldTrackJob {
             cap: params.work_cap.unwrap_or(DEFAULT_WORK_CAP),
@@ -406,13 +523,45 @@ impl FoldTrackJob {
             outcome: None,
             fold_t: 1.0,
             projection_stop: None,
+            layers: None,
+            params,
+            staged: None,
+            fallback: None,
         }
+    }
+
+    /// Como [`FoldTrackJob::new`] con la figura certificada COMPLETA (sus capas): si una sola
+    /// etapa se bloquea o cuesta demasiado y `params.staged`, la pista se rehace por etapas entre
+    /// estados planos intermedios (ver [`crate::flat_milestones`]).
+    pub fn with_layers(
+        cp: &CreasePattern,
+        figure: &FinalFigure,
+        params: FoldTrackParams,
+    ) -> FoldTrackJob {
+        let mut job = FoldTrackJob::new(cp, &figure.figure, params);
+        if params.staged != StageMode::Off {
+            job.layers = Some(Box::new((cp.clone(), figure.clone())));
+        }
+        if params.staged == StageMode::Always {
+            job.begin_staged();
+        }
+        job
+    }
+
+    /// La etapa que se está CALCULANDO y el total, en el orden de cálculo (1 = la primera, la que
+    /// acaba en la figura), si el job va por etapas y ya conoce la cadena de hitos. Ojo: las
+    /// etapas de `metrics.failure` y los hitos van en el orden de la BARRA (desde el papel).
+    pub fn stage_progress(&self) -> Option<(u32, u32)> {
+        self.staged.as_ref().and_then(|s| s.progress())
     }
 
     /// La fase en curso (`None` si ya terminó).
     pub fn phase(&self) -> Option<TrackPhase> {
         match self.stage {
+            Stage::Milestones(_) => Some(TrackPhase::Milestones),
+            Stage::Next => Some(TrackPhase::Stage),
             Stage::Mesh(..) => Some(TrackPhase::Mesh),
+            Stage::Unfold(_) if self.staged.is_some() => Some(TrackPhase::Stage),
             Stage::Unfold(_) => Some(TrackPhase::Unfold),
             Stage::Measure(_) => Some(TrackPhase::Measure),
             Stage::Finished => None,
@@ -439,7 +588,8 @@ impl FoldTrackJob {
     }
 
     fn metrics_base(&self) -> TrackMetrics {
-        TrackMetrics { work_units: self.units, work_cap: self.cap, ..TrackMetrics::default() }
+        let extra = self.staged.as_ref().map(|s| s.extra()).unwrap_or_default();
+        TrackMetrics { work_units: self.units, work_cap: self.cap, ..extra }
     }
 
     fn finish(&mut self, track: FoldTrack) {
@@ -463,11 +613,25 @@ impl FoldTrackJob {
             }
             if let Some(projected) = self.projection_stop.take() {
                 self.give_up(Some(projected));
+                if self.outcome.is_some() {
+                    return TrackStep::Done;
+                }
+            }
+            if self.units > self.cap
+                && self.staged.is_some()
+                && !matches!(self.stage, Stage::Measure(_))
+            {
+                self.give_up_staged();
                 return TrackStep::Done;
             }
-            if self.units > self.cap && matches!(self.stage, Stage::Unfold(_)) {
+            if self.units > self.cap
+                && self.staged.is_none()
+                && matches!(self.stage, Stage::Unfold(_))
+            {
                 self.give_up(None);
-                return TrackStep::Done;
+                if self.outcome.is_some() {
+                    return TrackStep::Done;
+                }
             }
             if budget == 0 {
                 return self.running();
@@ -502,6 +666,8 @@ impl FoldTrackJob {
             }
             Stage::Unfold(u) => self.advance_unfold(u),
             Stage::Measure(m) => self.advance_measure(m),
+            Stage::Milestones(mj) => self.advance_milestones(mj),
+            Stage::Next => self.advance_stage_mesh(),
             Stage::Finished => 0,
         }
     }
@@ -535,7 +701,21 @@ impl FoldTrackJob {
             relax: None,
             stats: UnfoldStats::default(),
             units_at_start: self.units,
+            guide: None,
+            start: Vec::new(),
+            staged: false,
+            polish: None,
         }));
+    }
+
+    /// Termina con el resultado de UNA etapa sin pista: si se puede, pasa al modo por etapas y
+    /// guarda este resultado como el de respaldo.
+    fn finish_single_failure(&mut self, track: FoldTrack) {
+        if self.try_begin_staged(&track) {
+            self.fallback = Some(track);
+        } else {
+            self.finish(track);
+        }
     }
 
     /// Se rinde con lo que haya: parcial si ya cubre hasta `PARTIAL_MAX_T`, si no no disponible.
@@ -565,19 +745,29 @@ impl FoldTrackJob {
             frames.reverse();
             let track =
                 assemble(&u.mesh, frames, None, metrics, |_| TrackStatus::Partial { reason });
-            self.finish(track);
+            self.finish_single_failure(track);
         } else {
-            self.finish(empty_track(TrackStatus::Unavailable { reason }, metrics, u.mesh.d));
+            let track = empty_track(TrackStatus::Unavailable { reason }, metrics, u.mesh.d);
+            self.finish_single_failure(track);
         }
     }
 
     fn advance_unfold(&mut self, mut u: Box<Unfold>) -> u64 {
+        if u.staged && u.t <= 1e-12 {
+            return self.polish_step(u);
+        }
         let mut cost = u.step_cost;
         match u.relax.take() {
             None => {
                 // próximo equilibrio: t baja `dt`
                 let tn = if u.t <= u.dt + 1e-12 { 0.0 } else { u.t - u.dt };
-                let relax = Relax::start(&u.model, u.x.clone(), u.cur.clone(), tn);
+                // con guía (pliegue simple), el punto de partida es el giro rígido ABSOLUTO del
+                // grupo desde el estado inicial de la etapa
+                let guess = match &u.guide {
+                    Some(g) => g.rotate(&u.start, g.sign * std::f64::consts::PI * (1.0 - tn)),
+                    None => u.x.clone(),
+                };
+                let relax = Relax::start(&u.model, guess, u.cur.clone(), tn);
                 u.relax = Some((relax, tn));
                 cost = 1;
             }
@@ -591,9 +781,18 @@ impl FoldTrackJob {
                 }
             }
         }
-        self.fold_t = u.t;
-        if u.t <= 1e-12 {
+        if u.staged {
+            // el avance de la barra es el de la etapa dentro del total
+            self.stage_fold_t(u.t);
+        } else {
+            self.fold_t = u.t;
+        }
+        if u.t <= 1e-12 && !u.staged {
             self.finish_unfold(u);
+            return cost;
+        }
+        if u.staged {
+            self.stage = Stage::Unfold(u);
             return cost;
         }
         // proyección: pasado el octavo del presupuesto, ¿saldría a cuenta seguir?
@@ -626,7 +825,8 @@ impl FoldTrackJob {
                 .map(|(c, _)| c as u32)
                 .collect();
             let reason = TrackLimit::Blocked { rms_to_plane: rms, stuck_creases: stuck };
-            self.finish(empty_track(TrackStatus::Unavailable { reason }, metrics, mesh.d));
+            let track = empty_track(TrackStatus::Unavailable { reason }, metrics, mesh.d);
+            self.finish_single_failure(track);
             return;
         }
         let mut disp_max = 0.0f64;
@@ -636,7 +836,8 @@ impl FoldTrackJob {
         if disp_max > CONTINUITY_MAX {
             metrics.disp_max = disp_max;
             let reason = TrackLimit::Discontinuous { disp_max };
-            self.finish(empty_track(TrackStatus::Unavailable { reason }, metrics, mesh.d));
+            let track = empty_track(TrackStatus::Unavailable { reason }, metrics, mesh.d);
+            self.finish_single_failure(track);
             return;
         }
         self.stage = Stage::Measure(Box::new(Measuring {
@@ -762,6 +963,11 @@ fn assemble(
         let n = frames.len().max(2) as f32 - 1.0;
         (0..frames.len()).map(|k| k as f32 / n).collect()
     };
+    for m in metrics.milestones.iter_mut() {
+        let k = (m.frame as usize).min(frames.len() - 1);
+        m.u = arc[k];
+        m.t = frames[k].t as f32;
+    }
     let mut pen_offsets = Vec::new();
     let mut pen_tris = Vec::new();
     if let Some(pen) = &pen {

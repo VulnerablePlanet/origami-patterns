@@ -42,8 +42,13 @@ pub(crate) struct Hinge {
     pub d: usize,
     pub kind: HKind,
     pub theta_fig: f64,
+    /// Ángulo en el estado MENOS plegado (0 en el papel plano; solo en los tramos por etapas).
+    pub theta_lo: f64,
     /// Largo en papel de la arista (unidades de D).
     pub le: f64,
+    /// Peso de la bisagra: 0 la apaga (un ala aguja no tiene diedro fiable), 1 siempre en la pista
+    /// de una sola etapa.
+    pub wgt: f64,
 }
 
 /// Un triángulo que usa una arista: (triángulo, nodo opuesto, ¿recorre la arista de menor a mayor?).
@@ -56,6 +61,8 @@ pub(crate) struct Edge {
     pub b: usize,
     pub lp: f64,
     pub lf: f64,
+    /// Largo en el estado MENOS plegado (= `lp` en el papel plano).
+    pub ll: f64,
 }
 
 pub(crate) struct SimMesh {
@@ -67,6 +74,9 @@ pub(crate) struct SimMesh {
     pub edges: Vec<Edge>,
     pub hinges: Vec<Hinge>,
     pub fig: Vec<V3>,
+    /// Posiciones del estado MENOS plegado sobre esta malla (solo en los tramos por etapas; en la
+    /// pista de una etapa es el papel plano y no se guarda).
+    pub lo: Option<Vec<V3>>,
     /// Aristas con más de dos triángulos (no tienen bisagra).
     pub nonmanifold_edges: usize,
 }
@@ -175,6 +185,17 @@ pub(crate) fn build_mesh(
     cp: &CreasePattern,
     fig: &FlatFigure,
     rel_tolerance: f64,
+) -> Result<SimMesh, MeshProblem> {
+    build_mesh_with(cp, fig, rel_tolerance, &|c| cp.creases[c].assignment.is_fold())
+}
+
+/// Como [`build_mesh`], pero `is_fold(c)` decide qué pliegues llevan bisagra de pliegue (en un
+/// tramo por etapas, los plegados en alguno de los dos hitos).
+pub(crate) fn build_mesh_with(
+    cp: &CreasePattern,
+    fig: &FlatFigure,
+    rel_tolerance: f64,
+    is_fold: &dyn Fn(usize) -> bool,
 ) -> Result<SimMesh, MeshProblem> {
     let frame = flat_frame(cp, rel_tolerance).map_err(|_| MeshProblem::NoFlatFrame)?;
     let d = paper_diagonal(cp);
@@ -335,7 +356,7 @@ pub(crate) fn build_mesh(
     let mut nonmanifold_edges = 0;
     for (&(a, b), l) in &em {
         let lp = (paper[a] - paper[b]).norm();
-        edges.push(Edge { a, b, lp, lf: (fig_x[a] - fig_x[b]).norm() });
+        edges.push(Edge { a, b, lp, lf: (fig_x[a] - fig_x[b]).norm(), ll: lp });
         if l.len() > 2 {
             nonmanifold_edges += 1;
         }
@@ -352,11 +373,12 @@ pub(crate) fn build_mesh(
         } else {
             let c = face_creases[f1].iter().copied().find(|c| face_creases[f2].contains(c));
             match c {
-                Some(c) if cp.creases[c].assignment.is_fold() => HKind::Crease(c),
+                Some(c) if is_fold(c) => HKind::Crease(c),
                 _ => HKind::Flat,
             }
         };
-        let mut h = Hinge { a, b, c: t1.1, d: t2.1, kind, theta_fig: 0.0, le: lp };
+        let mut h =
+            Hinge { a, b, c: t1.1, d: t2.1, kind, theta_fig: 0.0, theta_lo: 0.0, le: lp, wgt: 1.0 };
         if let Some((th, _)) = dihedral(&fig_x[h.c], &fig_x[h.d], &fig_x[h.a], &fig_x[h.b]) {
             h.theta_fig = th;
         }
@@ -374,5 +396,5 @@ pub(crate) fn build_mesh(
         }
         hinges.push(h);
     }
-    Ok(SimMesh { d, paper, tris, tri_face, edges, hinges, fig: fig_x, nonmanifold_edges })
+    Ok(SimMesh { d, paper, tris, tri_face, edges, hinges, fig: fig_x, lo: None, nonmanifold_edges })
 }

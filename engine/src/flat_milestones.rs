@@ -807,6 +807,11 @@ impl MilestoneJob {
         self.units
     }
 
+    /// Pliegues plegados en el hito más desplegado que se ha alcanzado hasta ahora.
+    pub fn reached_folded(&self) -> Vec<usize> {
+        self.chain.last().map(Milestone::folded).unwrap_or_default()
+    }
+
     pub fn outcome(&self) -> Option<&MilestoneChain> {
         self.outcome.as_ref()
     }

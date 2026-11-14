@@ -46,7 +46,8 @@ pub fn figure_of(cp: &CreasePattern) -> (CreasePattern, FinalFigure) {
 
 pub fn run_track(cp: &CreasePattern, fig: &FinalFigure, cap: Option<u64>) -> (FoldTrack, f64) {
     let t0 = Instant::now();
-    let mut job = FoldTrackJob::new(cp, &fig.figure, FoldTrackParams { work_cap: cap });
+    let mut job =
+        FoldTrackJob::new(cp, &fig.figure, FoldTrackParams { work_cap: cap, ..Default::default() });
     while let TrackStep::Running { .. } = job.step(64) {}
     let secs = t0.elapsed().as_secs_f64();
     (job.into_outcome().unwrap(), secs)

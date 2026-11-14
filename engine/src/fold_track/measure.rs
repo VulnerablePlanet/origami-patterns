@@ -137,6 +137,28 @@ pub(crate) fn rms_aligned(x: &[V3], y: &[V3]) -> f64 {
     (s / n).sqrt()
 }
 
+/// Movimiento rígido `(R, t)` que lleva `src` sobre `dst` (Kabsch, sin reflexión): `dst ≈ R·src + t`.
+pub(crate) fn kabsch(src: &[V3], dst: &[V3]) -> Option<(Matrix3<f64>, V3)> {
+    let n = src.len() as f64;
+    if src.is_empty() {
+        return None;
+    }
+    let cs = src.iter().fold(V3::zeros(), |a, p| a + p) / n;
+    let cd = dst.iter().fold(V3::zeros(), |a, p| a + p) / n;
+    let mut hm = Matrix3::zeros();
+    for (p, q) in src.iter().zip(dst) {
+        hm += (p - cs) * (q - cd).transpose();
+    }
+    let svd = hm.svd(true, true);
+    let (u, vt) = (svd.u?, svd.v_t?);
+    let mut d = Matrix3::identity();
+    if (vt.transpose() * u.transpose()).determinant() < 0.0 {
+        d[(2, 2)] = -1.0;
+    }
+    let r = vt.transpose() * d * u.transpose();
+    Some((r, cd - r * cs))
+}
+
 /// Ángulo de cada pliegue (máximo |θ| entre sus bisagras) por índice de crease del patrón.
 pub(crate) fn crease_angles(mesh: &SimMesh, x: &[V3]) -> BTreeMap<usize, f64> {
     use super::math::dihedral;

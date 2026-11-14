@@ -184,3 +184,19 @@ fn cancelar_es_soltar_el_job_y_cada_paso_es_acotado() {
     }
     assert!(job.outcome().is_none());
 }
+
+#[test]
+#[ignore = "diagnostico"]
+fn diag_cadenas() {
+    for (name, cp) in [("miura", miura_4x4()), ("wb3", waterbomb(3))] {
+        let (cp, fig) = figure_of(&cp);
+        let chain = chain_of(&cp, &fig, u64::MAX, MilestoneParams::default());
+        println!("== {name}: {:?} units {} realiz {}", chain.end, chain.units, chain.realizations);
+        for (k, h) in chain.milestones.iter().enumerate() {
+            let op =
+                h.op.as_ref()
+                    .map(|o| (o.kind, o.creases.clone(), o.faces.clone(), o.flipped.clone()));
+            println!("  hito {k}: {} plegados; op a k+1 = {op:?}", h.folded().len());
+        }
+    }
+}
