@@ -1572,7 +1572,14 @@ fn etapas_fase_b_tramos() {
         let mut log = Vec::new();
         let (chain, _, _) = auto_chain(&ctx, &mut log);
         let n = chain.len();
-        let ks: Vec<usize> = if all { (0..n - 1).collect() } else { vec![0] };
+        // KS=last: solo el tramo de la FIGURA al primer hito (el primer paso por etapas)
+        let ks: Vec<usize> = if std::env::var("KS").as_deref() == Ok("last") {
+            vec![n - 2]
+        } else if all {
+            (0..n - 1).collect()
+        } else {
+            vec![0]
+        };
         for k in ks {
             let (lo, hi) = (&chain[k], &chain[k + 1]);
             let label = format!("{name} H{}->H{} ({} -> {} plegados)", k + 1, k, hi.folded().len(), lo.folded().len());
