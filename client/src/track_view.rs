@@ -12,10 +12,11 @@
 //! un punto sin pasar por ahí.
 
 use bevy::prelude::Vec3;
+use engine::cp::{CreaseAssignment, CreasePattern};
 use engine::fold_track::FoldTrack;
 use nalgebra::Point3;
 
-use crate::fold_model::engine_to_render;
+use crate::fold_model::{crease_base_color, engine_to_render};
 
 /// Tolerancia con que la barra cuenta como «al 100 %».
 pub const END_EPS: f64 = 1e-6;
@@ -84,20 +85,30 @@ impl TrackPose {
 /// Posiciones de render de todos los nodos con la barra en `u`: interpolación lineal de los dos
 /// fotogramas que da `locate` (longitud de arco). Con `u = 1` es EXACTAMENTE el último fotograma.
 pub fn frame_positions(track: &FoldTrack, pose: &TrackPose, u: f64) -> Option<Vec<Vec3>> {
-    let (k0, k1, a) = track.locate(u as f32)?;
+    let mut out = Vec::new();
+    frame_positions_into(track, pose, u, &mut out).then_some(out)
+}
+
+/// Como [`frame_positions`] pero REUSANDO el búfer `out` (sin reservar memoria por fotograma al
+/// mover la barra). Devuelve `false` (y deja `out` intacto) si la pista no tiene fotogramas.
+pub fn frame_positions_into(
+    track: &FoldTrack,
+    pose: &TrackPose,
+    u: f64,
+    out: &mut Vec<Vec3>,
+) -> bool {
+    let Some((k0, k1, a)) = track.locate(u as f32) else { return false };
     let (f0, f1) = (track.frame(k0), track.frame(k1));
     let a = f64::from(a);
-    Some(
-        (0..track.node_count())
-            .map(|i| {
-                let lerp = |c: usize| {
-                    let (x, y) = (f64::from(f0[3 * i + c]), f64::from(f1[3 * i + c]));
-                    (1.0 - a) * x + a * y
-                };
-                pose.render([lerp(0), lerp(1), lerp(2)])
-            })
-            .collect(),
-    )
+    out.clear();
+    out.extend((0..track.node_count()).map(|i| {
+        let lerp = |c: usize| {
+            let (x, y) = (f64::from(f0[3 * i + c]), f64::from(f1[3 * i + c]));
+            (1.0 - a) * x + a * y
+        };
+        pose.render([lerp(0), lerp(1), lerp(2)])
+    }));
+    true
 }
 
 /// Triángulos de la pista como índices de nodo.
@@ -114,6 +125,63 @@ pub fn penetrating_at(track: &FoldTrack, u: f64) -> &[u32] {
     }
 }
 
+/// Un tramo de pliegue del documento sobre la malla de la pista: dos nodos CONSECUTIVOS que caen
+/// sobre el segmento del pliegue. Un pliegue largo son varios tramos si la malla fina tiene nodos
+/// intermedios sobre él.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CreaseEdge {
+    pub a: u32,
+    pub b: u32,
+    pub assignment: CreaseAssignment,
+}
+
+/// Holgura (fracción de la diagonal) con la que un nodo cuenta como «sobre» un pliegue.
+const ON_CREASE_TOL: f64 = 2e-4;
+
+/// La correspondencia pliegue del documento → tramos de la malla de la pista. Se construye UNA vez
+/// por pista (no por fotograma): cada fotograma solo busca la posición de dos nodos.
+///
+/// Se casa por GEOMETRÍA (los nodos de la pista son puntos del papel), así que no depende de cómo
+/// numere el motor los vértices ni de las diagonales que añada al convexificar. Solo entran los
+/// pliegues que se dibujan (montaña, valle, borde, corte), no las aristas auxiliares.
+pub fn crease_edges(track: &FoldTrack, cp: &CreasePattern) -> Vec<CreaseEdge> {
+    let tol = ON_CREASE_TOL * track.diagonal.max(f64::MIN_POSITIVE);
+    let nodes: Vec<[f64; 2]> =
+        track.paper.iter().map(|p| [f64::from(p[0]), f64::from(p[1])]).collect();
+    let mut out = Vec::new();
+    for crease in &cp.creases {
+        if crease_base_color(crease.assignment).is_none() {
+            continue;
+        }
+        let (Some(v0), Some(v1)) = (cp.vertices.get(crease.v0), cp.vertices.get(crease.v1)) else {
+            continue;
+        };
+        let (p, q) = ([v0.position.x, v0.position.y], [v1.position.x, v1.position.y]);
+        let d = [q[0] - p[0], q[1] - p[1]];
+        let len2 = d[0] * d[0] + d[1] * d[1];
+        if len2 <= 0.0 {
+            continue;
+        }
+        let len = len2.sqrt();
+        let mut on: Vec<(f64, u32)> = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            let t = ((n[0] - p[0]) * d[0] + (n[1] - p[1]) * d[1]) / len2;
+            if !(-tol / len..=1.0 + tol / len).contains(&t) {
+                continue;
+            }
+            let (cx, cy) = (p[0] + t * d[0] - n[0], p[1] + t * d[1] - n[1]);
+            if cx * cx + cy * cy <= tol * tol {
+                on.push((t, i as u32));
+            }
+        }
+        on.sort_by(|x, y| x.0.total_cmp(&y.0));
+        for pair in on.windows(2) {
+            out.push(CreaseEdge { a: pair[0].1, b: pair[1].1, assignment: crease.assignment });
+        }
+    }
+    out
+}
+
 /// El aviso del traspaso, o `None` si no hay.
 pub fn penetration_text(count: usize) -> Option<&'static str> {
     (count > 0).then_some(
@@ -123,7 +191,7 @@ pub fn penetration_text(count: usize) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::fold_model::FoldModel;
     use editor_core::document::EditorDocument;
@@ -333,6 +401,98 @@ mod tests {
         assert!(penetration_text(0).is_none());
         let text = penetration_text(3).unwrap();
         assert!(text.contains("se atraviesa"), "{text}");
+    }
+
+    /// GARANTIZA: `frame_positions_into` da lo mismo que `frame_positions` y REUSA el búfer: no
+    /// reserva memoria nueva al mover la barra; sin fotogramas no toca nada.
+    #[test]
+    fn frame_positions_into_reuses_the_buffer_and_matches() {
+        let t = miura();
+        let pose = TrackPose::of(t).unwrap();
+        let mut buf = Vec::new();
+        assert!(frame_positions_into(t, &pose, 0.3, &mut buf));
+        assert_eq!(buf, frame_positions(t, &pose, 0.3).unwrap());
+        let (ptr, cap) = (buf.as_ptr(), buf.capacity());
+        assert!(frame_positions_into(t, &pose, 0.7, &mut buf));
+        assert_eq!(buf, frame_positions(t, &pose, 0.7).unwrap());
+        assert_eq!((buf.as_ptr(), buf.capacity()), (ptr, cap), "sin reservar de nuevo");
+        let empty = FoldTrack { frames: vec![], fold_t: vec![], arc: vec![], ..t.clone() };
+        let before = buf.clone();
+        assert!(!frame_positions_into(&empty, &pose, 0.5, &mut buf));
+        assert_eq!(buf, before);
+    }
+
+    // ------------------------------------------------------------ pliegues sobre la pista
+
+    /// GARANTIZA: cada pliegue que se dibuja del documento queda cubierto por tramos de la malla
+    /// de la pista que lo recorren de punta a punta (la suma de sus longitudes es la del pliegue),
+    /// sin tramos repetidos y con la asignación del pliegue.
+    #[test]
+    fn every_drawn_crease_is_covered_end_to_end_by_track_edges() {
+        let cp = miura_doc().to_crease_pattern().unwrap();
+        let t = miura();
+        let edges = crease_edges(t, &cp);
+        let len = |a: u32, b: u32| {
+            let (p, q) = (t.paper[a as usize], t.paper[b as usize]);
+            (f64::from(p[0] - q[0]).powi(2) + f64::from(p[1] - q[1]).powi(2)).sqrt()
+        };
+        let mut seen = std::collections::HashSet::new();
+        for e in &edges {
+            assert!(
+                seen.insert((e.a.min(e.b), e.a.max(e.b), e.assignment as u8)),
+                "repetido {e:?}"
+            );
+        }
+        let mut drawn = 0;
+        for c in cp.creases.iter().filter(|c| crease_base_color(c.assignment).is_some()) {
+            let (p, q) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+            let want = ((p.x - q.x).powi(2) + (p.y - q.y).powi(2)).sqrt();
+            // Los tramos de este pliegue: los que caen sobre su segmento con su asignación.
+            let covered: f64 = edges
+                .iter()
+                .filter(|e| e.assignment == c.assignment)
+                .filter(|e| {
+                    let on = |n: u32| {
+                        let s = t.paper[n as usize];
+                        let cross = (q.x - p.x) * (f64::from(s[1]) - p.y)
+                            - (q.y - p.y) * (f64::from(s[0]) - p.x);
+                        cross.abs() / want < 1e-4
+                            && (f64::from(s[0]) - p.x) * (q.x - p.x)
+                                + (f64::from(s[1]) - p.y) * (q.y - p.y)
+                                >= -1e-4
+                            && (f64::from(s[0]) - q.x) * (p.x - q.x)
+                                + (f64::from(s[1]) - q.y) * (p.y - q.y)
+                                >= -1e-4
+                    };
+                    on(e.a) && on(e.b)
+                })
+                .map(|e| len(e.a, e.b))
+                .sum();
+            assert!((covered - want).abs() < 1e-3 * want.max(1.0), "{covered} frente a {want}");
+            drawn += 1;
+        }
+        assert!(drawn >= 20, "pocos pliegues comprobados: {drawn}");
+    }
+
+    /// GARANTIZA: hay tramos de las dos clases (montaña y valle) y ninguno de aristas auxiliares.
+    #[test]
+    fn crease_edges_carry_mountains_and_valleys_but_no_flat_edges() {
+        let cp = miura_doc().to_crease_pattern().unwrap();
+        let edges = crease_edges(miura(), &cp);
+        assert!(edges.iter().any(|e| e.assignment == CreaseAssignment::Mountain));
+        assert!(edges.iter().any(|e| e.assignment == CreaseAssignment::Valley));
+        assert!(edges.iter().all(|e| e.assignment != CreaseAssignment::Flat));
+        assert!(edges.iter().all(|e| (e.a as usize) < miura().node_count()));
+    }
+
+    /// GARANTIZA: un patrón que no es el de la pista no inventa tramos (sin nodos sobre sus
+    /// pliegues no hay nada que dibujar).
+    #[test]
+    fn a_foreign_pattern_maps_to_few_or_no_edges() {
+        let other = generators::waterbomb(3, 1.0).unwrap().to_crease_pattern().unwrap();
+        let foreign = crease_edges(miura(), &other).len();
+        let own = crease_edges(miura(), &miura_doc().to_crease_pattern().unwrap()).len();
+        assert!(foreign < own, "{foreign} !< {own}");
     }
 
     /// GARANTIZA: los índices de triángulo son los de la pista, en el mismo orden.

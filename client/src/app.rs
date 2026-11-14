@@ -398,6 +398,7 @@ impl Plugin for ClientPlugin {
             // La apariencia del 3D es de la APP, no de la sesión: ver `appearance`.
             .init_resource::<crate::appearance::RenderAppearance>()
             .init_resource::<crate::appearance_render::AppearanceStatus>()
+            .init_resource::<crate::track_systems::TrackCache>()
             .add_message::<UiActionMsg>()
             .add_systems(
                 Startup,
@@ -524,7 +525,10 @@ impl Plugin for ClientPlugin {
                             crate::final_figure::poll_final_figure,
                             crate::final_figure::drive_final_figure,
                             crate::track_systems::adopt_track_bar,
+                            crate::track_systems::build_track_cache,
                             crate::track_systems::sync_track_view,
+                            // Los pliegues sobre el papel de la pista (el overlay de siempre calla).
+                            crate::track_systems::draw_track_creases,
                             // Los modos de apariencia leen la malla que ya escribieron el plegado de
                             // siempre, la física o la pista, por eso van DESPUÉS.
                             crate::appearance_render::sync_paper_appearance,
@@ -2120,7 +2124,7 @@ const VALLEY_GAP: f32 = 0.04;
 
 /// Dibuja un pliegue. El VALLE va discontinuo y la montaña continua: el patrón de trazo distingue
 /// los dos sin depender del rojo y el azul (accesibilidad, guía §3.4). Los demás, continuos.
-fn crease_line(
+pub(crate) fn crease_line(
     gizmos: &mut Gizmos,
     assignment: engine::cp::CreaseAssignment,
     a: Vec3,

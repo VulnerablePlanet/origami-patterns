@@ -154,6 +154,56 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
     assert_eq!(despues.update_projects, antes.update_projects);
 }
 
+/// Los sistemas de la vista 3D (pista, apariencia, pliegues sobre la pista, panel) están
+/// REGISTRADOS en el `ClientPlugin` real. En un lote anterior los de apariencia se escribieron y
+/// probaron sueltos, pero nadie los añadió al `App`: ningún test unitario puede verlo, este sí.
+#[test]
+fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
+    use bevy::ecs::schedule::Schedules;
+    let mut app = app();
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.update();
+    let nombres =
+        |app: &App,
+         schedule: bevy::ecs::intern::Interned<dyn bevy::ecs::schedule::ScheduleLabel>| {
+            let schedules = app.world().resource::<Schedules>();
+            let schedule = schedules.get(schedule).expect("el horario existe");
+            schedule
+                .systems()
+                .expect("el horario ya corrio")
+                .map(|(_, s)| s.name().to_string())
+                .collect::<Vec<_>>()
+        };
+    use bevy::ecs::schedule::ScheduleLabel;
+    let update = nombres(&app, Update.intern());
+    let egui = nombres(&app, EguiPrimaryContextPass.intern());
+    let startup = nombres(&app, Startup.intern());
+    let debe = |lista: &[String], nombre: &str, donde: &str| {
+        assert!(
+            lista.iter().any(|n| n.ends_with(nombre)),
+            "el sistema `{nombre}` no esta registrado en {donde}: {lista:#?}"
+        );
+    };
+    for nombre in [
+        "poll_final_figure",
+        "drive_final_figure",
+        "adopt_track_bar",
+        "build_track_cache",
+        "sync_track_view",
+        "draw_track_creases",
+        "sync_paper_appearance",
+        "sync_figure_appearance",
+        "apply_tonemapping",
+    ] {
+        debe(&update, nombre, "Update");
+    }
+    debe(&egui, "fold_panel", "EguiPrimaryContextPass");
+    debe(&startup, "setup_track_view", "Startup");
+    debe(&startup, "setup_appearance_surfaces", "Startup");
+}
+
 /// T14.2: el arranque REAL con proyectos. El cliente completo, con el almacen en
 /// su hilo sobre una carpeta temporal: la app empieza en la lista, «Nuevo
 /// proyecto» abre el editor con un proyecto en DISCO, y «‹ Proyectos» lo guarda y

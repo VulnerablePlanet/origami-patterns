@@ -12,13 +12,17 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use engine::cp::{CreaseAssignment, CreasePattern};
+use engine::fold_track::FoldTrack;
 
-use crate::app::{FoldAnimationRes, FoldModelRes, PaperMesh, PhysicsSessionRes, ViewTransitionRes};
+use crate::app::{
+    crease_line, FoldAnimationRes, FoldModelRes, PaperMesh, PhysicsSessionRes, ViewTransitionRes,
+};
 use crate::appearance::RenderAppearance;
 use crate::appearance_render::{side_visibility, FigureSide};
-use crate::editor_ui::EditorModeRes;
+use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
 use crate::final_figure::{layer_support, FinalFigureRes};
-use crate::fold_model::{build_mesh_buffers, MeshBuffers};
+use crate::fold_model::{build_mesh_buffers, crease_base_color, toward_eye, MeshBuffers};
 use crate::track_view::{self, Adoption};
 
 /// Cuánto se separan, a cada lado del papel, los triángulos rojos del traspaso (fracción de la
@@ -131,6 +135,85 @@ pub fn adopt_track_bar(
     }
 }
 
+/// Lo que NO cambia mientras se mueve la barra, calculado UNA vez por pista: los triángulos como
+/// índices, los pliegues del documento sobre la malla de la pista y las posiciones del fotograma
+/// mostrado (un solo búfer reusado, sin reservar memoria por fotograma).
+#[derive(Resource, Default)]
+pub struct TrackCache {
+    /// Huella del patrón al que pertenece (`None` = vacío).
+    pub hash: Option<u64>,
+    pub triangles: Vec<[usize; 3]>,
+    pub creases: Vec<track_view::CreaseEdge>,
+    /// Posiciones de render del fotograma que se ve (las escribe `sync_track_view`).
+    pub positions: Vec<Vec3>,
+}
+
+impl TrackCache {
+    /// Lo derivado de `track`; `cp` es el patrón del documento (sin él no hay pliegues que
+    /// dibujar, pero el papel se pinta igual).
+    pub fn build(hash: u64, track: &FoldTrack, cp: Option<&CreasePattern>) -> TrackCache {
+        TrackCache {
+            hash: Some(hash),
+            triangles: track_view::triangle_indices(track),
+            creases: cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default(),
+            positions: Vec::with_capacity(track.node_count()),
+        }
+    }
+
+    /// Los extremos (posición de render) de cada tramo de pliegue con la asignación, para el
+    /// fotograma que se ve. Salta los tramos con un nodo fuera de rango (caché de otra pista).
+    pub fn crease_segments(&self) -> impl Iterator<Item = (CreaseAssignment, Vec3, Vec3)> + '_ {
+        self.creases.iter().filter_map(|e| {
+            Some((
+                e.assignment,
+                *self.positions.get(e.a as usize)?,
+                *self.positions.get(e.b as usize)?,
+            ))
+        })
+    }
+}
+
+/// Sistema: construye la [`TrackCache`] la primera vez que hay pista completa para el patrón de
+/// ahora. Antes de `sync_track_view`. Lee el documento sin marcarlo.
+pub fn build_track_cache(
+    figure: Res<FinalFigureRes>,
+    document: Res<EditorDocumentRes>,
+    mut cache: ResMut<TrackCache>,
+) {
+    let Some((track, _)) = figure.complete_track() else { return };
+    let Some(hash) = figure.current_hash else { return };
+    if cache.hash == Some(hash) {
+        return;
+    }
+    let cp = document.0.to_crease_pattern().ok();
+    *cache = TrackCache::build(hash, track, cp.as_ref());
+}
+
+/// Sistema: los pliegues (montaña continua, valle discontinuo) sobre el papel del fotograma que
+/// se ve, con los mismos colores y trazos que en el plegado de siempre. Después de
+/// `sync_track_view`. Con la pista al mando el overlay de siempre calla (`draw_overlay`).
+pub fn draw_track_creases(
+    figure: Res<FinalFigureRes>,
+    cache: Res<TrackCache>,
+    camera: Single<&GlobalTransform, With<Camera3d>>,
+    mut gizmos: Gizmos,
+) {
+    if !figure.drives || cache.hash != figure.current_hash {
+        return;
+    }
+    let eye = camera.translation();
+    for (assignment, a, b) in cache.crease_segments() {
+        let Some(base) = crease_base_color(assignment) else { continue };
+        crease_line(
+            &mut gizmos,
+            assignment,
+            toward_eye(a, eye),
+            toward_eye(b, eye),
+            Color::srgb(base[0], base[1], base[2]),
+        );
+    }
+}
+
 /// Qué se pintó la última vez (para no reconstruir si nada cambió).
 #[derive(Default, PartialEq)]
 pub struct PaintKey {
@@ -152,6 +235,7 @@ pub fn sync_track_view(
     mut overlays: Query<&mut Visibility, (With<PenetrationOverlay>, Without<FigureSide>)>,
     mut sides: Query<&mut Visibility, (With<FigureSide>, Without<PenetrationOverlay>)>,
     appearance: Res<RenderAppearance>,
+    mut cache: ResMut<TrackCache>,
     mut painted: Local<Option<PaintKey>>,
 ) {
     let drives = drives_paper(&figure, mode.0, transition.0.is_settled_3d());
@@ -199,9 +283,16 @@ pub fn sync_track_view(
     let key = PaintKey { hash, bar: bar.to_bits() };
     if painted.as_ref() != Some(&key) {
         *painted = Some(key);
-        let Some(positions) = track_view::frame_positions(&track, &pose, bar) else { return };
-        let triangles = track_view::triangle_indices(&track);
-        let buffers = build_mesh_buffers(&triangles, &positions);
+        // Los triángulos no cambian con la barra: se calculan una vez por pista (`build_track_cache`).
+        if cache.hash != Some(hash) {
+            *cache = TrackCache::build(hash, &track, None);
+        }
+        let cache = &mut *cache;
+        if !track_view::frame_positions_into(&track, &pose, bar, &mut cache.positions) {
+            return;
+        }
+        let (positions, triangles) = (&cache.positions, &cache.triangles);
+        let buffers = build_mesh_buffers(triangles, positions);
         if let Some(mesh) = meshes.get_mut(&paper.0) {
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
             mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
@@ -212,7 +303,7 @@ pub fn sync_track_view(
             .filter_map(|&t| triangles.get(t as usize).copied())
             .collect();
         let lift = PENETRATION_LIFT_RATIO * track.diagonal as f32;
-        let red = penetration_buffers(&hit, &positions, lift);
+        let red = penetration_buffers(&hit, positions, lift);
         if let Some(mesh) = meshes.get_mut(&overlay.0) {
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, red.positions);
             mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, red.normals);
@@ -321,6 +412,62 @@ mod tests {
         assert!(penetration_buffers(&[], &pos, 0.01).positions.is_empty());
     }
 
+    /// GARANTIZA: la caché de la pista se construye UNA vez por patrón (no por fotograma), con los
+    /// pliegues del documento sobre la malla; solo se rehace si cambia la huella.
+    #[test]
+    fn the_cache_is_built_once_per_pattern_with_the_documents_creases() {
+        use bevy::ecs::system::RunSystemOnce;
+        use editor_core::generators;
+        let doc = generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        let track = crate::track_view::tests::track_of(&doc);
+        let pose = TrackPose::of(&track).unwrap();
+        let nodes = track.node_count();
+        let mut figure = with_track(7);
+        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        let mut world = World::new();
+        world.insert_resource(figure);
+        world.insert_resource(EditorDocumentRes(doc));
+        world.init_resource::<TrackCache>();
+
+        world.run_system_once(build_track_cache).unwrap();
+        let cache = world.resource::<TrackCache>();
+        assert_eq!(cache.hash, Some(7));
+        assert!(!cache.triangles.is_empty());
+        assert!(cache.creases.len() >= 20, "pliegues del Miura: {}", cache.creases.len());
+        assert!(cache.creases.iter().all(|e| (e.a as usize) < nodes && (e.b as usize) < nodes));
+
+        // Una marca en la caché sobrevive: con la misma huella no se rehace.
+        world.resource_mut::<TrackCache>().positions.push(Vec3::ONE);
+        world.run_system_once(build_track_cache).unwrap();
+        assert_eq!(world.resource::<TrackCache>().positions.len(), 1, "no se rehizo");
+
+        // Otro patrón (otra huella): se rehace.
+        world.resource_mut::<FinalFigureRes>().current_hash = Some(8);
+        world.run_system_once(build_track_cache).unwrap();
+        assert_eq!(
+            world.resource::<TrackCache>().hash,
+            Some(7),
+            "sin pista de esa huella no se toca"
+        );
+    }
+
+    /// GARANTIZA: los tramos de pliegue salen en las posiciones del fotograma mostrado, y los que
+    /// apuntan a un nodo que no existe (caché de otra pista) se saltan sin pánico.
+    #[test]
+    fn crease_segments_use_the_shown_frame_and_skip_missing_nodes() {
+        use crate::track_view::CreaseEdge;
+        let cache = TrackCache {
+            positions: vec![Vec3::ZERO, Vec3::X],
+            creases: vec![
+                CreaseEdge { a: 0, b: 1, assignment: CreaseAssignment::Valley },
+                CreaseEdge { a: 0, b: 9, assignment: CreaseAssignment::Mountain },
+            ],
+            ..Default::default()
+        };
+        let segs: Vec<_> = cache.crease_segments().collect();
+        assert_eq!(segs, vec![(CreaseAssignment::Valley, Vec3::ZERO, Vec3::X)]);
+    }
+
     /// Dos fotogramas de un triángulo; en el primero (barra a 0) el triángulo 0 se atraviesa.
     fn two_frame_track() -> FoldTrack {
         FoldTrack {
@@ -357,6 +504,7 @@ mod tests {
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
         world.insert_resource(RenderAppearance::default());
+        world.init_resource::<TrackCache>();
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
         let mut figure = with_track(7);
         let track = two_frame_track();
@@ -416,6 +564,7 @@ mod tests {
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
+        world.init_resource::<TrackCache>();
         world.insert_resource(RenderAppearance {
             mode: ViewMode::LayerDensity,
             ..Default::default()
