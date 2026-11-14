@@ -400,8 +400,14 @@ pub fn build_tmesh(ctx: &Ctx, hi: &Hito, lo: &Hito) -> TMesh {
                 .find(|c| ctx.topo.face_creases[f2].contains(c))
                 .filter(|&c| hi.asg[c].is_fold() || lo.asg[c].is_fold())
         };
-        let hmin = |o: usize| (cross2(paper[a], paper[b], paper[o]).abs() / lp.max(1e-300)).min(1.0);
-        let wh = hmin(t1.1).min(hmin(t2.1));
+        // altura mínima de cada ala (2A / arista mayor): una aguja no tiene diedro fiable
+        let minh = |ti: usize| {
+            let t = tris[ti];
+            let a2 = cross2(paper[t[0]], paper[t[1]], paper[t[2]]).abs();
+            let mx = (0..3).map(|e| (paper[t[e]] - paper[t[(e + 1) % 3]]).norm()).fold(0.0, f64::max);
+            a2 / mx.max(1e-300)
+        };
+        let wh = minh(t1.0).min(minh(t2.0));
         let hfloor: f64 = std::env::var("HMIN").ok().and_then(|v| v.parse().ok()).unwrap_or(1e-4);
         let mut h = Hinge { a, b, c: t1.1, d: t2.1, crease, th_hi: 0.0, th_lo: 0.0, le: lp, cal: Cal::default(), wgt: if wh < hfloor { 0.0 } else { 1.0 } };
         let (ah, al) = match crease {
@@ -898,4 +904,22 @@ pub fn signs_at(m: &TMesh, x: &[V3], lo: &Hito) -> (usize, usize, Vec<usize>) {
     }
     let bad: Vec<usize> = ok.iter().filter(|(_, &b)| !b).map(|(&c, _)| c).collect();
     (ok.values().filter(|&&b| b).count(), ok.len(), bad)
+}
+
+/// Estirado PROPIO del movimiento: |l − L(s)| / L_papel con L(s) el largo de reposo interpolado
+/// entre los dos hitos (sin el estirado que la figura de cada hito ya trae por los escalones
+/// de grosor). Aristas de papel ≥ `min_len`: (máximo, p99).
+pub fn strains_motion(m: &TMesh, x: &[V3], s: f64, power: f64, min_len: f64) -> (f64, f64) {
+    let w = s.clamp(0.0, 1.0).powf(power);
+    let mut v: Vec<f64> = m
+        .edges
+        .iter()
+        .filter(|e| e.lp >= min_len)
+        .map(|e| (((x[e.a] - x[e.b]).norm() - (e.llo + w * (e.lhi - e.llo))) / e.lp).abs())
+        .collect();
+    if v.is_empty() {
+        return (0.0, 0.0);
+    }
+    v.sort_by(|a, b| a.total_cmp(b));
+    (*v.last().unwrap(), v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)])
 }

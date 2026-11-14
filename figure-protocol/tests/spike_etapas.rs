@@ -388,11 +388,17 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let mut pen: Vec<Vec<usize>> = Vec::new();
     let (mut pen_peak, mut pen_peak_s, mut pen_frames) = (0usize, 0.0, 0usize);
     let (mut deep_peak, mut deep_peak_s, mut deep_frames) = (0usize, 0.0, 0usize);
+    let (mut mot_max, mut mot_p99) = (0.0f64, 0.0f64);
     let tau = ctx.thickness / ctx.d;
     let mut face_hits: std::collections::BTreeMap<usize, usize> = Default::default();
     let n = frames.len();
     for (k, f) in frames.iter().enumerate() {
         let (mx, p99, ei) = strains(&mesh, &f.x, 1e-3);
+        let (mmx, mp99) = strains_motion(&mesh, &f.x, f.s, p.power, 1e-3);
+        if k > 0 && k + 1 < n {
+            mot_max = mot_max.max(mmx);
+            mot_p99 = mot_p99.max(mp99);
+        }
         if k > 0 && k + 1 < n {
             if mx > smax {
                 smax = mx;
@@ -447,7 +453,7 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     let ok = rms <= 5e-3 && sg_ok == sg_n && !st.capped;
     let bytes = n * mesh.paper.len() * 12;
     let line = format!(
-        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (>τ/2) pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
+        "TRAMO {label}: {} pliegues cambian {:?}; malla {} nodos/{} tri (fusionados {}, quitados {}, no conformes {}, celdas fallidas {}); Möller en hitos hi {} lo {}; ¿LLEGA? {} (RMS al hito {:.3}%·D, salto de empalme {:.3}%·D, signos {}/{} malos {:?}, E fin {:.2e}, |g| {:.1e}); fotogramas {} ({} intermedios de salto; saltos {:?}); desplazamiento máx {:.3}%·D (s={:.3}) p99 {:.3}%·D; estirado en vuelo máx {:.2}% (s={:.3}, papel ({:.3};{:.3})) p99 máx {:.2}% (s={:.3}); estirado p99 de los hitos hi {:.2}% lo {:.2}%; estirado PROPIO del movimiento máx {:.2}% p99 máx {:.3}%; TRASPASO Möller estricto pico {} pares (s={:.3}), {:.1}% de fotogramas; PROFUNDO (>τ/2) pico {} pares (s={:.3}), {:.1}% de fotogramas, zonas {:?}; malla {:.2} s, marcha {:.1} s ({} resoluciones, {} pasos GN x {} u = {} unidades, {} reintentos, {} sin converger{}), medir {:.1} s; {} KB f32",
         moving.len(),
         moving,
         mesh.paper.len(),
@@ -480,6 +486,8 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
         sp99_s,
         100.0 * sp99_hi,
         100.0 * sp99_lo,
+        100.0 * mot_max,
+        100.0 * mot_p99,
         pen_peak,
         pen_peak_s,
         100.0 * pen_frames as f64 / n as f64,
@@ -792,5 +800,54 @@ fn etapas_fase_b() {
         }
         let counts: Vec<usize> = chain.iter().map(|h| h.folded().len()).collect();
         println!("   plegados por hito (papel -> figura): {counts:?}");
+    }
+}
+
+/// Diagnóstico del mal condicionamiento: gradiente por término tras un trozo de marcha.
+/// `DIAG_K` = tramo de SEL, `DIAG_S` = s final de la marcha corta.
+#[test]
+#[ignore = "spike F4-T1e: diagnóstico"]
+fn etapas_diag() {
+    let (_cp, ctx) = crane();
+    let mut log = Vec::new();
+    let chain = crane_chain(&ctx, &mut log);
+    let sel: Vec<usize> = std::env::var("SEL").unwrap_or("9,8,7,5,1,0".into()).split(',').map(|s| s.parse().unwrap()).collect();
+    let k: usize = std::env::var("DIAG_K").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let s_end: f64 = std::env::var("DIAG_S").ok().and_then(|v| v.parse().ok()).unwrap_or(0.95);
+    let mesh = tramo::build_tmesh(&ctx, &chain[sel[k]], &chain[sel[k + 1]]);
+    let p = tramo::Params::default();
+    let model = tramo::Model { m: &mesh, p: p.clone() };
+    let cur0 = tramo::initial_cur(&mesh, &mesh.x_hi);
+    let (frames, st) = tramo::march(&model, mesh.x_hi.clone(), cur0.clone(), 1.0, s_end);
+    let x = &frames.last().unwrap().x;
+    let cur = tramo::initial_cur(&mesh, x);
+    println!("marcha hasta s={s_end}: {} pasos, {} sin converger, |g| fin {:.2e}", st.lm_steps, st.unconverged, st.gmax_end);
+    for (name, kb, ka, kc, kf) in [("barras", 1.0, 0.0, 0.0, 0.0), ("área", 0.0, 1.0, 0.0, 0.0), ("pliegues", 0.0, 0.0, 1e-5, 0.0), ("caras", 0.0, 0.0, 0.0, 1e-5)] {
+        let mut q = p.clone();
+        q.kb = kb;
+        q.ka = ka;
+        q.kc = kc;
+        q.kf = kf;
+        let md = tramo::Model { m: &mesh, p: q };
+        let ev = md.eval(x, &cur, s_end, None);
+        let mut gi: Vec<(f64, usize)> = ev.g.iter().enumerate().map(|(i, v)| (v.norm(), i)).collect();
+        gi.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let top: Vec<String> = gi.iter().take(4).map(|(g, i)| format!("nodo {i} |g| {g:.2e} papel ({:.4};{:.4})", mesh.paper[*i].x * ctx.d, mesh.paper[*i].y * ctx.d)).collect();
+        println!("  {name}: E {:.3e}, |g| máx {:.3e}; {:?}", ev.e, gi[0].0, top);
+    }
+    // elementos del nodo peor
+    let ev = model.eval(x, &cur, s_end, None);
+    let worst = ev.g.iter().enumerate().max_by(|a, b| a.1.norm().total_cmp(&b.1.norm())).unwrap().0;
+    for (ti, t) in mesh.tris.iter().enumerate() {
+        if t.contains(&worst) {
+            let (ap, ah, al) = mesh.area[ti];
+            let a3 = 0.5 * (x[t[1]] - x[t[0]]).cross(&(x[t[2]] - x[t[0]])).norm();
+            println!("   tri {ti} cara {} área papel {ap:.2e} hi {ah:.2e} lo {al:.2e} ahora {a3:.2e}", mesh.tri_face[ti]);
+        }
+    }
+    for e in &mesh.edges {
+        if e.a == worst || e.b == worst {
+            println!("   arista lp {:.2e} lhi {:.2e} llo {:.2e} ahora {:.2e}", e.lp, e.lhi, e.llo, (x[e.a] - x[e.b]).norm());
+        }
     }
 }
