@@ -872,3 +872,31 @@ fn etapas_diag() {
         }
     }
 }
+
+/// Fase B: el tramo del «colapso» (último hito automático -> papel) de cada patrón, y si
+/// `TODOS=1` todos sus tramos. `MAX_STEPS` acota el trabajo.
+#[test]
+#[ignore = "spike F4-T1e: fase B, tramos"]
+fn etapas_fase_b_tramos() {
+    let mut p = tramo::Params::default();
+    if let Ok(v) = std::env::var("MAX_STEPS") {
+        p.max_steps = v.parse().unwrap();
+    }
+    let all = std::env::var("TODOS").is_ok();
+    for (name, cp) in cases() {
+        let Some(ctx) = prepare(&name, &cp) else { continue };
+        let mut log = Vec::new();
+        let (chain, _, _) = auto_chain(&ctx, &mut log);
+        let n = chain.len();
+        let ks: Vec<usize> = if all { (0..n - 1).collect() } else { vec![0] };
+        for k in ks {
+            let (lo, hi) = (&chain[k], &chain[k + 1]);
+            let label = format!("{name} H{}->H{} ({} -> {} plegados)", k + 1, k, hi.folded().len(), lo.folded().len());
+            let out = run_tramo(&ctx, hi, lo, &label, None, p.clone());
+            println!("{}", out.line);
+            if let Some(dir) = out_dir() {
+                draw_tramo(&format!("{dir}/b_{name}_{k}.png"), &out, 6);
+            }
+        }
+    }
+}
