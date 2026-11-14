@@ -488,6 +488,10 @@ pub struct Params {
     /// Trayectoria prescrita de los nodos atados (si no está vacía, en lugar de la interpolación
     /// lineal `x_lo + w·(x_hi − x_lo)`): `pin_lo` es el extremo en s = 0.
     pub pin_lo: Vec<V3>,
+    /// Nodos atados con un resorte BLANDO (`pin_ksoft`): la solapa que envuelve al grupo puede
+    /// separarse lo que la geometría le obligue, pero vuelve a su interpolación si nada la empuja.
+    pub pin_soft: Vec<bool>,
+    pub pin_ksoft: f64,
 }
 
 impl Default for Params {
@@ -511,6 +515,8 @@ impl Default for Params {
             pin_k: 0.0,
             pin_lin: false,
             pin_lo: Vec::new(),
+            pin_soft: Vec::new(),
+            pin_ksoft: 0.0,
         }
     }
 }
@@ -667,9 +673,10 @@ impl<'a> Model<'a> {
             }
         }
         if self.p.pin_k > 0.0 {
-            let k = self.p.pin_k;
             for i in 0..x.len() {
-                if !self.pinned(i) {
+                let soft = self.p.pin_ksoft > 0.0 && self.p.pin_soft.get(i).copied().unwrap_or(false);
+                let k = if soft { self.p.pin_ksoft } else { self.p.pin_k };
+                if !self.pinned(i) && !soft {
                     continue;
                 }
                 let d = x[i] - self.pin_target(i, s);

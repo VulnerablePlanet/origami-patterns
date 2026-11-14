@@ -406,8 +406,12 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
                 (0..2).all(|i| (0..2).all(|j| (a.m[i][j] - b.m[i][j]).abs() < 1e-9) && (a.t[i] - b.t[i]).abs() < 1e-9 * ctx.d)
             })
             .collect();
+        // F4-T1f: QUIETO = mismo mapa en los dos hitos, SIEMPRE (antes, si menos de la mitad
+        // de las caras conservaba el mapa, se invertía la etiqueta: en el estrechado x4 y en el
+        // colapso «resto» eran caras que SÍ se mueven). MOVE_MAJ=1 restaura lo anterior.
         let nsame = same.iter().filter(|b| **b).count();
-        same.iter().map(|&s| if 2 * nsame >= same.len() { !s } else { s }).collect()
+        let maj = std::env::var("MOVE_MAJ").is_ok();
+        same.iter().map(|&s| if !maj || 2 * nsame >= same.len() { !s } else { s }).collect()
     };
     // HOLGURA (OPEN=fracción): los pliegues plegados en los dos hitos que tocan una cara que se
     // solapa con el grupo se abren un poco en vuelo (bump sin(πs)) y se vuelven a cerrar
@@ -483,9 +487,27 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
     };
     // PIN=k: la parte quieta sigue la interpolación lineal entre hitos (resorte de rigidez k);
     // PIN_RING=r deja SUELTAS las caras quietas de anillo ≤ r (la solapa que envuelve al grupo)
-    if let Some(k) = std::env::var("PIN").ok().and_then(|v| v.parse::<f64>().ok()) {
-        let rmax: usize = std::env::var("PIN_RING").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let tk = label.split_whitespace().next().unwrap_or("");
+    let envk = |name: &str| std::env::var(format!("{name}_{tk}")).or_else(|_| std::env::var(name)).ok();
+    if let Some(k) = envk("PIN").and_then(|v| v.parse::<f64>().ok()).filter(|k| *k > 0.0) {
+        let rmax: usize = envk("PIN_RING").and_then(|v| v.parse().ok()).unwrap_or(0);
         let mut pin = qn.clone();
+        // PIN_HINGE=1: también los nodos de la BISAGRA (caras quietas y móviles a la vez); solo
+        // tiene sentido en un pliegue simple (el eje no se mueve)
+        if envk("PIN_HINGE").as_deref() == Some("1") {
+            let mut fs: Vec<(bool, bool)> = vec![(false, false); qn.len()];
+            for (t, tri) in mesh.tris.iter().enumerate() {
+                for &v in tri {
+                    if moving[mesh.tri_face[t]] {
+                        fs[v].0 = true;
+                    } else {
+                        fs[v].1 = true;
+                    }
+                }
+            }
+            let nh = (0..qn.len()).filter(|&i| fs[i].0 && fs[i].1).inspect(|&i| pin[i] = true).count();
+            println!("   {label}: PIN_HINGE: {nh} nodos de bisagra atados");
+        }
         for (t, tri) in mesh.tris.iter().enumerate() {
             if ring[mesh.tri_face[t]] <= rmax {
                 for &v in tri {
@@ -494,6 +516,12 @@ fn run_tramo(ctx: &Ctx, hi: &Hito, lo: &Hito, label: &str, cal: Option<String>, 
             }
         }
         println!("   {label}: PIN k={k:e}, sueltas las caras de anillo ≤ {rmax}: {} nodos atados de {} quietos", pin.iter().filter(|b| **b).count(), qidx.len());
+        // PIN_SOFT=k': las caras quietas sueltas (anillo ≤ r) atadas con un resorte BLANDO
+        if let Some(ks) = envk("PIN_SOFT").and_then(|v| v.parse::<f64>().ok()) {
+            p.pin_soft = (0..qn.len()).map(|i| qn[i] && !pin[i]).collect();
+            p.pin_ksoft = ks;
+            println!("   {label}: PIN_SOFT k'={ks:e} en {} nodos", p.pin_soft.iter().filter(|b| **b).count());
+        }
         p.pin = pin;
         p.pin_k = k;
         p.pin_lin = std::env::var("PIN_W").map(|v| v == "lin").unwrap_or(false);
