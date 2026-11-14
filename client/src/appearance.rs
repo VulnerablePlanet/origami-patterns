@@ -179,6 +179,9 @@ pub struct RenderAppearance {
     /// Opacidad del papel, de [`MIN_PAPER_OPACITY`] a 1 (por defecto 1 = sin translucidez). Vale
     /// para todos los modos. ILUSTRATIVA: no mide nada, solo deja ver lo que hay dentro.
     pub paper_opacity: f32,
+    /// «Textura de papel»: grano y fibra sutiles sobre el papel NATURAL (los modos de colores no la
+    /// usan: sus colores son los de la leyenda). ILUSTRATIVA.
+    pub paper_texture: bool,
     pub front_color: [u8; 3],
     pub back_color: [u8; 3],
     /// En «Anverso / reverso»: aplicar también la luz difusa para que se lea el relieve.
@@ -193,6 +196,7 @@ impl Default for RenderAppearance {
         Self {
             mode: ViewMode::default(),
             paper_opacity: 1.0,
+            paper_texture: true,
             front_color: FRONT_COLOR,
             back_color: BACK_COLOR,
             shade_front_back: true,

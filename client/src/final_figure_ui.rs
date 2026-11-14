@@ -244,6 +244,10 @@ fn appearance_section(
                 .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
                 .text("Opacidad del papel"),
         );
+        ui.checkbox(&mut appearance.paper_texture, "Textura de papel").on_hover_text(
+            "Grano y fibra sutiles sobre el papel natural (ilustrativo). Los modos de colores no \
+             la llevan para no alterar los colores de la leyenda. Se ve en el papel de la pista.",
+        );
         if is_translucent(appearance.paper_opacity) {
             ui.weak(
                 "Ilustrativo: deja ver los pliegues y las capas que quedan dentro. Con varias \

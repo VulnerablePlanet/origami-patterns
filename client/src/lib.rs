@@ -62,6 +62,7 @@ pub mod input_gate;
 pub mod input_map;
 pub mod keyboard;
 pub mod legacy_autosave;
+pub mod paper_grain;
 pub mod physics_pacing;
 pub mod picking;
 pub mod presets;

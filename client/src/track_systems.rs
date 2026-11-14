@@ -148,6 +148,8 @@ pub struct TrackCache {
     pub creases: Vec<track_view::CreaseEdge>,
     /// Capa de cada triángulo (modo «Capas por color»); vacío si la figura aún no está.
     pub layers: TrackLayers,
+    /// Coordenadas de textura (papel sin plegar), tres por triángulo; no cambian con la barra.
+    pub uvs: Vec<[f32; 2]>,
     /// Posiciones de render del fotograma que se ve (las escribe `sync_track_view`).
     pub positions: Vec<Vec3>,
 }
@@ -162,9 +164,11 @@ impl TrackCache {
         cp: Option<&CreasePattern>,
         figure: Option<(&FigureMesh, &TrackPose)>,
     ) -> TrackCache {
+        let triangles = track_view::triangle_indices(track);
         TrackCache {
             hash: Some(hash),
-            triangles: track_view::triangle_indices(track),
+            uvs: crate::paper_grain::grain_uvs(track, &triangles),
+            triangles,
             creases: cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default(),
             layers: figure
                 .map(|(mesh, pose)| track_layers::track_layers(track, pose, mesh))
@@ -263,6 +267,14 @@ pub fn sync_track_view(
             // El modelo rígido solo reescribe la malla si cambió: se le hace saber que la
             // malla ya no es suya.
             model.set_changed();
+            // Y se retiran las coordenadas de textura de la pista: el modelo rígido y la física
+            // escriben otra cantidad de vértices, y unas UV de más largo distinto invalidarían
+            // la malla.
+            if let Some(mesh) = meshes.get_mut(&paper.0) {
+                if mesh.attribute(Mesh::ATTRIBUTE_UV_0).is_some() {
+                    mesh.remove_attribute(Mesh::ATTRIBUTE_UV_0);
+                }
+            }
         }
     }
     // Modos de capas: la figura certificada sustituye al papel solo con la barra al 100 %.
@@ -299,6 +311,8 @@ pub fn sync_track_view(
     let hash = figure.current_hash.unwrap_or_default();
     let key = PaintKey { hash, bar: bar.to_bits() };
     if painted.as_ref() != Some(&key) {
+        // Otro patrón con igual número de vértices tendría UV de la misma longitud pero ajenas.
+        let new_pattern = painted.as_ref().map(|k| k.hash) != Some(hash);
         *painted = Some(key);
         // Los triángulos no cambian con la barra: se calculan una vez por pista (`build_track_cache`).
         if cache.hash != Some(hash) {
@@ -314,6 +328,12 @@ pub fn sync_track_view(
             mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
             mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
             mesh.insert_indices(Indices::U32(buffers.indices));
+            // Las UV son de la pista (no de la barra): se escriben solo si faltan o no encajan.
+            if new_pattern
+                || mesh.attribute(Mesh::ATTRIBUTE_UV_0).map(|a| a.len()) != Some(cache.uvs.len())
+            {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, cache.uvs.clone());
+            }
         }
         let hit: Vec<[usize; 3]> = track_view::penetrating_at(&track, bar)
             .iter()
@@ -567,6 +587,14 @@ mod tests {
             |w: &World| w.resource::<Assets<Mesh>>().get(&paper_handle).unwrap().count_vertices();
         assert!(world.resource::<FinalFigureRes>().drives);
         assert_eq!(vertices(&world), 3, "la malla del papel es la de la pista");
+        let has_uv = |w: &World| {
+            w.resource::<Assets<Mesh>>()
+                .get(&paper_handle)
+                .unwrap()
+                .attribute(Mesh::ATTRIBUTE_UV_0)
+                .map(|a| a.len())
+        };
+        assert_eq!(has_uv(&world), Some(3), "coordenadas de textura del papel sin plegar");
         assert_eq!(world.resource::<FinalFigureRes>().penetrating, 1);
         assert_eq!(
             *world.get::<Visibility>(overlay).unwrap(),
@@ -588,6 +616,11 @@ mod tests {
         world.run_system_once(sync_track_view).unwrap();
         assert!(!world.resource::<FinalFigureRes>().drives);
         assert!(world.resource_ref::<FoldModelRes>().is_changed(), "el rigido recupera la malla");
+        assert_eq!(
+            has_uv(&world),
+            None,
+            "sin la pista la malla es de otro dueño: unas UV viejas la romperian"
+        );
     }
 
     /// GARANTIZA, con el sistema real: un modo de capas pinta la figura certificada (y esconde el

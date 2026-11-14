@@ -76,6 +76,37 @@ pub fn apply_paper_opacity(
     status.opacity_applied = Some(opacity.to_bits());
 }
 
+/// La textura de grano del papel (una imagen pequeña generada en código, ver `paper_grain`).
+#[derive(Resource)]
+pub struct PaperGrain(pub Handle<Image>);
+
+/// Sistema: pone o quita la textura de grano en el material del papel NATURAL. Solo con el modo
+/// natural a la vista y «Textura de papel» activada; los modos de colores no la llevan (sus
+/// colores son los de la leyenda). Solo toca el material cuando la decisión cambia.
+pub fn apply_paper_texture(
+    appearance: Res<RenderAppearance>,
+    figure: Res<FinalFigureRes>,
+    grain: Res<PaperGrain>,
+    natural: Query<&MeshMaterial3d<StandardMaterial>, With<PaperSurface>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut status: ResMut<AppearanceStatus>,
+) {
+    let want =
+        appearance.paper_texture && appearance.effective_mode(figure.layers) == ViewMode::Natural;
+    if status.texture_applied == Some(want) {
+        return;
+    }
+    // Al arrancar sin textura que poner no hay nada que cambiar: el material es el de siempre.
+    if want || status.texture_applied.is_some() {
+        for handle in natural.iter().map(|m| &m.0) {
+            if let Some(material) = materials.get_mut(handle) {
+                material.base_color_texture = want.then(|| grain.0.clone());
+            }
+        }
+    }
+    status.texture_applied = Some(want);
+}
+
 /// Lo que la última pasada construyó (para no repintar si nada cambió) y el dato que la leyenda
 /// necesita: el máximo real de capas de la figura.
 #[derive(Resource, Default)]
@@ -86,6 +117,8 @@ pub struct AppearanceStatus {
     pub layer_color_max: Option<u32>,
     /// La opacidad (bits de f32) ya aplicada a los materiales; `None` = ninguna todavía.
     opacity_applied: Option<u32>,
+    /// Si la textura de grano está puesta en el material natural (`None` = aún no se decidió).
+    texture_applied: Option<bool>,
     paper_key: Option<(ViewMode, RenderAppearance, Vec<[f32; 3]>)>,
     figure_key: Option<(u64, ViewMode, RenderAppearance)>,
 }
@@ -99,7 +132,9 @@ pub fn setup_appearance_surfaces(
     mut commands: Commands,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
+    commands.insert_resource(PaperGrain(images.add(crate::paper_grain::paper_grain_image())));
     let material = |cull: Face| StandardMaterial {
         base_color: Color::WHITE,
         unlit: true,
@@ -444,6 +479,59 @@ mod tests {
             [(1.0, AlphaMode::Opaque); 3],
             "de vuelta al material de siempre"
         );
+    }
+
+    /// GARANTIZA, con el sistema real: la textura de grano se pone SOLO con el modo natural a la
+    /// vista y «Textura de papel» activada; en un modo de colores (o desactivada) se quita, y no
+    /// se reescribe el material si la decisión no cambia.
+    #[test]
+    fn the_grain_texture_is_only_on_the_natural_material_with_the_option_on() {
+        let mut world = World::new();
+        let mut materials = Assets::<StandardMaterial>::default();
+        let natural = materials.add(StandardMaterial::default());
+        world.insert_resource(materials);
+        let mut images = Assets::<Image>::default();
+        let grain = images.add(crate::paper_grain::paper_grain_image());
+        world.insert_resource(images);
+        world.insert_resource(PaperGrain(grain.clone()));
+        world.insert_resource(RenderAppearance::default());
+        world.insert_resource(FinalFigureRes::default());
+        world.insert_resource(AppearanceStatus::default());
+        world.spawn((PaperSurface, MeshMaterial3d(natural.clone())));
+        let texture = |w: &World| {
+            w.resource::<Assets<StandardMaterial>>()
+                .get(&natural)
+                .unwrap()
+                .base_color_texture
+                .clone()
+        };
+
+        world.run_system_once(apply_paper_texture).unwrap();
+        assert_eq!(texture(&world), Some(grain.clone()), "natural + opcion activa por defecto");
+
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::FrontBack;
+        world.run_system_once(apply_paper_texture).unwrap();
+        assert_eq!(texture(&world), None, "un modo de colores no lleva textura");
+
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::Natural;
+        world.resource_mut::<RenderAppearance>().paper_texture = false;
+        world.run_system_once(apply_paper_texture).unwrap();
+        assert_eq!(texture(&world), None, "desactivada");
+
+        // Un modo que cae a natural por no estar disponible SÍ lleva textura (se ve natural).
+        world.resource_mut::<RenderAppearance>().paper_texture = true;
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::LayerColor;
+        world.run_system_once(apply_paper_texture).unwrap();
+        assert_eq!(texture(&world), Some(grain.clone()), "sin pista el modo cae a natural");
+
+        // Misma decision: no se reescribe (un valor puesto a mano sobrevive).
+        world
+            .resource_mut::<Assets<StandardMaterial>>()
+            .get_mut(&natural)
+            .unwrap()
+            .base_color_texture = None;
+        world.run_system_once(apply_paper_texture).unwrap();
+        assert_eq!(texture(&world), None, "sin cambios no se toca");
     }
 
     /// GARANTIZA: el mapa de tonos solo se quita mientras un modo propio está a la vista.
