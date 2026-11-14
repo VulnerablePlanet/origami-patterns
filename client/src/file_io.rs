@@ -736,6 +736,46 @@ fn loaded_message(note: Option<String>) -> String {
     }
 }
 
+/// LA REJILLA NO DESAPARECE por cargar un archivo. Si la rejilla resuelta no
+/// pinta NI UNA linea interior (todas las familias en 0 o 1: una division son
+/// solo los bordes del papel) se pone una a la ESCALA de lo dibujado, y la
+/// division base (la que se hereda al reencender «Sin rejilla») se alinea con ella.
+///
+/// Respeta `GridSpec::Off`: apagarla a mano en el panel es decision del usuario
+/// y se conserva. Lo que un archivo no puede hacer es dejarla pelada por un
+/// valor transitorio del import (division 1 heredada cuando el patron no
+/// re-planariza y se salta la inferencia).
+fn ensure_visible_grid(doc: &mut EditorDocument) {
+    use editor_core::document::{GridFamilies, GridSpec};
+    if doc.grid_spec() == GridSpec::Off {
+        return;
+    }
+    let f = doc.grid_families();
+    let visible = f.vertical > 1 || f.horizontal > 1 || f.diag45 > 0;
+    if visible {
+        // La division base tambien: un `Off -> Inherit` posterior no puede caer en 1x1.
+        if doc.grid_divisions() <= 1 {
+            let _ = doc.set_grid_divisions(f.vertical.max(f.horizontal).max(f.diag45).max(4));
+        }
+        return;
+    }
+    let vertices: Vec<(f64, f64)> = doc
+        .elements()
+        .iter()
+        .flat_map(|e| {
+            let (a, b) = e.kind.endpoints();
+            [a, b]
+        })
+        .collect();
+    let escala = editor_core::grid_inference::grid_by_scale(doc.paper_extent(), &vertices);
+    let _ = doc.set_grid_divisions(escala.vertical.max(escala.horizontal));
+    doc.set_grid_families(GridFamilies {
+        vertical: if f.vertical > 1 { f.vertical } else { escala.vertical },
+        horizontal: if f.horizontal > 1 { f.horizontal } else { escala.horizontal },
+        diag45: f.diag45,
+    });
+}
+
 /// Parsea texto entrante como proyecto o patrón (FOLD/`.cp`, decidido por
 /// [`sniff_format`] — Decisión 6 del diseño) y lo deja como documento. El
 /// segundo elemento es las preferencias de vista del proyecto (`None` para
@@ -748,7 +788,9 @@ fn parse_incoming(
     match kind {
         IncomingKind::Project => {
             let file = formats::project::load_project(text).map_err(|e| e.to_string())?;
-            Ok((file.document, file.view, None))
+            let mut document = file.document;
+            ensure_visible_grid(&mut document);
+            Ok((document, file.view, None))
         }
         IncomingKind::Pattern => {
             // TODOS los avisos del import llegan a la barra de estado, no
@@ -1016,6 +1058,10 @@ fn document_from_pattern_localizando(
             ));
         }
     }
+
+    // La inferencia de arriba no corre si el patron no re-planariza: sin esta red
+    // el documento se quedaba con la division transitoria del import (1).
+    ensure_visible_grid(&mut doc);
 
     let mut faltan = None;
     // Sin patron planarizado no hay vertices que medir, y el usuario ya tiene el
@@ -1642,6 +1688,72 @@ mod tests {
             bajo.contains("pliega") || bajo.contains("planariza"),
             "el aviso dice por que no plegara todavia: {n}"
         );
+    }
+
+    /// Lineas INTERIORES que pinta la rejilla del lienzo para este documento
+    /// (las mismas cuentas que `draw_editor`).
+    fn lineas_de_rejilla(doc: &EditorDocument) -> usize {
+        let steps = doc.grid_steps();
+        let mut n = crate::editor::grid_lines_layout_extent(
+            doc.paper_extent(),
+            steps.vertical,
+            steps.horizontal,
+        )
+        .len();
+        if let Some(sd) = steps.diag45 {
+            n += crate::editor::grid_diagonals_layout_extent(doc.paper_extent(), sd).len();
+        }
+        n
+    }
+
+    /// GARANTIZA que la rejilla NO DESAPARECE nunca al importar: tampoco cuando el
+    /// patron no re-planariza. Ese camino se salta la inferencia y dejaba el
+    /// documento con la division transitoria del import (1) HEREDADA: una
+    /// cuadricula de 1x1, que son solo los bordes del papel, es decir, NINGUNA.
+    #[test]
+    fn un_patron_que_no_pliega_conserva_la_rejilla() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="1" x2="3" y2="2" stroke="#ff0000"/>
+        </svg>"##;
+        let (doc, _prefs, _note) = parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern)
+            .expect("un patron con un pliegue colgante SE ABRE");
+        assert!(lineas_de_rejilla(&doc) > 0, "la rejilla se pinta: {:?}", doc.grid_steps());
+        // Y si el usuario la apaga y la vuelve a encender, vuelve con lineas.
+        let mut doc = doc;
+        doc.set_grid_spec(editor_core::document::GridSpec::Off);
+        doc.set_grid_spec(editor_core::document::GridSpec::Inherit);
+        assert!(lineas_de_rejilla(&doc) > 0, "reencenderla no la deja en 1x1");
+    }
+
+    /// GARANTIZA que abrir un PROYECTO guardado con una rejilla heredada de 1x1
+    /// (el que salio del bug de arriba) la recupera con una a la escala del papel.
+    #[test]
+    fn abrir_un_proyecto_con_rejilla_de_1x1_la_recupera() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="1" x2="3" y2="2" stroke="#ff0000"/>
+        </svg>"##;
+        let (mut doc, _p, _n) =
+            parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern).expect("abre");
+        // Reproduce el proyecto defectuoso guardado por versiones anteriores.
+        doc.set_grid_spec(editor_core::document::GridSpec::Inherit);
+        doc.set_grid_divisions(1).unwrap();
+        let json = formats::project::save_project("p", &doc, None);
+        let (abierto, _v, _n) = parse_incoming(&json, IncomingKind::Project).expect("abre");
+        assert!(lineas_de_rejilla(&abierto) > 0, "{:?}", abierto.grid_steps());
+    }
+
+    /// El FOLD de la grulla (Rabbit Ear), por el camino de la app: rejilla visible.
+    #[test]
+    fn la_grulla_importada_tiene_rejilla_visible() {
+        let Ok(text) = std::fs::read_to_string(r"C:\Users\sergi\Downloads\crane.fold") else {
+            eprintln!("sin crane.fold: test omitido");
+            return;
+        };
+        let (doc, _p, _n) = parse_incoming(&text, IncomingKind::Pattern).expect("importa");
+        eprintln!("grulla: spec {:?} steps {:?}", doc.grid_spec(), doc.grid_steps());
+        assert!(lineas_de_rejilla(&doc) > 0);
     }
 
     /// PDF minimo con un content stream (los tests de aviso del import PDF).
