@@ -36,7 +36,9 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 /// * 3: en la pista por etapas lo quieto de los pliegues simples sigue la interpolación entre sus
 ///   hitos (el orden de capas esperado es el físico) y solo se marca el traspaso con corte de más
 ///   de 5 grosores entre capas que no se tocan en ningún hito del tramo.
-pub const GENERATOR_VERSION: u32 = 3;
+/// * 4: el Cholesky en perfil suma su producto escalar con 8 acumuladores (otro redondeo; mismos
+///   pasos de Gauss-Newton, ±3 fotogramas de relleno de un salto en el waterbomb 3).
+pub const GENERATOR_VERSION: u32 = 4;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

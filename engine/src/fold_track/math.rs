@@ -41,6 +41,29 @@ pub(crate) fn unwrap(th: f64, prev: f64) -> f64 {
     t
 }
 
+/// Producto escalar con OCHO acumuladores independientes: el bucle de un solo acumulador
+/// encadena cada resta con la anterior (va al ritmo de la latencia de la suma, sin vectorizar);
+/// con ocho, el compilador lo vectoriza y las sumas se solapan. Cambia el orden de las sumas
+/// (el redondeo, no la precisión). Es el núcleo del Cholesky en perfil.
+#[inline]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut acc = [0.0f64; 8];
+    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (ra, rb) = (ca.remainder(), cb.remainder());
+    for (x, y) in ca.zip(cb) {
+        for l in 0..8 {
+            acc[l] += x[l] * y[l];
+        }
+    }
+    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    for (x, y) in ra.iter().zip(rb) {
+        s += x * y;
+    }
+    s
+}
+
 /// Matriz simétrica definida positiva por bloques 3×3, en perfil (skyline) con orden RCM.
 pub(crate) struct Skyline {
     n: usize,
@@ -141,18 +164,15 @@ impl Skyline {
             for j in fi..=i {
                 let fj = self.first[j];
                 let k0 = fi.max(fj);
-                let mut s = self.rows[i][j - fi];
-                {
+                let s = {
                     let (ri, rj) = if j < i {
                         let (lo, hi) = self.rows.split_at(i);
                         (&hi[0], &lo[j])
                     } else {
                         (&self.rows[i], &self.rows[i])
                     };
-                    for k in k0..j {
-                        s -= ri[k - fi] * rj[k - fj];
-                    }
-                }
+                    ri[j - fi] - dot(&ri[k0 - fi..j - fi], &rj[k0 - fj..j - fj])
+                };
                 if j < i {
                     let d = self.rows[j][j - fj];
                     self.rows[i][j - fi] = s / d;
@@ -284,6 +304,68 @@ mod tests {
                     x[i][k],
                     xd[3 * i + k]
                 );
+            }
+        }
+    }
+
+    /// Una malla de 12x12 nodos (perfiles de decenas de columnas, más largos que el bloque del
+    /// producto escalar): el perfil resuelve lo mismo que el Cholesky denso.
+    #[test]
+    fn el_cholesky_en_perfil_de_una_rejilla_coincide_con_el_denso() {
+        let side = 12;
+        let nn = side * side;
+        let id = |r: usize, c: usize| r * side + c;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nn];
+        let mut pairs = Vec::new();
+        for r in 0..side {
+            for c in 0..side {
+                for (dr, dc) in [(0, 1), (1, 0), (1, 1)] {
+                    if r + dr < side && c + dc < side {
+                        let (u, v) = (id(r, c), id(r + dr, c + dc));
+                        adj[u].push(v);
+                        adj[v].push(u);
+                        pairs.push((u, v));
+                    }
+                }
+            }
+        }
+        let mut sky = Skyline::new(nn, &adj);
+        let mut dense = nalgebra::DMatrix::<f64>::zeros(3 * nn, 3 * nn);
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f64 / 1000.0
+        };
+        let mut put = |sky: &mut Skyline, a: usize, b: usize, mm: Matrix3<f64>| {
+            sky.add(a, b, &mm);
+            for i in 0..3 {
+                for j in 0..3 {
+                    dense[(3 * a + i, 3 * b + j)] += mm[(i, j)];
+                    if a != b {
+                        dense[(3 * b + j, 3 * a + i)] += mm[(i, j)];
+                    }
+                }
+            }
+        };
+        for &(u, v) in &pairs {
+            let w = V3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5);
+            let m = w * w.transpose() + Matrix3::identity() * (0.1 + rnd());
+            put(&mut sky, u, u, m);
+            put(&mut sky, v, v, m);
+            put(&mut sky, v, u, -m * 0.9);
+        }
+        assert!(sky.factor());
+        let b: Vec<V3> = (0..nn).map(|i| V3::new(rnd(), (i % 7) as f64, -rnd())).collect();
+        let x = sky.solve(&b);
+        let bd = nalgebra::DVector::from_iterator(3 * nn, b.iter().flat_map(|v| [v.x, v.y, v.z]));
+        let xd = dense.cholesky().unwrap().solve(&bd);
+        let scale = xd.amax();
+        for i in 0..nn {
+            for k in 0..3 {
+                let e = (x[i][k] - xd[3 * i + k]).abs();
+                assert!(e < 1e-10 * scale, "{} frente a {}", x[i][k], xd[3 * i + k]);
             }
         }
     }
