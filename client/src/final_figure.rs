@@ -1897,7 +1897,8 @@ mod tests {
         );
         eprintln!(
             "traspaso: {} fotogramas (pico {} triangulos), final {}; empalme {:.2e}; estirado \
-             propio p99 {:.2e}; salto {:.2e}; rms plano {:.2e}; unidades por etapa {:?}",
+             propio p99 {:.2e}; salto {:.2e}; rms plano {:.2e}; unidades {} (por etapa, el \
+             intento que valió: {:?})",
             m.pen_frames,
             m.pen_peak,
             m.pen_end,
@@ -1905,6 +1906,7 @@ mod tests {
             m.strain_motion_p99_max,
             m.disp_max,
             m.rms_flat,
+            m.work_units,
             m.stage_units
         );
         let n = track.node_count();
@@ -1941,6 +1943,33 @@ mod tests {
                 moved
             );
             prev = Some(k);
+        }
+        // traspaso por TRAMO: fotogramas marcados (`penetrating`, lo que la vista pinta en rojo)
+        // y con traspaso Möller estricto sin umbral (en f32), y unidades de trabajo del tramo
+        let total = t0.elapsed().as_secs_f64();
+        let units: u64 = m.stage_units.iter().sum();
+        eprintln!("tramo  op               fotogramas  marcados(%)  estricto(%)  unidades  ~s");
+        for j in 1..m.milestones.len() {
+            let (a, b) = (m.milestones[j - 1].frame as usize, m.milestones[j].frame as usize);
+            let from = if j == 1 { a } else { a + 1 };
+            let ks: Vec<usize> = (from..=b).collect();
+            let red = ks.iter().filter(|&&k| !track.penetrating(k).is_empty()).count();
+            let raw = ks
+                .iter()
+                .filter(|&&k| !engine::fold_track::strict_penetrating(&track, k).is_empty())
+                .count();
+            let u = m.stage_units.get(j - 1).copied().unwrap_or(0);
+            let pct = |c: usize| 100.0 * c as f64 / ks.len().max(1) as f64;
+            eprintln!(
+                "{:>3}    {:<16} {:>10}  {:>11.1}  {:>11.1}  {:>8}  {:>5.1}",
+                j,
+                format!("{:?}", m.milestones[j].op).chars().take(16).collect::<String>(),
+                ks.len(),
+                pct(red),
+                pct(raw),
+                u,
+                total * u as f64 / units.max(1) as f64
+            );
         }
     }
 

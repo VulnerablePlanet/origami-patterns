@@ -33,7 +33,10 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 /// * 2: la figura ya no pierde celdas finas del overlay y el final de cada etapa sale de los
 ///   mínimos locales cerca de su hito (la grulla por el camino de la app pasa de `Partial` a
 ///   `Complete`).
-pub const GENERATOR_VERSION: u32 = 2;
+/// * 3: en la pista por etapas lo quieto de los pliegues simples sigue la interpolación entre sus
+///   hitos (el orden de capas esperado es el físico) y solo se marca el traspaso con corte de más
+///   de 5 grosores entre capas que no se tocan en ningún hito del tramo.
+pub const GENERATOR_VERSION: u32 = 3;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

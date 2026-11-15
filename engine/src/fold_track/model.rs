@@ -91,6 +91,9 @@ pub(crate) struct Model {
     /// Muelle de cada nodo hacia una posición conocida, `k·|x − a|²/2` (solo en el ACERCAMIENTO
     /// al hito de un tramo por etapas; `None` en la marcha).
     pub anchor: Option<(Vec<V3>, f64)>,
+    /// Lo QUIETO de un tramo por etapas atado a su trayectoria entre los dos hitos (solo en los
+    /// pliegues simples; ver [`super::stage::quiet_pin`]).
+    pub pin: Option<super::stage::Pin>,
 }
 
 pub(crate) struct Eval {
@@ -118,7 +121,12 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None }
+        Model { mesh, p, area, anchor: None, pin: None }
+    }
+
+    /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
+    pub fn schedule(&self, t: f64) -> f64 {
+        t.clamp(0.0, 1.0).powf(self.p.power)
     }
 
     /// Adyacencia por nodo del problema (aristas y alas opuestas de cada bisagra).
@@ -265,6 +273,20 @@ impl Model {
                 g[i] += d * *k;
                 if let Some((s, _)) = sky.as_mut() {
                     s.add(i, i, &(Matrix3::identity() * *k));
+                }
+            }
+        }
+        if let Some(pin) = &self.pin {
+            let w = self.schedule(t);
+            for (i, &k) in pin.k.iter().enumerate() {
+                if k <= 0.0 {
+                    continue;
+                }
+                let d = x[i] - pin.target(i, w);
+                e += 0.5 * k * d.norm_squared();
+                g[i] += d * k;
+                if let Some((s, _)) = sky.as_mut() {
+                    s.add(i, i, &(Matrix3::identity() * k));
                 }
             }
         }

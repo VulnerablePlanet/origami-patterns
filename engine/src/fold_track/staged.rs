@@ -15,6 +15,11 @@
 //!    local cerca del hito, un ACERCAMIENTO lo saca: un muelle hacia el hito (un estado conocido
 //!    de energía 0), cada vez más rígido, que luego se suelta. Medido en la etapa del ala de la
 //!    grulla con 6 numeraciones: llegaban 3; con esto, todas.
+//!
+//!    En un pliegue SIMPLE, además, lo que no se mueve va ATADO a la interpolación de posiciones
+//!    entre los dos hitos ([`super::stage::quiet_pin`]): suelto, el solver lo desviaba y sus capas
+//!    se cruzaban. Atar no vale en todo tramo: si atado no llega o estira el papel, el tramo se
+//!    repite sin atar (y, si tampoco llega con la guía, sin guía).
 //! 3. Cada tramo arranca en la POSE en que acabó el anterior (el movimiento rígido que lleva el
 //!    hito, en su marco propio, a donde terminó la marcha): los empalmes salen ≤ 0,026 %·D.
 //! 4. Los fotogramas de todos los tramos se REMUESTREAN a la malla de la figura (la del primer
@@ -29,7 +34,7 @@ use super::math::{self, Skyline, V3};
 use super::mesh::SimMesh;
 use super::model::{Model, Params, Relax};
 use super::stage::{
-    build_stage_mesh, make_guide, strain_motion_p99, Guide, Resampler, GUIDE_ITERS,
+    build_stage_mesh, make_guide, quiet_pin, strain_motion_p99, Guide, Resampler, GUIDE_ITERS,
 };
 use super::{
     measure, FoldTrack, FoldTrackJob, FoldTrackParams, Frame, Measuring, Stage, StageFailKind,
@@ -69,6 +74,13 @@ fn approach_k(level: usize) -> f64 {
     1e-8 * 10f64.powf(level as f64 / 2.0)
 }
 
+/// ¿El último equilibrio de una etapa estira el papel más de lo que admite un movimiento
+/// ([`APPROACH_STRAIN_MAX`], percentil 99 del estirado propio)? MEDIDO en el ala de la grulla:
+/// con lo quieto atado el ala llega, pero estirando 8,9e-3 (FOLD) y 2,8e-2 (documento).
+pub(super) fn overstretched(u: &Unfold) -> bool {
+    strain_motion_p99(&u.mesh, &u.x, u.t, u.model.p.power, 1e-3) > APPROACH_STRAIN_MAX
+}
+
 /// Ángulo de cada bisagra en `x` en la rama más cercana a su objetivo en el hito (`s = 0`).
 fn hinge_branches(model: &Model, x: &[V3]) -> Vec<f64> {
     model
@@ -92,6 +104,8 @@ struct CurStage {
     units_at_start: u64,
     /// ¿Con la guía rígida del pliegue simple?
     guided: bool,
+    /// ¿Con lo quieto atado a su trayectoria ([`super::stage::quiet_pin`])?
+    pinned: bool,
 }
 
 /// Una etapa terminada: fotogramas de la figura hacia el papel, ya en la malla común y con el
@@ -100,6 +114,61 @@ struct DoneStage {
     i: usize,
     frames: Vec<Frame>,
     units: u64,
+    /// Sus dos hitos (el más plegado y el menos), planos y en la malla común: para decidir qué
+    /// traspaso se MARCA (ver [`Marks`]).
+    ends: Option<Arc<(Vec<V3>, Vec<V3>)>>,
+}
+
+/// Corte mínimo (en grosores) de un par que se atraviesa para MARCARLO en la pista por etapas.
+pub(super) const MARK_CUT: f64 = 5.0;
+
+/// Qué traspaso se MARCA en la pista por etapas. MEDIDO en el spike `traspaso-por-etapas`: el
+/// largo del corte no separa por sí solo el artefacto de lo real (las medianas por clase de par
+/// van de 3 a 118 grosores, y los pares de capas que se TOCAN en un hito, pellizcos que el
+/// grosor cero cruza, son la mayoría). Se marca un par si su corte supera [`MARK_CUT`] grosores
+/// Y no se toca (hueco < un grosor) en NINGUNO de los dos hitos de su tramo.
+pub(super) struct Marks {
+    /// Grosor (fracción de D).
+    pub tau: f64,
+    /// Tramo de cada fotograma (índice en `ends`).
+    pub stage_of: Vec<usize>,
+    pub ends: Vec<Arc<(Vec<V3>, Vec<V3>)>>,
+    /// ¿Se toca el par en algún hito de su tramo? (tramo, a, b) → sí/no.
+    pub touch: std::collections::HashMap<(usize, usize, usize), bool>,
+}
+
+impl Marks {
+    /// Los triángulos MARCADOS del fotograma `k` (posiciones `x`) entre los pares que se
+    /// atraviesan, ordenados.
+    pub fn marked(
+        &mut self,
+        k: usize,
+        tris: &[[usize; 3]],
+        x: &[V3],
+        pairs: &[(usize, usize)],
+    ) -> Vec<u32> {
+        let s = self.stage_of[k];
+        let tau = self.tau;
+        let mut out: Vec<u32> = Vec::new();
+        for &(a, b) in pairs {
+            if measure::cut_length(tris[a], tris[b], x) <= MARK_CUT * tau {
+                continue;
+            }
+            let ends = &self.ends[s];
+            let touch = *self.touch.entry((s, a, b)).or_insert_with(|| {
+                let t = |y: &[V3]| {
+                    measure::pair_gap(tris[a], tris[b], y).is_some_and(|g| g.0 < tau && g.1 > -tau)
+                };
+                t(&ends.0) || t(&ends.1)
+            });
+            if !touch {
+                out.extend([a as u32, b as u32]);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// El estado del modo por etapas dentro de [`FoldTrackJob`].
@@ -113,6 +182,8 @@ pub(super) struct Run {
     cur: Option<CurStage>,
     /// Reintento de la etapa `next` SIN la guía rígida (la guía falló).
     plain: bool,
+    /// Reintento de la etapa `next` SIN atar lo quieto (atada no llegó o estiró el papel).
+    unpinned: bool,
     done: Vec<DoneStage>,
     stats: UnfoldStats,
     strain_motion: f64,
@@ -134,6 +205,7 @@ impl Run {
             pose: None,
             cur: None,
             plain: false,
+            unpinned: false,
             done: Vec::new(),
             stats: UnfoldStats::default(),
             strain_motion: 0.0,
@@ -325,11 +397,21 @@ impl FoldTrackJob {
                 Some((r, t)) => g.moved(r, t),
                 None => g,
             });
+        // pliegue SIMPLE: lo quieto, atado a su trayectoria entre los dos hitos
+        let pin = op
+            .filter(|o| o.kind == OperationKind::Simple && !run.unpinned)
+            .and_then(|_| quiet_pin(&run.ctx, hi, lo, &mesh))
+            .map(|p| match &pose {
+                Some((r, t)) => p.moved(r, t),
+                None => p,
+            });
         let mut params = Params::staged();
         if guide.is_some() {
             params.iters = GUIDE_ITERS;
         }
-        let model = Model::new(Arc::clone(&mesh), params);
+        let mut model = Model::new(Arc::clone(&mesh), params);
+        let pinned = pin.is_some();
+        model.pin = pin;
         let sky = Skyline::new(mesh.paper.len(), &model.adjacency());
         let step_cost = 1 + sky.flops() / UNIT_FLOPS;
         let cur: Vec<f64> = mesh
@@ -342,8 +424,13 @@ impl FoldTrackJob {
             .collect();
         let dt = model.p.dt0;
         let frames = vec![Frame { t: 1.0, x: x.clone(), snap: false }];
-        run.cur =
-            Some(CurStage { i, resampler, units_at_start: self.units, guided: guide.is_some() });
+        run.cur = Some(CurStage {
+            i,
+            resampler,
+            units_at_start: self.units,
+            guided: guide.is_some(),
+            pinned,
+        });
         self.stage_fold_t(1.0);
         self.stage = Stage::Unfold(Box::new(Unfold {
             mesh,
@@ -500,6 +587,16 @@ impl FoldTrackJob {
             _ => rms,
         };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
+        if cur.pinned && (failed || strain > APPROACH_STRAIN_MAX) {
+            // atar lo quieto no vale en todo pliegue simple (spike: en otra cadena del
+            // waterbomb 3 bloqueaba etapas que el solver libre resolvía; en el ala de la grulla
+            // llega estirando el papel): la MISMA etapa, sin atar. Solo se repite si no vale: lo
+            // normal no paga el doble
+            run.unpinned = true;
+            run.next = Some(i);
+            self.stage = Stage::Next;
+            return;
+        }
         if failed && cur.guided {
             // la guía rígida no sirve en toda etapa simple: se reintenta la MISMA etapa sin ella
             run.plain = true;
@@ -550,25 +647,45 @@ impl FoldTrackJob {
                 snap: f.snap,
             })
             .collect();
+        // los dos hitos del tramo, planos, en la malla común (para la marca del traspaso)
+        let resample = |x: &[V3]| match &cur.resampler {
+            Some(rs) => rs.apply(x),
+            None => x.to_vec(),
+        };
+        let ends = Arc::new((resample(&mesh.fig), resample(lo)));
         let run = self.staged.as_mut().expect("modo por etapas");
         run.plain = false;
+        run.unpinned = false;
         run.strain_motion = run.strain_motion.max(strain);
         if run.only == Some(i) {
-            // sonda: la etapa sola, en su propia malla, del hito menos plegado al más plegado
+            // sonda: la etapa sola, en su propia malla, del hito menos plegado al más plegado,
+            // con el traspaso medido y marcado como en la pista
             let mut fs = frames_out;
             fs.reverse();
+            let marks = Marks {
+                tau: run.ctx.thickness / run.ctx.d,
+                stage_of: vec![0; fs.len()],
+                ends: vec![ends],
+                touch: Default::default(),
+            };
             let stats = run.stats.clone();
-            let mut metrics = self.metrics_base();
-            metrics.strain_motion_p99_max = strain;
-            super::fill_stats(&mut metrics, &mesh, &stats);
-            let track = super::assemble(&mesh, fs, None, metrics, |_| TrackStatus::Complete);
-            self.finish(track);
+            self.stage = Stage::Measure(Box::new(Measuring {
+                mesh,
+                frames: fs,
+                stats,
+                k: 0,
+                pen: Vec::new(),
+                strain: Vec::new(),
+                marks: Some(marks),
+                end_raw: 0,
+            }));
             return;
         }
         run.done.push(DoneStage {
             i,
             frames: frames_out,
             units: units_now.saturating_sub(cur.units_at_start),
+            ends: Some(ends),
         });
         if i == 0 {
             self.begin_measure();
@@ -577,6 +694,20 @@ impl FoldTrackJob {
             run.pose = Some((r, t));
             self.stage = Stage::Next;
         }
+    }
+
+    /// La etapa en curso, atada, estira el papel: se abandona y se repite sin atar.
+    pub(super) fn retry_unpinned(&mut self, stats: &UnfoldStats) {
+        let run = self.staged.as_mut().expect("modo por etapas");
+        let cur = run.cur.take().expect("etapa en curso");
+        run.stats.solves += stats.solves;
+        run.stats.lm_steps += stats.lm_steps;
+        run.stats.retries += stats.retries;
+        run.stats.unconverged += stats.unconverged;
+        run.stats.jumps += stats.jumps;
+        run.unpinned = true;
+        run.next = Some(cur.i);
+        self.stage = Stage::Next;
     }
 
     /// Todas las etapas llegaron: arma los fotogramas de la barra (del papel a la figura), los
@@ -592,17 +723,29 @@ impl FoldTrackJob {
         let mut seam_max = 0.0f64;
         let mut stage_units = Vec::new();
         let mut kept: Vec<DoneStage> = Vec::new();
+        let mut stage_of: Vec<usize> = Vec::new();
+        let mut ends: Vec<Arc<(Vec<V3>, Vec<V3>)>> = Vec::new();
         for d in done {
             let n0 = frames.len();
             let mut fs: Vec<Frame> = d.frames.iter().rev().map(clone_frame).collect();
             if n0 > 0 {
                 seam_max = seam_max.max(measure::max_displacement(&fs[0].x, &frames[n0 - 1].x));
             }
+            stage_of.extend(std::iter::repeat_n(ends.len(), fs.len()));
             frames.append(&mut fs);
             last_of.push(frames.len() - 1);
             stage_units.push(d.units);
-            kept.push(DoneStage { i: d.i, frames: Vec::new(), units: d.units });
+            if let Some(e) = &d.ends {
+                ends.push(Arc::clone(e));
+            }
+            kept.push(DoneStage { i: d.i, frames: Vec::new(), units: d.units, ends: None });
         }
+        let marks = (ends.len() == kept.len()).then(|| Marks {
+            tau: run.ctx.thickness / run.ctx.d,
+            stage_of,
+            ends,
+            touch: Default::default(),
+        });
         run.done = kept;
         run.seam_max = seam_max;
         // hitos: el 0 es el papel (fotograma 0); el k, el último fotograma de la etapa k − 1
@@ -667,6 +810,8 @@ impl FoldTrackJob {
             k: 0,
             pen: Vec::new(),
             strain: Vec::new(),
+            marks,
+            end_raw: 0,
         }));
     }
 

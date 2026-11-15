@@ -71,6 +71,140 @@ fn medida_etapas() {
     }
 }
 
+/// Una huella barata de la pista para comparar antes y despues de un cambio: fotogramas, suma de
+/// posiciones, triangulos marcados y fotogramas marcados.
+fn track_digest(track: &FoldTrack) -> (usize, f64, usize, u32) {
+    let s: f64 = track.frames.iter().map(|v| f64::from(*v)).sum();
+    (track.frame_count(), s, track.pen_tris.len(), track.metrics.pen_frames)
+}
+
+/// El traspaso por TRAMO de una pista: fotogramas marcados y con traspaso estricto, unidades.
+fn print_per_stage(name: &str, track: &FoldTrack, secs: f64) {
+    let m = &track.metrics;
+    println!(
+        "== {name}: {:?} en {secs:.1} s, {} unidades; etapas {}; fotogramas {}; marcados {}; \
+         huella {:?}; failure {:?}",
+        track.status,
+        m.work_units,
+        m.stages,
+        track.frame_count(),
+        m.pen_frames,
+        track_digest(track),
+        m.failure
+    );
+    let ms = &m.milestones;
+    for j in 1..ms.len() {
+        let (a, b) = (ms[j - 1].frame as usize, ms[j].frame as usize);
+        let from = if j == 1 { a } else { a + 1 };
+        let ks: Vec<usize> = (from..=b).collect();
+        let red = ks.iter().filter(|&&k| !track.penetrating(k).is_empty()).count();
+        let raw = ks
+            .iter()
+            .filter(|&&k| !engine::fold_track::strict_penetrating(track, k).is_empty())
+            .count();
+        let pct = |c: usize| 100.0 * c as f64 / ks.len().max(1) as f64;
+        println!(
+            "   tramo {j}: {:?} {} fotogramas, marcados {:.1} %, estricto {:.1} %, {} unidades",
+            ms[j].op,
+            ks.len(),
+            pct(red),
+            pct(raw),
+            m.stage_units.get(j - 1).copied().unwrap_or(0)
+        );
+    }
+}
+
+/// MEDIDA (a mano): Miura y waterbomb 3 por la politica por defecto (una etapa) y forzados a
+/// etapas; el traspaso por tramo y una huella para comparar antes y despues.
+#[test]
+#[ignore = "medida"]
+fn medida_traspaso_por_tramo() {
+    for (name, cp) in [("miura_4x4", miura_4x4()), ("waterbomb_3", waterbomb(3))] {
+        let (convex, fig) = figure_of(&cp);
+        let (auto, secs) = run_with(&convex, &fig, FoldTrackParams::default(), 64);
+        print_per_stage(&format!("{name} auto"), &auto, secs);
+        let (forced, secs) = run_with(&convex, &fig, always(), 64);
+        print_per_stage(&format!("{name} etapas"), &forced, secs);
+    }
+}
+
+/// GARANTIZA: los cuatro ESTRECHADOS de la grulla (pliegues simples: 39→45, 45→53, 61→69 y
+/// 69→79) llegan a su hito sin ningun fotograma con traspaso MARCADO. MEDIDO antes: el 98–100 %
+/// de sus fotogramas se atravesaban; la causa era el solver, que no sujetaba lo que no se mueve
+/// (se desviaba decenas de grosores de la interpolacion entre los dos hitos).
+#[test]
+fn los_estrechados_de_la_grulla_no_marcan_traspaso() {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+    let (cp, fig) = figure_of(&crane());
+    let mut job = MilestoneJob::new(&cp, &fig, MilestoneParams::default()).unwrap();
+    while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+    let chain = job.into_outcome().unwrap();
+    let counts: Vec<usize> = chain.milestones.iter().map(|h| h.folded().len()).collect();
+    for from in [39, 45, 61, 69] {
+        let i = counts.iter().position(|&c| c == from).unwrap_or_else(|| panic!("{counts:?}"));
+        assert_eq!(chain.operation(i).unwrap().kind, OperationKind::Simple, "{from}");
+        let t0 = Instant::now();
+        let mut probe = FoldTrackJob::probe_stage(&cp, &fig, chain.clone(), i);
+        while let TrackStep::Running { .. } = probe.step(u64::MAX) {}
+        let tr = probe.into_outcome().unwrap();
+        let m = &tr.metrics;
+        println!(
+            "estrechado {from}: {:?} {:.1} s, {} unidades, {} fotogramas, marcados {}, \
+             estirado {:.2e}",
+            tr.status,
+            t0.elapsed().as_secs_f64(),
+            m.work_units,
+            m.frames,
+            m.pen_frames,
+            m.strain_motion_p99_max
+        );
+        assert_eq!(tr.status, TrackStatus::Complete, "{from}: {:?}", m.failure);
+        assert!(m.pen_measured && m.pen_end == 0, "{from}");
+        assert_eq!(m.pen_frames, 0, "{from}: fotogramas marcados");
+        assert!(m.strain_motion_p99_max < 5e-3, "{from}: estirado {}", m.strain_motion_p99_max);
+    }
+}
+
+/// MEDIDA (a mano): las etapas SIMPLES de la grulla solas (sonda), con su traspaso marcado,
+/// estirado propio y unidades. `FROM=87` elige una (por los pliegues de su hito menos plegado).
+#[test]
+#[ignore = "medida"]
+fn medida_etapas_simples_de_la_grulla() {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+    let only: Option<usize> = std::env::var("FROM").ok().and_then(|v| v.parse().ok());
+    let (cp, fig) = figure_of(&crane());
+    let mut job = MilestoneJob::new(&cp, &fig, MilestoneParams::default()).unwrap();
+    while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+    let chain = job.into_outcome().unwrap();
+    for i in 0..chain.milestones.len() - 1 {
+        let from = chain.milestones[i].folded().len();
+        if chain.operation(i).unwrap().kind != OperationKind::Simple
+            || only.is_some_and(|o| o != from)
+        {
+            continue;
+        }
+        let t0 = Instant::now();
+        let mut probe = FoldTrackJob::probe_stage(&cp, &fig, chain.clone(), i);
+        while let TrackStep::Running { .. } = probe.step(u64::MAX) {}
+        let tr = probe.into_outcome().unwrap();
+        let m = &tr.metrics;
+        let raw = (0..tr.frame_count())
+            .filter(|&k| !engine::fold_track::strict_penetrating(&tr, k).is_empty())
+            .count();
+        println!(
+            "simple {from}: {:?} {:.1} s, {} unidades, {} fotogramas, marcados {} ({:.1} %), \
+             estricto {raw}, estirado p99 {:.2e}",
+            tr.status,
+            t0.elapsed().as_secs_f64(),
+            m.work_units,
+            m.frames,
+            m.pen_frames,
+            100.0 * f64::from(m.pen_frames) / f64::from(m.frames.max(1)),
+            m.strain_motion_p99_max
+        );
+    }
+}
+
 /// Lo que toda pista por etapas COMPLETA promete.
 fn assert_staged_complete(name: &str, track: &FoldTrack, fig: &FinalFigure) {
     let m = &track.metrics;

@@ -15,7 +15,7 @@ use super::math::{dihedral, V3};
 use super::mesh::{build_mesh_with, HKind, MeshProblem, SimMesh};
 use crate::cp::CreaseAssignment;
 use crate::flat_figure::PaperRef;
-use crate::flat_milestones::{cp_with, Aff, Ctx, Milestone, Operation};
+use crate::flat_milestones::{cp_with, face_area, Aff, Ctx, Milestone, Operation};
 use nalgebra::{Point2, Vector3};
 use std::collections::BTreeSet;
 
@@ -241,6 +241,119 @@ pub(crate) fn make_guide(hi: &Milestone, op: &Operation, mesh: &SimMesh) -> Opti
         g.sign = -1.0;
     }
     Some(g)
+}
+
+/// Rigidez del resorte que ata cada nodo QUIETO de un pliegue simple a su trayectoria entre los
+/// dos hitos (por encima de las barras, `kb/L` ≤ 1e3: lo quieto sigue la trayectoria).
+pub(crate) const PIN_K: f64 = 1e6;
+/// Rigidez del resorte BLANDO de los nodos de la BISAGRA (caras quietas y móviles a la vez).
+/// MEDIDO en el ala de la grulla (sonda de la etapa sola: fotogramas marcados y percentil 99 del
+/// estirado propio): suelta 98,4 % y 2,4e-3; 1 → 96,2 % y 2,7e-3; 10 → 89,8 % y 4,3e-3; 1e2 →
+/// 66,7 % pero 8,9e-3 (2,8e-2 con la numeración del documento), más de lo que admite un
+/// movimiento (ver `staged::overstretched`). Con 10 los estrechados quedan a 0 marcados.
+pub(crate) const PIN_HINGE_K: f64 = 10.0;
+
+/// Lo QUIETO de un tramo atado a su trayectoria: cada nodo con rigidez `k[i] > 0` sigue
+/// `lo + s⁴·(hi − lo)` (el mismo calendario que los largos de reposo).
+#[derive(Clone, Debug)]
+pub(crate) struct Pin {
+    pub k: Vec<f64>,
+    pub lo: Vec<V3>,
+    pub hi: Vec<V3>,
+}
+
+impl Pin {
+    /// Posición prescrita del nodo `i` con peso `w = s⁴`.
+    pub fn target(&self, i: usize, w: f64) -> V3 {
+        self.lo[i] + (self.hi[i] - self.lo[i]) * w
+    }
+
+    /// El mismo atado visto tras un movimiento rígido `x' = r·x + t`.
+    pub fn moved(&self, r: &nalgebra::Matrix3<f64>, t: &V3) -> Pin {
+        Pin {
+            k: self.k.clone(),
+            lo: self.lo.iter().map(|p| r * p + t).collect(),
+            hi: self.hi.iter().map(|p| r * p + t).collect(),
+        }
+    }
+}
+
+/// Lo QUIETO del tramo entre `hi` y `lo` sobre su malla, atado a la interpolación de posiciones
+/// entre los dos hitos (cambio `estado-plano-con-capas`, spike `traspaso-por-etapas`).
+///
+/// MEDIDO: interpolar linealmente las posiciones entre dos hitos no cruza capas que no se mueven
+/// (dos apilados planos con el mismo orden), pero el solver, libre, se desvía de esa
+/// interpolación 42–620 grosores y las cruza: el traspaso era un artefacto del solver.
+///
+/// * Las caras se agrupan por su movimiento RELATIVO `C_f = lo_f ∘ hi_f⁻¹`; el grupo de más área
+///   es lo quieto (no basta «el mismo mapa»: el marco plano de `lo` puede anclar una cara que se
+///   mueve, y entonces lo quieto sale movido en ese marco).
+/// * Las posiciones de `lo` se re-expresan en el marco de lo quieto: `C⁻¹` en el plano y, si `C`
+///   invierte, `z → c − z` (un giro de π alrededor de una recta: movimiento propio).
+/// * Nodos con todas sus caras quietas: [`PIN_K`]; nodos de la bisagra: [`PIN_HINGE_K`].
+///
+/// `None` si no hay nada quieto.
+pub(crate) fn quiet_pin(ctx: &Ctx, hi: &Milestone, lo: &Milestone, mesh: &SimMesh) -> Option<Pin> {
+    let x_lo = mesh.lo.as_ref()?;
+    let nf = hi.state.maps.len();
+    if lo.state.maps.len() != nf {
+        return None;
+    }
+    let d = mesh.d;
+    let rel: Vec<Aff> =
+        (0..nf).map(|f| lo.state.maps[f].compose(&hi.state.maps[f].inverse())).collect();
+    let q = |v: f64| (v * 1e6).round() as i64;
+    let key = |a: &Aff| {
+        [q(a.m[0][0]), q(a.m[0][1]), q(a.m[1][0]), q(a.m[1][1]), q(a.t[0] / d), q(a.t[1] / d)]
+    };
+    let mut groups: std::collections::BTreeMap<[i64; 6], f64> = Default::default();
+    for (f, c) in rel.iter().enumerate() {
+        *groups.entry(key(c)).or_insert(0.0) += face_area(&ctx.cp, f);
+    }
+    let quiet_key = *groups.iter().max_by(|a, b| a.1.total_cmp(b.1))?.0;
+    let quiet: Vec<bool> = rel.iter().map(|c| key(c) == quiet_key).collect();
+    let faces = node_faces(mesh);
+    let nn = mesh.paper.len();
+    let k: Vec<f64> = faces
+        .iter()
+        .map(|fs| {
+            let (q, m) = (fs.iter().any(|&f| quiet[f]), fs.iter().any(|&f| !quiet[f]));
+            match (q, m) {
+                (true, false) => PIN_K,
+                (true, true) => PIN_HINGE_K,
+                _ => 0.0,
+            }
+        })
+        .collect();
+    let still: Vec<usize> = (0..nn).filter(|&i| k[i] == PIN_K).collect();
+    if still.is_empty() {
+        return None;
+    }
+    let c = rel[quiet.iter().position(|&b| b)?];
+    let ident = key(&c) == key(&Aff { m: [[1.0, 0.0], [0.0, 1.0]], t: [0.0, 0.0] });
+    let lo_q: Vec<V3> = if ident {
+        x_lo.clone()
+    } else {
+        let ci = c.inverse();
+        let flip = c.det() < 0.0;
+        let cz = still.iter().map(|&i| mesh.fig[i].z + x_lo[i].z).sum::<f64>() / still.len() as f64;
+        x_lo.iter()
+            .map(|p| {
+                let pp = ci.apply(Point2::new(p.x * d, p.y * d));
+                V3::new(pp.x / d, pp.y / d, if flip { cz - p.z } else { p.z })
+            })
+            .collect()
+    };
+    // lo quieto no se mueve en planta: si no coincide, los marcos no son los de los mapas y
+    // atarlo arrastraría el papel (no se ata)
+    let off = still
+        .iter()
+        .map(|&i| (lo_q[i].x - mesh.fig[i].x).hypot(lo_q[i].y - mesh.fig[i].y))
+        .fold(0.0, f64::max);
+    if off > 1e-6 {
+        return None;
+    }
+    Some(Pin { k, lo: lo_q, hi: mesh.fig.clone() })
 }
 
 /// Interpolación de las posiciones de una malla de tramo en los nodos de la malla COMÚN de la

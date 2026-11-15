@@ -19,7 +19,9 @@
 //!   iterados de la relajación como fotogramas (camino continuo, no equilibrio).
 //! * El traspaso (par de triángulos no vecinos que se atraviesan, Möller estricto) se MIDE por
 //!   fotograma y se guarda para marcarlo en pantalla. Se admite durante el movimiento en los
-//!   patrones complejos; en el estado final (t = 1) no (`metrics.pen_end`).
+//!   patrones complejos; en el estado final (t = 1) no (`metrics.pen_end`, siempre estricto). En
+//!   la pista POR ETAPAS solo se marca el par cuyo corte supera 5 grosores y que no se toca en
+//!   ninguno de los dos hitos de su tramo (`staged::Marks`).
 //!
 //! # Cuándo hay pista
 //!
@@ -415,6 +417,21 @@ impl FoldTrack {
     }
 }
 
+/// MEDIDA (tests y diagnóstico): triángulos del fotograma `k` que se atraviesan con Möller
+/// estricto, SIN el umbral de la marca de la pista por etapas (`FoldTrack::penetrating`). Lee las
+/// posiciones f32 del fotograma: en capas que se tocan puede diferir de la medida en f64.
+#[doc(hidden)]
+pub fn strict_penetrating(track: &FoldTrack, k: usize) -> Vec<u32> {
+    let d = track.diagonal;
+    let f = track.frame(k);
+    let x: Vec<V3> = (0..track.node_count())
+        .map(|i| V3::new(f64::from(f[3 * i]), f64::from(f[3 * i + 1]), f64::from(f[3 * i + 2])) / d)
+        .collect();
+    let tris: Vec<[usize; 3]> =
+        track.triangles.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
+    measure::penetrating_triangles(&tris, &x)
+}
+
 struct Frame {
     t: f64,
     x: Vec<V3>,
@@ -467,6 +484,10 @@ struct Measuring {
     k: usize,
     pen: Vec<Vec<u32>>,
     strain: Vec<f64>,
+    /// Solo en la pista por etapas: qué traspaso se MARCA (sin esto, todo el estricto).
+    marks: Option<staged::Marks>,
+    /// Triángulos que se atraviesan (estricto, sin umbral) en el último fotograma.
+    end_raw: u32,
 }
 
 enum Stage {
@@ -772,10 +793,19 @@ impl FoldTrackJob {
                 let tn = if u.t <= u.dt + 1e-12 { 0.0 } else { u.t - u.dt };
                 // con guía (pliegue simple), el punto de partida es el giro rígido ABSOLUTO del
                 // grupo desde el estado inicial de la etapa
-                let guess = match &u.guide {
+                let mut guess = match &u.guide {
                     Some(g) => g.rotate(&u.start, g.sign * std::f64::consts::PI * (1.0 - tn)),
                     None => u.x.clone(),
                 };
+                // lo quieto atado (rígido) parte de su trayectoria
+                if let Some(pin) = &u.model.pin {
+                    let w = u.model.schedule(tn);
+                    for (i, &k) in pin.k.iter().enumerate() {
+                        if k >= stage::PIN_K {
+                            guess[i] = pin.target(i, w);
+                        }
+                    }
+                }
                 let relax = Relax::start(&u.model, guess, u.cur.clone(), tn);
                 u.relax = Some((relax, tn));
                 cost = 1;
@@ -785,6 +815,12 @@ impl FoldTrackJob {
                 u.stats.lm_steps += 1;
                 if relax.finished(&u.model) {
                     conclude_solve(&mut u, relax, tn);
+                    // atar lo quieto no puede ESTIRAR el papel: en cuanto un fotograma lo
+                    // estira, la etapa se repite sin atar (sin esperar al final del tramo)
+                    if u.staged && u.model.pin.is_some() && staged::overstretched(&u) {
+                        self.retry_unpinned(&u.stats);
+                        return cost;
+                    }
                 } else {
                     u.relax = Some((relax, tn));
                 }
@@ -856,29 +892,43 @@ impl FoldTrackJob {
             k: 0,
             pen: Vec::new(),
             strain: Vec::new(),
+            marks: None,
+            end_raw: 0,
         }));
     }
 
-    fn advance_measure(&mut self, mut m: Box<Measuring>) -> u64 {
-        let cost = 1 + m.mesh.tris.len() as u64 / 200;
+    fn advance_measure(&mut self, mut m_box: Box<Measuring>) -> u64 {
+        let cost = 1 + m_box.mesh.tris.len() as u64 / 200;
+        let m = &mut *m_box;
         let x = &m.frames[m.k].x;
-        let pen = measure::penetrating_triangles(&m.mesh.tris, x);
+        let pairs = measure::penetrating_pairs(&m.mesh.tris, x);
+        if m.k + 1 == m.frames.len() {
+            let mut raw: Vec<usize> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+            raw.sort_unstable();
+            raw.dedup();
+            m.end_raw = raw.len() as u32;
+        }
+        let pen = match m.marks.as_mut() {
+            Some(marks) => marks.marked(m.k, &m.mesh.tris, x, &pairs),
+            None => measure::triangles_of(&pairs),
+        };
         let strain = measure::strain_p99(&m.mesh, x, 1e-3);
         m.pen.push(pen);
         m.strain.push(strain);
         m.k += 1;
         if m.k < m.frames.len() {
-            self.stage = Stage::Measure(m);
+            self.stage = Stage::Measure(m_box);
             return cost;
         }
-        let Measuring { mesh, frames, stats, pen, strain, .. } = *m;
+        let Measuring { mesh, frames, stats, pen, strain, end_raw, .. } = *m_box;
         let mut metrics = self.metrics_base();
         metrics.work_units = self.units + cost;
         fill_stats(&mut metrics, &mesh, &stats);
         let flat: Vec<V3> = mesh.paper.iter().map(|p| V3::new(p.x, p.y, 0.0)).collect();
         metrics.rms_flat = measure::rms_aligned(&frames[0].x, &flat);
         let last = frames.len() - 1;
-        metrics.pen_end = pen[last].len() as u32;
+        // el estado final no admite traspaso ninguno: se cuenta el estricto, sin umbral
+        metrics.pen_end = end_raw;
         for (k, s) in strain.iter().enumerate().take(last) {
             if *s > metrics.strain_p99_max {
                 metrics.strain_p99_max = *s;

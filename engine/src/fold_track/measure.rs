@@ -85,10 +85,101 @@ pub(crate) fn penetrating_pairs(tris: &[[usize; 3]], x: &[V3]) -> Vec<(usize, us
     out
 }
 
+/// LARGO del segmento en que se cortan dos triángulos (que ya se sabe que se atraviesan). Un
+/// pellizco (capas a distancia 0 que un redondeo cruza en una esquina) da un corte diminuto; una
+/// capa que atraviesa otra, uno del tamaño de los triángulos.
+pub(crate) fn cut_length(ta: [usize; 3], tb: [usize; 3], x: &[V3]) -> f64 {
+    let na = (x[ta[1]] - x[ta[0]]).cross(&(x[ta[2]] - x[ta[0]]));
+    let nb = (x[tb[1]] - x[tb[0]]).cross(&(x[tb[2]] - x[tb[0]]));
+    let d = na.cross(&nb);
+    if d.norm() < 1e-300 {
+        return 0.0;
+    }
+    let d = d.normalize();
+    // intervalo (proyectado sobre `d`) de la parte de `t` que cae en el plano (`n`, `p0`)
+    let interval = |t: [usize; 3], n: &V3, p0: &V3| -> Option<(f64, f64)> {
+        let s: Vec<f64> = t.iter().map(|&v| (x[v] - p0).dot(n)).collect();
+        let (mut lo, mut hi, mut any) = (f64::MAX, f64::MIN, false);
+        let mut push = |v: f64| {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            any = true;
+        };
+        for e in 0..3 {
+            let (i, j) = (e, (e + 1) % 3);
+            if s[i] == 0.0 {
+                push(x[t[i]].dot(&d));
+            }
+            if (s[i] > 0.0 && s[j] < 0.0) || (s[i] < 0.0 && s[j] > 0.0) {
+                let u = s[i] / (s[i] - s[j]);
+                push((x[t[i]] + (x[t[j]] - x[t[i]]) * u).dot(&d));
+            }
+        }
+        any.then_some((lo, hi))
+    };
+    let (Some(ia), Some(ib)) = (interval(ta, &nb, &x[tb[0]]), interval(tb, &na, &x[ta[0]])) else {
+        return 0.0;
+    };
+    (ia.1.min(ib.1) - ia.0.max(ib.0)).max(0.0)
+}
+
+/// Huecos con signo `z_b − z_a` (mínimo, máximo) de dos triángulos de un estado PLANO `x` en
+/// puntos de muestra (baricéntricos fijos de los dos) donde los dos cubren el mismo `(x, y)`.
+/// `None` si no se solapan en planta.
+pub(crate) fn pair_gap(ta: [usize; 3], tb: [usize; 3], x: &[V3]) -> Option<(f64, f64)> {
+    use nalgebra::Point2;
+    let bary = |t: &[Point2<f64>; 3], p: Point2<f64>| -> [f64; 3] {
+        let c = |a: Point2<f64>, b: Point2<f64>, q: Point2<f64>| {
+            (b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)
+        };
+        let d = c(t[0], t[1], t[2]);
+        let l0 = c(p, t[1], t[2]) / d;
+        let l1 = c(t[0], p, t[2]) / d;
+        [l0, l1, 1.0 - l0 - l1]
+    };
+    let pa = ta.map(|v| Point2::new(x[v].x, x[v].y));
+    let pb = tb.map(|v| Point2::new(x[v].x, x[v].y));
+    const W: [[f64; 3]; 10] = [
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        [0.5, 0.5, 0.0],
+        [0.0, 0.5, 0.5],
+        [0.5, 0.0, 0.5],
+        [4.0 / 6.0, 1.0 / 6.0, 1.0 / 6.0],
+        [1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0],
+        [1.0 / 6.0, 1.0 / 6.0, 4.0 / 6.0],
+    ];
+    let (mut lo, mut hi, mut any) = (f64::MAX, f64::MIN, false);
+    for p in [&pa, &pb] {
+        for w in &W {
+            let s = Point2::from(p[0].coords * w[0] + p[1].coords * w[1] + p[2].coords * w[2]);
+            let (la, lb) = (bary(&pa, s), bary(&pb, s));
+            if !la.iter().chain(&lb).all(|v| v.is_finite()) {
+                continue;
+            }
+            if la.iter().chain(&lb).any(|&v| v < -1e-7) {
+                continue;
+            }
+            let za: f64 = (0..3).map(|i| la[i] * x[ta[i]].z).sum();
+            let zb: f64 = (0..3).map(|i| lb[i] * x[tb[i]].z).sum();
+            lo = lo.min(zb - za);
+            hi = hi.max(zb - za);
+            any = true;
+        }
+    }
+    any.then_some((lo, hi))
+}
+
 /// Triángulos distintos que forman parte de algún par que se atraviesa, ordenados.
 pub(crate) fn penetrating_triangles(tris: &[[usize; 3]], x: &[V3]) -> Vec<u32> {
-    let mut v: Vec<u32> =
-        penetrating_pairs(tris, x).into_iter().flat_map(|(a, b)| [a as u32, b as u32]).collect();
+    triangles_of(&penetrating_pairs(tris, x))
+}
+
+/// Triángulos distintos de unos pares, ordenados.
+pub(crate) fn triangles_of(pairs: &[(usize, usize)]) -> Vec<u32> {
+    let mut v: Vec<u32> = pairs.iter().flat_map(|&(a, b)| [a as u32, b as u32]).collect();
     v.sort_unstable();
     v.dedup();
     v
@@ -208,6 +299,51 @@ mod tests {
         y[4] = v(0.5, 0.5, 1.0);
         y[5] = v(1.5, 0.5, 1.0);
         assert!(penetrating_pairs(&tris, &y).is_empty());
+    }
+
+    #[test]
+    fn el_corte_de_dos_triangulos_que_se_atraviesan_mide_su_segmento_comun() {
+        // 0-1-2 en z = 0; 3-4-5 vertical en y = 0,5 lo corta en x ∈ [0,5; 1]
+        let x = vec![
+            v(0.0, 0.0, 0.0),
+            v(2.0, 0.0, 0.0),
+            v(0.0, 2.0, 0.0),
+            v(0.25, 0.5, -1.0),
+            v(1.25, 0.5, -1.0),
+            v(0.75, 0.5, 1.0),
+        ];
+        assert!((cut_length([0, 1, 2], [3, 4, 5], &x) - 0.5).abs() < 1e-12);
+        assert!((cut_length([3, 4, 5], [0, 1, 2], &x) - 0.5).abs() < 1e-12);
+        // paralelos: sin corte
+        let y = vec![
+            v(0.0, 0.0, 0.0),
+            v(1.0, 0.0, 0.0),
+            v(0.0, 1.0, 0.0),
+            v(0.0, 0.0, 1.0),
+            v(1.0, 0.0, 1.0),
+            v(0.0, 1.0, 1.0),
+        ];
+        assert_eq!(cut_length([0, 1, 2], [3, 4, 5], &y), 0.0);
+    }
+
+    #[test]
+    fn el_hueco_de_dos_capas_planas_se_mide_donde_se_solapan_en_planta() {
+        let x = vec![
+            v(0.0, 0.0, 0.0),
+            v(1.0, 0.0, 0.0),
+            v(0.0, 1.0, 0.0),
+            v(0.2, 0.2, 0.3),
+            v(1.2, 0.2, 0.3),
+            v(0.2, 1.2, 0.3),
+            v(5.0, 5.0, 0.0),
+            v(6.0, 5.0, 0.0),
+            v(5.0, 6.0, 0.0),
+        ];
+        let (lo, hi) = pair_gap([0, 1, 2], [3, 4, 5], &x).expect("se solapan");
+        assert!((lo - 0.3).abs() < 1e-12 && (hi - 0.3).abs() < 1e-12, "{lo} {hi}");
+        let (lo, _) = pair_gap([3, 4, 5], [0, 1, 2], &x).unwrap();
+        assert!((lo + 0.3).abs() < 1e-12);
+        assert_eq!(pair_gap([0, 1, 2], [6, 7, 8], &x), None);
     }
 
     #[test]
