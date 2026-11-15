@@ -1790,20 +1790,20 @@ mod tests {
         assert!(started < Duration::from_millis(250), "pedir no debe bloquear el fotograma");
     }
 
-    /// DEFECTO ABIERTO (#[ignore], rojo medido): el MISMO patron da otra figura segun el ORDEN de
-    /// sus vertices y pliegues. La grulla del FOLD tal cual da 1692 triangulos y pista COMPLETA de
-    /// 9 etapas (1343 fotogramas); la misma grulla tras pasar por un documento (que `planarize`
-    /// renumera) da 1656 triangulos y una pista PARCIAL: la etapa 8 de 9 se rinde y la barra solo
-    /// recorre el tramo final («solo se mueve la cabeza»). NO son los angulos objetivo: con
-    /// ±pi canonicos el resultado es identico al del documento, y el motor ignora el 0 o ±0,99·pi
-    /// al hacer la figura.
+    /// GARANTIZA: la grulla por el FOLD tal cual y tras pasar por un documento (que `planarize`
+    /// renumera) da una figura con la MISMA malla (1692 triangulos). Antes el documento daba 1656:
+    /// la triangulacion descartaba dos celdas finas como astillas con un `eps` que cambia con la
+    /// numeracion, y la etapa del ala no llegaba (pista PARCIAL, «solo se mueve la cabeza»).
+    ///
+    /// No se exige la huella bit a bit (era la premisa de la version anterior de este test, y es
+    /// demasiado fuerte): el resolvedor de capas elige, entre los ordenes validos, uno que depende
+    /// de la numeracion (12 de 838 pares distintos), y el desarrollo plano parte de otra cara, asi
+    /// que las coordenadas salen giradas. Ver `figure-protocol/tests/order_invariance_test.rs`.
     #[test]
-    #[ignore = "defecto abierto: la figura/pista de la grulla depende del orden del patron"]
-    fn the_figure_does_not_depend_on_the_vertex_order() {
-        let Ok(json) = std::fs::read_to_string(r"C:\Users\sergi\Downloads\crane.fold") else {
-            eprintln!("sin crane.fold: test omitido");
-            return;
-        };
+    fn the_figure_mesh_does_not_depend_on_the_vertex_order() {
+        let path =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../figure-protocol/tests/fixtures/crane.fold");
+        let json = std::fs::read_to_string(path).expect("la grulla del repo");
         let cp = formats::fold::from_fold(&json).unwrap().cp;
         let doc = editor_core::import::document_from_crease_pattern(&cp, 4).unwrap();
         let rt = doc.to_crease_pattern().unwrap();
@@ -1816,15 +1816,12 @@ mod tests {
                 thickness: None,
             };
             match figure_protocol::run_job(&req, |_, _| {}, || true).unwrap().verdict {
-                FigureVerdict::Figure(m) => (fingerprint(&m), m.triangles.len()),
+                FigureVerdict::Figure(m) => m.triangles.len(),
                 other => panic!("{other:?}"),
             }
         };
-        assert_eq!(
-            figura(&cp),
-            figura(&rt),
-            "la misma figura con el orden del FOLD y el del documento"
-        );
+        assert_eq!(figura(&cp), 1692, "por el FOLD");
+        assert_eq!(figura(&rt), 1692, "por el documento");
     }
 
     /// MEDIDA (#[ignore]): la pista de la grulla por el camino de la app, ESPERANDO hasta 20 min,
@@ -1897,6 +1894,18 @@ mod tests {
             track.frame_count(),
             track.node_count(),
             m.failure
+        );
+        eprintln!(
+            "traspaso: {} fotogramas (pico {} triangulos), final {}; empalme {:.2e}; estirado \
+             propio p99 {:.2e}; salto {:.2e}; rms plano {:.2e}; unidades por etapa {:?}",
+            m.pen_frames,
+            m.pen_peak,
+            m.pen_end,
+            m.seam_max,
+            m.strain_motion_p99_max,
+            m.disp_max,
+            m.rms_flat,
+            m.stage_units
         );
         let n = track.node_count();
         let diag = track.diagonal as f32;
