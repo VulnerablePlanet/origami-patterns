@@ -9,7 +9,9 @@
 //! 2. Un TRAMO por par de hitos consecutivos: el generador de `fold_track` con `θ*` interpolado
 //!    entre los dos hitos (largos de reposo y bisagras de cara con `s⁴`), sobre la malla del hito
 //!    más plegado (`stage`). En un pliegue simple, giro rígido absoluto del grupo como punto de
-//!    partida y 8 iteraciones de Gauss-Newton por fotograma. Al final del tramo (`s = 0`) se AFINA
+//!    partida y 8 iteraciones de Gauss-Newton por fotograma; sin guía ni atado, cada equilibrio
+//!    arranca EXTRAPOLADO de los dos anteriores (la marcha converge linealmente: 1.413 → 215 pasos
+//!    en el colapso de la base pájaro). Al final del tramo (`s = 0`) se AFINA
 //!    con los ángulos leídos en la rama del hito (una vuelta de 2π heredada de la marcha
 //!    arrastraría la solapa) y, si el afinado se queda en un mínimo local cerca del hito, un
 //!    ACERCAMIENTO lo saca: un muelle hacia el hito (un estado conocido de energía 0), cada vez
@@ -338,6 +340,7 @@ impl StageJob {
             approach: None,
             approached: None,
             ending_path: Vec::new(),
+            prev: None,
         }));
         cost
     }
@@ -351,9 +354,14 @@ impl StageJob {
                 let tn = if u.t <= u.dt + 1e-12 { 0.0 } else { u.t - u.dt };
                 // con guía (pliegue simple), el punto de partida es el giro rígido ABSOLUTO del
                 // grupo desde el estado inicial de la etapa
-                let mut guess = match &u.guide {
-                    Some(g) => g.rotate(&u.start, g.sign * std::f64::consts::PI * (1.0 - tn)),
-                    None => u.x.clone(),
+                let mut guess = match (&u.guide, &u.prev) {
+                    (Some(g), _) => g.rotate(&u.start, g.sign * std::f64::consts::PI * (1.0 - tn)),
+                    // sin guía, el punto de partida se EXTRAPOLA de los dos últimos equilibrios
+                    (None, Some((xp, tp))) if u.model.pin.is_none() && *tp > u.t => {
+                        let r = (u.t - tn) / (tp - u.t);
+                        u.x.iter().zip(xp).map(|(x, p)| x + (x - p) * r).collect()
+                    }
+                    (None, _) => u.x.clone(),
                 };
                 // lo quieto atado (rígido) parte de su trayectoria
                 if let Some(pin) = &u.model.pin {
@@ -372,7 +380,13 @@ impl StageJob {
                 relax.step(&u.model, &mut u.sky);
                 u.stats.lm_steps += 1;
                 if relax.finished(&u.model) {
+                    let (before, t_before, jumps) = (u.x.clone(), u.t, u.stats.jumps);
                     conclude_solve(&mut u, relax, tn);
+                    if u.t != t_before {
+                        // un equilibrio aceptado: el anterior sirve para extrapolar, salvo tras un
+                        // salto (el camino no es suave)
+                        u.prev = (u.stats.jumps == jumps).then_some((before, t_before));
+                    }
                     // atar lo quieto no puede ESTIRAR el papel: en cuanto un fotograma lo
                     // estira, la etapa se repite sin atar (sin esperar al final del tramo)
                     if u.model.pin.is_some() && overstretched(&u) {

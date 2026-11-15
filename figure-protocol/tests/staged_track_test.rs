@@ -486,6 +486,21 @@ fn la_base_pajaro_se_despliega_al_papel_como_un_colapso() {
     assert_eq!(track.metrics.milestones[1].folded, 39);
 }
 
+/// GARANTIZA: sin guía ni atado, cada equilibrio de una etapa arranca EXTRAPOLADO de los dos
+/// anteriores (salvo tras un salto). La marcha converge LINEALMENTE (Gauss-Newton sin la
+/// curvatura de las bisagras), así que los pasos dependen del error de partida. MEDIDO: 1.413
+/// pasos partiendo del equilibrio anterior, 215 extrapolando (y en la etapa invertida 79→87 de
+/// la grulla, 4.819 → 2.851).
+#[test]
+fn el_colapso_de_la_base_pajaro_arranca_cada_equilibrio_extrapolado() {
+    let (cp, fig) = figure_of(&crane());
+    let base = pattern_of_milestone(&cp, &fig, 1);
+    let (convex, fig) = figure_of(&base);
+    let (track, _) = run_with(&convex, &fig, always(), 64);
+    assert_staged_complete("base_pajaro", &track, &fig);
+    assert!(track.metrics.lm_steps <= 500, "{} pasos de Gauss-Newton", track.metrics.lm_steps);
+}
+
 /// MEDIDO: la Miura 4x4 entera forzada a etapas se detiene en su primera etapa calculada (una
 /// INVERTIDA, 3 pliegues voltean): sin llegar a su hito (RMS 10,8 %·D). La pista no promete mas de
 /// lo que tiene: o sale completa, o dice que etapa y que pliegues.

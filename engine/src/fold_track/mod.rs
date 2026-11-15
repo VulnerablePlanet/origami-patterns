@@ -473,6 +473,9 @@ struct Unfold {
     approach: Option<usize>,
     approached: Option<f64>,
     ending_path: Vec<Vec<V3>>,
+    /// Solo en una etapa: el equilibrio anterior al actual y su `t` (para EXTRAPOLAR el punto de
+    /// partida del siguiente); `None` tras un salto.
+    prev: Option<(Vec<V3>, f64)>,
 }
 
 struct Measuring {
@@ -735,6 +738,7 @@ impl FoldTrackJob {
             approach: None,
             approached: None,
             ending_path: Vec::new(),
+            prev: None,
         }));
     }
 
