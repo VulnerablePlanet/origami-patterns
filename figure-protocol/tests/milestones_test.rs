@@ -104,11 +104,27 @@ fn la_miura_se_descompone_hasta_el_papel() {
     assert_eq!(chain.end, ChainEnd::Paper, "{:?}", chain.end);
 }
 
+/// MEDIDO en 9 numeraciones de cada patrón. Con los empates por índice, el waterbomb 3 llegaba al
+/// papel en 7 y acababa en un colapso de 8 pliegues en 2, y el waterbomb 5 acababa en un colapso
+/// de 106 pliegues en las 9. Con los empates por GEOMETRÍA el resultado ya no depende de la
+/// numeración: el waterbomb 3 acaba en el colapso de 8 pliegues en las 9 y el waterbomb 5 llega
+/// al papel en las 9.
 #[test]
-fn el_waterbomb_3_se_descompone_hasta_el_papel() {
+fn el_waterbomb_3_se_descompone_hasta_un_colapso_de_ocho_pliegues() {
     let (cp, fig) = figure_of(&waterbomb(3));
     let chain = chain_of(&cp, &fig, u64::MAX, MilestoneParams::default());
     assert_chain("waterbomb_3", &cp, &fig, &chain);
+    match &chain.end {
+        ChainEnd::Collapse { folded } => assert_eq!(folded.len(), 8, "{folded:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn el_waterbomb_5_se_descompone_hasta_el_papel() {
+    let (cp, fig) = figure_of(&waterbomb(5));
+    let chain = chain_of(&cp, &fig, u64::MAX, MilestoneParams::default());
+    assert_chain("waterbomb_5", &cp, &fig, &chain);
     assert_eq!(chain.end, ChainEnd::Paper, "{:?}", chain.end);
 }
 

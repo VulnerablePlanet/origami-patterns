@@ -17,7 +17,9 @@
 //!   voltean (pliegue INVERTIDO); lo decide Maekawa y, como juez, el resolvedor de capas;
 //! * el orden de capas de lo que no se mueve se impone igual al del hito vecino.
 //!
-//! Política: deshacer primero el grupo MENOR (por área) que dé un estado certificado. Cuando ya
+//! Política: deshacer primero el grupo MENOR (por área) que dé un estado certificado; los empates
+//! (grupos simétricos) se deciden por la posición de sus caras en el papel, nunca por un índice,
+//! para que la cadena no dependa de la numeración del patrón. Cuando ya
 //! no queda ningún grupo, lo que queda plegado es un COLAPSO que se despliega al papel de una
 //! vez (en la grulla, la base pájaro).
 //!
@@ -188,6 +190,11 @@ pub(crate) struct Ctx {
     pub tol: f64,
     pub thickness: f64,
     pub rel_tolerance: f64,
+    /// Posición en el papel de cada cara (centroide de sus vértices) y de cada pliegue (sus
+    /// extremos, ordenados), a la precisión de los puntos (`1e-9·D`): claves de desempate que no
+    /// dependen de la numeración.
+    pub face_key: Vec<(i64, i64)>,
+    pub crease_key: Vec<((i64, i64), (i64, i64))>,
 }
 
 fn topology(cp: &CreasePattern) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
@@ -249,6 +256,27 @@ impl Ctx {
     pub(crate) fn new(cp: &CreasePattern, thickness: f64, rel_tolerance: f64) -> Ctx {
         let (crease_faces, face_creases) = topology(cp);
         let d = crate::fold_track::paper_diagonal_of(cp);
+        let q = 1e-9 * d;
+        let key = |p: Point2<f64>| ((p.x / q).round() as i64, (p.y / q).round() as i64);
+        let face_key = cp
+            .faces
+            .iter()
+            .map(|f| {
+                let n = f.vertices.len().max(1) as f64;
+                let s = f.vertices.iter().fold(Point2::new(0.0, 0.0), |s, &v| {
+                    Point2::new(s.x + cp.vertices[v].position.x, s.y + cp.vertices[v].position.y)
+                });
+                key(Point2::new(s.x / n, s.y / n))
+            })
+            .collect();
+        let crease_key = cp
+            .creases
+            .iter()
+            .map(|c| {
+                let (a, b) = (key(cp.vertices[c.v0].position), key(cp.vertices[c.v1].position));
+                (a.min(b), a.max(b))
+            })
+            .collect();
         Ctx {
             cp: cp.clone(),
             crease_faces,
@@ -257,6 +285,8 @@ impl Ctx {
             tol: 1e-7 * d,
             thickness,
             rel_tolerance,
+            face_key,
+            crease_key,
         }
     }
 
@@ -726,6 +756,10 @@ impl UndoSearch {
     }
 }
 
+/// Candidato a deshacer: (área a la precisión de los puntos, posición en el papel de sus caras,
+/// pliegue de la recta, una cara del grupo).
+type Candidate = (i64, Vec<(i64, i64)>, usize, usize);
+
 /// Estado del job.
 enum Phase {
     /// Elegir candidatos para deshacer desde el último hito de la cadena.
@@ -768,8 +802,8 @@ pub struct MilestoneJob {
     params: MilestoneParams,
     /// Del más plegado (la figura) al más desplegado.
     chain: Vec<Milestone>,
-    /// Candidatos pendientes del último hito: (área, pliegue, cara), ordenados.
-    cands: Vec<(f64, usize, usize)>,
+    /// Candidatos pendientes del último hito, ordenados.
+    cands: Vec<Candidate>,
     cursor: usize,
     phase: Phase,
     units: u64,
@@ -843,11 +877,25 @@ impl MilestoneJob {
                     continue;
                 }
                 let a: f64 = faces.iter().map(|&f| face_area(&self.ctx.cp, f)).sum();
-                out.push((a, c, faces[0]));
+                out.push((a, c, faces));
             }
         }
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        self.cands = out;
+        // Empates por GEOMETRÍA, no por índice: el mismo patrón con otra numeración da la misma
+        // cadena. Las áreas se comparan a la precisión de los puntos (las de dos grupos simétricos,
+        // las dos alas, solo difieren en el redondeo de sumarlas en otro orden) y, empatadas, decide
+        // la posición de las caras del grupo en el papel.
+        let qa = 1e-9 * self.ctx.d * self.ctx.d;
+        let mut keyed: Vec<Candidate> = out
+            .into_iter()
+            .map(|(a, c, faces)| {
+                let mut key: Vec<(i64, i64)> =
+                    faces.iter().map(|&f| self.ctx.face_key[f]).collect();
+                key.sort_unstable();
+                ((a / qa).round() as i64, key, c, faces[0])
+            })
+            .collect();
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        self.cands = keyed;
         self.cursor = 0;
         self.phase = if self.cands.is_empty() { Phase::Paper } else { Phase::Candidates };
     }
@@ -907,12 +955,12 @@ impl MilestoneJob {
                     self.phase = Phase::Paper;
                     return 0;
                 }
-                let (_, c, f) = self.cands[self.cursor];
+                let (c, f) = (self.cands[self.cursor].2, self.cands[self.cursor].3);
                 self.cursor += 1;
                 let h = self.chain.last().expect("cadena");
                 match self.ctx.undo_reflect(h, c, Some(f)) {
                     Ok((asg, x, exp, line)) => {
-                        let internal: Vec<usize> = self
+                        let mut internal: Vec<usize> = self
                             .ctx
                             .crease_faces
                             .iter()
@@ -922,6 +970,8 @@ impl MilestoneJob {
                             })
                             .map(|(c, _)| c)
                             .collect();
+                        // los volteos se prueban en un orden que no depende de la numeración
+                        internal.sort_by_key(|&c| self.ctx.crease_key[c]);
                         let mut touched: Vec<usize> = internal
                             .iter()
                             .flat_map(|&c| [self.ctx.cp.creases[c].v0, self.ctx.cp.creases[c].v1])
