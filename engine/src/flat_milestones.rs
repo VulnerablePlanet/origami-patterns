@@ -82,6 +82,23 @@ impl Aff {
         ];
         Aff { m, t }
     }
+
+    /// `self ∘ b`: primero `b`, luego `self`.
+    pub fn compose(&self, b: &Aff) -> Aff {
+        let a = self;
+        let m = [
+            [
+                a.m[0][0] * b.m[0][0] + a.m[0][1] * b.m[1][0],
+                a.m[0][0] * b.m[0][1] + a.m[0][1] * b.m[1][1],
+            ],
+            [
+                a.m[1][0] * b.m[0][0] + a.m[1][1] * b.m[1][0],
+                a.m[1][0] * b.m[0][1] + a.m[1][1] * b.m[1][1],
+            ],
+        ];
+        let p = a.apply(Point2::new(b.t[0], b.t[1]));
+        Aff { m, t: [p.x, p.y] }
+    }
 }
 
 /// Un estado plano: isometría de cada cara y orden por pares de las caras que se solapan.
@@ -217,7 +234,7 @@ fn topology(cp: &CreasePattern) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
     (crease_faces, face_creases)
 }
 
-fn face_area(cp: &CreasePattern, f: usize) -> f64 {
+pub(crate) fn face_area(cp: &CreasePattern, f: usize) -> f64 {
     let vs = &cp.faces[f].vertices;
     let mut a = 0.0;
     for k in 0..vs.len() {
@@ -363,11 +380,19 @@ impl Ctx {
     }
 
     /// Realiza un hito: capas con el resolvedor, figura y certificado, con el grosor de la
-    /// figura final. `expected`: orden preferido de algunos pares (clave → «lo encima»).
+    /// figura final. `expected`: orden preferido de algunos pares (clave → «lo encima») en el
+    /// marco del hito vecino, cuyos mapas son `frame_of`.
+    ///
+    /// El orden esperado es FÍSICO: si en el marco de este hito una cara del par sale volteada
+    /// respecto del vecino (el marco plano ancla una cara del grupo que se deshace y lo quieto
+    /// aparece girado π), «encima» y «debajo» se intercambian. MEDIDO en el spike
+    /// `traspaso-por-etapas`: sin esto, en un estrechado de la grulla 144 pares que no se mueven
+    /// cambiaban de orden físico y la interpolación entre los dos hitos ya cruzaba capas.
     pub(crate) fn realize_milestone(
         &self,
         asg: Vec<CreaseAssignment>,
         expected: Option<&BTreeMap<u64, bool>>,
+        frame_of: Option<&[Aff]>,
     ) -> Result<Milestone, String> {
         let cp = cp_with(&self.cp, &asg);
         let params = FinalFigureParams {
@@ -397,10 +422,16 @@ impl Ctx {
         if let Some(exp) = expected {
             let mut merged = st.order.clone();
             for (k, v) in &st.order {
-                if let Some(e) = exp.get(k) {
-                    if e != v {
+                if let Some(&e) = exp.get(k) {
+                    let (a, _) = unpair_key(*k);
+                    let a = a as usize;
+                    let flipped = frame_of.is_some_and(|old| {
+                        old.get(a).is_some_and(|m| st.maps[a].det() * m.det() < 0.0)
+                    });
+                    let e = e != flipped;
+                    if e != *v {
                         disagree += 1;
-                        merged.insert(*k, *e);
+                        merged.insert(*k, e);
                     }
                 }
             }
@@ -1007,7 +1038,8 @@ impl MilestoneJob {
                 };
                 s.tries += 1;
                 self.realizations += 1;
-                match self.ctx.realize_milestone(asg, Some(&s.exp)) {
+                let old = &self.chain.last().expect("cadena").state.maps;
+                match self.ctx.realize_milestone(asg, Some(&s.exp), Some(old)) {
                     Ok(next) => {
                         let faces: Vec<usize> = (0..s.x.len()).filter(|&f| s.x[f]).collect();
                         // solo los pliegues de la recta que de verdad se despliegan (los
@@ -1055,7 +1087,7 @@ impl MilestoneJob {
                 }
                 self.realizations += 1;
                 let flat = flat_assignment(&last.assignment);
-                match self.ctx.realize_milestone(flat, None) {
+                match self.ctx.realize_milestone(flat, None, None) {
                     Ok(mut paper) => {
                         let creases = folded.clone();
                         paper.op = Some(Operation {

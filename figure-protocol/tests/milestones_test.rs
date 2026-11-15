@@ -149,6 +149,50 @@ fn la_grulla_da_ocho_operaciones_y_el_colapso_de_la_base_pajaro() {
     assert!(secs < 10.0, "la cadena tardo {secs} s (medido ~0,1 s optimizado)");
 }
 
+/// Pares de caras QUIETAS (fuera del grupo que se mueve) que cambian de orden FISICO entre cada
+/// hito y el siguiente. El marco plano de cada hito ancla una cara: si es del grupo, lo quieto
+/// sale reflejado (girado π) en ese marco y «encima» y «debajo» se intercambian.
+fn quiet_order_changes(chain: &MilestoneChain) -> Vec<(usize, usize)> {
+    use engine::flat_layers::math::unpair_key;
+    let mut out = Vec::new();
+    for k in 0..chain.milestones.len() - 1 {
+        let (lo, hi) = (&chain.milestones[k], &chain.milestones[k + 1]);
+        let op = lo.op.as_ref().unwrap();
+        if op.kind == OperationKind::Collapse {
+            continue;
+        }
+        let mut changed = 0;
+        for (key, &hi_above) in &hi.state.order {
+            let (a, b) = unpair_key(*key);
+            let (a, b) = (a as usize, b as usize);
+            if op.faces.contains(&a) || op.faces.contains(&b) {
+                continue;
+            }
+            let Some(&lo_above) = lo.state.order.get(key) else { continue };
+            let flip = lo.state.maps[a].det() * hi.state.maps[a].det() < 0.0;
+            if lo_above != (hi_above != flip) {
+                changed += 1;
+            }
+        }
+        out.push((k, changed));
+    }
+    out
+}
+
+/// GARANTIZA: lo que no se mueve entre dos hitos conserva su orden de capas FISICO (no se mueve:
+/// es el mismo papel). MEDIDO en el spike `traspaso-por-etapas`: en un estrechado de la grulla el
+/// orden esperado se imponia en el marco del hito vecino sin voltearlo, y la interpolacion entre
+/// los dos hitos ya cruzaba capas que no se mueven.
+#[test]
+fn lo_quieto_conserva_su_orden_fisico_entre_hitos() {
+    for (name, cp) in [("grulla", crane()), ("waterbomb_3", waterbomb(3)), ("miura", miura_4x4())] {
+        let (cp, fig) = figure_of(&cp);
+        let chain = chain_of(&cp, &fig, u64::MAX, MilestoneParams::default());
+        let changes = quiet_order_changes(&chain);
+        assert!(changes.iter().all(|&(_, c)| c == 0), "{name}: {changes:?}");
+    }
+}
+
 #[test]
 fn la_cadena_es_determinista_y_no_depende_del_troceo() {
     let (cp, fig) = figure_of(&waterbomb(3));
