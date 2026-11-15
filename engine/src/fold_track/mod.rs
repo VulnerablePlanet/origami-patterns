@@ -57,6 +57,8 @@ mod mesh;
 mod model;
 mod stage;
 mod staged;
+#[doc(hidden)]
+pub mod spike_solapa;
 
 pub(crate) use mesh::paper_diagonal as paper_diagonal_of;
 pub use mesh::MeshProblem;
