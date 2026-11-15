@@ -91,7 +91,8 @@ pub struct FigureStats {
     /// Vértices del patrón que no eran un punto del overlay (un vértice recto en mitad de un
     /// pliegue) y se insertaron en su segmento y en las celdas que lo bordean.
     pub vertex_points_added: usize,
-    /// Celdas sin triángulos (astillas dentro del `eps` del overlay).
+    /// Celdas sin triángulos (astillas sin área; ver `triangulate::triangulate_cell`). Una celda
+    /// fina con área NO cuenta aquí: se cubre.
     pub empty_cells: usize,
     /// Mayor distancia entre la posición plana de un vértice y su punto del overlay.
     pub max_vertex_offset: f64,

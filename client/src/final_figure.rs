@@ -1052,7 +1052,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const WB3_GOLDEN: u64 = 0x17601f13e136bcbc;
-    const MIURA_GOLDEN: u64 = 0x0786855d5c2e6679;
+    const MIURA_GOLDEN: u64 = 0xc5f2604fa7ec2d52;
 
     fn pool() {
         AsyncComputeTaskPool::get_or_init(TaskPool::new);

@@ -39,7 +39,7 @@ fn generated() -> Vec<(&'static str, CreasePattern)> {
 /// Windows y Docker `rust:1.97.1`).
 const GOLDEN_GENERATED: &[(&str, u64)] = &[
     ("acordeon", 0x9b60e23a99845dc6),
-    ("miura_4x4", 0x0786855d5c2e6679),
+    ("miura_4x4", 0xc5f2604fa7ec2d52),
     ("tree_star_5", 0x02e969cf12695e38),
     ("waterbomb_3", 0x17601f13e136bcbc),
     ("waterbomb_5", 0xd62da0bc3628f8de),

@@ -32,6 +32,11 @@ pub enum TriangulationError {
     NoEar,
 }
 
+/// Ancho medio (área / perímetro), relativo al perímetro, por debajo del cual un lazo es una
+/// astilla sin área: la precisión de los puntos (la misma escala que la deduplicación de nodos de
+/// `fold_track`, 1e-9).
+const DEGENERATE_WIDTH: f64 = 1e-9;
+
 fn cross(a: Pt, b: Pt, c: Pt) -> f64 {
     (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
 }
@@ -118,8 +123,9 @@ fn split_sides(t: SideTri, out: &mut Vec<[usize; 3]>) {
     }
 }
 
-/// Triangula un lazo simple y antihorario. No añade nada si, quitados los colineales, no queda
-/// polígono (una astilla dentro de `eps`).
+/// Triangula un lazo simple y antihorario. Los colineales (a menos de `eps`) se quitan mientras
+/// quede un triángulo; el último triángulo solo se descarta si su abanico sale vuelto (una
+/// astilla de verdad).
 ///
 /// Los colineales se quitan DURANTE el recorte, no solo al principio: al cortar una oreja, un
 /// vértice puede quedar entre sus nuevos vecinos sobre una recta (un triángulo de área casi 0
@@ -138,8 +144,10 @@ fn triangulate_loop(
     let pt = |i: usize| points[idx[i]];
     loop {
         // 1. Quitar los colineales, acumulando sus puntos en el lado que pasa a ser de sus vecinos.
+        // Nunca por debajo de un triángulo: un triángulo FINO (altura del orden de `eps`) es una
+        // celda del overlay, no una astilla, y quitarle la punta lo dejaría sin malla.
         let mut k = 0;
-        while ring.len() >= 3 && k < ring.len() {
+        while ring.len() > 3 && k < ring.len() {
             let m = ring.len();
             let (pi, qi, ni) = (ring[(k + m - 1) % m], ring[k], ring[(k + 1) % m]);
             if collinear_between(points, idx[pi], idx[qi], idx[ni], eps) {
@@ -163,7 +171,13 @@ fn triangulate_loop(
                     v: [idx[a], idx[b], idx[c]],
                     pts: [bd[a].clone(), bd[b].clone(), bd[c].clone()],
                 };
-                split_sides(st, out);
+                let mut fan = Vec::new();
+                split_sides(st, &mut fan);
+                // el abanico de un triángulo cuya punta está a menos de `eps` de su base puede
+                // salir con algún triángulo vuelto: entonces es una astilla de verdad
+                if fan.iter().all(|t| cross(points[t[0]], points[t[1]], points[t[2]]) > 0.0) {
+                    out.extend(fan);
+                }
             }
             return Ok(());
         }
@@ -214,7 +228,9 @@ fn triangulate_loop(
 ///
 /// Devuelve triángulos antihorarios con índices de `points`. El borde de la malla es EXACTAMENTE
 /// el de la celda (con todos sus puntos), sin triángulos de área 0. Una celda sin área (astilla
-/// dentro de `eps`) da una lista vacía. Nunca entra en pánico.
+/// de ancho medio por debajo de la precisión de los puntos, [`DEGENERATE_WIDTH`], o de `eps` si
+/// es menor) da una lista vacía; una celda FINA pero con área se cubre entera. Nunca entra en
+/// pánico.
 pub fn triangulate_cell(
     points: &[Pt],
     cycle: &[usize],
@@ -234,9 +250,14 @@ pub fn triangulate_cell(
     }
     let sign = if total > 0.0 { 1.0 } else { -1.0 };
     for lp in &loops {
-        // Un lazo con ancho medio menor que `eps` es una astilla: no tiene área.
+        // Un lazo sin ancho es una astilla: no tiene área. El ancho se mide con la precisión de
+        // los puntos, NO con el `eps` del overlay: ese `eps` es la tolerancia con que el barrido
+        // FUNDE puntos, se elige por rachas y cambia con la numeración del patrón (medido en la
+        // grulla: 3,2e-4, 6,4e-4 o 1,3e-3 según el orden), y una celda auténtica de ancho medio
+        // 5,5e-4 se descartaba como astilla y dejaba un agujero en 31 caras de la figura.
         let a = loop_area2(points, lp);
-        if a.abs() <= eps * loop_perimeter(points, lp) {
+        let per = loop_perimeter(points, lp);
+        if a.abs() <= eps.min(DEGENERATE_WIDTH * per) * per {
             continue;
         }
         if a * sign < 0.0 {

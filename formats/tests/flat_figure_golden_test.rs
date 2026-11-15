@@ -84,9 +84,12 @@ fn run(name: &str, cp: &CreasePattern) -> (FinalFigure, f64) {
 }
 
 /// Huellas doradas de los generados (grabadas tras comparar Windows y Docker `rust:1.97.1`).
+/// La de la Miura 4x4 se regrabó (solo Windows) al dejar de descartar celdas finas como
+/// astillas: antes le faltaba una celda (pila de 16 caras, el 0,45 % del área de cada cara) y
+/// salían 80 triángulos en lugar de 96.
 const GOLDEN_GENERATED: &[(&str, u64)] = &[
     ("acordeon", 0x9b60e23a99845dc6),
-    ("miura_4x4", 0x0786855d5c2e6679),
+    ("miura_4x4", 0xc5f2604fa7ec2d52),
     ("tree_star_5", 0x02e969cf12695e38),
     ("waterbomb_3", 0x17601f13e136bcbc),
     ("waterbomb_5", 0xd62da0bc3628f8de),

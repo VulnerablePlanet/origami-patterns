@@ -205,6 +205,28 @@ fn las_celdas_astilla_no_entran_en_panico() {
     let _ = triangulate_cell(&nan, &[0, 1, 2], 1e-9);
 }
 
+/// GARANTIZA: un triángulo FINO, de altura del orden del `eps` del overlay, es una celda y se
+/// cubre entera; no es una astilla. Es la celda de la grulla que se perdía (base ~5,2e-3,
+/// altura ~1,1e-3): el `eps` del overlay sale 3,2e-4, 6,4e-4 o 1,3e-3 según la NUMERACIÓN del
+/// patrón, y con los dos últimos la celda se descartaba y dejaba un agujero en las 18 caras de su
+/// pila (31 caras de la figura con menos área de la que tienen).
+#[test]
+fn un_triangulo_fino_del_orden_de_eps_es_una_celda_y_se_cubre() {
+    let p = [[0.0, 0.0], [5.2e-3, 0.0], [2.6e-3, 1.1e-3]];
+    for eps in [3.2e-4, 6.4e-4, 1.29e-3] {
+        let t = triangulate_cell(&p, &[0, 1, 2], eps).expect("triangula");
+        assert!(!t.is_empty(), "eps {eps}: la celda fina se descarto");
+        check(&p, &[0, 1, 2], &t, 1e-15);
+    }
+    // con un punto colineal en la base (el que deja una celda vecina) sigue cubierta y conforme
+    let q = [[0.0, 0.0], [2.0e-3, 0.0], [5.2e-3, 0.0], [2.6e-3, 1.1e-3]];
+    for eps in [3.2e-4, 6.4e-4, 1.29e-3] {
+        let t = triangulate_cell(&q, &[0, 1, 2, 3], eps).expect("triangula");
+        assert!(!t.is_empty(), "eps {eps}: la celda fina se descarto");
+        check(&q, &[0, 1, 2, 3], &t, 1e-15);
+    }
+}
+
 /// LCG determinista (sin dependencias).
 struct Lcg(u64);
 impl Lcg {
