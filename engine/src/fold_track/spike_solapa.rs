@@ -50,6 +50,58 @@ pub enum SpineMode {
     /// Los invertidos y TODA la cadena colineal de su continuación fuera de `X`, mientras siga
     /// plegada en `lo` y con la misma asignación.
     FlippedAndChain,
+    /// ESTRELLA de la recta: todo pliegue plegado en `lo` que toca un vértice de la recta (dentro
+    /// y fuera de `X`): cada vértice de la recta pasa por su estado desplegado y las capas de la
+    /// solapa se abren en abanico.
+    LineStar,
+}
+
+/// Largo del segmento en que se cortan dos triángulos (0 si no se cortan).
+fn cut_length(t0: [V3; 3], t1: [V3; 3]) -> f64 {
+    let n0 = (t0[1] - t0[0]).cross(&(t0[2] - t0[0]));
+    let n1 = (t1[1] - t1[0]).cross(&(t1[2] - t1[0]));
+    let d = n0.cross(&n1);
+    if d.norm() < 1e-300 {
+        return 0.0;
+    }
+    // intervalo (en la dirección d) del triángulo `t` cortado por el plano (n, p)
+    let span = |t: &[V3; 3], n: &V3, p: &V3| -> Option<(f64, f64)> {
+        let s: Vec<f64> = t.iter().map(|q| n.dot(&(q - p))).collect();
+        let mut pts: Vec<f64> = Vec::new();
+        for i in 0..3 {
+            let j = (i + 1) % 3;
+            if s[i] == 0.0 {
+                pts.push(d.dot(&t[i]));
+            }
+            if (s[i] < 0.0 && s[j] > 0.0) || (s[i] > 0.0 && s[j] < 0.0) {
+                let w = s[i] / (s[i] - s[j]);
+                pts.push(d.dot(&(t[i] + (t[j] - t[i]) * w)));
+            }
+        }
+        if pts.len() < 2 {
+            return None;
+        }
+        let lo = pts.iter().copied().fold(f64::MAX, f64::min);
+        let hi = pts.iter().copied().fold(f64::MIN, f64::max);
+        Some((lo, hi))
+    };
+    let (Some(a), Some(b)) = (span(&t0, &n1, &t1[0]), span(&t1, &n0, &t0[0])) else { return 0.0 };
+    ((a.1.min(b.1) - a.0.max(b.0)) / d.norm()).max(0.0)
+}
+
+/// Triángulos distintos en pares que se atraviesan con corte > `tau`.
+fn deep_triangles(tris: &[[usize; 3]], x: &[V3], tau: f64) -> usize {
+    let mut v: Vec<usize> = measure::penetrating_pairs(tris, x)
+        .into_iter()
+        .filter(|&(a, b)| {
+            let (ta, tb) = (tris[a], tris[b]);
+            cut_length([x[ta[0]], x[ta[1]], x[ta[2]]], [x[tb[0]], x[tb[1]], x[tb[2]]]) > tau
+        })
+        .flat_map(|(a, b)| [a, b])
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v.len()
 }
 
 /// Opciones de la medida.
@@ -77,6 +129,10 @@ pub struct SegReport {
     pub pen_peak: usize,
     pub pen_end: usize,
     pub pen_start: usize,
+    /// Lo mismo contando solo los pares con corte > τ (grosor / D).
+    pub deep_frames: usize,
+    pub deep_peak: usize,
+    pub deep_end: usize,
     /// Máximo sobre fotogramas del p99 del estirado propio del movimiento.
     pub strain_p99: f64,
     pub disp_max: f64,
@@ -88,7 +144,7 @@ pub struct SegReport {
 impl SegReport {
     pub fn line(&self) -> String {
         format!(
-            "{:<14} fot {:>4} | rms fin {:.2e} {} | trasp {:>4}/{:<4} ({:>5.1} %) pico {:>4} ini {:>3} fin {:>3} | estir p99 {:.2e} | salto {:.2e} | {:>6.1} s | pasos {} sinconv {}",
+            "{:<14} fot {:>4} | rms fin {:.2e} {} | trasp {:>4}/{:<4} ({:>5.1} %) pico {:>4} ini {:>3} fin {:>3} | prof {:>4} ({:>5.1} %) pico {:>4} fin {:>3} | estir p99 {:.2e} | salto {:.2e} | {:>6.1} s | pasos {} sinconv {}",
             self.name,
             self.frames,
             self.rms_end,
@@ -99,6 +155,10 @@ impl SegReport {
             self.pen_peak,
             self.pen_start,
             self.pen_end,
+            self.deep_frames,
+            100.0 * self.deep_frames as f64 / self.frames.max(1) as f64,
+            self.deep_peak,
+            self.deep_end,
             self.strain_p99,
             self.disp_max,
             self.secs,
@@ -123,6 +183,8 @@ pub struct OpenFlapReport {
     /// Pares que se atraviesan en `O`, y su RMS a `lo`.
     pub o_pen: usize,
     pub o_rms_lo: f64,
+    pub o_deep: usize,
+    pub tau: f64,
     pub spine_creases: Vec<usize>,
     /// Bisagras del lomo y su |θ| medio en `lo`, objetivo en `O` y alcanzado en `O` (rad).
     pub spine_angles: (usize, f64, f64, f64),
@@ -268,13 +330,21 @@ fn march(mesh: Arc<SimMesh>, target: Option<&[V3]>) -> Marched {
 }
 
 /// Medidas de un tramo (fotogramas en orden de cálculo, `t` de 1 a 0).
-fn report(name: &str, mesh: &SimMesh, m: &Marched, dest: &[V3], secs: f64) -> SegReport {
+fn report(name: &str, mesh: &SimMesh, m: &Marched, dest: &[V3], secs: f64, tau: f64) -> SegReport {
     let power = Params::staged().power;
     let mut r = SegReport { name: name.into(), frames: m.frames.len(), secs, ..Default::default() };
     for (k, (t, x)) in m.frames.iter().enumerate() {
         let pen = measure::penetrating_triangles(&mesh.tris, x).len();
         if pen > 0 {
             r.pen_frames += 1;
+            let deep = deep_triangles(&mesh.tris, x, tau);
+            if deep > 0 {
+                r.deep_frames += 1;
+            }
+            r.deep_peak = r.deep_peak.max(deep);
+            if k + 1 == m.frames.len() {
+                r.deep_end = deep;
+            }
         }
         r.pen_peak = r.pen_peak.max(pen);
         if k == 0 {
@@ -331,6 +401,14 @@ fn spine_of(ctx: &Ctx, lo: &Milestone, op: &Operation, mode: SpineMode) -> BTree
         op.creases.iter().flat_map(|&c| [cp.creases[c].v0, cp.creases[c].v1]).collect();
     let mut s: BTreeSet<usize> = op.flipped.iter().copied().collect();
     if mode == SpineMode::Flipped {
+        return s;
+    }
+    if mode == SpineMode::LineStar {
+        for (c, cr) in cp.creases.iter().enumerate() {
+            if lo.assignment[c].is_fold() && (line_v.contains(&cr.v0) || line_v.contains(&cr.v1)) {
+                s.insert(c);
+            }
+        }
         return s;
     }
     for &f in &op.flipped {
@@ -452,10 +530,12 @@ pub fn probe_open_flap(
     rep.describe = describe(&ctx, lo, hi, op);
     let mesh = Arc::new(build_stage_mesh(&ctx, hi, lo).expect("malla de etapa"));
     let x_lo = mesh.lo.clone().expect("lo");
+    let tau = fig.figure.thickness / mesh.d;
+    rep.tau = tau;
     if with_direct {
         let t0 = Instant::now();
         let m = march(Arc::clone(&mesh), Some(&x_lo));
-        rep.direct = Some(report("directo", &mesh, &m, &x_lo, t0.elapsed().as_secs_f64()));
+        rep.direct = Some(report("directo", &mesh, &m, &x_lo, t0.elapsed().as_secs_f64(), tau));
     }
     // el lomo
     let spine = spine_of(&ctx, lo, op, opts.spine);
@@ -481,6 +561,7 @@ pub fn probe_open_flap(
     let m_a = march(Arc::clone(&ma), None);
     let x_o = m_a.frames.last().expect("O").1.clone();
     rep.o_pen = measure::penetrating_triangles(&mesh.tris, &x_o).len();
+    rep.o_deep = deep_triangles(&mesh.tris, &x_o, tau);
     rep.o_rms_lo = measure::rms_aligned(&x_o, &x_lo);
     // ángulo medio del lomo: en lo, objetivo en O y alcanzado en O
     let (mut n, mut a_lo, mut a_tg, mut a_o) = (0usize, 0.0, 0.0, 0.0);
@@ -497,7 +578,7 @@ pub fn probe_open_flap(
     }
     let nn = n.max(1) as f64;
     rep.spine_angles = (n, a_lo / nn, a_tg / nn, a_o / nn);
-    let mut sa = report("A lo->O", &ma, &m_a, &x_o, t0.elapsed().as_secs_f64());
+    let mut sa = report("A lo->O", &ma, &m_a, &x_o, t0.elapsed().as_secs_f64(), tau);
     sa.rms_end = measure::rms_aligned(&m_a.frames[0].1, &x_lo); // arranca en lo: 0
     // tramo B: de hi (t = 1) a O (t = 0)
     let t0 = Instant::now();
@@ -514,7 +595,7 @@ pub fn probe_open_flap(
     }
     let mb = Arc::new(mb);
     let m_b = march(Arc::clone(&mb), Some(&x_o));
-    let sb = report("B hi->O", &mb, &m_b, &x_o, t0.elapsed().as_secs_f64());
+    let sb = report("B hi->O", &mb, &m_b, &x_o, t0.elapsed().as_secs_f64(), tau);
     // los dos unidos, en orden de cálculo (hi -> O -> lo): B y A al revés
     let mut frames: Vec<(f64, Vec<V3>)> = m_b.frames.iter().map(|(t, x)| (0.5 + 0.5 * t, x.clone())).collect();
     // A al revés, llevado rígidamente a donde acabó B
@@ -524,7 +605,7 @@ pub fn probe_open_flap(
         frames.push((0.5 * (1.0 - t), x.iter().map(|p| r * p + tr).collect()));
     }
     let joined = Marched { frames, steps: m_a.steps + m_b.steps, unconv: m_a.unconv + m_b.unconv, approached: m_b.approached };
-    let mut tot = report("B+A hi->lo", &mesh, &joined, &x_lo, sa.secs + sb.secs);
+    let mut tot = report("B+A hi->lo", &mesh, &joined, &x_lo, sa.secs + sb.secs, tau);
     // el estirado propio del total no tiene un calendario único: el máximo de los dos tramos
     tot.strain_p99 = sa.strain_p99.max(sb.strain_p99);
     rep.seg_a = Some(sa);

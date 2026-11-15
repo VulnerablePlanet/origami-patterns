@@ -61,6 +61,7 @@ fn opts() -> OpenFlapOpts {
     let spine = match std::env::var("SOLAPA_SPINE").as_deref() {
         Ok("flipped") => SpineMode::Flipped,
         Ok("chain") => SpineMode::FlippedAndChain,
+        Ok("star") => SpineMode::LineStar,
         _ => SpineMode::FlippedAndNext,
     };
     OpenFlapOpts {
@@ -115,8 +116,8 @@ fn run(name: &str, cp: &CreasePattern, default_stages: &[usize]) {
         eprintln!("-- etapa i={i} (barra {}): lomo {:?}", i + 1, rep.spine_creases);
         let (n, alo, atg, ao) = rep.spine_angles;
         eprintln!(
-            "   O: {n} bisagras de lomo, |θ| lo {alo:.3} -> objetivo {atg:.3} -> alcanzado {ao:.3}; traspaso en O {}; rms O-lo {:.3e}",
-            rep.o_pen, rep.o_rms_lo
+            "   O: {n} bisagras de lomo, |θ| lo {alo:.3} -> objetivo {atg:.3} -> alcanzado {ao:.3}; traspaso en O {} (profundo {}); rms O-lo {:.3e}; τ {:.3e}",
+            rep.o_pen, rep.o_deep, rep.o_rms_lo, rep.tau
         );
         for s in [&rep.direct, &rep.seg_b, &rep.seg_a, &rep.total].into_iter().flatten() {
             eprintln!("   {}", s.line());
