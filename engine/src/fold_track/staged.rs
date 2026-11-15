@@ -50,13 +50,15 @@ use std::sync::Arc;
 const UNIT_FLOPS: u64 = 1_000_000;
 /// Tope de pasos extra al afinar el último equilibrio de un tramo (medido en el spike).
 const POLISH_STEPS: u32 = 400;
-/// El acercamiento al hito empieza si el afinado termina a más de `APPROACH_FROM` y a menos de
-/// `APPROACH_UPTO` veces [`FLAT_RMS_MAX`] del hito. Es para salir de un mínimo local CERCA del
-/// hito (en la grulla, 1,2e-3–3,9e-3·D), no para sustituir el movimiento: una etapa que se queda
-/// lejos (la invertida de la Miura forzada a etapas, 10,8e-2·D) sigue sin llegar, y el muelle la
-/// llevaría estirando el papel.
+/// El acercamiento al hito empieza si el afinado termina a más de esta fracción de
+/// [`FLAT_RMS_MAX`] del hito.
 const APPROACH_FROM: f64 = 0.5;
-const APPROACH_UPTO: f64 = 10.0;
+/// Un acercamiento solo vale si el papel se mueve casi sin estirarse: percentil 99 del estirado
+/// PROPIO del movimiento (`strain_motion_p99`) a lo sumo esto. Es para salir de un mínimo local
+/// CERCA del hito, no para sustituir el movimiento. MEDIDO: en la grulla los acercamientos que
+/// llegan (desde 1,2e-3–1,4e-2·D del hito) estiran 1,2e-3–1,9e-3; la invertida de la Miura forzada
+/// a etapas, que se queda a 10,8e-2·D, estira más de 5e-3 y sigue sin llegar.
+const APPROACH_STRAIN_MAX: f64 = 5e-3;
 /// Escalones del muelle del acercamiento (ver [`approach_k`]) e iteraciones por escalón.
 const APPROACH_LEVELS: usize = 21;
 const APPROACH_ITERS: usize = 40;
@@ -361,7 +363,7 @@ impl FoldTrackJob {
             staged: true,
             polish: None,
             approach: None,
-            approached: false,
+            approached: None,
             ending_path: Vec::new(),
         }));
         cost
@@ -400,7 +402,6 @@ impl FoldTrackJob {
                 // plano a ±π no tiene vuelta definida) y se afina sin muelle
                 u.model.anchor = None;
                 u.approach = None;
-                u.approached = true;
                 let cur = hinge_branches(&u.model, &r.x);
                 u.polish = Some((Relax::start(&u.model, r.x.clone(), cur, 0.0), 0));
             }
@@ -428,11 +429,9 @@ impl FoldTrackJob {
         // mínimo local por un camino continuo de equilibrios, y luego se suelta
         let lo = u.mesh.lo.as_ref().expect("malla de etapa");
         let off = measure::rms_aligned(&r.x, lo);
-        if !u.approached
-            && off > APPROACH_FROM * FLAT_RMS_MAX
-            && off <= APPROACH_UPTO * FLAT_RMS_MAX
-        {
+        if u.approached.is_none() && off > APPROACH_FROM * FLAT_RMS_MAX {
             if let Some((rot, tr)) = measure::kabsch(lo, &r.x) {
+                u.approached = Some(off);
                 let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
                 u.model.anchor = Some((anchor, approach_k(0)));
                 u.model.p.iters = APPROACH_ITERS;
@@ -463,7 +462,7 @@ impl FoldTrackJob {
     /// Una etapa llegó al final: ¿llegó a su hito? Si sí, la guarda y pasa a la siguiente (o
     /// arma la pista); si no, la pista es parcial.
     fn finish_stage(&mut self, u: Box<Unfold>) {
-        let Unfold { mesh, frames, stats, .. } = *u;
+        let Unfold { mesh, frames, stats, approached, .. } = *u;
         let units_now = self.units;
         let run = self.staged.as_mut().expect("modo por etapas");
         let cur = run.cur.take().expect("etapa en curso");
@@ -487,6 +486,19 @@ impl FoldTrackJob {
         let op_creases: Vec<u32> =
             op.as_ref().map(|o| o.creases.iter().map(|&c| c as u32).collect()).unwrap_or_default();
         let kind = op.as_ref().map(|o| o.kind);
+        let power = Params::staged().power;
+        let strain = frames
+            .iter()
+            .enumerate()
+            .filter(|(k, _)| *k > 0 && k + 1 < frames.len())
+            .map(|(_, f)| strain_motion_p99(&mesh, &f.x, f.t, power, 1e-3))
+            .fold(0.0f64, f64::max);
+        // un acercamiento que estira el papel no es un movimiento: la etapa no llegó, y queda a
+        // la distancia del hito a la que empezó
+        let rms = match approached {
+            Some(off) if strain > APPROACH_STRAIN_MAX => off,
+            _ => rms,
+        };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
         if failed && cur.guided {
             // la guía rígida no sirve en toda etapa simple: se reintenta la MISMA etapa sin ella
@@ -527,13 +539,6 @@ impl FoldTrackJob {
             return;
         };
         let n_stages = f64::from(self.staged.as_ref().expect("modo por etapas").stages().max(1));
-        let power = Params::staged().power;
-        let strain = frames
-            .iter()
-            .enumerate()
-            .filter(|(k, _)| *k > 0 && k + 1 < frames.len())
-            .map(|(_, f)| strain_motion_p99(&mesh, &f.x, f.t, power, 1e-3))
-            .fold(0.0f64, f64::max);
         let frames_out: Vec<Frame> = frames
             .into_iter()
             .map(|f| Frame {

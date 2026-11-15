@@ -333,3 +333,17 @@ fn la_etapa_del_ala_de_la_grulla_llega_con_cualquier_numeracion() {
         );
     }
 }
+
+/// GARANTIZA: la etapa de la cabeza (del hito de 102 pliegues al de 94, INVERTIDA, la primera
+/// que se calcula) llega con la barajada 5. MEDIDO: el afinado acababa a 1,4e-2·D del hito, por
+/// encima del tope de distancia que tenía el acercamiento (1e-2·D), y la pista entera salía
+/// `Unavailable`. El tope era una distancia; ahora el criterio es FÍSICO: el acercamiento vale si
+/// el papel se mueve casi sin estirarse (aquí, p99 1,2e-3). ~45 s.
+#[test]
+fn la_etapa_de_la_cabeza_de_la_grulla_llega_con_la_barajada_5() {
+    let tr = crane_stage(&shuffled(&crane(), 5), 94);
+    let m = &tr.metrics;
+    assert_eq!(tr.status, TrackStatus::Complete, "{:?}", m.failure);
+    assert!(m.disp_max <= CONTINUITY_MAX, "salto {}", m.disp_max);
+    assert!(m.strain_motion_p99_max < 5e-3, "estirado {}", m.strain_motion_p99_max);
+}
