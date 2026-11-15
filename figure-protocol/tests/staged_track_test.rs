@@ -306,6 +306,28 @@ fn la_pista_por_etapas_no_depende_del_troceo_y_los_pasos_son_acotados() {
     drop(job);
 }
 
+/// GARANTIZA: cada etapa se calcula en el marco propio de su hito (la pose del empalme se compone
+/// al armar la pista), así que las etapas son independientes y el resultado es el MISMO bit a bit
+/// con un hilo o con varios, y con cualquier troceo. Con una que llega (Miura de 3 etapas) y con
+/// una cadena que se para a medias (waterbomb 3 forzado a etapas: una etapa no llega).
+#[test]
+fn la_pista_por_etapas_es_la_misma_con_hilos_y_sin_ellos() {
+    let (miura, miura_fig) = miura_tres_etapas();
+    let (wb, wb_fig) = figure_of(&waterbomb(3));
+    for (name, convex, fig) in [("miura_12", &miura, &miura_fig), ("waterbomb_3", &wb, &wb_fig)] {
+        let run = |threads: usize, chunk: u64| {
+            let mut job = FoldTrackJob::with_layers(convex, fig, always()).with_threads(threads);
+            while let TrackStep::Running { .. } = job.step(chunk) {}
+            job.into_outcome().unwrap()
+        };
+        let seq = run(1, 64);
+        assert!(seq.metrics.stages > 0, "{name}: {:?}", seq.status);
+        assert_eq!(run(4, 64), seq, "{name}: 4 hilos");
+        assert_eq!(run(4, 1), seq, "{name}: 4 hilos, troceo 1");
+        assert_eq!(run(16, u64::MAX), seq, "{name}: 16 hilos, sin trocear");
+    }
+}
+
 /// Un tope pequeño para los HITOS: sin cadena no hay etapas, y el aviso dice que pliegues quedaron
 /// sin explicar (indices del patron convexificado).
 #[test]

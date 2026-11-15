@@ -465,8 +465,7 @@ struct Unfold {
     /// Solo en una etapa: la guía rígida (pliegue simple) y el estado inicial absoluto.
     guide: Option<stage::Guide>,
     start: Vec<V3>,
-    /// Solo en una etapa: ¿se llegó a t = 0 y se está afinando el último equilibrio?
-    staged: bool,
+    /// Solo en una etapa: el afinado del último equilibrio (al llegar a t = 0).
     polish: Option<(Relax, u32)>,
     /// Solo en una etapa: escalón del ACERCAMIENTO al hito en curso, a qué distancia del hito
     /// (RMS, fracción de D) empezó si se hizo, y los iterados del final de la etapa (afinado y
@@ -496,8 +495,8 @@ enum Stage {
     Measure(Box<Measuring>),
     /// Modo por etapas: cadena de hitos.
     Milestones(Box<crate::flat_milestones::MilestoneJob>),
-    /// Modo por etapas: malla de la próxima etapa (`staged::Run::next`).
-    Next,
+    /// Modo por etapas: las etapas entre hitos (malla común y rondas, `staged::Run`).
+    Stages,
     Finished,
 }
 
@@ -518,6 +517,8 @@ pub struct FoldTrackJob {
     staged: Option<Box<staged::Run>>,
     /// El resultado de una sola etapa (sin pista) que el modo por etapas puede sustituir.
     fallback: Option<FoldTrack>,
+    /// Hilos para las etapas del modo por etapas ([`FoldTrackJob::with_threads`]).
+    threads: usize,
 }
 
 fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
@@ -554,6 +555,7 @@ impl FoldTrackJob {
             params,
             staged: None,
             fallback: None,
+            threads: staged::default_threads(),
         }
     }
 
@@ -586,9 +588,8 @@ impl FoldTrackJob {
     pub fn phase(&self) -> Option<TrackPhase> {
         match self.stage {
             Stage::Milestones(_) => Some(TrackPhase::Milestones),
-            Stage::Next => Some(TrackPhase::Stage),
+            Stage::Stages => Some(TrackPhase::Stage),
             Stage::Mesh(..) => Some(TrackPhase::Mesh),
-            Stage::Unfold(_) if self.staged.is_some() => Some(TrackPhase::Stage),
             Stage::Unfold(_) => Some(TrackPhase::Unfold),
             Stage::Measure(_) => Some(TrackPhase::Measure),
             Stage::Finished => None,
@@ -694,7 +695,7 @@ impl FoldTrackJob {
             Stage::Unfold(u) => self.advance_unfold(u),
             Stage::Measure(m) => self.advance_measure(m),
             Stage::Milestones(mj) => self.advance_milestones(mj),
-            Stage::Next => self.advance_stage_mesh(),
+            Stage::Stages => self.advance_stages(),
             Stage::Finished => 0,
         }
     }
@@ -730,7 +731,6 @@ impl FoldTrackJob {
             units_at_start: self.units,
             guide: None,
             start: Vec::new(),
-            staged: false,
             polish: None,
             approach: None,
             approached: None,
@@ -782,31 +782,14 @@ impl FoldTrackJob {
         }
     }
 
+    /// Un paso del desplegado de UNA etapa (la pista por etapas tiene el suyo: `staged`).
     fn advance_unfold(&mut self, mut u: Box<Unfold>) -> u64 {
-        if u.staged && u.t <= 1e-12 {
-            return self.polish_step(u);
-        }
         let mut cost = u.step_cost;
         match u.relax.take() {
             None => {
                 // próximo equilibrio: t baja `dt`
                 let tn = if u.t <= u.dt + 1e-12 { 0.0 } else { u.t - u.dt };
-                // con guía (pliegue simple), el punto de partida es el giro rígido ABSOLUTO del
-                // grupo desde el estado inicial de la etapa
-                let mut guess = match &u.guide {
-                    Some(g) => g.rotate(&u.start, g.sign * std::f64::consts::PI * (1.0 - tn)),
-                    None => u.x.clone(),
-                };
-                // lo quieto atado (rígido) parte de su trayectoria
-                if let Some(pin) = &u.model.pin {
-                    let w = u.model.schedule(tn);
-                    for (i, &k) in pin.k.iter().enumerate() {
-                        if k >= stage::PIN_K {
-                            guess[i] = pin.target(i, w);
-                        }
-                    }
-                }
-                let relax = Relax::start(&u.model, guess, u.cur.clone(), tn);
+                let relax = Relax::start(&u.model, u.x.clone(), u.cur.clone(), tn);
                 u.relax = Some((relax, tn));
                 cost = 1;
             }
@@ -815,29 +798,14 @@ impl FoldTrackJob {
                 u.stats.lm_steps += 1;
                 if relax.finished(&u.model) {
                     conclude_solve(&mut u, relax, tn);
-                    // atar lo quieto no puede ESTIRAR el papel: en cuanto un fotograma lo
-                    // estira, la etapa se repite sin atar (sin esperar al final del tramo)
-                    if u.staged && u.model.pin.is_some() && staged::overstretched(&u) {
-                        self.retry_unpinned(&u.stats);
-                        return cost;
-                    }
                 } else {
                     u.relax = Some((relax, tn));
                 }
             }
         }
-        if u.staged {
-            // el avance de la barra es el de la etapa dentro del total
-            self.stage_fold_t(u.t);
-        } else {
-            self.fold_t = u.t;
-        }
-        if u.t <= 1e-12 && !u.staged {
+        self.fold_t = u.t;
+        if u.t <= 1e-12 {
             self.finish_unfold(u);
-            return cost;
-        }
-        if u.staged {
-            self.stage = Stage::Unfold(u);
             return cost;
         }
         // proyección: pasado el octavo del presupuesto, ¿saldría a cuenta seguir?
@@ -897,25 +865,32 @@ impl FoldTrackJob {
         }));
     }
 
+    /// Mide un LOTE de [`MEASURE_BATCH`] fotogramas: los pares que se atraviesan y el estirado de
+    /// cada uno (en paralelo en nativo: cada fotograma es independiente) y, después, en orden, la
+    /// marca. El lote es fijo: el resultado no depende de los hilos ni del troceo.
     fn advance_measure(&mut self, mut m_box: Box<Measuring>) -> u64 {
-        let cost = 1 + m_box.mesh.tris.len() as u64 / 200;
+        let per_frame = 1 + m_box.mesh.tris.len() as u64 / 200;
         let m = &mut *m_box;
-        let x = &m.frames[m.k].x;
-        let pairs = measure::penetrating_pairs(&m.mesh.tris, x);
-        if m.k + 1 == m.frames.len() {
-            let mut raw: Vec<usize> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
-            raw.sort_unstable();
-            raw.dedup();
-            m.end_raw = raw.len() as u32;
+        let k0 = m.k;
+        let k1 = (k0 + MEASURE_BATCH).min(m.frames.len());
+        let measured = measure_frames(&m.mesh, &m.frames[k0..k1], self.threads);
+        for (k, (pairs, strain)) in (k0..k1).zip(measured) {
+            let x = &m.frames[k].x;
+            if k + 1 == m.frames.len() {
+                let mut raw: Vec<usize> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+                raw.sort_unstable();
+                raw.dedup();
+                m.end_raw = raw.len() as u32;
+            }
+            let pen = match m.marks.as_mut() {
+                Some(marks) => marks.marked(k, &m.mesh.tris, x, &pairs),
+                None => measure::triangles_of(&pairs),
+            };
+            m.pen.push(pen);
+            m.strain.push(strain);
         }
-        let pen = match m.marks.as_mut() {
-            Some(marks) => marks.marked(m.k, &m.mesh.tris, x, &pairs),
-            None => measure::triangles_of(&pairs),
-        };
-        let strain = measure::strain_p99(&m.mesh, x, 1e-3);
-        m.pen.push(pen);
-        m.strain.push(strain);
-        m.k += 1;
+        m.k = k1;
+        let cost = per_frame * (k1 - k0) as u64;
         if m.k < m.frames.len() {
             self.stage = Stage::Measure(m_box);
             return cost;
@@ -947,6 +922,34 @@ impl FoldTrackJob {
         self.finish(track);
         cost
     }
+}
+
+/// Fotogramas por paso de la medida (traspaso y estirado).
+const MEASURE_BATCH: usize = 32;
+
+/// Pares que se atraviesan y percentil 99 del estirado de cada fotograma de `frames`, en orden;
+/// repartidos entre `threads` hilos en nativo.
+fn measure_frames(
+    mesh: &SimMesh,
+    frames: &[Frame],
+    threads: usize,
+) -> Vec<(Vec<(usize, usize)>, f64)> {
+    let one = |f: &Frame| {
+        (measure::penetrating_pairs(&mesh.tris, &f.x), measure::strain_p99(mesh, &f.x, 1e-3))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    if threads > 1 && frames.len() > 1 {
+        let per = frames.len().div_ceil(threads);
+        return std::thread::scope(|s| {
+            let handles: Vec<_> = frames
+                .chunks(per)
+                .map(|c| s.spawn(move || c.iter().map(one).collect::<Vec<_>>()))
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().expect("hilo de la medida")).collect()
+        });
+    }
+    let _ = threads;
+    frames.iter().map(one).collect()
 }
 
 fn fill_stats(metrics: &mut TrackMetrics, mesh: &SimMesh, stats: &UnfoldStats) {

@@ -38,7 +38,9 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 ///   de 5 grosores entre capas que no se tocan en ningún hito del tramo.
 /// * 4: el Cholesky en perfil suma su producto escalar con 8 acumuladores (otro redondeo; mismos
 ///   pasos de Gauss-Newton, ±3 fotogramas de relleno de un salto en el waterbomb 3).
-pub const GENERATOR_VERSION: u32 = 4;
+/// * 5: cada etapa de la pista por etapas se calcula en el marco propio de su hito (en paralelo)
+///   y se coloca al armar la pista: la grulla da 1313 fotogramas en vez de 1311.
+pub const GENERATOR_VERSION: u32 = 5;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

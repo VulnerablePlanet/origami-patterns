@@ -188,11 +188,6 @@ impl Guide {
             })
             .collect()
     }
-
-    /// La misma guía vista tras un movimiento rígido `x' = r·x + t`.
-    pub fn moved(&self, r: &nalgebra::Matrix3<f64>, t: &V3) -> Guide {
-        Guide { xnode: self.xnode.clone(), p: r * self.p + t, u: r * self.u, sign: self.sign }
-    }
 }
 
 /// Guía del pliegue simple `op` del hito `hi` (el más plegado) sobre la malla del tramo, en el
@@ -266,15 +261,6 @@ impl Pin {
     /// Posición prescrita del nodo `i` con peso `w = s⁴`.
     pub fn target(&self, i: usize, w: f64) -> V3 {
         self.lo[i] + (self.hi[i] - self.lo[i]) * w
-    }
-
-    /// El mismo atado visto tras un movimiento rígido `x' = r·x + t`.
-    pub fn moved(&self, r: &nalgebra::Matrix3<f64>, t: &V3) -> Pin {
-        Pin {
-            k: self.k.clone(),
-            lo: self.lo.iter().map(|p| r * p + t).collect(),
-            hi: self.hi.iter().map(|p| r * p + t).collect(),
-        }
     }
 }
 
