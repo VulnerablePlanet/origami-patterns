@@ -8,6 +8,26 @@ use engine::cp::CreasePattern;
 use engine::flat_figure::{
     FinalFigure, FinalFigureJob, FinalFigureOutcome, FinalFigureParams, FinalStatus, FlatFigure,
 };
+use engine::flat_milestones::{MilestoneChain, MilestoneJob, MilestoneParams, MilestoneStep};
+use engine::fold_track::{FoldTrack, FoldTrackJob, TrackStatus, TrackStep, CONTINUITY_MAX};
+use std::time::Instant;
+
+fn chain_of(cp: &CreasePattern, fig: &FinalFigure) -> MilestoneChain {
+    let mut job = MilestoneJob::new(cp, fig, MilestoneParams::default()).expect("desarrollo plano");
+    while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+    job.into_outcome().unwrap()
+}
+
+/// La etapa de la grulla cuyo hito menos plegado tiene `folded` pliegues, sola.
+fn crane_stage(cp: &CreasePattern, folded: usize) -> FoldTrack {
+    let (conv, fig) = figure_of(cp);
+    let chain = chain_of(&conv, &fig);
+    let counts: Vec<usize> = chain.milestones.iter().map(|h| h.folded().len()).collect();
+    let i = counts.iter().position(|&c| c == folded).unwrap_or_else(|| panic!("{counts:?}"));
+    let mut job = FoldTrackJob::probe_stage(&conv, &fig, chain, i);
+    while let TrackStep::Running { .. } = job.step(u64::MAX) {}
+    job.into_outcome().unwrap()
+}
 
 fn crane() -> CreasePattern {
     let text =
@@ -152,5 +172,38 @@ fn la_figura_no_pierde_papel_con_ninguna_numeracion() {
         let bad = missing_area(&conv, &fig.figure);
         assert!(bad.is_empty(), "{name}: caras a las que les falta area {bad:?}");
         assert_eq!(fig.figure.stats.empty_cells, 0, "{name}");
+    }
+}
+
+/// GARANTIZA: la etapa del ala de la grulla (del hito de 94 pliegues al de 87, un pliegue
+/// SIMPLE con la guía rígida) llega a su hito con cualquier numeración. Es la etapa que dejaba
+/// la pista `Partial` por el camino de la app. MEDIDO en 6 numeraciones antes del arreglo:
+/// llegaban 3. Las otras se quedaban a 1,2e-3–2,2e-3·D del hito al acabar la marcha y el afinado
+/// las llevaba a otro sitio, por dos mecanismos:
+///
+/// * un MÍNIMO LOCAL de verdad (|g| 1e-11, E 4,5e-6 frente al 0 del hito): una bisagra de cara
+///   con un ala de 8e-4·D (6 grosores; su ángulo objetivo, 0,77 rad, es un artefacto de los
+///   escalones de grosor) queda 1,3 rad fuera. Documento y barajado 2. Lo arregla el
+///   ACERCAMIENTO: un muelle hacia el hito conocido, de 1e-8 a 1e2, y luego se suelta;
+/// * una VUELTA de 2π heredada de la marcha en 16 bisagras (barajado 5): el afinado arrastraba
+///   la solapa 0,58·D alrededor. Lo arregla leer los ángulos en la rama del hito al afinar.
+///
+/// ~23 s por etapa (perfil de test, motor optimizado).
+#[test]
+fn la_etapa_del_ala_de_la_grulla_llega_con_cualquier_numeracion() {
+    let direct = crane();
+    for (name, cp) in [("documento", via_document(&direct)), ("barajada 5", shuffled(&direct, 5))] {
+        let t0 = Instant::now();
+        let tr = crane_stage(&cp, 87);
+        let m = &tr.metrics;
+        assert_eq!(tr.status, TrackStatus::Complete, "{name}: {:?}", m.failure);
+        assert!(m.disp_max <= CONTINUITY_MAX, "{name}: salto {}", m.disp_max);
+        assert!(m.strain_motion_p99_max < 5e-3, "{name}: estirado {}", m.strain_motion_p99_max);
+        eprintln!(
+            "{name}: {:.1} s, {} fotogramas, estirado propio p99 {:.2e}",
+            t0.elapsed().as_secs_f64(),
+            m.frames,
+            m.strain_motion_p99_max
+        );
     }
 }

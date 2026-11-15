@@ -88,6 +88,9 @@ pub(crate) struct Model {
     pub p: Params,
     /// Área en el papel, en la figura y en el estado menos plegado por triángulo.
     area: Vec<(f64, f64, f64)>,
+    /// Muelle de cada nodo hacia una posición conocida, `k·|x − a|²/2` (solo en el ACERCAMIENTO
+    /// al hito de un tramo por etapas; `None` en la marcha).
+    pub anchor: Option<(Vec<V3>, f64)>,
 }
 
 pub(crate) struct Eval {
@@ -115,7 +118,7 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area }
+        Model { mesh, p, area, anchor: None }
     }
 
     /// Adyacencia por nodo del problema (aristas y alas opuestas de cada bisagra).
@@ -252,6 +255,16 @@ impl Model {
                         let m = gr[p] * gr[q].transpose() * w;
                         s.add(ids[p], ids[q], &m);
                     }
+                }
+            }
+        }
+        if let Some((a, k)) = &self.anchor {
+            for (i, (xi, ai)) in x.iter().zip(a).enumerate() {
+                let d = xi - ai;
+                e += 0.5 * k * d.norm_squared();
+                g[i] += d * *k;
+                if let Some((s, _)) = sky.as_mut() {
+                    s.add(i, i, &(Matrix3::identity() * *k));
                 }
             }
         }

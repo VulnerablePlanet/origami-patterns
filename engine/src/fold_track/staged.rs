@@ -10,6 +10,11 @@
 //!    `fold_track` con `θ*` interpolado entre los dos hitos (largos de reposo y bisagras de cara
 //!    con `s⁴`), sobre la malla del hito más plegado (`stage`). En un pliegue simple, giro rígido
 //!    absoluto del grupo como punto de partida y 8 iteraciones de Gauss-Newton por fotograma.
+//!    Al final del tramo (`s = 0`) se AFINA con los ángulos leídos en la rama del hito (una vuelta
+//!    de 2π heredada de la marcha arrastraría la solapa) y, si el afinado se queda en un mínimo
+//!    local cerca del hito, un ACERCAMIENTO lo saca: un muelle hacia el hito (un estado conocido
+//!    de energía 0), cada vez más rígido, que luego se suelta. Medido en la etapa del ala de la
+//!    grulla con 6 numeraciones: llegaban 3; con esto, todas.
 //! 3. Cada tramo arranca en la POSE en que acabó el anterior (el movimiento rígido que lleva el
 //!    hito, en su marco propio, a donde terminó la marcha): los empalmes salen ≤ 0,026 %·D.
 //! 4. Los fotogramas de todos los tramos se REMUESTREAN a la malla de la figura (la del primer
@@ -27,10 +32,12 @@ use super::stage::{
     build_stage_mesh, make_guide, strain_motion_p99, Guide, Resampler, GUIDE_ITERS,
 };
 use super::{
-    measure, FoldTrack, FoldTrackJob, Frame, Measuring, Stage, StageFailKind, StageFailure,
-    TrackLimit, TrackMetrics, TrackMilestone, TrackStatus, Unfold, UnfoldStats, CONTINUITY_MAX,
-    DEFAULT_STAGED_CAP, FLAT_RMS_MAX, OPEN_ANGLE,
+    measure, FoldTrack, FoldTrackJob, FoldTrackParams, Frame, Measuring, Stage, StageFailKind,
+    StageFailure, TrackLimit, TrackMetrics, TrackMilestone, TrackStatus, Unfold, UnfoldStats,
+    CONTINUITY_MAX, DEFAULT_STAGED_CAP, FLAT_RMS_MAX, OPEN_ANGLE,
 };
+use crate::cp::CreasePattern;
+use crate::flat_figure::FinalFigure;
 use crate::flat_layers::job::LayerParams;
 use crate::flat_milestones::{
     ChainEnd, Ctx, MilestoneChain, MilestoneJob, MilestoneParams, MilestoneStep, Operation,
@@ -43,6 +50,38 @@ use std::sync::Arc;
 const UNIT_FLOPS: u64 = 1_000_000;
 /// Tope de pasos extra al afinar el último equilibrio de un tramo (medido en el spike).
 const POLISH_STEPS: u32 = 400;
+/// El acercamiento al hito empieza si el afinado termina a más de `APPROACH_FROM` y a menos de
+/// `APPROACH_UPTO` veces [`FLAT_RMS_MAX`] del hito. Es para salir de un mínimo local CERCA del
+/// hito (en la grulla, 1,2e-3–3,9e-3·D), no para sustituir el movimiento: una etapa que se queda
+/// lejos (la invertida de la Miura forzada a etapas, 10,8e-2·D) sigue sin llegar, y el muelle la
+/// llevaría estirando el papel.
+const APPROACH_FROM: f64 = 0.5;
+const APPROACH_UPTO: f64 = 10.0;
+/// Escalones del muelle del acercamiento (ver [`approach_k`]) e iteraciones por escalón.
+const APPROACH_LEVELS: usize = 21;
+const APPROACH_ITERS: usize = 40;
+
+/// Rigidez del muelle del escalón `level` del acercamiento: de 1e-8 (por debajo de las bisagras,
+/// `kc·le` ~ 1e-7) a 1e2 (por encima de las barras, `kb/L` ≤ 1e3), ×√10 por escalón.
+fn approach_k(level: usize) -> f64 {
+    1e-8 * 10f64.powf(level as f64 / 2.0)
+}
+
+/// Ángulo de cada bisagra en `x` en la rama más cercana a su objetivo en el hito (`s = 0`).
+fn hinge_branches(model: &Model, x: &[V3]) -> Vec<f64> {
+    model
+        .mesh
+        .hinges
+        .iter()
+        .map(|h| {
+            let target = model.target(h, 0.0);
+            match math::dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]) {
+                Some((t, _)) => math::unwrap(t, target),
+                None => target,
+            }
+        })
+        .collect()
+}
 
 /// La etapa que se está calculando.
 struct CurStage {
@@ -78,11 +117,14 @@ pub(super) struct Run {
     seam_max: f64,
     milestones: Vec<TrackMilestone>,
     failure: Option<StageFailure>,
+    /// Sonda: calcular SOLO esta etapa (diagnóstico, [`FoldTrackJob::probe_stage`]).
+    only: Option<usize>,
 }
 
 impl Run {
     fn new(ctx: Ctx) -> Run {
         Run {
+            only: None,
             ctx,
             chain: None,
             common: None,
@@ -171,6 +213,30 @@ impl FoldTrackJob {
         self.stage = Stage::Milestones(Box::new(mj));
         self.fold_t = 1.0;
         true
+    }
+
+    /// SONDA de una sola etapa (diagnóstico y tests rápidos): calcula solo la etapa `i` de
+    /// `chain` (de su hito `i + 1` al `i`), arrancando en el marco propio del hito, con la misma
+    /// política que la pista (guía rígida y reintento sin ella). El resultado es `Complete` con
+    /// los fotogramas de esa etapa (del hito menos plegado al más plegado) si llega a su hito; si
+    /// no, `Unavailable` con la causa y `metrics.failure`.
+    #[doc(hidden)]
+    pub fn probe_stage(
+        cp: &CreasePattern,
+        fig: &FinalFigure,
+        chain: MilestoneChain,
+        i: usize,
+    ) -> FoldTrackJob {
+        let mut job = FoldTrackJob::new(cp, &fig.figure, FoldTrackParams::default());
+        let ctx = Ctx::new(cp, fig.figure.thickness, LayerParams::default().rel_tolerance);
+        let mut run = Run::new(ctx);
+        run.only = Some(i);
+        run.chain = Some(chain);
+        run.next = Some(i);
+        job.cap = u64::MAX;
+        job.staged = Some(Box::new(run));
+        job.stage = Stage::Next;
+        job
     }
 
     /// El avance de la barra (`1 - fold_t`) en la etapa `i` con `s` local (1 → 0).
@@ -294,6 +360,9 @@ impl FoldTrackJob {
             guide,
             staged: true,
             polish: None,
+            approach: None,
+            approached: false,
+            ending_path: Vec::new(),
         }));
         cost
     }
@@ -302,13 +371,46 @@ impl FoldTrackJob {
     /// el mínimo de energía 0.
     pub(super) fn polish_step(&mut self, mut u: Box<Unfold>) -> u64 {
         let cost = u.step_cost;
-        let (mut r, mut extra) = u
-            .polish
-            .take()
-            .unwrap_or_else(|| (Relax::start(&u.model, u.x.clone(), u.cur.clone(), 0.0), 0));
+        // el afinado lee los ángulos en la rama del hito: un pliegue plano a ±π no tiene vuelta
+        // definida y una vuelta de 2π heredada de la marcha arrastraría la solapa alrededor
+        let (mut r, mut extra) = u.polish.take().unwrap_or_else(|| {
+            let cur = hinge_branches(&u.model, &u.x);
+            (Relax::start(&u.model, u.x.clone(), cur, 0.0), 0)
+        });
+        // ACERCAMIENTO en curso: un muelle hacia el hito, cada vez más rígido
+        if let Some(level) = u.approach {
+            if !r.finished(&u.model) {
+                r.step(&u.model, &mut u.sky);
+                u.stats.lm_steps += 1;
+                u.polish = Some((r, extra));
+                self.stage = Stage::Unfold(u);
+                return cost;
+            }
+            u.ending_path.append(&mut r.path);
+            let next = level + 1;
+            if next < APPROACH_LEVELS {
+                if let Some((_, k)) = u.model.anchor.as_mut() {
+                    *k = approach_k(next);
+                }
+                u.approach = Some(next);
+                let r2 = Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0);
+                u.polish = Some((r2, extra));
+            } else {
+                // se suelta el muelle: los ángulos se leen en la rama del hito (un pliegue
+                // plano a ±π no tiene vuelta definida) y se afina sin muelle
+                u.model.anchor = None;
+                u.approach = None;
+                u.approached = true;
+                let cur = hinge_branches(&u.model, &r.x);
+                u.polish = Some((Relax::start(&u.model, r.x.clone(), cur, 0.0), 0));
+            }
+            self.stage = Stage::Unfold(u);
+            return cost;
+        }
         let go = !r.finished(&u.model) || (r.gmax > u.model.p.gtol && extra < POLISH_STEPS);
         if go {
             if r.finished(&u.model) {
+                u.ending_path.append(&mut r.path);
                 r = Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0);
             }
             r.step(&u.model, &mut u.sky);
@@ -320,11 +422,32 @@ impl FoldTrackJob {
             self.stage = Stage::Unfold(u);
             return cost;
         }
+        u.ending_path.append(&mut r.path);
+        // ¿se quedó en un mínimo local cerca del hito? Acercamiento: el hito es un estado
+        // CONOCIDO de energía 0; un muelle hacia él (rígido de menos a más) saca el papel del
+        // mínimo local por un camino continuo de equilibrios, y luego se suelta
+        let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+        let off = measure::rms_aligned(&r.x, lo);
+        if !u.approached
+            && off > APPROACH_FROM * FLAT_RMS_MAX
+            && off <= APPROACH_UPTO * FLAT_RMS_MAX
+        {
+            if let Some((rot, tr)) = measure::kabsch(lo, &r.x) {
+                let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
+                u.model.anchor = Some((anchor, approach_k(0)));
+                u.model.p.iters = APPROACH_ITERS;
+                u.approach = Some(0);
+                let r2 = Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0);
+                u.polish = Some((r2, extra));
+                self.stage = Stage::Unfold(u);
+                return cost;
+            }
+        }
         // terminado: los iterados salen como fotogramas si el equilibrio se movió
         let dmax = u.model.p.dmax;
         if measure::max_displacement(&r.x, &u.x) > 1e-9 {
             let mut last = u.x.clone();
-            for p in &r.path {
+            for p in &u.ending_path {
                 if measure::max_displacement(p, &last) >= 0.5 * dmax {
                     u.frames.push(Frame { t: 0.0, x: p.clone(), snap: true });
                     last = p.clone();
@@ -425,6 +548,18 @@ impl FoldTrackJob {
         let run = self.staged.as_mut().expect("modo por etapas");
         run.plain = false;
         run.strain_motion = run.strain_motion.max(strain);
+        if run.only == Some(i) {
+            // sonda: la etapa sola, en su propia malla, del hito menos plegado al más plegado
+            let mut fs = frames_out;
+            fs.reverse();
+            let stats = run.stats.clone();
+            let mut metrics = self.metrics_base();
+            metrics.strain_motion_p99_max = strain;
+            super::fill_stats(&mut metrics, &mesh, &stats);
+            let track = super::assemble(&mesh, fs, None, metrics, |_| TrackStatus::Complete);
+            self.finish(track);
+            return;
+        }
         run.done.push(DoneStage {
             i,
             frames: frames_out,

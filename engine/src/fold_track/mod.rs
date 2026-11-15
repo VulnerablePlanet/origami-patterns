@@ -451,6 +451,11 @@ struct Unfold {
     /// Solo en una etapa: ¿se llegó a t = 0 y se está afinando el último equilibrio?
     staged: bool,
     polish: Option<(Relax, u32)>,
+    /// Solo en una etapa: escalón del ACERCAMIENTO al hito en curso, si ya se hizo, y los
+    /// iterados del final de la etapa (afinado y acercamiento), para los fotogramas.
+    approach: Option<usize>,
+    approached: bool,
+    ending_path: Vec<Vec<V3>>,
 }
 
 struct Measuring {
@@ -705,6 +710,9 @@ impl FoldTrackJob {
             start: Vec::new(),
             staged: false,
             polish: None,
+            approach: None,
+            approached: false,
+            ending_path: Vec::new(),
         }));
     }
 

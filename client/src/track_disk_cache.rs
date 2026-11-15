@@ -29,7 +29,11 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 
 /// Versión del GENERADOR de pistas. Se sube a mano cuando el motor cambia lo que calcula para un
 /// mismo patrón (una pista vieja dejaría de ser la que se calcularía hoy).
-pub const GENERATOR_VERSION: u32 = 1;
+///
+/// * 2: la figura ya no pierde celdas finas del overlay y el final de cada etapa sale de los
+///   mínimos locales cerca de su hito (la grulla por el camino de la app pasa de `Partial` a
+///   `Complete`).
+pub const GENERATOR_VERSION: u32 = 2;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
