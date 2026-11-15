@@ -486,8 +486,6 @@ struct Measuring {
     k: usize,
     pen: Vec<Vec<u32>>,
     strain: Vec<f64>,
-    /// Solo en la pista por etapas: qué traspaso se MARCA (sin esto, todo el estricto).
-    marks: Option<staged::Marks>,
     /// Triángulos que se atraviesan (estricto, sin umbral) en el último fotograma.
     end_raw: u32,
 }
@@ -864,14 +862,14 @@ impl FoldTrackJob {
             k: 0,
             pen: Vec::new(),
             strain: Vec::new(),
-            marks: None,
             end_raw: 0,
         }));
     }
 
     /// Mide un LOTE de [`MEASURE_BATCH`] fotogramas: los pares que se atraviesan y el estirado de
-    /// cada uno (en paralelo en nativo: cada fotograma es independiente) y, después, en orden, la
-    /// marca. El lote es fijo: el resultado no depende de los hilos ni del troceo.
+    /// cada uno (en paralelo en nativo: cada fotograma es independiente). El lote es fijo: el
+    /// resultado no depende de los hilos ni del troceo. (La pista por etapas mide cada etapa en
+    /// su propio trabajo: ver `staged`.)
     fn advance_measure(&mut self, mut m_box: Box<Measuring>) -> u64 {
         let per_frame = 1 + m_box.mesh.tris.len() as u64 / 200;
         let m = &mut *m_box;
@@ -879,18 +877,10 @@ impl FoldTrackJob {
         let k1 = (k0 + MEASURE_BATCH).min(m.frames.len());
         let measured = measure_frames(&m.mesh, &m.frames[k0..k1], self.threads);
         for (k, (pairs, strain)) in (k0..k1).zip(measured) {
-            let x = &m.frames[k].x;
             if k + 1 == m.frames.len() {
-                let mut raw: Vec<usize> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
-                raw.sort_unstable();
-                raw.dedup();
-                m.end_raw = raw.len() as u32;
+                m.end_raw = measure::triangles_of(&pairs).len() as u32;
             }
-            let pen = match m.marks.as_mut() {
-                Some(marks) => marks.marked(k, &m.mesh.tris, x, &pairs),
-                None => measure::triangles_of(&pairs),
-            };
-            m.pen.push(pen);
+            m.pen.push(measure::triangles_of(&pairs));
             m.strain.push(strain);
         }
         m.k = k1;
@@ -900,9 +890,26 @@ impl FoldTrackJob {
             return cost;
         }
         let Measuring { mesh, frames, stats, pen, strain, end_raw, .. } = *m_box;
+        self.finish_measured(&mesh, frames, &stats, pen, &strain, end_raw, cost);
+        cost
+    }
+
+    /// La pista medida (traspaso `pen` y estirado `strain` por fotograma, `end_raw` pares estrictos
+    /// en el último): métricas, ensamblado y veredicto. `cost` es el del paso en curso.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_measured(
+        &mut self,
+        mesh: &SimMesh,
+        frames: Vec<Frame>,
+        stats: &UnfoldStats,
+        pen: Vec<Vec<u32>>,
+        strain: &[f64],
+        end_raw: u32,
+        cost: u64,
+    ) {
         let mut metrics = self.metrics_base();
         metrics.work_units = self.units + cost;
-        fill_stats(&mut metrics, &mesh, &stats);
+        fill_stats(&mut metrics, mesh, stats);
         let flat: Vec<V3> = mesh.paper.iter().map(|p| V3::new(p.x, p.y, 0.0)).collect();
         metrics.rms_flat = measure::rms_aligned(&frames[0].x, &flat);
         let last = frames.len() - 1;
@@ -914,7 +921,7 @@ impl FoldTrackJob {
                 metrics.strain_p99_max_t = frames[k].t as f32;
             }
         }
-        let track = assemble(&mesh, frames, Some(pen), metrics, |m| {
+        let track = assemble(mesh, frames, Some(pen), metrics, |m| {
             if m.pen_end > 0 {
                 TrackStatus::Unavailable {
                     reason: TrackLimit::FigurePenetrates { pairs: m.pen_end },
@@ -924,7 +931,6 @@ impl FoldTrackJob {
             }
         });
         self.finish(track);
-        cost
     }
 }
 

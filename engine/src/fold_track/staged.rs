@@ -44,9 +44,9 @@ use super::stage::{
     build_stage_mesh, make_guide, quiet_pin, strain_motion_p99, Guide, Resampler, GUIDE_ITERS,
 };
 use super::{
-    conclude_solve, measure, FoldTrack, FoldTrackJob, FoldTrackParams, Frame, Measuring, Stage,
-    StageFailKind, StageFailure, TrackLimit, TrackMetrics, TrackMilestone, TrackStatus, Unfold,
-    UnfoldStats, CONTINUITY_MAX, DEFAULT_STAGED_CAP, FLAT_RMS_MAX, OPEN_ANGLE,
+    conclude_solve, measure, FoldTrack, FoldTrackJob, FoldTrackParams, Frame, Stage, StageFailKind,
+    StageFailure, TrackLimit, TrackMetrics, TrackMilestone, TrackStatus, Unfold, UnfoldStats,
+    CONTINUITY_MAX, DEFAULT_STAGED_CAP, FLAT_RMS_MAX, OPEN_ANGLE,
 };
 use crate::cp::CreasePattern;
 use crate::flat_figure::FinalFigure;
@@ -127,6 +127,8 @@ struct Env<'a> {
     common: &'a Arc<SimMesh>,
     /// La etapa más plegada que se calcula: su malla es la común.
     top: usize,
+    /// Hilos para medir los fotogramas de una etapa al terminarla.
+    threads: usize,
 }
 
 /// Una etapa terminada: fotogramas de la figura hacia el papel, ya en la malla común y con el
@@ -135,14 +137,17 @@ struct DoneStage {
     i: usize,
     frames: Vec<Frame>,
     units: u64,
-    /// Sus dos hitos (el más plegado y el menos), planos y en la malla común: para decidir qué
-    /// traspaso se MARCA (ver [`Marks`]).
-    ends: Arc<(Vec<V3>, Vec<V3>)>,
     /// Movimiento rígido que lleva el hito menos plegado (marco propio) a donde acabó la etapa:
     /// la pose de arranque de la etapa siguiente.
     pose: (Matrix3<f64>, V3),
     /// Percentil 99 del estirado propio del movimiento (el mayor de sus fotogramas).
     strain: f64,
+    /// MEDIDOS al terminar la etapa, en su marco propio (son medidas rígidas): triángulos con
+    /// traspaso MARCADO y percentil 99 del estirado de cada fotograma (en el orden de `frames`),
+    /// y triángulos con traspaso estricto en el primero (el hito más plegado).
+    pen: Vec<Vec<u32>>,
+    strain_p99: Vec<f64>,
+    first_raw: u32,
 }
 
 /// Por qué no salió una etapa.
@@ -491,13 +496,13 @@ impl StageJob {
             u.frames.push(Frame { t: 0.0, x: r.x.clone(), snap: false });
         }
         u.x = r.x;
-        self.finish(u, env);
-        cost
+        cost + self.finish(u, env)
     }
 
     /// La etapa llegó al final: ¿llegó a su hito? Si no, se reintenta (sin atar, sin guía) o
-    /// queda fallida.
-    fn finish(&mut self, u: Box<Unfold>, env: &Env) {
+    /// queda fallida. Si llegó, mide sus fotogramas (traspaso y estirado) aquí, en el trabajo de
+    /// la etapa (en su hilo), y devuelve el coste de esa medida.
+    fn finish(&mut self, u: Box<Unfold>, env: &Env) -> u64 {
         let Unfold { mesh, frames, stats, approached, .. } = *u;
         let i = self.i;
         let op = env.chain.milestones[i].op.clone();
@@ -535,13 +540,13 @@ impl StageJob {
             // normal no paga el doble
             self.unpinned = true;
             self.state = JobState::Begin;
-            return;
+            return 0;
         }
         if failed && self.guided {
             // la guía rígida no sirve en toda etapa simple: se reintenta la MISMA etapa sin ella
             self.plain = true;
             self.state = JobState::Begin;
-            return;
+            return 0;
         }
         if rms.is_nan() || rms > FLAT_RMS_MAX {
             let lo_asg = &env.chain.milestones[i].assignment;
@@ -555,17 +560,17 @@ impl StageJob {
             }
             let limit = TrackLimit::Blocked { rms_to_plane: rms, stuck_creases: stuck.clone() };
             self.fail_with(StageFailKind::Blocked, limit, kind, stuck, faces);
-            return;
+            return 0;
         }
         if disp_max > CONTINUITY_MAX {
             let limit = TrackLimit::Discontinuous { disp_max };
             self.fail_with(StageFailKind::Discontinuous, limit, kind, op_creases, faces);
-            return;
+            return 0;
         }
         let Some(pose) = measure::kabsch(lo, end) else {
             let limit = TrackLimit::BadMesh(super::MeshKind::Empty);
             self.fail_with(StageFailKind::BadMesh, limit, kind, op_creases, faces);
-            return;
+            return 0;
         };
         let n_stages = env.chain.milestones.len().saturating_sub(1).max(1) as f64;
         let resample = |x: &[V3]| match &self.resampler {
@@ -580,14 +585,39 @@ impl StageJob {
         let ends = Arc::new((resample(&mesh.fig), resample(lo)));
         // las unidades del intento que valió (sin el paso que lo cierra, como antes)
         let units = self.units.saturating_sub(self.attempt_start);
+        // traspaso (marcado como en la pista: corte de más de `MARK_CUT` grosores entre capas que
+        // no se tocan en ninguno de los dos hitos) y estirado de cada fotograma, aquí: así la
+        // medida de una etapa se solapa con el cálculo de las demás
+        let tris = &env.common.tris;
+        let mut marks = Marks {
+            tau: env.ctx.thickness / env.ctx.d,
+            stage_of: vec![0; frames_out.len()],
+            ends: vec![ends],
+            touch: Default::default(),
+        };
+        let measured = super::measure_frames(env.common, &frames_out, env.threads);
+        let mut pen = Vec::with_capacity(frames_out.len());
+        let mut strain_p99 = Vec::with_capacity(frames_out.len());
+        let mut first_raw = 0;
+        for (k, (pairs, s)) in measured.into_iter().enumerate() {
+            if k == 0 {
+                first_raw = measure::triangles_of(&pairs).len() as u32;
+            }
+            pen.push(marks.marked(k, tris, &frames_out[k].x, &pairs));
+            strain_p99.push(s);
+        }
+        let cost = (1 + tris.len() as u64 / 200) * frames_out.len() as u64;
         self.state = JobState::Reached(Box::new(DoneStage {
             i,
             frames: frames_out,
             units,
-            ends,
             pose,
             strain,
+            pen,
+            strain_p99,
+            first_raw,
         }));
+        cost
     }
 }
 
@@ -933,6 +963,7 @@ impl FoldTrackJob {
             chain: chain.as_ref().expect("cadena"),
             common: common.as_ref().expect("malla común"),
             top,
+            threads: *threads,
         };
         // cada etapa en curso avanza una ronda; cerca del tope, la ronda se reparte lo que queda
         let live = jobs.iter().filter(|j| !j.finished()).count().max(1) as u64;
@@ -943,7 +974,7 @@ impl FoldTrackJob {
             jobs.retain(|j| j.i >= f);
         }
         if jobs.iter().all(StageJob::finished) {
-            self.conclude_stages();
+            self.conclude_stages(cost);
         } else {
             self.stage = Stage::Stages;
             self.stages_fold_t();
@@ -952,8 +983,9 @@ impl FoldTrackJob {
     }
 
     /// Todas las etapas en curso terminaron: la pista entera, la parcial de la etapa que falló
-    /// (la más plegada de las que fallaron) o, en la sonda, la etapa sola.
-    fn conclude_stages(&mut self) {
+    /// (la más plegada de las que fallaron) o, en la sonda, la etapa sola. `cost` es el de la
+    /// ronda en curso.
+    fn conclude_stages(&mut self, cost: u64) {
         let run = self.staged.as_mut().expect("modo por etapas");
         for j in &run.jobs {
             run.stats.solves += j.stats.solves;
@@ -979,34 +1011,21 @@ impl FoldTrackJob {
             let d = done.pop().expect("la etapa de la sonda");
             run.strain_motion = d.strain;
             run.stage_units = vec![d.units];
-            let mut fs = d.frames;
+            let (mut fs, mut pen, mut strain) = (d.frames, d.pen, d.strain_p99);
             fs.reverse();
-            let marks = Marks {
-                tau: run.ctx.thickness / run.ctx.d,
-                stage_of: vec![0; fs.len()],
-                ends: vec![d.ends],
-                touch: Default::default(),
-            };
+            pen.reverse();
+            strain.reverse();
             let stats = run.stats.clone();
             let mesh = Arc::clone(run.common.as_ref().expect("malla común"));
-            self.stage = Stage::Measure(Box::new(Measuring {
-                mesh,
-                frames: fs,
-                stats,
-                k: 0,
-                pen: Vec::new(),
-                strain: Vec::new(),
-                marks: Some(marks),
-                end_raw: 0,
-            }));
+            self.finish_measured(&mesh, fs, &stats, pen, &strain, d.first_raw, cost);
             return;
         }
-        self.begin_measure();
+        self.assemble_stages(cost);
     }
 
-    /// Todas las etapas llegaron: arma los fotogramas de la barra (del papel a la figura), los
-    /// hitos y comprueba la continuidad.
-    fn begin_measure(&mut self) {
+    /// Todas las etapas llegaron (medidas): arma los fotogramas de la barra (del papel a la
+    /// figura), los hitos y comprueba la continuidad. `cost` es el de la ronda en curso.
+    fn assemble_stages(&mut self, cost: u64) {
         let run = self.staged.as_mut().expect("modo por etapas");
         let done = run.take_placed(None);
         let chain = run.chain.as_ref().expect("cadena");
@@ -1015,8 +1034,9 @@ impl FoldTrackJob {
         let mut last_of: Vec<usize> = Vec::new();
         let mut seam_max = 0.0f64;
         let mut stage_units = Vec::new();
-        let mut stage_of: Vec<usize> = Vec::new();
-        let mut ends: Vec<Arc<(Vec<V3>, Vec<V3>)>> = Vec::new();
+        let mut pen: Vec<Vec<u32>> = Vec::new();
+        let mut strain_p99: Vec<f64> = Vec::new();
+        let mut end_raw = 0;
         let mut strain = 0.0f64;
         for d in done {
             let n0 = frames.len();
@@ -1024,15 +1044,15 @@ impl FoldTrackJob {
             if n0 > 0 {
                 seam_max = seam_max.max(measure::max_displacement(&fs[0].x, &frames[n0 - 1].x));
             }
-            stage_of.extend(std::iter::repeat_n(ends.len(), fs.len()));
             frames.append(&mut fs);
+            pen.extend(d.pen.into_iter().rev());
+            strain_p99.extend(d.strain_p99.into_iter().rev());
+            // el último fotograma de la barra es el primero de la etapa más plegada: la figura
+            end_raw = d.first_raw;
             last_of.push(frames.len() - 1);
             stage_units.push(d.units);
-            ends.push(d.ends);
             strain = strain.max(d.strain);
         }
-        let marks =
-            Marks { tau: run.ctx.thickness / run.ctx.d, stage_of, ends, touch: Default::default() };
         run.stage_units = stage_units;
         run.strain_motion = strain;
         run.seam_max = seam_max;
@@ -1091,16 +1111,7 @@ impl FoldTrackJob {
             );
             return;
         }
-        self.stage = Stage::Measure(Box::new(Measuring {
-            mesh: common,
-            frames,
-            stats,
-            k: 0,
-            pen: Vec::new(),
-            strain: Vec::new(),
-            marks: Some(marks),
-            end_raw: 0,
-        }));
+        self.finish_measured(&common, frames, &stats, pen, &strain_p99, end_raw, cost);
     }
 
     /// Se acabó el presupuesto durante el modo por etapas.
