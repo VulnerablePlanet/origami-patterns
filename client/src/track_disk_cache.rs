@@ -42,7 +42,8 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 ///   y se coloca al armar la pista: la grulla da 1313 fotogramas en vez de 1311.
 /// * 6: sin guía ni atado, cada equilibrio de una etapa arranca extrapolado de los dos anteriores
 ///   (otros iterados y fotogramas de relleno; la grulla da 1366 fotogramas).
-pub const GENERATOR_VERSION: u32 = 6;
+/// * 7: el producto escalar del Cholesky en perfil suma con 4 acumuladores (otro redondeo).
+pub const GENERATOR_VERSION: u32 = 7;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

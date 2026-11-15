@@ -41,23 +41,26 @@ pub(crate) fn unwrap(th: f64, prev: f64) -> f64 {
     t
 }
 
-/// Producto escalar con OCHO acumuladores independientes: el bucle de un solo acumulador
+/// Producto escalar con CUATRO acumuladores independientes: el bucle de un solo acumulador
 /// encadena cada resta con la anterior (va al ritmo de la latencia de la suma, sin vectorizar);
-/// con ocho, el compilador lo vectoriza y las sumas se solapan. Cambia el orden de las sumas
-/// (el redondeo, no la precisión). Es el núcleo del Cholesky en perfil.
+/// con varios, el compilador lo vectoriza y las sumas se solapan. Cambia el orden de las sumas
+/// (el redondeo, no la precisión). Es el núcleo del Cholesky en perfil. MEDIDO (`medida_cholesky`:
+/// rejilla de 40×40 nodos, 37 M de operaciones por factorización): 4 acumuladores 5,55 ms, 8 →
+/// 6,5 ms; 2 y 16, peor que 4: las filas del perfil son cortas y pesan la reducción de los
+/// acumuladores y el resto escalar. AVX (con detección en ejecución) no mejora ninguno.
 #[inline]
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
-    let mut acc = [0.0f64; 8];
-    let (ca, cb) = (a.chunks_exact(8), b.chunks_exact(8));
+    let mut acc = [0.0f64; 4];
+    let (ca, cb) = (a.chunks_exact(4), b.chunks_exact(4));
     let (ra, rb) = (ca.remainder(), cb.remainder());
     for (x, y) in ca.zip(cb) {
-        for l in 0..8 {
+        for l in 0..4 {
             acc[l] += x[l] * y[l];
         }
     }
-    let mut s = ((acc[0] + acc[4]) + (acc[1] + acc[5])) + ((acc[2] + acc[6]) + (acc[3] + acc[7]));
+    let mut s = (acc[0] + acc[2]) + (acc[1] + acc[3]);
     for (x, y) in ra.iter().zip(rb) {
         s += x * y;
     }
@@ -306,6 +309,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// La matriz de una rejilla de `side`×`side` nodos con alas (como las bisagras): definida
+    /// positiva, con perfiles de decenas de columnas.
+    fn grid_matrix(side: usize) -> Skyline {
+        let nn = side * side;
+        let id = |r: usize, c: usize| r * side + c;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nn];
+        let mut pairs = Vec::new();
+        for r in 0..side {
+            for c in 0..side {
+                for (dr, dc) in [(0, 1), (1, 0), (1, 1), (2, 1)] {
+                    if r + dr < side && c + dc < side {
+                        let (u, v) = (id(r, c), id(r + dr, c + dc));
+                        adj[u].push(v);
+                        adj[v].push(u);
+                        pairs.push((u, v));
+                    }
+                }
+            }
+        }
+        let mut sky = Skyline::new(nn, &adj);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1000) as f64 / 1000.0
+        };
+        for &(u, v) in &pairs {
+            let w = V3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5);
+            let m = w * w.transpose() + Matrix3::identity() * (0.1 + rnd());
+            sky.add(u, u, &m);
+            sky.add(v, v, &m);
+            sky.add(v, u, &(-m * 0.9));
+        }
+        sky
+    }
+
+    /// MEDIDA (a mano): tiempo de una factorización de una rejilla de 40×40 nodos (del orden de
+    /// la grulla: 37 M de operaciones), el mejor de 8 tandas de 10.
+    #[test]
+    #[ignore = "medida"]
+    fn medida_cholesky() {
+        let base = grid_matrix(40);
+        let mut best = f64::MAX;
+        for _ in 0..8 {
+            let t0 = std::time::Instant::now();
+            for _ in 0..10 {
+                let mut s = Skyline {
+                    n: base.n,
+                    perm: base.perm.clone(),
+                    first: base.first.clone(),
+                    rows: base.rows.clone(),
+                };
+                assert!(s.factor());
+            }
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3 / 10.0);
+        }
+        eprintln!("{} operaciones: {best:.2} ms", base.flops());
     }
 
     /// Una malla de 12x12 nodos (perfiles de decenas de columnas, más largos que el bloque del
