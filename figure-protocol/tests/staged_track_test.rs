@@ -165,6 +165,62 @@ fn los_estrechados_de_la_grulla_no_marcan_traspaso() {
     }
 }
 
+/// La etapa SOLA (sonda) cuyo hito menos plegado tiene `from` pliegues: pista, segundos.
+fn probe_from(cp: &CreasePattern, from: usize) -> (FoldTrack, f64) {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+    let (cp, fig) = figure_of(cp);
+    let mut job = MilestoneJob::new(&cp, &fig, MilestoneParams::default()).unwrap();
+    while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+    let chain = job.into_outcome().unwrap();
+    let counts: Vec<usize> = chain.milestones.iter().map(|h| h.folded().len()).collect();
+    let i = counts.iter().position(|&c| c == from).unwrap_or_else(|| panic!("{counts:?}"));
+    assert_eq!(chain.operation(i).unwrap().kind, OperationKind::Simple, "{from}");
+    let t0 = Instant::now();
+    let mut probe = FoldTrackJob::probe_stage(&cp, &fig, chain, i);
+    while let TrackStep::Running { .. } = probe.step(u64::MAX) {}
+    (probe.into_outcome().unwrap(), t0.elapsed().as_secs_f64())
+}
+
+/// GARANTIZA: un pliegue SIMPLE se GENERA (el grupo gira rígido alrededor de su recta, lo quieto
+/// sigue la interpolación entre los dos hitos y solo la franja de la bisagra se relaja en local)
+/// en vez de resolverse con Gauss-Newton sobre toda la malla. MEDIDO con el resolvedor: los
+/// estrechados de la grulla 3.181, 2.925, 13.691 y 17.558 unidades (sin marcados); el waterbomb 3,
+/// etapa 8→14, 1.134 unidades y el 62,1 % de sus fotogramas marcados. Generados: 199–298 unidades
+/// y 0 %.
+#[test]
+fn las_etapas_simples_se_generan_sin_el_resolvedor_global() {
+    for (name, cp, from, max_units) in [
+        ("grulla", crane(), 39, 600),
+        ("grulla", crane(), 45, 600),
+        ("grulla", crane(), 61, 600),
+        ("grulla", crane(), 69, 600),
+        ("waterbomb_3", waterbomb(3), 8, 800),
+    ] {
+        let (tr, secs) = probe_from(&cp, from);
+        let m = &tr.metrics;
+        let marked = f64::from(m.pen_frames) / f64::from(m.frames.max(1));
+        println!(
+            "{name} {from}: {:?} {secs:.2} s, {:?} unidades, {} fotogramas, marcados {:.1} %, \
+             estirado {:.2e}",
+            tr.status,
+            m.stage_units,
+            m.frames,
+            100.0 * marked,
+            m.strain_motion_p99_max
+        );
+        assert_eq!(tr.status, TrackStatus::Complete, "{name} {from}: {:?}", m.failure);
+        assert!(m.pen_measured && m.pen_end == 0, "{name} {from}");
+        assert!(m.disp_max <= CONTINUITY_MAX, "{name} {from}: salto {}", m.disp_max);
+        assert!(
+            m.strain_motion_p99_max < 5e-3,
+            "{name} {from}: estirado {}",
+            m.strain_motion_p99_max
+        );
+        assert!(marked <= 0.05, "{name} {from}: {:.1} % de fotogramas marcados", 100.0 * marked);
+        assert!(m.stage_units[0] <= max_units, "{name} {from}: {} unidades", m.stage_units[0]);
+    }
+}
+
 /// MEDIDA (a mano): las etapas SIMPLES de la grulla solas (sonda), con su traspaso marcado,
 /// estirado propio y unidades. `FROM=87` elige una (por los pliegues de su hito menos plegado).
 #[test]
@@ -202,6 +258,55 @@ fn medida_etapas_simples_de_la_grulla() {
             100.0 * f64::from(m.pen_frames) / f64::from(m.frames.max(1)),
             m.strain_motion_p99_max
         );
+    }
+}
+
+/// MEDIDA (a mano): cada etapa SIMPLE de la grulla, la Miura 3x3 y 4x4 y los waterbomb 3 y 5 (las
+/// cadenas que usa `StageMode::Always`), sola (sonda): veredicto, fotogramas marcados, estirado
+/// propio p99, salto y unidades de la etapa. `SOLO=grulla,waterbomb_5` elige patrones.
+#[test]
+#[ignore = "medida"]
+fn medida_etapas_simples_del_corpus() {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+    let solo: Option<Vec<String>> =
+        std::env::var("SOLO").ok().map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    let miura = |c, r| generators::miura(c, r, 0.9, 0.6, 0.5).unwrap().to_crease_pattern().unwrap();
+    for (name, cp) in [
+        ("grulla", crane()),
+        ("miura_3x3", miura(3, 3)),
+        ("miura_4x4", miura(4, 4)),
+        ("waterbomb_3", waterbomb(3)),
+        ("waterbomb_5", waterbomb(5)),
+    ] {
+        if solo.as_ref().is_some_and(|s| !s.iter().any(|x| x == name)) {
+            continue;
+        }
+        let (cp, fig) = figure_of(&cp);
+        let mut job = MilestoneJob::new(&cp, &fig, MilestoneParams::default()).unwrap();
+        while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+        let chain = job.into_outcome().unwrap();
+        for i in 0..chain.milestones.len() - 1 {
+            if chain.operation(i).unwrap().kind != OperationKind::Simple {
+                continue;
+            }
+            let (from, to) =
+                (chain.milestones[i].folded().len(), chain.milestones[i + 1].folded().len());
+            let t0 = Instant::now();
+            let mut probe = FoldTrackJob::probe_stage(&cp, &fig, chain.clone(), i);
+            while let TrackStep::Running { .. } = probe.step(u64::MAX) {}
+            let tr = probe.into_outcome().unwrap();
+            let m = &tr.metrics;
+            println!(
+                "| {name} | {} {from}->{to} | {} | {:.1} % | {:.2e} | {:.2e} | {:?} | {:.2} s |",
+                i + 1,
+                if tr.status == TrackStatus::Complete { "llega" } else { "NO llega" },
+                100.0 * f64::from(m.pen_frames) / f64::from(m.frames.max(1)),
+                m.strain_motion_p99_max,
+                m.disp_max,
+                m.stage_units,
+                t0.elapsed().as_secs_f64()
+            );
+        }
     }
 }
 
@@ -364,10 +469,10 @@ fn una_etapa_que_no_sale_da_pista_parcial_y_la_localiza() {
     let (full, _) = run_with(&convex, &fig, always(), 64);
     let stages = full.metrics.stages;
     // el tope deja pasar la cadena y las dos primeras etapas calculadas, pero no la tercera
-    // (la primera de la barra: `stage_units[0]`)
-    // (la medida por fotograma cuesta ~1 unidad por fotograma y va al final)
-    let measure = full.frame_count() as u64;
-    let cap = full.metrics.work_units - measure - full.metrics.stage_units[0] / 2;
+    // (la primera de la barra: `stage_units[0]`). Las etapas avanzan A LA VEZ (rondas con el mismo
+    // presupuesto para cada una) y la primera de la barra es la más cara: es la última en acabar,
+    // y un tope un poco por debajo del gasto de la pista entera la deja a medias
+    let cap = full.metrics.work_units - 8;
     let (track, _) =
         run_with(&convex, &fig, FoldTrackParams { staged_cap: Some(cap), ..always() }, 8);
     let TrackStatus::Partial { reason: TrackLimit::BudgetExhausted { t_reached } } = &track.status
@@ -412,7 +517,10 @@ fn la_grulla_pasa_a_etapas_y_un_tope_corto_localiza_la_primera_etapa() {
     assert_eq!(f.op, Some(OperationKind::Inverted));
     assert!(!f.creases.is_empty() && !f.faces.is_empty());
     assert!(matches!(track.status, TrackStatus::Unavailable { .. }), "{:?}", track.status);
-    assert!(track.metrics.work_units <= 12_000 + 200, "{}", track.metrics.work_units);
+    // cada etapa en curso puede pasarse de su parte de la ronda en UN paso atómico (~64 unidades en
+    // la grulla); las 9 a la vez, ~600. MEDIDO: 12.305 (con las etapas simples generadas, que
+    // acaban y se miden antes del tope)
+    assert!(track.metrics.work_units <= 12_000 + 600, "{}", track.metrics.work_units);
     assert!(secs < 120.0 && t0.elapsed().as_secs_f64() < 120.0, "tardo {secs} s");
 }
 

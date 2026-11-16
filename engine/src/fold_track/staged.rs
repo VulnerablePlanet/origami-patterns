@@ -41,7 +41,8 @@ use super::math::{self, Skyline, V3};
 use super::mesh::SimMesh;
 use super::model::{Model, Params, Relax};
 use super::stage::{
-    build_stage_mesh, make_guide, quiet_pin, strain_motion_p99, Guide, Resampler, GUIDE_ITERS,
+    build_stage_mesh, kinematic_simple, make_guide, quiet_pin, strain_motion_p99, Band, Guide,
+    Kinematic, Resampler, BAND_ITERS, GUIDE_ITERS,
 };
 use super::{
     conclude_solve, measure, FoldTrack, FoldTrackJob, FoldTrackParams, Frame, Stage, StageFailKind,
@@ -77,6 +78,10 @@ const APPROACH_ITERS: usize = 40;
 /// Unidades que cada etapa en curso avanza por RONDA (la unidad de reparto entre hilos y de
 /// cancelación: ~5 pasos de Gauss-Newton de la grulla, ~0,1 s).
 pub(super) const ROUND_UNITS: u64 = 256;
+/// Nodos más aristas por unidad de trabajo al GENERAR un fotograma de un pliegue simple (un giro
+/// o una interpolación por nodo y el estirado por arista, ~40 operaciones cada uno: 25.000 ≈
+/// [`UNIT_FLOPS`]).
+const GEN_ITEMS_PER_UNIT: u64 = 25_000;
 
 /// Rigidez del muelle del escalón `level` del acercamiento: de 1e-8 (por debajo de las bisagras,
 /// `kc·le` ~ 1e-7) a 1e2 (por encima de las barras, `kb/L` ≤ 1e3), ×√10 por escalón.
@@ -199,10 +204,27 @@ struct FailInfo {
     faces: Vec<u32>,
 }
 
+/// Un pliegue SIMPLE GENERADO en curso ([`Kinematic`]): fotogramas de `s = 1` a `s = 0`.
+struct Generated {
+    mesh: Arc<SimMesh>,
+    kin: Kinematic,
+    /// La franja de la bisagra, relajada en local (`None` si no hay).
+    band: Option<Band>,
+    /// El último fotograma GENERADO (antes de relajar la franja).
+    prev: Vec<V3>,
+    frames: Vec<Frame>,
+    s: f64,
+    ds: f64,
+    stats: UnfoldStats,
+}
+
 enum JobState {
     /// Malla (si aún no está) y arranque de un intento.
     Begin,
+    Generate(Box<Generated>),
     Unfold(Box<Unfold>),
+    /// La etapa llegó a su hito: se mide por lotes.
+    Measure(Box<Measured>),
     Reached(Box<DoneStage>),
     Failed(Box<FailInfo>),
 }
@@ -222,9 +244,12 @@ struct StageJob {
     /// estiró el papel).
     plain: bool,
     unpinned: bool,
-    /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado?
+    /// Reintento RESUELTO de un pliegue simple cuya generación no valió.
+    solved: bool,
+    /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
     guided: bool,
     pinned: bool,
+    generated: bool,
     /// Unidades gastadas por la etapa (todos sus intentos) y al empezar el intento en curso.
     units: u64,
     attempt_start: u64,
@@ -244,8 +269,10 @@ impl StageJob {
             resampler: None,
             plain: false,
             unpinned: false,
+            solved: false,
             guided: false,
             pinned: false,
+            generated: false,
             units: 0,
             attempt_start: 0,
             stats: UnfoldStats::default(),
@@ -291,6 +318,7 @@ impl StageJob {
         self.resampler = None;
         self.plain = false;
         self.unpinned = false;
+        self.solved = false;
         self.s = 1.0;
         Some(lo)
     }
@@ -319,6 +347,8 @@ impl StageJob {
     fn step(&mut self, env: &Env) -> u64 {
         match std::mem::replace(&mut self.state, JobState::Begin) {
             JobState::Begin => self.begin(env),
+            JobState::Generate(g) => self.generate(g, env),
+            JobState::Measure(m) => self.measure(m, env),
             JobState::Unfold(u) if u.t <= 1e-12 => self.polish(u, env),
             JobState::Unfold(u) => self.march(u),
             done => {
@@ -379,6 +409,34 @@ impl StageJob {
         let x: Vec<V3> = mesh.fig.clone();
         // una etapa fusionada va sin guía ni atado, como un colapso
         let op: Option<&Operation> = lo.op.as_ref().filter(|_| self.lo == i);
+        // pliegue SIMPLE: primero GENERADO (giro rígido + interpolación + franja de la bisagra),
+        // sin el resolvedor global; si no vale, se resuelve como antes
+        self.generated = false;
+        if !self.solved {
+            let p = Params::staged();
+            if let Some(kin) = op.and_then(|o| kinematic_simple(hi, lo, o, &mesh, p.power)) {
+                // el paso inicial: el nodo de X más lejano del eje se desplaza ~0,8·dmax
+                let ds = p.dt0.min(0.8 * p.dmax / (std::f64::consts::PI * kin.reach().max(1e-9)));
+                let band = Band::new(&kin, &mesh, Params { iters: BAND_ITERS, ..Params::staged() });
+                cost += band.as_ref().map_or(0, |b| b.nodes() as u64 / 200);
+                self.generated = true;
+                self.guided = false;
+                self.pinned = false;
+                self.attempt_start = self.units;
+                self.s = 1.0;
+                self.state = JobState::Generate(Box::new(Generated {
+                    mesh,
+                    kin,
+                    band,
+                    prev: x.clone(),
+                    frames: vec![Frame { t: 1.0, x, snap: false }],
+                    s: 1.0,
+                    ds: ds.max(p.dtmin),
+                    stats: UnfoldStats::default(),
+                }));
+                return cost;
+            }
+        }
         let guide: Option<Guide> = op
             .filter(|o| o.kind == OperationKind::Simple && !self.plain)
             .and_then(|o| make_guide(hi, o, &mesh));
@@ -430,6 +488,55 @@ impl StageJob {
             prev: None,
         }));
         cost
+    }
+
+    /// Un fotograma del pliegue simple GENERADO (de `s = 1` a `s = 0`), con el paso adaptado para
+    /// que ningún nodo se desplace más de `dmax` entre fotogramas; al llegar a `s = 0`, la etapa
+    /// termina como cualquier otra.
+    fn generate(&mut self, mut g: Box<Generated>, env: &Env) -> u64 {
+        let p = Params::staged();
+        // generar el fotograma (un giro o una interpolación por nodo) y medir su estirado (una
+        // pasada por las aristas)
+        let cost = 1 + (g.mesh.paper.len() + g.mesh.edges.len()) as u64 / GEN_ITEMS_PER_UNIT;
+        let sn = if g.s <= g.ds + 1e-12 { 0.0 } else { g.s - g.ds };
+        let mut x = g.kin.at(sn);
+        // el paso se mide en lo GENERADO (la franja relajada se mueve con ello)
+        let disp = measure::max_displacement(&x, &g.prev);
+        if disp > 0.9 * p.dmax && g.ds > p.dtmin * 1.0001 {
+            g.ds *= 0.5;
+            g.stats.retries += 1;
+            self.state = JobState::Generate(g);
+            return cost;
+        }
+        g.prev.clone_from(&x);
+        let mut cost = cost;
+        if let Some(band) = g.band.as_mut() {
+            let steps = band.relax(&mut x, sn);
+            g.stats.lm_steps += steps;
+            cost += steps * (1 + band.step_flops / UNIT_FLOPS);
+        }
+        g.stats.solves += 1;
+        // un fotograma que estira el papel más de lo que admite un movimiento: la etapa se
+        // resuelve como antes, sin esperar al final (MEDIDO: el ala de la grulla pasa de 5e-3
+        // hacia s = 0,9)
+        if strain_motion_p99(&g.mesh, &x, sn, p.power, 1e-3) > APPROACH_STRAIN_MAX {
+            self.add_stats(&g.stats);
+            self.solved = true;
+            self.state = JobState::Begin;
+            return cost;
+        }
+        g.frames.push(Frame { t: sn, x, snap: false });
+        g.s = sn;
+        self.s = sn;
+        if disp < 0.35 * p.dmax {
+            g.ds = (g.ds * 2.0).min(p.dt0);
+        }
+        if sn > 0.0 {
+            self.state = JobState::Generate(g);
+            return cost;
+        }
+        let Generated { mesh, frames, stats, .. } = *g;
+        cost + self.finish_frames(mesh, frames, stats, None, env)
     }
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
@@ -586,6 +693,18 @@ impl StageJob {
     /// la etapa (en su hilo), y devuelve el coste de esa medida.
     fn finish(&mut self, u: Box<Unfold>, env: &Env) -> u64 {
         let Unfold { mesh, frames, stats, approached, .. } = *u;
+        self.finish_frames(mesh, frames, stats, approached, env)
+    }
+
+    /// [`StageJob::finish`] con los fotogramas de la etapa (resueltos o generados).
+    fn finish_frames(
+        &mut self,
+        mesh: Arc<SimMesh>,
+        frames: Vec<Frame>,
+        stats: UnfoldStats,
+        approached: Option<f64>,
+        env: &Env,
+    ) -> u64 {
         let i = self.i;
         let op = stage_op(env.chain, i, self.lo);
         let lo = mesh.lo.as_ref().expect("malla de etapa");
@@ -615,6 +734,13 @@ impl StageJob {
             _ => rms,
         };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
+        if self.generated && (failed || strain > APPROACH_STRAIN_MAX) {
+            // el pliegue simple GENERADO no vale (no llega o estira el papel): la MISMA etapa,
+            // resuelta como antes. La generación no deja una etapa peor de lo que estaba
+            self.solved = true;
+            self.state = JobState::Begin;
+            return 0;
+        }
         if self.pinned && (failed || strain > APPROACH_STRAIN_MAX) {
             // atar lo quieto no vale en todo pliegue simple (spike: en otra cadena del
             // waterbomb 3 bloqueaba etapas que el solver libre resolvía; en el ala de la grulla
@@ -675,39 +801,71 @@ impl StageJob {
         let units = self.units.saturating_sub(self.attempt_start);
         // traspaso (marcado como en la pista: corte de más de `MARK_CUT` grosores entre capas que
         // no se tocan en ninguno de los dos hitos) y estirado de cada fotograma, aquí: así la
-        // medida de una etapa se solapa con el cálculo de las demás
-        let tris = &env.common.tris;
-        let mut marks = Marks {
+        // medida de una etapa se solapa con el cálculo de las demás. Por lotes
+        // ([`StageJob::measure`]): un paso atómico no pasa del tope de trabajo por mucho
+        let marks = Marks {
             tau: env.ctx.thickness / env.ctx.d,
             stage_of: vec![0; frames_out.len()],
             ends: vec![ends],
             touch: Default::default(),
         };
-        let measured = super::measure_frames(env.common, &frames_out, env.threads);
-        let mut pen = Vec::with_capacity(frames_out.len());
-        let mut strain_p99 = Vec::with_capacity(frames_out.len());
-        let mut first_raw = 0;
-        for (k, (pairs, s)) in measured.into_iter().enumerate() {
-            if k == 0 {
-                first_raw = measure::triangles_of(&pairs).len() as u32;
-            }
-            pen.push(marks.marked(k, tris, &frames_out[k].x, &pairs));
-            strain_p99.push(s);
-        }
-        let cost = (1 + tris.len() as u64 / 200) * frames_out.len() as u64;
-        self.state = JobState::Reached(Box::new(DoneStage {
-            i,
-            lo: self.lo,
-            frames: frames_out,
-            units,
-            pose,
-            strain,
-            pen,
-            strain_p99,
-            first_raw,
+        let n = frames_out.len();
+        self.state = JobState::Measure(Box::new(Measured {
+            done: DoneStage {
+                i,
+                lo: self.lo,
+                frames: frames_out,
+                units,
+                pose,
+                strain,
+                pen: Vec::with_capacity(n),
+                strain_p99: Vec::with_capacity(n),
+                first_raw: 0,
+            },
+            marks,
+            k: 0,
         }));
+        0
+    }
+
+    /// Un lote de la medida de una etapa que llegó: traspaso marcado y estirado de cada fotograma.
+    /// Al acabar, la etapa queda hecha. MEDIDO en la grulla con un tope de 12.000 unidades: medir
+    /// una etapa de un paso costaba ~2.600 unidades (101 fotogramas) y el tope se pasaba de largo
+    /// en cuanto las etapas simples, generadas, acababan antes que él.
+    fn measure(&mut self, mut m: Box<Measured>, env: &Env) -> u64 {
+        let Measured { done, marks, k } = &mut *m;
+        let tris = &env.common.tris;
+        // un lote cuesta a lo sumo un cuarto de ronda (o un fotograma)
+        let per_frame = 1 + tris.len() as u64 / 200;
+        let batch = ((ROUND_UNITS / 4 / per_frame) as usize).clamp(1, super::MEASURE_BATCH);
+        let k0 = *k;
+        let k1 = (k0 + batch).min(done.frames.len());
+        let measured = super::measure_frames(env.common, &done.frames[k0..k1], env.threads);
+        for (j, (pairs, s)) in measured.into_iter().enumerate() {
+            let kk = k0 + j;
+            if kk == 0 {
+                done.first_raw = measure::triangles_of(&pairs).len() as u32;
+            }
+            done.pen.push(marks.marked(kk, tris, &done.frames[kk].x, &pairs));
+            done.strain_p99.push(s);
+        }
+        *k = k1;
+        let cost = per_frame * (k1 - k0) as u64;
+        self.state = if k1 < m.done.frames.len() {
+            JobState::Measure(m)
+        } else {
+            JobState::Reached(Box::new(m.done))
+        };
         cost
     }
+}
+
+/// La medida en curso de una etapa que llegó: la etapa hecha (con `pen` y `strain_p99` a medio
+/// llenar), su marca de traspaso y el próximo fotograma.
+struct Measured {
+    done: DoneStage,
+    marks: Marks,
+    k: usize,
 }
 
 /// Una ronda de todas las etapas en curso, cada una con `budget` unidades; en paralelo si hay

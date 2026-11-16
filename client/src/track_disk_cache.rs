@@ -48,7 +48,9 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 ///   sus índices se traducen a los del documento: la misma pista con cualquier numeración.
 /// * 10: una etapa que no llega a su hito se fusiona con las menos plegadas (pistas que antes
 ///   eran parciales salen completas).
-pub const GENERATOR_VERSION: u32 = 10;
+/// * 11: los pliegues simples se GENERAN (giro rígido del grupo, interpolación de lo quieto y
+///   franja de la bisagra relajada en local) y solo si estiran el papel se resuelven como antes.
+pub const GENERATOR_VERSION: u32 = 11;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
