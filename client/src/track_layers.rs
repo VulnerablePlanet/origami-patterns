@@ -338,4 +338,83 @@ pub(crate) mod tests {
             assert_eq!(faces.len(), heights.len(), "region {key:?}: {members:?}");
         }
     }
+
+    /// La grulla del repo (le faltan los 7 pliegues de la segunda ala) con su figura y su pista.
+    fn crane() -> (FigureMesh, FoldTrack) {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../figure-protocol/tests/fixtures/crane.fold"
+        ))
+        .unwrap();
+        let cp = formats::fold::from_fold(&text).unwrap().cp;
+        let req = TrackRequest {
+            figure: FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp,
+                work_cap: None,
+                thickness: None,
+            },
+            track: Default::default(),
+        };
+        let out = run_job_and_track(&req, |_| {}, |_| {}, || true).expect("sin cancelar");
+        let FigureVerdict::Figure(mesh) = out.report.verdict else { panic!("debe dar figura") };
+        (*mesh, out.track.expect("hay pista"))
+    }
+
+    /// GARANTIZA, con la grulla (la numeración canónica del protocolo traduce índices de cara):
+    /// la capa de cada triángulo de la pista sigue el orden REAL de alturas del último fotograma
+    /// de la pista (z = k·grosor) entre los triángulos apilados sobre el mismo centroide. Si los
+    /// índices de cara de la pista y de la figura se cruzaran, habría pares contradictorios.
+    #[test]
+    fn the_crane_layers_follow_the_real_heights_of_the_track() {
+        let (mesh, track) = crane();
+        let pose = TrackPose::of(&track).unwrap();
+        let layers = track_layers(&track, &pose, &mesh);
+        let last = track.frame(track.frame_count() - 1);
+        let top = top_is_high_k(&pose, mesh.thickness);
+        let mut groups: BTreeMap<(i64, i64), Vec<(f32, u32)>> = BTreeMap::new();
+        for (i, t) in track.triangles.iter().enumerate() {
+            let mean = |c: usize| (0..3).map(|j| last[3 * t[j] as usize + c]).sum::<f32>() / 3.0;
+            let key = ((mean(0) * 1e5).round() as i64, (mean(1) * 1e5).round() as i64);
+            groups.entry(key).or_default().push((mean(2), layers.per_triangle[i]));
+        }
+        let (mut checked, mut wrong) = (0, 0);
+        for pile in groups.values_mut() {
+            pile.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for pair in pile.windows(2).filter(|w| (w[1].0 - w[0].0).abs() > 1e-7) {
+                checked += 1;
+                let ordered = if top { pair[0].1 <= pair[1].1 } else { pair[0].1 >= pair[1].1 };
+                wrong += usize::from(!ordered);
+            }
+        }
+        assert!(layers.per_triangle.iter().all(|&l| l >= 1), "triángulos sin capa");
+        assert!(checked > 500, "se compararon pocos pares: {checked}");
+        assert_eq!(wrong, 0, "{wrong} de {checked} pares con la capa contraria a su altura");
+    }
+
+    /// DOCUMENTA el diseño de «Capas por color» (no es un defecto): el color es la posición en la
+    /// pila contando desde ABAJO, igual para los dos lados de un triángulo. Mirando el papel
+    /// plegado por el ANVERSO se ve, en cada región, la capa de arriba (su número es la cuenta de
+    /// capas de la región); mirándolo por el REVERSO se ve la de abajo, que es SIEMPRE la capa 1.
+    /// Por eso un patrón casi simétrico no pinta los dos lados igual.
+    #[test]
+    fn layer_colors_show_the_top_of_each_stack_from_the_front_and_layer_one_from_the_back() {
+        let (mesh, track) = crane();
+        let pose = TrackPose::of(&track).unwrap();
+        let layers = track_layers(&track, &pose, &mesh);
+        let seen_from_front: Vec<u32> = (0..track.triangles.len())
+            .filter(|&i| layers.per_triangle[i] == layers.counts[i])
+            .map(|i| layers.per_triangle[i])
+            .collect();
+        let seen_from_back: Vec<u32> =
+            layers.per_triangle.iter().copied().filter(|&l| l == 1).collect();
+        assert!(!seen_from_front.is_empty() && !seen_from_back.is_empty());
+        let distinct_front: BTreeSet<u32> = seen_from_front.iter().copied().collect();
+        assert!(distinct_front.len() >= 8, "el anverso reparte muchas capas: {distinct_front:?}");
+        // El reverso: un solo número de capa, el 1, un solo color.
+        let colors_back: BTreeSet<[u8; 3]> =
+            seen_from_back.iter().map(|&l| crate::appearance::layer_color(l, layers.max)).collect();
+        assert_eq!(colors_back.len(), 1, "el reverso tiene un único color");
+    }
 }
