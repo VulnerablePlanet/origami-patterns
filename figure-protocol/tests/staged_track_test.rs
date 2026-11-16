@@ -309,7 +309,7 @@ fn la_pista_por_etapas_no_depende_del_troceo_y_los_pasos_son_acotados() {
 /// GARANTIZA: cada etapa se calcula en el marco propio de su hito (la pose del empalme se compone
 /// al armar la pista), así que las etapas son independientes y el resultado es el MISMO bit a bit
 /// con un hilo o con varios, y con cualquier troceo. Con una que llega (Miura de 3 etapas) y con
-/// una cadena que se para a medias (waterbomb 3 forzado a etapas: una etapa no llega).
+/// una cadena en la que una etapa no llega y se RESCATA fusionándola (waterbomb 3 forzado a etapas).
 #[test]
 fn la_pista_por_etapas_es_la_misma_con_hilos_y_sin_ellos() {
     let (miura, miura_fig) = miura_tres_etapas();
@@ -501,15 +501,41 @@ fn el_colapso_de_la_base_pajaro_arranca_cada_equilibrio_extrapolado() {
     assert!(track.metrics.lm_steps <= 500, "{} pasos de Gauss-Newton", track.metrics.lm_steps);
 }
 
-/// MEDIDO: la Miura 4x4 entera forzada a etapas se detiene en su primera etapa calculada (una
-/// INVERTIDA, 3 pliegues voltean): sin llegar a su hito (RMS 10,8 %·D). La pista no promete mas de
-/// lo que tiene: o sale completa, o dice que etapa y que pliegues.
+/// GARANTIZA: una etapa que no llega a su hito se FUSIONA con la siguiente menos plegada (las dos
+/// de un tirón, como un colapso) y, si tampoco llega, con todas hasta el papel. MEDIDO con sondas
+/// (arnés `stage_coverage_test::sondas_por_etapa`): en Miura 3x3 y 4x4 y waterbomb 3 y 5 forzados a
+/// etapas no llegaban 9 etapas (7 invertidas, 2 simples); fusionadas con la siguiente llegan 5 y
+/// fusionadas hasta el papel, las 9.
+#[test]
+fn una_etapa_que_no_llega_se_fusiona_con_las_menos_plegadas() {
+    for (name, cp) in [("miura_4x4", miura_4x4()), ("waterbomb_3", waterbomb(3))] {
+        let (convex, fig) = figure_of(&cp);
+        let (track, _) = run_with(&convex, &fig, always(), 64);
+        assert_staged_complete(name, &track, &fig);
+        let ms = &track.metrics.milestones;
+        assert!(
+            ms[1..].iter().any(|h| h.op == Some(OperationKind::Collapse) && h.creases.len() > 4),
+            "{name}: sin etapa fusionada: {ms:?}"
+        );
+    }
+}
+
+/// MEDIDO: la etapa más plegada de la Miura 4x4 (una INVERTIDA, 4 pliegues voltean) no llega SOLA a
+/// su hito (RMS 13,6 %·D); en la pista se rescata fusionándola (ver arriba), pero la SONDA de la
+/// etapa sola (sin rescate) dice qué etapa y qué pliegues. La pista no promete más de lo que tiene.
 #[test]
 fn una_etapa_invertida_que_no_llega_se_localiza() {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
     let (convex, fig) = figure_of(&miura_4x4());
-    let (track, _) = run_with(&convex, &fig, always(), 64);
+    let mut mj = MilestoneJob::new(&convex, &fig, MilestoneParams::default()).unwrap();
+    while let MilestoneStep::Running { .. } = mj.step(u64::MAX) {}
+    let chain = mj.into_outcome().unwrap();
+    let top = chain.milestones.len() - 2;
+    let mut probe = FoldTrackJob::probe_stage(&convex, &fig, chain, top);
+    while let TrackStep::Running { .. } = probe.step(64) {}
+    let track = probe.into_outcome().unwrap();
     match &track.metrics.failure {
-        None => assert_staged_complete("miura", &track, &fig),
+        None => panic!("la etapa sola llega: {:?}", track.status),
         Some(f) => {
             assert_eq!(f.kind, StageFailKind::Blocked, "{f:?}");
             assert_eq!(f.op, Some(OperationKind::Inverted));

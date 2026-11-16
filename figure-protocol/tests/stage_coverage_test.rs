@@ -473,3 +473,102 @@ fn sondas_por_etapa() {
         }
     }
 }
+
+/// MEDIDA: solo la cadena de hitos de cada patrón (rápida).
+#[test]
+#[ignore = "medida: cadenas de hitos del corpus"]
+fn solo_cadenas() {
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        println!("== {name}: {}", chain_summary(&cp));
+    }
+}
+
+/// EXPERIMENTO: en el hito del COLAPSO de un patrón (el primero tras el papel), ¿cuántas rectas
+/// del PAPEL (pliegues plegados colineales en el patrón, no en el estado plegado) se pueden
+/// desplegar enteras dejando un estado plano certificado? Si hay muchas, el colapso se puede
+/// partir en subcolapsos.
+#[test]
+#[ignore = "experimento: rectas del papel desplegables en el colapso"]
+fn experimento_rectas_del_papel_en_el_colapso() {
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        let Some((convex, fig)) = certified(&cp) else { continue };
+        let Ok(mut job) = MilestoneJob::new(&convex, &fig, MilestoneParams::default()) else {
+            continue;
+        };
+        while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+        let chain = job.into_outcome().unwrap();
+        if chain.milestones.len() < 2 {
+            continue;
+        }
+        let m1 = &chain.milestones[1];
+        let d = convex
+            .vertices
+            .iter()
+            .map(|v| v.position.coords.norm())
+            .fold(0.0f64, f64::max)
+            .max(1e-12);
+        // rectas del papel: normal canónica y desplazamiento, cuantizados
+        let mut lines: std::collections::BTreeMap<(i64, i64, i64), Vec<usize>> = Default::default();
+        for c in m1.folded() {
+            let cr = &convex.creases[c];
+            let (p, q) = (convex.vertices[cr.v0].position, convex.vertices[cr.v1].position);
+            let mut u = q - p;
+            u /= u.norm();
+            if u.x < -1e-12 || (u.x.abs() <= 1e-12 && u.y < 0.0) {
+                u = -u;
+            }
+            let n = nalgebra::Vector2::new(-u.y, u.x);
+            let o = n.dot(&p.coords) / d;
+            let k =
+                ((n.x * 1e6).round() as i64, (n.y * 1e6).round() as i64, (o * 1e6).round() as i64);
+            lines.entry(k).or_default().push(c);
+        }
+        let t0 = Instant::now();
+        let (mut maek, mut ok) = (0, 0);
+        let mut sizes = Vec::new();
+        for creases in lines.values() {
+            let mut cp2 = convex.clone();
+            for (c, a) in cp2.creases.iter_mut().zip(&m1.assignment) {
+                c.assignment = *a;
+                c.target_fold_angle = match a {
+                    CreaseAssignment::Mountain => -std::f64::consts::PI,
+                    CreaseAssignment::Valley => std::f64::consts::PI,
+                    _ => 0.0,
+                };
+            }
+            for &c in creases {
+                cp2.creases[c].assignment = CreaseAssignment::Flat;
+                cp2.creases[c].target_fold_angle = 0.0;
+            }
+            if !maekawa(&cp2) {
+                continue;
+            }
+            maek += 1;
+            if certified(&cp2).is_some() {
+                ok += 1;
+                sizes.push(creases.len());
+            }
+        }
+        println!(
+            "== {name}: colapso {} pliegues, {} rectas del papel, {maek} pasan Maekawa, {ok} \
+             certificadas {sizes:?} ({:.1} s)",
+            m1.folded().len(),
+            lines.len(),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+}
