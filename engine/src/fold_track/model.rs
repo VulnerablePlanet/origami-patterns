@@ -98,6 +98,17 @@ pub(crate) struct Model {
     /// ata). Así un nodo puede deslizar dentro del plano de su capa pero no salir de él (la franja
     /// de un pliegue simple generado, [`super::stage::Band`]).
     pub plane: Option<(Vec<(V3, V3)>, f64)>,
+    /// Contacto UNILATERAL con lado conocido: cada restricción `r = Σ c·n·x + c0 ≥ 0` penaliza
+    /// `k·r²/2` solo si se viola (con la rigidez `k`).
+    pub contact: Option<(Vec<Contact>, f64)>,
+}
+
+/// Una restricción de contacto unilateral lineal: `r(x) = Σ coef·(n·x[nodo]) + c0 ≥ 0`.
+#[derive(Clone, Debug)]
+pub(crate) struct Contact {
+    pub terms: Vec<(usize, f64)>,
+    pub n: V3,
+    pub c0: f64,
 }
 
 pub(crate) struct Eval {
@@ -125,7 +136,7 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None, pin: None, plane: None }
+        Model { mesh, p, area, anchor: None, pin: None, plane: None, contact: None }
     }
 
     /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
@@ -304,6 +315,21 @@ impl Model {
                 g[i] += n * (k * r);
                 if let Some((s, _)) = sky.as_mut() {
                     s.add(i, i, &(n * n.transpose() * *k));
+                }
+            }
+        }
+        if let Some((cs, k)) = &self.contact {
+            for c in cs {
+                let r: f64 = c.terms.iter().map(|&(l, w)| w * c.n.dot(&x[l])).sum::<f64>() + c.c0;
+                if r >= 0.0 {
+                    continue;
+                }
+                e += 0.5 * k * r * r;
+                for &(l, w) in &c.terms {
+                    g[l] += c.n * (k * r * w);
+                    if let Some((s, _)) = sky.as_mut() {
+                        s.add(l, l, &(c.n * c.n.transpose() * (k * w * w)));
+                    }
                 }
             }
         }

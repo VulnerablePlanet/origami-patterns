@@ -310,6 +310,45 @@ fn medida_etapas_simples_del_corpus() {
     }
 }
 
+/// MEDIDA (spike `contacto-en-la-bisagra`, a mano): el ALA de la grulla (87→94) sola, por el
+/// FOLD y por el documento. `DOC=0` salta el documento.
+#[test]
+#[ignore = "medida"]
+fn medida_ala_bisagra() {
+    use engine::flat_milestones::{MilestoneJob, MilestoneParams, MilestoneStep};
+    let direct = crane();
+    let doc = editor_core::import::document_from_crease_pattern(&direct, 4)
+        .unwrap()
+        .to_crease_pattern()
+        .unwrap();
+    let skip_doc = std::env::var("DOC").is_ok_and(|v| v == "0");
+    for (name, cp) in [("fold", direct), ("documento", doc)] {
+        if skip_doc && name == "documento" {
+            continue;
+        }
+        let (cp, fig) = figure_of(&cp);
+        let mut job = MilestoneJob::new(&cp, &fig, MilestoneParams::default()).unwrap();
+        while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+        let chain = job.into_outcome().unwrap();
+        let counts: Vec<usize> = chain.milestones.iter().map(|h| h.folded().len()).collect();
+        let i = counts.iter().position(|&c| c == 87).unwrap_or_else(|| panic!("{counts:?}"));
+        let t0 = Instant::now();
+        let mut probe = FoldTrackJob::probe_stage(&cp, &fig, chain, i);
+        while let TrackStep::Running { .. } = probe.step(u64::MAX) {}
+        let tr = probe.into_outcome().unwrap();
+        let m = &tr.metrics;
+        println!(
+            "| ala {name} | {} | {:.1} % | {:.2e} | {:.2e} | {:?} | {:.1} s |",
+            if tr.status == TrackStatus::Complete { "llega" } else { "NO llega" },
+            100.0 * f64::from(m.pen_frames) / f64::from(m.frames.max(1)),
+            m.strain_motion_p99_max,
+            m.disp_max,
+            m.stage_units,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+}
+
 /// Lo que toda pista por etapas COMPLETA promete.
 fn assert_staged_complete(name: &str, track: &FoldTrack, fig: &FinalFigure) {
     let m = &track.metrics;

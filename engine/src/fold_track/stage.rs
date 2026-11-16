@@ -470,11 +470,35 @@ pub(crate) struct Band {
     sign: f64,
     /// Coste de una factorización del subproblema (multiplicaciones-sumas).
     pub step_flops: u64,
+    /// SPIKE: variante (`plane`, `free`, `contact`), región de contacto (nodos y triángulos de la
+    /// malla del tramo), nodo local de cada nodo global, grosor y parámetros del contacto.
+    pub variant: String,
+    region_nodes: Vec<usize>,
+    region_tris: Vec<[usize; 3]>,
+    local: Vec<usize>,
+    tau: f64,
+    pub omax: f64,
+    pub contacts_max: usize,
+    /// Unidades extra (búsqueda de contactos) del último fotograma.
+    pub extra_flops: u64,
+}
+
+fn spike_f(name: &str, def: f64) -> f64 {
+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(def)
 }
 
 impl Band {
     /// La franja de `kin` sobre `mesh`, o `None` si no hay bisagra.
-    pub fn new(kin: &Kinematic, mesh: &SimMesh, params: super::model::Params) -> Option<Band> {
+    pub fn new(
+        kin: &Kinematic,
+        mesh: &SimMesh,
+        params: super::model::Params,
+        tau: f64,
+    ) -> Option<Band> {
+        let variant = std::env::var("SPIKE_V").unwrap_or_else(|_| "plane".into());
+        let band_rings = spike_f("SPIKE_RINGS", BAND_RINGS as f64) as usize;
+        let reach_rings = band_rings + spike_f("SPIKE_CRINGS", 4.0) as usize;
+        let hinge_free = variant.contains("hfree");
         let n = mesh.paper.len();
         let faces = node_faces(mesh);
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -494,7 +518,7 @@ impl Band {
         if front.is_empty() {
             return None;
         }
-        for k in 1..=BAND_RINGS {
+        for k in 1..=reach_rings {
             let mut next = Vec::new();
             for &i in &front {
                 for &j in &adj[i] {
@@ -506,8 +530,18 @@ impl Band {
             }
             front = next;
         }
-        // libres: los anillos 1.. (la bisagra, anillo 0, queda fija)
-        let free_g: Vec<bool> = ring.iter().map(|r| r.is_some_and(|k| k > 0)).collect();
+        let region_nodes: Vec<usize> = (0..n).filter(|&i| ring[i].is_some()).collect();
+        let region_tris: Vec<[usize; 3]> = mesh
+            .tris
+            .iter()
+            .filter(|t| t.iter().all(|&v| ring[v].is_some()))
+            .copied()
+            .collect();
+        // libres: los anillos 1.. (la bisagra, anillo 0, queda fija salvo en `hfree`)
+        let free_g: Vec<bool> = ring
+            .iter()
+            .map(|r| r.is_some_and(|k| (k > 0 || hinge_free) && k <= band_rings))
+            .collect();
         // los elementos que tocan un nodo libre, y todos sus nodos
         let mut used = free_g.clone();
         let touching: Vec<&super::mesh::Edge> =
@@ -587,7 +621,107 @@ impl Band {
             u: kin.guide.u,
             sign: kin.guide.sign,
             step_flops,
+            variant,
+            region_nodes,
+            region_tris,
+            local,
+            tau,
+            omax: 0.0,
+            contacts_max: 0,
+            extra_flops: 0,
         })
+    }
+
+    /// SPIKE: restricciones de contacto unilateral del fotograma, con el lado y el hueco leídos
+    /// en lo GENERADO `x` (que no cruza capas): para cada nodo de la región y cada triángulo
+    /// de la región a menos de `reach` de su plano y que lo cubre en proyección, `σ·n·(x_i −
+    /// Σλx_j) ≥ min(δ, hueco generado)`; solo si alguno de los cuatro nodos es libre.
+    fn contacts(&mut self, x: &[V3]) -> Vec<super::model::Contact> {
+        let tau = self.tau;
+        let reach = spike_f("SPIKE_REACH", 3.0) * tau;
+        let delta = spike_f("SPIKE_DELTA", 0.5) * tau;
+        let local = &self.local;
+        let free = &self.free;
+        let freeg = |g: usize| {
+            let l = local[g];
+            l != usize::MAX && free[l]
+        };
+        // rejilla por cajas de los triángulos (ensanchadas `reach`)
+        let mut ext = 0.0;
+        let boxes: Vec<[f64; 6]> = self
+            .region_tris
+            .iter()
+            .map(|t| {
+                let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
+                for &v in t {
+                    for k in 0..3 {
+                        b[k] = b[k].min(x[v][k] - reach);
+                        b[k + 3] = b[k + 3].max(x[v][k] + reach);
+                    }
+                }
+                ext += (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
+                b
+            })
+            .collect();
+        let cell = (ext / boxes.len().max(1) as f64).max(1e-9);
+        let key = |v: f64| (v / cell).floor() as i64;
+        let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<usize>> = Default::default();
+        for (t, b) in boxes.iter().enumerate() {
+            for gx in key(b[0])..=key(b[3]) {
+                for gy in key(b[1])..=key(b[4]) {
+                    for gz in key(b[2])..=key(b[5]) {
+                        grid.entry((gx, gy, gz)).or_default().push(t);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        let mut tests = 0u64;
+        for &i in &self.region_nodes {
+            let p = x[i];
+            let Some(list) = grid.get(&(key(p.x), key(p.y), key(p.z))) else { continue };
+            for &t in list {
+                let tr = self.region_tris[t];
+                if tr.contains(&i) || !(freeg(i) || tr.iter().any(|&v| freeg(v))) {
+                    continue;
+                }
+                tests += 1;
+                let (a, b, c) = (x[tr[0]], x[tr[1]], x[tr[2]]);
+                let nn = (b - a).cross(&(c - a));
+                let area2 = nn.norm();
+                if area2 < 1e-300 {
+                    continue;
+                }
+                let n = nn / area2;
+                let d = n.dot(&(p - a));
+                if d.abs() > reach || d.abs() < 1e-3 * tau {
+                    continue;
+                }
+                let q = p - n * d;
+                let l0 = (b - q).cross(&(c - q)).dot(&n) / area2;
+                let l1 = (c - q).cross(&(a - q)).dot(&n) / area2;
+                let l2 = 1.0 - l0 - l1;
+                if l0 < -0.02 || l1 < -0.02 || l2 < -0.02 {
+                    continue;
+                }
+                let sn = n * d.signum();
+                let gap = delta.min(d.abs());
+                let mut terms = Vec::with_capacity(4);
+                let mut c0 = -gap;
+                for (v, w) in [(i, 1.0), (tr[0], -l0), (tr[1], -l1), (tr[2], -l2)] {
+                    let l = local[v];
+                    if l == usize::MAX {
+                        c0 += w * sn.dot(&x[v]);
+                    } else {
+                        terms.push((l, w));
+                    }
+                }
+                out.push(super::model::Contact { terms, n: sn, c0 });
+            }
+        }
+        self.extra_flops = tests * 60 + (self.region_tris.len() as u64) * 40;
+        self.contacts_max = self.contacts_max.max(out.len());
+        out
     }
 
     /// Nodos del subproblema (libres y fijos).
@@ -618,7 +752,14 @@ impl Band {
                 _ => (*p, V3::zeros()),
             })
             .collect();
-        self.model.plane = Some((plane, PIN_K));
+        if self.variant.contains("plane") {
+            self.model.plane = Some((plane, PIN_K));
+        }
+        self.extra_flops = 0;
+        if self.variant.contains("contact") {
+            let cs = self.contacts(x);
+            self.model.contact = Some((cs, spike_f("SPIKE_KC", 1e5)));
+        }
         let guess: Vec<V3> = gen
             .iter()
             .zip(&self.offset)
@@ -647,6 +788,7 @@ impl Band {
         for (l, &g) in self.global.iter().enumerate() {
             if self.free[l] {
                 self.offset[l] = r.x[l] - gen[l];
+                self.omax = self.omax.max(self.offset[l].norm() / self.tau);
                 x[g] = r.x[l];
             }
         }
