@@ -28,7 +28,16 @@
 //! (vertices, creases y caras del patron), de modo que la interfaz los pinta sin mapear indices.
 //! Los indices de cara de los resultados del motor son los del patron CONVEXIFICADO (trampa
 //! #2387); aqui se resuelven contra el, no contra el patron original.
+//!
+//! # Numeracion CANONICA
+//!
+//! El trabajo (figura y pista) se hace sobre el patron renumerado por GEOMETRIA (`canon`): el
+//! resultado es el mismo con cualquier numeracion de la entrada. Todo indice de vertice, pliegue o
+//! cara que sale (culpables, triangulos y volteos de la figura, `tri_face`, hitos, etapa fallida,
+//! pliegues atascados) se TRADUCE de vuelta al patron convexificado de la entrada: los pliegues
+//! del documento conservan su indice y las diagonales van al final.
 
+mod canon;
 mod run;
 mod serve;
 mod track;

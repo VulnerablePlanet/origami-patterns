@@ -1,6 +1,7 @@
 //! `run_job`: el UNICO bucle que ejecuta el job de la figura, y la traduccion de su resultado
 //! a [`FigureReport`] con los culpables resueltos a geometria de papel.
 
+use crate::canon::Canonical;
 use crate::{
     Culprit, CulpritCause, CulpritGeom, FigureMesh, FigureReport, FigureRequest, FigureVerdict,
     MeshStats, PhaseTag, TrackRequest,
@@ -50,9 +51,13 @@ pub fn run_job(
     run_figure(req, progress, keep_going).map(|(report, _)| report)
 }
 
-/// La figura certificada con el patron convexificado sobre el que se hizo.
-type CertifiedFigure = (CreasePattern, Box<FinalFigure>);
+/// La figura certificada con el patron convexificado sobre el que se hizo (los dos en la
+/// numeracion CANONICA) y la traduccion de vuelta a la de entrada.
+type CertifiedFigure = (CreasePattern, Box<FinalFigure>, Option<Canonical>);
 
+/// La figura del patron de `req`, calculada sobre su numeracion CANONICA (ver [`crate::canon`]):
+/// el informe sale con los indices traducidos al patron de entrada; la figura certificada, en
+/// canonico (la pista se calcula sobre ella y se traduce al final).
 fn run_figure(
     req: &FigureRequest,
     mut progress: impl FnMut(PhaseTag, u64),
@@ -66,8 +71,10 @@ fn run_figure(
         },
         ..defaults
     };
+    let canon = Canonical::of(&req.cp, layers.rel_tolerance);
+    let input = canon.as_ref().map_or(&req.cp, |c| &c.cp);
     let mut job =
-        FinalFigureJob::new(&req.cp, FinalFigureParams { layers, thickness: req.thickness });
+        FinalFigureJob::new(input, FinalFigureParams { layers, thickness: req.thickness });
     loop {
         if !keep_going() {
             return None;
@@ -79,13 +86,19 @@ fn run_figure(
     }
     let units = job.units_done();
     let convex = job.convex_input().cloned();
-    let base = convex.as_ref().unwrap_or(&req.cp);
-    let verdict = match job.outcome() {
-        Some(outcome) => verdict_of(outcome, &req.cp, base),
-        None => FigureVerdict::Failed { message: "el trabajo termino sin resultado".to_string() },
+    let verdict = match (job.outcome(), &canon) {
+        // El estirado de barra se mide contra el patron CANONICO: la figura traducida conserva
+        // su `vertex_node` canonico. Los culpables, contra el convexificado de entrada.
+        (Some(outcome), Some(c)) => {
+            verdict_of(&c.outcome(outcome), &c.cp, c.convex().unwrap_or(&req.cp))
+        }
+        (Some(outcome), None) => verdict_of(outcome, &req.cp, convex.as_ref().unwrap_or(&req.cp)),
+        (None, _) => {
+            FigureVerdict::Failed { message: "el trabajo termino sin resultado".to_string() }
+        }
     };
     let certified = match (job.into_outcome(), convex) {
-        (Some(FinalFigureOutcome::Figure(f)), Some(convex)) => Some((convex, f)),
+        (Some(FinalFigureOutcome::Figure(f)), Some(convex)) => Some((convex, f, canon)),
         _ => None,
     };
     Some((FigureReport { job: req.job, units, verdict }, certified))
@@ -141,7 +154,7 @@ pub fn run_job_and_track_staged(
         &mut keep_going,
     )?;
     on_figure(&report);
-    let Some((convex, figure)) = certified else {
+    let Some((convex, figure, canon)) = certified else {
         return Some(TrackOutcome { report, track: None });
     };
     let mut job = FoldTrackJob::with_layers(&convex, &figure, req.track);
@@ -164,7 +177,11 @@ pub fn run_job_and_track_staged(
             TrackStep::Done => break,
         }
     }
-    Some(TrackOutcome { report, track: job.into_outcome() })
+    let mut track = job.into_outcome();
+    if let (Some(t), Some(c)) = (track.as_mut(), canon.as_ref()) {
+        c.track(t);
+    }
+    Some(TrackOutcome { report, track })
 }
 
 fn verdict_of(

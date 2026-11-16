@@ -31,7 +31,10 @@ fn request(cp: CreasePattern) -> FigureRequest {
 #[ignore = "corpus local: lee los FOLD exportados de ORIGAMI_FOLD_DIR"]
 fn huellas_doradas_del_corpus_por_el_cable_y_tamano_de_los_mensajes() {
     for (name, golden) in
-        [("bookman", 0xffd5a5885e5ffca6u64), ("genericman16", 0x6c6181590ed8ffd7u64)]
+        // Por el protocolo la figura se calcula en la numeracion CANONICA del patron (`canon`):
+        // la malla sale con otro orden de puntos y triangulos que la del motor sobre el FOLD tal
+        // cual (antes, 0xffd5a5885e5ffca6 y 0x6c6181590ed8ffd7, las de `formats`).
+        [("bookman", 0x21a0928d210f2594u64), ("genericman16", 0xb51be4dd24bcf4d7u64)]
     {
         let Some(cp) = load(name) else { return };
         let req = request(cp);
