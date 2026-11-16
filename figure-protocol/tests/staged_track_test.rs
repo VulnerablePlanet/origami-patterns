@@ -520,6 +520,18 @@ fn una_etapa_que_no_llega_se_fusiona_con_las_menos_plegadas() {
     }
 }
 
+/// MEDIDO (~25 s): el waterbomb 5 forzado a etapas (30 etapas, 5 no llegan solas) sale COMPLETO con
+/// varias fusiones encadenadas. Antes de arrastrar el arranque de la etapa engullida, la pista
+/// quedaba con un hueco entre dos hitos (salto de 0,2·D, `Discontinuous`).
+#[test]
+#[ignore = "lenta (~25 s): el waterbomb 5 forzado a etapas"]
+fn el_waterbomb_5_forzado_a_etapas_sale_completo_con_fusiones() {
+    let (convex, fig) = figure_of(&waterbomb(5));
+    let (track, secs) = run_with(&convex, &fig, always(), 64);
+    println!("waterbomb 5: {secs:.1} s, {:?}", track.metrics.milestones.len());
+    assert_staged_complete("waterbomb_5", &track, &fig);
+}
+
 /// MEDIDO: la etapa más plegada de la Miura 4x4 (una INVERTIDA, 4 pliegues voltean) no llega SOLA a
 /// su hito (RMS 13,6 %·D); en la pista se rescata fusionándola (ver arriba), pero la SONDA de la
 /// etapa sola (sin rescate) dice qué etapa y qué pliegues. La pista no promete más de lo que tiene.

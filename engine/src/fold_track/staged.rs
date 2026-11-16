@@ -158,6 +158,17 @@ fn stage_op(chain: &MilestoneChain, i: usize, lo: usize) -> Option<Operation> {
     }
 }
 
+/// El hito de arranque de la etapa `f` fusionada hasta `proposed`, ajustado para que la pista siga
+/// CONTIGUA: una etapa de `spans` (`(i, lo)`) que queda dentro (`proposed ≤ i < f`) y ya estaba
+/// fusionada más abajo (`lo < proposed`) arrastra la fusión hasta su `lo`.
+fn fused_lo(proposed: usize, f: usize, spans: &[(usize, usize)]) -> usize {
+    spans
+        .iter()
+        .filter(|&&(i, _)| i >= proposed && i < f)
+        .map(|&(_, lo)| lo)
+        .fold(proposed, usize::min)
+}
+
 /// Una etapa terminada: fotogramas de la figura hacia el papel, ya en la malla común y con el
 /// `t` global, en el marco propio de su hito más plegado.
 struct DoneStage {
@@ -1085,6 +1096,9 @@ impl FoldTrackJob {
             for f in failed {
                 let Some(k) = jobs.iter().position(|j| j.i == f && j.failed()) else { continue };
                 if let Some(lo) = jobs[k].rescue() {
+                    let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
+                    let lo = fused_lo(lo, f, &spans);
+                    jobs[k].lo = lo;
                     lo_of.retain(|&i, _| i > f || i < lo);
                     lo_of.insert(f, lo);
                     jobs.retain(|j| j.i >= f || j.i < lo);
@@ -1348,5 +1362,23 @@ impl FoldTrackJob {
             }
             _ => self.finish(track),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fused_lo;
+
+    /// MEDIDO en el waterbomb 5 forzado a etapas: la etapa 29 se fusionó hasta el hito 27; luego la
+    /// 30 se fusionó «con la siguiente» (hasta el 28) y dejó sin cubrir el tramo 27 → 28: salto de
+    /// 0,2·D en la pista. La fusión debe arrastrar hasta el arranque de la etapa que engulle.
+    #[test]
+    fn la_fusion_arrastra_el_arranque_de_la_etapa_que_engulle() {
+        // etapas (i, lo): 26 normal, 28 ya fusionada hasta 27, 29 la que se rescata
+        let spans = [(26, 26), (28, 27), (29, 29)];
+        assert_eq!(fused_lo(28, 29, &spans), 27);
+        // sin etapas fusionadas dentro, la propuesta vale
+        assert_eq!(fused_lo(28, 29, &[(27, 27), (28, 28), (29, 29)]), 28);
+        assert_eq!(fused_lo(0, 29, &spans), 0);
     }
 }
