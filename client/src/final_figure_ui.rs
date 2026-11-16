@@ -23,7 +23,9 @@ use crate::appearance::{
 use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
 use crate::final_figure::{notice, FailureItem, FinalFigureRes, Notice};
+use crate::layers_job::{press_calculate, LayerData, LayersJob};
 use crate::track_stages::penetration_summary;
+use crate::track_systems::TrackCache;
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 
@@ -101,12 +103,15 @@ enum PanelAction {
 }
 
 /// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
+#[allow(clippy::too_many_arguments)]
 pub fn fold_panel(
     mut contexts: EguiContexts,
     mode: Res<EditorModeRes>,
     mut figure: ResMut<FinalFigureRes>,
     mut appearance: ResMut<RenderAppearance>,
     status: Res<AppearanceStatus>,
+    mut layers_job: ResMut<LayersJob>,
+    cache: Res<TrackCache>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -200,7 +205,20 @@ pub fn fold_panel(
                 ViewMode::LayerDensity => status.layer_color_max.or(status.max_layers),
                 _ => status.max_layers,
             };
-            appearance_section(ui, &mut edited, figure.layers, max_layers);
+            let layer_data = layers_job.status(&cache, figure.current_hash);
+            let mut calculate = false;
+            appearance_section(
+                ui,
+                &mut edited,
+                figure.layers,
+                max_layers,
+                layer_data,
+                &mut calculate,
+            );
+            if let (true, Some(hash)) = (calculate, figure.current_hash) {
+                // El único sitio donde el panel escribe la tarea: al pulsar, no cada fotograma.
+                press_calculate(&mut edited, &mut layers_job, hash);
+            }
             if edited != *appearance {
                 *appearance = edited;
             }
@@ -232,6 +250,31 @@ fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3]) {
     );
 }
 
+/// ¿Es un modo que cuenta capas (el grupo «Capas» del panel)?
+fn is_layer_mode(mode: ViewMode) -> bool {
+    mode.needs_track_layers() || mode.needs_figure()
+}
+
+/// Un botón de opción del selector de modo, deshabilitado con su motivo si no está disponible.
+fn mode_radio(
+    ui: &mut egui::Ui,
+    appearance: &mut RenderAppearance,
+    mode: ViewMode,
+    support: LayerSupport,
+) {
+    let reason = RenderAppearance::unavailable_reason(mode, support);
+    let response = ui.add_enabled(
+        reason.is_none(),
+        egui::RadioButton::new(appearance.mode == mode, mode.label()),
+    );
+    if response.clicked() {
+        appearance.mode = mode;
+    }
+    if let Some(reason) = reason {
+        response.on_disabled_hover_text(reason);
+    }
+}
+
 /// «Aspecto del papel»: selector de modo, ajustes del modo y leyenda. Solo toca la apariencia
 /// (recurso de la app): nada de esto modifica el documento ni se guarda en el `.origami`.
 fn appearance_section(
@@ -239,9 +282,47 @@ fn appearance_section(
     appearance: &mut RenderAppearance,
     support: LayerSupport,
     max_layers: Option<u32>,
+    layer_data: LayerData,
+    calculate: &mut bool,
 ) {
     egui::CollapsingHeader::new("Aspecto del papel").default_open(false).show(ui, |ui| {
         ui.weak("Solo cambia cómo se ve; no modifica el patrón ni se guarda en el archivo.");
+        // Los modos que no son de capas, siempre a mano: la barra y el papel no esperan a nada.
+        for mode in ViewMode::ALL.into_iter().filter(|m| !is_layer_mode(*m)) {
+            mode_radio(ui, appearance, mode, support);
+        }
+        ui.separator();
+        // Todo lo que cuenta capas va junto, bajo la acción bajo demanda: calcular las capas es
+        // trabajo opcional que se hace en segundo plano (`layers_job`).
+        ui.label(egui::RichText::new("Capas").strong());
+        let calculating =
+            layer_data == LayerData::Calculating || support == LayerSupport::Calculating;
+        if calculating {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Calculando capas…");
+            });
+            // Sin entrada del usuario egui no repintaría y el aviso se quedaría quieto.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+        } else if layer_data == LayerData::Ready {
+            ui.weak("Capas calculadas.");
+        } else {
+            let can = support != LayerSupport::NeedsCompleteFold;
+            let button = ui.add_enabled(can, egui::Button::new("Calcular capas"));
+            if button.clicked() {
+                *calculate = true;
+            }
+            if can {
+                button.on_hover_text(
+                    "calcula cuántas capas hay en cada zona del plegado, en segundo plano: el \
+                     plegado y la barra no esperan. Se calcula una sola vez por patrón.",
+                );
+            } else {
+                button.on_disabled_hover_text(
+                    "Necesita el plegado completo del patrón, que ahora no está disponible.",
+                );
+            }
+        }
         // El interruptor del sombreado por capas (es el modo «Densidad de capas»): apagado
         // devuelve el modo de antes. Encendido siempre se puede apagar, aunque ahora no se vea.
         let shading_reason = RenderAppearance::unavailable_reason(ViewMode::LayerDensity, support);
@@ -264,19 +345,10 @@ fn appearance_section(
                 );
             }
         }
-        for mode in ViewMode::ALL {
-            let reason = RenderAppearance::unavailable_reason(mode, support);
-            let response = ui.add_enabled(
-                reason.is_none(),
-                egui::RadioButton::new(appearance.mode == mode, mode.label()),
-            );
-            if response.clicked() {
-                appearance.mode = mode;
-            }
-            if let Some(reason) = reason {
-                response.on_disabled_hover_text(reason);
-            }
+        for mode in ViewMode::ALL.into_iter().filter(|m| is_layer_mode(*m)) {
+            mode_radio(ui, appearance, mode, support);
         }
+        ui.separator();
         let mode = appearance.mode;
         ui.label(mode.explanation());
         if let Some(reason) = RenderAppearance::unavailable_reason(mode, support) {
@@ -284,7 +356,6 @@ fn appearance_section(
         }
         let kind = match mode.kind() {
             ModeKind::Physical => "Refleja la geometría del papel.",
-            ModeKind::LayerOrder => "Refleja el orden real de capas.",
             ModeKind::Illustrative => "Ilustrativo: ayuda a leer, no mide.",
         };
         if mode != ViewMode::Natural {
@@ -383,9 +454,9 @@ fn appearance_section(
             }
             if mode == ViewMode::LayerColor {
                 ui.weak(
-                    "Capa 1 = la de más abajo de cada zona, contando desde abajo. Color = capa \
-                     final de esa cara: durante el plegado cada cara conserva el color que \
-                     tendrá al final.",
+                    "Color = número de capas de la zona al final del plegado, igual por el \
+                     anverso y por el reverso: durante el plegado cada zona conserva el color \
+                     que tendrá al final. No dice cuál capa está encima.",
                 );
             } else if mode.needs_figure() {
                 ui.weak("El color indica cuántas capas hay, no cuál está encima.");

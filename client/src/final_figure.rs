@@ -557,9 +557,14 @@ pub fn decide(state: &FigureState, track: &TrackState, doc_hash: u64) -> Step {
 
 /// Qué modos de capas admite la vista: solo con la pista al mando Y la barra al 100 % (ahí la
 /// malla es la figura certificada y el conteo de capas es válido).
-pub fn layer_support(drives: bool, bar: f64) -> LayerSupport {
+///
+/// `layers_pending`: el modo elegido espera datos de capas que se calculan en segundo plano
+/// (`layers_job`); mientras tanto el papel se ve en modo básico.
+pub fn layer_support(drives: bool, bar: f64, layers_pending: bool) -> LayerSupport {
     if !drives {
         LayerSupport::NeedsCompleteFold
+    } else if layers_pending {
+        LayerSupport::Calculating
     } else if crate::track_view::at_end(bar) {
         LayerSupport::Available
     } else {
@@ -1236,10 +1241,20 @@ mod tests {
     /// de las dos cosas falta.
     #[test]
     fn layer_support_needs_a_complete_fold_and_the_bar_at_the_end() {
-        assert_eq!(layer_support(false, 1.0), LayerSupport::NeedsCompleteFold);
-        assert_eq!(layer_support(true, 0.99), LayerSupport::NeedsBarAtEnd);
-        assert_eq!(layer_support(true, 0.0), LayerSupport::NeedsBarAtEnd);
-        assert_eq!(layer_support(true, 1.0), LayerSupport::Available);
+        assert_eq!(layer_support(false, 1.0, false), LayerSupport::NeedsCompleteFold);
+        assert_eq!(layer_support(true, 0.99, false), LayerSupport::NeedsBarAtEnd);
+        assert_eq!(layer_support(true, 0.0, false), LayerSupport::NeedsBarAtEnd);
+        assert_eq!(layer_support(true, 1.0, false), LayerSupport::Available);
+    }
+
+    /// GARANTIZA: si el modo de capas elegido espera datos que aún se calculan, el soporte es
+    /// «calculando» (el papel se ve en modo básico) en CUALQUIER punto de la barra; sin plegado
+    /// completo manda «necesita el plegado» (no hay nada que esperar).
+    #[test]
+    fn layer_support_says_calculating_while_the_layer_data_is_pending() {
+        assert_eq!(layer_support(true, 0.0, true), LayerSupport::Calculating);
+        assert_eq!(layer_support(true, 1.0, true), LayerSupport::Calculating);
+        assert_eq!(layer_support(false, 1.0, true), LayerSupport::NeedsCompleteFold);
     }
 
     /// GARANTIZA: los modos de capas pintan la figura certificada solo con el soporte disponible

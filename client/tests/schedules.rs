@@ -196,6 +196,7 @@ fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
         "drive_final_figure",
         "adopt_track_bar",
         "build_track_cache",
+        "compute_track_layers",
         "sync_track_view",
         "draw_track_creases",
         "sync_paper_appearance",

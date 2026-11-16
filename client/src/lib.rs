@@ -62,6 +62,7 @@ pub mod input_gate;
 pub mod input_map;
 pub mod keyboard;
 pub mod layer_shading;
+pub mod layers_job;
 pub mod legacy_autosave;
 pub mod paper_grain;
 pub mod pattern_lines;

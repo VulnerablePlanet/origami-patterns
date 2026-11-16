@@ -58,7 +58,7 @@ pub enum ViewMode {
     FrontBack,
     /// Luz difusa según la normal de cada cara (facetado).
     FaceOrientation,
-    /// Cada capa de la pila con un color distinto (orden REAL de apilado del motor).
+    /// Un color por NÚMERO de capas de la región (el mismo por anverso y reverso).
     LayerColor,
     /// Mapa de densidad: cuántas capas hay en cada región (solo con la figura final).
     LayerDensity,
@@ -71,8 +71,6 @@ pub enum ViewMode {
 pub enum ModeKind {
     /// Refleja la geometría tal cual.
     Physical,
-    /// Refleja el ORDEN real de apilado que calculó el motor (no una convención de dibujo).
-    LayerOrder,
     /// Es una convención de dibujo: ayuda a leer, no mide.
     Illustrative,
 }
@@ -94,7 +92,7 @@ impl ViewMode {
             ViewMode::Natural => "Papel natural",
             ViewMode::FrontBack => "Anverso / reverso",
             ViewMode::FaceOrientation => "Orientación de las caras",
-            ViewMode::LayerColor => "Capas por color",
+            ViewMode::LayerColor => "Número de capas por color",
             ViewMode::LayerDensity => "Densidad de capas",
             ViewMode::LayerAlpha => "Capas por transparencia",
         }
@@ -113,8 +111,9 @@ impl ViewMode {
                  diagrama facetado."
             }
             ViewMode::LayerColor => {
-                "Cada capa de la pila con su color, de abajo arriba. El número de capa es el \
-                 orden de apilado que calculó el motor, no un tono ni un conteo."
+                "Un color por cada número de capas de papel que hay en la región (hasta ocho \
+                 colores distintos; con más, rangos). Es el mismo por el anverso y por el \
+                 reverso. Indica cuántas capas hay, no cuál está encima."
             }
             ViewMode::LayerDensity => {
                 "Tono por número de capas de papel en cada región (más capas, más oscuro), con el \
@@ -131,8 +130,10 @@ impl ViewMode {
     /// Físico o ilustrativo.
     pub fn kind(self) -> ModeKind {
         match self {
-            ViewMode::Natural | ViewMode::FrontBack | ViewMode::LayerDensity => ModeKind::Physical,
-            ViewMode::LayerColor => ModeKind::LayerOrder,
+            ViewMode::Natural
+            | ViewMode::FrontBack
+            | ViewMode::LayerColor
+            | ViewMode::LayerDensity => ModeKind::Physical,
             ViewMode::FaceOrientation | ViewMode::LayerAlpha => ModeKind::Illustrative,
         }
     }
@@ -140,6 +141,12 @@ impl ViewMode {
     /// Si necesita la figura final (la única malla que trae las capas).
     pub fn needs_figure(self) -> bool {
         matches!(self, ViewMode::LayerDensity | ViewMode::LayerAlpha)
+    }
+
+    /// Si pinta el papel de la pista con los datos de capas que se calculan bajo demanda
+    /// (`layers_job`): «Número de capas por color» y «Densidad de capas».
+    pub fn needs_track_layers(self) -> bool {
+        matches!(self, ViewMode::LayerColor | ViewMode::LayerDensity)
     }
 }
 
@@ -228,6 +235,9 @@ pub enum LayerSupport {
     NeedsCompleteFold,
     /// Hay plegado completo, pero la barra no está al 100 %.
     NeedsBarAtEnd,
+    /// El modo de capas elegido espera los datos de capas de la pista, que se calculan en segundo
+    /// plano (la barra ya funciona y el papel se ve en modo básico entretanto).
+    Calculating,
 }
 
 impl RenderAppearance {
@@ -274,7 +284,11 @@ impl RenderAppearance {
                 "Necesita el plegado completo del patrón, que ahora no está disponible: de él \
                  sale cuántas capas hay en cada región."
             };
-            return (support == LayerSupport::NeedsCompleteFold).then_some(why);
+            return match support {
+                LayerSupport::NeedsCompleteFold => Some(why),
+                LayerSupport::Calculating => Some("Calculando capas…"),
+                LayerSupport::Available | LayerSupport::NeedsBarAtEnd => None,
+            };
         }
         if !mode.needs_figure() {
             return None;
@@ -289,6 +303,7 @@ impl RenderAppearance {
                 "Lleva la barra de plegado al 100 %: solo con la figura final se sabe cuántas \
                  capas hay en cada región.",
             ),
+            LayerSupport::Calculating => Some("Calculando capas…"),
         }
     }
 
@@ -323,9 +338,9 @@ pub const LAYER_COLORS: usize = 8;
 /// Color de una región cuya capa no se conoce (neutro: no es ninguna capa).
 pub const UNKNOWN_LAYER_COLOR: [u8; 3] = [0x8C, 0x8C, 0x8C];
 
-/// Paleta de capas, de ABAJO a ARRIBA. Los tonos son los de Okabe-Ito (pensados para que se
-/// distingan con daltonismo) más un azul marino, y van ORDENADOS por luminosidad creciente: el
-/// orden se lee también sin ver el tono (en gris o con daltonismo, más claro = más arriba).
+/// Paleta categórica del número de capas, de MENOS a MÁS capas. Los tonos son los de Okabe-Ito
+/// (pensados para que se distingan con daltonismo) más un azul marino, y van ORDENADOS por
+/// luminosidad creciente: el orden se lee también sin ver el tono (más claro = más capas).
 pub const LAYER_PALETTE: [[u8; 3]; LAYER_COLORS] = [
     [0x2B, 0x2B, 0x6E], // azul marino
     [0x00, 0x72, 0xB2], // azul
@@ -337,9 +352,9 @@ pub const LAYER_PALETTE: [[u8; 3]; LAYER_COLORS] = [
     [0xF0, 0xE4, 0x42], // amarillo
 ];
 
-/// Qué color de la paleta le toca a la capa `layer` (1 = la de abajo) de una figura con `max`
-/// capas como máximo: con `max <= 8` cada capa tiene el suyo (la capa 1 es siempre el primero);
-/// con más, las capas se AGRUPAN en rangos contiguos y la leyenda lo dice.
+/// Qué color de la paleta le toca a una región con `layer` capas (`layer` = su número de capas) de
+/// una figura con `max` capas como máximo: con `max <= 8` cada número tiene el suyo (1 capa es
+/// siempre el primero); con más, los números se AGRUPAN en rangos contiguos y la leyenda lo dice.
 pub fn layer_bin(layer: u32, max: u32) -> usize {
     if max == 0 {
         return 0;
@@ -352,7 +367,7 @@ pub fn layer_bin(layer: u32, max: u32) -> usize {
     }
 }
 
-/// El color (sRGB) de la capa `layer`; `0` = sin dato (gris neutro).
+/// El color (sRGB) de una región con `layer` capas; `0` = sin dato (gris neutro).
 pub fn layer_color(layer: u32, max: u32) -> [u8; 3] {
     if layer == 0 {
         UNKNOWN_LAYER_COLOR
@@ -361,11 +376,11 @@ pub fn layer_color(layer: u32, max: u32) -> [u8; 3] {
     }
 }
 
-/// La leyenda del modo «Capas por color»: de la capa de abajo a la de arriba, con el máximo real.
-/// Si hay más capas que colores, cada entrada es un RANGO («capas 4–6») y se dice sin fingir
-/// precisión.
+/// La leyenda del modo «Número de capas por color»: de menos a más capas, con el máximo real. Si
+/// hay más números de capas que colores, cada entrada es un RANGO («9–12 capas») y se dice sin
+/// fingir precisión.
 pub fn layer_legend(max: u32) -> Vec<LegendEntry> {
-    // Los rangos de capas que comparten cada color de la paleta, de abajo arriba.
+    // Los rangos de números de capas que comparten cada color de la paleta.
     let mut ranges: Vec<(u32, u32)> = Vec::new();
     for layer in 1..=max {
         let bin = layer_bin(layer, max);
@@ -374,19 +389,12 @@ pub fn layer_legend(max: u32) -> Vec<LegendEntry> {
             None => ranges.push((layer, layer)),
         }
     }
-    let last = ranges.len().saturating_sub(1);
     ranges
         .iter()
         .enumerate()
         .map(|(bin, &(from, to))| {
-            let base =
-                if from == to { format!("capa {from}") } else { format!("capas {from}–{to}") };
-            let label = match (max == 1, bin == 0, bin == last) {
-                (true, ..) => format!("{base} (única)"),
-                (_, true, _) => format!("{base} (abajo)"),
-                (_, _, true) => format!("{base} (arriba)"),
-                _ => base,
-            };
+            let label =
+                if from == to { layers_label(from) } else { format!("{from}–{to} capas") };
             LegendEntry { color: LAYER_PALETTE[bin], label }
         })
         .collect()
@@ -1101,41 +1109,59 @@ mod tests {
         assert_eq!(layer_color(1, max), LAYER_PALETTE[0]);
     }
 
-    /// GARANTIZA: la leyenda de capas dice «abajo» y «arriba», cita el máximo real, lleva los
+    /// GARANTIZA: la leyenda de «Número de capas por color» habla de CUÁNTAS capas hay (nunca de
+    /// «abajo» o «arriba»: el color es el mismo por los dos lados), cita el máximo real, lleva los
     /// mismos colores que se pintan y, con rangos, estos cubren de 1 al máximo sin huecos.
     #[test]
-    fn the_layer_legend_is_ordered_and_honest_about_ranges() {
+    fn the_layer_legend_counts_layers_and_is_honest_about_ranges() {
         let few = layer_legend(5);
         assert_eq!(few.len(), 5);
-        assert_eq!(few[0].label, "capa 1 (abajo)");
-        assert_eq!(few[2].label, "capa 3");
-        assert_eq!(few[4].label, "capa 5 (arriba)");
+        let labels: Vec<&str> = few.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, ["1 capa", "2 capas", "3 capas", "4 capas", "5 capas"]);
         for (i, e) in few.iter().enumerate() {
             assert_eq!(e.color, layer_color(i as u32 + 1, 5));
         }
-        assert_eq!(layer_legend(1)[0].label, "capa 1 (única)");
+        assert_eq!(layer_legend(1)[0].label, "1 capa");
         assert!(layer_legend(0).is_empty());
 
         let many = layer_legend(20);
         assert_eq!(many.len(), LAYER_COLORS);
-        assert!(many[0].label.starts_with("capas 1–") && many[0].label.ends_with("(abajo)"));
-        assert!(many[7].label.contains("–20") && many[7].label.ends_with("(arriba)"));
+        assert!(many.iter().all(|e| !e.label.contains("abajo") && !e.label.contains("arriba")));
+        assert!(many[0].label.starts_with("1–") && many[0].label.ends_with(" capas"));
+        assert!(many[7].label.ends_with("–20 capas"), "{}", many[7].label);
         // Los rangos de las etiquetas son los de `layer_bin`: sin huecos ni solapes.
         let mut next = 1;
         for (b, e) in many.iter().enumerate() {
             let range: Vec<u32> = (1..=20).filter(|&l| layer_bin(l, 20) == b).collect();
             assert_eq!(range[0], next);
             next = range[range.len() - 1] + 1;
-            let text = e.label.replace(" (abajo)", "").replace(" (arriba)", "");
             let want = if range.len() == 1 {
-                format!("capa {}", range[0])
+                layers_label(range[0])
             } else {
-                format!("capas {}–{}", range[0], range[range.len() - 1])
+                format!("{}–{} capas", range[0], range[range.len() - 1])
             };
-            assert_eq!(text, want);
+            assert_eq!(e.label, want);
             assert_eq!(e.color, LAYER_PALETTE[b]);
         }
         assert_eq!(next, 21);
+    }
+
+    /// GARANTIZA: el modo distingue MÁS de cinco números de capas (hasta ocho colores distintos
+    /// antes de agrupar) y el color depende solo del número de capas, no del lado que se mira.
+    #[test]
+    fn the_layer_count_color_tells_eight_levels_apart_and_is_the_same_on_both_sides() {
+        let app = RenderAppearance::default();
+        let colors: std::collections::BTreeSet<[u8; 3]> =
+            (1..=8).map(|n| layer_color(n, 8)).collect();
+        assert_eq!(colors.len(), 8, "ocho números de capas, ocho colores");
+        for n in 1..=8 {
+            for flipped in [false, true] {
+                let toward = face_colors(&app, ViewMode::LayerColor, Vec3::Y, flipped, n, 8);
+                let away = face_colors(&app, ViewMode::LayerColor, -Vec3::Y, flipped, n, 8);
+                assert_eq!(toward[0], toward[1], "anverso y reverso iguales");
+                assert_eq!(toward, away, "da igual hacia dónde mire la normal");
+            }
+        }
     }
 
     /// GARANTIZA: «Capas por color» colorea igual los dos lados (por capa, no por orientación), usa
@@ -1161,8 +1187,8 @@ mod tests {
     }
 
     /// GARANTIZA: «Capas por color» está disponible con la pista al mando aunque la barra no esté
-    /// al 100 % (cada cara conserva el color de su capa final), y no sin plegado completo; no
-    /// necesita la figura aparte y su etiqueta dice que refleja el orden real.
+    /// al 100 % (cada región conserva el color de su número de capas final), y no sin plegado
+    /// completo; no necesita la figura aparte y su etiqueta dice que cuenta capas.
     #[test]
     fn layer_color_is_available_along_the_whole_track() {
         use LayerSupport::*;
@@ -1170,12 +1196,36 @@ mod tests {
         assert!(why(Available).is_none() && why(NeedsBarAtEnd).is_none());
         assert!(why(NeedsCompleteFold).unwrap().contains("plegado completo"));
         assert!(!ViewMode::LayerColor.needs_figure());
-        assert_eq!(ViewMode::LayerColor.kind(), ModeKind::LayerOrder);
-        assert_eq!(ViewMode::LayerColor.label(), "Capas por color");
+        assert_eq!(ViewMode::LayerColor.kind(), ModeKind::Physical, "es un conteo geométrico");
+        assert_eq!(ViewMode::LayerColor.label(), "Número de capas por color");
         let app = RenderAppearance { mode: ViewMode::LayerColor, ..RenderAppearance::default() };
         assert_eq!(app.effective_mode(NeedsBarAtEnd), ViewMode::LayerColor);
         assert_eq!(app.effective_mode(NeedsCompleteFold), ViewMode::Natural);
         assert!(ViewMode::ALL.contains(&ViewMode::LayerColor));
+    }
+
+    /// GARANTIZA: los modos que pintan la pista con datos de capas bajo demanda son «número de
+    /// capas por color» y «densidad»; con los datos aún en cálculo se ven en modo básico (el
+    /// motivo lo dice), y la transparencia, que no usa esos datos, no los espera.
+    #[test]
+    fn track_layer_modes_wait_for_their_data_and_show_the_basic_paper_meanwhile() {
+        use LayerSupport::*;
+        assert!(ViewMode::LayerColor.needs_track_layers());
+        assert!(ViewMode::LayerDensity.needs_track_layers());
+        for other in [
+            ViewMode::Natural,
+            ViewMode::FrontBack,
+            ViewMode::FaceOrientation,
+            ViewMode::LayerAlpha,
+        ] {
+            assert!(!other.needs_track_layers(), "{other:?}");
+        }
+        for mode in [ViewMode::LayerColor, ViewMode::LayerDensity] {
+            let why = RenderAppearance::unavailable_reason(mode, Calculating);
+            assert_eq!(why, Some("Calculando capas…"), "{mode:?}");
+            let app = RenderAppearance { mode, ..RenderAppearance::default() };
+            assert_eq!(app.effective_mode(Calculating), ViewMode::Natural, "{mode:?}");
+        }
     }
 
     /// GARANTIZA: la opacidad se acota a [25 %, 100 %] (un valor no finito es opaco) y solo por

@@ -238,13 +238,13 @@ pub fn sync_paper_appearance(
         }
         return;
     }
-    // Los datos de capas de la pista, calculados una vez (`TrackCache`): solo valen si la pista
-    // gobierna y la caché es del patrón de ahora.
-    let track_ready =
-        figure.drives && cache.hash == figure.current_hash && !cache.layers.per_triangle.is_empty();
-    // La capa de cada triángulo (solo «Capas por color»).
+    // Los datos de capas de la pista, calculados bajo demanda una vez (`layers_job`, en
+    // `TrackCache`): solo valen si la pista gobierna y la caché es del patrón de ahora.
+    let track_ready = figure.drives && cache.hash == figure.current_hash && cache.layers_done;
+    // El NÚMERO de capas de la región de cada triángulo («Número de capas por color»): es el
+    // mismo por los dos lados del papel.
     let layers = (mode == ViewMode::LayerColor && track_ready)
-        .then_some((cache.layers.per_triangle.as_slice(), cache.layers.max));
+        .then_some((cache.layers.counts.as_slice(), cache.layers.max));
     let density = mode == ViewMode::LayerDensity;
     let layer_max =
         if density { track_ready.then_some(cache.layers.max) } else { layers.map(|(_, max)| max) };
@@ -501,25 +501,75 @@ mod tests {
         world.insert_resource(TrackCache {
             hash: Some(7),
             layers: TrackLayers { per_triangle: vec![3], counts: vec![4], max: 4 },
+            layers_done: true,
             ..Default::default()
         });
 
         world.run_system_once(sync_paper_appearance).unwrap();
-        let color = |w: &World| match w
+        let color = |w: &World, side: usize| match w
             .resource::<Assets<Mesh>>()
-            .get(&sides[0])
+            .get(&sides[side])
             .and_then(|m| m.attribute(Mesh::ATTRIBUTE_COLOR))
         {
             Some(VertexAttributeValues::Float32x4(v)) => v.first().copied(),
             _ => None,
         };
-        assert_eq!(color(&world), Some(vertex_color(layer_color(3, 4), 1.0)));
+        // El color es el del NÚMERO de capas de la región (4), no el de la capa que ocupa (3), y
+        // es el mismo por los dos lados del papel.
+        assert_eq!(color(&world, 0), Some(vertex_color(layer_color(4, 4), 1.0)));
+        assert_eq!(color(&world, 1), color(&world, 0), "simétrico: igual por el reverso");
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, Some(4));
 
         // Sin la pista al mando el modo cae a natural: no se pinta y no se publica máximo.
         world.resource_mut::<FinalFigureRes>().layers = LayerSupport::NeedsCompleteFold;
         world.run_system_once(sync_paper_appearance).unwrap();
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None);
+    }
+
+    /// GARANTIZA, con el sistema real: mientras los datos de capas se calculan (soporte
+    /// «calculando») los modos de capas NO pintan nada —el papel sigue en modo básico— y no
+    /// publican máximo.
+    #[test]
+    fn layer_modes_paint_nothing_while_their_data_is_being_calculated() {
+        use crate::appearance::LayerSupport;
+        use crate::track_systems::TrackCache;
+        for mode in [ViewMode::LayerColor, ViewMode::LayerDensity] {
+            let mut world = World::new();
+            let mut meshes = Assets::<Mesh>::default();
+            let mut paper_mesh = empty_mesh();
+            paper_mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+            );
+            paper_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+            let paper = PaperMesh(meshes.add(paper_mesh));
+            let handles = AppearanceMeshes {
+                paper: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+                figure: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+            };
+            let sides = handles.paper.clone();
+            world.insert_resource(meshes);
+            world.insert_resource(paper);
+            world.insert_resource(handles);
+            world.insert_resource(AppearanceStatus::default());
+            world.insert_resource(crate::editor_ui::EditorModeRes(false));
+            world.insert_resource(RenderAppearance { mode, ..RenderAppearance::default() });
+            let mut figure = FinalFigureRes::default();
+            figure.drives = true;
+            figure.current_hash = Some(7);
+            figure.layers = LayerSupport::Calculating;
+            world.insert_resource(figure);
+            world.insert_resource(TrackCache { hash: Some(7), ..Default::default() });
+
+            world.run_system_once(sync_paper_appearance).unwrap();
+            let painted = world
+                .resource::<Assets<Mesh>>()
+                .get(&sides[0])
+                .and_then(|m| m.attribute(Mesh::ATTRIBUTE_COLOR))
+                .is_some();
+            assert!(!painted, "{mode:?}: no pinta mientras calcula");
+            assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None, "{mode:?}");
+        }
     }
 
     /// GARANTIZA, con el sistema real: «Densidad de capas» pinta el papel de la pista MIENTRAS se
@@ -563,6 +613,7 @@ mod tests {
         world.insert_resource(TrackCache {
             hash: Some(7),
             layers: TrackLayers { per_triangle: vec![3], counts: vec![4], max: 4 },
+            layers_done: true,
             ..Default::default()
         });
         let first_color = |w: &World| match w

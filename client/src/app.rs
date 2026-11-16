@@ -429,6 +429,7 @@ impl Plugin for ClientPlugin {
             .insert_resource(crate::appearance::RenderAppearance::at_startup())
             .init_resource::<crate::appearance_render::AppearanceStatus>()
             .init_resource::<crate::track_systems::TrackCache>()
+            .init_resource::<crate::layers_job::LayersJob>()
             .add_message::<UiActionMsg>()
             .add_systems(
                 Startup,
@@ -556,6 +557,9 @@ impl Plugin for ClientPlugin {
                             crate::final_figure::drive_final_figure,
                             crate::track_systems::adopt_track_bar,
                             crate::track_systems::build_track_cache,
+                            // Las capas son trabajo opcional bajo demanda: se lanzan DESPUÉS de que
+                            // la barra ya pinte y se calculan en segundo plano.
+                            crate::layers_job::compute_track_layers,
                             crate::track_systems::sync_track_view,
                             // Los pliegues sobre el papel de la pista (el overlay de siempre calla).
                             crate::track_systems::draw_track_creases,

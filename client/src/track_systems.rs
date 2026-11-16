@@ -23,8 +23,8 @@ use crate::appearance_render::{set_float3, set_sequential_indices, side_visibili
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
 use crate::final_figure::{layer_support, FigureState, FinalFigureRes};
 use crate::fold_model::{crease_base_color, fill_flat_shaded, MeshBuffers};
-use crate::track_layers::{self, TrackLayers};
-use crate::track_view::{self, Adoption, TrackPose};
+use crate::track_layers::TrackLayers;
+use crate::track_view::{self, Adoption};
 use figure_protocol::FigureMesh;
 
 /// Cuánto se separan, a cada lado del papel, los triángulos rojos del traspaso (fracción de la
@@ -162,8 +162,12 @@ pub struct TrackCache {
     /// Los tramos ya levantados del fotograma que se ve. Los reescribe [`TrackCache::refresh_lines`]
     /// SOLO cuando cambia el fotograma; los fotogramas quietos solo los dibujan.
     pub lines: Vec<(CreaseAssignment, Vec3, Vec3)>,
-    /// Capa de cada triángulo (modo «Capas por color»); vacío si la figura aún no está.
+    /// Datos de capas de cada triángulo (modos «Número de capas por color» y «Densidad»). NO los
+    /// calcula `build`: son trabajo opcional que se hace bajo demanda y en segundo plano
+    /// ([`crate::layers_job`]); vacío mientras `layers_done` sea falso.
     pub layers: TrackLayers,
+    /// ¿Ya están calculados los datos de capas de ESTA pista?
+    pub layers_done: bool,
     /// Coordenadas de textura (papel sin plegar), tres por triángulo; no cambian con la barra.
     pub uvs: Vec<[f32; 2]>,
     /// Posiciones de render del fotograma que se ve (las escribe `sync_track_view`).
@@ -175,20 +179,20 @@ pub struct TrackCache {
 
 impl TrackCache {
     /// Lo derivado de `track`; `cp` es el patrón del documento (sin él no hay pliegues que
-    /// dibujar, pero el papel se pinta igual) y `figure` la figura certificada con su pose (sin
-    /// ella no hay capas que colorear).
+    /// dibujar, pero el papel se pinta igual) y `figure` la figura certificada (de ella sale el
+    /// grosor del papel). NO calcula las capas: son trabajo bajo demanda ([`crate::layers_job`]).
     pub fn build(
         hash: u64,
         track: &FoldTrack,
         cp: Option<&CreasePattern>,
-        figure: Option<(&FigureMesh, &TrackPose)>,
+        figure: Option<&FigureMesh>,
     ) -> TrackCache {
         let triangles = track_view::triangle_indices(track);
         let creases: Vec<_> = cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default();
         // El grosor del papel: el de la figura certificada si está; si no, el del patrón (la
         // misma fórmula del motor). Sin patrón no hay líneas que levantar.
         let thickness = match (figure, cp) {
-            (Some((mesh, _)), _) => mesh.thickness,
+            (Some(mesh), _) => mesh.thickness,
             (None, Some(cp)) => engine::flat_figure::paper_thickness(cp),
             (None, None) => 0.0,
         };
@@ -200,9 +204,8 @@ impl TrackCache {
             lines: Vec::with_capacity(creases.len()),
             triangles,
             creases,
-            layers: figure
-                .map(|(mesh, pose)| track_layers::track_layers(track, pose, mesh))
-                .unwrap_or_default(),
+            layers: TrackLayers::default(),
+            layers_done: false,
             positions: Vec::with_capacity(track.node_count()),
             scratch_positions: Vec::new(),
             scratch_normals: Vec::new(),
@@ -244,19 +247,19 @@ pub fn build_track_cache(
     document: Res<EditorDocumentRes>,
     mut cache: ResMut<TrackCache>,
 ) {
-    let Some((track, pose)) = figure.playable_track() else { return };
+    let Some((track, _)) = figure.playable_track() else { return };
     let Some(hash) = figure.current_hash else { return };
     if cache.hash == Some(hash) {
         return;
     }
     let cp = document.0.to_crease_pattern().ok();
-    // Las capas son de la figura certificada y se pintan sobre la pista COMPLETA: con un tramo
-    // parcial no hay modos de capas.
+    // Del grosor de la figura certificada salen las líneas levantadas; las capas NO se calculan
+    // aquí (`layers_job`): la barra no espera por ellas.
     let mesh = match &figure.state {
         FigureState::Ready { hash: h, mesh } if *h == hash && !figure.is_partial() => Some(mesh),
         _ => None,
     };
-    *cache = TrackCache::build(hash, track, cp.as_ref(), mesh.map(|m| (&**m, pose)));
+    *cache = TrackCache::build(hash, track, cp.as_ref(), mesh.map(|m| &**m));
 }
 
 /// Sistema: los pliegues (montaña continua, valle discontinuo) sobre el papel del fotograma que
@@ -321,8 +324,12 @@ pub fn sync_track_view(
             }
         }
     }
-    // Modos de capas: la figura certificada sustituye al papel solo con la barra al 100 %.
-    let layers = layer_support(drives && figure.complete_track().is_some(), figure.bar);
+    // Modos de capas: la figura certificada sustituye al papel solo con la barra al 100 %. Si el
+    // modo elegido espera datos de capas que aún se calculan (`layers_job`), el papel se ve en
+    // modo básico entretanto: la barra nunca espera por ellos.
+    let pending = appearance.mode.needs_track_layers()
+        && !(cache.hash == figure.current_hash && cache.layers_done);
+    let layers = layer_support(drives && figure.complete_track().is_some(), figure.bar, pending);
     if figure.layers != layers {
         figure.layers = layers;
     }
@@ -535,14 +542,16 @@ mod tests {
         assert_eq!(track.status, TrackStatus::Complete);
         assert_eq!(track.metrics.stages, 3, "pista de tres etapas");
         let pose = TrackPose::of(&track).expect("pista con fotogramas");
-        let cache = TrackCache::build(1, &track, Some(&cp), Some((&mesh, &pose)));
+        let cache = TrackCache::build(1, &track, Some(&cp), Some(&mesh));
         // aspecto «natural» + pliegues: triángulos, pliegues del documento y UV de textura
         assert_eq!(cache.triangles.len(), track.triangles.len());
         assert_eq!(cache.uvs.len(), 3 * track.triangles.len(), "textura: 3 UV por triángulo");
         assert!(!cache.creases.is_empty(), "las líneas de pliegue caen sobre la pista");
-        // modo «capas por color»: una capa por triángulo y al menos una capa
-        assert_eq!(cache.layers.per_triangle.len(), track.triangles.len());
-        assert!(cache.layers.max >= 1);
+        // las capas NO se calculan al construir la caché: son trabajo bajo demanda (`layers_job`)
+        assert!(cache.layers.per_triangle.is_empty() && !cache.layers_done);
+        let on_demand = crate::track_layers::track_layers(&track, &pose, &mesh);
+        assert_eq!(on_demand.per_triangle.len(), track.triangles.len());
+        assert!(on_demand.max >= 1);
         // la barra: en cualquier punto hay una posición por nodo; al 100 % es la figura exacta
         for u in [0.0, 0.37, 1.0] {
             let shown = track_view::frame_positions(&track, &pose, u).expect("fotograma");
@@ -585,7 +594,7 @@ mod tests {
         assert!(!drives_paper(&figure, true, true), "en el editor 2D no");
         assert!(figure.complete_track().is_none());
         assert_eq!(
-            layer_support(figure.complete_track().is_some(), 1.0),
+            layer_support(figure.complete_track().is_some(), 1.0, false),
             crate::appearance::LayerSupport::NeedsCompleteFold
         );
         // y la barra la adopta como a cualquier pista recorrible
@@ -682,18 +691,17 @@ mod tests {
         );
     }
 
-    /// GARANTIZA: la caché lleva la capa de cada triángulo cuando la figura de ese patrón está
-    /// lista (con el máximo real del motor), y queda sin capas —no inventadas— cuando no lo está.
+    /// GARANTIZA: construir la caché de la pista NUNCA calcula las capas (ni con la figura lista):
+    /// son trabajo opcional que no puede retrasar la barra. Quedan vacías y sin marcar como hechas
+    /// hasta que `layers_job` las entregue.
     #[test]
-    fn the_cache_carries_the_layers_only_when_the_figure_is_ready() {
+    fn building_the_cache_never_computes_the_layers() {
         use crate::final_figure::FigureState;
         use bevy::ecs::system::RunSystemOnce;
         use editor_core::generators;
         let doc = generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
         let (mesh, track) = crate::track_layers::tests::real(doc.clone());
         let pose = TrackPose::of(&track).unwrap();
-        let triangles = track.triangles.len();
-        let max_stack = mesh.stats.max_stack;
         let mut figure = with_track(7);
         figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
         let mut world = World::new();
@@ -708,9 +716,10 @@ mod tests {
         world.resource_mut::<FinalFigureRes>().state =
             FigureState::Ready { hash: 7, mesh: Arc::new(mesh) };
         world.run_system_once(build_track_cache).unwrap();
-        let layers = &world.resource::<TrackCache>().layers;
-        assert_eq!(layers.per_triangle.len(), triangles);
-        assert_eq!(layers.max, max_stack);
+        let cache = world.resource::<TrackCache>();
+        assert_eq!(cache.hash, Some(7), "la caché de la pista sí se construye");
+        assert!(cache.layers.per_triangle.is_empty(), "con la figura lista tampoco hay capas");
+        assert!(!cache.layers_done);
     }
 
     /// MEDIDA (no es una puerta): CPU por fotograma al mover la barra sobre una pista real, con
@@ -942,8 +951,7 @@ mod tests {
     #[test]
     fn the_cache_knows_a_triangle_per_crease_edge_and_the_lift_from_the_paper_thickness() {
         let (cp, track, mesh) = staged_miura();
-        let pose = TrackPose::of(&track).unwrap();
-        let cache = TrackCache::build(1, &track, Some(&cp), Some((&mesh, &pose)));
+        let cache = TrackCache::build(1, &track, Some(&cp), Some(&mesh));
         assert!(!cache.creases.is_empty());
         assert_eq!(cache.edge_tris.len(), cache.creases.len());
         assert!(cache.edge_tris.iter().all(|&t| (t as usize) < cache.triangles.len()));
@@ -1066,7 +1074,12 @@ mod tests {
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
-        world.init_resource::<TrackCache>();
+        // Los datos de capas ya calculados (si no, el modo espera: ver el test de «calculando»).
+        world.insert_resource(TrackCache {
+            hash: Some(7),
+            layers_done: true,
+            ..Default::default()
+        });
         world.insert_resource(RenderAppearance {
             mode: ViewMode::LayerDensity,
             ..Default::default()
@@ -1104,5 +1117,60 @@ mod tests {
         world.run_system_once(sync_track_view).unwrap();
         assert!(!world.resource::<FinalFigureRes>().displayed, "ese modo pinta el papel");
         assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
+    }
+
+    /// GARANTIZA, con el sistema real: con un modo que espera los datos de capas y esos datos aún
+    /// sin calcular, el soporte es «calculando» en cualquier punto de la barra, NO se muestra la
+    /// figura de capas y la barra sigue pintando el papel de la pista; en cuanto los datos llegan,
+    /// el modo se activa solo.
+    #[test]
+    fn a_layer_mode_waits_for_its_data_while_the_bar_keeps_painting_the_paper() {
+        use crate::app::{FoldModelRes, PaperMesh, ViewTransitionRes};
+        use crate::appearance::{LayerSupport, ViewMode};
+        use crate::fold_model::{FoldModel, MIURA_3X3_JSON};
+        use crate::view_transition::ViewTransition;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let new_mesh = || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let paper = PaperMesh(meshes.add(new_mesh()));
+        let paper_handle = paper.0.clone();
+        world.insert_resource(PenetrationMeshRes(meshes.add(new_mesh())));
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(EditorModeRes(false));
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
+        world.init_resource::<TrackCache>();
+        world.insert_resource(RenderAppearance {
+            mode: ViewMode::LayerDensity,
+            ..Default::default()
+        });
+        let mut figure = with_track(7);
+        let track = two_frame_track();
+        let pose = TrackPose::of(&track).unwrap();
+        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.bar = 1.0;
+        world.insert_resource(figure);
+        world.spawn((PenetrationOverlay, Visibility::Hidden));
+
+        world.run_system_once(sync_track_view).unwrap();
+        let f = world.resource::<FinalFigureRes>();
+        assert_eq!(f.layers, LayerSupport::Calculating, "sin datos de capas, a la espera");
+        assert!(!f.displayed, "la figura de capas no se muestra todavía");
+        let vertices =
+            world.resource::<Assets<Mesh>>().get(&paper_handle).unwrap().count_vertices();
+        assert_eq!(vertices, 3, "la barra ya pinta el papel de la pista");
+
+        world.resource_mut::<TrackCache>().layers_done = true;
+        world.run_system_once(sync_track_view).unwrap();
+        assert_eq!(world.resource::<FinalFigureRes>().layers, LayerSupport::Available);
+
+        // Con un modo que no usa esos datos nunca se espera.
+        world.resource_mut::<TrackCache>().layers_done = false;
+        world.resource_mut::<RenderAppearance>().mode = ViewMode::FrontBack;
+        world.run_system_once(sync_track_view).unwrap();
+        assert_eq!(world.resource::<FinalFigureRes>().layers, LayerSupport::Available);
     }
 }

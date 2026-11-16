@@ -1,5 +1,13 @@
-//! Qué capa de la pila es cada triángulo de la pista (cambio `color-y-sombreado-3d`, modo «Capas
-//! por color»). Puro: de la figura certificada y la pista a un número de capa por triángulo.
+//! Qué capa de la pila es cada triángulo de la pista y cuántas capas tiene su región (cambio
+//! `color-y-sombreado-3d`). Puro: de la figura certificada y la pista a un número de capa y una
+//! cuenta de capas por triángulo.
+//!
+//! # Cuándo se calcula
+//!
+//! Es trabajo OPCIONAL: lo pide [`crate::layers_job`] bajo demanda y en segundo plano, nunca en el
+//! camino de la barra. Los modos «Número de capas por color» y «Densidad de capas» pintan con
+//! `counts` (la cuenta de capas de la región, igual por los dos lados del papel); `per_triangle`
+//! (la posición en la pila) queda disponible pero ya no se pinta.
 //!
 //! # De dónde sale el dato (no se deduce de ningún color)
 //!
@@ -393,28 +401,146 @@ pub(crate) mod tests {
         assert_eq!(wrong, 0, "{wrong} de {checked} pares con la capa contraria a su altura");
     }
 
-    /// DOCUMENTA el diseño de «Capas por color» (no es un defecto): el color es la posición en la
-    /// pila contando desde ABAJO, igual para los dos lados de un triángulo. Mirando el papel
-    /// plegado por el ANVERSO se ve, en cada región, la capa de arriba (su número es la cuenta de
-    /// capas de la región); mirándolo por el REVERSO se ve la de abajo, que es SIEMPRE la capa 1.
-    /// Por eso un patrón casi simétrico no pinta los dos lados igual.
+    /// GARANTIZA, con la grulla, el diseño de «Número de capas por color»: el color sale de la
+    /// CUENTA de capas de la región (`counts`), que no depende de qué lado se mire, y reparte
+    /// MÁS de cinco niveles distintos con otros tantos colores. (El diagnóstico anterior: con la
+    /// capa «contando desde abajo» el reverso mostraba siempre la capa 1, un solo color; la
+    /// simetría de los dos lados la garantiza `appearance`.)
     #[test]
-    fn layer_colors_show_the_top_of_each_stack_from_the_front_and_layer_one_from_the_back() {
+    fn the_crane_layer_counts_tell_more_than_five_levels_apart() {
         let (mesh, track) = crane();
         let pose = TrackPose::of(&track).unwrap();
         let layers = track_layers(&track, &pose, &mesh);
-        let seen_from_front: Vec<u32> = (0..track.triangles.len())
-            .filter(|&i| layers.per_triangle[i] == layers.counts[i])
-            .map(|i| layers.per_triangle[i])
-            .collect();
-        let seen_from_back: Vec<u32> =
-            layers.per_triangle.iter().copied().filter(|&l| l == 1).collect();
-        assert!(!seen_from_front.is_empty() && !seen_from_back.is_empty());
-        let distinct_front: BTreeSet<u32> = seen_from_front.iter().copied().collect();
-        assert!(distinct_front.len() >= 8, "el anverso reparte muchas capas: {distinct_front:?}");
-        // El reverso: un solo número de capa, el 1, un solo color.
-        let colors_back: BTreeSet<[u8; 3]> =
-            seen_from_back.iter().map(|&l| crate::appearance::layer_color(l, layers.max)).collect();
-        assert_eq!(colors_back.len(), 1, "el reverso tiene un único color");
+        let distinct_counts: BTreeSet<u32> = layers.counts.iter().copied().collect();
+        assert!(distinct_counts.len() >= 8, "la grulla reparte niveles: {distinct_counts:?}");
+        let colors: BTreeSet<[u8; 3]> =
+            layers.counts.iter().map(|&n| crate::appearance::layer_color(n, layers.max)).collect();
+        assert!(colors.len() > 5, "más de cinco colores distintos: {}", colors.len());
+    }
+}
+
+/// MEDIDA (no es una puerta; cambio `capas-bajo-demanda`): cuánto cuesta el trabajo de capas del
+/// cliente frente al resto de lo que cuelga de la pista, con la grulla del repo y GenericMan16 (si
+/// está en `ORIGAMI_FOLD_DIR` o en la carpeta de siempre). Build DEBUG; se lanza a mano:
+/// `cargo test -p client -j 2 --lib measure_layer_work -- --ignored --nocapture`.
+#[cfg(test)]
+mod measure_layer_work {
+    use super::*;
+    use figure_protocol::{
+        run_job_and_track, FigureRequest, FigureVerdict, TrackRequest, PROTOCOL,
+    };
+    use std::time::Instant;
+
+    fn load(path: &str) -> Option<(engine::cp::CreasePattern, FigureMesh, FoldTrack, f64)> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let cp = formats::fold::from_fold(&text).unwrap().cp;
+        let req = TrackRequest {
+            figure: FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp: cp.clone(),
+                work_cap: None,
+                thickness: None,
+            },
+            track: Default::default(),
+        };
+        let t = Instant::now();
+        let out = run_job_and_track(&req, |_| {}, |_| {}, || true).expect("sin cancelar");
+        let secs = t.elapsed().as_secs_f64();
+        let FigureVerdict::Figure(mesh) = out.report.verdict else { return None };
+        Some((cp, *mesh, out.track?, secs))
+    }
+
+    fn ms(t: Instant) -> f64 {
+        t.elapsed().as_secs_f64() * 1000.0
+    }
+
+    #[test]
+    #[ignore = "medida de rendimiento, se lanza a mano (GenericMan16 tarda minutos)"]
+    fn measure_layer_work() {
+        let crane =
+            concat!(env!("CARGO_MANIFEST_DIR"), "/../figure-protocol/tests/fixtures/crane.fold")
+                .to_owned();
+        let corpus = std::env::var("ORIGAMI_FOLD_DIR")
+            .unwrap_or_else(|_| r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0".into());
+        let gm = format!("{corpus}/genericman16.fold");
+        for (name, path) in [("grulla", crane), ("genericman16", gm)] {
+            let Some((cp, mesh, track, secs)) = load(&path) else {
+                println!("{name}: sin figura/pista");
+                continue;
+            };
+            let pose = TrackPose::of(&track).unwrap();
+            println!(
+                "== {name}: pista (motor, fuera de alcance) {secs:.2} s; {} triangulos de pista, {} de figura, {} fotogramas",
+                track.triangles.len(),
+                mesh.triangles.len(),
+                track.frame_count()
+            );
+            let t = Instant::now();
+            let tris = crate::track_view::triangle_indices(&track);
+            println!("triangle_indices      {:8.2} ms", ms(t));
+            let t = Instant::now();
+            let creases = crate::track_view::crease_edges(&track, &cp);
+            println!("crease_edges          {:8.2} ms", ms(t));
+            let t = Instant::now();
+            let _ = crate::paper_grain::grain_uvs(&track, &tris);
+            println!("grain_uvs             {:8.2} ms", ms(t));
+            let t = Instant::now();
+            let _ = crate::pattern_lines::edge_triangles(&tris, &creases);
+            println!("edge_triangles        {:8.2} ms", ms(t));
+            let t = Instant::now();
+            let _ = figure_layer_ranks(&mesh);
+            println!("figure_layer_ranks    {:8.2} ms", ms(t));
+            let t = Instant::now();
+            let l = track_layers(&track, &pose, &mesh);
+            println!("track_layers (total)  {:8.2} ms  (max {} capas)", ms(t), l.max);
+            let t = Instant::now();
+            let _ = crate::track_systems::TrackCache::build(1, &track, Some(&cp), Some(&mesh));
+            println!("TrackCache::build (ya sin capas) {:8.2} ms", ms(t));
+            let t = Instant::now();
+            let _ = crate::appearance::layer_counts(&mesh);
+            println!("layer_counts (figura)  {:8.2} ms", ms(t));
+            let app = crate::appearance::RenderAppearance::at_startup();
+            let t = Instant::now();
+            let _ = crate::appearance::figure_side_buffers(
+                &mesh,
+                &pose,
+                &app,
+                crate::appearance::ViewMode::LayerDensity,
+            );
+            println!("figure_side_buffers(densidad, figura al 100 %) {:8.2} ms", ms(t));
+            // Coste por fotograma del papel de la pista (lo que paga la barra al arrastrar).
+            let mut positions = Vec::new();
+            let (mut sp, mut sn) = (Vec::new(), Vec::new());
+            let n = 50;
+            let t = Instant::now();
+            for i in 0..n {
+                let bar = f64::from(i) / f64::from(n);
+                crate::track_view::frame_positions_into(&track, &pose, bar, &mut positions);
+                crate::fold_model::fill_flat_shaded(&tris, &positions, &mut sp, &mut sn);
+            }
+            println!(
+                "fotograma de la barra (posiciones + normales) {:8.3} ms/fotograma",
+                ms(t) / f64::from(n)
+            );
+            let lut = crate::layer_shading::DensityLut::new(app.layer_base);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            let normals = sn.clone();
+            let t = Instant::now();
+            for i in 0..n {
+                crate::layer_shading::density_colors_into(
+                    &mut a,
+                    &mut b,
+                    &normals,
+                    &lut,
+                    &l.counts,
+                    f64::from(i) / f64::from(n),
+                );
+            }
+            println!(
+                "densidad por fotograma (recolorear)          {:8.3} ms/fotograma",
+                ms(t) / f64::from(n)
+            );
+        }
     }
 }
