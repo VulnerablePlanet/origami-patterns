@@ -488,6 +488,415 @@ fn sondas_por_etapa() {
     }
 }
 
+// ------------------------------------------------------------ invertidas: lomo, mitades, costura
+
+/// Ángulo (en el papel) de la dirección de `v` hacia `w`.
+fn dir_angle(cp: &CreasePattern, v: usize, w: usize) -> f64 {
+    let (p, q) = (cp.vertices[v].position, cp.vertices[w].position);
+    (q.y - p.y).atan2(q.x - p.x)
+}
+
+fn other_end(cp: &CreasePattern, c: usize, v: usize) -> usize {
+    let cr = &cp.creases[c];
+    if cr.v0 == v {
+        cr.v1
+    } else {
+        cr.v0
+    }
+}
+
+/// ¿Son colineales en el papel dos pliegues que comparten el vértice `v` (y siguen recto)?
+fn straight_through(cp: &CreasePattern, a: usize, b: usize, v: usize) -> bool {
+    let da = dir_angle(cp, v, other_end(cp, a, v));
+    let db = dir_angle(cp, v, other_end(cp, b, v));
+    let d = (da - db).rem_euclid(std::f64::consts::TAU);
+    (d - std::f64::consts::PI).abs() < 1e-6
+}
+
+/// Una fila del análisis estático de una invertida.
+struct InvRow {
+    stage: usize,
+    from: usize,
+    to: usize,
+    flipped: usize,
+    chains: usize,
+    halves: Vec<String>,
+    single_root: usize,
+    total_halves: usize,
+}
+
+/// ANÁLISIS ESTÁTICO de la operación INVERTIDA de la etapa `i` (de `lo = i` a `hi = i + 1`), sobre
+/// el hito MENOS plegado (la solapa sin invertir) y el patrón convexificado:
+///
+/// * LOMO: los pliegues de `X` que se voltean (`op.flipped`) y su continuación COLINEAL en el papel
+///   fuera de `X`, mientras siga plegada en `lo` con la misma asignación (cadena; una por recta del
+///   papel).
+/// * MITADES de la solapa: a cada lado de la parte del lomo FUERA de `X`, las caras del resto
+///   alcanzables desde las caras pegadas al lomo sin cruzar un pliegue plegado en `lo` (el sector
+///   de papel de esa mitad).
+/// * COSTURA de una mitad: los pliegues plegados en `lo` del borde de su sector que no son ni lomo
+///   ni la recta del invertido. ¿Pasan todos por UN vértice (la raíz `A`)? ¿Están en una recta?
+/// * CAPAS de una mitad: caras del resto apiladas (en `lo`) sobre el centro de la cara semilla, del
+///   lado de la semilla respecto del pliegue del lomo (el orden de capas del hito).
+/// * PLIEGUE TRANSITORIO: si la raíz tiene 3 pliegues plegados, la dirección única que la haría
+///   plegable plano de grado 4 (Kawasaki) ¿cae dentro del sector de la mitad?
+fn analyze_inverted(
+    cp: &CreasePattern,
+    chain: &engine::flat_milestones::MilestoneChain,
+    i: usize,
+) -> Option<InvRow> {
+    use engine::flat_layers::math::unpair_key;
+    let lo = &chain.milestones[i];
+    let op = lo.op.as_ref()?;
+    if op.kind != OperationKind::Inverted {
+        return None;
+    }
+    let nv = cp.vertices.len();
+    let nf = cp.faces.len();
+    let fold = |c: usize| lo.assignment[c].is_fold();
+    // incidencias
+    let mut v_creases: Vec<Vec<usize>> = vec![Vec::new(); nv];
+    for (c, cr) in cp.creases.iter().enumerate() {
+        v_creases[cr.v0].push(c);
+        v_creases[cr.v1].push(c);
+    }
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let mut edge_crease: std::collections::HashMap<(usize, usize), usize> = Default::default();
+    for (c, cr) in cp.creases.iter().enumerate() {
+        edge_crease.insert(key(cr.v0, cr.v1), c);
+    }
+    let mut crease_faces: Vec<Vec<usize>> = vec![Vec::new(); cp.creases.len()];
+    let mut face_creases: Vec<Vec<usize>> = vec![Vec::new(); nf];
+    for (f, face) in cp.faces.iter().enumerate() {
+        let k = face.vertices.len();
+        for j in 0..k {
+            let (a, b) = (face.vertices[j], face.vertices[(j + 1) % k]);
+            if let Some(&c) = edge_crease.get(&key(a, b)) {
+                crease_faces[c].push(f);
+                face_creases[f].push(c);
+            }
+        }
+    }
+    let mut in_x = vec![false; nf];
+    for &f in &op.faces {
+        in_x[f] = true;
+    }
+    let line: std::collections::BTreeSet<usize> = op.creases.iter().copied().collect();
+    // cadenas del lomo
+    let mut spine_of: Vec<Option<usize>> = vec![None; cp.creases.len()];
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for &c0 in &op.flipped {
+        if spine_of[c0].is_some() {
+            continue;
+        }
+        let id = chains.len();
+        let mut chain_c = vec![c0];
+        spine_of[c0] = Some(id);
+        let mut k = 0;
+        while k < chain_c.len() {
+            let c = chain_c[k];
+            k += 1;
+            for v in [cp.creases[c].v0, cp.creases[c].v1] {
+                for &c2 in &v_creases[v] {
+                    if spine_of[c2].is_some() || !straight_through(cp, c, c2, v) {
+                        continue;
+                    }
+                    let ok = if op.flipped.contains(&c2) {
+                        true
+                    } else {
+                        fold(c2) && lo.assignment[c2] == lo.assignment[c0]
+                    };
+                    if ok {
+                        spine_of[c2] = Some(id);
+                        chain_c.push(c2);
+                    }
+                }
+            }
+        }
+        chains.push(chain_c);
+    }
+    let center = |f: usize| {
+        let vs = &cp.faces[f].vertices;
+        let s =
+            vs.iter().fold(nalgebra::Vector2::zeros(), |a, &v| a + cp.vertices[v].position.coords);
+        nalgebra::Point2::from(s / vs.len() as f64)
+    };
+    let mut halves = Vec::new();
+    let (mut single_root, mut total_halves) = (0, 0);
+    for (id, cc) in chains.iter().enumerate() {
+        // parte del lomo FUERA de X
+        let out: Vec<usize> =
+            cc.iter().copied().filter(|&c| crease_faces[c].iter().all(|&f| !in_x[f])).collect();
+        if out.is_empty() {
+            halves.push(format!("lomo {id}: sin parte fuera de X"));
+            continue;
+        }
+        let c_ref = out[0];
+        let (a, b) = (
+            cp.vertices[cp.creases[c_ref].v0].position,
+            cp.vertices[cp.creases[c_ref].v1].position,
+        );
+        let side = |f: usize| {
+            let p = center(f);
+            ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)).signum()
+        };
+        for sgn in [1.0, -1.0] {
+            let seeds: Vec<usize> = out
+                .iter()
+                .flat_map(|&c| crease_faces[c].iter().copied())
+                .filter(|&f| !in_x[f] && side(f) == sgn)
+                .collect();
+            if seeds.is_empty() {
+                continue;
+            }
+            total_halves += 1;
+            // el sector: sin cruzar pliegues plegados en `lo`
+            let mut region = vec![false; nf];
+            let mut stack = seeds.clone();
+            for &f in &seeds {
+                region[f] = true;
+            }
+            while let Some(f) = stack.pop() {
+                for &c in &face_creases[f] {
+                    if fold(c) {
+                        continue;
+                    }
+                    for &g in &crease_faces[c] {
+                        if !region[g] && !in_x[g] {
+                            region[g] = true;
+                            stack.push(g);
+                        }
+                    }
+                }
+            }
+            let seam: Vec<usize> = (0..cp.creases.len())
+                .filter(|&c| {
+                    fold(c)
+                        && spine_of[c].is_none()
+                        && !line.contains(&c)
+                        && crease_faces[c].iter().any(|&f| region[f])
+                        && crease_faces[c].iter().any(|&f| !region[f])
+                })
+                .collect();
+            // ¿un vértice común a toda la costura?
+            let mut common: Option<std::collections::BTreeSet<usize>> = None;
+            for &c in &seam {
+                let s: std::collections::BTreeSet<usize> =
+                    [cp.creases[c].v0, cp.creases[c].v1].into_iter().collect();
+                common = Some(match common {
+                    None => s,
+                    Some(prev) => prev.intersection(&s).copied().collect(),
+                });
+            }
+            // la raíz: un vértice común a toda la costura, mejor si está en el lomo
+            let spine_v: std::collections::BTreeSet<usize> =
+                cc.iter().flat_map(|&c| [cp.creases[c].v0, cp.creases[c].v1]).collect();
+            let root: Option<usize> = common.and_then(|s| {
+                s.iter().copied().find(|v| spine_v.contains(v)).or_else(|| s.into_iter().next())
+            });
+            // ¿en una recta?
+            let collinear = seam.len() >= 2 && {
+                let c0 = &cp.creases[seam[0]];
+                let (p, q) = (cp.vertices[c0.v0].position, cp.vertices[c0.v1].position);
+                seam.iter().all(|&c| {
+                    let cr = &cp.creases[c];
+                    [cr.v0, cr.v1].iter().all(|&v| {
+                        let r = cp.vertices[v].position;
+                        ((q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)).abs()
+                            < 1e-9 * (q - p).norm()
+                    })
+                })
+            };
+            let seam_vertices: std::collections::BTreeSet<usize> =
+                seam.iter().flat_map(|&c| [cp.creases[c].v0, cp.creases[c].v1]).collect();
+            // capas de la mitad: caras del resto sobre el centro de la semilla (en `lo`), del lado
+            // de la semilla respecto de la otra mitad del lomo
+            let seed = seeds[0];
+            let p = lo.state.maps[seed].apply(center(seed));
+            let inside = |f: usize| {
+                let vs = &cp.faces[f].vertices;
+                let pts: Vec<nalgebra::Point2<f64>> =
+                    vs.iter().map(|&v| lo.state.maps[f].apply(cp.vertices[v].position)).collect();
+                let k = pts.len();
+                let mut sgn0 = 0.0;
+                for j in 0..k {
+                    let (u, w) = (pts[j], pts[(j + 1) % k]);
+                    let cr = (w.x - u.x) * (p.y - u.y) - (w.y - u.y) * (p.x - u.x);
+                    if cr.abs() < 1e-12 {
+                        continue;
+                    }
+                    if sgn0 == 0.0 {
+                        sgn0 = cr.signum();
+                    } else if cr.signum() != sgn0 {
+                        return false;
+                    }
+                }
+                true
+            };
+            let stack_f: Vec<usize> = (0..nf).filter(|&f| !in_x[f] && inside(f)).collect();
+            let mut above_of = std::collections::HashMap::<usize, usize>::new();
+            for (k, &up) in &lo.state.order {
+                let (x0, x1) = unpair_key(*k);
+                let (x0, x1) = (x0 as usize, x1 as usize);
+                if stack_f.contains(&x0) && stack_f.contains(&x1) {
+                    let top = if up { x0 } else { x1 };
+                    *above_of.entry(if up { x1 } else { x0 }).or_default() += 1;
+                    above_of.entry(top).or_default();
+                }
+            }
+            let rank = |f: usize| above_of.get(&f).copied().unwrap_or(0);
+            // la cara del otro lado del lomo pegada a la semilla
+            let partner = out
+                .iter()
+                .flat_map(|&c| crease_faces[c].iter().copied())
+                .find(|&f| !in_x[f] && side(f) != sgn && stack_f.contains(&f));
+            // capas de la solapa: las que el lomo envuelve (entre la semilla y su pareja,
+            // inclusive); cada mitad, la mitad de ellas
+            let layers = match partner {
+                Some(o) => {
+                    let (r0, r1) = (rank(seed).min(rank(o)), rank(seed).max(rank(o)));
+                    stack_f.iter().filter(|&&f| (r0..=r1).contains(&rank(f))).count()
+                }
+                None => stack_f.len(),
+            };
+            // pliegue transitorio por la raíz
+            let transient = match root {
+                Some(r) => {
+                    let folded: Vec<usize> =
+                        v_creases[r].iter().copied().filter(|&c| fold(c)).collect();
+                    if folded.len() == 3 {
+                        let mut ang: Vec<f64> = folded
+                            .iter()
+                            .map(|&c| {
+                                dir_angle(cp, r, other_end(cp, c, r))
+                                    .rem_euclid(std::f64::consts::TAU)
+                            })
+                            .collect();
+                        ang.sort_by(|a, b| a.total_cmp(b));
+                        // sector de la mitad: el hueco entre dos pliegues consecutivos que contiene
+                        // la dirección hacia el centro de la semilla
+                        let ds = {
+                            let q = center(seed);
+                            let pr = cp.vertices[r].position;
+                            (q.y - pr.y).atan2(q.x - pr.x).rem_euclid(std::f64::consts::TAU)
+                        };
+                        let gap = (0..3)
+                            .find(|&j| {
+                                let (s0, s1) = (ang[j], ang[(j + 1) % 3]);
+                                let w = (s1 - s0).rem_euclid(std::f64::consts::TAU);
+                                (ds - s0).rem_euclid(std::f64::consts::TAU) < w
+                            })
+                            .unwrap_or(0);
+                        // Kawasaki con el nuevo pliegue q en ese hueco: sectores alternos suman π
+                        let s0 = ang[gap];
+                        let g1 = (ang[(gap + 1) % 3] - s0).rem_euclid(std::f64::consts::TAU);
+                        let g2 = (ang[(gap + 2) % 3] - ang[(gap + 1) % 3])
+                            .rem_euclid(std::f64::consts::TAU);
+                        // sectores: x = q − s0, g1 − x, g2, g3; alternos: x + g2 = π
+                        let x = std::f64::consts::PI - g2;
+                        if x > 1e-6 && x < g1 - 1e-6 {
+                            "sí (Kawasaki, dentro del sector)".to_string()
+                        } else {
+                            "no (Kawasaki fuera del sector)".to_string()
+                        }
+                    } else {
+                        format!("no aplica (raíz de grado {})", folded.len())
+                    }
+                }
+                None => "no aplica (sin raíz)".to_string(),
+            };
+            if root.is_some() {
+                single_root += 1;
+            }
+            halves.push(format!(
+                "lomo {id} lado {}: costura {} pliegues / {} vértices -> {}; solapa de {} capas \
+                 (pila {}); transitorio: {}",
+                if sgn > 0.0 { "+" } else { "-" },
+                seam.len(),
+                seam_vertices.len(),
+                match (root, collinear) {
+                    _ if seam.is_empty() => "sin costura".to_string(),
+                    (Some(r), _) => format!(
+                        "UN vértice ({r}{})",
+                        if spine_v.contains(&r) { ", en el lomo" } else { "" }
+                    ),
+                    (None, true) => "una recta".to_string(),
+                    (None, false) => "varios vértices".to_string(),
+                },
+                layers,
+                stack_f.len(),
+                transient
+            ));
+        }
+    }
+    Some(InvRow {
+        stage: i + 1,
+        from: lo.folded().len(),
+        to: chain.milestones[i + 1].folded().len(),
+        flipped: op.flipped.len(),
+        chains: chains.len(),
+        halves,
+        single_root,
+        total_halves,
+    })
+}
+
+/// MEDIDA (línea L2, paso 1, de la investigación «plegado complejo»): análisis ESTÁTICO de cada
+/// operación INVERTIDA de la grulla, Bookman, Miura 3x3/4x4 y waterbomb 3/5 (sus cadenas son las
+/// de `StageMode::Always`). `COBERTURA_SOLO` elige patrones; `SONDA=1` además sonda cada invertida
+/// (¿llega sola?).
+#[test]
+#[ignore = "medida: análisis estático de las invertidas"]
+fn analisis_estatico_de_las_invertidas() {
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    let sonda = std::env::var_os("SONDA").is_some();
+    let names = ["grulla", "bookman", "miura_3x3", "miura_4x4", "waterbomb_3", "waterbomb_5"];
+    let (mut ok_halves, mut all_halves, mut ops_single, mut ops) = (0, 0, 0, 0);
+    for (name, cp) in corpus() {
+        if !names.contains(&name.as_str()) || solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else {
+            println!("== {name}: no se pudo leer");
+            continue;
+        };
+        let Some((convex, fig)) = certified(&cp) else { continue };
+        let Ok(mut job) = MilestoneJob::new(&convex, &fig, MilestoneParams::default()) else {
+            continue;
+        };
+        while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+        let chain = job.into_outcome().unwrap();
+        println!("== {name}: {} etapas", chain.milestones.len() - 1);
+        for i in 0..chain.milestones.len() - 1 {
+            let Some(row) = analyze_inverted(&convex, &chain, i) else { continue };
+            let reach = if sonda {
+                format!(" sonda: {}", probe(&convex, &fig, chain.clone(), i))
+            } else {
+                String::new()
+            };
+            println!(
+                "   etapa {} I {}->{}: {} volteados, {} lomos{reach}",
+                row.stage, row.from, row.to, row.flipped, row.chains
+            );
+            for h in &row.halves {
+                println!("      {h}");
+            }
+            ok_halves += row.single_root;
+            all_halves += row.total_halves;
+            ops += 1;
+            if row.total_halves > 0 && row.single_root == row.total_halves {
+                ops_single += 1;
+            }
+        }
+    }
+    println!(
+        "TOTAL: {ops} invertidas; con TODAS sus mitades cosidas por un solo vértice: {ops_single}; \
+         mitades con un solo vértice {ok_halves}/{all_halves}"
+    );
+}
+
 /// MEDIDA: solo la cadena de hitos de cada patrón (rápida).
 #[test]
 #[ignore = "medida: cadenas de hitos del corpus"]
