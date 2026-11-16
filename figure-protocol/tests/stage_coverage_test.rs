@@ -387,3 +387,89 @@ fn cobertura_por_etapas() {
 fn figure_ok(cp: &CreasePattern) -> bool {
     certified(cp).is_some()
 }
+
+/// La cadena con los hitos `lo + 1..=hi − 1` quitados: la etapa `lo` va de un tirón del hito `lo`
+/// al `hi` (como un colapso).
+fn fused_chain(
+    chain: &engine::flat_milestones::MilestoneChain,
+    lo: usize,
+    hi: usize,
+) -> engine::flat_milestones::MilestoneChain {
+    let mut out = chain.clone();
+    let creases: Vec<usize> = chain.milestones[hi]
+        .folded()
+        .into_iter()
+        .filter(|&c| !chain.milestones[lo].assignment[c].is_fold())
+        .collect();
+    out.milestones.drain(lo + 1..hi);
+    out.milestones[lo].op = Some(engine::flat_milestones::Operation {
+        kind: OperationKind::Collapse,
+        crease: creases.first().copied().unwrap_or(0),
+        creases,
+        faces: Vec::new(),
+        flipped: Vec::new(),
+        n: [0.0, 0.0],
+        o: 0.0,
+    });
+    out
+}
+
+fn probe(
+    convex: &CreasePattern,
+    fig: &FinalFigure,
+    chain: engine::flat_milestones::MilestoneChain,
+    i: usize,
+) -> String {
+    let t0 = Instant::now();
+    let mut job = engine::fold_track::FoldTrackJob::probe_stage(convex, fig, chain, i);
+    while let engine::fold_track::TrackStep::Running { .. } = job.step(u64::MAX) {}
+    let tr = job.into_outcome().unwrap();
+    format!(
+        "{} {:.1}s {}u estirado {:.1e}",
+        short_status(&tr.status),
+        t0.elapsed().as_secs_f64(),
+        tr.metrics.work_units,
+        tr.metrics.strain_motion_p99_max
+    )
+}
+
+/// MEDIDA: cada etapa de la cadena sola (sonda) y, para cada una que no llega, la misma etapa
+/// FUSIONADA con la siguiente menos plegada y fusionada hasta el papel.
+#[test]
+#[ignore = "medida: sondas por etapa del corpus"]
+fn sondas_por_etapa() {
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        let Some((convex, fig)) = certified(&cp) else { continue };
+        let Ok(mut job) = MilestoneJob::new(&convex, &fig, MilestoneParams::default()) else {
+            continue;
+        };
+        while let MilestoneStep::Running { .. } = job.step(u64::MAX) {}
+        let chain = job.into_outcome().unwrap();
+        let n = chain.milestones.len() - 1;
+        println!("== {name}: {n} etapas");
+        for i in (0..n).rev() {
+            let kind = chain.operation(i).map(|o| op_letter(o.kind)).unwrap_or('-');
+            let from = chain.milestones[i].folded().len();
+            let to = chain.milestones[i + 1].folded().len();
+            let r = probe(&convex, &fig, chain.clone(), i);
+            println!("   etapa {} {kind} {from}->{to}: {r}", i + 1);
+            if !r.starts_with("Complete") {
+                if i > 0 {
+                    let f = fused_chain(&chain, i - 1, i + 1);
+                    println!("      fusion {}..{}: {}", i, i + 1, probe(&convex, &fig, f, i - 1));
+                }
+                if i > 1 {
+                    let f = fused_chain(&chain, 0, i + 1);
+                    println!("      fusion 0..{}: {}", i + 1, probe(&convex, &fig, f, 0));
+                }
+            }
+        }
+    }
+}
