@@ -131,10 +131,50 @@ struct Env<'a> {
     threads: usize,
 }
 
+/// La operación de un tramo FUSIONADO del hito `lo` al `hi` (no consecutivos): un colapso que
+/// pliega de un tirón lo que los hitos intermedios plegaban uno a uno.
+fn fused_op(chain: &MilestoneChain, lo: usize, hi: usize) -> Operation {
+    let before = &chain.milestones[lo].assignment;
+    let creases: Vec<usize> =
+        chain.milestones[hi].folded().into_iter().filter(|&c| !before[c].is_fold()).collect();
+    Operation {
+        kind: OperationKind::Collapse,
+        crease: creases.first().copied().unwrap_or(0),
+        creases,
+        faces: Vec::new(),
+        flipped: Vec::new(),
+        n: [0.0, 0.0],
+        o: 0.0,
+    }
+}
+
+/// La operación de la etapa `i` (que acaba en el hito `i + 1`) si empieza en el hito `lo`: la de la
+/// cadena, o la del tramo fusionado.
+fn stage_op(chain: &MilestoneChain, i: usize, lo: usize) -> Option<Operation> {
+    if lo == i {
+        chain.milestones[i].op.clone()
+    } else {
+        Some(fused_op(chain, lo, i + 1))
+    }
+}
+
+/// El hito de arranque de la etapa `f` fusionada hasta `proposed`, ajustado para que la pista siga
+/// CONTIGUA: una etapa de `spans` (`(i, lo)`) que queda dentro (`proposed ≤ i < f`) y ya estaba
+/// fusionada más abajo (`lo < proposed`) arrastra la fusión hasta su `lo`.
+fn fused_lo(proposed: usize, f: usize, spans: &[(usize, usize)]) -> usize {
+    spans
+        .iter()
+        .filter(|&&(i, _)| i >= proposed && i < f)
+        .map(|&(_, lo)| lo)
+        .fold(proposed, usize::min)
+}
+
 /// Una etapa terminada: fotogramas de la figura hacia el papel, ya en la malla común y con el
 /// `t` global, en el marco propio de su hito más plegado.
 struct DoneStage {
     i: usize,
+    /// El hito donde empieza (`i` salvo en una etapa fusionada).
+    lo: usize,
     frames: Vec<Frame>,
     units: u64,
     /// Movimiento rígido que lleva el hito menos plegado (marco propio) a donde acabó la etapa:
@@ -170,6 +210,11 @@ enum JobState {
 /// Una etapa como trabajo INDEPENDIENTE: su malla, su intento en curso y sus reintentos.
 struct StageJob {
     i: usize,
+    /// El hito donde empieza la etapa: `i`, o uno menos plegado si se FUSIONÓ con las siguientes
+    /// (ver [`StageJob::rescue`]).
+    lo: usize,
+    /// Fusiones hechas: 0, 1 (con la siguiente) o 2 (hasta el papel).
+    fused: u8,
     state: JobState,
     mesh: Option<Arc<SimMesh>>,
     resampler: Option<Resampler>,
@@ -192,6 +237,8 @@ impl StageJob {
     fn new(i: usize) -> StageJob {
         StageJob {
             i,
+            lo: i,
+            fused: 0,
             state: JobState::Begin,
             mesh: None,
             resampler: None,
@@ -212,6 +259,40 @@ impl StageJob {
 
     fn failed(&self) -> bool {
         matches!(self.state, JobState::Failed(_))
+    }
+
+    /// RESCATE de una etapa que terminó sin llegar a su hito (bloqueada o con un salto): se
+    /// FUSIONA con la siguiente menos plegada (las dos de un tirón, sin guía ni atado, como un
+    /// colapso) y, si tampoco llega, con todas hasta el papel. Devuelve el nuevo hito de arranque
+    /// (las etapas de `lo..i` quedan dentro de esta y sobran), o `None` si no hay rescate.
+    ///
+    /// MEDIDO con sondas en Miura 3x3/4x4 y waterbomb 3/5 forzados a etapas: de 9 etapas que no
+    /// llegaban (7 invertidas), fusionadas con la siguiente llegan 5 y fusionadas hasta el papel
+    /// las 9: el desplegado de una etapa entera, que ya era la pista de estos patrones.
+    fn rescue(&mut self) -> Option<usize> {
+        let JobState::Failed(info) = &self.state else { return None };
+        if !matches!(info.kind, StageFailKind::Blocked | StageFailKind::Discontinuous) {
+            return None;
+        }
+        let lo = match self.fused {
+            0 if self.lo > 1 => {
+                self.fused = 1;
+                self.lo - 1
+            }
+            0 | 1 if self.lo > 0 => {
+                self.fused = 2;
+                0
+            }
+            _ => return None,
+        };
+        self.lo = lo;
+        self.state = JobState::Begin;
+        self.mesh = None;
+        self.resampler = None;
+        self.plain = false;
+        self.unpinned = false;
+        self.s = 1.0;
+        Some(lo)
     }
 
     /// Avance de la etapa (0 al empezar, 1 al acabar).
@@ -274,10 +355,10 @@ impl StageJob {
     /// más plegado.
     fn begin(&mut self, env: &Env) -> u64 {
         let i = self.i;
-        let (hi, lo) = (&env.chain.milestones[i + 1], &env.chain.milestones[i]);
+        let (hi, lo) = (&env.chain.milestones[i + 1], &env.chain.milestones[self.lo]);
         let mut cost = 1;
         if self.mesh.is_none() {
-            if i == env.top {
+            if i == env.top && self.lo == i {
                 self.mesh = Some(Arc::clone(env.common));
             } else {
                 cost = 1 + hi.figure.triangles.len() as u64 / 200;
@@ -296,7 +377,8 @@ impl StageJob {
         }
         let mesh = Arc::clone(self.mesh.as_ref().expect("malla de etapa"));
         let x: Vec<V3> = mesh.fig.clone();
-        let op: Option<&Operation> = lo.op.as_ref();
+        // una etapa fusionada va sin guía ni atado, como un colapso
+        let op: Option<&Operation> = lo.op.as_ref().filter(|_| self.lo == i);
         let guide: Option<Guide> = op
             .filter(|o| o.kind == OperationKind::Simple && !self.plain)
             .and_then(|o| make_guide(hi, o, &mesh));
@@ -505,7 +587,7 @@ impl StageJob {
     fn finish(&mut self, u: Box<Unfold>, env: &Env) -> u64 {
         let Unfold { mesh, frames, stats, approached, .. } = *u;
         let i = self.i;
-        let op = env.chain.milestones[i].op.clone();
+        let op = stage_op(env.chain, i, self.lo);
         let lo = mesh.lo.as_ref().expect("malla de etapa");
         let end = &frames.last().expect("fotogramas").x;
         let rms = measure::rms_aligned(end, lo);
@@ -549,7 +631,7 @@ impl StageJob {
             return 0;
         }
         if rms.is_nan() || rms > FLAT_RMS_MAX {
-            let lo_asg = &env.chain.milestones[i].assignment;
+            let lo_asg = &env.chain.milestones[self.lo].assignment;
             let mut stuck: Vec<u32> = measure::crease_angles(&mesh, end)
                 .into_iter()
                 .filter(|&(c, th)| th >= OPEN_ANGLE && !lo_asg[c].is_fold())
@@ -577,9 +659,15 @@ impl StageJob {
             Some(rs) => rs.apply(x),
             None => x.to_vec(),
         };
+        // `t` global: la etapa cubre de su hito de arranque (`lo`) al `i + 1`
+        let span = (i + 1 - self.lo) as f64;
         let frames_out: Vec<Frame> = frames
             .iter()
-            .map(|f| Frame { t: (i as f64 + f.t) / n_stages, x: resample(&f.x), snap: f.snap })
+            .map(|f| Frame {
+                t: (self.lo as f64 + f.t * span) / n_stages,
+                x: resample(&f.x),
+                snap: f.snap,
+            })
             .collect();
         // los dos hitos del tramo, planos, en la malla común (para la marca del traspaso)
         let ends = Arc::new((resample(&mesh.fig), resample(lo)));
@@ -609,6 +697,7 @@ impl StageJob {
         let cost = (1 + tris.len() as u64 / 200) * frames_out.len() as u64;
         self.state = JobState::Reached(Box::new(DoneStage {
             i,
+            lo: self.lo,
             frames: frames_out,
             units,
             pose,
@@ -717,11 +806,41 @@ pub(super) struct Run {
     failure: Option<StageFailure>,
     /// Sonda: calcular SOLO esta etapa (diagnóstico, [`FoldTrackJob::probe_stage`]).
     only: Option<usize>,
+    /// Etapas FUSIONADAS: etapa `i` → hito donde empieza (ver [`StageJob::rescue`]).
+    lo_of: std::collections::BTreeMap<usize, usize>,
+    /// Etapas de la pista armada (menos que las de la cadena si hubo fusiones).
+    eff_stages: Option<u32>,
+}
+
+/// El hito `i + 1` de la pista, al que llega la etapa `i` que empieza en el hito `lo`, en el
+/// fotograma `frame`.
+fn track_milestone(chain: &MilestoneChain, i: usize, lo: usize, frame: u32) -> TrackMilestone {
+    let op = stage_op(chain, i, lo);
+    TrackMilestone {
+        index: i as u32 + 1,
+        frame,
+        u: 0.0,
+        t: 0.0,
+        folded: chain.milestones[i + 1].folded().len() as u32,
+        op: op.as_ref().map(|o| o.kind),
+        creases: op
+            .as_ref()
+            .map(|o| o.creases.iter().map(|&c| c as u32).collect())
+            .unwrap_or_default(),
+        faces: op.as_ref().map(|o| o.faces.iter().map(|&f| f as u32).collect()).unwrap_or_default(),
+    }
 }
 
 impl Run {
+    /// El hito donde empieza la etapa `i` (`i` salvo si se fusionó).
+    fn lo_of(&self, i: usize) -> usize {
+        self.lo_of.get(&i).copied().unwrap_or(i)
+    }
+
     fn new(ctx: Ctx, threads: usize) -> Run {
         Run {
+            lo_of: Default::default(),
+            eff_stages: None,
             only: None,
             ctx,
             chain: None,
@@ -761,7 +880,7 @@ impl Run {
     /// Lo que la pista por etapas añade a las métricas.
     pub(super) fn extra(&self) -> TrackMetrics {
         TrackMetrics {
-            stages: self.stages(),
+            stages: self.eff_stages.unwrap_or_else(|| self.stages()),
             milestones: self.milestones.clone(),
             stage_units: self.stage_units.clone(),
             strain_motion_p99_max: self.strain_motion,
@@ -957,7 +1076,7 @@ impl FoldTrackJob {
             }
             return cost;
         }
-        let Run { ctx, chain, common, jobs, threads, .. } = &mut **run;
+        let Run { ctx, chain, common, jobs, threads, only, lo_of, .. } = &mut **run;
         let env = Env {
             ctx,
             chain: chain.as_ref().expect("cadena"),
@@ -969,6 +1088,23 @@ impl FoldTrackJob {
         let live = jobs.iter().filter(|j| !j.finished()).count().max(1) as u64;
         let budget = (cap.saturating_sub(units) / live).clamp(1, ROUND_UNITS);
         let cost = run_round(jobs, &env, *threads, budget).max(1);
+        // RESCATE (no en la sonda): la etapa que no llega se fusiona con las menos plegadas, de la
+        // más plegada a la menos; las etapas que quedan dentro de la fusionada sobran
+        if only.is_none() {
+            let mut failed: Vec<usize> = jobs.iter().filter(|j| j.failed()).map(|j| j.i).collect();
+            failed.sort_unstable_by(|a, b| b.cmp(a));
+            for f in failed {
+                let Some(k) = jobs.iter().position(|j| j.i == f && j.failed()) else { continue };
+                if let Some(lo) = jobs[k].rescue() {
+                    let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
+                    let lo = fused_lo(lo, f, &spans);
+                    jobs[k].lo = lo;
+                    lo_of.retain(|&i, _| i > f || i < lo);
+                    lo_of.insert(f, lo);
+                    jobs.retain(|j| j.i >= f || j.i < lo);
+                }
+            }
+        }
         // si falla una etapa, las MENOS plegadas ya no forman pista con la figura: se dejan
         if let Some(f) = jobs.iter().filter(|j| j.failed()).map(|j| j.i).max() {
             jobs.retain(|j| j.i >= f);
@@ -1028,16 +1164,28 @@ impl FoldTrackJob {
     fn assemble_stages(&mut self, cost: u64) {
         let run = self.staged.as_mut().expect("modo por etapas");
         let done = run.take_placed(None);
+        run.eff_stages = Some(done.len() as u32);
         let chain = run.chain.as_ref().expect("cadena");
         let common = Arc::clone(run.common.as_ref().expect("malla común"));
         let mut frames: Vec<Frame> = Vec::new();
-        let mut last_of: Vec<usize> = Vec::new();
         let mut seam_max = 0.0f64;
         let mut stage_units = Vec::new();
         let mut pen: Vec<Vec<u32>> = Vec::new();
         let mut strain_p99: Vec<f64> = Vec::new();
         let mut end_raw = 0;
         let mut strain = 0.0f64;
+        // hitos: el papel (fotograma 0) y el hito al que llega cada etapa (su último fotograma);
+        // una etapa fusionada se salta los hitos intermedios
+        let mut ms = vec![TrackMilestone {
+            index: 0,
+            frame: 0,
+            u: 0.0,
+            t: 0.0,
+            folded: chain.milestones[0].folded().len() as u32,
+            op: None,
+            creases: Vec::new(),
+            faces: Vec::new(),
+        }];
         for d in done {
             let n0 = frames.len();
             let mut fs: Vec<Frame> = d.frames.into_iter().rev().collect();
@@ -1049,41 +1197,13 @@ impl FoldTrackJob {
             strain_p99.extend(d.strain_p99.into_iter().rev());
             // el último fotograma de la barra es el primero de la etapa más plegada: la figura
             end_raw = d.first_raw;
-            last_of.push(frames.len() - 1);
+            ms.push(track_milestone(chain, d.i, d.lo, (frames.len() - 1) as u32));
             stage_units.push(d.units);
             strain = strain.max(d.strain);
         }
         run.stage_units = stage_units;
         run.strain_motion = strain;
         run.seam_max = seam_max;
-        // hitos: el 0 es el papel (fotograma 0); el k, el último fotograma de la etapa k − 1
-        let n = chain.milestones.len();
-        let mut ms = Vec::with_capacity(n);
-        for k in 0..n {
-            let m = &chain.milestones[k];
-            let (op, creases, faces) = if k == 0 {
-                (None, Vec::new(), Vec::new())
-            } else {
-                match &chain.milestones[k - 1].op {
-                    Some(o) => (
-                        Some(o.kind),
-                        o.creases.iter().map(|&c| c as u32).collect(),
-                        o.faces.iter().map(|&f| f as u32).collect(),
-                    ),
-                    None => (None, Vec::new(), Vec::new()),
-                }
-            };
-            ms.push(TrackMilestone {
-                index: k as u32,
-                frame: if k == 0 { 0 } else { last_of[k - 1] as u32 },
-                u: 0.0,
-                t: 0.0,
-                folded: m.folded().len() as u32,
-                op,
-                creases,
-                faces,
-            });
-        }
         run.milestones = ms;
         let flat: Vec<V3> = common.paper.iter().map(|p| V3::new(p.x, p.y, 0.0)).collect();
         let rms = measure::rms_aligned(&frames[0].x, &flat);
@@ -1128,8 +1248,11 @@ impl FoldTrackJob {
         // la etapa que no salió: la más plegada de las que siguen en curso
         let i =
             run.jobs.iter().filter(|j| !j.finished()).map(|j| j.i).max().or(run.top()).unwrap_or(0);
-        let chain_op =
-            run.chain.as_ref().and_then(|c| c.milestones.get(i)).and_then(|m| m.op.clone());
+        let chain_op = run
+            .chain
+            .as_ref()
+            .filter(|c| i + 1 < c.milestones.len())
+            .and_then(|c| stage_op(c, i, run.lo_of(i)));
         let (kind, creases, faces) = match chain_op {
             Some(o) => (
                 Some(o.kind),
@@ -1194,34 +1317,20 @@ impl FoldTrackJob {
         let track = match common {
             Some(common) if !done.is_empty() => {
                 let mut frames: Vec<Frame> = Vec::new();
-                let mut last_of: Vec<usize> = Vec::new();
+                // los hitos que la pista parcial recorre: el primero (el de la etapa que no
+                // salió) es su primer fotograma; luego, el hito al que llega cada etapa
+                let mut ms: Vec<TrackMilestone> = Vec::new();
+                if let Some(chain) = run.chain.as_ref() {
+                    ms.push(track_milestone(chain, i, run.lo_of(i), 0));
+                }
                 for d in done {
                     frames.extend(d.frames.into_iter().rev());
-                    last_of.push(frames.len() - 1);
+                    if let Some(chain) = run.chain.as_ref() {
+                        ms.push(track_milestone(chain, d.i, d.lo, (frames.len() - 1) as u32));
+                    }
                 }
                 metrics.t_reached = frames[0].t as f32;
-                // los hitos que la pista parcial recorre: el primero es su primer fotograma
-                if let Some(chain) = run.chain.as_ref() {
-                    metrics.milestones = (i + 1..chain.milestones.len())
-                        .map(|k| {
-                            let op = chain.milestones[k - 1].op.as_ref();
-                            TrackMilestone {
-                                index: k as u32,
-                                frame: if k == i + 1 { 0 } else { last_of[k - i - 2] as u32 },
-                                u: 0.0,
-                                t: 0.0,
-                                folded: chain.milestones[k].folded().len() as u32,
-                                op: op.map(|o| o.kind),
-                                creases: op
-                                    .map(|o| o.creases.iter().map(|&c| c as u32).collect())
-                                    .unwrap_or_default(),
-                                faces: op
-                                    .map(|o| o.faces.iter().map(|&f| f as u32).collect())
-                                    .unwrap_or_default(),
-                            }
-                        })
-                        .collect();
-                }
+                metrics.milestones = ms;
                 // el `t_reached` de un tope agotado es donde EMPIEZA la pista parcial
                 let limit = match limit {
                     TrackLimit::BudgetExhausted { .. } => {
@@ -1253,5 +1362,23 @@ impl FoldTrackJob {
             }
             _ => self.finish(track),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fused_lo;
+
+    /// MEDIDO en el waterbomb 5 forzado a etapas: la etapa 29 se fusionó hasta el hito 27; luego la
+    /// 30 se fusionó «con la siguiente» (hasta el 28) y dejó sin cubrir el tramo 27 → 28: salto de
+    /// 0,2·D en la pista. La fusión debe arrastrar hasta el arranque de la etapa que engulle.
+    #[test]
+    fn la_fusion_arrastra_el_arranque_de_la_etapa_que_engulle() {
+        // etapas (i, lo): 26 normal, 28 ya fusionada hasta 27, 29 la que se rescata
+        let spans = [(26, 26), (28, 27), (29, 29)];
+        assert_eq!(fused_lo(28, 29, &spans), 27);
+        // sin etapas fusionadas dentro, la propuesta vale
+        assert_eq!(fused_lo(28, 29, &[(27, 27), (28, 28), (29, 29)]), 28);
+        assert_eq!(fused_lo(0, 29, &spans), 0);
     }
 }

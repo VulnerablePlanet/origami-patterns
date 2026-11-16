@@ -46,7 +46,9 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 /// * 8: el traspaso y el estirado de cada etapa se miden en su marco propio, al terminarla.
 /// * 9: la figura y la pista se calculan sobre la numeración CANÓNICA (geométrica) del patrón y
 ///   sus índices se traducen a los del documento: la misma pista con cualquier numeración.
-pub const GENERATOR_VERSION: u32 = 9;
+/// * 10: una etapa que no llega a su hito se fusiona con las menos plegadas (pistas que antes
+///   eran parciales salen completas).
+pub const GENERATOR_VERSION: u32 = 10;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
