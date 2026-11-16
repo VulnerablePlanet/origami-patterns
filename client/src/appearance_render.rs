@@ -24,6 +24,7 @@ use crate::appearance::{
 };
 use crate::editor_ui::EditorModeRes;
 use crate::final_figure::FinalFigureRes;
+use crate::layer_shading::{density_colors_into, DensityLut};
 use crate::track_systems::TrackCache;
 
 /// Marca de las dos entidades de lado del papel animado.
@@ -113,7 +114,8 @@ pub fn apply_paper_texture(
 pub struct AppearanceStatus {
     /// Máximo de capas por región de la figura mostrada (`None` si no hay figura a la vista).
     pub max_layers: Option<u32>,
-    /// Máximo real de capas que usa «Capas por color» (`None` = no se está pintando).
+    /// Máximo real de capas del papel de la pista en «Capas por color» y «Densidad de capas»
+    /// (`None` = no se está pintando).
     pub layer_color_max: Option<u32>,
     /// La opacidad (bits de f32) ya aplicada a los materiales; `None` = ninguna todavía.
     opacity_applied: Option<u32>,
@@ -122,6 +124,10 @@ pub struct AppearanceStatus {
     /// Lo que se pintó en el papel: modo y ajustes, y (abajo) las posiciones y normales con que se
     /// pintó y los colores resultantes. Son búferes que se REUSAN: recolorear no reserva memoria.
     paper_key: Option<(ViewMode, RenderAppearance)>,
+    /// Bits de la barra con que se pintó la densidad (0 en los demás modos).
+    paper_bar: u64,
+    /// Tabla de color de la densidad y el color base con que se hizo.
+    density_lut: Option<([u8; 3], DensityLut)>,
     paper_positions: Vec<[f32; 3]>,
     paper_normals: Vec<[f32; 3]>,
     paper_colors_toward: Vec<[f32; 4]>,
@@ -232,13 +238,16 @@ pub fn sync_paper_appearance(
         }
         return;
     }
-    // La capa de cada triángulo (solo «Capas por color»): dato de la pista, calculado una vez.
-    let layers = (mode == ViewMode::LayerColor
-        && figure.drives
-        && cache.hash == figure.current_hash
-        && !cache.layers.per_triangle.is_empty())
-    .then_some((cache.layers.per_triangle.as_slice(), cache.layers.max));
-    let layer_max = layers.map(|(_, max)| max);
+    // Los datos de capas de la pista, calculados una vez (`TrackCache`): solo valen si la pista
+    // gobierna y la caché es del patrón de ahora.
+    let track_ready =
+        figure.drives && cache.hash == figure.current_hash && !cache.layers.per_triangle.is_empty();
+    // La capa de cada triángulo (solo «Capas por color»).
+    let layers = (mode == ViewMode::LayerColor && track_ready)
+        .then_some((cache.layers.per_triangle.as_slice(), cache.layers.max));
+    let density = mode == ViewMode::LayerDensity;
+    let layer_max =
+        if density { track_ready.then_some(cache.layers.max) } else { layers.map(|(_, max)| max) };
     if status.layer_color_max != layer_max {
         status.layer_color_max = layer_max;
     }
@@ -252,34 +261,65 @@ pub fn sync_paper_appearance(
     else {
         return;
     };
-    // Sin copiar nada: solo se compara. Parado, esto es una comparación de memoria y ya.
-    if status.paper_key.as_ref().is_some_and(|(m, a)| *m == mode && *a == *appearance)
-        && status.paper_positions == *positions
+    // La barra solo entra en la huella de la densidad (la política de fotogramas intermedios
+    // depende de ella). Sin copiar nada: solo se compara. Parado, esto es una comparación de
+    // memoria y ya.
+    let bar_bits = if density { figure.bar.to_bits() } else { 0 };
+    let same_geometry = status.paper_key.is_some() && status.paper_positions == *positions;
+    if same_geometry
+        && status.paper_key.as_ref().is_some_and(|(m, a)| *m == mode && *a == *appearance)
+        && status.paper_bar == bar_bits
     {
         return;
     }
     let st = &mut *status;
-    st.paper_positions.clone_from(positions);
-    st.paper_normals.clone_from(normals);
-    paper_side_colors_into(
-        &mut st.paper_colors_toward,
-        &mut st.paper_colors_away,
-        &st.paper_normals,
-        &appearance,
-        mode,
-        layers,
-    );
+    // Cambiar solo el color (o la barra con la pista quieta) recolorea: la geometría ya está.
+    if !same_geometry {
+        st.paper_positions.clone_from(positions);
+        st.paper_normals.clone_from(normals);
+    }
+    if density {
+        let counts = if track_ready { cache.layers.counts.as_slice() } else { &[] };
+        density_colors_into(
+            &mut st.paper_colors_toward,
+            &mut st.paper_colors_away,
+            &st.paper_normals,
+            density_lut(&mut st.density_lut, appearance.layer_base),
+            counts,
+            figure.bar,
+        );
+    } else {
+        paper_side_colors_into(
+            &mut st.paper_colors_toward,
+            &mut st.paper_colors_away,
+            &st.paper_normals,
+            &appearance,
+            mode,
+            layers,
+        );
+    }
     st.paper_key = Some((mode, appearance.clone()));
+    st.paper_bar = bar_bits;
     for (handle, colors) in
         handles.paper.iter().zip([&st.paper_colors_toward, &st.paper_colors_away])
     {
         if let Some(mesh) = meshes.get_mut(handle) {
-            set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &st.paper_positions);
-            set_float3(mesh, Mesh::ATTRIBUTE_NORMAL, &st.paper_normals);
+            if !same_geometry {
+                set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &st.paper_positions);
+                set_float3(mesh, Mesh::ATTRIBUTE_NORMAL, &st.paper_normals);
+                set_sequential_indices(mesh, st.paper_positions.len());
+            }
             set_float4(mesh, Mesh::ATTRIBUTE_COLOR, colors);
-            set_sequential_indices(mesh, st.paper_positions.len());
         }
     }
+}
+
+/// La tabla de color de la densidad para `base`: se rehace solo si el color cambió.
+fn density_lut(slot: &mut Option<([u8; 3], DensityLut)>, base: [u8; 3]) -> &DensityLut {
+    if slot.as_ref().is_some_and(|(b, _)| *b != base) {
+        *slot = None;
+    }
+    &slot.get_or_insert_with(|| (base, DensityLut::new(base))).1
 }
 
 /// Pinta la FIGURA FINAL en los modos propios y publica su máximo real de capas.
@@ -460,7 +500,7 @@ mod tests {
         world.insert_resource(figure);
         world.insert_resource(TrackCache {
             hash: Some(7),
-            layers: TrackLayers { per_triangle: vec![3], max: 4 },
+            layers: TrackLayers { per_triangle: vec![3], counts: vec![4], max: 4 },
             ..Default::default()
         });
 
@@ -478,6 +518,103 @@ mod tests {
 
         // Sin la pista al mando el modo cae a natural: no se pinta y no se publica máximo.
         world.resource_mut::<FinalFigureRes>().layers = LayerSupport::NeedsCompleteFold;
+        world.run_system_once(sync_paper_appearance).unwrap();
+        assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None);
+    }
+
+    /// GARANTIZA, con el sistema real: «Densidad de capas» pinta el papel de la pista MIENTRAS se
+    /// mueve la barra (no solo al final): el tono sube de 1 capa (barra en 0) a la cuenta final
+    /// de la región (barra en 1) con la política documentada, publica el máximo real, y cambiar
+    /// el color base RECOLOREA sin reescribir las posiciones (la geometría no se reconstruye).
+    #[test]
+    fn layer_density_paints_the_track_paper_in_motion_and_a_new_color_only_recolors() {
+        use crate::appearance::LayerSupport;
+        use crate::layer_shading::{density_face_colors, shown_layers, DensityLut};
+        use crate::track_layers::TrackLayers;
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut paper_mesh = empty_mesh();
+        paper_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        );
+        paper_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        let paper = PaperMesh(meshes.add(paper_mesh));
+        let handles = AppearanceMeshes {
+            paper: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+            figure: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+        };
+        let sides = handles.paper.clone();
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(handles);
+        world.insert_resource(AppearanceStatus::default());
+        world.insert_resource(crate::editor_ui::EditorModeRes(false));
+        world.insert_resource(RenderAppearance {
+            mode: ViewMode::LayerDensity,
+            ..RenderAppearance::default()
+        });
+        let mut figure = FinalFigureRes::default();
+        figure.drives = true;
+        figure.current_hash = Some(7);
+        figure.layers = LayerSupport::NeedsBarAtEnd;
+        figure.bar = 0.5;
+        world.insert_resource(figure);
+        world.insert_resource(TrackCache {
+            hash: Some(7),
+            layers: TrackLayers { per_triangle: vec![3], counts: vec![4], max: 4 },
+            ..Default::default()
+        });
+        let first_color = |w: &World| match w
+            .resource::<Assets<Mesh>>()
+            .get(&sides[0])
+            .and_then(|m| m.attribute(Mesh::ATTRIBUTE_COLOR))
+        {
+            Some(VertexAttributeValues::Float32x4(v)) => v.first().copied(),
+            _ => None,
+        };
+        let first_position = |w: &World| match w
+            .resource::<Assets<Mesh>>()
+            .get(&sides[0])
+            .and_then(|m| m.attribute(Mesh::ATTRIBUTE_POSITION))
+        {
+            Some(VertexAttributeValues::Float32x3(v)) => v.first().copied(),
+            _ => None,
+        };
+        let expected = |app: &RenderAppearance, bar: f64| {
+            density_face_colors(&DensityLut::new(app.layer_base), shown_layers(4, bar), Vec3::Y)[0]
+        };
+
+        world.run_system_once(sync_paper_appearance).unwrap();
+        let app = world.resource::<RenderAppearance>().clone();
+        assert_eq!(first_color(&world), Some(expected(&app, 0.5)), "a medias: 2,5 capas");
+        assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, Some(4));
+
+        // Mover la barra recolorea (aunque las posiciones fueran las mismas).
+        world.resource_mut::<FinalFigureRes>().bar = 0.0;
+        world.run_system_once(sync_paper_appearance).unwrap();
+        assert_eq!(first_color(&world), Some(expected(&app, 0.0)), "barra en 0: 1 capa");
+
+        // Otro color base: cambian los colores y NO se reescriben las posiciones.
+        world.resource_mut::<FinalFigureRes>().bar = 1.0;
+        world.run_system_once(sync_paper_appearance).unwrap();
+        let before = first_color(&world);
+        // Un centinela en la posición del lado: si el cambio de color reescribiera la geometría,
+        // lo borraría.
+        {
+            let mut meshes = world.resource_mut::<Assets<Mesh>>();
+            let mesh = meshes.get_mut(&sides[0]).unwrap();
+            set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &[[9.0, 9.0, 9.0]; 3]);
+        }
+        world.resource_mut::<RenderAppearance>().layer_base = [0xD0, 0x30, 0x30];
+        world.run_system_once(sync_paper_appearance).unwrap();
+        let app = world.resource::<RenderAppearance>().clone();
+        assert_eq!(first_color(&world), Some(expected(&app, 1.0)));
+        assert_ne!(first_color(&world), before, "el color cambió");
+        assert_eq!(first_position(&world), Some([9.0, 9.0, 9.0]), "la geometría no se toca");
+
+        // Con la figura final a la vista (barra al 100 %) el papel de la pista no pinta.
+        world.resource_mut::<FinalFigureRes>().displayed = true;
         world.run_system_once(sync_paper_appearance).unwrap();
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None);
     }

@@ -29,6 +29,10 @@ use engine::fold_track::FoldTrack;
 pub struct TrackLayers {
     /// Capa (1 = la de más abajo de su región) de cada triángulo de la pista; 0 = sin dato.
     pub per_triangle: Vec<u32>,
+    /// Capas de la región de cada triángulo de la pista (la pila de caras sobre esos puntos en la
+    /// figura final, el dato de la celda del overlay); 0 = sin dato. Es la cuenta que usa
+    /// «Densidad de capas»; no depende de qué sea «abajo» en pantalla.
+    pub counts: Vec<u32>,
     /// El mayor número de capas de una región.
     pub max: u32,
 }
@@ -112,8 +116,8 @@ pub fn track_layers(track: &FoldTrack, pose: &TrackPose, mesh: &FigureMesh) -> T
             by_face.entry(tri[0]).or_default().push((i, c));
         }
     }
-    let per_triangle = if track.frame_count() == 0 {
-        vec![0; track.triangles.len()]
+    let (per_triangle, counts): (Vec<u32>, Vec<u32>) = if track.frame_count() == 0 {
+        (vec![0; track.triangles.len()], vec![0; track.triangles.len()])
     } else {
         // El último fotograma de la pista ES la figura: sus x, y están en el plano plegado.
         let last = track.frame(track.frame_count() - 1);
@@ -126,7 +130,7 @@ pub fn track_layers(track: &FoldTrack, pose: &TrackPose, mesh: &FigureMesh) -> T
                     |i: u32| [f64::from(last[3 * i as usize]), f64::from(last[3 * i as usize + 1])];
                 let (a, b, c) = (at(tri[0]), at(tri[1]), at(tri[2]));
                 let centroid = [(a[0] + b[0] + c[0]) / 3.0, (a[1] + b[1] + c[1]) / 3.0];
-                let Some(candidates) = by_face.get(face) else { return 0 };
+                let Some(candidates) = by_face.get(face) else { return (0, 0) };
                 let hit = candidates.iter().find(|(_, c)| contains(c, centroid)).or_else(|| {
                     // Fuera por redondeo: el más cercano de la cara.
                     let dist = |c: &[[f64; 2]; 3]| {
@@ -138,17 +142,13 @@ pub fn track_layers(track: &FoldTrack, pose: &TrackPose, mesh: &FigureMesh) -> T
                     };
                     candidates.iter().min_by(|x, y| dist(&x.1).total_cmp(&dist(&y.1)))
                 });
-                let Some(&(i, _)) = hit else { return 0 };
+                let Some(&(i, _)) = hit else { return (0, 0) };
                 let (rank, count) = ranks[i];
-                if top_is_high_k {
-                    rank
-                } else {
-                    count + 1 - rank
-                }
+                (if top_is_high_k { rank } else { count + 1 - rank }, count)
             })
-            .collect()
+            .unzip()
     };
-    TrackLayers { per_triangle, max }
+    TrackLayers { per_triangle, counts, max }
 }
 
 #[cfg(test)]
@@ -236,7 +236,28 @@ pub(crate) mod tests {
             assert_eq!(layers.max, mesh.stats.max_stack, "max_stack del motor");
             assert!(layers.max >= 2);
             assert!(layers.per_triangle.iter().all(|&l| l <= layers.max));
+            // La cuenta de la región de cada triángulo (la que usa «Densidad de capas»): una por
+            // triángulo, nunca por debajo de su capa ni por encima del máximo, y el máximo sale.
+            assert_eq!(layers.counts.len(), track.triangles.len());
+            assert!(layers.counts.iter().all(|&c| (1..=layers.max).contains(&c)));
+            assert_eq!(layers.counts.iter().copied().max(), Some(layers.max));
+            for (rank, count) in layers.per_triangle.iter().zip(&layers.counts) {
+                assert!(rank <= count, "capa {rank} de una región de {count}");
+            }
         }
+    }
+
+    /// GARANTIZA: sin fotogramas (pista vacía) no hay cuenta de ningún triángulo: ceros, que la
+    /// densidad trata como 1 capa en vez de inventar.
+    #[test]
+    fn a_track_without_frames_has_no_counts() {
+        let (mesh, mut track) = real(generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap());
+        let pose = TrackPose::of(&track).unwrap();
+        track.frames.clear();
+        track.fold_t.clear();
+        track.arc.clear();
+        let layers = track_layers(&track, &pose, &mesh);
+        assert_eq!(layers.counts, vec![0; track.triangles.len()]);
     }
 
     /// GARANTIZA (el sentido «abajo»): en la figura TAL COMO SE VE, de dos triángulos apilados

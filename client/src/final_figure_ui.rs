@@ -193,10 +193,12 @@ pub fn fold_panel(
             // Se edita una COPIA y solo se escribe si algo cambió: así el recurso no se marca
             // como modificado cada fotograma.
             let mut edited = appearance.clone();
-            let max_layers = if edited.mode == ViewMode::LayerColor {
-                status.layer_color_max
-            } else {
-                status.max_layers
+            // Los modos que pintan el papel de la pista publican su máximo aparte; con la figura
+            // final a la vista (la densidad al 100 %) vale el de la figura.
+            let max_layers = match edited.mode {
+                ViewMode::LayerColor => status.layer_color_max,
+                ViewMode::LayerDensity => status.layer_color_max.or(status.max_layers),
+                _ => status.max_layers,
             };
             appearance_section(ui, &mut edited, figure.layers, max_layers);
             if edited != *appearance {
@@ -240,6 +242,28 @@ fn appearance_section(
 ) {
     egui::CollapsingHeader::new("Aspecto del papel").default_open(false).show(ui, |ui| {
         ui.weak("Solo cambia cómo se ve; no modifica el patrón ni se guarda en el archivo.");
+        // El interruptor del sombreado por capas (es el modo «Densidad de capas»): apagado
+        // devuelve el modo de antes. Encendido siempre se puede apagar, aunque ahora no se vea.
+        let shading_reason = RenderAppearance::unavailable_reason(ViewMode::LayerDensity, support);
+        let mut shading = appearance.layer_shading();
+        let switch = ui.add_enabled(
+            shading_reason.is_none() || shading,
+            egui::Checkbox::new(&mut shading, "Sombrear por capas"),
+        );
+        if switch.changed() {
+            appearance.set_layer_shading(shading);
+        }
+        match shading_reason {
+            Some(reason) => {
+                switch.on_disabled_hover_text(reason);
+            }
+            None => {
+                switch.on_hover_text(
+                    "Tono por número de capas de papel: más capas, más oscuro, con el color que \
+                     elijas. Se ve también mientras mueves la barra.",
+                );
+            }
+        }
         for mode in ViewMode::ALL {
             let reason = RenderAppearance::unavailable_reason(mode, support);
             let response = ui.add_enabled(
@@ -286,7 +310,36 @@ fn appearance_section(
                         .text("Opacidad por capa"),
                 );
             }
-            ViewMode::LayerDensity | ViewMode::LayerColor | ViewMode::Natural => {}
+            ViewMode::LayerDensity => {
+                ui.horizontal(|ui| {
+                    ui.label("Color del papel");
+                    ui.color_edit_button_srgb(&mut appearance.layer_base);
+                });
+                // La paleta que sale de ese color, con el número de capas de cada nivel.
+                ui.horizontal(|ui| {
+                    let last = crate::layer_shading::LEVELS;
+                    let palette = crate::layer_shading::layer_palette(appearance.layer_base);
+                    for (i, color) in palette.into_iter().enumerate() {
+                        swatch(ui, color);
+                        let n = i + 1;
+                        let label = if n == last { format!("{n}+") } else { n.to_string() };
+                        ui.small(label).on_hover_text(if n == last {
+                            format!("{n} o más capas")
+                        } else if n == 1 {
+                            "1 capa".to_owned()
+                        } else {
+                            format!("{n} capas")
+                        });
+                    }
+                });
+                ui.weak(
+                    "Exacto: papel plano (1 capa) y figura final (cuenta real de cada zona). \
+                     Mientras se pliega es una APROXIMACIÓN visual: cada zona oscurece de 1 capa \
+                     a su cuenta final con la barra; el motor solo certifica el apilado en los \
+                     estados planos.",
+                );
+            }
+            ViewMode::LayerColor | ViewMode::Natural => {}
         }
         if mode != ViewMode::Natural && ui.small_button("Valores iniciales").clicked() {
             // La opacidad es de toda la vista, no del modo: se conserva.

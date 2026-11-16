@@ -117,8 +117,9 @@ impl ViewMode {
                  orden de apilado que calculó el motor, no un tono ni un conteo."
             }
             ViewMode::LayerDensity => {
-                "Color por número de capas de papel en cada región. Indica cuántas capas hay, no \
-                 cuál está encima."
+                "Tono por número de capas de papel en cada región (más capas, más oscuro), con el \
+                 color que elijas. Indica cuántas capas hay, no cuál está encima. Exacto con el \
+                 papel plano y con la figura final; mientras se pliega es una aproximación."
             }
             ViewMode::LayerAlpha => {
                 "Gris que resulta de apilar n capas translúcidas sobre blanco. Indica cuántas \
@@ -189,6 +190,13 @@ pub struct RenderAppearance {
     pub ambient: f32,
     pub diffuse: f32,
     pub alpha_per_layer: f32,
+    /// Color base de «Densidad de capas»: de él salen el tono y la intensidad de la paleta de 5
+    /// niveles (ver [`crate::layer_shading`]).
+    pub layer_base: [u8; 3],
+    /// El modo que había antes de encender «Sombrear por capas» (para devolverlo al apagarlo). Se
+    /// maneja con [`RenderAppearance::set_layer_shading`]; es `pub` solo para poder construir el
+    /// recurso con `..Default::default()`.
+    pub shading_return: ViewMode,
 }
 
 impl Default for RenderAppearance {
@@ -203,6 +211,8 @@ impl Default for RenderAppearance {
             ambient: AMBIENT,
             diffuse: DIFFUSE,
             alpha_per_layer: ALPHA_PER_LAYER,
+            layer_base: crate::layer_shading::DEFAULT_BASE,
+            shading_return: ViewMode::Natural,
         }
     }
 }
@@ -221,15 +231,38 @@ pub enum LayerSupport {
 }
 
 impl RenderAppearance {
+    /// ¿Está encendido «Sombrear por capas» (el modo «Densidad de capas»)?
+    pub fn layer_shading(&self) -> bool {
+        self.mode == ViewMode::LayerDensity
+    }
+
+    /// El interruptor «Sombrear por capas»: encenderlo elige «Densidad de capas» y recuerda el
+    /// modo anterior; apagarlo lo devuelve (o el natural si no había otro).
+    pub fn set_layer_shading(&mut self, on: bool) {
+        match (on, self.layer_shading()) {
+            (true, false) => {
+                self.shading_return = self.mode;
+                self.mode = ViewMode::LayerDensity;
+            }
+            (false, true) => self.mode = self.shading_return,
+            _ => {}
+        }
+    }
+
     /// Por qué `mode` no se puede usar ahora (`None` = disponible).
     pub fn unavailable_reason(mode: ViewMode, support: LayerSupport) -> Option<&'static str> {
-        // «Capas por color» pinta el papel de la pista en todo el recorrido (cada cara con el
-        // color de su capa FINAL): solo pide que la pista gobierne, no la barra al 100 %.
-        if mode == ViewMode::LayerColor {
-            return (support == LayerSupport::NeedsCompleteFold).then_some(
+        // «Capas por color» y «Densidad de capas» pintan el papel de la pista en todo el recorrido
+        // (la primera con la capa FINAL de cada cara, la segunda con la política de
+        // [`crate::layer_shading`]): solo piden que la pista gobierne, no la barra al 100 %.
+        if matches!(mode, ViewMode::LayerColor | ViewMode::LayerDensity) {
+            let why = if mode == ViewMode::LayerColor {
                 "Necesita el plegado completo del patrón, que ahora no está disponible: de él \
-                 sale qué capa es cada cara.",
-            );
+                 sale qué capa es cada cara."
+            } else {
+                "Necesita el plegado completo del patrón, que ahora no está disponible: de él \
+                 sale cuántas capas hay en cada región."
+            };
+            return (support == LayerSupport::NeedsCompleteFold).then_some(why);
         }
         if !mode.needs_figure() {
             return None;
@@ -270,17 +303,6 @@ pub fn gray_for_layers(layers: u32, alpha: f32) -> u8 {
     let a = f64::from(alpha.clamp(0.0, 1.0));
     let n = i32::try_from(layers).unwrap_or(i32::MAX);
     (255.0 * (1.0 - a).powi(n)).round() as u8
-}
-
-/// Escala secuencial de la densidad: 1 capa = claro, `max` capas = oscuro (luminancia siempre
-/// decreciente). `layers` se acota a [1, max].
-pub fn density_color(layers: u32, max: u32) -> [u8; 3] {
-    const STOPS: [[f32; 3]; 3] = [[255.0, 242.0, 178.0], [228.0, 87.0, 46.0], [46.0, 26.0, 71.0]];
-    let t = if max <= 1 { 0.0 } else { (layers.clamp(1, max) - 1) as f32 / (max - 1) as f32 };
-    let (a, b, u) =
-        if t < 0.5 { (STOPS[0], STOPS[1], t * 2.0) } else { (STOPS[1], STOPS[2], (t - 0.5) * 2.0) };
-    let mix = |i: usize| (a[i] + (b[i] - a[i]) * u).round() as u8;
-    [mix(0), mix(1), mix(2)]
 }
 
 /// Cuántos colores distintos tiene la paleta de capas.
@@ -399,15 +421,38 @@ pub fn face_colors(
             let c = vertex_color(layer_color(layers, max_layers), 1.0);
             [c, c]
         }
+        // Poco habitual (los sistemas pintan la densidad con una tabla ya hecha): aquí se hace la
+        // tabla para este color y se consulta.
         ViewMode::LayerDensity => {
-            let c = vertex_color(density_color(layers, max_layers), 1.0);
-            [c, c]
+            let lut = crate::layer_shading::DensityLut::new(app.layer_base);
+            crate::layer_shading::density_face_colors(&lut, layers as f32, normal)
         }
         ViewMode::LayerAlpha => {
             let g = gray_for_layers(layers, app.alpha_per_layer);
             let c = vertex_color([g, g, g], 1.0);
             [c, c]
         }
+    }
+}
+
+/// La tabla de color de «Densidad de capas» (solo en ese modo): se hace UNA vez por pasada.
+fn density_lut(app: &RenderAppearance, mode: ViewMode) -> Option<crate::layer_shading::DensityLut> {
+    (mode == ViewMode::LayerDensity).then(|| crate::layer_shading::DensityLut::new(app.layer_base))
+}
+
+/// [`face_colors`], consultando la tabla ya hecha en la densidad en vez de rehacerla por cara.
+fn colors_of(
+    app: &RenderAppearance,
+    lut: Option<&crate::layer_shading::DensityLut>,
+    mode: ViewMode,
+    normal: Vec3,
+    flipped: bool,
+    layers: u32,
+    max_layers: u32,
+) -> [[f32; 4]; 2] {
+    match lut {
+        Some(lut) => crate::layer_shading::density_face_colors(lut, layers as f32, normal),
+        None => face_colors(app, mode, normal, flipped, layers, max_layers),
     }
 }
 
@@ -469,13 +514,15 @@ pub fn paper_side_colors_into(
     away.clear();
     toward.reserve(normals.len());
     away.reserve(normals.len());
+    let lut = density_lut(app, mode);
     for (tri, n) in normals.chunks_exact(3).enumerate() {
         let normal = Vec3::from(n[0]);
         let (layer, max) = match layers {
             Some((per_triangle, max)) => (per_triangle.get(tri).copied().unwrap_or(0), max),
             None => (if mode == ViewMode::LayerColor { 0 } else { 1 }, 1),
         };
-        let [color_toward, color_away] = face_colors(app, mode, normal, false, layer, max);
+        let [color_toward, color_away] =
+            colors_of(app, lut.as_ref(), mode, normal, false, layer, max);
         for _ in 0..3 {
             toward.push(color_toward);
             away.push(color_away);
@@ -532,6 +579,7 @@ pub fn figure_side_buffers(
     let counts = layer_counts(mesh);
     let max_layers = counts.iter().copied().max().unwrap_or(1);
     let mut out = SideBuffers::default();
+    let lut = density_lut(app, mode);
     for (tri, &layers) in mesh.triangles.iter().zip(&counts) {
         let corners = [tri[1], tri[2], tri[3]];
         let Some(p) =
@@ -541,7 +589,8 @@ pub fn figure_side_buffers(
         };
         let normal = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
         let flipped = mesh.face_flipped.get(tri[0] as usize).copied().unwrap_or(false);
-        let [toward, away] = face_colors(app, mode, normal, flipped, layers, max_layers);
+        let [toward, away] =
+            colors_of(app, lut.as_ref(), mode, normal, flipped, layers, max_layers);
         for pos in &p {
             out.indices.push(out.positions.len() as u32);
             out.positions.push(pos.to_array());
@@ -601,14 +650,17 @@ pub fn legend(app: &RenderAppearance, mode: ViewMode, max_layers: Option<u32>) -
         ViewMode::LayerColor => max_layers.map_or_else(Vec::new, layer_legend),
         ViewMode::LayerDensity => {
             let Some(max) = max_layers else { return Vec::new() };
-            let steps: Vec<u32> = if max <= 8 {
-                (1..=max).collect()
-            } else {
-                let mut v: Vec<u32> = (0..8).map(|i| 1 + (max - 1) * i / 7).collect();
-                v.dedup();
-                v
-            };
-            steps.into_iter().map(|n| entry(density_color(n, max), layers_label(n))).collect()
+            let palette = crate::layer_shading::layer_palette(app.layer_base);
+            (1..=max.min(palette.len() as u32))
+                .map(|n| {
+                    let label = if n as usize == palette.len() && max > n {
+                        format!("{n} o más capas")
+                    } else {
+                        layers_label(n)
+                    };
+                    entry(palette[n as usize - 1], label)
+                })
+                .collect()
         }
         ViewMode::LayerAlpha => {
             let Some(max) = max_layers else { return Vec::new() };
@@ -719,22 +771,62 @@ mod tests {
         assert_eq!(gray_for_layers(2, 7.0), 0, "alfa fuera de rango se acota");
     }
 
-    /// GARANTIZA: la escala de densidad es monótona (más capas = más oscuro) y llega a sus
-    /// extremos; con un solo nivel no divide por cero.
+    /// GARANTIZA: «Densidad de capas» se pinta con la paleta del color base ELEGIDO (otro color =
+    /// otros tonos), con el nivel que corresponde a las capas reales de la región, y el color
+    /// por defecto es el azul de la referencia.
     #[test]
-    fn density_scale_darkens_monotonically() {
-        let luma = |c: [u8; 3]| u32::from(c[0]) * 3 + u32::from(c[1]) * 6 + u32::from(c[2]);
-        let max = 9;
-        let mut last = u32::MAX;
-        for n in 1..=max {
-            let l = luma(density_color(n, max));
-            assert!(l < last, "n = {n}: la luminancia debe bajar");
-            last = l;
-        }
-        assert_eq!(density_color(1, max), [255, 242, 178]);
-        assert_eq!(density_color(max, max), [46, 26, 71]);
-        assert_eq!(density_color(1, 1), [255, 242, 178]);
-        assert_eq!(density_color(99, max), density_color(max, max), "se acota al máximo");
+    fn density_uses_the_palette_of_the_chosen_base_color() {
+        use crate::layer_shading::{density_face_colors, DensityLut, DEFAULT_BASE};
+        assert_eq!(RenderAppearance::default().layer_base, DEFAULT_BASE);
+        let red = RenderAppearance { layer_base: [0xD0, 0x30, 0x30], ..Default::default() };
+        let d = face_colors(&red, ViewMode::LayerDensity, Vec3::Y, false, 3, 6);
+        assert_eq!(d, density_face_colors(&DensityLut::new(red.layer_base), 3.0, Vec3::Y));
+        let blue =
+            face_colors(&RenderAppearance::default(), ViewMode::LayerDensity, Vec3::Y, false, 3, 6);
+        assert_ne!(d[0], blue[0], "otro color base, otro tono");
+        let one = face_colors(&red, ViewMode::LayerDensity, Vec3::Y, false, 1, 6);
+        assert!(one[0][0] > d[0][0], "1 capa es más claro que 3");
+    }
+
+    /// GARANTIZA: el interruptor «Sombrear por capas» enciende «Densidad de capas», apagarlo
+    /// devuelve el modo que había antes (o el natural), y encenderlo dos veces no pierde ese modo.
+    #[test]
+    fn the_layer_shading_switch_remembers_the_previous_mode() {
+        let mut app = RenderAppearance { mode: ViewMode::FrontBack, ..Default::default() };
+        assert!(!app.layer_shading());
+        app.set_layer_shading(true);
+        assert!(app.layer_shading() && app.mode == ViewMode::LayerDensity);
+        app.set_layer_shading(true);
+        app.set_layer_shading(false);
+        assert_eq!(app.mode, ViewMode::FrontBack, "vuelve al modo de antes");
+        let mut app = RenderAppearance { mode: ViewMode::LayerDensity, ..Default::default() };
+        app.set_layer_shading(false);
+        assert_eq!(app.mode, ViewMode::Natural, "sin modo anterior: el natural");
+    }
+
+    /// GARANTIZA, sobre la figura final: cada región toma su tono de sus capas reales (1, 2 y 3
+    /// caras apiladas), de más claro a más oscuro, y el máximo es el real.
+    #[test]
+    fn figure_density_follows_the_real_stack_of_each_region() {
+        // Región {0,1,2}: 3 caras; región {1,3,2}: 2 caras; región {0,1,3}: 1 cara.
+        let m = stacked(
+            &[
+                (0, [0, 1, 2]),
+                (1, [0, 1, 2]),
+                (2, [0, 1, 2]),
+                (3, [1, 3, 2]),
+                (4, [1, 3, 2]),
+                (5, [0, 1, 3]),
+            ],
+            vec![false; 6],
+        );
+        let app = RenderAppearance::default();
+        let (b, max) = figure_side_buffers(&m, &pose(), &app, ViewMode::LayerDensity);
+        assert_eq!(max, 3);
+        let tone = |tri: usize| b.colors_toward[3 * tri][0];
+        assert_eq!(tone(0), tone(1));
+        assert_eq!(tone(3), tone(4));
+        assert!(tone(5) > tone(3) && tone(3) > tone(0), "1 capa > 2 capas > 3 capas en claridad");
     }
 
     /// GARANTIZA (C10): el color del lado depende de la orientación REAL: invertir la normal
@@ -772,9 +864,8 @@ mod tests {
     #[test]
     fn layer_modes_paint_both_sides_alike() {
         let app = RenderAppearance::default();
-        let d = face_colors(&app, ViewMode::LayerDensity, Vec3::Y, false, 3, 6);
-        assert_eq!(d[0], d[1]);
-        assert_eq!(d[0], lin(density_color(3, 6)));
+        let c = face_colors(&app, ViewMode::LayerColor, Vec3::Y, false, 3, 6);
+        assert_eq!(c[0], c[1]);
         let a = face_colors(&app, ViewMode::LayerAlpha, Vec3::Y, true, 3, 6);
         assert_eq!(a[0], a[1]);
         assert_eq!(a[0], lin([131, 131, 131]));
@@ -884,14 +975,16 @@ mod tests {
         let why = |s| RenderAppearance::unavailable_reason(ViewMode::LayerDensity, s);
         assert!(why(Available).is_none());
         assert!(why(NeedsCompleteFold).unwrap().contains("plegado completo"));
-        assert!(why(NeedsBarAtEnd).unwrap().contains("100 %"));
-        assert_ne!(why(NeedsCompleteFold), why(NeedsBarAtEnd), "dos motivos distintos");
+        assert!(why(NeedsBarAtEnd).is_none(), "la densidad se ve también con la barra a medias");
+        let alpha = |s| RenderAppearance::unavailable_reason(ViewMode::LayerAlpha, s);
+        assert!(alpha(NeedsBarAtEnd).unwrap().contains("100 %"));
+        assert_ne!(alpha(NeedsCompleteFold), alpha(NeedsBarAtEnd), "dos motivos distintos");
         for s in [Available, NeedsCompleteFold, NeedsBarAtEnd] {
             assert!(RenderAppearance::unavailable_reason(ViewMode::FrontBack, s).is_none());
             assert!(RenderAppearance::unavailable_reason(ViewMode::FaceOrientation, s).is_none());
         }
         assert_eq!(app.effective_mode(NeedsCompleteFold), ViewMode::Natural);
-        assert_eq!(app.effective_mode(NeedsBarAtEnd), ViewMode::Natural);
+        assert_eq!(app.effective_mode(NeedsBarAtEnd), ViewMode::LayerDensity);
         assert_eq!(app.effective_mode(Available), ViewMode::LayerDensity);
         assert_eq!(app.mode, ViewMode::LayerDensity, "la elección se conserva");
     }
@@ -908,13 +1001,15 @@ mod tests {
 
         assert!(legend(&app, ViewMode::LayerDensity, None).is_empty());
         let d = legend(&app, ViewMode::LayerDensity, Some(4));
+        let palette = crate::layer_shading::layer_palette(app.layer_base);
         assert_eq!(d.len(), 4);
         assert_eq!(d[0].label, "1 capa");
         assert_eq!(d[3].label, "4 capas");
-        assert_eq!(d[3].color, density_color(4, 4));
+        assert_eq!(d[3].color, palette[3], "los colores de la paleta, no otros");
         let big = legend(&app, ViewMode::LayerDensity, Some(40));
-        assert_eq!(big.len(), 8, "se cuantiza a 8 muestras");
-        assert_eq!(big.last().unwrap().label, "40 capas", "el máximo real siempre aparece");
+        assert_eq!(big.len(), 5, "la paleta tiene 5 niveles");
+        assert_eq!(big.last().unwrap().label, "5 o más capas", "el último agrupa el resto");
+        assert_eq!(big.last().unwrap().color, palette[4]);
 
         let a = legend(&app, ViewMode::LayerAlpha, Some(9));
         assert_eq!(a.len(), 6);
