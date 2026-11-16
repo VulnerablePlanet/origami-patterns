@@ -7,8 +7,8 @@
 use engine::box_pleating::{accordion_strip, pleat_clause, pleat_crossover, pleat_split};
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex, VertexId};
 use engine::flat_diagnosis::{
-    convexify, diagnose_flat, flat_frame, DiagnoseConfig, FlatIssue, FlatVerdict, HolonomyKind,
-    NotApplicableReason,
+    convexify, convexify_with_parents, diagnose_flat, flat_frame, DiagnoseConfig, FlatIssue,
+    FlatVerdict, HolonomyKind, NotApplicableReason,
 };
 use engine::fold_state::reflected_fold_frame;
 use engine::planar::{planarize, Segment, SegmentAssignment};
@@ -574,6 +574,37 @@ fn una_cara_no_convexa_se_convexifica_y_el_frame_es_valido() {
             assert!(cr >= -1e-12, "cara no convexa tras convexify: {:?}", face.vertices);
         }
     }
+}
+
+/// GARANTIZA: `convexify_with_parents` da el MISMO patrón que `convexify` y, por cada cara de
+/// salida, la cara de la que sale: una cara convexa se queda (una pieza) y las piezas de una cara
+/// partida van seguidas. Con esto la figura puede traducir sus índices de cara de vuelta al
+/// patrón de entrada (numeración canónica del protocolo de la figura).
+#[test]
+fn convexify_with_parents_dice_de_que_cara_sale_cada_pieza() {
+    // Un cuadrado (cara 0) pegado por la arista 1-2 a la L (cara 1, cóncava).
+    let mut cp = l_shape();
+    cp.vertices.push(vertex(3.0, 0.0, true));
+    cp.vertices.push(vertex(3.0, 1.0, true));
+    cp.creases[1].assignment = Valley;
+    for (a, b) in [(1, 6), (6, 7), (7, 2)] {
+        cp.creases.push(crease(a, b, Border));
+    }
+    let l = cp.faces.remove(0);
+    cp.faces = vec![Face { vertices: vec![1, 6, 7, 2] }, l];
+    let (convex, parents) = convexify_with_parents(&cp, cfg().rel_tolerance).expect("se parte");
+    let alone = convexify(&cp, cfg().rel_tolerance).unwrap();
+    assert_eq!(face_lists(&convex), face_lists(&alone));
+    assert_eq!(convex.creases.len(), alone.creases.len());
+    assert!(convex.faces.len() >= 3, "la L se parte");
+    assert_eq!(parents.len(), convex.faces.len());
+    assert_eq!(parents[0], 0, "el cuadrado se queda");
+    assert!(parents[1..].iter().all(|&p| p == 1), "{parents:?}");
+    assert_eq!(convex.faces[0].vertices, vec![1, 6, 7, 2]);
+    // Ya convexo: una pieza por cara, en su sitio.
+    let sq = book(&[], Valley);
+    let (_, same) = convexify_with_parents(&sq, cfg().rel_tolerance).unwrap();
+    assert_eq!(same, (0..sq.faces.len()).collect::<Vec<_>>());
 }
 
 /// Un «polígono» que se corta a sí mismo no se puede partir: NonConvexFace.

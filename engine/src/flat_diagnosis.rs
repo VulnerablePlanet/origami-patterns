@@ -608,21 +608,33 @@ fn split_polygon(cp: &CreasePattern, poly: &[VertexId]) -> Option<Split> {
 /// diagonales se añaden al FINAL de `creases`. `Err(NonConvexFace)` solo si una cara no
 /// se puede partir (no es un polígono simple); `Err(MalformedCp)` si el CP no es usable.
 pub fn convexify(cp: &CreasePattern, rel_tolerance: f64) -> Result<CreasePattern, FlatIssue> {
+    convexify_with_parents(cp, rel_tolerance).map(|(out, _)| out)
+}
+
+/// [`convexify`] y, por cada cara del resultado, la cara de `cp` de la que sale (las piezas de
+/// una cara partida van seguidas y en orden, así que la lista es no decreciente).
+pub fn convexify_with_parents(
+    cp: &CreasePattern,
+    rel_tolerance: f64,
+) -> Result<(CreasePattern, Vec<FaceId>), FlatIssue> {
     let _ = rel_tolerance; // la concavidad se decide por el seno de la esquina (REFLEX_SINE)
     if let Err(mut bad) = build_topology(cp) {
         return Err(bad.swap_remove(0));
     }
     let mut out = cp.clone();
     out.faces.clear();
+    let mut parents = Vec::with_capacity(cp.faces.len());
     for (fi, face) in cp.faces.iter().enumerate() {
         if face.vertices.len() < 4 || first_reflex(cp, &face.vertices).is_none() {
             out.faces.push(face.clone());
+            parents.push(fi);
             continue;
         }
         let (pieces, diagonals) =
             split_polygon(cp, &face.vertices).ok_or(FlatIssue::NonConvexFace { face: fi })?;
         for piece in pieces {
             out.faces.push(crate::cp::Face { vertices: piece });
+            parents.push(fi);
         }
         for (a, b) in diagonals {
             out.creases.push(crate::cp::Crease {
@@ -633,7 +645,7 @@ pub fn convexify(cp: &CreasePattern, rel_tolerance: f64) -> Result<CreasePattern
             });
         }
     }
-    Ok(out)
+    Ok((out, parents))
 }
 
 // ================================================================== diagnóstico
