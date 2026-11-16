@@ -43,10 +43,13 @@ fn corpus_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"))
 }
 
+/// Un segmento del papel: sus dos extremos.
+type Seg = ((f64, f64), (f64, f64));
+
 /// Un patrón hecho a mano: segmentos en un cuadrado de lado 1 cuya asignación M/V se BUSCA (la
 /// primera, en orden binario, que pasa Maekawa y da figura certificada). Así la base pliega plano
 /// de verdad sin depender de una asignación escrita a mano.
-fn handmade(segs: &[((f64, f64), (f64, f64))]) -> Option<CreasePattern> {
+fn handmade(segs: &[Seg]) -> Option<CreasePattern> {
     let k = segs.len();
     assert!(k <= 16, "demasiados segmentos para buscar la asignación");
     for mask in 0u32..(1 << k) {
