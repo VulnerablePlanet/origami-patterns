@@ -454,7 +454,18 @@ fn sondas_por_etapa() {
         let chain = job.into_outcome().unwrap();
         let n = chain.milestones.len() - 1;
         println!("== {name}: {n} etapas");
+        // `COBERTURA_ETAPA=6`: solo esa etapa (1 = la primera de la barra), sin fusiones
+        let only: Option<usize> =
+            std::env::var("COBERTURA_ETAPA").ok().and_then(|v| v.parse().ok());
         for i in (0..n).rev() {
+            if let Some(e) = only {
+                if e != i + 1 {
+                    continue;
+                }
+                let r = probe(&convex, &fig, chain.clone(), i);
+                println!("   etapa {}: {r}", i + 1);
+                continue;
+            }
             let kind = chain.operation(i).map(|o| op_letter(o.kind)).unwrap_or('-');
             let from = chain.milestones[i].folded().len();
             let to = chain.milestones[i + 1].folded().len();
