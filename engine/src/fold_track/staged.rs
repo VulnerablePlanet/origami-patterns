@@ -37,6 +37,7 @@
 //! `Partial` (de ese hito a la figura) y `metrics.failure` la localiza: si fallan varias, la MÁS
 //! plegada (la primera de la figura hacia el papel), como cuando se calculaban en ese orden.
 
+use super::cut::{hinge_angle_error, AngleScope, Watch};
 use super::math::{self, Skyline, V3};
 use super::mesh::SimMesh;
 use super::model::{Model, Params, Relax};
@@ -196,6 +197,7 @@ struct DoneStage {
 }
 
 /// Por qué no salió una etapa.
+#[derive(Clone)]
 struct FailInfo {
     kind: StageFailKind,
     limit: TrackLimit,
@@ -244,6 +246,17 @@ struct StageJob {
     /// estiró el papel).
     plain: bool,
     unpinned: bool,
+    /// Vigilancia del intento en curso (corte temprano, ver [`Watch`]).
+    watch: Watch,
+    /// El intento en curso se cortó antes de llegar al final (ver [`StageJob::march`]).
+    cut: bool,
+    /// Por qué falló la etapa SOLA, antes de fusionarla: si ninguna fusión la rescata, es lo que
+    /// se informa (la operación, los pliegues y las caras de la etapa, no los del colapso
+    /// fusionado).
+    first_fail: Option<FailInfo>,
+    /// Qué pliegues miden el error angular del corte temprano en el tramo del intento (de `lo` a
+    /// `i`): ver [`AngleScope`].
+    scope: AngleScope,
     /// Reintento RESUELTO de un pliegue simple cuya generación no valió.
     solved: bool,
     /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
@@ -269,6 +282,10 @@ impl StageJob {
             resampler: None,
             plain: false,
             unpinned: false,
+            watch: Watch::default(),
+            cut: false,
+            first_fail: None,
+            scope: AngleScope::Off,
             solved: false,
             guided: false,
             pinned: false,
@@ -312,6 +329,9 @@ impl StageJob {
             }
             _ => return None,
         };
+        if self.first_fail.is_none() {
+            self.first_fail = Some((**info).clone());
+        }
         self.lo = lo;
         self.state = JobState::Begin;
         self.mesh = None;
@@ -350,7 +370,7 @@ impl StageJob {
             JobState::Generate(g) => self.generate(g, env),
             JobState::Measure(m) => self.measure(m, env),
             JobState::Unfold(u) if u.t <= 1e-12 => self.polish(u, env),
-            JobState::Unfold(u) => self.march(u),
+            JobState::Unfold(u) => self.march(u, env),
             done => {
                 self.state = done;
                 0
@@ -406,6 +426,8 @@ impl StageJob {
             }
         }
         let mesh = Arc::clone(self.mesh.as_ref().expect("malla de etapa"));
+        self.watch = Watch::default();
+        self.scope = AngleScope::of(env.chain, self.lo, i);
         let x: Vec<V3> = mesh.fig.clone();
         // una etapa fusionada va sin guía ni atado, como un colapso
         let op: Option<&Operation> = lo.op.as_ref().filter(|_| self.lo == i);
@@ -540,7 +562,7 @@ impl StageJob {
     }
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
-    fn march(&mut self, mut u: Box<Unfold>) -> u64 {
+    fn march(&mut self, mut u: Box<Unfold>, env: &Env) -> u64 {
         let mut cost = u.step_cost;
         match u.relax.take() {
             None => {
@@ -588,6 +610,18 @@ impl StageJob {
                         self.unpinned = true;
                         self.state = JobState::Begin;
                         return cost;
+                    }
+                    // CORTE TEMPRANO ([`super::cut`]): una marcha que ya no puede llegar acaba
+                    // aquí, como fallida (el afinado y el acercamiento del final no se tocan)
+                    if u.t != t_before && u.t > 1e-12 {
+                        let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+                        let off = measure::rms_aligned(&u.x, lo);
+                        let err = hinge_angle_error(&u.mesh, &u.model, &u.cur, u.t, &self.scope);
+                        if self.watch.observe(off, err).is_some() {
+                            let Unfold { mesh, frames, stats, .. } = *u;
+                            self.cut = true;
+                            return cost + self.finish_frames(mesh, frames, stats, None, env);
+                        }
                     }
                 } else {
                     u.relax = Some((relax, tn));
@@ -706,6 +740,7 @@ impl StageJob {
         env: &Env,
     ) -> u64 {
         let i = self.i;
+        let cut = std::mem::take(&mut self.cut);
         let op = stage_op(env.chain, i, self.lo);
         let lo = mesh.lo.as_ref().expect("malla de etapa");
         let end = &frames.last().expect("fotogramas").x;
@@ -763,7 +798,9 @@ impl StageJob {
                 .filter(|&(c, th)| th >= OPEN_ANGLE && !lo_asg[c].is_fold())
                 .map(|(c, _)| c as u32)
                 .collect();
-            if stuck.is_empty() {
+            // una marcha cortada a medias no ha llegado a «atascarse»: se informan los pliegues de
+            // la operación entera
+            if cut || stuck.is_empty() {
                 stuck = op_creases;
             }
             let limit = TrackLimit::Blocked { rms_to_plane: rms, stuck_creases: stuck.clone() };
@@ -871,8 +908,9 @@ struct Measured {
 /// Una ronda de todas las etapas en curso, cada una con `budget` unidades; en paralelo si hay
 /// más de un hilo. Cada etapa solo lee `env` y escribe su propio estado: el resultado no depende
 /// del reparto.
-fn run_round(jobs: &mut [StageJob], env: &Env, threads: usize, budget: u64) -> u64 {
-    let live: Vec<&mut StageJob> = jobs.iter_mut().filter(|j| !j.finished()).collect();
+fn run_round(jobs: &mut [StageJob], env: &Env, threads: usize, budget: u64, hold: usize) -> u64 {
+    let live: Vec<&mut StageJob> =
+        jobs.iter_mut().filter(|j| !j.finished() && j.i >= hold).collect();
     #[cfg(not(target_arch = "wasm32"))]
     if threads > 1 && live.len() > 1 {
         let per = live.len().div_ceil(threads);
@@ -1243,9 +1281,16 @@ impl FoldTrackJob {
             threads: *threads,
         };
         // cada etapa en curso avanza una ronda; cerca del tope, la ronda se reparte lo que queda
-        let live = jobs.iter().filter(|j| !j.finished()).count().max(1) as u64;
-        let budget = (cap.saturating_sub(units) / live).clamp(1, ROUND_UNITS);
-        let cost = run_round(jobs, &env, *threads, budget).max(1);
+        // Si una etapa ya falló una vez y está en sus fusiones, las MENOS plegadas esperan: si la
+        // fusión tampoco la rescata, la pista no se completa y todo lo que hubieran avanzado sobra
+        // (se descartan al fallar la etapa); si la rescata, siguen donde estaban (cada etapa es
+        // independiente, el resultado no depende de cuándo avance)
+        let hold = jobs.iter().filter(|j| j.fused > 0 && !j.finished()).map(|j| j.i).max();
+        let hold = hold.unwrap_or(0);
+        let live = jobs.iter().filter(|j| !j.finished() && j.i >= hold).count().max(1) as u64;
+        let left = cap.saturating_sub(units);
+        let budget = (left / live).clamp(1, ROUND_UNITS);
+        let cost = run_round(jobs, &env, *threads, budget, hold).max(1);
         // RESCATE (no en la sonda): la etapa que no llega se fusiona con las menos plegadas, de la
         // más plegada a la menos; las etapas que quedan dentro de la fusionada sobran
         if only.is_none() {
@@ -1253,6 +1298,11 @@ impl FoldTrackJob {
             failed.sort_unstable_by(|a, b| b.cmp(a));
             for f in failed {
                 let Some(k) = jobs.iter().position(|j| j.i == f && j.failed()) else { continue };
+                // una fusión cuesta al menos lo que la etapa ya gastó (hace su trabajo y el de las
+                // demás): si no cabe en lo que queda del tope, no se intenta
+                if jobs[k].units > left.saturating_sub(cost) {
+                    continue;
+                }
                 if let Some(lo) = jobs[k].rescue() {
                     let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
                     let lo = fused_lo(lo, f, &spans);
@@ -1295,6 +1345,8 @@ impl FoldTrackJob {
                 JobState::Failed(info) => *info,
                 _ => unreachable!("etapa fallida"),
             };
+            // fusionada y sin rescate: el fallo es el de la etapa SOLA, no el del colapso fusionado
+            let info = run.jobs[idx].first_fail.take().unwrap_or(info);
             self.fail_stage_with_faces(f, info.kind, info.limit, info.op, info.creases, info.faces);
             return;
         }

@@ -53,6 +53,7 @@
 //! que existe. En el diedro de Bridson de esta malla un VALLE es un ángulo NEGATIVO y una
 //! MONTAÑA uno positivo.
 
+mod cut;
 mod math;
 mod measure;
 mod mesh;

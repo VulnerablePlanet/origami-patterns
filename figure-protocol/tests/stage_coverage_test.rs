@@ -995,3 +995,44 @@ fn experimento_rectas_del_papel_en_el_colapso() {
         );
     }
 }
+
+/// CORTE TEMPRANO (lote «corte temprano de la pista»): los dos patrones del corpus que no dan pista
+/// completa dicen que no la dan sin gastar el tope entero, y el fallo sigue localizado.
+///
+/// MEDIDO ANTES del corte (release, esta máquina, `Auto`): GenericMan16 `Partial` 656.434
+/// unidades, 88 s; Bookman `Unavailable` 1.500.460 unidades (el tope), 80 s. DESPUÉS: GenericMan16
+/// 84.288 unidades, 9-10 s; Bookman 743.095, 64 s (lo que queda es la escalera de fusiones de su
+/// última invertida: tres intentos seguidos que ninguna señal medida corta antes sin cortar
+/// también etapas que llegan).
+#[test]
+#[ignore = "corpus local (minutos): GenericMan16 y Bookman de ORIGAMI_FOLD_DIR"]
+fn corte_temprano_de_los_dos_que_no_dan_pista_completa() {
+    for (name, units_max, kind_ok) in
+        [("genericman16", 131_000u64, true), ("bookman", 800_000u64, false)]
+    {
+        let Some(cp) = fold_file(corpus_dir().join(format!("{name}.fold"))) else {
+            println!("{name}: SALTADO (sin corpus local)");
+            continue;
+        };
+        let (track, figure, secs) = run_protocol(&cp, StageMode::Auto);
+        assert!(figure, "{name}: sin figura");
+        let t = track.expect("pista (parcial o vacía)");
+        println!("{name}: {:?} {} unidades, {secs:.1} s", t.status, t.metrics.work_units);
+        assert!(
+            !matches!(t.status, TrackStatus::Complete),
+            "{name}: no debería dar pista completa"
+        );
+        let f = t.metrics.failure.as_ref().unwrap_or_else(|| panic!("{name}: fallo sin localizar"));
+        assert!(f.op.is_some() && !f.creases.is_empty(), "{name}: {f:?}");
+        assert!(
+            t.metrics.work_units <= units_max,
+            "{name}: gastó {} unidades (tope {units_max})",
+            t.metrics.work_units
+        );
+        if kind_ok {
+            // GenericMan16: la pista PARCIAL (los tres pasos finales) se conserva
+            assert!(matches!(t.status, TrackStatus::Partial { .. }), "{:?}", t.status);
+            assert!(t.frame_count() > 0);
+        }
+    }
+}
