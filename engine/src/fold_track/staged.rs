@@ -41,7 +41,8 @@ use super::math::{self, Skyline, V3};
 use super::mesh::SimMesh;
 use super::model::{Model, Params, Relax};
 use super::stage::{
-    build_stage_mesh, make_guide, quiet_pin, strain_motion_p99, Guide, Resampler, GUIDE_ITERS,
+    build_stage_mesh, kinematic_simple, make_guide, quiet_pin, strain_motion_p99, Band, Guide,
+    Kinematic, Resampler, BAND_ITERS, GUIDE_ITERS,
 };
 use super::{
     conclude_solve, measure, FoldTrack, FoldTrackJob, FoldTrackParams, Frame, Stage, StageFailKind,
@@ -77,6 +78,9 @@ const APPROACH_ITERS: usize = 40;
 /// Unidades que cada etapa en curso avanza por RONDA (la unidad de reparto entre hilos y de
 /// cancelación: ~5 pasos de Gauss-Newton de la grulla, ~0,1 s).
 pub(super) const ROUND_UNITS: u64 = 256;
+/// Nodos por unidad de trabajo al GENERAR un fotograma de un pliegue simple (un giro o una
+/// interpolación por nodo, ~40 operaciones: 25.000 nodos ≈ [`UNIT_FLOPS`]).
+const GEN_NODES_PER_UNIT: u64 = 25_000;
 
 /// Rigidez del muelle del escalón `level` del acercamiento: de 1e-8 (por debajo de las bisagras,
 /// `kc·le` ~ 1e-7) a 1e2 (por encima de las barras, `kb/L` ≤ 1e3), ×√10 por escalón.
@@ -199,9 +203,24 @@ struct FailInfo {
     faces: Vec<u32>,
 }
 
+/// Un pliegue SIMPLE GENERADO en curso ([`Kinematic`]): fotogramas de `s = 1` a `s = 0`.
+struct Generated {
+    mesh: Arc<SimMesh>,
+    kin: Kinematic,
+    /// La franja de la bisagra, relajada en local (`None` si no hay).
+    band: Option<Band>,
+    /// El último fotograma GENERADO (antes de relajar la franja).
+    prev: Vec<V3>,
+    frames: Vec<Frame>,
+    s: f64,
+    ds: f64,
+    stats: UnfoldStats,
+}
+
 enum JobState {
     /// Malla (si aún no está) y arranque de un intento.
     Begin,
+    Generate(Box<Generated>),
     Unfold(Box<Unfold>),
     Reached(Box<DoneStage>),
     Failed(Box<FailInfo>),
@@ -222,9 +241,12 @@ struct StageJob {
     /// estiró el papel).
     plain: bool,
     unpinned: bool,
-    /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado?
+    /// Reintento RESUELTO de un pliegue simple cuya generación no valió.
+    solved: bool,
+    /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
     guided: bool,
     pinned: bool,
+    generated: bool,
     /// Unidades gastadas por la etapa (todos sus intentos) y al empezar el intento en curso.
     units: u64,
     attempt_start: u64,
@@ -244,8 +266,10 @@ impl StageJob {
             resampler: None,
             plain: false,
             unpinned: false,
+            solved: false,
             guided: false,
             pinned: false,
+            generated: false,
             units: 0,
             attempt_start: 0,
             stats: UnfoldStats::default(),
@@ -291,6 +315,7 @@ impl StageJob {
         self.resampler = None;
         self.plain = false;
         self.unpinned = false;
+        self.solved = false;
         self.s = 1.0;
         Some(lo)
     }
@@ -319,6 +344,7 @@ impl StageJob {
     fn step(&mut self, env: &Env) -> u64 {
         match std::mem::replace(&mut self.state, JobState::Begin) {
             JobState::Begin => self.begin(env),
+            JobState::Generate(g) => self.generate(g, env),
             JobState::Unfold(u) if u.t <= 1e-12 => self.polish(u, env),
             JobState::Unfold(u) => self.march(u),
             done => {
@@ -379,6 +405,46 @@ impl StageJob {
         let x: Vec<V3> = mesh.fig.clone();
         // una etapa fusionada va sin guía ni atado, como un colapso
         let op: Option<&Operation> = lo.op.as_ref().filter(|_| self.lo == i);
+        // pliegue SIMPLE: primero GENERADO (giro rígido + interpolación), sin resolvedor
+        self.generated = false;
+        if !self.solved && std::env::var_os("SPIKE_L1_OFF").is_none() {
+            let power = Params::staged().power;
+            if let Some(kin) = op.and_then(|o| kinematic_simple(hi, lo, o, &mesh, power)) {
+                let p = Params::staged();
+                let ds = p.dt0.min(0.5 * p.dmax / (std::f64::consts::PI * kin.reach().max(1e-9)));
+                let iters = std::env::var("SPIKE_ITERS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(BAND_ITERS);
+                let mut band = Band::new(&kin, &mesh, Params { iters, ..Params::staged() });
+                if let (Some(b), Some(c)) = (
+                    band.as_mut(),
+                    std::env::var("SPIKE_CLAMP").ok().and_then(|v| v.parse::<f64>().ok()),
+                ) {
+                    b.clamp = c * env.ctx.thickness / env.ctx.d;
+                }
+                cost += band.as_ref().map_or(0, |b| b.global_len() as u64 / 200);
+                if std::env::var_os("SPIKE_L1").is_some() {
+                    eprintln!("SPIKE geom {}", kin.debug_geom(&mesh, env.ctx.thickness / env.ctx.d));
+                }
+                self.generated = true;
+                self.guided = false;
+                self.pinned = false;
+                self.attempt_start = self.units;
+                self.s = 1.0;
+                self.state = JobState::Generate(Box::new(Generated {
+                    mesh,
+                    kin,
+                    band,
+                    prev: x.clone(),
+                    frames: vec![Frame { t: 1.0, x, snap: false }],
+                    s: 1.0,
+                    ds: ds.max(p.dtmin),
+                    stats: UnfoldStats::default(),
+                }));
+                return cost;
+            }
+        }
         let guide: Option<Guide> = op
             .filter(|o| o.kind == OperationKind::Simple && !self.plain)
             .and_then(|o| make_guide(hi, o, &mesh));
@@ -430,6 +496,54 @@ impl StageJob {
             prev: None,
         }));
         cost
+    }
+
+    /// Un fotograma del pliegue simple GENERADO (de `s = 1` a `s = 0`), con el paso adaptado para
+    /// que ningún nodo se desplace más de `dmax` entre fotogramas; al llegar a `s = 0`, la etapa
+    /// termina como cualquier otra.
+    fn generate(&mut self, mut g: Box<Generated>, env: &Env) -> u64 {
+        let p = Params::staged();
+        let cost = 1 + g.mesh.paper.len() as u64 / GEN_NODES_PER_UNIT;
+        let sn = if g.s <= g.ds + 1e-12 { 0.0 } else { g.s - g.ds };
+        let mut x = g.kin.at(sn);
+        // el paso se mide en lo GENERADO (la franja relajada se mueve con ello)
+        let disp = measure::max_displacement(&x, &g.prev);
+        if disp > 0.9 * p.dmax && g.ds > p.dtmin * 1.0001 {
+            g.ds *= 0.5;
+            g.stats.retries += 1;
+            self.state = JobState::Generate(g);
+            return cost;
+        }
+        g.prev.clone_from(&x);
+        let mut cost = cost;
+        if let Some(band) = g.band.as_mut() {
+            let steps = band.relax(&mut x, sn);
+            g.stats.lm_steps += steps;
+            cost += steps * (1 + band.step_flops / UNIT_FLOPS);
+        }
+        g.stats.solves += 1;
+        if std::env::var_os("SPIKE_L1").is_some() && g.frames.len() % 20 == 0 {
+            let st = strain_motion_p99(&g.mesh, &x, sn, p.power, 1e-3);
+            eprintln!("  s {sn:.3} p99 {st:.2e} {}", g.kin.debug_strain(&g.mesh, &x, sn));
+            let ring = g.kin.debug_rings(&g.mesh);
+            let cut = 5.0 * env.ctx.thickness / env.ctx.d;
+            eprintln!("      pen {}", g.kin.debug_pen(&g.mesh, &x, cut, &ring));
+        }
+        g.frames.push(Frame { t: sn, x, snap: false });
+        g.s = sn;
+        self.s = sn;
+        if disp < 0.35 * p.dmax {
+            g.ds = (g.ds * 2.0).min(p.dt0);
+        }
+        if sn > 0.0 {
+            self.state = JobState::Generate(g);
+            return cost;
+        }
+        if let (Some(b), true) = (&g.band, std::env::var_os("SPIKE_L1").is_some()) {
+            eprintln!("SPIKE desplazamiento max de la franja {:.1} tau", b.omax * env.ctx.d / env.ctx.thickness);
+        }
+        let Generated { mesh, frames, stats, .. } = *g;
+        cost + self.finish_frames(mesh, frames, stats, None, env)
     }
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
@@ -586,6 +700,18 @@ impl StageJob {
     /// la etapa (en su hilo), y devuelve el coste de esa medida.
     fn finish(&mut self, u: Box<Unfold>, env: &Env) -> u64 {
         let Unfold { mesh, frames, stats, approached, .. } = *u;
+        self.finish_frames(mesh, frames, stats, approached, env)
+    }
+
+    /// [`StageJob::finish`] con los fotogramas de la etapa (resueltos o generados).
+    fn finish_frames(
+        &mut self,
+        mesh: Arc<SimMesh>,
+        frames: Vec<Frame>,
+        stats: UnfoldStats,
+        approached: Option<f64>,
+        env: &Env,
+    ) -> u64 {
         let i = self.i;
         let op = stage_op(env.chain, i, self.lo);
         let lo = mesh.lo.as_ref().expect("malla de etapa");
@@ -615,6 +741,23 @@ impl StageJob {
             _ => rms,
         };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
+        if self.generated && std::env::var_os("SPIKE_L1").is_some() {
+            eprintln!(
+                "SPIKE generada etapa {i}: rms {rms:.3e} salto {disp_max:.3e} estirado {strain:.3e} \
+                 fotogramas {}",
+                frames.len()
+            );
+        }
+        if self.generated
+            && std::env::var_os("SPIKE_L1_KEEP").is_none()
+            && (failed || strain > APPROACH_STRAIN_MAX)
+        {
+            // el pliegue simple GENERADO no vale (no llega o estira el papel): la MISMA etapa,
+            // resuelta como antes. La generación nunca empeora la etapa
+            self.solved = true;
+            self.state = JobState::Begin;
+            return 0;
+        }
         if self.pinned && (failed || strain > APPROACH_STRAIN_MAX) {
             // atar lo quieto no vale en todo pliegue simple (spike: en otra cadena del
             // waterbomb 3 bloqueaba etapas que el solver libre resolvía; en el ala de la grulla

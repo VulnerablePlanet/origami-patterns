@@ -94,6 +94,10 @@ pub(crate) struct Model {
     /// Lo QUIETO de un tramo por etapas atado a su trayectoria entre los dos hitos (solo en los
     /// pliegues simples; ver [`super::stage::quiet_pin`]).
     pub pin: Option<super::stage::Pin>,
+    /// Nodos atados solo en una DIRECCIÓN: `k·(n·(x − g))²/2` con `(g, n)` por nodo (`n = 0` no
+    /// ata). Así un nodo puede deslizar dentro del plano de su capa pero no salir de él (la franja
+    /// de un pliegue simple generado, [`super::stage::Band`]).
+    pub plane: Option<(Vec<(V3, V3)>, f64)>,
 }
 
 pub(crate) struct Eval {
@@ -121,7 +125,7 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None, pin: None }
+        Model { mesh, p, area, anchor: None, pin: None, plane: None }
     }
 
     /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
@@ -287,6 +291,19 @@ impl Model {
                 g[i] += d * k;
                 if let Some((s, _)) = sky.as_mut() {
                     s.add(i, i, &(Matrix3::identity() * k));
+                }
+            }
+        }
+        if let Some((plane, k)) = &self.plane {
+            for (i, (g0, n)) in plane.iter().enumerate() {
+                if n.norm_squared() == 0.0 {
+                    continue;
+                }
+                let r = n.dot(&(x[i] - g0));
+                e += 0.5 * k * r * r;
+                g[i] += n * (k * r);
+                if let Some((s, _)) = sky.as_mut() {
+                    s.add(i, i, &(n * n.transpose() * *k));
                 }
             }
         }
