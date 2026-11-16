@@ -325,7 +325,9 @@ fn relative_moves(hi: &Milestone, lo: &Milestone, d: f64) -> Option<(Vec<Aff>, V
     let q = |v: f64| (v * 1e6).round() as i64;
     let keys = rel
         .iter()
-        .map(|a| [q(a.m[0][0]), q(a.m[0][1]), q(a.m[1][0]), q(a.m[1][1]), q(a.t[0] / d), q(a.t[1] / d)])
+        .map(|a| {
+            [q(a.m[0][0]), q(a.m[0][1]), q(a.m[1][0]), q(a.m[1][1]), q(a.t[0] / d), q(a.t[1] / d)]
+        })
         .collect();
     Some((rel, keys))
 }
@@ -374,20 +376,30 @@ fn lo_in_frame(mesh: &SimMesh, c: &Aff, still: &[usize]) -> Option<Vec<V3>> {
 ///   restituye), y la interpolación de dos apilados con el mismo orden no cruza capas (medido en
 ///   el spike `traspaso-por-etapas`: 0 pares profundos entre capas quietas).
 /// * Los extremos son EXACTOS: `s = 1` es `hi` y `s = 0` es `lo` (en el marco de lo quieto).
-/// * Solo la franja de la bisagra (nodos de caras de `X` y del resto a la vez, y sus vecinos)
-///   recoge la diferencia entre el eje común y la altura de cada capa: ahí se relaja en local.
+/// * El eje sigue la altura media de la bisagra, de la de `hi` a la de `lo`: las capas se
+///   re-apilan entre los dos hitos (MEDIDO en los estrechados de la grulla: hasta 6 grosores) y
+///   un eje fijo dejaba la bisagra fuera de él (estirado propio p99 6,1e-3 → 5,3e-3 en 39→45).
+/// * Solo la franja de la bisagra ([`Band`]) recoge lo que el giro de un sólido no puede: la
+///   altura distinta de cada capa en la bisagra y el re-apilado de las capas.
+///
+/// MEDIDO (sondas de las etapas simples de la grulla, Miura 3x3/4x4 y waterbomb 3/5 forzados):
+/// con la franja relajada, los fotogramas marcados bajan o se quedan (waterbomb 3, 8→14: 62 % →
+/// 0 %) y las unidades caen un orden de magnitud (estrechados de la grulla: 3.181–17.558 →
+/// 199–298). El ala de la grulla (87→94) queda con 1,6 % marcados (antes 89,8 %) pero estira 8,2e-3:
+/// su bisagra es una pila de capas de 10 grosores de alto alrededor de un único sólido, y ninguna
+/// relajación local que respete las capas lo baja de 5e-3 (la libre lo baja a 1,1e-3 moviendo la
+/// franja 114 grosores y atraviesa el 99,5 % de los fotogramas). Esas etapas se resuelven como
+/// antes (ver `staged`).
 #[derive(Clone, Debug)]
 pub(crate) struct Kinematic {
     guide: Guide,
     /// `hi` (la malla del tramo), `lo` en el marco de lo quieto y, en los nodos de `X`, `lo`
-    /// girado de vuelta al marco de `hi`.
+    /// girado de vuelta (alrededor del eje en `lo`) al marco de `hi`.
     hi: Vec<V3>,
     lo: Vec<V3>,
     back: Vec<V3>,
     power: f64,
     xface: Vec<bool>,
-    /// Nodos de la bisagra (de caras de `X` y del resto a la vez).
-    band: Vec<bool>,
     /// El eje en `lo` (el de `hi` es `guide.p`): a la altura media de la bisagra en cada hito.
     axis_lo: V3,
 }
@@ -399,232 +411,20 @@ impl Kinematic {
         let w = s.powf(self.power);
         let phi = self.guide.sign * std::f64::consts::PI * (1.0 - s);
         let (c, sn) = (phi.cos(), phi.sin());
-        let k: i32 = std::env::var("SPIKE_AXIS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let beta = if k > 0 { (1.0 - phi.sin().abs()).powi(k) } else { 1.0 };
+        // el eje se mueve con la altura media de la bisagra (de la de `lo` a la de `hi`)
+        let a = self.axis_lo + (self.guide.p - self.axis_lo) * w;
         (0..self.hi.len())
             .map(|i| {
                 if self.guide.xnode[i] {
-                    // en el marco que gira con X, relativo al eje que se mueve con la bisagra
-                    let a = self.axis_lo + (self.guide.p - self.axis_lo) * w;
+                    // la forma de X en el marco que gira con ella, relativa al eje
                     let y = (self.back[i] - self.axis_lo)
                         + ((self.hi[i] - self.guide.p) - (self.back[i] - self.axis_lo)) * w;
                     a + self.guide.spin(&y, c, sn)
                 } else {
-                    let b = self.lo[i] + (self.hi[i] - self.lo[i]) * w;
-                    if k > 0 && self.band[i] {
-                        // la bisagra se acerca al eje mientras el grupo gira
-                        let v = b - self.guide.p;
-                        let on = self.guide.p + self.guide.u * self.guide.u.dot(&v);
-                        on + (b - on) * beta
-                    } else {
-                        b
-                    }
+                    self.lo[i] + (self.hi[i] - self.lo[i]) * w
                 }
             })
             .collect()
-    }
-
-    /// SPIKE (temporal): aristas estiradas > 5e-3 por clase de nodos (X, resto, bisagra).
-    pub fn debug_strain(&self, mesh: &SimMesh, x: &[V3], s: f64) -> String {
-        let faces = node_faces(mesh);
-        let n = mesh.paper.len();
-        let cls: Vec<u8> = (0..n)
-            .map(|i| {
-                if self.guide.xnode[i] {
-                    0
-                } else if faces[i].iter().all(|&f| !self.is_x_face(mesh, f)) {
-                    1
-                } else {
-                    2
-                }
-            })
-            .collect();
-        let w = s.clamp(0.0, 1.0).powf(self.power);
-        let mut cnt = std::collections::BTreeMap::<(u8, u8), (usize, usize, f64)>::new();
-        for e in &mesh.edges {
-            if e.lp < 1e-3 {
-                continue;
-            }
-            let st = (((x[e.a] - x[e.b]).norm() - (e.ll + w * (e.lf - e.ll))) / e.lp).abs();
-            let k = (cls[e.a].min(cls[e.b]), cls[e.a].max(cls[e.b]));
-            let c = cnt.entry(k).or_insert((0, 0, 0.0));
-            c.0 += 1;
-            if st > 5e-3 {
-                c.1 += 1;
-            }
-            c.2 = c.2.max(st);
-        }
-        format!("{cnt:?}")
-    }
-
-    /// SPIKE (temporal): pares que se cortan más de `cut` por clase de triángulo (X, resto,
-    /// toca la bisagra) y anillo mínimo.
-    pub fn debug_pen(&self, mesh: &SimMesh, x: &[V3], cut: f64, ring: &[usize]) -> String {
-        let faces = node_faces(mesh);
-        let cls: Vec<u8> = (0..mesh.paper.len())
-            .map(|i| {
-                if self.guide.xnode[i] {
-                    0
-                } else if faces[i].iter().all(|&f| !self.xface[f]) {
-                    1
-                } else {
-                    2
-                }
-            })
-            .collect();
-        let tcls = |t: usize| {
-            let c: Vec<u8> = mesh.tris[t].iter().map(|&v| cls[v]).collect();
-            if c.contains(&2) {
-                2
-            } else if c.iter().all(|&k| k == 0) {
-                0
-            } else if c.iter().all(|&k| k == 1) {
-                1
-            } else {
-                3
-            }
-        };
-        let tring = |t: usize| mesh.tris[t].iter().map(|&v| ring[v]).min().unwrap_or(99);
-        let mut cnt = std::collections::BTreeMap::<(u8, u8), usize>::new();
-        let mut rings = std::collections::BTreeMap::<(usize, usize), usize>::new();
-        for (a, b) in super::measure::penetrating_pairs(&mesh.tris, x) {
-            if super::measure::cut_length(mesh.tris[a], mesh.tris[b], x) <= cut {
-                continue;
-            }
-            let (ca, cb) = (tcls(a), tcls(b));
-            *cnt.entry((ca.min(cb), ca.max(cb))).or_insert(0) += 1;
-            let (ra, rb) = (tring(a), tring(b));
-            *rings.entry((ra.min(rb), ra.max(rb))).or_insert(0) += 1;
-        }
-        format!("clases {cnt:?} anillos {rings:?}")
-    }
-
-    /// SPIKE (temporal): geometría de la bisagra.
-    pub fn debug_geom(&self, mesh: &SimMesh, tau: f64) -> String {
-        let faces = node_faces(mesh);
-        let n = mesh.paper.len();
-        let band: Vec<usize> = (0..n)
-            .filter(|&i| {
-                faces[i].iter().any(|&f| self.xface[f]) && faces[i].iter().any(|&f| !self.xface[f])
-            })
-            .collect();
-        let mut dz: Vec<i64> =
-            band.iter().map(|&i| ((self.hi[i].z - self.guide.p.z) / tau).round() as i64).collect();
-        dz.sort_unstable();
-        // distancia en planta de la bisagra a la recta
-        let dl = band
-            .iter()
-            .map(|&i| {
-                let v = self.hi[i] - self.guide.p;
-                let w = v - self.guide.u * self.guide.u.dot(&v);
-                (w.x.powi(2) + w.y.powi(2)).sqrt()
-            })
-            .fold(0.0, f64::max);
-        let back_xy = (0..n)
-            .filter(|&i| self.guide.xnode[i])
-            .map(|i| (self.back[i].x - self.hi[i].x).hypot(self.back[i].y - self.hi[i].y))
-            .fold(0.0, f64::max);
-        let back_z = (0..n)
-            .filter(|&i| self.guide.xnode[i])
-            .map(|i| ((self.back[i].z - self.hi[i].z) / tau).abs())
-            .fold(0.0, f64::max);
-        let lo_z = (0..n)
-            .filter(|&i| !self.guide.xnode[i])
-            .map(|i| ((self.lo[i].z - self.hi[i].z) / tau).abs())
-            .fold(0.0, f64::max);
-        let mut el: Vec<f64> = mesh
-            .edges
-            .iter()
-            .filter(|e| {
-                (self.guide.xnode[e.a] && band.contains(&e.b))
-                    || (self.guide.xnode[e.b] && band.contains(&e.a))
-            })
-            .map(|e| e.lp / tau)
-            .collect();
-        el.sort_by(|a, b| a.total_cmp(b));
-        // componentes de X (por aristas entre nodos que no son del resto)
-        let notr: Vec<bool> = (0..n).map(|i| faces[i].iter().any(|&f| self.xface[f])).collect();
-        let mut comp: Vec<usize> = (0..n).collect();
-        fn root(c: &mut [usize], i: usize) -> usize {
-            let mut r = i;
-            while c[r] != r {
-                r = c[r];
-            }
-            c[i] = r;
-            r
-        }
-        for e in &mesh.edges {
-            if self.guide.xnode[e.a] && self.guide.xnode[e.b] {
-                let (a, b) = (root(&mut comp, e.a), root(&mut comp, e.b));
-                comp[a] = b;
-            }
-        }
-        let mut groups: std::collections::BTreeMap<usize, (usize, Vec<i64>)> = Default::default();
-        for i in 0..n {
-            if self.guide.xnode[i] {
-                let r = root(&mut comp, i);
-                groups.entry(r).or_default().0 += 1;
-            }
-        }
-        for e in &mesh.edges {
-            for (a, b) in [(e.a, e.b), (e.b, e.a)] {
-                if self.guide.xnode[a] && notr[b] && !self.guide.xnode[b] {
-                    let r = root(&mut comp, a);
-                    let z = ((self.hi[b].z - self.guide.p.z) / tau).round() as i64;
-                    let g = groups.entry(r).or_default();
-                    if !g.1.contains(&z) {
-                        g.1.push(z);
-                    }
-                }
-            }
-        }
-        let comps: Vec<(usize, Vec<i64>)> = groups.into_values().collect();
-        format!(
-            "componentes de X (nodos, dz/tau de su bisagra) {comps:?}; "
-        ) + &format!(
-            "tau/D {tau:.2e}; bisagra {} nodos, dz/tau {dz:?}; a la recta en planta {dl:.2e}; \
-             back xy {back_xy:.2e} z/tau {back_z:.1}; resto lo z/tau {lo_z:.1}; aristas X-bisagra/tau \
-             min {:.1} med {:.1}",
-            band.len(),
-            el.first().copied().unwrap_or(0.0),
-            el.get(el.len() / 2).copied().unwrap_or(0.0)
-        )
-    }
-
-    /// SPIKE (temporal): anillo de cada nodo desde la bisagra (99 si lejos).
-    pub fn debug_rings(&self, mesh: &SimMesh) -> Vec<usize> {
-        let faces = node_faces(mesh);
-        let n = mesh.paper.len();
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for e in &mesh.edges {
-            adj[e.a].push(e.b);
-            adj[e.b].push(e.a);
-        }
-        let mut ring: Vec<usize> = (0..n)
-            .map(|i| {
-                let x = faces[i].iter().any(|&f| self.xface[f]);
-                let r = faces[i].iter().any(|&f| !self.xface[f]);
-                if x && r { 0 } else { 99 }
-            })
-            .collect();
-        let mut front: Vec<usize> = (0..n).filter(|&i| ring[i] == 0).collect();
-        for k in 1..10 {
-            let mut next = Vec::new();
-            for &i in &front {
-                for &j in &adj[i] {
-                    if ring[j] == 99 {
-                        ring[j] = k;
-                        next.push(j);
-                    }
-                }
-            }
-            front = next;
-        }
-        ring
-    }
-
-    fn is_x_face(&self, _mesh: &SimMesh, f: usize) -> bool {
-        self.xface[f]
     }
 
     /// Distancia máxima de un nodo de `X` al eje (unidades de D): fija el paso del giro.
@@ -644,27 +444,31 @@ pub(crate) const BAND_RINGS: usize = 2;
 /// Iteraciones de Gauss-Newton por fotograma en la franja de la bisagra.
 pub(crate) const BAND_ITERS: usize = 3;
 
-/// La FRANJA de la bisagra de un pliegue simple generado: un subproblema pequeño con los nodos a
-/// [`BAND_RINGS`] aristas o menos de la bisagra LIBRES y sus vecinos FIJOS (atados con [`PIN_K`] a
-/// la posición generada), relajado con el mismo modelo de energía que la marcha.
+/// La FRANJA de la bisagra de un pliegue simple generado: un subproblema pequeño, relajado con el
+/// mismo modelo de energía que la marcha y [`BAND_ITERS`] iteraciones por fotograma.
+///
+/// * LIBRES: los nodos a 1..=[`BAND_RINGS`] aristas de la bisagra, cada uno DENTRO del plano de su
+///   capa (el resto es horizontal; `X` gira): una capa desliza sobre otra pero no la atraviesa.
+/// * FIJOS (atados con [`PIN_K`] a la posición generada): la bisagra misma y el borde del
+///   subproblema.
+///
+/// MEDIDO en el ala de la grulla: relajada en 3D libre, la franja se mueve hasta 114 grosores y el
+/// 99,5 % de los fotogramas se atraviesan; con la bisagra libre en el plano bisector, 65 %; llevada
+/// al eje, 92–99 %. Fija y con las capas en su plano: 1,6 % (lo mismo que sin relajar).
 pub(crate) struct Band {
     model: super::model::Model,
     sky: super::math::Skyline,
-    /// Nodo de la malla del tramo de cada nodo local, y si es libre.
+    /// Nodo de la malla del tramo de cada nodo local, si es libre y si es de `X`.
     global: Vec<usize>,
     free: Vec<bool>,
+    in_x: Vec<bool>,
     /// Lo que la relajación movió los nodos libres en el fotograma anterior (se arrastra al
     /// siguiente como punto de partida).
     offset: Vec<V3>,
-    /// Clase de cada nodo local: 0 de `X`, 1 del resto, 2 de la bisagra.
-    class: Vec<u8>,
     /// Eje del giro (dirección) y sentido.
     u: V3,
     sign: f64,
-    /// SPIKE: tope del desplazamiento de un nodo libre (0 = sin tope) y el mayor visto.
-    pub clamp: f64,
-    pub omax: f64,
-    /// Coste de un paso de Gauss-Newton (unidades).
+    /// Coste de una factorización del subproblema (multiplicaciones-sumas).
     pub step_flops: u64,
 }
 
@@ -690,8 +494,7 @@ impl Band {
         if front.is_empty() {
             return None;
         }
-        let rings = std::env::var("SPIKE_RINGS").ok().and_then(|v| v.parse().ok()).unwrap_or(BAND_RINGS);
-        for k in 1..=rings {
+        for k in 1..=BAND_RINGS {
             let mut next = Vec::new();
             for &i in &front {
                 for &j in &adj[i] {
@@ -703,7 +506,8 @@ impl Band {
             }
             front = next;
         }
-        let free_g: Vec<bool> = ring.iter().map(Option::is_some).collect();
+        // libres: los anillos 1.. (la bisagra, anillo 0, queda fija)
+        let free_g: Vec<bool> = ring.iter().map(|r| r.is_some_and(|k| k > 0)).collect();
         // los elementos que tocan un nodo libre, y todos sus nodos
         let mut used = free_g.clone();
         let touching: Vec<&super::mesh::Edge> =
@@ -762,20 +566,8 @@ impl Band {
             lo: Some(global.iter().map(|&g| lo[g]).collect()),
             nonmanifold_edges: 0,
         };
-        let class: Vec<u8> = global
-            .iter()
-            .map(|&g| match (ring[g], kin.guide.xnode[g]) {
-                (Some(0), _) => 2,
-                (_, true) => 0,
-                _ => 1,
-            })
-            .collect();
-        let band_fixed = std::env::var("SPIKE_BAND").map(|v| v == "fixed").unwrap_or(false);
-        let free: Vec<bool> = global
-            .iter()
-            .zip(&class)
-            .map(|(&g, &c)| free_g[g] && !(band_fixed && c == 2))
-            .collect();
+        let free: Vec<bool> = global.iter().map(|&g| free_g[g]).collect();
+        let in_x: Vec<bool> = global.iter().map(|&g| kin.guide.xnode[g]).collect();
         let m = global.len();
         let mut model = super::model::Model::new(std::sync::Arc::new(sub), params);
         model.pin = Some(Pin {
@@ -790,18 +582,16 @@ impl Band {
             sky,
             global,
             free,
+            in_x,
             offset: vec![V3::zeros(); m],
-            class,
             u: kin.guide.u,
             sign: kin.guide.sign,
-            clamp: 0.0,
-            omax: 0.0,
             step_flops,
         })
     }
 
     /// Nodos del subproblema (libres y fijos).
-    pub fn global_len(&self) -> usize {
+    pub fn nodes(&self) -> usize {
         self.global.len()
     }
 
@@ -813,25 +603,22 @@ impl Band {
             pin.lo.clone_from(&gen);
             pin.hi.clone_from(&gen);
         }
-        if std::env::var_os("SPIKE_TANGENT").is_some() {
-            // cada nodo libre desliza en el plano de su capa: el resto es horizontal y `X` gira
-            let phi = self.sign * std::f64::consts::PI * (1.0 - s.clamp(0.0, 1.0));
-            let (c, sn) = (phi.cos(), phi.sin());
-            let z = V3::new(0.0, 0.0, 1.0);
-            let nx = z * c + self.u.cross(&z) * sn + self.u * (self.u.dot(&z) * (1.0 - c));
-            let plane = gen
-                .iter()
-                .zip(&self.class)
-                .zip(&self.free)
-                .map(|((p, &cl), &f)| match (f, cl) {
-                    (true, 0) => (*p, nx),
-                    (true, 1) => (*p, z),
-                    (true, 2) if (nx + z).norm() > 1e-9 => (*p, (nx + z).normalize()),
-                    _ => (*p, V3::zeros()),
-                })
-                .collect();
-            self.model.plane = Some((plane, PIN_K));
-        }
+        // cada nodo libre desliza en el plano de su capa: el resto es horizontal y `X` gira
+        let phi = self.sign * std::f64::consts::PI * (1.0 - s.clamp(0.0, 1.0));
+        let (c, sn) = (phi.cos(), phi.sin());
+        let z = V3::new(0.0, 0.0, 1.0);
+        let nx = z * c + self.u.cross(&z) * sn + self.u * (self.u.dot(&z) * (1.0 - c));
+        let plane = gen
+            .iter()
+            .zip(&self.in_x)
+            .zip(&self.free)
+            .map(|((p, &in_x), &free)| match (free, in_x) {
+                (true, true) => (*p, nx),
+                (true, false) => (*p, z),
+                _ => (*p, V3::zeros()),
+            })
+            .collect();
+        self.model.plane = Some((plane, PIN_K));
         let guess: Vec<V3> = gen
             .iter()
             .zip(&self.offset)
@@ -857,19 +644,12 @@ impl Band {
             r.step(&self.model, &mut self.sky);
             steps += 1;
         }
-        let mut omax = 0.0f64;
         for (l, &g) in self.global.iter().enumerate() {
             if self.free[l] {
-                let mut o = r.x[l] - gen[l];
-                if self.clamp > 0.0 && o.norm() > self.clamp {
-                    o *= self.clamp / o.norm();
-                }
-                omax = omax.max(o.norm());
-                self.offset[l] = o;
-                x[g] = gen[l] + o;
+                self.offset[l] = r.x[l] - gen[l];
+                x[g] = r.x[l];
             }
         }
-        self.omax = self.omax.max(omax);
         steps
     }
 }
@@ -904,22 +684,23 @@ pub(crate) fn kinematic_simple(
         .filter(|&i| !faces[i].is_empty() && faces[i].iter().all(|&f| !x[f]))
         .collect();
     let lo_q = lo_in_frame(mesh, &rel[rest], &still)?;
-    let band: Vec<bool> = faces
-        .iter()
-        .map(|fs| fs.iter().any(|&f| x[f]) && fs.iter().any(|&f| !x[f]))
+    // el eje en `lo`: la misma recta, a la altura media de la bisagra en `lo`
+    let band: Vec<usize> = (0..faces.len())
+        .filter(|&i| faces[i].iter().any(|&f| x[f]) && faces[i].iter().any(|&f| !x[f]))
         .collect();
-    let nb = band.iter().filter(|b| **b).count().max(1) as f64;
-    let mut axis_lo = guide.p;
-    if std::env::var_os("SPIKE_FIXED_AXIS").is_none() {
-        axis_lo.z = (0..lo_q.len()).filter(|&i| band[i]).map(|i| lo_q[i].z).sum::<f64>() / nb;
+    if band.is_empty() {
+        return None;
     }
-    let (c, s) = ((-guide.sign * std::f64::consts::PI).cos(), (-guide.sign * std::f64::consts::PI).sin());
+    let mut axis_lo = guide.p;
+    axis_lo.z = band.iter().map(|&i| lo_q[i].z).sum::<f64>() / band.len() as f64;
+    let phi = -guide.sign * std::f64::consts::PI;
+    let (c, s) = (phi.cos(), phi.sin());
     let back: Vec<V3> = lo_q
         .iter()
         .enumerate()
         .map(|(i, q)| if guide.xnode[i] { axis_lo + guide.spin(&(q - axis_lo), c, s) } else { *q })
         .collect();
-    Some(Kinematic { guide, hi: mesh.fig.clone(), lo: lo_q, back, power, xface: x, band, axis_lo })
+    Some(Kinematic { guide, hi: mesh.fig.clone(), lo: lo_q, back, power, xface: x, axis_lo })
 }
 
 /// Interpolación de las posiciones de una malla de tramo en los nodos de la malla COMÚN de la
