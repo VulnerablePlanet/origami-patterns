@@ -138,6 +138,9 @@ pub struct PaperMesh(pub Handle<Mesh>);
 pub struct PhysicsView {
     pub session: PhysicsSession,
     pub cp: engine::cp::CreasePattern,
+    /// Las hojas de cada pliegue de `cp` en la malla de la sesión y el levantado de sus líneas
+    /// (se construye una vez, en [`PhysicsView::new`]).
+    pub pattern_lines: crate::pattern_lines::PatternLines,
     /// ¿Ya se miró si la figura llega a plegarse? La medida solo existe con el
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
@@ -149,6 +152,22 @@ pub struct PhysicsView {
     /// Si el afinado estaba en marcha en el frame anterior. Sirve para detectar
     /// el instante en que TERMINA y rehacer el aviso.
     pub refining_last_frame: Option<bool>,
+}
+
+impl PhysicsView {
+    /// Una vista nueva de `session` sobre su patrón `cp`: calcula UNA vez de qué hojas de la
+    /// malla de la sesión es cada pliegue (las líneas del patrón se levantan sobre ellas).
+    pub fn new(session: PhysicsSession, cp: engine::cp::CreasePattern) -> Self {
+        let pattern_lines = crate::pattern_lines::PatternLines::new(&session.mesh.triangles, &cp);
+        Self {
+            session,
+            cp,
+            pattern_lines,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+        }
+    }
 }
 
 /// Sesión de simulación física activa (Fase 8.7). `None` = modo física apagado
@@ -1506,13 +1525,7 @@ fn physics_mode_toggle(
             // Una sesión nueva descarta el plegado y el afinado anteriores: lo
             // anotado ya no describe lo que hay en memoria (ver `Built3dRes`).
             built.invalidate();
-            session.0 = Some(PhysicsView {
-                session: s,
-                cp,
-                distortion_checked: false,
-                refinement_tried: false,
-                refining_last_frame: None,
-            })
+            session.0 = Some(PhysicsView::new(s, cp))
         }
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
@@ -2180,7 +2193,6 @@ fn draw_overlay(
     highlight: Res<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
     editor_mode: Res<EditorModeRes>,
-    camera: Single<&GlobalTransform, With<Camera3d>>,
     diag: Res<crate::fold_diagnosis::FoldDiagnosisRes>,
     editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
     editor_selection: Res<crate::editor_ui::EditorSelectionRes>,
@@ -2193,10 +2205,9 @@ fn draw_overlay(
     if figure.displayed || figure.drives {
         return;
     }
-    // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
-    // empatar en profundidad con la superficie sobre la que viven. Ver
-    // `fold_model::toward_eye`.
-    let eye = camera.translation();
+    // Las líneas de pliegue van SOLO en el anverso, levantadas una fracción del grosor sobre
+    // sus hojas y con prueba de profundidad real (`PatternLines`): ya no se adelantan hacia el
+    // ojo, que las sacaba por delante de las capas que las cubren y desde los dos lados.
     // Con el MODO EDITOR activo (4.1) el overlay del documento plegable se
     // suprime entero (creases, vértices, slider): la escena es la del editor
     // (`editor_ui::draw_editor` — papel del sketch, rejilla y trazos).
@@ -2254,13 +2265,8 @@ fn draw_overlay(
             } else {
                 crease_color(base, false, false)
             };
-            crease_line(
-                &mut pattern,
-                crease.assignment,
-                fold_model::toward_eye(positions[crease.v0], eye),
-                fold_model::toward_eye(positions[crease.v1], eye),
-                color,
-            );
+            let (a, b) = view.pattern_lines.segment(k, crease.v0, crease.v1, &positions);
+            crease_line(&mut pattern, crease.assignment, a, b, color);
         }
         return;
     }
@@ -2277,13 +2283,8 @@ fn draw_overlay(
         let hovered = selection.0.hovered() == Some(target);
         let selected = selection.0.is_selected(target);
         let color = crease_color(base, hovered, selected);
-        crease_line(
-            &mut pattern,
-            crease.assignment,
-            fold_model::toward_eye(positions[crease.v0], eye),
-            fold_model::toward_eye(positions[crease.v1], eye),
-            color,
-        );
+        let (a, b) = model.0.pattern_lines.segment(i, crease.v0, crease.v1, &positions);
+        crease_line(&mut pattern, crease.assignment, a, b, color);
     }
     for (i, p) in positions.iter().enumerate() {
         let target = PickTarget::Vertex(i);
@@ -2597,13 +2598,7 @@ mod built_invalidation_tests {
             Material::default(),
         )
         .expect("el Miura monta sesión");
-        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
-            session,
-            cp,
-            distortion_checked: false,
-            refinement_tried: false,
-            refining_last_frame: None,
-        });
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView::new(session, cp));
     }
 
     fn physics_is_off(world: &World) -> bool {

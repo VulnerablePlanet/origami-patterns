@@ -2214,13 +2214,7 @@ pub fn editor_build_finish(
                 Some(t) => BuildFeedback::Warning(t),
                 None => BuildFeedback::Idle,
             };
-            physics.0 = Some(crate::app::PhysicsView {
-                session: *sesion,
-                cp,
-                distortion_checked: false,
-                refinement_tried: false,
-                refining_last_frame: None,
-            });
+            physics.0 = Some(crate::app::PhysicsView::new(*sesion, cp));
             // Los vertices que bloquean (0 GDL) quedan como aviso localizable.
             out.rejection.0 = physics_rejection(&report, reason);
             // Un 3D nuevo: lo anotado antes ya no lo describe, lo de ahora sí.
@@ -3028,13 +3022,7 @@ mod reuse_tests {
             engine::physics::Material::default(),
         )
         .unwrap();
-        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
-            session,
-            cp,
-            distortion_checked: false,
-            refinement_tried: false,
-            refining_last_frame: None,
-        });
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView::new(session, cp));
         // Veredicto rígido ya decidido: el finish aplica un `Ready`.
         let model =
             crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();

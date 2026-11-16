@@ -16,6 +16,7 @@
 
 use crate::fold_fraction;
 use crate::gizmo_arc;
+use crate::pattern_lines::PatternLines;
 use bevy::math::Vec3;
 use engine::bar_hinge::{bar_hinge_solve, reconstruct_positions, BarHingeConfig, FoldTrajectory};
 use engine::cp::{CreaseAssignment, CreasePattern};
@@ -36,40 +37,15 @@ pub fn engine_to_render(p: &Point3<f64>) -> Vec3 {
     Vec3::new(p.x as f32, p.z as f32, -p.y as f32)
 }
 
-/// Fracción del camino punto→ojo que se adelantan las líneas de pliegue para
-/// ganar el desempate de profundidad. Ver [`toward_eye`].
-pub const DEPTH_OFFSET_RATIO: f32 = 0.002;
-
-/// Adelanta un punto hacia el OJO una fracción de su distancia a la cámara.
-///
-/// # El problema que resuelve
-///
-/// Las líneas de pliegue se dibujan EXACTAMENTE sobre la superficie del papel:
-/// son coplanares con los triángulos de la malla. En un buffer de profundidad
-/// de precisión finita eso es un empate, y quién gana depende del ángulo de
-/// vista — así que al girar el papel los pliegues parpadean y desaparecen a
-/// trozos. No es la luz ni el material: es z-fighting.
-///
-/// # Por qué hacia el ojo y no a lo largo de la normal
-///
-/// Desplazar por la normal de la superficie funcionaría por una cara y METERÍA
-/// la línea DENTRO del papel por la otra, y este papel se mira por los dos
-/// lados. Hacia el ojo es correcto se mire desde donde se mire.
-///
-/// # Por qué una fracción y no una distancia
-///
-/// El desplazamiento es RELATIVO a la distancia a la cámara, así que su efecto
-/// en pantalla es el mismo de cerca que de lejos. Una constante en unidades de
-/// mundo tendría que valer a la vez para un papel de 2 unidades visto desde
-/// medio metro y para uno encuadrado entero: no existe tal número. Es el mismo
-/// criterio de tolerancias RELATIVAS que usa el engine en `planar` y `molecule`.
-pub fn toward_eye(p: Vec3, eye: Vec3) -> Vec3 {
-    p + (eye - p) * DEPTH_OFFSET_RATIO
-}
+// Las líneas de pliegue ya no se adelantan hacia el ojo (`toward_eye`, retirado): van levantadas
+// una fracción del grosor sobre sus hojas, solo en el anverso. Ver `pattern_lines::PatternLines`.
 
 /// Modelo cargado: patrón, trayectoria de plegado y estado actual.
 pub struct FoldModel {
     pub cp: CreasePattern,
+    /// De qué hojas es cada pliegue y cuánto se levanta su línea sobre ellas (derivado de `cp`,
+    /// que no se reemplaza: cada patrón nuevo es un modelo nuevo).
+    pub pattern_lines: PatternLines,
     pub trajectory: FoldTrajectory,
     /// Posición fraccional sobre la trayectoria, en `[0, frames−1]`. Junto con
     /// `state` es el estado de verdad (los transforms de Bevy nunca lo son).
@@ -132,8 +108,11 @@ impl FoldModel {
         }
         let driving_crease = driving_crease_of(&trajectory);
         let state = trajectory.frames[0].state.clone();
+        // Las hojas de cada pliegue y el grosor del papel: una vez por modelo, no por fotograma.
+        let pattern_lines = PatternLines::new(&triangulate_fan(&cp), &cp);
         Ok(Self {
             cp,
+            pattern_lines,
             trajectory,
             position: 0.0,
             state,
