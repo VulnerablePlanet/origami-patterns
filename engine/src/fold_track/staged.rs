@@ -532,6 +532,10 @@ impl StageJob {
             self.state = JobState::Begin;
             return cost;
         }
+        if std::env::var_os("SPIKE_DIAG").is_some() && g.frames.len() % 15 == 0 {
+            let st = strain_motion_p99(&g.mesh, &x, sn, p.power, 1e-3);
+            eprintln!("  s {sn:.3} p99 {st:.2e} {}", g.kin.debug_strain(&g.mesh, &x, sn));
+        }
         g.frames.push(Frame { t: sn, x, snap: false });
         g.s = sn;
         self.s = sn;
@@ -544,11 +548,14 @@ impl StageJob {
         }
         if let (Some(b), true) = (&g.band, std::env::var_os("SPIKE_DIAG").is_some()) {
             eprintln!(
-                "SPIKE franja {}: {} nodos, desplazamiento max {:.1} tau, contactos max {}",
+                "SPIKE franja {}: {} nodos, desplazamiento max {:.1} tau, contactos max {}, \
+                 violacion del orden max {:.1} tau, pares > 1 tau max {}",
                 b.variant,
                 b.nodes(),
                 b.omax,
-                b.contacts_max
+                b.contacts_max,
+                -b.viol,
+                b.viol_n
             );
         }
         let Generated { mesh, frames, stats, .. } = *g;
