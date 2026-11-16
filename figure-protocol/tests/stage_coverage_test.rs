@@ -995,3 +995,203 @@ fn experimento_rectas_del_papel_en_el_colapso() {
         );
     }
 }
+
+// ------------------------------------------------------------ invertidos fusionados con estrechados
+
+/// Ángulo entre las normales de los dos triángulos de la arista `(a, b)` en el fotograma `x`
+/// (0 = plano, π = plegado del todo), con los triángulos antihorarios en el papel.
+fn dihedral_between(x: &[f32], t0: [u32; 3], t1: [u32; 3]) -> f64 {
+    let p = |i: u32| {
+        let k = 3 * i as usize;
+        [x[k] as f64, x[k + 1] as f64, x[k + 2] as f64]
+    };
+    let normal = |t: [u32; 3]| {
+        let (a, b, c) = (p(t[0]), p(t[1]), p(t[2]));
+        let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+        let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+        let n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt().max(1e-300);
+        [n[0] / l, n[1] / l, n[2] / l]
+    };
+    let (n0, n1) = (normal(t0), normal(t1));
+    (n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2]).clamp(-1.0, 1.0).acos()
+}
+
+/// Para cada pliegue de `creases`, su serie de ángulos (por fotograma) en la pista: la arista de
+/// malla más larga que cae sobre su segmento y separa dos caras distintas.
+fn crease_series(cp: &CreasePattern, tr: &FoldTrack, creases: &[usize]) -> Vec<(usize, Vec<f64>)> {
+    use std::collections::HashMap;
+    let mut edges: HashMap<(u32, u32), Vec<usize>> = HashMap::new();
+    for (k, t) in tr.triangles.iter().enumerate() {
+        for e in 0..3 {
+            let (a, b) = (t[e], t[(e + 1) % 3]);
+            edges.entry((a.min(b), a.max(b))).or_default().push(k);
+        }
+    }
+    let pp = |i: u32| (tr.paper[i as usize][0] as f64, tr.paper[i as usize][1] as f64);
+    let mut out = Vec::new();
+    for &c in creases {
+        let cr = &cp.creases[c];
+        let (p, q) = (cp.vertices[cr.v0].position, cp.vertices[cr.v1].position);
+        let (dx, dy) = (q.x - p.x, q.y - p.y);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-12);
+        let on = |(x, y): (f64, f64)| {
+            let s = ((x - p.x) * dx + (y - p.y) * dy) / len;
+            let d = ((x - p.x) * dy - (y - p.y) * dx).abs() / len;
+            d < 1e-4 * len.max(1.0) && s > -1e-4 && s < len + 1e-4
+        };
+        let mut best: Option<((u32, u32), usize, usize, f64)> = None;
+        for (&(a, b), ts) in &edges {
+            if ts.len() != 2 || tr.tri_face[ts[0]] == tr.tri_face[ts[1]] {
+                continue;
+            }
+            if on(pp(a)) && on(pp(b)) {
+                let (u, v) = (pp(a), pp(b));
+                let l = ((u.0 - v.0).powi(2) + (u.1 - v.1).powi(2)).sqrt();
+                if best.is_none_or(|bb| l > bb.3) {
+                    best = Some(((a, b), ts[0], ts[1], l));
+                }
+            }
+        }
+        if let Some((_, t0, t1, _)) = best {
+            let n = tr.frame_count();
+            let series: Vec<f64> = (0..n)
+                .map(|k| dihedral_between(tr.frame(k), tr.triangles[t0], tr.triangles[t1]))
+                .collect();
+            out.push((c, series));
+        }
+    }
+    out
+}
+
+/// Una fila de la tabla de una sonda (con la pista ya calculada).
+fn fusion_row(label: &str, secs: f64, tr: &FoldTrack) -> String {
+    let m = &tr.metrics;
+    let frames = tr.frame_count();
+    let arrive = matches!(tr.status, TrackStatus::Complete);
+    let pct = if m.pen_measured && frames > 0 {
+        100.0 * m.pen_frames as f64 / frames as f64
+    } else {
+        f64::NAN
+    };
+    format!(
+        "| {label} | {} | {:.1}s | {} | {} | {:.1} % ({} fot.) | {} | {:.1e} | {:.1e} | {} |",
+        if arrive { "SI".to_string() } else { short_status(&tr.status) },
+        secs,
+        m.work_units,
+        frames,
+        pct,
+        m.pen_frames,
+        m.pen_peak,
+        m.strain_motion_p99_max,
+        m.disp_max,
+        m.stage_units.iter().sum::<u64>()
+    )
+}
+
+/// MEDIDA (spike `invertido-fusionado`): ¿baja el traspaso si cada invertido de la grulla se anima
+/// JUNTO con los estrechados que lo cosen, de un tirón entre hitos? Casos A–E por sondas de
+/// `FoldTrackJob::probe_stage` sobre `fused_chain`. `FUSION_CASOS=A,B,...` (letras) filtra;
+/// `FUSION_OUT=ruta` añade las filas a ese archivo.
+#[test]
+#[ignore = "medida: invertidos de la grulla fusionados con los estrechados"]
+fn fusion_invertidos_grulla() {
+    let crane =
+        fold_file(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/crane.fold")))
+            .expect("crane.fold");
+    let (convex, fig) = certified(&crane).expect("figura de la grulla");
+    let mut mj = MilestoneJob::new(&convex, &fig, MilestoneParams::default()).unwrap();
+    while let MilestoneStep::Running { .. } = mj.step(u64::MAX) {}
+    let chain = mj.into_outcome().unwrap();
+    let folded: Vec<usize> = chain.milestones.iter().map(|m| m.folded().len()).collect();
+    println!("cadena (nº de pliegues por hito): {folded:?}");
+    // (grupo, nombre, lo, hi): el tramo va del hito `lo` al `hi`; hi == lo + 1 es la etapa sola
+    let cases: &[(char, &str, usize, usize)] = &[
+        ('A', "A cola 39->45", 1, 2),
+        ('A', "A cola 45->53", 2, 3),
+        ('A', "A cola INV 53->61", 3, 4),
+        ('A', "A cuello 61->69", 4, 5),
+        ('A', "A cuello 69->79", 5, 6),
+        ('A', "A cuello INV 79->87", 6, 7),
+        ('A', "A ala 87->94", 7, 8),
+        ('A', "A cabeza INV 94->102", 8, 9),
+        ('B', "B cuello fus 61->87", 4, 7),
+        ('C', "C cola fus 39->61", 1, 4),
+        ('D', "D cuello 69->87", 5, 7),
+        ('D', "D cola 45->61", 2, 4),
+        ('E', "E cabeza+ala 87->102", 7, 9),
+        ('E', "E todo 39->102", 1, 9),
+    ];
+    let only: Option<String> = std::env::var("FUSION_CASOS").ok();
+    let mut lines: Vec<String> = Vec::new();
+    for &(g, name, lo, hi) in cases {
+        if only.as_ref().is_some_and(|s| !s.contains(g)) {
+            continue;
+        }
+        if let Ok(s) = std::env::var("FUSION_SOLO") {
+            if !name.starts_with(&s) {
+                continue;
+            }
+        }
+        let ch = if hi == lo + 1 { chain.clone() } else { fused_chain(&chain, lo, hi) };
+        let t0 = Instant::now();
+        let mut job = engine::fold_track::FoldTrackJob::probe_stage(&convex, &fig, ch, lo);
+        while let engine::fold_track::TrackStep::Running { .. } = job.step(u64::MAX) {}
+        let tr = job.into_outcome().unwrap();
+        let secs = t0.elapsed().as_secs_f64();
+        let mut line = fusion_row(name, secs, &tr);
+        // ángulo de los pliegues de cada subetapa a lo largo del tramo
+        if matches!(tr.status, TrackStatus::Complete) && hi > lo + 1 {
+            for j in lo..hi {
+                let newly: Vec<usize> = chain.milestones[j + 1]
+                    .folded()
+                    .into_iter()
+                    .filter(|&c| !chain.milestones[j].assignment[c].is_fold())
+                    .collect();
+                let flipped: Vec<usize> =
+                    chain.operation(j).map(|o| o.flipped.clone()).unwrap_or_default();
+                let kind = chain.operation(j).map(|o| op_letter(o.kind)).unwrap_or('-');
+                for (what, set) in [("nuevos", &newly), ("volteados", &flipped)] {
+                    let ser = crease_series(&convex, &tr, set);
+                    if ser.is_empty() {
+                        continue;
+                    }
+                    // la pista va del menos al más plegado: su orden de fotogramas es el de la serie
+                    let mut worst_drop = 0.0f64;
+                    let mut min_th = f64::INFINITY;
+                    let mut reopened = 0;
+                    for (_, s) in &ser {
+                        let mut peak = 0.0f64;
+                        let mut drop = 0.0f64;
+                        for &th in s {
+                            peak = peak.max(th);
+                            drop = drop.max(peak - th);
+                            min_th = min_th.min(th);
+                        }
+                        worst_drop = worst_drop.max(drop);
+                        if drop.to_degrees() > 10.0 {
+                            reopened += 1;
+                        }
+                    }
+                    line.push_str(&format!(
+                        "\n|   subetapa {}->{} ({kind}) {what}: {} pliegues medidos de {}; reapertura max {:.0} grados; {} reabiertos >10 grados; |theta| min {:.1} grados |",
+                        chain.milestones[j].folded().len(),
+                        chain.milestones[j + 1].folded().len(),
+                        ser.len(),
+                        set.len(),
+                        worst_drop.to_degrees(),
+                        reopened,
+                        min_th.to_degrees()
+                    ));
+                }
+            }
+        }
+        println!("{line}");
+        lines.push(line);
+        if let Ok(path) = std::env::var("FUSION_OUT") {
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                let _ = writeln!(f, "{}", lines.last().unwrap());
+            }
+        }
+    }
+}
