@@ -99,6 +99,11 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
     app.update();
     app.update();
     assert!(matches!(screen(&app), AppScreen::Editor(None)));
+    // El 3D arranca con «Sombrear por capas» elegido (se pinta en cuanto hay pista completa).
+    assert!(
+        app.world().resource::<client::appearance::RenderAppearance>().layer_shading(),
+        "la apariencia no arranca sombreando por capas"
+    );
     let en_editor = probes(&app);
     assert!(en_editor.pre_editor >= 2, "PreUpdate no corrio en Editor: {en_editor:?}");
     assert!(en_editor.update_editor >= 2, "Update no corrio en Editor: {en_editor:?}");

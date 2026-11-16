@@ -22,7 +22,7 @@ use crate::appearance::RenderAppearance;
 use crate::appearance_render::{set_float3, set_sequential_indices, side_visibility, FigureSide};
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
 use crate::final_figure::{layer_support, FigureState, FinalFigureRes};
-use crate::fold_model::{crease_base_color, fill_flat_shaded, toward_eye, MeshBuffers};
+use crate::fold_model::{crease_base_color, fill_flat_shaded, MeshBuffers};
 use crate::track_layers::{self, TrackLayers};
 use crate::track_view::{self, Adoption, TrackPose};
 use figure_protocol::FigureMesh;
@@ -153,6 +153,15 @@ pub struct TrackCache {
     pub hash: Option<u64>,
     pub triangles: Vec<[usize; 3]>,
     pub creases: Vec<track_view::CreaseEdge>,
+    /// Un triángulo de la malla por cada tramo de `creases` (su hoja: de él sale el lado del
+    /// anverso en que se dibuja la línea). `NO_TRIANGLE` si no hay.
+    pub edge_tris: Vec<u32>,
+    /// Cuánto se levantan las líneas sobre su hoja (una fracción del grosor del papel; ver
+    /// [`crate::pattern_lines`]).
+    pub line_lift: f32,
+    /// Los tramos ya levantados del fotograma que se ve. Los reescribe [`TrackCache::refresh_lines`]
+    /// SOLO cuando cambia el fotograma; los fotogramas quietos solo los dibujan.
+    pub lines: Vec<(CreaseAssignment, Vec3, Vec3)>,
     /// Capa de cada triángulo (modo «Capas por color»); vacío si la figura aún no está.
     pub layers: TrackLayers,
     /// Coordenadas de textura (papel sin plegar), tres por triángulo; no cambian con la barra.
@@ -175,11 +184,22 @@ impl TrackCache {
         figure: Option<(&FigureMesh, &TrackPose)>,
     ) -> TrackCache {
         let triangles = track_view::triangle_indices(track);
+        let creases: Vec<_> = cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default();
+        // El grosor del papel: el de la figura certificada si está; si no, el del patrón (la
+        // misma fórmula del motor). Sin patrón no hay líneas que levantar.
+        let thickness = match (figure, cp) {
+            (Some((mesh, _)), _) => mesh.thickness,
+            (None, Some(cp)) => engine::flat_figure::paper_thickness(cp),
+            (None, None) => 0.0,
+        };
         TrackCache {
             hash: Some(hash),
             uvs: crate::paper_grain::grain_uvs(track, &triangles),
+            edge_tris: crate::pattern_lines::edge_triangles(&triangles, &creases),
+            line_lift: crate::pattern_lines::lift_distance(thickness),
+            lines: Vec::with_capacity(creases.len()),
             triangles,
-            creases: cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default(),
+            creases,
             layers: figure
                 .map(|(mesh, pose)| track_layers::track_layers(track, pose, mesh))
                 .unwrap_or_default(),
@@ -189,16 +209,31 @@ impl TrackCache {
         }
     }
 
-    /// Los extremos (posición de render) de cada tramo de pliegue con la asignación, para el
-    /// fotograma que se ve. Salta los tramos con un nodo fuera de rango (caché de otra pista).
-    pub fn crease_segments(&self) -> impl Iterator<Item = (CreaseAssignment, Vec3, Vec3)> + '_ {
-        self.creases.iter().filter_map(|e| {
-            Some((
-                e.assignment,
-                *self.positions.get(e.a as usize)?,
-                *self.positions.get(e.b as usize)?,
-            ))
-        })
+    /// Rehace [`TrackCache::lines`] para el fotograma que se ve: los extremos (posición de
+    /// render) de cada tramo de pliegue con su asignación, levantados `line_lift` por el lado del
+    /// ANVERSO de su triángulo (ver [`crate::pattern_lines`]). Salta los tramos con un nodo fuera
+    /// de rango (caché de otra pista); sin triángulo conocido el tramo va sin levantar. Reusa el
+    /// búfer: coste de un producto vectorial por tramo, y solo al cambiar el fotograma.
+    pub fn refresh_lines(&mut self) {
+        self.lines.clear();
+        for (i, e) in self.creases.iter().enumerate() {
+            let (Some(&a), Some(&b)) =
+                (self.positions.get(e.a as usize), self.positions.get(e.b as usize))
+            else {
+                continue;
+            };
+            let normal = self
+                .edge_tris
+                .get(i)
+                .and_then(|&t| self.triangles.get(t as usize))
+                .and_then(|tri| {
+                    let [p, q, r] = tri.map(|n| self.positions.get(n).copied());
+                    Some(crate::pattern_lines::front_normal(p?, q?, r?))
+                })
+                .unwrap_or(Vec3::ZERO);
+            let (a, b) = crate::pattern_lines::lifted(a, b, normal, self.line_lift);
+            self.lines.push((e.assignment, a, b));
+        }
     }
 }
 
@@ -225,27 +260,22 @@ pub fn build_track_cache(
 }
 
 /// Sistema: los pliegues (montaña continua, valle discontinuo) sobre el papel del fotograma que
-/// se ve, con los mismos colores y trazos que en el plegado de siempre. Después de
-/// `sync_track_view`. Con la pista al mando el overlay de siempre calla (`draw_overlay`).
+/// se ve, con los mismos colores y trazos que en el plegado de siempre, pero finos
+/// ([`crate::pattern_lines::PATTERN_LINE_WIDTH`]) y solo en el ANVERSO, con prueba de profundidad
+/// real: las tapa cualquier hoja que tengan delante. Después de `sync_track_view`. Con la pista
+/// al mando el overlay de siempre calla (`draw_overlay`). Solo envía a la GPU lo ya calculado
+/// (`TrackCache::lines`): no mira la cámara ni calcula nada por fotograma.
 pub fn draw_track_creases(
     figure: Res<FinalFigureRes>,
     cache: Res<TrackCache>,
-    camera: Single<&GlobalTransform, With<Camera3d>>,
-    mut gizmos: Gizmos,
+    mut gizmos: Gizmos<crate::pattern_lines::PatternGizmos>,
 ) {
     if !figure.drives || cache.hash != figure.current_hash {
         return;
     }
-    let eye = camera.translation();
-    for (assignment, a, b) in cache.crease_segments() {
+    for &(assignment, a, b) in &cache.lines {
         let Some(base) = crease_base_color(assignment) else { continue };
-        crease_line(
-            &mut gizmos,
-            assignment,
-            toward_eye(a, eye),
-            toward_eye(b, eye),
-            Color::srgb(base[0], base[1], base[2]),
-        );
+        crease_line(&mut gizmos, assignment, a, b, Color::srgb(base[0], base[1], base[2]));
     }
 }
 
@@ -344,6 +374,8 @@ pub fn sync_track_view(
             &mut cache.scratch_positions,
             &mut cache.scratch_normals,
         );
+        // Las líneas del patrón del fotograma nuevo (levantadas sobre su hoja), una vez por cambio.
+        cache.refresh_lines();
         if let Some(mesh) = meshes.get_mut(&paper.0) {
             set_float3(mesh, Mesh::ATTRIBUTE_POSITION, &cache.scratch_positions);
             set_float3(mesh, Mesh::ATTRIBUTE_NORMAL, &cache.scratch_normals);
@@ -854,21 +886,75 @@ mod tests {
         }
     }
 
-    /// GARANTIZA: los tramos de pliegue salen en las posiciones del fotograma mostrado, y los que
-    /// apuntan a un nodo que no existe (caché de otra pista) se saltan sin pánico.
-    #[test]
-    fn crease_segments_use_the_shown_frame_and_skip_missing_nodes() {
+    /// Una caché de un triángulo con un tramo de valle (nodos 0-1) y otro con un nodo que no
+    /// existe (caché de otra pista), con la separación `lift`.
+    fn one_triangle_cache(positions: Vec<Vec3>, lift: f32) -> TrackCache {
         use crate::track_view::CreaseEdge;
-        let cache = TrackCache {
-            positions: vec![Vec3::ZERO, Vec3::X],
+        TrackCache {
+            positions,
+            triangles: vec![[0, 1, 2]],
             creases: vec![
                 CreaseEdge { a: 0, b: 1, assignment: CreaseAssignment::Valley },
                 CreaseEdge { a: 0, b: 9, assignment: CreaseAssignment::Mountain },
             ],
+            edge_tris: vec![0, 0],
+            line_lift: lift,
             ..Default::default()
-        };
-        let segs: Vec<_> = cache.crease_segments().collect();
-        assert_eq!(segs, vec![(CreaseAssignment::Valley, Vec3::ZERO, Vec3::X)]);
+        }
+    }
+
+    /// GARANTIZA: los tramos de pliegue salen en las posiciones del fotograma mostrado, levantados
+    /// por el lado del ANVERSO de su triángulo (hacia `+Y` con el papel plano), y los que apuntan a
+    /// un nodo que no existe (caché de otra pista) se saltan sin pánico.
+    #[test]
+    fn crease_lines_use_the_shown_frame_lifted_on_the_front_side() {
+        // Papel plano del visor: (x, y) -> (x, 0, -y).
+        let flat = vec![Vec3::ZERO, Vec3::X, -Vec3::Z];
+        let mut cache = one_triangle_cache(flat, 0.01);
+        cache.refresh_lines();
+        assert_eq!(
+            cache.lines,
+            vec![(CreaseAssignment::Valley, Vec3::new(0.0, 0.01, 0.0), Vec3::new(1.0, 0.01, 0.0))]
+        );
+    }
+
+    /// GARANTIZA: con el papel VUELTO (el anverso mira hacia abajo, como las capas de atrás de la
+    /// figura plegada) la línea se levanta hacia abajo: sigue en el anverso de SU hoja, así que
+    /// desde el otro lado la tapa la propia hoja. Sin triángulo conocido o sin separación la línea
+    /// no se mueve; y la lista se REEMPLAZA (no crece) en cada refresco.
+    #[test]
+    fn crease_lines_follow_the_front_side_when_the_sheet_is_flipped() {
+        let flipped = vec![Vec3::ZERO, Vec3::X, Vec3::Z];
+        let mut cache = one_triangle_cache(flipped, 0.01);
+        cache.refresh_lines();
+        let (_, a, b) = cache.lines[0];
+        assert_eq!((a, b), (Vec3::new(0.0, -0.01, 0.0), Vec3::new(1.0, -0.01, 0.0)));
+        cache.refresh_lines();
+        assert_eq!(cache.lines.len(), 1, "se reemplaza, no se acumula");
+        cache.edge_tris = vec![crate::pattern_lines::NO_TRIANGLE; 2];
+        cache.refresh_lines();
+        assert_eq!(cache.lines[0].1, Vec3::ZERO, "sin triángulo no hay lado: no se mueve");
+    }
+
+    /// GARANTIZA, con la Miura real por etapas: al construir la caché cada tramo del documento
+    /// conoce un triángulo de la malla y la separación sale del GROSOR de la figura certificada
+    /// (0,25 de él), con lo que las líneas caben en el hueco entre dos hojas.
+    #[test]
+    fn the_cache_knows_a_triangle_per_crease_edge_and_the_lift_from_the_paper_thickness() {
+        let (cp, track, mesh) = staged_miura();
+        let pose = TrackPose::of(&track).unwrap();
+        let cache = TrackCache::build(1, &track, Some(&cp), Some((&mesh, &pose)));
+        assert!(!cache.creases.is_empty());
+        assert_eq!(cache.edge_tris.len(), cache.creases.len());
+        assert!(cache.edge_tris.iter().all(|&t| (t as usize) < cache.triangles.len()));
+        let want = crate::pattern_lines::lift_distance(mesh.thickness);
+        assert!(want > 0.0);
+        assert_eq!(cache.line_lift, want);
+        // Sin figura el grosor sale del patrón: es el mismo número (misma fórmula del motor).
+        let no_figure = TrackCache::build(1, &track, Some(&cp), None);
+        let from_pattern =
+            crate::pattern_lines::lift_distance(engine::flat_figure::paper_thickness(&cp));
+        assert_eq!(no_figure.line_lift, from_pattern);
     }
 
     /// Dos fotogramas de un triángulo; en el primero (barra a 0) el triángulo 0 se atraviesa.

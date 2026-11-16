@@ -231,6 +231,18 @@ pub enum LayerSupport {
 }
 
 impl RenderAppearance {
+    /// La apariencia con la que ARRANCA la app: la de siempre pero con «Sombrear por capas»
+    /// elegido (un marcado de capas por defecto). Mientras no hay plegado completo se pinta el
+    /// natural ([`RenderAppearance::effective_mode`]) y el sombreado entra solo en cuanto la
+    /// pista está lista. Es una ELECCIÓN inicial: si el usuario la apaga, nada la vuelve a
+    /// encender (el recurso es de la app, igual que el resto de ajustes de aspecto: no se guarda
+    /// en el archivo ni entre ejecuciones). `Default` sigue siendo el neutro (natural).
+    pub fn at_startup() -> Self {
+        let mut app = Self::default();
+        app.set_layer_shading(true);
+        app
+    }
+
     /// ¿Está encendido «Sombrear por capas» (el modo «Densidad de capas»)?
     pub fn layer_shading(&self) -> bool {
         self.mode == ViewMode::LayerDensity
@@ -802,6 +814,30 @@ mod tests {
         let mut app = RenderAppearance { mode: ViewMode::LayerDensity, ..Default::default() };
         app.set_layer_shading(false);
         assert_eq!(app.mode, ViewMode::Natural, "sin modo anterior: el natural");
+    }
+
+    /// GARANTIZA: la app ARRANCA con «Sombrear por capas» elegido; mientras no hay plegado completo
+    /// se pinta el natural (sin engañar) y con el plegado listo se pinta el sombreado solo; si el
+    /// usuario lo apaga, ningún cambio de disponibilidad lo vuelve a encender.
+    #[test]
+    fn the_app_starts_shading_by_layers_and_respects_the_users_switch_off() {
+        use LayerSupport::{Available, NeedsBarAtEnd, NeedsCompleteFold};
+        let mut app = RenderAppearance::at_startup();
+        assert!(app.layer_shading(), "elegido al arrancar");
+        assert_eq!(app.shading_return, ViewMode::Natural, "al apagarlo vuelve al natural");
+        assert_eq!(app.effective_mode(NeedsCompleteFold), ViewMode::Natural, "pista sin lista");
+        assert_eq!(app.effective_mode(NeedsBarAtEnd), ViewMode::LayerDensity);
+        assert_eq!(app.effective_mode(Available), ViewMode::LayerDensity, "listo: se activa solo");
+        // El resto, como siempre.
+        let neutral = RenderAppearance::default();
+        assert_eq!(RenderAppearance { mode: neutral.mode, ..app.clone() }, neutral);
+        // El usuario lo apaga: se queda apagado pase lo que pase con la pista.
+        app.set_layer_shading(false);
+        assert_eq!(app.mode, ViewMode::Natural);
+        for support in [NeedsCompleteFold, NeedsBarAtEnd, Available, Available] {
+            assert_eq!(app.effective_mode(support), ViewMode::Natural, "{support:?}");
+            assert!(!app.layer_shading());
+        }
     }
 
     /// GARANTIZA, sobre la figura final: cada región toma su tono de sus capas reales (1, 2 y 3

@@ -337,6 +337,13 @@ impl Plugin for ClientPlugin {
                 // no hay foco que sanear ni pliegue que pulsar.
                 .in_set(ScreenSet::Editor),
         );
+        // Las líneas del patrón en 3D: su propio grupo de gizmos, con el trazo fino
+        // (`pattern_lines::PATTERN_LINE_WIDTH`) sin tocar el de los demás gizmos.
+        bevy::gizmos::AppGizmoBuilder::insert_gizmo_config(
+            app,
+            crate::pattern_lines::PatternGizmos,
+            crate::pattern_lines::pattern_gizmo_config(),
+        );
         app.add_plugins(EguiPlugin::default())
             // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
             // recogida de respuestas del almacén. Ver `app_screen`.
@@ -399,7 +406,8 @@ impl Plugin for ClientPlugin {
             // (`main`) la ponga; es de la APP, no de la sesión.
             .init_resource::<crate::final_figure::TrackDiskRes>()
             // La apariencia del 3D es de la APP, no de la sesión: ver `appearance`.
-            .init_resource::<crate::appearance::RenderAppearance>()
+            // y arranca con «Sombrear por capas» elegido (`RenderAppearance::at_startup`).
+            .insert_resource(crate::appearance::RenderAppearance::at_startup())
             .init_resource::<crate::appearance_render::AppearanceStatus>()
             .init_resource::<crate::track_systems::TrackCache>()
             .add_message::<UiActionMsg>()
@@ -2129,8 +2137,8 @@ const VALLEY_GAP: f32 = 0.04;
 
 /// Dibuja un pliegue. El VALLE va discontinuo y la montaña continua: el patrón de trazo distingue
 /// los dos sin depender del rojo y el azul (accesibilidad, guía §3.4). Los demás, continuos.
-pub(crate) fn crease_line(
-    gizmos: &mut Gizmos,
+pub(crate) fn crease_line<Config: bevy::gizmos::config::GizmoConfigGroup>(
+    gizmos: &mut Gizmos<Config>,
     assignment: engine::cp::CreaseAssignment,
     a: Vec3,
     b: Vec3,
@@ -2178,6 +2186,7 @@ fn draw_overlay(
     editor_selection: Res<crate::editor_ui::EditorSelectionRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
     mut gizmos: Gizmos,
+    mut pattern: Gizmos<crate::pattern_lines::PatternGizmos>,
 ) {
     // Con la FIGURA FINAL a la vista, las líneas de pliegue del modelo animado (que sigue
     // oculto debajo) serían un patrón fantasma encima de otra forma.
@@ -2246,7 +2255,7 @@ fn draw_overlay(
                 crease_color(base, false, false)
             };
             crease_line(
-                &mut gizmos,
+                &mut pattern,
                 crease.assignment,
                 fold_model::toward_eye(positions[crease.v0], eye),
                 fold_model::toward_eye(positions[crease.v1], eye),
@@ -2269,7 +2278,7 @@ fn draw_overlay(
         let selected = selection.0.is_selected(target);
         let color = crease_color(base, hovered, selected);
         crease_line(
-            &mut gizmos,
+            &mut pattern,
             crease.assignment,
             fold_model::toward_eye(positions[crease.v0], eye),
             fold_model::toward_eye(positions[crease.v1], eye),
