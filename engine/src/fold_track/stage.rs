@@ -402,10 +402,6 @@ pub(crate) struct Kinematic {
     xface: Vec<bool>,
     /// El eje en `lo` (el de `hi` es `guide.p`): a la altura media de la bisagra en cada hito.
     axis_lo: V3,
-    /// SPIKE (b): desplazamiento vertical del eje de cada nodo de `X` en `hi` y en `lo` (la
-    /// altura de SU bisagra respecto del eje común, atenuada con la distancia a ella).
-    lift_hi: Vec<f64>,
-    lift_lo: Vec<f64>,
 }
 
 impl Kinematic {
@@ -417,78 +413,18 @@ impl Kinematic {
         let (c, sn) = (phi.cos(), phi.sin());
         // el eje se mueve con la altura media de la bisagra (de la de `lo` a la de `hi`)
         let a = self.axis_lo + (self.guide.p - self.axis_lo) * w;
-        let z = V3::new(0.0, 0.0, 1.0);
         (0..self.hi.len())
             .map(|i| {
                 if self.guide.xnode[i] {
-                    // la forma de X en el marco que gira con ella, relativa al eje (de su capa)
-                    let (lh, ll) = (z * self.lift_hi[i], z * self.lift_lo[i]);
-                    let y = (self.back[i] - self.axis_lo - ll)
-                        + ((self.hi[i] - self.guide.p - lh) - (self.back[i] - self.axis_lo - ll))
-                            * w;
-                    a + ll + (lh - ll) * w + self.guide.spin(&y, c, sn)
+                    // la forma de X en el marco que gira con ella, relativa al eje
+                    let y = (self.back[i] - self.axis_lo)
+                        + ((self.hi[i] - self.guide.p) - (self.back[i] - self.axis_lo)) * w;
+                    a + self.guide.spin(&y, c, sn)
                 } else {
                     self.lo[i] + (self.hi[i] - self.lo[i]) * w
                 }
             })
             .collect()
-    }
-
-    /// SPIKE: aristas medidas, y estiradas > 5e-3 por clase de sus nodos (0 X, 1 resto, 2
-    /// bisagra) y anillo mínimo (distancia por aristas a la bisagra), con el máximo de cada clase.
-    pub fn debug_strain(&self, mesh: &SimMesh, x: &[V3], s: f64) -> String {
-        let faces = node_faces(mesh);
-        let n = mesh.paper.len();
-        let cls: Vec<u8> = (0..n)
-            .map(|i| {
-                let xa = faces[i].iter().any(|&f| self.xface[f]);
-                let ra = faces[i].iter().any(|&f| !self.xface[f]);
-                match (xa, ra) {
-                    (true, true) => 2,
-                    (true, false) => 0,
-                    _ => 1,
-                }
-            })
-            .collect();
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for e in &mesh.edges {
-            adj[e.a].push(e.b);
-            adj[e.b].push(e.a);
-        }
-        let mut ring = vec![99usize; n];
-        let mut front: Vec<usize> = (0..n).filter(|&i| cls[i] == 2).collect();
-        for &i in &front {
-            ring[i] = 0;
-        }
-        for k in 1..20 {
-            let mut next = Vec::new();
-            for &i in &front {
-                for &j in &adj[i] {
-                    if ring[j] == 99 {
-                        ring[j] = k;
-                        next.push(j);
-                    }
-                }
-            }
-            front = next;
-        }
-        let w = s.clamp(0.0, 1.0).powf(self.power);
-        let mut total = 0;
-        let mut by: std::collections::BTreeMap<(u8, u8, usize), (usize, f64)> = Default::default();
-        for e in &mesh.edges {
-            if e.lp < 1e-3 {
-                continue;
-            }
-            total += 1;
-            let st = (((x[e.a] - x[e.b]).norm() - (e.ll + w * (e.lf - e.ll))) / e.lp).abs();
-            if st > 5e-3 {
-                let (a, b) = (cls[e.a].min(cls[e.b]), cls[e.a].max(cls[e.b]));
-                let c = by.entry((a, b, ring[e.a].min(ring[e.b]))).or_insert((0, 0.0));
-                c.0 += 1;
-                c.1 = c.1.max(st);
-            }
-        }
-        format!("aristas {total}, estiradas (clases, anillo) -> (n, max) {by:?}")
     }
 
     /// Distancia máxima de un nodo de `X` al eje (unidades de D): fija el paso del giro.
@@ -534,40 +470,11 @@ pub(crate) struct Band {
     sign: f64,
     /// Coste de una factorización del subproblema (multiplicaciones-sumas).
     pub step_flops: u64,
-    /// SPIKE: variante (`plane`, `free`, `contact`), región de contacto (nodos y triángulos de la
-    /// malla del tramo), nodo local de cada nodo global, grosor y parámetros del contacto.
-    pub variant: String,
-    region_nodes: Vec<usize>,
-    region_tris: Vec<[usize; 3]>,
-    local: Vec<usize>,
-    tau: f64,
-    pub omax: f64,
-    pub contacts_max: usize,
-    pub viol: f64,
-    pub viol_n: usize,
-    /// Unidades extra (búsqueda de contactos) del último fotograma.
-    pub extra_flops: u64,
-}
-
-fn spike_f(name: &str, def: f64) -> f64 {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(def)
 }
 
 impl Band {
     /// La franja de `kin` sobre `mesh`, o `None` si no hay bisagra.
-    pub fn new(
-        kin: &Kinematic,
-        mesh: &SimMesh,
-        params: super::model::Params,
-        tau: f64,
-    ) -> Option<Band> {
-        let variant = std::env::var("SPIKE_V").unwrap_or_else(|_| "plane".into());
-        if variant == "none" {
-            return None;
-        }
-        let band_rings = spike_f("SPIKE_RINGS", BAND_RINGS as f64) as usize;
-        let reach_rings = band_rings + spike_f("SPIKE_CRINGS", 4.0) as usize;
-        let hinge_free = variant.contains("hfree");
+    pub fn new(kin: &Kinematic, mesh: &SimMesh, params: super::model::Params) -> Option<Band> {
         let n = mesh.paper.len();
         let faces = node_faces(mesh);
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
@@ -587,7 +494,7 @@ impl Band {
         if front.is_empty() {
             return None;
         }
-        for k in 1..=reach_rings {
+        for k in 1..=BAND_RINGS {
             let mut next = Vec::new();
             for &i in &front {
                 for &j in &adj[i] {
@@ -599,18 +506,8 @@ impl Band {
             }
             front = next;
         }
-        let region_nodes: Vec<usize> = (0..n).filter(|&i| ring[i].is_some()).collect();
-        let region_tris: Vec<[usize; 3]> = mesh
-            .tris
-            .iter()
-            .filter(|t| t.iter().all(|&v| ring[v].is_some()))
-            .copied()
-            .collect();
-        // libres: los anillos 1.. (la bisagra, anillo 0, queda fija salvo en `hfree`)
-        let free_g: Vec<bool> = ring
-            .iter()
-            .map(|r| r.is_some_and(|k| (k > 0 || hinge_free) && k <= band_rings))
-            .collect();
+        // libres: los anillos 1.. (la bisagra, anillo 0, queda fija)
+        let free_g: Vec<bool> = ring.iter().map(|r| r.is_some_and(|k| k > 0)).collect();
         // los elementos que tocan un nodo libre, y todos sus nodos
         let mut used = free_g.clone();
         let touching: Vec<&super::mesh::Edge> =
@@ -690,109 +587,7 @@ impl Band {
             u: kin.guide.u,
             sign: kin.guide.sign,
             step_flops,
-            variant,
-            region_nodes,
-            region_tris,
-            local,
-            tau,
-            omax: 0.0,
-            contacts_max: 0,
-            viol: 0.0,
-            viol_n: 0,
-            extra_flops: 0,
         })
-    }
-
-    /// SPIKE: restricciones de contacto unilateral del fotograma, con el lado y el hueco leídos
-    /// en lo GENERADO `x` (que no cruza capas): para cada nodo de la región y cada triángulo
-    /// de la región a menos de `reach` de su plano y que lo cubre en proyección, `σ·n·(x_i −
-    /// Σλx_j) ≥ min(δ, hueco generado)`; solo si alguno de los cuatro nodos es libre.
-    fn contacts(&mut self, x: &[V3]) -> Vec<super::model::Contact> {
-        let tau = self.tau;
-        let reach = spike_f("SPIKE_REACH", 3.0) * tau;
-        let delta = spike_f("SPIKE_DELTA", 0.5) * tau;
-        let local = &self.local;
-        let free = &self.free;
-        let freeg = |g: usize| {
-            let l = local[g];
-            l != usize::MAX && free[l]
-        };
-        // rejilla por cajas de los triángulos (ensanchadas `reach`)
-        let mut ext = 0.0;
-        let boxes: Vec<[f64; 6]> = self
-            .region_tris
-            .iter()
-            .map(|t| {
-                let mut b = [f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN];
-                for &v in t {
-                    for k in 0..3 {
-                        b[k] = b[k].min(x[v][k] - reach);
-                        b[k + 3] = b[k + 3].max(x[v][k] + reach);
-                    }
-                }
-                ext += (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]);
-                b
-            })
-            .collect();
-        let cell = (ext / boxes.len().max(1) as f64).max(1e-9);
-        let key = |v: f64| (v / cell).floor() as i64;
-        let mut grid: std::collections::HashMap<(i64, i64, i64), Vec<usize>> = Default::default();
-        for (t, b) in boxes.iter().enumerate() {
-            for gx in key(b[0])..=key(b[3]) {
-                for gy in key(b[1])..=key(b[4]) {
-                    for gz in key(b[2])..=key(b[5]) {
-                        grid.entry((gx, gy, gz)).or_default().push(t);
-                    }
-                }
-            }
-        }
-        let mut out = Vec::new();
-        let mut tests = 0u64;
-        for &i in &self.region_nodes {
-            let p = x[i];
-            let Some(list) = grid.get(&(key(p.x), key(p.y), key(p.z))) else { continue };
-            for &t in list {
-                let tr = self.region_tris[t];
-                if tr.contains(&i) || !(freeg(i) || tr.iter().any(|&v| freeg(v))) {
-                    continue;
-                }
-                tests += 1;
-                let (a, b, c) = (x[tr[0]], x[tr[1]], x[tr[2]]);
-                let nn = (b - a).cross(&(c - a));
-                let area2 = nn.norm();
-                if area2 < 1e-300 {
-                    continue;
-                }
-                let n = nn / area2;
-                let d = n.dot(&(p - a));
-                if d.abs() > reach || d.abs() < 1e-3 * tau {
-                    continue;
-                }
-                let q = p - n * d;
-                let l0 = (b - q).cross(&(c - q)).dot(&n) / area2;
-                let l1 = (c - q).cross(&(a - q)).dot(&n) / area2;
-                let l2 = 1.0 - l0 - l1;
-                if l0 < -0.02 || l1 < -0.02 || l2 < -0.02 {
-                    continue;
-                }
-                let sn = n * d.signum();
-                let gap = delta.min(d.abs());
-                let mut terms = Vec::with_capacity(4);
-                let mut c0 = -gap;
-                for (v, w) in [(i, 1.0), (tr[0], -l0), (tr[1], -l1), (tr[2], -l2)] {
-                    let l = local[v];
-                    if l == usize::MAX {
-                        c0 += w * sn.dot(&x[v]);
-                    } else {
-                        terms.push((l, w));
-                    }
-                }
-                out.push(super::model::Contact { terms, n: sn, c0 });
-            }
-        }
-        self.extra_flops = tests * 60 + (self.region_tris.len() as u64) * 40;
-        self.contacts_max = self.contacts_max.max(out.len());
-        out
     }
 
     /// Nodos del subproblema (libres y fijos).
@@ -823,25 +618,12 @@ impl Band {
                 _ => (*p, V3::zeros()),
             })
             .collect();
-        if self.variant.contains("plane") {
-            self.model.plane = Some((plane, PIN_K));
-        }
-        self.extra_flops = 0;
-        if self.variant.contains("contact") {
-            let cs = self.contacts(x);
-            self.model.contact = Some((cs, spike_f("SPIKE_KC", 1e5)));
-        }
+        self.model.plane = Some((plane, PIN_K));
         let guess: Vec<V3> = gen
             .iter()
             .zip(&self.offset)
             .zip(&self.free)
-            .map(|((p, o), &f)| {
-                if f && std::env::var_os("SPIKE_NOWARM").is_none() {
-                    p + o
-                } else {
-                    *p
-                }
-            })
+            .map(|((p, o), &f)| if f { p + o } else { *p })
             .collect();
         let cur: Vec<f64> = self
             .model
@@ -856,64 +638,15 @@ impl Band {
                 }
             })
             .collect();
-        let probe = (std::env::var_os("SPIKE_DIAG").is_some() && !self.variant.contains("contact"))
-            .then(|| self.contacts(x));
-        let proj = self.variant.contains("proj").then(|| self.contacts(x));
-        if proj.is_some() {
-            self.model.contact = None;
-        }
         let mut r = super::model::Relax::start(&self.model, guess, cur, s);
         let mut steps = 0;
         while !r.finished(&self.model) {
             r.step(&self.model, &mut self.sky);
             steps += 1;
-            if let Some(cs) = &proj {
-                // SPIKE (a, proyección): cada iterado se proyecta sobre el orden conocido
-                // (Gauss-Seidel sobre los nodos libres) y la relajación sigue desde ahí
-                let mut y = r.x.clone();
-                for _ in 0..10 {
-                    for c in cs {
-                        let v: f64 =
-                            c.terms.iter().map(|&(l, w)| w * c.n.dot(&y[l])).sum::<f64>() + c.c0;
-                        if v >= 0.0 {
-                            continue;
-                        }
-                        let den: f64 =
-                            c.terms.iter().filter(|t| self.free[t.0]).map(|t| t.1 * t.1).sum();
-                        if den <= 0.0 {
-                            continue;
-                        }
-                        for &(l, w) in &c.terms {
-                            if self.free[l] {
-                                y[l] += c.n * (-v / den * w);
-                            }
-                        }
-                    }
-                }
-                let cur = r.cur.clone();
-                let it = r.gmax;
-                r = super::model::Relax::start(&self.model, y, cur, s);
-                if !it.is_finite() || steps as usize >= self.model.p.iters {
-                    break;
-                }
-            }
-        }
-        if let Some(cs) = probe {
-            // SPIKE: cuánto violaría lo relajado (sin contacto) el orden de lo generado
-            let mut deep = 0;
-            for c in &cs {
-                let v: f64 = c.terms.iter().map(|&(l, w)| w * c.n.dot(&r.x[l])).sum::<f64>() + c.c0;
-                self.viol = self.viol.min(v / self.tau);
-                if v < -self.tau {
-                    deep += 1;
-                }
-            }
-            self.viol_n = self.viol_n.max(deep);
         }
         for (l, &g) in self.global.iter().enumerate() {
             if self.free[l] {
                 self.offset[l] = r.x[l] - gen[l];
-                self.omax = self.omax.max(self.offset[l].norm() / self.tau);
                 x[g] = r.x[l];
             }
         }
@@ -960,71 +693,14 @@ pub(crate) fn kinematic_simple(
     }
     let mut axis_lo = guide.p;
     axis_lo.z = band.iter().map(|&i| lo_q[i].z).sum::<f64>() / band.len() as f64;
-    let n = mesh.paper.len();
-    let (mut lift_hi, mut lift_lo) = (vec![0.0; n], vec![0.0; n]);
-    if let Ok(r) = std::env::var("SPIKE_LIFT") {
-        // SPIKE (b): cada nodo de X gira alrededor del eje a la altura de la bisagra más cercana
-        // (por aristas de X), con todo el desplazamiento en el anillo 1 y nada a `r + 1` anillos
-        // (`r = 0`: sin atenuar)
-        let r: f64 = r.parse().unwrap_or(0.0);
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-        for e in &mesh.edges {
-            adj[e.a].push(e.b);
-            adj[e.b].push(e.a);
-        }
-        let mut src: Vec<Option<(usize, usize)>> = vec![None; n];
-        let mut front: Vec<usize> = band.clone();
-        for &b in &band {
-            src[b] = Some((b, 0));
-        }
-        let mut k = 0;
-        while !front.is_empty() {
-            k += 1;
-            let mut next = Vec::new();
-            for &i in &front {
-                let s0 = src[i].map(|v| v.0).unwrap_or(i);
-                for &j in &adj[i] {
-                    if src[j].is_none() && guide.xnode[j] {
-                        src[j] = Some((s0, k));
-                        next.push(j);
-                    }
-                }
-            }
-            front = next;
-        }
-        for i in 0..n {
-            if let (true, Some((h, k))) = (guide.xnode[i], src[i]) {
-                let t = if r > 0.0 { (1.0 - (k as f64 - 1.0) / r).clamp(0.0, 1.0) } else { 1.0 };
-                lift_hi[i] = (mesh.fig[h].z - guide.p.z) * t;
-                lift_lo[i] = (lo_q[h].z - axis_lo.z) * t;
-            }
-        }
-    }
     let phi = -guide.sign * std::f64::consts::PI;
     let (c, s) = (phi.cos(), phi.sin());
     let back: Vec<V3> = lo_q
         .iter()
         .enumerate()
-        .map(|(i, q)| {
-            if guide.xnode[i] {
-                let a = axis_lo + V3::new(0.0, 0.0, lift_lo[i]);
-                a + guide.spin(&(q - a), c, s)
-            } else {
-                *q
-            }
-        })
+        .map(|(i, q)| if guide.xnode[i] { axis_lo + guide.spin(&(q - axis_lo), c, s) } else { *q })
         .collect();
-    Some(Kinematic {
-        guide,
-        hi: mesh.fig.clone(),
-        lo: lo_q,
-        back,
-        power,
-        xface: x,
-        axis_lo,
-        lift_hi,
-        lift_lo,
-    })
+    Some(Kinematic { guide, hi: mesh.fig.clone(), lo: lo_q, back, power, xface: x, axis_lo })
 }
 
 /// Interpolación de las posiciones de una malla de tramo en los nodos de la malla COMÚN de la

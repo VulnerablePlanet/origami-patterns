@@ -417,12 +417,7 @@ impl StageJob {
             if let Some(kin) = op.and_then(|o| kinematic_simple(hi, lo, o, &mesh, p.power)) {
                 // el paso inicial: el nodo de X más lejano del eje se desplaza ~0,8·dmax
                 let ds = p.dt0.min(0.8 * p.dmax / (std::f64::consts::PI * kin.reach().max(1e-9)));
-                let iters = std::env::var("SPIKE_ITERS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(BAND_ITERS);
-                let tau = env.ctx.thickness / env.ctx.d;
-                let band = Band::new(&kin, &mesh, Params { iters, ..Params::staged() }, tau);
+                let band = Band::new(&kin, &mesh, Params { iters: BAND_ITERS, ..Params::staged() });
                 cost += band.as_ref().map_or(0, |b| b.nodes() as u64 / 200);
                 self.generated = true;
                 self.guided = false;
@@ -518,23 +513,17 @@ impl StageJob {
         if let Some(band) = g.band.as_mut() {
             let steps = band.relax(&mut x, sn);
             g.stats.lm_steps += steps;
-            cost += steps * (1 + band.step_flops / UNIT_FLOPS) + band.extra_flops / UNIT_FLOPS;
+            cost += steps * (1 + band.step_flops / UNIT_FLOPS);
         }
         g.stats.solves += 1;
         // un fotograma que estira el papel más de lo que admite un movimiento: la etapa se
         // resuelve como antes, sin esperar al final (MEDIDO: el ala de la grulla pasa de 5e-3
         // hacia s = 0,9)
-        if std::env::var_os("SPIKE_KEEP").is_none()
-            && strain_motion_p99(&g.mesh, &x, sn, p.power, 1e-3) > APPROACH_STRAIN_MAX
-        {
+        if strain_motion_p99(&g.mesh, &x, sn, p.power, 1e-3) > APPROACH_STRAIN_MAX {
             self.add_stats(&g.stats);
             self.solved = true;
             self.state = JobState::Begin;
             return cost;
-        }
-        if std::env::var_os("SPIKE_DIAG").is_some() && g.frames.len() % 15 == 0 {
-            let st = strain_motion_p99(&g.mesh, &x, sn, p.power, 1e-3);
-            eprintln!("  s {sn:.3} p99 {st:.2e} {}", g.kin.debug_strain(&g.mesh, &x, sn));
         }
         g.frames.push(Frame { t: sn, x, snap: false });
         g.s = sn;
@@ -545,18 +534,6 @@ impl StageJob {
         if sn > 0.0 {
             self.state = JobState::Generate(g);
             return cost;
-        }
-        if let (Some(b), true) = (&g.band, std::env::var_os("SPIKE_DIAG").is_some()) {
-            eprintln!(
-                "SPIKE franja {}: {} nodos, desplazamiento max {:.1} tau, contactos max {}, \
-                 violacion del orden max {:.1} tau, pares > 1 tau max {}",
-                b.variant,
-                b.nodes(),
-                b.omax,
-                b.contacts_max,
-                -b.viol,
-                b.viol_n
-            );
         }
         let Generated { mesh, frames, stats, .. } = *g;
         cost + self.finish_frames(mesh, frames, stats, None, env)
@@ -757,17 +734,7 @@ impl StageJob {
             _ => rms,
         };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
-        if self.generated && std::env::var_os("SPIKE_DIAG").is_some() {
-            eprintln!(
-                "SPIKE generada etapa {i}: rms {rms:.3e} salto {disp_max:.3e} estirado {strain:.3e} \
-                 fotogramas {}",
-                frames.len()
-            );
-        }
-        if self.generated
-            && std::env::var_os("SPIKE_KEEP").is_none()
-            && (failed || strain > APPROACH_STRAIN_MAX)
-        {
+        if self.generated && (failed || strain > APPROACH_STRAIN_MAX) {
             // el pliegue simple GENERADO no vale (no llega o estira el papel): la MISMA etapa,
             // resuelta como antes. La generación no deja una etapa peor de lo que estaba
             self.solved = true;
