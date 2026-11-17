@@ -42,6 +42,7 @@ pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod editor_view;
+pub mod elastic_notice;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_drop;
 pub mod file_io;

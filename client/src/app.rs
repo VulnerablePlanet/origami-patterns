@@ -152,6 +152,10 @@ pub struct PhysicsView {
     /// Si el afinado estaba en marcha en el frame anterior. Sirve para detectar
     /// el instante en que TERMINA y rehacer el aviso.
     pub refining_last_frame: Option<bool>,
+    /// El aviso elástico medido (`None` = aún no hay o no hacía falta).
+    pub elastic: Option<crate::elastic_notice::ElasticNotice>,
+    /// El último texto elástico entregado a la barra de estado, para reconocerlo como propio.
+    pub elastic_shown: Option<String>,
 }
 
 impl PhysicsView {
@@ -166,6 +170,8 @@ impl PhysicsView {
             distortion_checked: false,
             refinement_tried: false,
             refining_last_frame: None,
+            elastic: None,
+            elastic_shown: None,
         }
     }
 }
@@ -1556,6 +1562,10 @@ fn sync_physics_mesh(
     // Con la PISTA al mando la física calla: ni integra ni escribe la malla, y con ella el
     // recorrido que estaba construyendo deja de gastar CPU. Si la pista se suelta, sigue.
     if figure.drives {
+        // El aviso elástico se retira: la barra recorre el plegado certificado.
+        if let Some(view) = session.0.as_mut() {
+            refresh_elastic_warning(view, &figure, &mut feedback.0);
+        }
         return;
     }
     let Some(view) = session.0.as_mut() else {
@@ -1626,10 +1636,10 @@ fn sync_physics_mesh(
         if let Some(d) = view.session.fold_distortion() {
             view.distortion_checked = true;
             if d > engine::physics::DISTORTION_WARNING {
-                // Solo si no hay ya algo peor en pantalla: un rechazo describe
-                // un dibujo que ni siquiera se pudo construir, y pisarlo con
-                // esto sería cambiar un diagnóstico por otro menos urgente.
-                if !matches!(feedback.0, crate::editor::BuildFeedback::Rejected(_)) {
+                // Aquí solo se MIDE. El texto lo decide `elastic_notice`, y se rehace
+                // cada frame (`refresh_elastic_warning`): el veredicto de la figura
+                // plana llega de un trabajo en segundo plano y puede cambiarlo.
+                {
                     // DOS diagnosticos distintos, y confundirlos es desinformar.
                     //
                     // Cuando el patron tiene un CRUCE DE RECTAS —cuatro creases
@@ -1641,14 +1651,8 @@ fn sync_physics_mesh(
                     // simulador no ha encontrado la forma» seria echarnos la
                     // culpa de una propiedad del dibujo que ademas es correcta.
                     let cruces = engine::bar_hinge::straight_cross_vertices(&view.cp);
-                    let mut texto = if cruces.is_empty() {
-                        format!(
-                            "Plegado APROXIMADO: el simulador no ha encontrado la forma exacta \
-                             de esta figura y el papel de la pantalla sale estirado un {:.0} %. \
-                             La forma real puede existir igualmente — esto es un limite del \
-                             simulador con patrones de varios vertices, no un fallo de tu dibujo.",
-                            d * 100.0
-                        )
+                    let kind = if cruces.is_empty() {
+                        crate::elastic_notice::ElasticKind::NoExactForm
                     } else {
                         // Y ahora se puede decir CUANTO, no solo que no. La cota
                         // sale de contar cruces en el dibujo plano, sin simular
@@ -1656,29 +1660,25 @@ fn sync_physics_mesh(
                         let tope = engine::bar_hinge::intermediate_fold_ceiling(&view.cp);
                         let total =
                             view.cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
-                        format!(
-                            "Plegado ELASTICO: esta figura no tiene plegado RIGIDO. {} de sus \
-                             vertices son un cruce de dos rectas, y por ahi el papel solo puede \
-                             doblarse por una de las dos a la vez: como mucho {tope} de sus \
-                             {total} pliegues pueden estar a medio doblar a la vez sin estirar \
-                             el papel. Para cerrarlos todos tiene que curvarse, y eso es lo que \
-                             ves — con un {:.0} % de estirado. No es un fallo de tu dibujo ni \
-                             del simulador.",
-                            cruces.len(),
-                            d * 100.0
-                        )
+                        crate::elastic_notice::ElasticKind::Crossings {
+                            cruces: cruces.len(),
+                            tope,
+                            total,
+                        }
                     };
                     // Y si el afinado calculo algo y no lo adopto, se DICE. Es
                     // la diferencia entre «no hacia falta» y «se calculo una
                     // mejora y se tiro»: ver `nota_del_afinado`.
-                    if let Some(nota) = nota_del_afinado(view.session.last_refinement()) {
-                        texto.push_str(&nota);
-                    }
-                    feedback.0 = crate::editor::BuildFeedback::Warning(texto);
+                    view.elastic = Some(crate::elastic_notice::ElasticNotice {
+                        kind,
+                        distortion: d,
+                        refinement_note: nota_del_afinado(view.session.last_refinement()),
+                    });
                 }
             }
         }
     }
+    refresh_elastic_warning(view, &figure, &mut feedback.0);
     let sess = &mut view.session;
     let positions: Vec<Vec3> = sess.positions().iter().map(fold_model::engine_to_render).collect();
     let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
@@ -1687,6 +1687,35 @@ fn sync_physics_mesh(
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
         mesh.insert_indices(Indices::U32(buffers.indices));
     }
+}
+
+/// Pone en la barra de estado el aviso elástico que corresponde AHORA al veredicto de la figura
+/// plana (ver `elastic_notice`), sin pisar un rechazo ni un aviso ajeno.
+fn refresh_elastic_warning(
+    view: &mut PhysicsView,
+    figure: &crate::final_figure::FinalFigureRes,
+    feedback: &mut crate::editor::BuildFeedback,
+) {
+    use crate::editor::BuildFeedback;
+    let Some(notice) = &view.elastic else {
+        return;
+    };
+    let flat = crate::elastic_notice::flat_verdict(&figure.state, figure.current_hash);
+    let texto = crate::elastic_notice::elastic_text(notice, flat, figure.drives);
+    if texto == view.elastic_shown {
+        return;
+    }
+    let ours =
+        matches!(&*feedback, BuildFeedback::Warning(w) if Some(w) == view.elastic_shown.as_ref());
+    let free =
+        ours || (view.elastic_shown.is_none() && !matches!(&*feedback, BuildFeedback::Rejected(_)));
+    if free {
+        match &texto {
+            Some(t) => *feedback = BuildFeedback::Warning(t.clone()),
+            None => *feedback = BuildFeedback::Idle,
+        }
+    }
+    view.elastic_shown = texto;
 }
 
 /// Anillo del gizmo de rotación de la crease seleccionada (si la selección es
