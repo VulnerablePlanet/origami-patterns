@@ -526,10 +526,21 @@ pub fn draw_figure_failure_2d(
     let Some((tone, items)) = marks(&figure) else {
         return;
     };
-    let size = document.0.paper_size() as f32;
+    paint_marks(&mut gizmos, document.0.paper_size() as f32, time.elapsed_secs(), tone, items);
+}
+
+/// Pinta en el lienzo 2D los sitios de un aviso (puntos, segmentos, polígonos) con el pulso del
+/// tono. Lo comparten el aviso de la figura y el del cálculo de montes y valles.
+pub fn paint_marks(
+    gizmos: &mut Gizmos,
+    size: f32,
+    elapsed: f32,
+    tone: Tone,
+    items: &[FailureItem],
+) {
     let lift = Vec3::Y * (size * 0.003);
     let radius = size * 0.012;
-    let pulse = 0.65 + 0.35 * (time.elapsed_secs() * 4.0).sin().abs();
+    let pulse = 0.65 + 0.35 * (elapsed * 4.0).sin().abs();
     let fade = 0.5 * (1.0 - pulse);
     let color = match tone {
         Tone::Warning => Color::srgb(1.0, 0.65 + fade * 0.3, 0.1 + fade),

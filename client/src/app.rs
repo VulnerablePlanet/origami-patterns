@@ -427,6 +427,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
             .init_resource::<crate::final_figure::FinalFigureRes>()
+            .init_resource::<crate::mv_assign_ui::MvAssignRes>()
             // Dónde se guarda la pista calculada: sin caché de disco salvo que el arranque
             // (`main`) la ponga; es de la APP, no de la sesión.
             .init_resource::<crate::final_figure::TrackDiskRes>()
@@ -577,6 +578,7 @@ impl Plugin for ClientPlugin {
                             crate::appearance_render::apply_paper_opacity,
                             crate::appearance_render::apply_paper_texture,
                             crate::final_figure_ui::draw_figure_failure_2d,
+                            crate::mv_assign_ui::draw_mv_assign_marks_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
                         )
                             .chain(),
@@ -595,6 +597,9 @@ impl Plugin for ClientPlugin {
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
                         generators_ui::handle_generator.run_if(crate::read_only::editor_writable),
+                        // «Calcular montes y valles»: avanza a trozos y aplica (deshacible).
+                        crate::mv_assign_ui::drive_mv_assign
+                            .run_if(crate::read_only::editor_writable),
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.

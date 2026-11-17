@@ -517,6 +517,8 @@ pub struct EditorToolPanels<'w> {
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
     pub view: ResMut<'w, EditorViewRes>,
+    /// «Calcular montes y valles».
+    pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
 }
 
 /// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.

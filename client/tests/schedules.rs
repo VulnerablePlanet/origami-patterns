@@ -204,6 +204,8 @@ fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
         "apply_tonemapping",
         "apply_paper_opacity",
         "apply_paper_texture",
+        "drive_mv_assign",
+        "draw_mv_assign_marks_2d",
     ] {
         debe(&update, nombre, "Update");
     }

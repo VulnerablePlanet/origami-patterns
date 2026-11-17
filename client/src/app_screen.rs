@@ -39,6 +39,7 @@ use crate::file_io::{
 };
 use crate::final_figure::FinalFigureRes;
 use crate::generators_ui::EditorGeneratorRes;
+use crate::mv_assign_ui::MvAssignRes;
 use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
 use crate::projects_ui::{adopt_opened, PendingOpenRes};
@@ -160,6 +161,8 @@ macro_rules! for_each_session_resource {
             Built3dRes,
             // La figura final calculada de ESTE documento (y su cálculo en vuelo).
             FinalFigureRes,
+            // El cálculo de montes y valles de ESTE documento (y su aviso).
+            MvAssignRes,
             PhysicsSessionRes,
             FoldAnimationRes,
             SelectionRes,

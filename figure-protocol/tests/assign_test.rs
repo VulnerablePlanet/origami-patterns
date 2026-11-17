@@ -337,6 +337,33 @@ fn la_asignacion_del_informe_va_en_la_numeracion_de_entrada() {
     }
 }
 
+/// El camino del editor: el DOCUMENTO sin asignacion (todos sus trazos a monte), su patron, el
+/// calculo, la aplicacion a los trazos (partiendo los que cambian a mitad) y el patron que sale
+/// del documento da figura certificada.
+#[test]
+fn del_documento_sin_asignacion_al_documento_que_pliega() {
+    use editor_core::assign_apply::apply_assignment;
+    use engine::planar::SegmentAssignment;
+    let docs = vec![
+        ("miura_3x3", generators::miura(3, 3, 0.9, 0.6, 0.5).unwrap()),
+        ("waterbomb_3", generators::waterbomb(3, 1.0).unwrap()),
+        ("tree_star_5", generators::tree_star(5, 1.0).unwrap()),
+        ("grulla", editor_core::import::document_from_crease_pattern(&crane(), 4).unwrap()),
+    ];
+    for (name, mut doc) in docs {
+        let ids: Vec<u64> = doc.elements().iter().map(|e| e.id).collect();
+        doc.set_assignment_bulk(&ids, SegmentAssignment::Mountain);
+        let cp = doc.to_crease_pattern().unwrap();
+        assert!(!figure_certified(&cp), "{name}: todo monte no pliega");
+        let a = assigned(assign(&cp, all_free(&cp)));
+        let applied = apply_assignment(&mut doc, &cp, &a.assignment);
+        assert!(applied.changed > 0, "{name}");
+        assert_eq!(applied.locked, 0);
+        let back = doc.to_crease_pattern().unwrap();
+        assert!(figure_certified(&back), "{name}: el documento asignado no pliega ({applied:?})");
+    }
+}
+
 #[test]
 fn el_calculo_a_trozos_da_lo_mismo_que_de_una_vez() {
     let cp = erased(&doc_cp(generators::waterbomb(3, 1.0)));

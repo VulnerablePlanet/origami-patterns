@@ -65,6 +65,7 @@ pub mod keyboard;
 pub mod layer_shading;
 pub mod layers_job;
 pub mod legacy_autosave;
+pub mod mv_assign_ui;
 pub mod paper_grain;
 pub mod pattern_lines;
 pub mod physics_pacing;
