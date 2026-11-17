@@ -33,7 +33,7 @@ use figure_protocol::{
 
 use crate::appearance::LayerSupport;
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
-use crate::track_stages::{failure_items, failure_summary};
+use crate::track_stages::{approx_items, approx_summary, failure_items, failure_summary};
 use crate::track_view::TrackPose;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -438,7 +438,14 @@ pub enum TrackState {
     /// CÁLCULO: la 1 es la que acaba en la figura) si la pista es por etapas.
     Computing { job: u64, hash: u64, fold_t: f32, stage: Option<(u32, u32)> },
     /// Pista completa de t = 0 a t = 1, con su pose en el visor.
-    Complete { hash: u64, track: Arc<FoldTrack>, pose: TrackPose },
+    Complete {
+        hash: u64,
+        track: Arc<FoldTrack>,
+        pose: TrackPose,
+        /// El aviso de los tramos que se muestran de forma APROXIMADA (`None` si todo el
+        /// movimiento es físico), con sus pliegues para marcarlos en el patrón.
+        approx: Option<Approximation>,
+    },
     /// Una etapa no salió: la pista cubre solo del final de esa etapa a la figura (la barra
     /// recorre ese tramo y lo dice). `why` es el aviso de la etapa, con sus pliegues.
     Partial { hash: u64, track: Arc<FoldTrack>, pose: TrackPose, why: Approximation },
@@ -471,6 +478,9 @@ pub enum Notice<'a> {
     /// Una etapa del plegado no se pudo animar; la barra recorre el resto. Sus pliegues se marcan
     /// en el patrón.
     StageFailed { summary: &'a str, items: &'a [FailureItem] },
+    /// La pista llega al 100 % pero algunas etapas se muestran de forma APROXIMADA (el movimiento
+    /// real no pudo calcularse; el estado final es exacto). Sus pliegues se marcan en el patrón.
+    ApproxStages { summary: &'a str, items: &'a [FailureItem] },
 }
 
 /// El aviso del patrón de huella `doc_hash`, o `None` si todo va bien (pista completa o reposo).
@@ -488,7 +498,12 @@ pub fn notice<'a>(
             }
         }),
         FigureState::Ready { hash, .. } if current(*hash) => match track {
-            TrackState::Complete { hash, .. } if current(*hash) => None,
+            TrackState::Complete { hash, approx, .. } if current(*hash) => {
+                approx.as_ref().map(|why| Notice::ApproxStages {
+                    summary: &why.summary,
+                    items: &why.items,
+                })
+            }
             TrackState::Approximate { hash, why } if current(*hash) => {
                 Some(Notice::Approximate { summary: &why.summary, items: &why.items })
             }
@@ -716,7 +731,7 @@ impl FinalFigureRes {
     /// La pista completa del patrón de ahora, con su pose, si la hay.
     pub fn complete_track(&self) -> Option<(&Arc<FoldTrack>, &TrackPose)> {
         match (&self.track, self.current_hash) {
-            (TrackState::Complete { hash, track, pose }, Some(now)) if *hash == now => {
+            (TrackState::Complete { hash, track, pose, .. }, Some(now)) if *hash == now => {
                 Some((track, pose))
             }
             _ => None,
@@ -970,7 +985,12 @@ fn finished_track(hash: u64, track: Option<FoldTrack>, cp: Option<&CreasePattern
     };
     if track.status == TrackStatus::Complete {
         if let Some(pose) = TrackPose::of(&track) {
-            return TrackState::Complete { hash, track: Arc::new(track), pose };
+            // los tramos aproximados (si los hay) se avisan y sus pliegues se marcan
+            let approx = approx_summary(&track.metrics).map(|summary| Approximation {
+                summary,
+                items: cp.map(|cp| approx_items(cp, &track.metrics)).unwrap_or_default(),
+            });
+            return TrackState::Complete { hash, track: Arc::new(track), pose, approx };
         }
     }
     // Una etapa por etapas que no salió: se dice cuál y se marcan sus pliegues. Si queda un tramo
@@ -1267,6 +1287,7 @@ mod tests {
             hash: 7,
             track: Arc::new(one_frame_track()),
             pose: TrackPose::of(&one_frame_track()).unwrap(),
+            approx: None,
         };
         res.current_hash = Some(7);
         res.layers = LayerSupport::Available;
@@ -1554,6 +1575,7 @@ mod tests {
             hash: 7,
             track: Arc::new(one_frame_track()),
             pose: TrackPose::of(&one_frame_track()).unwrap(),
+            approx: None,
         };
         assert_eq!(notice(&ready(7), &done, Some(7)), None, "pista completa: sin aviso");
     }
@@ -2067,6 +2089,51 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    fn approx_segment(creases: Vec<u32>) -> engine::fold_track::ApproxSegment {
+        engine::fold_track::ApproxSegment {
+            stage: 2,
+            stages: 4,
+            frame_first: 0,
+            frame_last: 0,
+            op: Some(engine::flat_milestones::OperationKind::Collapse),
+            creases,
+            faces: vec![],
+            kind: engine::fold_track::StageFailKind::Blocked,
+            limit: TrackLimit::BudgetExhausted { t_reached: 0.5 },
+            strain_p99: 0.1,
+            disp_max: 0.005,
+            by_face: true,
+        }
+    }
+
+    /// GARANTIZA: una pista COMPLETA con tramos aproximados avisa (cuántas etapas, que el papel
+    /// puede atravesarse y que el final es exacto) y marca sus pliegues en el patrón; la pista
+    /// completa sin tramos aproximados no avisa de nada.
+    #[test]
+    fn a_complete_track_with_approximate_stages_warns_and_one_without_does_not() {
+        let (cp, folds) = two_folds();
+        let mut track = one_frame_track();
+        track.metrics.stages = 4;
+        track.metrics.approximate = vec![approx_segment(folds.clone())];
+        let mut res = FinalFigureRes::default();
+        res.state = ready(9);
+        res.current_hash = Some(9);
+        res.track = finished_track(9, Some(track), Some(&cp));
+        assert!(res.complete_track().is_some(), "la barra llega al 100 %");
+        match notice(&res.state, &res.track, Some(9)) {
+            Some(Notice::ApproxStages { summary, items }) => {
+                assert!(summary.starts_with("1 de 4 etapas se muestra de forma aproximada"), "{summary}");
+                assert!(summary.contains("puede atravesarse"), "{summary}");
+                assert!(summary.contains("El estado final es exacto"), "{summary}");
+                assert_eq!(items.len(), folds.len(), "sus pliegues, en el documento");
+            }
+            other => panic!("{other:?}"),
+        }
+        // sin tramos aproximados, sin aviso
+        res.track = finished_track(9, Some(one_frame_track()), Some(&cp));
+        assert_eq!(notice(&res.state, &res.track, Some(9)), None);
     }
 
     /// GARANTIZA: sin fotogramas no hay tramo que recorrer: la etapa fallida da una aproximación

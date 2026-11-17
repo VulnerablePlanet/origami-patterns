@@ -48,12 +48,21 @@ pub struct StageMark {
     pub stages: u32,
     /// Operación que lleva a este hito desde el anterior (`None` en el papel).
     pub op: Option<OperationKind>,
+    /// ¿La etapa que acaba en este hito se muestra de forma aproximada?
+    pub approximate: bool,
 }
 
 impl StageMark {
     /// La etiqueta de la etapa que ACABA en este hito (`None` en el papel plano: no acaba nada).
     pub fn label(&self) -> Option<String> {
-        (self.index > 0).then(|| stage_label(self.index, self.stages, self.op))
+        (self.index > 0).then(|| {
+            let base = stage_label(self.index, self.stages, self.op);
+            if self.approximate {
+                format!("{base} (aproximada)")
+            } else {
+                base
+            }
+        })
     }
 
     /// ¿Es una marca interior (ni el papel plano ni la figura)? Esas son las que se dibujan.
@@ -74,9 +83,73 @@ pub fn milestone_marks(track: &FoldTrack) -> Vec<StageMark> {
         .filter_map(|m| {
             // La posición la da el arco del fotograma: una pista parcial deja `u` a cero.
             let u = f64::from(*track.arc.get(m.frame as usize)?);
-            Some(StageMark { u, index: m.index, stages: metrics.stages, op: m.op })
+            let approximate = metrics.approximate.iter().any(|a| a.stage == m.index);
+            Some(StageMark { u, index: m.index, stages: metrics.stages, op: m.op, approximate })
         })
         .collect()
+}
+
+/// Un tramo APROXIMADO sobre la barra: de `from` a `to` (posiciones `u`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ApproxSpan {
+    pub from: f64,
+    pub to: f64,
+    pub stage: u32,
+}
+
+/// Los tramos aproximados de `track` sobre la barra (vacío si todo el movimiento es físico).
+pub fn approx_spans(track: &FoldTrack) -> Vec<ApproxSpan> {
+    track
+        .metrics
+        .approximate
+        .iter()
+        .filter_map(|a| {
+            let from = f64::from(*track.arc.get(a.frame_first as usize)?);
+            let to = f64::from(*track.arc.get(a.frame_last as usize)?);
+            Some(ApproxSpan { from, to, stage: a.stage })
+        })
+        .collect()
+}
+
+/// El aviso de los tramos aproximados (`None` si no hay): cuántas etapas, y qué significa.
+pub fn approx_summary(metrics: &TrackMetrics) -> Option<String> {
+    let n = metrics.approximate.len();
+    if n == 0 {
+        return None;
+    }
+    let total = metrics.approximate.first().map_or(1, |a| a.stages).max(metrics.stages).max(1);
+    let which = if n == 1 { "1 de".to_string() } else { format!("{n} de") };
+    let verb = if n == 1 { "se muestra" } else { "se muestran" };
+    let noun = if total == 1 { "etapa" } else { "etapas" };
+    Some(format!(
+        "{which} {total} {noun} {verb} de forma aproximada: el movimiento real no pudo calcularse \
+         y el papel puede atravesarse. El estado final es exacto."
+    ))
+}
+
+/// Los pliegues de los tramos aproximados, como segmentos del documento (índices del patrón
+/// CONVEXIFICADO; los que no existen en `cp` se ignoran).
+pub fn approx_items(cp: &CreasePattern, metrics: &TrackMetrics) -> Vec<FailureItem> {
+    let mut out = Vec::new();
+    for a in &metrics.approximate {
+        for &i in &a.creases {
+            let Some(c) = cp.creases.get(i as usize).filter(|c| c.assignment.is_fold()) else {
+                continue;
+            };
+            let (Some(p), Some(q)) = (cp.vertices.get(c.v0), cp.vertices.get(c.v1)) else {
+                continue;
+            };
+            out.push(FailureItem {
+                text: "Este pliegue es de una etapa que se muestra de forma aproximada.".to_string(),
+                detail: format!("pliegue {i} de la etapa {} de {}", a.stage, a.stages),
+                geom: CulpritGeom::Segment([
+                    [p.position.x, p.position.y],
+                    [q.position.x, q.position.y],
+                ]),
+            });
+        }
+    }
+    out
 }
 
 /// La etapa en la que está la barra: la primera cuyo final queda por delante (o en) `u`. El hito

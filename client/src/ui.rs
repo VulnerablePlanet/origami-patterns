@@ -30,7 +30,8 @@ use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
 use crate::track_stages::{
-    milestone_marks, next_milestone, stage_at, tick_under_pointer, tick_x, StageMark,
+    approx_spans, milestone_marks, next_milestone, stage_at, tick_under_pointer, tick_x,
+    ApproxSpan, StageMark,
 };
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
@@ -177,6 +178,13 @@ fn fold_bar(
     } else {
         Vec::new()
     };
+    // Los tramos APROXIMADOS (el movimiento real no pudo calcularse): una franja ámbar bajo la
+    // barra, distinta de las marcas de hito.
+    let spans = if drives {
+        bar.figure.playable_track().map(|(t, _)| approx_spans(t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let partial = drives && bar.figure.is_partial();
     let mut jump_to = None;
     egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
@@ -195,6 +203,9 @@ fn fold_bar(
                     .show_value(false)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             );
+            if !spans.is_empty() {
+                draw_approx_spans(ui, &slider, &spans);
+            }
             if !marks.is_empty() {
                 draw_stage_ticks(ui, &slider, &marks);
                 if ui.small_button("etapa ›").on_hover_text("lleva la barra a la etapa siguiente").clicked()
@@ -326,6 +337,25 @@ fn fold_bar(
             });
         }
     });
+}
+
+/// Pinta una franja ámbar bajo el carril de la barra en cada tramo que se muestra de forma
+/// aproximada. Solo dibuja.
+fn draw_approx_spans(ui: &egui::Ui, slider: &egui::Response, spans: &[ApproxSpan]) {
+    let rect = slider.rect;
+    let amber = egui::Color32::from_rgb(255, 166, 26);
+    for span in spans {
+        let (x0, x1) = (
+            tick_x(rect.left(), rect.right(), rect.height(), span.from),
+            tick_x(rect.left(), rect.right(), rect.height(), span.to),
+        );
+        let y = rect.center().y + 8.0;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + 3.0)),
+            1.0,
+            amber,
+        );
+    }
 }
 
 /// Pinta una marca vertical sobre el deslizador de la barra en cada hito interior de la pista y,

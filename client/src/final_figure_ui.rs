@@ -67,6 +67,7 @@ pub fn notice_title(notice: &Notice) -> (String, Tone) {
         Notice::PatternError(_) => ("El patrón tiene un error".to_string(), Tone::Error),
         Notice::Approximate { .. } => ("Plegado aproximado".to_string(), Tone::Warning),
         Notice::StageFailed { .. } => ("Plegado parcial".to_string(), Tone::Warning),
+        Notice::ApproxStages { .. } => ("Etapas aproximadas".to_string(), Tone::Warning),
     }
 }
 
@@ -75,7 +76,9 @@ pub fn notice_title(notice: &Notice) -> (String, Tone) {
 pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
     match notice(&figure.state, &figure.track, figure.current_hash)? {
         Notice::PatternError(failure) => Some((Tone::Error, &failure.items)),
-        Notice::Approximate { items, .. } | Notice::StageFailed { items, .. }
+        Notice::Approximate { items, .. }
+        | Notice::StageFailed { items, .. }
+        | Notice::ApproxStages { items, .. }
             if !items.is_empty() =>
         {
             Some((Tone::Warning, items))
@@ -174,7 +177,8 @@ pub fn fold_panel(
                             action = Some(PanelAction::Restart);
                         }
                     }
-                    Notice::StageFailed { summary, items } => {
+                    Notice::StageFailed { summary, items }
+                    | Notice::ApproxStages { summary, items } => {
                         action = notice_ui(ui, &title, tone, summary, items, !items.is_empty());
                     }
                 }

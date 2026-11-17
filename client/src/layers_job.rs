@@ -171,7 +171,8 @@ mod tests {
         let (triangles, max_stack) = (track.triangles.len(), mesh.stats.max_stack);
         let mut figure = FinalFigureRes::default();
         figure.state = FigureState::Ready { hash: 7, mesh: Arc::new(mesh) };
-        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.track =
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
         figure.current_hash = Some(7);
         figure.drives = true;
         let mut world = World::new();

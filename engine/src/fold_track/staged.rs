@@ -1030,7 +1030,12 @@ fn run_round(jobs: &mut [StageJob], env: &Env, threads: usize, budget: u64, hold
 
 /// Una etapa que ya gastó más de esto (unidades) intentándolo SOLA no se funde con las menos
 /// plegadas: la fusión cuesta al menos lo mismo otra vez y, si falla, sigue el tramo aproximado.
-const FUSION_OWN_CAP: u64 = u64::MAX;
+///
+/// MEDIDO (corpus del arnés, `Auto` y `Always`): las fusiones que HOY rescatan una etapa (Miura
+/// 3x3/4x4, waterbomb 3 y 5 forzados a etapas) vienen de intentos a solas que cuestan menos de
+/// ~10.000 unidades; la invertida de Bookman, que ninguna fusión rescata, gasta 78.000 a solas y
+/// 130.000 + 136.000 más en su escalera de fusiones. El tope deja las primeras y ahorra la segunda.
+const FUSION_OWN_CAP: u64 = 25_000;
 
 /// Corte mínimo (en grosores) de un par que se atraviesa para MARCARLO en la pista por etapas.
 pub(super) const MARK_CUT: f64 = 5.0;

@@ -52,6 +52,8 @@ pub(super) struct Approximation {
     pub variant: Variant,
     /// Percentil 99 del estirado propio, el mayor de los fotogramas intermedios.
     pub strain: f64,
+    /// Mayor desplazamiento de un nodo entre dos fotogramas consecutivos (fracción de D).
+    pub disp_max: f64,
     /// Trabajo, en unidades.
     pub units: u64,
 }
@@ -247,9 +249,9 @@ impl<'a> Mover<'a> {
             .collect()
     }
 
-    /// El fotograma en `u` (con `0 < u < 1`): movimiento + proyección de longitudes.
-    fn frame(&self, u: f64) -> Vec<V3> {
-        let mut x: Vec<V3> = match self.variant {
+    /// El movimiento SIN proyectar en `u` (con `u = 1` EXACTAMENTE el hito más plegado).
+    fn base(&self, u: f64) -> Vec<V3> {
+        match self.variant {
             Variant::FaceRigid => {
                 let mut x = self.rigid(u);
                 for (p, d) in x.iter_mut().zip(&self.delta_hi) {
@@ -260,8 +262,13 @@ impl<'a> Mover<'a> {
             Variant::Linear => {
                 self.lo.iter().zip(self.hi).map(|(l, h)| l * (1.0 - u) + h * u).collect()
             }
-        };
-        let w = (1.0 - u).powf(self.power);
+        }
+    }
+
+    /// Proyecta los largos de arista al largo de reposo de `u` (iteraciones fijas).
+    fn project(&self, x: &mut [V3], u: f64) {
+        // largo de reposo como en `strain_motion_p99`: `s = u` (1 = el hito más plegado)
+        let w = u.powf(self.power);
         for _ in 0..PBD_ITERS {
             for e in &self.mesh.edges {
                 if e.lp < 1e-6 {
@@ -278,7 +285,6 @@ impl<'a> Mover<'a> {
                 x[e.b] -= corr;
             }
         }
-        x
     }
 
     fn endpoints(&self) -> (Vec<V3>, Vec<V3>) {
@@ -289,10 +295,26 @@ impl<'a> Mover<'a> {
 fn frames_with(mv: &Mover, n: usize) -> Vec<Frame> {
     let (lo, hi) = mv.endpoints();
     let mut out = Vec::with_capacity(n + 1);
+    // del hito más plegado al menos plegado; cada fotograma parte del anterior (con coherencia
+    // temporal: una arista que pasa por largo cero en el movimiento sin proyectar no cambia de
+    // sentido de golpe) y la deriva de la proyección se apaga hacia los dos extremos, que son
+    // exactos
+    let mut x = hi.clone();
+    let mut prev = mv.base(1.0);
     out.push(Frame { t: 1.0, x: hi, snap: false });
     for k in (1..n).rev() {
         let u = k as f64 / n as f64;
-        out.push(Frame { t: 1.0 - u, x: mv.frame(u), snap: false });
+        let base = mv.base(u);
+        for ((p, b), q) in x.iter_mut().zip(&base).zip(&prev) {
+            *p += b - q;
+        }
+        mv.project(&mut x, u);
+        let c = (4.0 * u * (1.0 - u)).min(1.0);
+        for (p, b) in x.iter_mut().zip(&base) {
+            *p = b + (*p - b) * c;
+        }
+        out.push(Frame { t: u, x: x.clone(), snap: false });
+        prev = base;
     }
     out.push(Frame { t: 0.0, x: lo, snap: false });
     out
@@ -330,7 +352,7 @@ fn generate_variant(mesh: &SimMesh, variant: Variant) -> Option<Approximation> {
         / ITEMS_PER_UNIT
         * (n as u64 + 1);
     let units = passes * per_pass + (n as u64 + 1) * (1 + n_edges / ITEMS_PER_UNIT);
-    Some(Approximation { frames, variant, strain, units })
+    Some(Approximation { frames, variant, strain, disp_max: d, units })
 }
 
 /// El tramo aproximado de `mesh` (sus dos hitos: `fig` y `lo`): las dos variantes, y la de menor
@@ -346,7 +368,16 @@ pub(super) fn generate(mesh: &SimMesh, only: Option<Variant>) -> Option<Approxim
     match (a, b) {
         (Some(a), Some(b)) => {
             let units = a.units + b.units;
-            let mut best = if b.strain < a.strain { b } else { a };
+            // la que salta menos de lo admitido y estira menos; si ninguna es continua, la que
+            // salta menos
+            let ok = |x: &Approximation| x.disp_max <= 0.9 * Params::staged().dmax * 1.0001;
+            let b_wins = match (ok(&a), ok(&b)) {
+                (true, true) => b.strain < a.strain,
+                (false, true) => true,
+                (true, false) => false,
+                (false, false) => b.disp_max < a.disp_max,
+            };
+            let mut best = if b_wins { b } else { a };
             best.units = units;
             Some(best)
         }

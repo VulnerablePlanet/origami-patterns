@@ -303,7 +303,12 @@ fn run_protocol(cp: &CreasePattern, staged: StageMode) -> (Option<FoldTrack>, bo
             work_cap: None,
             thickness: None,
         },
-        track: FoldTrackParams { staged, ..FoldTrackParams::default() },
+        track: FoldTrackParams {
+            staged,
+            // COBERTURA_CAP: tope del modo por etapas, para medir qué etapas acaban antes
+            staged_cap: std::env::var("COBERTURA_CAP").ok().and_then(|s| s.parse().ok()),
+            ..FoldTrackParams::default()
+        },
     };
     let t0 = Instant::now();
     let out = figure_protocol::run_job_and_track_staged(&req, |_| {}, |_| {}, |_, _| {}, || true)
@@ -331,6 +336,22 @@ fn row(name: &str, mode: &str, track: Option<&FoldTrack>, figure: bool, secs: f6
             f.faces.len()
         )
     });
+    // los tramos aproximados: cuántos, el estirado p99 mayor y el salto mayor
+    let fail = format!("{fail}[{} nodos] ", m.nodes);
+    let fail = if m.approximate.is_empty() {
+        fail
+    } else {
+        let strain = m.approximate.iter().map(|a| a.strain_p99).fold(0.0, f64::max);
+        let jump = m.approximate.iter().map(|a| a.disp_max).fold(0.0, f64::max);
+        let list: Vec<u32> = m.approximate.iter().map(|a| a.stage).collect();
+        format!(
+            "{fail}aprox {}/{} etapas {list:?} (estirado max {strain:.3}, salto max {jump:.4}; \
+             u por etapa {:?})",
+            m.approximate.len(),
+            m.stages,
+            m.stage_units
+        )
+    };
     format!(
         "| {name} | {mode} | {} | {} | {ops} {folded:?} | {fail} | {secs:.1} | {} | {} | {:.2e} | {} |",
         short_status(&t.status),

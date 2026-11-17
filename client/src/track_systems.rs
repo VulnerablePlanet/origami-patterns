@@ -450,7 +450,7 @@ mod tests {
         let track = one_frame_track();
         let pose = TrackPose::of(&track).unwrap();
         let mut figure = FinalFigureRes::default();
-        figure.track = TrackState::Complete { hash, track: Arc::new(track), pose };
+        figure.track = TrackState::Complete { hash, track: Arc::new(track), pose, approx: None };
         figure.current_hash = Some(hash);
         figure
     }
@@ -663,7 +663,8 @@ mod tests {
         let pose = TrackPose::of(&track).unwrap();
         let nodes = track.node_count();
         let mut figure = with_track(7);
-        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.track =
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
         let mut world = World::new();
         world.insert_resource(figure);
         world.insert_resource(EditorDocumentRes(doc));
@@ -703,7 +704,8 @@ mod tests {
         let (mesh, track) = crate::track_layers::tests::real(doc.clone());
         let pose = TrackPose::of(&track).unwrap();
         let mut figure = with_track(7);
-        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.track =
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
         let mut world = World::new();
         world.insert_resource(figure);
         world.insert_resource(EditorDocumentRes(doc));
@@ -847,7 +849,8 @@ mod tests {
             let mut figure = FinalFigureRes::default();
             figure.current_hash = Some(7);
             figure.state = FigureState::Ready { hash: 7, mesh: Arc::new(mesh) };
-            figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+            figure.track =
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
             world.insert_resource(figure);
             world.init_resource::<TrackCache>();
             let paint = world.register_system(sync_track_view);
@@ -1006,7 +1009,8 @@ mod tests {
         let mut figure = with_track(7);
         let track = two_frame_track();
         let pose = TrackPose::of(&track).unwrap();
-        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.track =
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
         figure.bar = 0.0;
         world.insert_resource(figure);
         let overlay = world.spawn((PenetrationOverlay, Visibility::Hidden)).id();
@@ -1150,7 +1154,8 @@ mod tests {
         let mut figure = with_track(7);
         let track = two_frame_track();
         let pose = TrackPose::of(&track).unwrap();
-        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose };
+        figure.track =
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
         figure.bar = 1.0;
         world.insert_resource(figure);
         world.spawn((PenetrationOverlay, Visibility::Hidden));
