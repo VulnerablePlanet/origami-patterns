@@ -1119,3 +1119,126 @@ fn medida_tramo_aproximado() {
         }
     }
 }
+
+// ------------------------------------------------------------ pliegues fantasma
+
+/// MEDIDA de los «pliegues fantasma»: por patrón (pista de producción, `Auto`) y por clase de
+/// fotograma (tramo APROXIMADO o etapa resuelta/generada), el diedro de las aristas de la malla
+/// que NO son pliegue (`engine::fold_track::facets`): fracción con más de 1°, 5° y 15° en el peor
+/// fotograma y de media, y los triángulos marcados en rojo por fotograma. `COBERTURA_SOLO` filtra.
+#[test]
+#[ignore = "medida (minutos): diedros en aristas que no son pliegue y triángulos marcados"]
+fn medida_pliegues_fantasma() {
+    use engine::fold_track::facets::{fold_edge_set, summarize, FlatEdges};
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    println!(
+        "| patron | clase | fotogramas | aristas no-pliegue | peor: >1° | >5° | >15° | p50° | p99° | max° | media: >1° | >5° | >15° | fot. con rojo | rojos/fot (media, max) |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        let (track, _, secs) = run_protocol(&cp, StageMode::Auto);
+        let Some(t) = track else { continue };
+        let folds = fold_edge_set(&t, &cp);
+        let flat = FlatEdges::new(&t, &folds);
+        let approx = |k: usize| {
+            t.metrics
+                .approximate
+                .iter()
+                .any(|a| (a.frame_first as usize..=a.frame_last as usize).contains(&k))
+        };
+        // los fotogramas de HITO (estados planos certificados, con el escalonado de capas) van
+        // aparte: no son movimiento inventado
+        let mut hito: std::collections::BTreeSet<usize> =
+            t.metrics.milestones.iter().map(|h| h.frame as usize).collect();
+        // cada tramo trae sus dos extremos: el fotograma IGUAL a un hito vecino también es hito
+        for k in hito.clone() {
+            for j in [k.wrapping_sub(1), k + 1] {
+                if j < t.frame_count() && t.frame(j) == t.frame(k) {
+                    hito.insert(j);
+                }
+            }
+        }
+        for (class, want) in [("aproximado", Some(true)), ("etapa", Some(false)), ("hito", None)] {
+            let ks: Vec<usize> = (0..t.frame_count())
+                .filter(|&k| match want {
+                    Some(w) => !hito.contains(&k) && approx(k) == w,
+                    None => hito.contains(&k),
+                })
+                .collect();
+            if ks.is_empty() {
+                continue;
+            }
+            let mut worst = summarize(Vec::new());
+            let mut worst_k = 0usize;
+            let mut mean = [0.0f64; 3];
+            // flechas: el peor fotograma por flecha máxima y la media de la fracción > 1e-3
+            let (mut sag_worst, mut sag_k, mut sag_mean) = (summarize(Vec::new()), 0usize, 0.0f64);
+            let (mut red_frames, mut red_sum, mut red_max) = (0usize, 0usize, 0usize);
+            for &k in &ks {
+                let s = flat.stats(&t, k);
+                let f = s.fractions();
+                for (m, x) in mean.iter_mut().zip(f) {
+                    *m += x / ks.len() as f64;
+                }
+                if s.over_5 >= worst.over_5 {
+                    worst = s;
+                    worst_k = k;
+                }
+                sag_mean += s.sag_over_3 as f64 / s.edges.max(1) as f64 / ks.len() as f64;
+                if s.sag_max >= sag_worst.sag_max {
+                    sag_worst = s;
+                    sag_k = k;
+                }
+                let red = t.penetrating(k).len();
+                red_frames += usize::from(red > 0);
+                red_sum += red;
+                red_max = red_max.max(red);
+            }
+            let w = worst.fractions();
+            let hitos: Vec<u32> = t.metrics.milestones.iter().map(|h| h.frame).collect();
+            let tramos: Vec<(u32, u32)> =
+                t.metrics.approximate.iter().map(|a| (a.frame_first, a.frame_last)).collect();
+            println!(
+                "|   {name} {class}: peor fotograma {worst_k}; hitos {hitos:?}; tramos {tramos:?} | | | | | | | | | | | | | | |"
+            );
+            let e = sag_worst.edges.max(1) as f64;
+            println!(
+                "|   {name} {class} FLECHA: peor fotograma {sag_k}: >1e-3 {:.1} %, >1e-2 {:.1} %, max {:.2e}; media >1e-3 {:.1} % | | | | | | | | | | | | | | |",
+                100.0 * sag_worst.sag_over_3 as f64 / e,
+                100.0 * sag_worst.sag_over_2 as f64 / e,
+                sag_worst.sag_max,
+                100.0 * sag_mean
+            );
+            println!(
+                "| {name} | {class} | {} | {} | {:.1} % | {:.1} % | {:.1} % | {:.1} | {:.1} | {:.1} | {:.1} % | {:.1} % | {:.1} % | {} | {:.1}, {} |",
+                ks.len(),
+                flat.len(),
+                100.0 * w[0],
+                100.0 * w[1],
+                100.0 * w[2],
+                worst.p50,
+                worst.p99,
+                worst.max,
+                100.0 * mean[0],
+                100.0 * mean[1],
+                100.0 * mean[2],
+                red_frames,
+                red_sum as f64 / ks.len() as f64,
+                red_max
+            );
+        }
+        println!(
+            "|   {name}: {} {} nodos, {} triangulos, {} aristas de pliegue, {secs:.1} s | | | | | | | | | | | | | | |",
+            short_status(&t.status),
+            t.node_count(),
+            t.triangles.len(),
+            folds.len()
+        );
+    }
+}

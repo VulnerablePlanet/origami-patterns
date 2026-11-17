@@ -412,4 +412,80 @@ mod tests {
         assert_ne!(checksum(b"abc"), checksum(b"abd"));
         assert_eq!(checksum(b"abc"), checksum(b"abc"));
     }
+
+    /// SONDA (diagnóstico, a mano): una pista GUARDADA por la aplicación y su proyecto, para ver
+    /// qué pinta la barra en cada tramo: los tramos aproximados y, por posiciones de la barra, el
+    /// diedro de las aristas que no son pliegue («pliegues fantasma») y los triángulos en rojo.
+    /// `SONDA_PISTA` = ruta de una COPIA del `.pista` (nombre `g<gen>-p<prot>-<huella>.pista`);
+    /// `SONDA_PROYECTO` = ruta de una copia de su `project.origami`.
+    /// `cargo test -p client -j 2 --lib probe_a_stored_track -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "sonda local: lee una copia de una pista guardada y de su proyecto"]
+    fn probe_a_stored_track() {
+        use engine::fold_track::facets::{fold_edge_set, FlatEdges};
+        let (Some(pista), Some(proyecto)) =
+            (std::env::var_os("SONDA_PISTA"), std::env::var_os("SONDA_PROYECTO"))
+        else {
+            println!("SALTADA: faltan SONDA_PISTA y SONDA_PROYECTO");
+            return;
+        };
+        let path = PathBuf::from(pista);
+        let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+        let hash = u64::from_str_radix(stem.rsplit('-').next().unwrap(), 16).unwrap();
+        let t = parse(&fs::read(&path).unwrap(), hash).expect("pista de esta version");
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(proyecto).unwrap()).unwrap();
+        let doc: editor_core::document::EditorDocument =
+            serde_json::from_value(json["document"].clone()).unwrap();
+        println!("huella del proyecto {:016x} (pista {hash:016x})", doc.validation_hash());
+        let cp = doc.to_crease_pattern().unwrap();
+        let m = &t.metrics;
+        println!(
+            "{} nodos, {} triangulos, {} fotogramas, {} etapas, {} pliegues M/V; fotogramas con rojo {}",
+            t.node_count(),
+            t.triangles.len(),
+            t.frame_count(),
+            m.stages,
+            cp.creases.iter().filter(|c| c.assignment.is_fold()).count(),
+            m.pen_frames
+        );
+        for a in &m.approximate {
+            println!(
+                "  APROX etapa {}/{} fotogramas {}..{} barra {:.3}..{:.3} op {:?} estirado {:.3} por_caras {}",
+                a.stage,
+                a.stages,
+                a.frame_first,
+                a.frame_last,
+                t.arc[a.frame_first as usize],
+                t.arc[a.frame_last as usize],
+                a.op,
+                a.strain_p99,
+                a.by_face
+            );
+        }
+        let flat = FlatEdges::new(&t, &fold_edge_set(&t, &cp));
+        println!("| barra | fotograma | aprox | >1° | >5° | >15° | p50° | p99° | max° | rojos |");
+        for step in 0..=40 {
+            let u = step as f32 / 40.0;
+            let (k0, k1, a) = t.locate(u).unwrap();
+            let k = if a < 0.5 { k0 } else { k1 };
+            let s = flat.stats(&t, k);
+            let f = s.fractions();
+            let approx = m
+                .approximate
+                .iter()
+                .any(|x| (x.frame_first as usize..=x.frame_last as usize).contains(&k));
+            println!(
+                "| {u:.3} | {k} | {} | {:.1} % | {:.1} % | {:.1} % | {:.1} | {:.1} | {:.1} | {} |",
+                if approx { "si" } else { "no" },
+                100.0 * f[0],
+                100.0 * f[1],
+                100.0 * f[2],
+                s.p50,
+                s.p99,
+                s.max,
+                t.penetrating(k).len()
+            );
+        }
+    }
 }
