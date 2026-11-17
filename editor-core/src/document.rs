@@ -54,6 +54,9 @@ pub type LayerId = u64;
 pub type GroupId = u64;
 pub type GuideId = u64;
 
+/// Un trozo de crease: extremos y asignación (ver [`EditorDocument::split_crease`]).
+pub type CreasePiece = ((f64, f64), (f64, f64), SegmentAssignment);
+
 /// Geometría + rol de un elemento del documento.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ElementKind {
@@ -1208,6 +1211,42 @@ impl EditorDocument {
         self.constraints.retain(|c| {
             c.referenced_elements().iter().all(|id| elements.iter().any(|e| e.id == *id))
         });
+    }
+
+    /// Sustituye la crease `id` por los trozos `pieces` (extremos y asignación),
+    /// en su MISMA capa, grupo y posición de la lista. Las restricciones que la
+    /// citaban se podan (ese trazo ya no existe). `Err(NotFound)` si no es una
+    /// crease o no hay trozos; `Err(LayerLocked)` si su capa no es editable.
+    pub fn split_crease(
+        &mut self,
+        id: ElementId,
+        pieces: &[CreasePiece],
+    ) -> Result<Vec<ElementId>, DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        if !matches!(e.kind, ElementKind::Crease { .. }) || pieces.is_empty() {
+            return Err(DocumentError::NotFound);
+        }
+        let at = self.elements.iter().position(|el| el.id == id).ok_or(DocumentError::NotFound)?;
+        let mut new = Vec::with_capacity(pieces.len());
+        for &(p1, p2, assignment) in pieces {
+            if p1 == p2 {
+                continue;
+            }
+            let nid = self.fresh_id();
+            new.push(Element {
+                id: nid,
+                layer: e.layer,
+                group: e.group,
+                kind: ElementKind::Crease { p1, p2, assignment },
+            });
+        }
+        let ids = new.iter().map(|el| el.id).collect();
+        self.elements.splice(at..=at, new);
+        self.prune_constraints();
+        Ok(ids)
     }
 
     /// Fija la asignación de TODAS las creases editables de `ids` (cambio en

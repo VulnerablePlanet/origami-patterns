@@ -1072,13 +1072,22 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         }
     }
 
-    if let Some((degree_four, maekawa_ok)) = maekawa_de_grado_cuatro(&cp) {
-        if degree_four >= MIN_GRADO_CUATRO && maekawa_ok * 4 < degree_four {
-            notes.push(PdfNote::AssignmentNotMountainValley { degree_four, maekawa_ok });
-        }
+    if let Some((degree_four, maekawa_ok)) = assignment_not_mountain_valley(&cp) {
+        notes.push(PdfNote::AssignmentNotMountainValley { degree_four, maekawa_ok });
     }
 
     Ok(PdfOutcome { cp, notes })
+}
+
+/// `Some((vertices interiores de grado 4, cuantos cumplen Maekawa))` si la asignacion de `cp`
+/// NO parece monte/valle (al menos [`MIN_GRADO_CUATRO`] de esos vertices y menos del 25 % cumple
+/// 3-1): el criterio del aviso [`PdfNote::AssignmentNotMountainValley`]. El editor lo usa sobre
+/// el patron abierto para ofrecer el calculo de montes y valles con la asignacion actual
+/// ignorada.
+pub fn assignment_not_mountain_valley(cp: &CreasePattern) -> Option<(usize, usize)> {
+    let (degree_four, maekawa_ok) = maekawa_de_grado_cuatro(cp)?;
+    (degree_four >= MIN_GRADO_CUATRO && maekawa_ok * 4 < degree_four)
+        .then_some((degree_four, maekawa_ok))
 }
 
 /// Cuantos vertices interiores de grado 4 hacen falta para opinar sobre la
