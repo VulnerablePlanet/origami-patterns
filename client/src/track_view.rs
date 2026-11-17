@@ -123,6 +123,21 @@ pub fn triangle_indices(track: &FoldTrack) -> Vec<[usize; 3]> {
     track.triangles.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect()
 }
 
+/// Los triángulos que se MARCAN en rojo con la barra en `u`: los de [`penetrating_at`], salvo
+/// dentro de un tramo APROXIMADO, que no se marca triángulo a triángulo: ya lleva su aviso («el
+/// papel puede atravesarse») y allí el rojo es ruido constante. MEDIDO (`medida_rojo_aproximado`):
+/// en los tramos aproximados de Bookman y GenericMan16 sale en el 68-80 % de los fotogramas y
+/// cubre de media un tercio del papel (hasta el 87 %), sin agujas ni triángulos estirados que lo
+/// expliquen; en las etapas físicas, 0,2 triángulos por fotograma.
+pub fn marked_at(track: &FoldTrack, u: f64) -> &[u32] {
+    let Some((k0, k1, a)) = track.locate(u as f32) else { return &[] };
+    let k = if a < 0.5 { k0 } else { k1 } as u32;
+    if track.metrics.approximate.iter().any(|s| (s.frame_first..=s.frame_last).contains(&k)) {
+        return &[];
+    }
+    track.penetrating(k as usize)
+}
+
 /// Triángulos que se atraviesan con la barra en `u`: los del fotograma más cercano (con `u = 1`,
 /// el último, que nunca se atraviesa).
 pub fn penetrating_at(track: &FoldTrack, u: f64) -> &[u32] {

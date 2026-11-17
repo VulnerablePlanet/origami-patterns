@@ -55,6 +55,8 @@
 
 mod approx;
 mod cut;
+#[doc(hidden)]
+pub mod facets;
 mod math;
 mod measure;
 mod mesh;

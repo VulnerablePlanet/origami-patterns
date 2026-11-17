@@ -766,3 +766,43 @@ fn los_tramos_aproximados_viajan_por_el_protocolo() {
     assert_eq!(wired.metrics.approximate, track.metrics.approximate);
     assert_eq!(wired.status, TrackStatus::Complete);
 }
+
+/// Peor fotograma INTERMEDIO de los tramos aproximados de `track` (sin los hitos ni los
+/// fotogramas iguales a un hito): fracción de las aristas que no son pliegue con diedro > 5° y
+/// mayor flecha (fracción de la diagonal), ver `engine::fold_track::facets`.
+fn approx_facets(track: &FoldTrack, cp: &CreasePattern) -> (f64, f64) {
+    use engine::fold_track::facets::{fold_edge_set, FlatEdges};
+    let flat = FlatEdges::new(track, &fold_edge_set(track, cp));
+    let hitos: Vec<&[f32]> =
+        track.metrics.milestones.iter().map(|h| track.frame(h.frame as usize)).collect();
+    let (mut over_5, mut sag) = (0.0f64, 0.0f64);
+    for a in &track.metrics.approximate {
+        for k in a.frame_first as usize..=a.frame_last as usize {
+            if hitos.contains(&track.frame(k)) {
+                continue;
+            }
+            let s = flat.stats(track, k);
+            over_5 = over_5.max(s.fractions()[1]);
+            sag = sag.max(s.sag_max);
+        }
+    }
+    (over_5, sag)
+}
+
+/// GARANTIZA: un tramo aproximado no dobla el papel por aristas que no son pliegue («pliegues
+/// fantasma»): cada pieza que no se pliega en el tramo se mueve como una placa rígida. MEDIDO en
+/// la miura de tres etapas, todas aproximadas.
+#[test]
+fn un_tramo_aproximado_no_dobla_las_caras_por_lineas_que_no_son_pliegue() {
+    let (convex, fig) = miura_tres_etapas();
+    let mut job = FoldTrackJob::with_layers(&convex, &fig, always()).with_test_fail_all_stages();
+    while let TrackStep::Running { .. } = job.step(64) {}
+    let track = job.into_outcome().unwrap();
+    assert_eq!(track.status, TrackStatus::Complete, "{:?}", track.status);
+    assert_eq!(track.metrics.approximate.len(), 3, "{:?}", track.metrics.approximate);
+    // MEDIDO: flecha máxima 1,0e-2 de la diagonal antes del arreglo (una cara por movimiento),
+    // 3,1e-4 después (paneles rígidos)
+    let (over_5, sag) = approx_facets(&track, &convex);
+    assert!(sag < 2e-3, "flecha {sag:e} (aristas > 5°: {:.1} %)", 100.0 * over_5);
+    assert!(over_5 < 0.05, "aristas > 5°: {:.1} %", 100.0 * over_5);
+}

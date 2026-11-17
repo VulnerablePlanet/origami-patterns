@@ -1119,3 +1119,230 @@ fn medida_tramo_aproximado() {
         }
     }
 }
+
+// ------------------------------------------------------------ pliegues fantasma
+
+/// MEDIDA de los «pliegues fantasma»: por patrón (pista de producción, `Auto`) y por clase de
+/// fotograma (tramo APROXIMADO o etapa resuelta/generada), el diedro de las aristas de la malla
+/// que NO son pliegue (`engine::fold_track::facets`): fracción con más de 1°, 5° y 15° en el peor
+/// fotograma y de media, y los triángulos marcados en rojo por fotograma. `COBERTURA_SOLO` filtra.
+#[test]
+#[ignore = "medida (minutos): diedros en aristas que no son pliegue y triángulos marcados"]
+fn medida_pliegues_fantasma() {
+    use engine::fold_track::facets::{fold_edge_set, summarize, FlatEdges};
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    println!(
+        "| patron | clase | fotogramas | aristas no-pliegue | peor: >1° | >5° | >15° | p50° | p99° | max° | media: >1° | >5° | >15° | fot. con rojo | rojos/fot (media, max) |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|");
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        let (track, _, secs) = run_protocol(&cp, StageMode::Auto);
+        let Some(t) = track else { continue };
+        let folds = fold_edge_set(&t, &cp);
+        let flat = FlatEdges::new(&t, &folds);
+        let approx = |k: usize| {
+            t.metrics
+                .approximate
+                .iter()
+                .any(|a| (a.frame_first as usize..=a.frame_last as usize).contains(&k))
+        };
+        // los fotogramas de HITO (estados planos certificados, con el escalonado de capas) van
+        // aparte: no son movimiento inventado
+        let mut hito: std::collections::BTreeSet<usize> =
+            t.metrics.milestones.iter().map(|h| h.frame as usize).collect();
+        // cada tramo trae sus dos extremos: el fotograma IGUAL a un hito vecino también es hito
+        for k in hito.clone() {
+            for j in [k.wrapping_sub(1), k + 1] {
+                if j < t.frame_count() && t.frame(j) == t.frame(k) {
+                    hito.insert(j);
+                }
+            }
+        }
+        for (class, want) in [("aproximado", Some(true)), ("etapa", Some(false)), ("hito", None)] {
+            let ks: Vec<usize> = (0..t.frame_count())
+                .filter(|&k| match want {
+                    Some(w) => !hito.contains(&k) && approx(k) == w,
+                    None => hito.contains(&k),
+                })
+                .collect();
+            if ks.is_empty() {
+                continue;
+            }
+            let mut worst = summarize(Vec::new());
+            let mut worst_k = 0usize;
+            let mut mean = [0.0f64; 3];
+            // flechas: el peor fotograma por flecha máxima y la media de la fracción > 1e-3
+            let (mut sag_worst, mut sag_k, mut sag_mean) = (summarize(Vec::new()), 0usize, 0.0f64);
+            let (mut red_frames, mut red_sum, mut red_max) = (0usize, 0usize, 0usize);
+            for &k in &ks {
+                let s = flat.stats(&t, k);
+                let f = s.fractions();
+                for (m, x) in mean.iter_mut().zip(f) {
+                    *m += x / ks.len() as f64;
+                }
+                if s.over_5 >= worst.over_5 {
+                    worst = s;
+                    worst_k = k;
+                }
+                sag_mean += s.sag_over_3 as f64 / s.edges.max(1) as f64 / ks.len() as f64;
+                if s.sag_max >= sag_worst.sag_max {
+                    sag_worst = s;
+                    sag_k = k;
+                }
+                let red = t.penetrating(k).len();
+                red_frames += usize::from(red > 0);
+                red_sum += red;
+                red_max = red_max.max(red);
+            }
+            let w = worst.fractions();
+            let hitos: Vec<u32> = t.metrics.milestones.iter().map(|h| h.frame).collect();
+            let tramos: Vec<(u32, u32)> =
+                t.metrics.approximate.iter().map(|a| (a.frame_first, a.frame_last)).collect();
+            println!(
+                "|   {name} {class}: peor fotograma {worst_k}; hitos {hitos:?}; tramos {tramos:?} | | | | | | | | | | | | | | |"
+            );
+            let e = sag_worst.edges.max(1) as f64;
+            println!(
+                "|   {name} {class} FLECHA: peor fotograma {sag_k}: >1e-3 {:.1} %, >1e-2 {:.1} %, max {:.2e}; media >1e-3 {:.1} % | | | | | | | | | | | | | | |",
+                100.0 * sag_worst.sag_over_3 as f64 / e,
+                100.0 * sag_worst.sag_over_2 as f64 / e,
+                sag_worst.sag_max,
+                100.0 * sag_mean
+            );
+            println!(
+                "| {name} | {class} | {} | {} | {:.1} % | {:.1} % | {:.1} % | {:.1} | {:.1} | {:.1} | {:.1} % | {:.1} % | {:.1} % | {} | {:.1}, {} |",
+                ks.len(),
+                flat.len(),
+                100.0 * w[0],
+                100.0 * w[1],
+                100.0 * w[2],
+                worst.p50,
+                worst.p99,
+                worst.max,
+                100.0 * mean[0],
+                100.0 * mean[1],
+                100.0 * mean[2],
+                red_frames,
+                red_sum as f64 / ks.len() as f64,
+                red_max
+            );
+        }
+        println!(
+            "|   {name}: {} {} nodos, {} triangulos, {} aristas de pliegue, {secs:.1} s | | | | | | | | | | | | | | |",
+            short_status(&t.status),
+            t.node_count(),
+            t.triangles.len(),
+            folds.len()
+        );
+    }
+}
+
+// ------------------------------------------------------------ rojo en tramos aproximados
+
+/// MEDIDA del ROJO (traspaso marcado) por clase de fotograma (tramo aproximado o etapa física):
+/// triángulos marcados por fotograma, fracción del PAPEL que cubren, y cuántos de ellos son
+/// sospechosos de falso positivo: AGUJAS (altura mínima en el papel < 1e-3 de la diagonal) o muy
+/// ESTIRADOS en ese fotograma (alguna arista con estirado > 25 %). `COBERTURA_SOLO` filtra.
+#[test]
+#[ignore = "medida (minutos): el rojo de los tramos aproximados"]
+fn medida_rojo_aproximado() {
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    println!(
+        "| patron | clase | fotogramas | con rojo | rojos/fot media | max | papel en rojo (media, max) | agujas | estirados > 25 % |"
+    );
+    println!("|---|---|---|---|---|---|---|---|---|");
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        let (track, _, _) = run_protocol(&cp, StageMode::Auto);
+        let Some(t) = track else { continue };
+        if t.metrics.approximate.is_empty() {
+            continue;
+        }
+        let d = t.diagonal;
+        let pp = |i: u32| {
+            let p = t.paper[i as usize];
+            (f64::from(p[0]), f64::from(p[1]))
+        };
+        let area_height = |tri: [u32; 3]| {
+            let [a, b, c] = tri.map(pp);
+            let a2 = ((b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)).abs();
+            let l =
+                |p: (f64, f64), q: (f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+            let mx = l(a, b).max(l(b, c)).max(l(c, a));
+            (a2 / 2.0, a2 / mx.max(1e-300))
+        };
+        let total_area: f64 = t.triangles.iter().map(|&tr| area_height(tr).0).sum();
+        let approx = |k: usize| {
+            t.metrics
+                .approximate
+                .iter()
+                .any(|a| (a.frame_first as usize..=a.frame_last as usize).contains(&k))
+        };
+        let hito: std::collections::BTreeSet<usize> =
+            t.metrics.milestones.iter().map(|h| h.frame as usize).collect();
+        for (class, want) in [("aproximado", true), ("etapa", false)] {
+            let ks: Vec<usize> =
+                (0..t.frame_count()).filter(|&k| !hito.contains(&k) && approx(k) == want).collect();
+            if ks.is_empty() {
+                continue;
+            }
+            let (mut with, mut sum, mut max, mut area_sum, mut area_max) =
+                (0, 0usize, 0, 0.0, 0.0f64);
+            let (mut needles, mut stretched) = (0usize, 0usize);
+            for &k in &ks {
+                let red = t.penetrating(k);
+                with += usize::from(!red.is_empty());
+                sum += red.len();
+                max = max.max(red.len());
+                let f = t.frame(k);
+                let x = |i: u32| {
+                    let i = i as usize;
+                    [f64::from(f[3 * i]), f64::from(f[3 * i + 1]), f64::from(f[3 * i + 2])]
+                };
+                let mut area = 0.0;
+                for &r in red {
+                    let tri = t.triangles[r as usize];
+                    let (a, h) = area_height(tri);
+                    area += a;
+                    needles += usize::from(h < 1e-3 * d);
+                    let strained = (0..3).any(|e| {
+                        let (i, j) = (tri[e], tri[(e + 1) % 3]);
+                        let (p, q) = (pp(i), pp(j));
+                        let lp = ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+                        let (u, v) = (x(i), x(j));
+                        let lx =
+                            ((u[0] - v[0]).powi(2) + (u[1] - v[1]).powi(2) + (u[2] - v[2]).powi(2))
+                                .sqrt();
+                        lp > 1e-3 * d && ((lx - lp) / lp).abs() > 0.25
+                    });
+                    stretched += usize::from(strained);
+                }
+                let frac = area / total_area.max(1e-300);
+                area_sum += frac;
+                area_max = area_max.max(frac);
+            }
+            let n = ks.len() as f64;
+            let reds = sum.max(1) as f64;
+            println!(
+                "| {name} | {class} | {} | {with} | {:.1} | {max} | {:.1} %, {:.1} % | {:.1} % | {:.1} % |",
+                ks.len(),
+                sum as f64 / n,
+                100.0 * area_sum / n,
+                100.0 * area_max,
+                100.0 * needles as f64 / reds,
+                100.0 * stretched as f64 / reds
+            );
+        }
+    }
+}

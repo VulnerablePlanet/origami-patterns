@@ -523,6 +523,34 @@ mod measure_layer_work {
                 "fotograma de la barra (posiciones + normales) {:8.3} ms/fotograma",
                 ms(t) / f64::from(n)
             );
+            // el sombreado SUAVE (normales por cara del patrón): construir los grupos, una vez
+            // por pista, y su coste por fotograma frente al plano
+            let t = Instant::now();
+            let hard: Vec<(usize, usize)> = creases
+                .iter()
+                .filter(|e| e.assignment != engine::cp::CreaseAssignment::Border)
+                .map(|e| (e.a as usize, e.b as usize))
+                .collect();
+            let groups = crate::fold_model::smooth_groups(&tris, &hard);
+            println!("smooth_groups         {:8.2} ms", ms(t));
+            let (mut flat_ms, mut smooth_ms, mut acc) = (0.0, 0.0, Vec::new());
+            for i in 0..n {
+                let bar = f64::from(i) / f64::from(n);
+                crate::track_view::frame_positions_into(&track, &pose, bar, &mut positions);
+                let t = Instant::now();
+                crate::fold_model::fill_flat_shaded(&tris, &positions, &mut sp, &mut sn);
+                flat_ms += ms(t);
+                let t = Instant::now();
+                crate::fold_model::fill_smooth_shaded(
+                    &tris, &positions, &groups, &mut acc, &mut sp, &mut sn,
+                );
+                smooth_ms += ms(t);
+            }
+            println!(
+                "normales por fotograma: planas {:8.3} ms, suaves {:8.3} ms",
+                flat_ms / f64::from(n),
+                smooth_ms / f64::from(n)
+            );
             let lut = crate::layer_shading::DensityLut::new(app.layer_base);
             let (mut a, mut b) = (Vec::new(), Vec::new());
             let normals = sn.clone();
