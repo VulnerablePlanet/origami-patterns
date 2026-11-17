@@ -461,10 +461,10 @@ fn una_cadena_que_no_llega_al_papel_localiza_los_pliegues_sin_explicar() {
     assert!(track.frames.is_empty());
 }
 
-/// Un tope de trabajo que corta a media pista: PARCIAL del hito alcanzado a la figura, con la
-/// etapa que no salio (su operacion, pliegues y caras) en `metrics.failure`.
+/// Un tope de trabajo que corta a media pista: la etapa que no salio se muestra APROXIMADA, con su
+/// operacion, pliegues y caras y el motivo (el tope) en `metrics.approximate`; la pista es completa.
 #[test]
-fn una_etapa_que_no_sale_da_pista_parcial_y_la_localiza() {
+fn una_etapa_que_no_sale_por_el_tope_se_muestra_aproximada_y_se_localiza() {
     let (convex, fig) = miura_tres_etapas();
     let (full, _) = run_with(&convex, &fig, always(), 64);
     let stages = full.metrics.stages;
@@ -472,33 +472,31 @@ fn una_etapa_que_no_sale_da_pista_parcial_y_la_localiza() {
     // (la primera de la barra: `stage_units[0]`). Las etapas avanzan A LA VEZ (rondas con el mismo
     // presupuesto para cada una) y la primera de la barra es la más cara: es la última en acabar,
     // y un tope un poco por debajo del gasto de la pista entera la deja a medias
-    let cap = full.metrics.work_units - 8;
+    // (la cadena de hitos y el arranque de las etapas caben; las etapas, que cuestan en conjunto
+    // `stage_units`, no)
+    let cap = full.metrics.work_units - full.metrics.stage_units.iter().sum::<u64>() + 3;
     let (track, _) =
         run_with(&convex, &fig, FoldTrackParams { staged_cap: Some(cap), ..always() }, 8);
-    let TrackStatus::Partial { reason: TrackLimit::BudgetExhausted { t_reached } } = &track.status
-    else {
-        panic!("{:?} {:?}", track.status, track.metrics);
-    };
-    let f = track.metrics.failure.as_ref().expect("etapa localizada");
-    assert_eq!(f.kind, StageFailKind::Budget);
-    assert_eq!(f.stages, stages);
-    assert_eq!((f.stage, f.stages), (1, stages), "etapa {}/{}", f.stage, f.stages);
-    assert!(f.op.is_some() && !f.creases.is_empty(), "{f:?}");
-    // la pista cubre del hito siguiente a la etapa que fallo hasta la figura
-    assert_eq!(track.fold_t[0], *t_reached);
-    assert!((f64::from(*t_reached) - f64::from(f.stage) / f64::from(stages)).abs() < 1e-6);
-    assert_eq!(*track.fold_t.last().unwrap(), 1.0);
+    // con el TRAMO APROXIMADO el tope ya no deja la pista a medias: la etapa que no llegó se
+    // muestra aproximada (y se dice por qué) y la pista va de punta a punta
+    assert_eq!(track.status, TrackStatus::Complete, "{:?} {:?}", track.status, track.metrics);
+    let m = &track.metrics;
+    assert!(m.failure.is_none());
+    assert_eq!(m.approximate.len(), 1, "{:?}", m.approximate);
+    let a = &m.approximate[0];
+    assert_eq!(a.kind, StageFailKind::Budget);
+    assert!(matches!(a.limit, TrackLimit::BudgetExhausted { .. }), "{:?}", a.limit);
+    assert_eq!((a.stage, a.stages), (1, stages), "etapa {}/{}", a.stage, a.stages);
+    assert!(a.op.is_some() && !a.creases.is_empty(), "{a:?}");
+    assert_eq!((track.fold_t[0], *track.fold_t.last().unwrap()), (0.0, 1.0));
     assert_eq!(track.frame(track.frame_count() - 1), full.frame(full.frame_count() - 1));
-    // los hitos que recorre: del que empieza la pista (el de la etapa que fallo, mas plegado) a
-    // la figura
-    let ms = &track.metrics.milestones;
-    assert_eq!(ms.len(), stages as usize, "{ms:?}");
-    assert_eq!((ms[0].frame, ms[0].index), (0, f.stage), "{ms:?}");
-    let l = ms.last().unwrap();
-    assert_eq!((l.frame as usize, l.u), (track.frame_count() - 1, 1.0));
+    let ms = &m.milestones;
+    assert_eq!(ms.len(), stages as usize + 1, "{ms:?}");
+    assert_eq!((ms[0].frame, a.frame_first), (0, 0));
+    assert_eq!(a.frame_last, ms[1].frame);
     assert!(ms.windows(2).all(|w| w[0].frame < w[1].frame));
-    assert!(track.metrics.work_units <= cap + 64, "{}", track.metrics.work_units);
-    assert!(!track.metrics.pen_measured);
+    assert!(m.pen_measured && m.pen_end == 0);
+    assert!(m.disp_max <= CONTINUITY_MAX, "salto {:e}", m.disp_max);
 }
 
 /// MEDIDO (perfil de test, motor optimizado): con el presupuesto por defecto la grulla se rinde a
@@ -510,17 +508,21 @@ fn la_grulla_pasa_a_etapas_y_un_tope_corto_localiza_la_primera_etapa() {
     let params = FoldTrackParams { staged_cap: Some(12_000), ..FoldTrackParams::default() };
     let t0 = Instant::now();
     let (track, secs) = run_with(&convex, &fig, params, 64);
-    let f = track.metrics.failure.as_ref().unwrap_or_else(|| panic!("{:?}", track.status));
-    assert_eq!(f.kind, StageFailKind::Budget);
-    // la cadena de la grulla son 9 etapas y la que falla es la ULTIMA de la barra
-    assert_eq!((f.stage, f.stages), (9, 9), "{f:?}");
-    assert_eq!(f.op, Some(OperationKind::Inverted));
-    assert!(!f.creases.is_empty() && !f.faces.is_empty());
-    assert!(matches!(track.status, TrackStatus::Unavailable { .. }), "{:?}", track.status);
-    // cada etapa en curso puede pasarse de su parte de la ronda en UN paso atómico (~64 unidades en
-    // la grulla); las 9 a la vez, ~600. MEDIDO: 12.305 (con las etapas simples generadas, que
-    // acaban y se miden antes del tope)
-    assert!(track.metrics.work_units <= 12_000 + 600, "{}", track.metrics.work_units);
+    // con el TRAMO APROXIMADO el tope corto da pista completa: las etapas que no llegaron se
+    // muestran aproximadas y dicen por qué (tope), con su operación y sus pliegues
+    assert_eq!(track.status, TrackStatus::Complete, "{:?}", track.status);
+    let m = &track.metrics;
+    assert!(m.failure.is_none() && !m.approximate.is_empty(), "{:?}", m.approximate);
+    // la cadena de la grulla son 9 etapas y la cabeza (la ULTIMA de la barra, una invertida) cuesta
+    // ~108.000 unidades: con 12.000 no llega
+    let head = m.approximate.iter().find(|a| a.stage == 9).expect("la cabeza es aproximada");
+    assert_eq!((head.stage, head.stages), (9, 9), "{head:?}");
+    assert_eq!((head.kind, head.op), (StageFailKind::Budget, Some(OperationKind::Inverted)));
+    assert!(!head.creases.is_empty() && !head.faces.is_empty());
+    assert!(m.approximate.iter().all(|a| a.disp_max <= CONTINUITY_MAX && a.strain_p99 < 0.5));
+    assert!(m.pen_measured && m.pen_end == 0);
+    // los tramos aproximados son baratos: pasan poco del tope
+    assert!(m.work_units <= 12_000 + 20_000, "{}", m.work_units);
     assert!(secs < 120.0 && t0.elapsed().as_secs_f64() < 120.0, "tardo {secs} s");
 }
 
@@ -741,3 +743,26 @@ fn una_etapa_que_el_resolvedor_no_consigue_sale_como_tramo_aproximado() {
 
 /// Umbral del estirado propio p99 de un tramo aproximado (ver el barrido de corpus).
 const APPROX_STRAIN_MAX: f64 = 0.25;
+
+/// GARANTIZA: la lista de tramos aproximados viaja por el protocolo (mensajes codificados y
+/// ensamblados) y la pista que se reconstruye es idéntica, con la lista incluida.
+#[test]
+fn los_tramos_aproximados_viajan_por_el_protocolo() {
+    use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg};
+    let (convex, fig) = miura_tres_etapas();
+    let mut job = FoldTrackJob::with_layers(&convex, &fig, always()).with_test_fail_stage(0);
+    while let TrackStep::Running { .. } = job.step(64) {}
+    let track = job.into_outcome().unwrap();
+    assert_eq!(track.metrics.approximate.len(), 1, "{:?}", track.metrics.approximate);
+    let mut asm = TrackAssembler::new();
+    let mut got = None;
+    for msg in track_messages(5, &track) {
+        let wired: WorkerMsg = decode(&encode(&msg)).expect("legible");
+        assert_eq!(wired, msg);
+        got = got.or(asm.push(&wired));
+    }
+    let wired = got.expect("pista ensamblada");
+    assert_eq!(wired, track);
+    assert_eq!(wired.metrics.approximate, track.metrics.approximate);
+    assert_eq!(wired.status, TrackStatus::Complete);
+}
