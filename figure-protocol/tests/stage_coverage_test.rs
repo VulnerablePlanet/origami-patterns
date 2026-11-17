@@ -337,13 +337,14 @@ fn row(name: &str, mode: &str, track: Option<&FoldTrack>, figure: bool, secs: f6
         )
     });
     // los tramos aproximados: cuántos, el estirado p99 mayor y el salto mayor
-    let fail = format!("{fail}[{} nodos] ", m.nodes);
+    let fail = format!("{fail}[{} nodos, u/etapa {:?}] ", m.nodes, m.stage_units);
     let fail = if m.approximate.is_empty() {
         fail
     } else {
         let strain = m.approximate.iter().map(|a| a.strain_p99).fold(0.0, f64::max);
         let jump = m.approximate.iter().map(|a| a.disp_max).fold(0.0, f64::max);
-        let list: Vec<u32> = m.approximate.iter().map(|a| a.stage).collect();
+        let list: Vec<(u32, u64)> =
+            m.approximate.iter().map(|a| (a.stage, a.physical_units)).collect();
         format!(
             "{fail}aprox {}/{} etapas {list:?} (estirado max {strain:.3}, salto max {jump:.4}; \
              u por etapa {:?})",
@@ -1017,19 +1018,19 @@ fn experimento_rectas_del_papel_en_el_colapso() {
     }
 }
 
-/// CORTE TEMPRANO (lote «corte temprano de la pista»): los dos patrones del corpus que no dan pista
-/// completa dicen que no la dan sin gastar el tope entero, y el fallo sigue localizado.
+/// TRAMO APROXIMADO (lote «tramo aproximado»): los dos patrones del corpus que el resolvedor físico
+/// no consigue (GenericMan16: colapso simultáneo de 568 pliegues; Bookman: invertidos sobre solapas
+/// de muchas capas) dan ahora pista COMPLETA de 0 a 100 %, con los tramos que no salieron marcados
+/// como aproximados.
 ///
-/// MEDIDO ANTES del corte (release, esta máquina, `Auto`): GenericMan16 `Partial` 656.434
-/// unidades, 88 s; Bookman `Unavailable` 1.500.460 unidades (el tope), 80 s. DESPUÉS: GenericMan16
-/// 84.288 unidades, 9-10 s; Bookman 743.095, 64 s (lo que queda es la escalera de fusiones de su
-/// última invertida: tres intentos seguidos que ninguna señal medida corta antes sin cortar
-/// también etapas que llegan).
+/// MEDIDO ANTES (corte temprano, `Auto`): GenericMan16 `Partial` 84.288 unidades, 13 s; Bookman
+/// `Unavailable` 743.095 unidades, 68 s. DESPUÉS: GenericMan16 `Complete` 56.389 unidades, ~10 s
+/// (1 de 4 etapas aproximada); Bookman `Complete` 168.231 unidades, ~15 s (6 de 6 aproximadas).
 #[test]
 #[ignore = "corpus local (minutos): GenericMan16 y Bookman de ORIGAMI_FOLD_DIR"]
-fn corte_temprano_de_los_dos_que_no_dan_pista_completa() {
+fn los_dos_que_el_resolvedor_no_consigue_dan_pista_completa_con_tramos_aproximados() {
     for (name, units_max, kind_ok) in
-        [("genericman16", 131_000u64, true), ("bookman", 800_000u64, false)]
+        [("genericman16", 90_000u64, true), ("bookman", 250_000u64, false)]
     {
         let Some(cp) = fold_file(corpus_dir().join(format!("{name}.fold"))) else {
             println!("{name}: SALTADO (sin corpus local)");
@@ -1037,24 +1038,31 @@ fn corte_temprano_de_los_dos_que_no_dan_pista_completa() {
         };
         let (track, figure, secs) = run_protocol(&cp, StageMode::Auto);
         assert!(figure, "{name}: sin figura");
-        let t = track.expect("pista (parcial o vacía)");
+        let t = track.expect("pista");
         println!("{name}: {:?} {} unidades, {secs:.1} s", t.status, t.metrics.work_units);
-        assert!(
-            !matches!(t.status, TrackStatus::Complete),
-            "{name}: no debería dar pista completa"
-        );
-        let f = t.metrics.failure.as_ref().unwrap_or_else(|| panic!("{name}: fallo sin localizar"));
-        assert!(f.op.is_some() && !f.creases.is_empty(), "{name}: {f:?}");
-        assert!(
-            t.metrics.work_units <= units_max,
-            "{name}: gastó {} unidades (tope {units_max})",
-            t.metrics.work_units
-        );
-        if kind_ok {
-            // GenericMan16: la pista PARCIAL (los tres pasos finales) se conserva
-            assert!(matches!(t.status, TrackStatus::Partial { .. }), "{:?}", t.status);
-            assert!(t.frame_count() > 0);
+        // con el TRAMO APROXIMADO la pista sale completa de 0 a 100 % con sus tramos marcados
+        assert_eq!(t.status, TrackStatus::Complete, "{name}: {:?}", t.status);
+        let m = &t.metrics;
+        assert!(!m.approximate.is_empty(), "{name}: sin tramos aproximados");
+        assert!(m.failure.is_none(), "{name}");
+        assert!(m.approximate.len() as u32 <= m.stages, "{name}");
+        assert!(m.pen_measured && m.pen_end == 0, "{name}: el final no se atraviesa");
+        assert_eq!((t.arc[0], *t.arc.last().unwrap()), (0.0, 1.0), "{name}");
+        assert_eq!((t.fold_t[0], *t.fold_t.last().unwrap()), (0.0, 1.0), "{name}");
+        assert!(m.disp_max <= engine::fold_track::CONTINUITY_MAX, "{name}: salto {:e}", m.disp_max);
+        for a in &m.approximate {
+            assert!(a.disp_max <= engine::fold_track::CONTINUITY_MAX, "{name}: {a:?}");
+            assert!(a.strain_p99 < 0.5, "{name}: estirado {} ({a:?})", a.strain_p99);
+            assert!(a.frame_first < a.frame_last && (a.frame_last as usize) < t.frame_count());
         }
+        assert!(
+            m.work_units <= units_max,
+            "{name}: gastó {} unidades (tope {units_max})",
+            m.work_units
+        );
+        // el tiempo: holgado para el CI (medido 8-15 s en la máquina de desarrollo)
+        assert!(secs < 90.0, "{name}: {secs:.1} s");
+        let _ = kind_ok;
     }
 }
 

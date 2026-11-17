@@ -2105,6 +2105,7 @@ mod tests {
             strain_p99: 0.1,
             disp_max: 0.005,
             by_face: true,
+            physical_units: 0,
         }
     }
 

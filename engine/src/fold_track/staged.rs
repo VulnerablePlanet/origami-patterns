@@ -209,6 +209,7 @@ struct ApproxDone {
     strain: f64,
     disp_max: f64,
     by_face: bool,
+    physical_units: u64,
 }
 
 /// Por qué no salió una etapa.
@@ -907,6 +908,7 @@ impl StageJob {
                     strain,
                     disp_max,
                     by_face: self.by_face,
+                    physical_units: self.attempt_start,
                 }),
             },
             marks,
@@ -1028,6 +1030,44 @@ fn run_round(jobs: &mut [StageJob], env: &Env, threads: usize, budget: u64, hold
     live.into_iter().map(|j| j.round(env, budget)).sum()
 }
 
+/// Tope de unidades del camino FÍSICO de una etapa (todos sus intentos): pasado esto, la etapa se
+/// hace aproximada. MEDIDO: la etapa física más cara del corpus que llega es una invertida de la
+/// grulla (107.800 unidades); en Bookman, dos etapas pasan de 475.000 sin llegar y las demás
+/// fallan a 78.000–126.000. Una unidad son ~0,13 ms de reloj de pared en este motor.
+///
+/// La unidad no cuesta lo mismo de reloj en toda malla (el paso de Gauss-Newton crece más que el
+/// número de nodos, y las etapas corren en paralelo): MEDIDO, 0,13 ms/unidad con la malla de la
+/// grulla (872 nodos) y 0,38 ms con la de Bookman (1.453, seis etapas a la vez): un factor 2,9,
+/// que es la razón de nodos elevada a 2,1. El tope es el de la grulla (con ~10 % de margen sobre su
+/// etapa más cara) ESCALADO con la razón elevada a [`CAP_EXP`] (algo más que lo medido, para que
+/// una malla grande no pase del reloj de la grulla): ~el mismo reloj para cualquier malla.
+const STAGE_UNITS_CAP: u64 = 120_000;
+/// Nodos de la malla de referencia del tope por etapa (la grulla).
+const CAP_REF_NODES: f64 = 872.0;
+/// Exponente de la razón de nodos del tope por etapa.
+const CAP_EXP: f64 = 3.0;
+
+/// El tope de unidades del camino físico de una etapa en una malla de `nodes` nodos.
+fn stage_units_cap(nodes: usize) -> u64 {
+    let scale = (CAP_REF_NODES / nodes.max(1) as f64).powf(CAP_EXP).min(1.0);
+    (STAGE_UNITS_CAP as f64 * scale) as u64
+}
+
+/// El fallo por tope de la etapa `i` (que empieza en el hito `lo`) con la operación de su tramo.
+fn budget_fail(chain: &MilestoneChain, i: usize, lo: usize, t_reached: f32) -> FailInfo {
+    let op = stage_op(chain, i, lo);
+    FailInfo {
+        kind: StageFailKind::Budget,
+        limit: TrackLimit::BudgetExhausted { t_reached },
+        op: op.as_ref().map(|o| o.kind),
+        creases: op
+            .as_ref()
+            .map(|o| o.creases.iter().map(|&c| c as u32).collect())
+            .unwrap_or_default(),
+        faces: op.as_ref().map(|o| o.faces.iter().map(|&f| f as u32).collect()).unwrap_or_default(),
+    }
+}
+
 /// Una etapa que ya gastó más de esto (unidades) intentándolo SOLA no se funde con las menos
 /// plegadas: la fusión cuesta al menos lo mismo otra vez y, si falla, sigue el tramo aproximado.
 ///
@@ -1036,6 +1076,12 @@ fn run_round(jobs: &mut [StageJob], env: &Env, threads: usize, budget: u64, hold
 /// ~10.000 unidades; la invertida de Bookman, que ninguna fusión rescata, gasta 78.000 a solas y
 /// 130.000 + 136.000 más en su escalera de fusiones. El tope deja las primeras y ahorra la segunda.
 const FUSION_OWN_CAP: u64 = 25_000;
+
+/// Solo se funde con las menos plegadas si la malla de la pista es pequeña (nodos). MEDIDO: las
+/// fusiones que rescatan una etapa del corpus son de mallas de 28 a 161 nodos (Miura, waterbomb);
+/// con 1.313 (GenericMan16) y 1.453 (Bookman) nodos ninguna ha rescatado nada, y cada intento
+/// cuesta 130.000 unidades o más. La grulla (872) no necesita fusionar.
+const FUSION_MAX_NODES: usize = 400;
 
 /// Corte mínimo (en grosores) de un par que se atraviesa para MARCARLO en la pista por etapas.
 pub(super) const MARK_CUT: f64 = 5.0;
@@ -1447,6 +1493,22 @@ impl FoldTrackJob {
         let left = cap.saturating_sub(units);
         let budget = if over_cap { ROUND_UNITS } else { (left / live).clamp(1, ROUND_UNITS) };
         let cost = run_round(jobs, &env, *threads, budget, hold).max(1);
+        // TOPE POR ETAPA: una etapa cuyo camino físico ya gastó `STAGE_UNITS_CAP` unidades sin
+        // llegar se hace aproximada (no se espera a que acabe, ni al tope de toda la pista)
+        if only.is_none() {
+            let stage_cap = stage_units_cap(env.common.paper.len());
+            for j in jobs.iter_mut() {
+                let running = !j.finished()
+                    && !matches!(j.state, JobState::Measure(_))
+                    && j.approx.is_none()
+                    && !j.forced;
+                if running && j.units > stage_cap {
+                    let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
+                    let info = budget_fail(env.chain, j.i, lo, j.progress() as f32);
+                    j.abandon(info);
+                }
+            }
+        }
         // RESCATE (no en la sonda): la etapa que no llega se fusiona con las menos plegadas, de la
         // más plegada a la menos; las etapas que quedan dentro de la fusionada sobran
         if only.is_none() {
@@ -1458,7 +1520,8 @@ impl FoldTrackJob {
                 // demás): si no cabe en lo que queda del tope, no se intenta; y solo vale la pena
                 // si la etapa sola no ha gastado ya más de `FUSION_OWN_CAP`
                 let fits = jobs[k].units <= left.saturating_sub(cost);
-                if fits && jobs[k].units <= FUSION_OWN_CAP {
+                let small = env.common.paper.len() <= FUSION_MAX_NODES;
+                if fits && small && jobs[k].units <= FUSION_OWN_CAP {
                     if let Some(lo) = jobs[k].rescue() {
                         let spans: Vec<(usize, usize)> =
                             jobs.iter().map(|j| (j.i, j.lo)).collect();
@@ -1590,6 +1653,7 @@ impl FoldTrackJob {
                     strain_p99: a.strain,
                     disp_max: a.disp_max,
                     by_face: a.by_face,
+                    physical_units: a.physical_units,
                 }),
                 None => strain = strain.max(d.strain),
             }
@@ -1656,20 +1720,7 @@ impl FoldTrackJob {
                     continue;
                 }
                 let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
-                let op = stage_op(chain, j.i, lo);
-                j.abandon(FailInfo {
-                    kind: StageFailKind::Budget,
-                    limit: TrackLimit::BudgetExhausted { t_reached },
-                    op: op.as_ref().map(|o| o.kind),
-                    creases: op
-                        .as_ref()
-                        .map(|o| o.creases.iter().map(|&c| c as u32).collect())
-                        .unwrap_or_default(),
-                    faces: op
-                        .as_ref()
-                        .map(|o| o.faces.iter().map(|&f| f as u32).collect())
-                        .unwrap_or_default(),
-                });
+                j.abandon(budget_fail(chain, j.i, lo, t_reached));
             }
             return false;
         }

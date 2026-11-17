@@ -289,6 +289,8 @@ pub struct ApproxSegment {
     pub disp_max: f64,
     /// ¿Salió por la variante de caras rígidas (si no, interpolación lineal de nodos)?
     pub by_face: bool,
+    /// Unidades de trabajo que gastó el intento físico antes de rendirse.
+    pub physical_units: u64,
 }
 
 /// Un hito de la pista por etapas: un estado plano certificado por el que pasa la barra.
