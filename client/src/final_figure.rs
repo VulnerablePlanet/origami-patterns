@@ -232,19 +232,27 @@ pub fn failure_of_verdict(verdict: &FigureVerdict) -> Option<FigureFailure> {
         FigureVerdict::Figure(_) => None,
         FigureVerdict::NotFlat { culprits } => Some(pattern_failure(
             culprits,
-            "El patrón tiene un error: no se puede plegar plano.",
+            &explained_head("El patrón tiene un error: no se puede plegar plano.", culprits, None),
             "El motor no ha podido señalar dónde está el error (el patrón tiene cortes o una \
              estructura que no localiza).",
         )),
         FigureVerdict::Unsatisfiable { culprits, .. } => Some(pattern_failure(
             culprits,
-            "El patrón tiene un error: las capas del papel se contradicen y no hay forma de \
-             apilarlas sin atravesar el papel.",
+            &explained_head(
+                "El patrón tiene un error: las capas del papel se contradicen y no hay forma de \
+                 apilarlas sin atravesar el papel.",
+                culprits,
+                Some((CulpritCause::UnsatisfiableFace, "las capas se contradicen en")),
+            ),
             "El motor no ha podido señalar qué caras se contradicen.",
         )),
         FigureVerdict::Pinch { culprits } => Some(pattern_failure(
             culprits,
-            "El patrón tiene un error: al apilar las capas el papel quedaría atravesado.",
+            &explained_head(
+                "El patrón tiene un error: al apilar las capas el papel quedaría atravesado.",
+                culprits,
+                Some((CulpritCause::PinchFace, "al apilar las capas el papel se atraviesa en")),
+            ),
             "El motor no ha podido señalar dónde se atraviesa el papel.",
         )),
         FigureVerdict::TooHard { size, .. } => Some(engine_failure(&format!(
@@ -278,6 +286,64 @@ pub fn failure_of_planar(err: &PlanarError) -> FigureFailure {
         blame: Blame::Pattern,
         summary: format!("El patrón tiene un error: el dibujo no forma un patrón ({err})."),
         items,
+    }
+}
+
+/// El encabezado del aviso. Sin fallos locales de vértice es `plain` tal cual. Con ellos, resume
+/// POR TIPO lo que hay que corregir (los culpables ya vienen ordenados por gravedad) y, si
+/// además hay un conflicto de capas (`layer` = su causa y su frase), lo nombra DESPUÉS: el
+/// vértice se corrige primero y puede que con eso el conflicto desaparezca.
+fn explained_head(
+    plain: &str,
+    culprits: &[Culprit],
+    layer: Option<(CulpritCause, &str)>,
+) -> String {
+    let count = |cause: CulpritCause| culprits.iter().filter(|c| c.cause == cause).count();
+    let vertices = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some(format!("1 vértice {one}")),
+        n => Some(format!("{n} vértices {many}")),
+    };
+    let holonomy = match count(CulpritCause::Holonomy) {
+        0 => None,
+        1 => Some("1 sitio donde el plegado no cierra".to_string()),
+        n => Some(format!("{n} sitios donde el plegado no cierra")),
+    };
+    let kinds = [
+        (
+            CulpritCause::OddDegree,
+            "tiene un número impar de pliegues",
+            "tienen un número impar de pliegues",
+        ),
+        (
+            CulpritCause::Maekawa,
+            "tiene mal la asignación monte/valle",
+            "tienen mal la asignación monte/valle",
+        ),
+        (CulpritCause::Kawasaki, "tiene ángulos que no cierran", "tienen ángulos que no cierran"),
+        (
+            CulpritCause::LocalFlatFold,
+            "no se puede aplanar por la forma de sus sectores",
+            "no se pueden aplanar por la forma de sus sectores",
+        ),
+    ];
+    let local_count: usize = kinds.iter().map(|(cause, _, _)| count(*cause)).sum();
+    let mut phrases: Vec<String> =
+        kinds.iter().filter_map(|&(cause, one, many)| vertices(count(cause), one, many)).collect();
+    phrases.extend(holonomy);
+    if phrases.is_empty() {
+        return plain.to_string();
+    }
+    let list = phrases.join(", ");
+    let Some((layer_cause, clause)) = layer else {
+        return format!("{plain} {list}.");
+    };
+    let hint = if local_count == 1 { "corrígelo primero" } else { "corrígelos primero" };
+    let head = "El patrón tiene un error.";
+    match count(layer_cause) {
+        0 => format!("{head} {list} ({hint})."),
+        1 => format!("{head} {list} ({hint}); además {clause} 1 cara."),
+        n => format!("{head} {list} ({hint}); además {clause} {n} caras."),
     }
 }
 
@@ -317,8 +383,20 @@ fn item_of(c: &Culprit) -> FailureItem {
              vuelve a su sitio."
         }
         CulpritCause::LocalFlatFold => {
-            "Este vértice no se puede aplanar: sus pliegues no cumplen las condiciones de \
-             Kawasaki o Maekawa."
+            "Este vértice no se puede aplanar: aunque sus montañas y valles estén equilibrados, \
+             un sector pequeño entre dos mayores exige otra combinación."
+        }
+        CulpritCause::OddDegree => {
+            "Este vértice tiene un número impar de pliegues: falta o sobra uno, o hay uno de más \
+             que no es un pliegue."
+        }
+        CulpritCause::Maekawa => {
+            "En este vértice las montañas y los valles no cuadran (deben diferir en 2): invierte \
+             un pliegue."
+        }
+        CulpritCause::Kawasaki => {
+            "Los ángulos alrededor de este vértice no cierran (Kawasaki): ningún cambio de monte o \
+             valle lo arregla, mueve, añade o quita un pliegue."
         }
         CulpritCause::CycleMismatch => "Un lazo de pliegues no cierra aquí.",
         CulpritCause::NotIsometric => {
@@ -1182,6 +1260,70 @@ mod tests {
         let unlocated = failure_of_planar(&PlanarError::Disconnected);
         assert_eq!(unlocated.blame, Blame::Pattern);
         assert_eq!(unlocated.unlocated(), 1);
+    }
+
+    fn culprits_of(cause: CulpritCause, n: usize) -> Vec<Culprit> {
+        (0..n)
+            .map(|i| Culprit {
+                cause,
+                text: format!("culpable {i}"),
+                geom: CulpritGeom::Point([i as f64, 0.0]),
+            })
+            .collect()
+    }
+
+    /// GARANTIZA: con un fallo local y un conflicto de capas, el panel dice en claro que el
+    /// vértice se corrige primero y que ADEMÁS las capas se contradicen; y la lista conserva el
+    /// orden recibido (el vértice, delante de las caras).
+    #[test]
+    fn the_panel_says_to_fix_the_vertex_first_and_then_the_layer_conflict() {
+        let mut culprits = culprits_of(CulpritCause::Maekawa, 1);
+        culprits.extend(culprits_of(CulpritCause::UnsatisfiableFace, 3));
+        let verdict = FigureVerdict::Unsatisfiable { culprits, constraint: "c".into() };
+        let failure = failure_of_verdict(&verdict).unwrap();
+        assert!(
+            failure.summary.contains(
+                "1 vértice tiene mal la asignación monte/valle (corrígelo primero); además las \
+                 capas se contradicen en 3 caras"
+            ),
+            "{}",
+            failure.summary
+        );
+        assert!(
+            failure.summary.contains("Marcado en el patrón: 4 sitio(s)"),
+            "{}",
+            failure.summary
+        );
+        assert!(failure.items[0].text.contains("montañas y los valles"), "{:?}", failure.items[0]);
+        assert!(failure.items[1].text.contains("conflicto de capas"), "{:?}", failure.items[1]);
+    }
+
+    /// GARANTIZA: sin fallos locales el aviso de capas queda como era (no se inventa un orden).
+    #[test]
+    fn a_pure_layer_conflict_keeps_its_plain_summary() {
+        let verdict = FigureVerdict::Unsatisfiable {
+            culprits: culprits_of(CulpritCause::UnsatisfiableFace, 3),
+            constraint: "c".into(),
+        };
+        let failure = failure_of_verdict(&verdict).unwrap();
+        assert!(!failure.summary.contains("corrígelo"), "{}", failure.summary);
+        assert!(failure.summary.contains("las capas del papel se contradicen"));
+    }
+
+    /// GARANTIZA: un patrón muy roto se resume POR TIPO antes de la lista.
+    #[test]
+    fn a_very_broken_pattern_is_summarised_by_kind() {
+        let mut culprits = culprits_of(CulpritCause::OddDegree, 10);
+        culprits.extend(culprits_of(CulpritCause::Maekawa, 229));
+        culprits.extend(culprits_of(CulpritCause::Kawasaki, 139));
+        culprits.extend(culprits_of(CulpritCause::Holonomy, 1));
+        let failure = failure_of_verdict(&FigureVerdict::NotFlat { culprits }).unwrap();
+        let s = &failure.summary;
+        assert!(s.contains("10 vértices tienen un número impar de pliegues"), "{s}");
+        assert!(s.contains("229 vértices tienen mal la asignación monte/valle"), "{s}");
+        assert!(s.contains("139 vértices tienen ángulos que no cierran"), "{s}");
+        assert!(s.contains("1 sitio donde el plegado no cierra"), "{s}");
+        assert!(s.contains("Marcado en el patrón: 379 sitio(s)"), "{s}");
     }
 
     /// GARANTIZA: el foco de un segmento es su medio y el de un polígono su centroide.
