@@ -140,7 +140,8 @@ pub fn approx_items(cp: &CreasePattern, metrics: &TrackMetrics) -> Vec<FailureIt
                 continue;
             };
             out.push(FailureItem {
-                text: "Este pliegue es de una etapa que se muestra de forma aproximada.".to_string(),
+                text: "Este pliegue es de una etapa que se muestra de forma aproximada."
+                    .to_string(),
                 detail: format!("pliegue {i} de la etapa {} de {}", a.stage, a.stages),
                 geom: CulpritGeom::Segment([
                     [p.position.x, p.position.y],

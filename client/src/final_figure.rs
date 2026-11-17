@@ -498,12 +498,9 @@ pub fn notice<'a>(
             }
         }),
         FigureState::Ready { hash, .. } if current(*hash) => match track {
-            TrackState::Complete { hash, approx, .. } if current(*hash) => {
-                approx.as_ref().map(|why| Notice::ApproxStages {
-                    summary: &why.summary,
-                    items: &why.items,
-                })
-            }
+            TrackState::Complete { hash, approx, .. } if current(*hash) => approx
+                .as_ref()
+                .map(|why| Notice::ApproxStages { summary: &why.summary, items: &why.items }),
             TrackState::Approximate { hash, why } if current(*hash) => {
                 Some(Notice::Approximate { summary: &why.summary, items: &why.items })
             }
@@ -2125,7 +2122,10 @@ mod tests {
         assert!(res.complete_track().is_some(), "la barra llega al 100 %");
         match notice(&res.state, &res.track, Some(9)) {
             Some(Notice::ApproxStages { summary, items }) => {
-                assert!(summary.starts_with("1 de 4 etapas se muestra de forma aproximada"), "{summary}");
+                assert!(
+                    summary.starts_with("1 de 4 etapas se muestra de forma aproximada"),
+                    "{summary}"
+                );
                 assert!(summary.contains("puede atravesarse"), "{summary}");
                 assert!(summary.contains("El estado final es exacto"), "{summary}");
                 assert_eq!(items.len(), folds.len(), "sus pliegues, en el documento");

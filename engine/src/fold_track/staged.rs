@@ -462,12 +462,15 @@ impl StageJob {
             // interruptor de test: el resolvedor físico no llega y no hay fusiones
             self.forced = true;
             let op = stage_op(env.chain, i, self.lo);
-            let creases: Vec<u32> =
-                op.as_ref().map(|o| o.creases.iter().map(|&c| c as u32).collect()).unwrap_or_default();
-            let faces: Vec<u32> =
-                op.as_ref().map(|o| o.faces.iter().map(|&f| f as u32).collect()).unwrap_or_default();
-            let limit =
-                TrackLimit::Blocked { rms_to_plane: 1.0, stuck_creases: creases.clone() };
+            let creases: Vec<u32> = op
+                .as_ref()
+                .map(|o| o.creases.iter().map(|&c| c as u32).collect())
+                .unwrap_or_default();
+            let faces: Vec<u32> = op
+                .as_ref()
+                .map(|o| o.faces.iter().map(|&f| f as u32).collect())
+                .unwrap_or_default();
+            let limit = TrackLimit::Blocked { rms_to_plane: 1.0, stuck_creases: creases.clone() };
             self.fail_with(StageFailKind::Blocked, limit, op.map(|o| o.kind), creases, faces);
             return cost;
         }
@@ -948,7 +951,7 @@ impl StageJob {
 
     /// El camino físico no llegó y no se intentan (más) fusiones: la etapa se hace APROXIMADA, con
     /// la causa de su fallo (la de la etapa sola, si la hubo antes de fusionar).
-    fn to_approx(&mut self) -> bool {
+    fn make_approx(&mut self) -> bool {
         let JobState::Failed(info) = std::mem::replace(&mut self.state, JobState::Begin) else {
             return false;
         };
@@ -1470,7 +1473,17 @@ impl FoldTrackJob {
             return cost;
         }
         let Run {
-            ctx, chain, common, jobs, threads, only, lo_of, force_fail, over_cap, variant, ..
+            ctx,
+            chain,
+            common,
+            jobs,
+            threads,
+            only,
+            lo_of,
+            force_fail,
+            over_cap,
+            variant,
+            ..
         } = &mut **run;
         let over_cap = *over_cap;
         let env = Env {
@@ -1523,8 +1536,7 @@ impl FoldTrackJob {
                 let small = env.common.paper.len() <= FUSION_MAX_NODES;
                 if fits && small && jobs[k].units <= FUSION_OWN_CAP {
                     if let Some(lo) = jobs[k].rescue() {
-                        let spans: Vec<(usize, usize)> =
-                            jobs.iter().map(|j| (j.i, j.lo)).collect();
+                        let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
                         let lo = fused_lo(lo, f, &spans);
                         jobs[k].lo = lo;
                         lo_of.retain(|&i, _| i > f || i < lo);
@@ -1535,7 +1547,7 @@ impl FoldTrackJob {
                 }
                 // sin rescate físico: el tramo sale APROXIMADO entre sus hitos
                 if jobs[k].approx.is_none() {
-                    jobs[k].to_approx();
+                    jobs[k].make_approx();
                 }
             }
         }
@@ -1716,7 +1728,7 @@ impl FoldTrackJob {
                     continue;
                 }
                 if j.failed() {
-                    j.to_approx();
+                    j.make_approx();
                     continue;
                 }
                 let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);

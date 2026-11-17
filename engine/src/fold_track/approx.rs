@@ -348,9 +348,9 @@ fn generate_variant(mesh: &SimMesh, variant: Variant) -> Option<Approximation> {
         .filter(|f| f.t > 0.0 && f.t < 1.0)
         .map(|f| strain_motion_p99(mesh, &f.x, f.t, power, 1e-3))
         .fold(0.0f64, f64::max);
-    let per_pass = 1 + (n_nodes * (2 + PBD_ITERS as u64) + n_edges * PBD_ITERS as u64)
-        / ITEMS_PER_UNIT
-        * (n as u64 + 1);
+    let per_pass = 1
+        + (n_nodes * (2 + PBD_ITERS as u64) + n_edges * PBD_ITERS as u64) / ITEMS_PER_UNIT
+            * (n as u64 + 1);
     let units = passes * per_pass + (n as u64 + 1) * (1 + n_edges / ITEMS_PER_UNIT);
     Some(Approximation { frames, variant, strain, disp_max: d, units })
 }
@@ -384,4 +384,3 @@ pub(super) fn generate(mesh: &SimMesh, only: Option<Variant>) -> Option<Approxim
         (a, b) => a.or(b),
     }
 }
-
