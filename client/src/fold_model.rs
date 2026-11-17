@@ -340,6 +340,94 @@ pub fn fill_flat_shaded(
     }
 }
 
+/// Grupos de SUAVIZADO de una malla: triángulos unidos por aristas que no son pliegue real. Cada
+/// esquina de triángulo apunta a un hueco (grupo, nodo); los huecos acumulan la normal de los
+/// triángulos del grupo que tocan ese nodo. Se construye UNA vez por pista.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SmoothGroups {
+    /// Hueco de cada esquina (`3·triángulo + esquina`).
+    corner_slot: Vec<u32>,
+    /// Número de huecos.
+    slots: usize,
+}
+
+/// Los grupos de suavizado de `triangles`: dos triángulos que comparten una arista van al mismo
+/// grupo salvo que esa arista esté en `hard` (pares de nodos, en cualquier orden): los pliegues
+/// reales del patrón. Una arista de más de dos triángulos también separa.
+pub fn smooth_groups(triangles: &[[usize; 3]], hard: &[(usize, usize)]) -> SmoothGroups {
+    use std::collections::{BTreeMap, BTreeSet};
+    let key = |a: usize, b: usize| (a.min(b), a.max(b));
+    let hard: BTreeSet<(usize, usize)> = hard.iter().map(|&(a, b)| key(a, b)).collect();
+    let mut by_edge: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (t, tri) in triangles.iter().enumerate() {
+        for e in 0..3 {
+            by_edge.entry(key(tri[e], tri[(e + 1) % 3])).or_default().push(t);
+        }
+    }
+    let mut parent: Vec<usize> = (0..triangles.len()).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for (e, ts) in &by_edge {
+        if ts.len() == 2 && !hard.contains(e) {
+            let (a, b) = (root(&mut parent, ts[0]), root(&mut parent, ts[1]));
+            if a != b {
+                parent[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut slot_of: BTreeMap<(usize, usize), u32> = BTreeMap::new();
+    let mut corner_slot = Vec::with_capacity(3 * triangles.len());
+    for (t, tri) in triangles.iter().enumerate() {
+        let g = root(&mut parent, t);
+        for &v in tri {
+            let next = slot_of.len() as u32;
+            corner_slot.push(*slot_of.entry((g, v)).or_insert(next));
+        }
+    }
+    SmoothGroups { corner_slot, slots: slot_of.len() }
+}
+
+/// Como [`fill_flat_shaded`], pero con la normal de cada esquina SUAVIZADA dentro de su grupo
+/// ([`smooth_groups`]): media (ponderada por área) de las normales de los triángulos del grupo que
+/// tocan el nodo. Dentro de una cara del patrón el papel se ve liso aunque la malla tenga aristas;
+/// en los pliegues reales la arista sigue dura. `acc` es un búfer de trabajo (se reusa). Si los
+/// grupos no son de esta malla, sombreado plano.
+pub fn fill_smooth_shaded(
+    triangles: &[[usize; 3]],
+    positions: &[Vec3],
+    groups: &SmoothGroups,
+    acc: &mut Vec<Vec3>,
+    out_positions: &mut Vec<[f32; 3]>,
+    out_normals: &mut Vec<[f32; 3]>,
+) {
+    fill_flat_shaded(triangles, positions, out_positions, out_normals);
+    if groups.corner_slot.len() != 3 * triangles.len() {
+        return;
+    }
+    acc.clear();
+    acc.resize(groups.slots, Vec3::ZERO);
+    // normal ponderada por área: el producto vectorial sin normalizar
+    for (t, tri) in triangles.iter().enumerate() {
+        let [a, b, c] = [positions[tri[0]], positions[tri[1]], positions[tri[2]]];
+        let n = (b - a).cross(c - a);
+        for k in 0..3 {
+            acc[groups.corner_slot[3 * t + k] as usize] += n;
+        }
+    }
+    for (i, out) in out_normals.iter_mut().enumerate() {
+        // un grupo que se cierra sobre sí mismo puede anular la suma: queda la normal plana
+        let n = acc[groups.corner_slot[i] as usize].normalize_or_zero();
+        if n != Vec3::ZERO {
+            *out = n.to_array();
+        }
+    }
+}
+
 /// Color de referencia por asignación de crease (montaña/valle bien
 /// diferenciadas; la vista 2D de 2.6 reutilizará esta convención).
 pub fn crease_base_color(assignment: CreaseAssignment) -> Option<[f32; 3]> {
@@ -384,6 +472,58 @@ mod tests {
         assert_eq!((p.as_ptr(), n.as_ptr()), (pp, np), "sin reservar de nuevo");
         fill_flat_shaded(&[], &moved, &mut p, &mut n);
         assert!(p.is_empty() && n.is_empty());
+    }
+
+    /// GARANTIZA: el sombreado suave alisa las aristas de la malla DENTRO de una cara del patrón
+    /// (sus dos triángulos dan la misma normal en el nodo compartido) y deja dura la arista de un
+    /// pliegue real; sin pliegues que separen, todo el papel es un grupo. Reusa los búferes.
+    #[test]
+    fn smooth_shading_is_soft_inside_a_face_and_hard_on_real_creases() {
+        // tira de cuatro triángulos sobre 0-1-2-3-4-5: dos caras (0..2 y 2..4) separadas por el
+        // pliegue 2-3; cada cara con una arista interior (1-2 y 3-4) un poco doblada
+        //   1---3---5
+        //   | \ | \ |
+        //   0---2---4
+        let positions = [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.2),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::new(2.0, 0.0, 0.6),
+            Vec3::new(2.0, 1.0, 0.8),
+        ];
+        let tris = [[0, 2, 1], [1, 2, 3], [2, 4, 3], [3, 4, 5]];
+        let groups = smooth_groups(&tris, &[(3, 2)]);
+        let (mut acc, mut p, mut n) = (Vec::new(), Vec::new(), Vec::new());
+        fill_smooth_shaded(&tris, &positions, &groups, &mut acc, &mut p, &mut n);
+        let (flat_p, _) = {
+            let b = build_mesh_buffers(&tris, &positions);
+            (b.positions, b.normals)
+        };
+        assert_eq!(p, flat_p, "las posiciones no cambian");
+        let normal = |n: &[[f32; 3]], t: usize, node: usize| {
+            let k = tris[t].iter().position(|&v| v == node).unwrap();
+            Vec3::from(n[3 * t + k])
+        };
+        // dentro de la cara izquierda (arista 1-2, sin pliegue): la misma normal en 1 y en 2
+        assert!(normal(&n, 0, 1).distance(normal(&n, 1, 1)) < 1e-6, "{:?}", n);
+        assert!(normal(&n, 0, 2).distance(normal(&n, 1, 2)) < 1e-6, "{:?}", n);
+        // a ambos lados del pliegue 2-3: normales distintas (arista dura)
+        assert!(normal(&n, 1, 2).distance(normal(&n, 2, 2)) > 0.1, "{:?}", n);
+        assert!(normal(&n, 1, 3).distance(normal(&n, 2, 3)) > 0.1, "{:?}", n);
+        for v in &n {
+            assert!((Vec3::from(*v).length() - 1.0).abs() < 1e-5);
+        }
+        // sin pliegues: todo un grupo, la misma normal en cada nodo
+        let one = smooth_groups(&tris, &[]);
+        fill_smooth_shaded(&tris, &positions, &one, &mut acc, &mut p, &mut n);
+        assert!(normal(&n, 1, 2).distance(normal(&n, 2, 2)) < 1e-6);
+        let ptrs = (p.as_ptr(), n.as_ptr(), acc.as_ptr());
+        fill_smooth_shaded(&tris, &positions, &one, &mut acc, &mut p, &mut n);
+        assert_eq!((p.as_ptr(), n.as_ptr(), acc.as_ptr()), ptrs, "sin reservar de nuevo");
+        // grupos de otra malla: sombreado plano
+        fill_smooth_shaded(&tris, &positions, &SmoothGroups::default(), &mut acc, &mut p, &mut n);
+        assert_eq!(n, build_mesh_buffers(&tris, &positions).normals);
     }
 
     /// GARANTIZA: el fixture Miura 3×3 carga, la trayectoria resuelve con

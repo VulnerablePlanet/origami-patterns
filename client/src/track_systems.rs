@@ -22,7 +22,7 @@ use crate::appearance::RenderAppearance;
 use crate::appearance_render::{set_float3, set_sequential_indices, side_visibility, FigureSide};
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
 use crate::final_figure::{layer_support, FigureState, FinalFigureRes};
-use crate::fold_model::{crease_base_color, fill_flat_shaded, MeshBuffers};
+use crate::fold_model::{crease_base_color, fill_smooth_shaded, MeshBuffers};
 use crate::track_layers::TrackLayers;
 use crate::track_view::{self, Adoption};
 use figure_protocol::FigureMesh;
@@ -175,6 +175,11 @@ pub struct TrackCache {
     /// Búferes de trabajo del sombreado plano (se reusan en cada fotograma).
     pub(crate) scratch_positions: Vec<[f32; 3]>,
     pub(crate) scratch_normals: Vec<[f32; 3]>,
+    /// Grupos de SUAVIZADO del papel (aristas duras solo en los pliegues reales del patrón: ver
+    /// [`crate::fold_model::smooth_groups`]); vacíos sin patrón (sombreado plano).
+    pub smooth: crate::fold_model::SmoothGroups,
+    /// Búfer de trabajo del sombreado suave (se reusa en cada fotograma).
+    pub(crate) scratch_acc: Vec<Vec3>,
 }
 
 impl TrackCache {
@@ -191,6 +196,19 @@ impl TrackCache {
         let creases: Vec<_> = cp.map(|cp| track_view::crease_edges(track, cp)).unwrap_or_default();
         // El grosor del papel: el de la figura certificada si está; si no, el del patrón (la
         // misma fórmula del motor). Sin patrón no hay líneas que levantar.
+        // Aristas duras del sombreado: los pliegues que se pliegan o cortan (no los bordes, de un
+        // solo triángulo, ni las auxiliares). Sin patrón no se sabe dónde están: sombreado plano.
+        let smooth = match cp {
+            Some(_) => {
+                let hard: Vec<(usize, usize)> = creases
+                    .iter()
+                    .filter(|e| e.assignment != CreaseAssignment::Border)
+                    .map(|e| (e.a as usize, e.b as usize))
+                    .collect();
+                crate::fold_model::smooth_groups(&triangles, &hard)
+            }
+            None => crate::fold_model::SmoothGroups::default(),
+        };
         let thickness = match (figure, cp) {
             (Some(mesh), _) => mesh.thickness,
             (None, Some(cp)) => engine::flat_figure::paper_thickness(cp),
@@ -209,6 +227,8 @@ impl TrackCache {
             positions: Vec::with_capacity(track.node_count()),
             scratch_positions: Vec::new(),
             scratch_normals: Vec::new(),
+            smooth,
+            scratch_acc: Vec::new(),
         }
     }
 
@@ -375,9 +395,13 @@ pub fn sync_track_view(
         }
         // Posiciones y normales por fotograma, en búferes que se reusan; los índices
         // (0..3n) y las UV no dependen de la barra y solo se escriben si faltan.
-        fill_flat_shaded(
+        // Normales suavizadas dentro de cada cara del patrón (duras solo en los pliegues reales):
+        // la malla de la pista tiene aristas que no son pliegue y el sombreado plano las dibujaba
+        fill_smooth_shaded(
             &cache.triangles,
             &cache.positions,
+            &cache.smooth,
+            &mut cache.scratch_acc,
             &mut cache.scratch_positions,
             &mut cache.scratch_normals,
         );
