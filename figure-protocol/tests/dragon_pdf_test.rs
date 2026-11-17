@@ -583,8 +583,11 @@ fn tramos_perdidos() {
         for t in crudos.iter().filter(|t| {
             !t.clase.starts_with("cmyk(0,0,0,0.5)") && !t.clase.starts_with("cmyk(0,0,0,1)")
         }) {
-            let sin: Vec<f64> = (1..10)
-                .map(|k| k as f64 / 10.0)
+            // Muestras cada 0,1 unidades desde 0,3 de cada punta (el curado mueve puntas < 0,2).
+            let n = (largo(t) / 0.1) as usize;
+            let sin: Vec<f64> = (0..=n)
+                .map(|k| k as f64 / n.max(1) as f64)
+                .filter(|s| s * largo(t) >= 0.3 && (1.0 - s) * largo(t) >= 0.3)
                 .filter(|s| {
                     let m = (t.a.0 + s * (t.b.0 - t.a.0), t.a.1 + s * (t.b.1 - t.a.1));
                     segs.iter().map(|(a, b)| dist_seg(m, *a, *b)).fold(f64::MAX, f64::min) > 0.05

@@ -1905,13 +1905,16 @@ endstream
     /// toca. Ocho vertices de grado 4 con tres montanas y un valle cada uno.
     #[test]
     fn un_patron_monte_valle_de_verdad_no_se_avisa() {
-        // Una horizontal MONTANA de lado a lado y, en x = 10, 20, ..., 80, una
+        // Una horizontal MONTANA de lado a lado y, en x = 50, 60, ..., 120, una
         // vertical partida: montana por arriba y valle por abajo. Cada cruce es
         // 3M1V. (Que la vertical cambie de color en el cruce es justo lo que una
-        // coloracion estructural no hace.)
-        let mut contenido = String::from("0 0 0 1 K [] 0 d\n0 0 m 90 0 l 90 20 l 0 20 l h S\n");
-        contenido.push_str("1 0 0 RG [] 0 d\n0 10 m 90 10 l S\n");
-        for k in 1..=8 {
+        // coloracion estructural no hace.) Los cruces quedan lejos de las puntas
+        // de la horizontal (mas del 20 % de su largo): el recorte de rabillos
+        // trata como rabillo una punta que muere en el contorno si pasa por un
+        // nudo mas cerca que eso, y aqui se mide Maekawa, no ese recorte.
+        let mut contenido = String::from("0 0 0 1 K [] 0 d\n0 0 m 200 0 l 200 20 l 0 20 l h S\n");
+        contenido.push_str("1 0 0 RG [] 0 d\n0 10 m 200 10 l S\n");
+        for k in 5..=12 {
             let x = 10 * k;
             contenido.push_str(&format!("1 0 0 RG\n{x} 10 m {x} 20 l S\n"));
             contenido.push_str(&format!("0 0 1 RG\n{x} 10 m {x} 0 l S\n"));
