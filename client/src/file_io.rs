@@ -408,7 +408,7 @@ pub(crate) fn editor_view_for(
 /// historial reseteado, selección limpia, vista aplicada (o encuadre).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adopt_document(
-    loaded: EditorDocument,
+    mut loaded: EditorDocument,
     view_prefs: Option<formats::project::ViewPrefs>,
     document: &mut EditorDocumentRes,
     history: &mut EditorHistoryRes,
@@ -416,6 +416,9 @@ pub(crate) fn adopt_document(
     view: &mut EditorViewRes,
     feedback: &mut EditorFeedbackRes,
 ) {
+    // Por aqui entran TODOS los documentos cargados de archivo/pegado/autoguardado:
+    // la malla no puede llegar apagada, de 1x1 ni convertida en mancha.
+    ensure_usable_grid(&mut loaded);
     history.0 = History::new(loaded.clone(), DEFAULT_CAPACITY);
     selection.0.clear();
     selection.0.set_hover(None);
@@ -774,6 +777,67 @@ fn ensure_visible_grid(doc: &mut EditorDocument) {
         horizontal: if f.horizontal > 1 { f.horizontal } else { escala.horizontal },
         diag45: f.diag45,
     });
+}
+
+/// Tope de divisiones por familia con el que la rejilla sigue siendo UTIL al entrar.
+///
+/// Medido sobre los proyectos guardados y la inferencia: una rejilla exacta de 44x44
+/// (papel de 373) deja celdas de ~18 px con el papel encuadrado en ~800 px, y la
+/// grulla inferida (51x51) ~15 px; a 64 son ~12 px, el limite en que aun se
+/// distingue (el mismo tope de `grid_by_scale`, que ya documenta que por encima
+/// «el lienzo se vuelve una mancha»). Por encima se baja a un DIVISOR de la cuenta,
+/// que conserva alineadas las lineas con el patron; sin divisor practico (cuenta
+/// prima), a la rejilla de escala. El usuario la sube a mano en el panel Rejilla.
+pub(crate) const MAX_PRACTICAL_GRID_DIVISIONS: u32 = 64;
+
+/// Menor cuenta que aun pinta lineas interiores utiles.
+const MIN_PRACTICAL_GRID_DIVISIONS: u32 = 4;
+
+/// LA MALLA DEL PATRON NO DESAPARECE NUNCA al ENTRAR a un documento cargado (desde el
+/// gestor de proyectos, abrir archivo, pegar, recuperar el autoguardado).
+///
+/// A diferencia de [`ensure_visible_grid`] —que respeta un `Off` puesto en la
+/// sesion— aqui TAMBIEN se enciende una rejilla guardada como apagada: lo que se
+/// guardo ya no es una decision de quien entra, y el usuario puede apagarla de
+/// nuevo con el control del panel durante la sesion. Ademas una rejilla
+/// impracticable por DENSA se baja a [`MAX_PRACTICAL_GRID_DIVISIONS`].
+pub(crate) fn ensure_usable_grid(doc: &mut EditorDocument) {
+    use editor_core::document::{GridFamilies, GridSpec};
+    if doc.grid_spec() == GridSpec::Off {
+        doc.set_grid_spec(GridSpec::Inherit);
+    }
+    ensure_visible_grid(doc);
+
+    let f = doc.grid_families();
+    let densa = |n: u32| n > MAX_PRACTICAL_GRID_DIVISIONS;
+    if !(densa(f.vertical) || densa(f.horizontal) || densa(f.diag45)) {
+        return;
+    }
+    let vertices: Vec<(f64, f64)> = doc
+        .elements()
+        .iter()
+        .flat_map(|e| {
+            let (a, b) = e.kind.endpoints();
+            [a, b]
+        })
+        .collect();
+    let escala = editor_core::grid_inference::grid_by_scale(doc.paper_extent(), &vertices);
+    let practica = |n: u32, de_escala: u32| -> u32 {
+        if !densa(n) {
+            return n;
+        }
+        (MIN_PRACTICAL_GRID_DIVISIONS..=MAX_PRACTICAL_GRID_DIVISIONS)
+            .rev()
+            .find(|d| n.is_multiple_of(*d))
+            .unwrap_or(de_escala)
+    };
+    let nueva = GridFamilies {
+        vertical: practica(f.vertical, escala.vertical),
+        horizontal: practica(f.horizontal, escala.horizontal),
+        diag45: practica(f.diag45, escala.vertical.max(escala.horizontal)),
+    };
+    let _ = doc.set_grid_divisions(nueva.vertical.max(nueva.horizontal).max(nueva.diag45));
+    doc.set_grid_families(nueva);
 }
 
 /// Parsea texto entrante como proyecto o patrón (FOLD/`.cp`, decidido por
@@ -1742,6 +1806,106 @@ mod tests {
         let json = formats::project::save_project("p", &doc, None);
         let (abierto, _v, _n) = parse_incoming(&json, IncomingKind::Project).expect("abre");
         assert!(lineas_de_rejilla(&abierto) > 0, "{:?}", abierto.grid_steps());
+    }
+
+    /// Documento de prueba: papel cuadrado con unos pliegues y la rejilla pedida.
+    fn doc_con_pliegues(papel: f64, divisiones: u32) -> EditorDocument {
+        use engine::planar::SegmentAssignment::Mountain;
+        let mut doc = EditorDocument::new(papel, divisiones).unwrap();
+        for i in 1..4 {
+            let x = papel * f64::from(i) / 8.0;
+            doc.add_crease((x, 0.0), (x, papel), Mountain).unwrap();
+        }
+        doc
+    }
+
+    /// Clase (a) del diagnostico: proyecto guardado con la rejilla heredada de 1x1
+    /// (`grid_divisions: 1` y familias a cero), el estado de los proyectos importados
+    /// con el defecto antiguo. Al entrar al editor hay que verla.
+    #[test]
+    fn entrar_con_la_rejilla_de_1x1_heredada_la_deja_visible() {
+        let mut doc = doc_con_pliegues(1.0, 1);
+        assert_eq!(lineas_de_rejilla(&doc), 0, "el punto de partida es una rejilla invisible");
+        ensure_usable_grid(&mut doc);
+        assert!(lineas_de_rejilla(&doc) > 0, "{:?}", doc.grid_steps());
+    }
+
+    /// La regla del usuario: la malla del patron NO desaparece nunca al entrar. Una
+    /// rejilla guardada como APAGADA tambien se enciende (apagarla es cosa de la sesion).
+    #[test]
+    fn entrar_con_la_rejilla_guardada_apagada_la_enciende() {
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(editor_core::document::GridSpec::Off);
+        assert_eq!(lineas_de_rejilla(&doc), 0);
+        ensure_usable_grid(&mut doc);
+        assert!(lineas_de_rejilla(&doc) > 0, "{:?}", doc.grid_spec());
+        assert_ne!(doc.grid_spec(), editor_core::document::GridSpec::Off);
+    }
+
+    /// Clase (b): una rejilla tan densa que pinta una mancha (o que no se distingue) se
+    /// sustituye por un divisor SUYO <= 64, que conserva sus lineas alineadas.
+    #[test]
+    fn una_rejilla_demasiado_densa_se_reduce_a_un_divisor_practico() {
+        use editor_core::document::{GridFamilies, GridSpec};
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 128,
+            horizontal: 96,
+            diag45: 0,
+        }));
+        ensure_usable_grid(&mut doc);
+        let f = doc.grid_families();
+        assert_eq!((f.vertical, f.horizontal), (64, 48), "divisores <= 64 de 128 y 96");
+        // Una rejilla de densidad razonable NO se toca.
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 44,
+            horizontal: 44,
+            diag45: 0,
+        }));
+        let antes = doc.clone();
+        ensure_usable_grid(&mut doc);
+        assert_eq!(doc, antes, "44x44 es practica: no se modifica");
+    }
+
+    /// Una cuenta densa sin divisor practico (prima) no se deja: cae a la de escala.
+    #[test]
+    fn una_rejilla_densa_prima_cae_a_la_de_escala() {
+        use editor_core::document::{GridFamilies, GridSpec};
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 67,
+            horizontal: 67,
+            diag45: 0,
+        }));
+        ensure_usable_grid(&mut doc);
+        let f = doc.grid_families();
+        assert!((4..=64).contains(&f.vertical) && (4..=64).contains(&f.horizontal), "{f:?}");
+    }
+
+    /// Todos los caminos que ADOPTAN un documento cargado (abrir archivo, pegar,
+    /// recuperar autoguardado) pasan por `adopt_document`: tambien alli.
+    #[test]
+    fn adoptar_un_documento_con_la_rejilla_apagada_la_deja_visible() {
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(editor_core::document::GridSpec::Off);
+        let mut document = EditorDocumentRes::default();
+        let mut history =
+            EditorHistoryRes(History::new(EditorDocument::default(), DEFAULT_CAPACITY));
+        let mut selection = EditorSelectionRes::default();
+        let mut view = EditorViewRes::default();
+        let mut feedback = EditorFeedbackRes::default();
+        adopt_document(
+            doc,
+            None,
+            &mut document,
+            &mut history,
+            &mut selection,
+            &mut view,
+            &mut feedback,
+        );
+        assert!(lineas_de_rejilla(&document.0) > 0);
+        assert_eq!(history.0.current(), &document.0, "la historia parte del documento visible");
     }
 
     /// El FOLD de la grulla (Rabbit Ear), por el camino de la app: rejilla visible.

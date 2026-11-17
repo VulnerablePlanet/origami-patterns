@@ -1817,8 +1817,20 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     use crate::history::{History, DEFAULT_CAPACITY};
     use crate::project_session::ProjectSessionRes;
 
-    let PendingOpen { id, name, writable, fingerprint, document, view, message, rename_on_open } =
-        opened;
+    let PendingOpen {
+        id,
+        name,
+        writable,
+        fingerprint,
+        mut document,
+        view,
+        message,
+        rename_on_open,
+    } = opened;
+    // LA MALLA DEL PATRON NO DESAPARECE al entrar: por aqui pasan abrir, reanudar,
+    // reabrir y duplicar desde el gestor. Se corrige ANTES del historial y de la
+    // base de «lo guardado», asi que no ensucia el proyecto ni se reescribe solo.
+    crate::file_io::ensure_usable_grid(&mut document);
     world.resource_mut::<EditorHistoryRes>().0 = History::new(document.clone(), DEFAULT_CAPACITY);
     world.resource_mut::<EditorViewRes>().0 = Some(editor_view_for(view, &document));
     // «Lo guardado» incluye la vista con la que se abre (la del proyecto o el
