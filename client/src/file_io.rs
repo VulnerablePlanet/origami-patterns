@@ -1299,6 +1299,9 @@ fn parse_incoming_bytes_localizando(bytes: &[u8], kind: IncomingKind) -> Result<
                 formats::pdf_import::PdfNote::TrimmedOvershoot { count, longest } => format!(
                     "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
                 ),
+                formats::pdf_import::PdfNote::AssignmentNotMountainValley { degree_four, maekawa_ok } => format!(
+                    "los colores de este PDF NO son montana/valle: solo {maekawa_ok} de {degree_four} vertices de grado 4 cumplen Maekawa (3-1). Suele ser una coloracion por ESTRUCTURA (crestas, bisagras, ejes, como en los patrones de Lang): el fichero trae los pliegues pero no su asignacion, y la que ves es una lectura de los colores, no la del autor. Asi no plegara plano: hay que asignar montana/valle a mano"
+                ),
             })
             .collect();
         return document_from_pattern_localizando(&out.cp, avisos, false);
