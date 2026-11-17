@@ -221,7 +221,14 @@ fn un_vertice_perturbado_da_culpables_dentro_de_su_vecindad_cerrada() {
         assert!(vecindad.iter().any(|&u| pos(u) == *p), "{c:?} fuera de N[v]");
         contiene_v |= *p == pos(v);
         assert!(!c.text.is_empty());
-        assert!(matches!(c.cause, CulpritCause::Holonomy | CulpritCause::LocalFlatFold));
+        assert!(matches!(
+            c.cause,
+            CulpritCause::Holonomy
+                | CulpritCause::LocalFlatFold
+                | CulpritCause::Kawasaki
+                | CulpritCause::Maekawa
+                | CulpritCause::OddDegree
+        ));
     }
     assert!(contiene_v, "el culpable v falta");
 }
@@ -237,7 +244,17 @@ fn un_miura_mal_asignado_es_unsatisfiable_con_poligonos_de_caras_del_cp_convexif
     assert!(!constraint.is_empty());
     assert!(!culprits.is_empty());
     let convex = engine::flat_diagnosis::convexify(&cp, 1.94e-7).unwrap();
-    for c in culprits {
+    // Los vertices que fallan por si solos (puntos) van ANTES de las caras del conflicto.
+    let (locales, caras): (Vec<_>, Vec<_>) =
+        culprits.iter().partition(|c| c.cause != CulpritCause::UnsatisfiableFace);
+    assert!(!locales.is_empty() && !caras.is_empty());
+    assert!(locales.iter().all(|c| matches!(c.geom, CulpritGeom::Point(_))), "{locales:?}");
+    assert_eq!(
+        culprits.iter().take(locales.len()).map(|c| &c.cause).collect::<Vec<_>>(),
+        locales.iter().map(|c| &c.cause).collect::<Vec<_>>(),
+        "los locales, primero"
+    );
+    for c in caras {
         assert_eq!(c.cause, CulpritCause::UnsatisfiableFace);
         let CulpritGeom::Polygon(poly) = &c.geom else { panic!("poligono esperado: {c:?}") };
         assert!(
@@ -335,8 +352,18 @@ fn el_texto_de_un_culpable_local_no_imprime_floats_con_todos_sus_digitos() {
     let FigureVerdict::NotFlat { culprits } = &report.verdict else {
         panic!("{:?}", report.verdict)
     };
-    let locales: Vec<_> =
-        culprits.iter().filter(|c| matches!(c.cause, CulpritCause::LocalFlatFold)).collect();
+    let locales: Vec<_> = culprits
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.cause,
+                CulpritCause::LocalFlatFold
+                    | CulpritCause::Kawasaki
+                    | CulpritCause::Maekawa
+                    | CulpritCause::OddDegree
+            )
+        })
+        .collect();
     assert!(!locales.is_empty(), "debia haber culpables locales");
     for c in locales {
         let mut run = 0usize;

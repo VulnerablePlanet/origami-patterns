@@ -64,7 +64,11 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// 4: tramo aproximado. `TrackMetrics` lleva `approximate`, la lista de tramos que el resolvedor
 /// fisico no consiguio y se muestran como un movimiento geometrico entre sus dos hitos
 /// (`ApproxSegment`); una pista con tramos aproximados es `Complete`.
-pub const PROTOCOL: u32 = 4;
+///
+/// 5: culpables por causa. `CulpritCause` gana `OddDegree`, `Maekawa` y `Kawasaki` (al final): el
+/// fallo local de un vertice se reparte por lo que hay que corregir, y los culpables salen
+/// ORDENADOS por gravedad (los locales delante de las caras de un conflicto de capas).
+pub const PROTOCOL: u32 = 5;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -267,6 +271,14 @@ pub enum CulpritCause {
     UnsatisfiableFace,
     /// Cara implicada en un pellizco.
     PinchFace,
+    /// Vertice con un numero impar de pliegues: ninguna asignacion lo pliega plano.
+    OddDegree,
+    /// Vertice con las montanas y los valles descompensados (su diferencia no es 2): se arregla
+    /// invirtiendo pliegues.
+    Maekawa,
+    /// Vertice cuyos angulos no cumplen Kawasaki: ninguna asignacion lo arregla, hay que mover,
+    /// anadir o quitar un pliegue.
+    Kawasaki,
 }
 
 /// Un culpable: la causa, un texto para la persona y su geometria en el PAPEL.

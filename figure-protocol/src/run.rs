@@ -7,7 +7,9 @@ use crate::{
     MeshStats, PhaseTag, TrackRequest,
 };
 use engine::cp::CreasePattern;
-use engine::flat_diagnosis::{FlatIssue, MalformedKind};
+use engine::flat_diagnosis::{
+    diagnose_flat, DiagnoseConfig, FlatDiagnosis, FlatIssue, MalformedKind,
+};
 use engine::flat_figure::{
     figure_bar_strain, FinalFigure, FinalFigureJob, FinalFigureOutcome, FinalFigureParams,
     FinalPhase, FinalStatus, ZNote,
@@ -86,17 +88,8 @@ fn run_figure(
     }
     let units = job.units_done();
     let convex = job.convex_input().cloned();
-    let verdict = match (job.outcome(), &canon) {
-        // El estirado de barra se mide contra el patron CANONICO: la figura traducida conserva
-        // su `vertex_node` canonico. Los culpables, contra el convexificado de entrada.
-        (Some(outcome), Some(c)) => {
-            verdict_of(&c.outcome(outcome), &c.cp, c.convex().unwrap_or(&req.cp))
-        }
-        (Some(outcome), None) => verdict_of(outcome, &req.cp, convex.as_ref().unwrap_or(&req.cp)),
-        (None, _) => {
-            FigureVerdict::Failed { message: "el trabajo termino sin resultado".to_string() }
-        }
-    };
+    let verdict =
+        report_verdict(req, canon.as_ref(), convex.as_ref(), job.outcome(), layers.rel_tolerance);
     let certified = match (job.into_outcome(), convex) {
         (Some(FinalFigureOutcome::Figure(f)), Some(convex)) => Some((convex, f, canon)),
         _ => None,
@@ -182,6 +175,69 @@ pub fn run_job_and_track_staged(
         c.track(t);
     }
     Some(TrackOutcome { report, track })
+}
+
+/// El veredicto del informe. `convex` es el patron convexificado sobre el que trabajo el job (en
+/// la numeracion CANONICA si hay `canon`).
+fn report_verdict(
+    req: &FigureRequest,
+    canon: Option<&Canonical>,
+    convex: Option<&CreasePattern>,
+    outcome: Option<&FinalFigureOutcome>,
+    rel_tolerance: f64,
+) -> FigureVerdict {
+    let Some(outcome) = outcome else {
+        return FigureVerdict::Failed { message: "el trabajo termino sin resultado".to_string() };
+    };
+    // El estirado de barra se mide contra el patron CANONICO: la figura traducida conserva su
+    // `vertex_node` canonico. Los culpables, contra el convexificado de entrada.
+    // Los hallazgos se ordenan EN la numeracion en que se calcularon (la canonica, si la hay).
+    let ranked;
+    let outcome = match outcome {
+        FinalFigureOutcome::NotFlat(d) => {
+            let cp = convex.or(canon.map(|c| &c.cp)).unwrap_or(&req.cp);
+            ranked = FinalFigureOutcome::NotFlat(Box::new(FlatDiagnosis {
+                issues: prioritize(&d.issues, cp),
+                ..(**d).clone()
+            }));
+            &ranked
+        }
+        other => other,
+    };
+    let mut verdict = match canon {
+        Some(c) => verdict_of(&c.outcome(outcome), &c.cp, c.convex().unwrap_or(&req.cp)),
+        None => verdict_of(outcome, &req.cp, convex.unwrap_or(&req.cp)),
+    };
+    // Un fallo de capas oculta los fallos LOCALES de vertice: el diagnostico los encontro, pero
+    // el veredicto solo lleva las caras. Son lo primero que la persona puede corregir, asi que
+    // se recuperan y viajan por delante. Solo se calcula si NO hay figura: los patrones que
+    // pliegan no pagan nada.
+    if let (
+        Some(convex),
+        FigureVerdict::Unsatisfiable { culprits, .. } | FigureVerdict::Pinch { culprits },
+    ) = (convex, &mut verdict)
+    {
+        let issues = local_issues(convex, rel_tolerance);
+        let (issues, base) = match canon {
+            Some(c) => (c.issues(&issues), c.convex().unwrap_or(&req.cp)),
+            None => (issues, convex),
+        };
+        let mut all = issues_culprits(&issues, base);
+        all.append(culprits);
+        *culprits = all;
+    }
+    verdict
+}
+
+/// Los fallos locales de vertice del patron convexificado `convex`, tal como los vio el job.
+fn local_issues(convex: &CreasePattern, rel_tolerance: f64) -> Vec<FlatIssue> {
+    let cfg = DiagnoseConfig { rel_tolerance, ..Default::default() };
+    let local: Vec<FlatIssue> = diagnose_flat(convex, &cfg)
+        .issues
+        .into_iter()
+        .filter(|i| matches!(i, FlatIssue::LocalFlatFold { .. }))
+        .collect();
+    prioritize(&local, convex)
 }
 
 fn verdict_of(
@@ -320,9 +376,133 @@ fn face_culprits(
         .collect()
 }
 
+// ------------------------------------------------------------ orden por gravedad
+
+/// Que hay que corregir en un vertice que falla por si solo, de lo mas accionable a lo menos.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LocalClass {
+    /// Un error de modelado del patron (no una asignacion).
+    Structural,
+    OddDegree,
+    /// Montanas y valles descompensados (se arregla invirtiendo pliegues).
+    Maekawa,
+    /// Angulos que no cierran (residuo de Kawasaki, en radianes).
+    Kawasaki(f64),
+    /// Cumple los dos pero un sector pequeno entre dos mayores (o un crimp) lo impide.
+    Other,
+}
+
+impl LocalClass {
+    fn cause(self) -> CulpritCause {
+        match self {
+            LocalClass::Structural | LocalClass::Other => CulpritCause::LocalFlatFold,
+            LocalClass::OddDegree => CulpritCause::OddDegree,
+            LocalClass::Maekawa => CulpritCause::Maekawa,
+            LocalClass::Kawasaki(_) => CulpritCause::Kawasaki,
+        }
+    }
+}
+
+/// `(montanas, valles)` incidentes en cada vertice.
+fn mv_counts(cp: &CreasePattern) -> Vec<(u32, u32)> {
+    let mut counts = vec![(0u32, 0u32); cp.vertices.len()];
+    for c in &cp.creases {
+        let add = match c.assignment {
+            engine::cp::CreaseAssignment::Mountain => (1, 0),
+            engine::cp::CreaseAssignment::Valley => (0, 1),
+            _ => continue,
+        };
+        for v in [c.v0, c.v1] {
+            if let Some(slot) = counts.get_mut(v) {
+                slot.0 += add.0;
+                slot.1 += add.1;
+            }
+        }
+    }
+    counts
+}
+
+/// Las cuentas de monte/valle solo si hay algun fallo local que clasificar.
+fn mv_counts_if_local(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<(u32, u32)> {
+    if issues.iter().any(|i| matches!(i, FlatIssue::LocalFlatFold { .. })) {
+        mv_counts(cp)
+    } else {
+        Vec::new()
+    }
+}
+
+fn mv_at(counts: &[(u32, u32)], vertex: usize) -> (u32, u32) {
+    counts.get(vertex).copied().unwrap_or((0, 0))
+}
+
+/// Clasifica un fallo local. El grado impar y Kawasaki van primero porque ninguna asignacion los
+/// arregla (Kawasaki gana a Maekawa: invertir un pliegue no cierra los angulos); despues, un
+/// vertice con la diferencia monte/valle distinta de 2 es de asignacion.
+fn local_class(kind: &FlatFoldViolationKind, mv: (u32, u32)) -> LocalClass {
+    match kind {
+        FlatFoldViolationKind::VertexOutOfRange
+        | FlatFoldViolationKind::DegenerateGeometry { .. }
+        | FlatFoldViolationKind::BorderCreaseAtInteriorVertex { .. } => LocalClass::Structural,
+        FlatFoldViolationKind::DegreeNotFoldable { .. } => LocalClass::OddDegree,
+        FlatFoldViolationKind::Kawasaki { residual } => LocalClass::Kawasaki(*residual),
+        _ if mv.0.abs_diff(mv.1) != 2 => LocalClass::Maekawa,
+        _ => LocalClass::Other,
+    }
+}
+
+/// Gravedad de un hallazgo (menor = antes) y su magnitud (a igualdad, el mayor primero): primero
+/// lo estructural, despues el grado impar y Maekawa, luego Kawasaki por residuo descendente, los
+/// demas fallos locales y, al final, la holonomia (que suele ser la consecuencia de lo anterior).
+fn severity(issue: &FlatIssue, mv: &[(u32, u32)]) -> (u8, f64) {
+    match issue {
+        FlatIssue::LocalFlatFold { vertex, kind } => match local_class(kind, mv_at(mv, *vertex)) {
+            LocalClass::Structural => (0, 0.0),
+            LocalClass::OddDegree => (1, 0.0),
+            LocalClass::Maekawa => (2, 0.0),
+            LocalClass::Kawasaki(residual) => (3, residual),
+            LocalClass::Other => (4, 0.0),
+        },
+        FlatIssue::VertexHolonomy { displacement, .. } => (5, *displacement),
+        _ => (0, 0.0),
+    }
+}
+
+/// Los hallazgos ordenados por gravedad y sin la holonomia de un vertice que ya sale por grado
+/// impar o por Kawasaki (es la MISMA causa vista como desplazamiento: contarla dos veces solo
+/// infla la lista). `cp` es el patron del diagnostico, en la numeracion de `issues`; el orden es
+/// estable, asi que con la numeracion canonica el resultado no depende de la de entrada.
+fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIssue> {
+    let mv = mv_counts_if_local(issues, cp);
+    let explained: std::collections::BTreeSet<usize> = issues
+        .iter()
+        .filter_map(|i| match i {
+            FlatIssue::LocalFlatFold { vertex, kind }
+                if matches!(
+                    local_class(kind, mv_at(&mv, *vertex)),
+                    LocalClass::OddDegree | LocalClass::Kawasaki(_)
+                ) =>
+            {
+                Some(*vertex)
+            }
+            _ => None,
+        })
+        .collect();
+    let mut out: Vec<FlatIssue> = issues
+        .iter()
+        .filter(|i| !matches!(i, FlatIssue::VertexHolonomy { vertex, .. } if explained.contains(vertex)))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        let ((ra, ma), (rb, mb)) = (severity(a, &mv), severity(b, &mv));
+        ra.cmp(&rb).then(mb.total_cmp(&ma))
+    });
+    out
+}
+
 /// Resuelve los hallazgos del diagnostico plano a geometria del papel. `cp` es el patron sobre
 /// el que se hizo el diagnostico (el convexificado si se pudo convexificar; si no, el original).
 fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
+    let mv = mv_counts_if_local(issues, cp);
     issues
         .iter()
         .map(|issue| match issue {
@@ -365,7 +545,7 @@ fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
                 geom: vertex_geom(cp, *vertex),
             },
             FlatIssue::LocalFlatFold { vertex, kind } => Culprit {
-                cause: CulpritCause::LocalFlatFold,
+                cause: local_class(kind, mv_at(&mv, *vertex)).cause(),
                 text: format!("vertice {vertex}: no es plano-plegable por si solo ({})", kind_text(kind)),
                 geom: vertex_geom(cp, *vertex),
             },

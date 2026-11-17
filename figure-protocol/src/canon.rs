@@ -326,6 +326,11 @@ impl Canonical {
         }
     }
 
+    /// Hallazgos sueltos (calculados sobre el patrón canónico) en la numeración de entrada.
+    pub fn issues(&self, issues: &[FlatIssue]) -> Vec<FlatIssue> {
+        issues.iter().map(|i| self.issue(i)).collect()
+    }
+
     fn issue(&self, i: &FlatIssue) -> FlatIssue {
         match i {
             FlatIssue::MalformedCp(k) => FlatIssue::MalformedCp(match *k {
