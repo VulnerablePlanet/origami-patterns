@@ -53,7 +53,10 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 /// * 12: el tramo que el resolvedor físico no consigue sale como TRAMO APROXIMADO (movimiento
 ///   geométrico entre sus dos hitos): GenericMan16 y Bookman dan pista completa. Las pistas con
 ///   tramos aproximados SE CACHEAN (son deterministas y evitan recalcular).
-pub const GENERATOR_VERSION: u32 = 12;
+/// * 13: el tramo aproximado por caras mueve PANELES rígidos (caras unidas por aristas que el
+///   tramo no pliega) y se prefiere a la interpolación lineal si estira de forma admisible: sin
+///   pliegues fantasma en Bookman y GenericMan16.
+pub const GENERATOR_VERSION: u32 = 13;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;
