@@ -37,6 +37,7 @@
 //! pliegues atascados) se TRADUCE de vuelta al patron convexificado de la entrada: los pliegues
 //! del documento conservan su indice y las diagonales van al final.
 
+mod assign;
 mod canon;
 mod run;
 mod serve;
@@ -46,6 +47,10 @@ mod wire;
 use engine::cp::CreasePattern;
 use serde::{Deserialize, Serialize};
 
+pub use assign::{
+    run_assign, AssignReport, AssignRequest, AssignRun, AssignStep, AssignVerdict, AssignedMv,
+    ASSIGN_MAGIC,
+};
 pub use run::{
     run_job, run_job_and_track, run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK,
     TRACK_CHUNK,
@@ -68,7 +73,10 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// 5: culpables por causa. `CulpritCause` gana `OddDegree`, `Maekawa` y `Kawasaki` (al final): el
 /// fallo local de un vertice se reparte por lo que hay que corregir, y los culpables salen
 /// ORDENADOS por gravedad (los locales delante de las caras de un conflicto de capas).
-pub const PROTOCOL: u32 = 5;
+///
+/// 6: calculo de montes y valles. `AssignRequest` (empieza por [`ASSIGN_MAGIC`]) y
+/// `WorkerMsg::Assigned` (al final), con el progreso por los `Progress` de siempre.
+pub const PROTOCOL: u32 = 6;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +176,8 @@ pub enum WorkerMsg {
     /// se calcula, la que acaba en la figura; el orden de CALCULO, no el de la barra). Solo
     /// con pista por etapas, tras el `Done` de la figura.
     TrackStage { job: u64, stage: u32, stages: u32 },
+    /// El calculo de montes y valles termino. Es el ultimo mensaje de una `AssignRequest`.
+    Assigned { job: u64, report: AssignReport },
 }
 
 /// Informe de un trabajo terminado.

@@ -227,11 +227,14 @@ impl Canonical {
         self.vertex.get(i).copied().unwrap_or(i)
     }
 
-    fn c(&self, i: usize) -> usize {
+    /// Pliegue del convexificado canónico -> pliegue del convexificado de entrada (los primeros,
+    /// los del documento, van a su índice de entrada).
+    pub(crate) fn c(&self, i: usize) -> usize {
         self.crease.get(i).copied().unwrap_or(i)
     }
 
-    fn f(&self, i: usize) -> usize {
+    /// Cara del convexificado canónico -> cara del convexificado de entrada.
+    pub(crate) fn f(&self, i: usize) -> usize {
         self.face.get(i).copied().unwrap_or(i)
     }
 

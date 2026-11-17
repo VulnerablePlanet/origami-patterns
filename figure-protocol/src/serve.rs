@@ -5,9 +5,48 @@
 //! resultado) vive aqui, en Rust puro, y se prueba en nativo sin navegador.
 
 use crate::{
-    decode, encode, run_job, run_job_and_track_staged, track_messages, FigureRequest, RunProgress,
-    TrackOutcome, TrackRequest, WorkerMsg, PROTOCOL,
+    decode, encode, run_assign, run_job, run_job_and_track_staged, track_messages, AssignRequest,
+    FigureRequest, RunProgress, TrackOutcome, TrackRequest, WorkerMsg, ASSIGN_MAGIC, PROTOCOL,
 };
+
+/// El calculo de montes y valles: `Progress` con el ritmo de siempre y un `Assigned` (o un
+/// `Crashed` si el protocolo no es el del worker).
+fn serve_assign(
+    req: &AssignRequest,
+    mut now_ms: impl FnMut() -> f64,
+    mut post: impl FnMut(Vec<u8>),
+) {
+    let job = req.job;
+    if req.protocol != PROTOCOL {
+        post(encode(&WorkerMsg::Crashed {
+            job: Some(job),
+            message: format!(
+                "protocolo {} distinto del del worker ({}): recarga la pagina",
+                req.protocol, PROTOCOL
+            ),
+        }));
+        return;
+    }
+    let mut last = now_ms();
+    let report = run_assign(
+        req,
+        |phase, units| {
+            let now = now_ms();
+            if now - last >= PROGRESS_MIN_MS {
+                last = now;
+                post(encode(&WorkerMsg::Progress { job, phase, units }));
+            }
+        },
+        || true,
+    );
+    match report {
+        Some(report) => post(encode(&WorkerMsg::Assigned { job, report })),
+        None => post(encode(&WorkerMsg::Crashed {
+            job: Some(job),
+            message: "el trabajo se cancelo".to_string(),
+        })),
+    }
+}
 use engine::fold_track::FoldTrackParams;
 use std::cell::RefCell;
 
@@ -26,6 +65,13 @@ pub const PROGRESS_MIN_MS: f64 = 50.0;
 /// No entra en panico con bytes arbitrarios. Un trabajo a la vez: es sincrono (la cancelacion en
 /// la web es `terminate()` del worker, por eso `keep_going` es siempre `true`).
 pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: impl FnMut(Vec<u8>)) {
+    // Una `AssignRequest` empieza por su marca: una `FigureRequest` nunca la lleva.
+    if let Ok(req) = decode::<AssignRequest>(bytes) {
+        if req.magic == ASSIGN_MAGIC {
+            serve_assign(&req, now_ms, post);
+            return;
+        }
+    }
     // Una `FigureRequest` estricta, o una `TrackRequest` (la misma mas los parametros de la pista:
     // en una `FigureRequest` sobrarian bytes).
     let (req, track): (FigureRequest, Option<FoldTrackParams>) =

@@ -672,3 +672,73 @@ fn estado_final_del_dragon() {
     assert_eq!((cp.vertices.len(), cp.creases.len(), impares), (324, 717, 10));
     assert!(!figura, "sin asignacion del autor y con 10 vertices impares no hay figura");
 }
+
+/// «Calcular montes y valles» sobre el dragon (todos los pliegues libres): que devuelve, y cuantos
+/// vertices habria que reparar para que la busqueda pudiera empezar (los que ninguna asignacion
+/// arregla: grado impar y Kawasaki), con su residuo frente al ruido de dibujo.
+#[test]
+#[ignore]
+fn asignar_montes_y_valles_al_dragon() {
+    let Some(bytes) = pdf_bytes() else {
+        println!("sin archivo");
+        return;
+    };
+    let (cp, _) = importado(&bytes);
+    let free = vec![true; cp.creases.len()];
+    let t0 = std::time::Instant::now();
+    let req = figure_protocol::AssignRequest::new(1, cp.clone(), free);
+    let rep = figure_protocol::run_assign(&req, |_, _| {}, || true).expect("sin cancelar");
+    let ms = t0.elapsed().as_secs_f64() * 1e3;
+    let figure_protocol::AssignVerdict::NotFlat { culprits } = &rep.verdict else {
+        panic!("se esperaba NotFlat: {:?}", rep.verdict)
+    };
+    let mut por_causa: BTreeMap<String, usize> = BTreeMap::new();
+    let mut puntos: Vec<[u64; 2]> = Vec::new();
+    for c in culprits {
+        *por_causa.entry(format!("{:?}", c.cause)).or_default() += 1;
+        if let figure_protocol::CulpritGeom::Point(p) = c.geom {
+            let k = [p[0].to_bits(), p[1].to_bits()];
+            if !puntos.contains(&k) {
+                puntos.push(k);
+            }
+        }
+    }
+    println!(
+        "dragon asignar: {ms:.1} ms, unidades {} (sin busqueda), culpables {} en {} vertices: {por_causa:?}",
+        rep.units,
+        culprits.len(),
+        puntos.len()
+    );
+    // Residuos de Kawasaki con TODO plegado (la causa no depende de monte/valle).
+    let mut todo = cp.clone();
+    for c in todo.creases.iter_mut().filter(|c| c.assignment.is_fold()) {
+        c.assignment = CreaseAssignment::Mountain;
+    }
+    let d = engine::flat_diagnosis::diagnose_flat(
+        &todo,
+        &engine::flat_diagnosis::DiagnoseConfig::default(),
+    );
+    let mut residuos: Vec<f64> = Vec::new();
+    let mut impares = 0;
+    for i in &d.issues {
+        if let engine::flat_diagnosis::FlatIssue::LocalFlatFold { kind, .. } = i {
+            match kind {
+                engine::flat_fold::FlatFoldViolationKind::Kawasaki { residual } => {
+                    residuos.push(*residual)
+                }
+                engine::flat_fold::FlatFoldViolationKind::DegreeNotFoldable { .. } => impares += 1,
+                _ => {}
+            }
+        }
+    }
+    let cuenta = |lo: f64| residuos.iter().filter(|&&r| r > lo).count();
+    println!(
+        "dragon: impares {impares}; Kawasaki > 1e-6: {}, > 1e-4: {}, > 1e-3: {}, > 1e-2: {}; a reparar para empezar: {}",
+        cuenta(1e-6),
+        cuenta(1e-4),
+        cuenta(1e-3),
+        cuenta(1e-2),
+        impares + cuenta(1e-6)
+    );
+    assert_eq!(rep.units, 0, "con el dibujo roto no se busca");
+}

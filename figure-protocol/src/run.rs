@@ -23,7 +23,7 @@ use engine::fold_track::{FoldTrack, FoldTrackJob, TrackPhase, TrackStep};
 /// troceo: `step(1)` == `step(inf)` bit a bit, garantizado por el motor.)
 pub const CHUNK: u64 = 64;
 
-fn tag(phase: FinalPhase) -> PhaseTag {
+pub(crate) fn tag(phase: FinalPhase) -> PhaseTag {
     match phase {
         FinalPhase::Layers(LayerPhase::Overlay) => PhaseTag::Overlay,
         FinalPhase::Layers(LayerPhase::Problem) => PhaseTag::Problem,
@@ -365,7 +365,7 @@ fn face_geom(cp: &CreasePattern, face: usize) -> CulpritGeom {
     pts.map_or(CulpritGeom::None, CulpritGeom::Polygon)
 }
 
-fn face_culprits(
+pub(crate) fn face_culprits(
     faces: impl Iterator<Item = usize>,
     cp: &CreasePattern,
     cause: CulpritCause,
@@ -471,7 +471,7 @@ fn severity(issue: &FlatIssue, mv: &[(u32, u32)]) -> (u8, f64) {
 /// impar o por Kawasaki (es la MISMA causa vista como desplazamiento: contarla dos veces solo
 /// infla la lista). `cp` es el patron del diagnostico, en la numeracion de `issues`; el orden es
 /// estable, asi que con la numeracion canonica el resultado no depende de la de entrada.
-fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIssue> {
+pub(crate) fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIssue> {
     let mv = mv_counts_if_local(issues, cp);
     let explained: std::collections::BTreeSet<usize> = issues
         .iter()
@@ -501,7 +501,7 @@ fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIssue> {
 
 /// Resuelve los hallazgos del diagnostico plano a geometria del papel. `cp` es el patron sobre
 /// el que se hizo el diagnostico (el convexificado si se pudo convexificar; si no, el original).
-fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
+pub(crate) fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
     let mv = mv_counts_if_local(issues, cp);
     issues
         .iter()
