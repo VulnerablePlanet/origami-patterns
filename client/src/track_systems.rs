@@ -418,7 +418,8 @@ pub fn sync_track_view(
             }
         }
         // El traspaso: casi siempre no hay ninguno, y entonces no se toca la malla roja.
-        let hit_ids = track_view::penetrating_at(&track, bar);
+        // fuera de los tramos aproximados (ya avisados): ver `track_view::marked_at`
+        let hit_ids = track_view::marked_at(&track, bar);
         if !(hit_ids.is_empty() && figure.penetrating == 0 && !new_pattern) {
             let hit: Vec<[usize; 3]> =
                 hit_ids.iter().filter_map(|&t| cache.triangles.get(t as usize).copied()).collect();
@@ -1003,6 +1004,34 @@ mod tests {
             pen_tris: vec![0],
             ..one_frame_track()
         }
+    }
+
+    /// GARANTIZA: en un tramo APROXIMADO (ya avisado: «el papel puede atravesarse») no se marca
+    /// el traspaso triángulo a triángulo; fuera de él, sí. MEDIDO (`medida_rojo_aproximado`): en
+    /// los tramos aproximados de Bookman y GenericMan16 el rojo sale en el 68-80 % de los
+    /// fotogramas y cubre de media un tercio del papel (hasta el 87 %), sin agujas ni estirados
+    /// que lo expliquen: es ruido constante; en las etapas físicas, 0,2 triángulos por fotograma.
+    #[test]
+    fn approximate_spans_are_not_marked_triangle_by_triangle() {
+        let mut track = two_frame_track();
+        assert_eq!(track_view::marked_at(&track, 0.0), &[0], "etapa física: se marca");
+        track.metrics.approximate = vec![engine::fold_track::ApproxSegment {
+            stage: 1,
+            stages: 1,
+            frame_first: 0,
+            frame_last: 1,
+            op: None,
+            creases: vec![],
+            faces: vec![],
+            kind: engine::fold_track::StageFailKind::Blocked,
+            limit: engine::fold_track::TrackLimit::BudgetExhausted { t_reached: 0.5 },
+            strain_p99: 0.1,
+            disp_max: 0.005,
+            by_face: true,
+            physical_units: 0,
+        }];
+        assert_eq!(track_view::penetrating_at(&track, 0.0), &[0], "el traspaso sigue medido");
+        assert!(track_view::marked_at(&track, 0.0).is_empty(), "tramo aproximado: sin rojo");
     }
 
     /// GARANTIZA, con el sistema real: con la pista al mando la malla del papel es el fotograma
