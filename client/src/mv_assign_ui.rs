@@ -627,8 +627,7 @@ mod tests {
     fn calcular_aplica_una_sola_entrada_de_deshacer_y_dice_cuantos_montes_y_valles() {
         let mut doc = erased(miura());
         let mut history = History::new(doc.clone(), 50);
-        let mut mv = MvAssignRes::default();
-        mv.keep_current = Some(false);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
         mv.request(false);
         assert!(run_all(&mut mv, &mut doc, &mut history));
         assert_eq!(history.len(), 2, "UNA entrada nueva");
@@ -768,8 +767,7 @@ mod tests {
         let (a, b) = doc.element(id).unwrap().kind.endpoints();
         doc.set_element_endpoints(id, (a.0 + 0.02, a.1), b).unwrap();
         let mut history = History::new(doc.clone(), 50);
-        let mut mv = MvAssignRes::default();
-        mv.keep_current = Some(false);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
         mv.request(false);
         assert!(!run_all(&mut mv, &mut doc, &mut history));
         assert_eq!(history.len(), 1, "nada que deshacer");
@@ -783,8 +781,7 @@ mod tests {
     fn cancelar_corta_y_no_aplica() {
         let mut doc = erased(generators::waterbomb(3, 1.0).unwrap());
         let mut history = History::new(doc.clone(), 50);
-        let mut mv = MvAssignRes::default();
-        mv.keep_current = Some(false);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
         mv.request(false);
         let mut steps = 0;
         advance(&mut mv, &mut doc, &[], &mut history, || {
@@ -803,8 +800,7 @@ mod tests {
     fn si_el_patron_cambia_durante_el_calculo_el_resultado_se_descarta() {
         let mut doc = erased(miura());
         let mut history = History::new(doc.clone(), 50);
-        let mut mv = MvAssignRes::default();
-        mv.keep_current = Some(false);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
         mv.request(false);
         let mut steps = 0;
         advance(&mut mv, &mut doc, &[], &mut history, || {

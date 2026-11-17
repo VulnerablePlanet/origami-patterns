@@ -15,6 +15,9 @@ fn plus() -> (EditorDocument, u64, u64) {
     (doc, v, h)
 }
 
+/// Un trazo de la vertical partida: sus extremos (de abajo arriba) y su asignacion.
+type Half = ((f64, f64), (f64, f64), SegmentAssignment);
+
 fn mid(cp: &CreasePattern, i: usize) -> (f64, f64) {
     let c = &cp.creases[i];
     let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
@@ -67,7 +70,7 @@ fn un_trazo_cuyos_tramos_piden_lo_mismo_cambia_entero_y_uno_mixto_se_parte() {
     assert!(matches!(hz.kind, ElementKind::Crease { assignment: SegmentAssignment::Valley, .. }));
     // La vertical ya no existe: dos trazos en su capa, uno monte arriba y otro valle abajo.
     assert!(doc.element(v).is_none());
-    let mut halves: Vec<((f64, f64), (f64, f64), SegmentAssignment)> = doc
+    let mut halves: Vec<Half> = doc
         .elements()
         .iter()
         .filter_map(|e| match e.kind {
