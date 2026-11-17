@@ -385,7 +385,7 @@ fn inventario_y_mapeos() {
         }
         res.push((ok, tot, ok4, format!("{desc}| grado4 plegados {n4}")));
     }
-    res.sort_by(|a, b| b.2.cmp(&a.2));
+    res.sort_by_key(|r| std::cmp::Reverse(r.2));
     for (ok, tot, ok4, d) in res.iter().take(6) {
         println!("MAPEO-TOP {d}: maekawa {ok}/{tot} (grado4 ok {ok4})");
     }
