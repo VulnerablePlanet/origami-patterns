@@ -71,6 +71,11 @@ pub struct LayerParams {
     pub work_cap: Option<u64>,
     /// Tolerancia relativa del diagnóstico plano (× diámetro del papel).
     pub rel_tolerance: f64,
+    /// Modo CONTEO ([`LayerSearch::counting`]): `Some(n)` = tras la primera solución de una
+    /// componente, a lo sumo `n` propagaciones más buscando otras, y agotar ese presupuesto o el
+    /// tope con una solución ya hallada no es `TooHard`. `None` (por defecto) = la enumeración
+    /// estricta de siempre.
+    pub count_extra: Option<u64>,
 }
 
 impl Default for LayerParams {
@@ -79,6 +84,7 @@ impl Default for LayerParams {
             max_states: 1,
             work_cap: Some(DEFAULT_WORK_CAP),
             rel_tolerance: DiagnoseConfig::default().rel_tolerance,
+            count_extra: None,
         }
     }
 }
@@ -127,6 +133,12 @@ impl SolvedLayers {
     /// El grafo de solapamiento del estado.
     pub fn graph(&self) -> &OverlayGraph {
         &self.graph
+    }
+
+    /// `BF`: las claves de par de las variables (el índice de una variable es su posición); es
+    /// la numeración de [`ComponentSolutions::components`].
+    pub fn variables(&self) -> &[u64] {
+        &self.bf
     }
 
     /// Estados plegados = producto de las soluciones por componente (saturado).
@@ -432,12 +444,16 @@ impl FlatLayerJob {
                 let ba = ia.into_assignment();
                 self.trans = Some(trans);
                 self.components = Some(components.len());
-                self.search = Some(LayerSearch::new(
+                let search = LayerSearch::new(
                     components,
                     ba.clone(),
                     self.params.max_states,
                     self.params.work_cap,
-                ));
+                );
+                self.search = Some(match self.params.count_extra {
+                    Some(extra) => search.counting(extra),
+                    None => search,
+                });
                 self.assignment = Some(ba);
                 self.phase = LayerPhase::Search;
             }

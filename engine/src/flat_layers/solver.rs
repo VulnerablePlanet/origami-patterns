@@ -801,6 +801,12 @@ pub struct GuessVars {
     checked: bool,
     done: bool,
     error: Option<GuessError>,
+    /// Propagaciones permitidas DESPUÉS de la primera solución (`None` = solo manda `cap`).
+    extra: Option<u64>,
+    /// Propagaciones gastadas al hallar la primera solución.
+    first_at: u64,
+    /// Se agotaron todas las alternativas: `solutions` son TODAS las de la componente.
+    exhausted: bool,
 }
 
 impl GuessVars {
@@ -819,7 +825,22 @@ impl GuessVars {
             checked: false,
             done: false,
             error: None,
+            extra: None,
+            first_at: 0,
+            exhausted: false,
         }
+    }
+
+    /// Acota a `extra` propagaciones lo que se gasta en buscar MÁS soluciones tras la primera:
+    /// agotarlas da el mismo `TooHard` que el tope, con `found >= 1`.
+    pub fn with_extra(mut self, extra: u64) -> Self {
+        self.extra = Some(extra);
+        self
+    }
+
+    /// ¿Se agotaron todas las alternativas? (Entonces las soluciones son todas las que hay.)
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Propagaciones hechas hasta ahora (la unidad de trabajo).
@@ -841,6 +862,14 @@ impl GuessVars {
     fn gate(&self, spent: u64, max_units: u64) -> Option<Result<GuessStatus, GuessError>> {
         if let Some(cap) = self.cap {
             if self.units >= cap {
+                return Some(Err(GuessError::TooHard {
+                    explored: self.units,
+                    found: self.solutions.len(),
+                }));
+            }
+        }
+        if let Some(extra) = self.extra {
+            if !self.solutions.is_empty() && self.units - self.first_at >= extra {
                 return Some(Err(GuessError::TooHard {
                     explored: self.units,
                     found: self.solutions.len(),
@@ -895,6 +924,7 @@ impl GuessVars {
             if self.backtracking {
                 let Some(last) = self.guesses.last() else {
                     // Sin más apuestas que deshacer: todas las alternativas agotadas.
+                    self.exhausted = true;
                     self.done = true;
                     return Ok(GuessStatus::Done);
                 };
@@ -936,6 +966,9 @@ impl GuessVars {
                 }
             } else if self.idx == self.vars.len() {
                 let sol: Vec<u8> = self.vars.iter().map(|&v| ba[v]).collect();
+                if self.solutions.is_empty() {
+                    self.first_at = self.units;
+                }
                 self.solutions.push(sol);
                 if self.solutions.len() >= self.lim {
                     self.done = true;
@@ -973,6 +1006,9 @@ pub struct ComponentSolutions {
     /// `GA`: por componente, sus soluciones; cada una da el valor (1 o 2) de cada variable de
     /// la componente, en el orden de `components[i]`.
     pub solutions: Vec<Vec<Vec<u8>>>,
+    /// Por componente: `true` = sus soluciones son TODAS las que tiene (la búsqueda agotó las
+    /// alternativas); `false` = se paró al llegar al límite pedido o al presupuesto de conteo.
+    pub complete: Vec<bool>,
 }
 
 impl ComponentSolutions {
@@ -1016,6 +1052,9 @@ pub struct LayerSearch {
     next: usize,
     guess: Option<GuessVars>,
     solutions: Vec<Vec<Vec<u8>>>,
+    complete: Vec<bool>,
+    /// Presupuesto de conteo (ver [`LayerSearch::counting`]).
+    extra: Option<u64>,
     error: Option<SearchError>,
     done: bool,
     units: u64,
@@ -1026,9 +1065,11 @@ impl LayerSearch {
     /// la preparación.
     pub fn new(components: Vec<Vec<usize>>, ba: Vec<u8>, lim: usize, cap: Option<u64>) -> Self {
         let mut solutions = Vec::new();
+        let mut complete = Vec::new();
         if let Some(c0) = components.first() {
             let values = c0.iter().map(|&i| ba.get(i).copied().unwrap_or(0)).collect();
             solutions.push(vec![values]);
+            complete.push(true);
         }
         LayerSearch {
             components,
@@ -1038,10 +1079,22 @@ impl LayerSearch {
             next: 1,
             guess: None,
             solutions,
+            complete,
+            extra: None,
             error: None,
             done: false,
             units: 0,
         }
+    }
+
+    /// Modo CONTEO: tras la primera solución de una componente se gastan a lo sumo `extra`
+    /// propagaciones en buscar más, y quedarse sin presupuesto (ese o el tope) con alguna
+    /// solución ya hallada NO es un fallo: la componente se queda con las que tenga
+    /// ([`ComponentSolutions::complete`] dice si son todas). La PRIMERA solución es la misma
+    /// que sin este modo.
+    pub fn counting(mut self, extra: u64) -> Self {
+        self.extra = Some(extra);
+        self
     }
 
     /// Propagaciones hechas en total.
@@ -1080,7 +1133,11 @@ impl LayerSearch {
                     self.done = true;
                     return Ok(GuessStatus::Done);
                 };
-                self.guess = Some(GuessVars::new(vars.clone(), self.lim, self.cap));
+                let guess = GuessVars::new(vars.clone(), self.lim, self.cap);
+                self.guess = Some(match self.extra {
+                    Some(extra) => guess.with_extra(extra),
+                    None => guess,
+                });
             }
             let Some(g) = self.guess.as_mut() else { return Ok(GuessStatus::Running) };
             let before = g.units();
@@ -1090,8 +1147,27 @@ impl LayerSearch {
             budget = budget.saturating_sub(used);
             match r {
                 Ok(GuessStatus::Running) => return Ok(GuessStatus::Running),
-                Ok(GuessStatus::Done) => {
+                Err(GuessError::TooHard { found, .. }) if self.extra.is_some() && found > 0 => {
+                    // Modo conteo: la componente se queda con lo hallado, y la asignación
+                    // compartida vuelve a su primera solución (la búsqueda la dejó a medias).
                     let sols = self.guess.take().map(GuessVars::into_solutions).unwrap_or_default();
+                    if let (Some(vars), Some(first)) =
+                        (self.components.get(self.next), sols.first())
+                    {
+                        for (&v, &a) in vars.iter().zip(first) {
+                            if let Some(slot) = self.ba.get_mut(v) {
+                                *slot = a;
+                            }
+                        }
+                    }
+                    self.solutions.push(sols);
+                    self.complete.push(false);
+                    self.next += 1;
+                }
+                Ok(GuessStatus::Done) => {
+                    let exhausted = self.guess.as_ref().is_some_and(GuessVars::exhausted);
+                    let sols = self.guess.take().map(GuessVars::into_solutions).unwrap_or_default();
+                    self.complete.push(exhausted);
                     if sols.is_empty() {
                         let faces = self.component_faces(pr, self.next);
                         return Err(
@@ -1133,7 +1209,11 @@ impl LayerSearch {
 
     /// Las soluciones (solo tiene sentido tras `Done`).
     pub fn into_solutions(self) -> ComponentSolutions {
-        ComponentSolutions { components: self.components, solutions: self.solutions }
+        ComponentSolutions {
+            components: self.components,
+            solutions: self.solutions,
+            complete: self.complete,
+        }
     }
 }
 
