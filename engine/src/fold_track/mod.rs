@@ -53,6 +53,7 @@
 //! que existe. En el diedro de Bridson de esta malla un VALLE es un ángulo NEGATIVO y una
 //! MONTAÑA uno positivo.
 
+mod approx;
 mod cut;
 mod math;
 mod measure;
@@ -255,6 +256,39 @@ pub struct TrackMetrics {
     pub seam_max: f64,
     /// La etapa que falló, si la pista por etapas no llegó (con la causa en `status`).
     pub failure: Option<StageFailure>,
+    /// Los tramos que se muestran de forma APROXIMADA (el resolvedor físico no los consiguió y se
+    /// sustituyeron por un movimiento geométrico entre sus dos hitos), en el orden de la barra.
+    /// Vacío en toda pista cuyos tramos son físicos.
+    pub approximate: Vec<ApproxSegment>,
+}
+
+/// Un tramo de la pista que se muestra de forma APROXIMADA: un movimiento geométrico entre dos
+/// hitos planos certificados, no el resultado del resolvedor físico (ver `approx`). El papel puede
+/// atravesarse y estirarse durante el tramo; los dos hitos (y por tanto el estado final) son
+/// exactos.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApproxSegment {
+    /// Etapa (1 = la primera de la barra, desde el papel; la misma numeración que
+    /// [`StageFailure::stage`]) y total de etapas.
+    pub stage: u32,
+    pub stages: u32,
+    /// Primer y último fotograma del tramo (ambos incluidos): los dos hitos.
+    pub frame_first: u32,
+    pub frame_last: u32,
+    /// La operación del tramo (qué se plegaba) y sus pliegues y caras (índices del patrón
+    /// CONVEXIFICADO, como en [`TrackMilestone`]).
+    pub op: Option<OperationKind>,
+    pub creases: Vec<u32>,
+    pub faces: Vec<u32>,
+    /// Por qué el camino físico no llegó: la causa que ya calcula el modo por etapas.
+    pub kind: StageFailKind,
+    pub limit: TrackLimit,
+    /// Percentil 99 del estirado propio de sus fotogramas intermedios (el mayor) y mayor salto
+    /// entre dos fotogramas (fracción de D).
+    pub strain_p99: f64,
+    pub disp_max: f64,
+    /// ¿Salió por la variante de caras rígidas (si no, interpolación lineal de nodos)?
+    pub by_face: bool,
 }
 
 /// Un hito de la pista por etapas: un estado plano certificado por el que pasa la barra.
@@ -521,6 +555,11 @@ pub struct FoldTrackJob {
     fallback: Option<FoldTrack>,
     /// Hilos para las etapas del modo por etapas ([`FoldTrackJob::with_threads`]).
     threads: usize,
+    /// Interruptor de TEST ([`FoldTrackJob::with_test_fail_stage`]): etapas cuyo resolvedor físico
+    /// se anula (la etapa «no llega», sin fusiones).
+    force_fail: Vec<usize>,
+    /// SOLO medidas: variante única del tramo aproximado.
+    test_variant: Option<approx::Variant>,
 }
 
 fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
@@ -558,6 +597,8 @@ impl FoldTrackJob {
             staged: None,
             fallback: None,
             threads: staged::default_threads(),
+            force_fail: Vec::new(),
+            test_variant: None,
         }
     }
 
@@ -648,10 +689,10 @@ impl FoldTrackJob {
                 }
             }
             if self.units > self.cap
-                && self.staged.is_some()
+                && self.staged.as_ref().is_some_and(|r| !r.over_cap)
                 && !matches!(self.stage, Stage::Measure(_))
+                && self.give_up_staged()
             {
-                self.give_up_staged();
                 return TrackStep::Done;
             }
             if self.units > self.cap

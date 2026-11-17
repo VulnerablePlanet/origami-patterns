@@ -37,6 +37,7 @@
 //! `Partial` (de ese hito a la figura) y `metrics.failure` la localiza: si fallan varias, la MÁS
 //! plegada (la primera de la figura hacia el papel), como cuando se calculaban en ese orden.
 
+use super::approx;
 use super::cut::{hinge_angle_error, AngleScope, Watch};
 use super::math::{self, Skyline, V3};
 use super::mesh::SimMesh;
@@ -135,6 +136,10 @@ struct Env<'a> {
     top: usize,
     /// Hilos para medir los fotogramas de una etapa al terminarla.
     threads: usize,
+    /// Etapas cuyo resolvedor físico se anula (solo tests).
+    force_fail: &'a [usize],
+    /// Variante única del tramo aproximado (solo medidas).
+    variant: Option<approx::Variant>,
 }
 
 /// La operación de un tramo FUSIONADO del hito `lo` al `hi` (no consecutivos): un colapso que
@@ -194,6 +199,16 @@ struct DoneStage {
     pen: Vec<Vec<u32>>,
     strain_p99: Vec<f64>,
     first_raw: u32,
+    /// `Some` si la etapa es un TRAMO APROXIMADO: por qué el camino físico no llegó y lo medido.
+    approx: Option<ApproxDone>,
+}
+
+/// Lo que se sabe de un tramo aproximado al terminarlo.
+struct ApproxDone {
+    info: FailInfo,
+    strain: f64,
+    disp_max: f64,
+    by_face: bool,
 }
 
 /// Por qué no salió una etapa.
@@ -259,6 +274,13 @@ struct StageJob {
     scope: AngleScope,
     /// Reintento RESUELTO de un pliegue simple cuya generación no valió.
     solved: bool,
+    /// El resolvedor físico de esta etapa está anulado (solo tests): no hay fusiones.
+    forced: bool,
+    /// La etapa se resuelve como TRAMO APROXIMADO (ver [`super::approx`]) y la causa por la que
+    /// el camino físico no llegó.
+    approx: Option<FailInfo>,
+    /// El tramo aproximado salió por la variante de caras rígidas.
+    by_face: bool,
     /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
     guided: bool,
     pinned: bool,
@@ -287,6 +309,9 @@ impl StageJob {
             first_fail: None,
             scope: AngleScope::Off,
             solved: false,
+            forced: false,
+            approx: None,
+            by_face: false,
             guided: false,
             pinned: false,
             generated: false,
@@ -315,6 +340,9 @@ impl StageJob {
     /// las 9: el desplegado de una etapa entera, que ya era la pista de estos patrones.
     fn rescue(&mut self) -> Option<usize> {
         let JobState::Failed(info) = &self.state else { return None };
+        if self.forced || self.approx.is_some() {
+            return None;
+        }
         if !matches!(info.kind, StageFailKind::Blocked | StageFailKind::Discontinuous) {
             return None;
         }
@@ -426,6 +454,22 @@ impl StageJob {
             }
         }
         let mesh = Arc::clone(self.mesh.as_ref().expect("malla de etapa"));
+        if self.approx.is_some() {
+            return cost + self.approximate(mesh, env);
+        }
+        if env.force_fail.iter().any(|&f| f == i || f == usize::MAX) {
+            // interruptor de test: el resolvedor físico no llega y no hay fusiones
+            self.forced = true;
+            let op = stage_op(env.chain, i, self.lo);
+            let creases: Vec<u32> =
+                op.as_ref().map(|o| o.creases.iter().map(|&c| c as u32).collect()).unwrap_or_default();
+            let faces: Vec<u32> =
+                op.as_ref().map(|o| o.faces.iter().map(|&f| f as u32).collect()).unwrap_or_default();
+            let limit =
+                TrackLimit::Blocked { rms_to_plane: 1.0, stuck_creases: creases.clone() };
+            self.fail_with(StageFailKind::Blocked, limit, op.map(|o| o.kind), creases, faces);
+            return cost;
+        }
         self.watch = Watch::default();
         self.scope = AngleScope::of(env.chain, self.lo, i);
         let x: Vec<V3> = mesh.fig.clone();
@@ -858,11 +902,62 @@ impl StageJob {
                 pen: Vec::with_capacity(n),
                 strain_p99: Vec::with_capacity(n),
                 first_raw: 0,
+                approx: self.approx.as_ref().map(|info| ApproxDone {
+                    info: info.clone(),
+                    strain,
+                    disp_max,
+                    by_face: self.by_face,
+                }),
             },
             marks,
             k: 0,
         }));
         0
+    }
+
+    /// El tramo se resuelve como APROXIMADO: un movimiento geométrico entre sus dos hitos
+    /// ([`approx::generate`]), que acaba como cualquier otra etapa (se mide y se marca el
+    /// traspaso). Devuelve el coste de generarlo.
+    fn approximate(&mut self, mesh: Arc<SimMesh>, env: &Env) -> u64 {
+        self.generated = false;
+        self.guided = false;
+        self.pinned = false;
+        self.attempt_start = self.units;
+        let Some(a) = approx::generate(&mesh, env.variant) else {
+            // sin el hito menos plegado en la malla no hay tramo que inventar: el fallo de siempre
+            let info = self.approx.take().expect("causa del fallo físico");
+            self.fail_with(info.kind, info.limit, info.op, info.creases, info.faces);
+            return 1;
+        };
+        self.s = 0.0;
+        self.by_face = a.variant == approx::Variant::FaceRigid;
+        let cost = a.units;
+        cost + self.finish_frames(mesh, a.frames, UnfoldStats::default(), None, env)
+    }
+
+    /// El tope de trabajo se agotó con la etapa a medias: se abandona el intento y la etapa se
+    /// hace APROXIMADA (si ya está medida, se deja).
+    fn abandon(&mut self, info: FailInfo) {
+        self.approx = Some(info);
+        self.solved = false;
+        self.cut = false;
+        self.state = JobState::Begin;
+    }
+
+    /// El camino físico no llegó y no se intentan (más) fusiones: la etapa se hace APROXIMADA, con
+    /// la causa de su fallo (la de la etapa sola, si la hubo antes de fusionar).
+    fn to_approx(&mut self) -> bool {
+        let JobState::Failed(info) = std::mem::replace(&mut self.state, JobState::Begin) else {
+            return false;
+        };
+        let info = self.first_fail.take().unwrap_or(*info);
+        if self.mesh.is_none() || matches!(info.kind, StageFailKind::BadMesh) {
+            self.state = JobState::Failed(Box::new(info));
+            return false;
+        }
+        self.approx = Some(info);
+        self.solved = false;
+        true
     }
 
     /// Un lote de la medida de una etapa que llegó: traspaso marcado y estirado de cada fotograma.
@@ -932,6 +1027,10 @@ fn run_round(jobs: &mut [StageJob], env: &Env, threads: usize, budget: u64, hold
     let _ = threads;
     live.into_iter().map(|j| j.round(env, budget)).sum()
 }
+
+/// Una etapa que ya gastó más de esto (unidades) intentándolo SOLA no se funde con las menos
+/// plegadas: la fusión cuesta al menos lo mismo otra vez y, si falla, sigue el tramo aproximado.
+const FUSION_OWN_CAP: u64 = u64::MAX;
 
 /// Corte mínimo (en grosores) de un par que se atraviesa para MARCARLO en la pista por etapas.
 pub(super) const MARK_CUT: f64 = 5.0;
@@ -1006,6 +1105,14 @@ pub(super) struct Run {
     lo_of: std::collections::BTreeMap<usize, usize>,
     /// Etapas de la pista armada (menos que las de la cadena si hubo fusiones).
     eff_stages: Option<u32>,
+    /// Etapas cuyo resolvedor físico se anula (solo tests).
+    force_fail: Vec<usize>,
+    /// Los tramos aproximados de la pista armada.
+    approximate: Vec<super::ApproxSegment>,
+    /// El tope de trabajo ya se pasó: lo que queda se resuelve como tramo aproximado.
+    pub(super) over_cap: bool,
+    /// Variante única del tramo aproximado (solo medidas).
+    variant: Option<approx::Variant>,
 }
 
 /// El hito `i + 1` de la pista, al que llega la etapa `i` que empieza en el hito `lo`, en el
@@ -1035,6 +1142,10 @@ impl Run {
 
     fn new(ctx: Ctx, threads: usize) -> Run {
         Run {
+            force_fail: Vec::new(),
+            approximate: Vec::new(),
+            over_cap: false,
+            variant: None,
             lo_of: Default::default(),
             eff_stages: None,
             only: None,
@@ -1082,6 +1193,7 @@ impl Run {
             strain_motion_p99_max: self.strain_motion,
             seam_max: self.seam_max,
             failure: self.failure.clone(),
+            approximate: self.approximate.clone(),
             ..TrackMetrics::default()
         }
     }
@@ -1159,7 +1271,10 @@ impl FoldTrackJob {
         };
         let ctx = Ctx::new(cp, fig.figure.thickness, LayerParams::default().rel_tolerance);
         self.cap = cap;
-        self.staged = Some(Box::new(Run::new(ctx, self.threads)));
+        let mut run = Run::new(ctx, self.threads);
+        run.force_fail.clone_from(&self.force_fail);
+        run.variant = self.test_variant;
+        self.staged = Some(Box::new(run));
         self.stage = Stage::Milestones(Box::new(mj));
         self.fold_t = 1.0;
         true
@@ -1174,6 +1289,37 @@ impl FoldTrackJob {
             run.threads = self.threads;
         }
         self
+    }
+
+    /// Interruptor de TEST: el resolvedor físico de la etapa `stage` (0 = la más cercana al papel,
+    /// el índice de la cadena) se anula, como si no llegara a su hito y ninguna fusión la
+    /// rescatara. Con la pista por etapas, ese tramo sale APROXIMADO.
+    #[doc(hidden)]
+    pub fn with_test_fail_stage(mut self, stage: usize) -> FoldTrackJob {
+        self.force_fail.push(stage);
+        if let Some(run) = self.staged.as_mut() {
+            run.force_fail.push(stage);
+        }
+        self
+    }
+
+    /// SOLO medidas: el tramo aproximado sale siempre por una variante (`true` = caras rígidas,
+    /// `false` = interpolación lineal de nodos), en vez de la mejor de las dos.
+    #[doc(hidden)]
+    pub fn with_test_approx_variant(mut self, by_face: bool) -> FoldTrackJob {
+        let v = if by_face { approx::Variant::FaceRigid } else { approx::Variant::Linear };
+        self.test_variant = Some(v);
+        if let Some(run) = self.staged.as_mut() {
+            run.variant = Some(v);
+        }
+        self
+    }
+
+    /// Como [`FoldTrackJob::with_test_fail_stage`] con TODAS las etapas (mide el tramo aproximado
+    /// de cada una).
+    #[doc(hidden)]
+    pub fn with_test_fail_all_stages(self) -> FoldTrackJob {
+        self.with_test_fail_stage(usize::MAX)
     }
 
     /// SONDA de una sola etapa (diagnóstico y tests rápidos): calcula solo la etapa `i` de
@@ -1272,13 +1418,18 @@ impl FoldTrackJob {
             }
             return cost;
         }
-        let Run { ctx, chain, common, jobs, threads, only, lo_of, .. } = &mut **run;
+        let Run {
+            ctx, chain, common, jobs, threads, only, lo_of, force_fail, over_cap, variant, ..
+        } = &mut **run;
+        let over_cap = *over_cap;
         let env = Env {
             ctx,
             chain: chain.as_ref().expect("cadena"),
             common: common.as_ref().expect("malla común"),
             top,
             threads: *threads,
+            force_fail,
+            variant: *variant,
         };
         // cada etapa en curso avanza una ronda; cerca del tope, la ronda se reparte lo que queda
         // Si una etapa ya falló una vez y está en sus fusiones, las MENOS plegadas esperan: si la
@@ -1286,10 +1437,10 @@ impl FoldTrackJob {
         // (se descartan al fallar la etapa); si la rescata, siguen donde estaban (cada etapa es
         // independiente, el resultado no depende de cuándo avance)
         let hold = jobs.iter().filter(|j| j.fused > 0 && !j.finished()).map(|j| j.i).max();
-        let hold = hold.unwrap_or(0);
+        let hold = if over_cap { 0 } else { hold.unwrap_or(0) };
         let live = jobs.iter().filter(|j| !j.finished() && j.i >= hold).count().max(1) as u64;
         let left = cap.saturating_sub(units);
-        let budget = (left / live).clamp(1, ROUND_UNITS);
+        let budget = if over_cap { ROUND_UNITS } else { (left / live).clamp(1, ROUND_UNITS) };
         let cost = run_round(jobs, &env, *threads, budget, hold).max(1);
         // RESCATE (no en la sonda): la etapa que no llega se fusiona con las menos plegadas, de la
         // más plegada a la menos; las etapas que quedan dentro de la fusionada sobran
@@ -1299,17 +1450,24 @@ impl FoldTrackJob {
             for f in failed {
                 let Some(k) = jobs.iter().position(|j| j.i == f && j.failed()) else { continue };
                 // una fusión cuesta al menos lo que la etapa ya gastó (hace su trabajo y el de las
-                // demás): si no cabe en lo que queda del tope, no se intenta
-                if jobs[k].units > left.saturating_sub(cost) {
-                    continue;
+                // demás): si no cabe en lo que queda del tope, no se intenta; y solo vale la pena
+                // si la etapa sola no ha gastado ya más de `FUSION_OWN_CAP`
+                let fits = jobs[k].units <= left.saturating_sub(cost);
+                if fits && jobs[k].units <= FUSION_OWN_CAP {
+                    if let Some(lo) = jobs[k].rescue() {
+                        let spans: Vec<(usize, usize)> =
+                            jobs.iter().map(|j| (j.i, j.lo)).collect();
+                        let lo = fused_lo(lo, f, &spans);
+                        jobs[k].lo = lo;
+                        lo_of.retain(|&i, _| i > f || i < lo);
+                        lo_of.insert(f, lo);
+                        jobs.retain(|j| j.i >= f || j.i < lo);
+                        continue;
+                    }
                 }
-                if let Some(lo) = jobs[k].rescue() {
-                    let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
-                    let lo = fused_lo(lo, f, &spans);
-                    jobs[k].lo = lo;
-                    lo_of.retain(|&i, _| i > f || i < lo);
-                    lo_of.insert(f, lo);
-                    jobs.retain(|j| j.i >= f || j.i < lo);
+                // sin rescate físico: el tramo sale APROXIMADO entre sus hitos
+                if jobs[k].approx.is_none() {
+                    jobs[k].to_approx();
                 }
             }
         }
@@ -1396,8 +1554,10 @@ impl FoldTrackJob {
             creases: Vec::new(),
             faces: Vec::new(),
         }];
+        let mut segments: Vec<super::ApproxSegment> = Vec::new();
         for d in done {
             let n0 = frames.len();
+            let approx = d.approx;
             let mut fs: Vec<Frame> = d.frames.into_iter().rev().collect();
             if n0 > 0 {
                 seam_max = seam_max.max(measure::max_displacement(&fs[0].x, &frames[n0 - 1].x));
@@ -1407,10 +1567,31 @@ impl FoldTrackJob {
             strain_p99.extend(d.strain_p99.into_iter().rev());
             // el último fotograma de la barra es el primero de la etapa más plegada: la figura
             end_raw = d.first_raw;
-            ms.push(track_milestone(chain, d.i, d.lo, (frames.len() - 1) as u32));
+            let last = (frames.len() - 1) as u32;
+            let hito = track_milestone(chain, d.i, d.lo, last);
+            match approx {
+                // el estirado de un tramo aproximado va aparte: no es el del movimiento físico
+                Some(a) => segments.push(super::ApproxSegment {
+                    stage: hito.index,
+                    stages: chain.milestones.len().saturating_sub(1) as u32,
+                    // el primer fotograma del tramo es el hito donde acaba la etapa anterior
+                    frame_first: n0.saturating_sub(1) as u32,
+                    frame_last: last,
+                    op: hito.op,
+                    creases: hito.creases.clone(),
+                    faces: hito.faces.clone(),
+                    kind: a.info.kind,
+                    limit: a.info.limit,
+                    strain_p99: a.strain,
+                    disp_max: a.disp_max,
+                    by_face: a.by_face,
+                }),
+                None => strain = strain.max(d.strain),
+            }
+            ms.push(hito);
             stage_units.push(d.units);
-            strain = strain.max(d.strain);
         }
+        run.approximate = segments;
         run.stage_units = stage_units;
         run.strain_motion = strain;
         run.seam_max = seam_max;
@@ -1444,15 +1625,48 @@ impl FoldTrackJob {
         self.finish_measured(&common, frames, &stats, pen, &strain_p99, end_raw, cost);
     }
 
-    /// Se acabó el presupuesto durante el modo por etapas.
-    pub(super) fn give_up_staged(&mut self) {
+    /// Se acabó el presupuesto durante el modo por etapas. Devuelve `true` si el job terminó; si
+    /// no (hay cadena de hitos), las etapas que faltan pasan a TRAMO APROXIMADO (baratas, sin
+    /// tope) y el job sigue.
+    pub(super) fn give_up_staged(&mut self) -> bool {
         let t_reached = self.fold_t as f32;
         // sin cadena terminada: son los hitos los que no llegaron al papel
         if let Stage::Milestones(mj) = &self.stage {
             let creases: Vec<u32> = mj.reached_folded().iter().map(|&c| c as u32).collect();
             self.stage = Stage::Finished;
             self.fail_stage(0, StageFailKind::NoMilestones, None, creases);
-            return;
+            return true;
+        }
+        let run = self.staged.as_mut().expect("modo por etapas");
+        if run.only.is_none() && !run.jobs.is_empty() && matches!(self.stage, Stage::Stages) {
+            run.over_cap = true;
+            let Run { chain, jobs, lo_of, .. } = &mut **run;
+            let chain = chain.as_ref().expect("cadena");
+            for j in jobs.iter_mut() {
+                if j.finished() && !j.failed() || matches!(j.state, JobState::Measure(_)) {
+                    continue;
+                }
+                if j.failed() {
+                    j.to_approx();
+                    continue;
+                }
+                let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
+                let op = stage_op(chain, j.i, lo);
+                j.abandon(FailInfo {
+                    kind: StageFailKind::Budget,
+                    limit: TrackLimit::BudgetExhausted { t_reached },
+                    op: op.as_ref().map(|o| o.kind),
+                    creases: op
+                        .as_ref()
+                        .map(|o| o.creases.iter().map(|&c| c as u32).collect())
+                        .unwrap_or_default(),
+                    faces: op
+                        .as_ref()
+                        .map(|o| o.faces.iter().map(|&f| f as u32).collect())
+                        .unwrap_or_default(),
+                });
+            }
+            return false;
         }
         let run = self.staged.as_ref().expect("modo por etapas");
         // la etapa que no salió: la más plegada de las que siguen en curso
@@ -1474,6 +1688,7 @@ impl FoldTrackJob {
         self.stage = Stage::Finished;
         let limit = TrackLimit::BudgetExhausted { t_reached };
         self.fail_stage_with_faces(i, StageFailKind::Budget, limit, kind, creases, faces);
+        true
     }
 
     fn fail_stage(

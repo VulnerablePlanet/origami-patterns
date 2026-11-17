@@ -398,6 +398,13 @@ impl Canonical {
             self.creases32(&mut f.creases);
             self.faces32(&mut f.faces);
         }
+        for a in &mut t.metrics.approximate {
+            self.creases32(&mut a.creases);
+            self.faces32(&mut a.faces);
+            if let TrackLimit::Blocked { stuck_creases, .. } = &mut a.limit {
+                self.creases32(stuck_creases);
+            }
+        }
         if let TrackStatus::Partial { reason } | TrackStatus::Unavailable { reason } = &mut t.status
         {
             if let TrackLimit::Blocked { stuck_creases, .. } = reason {

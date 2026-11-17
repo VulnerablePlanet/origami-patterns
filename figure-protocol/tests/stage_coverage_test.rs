@@ -1036,3 +1036,57 @@ fn corte_temprano_de_los_dos_que_no_dan_pista_completa() {
         }
     }
 }
+
+// ------------------------------------------------------------ tramo aproximado
+
+/// MEDIDA del tramo aproximado: TODAS las etapas anuladas (`with_test_fail_all_stages`), con la
+/// mejor de las dos variantes y con cada una sola. Por patrón: tramos, fotogramas, estirado p99
+/// (el mayor y la mediana de los tramos), salto máximo, fotogramas marcados, unidades y segundos.
+/// `COBERTURA_SOLO` filtra por nombre.
+#[test]
+#[ignore = "medida (minutos): el tramo aproximado en todo el corpus"]
+fn medida_tramo_aproximado() {
+    use engine::fold_track::{FoldTrackJob, TrackStep};
+    let solo: Option<Vec<String>> = std::env::var("COBERTURA_SOLO")
+        .ok()
+        .map(|s| s.split(',').map(|x| x.trim().to_string()).collect());
+    println!("| patron | variante | estado | tramos | rigidos | fotogramas | estirado max | estirado mediana | salto max | marcados | u | s |");
+    for (name, cp) in corpus() {
+        if solo.as_ref().is_some_and(|s| !s.contains(&name)) {
+            continue;
+        }
+        let Some(cp) = cp else { continue };
+        let Some((convex, fig)) = certified(&cp) else { continue };
+        for (vname, variant) in [("mejor", None), ("caras", Some(true)), ("lineal", Some(false))] {
+            let t0 = Instant::now();
+            let mut job = FoldTrackJob::with_layers(
+                &convex,
+                &fig,
+                FoldTrackParams { staged: StageMode::Always, ..FoldTrackParams::default() },
+            )
+            .with_test_fail_all_stages();
+            if let Some(v) = variant {
+                job = job.with_test_approx_variant(v);
+            }
+            while let TrackStep::Running { .. } = job.step(64) {}
+            let t = job.into_outcome().unwrap();
+            let m = &t.metrics;
+            let mut s: Vec<f64> = m.approximate.iter().map(|a| a.strain_p99).collect();
+            s.sort_by(|a, b| a.total_cmp(b));
+            let jump = m.approximate.iter().map(|a| a.disp_max).fold(0.0, f64::max);
+            println!(
+                "| {name} | {vname} | {} | {} | {} | {} | {:.3} | {:.3} | {:.4} | {} | {} | {:.1} |",
+                short_status(&t.status),
+                m.approximate.len(),
+                m.approximate.iter().filter(|a| a.by_face).count(),
+                t.frame_count(),
+                s.last().copied().unwrap_or(0.0),
+                s.get(s.len() / 2).copied().unwrap_or(0.0),
+                jump,
+                m.pen_frames,
+                m.work_units,
+                t0.elapsed().as_secs_f64()
+            );
+        }
+    }
+}

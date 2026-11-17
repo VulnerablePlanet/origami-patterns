@@ -60,7 +60,11 @@ pub use wire::{decode, encode, fingerprint, WireError};
 ///
 /// 3: pista por etapas. `FoldTrackParams` lleva `staged` y `staged_cap`, `TrackMetrics` los hitos
 /// y la etapa que fallo, y `WorkerMsg::TrackStage` (al final) avisa de la etapa en calculo.
-pub const PROTOCOL: u32 = 3;
+///
+/// 4: tramo aproximado. `TrackMetrics` lleva `approximate`, la lista de tramos que el resolvedor
+/// fisico no consiguio y se muestran como un movimiento geometrico entre sus dos hitos
+/// (`ApproxSegment`); una pista con tramos aproximados es `Complete`.
+pub const PROTOCOL: u32 = 4;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]

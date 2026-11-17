@@ -670,3 +670,74 @@ fn una_etapa_invertida_que_no_llega_se_localiza() {
         }
     }
 }
+
+// ----------------------------------------------------------------- tramo aproximado
+
+/// Distancias entre una muestra fija de pares de nodos del fotograma `k`: no cambian con un
+/// movimiento rígido, así que comparan dos fotogramas del MISMO estado plano en marcos distintos.
+fn pair_distances(track: &FoldTrack, k: usize) -> Vec<f64> {
+    let f = track.frame(k);
+    let n = track.node_count();
+    let p = |i: usize| [f64::from(f[3 * i]), f64::from(f[3 * i + 1]), f64::from(f[3 * i + 2])];
+    (0..n.min(40))
+        .flat_map(|a| (a + 1..n.min(40)).map(move |b| (a * n / 40, b * n / 40)))
+        .map(|(a, b)| {
+            let (u, v) = (p(a), p(b));
+            ((u[0] - v[0]).powi(2) + (u[1] - v[1]).powi(2) + (u[2] - v[2]).powi(2)).sqrt()
+        })
+        .collect()
+}
+
+fn same_state(a: &FoldTrack, ka: usize, b: &FoldTrack, kb: usize) -> f64 {
+    pair_distances(a, ka)
+        .iter()
+        .zip(pair_distances(b, kb))
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f64::max)
+        / a.diagonal
+}
+
+/// GARANTIZA: cuando el resolvedor físico no consigue un tramo, la pista sale COMPLETA de punta a
+/// punta con ese tramo sustituido por un TRAMO APROXIMADO marcado como tal; su primer y su último
+/// fotograma son los dos hitos y la figura final es la certificada.
+#[test]
+fn una_etapa_que_el_resolvedor_no_consigue_sale_como_tramo_aproximado() {
+    let (convex, fig) = miura_tres_etapas();
+    let (full, _) = run_with(&convex, &fig, always(), 64);
+    assert!(full.metrics.approximate.is_empty());
+    let mut job = FoldTrackJob::with_layers(&convex, &fig, always()).with_test_fail_stage(1);
+    while let TrackStep::Running { .. } = job.step(64) {}
+    let track = job.into_outcome().unwrap();
+    let m = &track.metrics;
+    assert_eq!(track.status, TrackStatus::Complete, "{:?} {m:?}", track.status);
+    assert_eq!(m.stages, 3);
+    assert_eq!(m.approximate.len(), 1, "{:?}", m.approximate);
+    let seg = &m.approximate[0];
+    assert_eq!((seg.stage, seg.stages), (2, 3));
+    assert_eq!(seg.op, Some(OperationKind::Simple));
+    assert!(!seg.creases.is_empty() && !seg.faces.is_empty());
+    assert_eq!(seg.kind, StageFailKind::Blocked);
+    // el tramo va del hito 1 al hito 2 de la pista: sus extremos son EXACTAMENTE esos estados
+    let (ms, fms) = (&m.milestones, &full.metrics.milestones);
+    assert_eq!(ms.len(), 4);
+    assert_eq!(seg.frame_first, ms[1].frame);
+    assert_eq!(seg.frame_last, ms[2].frame);
+    for j in 0..4 {
+        let d = same_state(&track, ms[j].frame as usize, &full, fms[j].frame as usize);
+        assert!(d < 1e-5, "hito {j}: {d:e}");
+    }
+    // la barra llega al 100 % con el estado final certificado y sin traspaso
+    assert_eq!((track.arc[0], *track.arc.last().unwrap()), (0.0, 1.0));
+    assert_eq!(*track.fold_t.last().unwrap(), 1.0);
+    assert!(m.pen_measured && m.pen_end == 0);
+    assert!(m.failure.is_none());
+    assert_eq!(track.frame(track.frame_count() - 1), full.frame(full.frame_count() - 1));
+    // estirado y salto del tramo aproximado, medidos (umbrales: ver el barrido de corpus)
+    assert!(m.disp_max <= CONTINUITY_MAX, "salto {:e}", m.disp_max);
+    assert!(seg.disp_max <= CONTINUITY_MAX && seg.strain_p99 < APPROX_STRAIN_MAX, "{seg:?}");
+    // lo demas (las etapas fisicas) no se toca
+    assert!(m.strain_motion_p99_max < 5e-3, "{:e}", m.strain_motion_p99_max);
+}
+
+/// Umbral del estirado propio p99 de un tramo aproximado (ver el barrido de corpus).
+const APPROX_STRAIN_MAX: f64 = 0.25;
