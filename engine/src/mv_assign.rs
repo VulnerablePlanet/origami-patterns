@@ -44,7 +44,14 @@ use crate::flat_layers::variables::variable_index;
 use crate::flat_layers::FlatInput;
 
 /// Tope por defecto de la búsqueda, en propagaciones POR COMPONENTE.
-pub const DEFAULT_ASSIGN_WORK_CAP: u64 = 1_000;
+///
+/// MEDIDO (motor optimizado, todos los pliegues libres): el corpus que se resuelve necesita a lo
+/// sumo ~300 (waterbomb 5: 310 unidades en total; Bookman 202; GenericMan16 75; grulla 40). Con
+/// pliegues libres una propagación cuesta mucho más que con la asignación dada y crece con la
+/// profundidad: hutao (52 524 variables en una componente) se rinde en 2,3 s con 100, 28 s con
+/// 400 y 88 s con 1000. 400 deja margen al corpus y acota la espera de un patrón inabarcable; quien
+/// quiera insistir pide más con [`AssignParams::work_cap`].
+pub const DEFAULT_ASSIGN_WORK_CAP: u64 = 400;
 
 /// Parámetros de [`MvAssignJob`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -382,7 +389,15 @@ impl MvAssignJob {
             pinned: self.pinned,
             mountains,
             valleys: vars.len() - mountains,
-            solutions: count_solutions(&solved.solution, bf.len(), &vars),
+            solutions: {
+                let mut count = count_solutions(&solved.solution, bf.len(), &vars);
+                // Sin fijados, el volteo global (el estado al revés) siempre es otra solución,
+                // aunque la enumeración acotada no haya llegado a verlo.
+                if self.pinned == 0 && count.distinct < 2 {
+                    count.distinct = 2;
+                }
+                count
+            },
         })
     }
 
