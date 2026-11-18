@@ -30,8 +30,8 @@ use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
 use crate::track_stages::{
-    approx_spans, milestone_marks, next_milestone, stage_at, tick_under_pointer, tick_x,
-    ApproxSpan, StageMark,
+    approx_spans, milestone_marks, next_milestone, penetration_spans, stage_at, tick_under_pointer,
+    tick_x, ApproxSpan, PenSpan, StageMark,
 };
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
@@ -185,6 +185,13 @@ fn fold_bar(
     } else {
         Vec::new()
     };
+    // Las etapas físicas en las que el papel se cruza: una franja gris, más fina y más abajo que
+    // la ámbar (las aproximadas ya llevan la suya). Sin rojo.
+    let crossings = if drives {
+        bar.figure.playable_track().map(|(t, _)| penetration_spans(t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let partial = drives && bar.figure.is_partial();
     let mut jump_to = None;
     egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
@@ -205,6 +212,9 @@ fn fold_bar(
             );
             if !spans.is_empty() {
                 draw_approx_spans(ui, &slider, &spans);
+            }
+            if !crossings.is_empty() {
+                draw_crossing_spans(ui, &slider, &crossings);
             }
             if !marks.is_empty() {
                 draw_stage_ticks(ui, &slider, &marks);
@@ -342,20 +352,41 @@ fn fold_bar(
 /// Pinta una franja ámbar bajo el carril de la barra en cada tramo que se muestra de forma
 /// aproximada. Solo dibuja.
 fn draw_approx_spans(ui: &egui::Ui, slider: &egui::Response, spans: &[ApproxSpan]) {
-    let rect = slider.rect;
     let amber = egui::Color32::from_rgb(255, 166, 26);
     for span in spans {
-        let (x0, x1) = (
-            tick_x(rect.left(), rect.right(), rect.height(), span.from),
-            tick_x(rect.left(), rect.right(), rect.height(), span.to),
-        );
-        let y = rect.center().y + 8.0;
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + 3.0)),
-            1.0,
-            amber,
-        );
+        draw_strip(ui, slider, (span.from, span.to), 8.0, amber);
     }
+}
+
+/// Pinta una franja gris fina, bajo la ámbar, en cada etapa física en la que el papel se cruza
+/// consigo mismo durante el movimiento (`penetration_spans` ya deja fuera las aproximadas, que
+/// llevan la ámbar). Solo dibuja.
+fn draw_crossing_spans(ui: &egui::Ui, slider: &egui::Response, spans: &[PenSpan]) {
+    let gray = ui.visuals().weak_text_color();
+    for span in spans {
+        draw_strip(ui, slider, (span.from, span.to), 12.0, gray);
+    }
+}
+
+/// Una franja de 3 px bajo el carril, de `from` a `to` (posiciones `u`), `drop` px bajo su centro.
+fn draw_strip(
+    ui: &egui::Ui,
+    slider: &egui::Response,
+    (from, to): (f64, f64),
+    drop: f32,
+    color: egui::Color32,
+) {
+    let rect = slider.rect;
+    let (x0, x1) = (
+        tick_x(rect.left(), rect.right(), rect.height(), from),
+        tick_x(rect.left(), rect.right(), rect.height(), to),
+    );
+    let y = rect.center().y + drop;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + 3.0)),
+        1.0,
+        color,
+    );
 }
 
 /// Pinta una marca vertical sobre el deslizador de la barra en cada hito interior de la pista y,

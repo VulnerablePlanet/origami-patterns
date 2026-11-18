@@ -717,7 +717,8 @@ pub struct FinalFigureRes {
     /// Triángulos que se atraviesan en el fotograma que se ve (lo fija `sync_track_view`).
     pub penetrating: usize,
     /// Casilla «Marcar traspaso»: ¿se pinta en rojo el papel que se atraviesa en el fotograma
-    /// que se ve? Por defecto sí. Solo cambia lo que se ve, no el cálculo.
+    /// que se ve? Por defecto NO (marca de diagnóstico; el aviso del panel es textual). Solo
+    /// cambia lo que se ve, no el cálculo.
     pub mark_penetration: bool,
     /// Huella del patrón cuyo cálculo CANCELÓ el usuario (para no relanzarlo solo y ofrecer
     /// «Calcular de nuevo»).
@@ -747,7 +748,7 @@ impl Default for FinalFigureRes {
             adopted: None,
             drives: false,
             penetrating: 0,
-            mark_penetration: true,
+            mark_penetration: false,
             cancelled_hash: None,
             cache: None,
             request_cp: None,
@@ -2354,10 +2355,11 @@ mod tests {
         assert!(matches!(res.track, TrackState::Approximate { hash: 9, .. }), "{:?}", res.track);
     }
 
-    /// GARANTIZA: «Marcar traspaso» viene activada por defecto.
+    /// GARANTIZA: «Marcar traspaso» viene DESACTIVADA por defecto: el papel no se pinta nunca en
+    /// rojo salvo que el usuario active la marca de diagnóstico.
     #[test]
-    fn the_penetration_marks_are_on_by_default() {
-        assert!(FinalFigureRes::default().mark_penetration);
+    fn the_penetration_marks_are_off_by_default() {
+        assert!(!FinalFigureRes::default().mark_penetration);
     }
 
     /// GARANTIZA (nativo): la pista COMPLETA se guarda en disco tras calcularse y un pedido

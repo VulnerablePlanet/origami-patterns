@@ -2374,7 +2374,10 @@ fn draw_overlay(
     // el engine mantenga la advertencia (el frenado ya viene aplicado del
     // engine; esto solo lo visualiza). Contorno + diagonales al centroide,
     // distinguible desde cualquier ángulo.
-    if let Some((face_a, face_b)) = highlight.0.highlighted() {
+    // Es rojo de colisión: por defecto NO se pinta (decisión: ningún rojo de traspaso o contacto
+    // salvo la marca de diagnóstico «Marcar traspaso», desactivada de serie).
+    let highlighted = highlight.0.highlighted().filter(|_| figure.mark_penetration);
+    if let Some((face_a, face_b)) = highlighted {
         let red = Color::srgb(1.0, 0.1, 0.1);
         for face in [face_a, face_b] {
             let Some(f) = model.0.cp.faces.get(face) else {

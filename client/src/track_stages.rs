@@ -207,6 +207,57 @@ pub fn penetration_summary(metrics: &TrackMetrics) -> Option<String> {
     Some(format!("El papel se atraviesa en parte del recorrido ({how_much} de los fotogramas)."))
 }
 
+/// Una etapa FÍSICA en la que el papel se atraviesa, sobre la barra: de `from` a `to`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PenSpan {
+    pub from: f64,
+    pub to: f64,
+    pub stage: u32,
+}
+
+/// Las etapas FÍSICAS con traspaso de `track` sobre la barra (las aproximadas ya llevan su aviso
+/// y no se cuentan aquí). Una etapa `j` abarca los fotogramas desde el hito `j-1` (sin él, salvo
+/// en la primera) hasta el hito `j`. Como `pen_offsets` crece, «hay traspaso en ese rango» es una
+/// resta: el coste es de O(etapas), no de fotogramas, y se puede pedir cada fotograma.
+pub fn penetration_spans(track: &FoldTrack) -> Vec<PenSpan> {
+    let metrics = &track.metrics;
+    if metrics.stages < 2 || track.pen_offsets.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (j, pair) in metrics.milestones.windows(2).enumerate() {
+        let (a, b) = (pair[0].frame as usize, pair[1].frame as usize);
+        let first = if j == 0 { a } else { a + 1 };
+        let stage = pair[1].index;
+        if metrics.approximate.iter().any(|s| s.stage == stage) {
+            continue;
+        }
+        let (Some(&lo), Some(&hi)) = (track.pen_offsets.get(first), track.pen_offsets.get(b + 1))
+        else {
+            continue;
+        };
+        let (Some(&from), Some(&to)) = (track.arc.get(a), track.arc.get(b)) else { continue };
+        if hi > lo {
+            out.push(PenSpan { from: f64::from(from), to: f64::from(to), stage });
+        }
+    }
+    out
+}
+
+/// El aviso discreto de las etapas con traspaso (`None` si no hay). Sin color ni alarma: el
+/// movimiento cruza el papel consigo mismo, la figura final no.
+pub fn penetration_note(track: &FoldTrack) -> Option<String> {
+    let n = penetration_spans(track).len();
+    if n == 0 {
+        return None;
+    }
+    let total = track.metrics.stages;
+    Some(format!(
+        "En {n} de {total} etapas el papel se cruza consigo mismo durante el movimiento; el \
+         estado final es exacto."
+    ))
+}
+
 /// «La etapa k de N no se pudo animar».
 pub fn failure_headline(f: &StageFailure) -> String {
     format!("La etapa {} de {} no se pudo animar", f.stage, f.stages)
@@ -437,6 +488,66 @@ mod tests {
             TrackMetrics { frames: 1000, pen_frames: 1, pen_measured: true, ..Default::default() };
         let text = penetration_summary(&m).unwrap();
         assert!(text.contains("menos del 1 %"), "{text}");
+    }
+
+    /// `staged_track` con traspaso en los fotogramas dados (el resto, sin).
+    fn staged_track_penetrating(frames: &[u32]) -> FoldTrack {
+        let mut track = staged_track();
+        let mut offsets = vec![0u32];
+        let mut tris = Vec::new();
+        for k in 0..5u32 {
+            if frames.contains(&k) {
+                tris.push(0);
+            }
+            offsets.push(tris.len() as u32);
+        }
+        track.pen_offsets = offsets;
+        track.pen_tris = tris;
+        track
+    }
+
+    /// GARANTIZA: las etapas con traspaso salen de los fotogramas marcados de cada etapa (hitos en
+    /// los fotogramas 0, 1, 3 y 4: etapa 1 = {0,1}, etapa 2 = {2,3}, etapa 3 = {4}) y llevan la
+    /// posición de la barra de su primer a su último fotograma.
+    #[test]
+    fn the_penetrating_stages_come_from_the_marked_frames_of_each_stage() {
+        let track = staged_track_penetrating(&[2]);
+        let spans = penetration_spans(&track);
+        let want = PenSpan { from: f64::from(0.2_f32), to: f64::from(0.8_f32), stage: 2 };
+        assert_eq!(spans, vec![want]);
+        let note = penetration_note(&track).unwrap();
+        assert!(note.contains("1 de 3 etapas"), "{note}");
+        assert!(penetration_spans(&staged_track()).is_empty(), "sin medir no hay etapas");
+        assert_eq!(penetration_note(&staged_track()), None);
+    }
+
+    /// GARANTIZA: una etapa APROXIMADA no cuenta (ya lleva su propio aviso) y el texto nuevo
+    /// es discreto: sin la palabra «rojo», y dice que el final es exacto.
+    #[test]
+    fn an_approximate_stage_is_not_counted_and_the_note_is_discreet() {
+        let mut track = staged_track_penetrating(&[0, 2, 4]);
+        assert_eq!(penetration_spans(&track).len(), 3);
+        track.metrics.approximate = vec![engine::fold_track::ApproxSegment {
+            stage: 1,
+            stages: 3,
+            frame_first: 0,
+            frame_last: 1,
+            op: None,
+            creases: vec![],
+            faces: vec![],
+            kind: StageFailKind::Blocked,
+            limit: engine::fold_track::TrackLimit::BudgetExhausted { t_reached: 0.5 },
+            strain_p99: 0.1,
+            disp_max: 0.005,
+            by_face: true,
+            physical_units: 0,
+        }];
+        let stages: Vec<u32> = penetration_spans(&track).iter().map(|s| s.stage).collect();
+        assert_eq!(stages, vec![2, 3], "la etapa 1 ya es aproximada");
+        let note = penetration_note(&track).unwrap();
+        assert!(note.contains("2 de 3 etapas"), "{note}");
+        assert!(note.contains("el estado final es exacto"), "{note}");
+        assert!(!note.to_lowercase().contains("rojo"), "{note}");
     }
 
     // ------------------------------------------------------------ la etapa que no sale

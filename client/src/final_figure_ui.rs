@@ -24,7 +24,7 @@ use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
 use crate::final_figure::{notice, FailureItem, FinalFigureRes, Notice};
 use crate::layers_job::{press_calculate, LayerData, LayersJob};
-use crate::track_stages::penetration_summary;
+use crate::track_stages::{penetration_note, penetration_summary};
 use crate::track_systems::TrackCache;
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
@@ -184,18 +184,18 @@ pub fn fold_panel(
                 }
                 ui.separator();
             }
-            // El traspaso: un indicador compacto del recorrido (no un aviso fijo) y la casilla
-            // para el rojo del fotograma que se ve. Nunca hay rojo al 100 %.
-            let overlap = figure
-                .drives
-                .then(|| figure.playable_track())
-                .flatten()
-                .and_then(|(track, _)| penetration_summary(&track.metrics));
-            if let Some(text) = overlap {
-                ui.small(text);
+            // El traspaso: una línea discreta (no un aviso fijo, ni color) con las etapas en las
+            // que el papel se cruza; el rojo sobre el papel es solo la casilla de diagnóstico,
+            // apagada por defecto. Las etapas aproximadas ya llevan su aviso y no se cuentan.
+            let track = figure.drives.then(|| figure.playable_track()).flatten().map(|(t, _)| &**t);
+            let measured = track.is_some_and(|t| penetration_summary(&t.metrics).is_some());
+            if measured {
+                if let Some(text) = track.and_then(penetration_line) {
+                    ui.small(text);
+                }
                 ui.checkbox(&mut mark_penetration, "Marcar traspaso").on_hover_text(
-                    "pinta en rojo, sobre el papel, lo que se atraviesa en el fotograma que se ve. \
-                     En la figura final no ocurre.",
+                    "diagnóstico: pinta en rojo, sobre el papel, lo que se atraviesa en el \
+                     fotograma que se ve. En la figura final no ocurre.",
                 );
                 ui.separator();
             }
@@ -240,6 +240,17 @@ pub fn fold_panel(
         None => {}
     }
     Ok(())
+}
+
+/// La línea del panel sobre el traspaso: por etapas si la pista las tiene; con una sola etapa, el
+/// porcentaje de fotogramas. `None` si no hay nada que decir (o solo hay traspaso en etapas
+/// aproximadas, que ya llevan su aviso).
+fn penetration_line(track: &engine::fold_track::FoldTrack) -> Option<String> {
+    if track.metrics.stages < 2 {
+        penetration_summary(&track.metrics)
+    } else {
+        penetration_note(track)
+    }
 }
 
 /// Un cuadrito de color de la leyenda.
@@ -664,6 +675,39 @@ mod tests {
         );
         let failed = Notice::StageFailed { summary: "s", items: &[] };
         assert_eq!(notice_title(&failed), ("Plegado parcial".to_string(), Tone::Warning));
+    }
+
+    /// GARANTIZA: la línea del traspaso aparece solo si hay etapas con traspaso (o, con una sola
+    /// etapa, fotogramas con traspaso) y nunca nombra el color rojo.
+    #[test]
+    fn the_penetration_line_appears_only_with_penetrating_stages_and_is_not_red() {
+        let base = |stages: u32, pen_frames: u32| engine::fold_track::FoldTrack {
+            status: engine::fold_track::TrackStatus::Complete,
+            metrics: engine::fold_track::TrackMetrics {
+                stages,
+                frames: 10,
+                pen_frames,
+                pen_measured: true,
+                ..Default::default()
+            },
+            diagonal: 1.0,
+            paper: vec![],
+            triangles: vec![],
+            tri_face: vec![],
+            frames: vec![],
+            fold_t: vec![],
+            arc: vec![],
+            pen_offsets: vec![],
+            pen_tris: vec![],
+        };
+        let single = penetration_line(&base(1, 2)).expect("una etapa con traspaso");
+        assert!(
+            single.contains("atraviesa") && !single.to_lowercase().contains("rojo"),
+            "{single}"
+        );
+        assert_eq!(penetration_line(&base(1, 0)), None, "sin traspaso no hay línea");
+        // varias etapas pero sin ninguna etapa física con traspaso (p. ej. solo aproximadas)
+        assert_eq!(penetration_line(&base(3, 2)), None);
     }
 
     /// GARANTIZA: los pliegues de la etapa que no salió se marcan en el patrón en ÁMBAR.

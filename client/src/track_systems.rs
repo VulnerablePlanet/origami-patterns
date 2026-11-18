@@ -307,6 +307,8 @@ pub fn draw_track_creases(
 pub struct PaintKey {
     hash: u64,
     bar: u64,
+    /// La casilla «Marcar traspaso»: al cambiarla se vuelve a decidir qué se marca.
+    mark: bool,
 }
 
 /// Sistema: con la pista al mando, vuelca el fotograma de la barra en la malla del papel y marca
@@ -380,7 +382,7 @@ pub fn sync_track_view(
     };
     let (track, pose, bar) = (track.clone(), *pose, figure.bar);
     let hash = figure.current_hash.unwrap_or_default();
-    let key = PaintKey { hash, bar: bar.to_bits() };
+    let key = PaintKey { hash, bar: bar.to_bits(), mark: figure.mark_penetration };
     if painted.as_ref() != Some(&key) {
         // Otro patrón con igual número de vértices tendría UV de la misma longitud pero ajenas.
         let new_pattern = painted.as_ref().map(|k| k.hash) != Some(hash);
@@ -419,7 +421,9 @@ pub fn sync_track_view(
         }
         // El traspaso: casi siempre no hay ninguno, y entonces no se toca la malla roja.
         // fuera de los tramos aproximados (ya avisados): ver `track_view::marked_at`
-        let hit_ids = track_view::marked_at(&track, bar);
+        // Por defecto NO se marca nada (la marca es de diagnóstico): ni se consulta el traspaso.
+        let hit_ids: &[u32] =
+            if figure.mark_penetration { track_view::marked_at(&track, bar) } else { &[] };
         if !(hit_ids.is_empty() && figure.penetrating == 0 && !new_pattern) {
             let hit: Vec<[usize; 3]> =
                 hit_ids.iter().filter_map(|&t| cache.triangles.get(t as usize).copied()).collect();
@@ -1062,6 +1066,7 @@ mod tests {
         let pose = TrackPose::of(&track).unwrap();
         figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
         figure.bar = 0.0;
+        figure.mark_penetration = true; // la marca de diagnóstico, activada a propósito
         world.insert_resource(figure);
         let overlay = world.spawn((PenetrationOverlay, Visibility::Hidden)).id();
 
@@ -1104,6 +1109,56 @@ mod tests {
             None,
             "sin la pista la malla es de otro dueño: unas UV viejas la romperian"
         );
+    }
+
+    /// GARANTIZA, con el sistema real: por defecto NINGÚN triángulo se pinta de traspaso aunque la
+    /// pista tenga fotogramas marcados (ni se construye la malla roja); con la casilla activada
+    /// sí, y al apagarla de nuevo el rojo se esconde.
+    #[test]
+    fn by_default_no_triangle_is_painted_red_even_if_the_track_penetrates() {
+        use crate::app::{FoldModelRes, PaperMesh, ViewTransitionRes};
+        use crate::fold_model::{FoldModel, MIURA_3X3_JSON};
+        use crate::view_transition::ViewTransition;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let new_mesh = || Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let paper = PaperMesh(meshes.add(new_mesh()));
+        let overlay_mesh = PenetrationMeshRes(meshes.add(new_mesh()));
+        let overlay_handle = overlay_mesh.0.clone();
+        world.insert_resource(overlay_mesh);
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(EditorModeRes(false));
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.insert_resource(RenderAppearance::default());
+        world.init_resource::<TrackCache>();
+        world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
+        let mut figure = with_track(7);
+        let track = two_frame_track();
+        let pose = TrackPose::of(&track).unwrap();
+        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
+        figure.bar = 0.0;
+        world.insert_resource(figure);
+        let overlay = world.spawn((PenetrationOverlay, Visibility::Hidden)).id();
+        let red_vertices =
+            |w: &World| w.resource::<Assets<Mesh>>().get(&overlay_handle).unwrap().count_vertices();
+
+        world.run_system_once(sync_track_view).unwrap();
+        assert_eq!(world.resource::<FinalFigureRes>().penetrating, 0, "nada marcado por defecto");
+        assert_eq!(red_vertices(&world), 0, "ni se construye la malla roja");
+        assert_eq!(*world.get::<Visibility>(overlay).unwrap(), Visibility::Hidden);
+
+        world.resource_mut::<FinalFigureRes>().mark_penetration = true;
+        world.run_system_once(sync_track_view).unwrap();
+        assert_eq!(world.resource::<FinalFigureRes>().penetrating, 1, "con la casilla, sí");
+        assert_eq!(*world.get::<Visibility>(overlay).unwrap(), Visibility::Inherited);
+
+        world.resource_mut::<FinalFigureRes>().mark_penetration = false;
+        world.run_system_once(sync_track_view).unwrap();
+        assert_eq!(world.resource::<FinalFigureRes>().penetrating, 0);
+        assert_eq!(*world.get::<Visibility>(overlay).unwrap(), Visibility::Hidden);
     }
 
     /// GARANTIZA, con el sistema real: un modo de capas pinta la figura certificada (y esconde el
