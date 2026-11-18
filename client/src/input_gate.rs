@@ -31,10 +31,14 @@ pub fn gate_keys(egui_wants_keyboard: bool, keys: &mut ButtonInput<KeyCode>) {
 pub fn gate_keyboard_for_egui(
     wants: Option<Res<EguiWantsInput>>,
     keys: Option<ResMut<ButtonInput<KeyCode>>>,
+    alert: Option<Res<crate::import_alert::ImportAlertRes>>,
 ) {
     let (Some(wants), Some(mut keys)) = (wants, keys) else { return };
+    // El diálogo de alerta de un import es MODAL: mientras está abierto el teclado es
+    // suyo, aunque el botón con el foco no sea un campo de texto.
+    let modal = alert.is_some_and(|a| a.is_open());
     // Sin teclas pulsadas no hay nada que vaciar (y no se marca el recurso cambiado).
-    if wants.wants_any_keyboard_input()
+    if (modal || wants.wants_any_keyboard_input())
         && keys.get_pressed().len() + keys.get_just_pressed().len() > 0
     {
         gate_keys(true, &mut keys);
@@ -53,6 +57,38 @@ mod tests {
         gate_keys(true, &mut keys);
         assert!(!keys.just_pressed(KeyCode::KeyS));
         assert!(!keys.pressed(KeyCode::Space), "tampoco las que siguen pulsadas");
+    }
+
+    /// El diálogo modal de una alerta de import reclama el teclado aunque egui no
+    /// «quiera» ningún campo de texto: el sistema vacía las teclas del editor.
+    #[test]
+    fn con_la_alerta_abierta_el_sistema_vacia_las_teclas() {
+        use crate::import_alert::{ImportAlert, ImportAlertRes};
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<EguiWantsInput>()
+            .init_resource::<ImportAlertRes>()
+            .add_systems(Update, gate_keyboard_for_egui);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyS);
+        app.update();
+        assert!(
+            app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyS),
+            "sin alerta ni campo de texto la tecla pasa"
+        );
+        let alerta = ImportAlert {
+            file: None,
+            kind: "x".into(),
+            reason: "y".into(),
+            advice: "z".into(),
+            recognized: true,
+            force_cp: None,
+        };
+        app.world_mut().resource_mut::<ImportAlertRes>().show(vec![alerta]);
+        app.update();
+        assert!(
+            !app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyS),
+            "con la alerta abierta el editor no ve la tecla"
+        );
     }
 
     #[test]

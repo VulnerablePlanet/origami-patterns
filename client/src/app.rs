@@ -356,6 +356,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceSeedRes>()
             .init_resource::<InferenceChannelRes>()
             .init_resource::<file_io::FilePickRes>()
+            .init_resource::<crate::import_alert::ImportAlertRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
             .init_resource::<ui::UiFreeAreaRes>()
@@ -420,6 +421,9 @@ impl Plugin for ClientPlugin {
                     editor_panels::editor_panels,
                     file_io::file_windows,
                     file_io::poll_picked_file,
+                    // El diálogo de alerta va ANTES de publicar el hover: su fondo
+                    // modal cubre la ventana y el lienzo no debe recibir el clic.
+                    crate::import_alert::import_alert_ui,
                     ui::publish_hover,
                 )
                     .chain()
@@ -537,6 +541,17 @@ impl Plugin for ClientPlugin {
         // «Exportar» desde la lista entrega el `.origami` en las dos plataformas
         // («Guardar como…» en escritorio, descarga en el navegador).
         app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
+        // El diálogo de alerta de un import fallido, en las DOS pantallas: lo que la
+        // lista (o un arrastre) no pudo importar pasa a él, y «Abrir igualmente como
+        // .cp» lo adopta el editor.
+        app.add_systems(Update, crate::import_alert::deliver_import_alerts)
+            .add_systems(Update, file_io::apply_forced_cp.in_set(ScreenSet::Editor))
+            .add_systems(
+                bevy_egui::EguiPrimaryContextPass,
+                crate::import_alert::import_alert_ui
+                    .in_set(ScreenSet::Projects)
+                    .after(crate::projects_ui::projects_ui),
+            );
         // «Importar…» desde la lista: en escritorio un selector bloqueante (`rfd`); en la
         // web el selector del navegador, que `WebStartupPlugin` cablea con su canal.
         #[cfg(not(target_arch = "wasm32"))]
