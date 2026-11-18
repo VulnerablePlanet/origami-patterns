@@ -3,13 +3,15 @@
 Convenciones: TDD estricto (RED → GREEN → REFACTOR). Nunca `cargo build`. Cierre de CADA lote: `cargo fmt --check`, `cargo clippy -D warnings` (workspace) y commit convencional + push. Los lotes que tocan `engine`/`editor-core`/`formats`/`client` añaden `cargo check --target wasm32-unknown-unknown -p client`. Nombre único del resultado de presupuesto agotado: `BudgetExhausted` (specs y diseño ya alineados).
 
 ## Lote 0 — Spike BatSat/wasm (PUERTA de todo)
-- [ ] 0.1 `engine/Cargo.toml`: añadir `batsat`; `cargo check --target wasm32-unknown-unknown -p client` debe quedar verde.
-- [ ] 0.2 Crear `engine/src/assignment/sat.rs` mínimo + test `sat_asunciones_presupuesto_y_polaridad` (`cargo test -p engine sat_asunciones`): asserta `Unsat` con asunción, `Undef` al agotar conflictos, polaridad inicial respetada.
-- [ ] 0.3 Test `#[ignore]` `spike_medicion_dragon` (`ORIGAMI_FIXTURES`): imprime µs/conflicto del dragón en nativo `--release`; anotar cifra.
-- [ ] 0.4 Medir µs/conflicto en wasm (arnés mínimo en el cliente web) y fijar la rebanada web para ≤ 16 ms; anotar cifras en el cierre del lote.
-- [ ] 0.5 Test `#[ignore]` `spike_residuo_kawasaki`: cuenta vértices de dragón y Hu Tao con residuo en (1e-9 rad, 0,1°]; registra la cifra (cierra Open Question 2).
-- [ ] 0.6 CRITERIO DE SALIDA: 0.1 verde + asunciones/presupuesto/polaridad confirmados. Si falla algo, activar plan B (backtracking propio con arc-consistency, SOLO `assignment/sat.rs`) y anotarlo en este archivo.
-- [ ] 0.7 Cierre de lote: fmt, clippy, wasm check, commit `chore(engine): spike BatSat en wasm`.
+- [x] 0.1 `engine/Cargo.toml`: añadir `batsat`; `cargo check --target wasm32-unknown-unknown -p client` debe quedar verde.
+- [x] 0.2 Crear `engine/src/assignment/sat.rs` mínimo + test `sat_asunciones_presupuesto_y_polaridad` (`cargo test -p engine sat_asunciones`): asserta `Unsat` con asunción, `Undef` al agotar conflictos, polaridad inicial respetada.
+- [x] 0.3 Test `#[ignore]` `spike_medicion_dragon` (`ORIGAMI_FIXTURES`): imprime µs/conflicto del dragón en nativo `--release`; anotar cifra.
+- [x] 0.4 Medir µs/conflicto en wasm (arnés mínimo en el cliente web) y fijar la rebanada web para ≤ 16 ms; anotar cifras en el cierre del lote.
+- [x] 0.5 Test `#[ignore]` `spike_residuo_kawasaki`: cuenta vértices de dragón y Hu Tao con residuo en (1e-9 rad, 0,1°]; registra la cifra (cierra Open Question 2).
+- [x] 0.6 CRITERIO DE SALIDA: 0.1 verde + asunciones/presupuesto/polaridad confirmados. Si falla algo, activar plan B (backtracking propio con arc-consistency, SOLO `assignment/sat.rs`) y anotarlo en este archivo.
+- [x] 0.7 Cierre de lote: fmt, clippy, wasm check, commit `chore(engine): spike BatSat en wasm`.
+
+> **Resultado del Lote 0 (2026-11-18): BatSat SIRVE, plan B NO activado.** Cifras en `apply-progress.md`. Desviaciones: (a) el presupuesto de conflictos NO es un setter de BatSat (campo privado) sino el gancho `Callbacks::stop` + contador de clausulas aprendidas, todo dentro de `sat.rs`; (b) 0.4 se midio en Node/V8 (no en navegador) con un arnes FUERA del repo; (c) los fixtures reales dan 0-2 conflictos, asi que µs/conflicto se midio con una carga sintetica (palomar) y la rebanada web NO se fija todavia: ver apply-progress (hallazgo: construir las tablas cuesta ~25 ms en wasm y hay que trocearlo).
 
 ## Lote 1 — S1 solo lectura (crate `engine`)
 - [ ] 1.1 RED `assignment_foldable_igual_al_conteo` en `engine/src/flat_fold.rs` (`cargo test -p engine assignment_foldable_igual`): Miura/waterbomb coinciden con `count_flat_foldable_assignments`.

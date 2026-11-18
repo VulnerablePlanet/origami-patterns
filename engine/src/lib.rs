@@ -6,6 +6,7 @@
 //! confía ciegamente en la salida del modelo de IA.
 
 pub mod analytic;
+pub mod assignment;
 pub mod bar_hinge;
 pub mod box_pleating;
 pub mod ccd;
