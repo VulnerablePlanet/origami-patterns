@@ -1,108 +1,170 @@
-# Tasks: Asignación M/V automática y reparación mínima
+# Tasks: Interpretar el patrón y asignar montes y valles
 
-Convenciones: TDD estricto (RED → GREEN → REFACTOR). Nunca `cargo build`. Cierre de CADA lote: `cargo fmt --check`, `cargo clippy -D warnings` (workspace) y commit convencional + push. Los lotes que tocan `engine`/`editor-core`/`formats`/`client` añaden `cargo check --target wasm32-unknown-unknown -p client`. Nombre único del resultado de presupuesto agotado: `BudgetExhausted` (specs y diseño ya alineados).
+Reescrito el 2026-11-18 sobre proposal (decisiones 1-13), design y las cinco specs.
 
-## Lote 0 — Spike BatSat/wasm (PUERTA de todo)
-- [x] 0.1 `engine/Cargo.toml`: añadir `batsat`; `cargo check --target wasm32-unknown-unknown -p client` debe quedar verde.
-- [x] 0.2 Crear `engine/src/assignment/sat.rs` mínimo + test `sat_asunciones_presupuesto_y_polaridad` (`cargo test -p engine sat_asunciones`): asserta `Unsat` con asunción, `Undef` al agotar conflictos, polaridad inicial respetada.
-- [x] 0.3 Test `#[ignore]` `spike_medicion_dragon` (`ORIGAMI_FIXTURES`): imprime µs/conflicto del dragón en nativo `--release`; anotar cifra.
-- [x] 0.4 Medir µs/conflicto en wasm (arnés mínimo en el cliente web) y fijar la rebanada web para ≤ 16 ms; anotar cifras en el cierre del lote.
-- [x] 0.5 Test `#[ignore]` `spike_residuo_kawasaki`: cuenta vértices de dragón y Hu Tao con residuo en (1e-9 rad, 0,1°]; registra la cifra (cierra Open Question 2).
-- [x] 0.6 CRITERIO DE SALIDA: 0.1 verde + asunciones/presupuesto/polaridad confirmados. Si falla algo, activar plan B (backtracking propio con arc-consistency, SOLO `assignment/sat.rs`) y anotarlo en este archivo.
-- [x] 0.7 Cierre de lote: fmt, clippy, wasm check, commit `chore(engine): spike BatSat en wasm`.
+## Convenciones
 
-> **Resultado del Lote 0 (2026-11-18): BatSat SIRVE, plan B NO activado.** Cifras en `apply-progress.md`. Desviaciones: (a) el presupuesto de conflictos NO es un setter de BatSat (campo privado) sino el gancho `Callbacks::stop` + contador de clausulas aprendidas, todo dentro de `sat.rs`; (b) 0.4 se midio en Node/V8 (no en navegador) con un arnes FUERA del repo; (c) los fixtures reales dan 0-2 conflictos, asi que µs/conflicto se midio con una carga sintetica (palomar) y la rebanada web NO se fija todavia: ver apply-progress (hallazgo: construir las tablas cuesta ~25 ms en wasm y hay que trocearlo).
+- **STRICT TDD**: cada tarea de código es RED (test que falla por la razón correcta) → GREEN (lo mínimo) → REFACTOR (limpiar con el test en verde). Nunca `cargo build`.
+- **Comando de test** (se completa con el crate y el filtro de cada tarea):
+  `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p <crate> --profile ci -j 2 <filtro>`
+  Las tareas indican `[crate · filtro]`. Si el test es de integración: `--test <archivo> <filtro>`.
+- **Corpus de terceros** (dragón, Hu Tao, grulla, Bookman, GenericMan16): SIEMPRE `#[ignore]` + variable `ORIGAMI_FIXTURES`; se ejecutan con `-- --ignored`. Nunca en CI.
+- **Cierre de CADA lote**: `cargo fmt --all -- --check`, `cargo clippy --workspace -- -D warnings`, `cargo check --target wasm32-unknown-unknown -p client`, tests del lote en verde, y commit convencional en español, SIN atribución de IA ni `Co-Authored-By`. El push con `-o ci.skip` lo hace el orquestador.
+- Tests de física/3D: se comparan con TOLERANCIA medida, nunca bit a bit (la física no es portable entre plataformas).
+- Fuera de alcance: edición manual de «sin plegar» y del rol; reparar rompiendo, fundiendo o moviendo.
 
-## Lote 1 — S1 solo lectura (crate `engine`)
-- [ ] 1.1 RED `assignment_foldable_igual_al_conteo` en `engine/src/flat_fold.rs` (`cargo test -p engine assignment_foldable_igual`): Miura/waterbomb coinciden con `count_flat_foldable_assignments`.
-- [ ] 1.2 GREEN `pub(crate) fn assignment_foldable(sectors, mountain_mask, tol)` sin cambiar el conteo.
-- [ ] 1.3 RED `tabla_binaria_cruzada_con_validador` en `assignment/table.rs`: cada tupla permitida ⇒ `vertex_flat_foldable` Ok, prohibida ⇒ Err (Miura, waterbomb, proptest d≤8); d=2 colineal ⇒ {MM,VV}.
-- [ ] 1.4 GREEN tablas binarias 2^d, `MAX_COUNT_DEGREE=16`, vértice `Unchecked` por encima, un solo parámetro `tolerance`.
-- [ ] 1.5 RED `cache_por_huella_misma_salida` (on/off idéntico; imprime tasa de acierto); GREEN huella por rotación mínima a 1e-12 rad.
-- [ ] 1.6 RED `tabla_vacia_es_roto_por_geometria`: Kawasaki/grado impar ⇒ sin indicador, cuenta en `lower`.
-- [ ] 1.7 RED `encode_selector_por_tupla_permitida` en `assignment/encode.rs` (S1 sat/unsat en estrella pequeña); GREEN selector + cláusulas de soporte, `f` unidad, `¬f ⇒ ¬m`.
-- [ ] 1.8 RED `search_step_unsat_no_es_undef` (`Infeasible` probado vs `BudgetExhausted`, termina sin colgar); GREEN `search.rs`: `AssignmentSearch::new/step`, `AssignOptions`, `Query::FoldAll`, polaridad = color dibujado.
-- [ ] 1.9 RED `patron_correcto_no_cambia_asignacion` (`flips == 0`, Miura válido); GREEN.
-- [ ] 1.10 RED `asignada_pasa_local_flat_foldability_check` (cruzado con la misma tolerancia).
-- [ ] 1.11 Cierre: fmt, clippy, wasm check, commit `feat(engine): asignador M/V local (solo lectura)`.
+## PRERREQUISITOS — BLOQUEANTES (ningún lote de código empieza hasta cerrar P1-P3)
 
-## Lote 2 — S1 aplicar con UN deshacer (`engine`, `editor-core`, `client`)
-- [ ] 2.1 RED `planarize_traced_procedencia` en `engine/src/planar.rs` (`cargo test -p engine planarize_traced`): tramo solapado ⇒ varios índices; sobrevive a `apply_cuts`.
-- [ ] 2.2 GREEN `planarize_traced` / `planarize_with_border_traced` (recoger en `split_and_dedupe`, reasociar por clave cuantizada).
-- [ ] 2.3 RED `to_crease_pattern_traced_mapea_elementos` en `editor-core/src/document.rs`; GREEN.
-- [ ] 2.4 RED `apply_assignment_cambia_en_sitio`; GREEN (misma asignación en todos los tramos).
-- [ ] 2.5 RED `elemento_con_mv_se_parte_en_dos` (primer trozo conserva `id`/capa/grupo; `P2` al último); GREEN.
-- [ ] 2.6 RED `length_sobre_elemento_partido_se_elimina_y_se_cuenta` (`ApplyOutcome`); GREEN.
-- [ ] 2.7 RED `plan_obsoleto_se_descarta` (`validation_hash` cambia); GREEN.
-- [ ] 2.8 RED `infeasible_no_toca_el_documento` en `editor-core/src/assignment.rs`.
-- [ ] 2.9 RED `ctrl_z_restaura_exactamente` en `client` (`cargo test -p client ctrl_z_asignacion`): UN `push_if_changed`, un undo.
-- [ ] 2.10 GREEN `client/src/assignment_task.rs` (nativo: `AsyncComputeTaskPool`, rebanada 20 000/total 2 000 000; web: UNA `step` por fotograma, 2 000/200 000), «calculando», vista solo lectura y acción «Asignar M/V» en `editor_ui.rs`; `ASSIGN_DRAWN_TOLERANCE = 0,1°`.
-- [ ] 2.11 Cierre: fmt, clippy, wasm check, commit `feat(editor): aplicar asignación M/V con deshacer`.
+### P1 — `feat/estado-plano-con-capas` integrada en `staging`
+- [ ] P1.1 Integrar la rama en `staging` resolviendo los conflictos de `client/src/file_io.rs` y `client/src/app.rs`. Hecho: compila; `cargo test -p client` verde.
+- [ ] P1.2 RED/GREEN `[formats · nota_no_mv_sin_mensaje]` en `formats/src/importers.rs`: añadir el brazo de `PdfNote::AssignmentNotMountainValley` (el `match` es exhaustivo; hoy no compila al unir). Decisión 4: la nota NO produce mensaje. Hecho: el test asserta cero mensajes para esa nota.
+- [ ] P1.3 RED/GREEN `[client · aviso_unico_de_asignacion]` en `client/src/file_io.rs`: queda SOLO `avisos_de_asignacion`, con texto que apunta a «Calcular montes y valles». Hecho: importar colores no M/V emite 1 aviso.
+- [ ] P1.4 CI completo verde: fmt, clippy `-D warnings` workspace, `cargo test --workspace --exclude client --profile ci`, `cargo test -p client`, wasm check.
+- [ ] P1.5 Prueba MANUAL web del worker de la figura (build web, importar, calcular, plegar) con checklist anotada en `apply-progress.md`.
+- [ ] P1.6 MR a `staging` aprobado por el usuario y mergeado. Hecho: `staging` contiene `engine::mv_assign`, `flat_layers`, `assign_apply`, protocolo 6.
 
-## Lote 3 — S2 informe de vértices imposibles
-- [ ] 3.1 RED `totalizer_recorta_a_ub_mas_1` en `engine/src/assignment/encode.rs`; GREEN totalizer propio.
-- [ ] 3.2 RED `descenso_con_asunciones_optimal_vs_bestfound` (`Optimal(k)` / `BestFound{upper,lower}`; con tope pequeño nunca `Optimal`); GREEN `Query::MinBrokenVertices`, `ok_v`, `lower` = rotos por geometría.
-- [ ] 3.3 RED `descenso_cambios_respecto_al_dibujo_con_tope_64` (mejor encontrado, no mínimo prometido); GREEN.
-- [ ] 3.4 RED `broken_vertex_lleva_id_posicion_y_motivo` (`Geometry|Assignment|Unchecked`); GREEN.
-- [ ] 3.5 RED `informe_vacio_en_patron_correcto` (sin aviso, documento intacto); GREEN.
-- [ ] 3.6 RED `rotos_a_rejection_info_warning` en `client` (`warning: true`, un ítem por vértice); GREEN en `editor_ui.rs`/`file_io.rs`.
-- [ ] 3.7 RED `clic_en_item_centra_el_lienzo` (`cargo test -p client clic_en_item`); GREEN.
-- [ ] 3.8 Cierre: fmt, clippy, wasm check, commit `feat(editor): informe de vértices imposibles`.
+### P2 — rebase del cambio
+- [ ] P2.1 Rebasar `feat/asignacion-automatica-y-reparacion` sobre `staging` ya con estado-plano, conservando el lote 0 y SIN perder los cambios sin commitear del usuario (`docs/adr/`, `engine/src/flat_fold.rs`: guardarlos con `git stash`, nunca descartarlos). Hecho: `[engine · sat_asunciones]` verde y wasm check verde.
 
-## Lote 4 — Prueba de `Flat` en `bar_hinge` + S4 (3D parcial)
-- [ ] 4.1 RED/medición `flat_en_bar_hinge_mantiene_diedro_cero` en `engine/tests/` (`cargo test -p engine --test <archivo> flat_en_bar_hinge`): cuadrado con valle x=½ y `Flat` y=½; |θ| ≤ 1e-6 en toda la trayectoria y caras conectadas.
-- [ ] 4.2 DECISIÓN: si 4.1 falla, S4 fuerza `BuildRequest::Physics` (`Flat` = `HingeKind::Bending`); anotarlo aquí.
-- [ ] 4.3 RED `ternaria_cono_reducido_y_tope_10` en `assignment/table.rs`; GREEN subconjuntos pares, `MAX_TERNARY_DEGREE=10`, fallback binaria ∪ {todo plano}.
-- [ ] 4.4 RED `partial_siempre_tiene_solucion` (todo plano válido; `Partial{flat, optimal}`); GREEN `Query::MaxFolded` sembrada con S2.
-- [ ] 4.5 RED `compute_build_marca_flat_solo_si_casa_huella` en `client/src/build_task.rs`; GREEN `compute_build(cp, request, partial)`.
-- [ ] 4.6 RED `documento_y_serializacion_intactos_con_parcial`; RED `sin_defectos_sin_flat_ni_aviso` (regresión).
-- [ ] 4.7 RED `aviso_enumera_tramos_planos` (`warning: true`, punto medio); GREEN.
-- [ ] 4.8 GREEN `FoldModel.partial_flat` gris en `client/src/fold_model.rs` (los `Flat` de triangulación siguen invisibles).
-- [ ] 4.9 Cierre: fmt, clippy, wasm check, commit `feat(client): 3D parcial con tramos planos transitorios`.
+### P3 — `assignment_foldable`
+- [ ] P3.1 RED `[engine · assignment_foldable_igual_al_conteo]` en `engine/src/flat_fold.rs`: Miura/waterbomb coinciden con `count_flat_foldable_assignments`. GREEN: commitear la función del usuario (si la entrega) o reimplementarla `pub(crate) fn assignment_foldable(sectors, mountain_mask, tol)` sin cambiar el conteo. REFACTOR. Hecho: test verde; commit `feat(engine): assignment_foldable por vértice`.
 
-## Lote 5 — Extracción de la fusión (`formats` → `engine`)
-- [ ] 5.1 Test de caracterización `curar_vertices_cercanos_caracterizacion` en `formats/src/pdf_import.rs` (salida y notas con los PDF de prueba existentes) ANTES de tocar; debe pasar en verde.
-- [ ] 5.2 Crear `engine/src/vertex_merge.rs`: `merge_nearby_vertices<T: Copy>(segs, tau, paso, filtro)`; test `vertex_merge_filtro_todos_equivale_al_actual` (`cargo test -p engine vertex_merge`).
-- [ ] 5.3 `pdf_import.rs` llama a `vertex_merge` con filtro «todos» y `TOLERANCIA_VERTICES`; 5.1 sigue verde SIN editarlo (`cargo test -p formats`).
-- [ ] 5.4 Cierre: fmt, clippy, wasm check, commit `refactor(engine): extraer fusión de vértices cercanos`.
+> PARADA P: el usuario confirma P1-P3 cerrados antes de seguir.
 
-## Lote 6 — S3 fusión condicionada
-- [ ] 6.1 RED `candidatos_solo_cerca_de_vertice_roto` en `engine/src/vertex_merge.rs`; GREEN filtro.
-- [ ] 6.2 RED `no_funde_por_encima_del_tope_relativo` (τ ≤ 3,5e-3 × extensión); GREEN.
-- [ ] 6.3 RED `tope_de_vertices_movidos_10_por_ciento`; GREEN.
-- [ ] 6.4 RED `merge_near_defects_solo_si_ub_nuevo_menor_que_lower` en `editor-core/src/assignment.rs` (`cargo test -p editor-core merge_near_defects`): si no baja, CP idéntico y documento sin cambios.
-- [ ] 6.5 RED `patron_correcto_no_funde`; RED `deshacer_restaura_fusion_exactamente` (UNA mutación, `push_if_changed`).
-- [ ] 6.6 GREEN acción «Fundir» + nota localizable con posiciones movidas en `client/src/editor_ui.rs`.
-- [ ] 6.7 Cierre: fmt, clippy, wasm check, commit `feat(editor): fusión acotada condicionada a bajar defectos`.
+## Lote 0 — Spike BatSat/wasm — HECHO (ver `apply-progress.md`)
+- [x] 0.1 `engine/Cargo.toml`: `batsat = "0.6"`; wasm check verde.
+- [x] 0.2 `engine/src/assignment/sat.rs` + test `sat_asunciones_presupuesto_y_polaridad`.
+- [x] 0.3 `#[ignore] spike_medicion_dragon` (nativo release).
+- [x] 0.4 Medición wasm (Node/V8, arnés fuera del repo).
+- [x] 0.5 `#[ignore] spike_residuo_kawasaki`: dragón 117 vértices en (1e-9, 0,1°].
+- [x] 0.6 Criterio de salida: BatSat sirve, plan B no activado.
+- [x] 0.7 Cierre: commit `chore(engine): spike BatSat en wasm`.
 
-## Lote 7 — Mediciones con fixtures reales (`#[ignore]`, `ORIGAMI_FIXTURES`)
-- [ ] 7.1 `medir_dragon_s1_infeasible` + `medir_dragon_s2_minimo` (`cargo test -p engine -- --ignored medir_dragon`): `Infeasible` y cifra de rotos (esperado 34; Optimal o BestFound declarado).
-- [ ] 7.2 `medir_dragon_s3_fusion` hasta ≤ 1,2 u: re-medir 34→24, contar vértices movidos y EXPLICAR cualquier diferencia con el prototipo (BLB clásico sin crimp, líneas auxiliares, 0,08 por primer vecino); no forzar la cifra.
-- [ ] 7.3 `medir_hu_tao`: `Assigned` 1432/1432, vértice de 4 valles reasignado, informe vacío, deshacer restaura.
-- [ ] 7.4 `medir_regresion_bookman_generic_man16_fold`: Bookman, GenericMan16 y `fold/*.fold` con `flips == 0`, sin `Flat` ni aviso, resultados idénticos.
-- [ ] 7.5 Registrar tasa de acierto de la caché y las cifras reales en el cierre; confirmar criterios de éxito de la propuesta.
-- [ ] 7.6 Cierre: fmt, clippy, wasm check, commit `test(engine): mediciones con fixtures reales`.
+## Lote 1 — Motor: rol, dominio y tablas locales (`engine`)
+- [ ] 1.1 RED `[engine · crease_role_serde_ida_y_vuelta]`: todas las variantes de `CreaseRole` (incluida `Contour{parity}`) viajan por serde y `Default` = `MvReal`. GREEN `engine/src/assignment/role.rs`. Hecho: test verde.
+- [ ] 1.2 RED `[engine · dominio_por_rol]`: tabla D3 (Contour `m = P xor parity` con UNA `P`; Ridge/Completion m libre; Hinge y Reference promovida libres con «sin plegar»; MvReal fija; Border sin variable; Reference NO promovida fuera). GREEN `assignment/domain.rs`. Hecho: una aserción por fila de la tabla.
+- [ ] 1.3 RED `[engine · modo_estructural_solo_con_rol_estructural]`: `roles: None` y solo `MvReal`/`Free` ⇒ camino de hoy. GREEN `domain.rs`.
+- [ ] 1.4 RED `[engine · borde_predicado_contra_oraculo]`: `border_assignment_foldable` (crimps + end folds, 1D abierto) coincide con `FlatLayerJob` en tiras (`strip` de `engine/tests/mv_assign_test.rs`) y, con proptest, en abanicos d ≤ 6. GREEN en `engine/src/flat_fold.rs`. Hecho: cero discrepancias.
+- [ ] 1.5 RED `[engine · tabla_interior_igual_assignment_foldable]` y `[engine · tolerancia_unica_local]`: cada tupla permitida ⇒ `assignment_foldable` Ok, prohibida ⇒ no; una sola `LOCAL_ANGLE_TOLERANCE` (1e-6). GREEN `assignment/table.rs`.
+- [ ] 1.6 RED `[engine · grado_ternario_sobre_10_es_unchecked]`: grado efectivo > `MAX_TERNARY_DEGREE`(10) ⇒ vértice `Unchecked` sin restricción y contado. GREEN.
+- [ ] 1.7 RED `[engine · tabla_vacia_reporta_impar_y_kawasaki]`: tabla vacía ⇒ `NotFlat`-vértice con motivo (impar/Kawasaki) y residuo. GREEN.
+- [ ] 1.8 RED `[engine · cache_por_huella_misma_salida]`: caché por huella de sectores, salida idéntica con caché on/off. GREEN. REFACTOR.
+- [ ] 1.9 RED `[engine · tablas_troceadas_mismo_resultado]`: construir 1 vértice por unidad (el lote 0 midió 25-30 ms wasm de golpe) da las mismas tablas que de una vez. GREEN.
+- [ ] 1.10 Cierre del lote 1 (commit `feat(engine): rol, dominio y tablas locales con borde`).
+
+## Lote 2 — Motor: SAT, bucle global con nogoods y veredictos (`engine`)
+- [ ] 2.1 MEDICIÓN `#[ignore] medir_dragon_global_con_tope_por_defecto` en `engine/tests/dragon_capas_test.rs` (`-- --ignored`): `MvAssignJob` sobre el dragón con solo los contornos fijados y `work_cap` por defecto (400). La cifra de 0,8 s fue con `work_cap: None`. Anotar veredicto (`Solved`/`TooExpensive`), tiempo y estados en `apply-progress.md`.
+  > PARADA M: si sale `TooExpensive`, el usuario decide (subir tope, calibrar o rediseñar) antes de 2.2.
+- [ ] 2.2 RED `[engine · sat_unsat_core_localiza_asunciones]`: `unsat_core()` devuelve solo las asunciones responsables. GREEN en `assignment/sat.rs`.
+- [ ] 2.3 RED `[engine · encode_selector_por_tupla_y_paridad_unica]`: una tupla prohibida no satisface; los contornos comparten UNA `P`; literal de activación por vértice. GREEN `assignment/encode.rs`.
+- [ ] 2.4 RED `[engine · interpret_job_independiente_del_troceo]`: `InterpretJob::new/step` da el mismo veredicto con `step(1)` y `step(∞)` (SAT_SLICE constante del job). GREEN `assignment/job.rs`.
+- [ ] 2.5 RED `[engine · interpret_estructural_sintetico_solved]` en `engine/tests/interpret_assign_test.rs`: estructural pequeño `Solved`, la bisagra que debe quedar sin plegar sale `Flat`. GREEN: SAT → `MvAssignJob` con `¬f`→`Flat`.
+- [ ] 2.6 RED `[engine · nogood_es_solido_fuerza_bruta]` en `assignment/nogood.rs`: en tiras y rejillas 3×3 con bisagras, ningún nogood excluye un conjunto que el global resuelve. GREEN: `E` = pliegues que bordean la cara en conflicto o el camino dual más corto; fallback `E` = componente. Hecho: si el test falla, se usa el fallback y se anota.
+- [ ] 2.7 RED `[engine · crimp_en_borde_nogood_luego_solved]` y `[engine · bisagras_unsat_global_itera]`: el `TacoTortilla` del borde en pequeño y el conjunto de bisagras `Unsatisfiable` global se resuelven iterando. GREEN: bucle `Unsatisfiable{conflict_faces}` → cláusula → otra vuelta.
+- [ ] 2.8 RED `[engine · tope_agotado_es_too_expensive]`: `SAT_CONFLICT_CAP`, `MAX_ROUNDS` y `work_cap` ⇒ `TooExpensive{stage,explored}`, NUNCA `Unsatisfiable`; la llamada termina. GREEN.
+- [ ] 2.9 RED `[engine · veredictos_interpret_outcome]`: un caso por veredicto (`Assigned`, `NotFlat`, `LocallyUnsat`, `Unsatisfiable`, `TooExpensive`) con su localización. GREEN `InterpretOutcome`.
+- [ ] 2.10 RED `[engine · referencia_sin_promover_no_participa]`: la `Reference` no se pliega ni cambia de estado y se menciona como propuesta pendiente. GREEN.
+- [ ] 2.11 RED NO REGRESIÓN `[engine · roles_none_y_mvreal_misma_asignacion]`: Miura 3×3, waterbomb y tiras ⇒ `AssignReport` idéntico con `roles: None` y con todo `MvReal`. GREEN.
+- [ ] 2.12 Cierre del lote 2 (commit `feat(engine): asignación por roles con SAT local y nogoods globales`).
+
+## Lote 3 — Motor: «sin plegar» en el planarizado y la física (`engine`)
+- [ ] 3.1 RED `[engine · planarize_unfolded_a_flat]` en `engine/src/planar.rs`: `SegmentAssignment::Unfolded` ⇒ `CreaseAssignment::Flat`; `check_integrity` lo rechaza dentro de `ElementKind`. GREEN. Hecho: fold/maekawa/`bar_hinge` lo tratan como no-pliegue.
+- [ ] 3.2 RED/medición `[engine · flat_en_bar_hinge_diedro_cero]` en `engine/tests/`: cuadrado con valle x=½ y `Flat` y=½, |θ| ≤ 1e-6 en toda la trayectoria y caras conectadas. GREEN. Si falla: el 3D con bisagras sin plegar fuerza `BuildRequest::Physics`; anotarlo aquí.
+- [ ] 3.3 Cierre del lote 3 (commit `feat(engine): tramo sin plegar hacia Flat`).
+
+## Lote 4 — Motor: propuestas (`engine::proposals`)
+- [ ] 4.1 RED `[engine · totalizer_recorta_a_ub_mas_1]` en `assignment/encode.rs` + descenso por asunciones; GREEN totalizer propio.
+- [ ] 4.2 RED `[engine · candidatas_rayos_por_direcciones_de_rejilla]` en `engine/src/proposals.rs`: rayos desde vértices defectuosos hasta el siguiente vértice o borde, 2 niveles. GREEN.
+- [ ] 4.3 RED `[engine · completacion_minima_propone_ese_pliegue]`: quitar un pliegue de un plisado ⇒ propone ESE. GREEN (mínimo en nº de tramos).
+- [ ] 4.4 RED `[engine · promover_referencia_solo_en_propuesta]`: la referencia entra como candidata solo para calcular la propuesta. GREEN.
+- [ ] 4.5 RED `[engine · ajuste_a_rejilla_una_propuesta]`: ruido ≤ umbral ⇒ UNA propuesta con todos los movimientos, baja Kawasaki, sin crear impares ni degenerados; las completaciones sobre geometría ajustada VIRTUAL llevan `requires: snap`. GREEN (la rejilla entra como parámetro; la infiere `editor-core`).
+- [ ] 4.6 RED `[engine · patron_limpio_sin_propuestas]`: Miura/waterbomb sintéticos ⇒ lista vacía. GREEN.
+- [ ] 4.7 RED `[engine · proposal_job_independiente_del_troceo]` y tope declarado. GREEN `ProposalJob`.
+- [ ] 4.8 Cierre del lote 4 (commit `feat(engine): propuestas de ajuste, completación y promoción`).
+
+## Lote 5 — Import con roles (`formats`)
+- [ ] 5.1 RED `[formats · detecta_lang_por_paleta_y_maekawa]`: criterio `assignment_not_mountain_valley` ∧ paleta ⊂ Lang ⇒ estructural. GREEN `formats/src/conventions.rs` (`enum Convention`, extensible).
+- [ ] 5.2 RED `[formats · clasifica_roles_lang]`: verde→`Contour{0}`, marrón→`Contour{1}`, rojo→`Ridge`, azul→`Hinge`, gris→`Reference`, negro→`Border`, estado `Unassigned`. GREEN `pdf_import.rs`.
+- [ ] 5.3 RED `[formats · colores_ambiguos_son_libres]`: sin convención ⇒ ningún trazo con Contour/Ridge/Hinge. GREEN.
+- [ ] 5.4 RED `[formats · gris_es_referencia_no_se_tira]`: el gris deja de descartarse; geometría intacta. GREEN.
+- [ ] 5.5 RED `[formats · roles_paralelos_a_creases]`: `PdfOutcome.roles` y `PatternImport.roles: Option<Vec<CreaseRole>>` 1:1 con `cp.creases`. GREEN `importers.rs`/`registry.rs`.
+- [ ] 5.6 RED `[formats · mv_real_en_fold_cp_svg_png]` y `[formats · cp_codigo_4_es_referencia]`: M/V ⇒ `MvReal` sin cambiar la asignación; `.cp` código 4 y FOLD `F` ⇒ `Reference`. GREEN.
+- [ ] 5.7 RED `[formats · nota_no_mv_alimenta_roles_sin_mensaje]`: la nota alimenta la clasificación y no se muestra. GREEN.
+- [ ] 5.8 `#[ignore] [formats · import_dragon_roles_y_coordenadas]` (`ORIGAMI_FIXTURES`): roles del dragón y coordenadas iguales al import previo.
+- [ ] 5.9 Cierre del lote 5 (commit `feat(formats): el import guarda el rol de cada trazo`).
+
+## Lote 6 — Documento y `.origami` v2 (`editor-core`, `formats`)
+- [ ] 6.1 RED `[editor-core · stroke_info_default_no_serializa]` y `[editor-core · json_antiguo_abre_igual]`: `StrokeInfo{role,fold,computed}` con `serde(default, skip_serializing_if)`; Default = MvReal/Assigned/false; `PartialEq` intacto. GREEN `document.rs`.
+- [ ] 6.2 RED `[editor-core · split_crease_y_copiar_conservan_info]`. GREEN.
+- [ ] 6.3 RED `[editor-core · to_crease_pattern_unassigned_identico]` y `[editor-core · unfolded_sale_como_flat]`: `Unassigned` usa el marcador M/V (CP idéntico al de hoy); `Unfolded` ⇒ `Flat`. GREEN.
+- [ ] 6.4 RED `[editor-core · hash_cambia_con_fold_no_con_rol]`: `validation_hash` incluye el estado de pliegue; rol y `computed` no. GREEN.
+- [ ] 6.5 RED `[formats · project_version_1_sin_unfolded]` y `[formats · project_version_2_con_unfolded]` en `formats/src/project.rs`: sin trazo «sin plegar» se escribe v1 byte a byte como hoy; con alguno, v2. GREEN.
+- [ ] 6.6 RED `[formats · ida_y_vuelta_unfolded_conserva_estado_y_rol]` y `[formats · version_futura_avisa_no_pliega_en_silencio]`: un lector antiguo ante v2 avisa. GREEN.
+- [ ] 6.7 RED `[editor-core · invertir_todo_una_mutacion]`: `invert_all` cambia TODOS los contornos a la vez, un Ctrl+Z. GREEN.
+- [ ] 6.8 Cierre del lote 6 (commit `feat(editor-core): estado sin plegar persistente y .origami v2`).
+
+## Lote 7 — Exportar «sin plegar» (`formats`)
+- [ ] 7.1 RED `[formats · fold_exporta_unfolded_como_f]`. GREEN en `formats/src/fold.rs`.
+- [ ] 7.2 RED `[formats · cp_exporta_unfolded_como_auxiliar]` (código 4). GREEN.
+- [ ] 7.3 RED `[formats · svg_y_pdf_exportan_unfolded_en_gris]` (`Stroke::Auxiliary`). GREEN `svg.rs`/`pdf.rs`.
+- [ ] 7.4 RED `[formats · reimportar_unfolded_vuelve_referencia]`: FOLD/`.cp`/SVG/PDF reimportados ⇒ `Reference`, sin identidad. GREEN.
+- [ ] 7.5 Cierre del lote 7 (commit `feat(formats): exportar tramos sin plegar`).
+
+## Lote 8 — Aplicar, propuestas y reintento (`editor-core`)
+- [ ] 8.1 RED `[editor-core · import_aplica_roles_y_estado]`: `document_from_crease_pattern_with` consume `roles` ⇒ `info` (estructural ⇒ `Unassigned`). GREEN `import.rs`.
+- [ ] 8.2 RED `[editor-core · apply_assignment_unfolded_un_ctrl_z]`: `Flat`→`Unfolded`, `computed: true`, UNA mutación, `MvReal` intacta, Ctrl+Z idéntico. GREEN `assign_apply.rs`.
+- [ ] 8.3 RED `[editor-core · rejilla_con_ruido]`: `infer_noisy_lattice` (subdivisión /1,/2,/3 la mínima que encaja) detecta una rejilla con ruido de 0,05 celdas. GREEN `grid_inference.rs`.
+- [ ] 8.4 RED `[editor-core · aceptar_propuesta_y_ctrl_z_identico]`: promover/completar/ajustar, cada una UNA mutación, geometría añadida marcada «calculada». GREEN `proposals.rs`.
+- [ ] 8.5 RED `[editor-core · propuestas_atadas_al_hash]`: al aceptar una se re-atan las demás; cualquier otra edición las descarta. GREEN.
+- [ ] 8.6 RED `[editor-core · calcular_sin_aceptar_no_cambia_nada]` (regla de oro): 0 cambios y la pila de deshacer no crece. GREEN.
+- [ ] 8.7 RED `[editor-core · recalcular_ignorando_mvreal]` y `[editor-core · sin_mvreal_reintento_de_estado_plano]`: sin reintento automático con `MvReal`; con el flag explícito se parte de cero. GREEN.
+- [ ] 8.8 Cierre del lote 8 (commit `feat(editor-core): aplicar asignación y propuestas con deshacer`).
+
+## Lote 9 — Protocolo 7 (`figure-protocol`)
+- [ ] 9.1 RED `[figure-protocol · roles_siguen_permutacion_canonica]`: `roles` permutados como `free`. GREEN `src/assign.rs`.
+- [ ] 9.2 RED `[figure-protocol · protocol_es_7_y_veredictos_serializan]`: `PROTOCOL` 6→7, `AssignVerdict` ampliado ida y vuelta. GREEN `src/lib.rs`.
+- [ ] 9.3 RED `[figure-protocol · roles_none_ruta_de_hoy]` y `[figure-protocol · estructural_va_a_interpret_job]`: `roles: None` ⇒ `MvAssignJob`; estructural ⇒ `InterpretJob`. GREEN `AssignRun`.
+- [ ] 9.4 RED `[figure-protocol · sin_reintento_con_mvreal]`. GREEN.
+- [ ] 9.5 Cierre del lote 9 (commit `feat(figure-protocol): protocolo 7 con roles y veredictos`).
+
+## Lote 10 — Cliente y UI (`client`)
+- [ ] 10.1 RED `[client · una_sola_accion_de_asignar]` en `client/src/mv_assign_ui.rs`: exactamente «Calcular montes y valles». GREEN: enrutado por roles.
+- [ ] 10.2 RED `[client · informe_localiza_impares_y_clic_centra]`: `NotFlat`/`Unsatisfiable`/`TooExpensive` distinguibles, con posición y motivo; el clic centra el lienzo; no modifica el documento. GREEN (reutiliza `Culprit`).
+- [ ] 10.3 RED `[client · boton_recalcular_ignorando_solo_con_mvreal]` en `editor_ui.rs`. GREEN.
+- [ ] 10.4 RED `[client · aceptar_propuesta_una_entrada_de_historia]`: panel de propuestas visibles y aceptables una a una. GREEN `editor_panels.rs`.
+- [ ] 10.5 RED `[client · ver_roles_e_invertir_todo]`: rol visible en el editor y acción «Invertir todo». GREEN.
+- [ ] 10.6 Estado «calculando» en rebanadas de `FRAME_BUDGET_MS`; wasm check verde y prueba MANUAL web (dragón sintético y Hu Tao).
+- [ ] 10.7 Cierre del lote 10 (commit `feat(client): asignación por roles, propuestas e informe`).
+
+## Lote 11 — Calibración, corpus y no regresión
+- [ ] 11.1 `#[ignore] [engine · calibrar_ajuste_a_rejilla]` sobre `ORIGAMI_FIXTURES`: imprime movimiento máximo, subdivisión y Kawasaki antes/después por CP; fija `SNAP_MAX_MOVE_CELLS` (cero propuestas en lo que ya pliega, dragón ofrecido).
+  > PARADA C: el usuario revisa el umbral y la polaridad por defecto antes de fijarlos.
+- [ ] 11.2 `#[ignore] medir_sat_conflictos_reales`: µs/conflicto real (nativo y web); fija `SAT_SLICE`, `SAT_CONFLICT_CAP`, `MAX_ROUNDS`, iguales en escritorio y web.
+- [ ] 11.3 `#[ignore] [engine · dragon_de_punta_a_punta]`: aceptar gris + 3 completaciones + ajuste ⇒ `Solved`, 0 vértices rotos, geometría intacta salvo lo aceptado.
+- [ ] 11.4 `#[ignore] [engine · dragon_sin_aceptar_informe]`: informe con los 10 impares y los Kawasaki, 0 cambios, historial intacto.
+- [ ] 11.5 `#[ignore] [engine · dragon_contornos_paridad_265]`: 265/265 sin excepciones; «invertir todo» sigue plegando.
+- [ ] 11.6 `#[ignore] [engine · no_regresion_corpus]`: grulla, Bookman, GenericMan16 ⇒ misma asignación, cero propuestas, 3D dentro de tolerancia; Miura y waterbomb en CI normal.
+- [ ] 11.7 `#[ignore] [engine · hu_tao_veredicto]`: `Solved`, `Unsatisfiable` con caras o `TooExpensive`, sin cambiar su M/V real.
+- [ ] 11.8 RED `[engine · residuo_117_vertices_explicado]`: el informe explica los vértices con residuo en (1e-9, 0,1°] si no se acepta el ajuste.
+- [ ] 11.9 Verificación final: `cargo test --workspace --exclude client --profile ci`, `cargo test -p client`, fmt, clippy, wasm. Commit `test(engine): calibración y corpus del cambio interpretar-y-asignar-pliegues`.
+  > PARADA FINAL: revisión con el usuario antes de `sdd-verify` y del MR.
 
 ## Trazabilidad escenario → tarea
 | Escenario | Tareas |
 |---|---|
-| mv: Hu Tao se asigna completo | 7.3, 1.10 |
-| mv: dragón Infeasible | 7.1, 1.8 |
-| mv: tope alcanzado no es sin solución | 1.8, 0.2 |
-| mv: Bookman queda intacto | 1.9, 7.4 |
-| mv: Ctrl+Z restaura exactamente | 2.9, 2.4–2.5 |
-| mv: Infeasible no toca el documento | 2.8 |
-| mv: spike wasm | 0.1, 0.7 |
-| repair: dragón mínimo 34 | 7.1, 3.2 |
-| repair: tope se distingue | 3.2 |
-| repair: clic localiza | 3.6, 3.7 |
-| repair: patrón correcto | 3.5, 7.3 |
-| partial: documento intacto | 4.6 |
-| partial: aviso con tramos | 4.7 |
-| partial: regresión | 4.6, 7.4 |
-| partial: dos caras unidas por Flat | 4.1, 4.2 |
-| merge: dragón 34→24 | 7.2 |
-| merge: no baja, no se aplica | 6.4 |
-| merge: excede el tope | 6.2, 6.3 |
-| merge: importador sin cambios | 5.1, 5.3 |
-| merge: patrón correcto | 6.5, 7.3 |
+| roles: dragón / M/V real / ambiguos | 5.2, 5.3, 5.6, 5.8 |
+| roles: invertir todo / 265 paridad | 6.7, 10.5, 11.5 |
+| proposals: nada aceptado / dragón / limpio | 8.6, 4.3-4.6, 11.4 |
+| proposals: aceptar y Ctrl+Z / rechazar | 8.4, 8.5, 10.4 |
+| unfolded: solución, ida y vuelta, v1/v2, antiguo | 3.1, 6.3, 6.5, 6.6 |
+| unfolded: exportar y reimportar | 7.1-7.4 |
+| mv: una acción / referencia sin aceptar | 10.1, 2.10 |
+| mv: dragón resuelto / nogood | 11.3, 2.6, 2.7 |
+| mv: sin regresión / Ctrl+Z | 2.11, 11.6, 8.2 |
+| mv: reintento con MvReal | 8.7, 9.4, 10.3 |
+| mv: informe, Hu Tao, tope | 2.8, 2.9, 10.2, 11.7 |
+| mv: aviso único / wasm | P1.2, P1.3, 5.7, 10.6 |
+| import: roles, gris, `.cp` 4 | 5.2, 5.4, 5.6 |
+
+## Resumen
+12 lotes (0-11) más prerrequisitos P1-P3: 8 tareas P (P1.1-P1.6, P2.1, P3.1), 7 del lote 0 (hechas) y 84 pendientes en los lotes 1-11. Orden: prerrequisitos (bloqueantes) → motor (1-4) → formats/import (5) → documento y `.origami` v2 (6) → exportar (7) → editor-core aplicar (8) → protocolo 7 (9) → cliente (10) → calibración (11). PARADAS: P (tras P1-P3), M (tras medir el dragón con `work_cap` 400), C (umbral de rejilla y polaridad) y FINAL (antes de verify/MR).

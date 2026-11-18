@@ -1,200 +1,190 @@
-# Design: Asignación M/V automática y reparación mínima
+# Design: Interpretar el patrón y asignar montes y valles
+
+> Base leída: `origin/feat/estado-plano-con-capas` @ f2f6c22 (motor, editor-core, protocolo, cliente) y
+> `origin/staging` @ 5dcb6c6 (`formats/src/{importers,registry}.rs`, `client/src/file_io.rs`).
+> Etiquetas: **[V]** verificado en código · **[M]** medido (lote 0 / `RESULTADO.md`) · **[S]** supuesto, con su test.
+> WASM: `engine`, `editor-core`, `formats` y `client` siguen compilando a `wasm32-unknown-unknown` (BatSat ya verde, lote 0).
 
 ## Technical Approach
 
-Un módulo nuevo `engine::assignment` convierte el CP planarizado en un problema SAT
-(tablas por vértice generadas con el oráculo de `flat_fold`) y ofrece TRES consultas
-sobre la misma codificación: S1 `assign_mv` (todo plegado, elige M/V), S2
-`minimize_broken_vertices` (todo plegado, relaja vértices) y S4 `partial_fold_plan`
-(vértices duros, admite tramos sin plegar). La búsqueda es un objeto PASO A PASO con
-presupuesto de CONFLICTOS (no de tiempo: `std::time::Instant` entra en pánico en
-`wasm32-unknown-unknown`). `editor-core` traduce tramos ↔ elementos con la procedencia
-que da `planarize`; `client` solo lanza, presenta y deshace. S3 extrae
-`curar_vertices_cercanos` a `engine::vertex_merge`. Todo compila a wasm32 (BatSat,
-Rust puro, sujeto al spike).
+Tres pasos dentro de la acción ÚNICA «Calcular montes y valles»: **interpretar** (cada trazo trae un ROL), **resolver**
+(dominio por rol → tablas locales interiores y de borde → SAT BatSat elige QUÉ se pliega → `MvAssignJob` elige M/V con los
+contornos fijados → si contradice, nogood al SAT y otra vuelta) y, solo si no hay solución sobre lo dibujado, **proponer**
+(ajuste a rejilla, completaciones, promover referencias), nunca aplicar. Sin roles estructurales el camino es el de `estado-plano`, con UNA excepción declarada: con trazos `MvReal` ya no hay
+reintento automático «desde cero» (botón explícito).
 
 ## Architecture Decisions
 
-### D1 — Semántica de los estados por tramo
-
-| Consulta | Dominio por tramo M/V dibujado | Vértices | Resultado |
+| # | Decisión | Elegida | Rechazadas (por qué) |
 |---|---|---|---|
-| S1 | {M, V} (plegar TODO lo dibujado) | duros | `Assigned` / `Infeasible` / `BudgetExhausted` |
-| S2 | {M, V} | blandos (indicador `ok_v`) | `Optimal(k)` / `BestFound{upper, lower}` |
-| S4 | {no-plegado, M, V} | duros | siempre hay solución (todo plano es válida); mejor encontrada |
+| D1 | Dónde vive el ROL | `CreaseRole` en `engine::assignment::role` (serde); `formats` lo CLASIFICA; el documento lo GUARDA por trazo (`Element.info`) | En `engine::cp::Crease` (toca protocolo, igualdad bit a bit y cientos de constructores); tabla aparte en el documento (hay que podarla al partir/borrar; el campo viaja solo con `split_crease`/copiar) |
+| D2 | «Sin plegar» y «sin asignar» | Campo nuevo `Element.info: StrokeInfo {role, fold: Assigned\|Unassigned\|Unfolded, computed}` con `serde(default, skip_serializing_if)`; `ElementKind::Crease.assignment` sigue siendo M/V/Cut (el último M/V, o la lectura del color como marcador en `Unassigned`) | Variante en `SegmentAssignment` guardada en el documento: un lector antiguo FALLA («unknown variant») y la spec exige que lo ignore; convertir a `ElementKind::Reference`: pierde identidad y no entra al planarizado (es lo que hace hoy `F` del FOLD) |
+| D3 | Rol → dominio | En `engine` (es semántica de plegado: regla de capas) | En `editor-core` (reimplementaría matemática) |
+| D4 | Tablas por vértice | Interiores: `assignment_foldable` (en la copia de trabajo, sin commit) sobre cada subconjunto plegado; BORDE: predicado 1D abierto (crimps + end folds) nuevo en `flat_fold`; tolerancia ÚNICA `LOCAL_ANGLE_TOLERANCE` (1e-6) | 0,1° del lote 0: el SAT aceptaría vértices que `diagnose_flat` rechaza; ignorar el borde: es donde falla (`TacoTortilla`, [M] `h4_asignado.out`) |
+| D5 | Global y nogoods | `MvAssignJob` sin cambios de contrato; nogood = literales de pliegue de la cadena de caras en conflicto | Asignador nuevo (decisión 2 del usuario); nogood = conjunto global entero (sólido pero inútil: queda de RESPALDO) |
+| D6 | Propuestas | Se calculan en un job aparte (`engine::proposals`) y se aceptan en `editor-core`, una a una | Aplicarlas en el import o en el cálculo (regla de oro) |
+| D7 | Ejecución | El patrón de `estado-plano`: hilo principal, `step(1)` en rebanadas de `FRAME_BUDGET_MS`=12 ms, escritorio y web [V `mv_assign_ui.rs`]; sin worker (el de la web es de la figura [V]) | Hilo/worker propio (el diseño previo lo pedía; no hay infraestructura y rompe la igualdad escritorio/web) |
 
-**Choice**: S1 NO borra ni desactiva líneas: solo elige M/V. «No-plegado» existe SOLO en
-S4 y solo en el CP transitorio. **Rationale**: el documento no puede representar `Flat`
-(`SegmentAssignment`, `planar.rs:138`) y quitar dibujo para «lograr plegar» es la trampa
-que el tope del 20 % del import ya prohíbe. Los tramos `Cut`/`Border` no son variables.
+### D1/D2 — Rol y estado en el documento
 
-### D2 — Codificación SAT
-
-| Opción | Tradeoff | Decisión |
+| Origen | Rol | Estado |
 |---|---|---|
-| Cláusula por tupla PROHIBIDA | Tamaño ∝ prohibidas (casi todas) | Rechazada |
-| **Selector por tupla PERMITIDA** + cláusulas de soporte | Tamaño ∝ permitidas × d; propagación unitaria arco-consistente | **Elegida** |
+| PDF con convención Lang detectada | verde→`Contour{parity:0}`, marrón→`Contour{parity:1}` [S: Lang no publica qué N es cada color; la alternancia sí está medida], rojo→`Ridge`, azul→`Hinge`, gris→`Reference` (ahora elemento `Reference`, ya no se tira), negro→`Border` | `Unassigned` |
+| FOLD/.cp/SVG/PNG con M/V, PDF con convención M/V | `MvReal` | `Assigned` |
+| `.cp` código 4 (auxiliar) | `Reference` (igual que el gris del PDF) | `Unassigned` |
+| PDF con colores no M/V fuera de la paleta conocida | `Free` | `Assigned` (como hoy) |
+| Trazo dibujado por el usuario, `.origami` antiguo | `MvReal` (por defecto) | `Assigned` |
+| Propuesta aceptada | `Reference` (promovida) / `Completion` | `Unassigned`, `computed` |
 
-Variables por tramo: `f` (plegado) y `m` (montaña); en S1/S2 `f` es unidad verdadera; si
-`¬f` se fija `¬m` (rompe simetría). Por vértice: `s_t → literales(t)`, y
-`(¬ok_v ∨ ⋁ s_t)` (sin `ok_v` en S1/S4). Simetría global M↔V: polaridad inicial = color
-dibujado; tras la primera solución, descenso sobre «cambiado respecto al dibujo» si
-quedan ≤ 64 cambios (mejor encontrado, no se promete mínimo).
+Detección: el criterio de Maekawa YA existe (`pdf_import::assignment_not_mountain_valley` [V]) ∧ paleta ⊂ Lang → estructural.
+`formats::conventions` (enum `Convention`) deja sitio a convenciones nuevas. `PdfOutcome.roles` y `PatternImport.roles: Option<Vec<CreaseRole>>`
+viajan EN PARALELO a `cp.creases` (1 crease → 1 elemento en `document_from_crease_pattern_with` [V]).
 
-### D3 — Tablas por vértice con el oráculo del motor
+`to_crease_pattern`: `Unfolded` → `SegmentAssignment::Unfolded` (nueva, SOLO de entrada a `planarize`; `check_integrity` la rechaza
+dentro de `ElementKind`) → `CreaseAssignment::Flat`, que el motor ya trata como no-pliegue [V `flat_fold.rs:358`, `bar_hinge`, `maekawa`].
+`Unassigned` → el marcador M/V: el CP es IDÉNTICO al de hoy (avisos, validación y 3D no cambian). `validation_hash` añade el estado
+de pliegue (cambia el CP); rol y `computed` no. Exportar: FOLD `Flat`→`F` [V `fold.rs:234`]; `.cp` → código de auxiliar; SVG/PDF → `Stroke::Auxiliary` (trazo gris) [V]. Al reimportar vuelven como `Reference`: fuera de `.origami` se pierde la identidad «sin plegar».
+`.origami`: `PROJECT_VERSION` SUBE a 2 SOLO si el documento contiene algún trazo `Unfolded`; sin ninguno se escribe 1, idéntico a hoy. Un lector antiguo
+ante versión 2 AVISA en vez de plegar en silencio la bisagra con su último M/V (decisión del usuario 2026-11-18).
 
-- `flat_fold.rs` gana `pub(crate) fn assignment_foldable(sectors, mountain_mask, tol)`
-  (Kawasaki + `blb_scan` + `crimp_foldable`), que reutiliza
-  `count_flat_foldable_assignments` sin cambiar su resultado.
-- Binaria (S1/S2): 2^d, `d ≤ MAX_COUNT_DEGREE = 16`. Ternaria (S4): subconjuntos pares →
-  cono reducido → 2^k; tope `MAX_TERNARY_DEGREE = 10` (3^10 = 59 049); por encima, tabla =
-  binaria ∪ {todo plano}. Por encima de 16: vértice `Unchecked`, informado, sin restringir.
-- Tabla vacía con todo plegado (Kawasaki, grado impar) ⇒ vértice ROTO POR GEOMETRÍA: no
-  lleva indicador y suma a la cota inferior de S2. Separa «el dibujo» de «el M/V».
-- Caché por huella: rotación cíclica mínima de los sectores redondeados a 1e-12 rad (muy
-  por debajo de cualquier tolerancia: no cambia comparaciones). Tasa de acierto: NO
-  medida; el test de integración la imprime.
-- **Tolerancia**: UN parámetro `tolerance` que viaja a la tabla y al test cruzado
-  (`local_flat_foldability_check(cp_asignado, tolerance)` debe dar `Ok`). Sin tolerancia
-  BLB da mínimos falsos por ruido (medido en el prototipo). El cliente pasa
-  `ASSIGN_DRAWN_TOLERANCE = 0,1°` (la del prototipo medido); el validador sigue en 1e-9
-  rad (ver Open Questions).
+### D3 — Dominio por rol
 
-### D4 — S2: cardinalidad y búsqueda
+| Rol | Pliega (`f`) | M/V (`m`) |
+|---|---|---|
+| `Contour{parity}` | siempre | `m = P xor parity` (UNA variable global `P`, polaridad inicial verde=M) |
+| `Ridge`, `Completion` | siempre | libre |
+| `Hinge`, `Reference` promovida | libre (polaridad inicial: plegada) | libre |
+| `MvReal` (en modo estructural) | siempre | fija |
+| `Border` | — | — |
+| Candidata (solo fase de propuestas) | libre, con coste | libre |
 
-**Choice**: totalizer propio (≈ 80 líneas) sobre los `¬ok_v` no forzados, salida
-recortada a `UB+1`; descenso SAT→UNSAT con ASUNCIONES (`¬o_{UB}`) en el mismo solver
-incremental. `lower` = rotos por geometría, y pasa a `UB` al probar UNSAT. **Rechazado**:
-`rustsat` (otra dependencia a validar en wasm); MaxSAT core-guided (más código, sin
-medir ganancia). S4 usa la misma máquina sobre `¬f` por tramo, sembrada con la cascada
-desde la mejor solución de S2.
+Modo estructural ⇔ algún trazo con rol `Contour/Ridge/Hinge/Reference/Completion`. Si no: `AssignRequest` con `roles: None` = camino
+de hoy (`free_mask`, `keep_current`). `Reference` solo entra en el dominio DESPUÉS de que el usuario acepte su promoción; sin aceptar, queda fuera del cálculo.
+Con `MvReal` el reintento automático «desde cero» de `estado-plano` DESAPARECE y pasa a un botón explícito «Recalcular ignorando la asignación del archivo»
+(decisión del usuario; CAMBIA el comportamiento de `estado-plano` solo en patrones con `MvReal`; sin `MvReal` es el de hoy).
 
-### D5 — Presupuesto (cifras PROPUESTAS, a calibrar en el spike)
+### D4/D5 — Algoritmo
 
-| Plataforma | Rebanada | Total S1/S2 | Ejecución |
-|---|---|---|---|
-| Escritorio | 20 000 conflictos | 2 000 000 | tarea `AsyncComputeTaskPool`, bucle de `step` |
-| Web | 2 000 conflictos | 200 000 | sistema Bevy: UNA `step` por fotograma |
+1. **Tablas** (1 vértice por unidad: el lote 0 midió 25–30 ms wasm de tablas en el dragón, más de un fotograma [M]). Por vértice
+   (interior y borde), tuplas permitidas sobre sus pliegues según dominio. Grado efectivo con estado ternario > `MAX_TERNARY_DEGREE`
+   (10) → vértice `Unchecked` (sin restricción local; decide el global; se informa). Caché por huella de sectores.
+2. **SAT** (`assignment::sat`, + `unsat_core()`, que BatSat expone [V `interface.rs:144`]): selector por tupla permitida + soporte
+   (codificación del diseño previo, se conserva). Literal de activación por vértice como asunción → el núcleo localiza los vértices.
+3. **Global**: CP' = CP con `¬f` → `Flat`, contornos y `MvReal` fijados, resto plegado LIBRE → `MvAssignJob::new(cp', free)`.
+4. **Nogood** ante `Unsatisfiable(Constraint{conflict_faces})` (caras del convexificado [V]): `E` = pliegues de entrada (índice < n:
+   `convexify` añade al final [V]) que bordean una cara en conflicto o están en el camino dual más corto que las une; cláusula
+   `∨_{e∈E} f_e ≠ F_e` (+ `P` si `E` toca un contorno). **[S] sólido** porque la posición relativa de esas caras solo depende de los
+   pliegues de un camino que las une (el desarrollo cierra por Kawasaki) y `error_faces` solo recorre restricciones entre ellas.
+   Test de fuerza bruta lo verifica; si falla, `E` = pliegues de la componente (sólido, débil). `Component{faces}` → igual con sus caras.
+5. **Topes declarados**: `SAT_SLICE` conflictos por unidad (constante del job: el troceo NO cambia el resultado), `SAT_CONFLICT_CAP`,
+   `MAX_ROUNDS` y el `work_cap` de capas. Cifras provisionales (lote 0: ≤ 4,75 µs/conflicto wasm sintético [M]; real NO medido) que fija
+   el lote de calibración. Un mismo tope en escritorio y web (resultado idéntico en ambos).
 
-`Unsat` ⇒ `Infeasible` PROBADO. `Undef` al agotar ⇒ `BudgetExhausted` con lo mejor
-encontrado y la cota. El tipo lo distingue; el texto al usuario también. Medición
-obligatoria del spike: µs/conflicto del dragón en nativo release y en wasm; la rebanada
-web se fija para ≤ 16 ms.
+### D6 — Veredictos (`InterpretOutcome`, viajan como `AssignVerdict` ampliado; `PROTOCOL` 6→7)
 
-### D6 — Procedencia tramo → elemento y aplicar con deshacer
+| Veredicto | Cuándo | Localización |
+|---|---|---|
+| `Assigned{…, unfolded, rounds}` | global `Solved` | — |
+| `NotFlat{odd, kawasaki, unchecked}` | tabla vacía en algún vértice | vértice + motivo + residuo |
+| `LocallyUnsat{vertices}` | SAT `Unsat` con tablas no vacías | núcleo de asunciones |
+| `Unsatisfiable{faces, rounds}` | cláusula vacía tras nogoods | caras del último conflicto |
+| `TooExpensive{stage: Local\|Global\|Rounds, explored}` | tope agotado: NUNCA `Unsatisfiable` | componente/fase |
 
-`planar.rs` gana `planarize_traced` / `planarize_with_border_traced` → `(CreasePattern,
-Vec<Vec<usize>>)`: índices de segmento de entrada por crease, recogidos en
-`split_and_dedupe` (un tramo solapado tiene varios) y reasociados por clave cuantizada
-tras `apply_cuts`. **Rechazado**: emparejar por geometría en `editor-core` (reimplementa
-la tolerancia de `planarize`).
+Los tres primeros arrancan el job de propuestas. Reutiliza `Culprit`/`CulpritCause` y las marcas 2D de `mv_assign_ui` [V].
 
-`EditorDocument::apply_assignment(&TracedAssignment) -> ApplyOutcome`: un elemento cuyos
-tramos reciben la misma asignación cambia en sitio; si cambian a lo largo, se PARTE solo
-en esos puntos (el primer trozo conserva `id`, capa y grupo; `P2` de restricciones se
-remapea al último trozo; `Length` sobre un elemento partido se elimina y se cuenta en
-`ApplyOutcome`). Es UNA mutación ⇒ un `push_if_changed` en `EditorHistoryRes` ⇒ un Ctrl+Z
-(el historial es de snapshots, `client/src/history.rs`). La procedencia se valida contra
-`validation_hash`: si el documento cambió, el plan se descarta.
+### D7 — Propuestas
 
-### D7 — S4 transitorio
-
-`compute_build(cp, request, partial: Option<PartialFoldPlan>)`: si el plan casa con el CP
-(misma huella y nº de creases) marca `Flat` sus `CreaseId` antes de `validate_and_solve`.
-3D: `FoldModel.partial_flat` pinta SOLO esos tramos en gris (los `Flat` de triangulación
-siguen invisibles, `fold_model.rs:349`). 2D: `RejectionInfo { warning: true }` con un ítem
-por tramo en su punto medio (`RejectionInfo` solo localiza puntos; segmentos fuera de
-alcance). Antes de depender del camino rígido: test en `engine/tests/` — cuadrado con
-valle en x=½ y `Flat` en y=½; `bar_hinge_solve` debe llevar el diedro de cada `Flat` a
-|θ| ≤ 1e-6 en toda la trayectoria. Si falla: S4 fuerza `BuildRequest::Physics`
-(`Flat` = `HingeKind::Bending`, `physics.rs:411`).
-
-### D8 — S3 fusión condicionada
-
-`engine::vertex_merge::merge_nearby_vertices<T: Copy>(segs, tau, paso, filtro)` = la
-función actual con un filtro de candidatos; `pdf_import` la llama con filtro «todos» y
-`TOLERANCIA_VERTICES` (test de caracterización ANTES de extraer). En el editor: candidatos
-solo a ≤ τ de un vértice roto de S2. Topes: `τ ≤ 3,5e-3 × extensión` (1,2 u medidos /
-≈ 375 u de escala del dragón = 3,2e-3, deducida del barrido de `pdf_import.rs:1089`:
-0,6 u ↔ 1,6e-3); vértices movidos ≤ 10 % de los interiores (NO medido cuántos necesita
-34→24: lo mide la tarea). Se acepta solo si `UB_nuevo < lower_previo` (estricto y
-honesto con resultados no óptimos). UNA mutación, aviso con las posiciones movidas.
+- **Rejilla con ruido**: `grid_inference` actual usa 1e-6 [V `GRID_TOLERANCE`] y no ve la del dragón (0,05 celdas). Nueva
+  `infer_noisy_lattice` (subdivisión /1, /2, /3… la mínima que encaja) en `editor-core`.
+- **Ajuste**: se propone si mueve ≤ `SNAP_MAX_MOVE_CELLS` y BAJA los vértices con Kawasaki > tolerancia, sin crear impares ni degenerados.
+  **Punto de calibración**: esa constante ÚNICA + test `#[ignore] calibrar_ajuste_a_rejilla` sobre `ORIGAMI_FIXTURES` que imprime por CP
+  movimiento máximo, subdivisión y Kawasaki antes/después; criterio: cero propuestas en el corpus que ya pliega y la del dragón ofrecida.
+- **Completaciones**: candidatas = rayos desde los vértices defectuosos por las direcciones de la rejilla hasta el siguiente vértice o el
+  borde (2 niveles, como el arnés [M]); la promoción de la referencia entra como candidata SOLO para calcular la PROPUESTA; el cálculo de asignación la ve únicamente tras aceptarla. SAT con candidatas de coste y descenso por asunciones con
+  totalizador (del diseño previo) → conjunto MÍNIMO en número de tramos. Si hay ajuste, se calculan sobre la geometría ajustada VIRTUAL y
+  llevan `requires: snap` (la spec pide las tres a la vez).
+- **Aceptar**: `editor_core::proposals::apply_proposal` = UNA mutación → `push_if_changed` → un Ctrl+Z. Ningún camino aplica solo.
+  El conjunto se ata a `validation_hash`; al aceptar uno, el cliente re-ata el resto; cualquier otra edición lo descarta.
 
 ## Data Flow
 
 ```
-Usuario      client            editor-core           engine::assignment
-  │ importar ─▶ file_io ─▶ document_from_crease_pattern_with
-  │           avisos_de_asignacion (barato) ─▶ ofrece «Asignar M/V»
-  │ Asignar ─▶ AssignmentJob ─▶ to_crease_pattern_traced ─▶ tablas+CNF
-  │             │◀──────── step(rebanada) × N ─────────────▶ S1
-  │             ├ Assigned ─▶ apply_assignment ─▶ push_if_changed (1 Ctrl+Z)
-  │             └ Infeasible ─────────────────────────────▶ S2 (+S4 plan)
-  │ ◀ RejectionInfo{warning} (rotos por geometría / por M/V, cota)
-  │ Fundir ──▶ merge_near_defects ──────────────────────▶ S2 de nuevo
-  │             acepta si UB_nuevo < lower ─▶ push_if_changed | descarta + aviso
-  │ Enter ───▶ compute_build(cp, req, plan S4 si hash casa) ─▶ 3D con grises
+Usuario   client(mv_assign_ui)        editor-core                 figure-protocol / engine
+ │Calcular─▶ start ─▶ to_crease_pattern + roles(crease_elements·info)
+ │          ├ sin rol estructural ─▶ AssignRequest{roles:None} ─▶ MvAssignJob (hoy)
+ │          └ estructural ─────────▶ AssignRequest{roles} ─▶ AssignRun ─▶ InterpretJob
+ │   cada fotograma: step(1) ≤12 ms ◀────────── Tablas ─▶ SAT ─▶ MvAssignJob
+ │                                                  ▲ nogood ◀─ Unsatisfiable │
+ │          ◀ Assigned ─▶ apply_assignment (Flat→Unfolded, computed) ─▶ 1 Ctrl+Z
+ │          ◀ NotFlat/LocallyUnsat/Unsatisfiable ─▶ informe + ProposalJob(segmentos, rejilla)
+ │Aceptar p ─────────▶ apply_proposal ─▶ 1 Ctrl+Z   (luego, «Calcular» otra vez)
+ │Invertir todo ─────▶ invert_all ─▶ 1 Ctrl+Z
 ```
 
 ## File Changes
 
-| File | Action | Description |
-|------|--------|-------------|
-| `engine/Cargo.toml` | Modify | `batsat` (tras spike) |
-| `engine/src/assignment/{mod,table,encode,sat,search}.rs` | Create | API, tablas+caché, selector+totalizer, envoltorio BatSat (único archivo a cambiar en plan B), búsqueda por pasos |
-| `engine/src/flat_fold.rs` | Modify | `assignment_foldable` pub(crate) |
-| `engine/src/planar.rs` | Modify | variantes `_traced` |
-| `engine/src/vertex_merge.rs` | Create | fusión extraída |
-| `formats/src/pdf_import.rs` | Modify | llama a `vertex_merge` (idéntico) |
-| `editor-core/src/document.rs` | Modify | `to_crease_pattern_traced`, `apply_assignment`, partido |
-| `editor-core/src/assignment.rs` | Create | `merge_near_defects`, `ApplyOutcome` |
-| `client/src/assignment_task.rs` | Create | trabajo por pasos nativo/web |
-| `client/src/build_task.rs`, `fold_model.rs` | Modify | plan S4, gris |
-| `client/src/editor_ui.rs`, `file_io.rs` | Modify | acciones, informe, «calculando» |
+| Archivo | Acción | Qué |
+|---|---|---|
+| `engine/src/assignment/{role,domain,table,encode,job,nogood}.rs` | Crear | rol/dominio, tablas+caché, CNF, `InterpretJob`, nogoods |
+| `engine/src/assignment/sat.rs`, `spike.rs` | Modificar | `unsat_core`, cardinalidad; mediciones reorientadas al nuevo objetivo |
+| `engine/src/flat_fold.rs` | Modificar | `assignment_foldable` (copia de trabajo del usuario) + `border_assignment_foldable` |
+| `engine/src/planar.rs` | Modificar | `SegmentAssignment::Unfolded` → `Flat` |
+| `engine/src/proposals.rs` | Crear | ajuste, candidatas, selección mínima (`ProposalJob`) |
+| `figure-protocol/src/{assign,lib}.rs` | Modificar | `roles` permutados como `free` [V canon], veredictos nuevos, `PROTOCOL`=7 |
+| `editor-core/src/document.rs` | Modificar | `StrokeInfo`, `to_crease_pattern`, `validation_hash`, integridad, `set_unfolded`, `invert_all` |
+| `editor-core/src/{assign_apply,import,grid_inference}.rs`, `proposals.rs` (nuevo) | Modificar/Crear | `Flat`→`Unfolded`, roles al importar, rejilla con ruido, aplicar propuestas |
+| `formats/src/{pdf_import,conventions,importers,registry,svg,pdf}.rs` | Modificar/Crear | clasificar, gris→referencia, `roles`, notas, exportar `Unfolded` |
+| `client/src/{mv_assign_ui,file_io,editor_ui,editor_panels}.rs` | Modificar | enrutado, panel de propuestas, aviso único, ver roles, invertir todo |
 
 ## Interfaces / Contracts
 
 ```rust
-pub struct AssignOptions { pub tolerance: f64, pub slice_conflicts: u64, pub total_conflicts: u64 }
-pub enum Query { FoldAll, MinBrokenVertices, MaxFolded }
-pub struct AssignmentSearch { /* solver + estado */ }
-impl AssignmentSearch {
-    pub fn new(cp: &CreasePattern, q: Query, o: &AssignOptions) -> Result<Self, AssignError>;
-    pub fn step(&mut self) -> Progress; // Running | Done(AssignOutcome)
+// engine::assignment::role
+pub enum CreaseRole { MvReal, Free, Border, Ridge, Hinge, Contour { parity: u8 }, Reference, Completion }
+// editor_core::document
+pub struct StrokeInfo { pub role: CreaseRole, pub fold: FoldState, pub computed: bool } // Default = MvReal/Assigned/false
+pub enum FoldState { Assigned, Unassigned, Unfolded }
+// engine::assignment::job
+impl InterpretJob {
+    pub fn new(cp: &CreasePattern, roles: &[CreaseRole], p: InterpretParams) -> Self;
+    pub fn step(&mut self, max_units: u64) -> InterpretStatus; // resultado independiente del troceo
 }
-pub enum AssignOutcome {
-    Assigned { assignment: Vec<CreaseAssignment>, flips: usize },
-    Infeasible,
-    Broken { vertices: Vec<BrokenVertex>, upper: usize, lower: usize, optimal: bool },
-    Partial { flat: Vec<CreaseId>, optimal: bool },
-    BudgetExhausted { best: Option<Box<AssignOutcome>>, lower: usize },
-}
-pub struct BrokenVertex { pub vertex: VertexId, pub position: (f64, f64), pub cause: BrokenCause } // Geometry | Assignment | Unchecked
 ```
 
-## Testing Strategy
+## Testing Strategy (Strict TDD, `cargo test -p <crate>`)
 
-| Layer | What | Approach |
+| Capa | Qué | Cómo |
 |---|---|---|
-| Unit (engine) | tablas = oráculo | test cruzado: cada tupla permitida ⇒ `vertex_flat_foldable` Ok, prohibida ⇒ Err (Miura, waterbomb, estrellas proptest d≤8); d=2 colineal ⇒ {MM,VV} |
-| Unit (engine) | totalizer, caché por rotación, presupuesto | `Unsat` ≠ `Undef`; misma salida con caché on/off |
-| Integración (engine) | `Flat` en `bar_hinge` | D7, ANTES de S4 |
-| Unit (editor-core) | partido + undo | elemento con M|V se parte en 2; `Length` eliminado y contado |
-| Unit (formats) | extracción | caracterización de `curar_vertices_cercanos` antes/después |
-| Medición (`#[ignore]`) | dragón, Hu Tao, Bookman, GenericMan16 | ruta por `ORIGAMI_FIXTURES` (no están en el repo; licencia de terceros) |
+| engine unit | tablas interiores = `assignment_foldable`; borde = oráculo | predicado de borde contra `FlatLayerJob` en tiras (`strip` de `mv_assign_test.rs` [V]) y abanicos d≤6 (proptest) |
+| engine unit | nogood sólido | fuerza bruta en tiras y rejillas 3×3 con bisagras: ningún nogood excluye un conjunto que el global resuelve |
+| engine unit | topes y troceo | `TooExpensive`≠`Unsatisfiable`; mismo veredicto troceando a 1 y a ∞ |
+| engine integración | `interpret_assign_test.rs` | estructural sintético: crimp en franja de borde (el `TacoTortilla` del dragón en pequeño) → nogood → `Solved`; bisagra que debe quedar `Flat` |
+| engine propuestas | sintéticos | quitar un pliegue de un plisado → propone ESE; ruido ≤ umbral → ajuste; limpio → vacío |
+| engine física | `Flat` en `bar_hinge` rígido | diedro ≤ 1e-6 en toda la trayectoria antes de mostrar 3D con bisagras sin plegar [S] |
+| editor-core | `.origami` | ida y vuelta de `info`; JSON antiguo abre igual (`PartialEq`); `split_crease` conserva `info`; aceptar+Ctrl+Z = idéntico |
+| formats | import/export | PDF sintético con paleta Lang → roles; gris → `Reference`; sin texto para `AssignmentNotMountainValley`; FOLD `F` |
+| figure-protocol / client | contrato y UI | `roles` siguen la permutación canónica; una sola acción; aceptar = 1 entrada de historia |
+| No regresión | CI: Miura 3×3, waterbomb, tiras → `AssignReport` idéntico con `roles: None`/`MvReal`; el 3D se compara con TOLERANCIA, no bit a bit (la física no es portable entre plataformas). `#[ignore]` (`ORIGAMI_FIXTURES`, licencia de terceros): grulla, Bookman, GenericMan16 (misma asignación, 3D dentro de tolerancia, cero propuestas), Hu Tao (veredicto), dragón de punta a punta |
 
 ## Migration / Rollout
 
-No migration required: `.origami` y exportadores intactos. Orden: spike → S1 lectura → S1
-aplicar → S2 → test D7 → S4 → S3.
+Sin migración: `.origami` v1 abre igual y se sigue escribiendo v1 salvo que haya trazos `Unfolded` (entonces v2). Orden: rebase sobre `estado-plano` → L1 tablas+SAT (motor, solo lectura) → L2 `InterpretJob`
++ nogoods + protocolo 7 → L3 documento/`Unfolded`/exportar → L4 import con roles (REQUIERE `staging` con `estado-plano` dentro:
+`importers.rs`/`file_io.rs` solo están ahí [V]) → L5 cliente → L6 propuestas → L7 calibración. Revertir un lote deja el anterior estable.
 
-## Open Questions
+## Open Questions (a confirmar)
 
-- [ ] Las cifras 34/24 vienen del prototipo (OR-Tools: BLB CLÁSICO sin crimp, líneas
-  grises auxiliares como candidatas, fusión 0,08 por primer vecino). El oráculo del motor
-  es MÁS estricto y el editor no tiene líneas auxiliares: la cifra en Rust puede diferir;
-  se re-mide y se explica la diferencia, no se fuerza.
-- [ ] Con 1e-9 rad el validador en vivo seguirá marcando Kawasaki en vértices que el
-  asignador certificó a 0,1° (aviso, no veto, ADR-0009). ¿Unificar? Medir primero cuántos
-  vértices del dragón/Hu Tao tienen residuo en (1e-9, 0,1°].
-- [ ] BatSat: el spike debe confirmar asunciones, presupuesto de conflictos y polaridad.
+Resueltas por el usuario (2026-11-18) o aceptadas por defecto:
+
+- [x] `Unassigned` guarda el M/V leído como MARCADOR (CP idéntico al de hoy).
+- [x] `.origami` sube a versión 2 SOLO con algún trazo «sin plegar»; el lector antiguo avisa.
+- [x] Con `MvReal`, el «desde cero» automático pasa a botón «Recalcular ignorando la asignación del archivo».
+- [x] Ajuste a rejilla: UNA propuesta con todos los movimientos. Completaciones: mínimo en nº de tramos.
+- [x] Reimportar fuera de `.origami` da `Reference` (FOLD `F`, `.cp` auxiliar, SVG/PDF gris).
+- [x] `Referencia` solo entra en el cálculo tras aceptar su promoción (las specs ya coinciden).
+- [x] Edición manual de «sin plegar» y del rol: FUERA de este cambio (fase posterior).
+
+## Riesgos y dependencias a resolver antes/durante el lote 1-2
+
+- La medición de 0,8 s del dragón corrió SIN tope (`work_cap: None`) [V `dragon_capas_test.rs`]; con el tope por defecto (400) puede dar `TooExpensive`. PRIMERA medición obligatoria de la implementación (L2).
+- `assignment_foldable` (D4, tablas por vértice) existe SOLO en el cambio sin commitear del usuario en `engine/src/flat_fold.rs`; no está en ninguna rama. DEPENDENCIA a resolver antes de implementar L1: commitearlo o reimplementarlo.
