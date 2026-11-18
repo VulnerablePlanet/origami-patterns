@@ -2,6 +2,7 @@
 //! Solo pinta y anota lo pedido (`Intent`); no ejecuta nada.
 
 use super::*;
+use crate::editor_panels::{CLOSE_ICON, MORE_ACTIONS_ICON};
 use crate::keyboard::{grid_move, NavKey, Stop};
 use crate::projects_view::visible_range;
 use crate::toasts::ToastAction;
@@ -56,7 +57,7 @@ fn paint_notices(ui: &mut egui::Ui, state: &ProjectsScreenRes, out: &mut Vec<Int
                     out.push(Intent::Open(id));
                 }
             }
-            if ui.small_button("✕").on_hover_text("Cerrar este aviso").clicked() {
+            if ui.small_button(CLOSE_ICON).on_hover_text("Cerrar este aviso").clicked() {
                 out.push(Intent::DismissNotice(i));
             }
         });
@@ -466,7 +467,9 @@ fn paint_card(
         egui::vec2(28.0, 24.0),
     );
     ui.scope_builder(egui::UiBuilder::new().max_rect(menu_rect), |ui| {
-        ui.menu_button("⋯", |ui| card_menu(ui, card, out)).response.on_hover_text("Más acciones");
+        ui.menu_button(MORE_ACTIONS_ICON, |ui| card_menu(ui, card, out))
+            .response
+            .on_hover_text("Más acciones");
     });
     // Un proyecto dañado no se abre: su fila ofrece lo único que tiene sentido hacer.
     if card.damaged.is_some() {
@@ -646,7 +649,7 @@ fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Ve
                                 held.push(toast.id);
                             }
                         }
-                        if ui.small_button("✕").on_hover_text("Cerrar").clicked() {
+                        if ui.small_button(CLOSE_ICON).on_hover_text("Cerrar").clicked() {
                             out.push(Intent::DismissToast(toast.id));
                         }
                     });

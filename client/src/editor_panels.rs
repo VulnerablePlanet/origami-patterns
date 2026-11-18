@@ -57,6 +57,14 @@ enum LayerOp {
 const FLIP_H_ICON: &str = "↔";
 const FLIP_V_ICON: &str = "↕";
 const STATUS_DOT: &str = "⏺";
+/// «Más acciones» de las tarjetas del gestor de proyectos. Era «⋯» (U+22EF):
+/// solo lo trae Hack, la fuente MONOESPACIADA, y un botón se pinta con la
+/// proporcional (Ubuntu-Light → NotoEmoji → emoji-icon-font), así que el menú
+/// salía como un cuadro vacío. «…» (U+2026) sí está en Ubuntu-Light.
+pub(crate) const MORE_ACTIONS_ICON: &str = "…";
+/// Cerrar un aviso, un toast o quitar una selección. Era «✕» (U+2715), que no
+/// está en ninguna fuente de egui; «🗙» (U+1F5D9) es el que usa la propia egui.
+pub(crate) const CLOSE_ICON: &str = "🗙";
 
 /// Panel izquierdo + menú contextual + diálogo de violaciones.
 #[allow(clippy::too_many_arguments)]
@@ -1227,13 +1235,21 @@ mod icon_tests {
 
     /// GARANTIZA: cada icono de la interfaz tiene glifo en las fuentes que trae
     /// egui. Un carácter sin glifo no falla: se pinta como un cuadro vacío, y
-    /// nadie lo nota hasta que lo ve en pantalla. Medido con egui 0.33.3: ⇄, ⇅
-    /// y ● no lo tienen; ↔, ↕, ⏺, ↺ y ↻ sí.
+    /// nadie lo nota hasta que lo ve en pantalla. Medido con egui 0.33.3: ⇄, ⇅,
+    /// ●, ⋯ y ✕ no lo tienen; ↔, ↕, ⏺, ↺, ↻, … y 🗙 sí.
     #[test]
     fn every_ui_icon_has_a_glyph() {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            for icono in [FLIP_H_ICON, FLIP_V_ICON, STATUS_DOT, ROTATE_CCW_ICON, ROTATE_CW_ICON] {
+            for icono in [
+                FLIP_H_ICON,
+                FLIP_V_ICON,
+                STATUS_DOT,
+                ROTATE_CCW_ICON,
+                ROTATE_CW_ICON,
+                MORE_ACTIONS_ICON,
+                CLOSE_ICON,
+            ] {
                 for c in icono.chars() {
                     let tiene = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c));
                     assert!(tiene, "sin glifo en las fuentes de egui: {c} (U+{:04X})", c as u32);
