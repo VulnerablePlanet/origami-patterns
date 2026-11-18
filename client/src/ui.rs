@@ -252,7 +252,11 @@ fn fold_bar(
                         diagnosis.center_on_enter = true;
                         writer.write(UiActionMsg(UiAction::ToggleEditor));
                     }
-                    if ui.small_button("✕").on_hover_text("quitar la selección").clicked() {
+                    if ui
+                        .small_button(crate::editor_panels::CLOSE_ICON)
+                        .on_hover_text("quitar la selección")
+                        .clicked()
+                    {
                         diagnosis.focus = None;
                     }
                 }

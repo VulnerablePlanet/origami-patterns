@@ -360,6 +360,58 @@ pub fn angled_degree_two(cp: &CreasePattern) -> Vec<(f64, f64)> {
     out
 }
 
+/// Lo que la asignacion montana/valle de un patron planar dice de su plegabilidad.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MvDiagnosis {
+    /// Vertices interiores de grado PAR (solo pliegues montana/valle) que se evaluan.
+    pub even_evaluated: usize,
+    /// De ellos, los que incumplen Maekawa (|M-V| != 2).
+    pub maekawa_violations: usize,
+    /// Posiciones de los vertices interiores con numero IMPAR de pliegues M/V: no
+    /// pueden plegarse planos tal como estan dibujados.
+    pub odd_vertices: Vec<(f64, f64)>,
+}
+
+/// Mide si la asignacion montana/valle de un patron PLANARIZADO es creible.
+///
+/// Un patron con M/V de verdad incumple Maekawa casi nunca (hutao.png: 1 de 962
+/// vertices, 0,1 %). Uno cuyos colores marcan TIPOS de pliegue y no montana/
+/// valle (el dragon de Lang en PDF) hace que el importador invente la
+/// asignacion: 219 de 274 vertices (80 %). La distancia entre las dos cifras
+/// permite avisar sin falsos positivos. Contar solo `Mountain`/`Valley`: borde,
+/// auxiliar y corte no son pliegues que cierre Maekawa.
+pub fn mv_assignment_diagnosis(cp: &CreasePattern) -> MvDiagnosis {
+    let mut montanas = vec![0usize; cp.vertices.len()];
+    let mut valles = vec![0usize; cp.vertices.len()];
+    for c in &cp.creases {
+        let cuenta = match c.assignment {
+            CreaseAssignment::Mountain => &mut montanas,
+            CreaseAssignment::Valley => &mut valles,
+            _ => continue,
+        };
+        cuenta[c.v0] += 1;
+        cuenta[c.v1] += 1;
+    }
+    let mut d = MvDiagnosis { even_evaluated: 0, maekawa_violations: 0, odd_vertices: Vec::new() };
+    for v in cp.interior_vertices() {
+        let (m, va) = (montanas[v], valles[v]);
+        let grado = m + va;
+        if grado == 0 {
+            continue;
+        }
+        if grado % 2 == 1 {
+            let p = cp.vertices[v].position;
+            d.odd_vertices.push((p.x, p.y));
+        } else {
+            d.even_evaluated += 1;
+            if m.abs_diff(va) != 2 {
+                d.maekawa_violations += 1;
+            }
+        }
+    }
+    d
+}
+
 /// Un segmento ya clasificado: sus extremos en pixeles y su asignacion.
 type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
 
@@ -1632,6 +1684,84 @@ mod tests {
             faces: Vec::new(),
         };
         assert_eq!(angled_degree_two(&cp), vec![(0.0, 0.0)]);
+    }
+
+    fn cp_con(
+        vertices: Vec<(f64, f64, bool)>,
+        pliegues: Vec<(usize, usize, CreaseAssignment)>,
+    ) -> CreasePattern {
+        CreasePattern {
+            vertices: vertices
+                .into_iter()
+                .map(|(x, y, b)| Vertex { position: nalgebra::Point2::new(x, y), is_boundary: b })
+                .collect(),
+            creases: pliegues
+                .into_iter()
+                .map(|(v0, v1, assignment)| Crease { v0, v1, assignment, target_fold_angle: 0.0 })
+                .collect(),
+            faces: Vec::new(),
+        }
+    }
+
+    /// GARANTIZA que un cruce en X de dos rectas, cada una de UN solo color
+    /// (colores por tipo, no por montana/valle), incumple Maekawa: 2M+2V en vez
+    /// de 3+1. Y que un vertice 3M+1V lo cumple.
+    #[test]
+    fn mv_diagnosis_cuenta_los_incumplimientos_de_maekawa() {
+        use CreaseAssignment::{Mountain as M, Valley as V};
+        // Vertice 0: cruce en X, recta horizontal M y vertical V (2M+2V).
+        // Vertice 5: 3M+1V.
+        let cp = cp_con(
+            vec![
+                (0.0, 0.0, false),
+                (1.0, 0.0, true),
+                (-1.0, 0.0, true),
+                (0.0, 1.0, true),
+                (0.0, -1.0, true),
+                (10.0, 0.0, false),
+                (11.0, 0.0, true),
+                (9.0, 0.0, true),
+                (10.0, 1.0, true),
+                (10.0, -1.0, true),
+            ],
+            vec![
+                (0, 1, M),
+                (0, 2, M),
+                (0, 3, V),
+                (0, 4, V),
+                (5, 6, M),
+                (5, 7, M),
+                (5, 8, M),
+                (5, 9, V),
+            ],
+        );
+        let d = mv_assignment_diagnosis(&cp);
+        assert_eq!(d.even_evaluated, 2);
+        assert_eq!(d.maekawa_violations, 1);
+        assert!(d.odd_vertices.is_empty());
+    }
+
+    /// GARANTIZA que un vertice interior de grado 3 (una T) se reporta como
+    /// IMPAR con su posicion, y no cuenta entre los evaluados por Maekawa.
+    #[test]
+    fn mv_diagnosis_localiza_los_vertices_impares() {
+        use CreaseAssignment::{Border, Mountain as M, Valley as V};
+        let cp = cp_con(
+            vec![
+                (2.0, 3.0, false),
+                (3.0, 3.0, true),
+                (1.0, 3.0, true),
+                (2.0, 4.0, true),
+                (7.0, 7.0, false),
+                (8.0, 7.0, true),
+            ],
+            // El pliegue de borde del vertice 4 no cuenta: queda de grado 1 M/V
+            // (impar), y el 0 de grado 3 tambien.
+            vec![(0, 1, M), (0, 2, M), (0, 3, V), (4, 5, V), (4, 1, Border)],
+        );
+        let d = mv_assignment_diagnosis(&cp);
+        assert_eq!(d.even_evaluated, 0);
+        assert_eq!(d.odd_vertices, vec![(2.0, 3.0), (7.0, 7.0)]);
     }
 
     /// Carpeta de los patrones reales de la comunidad (los baja el usuario; no

@@ -106,6 +106,10 @@ pub enum SvgError {
     Xml(String),
     /// Ni una recta con color de la leyenda: no hay patron que importar.
     NoSegments,
+    /// Ni una recta, pero SI paths con curvas: es una imagen vectorizada
+    /// (potrace, «calcar mapa de bits»), cuyos pliegues son huecos entre
+    /// rellenos y no lineas.
+    TracedImage,
     /// No hay ninguna recta, pero SI `count` imagen(es) incrustada(s): el
     /// SVG es una foto envuelta en XML, no un patron vectorial.
     EmbeddedImageOnly {
@@ -120,6 +124,10 @@ impl std::fmt::Display for SvgError {
             SvgError::NoSegments => write!(
                 f,
                 "el SVG no tiene ninguna recta con color de la leyenda (montaña roja, valle azul, contorno negro)"
+            ),
+            SvgError::TracedImage => write!(
+                f,
+                "el SVG es una imagen vectorizada (rellenos con curvas, como los de potrace): no trae los pliegues como líneas; importa la imagen original (PNG) o un FOLD/.cp"
             ),
             SvgError::EmbeddedImageOnly { count } => write!(
                 f,
@@ -521,7 +529,13 @@ fn geometry_of(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Option<Vec<St
 
 /// Importa un SVG como `CreasePattern`. Ver los limites del modulo.
 pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| SvgError::Xml(e.to_string()))?;
+    // `allow_dtd`: el DOCTYPE estandar de SVG 1.0/1.1 lo escriben Illustrator,
+    // potrace y muchas herramientas, y sin esto se rechazaba el fichero entero.
+    // Es seguro: `roxmltree` no descarga DTD externos y conserva su defensa
+    // contra la expansion de entidades («billion laughs»).
+    let opciones = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(text, opciones)
+        .map_err(|e| SvgError::Xml(e.to_string()))?;
     let mut notes: Vec<SvgNote> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
     // Contadores de los avisos de CONTENIDO (ver `SvgContentNote`).
@@ -575,11 +589,13 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     }
 
     if segments.is_empty() {
-        // Sin rectas: si hay imagen, es una foto envuelta en XML y se dice.
+        // Sin rectas: si hay imagen, es una foto envuelta en XML y se dice; si
+        // hay curvas, es una imagen vectorizada (potrace).
         if images > 0 {
             return Err(SvgError::EmbeddedImageOnly { count: images });
         }
-        return Err(SvgError::NoSegments);
+        let curvas = notes.iter().any(|n| matches!(n, SvgNote::CurvedPath { .. }));
+        return Err(if curvas { SvgError::TracedImage } else { SvgError::NoSegments });
     }
     let mut content_notes = Vec::new();
     if images > 0 {
@@ -658,6 +674,39 @@ mod tests {
     /// de Impresion —montana solida y valle discontinuo, ambos negros— y al
     /// releerlo los pliegues son indistinguibles: entrarian todos como borde.
     /// El importador no puede adivinarlo, pero si puede DECIRLO.
+    /// GARANTIZA: un SVG con el DOCTYPE estandar de SVG 1.0/1.1 entra. Lo
+    /// escriben Illustrator, potrace y muchas otras herramientas, y `roxmltree`
+    /// rechaza por defecto cualquier DTD («XML with DTD detected»): el fichero
+    /// se perdia entero antes de mirar un solo trazo.
+    #[test]
+    fn un_svg_con_doctype_estandar_entra() {
+        let svg = r##"<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 20010904//EN"
+ "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd">
+<svg xmlns="http://www.w3.org/2000/svg">
+    <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+</svg>"##;
+        let out = parse(svg).expect("el DOCTYPE estandar de SVG no es motivo de rechazo");
+        assert_eq!(out.cp.creases.len(), 1);
+        assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain);
+    }
+
+    /// GARANTIZA: un SVG que es una imagen VECTORIZADA (potrace, «calcar mapa de
+    /// bits») se rechaza diciendo QUE ES. Sus pliegues no son lineas sino los
+    /// huecos entre rellenos con curvas; «no hay rectas con color de la leyenda»
+    /// era verdad, pero no le decia al usuario que importase el PNG original.
+    #[test]
+    fn un_svg_vectorizado_de_una_imagen_se_reconoce() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+<g fill="#000000" stroke="none">
+<path d="M80 4520 l0 -4430 4435 0 c-70 70 -126 131 -123 136 z"/>
+</g>
+</svg>"##;
+        let err = parse(svg).expect_err("no trae ni una recta");
+        assert_eq!(err, SvgError::TracedImage);
+        assert!(err.to_string().contains("PNG"), "dice que importar en su lugar: {err}");
+    }
+
     #[test]
     fn un_patron_todo_negro_se_avisa() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">

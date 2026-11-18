@@ -987,29 +987,78 @@ fn document_from_pattern_localizando(
         }
     }
 
+    // La asignacion montana/valle se juzga en TODOS los caminos (FOLD, .cp, SVG,
+    // PDF, PNG), no solo al localizar: un color por TIPO de pliegue la inventa.
+    if let Some(rebuilt) = rebuilt.as_ref() {
+        avisos.extend(avisos_de_asignacion(rebuilt));
+    }
+
     let note = (!avisos.is_empty()).then(|| avisos.join(" · "));
     Ok((doc, None, note, faltan))
+}
+
+/// Cuantos vertices evaluados hacen falta para juzgar la asignacion: con menos,
+/// una fraccion no dice nada (un solo vertice mal es el 100 %).
+const MIN_VERTICES_MAEKAWA: usize = 8;
+
+/// Fraccion de vertices que incumplen Maekawa por encima de la cual los colores
+/// no parecen montana/valle. MEDIDO: un patron con M/V de verdad (hutao.png)
+/// incumple 1 de 962 (0,1 %); el dragon de Lang en PDF, cuyos colores marcan
+/// TIPOS de pliegue, 219 de 274 (80 %). El 30 % queda lejos de ambos.
+const FRACCION_MAEKAWA_SOSPECHOSA: f64 = 0.30;
+
+/// Los avisos sobre la asignacion montana/valle de un patron planarizado:
+/// colores que no parecen M/V y vertices de grado impar. Solo avisan; no
+/// cambian ninguna asignacion.
+fn avisos_de_asignacion(rebuilt: &engine::cp::CreasePattern) -> Vec<String> {
+    let d = formats::raster_import::mv_assignment_diagnosis(rebuilt);
+    let mut out = Vec::new();
+    if d.even_evaluated >= MIN_VERTICES_MAEKAWA
+        && d.maekawa_violations as f64 / d.even_evaluated as f64 > FRACCION_MAEKAWA_SOSPECHOSA
+    {
+        out.push(format!(
+            "los colores de este archivo no parecen montaña/valle: {} de {} vértices incumplen \
+             Maekawa (en un patrón con montaña/valle de verdad casi ninguno lo hace); seguramente \
+             marcan TIPOS de pliegue y la asignación importada es una suposición: revísala antes \
+             de plegar",
+            d.maekawa_violations, d.even_evaluated
+        ));
+    }
+    if !d.odd_vertices.is_empty() {
+        out.push(format!(
+            "{} vértice(s) del dibujo tienen un número impar de pliegues: así dibujado no puede \
+             plegarse plano, en {}",
+            d.odd_vertices.len(),
+            lista_de_posiciones(&d.odd_vertices)
+        ));
+    }
+    out
 }
 
 /// Cuantas posiciones se escriben en el aviso de la barra de estado; el resto
 /// se localiza desde el dialogo.
 const POSICIONES_EN_EL_AVISO: usize = 6;
 
-/// El aviso de los vertices que bloquean el plegado: el texto de la barra de
-/// estado y el detalle localizable (un item por vertice, con su posicion).
-fn faltan_pliegues(posiciones: &[(f64, f64)]) -> (String, RejectionInfo) {
-    let n = posiciones.len();
+/// Las primeras posiciones como `(x, y)` separadas por comas, con «…» si hay mas.
+fn lista_de_posiciones(posiciones: &[(f64, f64)]) -> String {
     let mut lista: Vec<String> = posiciones
         .iter()
         .take(POSICIONES_EN_EL_AVISO)
         .map(|(x, y)| format!("({x:.1}, {y:.1})"))
         .collect();
-    if n > POSICIONES_EN_EL_AVISO {
+    if posiciones.len() > POSICIONES_EN_EL_AVISO {
         lista.push("…".to_string());
     }
+    lista.join(", ")
+}
+
+/// El aviso de los vertices que bloquean el plegado: el texto de la barra de
+/// estado y el detalle localizable (un item por vertice, con su posicion).
+fn faltan_pliegues(posiciones: &[(f64, f64)]) -> (String, RejectionInfo) {
+    let n = posiciones.len();
     let texto = format!(
         "Faltan pliegues: {n} vértice(s) con 2 pliegues en ángulo (bloquean el plegado) en {}",
-        lista.join(", ")
+        lista_de_posiciones(posiciones)
     );
     let items = posiciones
         .iter()
@@ -1897,6 +1946,121 @@ mod tests {
         let (texto, info) = faltan_pliegues(&pos);
         assert!(texto.contains("10 vértice(s)") && texto.ends_with('…'), "{texto}");
         assert_eq!(info.items.len(), 10);
+    }
+
+    /// Papel de 4x4 con rejilla de 5x5 puntos: las rectas verticales interiores
+    /// con `vertical` y las horizontales con `horizontal`. 9 cruces interiores.
+    fn rejilla_con_colores(
+        horizontal: engine::cp::CreaseAssignment,
+        vertical: engine::cp::CreaseAssignment,
+    ) -> engine::cp::CreasePattern {
+        use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+        let id = |i: usize, j: usize| j * 5 + i;
+        let vertices = (0..25)
+            .map(|k| {
+                let (i, j) = (k % 5, k / 5);
+                Vertex {
+                    position: nalgebra::Point2::new(i as f64, j as f64),
+                    is_boundary: i == 0 || i == 4 || j == 0 || j == 4,
+                }
+            })
+            .collect();
+        let mut creases = Vec::new();
+        for j in 0..5 {
+            for i in 0..4 {
+                let borde = j == 0 || j == 4;
+                let a = if borde { CreaseAssignment::Border } else { horizontal };
+                creases.push(Crease {
+                    v0: id(i, j),
+                    v1: id(i + 1, j),
+                    assignment: a,
+                    target_fold_angle: 0.0,
+                });
+            }
+        }
+        for i in 0..5 {
+            for j in 0..4 {
+                let borde = i == 0 || i == 4;
+                let a = if borde { CreaseAssignment::Border } else { vertical };
+                creases.push(Crease {
+                    v0: id(i, j),
+                    v1: id(i, j + 1),
+                    assignment: a,
+                    target_fold_angle: 0.0,
+                });
+            }
+        }
+        CreasePattern { vertices, creases, faces: Vec::new() }
+    }
+
+    /// GARANTIZA el aviso de colores que no son montana/valle: 9 de 9 cruces
+    /// 2M+2V (cada recta de un solo color) lo disparan, en TODOS los caminos
+    /// (sin pedir localizar).
+    #[test]
+    fn colores_de_tipo_avisan_de_maekawa() {
+        use engine::cp::CreaseAssignment::{Mountain, Valley};
+        let (_doc, _prefs, note, _info) = document_from_pattern_localizando(
+            &rejilla_con_colores(Mountain, Valley),
+            Vec::new(),
+            false,
+        )
+        .expect("importa");
+        let n = note.expect("debe avisar");
+        assert!(n.contains("9 de 9 vértices incumplen Maekawa"), "{n}");
+        assert!(n.contains("TIPOS de pliegue"), "{n}");
+        assert!(!n.contains("número impar"), "{n}");
+    }
+
+    /// GARANTIZA que un patron correcto (el de pocos vertices, bien asignado)
+    /// no dispara ninguno de los dos avisos: bajo 8 vertices evaluados no se
+    /// juzga, y ni un grado par ni uno impar dan aviso de impares.
+    #[test]
+    fn un_patron_correcto_no_avisa_de_asignacion() {
+        let (_doc, _prefs, note, _info) =
+            document_from_pattern_localizando(&patron_con_nudo_atascado(), Vec::new(), false)
+                .expect("importa");
+        assert_eq!(note, None);
+        let cp = patron_con_nudo_atascado();
+        assert!(avisos_de_asignacion(&cp).is_empty());
+    }
+
+    /// GARANTIZA el aviso de los vertices de grado impar, con su posicion.
+    #[test]
+    fn un_vertice_impar_avisa_con_su_posicion() {
+        use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+        let v = |x: f64, y: f64, b: bool| Vertex {
+            position: nalgebra::Point2::new(x, y),
+            is_boundary: b,
+        };
+        let c = |v0, v1, a| Crease { v0, v1, assignment: a, target_fold_angle: 0.0 };
+        let b = CreaseAssignment::Border;
+        let cp = CreasePattern {
+            vertices: vec![
+                v(0.0, 0.0, true),
+                v(4.0, 0.0, true),
+                v(4.0, 4.0, true),
+                v(0.0, 4.0, true),
+                v(0.0, 2.0, true),
+                v(2.0, 2.0, false),
+            ],
+            creases: vec![
+                c(0, 1, b),
+                c(1, 2, b),
+                c(2, 3, b),
+                c(3, 4, b),
+                c(4, 0, b),
+                c(4, 5, CreaseAssignment::Mountain),
+            ],
+            faces: Vec::new(),
+        };
+        let avisos = avisos_de_asignacion(&cp);
+        assert_eq!(avisos.len(), 1, "{avisos:?}");
+        assert!(
+            avisos[0].contains("1 vértice(s) del dibujo tienen un número impar")
+                && avisos[0].contains("(2.0, 2.0)"),
+            "{}",
+            avisos[0]
+        );
     }
 
     // -----------------------------------------------------------------------
