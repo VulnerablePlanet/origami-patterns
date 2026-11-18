@@ -28,6 +28,7 @@ use crate::editor_ui::{
 };
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
+use crate::import_alert::{ImportAlert, ImportAlertRes, ImportFailure};
 use editor_core::document::EditorDocument;
 use formats::style::ExportProfile;
 
@@ -207,10 +208,13 @@ mod platform {
     /// Varios archivos a la vez (importar a la pantalla de proyectos). Cada uno trae su
     /// nombre y sus bytes, o la causa de que no se pudiera leer.
     pub fn pick_files() -> Vec<(String, Result<Vec<u8>, String>)> {
-        let mut exts = vec!["origami"];
-        exts.extend(super::pattern_picker_exts());
+        let exts = super::all_picker_exts();
+        // Dos filtros: lo que se importa y «Todos los archivos». Sin el segundo, un
+        // archivo de un tipo que `detect` no conoce no se puede ni elegir, y así nunca
+        // se vería la alerta que explica por qué no se abre.
         let Some(paths) = rfd::FileDialog::new()
             .add_filter("proyectos, patrones y formatos reconocidos", &exts)
+            .add_filter(super::ALL_FILES_FILTER, &["*"])
             .pick_files()
         else {
             return Vec::new();
@@ -226,16 +230,46 @@ mod platform {
             .collect()
     }
 
+    ///
+    /// Devuelve el NOMBRE junto a los bytes: `detect` lo usa como pista (un `.orh`
+    /// binario sin firma, un `.cp` que no lo es). `all_files` añade el filtro «Todos
+    /// los archivos» aparte del de formatos soportados.
     pub fn open_bytes(
         filter_name: &str,
         exts: &[&str],
-        _sender: &std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    ) -> Result<Option<Vec<u8>>, String> {
-        let Some(path) = rfd::FileDialog::new().add_filter(filter_name, exts).pick_file() else {
+        all_files: bool,
+        _sender: &std::sync::mpsc::Sender<Result<super::OpenedFile, String>>,
+    ) -> Result<Option<super::OpenedFile>, String> {
+        let mut dialog = rfd::FileDialog::new().add_filter(filter_name, exts);
+        if all_files {
+            dialog = dialog.add_filter(super::ALL_FILES_FILTER, &["*"]);
+        }
+        let Some(path) = dialog.pick_file() else {
             return Ok(None);
         };
-        std::fs::read(&path).map(Some).map_err(|e| e.to_string())
+        let name = super::file_name_of(&path.to_string_lossy());
+        std::fs::read(&path)
+            .map(|bytes| Some(super::OpenedFile { name, bytes }))
+            .map_err(|e| e.to_string())
     }
+}
+
+/// El nombre del segundo filtro de los selectores nativos.
+#[cfg(not(target_arch = "wasm32"))]
+const ALL_FILES_FILTER: &str = "Todos los archivos";
+
+/// Un archivo elegido en el selector: su nombre (pista para `detect`) y sus bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OpenedFile {
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// El nombre de un archivo a partir de su ruta (admite `\` de Windows y `/`). El
+/// navegador ya da el nombre suelto (`File::name`): solo lo usa el selector nativo.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(crate) fn file_name_of(path: &str) -> String {
+    path.rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -312,11 +346,16 @@ mod platform {
     /// acotada: si se soltaran al salir de la funcion, el DOM llamaria a un
     /// puntero muerto cuando el usuario elija el fichero. El coste es un
     /// puñado de bytes por importacion, frente a un fallo seguro.
+    ///
+    /// El navegador no tiene dos filtros: `accept` lleva lo soportado y lo
+    /// reconocible juntos (`all_files` no cambia nada aquí), y el nombre del archivo
+    /// viaja con los bytes para que `detect` lo use de pista.
     pub fn open_bytes(
         _filter_name: &str,
         exts: &[&str],
-        sender: &std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    ) -> Result<Option<Vec<u8>>, String> {
+        _all_files: bool,
+        sender: &std::sync::mpsc::Sender<Result<super::OpenedFile, String>>,
+    ) -> Result<Option<super::OpenedFile>, String> {
         use wasm_bindgen::closure::Closure;
         use wasm_bindgen::JsCast;
 
@@ -336,6 +375,7 @@ mod platform {
         let canal = sender.clone();
         let al_elegir = Closure::<dyn FnMut()>::new(move || {
             let Some(fichero) = entrada.files().and_then(|f| f.get(0)) else { return };
+            let nombre = fichero.name();
             let Ok(lector) = web_sys::FileReader::new() else {
                 let _ = canal.send(Err("el navegador no da FileReader".to_string()));
                 return;
@@ -345,7 +385,8 @@ mod platform {
             let al_cargar = Closure::<dyn FnMut()>::new(move || match leido.result() {
                 Ok(buffer) => {
                     let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-                    let _ = canal_lectura.send(Ok(bytes));
+                    let _ =
+                        canal_lectura.send(Ok(super::OpenedFile { name: nombre.clone(), bytes }));
                 }
                 Err(_) => {
                     let _ = canal_lectura.send(Err("lectura fallida".to_string()));
@@ -444,6 +485,7 @@ pub fn handle_file_actions(
     mut transition: ResMut<ViewTransitionRes>,
     mut confirm: ResMut<NewProjectConfirmRes>,
     mut project: Option<ResMut<crate::project_session::ProjectSessionRes>>,
+    mut alerts: ResMut<ImportAlertRes>,
 ) {
     let Some(act) = action.0.take() else {
         return;
@@ -595,8 +637,9 @@ pub fn handle_file_actions(
             // El navegador necesita saber QUE se estaba abriendo: sus bytes
             // llegan sueltos por el canal, en otra vuelta del bucle.
             pick.kind = kind;
-            match platform::open_bytes(filter_name, exts, &pick.sender) {
-                Ok(Some(bytes)) => match parse_incoming_bytes_localizando(&bytes, kind) {
+            let todos = kind == IncomingKind::Pattern;
+            match platform::open_bytes(filter_name, exts, todos, &pick.sender) {
+                Ok(Some(file)) => match import_picked(&file, kind) {
                     Ok((doc, prefs, note, faltan)) => {
                         // El dialogo de violaciones lista los vertices con su
                         // posicion; un import SIN problema limpia el del
@@ -616,7 +659,7 @@ pub fn handle_file_actions(
                         enter_pattern_editor(&mut stage, &mut transition);
                         done(&mut status, &loaded_message(note));
                     }
-                    Err(e) => done(&mut status, &e),
+                    Err(e) => route_failure(e, &mut status, &mut alerts),
                 },
                 // Cancelado (nativo) o selector ya abierto (navegador, cuyos
                 // bytes llegaran por el canal a `poll_picked_file`): en ninguno
@@ -687,38 +730,45 @@ pub fn export_dialog(
         };
 }
 
-/// Extensiones que ofrecen los selectores de archivo de un patrón: las cinco que
-/// se importan Y las que `detect` sabe reconocer. Sin las segundas el usuario no
-/// podría elegir un `.opx` o un `.jpg` y nunca vería la alerta de «no soportado».
+/// El registro de importadores. En producción es el de `formats`; las pruebas pueden
+/// sustituirlo para demostrar que un formato nuevo entra por TODOS los caminos sin tocar
+/// este archivo.
+fn registry() -> formats::registry::Registry {
+    #[cfg(test)]
+    if let Some(r) = REGISTRY_OVERRIDE.with(std::cell::Cell::get) {
+        return r;
+    }
+    formats::registry::REGISTRY
+}
+
+#[cfg(test)]
+thread_local! {
+    static REGISTRY_OVERRIDE: std::cell::Cell<Option<formats::registry::Registry>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Extensiones que ofrecen los selectores de archivo de un patrón: las que se importan Y
+/// las que `detect` sabe reconocer. Salen del registro: un formato nuevo aparece solo.
+/// Sin las segundas el usuario no podría elegir un `.opx` o un `.jpg` y nunca vería la
+/// alerta de «no soportado».
 pub(crate) fn pattern_picker_exts() -> Vec<&'static str> {
-    formats::detect::PATTERN_EXTENSIONS
-        .iter()
-        .chain(formats::detect::DETECTABLE_EXTENSIONS.iter())
-        .copied()
-        .collect()
+    registry().picker_extensions()
 }
 
-/// La alerta de un tipo RECONOCIDO que no se importa: qué es, por qué y qué
-/// hacer. Es el texto de la barra de estado, del aviso único de la lista de
-/// proyectos y del error del pegado: un solo formato para todos los caminos.
-fn unsupported_alert(u: &formats::detect::Unsupported) -> String {
-    format!("«{}» no está soportado: {}. {}", u.kind.label(), u.reason, u.suggestion)
+/// Lo que ofrece un selector que acepta TODO (la lista de proyectos y el navegador): el
+/// proyecto, los patrones y lo reconocible.
+pub(crate) fn all_picker_exts() -> Vec<&'static str> {
+    registry().all_picker_extensions()
 }
 
-/// Lo que no se reconoce. Misma forma que [`unsupported_alert`] pero sin
-/// afirmar que sea un diagrama conocido.
-fn unknown_alert(u: &formats::detect::Unknown) -> String {
-    format!("{}: {}. {}", u.kind.label(), u.reason, u.suggestion)
-}
-
-/// El error de un importador soportado: si es un veto de CONTENIDO (modelo
-/// plegado, SVG solo imagen, PDF sin vectores, PNG sin rejilla) sale como alerta
-/// tipada; una malformación sigue siendo su error de siempre.
-fn import_error<E: std::fmt::Display>(
-    e: &E,
-    veto: impl Fn(&E) -> Option<formats::detect::Unsupported>,
-) -> String {
-    veto(e).map_or_else(|| e.to_string(), |u| unsupported_alert(&u))
+/// Lleva un fallo a donde el usuario lo ve: una ALERTA abre el diálogo modal (y deja
+/// el motivo también en la barra de estado, que sigue ahí al cerrarlo); una
+/// malformación va solo a la barra.
+fn route_failure(failure: ImportFailure, status: &mut FileStatusRes, alerts: &mut ImportAlertRes) {
+    status.0 = Some(failure.to_string());
+    if let ImportFailure::Alert(alert) = failure {
+        alerts.show(vec![*alert]);
+    }
 }
 
 /// Mensaje de estado tras cargar un documento (Decisión 5.1 del diseño): una
@@ -736,156 +786,21 @@ fn loaded_message(note: Option<String>) -> String {
     }
 }
 
-/// Parsea texto entrante como proyecto o patrón (FOLD/`.cp`, decidido por
-/// [`sniff_format`] — Decisión 6 del diseño) y lo deja como documento. El
-/// segundo elemento es las preferencias de vista del proyecto (`None` para
-/// un patrón, que no las declara); el tercero, un aviso para la barra de
-/// estado (Decisión 5.1) — `None` cuando no hay nada que decir.
+/// Importa un archivo elegido en un selector (con su nombre como pista) y le pone el
+/// nombre a la alerta, si la hay.
+fn import_picked(file: &OpenedFile, kind: IncomingKind) -> Result<Importado, ImportFailure> {
+    import_bytes_con_nombre(&file.bytes, kind, Some(&file.name))
+        .map_err(|f| f.with_file(&file.name))
+}
+
+/// Lo mismo que el camino de verdad, para las pruebas que solo miran el documento y el
+/// aviso, con el error ya en texto.
+#[cfg(test)]
 fn parse_incoming(
     text: &str,
     kind: IncomingKind,
 ) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
-    match kind {
-        IncomingKind::Project => {
-            let file = formats::project::load_project(text).map_err(|e| e.to_string())?;
-            Ok((file.document, file.view, None))
-        }
-        IncomingKind::Pattern => {
-            // TODOS los avisos del import llegan a la barra de estado, no
-            // solo el del papel. Las specs que los crearon se titulan «sin
-            // rejilla es un resultado OBSERVABLE» y «se reporta, NUNCA es
-            // silencioso»: una nota emitida y descartada aquí es silencio
-            // para quien importa, que es de quien hablan esas specs. Sin
-            // esto, un patrón a 22.5° abre sin rejilla (ADR-0006) y el
-            // usuario concluye que la rejilla está rota.
-            let mut avisos: Vec<String> = Vec::new();
-
-            use formats::detect::{detect, Detected, FormatKind, UnknownKind};
-            // El CONTENIDO decide (sin nombre: pegar no tiene). Lo reconocido
-            // pero no soportado se avisa aquí, antes de elegir importador.
-            let formato = match detect(text.as_bytes(), None) {
-                Detected::Supported(f) => Some(f),
-                Detected::Unsupported(u) => return Err(unsupported_alert(&u)),
-                Detected::Unknown(u) if u.kind != UnknownKind::Text => {
-                    return Err(unknown_alert(&u));
-                }
-                // Texto sin forma conocida: se intenta como `.cp` (su parser
-                // es tolerante línea a línea) y solo si no hay NI UN pliegue
-                // se alerta. Pendiente (F3): «Abrir igualmente» como acción.
-                Detected::Unknown(_) => None,
-            };
-
-            let cp = match formato {
-                Some(FormatKind::Fold) => {
-                    let out = formats::fold::from_fold(text)
-                        .map_err(|e| import_error(&e, formats::detect::unsupported_from_fold))?;
-                    for n in &out.notes {
-                        if let editor_core::import::ImportNote::DeclaredUnit(u) = n {
-                            // La unidad NO reescala nada (Front C): el
-                            // documento no tiene tamaño físico y el PDF
-                            // declara el IMPRESO. Se dice y decide el usuario.
-                            avisos.push(format!("unidad declarada «{u}»: no se reescala"));
-                        }
-                    }
-                    out.cp
-                }
-                // Sin forma reconocible (ni `{` ni un primer token entero
-                // pequeño): se intenta como `.cp` de todos modos — su
-                // parser es tolerante LÍNEA A LÍNEA (spec `pattern-import`)
-                // y reportará cada una rota, en vez de rechazar el fichero
-                // entero por un olfateo dudoso.
-                Some(FormatKind::Svg) => {
-                    let out = formats::svg_import::parse(text)
-                        .map_err(|e| import_error(&e, formats::detect::unsupported_from_svg))?;
-                    for n in &out.notes {
-                        avisos.push(match n {
-                            formats::svg_import::SvgNote::CurvedPath { command } => format!(
-                                "un path con curvas (comando {command}) se descarto entero: el motor no pliega curvas"
-                            ),
-                            formats::svg_import::SvgNote::UnknownStroke { color } => {
-                                format!("trazos de color no reconocido ignorados ({color})")
-                            }
-                            formats::svg_import::SvgNote::UnsupportedStroke { color } => {
-                                format!("trazos fuera de alcance ignorados ({color}): cortes y pliegues libres")
-                            }
-                            formats::svg_import::SvgNote::UnsupportedTransform { name } => {
-                                format!("transformacion no soportada ({name}): la geometria puede entrar desplazada")
-                            }
-                            formats::svg_import::SvgNote::DashConvention => {
-                                "el patron distingue por GUION: los trazos negros continuos se han leido como borde, revisa si alguno era montana".to_string()
-                            }
-                            formats::svg_import::SvgNote::AllBlack => {
-                                "todo el patron viene en negro: no se distinguen montanas de valles (perfil de Impresion)".to_string()
-                            }
-                        });
-                    }
-                    out.cp
-                }
-                // PNG y PDF son binarios: `detect` no los da sobre texto UTF-8
-                // que no empiece por su firma, y si llegaran aquí no tendrían
-                // importador de texto.
-                Some(FormatKind::Png | FormatKind::Pdf) => {
-                    return Err("el contenido no es un PNG ni un PDF válido".to_string());
-                }
-                Some(FormatKind::Cp) | None => {
-                    let out = formats::cp::parse(text);
-                    if formato.is_none() && out.cp.creases.is_empty() {
-                        let u = formats::detect::Unknown {
-                            kind: UnknownKind::Text,
-                            reason:
-                                "no es FOLD, SVG ni .cp: ninguna línea tiene la forma de un pliegue"
-                                    .to_string(),
-                            suggestion:
-                                "exporta el patrón desde su programa como FOLD, .cp, SVG, PNG o PDF"
-                                    .to_string(),
-                        };
-                        return Err(unknown_alert(&u));
-                    }
-                    if formato.is_none() {
-                        avisos.push(
-                            "el texto no tiene forma de .cp reconocible: se ha abierto como .cp, revisa el resultado"
-                                .to_string(),
-                        );
-                    }
-                    let rotas = out
-                        .notes
-                        .iter()
-                        .filter(|n| matches!(n, formats::cp::CpNote::MalformedLine { .. }))
-                        .count();
-                    let modelo = out
-                        .notes
-                        .iter()
-                        .filter(|n| matches!(n, formats::cp::CpNote::UnsupportedCutModel { .. }))
-                        .count();
-                    if rotas > 0 {
-                        avisos.push(format!("{rotas} línea(s) descartada(s) por malformadas"));
-                    }
-                    if modelo > 0 {
-                        avisos.push(format!(
-                            "{modelo} corte(s) del modelo plegado (código 9) ignorado(s)"
-                        ));
-                    }
-                    out.cp
-                }
-            };
-
-            document_from_pattern(&cp, avisos)
-        }
-    }
-}
-
-/// De un `CreasePattern` recien parseado al DOCUMENTO editable, con sus avisos.
-///
-/// Lo comparten los TRES caminos de patron —FOLD, `.cp` y PNG— porque lo que
-/// viene despues del parseo es identico: papel por caja envolvente, rejilla
-/// inferida y avisos a la barra de estado. Duplicarlo seria garantizar que un
-/// dia diverjan.
-fn document_from_pattern(
-    cp: &engine::cp::CreasePattern,
-    avisos: Vec<String>,
-) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
-    let (doc, prefs, note, _) = document_from_pattern_localizando(cp, avisos, false)?;
-    Ok((doc, prefs, note))
+    parse_incoming_bytes(text.as_bytes(), kind)
 }
 
 /// Un documento importado, sus preferencias de vista, el aviso de la barra de
@@ -893,7 +808,9 @@ fn document_from_pattern(
 type Importado =
     (EditorDocument, Option<formats::project::ViewPrefs>, Option<String>, Option<RejectionInfo>);
 
-/// Lo mismo que [`document_from_pattern`], y si `localizar` es cierto, ademas
+/// De un `CreasePattern` recien parseado al DOCUMENTO editable, con sus avisos (papel
+/// por caja envolvente, rejilla inferida): lo comparten TODOS los caminos de patron. Y
+/// si `localizar` es cierto, ademas
 /// busca en el patron YA PLANARIZADO los vertices interiores con dos pliegues
 /// en angulo (0 GDL: bloquean el plegado) y los devuelve como un
 /// [`RejectionInfo`] con su POSICION DE PAPEL, listo para el dialogo del
@@ -1130,13 +1047,13 @@ pub(crate) struct PatternImport {
 }
 
 /// Decide qué es un archivo entrante y, si es un patrón, lo convierte. Reutiliza el
-/// camino de import del editor (`parse_incoming_bytes_localizando`: firma binaria primero, luego
-/// olfateo del CONTENIDO), así que los avisos de «no soportado» son los de siempre.
+/// camino de import del editor (`import_bytes_con_nombre`: `detect` por el CONTENIDO,
+/// con el nombre solo de pista), así que los avisos de «no soportado» son los de siempre.
 ///
 /// Un `.origami` se reconoce por la extensión y también por el contenido (un
-/// proyecto renombrado sigue siendo un proyecto). Lo que falla devuelve la causa en
-/// español y NO crea nada.
-pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, String> {
+/// proyecto renombrado sigue siendo un proyecto). Lo que falla devuelve la causa y NO
+/// crea nada; si es una alerta lleva el nombre del archivo.
+pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, ImportFailure> {
     let is_origami_name =
         name.rsplit_once('.').is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("origami"));
     let is_project_content =
@@ -1147,140 +1064,69 @@ pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, St
     // El camino que localiza: el aviso de los pliegues que faltan va en la nota, que es
     // lo que la pantalla de proyectos muestra (aqui no hay lienzo que enfocar).
     let (document, view, note, _faltan) =
-        parse_incoming_bytes_con_nombre(bytes, IncomingKind::Pattern, Some(name))?;
+        import_bytes_con_nombre(bytes, IncomingKind::Pattern, Some(name))
+            .map_err(|f| f.with_file(name))?;
     Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note })))
 }
 
-/// La VIA BINARIA del import. Un PNG no es texto, asi que el archivo se lee
-/// siempre como BYTES y aqui se decide con `formats::detect`: firma de PDF o PNG
-/// a su importador, un tipo reconocido pero no soportado (o desconocido
-/// binario/vacio) a su ALERTA, y el texto sigue por el despacho de contenido.
-///
-/// El orden importa: primero la firma binaria y luego el texto, y `detect` lo
-/// garantiza (sus firmas van antes que cualquier mirada al texto).
+/// El camino de las pruebas: sin nombre, sin los vertices localizables y con el error
+/// en texto.
 #[cfg(test)]
 fn parse_incoming_bytes(
     bytes: &[u8],
     kind: IncomingKind,
 ) -> Result<(EditorDocument, Option<formats::project::ViewPrefs>, Option<String>), String> {
-    let (doc, prefs, note, _) = parse_incoming_bytes_localizando(bytes, kind)?;
+    let (doc, prefs, note, _) =
+        import_bytes_con_nombre(bytes, kind, None).map_err(|f| f.to_string())?;
     Ok((doc, prefs, note))
 }
 
-/// [`parse_incoming_bytes`] con el cuarto elemento: los vertices que bloquean
-/// el plegado, localizables en el lienzo (hoy solo el import de PNG los da).
-fn parse_incoming_bytes_localizando(bytes: &[u8], kind: IncomingKind) -> Result<Importado, String> {
-    parse_incoming_bytes_con_nombre(bytes, kind, None)
+/// Una alerta del registro (tipo no soportado, vetado o no reconocido) o una malformación,
+/// en el tipo del cliente. Los bytes solo sirven para «Abrir igualmente como .cp» de un
+/// texto no reconocido.
+fn failure(e: formats::registry::ImportError, bytes: &[u8]) -> ImportFailure {
+    use formats::registry::ImportError;
+    match e {
+        ImportError::Unsupported(u) => {
+            ImportFailure::Alert(Box::new(ImportAlert::from_unsupported(&u)))
+        }
+        ImportError::Unknown(u) => {
+            ImportFailure::Alert(Box::new(ImportAlert::from_unknown(&u, bytes)))
+        }
+        ImportError::Malformed(m) => ImportFailure::Error(m),
+    }
 }
 
-/// [`parse_incoming_bytes_localizando`] con el NOMBRE del archivo cuando se
-/// tiene: solo REFINA a `detect` (un `.orh` binario sin firma, un `.cp` que no lo
-/// es); el contenido manda siempre.
-fn parse_incoming_bytes_con_nombre(
+/// El import de un archivo: UNA llamada al registro para el diálogo, el selector del
+/// navegador, el pegado y (por `plan_incoming`) la lista y el arrastre. `detect` decide por
+/// el CONTENIDO —el nombre solo refina—; un tipo no soportado, vetado o no reconocido sale
+/// como ALERTA, y una malformación como error. Qué formatos hay, cómo se importa cada uno y
+/// cómo dice sus avisos es cosa del registro de `formats`: aquí no hay un `match` por
+/// formato.
+///
+/// El cuarto elemento son los vertices que bloquean el plegado, localizables en el
+/// lienzo (hoy solo el import de PNG los da).
+fn import_bytes_con_nombre(
     bytes: &[u8],
     kind: IncomingKind,
     name: Option<&str>,
-) -> Result<Importado, String> {
-    use formats::detect::{detect, Detected, FormatKind, UnknownKind};
-    // Un proyecto (`.origami`) no es un patron: su camino no pasa por `detect`.
-    let formato = if kind == IncomingKind::Pattern {
-        match detect(bytes, name) {
-            Detected::Supported(f) => Some(f),
-            Detected::Unsupported(u) => return Err(unsupported_alert(&u)),
-            Detected::Unknown(u) if u.kind != UnknownKind::Text => {
-                return Err(unknown_alert(&u));
-            }
-            Detected::Unknown(_) => None,
+) -> Result<Importado, ImportFailure> {
+    use formats::registry::{ImportOutcome, Scope};
+    let scope = if kind == IncomingKind::Project { Scope::Project } else { Scope::Pattern };
+    match registry().import(bytes, name, scope).map_err(|e| failure(e, bytes))? {
+        ImportOutcome::Pattern(p) => {
+            Ok(document_from_pattern_localizando(&p.cp, p.warnings, p.locate_blocking)?)
         }
-    } else {
-        None
-    };
-    if formato == Some(FormatKind::Pdf) {
-        let out = formats::pdf_import::parse_pdf(bytes)
-            .map_err(|e| import_error(&e, formats::detect::unsupported_from_pdf))?;
-        let avisos = out
-            .notes
-            .iter()
-            .map(|n| match n {
-                formats::pdf_import::PdfNote::CurvedPath => {
-                    "un trazo con curvas se descarto entero: el motor no pliega curvas".to_string()
-                }
-                formats::pdf_import::PdfNote::PrunedAnnotation { count } => format!(
-                    "{count} trazo(s) sueltos ignorados (firma, pie o anotacion, no son papel)"
-                ),
-                formats::pdf_import::PdfNote::BorderIgnored { count } => format!(
-                    "{count} trazo(s) negros cerrados ignorados: no envuelven al patron (un sello o un logotipo)"
-                ),
-                formats::pdf_import::PdfNote::SolidBlackAsMountain { count } => format!(
-                    "{count} trazo(s) negros continuos del interior leidos como MONTANA (el fichero distingue por guion); revisalos"
-                ),
-                formats::pdf_import::PdfNote::DashConvention => {
-                    "el patron distingue por GUION: los trazos negros continuos se han leido como borde, revisa si alguno era montana".to_string()
-                }
-                formats::pdf_import::PdfNote::HealedGaps { count } => format!(
-                    "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
-                ),
-                formats::pdf_import::PdfNote::AuxiliaryIgnored { count } => format!(
-                    "{count} trazo(s) GRISES ignorados: son lineas de construccion, no pliegues"
-                ),
-                formats::pdf_import::PdfNote::WeldedTJunction { count } => format!(
-                    "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
-                ),
-                formats::pdf_import::PdfNote::MergedNearbyVertices { count, longest } => format!(
-                    "{count} vertice(s) fundidos con otro que tenian a un pelo (el mayor se movio {longest:.3}): eran el mismo punto dibujado dos veces"
-                ),
-                formats::pdf_import::PdfNote::SplitAtNearbyVertex { count, longest } => format!(
-                    "{count} trazo(s) partidos en un vertice que caia a un pelo sin tocarlos (el mayor se movio {longest:.3}): ahora comparten vertice de verdad"
-                ),
-                formats::pdf_import::PdfNote::AuxiliaryAtBlockingVertex { positions } => {
-                    let donde = positions
-                        .iter()
-                        .take(3)
-                        .map(|(x, y)| format!("({x:.1}, {y:.1})"))
-                        .collect::<Vec<_>>()
-                        .join(", ");
-                    let mas = positions.len().saturating_sub(3);
-                    format!(
-                        "{} linea(s) GRISES de construccion parten de un vertice que BLOQUEA el plegado, en {donde}{}: no se han convertido en pliegue; si el autor queria uno ahi, dibujalo tu",
-                        positions.len(),
-                        if mas > 0 { format!(" y {mas} mas") } else { String::new() }
-                    )
-                }
-                formats::pdf_import::PdfNote::TrimmedOvershoot { count, longest } => format!(
-                    "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
-                ),
-            })
-            .collect();
-        return document_from_pattern_localizando(&out.cp, avisos, false);
+        ImportOutcome::Project(file) => Ok((file.document, file.view, None, None)),
     }
-    if formato == Some(FormatKind::Png) {
-        let out = formats::raster_import::parse_png(bytes)
-            .map_err(|e| import_error(&e, formats::detect::unsupported_from_raster))?;
-        let avisos = out
-            .notes
-            .iter()
-            .filter_map(|n| match n {
-                formats::raster_import::RasterNote::PitchTooFine { pitch } => Some(format!(
-                    "la rejilla detectada es muy fina ({pitch:.1} px por celda): la lectura de colores puede fallar"
-                )),
-                formats::raster_import::RasterNote::PartlyRecognized { coverage } => Some(format!(
-                    "se reconocio el {:.0} % del dibujo: las lineas que no siguen la rejilla (ni rectas ni con una pendiente pequena) no se importaron; revisa el patron",
-                    coverage * 100.0
-                )),
-                formats::raster_import::RasterNote::NoFolds => Some(
-                    "no se reconocio ninguna montana ni valle: si el patron viene en blanco y negro, el color no los distingue".to_string()
-                ),
-                // Su texto y su localizacion los da `faltan_pliegues`, medidos
-                // sobre el documento ya importado (coordenadas de papel).
-                formats::raster_import::RasterNote::AngledDegreeTwo { .. } => None,
-            })
-            .collect();
-        return document_from_pattern_localizando(&out.cp, avisos, true);
-    }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| "el archivo no es texto ni un PNG reconocible".to_string())?;
-    let (doc, prefs, note) = parse_incoming(text, kind)?;
-    Ok((doc, prefs, note, None))
+}
+
+/// «Abrir igualmente como .cp»: el usuario sabe que un texto no reconocido ES un `.cp`
+/// y lo abre bajo su criterio. El registro avisa de que se revise el resultado, y si no
+/// hay NI UN pliegue lo dice (no se abre un documento vacío).
+fn import_forced_cp(bytes: &[u8]) -> Result<Importado, ImportFailure> {
+    let p = registry().import_as_cp(bytes).map_err(|e| failure(e, bytes))?;
+    Ok(document_from_pattern_localizando(&p.cp, p.warnings, false)?)
 }
 
 /// Puente del selector de archivos del NAVEGADOR hacia la ECS.
@@ -1296,8 +1142,8 @@ fn parse_incoming_bytes_con_nombre(
 /// los dos objetivos para no llenar el despacho de `cfg`.
 #[derive(Resource)]
 pub struct FilePickRes {
-    sender: std::sync::mpsc::Sender<Result<Vec<u8>, String>>,
-    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<Result<Vec<u8>, String>>>,
+    sender: std::sync::mpsc::Sender<Result<OpenedFile, String>>,
+    receiver: std::sync::Mutex<std::sync::mpsc::Receiver<Result<OpenedFile, String>>>,
     /// Que se estaba abriendo cuando se lanzo el selector: los bytes llegan
     /// sueltos y hay que saber si son un proyecto o un patron.
     kind: IncomingKind,
@@ -1325,6 +1171,7 @@ pub fn poll_picked_file(
     mut rejection: ResMut<EditorRejectionRes>,
     mut stage: ResMut<EditorStageRes>,
     mut transition: ResMut<ViewTransitionRes>,
+    mut alerts: ResMut<ImportAlertRes>,
 ) {
     let Ok(rx) = pick.receiver.lock() else { return };
     let Ok(mensaje) = rx.try_recv() else { return };
@@ -1333,7 +1180,7 @@ pub fn poll_picked_file(
         // El MISMO import localizador que el dialogo nativo: en la web es por
         // aqui por donde llegan los bytes, y sin esto el aviso de los vertices
         // que bloquean no saldria justo donde mas se usa.
-        Ok(bytes) => match parse_incoming_bytes_localizando(&bytes, pick.kind) {
+        Ok(file) => match import_picked(&file, pick.kind) {
             Ok((doc, prefs, note, faltan)) => {
                 rejection.0 = faltan;
                 adopt_document(
@@ -1348,9 +1195,49 @@ pub fn poll_picked_file(
                 enter_pattern_editor(&mut stage, &mut transition);
                 status.0 = Some(loaded_message(note));
             }
-            Err(e) => status.0 = Some(e),
+            Err(e) => route_failure(e, &mut status, &mut alerts),
         },
         Err(e) => status.0 = Some(format!("no se pudo leer el archivo: {e}")),
+    }
+}
+
+/// «Abrir igualmente como .cp» desde el diálogo de alerta: abre los bytes con el parser
+/// `.cp` y avisa de que se revise el resultado. Cierra también la ventana de pegado
+/// (el texto ya se adoptó).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_forced_cp(
+    mut alerts: ResMut<ImportAlertRes>,
+    mut paste: ResMut<PasteImportRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut status: ResMut<FileStatusRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
+    mut stage: ResMut<EditorStageRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+) {
+    let Some(bytes) = alerts.take_forced() else { return };
+    match import_forced_cp(&bytes) {
+        Ok((doc, prefs, note, faltan)) => {
+            rejection.0 = faltan;
+            adopt_document(
+                doc,
+                prefs,
+                &mut document,
+                &mut history,
+                &mut selection,
+                &mut view,
+                &mut feedback,
+            );
+            enter_pattern_editor(&mut stage, &mut transition);
+            status.0 = Some(loaded_message(note));
+            paste.open = false;
+            paste.text.clear();
+            paste.error = None;
+        }
+        Err(e) => route_failure(e, &mut status, &mut alerts),
     }
 }
 
@@ -1371,6 +1258,7 @@ pub fn file_windows(
     mut transition: ResMut<ViewTransitionRes>,
     confirm: Res<NewProjectConfirmRes>,
     mut action: ResMut<FileActionRes>,
+    mut alerts: ResMut<ImportAlertRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
@@ -1423,8 +1311,8 @@ pub fn file_windows(
                 ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
             }
             if ui.button("Cargar").clicked() {
-                match parse_incoming(&paste.text, paste.kind) {
-                    Ok((doc, prefs, note)) => {
+                match import_bytes_con_nombre(paste.text.as_bytes(), paste.kind, None) {
+                    Ok((doc, prefs, note, _)) => {
                         adopt_document(
                             doc,
                             prefs,
@@ -1440,7 +1328,11 @@ pub fn file_windows(
                         paste.text.clear();
                         paste.error = None;
                     }
-                    Err(e) => paste.error = Some(e),
+                    // Un tipo no soportado o no reconocido abre el diálogo modal (con
+                    // el texto pegado intacto, por si se corrige); una malformación
+                    // se queda en la propia ventana.
+                    Err(ImportFailure::Alert(a)) => alerts.show(vec![*a]),
+                    Err(ImportFailure::Error(e)) => paste.error = Some(e),
                 }
             }
         });
@@ -1556,7 +1448,9 @@ mod tests {
     const FOLD_PLEGADO: &str = r#"{"frame_classes":["foldedForm"],"vertices_coords":[[0,0],[1,0],[1,1]],"edges_vertices":[[0,1],[1,2],[2,0]],"edges_assignment":["B","B","B"]}"#;
     const SVG_SOLO_IMAGEN: &str = r#"<svg xmlns="http://www.w3.org/2000/svg"><image href="data:image/png;base64,AAAA" width="4" height="4"/></svg>"#;
 
-    fn es_alerta(err: &str, tipo: &str) {
+    fn es_alerta<T: ToString>(err: &T, tipo: &str) {
+        let err = err.to_string();
+        let err = err.as_str();
         assert!(err.contains("no está soportado"), "dice que no está soportado: {err}");
         assert!(err.contains(tipo), "nombra el tipo detectado ({tipo}): {err}");
     }
@@ -2018,6 +1912,7 @@ mod tests {
         use crate::view_transition::ViewTransition;
         let mut world = World::new();
         world.init_resource::<FilePickRes>();
+        world.init_resource::<ImportAlertRes>();
         world.init_resource::<EditorDocumentRes>();
         world.init_resource::<EditorHistoryRes>();
         world.init_resource::<EditorSelectionRes>();
@@ -2047,7 +1942,7 @@ mod tests {
     fn importar_un_patron_desde_el_visor_lleva_al_editor_2d() {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = world_en_el_visor();
-        world.resource::<FilePickRes>().sender.send(Ok(FOLD_CUADRADO.as_bytes().to_vec())).unwrap();
+        world.resource::<FilePickRes>().sender.send(elegido(FOLD_CUADRADO.as_bytes())).unwrap();
         world.run_system_once(poll_picked_file).unwrap();
         assert!(en_editor_2d(&world), "tras importar hay que estar en el editor 2D");
     }
@@ -2155,9 +2050,278 @@ mod tests {
     fn un_import_fallido_no_cambia_de_vista() {
         use bevy::ecs::system::RunSystemOnce;
         let mut world = world_en_el_visor();
-        world.resource::<FilePickRes>().sender.send(Ok(b"esto no es un patron".to_vec())).unwrap();
+        world.resource::<FilePickRes>().sender.send(elegido(b"esto no es un patron")).unwrap();
         world.run_system_once(poll_picked_file).unwrap();
         assert!(!en_editor_2d(&world));
         assert!(world.resource::<FileStatusRes>().0.is_some(), "el fallo se avisa");
+    }
+
+    // ── Lote A: la alerta explícita, el nombre como pista y las notas visibles ──
+
+    /// Un cuadrado de .cp con su diagonal perdido entre notas: 5 de 11 líneas son pliegues
+    /// (< 50 %), así que `detect` no lo reconoce como .cp, pero SÍ lo es si se abre a la
+    /// fuerza.
+    const TEXTO_CP_MEZCLADO: &str = "1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\nnota 1\nnota 2\nnota 3\nnota 4\nnota 5\nnota 6\n";
+
+    /// Lo que el selector entrega por el canal: nombre vacío (sin pista) y los bytes.
+    fn elegido(bytes: &[u8]) -> Result<OpenedFile, String> {
+        Ok(OpenedFile { name: String::new(), bytes: bytes.to_vec() })
+    }
+
+    #[test]
+    fn el_nombre_del_archivo_sale_de_la_ruta_de_windows_y_de_unix() {
+        assert_eq!(file_name_of("C:\\Users\\yo\\patron.cp"), "patron.cp");
+        assert_eq!(file_name_of("/home/yo/patron.fold"), "patron.fold");
+        assert_eq!(file_name_of("suelto.svg"), "suelto.svg");
+        assert_eq!(file_name_of("mezcla/de\\ambas.pdf"), "ambas.pdf");
+    }
+
+    /// F3.1: el nombre llega a `detect` como pista. Un binario sin firma solo se
+    /// reconoce como Orihime por su extensión: sin el nombre sería «binario no
+    /// reconocido».
+    #[test]
+    fn el_nombre_del_archivo_llega_a_detect_como_pista() {
+        let orh = OpenedFile {
+            name: "a.orh".into(),
+            bytes: vec![0x00, 0x13, 0x37, 0x42, 0xFF, 0xFE, 0x80, 0x81],
+        };
+        let con = import_picked(&orh, IncomingKind::Pattern).expect_err("no importa");
+        es_alerta(&con, "Orihime");
+        let sin = OpenedFile { name: String::new(), ..orh };
+        let sin = import_picked(&sin, IncomingKind::Pattern).expect_err("no importa");
+        assert!(sin.to_string().contains("no reconocido"), "{sin}");
+    }
+
+    /// La alerta lleva el nombre del archivo para el diálogo.
+    #[test]
+    fn la_alerta_del_selector_lleva_el_nombre_del_archivo() {
+        let f = OpenedFile { name: "foto.jpg".into(), bytes: JPEG.to_vec() };
+        let ImportFailure::Alert(a) = import_picked(&f, IncomingKind::Pattern).expect_err("falla")
+        else {
+            panic!("un JPG es una alerta");
+        };
+        assert_eq!(a.file.as_deref(), Some("foto.jpg"));
+    }
+
+    /// F3.6: un texto sin forma reconocible YA NO se abre como `.cp` en silencio: sale la
+    /// alerta, con el botón «Abrir igualmente», aunque UNA de sus líneas parezca un pliegue.
+    #[test]
+    fn un_texto_sin_forma_de_cp_ya_no_se_abre_en_silencio() {
+        let texto = TEXTO_CP_MEZCLADO;
+        let ImportFailure::Alert(a) =
+            import_bytes_con_nombre(texto.as_bytes(), IncomingKind::Pattern, None)
+                .expect_err("sale la alerta")
+        else {
+            panic!("una alerta, no un error");
+        };
+        assert_eq!(a.force_cp.as_deref(), Some(texto.as_bytes()));
+    }
+
+    /// Un `.cp` válido sigue abriendo directo, sin diálogo.
+    #[test]
+    fn un_cp_valido_sigue_abriendo_directo() {
+        let cp = "1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n";
+        assert!(import_bytes_con_nombre(cp.as_bytes(), IncomingKind::Pattern, None).is_ok());
+    }
+
+    /// F3.6: abrir igualmente como `.cp` abre y AVISA de que se revise.
+    #[test]
+    fn abrir_igualmente_como_cp_abre_y_avisa_de_revisar() {
+        let texto = TEXTO_CP_MEZCLADO;
+        let (_, _, note, _) = import_forced_cp(texto.as_bytes()).expect("abre a la fuerza");
+        let note = note.expect("hay aviso");
+        assert!(note.contains("revisa el resultado"), "{note}");
+    }
+
+    /// Sin ni un pliegue no hay nada que abrir a la fuerza: se dice, no se abre vacío.
+    #[test]
+    fn abrir_igualmente_sin_pliegues_dice_que_no_es_un_cp() {
+        let e = import_forced_cp(b"hola mundo, nada de pliegues").expect_err("no abre");
+        assert!(matches!(e, ImportFailure::Error(ref m) if m.contains("no es un .cp")), "{e:?}");
+    }
+
+    /// El diálogo recibe la alerta del editor y la barra de estado conserva el motivo.
+    #[test]
+    fn un_import_con_alerta_abre_el_dialogo_y_deja_el_motivo_en_la_barra() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = world_en_el_visor();
+        world.resource::<FilePickRes>().sender.send(elegido(&JPEG)).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        assert!(world.resource::<ImportAlertRes>().is_open(), "el diálogo se abre");
+        let barra = world.resource::<FileStatusRes>().0.clone().expect("también en la barra");
+        assert!(barra.contains("JPG"), "{barra}");
+    }
+
+    /// Una malformación NO abre el diálogo: va a la barra.
+    #[test]
+    fn una_malformacion_no_abre_el_dialogo() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = world_en_el_visor();
+        // Una malformación DENTRO de un formato soportado (FOLD con una arista a un
+        // vértice que no existe); un JSON truncado sería otra cosa: `detect` lo
+        // clasifica como «JSON mal formado», que es una alerta.
+        let malo = br#"{"vertices_coords":[[0,0],[1,0]],"edges_vertices":[[0,5]]}"#;
+        world.resource::<FilePickRes>().sender.send(elegido(malo)).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        assert!(!world.resource::<ImportAlertRes>().is_open(), "una malformación va a la barra");
+        assert!(world.resource::<FileStatusRes>().0.is_some());
+    }
+
+    /// «Abrir igualmente como .cp» desde el diálogo adopta el documento en el editor.
+    #[test]
+    fn el_boton_de_abrir_igualmente_adopta_el_documento() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = world_de_archivo(false);
+        let texto = TEXTO_CP_MEZCLADO;
+        world.resource::<FilePickRes>().sender.send(elegido(texto.as_bytes())).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        assert!(world.resource::<EditorDocumentRes>().0.is_empty(), "aún no se abrió");
+        world.resource_mut::<ImportAlertRes>().open_anyway(0);
+        world.run_system_once(apply_forced_cp).unwrap();
+        assert!(!world.resource::<EditorDocumentRes>().0.is_empty(), "ahora sí");
+        let barra = world.resource::<FileStatusRes>().0.clone().expect("aviso");
+        assert!(barra.contains("revisa el resultado"), "{barra}");
+    }
+
+    // ---- F3.9: las notas de calidad del import se muestran ----
+
+    /// Una altura despreciable proyectada al plano se DICE (antes se callaba).
+    #[test]
+    fn la_altura_despreciable_de_un_fold_se_avisa() {
+        let fold = r#"{"vertices_coords":[[0,0,0],[1,0,0],[1,1,0],[0,1,0.0001]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0]],"edges_assignment":["B","B","B","B"]}"#;
+        let (_, _, note) = parse_incoming(fold, IncomingKind::Pattern).expect("importa");
+        let note = note.expect("hay aviso");
+        assert!(note.contains("altura"), "{note}");
+    }
+
+    /// Una imagen incrustada junto a trazos válidos se DICE.
+    #[test]
+    fn la_imagen_incrustada_de_un_svg_se_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">
+            <image href="data:image/png;base64,AAAA" width="4" height="4"/>
+            <line x1="0" y1="0" x2="10" y2="0" stroke="#000000"/>
+            <line x1="10" y1="0" x2="10" y2="10" stroke="#000000"/>
+            <line x1="10" y1="10" x2="0" y2="10" stroke="#000000"/>
+            <line x1="0" y1="10" x2="0" y2="0" stroke="#000000"/>
+            <line x1="0" y1="0" x2="10" y2="10" stroke="#ff0000"/>
+        </svg>"##;
+        let (_, _, note) = parse_incoming(svg, IncomingKind::Pattern).expect("importa");
+        let note = note.expect("hay aviso");
+        assert!(note.contains("imagen"), "{note}");
+    }
+
+    // ---- F3.10: guardia I6 ----
+
+    /// `cp::parse` solo se llama en los puntos previstos: la rama de un `.cp` detectado
+    /// y «Abrir igualmente». Si otra parte del cliente parsea `.cp` por su cuenta, se
+    /// salta la detección.
+    #[test]
+    fn cp_parse_solo_se_llama_en_los_dos_puntos_previstos() {
+        fn recorrer(dir: &std::path::Path, total: &mut Vec<(String, usize)>) {
+            for entrada in std::fs::read_dir(dir).expect("dir") {
+                let ruta = entrada.expect("entrada").path();
+                if ruta.is_dir() {
+                    recorrer(&ruta, total);
+                } else if ruta.extension().is_some_and(|e| e == "rs")
+                    && !ruta.file_name().is_some_and(|n| n.to_string_lossy().starts_with("tests"))
+                {
+                    let texto = std::fs::read_to_string(&ruta).expect("lee");
+                    let produccion = texto.split("mod tests {").next().unwrap_or("");
+                    let n = produccion
+                        .lines()
+                        .filter(|l| !l.trim_start().starts_with("//"))
+                        .filter(|l| l.contains("cp::parse("))
+                        .count();
+                    if n > 0 {
+                        total.push((ruta.display().to_string(), n));
+                    }
+                }
+            }
+        }
+        let mut total = Vec::new();
+        recorrer(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut total);
+        // Desde el registro, el cliente NO parsea `.cp`: los dos puntos previstos viven en
+        // `formats::importers` (con su propia guardia).
+        assert!(total.is_empty(), "el cliente llama a cp::parse: {total:?}");
+    }
+
+    // ---- Lote C: el registro es el único camino ----
+
+    use formats::registry::{
+        ImportError, ImportInput, ImportOutcome, Importer, PatternImport, Registry,
+    };
+
+    /// Un formato de juguete que SOLO existe en este test: empieza por `FAKE1`.
+    struct Falso;
+    impl Importer for Falso {
+        fn name(&self) -> &'static str {
+            "Falso de prueba"
+        }
+        fn kinds(&self) -> &'static [formats::detect::FormatKind] {
+            &[]
+        }
+        fn extensions(&self) -> &'static [&'static str] {
+            &["fk1"]
+        }
+        fn claims(&self, input: &ImportInput<'_>) -> bool {
+            input.bytes.starts_with(b"FAKE1")
+        }
+        fn import(&self, _input: &ImportInput<'_>) -> Result<ImportOutcome, ImportError> {
+            let cp =
+                formats::cp::parse("1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\n").cp;
+            Ok(ImportOutcome::Pattern(PatternImport {
+                cp,
+                warnings: vec!["formato falso importado".to_string()],
+                locate_blocking: false,
+            }))
+        }
+    }
+
+    static CON_FALSO: &[&dyn Importer] = &[
+        &Falso,
+        &formats::importers::FoldImporter,
+        &formats::importers::CpImporter,
+        &formats::importers::OrigamiImporter,
+    ];
+
+    /// Pone el registro de prueba y lo quita al salir (aunque el test falle).
+    struct RegistroDePrueba;
+    impl RegistroDePrueba {
+        fn con_falso() -> Self {
+            REGISTRY_OVERRIDE.with(|c| c.set(Some(Registry::new(CON_FALSO))));
+            RegistroDePrueba
+        }
+    }
+    impl Drop for RegistroDePrueba {
+        fn drop(&mut self) {
+            REGISTRY_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+
+    /// LA prueba de escalabilidad: un formato registrado SOLO en el test se importa por el
+    /// diálogo/selector del editor, el pegado, la lista de proyectos y el arrastre, y
+    /// aparece en las extensiones de todos los selectores, sin tocar el cliente.
+    #[test]
+    fn un_formato_nuevo_entra_por_todos_los_caminos_sin_tocar_el_cliente() {
+        let registro = RegistroDePrueba::con_falso();
+        let bytes = b"FAKE1 un archivo de juguete";
+        // Selector nativo / navegador del editor.
+        let f = OpenedFile { name: "x.fk1".into(), bytes: bytes.to_vec() };
+        let (_, _, nota, _) = import_picked(&f, IncomingKind::Pattern).expect("selector");
+        assert!(nota.expect("aviso").contains("formato falso importado"));
+        // Pegado (sin nombre).
+        assert!(import_bytes_con_nombre(bytes, IncomingKind::Pattern, None).is_ok(), "pegado");
+        // Lista de proyectos y arrastre.
+        let Ok(IncomingPlan::Pattern(p)) = plan_incoming("x.fk1", bytes) else {
+            panic!("la lista lo importa");
+        };
+        assert!(p.note.expect("aviso en la lista").contains("formato falso importado"));
+        // Las extensiones de TODOS los selectores salen del registro.
+        assert!(pattern_picker_exts().contains(&"fk1"), "selector de patrones");
+        assert!(all_picker_exts().contains(&"fk1"), "lista y navegador");
+        // Sin el registro de prueba, ese formato no existe.
+        drop(registro);
+        assert!(import_bytes_con_nombre(bytes, IncomingKind::Pattern, None).is_err());
+        assert!(!pattern_picker_exts().contains(&"fk1"));
     }
 }

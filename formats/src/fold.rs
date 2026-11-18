@@ -339,6 +339,26 @@ pub enum FoldNote {
     FileClass { class: String, frame: usize },
 }
 
+impl FoldNote {
+    /// El aviso en texto para el usuario (barra de estado y avisos de la lista).
+    pub fn text(&self) -> String {
+        match self {
+            FoldNote::NonPlanarCoords { spread, relative } => format!(
+                "las coordenadas traían una altura despreciable ({spread:.4}, el {:.3} % del papel): \
+                 el patrón se proyectó a su plano",
+                relative * 100.0
+            ),
+            FoldNote::MultiModel { frame } => format!(
+                "el archivo declara varios modelos (multiModel): solo se importó uno, el frame {frame}"
+            ),
+            FoldNote::FileClass { class, frame } => format!(
+                "el archivo declara «{class}»: se importó el frame {frame} como patrón de \
+                 pliegues, pero el archivo contiene además otra cosa; revisa el resultado"
+            ),
+        }
+    }
+}
+
 /// Importa un FOLD como `CreasePattern`. Ver la tolerancia documentada en el
 /// módulo.
 ///
@@ -1182,5 +1202,17 @@ mod tests {
             vistos += 1;
         }
         eprintln!("{vistos} archivos .fold");
+    }
+
+    // ---- Textos de los avisos (F3.9) ----
+
+    #[test]
+    fn los_avisos_de_fold_se_dicen_en_texto() {
+        let t = FoldNote::NonPlanarCoords { spread: 0.0001, relative: 0.0001 }.text();
+        assert!(t.contains("altura") && t.contains("plano"), "{t}");
+        let t = FoldNote::MultiModel { frame: 2 }.text();
+        assert!(t.contains("multiModel") && t.contains('2'), "{t}");
+        let t = FoldNote::FileClass { class: "diagrams".into(), frame: 1 }.text();
+        assert!(t.contains("diagrams") && t.contains('1'), "{t}");
     }
 }

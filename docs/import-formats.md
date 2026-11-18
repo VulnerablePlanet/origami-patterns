@@ -193,3 +193,109 @@ sugieren que el patrón está roto. Es una medición engañosa: en un PDF **los
 cruces no son vértices**, así que un extremo que muere sobre otro trazo está a
 distancia cero de ese **segmento** y lejos de cualquier vértice. Medir mal es
 peor que no medir, porque da una respuesta con aspecto de dato.
+
+---
+
+## Qué formatos se importan (el registro)
+
+Todo archivo entra por UN punto, `formats::registry::Registry::import`: `detect`
+clasifica por el **contenido** y el registro lo pasa al importador que lo atiende.
+Esta tabla sale del propio registro (un test comprueba que la documentación nombra cada
+importador y cada extensión):
+
+| Importador | Alcance | Extensiones |
+| --- | --- | --- |
+| FOLD | Pattern | `.fold` |
+| CP de ORIPA | Pattern | `.cp` |
+| SVG | Pattern | `.svg` |
+| PDF vectorial | Pattern | `.pdf` |
+| PNG en rejilla | Pattern | `.png` |
+| Proyecto .origami | Project | `.origami` |
+
+Los selectores de archivo (el diálogo nativo, la lista de proyectos y el navegador)
+leen sus extensiones de aquí: un formato nuevo aparece solo.
+
+## Lo que se detecta y no se importa
+
+Antes de elegir un importador, `formats::detect` mira el **contenido** (firmas
+binarias y la forma del texto); la extensión solo refina un resultado genérico. Lo que
+reconoce pero no importa sale en un **diálogo de alerta** («Este archivo no se puede
+abrir») con el tipo, el motivo y qué hacer, no en un mensaje que se pierde. Un texto que
+no se reconoce ofrece además «Abrir igualmente como .cp» (se abre y se avisa de que se
+revise el resultado). Un `.cp` válido abre directo, sin diálogo.
+
+| Tipo detectado | Por qué no se importa | Qué hacer |
+| --- | --- | --- |
+| Proyecto de ORIPA (.opx) | formato interno de ORIPA, sin especificación pública; leerlo exigiría ingeniería inversa de un programa GPL | en ORIPA, guarda o exporta el patrón como FOLD (.fold) o CP (.cp) y abre ese archivo |
+| Proyecto de Oriedita (.ori) | formato interno de Oriedita, sin especificación pública | en Oriedita, exporta el patrón como .cp o .fold y abre ese archivo |
+| Proyecto de Orihime (.orh) | formato interno de Orihime, sin especificación pública | en Orihime, exporta el patrón como .cp o .fold y abre ese archivo |
+| Proyecto de Box Pleating Studio (.bps) | formato de proyecto de Box Pleating Studio, sin especificación pública | Box Pleating Studio exporta FOLD, CP y SVG: usa cualquiera de ellos |
+| Diseño de TreeMaker (.tmd5) | guarda el ÁRBOL del diseño, no un patrón de pliegues legible | imprime o exporta el patrón de pliegues como PDF vectorial y abre ese PDF |
+| Imagen JPG | la compresión con pérdida mezcla los colores de montaña y valle en los bordes; leerla es una fase posterior | exporta el patrón como PNG (sin pérdida) o, mejor, como FOLD, .cp, SVG o PDF |
+| Imagen GIF | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
+| Imagen WebP | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
+| Imagen BMP | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
+| Imagen TIFF | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
+| Imagen HEIC/AVIF | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
+| PostScript / EPS | no se interpreta PostScript | desde Illustrator o Inkscape, guárdalo como SVG o PDF |
+| Dibujo DXF (CAD) | no se lee el formato DXF de los programas CAD | exporta el dibujo a SVG desde tu programa CAD |
+| Documento de Office | es un documento de Word, Excel o PowerPoint, no un patrón | exporta el patrón como PDF o SVG y abre ese archivo |
+| Página web (HTML) | es una página web, no el archivo del patrón | descarga el archivo del patrón (FOLD, .cp, SVG o PDF) y ábrelo |
+| Archivo ZIP | es un archivo comprimido, no un patrón | descomprímelo y abre el patrón que contiene |
+| Archivo comprimido gzip | es un archivo comprimido, no un patrón | descomprímelo y abre el patrón que contiene |
+| Texto UTF-16 | solo se lee texto UTF-8 | guárdalo como UTF-8 (en el Bloc de notas: Guardar como, codificación UTF-8) |
+| XML que no es SVG | es XML, pero su raíz no es <svg> | si viene de un programa de origami, expórtalo como FOLD, .cp o SVG |
+| JSON que no es FOLD | es JSON, pero no trae ninguna clave FOLD (vertices_coords, edges_vertices…) | exporta como FOLD desde el programa de origen |
+| JSON mal formado | el JSON está mal formado | el archivo está truncado o editado a mano: vuelve a exportarlo |
+| Proyecto de este editor (.origami) | es un proyecto de este editor, no un patrón para importar | ábrelo con Archivo, Abrir proyecto |
+| Modelo plegado (FOLD foldedForm) | solo trae el modelo PLEGADO (foldedForm), no el patrón de pliegues | vuelve a exportar desde el programa de origen eligiendo el patrón de pliegues (crease pattern) |
+| Modelo plegado en 3D (FOLD) | los vértices se alejan de su plano: parece un modelo plegado en 3D, no un patrón | exporta el patrón PLANO (crease pattern), no la forma plegada |
+| SVG que solo contiene una imagen | no hay trazos que leer, solo píxeles incrustados | si es un patrón en rejilla, expórtalo como PNG; si no, vectorízalo (Inkscape: Trazar mapa de bits) y revisa los colores |
+| PDF sin dibujo vectorial | el PDF no contiene dibujo vectorial (es una imagen escaneada o incrustada) | busca el PDF vectorial del autor o un PNG en rejilla |
+| PNG sin rejilla | no se detectó una rejilla regular de pliegues en la imagen | usa FOLD, .cp, SVG o PDF vectorial: un patrón a 22,5° o de árbol no se lee de una imagen |
+| Modelo 3D (OBJ) | es un modelo 3D (una malla de triángulos), no un patrón de pliegues | es un modelo 3D, no un patrón de pliegues: importa el patrón en FOLD, .cp, SVG o PDF |
+| Modelo 3D (STL) | es un modelo 3D (una malla de triángulos), no un patrón de pliegues | es un modelo 3D, no un patrón de pliegues: importa el patrón en FOLD, .cp, SVG o PDF |
+| Modelo 3D (PLY) | es un modelo 3D (una malla de triángulos), no un patrón de pliegues | es un modelo 3D, no un patrón de pliegues: importa el patrón en FOLD, .cp, SVG o PDF |
+| Modelo 3D (glTF) | es un modelo 3D (una malla de triángulos), no un patrón de pliegues | es un modelo 3D, no un patrón de pliegues: importa el patrón en FOLD, .cp, SVG o PDF |
+| Diagrama de pasos | parece un diagrama de pasos (viñetas de plegado), no un patrón de pliegues | busca el patrón de pliegues (crease pattern) del mismo diseño y ábrelo en FOLD, .cp, SVG o PDF |
+| Texto no reconocido | no es FOLD, ni SVG, ni .cp (ninguna mayoría de líneas con 5 números) | si sabes que es un .cp, ábrelo con Archivo, Importar patrón y pulsa «Abrir igualmente como .cp» en el aviso; si no, exporta desde el programa de origen |
+| Binario no reconocido | no coincide con ninguna firma conocida | exporta el patrón como FOLD, .cp, SVG, PNG o PDF |
+| Archivo vacío | el archivo no tiene contenido útil | comprueba que la descarga o el guardado terminó |
+
+Tres reglas que explican la tabla:
+
+- **El contenido manda sobre la extensión.** Un JPEG llamado `.png` es un JPG; un
+  FOLD llamado `.obj` es un FOLD.
+- **El umbral del `.cp`.** Un texto es `.cp` si al menos la mitad de sus primeras mil
+  líneas útiles son cinco números con el primero entre 0 y 9 (medido: el peor `.cp` real
+  del repo llega a 0,67 y el mejor texto que no lo es, a 0,33).
+- **El plano de un FOLD.** Se ajusta un plano por tres vértices y se mide la distancia
+  máxima de los vértices a él, relativa a la diagonal del papel. Hasta `1e-12` es un
+  plano exacto (una lámina inclinada importa sin aviso); hasta `1e-3` (el grosor del
+  papel) se proyecta y se avisa de la altura despreciable; más allá es un modelo plegado
+  y se alerta.
+
+Los **diagramas de pasos** (viñetas de plegado) tienen su tipo y sus textos, pero
+`detect` no los reconoce todavía: la heurística necesita PDFs reales de pasos para
+medirse sin falsos positivos (ver `unsupported_from_steps`, la costura donde se enchufará).
+
+Los avisos de calidad de un import que SÍ entra (opacidad ignorada, imagen incrustada,
+altura despreciable proyectada, varios modelos en un FOLD…) salen en la barra de estado
+y, desde la lista de proyectos, como aviso de esa importación.
+
+## Cómo añadir un formato
+
+Dos pasos, sin tocar el cliente:
+
+1. **Un módulo** con el parser (como `svg_import`) y un `struct` que implemente
+   `Importer` en `formats/src/importers.rs`: su nombre, sus extensiones, qué tipos de
+   `detect` atiende (`kinds`) o, si `detect` no lo conoce, su propia regla de contenido
+   (`claims`), y `import`, que devuelve el patrón y los avisos **ya en texto** (el mapeo de
+   notas a texto vive junto al importador).
+2. **Una entrada** en `formats::registry::IMPORTERS`.
+
+Si el formato es un tipo nuevo que `detect` debe distinguir de los demás (por ejemplo, para
+no confundirlo con un `.cp`), además se añade su regla en `detect.rs` y su `FormatKind`.
+Después, esta documentación: el test `la_doc_tiene_la_tabla_de_formatos_del_registro` falla
+hasta que el importador y sus extensiones aparecen aquí
+(`cargo test -p formats imprime_las_tablas -- --ignored --nocapture` regenera las tablas).

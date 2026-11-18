@@ -72,6 +72,18 @@ pub enum UnsupportedKind {
     SvgImageOnly,
     PdfWithoutVectors,
     PngWithoutGrid,
+    /// Malla 3D en OBJ (texto con líneas `v`/`f`).
+    ObjModel,
+    /// Malla 3D en STL, ASCII o binario.
+    StlModel,
+    /// Malla 3D en PLY.
+    PlyModel,
+    /// Escena 3D glTF (JSON) o GLB (binario).
+    GltfModel,
+    /// Diagrama de PASOS de plegado (viñetas), no un patrón de pliegues. Sin regla
+    /// de detección propia: la heurística depende de PDFs reales (F4); hoy solo se
+    /// alcanza por [`unsupported_from_steps`].
+    StepsDiagram,
 }
 
 /// Entradas que no se reconocen.
@@ -132,6 +144,11 @@ const UNSUPPORTED_ALL: &[UnsupportedKind] = &[
     UnsupportedKind::SvgImageOnly,
     UnsupportedKind::PdfWithoutVectors,
     UnsupportedKind::PngWithoutGrid,
+    UnsupportedKind::ObjModel,
+    UnsupportedKind::StlModel,
+    UnsupportedKind::PlyModel,
+    UnsupportedKind::GltfModel,
+    UnsupportedKind::StepsDiagram,
 ];
 
 impl UnsupportedKind {
@@ -168,6 +185,11 @@ impl UnsupportedKind {
             SvgImageOnly => "SVG que solo contiene una imagen",
             PdfWithoutVectors => "PDF sin dibujo vectorial",
             PngWithoutGrid => "PNG sin rejilla",
+            ObjModel => "Modelo 3D (OBJ)",
+            StlModel => "Modelo 3D (STL)",
+            PlyModel => "Modelo 3D (PLY)",
+            GltfModel => "Modelo 3D (glTF)",
+            StepsDiagram => "Diagrama de pasos",
         }
     }
 }
@@ -278,6 +300,14 @@ fn texts(kind: UnsupportedKind) -> (&'static str, &'static str) {
             "no se detectó una rejilla regular de pliegues en la imagen",
             "usa FOLD, .cp, SVG o PDF vectorial: un patrón a 22,5° o de árbol no se lee de una imagen",
         ),
+        ObjModel | StlModel | PlyModel | GltfModel => (
+            "es un modelo 3D (una malla de triángulos), no un patrón de pliegues",
+            "es un modelo 3D, no un patrón de pliegues: importa el patrón en FOLD, .cp, SVG o PDF",
+        ),
+        StepsDiagram => (
+            "parece un diagrama de pasos (viñetas de plegado), no un patrón de pliegues",
+            "busca el patrón de pliegues (crease pattern) del mismo diseño y ábrelo en FOLD, .cp, SVG o PDF",
+        ),
     }
 }
 
@@ -285,7 +315,7 @@ fn unknown_texts(kind: UnknownKind) -> (&'static str, &'static str) {
     match kind {
         UnknownKind::Text => (
             "no es FOLD, ni SVG, ni .cp (ninguna mayoría de líneas con 5 números)",
-            "si sabes que es un .cp, pulsa «Abrir igualmente como .cp»; si no, exporta desde el programa de origen",
+            "si sabes que es un .cp, ábrelo con Archivo, Importar patrón y pulsa «Abrir igualmente como .cp» en el aviso; si no, exporta desde el programa de origen",
         ),
         UnknownKind::Binary => (
             "no coincide con ninguna firma conocida",
@@ -327,7 +357,8 @@ pub const PATTERN_EXTENSIONS: [&str; 5] = ["fold", "cp", "svg", "png", "pdf"];
 /// atributo `accept` del navegador y el filtro «Todos los archivos»).
 pub const DETECTABLE_EXTENSIONS: &[&str] = &[
     "opx", "ori", "orh", "bps", "tmd5", "tmd", "eps", "ps", "dxf", "jpg", "jpeg", "gif", "webp",
-    "bmp", "tif", "tiff", "heic", "avif", "zip", "gz", "json", "xml", "html", "htm", "txt",
+    "bmp", "tif", "tiff", "heic", "avif", "zip", "gz", "json", "xml", "html", "htm", "txt", "obj",
+    "stl", "ply", "gltf", "glb",
 ];
 
 /// Extensión en minúsculas tras el último punto del NOMBRE (se admiten rutas
@@ -456,7 +487,41 @@ fn by_signature(bytes: &[u8], ext: Option<&str>) -> Option<Detected> {
     if at(bytes, 0, &[0xFF, 0xFE]) || at(bytes, 0, &[0xFE, 0xFF]) {
         return unsupported(Utf16Text);
     }
+    // Modelos 3D con firma: PLY (`ply` + salto + `format `), GLB (`glTF`) y STL
+    // binario (80 bytes de cabecera + nº de triángulos coherente con el tamaño).
+    let ply_en = if at(bytes, 0, b"ply\r\n") {
+        Some(5)
+    } else if at(bytes, 0, b"ply\n") {
+        Some(4)
+    } else {
+        None
+    };
+    if ply_en.is_some_and(|off| at(bytes, off, b"format ")) {
+        return unsupported(PlyModel);
+    }
+    if at(bytes, 0, b"glTF") {
+        return unsupported(GltfModel);
+    }
+    if is_binary_stl(bytes) {
+        return unsupported(StlModel);
+    }
     None
+}
+
+/// STL binario: 80 bytes de cabecera, un u32 LE con el nº de triángulos `n ≥ 1` y
+/// exactamente `50·n` bytes de triángulos. La igualdad EXACTA de longitud hace
+/// despreciable el falso positivo: un texto imprimible daría un `n` de cientos de
+/// millones (sus bytes ≥ 0x09), es decir, un tamaño de decenas de GB.
+fn is_binary_stl(bytes: &[u8]) -> bool {
+    let n = bytes
+        .get(80..84)
+        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+        .map(u32::from_le_bytes)
+        .and_then(|n| usize::try_from(n).ok());
+    n.filter(|&n| n >= 1)
+        .and_then(|n| n.checked_mul(50))
+        .and_then(|t| t.checked_add(84))
+        .is_some_and(|total| total == bytes.len())
 }
 
 /// ZIP: la primera entrada distingue un documento de Office de un zip cualquiera.
@@ -693,6 +758,12 @@ fn classify_json(text: &str, ext: Option<&str>) -> Detected {
         Ok(claves) => {
             if claves.keys().any(|k| is_fold_key(k)) {
                 Detected::Supported(FormatKind::Fold)
+            } else if claves.contains_key("asset")
+                && ["scenes", "nodes", "meshes", "buffers", "accessors"]
+                    .iter()
+                    .any(|k| claves.contains_key(*k))
+            {
+                Detected::Unsupported(Unsupported::new(UnsupportedKind::GltfModel, None))
             } else if claves.contains_key("version") && claves.contains_key("document") {
                 Detected::Unsupported(Unsupported::new(UnsupportedKind::OrigamiProject, None))
             } else {
@@ -759,6 +830,68 @@ fn is_cp(text: &str) -> bool {
     v >= 1 && (v as f64) / (t as f64) >= R_CP
 }
 
+/// Líneas que se examinan para reconocer un OBJ (coste acotado).
+const OBJ_MAX_LINES: usize = 200;
+
+fn is_number(tok: &str) -> bool {
+    tok.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+/// Índice de cara de OBJ: `7`, `7/1`, `7//2`, `7/1/2` o negativo.
+fn is_face_index(tok: &str) -> bool {
+    let primero = tok.split('/').next().unwrap_or("");
+    let digitos = primero.strip_prefix('-').unwrap_or(primero);
+    !digitos.is_empty() && digitos.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// ¿Es el texto de un OBJ? Hacen falta ≥ 3 vértices (`v x y z`) y ≥ 1 cara
+/// (`f a b c`), y que ≤ 20 % de las líneas examinadas no sean directivas de OBJ: así ni
+/// una prosa con «v» y «f» ni un `.cp` (primer token numérico) lo parecen.
+fn is_obj(text: &str) -> bool {
+    let (mut v, mut f, mut otras, mut total) = (0usize, 0usize, 0usize, 0usize);
+    for l in text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .take(OBJ_MAX_LINES)
+    {
+        total += 1;
+        let mut toks = l.split_whitespace();
+        let clave = toks.next().unwrap_or("");
+        let resto: Vec<&str> = toks.collect();
+        match clave {
+            "v" if resto.len() >= 3 && resto.iter().take(3).all(|t| is_number(t)) => v += 1,
+            "f" if resto.len() >= 3 && resto.iter().all(|t| is_face_index(t)) => f += 1,
+            "vn" | "vt" | "vp" | "o" | "g" | "s" | "l" | "p" | "usemtl" | "mtllib" => otras += 1,
+            _ => {}
+        }
+    }
+    let conocidas = v + f + otras;
+    v >= 3 && f >= 1 && (total - conocidas) * 5 <= total
+}
+
+/// STL ASCII: `solid` y, en la cabecera, `facet` (o un `endsolid`).
+fn is_ascii_stl(text: &str) -> bool {
+    if !text.starts_with("solid") {
+        return false;
+    }
+    let b = text.as_bytes();
+    let cabeza = b.get(..b.len().min(4096)).unwrap_or(b);
+    find(cabeza, 0, b"facet").is_some() || find(cabeza, 0, b"endsolid").is_some()
+}
+
+/// Los modelos 3D en TEXTO (OBJ y STL ASCII). PLY y glTF/GLB, que tienen firma, van en
+/// los pasos anteriores.
+fn model_text_kind(t: &str) -> Option<UnsupportedKind> {
+    if is_ascii_stl(t) {
+        Some(UnsupportedKind::StlModel)
+    } else if is_obj(t) {
+        Some(UnsupportedKind::ObjModel)
+    } else {
+        None
+    }
+}
+
 /// Paso 3: forma del texto. Orden fijo: PostScript, XML, JSON, DXF, `.cp`.
 fn classify_text(text: &str, ext: Option<&str>) -> Detected {
     let t = text.trim_start();
@@ -778,6 +911,9 @@ fn classify_text(text: &str, ext: Option<&str>) -> Detected {
     }
     if is_cp(t) {
         return Detected::Supported(FormatKind::Cp);
+    }
+    if let Some(kind) = model_text_kind(t) {
+        return Detected::Unsupported(Unsupported::new(kind, None));
     }
     unknown_text(ext)
 }
@@ -875,6 +1011,15 @@ pub fn unsupported_from_raster(e: &crate::raster_import::RasterError) -> Option<
         .then(|| Unsupported::new(UnsupportedKind::PngWithoutGrid, None))
 }
 
+/// COSTURA para el diagrama de pasos (F4): la heurística que decide «esto son
+/// viñetas, no un patrón» depende de PDFs reales de pasos y NO está inventada aquí.
+/// Cuando exista, el importador de PDF llamará a esta función con la evidencia medida
+/// (p. ej. «6 paneles disjuntos») y la alerta saldrá por el camino de siempre. Hoy
+/// nada la llama: `detect` no tiene ninguna regla segura para este tipo.
+pub fn unsupported_from_steps(evidence: &str) -> Unsupported {
+    Unsupported::new(UnsupportedKind::StepsDiagram, Some(evidence.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -933,6 +1078,11 @@ mod tests {
             SvgImageOnly => 24,
             PdfWithoutVectors => 25,
             PngWithoutGrid => 26,
+            ObjModel => 27,
+            StlModel => 28,
+            PlyModel => 29,
+            GltfModel => 30,
+            StepsDiagram => 31,
         }
     }
 
@@ -1671,7 +1821,7 @@ mod tests {
 
     #[test]
     fn all_cubre_el_enum() {
-        assert_eq!(UnsupportedKind::ALL.len(), 27);
+        assert_eq!(UnsupportedKind::ALL.len(), 32);
         for (i, &k) in UnsupportedKind::ALL.iter().enumerate() {
             assert_eq!(indice(k), i, "ALL desordenado o con repetidos");
         }
@@ -1764,5 +1914,200 @@ mod tests {
         unicas.sort_unstable();
         unicas.dedup();
         assert_eq!(unicas.len(), etiquetas.len());
+    }
+
+    // ---- Lote B: modelos 3D y diagramas de pasos ----
+
+    const OBJ: &str = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+
+    fn stl_binario(triangulos: u32, cabecera: &[u8]) -> Vec<u8> {
+        let mut v = cabecera.to_vec();
+        v.resize(80, 0);
+        v.extend_from_slice(&triangulos.to_le_bytes());
+        v.resize(84 + 50 * triangulos as usize, 0x01);
+        v
+    }
+
+    fila!(obj_minimo, OBJ.as_bytes().to_vec(), None, Clase::U(UnsupportedKind::ObjModel));
+    fila!(
+        obj_con_comentarios_y_objeto,
+        b"# Blender\no Cubo\nv 1.0 -1.0 0.5\nv 1 1 0\nv -1 1 0\nvn 0 0 1\nvt 0 0\nf 1//1 2//1 3//1\n"
+            .to_vec(),
+        None,
+        Clase::U(UnsupportedKind::ObjModel)
+    );
+    fila!(
+        obj_con_indices_completos_y_negativos,
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1/1/1 2/2/1 3/3/1\nf -1 -2 -3\n".to_vec(),
+        None,
+        Clase::U(UnsupportedKind::ObjModel)
+    );
+    fila!(
+        obj_con_extension_obj,
+        OBJ.as_bytes().to_vec(),
+        Some("cubo.obj"),
+        Clase::U(UnsupportedKind::ObjModel)
+    );
+    // Fronteras: solo vértices, solo caras, prosa con «v» y «f» NO son un OBJ.
+    fila!(
+        solo_vertices_no_es_obj,
+        b"v 0 0 0\nv 1 0 0\nv 0 1 0\n".to_vec(),
+        None,
+        Clase::K(UnknownKind::Text)
+    );
+    fila!(solo_caras_no_es_obj, b"f 1 2 3\nf 1 3 4\n".to_vec(), None, Clase::K(UnknownKind::Text));
+    fila!(
+        prosa_con_v_y_f_no_es_obj,
+        b"v for victory\nf is for fox\nv is a letter\n".to_vec(),
+        None,
+        Clase::K(UnknownKind::Text)
+    );
+    // Un .cp (lineas de numeros) sigue siendo .cp y un FOLD sigue siendo FOLD.
+    fila!(
+        cp_no_se_confunde_con_obj,
+        b"1 0 0 1 0\n1 1 0 1 1\n2 0 0 1 1\n".to_vec(),
+        None,
+        Clase::S(FormatKind::Cp)
+    );
+    fila!(
+        fold_no_se_confunde_con_obj,
+        br#"{"vertices_coords":[[0,0],[1,0]],"edges_vertices":[[0,1]]}"#.to_vec(),
+        None,
+        Clase::S(FormatKind::Fold)
+    );
+
+    fila!(
+        stl_ascii,
+        b"solid cubo\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 1 0 0\n   vertex 0 1 0\n  endloop\n endfacet\nendsolid cubo\n"
+            .to_vec(),
+        None,
+        Clase::U(UnsupportedKind::StlModel)
+    );
+    fila!(
+        stl_binario_valido,
+        stl_binario(3, b"exportado"),
+        None,
+        Clase::U(UnsupportedKind::StlModel)
+    );
+    fila!(
+        stl_binario_con_cabecera_solid,
+        stl_binario(2, b"solid exportado por un CAD"),
+        None,
+        Clase::U(UnsupportedKind::StlModel)
+    );
+    fila!(
+        texto_que_empieza_por_solid_no_es_stl,
+        b"solid state physics notes\nnothing else here\n".to_vec(),
+        None,
+        Clase::K(UnknownKind::Text)
+    );
+    #[test]
+    fn un_binario_con_el_tamano_equivocado_no_es_stl() {
+        let mut v = stl_binario(3, b"x");
+        v.push(0x01); // un byte de más: la longitud ya no cuadra con 84 + 50·n
+        assert!(!matches!(
+            detect(&v, None),
+            Detected::Unsupported(Unsupported { kind: UnsupportedKind::StlModel, .. })
+        ));
+        let cero = stl_binario(0, b"x");
+        assert!(!matches!(
+            detect(&cero, None),
+            Detected::Unsupported(Unsupported { kind: UnsupportedKind::StlModel, .. })
+        ));
+    }
+
+    fila!(
+        ply_ascii,
+        b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nend_header\n0 0 0\n".to_vec(),
+        None,
+        Clase::U(UnsupportedKind::PlyModel)
+    );
+    fila!(
+        ply_binario,
+        {
+            let mut v = b"ply\r\nformat binary_little_endian 1.0\nend_header\n".to_vec();
+            v.extend_from_slice(&[0x80, 0x81, 0xFF, 0x00]);
+            v
+        },
+        None,
+        Clase::U(UnsupportedKind::PlyModel)
+    );
+    fila!(
+        la_palabra_ply_sola_no_es_ply,
+        b"ply the trade carefully\n".to_vec(),
+        None,
+        Clase::K(UnknownKind::Text)
+    );
+    fila!(
+        gltf_json,
+        br#"{"asset":{"version":"2.0"},"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[]}"#
+            .to_vec(),
+        None,
+        Clase::U(UnsupportedKind::GltfModel)
+    );
+    fila!(
+        glb_binario,
+        {
+            let mut v = b"glTF".to_vec();
+            v.extend_from_slice(&[2, 0, 0, 0, 0x20, 0, 0, 0]);
+            v
+        },
+        None,
+        Clase::U(UnsupportedKind::GltfModel)
+    );
+    fila!(
+        json_con_asset_pero_sin_escena_no_es_gltf,
+        br#"{"asset":"logo.png","tags":["a"]}"#.to_vec(),
+        None,
+        Clase::U(UnsupportedKind::JsonNotFold)
+    );
+
+    #[test]
+    fn los_modelos_3d_dicen_que_no_son_un_patron_y_que_hacer() {
+        for k in [
+            UnsupportedKind::ObjModel,
+            UnsupportedKind::StlModel,
+            UnsupportedKind::PlyModel,
+            UnsupportedKind::GltfModel,
+        ] {
+            let u = Unsupported::new(k, None);
+            assert!(u.reason.contains("modelo 3D"), "{}", u.reason);
+            assert!(u.suggestion.contains("FOLD, .cp, SVG o PDF"), "{}", u.suggestion);
+        }
+    }
+
+    /// La costura del diagrama de pasos: el tipo existe y se alcanza por la función, no
+    /// por `detect` (ninguna regla segura: lo demuestra el corpus de fixtures).
+    #[test]
+    fn el_diagrama_de_pasos_se_alcanza_por_la_costura_y_no_por_detect() {
+        let u = unsupported_from_steps("6 paneles disjuntos");
+        assert_eq!(u.kind, UnsupportedKind::StepsDiagram);
+        assert!(u.reason.contains("diagrama de pasos") && u.reason.contains("6 paneles"));
+        assert!(u.suggestion.contains("patrón de pliegues"));
+        // Ninguna de las entradas de prueba del repo lo produce.
+        for bytes in [OBJ.as_bytes(), b"%PDF-1.4\n", b"<svg/>", b"hola"] {
+            assert!(!matches!(
+                detect(bytes, None),
+                Detected::Unsupported(Unsupported { kind: UnsupportedKind::StepsDiagram, .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn los_selectores_ofrecen_las_extensiones_de_los_modelos_3d() {
+        for e in ["obj", "stl", "ply", "gltf", "glb"] {
+            assert!(DETECTABLE_EXTENSIONS.contains(&e), "falta .{e}");
+        }
+    }
+
+    /// F3.6: la sugerencia del texto no reconocido nombra el botón REAL y dónde
+    /// está (no promete un botón que el usuario no ve).
+    #[test]
+    fn la_sugerencia_del_texto_desconocido_nombra_el_boton_y_donde_esta() {
+        let Detected::Unknown(u) = detect(b"hola mundo, esto no es un patron", None) else {
+            panic!("texto desconocido");
+        };
+        assert!(u.suggestion.contains("Abrir igualmente como .cp"), "{}", u.suggestion);
+        assert!(u.suggestion.contains("Importar patrón"), "{}", u.suggestion);
     }
 }
