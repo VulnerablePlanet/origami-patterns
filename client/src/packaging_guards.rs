@@ -121,3 +121,45 @@ fn about_toml_acepta_la_lista_del_diseno_y_los_dos_targets() {
     assert!(about.contains("x86_64-unknown-linux-gnu"));
     assert!(read("packaging/about/about.hbs").contains("{{#each overview}}"));
 }
+
+/// Etiqueta `<link data-trunk rel="rust" href="Cargo.toml" …>` del cliente (la del propio
+/// paquete, no la del worker, que apunta a `../figure-worker/Cargo.toml`). Se inspecciona SOLO
+/// ella: el comentario del archivo menciona `data-bin` como texto.
+fn client_trunk_link(html: &str) -> Option<&str> {
+    html.match_indices("<link").find_map(|(start, _)| {
+        let rest = &html[start..];
+        let tag = &rest[..rest.find('>')? + 1];
+        (tag.contains("data-trunk")
+            && tag.contains("rel=\"rust\"")
+            && tag.contains("href=\"Cargo.toml\""))
+        .then_some(tag)
+    })
+}
+
+#[test]
+fn la_guarda_distingue_la_etiqueta_del_cliente_de_comentarios_y_worker() {
+    let html = concat!(
+        "<!-- no se declara `data-bin` -->
+",
+        "<link data-trunk rel=\"rust\" href=\"Cargo.toml\" data-target-name=\"x\" />
+",
+        "<link data-trunk rel=\"rust\" href=\"../figure-worker/Cargo.toml\" data-bin=\"w\" />
+",
+    );
+    let tag = client_trunk_link(html).expect("encuentra la etiqueta del cliente");
+    assert!(tag.contains("data-target-name"), "ve los atributos de SU etiqueta");
+    assert!(!tag.contains("data-bin"), "ni los del worker ni los del comentario");
+    assert_eq!(client_trunk_link("<html></html>"), None);
+}
+
+#[test]
+fn index_html_no_declara_nombre_de_binario_para_trunk() {
+    let html = read("client/index.html");
+    let tag = client_trunk_link(&html).expect("index.html enlaza el Cargo.toml del cliente");
+    for attr in ["data-target-name", "data-bin"] {
+        assert!(
+            !tag.contains(attr),
+            "`{attr}` rompe `trunk build` (D7, medido en el spike): Trunk nombra              `client-<hash>.js` por el paquete, así que `index.html` no se toca"
+        );
+    }
+}

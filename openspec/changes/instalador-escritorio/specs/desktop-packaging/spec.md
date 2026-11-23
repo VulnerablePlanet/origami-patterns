@@ -70,4 +70,4 @@ Cada paquete MUST incluir `LICENSE` (Apache-2.0) y `THIRD_PARTY_LICENSES`. [CI]
 #### Scenario: web intacta
 - GIVEN `client/index.html`
 - WHEN se lee
-- THEN `data-target-name` sigue apuntando a `client`
+- THEN NO declara `data-target-name` ni `data-bin` (D7: ese atributo rompe `trunk build`; sin él Trunk nombra `client-<hash>.js` por el paquete)

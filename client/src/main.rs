@@ -1,12 +1,34 @@
 //! Punto de entrada del visor 3D.
+// Release en Windows: subsistema `windows` (sin ventana de consola). Debug y `cargo run`
+// conservan la consola.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use bevy::prelude::*;
 use client::app::ClientPlugin;
 
+/// Plugins por defecto de Bevy. En release de escritorio el registro va a archivo
+/// (`logging`); si el archivo no se puede abrir, la aplicación arranca igualmente.
+fn default_plugins() -> impl PluginGroup {
+    let window = client::project_session::window_plugin();
+    #[cfg(all(not(target_arch = "wasm32"), not(debug_assertions)))]
+    {
+        use bevy::log::LogPlugin;
+        if client::logging::init_log_file(&client::logging::LogDirs::from_system()).is_ok() {
+            client::logging::install_panic_hook();
+        }
+        DefaultPlugins
+            .set(window)
+            .set(LogPlugin { fmt_layer: client::logging::file_fmt_layer, ..default() })
+    }
+    #[cfg(not(all(not(target_arch = "wasm32"), not(debug_assertions))))]
+    {
+        DefaultPlugins.set(window)
+    }
+}
+
 fn main() {
     let mut app = App::new();
-    app.add_plugins(DefaultPlugins.set(client::project_session::window_plugin()))
-        .add_plugins(ClientPlugin);
+    app.add_plugins(default_plugins()).add_plugins(ClientPlugin);
     // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
     // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
     // rojo permanente si el navegador no lo ofrece).

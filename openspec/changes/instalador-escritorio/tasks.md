@@ -15,16 +15,16 @@
 - [x] 0.8 Cierre de lote 0.
 
 ## Lote 1: binario, consola y registros (~5 archivos, ~10 tests)
-- [ ] 1.1 RED `log_dir_por_plataforma` [P] (spec «ruta del registro»; `logging.rs` no existe).
-- [ ] 1.2 GREEN `LogDirs`, `log_dir`, `log_file_name`, `KEEP_LOGS`; `pub mod logging` con `cfg(not(wasm32))` en `lib.rs`.
-- [ ] 1.3 RED `poda_ignora_ajenos_y_ordena_por_ms_no_por_texto` + `exceso_de_archivos_deja_n` [P] (spec «rotación»).
-- [ ] 1.4 GREEN `files_to_prune`.
-- [ ] 1.5 RED `panic_report_incluye_mensaje_y_ubicacion` [P] (spec «hook de pánico») → GREEN `panic_report`.
-- [ ] 1.6 RED `init_log_file_crea_carpeta_y_poda` (con `tempfile`; spec «carpeta inexistente») y `destino_no_escribible_no_es_fatal` → GREEN `init_log_file`, `file_fmt_layer`, `install_panic_hook`.
-- [ ] 1.7 `client/Cargo.toml`: `[[bin]] name = "origami-patterns"` y dep nativa `tracing-subscriber`; `main.rs`: `windows_subsystem` bajo `not(debug_assertions)`, `LogPlugin{fmt_layer}` e instalación del hook solo en release nativo; fallo de log = seguir sin archivo.
-- [ ] 1.8 RED/GREEN guarda: `client/index.html` conserva `data-target-name="client"` (spec «web intacta», D7: NO se toca).
-- [ ] 1.9 Verificación del renombrado: `cargo run -p client` con consola (no `cargo build`), `trunk build` conserva `client-<hash>.js` [M], y los 9 jobs de CI siguen verdes (revisar tras el push, sin `ci.skip` si hace falta) [CI].
-- [ ] 1.10 Cierre de lote 1.
+- [x] 1.1 RED `log_dir_por_plataforma` [P] (spec «ruta del registro»; `logging.rs` no existe).
+- [x] 1.2 GREEN `LogDirs`, `log_dir`, `log_file_name`, `KEEP_LOGS`; `pub mod logging` con `cfg(not(wasm32))` en `lib.rs`.
+- [x] 1.3 RED `poda_ignora_ajenos_y_ordena_por_ms_no_por_texto` + `exceso_de_archivos_deja_n` [P] (spec «rotación»).
+- [x] 1.4 GREEN `files_to_prune`.
+- [x] 1.5 RED `panic_report_incluye_mensaje_y_ubicacion` [P] (spec «hook de pánico») → GREEN `panic_report`.
+- [x] 1.6 RED `init_log_file_crea_carpeta_y_poda` (con `tempfile`; spec «carpeta inexistente») y `destino_no_escribible_no_es_fatal` → GREEN `init_log_file`, `file_fmt_layer`, `install_panic_hook`.
+- [x] 1.7 `client/Cargo.toml`: `[[bin]] name = "origami-patterns"` y dep nativa `tracing-subscriber`; `main.rs`: `windows_subsystem` bajo `not(debug_assertions)`, `LogPlugin{fmt_layer}` e instalación del hook solo en release nativo; fallo de log = seguir sin archivo.
+- [x] 1.8 RED/GREEN guarda: `client/index.html` NO declara `data-target-name` ni `data-bin` (spec «web intacta», D7: el atributo rompe `trunk build`; el archivo NO se toca).
+- [ ] 1.9 (PARCIAL: renombrado verificado por `cargo metadata`/`clippy`; `trunk build` [M] y los 9 jobs [CI] pendientes del usuario) Verificación del renombrado: `cargo run -p client` con consola (no `cargo build`), `trunk build` conserva `client-<hash>.js` [M], y los 9 jobs de CI siguen verdes (revisar tras el push, sin `ci.skip` si hace falta) [CI].
+- [x] 1.10 Cierre de lote 1.
 
 ## Lote 2: argumentos de arranque (~5 archivos, ~12 tests)
 - [ ] 2.1 RED `deliver_dropped_sin_cliente_conserva_los_archivos` (H9, spec «orden de arranque») en `file_drop.rs`.

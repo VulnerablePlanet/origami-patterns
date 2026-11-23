@@ -66,6 +66,8 @@ pub mod keyboard;
 pub mod layer_shading;
 pub mod layers_job;
 pub mod legacy_autosave;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod logging;
 pub mod mv_assign_ui;
 #[cfg(test)]
 mod packaging_guards;

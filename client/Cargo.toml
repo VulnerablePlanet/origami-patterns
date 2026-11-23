@@ -8,6 +8,13 @@ repository.workspace = true
 publish.workspace = true
 description = "Cliente Bevy: visor 3D interactivo de crease patterns rígidamente plegables"
 
+# Nombre del binario de escritorio (D7): `origami-patterns` en lugar de `client`. El crate
+# sigue llamandose `client`: Trunk nombra `client-<hash>.js` por el PAQUETE, y NO se toca
+# `index.html` (`data-target-name` rompe `trunk build`, medido en el spike).
+[[bin]]
+name = "origami-patterns"
+path = "src/main.rs"
+
 [dependencies]
 engine = { path = "../engine" }
 # Núcleo puro del editor profesional (Fase 6.1): documento con capas/grupos/
@@ -128,6 +135,9 @@ rfd = "0.15"
 # de proyectos. Solo escritorio: `project-store` no la pide, `PlatformDirs` la
 # rellena el cliente.
 dirs = "7"
+# Capa de formato a archivo del registro de escritorio (`logging`): la misma crate que
+# `bevy_log` ya trae (0.3, sin versión nueva en el árbol).
+tracing-subscriber = "0.3"
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.

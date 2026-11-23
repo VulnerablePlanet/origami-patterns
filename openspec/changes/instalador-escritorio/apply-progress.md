@@ -24,3 +24,33 @@ Modo: Strict TDD. Artefactos: openspec.
 Puertas: fmt OK, clippy `-D warnings` OK, `cargo check --target wasm32-unknown-unknown -p client` OK, `cargo test -p client --lib packaging_guards` 5/5.
 
 Verificación de cargo-about: no instalado; su configuración se verifica en el job `release:licenses` (lote 6) y por la guarda de la lista aceptada.
+
+## Lote 1: binario, consola y registros (completo salvo verificaciones [M]/[CI] de 1.9)
+
+- [x] 1.1-1.6 `client/src/logging.rs` (nativo, `cfg(not(wasm32))` en `lib.rs`): `LogDirs` (+`from_system`), `log_dir`, `log_file_name`, `KEEP_LOGS`, `files_to_prune` (ordena por ms numérico, ignora ajenos), `panic_report`, `init_log_file`, `file_fmt_layer`, `install_panic_hook` (encadena el hook previo; traza con `Backtrace::force_capture`).
+- [x] 1.7 `[[bin]] name = "origami-patterns"` + `tracing-subscriber = "0.3"` nativa en `client/Cargo.toml`; `main.rs`: `windows_subsystem` bajo `not(debug_assertions)`, `LogPlugin { fmt_layer }` + hook solo en `all(not(wasm32), not(debug_assertions))`; si `init_log_file` falla, sigue con la consola de Bevy (sin hook).
+- [x] 1.8 guarda sobre la etiqueta `<link data-trunk rel="rust" href="Cargo.toml">` (`client_trunk_link`), no sobre el archivo entero; `index.html` sin tocar.
+- [ ] 1.9 PARCIAL. Hecho: `cargo metadata` expone el único bin `origami-patterns` (`cargo run -p client` lo elige); ningún script/README/CI nombra `client.exe` ni `target/release/client`. PENDIENTE del usuario: `trunk build` conserva `client-<hash>.js` [M] y los 9 jobs de CI [CI].
+- [x] 1.10 puertas de cierre (abajo).
+
+### TDD Cycle Evidence (lote 1)
+
+| Tarea | Test | RED | GREEN | REFACTOR |
+|-------|------|-----|-------|----------|
+| 1.1/1.2 | log_dir_por_plataforma, nombre_lleva_marca_y_pid | `todo!()` en las 5 funciones: 5 fallos | pasa | - |
+| 1.3/1.4 | poda_ignora_ajenos_y_ordena_por_ms_no_por_texto, exceso_de_archivos_deja_n | falla (todo!) | pasa | `parse_log_name` compartido |
+| 1.5 | panic_report_incluye_mensaje_y_ubicacion | falla (todo!) | pasa | - |
+| 1.6 | init_log_file_crea_carpeta_y_poda, destino_no_escribible_no_es_fatal | fallan (todo!) | pasan | poda deja KEEP_LOGS-1 + el nuevo |
+| 1.8 | la_guarda_distingue_la_etiqueta_del_cliente_de_comentarios_y_worker, index_html_no_declara_nombre_de_binario_para_trunk | fallan (todo!) | pasan | - |
+
+Nota: `index_html_no_declara...` nace verde contra el HTML real (la guarda protege un estado ya correcto); su RED honesto es el test sintético, que prueba que la guarda SÍ ve `data-target-name` en la etiqueta del cliente y NO ve `data-bin` del comentario ni del worker.
+
+### Puertas de cierre del lote 1
+- `cargo fmt --all -- --check` OK.
+- `cargo clippy --workspace -- -D warnings` OK; además la rama release de `main.rs` (invisible en debug) comprobada con `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client -- -D warnings` en un target-dir aparte (borrado): OK, sin compilar release.
+- `cargo check --target wasm32-unknown-unknown -p client` OK.
+- `cargo test -p client --lib`: 1149 passed, 0 failed, 7 ignored (incluye logging 7/7 y packaging_guards 7/7).
+
+### Hallazgos
+- API real bevy_log 0.18.1: `LogPlugin::fmt_layer: fn(&mut App) -> Option<BoxedFmtLayer>`, `BoxedFmtLayer = Box<dyn Layer<PreFmtSubscriber> + Send + Sync>` exportado como `bevy::log::BoxedFmtLayer`; `None` = formateador por defecto (stderr).
+- El disco C: se llenó (0 bytes): rompió el enlazado con `LNK1318` (falso «PDB LIMIT») y `rustc-LLVM ERROR: no space on device`. No es un fallo del código.
