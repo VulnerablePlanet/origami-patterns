@@ -19,9 +19,10 @@ use crate::flat_fold::{
 };
 
 /// Tolerancia angular ÚNICA de las tablas locales (radianes): igualdad de sectores, Kawasaki,
-/// BLB y crimps, en el interior y en el borde. No la 0,1° del lote 0: con ella el SAT aceptaría
-/// vértices que `diagnose_flat` rechaza.
-pub const LOCAL_ANGLE_TOLERANCE: f64 = 1e-6;
+/// BLB y crimps, en el interior y en el borde. Es LA MISMA constante de `diagnose_flat`
+/// (se reexporta, no se copia): si divergieran, el SAT aceptaría vértices que el diagnóstico
+/// rechaza. No la 0,1° del lote 0.
+pub use crate::flat_diagnosis::LOCAL_ANGLE_TOLERANCE;
 
 /// Tope del GRADO EFECTIVO de un vértice: sus pliegues con más de un valor local posible
 /// (M/V libre o «sin plegar»). La enumeración cuesta hasta `3^grado` tuplas; por encima del
