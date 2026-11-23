@@ -229,16 +229,36 @@ pub fn count_flat_foldable_assignments(
     if kawasaki_residual(sector_angles) > tolerance {
         return Ok(0);
     }
-    let ids: Vec<CreaseId> = (0..d).collect();
-    let mut count = 0usize;
-    for mask in 0u32..(1u32 << d) {
-        let mountain: Vec<bool> = (0..d).map(|i| mask & (1 << i) != 0).collect();
-        let star = Star { ids: ids.clone(), mountain, sectors: sector_angles.to_vec() };
-        if blb_scan(&star, tolerance).is_none() && crimp_foldable(&star, tolerance) {
-            count += 1;
-        }
-    }
+    let count = (0u32..(1u32 << d))
+        .filter(|&mask| assignment_foldable(sector_angles, mask, tolerance))
+        .count();
     Ok(count)
+}
+
+/// Decide si UNA asignación M/V (`mountain_mask`: el bit `i` = crease `i` es
+/// montaña) pliega plano un cono con esos sectores cíclicos. Es el oráculo
+/// por tupla del asignador M/V: Kawasaki + BLB (clásico y generalizado) + crimp,
+/// exactamente la cadena de `vertex_flat_foldable_kind`, así que una tabla
+/// construida con él coincide con el validador (test cruzado en
+/// `assignment::table`).
+///
+/// Precondición: `sectors.len() <= 32` (la máscara es `u32`) y sectores finitos.
+/// Grado 0 o impar → `false`.
+pub(crate) fn assignment_foldable(sectors: &[f64], mountain_mask: u32, tolerance: f64) -> bool {
+    let d = sectors.len();
+    debug_assert!(d <= 32, "la mascara u32 no cubre el grado {d}");
+    if d == 0 || !d.is_multiple_of(2) {
+        return false;
+    }
+    if kawasaki_residual(sectors) > tolerance {
+        return false;
+    }
+    let star = Star {
+        ids: (0..d).collect(),
+        mountain: (0..d).map(|i| mountain_mask & (1 << i) != 0).collect(),
+        sectors: sectors.to_vec(),
+    };
+    blb_scan(&star, tolerance).is_none() && crimp_foldable(&star, tolerance)
 }
 
 // ===========================================================================
@@ -544,4 +564,46 @@ fn crimp(star: &Star, i: usize) -> Star {
         j = (j + 1) % d;
     }
     Star { ids, mountain, sectors }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f64::consts::PI;
+
+    const TOL: f64 = 1e-9;
+
+    /// Cuenta con `assignment_foldable` las máscaras plegables de un cono.
+    fn contar_por_mascara(sectors: &[f64]) -> usize {
+        let d = sectors.len();
+        (0u32..(1u32 << d)).filter(|&m| assignment_foldable(sectors, m, TOL)).count()
+    }
+
+    #[test]
+    fn assignment_foldable_igual_al_conteo() {
+        let beta = 62.0_f64.to_radians();
+        let casos: Vec<(&str, Vec<f64>, usize)> = vec![
+            // Miura: 6 asignaciones (ver `miura_degree4_vertex_has_six_...`).
+            ("miura", vec![beta, beta, PI - beta, PI - beta], 6),
+            // Waterbomb: grado 8 equiangular.
+            ("waterbomb", vec![PI / 4.0; 8], 0),
+            // Grado 4 genérico: 4 asignaciones.
+            ("generico4", vec![0.8, 1.2, PI - 0.8, PI - 1.2], 4),
+            // Kawasaki roto: ninguna.
+            ("kawasaki_roto", vec![1.0, 1.0, 1.0, PI * 2.0 - 3.0], 0),
+            // Grado impar: ninguna.
+            ("impar", vec![2.0 * PI / 3.0; 3], 0),
+        ];
+        for (nombre, sectors, esperado_fijo) in casos {
+            let por_conteo = count_flat_foldable_assignments(&sectors, TOL).unwrap();
+            let por_mascara = contar_por_mascara(&sectors);
+            assert_eq!(por_mascara, por_conteo, "{nombre}: mascara != conteo");
+            if nombre != "waterbomb" {
+                assert_eq!(por_conteo, esperado_fijo, "{nombre}: cifra de referencia");
+            } else {
+                // El conteo del waterbomb se mide, no se asume: debe ser NO trivial.
+                assert!(por_conteo > 0, "waterbomb sin ninguna asignacion plegable");
+            }
+        }
+    }
 }
