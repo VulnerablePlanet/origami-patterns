@@ -54,3 +54,39 @@ Nota: `index_html_no_declara...` nace verde contra el HTML real (la guarda prote
 ### Hallazgos
 - API real bevy_log 0.18.1: `LogPlugin::fmt_layer: fn(&mut App) -> Option<BoxedFmtLayer>`, `BoxedFmtLayer = Box<dyn Layer<PreFmtSubscriber> + Send + Sync>` exportado como `bevy::log::BoxedFmtLayer`; `None` = formateador por defecto (stderr).
 - El disco C: se llenó (0 bytes): rompió el enlazado con `LNK1318` (falso «PDB LIMIT») y `rustc-LLVM ERROR: no space on device`. No es un fallo del código.
+
+## Lote 2: argumentos de arranque (completo salvo 2.7 [M], del usuario)
+
+- [x] 2.1/2.2 H9: `deliver_dropped` comprueba el cliente ANTES de `take_ready()`. Causa raiz: el orden antiguo (`take_ready()` y luego `let Some(client) = client else { return }`) sacaba los archivos del canal y los tiraba en silencio si el almacen aun no existia; con los argumentos de arranque eso es el caso normal en los primeros fotogramas.
+- [x] 2.3 `client/src/launch_args.rs` (nativo, `cfg(not(wasm32))`): `LaunchFiles`, `files_from_args` (usa `args_os`; ignora argv[0], `-*`/`--appimage-*`/`--`; `file://` con percent-decoding, `localhost` y `/C:/` de Windows; extension sin distinguir mayusculas; solo existentes).
+- [x] 2.4 `LaunchTarget`, `classify` (`<raiz>/<uuid-v4>/project.origami`, hija directa, `ProjectId::parse`).
+- [x] 2.5 `decide_abrir_tras_importar(files, created)`: UN archivo y UN proyecto.
+- [x] 2.6 `LaunchPlan`/`plan_launch` (puro), `resolve_targets` (canonicaliza, adaptador), `LaunchArgsRes`, `dispatch_launch_args` (una vez, espera `StoreClientRes` y `FolderSettingsRes`), `open_after_import`, `LaunchArgsPlugin`; `main.rs` lee `args_os` y registra el plugin (argumentos ignorados a `warn!`). `ProjectsScreenRes`: `expect_open_after_import`, `open_after_import_if_ready`, aviso «Se importo una copia de ...» y apertura tras importar.
+- [ ] 2.7 [M] PENDIENTE (usuario). Probar con `cargo run -p client -- <archivo>` (carpeta de proyectos configurada = R): (a) `R/<uuid>/project.origami` se abre como proyecto; (b) un `.origami` fuera de R se importa, se abre y sale el aviso «copia»; (c) un `.cp` (y `.fold/.svg/.pdf`) igual que arrastrarlo; (d) con el mismo proyecto abierto en otra instancia, abre en solo lectura con aviso; (e) dos archivos: lista con ambos destacados y ninguno abierto; (f) ruta con espacios y `file:///...%20...`.
+- [x] 2.8 puertas de cierre (abajo).
+
+### TDD Cycle Evidence (lote 2)
+
+| Tarea | Test | RED | GREEN | REFACTOR |
+|-------|------|-----|-------|----------|
+| 2.1/2.2 | file_drop::deliver_dropped_sin_cliente_conserva_los_archivos | fallo real: «se perdio al entregar sin cliente» (left vacio) | pasa | comentario H9 |
+| 2.3 | 9 tests de `files_from_args`/`path_from_file_url` (mixtos, solo argv0, banderas, mayusculas, espacios, file://, malformada, letra de unidad, no UTF-8) | `todo!()` en la funcion: fallan | pasan | fmt |
+| 2.4 | 3 de `classify` + 2 de `resolve_targets` | `todo!()`: fallan | pasan | - |
+| 2.5 | decide_abrir_solo_con_un_archivo_y_un_proyecto | `todo!()` | pasa | movida a `projects_ui` (portable) y reexportada |
+| 2.6 | 4 de `plan_launch`, 2 de `dispatch_launch_args` (espera al almacen y una sola vez; abre el proyecto de la raiz), 4 en `tests_import_hilo` (listo para abrir, varios no abren, soltar no abre, fallo no abre) | `plan_launch`/`resolve_targets` en `todo!()`; los de `ProjectsScreenRes` se escribieron junto a la implementacion (honestidad: sin RED propio) | pasan | - |
+
+Nota TDD: los cuerpos de `files_from_args`, `classify`, `plan_launch` y `resolve_targets` se escribieron antes que los tests y se reemplazaron por `todo!()` para comprobar el RED de los tests (fallan por `todo!`), luego se restauraron. Los 4 tests de `ProjectsScreenRes` y los 2 del despacho no tuvieron RED independiente.
+
+### Desviaciones del diseno
+- `decide_abrir_tras_importar` vive en `projects_ui.rs` (compila tambien a wasm) y `launch_args` la reexporta; el diseno la ponia en `launch_args`.
+- `files_from_args` SI exige que el archivo exista (el diseno decia «no exige existencia»; la spec y las notas del orquestador mandan: solo existentes). `LaunchFiles.ignored` lista lo descartado.
+- Extensiones fijadas en `LAUNCH_EXTENSIONS` (origami, cp, fold, svg, pdf = la spec), no las del registro de `formats` (que incluye png).
+- El «abrir tras importar» usa una expectativa `expect_open_after` (numero de archivos) en vez de pasar el marcador por el canal de `DropRes`: lo consume el siguiente `import_files` de ese tamano. Riesgo teorico: un arrastre del mismo tamano en la ventana de milisegundos del arranque.
+- Varios archivos con `.origami` de la raiz: no se abre ninguno; el proyecto se avisa con enlace «abrir» en la lista.
+- Bloqueado: no se reinventa nada; `open_project` ya cae en `Locked` -> solo lectura con aviso (ADR-0013).
+
+### Puertas de cierre del lote 2
+- `cargo fmt --all -- --check` OK.
+- `cargo clippy --workspace -- -D warnings` OK.
+- `cargo check --target wasm32-unknown-unknown -p client` OK.
+- `cargo test -p client --lib`: 1175 passed, 0 failed, 7 ignored (antes 1149: +26).

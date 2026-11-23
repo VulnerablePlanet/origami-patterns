@@ -27,14 +27,14 @@
 - [x] 1.10 Cierre de lote 1.
 
 ## Lote 2: argumentos de arranque (~5 archivos, ~12 tests)
-- [ ] 2.1 RED `deliver_dropped_sin_cliente_conserva_los_archivos` (H9, spec «orden de arranque») en `file_drop.rs`.
-- [ ] 2.2 GREEN `let Some(client) = … else { return }` ANTES de `take_ready()`.
-- [ ] 2.3 RED `files_from_args`: mixtos, solo argv[0], `file://`, espacios, no UTF-8, `--appimage-*` (spec «argumentos mixtos»/«sin argumentos») → GREEN `launch_args.rs` (`LaunchFiles`, `files_from_args`).
-- [ ] 2.4 RED `classify`: raíz/uuid válido, `..`, uuid inválido, nieta, otro nombre, fuera (spec «dentro de la carpeta») → GREEN `LaunchTarget`, `classify`.
-- [ ] 2.5 RED `decide_abrir_tras_importar` [P]: UN archivo y UN proyecto → abrir; varios → no abrir (D5, spec «varios archivos»).
-- [ ] 2.6 GREEN `LaunchArgsRes` + `dispatch_launch_args` (una vez, con `StoreClientRes`; canonicaliza en el adaptador; `projects_ui.rs` abre tras importar y avisa).
-- [ ] 2.7 Verificación [M]: `.origami` dentro, fuera, `.cp`, bloqueado (solo lectura) lanzados por `cargo run -p client -- <archivo>`.
-- [ ] 2.8 Cierre de lote 2.
+- [x] 2.1 RED `deliver_dropped_sin_cliente_conserva_los_archivos` (H9, spec «orden de arranque») en `file_drop.rs`.
+- [x] 2.2 GREEN `let Some(client) = … else { return }` ANTES de `take_ready()`.
+- [x] 2.3 RED `files_from_args`: mixtos, solo argv[0], `file://`, espacios, no UTF-8, `--appimage-*` (spec «argumentos mixtos»/«sin argumentos») → GREEN `launch_args.rs` (`LaunchFiles`, `files_from_args`).
+- [x] 2.4 RED `classify`: raíz/uuid válido, `..`, uuid inválido, nieta, otro nombre, fuera (spec «dentro de la carpeta») → GREEN `LaunchTarget`, `classify`.
+- [x] 2.5 RED `decide_abrir_tras_importar` [P]: UN archivo y UN proyecto → abrir; varios → no abrir (D5, spec «varios archivos»).
+- [x] 2.6 GREEN `LaunchArgsRes` + `dispatch_launch_args` (una vez, con `StoreClientRes`; canonicaliza en el adaptador; `projects_ui.rs` abre tras importar y avisa).
+- [ ] 2.7 (PENDIENTE del usuario, ver apply-progress) Verificación [M]: `.origami` dentro, fuera, `.cp`, bloqueado (solo lectura) lanzados por `cargo run -p client -- <archivo>`.
+- [x] 2.8 Cierre de lote 2.
 
 ## Lote 3: integración XDG de Linux (~4 archivos, ~10 tests) [SPIKE: XML y `.desktop`]
 - [ ] 3.1 Crear `packaging/linux/origami-patterns.xml` (`*.origami`, `*.cp`, `*.fold`) [SPIKE].

@@ -40,5 +40,15 @@ fn main() {
     // web vive en memoria mientras dura la sesión).
     #[cfg(not(target_arch = "wasm32"))]
     app.insert_resource(client::final_figure::TrackDiskRes::from_system());
+    // Archivos recibidos como argumentos (doble clic en un `.origami`, «Abrir con…»).
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let files = client::launch_args::files_from_args(std::env::args_os());
+        for ignored in &files.ignored {
+            warn!("argumento ignorado (no existe o no se soporta): {ignored}");
+        }
+        app.insert_resource(client::launch_args::LaunchArgsRes::new(files.paths))
+            .add_plugins(client::launch_args::LaunchArgsPlugin);
+    }
     app.run();
 }

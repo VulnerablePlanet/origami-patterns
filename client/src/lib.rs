@@ -63,6 +63,8 @@ pub mod import_alert;
 pub mod input_gate;
 pub mod input_map;
 pub mod keyboard;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod launch_args;
 pub mod layer_shading;
 pub mod layers_job;
 pub mod legacy_autosave;

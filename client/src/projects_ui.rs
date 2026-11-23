@@ -215,11 +215,22 @@ impl std::fmt::Debug for Planner {
 #[derive(Debug, Default)]
 struct ImportBatch {
     pending: usize,
+    /// Cuántos archivos traía el lote (para decidir si se abre el resultado, D5).
+    files: usize,
+    /// El lote viene de los argumentos de arranque y puede abrirse al terminar.
+    open_after: bool,
     created: Vec<(ProjectId, String)>,
     notes: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     /// Los fallidos que merecen el diálogo de alerta (tipo no soportado o vetado).
     alerts: Vec<crate::import_alert::ImportAlert>,
+}
+
+/// D5 (`instalador-escritorio`): tras importar un lote se abre el proyecto resultante
+/// solo si traía UN archivo y creó UN proyecto. Con varios, o con fallos, la lista se
+/// queda a la vista con lo importado destacado.
+pub fn decide_abrir_tras_importar(files: usize, created: usize) -> bool {
+    files == 1 && created == 1
 }
 
 /// Lo que el usuario pidió en el último fotograma pintado.
@@ -454,6 +465,11 @@ pub struct ProjectsScreenRes {
     viewport: std::ops::Range<usize>,
     /// Contador de «pasadas» de miniaturas (marca el uso de cada hueco).
     thumb_tick: u64,
+    /// Los argumentos de arranque pidieron importar este número de archivos y abrir el
+    /// resultado si es uno solo; lo consume el siguiente `import_files` de ese tamaño.
+    expect_open_after: Option<usize>,
+    /// Proyecto recién importado desde los argumentos de arranque, listo para abrir.
+    open_after_import: Option<ProjectId>,
 }
 
 impl Default for ProjectsScreenRes {
@@ -506,6 +522,8 @@ impl Default for ProjectsScreenRes {
             thumbs: HashMap::new(),
             viewport: 0..0,
             thumb_tick: 0,
+            expect_open_after: None,
+            open_after_import: None,
         }
     }
 }
@@ -839,7 +857,16 @@ impl ProjectsScreenRes {
         }
         let batch_id = self.next_batch;
         self.next_batch += 1;
-        self.batches.insert(batch_id, ImportBatch { pending: files.len(), ..Default::default() });
+        let open_after = self.expect_open_after.take_if(|n| *n == files.len()).is_some();
+        self.batches.insert(
+            batch_id,
+            ImportBatch {
+                pending: files.len(),
+                files: files.len(),
+                open_after,
+                ..Default::default()
+            },
+        );
         let mut jobs = Vec::new();
         for file in files {
             let IncomingFile { name, bytes } = file;
@@ -865,6 +892,23 @@ impl ProjectsScreenRes {
             });
         }
         self.import_finished_if_done(batch_id);
+    }
+
+    /// Los argumentos de arranque van a importar `files` archivos: si el lote es de UNO
+    /// y crea UN proyecto, se abrirá al terminar (D5).
+    pub fn expect_open_after_import(&mut self, files: usize) {
+        self.expect_open_after = Some(files);
+    }
+
+    /// Abre el proyecto que dejó listo una importación del arranque, en cuanto la
+    /// pantalla puede (no hay otro «crear / abrir» en marcha).
+    pub fn open_after_import_if_ready(&mut self, client: &mut StoreClientRes) {
+        let Some(id) = self.open_after_import else { return };
+        if self.is_busy() {
+            return;
+        }
+        self.open_after_import = None;
+        self.open_project(id, client);
     }
 
     /// Recoge lo que el hilo de decodificación ya terminó y lo pasa al almacén.
@@ -954,6 +998,10 @@ impl ProjectsScreenRes {
             return;
         }
         let Some(done) = self.batches.remove(&batch) else { return };
+        let open_it = done.open_after && decide_abrir_tras_importar(done.files, done.created.len());
+        if let (true, Some((id, _))) = (open_it, done.created.first()) {
+            self.open_after_import = Some(*id);
+        }
         self.import_alerts.extend(done.alerts.iter().cloned());
         if let Some((last, _)) = done.created.last() {
             self.highlight = Some(*last);
@@ -964,6 +1012,11 @@ impl ProjectsScreenRes {
         let mut said: Vec<(Level, String, Option<ProjectId>)> = Vec::new();
         match done.created.as_slice() {
             [] => {}
+            [(id, name)] if open_it => said.push((
+                Level::Info,
+                format!("Se importó una copia de «{name}» en tu carpeta de proyectos."),
+                Some(*id),
+            )),
             [(id, name)] => said.push((Level::Info, format!("Se importó «{name}»."), Some(*id))),
             many => {
                 said.push((Level::Info, format!("Se importaron {} proyectos.", many.len()), None))

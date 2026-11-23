@@ -152,11 +152,14 @@ pub fn deliver_dropped(
     mut state: ResMut<ProjectsScreenRes>,
     client: Option<NonSendMut<StoreClientRes>>,
 ) {
+    // H9: el cliente se comprueba ANTES de drenar el canal. Con el orden contrario,
+    // los archivos leidos antes de que el almacen exista (p. ej. los de los argumentos
+    // de arranque) se sacaban de la cola y se tiraban en silencio.
+    let Some(mut client) = client else { return };
     let files = drop.take_ready();
     if files.is_empty() {
         return;
     }
-    let Some(mut client) = client else { return };
     state.import_files(files, &mut client);
 }
 
@@ -317,6 +320,29 @@ mod tests {
         let editor = hint_text(&AppScreen::Editor(id));
         assert!(editor.contains("proyecto nuevo"), "{editor}");
         assert_ne!(editor, hint_text(&AppScreen::Projects));
+    }
+
+    /// H9 (spec «orden de arranque»): sin cliente del almacén los archivos leídos NO se
+    /// pierden; se quedan en el canal hasta que aparece.
+    #[test]
+    fn deliver_dropped_sin_cliente_conserva_los_archivos() {
+        let mut app = App::new();
+        app.init_resource::<DropRes>().init_resource::<ProjectsScreenRes>();
+        app.add_systems(Update, deliver_dropped);
+        let archivo = IncomingFile { name: "a.fold".into(), bytes: Ok(b"{}".to_vec()) };
+        app.world().resource::<DropRes>().tx.send(vec![archivo.clone()]).unwrap();
+
+        app.update(); // sin StoreClientRes
+        let aun_en_cola = app.world().resource::<DropRes>().take_ready();
+        assert_eq!(aun_en_cola, vec![archivo.clone()], "se perdio al entregar sin cliente");
+
+        // Con cliente, el archivo SI se entrega a la importacion.
+        app.world().resource::<DropRes>().tx.send(vec![archivo]).unwrap();
+        app.world_mut().insert_non_send_resource(StoreClientRes::inline());
+        app.update();
+        assert!(app.world().resource::<DropRes>().take_ready().is_empty());
+        let estado = app.world().resource::<ProjectsScreenRes>();
+        assert!(estado.importing() > 0 || !estado.notices().is_empty(), "no llego a importar");
     }
 
     fn textos(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {

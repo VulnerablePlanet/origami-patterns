@@ -88,3 +88,52 @@ fn mas_archivos_que_el_tope_se_avisa_y_solo_se_importa_el_tope() {
         state.notices()
     );
 }
+
+// --- Argumentos de arranque (instalador-escritorio, lote 2, D5) ---------------------
+
+#[test]
+fn un_archivo_de_arranque_que_crea_un_proyecto_lo_deja_listo_para_abrir() {
+    let (mut state, mut c) = con_hilo();
+    state.expect_open_after_import(1);
+    state.import_files(vec![fold("a.fold")], &mut c);
+    hasta_terminar(&mut state, &mut c);
+    let id = state.open_after_import.expect("un archivo y un proyecto: se abre");
+    assert!(
+        state.notices().iter().any(|n| n.text.contains("copia de «a.fold»")),
+        "{:?}",
+        state.notices()
+    );
+    state.open_after_import_if_ready(&mut c);
+    assert_eq!(state.open_after_import, None, "se consume una sola vez");
+    assert_eq!(state.flow, Flow::Opening(id), "empezo a abrirlo");
+}
+
+#[test]
+fn varios_archivos_de_arranque_se_importan_sin_abrir_ninguno() {
+    let (mut state, mut c) = con_hilo();
+    state.expect_open_after_import(2);
+    state.import_files(vec![fold("a.fold"), fold("b.fold")], &mut c);
+    hasta_terminar(&mut state, &mut c);
+    assert_eq!(state.open_after_import, None);
+    state.open_after_import_if_ready(&mut c);
+    assert_eq!(state.flow, Flow::Idle);
+    assert!(state.notices().iter().any(|n| n.text.contains("Se importaron 2")));
+}
+
+#[test]
+fn un_archivo_soltado_nunca_se_abre_solo() {
+    let (mut state, mut c) = con_hilo();
+    state.import_files(vec![fold("a.fold")], &mut c);
+    hasta_terminar(&mut state, &mut c);
+    assert_eq!(state.open_after_import, None, "el arrastre no pidio abrir");
+}
+
+#[test]
+fn si_el_unico_archivo_de_arranque_falla_no_se_abre_nada() {
+    let (mut state, mut c) = con_hilo();
+    state.expect_open_after_import(1);
+    let roto = IncomingFile { name: "roto.cp".into(), bytes: Err("no se pudo leer".into()) };
+    state.import_files(vec![roto], &mut c);
+    hasta_terminar(&mut state, &mut c);
+    assert_eq!(state.open_after_import, None);
+}
