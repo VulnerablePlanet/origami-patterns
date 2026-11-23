@@ -59,6 +59,7 @@ pub mod folder_settings;
 pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
+pub mod import_alert;
 pub mod input_gate;
 pub mod input_map;
 pub mod keyboard;

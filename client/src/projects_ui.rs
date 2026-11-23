@@ -178,7 +178,7 @@ pub const MAX_IMPORT_FILES: usize = 24;
 struct Planned {
     batch: u64,
     name: String,
-    result: Result<(crate::file_io::IncomingPlan, Vec<u8>), String>,
+    result: Result<(crate::file_io::IncomingPlan, Vec<u8>), crate::import_alert::ImportFailure>,
 }
 
 fn plan_one(batch: u64, name: String, bytes: Vec<u8>) -> Planned {
@@ -218,6 +218,8 @@ struct ImportBatch {
     created: Vec<(ProjectId, String)>,
     notes: Vec<(String, String)>,
     failed: Vec<(String, String)>,
+    /// Los fallidos que merecen el diálogo de alerta (tipo no soportado o vetado).
+    alerts: Vec<crate::import_alert::ImportAlert>,
 }
 
 /// Lo que el usuario pidió en el último fotograma pintado.
@@ -427,6 +429,8 @@ pub struct ProjectsScreenRes {
     import_requested: bool,
     /// El resumen de la última importación terminada (lo recoge quien no pinta los avisos).
     import_report: Option<String>,
+    /// Las alertas de los archivos que no se pudieron importar, pendientes del diálogo.
+    import_alerts: Vec<crate::import_alert::ImportAlert>,
     /// El proyecto recién creado con «+ Nuevo proyecto», hasta que se entra en él.
     just_created: Option<ProjectId>,
     /// Avisos no modales con «Deshacer».
@@ -484,6 +488,7 @@ impl Default for ProjectsScreenRes {
             next_batch: 1,
             import_requested: false,
             import_report: None,
+            import_alerts: Vec::new(),
             just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
             view: ListView::Projects,
@@ -804,6 +809,12 @@ impl ProjectsScreenRes {
         self.import_report.take()
     }
 
+    /// Las alertas de los archivos que no se importaron (UNA lista por importación
+    /// terminada, para un solo diálogo), una sola vez.
+    pub fn take_import_alerts(&mut self) -> Vec<crate::import_alert::ImportAlert> {
+        std::mem::take(&mut self.import_alerts)
+    }
+
     /// Importa los archivos elegidos (PM-IMP-1): CADA UNO crea un proyecto nuevo y NO
     /// se abre; se destaca en la lista. Un `.origami` lo importa el almacén; FOLD,
     /// CP, SVG, PDF y PNG se convierten a documento y se guardan en un proyecto
@@ -880,7 +891,7 @@ impl ProjectsScreenRes {
                 let req = client.submit(StoreRequest::Create { name: file_stem(&name) });
                 self.track(req, Tag::ImportCreate { batch, name, pattern });
             }
-            Err(why) => self.import_failed(batch, name, why),
+            Err(why) => self.import_rejected(batch, name, why),
         }
         self.import_finished_if_done(batch);
     }
@@ -903,6 +914,21 @@ impl ProjectsScreenRes {
     /// el modo en línea; las del hilo lo piden con esto.
     pub fn use_planning_thread(&mut self) {
         self.planner.inline = false;
+    }
+
+    /// Un archivo que no entró por lo que SU CONTENIDO es: si es una alerta (tipo no
+    /// soportado o vetado) además del aviso va al diálogo; una malformación solo al aviso.
+    fn import_rejected(
+        &mut self,
+        batch: u64,
+        name: String,
+        why: crate::import_alert::ImportFailure,
+    ) {
+        use crate::import_alert::ImportFailure;
+        if let (ImportFailure::Alert(alert), Some(b)) = (&why, self.batches.get_mut(&batch)) {
+            b.alerts.push((**alert).clone().with_file(&name).for_list());
+        }
+        self.import_failed(batch, name, why.to_string());
     }
 
     fn import_failed(&mut self, batch: u64, name: String, why: String) {
@@ -928,6 +954,7 @@ impl ProjectsScreenRes {
             return;
         }
         let Some(done) = self.batches.remove(&batch) else { return };
+        self.import_alerts.extend(done.alerts.iter().cloned());
         if let Some((last, _)) = done.created.last() {
             self.highlight = Some(*last);
             self.list_stale = true; // la lista se vuelve a pedir
@@ -1926,11 +1953,15 @@ pub fn projects_clock(time: Res<Time>, mut state: ResMut<ProjectsScreenRes>) {
 pub fn projects_actions(
     time: Res<Time>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
+    alert: Option<Res<crate::import_alert::ImportAlertRes>>,
     mut state: ResMut<ProjectsScreenRes>,
     client: Option<NonSendMut<StoreClientRes>>,
 ) {
     let Some(mut client) = client else { return };
     let now = time.elapsed_secs_f64();
+    // Con el diálogo de alerta abierto el teclado es suyo (Escape, Intro): ningún
+    // atajo de la lista actúa por detrás.
+    let keys = keys.filter(|_| !alert.is_some_and(|a| a.is_open()));
     if let Some(keys) = keys {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
         if ctrl && keys.just_pressed(KeyCode::KeyN) {
@@ -2434,6 +2465,42 @@ mod tests {
     fn importar(state: &mut ProjectsScreenRes, c: &mut StoreClientRes, files: Vec<IncomingFile>) {
         state.import_files(files, c);
         assert!(pump(state, c).is_none(), "importar NUNCA abre el proyecto");
+    }
+
+    /// Varios archivos no soportados: UN solo lote de alertas, cada una con su nombre y
+    /// su causa, y se entrega una sola vez. El archivo bueno sí se importa.
+    #[test]
+    fn varios_archivos_fallidos_dejan_un_solo_lote_de_alertas() {
+        let jpeg = [0xFF, 0xD8, 0xFF, 0xE0, 0, 0x10, b'J', b'F', b'I', b'F', 0, 1];
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(
+            &mut state,
+            &mut c,
+            vec![
+                archivo("foto.jpg", &jpeg),
+                archivo("bueno.fold", FOLD_CUADRADO.as_bytes()),
+                archivo("vacio.txt", b"   \n"),
+            ],
+        );
+        let alertas = state.take_import_alerts();
+        let nombres: Vec<_> = alertas.iter().filter_map(|a| a.file.clone()).collect();
+        assert_eq!(nombres.len(), 2, "{alertas:?}");
+        assert!(nombres.contains(&"foto.jpg".to_string()));
+        assert!(nombres.contains(&"vacio.txt".to_string()));
+        assert!(alertas.iter().all(|a| a.force_cp.is_none()), "en la lista no se fuerza");
+        assert!(state.take_import_alerts().is_empty(), "una sola vez");
+    }
+
+    /// Un archivo que no se pudo LEER no es una alerta de tipo: va solo al aviso.
+    #[test]
+    fn un_archivo_que_no_se_pudo_leer_no_abre_alerta() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(
+            &mut state,
+            &mut c,
+            vec![IncomingFile { name: "x.fold".into(), bytes: Err("acceso denegado".into()) }],
+        );
+        assert!(state.take_import_alerts().is_empty());
     }
 
     fn nombres(state: &ProjectsScreenRes) -> Vec<String> {
