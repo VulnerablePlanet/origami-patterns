@@ -31,3 +31,7 @@
 # por sdd-init): se regenera con el skill `skill-registry`, no es artefacto
 # de SDD ni forma parte del historial del proyecto.
 /.atl/
+
+# Configuracion local de la herramienta Serena (MCP): es por maquina, no
+# forma parte del historial del proyecto.
+/.serena/
