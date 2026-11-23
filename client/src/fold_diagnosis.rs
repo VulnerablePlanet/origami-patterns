@@ -298,13 +298,7 @@ mod tests {
             Material::default(),
         )
         .unwrap();
-        crate::app::PhysicsView {
-            session,
-            cp,
-            distortion_checked: false,
-            refinement_tried: false,
-            refining_last_frame: None,
-        }
+        crate::app::PhysicsView::new(session, cp)
     }
 
     /// Un foco sobre el primer pliegue del patrón dado.

@@ -168,9 +168,9 @@ impl Importer for SvgImporter {
 // PDF
 // ---------------------------------------------------------------------------
 
-fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> String {
+fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> Option<String> {
     use crate::pdf_import::PdfNote;
-    match n {
+    let texto = match n {
         PdfNote::CurvedPath => {
             "un trazo con curvas se descarto entero: el motor no pliega curvas".to_string()
         }
@@ -218,7 +218,12 @@ fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> String {
         PdfNote::TrimmedOvershoot { count, longest } => format!(
             "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
         ),
-    }
+        // No se dice aqui: el aviso de asignacion lo da quien tiene el documento ya
+        // importado (`avisos_de_asignacion` del cliente, el mismo para TODOS los
+        // formatos). Darlo tambien desde el PDF lo repetiria con otras cifras.
+        PdfNote::AssignmentNotMountainValley { .. } => return None,
+    };
+    Some(texto)
 }
 
 pub struct PdfImporter;
@@ -236,7 +241,7 @@ impl Importer for PdfImporter {
     fn import(&self, input: &ImportInput<'_>) -> Result<ImportOutcome, ImportError> {
         let out = crate::pdf_import::parse_pdf(input.bytes)
             .map_err(|e| ImportError::from_parser(&e, detect::unsupported_from_pdf))?;
-        let avisos = out.notes.iter().map(pdf_note_text).collect();
+        let avisos = out.notes.iter().filter_map(pdf_note_text).collect();
         Ok(patron(out.cp, avisos, false))
     }
 }

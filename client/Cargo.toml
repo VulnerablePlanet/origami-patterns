@@ -17,6 +17,9 @@ formats = { path = "../formats" }
 # archivos y lógica única `DirStore`. Rust puro; las plataformas solo aportan
 # su adaptador (`StdVfs`, OPFS más adelante).
 project-store = { path = "../project-store" }
+# Figura final plana (cambio estado-plano-con-capas, F3-C): protocolo y bucle UNICO del job,
+# el mismo codigo que corre el Web Worker. Rust puro; compila nativo y wasm32.
+figure-protocol = { path = "../figure-protocol" }
 # Ids de proyecto: UUID v4. `project-store` no trae generador de azar (recibe un
 # `IdSource`); el cliente lo aporta con esta crate. En wasm32 la feature `js`
 # (abajo) delega en `crypto.getRandomValues`.
@@ -181,6 +184,8 @@ web-sys = { version = "0.3", features = [
     # Avisos entre pestañas (T21.2): `BroadcastChannel` es estable (sin unstable_apis);
     # `visibilitychange`, `focus` y `pagehide` van por `addEventListener` y `Reflect`.
     "BroadcastChannel",
+    # Web Worker de la figura final (F3-C1): el cálculo corre fuera del hilo de la ventana.
+    "Worker", "MessageEvent", "ErrorEvent", "Location",
 ] }
 
 [dev-dependencies]

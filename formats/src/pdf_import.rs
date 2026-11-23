@@ -91,6 +91,14 @@ pub enum PdfNote {
     /// (grado 3 sin par colineal). No se convierten en pliegue —seria inventarlo—
     /// pero se dice donde estan, para que el usuario decida.
     AuxiliaryAtBlockingVertex { positions: Vec<(f64, f64)> },
+    /// La asignacion LEIDA no es monte/valle: de los `degree_four` vertices
+    /// interiores de grado 4 (contados tras partir los cruces), solo
+    /// `maekawa_ok` cumplen Maekawa (3-1). Pasa cuando el fichero colorea por
+    /// otra cosa —la coloracion ESTRUCTURAL de Lang: crestas, bisagras, ejes—:
+    /// cada recta conserva su color de punta a punta y cada cruce sale 2-2 o
+    /// 4-0 con cualquier lectura. La asignacion queda como estaba, pero se dice
+    /// que no es del autor: el fichero solo trae la estructura.
+    AssignmentNotMountainValley { degree_four: usize, maekawa_ok: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1064,7 +1072,89 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         }
     }
 
+    if let Some((degree_four, maekawa_ok)) = assignment_not_mountain_valley(&cp) {
+        notes.push(PdfNote::AssignmentNotMountainValley { degree_four, maekawa_ok });
+    }
+
     Ok(PdfOutcome { cp, notes })
+}
+
+/// `Some((vertices interiores de grado 4, cuantos cumplen Maekawa))` si la asignacion de `cp`
+/// NO parece monte/valle (al menos [`MIN_GRADO_CUATRO`] de esos vertices y menos del 25 % cumple
+/// 3-1): el criterio del aviso [`PdfNote::AssignmentNotMountainValley`]. El editor lo usa sobre
+/// el patron abierto para ofrecer el calculo de montes y valles con la asignacion actual
+/// ignorada.
+pub fn assignment_not_mountain_valley(cp: &CreasePattern) -> Option<(usize, usize)> {
+    let (degree_four, maekawa_ok) = maekawa_de_grado_cuatro(cp)?;
+    (degree_four >= MIN_GRADO_CUATRO && maekawa_ok * 4 < degree_four)
+        .then_some((degree_four, maekawa_ok))
+}
+
+/// Cuantos vertices interiores de grado 4 hacen falta para opinar sobre la
+/// asignacion: con menos, un patron pequeno con un par de errores del autor
+/// daria una alarma que no merece.
+const MIN_GRADO_CUATRO: usize = 8;
+
+/// `(vertices interiores de grado 4, cuantos cumplen Maekawa)` del patron ya
+/// PARTIDO en sus cruces —en un PDF los cruces no son vertices, y son justo
+/// los vertices que delatan una coloracion que no es monte/valle—. Se parte
+/// con el mismo `planar` que usara el editor, sobre la caja del dibujo. Si no
+/// planariza, no se opina (`None`): de eso ya avisa el editor.
+///
+/// Por que grado 4 y no todos: es el vertice mas comun de un patron real y el
+/// unico donde la regla es tajante (3-1). Medido en el `dragon_drop` de Lang:
+/// 0 de 196 con la lectura actual, y 0 con CUALQUIER lectura de sus colores.
+fn maekawa_de_grado_cuatro(cp: &CreasePattern) -> Option<(usize, usize)> {
+    use engine::planar::{Segment, SegmentAssignment};
+    let (mut minx, mut maxx, mut miny, mut maxy) =
+        (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
+    for v in &cp.vertices {
+        minx = minx.min(v.position.x);
+        maxx = maxx.max(v.position.x);
+        miny = miny.min(v.position.y);
+        maxy = maxy.max(v.position.y);
+    }
+    let segmentos: Vec<Segment> = cp
+        .creases
+        .iter()
+        .filter_map(|c| {
+            let assignment = match c.assignment {
+                CreaseAssignment::Mountain => SegmentAssignment::Mountain,
+                CreaseAssignment::Valley => SegmentAssignment::Valley,
+                _ => return None,
+            };
+            let (p, q) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+            Some(Segment { p1: (p.x, p.y), p2: (q.x, q.y), assignment })
+        })
+        .collect();
+    if segmentos.is_empty() || !(maxx > minx && maxy > miny) {
+        return None;
+    }
+    let caja = [(minx, miny), (maxx, miny), (maxx, maxy), (minx, maxy)];
+    let plano = engine::planar::planarize_with_border(&caja, &segmentos).ok()?;
+    let n = plano.vertices.len();
+    let (mut m, mut v, mut borde) = (vec![0usize; n], vec![0usize; n], vec![false; n]);
+    for c in &plano.creases {
+        for x in [c.v0, c.v1] {
+            match c.assignment {
+                CreaseAssignment::Mountain => m[x] += 1,
+                CreaseAssignment::Valley => v[x] += 1,
+                _ => borde[x] = true,
+            }
+        }
+    }
+    let mut grado_cuatro = 0;
+    let mut cumplen = 0;
+    for x in 0..n {
+        if borde[x] || plano.vertices[x].is_boundary || m[x] + v[x] != 4 {
+            continue;
+        }
+        grado_cuatro += 1;
+        if m[x].abs_diff(v[x]) == 2 {
+            cumplen += 1;
+        }
+    }
+    Some((grado_cuatro, cumplen))
 }
 
 /// Tolerancia RELATIVA (al lado mayor del dibujo) con la que se unen vertices
@@ -1784,6 +1874,69 @@ endstream
         assert!(
             !out.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryAtBlockingVertex { .. })),
             "{:?}",
+            out.notes
+        );
+    }
+
+    /// GARANTIZA que un PDF cuyos colores NO son monte/valle se DICE, en vez de
+    /// entregar una asignacion inventada como si fuera del autor.
+    ///
+    /// EL CASO REAL, el `dragon_drop` de Lang: colorea por ESTRUCTURA (crestas
+    /// rojas, bisagras azules, contornos verde y marron), no por monte/valle. Cada
+    /// recta conserva su color de punta a punta, asi que en cada cruce de dos
+    /// rectas sale 2-2 o 4-0 con CUALQUIER lectura de colores: medido, 0 de 196
+    /// vertices de grado 4 cumplen Maekawa (3-1). Aqui, lo mismo en pequeno: tres
+    /// verticales verdes continuas (montana por la regla del guion) y tres
+    /// horizontales marrones a rayas (valle) se cruzan en 9 vertices 2M2V.
+    #[test]
+    fn colores_que_no_son_monte_valle_se_avisan() {
+        let mut contenido = String::from("0 0 0 1 K [] 0 d\n0 0 m 100 0 l 100 100 l 0 100 l h S\n");
+        contenido.push_str("0.68 0 0.9 0 K [] 0 d\n");
+        for x in [25, 50, 75] {
+            contenido.push_str(&format!("{x} 0 m {x} 100 l S\n"));
+        }
+        contenido.push_str("0.28 0.42 0.57 0 K [2 2] 0 d\n");
+        for y in [25, 50, 75] {
+            contenido.push_str(&format!("0 {y} m 100 {y} l S\n"));
+        }
+        let out = parse_pdf(&pdf_de(&contenido)).expect("importa");
+        assert!(
+            out.notes.iter().any(|n| matches!(
+                n,
+                PdfNote::AssignmentNotMountainValley { degree_four: 9, maekawa_ok: 0 }
+            )),
+            "se avisa de que la asignacion leida no es monte/valle: {:?}",
+            out.notes
+        );
+    }
+
+    /// La mitad negativa: un patron monte/valle de verdad (vertices 3-1) no se
+    /// toca. Ocho vertices de grado 4 con tres montanas y un valle cada uno.
+    #[test]
+    fn un_patron_monte_valle_de_verdad_no_se_avisa() {
+        // Una horizontal MONTANA de lado a lado y, en x = 50, 60, ..., 120, una
+        // vertical partida: montana por arriba y valle por abajo. Cada cruce es
+        // 3M1V. (Que la vertical cambie de color en el cruce es justo lo que una
+        // coloracion estructural no hace.) Los cruces quedan lejos de las puntas
+        // de la horizontal (mas del 20 % de su largo): el recorte de rabillos
+        // trata como rabillo una punta que muere en el contorno si pasa por un
+        // nudo mas cerca que eso, y aqui se mide Maekawa, no ese recorte.
+        let mut contenido = String::from("0 0 0 1 K [] 0 d\n0 0 m 200 0 l 200 20 l 0 20 l h S\n");
+        contenido.push_str("1 0 0 RG [] 0 d\n0 10 m 200 10 l S\n");
+        for k in 5..=12 {
+            let x = 10 * k;
+            contenido.push_str(&format!("1 0 0 RG\n{x} 10 m {x} 20 l S\n"));
+            contenido.push_str(&format!("0 0 1 RG\n{x} 10 m {x} 0 l S\n"));
+        }
+        let out = parse_pdf(&pdf_de(&contenido)).expect("importa");
+        assert_eq!(
+            maekawa_de_grado_cuatro(&out.cp),
+            Some((8, 8)),
+            "se mide de verdad (no pasa por no planarizar): 8 de grado 4, los 8 cumplen"
+        );
+        assert!(
+            !out.notes.iter().any(|n| matches!(n, PdfNote::AssignmentNotMountainValley { .. })),
+            "un patron 3-1 no es sospechoso: {:?}",
             out.notes
         );
     }

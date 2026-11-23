@@ -29,6 +29,10 @@ use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
 use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
+use crate::track_stages::{
+    approx_spans, milestone_marks, next_milestone, penetration_spans, stage_at, tick_under_pointer,
+    tick_x, ApproxSpan, PenSpan, StageMark,
+};
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
 use engine::planar::SegmentAssignment;
 
@@ -84,6 +88,16 @@ pub fn command_palette_toggle(
     }
 }
 
+/// Lo que la BARRA DE PLEGADO lee y escribe: el modelo rígido, la física y la pista. Va empaquetado
+/// para que `workspace_ui` no pase de los 16 parámetros que admite un sistema de Bevy.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct FoldBarParams<'w> {
+    model: ResMut<'w, crate::app::FoldModelRes>,
+    physics: ResMut<'w, crate::app::PhysicsSessionRes>,
+    figure: ResMut<'w, crate::final_figure::FinalFigureRes>,
+    anim: ResMut<'w, crate::app::FoldAnimationRes>,
+}
+
 /// Pinta el workspace completo (menú, panel de acciones, barra de estado,
 /// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
 #[allow(clippy::too_many_arguments)]
@@ -97,8 +111,7 @@ pub fn workspace_ui(
     file_status: Res<crate::file_io::FileStatusRes>,
     mut overlay: ResMut<HelpOverlayRes>,
     mut palette: ResMut<CommandPaletteRes>,
-    mut model: ResMut<crate::app::FoldModelRes>,
-    mut physics: ResMut<crate::app::PhysicsSessionRes>,
+    mut bar: FoldBarParams,
     mut diagnosis: ResMut<crate::fold_diagnosis::FoldDiagnosisRes>,
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
@@ -120,7 +133,7 @@ pub fn workspace_ui(
         &mut project,
         &mut writer,
     );
-    fold_bar(ctx, &editor_mode, &mut model, &mut physics, &mut diagnosis, &mut writer);
+    fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
     status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
@@ -141,32 +154,96 @@ pub fn workspace_ui(
 fn fold_bar(
     ctx: &egui::Context,
     editor_mode: &EditorModeRes,
-    model: &mut crate::app::FoldModelRes,
-    physics: &mut crate::app::PhysicsSessionRes,
+    bar: &mut FoldBarParams,
     diagnosis: &mut crate::fold_diagnosis::FoldDiagnosisRes,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     if editor_mode.0 {
         return; // en el editor 2D no hay nada que plegar
     }
-    let (mut fraction, physics_active) = match physics.0.as_ref() {
-        Some(view) => (view.session.fold_progress, true),
-        None => (model.0.fraction(), false),
+    // Con la PISTA al mando la barra es la de la pista; si no, la del motor de siempre.
+    let drives = bar.figure.drives;
+    let (mut fraction, physics_active) = if drives {
+        (bar.figure.bar, false)
+    } else {
+        match bar.physics.0.as_ref() {
+            Some(view) => (view.session.fold_progress, true),
+            None => (bar.model.0.fraction(), false),
+        }
     };
+    // Las ETAPAS de la pista (hitos planos certificados): marcas sobre la barra. Una pista de una
+    // sola etapa no las tiene.
+    let marks = if drives {
+        bar.figure.playable_track().map(|(t, _)| milestone_marks(t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Los tramos APROXIMADOS (el movimiento real no pudo calcularse): una franja ámbar bajo la
+    // barra, distinta de las marcas de hito.
+    let spans = if drives {
+        bar.figure.playable_track().map(|(t, _)| approx_spans(t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    // Las etapas físicas en las que el papel se cruza: una franja gris, más fina y más abajo que
+    // la ámbar (las aproximadas ya llevan la suya). Sin rojo.
+    let crossings = if drives {
+        bar.figure.playable_track().map(|(t, _)| penetration_spans(t)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let partial = drives && bar.figure.is_partial();
+    let mut jump_to = None;
     egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label("Plegado");
+            if !marks.is_empty() {
+                if ui.small_button("‹ etapa").on_hover_text("lleva la barra a la etapa anterior").clicked()
+                {
+                    jump_to = next_milestone(&marks, fraction, false);
+                }
+                // El carril más largo deja sitio a las marcas.
+                ui.spacing_mut().slider_width = 320.0;
+            }
             let slider = ui.add(
                 egui::Slider::new(&mut fraction, 0.0..=1.0)
                     .show_value(false)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
             );
+            if !spans.is_empty() {
+                draw_approx_spans(ui, &slider, &spans);
+            }
+            if !crossings.is_empty() {
+                draw_crossing_spans(ui, &slider, &crossings);
+            }
+            if !marks.is_empty() {
+                draw_stage_ticks(ui, &slider, &marks);
+                if ui.small_button("etapa ›").on_hover_text("lleva la barra a la etapa siguiente").clicked()
+                {
+                    jump_to = next_milestone(&marks, fraction, true);
+                }
+            }
             ui.monospace(format!("{:>3.0}%", fraction * 100.0));
-            ui.weak(if physics_active { "(fisica)" } else { "(rigido)" });
+            if let Some(mark) = stage_at(&marks, fraction).and_then(|m| m.label()) {
+                ui.weak(mark);
+            }
+            ui.weak(if partial {
+                "(tramo parcial: una etapa no se pudo animar)"
+            } else if drives {
+                "(plegado completo)"
+            } else if physics_active {
+                "(fisica)"
+            } else {
+                "(rigido)"
+            });
             // Lo que la física calcula por DETRÁS. Con un patrón grande el
             // recorrido tarda segundos en completarse y, sin esto, la vista
             // parecía colgada. Ver `physics_pacing`.
-            let progreso = physics.0.as_ref().and_then(|v| physics_progress(&v.session));
+            let progreso = if drives {
+                None
+            } else {
+                bar.physics.0.as_ref().and_then(|v| physics_progress(&v.session))
+            };
             match progreso {
                 Some(PhysicsProgress::Building(hecho)) => {
                     ui.separator();
@@ -205,10 +282,21 @@ fn fold_bar(
                     ctx.data_mut(|d| d.remove::<f64>(egui::Id::new("refine_started_at")));
                 }
             }
-            if slider.changed() {
-                match physics.0.as_mut() {
-                    Some(view) => view.session.set_fold_progress(fraction),
-                    None => model.0.set_fraction(fraction),
+            if let Some(target) = jump_to {
+                // «Etapa anterior/siguiente»: como arrastrar la barra, pero a un hito.
+                bar.anim.0.pause();
+                bar.anim.0.seek(target);
+                bar.figure.bar = target.clamp(0.0, 1.0);
+            } else if slider.changed() {
+                if drives {
+                    // La barra manda sobre la reproducción: arrastrarla la pausa.
+                    bar.anim.0.pause();
+                    bar.figure.bar = fraction.clamp(0.0, 1.0);
+                } else {
+                    match bar.physics.0.as_mut() {
+                        Some(view) => view.session.set_fold_progress(fraction),
+                        None => bar.model.0.set_fraction(fraction),
+                    }
                 }
             }
         });
@@ -221,7 +309,7 @@ fn fold_bar(
                     "pinta cada pliegue segun lo que hace frente a lo que pide el mando:                      verde alcanza, ambar se queda corto, morado se dobla al reves",
                 );
                 if diagnosis.enabled {
-                    if let Some(ds) = crate::fold_diagnosis::current_diagnoses(physics) {
+                    if let Some(ds) = crate::fold_diagnosis::current_diagnoses(&bar.physics) {
                         let r = engine::diagnostics::DiagnosisSummary::of(&ds);
                         ui.colored_label(
                             egui::Color32::from_rgb(64, 204, 89),
@@ -263,6 +351,70 @@ fn fold_bar(
             });
         }
     });
+}
+
+/// Pinta una franja ámbar bajo el carril de la barra en cada tramo que se muestra de forma
+/// aproximada. Solo dibuja.
+fn draw_approx_spans(ui: &egui::Ui, slider: &egui::Response, spans: &[ApproxSpan]) {
+    let amber = egui::Color32::from_rgb(255, 166, 26);
+    for span in spans {
+        draw_strip(ui, slider, (span.from, span.to), 8.0, amber);
+    }
+}
+
+/// Pinta una franja gris fina, bajo la ámbar, en cada etapa física en la que el papel se cruza
+/// consigo mismo durante el movimiento (`penetration_spans` ya deja fuera las aproximadas, que
+/// llevan la ámbar). Solo dibuja.
+fn draw_crossing_spans(ui: &egui::Ui, slider: &egui::Response, spans: &[PenSpan]) {
+    let gray = ui.visuals().weak_text_color();
+    for span in spans {
+        draw_strip(ui, slider, (span.from, span.to), 12.0, gray);
+    }
+}
+
+/// Una franja de 3 px bajo el carril, de `from` a `to` (posiciones `u`), `drop` px bajo su centro.
+fn draw_strip(
+    ui: &egui::Ui,
+    slider: &egui::Response,
+    (from, to): (f64, f64),
+    drop: f32,
+    color: egui::Color32,
+) {
+    let rect = slider.rect;
+    let (x0, x1) = (
+        tick_x(rect.left(), rect.right(), rect.height(), from),
+        tick_x(rect.left(), rect.right(), rect.height(), to),
+    );
+    let y = rect.center().y + drop;
+    ui.painter().rect_filled(
+        egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1.max(x0 + 2.0), y + 3.0)),
+        1.0,
+        color,
+    );
+}
+
+/// Pinta una marca vertical sobre el deslizador de la barra en cada hito interior de la pista y,
+/// al pasar el puntero junto a una, dice de qué etapa es («Etapa 3 de 9: pliegue invertido»).
+/// Solo dibuja y lee el puntero: no cambia la barra.
+fn draw_stage_ticks(ui: &egui::Ui, slider: &egui::Response, marks: &[StageMark]) {
+    let rect = slider.rect;
+    let rail = (rect.left(), rect.right(), rect.height());
+    let color = ui.visuals().weak_text_color();
+    for mark in marks.iter().filter(|m| m.is_interior()) {
+        let x = tick_x(rail.0, rail.1, rail.2, mark.u);
+        let (top, bottom) = (rect.center().y - 6.0, rect.center().y + 6.0);
+        ui.painter().line_segment(
+            [egui::pos2(x, top), egui::pos2(x, bottom)],
+            egui::Stroke::new(1.5_f32, color),
+        );
+    }
+    if let Some(pointer) = slider.hover_pos() {
+        if let Some(label) =
+            tick_under_pointer(marks, rail, pointer.x, 6.0).and_then(StageMark::label)
+        {
+            slider.clone().on_hover_text(label);
+        }
+    }
 }
 
 /// Ventana del command palette (Ctrl+K): buscador + catálogo filtrado.

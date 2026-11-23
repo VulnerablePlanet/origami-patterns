@@ -451,7 +451,7 @@ pub(crate) fn editor_view_for(
 /// historial reseteado, selección limpia, vista aplicada (o encuadre).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn adopt_document(
-    loaded: EditorDocument,
+    mut loaded: EditorDocument,
     view_prefs: Option<formats::project::ViewPrefs>,
     document: &mut EditorDocumentRes,
     history: &mut EditorHistoryRes,
@@ -459,6 +459,9 @@ pub(crate) fn adopt_document(
     view: &mut EditorViewRes,
     feedback: &mut EditorFeedbackRes,
 ) {
+    // Por aqui entran TODOS los documentos cargados de archivo/pegado/autoguardado:
+    // la malla no puede llegar apagada, de 1x1 ni convertida en mancha.
+    ensure_usable_grid(&mut loaded);
     history.0 = History::new(loaded.clone(), DEFAULT_CAPACITY);
     selection.0.clear();
     selection.0.set_hover(None);
@@ -786,6 +789,107 @@ fn loaded_message(note: Option<String>) -> String {
     }
 }
 
+/// LA REJILLA NO DESAPARECE por cargar un archivo. Si la rejilla resuelta no
+/// pinta NI UNA linea interior (todas las familias en 0 o 1: una division son
+/// solo los bordes del papel) se pone una a la ESCALA de lo dibujado, y la
+/// division base (la que se hereda al reencender «Sin rejilla») se alinea con ella.
+///
+/// Respeta `GridSpec::Off`: apagarla a mano en el panel es decision del usuario
+/// y se conserva. Lo que un archivo no puede hacer es dejarla pelada por un
+/// valor transitorio del import (division 1 heredada cuando el patron no
+/// re-planariza y se salta la inferencia).
+fn ensure_visible_grid(doc: &mut EditorDocument) {
+    use editor_core::document::{GridFamilies, GridSpec};
+    if doc.grid_spec() == GridSpec::Off {
+        return;
+    }
+    let f = doc.grid_families();
+    let visible = f.vertical > 1 || f.horizontal > 1 || f.diag45 > 0;
+    if visible {
+        // La division base tambien: un `Off -> Inherit` posterior no puede caer en 1x1.
+        if doc.grid_divisions() <= 1 {
+            let _ = doc.set_grid_divisions(f.vertical.max(f.horizontal).max(f.diag45).max(4));
+        }
+        return;
+    }
+    let vertices: Vec<(f64, f64)> = doc
+        .elements()
+        .iter()
+        .flat_map(|e| {
+            let (a, b) = e.kind.endpoints();
+            [a, b]
+        })
+        .collect();
+    let escala = editor_core::grid_inference::grid_by_scale(doc.paper_extent(), &vertices);
+    let _ = doc.set_grid_divisions(escala.vertical.max(escala.horizontal));
+    doc.set_grid_families(GridFamilies {
+        vertical: if f.vertical > 1 { f.vertical } else { escala.vertical },
+        horizontal: if f.horizontal > 1 { f.horizontal } else { escala.horizontal },
+        diag45: f.diag45,
+    });
+}
+
+/// Tope de divisiones por familia con el que la rejilla sigue siendo UTIL al entrar.
+///
+/// Medido sobre los proyectos guardados y la inferencia: una rejilla exacta de 44x44
+/// (papel de 373) deja celdas de ~18 px con el papel encuadrado en ~800 px, y la
+/// grulla inferida (51x51) ~15 px; a 64 son ~12 px, el limite en que aun se
+/// distingue (el mismo tope de `grid_by_scale`, que ya documenta que por encima
+/// «el lienzo se vuelve una mancha»). Por encima se baja a un DIVISOR de la cuenta,
+/// que conserva alineadas las lineas con el patron; sin divisor practico (cuenta
+/// prima), a la rejilla de escala. El usuario la sube a mano en el panel Rejilla.
+pub(crate) const MAX_PRACTICAL_GRID_DIVISIONS: u32 = 64;
+
+/// Menor cuenta que aun pinta lineas interiores utiles.
+const MIN_PRACTICAL_GRID_DIVISIONS: u32 = 4;
+
+/// LA MALLA DEL PATRON NO DESAPARECE NUNCA al ENTRAR a un documento cargado (desde el
+/// gestor de proyectos, abrir archivo, pegar, recuperar el autoguardado).
+///
+/// A diferencia de [`ensure_visible_grid`] —que respeta un `Off` puesto en la
+/// sesion— aqui TAMBIEN se enciende una rejilla guardada como apagada: lo que se
+/// guardo ya no es una decision de quien entra, y el usuario puede apagarla de
+/// nuevo con el control del panel durante la sesion. Ademas una rejilla
+/// impracticable por DENSA se baja a [`MAX_PRACTICAL_GRID_DIVISIONS`].
+pub(crate) fn ensure_usable_grid(doc: &mut EditorDocument) {
+    use editor_core::document::{GridFamilies, GridSpec};
+    if doc.grid_spec() == GridSpec::Off {
+        doc.set_grid_spec(GridSpec::Inherit);
+    }
+    ensure_visible_grid(doc);
+
+    let f = doc.grid_families();
+    let densa = |n: u32| n > MAX_PRACTICAL_GRID_DIVISIONS;
+    if !(densa(f.vertical) || densa(f.horizontal) || densa(f.diag45)) {
+        return;
+    }
+    let vertices: Vec<(f64, f64)> = doc
+        .elements()
+        .iter()
+        .flat_map(|e| {
+            let (a, b) = e.kind.endpoints();
+            [a, b]
+        })
+        .collect();
+    let escala = editor_core::grid_inference::grid_by_scale(doc.paper_extent(), &vertices);
+    let practica = |n: u32, de_escala: u32| -> u32 {
+        if !densa(n) {
+            return n;
+        }
+        (MIN_PRACTICAL_GRID_DIVISIONS..=MAX_PRACTICAL_GRID_DIVISIONS)
+            .rev()
+            .find(|d| n.is_multiple_of(*d))
+            .unwrap_or(de_escala)
+    };
+    let nueva = GridFamilies {
+        vertical: practica(f.vertical, escala.vertical),
+        horizontal: practica(f.horizontal, escala.horizontal),
+        diag45: practica(f.diag45, escala.vertical.max(escala.horizontal)),
+    };
+    let _ = doc.set_grid_divisions(nueva.vertical.max(nueva.horizontal).max(nueva.diag45));
+    doc.set_grid_families(nueva);
+}
+
 /// Importa un archivo elegido en un selector (con su nombre como pista) y le pone el
 /// nombre a la alerta, si la hay.
 fn import_picked(file: &OpenedFile, kind: IncomingKind) -> Result<Importado, ImportFailure> {
@@ -975,6 +1079,10 @@ fn document_from_pattern_localizando(
         }
     }
 
+    // La inferencia de arriba no corre si el patron no re-planariza: sin esta red
+    // el documento se quedaba con la division transitoria del import (1).
+    ensure_visible_grid(&mut doc);
+
     let mut faltan = None;
     // Sin patron planarizado no hay vertices que medir, y el usuario ya tiene el
     // aviso de «aun no pliega» con el motivo.
@@ -1019,8 +1127,9 @@ fn avisos_de_asignacion(rebuilt: &engine::cp::CreasePattern) -> Vec<String> {
         out.push(format!(
             "los colores de este archivo no parecen montaña/valle: {} de {} vértices incumplen \
              Maekawa (en un patrón con montaña/valle de verdad casi ninguno lo hace); seguramente \
-             marcan TIPOS de pliegue y la asignación importada es una suposición: revísala antes \
-             de plegar",
+             marcan TIPOS de pliegue y la asignación importada es una suposición: antes de \
+             plegar pulsa «Calcular montes y valles» (sección «Montes y valles» del panel del \
+             editor) o revísala a mano",
             d.maekawa_violations, d.even_evaluated
         ));
     }
@@ -1166,7 +1275,15 @@ fn import_bytes_con_nombre(
         ImportOutcome::Pattern(p) => {
             Ok(document_from_pattern_localizando(&p.cp, p.warnings, p.locate_blocking)?)
         }
-        ImportOutcome::Project(file) => Ok((file.document, file.view, None, None)),
+        ImportOutcome::Project(file) => {
+            // Un proyecto cargado pasa por la misma red de rejilla que un patrón (la de
+            // `document_from_pattern_localizando`): uno guardado con la división heredada de
+            // 1x1 no puede abrir sin líneas. Respeta un `Off` guardado; encenderlo al ENTRAR
+            // es cosa de `ensure_usable_grid`.
+            let mut document = file.document;
+            ensure_visible_grid(&mut document);
+            Ok((document, file.view, None, None))
+        }
     }
 }
 
@@ -1702,6 +1819,172 @@ mod tests {
             bajo.contains("pliega") || bajo.contains("planariza"),
             "el aviso dice por que no plegara todavia: {n}"
         );
+    }
+
+    /// Lineas INTERIORES que pinta la rejilla del lienzo para este documento
+    /// (las mismas cuentas que `draw_editor`).
+    fn lineas_de_rejilla(doc: &EditorDocument) -> usize {
+        let steps = doc.grid_steps();
+        let mut n = crate::editor::grid_lines_layout_extent(
+            doc.paper_extent(),
+            steps.vertical,
+            steps.horizontal,
+        )
+        .len();
+        if let Some(sd) = steps.diag45 {
+            n += crate::editor::grid_diagonals_layout_extent(doc.paper_extent(), sd).len();
+        }
+        n
+    }
+
+    /// GARANTIZA que la rejilla NO DESAPARECE nunca al importar: tampoco cuando el
+    /// patron no re-planariza. Ese camino se salta la inferencia y dejaba el
+    /// documento con la division transitoria del import (1) HEREDADA: una
+    /// cuadricula de 1x1, que son solo los bordes del papel, es decir, NINGUNA.
+    #[test]
+    fn un_patron_que_no_pliega_conserva_la_rejilla() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="1" x2="3" y2="2" stroke="#ff0000"/>
+        </svg>"##;
+        let (doc, _prefs, _note) = parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern)
+            .expect("un patron con un pliegue colgante SE ABRE");
+        assert!(lineas_de_rejilla(&doc) > 0, "la rejilla se pinta: {:?}", doc.grid_steps());
+        // Y si el usuario la apaga y la vuelve a encender, vuelve con lineas.
+        let mut doc = doc;
+        doc.set_grid_spec(editor_core::document::GridSpec::Off);
+        doc.set_grid_spec(editor_core::document::GridSpec::Inherit);
+        assert!(lineas_de_rejilla(&doc) > 0, "reencenderla no la deja en 1x1");
+    }
+
+    /// GARANTIZA que abrir un PROYECTO guardado con una rejilla heredada de 1x1
+    /// (el que salio del bug de arriba) la recupera con una a la escala del papel.
+    #[test]
+    fn abrir_un_proyecto_con_rejilla_de_1x1_la_recupera() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <polygon points="0,0 4,0 4,4 0,4" stroke="#000000"/>
+            <line x1="1" y1="1" x2="3" y2="2" stroke="#ff0000"/>
+        </svg>"##;
+        let (mut doc, _p, _n) =
+            parse_incoming_bytes(svg.as_bytes(), IncomingKind::Pattern).expect("abre");
+        // Reproduce el proyecto defectuoso guardado por versiones anteriores.
+        doc.set_grid_spec(editor_core::document::GridSpec::Inherit);
+        doc.set_grid_divisions(1).unwrap();
+        let json = formats::project::save_project("p", &doc, None);
+        let (abierto, _v, _n) = parse_incoming(&json, IncomingKind::Project).expect("abre");
+        assert!(lineas_de_rejilla(&abierto) > 0, "{:?}", abierto.grid_steps());
+    }
+
+    /// Documento de prueba: papel cuadrado con unos pliegues y la rejilla pedida.
+    fn doc_con_pliegues(papel: f64, divisiones: u32) -> EditorDocument {
+        use engine::planar::SegmentAssignment::Mountain;
+        let mut doc = EditorDocument::new(papel, divisiones).unwrap();
+        for i in 1..4 {
+            let x = papel * f64::from(i) / 8.0;
+            doc.add_crease((x, 0.0), (x, papel), Mountain).unwrap();
+        }
+        doc
+    }
+
+    /// Clase (a) del diagnostico: proyecto guardado con la rejilla heredada de 1x1
+    /// (`grid_divisions: 1` y familias a cero), el estado de los proyectos importados
+    /// con el defecto antiguo. Al entrar al editor hay que verla.
+    #[test]
+    fn entrar_con_la_rejilla_de_1x1_heredada_la_deja_visible() {
+        let mut doc = doc_con_pliegues(1.0, 1);
+        assert_eq!(lineas_de_rejilla(&doc), 0, "el punto de partida es una rejilla invisible");
+        ensure_usable_grid(&mut doc);
+        assert!(lineas_de_rejilla(&doc) > 0, "{:?}", doc.grid_steps());
+    }
+
+    /// La regla del usuario: la malla del patron NO desaparece nunca al entrar. Una
+    /// rejilla guardada como APAGADA tambien se enciende (apagarla es cosa de la sesion).
+    #[test]
+    fn entrar_con_la_rejilla_guardada_apagada_la_enciende() {
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(editor_core::document::GridSpec::Off);
+        assert_eq!(lineas_de_rejilla(&doc), 0);
+        ensure_usable_grid(&mut doc);
+        assert!(lineas_de_rejilla(&doc) > 0, "{:?}", doc.grid_spec());
+        assert_ne!(doc.grid_spec(), editor_core::document::GridSpec::Off);
+    }
+
+    /// Clase (b): una rejilla tan densa que pinta una mancha (o que no se distingue) se
+    /// sustituye por un divisor SUYO <= 64, que conserva sus lineas alineadas.
+    #[test]
+    fn una_rejilla_demasiado_densa_se_reduce_a_un_divisor_practico() {
+        use editor_core::document::{GridFamilies, GridSpec};
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 128,
+            horizontal: 96,
+            diag45: 0,
+        }));
+        ensure_usable_grid(&mut doc);
+        let f = doc.grid_families();
+        assert_eq!((f.vertical, f.horizontal), (64, 48), "divisores <= 64 de 128 y 96");
+        // Una rejilla de densidad razonable NO se toca.
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 44,
+            horizontal: 44,
+            diag45: 0,
+        }));
+        let antes = doc.clone();
+        ensure_usable_grid(&mut doc);
+        assert_eq!(doc, antes, "44x44 es practica: no se modifica");
+    }
+
+    /// Una cuenta densa sin divisor practico (prima) no se deja: cae a la de escala.
+    #[test]
+    fn una_rejilla_densa_prima_cae_a_la_de_escala() {
+        use editor_core::document::{GridFamilies, GridSpec};
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 67,
+            horizontal: 67,
+            diag45: 0,
+        }));
+        ensure_usable_grid(&mut doc);
+        let f = doc.grid_families();
+        assert!((4..=64).contains(&f.vertical) && (4..=64).contains(&f.horizontal), "{f:?}");
+    }
+
+    /// Todos los caminos que ADOPTAN un documento cargado (abrir archivo, pegar,
+    /// recuperar autoguardado) pasan por `adopt_document`: tambien alli.
+    #[test]
+    fn adoptar_un_documento_con_la_rejilla_apagada_la_deja_visible() {
+        let mut doc = doc_con_pliegues(1.0, 16);
+        doc.set_grid_spec(editor_core::document::GridSpec::Off);
+        let mut document = EditorDocumentRes::default();
+        let mut history =
+            EditorHistoryRes(History::new(EditorDocument::default(), DEFAULT_CAPACITY));
+        let mut selection = EditorSelectionRes::default();
+        let mut view = EditorViewRes::default();
+        let mut feedback = EditorFeedbackRes::default();
+        adopt_document(
+            doc,
+            None,
+            &mut document,
+            &mut history,
+            &mut selection,
+            &mut view,
+            &mut feedback,
+        );
+        assert!(lineas_de_rejilla(&document.0) > 0);
+        assert_eq!(history.0.current(), &document.0, "la historia parte del documento visible");
+    }
+
+    /// El FOLD de la grulla (Rabbit Ear), por el camino de la app: rejilla visible.
+    #[test]
+    fn la_grulla_importada_tiene_rejilla_visible() {
+        let Ok(text) = std::fs::read_to_string(r"C:\Users\sergi\Downloads\crane.fold") else {
+            eprintln!("sin crane.fold: test omitido");
+            return;
+        };
+        let (doc, _p, _n) = parse_incoming(&text, IncomingKind::Pattern).expect("importa");
+        eprintln!("grulla: spec {:?} steps {:?}", doc.grid_spec(), doc.grid_steps());
+        assert!(lineas_de_rejilla(&doc) > 0);
     }
 
     /// PDF minimo con un content stream (los tests de aviso del import PDF).

@@ -16,8 +16,11 @@ release = false
 # cambio en el motor o en un importador NO recompilaba la web: pasó con un
 # arreglo del importador de PNG (en `formats/`), que ya estaba en la rama y la
 # web seguía sirviendo el wasm de antes. Si el cliente gana una dependencia de
-# ruta nueva en su Cargo.toml, va también aquí.
-watch = [".", "../engine", "../editor-core", "../formats", "../data"]
+# ruta nueva en su Cargo.toml, va también aquí (`project-store` lo es desde el
+# gestor de proyectos). Y van también los dos crates del Web Worker de la figura
+# final (`figure-protocol` y `figure-worker`): el cliente no los enlaza, pero
+# Trunk los compila aparte por el `<link data-type="worker">` del `index.html`.
+watch = [".", "../engine", "../editor-core", "../formats", "../data", "../project-store", "../figure-protocol", "../figure-worker"]
 # No re-triggerear el build por artefactos de compilación ni por el propio
 # dist generado.
 ignore = ["../target", "dist"]

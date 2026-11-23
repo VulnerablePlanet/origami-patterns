@@ -99,6 +99,11 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
     app.update();
     app.update();
     assert!(matches!(screen(&app), AppScreen::Editor(None)));
+    // El 3D arranca con «Sombrear por capas» elegido (se pinta en cuanto hay pista completa).
+    assert!(
+        app.world().resource::<client::appearance::RenderAppearance>().layer_shading(),
+        "la apariencia no arranca sombreando por capas"
+    );
     let en_editor = probes(&app);
     assert!(en_editor.pre_editor >= 2, "PreUpdate no corrio en Editor: {en_editor:?}");
     assert!(en_editor.update_editor >= 2, "Update no corrio en Editor: {en_editor:?}");
@@ -152,6 +157,61 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
     assert!(despues.update_editor > antes.update_editor);
     assert!(despues.egui_editor > antes.egui_editor);
     assert_eq!(despues.update_projects, antes.update_projects);
+}
+
+/// Los sistemas de la vista 3D (pista, apariencia, pliegues sobre la pista, panel) están
+/// REGISTRADOS en el `ClientPlugin` real. En un lote anterior los de apariencia se escribieron y
+/// probaron sueltos, pero nadie los añadió al `App`: ningún test unitario puede verlo, este sí.
+#[test]
+fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
+    use bevy::ecs::schedule::Schedules;
+    let mut app = app();
+    app.finish();
+    app.cleanup();
+    app.update();
+    app.update();
+    let nombres =
+        |app: &App,
+         schedule: bevy::ecs::intern::Interned<dyn bevy::ecs::schedule::ScheduleLabel>| {
+            let schedules = app.world().resource::<Schedules>();
+            let schedule = schedules.get(schedule).expect("el horario existe");
+            schedule
+                .systems()
+                .expect("el horario ya corrio")
+                .map(|(_, s)| s.name().to_string())
+                .collect::<Vec<_>>()
+        };
+    use bevy::ecs::schedule::ScheduleLabel;
+    let update = nombres(&app, Update.intern());
+    let egui = nombres(&app, EguiPrimaryContextPass.intern());
+    let startup = nombres(&app, Startup.intern());
+    let debe = |lista: &[String], nombre: &str, donde: &str| {
+        assert!(
+            lista.iter().any(|n| n.ends_with(nombre)),
+            "el sistema `{nombre}` no esta registrado en {donde}: {lista:#?}"
+        );
+    };
+    for nombre in [
+        "poll_final_figure",
+        "drive_final_figure",
+        "adopt_track_bar",
+        "build_track_cache",
+        "compute_track_layers",
+        "sync_track_view",
+        "draw_track_creases",
+        "sync_paper_appearance",
+        "sync_figure_appearance",
+        "apply_tonemapping",
+        "apply_paper_opacity",
+        "apply_paper_texture",
+        "drive_mv_assign",
+        "draw_mv_assign_marks_2d",
+    ] {
+        debe(&update, nombre, "Update");
+    }
+    debe(&egui, "fold_panel", "EguiPrimaryContextPass");
+    debe(&startup, "setup_track_view", "Startup");
+    debe(&startup, "setup_appearance_surfaces", "Startup");
 }
 
 /// T14.2: el arranque REAL con proyectos. El cliente completo, con el almacen en

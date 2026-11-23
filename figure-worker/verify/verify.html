@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<!--
+  Pagina de VERIFICACION LOCAL del Web Worker de la figura final (estado-plano-con-capas, W.7).
+
+  NO es parte del build (Trunk solo procesa `client/index.html`): se copia a mano al `dist` de
+  `trunk build` junto con las fixtures que genera
+  `figure-protocol/tests/wasm_fixtures_test.rs` (carpeta `fixtures/`), y se sirve con cualquier
+  servidor estatico. Abre `verify.html?run=1` (o llama a `window.runAll()`): deja el resultado en
+  `window.__result` y en el <pre>.
+
+  Que comprueba, con el worker REAL (el que carga el cliente: cargador en Blob con `?v=`):
+    1. Por patron, en un worker RECIEN creado (primera ejecucion, en frio): los bytes del
+       `Done` son IGUALES a los del `Done` nativo (igualdad de bytes => misma huella dorada).
+    2. Ejecuciones siguientes en el mismo worker (estacionario: mediana de REPEATS).
+    3. Arranque del worker hasta `Ready` (los bytes son los de `ready.bin`).
+    4. Cancelacion: `terminate()` a mitad de Bookman y nuevo worker hasta `Ready`; luego el
+       resultado del worker nuevo vuelve a ser el correcto.
+    5. La ventana sigue viva mientras el worker calcula Bookman: fotogramas (`requestAnimationFrame`)
+       y un latido de `setTimeout` de 4 ms (mide el bloqueo real del hilo).
+  No decodifica postcard: el primer byte de un mensaje es su variante (0 Ready, 1 Progress,
+  2 Done, 3 Crashed), suficiente para saber cuando acaba un trabajo.
+-->
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <title>Verificacion del worker</title>
+  </head>
+  <body>
+    <pre id="out">pendiente (?run=1 o runAll())</pre>
+    <script>
+      const REPEATS = 7;
+      const V = "verify-" + Date.now(); // el `?v=` anticache del cargador, como hara el cliente
+      const log = (s) => (document.getElementById("out").textContent += "\n" + s);
+
+      const eqBytes = (a, b) => a.length === b.length && a.every((x, i) => x === b[i]);
+      const median = (xs) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)];
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+      async function fetchBytes(url) {
+        const r = await fetch(url, { cache: "no-store" });
+        if (!r.ok) throw new Error(url + " -> " + r.status);
+        return new Uint8Array(await r.arrayBuffer());
+      }
+
+      // Cargador en Blob (patron del ejemplo vanilla de trunk) con anticache `?v=`.
+      function blobUrl() {
+        const o = location.origin;
+        const src =
+          `importScripts("${o}/figure-worker.js?v=${V}");` +
+          `wasm_bindgen("${o}/figure-worker_bg.wasm?v=${V}");`;
+        return URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      }
+
+      // Crea un worker y espera su primer mensaje (`Ready`). Devuelve {worker, readyMs, ready}.
+      function spawn() {
+        return new Promise((resolve, reject) => {
+          const t0 = performance.now();
+          const worker = new Worker(blobUrl());
+          worker.onerror = (e) => reject(new Error("onerror: " + e.message));
+          worker.onmessage = (ev) => {
+            worker.onmessage = null;
+            resolve({ worker, readyMs: performance.now() - t0, ready: new Uint8Array(ev.data) });
+          };
+        });
+      }
+
+      // Manda UNA peticion y espera el mensaje final (Done=2 o Crashed=3). Copia los bytes de
+      // la peticion (la transferencia la dejaria vacia) y la manda TRANSFERIDA, como el cliente.
+      function run(worker, req) {
+        return new Promise((resolve, reject) => {
+          const copy = new Uint8Array(req); // copia: `req` se reutiliza
+          const t0 = performance.now();
+          let progress = 0;
+          worker.onerror = (e) => reject(new Error("onerror: " + e.message));
+          worker.onmessage = (ev) => {
+            const bytes = new Uint8Array(ev.data);
+            if (bytes[0] === 1) return void progress++;
+            worker.onmessage = null;
+            resolve({ ms: performance.now() - t0, last: bytes, progress });
+          };
+          worker.postMessage(copy, [copy.buffer]);
+        });
+      }
+
+      async function runAll() {
+        const result = { patterns: [], cancel: [], frames: null, errors: [] };
+        window.__result = result;
+        const manifest = await (await fetch("fixtures/manifest.json", { cache: "no-store" })).json();
+        const readyBytes = await fetchBytes("fixtures/ready.bin");
+        const startups = [];
+
+        for (const row of manifest) {
+          const req = await fetchBytes(`fixtures/${row.name}.req.bin`);
+          const expected = await fetchBytes(`fixtures/${row.name}.done.bin`);
+          // 1) worker recien creado: primera ejecucion (frio) + comparacion de bytes.
+          const w = await spawn();
+          startups.push(w.readyMs);
+          const readyOk = eqBytes(w.ready, readyBytes);
+          const first = await run(w.worker, req);
+          const bytesOk = eqBytes(first.last, expected);
+          // 2) estacionario en el mismo worker.
+          const steady = [];
+          let steadyOk = true;
+          for (let i = 0; i < REPEATS; i++) {
+            const r = await run(w.worker, req);
+            steady.push(r.ms);
+            steadyOk = steadyOk && eqBytes(r.last, expected);
+          }
+          w.worker.terminate();
+          const p = {
+            name: row.name,
+            verdict: row.verdict,
+            golden: row.golden,
+            readyOk,
+            bytesOk,
+            steadyOk,
+            doneBytes: first.last.length,
+            worker_first_ms: first.ms,
+            worker_steady_ms: median(steady),
+            native_first_ms: row.native_first_ms,
+            native_steady_ms: row.native_steady_ms,
+          };
+          result.patterns.push(p);
+          log(JSON.stringify(p));
+        }
+        result.startup_ms = startups;
+
+        // 4) cancelacion sobre Bookman: terminate a ~10 ms y nuevo worker hasta Ready.
+        const bReq = await fetchBytes("fixtures/bookman.req.bin");
+        const bExpected = await fetchBytes("fixtures/bookman.done.bin");
+        for (let i = 0; i < 5; i++) {
+          const w = await spawn();
+          const copy = new Uint8Array(bReq);
+          w.worker.onmessage = () => {};
+          w.worker.postMessage(copy, [copy.buffer]);
+          await sleep(10);
+          const t0 = performance.now();
+          w.worker.terminate();
+          const w2 = await spawn();
+          const cancelMs = performance.now() - t0; // terminate + nuevo worker listo (Ready)
+          const after = await run(w2.worker, bReq);
+          w2.worker.terminate();
+          const c = { cancel_ms: cancelMs, after_ok: eqBytes(after.last, bExpected) };
+          result.cancel.push(c);
+          log("cancelar " + JSON.stringify(c));
+        }
+
+        // 5) la ventana pinta mientras el worker calcula Bookman.
+        {
+          const w = await spawn();
+          let frames = 0;
+          let maxGap = 0;
+          let last = performance.now();
+          let alive = true;
+          const tick = (now) => {
+            frames++;
+            maxGap = Math.max(maxGap, now - last);
+            last = now;
+            if (alive) requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+          // Latido de hilo: un `setTimeout` de 4 ms; su mayor hueco mide cuanto se bloquea el hilo
+          // de la ventana (un rAF lo estrangula el navegador si la pestana no esta en primer plano).
+          let beats = 0;
+          let maxBeatGap = 0;
+          let lastBeat = performance.now();
+          const beat = setInterval(() => {
+            const now = performance.now();
+            beats++;
+            maxBeatGap = Math.max(maxBeatGap, now - lastBeat);
+            lastBeat = now;
+          }, 4);
+          const r = await run(w.worker, bReq);
+          clearInterval(beat);
+          alive = false;
+          w.worker.terminate();
+          result.frames = { frames, maxGapMs: maxGap, beats, maxBeatGapMs: maxBeatGap, computeMs: r.ms, progress: r.progress };
+          log("fotogramas " + JSON.stringify(result.frames));
+        }
+        result.done = true;
+        log("FIN");
+        return result;
+      }
+
+      window.runAll = runAll;
+      if (new URLSearchParams(location.search).has("run")) {
+        runAll().catch((e) => {
+          window.__result = { error: String(e) };
+          log("ERROR " + e);
+        });
+      }
+    </script>
+  </body>
+</html>

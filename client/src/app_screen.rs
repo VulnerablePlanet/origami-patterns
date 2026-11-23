@@ -37,7 +37,9 @@ use crate::editor_ui::{
 use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
 };
+use crate::final_figure::FinalFigureRes;
 use crate::generators_ui::EditorGeneratorRes;
+use crate::mv_assign_ui::MvAssignRes;
 use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
 use crate::projects_ui::{adopt_opened, PendingOpenRes};
@@ -157,6 +159,10 @@ macro_rules! for_each_session_resource {
             // El 3D construido desde este documento.
             EditorBuildTaskRes,
             Built3dRes,
+            // La figura final calculada de ESTE documento (y su cálculo en vuelo).
+            FinalFigureRes,
+            // El cálculo de montes y valles de ESTE documento (y su aviso).
+            MvAssignRes,
             PhysicsSessionRes,
             FoldAnimationRes,
             SelectionRes,
@@ -373,6 +379,80 @@ pub(crate) mod tests {
         assert!(w.resource::<EditorGridViewRes>().show, "vuelve al valor de arranque");
         assert!(!w.resource::<EditorClipboardRes>().0.is_empty(), "el portapapeles se CONSERVA");
         assert_eq!(w.resource::<AppScreenRes>().screen(), AppScreen::Editor(Some(b)));
+    }
+
+    /// Abre `document` por el camino del gestor (el proyecto ya leido + transicion) y
+    /// devuelve lo que queda en el editor: el documento y la raiz de su historial.
+    fn abrir_por_el_gestor(document: EditorDocument) -> (EditorDocument, EditorDocument) {
+        let (a, _) = ids();
+        let mut app = app();
+        app.init_resource::<PendingOpenRes>()
+            .init_resource::<ViewTransitionRes>()
+            .init_resource::<SavedOrbitRes>();
+        app.world_mut().resource_mut::<PendingOpenRes>().0 =
+            Some(crate::projects_ui::PendingOpen {
+                id: a,
+                name: "P".into(),
+                writable: true,
+                fingerprint: project_store::Fingerprint::of(b"x"),
+                document,
+                view: None,
+                message: None,
+                rename_on_open: false,
+            });
+        request(&mut app, Transition::OpenProject(a));
+        app.update();
+        let w = app.world();
+        (
+            w.resource::<EditorDocumentRes>().0.clone(),
+            w.resource::<EditorHistoryRes>().0.current().clone(),
+        )
+    }
+
+    /// Lineas interiores que pintaria el lienzo (las mismas cuentas que `draw_editor`).
+    fn lineas_de_rejilla(doc: &EditorDocument) -> usize {
+        let s = doc.grid_steps();
+        let mut n =
+            crate::editor::grid_lines_layout_extent(doc.paper_extent(), s.vertical, s.horizontal)
+                .len();
+        if let Some(sd) = s.diag45 {
+            n += crate::editor::grid_diagonals_layout_extent(doc.paper_extent(), sd).len();
+        }
+        n
+    }
+
+    fn con_pliegues(papel: f64, divisiones: u32) -> EditorDocument {
+        let mut doc = EditorDocument::new(papel, divisiones).unwrap();
+        for i in 1..4 {
+            let x = papel * f64::from(i) / 8.0;
+            doc.add_crease((x, 0.0), (x, papel), SegmentAssignment::Mountain).unwrap();
+        }
+        doc
+    }
+
+    /// LA MALLA DEL PATRON NO DESAPARECE NUNCA al entrar desde el gestor: ni la
+    /// heredada de 1x1 (clase a: los proyectos que salieron del import antiguo), ni la
+    /// guardada como apagada, ni la que pinta una mancha.
+    #[test]
+    fn entrar_desde_el_gestor_siempre_deja_la_rejilla_a_la_vista() {
+        use editor_core::document::{GridFamilies, GridSpec};
+        let mut a = con_pliegues(1.0, 1);
+        assert_eq!(lineas_de_rejilla(&a), 0, "punto de partida: invisible");
+        let mut b = con_pliegues(1.0, 16);
+        b.set_grid_spec(GridSpec::Off);
+        let mut c = con_pliegues(1.0, 16);
+        c.set_grid_spec(GridSpec::Explicit(GridFamilies {
+            vertical: 200,
+            horizontal: 200,
+            diag45: 0,
+        }));
+        for (nombre, doc) in [("1x1", &mut a), ("apagada", &mut b), ("densa", &mut c)] {
+            let (en_editor, raiz) = abrir_por_el_gestor(doc.clone());
+            let lineas = lineas_de_rejilla(&en_editor);
+            assert!(lineas > 0, "{nombre}: la rejilla desaparecio: {:?}", en_editor.grid_steps());
+            assert!(lineas <= 2 * 64, "{nombre}: la rejilla es una mancha ({lineas} lineas)");
+            assert_eq!(raiz, en_editor, "{nombre}: deshacer no debe devolver la rejilla invisible");
+        }
     }
 
     /// PM-NAV-2: entrar en B suelta la sesión de A. Si no, el documento de B

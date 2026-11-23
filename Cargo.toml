@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store"]
+members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store", "figure-protocol", "figure-worker"]
 
 # Perfil de la CI: OPTIMIZADO pero con las comprobaciones de debug PUESTAS.
 #
@@ -49,6 +49,11 @@ overflow-checks = true
 # geometría, y esa red es lo que se quiere conservar al desarrollar. Es la misma
 # decisión que `[profile.ci]`, y trae su mismo aviso: optimizar CAMBIA la coma
 # flotante, y los tests de afinado son sensibles a ella.
+#
+# Es además REQUISITO del Web Worker de la figura final (`figure-worker`) en
+# `trunk serve`. Medido en el spike de F3 (Chromium, la misma figura): sin esto
+# el worker tarda 15 veces más (Bookman 3,08 s contra 0,23 s; waterbomb 5 0,91 s
+# contra 0,22 s), y las huellas doradas salen idénticas con y sin esto.
 #
 # Precio: depurar paso a paso DENTRO del motor ve variables optimizadas. Para
 # eso, comentar el bloque.

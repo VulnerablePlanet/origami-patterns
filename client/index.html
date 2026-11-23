@@ -14,6 +14,26 @@
     -->
     <link data-trunk rel="rust" href="Cargo.toml" />
 
+    <!--
+      Figura final (F3): segundo binario wasm, SOLO el motor (crate `figure-worker`, sin Bevy),
+      que corre como Web Worker y calcula la figura fuera del hilo de la ventana. `data-type`
+      `worker` + `data-loader-shim` le piden a Trunk un worker CLASICO (no de modulo, que exige
+      Firefox >= 114): emite `figure-worker.js`, `figure-worker_bg.wasm` y
+      `figure-worker_loader.js` (`importScripts` + `wasm_bindgen`). OJO: estos tres ficheros NO
+      llevan hash en el nombre (los del cliente si), asi que un navegador con el worker viejo en
+      cache hablaria otro protocolo: el cargador del cliente los pide con `?v=` y comprueba
+      `Ready { protocol }`. Medido en el spike (Chromium): el worker da las mismas huellas que el
+      nativo, a 1,6-2,4x del tiempo; en `trunk serve` hace falta
+      `[profile.dev.package.engine] opt-level = 3` (Cargo.toml raiz), o tarda 15x mas.
+    -->
+    <link
+      data-trunk
+      rel="rust"
+      href="../figure-worker/Cargo.toml"
+      data-type="worker"
+      data-loader-shim
+    />
+
     <style>
       :root {
         color-scheme: light dark;

@@ -29,6 +29,8 @@
 
 pub mod app;
 pub mod app_screen;
+pub mod appearance;
+pub mod appearance_render;
 pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;
@@ -40,9 +42,14 @@ pub mod editor_panels;
 pub mod editor_ui;
 pub mod editor_validation;
 pub mod editor_view;
+pub mod elastic_notice;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod file_drop;
 pub mod file_io;
+pub mod final_figure;
+pub mod final_figure_ui;
+#[cfg(target_arch = "wasm32")]
+pub mod final_figure_web;
 pub mod fold_animation;
 pub mod fold_diagnosis;
 pub mod fold_fraction;
@@ -56,7 +63,12 @@ pub mod import_alert;
 pub mod input_gate;
 pub mod input_map;
 pub mod keyboard;
+pub mod layer_shading;
+pub mod layers_job;
 pub mod legacy_autosave;
+pub mod mv_assign_ui;
+pub mod paper_grain;
+pub mod pattern_lines;
 pub mod physics_pacing;
 pub mod picking;
 pub mod presets;
@@ -70,6 +82,12 @@ pub mod read_only;
 pub mod rename;
 pub mod selection;
 pub mod toasts;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod track_disk_cache;
+pub mod track_layers;
+pub mod track_stages;
+pub mod track_systems;
+pub mod track_view;
 pub mod ui;
 pub mod ui_panel;
 pub mod view_transition;

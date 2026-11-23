@@ -14,5 +14,9 @@ fn main() {
     app.add_plugins(client::projects_startup::ProjectsStartupPlugin::from_system());
     #[cfg(target_arch = "wasm32")]
     app.add_plugins(client::web_startup::WebStartupPlugin);
+    // La pista de plegado calculada se guarda junto a los datos de la app (solo escritorio; en la
+    // web vive en memoria mientras dura la sesión).
+    #[cfg(not(target_arch = "wasm32"))]
+    app.insert_resource(client::final_figure::TrackDiskRes::from_system());
     app.run();
 }
