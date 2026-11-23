@@ -5,14 +5,14 @@
 > Tamaño (aprox.) por lote en el encabezado. Este artefacto excede las 530 palabras de la plantilla a propósito (9 lotes, TDD y tareas del usuario).
 
 ## Lote 0: licencia y secretos (~14 archivos, 1 test)
-- [ ] 0.1 Ejecutar gitleaks (Docker, versión fijada, `--redact`, `--log-opts=--all`) sobre TODO el historial; escribir `gitleaks-report.md` redactado.
+- [x] 0.1 Ejecutar gitleaks (Docker, versión fijada, `--redact`, `--log-opts=--all`) sobre TODO el historial; escribir `gitleaks-report.md` redactado.
 - [ ] 0.2 **[USUARIO]** Leer el informe, rotar secretos si los hay y decidir/hacer el cambio de visibilidad del repo (el agente NO lo toca).
-- [ ] 0.3 Crear `LICENSE` (Apache-2.0).
-- [ ] 0.4 RED `los_10_manifiestos_heredan_version_y_licencia` [G] en `client/src/packaging_guards.rs` (spec desktop-packaging «paquetes heredan versión»).
-- [ ] 0.5 GREEN `[workspace.package]` (version, license, authors, repository, publish) en `Cargo.toml` y `x.workspace = true` en los 10 `Cargo.toml`.
-- [ ] 0.6 Crear `packaging/about/about.toml` (lista aceptada, targets Windows/Linux) y `about.hbs`; añadir `packaging/generated/` a `.gitignore`.
-- [ ] 0.7 RED/GREEN guarda `third_party_licenses_no_se_versiona` [G] (`.gitignore` lo contiene).
-- [ ] 0.8 Cierre de lote 0.
+- [x] 0.3 Crear `LICENSE` (Apache-2.0).
+- [x] 0.4 RED `los_10_manifiestos_heredan_version_y_licencia` [G] en `client/src/packaging_guards.rs` (spec desktop-packaging «paquetes heredan versión»).
+- [x] 0.5 GREEN `[workspace.package]` (version, license, authors, repository, publish) en `Cargo.toml` y `x.workspace = true` en los 10 `Cargo.toml`.
+- [x] 0.6 Crear `packaging/about/about.toml` (lista aceptada, targets Windows/Linux) y `about.hbs`; añadir `packaging/generated/` a `.gitignore`.
+- [x] 0.7 RED/GREEN guarda `third_party_licenses_no_se_versiona` [G] (`.gitignore` lo contiene).
+- [x] 0.8 Cierre de lote 0.
 
 ## Lote 1: binario, consola y registros (~5 archivos, ~10 tests)
 - [ ] 1.1 RED `log_dir_por_plataforma` [P] (spec «ruta del registro»; `logging.rs` no existe).
