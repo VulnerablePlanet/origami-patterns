@@ -16,18 +16,18 @@ Reescrito el 2026-11-18 sobre proposal (decisiones 1-13), design y las cinco spe
 ## PRERREQUISITOS — BLOQUEANTES (ningún lote de código empieza hasta cerrar P1-P3)
 
 ### P1 — `feat/estado-plano-con-capas` integrada en `staging`
-- [ ] P1.1 Integrar la rama en `staging` resolviendo los conflictos de `client/src/file_io.rs` y `client/src/app.rs`. Hecho: compila; `cargo test -p client` verde.
-- [ ] P1.2 RED/GREEN `[formats · nota_no_mv_sin_mensaje]` en `formats/src/importers.rs`: añadir el brazo de `PdfNote::AssignmentNotMountainValley` (el `match` es exhaustivo; hoy no compila al unir). Decisión 4: la nota NO produce mensaje. Hecho: el test asserta cero mensajes para esa nota.
-- [ ] P1.3 RED/GREEN `[client · aviso_unico_de_asignacion]` en `client/src/file_io.rs`: queda SOLO `avisos_de_asignacion`, con texto que apunta a «Calcular montes y valles». Hecho: importar colores no M/V emite 1 aviso.
-- [ ] P1.4 CI completo verde: fmt, clippy `-D warnings` workspace, `cargo test --workspace --exclude client --profile ci`, `cargo test -p client`, wasm check.
+- [x] P1.1 (!39, 12e7923) Integrar la rama en `staging` resolviendo los conflictos de `client/src/file_io.rs` y `client/src/app.rs`. Hecho: compila; `cargo test -p client` verde.
+- [x] P1.2 (!40, b5da74d; probado por mutación) RED/GREEN `[formats · nota_no_mv_sin_mensaje]` en `formats/src/importers.rs`: añadir el brazo de `PdfNote::AssignmentNotMountainValley` (el `match` es exhaustivo; hoy no compila al unir). Decisión 4: la nota NO produce mensaje. Hecho: el test asserta cero mensajes para esa nota.
+- [x] P1.3 (!40, b5da74d; probado por mutación) RED/GREEN `[client · aviso_unico_de_asignacion]` en `client/src/file_io.rs`: queda SOLO `avisos_de_asignacion`, con texto que apunta a «Calcular montes y valles». Hecho: importar colores no M/V emite 1 aviso.
+- [x] P1.4 (CI de !39 verde, 8/8 jobs; local: 1518 + 1142 tests) CI completo verde: fmt, clippy `-D warnings` workspace, `cargo test --workspace --exclude client --profile ci`, `cargo test -p client`, wasm check.
 - [ ] P1.5 Prueba MANUAL web del worker de la figura (build web, importar, calcular, plegar) con checklist anotada en `apply-progress.md`.
-- [ ] P1.6 MR a `staging` aprobado por el usuario y mergeado. Hecho: `staging` contiene `engine::mv_assign`, `flat_layers`, `assign_apply`, protocolo 6.
+- [x] P1.6 (!39 fusionado en staging: 26dc51c) MR a `staging` aprobado por el usuario y mergeado. Hecho: `staging` contiene `engine::mv_assign`, `flat_layers`, `assign_apply`, protocolo 6.
 
 ### P2 — rebase del cambio
-- [ ] P2.1 Rebasar `feat/asignacion-automatica-y-reparacion` sobre `staging` ya con estado-plano, conservando el lote 0 y SIN perder los cambios sin commitear del usuario (`docs/adr/`, `engine/src/flat_fold.rs`: guardarlos con `git stash`, nunca descartarlos). Hecho: `[engine · sat_asunciones]` verde y wasm check verde.
+- [x] P2.1 (rebase sobre staging 26dc51c: 3b98408) Rebasar `feat/asignacion-automatica-y-reparacion` sobre `staging` ya con estado-plano, conservando el lote 0 y SIN perder los cambios sin commitear del usuario (`docs/adr/`, `engine/src/flat_fold.rs`: guardarlos con `git stash`, nunca descartarlos). Hecho: `[engine · sat_asunciones]` verde y wasm check verde.
 
 ### P3 — `assignment_foldable`
-- [ ] P3.1 RED `[engine · assignment_foldable_igual_al_conteo]` en `engine/src/flat_fold.rs`: Miura/waterbomb coinciden con `count_flat_foldable_assignments`. GREEN: commitear la función del usuario (si la entrega) o reimplementarla `pub(crate) fn assignment_foldable(sectors, mountain_mask, tol)` sin cambiar el conteo. REFACTOR. Hecho: test verde; commit `feat(engine): assignment_foldable por vértice`.
+- [x] P3.1 (3b98408 tras el rebase; `assignment_star` queda para L1, sin commitear) RED `[engine · assignment_foldable_igual_al_conteo]` en `engine/src/flat_fold.rs`: Miura/waterbomb coinciden con `count_flat_foldable_assignments`. GREEN: commitear la función del usuario (si la entrega) o reimplementarla `pub(crate) fn assignment_foldable(sectors, mountain_mask, tol)` sin cambiar el conteo. REFACTOR. Hecho: test verde; commit `feat(engine): assignment_foldable por vértice`.
 
 > PARADA P: el usuario confirma P1-P3 cerrados antes de seguir.
 
