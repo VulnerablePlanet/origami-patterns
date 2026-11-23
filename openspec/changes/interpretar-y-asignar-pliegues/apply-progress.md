@@ -74,3 +74,14 @@ Lectura: en el dragon, 117 de 250 vertices «arreglables» (47 %) tienen un resi
 
 ### Pendiente / siguiente
 Lote 1 (S1 solo lectura). Tener en cuenta: tabla incremental en `step` (hallazgo arriba), tolerancia 0,1° vs validador a 1e-9, `sat.rs` ya expone `SatSolver::{new, new_var, add_clause, solve(asunciones, Option<conflictos>), value, conflicts}`.
+
+## Prerrequisitos P1-P3 — CERRADOS (2026-11-22)
+
+### P1.5 — prueba manual web (usuario)
+Sobre `staging` b5da74d, carpeta `origami-patterns-integracion`. Checklist:
+- [x] Versión web con `trunk serve`: el Web Worker de la figura calcula en el navegador.
+- [x] Importar un patrón plegable y plegar: la barra llega al 100 % sin congelar la ventana.
+- [x] Dragón de Lang: un único aviso de montaña/valle que nombra «Calcular montes y valles».
+- [x] Abrir un proyecto desde el gestor: la rejilla no desaparece.
+- [x] Escritorio: mismo recorrido.
+Veredicto del usuario: «probé la web y todo funciona». PARADA P superada; arranca el Lote 1.

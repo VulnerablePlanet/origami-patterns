@@ -20,7 +20,7 @@ Reescrito el 2026-11-18 sobre proposal (decisiones 1-13), design y las cinco spe
 - [x] P1.2 (!40, b5da74d; probado por mutación) RED/GREEN `[formats · nota_no_mv_sin_mensaje]` en `formats/src/importers.rs`: añadir el brazo de `PdfNote::AssignmentNotMountainValley` (el `match` es exhaustivo; hoy no compila al unir). Decisión 4: la nota NO produce mensaje. Hecho: el test asserta cero mensajes para esa nota.
 - [x] P1.3 (!40, b5da74d; probado por mutación) RED/GREEN `[client · aviso_unico_de_asignacion]` en `client/src/file_io.rs`: queda SOLO `avisos_de_asignacion`, con texto que apunta a «Calcular montes y valles». Hecho: importar colores no M/V emite 1 aviso.
 - [x] P1.4 (CI de !39 verde, 8/8 jobs; local: 1518 + 1142 tests) CI completo verde: fmt, clippy `-D warnings` workspace, `cargo test --workspace --exclude client --profile ci`, `cargo test -p client`, wasm check.
-- [ ] P1.5 Prueba MANUAL web del worker de la figura (build web, importar, calcular, plegar) con checklist anotada en `apply-progress.md`.
+- [x] P1.5 (usuario, 2026-11-22, staging b5da74d: «todo funciona») Prueba MANUAL web del worker de la figura (build web, importar, calcular, plegar) con checklist anotada en `apply-progress.md`.
 - [x] P1.6 (!39 fusionado en staging: 26dc51c) MR a `staging` aprobado por el usuario y mergeado. Hecho: `staging` contiene `engine::mv_assign`, `flat_layers`, `assign_apply`, protocolo 6.
 
 ### P2 — rebase del cambio
@@ -29,7 +29,7 @@ Reescrito el 2026-11-18 sobre proposal (decisiones 1-13), design y las cinco spe
 ### P3 — `assignment_foldable`
 - [x] P3.1 (3b98408 tras el rebase; `assignment_star` queda para L1, sin commitear) RED `[engine · assignment_foldable_igual_al_conteo]` en `engine/src/flat_fold.rs`: Miura/waterbomb coinciden con `count_flat_foldable_assignments`. GREEN: commitear la función del usuario (si la entrega) o reimplementarla `pub(crate) fn assignment_foldable(sectors, mountain_mask, tol)` sin cambiar el conteo. REFACTOR. Hecho: test verde; commit `feat(engine): assignment_foldable por vértice`.
 
-> PARADA P: el usuario confirma P1-P3 cerrados antes de seguir.
+> PARADA P: el usuario confirma P1-P3 cerrados antes de seguir. — SUPERADA el 2026-11-22.
 
 ## Lote 0 — Spike BatSat/wasm — HECHO (ver `apply-progress.md`)
 - [x] 0.1 `engine/Cargo.toml`: `batsat = "0.6"`; wasm check verde.
