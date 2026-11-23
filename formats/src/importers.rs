@@ -321,3 +321,20 @@ impl Importer for OrigamiImporter {
         Ok(ImportOutcome::Project(Box::new(file)))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_import::PdfNote;
+
+    /// AVISO ÚNICO (decisión del usuario, 2026-11-18): la nota del PDF «estos colores no
+    /// son montaña/valle» NO se muestra como mensaje; el aviso genérico del cliente
+    /// (`avisos_de_asignacion`) la sustituye en todos los formatos. Las demás notas del
+    /// PDF siguen teniendo texto.
+    #[test]
+    fn nota_no_mv_sin_mensaje() {
+        let nota = PdfNote::AssignmentNotMountainValley { degree_four: 196, maekawa_ok: 0 };
+        assert_eq!(pdf_note_text(&nota), None);
+        assert!(pdf_note_text(&PdfNote::CurvedPath).is_some());
+    }
+}
