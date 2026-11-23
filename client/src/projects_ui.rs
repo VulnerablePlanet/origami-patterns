@@ -465,9 +465,6 @@ pub struct ProjectsScreenRes {
     viewport: std::ops::Range<usize>,
     /// Contador de «pasadas» de miniaturas (marca el uso de cada hueco).
     thumb_tick: u64,
-    /// Los argumentos de arranque pidieron importar este número de archivos y abrir el
-    /// resultado si es uno solo; lo consume el siguiente `import_files` de ese tamaño.
-    expect_open_after: Option<usize>,
     /// Proyecto recién importado desde los argumentos de arranque, listo para abrir.
     open_after_import: Option<ProjectId>,
 }
@@ -522,7 +519,6 @@ impl Default for ProjectsScreenRes {
             thumbs: HashMap::new(),
             viewport: 0..0,
             thumb_tick: 0,
-            expect_open_after: None,
             open_after_import: None,
         }
     }
@@ -842,7 +838,19 @@ impl ProjectsScreenRes {
     /// hace aquí (el hilo que pinta), sino en un hilo aparte; [`Self::poll_planned`]
     /// recoge lo que va terminando. Hay un tope de [`MAX_IMPORT_FILES`] archivos por
     /// lote; el resto se avisa (soltar 500 archivos por error no debe colgar nada).
-    pub fn import_files(&mut self, mut files: Vec<IncomingFile>, client: &mut StoreClientRes) {
+    pub fn import_files(&mut self, files: Vec<IncomingFile>, client: &mut StoreClientRes) {
+        self.import_batch(files, false, client);
+    }
+
+    /// Como [`Self::import_files`], con el origen resuelto por quien entrega el lote:
+    /// `open_after` pide abrir el proyecto resultante al terminar si el lote es de UN
+    /// archivo y crea UN proyecto (D5). Solo lo pide el lote de los argumentos de arranque.
+    pub fn import_batch(
+        &mut self,
+        mut files: Vec<IncomingFile>,
+        open_after: bool,
+        client: &mut StoreClientRes,
+    ) {
         if files.is_empty() {
             return;
         }
@@ -857,7 +865,6 @@ impl ProjectsScreenRes {
         }
         let batch_id = self.next_batch;
         self.next_batch += 1;
-        let open_after = self.expect_open_after.take_if(|n| *n == files.len()).is_some();
         self.batches.insert(
             batch_id,
             ImportBatch {
@@ -892,12 +899,6 @@ impl ProjectsScreenRes {
             });
         }
         self.import_finished_if_done(batch_id);
-    }
-
-    /// Los argumentos de arranque van a importar `files` archivos: si el lote es de UNO
-    /// y crea UN proyecto, se abrirá al terminar (D5).
-    pub fn expect_open_after_import(&mut self, files: usize) {
-        self.expect_open_after = Some(files);
     }
 
     /// Abre el proyecto que dejó listo una importación del arranque, en cuanto la

@@ -216,10 +216,7 @@ pub fn dispatch_launch_args(
         }
     }
     if !plan.imports.is_empty() {
-        if plan.open_after_import {
-            state.expect_open_after_import(plan.imports.len());
-        }
-        drop.start_reading(plan.imports);
+        drop.start_reading_launch(plan.imports, plan.open_after_import);
     }
 }
 
@@ -495,7 +492,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(leidos.len(), 1, "exactamente una lectura");
-        assert_eq!(leidos[0].name, "a.cp");
+        assert_eq!(leidos[0].origin, crate::file_drop::BatchOrigin::Launch { open_after: true });
+        assert_eq!(leidos[0].files[0].name, "a.cp");
     }
 
     #[test]

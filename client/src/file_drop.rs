@@ -56,12 +56,38 @@ impl DropEvent {
     }
 }
 
-/// El estado del arrastre y el canal por el que llegan los archivos ya leídos.
+/// De dónde viene un lote de archivos leídos. Viaja CON el lote por el canal: emparejar
+/// «lo esperado» con «lo recibido» por tamaño fallaba cuando dos lotes caían en el mismo
+/// fotograma (el arranque y un arrastre) y dejaba una expectativa colgada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchOrigin {
+    /// Archivos soltados sobre la ventana: NUNCA se abren solos.
+    Drop,
+    /// Archivos de los argumentos de arranque; `open_after` pide abrir el proyecto
+    /// resultante al terminar la importación (D5: lote de UN archivo).
+    Launch { open_after: bool },
+}
+
+impl BatchOrigin {
+    /// ¿Hay que abrir el proyecto resultante al terminar de importar el lote?
+    pub fn open_after(self) -> bool {
+        matches!(self, BatchOrigin::Launch { open_after: true })
+    }
+}
+
+/// Un lote de archivos ya leídos, con su origen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReadBatch {
+    pub origin: BatchOrigin,
+    pub files: Vec<IncomingFile>,
+}
+
+/// El estado del arrastre y el canal por el que llegan los lotes ya leídos.
 #[derive(Resource)]
 pub struct DropRes {
     hovering: bool,
-    tx: mpsc::Sender<Vec<IncomingFile>>,
-    rx: Mutex<mpsc::Receiver<Vec<IncomingFile>>>,
+    tx: mpsc::Sender<ReadBatch>,
+    rx: Mutex<mpsc::Receiver<ReadBatch>>,
 }
 
 impl Default for DropRes {
@@ -93,19 +119,31 @@ impl DropRes {
         dropped
     }
 
-    /// Lee `paths` en un hilo y deja el resultado en el canal.
+    /// Lee `paths` (archivos SOLTADOS) en un hilo y deja el lote en el canal.
     pub fn start_reading(&self, paths: Vec<PathBuf>) {
+        self.read_in_thread(paths, BatchOrigin::Drop);
+    }
+
+    /// Lee `paths` (archivos de los argumentos de arranque) en un hilo; `open_after`
+    /// pide abrir el proyecto resultante al terminar de importar.
+    pub fn start_reading_launch(&self, paths: Vec<PathBuf>, open_after: bool) {
+        self.read_in_thread(paths, BatchOrigin::Launch { open_after });
+    }
+
+    fn read_in_thread(&self, paths: Vec<PathBuf>, origin: BatchOrigin) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
+            let files = read_dropped(paths, MAX_DROPPED_BYTES);
             // Si la aplicación ya cerró, nadie escucha: no es un error.
-            let _ = tx.send(read_dropped(paths, MAX_DROPPED_BYTES));
+            let _ = tx.send(ReadBatch { origin, files });
         });
     }
 
-    /// Todo lo que ya terminó de leerse (en el orden en que acabó cada lote).
-    pub fn take_ready(&self) -> Vec<IncomingFile> {
+    /// Los lotes que ya terminaron de leerse, SIN fusionar, en el orden en que acabó
+    /// cada uno y con su origen.
+    pub fn take_ready(&self) -> Vec<ReadBatch> {
         let Ok(rx) = self.rx.lock() else { return Vec::new() };
-        rx.try_iter().flatten().collect()
+        rx.try_iter().collect()
     }
 }
 
@@ -156,11 +194,9 @@ pub fn deliver_dropped(
     // los archivos leidos antes de que el almacen exista (p. ej. los de los argumentos
     // de arranque) se sacaban de la cola y se tiraban en silencio.
     let Some(mut client) = client else { return };
-    let files = drop.take_ready();
-    if files.is_empty() {
-        return;
+    for batch in drop.take_ready() {
+        state.import_batch(batch.files, batch.origin.open_after(), &mut client);
     }
-    state.import_files(files, &mut client);
 }
 
 /// El resultado de una importación soltada desde el EDITOR va a su barra de estado
@@ -308,7 +344,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(todo.len(), 1);
-        assert_eq!(todo[0].name, "a.fold");
+        assert_eq!(todo[0].origin, BatchOrigin::Drop);
+        assert_eq!(todo[0].files[0].name, "a.fold");
         assert!(drop.take_ready().is_empty(), "se entrega una sola vez");
     }
 
@@ -322,6 +359,54 @@ mod tests {
         assert_ne!(editor, hint_text(&AppScreen::Projects));
     }
 
+    fn lote(origin: BatchOrigin, nombre: &str) -> ReadBatch {
+        ReadBatch {
+            origin,
+            files: vec![IncomingFile { name: nombre.into(), bytes: Ok(b"{}".to_vec()) }],
+        }
+    }
+
+    /// El origen viaja CON el lote: `take_ready` no fusiona lotes, conserva su orden y su
+    /// origen (antes devolvía un solo `Vec` y el origen se perdía).
+    #[test]
+    fn take_ready_no_fusiona_lotes_y_conserva_origen_y_orden() {
+        let drop = DropRes::default();
+        let arranque = lote(BatchOrigin::Launch { open_after: true }, "a.fold");
+        let arrastre = lote(BatchOrigin::Drop, "b.fold");
+        let otro = lote(BatchOrigin::Launch { open_after: false }, "c.fold");
+        for l in [&arranque, &arrastre, &otro] {
+            drop.tx.send(l.clone()).unwrap();
+        }
+        assert_eq!(drop.take_ready(), vec![arranque, arrastre, otro]);
+        assert!(drop.take_ready().is_empty());
+    }
+
+    /// `start_reading` marca el lote como arrastre y `start_reading_launch` como arranque.
+    #[test]
+    fn los_hilos_de_lectura_etiquetan_el_origen() {
+        let dir = dir_temporal();
+        let a = dir.path().join("a.fold");
+        std::fs::write(&a, b"{}").unwrap();
+        for (launch, esperado) in
+            [(false, BatchOrigin::Drop), (true, BatchOrigin::Launch { open_after: true })]
+        {
+            let drop = DropRes::default();
+            if launch {
+                drop.start_reading_launch(vec![a.clone()], true);
+            } else {
+                drop.start_reading(vec![a.clone()]);
+            }
+            let limite = Instant::now() + Duration::from_secs(10);
+            let mut lotes = Vec::new();
+            while lotes.is_empty() && Instant::now() < limite {
+                lotes.extend(drop.take_ready());
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(lotes.len(), 1);
+            assert_eq!(lotes[0].origin, esperado);
+        }
+    }
+
     /// H9 (spec «orden de arranque»): sin cliente del almacén los archivos leídos NO se
     /// pierden; se quedan en el canal hasta que aparece.
     #[test]
@@ -330,14 +415,15 @@ mod tests {
         app.init_resource::<DropRes>().init_resource::<ProjectsScreenRes>();
         app.add_systems(Update, deliver_dropped);
         let archivo = IncomingFile { name: "a.fold".into(), bytes: Ok(b"{}".to_vec()) };
-        app.world().resource::<DropRes>().tx.send(vec![archivo.clone()]).unwrap();
+        let lote = ReadBatch { origin: BatchOrigin::Drop, files: vec![archivo] };
+        app.world().resource::<DropRes>().tx.send(lote.clone()).unwrap();
 
         app.update(); // sin StoreClientRes
         let aun_en_cola = app.world().resource::<DropRes>().take_ready();
-        assert_eq!(aun_en_cola, vec![archivo.clone()], "se perdio al entregar sin cliente");
+        assert_eq!(aun_en_cola, vec![lote.clone()], "se perdio al entregar sin cliente");
 
         // Con cliente, el archivo SI se entrega a la importacion.
-        app.world().resource::<DropRes>().tx.send(vec![archivo]).unwrap();
+        app.world().resource::<DropRes>().tx.send(lote).unwrap();
         app.world_mut().insert_non_send_resource(StoreClientRes::inline());
         app.update();
         assert!(app.world().resource::<DropRes>().take_ready().is_empty());
