@@ -1,6 +1,14 @@
-//! Asignador M/V automatico (Lote 0: solo el envoltorio del solver SAT).
+//! Asignador M/V guiado por roles («Calcular montes y valles» en modo estructural).
+//!
+//! - [`role`]: el rol de cada trazo (qué es en el dibujo del autor).
+//! - [`domain`]: rol → dominio (si pliega y con qué M/V); decide si hay modo estructural.
+//! - [`table`]: tablas locales por vértice (interior y de borde), troceables y con caché.
+//! - [`sat`]: envoltorio del solver SAT (BatSat).
 
+pub mod domain;
+pub mod role;
 pub mod sat;
+pub mod table;
 
 #[cfg(test)]
 mod spike;

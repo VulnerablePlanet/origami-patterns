@@ -261,6 +261,136 @@ pub(crate) fn assignment_foldable(sectors: &[f64], mountain_mask: u32, tolerance
     blb_scan(&star, tolerance).is_none() && crimp_foldable(&star, tolerance)
 }
 
+/// Estrella para el asignador: creases M/V en orden polar, su color dibujado (`true` =
+/// montaña) y los sectores.
+pub(crate) type StarParts = (Vec<CreaseId>, Vec<bool>, Vec<f64>);
+
+/// Estrella de `vertex` para el asignador: creases M/V en orden polar, su color
+/// dibujado (`true` = montaña) y los sectores cíclicos. Reutiliza `build_star`
+/// (mismas guardas y mismo orden que el validador). `Err` = el vértice no se
+/// puede modelar (borde en un interior, geometría degenerada, ...).
+pub(crate) fn assignment_star(
+    cp: &CreasePattern,
+    vertex: VertexId,
+) -> Result<StarParts, FlatFoldViolationKind> {
+    let star = build_star(cp, vertex)?;
+    Ok((star.ids, star.mountain, star.sectors))
+}
+
+/// Decide si UNA asignación M/V pliega plano el entorno de un vértice de BORDE: el abanico
+/// ABIERTO de `d` pliegues entre los dos bordes del papel, con `sectors.len() == d + 1`
+/// (`sectors[0]` y `sectors[d]` tocan el borde; el pliegue `i` separa `sectors[i]` de
+/// `sectors[i+1]`). `mountain_mask`: el bit `i` = el pliegue `i` es montaña.
+///
+/// Es el problema 1D ABIERTO (el arco alrededor del vértice, de longitud = ángulo): pliega plano
+/// si y solo si se reduce a un solo segmento con CRIMPS (segmento interior no mayor que sus dos
+/// vecinos, entre pliegues opuestos: los tres se funden en `a − b + c`) y DOBLECES DE EXTREMO
+/// (segmento extremo no mayor que su vecino: se dobla encima, con cualquier M/V). Arkin, Bender,
+/// Demaine, Demaine, Mitchell, Sethia y Skiena, «When can you fold a map?», CGTA 29 (2004) §3.
+/// Como en [`crimp_foldable`], se prueban TODAS las reducciones disponibles (backtracking
+/// determinista) en vez de confiar en el voraz.
+///
+/// A diferencia del vértice interior no hay Kawasaki ni paridad: el borde cierra el abanico, y
+/// sin pliegues (`d == 0`) es papel liso. Comprobado contra el resolvedor de capas en tiras y
+/// abanicos (`borde_predicado_contra_oraculo*`). Exacto mientras el abanico no pase de 2π (el
+/// arco plegado no da la vuelta).
+///
+/// Precondición: `d <= 32`. Sectores no finitos o `<= 0`, o lista vacía → `false`.
+pub(crate) fn border_assignment_foldable(
+    sectors: &[f64],
+    mountain_mask: u32,
+    tolerance: f64,
+) -> bool {
+    let Some(d) = sectors.len().checked_sub(1) else {
+        return false;
+    };
+    debug_assert!(d <= 32, "la mascara u32 no cubre el grado {d}");
+    if sectors.iter().any(|a| !a.is_finite() || *a <= 0.0) {
+        return false;
+    }
+    let mountain: Vec<bool> = (0..d).map(|i| mountain_mask & (1 << i) != 0).collect();
+    open_foldable(sectors, &mountain, tolerance)
+}
+
+/// Estrella ABIERTA de un vértice de BORDE para el asignador: pliegues M/V en orden polar CCW
+/// del primer borde al segundo, su color dibujado (`true` = montaña) y los `d + 1` sectores
+/// (ver [`border_assignment_foldable`]). Las aristas `Flat` no cuentan (como en el interior).
+///
+/// `Err` = el vértice no se puede modelar: geometría degenerada (mismas guardas que
+/// [`build_star`]), un número de bordes distinto de 2 con pliegues (pellizco), o pliegues a
+/// ambos lados de los bordes. Sin pliegues: listas vacías.
+pub(crate) fn border_assignment_star(
+    cp: &CreasePattern,
+    vertex: VertexId,
+) -> Result<StarParts, FlatFoldViolationKind> {
+    use std::f64::consts::TAU;
+    if vertex >= cp.vertices.len() {
+        return Err(FlatFoldViolationKind::VertexOutOfRange);
+    }
+    let origin = cp.vertices[vertex].position;
+    if !origin.x.is_finite() || !origin.y.is_finite() {
+        return match first_incident(cp, vertex) {
+            Some(crease) => Err(FlatFoldViolationKind::DegenerateGeometry { crease }),
+            None => Ok((Vec::new(), Vec::new(), Vec::new())),
+        };
+    }
+    check_incident_geometry(cp, vertex)?;
+    let star = cp.vertex_star(vertex);
+    let border = |id: CreaseId| {
+        matches!(cp.creases[id].assignment, CreaseAssignment::Border | CreaseAssignment::Cut)
+    };
+    let fold = |id: CreaseId| cp.creases[id].assignment.is_fold();
+    if !star.iter().any(|&id| fold(id)) {
+        return Ok((Vec::new(), Vec::new(), Vec::new()));
+    }
+    let bordes: Vec<usize> = (0..star.len()).filter(|&p| border(star[p])).collect();
+    if bordes.len() != 2 {
+        let crease = bordes.first().map(|&p| star[p]).unwrap_or(star[0]);
+        return Err(FlatFoldViolationKind::DegenerateGeometry { crease });
+    }
+    let (b0, b1) = (bordes[0], bordes[1]);
+    let dentro = |p: usize| p > b0 && p < b1;
+    let pliegues: Vec<usize> = (0..star.len()).filter(|&p| fold(star[p])).collect();
+    // El papel es el arco entre los dos bordes que contiene los pliegues.
+    let (inicio, fin) = if pliegues.iter().all(|&p| dentro(p)) {
+        (b0, b1)
+    } else if pliegues.iter().all(|&p| !dentro(p)) {
+        (b1, b0)
+    } else {
+        return Err(FlatFoldViolationKind::DegenerateGeometry { crease: star[pliegues[0]] });
+    };
+    let angulo = |id: CreaseId| {
+        let c = &cp.creases[id];
+        let other = if c.v0 == vertex { c.v1 } else { c.v0 };
+        let d = cp.vertices[other].position - origin;
+        d.y.atan2(d.x)
+    };
+    let mut ids = Vec::new();
+    let mut mountain = Vec::new();
+    let mut sectors = Vec::new();
+    let mut previo = angulo(star[inicio]);
+    let mut p = (inicio + 1) % star.len();
+    loop {
+        let id = star[p];
+        if p == fin || fold(id) {
+            let a = angulo(id);
+            let mut s = a - previo;
+            if s <= 0.0 {
+                s += TAU;
+            }
+            sectors.push(s);
+            previo = a;
+            if p == fin {
+                break;
+            }
+            ids.push(id);
+            mountain.push(cp.creases[id].assignment == CreaseAssignment::Mountain);
+        }
+        p = (p + 1) % star.len();
+    }
+    Ok((ids, mountain, sectors))
+}
+
 // ===========================================================================
 // Núcleo
 // ===========================================================================
@@ -340,35 +470,12 @@ fn build_star(cp: &CreasePattern, vertex: VertexId) -> Result<Star, FlatFoldViol
     if !origin.x.is_finite() || !origin.y.is_finite() {
         // Sin creases incidentes no hay id que reportar; se usa el primer
         // incidente si existe, y si no, grado 0 lo recogerá el llamador.
-        if let Some((i, _)) =
-            cp.creases.iter().enumerate().find(|(_, c)| c.v0 == vertex || c.v1 == vertex)
-        {
-            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
+        if let Some(crease) = first_incident(cp, vertex) {
+            return Err(FlatFoldViolationKind::DegenerateGeometry { crease });
         }
         return Ok(Star { ids: Vec::new(), mountain: Vec::new(), sectors: Vec::new() });
     }
-    // TODAS las incidentes (incluidas `Flat`): `vertex_star` las ordena a todas,
-    // así que cualquiera con posición no finita haría panic dentro.
-    for (i, c) in cp.creases.iter().enumerate() {
-        let other = if c.v0 == vertex {
-            c.v1
-        } else if c.v1 == vertex {
-            c.v0
-        } else {
-            continue;
-        };
-        if other >= cp.vertices.len() {
-            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
-        }
-        let p = cp.vertices[other].position;
-        if !p.x.is_finite() || !p.y.is_finite() {
-            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
-        }
-        let d = p - origin;
-        if d.x == 0.0 && d.y == 0.0 {
-            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
-        }
-    }
+    check_incident_geometry(cp, vertex)?;
 
     let mut ids = Vec::new();
     let mut mountain = Vec::new();
@@ -398,8 +505,80 @@ fn build_star(cp: &CreasePattern, vertex: VertexId) -> Result<Star, FlatFoldViol
     Ok(Star { ids, mountain, sectors })
 }
 
+/// Primera crease incidente a `vertex`, en orden de índice.
+fn first_incident(cp: &CreasePattern, vertex: VertexId) -> Option<CreaseId> {
+    cp.creases.iter().position(|c| c.v0 == vertex || c.v1 == vertex)
+}
+
+/// Guarda de geometría de la estrella: TODAS las incidentes (incluidas `Flat`), porque
+/// `vertex_star` las ordena a todas y cualquiera con posición no finita haría panic dentro.
+/// Precondición: la posición de `vertex` es finita.
+fn check_incident_geometry(
+    cp: &CreasePattern,
+    vertex: VertexId,
+) -> Result<(), FlatFoldViolationKind> {
+    let origin = cp.vertices[vertex].position;
+    for (i, c) in cp.creases.iter().enumerate() {
+        let other = if c.v0 == vertex {
+            c.v1
+        } else if c.v1 == vertex {
+            c.v0
+        } else {
+            continue;
+        };
+        if other >= cp.vertices.len() {
+            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
+        }
+        let p = cp.vertices[other].position;
+        if !p.x.is_finite() || !p.y.is_finite() {
+            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
+        }
+        let d = p - origin;
+        if d.x == 0.0 && d.y == 0.0 {
+            return Err(FlatFoldViolationKind::DegenerateGeometry { crease: i });
+        }
+    }
+    Ok(())
+}
+
+/// Reducción 1D abierta de [`border_assignment_foldable`]: `sectors.len() == mountain.len() + 1`.
+fn open_foldable(sectors: &[f64], mountain: &[bool], tolerance: f64) -> bool {
+    let d = mountain.len();
+    if d == 0 {
+        return true;
+    }
+    // Doblez del extremo izquierdo: el primer segmento no es mayor que su vecino.
+    if sectors[0] - sectors[1] <= tolerance
+        && open_foldable(&sectors[1..], &mountain[1..], tolerance)
+    {
+        return true;
+    }
+    // Doblez del extremo derecho.
+    if sectors[d] - sectors[d - 1] <= tolerance
+        && open_foldable(&sectors[..d], &mountain[..d - 1], tolerance)
+    {
+        return true;
+    }
+    // Crimps: el segmento interior `i` (entre los pliegues `i-1` e `i`).
+    for i in 1..d {
+        let (a, b, c) = (sectors[i - 1], sectors[i], sectors[i + 1]);
+        if b - a > tolerance || b - c > tolerance || mountain[i - 1] == mountain[i] {
+            continue;
+        }
+        let mut s = sectors[..i - 1].to_vec();
+        s.push(a - b + c);
+        s.extend_from_slice(&sectors[i + 2..]);
+        let mut m = mountain[..i - 1].to_vec();
+        m.extend_from_slice(&mountain[i + 1..]);
+        if open_foldable(&s, &m, tolerance) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `|Σ (−1)^i α_i|`. Misma métrica que `KawasakiViolation::residual`.
-fn kawasaki_residual(sectors: &[f64]) -> f64 {
+pub(crate) fn kawasaki_residual(sectors: &[f64]) -> f64 {
     let mut acc = 0.0;
     for (i, s) in sectors.iter().enumerate() {
         if i % 2 == 0 {
@@ -603,6 +782,229 @@ mod tests {
             } else {
                 // El conteo del waterbomb se mide, no se asume: debe ser NO trivial.
                 assert!(por_conteo > 0, "waterbomb sin ninguna asignacion plegable");
+            }
+        }
+    }
+
+    // --- Vértices de BORDE: predicado 1D abierto contra el oráculo de capas -------------
+
+    use crate::cp::{Crease, Face, Vertex};
+    use crate::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
+    use nalgebra::Point2;
+    use proptest::prelude::*;
+
+    fn arista(v0: usize, v1: usize, assignment: CreaseAssignment) -> Crease {
+        Crease { v0, v1, assignment, target_fold_angle: 0.0 }
+    }
+
+    fn mv(mountain: bool) -> CreaseAssignment {
+        if mountain {
+            CreaseAssignment::Mountain
+        } else {
+            CreaseAssignment::Valley
+        }
+    }
+
+    /// ¿Pliega plano el patrón entero según el resolvedor de capas (sin tope)?
+    fn oraculo_pliega(cp: &CreasePattern) -> bool {
+        match solve_flat_layers(cp, &LayerParams::default().without_cap()) {
+            Ok(FlatLayers::Solved(_)) => true,
+            Ok(FlatLayers::Unsatisfiable(_)) => false,
+            otro => panic!("el oraculo no decide: {otro:?}"),
+        }
+    }
+
+    /// Tira [0,L]x[0,1] con pliegues verticales; mismo patrón que `strip` de
+    /// `engine/tests/mv_assign_test.rs` (copiado: un test de integración no ve `pub(crate)`).
+    fn tira(paneles: &[f64], mountain: &[bool]) -> CreasePattern {
+        let n = mountain.len();
+        let mut xs = vec![0.0];
+        for p in paneles {
+            xs.push(xs.last().unwrap() + p);
+        }
+        let vertice = |x: f64, y: f64| Vertex { position: Point2::new(x, y), is_boundary: true };
+        let mut vertices: Vec<Vertex> = xs.iter().map(|&x| vertice(x, 0.0)).collect();
+        vertices.extend(xs.iter().map(|&x| vertice(x, 1.0)));
+        let (b, t) = (|i: usize| i, |i: usize| n + 2 + i);
+        let mut creases = Vec::new();
+        for i in 0..=n {
+            creases.push(arista(b(i), b(i + 1), CreaseAssignment::Border));
+            creases.push(arista(t(i), t(i + 1), CreaseAssignment::Border));
+        }
+        creases.push(arista(b(0), t(0), CreaseAssignment::Border));
+        creases.push(arista(b(n + 1), t(n + 1), CreaseAssignment::Border));
+        for (i, &m) in mountain.iter().enumerate() {
+            creases.push(arista(b(i + 1), t(i + 1), mv(m)));
+        }
+        let faces =
+            (0..=n).map(|i| Face { vertices: vec![b(i), b(i + 1), t(i + 1), t(i)] }).collect();
+        CreasePattern { vertices, creases, faces }
+    }
+
+    fn mascara(mountain: &[bool]) -> u32 {
+        mountain.iter().enumerate().filter(|(_, &m)| m).map(|(i, _)| 1u32 << i).sum()
+    }
+
+    #[test]
+    fn borde_predicado_contra_oraculo() {
+        // Tiras: TODAS las de 1 a 3 pliegues con paneles de longitud 1, 2 o 3 y toda M/V. Una
+        // tira es exactamente un problema 1D abierto.
+        let mut casos = 0;
+        let mut discrepancias = Vec::new();
+        for n in 1..=3usize {
+            for codigo in 0..3usize.pow(n as u32 + 1) {
+                let paneles: Vec<f64> =
+                    (0..=n).map(|i| (codigo / 3usize.pow(i as u32) % 3 + 1) as f64).collect();
+                for m in 0..(1u32 << n) {
+                    let mountain: Vec<bool> = (0..n).map(|i| m & (1 << i) != 0).collect();
+                    let predicado = border_assignment_foldable(&paneles, m, TOL);
+                    let oraculo = oraculo_pliega(&tira(&paneles, &mountain));
+                    casos += 1;
+                    if predicado != oraculo {
+                        discrepancias.push((paneles.clone(), mountain, predicado, oraculo));
+                    }
+                }
+            }
+        }
+        assert!(casos > 700, "{casos}");
+        assert!(
+            discrepancias.is_empty(),
+            "{} discrepancias: {discrepancias:?}",
+            discrepancias.len()
+        );
+    }
+
+    /// Unidad angular de los abanicos: 5°.
+    const UNIDAD: f64 = PI / 36.0;
+
+    /// Giros con los que se consulta al resolvedor de capas en cada abanico. Uno en (π, 2π):
+    /// ahí el arco del papel cae ENTRE los dos bordes en orden polar (`atan2`), y en (0, π)
+    /// da la vuelta por ±π; la estrella de borde tiene que leer bien los dos casos.
+    const GIROS: [f64; 3] = [0.37, 2.5, 4.4];
+
+    /// Abanico en el vértice de borde (0,0): un pliegue por cada ángulo acumulado de `sectores`
+    /// (en unidades) hasta el punto del círculo unidad, y el papel es el polígono inscrito con
+    /// vértices en esos puntos (el primero y el último, extremos de un diámetro). Es convexo,
+    /// luego estrellado desde el vértice: la plano-plegabilidad del patrón es la del vértice.
+    /// Todo se gira `giro` radianes alrededor del vértice: el patrón es el mismo.
+    fn abanico(sectores: &[usize], mountain: &[bool], giro: f64) -> CreasePattern {
+        let mut cortes = vec![0];
+        for s in sectores {
+            cortes.push(cortes.last().unwrap() + s);
+        }
+        assert_eq!(*cortes.last().unwrap(), 36);
+        let punto = |u: usize| {
+            let a = u as f64 * UNIDAD + giro;
+            Point2::new(a.cos(), a.sin())
+        };
+        // Vértice 0 = el centro del abanico; 1 + k = el punto del corte k.
+        let mut vertices = vec![Vertex { position: Point2::new(0.0, 0.0), is_boundary: true }];
+        vertices.extend(cortes.iter().map(|&u| Vertex { position: punto(u), is_boundary: true }));
+        let n = cortes.len();
+        let mut creases = vec![arista(0, 1, CreaseAssignment::Border)];
+        for k in 1..n {
+            creases.push(arista(k, k + 1, CreaseAssignment::Border));
+        }
+        creases.push(arista(n, 0, CreaseAssignment::Border));
+        for (k, &m) in mountain.iter().enumerate() {
+            creases.push(arista(0, k + 2, mv(m)));
+        }
+        let faces = (1..n).map(|k| Face { vertices: vec![0, k, k + 1] }).collect();
+        CreasePattern { vertices, creases, faces }
+    }
+
+    /// Veredicto del resolvedor de capas; `None` = no decide (error previo a las capas).
+    fn oraculo_2d(cp: &CreasePattern) -> Option<bool> {
+        match solve_flat_layers(cp, &LayerParams::default().without_cap()) {
+            Ok(FlatLayers::Solved(_)) => Some(true),
+            Ok(FlatLayers::Unsatisfiable(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Reparte 36 unidades en `d + 1` sectores de al menos 1 a partir de pesos al azar.
+    fn sectores_de(pesos: &[usize]) -> Vec<usize> {
+        let total: usize = pesos.iter().sum();
+        let libres = 36 - pesos.len();
+        let mut s: Vec<usize> = pesos.iter().map(|p| 1 + p * libres / total).collect();
+        let resto = 36 - s.iter().sum::<usize>();
+        s[0] += resto;
+        s
+    }
+
+    /// MEDIDO (2026-11-22): el resolvedor de capas NO es invariante por giro en algunos
+    /// abanicos con sectores iguales. `[14,7,3,3,9]` (×5°) con V·M·V·V: `Solved` sin girar y
+    /// `Unsatisfiable` girado 0,1, 0,37, 1 o 2,5 rad. `[10,5,5,5,2,2,7]` con V·V·V·M·V·V:
+    /// `Solved` solo girado 0,37 y 0,47 rad (de ocho giros). En otros da `MissingVariable`.
+    /// La tira equivalente (coordenadas enteras, exacta) y el predicado dicen que NO pliegan, y
+    /// a mano tampoco: en 1D el crimp del par igual deja dos solapas largas con la misma M/V a
+    /// ambos lados de una corta, y cada una tendría que atravesar el pliegue de la otra.
+    #[test]
+    fn el_oraculo_de_capas_cambia_con_el_giro_y_la_tira_no() {
+        for (sectores, montes) in [
+            (vec![14, 7, 3, 3, 9], vec![false, true, false, false]),
+            (vec![10, 5, 5, 5, 2, 2, 7], vec![false, false, false, true, false, false]),
+        ] {
+            let angulos: Vec<f64> = sectores.iter().map(|&u| u as f64 * UNIDAD).collect();
+            let lineal: Vec<f64> = sectores.iter().map(|&u| u as f64).collect();
+            assert!(!border_assignment_foldable(&angulos, mascara(&montes), TOL));
+            assert!(!oraculo_pliega(&tira(&lineal, &montes)));
+            assert_eq!(oraculo_2d(&abanico(&sectores, &montes, 1.0)), Some(false));
+        }
+        // El defecto del oráculo, fijado: si un día se arregla, este test lo dirá.
+        let veredictos: Vec<Option<bool>> = [0.0, 1.0]
+            .iter()
+            .map(|&g| oraculo_2d(&abanico(&[14, 7, 3, 3, 9], &[false, true, false, false], g)))
+            .collect();
+        assert_eq!(veredictos, vec![Some(true), Some(false)], "el oraculo ya es invariante");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+
+        /// Cada abanico al azar (d <= 6): la estrella leída del patrón da los sectores de
+        /// partida; el predicado coincide SIEMPRE con la tira equivalente (exacta) y con el
+        /// resolvedor de capas 2D cuando este da el MISMO veredicto en los tres giros (ver
+        /// `el_oraculo_de_capas_cambia_con_el_giro_y_la_tira_no`).
+        #[test]
+        fn borde_predicado_contra_oraculo_en_abanicos(
+            pesos in proptest::collection::vec(1usize..6, 2..=7),
+            m in 0u32..64,
+        ) {
+            let sectores = sectores_de(&pesos);
+            let d = sectores.len() - 1;
+            let m = m & ((1 << d) - 1);
+            let mountain: Vec<bool> = (0..d).map(|i| m & (1 << i) != 0).collect();
+            let mut estrellas = Vec::new();
+            for &g in &GIROS {
+                let cp = abanico(&sectores, &mountain, g);
+                let (ids, montes, abiertos) = border_assignment_star(&cp, 0).expect("estrella");
+                prop_assert_eq!(ids.len(), d);
+                prop_assert_eq!(&montes, &mountain);
+                for (a, &u) in abiertos.iter().zip(&sectores) {
+                    prop_assert!(
+                        (a - u as f64 * UNIDAD).abs() < 1e-12,
+                        "giro {}: {:?} {:?}", g, abiertos, sectores
+                    );
+                }
+                estrellas.push((montes, abiertos));
+            }
+            let (montes, abiertos) = &estrellas[0];
+            let predicado = border_assignment_foldable(abiertos, mascara(montes), TOL);
+            let lineal: Vec<f64> = sectores.iter().map(|&u| u as f64).collect();
+            prop_assert_eq!(
+                predicado,
+                oraculo_pliega(&tira(&lineal, &mountain)),
+                "tira: sectores {:?} montes {:?}", sectores, mountain
+            );
+            let veredictos: Vec<Option<bool>> =
+                GIROS.iter().map(|&g| oraculo_2d(&abanico(&sectores, &mountain, g))).collect();
+            if veredictos[0].is_some() && veredictos.iter().all(|v| *v == veredictos[0]) {
+                prop_assert_eq!(
+                    Some(predicado),
+                    veredictos[0],
+                    "abanico: sectores {:?} montes {:?}", sectores, mountain
+                );
             }
         }
     }
