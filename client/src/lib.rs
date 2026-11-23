@@ -69,6 +69,8 @@ pub mod layer_shading;
 pub mod layers_job;
 pub mod legacy_autosave;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod linux_integration;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
 pub mod mv_assign_ui;
 #[cfg(test)]

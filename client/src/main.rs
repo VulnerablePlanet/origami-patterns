@@ -29,6 +29,12 @@ fn default_plugins() -> impl PluginGroup {
 fn main() {
     let mut app = App::new();
     app.add_plugins(default_plugins()).add_plugins(ClientPlugin);
+    // AppImage: registra `.desktop` y tipos MIME en `~/.local/share` (solo con `$APPIMAGE`).
+    // Un fallo se avisa y se sigue: jamas impide arrancar.
+    #[cfg(target_os = "linux")]
+    if let Err(why) = client::linux_integration::register_appimage_from_env() {
+        warn!("no se pudo registrar el AppImage en el escritorio: {why}");
+    }
     // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
     // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
     // rojo permanente si el navegador no lo ofrece).

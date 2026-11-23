@@ -37,13 +37,13 @@
 - [x] 2.8 Cierre de lote 2.
 
 ## Lote 3: integración XDG de Linux (~4 archivos, ~10 tests) [SPIKE: XML y `.desktop`]
-- [ ] 3.1 Crear `packaging/linux/origami-patterns.xml` (`*.origami`, `*.cp`, `*.fold`) [SPIKE].
-- [ ] 3.2 RED `quote_exec_arg`: espacios, `"`, `` ` ``, `$`, `\`, `%`→`%%` (spec «citado») → GREEN en `linux_integration.rs`.
-- [ ] 3.3 RED `plan_registration`: primera ejecución, idempotencia, AppImage movido, sin `APPIMAGE` vacío (spec «plan de registro») → GREEN `desktop_entry`, `FileWrite`, `plan_registration`.
-- [ ] 3.4 Crear `packaging/linux/origami-patterns.desktop` (plantilla del `.deb`) [SPIKE].
-- [ ] 3.5 RED/GREEN guardas [G]: un único XML incluido con `include_str!`; el `.desktop` lista los mismos `MIME_TYPES`; ninguna escritura a `mimeapps.list`.
-- [ ] 3.6 Adaptador `cfg(target_os="linux")`: escritura atómica, `update-*-database` ignorando fallos; invocar desde `main.rs` solo con `APPIMAGE`.
-- [ ] 3.7 Cierre de lote 3.
+- [x] 3.1 Crear `packaging/linux/origami-patterns.xml` (`*.origami`, `*.cp`, `*.fold`) [SPIKE].
+- [x] 3.2 RED `quote_exec_arg`: espacios, `"`, `` ` ``, `$`, `\`, `%`→`%%` (spec «citado») → GREEN en `linux_integration.rs`.
+- [x] 3.3 RED `plan_registration`: primera ejecución, idempotencia, AppImage movido, sin `APPIMAGE` vacío (spec «plan de registro») → GREEN `desktop_entry`, `FileWrite`, `plan_registration`.
+- [x] 3.4 Crear `packaging/linux/origami-patterns.desktop` (plantilla del `.deb`) [SPIKE].
+- [x] 3.5 RED/GREEN guardas [G]: un único XML incluido con `include_str!`; el `.desktop` lista los mismos `MIME_TYPES`; ninguna escritura a `mimeapps.list`.
+- [x] 3.6 Adaptador `cfg(target_os="linux")`: escritura atómica, `update-*-database` ignorando fallos; invocar desde `main.rs` solo con `APPIMAGE`.
+- [x] 3.7 Cierre de lote 3. (El adaptador Linux NO se ha compilado en local: pendiente de CI.)
 
 ## Lote 4: IA oculta sin endpoint (~3 archivos, ~6 tests)
 - [ ] 4.1 RED `inference_endpoint`: variable definida, debug sin variable, release sin variable (spec «resolución»).

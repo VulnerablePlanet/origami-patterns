@@ -90,3 +90,39 @@ Nota TDD: los cuerpos de `files_from_args`, `classify`, `plan_launch` y `resolve
 - `cargo clippy --workspace -- -D warnings` OK.
 - `cargo check --target wasm32-unknown-unknown -p client` OK.
 - `cargo test -p client --lib`: 1175 passed, 0 failed, 7 ignored (antes 1149: +26).
+
+
+## Correccion del lote 2 (commit c5a2b11): el origen del lote viaja con los archivos
+
+- Causa raiz: `DropRes::take_ready` fusionaba todos los lotes listos y el «abrir tras importar» se emparejaba por TAMANO (`expect_open_after.take_if(n == files.len())`). Con el lote de arranque (1) y un arrastre (1) en el mismo drenaje llegaban 2, la expectativa quedaba colgada y el siguiente arrastre de un archivo se abria solo (contra la spec).
+- Arreglo: el canal transporta `ReadBatch { origin: BatchOrigin::{Drop, Launch{open_after}}, files }`; `start_reading` (Drop) y `start_reading_launch(paths, open_after)`; `take_ready` devuelve los lotes SIN fusionar; `deliver_dropped` llama a `ProjectsScreenRes::import_batch(files, open_after, client)` una vez por lote (`import_files` = `import_batch(.., false, ..)`). Eliminados `expect_open_after` y `expect_open_after_import`. H9 intacta. Esto SUPERA la desviacion del lote 2 sobre el marcador por expectativa.
+- Evidencia RED real (ejecutada ANTES de tocar la implementacion):
+  - `projects_ui::tests_import_hilo::un_arrastre_junto_al_arranque_no_deja_colgada_la_apertura_del_siguiente` (comportamiento, via `dispatch_launch_args` + `deliver_dropped`, dos lotes en el mismo drenaje): fallo `panicked ... el lote de ARRANQUE de un archivo se abre` (open_after_import == None con la API antigua). Un primer intento fallo por la razon equivocada (`cards` sin `listed`) y se corrigio el test antes de dar el RED por valido.
+  - `file_drop::tests::take_ready_no_fusiona_lotes_y_conserva_origen_y_orden` y `los_hilos_de_lectura_etiquetan_el_origen`: RED de compilacion (E0433 `BatchOrigin`, E0422 `ReadBatch`, E0599 `start_reading_launch`; `take_ready` devolvia `Vec<IncomingFile>` sin `origin`).
+- GREEN: los 3 pasan; tests antiguos adaptados (`deliver_dropped_sin_cliente...`, `los_bytes_leidos...`, `el_despacho_espera...`, 3 de `tests_import_hilo` ahora con `import_batch(.., true, ..)`).
+- Puertas: fmt, clippy -D warnings, wasm check OK; `cargo test -p client --lib` 1178 passed (+3 sobre 1175).
+
+## Lote 3: integracion XDG de Linux (completo; verificaciones [M]/[CI] pendientes)
+
+- [x] 3.1 `packaging/linux/origami-patterns.xml` (`application/x-origami` `*.origami`, `application/x-origami-cp` `*.cp`, `application/x-fold` `*.fold`; PDF y SVG usan los del sistema).
+- [x] 3.2 `quote_exec_arg`. Regla verificada en la spec (freedesktop, secciones 7 y 4): argumento con caracteres reservados (espacio, tab, salto, `"`, `'`, `\`, `>`, `<`, `~`, `|`, `&`, `;`, `$`, `*`, `?`, `#`, `(`, `)`, `` ` ``) entre comillas dobles; dentro, `"`, `` ` ``, `$`, `\` con una barra delante; ADEMAS el escape de cadenas se aplica antes, asi que cada barra se duplica: `$` -> `\$`, `\` literal -> CUATRO barras. `%` -> `%%`. Los argumentos sin reservados no se citan.
+- [x] 3.3 `desktop_entry`, `FileWrite`, `plan_registration`, `appimage_from_env`. Ruta no UTF-8 o con caracteres de control -> plan vacio.
+- [x] 3.4 `packaging/linux/origami-patterns.desktop` (plantilla del `.deb`, `{{name}}`/`{{exec}}`/`{{icon}}`; MimeType fijo con los 5 tipos). [SPIKE] las claves de la plantilla de cargo-packager NO se ejercitaron: las confirma 5.7.
+- [x] 3.5 Guardas: un unico XML MIME en el repo y es el que incluye el cliente; plantilla `.desktop` y `desktop_entry` listan los mismos `MIME_TYPES`; el codigo de produccion no contiene `mimeapps`/`xdg-mime`.
+- [x] 3.6 Adaptador `register_appimage_from_env` (`cfg(target_os = "linux")`): escritura atomica (tmp + rename), `update-mime-database`/`update-desktop-database` ignorando fallos; `main.rs` lo llama tras crear la app, solo en Linux, con `warn!` si falla.
+- [x] 3.7 Cierre.
+
+### TDD Cycle Evidence (lote 3)
+
+| Tarea | Tests | RED | GREEN |
+|-------|-------|-----|-------|
+| 3.2 | 5 (`una_ruta_sin_caracteres_reservados_no_se_cita`, `una_ruta_con_espacios_es_un_unico_argumento`, `comilla_acento_grave_dolar_y_barra_se_escapan_dos_veces`, `el_porcentaje_sale_como_doble_porcentaje`, `el_citado_se_deshace_en_un_unico_argumento_para_rutas_dificiles` con un decodificador de la spec como oraculo) | no compila: E0425 `quote_exec_arg` (y `MIME_*`, `FileWrite`) sin definir; tests escritos y ejecutados ANTES de la implementacion | 14/14 |
+| 3.3 | 5 (`primera_ejecucion...`, `con_todo_al_dia_el_plan_esta_vacio`, `un_appimage_movido...`, `un_xml_desactualizado...`, `sin_appimage_o_con_ruta_inutilizable...`) + `appimage_del_entorno_vacio_o_ausente_es_none` | E0425 `plan_registration`, `appimage_from_env` | pasan |
+| 3.5 | 3 guardas | E0425 `MIME_XML`, `desktop_entry` | pasan |
+
+Nota: el RED de este lote es de COMPILACION (el modulo no tenia ninguna funcion); no se uso `todo!()`. Los tests pasaron a la primera tras implementar; el oraculo de decodificacion da confianza de que no es un verde trivial.
+
+### Puertas de cierre del lote 3
+- fmt, clippy -D warnings, wasm check OK. `cargo test -p client --lib`: 1192 passed (+14 sobre 1178), 7 ignored.
+- `cargo check --target x86_64-unknown-linux-gnu` NO ejecutado: el target no esta instalado y no se instala sin permiso. El adaptador Linux (`write_atomic`, `refresh_database`, `register_appimage_from_env`, la llamada de `main.rs`) queda SIN compilar localmente: verificacion pendiente del CI (job de Linux / `package:linux`).
+- Pendiente [M] (usuario, 9.3): en Ubuntu 22.04, ejecutar el AppImage dos veces (segunda sin reescribir), moverlo y comprobar que el `Exec` cambia; doble clic en `.origami`.
