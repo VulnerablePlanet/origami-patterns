@@ -72,11 +72,49 @@ pub enum SvgNote {
     AllBlack,
 }
 
+/// Aviso de CONTENIDO del SVG (campo aparte de [`SvgNote`] a proposito: el
+/// cliente empareja `SvgNote` exhaustivamente y una variante nueva romperia
+/// su compilacion). Nunca se calla.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SvgContentNote {
+    /// El SVG trae `count` elemento(s) `<image>`: se ignoran (son pixeles, no
+    /// geometria).
+    EmbeddedImage { count: usize },
+    /// `count` pliegue(s) de montana/valle con opacidad < 1. Origami Simulator
+    /// usa la opacidad como angulo de plegado parcial; aqui el pliegue se lee
+    /// completo.
+    OpacityIgnored { count: usize },
+}
+
+impl SvgContentNote {
+    /// El aviso en texto para el usuario (barra de estado y avisos de la lista).
+    pub fn text(&self) -> String {
+        match self {
+            SvgContentNote::EmbeddedImage { count } => format!(
+                "{count} imagen(es) incrustada(s) ignorada(s): son píxeles, no trazos que plegar"
+            ),
+            SvgContentNote::OpacityIgnored { count } => format!(
+                "{count} pliegue(s) con opacidad menor que 1: la opacidad se ignora y el \
+                 pliegue entra completo"
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum SvgError {
     Xml(String),
     /// Ni una recta con color de la leyenda: no hay patron que importar.
     NoSegments,
+    /// Ni una recta, pero SI paths con curvas: es una imagen vectorizada
+    /// (potrace, «calcar mapa de bits»), cuyos pliegues son huecos entre
+    /// rellenos y no lineas.
+    TracedImage,
+    /// No hay ninguna recta, pero SI `count` imagen(es) incrustada(s): el
+    /// SVG es una foto envuelta en XML, no un patron vectorial.
+    EmbeddedImageOnly {
+        count: usize,
+    },
 }
 
 impl std::fmt::Display for SvgError {
@@ -86,6 +124,15 @@ impl std::fmt::Display for SvgError {
             SvgError::NoSegments => write!(
                 f,
                 "el SVG no tiene ninguna recta con color de la leyenda (montaña roja, valle azul, contorno negro)"
+            ),
+            SvgError::TracedImage => write!(
+                f,
+                "el SVG es una imagen vectorizada (rellenos con curvas, como los de potrace): no trae los pliegues como líneas; importa la imagen original (PNG) o un FOLD/.cp"
+            ),
+            SvgError::EmbeddedImageOnly { count } => write!(
+                f,
+                "el SVG solo contiene {count} imagen(es) incrustada(s) y ninguna recta: son píxeles, \
+                 no un patrón vectorial"
             ),
         }
     }
@@ -97,6 +144,8 @@ impl std::fmt::Display for SvgError {
 pub struct SvgOutcome {
     pub cp: CreasePattern,
     pub notes: Vec<SvgNote>,
+    /// Avisos de contenido (imagen incrustada, opacidad ignorada).
+    pub content_notes: Vec<SvgContentNote>,
 }
 
 /// Matriz afin de SVG `[[a c e], [b d f], [0 0 1]]`.
@@ -241,6 +290,38 @@ fn dashed(node: roxmltree::Node) -> bool {
         }
     }
     false
+}
+
+/// Una opacidad SVG (`0.5` o `50%`) como fraccion; `None` si no se entiende.
+fn parse_opacity(raw: &str) -> Option<f64> {
+    let t = raw.trim();
+    match t.strip_suffix('%') {
+        Some(p) => p.trim().parse::<f64>().ok().map(|v| v / 100.0),
+        None => t.parse::<f64>().ok(),
+    }
+    .filter(|v| v.is_finite())
+}
+
+/// La opacidad MINIMA que declara el propio elemento: atributos `opacity` y
+/// `stroke-opacity`, y esas mismas propiedades dentro de `style`. La de un
+/// grupo ANCESTRO no se mira (limite declarado: Origami Simulator pone la
+/// opacidad en cada pliegue).
+fn opacity_of(node: roxmltree::Node) -> Option<f64> {
+    let mut found: Vec<f64> = Vec::new();
+    for name in ["opacity", "stroke-opacity"] {
+        found.extend(node.attribute(name).and_then(parse_opacity));
+    }
+    if let Some(style) = node.attribute("style") {
+        for decl in style.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("opacity") || k.eq_ignore_ascii_case("stroke-opacity") {
+                    found.extend(parse_opacity(v));
+                }
+            }
+        }
+    }
+    found.into_iter().min_by(f64::total_cmp)
 }
 
 fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
@@ -448,11 +529,24 @@ fn geometry_of(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Option<Vec<St
 
 /// Importa un SVG como `CreasePattern`. Ver los limites del modulo.
 pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
-    let doc = roxmltree::Document::parse(text).map_err(|e| SvgError::Xml(e.to_string()))?;
+    // `allow_dtd`: el DOCTYPE estandar de SVG 1.0/1.1 lo escriben Illustrator,
+    // potrace y muchas herramientas, y sin esto se rechazaba el fichero entero.
+    // Es seguro: `roxmltree` no descarga DTD externos y conserva su defensa
+    // contra la expansion de entidades («billion laughs»).
+    let opciones = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    let doc = roxmltree::Document::parse_with_options(text, opciones)
+        .map_err(|e| SvgError::Xml(e.to_string()))?;
     let mut notes: Vec<SvgNote> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
+    // Contadores de los avisos de CONTENIDO (ver `SvgContentNote`).
+    let mut images = 0usize;
+    let mut partial_opacity = 0usize;
 
     for node in doc.descendants().filter(|n| n.is_element()) {
+        if node.tag_name().name() == "image" {
+            images += 1;
+            continue;
+        }
         // La GEOMETRIA primero: si el elemento no es una forma recta que
         // sepamos leer, su color no se mira — asi un `<text>` gris no genera un
         // aviso de trazo desconocido.
@@ -472,6 +566,13 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         };
         match significado {
             Some(Meaning::Assignment(a)) => {
+                // La opacidad parcial solo importa en lo que PLIEGA: en un
+                // borde o una faceta no es un angulo de plegado.
+                if matches!(a, CreaseAssignment::Mountain | CreaseAssignment::Valley)
+                    && opacity_of(node).is_some_and(|o| o < 1.0 - 1e-9)
+                {
+                    partial_opacity += 1;
+                }
                 let t = effective_transform(node, &mut notes);
                 for (p, q) in geom {
                     // Transformar PRIMERO y voltear el eje `y` DESPUES: la
@@ -488,7 +589,20 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     }
 
     if segments.is_empty() {
-        return Err(SvgError::NoSegments);
+        // Sin rectas: si hay imagen, es una foto envuelta en XML y se dice; si
+        // hay curvas, es una imagen vectorizada (potrace).
+        if images > 0 {
+            return Err(SvgError::EmbeddedImageOnly { count: images });
+        }
+        let curvas = notes.iter().any(|n| matches!(n, SvgNote::CurvedPath { .. }));
+        return Err(if curvas { SvgError::TracedImage } else { SvgError::NoSegments });
+    }
+    let mut content_notes = Vec::new();
+    if images > 0 {
+        content_notes.push(SvgContentNote::EmbeddedImage { count: images });
+    }
+    if partial_opacity > 0 {
+        content_notes.push(SvgContentNote::OpacityIgnored { count: partial_opacity });
     }
 
     if segments.iter().all(|(_, _, a)| matches!(a, CreaseAssignment::Border)) {
@@ -523,7 +637,11 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         }
     }
 
-    Ok(SvgOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes })
+    Ok(SvgOutcome {
+        cp: CreasePattern { vertices, creases, faces: Vec::new() },
+        notes,
+        content_notes,
+    })
 }
 
 #[cfg(test)]
@@ -556,6 +674,39 @@ mod tests {
     /// de Impresion —montana solida y valle discontinuo, ambos negros— y al
     /// releerlo los pliegues son indistinguibles: entrarian todos como borde.
     /// El importador no puede adivinarlo, pero si puede DECIRLO.
+    /// GARANTIZA: un SVG con el DOCTYPE estandar de SVG 1.0/1.1 entra. Lo
+    /// escriben Illustrator, potrace y muchas otras herramientas, y `roxmltree`
+    /// rechaza por defecto cualquier DTD («XML with DTD detected»): el fichero
+    /// se perdia entero antes de mirar un solo trazo.
+    #[test]
+    fn un_svg_con_doctype_estandar_entra() {
+        let svg = r##"<?xml version="1.0" standalone="no"?>
+<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 20010904//EN"
+ "http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd">
+<svg xmlns="http://www.w3.org/2000/svg">
+    <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+</svg>"##;
+        let out = parse(svg).expect("el DOCTYPE estandar de SVG no es motivo de rechazo");
+        assert_eq!(out.cp.creases.len(), 1);
+        assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain);
+    }
+
+    /// GARANTIZA: un SVG que es una imagen VECTORIZADA (potrace, «calcar mapa de
+    /// bits») se rechaza diciendo QUE ES. Sus pliegues no son lineas sino los
+    /// huecos entre rellenos con curvas; «no hay rectas con color de la leyenda»
+    /// era verdad, pero no le decia al usuario que importase el PNG original.
+    #[test]
+    fn un_svg_vectorizado_de_una_imagen_se_reconoce() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+<g fill="#000000" stroke="none">
+<path d="M80 4520 l0 -4430 4435 0 c-70 70 -126 131 -123 136 z"/>
+</g>
+</svg>"##;
+        let err = parse(svg).expect_err("no trae ni una recta");
+        assert_eq!(err, SvgError::TracedImage);
+        assert!(err.to_string().contains("PNG"), "dice que importar en su lugar: {err}");
+    }
+
     #[test]
     fn un_patron_todo_negro_se_avisa() {
         let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
@@ -687,5 +838,136 @@ mod tests {
             assert_eq!(out.cp.creases.len(), 1, "color {color}");
             assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain, "color {color}");
         }
+    }
+    // ---- F2.8 / F2.9: avisos de contenido (imagen, opacidad) ---------------
+
+    /// GARANTIZA F2-6: un SVG que solo trae una imagen NO es `NoSegments`:
+    /// es una foto envuelta en XML, y el mensaje lo dice.
+    #[test]
+    fn svg_solo_imagen_es_embedded_image_only() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <image href="data:image/png;base64,AAAA" width="10" height="10"/>
+        </svg>"##;
+        let err = parse(svg).expect_err("no hay patron");
+        assert_eq!(err, SvgError::EmbeddedImageOnly { count: 1 });
+        assert!(err.to_string().contains("imagen"), "{err}");
+    }
+
+    /// GARANTIZA que el elemento `image` se cuenta con prefijo de espacio de
+    /// nombres y con el atributo `xlink:href` de los SVG antiguos.
+    #[test]
+    fn imagen_con_prefijo_y_xlink_se_cuenta() {
+        let svg = r##"<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink">
+            <s:image xlink:href="data:image/png;base64,AAAA"/>
+            <s:image xlink:href="data:image/png;base64,BBBB"/>
+        </s:svg>"##;
+        assert_eq!(
+            parse(svg).expect_err("solo imagenes"),
+            SvgError::EmbeddedImageOnly { count: 2 }
+        );
+    }
+
+    /// GARANTIZA: rectas + imagen importa y avisa de que la imagen se ignora.
+    #[test]
+    fn rectas_mas_imagen_importa_y_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <image href="data:image/png;base64,AAAA"/>
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        assert_eq!(out.cp.creases.len(), 1);
+        assert_eq!(out.content_notes, vec![SvgContentNote::EmbeddedImage { count: 1 }]);
+    }
+
+    /// GARANTIZA I1: sin imagen ni opacidad, `content_notes` esta vacio y el
+    /// import es el de siempre.
+    #[test]
+    fn sin_imagen_ni_opacidad_no_hay_content_notes() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/>
+        </svg>"##;
+        assert!(parse(svg).expect("importa").content_notes.is_empty());
+    }
+
+    /// Una linea roja con el atributo o la declaracion de opacidad dados.
+    fn con_opacidad(atributos: &str) -> Result<SvgOutcome, SvgError> {
+        parse(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">
+                <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000" {atributos}/>
+            </svg>"##
+        ))
+    }
+
+    /// GARANTIZA F2-7: la opacidad < 1 en un pliegue de montana se avisa, por
+    /// atributo `opacity`, `stroke-opacity` o dentro de `style`; con numero o %.
+    #[test]
+    fn opacidad_parcial_se_avisa_en_todas_sus_formas() {
+        for atributos in [
+            r#"opacity="0.5""#,
+            r#"stroke-opacity="0.25""#,
+            r#"style="stroke-opacity:50%""#,
+            r#"style="fill:none; opacity: 0.5""#,
+            r#"opacity="50%""#,
+        ] {
+            let out = con_opacidad(atributos).expect("importa");
+            assert_eq!(
+                out.content_notes,
+                vec![SvgContentNote::OpacityIgnored { count: 1 }],
+                "{atributos}"
+            );
+            assert_eq!(out.cp.creases[0].assignment, CreaseAssignment::Mountain);
+        }
+    }
+
+    /// GARANTIZA: opacidad 1 (o ausente) no avisa.
+    #[test]
+    fn opacidad_total_no_se_avisa() {
+        for atributos in
+            [r#"opacity="1""#, r#"stroke-opacity="1.0""#, r#"style="opacity:100%""#, ""]
+        {
+            let out = con_opacidad(atributos).expect("importa");
+            assert!(out.content_notes.is_empty(), "{atributos}: {:?}", out.content_notes);
+        }
+    }
+
+    /// GARANTIZA: se cuenta UN aviso por pliegue (elemento), tomando el minimo
+    /// de sus opacidades.
+    #[test]
+    fn opacidad_cuenta_elementos_con_el_minimo() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000" opacity="0.5" stroke-opacity="1"/>
+            <line x1="0" y1="1" x2="1" y2="1" stroke="#0000ff" stroke-opacity="0.2"/>
+            <line x1="0" y1="2" x2="1" y2="2" stroke="#0000ff"/>
+        </svg>"##;
+        let out = parse(svg).expect("importa");
+        assert_eq!(out.content_notes, vec![SvgContentNote::OpacityIgnored { count: 2 }]);
+    }
+
+    /// GARANTIZA: la opacidad de un elemento que NO es montana/valle (el
+    /// borde negro) no se avisa: no es un angulo de plegado.
+    #[test]
+    fn opacidad_de_un_borde_no_se_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <line x1="0" y1="0" x2="1" y2="0" stroke="#000000" opacity="0.5"/>
+            <line x1="0" y1="1" x2="1" y2="1" stroke="#ff0000"/>
+        </svg>"##;
+        assert!(parse(svg).expect("importa").content_notes.is_empty());
+    }
+
+    /// LIMITE DECLARADO (S): la opacidad de un grupo ancestro no se considera.
+    #[test]
+    fn opacidad_de_un_grupo_ancestro_no_se_avisa() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+            <g opacity="0.5"><line x1="0" y1="0" x2="1" y2="0" stroke="#ff0000"/></g>
+        </svg>"##;
+        assert!(parse(svg).expect("importa").content_notes.is_empty());
+    }
+
+    #[test]
+    fn los_avisos_de_contenido_del_svg_se_dicen_en_texto() {
+        let t = SvgContentNote::EmbeddedImage { count: 3 }.text();
+        assert!(t.contains('3') && t.contains("imagen"), "{t}");
+        let t = SvgContentNote::OpacityIgnored { count: 2 }.text();
+        assert!(t.contains('2') && t.contains("opacidad"), "{t}");
     }
 }
