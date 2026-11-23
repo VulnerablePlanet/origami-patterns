@@ -8,7 +8,7 @@ members = ["engine", "data", "ai-service", "client", "persistence", "editor-core
 [workspace.package]
 version = "0.1.0"
 license = "Apache-2.0"
-authors = ["Origami Patterns"]
+authors = ["Sergio Andres Botero Castro <boterocastrosergioandres@gmail.com>"]
 repository = "https://gitlab.com/recyclators/origami-patterns"
 publish = false
 
