@@ -2294,6 +2294,18 @@ mod tests {
         assert!(!n.contains("número impar"), "{n}");
     }
 
+    /// AVISO ÚNICO (decisión del usuario, 2026-11-18): de «estos colores no son
+    /// montaña/valle» queda solo este aviso genérico, válido para todos los formatos, y
+    /// dice QUÉ HACER: la acción «Calcular montes y valles» del editor. La nota propia
+    /// del PDF no se muestra (ver `formats::importers`).
+    #[test]
+    fn aviso_unico_de_asignacion() {
+        use engine::cp::CreaseAssignment::{Mountain, Valley};
+        let avisos = avisos_de_asignacion(&rejilla_con_colores(Mountain, Valley));
+        assert_eq!(avisos.len(), 1, "un solo aviso: {avisos:?}");
+        assert!(avisos[0].contains("«Calcular montes y valles»"), "{}", avisos[0]);
+    }
+
     /// GARANTIZA que un patron correcto (el de pocos vertices, bien asignado)
     /// no dispara ninguno de los dos avisos: bajo 8 vertices evaluados no se
     /// juzga, y ni un grado par ni uno impar dan aviso de impares.
