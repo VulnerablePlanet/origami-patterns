@@ -105,7 +105,7 @@ Nota TDD: los cuerpos de `files_from_args`, `classify`, `plan_launch` y `resolve
 ## Lote 3: integracion XDG de Linux (completo; verificaciones [M]/[CI] pendientes)
 
 - [x] 3.1 `packaging/linux/origami-patterns.xml` (`application/x-origami` `*.origami`, `application/x-origami-cp` `*.cp`, `application/x-fold` `*.fold`; PDF y SVG usan los del sistema).
-- [x] 3.2 `quote_exec_arg`. Regla verificada en la spec (freedesktop, secciones 7 y 4): argumento con caracteres reservados (espacio, tab, salto, `"`, `'`, `\`, `>`, `<`, `~`, `|`, `&`, `;`, `$`, `*`, `?`, `#`, `(`, `)`, `` ` ``) entre comillas dobles; dentro, `"`, `` ` ``, `$`, `\` con una barra delante; ADEMAS el escape de cadenas se aplica antes, asi que cada barra se duplica: `$` -> `\$`, `\` literal -> CUATRO barras. `%` -> `%%`. Los argumentos sin reservados no se citan.
+- [x] 3.2 `quote_exec_arg`. Regla verificada en la spec (freedesktop, secciones 7 y 4): argumento con caracteres reservados (espacio, tab, salto, `"`, `'`, `\`, `>`, `<`, `~`, `|`, `&`, `;`, `$`, `*`, `?`, `#`, `(`, `)`, `` ` ``) entre comillas dobles; dentro, `"`, `` ` ``, `$`, `\` con una barra delante; ADEMAS el escape de cadenas se aplica antes, asi que cada barra se duplica: `$` se escribe con DOS barras delante (`\\$`), `"` y `` ` `` igual, y una `\` literal -> CUATRO barras (`\\\\`). `%` -> `%%`. Los argumentos sin reservados no se citan.
 - [x] 3.3 `desktop_entry`, `FileWrite`, `plan_registration`, `appimage_from_env`. Ruta no UTF-8 o con caracteres de control -> plan vacio.
 - [x] 3.4 `packaging/linux/origami-patterns.desktop` (plantilla del `.deb`, `{{name}}`/`{{exec}}`/`{{icon}}`; MimeType fijo con los 5 tipos). [SPIKE] las claves de la plantilla de cargo-packager NO se ejercitaron: las confirma 5.7.
 - [x] 3.5 Guardas: un unico XML MIME en el repo y es el que incluye el cliente; plantilla `.desktop` y `desktop_entry` listan los mismos `MIME_TYPES`; el codigo de produccion no contiene `mimeapps`/`xdg-mime`.
@@ -126,3 +126,31 @@ Nota: el RED de este lote es de COMPILACION (el modulo no tenia ninguna funcion)
 - fmt, clippy -D warnings, wasm check OK. `cargo test -p client --lib`: 1192 passed (+14 sobre 1178), 7 ignored.
 - `cargo check --target x86_64-unknown-linux-gnu` NO ejecutado: el target no esta instalado y no se instala sin permiso. El adaptador Linux (`write_atomic`, `refresh_database`, `register_appimage_from_env`, la llamada de `main.rs`) queda SIN compilar localmente: verificacion pendiente del CI (job de Linux / `package:linux`).
 - Pendiente [M] (usuario, 9.3): en Ubuntu 22.04, ejecutar el AppImage dos veces (segunda sin reescribir), moverlo y comprobar que el `Exec` cambia; doble clic en `.origami`.
+
+## Lote 4: IA oculta sin endpoint (completo; verificacion [M] pendiente)
+
+- [x] 4.1 RED `inference_endpoint` (5 tests en `app::tests_inference_endpoint`).
+- [x] 4.2 GREEN: `inference_endpoint(var, dev, wasm)` PURA + `build_inference_endpoint()` (conecta con `option_env!`, `cfg!(debug_assertions)` y `cfg!(target_arch = "wasm32")`). Sustituye a la constante `&str` con caida a 127.0.0.1:8080.
+- [x] 4.3 `ui_panel`: `ai_available()`, `actions_in_with`, `palette_matches_with`, `help_lines_with` (puras) y sus envoltorios; `ui.rs` pinta la ayuda con `help_lines()`. `request_inference` sale sin peticion si el endpoint es `None`. Puntos de la IA: boton (menu IA), palette Ctrl+K, linea `G` de la ayuda, tecla `G` (solo `request_inference`).
+- [x] 4.4 Guarda web: `la_web_sin_variable_usa_infer_mismo_origen`.
+- [x] 4.5 Cierre.
+
+### TDD Cycle Evidence (lote 4)
+
+| Tarea | Tests | RED | GREEN |
+|-------|-------|-----|-------|
+| 4.1 | `variable_definida_gana_en_cualquier_perfil`, `debug_sin_variable_conserva_el_valor_de_desarrollo`, `release_nativo_sin_variable_no_tiene_ia`, `variable_vacia_o_con_espacios_cuenta_como_no_definida`, `la_web_sin_variable_usa_infer_mismo_origen` | no compila: E0432 `inference_endpoint`, `DEV_INFERENCE_ENDPOINT`, `WEB_INFERENCE_ENDPOINT` sin definir (tests escritos y ejecutados ANTES; sin `todo!()`) | 5/5 |
+| 4.3 | `sin_ia_el_catalogo_no_ofrece_generar`, `sin_ia_la_ayuda_no_menciona_la_tecla_g` | no compila: E0425 `actions_in_with`, `palette_matches_with`, `help_lines_with` en este ambito | 2/2 |
+
+Nota: RED de COMPILACION (API inexistente), como en el lote 3. La rama release de `request_inference` (`None` -> return) no es ejercitable desde un test en debug; la cubre el clippy con `debug_assertions` apagadas (compila) y la verificacion [M].
+
+### Desviaciones del diseno (lote 4)
+- Firma: el design fija `const fn inference_endpoint(compiled, dev)`; se implementa `fn inference_endpoint(var, dev, wasm) -> Option<&str>` (NO const: `trim` para tratar vacio/espacios como no definida) y `build_inference_endpoint()` en lugar de la constante `INFERENCE_ENDPOINT`. La variable se sigue leyendo al COMPILAR (`option_env!`), como el design.
+- Tercer parametro `wasm`: wasm release sin variable -> `/infer` (spec «la web no cambia», antes caia a 127.0.0.1:8080). wasm debug sin variable conserva el puerto de desarrollo (`trunk serve` igual que hoy).
+- Variable vacia/solo espacios = no definida y el valor se recorta (el spec no lo fijaba).
+- Solo `Generate` se oculta; candidatos (RePag/AvPag) y presets domo/puente siguen en el menu IA (no necesitan servicio).
+
+### Puertas de cierre del lote 4
+- `cargo fmt --all -- --check` OK; `cargo clippy --workspace -- -D warnings` OK; `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client -- -D warnings` OK; `cargo check --target wasm32-unknown-unknown -p client` OK.
+- `cargo test -p client --lib`: 1199 passed (+7 sobre 1192), 0 failed, 7 ignored.
+- Pendiente [M]: release nativo sin variable (en CI): sin boton «Generar», sin linea G, sin trafico a 127.0.0.1:8080. Se arregla ademas la regla de `Exec` del lote 3 (el texto mostraba una sola barra donde van dos).

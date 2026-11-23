@@ -46,11 +46,11 @@
 - [x] 3.7 Cierre de lote 3. (El adaptador Linux NO se ha compilado en local: pendiente de CI.)
 
 ## Lote 4: IA oculta sin endpoint (~3 archivos, ~6 tests)
-- [ ] 4.1 RED `inference_endpoint`: variable definida, debug sin variable, release sin variable (spec «resolución»).
-- [ ] 4.2 GREEN `inference_endpoint` const y `INFERENCE_ENDPOINT` en `app.rs`.
-- [ ] 4.3 RED `ai_available` filtra el botón `Generate` y la línea `G` de la ayuda → GREEN en `ui_panel.rs`/`ui.rs`; `request_inference` sale sin petición con `None`.
-- [ ] 4.4 Guarda [G]: el build web sigue usando `/infer` (spec «la web no cambia»).
-- [ ] 4.5 Cierre de lote 4.
+- [x] 4.1 RED `inference_endpoint`: variable definida, debug sin variable, release sin variable (spec «resolución»).
+- [x] 4.2 GREEN `inference_endpoint` const y `INFERENCE_ENDPOINT` en `app.rs`.
+- [x] 4.3 RED `ai_available` filtra el botón `Generate` y la línea `G` de la ayuda → GREEN en `ui_panel.rs`/`ui.rs`; `request_inference` sale sin petición con `None`.
+- [x] 4.4 Guarda [G]: el build web sigue usando `/infer` (spec «la web no cambia»).
+- [x] 4.5 Cierre de lote 4.
 
 ## Lote 5: empaquetado (~8 archivos, ~8 guardas) [SPIKE: plantilla NSIS, `desktop-template`, XML, icono]
 - [ ] 5.1 Icono provisional `packaging/icons/icon.png` 256×256 [SPIKE].
