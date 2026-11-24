@@ -116,9 +116,22 @@ bevy_egui = "0.39"
 # (PBR) + gizmos + UI con texto (4.4). Sin audio, sin glTF, sin animación.
 #
 # Diseño WASM-compatible: ninguna dependencia native-only en las rutas núcleo
-# (el fixture se embebe con include_str!, no se lee del filesystem). Para el
-# build nativo en Linux habría que añadir la feature "x11" o "wayland"; el
-# deploy WASM (Fase 3) usará las features "webgl2"/"webgpu".
+# (el fixture se embebe con include_str!, no se lee del filesystem). El deploy
+# WASM (Fase 3) usa la feature "webgl2" (ver abajo).
+#
+# Ventana nativa en Linux (cambio `instalador-escritorio`): NO hace falta añadir las
+# features "x11" ni "wayland" de Bevy, y por eso aquí no están. Medido con
+# `cargo tree -e features -i winit`: `bevy_egui` 0.39 declara `bevy_winit` CON sus
+# features por defecto (`default = ["x11"]`), así que `winit/x11` ya está activo y el
+# build nativo tiene backend de ventana. Wayland nativo NO está activo: en una sesión
+# Wayland la ventana corre por XWayland (activarlo = feature "wayland" de `bevy`, a
+# costa de más compilación y de otro camino de ventana; fuera de alcance por ahora).
+# Quien SÍ enlaza contra Wayland es `rfd` (diálogos de archivo) vía `ashpd` →
+# `wayland-backend/client_system` → `wayland-sys`, sin `dlopen`: de ahí que compilar
+# necesite `libwayland-dev` y que el `.deb` declare `libwayland-client0` como
+# dependencia DURA (sin ella el binario ni carga; ver `[package.metadata.packager.deb]`).
+# X11 y xkbcommon (winit) se cargan por `dlopen` y no las ve `ldd`: por eso van a mano en
+# `depends`. Si algún día `bevy_egui` deja de activar `x11`, habrá que añadirlo aquí.
 # Bevy 0.18 y no 0.19: la 0.19 exige rustc ≥ 1.95 y la toolchain del proyecto
 # es 1.94.1; 0.18 es la última estable compatible.
 #

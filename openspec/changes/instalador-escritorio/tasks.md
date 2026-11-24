@@ -83,10 +83,10 @@
 - [x] 7.8 Cierre de lote 7 (incluye `cargo test -p project-store`).
 
 ## Lote 8: documentación (~4 archivos)
-- [ ] 8.1 `docs/adr/0014-distribucion-de-escritorio.md` (decisiones D1-D13, tres etapas de actualización; etapas 2 y 3 solo documentadas).
-- [ ] 8.2 `README.md` y `client/README.md`: instalación, SmartScreen sin firma, «Abrir con», pasos del runner, desactivar avisos.
-- [ ] 8.3 Comentario `x11`/`wayland` en `client/Cargo.toml`.
-- [ ] 8.4 Cierre de lote 8.
+- [x] 8.1 `docs/adr/0014-distribucion-de-escritorio.md` (decisiones D1-D13, tres etapas de actualización; etapas 2 y 3 solo documentadas).
+- [x] 8.2 `README.md` y `client/README.md`: instalación, SmartScreen sin firma, «Abrir con», pasos del runner, desactivar avisos.
+- [x] 8.3 Comentario `x11`/`wayland` en `client/Cargo.toml`.
+- [x] 8.4 Cierre de lote 8.
 
 ## Lote final: verificación manual
 - [ ] 9.1 **[USUARIO]** En el worktree de integración, con los paquetes de una etiqueta real: instalar el `.exe` sin UAC en `$LOCALAPPDATA\Programs\Origami Patterns`; doble clic en `.origami`; «Abrir con» para `.cp/.fold/.svg/.pdf` sin cambiar predeterminados; sin consola; pánico en el registro.

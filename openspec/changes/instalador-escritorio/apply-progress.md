@@ -356,3 +356,21 @@ Origen: pipeline 3106710625 (sobre 7166343) fallo en dos jobs.
 2. Con la casilla «Avisar de versiones nuevas» apagada (panel «Carpeta de proyectos…»): reiniciar y comprobar con un proxy o `netstat` que NO hay conexion a gitlab.com; `config.json` conserva `projects_dir` y lleva `"check_updates": false`. Igual con `ORIGAMI_NO_UPDATE_CHECK=1`.
 3. Con el repo PUBLICO y una Release `vX.Y.Z` mayor que la del binario: al arrancar sale el aviso «Hay una versión nueva: vX.Y.Z.» con «Ver la versión» (abre la pagina de la Release en el navegador) y «No avisar de esta» (guarda `dismissed_update` y no vuelve a avisar de esa; una mas nueva si).
 4. Ojo: mientras el repo siga privado, la API contesta 404 y NO hay aviso: es el comportamiento esperado (silencio), no un fallo.
+
+## Lote 8: documentacion (8.1-8.4 hechos)
+
+- [x] 8.1 `docs/adr/0014-distribucion-de-escritorio.md`: D1-D13 con contexto medido, decision y consecuencias; plantilla NSIS propia; tres etapas de actualizacion (aviso implementado; descarga verificada por SHA-256 y cargo-packager-updater + minisign solo documentadas); sin firma de codigo (SmartScreen); desviaciones reales recogidas (tercer parametro `wasm`, origen del lote, `commit_settings`, aviso de 20 s solo en la pantalla de proyectos). ADR-0011 citado por titulo, sin enlace (esta en otra rama). El numero 0014 estaba libre (0001-0010, 0012, 0013).
+- [x] 8.2 `README.md`: requisito de Linux corregido (ya no pide `x11`/`wayland`), secciones «Instalar el editor de escritorio» (Windows, Linux, datos/registros/desinstalacion, abrir archivos, aviso de version, IA oculta), «Publicar un release» (etiqueta = version, ensayo `RELEASE_DRY_RUN=1`, `RELEASE_TOKEN`, resumen del runner Windows) y «Licencia». `client/README.md`: seccion del binario e instaladores y correccion del parrafo de `ORIGAMI_INFERENCE_ENDPOINT` (el default ya no es siempre 127.0.0.1:8080).
+- [x] 8.3 Comentario `x11`/`wayland` de `client/Cargo.toml` reescrito (solo comentario). Verificado con `cargo tree -e features -i winit`: `bevy_winit/x11` activo por `bevy_egui`, sin `wayland`; `wayland-sys` entra por `rfd -> ashpd`.
+- [x] 8.4 cierre.
+
+### Incoherencias halladas al documentar (NO corregidas en codigo)
+1. El comentario de `client/Cargo.toml` y el README decian que en Linux habia que anadir `x11`/`wayland`: era falso (H5). Corregido en los textos del lote.
+2. El comentario de `client/Cargo.toml` sobre Bevy 0.18 sigue diciendo «la toolchain del proyecto es 1.94.1» (hoy 1.97.1 en `rust-toolchain.toml` y el CI). Fuera del alcance de 8.3; sin tocar.
+3. `client/README.md` conserva otras cifras antiguas (p. ej. «93 tests», la propuesta de job CI `client:wasm-build` con `rust:latest`): historicas, no tocadas.
+4. El design lista en `package:windows`/`package:linux` el artefacto `dist-release/*.sha256`; el CI real conserva `dist-release/` entero (ya anotado en el lote 6).
+
+### Puertas de cierre del lote 8 (CARGO_TARGET_DIR en F:)
+- `cargo fmt --all -- --check` OK; `cargo clippy -p client --all-targets -- -D warnings` OK; `cargo clippy --workspace --exclude client --all-targets -- -D warnings` OK.
+- `cargo test -p client --lib`: 1306 passed, 0 failed, 7 ignored (sin cambio: lote sin logica; las guardas que leen `client/Cargo.toml` siguen verdes).
+
