@@ -105,6 +105,24 @@ impl Write for LogWriter {
 /// Devuelve `Err` (nunca entra en pánico) si no hay carpeta o no se puede
 /// escribir: quien llama sigue sin archivo.
 pub fn init_log_file(d: &LogDirs) -> io::Result<PathBuf> {
+    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis());
+    init_log_file_at(d, ms, std::process::id())
+}
+
+/// Crea `origami-patterns-<ms>-<pid>.log` sin pisar ninguno: si el nombre existe, prueba `ms+1`.
+fn create_unique(dir: &std::path::Path, mut ms: u128, pid: u32) -> io::Result<(PathBuf, File)> {
+    loop {
+        let path = dir.join(log_file_name(ms, pid));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => ms += 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// [`init_log_file`] con el reloj y el pid inyectados (para probar la colision de nombres).
+fn init_log_file_at(d: &LogDirs, ms: u128, pid: u32) -> io::Result<PathBuf> {
     let dir = log_dir(d).ok_or_else(|| io::Error::other("sin carpeta de datos local"))?;
     fs::create_dir_all(&dir)?;
     let existing: Vec<String> =
@@ -113,9 +131,9 @@ pub fn init_log_file(d: &LogDirs) -> io::Result<PathBuf> {
     for name in files_to_prune(&existing, KEEP_LOGS.saturating_sub(1)) {
         let _ = fs::remove_file(dir.join(name));
     }
-    let ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |t| t.as_millis());
-    let path = dir.join(log_file_name(ms, std::process::id()));
-    let file = File::create(&path)?;
+    // `create_new`: el archivo nuevo NUNCA reabre uno existente. Dos arranques en el mismo
+    // milisegundo y pid daban el mismo nombre; se sube `ms` hasta dar con uno libre.
+    let (path, file) = create_unique(&dir, ms, pid)?;
     // Un segundo arranque en el mismo proceso (tests) no sustituye al primero.
     let _ = LOG_FILE.set(Mutex::new(file));
     Ok(path)
@@ -245,6 +263,30 @@ mod tests {
         assert_eq!(propios, KEEP_LOGS);
         assert!(nuevo.is_file(), "el registro nuevo sobrevive a la poda");
         assert!(logs.join("ajeno.txt").is_file());
+    }
+
+    /// Dos arranques en el MISMO milisegundo y con el mismo pid (visto en Linux, donde el reloj y
+    /// la E/S son rapidos) daban el mismo nombre: la poda dejaba el primero y `File::create` lo
+    /// reabria, asi que quedaba UN archivo menos de los KEEP_LOGS esperados.
+    #[test]
+    fn dos_arranques_en_el_mismo_milisegundo_y_pid_no_comparten_archivo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = LogDirs { state_dir: None, data_local_dir: Some(tmp.path().to_path_buf()) };
+        let logs = log_dir(&d).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        for ms in 1..KEEP_LOGS as u128 {
+            marca(&logs, ms);
+        }
+        let a = init_log_file_at(&d, 1_000, 7).unwrap();
+        let b = init_log_file_at(&d, 1_000, 7).unwrap();
+        assert_ne!(a, b, "el archivo nuevo nunca reutiliza uno existente");
+        assert!(a.is_file() && b.is_file(), "los dos sobreviven");
+        let propios = std::fs::read_dir(&logs)
+            .unwrap()
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter(|n| parse_log_name(n).is_some())
+            .count();
+        assert_eq!(propios, KEEP_LOGS);
     }
 
     #[test]

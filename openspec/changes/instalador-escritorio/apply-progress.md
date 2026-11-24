@@ -295,3 +295,13 @@ Decisión del usuario (2026-11-23): el ensayo SOLO empaqueta. Se lanza sobre `st
 - RED real: `packaging_guards::el_ensayo_solo_empaqueta_y_no_corre_pruebas_ni_db_migrate` falló contra el YAML anterior con `` `.no_en_etiqueta` excluye el ensayo `` (panic en packaging_guards.rs:724). GREEN: pasa; `packaging_guards` 46/46.
 - `glab ci lint` válido; PyYAML `safe_load` OK (reglas de ambos bloques leídas correctamente).
 - La fila de la matriz de arriba y la tarea 6.5 quedan corregidas («solo empaqueta»). La spec `release-pipeline` y el design no describían qué jobs corren en el ensayo: sin cambios.
+
+## Trabajo C (commit `fix(client): registro sin colision de nombre y clippy en tests`)
+
+Origen: pipeline 3106710625 (sobre 7166343) fallo en dos jobs.
+
+1. `lint:clippy-client` ejecuta `cargo clippy -p client --all-targets -- -D warnings` (y `--workspace --exclude client --all-targets`). La puerta local anterior no llevaba `--all-targets`, asi que el codigo de test no se lintaba. Error real: `clippy::cloned_ref_to_slice_refs` en `packaging_guards.rs` (`[base.clone()]` -> `std::slice::from_ref(&base)`). Con las tres puertas nuevas no aparecio ningun otro aviso en tests de lotes anteriores.
+2. `client:test` en Linux: `logging::tests::init_log_file_crea_carpeta_y_poda` fallaba con `left: 9, right: 10`. Causa: dos `init_log_file` en el mismo milisegundo y pid daban el mismo nombre; la poda dejaba el primero y `File::create` lo reabria.
+   - RED real (ejecutado en Windows antes de arreglar, tras separar `init_log_file_at(d, ms, pid)` con el reloj inyectado): `logging::tests::dos_arranques_en_el_mismo_milisegundo_y_pid_no_comparten_archivo` fallo con `assertion left != right failed: el archivo nuevo nunca reutiliza uno existente` (ambos `origami-patterns-1000-7.log`). Antes de la separacion el test era de compilacion (`E0425 init_log_file_at`).
+   - GREEN en PRODUCCION: `create_unique` crea con `OpenOptions::create_new` y sube `ms` mientras de `AlreadyExists`. `logging::` 8/8.
+3. Puertas de clippy que SUSTITUYEN a las anteriores: `cargo clippy -p client --all-targets -- -D warnings`; `cargo clippy --workspace --exclude client --all-targets -- -D warnings`; `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client --all-targets -- -D warnings`. Las tres OK.

@@ -803,7 +803,7 @@ fn los_dos_jobs_de_paquete_instalan_el_packager_de_la_plantilla() {
     let base = nsis_base_version(&read(NSIS_TEMPLATE)).unwrap().to_string();
     for job in ["package:windows", "package:linux"] {
         let v = ci_packager_versions(&ci_block(&ci, job));
-        assert_eq!(v, [base.clone()], "`{job}` debe instalar cargo-packager {base}");
+        assert_eq!(v, std::slice::from_ref(&base), "`{job}` debe instalar cargo-packager {base}");
     }
     assert_eq!(ci_packager_versions(&ci).len(), 2, "solo los dos jobs de paquete lo instalan");
 }
