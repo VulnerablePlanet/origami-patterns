@@ -261,7 +261,7 @@ Nota: `la_base_de_la_plantilla_coincide_con_la_version_del_packager_de_la_ci` (l
 | MR | los 8 de prueba (+ `db:migrate` si cambia `db/`) |
 | `main` | igual que MR |
 | `web` / `api` | igual que MR |
-| `web` + `RELEASE_DRY_RUN=1` (rama) | los 8 de prueba (+ `db:migrate`) **y** `release:licenses`, `package:windows`, `package:linux`; NO `release:check-tag` ni `release:publish` |
+| `web` + `RELEASE_DRY_RUN=1` (rama) | SOLO `release:licenses`, `package:windows`, `package:linux` (ajuste A, abajo: ningún job de prueba ni `db:migrate`); NO `release:check-tag` ni `release:publish` |
 | etiqueta `vX.Y.Z` | `release:check-tag`, `release:licenses`, `package:windows`, `package:linux`, `release:publish`; NINGÚN job de prueba ni `db:migrate` |
 | etiqueta `foo`, push a rama sin MR | sin pipeline (como antes) |
 | `web` + `RELEASE_DRY_RUN=1` sobre una etiqueta | solo `release:licenses` y los dos `package:*` (nunca `check-tag` ni `publish`) |
@@ -283,6 +283,15 @@ Nota: `la_base_de_la_plantilla_coincide_con_la_version_del_packager_de_la_ci` (l
 ### Pasos EXACTOS para el usuario
 1. **6.6** Registrar el runner Windows con los 7 pasos de `design.md` (sección «Registro del runner Windows (lo hace el usuario)»): descarga a `C:\GitLab-Runner`, runner de proyecto con etiqueta `windows` + Protected + sin untagged, `register` con `--executor shell --shell powershell`, `concurrent = 1` y `builds_dir = "C:/gr/b"`, `install` como usuario, etiquetas protegidas `v*` (solo Maintainers), `verify`.
 2. Subir la rama (`git push -o ci.skip` ya hecho) y mergear el MR. El ensayo se lanza sobre una RAMA PROTEGIDA (el runner Windows es Protected): tras el merge, `main` ya lo es; si se quiere antes, proteger temporalmente la rama.
-3. **6.5** CI/CD → Pipelines → Run pipeline, rama protegida, variable `RELEASE_DRY_RUN` = `1`. Deben salir `release:licenses`, `package:windows` y `package:linux` (además de los 8 jobs de prueba), SIN `release:check-tag` ni `release:publish`. Descargar los artefactos `dist-release/` de ambos jobs: `.exe`, `.deb`, `.AppImage` y sus `.sha256`; `dpkg-deb -c` del `.deb` (5.7) y comprobar `LICENSE` y `THIRD_PARTY_LICENSES.html` dentro de los paquetes. No se crea Release ni se sube nada al registry.
+3. **6.5** CI/CD → Pipelines → Run pipeline, rama protegida, variable `RELEASE_DRY_RUN` = `1`. Deben salir SOLO `release:licenses`, `package:windows` y `package:linux` (ningún job de prueba), SIN `release:check-tag` ni `release:publish`. Descargar los artefactos `dist-release/` de ambos jobs: `.exe`, `.deb`, `.AppImage` y sus `.sha256`; `dpkg-deb -c` del `.deb` (5.7) y comprobar `LICENSE` y `THIRD_PARTY_LICENSES.html` dentro de los paquetes. No se crea Release ni se sube nada al registry.
 4. **6.7** Solo si el primer `release:publish` real falla con 401/403 al crear la Release: crear la variable CI/CD `RELEASE_TOKEN` (token de proyecto, rol Maintainer, scope `api`), protegida y enmascarada.
 5. Etiqueta real (primer release): `git tag vX.Y.Z` con la versión de `[workspace.package]` y subirla; `release:check-tag` falla antes de empaquetar si no coincide.
+
+## Ajuste A del lote 6 (commit `ci(release): el ensayo RELEASE_DRY_RUN solo empaqueta`)
+
+Decisión del usuario (2026-11-23): el ensayo SOLO empaqueta. Se lanza sobre `staging` (las pruebas ya pasaron en el MR) y en el mismo Docker `engine:test` competiría con el empaquetado. No cambia ninguna pipeline `web` existente (`RELEASE_DRY_RUN` es una variable nueva).
+
+- `.no_en_etiqueta` y `db:migrate` llevan `if: $RELEASE_DRY_RUN == "1"` / `when: never` (en `db:migrate`, antes de `changes`). Los 8 jobs de prueba y `db:migrate` quedan fuera del ensayo; los `release:`/`package:` no cambian.
+- RED real: `packaging_guards::el_ensayo_solo_empaqueta_y_no_corre_pruebas_ni_db_migrate` falló contra el YAML anterior con `` `.no_en_etiqueta` excluye el ensayo `` (panic en packaging_guards.rs:724). GREEN: pasa; `packaging_guards` 46/46.
+- `glab ci lint` válido; PyYAML `safe_load` OK (reglas de ambos bloques leídas correctamente).
+- La fila de la matriz de arriba y la tarea 6.5 quedan corregidas («solo empaqueta»). La spec `release-pipeline` y el design no describían qué jobs corren en el ensayo: sin cambios.

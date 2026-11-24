@@ -713,6 +713,26 @@ fn db_migrate_no_corre_en_etiquetas_y_conserva_su_regla_de_cambios() {
     assert!(tag < never && never < changes, "la exclusion va ANTES de `changes`:\n{b}");
 }
 
+/// Decision del usuario (2026-11-23): el ensayo `RELEASE_DRY_RUN=1` SOLO empaqueta. Se lanza sobre
+/// `staging` (las pruebas ya pasaron en el MR) y en el mismo Docker `engine:test` competiria con
+/// el empaquetado. Los jobs de prueba y `db:migrate` quedan fuera del ensayo.
+#[test]
+fn el_ensayo_solo_empaqueta_y_no_corre_pruebas_ni_db_migrate() {
+    let ci = read(CI_FILE);
+    let dry = r#"if: $RELEASE_DRY_RUN == "1""#;
+    let plantilla = ci_block(&ci, ".no_en_etiqueta");
+    let d = plantilla.find(dry).expect("`.no_en_etiqueta` excluye el ensayo");
+    let never = plantilla[d..].find("when: never").expect("con `when: never`") + d;
+    let resto = plantilla.rfind("when: on_success").expect("y deja pasar el resto");
+    assert!(never < resto, "la exclusion del ensayo va ANTES de `when: on_success`:\n{plantilla}");
+
+    let b = ci_block(&ci, "db:migrate");
+    let d = b.find(dry).expect("`db:migrate` excluye el ensayo");
+    let never = b[d..].find("when: never").expect("con `when: never`") + d;
+    let changes = b.find("changes:").expect("conserva `changes:`");
+    assert!(never < changes, "la exclusion del ensayo va ANTES de `changes`:\n{b}");
+}
+
 #[test]
 fn los_jobs_de_release_solo_corren_en_etiqueta_o_ensayo() {
     let ci = read(CI_FILE);

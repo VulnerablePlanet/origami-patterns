@@ -69,8 +69,9 @@ variables:
 #
 # - `.no_en_etiqueta`: los 8 jobs de verificacion. En una etiqueta `vX.Y.Z` NO corren (la
 #   etiqueta solo empaqueta lo que ya paso por `main`: repetir 35 minutos de pruebas por etiqueta
-#   gasta cuota sin verificar nada nuevo); en todo lo demas (MR, `main`, `web`/`api`) siguen
-#   corriendo como antes (`when: on_success`, igual que sin `rules`).
+#   gasta cuota sin verificar nada nuevo) ni en el ensayo `RELEASE_DRY_RUN=1` (que solo empaqueta);
+#   en todo lo demas (MR, `main`, `web`/`api`) siguen corriendo como antes (`when: on_success`,
+#   igual que sin `rules`).
 # - `.release`: jobs de empaquetado. Corren en una etiqueta, o en el ENSAYO: «Run pipeline» a mano
 #   con `RELEASE_DRY_RUN=1`, que empaqueta y deja los instaladores como artefactos del job sin
 #   crear etiqueta, subida ni Release. El ensayo solo vale con origen `web`: una variable puesta
@@ -81,6 +82,10 @@ variables:
 .no_en_etiqueta:
   rules:
     - if: $CI_COMMIT_TAG
+      when: never
+    # El ensayo SOLO empaqueta (decision del usuario): se lanza sobre `staging`, cuyas pruebas ya
+    # pasaron en el MR, y en el mismo Docker `engine:test` competiria con el empaquetado.
+    - if: $RELEASE_DRY_RUN == "1"
       when: never
     - when: on_success
 
@@ -314,6 +319,8 @@ db:migrate:
     - psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql
   rules:
     - if: $CI_COMMIT_TAG
+      when: never
+    - if: $RELEASE_DRY_RUN == "1"
       when: never
     - changes:
         - db/**/*
