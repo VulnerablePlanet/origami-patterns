@@ -899,3 +899,24 @@ fn los_scripts_de_subida_calculan_sha256_y_solo_suben_con_etiqueta() {
         assert!(s.contains("dist-release"), "`{script}` deja los paquetes en dist-release/");
     }
 }
+
+/// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
+/// La linea anterior a `pub mod update_check;` (lib.rs) y a la del plugin (main.rs) debe ser el
+/// `cfg` que excluye wasm32. El codigo de produccion de `update_check` tampoco nombra `ehttp`
+/// fuera de `driver.rs` (el unico adaptador).
+#[test]
+fn el_aviso_de_actualizacion_no_compila_en_la_web() {
+    let previous_line = |text: &str, needle: &str| {
+        let lines: Vec<&str> = text.lines().collect();
+        let i = lines.iter().position(|l| l.contains(needle)).unwrap_or_else(|| panic!("{needle}"));
+        lines[i - 1].trim().to_string()
+    };
+    let gate = r#"#[cfg(not(target_arch = "wasm32"))]"#;
+    assert_eq!(previous_line(&read("client/src/lib.rs"), "pub mod update_check;"), gate);
+    assert_eq!(previous_line(&read("client/src/main.rs"), "UpdateCheckPlugin"), gate);
+    for file in ["feed", "policy", "version"] {
+        let src = read(&format!("client/src/update_check/{file}.rs"));
+        let production = src.split("#[cfg(test)]").next().unwrap();
+        assert!(!production.contains("ehttp"), "`{file}.rs` no es el adaptador de red");
+    }
+}

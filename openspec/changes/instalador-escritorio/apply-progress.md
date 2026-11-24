@@ -305,3 +305,54 @@ Origen: pipeline 3106710625 (sobre 7166343) fallo en dos jobs.
    - RED real (ejecutado en Windows antes de arreglar, tras separar `init_log_file_at(d, ms, pid)` con el reloj inyectado): `logging::tests::dos_arranques_en_el_mismo_milisegundo_y_pid_no_comparten_archivo` fallo con `assertion left != right failed: el archivo nuevo nunca reutiliza uno existente` (ambos `origami-patterns-1000-7.log`). Antes de la separacion el test era de compilacion (`E0425 init_log_file_at`).
    - GREEN en PRODUCCION: `create_unique` crea con `OpenOptions::create_new` y sube `ms` mientras de `AlreadyExists`. `logging::` 8/8.
 3. Puertas de clippy que SUSTITUYEN a las anteriores: `cargo clippy -p client --all-targets -- -D warnings`; `cargo clippy --workspace --exclude client --all-targets -- -D warnings`; `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client --all-targets -- -D warnings`. Las tres OK.
+
+## Lote 7: aviso de actualizacion (7.1-7.6 y 7.8 hechos; 7.7 [M] del usuario)
+
+- [x] 7.1 `update_check/version.rs`: `Version {major, minor, patch, pre}`, `Version::parse` (`1.2.3`, `v1.2.3`, `1.2.3-rc1`; rechaza `latest`, `1.2`, `1.2.3.4`, `+build`, desbordes) e `is_newer(remote, local)` (un prelanzamiento es anterior a su final). SIGUE siendo std puro sin `crate::`: `rustc --edition 2021 --test client/src/update_check/version.rs` compila suelto (13 tests); con `CI_COMMIT_TAG=v0.2.0` FALLA `la_etiqueta_de_ci_coincide` (a proposito).
+- [x] 7.2 `update_check/feed.rs`: `parse_latest_release` (tag_name, `_links.self`, `upcoming_release`) con `ReleaseInfo` y `FeedError {Malformed, MissingField, UnsafeUrl, Upcoming}`. Endpoint fijado: `GET /projects/:id/releases/permalink/latest` (docs.gitlab.com/api/releases, verificado con context7). El fixture JSON esta CONSTRUIDO a partir de la documentacion (todos los campos de una Release de GitLab 19), NO capturado del proyecto (repo privado, sin peticiones reales). El enlace debe ser `https://`.
+- [x] 7.3 `update_check/policy.rs`: `OPT_OUT_ENV`, `should_check(enabled, env)` (cualquier valor de `ORIGAMI_NO_UPDATE_CHECK` apaga, salvo vacio/`0`/`false`), `Notice`, `decide` (error = `Nothing`; la descartada no vuelve a avisar, una mas nueva si).
+- [x] 7.4 `project-store/src/settings.rs`: `check_updates` (`serde(default = "yes")`) y `dismissed_update` (`serde(default, skip_serializing_if)`); `SETTINGS_SCHEMA` sigue en 1.
+- [x] 7.5 `update_check/driver.rs` (`cfg(not(wasm32))` por el modulo padre): `ehttp` 0.7.1 YA estaba en el arbol (cliente, `default-features = false`; en nativo trae `ureq` 3.3 con rustls y webpki-roots: HTTPS sin dependencia nueva). `fetch_with_ehttp` (hilo + canal, timeout 10 s, Accept y User-Agent), `response_body` (solo 2xx con texto), `UpdateCheckRes` con costuras inyectables (`FetchFn`, `OpenFn`), `update_check_step` (una consulta por arranque; espera al `FolderSettingsRes`; lee `config.json`) y `UpdateCheckPlugin` (registrado en `main.rs` solo nativo). Abrir el enlace: `open_release_url` (solo `https://`, reutiliza `open_in_explorer`). Guarda [G] `el_aviso_de_actualizacion_no_compila_en_la_web`.
+- [x] 7.6 `folder_settings/panel.rs`: casilla «Avisar de versiones nuevas» (`FolderAction::SetCheckUpdates`); `FolderSettingsRes::{check_updates, set_check_updates, set_check_updates_loaded, take_check_updates_change, check_updates_not_saved}`. `toasts.rs`: `ToastAction::Update {tag, url}`, `push_update` (sin duplicados, 20 s), `UpdateRequest`. `projects_ui`: `Intent::{UpdateOpen, UpdateDismiss}`, `take_update_requests`; `paint.rs`: botones «Ver la versión» y «No avisar de esta».
+- [ ] 7.7 [M] PENDIENTE (usuario), ver pasos abajo.
+- [x] 7.8 cierre (puertas abajo).
+
+### TDD Cycle Evidence (lote 7)
+
+| Tarea | Tests | RED (real) | GREEN |
+|-------|-------|-----------|-------|
+| 7.1 | 5 (`una_version_remota_mayor...`, `una_version_igual_o_anterior...`, `un_prelanzamiento_es_anterior...`, `una_version_invalida...`, `el_prefijo_v_es_opcional...`) | no compila: 11x `E0425 cannot find function is_newer`, 5x `E0433/E0425 Version` | 13/13 (8 previos + 5) |
+| 7.2 | 6 en `feed` | no compila: 9x `E0425 parse_latest_release`, 8x `E0433 FeedError`, `E0422 ReleaseInfo` (la primera version del fixture usaba `r#"` y chocaba con `"##` del texto: se paso a `r###"`) | 6/6 |
+| 7.3 | 10 en `policy` | no compila: 7x `E0425 decide`, 5x `E0425 should_check`, 7x `E0433 Notice` | 10/10 |
+| 7.4 | `config_antiguo_sin_check_updates_vale_activo`, `el_ajuste_de_avisos_y_la_version_descartada_hacen_ida_y_vuelta`, `sin_version_descartada_el_campo_no_se_escribe`, `el_esquema_sigue_en_1` | no compila: `E0560/E0609 no field check_updates / dismissed_update` | 216/216 en project-store (el test `ida_y_vuelta_de_una_ruta` se adapto con `..Default::default()`) |
+| 7.5 (BUG hallado) | `folder_settings::tests_jobs::cambiar_de_carpeta_conserva_los_ajustes_de_avisos` | FALLO de comportamiento: `el interruptor apagado sobrevive al cambio de carpeta` (commit_settings escribia `AppSettings { projects_dir, ..Default::default() }` y perdia los ajustes nuevos) | pasa: `commit_settings` lee, cambia solo la ruta y escribe |
+| 7.5 | 4 de `update_settings` (conserva carpeta, crea sin config, NO pisa ilegible/futuro, sin carpeta) | no compila: `E0425 update_settings` | pasan |
+| 7.5 | 16 en `update_check::driver` (espera sin panel; aviso con etiqueta y enlace; una sola consulta; ajuste apagado = 0 peticiones; entorno; igual/anterior; descartada; 5 fallos de red/JSON/enlace = silencio; hilo muerto; apagar mientras se consulta; escritura del interruptor; fallo al escribir revierte y avisa; descartar; abrir; solo https; `response_body`) | no compila: 13 errores `E0425/E0433` (`FetchFn`, `OpenFn`, `UpdateCheckRes`, `update_check_step`, `response_body`, `open_release_url`) | 16/16. Mutacion: quitar el `if !panel.check_updates()` hace fallar `si_el_usuario_apaga_los_avisos_mientras_se_consulta...` |
+| 7.6 | 6 de panel (casilla, pulsar activo/apagado, peticion una vez, leer no escribe, revertir) | no compila: `E0599 check_updates / set_check_updates_loaded / take_check_updates_change / check_updates_not_saved` y `E0599 SetCheckUpdates` | 74/74 en `folder_settings::` |
+| 7.6 | 3 de `toasts` | no compila: `E0425 UPDATE_SECS`, `E0599 push_update`, `E0599 ToastAction::Update` | 11/11 |
+| 7.6 | 5 de `projects_ui::tests_actualizacion` | no compila: `E0432 UpdateRequest`, `E0599 take_update_requests`, `Intent::UpdateOpen/UpdateDismiss` | 5/5 |
+| 7.6 | 2 de `paint` (`el_aviso_de_version_nueva_enseña_la_version_y_sus_dos_botones`, `los_botones_del_aviso_de_version_piden_abrir_o_descartar`) | FALLO de comportamiento: `falta «Ver la versión»: [... "Hay una versión nueva: v0.2.0.", "🗙"]` y `sin «Ver la versión»` | pasan |
+| 7.5 [G] | `el_aviso_de_actualizacion_no_compila_en_la_web` | nace verde a proposito (protege el estado: `cfg(not(wasm32))` en lib.rs y main.rs; `ehttp` solo en driver.rs) | pasa |
+
+### Puertas de cierre del lote 7 (CARGO_TARGET_DIR en F:)
+- `cargo fmt --all -- --check` OK.
+- `cargo clippy -p client --all-targets -- -D warnings` OK; `cargo clippy --workspace --exclude client --all-targets -- -D warnings` OK; `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client --all-targets -- -D warnings` OK.
+- `cargo check --target wasm32-unknown-unknown -p client` OK.
+- `cargo test -p client --lib`: 1306 passed, 0 failed, 7 ignored (1245 al cerrar el lote 6: +1 ajuste A, +1 trabajo C, +59 del lote 7). `cargo test -p project-store`: 216 + 37 + 41 + 2 + 1 passed, 0 failed.
+- `rustc --edition 2021 --test client/src/update_check/version.rs`: compila suelto, 13 passed.
+
+### Desviaciones del diseno (lote 7)
+- `Version` lleva un cuarto campo `pre: bool` y `parse` ACEPTA `-rc1` (el design decia «prerrelease rechazado»; la spec dice «anteriores a su version final»: prevalece la spec). Un prerrelease remoto NO se rechaza en `parse`, se ordena antes que su final.
+- `is_newer(remote, local)` usa el orden del design (la spec escribe `(actual, remota)`).
+- `FeedError` anade `UnsafeUrl` y `Upcoming` (un enlace no `https://` nunca se abre; una Release con `upcoming_release` no cuenta).
+- El adaptador vive en `update_check/driver.rs` (no en `mod.rs`); es de escritorio por el `cfg` del modulo padre.
+- `commit_settings` AHORA lee antes de escribir (bug real: perdia `check_updates` y `dismissed_update` al cambiar de carpeta). Sigue partiendo de valores por defecto si el archivo esta roto (elegir carpeta es como se repara). `update_settings` (interruptor y «no avisar») NUNCA pisa un `config.json` ilegible o de un esquema futuro.
+- Abrir el enlace usa `explorer`/`open`/`xdg-open` (`open_in_explorer`), sin crate nueva. Solo `https://`.
+- El aviso es un toast de la pantalla de proyectos con 20 s de vida: se pinta solo ahi (si el usuario ya esta en el editor cuando llega la respuesta, caduca sin verse). En la practica el arranque cae en la lista de proyectos.
+- En una primera ejecucion sin `config.json`, el aviso esta ACTIVO (spec): hay una peticion a gitlab.com al arrancar. Documentarlo en el README (lote 8) junto con `ORIGAMI_NO_UPDATE_CHECK`.
+
+### Verificaciones PENDIENTES (7.7 [M], usuario)
+1. Sin red (modo avion o cable fuera): `cargo run -p client`: arranca igual y no sale ningun aviso ni error.
+2. Con la casilla «Avisar de versiones nuevas» apagada (panel «Carpeta de proyectos…»): reiniciar y comprobar con un proxy o `netstat` que NO hay conexion a gitlab.com; `config.json` conserva `projects_dir` y lleva `"check_updates": false`. Igual con `ORIGAMI_NO_UPDATE_CHECK=1`.
+3. Con el repo PUBLICO y una Release `vX.Y.Z` mayor que la del binario: al arrancar sale el aviso «Hay una versión nueva: vX.Y.Z.» con «Ver la versión» (abre la pagina de la Release en el navegador) y «No avisar de esta» (guarda `dismissed_update` y no vuelve a avisar de esa; una mas nueva si).
+4. Ojo: mientras el repo siga privado, la API contesta 404 y NO hay aviso: es el comportamiento esperado (silencio), no un fallo.

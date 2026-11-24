@@ -73,14 +73,14 @@
 - [x] 6.8 Cierre de lote 6 (la compilación en release ocurre SOLO en CI).
 
 ## Lote 7: aviso de actualización (~7 archivos, ~16 tests)
-- [ ] 7.1 RED `is_newer`: más nueva, igual/anterior, inválida, prerrelease, prefijo `v` (spec «comparación»); GREEN `Version`, `parse`, `is_newer` (ampliando `version.rs`).
-- [ ] 7.2 RED `parse_latest_release` con fixture JSON real de GitLab y JSON malformado (spec «respuesta malformada») → GREEN `feed.rs`.
-- [ ] 7.3 RED `should_check` (ajuste, `ORIGAMI_NO_UPDATE_CHECK`) y `decide` (nueva, descartada, error = `Nothing`) → GREEN `policy.rs`.
-- [ ] 7.4 RED `config_antiguo_sin_check_updates_vale_activo` en `project-store/src/settings.rs` (`cargo test -p project-store`) → GREEN `check_updates` y `dismissed_update` con `serde(default)`; `SETTINGS_SCHEMA` sigue en 1.
-- [ ] 7.5 Adaptador nativo (`ehttp` en hilo + canal), `cfg(not(wasm32))`; la web no compila el módulo (spec «solo escritorio») [G].
-- [ ] 7.6 Interruptor «Avisar de versiones nuevas» en `folder_settings/panel.rs`; acción de enlace y «No avisar de esta» en `toasts.rs`.
+- [x] 7.1 RED `is_newer`: más nueva, igual/anterior, inválida, prerrelease, prefijo `v` (spec «comparación»); GREEN `Version`, `parse`, `is_newer` (ampliando `version.rs`).
+- [x] 7.2 RED `parse_latest_release` con fixture JSON real de GitLab y JSON malformado (spec «respuesta malformada») → GREEN `feed.rs`.
+- [x] 7.3 RED `should_check` (ajuste, `ORIGAMI_NO_UPDATE_CHECK`) y `decide` (nueva, descartada, error = `Nothing`) → GREEN `policy.rs`.
+- [x] 7.4 RED `config_antiguo_sin_check_updates_vale_activo` en `project-store/src/settings.rs` (`cargo test -p project-store`) → GREEN `check_updates` y `dismissed_update` con `serde(default)`; `SETTINGS_SCHEMA` sigue en 1.
+- [x] 7.5 Adaptador nativo (`ehttp` en hilo + canal), `cfg(not(wasm32))`; la web no compila el módulo (spec «solo escritorio») [G].
+- [x] 7.6 Interruptor «Avisar de versiones nuevas» en `folder_settings/panel.rs`; acción de enlace y «No avisar de esta» en `toasts.rs`.
 - [ ] 7.7 Verificación [M]: sin red no hay aviso; con `check_updates=false` no hay petición; con repo público, aviso con enlace.
-- [ ] 7.8 Cierre de lote 7 (incluye `cargo test -p project-store`).
+- [x] 7.8 Cierre de lote 7 (incluye `cargo test -p project-store`).
 
 ## Lote 8: documentación (~4 archivos)
 - [ ] 8.1 `docs/adr/0014-distribucion-de-escritorio.md` (decisiones D1-D13, tres etapas de actualización; etapas 2 y 3 solo documentadas).

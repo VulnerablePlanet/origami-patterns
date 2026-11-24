@@ -640,14 +640,30 @@ fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Ve
                 let frame = egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(&toast.text);
-                        if let Some(ToastAction::Undo(_)) = &toast.action {
-                            let undo = ui.button("Deshacer");
-                            if undo.clicked() {
-                                out.push(Intent::UndoToast(toast.id));
+                        match &toast.action {
+                            Some(ToastAction::Undo(_)) => {
+                                let undo = ui.button("Deshacer");
+                                if undo.clicked() {
+                                    out.push(Intent::UndoToast(toast.id));
+                                }
+                                if undo.has_focus() {
+                                    held.push(toast.id);
+                                }
                             }
-                            if undo.has_focus() {
-                                held.push(toast.id);
+                            Some(ToastAction::Update { .. }) => {
+                                let open = ui.button("Ver la versión");
+                                if open.clicked() {
+                                    out.push(Intent::UpdateOpen(toast.id));
+                                }
+                                let dismiss = ui.button("No avisar de esta");
+                                if dismiss.clicked() {
+                                    out.push(Intent::UpdateDismiss(toast.id));
+                                }
+                                if open.has_focus() || dismiss.has_focus() {
+                                    held.push(toast.id);
+                                }
                             }
+                            None => {}
                         }
                         if ui.small_button(CLOSE_ICON).on_hover_text("Cerrar").clicked() {
                             out.push(Intent::DismissToast(toast.id));
@@ -1077,6 +1093,47 @@ mod tests {
         frame_en(&ctx, &mut state, 0.2, pulsar(sobre_la_miniatura));
         frame_en(&ctx, &mut state, 0.3, vec![]);
         assert!(state.take_intents().contains(&Intent::Open(id)));
+    }
+
+    // ---- Aviso de versión nueva (instalador-escritorio, lote 7) ----
+
+    fn con_aviso_de_version() -> (ProjectsScreenRes, u64) {
+        let mut state = ProjectsScreenRes::default();
+        let id = state.toasts.push_update(
+            "Hay una versión nueva: v0.2.0.",
+            "v0.2.0",
+            "https://gitlab.example/releases/v0.2.0",
+        );
+        (state, id)
+    }
+
+    #[test]
+    fn el_aviso_de_version_nueva_enseña_la_version_y_sus_dos_botones() {
+        let (mut state, _) = con_aviso_de_version();
+        let t = pintado(&mut state);
+        for esperado in ["Hay una versión nueva: v0.2.0.", "Ver la versión", "No avisar de esta"]
+        {
+            assert!(contiene(&t, esperado), "falta «{esperado}»: {t:?}");
+        }
+        assert!(!contiene(&t, "Deshacer"), "no es un aviso de papelera: {t:?}");
+    }
+
+    #[test]
+    fn los_botones_del_aviso_de_version_piden_abrir_o_descartar() {
+        for (boton, pedido) in [
+            ("Ver la versión", Intent::UpdateOpen as fn(u64) -> Intent),
+            ("No avisar de esta", Intent::UpdateDismiss as fn(u64) -> Intent),
+        ] {
+            let (mut state, id) = con_aviso_de_version();
+            let ctx = egui::Context::default();
+            frame_en(&ctx, &mut state, 0.0, vec![]);
+            let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+            let pos = posicion_de(&full.shapes, boton);
+            frame_en(&ctx, &mut state, 0.2, pulsar(pos));
+            frame_en(&ctx, &mut state, 0.3, vec![]);
+            let intents = state.take_intents();
+            assert!(intents.contains(&pedido(id)), "{boton}: {intents:?}");
+        }
     }
 
     #[test]

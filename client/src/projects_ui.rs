@@ -245,6 +245,10 @@ pub enum Intent {
     Export(ProjectId),
     UndoToast(u64),
     DismissToast(u64),
+    /// «Ver la versión» del aviso de actualización.
+    UpdateOpen(u64),
+    /// «No avisar de esta» del aviso de actualización.
+    UpdateDismiss(u64),
     ShowTrash,
     ShowProjects,
     AskPurge(ProjectId),
@@ -446,6 +450,8 @@ pub struct ProjectsScreenRes {
     just_created: Option<ProjectId>,
     /// Avisos no modales con «Deshacer».
     pub toasts: crate::toasts::ToastsRes,
+    /// Lo que pidieron los botones del aviso de actualización (lo ejecuta `update_check`).
+    update_requests: Vec<crate::toasts::UpdateRequest>,
     view: ListView,
     confirm: Option<Confirm>,
     export_ready: Option<(String, Vec<u8>)>,
@@ -504,6 +510,7 @@ impl Default for ProjectsScreenRes {
             import_alerts: Vec::new(),
             just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
+            update_requests: Vec::new(),
             view: ListView::Projects,
             confirm: None,
             export_ready: None,
@@ -1362,6 +1369,25 @@ impl ProjectsScreenRes {
         }
     }
 
+    /// Un botón del aviso de actualización: consume el aviso y deja la petición para quien toca
+    /// el sistema. Un aviso ya caducado, o de otra clase, no hace nada.
+    fn press_update_toast(&mut self, toast: u64, dismiss: bool) {
+        let Some(crate::toasts::ToastAction::Update { tag, url }) = self.toasts.press_action(toast)
+        else {
+            return;
+        };
+        self.update_requests.push(if dismiss {
+            crate::toasts::UpdateRequest::Dismiss(tag)
+        } else {
+            crate::toasts::UpdateRequest::OpenRelease(url)
+        });
+    }
+
+    /// Las peticiones de los botones del aviso de actualización, una sola vez.
+    pub fn take_update_requests(&mut self) -> Vec<crate::toasts::UpdateRequest> {
+        std::mem::take(&mut self.update_requests)
+    }
+
     /// Abre la vista «Papelera»: primero purga lo vencido y luego relee la lista.
     pub fn show_trash(&mut self, client: &mut StoreClientRes) {
         self.view = ListView::Trash;
@@ -1757,6 +1783,8 @@ impl ProjectsScreenRes {
             Intent::Export(id) => self.export_project(id, client),
             Intent::UndoToast(id) => self.press_toast(id, client),
             Intent::DismissToast(id) => self.toasts.dismiss(id),
+            Intent::UpdateOpen(id) => self.press_update_toast(id, false),
+            Intent::UpdateDismiss(id) => self.press_update_toast(id, true),
             Intent::ShowTrash => self.show_trash(client),
             Intent::ShowProjects => self.show_projects(),
             Intent::AskPurge(id) => self.ask_purge(id),
@@ -2092,6 +2120,9 @@ impl Plugin for ProjectsPlugin {
 
 #[cfg(test)]
 mod tests_papelera;
+
+#[cfg(test)]
+mod tests_actualizacion;
 
 #[cfg(test)]
 mod tests_rename;

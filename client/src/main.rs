@@ -56,5 +56,9 @@ fn main() {
         app.insert_resource(client::launch_args::LaunchArgsRes::new(files.paths))
             .add_plugins(client::launch_args::LaunchArgsPlugin);
     }
+    // Aviso de versión nueva: una consulta por arranque, solo escritorio (el módulo no compila a
+    // wasm32). Se apaga desde el panel «Carpeta de proyectos…» o con `ORIGAMI_NO_UPDATE_CHECK`.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::update_check::driver::UpdateCheckPlugin);
     app.run();
 }

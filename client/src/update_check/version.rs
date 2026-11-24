@@ -2,7 +2,51 @@
 //!
 //! STD PURO, SIN `crate::`: este archivo lo compila tambien `rustc --test` suelto en el job
 //! `release:check-tag` del CI (segundos, sin Bevy), asi que no puede depender de nada del crate.
-//! El lote 7 lo amplia con `Version`/`is_newer`.
+//! El lote 7 lo amplia con `Version`/`is_newer` (el aviso de actualizacion).
+
+/// Una version `X.Y.Z` (con `-prerrelease` opcional, que solo importa para ordenar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    /// `true` si lleva sufijo `-rc1`, `-beta`...: es ANTERIOR a la misma `X.Y.Z` final.
+    pub pre: bool,
+}
+
+impl Version {
+    /// Acepta `1.2.3` y `v1.2.3` (y `1.2.3-rc1`). Todo lo demas es `None`: `latest`, `1.2`,
+    /// `1.2.3.4`, `1.2.3+build`, numeros que no caben en `u64`... Nunca hace panico.
+    pub fn parse(s: &str) -> Option<Version> {
+        let s = s.strip_prefix('v').unwrap_or(s);
+        let (core, pre) = match s.split_once('-') {
+            Some((core, pre)) => {
+                let ok = !pre.is_empty()
+                    && pre.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+                if !ok {
+                    return None;
+                }
+                (core, true)
+            }
+            None => (s, false),
+        };
+        if !is_x_y_z(core) {
+            return None;
+        }
+        let mut parts = core.split('.').map(|p| p.parse::<u64>().ok());
+        Some(Version { major: parts.next()??, minor: parts.next()??, patch: parts.next()??, pre })
+    }
+
+    /// Clave de orden: una final (`pre == false`) pesa mas que su prerrelease.
+    fn key(&self) -> (u64, u64, u64, bool) {
+        (self.major, self.minor, self.patch, !self.pre)
+    }
+}
+
+/// `true` si `remote` es estrictamente mas nueva que `local`.
+pub fn is_newer(remote: Version, local: Version) -> bool {
+    remote.key() > local.key()
+}
 
 /// Por que una etiqueta no vale para publicar.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +103,51 @@ pub fn workspace_version(cargo_toml: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn v(s: &str) -> Version {
+        Version::parse(s).unwrap_or_else(|| panic!("`{s}` deberia ser una version"))
+    }
+
+    #[test]
+    fn una_version_remota_mayor_es_mas_nueva_con_o_sin_prefijo_v() {
+        assert!(is_newer(v("v0.2.0"), v("0.1.0")));
+        assert!(is_newer(v("0.1.1"), v("0.1.0")));
+        assert!(is_newer(v("1.0.0"), v("0.99.99")));
+        // Se compara por numero, no por texto: 0.10.0 es mayor que 0.9.0.
+        assert!(is_newer(v("0.10.0"), v("0.9.0")));
+    }
+
+    #[test]
+    fn una_version_igual_o_anterior_no_es_mas_nueva() {
+        assert!(!is_newer(v("0.1.0"), v("0.1.0")));
+        assert!(!is_newer(v("v0.1.0"), v("0.1.0")));
+        assert!(!is_newer(v("0.0.9"), v("0.1.0")));
+    }
+
+    #[test]
+    fn un_prelanzamiento_es_anterior_a_su_version_final() {
+        assert!(!is_newer(v("0.2.0-rc1"), v("0.2.0")));
+        assert!(is_newer(v("0.2.0"), v("0.2.0-rc1")));
+        assert!(is_newer(v("0.2.0-rc1"), v("0.1.9")));
+        assert!(!is_newer(v("0.2.0-rc1"), v("0.2.0-rc1")));
+    }
+
+    #[test]
+    fn una_version_invalida_no_se_interpreta_y_no_hace_panico() {
+        for bad in
+            ["latest", "", "v", "1", "1.2", "1.2.3.4", "1.2.x", "-1.2.3", "1.2.3-", "1.2.3+b"]
+        {
+            assert_eq!(Version::parse(bad), None, "`{bad}` no es una version");
+        }
+        // Un numero desmesurado no desborda: se rechaza.
+        assert_eq!(Version::parse("99999999999999999999999.0.0"), None);
+    }
+
+    #[test]
+    fn el_prefijo_v_es_opcional_y_en_minuscula() {
+        assert_eq!(v("v1.2.3"), v("1.2.3"));
+        assert_eq!(Version::parse("V1.2.3"), None);
+    }
 
     #[test]
     fn la_etiqueta_igual_a_la_version_es_valida() {

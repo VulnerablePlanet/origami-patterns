@@ -360,3 +360,56 @@ fn cada_accion_del_panel_llega_a_su_transicion() {
     p.apply(FolderAction::ConfirmDelete);
     assert!(matches!(p.take_job(), Some(FolderJob::DeleteOld { .. })));
 }
+
+// ---- «Avisar de versiones nuevas» (instalador-escritorio, lote 7) ----
+
+const AVISOS: &str = "Avisar de versiones nuevas";
+
+#[test]
+fn el_panel_ofrece_el_interruptor_de_avisos_y_empieza_activo() {
+    let p = panel();
+    assert!(p.check_updates(), "por defecto el aviso esta activo");
+    assert!(contiene(&pintado(&p), AVISOS));
+}
+
+#[test]
+fn pulsar_el_interruptor_activo_pide_apagar_los_avisos() {
+    let p = panel();
+    let acciones = pulsa(&p, AVISOS);
+    assert!(acciones.contains(&FolderAction::SetCheckUpdates(false)), "{acciones:?}");
+    assert!(!acciones.contains(&FolderAction::SetCheckUpdates(true)), "{acciones:?}");
+}
+
+#[test]
+fn pulsar_el_interruptor_apagado_pide_encender_los_avisos() {
+    let mut p = panel();
+    p.set_check_updates_loaded(false);
+    let acciones = pulsa(&p, AVISOS);
+    assert!(acciones.contains(&FolderAction::SetCheckUpdates(true)), "{acciones:?}");
+}
+
+#[test]
+fn el_interruptor_deja_una_peticion_de_escritura_que_se_entrega_una_vez() {
+    let mut p = panel();
+    p.apply(FolderAction::SetCheckUpdates(false));
+    assert!(!p.check_updates());
+    assert_eq!(p.take_check_updates_change(), Some(false));
+    assert_eq!(p.take_check_updates_change(), None, "una sola vez");
+}
+
+#[test]
+fn lo_leido_de_config_json_no_genera_una_escritura() {
+    let mut p = panel();
+    p.set_check_updates_loaded(false);
+    assert!(!p.check_updates());
+    assert_eq!(p.take_check_updates_change(), None, "leer no escribe");
+}
+
+#[test]
+fn si_no_se_pudo_guardar_el_interruptor_vuelve_a_su_valor_y_lo_dice() {
+    let mut p = panel();
+    p.apply(FolderAction::SetCheckUpdates(false));
+    p.take_check_updates_change();
+    p.check_updates_not_saved(true);
+    assert!(p.check_updates(), "el interruptor refleja lo que HAY en disco");
+}
