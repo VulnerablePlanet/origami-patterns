@@ -8,6 +8,8 @@
 # `channel` de `rust-toolchain.toml`; si subes una, sube la otra.
 stages:
   - test
+  - package
+  - release
 
 # CUÁNDO hay pipeline: en los MR, en `main` y a mano. NO en cada push.
 #
@@ -40,6 +42,10 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+    # Etiquetas de release `vX.Y.Z` (cambio `instalador-escritorio`): disparan el empaquetado. Una
+    # etiqueta de otro formato (`foo`, `v1`) NO crea pipeline. Los jobs de verificacion no corren en
+    # ellas (`.no_en_etiqueta`); solo los `release:*` y `package:*`.
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/
 
 # Un push nuevo CANCELA el pipeline anterior de la misma rama o MR, en vez de
 # dejarlo correr entero para verificar un commit que ya nadie va a mergear. Es
@@ -55,6 +61,41 @@ default:
 # hace que la ruta cacheada sea la que cargo escribe de verdad.
 variables:
   CARGO_HOME: $CI_PROJECT_DIR/.cargo
+
+# PLANTILLAS DE REGLAS (cambio `instalador-escritorio`, lote 6). Cada job tiene EXACTAMENTE una
+# fuente de reglas: una de estas tres plantillas, o las suyas propias (`db:migrate`). Un job que
+# `extends` una plantilla NO puede declarar `rules:` (la pisaria entera): lo vigila una guarda en
+# `client/src/packaging_guards.rs`.
+#
+# - `.no_en_etiqueta`: los 8 jobs de verificacion. En una etiqueta `vX.Y.Z` NO corren (la
+#   etiqueta solo empaqueta lo que ya paso por `main`: repetir 35 minutos de pruebas por etiqueta
+#   gasta cuota sin verificar nada nuevo); en todo lo demas (MR, `main`, `web`/`api`) siguen
+#   corriendo como antes (`when: on_success`, igual que sin `rules`).
+# - `.release`: jobs de empaquetado. Corren en una etiqueta, o en el ENSAYO: «Run pipeline» a mano
+#   con `RELEASE_DRY_RUN=1`, que empaqueta y deja los instaladores como artefactos del job sin
+#   crear etiqueta, subida ni Release. El ensayo solo vale con origen `web`: una variable puesta
+#   en un push no existe, y un pipeline de MR no debe empaquetar nunca.
+# - `.release_solo_etiqueta`: lo que NUNCA corre en el ensayo (`release:check-tag` y
+#   `release:publish`): comprobar la etiqueta y publicar solo tienen sentido con una etiqueta
+#   real, y el ensayo no puede crear una Release ni aunque se lance sobre una etiqueta.
+.no_en_etiqueta:
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+
+.release:
+  # Un push nuevo no debe cancelar un empaquetado a medias (la etiqueta no cambia, pero si se
+  # relanza a mano, cancelar dejaria a medias las subidas al registry).
+  interruptible: false
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $RELEASE_DRY_RUN == "1" && $CI_PIPELINE_SOURCE == "web"
+
+.release_solo_etiqueta:
+  interruptible: false
+  rules:
+    - if: $CI_COMMIT_TAG && $RELEASE_DRY_RUN != "1"
 
 # Cache POR JOB (key con $CI_JOB_NAME): los jobs Rust producen target/
 # incompatibles entre sí (tests nativos, wasm, persistence, cliente) y una key
@@ -78,6 +119,7 @@ variables:
 # el resto del fichero.
 engine:test:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
@@ -106,6 +148,7 @@ engine:test:
 # Si falla, el arreglo es local y de un solo comando: `cargo fmt --all`.
 lint:fmt:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   script:
     - cargo fmt --all --check
@@ -129,6 +172,7 @@ lint:fmt:
 # se sube la version y se arreglan los avisos en el MISMO commit.
 lint:clippy:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
@@ -147,6 +191,7 @@ lint:clippy:
 # 0 avisos y 0 errores (135 s en local).
 lint:clippy-client:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
@@ -165,6 +210,7 @@ lint:clippy-client:
 # `engine:test` para que la puerta matemática no dependa de ellas.
 client:test:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
@@ -182,6 +228,7 @@ client:test:
 # requiere `trunk` ni genera artefactos de deploy — eso es un pipeline aparte.
 client:wasm-build:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
@@ -205,6 +252,7 @@ client:wasm-build:
 # se ve con `check`). Se compila con el perfil `dev` de la raiz, que ya optimiza el motor.
 figure-worker:wasm-build:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   cache:
     key: cargo-$CI_JOB_NAME
@@ -223,6 +271,7 @@ figure-worker:wasm-build:
 # `db/migrations/` y verifica los INSERTs contra el DDL (CHECKs incluidos).
 persistence:test:
   stage: test
+  extends: .no_en_etiqueta
   image: rust:1.97.1
   services:
     - postgres:16
@@ -264,5 +313,173 @@ db:migrate:
     - psql -v ON_ERROR_STOP=1 -f db/seed.sql
     - psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql
   rules:
+    - if: $CI_COMMIT_TAG
+      when: never
     - changes:
         - db/**/*
+
+# =============================================================================================
+# RELEASE (cambio `instalador-escritorio`, lote 6). Una etiqueta `vX.Y.Z` produce el instalador
+# de Windows (`.exe`), el `.deb` y el AppImage, cada uno con su `.sha256`, y una Release de
+# GitLab. Ver `openspec/changes/instalador-escritorio/design.md` (seccion CI) y la spec
+# `release-pipeline`. NINGUN job de aqui compila Bevy en release fuera de CI.
+#
+# Etapas: `.pre` (implicita, antes de `test`) comprueba la etiqueta y genera las licencias;
+# `package` empaqueta; `release` publica.
+# =============================================================================================
+
+# La etiqueta DEBE ser `v<version del workspace>`: si no, falla ANTES de empaquetar. Se compila
+# SOLO `version.rs` con `rustc --test` (segundos, sin Bevy ni cargo): por eso ese archivo es std
+# puro y no puede usar `crate::`. El test `la_etiqueta_de_ci_coincide` lee `CI_COMMIT_TAG`.
+release:check-tag:
+  extends: .release_solo_etiqueta
+  stage: .pre
+  image: rust:1.97.1
+  script:
+    - rustc --edition 2021 --test client/src/update_check/version.rs -o /tmp/version-tests
+    - /tmp/version-tests
+
+# `THIRD_PARTY_LICENSES.html` con cargo-about contra la lista ACEPTADA de
+# `packaging/about/about.toml`: una licencia fuera de la lista deja este job en rojo (es lo que
+# se quiere). No se versiona: el artefacto llega a los jobs de paquete, que lo empaquetan
+# (`resources` de `client/Cargo.toml`).
+release:licenses:
+  extends: .release
+  stage: .pre
+  image: rust:1.97.1
+  cache:
+    key: cargo-$CI_JOB_NAME
+    paths:
+      - .cargo/bin/
+      - .cargo/registry/
+  script:
+    - cargo install cargo-about --locked --version 0.8.4
+    - mkdir -p packaging/generated
+    - cargo about generate --manifest-path client/Cargo.toml -c packaging/about/about.toml packaging/about/about.hbs -o packaging/generated/THIRD_PARTY_LICENSES.html
+  artifacts:
+    paths:
+      - packaging/generated/
+    expire_in: 1 week
+
+# INSTALADOR DE WINDOWS. Corre en el runner SHELL del usuario (etiqueta `windows`, Protected, sin
+# `run_untagged`): ejecuta codigo en su PC, por eso solo toma jobs de ramas o etiquetas
+# protegidas. Registro del runner: 7 pasos en el design (lo hace el usuario).
+#
+# `needs` con `optional: true` en `release:check-tag`: en el ENSAYO ese job no existe, y un
+# `needs` normal haria fallar el pipeline entero al crearlo.
+#
+# `GIT_CLEAN_FLAGS`: el executor shell no tiene cache de GitLab y reutiliza el directorio; el
+# `-ffdx` por defecto borraria `target/` y `.cargo/` (2-3 GB) en cada etiqueta. El
+# `CARGO_HOME` global cae en `.cargo/` del proyecto, por eso se conserva.
+#
+# `$ErrorActionPreference = "Continue"`: el runner pone `Stop`, y en Windows PowerShell 5.1 cada
+# linea que cargo escribe en stderr (todo su progreso) se convertiria en un error terminante. El
+# fallo real lo sigue dando el codigo de salida de cada comando.
+package:windows:
+  extends: .release
+  stage: package
+  tags: [windows]
+  needs:
+    - job: release:check-tag
+      optional: true
+    - job: release:licenses
+  variables:
+    GIT_CLEAN_FLAGS: "-ffdx -e target/ -e .cargo/"
+  script:
+    - $ErrorActionPreference = "Continue"
+    - cargo install cargo-packager --locked --version 0.11.8
+    - cargo build --release -p client --locked
+    - cargo packager --release --formats nsis -p client
+    - powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/upload.ps1
+  artifacts:
+    paths:
+      - dist-release/
+    expire_in: 1 week
+
+# `.deb` Y APPIMAGE. `ubuntu:22.04` y no `rust:1.97.1` (Debian trixie, glibc 2.41): el binario
+# exige GLIBC_2.35 y compilado en trixie no arrancaria en Ubuntu 22.04 (design D11, medido en el
+# spike). Rust se instala con rustup-init de version y SHA-256 fijados; `RUSTUP_TOOLCHAIN` evita
+# que `rust-toolchain.toml` baje ademas clippy, rustfmt y el target wasm (no hacen falta aqui).
+# La toolchain debe ser la de `rust-toolchain.toml`: lo vigila una guarda. `libwayland-dev` es
+# lo unico que pide el enlazado; `file` lo usa el AppImage; `APPIMAGE_EXTRACT_AND_RUN` lo hace
+# funcionar sin FUSE (medido).
+package:linux:
+  extends: .release
+  stage: package
+  image: ubuntu:22.04
+  needs:
+    - job: release:check-tag
+      optional: true
+    - job: release:licenses
+  variables:
+    DEBIAN_FRONTEND: noninteractive
+    RUSTUP_HOME: $CI_PROJECT_DIR/.rustup
+    RUSTUP_TOOLCHAIN: "1.97.1"
+    XDG_CACHE_HOME: $CI_PROJECT_DIR/.cache
+    APPIMAGE_EXTRACT_AND_RUN: "1"
+  cache:
+    key: cargo-$CI_JOB_NAME
+    paths:
+      - target/
+      - .cargo/registry/
+      - .cargo/bin/
+      - .rustup/
+      - .cache/
+  before_script:
+    - apt-get update
+    - apt-get install -y --no-install-recommends ca-certificates curl build-essential pkg-config libwayland-dev file
+    - curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+    - echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c -
+    - chmod +x /tmp/rustup-init
+    - /tmp/rustup-init -y --default-toolchain 1.97.1 --profile minimal --no-modify-path
+    - export PATH="$CARGO_HOME/bin:$PATH"
+  script:
+    - cargo install cargo-packager --locked --version 0.11.8
+    - cargo build --release -p client --locked
+    - cargo packager --release --formats deb,appimage -p client
+    - bash packaging/ci/upload.sh
+  artifacts:
+    paths:
+      - dist-release/
+    expire_in: 1 week
+
+# LA RELEASE. Crea la Release de la etiqueta con enlaces a los paquetes del Generic Package
+# Registry (que los jobs de paquete subieron) y a sus sumas, mas un `SHA256SUMS` con todas.
+# `glab release create` y NO la clave `release:` del YAML: esa usa la CLI antigua de releases, deprecada en
+# GitLab 18.0 (design D12).
+#
+# Autenticacion: `glab` toma `CI_JOB_TOKEN` solo (`GLAB_ENABLE_CI_AUTOLOGIN`). Si la API de
+# releases lo rechaza (riesgo P7 de la exploracion, SIN verificar hasta la primera etiqueta real),
+# el plan B es una variable protegida y enmascarada `RELEASE_TOKEN` (token de proyecto, scope
+# `api`): este script la usa si existe.
+release:publish:
+  extends: .release_solo_etiqueta
+  stage: release
+  image: alpine:3.21
+  needs:
+    - job: package:windows
+      artifacts: true
+    - job: package:linux
+      artifacts: true
+  variables:
+    GLAB_ENABLE_CI_AUTOLOGIN: "true"
+  script:
+    - apk add --no-cache glab curl git
+    - |
+      set -eu
+      VERSION="${CI_COMMIT_TAG#v}"
+      BASE="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/origami-patterns/${VERSION}"
+      if [ -n "${RELEASE_TOKEN:-}" ]; then export GITLAB_TOKEN="$RELEASE_TOKEN"; fi
+      cat dist-release/*.sha256 > dist-release/SHA256SUMS
+      curl --fail --silent --show-error --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file dist-release/SHA256SUMS "${BASE}/SHA256SUMS"
+      links=""
+      for f in dist-release/*; do
+        n="$(basename "$f")"
+        case "$n" in
+          *.sha256|SHA256SUMS) t=other ;;
+          *) t=package ;;
+        esac
+        links="${links:+$links,}{\"name\":\"$n\",\"url\":\"$BASE/$n\",\"link_type\":\"$t\"}"
+      done
+      printf '%s\n' "Instaladores de escritorio de Origami Patterns ${CI_COMMIT_TAG} para Windows (.exe) y Linux (.deb y AppImage)." "" "Sin firma de codigo: Windows SmartScreen avisara al ejecutar el instalador. Comprueba la descarga con su archivo .sha256 o con SHA256SUMS." > notes.md
+      glab release create "$CI_COMMIT_TAG" -R "$CI_PROJECT_PATH" --name "Origami Patterns $CI_COMMIT_TAG" --notes-file notes.md --assets-links "[$links]"
