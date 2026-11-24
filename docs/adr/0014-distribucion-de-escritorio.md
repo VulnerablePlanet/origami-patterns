@@ -135,8 +135,11 @@ versiones nuevas» (panel «Carpeta de proyectos…», guardada en `config.json`
 salvo vacío, `0` o `false`); en una primera ejecución, sin `config.json`, el aviso está
 ACTIVO. Cualquier fallo (sin red, 404, JSON raro, enlace no `https://`) es silencio.
 Una versión descartada no vuelve a avisar; una más nueva sí (`dismissed_update`).
-El aviso es un toast de la pantalla de proyectos con 20 s de vida: si la respuesta
-llega con la persona ya en el editor, caduca sin verse. No existe en la web
+El aviso es un toast de la pantalla de proyectos SIN caducidad: si la respuesta llega
+con la persona ya en el editor queda pendiente y se muestra al volver a la lista; una
+vez visible sigue ahí hasta que pulse «Ver la versión», «No avisar de esta» o lo cierre
+(cerrar solo lo oculta en esa sesión; el siguiente arranque vuelve a avisar). Apagar la
+casilla con el aviso pendiente lo retira. No existe en la web
 (`cfg(not(wasm32))`). Con el repositorio privado la API contesta 404 y no hay aviso.
 `AppSettings` solo añade campos con `serde(default)` (`SETTINGS_SCHEMA` sigue en 1) y
 `commit_settings` ahora lee antes de escribir: al cambiar de carpeta perdía los

@@ -382,3 +382,26 @@ Origen: pipeline 3106710625 (sobre 7166343) fallo en dos jobs.
 - AppImage (973 304 bytes) OK con `APPIMAGE_EXTRACT_AND_RUN=1` (el que ya fija `package:linux`); SIN esa variable linuxdeploy falla con `subprocess failed (exit code 127)` (su plugin es otro AppImage y sin FUSE no arranca; medido con strace). Confirma que la variable del CI es necesaria.
 - Observaciones no arregladas (cosmeticas): `Description:` sale con una segunda linea ` (none)` (descripcion larga vacia por defecto de cargo-packager); los ficheros de `deb.files`/resources salen con modo 0755 (el `copyright` y el XML deberian ser 0644 segun Debian policy; lintian se quejaria, dpkg instala igual).
 - Sin cambios de codigo. Pendiente: arranque del binario REAL en un Ubuntu 22.04 limpio (los `Depends` por `dlopen` siguen sin probarse con el cliente verdadero).
+
+## Lote 9 (A): el aviso de version espera a la lista y no caduca
+
+Decision del usuario: el toast de 20 s se perdia si la respuesta llegaba con el usuario en el editor. Ahora el aviso queda pendiente sin caducar (el reloj `projects_clock` corre en cualquier pantalla, pero el aviso solo se PINTA en la lista), sigue ahi hasta «Ver la version», «No avisar de esta» o la X, y desaparece si se apaga la casilla.
+
+- `toasts.rs`: `UPDATE_SECS` (20 s) sustituida por `NO_EXPIRY = f32::INFINITY` (su cuenta nunca llega a 0, igual que los errores se quedan); `push_update` la usa; nuevo `remove_updates()`.
+- `update_check/driver.rs` (`apply_requests`): al apagar la casilla Y guardarse (`Ok`), `projects.toasts.remove_updates()`. Si el guardado falla el interruptor vuelve a «activo» y el aviso se queda.
+- Los demas toasts (deshacer 8 s, informativos 5 s) no cambian.
+- Documentado: spec `update-notice` (requisito «el aviso se ve y no caduca solo», 4 escenarios), ADR-0014 (desviacion del aviso), README raiz.
+
+### TDD (lote 9 A)
+| Test | RED real | GREEN |
+|------|----------|-------|
+| `toasts::tests::el_aviso_de_version_nueva_lleva_etiqueta_y_enlace_y_no_caduca_por_tiempo` | `assertion left == right failed: ni a los 20 s ni a la hora...  left: 0  right: 1` | si |
+| `projects_ui::tests_actualizacion::el_aviso_sigue_ahi_con_el_usuario_en_el_editor_y_no_caduca_nunca` | `left: 0 right: 1` («diez minutos despues sigue pendiente») | si |
+| `projects_ui::paint::tests::el_aviso_que_llega_en_el_editor_se_ve_al_volver_a_la_lista` | `falta «Hay una versión nueva: v0.2.0.»: ["Tus proyectos", ... "Cargando tus proyectos…"]` | si |
+| `update_check::driver::tests::apagar_la_casilla_con_el_aviso_pendiente_lo_retira` | `left: 1 right: 0` («el usuario dijo que no quiere avisos») | si |
+| `toasts::tests::retirar_los_avisos_de_version_no_toca_los_demas` | escrito tras el RED de comportamiento; cubre `remove_updates` | si |
+| `driver::tests::cerrar_el_aviso_sin_no_avisar_de_esta_no_guarda_nada_y_el_siguiente_arranque_avisa` | NACE VERDE (guarda de regresion: el comportamiento ya era asi) | si |
+| `driver::tests::si_apagar_la_casilla_no_se_puede_guardar_el_aviso_se_queda` | NACE VERDE (guarda: antes tampoco se retiraba) | si |
+| `tests_actualizacion::un_boton_de_aviso_ya_retirado_no_hace_nada` | sustituye a `..._caducado_...` (ya no hay caducidad) | si |
+
+`cargo test -p client --lib`: 1312 passed, 0 failed, 7 ignored (1306 + 6).

@@ -203,13 +203,18 @@ fn apply_requests(
 ) {
     let config_dir = panel.env().config_dir.clone();
     if let Some(value) = panel.take_check_updates_change() {
-        if let Err(why) = update_settings(config_dir.as_deref(), |s| s.check_updates = value) {
-            panel.check_updates_not_saved(!value);
-            projects.push_notice(
-                Level::Warning,
-                format!("No se pudo guardar el ajuste de avisos de versiones nuevas: {why}"),
-                None,
-            );
+        match update_settings(config_dir.as_deref(), |s| s.check_updates = value) {
+            // Apagado y guardado: un aviso pendiente o visible desaparece con la casilla.
+            Ok(_) if !value => projects.toasts.remove_updates(),
+            Ok(_) => {}
+            Err(why) => {
+                panel.check_updates_not_saved(!value);
+                projects.push_notice(
+                    Level::Warning,
+                    format!("No se pudo guardar el ajuste de avisos de versiones nuevas: {why}"),
+                    None,
+                );
+            }
         }
     }
     for request in projects.take_update_requests() {
@@ -478,6 +483,46 @@ mod tests {
         tx.send(Ok(NUEVA.to_string())).unwrap();
         m.pasos(3);
         assert_eq!(m.avisos_de_version(), 0);
+    }
+
+    #[test]
+    fn cerrar_el_aviso_sin_no_avisar_de_esta_no_guarda_nada_y_el_siguiente_arranque_avisa() {
+        let mut m = mundo(Ok(NUEVA), None, None);
+        m.pasos(3);
+        let id = m.projects.toasts.items()[0].id;
+        let mut c = crate::project_store::StoreClientRes::inline();
+        m.projects.apply_intent(crate::projects_ui::Intent::DismissToast(id), 0.0, &mut c);
+        m.pasos(3);
+        assert_eq!(m.avisos_de_version(), 0, "oculto en esta sesion");
+        assert_eq!(m.consultas(), 1, "y no se vuelve a consultar");
+        assert_eq!(m.en_disco().dismissed_update, None, "no se guarda como descartada");
+        // Otro arranque: mismo config.json, otra sesion.
+        let mut siguiente = mundo(Ok(NUEVA), None, Some(&m.en_disco()));
+        siguiente.pasos(3);
+        assert_eq!(siguiente.avisos_de_version(), 1, "vuelve a avisar");
+    }
+
+    #[test]
+    fn apagar_la_casilla_con_el_aviso_pendiente_lo_retira() {
+        let mut m = mundo(Ok(NUEVA), None, None);
+        m.pasos(3);
+        assert_eq!(m.avisos_de_version(), 1);
+        m.panel.apply(crate::folder_settings::panel::FolderAction::SetCheckUpdates(false));
+        m.pasos(1);
+        assert_eq!(m.avisos_de_version(), 0, "el usuario dijo que no quiere avisos");
+        assert!(!m.en_disco().check_updates);
+    }
+
+    #[test]
+    fn si_apagar_la_casilla_no_se_puede_guardar_el_aviso_se_queda() {
+        let mut m = mundo(Ok(NUEVA), None, None);
+        m.pasos(3);
+        std::fs::create_dir_all(&m.config_dir).unwrap();
+        std::fs::write(m.config_dir.join("config.json"), b"esto no es json").unwrap();
+        m.panel.apply(crate::folder_settings::panel::FolderAction::SetCheckUpdates(false));
+        m.pasos(1);
+        assert!(m.panel.check_updates(), "el interruptor vuelve a lo que hay en disco");
+        assert_eq!(m.avisos_de_version(), 1, "y el aviso sigue: no se apago nada");
     }
 
     #[test]

@@ -1118,6 +1118,21 @@ mod tests {
         assert!(!contiene(&t, "Deshacer"), "no es un aviso de papelera: {t:?}");
     }
 
+    /// El aviso llega con el usuario en el editor (el reloj corre, nadie pinta la lista) y se
+    /// ve al volver: no caduca por el camino.
+    #[test]
+    fn el_aviso_que_llega_en_el_editor_se_ve_al_volver_a_la_lista() {
+        let (mut state, _) = con_aviso_de_version();
+        for _ in 0..300 {
+            state.tick_toasts(1.0);
+        }
+        let t = pintado(&mut state);
+        for esperado in ["Hay una versión nueva: v0.2.0.", "Ver la versión", "No avisar de esta"]
+        {
+            assert!(contiene(&t, esperado), "falta «{esperado}»: {t:?}");
+        }
+    }
+
     #[test]
     fn los_botones_del_aviso_de_version_piden_abrir_o_descartar() {
         for (boton, pedido) in [

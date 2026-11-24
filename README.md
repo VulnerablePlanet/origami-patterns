@@ -231,8 +231,10 @@ destacados en la lista.
 ### Aviso de versión nueva
 
 Al arrancar, el editor de escritorio consulta una vez a gitlab.com cuál es la
-última Release; si es más nueva, la pantalla de proyectos muestra un aviso (20 s)
-con «Ver la versión» y «No avisar de esta». **En una primera ejecución, sin
+última Release; si es más nueva, la pantalla de proyectos muestra un aviso
+con «Ver la versión» y «No avisar de esta»; no caduca solo (si llega con el editor
+abierto, espera a que vuelvas a la lista) y cerrarlo con la X solo lo oculta hasta el
+próximo arranque. **En una primera ejecución, sin
 configuración guardada, el aviso está activo** y hay esa petición. Para desactivarlo:
 la casilla **«Avisar de versiones nuevas»** del panel «Carpeta de proyectos…», o
 `ORIGAMI_NO_UPDATE_CHECK=1` (cualquier valor la apaga salvo vacío, `0` o `false`).

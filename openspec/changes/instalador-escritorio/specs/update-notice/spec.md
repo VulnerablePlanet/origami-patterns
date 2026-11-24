@@ -62,6 +62,30 @@ El aviso MUST mostrar la versión nueva y un enlace a la Release, y NEVER descar
 - WHEN termina la consulta
 - THEN se muestra aviso con enlace
 
+### Requirement: el aviso se ve y no caduca solo
+
+Un aviso de versión nueva MUST quedar PENDIENTE, sin caducar, hasta que la pantalla de proyectos esté visible (enseguida, o al volver del editor), y una vez visible MUST NOT caducar por tiempo: sigue en pantalla hasta que el usuario pulse «Ver la versión», «No avisar de esta» o lo cierre. Cerrarlo sin «No avisar de esta» MUST ocultarlo solo en esa sesión (no guarda `dismissed_update`; el siguiente arranque vuelve a avisar). Si el usuario apaga la casilla «Avisar de versiones nuevas» (y el ajuste se guarda) con el aviso pendiente o visible, MUST desaparecer. Los demás avisos MUST NOT cambiar su caducidad. [P]
+
+#### Scenario: la respuesta llega con el usuario en el editor
+- GIVEN la consulta termina estando el usuario en el editor
+- WHEN pasa mucho tiempo y vuelve a la lista de proyectos
+- THEN el aviso se muestra entonces, con sus dos botones
+
+#### Scenario: sin caducidad
+- GIVEN el aviso visible
+- WHEN pasan muchos más de 20 s
+- THEN sigue en pantalla
+
+#### Scenario: cerrar no descarta
+- GIVEN el aviso visible
+- WHEN el usuario lo cierra con la X
+- THEN no se guarda `dismissed_update` y el siguiente arranque vuelve a avisar
+
+#### Scenario: apagar la casilla
+- GIVEN el aviso pendiente o visible
+- WHEN el usuario apaga «Avisar de versiones nuevas» y se guarda
+- THEN el aviso desaparece
+
 ### Requirement: solo escritorio
 
 La web MUST NOT hacer la consulta. [G]
