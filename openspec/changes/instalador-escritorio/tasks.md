@@ -53,14 +53,14 @@
 - [x] 4.5 Cierre de lote 4.
 
 ## Lote 5: empaquetado (~8 archivos, ~8 guardas) [SPIKE: plantilla NSIS, `desktop-template`, XML, icono]
-- [ ] 5.1 Icono provisional `packaging/icons/icon.png` 256×256 [SPIKE].
-- [ ] 5.2 `packaging/nsis/installer-0.11.8.nsi`: copia PRÍSTINA del generado por 0.11.8 (en UTF-8) [SPIKE].
-- [ ] 5.3 RED guardas de la plantilla [G]: contiene `$LOCALAPPDATA\Programs`, no `RMDir /r` ni `appdata_paths`, comando `.origami` con exe entrecomillado, 4 extensiones de `OpenWithProgids` iguales a las de `launch_args` y su limpieza, itera `association.extensions`.
-- [ ] 5.4 GREEN `packaging/nsis/installer.nsi` aplicando la tabla del diseño (INSTDIR, comando, Abrir con, desasociar, sin datos) [SPIKE].
-- [ ] 5.5 RED guardas de `client/Cargo.toml` [G]: sin `appdata-paths`; `file-associations` solo `origami`; `installer-mode = "currentUser"`; versión base del encabezado NSIS = `--version` del CI.
-- [ ] 5.6 GREEN `[package.metadata.packager]` (+`nsis`, `deb`: depends, `desktop-template`, `files`) según el diseño [SPIKE].
+- [x] 5.1 Icono provisional `packaging/icons/icon.png` 256×256 [SPIKE].
+- [x] 5.2 `packaging/nsis/installer-0.11.8.nsi`: copia PRÍSTINA del generado por 0.11.8 (en UTF-8) [SPIKE].
+- [x] 5.3 RED guardas de la plantilla [G]: contiene `$LOCALAPPDATA\Programs`, no `RMDir /r` ni `appdata_paths`, comando `.origami` con exe entrecomillado, 4 extensiones de `OpenWithProgids` iguales a las de `launch_args` y su limpieza, itera `association.extensions`.
+- [x] 5.4 GREEN `packaging/nsis/installer.nsi` aplicando la tabla del diseño (INSTDIR, comando, Abrir con, desasociar, sin datos) [SPIKE].
+- [x] 5.5 RED guardas de `client/Cargo.toml` [G]: sin `appdata-paths`; `file-associations` solo `origami`; `installer-mode = "currentUser"`; versión base del encabezado NSIS = `--version` del CI.
+- [x] 5.6 GREEN `[package.metadata.packager]` (+`nsis`, `deb`: depends, `desktop-template`, `files`) según el diseño [SPIKE].
 - [ ] 5.7 Verificación de claves de `deb.files` y `desktop-template` (no ejercitadas en el spike): primera ejecución real de `cargo packager --formats deb` en Docker `ubuntu:22.04` (no es compilación local en release: justificada, una vez, con volumen de caché propio) [M].
-- [ ] 5.8 Cierre de lote 5.
+- [x] 5.8 Cierre de lote 5. (Pendiente 5.7 [M]: Docker no disponible al cerrar; ver apply-progress.)
 
 ## Lote 6: CI de release (~5 archivos, ~6 tests)
 - [ ] 6.1 RED `tag_matches`: coincide, `v0.2.1` vs `0.2.0`, `foo` (spec «etiqueta igual a versión») y `workspace_version` → GREEN `update_check/version.rs` (std puro, sin `crate::`).

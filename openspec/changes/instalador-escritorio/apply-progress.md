@@ -154,3 +154,76 @@ Nota: RED de COMPILACION (API inexistente), como en el lote 3. La rama release d
 - `cargo fmt --all -- --check` OK; `cargo clippy --workspace -- -D warnings` OK; `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client -- -D warnings` OK; `cargo check --target wasm32-unknown-unknown -p client` OK.
 - `cargo test -p client --lib`: 1199 passed (+7 sobre 1192), 0 failed, 7 ignored.
 - Pendiente [M]: release nativo sin variable (en CI): sin boton «Generar», sin linea G, sin trafico a 127.0.0.1:8080. Se arregla ademas la regla de `Exec` del lote 3 (el texto mostraba una sola barra donde van dos).
+
+## Lote 5: empaquetado (completo salvo 5.7 [M], pendiente)
+
+- [x] 5.1 `packaging/icons/icon.png` PROVISIONAL (256x256 RGBA, hoja con esquina plegada) generado por `packaging/icons/make-icon.ps1` (System.Drawing, sin red, reproducible). Falta el icono definitivo (el usuario aun no lo tiene).
+- [x] 5.2 `packaging/nsis/installer-0.11.8.nsi`: copia byte a byte (ASCII/UTF-8, LF) de `cargo-packager-0.11.8/src/package/nsis/installer.nsi` del registry de cargo. sha256 `3ff5fde09ae24dfc031ab91f939b290f394e2c6d3549f2c43c37414716a47b7a`.
+- [x] 5.3 RED guardas de plantilla; [x] 5.4 GREEN `packaging/nsis/installer.nsi` (tabla del diseno).
+- [x] 5.5 RED guardas de `client/Cargo.toml`; [x] 5.6 GREEN `[package.metadata.packager]` (+`.nsis`, `.deb`, `.deb.files`).
+- [ ] 5.7 [M] `cargo packager --formats deb` en Docker ubuntu:22.04: NO LANZADO (ver mas abajo).
+- [x] 5.8 Cierre de lote 5 (puertas).
+
+### TDD Cycle Evidence (lote 5)
+
+Procedimiento del RED de la plantilla: se copio la prístina tal cual a `installer.nsi` (plantilla propia aun sin parchear) y se ejecutaron las guardas. Sin `todo!()`.
+
+| Tarea | Guardas | RED (mensaje real) | GREEN |
+|-------|---------|--------------------|-------|
+| 5.3/5.4 | `la_plantilla_declara_su_base_y_difiere_de_la_pristina` | `el encabezado fija la versión base del packager (la guarda del CI la compara)` | pasa |
+| | `la_plantilla_instala_por_usuario_en_local_programs` | `INSTDIR por usuario debe ser $LOCALAPPDATA\Programs\${PRODUCTNAME}` | pasa |
+| | `desinstalar_nunca_borra_datos_del_usuario` | `la plantilla contiene rmdir /r : el desinstalador no puede tocar proyectos, config.json, caché ni registros` | pasa |
+| | `el_comando_de_apertura_entrecomilla_el_ejecutable` | `el comando de .origami pasa el exe SIN comillas (...exe $\"%1$\")` | pasa |
+| | `abrir_con_cubre_exactamente_las_extensiones_de_launch_args` | `left: {} right: {"cp","fold","pdf","svg"}` (compara con `launch_args::LAUNCH_EXTENSIONS` menos `origami`) | pasa |
+| | `abrir_con_registra_progid_y_lo_limpia` | `assertion failed: has("WriteRegStr SHCTX", ...OrigamiPatterns.Import\shell\open\command...)` | pasa |
+| | `el_desinstalador_itera_las_extensiones_de_cada_asociacion` | `itera association.ext, que no existe en el modelo de datos del packager` | pasa |
+| | `la_plantilla_pristina_es_la_base_documentada_de_0_11_8` | (verde desde el inicio a proposito: ancla la base; si alguien «arregla» la prístina falla) | pasa |
+| 5.5/5.6 | `la_metadata_del_empaquetado_existe` | `client/Cargo.toml no declara [package.metadata.packager]` | pasa |
+| | `la_metadata_no_declara_appdata_paths` | `sin metadata del packager` | pasa |
+| | `file_associations_solo_declara_origami` | `falta file-associations (la de .origami)` | pasa |
+| | `el_instalador_es_por_usuario_con_la_plantilla_propia` | `la clave es installer-mode (NO install-mode, que aborta el packager)` | pasa |
+| | `el_identificador_es_fijo_y_no_depende_del_autor` | `assertion failed: meta.contains(identifier = "com.origamipatterns.editor")` | pasa |
+| | `el_deb_declara_dependencias_plantilla_desktop_y_archivos` | `falta la dependencia "libc6 (>= 2.35)" en deb.depends` | pasa |
+| | `las_rutas_de_la_metadata_apuntan_a_archivos_versionados` | `la metadata no referencia ../packaging/icons/icon.png` | pasa |
+| | `el_maintainer_del_deb_sale_de_authors_del_workspace`, `el_icono_provisional_es_un_png_de_256`, `la_base_de_la_plantilla_coincide_con_la_version_del_packager_de_la_ci`, `la_guarda_de_version_lee_encabezado_y_ci` | verdes desde el inicio (invariantes del estado de partida: authors heredados, icono ya generado en 5.1, CI sin version fijada aun, helper puro) | pasan |
+| Hallazgo | `ninguna_expresion_handlebars_queda_escapada_por_una_barra` (+ `la_guarda_de_expresiones_escapadas_distingue_una_y_dos_barras`) | Hallada al RENDERIZAR la plantilla con el packager (ver abajo): `\{{x}} sale LITERAL en el .nsi ...: ["   DeleteRegKey SHCTX \"Software\\Classes\\{{or association.name ext}}\"  "]` | pasa tras `\\{{...}}` |
+
+### Verificacion adicional sin compilar en release (barata, real)
+Se renderizo y COMPILO la plantilla con el propio `cargo packager` 0.11.8 usando el metadata real y un exe de relleno (`whoami.exe` copiado como `origami-patterns.exe`; `CARGO_TARGET_DIR=F:\cargo-target\fake-t`; `packaging/generated/THIRD_PARTY_LICENSES.html` de relleno, gitignored): `cargo packager --release --formats nsis -p client` -> makensis 3.09 OK, `origami-patterns_0.1.0_x64-setup.exe` de 1,46 MB (el instalador NO se ejecuto). Esto valida de paso los nombres de TODAS las claves del metadata (`deny_unknown_fields` rechazaria una mala, incluidas las de `deb`). Del `.nsi` generado: INSTDIR `$LOCALAPPDATA\Programs\${PRODUCTNAME}`, `APP_ASSOCIATE` con exe entrecomillado, `IDENTIFIER`/`COPYRIGHT`/`MANUFACTURER` esperados, sin `RmDir /r` ni `appdata`.
+
+### Diff resumido prístina -> parcheada (52 inserciones, 35 borrados)
+1. Encabezado `; BASE: cargo-packager 0.11.8 installer.nsi` + lista de cambios.
+2. Pagina de confirmacion del desinstalador: eliminado el bloque `{{#if appdata_paths}}` (casilla `DeleteAppData*`, `un.ConfirmShow/Leave`).
+3. `.onInit`: `$LOCALAPPDATA\Programs\${PRODUCTNAME}`.
+4. `Section Install`: comando `"exe" "%1"` entrecomillado; bloque «Abrir con» (ProgId `OrigamiPatterns.Import` con DefaultIcon y `shell\open\command`; un valor en `OpenWithProgids` de `.cp/.fold/.svg/.pdf`; `Applications\origami-patterns.exe` con FriendlyAppName, comando y SupportedTypes; `UPDATEFILEASSOC`).
+5. `Section Uninstall`: `association.ext` -> `association.extensions`; solo se restaura el predeterminado de `.origami` si sigue siendo nuestra clase, si no solo se borra la clase; limpieza de `_backup`; borrado de los 4 valores `OpenWithProgids`, ProgId y `Applications\origami-patterns.exe`; `UPDATEFILEASSOC`.
+6. Eliminado el bloque final «Delete app data» (`RmDir /r`).
+
+### Desviaciones del diseno (lote 5)
+- `Maintainer` NO se fija en la metadata: sale de `authors` (el packager rellena `authors` con los del paquete, heredados del workspace; el spike lo vio vacio porque el cliente aun no tenia `authors`). Guarda `el_maintainer_del_deb_sale_de_authors_del_workspace`.
+- `deb.files` se escribe como subtabla TOML `[package.metadata.packager.deb.files]` (una tabla inline no puede ocupar varias lineas); el mapa es el mismo.
+- `copyright = "Copyright 2026 Origami Patterns contributors. Licencia Apache-2.0"` (el diseno no fijaba el texto; propuesto por el ejecutor, cambiable).
+- Anadido a la plantilla: `Applications\origami-patterns.exe\shell\open\command` y `FriendlyAppName` (el diseno solo pedia `SupportedTypes`; sin comando esa clave no abre nada), la restauracion condicional del predeterminado de `.origami` (la tabla del diseno la pedia; APP_UNASSOCIATE de 0.11.8 restaura SIEMPRE) y el borrado del valor `_backup`.
+- La guarda «version base del encabezado = `--version` del CI»: `.gitlab-ci.yml` aun no instala cargo-packager (lote 6). La guarda compara encabezado con la copia `installer-<ver>.nsi` y, si el CI declara `cargo install cargo-packager --version X`, exige X = base; hoy no hay nada que comparar. LOTE 6: fijar `--version 0.11.8` en `package:windows`/`package:linux` (la guarda lo vigilara sola).
+
+### Hallazgos no obvios
+- Handlebars de cargo-packager: `\{{x}}` es una expresion ESCAPADA (sale literal). En rutas NSIS hay que escribir `\\{{x}}` (la plantilla prístina ya lo hace en `Delete "$INSTDIR\\{{this}}"`). Con `\.{{ext}}` si funciona porque el `.` separa. Lo cazo el render, no los tests de texto.
+- `cargo packager` usa `cargo metadata`, asi que honra `CARGO_TARGET_DIR`; `--binaries-dir` NO prevalece sobre la ruta derivada. Permite ensayar la plantilla NSIS con un exe de relleno sin compilar el cliente en release.
+- La clave de `NsisConfig` es `installer-mode` (alias `installer_mode`/`installMode`), confirmado en el struct (`deny_unknown_fields`).
+- `Config.authors` y `Config.version` se rellenan desde el paquete; `identifier` sin fijar se deriva del primer autor.
+- Nota de Windows: `.gitattributes` ausente y `core.autocrlf`: git avisa de LF->CRLF en las plantillas .nsi (se guardan en LF; sin efecto en el packager).
+
+### 5.7 [M] NO lanzado (condiciones del orquestador no cumplidas)
+- Pipeline 3105996302: status `pending` (creada 2026-11-23T23:51Z, sin runner), no ha terminado -> no se compite por Docker.
+- Docker: `docker info` no respondio en 25 s (Docker Desktop WSL2 `docker-desktop` en `Running` segun `wsl -l -v`, pero el daemon no contesta). Disco: `wsl/disk` es un enlace a `F:\Docker\disk` (`docker_data.vhdx`, 166 GB; F: con 1,6 TB libres) -> el criterio de espacio SI se cumple; C: tiene 9 GB y no se toca.
+- Comando preparado (volumenes en F:, worktree de solo lectura; tras crear `packaging/generated/THIRD_PARTY_LICENSES.html` de relleno en el worktree, esta ignorado por git). Para NO compilar el cliente, un `origami-patterns` ELF de relleno basta para verificar `deb.files`, `desktop-template`, `Depends`, `Maintainer` y copyright; el build real solo hace falta en el lote 6:
+```
+mkdir F:\cargo-target\docker-ubuntu\target\release F:\cargo-target\docker-ubuntu\cargo F:\cargo-target\docker-ubuntu\cache
+docker run --rm -v "C:\Projects\origami-patterns-instalador:/src:ro" -v "F:\cargo-target\docker-ubuntu\target:/target" -v "F:\cargo-target\docker-ubuntu\cargo:/root/.cargo" -v "F:\cargo-target\docker-ubuntu\cache:/root/.cache" -e CARGO_TARGET_DIR=/target -w /src ubuntu:22.04 bash -c "set -e; apt-get update -qq; apt-get install -y -qq ca-certificates curl build-essential pkg-config libwayland-dev file dpkg-dev; curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal; . /root/.cargo/env; cargo install cargo-packager --locked --version 0.11.8; cp /bin/true /target/release/origami-patterns; cargo packager --release --formats deb -p client; dpkg-deb -I /target/release/*.deb; dpkg-deb -c /target/release/*.deb | grep -E 'desktop|mime|copyright|LICENSE'; dpkg-deb -x /target/release/*.deb /tmp/x; cat /tmp/x/usr/share/applications/*.desktop"
+```
+  (La copia del exe de relleno `/bin/true` a `/target/release` debe hacerse tras crear el directorio; con el cliente real, `cargo build --release -p client --locked` antes de `cargo packager`.) Comprobar: `Maintainer:` con el autor, `Depends:` completo, `usr/share/doc/origami-patterns/copyright`, `usr/share/mime/packages/origami-patterns.xml`, `.desktop` con las 5 MimeType y `Categories=Graphics;` (el `Exec=` lo pone el packager en lugar de `{{exec}}`).
+
+### Puertas de cierre del lote 5
+- `cargo fmt --all -- --check` OK; `cargo clippy --workspace -- -D warnings` OK; `cargo check --target wasm32-unknown-unknown -p client` OK.
+- `cargo test -p client --lib`: 1220 passed (+21 sobre 1199), 0 failed, 7 ignored. (21 guardas nuevas, 28 en `packaging_guards` en total.)
+- Pendientes: 5.7 [M]; el instalador NSIS no se ejecuto (9.1/9.2 del usuario); registro de «Abrir con» no verificado en Windows real.
