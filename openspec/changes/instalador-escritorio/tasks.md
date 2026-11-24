@@ -93,3 +93,13 @@
 - [ ] 9.2 **[USUARIO]** Desinstalar: desaparecen INSTDIR y claves; proyectos, `config.json`, caché y registros intactos.
 - [ ] 9.3 **[USUARIO]** Ubuntu 22.04 limpio: instalar el `.deb` (dependencias `dlopen` incluidas) y ejecutar el AppImage (registro XDG idempotente, doble clic); arrancar sin red.
 - [ ] 9.4 **[USUARIO]** Confirmar que `trunk build` y `cargo run -p client` siguen igual y que el `dist/` web conserva nombres.
+
+## Lote de cierre (post-verify)
+- [x] 10.1 A2: spec `desktop-logging` alineada con `log_dir` (`state_dir` primero, `data_local_dir` si no; 4 escenarios).
+- [x] 10.2 A3: guarda `main_conserva_el_subsistema_windows_en_release` (+ función pura `has_windows_subsystem` con test de la variante sin la línea).
+- [x] 10.3 A4: `register_appimage(appimage, data_home)` portable y probada con directorio temporal (escritura atómica, idempotencia, error en destino imposible).
+- [x] 10.4 A5: specs a `THIRD_PARTY_LICENSES.html`; el `.deb` lo instala en `usr/share/doc/origami-patterns/` (`deb.files`) + guarda.
+- [x] 10.5 `Icon=origami-patterns` en el `.desktop` del AppImage y PNG 256x256 en `hicolor/256x256/apps/` dentro del plan de registro.
+- [x] 10.6 `update-*-database` fuera del hilo principal (`refresh_commands` pura + `spawn_refresh` en hilo).
+- [x] 10.7 Sin `expect` en el candado de la consulta de actualización (candado envenenado = se recupera, no hay pánico).
+- [x] 10.8 `open_release_url` restringe a `https://gitlab.com` exacto (`is_allowed_release_url`, pura).

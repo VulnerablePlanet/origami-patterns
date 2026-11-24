@@ -415,3 +415,45 @@ Decision del usuario: el toast de 20 s se perdia si la respuesta llegaba con el 
 |------|----------|-------|
 | `packaging_guards::el_deb_lleva_descripcion_larga_y_no_sale_con_none` | `falta \`long-description = "..."\` en [package.metadata.packager]` | si |
 | `packaging_guards::el_comentario_de_bevy_no_fija_la_version_de_la_toolchain` | `numero de toolchain obsoleto en client/Cargo.toml` | si |
+
+## Lote de cierre (post-verify)
+
+Modo: Strict TDD. Rama `feat/instalador-escritorio` desde 6fed83f. Cubre los avisos A2-A5 y las 4 sugerencias del verify-report. El módulo de Linux compila en todos los nativos (la E/S de `register_appimage` es `std::fs` portable), así que los tests de E/S corren TAMBIÉN en Windows; solo `register_appimage_from_env`, `spawn_refresh` y `refresh_database` son `cfg(target_os = "linux")` y no se ejercitan en unitarios.
+
+### Decisiones
+- A2: solo spec (el código y D3 ya eran correctos). Sin test.
+- A4: `register_appimage(appimage: Option<&Path>, data_home: &Path)` recibe la raíz por parámetro (sin mutar el entorno). `FileWrite.contents` pasó de `String` a `Vec<u8>` (el icono es un PNG); `existing` devuelve `Option<Vec<u8>>`.
+- A5: se ajusta la spec al nombre `.html` y se añade `deb.files` -> `usr/share/doc/origami-patterns/THIRD_PARTY_LICENSES.html`. El `resource` homónimo se mantiene (Windows/AppImage y su ruta `usr/lib/...` en el .deb). El CI no cambia: `package:linux` ya depende de `release:licenses` por `needs` y lee `packaging/generated/THIRD_PARTY_LICENSES.html`, la misma fuente. Pendiente de confirmar en el primer `package:linux` real (no ejercitado localmente: la clave `deb.files` con origen generado solo existe en CI).
+- Icono: nombre `origami-patterns`, PNG embebido con `include_bytes!` de `packaging/icons/icon.png` e instalado en `$XDG_DATA_HOME/icons/hicolor/256x256/apps/origami-patterns.png` como parte del plan (idempotente, atómico).
+- Hilo de refresco: `refresh_commands` (pura, testeada) + `spawn_refresh` (`thread::Builder`, fallos ignorados). La comprobación de que se lanza en hilo es una guarda sobre el texto de producción (no se puede probar el hilo sin Linux).
+- Candado: `unwrap_or_else(PoisonError::into_inner)`; es el único `expect` de producción de `driver.rs`.
+- `open_release_url`: host exacto `gitlab.com` (case-insensitive), sin `userinfo`, puerto, espacios/control, `\`, ni punto final.
+
+### TDD (lote de cierre)
+| Test | RED real | GREEN |
+|------|----------|-------|
+| `packaging_guards::main_conserva_el_subsistema_windows_en_release` (+ `la_guarda_del_subsistema_detecta_la_ausencia_de_la_linea`) | mutación: con la línea 4 de `main.rs` comentada, `main.rs perdió #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]: el .exe de release abriría una consola` | si (la función pura nace verde: solo contiene la lógica que la guarda usa) |
+| `packaging_guards::el_deb_instala_las_licencias_de_terceros_en_la_ruta_estandar_de_debian` | `el .deb debe llevar THIRD_PARTY_LICENSES.html en usr/share/doc/origami-patterns/` | si |
+| `linux_integration::tests::el_desktop_del_appimage_declara_un_icono_que_el_plan_instala` | fallo de aserción sobre `\nIcon=origami-patterns\n` (el `.desktop` no emitía `Icon=`) | si |
+| `linux_integration::tests::primera_ejecucion_escribe_desktop_y_xml` | `left: 2  right: 3` («desktop, xml e icono») | si |
+| `linux_integration::tests::registrar_escribe_los_archivos_y_la_segunda_vez_no_hace_nada` | `left: 0  right: 3` (stub de `register_appimage` que devolvía `Ok(0)` sin escribir) | si |
+| `linux_integration::tests::registrar_con_el_appimage_movido_reescribe_solo_el_desktop` | `left: 0  right: 1` | si |
+| `linux_integration::tests::registrar_en_un_destino_imposible_devuelve_error_y_no_panica` | `assert!(r.is_err())` falla (stub devolvía `Ok(0)`) | si |
+| `linux_integration::tests::el_refresco_de_caches_son_las_dos_herramientas_sobre_sus_carpetas` | `left: []  right: [("update-mime-database", ...mime), ("update-desktop-database", ...applications)]` | si |
+| `linux_integration::tests::el_refresco_de_caches_se_lanza_en_un_hilo` | `el refresco corre en su propio hilo` | si |
+| `update_check::driver::tests::el_candado_envenenado_de_la_consulta_no_tumba_la_app` | `panicked at driver.rs:142: candado de la consulta: PoisonError { .. }` | si |
+| `update_check::driver::tests::solo_se_abren_enlaces_https_de_gitlab_com` | `"https://gitlab.com.evil.com/r"` (la validación solo miraba `https://`) | si |
+| `linux_integration::tests::registrar_sin_appimage_no_crea_nada`, `el_icono_instalado_es_el_de_packaging` | nacen verdes (guardas de regresión) | si |
+
+Rojos reales: stubs compilables con resultado incorrecto (`register_appimage` -> `Ok(0)`, `refresh_commands` -> vacío, `is_allowed_release_url` -> `starts_with("https://")`), nunca `todo!()`.
+
+### Puertas (CARGO_TARGET_DIR=F:\cargo-target\instalador)
+- `cargo fmt --all -- --check`: limpio.
+- `cargo clippy -p client --all-targets -- -D warnings`: 0 avisos.
+- `cargo clippy --workspace --exclude client --all-targets -- -D warnings`: 0 avisos.
+- `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client --all-targets -- -D warnings`: 0 avisos.
+- `cargo check --target wasm32-unknown-unknown -p client`: OK.
+- `cargo test -p client --lib`: 1327 passed, 0 failed, 7 ignored (1312 previos + 15 nuevos). `project-store` no se tocó.
+
+### Riesgo no cubierto
+El código `cfg(target_os = "linux")` (`register_appimage_from_env`, `spawn_refresh`, `refresh_database`) no se compiló aquí (Windows): lo compila por primera vez el job `client:test`/lint en Linux del CI.
