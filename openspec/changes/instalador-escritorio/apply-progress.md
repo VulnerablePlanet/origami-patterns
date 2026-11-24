@@ -405,3 +405,13 @@ Decision del usuario: el toast de 20 s se perdia si la respuesta llegaba con el 
 | `tests_actualizacion::un_boton_de_aviso_ya_retirado_no_hace_nada` | sustituye a `..._caducado_...` (ya no hay caducidad) | si |
 
 `cargo test -p client --lib`: 1312 passed, 0 failed, 7 ignored (1306 + 6).
+
+## Lote 9 (B): limpieza menor
+
+- `client/Cargo.toml`: `long-description` en `[package.metadata.packager]` (clave verificada en el codigo de cargo-packager 0.11.8: `config/mod.rs` la declara como campo `long_description` con `alias = "long-description"`; `package/deb/mod.rs` escribe ` (none)` si falta). Comentario de Bevy: ya no cita «1.94.1», remite a `rust-toolchain.toml` (sin numero). Resuelve las incoherencias 2 y 3 del lote 8 y el cosmetico del `.deb` (`Description:` con ` (none)`). Queda el cosmetico de modo 0755 en copyright/XML.
+- `client/README.md`: sin «93 tests» (no se cita recuento) y la seccion «CI (propuesta)» con `rust:latest` pasa a «CI» y describe `client:test`, `lint:clippy-client` y `client:wasm-build` reales (`rust:1.97.1`).
+
+| Test | RED real | GREEN |
+|------|----------|-------|
+| `packaging_guards::el_deb_lleva_descripcion_larga_y_no_sale_con_none` | `falta \`long-description = "..."\` en [package.metadata.packager]` | si |
+| `packaging_guards::el_comentario_de_bevy_no_fija_la_version_de_la_toolchain` | `numero de toolchain obsoleto en client/Cargo.toml` | si |

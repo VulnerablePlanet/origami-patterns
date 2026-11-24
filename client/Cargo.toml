@@ -27,6 +27,8 @@ product-name = "Origami Patterns"
 identifier = "com.origamipatterns.editor"
 publisher = "Origami Patterns"
 description = "Editor de patrones de origami"
+# Segunda linea de `Description:` del `.deb`; sin ella el packager escribe ` (none)`.
+long-description = "Editor de escritorio para disenar, importar y plegar patrones de origami (crease patterns): dibuja pliegues, comprueba que el patron pliega y lo simula en 3D."
 copyright = "Copyright 2026 Sergio Andres Botero Castro. Licencia Apache-2.0"
 # PROVISIONAL (256x256 generado por `packaging/icons/make-icon.ps1`): falta el icono definitivo.
 icons = ["../packaging/icons/icon.png"]
@@ -132,8 +134,9 @@ bevy_egui = "0.39"
 # dependencia DURA (sin ella el binario ni carga; ver `[package.metadata.packager.deb]`).
 # X11 y xkbcommon (winit) se cargan por `dlopen` y no las ve `ldd`: por eso van a mano en
 # `depends`. Si algún día `bevy_egui` deja de activar `x11`, habrá que añadirlo aquí.
-# Bevy 0.18 y no 0.19: la 0.19 exige rustc ≥ 1.95 y la toolchain del proyecto
-# es 1.94.1; 0.18 es la última estable compatible.
+# Bevy 0.18 y no 0.19: la 0.19 exigia un rustc que la toolchain del proyecto (la fija
+# `rust-toolchain.toml`, fuente de verdad de la version) no tenia; 0.18 era la ultima estable
+# compatible. Antes de subir Bevy, comprobar que su rustc minimo cabe en esa toolchain.
 #
 # Fase 3.4: el set de features se bifurca por target, PERO la entrada base
 # de `bevy` en `[dependencies]` (features comunes a ambos targets) debe

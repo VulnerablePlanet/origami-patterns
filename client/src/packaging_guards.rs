@@ -436,6 +436,33 @@ fn el_deb_declara_dependencias_plantilla_desktop_y_archivos() {
     );
 }
 
+/// Sin `long-description` el packager escribe una segunda linea ` (none)` en `Description:` del
+/// `.deb` (`package/deb/mod.rs` de 0.11.8). La clave es `long-description` (alias de serde del
+/// `Config`; los structs llevan `deny_unknown_fields`).
+#[test]
+fn el_deb_lleva_descripcion_larga_y_no_sale_con_none() {
+    let meta = packager_metadata();
+    let long = meta
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("long-description = \""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("falta `long-description = \"...\"` en `[package.metadata.packager]`");
+    assert!(long.trim().len() >= 40, "la descripcion larga debe describir el editor: {long:?}");
+    assert!(!long.contains("(none)"), "{long:?}");
+}
+
+#[test]
+fn el_comentario_de_bevy_no_fija_la_version_de_la_toolchain() {
+    // Un numero en el comentario se quedo viejo (decia 1.94.1 con la toolchain en 1.97.1): la
+    // fuente de verdad es `rust-toolchain.toml`.
+    let manifest = read("client/Cargo.toml");
+    assert!(!manifest.contains("1.94.1"), "numero de toolchain obsoleto en client/Cargo.toml");
+    assert!(
+        manifest.contains("rust-toolchain.toml"),
+        "el comentario de Bevy debe remitir a `rust-toolchain.toml`"
+    );
+}
+
 #[test]
 fn el_maintainer_del_deb_sale_de_authors_del_workspace() {
     // El packager rellena `authors` con los del paquete y los escribe en `Maintainer:`; el spike

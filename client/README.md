@@ -18,7 +18,7 @@ tecla `G`.
 
 ```sh
 cargo run -p client      # ventana nativa
-cargo test -p client     # 93 tests, lógica pura sin ventana
+cargo test -p client     # lógica pura, sin ventana (lo mismo que corre `client:test` en el CI)
 ```
 
 ## Binario e instaladores de escritorio
@@ -118,24 +118,24 @@ runtime de Node/Rust en producción.
   crea el `<canvas>` en el navegador y maneja el bucle de eventos sin
   necesidad de un `main` diferenciado por target.
 
-## CI (propuesta)
+## CI
 
-Puerta ligera que valida SOLO que el crate compila a wasm (no requiere
-`trunk` ni genera artefactos de deploy — eso queda para un pipeline de
-deploy aparte). Pensada para añadirse como job nuevo en `.gitlab-ci.yml`,
-en el stage `test` junto a `engine:test`:
+El cliente tiene sus puertas en `.gitlab-ci.yml` (la versión de Rust la fija
+`rust-toolchain.toml`; los jobs usan la imagen `rust:` de esa misma versión, no
+`latest`): `client:test` (`cargo test -p client`), `lint:clippy-client`
+(`cargo clippy -p client --all-targets -- -D warnings`) y `client:wasm-build`, que
+valida SOLO que el crate compila a wasm (no requiere `trunk` ni genera artefactos de
+deploy — eso es un pipeline aparte):
 
 ```yaml
 client:wasm-build:
   stage: test
-  image: rust:latest
-  cache:
-    key: cargo-cache
-    paths:
-      - target/
-      - .cargo/registry/
+  extends: .no_en_etiqueta
+  image: rust:1.97.1
   before_script:
     - rustup target add wasm32-unknown-unknown
   script:
     - cargo build --target wasm32-unknown-unknown -p client
 ```
+
+(Extracto: la definición real, con su caché, está en `.gitlab-ci.yml`.)
