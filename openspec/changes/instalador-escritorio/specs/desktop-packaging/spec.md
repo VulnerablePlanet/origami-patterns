@@ -51,12 +51,12 @@ El desinstalador MUST borrar sus archivos y sus claves de registro, y MUST NOT b
 
 ### Requirement: licencias en el paquete
 
-Cada paquete MUST incluir `LICENSE` (Apache-2.0) y `THIRD_PARTY_LICENSES`. [CI]
+Cada paquete MUST incluir `LICENSE` (Apache-2.0) y `THIRD_PARTY_LICENSES.html`. [CI]
 
 #### Scenario: paquete con licencias
 - GIVEN un paquete producido por el CI
 - WHEN se lista su contenido
-- THEN contiene ambos archivos
+- THEN contiene ambos archivos; en el `.deb`, `THIRD_PARTY_LICENSES.html` está en `usr/share/doc/origami-patterns/` (ruta estándar de Debian) [G]
 
 ### Requirement: versión única y nombre del binario
 

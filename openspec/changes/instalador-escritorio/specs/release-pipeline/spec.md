@@ -50,7 +50,7 @@ En etiquetas, los jobs existentes MUST excluirse y en ramas MUST seguir igual; l
 
 ### Requirement: licencias generadas y vigiladas
 
-`THIRD_PARTY_LICENSES` MUST generarse con cargo-about contra una lista de licencias aceptadas; una no aceptada MUST hacer fallar el job. No se versiona. [CI][G]
+`THIRD_PARTY_LICENSES.html` MUST generarse con cargo-about contra una lista de licencias aceptadas; una no aceptada MUST hacer fallar el job. No se versiona. [CI][G]
 
 #### Scenario: licencia no aceptada
 - GIVEN una dependencia con licencia fuera de la lista
@@ -60,7 +60,7 @@ En etiquetas, los jobs existentes MUST excluirse y en ramas MUST seguir igual; l
 #### Scenario: archivo no versionado
 - GIVEN el repo
 - WHEN se lista el árbol
-- THEN `THIRD_PARTY_LICENSES` está en `.gitignore` [G]
+- THEN `THIRD_PARTY_LICENSES.html` está en `.gitignore` [G]
 
 ### Requirement: Release con sumas
 
