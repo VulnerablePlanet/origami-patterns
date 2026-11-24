@@ -27,7 +27,7 @@ product-name = "Origami Patterns"
 identifier = "com.origamipatterns.editor"
 publisher = "Origami Patterns"
 description = "Editor de patrones de origami"
-copyright = "Copyright 2026 Origami Patterns contributors. Licencia Apache-2.0"
+copyright = "Copyright 2026 Sergio Andres Botero Castro. Licencia Apache-2.0"
 # PROVISIONAL (256x256 generado por `packaging/icons/make-icon.ps1`): falta el icono definitivo.
 icons = ["../packaging/icons/icon.png"]
 # THIRD_PARTY_LICENSES.html lo genera el CI (`cargo about`, `packaging/generated/` no se versiona).
