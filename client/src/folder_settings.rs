@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use bevy::prelude::*;
 use project_store::relocate::{delete_old_copy, relocate, Confirmed, DeleteReport, RelocateReport};
 use project_store::root::{validate_projects_dir, PathRejection, PathVerdict};
-use project_store::settings::{recommended_documents_dir, save_settings, AppSettings};
+use project_store::settings::{
+    load_settings, recommended_documents_dir, save_settings, AppSettings,
+};
 use project_store::{FileLocks, LockHolder, StdVfs};
 
 /// Lo que hace falta saber del entorno para ejecutar un trabajo.
@@ -146,6 +148,10 @@ pub struct FolderSettingsRes {
     dialog_wanted: bool,
     explorer_wanted: bool,
     switch_to: Option<PathBuf>,
+    /// «Avisar de versiones nuevas» (lo que hay en `config.json`; activo por defecto).
+    check_updates: bool,
+    /// Lo que el usuario acaba de pedir y aun no se ha escrito.
+    check_updates_change: Option<bool>,
 }
 
 impl FolderSettingsRes {
@@ -161,7 +167,35 @@ impl FolderSettingsRes {
             dialog_wanted: false,
             explorer_wanted: false,
             switch_to: None,
+            check_updates: true,
+            check_updates_change: None,
         }
+    }
+
+    /// ¿Esta activo «Avisar de versiones nuevas»?
+    pub fn check_updates(&self) -> bool {
+        self.check_updates
+    }
+
+    /// El valor que traia `config.json` al arrancar. NO pide escribir nada.
+    pub fn set_check_updates_loaded(&mut self, value: bool) {
+        self.check_updates = value;
+    }
+
+    /// El usuario cambio el interruptor: se anota para que el conductor lo escriba.
+    pub fn set_check_updates(&mut self, value: bool) {
+        self.check_updates = value;
+        self.check_updates_change = Some(value);
+    }
+
+    /// Lo que hay que escribir en `config.json` (una sola vez).
+    pub fn take_check_updates_change(&mut self) -> Option<bool> {
+        self.check_updates_change.take()
+    }
+
+    /// No se pudo escribir: el interruptor vuelve a lo que HAY en disco (`value`).
+    pub fn check_updates_not_saved(&mut self, value: bool) {
+        self.check_updates = value;
     }
 
     pub fn env(&self) -> &FolderEnv {
@@ -447,19 +481,55 @@ fn holder() -> LockHolder {
 
 /// Escribe `config.json` apuntando a `to` (o sin ruta si `to` es la de por defecto).
 /// Solo se llama cuando el trabajo anterior terminó bien.
+///
+/// Lee antes de escribir y cambia SOLO la ruta: el resto de ajustes (avisos de versiones nuevas)
+/// sobrevive. Si el archivo no se puede leer, se parte de los valores por defecto, como siempre:
+/// elegir una carpeta nueva es justo como se repara un `config.json` roto.
 fn commit_settings(env: &FolderEnv, to: &Path) -> Result<(), String> {
     let Some(config_dir) = &env.config_dir else {
-        return Err("el sistema no dice dónde guardar la configuración".to_string());
+        return Err(NO_CONFIG_DIR.to_string());
     };
     std::fs::create_dir_all(config_dir)
         .map_err(|e| format!("no se pudo crear la carpeta de configuración: {e}"))?;
-    let projects_dir = (env.default_dir.as_deref() != Some(to)).then(|| to.to_path_buf());
-    let settings = AppSettings { projects_dir, ..Default::default() };
-    match run(save_settings(&StdVfs::new(config_dir), &settings)) {
+    let vfs = StdVfs::new(config_dir);
+    let mut settings = run(load_settings(&vfs))?.settings;
+    settings.projects_dir = (env.default_dir.as_deref() != Some(to)).then(|| to.to_path_buf());
+    write_settings(&vfs, &settings)
+}
+
+const NO_CONFIG_DIR: &str = "el sistema no dice dónde guardar la configuración";
+
+fn write_settings(vfs: &StdVfs, settings: &AppSettings) -> Result<(), String> {
+    match run(save_settings(vfs, settings)) {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(e.to_string()),
         Err(e) => Err(e),
     }
+}
+
+/// Cambia un ajuste suelto de `config.json` (leer, `change`, escribir) y devuelve el resultado.
+///
+/// A diferencia de [`commit_settings`] NO parte de los valores por defecto si el archivo no se
+/// pudo leer (corrupto o de un esquema futuro): lo deja como esta y devuelve el error. Cambiar un
+/// aviso no autoriza a pisar un archivo que el usuario puede querer arreglar a mano.
+pub fn update_settings(
+    config_dir: Option<&Path>,
+    change: impl FnOnce(&mut AppSettings),
+) -> Result<AppSettings, String> {
+    let Some(config_dir) = config_dir else {
+        return Err(NO_CONFIG_DIR.to_string());
+    };
+    let vfs = StdVfs::new(config_dir);
+    let loaded = run(load_settings(&vfs))?;
+    if let Some(warning) = loaded.warning {
+        return Err(warning);
+    }
+    let mut settings = loaded.settings;
+    change(&mut settings);
+    std::fs::create_dir_all(config_dir)
+        .map_err(|e| format!("no se pudo crear la carpeta de configuración: {e}"))?;
+    write_settings(&vfs, &settings)?;
+    Ok(settings)
 }
 
 fn move_projects(env: &FolderEnv, to: PathBuf) -> FolderResult {

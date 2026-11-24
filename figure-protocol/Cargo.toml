@@ -1,7 +1,11 @@
 [package]
 name = "figure-protocol"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "Protocolo ventana <-> worker de la figura final (F3): mensajes, cable binario exacto y el bucle run_job compartido. Rust puro, sin Bevy ni web-sys; compila nativo y a wasm32."
 
 [dependencies]

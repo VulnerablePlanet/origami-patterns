@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Tipos MIME propios de Origami Patterns (shared-mime-info). Fuente UNICA: la instala el
+  .deb (deb.files -> usr/share/mime/packages/) y la incluye el binario con include_str!
+  para registrarla en ~/.local/share/mime/packages/ cuando corre como AppImage.
+  application/pdf e image/svg+xml ya existen en el sistema: no se redefinen.
+-->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-origami">
+    <comment>Proyecto de Origami Patterns</comment>
+    <comment xml:lang="en">Origami Patterns project</comment>
+    <glob pattern="*.origami"/>
+  </mime-type>
+  <mime-type type="application/x-origami-cp">
+    <comment>Patron de pliegues CP</comment>
+    <comment xml:lang="en">Crease pattern (CP)</comment>
+    <glob pattern="*.cp"/>
+  </mime-type>
+  <mime-type type="application/x-fold">
+    <comment>Patron de pliegues FOLD</comment>
+    <comment xml:lang="en">FOLD crease pattern</comment>
+    <glob pattern="*.fold"/>
+  </mime-type>
+</mime-info>

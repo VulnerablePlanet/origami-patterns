@@ -1,0 +1,38 @@
+# Configuración de cargo-about (change `instalador-escritorio`, decisión D6).
+#
+# Lista ACEPTADA de licencias de terceros: una dependencia con una licencia que
+# no esté aquí hace fallar `cargo about generate` y, con él, el job
+# `release:licenses` del CI. Es a propósito: añadir una licencia nueva exige
+# decidirlo en una revisión, no que se cuele con un `cargo update`.
+accepted = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "MPL-2.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+    "CDLA-Permissive-2.0",
+]
+
+# Solo lo que se distribuye en los instaladores de escritorio.
+targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+]
+
+# Las dependencias de desarrollo (tests, benches) no se distribuyen.
+ignore-dev-dependencies = true
+ignore-build-dependencies = false
+
+# Se genera en CI con:
+#   cargo about generate --manifest-path client/Cargo.toml \
+#     -c packaging/about/about.toml packaging/about/about.hbs \
+#     -o packaging/generated/THIRD_PARTY_LICENSES.html
+# `packaging/generated/` está en .gitignore: el archivo NO se versiona.

@@ -1,9 +1,12 @@
 [package]
 name = "figure-worker"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "Web Worker (segundo binario wasm, solo el motor, sin Bevy) que calcula la figura final fuera del hilo de la ventana. En nativo es un binario vacio para que test y clippy del workspace compilen."
-publish = false
 
 [[bin]]
 name = "figure-worker"

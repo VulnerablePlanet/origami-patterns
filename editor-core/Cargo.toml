@@ -1,7 +1,11 @@
 [package]
 name = "editor-core"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "Documento, selección, snapping e importador del editor profesional de crease patterns (Fase 6.1) — Rust puro, sin Bevy, testeable headless"
 
 [dependencies]

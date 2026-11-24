@@ -1,7 +1,11 @@
 [package]
 name = "persistence"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "Persistencia PostgreSQL best-effort de sesiones de generación del VAE y sus crease patterns (Fase 3.6): efecto secundario del servidor, NUNCA parte del contrato de red de /infer."
 
 [dependencies]

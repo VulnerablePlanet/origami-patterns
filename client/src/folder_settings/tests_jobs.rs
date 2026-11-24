@@ -188,6 +188,80 @@ fn empezar_cambia_config_json_y_no_copia_ni_toca_el_origen() {
     assert!(!e.destino().exists(), "la carpeta nueva la crea el almacén al arrancar");
 }
 
+/// `commit_settings` escribia `AppSettings { projects_dir, ..Default::default() }`: al cambiar la
+/// carpeta se perdian «Avisar de versiones nuevas» y la version descartada (instalador-escritorio,
+/// lote 7). Ahora lee, cambia SOLO la ruta y escribe.
+#[test]
+fn cambiar_de_carpeta_conserva_los_ajustes_de_avisos() {
+    let e = entorno();
+    let dir = e.env.config_dir.clone().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let previos = AppSettings {
+        check_updates: false,
+        dismissed_update: Some("v0.2.0".to_string()),
+        ..Default::default()
+    };
+    std::fs::write(e.config_json(), previos.to_json()).unwrap();
+
+    let r = run_job(FolderJob::Start { to: e.destino() }, &e.env);
+
+    assert_eq!(r, FolderResult::Started { to: e.destino() });
+    let vfs = StdVfs::new(dir);
+    let ahora = block_on(load_settings(&vfs)).unwrap().settings;
+    assert_eq!(ahora.projects_dir, Some(e.destino()));
+    assert!(!ahora.check_updates, "el interruptor apagado sobrevive al cambio de carpeta");
+    assert_eq!(ahora.dismissed_update.as_deref(), Some("v0.2.0"));
+}
+
+// ---- Ajustes de avisos (leer, cambiar un campo, escribir) ----
+
+#[test]
+fn cambiar_los_avisos_conserva_la_carpeta_elegida() {
+    let e = entorno();
+    let dir = e.env.config_dir.clone().unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let previos = AppSettings { projects_dir: Some(e.destino()), ..Default::default() };
+    std::fs::write(e.config_json(), previos.to_json()).unwrap();
+
+    let nuevos = update_settings(Some(&dir), |s| s.check_updates = false).unwrap();
+
+    assert!(!nuevos.check_updates);
+    assert_eq!(e.configurada(), Some(e.destino()), "la ruta no se toca");
+    let vfs = StdVfs::new(dir);
+    assert_eq!(block_on(load_settings(&vfs)).unwrap().settings, nuevos, "y queda en disco");
+}
+
+#[test]
+fn sin_config_json_se_crea_con_los_valores_por_defecto_y_el_cambio() {
+    let e = entorno();
+    let dir = e.env.config_dir.clone().unwrap();
+    let nuevos = update_settings(Some(&dir), |s| s.dismissed_update = Some("v1.0.0".into()));
+    assert_eq!(nuevos.unwrap().dismissed_update.as_deref(), Some("v1.0.0"));
+    assert!(e.config_json().exists());
+    assert_eq!(e.configurada(), None);
+}
+
+/// Cambiar un aviso es una accion del usuario, pero NO autoriza a pisar un `config.json` que no
+/// se pudo leer (el usuario puede querer arreglarlo a mano, o venir de una version mas nueva).
+#[test]
+fn un_config_ilegible_o_de_esquema_futuro_no_se_pisa_al_cambiar_los_avisos() {
+    for contenido in [&b"esto no es json"[..], br#"{"schema":2,"projects_dir":"E:\\x"}"#] {
+        let e = entorno();
+        let dir = e.env.config_dir.clone().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(e.config_json(), contenido).unwrap();
+        let r = update_settings(Some(&dir), |s| s.check_updates = false);
+        assert!(r.is_err(), "{contenido:?}");
+        assert_eq!(std::fs::read(e.config_json()).unwrap(), contenido, "no se sobrescribe");
+    }
+}
+
+#[test]
+fn sin_carpeta_de_configuracion_no_se_pueden_cambiar_los_avisos() {
+    let r = update_settings(None, |s| s.check_updates = false);
+    assert!(r.unwrap_err().contains("configuración"));
+}
+
 #[test]
 fn empezar_sin_donde_escribir_la_configuracion_falla_sin_cambios() {
     let mut e = entorno();
