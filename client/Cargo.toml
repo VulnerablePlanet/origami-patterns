@@ -15,6 +15,51 @@ description = "Cliente Bevy: visor 3D interactivo de crease patterns rígidament
 name = "origami-patterns"
 path = "src/main.rs"
 
+# Empaquetado de escritorio (cambio `instalador-escritorio`, lote 5): `cargo packager` 0.11.8
+# (version FIJADA, ver la cabecera de `packaging/nsis/installer.nsi`). Las rutas son relativas a
+# `client/`. Claves verificadas contra el codigo de cargo-packager 0.11.8: sus structs llevan
+# `deny_unknown_fields`, asi que una clave mal escrita aborta TODO el packager (medido con
+# `install-mode`; la correcta es `installer-mode`). `authors` y `version` salen del paquete (los
+# hereda del workspace) y `Maintainer:` del `.deb` sale de `authors`: no se repiten aqui.
+[package.metadata.packager]
+product-name = "Origami Patterns"
+# FIJO: sin el, el packager lo deriva del primer autor y cambiaria con `authors`.
+identifier = "com.origamipatterns.editor"
+publisher = "Origami Patterns"
+description = "Editor de patrones de origami"
+copyright = "Copyright 2026 Origami Patterns contributors. Licencia Apache-2.0"
+# PROVISIONAL (256x256 generado por `packaging/icons/make-icon.ps1`): falta el icono definitivo.
+icons = ["../packaging/icons/icon.png"]
+# THIRD_PARTY_LICENSES.html lo genera el CI (`cargo about`, `packaging/generated/` no se versiona).
+resources = [
+  { src = "../LICENSE", target = "LICENSE" },
+  { src = "../THIRD_PARTY_NOTICES.md", target = "THIRD_PARTY_NOTICES.md" },
+  { src = "../packaging/generated/THIRD_PARTY_LICENSES.html", target = "THIRD_PARTY_LICENSES.html" },
+]
+# SOLO `.origami`: `.cp/.fold/.svg/.pdf` son de otros programas y van en «Abrir con» (plantilla
+# NSIS), nunca como predeterminados. NUNCA `appdata-paths`: desinstalar no borra datos.
+file-associations = [
+  { extensions = ["origami"], mime-type = "application/x-origami", description = "Proyecto de Origami Patterns", name = "OrigamiPatterns.Project" },
+]
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
+template = "../packaging/nsis/installer.nsi"
+
+[package.metadata.packager.deb]
+# Las librerias por `dlopen` (X11/xkbcommon de winit, Vulkan/EGL de wgpu) no las ve `ldd`: se
+# declaran a mano y se comprueban arrancando en un Ubuntu 22.04 limpio.
+depends = [
+  "libc6 (>= 2.35)", "libgcc-s1", "libwayland-client0", "libxkbcommon-x11-0", "libx11-6",
+  "libx11-xcb1", "libxcursor1", "libxrandr2", "libxi6", "libvulkan1 | libegl1",
+]
+# Plantilla propia: la generada solo lista `application/x-origami` y deja `Categories` vacio.
+desktop-template = "../packaging/linux/origami-patterns.desktop"
+
+[package.metadata.packager.deb.files]
+"../LICENSE" = "usr/share/doc/origami-patterns/copyright"
+"../packaging/linux/origami-patterns.xml" = "usr/share/mime/packages/origami-patterns.xml"
+
 [dependencies]
 engine = { path = "../engine" }
 # Núcleo puro del editor profesional (Fase 6.1): documento con capas/grupos/
