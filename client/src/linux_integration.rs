@@ -28,6 +28,12 @@ pub const MIME_TYPES: &[&str] = &[
     "application/pdf",
 ];
 
+/// El icono (PNG 256x256) que el AppImage instala en el tema `hicolor` del usuario.
+pub const ICON_PNG: &[u8] = include_bytes!("../../packaging/icons/icon.png");
+
+/// Nombre del icono en el tema `hicolor` (sin extension): el mismo que cita `Icon=`.
+const ICON_NAME: &str = "origami-patterns";
+const ICON_FILE: &str = "icons/hicolor/256x256/apps/origami-patterns.png";
 const DESKTOP_FILE: &str = "applications/origami-patterns.desktop";
 const XML_FILE: &str = "mime/packages/origami-patterns.xml";
 
@@ -35,7 +41,8 @@ const XML_FILE: &str = "mime/packages/origami-patterns.xml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileWrite {
     pub path: PathBuf,
-    pub contents: String,
+    /// Bytes: el `.desktop` y el XML son texto, el icono es un PNG.
+    pub contents: Vec<u8>,
 }
 
 /// Caracteres que obligan a citar un argumento de `Exec` (Desktop Entry Specification,
@@ -82,6 +89,7 @@ pub fn desktop_entry(exec_quoted: &str) -> String {
          Name=Origami Patterns\n\
          Comment=Editor de patrones de origami\n\
          Exec={exec_quoted} %F\n\
+         Icon={ICON_NAME}\n\
          Terminal=false\n\
          Categories=Graphics;\n\
          MimeType={};\n",
@@ -100,7 +108,7 @@ pub fn appimage_from_env(var: Option<OsString>) -> Option<PathBuf> {
 pub fn plan_registration(
     appimage: Option<&Path>,
     data_home: &Path,
-    existing: &dyn Fn(&Path) -> Option<String>,
+    existing: &dyn Fn(&Path) -> Option<Vec<u8>>,
 ) -> Vec<FileWrite> {
     let Some(appimage) = appimage.filter(|p| !p.as_os_str().is_empty()) else {
         return Vec::new();
@@ -110,14 +118,34 @@ pub fn plan_registration(
         return Vec::new();
     }
     let wanted = [
-        (data_home.join(DESKTOP_FILE), desktop_entry(&quote_exec_arg(text))),
-        (data_home.join(XML_FILE), MIME_XML.to_string()),
+        (data_home.join(DESKTOP_FILE), desktop_entry(&quote_exec_arg(text)).into_bytes()),
+        (data_home.join(XML_FILE), MIME_XML.as_bytes().to_vec()),
+        (data_home.join(ICON_FILE), ICON_PNG.to_vec()),
     ];
     wanted
         .into_iter()
-        .filter(|(path, contents)| existing(path).as_deref() != Some(contents.as_str()))
+        .filter(|(path, contents)| existing(path).as_deref() != Some(contents.as_slice()))
         .map(|(path, contents)| FileWrite { path, contents })
         .collect()
+}
+
+/// Escribe el plan de registro de `appimage` bajo `data_home`. Portable (solo `std::fs`) para
+/// poder probarla con un directorio temporal; no refresca cachés. Devuelve cuántos archivos
+/// escribió.
+pub fn register_appimage(appimage: Option<&Path>, data_home: &Path) -> Result<usize, String> {
+    let plan = plan_registration(appimage, data_home, &|p| std::fs::read(p).ok());
+    for write in &plan {
+        write_atomic(write).map_err(|e| format!("{}: {e}", write.path.display()))?;
+    }
+    Ok(plan.len())
+}
+
+/// Qué herramientas de refresco de cachés del escritorio lanzar y sobre qué directorio.
+pub fn refresh_commands(data_home: &Path) -> Vec<(&'static str, PathBuf)> {
+    vec![
+        ("update-mime-database", data_home.join("mime")),
+        ("update-desktop-database", data_home.join("applications")),
+    ]
 }
 
 /// Registra el AppImage actual (si `$APPIMAGE` lo indica) en `~/.local/share`. Devuelve
@@ -128,23 +156,28 @@ pub fn register_appimage_from_env() -> Result<usize, String> {
     let Some(data_home) = dirs::data_dir() else {
         return Err("no se pudo resolver la carpeta de datos del usuario".to_string());
     };
-    let plan =
-        plan_registration(appimage.as_deref(), &data_home, &|p| std::fs::read_to_string(p).ok());
-    if plan.is_empty() {
-        return Ok(0);
+    let written = register_appimage(appimage.as_deref(), &data_home)?;
+    if written > 0 {
+        spawn_refresh(&data_home);
     }
-    for write in &plan {
-        write_atomic(write).map_err(|e| format!("{}: {e}", write.path.display()))?;
-    }
-    // Refrescan las cachés del escritorio; si las herramientas no existen o fallan, no
-    // importa: el siguiente inicio de sesión o el propio escritorio lo resolverá.
-    refresh_database("update-mime-database", &data_home.join("mime"));
-    refresh_database("update-desktop-database", &data_home.join("applications"));
-    Ok(plan.len())
+    Ok(written)
+}
+
+/// Lanza el refresco de cachés en su propio hilo: `update-*-database` puede tardar y no debe
+/// retrasar la ventana. Si las herramientas no existen o fallan, no importa (el siguiente
+/// inicio de sesión o el propio escritorio lo resolverá); si ni el hilo se puede crear,
+/// tampoco: se ignora.
+#[cfg(target_os = "linux")]
+fn spawn_refresh(data_home: &Path) {
+    let commands = refresh_commands(data_home);
+    let _ = std::thread::Builder::new().name("xdg-refresh".into()).spawn(move || {
+        for (tool, dir) in commands {
+            refresh_database(tool, &dir);
+        }
+    });
 }
 
 /// Escribe en un archivo temporal del mismo directorio y lo renombra encima.
-#[cfg(target_os = "linux")]
 fn write_atomic(write: &FileWrite) -> std::io::Result<()> {
     let parent = write.path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -278,27 +311,32 @@ mod tests {
         PathBuf::from("/home/u/.local/share")
     }
 
-    fn sin_nada(_: &Path) -> Option<String> {
+    fn sin_nada(_: &Path) -> Option<Vec<u8>> {
         None
+    }
+
+    /// El contenido de un archivo del plan, como texto.
+    fn texto(w: &FileWrite) -> String {
+        String::from_utf8(w.contents.clone()).expect("texto UTF-8")
     }
 
     #[test]
     fn primera_ejecucion_escribe_desktop_y_xml() {
         let plan = plan_registration(Some(&appimage()), &data_home(), &sin_nada);
-        assert_eq!(plan.len(), 2, "{plan:?}");
+        assert_eq!(plan.len(), 3, "desktop, xml e icono: {plan:?}");
         let desktop = plan.iter().find(|w| w.path.ends_with("origami-patterns.desktop")).unwrap();
         let xml = plan.iter().find(|w| w.path.ends_with("origami-patterns.xml")).unwrap();
         assert_eq!(desktop.path, data_home().join("applications/origami-patterns.desktop"));
         assert_eq!(xml.path, data_home().join("mime/packages/origami-patterns.xml"));
-        assert_eq!(xml.contents, MIME_XML);
+        assert_eq!(xml.contents, MIME_XML.as_bytes());
         assert!(
-            desktop.contents.contains("Exec=\"/home/u/Apps/Origami Patterns.AppImage\" %F"),
+            texto(desktop).contains("Exec=\"/home/u/Apps/Origami Patterns.AppImage\" %F"),
             "{}",
-            desktop.contents
+            texto(desktop)
         );
     }
 
-    fn lo_ya_escrito(plan: &[FileWrite]) -> impl Fn(&Path) -> Option<String> + '_ {
+    fn lo_ya_escrito(plan: &[FileWrite]) -> impl Fn(&Path) -> Option<Vec<u8>> + '_ {
         move |p| plan.iter().find(|w| w.path == p).map(|w| w.contents.clone())
     }
 
@@ -316,7 +354,7 @@ mod tests {
         let plan = plan_registration(Some(&nueva), &data_home(), &lo_ya_escrito(&primero));
         assert_eq!(plan.len(), 1, "{plan:?}");
         assert!(plan[0].path.ends_with("origami-patterns.desktop"));
-        assert!(plan[0].contents.contains("Exec=/opt/otra/Origami.AppImage %F"));
+        assert!(texto(&plan[0]).contains("Exec=/opt/otra/Origami.AppImage %F"));
     }
 
     #[test]
@@ -324,7 +362,7 @@ mod tests {
         let primero = plan_registration(Some(&appimage()), &data_home(), &sin_nada);
         let existente = |p: &Path| {
             if p.ends_with("origami-patterns.xml") {
-                Some("viejo".to_string())
+                Some(b"viejo".to_vec())
             } else {
                 lo_ya_escrito(&primero)(p)
             }
@@ -351,6 +389,117 @@ mod tests {
             appimage_from_env(Some(OsString::from("/x/o.AppImage"))),
             Some(PathBuf::from("/x/o.AppImage"))
         );
+    }
+
+    // --- Icono del .desktop del AppImage ---------------------------------------------
+
+    #[test]
+    fn el_desktop_del_appimage_declara_un_icono_que_el_plan_instala() {
+        let plan = plan_registration(Some(&appimage()), &data_home(), &sin_nada);
+        let desktop = plan.iter().find(|w| w.path.ends_with("origami-patterns.desktop")).unwrap();
+        assert!(texto(desktop).contains("\nIcon=origami-patterns\n"), "{}", texto(desktop));
+        let icono = plan
+            .iter()
+            .find(|w| w.path == data_home().join("icons/hicolor/256x256/apps/origami-patterns.png"))
+            .expect("el plan escribe el PNG en hicolor/256x256/apps");
+        assert_eq!(&icono.contents[..8], b"\x89PNG\r\n\x1a\n");
+        assert_eq!(icono.contents, ICON_PNG);
+    }
+
+    #[test]
+    fn el_icono_instalado_es_el_de_packaging() {
+        let en_disco = std::fs::read(repo_root().join("packaging/icons/icon.png")).unwrap();
+        assert_eq!(ICON_PNG, en_disco.as_slice());
+    }
+
+    // --- E/S real del adaptador (directorio temporal, sin tocar el entorno) -----------
+
+    #[test]
+    fn registrar_escribe_los_archivos_y_la_segunda_vez_no_hace_nada() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Mis Apps").join("Origami.AppImage");
+        let home = tmp.path().join("share");
+        let escritos = register_appimage(Some(&app), &home).unwrap();
+        assert_eq!(escritos, 3);
+        let desktop = std::fs::read_to_string(home.join("applications/origami-patterns.desktop"))
+            .expect("desktop escrito");
+        assert!(desktop.contains("Exec=\""), "ruta con espacio entrecomillada: {desktop}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("mime/packages/origami-patterns.xml")).unwrap(),
+            MIME_XML
+        );
+        assert_eq!(
+            std::fs::read(home.join("icons/hicolor/256x256/apps/origami-patterns.png")).unwrap(),
+            ICON_PNG
+        );
+        // Escritura atomica: no queda ningun temporal.
+        let mut todos = Vec::new();
+        archivos(&home, &mut todos);
+        assert!(todos.iter().all(|p| !p.to_string_lossy().contains(".tmp-")), "{todos:?}");
+        // Idempotente.
+        assert_eq!(register_appimage(Some(&app), &home).unwrap(), 0);
+    }
+
+    #[test]
+    fn registrar_con_el_appimage_movido_reescribe_solo_el_desktop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("share");
+        register_appimage(Some(Path::new("/a/o.AppImage")), &home).unwrap();
+        let n = register_appimage(Some(Path::new("/b/o.AppImage")), &home).unwrap();
+        assert_eq!(n, 1);
+        let desktop = std::fs::read_to_string(home.join("applications/origami-patterns.desktop"));
+        assert!(desktop.unwrap().contains("Exec=/b/o.AppImage %F"));
+    }
+
+    #[test]
+    fn registrar_sin_appimage_no_crea_nada() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("share");
+        assert_eq!(register_appimage(None, &home).unwrap(), 0);
+        assert!(!home.exists());
+    }
+
+    #[test]
+    fn registrar_en_un_destino_imposible_devuelve_error_y_no_panica() {
+        let tmp = tempfile::tempdir().unwrap();
+        // `share` es un ARCHIVO: no se puede crear `share/applications`.
+        let home = tmp.path().join("share");
+        std::fs::write(&home, b"no soy una carpeta").unwrap();
+        let r = register_appimage(Some(Path::new("/a/o.AppImage")), &home);
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    fn archivos(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                archivos(&p, out);
+            } else {
+                out.push(p);
+            }
+        }
+    }
+
+    // --- Refresco de cachés fuera del hilo principal -----------------------------------
+
+    #[test]
+    fn el_refresco_de_caches_son_las_dos_herramientas_sobre_sus_carpetas() {
+        assert_eq!(
+            refresh_commands(&data_home()),
+            vec![
+                ("update-mime-database", data_home().join("mime")),
+                ("update-desktop-database", data_home().join("applications")),
+            ]
+        );
+    }
+
+    #[test]
+    fn el_refresco_de_caches_se_lanza_en_un_hilo() {
+        // Guarda sobre el texto: `update-*-database` puede tardar y NO debe bloquear el arranque.
+        let fuente = include_str!("linux_integration.rs");
+        let produccion = fuente.split("#[cfg(test)]").next().unwrap();
+        assert!(produccion.contains("thread::Builder"), "el refresco corre en su propio hilo");
+        assert!(produccion.contains("fn spawn_refresh"), "la decision y el hilo van separados");
     }
 
     // --- Guardas [G] -------------------------------------------------------------------
