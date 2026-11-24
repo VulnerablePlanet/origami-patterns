@@ -61,6 +61,8 @@ desktop-template = "../packaging/linux/origami-patterns.desktop"
 [package.metadata.packager.deb.files]
 "../LICENSE" = "usr/share/doc/origami-patterns/copyright"
 "../packaging/linux/origami-patterns.xml" = "usr/share/mime/packages/origami-patterns.xml"
+# Ruta estándar de Debian; el resource homónimo de arriba queda para Windows y el AppImage.
+"../packaging/generated/THIRD_PARTY_LICENSES.html" = "usr/share/doc/origami-patterns/THIRD_PARTY_LICENSES.html"
 
 [dependencies]
 engine = { path = "../engine" }

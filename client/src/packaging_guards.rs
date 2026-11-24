@@ -947,3 +947,40 @@ fn el_aviso_de_actualizacion_no_compila_en_la_web() {
         assert!(!production.contains("ehttp"), "`{file}.rs` no es el adaptador de red");
     }
 }
+
+/// Spec desktop-logging, «sin consola en release»: el subsistema `windows` solo con
+/// `debug_assertions` apagado. Pura para poder probar la variante SIN la línea.
+fn has_windows_subsystem(src: &str) -> bool {
+    src.lines().any(|l| {
+        l.trim() == r#"#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]"#
+    })
+}
+
+#[test]
+fn la_guarda_del_subsistema_detecta_la_ausencia_de_la_linea() {
+    let sin_la_linea = "fn main() {}\n// windows_subsystem = \"windows\" solo en un comentario\n";
+    assert!(!has_windows_subsystem(sin_la_linea));
+    let con_la_linea = "#![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")]\n";
+    assert!(has_windows_subsystem(con_la_linea));
+    // Sin `not(debug_assertions)` el desarrollo perdería la consola.
+    assert!(!has_windows_subsystem("#![cfg_attr(windows, windows_subsystem = \"windows\")]\n"));
+}
+
+#[test]
+fn main_conserva_el_subsistema_windows_en_release() {
+    assert!(
+        has_windows_subsystem(&read("client/src/main.rs")),
+        "main.rs perdió `#![cfg_attr(not(debug_assertions), windows_subsystem = \"windows\")]`: \
+         el .exe de release abriría una consola"
+    );
+}
+
+#[test]
+fn el_deb_instala_las_licencias_de_terceros_en_la_ruta_estandar_de_debian() {
+    assert!(
+        packager_metadata().contains(
+            r#""../packaging/generated/THIRD_PARTY_LICENSES.html" = "usr/share/doc/origami-patterns/THIRD_PARTY_LICENSES.html""#
+        ),
+        "el .deb debe llevar THIRD_PARTY_LICENSES.html en usr/share/doc/origami-patterns/"
+    );
+}
