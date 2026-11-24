@@ -11,7 +11,7 @@
 
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use bevy::log::debug;
@@ -72,10 +72,27 @@ pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
     rx
 }
 
-/// Abre la pagina de la Release. SOLO `https://`: el enlace viene de la red.
+/// Host al que apunta la consulta (`LATEST_RELEASE_URL`) y unico al que se abre un enlace.
+const RELEASE_HOST: &str = "gitlab.com";
+
+/// Si `url` es un enlace que se puede abrir: `https://` y el host EXACTO de GitLab, sin
+/// credenciales, sin puerto y sin caracteres de control o espacios. El enlace viene de la red,
+/// asi que no se fia de prefijos (`https://gitlab.com.evil.com`) ni de `userinfo`
+/// (`https://gitlab.com@evil.com`).
+pub fn is_allowed_release_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Sin `@` (userinfo) ni `:` (puerto): el host es la autoridad entera.
+    authority.eq_ignore_ascii_case(RELEASE_HOST)
+}
+
+/// Abre la pagina de la Release. SOLO `https://gitlab.com/...`: el enlace viene de la red.
 pub fn open_release_url(url: &str) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err(format!("no se abre un enlace que no es https: {url}"));
+    if !is_allowed_release_url(url) {
+        return Err(format!("no se abre un enlace que no es https://gitlab.com: {url}"));
     }
     open_in_explorer(Path::new(url))
 }
@@ -134,7 +151,9 @@ pub fn update_check_step(
             start(check, panel);
         }
         Stage::Fetching(rx) => {
-            let received = rx.lock().expect("candado de la consulta").try_recv();
+            let received = // Un candado envenenado no debe tumbar la app: el aviso es opcional y el receptor sigue
+            // siendo valido (nadie lo deja a medias), asi que se recupera su contenido.
+            rx.lock().unwrap_or_else(PoisonError::into_inner).try_recv();
             let body = match received {
                 Err(TryRecvError::Empty) => return,
                 Ok(Ok(body)) => body,
@@ -595,6 +614,56 @@ mod tests {
         for url in ["http://x/r", "file:///C:/Windows/notepad.exe", "javascript:alert(1)", ""] {
             assert!(open_release_url(url).is_err(), "{url}");
         }
+    }
+
+    #[test]
+    fn el_candado_envenenado_de_la_consulta_no_tumba_la_app() {
+        let mut m = mundo(Ok(NUEVA), None, None);
+        m.pasos(1); // sin consulta lanzada aun: se sustituye la etapa a mano
+        let (tx, rx) = mpsc::channel::<FetchOutcome>();
+        let candado = Arc::new(Mutex::new(rx));
+        let otro = Arc::clone(&candado);
+        // Un hilo que muere con el candado tomado lo envenena.
+        let _ = std::thread::spawn(move || {
+            let _guarda = otro.lock().unwrap();
+            panic!("envenenando el candado a proposito");
+        })
+        .join();
+        assert!(candado.is_poisoned());
+        tx.send(Ok(NUEVA.to_string())).unwrap();
+        m.check.stage = Stage::Fetching(Arc::try_unwrap(candado).ok().unwrap());
+        m.pasos(3); // no debe entrar en panico
+        assert_eq!(m.avisos_de_version(), 1, "y la respuesta se sigue leyendo");
+    }
+
+    #[test]
+    fn solo_se_abren_enlaces_https_de_gitlab_com() {
+        for ok in [
+            "https://gitlab.com/recyclators/origami-patterns/-/releases/v0.2.0",
+            "https://gitlab.com",
+            "https://GitLab.com/x?y=1#z",
+        ] {
+            assert!(is_allowed_release_url(ok), "{ok}");
+        }
+        for mal in [
+            "https://gitlab.com.evil.com/r",
+            "https://evilgitlab.com/r",
+            "https://x@evil.com/r",
+            "https://gitlab.com@evil.com/r",
+            "https://gitlab.com:444/r",
+            "https://gitlab.com./r",
+            "https://gitlab.com\\@evil.com/r",
+            "https://evil.com/gitlab.com",
+            "https://evil.com?u=https://gitlab.com/",
+            "http://gitlab.com/r",
+            "HTTPS://gitlab.com/r ",
+            "https://gitlab.com/r\nx",
+            "https://",
+            "",
+        ] {
+            assert!(!is_allowed_release_url(mal), "{mal:?}");
+        }
+        assert!(open_release_url("https://gitlab.com.evil.com/r").is_err());
     }
 
     #[test]
