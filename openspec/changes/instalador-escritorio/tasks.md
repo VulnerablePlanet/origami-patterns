@@ -23,7 +23,7 @@
 - [x] 1.6 RED `init_log_file_crea_carpeta_y_poda` (con `tempfile`; spec «carpeta inexistente») y `destino_no_escribible_no_es_fatal` → GREEN `init_log_file`, `file_fmt_layer`, `install_panic_hook`.
 - [x] 1.7 `client/Cargo.toml`: `[[bin]] name = "origami-patterns"` y dep nativa `tracing-subscriber`; `main.rs`: `windows_subsystem` bajo `not(debug_assertions)`, `LogPlugin{fmt_layer}` e instalación del hook solo en release nativo; fallo de log = seguir sin archivo.
 - [x] 1.8 RED/GREEN guarda: `client/index.html` NO declara `data-target-name` ni `data-bin` (spec «web intacta», D7: el atributo rompe `trunk build`; el archivo NO se toca).
-- [ ] 1.9 (PARCIAL: renombrado verificado por `cargo metadata`/`clippy`; `trunk build` [M] y los 9 jobs [CI] pendientes del usuario) Verificación del renombrado: `cargo run -p client` con consola (no `cargo build`), `trunk build` conserva `client-<hash>.js` [M], y los 9 jobs de CI siguen verdes (revisar tras el push, sin `ci.skip` si hace falta) [CI].
+- [ ] 1.9 (PARCIAL: renombrado verificado por `cargo metadata`/`clippy`; los 9 jobs [CI] VERIFICADOS: pipeline 3109322002 verde 9/9; pendiente solo `trunk build` [M]) Verificación del renombrado: `cargo run -p client` con consola (no `cargo build`), `trunk build` conserva `client-<hash>.js` [M], y los 9 jobs de CI siguen verdes (revisar tras el push, sin `ci.skip` si hace falta) [CI].
 - [x] 1.10 Cierre de lote 1.
 
 ## Lote 2: argumentos de arranque (~5 archivos, ~12 tests)
@@ -59,7 +59,7 @@
 - [x] 5.4 GREEN `packaging/nsis/installer.nsi` aplicando la tabla del diseño (INSTDIR, comando, Abrir con, desasociar, sin datos) [SPIKE].
 - [x] 5.5 RED guardas de `client/Cargo.toml` [G]: sin `appdata-paths`; `file-associations` solo `origami`; `installer-mode = "currentUser"`; versión base del encabezado NSIS = `--version` del CI.
 - [x] 5.6 GREEN `[package.metadata.packager]` (+`nsis`, `deb`: depends, `desktop-template`, `files`) según el diseño [SPIKE].
-- [ ] 5.7 Verificación de claves de `deb.files` y `desktop-template` (no ejercitadas en el spike): primera ejecución real de `cargo packager --formats deb` en Docker `ubuntu:22.04` (no es compilación local en release: justificada, una vez, con volumen de caché propio) [M].
+- [x] 5.7 (VERIFICADO 2026-11-24, ver apply-progress) Verificación de claves de `deb.files` y `desktop-template` (no ejercitadas en el spike): primera ejecución real de `cargo packager --formats deb` en Docker `ubuntu:22.04` (no es compilación local en release: justificada, una vez, con volumen de caché propio) [M].
 - [x] 5.8 Cierre de lote 5. (Pendiente 5.7 [M]: Docker no disponible al cerrar; ver apply-progress.)
 
 ## Lote 6: CI de release (~5 archivos, ~6 tests)
