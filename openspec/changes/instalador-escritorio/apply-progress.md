@@ -202,7 +202,7 @@ Se renderizo y COMPILO la plantilla con el propio `cargo packager` 0.11.8 usando
 ### Desviaciones del diseno (lote 5)
 - `Maintainer` NO se fija en la metadata: sale de `authors` (el packager rellena `authors` con los del paquete, heredados del workspace; el spike lo vio vacio porque el cliente aun no tenia `authors`). Guarda `el_maintainer_del_deb_sale_de_authors_del_workspace`.
 - `deb.files` se escribe como subtabla TOML `[package.metadata.packager.deb.files]` (una tabla inline no puede ocupar varias lineas); el mapa es el mismo.
-- `copyright = "Copyright 2026 Origami Patterns contributors. Licencia Apache-2.0"` (el diseno no fijaba el texto; propuesto por el ejecutor, cambiable).
+- `copyright = "Copyright 2026 Sergio Andres Botero Castro. Licencia Apache-2.0"` (el diseno no fijaba el texto; el ejecutor propuso «Origami Patterns contributors» y el USUARIO decidio este, commit 49ffcb2).
 - Anadido a la plantilla: `Applications\origami-patterns.exe\shell\open\command` y `FriendlyAppName` (el diseno solo pedia `SupportedTypes`; sin comando esa clave no abre nada), la restauracion condicional del predeterminado de `.origami` (la tabla del diseno la pedia; APP_UNASSOCIATE de 0.11.8 restaura SIEMPRE) y el borrado del valor `_backup`.
 - La guarda «version base del encabezado = `--version` del CI»: `.gitlab-ci.yml` aun no instala cargo-packager (lote 6). La guarda compara encabezado con la copia `installer-<ver>.nsi` y, si el CI declara `cargo install cargo-packager --version X`, exige X = base; hoy no hay nada que comparar. LOTE 6: fijar `--version 0.11.8` en `package:windows`/`package:linux` (la guarda lo vigilara sola).
 
@@ -227,3 +227,62 @@ docker run --rm -v "C:\Projects\origami-patterns-instalador:/src:ro" -v "F:\carg
 - `cargo fmt --all -- --check` OK; `cargo clippy --workspace -- -D warnings` OK; `cargo check --target wasm32-unknown-unknown -p client` OK.
 - `cargo test -p client --lib`: 1220 passed (+21 sobre 1199), 0 failed, 7 ignored. (21 guardas nuevas, 28 en `packaging_guards` en total.)
 - Pendientes: 5.7 [M]; el instalador NSIS no se ejecuto (9.1/9.2 del usuario); registro de «Abrir con» no verificado en Windows real.
+
+## Lote 6: CI de release (6.1-6.4 y 6.8 hechos; 6.5, 6.6 y 6.7 son del usuario/CI)
+
+- [x] 6.1/6.2 `client/src/update_check/{mod,version}.rs` (`cfg(not(wasm32))` en `lib.rs`): `tag_matches` (acepta SOLO `v<version>`; `TagError::{NotAReleaseTag, Mismatch}`), `workspace_version` (lee `[workspace.package]`, ignora otras secciones) y `la_etiqueta_de_ci_coincide` (no-op sin `CI_COMMIT_TAG`). std puro, sin `crate::`. VERIFICADO que el job funciona: `rustc --edition 2021 --test client/src/update_check/version.rs` compila suelto (8 tests); con `CI_COMMIT_TAG=v0.1.0` pasa y con `CI_COMMIT_TAG=v0.2.0` FALLA `la_etiqueta_de_ci_coincide` (el caso «etiqueta ≠ versión» de la spec, medido).
+- [x] 6.3 17 guardas nuevas [G] en `client/src/packaging_guards.rs` (45 en total). Lector propio de bloques de primer nivel del YAML (sin dependencia nueva: el fichero es plano; la sintaxis la validan `glab ci lint` y PyYAML fuera de los tests). Los 8 jobs se calculan por NOMBRE (`CI_JOBS_DE_PRUEBA`, todo lo que no es `release:`/`package:`), no por un número.
+- [x] 6.4 `.gitlab-ci.yml`: `stages [test, package, release]`; regla de etiqueta `vX.Y.Z` en `workflow`; plantillas `.no_en_etiqueta`, `.release`, `.release_solo_etiqueta`; los 8 jobs `extends .no_en_etiqueta`; `db:migrate` con `if $CI_COMMIT_TAG / when: never` antes de su `changes`; jobs `release:check-tag`, `release:licenses`, `package:windows`, `package:linux`, `release:publish`; `packaging/ci/upload.{ps1,sh}`.
+- [ ] 6.5 [CI] ENSAYO: pendiente (ver pasos abajo).
+- [ ] 6.6 [USUARIO] runner Windows: pendiente (7 pasos en `design.md`, sección «Registro del runner Windows»).
+- [ ] 6.7 [USUARIO] `RELEASE_TOKEN` solo si `glab` rechaza `CI_JOB_TOKEN`.
+- [x] 6.8 puertas de cierre (abajo).
+
+### TDD Cycle Evidence (lote 6)
+
+| Tarea | Test | RED (real) | GREEN | REFACTOR |
+|-------|------|------------|-------|----------|
+| 6.1/6.2 | tag_matches x4 (coincide, distinta, ajena, formato), workspace_version x3, la_etiqueta_de_ci_coincide | NO compila: 13 errores `E0425 cannot find function tag_matches/workspace_version` y `E0433 undeclared type TagError` (sin stubs `todo!()`) | 8/8 | `is_x_y_z` aparte |
+| 6.3/6.4 | 16 guardas sobre `.gitlab-ci.yml`/scripts (workflow, `.no_en_etiqueta`, `db:migrate`, jobs de release, ensayo, `tags: [windows]`, packager 0.11.8 en los dos jobs, toolchain, glab, check-tag, licencias, scripts) | FALLAN 16 de 17 sobre el repo real: `workflow:rules` sin la etiqueta, stages `["test"]` en vez de `["test","package","release"]`, `` `.no_en_etiqueta` no declara `` etc. (panics en `ci_block`/asserts) | 17/17 | guarda `crate::` ignora comentarios |
+| 6.3 (lector) | el_lector_de_bloques_separa_trabajos_y_plantillas | FALLÓ por un bug REAL del lector: cortaba la clave en el primer `:` (`job:a` → `job`); los nombres de job llevan `:` | pasa (la clave termina en `:` seguido de espacio o fin de línea) | - |
+
+Nota: `la_base_de_la_plantilla_coincide_con_la_version_del_packager_de_la_ci` (lote 5) ya NO pasa en vacío: la guarda nueva `los_dos_jobs_de_paquete_instalan_el_packager_de_la_plantilla` exige 0.11.8 en `package:windows` y `package:linux` (y que solo esos dos lo instalen), y la antigua compara ahora esas dos líneas con la base `0.11.8` de la plantilla.
+
+### Puertas de cierre del lote 6 (CARGO_TARGET_DIR en F:)
+- `cargo fmt --all -- --check` OK; `cargo clippy --workspace -- -D warnings` OK; `cargo check --target wasm32-unknown-unknown -p client` OK.
+- `cargo test -p client --lib`: 1245 passed (+25 sobre 1220: 8 de `update_check::version`, 17 guardas), 0 failed, 7 ignored.
+- YAML: `glab ci lint` «CI/CD YAML is valid!»; `POST ci/lint?dry_run=true&include_jobs=true&ref=main` (solo valida, sin pipeline): `valid: true`, sin errores ni avisos, jobs = los 9 de siempre y ningún `release:*`/`package:*`; PyYAML `safe_load` OK.
+- Scripts: `bash -n` OK; `upload.sh` y `upload.ps1` probados en un directorio temporal con paquetes falsos (filtran por versión del workspace, ignoran el de otra versión, escriben `.sha256` en formato sha256sum, no suben sin etiqueta).
+
+### Matriz de jobs por tipo de pipeline (simulada con un evaluador de `rules` sobre el YAML parseado)
+
+| Pipeline | Jobs |
+|----------|------|
+| MR | los 8 de prueba (+ `db:migrate` si cambia `db/`) |
+| `main` | igual que MR |
+| `web` / `api` | igual que MR |
+| `web` + `RELEASE_DRY_RUN=1` (rama) | los 8 de prueba (+ `db:migrate`) **y** `release:licenses`, `package:windows`, `package:linux`; NO `release:check-tag` ni `release:publish` |
+| etiqueta `vX.Y.Z` | `release:check-tag`, `release:licenses`, `package:windows`, `package:linux`, `release:publish`; NINGÚN job de prueba ni `db:migrate` |
+| etiqueta `foo`, push a rama sin MR | sin pipeline (como antes) |
+| `web` + `RELEASE_DRY_RUN=1` sobre una etiqueta | solo `release:licenses` y los dos `package:*` (nunca `check-tag` ni `publish`) |
+
+### Desviaciones del diseño (lote 6)
+- `.release_solo_etiqueta` (plantilla extra): el diseño usaba `.release` para los 5 jobs de release, pero `release:check-tag` y `release:publish` no pueden correr en el ensayo; `.release` ahora incluye la regla del ensayo y estos dos usan la plantilla estricta. Tampoco corren aunque el ensayo se lance sobre una etiqueta (`$RELEASE_DRY_RUN != "1"`).
+- `needs` de `package:*` lleva `release:check-tag` como `optional: true` (en el ensayo no existe; un `needs` normal haría fallar la creación del pipeline).
+- `cargo packager ... -p client` (workspace) y SIN `--out-dir`: los paquetes salen en `target/release/` (medido en el spike; `--out-dir` también movería la búsqueda de binarios). Los scripts de subida copian los de la versión a `dist-release/`, que es el artefacto de los jobs: contiene paquetes y `.sha256` (el ensayo lo necesita; el diseño solo listaba los `.sha256`).
+- Los scripts se invocan con `bash packaging/ci/upload.sh` y `powershell -NoProfile -ExecutionPolicy Bypass -File ...` (git en Windows no guarda el bit de ejecución; y la política de ejecución por defecto impide `./upload.ps1`).
+- `RUSTUP_TOOLCHAIN` en `package:linux` (evita que `rust-toolchain.toml` baje clippy, rustfmt y wasm); rustup-init 1.29.3 con su SHA-256 verificado (`b1c8cb14…`, medido de static.rust-lang.org); cargo-about 0.8.4; `alpine:3.21` (glab 1.50 en `community`). Guarda: toolchain de `package:linux` = `channel` de `rust-toolchain.toml`.
+- `release:publish` instala `git` además de `glab` y `curl` y pasa `-R "$CI_PROJECT_PATH"`.
+- `package:windows` abre con `$ErrorActionPreference = "Continue"` (el runner pone `Stop` y cargo escribe su progreso en stderr).
+
+### Verificaciones PENDIENTES (nada de esto se ha podido ejecutar en local)
+- `cargo about generate` con `about.toml`: nunca ejecutado (cargo-about no está instalado); si alguna dependencia exige `clarify` o tiene una licencia fuera de la lista, `release:licenses` fallará, que es lo previsto, pero habrá que ajustar la lista o añadir `clarify`.
+- Ni `package:windows` ni `package:linux` ni `release:publish` se han ejecutado. Riesgos: `CARGO_HOME` en el proyecto con el runner shell (cargo busca subcomandos en `$CARGO_HOME/bin`, pero no está verificado en Windows); `GIT_CLEAN_FLAGS` con `-e`; `glab release create` con `CI_JOB_TOKEN` (P7).
+- 5.7 [M] (`deb.files`/`desktop-template`) se verificará de paso en el primer `package:linux` real: comprobar `dpkg-deb -c` del `.deb` descargado del ensayo.
+
+### Pasos EXACTOS para el usuario
+1. **6.6** Registrar el runner Windows con los 7 pasos de `design.md` (sección «Registro del runner Windows (lo hace el usuario)»): descarga a `C:\GitLab-Runner`, runner de proyecto con etiqueta `windows` + Protected + sin untagged, `register` con `--executor shell --shell powershell`, `concurrent = 1` y `builds_dir = "C:/gr/b"`, `install` como usuario, etiquetas protegidas `v*` (solo Maintainers), `verify`.
+2. Subir la rama (`git push -o ci.skip` ya hecho) y mergear el MR. El ensayo se lanza sobre una RAMA PROTEGIDA (el runner Windows es Protected): tras el merge, `main` ya lo es; si se quiere antes, proteger temporalmente la rama.
+3. **6.5** CI/CD → Pipelines → Run pipeline, rama protegida, variable `RELEASE_DRY_RUN` = `1`. Deben salir `release:licenses`, `package:windows` y `package:linux` (además de los 8 jobs de prueba), SIN `release:check-tag` ni `release:publish`. Descargar los artefactos `dist-release/` de ambos jobs: `.exe`, `.deb`, `.AppImage` y sus `.sha256`; `dpkg-deb -c` del `.deb` (5.7) y comprobar `LICENSE` y `THIRD_PARTY_LICENSES.html` dentro de los paquetes. No se crea Release ni se sube nada al registry.
+4. **6.7** Solo si el primer `release:publish` real falla con 401/403 al crear la Release: crear la variable CI/CD `RELEASE_TOKEN` (token de proyecto, rol Maintainer, scope `api`), protegida y enmascarada.
+5. Etiqueta real (primer release): `git tag vX.Y.Z` con la versión de `[workspace.package]` y subirla; `release:check-tag` falla antes de empaquetar si no coincide.

@@ -63,14 +63,14 @@
 - [x] 5.8 Cierre de lote 5. (Pendiente 5.7 [M]: Docker no disponible al cerrar; ver apply-progress.)
 
 ## Lote 6: CI de release (~5 archivos, ~6 tests)
-- [ ] 6.1 RED `tag_matches`: coincide, `v0.2.1` vs `0.2.0`, `foo` (spec «etiqueta igual a versión») y `workspace_version` → GREEN `update_check/version.rs` (std puro, sin `crate::`).
-- [ ] 6.2 RED `la_etiqueta_de_ci_coincide` (no-op sin `CI_COMMIT_TAG`) → GREEN.
-- [ ] 6.3 RED guardas sobre `.gitlab-ci.yml` [G]: 8 jobs `extends .no_en_etiqueta`, `db:migrate` con `when: never` en etiqueta, jobs de release solo con `$CI_COMMIT_TAG` o con `$RELEASE_DRY_RUN == "1"` en un pipeline `web`, `release:check-tag` y `release:publish` NUNCA en el ensayo, `package:windows` con `tags: [windows]`.
-- [ ] 6.4 GREEN `.gitlab-ci.yml`: `workflow`, `.no_en_etiqueta`, `.release`, `release:check-tag`, `release:licenses`, `package:windows`, `package:linux`, `release:publish`; `packaging/ci/upload.{ps1,sh}`.
+- [x] 6.1 RED `tag_matches`: coincide, `v0.2.1` vs `0.2.0`, `foo` (spec «etiqueta igual a versión») y `workspace_version` → GREEN `update_check/version.rs` (std puro, sin `crate::`).
+- [x] 6.2 RED `la_etiqueta_de_ci_coincide` (no-op sin `CI_COMMIT_TAG`) → GREEN.
+- [x] 6.3 RED guardas sobre `.gitlab-ci.yml` [G]: 8 jobs `extends .no_en_etiqueta`, `db:migrate` con `when: never` en etiqueta, jobs de release solo con `$CI_COMMIT_TAG` o con `$RELEASE_DRY_RUN == "1"` en un pipeline `web`, `release:check-tag` y `release:publish` NUNCA en el ensayo, `package:windows` con `tags: [windows]`.
+- [x] 6.4 GREEN `.gitlab-ci.yml`: `workflow`, `.no_en_etiqueta`, `.release`, `release:check-tag`, `release:licenses`, `package:windows`, `package:linux`, `release:publish`; `packaging/ci/upload.{ps1,sh}`.
 - [ ] 6.5 [CI] ENSAYO (decisión del usuario, 2026-11-23: opción «dry run», NO etiquetas de prueba): solo tras 6.6, «Run pipeline» con `RELEASE_DRY_RUN=1` corre `release:licenses`, `package:windows` y `package:linux` y deja `.exe`, `.deb`, AppImage con `LICENSE` y `THIRD_PARTY_LICENSES` y los `.sha256` como ARTEFACTOS del job; `release:check-tag` y `release:publish` NO corren y no se crea ninguna Release. Ojo: el runner Windows es Protected y solo toma jobs de ramas o etiquetas protegidas, así que el ensayo se lanza sobre una rama protegida (p. ej. `staging` tras el MR) o protegiendo temporalmente la rama. La comprobación «etiqueta ≠ versión falla antes de empaquetar» queda cubierta por los tests de 6.1/6.2 y se confirma en el primer release real.
 - [ ] 6.6 **[USUARIO]** Registrar el runner Windows con los 7 pasos del diseño (descarga, runner de proyecto etiqueta `windows` + Protected + sin untagged, `register` shell powershell, `concurrent=1` y `builds_dir`, `install` como usuario, etiquetas protegidas `v*`, `verify`).
 - [ ] 6.7 **[USUARIO]** Si `glab` rechaza `CI_JOB_TOKEN`: crear la variable protegida y enmascarada `RELEASE_TOKEN` (scope `api`).
-- [ ] 6.8 Cierre de lote 6 (la compilación en release ocurre SOLO en CI).
+- [x] 6.8 Cierre de lote 6 (la compilación en release ocurre SOLO en CI).
 
 ## Lote 7: aviso de actualización (~7 archivos, ~16 tests)
 - [ ] 7.1 RED `is_newer`: más nueva, igual/anterior, inválida, prerrelease, prefijo `v` (spec «comparación»); GREEN `Version`, `parse`, `is_newer` (ampliando `version.rs`).
