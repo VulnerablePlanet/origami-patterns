@@ -8,13 +8,15 @@ Modo: openspec, STRICT TDD (`cargo test -p client --lib`). Lote 1 (tareas 0.x/1.
 |---|---|---|
 | 0.1, 0.2, 0.5, 0.6, 0.7 | hecho | decisiones del usuario, vease tasks.md |
 | 1.1 a 1.5 | hecho (orquestador) | gitleaks 0 hallazgos; push a `github` con SHAs iguales |
-| 1.6 | [U] pendiente del usuario | rama por defecto sigue siendo `main` |
+| 1.6 | hecho (usuario) | rama por defecto = `feat/migracion-github` |
 | 1.7 | hecho | lector `wf_top`/`wf_jobs` |
 | 1.8 | hecho | 11 guardas + 11 mutaciones |
 | 1.9 | hecho | `.github/workflows/ci.yml`, SHAs resueltos con `gh api` |
 | 1.10 | hecho | guarda de paridad + mutacion de 8 comandos |
 | 1.11 | hecho | 6 puertas verdes; commit y push a ambos remotos |
-| 1.12 a 1.14 | NO iniciadas | la rama por defecto no es `feat/migracion-github` (condicion del orquestador) |
+| 1.12 | hecho | `45716594792` (fria) y `45718671453` (tibia): 9/9 verdes |
+| 1.13 | hecho | medidas en `design.md` |
+| 1.14 | hecho | `45719840418` (db-migrate rojo con SQL roto) y `45719950838` (cancelacion) |
 
 ## TDD Cycle Evidence
 
@@ -42,3 +44,14 @@ Nota de orden: el `ci.yml` se escribio antes de ejecutar el rojo de las guardas;
 - "Los 3 jobs de Bevy" (liberar disco): `lint-clippy-client`, `client-test`, `client-wasm-build`; `figure-worker-wasm-build` no libera (no tiene Bevy). La tabla D4 dice "Ídem" en la fila de figure-worker; se siguio D6.
 - Extra no pedido: guarda `ci_declara_postgres_...` (services/container/ON_ERROR_STOP) por la spec «PostgreSQL de servicio».
 - `ci.yml` validado como YAML con PyYAML; sin actionlint disponible. La validacion real es 1.12.
+
+## Ejecuciones de Actions (continuacion del lote 1)
+
+| id | rama | resultado | minutos facturados |
+|---|---|---|---|
+| 45716594792 | feat/migracion-github | success 9/9 | 58 (0,35 USD) |
+| 45718671453 | feat/migracion-github | success 9/9 | 31 (0,19 USD) |
+| 45719840418 | prueba/sql-roto (borrada) | cancelled; `db-migrate` failure | parcial |
+| 45719950838 | prueba/sql-roto | cancelled a mano | ~0 |
+
+4 ejecuciones en total (limite del orquestador); sin cambios de codigo, sin reintentos. Rama desechable creada y borrada solo en `github`.

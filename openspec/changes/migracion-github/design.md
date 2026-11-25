@@ -253,3 +253,27 @@ Para minimizar: D3 (solo dispatch), `rerun --failed`, `timeout-minutes`, borrar 
 ## Fuentes
 
 Facturación de Actions (12 USD, tarifas, 500 MB, 10 GB): https://docs.github.com/en/billing/concepts/product-billing/github-actions · Runners hospedados (2/8/14 privado): https://docs.github.com/en/actions/reference/runners/github-hosted-runners · Eventos (`workflow_dispatch` en rama por defecto, forks): https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows · Sintaxis (filtro `v[12].[0-9]+.[0-9]+`, servicios por etiqueta o `localhost`): https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax · Versiones de la API: https://docs.github.com/en/rest/about-the-rest-api/api-versions y https://docs.github.com/en/rest/about-the-rest-api/breaking-changes · El resto, en `exploration.md` §13.
+
+## Medidas del lote 1 (tarea 1.13, ejecuciones reales de `ci.yml`)
+
+Ejecuciones de `workflow_dispatch` sobre `feat/migracion-github`: #1 `45716594792` (fría, 9/9 verde) y #2 `45718671453` (tibia, 9/9 verde). Runner `ubuntu-24.04`, repositorio privado.
+
+| Job | #1 fría (min) | #2 tibia (min) |
+|---|---|---|
+| engine-test | 15,2 | 7,8 |
+| client-test | 15,0 | 8,1 |
+| client-wasm-build | 10,2 | 3,8 |
+| lint-clippy-client | 4,4 | 3,0 |
+| persistence-test | 3,2 | 1,7 |
+| lint-clippy | 2,1 | 0,8 |
+| figure-worker-wasm-build | 1,8 | 1,2 |
+| db-migrate | 0,4 | 0,4 |
+| lint-fmt | 0,2 | 0,4 |
+| **Facturado** (redondeo hacia arriba por job) | **58 min** | **31 min** |
+| **Coste estimado a 0,006 USD/min Linux** | **0,35 USD** | **0,19 USD** |
+
+Duración de pared: #1 unos 15 min (la fija `engine-test`/`client-test`), #2 unos 10 min.
+
+- **Disco** (`df -h /`, jobs de Bevy): antes de liberar 72 G de tamaño, 60 G usados, **13 G libres**; después de borrar android/dotnet/ghc, **33-34 G libres**. Liberar tarda 1-2 min por job. `target/` (`du -sh`, #1): engine-test 1,2 G, lint-clippy 542 M, lint-clippy-client 1,1 G, client-test **9,5 G**, client-wasm-build 4,4 G, figure-worker 618 M, persistence-test 1,3 G. Quedan > 20 G libres tras compilar: **NO** se aplica `CARGO_PROFILE_DEV_DEBUG=line-tables-only`.
+- **Caché** (`gh cache list`, tras #1 y #2): 7 cachés, **3,22 GB** en total (client-test 922 MB, client-wasm-build 812 MB, lint-clippy-client 401 MB, engine-test 330 MB, persistence-test 329 MB, lint-clippy 256 MB, figure-worker 248 MB). Muy por debajo del tope de 10 GB: no se quita la de `figure-worker-wasm-build`. La #2 restauró todas (`Cache hit`).
+- **Escenarios (1.14)**, en una rama desechable `prueba/sql-roto` (borrada después) con `SELEC esto no es sql;` añadido a `db/seed.sql`: `db-migrate` FALLÓ en el paso `psql -v ON_ERROR_STOP=1 -f db/seed.sql` (ejecución `45719840418`). Un segundo `workflow_dispatch` sobre la misma rama (`45719950838`) dejó la primera en `cancelled` (los 7 jobs en curso `cancelled`; `lint-fmt` ya había terminado): `concurrency` con `cancel-in-progress: true` funciona. La segunda se canceló a mano para no gastar minutos.
