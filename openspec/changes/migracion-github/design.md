@@ -1,0 +1,240 @@
+# Design: migración del proyecto de GitLab a GitHub
+
+Cambio `migracion-github` · fase `sdd-design` · 2026-11-25 · base: `proposal.md` (actualizada con las decisiones del usuario del 2026-11-25), `exploration.md` y las specs `ci-pipeline`, `release-pipeline`, `repo-hosting` y `update-notice`.
+
+Convención: **[V]** verificado en una fuente (lista al final); **[M]** medido o leído en este repo o con `gh`; **[?]** se mide en el lote indicado.
+
+## Enfoque técnico
+
+El historial viaja TAL CUAL (decisión 2: sin reescritura, SHAs intactos), así que la migración ya no es un acontecimiento único sino una **sincronización**: GitHub (`VulnerablePlanet/origami-patterns`, privado hoy [M]) recibe nuestras ramas por `git push` mientras GitLab sigue siendo el remoto de trabajo, y el corte se reduce a cambiar `origin`. El CI se porta con **paridad de comandos** (decisión 5) a dos workflows: `ci.yml` (9 jobs de verificación) y `release.yml` (5 de release). La app solo cambia el origen del aviso (`driver.rs`, `feed.rs`). No toca código WASM: `update_check` es `cfg(not(wasm32))` y el resto de crates no cambia.
+
+## Lotes reordenados
+
+| Lote | Contenido | Dónde | Salida |
+|---|---|---|---|
+| 1 | gitleaks local de toda la historia (aviso temprano, ver D2); remoto `github`; force-push de `main` (con confirmación del usuario en ese momento), push de `staging` y `feat/migracion-github`; `ci.yml`; guardas de `ci.yml` | Destino privado (vía C) | `ci.yml` verde 2 veces; tabla `df -h` / `du -sh target` / tamaño de caché / minutos por job |
+| 2 | `release.yml`, `upload.*` sin registro, guardas de release; borrar las guardas de `.gitlab-ci.yml` | Ídem | Ensayo: `.exe`, `.deb`, AppImage y `.sha256` como artefactos; `publish` omitido |
+| 3 | App (`driver.rs`, `feed.rs`, tests), `Cargo.toml`, docs, ADR-0015, `openspec/config.yaml`, tareas 6.5-6.7 | Rama; MR a `staging` en GitLab | `cargo test -p client` verde en GitLab Y en `ci.yml` |
+| 4 | **Corte** (decisión 4): congelar la otra sesión → último push de todas las ramas vivas y etiquetas `abandonado/*` → `set-url` de `origin` → PR en GitHub que borra `.gitlab-ci.yml` → archivar GitLab → baja del runner 57044373 → rulesets → gitleaks final → el usuario lo hace público | GitHub | Ramas en GitHub, CI verde en `staging`, 0 refs `refs/merge-requests/*` |
+| 5 | `v0.1.0` | GitHub público | `releases/latest` la devuelve y el aviso la ve |
+
+## Decisiones de arquitectura
+
+### D1 — Sincronización hasta el corte: push manual a un segundo remoto
+
+| Opción | Tradeoff | Decisión |
+|---|---|---|
+| **Push manual a `github`** | Cada push es deliberado: controla los minutos en privado; ningún token en GitLab; SHAs iguales, así que el push final del corte es fast-forward | **Elegida** |
+| Espejo push GitLab→GitHub (Free) | Automático, pero guarda en GitLab un token con `contents`+`workflows`, empuja en cada push (gasta minutos si el workflow está en `main`/`staging`) y por defecto sobrescribe refs divergentes [V]; el force-push inicial del commit `LICENSE` se pelearía con él | Descartada |
+
+Los 6 worktrees comparten un solo `.git` [M, `git worktree list`]: `git remote add github …` se ve en todos y no cambia `origin`; en el corte, UN `git remote set-url origin https://github.com/VulnerablePlanet/origami-patterns.git` cambia todos. No se usa `git remote rename` (reescribe `branch.*.remote` y dejaría ramas siguiendo a `gitlab`). Tras el `set-url`: `git remote remove github`, `git remote add gitlab <url>` (solo lectura) y `git fetch --prune origin`.
+
+### D2 — gitleaks en dos puntos
+
+Sin reescritura, gitleaks ya no depende del corte. Se corre **en local al empezar el lote 1** (versión fijada, `--log-opts=--all`, `--redact`): si encontrara un secreto que obligue a reescribir, el plan entero cambiaría, y es mejor saberlo antes del primer push (aunque el destino sea privado, es un tercero). El gate que decide la visibilidad sigue en el lote 4 (decisión 4), sobre todas las refs empujadas, y lo revisa el usuario (tarea 0.2 de `instalador-escritorio`).
+
+### D3 — Disparo en privado: `workflow_dispatch` con rama por defecto temporal
+
+`workflow_dispatch` exige que el workflow exista en la rama por defecto [V]; `push` solo dispara en `main`/`staging`, que no tienen `.github/` hasta el lote 3.
+
+| Opción | Tradeoff | Decisión |
+|---|---|---|
+| **El usuario pone `feat/migracion-github` como rama por defecto del destino durante los lotes 1-2** (`gh repo edit --default-branch`) y lo devuelve a `main` al acabar | Ninguna ejecución accidental: solo corre lo que se lanza con `gh workflow run ci.yml --ref feat/migracion-github`; permite el ensayo de `release.yml`; cambio de un ajuste reversible en segundos, en un repo sin consumidores | **Elegida** |
+| PR borrador `feat/migracion-github` → `staging` en el destino | `pull_request` usa el workflow del merge commit, sin tocar ajustes; pero cada push gasta un CI entero y no sirve para `release.yml` | Alternativa si el usuario no quiere tocar el ajuste |
+
+Repetir solo lo que falló: `gh run rerun <id> --failed`.
+
+### D4 — `ci.yml`: mapeo job → job
+
+| GitLab | GitHub (`runs-on: ubuntu-24.04`) | Diferencias con causa |
+|---|---|---|
+| `engine:test` | `engine-test` | Ninguna en el comando (`--profile ci`) |
+| `lint:fmt` | `lint-fmt` | Sin caché |
+| `lint:clippy` | `lint-clippy` | — |
+| `lint:clippy-client` | `lint-clippy-client` | `sudo apt-get install` de `libwayland-dev libxkbcommon-dev libudev-dev` (la imagen no los trae [V]); libera disco |
+| `client:test` | `client-test` | Ídem |
+| `client:wasm-build` | `client-wasm-build` | Sin `rustup target add` (lo da `rust-toolchain.toml`); libera disco |
+| `figure-worker:wasm-build` | `figure-worker-wasm-build` | Ídem |
+| `persistence:test` | `persistence-test` | `services.postgres` con `ports: 5432:5432` y `--health-cmd pg_isready`; `DATABASE_URL` pasa de `@postgres` a `@localhost` (job en el host [V]) |
+| `db:migrate` | `db-migrate` con `container: postgres:16` + `services.postgres` | Paridad EXACTA: en contenedor el servicio se llama por su etiqueta [V], `PGHOST: postgres` y los 3 `psql` iguales. Corre SIEMPRE (sin `changes:`): cuesta segundos y el filtro de rutas no tiene equivalente por job |
+
+Común: `on: pull_request` (a `main`/`staging`), `push` a `main`/`staging`, `workflow_dispatch`; nunca `pull_request_target`; sin etiquetas (sustituye a `.no_en_etiqueta`). `concurrency: {group: ci-${{ github.ref }}, cancel-in-progress: true}` (= `interruptible`). `permissions: contents: read`. `timeout-minutes` por job (30 motor/lint, 60 cliente) como tope de gasto. Acciones por SHA de 40 caracteres con la versión en comentario; los SHAs se resuelven en `sdd-apply` con `gh api repos/<accion>/git/ref/tags/<v>`, no se inventan aquí.
+
+### D5 — Toolchain: `rust-toolchain.toml` como única fuente
+
+En el host, `rustup toolchain install` (sin argumentos, lee el archivo) como primer paso: instala 1.97.1 con `rustfmt`, `clippy` y el target wasm, y separa su tiempo del de compilar. Descartado `dtolnay/rust-toolchain`: duplica la versión y añade una acción de terceros. Desaparece la duplicación «imagen `rust:1.97.1` = `channel`»; solo `package-linux` repite la versión (`rustup-init` y `RUSTUP_TOOLCHAIN`), y la vigila su guarda.
+
+### D6 — Disco y caché
+
+| Medida | Dónde | Por qué |
+|---|---|---|
+| `CARGO_INCREMENTAL=0` (env global) | Todos | Sin efecto en lo verificado; `incremental/` de Bevy no sirve en CI |
+| Liberar disco (`sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup`) con `df -h /` antes y después | Los 3 jobs de Bevy | 14 GB de SSD también en privado [V]; tres comandos, no una acción de terceros |
+| `du -sh target` al final (`if: always()`) | Jobs Rust | Es la medida del lote 1 |
+| `Swatinem/rust-cache` con `key: <job>` y `save-if: ${{ github.ref == 'refs/heads/main' \|\| github.ref == 'refs/heads/staging' \|\| github.event_name == 'workflow_dispatch' }}` | Jobs Rust de `ci.yml` | Los PR restauran de su rama base y no guardan (no llenan los 10 GB); el disparo manual guarda para poder medir en el lote 1 |
+| `release.yml` NO cachea `target/`; solo `~/.cargo/bin` (cargo-about, cargo-packager) con `actions/cache` y clave por versión | Release | Corre en etiquetas y ensayos: guardar varios GB de `target/` release desplazaría la caché del CI |
+| `CARGO_PROFILE_DEV_DEBUG=line-tables-only` | **Solo si** el lote 1 mide < 3 GB libres en un job | No cambia ningún comando, aserción ni resultado (solo quita variables locales de las trazas), pero sí cambia el perfil: se aplica únicamente si hace falta y se documenta con la medida |
+
+Tope de caché: 7 cachés de dependencias; si la suma supera 10 GB [?, lote 1], se quita primero la de `figure-worker-wasm-build` (sin Bevy) y después se comparte nada (los `target/` son incompatibles, como ya advierte `.gitlab-ci.yml`).
+
+### D7 — `release.yml`
+
+```
+on:
+  push: { tags: ['v[0-9]+.[0-9]+.[0-9]+'] }   # filtro exacto [V]; corrige la exploración
+  workflow_dispatch: { inputs: { dry_run: { type: boolean, default: true } } }
+permissions: { contents: read }
+concurrency: { group: release-${{ github.ref }}, cancel-in-progress: false }
+```
+
+| Job | Runner | Puntos clave |
+|---|---|---|
+| `check-tag` | `ubuntu-24.04` | `if: github.event_name == 'push' && github.ref_type == 'tag'`; `env: CI_COMMIT_TAG: ${{ github.ref_name }}` y el mismo `rustc --test version.rs` (D10 de ADR-0014 intacto) |
+| `licenses` | `ubuntu-24.04` | `cargo install cargo-about --locked --version 0.8.4`; `actions/upload-artifact` de `packaging/generated/`, `retention-days: 7` |
+| `package-windows` | `windows-2022` | `shell: powershell` (5.1, conserva `$ErrorActionPreference = "Continue"`); mismos 4 comandos (D9); cargo-packager 0.11.8 descarga su NSIS 3.09 con SHA-1 [V]; plantilla `packaging/nsis/installer.nsi` sin cambios |
+| `package-linux` | `ubuntu-24.04` + `container: ubuntu:22.04` | Primer paso `apt-get install … git` y DESPUÉS `actions/checkout` (clon real, no la descarga REST); rustup-init 1.29.3 con SHA-256; `$HOME/.cargo/bin` a `$GITHUB_PATH`; `APPIMAGE_EXTRACT_AND_RUN=1` |
+| `publish` | `ubuntu-24.04` | ÚNICO con `permissions: contents: write`; mismo `if` que `check-tag`; sin checkout; `GH_TOKEN: ${{ github.token }}`, `GH_REPO: ${{ github.repository }}` |
+
+Equivalente de `needs: optional` (en el ensayo `check-tag` se omite y GitHub omitiría también a sus dependientes): en los dos `package-*`, `if: ${{ !cancelled() && needs.licenses.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.check-tag.result) }}`.
+
+**El ensayo nunca publica, por construcción**: `publish` exige `push` de etiqueta, así que ningún `workflow_dispatch` publica, valga lo que valga `dry_run`. La spec pide la entrada `dry_run`; se conserva por la spec, pero la puerta real es el evento (ver Preguntas abiertas).
+
+Publicación idempotente (un reintento con `gh run rerun --failed` no duplica):
+
+```
+gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --title "Origami Patterns $TAG" --notes-file notes.md
+gh release upload "$TAG" dist-release/* --clobber     # paquetes, .sha256 y SHA256SUMS
+gh release edit "$TAG" --draft=false --latest
+```
+
+`releases/latest` excluye borradores [V]: el aviso nunca ve una Release a medio subir.
+
+### D8 — Guardas de `packaging_guards.rs`
+
+Lector nuevo, plano como el actual (sin dependencia YAML; la sintaxis la valida GitHub al disparar y, en local, `actionlint` opcional): `wf_top(yaml, clave)` trocea por claves de columna 0 (`on`, `permissions`, `concurrency`, `env`, `jobs`) y `wf_jobs(yaml)` por claves de 2 espacios bajo `jobs:`. Se prueba con fixtures en línea, como `el_lector_de_bloques_separa_trabajos_y_plantillas`.
+
+| Grupo | Guardas | Destino |
+|---|---|---|
+| Invariantes del producto | packager = base de la plantilla NSIS (exactamente 2 instalaciones, en `package-windows` y `package-linux`); `package-linux` fija toolchain, `sha256sum -c`, deps, `--formats deb,appimage`, `APPIMAGE_EXTRACT_AND_RUN`; `check-tag` compila `version.rs` suelto y este es std puro; licencias donde el empaquetado las lee | **Sobreviven**, leyendo `release.yml` |
+| Seguridad del workflow (nuevas) | Cada `uses:` con `@` + 40 hex; ningún `pull_request_target` ni `self-hosted`; `permissions` de nivel superior `contents: read` en los dos; `contents: write` solo en `publish`; `publish` y `check-tag` exigen `push` + etiqueta; `package-linux` usa `container: ubuntu:22.04` y ningún `runs-on: ubuntu-22.04` ni `*-latest` | **Nuevas** |
+| Forma del CI | Los 9 jobs de `ci.yml` existen; `engine-test` con `--profile ci`; `ci.yml` sin `tags`; `release.yml` con exactamente los 5 jobs (ningún job de prueba: sustituye a «el ensayo solo empaqueta»); `cancel-in-progress` true/false | **Reescritas** |
+| Scripts | `upload.*`: SHA-256, `.sha256`, `dist-release/`, y ahora que NO suben nada (sin `curl`, `JOB-TOKEN` ni `CI_API_V4_URL`) | **Reescrita** |
+| Propias de GitLab | `stages`, `workflow:rules`, `.no_en_etiqueta`, `extends`/`rules`, `db:migrate` con `changes:`, `tags: [windows]`, `glab`/`RELEASE_TOKEN`/`release-cli`, `ci_blocks`/`ci_extends`/`CI_RESERVED` | **Se eliminan** en el lote 2: describen un mecanismo, no un invariante, y su sustituto es estructural |
+| Coherencia del repo | `repository` de `Cargo.toml` = `https://github.com/` + `RELEASE_REPO` de `driver.rs` | **Nueva** (lote 3) |
+
+Cada guarda nueva se prueba por mutación (patrón de la memoria «Puerta de lint en el CI»).
+
+### D9 — Ajustes del repo (seguridad para el paso a público)
+
+`Workflow permissions: Restricted` (lectura); «Require approval for all external contributors»; `sha_pinning_required: true` (existe en la API de permisos de Actions [M]); forks sin secretos y con `GITHUB_TOKEN` de solo lectura [V]; ningún secreto en `ci.yml`; secret scanning y push protection al hacerlo público; `dependabot.yml` para `github-actions` (actualiza los SHAs con PRs) como opcional del lote 4. **Precondición**: el usuario NO debe activar «Block command line pushes that expose my email»: con el email en el historial (decisión 2) rechazaría el push.
+
+## Flujos
+
+Transición y corte:
+
+```
+dev ──push──> GitLab (origin, CI GitLab) ──(manual, lotes 1-3)──> git push github ──> GitHub privado
+                                                           gh workflow run ──> ci.yml / release.yml (dispatch)
+Lote 4: congelar ─> push ramas+tags ─> set-url origin ─> PR borra .gitlab-ci.yml ─> archivar GitLab
+        ─> baja runner ─> rulesets ─> gitleaks ─> [usuario] público
+```
+
+Release:
+
+```
+git push vX.Y.Z ─> check-tag ┐
+                  licenses ──┼─> package-windows ─┐
+                             └─> package-linux ───┴─> publish: create --draft ─> upload ─> edit --draft=false
+workflow_dispatch: check-tag y publish omitidos; los paquetes quedan como artefactos
+```
+
+Aviso: arranque → `GET api.github.com/repos/VulnerablePlanet/origami-patterns/releases/latest` → `response_body` (no 2xx, incluidos 403/429 = silencio) → `parse_latest_release` (rechaza `draft`/`prerelease`) → `decide` → toast → «Ver la versión» → `is_allowed_release_url` → navegador.
+
+## App: interfaces y cambios
+
+```rust
+// driver.rs
+pub const RELEASE_REPO: &str = "VulnerablePlanet/origami-patterns";
+pub const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/VulnerablePlanet/origami-patterns/releases/latest";
+const RELEASE_HOST: &str = "github.com";
+pub const GITHUB_API_VERSION: &str = "2026-03-10";
+/// Petición pura (testeable): Accept vnd.github+json, X-GitHub-Api-Version, User-Agent.
+pub fn release_request(url: &str) -> ehttp::Request;
+```
+
+- `is_allowed_release_url`: host exacto `github.com` (sin userinfo ni puerto, como hoy) Y ruta que empieza por `/VulnerablePlanet/origami-patterns/releases/tag/` seguida solo de `[A-Za-z0-9._+-]` y sin `..` (un `..` o `%2e` lo normaliza el navegador y saldría del repo).
+- `X-GitHub-Api-Version: 2026-03-10`, no `2022-11-28`: esta pierde soporte el 10-mar-2028 [V] y quedaría grabada en binarios ya instalados; la nueva no cambia nada del endpoint de releases [V]. Cuando una versión deje de valer, la API contesta error y eso ya es silencio.
+- `feed.rs`: lee `tag_name` y `html_url`; `FeedError::Upcoming` se sustituye por `Draft` y `Prerelease` (solo `Some(true)` rechaza, como hoy con `upcoming_release`). Fixture `GITHUB_LATEST` construido de la documentación (el repo es privado).
+- Los 403/429 por límite (60/h anónima [V]) ya son `Err` en `response_body`; se añade un test explícito.
+
+## Cambios de archivos
+
+| Archivo | Acción | Lote |
+|---|---|---|
+| `.github/workflows/ci.yml` | Crear | 1 |
+| `.github/workflows/release.yml` | Crear | 2 |
+| `client/src/packaging_guards.rs` | Modificar (D8) | 1-3 |
+| `packaging/ci/upload.sh`, `upload.ps1` | Modificar: fuera el bloque del registry | 2 |
+| `client/src/update_check/{driver,feed}.rs` | Modificar | 3 |
+| `client/src/projects_ui/{paint,tests_actualizacion}.rs` | `gitlab.example` → `github.example` | 3 |
+| `Cargo.toml` | `repository` → GitHub; `authors` sin cambios (decisión 2) | 3 |
+| `client/Cargo.toml` | `homepage = "https://github.com/VulnerablePlanet/origami-patterns"` en `[package.metadata.packager]`: el packager no lo toma de Cargo y lo escribe como `Homepage:` del `.deb` [M, código de 0.11.8] | 3 |
+| `README.md`, `client/README.md`, `db/README.md`, `rust-toolchain.toml` (comentario), `openspec/config.yaml` | Modificar | 3 |
+| `docs/adr/0015-ci-y-releases-en-github.md` | Crear: supera D12, la etapa 1 de la tabla, la mención a `.gitlab-ci.yml` de D10 y de la plantilla NSIS; D11 pasa a contenedor sobre `ubuntu-24.04`; D9 se mantiene | 3 |
+| `docs/adr/0014-…` | Una línea «Superado en parte por ADR-0015» | 3 |
+| `openspec/changes/instalador-escritorio/tasks.md` | 6.5, 6.6, 6.7 → «sustituida por migracion-github» | 3 |
+| `.gitlab-ci.yml` | Borrar (PR en GitHub) | 4 |
+
+## Estrategia de pruebas
+
+| Capa | Qué | Cómo |
+|---|---|---|
+| Unidad (TDD) | `release_request` (cabeceras), `is_allowed_release_url` (~20 hostiles + ruta de otro repo, `..`, `%2e`, `gist.github.com`, `objects.githubusercontent.com`), `parse_latest_release` (GitHub, borrador, prerelease, `{"message":"Not Found"}`, límite), `response_body(403/429)` | `cargo test -p client update_check` |
+| Guardas | Lector `wf_*` con fixtures; cada guarda nueva por mutación | `cargo test -p client packaging_guards` |
+| Integración CI | `ci.yml` real | 2 ejecuciones verdes por dispatch |
+| E2E release | Ensayo y `v0.1.0` | Artefactos del ensayo; `releases/latest` en el lote 5 |
+
+## Minutos en privado (GitHub Free)
+
+Fuente [V]: la cuota ya no es de minutos sino **12 USD/mes de cómputo** para repos privados; Linux 2 núcleos 0,006 USD/min, Windows 2 núcleos 0,010 USD/min (≈ 2 000 min Linux o 1 200 Windows; el «multiplicador» de Windows es 1,67×). Los runners privados son de **2 CPU / 8 GB / 14 GB** (los públicos, 4 / 16 / 14) [V]: todo irá ~1,5-2× más lento que en público. Artefactos: 500 MB (en GB-hora, compartidos con Packages); caché: 10 GB aparte. Sin método de pago, al agotarse se BLOQUEA (no se cobra). Público: gratis.
+
+| Lote | Estimación [?] | Coste |
+|---|---|---|
+| 1 | 1 frío (~90 min) + ~4 tibios (~45 min), con reintentos solo de lo fallido | ~270 min Linux ≈ 1,6 USD |
+| 2 | ~3 ensayos × (~55 min Linux + ~60 min Windows) | ≈ 2,8 USD |
+| 3 | ~3 ejecuciones tibias | ≈ 0,8 USD |
+| **Total** | | **≈ 5-6 USD de 12** |
+
+Para minimizar: D3 (solo dispatch), `rerun --failed`, `timeout-minutes`, borrar los artefactos del ensayo tras descargarlos, y una alerta de presupuesto al 90 %. Si se agota: adelantar gitleaks y el paso a público (vía B).
+
+## Migración y rollback
+
+| Lote | Rollback |
+|---|---|
+| 1-2 | Borrar ramas/runs en el destino o revertir commits; GitLab intacto. Devolver la rama por defecto a `main` |
+| 3 | Revert en la rama; con el destino privado la nueva URL da 404 = silencio, igual que hoy |
+| 4 | Hasta archivar GitLab: `git remote set-url origin <gitlab>`; los SHAs son iguales, no hay nada que reconciliar. Público no tiene rollback práctico (forks, cachés): de ahí gitleaks antes |
+| 5 | Borrar Release y etiqueta |
+
+## Riesgos
+
+| Riesgo | Mitigación |
+|---|---|
+| Disco de 14 GB en Bevy | D6; medir en el lote 1 |
+| Cuota privada agotada | D3, estimación ≈ 50 %; plan B: público antes |
+| Rulesets no aplicables en privado con Free [?: la doc no lo dice; la API de lectura responde] | Crearlos antes; si no se aplican, crearlos o verificarlos justo DESPUÉS de hacerlo público |
+| «Block command line pushes» activado | Precondición D9 |
+| `ubuntu:22.04` sin `node` compatible para las acciones [?] | Glibc 2.35 basta para el Node de las acciones; se ve en el primer ensayo |
+| Plugin ApplicationID de NSIS sin hash [V] | Riesgo conocido, igual que en GitLab |
+| Guardas que dejan el release sin vigilar | D8 por mutación |
+
+## Preguntas abiertas
+
+- [ ] Spec `release-pipeline` exige la entrada `dry_run`; el diseño propone quitarla (el evento basta y una entrada `false` que no publica confunde). Si se conserva, no habilita publicar.
+- [ ] ¿El usuario acepta cambiar temporalmente la rama por defecto del destino (D3) o prefiere el PR borrador?
+- [ ] Orden «rulesets → gitleaks → público»: si Free privado no aplica rulesets, pasan a justo después del cambio de visibilidad.
+
+## Fuentes
+
+Facturación de Actions (12 USD, tarifas, 500 MB, 10 GB): https://docs.github.com/en/billing/concepts/product-billing/github-actions · Runners hospedados (2/8/14 privado): https://docs.github.com/en/actions/reference/runners/github-hosted-runners · Eventos (`workflow_dispatch` en rama por defecto, forks): https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows · Sintaxis (filtro `v[12].[0-9]+.[0-9]+`, servicios por etiqueta o `localhost`): https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax · Versiones de la API: https://docs.github.com/en/rest/about-the-rest-api/api-versions y https://docs.github.com/en/rest/about-the-rest-api/breaking-changes · El resto, en `exploration.md` §13.

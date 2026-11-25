@@ -1,25 +1,28 @@
 # Propuesta: migración del proyecto de GitLab a GitHub
 
-Cambio `migracion-github` · fase `sdd-propose` · 2026-11-25 · base: `exploration.md` (mismo directorio).
+Cambio `migracion-github` · fase `sdd-propose` · 2026-11-25 (actualizada el mismo día con las decisiones del usuario; ver la última tabla) · base: `exploration.md` (mismo directorio) · diseño: `design.md`.
 
 ## Intención
 
-GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlanet/origami-patterns`**; GitLab (`recyclators/origami-patterns`) queda archivado como registro de MRs y SHAs originales. Motivos: runners hospedados gratis en Windows y Linux (adiós al runner del PC del usuario y a la cuota de 400 min/mes) y base para `actualizacion-automatica`, que va DESPUÉS.
+GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlanet/origami-patterns`**; GitLab (`recyclators/origami-patterns`) queda archivado como registro de los MRs. Motivos: runners hospedados gratis en Windows y Linux (adiós al runner del PC del usuario y a la cuota de 400 min/mes) y base para `actualizacion-automatica`, que va DESPUÉS.
 
-**Hecho que condiciona todo** (medido con `gh`, 2026-11-25): el repo destino YA es **público**, rama por defecto `main`, un commit «Initial commit» con solo `LICENSE`. Todo push es público al instante: el email y gitleaks se resuelven ANTES del primer push. El agente nunca cambia la visibilidad.
+**Hecho que condiciona todo** (medido con `gh`, 2026-11-25): el usuario pasó el repo destino a **privado**; rama por defecto `main`, un commit «Initial commit» con solo `LICENSE`. Mientras sea privado sirve de banco de pruebas de los lotes 1-2 (vía C). Se hará público al final del corte, tras gitleaks, y la visibilidad la cambia SOLO el usuario.
+
+**El historial viaja intacto**: el usuario decidió que `authors` lleve su nombre y su email personal (ya está así en `Cargo.toml`) y acepta que ese email sea público. Por tanto NO hay reescritura: sin `git filter-repo`, SHAs iguales en GitLab y GitHub, sin `commit-map` y sin rebase de la otra sesión.
 
 ## Alcance
 
 ### Dentro
-- `.github/workflows/ci.yml` (9 jobs, paridad exacta con `.gitlab-ci.yml`) y `release.yml` (`check-tag`, `licenses`, `package-windows`, `package-linux` en `container: ubuntu:22.04`, `publish` con `gh release create`, ensayo `workflow_dispatch` `dry_run`).
+- `.github/workflows/ci.yml` (9 jobs, paridad exacta de comandos con `.gitlab-ci.yml`) y `release.yml` (`check-tag`, `licenses`, `package-windows`, `package-linux` en `container: ubuntu:22.04`, `publish` con `gh release create`, ensayo por `workflow_dispatch`).
 - `packaging/ci/upload.{sh,ps1}`: fuera la subida al Generic Package Registry.
 - App (`client`): `update_check/driver.rs` (URL de `releases/latest`, `RELEASE_HOST = "github.com"` + prefijo de ruta `/VulnerablePlanet/origami-patterns/`), `feed.rs` (`tag_name`, `html_url`, rechazo de `draft`/`prerelease`), sus tests y fixtures.
-- Guardas de `client/src/packaging_guards.rs` reescritas contra los workflows (solo invariantes reales; la forma se decide en `sdd-design`).
-- `Cargo.toml` (`repository`, `authors`), README, `client/README.md`, `db/README.md`, `openspec/config.yaml`.
-- Reescritura del email del historial, migración de ramas y etiquetas, rulesets, archivado de GitLab y baja del runner local.
-- ADR nuevo y deltas de spec.
+- Guardas de `client/src/packaging_guards.rs` reescritas contra los workflows (solo invariantes reales; ver `design.md` D8).
+- `Cargo.toml` (`repository`; `authors` NO cambia), `homepage` del empaquetado, README, `client/README.md`, `db/README.md`, `openspec/config.yaml`.
+- Push del historial (ramas y etiquetas), rulesets, archivado de GitLab y baja del runner local.
+- ADR-0015 y deltas de spec.
 
 ### Fuera
+- Reescribir el historial o el email (decisión del usuario).
 - MRs, issues, trazas de pipelines y variables de GitLab (se quedan en GitLab archivado).
 - Mejoras de CI (clippy con `DEBUG_ASSERTIONS=false`, `check` frente a `build` en wasm, `--lib`): en un cambio posterior.
 - Descarga y autoactualización (`actualizacion-automatica`), inmutabilidad de releases, `environment` con revisores.
@@ -28,31 +31,24 @@ GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlane
 ## Capacidades
 
 ### Nuevas
-- `ci-pipeline`: la puerta de verificación en GitHub Actions. Disparadores (`pull_request` y nunca `pull_request_target`, `push` a `main`/`staging`), `concurrency`, `permissions: contents: read`, acciones fijadas por SHA completo, `[profile.ci]` en `engine-test`, sin runners propios.
+- `ci-pipeline`: la puerta de verificación en GitHub Actions. Disparadores (`pull_request` y nunca `pull_request_target`, `push` a `main`/`staging`, `workflow_dispatch`), `concurrency`, `permissions: contents: read`, acciones fijadas por SHA completo, `[profile.ci]` en `engine-test`, sin runners propios.
+- `repo-hosting`: historial intacto, ramas y etiquetas migradas, visibilidad controlada por el usuario, rulesets, GitLab archivado.
 
 ### Modificadas
 - `release-pipeline` (definida en `instalador-escritorio`, aún sin archivar): «Release con sumas» pasa a assets de una GitHub Release creada como borrador y publicada al final; «runner protegido» se sustituye por «sin runner propio; `contents: write` solo en `publish`»; «jobs existentes intactos» se reescribe para workflows; el ensayo no publica.
-- `update-notice`: el origen pasa a la API de Releases de GitHub; solo se abren enlaces `https://github.com/VulnerablePlanet/origami-patterns/…`; se rechazan `draft` y `prerelease`; un 403 por límite de peticiones es silencio.
+- `update-notice`: el origen pasa a la API de Releases de GitHub; solo se abren enlaces `https://github.com/VulnerablePlanet/origami-patterns/…`; se rechazan `draft` y `prerelease`; un 403/429 por límite de peticiones es silencio.
 
 ## Enfoque por lotes
 
 | Lote | Contenido | Criterio de salida |
 |---|---|---|
-| 0 | El usuario confirma las decisiones pendientes; activa «Keep my email addresses private» y «Block command line pushes…»; da el ID del noreply | Decisiones registradas |
-| 1 | `ci.yml` con paridad; medir disco, caché y tiempo; guardas de CI | CI verde ≥ 2 veces + tabla `df -h` / `du -sh target` / tamaño de caché / duración por job |
-| 2 | `release.yml`, `upload.*`, ensayo `dry_run` | `.exe`, `.deb`, AppImage y `.sha256` como artefactos; sin Release |
-| 3 | App, `Cargo.toml`, docs, ADR, `config.yaml`, deltas | `cargo test -p client` verde en el CI nuevo |
-| 4 | **Corte**: congelar la otra sesión, `git filter-repo` en un clon nuevo, gitleaks sobre la historia NUEVA (revisa el usuario), push de ramas y etiquetas (force-push sobre `main` con confirmación del usuario), rulesets, la otra sesión rebasa con `commit-map`, borrar `.gitlab-ci.yml`, archivar GitLab, desregistrar el runner 57044373 | Todas las ramas en GitHub; CI verde en `staging`; gitleaks limpio |
+| 1 | gitleaks local (aviso temprano); remoto `github`; force-push de nuestro `main` sobre el commit inicial (con confirmación del usuario en ese momento), push de `staging` y de la rama; `ci.yml`; guardas de CI | CI verde ≥ 2 veces + tabla `df -h` / `du -sh target` / tamaño de caché / minutos por job |
+| 2 | `release.yml`, `upload.*`, ensayo | `.exe`, `.deb`, AppImage y `.sha256` como artefactos; sin Release |
+| 3 | App, `Cargo.toml`, docs, ADR, `config.yaml`, deltas | `cargo test -p client` verde en GitLab y en el CI nuevo |
+| 4 | **Corte**: congelar la otra sesión → último push de todas las ramas vivas y etiquetas → cambio de remoto (uno solo: los worktrees comparten `.git`) → borrar `.gitlab-ci.yml` → archivar GitLab (README apuntando a GitHub) → baja del runner 57044373 → rulesets → gitleaks → el usuario lo hace público | Ramas en GitHub; CI verde en `staging`; gitleaks revisado |
 | 5 | Primera Release real `v0.1.0` | `releases/latest` la devuelve y el aviso de la app la ve |
 
-**¿Dónde se prueban los lotes 1-2?** Dos vías:
-
-| Vía | Ventajas | Inconvenientes |
-|---|---|---|
-| **A. Repo privado de ensayo** (p. ej. `VulnerablePlanet/origami-patterns-ensayo`; recibe la rama `feat/migracion-github` sin reescribir, porque es privado) | El CI está listo ANTES del corte: no hay ningún periodo sin puerta de CI; la congelación es corta; el destino recibe un único push limpio; permite ensayar `filter-repo` en paralelo | Cuota de minutos en privado y almacenamiento de artefactos (Windows cuenta doble) **[?] medir**; un repo extra que borrar después; las cachés se recalientan en el destino |
-| **B. Corte primero** (lote 4 antes que 1-2) y CI en ramas del destino público | Minutos ilimitados y medidas sobre el repo real; sin un segundo repo | La congelación ocurre al principio y la otra sesión trabaja SIN puerta de CI mientras duren los lotes 1-2; los fallos de CI quedan a la vista |
-
-**Recomendación: A.** Si la cuota no da, se pasa a B. Variante C, que decide solo el usuario: poner el destino en privado de forma temporal y usarlo como ensayo.
+Hasta el corte, GitLab sigue siendo el remoto de trabajo y GitHub se sincroniza con **push manual a un segundo remoto** (`design.md` D1). Los lotes 1-2 se prueban en el destino privado (vía C) disparando a mano para gastar lo mínimo de la cuota privada (`design.md` D3 y «Minutos en privado»). Descartadas: vía A (repo de ensayo aparte: ya no hace falta) y vía B (corte primero).
 
 ## Áreas afectadas
 
@@ -61,55 +57,52 @@ GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlane
 | `client/src/update_check/{driver,feed}.rs`, `client/src/packaging_guards.rs`, `client/src/projects_ui/{paint,tests_actualizacion}.rs` | Modificadas (solo nativo; wasm no cambia) |
 | `.github/workflows/*` | Nuevas |
 | `.gitlab-ci.yml` | Se borra en el corte |
-| `packaging/ci/upload.*`, `Cargo.toml`, docs, `openspec/config.yaml` | Modificadas |
+| `packaging/ci/upload.*`, `Cargo.toml`, `client/Cargo.toml`, docs, `openspec/config.yaml` | Modificadas |
 | `engine`, `editor-core`, `formats`, `data`, `persistence`, `ai-service` | Sin cambios de código; solo un comentario en `ai-service/Dockerfile` |
-| `docs/adr/0015-…` (el número se confirma al escribirlo: 0011 está ocupado en otra rama) | Nuevo: supera ADR-0014 D12, la etapa 1 de su tabla, la referencia a `.gitlab-ci.yml` de D10 y la guarda de la plantilla NSIS; D9 y D11 se mantienen, con D11 en `container: ubuntu:22.04` sobre `ubuntu-24.04` |
+| `docs/adr/0015-…` | Nuevo: supera ADR-0014 D12, la etapa 1 de su tabla, la referencia a `.gitlab-ci.yml` de D10 y la guarda de la plantilla NSIS; D9 y D11 se mantienen, con D11 en `container: ubuntu:22.04` sobre `ubuntu-24.04` |
 | `openspec/changes/instalador-escritorio/tasks.md` | 6.5, 6.6 y 6.7 se marcan «sustituida por migracion-github»; 0.2 se funde con el gitleaks del lote 4 |
 
 ## Riesgos
 
 | Riesgo | Probabilidad | Mitigación |
 |---|---|---|
-| Repo destino ya público: un push prematuro filtra el email | Alta | Ningún push al destino antes del lote 4; gitleaks y comprobación de autores antes del push |
-| Disco de 14 GB en los jobs de Bevy | Alta | `CARGO_INCREMENTAL=0`, `debug=line-tables-only`, liberar disco a mano; medir en el lote 1 |
-| Caché de más de 10 GB | Media | `rust-cache` con `save-if` en `staging`/`main`; medir el tamaño de cada caché |
-| Cambian los 737 SHAs: unos 26 citados en docs, `.git-blame-ignore-revs`, engram y la otra sesión | Alta | `commit-map` fuera del repo, script de sustitución, congelación |
+| Cuota privada (12 USD/mes de cómputo; Windows 1,67× Linux) agotada en los lotes 1-2 | Media | Disparo solo manual, reintentar solo lo fallido, `timeout-minutes`; estimado ≈ 5-6 USD; plan B: hacerlo público antes |
+| Disco de 14 GB en los jobs de Bevy (también en privado, con 2 CPU) | Alta | `CARGO_INCREMENTAL=0`, liberar disco a mano; `line-tables-only` solo si se mide que falta; medir en el lote 1 |
+| Caché de más de 10 GB | Media | `rust-cache` con `save-if`; el release no cachea `target/` |
+| gitleaks encuentra un secreto que obligue a reescribir | Baja | Se corre al empezar el lote 1, antes del primer push |
+| «Block command line pushes…» activado rechazaría el push del historial | Media | Precondición: no activarlo (el email es público por decisión) |
 | Guardas reescritas que dejan el release sin vigilancia | Media | Una guarda por invariante real, probada por mutación |
 | `ubuntu-22.04` hospedado retirado el 17-abr-2027 | Baja | Contenedor `ubuntu:22.04`, nunca `runs-on` |
 | `owner/repo` grabado en el binario | Baja | Ya está decidido; renombrarlo exige otra release |
 
 ## Rollback
 
-- Lotes 1-3: revert de commits en la rama; GitLab sigue siendo el primario.
-- Lote 4: hasta archivar GitLab, el `origin` de GitLab está intacto (filter-repo se ejecuta en un clon aparte). Volver atrás = `git remote set-url` de vuelta y descartar las ramas de GitHub. No se archiva GitLab hasta tener el CI verde en GitHub. El email publicado NO tiene rollback: de ahí la puerta previa.
+- Lotes 1-3: revert de commits en la rama y borrar ramas/ejecuciones del destino privado; GitLab sigue siendo el primario.
+- Lote 4: hasta archivar GitLab, volver atrás = `git remote set-url origin <gitlab>`. Como los SHAs son iguales no hay nada que reconciliar. No se archiva GitLab hasta tener el CI verde en GitHub. Hacerlo público no tiene vuelta atrás práctica: de ahí gitleaks antes.
 - Lote 5: borrar la Release y la etiqueta.
 
 ## Dependencias
 
-- Cuenta `VulnerablePlanet` con el email privado activado y el ID del noreply.
-- `git filter-repo` y gitleaks (versión fijada) disponibles en local.
+- gitleaks (versión fijada) en local.
 - La otra sesión en un punto de corte (lote 4).
 - Archivar `instalador-escritorio` antes que este cambio, para que los deltas se apliquen sobre las specs principales.
 
 ## Criterios de éxito
 
-- [ ] `git log --all --format='%ae%n%ce'` en GitHub: solo el noreply; `Cargo.toml` y el `Maintainer:` del `.deb` sin el Gmail.
-- [ ] gitleaks sobre toda la historia nueva: 0 hallazgos o hallazgos revisados por el usuario.
+- [ ] `git log --all` en GitHub con los mismos SHAs que GitLab para cada rama migrada.
+- [ ] gitleaks sobre toda la historia: 0 hallazgos o hallazgos revisados por el usuario.
 - [ ] `ci.yml` verde ≥ 2 veces con tabla de disco y tiempo; ningún job por encima de 14 GB.
-- [ ] El ensayo `dry_run` produce los 3 paquetes y los `.sha256`; `publish` no corre.
+- [ ] El ensayo produce los 3 paquetes y los `.sha256`; `publish` no corre.
 - [ ] En GitHub están `main`, `staging`, las ramas vivas y `abandonado/*`; 0 refs `refs/merge-requests/*`.
 - [ ] GitLab archivado y el runner local desregistrado.
 - [ ] `v0.1.0`: el aviso de la app la detecta desde `releases/latest`.
 
-## Decisiones pendientes del usuario (propuesta por defecto, pendiente de confirmar)
+## Decisiones del usuario
 
-| # | Propuesta por defecto | Alternativa |
+| # | Decisión | Estado |
 |---|---|---|
-| 1 | Email: **B**, `git filter-repo --mailmap` + `--replace-text` para `authors`, una sola vez en un clon nuevo y con congelación | A (aceptar el email, irreversible) o C (snapshot, se pierde el historial) |
-| 2 | `authors`: solo el nombre «Sergio Andres Botero Castro» | El noreply de GitHub (si cargo-packager exigiera email) |
-| 3 | Lotes 1-2 en un repo privado de ensayo (vía A) | Vía B (corte primero), o C (destino privado temporal) |
-| 4 | Commit inicial del destino: sustituirlo con un force-push sobre `main` en el corte (el `LICENSE` ya está en el repo) | Descartarlo de otra forma que el usuario decida |
-| 5 | CI con paridad exacta; las mejoras, después | Las «puertas exactas» del brief ya en el lote 1 |
-| 6 | Ramas: `main`, `staging`, las vivas y las etiquetas `abandonado/*`; sin `refs/merge-requests/*` | Las 27 ramas |
-| 7 | Merge con merge commit; `main` protegida exigiendo solo el CI verde (0 aprobaciones) | squash o rebase |
-| 8 | Congelar `feat/asignacion-automatica-y-reparacion` y `wip/lote-1` durante el lote 4 | A temporal y reescribir al final |
+| 1 | Repo destino `VulnerablePlanet/origami-patterns`, ya PRIVADO: los lotes 1-2 se prueban en él (vía C), no en un repo de ensayo; se hace público tras gitleaks | **Tomada por el usuario, 2026-11-25** |
+| 2 | `authors` = nombre + email personal (ya está así); el email será público, así que NO se reescribe el historial (sin filter-repo, SHAs intactos, sin commit-map ni rebase de la otra sesión) | **Tomada por el usuario, 2026-11-25** |
+| 3 | El commit inicial del destino (solo `LICENSE`, blob distinto al nuestro: un merge daría conflicto add/add y una raíz espuria) se sustituye con force-push de nuestro `main` al empezar el lote 1, con confirmación del usuario en ese momento | **Tomada por el usuario, 2026-11-25** |
+| 4 | Se puede congelar la otra sesión (`feat/asignacion-automatica-y-reparacion`, `wip/lote-1`) durante el corte, que queda: congelar → último push → cambio de remoto → archivar GitLab → baja del runner 57044373 → rulesets → gitleaks → el usuario lo hace público | **Tomada por el usuario, 2026-11-25** |
+| 5 | CI con paridad exacta de comandos (mejoras después); ramas `main`, `staging`, las vivas y las etiquetas `abandonado/*`, nunca `refs/merge-requests/*`; merge commit; `main` exige solo el CI verde | **Tomada por el usuario, 2026-11-25** |
