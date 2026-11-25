@@ -20,17 +20,22 @@
 
 ### Requirement: ensayo sin publicación
 
-`release.yml` MUST admitir `workflow_dispatch` con entrada booleana `dry_run`; con `dry_run` activo MUST empaquetar y dejar los instaladores como artefactos, y `publish` MUST NOT correr ni crearse ninguna Release o etiqueta. [G][CI]
+`release.yml` MUST admitir `workflow_dispatch` SIN entradas (no hay `dry_run`) y MUST publicar SOLO con el push de una etiqueta `vX.Y.Z`: `publish` MUST NOT correr ni crearse ninguna Release o etiqueta en un `workflow_dispatch`, valga lo que valga cualquier entrada. Lanzado a mano, MUST empaquetar y dejar los instaladores como artefactos. [G][CI]
 
 #### Scenario: ensayo
-- GIVEN un `workflow_dispatch` con `dry_run=true` sobre `staging`
+- GIVEN un `workflow_dispatch` sobre `staging`
 - WHEN termina
 - THEN existen `.exe`, `.deb`, AppImage y `.sha256` como artefactos y `publish` figura omitido
 
 #### Scenario: ensayo sobre una etiqueta
-- GIVEN `dry_run=true` lanzado sobre una etiqueta
+- GIVEN un `workflow_dispatch` lanzado con `--ref` de una etiqueta
 - WHEN se evalúa
 - THEN `publish` no corre
+
+#### Scenario: sin entrada dry_run
+- GIVEN `release.yml`
+- WHEN se leen sus disparadores
+- THEN `workflow_dispatch` no declara `inputs` y `publish` exige evento `push` de etiqueta [G]
 
 ### Requirement: sin rastro de GitLab ni runner propio
 

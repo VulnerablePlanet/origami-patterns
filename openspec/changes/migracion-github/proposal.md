@@ -4,7 +4,7 @@ Cambio `migracion-github` · fase `sdd-propose` · 2026-11-25 (actualizada el mi
 
 ## Intención
 
-GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlanet/origami-patterns`**; GitLab (`recyclators/origami-patterns`) queda archivado como registro de los MRs. Motivos: runners hospedados gratis en Windows y Linux (adiós al runner del PC del usuario y a la cuota de 400 min/mes) y base para `actualizacion-automatica`, que va DESPUÉS.
+GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlanet/origami-patterns`**; GitHub es la ÚNICA fuente de verdad (PRs, CI, releases); GitLab (`recyclators/origami-patterns`) queda como **espejo de solo lectura que se sigue usando** (no se archiva: un proyecto archivado no acepta push), alimentado por un workflow de GitHub Actions. Motivos: runners hospedados gratis en Windows y Linux (adiós al runner del PC del usuario y a la cuota de 400 min/mes) y base para `actualizacion-automatica`, que va DESPUÉS.
 
 **Hecho que condiciona todo** (medido con `gh`, 2026-11-25): el usuario pasó el repo destino a **privado**; rama por defecto `main`, un commit «Initial commit» con solo `LICENSE`. Mientras sea privado sirve de banco de pruebas de los lotes 1-2 (vía C). Se hará público al final del corte, tras gitleaks, y la visibilidad la cambia SOLO el usuario.
 
@@ -13,17 +13,18 @@ GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlane
 ## Alcance
 
 ### Dentro
-- `.github/workflows/ci.yml` (9 jobs, paridad exacta de comandos con `.gitlab-ci.yml`) y `release.yml` (`check-tag`, `licenses`, `package-windows`, `package-linux` en `container: ubuntu:22.04`, `publish` con `gh release create`, ensayo por `workflow_dispatch`).
+- `.github/workflows/ci.yml` (9 jobs, paridad exacta de comandos con `.gitlab-ci.yml`) y `release.yml` (`check-tag`, `licenses`, `package-windows`, `package-linux` en `container: ubuntu:22.04`, `publish` con `gh release create`, ensayo por `workflow_dispatch`, que NUNCA publica: solo el push de una etiqueta publica).
 - `packaging/ci/upload.{sh,ps1}`: fuera la subida al Generic Package Registry.
 - App (`client`): `update_check/driver.rs` (URL de `releases/latest`, `RELEASE_HOST = "github.com"` + prefijo de ruta `/VulnerablePlanet/origami-patterns/`), `feed.rs` (`tag_name`, `html_url`, rechazo de `draft`/`prerelease`), sus tests y fixtures.
 - Guardas de `client/src/packaging_guards.rs` reescritas contra los workflows (solo invariantes reales; ver `design.md` D8).
 - `Cargo.toml` (`repository`; `authors` NO cambia), `homepage` del empaquetado, README, `client/README.md`, `db/README.md`, `openspec/config.yaml`.
-- Push del historial (ramas y etiquetas), rulesets, archivado de GitLab y baja del runner local.
+- Push del historial (ramas y etiquetas), rulesets, espejo GitHub→GitLab (`mirror-gitlab.yml`), GitLab en solo lectura con CI/CD desactivado y baja del runner local.
+- `.github/workflows/mirror-gitlab.yml` (se activa en el corte; ver `design.md` D-espejo).
 - ADR-0015 y deltas de spec.
 
 ### Fuera
 - Reescribir el historial o el email (decisión del usuario).
-- MRs, issues, trazas de pipelines y variables de GitLab (se quedan en GitLab archivado).
+- MRs, issues, trazas de pipelines y variables de GitLab (se quedan en GitLab, espejo de solo lectura).
 - Mejoras de CI (clippy con `DEBUG_ASSERTIONS=false`, `check` frente a `build` en wasm, `--lib`): en un cambio posterior.
 - Descarga y autoactualización (`actualizacion-automatica`), inmutabilidad de releases, `environment` con revisores.
 - Reescribir el histórico de `instalador-escritorio`: se supera con deltas, no se edita.
@@ -32,7 +33,7 @@ GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlane
 
 ### Nuevas
 - `ci-pipeline`: la puerta de verificación en GitHub Actions. Disparadores (`pull_request` y nunca `pull_request_target`, `push` a `main`/`staging`, `workflow_dispatch`), `concurrency`, `permissions: contents: read`, acciones fijadas por SHA completo, `[profile.ci]` en `engine-test`, sin runners propios.
-- `repo-hosting`: historial intacto, ramas y etiquetas migradas, visibilidad controlada por el usuario, rulesets, GitLab archivado.
+- `repo-hosting`: historial intacto, ramas y etiquetas migradas, visibilidad controlada por el usuario, rulesets, GitLab como espejo de solo lectura.
 
 ### Modificadas
 - `release-pipeline` (definida en `instalador-escritorio`, aún sin archivar): «Release con sumas» pasa a assets de una GitHub Release creada como borrador y publicada al final; «runner protegido» se sustituye por «sin runner propio; `contents: write` solo en `publish`»; «jobs existentes intactos» se reescribe para workflows; el ensayo no publica.
@@ -45,7 +46,7 @@ GitHub pasa a ser el host primario y público (Apache-2.0) en **`VulnerablePlane
 | 1 | gitleaks local (aviso temprano); remoto `github`; force-push de nuestro `main` sobre el commit inicial (con confirmación del usuario en ese momento), push de `staging` y de la rama; `ci.yml`; guardas de CI | CI verde ≥ 2 veces + tabla `df -h` / `du -sh target` / tamaño de caché / minutos por job |
 | 2 | `release.yml`, `upload.*`, ensayo | `.exe`, `.deb`, AppImage y `.sha256` como artefactos; sin Release |
 | 3 | App, `Cargo.toml`, docs, ADR, `config.yaml`, deltas | `cargo test -p client` verde en GitLab y en el CI nuevo |
-| 4 | **Corte**: congelar la otra sesión → último push de todas las ramas vivas y etiquetas → cambio de remoto (uno solo: los worktrees comparten `.git`) → borrar `.gitlab-ci.yml` → archivar GitLab (README apuntando a GitHub) → baja del runner 57044373 → rulesets → gitleaks → el usuario lo hace público | Ramas en GitHub; CI verde en `staging`; gitleaks revisado |
+| 4 | **Corte**: congelar la otra sesión → último push de todas las ramas vivas y etiquetas → cambio de remoto (uno solo: los worktrees comparten `.git`) → borrar `.gitlab-ci.yml` → activar el espejo GitHub→GitLab (token de proyecto de GitLab como secreto `GITLAB_MIRROR_TOKEN`) → GitLab: CI/CD desactivado, ramas protegidas solo para el token, README que apunta a GitHub → baja del runner 57044373 → rulesets → gitleaks → el usuario lo hace público | Ramas en GitHub; CI verde en `staging`; gitleaks revisado |
 | 5 | Primera Release real `v0.1.0` | `releases/latest` la devuelve y el aviso de la app la ve |
 
 Hasta el corte, GitLab sigue siendo el remoto de trabajo y GitHub se sincroniza con **push manual a un segundo remoto** (`design.md` D1). Los lotes 1-2 se prueban en el destino privado (vía C) disparando a mano para gastar lo mínimo de la cuota privada (`design.md` D3 y «Minutos en privado»). Descartadas: vía A (repo de ensayo aparte: ya no hace falta) y vía B (corte primero).
@@ -78,14 +79,15 @@ Hasta el corte, GitLab sigue siendo el remoto de trabajo y GitHub se sincroniza 
 ## Rollback
 
 - Lotes 1-3: revert de commits en la rama y borrar ramas/ejecuciones del destino privado; GitLab sigue siendo el primario.
-- Lote 4: hasta archivar GitLab, volver atrás = `git remote set-url origin <gitlab>`. Como los SHAs son iguales no hay nada que reconciliar. No se archiva GitLab hasta tener el CI verde en GitHub. Hacerlo público no tiene vuelta atrás práctica: de ahí gitleaks antes.
+- Lote 4: hasta activar el espejo, volver atrás = `git remote set-url origin <gitlab>`. Como los SHAs son iguales no hay nada que reconciliar. No se activa el espejo ni se desactiva el CI de GitLab hasta tener el CI verde en GitHub (desactivar el espejo = borrar el workflow). Hacerlo público no tiene vuelta atrás práctica: de ahí gitleaks antes.
 - Lote 5: borrar la Release y la etiqueta.
 
 ## Dependencias
 
 - gitleaks (versión fijada) en local.
 - La otra sesión en un punto de corte (lote 4).
-- Archivar `instalador-escritorio` antes que este cambio, para que los deltas se apliquen sobre las specs principales.
+- Archivar `instalador-escritorio` (sdd-archive) es PRERREQUISITO de archivar `migracion-github` (sus specs base); va como tarea de CIERRE, no de inicio.
+- Token de proyecto de GitLab (permisos mínimos) guardado como secreto de GitHub, para el espejo.
 
 ## Criterios de éxito
 
@@ -94,7 +96,7 @@ Hasta el corte, GitLab sigue siendo el remoto de trabajo y GitHub se sincroniza 
 - [ ] `ci.yml` verde ≥ 2 veces con tabla de disco y tiempo; ningún job por encima de 14 GB.
 - [ ] El ensayo produce los 3 paquetes y los `.sha256`; `publish` no corre.
 - [ ] En GitHub están `main`, `staging`, las ramas vivas y `abandonado/*`; 0 refs `refs/merge-requests/*`.
-- [ ] GitLab archivado y el runner local desregistrado.
+- [ ] GitLab es espejo de solo lectura: un push a `staging` en GitHub aparece en GitLab; CI/CD desactivado; el runner local desregistrado.
 - [ ] `v0.1.0`: el aviso de la app la detecta desde `releases/latest`.
 
 ## Decisiones del usuario
@@ -104,5 +106,8 @@ Hasta el corte, GitLab sigue siendo el remoto de trabajo y GitHub se sincroniza 
 | 1 | Repo destino `VulnerablePlanet/origami-patterns`, ya PRIVADO: los lotes 1-2 se prueban en él (vía C), no en un repo de ensayo; se hace público tras gitleaks | **Tomada por el usuario, 2026-11-25** |
 | 2 | `authors` = nombre + email personal (ya está así); el email será público, así que NO se reescribe el historial (sin filter-repo, SHAs intactos, sin commit-map ni rebase de la otra sesión) | **Tomada por el usuario, 2026-11-25** |
 | 3 | El commit inicial del destino (solo `LICENSE`, blob distinto al nuestro: un merge daría conflicto add/add y una raíz espuria) se sustituye con force-push de nuestro `main` al empezar el lote 1, con confirmación del usuario en ese momento | **Tomada por el usuario, 2026-11-25** |
-| 4 | Se puede congelar la otra sesión (`feat/asignacion-automatica-y-reparacion`, `wip/lote-1`) durante el corte, que queda: congelar → último push → cambio de remoto → archivar GitLab → baja del runner 57044373 → rulesets → gitleaks → el usuario lo hace público | **Tomada por el usuario, 2026-11-25** |
+| 4 | Se puede congelar la otra sesión (`feat/asignacion-automatica-y-reparacion`, `wip/lote-1`) durante el corte, que queda: congelar → último push → cambio de remoto → espejo GitHub→GitLab y GitLab en solo lectura → baja del runner 57044373 → rulesets → gitleaks → el usuario lo hace público | **Tomada por el usuario, 2026-11-25** |
 | 5 | CI con paridad exacta de comandos (mejoras después); ramas `main`, `staging`, las vivas y las etiquetas `abandonado/*`, nunca `refs/merge-requests/*`; merge commit; `main` exige solo el CI verde | **Tomada por el usuario, 2026-11-25** |
+| 6 | GitLab NO se archiva: queda como ESPEJO de solo lectura y se sigue usando; GitHub es la única fuente de verdad. Espejo por workflow de GitHub Actions (`mirror-gitlab.yml`) con token de proyecto de GitLab; el push dual desde local se descarta (no captura los merges hechos en la web) | **Tomada por el usuario, 2026-11-25** |
+| 7 | Ensayo de release: sin input `dry_run`; `workflow_dispatch` NUNCA publica, solo el push de una etiqueta `vX.Y.Z` | **Tomada por el usuario, 2026-11-25** |
+| 8 | Servir el feed de versiones desde un dominio propio para no grabar ningún host en los binarios antes de `v0.1.0` | **PENDIENTE de decisión del usuario** (tarea 0.8) |

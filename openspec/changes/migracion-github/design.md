@@ -15,7 +15,7 @@ El historial viaja TAL CUAL (decisión 2: sin reescritura, SHAs intactos), así 
 | 1 | gitleaks local de toda la historia (aviso temprano, ver D2); remoto `github`; force-push de `main` (con confirmación del usuario en ese momento), push de `staging` y `feat/migracion-github`; `ci.yml`; guardas de `ci.yml` | Destino privado (vía C) | `ci.yml` verde 2 veces; tabla `df -h` / `du -sh target` / tamaño de caché / minutos por job |
 | 2 | `release.yml`, `upload.*` sin registro, guardas de release; borrar las guardas de `.gitlab-ci.yml` | Ídem | Ensayo: `.exe`, `.deb`, AppImage y `.sha256` como artefactos; `publish` omitido |
 | 3 | App (`driver.rs`, `feed.rs`, tests), `Cargo.toml`, docs, ADR-0015, `openspec/config.yaml`, tareas 6.5-6.7 | Rama; MR a `staging` en GitLab | `cargo test -p client` verde en GitLab Y en `ci.yml` |
-| 4 | **Corte** (decisión 4): congelar la otra sesión → último push de todas las ramas vivas y etiquetas `abandonado/*` → `set-url` de `origin` → PR en GitHub que borra `.gitlab-ci.yml` → archivar GitLab → baja del runner 57044373 → rulesets → gitleaks final → el usuario lo hace público | GitHub | Ramas en GitHub, CI verde en `staging`, 0 refs `refs/merge-requests/*` |
+| 4 | **Corte** (decisión 4): congelar la otra sesión → último push de todas las ramas vivas y etiquetas `abandonado/*` → `set-url` de `origin` → PR en GitHub que borra `.gitlab-ci.yml` → espejo GitHub→GitLab (D-espejo) y GitLab en solo lectura (CI/CD off, ramas protegidas solo para el token, README) → baja del runner 57044373 → rulesets → gitleaks final → el usuario lo hace público | GitHub | Ramas en GitHub, CI verde en `staging`, 0 refs `refs/merge-requests/*` |
 | 5 | `v0.1.0` | GitHub público | `releases/latest` la devuelve y el aviso la ve |
 
 ## Decisiones de arquitectura
@@ -28,6 +28,20 @@ El historial viaja TAL CUAL (decisión 2: sin reescritura, SHAs intactos), así 
 | Espejo push GitLab→GitHub (Free) | Automático, pero guarda en GitLab un token con `contents`+`workflows`, empuja en cada push (gasta minutos si el workflow está en `main`/`staging`) y por defecto sobrescribe refs divergentes [V]; el force-push inicial del commit `LICENSE` se pelearía con él | Descartada |
 
 Los 6 worktrees comparten un solo `.git` [M, `git worktree list`]: `git remote add github …` se ve en todos y no cambia `origin`; en el corte, UN `git remote set-url origin https://github.com/VulnerablePlanet/origami-patterns.git` cambia todos. No se usa `git remote rename` (reescribe `branch.*.remote` y dejaría ramas siguiendo a `gitlab`). Tras el `set-url`: `git remote remove github`, `git remote add gitlab <url>` (solo lectura) y `git fetch --prune origin`.
+
+### D-espejo — GitLab como espejo de solo lectura, alimentado desde GitHub
+
+Decisión del usuario (2026-11-25): GitLab NO se archiva y se sigue usando; GitHub es la única fuente de verdad. Un proyecto archivado no acepta push, por eso no se archiva.
+
+| Opción | Tradeoff | Decisión |
+|---|---|---|
+| **Workflow `mirror-gitlab.yml`** en GitHub, en `push` de ramas y etiquetas, con token de proyecto de GitLab (`GITLAB_MIRROR_TOKEN`) | Captura TAMBIÉN los merges hechos en la web de GitHub; cuesta un secreto y minutos de Actions (segundos por push) | **Elegida** |
+| Push dual desde local (a ambos remotos) | Sin secreto, pero NO captura los merges de la web de GitHub: GitLab divergería | Descartada |
+| Espejo nativo de GitLab (pull) | Solo en planes de pago o con retrasos; el token vive en GitLab | Descartada |
+
+Requisitos del workflow: permisos `contents: read` (el token de GitHub no escribe); acción o comandos fijados (SHA de 40 caracteres o `git push` a pelo); NO se ejecuta en PRs de forks (solo eventos `push`, sin `pull_request`); nunca empuja `refs/pull/*` (refspecs explícitos `refs/heads/*` y `refs/tags/*`); token de permisos mínimos (`write_repository`, rol Maintainer solo si hace falta para las ramas protegidas), sin `--force` salvo que se mida necesario. Se crea en el lote 4 y empieza a correr en el corte, cuando se INVIERTE la dirección: hasta entonces GitLab es el remoto de trabajo y GitHub recibe push manual (D1).
+
+Ajustes en GitLab: CI/CD desactivado (Settings → General → Visibility → CI/CD off), `.gitlab-ci.yml` borrado en el corte, runner 57044373 dado de baja, ramas protegidas de modo que solo el token del espejo pueda empujar, y README/descripción que dicen que el desarrollo está en GitHub.
 
 ### D2 — gitleaks en dos puntos
 
@@ -82,7 +96,7 @@ Tope de caché: 7 cachés de dependencias; si la suma supera 10 GB [?, lote 1], 
 ```
 on:
   push: { tags: ['v[0-9]+.[0-9]+.[0-9]+'] }   # filtro exacto [V]; corrige la exploración
-  workflow_dispatch: { inputs: { dry_run: { type: boolean, default: true } } }
+  workflow_dispatch: {}                       # ensayo: sin inputs; NUNCA publica
 permissions: { contents: read }
 concurrency: { group: release-${{ github.ref }}, cancel-in-progress: false }
 ```
@@ -97,7 +111,7 @@ concurrency: { group: release-${{ github.ref }}, cancel-in-progress: false }
 
 Equivalente de `needs: optional` (en el ensayo `check-tag` se omite y GitHub omitiría también a sus dependientes): en los dos `package-*`, `if: ${{ !cancelled() && needs.licenses.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.check-tag.result) }}`.
 
-**El ensayo nunca publica, por construcción**: `publish` exige `push` de etiqueta, así que ningún `workflow_dispatch` publica, valga lo que valga `dry_run`. La spec pide la entrada `dry_run`; se conserva por la spec, pero la puerta real es el evento (ver Preguntas abiertas).
+**El ensayo nunca publica, por construcción**: `publish` exige `push` de etiqueta, así que ningún `workflow_dispatch` publica, valga lo que valga `dry_run`. Decisión del usuario (2026-11-25): NO hay entrada `dry_run`; la puerta es el evento y la spec se alinea con ello.
 
 Publicación idempotente (un reintento con `gh run rerun --failed` no duplica):
 
@@ -135,7 +149,7 @@ Transición y corte:
 ```
 dev ──push──> GitLab (origin, CI GitLab) ──(manual, lotes 1-3)──> git push github ──> GitHub privado
                                                            gh workflow run ──> ci.yml / release.yml (dispatch)
-Lote 4: congelar ─> push ramas+tags ─> set-url origin ─> PR borra .gitlab-ci.yml ─> archivar GitLab
+Lote 4: congelar ─> push ramas+tags ─> set-url origin ─> PR borra .gitlab-ci.yml ─> espejo GitHub→GitLab (GitLab solo lectura, CI off)
         ─> baja runner ─> rulesets ─> gitleaks ─> [usuario] público
 ```
 
@@ -214,7 +228,7 @@ Para minimizar: D3 (solo dispatch), `rerun --failed`, `timeout-minutes`, borrar 
 |---|---|
 | 1-2 | Borrar ramas/runs en el destino o revertir commits; GitLab intacto. Devolver la rama por defecto a `main` |
 | 3 | Revert en la rama; con el destino privado la nueva URL da 404 = silencio, igual que hoy |
-| 4 | Hasta archivar GitLab: `git remote set-url origin <gitlab>`; los SHAs son iguales, no hay nada que reconciliar. Público no tiene rollback práctico (forks, cachés): de ahí gitleaks antes |
+| 4 | Hasta activar el espejo: `git remote set-url origin <gitlab>` (después, borrar `mirror-gitlab.yml` y reactivar CI/CD en GitLab); los SHAs son iguales, no hay nada que reconciliar. Público no tiene rollback práctico (forks, cachés): de ahí gitleaks antes |
 | 5 | Borrar Release y etiqueta |
 
 ## Riesgos
@@ -231,7 +245,8 @@ Para minimizar: D3 (solo dispatch), `rerun --failed`, `timeout-minutes`, borrar 
 
 ## Preguntas abiertas
 
-- [ ] Spec `release-pipeline` exige la entrada `dry_run`; el diseño propone quitarla (el evento basta y una entrada `false` que no publica confunde). Si se conserva, no habilita publicar.
+- [x] `dry_run`: RESUELTO por el usuario (2026-11-25): se elimina la entrada; spec corregida.
+- [ ] Feed de versiones desde un dominio propio (no grabar `api.github.com/owner/repo` en los binarios antes de `v0.1.0`): PENDIENTE de decisión del usuario; no se resuelve en este cambio.
 - [ ] ¿El usuario acepta cambiar temporalmente la rama por defecto del destino (D3) o prefiere el PR borrador?
 - [ ] Orden «rulesets → gitleaks → público»: si Free privado no aplica rulesets, pasan a justo después del cambio de visibilidad.
 
