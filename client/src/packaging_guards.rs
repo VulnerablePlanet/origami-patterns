@@ -984,3 +984,581 @@ fn el_deb_instala_las_licencias_de_terceros_en_la_ruta_estandar_de_debian() {
         "el .deb debe llevar THIRD_PARTY_LICENSES.html en usr/share/doc/origami-patterns/"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// GUARDAS DE `.github/workflows/*.yml` (change `migracion-github`, lote 1).
+//
+// Misma idea que el lector de `.gitlab-ci.yml` de arriba: sin parser YAML (no hay dependencia y
+// no se justifica una por esto), se trocea el texto por indentacion. Un workflow de Actions tiene
+// DOS niveles que importan: las claves de columna 0 (`on`, `permissions`, `concurrency`, `jobs`)
+// y, bajo `jobs:`, las de DOS espacios (los jobs). Cada guarda mira el texto de SU bloque.
+// ---------------------------------------------------------------------------------------------
+
+const WF_CI: &str = ".github/workflows/ci.yml";
+
+/// Lineas utiles de un workflow: sin lineas vacias ni comentarios de linea completa.
+fn wf_lines(wf: &str) -> Vec<&str> {
+    wf.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
+        .collect()
+}
+
+/// Bloques de columna 0 `(clave, texto)`; el texto incluye la linea de la clave.
+fn wf_top(wf: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in wf_lines(wf) {
+        let top = !line.starts_with(' ') && !line.starts_with('-') && !line.starts_with('\t');
+        match line.split_once(':') {
+            Some((key, _)) if top => {
+                out.push((key.trim().trim_matches('"').to_string(), format!("{line}\n")));
+            }
+            _ => {
+                if let Some((_, body)) = out.last_mut() {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Jobs `(nombre, texto)`: las claves de DOS espacios bajo `jobs:`.
+fn wf_jobs(wf: &str) -> Vec<(String, String)> {
+    let Some((_, jobs)) = wf_top(wf).into_iter().find(|(k, _)| k == "jobs") else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in jobs.lines().skip(1) {
+        let key = line
+            .strip_prefix("  ")
+            .filter(|r| !r.starts_with(' ') && !r.starts_with('-'))
+            .and_then(|r| r.split_once(':'));
+        if let Some((name, _)) = key {
+            out.push((name.trim().to_string(), format!("{line}\n")));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn el_lector_de_workflows_separa_claves_de_columna_0_y_jobs_de_dos_espacios() {
+    let wf = "# c\nname: CI\non:\n  push:\n    branches: [main]\n\njobs:\n  uno:\n    runs-on: x\n    steps:\n      - run: a\n  # otro\n  dos:\n    runs-on: y\npermissions:\n  contents: read\n";
+    let top: Vec<_> = wf_top(wf).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(top, ["name", "on", "jobs", "permissions"]);
+    let jobs = wf_jobs(wf);
+    let names: Vec<_> = jobs.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(names, ["uno", "dos"]);
+    assert!(jobs[0].1.contains("- run: a"), "el cuerpo de `uno` incluye sus pasos");
+    assert!(!jobs[0].1.contains("runs-on: y"), "no se cuela el cuerpo de `dos`");
+    // Una clave de dos espacios FUERA de `jobs:` (la de `on`) no es un job.
+    assert!(!names.contains(&"push"));
+    assert!(wf_jobs("name: x\n").is_empty());
+}
+
+// --- `ci.yml`: guardas (tareas 1.8 y 1.10) ---------------------------------------------------
+//
+// Cada regla es una funcion PURA `wf -> Result<(), String>` (el texto del workflow entra, el
+// motivo del fallo sale). Asi cada una se prueba dos veces: contra el `ci.yml` real y contra una
+// COPIA MUTADA de el que debe hacerla fallar. Una guarda que nunca ha fallado no demuestra nada.
+
+/// Los 9 jobs de `ci.yml` (D4 del diseno), en el orden de `.gitlab-ci.yml`.
+const WF_JOBS_DE_CI: [&str; 9] = [
+    "engine-test",
+    "lint-fmt",
+    "lint-clippy",
+    "lint-clippy-client",
+    "client-test",
+    "client-wasm-build",
+    "figure-worker-wasm-build",
+    "persistence-test",
+    "db-migrate",
+];
+
+/// Comando de la puerta matematica: la que NO compila el cliente.
+const WF_COMANDO_MOTOR: &str = "cargo test --workspace --exclude client --profile ci";
+
+/// Texto de un job de `ci.yml` por nombre.
+fn wf_job(wf: &str, name: &str) -> Result<String, String> {
+    wf_jobs(wf)
+        .into_iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, body)| body)
+        .ok_or_else(|| format!("`ci.yml` no declara el job `{name}`"))
+}
+
+/// Comandos de un bloque: cada linea sin el `- ` de lista ni el `run: ` (cubre `run: cmd` y los
+/// bloques `run: |`, donde el comando va solo en su linea).
+fn wf_comandos(block: &str) -> Vec<String> {
+    block
+        .lines()
+        .map(|l| l.trim())
+        .map(|l| l.strip_prefix("- ").unwrap_or(l))
+        .map(|l| l.strip_prefix("run: ").unwrap_or(l).trim().to_string())
+        .collect()
+}
+
+fn wf_comprueba_nueve_jobs(wf: &str) -> Result<(), String> {
+    let names: Vec<String> = wf_jobs(wf).into_iter().map(|(k, _)| k).collect();
+    for want in WF_JOBS_DE_CI {
+        if !names.iter().any(|n| n == want) {
+            return Err(format!("falta el job `{want}` (hay {names:?})"));
+        }
+    }
+    if names.len() != WF_JOBS_DE_CI.len() {
+        return Err(format!("`ci.yml` debe tener exactamente 9 jobs, tiene {names:?}"));
+    }
+    Ok(())
+}
+
+fn wf_comprueba_puerta_matematica(wf: &str) -> Result<(), String> {
+    let job = wf_job(wf, "engine-test")?;
+    if wf_comandos(&job).iter().any(|c| c == WF_COMANDO_MOTOR) {
+        Ok(())
+    } else {
+        Err(format!("`engine-test` debe ejecutar exactamente `{WF_COMANDO_MOTOR}`"))
+    }
+}
+
+fn wf_comprueba_disparadores(wf: &str) -> Result<(), String> {
+    let on = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "on")
+        .map(|(_, b)| b)
+        .ok_or("`ci.yml` no declara `on:`")?;
+    for need in ["pull_request:", "push:", "workflow_dispatch:"] {
+        if !on.lines().any(|l| l.trim() == need) {
+            return Err(format!("`on:` debe declarar `{need}`"));
+        }
+    }
+    // Ni etiquetas (la verificacion de una etiqueta es la de su rama) ni `pull_request_target`
+    // (corre con secretos y permisos de escritura sobre codigo de un fork).
+    if on.lines().any(|l| l.trim().starts_with("tags")) {
+        return Err("`ci.yml` no debe dispararse con etiquetas (`tags`)".into());
+    }
+    if wf_lines(wf).iter().any(|l| l.contains("pull_request_target")) {
+        return Err("`ci.yml` no debe usar `pull_request_target`".into());
+    }
+    Ok(())
+}
+
+fn wf_comprueba_runners_hospedados(wf: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        if line.contains("self-hosted") {
+            return Err(format!("runner propio prohibido: `{}`", line.trim()));
+        }
+        let runs_on = line.trim().strip_prefix("runs-on:").unwrap_or("");
+        if runs_on.contains("-latest") {
+            return Err(format!("`runs-on` debe fijar version, no `*-latest`: `{}`", line.trim()));
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_permisos(wf: &str) -> Result<(), String> {
+    let perms = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "permissions")
+        .map(|(_, b)| b)
+        .ok_or("falta `permissions:` a nivel de workflow")?;
+    if perms == "permissions:\n  contents: read\n" {
+        Ok(())
+    } else {
+        Err(format!("`permissions` debe ser solo `contents: read`, es:\n{perms}"))
+    }
+}
+
+/// Versiones `x.y.z` de una linea (fragmentos de digitos con exactamente dos puntos).
+fn wf_versiones(line: &str) -> Vec<String> {
+    line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .map(|t| t.trim_matches('.'))
+        .filter(|t| t.split('.').count() == 3 && t.split('.').all(|p| p.parse::<u32>().is_ok()))
+        .map(str::to_string)
+        .collect()
+}
+
+fn wf_comprueba_toolchain(wf: &str, channel: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        let low = line.to_lowercase();
+        if low.contains("uses:") {
+            continue;
+        }
+        let es_rust = low.contains("toolchain") || low.contains("rustc") || low.contains("rust:");
+        if !es_rust {
+            continue;
+        }
+        for flotante in ["stable", "latest", "nightly", "beta"] {
+            if low.contains(flotante) {
+                return Err(format!("toolchain flotante `{flotante}`: `{}`", line.trim()));
+            }
+        }
+        for v in wf_versiones(line) {
+            if v != channel {
+                return Err(format!("version de Rust {v} != {channel}: `{}`", line.trim()));
+            }
+        }
+    }
+    // `rust-toolchain.toml` es la UNICA fuente: todo job que invoca cargo la instala sin
+    // argumentos (rustup lee el archivo) como primer paso de Rust.
+    for (name, body) in wf_jobs(wf) {
+        let usa_cargo = wf_comandos(&body).iter().any(|c| c.starts_with("cargo "));
+        let instala = wf_comandos(&body).iter().any(|c| c == "rustup toolchain install");
+        if usa_cargo && !instala {
+            return Err(format!("`{name}` usa cargo sin `rustup toolchain install` a secas"));
+        }
+    }
+    Ok(())
+}
+
+/// Valor de cada `uses:` sin el comentario final.
+fn wf_usos(wf: &str) -> Vec<(String, bool)> {
+    wf_lines(wf)
+        .into_iter()
+        .filter_map(|l| l.trim().strip_prefix("- ").unwrap_or(l.trim()).strip_prefix("uses:"))
+        .map(|rest| {
+            let (value, comment) = match rest.split_once('#') {
+                Some((v, c)) => (v.trim(), c.trim()),
+                None => (rest.trim(), ""),
+            };
+            (value.to_string(), !comment.is_empty())
+        })
+        .collect()
+}
+
+fn wf_comprueba_acciones_fijadas(wf: &str) -> Result<(), String> {
+    for (value, con_version) in wf_usos(wf) {
+        let sha = value.split_once('@').map(|(_, s)| s).unwrap_or("");
+        let es_sha = sha.len() == 40 && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        if !es_sha {
+            return Err(format!("`uses: {value}` no esta fijado por SHA de 40 hex"));
+        }
+        if !con_version {
+            return Err(format!("`uses: {value}` no anota la version en un comentario"));
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_sin_secretos(wf: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        for (i, _) in line.match_indices("secrets.") {
+            let name: String = line[i + "secrets.".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name != "GITHUB_TOKEN" {
+                return Err(format!("`secrets.{name}` prohibido en ci.yml (forks sin secretos)"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_concurrencia(wf: &str) -> Result<(), String> {
+    let c = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "concurrency")
+        .map(|(_, b)| b)
+        .ok_or("falta `concurrency:`")?;
+    if c.lines().any(|l| l.trim() == "cancel-in-progress: true") && c.contains("group:") {
+        Ok(())
+    } else {
+        Err("`concurrency` debe tener `group:` y `cancel-in-progress: true`".into())
+    }
+}
+
+fn wf_comprueba_postgres(wf: &str) -> Result<(), String> {
+    let p = wf_job(wf, "persistence-test")?;
+    if !p.contains("image: postgres:16") || !p.contains("DATABASE_URL:") {
+        return Err("`persistence-test` necesita `services.postgres` (16) y `DATABASE_URL`".into());
+    }
+    let d = wf_job(wf, "db-migrate")?;
+    if !d.contains("container: postgres:16") || !d.contains("image: postgres:16") {
+        return Err("`db-migrate` corre en `container: postgres:16` con su servicio".into());
+    }
+    if wf_comandos(&d).iter().filter(|c| c.starts_with("psql -v ON_ERROR_STOP=1 ")).count() != 3 {
+        return Err("`db-migrate` aplica up, seed y down con `psql -v ON_ERROR_STOP=1`".into());
+    }
+    Ok(())
+}
+
+/// Comandos `cargo`/`psql` (y la espera de `pg_isready`) de un job de `.gitlab-ci.yml`.
+fn gitlab_comandos(gitlab: &str, job: &str) -> Vec<String> {
+    ci_block(gitlab, job)
+        .lines()
+        .map(|l| l.trim().strip_prefix("- ").unwrap_or(l.trim()))
+        .filter(|l| {
+            l.starts_with("cargo ") || l.starts_with("psql ") || l.starts_with("until pg_isready")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Paridad exacta (decision del usuario): cada comando de los 9 jobs de GitLab aparece SIN
+/// variacion de banderas en el job equivalente de `ci.yml`. Las mejoras van despues.
+fn wf_comprueba_paridad(wf: &str, gitlab: &str) -> Result<(), String> {
+    for gl_job in CI_JOBS_DE_PRUEBA {
+        let comandos = gitlab_comandos(gitlab, gl_job);
+        if comandos.is_empty() {
+            return Err(format!("`{gl_job}` no tiene comandos cargo/psql en `{CI_FILE}`"));
+        }
+        let wf_name = gl_job.replace(':', "-");
+        let propios = wf_comandos(&wf_job(wf, &wf_name)?);
+        for c in comandos {
+            if !propios.contains(&c) {
+                return Err(format!("`{wf_name}` no ejecuta `{c}` tal cual `{gl_job}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wf_channel() -> String {
+    read("rust-toolchain.toml")
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("channel"))
+        .and_then(|v| v.split('"').nth(1))
+        .expect("rust-toolchain.toml fija channel")
+        .to_string()
+}
+
+/// Copia de `wf` con `from` sustituido por `to`; falla si `from` no esta (una mutacion que no
+/// cambia nada probaria que la guarda pasa, no que detecta).
+fn muta(wf: &str, from: &str, to: &str) -> String {
+    // Solo en lineas de codigo: la cabecera de comentarios cita los mismos comandos y mutarla no
+    // cambiaria nada que la guarda lea.
+    let mut hecho = false;
+    let lines: Vec<String> = wf
+        .lines()
+        .map(|l| {
+            if !hecho && !l.trim_start().starts_with('#') && l.contains(from) {
+                hecho = true;
+                l.replacen(from, to, 1)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    assert!(hecho, "la mutacion no aplica: `{from}` no esta en el codigo de ci.yml");
+    lines.join("\n")
+}
+
+fn ok_en_ci(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("{WF_CI}: {e}");
+    }
+}
+
+#[test]
+fn ci_declara_los_nueve_jobs() {
+    ok_en_ci(wf_comprueba_nueve_jobs(&read(WF_CI)));
+}
+
+#[test]
+fn ci_la_puerta_matematica_no_compila_el_cliente() {
+    ok_en_ci(wf_comprueba_puerta_matematica(&read(WF_CI)));
+}
+
+#[test]
+fn ci_se_dispara_en_pr_y_push_a_main_y_staging_sin_etiquetas() {
+    ok_en_ci(wf_comprueba_disparadores(&read(WF_CI)));
+}
+
+#[test]
+fn ci_solo_usa_runners_hospedados_con_version() {
+    ok_en_ci(wf_comprueba_runners_hospedados(&read(WF_CI)));
+}
+
+#[test]
+fn ci_solo_concede_contents_read() {
+    ok_en_ci(wf_comprueba_permisos(&read(WF_CI)));
+}
+
+#[test]
+fn ci_la_toolchain_es_la_de_rust_toolchain_toml() {
+    ok_en_ci(wf_comprueba_toolchain(&read(WF_CI), &wf_channel()));
+}
+
+#[test]
+fn ci_toda_accion_va_fijada_por_sha() {
+    ok_en_ci(wf_comprueba_acciones_fijadas(&read(WF_CI)));
+}
+
+#[test]
+fn ci_no_referencia_secretos() {
+    ok_en_ci(wf_comprueba_sin_secretos(&read(WF_CI)));
+}
+
+#[test]
+fn ci_cancela_la_ejecucion_anterior() {
+    ok_en_ci(wf_comprueba_concurrencia(&read(WF_CI)));
+}
+
+#[test]
+fn ci_declara_postgres_para_persistencia_y_migraciones() {
+    ok_en_ci(wf_comprueba_postgres(&read(WF_CI)));
+}
+
+#[test]
+fn ci_repite_sin_variacion_los_comandos_de_gitlab() {
+    ok_en_ci(wf_comprueba_paridad(&read(WF_CI), &read(CI_FILE)));
+}
+
+// --- Mutaciones: cada guarda DEBE fallar ante una copia rota del `ci.yml` real ---------------
+
+#[test]
+fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_nueve() {
+    let wf = read(WF_CI);
+    assert!(wf_comprueba_nueve_jobs(&muta(&wf, "  db-migrate:", "  db-migrar:")).is_err());
+    let con_extra = format!("{wf}  extra:\n    runs-on: ubuntu-24.04\n");
+    assert!(wf_comprueba_nueve_jobs(&con_extra).is_err());
+}
+
+#[test]
+fn mutacion_quitar_las_banderas_de_la_puerta_matematica_la_rompe() {
+    let wf = read(WF_CI);
+    for (from, to) in [
+        ("--workspace --exclude client --profile ci", "--workspace --profile ci"),
+        ("--workspace --exclude client --profile ci", "--workspace --exclude client"),
+    ] {
+        assert!(wf_comprueba_puerta_matematica(&muta(&wf, from, to)).is_err());
+    }
+}
+
+#[test]
+fn mutacion_etiquetas_y_pull_request_target_rompen_los_disparadores() {
+    let wf = read(WF_CI);
+    let con_tags = muta(&wf, "push:", "push:\n    tags: ['v*']");
+    assert!(wf_comprueba_disparadores(&con_tags).is_err());
+    let con_target = muta(&wf, "pull_request:", "pull_request_target:");
+    assert!(wf_comprueba_disparadores(&con_target).is_err());
+    let sin_manual = muta(&wf, "workflow_dispatch:", "workflow_call:");
+    assert!(wf_comprueba_disparadores(&sin_manual).is_err());
+}
+
+#[test]
+fn mutacion_runner_propio_o_latest_rompe_la_guarda_de_runners() {
+    let wf = read(WF_CI);
+    assert!(wf_comprueba_runners_hospedados(&muta(&wf, "ubuntu-24.04", "self-hosted")).is_err());
+    assert!(wf_comprueba_runners_hospedados(&muta(&wf, "ubuntu-24.04", "ubuntu-latest")).is_err());
+}
+
+#[test]
+fn mutacion_permisos_de_mas_o_ausentes_rompen_la_guarda() {
+    let wf = read(WF_CI);
+    let escritura = muta(&wf, "contents: read", "contents: write");
+    assert!(wf_comprueba_permisos(&escritura).is_err());
+    let extra = muta(&wf, "contents: read", "contents: read\n  packages: write");
+    assert!(wf_comprueba_permisos(&extra).is_err());
+    assert!(wf_comprueba_permisos(&muta(&wf, "permissions:", "permisos:")).is_err());
+}
+
+#[test]
+fn mutacion_toolchain_distinta_o_flotante_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    let channel = wf_channel();
+    let fija_otra = muta(&wf, "rustup toolchain install", "rustup toolchain install 1.96.0");
+    assert!(wf_comprueba_toolchain(&fija_otra, &channel).is_err());
+    let estable = muta(&wf, "rustup toolchain install", "rustup toolchain install stable");
+    assert!(wf_comprueba_toolchain(&estable, &channel).is_err());
+    // La misma version que el canal es valida, pero sin `rustup toolchain install` a secas el
+    // job deja de leer `rust-toolchain.toml`.
+    let con_canal =
+        muta(&wf, "rustup toolchain install", &format!("rustup toolchain install {channel}"));
+    assert!(wf_comprueba_toolchain(&con_canal, &channel).is_err());
+    // Y un canal de referencia distinto del declarado en el workflow no puede colarse.
+    let imagen = format!("{wf}\n# nota\n    image: rust:1.1.1\n");
+    assert!(wf_comprueba_toolchain(&imagen, &channel).is_err());
+}
+
+#[test]
+fn mutacion_accion_sin_sha_o_sin_version_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    let sha = wf_usos(&wf).first().and_then(|(v, _)| v.split_once('@').map(|(_, s)| s.to_string()));
+    let sha = sha.expect("ci.yml usa al menos una accion");
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &sha, "v4")).is_err());
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &sha, &sha[..39])).is_err());
+    // Quitar el comentario con la version tambien la rompe.
+    let borrado: String = wf
+        .lines()
+        .map(|l| if l.contains(&sha) { l.split(" #").next().unwrap_or(l) } else { l })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(wf_comprueba_acciones_fijadas(&borrado).is_err());
+}
+
+#[test]
+fn mutacion_un_secreto_rompe_la_guarda_pero_github_token_no() {
+    let wf = read(WF_CI);
+    let con_secreto = format!("{wf}\n    env:\n      X: ${{{{ secrets.GITLAB_MIRROR_TOKEN }}}}\n");
+    assert!(wf_comprueba_sin_secretos(&con_secreto).is_err());
+    let con_token = format!("{wf}\n    env:\n      X: ${{{{ secrets.GITHUB_TOKEN }}}}\n");
+    assert!(wf_comprueba_sin_secretos(&con_token).is_ok());
+}
+
+#[test]
+fn mutacion_concurrencia_sin_cancelar_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    let sin_cancelar = muta(&wf, "cancel-in-progress: true", "cancel-in-progress: false");
+    assert!(wf_comprueba_concurrencia(&sin_cancelar).is_err());
+    assert!(wf_comprueba_concurrencia(&muta(&wf, "concurrency:", "concurrencia:")).is_err());
+}
+
+#[test]
+fn mutacion_postgres_mal_declarado_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    assert!(wf_comprueba_postgres(&muta(&wf, "container: postgres:16", "container: postgres:15"))
+        .is_err());
+    assert!(wf_comprueba_postgres(&muta(
+        &wf,
+        "psql -v ON_ERROR_STOP=1 -f db/seed.sql",
+        "psql -f db/seed.sql"
+    ))
+    .is_err());
+    assert!(wf_comprueba_postgres(&muta(&wf, "DATABASE_URL:", "DB_URL:")).is_err());
+}
+
+#[test]
+fn mutacion_cualquier_variacion_de_un_comando_rompe_la_paridad() {
+    let wf = read(WF_CI);
+    let gl = read(CI_FILE);
+    for (from, to) in [
+        (
+            "cargo clippy --workspace --exclude client --all-targets -- -D warnings",
+            "cargo clippy --workspace --exclude client -- -D warnings",
+        ),
+        (
+            "cargo clippy -p client --all-targets -- -D warnings",
+            "cargo clippy -p client --all-targets",
+        ),
+        ("cargo fmt --all --check", "cargo fmt --all"),
+        ("cargo test -p client", "cargo test -p client --release"),
+        (
+            "cargo build --target wasm32-unknown-unknown -p client",
+            "cargo check --target wasm32-unknown-unknown -p client",
+        ),
+        (
+            "cargo build --target wasm32-unknown-unknown -p figure-worker",
+            "cargo build -p figure-worker",
+        ),
+        ("cargo test -p persistence", "cargo test -p persistence --lib"),
+        (
+            "psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql",
+            "psql -f db/migrations/0001_init.down.sql",
+        ),
+    ] {
+        assert!(wf_comprueba_paridad(&muta(&wf, from, to), &gl).is_err(), "no detecta `{to}`");
+    }
+}
+
+#[test]
+fn la_paridad_lee_los_comandos_de_gitlab_de_cada_job() {
+    let gl = read(CI_FILE);
+    assert_eq!(gitlab_comandos(&gl, "client:test"), ["cargo test -p client"]);
+    assert_eq!(gitlab_comandos(&gl, "db:migrate").len(), 4, "pg_isready y los tres psql");
+    assert_eq!(wf_versiones("rustup 1.97.1 y 2.0 y v4.2.2"), ["1.97.1", "4.2.2"]);
+}
