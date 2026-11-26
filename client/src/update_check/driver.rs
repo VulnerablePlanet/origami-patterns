@@ -324,8 +324,7 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
-    const NUEVA: &str =
-        r#"{"tag_name":"v0.2.0","_links":{"self":"https://gitlab.example/r/v0.2.0"}}"#;
+    const NUEVA: &str = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"}"#;
 
     struct Mundo {
         _tmp: tempfile::TempDir,
@@ -435,7 +434,8 @@ mod tests {
             toasts[0].action,
             Some(ToastAction::Update {
                 tag: "v0.2.0".to_string(),
-                url: "https://gitlab.example/r/v0.2.0".to_string()
+                url: "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"
+                    .to_string()
             })
         );
     }
@@ -471,8 +471,7 @@ mod tests {
     fn la_misma_version_o_una_anterior_no_avisa() {
         for tag in ["v0.1.0", "v0.0.9"] {
             let cuerpo: &'static str = Box::leak(
-                format!(r#"{{"tag_name":"{tag}","_links":{{"self":"https://x/r"}}}}"#)
-                    .into_boxed_str(),
+                format!(r#"{{"tag_name":"{tag}","html_url":"https://x/r"}}"#).into_boxed_str(),
             );
             let mut m = mundo(Ok(cuerpo), None, None);
             m.pasos(5);
@@ -494,12 +493,14 @@ mod tests {
     /// Spec «silencio sin red o con error»: ni aviso, ni error visible, ni panico.
     #[test]
     fn cualquier_fallo_es_silencio() {
-        let casos: [Result<&'static str, &'static str>; 5] = [
+        let casos: [Result<&'static str, &'static str>; 7] = [
             Err("sin conexion"),
             Ok("<html>502</html>"),
             Ok("{"),
-            Ok(r#"{"message":"404 Not found"}"#),
-            Ok(r#"{"tag_name":"v9.0.0","_links":{"self":"javascript:alert(1)"}}"#),
+            Ok(r#"{"message":"Not Found"}"#),
+            Ok(r#"{"tag_name":"v9.0.0","html_url":"javascript:alert(1)"}"#),
+            Ok(r#"{"tag_name":"v9.0.0","html_url":"https://x/r","draft":true}"#),
+            Ok(r#"{"tag_name":"v9.0.0","html_url":"https://x/r","prerelease":true}"#),
         ];
         for respuesta in casos {
             let mut m = mundo(respuesta, None, None);
@@ -632,7 +633,10 @@ mod tests {
         let mut c = crate::project_store::StoreClientRes::inline();
         m.projects.apply_intent(crate::projects_ui::Intent::UpdateOpen(id), 0.0, &mut c);
         m.pasos(1);
-        assert_eq!(*m.abiertas.lock().unwrap(), ["https://gitlab.example/r/v0.2.0"]);
+        assert_eq!(
+            *m.abiertas.lock().unwrap(),
+            ["https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"]
+        );
         assert_eq!(m.en_disco().dismissed_update, None);
     }
 
