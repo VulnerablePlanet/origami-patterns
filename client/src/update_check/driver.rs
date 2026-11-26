@@ -773,6 +773,31 @@ mod tests {
         }
     }
 
+    /// Spec «limite de peticiones»: 60/h anonimas. Un 403 o un 429 no es un cuerpo que leer.
+    #[test]
+    fn el_limite_de_peticiones_de_la_api_es_un_error_sin_cuerpo_que_leer() {
+        let limite = r#"{"message":"API rate limit exceeded for 203.0.113.7.","status":"403"}"#;
+        for status in [403, 429] {
+            assert!(response_body(status, Some(limite)).is_err(), "{status}");
+            assert!(response_body(status, None).is_err(), "{status} sin texto");
+        }
+    }
+
+    /// Y de punta a punta: el 403/429 no deja aviso, ni error visible, ni segunda consulta.
+    #[test]
+    fn un_limite_de_peticiones_no_avisa_ni_se_reintenta() {
+        for status in [403u16, 429] {
+            let limite = response_body(status, Some(r#"{"message":"API rate limit exceeded"}"#));
+            let cuerpo: &'static str = Box::leak(format!("{limite:?}").into_boxed_str());
+            let mut m = mundo(Err(cuerpo), None, None);
+            m.pasos(20);
+            assert_eq!(m.consultas(), 1, "{status}: una sola peticion, sin reintento");
+            assert_eq!(m.avisos_de_version(), 0, "{status}");
+            assert!(m.projects.toasts.items().is_empty(), "{status}");
+            assert!(m.projects.notices().is_empty(), "{status}: ni un error visible");
+        }
+    }
+
     #[test]
     fn el_cuerpo_solo_vale_con_2xx_y_texto() {
         assert_eq!(response_body(200, Some("{}")), Ok("{}".to_string()));
