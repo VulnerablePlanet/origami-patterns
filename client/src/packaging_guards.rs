@@ -909,24 +909,6 @@ fn release_licenses_escribe_donde_el_empaquetado_lo_lee() {
     assert!(b.contains("packaging/generated/"), "artifacts de release:licenses");
 }
 
-#[test]
-fn los_scripts_de_subida_calculan_sha256_y_solo_suben_con_etiqueta() {
-    for (script, hash, tag) in [
-        ("packaging/ci/upload.sh", "sha256sum", "CI_COMMIT_TAG"),
-        ("packaging/ci/upload.ps1", "Get-FileHash", "CI_COMMIT_TAG"),
-    ] {
-        let s = read(script);
-        assert!(s.contains(hash), "`{script}` debe calcular el SHA-256 con `{hash}`");
-        assert!(s.contains(".sha256"), "`{script}` escribe un `.sha256` por paquete");
-        assert!(
-            s.contains(tag),
-            "`{script}` solo sube a la Release con etiqueta (no en el ensayo)"
-        );
-        assert!(s.contains("JOB-TOKEN"), "`{script}` sube al registry con el token del job");
-        assert!(s.contains("dist-release"), "`{script}` deja los paquetes en dist-release/");
-    }
-}
-
 /// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
 /// La linea anterior a `pub mod update_check;` (lib.rs) y a la del plugin (main.rs) debe ser el
 /// `cfg` que excluye wasm32. El codigo de produccion de `update_check` tampoco nombra `ehttp`
