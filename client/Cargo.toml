@@ -26,6 +26,9 @@ product-name = "Origami Patterns"
 # FIJO: sin el, el packager lo deriva del primer autor y cambiaria con `authors`.
 identifier = "com.origamipatterns.editor"
 publisher = "Origami Patterns"
+# El packager NO lo toma de `repository`: sin esto el `.deb` no escribe `Homepage:`. Lo fija una
+# guarda de `packaging_guards.rs` a `https://github.com/` + `RELEASE_REPO` (update_check/driver.rs).
+homepage = "https://github.com/VulnerablePlanet/origami-patterns"
 description = "Editor de patrones de origami"
 # Segunda linea de `Description:` del `.deb`; sin ella el packager escribe ` (none)`.
 long-description = "Editor de escritorio para disenar, importar y plegar patrones de origami (crease patterns): dibuja pliegues, comprueba que el patron pliega y lo simula en 3D."
