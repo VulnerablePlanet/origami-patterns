@@ -50,7 +50,7 @@
 - [ ] 3.5 Actualizar `projects_ui/{paint,tests_actualizacion}.rs` (`gitlab.example` → `github.example`) y fixtures. Dep: 3.2.
 - [ ] 3.6 [G] RED/GREEN coherencia: `repository` de `Cargo.toml` = `https://github.com/` + `RELEASE_REPO`. Editar `Cargo.toml` (`repository`; `authors` intacto) y `client/Cargo.toml` (`homepage` en `[package.metadata.packager]`). Dep: 3.1.
 - [ ] 3.7 Actualizar `README.md`, `client/README.md`, `db/README.md`, comentario de `rust-toolchain.toml`, comentario de `ai-service/Dockerfile`, `openspec/config.yaml` (GitHub fuente de verdad, GitLab espejo). Hecho: sin enlaces a GitLab como primario.
-- [ ] 3.8 Crear `docs/adr/0015-ci-y-releases-en-github.md` (supera D12 de ADR-0014, etapa 1, la mención a `.gitlab-ci.yml` de D10 y la guarda NSIS; D11 en contenedor; incluye D-espejo y no-archivado) y una línea «Superado en parte por ADR-0015» en ADR-0014.
+- [x] 3.8 Crear `docs/adr/0015-ci-y-releases-en-github.md` (supera D12 de ADR-0014, etapa 1, la mención a `.gitlab-ci.yml` de D10 y la guarda NSIS; D11 en contenedor; incluye D-espejo y no-archivado) y una línea «Superado en parte por ADR-0015» en ADR-0014.
 - [ ] 3.9 Marcar 6.5, 6.6 y 6.7 de `openspec/changes/instalador-escritorio/tasks.md` como «sustituida por migracion-github» (6.5 ensayo y 6.7 token: sustituidas; 6.6 runner Windows: ya no hace falta).
 - [ ] 3.10 Cierre de lote 3 (puertas de código) + push; MR a `staging` en GitLab. Dep: 3.1-3.9.
 - [ ] 3.11 [CI] `cargo test -p client --lib` verde en GitLab Y en `ci.yml` (dispatch). Dep: 3.10.
