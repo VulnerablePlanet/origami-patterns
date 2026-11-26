@@ -9,7 +9,7 @@ members = ["engine", "data", "ai-service", "client", "persistence", "editor-core
 version = "0.1.0"
 license = "Apache-2.0"
 authors = ["Sergio Andres Botero Castro <boterocastrosergioandres@gmail.com>"]
-repository = "https://gitlab.com/recyclators/origami-patterns"
+repository = "https://github.com/VulnerablePlanet/origami-patterns"
 publish = false
 
 # Perfil de la CI: OPTIMIZADO pero con las comprobaciones de debug PUESTAS.

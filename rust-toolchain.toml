@@ -2,14 +2,14 @@
 # cualquier colaborador. Antes de este archivo el CI usaba `image: rust:latest`
 # — un blanco móvil: cualquier release de Rust podía romper el pipeline sin que
 # nadie hubiera tocado el código, y un fallo así es indistinguible de una
-# regresión propia. La puerta de verificación (ver `.gitlab-ci.yml`) no puede
+# regresión propia. La puerta de verificación (ver `.github/workflows/ci.yml`) no puede
 # depender de una variable que no controlamos.
 #
 # 1.97.1 es la toolchain con la que se cierran las Fases 6-8. `Cargo.lock`
 # resuelve bevy 0.18.1 y bevy_egui 0.39.1, que compilan con ella.
 #
 # `targets` hace que rustup instale wasm32-unknown-unknown solo, sin el
-# `rustup target add` manual que pedía el README: el job client:wasm-build y
+# `rustup target add` manual que pedía el README: el job client-wasm-build y
 # el `trunk serve` del visor web lo necesitan.
 #
 # OJO — este archivo lo lee RUSTUP. Si instalaste Rust con el instalador MSI

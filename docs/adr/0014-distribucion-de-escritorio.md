@@ -1,6 +1,9 @@
 # ADR-0014 — Distribución de escritorio: instaladores para Windows y Linux
 
-- **Estado:** aceptada (2026-11-24). Cambio SDD `instalador-escritorio`. Es
+- **Estado:** aceptada (2026-11-24). **Superado en parte por
+  [ADR-0015](0015-ci-y-releases-en-github.md)** (CI y releases pasan a GitHub: D12, la
+  etapa 1 de la actualización, la mención de `.gitlab-ci.yml` en D10 y en la guarda NSIS,
+  y la forma de D11). Cambio SDD `instalador-escritorio`. Es
   compatible con el [ADR-0013](0013-almacen-local-de-proyectos.md) (la carpeta de
   proyectos es de la persona usuaria, nunca de la instalación) y con el ADR-0011
   («Identidad en escritorio y web», loopback `127.0.0.1`, sin esquema URI): este

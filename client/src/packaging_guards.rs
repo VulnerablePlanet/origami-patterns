@@ -103,6 +103,7 @@ fn about_toml_acepta_la_lista_del_diseno_y_los_dos_targets() {
         "Apache-2.0",
         "Apache-2.0 WITH LLVM-exception",
         "MIT",
+        "MIT-0",
         "BSD-2-Clause",
         "BSD-3-Clause",
         "ISC",
@@ -362,7 +363,7 @@ fn nsis_base_version(template: &str) -> Option<&str> {
     template.lines().next()?.strip_prefix("; BASE: cargo-packager ")?.split_whitespace().next()
 }
 
-/// Versiones fijadas con `cargo install cargo-packager ... --version X` en un `.gitlab-ci.yml`.
+/// Versiones fijadas con `cargo install cargo-packager ... --version X` en un workflow.
 fn ci_packager_versions(ci: &str) -> Vec<String> {
     ci.lines()
         .filter(|l| l.contains("cargo install") && l.contains("cargo-packager"))
@@ -511,13 +512,11 @@ fn la_base_de_la_plantilla_coincide_con_la_version_del_packager_de_la_ci() {
         repo_root().join(format!("packaging/nsis/installer-{base}.nsi")).is_file(),
         "falta la copia prístina `installer-{base}.nsi` de la base declarada"
     );
-    // Subir el packager sin rehacer la plantilla en el mismo commit rompe esto. Mientras el CI
-    // de release no exista (lote 6) no hay versiones que comparar.
-    for v in ci_packager_versions(&read(".gitlab-ci.yml")) {
-        assert_eq!(
-            v, base,
-            "`.gitlab-ci.yml` instala cargo-packager {v}, la plantilla es de {base}"
-        );
+    // Subir el packager sin rehacer la plantilla en el mismo commit rompe esto.
+    let versiones = ci_packager_versions(&read(WF_REL));
+    assert!(!versiones.is_empty(), "`{WF_REL}` no instala cargo-packager: la guarda iria en vacio");
+    for v in versiones {
+        assert_eq!(v, base, "`{WF_REL}` instala cargo-packager {v}, la plantilla es de {base}");
     }
 }
 
@@ -569,17 +568,15 @@ fn la_guarda_de_expresiones_escapadas_distingue_una_y_dos_barras() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CI de release (lote 6): guardas sobre `.gitlab-ci.yml`.
+// LECTOR MINIMO DE `.gitlab-ci.yml`, solo para la guarda de paridad (tarea 1.10).
 //
-// No se parsea el YAML entero (no hay dependencia de YAML en el arbol y no se añade una para
-// esto): el fichero es plano, con claves de primer nivel (jobs, plantillas, `workflow`...) y todo
-// lo demas indentado. Se trocea por esas claves y cada guarda mira el texto de SU bloque. La
-// validacion de sintaxis la hace `glab ci lint`/un parser real fuera de los tests.
+// Las guardas propias de GitLab (etapas, `workflow:rules`, plantillas `extends`, `glab`...) se
+// borraron en el lote 2 (tarea 2.4): describian un mecanismo que ya no existe, y su sustituto es
+// estructural (ver las de `release.yml`). Esto es lo unico que se queda, y se retira en el corte
+// junto con `.gitlab-ci.yml` (tarea 4.6).
 // ---------------------------------------------------------------------------------------------
 
 const CI_FILE: &str = ".gitlab-ci.yml";
-/// Claves de primer nivel que NO son jobs.
-const CI_RESERVED: [&str; 6] = ["stages", "workflow", "default", "variables", "include", "cache"];
 /// Los jobs de verificacion que existian antes del lote 6 (los nombres, no un numero).
 const CI_JOBS_DE_PRUEBA: [&str; 9] = [
     "engine:test",
@@ -591,13 +588,6 @@ const CI_JOBS_DE_PRUEBA: [&str; 9] = [
     "figure-worker:wasm-build",
     "persistence:test",
     "db:migrate",
-];
-const CI_JOBS_DE_RELEASE: [&str; 5] = [
-    "release:check-tag",
-    "release:licenses",
-    "package:windows",
-    "package:linux",
-    "release:publish",
 ];
 
 /// Bloques de primer nivel `(clave, texto)`; el texto incluye la linea de la clave y omite los
@@ -632,299 +622,6 @@ fn ci_block(ci: &str, name: &str) -> String {
         .find(|(k, _)| k == name)
         .unwrap_or_else(|| panic!("`{CI_FILE}` no declara `{name}`"))
         .1
-}
-
-/// Nombres de job: claves de primer nivel que no son reservadas ni plantillas (`.x`).
-fn ci_job_names(ci: &str) -> Vec<String> {
-    ci_blocks(ci)
-        .into_iter()
-        .map(|(k, _)| k)
-        .filter(|k| !k.starts_with('.') && !CI_RESERVED.contains(&k.as_str()))
-        .collect()
-}
-
-/// Plantillas de `extends:` de un bloque (`extends: .a` o `extends: [.a, .b]`).
-fn ci_extends(block: &str) -> Vec<String> {
-    block
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("extends:"))
-        .flat_map(|v| {
-            v.trim()
-                .trim_matches(['[', ']'])
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn ci_tiene_rules_propias(block: &str) -> bool {
-    block.lines().any(|l| l.starts_with("  rules:"))
-}
-
-fn es_job_de_release(name: &str) -> bool {
-    name.starts_with("release:") || name.starts_with("package:")
-}
-
-#[test]
-fn el_lector_de_bloques_separa_trabajos_y_plantillas() {
-    let ci = "# c\nstages:\n  - test\n\n.t:\n  rules:\n    - when: always\njob:a:\n  extends: .t\n  script:\n    - x: y\n";
-    let keys: Vec<_> = ci_blocks(ci).into_iter().map(|(k, _)| k).collect();
-    assert_eq!(keys, ["stages", ".t", "job:a"]);
-    assert_eq!(ci_job_names(ci), ["job:a"]);
-    assert_eq!(ci_extends(&ci_block(ci, "job:a")), [".t"]);
-    assert_eq!(ci_extends("j:\n  extends: [.a, .b]\n"), [".a", ".b"]);
-    assert!(ci_tiene_rules_propias(&ci_block(ci, ".t")));
-    assert!(!ci_tiene_rules_propias(&ci_block(ci, "job:a")));
-}
-
-#[test]
-fn las_etapas_son_test_package_release() {
-    let stages = ci_block(&read(CI_FILE), "stages");
-    let items: Vec<_> =
-        stages.lines().skip(1).map(|l| l.trim().trim_start_matches("- ").to_string()).collect();
-    assert_eq!(items, ["test", "package", "release"]);
-}
-
-#[test]
-fn el_workflow_acepta_etiquetas_de_release_y_conserva_sus_reglas() {
-    let wf = ci_block(&read(CI_FILE), "workflow");
-    for rule in [
-        r#"$CI_PIPELINE_SOURCE == "merge_request_event""#,
-        "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH",
-        r#"$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api""#,
-        r"$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/",
-    ] {
-        assert!(wf.contains(rule), "`workflow:rules` perdio `{rule}`:\n{wf}");
-    }
-}
-
-#[test]
-fn la_plantilla_no_en_etiqueta_excluye_etiquetas_y_deja_pasar_el_resto() {
-    let t = ci_block(&read(CI_FILE), ".no_en_etiqueta");
-    let tag = t.find("if: $CI_COMMIT_TAG").expect("excluye las etiquetas");
-    let never = t.find("when: never").expect("con `when: never`");
-    let resto = t.rfind("when: on_success").expect("y deja pasar el resto");
-    assert!(tag < never && never < resto, "orden de reglas incorrecto:\n{t}");
-}
-
-#[test]
-fn los_jobs_de_prueba_existen_y_no_corren_en_etiquetas() {
-    let ci = read(CI_FILE);
-    let names = ci_job_names(&ci);
-    for job in CI_JOBS_DE_PRUEBA {
-        assert!(names.iter().any(|n| n == job), "falta el job existente `{job}`");
-    }
-    // Todo job que no es de release es de prueba (los reales, no un numero fijo).
-    for job in names.iter().filter(|n| !es_job_de_release(n)) {
-        let block = ci_block(&ci, job);
-        if job == "db:migrate" {
-            continue; // lleva sus propias reglas, ver la guarda de abajo
-        }
-        assert!(
-            ci_extends(&block).iter().any(|e| e == ".no_en_etiqueta"),
-            "`{job}` debe llevar `extends: .no_en_etiqueta` (no corre en etiquetas)"
-        );
-        assert!(!ci_tiene_rules_propias(&block), "`{job}` pisaria las reglas de la plantilla");
-    }
-}
-
-#[test]
-fn db_migrate_no_corre_en_etiquetas_y_conserva_su_regla_de_cambios() {
-    let b = ci_block(&read(CI_FILE), "db:migrate");
-    let tag = b.find("if: $CI_COMMIT_TAG").expect("excluye las etiquetas");
-    let never = b.find("when: never").expect("con `when: never`");
-    let changes = b.find("changes:").expect("conserva `changes:`");
-    assert!(b.contains("db/**/*"), "perdio la regla `changes: db/**/*`");
-    assert!(tag < never && never < changes, "la exclusion va ANTES de `changes`:\n{b}");
-}
-
-/// Decision del usuario (2026-11-23): el ensayo `RELEASE_DRY_RUN=1` SOLO empaqueta. Se lanza sobre
-/// `staging` (las pruebas ya pasaron en el MR) y en el mismo Docker `engine:test` competiria con
-/// el empaquetado. Los jobs de prueba y `db:migrate` quedan fuera del ensayo.
-#[test]
-fn el_ensayo_solo_empaqueta_y_no_corre_pruebas_ni_db_migrate() {
-    let ci = read(CI_FILE);
-    let dry = r#"if: $RELEASE_DRY_RUN == "1""#;
-    let plantilla = ci_block(&ci, ".no_en_etiqueta");
-    let d = plantilla.find(dry).expect("`.no_en_etiqueta` excluye el ensayo");
-    let never = plantilla[d..].find("when: never").expect("con `when: never`") + d;
-    let resto = plantilla.rfind("when: on_success").expect("y deja pasar el resto");
-    assert!(never < resto, "la exclusion del ensayo va ANTES de `when: on_success`:\n{plantilla}");
-
-    let b = ci_block(&ci, "db:migrate");
-    let d = b.find(dry).expect("`db:migrate` excluye el ensayo");
-    let never = b[d..].find("when: never").expect("con `when: never`") + d;
-    let changes = b.find("changes:").expect("conserva `changes:`");
-    assert!(never < changes, "la exclusion del ensayo va ANTES de `changes`:\n{b}");
-}
-
-#[test]
-fn los_jobs_de_release_solo_corren_en_etiqueta_o_ensayo() {
-    let ci = read(CI_FILE);
-    let names = ci_job_names(&ci);
-    for job in CI_JOBS_DE_RELEASE {
-        assert!(names.iter().any(|n| n == job), "falta el job de release `{job}`");
-        let block = ci_block(&ci, job);
-        assert!(!ci_tiene_rules_propias(&block), "`{job}` pisaria las reglas de su plantilla");
-    }
-    // Ninguna otra cosa se llama release:/package: sin estar en la lista.
-    for n in names.iter().filter(|n| es_job_de_release(n)) {
-        assert!(CI_JOBS_DE_RELEASE.contains(&n.as_str()), "job de release no vigilado: `{n}`");
-    }
-    let release = ci_block(&ci, ".release");
-    assert!(release.contains("if: $CI_COMMIT_TAG"), "{release}");
-    assert!(
-        release.contains(r#"$RELEASE_DRY_RUN == "1" && $CI_PIPELINE_SOURCE == "web""#),
-        "el ensayo solo vale en un pipeline lanzado a mano:\n{release}"
-    );
-    for job in ["release:licenses", "package:windows", "package:linux"] {
-        assert_eq!(ci_extends(&ci_block(&ci, job)), [".release"], "`{job}` debe extender .release");
-    }
-}
-
-#[test]
-fn check_tag_y_publish_nunca_corren_en_el_ensayo() {
-    let ci = read(CI_FILE);
-    let solo = ci_block(&ci, ".release_solo_etiqueta");
-    assert!(solo.contains(r#"if: $CI_COMMIT_TAG && $RELEASE_DRY_RUN != "1""#), "{solo}");
-    assert!(!solo.contains(r#"$RELEASE_DRY_RUN == "1""#), "{solo}");
-    for job in ["release:check-tag", "release:publish"] {
-        assert_eq!(
-            ci_extends(&ci_block(&ci, job)),
-            [".release_solo_etiqueta"],
-            "`{job}` debe extender .release_solo_etiqueta"
-        );
-    }
-}
-
-#[test]
-fn los_paquetes_no_exigen_check_tag_en_el_ensayo() {
-    // En el ensayo `release:check-tag` no existe: un `needs` normal haria fallar el pipeline.
-    let ci = read(CI_FILE);
-    for job in ["package:windows", "package:linux"] {
-        let b = ci_block(&ci, job);
-        assert!(
-            b.contains("job: release:check-tag") && b.contains("optional: true"),
-            "`{job}` debe necesitar `release:check-tag` como opcional:\n{b}"
-        );
-        assert!(b.contains("release:licenses"), "`{job}` necesita las licencias");
-    }
-}
-
-#[test]
-fn package_windows_usa_el_runner_etiquetado_windows_y_linux_no() {
-    let ci = read(CI_FILE);
-    let win = ci_block(&ci, "package:windows");
-    assert!(win.contains("tags: [windows]"), "package:windows va al runner shell:\n{win}");
-    assert!(!ci_block(&ci, "package:linux").contains("tags:"), "package:linux va al runner Docker");
-    assert!(ci_block(&ci, "package:linux").contains("image: ubuntu:22.04"));
-}
-
-#[test]
-fn los_dos_jobs_de_paquete_instalan_el_packager_de_la_plantilla() {
-    // Esta guarda hace REAL la comparacion de `la_base_de_la_plantilla_coincide...`: sin ella,
-    // un CI sin la linea de instalacion la dejaria pasar en vacio.
-    let ci = read(CI_FILE);
-    let base = nsis_base_version(&read(NSIS_TEMPLATE)).unwrap().to_string();
-    for job in ["package:windows", "package:linux"] {
-        let v = ci_packager_versions(&ci_block(&ci, job));
-        assert_eq!(v, std::slice::from_ref(&base), "`{job}` debe instalar cargo-packager {base}");
-    }
-    assert_eq!(ci_packager_versions(&ci).len(), 2, "solo los dos jobs de paquete lo instalan");
-}
-
-#[test]
-fn package_linux_fija_la_toolchain_del_repo() {
-    let toolchain = read("rust-toolchain.toml");
-    let channel = toolchain
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("channel"))
-        .and_then(|v| v.split('"').nth(1))
-        .expect("rust-toolchain.toml fija channel")
-        .to_string();
-    let b = ci_block(&read(CI_FILE), "package:linux");
-    assert!(b.contains(&format!("--default-toolchain {channel}")), "rustup-init != {channel}");
-    assert!(
-        b.contains(&format!("RUSTUP_TOOLCHAIN: \"{channel}\"")),
-        "RUSTUP_TOOLCHAIN != {channel}"
-    );
-    assert!(b.contains("sha256sum -c"), "rustup-init debe verificarse con su suma");
-}
-
-#[test]
-fn package_linux_instala_las_dependencias_medidas_en_el_spike() {
-    let b = ci_block(&read(CI_FILE), "package:linux");
-    for dep in ["build-essential", "pkg-config", "libwayland-dev", "file", "curl"] {
-        assert!(b.contains(dep), "falta `{dep}` en el apt-get de package:linux");
-    }
-    assert!(b.contains("--formats deb,appimage"));
-    assert!(b.contains("APPIMAGE_EXTRACT_AND_RUN"), "el AppImage corre sin FUSE");
-}
-
-#[test]
-fn release_publish_usa_glab_y_no_release_cli() {
-    let ci = read(CI_FILE);
-    let b = ci_block(&ci, "release:publish");
-    assert!(b.contains("glab release create"), "{b}");
-    assert!(b.contains("--assets-links"), "{b}");
-    assert!(b.contains("RELEASE_TOKEN"), "plan B documentado si CI_JOB_TOKEN no basta");
-    assert!(!ci.contains("release-cli"), "release-cli esta deprecado (design D12)");
-    assert!(
-        !b.lines().any(|l| l.starts_with("  release:")),
-        "no usar la clave `release:` del YAML"
-    );
-}
-
-#[test]
-fn check_tag_compila_version_rs_suelto_y_este_es_std_puro() {
-    let b = ci_block(&read(CI_FILE), "release:check-tag");
-    let path = "client/src/update_check/version.rs";
-    assert!(b.contains("rustc") && b.contains("--test") && b.contains(path), "{b}");
-    let src = read(path);
-    let code: Vec<_> = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    assert!(
-        !code.iter().any(|l| l.contains("crate::")),
-        "`{path}` lo compila `rustc --test` suelto: no puede usar `crate::`"
-    );
-    assert!(src.contains("fn la_etiqueta_de_ci_coincide"), "el test que lee CI_COMMIT_TAG");
-}
-
-#[test]
-fn release_licenses_escribe_donde_el_empaquetado_lo_lee() {
-    let ci = read(CI_FILE);
-    let b = ci_block(&ci, "release:licenses");
-    for path in ["packaging/about/about.toml", "packaging/about/about.hbs"] {
-        assert!(b.contains(path), "cargo about debe usar `{path}`");
-        assert!(repo_root().join(path).is_file(), "`{path}` no existe");
-    }
-    assert!(b.contains("cargo install cargo-about --locked --version"), "{b}");
-    assert!(b.contains("packaging/generated/THIRD_PARTY_LICENSES.html"), "{b}");
-    assert!(
-        read("client/Cargo.toml").contains("../packaging/generated/THIRD_PARTY_LICENSES.html"),
-        "el empaquetado debe leer el mismo archivo que genera el job"
-    );
-    // Los paquetes lo reciben como artefacto del job (el repo no lo versiona).
-    assert!(b.contains("packaging/generated/"), "artifacts de release:licenses");
-}
-
-#[test]
-fn los_scripts_de_subida_calculan_sha256_y_solo_suben_con_etiqueta() {
-    for (script, hash, tag) in [
-        ("packaging/ci/upload.sh", "sha256sum", "CI_COMMIT_TAG"),
-        ("packaging/ci/upload.ps1", "Get-FileHash", "CI_COMMIT_TAG"),
-    ] {
-        let s = read(script);
-        assert!(s.contains(hash), "`{script}` debe calcular el SHA-256 con `{hash}`");
-        assert!(s.contains(".sha256"), "`{script}` escribe un `.sha256` por paquete");
-        assert!(
-            s.contains(tag),
-            "`{script}` solo sube a la Release con etiqueta (no en el ensayo)"
-        );
-        assert!(s.contains("JOB-TOKEN"), "`{script}` sube al registry con el token del job");
-        assert!(s.contains("dist-release"), "`{script}` deja los paquetes en dist-release/");
-    }
 }
 
 /// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
@@ -983,4 +680,1443 @@ fn el_deb_instala_las_licencias_de_terceros_en_la_ruta_estandar_de_debian() {
         ),
         "el .deb debe llevar THIRD_PARTY_LICENSES.html en usr/share/doc/origami-patterns/"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// GUARDAS DE `.github/workflows/*.yml` (change `migracion-github`, lote 1).
+//
+// Misma idea que el lector de `.gitlab-ci.yml` de arriba: sin parser YAML (no hay dependencia y
+// no se justifica una por esto), se trocea el texto por indentacion. Un workflow de Actions tiene
+// DOS niveles que importan: las claves de columna 0 (`on`, `permissions`, `concurrency`, `jobs`)
+// y, bajo `jobs:`, las de DOS espacios (los jobs). Cada guarda mira el texto de SU bloque.
+// ---------------------------------------------------------------------------------------------
+
+const WF_CI: &str = ".github/workflows/ci.yml";
+
+/// Lineas utiles de un workflow: sin lineas vacias ni comentarios de linea completa.
+fn wf_lines(wf: &str) -> Vec<&str> {
+    wf.lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim_start().is_empty() && !l.trim_start().starts_with('#'))
+        .collect()
+}
+
+/// Bloques de columna 0 `(clave, texto)`; el texto incluye la linea de la clave.
+fn wf_top(wf: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in wf_lines(wf) {
+        let top = !line.starts_with(' ') && !line.starts_with('-') && !line.starts_with('\t');
+        match line.split_once(':') {
+            Some((key, _)) if top => {
+                out.push((key.trim().trim_matches('"').to_string(), format!("{line}\n")));
+            }
+            _ => {
+                if let Some((_, body)) = out.last_mut() {
+                    body.push_str(line);
+                    body.push('\n');
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Jobs `(nombre, texto)`: las claves de DOS espacios bajo `jobs:`.
+fn wf_jobs(wf: &str) -> Vec<(String, String)> {
+    let Some((_, jobs)) = wf_top(wf).into_iter().find(|(k, _)| k == "jobs") else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String)> = Vec::new();
+    for line in jobs.lines().skip(1) {
+        let key = line
+            .strip_prefix("  ")
+            .filter(|r| !r.starts_with(' ') && !r.starts_with('-'))
+            .and_then(|r| r.split_once(':'));
+        if let Some((name, _)) = key {
+            out.push((name.trim().to_string(), format!("{line}\n")));
+        } else if let Some((_, body)) = out.last_mut() {
+            body.push_str(line);
+            body.push('\n');
+        }
+    }
+    out
+}
+
+#[test]
+fn el_lector_de_workflows_separa_claves_de_columna_0_y_jobs_de_dos_espacios() {
+    let wf = "# c\nname: CI\non:\n  push:\n    branches: [main]\n\njobs:\n  uno:\n    runs-on: x\n    steps:\n      - run: a\n  # otro\n  dos:\n    runs-on: y\npermissions:\n  contents: read\n";
+    let top: Vec<_> = wf_top(wf).into_iter().map(|(k, _)| k).collect();
+    assert_eq!(top, ["name", "on", "jobs", "permissions"]);
+    let jobs = wf_jobs(wf);
+    let names: Vec<_> = jobs.iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(names, ["uno", "dos"]);
+    assert!(jobs[0].1.contains("- run: a"), "el cuerpo de `uno` incluye sus pasos");
+    assert!(!jobs[0].1.contains("runs-on: y"), "no se cuela el cuerpo de `dos`");
+    // Una clave de dos espacios FUERA de `jobs:` (la de `on`) no es un job.
+    assert!(!names.contains(&"push"));
+    assert!(wf_jobs("name: x\n").is_empty());
+}
+
+// --- `ci.yml`: guardas (tareas 1.8 y 1.10) ---------------------------------------------------
+//
+// Cada regla es una funcion PURA `wf -> Result<(), String>` (el texto del workflow entra, el
+// motivo del fallo sale). Asi cada una se prueba dos veces: contra el `ci.yml` real y contra una
+// COPIA MUTADA de el que debe hacerla fallar. Una guarda que nunca ha fallado no demuestra nada.
+
+/// Los 9 jobs de `ci.yml` (D4 del diseno), en el orden de `.gitlab-ci.yml`.
+const WF_JOBS_DE_CI: [&str; 9] = [
+    "engine-test",
+    "lint-fmt",
+    "lint-clippy",
+    "lint-clippy-client",
+    "client-test",
+    "client-wasm-build",
+    "figure-worker-wasm-build",
+    "persistence-test",
+    "db-migrate",
+];
+
+/// Comando de la puerta matematica: la que NO compila el cliente.
+const WF_COMANDO_MOTOR: &str = "cargo test --workspace --exclude client --profile ci";
+
+/// Texto de un job de `ci.yml` por nombre.
+fn wf_job(wf: &str, name: &str) -> Result<String, String> {
+    wf_jobs(wf)
+        .into_iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, body)| body)
+        .ok_or_else(|| format!("`ci.yml` no declara el job `{name}`"))
+}
+
+/// Comandos de un bloque: cada linea sin el `- ` de lista ni el `run: ` (cubre `run: cmd` y los
+/// bloques `run: |`, donde el comando va solo en su linea).
+fn wf_comandos(block: &str) -> Vec<String> {
+    block
+        .lines()
+        .map(|l| l.trim())
+        .map(|l| l.strip_prefix("- ").unwrap_or(l))
+        .map(|l| l.strip_prefix("run: ").unwrap_or(l).trim().to_string())
+        .collect()
+}
+
+fn wf_comprueba_nueve_jobs(wf: &str) -> Result<(), String> {
+    let names: Vec<String> = wf_jobs(wf).into_iter().map(|(k, _)| k).collect();
+    for want in WF_JOBS_DE_CI {
+        if !names.iter().any(|n| n == want) {
+            return Err(format!("falta el job `{want}` (hay {names:?})"));
+        }
+    }
+    if names.len() != WF_JOBS_DE_CI.len() {
+        return Err(format!("`ci.yml` debe tener exactamente 9 jobs, tiene {names:?}"));
+    }
+    Ok(())
+}
+
+fn wf_comprueba_puerta_matematica(wf: &str) -> Result<(), String> {
+    let job = wf_job(wf, "engine-test")?;
+    if wf_comandos(&job).iter().any(|c| c == WF_COMANDO_MOTOR) {
+        Ok(())
+    } else {
+        Err(format!("`engine-test` debe ejecutar exactamente `{WF_COMANDO_MOTOR}`"))
+    }
+}
+
+fn wf_comprueba_disparadores(wf: &str) -> Result<(), String> {
+    let on = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "on")
+        .map(|(_, b)| b)
+        .ok_or("`ci.yml` no declara `on:`")?;
+    for need in ["pull_request:", "push:", "workflow_dispatch:"] {
+        if !on.lines().any(|l| l.trim() == need) {
+            return Err(format!("`on:` debe declarar `{need}`"));
+        }
+    }
+    // Ni etiquetas (la verificacion de una etiqueta es la de su rama) ni `pull_request_target`
+    // (corre con secretos y permisos de escritura sobre codigo de un fork).
+    if on.lines().any(|l| l.trim().starts_with("tags")) {
+        return Err("`ci.yml` no debe dispararse con etiquetas (`tags`)".into());
+    }
+    if wf_lines(wf).iter().any(|l| l.contains("pull_request_target")) {
+        return Err("`ci.yml` no debe usar `pull_request_target`".into());
+    }
+    Ok(())
+}
+
+fn wf_comprueba_runners_hospedados(wf: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        if line.contains("self-hosted") {
+            return Err(format!("runner propio prohibido: `{}`", line.trim()));
+        }
+        let runs_on = line.trim().strip_prefix("runs-on:").unwrap_or("");
+        if runs_on.contains("-latest") {
+            return Err(format!("`runs-on` debe fijar version, no `*-latest`: `{}`", line.trim()));
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_permisos(wf: &str) -> Result<(), String> {
+    let perms = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "permissions")
+        .map(|(_, b)| b)
+        .ok_or("falta `permissions:` a nivel de workflow")?;
+    if perms == "permissions:\n  contents: read\n" {
+        Ok(())
+    } else {
+        Err(format!("`permissions` debe ser solo `contents: read`, es:\n{perms}"))
+    }
+}
+
+/// Versiones `x.y.z` de una linea (fragmentos de digitos con exactamente dos puntos).
+fn wf_versiones(line: &str) -> Vec<String> {
+    line.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .map(|t| t.trim_matches('.'))
+        .filter(|t| t.split('.').count() == 3 && t.split('.').all(|p| p.parse::<u32>().is_ok()))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Ninguna linea de Rust fija una version distinta del canal ni uno flotante.
+fn wf_comprueba_versiones_rust(wf: &str, channel: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        let low = line.to_lowercase();
+        if low.contains("uses:") {
+            continue;
+        }
+        let es_rust = low.contains("toolchain") || low.contains("rustc") || low.contains("rust:");
+        if !es_rust {
+            continue;
+        }
+        for flotante in ["stable", "latest", "nightly", "beta"] {
+            if low.contains(flotante) {
+                return Err(format!("toolchain flotante `{flotante}`: `{}`", line.trim()));
+            }
+        }
+        for v in wf_versiones(line) {
+            if v != channel {
+                return Err(format!("version de Rust {v} != {channel}: `{}`", line.trim()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_toolchain(wf: &str, channel: &str) -> Result<(), String> {
+    wf_comprueba_versiones_rust(wf, channel)?;
+    // `rust-toolchain.toml` es la UNICA fuente: todo job que invoca cargo la instala sin
+    // argumentos (rustup lee el archivo) como primer paso de Rust.
+    for (name, body) in wf_jobs(wf) {
+        let usa_cargo = wf_comandos(&body).iter().any(|c| c.starts_with("cargo "));
+        let instala = wf_comandos(&body).iter().any(|c| c == "rustup toolchain install");
+        if usa_cargo && !instala {
+            return Err(format!("`{name}` usa cargo sin `rustup toolchain install` a secas"));
+        }
+    }
+    Ok(())
+}
+
+/// Valor de cada `uses:` sin el comentario final.
+fn wf_usos(wf: &str) -> Vec<(String, bool)> {
+    wf_lines(wf)
+        .into_iter()
+        .filter_map(|l| l.trim().strip_prefix("- ").unwrap_or(l.trim()).strip_prefix("uses:"))
+        .map(|rest| {
+            let (value, comment) = match rest.split_once('#') {
+                Some((v, c)) => (v.trim(), c.trim()),
+                None => (rest.trim(), ""),
+            };
+            (value.to_string(), !comment.is_empty())
+        })
+        .collect()
+}
+
+fn wf_comprueba_acciones_fijadas(wf: &str) -> Result<(), String> {
+    for (value, con_version) in wf_usos(wf) {
+        let sha = value.split_once('@').map(|(_, s)| s).unwrap_or("");
+        let es_sha = sha.len() == 40 && sha.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'));
+        if !es_sha {
+            return Err(format!("`uses: {value}` no esta fijado por SHA de 40 hex"));
+        }
+        if !con_version {
+            return Err(format!("`uses: {value}` no anota la version en un comentario"));
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_sin_secretos(wf: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        for (i, _) in line.match_indices("secrets.") {
+            let name: String = line[i + "secrets.".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name != "GITHUB_TOKEN" {
+                return Err(format!("`secrets.{name}` prohibido en ci.yml (forks sin secretos)"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wf_comprueba_concurrencia(wf: &str) -> Result<(), String> {
+    let c = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "concurrency")
+        .map(|(_, b)| b)
+        .ok_or("falta `concurrency:`")?;
+    if c.lines().any(|l| l.trim() == "cancel-in-progress: true") && c.contains("group:") {
+        Ok(())
+    } else {
+        Err("`concurrency` debe tener `group:` y `cancel-in-progress: true`".into())
+    }
+}
+
+fn wf_comprueba_postgres(wf: &str) -> Result<(), String> {
+    let p = wf_job(wf, "persistence-test")?;
+    if !p.contains("image: postgres:16") || !p.contains("DATABASE_URL:") {
+        return Err("`persistence-test` necesita `services.postgres` (16) y `DATABASE_URL`".into());
+    }
+    let d = wf_job(wf, "db-migrate")?;
+    if !d.contains("container: postgres:16") || !d.contains("image: postgres:16") {
+        return Err("`db-migrate` corre en `container: postgres:16` con su servicio".into());
+    }
+    if wf_comandos(&d).iter().filter(|c| c.starts_with("psql -v ON_ERROR_STOP=1 ")).count() != 3 {
+        return Err("`db-migrate` aplica up, seed y down con `psql -v ON_ERROR_STOP=1`".into());
+    }
+    Ok(())
+}
+
+/// Comandos `cargo`/`psql` (y la espera de `pg_isready`) de un job de `.gitlab-ci.yml`.
+fn gitlab_comandos(gitlab: &str, job: &str) -> Vec<String> {
+    ci_block(gitlab, job)
+        .lines()
+        .map(|l| l.trim().strip_prefix("- ").unwrap_or(l.trim()))
+        .filter(|l| {
+            l.starts_with("cargo ") || l.starts_with("psql ") || l.starts_with("until pg_isready")
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// Paridad exacta (decision del usuario): cada comando de los 9 jobs de GitLab aparece SIN
+/// variacion de banderas en el job equivalente de `ci.yml`. Las mejoras van despues.
+fn wf_comprueba_paridad(wf: &str, gitlab: &str) -> Result<(), String> {
+    for gl_job in CI_JOBS_DE_PRUEBA {
+        let comandos = gitlab_comandos(gitlab, gl_job);
+        if comandos.is_empty() {
+            return Err(format!("`{gl_job}` no tiene comandos cargo/psql en `{CI_FILE}`"));
+        }
+        let wf_name = gl_job.replace(':', "-");
+        let propios = wf_comandos(&wf_job(wf, &wf_name)?);
+        for c in comandos {
+            if !propios.contains(&c) {
+                return Err(format!("`{wf_name}` no ejecuta `{c}` tal cual `{gl_job}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn wf_channel() -> String {
+    read("rust-toolchain.toml")
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("channel"))
+        .and_then(|v| v.split('"').nth(1))
+        .expect("rust-toolchain.toml fija channel")
+        .to_string()
+}
+
+/// Copia de `wf` con `from` sustituido por `to`; falla si `from` no esta (una mutacion que no
+/// cambia nada probaria que la guarda pasa, no que detecta).
+fn muta(wf: &str, from: &str, to: &str) -> String {
+    // Solo en lineas de codigo: la cabecera de comentarios cita los mismos comandos y mutarla no
+    // cambiaria nada que la guarda lea.
+    let mut hecho = false;
+    let lines: Vec<String> = wf
+        .lines()
+        .map(|l| {
+            if !hecho && !l.trim_start().starts_with('#') && l.contains(from) {
+                hecho = true;
+                l.replacen(from, to, 1)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    assert!(hecho, "la mutacion no aplica: `{from}` no esta en el codigo de ci.yml");
+    lines.join("\n")
+}
+
+fn ok_en_ci(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("{WF_CI}: {e}");
+    }
+}
+
+#[test]
+fn ci_declara_los_nueve_jobs() {
+    ok_en_ci(wf_comprueba_nueve_jobs(&read(WF_CI)));
+}
+
+#[test]
+fn ci_la_puerta_matematica_no_compila_el_cliente() {
+    ok_en_ci(wf_comprueba_puerta_matematica(&read(WF_CI)));
+}
+
+#[test]
+fn ci_se_dispara_en_pr_y_push_a_main_y_staging_sin_etiquetas() {
+    ok_en_ci(wf_comprueba_disparadores(&read(WF_CI)));
+}
+
+#[test]
+fn ci_solo_usa_runners_hospedados_con_version() {
+    ok_en_ci(wf_comprueba_runners_hospedados(&read(WF_CI)));
+}
+
+#[test]
+fn ci_solo_concede_contents_read() {
+    ok_en_ci(wf_comprueba_permisos(&read(WF_CI)));
+}
+
+#[test]
+fn ci_la_toolchain_es_la_de_rust_toolchain_toml() {
+    ok_en_ci(wf_comprueba_toolchain(&read(WF_CI), &wf_channel()));
+}
+
+#[test]
+fn ci_toda_accion_va_fijada_por_sha() {
+    ok_en_ci(wf_comprueba_acciones_fijadas(&read(WF_CI)));
+}
+
+#[test]
+fn ci_no_referencia_secretos() {
+    ok_en_ci(wf_comprueba_sin_secretos(&read(WF_CI)));
+}
+
+#[test]
+fn ci_cancela_la_ejecucion_anterior() {
+    ok_en_ci(wf_comprueba_concurrencia(&read(WF_CI)));
+}
+
+#[test]
+fn ci_declara_postgres_para_persistencia_y_migraciones() {
+    ok_en_ci(wf_comprueba_postgres(&read(WF_CI)));
+}
+
+#[test]
+fn ci_repite_sin_variacion_los_comandos_de_gitlab() {
+    ok_en_ci(wf_comprueba_paridad(&read(WF_CI), &read(CI_FILE)));
+}
+
+// --- Mutaciones: cada guarda DEBE fallar ante una copia rota del `ci.yml` real ---------------
+
+#[test]
+fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_nueve() {
+    let wf = read(WF_CI);
+    assert!(wf_comprueba_nueve_jobs(&muta(&wf, "  db-migrate:", "  db-migrar:")).is_err());
+    let con_extra = format!("{wf}  extra:\n    runs-on: ubuntu-24.04\n");
+    assert!(wf_comprueba_nueve_jobs(&con_extra).is_err());
+}
+
+#[test]
+fn mutacion_quitar_las_banderas_de_la_puerta_matematica_la_rompe() {
+    let wf = read(WF_CI);
+    for (from, to) in [
+        ("--workspace --exclude client --profile ci", "--workspace --profile ci"),
+        ("--workspace --exclude client --profile ci", "--workspace --exclude client"),
+    ] {
+        assert!(wf_comprueba_puerta_matematica(&muta(&wf, from, to)).is_err());
+    }
+}
+
+#[test]
+fn mutacion_etiquetas_y_pull_request_target_rompen_los_disparadores() {
+    let wf = read(WF_CI);
+    let con_tags = muta(&wf, "push:", "push:\n    tags: ['v*']");
+    assert!(wf_comprueba_disparadores(&con_tags).is_err());
+    let con_target = muta(&wf, "pull_request:", "pull_request_target:");
+    assert!(wf_comprueba_disparadores(&con_target).is_err());
+    let sin_manual = muta(&wf, "workflow_dispatch:", "workflow_call:");
+    assert!(wf_comprueba_disparadores(&sin_manual).is_err());
+}
+
+#[test]
+fn mutacion_runner_propio_o_latest_rompe_la_guarda_de_runners() {
+    let wf = read(WF_CI);
+    assert!(wf_comprueba_runners_hospedados(&muta(&wf, "ubuntu-24.04", "self-hosted")).is_err());
+    assert!(wf_comprueba_runners_hospedados(&muta(&wf, "ubuntu-24.04", "ubuntu-latest")).is_err());
+}
+
+#[test]
+fn mutacion_permisos_de_mas_o_ausentes_rompen_la_guarda() {
+    let wf = read(WF_CI);
+    let escritura = muta(&wf, "contents: read", "contents: write");
+    assert!(wf_comprueba_permisos(&escritura).is_err());
+    let extra = muta(&wf, "contents: read", "contents: read\n  packages: write");
+    assert!(wf_comprueba_permisos(&extra).is_err());
+    assert!(wf_comprueba_permisos(&muta(&wf, "permissions:", "permisos:")).is_err());
+}
+
+#[test]
+fn mutacion_toolchain_distinta_o_flotante_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    let channel = wf_channel();
+    let fija_otra = muta(&wf, "rustup toolchain install", "rustup toolchain install 1.96.0");
+    assert!(wf_comprueba_toolchain(&fija_otra, &channel).is_err());
+    let estable = muta(&wf, "rustup toolchain install", "rustup toolchain install stable");
+    assert!(wf_comprueba_toolchain(&estable, &channel).is_err());
+    // La misma version que el canal es valida, pero sin `rustup toolchain install` a secas el
+    // job deja de leer `rust-toolchain.toml`.
+    let con_canal =
+        muta(&wf, "rustup toolchain install", &format!("rustup toolchain install {channel}"));
+    assert!(wf_comprueba_toolchain(&con_canal, &channel).is_err());
+    // Y un canal de referencia distinto del declarado en el workflow no puede colarse.
+    let imagen = format!("{wf}\n# nota\n    image: rust:1.1.1\n");
+    assert!(wf_comprueba_toolchain(&imagen, &channel).is_err());
+}
+
+#[test]
+fn mutacion_accion_sin_sha_o_sin_version_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    let sha = wf_usos(&wf).first().and_then(|(v, _)| v.split_once('@').map(|(_, s)| s.to_string()));
+    let sha = sha.expect("ci.yml usa al menos una accion");
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &sha, "v4")).is_err());
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &sha, &sha[..39])).is_err());
+    // Quitar el comentario con la version tambien la rompe.
+    let borrado: String = wf
+        .lines()
+        .map(|l| if l.contains(&sha) { l.split(" #").next().unwrap_or(l) } else { l })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(wf_comprueba_acciones_fijadas(&borrado).is_err());
+}
+
+#[test]
+fn mutacion_un_secreto_rompe_la_guarda_pero_github_token_no() {
+    let wf = read(WF_CI);
+    let con_secreto = format!("{wf}\n    env:\n      X: ${{{{ secrets.GITLAB_MIRROR_TOKEN }}}}\n");
+    assert!(wf_comprueba_sin_secretos(&con_secreto).is_err());
+    let con_token = format!("{wf}\n    env:\n      X: ${{{{ secrets.GITHUB_TOKEN }}}}\n");
+    assert!(wf_comprueba_sin_secretos(&con_token).is_ok());
+}
+
+#[test]
+fn mutacion_concurrencia_sin_cancelar_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    let sin_cancelar = muta(&wf, "cancel-in-progress: true", "cancel-in-progress: false");
+    assert!(wf_comprueba_concurrencia(&sin_cancelar).is_err());
+    assert!(wf_comprueba_concurrencia(&muta(&wf, "concurrency:", "concurrencia:")).is_err());
+}
+
+#[test]
+fn mutacion_postgres_mal_declarado_rompe_la_guarda() {
+    let wf = read(WF_CI);
+    assert!(wf_comprueba_postgres(&muta(&wf, "container: postgres:16", "container: postgres:15"))
+        .is_err());
+    assert!(wf_comprueba_postgres(&muta(
+        &wf,
+        "psql -v ON_ERROR_STOP=1 -f db/seed.sql",
+        "psql -f db/seed.sql"
+    ))
+    .is_err());
+    assert!(wf_comprueba_postgres(&muta(&wf, "DATABASE_URL:", "DB_URL:")).is_err());
+}
+
+#[test]
+fn mutacion_cualquier_variacion_de_un_comando_rompe_la_paridad() {
+    let wf = read(WF_CI);
+    let gl = read(CI_FILE);
+    for (from, to) in [
+        (
+            "cargo clippy --workspace --exclude client --all-targets -- -D warnings",
+            "cargo clippy --workspace --exclude client -- -D warnings",
+        ),
+        (
+            "cargo clippy -p client --all-targets -- -D warnings",
+            "cargo clippy -p client --all-targets",
+        ),
+        ("cargo fmt --all --check", "cargo fmt --all"),
+        ("cargo test -p client", "cargo test -p client --release"),
+        (
+            "cargo build --target wasm32-unknown-unknown -p client",
+            "cargo check --target wasm32-unknown-unknown -p client",
+        ),
+        (
+            "cargo build --target wasm32-unknown-unknown -p figure-worker",
+            "cargo build -p figure-worker",
+        ),
+        ("cargo test -p persistence", "cargo test -p persistence --lib"),
+        (
+            "psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql",
+            "psql -f db/migrations/0001_init.down.sql",
+        ),
+    ] {
+        assert!(wf_comprueba_paridad(&muta(&wf, from, to), &gl).is_err(), "no detecta `{to}`");
+    }
+}
+
+#[test]
+fn la_paridad_lee_los_comandos_de_gitlab_de_cada_job() {
+    let gl = read(CI_FILE);
+    assert_eq!(gitlab_comandos(&gl, "client:test"), ["cargo test -p client"]);
+    assert_eq!(gitlab_comandos(&gl, "db:migrate").len(), 4, "pg_isready y los tres psql");
+    assert_eq!(wf_versiones("rustup 1.97.1 y 2.0 y v4.2.2"), ["1.97.1", "4.2.2"]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// GUARDAS DE `.github/workflows/release.yml` y de `packaging/ci/upload.*` (change
+// `migracion-github`, lote 2, tareas 2.1 y 2.2).
+//
+// Mismo patron que las de `ci.yml`: cada regla es una funcion pura `wf -> Result<(), String>` que
+// se prueba contra el archivo real y contra copias mutadas. Las mutaciones tocan CODIGO (nunca
+// comentarios: ver `muta`), porque una mutacion que no cambia lo que la guarda lee no prueba nada.
+// ---------------------------------------------------------------------------------------------
+
+const WF_REL: &str = ".github/workflows/release.yml";
+
+/// Los 5 jobs de `release.yml` (D7 del diseno). Ninguno mas: el ensayo no lleva jobs de prueba.
+const WF_JOBS_DE_RELEASE: [&str; 5] =
+    ["check-tag", "licenses", "package-windows", "package-linux", "publish"];
+
+/// Condicion que solo se cumple al empujar una etiqueta: un `workflow_dispatch` nunca la cumple.
+const WF_SOLO_ETIQUETA: [&str; 2] = ["github.event_name == 'push'", "github.ref_type == 'tag'"];
+
+/// Copia de `wf` con `from` sustituido por `to` en la primera linea de CODIGO que lo contiene a
+/// partir de la linea exacta `ancla` (el encabezado de un job). Falla si no aplica.
+fn muta_desde(wf: &str, ancla: &str, from: &str, to: &str) -> String {
+    let mut dentro = ancla.is_empty();
+    let mut hecho = false;
+    let lines: Vec<String> = wf
+        .lines()
+        .map(|l| {
+            if l == ancla {
+                dentro = true;
+            }
+            if dentro && !hecho && !l.trim_start().starts_with('#') && l.contains(from) {
+                hecho = true;
+                l.replacen(from, to, 1)
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
+    assert!(hecho, "la mutacion no aplica: `{from}` no esta en el codigo tras `{ancla}`");
+    lines.join("\n")
+}
+
+fn rel_comprueba_cinco_jobs(wf: &str) -> Result<(), String> {
+    let names: Vec<String> = wf_jobs(wf).into_iter().map(|(k, _)| k).collect();
+    for want in WF_JOBS_DE_RELEASE {
+        if !names.iter().any(|n| n == want) {
+            return Err(format!("falta el job `{want}` (hay {names:?})"));
+        }
+    }
+    if names.len() != WF_JOBS_DE_RELEASE.len() {
+        return Err(format!("`release.yml` debe tener exactamente 5 jobs, tiene {names:?}"));
+    }
+    Ok(())
+}
+
+fn rel_comprueba_disparadores(wf: &str) -> Result<(), String> {
+    let on = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "on")
+        .map(|(_, b)| b)
+        .ok_or("`release.yml` no declara `on:`")?;
+    let tags: Vec<&str> = on.lines().filter(|l| l.trim().starts_with("tags")).collect();
+    if tags.len() != 1 || tags[0].trim() != "tags: ['v[0-9]+.[0-9]+.[0-9]+']" {
+        return Err(format!("`push` debe filtrar SOLO `v[0-9]+.[0-9]+.[0-9]+`, hay {tags:?}"));
+    }
+    if !on.lines().any(|l| l.trim() == "push:") {
+        return Err("`on:` debe declarar `push:`".into());
+    }
+    if !on.lines().any(|l| l.trim() == "workflow_dispatch:") {
+        return Err("`on:` debe declarar `workflow_dispatch:` sin nada detras".into());
+    }
+    // Sin `inputs` no hay `dry_run` que pueda hacer publicar a un disparo manual, y sin ramas ni
+    // PR el release no corre en un push de rama.
+    for prohibido in ["inputs", "branches", "pull_request", "schedule", "workflow_call"] {
+        if on.lines().any(|l| l.trim().starts_with(prohibido)) {
+            return Err(format!("`on:` no puede declarar `{prohibido}`"));
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_etiqueta_obligatoria(wf: &str) -> Result<(), String> {
+    for job in ["check-tag", "publish"] {
+        let body = wf_job(wf, job)?;
+        let cond = body.lines().find(|l| l.trim().starts_with("if:")).unwrap_or("");
+        for need in WF_SOLO_ETIQUETA {
+            if !cond.contains(need) {
+                return Err(format!("`{job}` debe exigir `{need}` en su `if:`, tiene `{cond}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_dependencias(wf: &str) -> Result<(), String> {
+    for (job, deps) in [
+        ("package-windows", &["check-tag", "licenses"][..]),
+        ("package-linux", &["check-tag", "licenses"][..]),
+        ("publish", &["check-tag", "licenses", "package-windows", "package-linux"][..]),
+    ] {
+        let body = wf_job(wf, job)?;
+        let needs = body.lines().find(|l| l.trim().starts_with("needs:")).unwrap_or("");
+        for dep in deps {
+            if !needs.contains(dep) {
+                return Err(format!("`{job}` debe depender de `{dep}`, tiene `{needs}`"));
+            }
+        }
+    }
+    // Los paquetes corren aunque `check-tag` este omitido (ensayo), pero NO sin las licencias.
+    for job in ["package-windows", "package-linux"] {
+        let body = wf_job(wf, job)?;
+        let cond = body.lines().find(|l| l.trim().starts_with("if:")).unwrap_or("");
+        if !cond.contains("needs.licenses.result == 'success'")
+            || !cond.contains("needs.check-tag.result")
+        {
+            return Err(format!("`{job}` debe condicionar a `licenses` y a `check-tag`: `{cond}`"));
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_permisos(wf: &str) -> Result<(), String> {
+    wf_comprueba_permisos(wf)?;
+    let publish = wf_job(wf, "publish")?;
+    if !publish.lines().any(|l| l.trim() == "contents: write") {
+        return Err("`publish` necesita `contents: write` para crear la Release".into());
+    }
+    for (name, body) in wf_jobs(wf) {
+        for line in body.lines().filter(|l| l.contains(": write")) {
+            if name != "publish" || line.trim() != "contents: write" {
+                return Err(format!("`{name}` concede `{}`: solo `publish` escribe", line.trim()));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_contenedor_linux(wf: &str) -> Result<(), String> {
+    let body = wf_job(wf, "package-linux")?;
+    if !body.lines().any(|l| l.trim() == "container: ubuntu:22.04") {
+        return Err("`package-linux` debe declarar `container: ubuntu:22.04` (glibc 2.35)".into());
+    }
+    if wf_lines(wf).iter().any(|l| l.trim().starts_with("runs-on:") && l.contains("ubuntu-22.04")) {
+        return Err(
+            "ningun job usa `runs-on: ubuntu-22.04`: el suelo de glibc va por contenedor".into()
+        );
+    }
+    Ok(())
+}
+
+/// Cadenas que delatarian un resto del mecanismo anterior. Se buscan en TODO el texto, comentarios
+/// incluidos: ni una explicacion debe nombrar el token del registro anterior.
+const WF_RESTOS_PROHIBIDOS: [&str; 8] = [
+    "CI_JOB_TOKEN",
+    "RELEASE_TOKEN",
+    "JOB-TOKEN",
+    "CI_API_V4_URL",
+    "packages/generic",
+    "self-hosted",
+    "glab",
+    "curl --header",
+];
+
+fn sin_restos_prohibidos(nombre: &str, texto: &str) -> Result<(), String> {
+    for p in WF_RESTOS_PROHIBIDOS {
+        if texto.contains(p) {
+            return Err(format!("`{nombre}` no puede mencionar `{p}`"));
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_sin_restos(wf: &str) -> Result<(), String> {
+    sin_restos_prohibidos("release.yml", wf)?;
+    wf_comprueba_sin_secretos(wf)
+}
+
+fn rel_comprueba_packager(wf: &str, base: &str) -> Result<(), String> {
+    for job in ["package-windows", "package-linux"] {
+        let v = ci_packager_versions(&wf_job(wf, job)?);
+        if v != [base] {
+            return Err(format!(
+                "`{job}` debe instalar cargo-packager {base} una vez, instala {v:?}"
+            ));
+        }
+    }
+    let total = ci_packager_versions(wf).len();
+    if total != 2 {
+        return Err(format!("solo los dos jobs de paquete instalan cargo-packager, hay {total}"));
+    }
+    Ok(())
+}
+
+/// Posicion de `needle` en `body`, o error con el nombre del trozo que falta.
+fn rel_posicion(body: &str, needle: &str) -> Result<usize, String> {
+    body.find(needle).ok_or_else(|| format!("falta `{needle}`"))
+}
+
+fn rel_comprueba_package_linux(wf: &str, channel: &str) -> Result<(), String> {
+    let b = wf_job(wf, "package-linux")?;
+    for need in [
+        format!("--default-toolchain {channel}"),
+        format!("RUSTUP_TOOLCHAIN: \"{channel}\""),
+        "rustup/archive/1.29.3/".to_string(),
+        "sha256sum -c".to_string(),
+        "--formats deb,appimage".to_string(),
+        "APPIMAGE_EXTRACT_AND_RUN".to_string(),
+    ] {
+        if !b.contains(&need) {
+            return Err(format!("`package-linux` no contiene `{need}`"));
+        }
+    }
+    for dep in [
+        "build-essential",
+        "pkg-config",
+        "libwayland-dev",
+        "file",
+        "curl",
+        "ca-certificates",
+        "git",
+    ] {
+        if !b.split_whitespace().any(|w| w == dep) {
+            return Err(format!("falta `{dep}` en el apt-get de `package-linux`"));
+        }
+    }
+    // `actions/checkout` hace un clon real solo si `git` ya existe; sin el cae a la descarga REST.
+    if rel_posicion(&b, "apt-get install")? > rel_posicion(&b, "actions/checkout@")? {
+        return Err("`git` se instala ANTES de `actions/checkout` en `package-linux`".into());
+    }
+    Ok(())
+}
+
+fn rel_comprueba_package_windows(wf: &str) -> Result<(), String> {
+    let b = wf_job(wf, "package-windows")?;
+    // CADA paso de `run:` usa PowerShell 5.1 y fija `Continue`: un solo paso sin ello abortaria con
+    // el primer aviso que cargo escriba en stderr.
+    let pasos = b.lines().filter(|l| l.trim().starts_with("run:")).count();
+    let shells = b.lines().filter(|l| l.trim() == "shell: powershell").count();
+    let continues =
+        b.lines().filter(|l| l.trim() == "$ErrorActionPreference = \"Continue\"").count();
+    if b.lines().any(|l| l.trim().starts_with("shell:") && l.trim() != "shell: powershell") {
+        return Err("`package-windows` solo usa `shell: powershell`".into());
+    }
+    if pasos == 0 || shells != pasos {
+        return Err(format!("{pasos} pasos `run:` pero {shells} con `shell: powershell`"));
+    }
+    // El paso de sumas llama a `powershell -File` y no necesita la variable: los demas si.
+    if continues + 1 != pasos {
+        return Err(format!("{continues} pasos fijan `Continue` de {pasos} (menos el de sumas)"));
+    }
+    for need in [
+        "runs-on: windows-2022",
+        "cargo build --release -p client --locked",
+        "cargo packager --release --formats nsis -p client",
+        "packaging/ci/upload.ps1",
+    ] {
+        if !b.contains(need) {
+            return Err(format!("`package-windows` no contiene `{need}`"));
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_check_tag(wf: &str) -> Result<(), String> {
+    let b = wf_job(wf, "check-tag")?;
+    let path = "client/src/update_check/version.rs";
+    for need in ["rustc --edition 2021 --test", path, "CI_COMMIT_TAG: ${{ github.ref_name }}"] {
+        if !b.contains(need) {
+            return Err(format!("`check-tag` no contiene `{need}`"));
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_licencias(wf: &str) -> Result<(), String> {
+    let b = wf_job(wf, "licenses")?;
+    for need in [
+        "cargo install cargo-about --locked --version 0.8.4",
+        "packaging/about/about.toml",
+        "packaging/about/about.hbs",
+        "packaging/generated/THIRD_PARTY_LICENSES.html",
+        "retention-days: 7",
+        "actions/upload-artifact@",
+    ] {
+        if !b.contains(need) {
+            return Err(format!("`licenses` no contiene `{need}`"));
+        }
+    }
+    for job in ["package-windows", "package-linux"] {
+        let b = wf_job(wf, job)?;
+        if !b.contains("actions/download-artifact@") || !b.contains("path: packaging/generated") {
+            return Err(format!("`{job}` debe recibir las licencias en `packaging/generated`"));
+        }
+    }
+    Ok(())
+}
+
+fn rel_comprueba_publish(wf: &str) -> Result<(), String> {
+    let b = wf_job(wf, "publish")?;
+    if b.contains("actions/checkout@") {
+        return Err("`publish` no hace checkout: tiene permiso de escritura".into());
+    }
+    let crea = rel_posicion(&b, "gh release create")?;
+    let sube = rel_posicion(&b, "gh release upload")?;
+    let publica = rel_posicion(&b, "gh release edit")?;
+    if !(crea < sube && sube < publica) {
+        return Err("`publish` crea el borrador, sube los assets y SOLO entonces publica".into());
+    }
+    for need in [
+        "--draft --verify-tag",
+        "--clobber",
+        "--draft=false --latest",
+        "cat dist-release/*.sha256 > dist-release/SHA256SUMS",
+        "GH_TOKEN: ${{ github.token }}",
+    ] {
+        if !b.contains(need) {
+            return Err(format!("`publish` no contiene `{need}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Cada regla de `release.yml` junta, para el unico test contra el archivo real y las mutaciones.
+fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String> {
+    rel_comprueba_cinco_jobs(wf)?;
+    rel_comprueba_disparadores(wf)?;
+    rel_comprueba_etiqueta_obligatoria(wf)?;
+    rel_comprueba_dependencias(wf)?;
+    rel_comprueba_permisos(wf)?;
+    rel_comprueba_contenedor_linux(wf)?;
+    rel_comprueba_sin_restos(wf)?;
+    wf_comprueba_runners_hospedados(wf)?;
+    wf_comprueba_acciones_fijadas(wf)?;
+    wf_comprueba_versiones_rust(wf, channel)?;
+    rel_comprueba_packager(wf, base)?;
+    rel_comprueba_package_linux(wf, channel)?;
+    rel_comprueba_package_windows(wf)?;
+    rel_comprueba_check_tag(wf)?;
+    rel_comprueba_licencias(wf)?;
+    rel_comprueba_publish(wf)
+}
+
+fn ok_en_rel(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("{WF_REL}: {e}");
+    }
+}
+
+fn nsis_base() -> String {
+    nsis_base_version(&read(NSIS_TEMPLATE)).expect("la plantilla declara su base").to_string()
+}
+
+#[test]
+fn release_declara_exactamente_los_cinco_jobs() {
+    ok_en_rel(rel_comprueba_cinco_jobs(&read(WF_REL)));
+}
+
+#[test]
+fn release_solo_se_dispara_con_etiqueta_vxyz_o_a_mano_sin_entradas() {
+    ok_en_rel(rel_comprueba_disparadores(&read(WF_REL)));
+}
+
+#[test]
+fn release_publish_y_check_tag_exigen_push_de_etiqueta() {
+    ok_en_rel(rel_comprueba_etiqueta_obligatoria(&read(WF_REL)));
+}
+
+#[test]
+fn release_los_paquetes_y_publish_dependen_de_check_tag_y_licenses() {
+    ok_en_rel(rel_comprueba_dependencias(&read(WF_REL)));
+}
+
+#[test]
+fn release_contents_write_solo_en_publish() {
+    ok_en_rel(rel_comprueba_permisos(&read(WF_REL)));
+}
+
+#[test]
+fn release_package_linux_va_en_contenedor_ubuntu_22_04() {
+    ok_en_rel(rel_comprueba_contenedor_linux(&read(WF_REL)));
+}
+
+#[test]
+fn release_no_deja_restos_de_gitlab_ni_runner_propio() {
+    ok_en_rel(rel_comprueba_sin_restos(&read(WF_REL)));
+}
+
+#[test]
+fn release_usa_runners_hospedados_y_acciones_fijadas_por_sha() {
+    let wf = read(WF_REL);
+    ok_en_rel(wf_comprueba_runners_hospedados(&wf));
+    ok_en_rel(wf_comprueba_acciones_fijadas(&wf));
+}
+
+#[test]
+fn release_la_toolchain_es_la_de_rust_toolchain_toml() {
+    ok_en_rel(wf_comprueba_versiones_rust(&read(WF_REL), &wf_channel()));
+}
+
+#[test]
+fn release_los_dos_jobs_de_paquete_instalan_el_packager_de_la_plantilla() {
+    ok_en_rel(rel_comprueba_packager(&read(WF_REL), &nsis_base()));
+}
+
+#[test]
+fn release_package_linux_fija_toolchain_rustup_dependencias_y_formatos() {
+    ok_en_rel(rel_comprueba_package_linux(&read(WF_REL), &wf_channel()));
+}
+
+#[test]
+fn release_package_windows_usa_powershell_en_windows_2022() {
+    ok_en_rel(rel_comprueba_package_windows(&read(WF_REL)));
+}
+
+#[test]
+fn release_check_tag_compila_version_rs_suelto_y_este_es_std_puro() {
+    ok_en_rel(rel_comprueba_check_tag(&read(WF_REL)));
+    let path = "client/src/update_check/version.rs";
+    let src = read(path);
+    let code: Vec<_> = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
+    assert!(
+        !code.iter().any(|l| l.contains("crate::")),
+        "`{path}` lo compila `rustc --test` suelto: no puede usar `crate::`"
+    );
+    assert!(src.contains("fn la_etiqueta_de_ci_coincide"), "el test que lee CI_COMMIT_TAG");
+}
+
+#[test]
+fn release_yml_licenses_escribe_donde_el_empaquetado_lo_lee() {
+    ok_en_rel(rel_comprueba_licencias(&read(WF_REL)));
+    for path in ["packaging/about/about.toml", "packaging/about/about.hbs"] {
+        assert!(repo_root().join(path).is_file(), "`{path}` no existe");
+    }
+    assert!(
+        read("client/Cargo.toml").contains("../packaging/generated/THIRD_PARTY_LICENSES.html"),
+        "el empaquetado debe leer el mismo archivo que genera el job"
+    );
+}
+
+#[test]
+fn release_publish_crea_borrador_sube_y_solo_entonces_publica() {
+    ok_en_rel(rel_comprueba_publish(&read(WF_REL)));
+}
+
+#[test]
+fn release_cumple_todas_las_reglas_juntas() {
+    ok_en_rel(rel_comprueba_todo(&read(WF_REL), &wf_channel(), &nsis_base()));
+}
+
+/// `.gitignore` ignora el archivo por NOMBRE (no solo la carpeta donde hoy se genera). Una linea
+/// de comentario que lo nombre no cuenta.
+fn gitignore_ignora_licencias(text: &str) -> bool {
+    text.lines().map(str::trim).any(|l| {
+        !l.starts_with('#')
+            && matches!(l, "THIRD_PARTY_LICENSES.html" | "**/THIRD_PARTY_LICENSES.html")
+    })
+}
+
+#[test]
+fn third_party_licenses_html_esta_en_gitignore() {
+    assert!(
+        gitignore_ignora_licencias(&read(".gitignore")),
+        "`THIRD_PARTY_LICENSES.html` va al .gitignore: se genera en `release.yml`, no se versiona"
+    );
+}
+
+/// Scripts `upload.*`: calculan el SHA-256, escriben el `.sha256` y dejan los paquetes en
+/// `dist-release/`; ya NO suben nada (la publicacion es del job `publish`).
+fn script_comprueba_sumas(nombre: &str, texto: &str, hash: &str) -> Result<(), String> {
+    for need in [hash, ".sha256", "dist-release"] {
+        if !texto.contains(need) {
+            return Err(format!("`{nombre}` debe contener `{need}`"));
+        }
+    }
+    for prohibido in ["curl", "JOB-TOKEN", "CI_API_V4_URL"] {
+        if texto.contains(prohibido) {
+            return Err(format!("`{nombre}` no puede contener `{prohibido}`: no sube nada"));
+        }
+    }
+    sin_restos_prohibidos(nombre, texto)
+}
+
+const SCRIPTS_DE_SUMAS: [(&str, &str); 2] =
+    [("packaging/ci/upload.sh", "sha256sum"), ("packaging/ci/upload.ps1", "Get-FileHash")];
+
+#[test]
+fn los_scripts_de_paquete_calculan_sumas_y_no_suben_nada() {
+    for (script, hash) in SCRIPTS_DE_SUMAS {
+        if let Err(e) = script_comprueba_sumas(script, &read(script), hash) {
+            panic!("{e}");
+        }
+    }
+}
+
+// --- Mutaciones de las guardas de release ------------------------------------------------------
+
+#[test]
+fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_cinco() {
+    let wf = read(WF_REL);
+    assert!(rel_comprueba_cinco_jobs(&muta(&wf, "  publish:", "  publicar:")).is_err());
+    let con_extra = format!("{wf}\n  extra:\n    runs-on: ubuntu-24.04\n");
+    assert!(rel_comprueba_cinco_jobs(&con_extra).is_err());
+}
+
+#[test]
+fn mutacion_entradas_ramas_y_filtro_roto_rompen_los_disparadores() {
+    let wf = read(WF_REL);
+    let con_entrada =
+        muta(&wf, "workflow_dispatch:", "workflow_dispatch:\n    inputs:\n      dry_run:");
+    assert!(rel_comprueba_disparadores(&con_entrada).is_err());
+    let con_ramas = muta(&wf, "push:", "push:\n    branches: [main]");
+    assert!(rel_comprueba_disparadores(&con_ramas).is_err());
+    let con_pr = muta(&wf, "push:", "pull_request:\n  push:");
+    assert!(rel_comprueba_disparadores(&con_pr).is_err());
+    let filtro = muta(&wf, "'v[0-9]+.[0-9]+.[0-9]+'", "'v*'");
+    assert!(rel_comprueba_disparadores(&filtro).is_err());
+    let sin_manual = muta(&wf, "workflow_dispatch:", "workflow_call:");
+    assert!(rel_comprueba_disparadores(&sin_manual).is_err());
+}
+
+#[test]
+fn mutacion_publish_o_check_tag_sin_etiqueta_rompen_la_guarda() {
+    let wf = read(WF_REL);
+    let solo_push = WF_SOLO_ETIQUETA.join(" && ");
+    let sin_etiqueta = muta_desde(&wf, "  publish:", &solo_push, WF_SOLO_ETIQUETA[0]);
+    assert!(rel_comprueba_etiqueta_obligatoria(&sin_etiqueta).is_err());
+    let a_mano = muta_desde(
+        &wf,
+        "  check-tag:",
+        WF_SOLO_ETIQUETA[0],
+        "github.event_name == 'workflow_dispatch'",
+    );
+    assert!(rel_comprueba_etiqueta_obligatoria(&a_mano).is_err());
+}
+
+#[test]
+fn mutacion_quitar_una_dependencia_rompe_la_guarda() {
+    let wf = read(WF_REL);
+    let sin_check =
+        muta_desde(&wf, "  package-linux:", "needs: [check-tag, licenses]", "needs: [licenses]");
+    assert!(rel_comprueba_dependencias(&sin_check).is_err());
+    let sin_paquetes = muta_desde(
+        &wf,
+        "  publish:",
+        "needs: [check-tag, licenses, package-windows, package-linux]",
+        "needs: [check-tag, licenses, package-windows]",
+    );
+    assert!(rel_comprueba_dependencias(&sin_paquetes).is_err());
+    let sin_licencias =
+        muta_desde(&wf, "  package-windows:", "needs.licenses.result == 'success'", "true");
+    assert!(rel_comprueba_dependencias(&sin_licencias).is_err());
+}
+
+#[test]
+fn mutacion_permisos_de_mas_o_de_menos_rompen_la_guarda() {
+    let wf = read(WF_REL);
+    assert!(rel_comprueba_permisos(&muta(&wf, "contents: read", "contents: write")).is_err());
+    let sin_escritura = muta_desde(&wf, "  publish:", "contents: write", "contents: read");
+    assert!(rel_comprueba_permisos(&sin_escritura).is_err());
+    let otro_job = muta_desde(
+        &wf,
+        "  licenses:",
+        "runs-on: ubuntu-24.04",
+        "runs-on: ubuntu-24.04\n    permissions:\n      contents: write",
+    );
+    assert!(rel_comprueba_permisos(&otro_job).is_err());
+    let otro_permiso =
+        muta_desde(&wf, "  publish:", "contents: write", "contents: write\n      packages: write");
+    assert!(rel_comprueba_permisos(&otro_permiso).is_err());
+}
+
+#[test]
+fn mutacion_otro_contenedor_o_runner_22_04_rompen_la_guarda() {
+    let wf = read(WF_REL);
+    let otro = muta(&wf, "container: ubuntu:22.04", "container: ubuntu:24.04");
+    assert!(rel_comprueba_contenedor_linux(&otro).is_err());
+    let runner =
+        muta_desde(&wf, "  package-linux:", "runs-on: ubuntu-24.04", "runs-on: ubuntu-22.04");
+    assert!(rel_comprueba_contenedor_linux(&runner).is_err());
+}
+
+#[test]
+fn mutacion_un_resto_de_gitlab_o_runner_propio_rompe_la_guarda() {
+    let wf = read(WF_REL);
+    let token =
+        muta(&wf, "GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}");
+    assert!(rel_comprueba_sin_restos(&token).is_err());
+    let propio = muta(&wf, "runs-on: windows-2022", "runs-on: self-hosted");
+    assert!(rel_comprueba_sin_restos(&propio).is_err());
+    let nombrado = format!("{wf}\n# usa CI_JOB_TOKEN\n");
+    assert!(rel_comprueba_sin_restos(&nombrado).is_err());
+    let secreto = muta(&wf, "GH_TOKEN: ${{ github.token }}", "GH_TOKEN: ${{ secrets.OTRO }}");
+    assert!(rel_comprueba_sin_restos(&secreto).is_err());
+    let latest = muta(&wf, "runs-on: windows-2022", "runs-on: windows-latest");
+    assert!(wf_comprueba_runners_hospedados(&latest).is_err());
+}
+
+#[test]
+fn mutacion_accion_sin_sha_rompe_la_guarda_de_release() {
+    let wf = read(WF_REL);
+    let sha = wf_usos(&wf).first().and_then(|(v, _)| v.split_once('@').map(|(_, s)| s.to_string()));
+    let sha = sha.expect("release.yml usa al menos una accion");
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &sha, "v4")).is_err());
+}
+
+#[test]
+fn mutacion_toolchain_de_release_distinta_o_flotante_rompe_la_guarda() {
+    let wf = read(WF_REL);
+    let channel = wf_channel();
+    let otra = muta(&wf, &format!("--default-toolchain {channel}"), "--default-toolchain 1.96.0");
+    assert!(wf_comprueba_versiones_rust(&otra, &channel).is_err());
+    let flotante =
+        muta(&wf, &format!("--default-toolchain {channel}"), "--default-toolchain stable");
+    assert!(wf_comprueba_versiones_rust(&flotante, &channel).is_err());
+    assert!(rel_comprueba_package_linux(&otra, &channel).is_err());
+}
+
+#[test]
+fn mutacion_el_packager_con_otra_version_o_sin_instalar_rompe_la_guarda() {
+    let wf = read(WF_REL);
+    let base = nsis_base();
+    let otra = muta(&wf, &format!("--version {base}"), "--version 0.11.9");
+    assert!(rel_comprueba_packager(&otra, &base).is_err());
+    let sin_instalar = muta_desde(
+        &wf,
+        "  package-linux:",
+        "cargo install cargo-packager",
+        "cargo binstall cargo-packager",
+    );
+    assert!(rel_comprueba_packager(&sin_instalar, &base).is_err());
+}
+
+#[test]
+fn mutacion_package_linux_pierde_una_pieza_y_la_guarda_lo_ve() {
+    let wf = read(WF_REL);
+    let channel = wf_channel();
+    for (from, to) in [
+        ("sha256sum -c", "sha256sum"),
+        ("--formats deb,appimage", "--formats deb"),
+        ("APPIMAGE_EXTRACT_AND_RUN", "APPIMAGE_OTRA"),
+        ("rustup/archive/1.29.3/", "rustup/archive/1.29.4/"),
+        ("libwayland-dev", "libwayland-client0"),
+        (" git ", " "),
+        (&format!("RUSTUP_TOOLCHAIN: \"{channel}\""), "RUSTUP_HOME: x"),
+    ] {
+        let m = muta_desde(&wf, "  package-linux:", from, to);
+        assert!(rel_comprueba_package_linux(&m, &channel).is_err(), "no detecta `{to}`");
+    }
+}
+
+#[test]
+fn la_guarda_de_orden_exige_git_antes_del_checkout() {
+    let bien = "steps:\n  - run: apt-get install git\n  - uses: actions/checkout@x\n";
+    let mal = "steps:\n  - uses: actions/checkout@x\n  - run: apt-get install git\n";
+    assert!(rel_posicion(bien, "apt-get install") < rel_posicion(bien, "actions/checkout@"));
+    assert!(rel_posicion(mal, "apt-get install") > rel_posicion(mal, "actions/checkout@"));
+    assert!(rel_posicion(bien, "no esta").is_err());
+}
+
+#[test]
+fn mutacion_package_windows_pierde_una_pieza_y_la_guarda_lo_ve() {
+    let wf = read(WF_REL);
+    for (from, to) in [
+        ("shell: powershell", "shell: pwsh"),
+        ("$ErrorActionPreference = \"Continue\"", "$ErrorActionPreference = \"Stop\""),
+        ("--formats nsis", "--formats msi"),
+        ("runs-on: windows-2022", "runs-on: windows-2019"),
+        ("packaging/ci/upload.ps1", "packaging/ci/otro.ps1"),
+    ] {
+        let m = muta_desde(&wf, "  package-windows:", from, to);
+        assert!(rel_comprueba_package_windows(&m).is_err(), "no detecta `{to}`");
+    }
+}
+
+#[test]
+fn mutacion_check_tag_pierde_la_etiqueta_o_el_test_y_la_guarda_lo_ve() {
+    let wf = read(WF_REL);
+    let sin_tag = muta_desde(
+        &wf,
+        "  check-tag:",
+        "CI_COMMIT_TAG: ${{ github.ref_name }}",
+        "CI_COMMIT_TAG: v0.0.0",
+    );
+    assert!(rel_comprueba_check_tag(&sin_tag).is_err());
+    let sin_test =
+        muta_desde(&wf, "  check-tag:", "rustc --edition 2021 --test", "rustc --edition 2021");
+    assert!(rel_comprueba_check_tag(&sin_test).is_err());
+}
+
+#[test]
+fn mutacion_licenses_pierde_version_ruta_o_traspaso_y_la_guarda_lo_ve() {
+    let wf = read(WF_REL);
+    let sin_version = muta(
+        &wf,
+        "cargo install cargo-about --locked --version 0.8.4",
+        "cargo install cargo-about",
+    );
+    assert!(rel_comprueba_licencias(&sin_version).is_err());
+    let otra_ruta = muta_desde(&wf, "  licenses:", "packaging/about/about.toml", "otro/about.toml");
+    assert!(rel_comprueba_licencias(&otra_ruta).is_err());
+    let sin_recibir =
+        muta_desde(&wf, "  package-linux:", "path: packaging/generated", "path: otro");
+    assert!(rel_comprueba_licencias(&sin_recibir).is_err());
+}
+
+#[test]
+fn mutacion_publish_pierde_una_pieza_y_la_guarda_lo_ve() {
+    let wf = read(WF_REL);
+    for (from, to) in [
+        ("--draft --verify-tag", "--verify-tag"),
+        ("--clobber", "--no-clobber"),
+        ("--draft=false --latest", "--draft=false"),
+        (
+            "cat dist-release/*.sha256 > dist-release/SHA256SUMS",
+            "cat dist-release/*.sha256 > dist-release/SUMAS",
+        ),
+        // El orden: publicar antes de crear/subir.
+        (
+            "gh release view \"$TAG\"",
+            "gh release edit \"$TAG\" --draft=false --latest\n          gh release view \"$TAG\"",
+        ),
+    ] {
+        let m = muta_desde(&wf, "  publish:", from, to);
+        assert!(rel_comprueba_publish(&m).is_err(), "no detecta `{to}`");
+    }
+    let con_checkout = muta_desde(
+        &wf,
+        "  publish:",
+        "steps:",
+        "steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1",
+    );
+    assert!(rel_comprueba_publish(&con_checkout).is_err());
+}
+
+#[test]
+fn mutacion_gitignore_sin_el_nombre_o_con_solo_un_comentario_rompe_la_guarda() {
+    assert!(gitignore_ignora_licencias("/target\nTHIRD_PARTY_LICENSES.html\n"));
+    assert!(gitignore_ignora_licencias("**/THIRD_PARTY_LICENSES.html\n"));
+    assert!(!gitignore_ignora_licencias("/target\n"));
+    assert!(!gitignore_ignora_licencias("# THIRD_PARTY_LICENSES.html\n/packaging/generated/\n"));
+}
+
+#[test]
+fn mutacion_un_script_con_curl_o_sin_suma_rompe_la_guarda() {
+    for (script, hash) in SCRIPTS_DE_SUMAS {
+        let texto = read(script);
+        // Solo es mutacion valida si parte de un script que la guarda ya acepta.
+        script_comprueba_sumas(script, &texto, hash).unwrap_or_else(|e| panic!("{e}"));
+        for anadido in
+            ["\ncurl --fail x\n", "\n& curl.exe x\n", "\nJOB-TOKEN\n", "\n$CI_API_V4_URL\n"]
+        {
+            let con = format!("{texto}{anadido}");
+            assert!(script_comprueba_sumas(script, &con, hash).is_err(), "{script} + {anadido}");
+        }
+        let sin_hash = texto.replace(hash, "otro-hash");
+        assert!(script_comprueba_sumas(script, &sin_hash, hash).is_err());
+        let sin_suma = texto.replace(".sha256", ".txt");
+        assert!(script_comprueba_sumas(script, &sin_suma, hash).is_err());
+        let sin_carpeta = texto.replace("dist-release", "salida");
+        assert!(script_comprueba_sumas(script, &sin_carpeta, hash).is_err());
+    }
+}
+
+// --- Coherencia del repositorio con el feed de versiones (change `migracion-github`, 3.6) -----
+//
+// `RELEASE_REPO` de `update_check/driver.rs` es el UNICO sitio que nombra el repositorio en el
+// codigo; el `repository` de `Cargo.toml` (lo que ven `cargo` y el `.deb`) y el `homepage` del
+// packager se derivan de el. Un cambio de repo que toque solo uno de los tres lo atrapa esto.
+
+const DRIVER_RS: &str = "client/src/update_check/driver.rs";
+const GITHUB: &str = "https://github.com/";
+
+/// Valor entre comillas de la primera linea que empieza por `clave = "..."`.
+fn valor_de(texto: &str, clave: &str) -> Option<String> {
+    texto
+        .lines()
+        .map(str::trim_start)
+        .find(|l| l.strip_prefix(clave).is_some_and(|r| r.trim_start().starts_with('=')))
+        .and_then(|l| l.split('"').nth(1))
+        .map(str::to_string)
+}
+
+/// `owner/repo` de `pub const RELEASE_REPO: &str = "owner/repo";`.
+fn release_repo(driver: &str) -> Result<String, String> {
+    driver
+        .lines()
+        .find(|l| l.trim_start().starts_with("pub const RELEASE_REPO"))
+        .and_then(|l| l.split('"').nth(1))
+        .map(str::to_string)
+        .ok_or_else(|| "driver.rs no declara `pub const RELEASE_REPO: &str = \"...\"`".to_string())
+}
+
+/// El `repository` del `[workspace.package]` raiz es `https://github.com/` + `RELEASE_REPO`.
+fn repositorio_coherente(cargo_raiz: &str, driver: &str) -> Result<(), String> {
+    let esperado = format!("{GITHUB}{}", release_repo(driver)?);
+    match valor_de(cargo_raiz, "repository") {
+        Some(v) if v == esperado => Ok(()),
+        otro => Err(format!("`repository` de Cargo.toml es {otro:?}; deberia ser {esperado:?}")),
+    }
+}
+
+/// El `homepage` de `[package.metadata.packager]` de `client/Cargo.toml` es esa misma URL.
+fn homepage_coherente(cargo_cliente: &str, driver: &str) -> Result<(), String> {
+    let esperado = format!("{GITHUB}{}", release_repo(driver)?);
+    let seccion = cargo_cliente
+        .split("\n[")
+        .find(|s| s.starts_with("package.metadata.packager]"))
+        .ok_or("client/Cargo.toml no tiene [package.metadata.packager]")?;
+    match valor_de(seccion, "homepage") {
+        Some(v) if v == esperado => Ok(()),
+        otro => Err(format!("`homepage` del packager es {otro:?}; deberia ser {esperado:?}")),
+    }
+}
+
+#[test]
+fn el_repository_de_cargo_toml_sale_de_release_repo() {
+    if let Err(e) = repositorio_coherente(&read("Cargo.toml"), &read(DRIVER_RS)) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn el_homepage_del_packager_sale_de_release_repo() {
+    if let Err(e) = homepage_coherente(&read("client/Cargo.toml"), &read(DRIVER_RS)) {
+        panic!("{e}");
+    }
+}
+
+#[test]
+fn mutacion_cambiar_uno_de_los_tres_sitios_rompe_la_coherencia() {
+    let (raiz, cliente, driver) = (read("Cargo.toml"), read("client/Cargo.toml"), read(DRIVER_RS));
+    // Parten de copias que la guarda ya acepta: si no, la mutacion no probaria nada.
+    repositorio_coherente(&raiz, &driver).unwrap_or_else(|e| panic!("{e}"));
+    homepage_coherente(&cliente, &driver).unwrap_or_else(|e| panic!("{e}"));
+    let repo = release_repo(&driver).unwrap();
+    // 1. otro `repository` (incluido el de GitLab de antes).
+    let gitlab =
+        raiz.replace(&format!("{GITHUB}{repo}"), "https://gitlab.com/recyclators/origami-patterns");
+    assert!(repositorio_coherente(&gitlab, &driver).is_err());
+    // 2. otro `homepage`.
+    let otro_home = cliente.replace(&format!("{GITHUB}{repo}"), "https://github.com/otro/repo");
+    assert!(homepage_coherente(&otro_home, &driver).is_err());
+    // 3. el repo del codigo cambia y los manifiestos no.
+    let otro_repo = driver.replace(&repo, "otro/repo");
+    assert!(repositorio_coherente(&raiz, &otro_repo).is_err());
+    assert!(homepage_coherente(&cliente, &otro_repo).is_err());
+    // 4. falta la clave, o falta la constante.
+    assert!(repositorio_coherente("[workspace.package]\n", &driver).is_err());
+    assert!(homepage_coherente("[package.metadata.packager]\nname = \"x\"\n", &driver).is_err());
+    assert!(repositorio_coherente(&raiz, "const X: u8 = 1;").is_err());
+    // 5. un `homepage` fuera de la seccion del packager no cuenta.
+    let fuera =
+        format!("homepage = \"{GITHUB}{repo}\"\n[package.metadata.packager]\nname = \"x\"\n");
+    assert!(homepage_coherente(&fuera, &driver).is_err());
 }

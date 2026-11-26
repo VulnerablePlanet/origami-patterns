@@ -13,7 +13,8 @@ context: |
   Testing: cargo test, workspace-native, no external framework. 41+ files with
   `#[cfg(test)] mod tests`, 743+ tests total (per project memory). Integration
   tests live under tests/ in engine, data, ai-service, editor-core, persistence.
-  CI: GitLab CI (.gitlab-ci.yml), NOT GitHub Actions. `engine:test` is the
+  CI: GitHub Actions (.github/workflows/ci.yml); GitHub is the source of truth and
+  GitLab is a read-only mirror. `engine-test` is the
   "mathematical gate" — must pass before anything advances.
   Style: no rustfmt.toml/clippy.toml found — default rustfmt/clippy conventions,
   not enforced in CI (no fmt/clippy job exists today).
@@ -70,7 +71,7 @@ testing:
       debug-assertions=true and overflow-checks=true (the engine relies on
       debug_assert! for geometry invariants). Plain debug is NOT viable as a
       CI/verify command: the full engine suite took 50-60 min in debug,
-      against GitLab's 60 min job cap — a measured coin-flip (2990s pass vs
+      against a 60 min job cap — a measured coin-flip (2990s pass vs
       3601s timeout on the same commit). profile=ci brings it to ~3m15s.
       For local strict-TDD iteration, scope to one crate/test instead of the
       full profile=ci run: `cargo test -p <crate>` or
@@ -100,13 +101,13 @@ testing:
     formatter:
       available: true
       command: "cargo fmt --check"
-      notes: "not wired into CI today; no rustfmt.toml, default style"
+      notes: "wired into CI as the lint-fmt job; no rustfmt.toml, default style"
   ci:
-    system: "GitLab CI (.gitlab-ci.yml)"
+    system: "GitHub Actions (.github/workflows/ci.yml); GitLab is a read-only mirror"
     jobs:
-      - "engine:test — cargo test --workspace --exclude client --profile ci (the math gate)"
-      - "client:test — cargo test -p client (needs libwayland-dev/libxkbcommon-dev/libudev-dev on Linux)"
-      - "client:wasm-build — cargo build --target wasm32-unknown-unknown -p client"
-      - "persistence:test — cargo test -p persistence, against a real postgres:16 service"
-      - "db:migrate — applies db/migrations against ephemeral Postgres, only on db/ changes"
-    toolchain_pin: "rust:1.97.1 image, must match [toolchain].channel in rust-toolchain.toml"
+      - "engine-test — cargo test --workspace --exclude client --profile ci (the math gate)"
+      - "client-test — cargo test -p client (needs libwayland-dev/libxkbcommon-dev/libudev-dev on Linux)"
+      - "client-wasm-build — cargo build --target wasm32-unknown-unknown -p client"
+      - "persistence-test — cargo test -p persistence, against a real postgres:16 service"
+      - "db-migrate — applies db/migrations against ephemeral Postgres"
+    toolchain_pin: "rust-toolchain.toml is the single source; every CI job runs `rustup toolchain install`"

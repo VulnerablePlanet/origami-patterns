@@ -6,7 +6,7 @@ use super::*;
 use crate::toasts::UpdateRequest;
 
 const TAG: &str = "v0.2.0";
-const URL: &str = "https://gitlab.example/recyclators/origami-patterns/-/releases/v0.2.0";
+const URL: &str = "https://github.example/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0";
 
 fn con_aviso() -> (ProjectsScreenRes, StoreClientRes, u64) {
     let mut state = ProjectsScreenRes::default();

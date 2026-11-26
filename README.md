@@ -22,8 +22,8 @@ antes pasar por las restricciones matemáticas duras del motor.
    todo movimiento se proyecta al subespacio de configuraciones válidas
    (`project_to_valid_configuration`).
 4. **HECHO = tests.** Cada fase se cierra con tests que demuestran la garantía
-   matemática, no con "compila y se ve bien". El CI (`.gitlab-ci.yml`) es la
-   puerta de verificación.
+   matemática, no con "compila y se ve bien". El CI
+   (`.github/workflows/ci.yml`) es la puerta de verificación.
 
 ## Estructura del repositorio
 
@@ -230,8 +230,8 @@ destacados en la lista.
 
 ### Aviso de versión nueva
 
-Al arrancar, el editor de escritorio consulta una vez a gitlab.com cuál es la
-última Release; si es más nueva, la pantalla de proyectos muestra un aviso
+Al arrancar, el editor de escritorio consulta una vez a `api.github.com` cuál es la
+última Release del repositorio; si es más nueva, la pantalla de proyectos muestra un aviso
 con «Ver la versión» y «No avisar de esta»; no caduca solo (si llega con el editor
 abierto, espera a que vuelvas a la lista) y cerrarlo con la X solo lo oculta hasta el
 próximo arranque. **En una primera ejecución, sin
@@ -256,30 +256,26 @@ definen la variable, así que no traen IA.
 2. Crea la etiqueta **`vX.Y.Z` igual a esa versión** y súbela. Solo `v` más tres
    números crea pipeline; el job `release:check-tag` falla ANTES de empaquetar si la
    etiqueta no coincide con la versión.
-3. El pipeline de la etiqueta ejecuta SOLO `release:check-tag`, `release:licenses`
-   (genera `THIRD_PARTY_LICENSES.html` con cargo-about contra la lista de
-   licencias aceptadas de `packaging/about/about.toml`), `package:windows`,
-   `package:linux` y `release:publish` (paquetes y sumas al Generic Package Registry
-   y Release con `glab`). No corren los jobs de prueba.
-4. Si `release:publish` recibe 401/403 de la API de releases, crea la variable CI/CD
-   protegida y enmascarada `RELEASE_TOKEN` (token de proyecto, rol Maintainer,
-   scope `api`).
+3. El workflow `.github/workflows/release.yml` se dispara SOLO con esa etiqueta y
+   ejecuta `check-tag` (falla ANTES de empaquetar si la etiqueta no coincide con la
+   versión), `licenses` (genera `THIRD_PARTY_LICENSES.html` con cargo-about contra la
+   lista de licencias aceptadas de `packaging/about/about.toml`), `package-windows`,
+   `package-linux` (en un contenedor `ubuntu:22.04`, para que el binario no pida una
+   glibc más nueva que la 2.35) y `publish`, que crea la Release como borrador, sube
+   los paquetes y las sumas (`.sha256` y `SHA256SUMS`) y SOLO entonces la publica. Si
+   `publish` falla, la Release queda en borrador y `releases/latest` no cambia. No
+   corren los jobs de prueba: eso es `ci.yml`.
+4. No hace falta ningún token: `publish` usa el `GITHUB_TOKEN` del propio workflow, con
+   `contents: write` solo en ese job.
 
-**Ensayo sin publicar:** CI/CD → Pipelines → *Run pipeline* sobre una **rama
-protegida** (el runner de Windows es Protected) con la variable `RELEASE_DRY_RUN` =
-`1`. Solo empaqueta (`release:licenses`, `package:windows`, `package:linux`; ni
-pruebas, ni `release:check-tag`, ni `release:publish`): no sube nada ni crea
-Release; los `.exe`, `.deb`, AppImage y `.sha256` quedan como artefactos
-(`dist-release/`).
+**Ensayo sin publicar:** Actions → *release* → *Run workflow* sobre una rama (o
+`gh workflow run release.yml --ref <rama>`). No tiene entradas y NUNCA publica:
+`check-tag` y `publish` se omiten, y los `.exe`, `.deb`, AppImage y `.sha256` quedan
+como artefactos de la ejecución (se borran a los 7 días).
 
-**Runner de Windows** (lo registra una persona, una vez; los 7 pasos exactos están
-en la sección «Registro del runner Windows» de
-`openspec/changes/instalador-escritorio/design.md`): descargar `gitlab-runner` a
-`C:\GitLab-Runner`; crear un runner de proyecto con etiqueta `windows`, *Protected*
-y sin «Run untagged jobs»; `register` con ejecutor `shell` y `powershell`;
-`concurrent = 1` y `builds_dir = "C:/gr/b"` en `config.toml`; `install` como el
-usuario que tiene Rust y las Build Tools de MSVC; proteger las etiquetas `v*`
-(crear solo Maintainers); `verify`.
+**Dónde vive el código.** GitHub (`VulnerablePlanet/origami-patterns`) es la fuente de
+verdad: ahí están los issues, los PR y el CI. GitLab queda como ESPEJO de solo
+lectura (no archivado): no se empuja a él a mano.
 
 ## Licencia
 
@@ -373,8 +369,8 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 
 ## Tests y CI
 
-`cargo test --workspace` corre toda la matemática. El pipeline
-(`.gitlab-ci.yml`) además:
+`cargo test --workspace` corre toda la matemática. El workflow
+`.github/workflows/ci.yml` además:
 
 - compila `client` a `wasm32-unknown-unknown` (puerta de compatibilidad web);
 - corre los tests de integración de `persistence` contra un PostgreSQL real
