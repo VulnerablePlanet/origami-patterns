@@ -103,6 +103,7 @@ fn about_toml_acepta_la_lista_del_diseno_y_los_dos_targets() {
         "Apache-2.0",
         "Apache-2.0 WITH LLVM-exception",
         "MIT",
+        "MIT-0",
         "BSD-2-Clause",
         "BSD-3-Clause",
         "ISC",
