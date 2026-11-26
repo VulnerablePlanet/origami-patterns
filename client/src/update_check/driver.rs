@@ -87,27 +87,41 @@ pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
     rx
 }
 
-/// Host al que apunta la consulta (`LATEST_RELEASE_URL`) y unico al que se abre un enlace.
-const RELEASE_HOST: &str = "gitlab.com";
+/// Host de las paginas de Releases: el UNICO al que se abre un enlace. Va aparte de la API
+/// (`api.github.com`) a proposito: el enlace que se abre es la pagina HTML, no la API.
+const RELEASE_HOST: &str = "github.com";
 
-/// Si `url` es un enlace que se puede abrir: `https://` y el host EXACTO de GitLab, sin
-/// credenciales, sin puerto y sin caracteres de control o espacios. El enlace viene de la red,
-/// asi que no se fia de prefijos (`https://gitlab.com.evil.com`) ni de `userinfo`
-/// (`https://gitlab.com@evil.com`).
+/// Si `url` es la pagina de una Release del repositorio (`RELEASE_REPO`): `https://`, host
+/// EXACTO `RELEASE_HOST`, sin credenciales ni puerto, y ruta `/{RELEASE_REPO}/releases/tag/{tag}`
+/// con `tag` solo de `[A-Za-z0-9._+-]`, sin `..` ni `.`. El enlace viene de la red: no se fia de
+/// prefijos (`github.com.evil.com`, `origami-patterns-fork`), de `userinfo`
+/// (`github.com@evil.com`) ni de rutas relativas (`..`, `%2e`) que el navegador normalizaria
+/// hasta salir del repositorio.
 pub fn is_allowed_release_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // Sin `@` (userinfo) ni `:` (puerto): el host es la autoridad entera.
-    authority.eq_ignore_ascii_case(RELEASE_HOST)
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    // Sin `@` (userinfo) ni `:` (puerto): el host es la autoridad entera, y en minusculas.
+    if authority != RELEASE_HOST {
+        return false;
+    }
+    let prefix = format!("/{RELEASE_REPO}/releases/tag/");
+    let Some(tag) = path.strip_prefix(prefix.as_str()) else { return false };
+    !tag.is_empty()
+        && tag != "."
+        && !tag.contains("..")
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
-/// Abre la pagina de la Release. SOLO `https://gitlab.com/...`: el enlace viene de la red.
+/// Abre la pagina de la Release. SOLO las del repositorio: el enlace viene de la red.
 pub fn open_release_url(url: &str) -> Result<(), String> {
     if !is_allowed_release_url(url) {
-        return Err(format!("no se abre un enlace que no es https://gitlab.com: {url}"));
+        return Err(format!("no se abre un enlace que no es una Release de {RELEASE_REPO}: {url}"));
     }
     open_in_explorer(Path::new(url))
 }
@@ -651,55 +665,108 @@ mod tests {
         assert_eq!(m.avisos_de_version(), 1, "y la respuesta se sigue leyendo");
     }
 
+    const BASE: &str = "https://github.com/VulnerablePlanet/origami-patterns";
+
     #[test]
-    fn solo_se_abren_enlaces_https_de_gitlab_com() {
+    fn se_abre_la_pagina_de_una_release_del_repositorio() {
         for ok in [
-            "https://gitlab.com/recyclators/origami-patterns/-/releases/v0.2.0",
-            "https://gitlab.com",
-            "https://GitLab.com/x?y=1#z",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0-rc.1+b5",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/0.10.3",
         ] {
             assert!(is_allowed_release_url(ok), "{ok}");
         }
+        assert!(is_allowed_release_url(&format!("{BASE}/releases/tag/v0.2.0")));
+    }
+
+    #[test]
+    fn no_se_abre_un_host_disfrazado_ni_otro_esquema_puerto_o_subdominio() {
         for mal in [
-            "https://gitlab.com.evil.com/r",
-            "https://evilgitlab.com/r",
-            "https://x@evil.com/r",
-            "https://gitlab.com@evil.com/r",
-            "https://gitlab.com:444/r",
-            "https://gitlab.com./r",
-            "https://gitlab.com\\@evil.com/r",
-            "https://evil.com/gitlab.com",
-            "https://evil.com?u=https://gitlab.com/",
-            "http://gitlab.com/r",
-            "HTTPS://gitlab.com/r ",
-            "https://gitlab.com/r\nx",
-            "https://",
-            "",
+            "https://github.com.evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com@evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://x@github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com:444/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com:443/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com./VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com\\@evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "http://github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "HTTPS://github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://gist.github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://api.github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://www.github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://objects.githubusercontent.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://evilgithub.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://evil.example/github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://evil.example?u=https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
         ] {
             assert!(!is_allowed_release_url(mal), "{mal:?}");
         }
-        assert!(open_release_url("https://gitlab.com.evil.com/r").is_err());
     }
 
     #[test]
-    fn la_peticion_lleva_las_cabeceras_de_la_api_de_github() {
-        let r = release_request(LATEST_RELEASE_URL);
-        assert_eq!(r.method, ehttp::Method::GET);
-        assert_eq!(r.url, LATEST_RELEASE_URL);
-        assert_eq!(r.headers.get("Accept"), Some("application/vnd.github+json"));
-        assert_eq!(r.headers.get("X-GitHub-Api-Version"), Some("2026-03-10"));
-        let agente = r.headers.get("User-Agent").expect("GitHub exige User-Agent");
-        assert_eq!(agente, format!("origami-patterns/{}", env!("CARGO_PKG_VERSION")));
-        assert_eq!(GITHUB_API_VERSION, "2026-03-10");
+    fn no_se_abre_otro_repositorio_ni_un_prefijo_parecido() {
+        for mal in [
+            "https://github.com/otro/repo/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/otro/releases/tag/v0.2.0",
+            "https://github.com/vulnerableplanet/origami-patterns/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/origami-patterns-fork/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/origami-patterns-fork/releases",
+            "https://github.com/VulnerablePlanet/origami-patternsX/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet",
+            "https://github.com/VulnerablePlanet/origami-patterns",
+            "https://github.com/VulnerablePlanet/origami-patterns/",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/",
+            "https://github.com/VulnerablePlanet/origami-patterns/issues/1",
+            "https://github.com/login/oauth/authorize",
+            "https://github.com",
+        ] {
+            assert!(!is_allowed_release_url(mal), "{mal:?}");
+        }
     }
 
     #[test]
-    fn el_repositorio_se_nombra_en_un_solo_sitio_y_la_url_se_deriva_de_el() {
-        assert_eq!(RELEASE_REPO, "VulnerablePlanet/origami-patterns");
-        assert_eq!(
-            LATEST_RELEASE_URL,
-            format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest")
-        );
+    fn no_se_abre_una_etiqueta_con_caracteres_fuera_de_la_lista_ni_con_rutas_relativas() {
+        for tag in [
+            "..",
+            ".",
+            "v0.2.0/..",
+            "../../../login",
+            "v1/../../x",
+            "%2e%2e",
+            "%2E",
+            "v0.2.0%2f..",
+            "v0.2.0?x=1",
+            "v0.2.0#x",
+            "v0.2.0/",
+            "v 1",
+            "v0.2.0\n",
+            "v0.2.0\t",
+            "a/b",
+            "v0.2.0@x",
+            "v0.2.0:x",
+            "v\u{f1}",
+            "v0.2.0\\",
+            "v0..2",
+        ] {
+            let url = format!("{BASE}/releases/tag/{tag}");
+            assert!(!is_allowed_release_url(&url), "{url:?}");
+        }
+        for mal in ["https://", "", "x", "javascript:alert(1)", "file:///C:/Windows/notepad.exe"] {
+            assert!(!is_allowed_release_url(mal), "{mal:?}");
+        }
+    }
+
+    #[test]
+    fn abrir_una_pagina_no_permitida_es_un_error_y_no_abre_nada() {
+        for mal in [
+            "https://github.com.evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com/otro/repo/releases/tag/v1",
+            "https://gitlab.com/recyclators/origami-patterns/-/releases/v0.2.0",
+        ] {
+            assert!(open_release_url(mal).is_err(), "{mal}");
+        }
     }
 
     #[test]
