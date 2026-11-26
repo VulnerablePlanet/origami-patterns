@@ -216,6 +216,12 @@ pub fn update_check_step(
             if let Notice::NewVersion(info) =
                 decide(check.local, parsed, check.dismissed.as_deref())
             {
+                // Un enlace que no es de una Release del repositorio no deja aviso: el boton
+                // «Ver la version» nunca llevaria a ningun sitio.
+                if !is_allowed_release_url(&info.url) {
+                    debug!("respuesta de versiones descartada: enlace no permitido");
+                    return;
+                }
                 projects.toasts.push_update(
                     format!("Hay una versión nueva: {}.", info.tag),
                     info.tag,
@@ -770,6 +776,25 @@ mod tests {
             "https://gitlab.com/recyclators/origami-patterns/-/releases/v0.2.0",
         ] {
             assert!(open_release_url(mal).is_err(), "{mal}");
+        }
+    }
+
+    /// Spec «aviso sin accion automatica», escenario «enlace no permitido»: una Release mas nueva
+    /// cuyo `html_url` no pasa `is_allowed_release_url` no deja aviso.
+    #[test]
+    fn una_release_nueva_con_enlace_no_permitido_no_deja_aviso() {
+        let casos: [&'static str; 4] = [
+            r#"{"tag_name":"v0.2.0","html_url":"https://evil.example/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://github.com/otro/repo/releases/tag/v0.2.0"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://github.com@evil.example/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://x/r"}"#,
+        ];
+        for cuerpo in casos {
+            let mut m = mundo(Ok(cuerpo), None, None);
+            m.pasos(5);
+            assert_eq!(m.consultas(), 1, "{cuerpo}");
+            assert_eq!(m.avisos_de_version(), 0, "{cuerpo}");
+            assert!(m.projects.notices().is_empty(), "ni un error visible: {cuerpo}");
         }
     }
 
