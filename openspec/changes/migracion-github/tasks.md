@@ -12,7 +12,7 @@
 - [x] 0.5 [U] Confirmar que se puede congelar la otra sesión (`feat/asignacion-automatica-y-reparacion`, `wip/lote-1`) en el corte. Dep: 4.1. Usuario: congelacion aceptada.
 - [x] 0.6 [U] Decidir si se acepta cambiar la rama por defecto temporalmente (D3) o se prefiere el PR borrador. Hecho: respuesta escrita. Usuario: rama por defecto temporal aceptada.
 - [x] 0.7 [U] Decidir la rotación del email/`authors`: ya decidido (público, sin reescritura); solo confirmar. Hecho: sin cambios. Usuario: email publico, sin reescritura.
-- [ ] 0.8 [U] DECISIÓN PENDIENTE: ¿servir el feed de versiones desde un dominio propio para no grabar ningún host de GitHub en los binarios antes de `v0.1.0`? NO se resuelve aquí; si se acepta, abrir cambio aparte antes del lote 3. Hecho: decisión registrada en `proposal.md`.
+- [x] 0.8 [U] ¿Servir el feed de versiones desde un dominio propio para no grabar ningún host de GitHub en los binarios antes de `v0.1.0`? Hecho: decisión registrada en `proposal.md`. Usuario: opción A (consulta directa a `api.github.com`, sin dominio propio por ahora; host y repo aislados en constantes únicas; opción B en `actualizacion-automatica` antes de `v0.1.0`).
 
 ## Lote 1: gitleaks, remoto y `ci.yml`
 - [x] 1.1 Ejecutar gitleaks en local (Docker, versión fijada, `--redact`, `--log-opts=--all`) sobre TODA la historia; escribir informe redactado en el scratchpad. Hecho: 0 hallazgos, o lista para el usuario. Sin informe no se empuja nada. EVIDENCIA: gitleaks v8.30.1 (Docker, `--log-opts=--all --redact`): 690 commits, 0 hallazgos; `dir` del worktree: 0 hallazgos.

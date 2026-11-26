@@ -246,7 +246,7 @@ Para minimizar: D3 (solo dispatch), `rerun --failed`, `timeout-minutes`, borrar 
 ## Preguntas abiertas
 
 - [x] `dry_run`: RESUELTO por el usuario (2026-11-25): se elimina la entrada; spec corregida.
-- [ ] Feed de versiones desde un dominio propio (no grabar `api.github.com/owner/repo` en los binarios antes de `v0.1.0`): PENDIENTE de decisión del usuario; no se resuelve en este cambio.
+- [x] Feed de versiones desde un dominio propio: RESUELTO por el usuario (2026-11-25), opción A: consulta directa a `api.github.com` con repo y host en constantes únicas; el dominio propio (opción B) se hace en `actualizacion-automatica` antes de `v0.1.0`.
 - [ ] ¿El usuario acepta cambiar temporalmente la rama por defecto del destino (D3) o prefiere el PR borrador?
 - [ ] Orden «rulesets → gitleaks → público»: si Free privado no aplica rulesets, pasan a justo después del cambio de visibilidad.
 
