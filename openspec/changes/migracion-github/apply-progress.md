@@ -100,3 +100,60 @@ Incidente de proceso: el commit `469dd6d` (guarda de MIT-0) salio ANTES del `abo
 | 45733083357 | prueba/licencia-rechazada (borrada) | failure esperado | `licenses` falla por licencia no aceptada |
 
 Detalle de medidas, GLIBC, disco y coste: `design.md`, seccion «Medidas del lote 2».
+
+---
+
+# Lote 3: app, docs y ADR (tareas 0.8 y 3.1 a 3.9, codigo de 3.10, parte GitHub de 3.11)
+
+## Estado
+
+| Tarea | Estado | Evidencia |
+|---|---|---|
+| 0.8 | hecho (usuario) | opcion A: consulta directa a `api.github.com`, constantes unicas; `proposal.md`, `design.md`, `dc7ae00` |
+| 3.1 | hecho | `release_request`, `RELEASE_REPO`, `LATEST_RELEASE_URL`, `GITHUB_API_VERSION` (`b306d0d`) |
+| 3.2 | hecho | `is_allowed_release_url` (`ce91717`) + aviso solo con enlace permitido (`f502c3c`) |
+| 3.3 | hecho | `parse_latest_release`, `FeedError::{Draft,Prerelease}` (`6037dd3`) |
+| 3.4 | hecho, GREEN sin cambios de codigo | 2 tests sobre `response_body` 403/429 (`f020e3c`) |
+| 3.5 | hecho | fixtures a `github.example` y a la forma de GitHub (`6037dd3`) |
+| 3.6 | hecho | guarda `repository`/`homepage` = `https://github.com/` + `RELEASE_REPO` (`199227e`) |
+| 3.7 | hecho | `17958ce` |
+| 3.8 | hecho | ADR-0015 y linea en ADR-0014 (`6d9f288`) |
+| 3.9 | hecho | 6.5-6.7 de `instalador-escritorio` marcadas sustituidas (`6d9f288`) |
+| 3.10 | codigo hecho | puertas verdes y push a ambos remotos; MR a `staging` PENDIENTE DE DECISION DEL USUARIO (no se abre) |
+| 3.11 | parte GitHub hecha | `45740658222` (ci.yml, rama `feat/migracion-github`, SHA `6d9f288`): success 9/9; parte GitLab pendiente del MR |
+
+## TDD Cycle Evidence
+
+| Tarea | RED (medido) | GREEN | REFACTOR |
+|---|---|---|---|
+| 3.1 | 2 fallos de asercion: `left: "recyclators/origami-patterns"  right: "VulnerablePlanet/origami-patterns"` y `left: Some("application/json")  right: Some("application/vnd.github+json")` (firma con valores de GitLab) | 52/52 en `update_check` | `release_request` sacada de `fetch_with_ehttp` para poder probarla |
+| 3.2 | (a) con la implementacion de GitLab: 2 fallos (acepta nada de github); (b) con el host a `github.com` y la logica vieja: 3 fallos (otro repo/prefijo, etiqueta, abrir) | 54/54; host exacto + ruta + lista `[A-Za-z0-9._+-]` | - |
+| 3.2b (enlace no permitido sin aviso) | 1 fallo: se creaba el aviso con `html_url` ajeno | 60/60 | - |
+| 3.3 | 7 fallos de asercion con las variantes `Draft`/`Prerelease` ya declaradas pero sin producirse | 57/57 en `update_check` | `FeedError::Upcoming` borrada; test de `policy` actualizado |
+| 3.4 | no hubo rojo: `response_body` ya devolvia `Err` fuera de 2xx y el conductor no reintenta | 27/27 en `driver` | - |
+| 3.6 | 3 fallos: `repository` de Cargo.toml es GitLab, `homepage` None, y la mutacion falla en su precondicion | 97/97 en `packaging_guards`; la mutacion cubre repo ajeno, homepage ajeno, repo de codigo cambiado, claves ausentes y `homepage` fuera de la seccion | - |
+
+Notas:
+- 3.4: `response_body` NO se tocó; es el escenario «GREEN sin cambios» de la tarea.
+- 3.2b no figura en `tasks.md` pero lo exige el escenario «enlace no permitido: no hay aviso» de la spec `update-notice`; sin el, solo se validaba al ABRIR el enlace.
+- El repo nunca se nombra GitHub fuera de `RELEASE_REPO`, `LATEST_RELEASE_URL` (literal, fijada por test) y `RELEASE_HOST` en `driver.rs`: pasar al dominio propio (opcion B) toca ese bloque y el prefijo permitido.
+- Incidente de proceso evitado: los fines de linea. Los `.rs` del worktree son CRLF y el indice LF; `sed -i` y `rustfmt` los pasan a LF, lo que git ignora (el indice es LF). Las ediciones se hicieron con un ayudante que cuenta ocurrencias y aborta si no hay exactamente una; cada commit se reviso con `git diff --stat` antes.
+
+## Puertas (3.10), con `CARGO_TARGET_DIR=/f/cargo-target/github`
+
+- `cargo fmt --all -- --check`: exit 0
+- `cargo clippy -p client --all-targets -- -D warnings`: exit 0
+- `cargo clippy --workspace --exclude client --all-targets -- -D warnings`: exit 0
+- `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false cargo clippy -p client --all-targets -- -D warnings`: exit 0
+- `cargo check --target wasm32-unknown-unknown -p client`: exit 0
+- `cargo test -p client --lib`: 1382 passed, 0 failed, 7 ignored (lote 2: 1369; +13)
+
+## Commits del lote 3
+
+`dc7ae00` docs decision 0.8; `b306d0d` release_request; `ce91717` is_allowed_release_url; `6037dd3` parse_latest_release y fixtures; `f020e3c` test 403/429; `f502c3c` enlace no permitido sin aviso; `199227e` guarda de coherencia y manifiestos; `17958ce` docs; `6d9f288` ADR-0015 y tareas 6.5-6.7.
+
+## Ejecuciones de Actions (lote 3)
+
+| id | rama | resultado | detalle |
+|---|---|---|---|
+| 45740658222 | feat/migracion-github (`6d9f288`) | success 9/9 | `engine-test`, `client-test`, `lint-fmt`, `lint-clippy`, `lint-clippy-client`, `client-wasm-build`, `figure-worker-wasm-build`, `persistence-test`, `db-migrate`; 1 ejecucion, sin reintentos |
