@@ -1784,10 +1784,24 @@ fn rel_comprueba_package_linux(wf: &str, channel: &str) -> Result<(), String> {
 
 fn rel_comprueba_package_windows(wf: &str) -> Result<(), String> {
     let b = wf_job(wf, "package-windows")?;
+    // CADA paso de `run:` usa PowerShell 5.1 y fija `Continue`: un solo paso sin ello abortaria con
+    // el primer aviso que cargo escriba en stderr.
+    let pasos = b.lines().filter(|l| l.trim().starts_with("run:")).count();
+    let shells = b.lines().filter(|l| l.trim() == "shell: powershell").count();
+    let continues =
+        b.lines().filter(|l| l.trim() == "$ErrorActionPreference = \"Continue\"").count();
+    if b.lines().any(|l| l.trim().starts_with("shell:") && l.trim() != "shell: powershell") {
+        return Err("`package-windows` solo usa `shell: powershell`".into());
+    }
+    if pasos == 0 || shells != pasos {
+        return Err(format!("{pasos} pasos `run:` pero {shells} con `shell: powershell`"));
+    }
+    // El paso de sumas llama a `powershell -File` y no necesita la variable: los demas si.
+    if continues + 1 != pasos {
+        return Err(format!("{continues} pasos fijan `Continue` de {pasos} (menos el de sumas)"));
+    }
     for need in [
         "runs-on: windows-2022",
-        "shell: powershell",
-        "$ErrorActionPreference = \"Continue\"",
         "cargo build --release -p client --locked",
         "cargo packager --release --formats nsis -p client",
         "packaging/ci/upload.ps1",
@@ -1848,7 +1862,7 @@ fn rel_comprueba_publish(wf: &str) -> Result<(), String> {
         "--draft --verify-tag",
         "--clobber",
         "--draft=false --latest",
-        "SHA256SUMS",
+        "cat dist-release/*.sha256 > dist-release/SHA256SUMS",
         "GH_TOKEN: ${{ github.token }}",
     ] {
         if !b.contains(need) {
@@ -2248,7 +2262,10 @@ fn mutacion_publish_pierde_una_pieza_y_la_guarda_lo_ve() {
         ("--draft --verify-tag", "--verify-tag"),
         ("--clobber", "--no-clobber"),
         ("--draft=false --latest", "--draft=false"),
-        ("SHA256SUMS", "SUMAS"),
+        (
+            "cat dist-release/*.sha256 > dist-release/SHA256SUMS",
+            "cat dist-release/*.sha256 > dist-release/SUMAS",
+        ),
         // El orden: publicar antes de crear/subir.
         (
             "gh release view \"$TAG\"",
