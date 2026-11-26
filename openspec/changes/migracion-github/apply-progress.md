@@ -1,6 +1,6 @@
 # Apply-progress: migracion-github
 
-Modo: openspec, STRICT TDD (`cargo test -p client --lib`). Lote 1 (tareas 0.x/1.1-1.11).
+Modo: openspec, STRICT TDD (`cargo test -p client --lib`). Lote 1 (tareas 0.x/1.1-1.14) y lote 2 (tareas 2.1-2.9; 2.10 es del usuario).
 
 ## Estado
 
@@ -55,3 +55,48 @@ Nota de orden: el `ci.yml` se escribio antes de ejecutar el rojo de las guardas;
 | 45719950838 | prueba/sql-roto | cancelled a mano | ~0 |
 
 4 ejecuciones en total (limite del orquestador); sin cambios de codigo, sin reintentos. Rama desechable creada y borrada solo en `github`.
+
+
+---
+
+# Lote 2: `release.yml` y ensayo (tareas 2.1 a 2.9)
+
+## Estado
+
+| Tarea | Estado | Evidencia |
+|---|---|---|
+| 2.1 | hecho | guardas `release_*` + mutaciones; rojo medido 34 fallos |
+| 2.2 | hecho | `upload.sh`/`upload.ps1` sin subida; `.gitignore` por nombre |
+| 2.3 | hecho | `.github/workflows/release.yml` (5 jobs) |
+| 2.4 | hecho | borradas las guardas de GitLab; queda la paridad 1.10 |
+| 2.5 | hecho | fmt, clippy y 1369 tests del cliente en verde; push a ambos remotos |
+| 2.6 | hecho | `45729401869` verde; 0 Releases y 0 etiquetas |
+| 2.7 | hecho | GLIBC maximo 2.35 |
+| 2.8 | hecho | Node en contenedor OK; licencia rechazada hace fallar `licenses` |
+| 2.9 | hecho | artefactos borrados; ~0,58 USD |
+| 2.10 | pendiente (usuario) | devolver la rama por defecto a `main` |
+
+## TDD Cycle Evidence
+
+| Tarea | RED (mensaje real) | GREEN | REFACTOR |
+|---|---|---|---|
+| 2.1/2.2 guardas | `cargo test -p client --lib packaging_guards` con el codigo compilado y SIN `release.yml`: 34 fallos y 78 pasaban. 32 por `no se pudo leer ...release.yml: The system cannot find the file specified`; 2 por asercion: `` `packaging/ci/upload.sh` no puede contener `curl`: no sube nada `` y `` `THIRD_PARTY_LICENSES.html` va al .gitignore ``. Un primer intento no compilo (nombre de test duplicado `release_licenses_escribe_donde...`): no cuenta como rojo, se renombro. El `release.yml` NO se escribio hasta medir el rojo | scripts + `.gitignore`: 80 pasan; con `release.yml`: 109/111 | dos mutaciones NO detectaban (`shell: pwsh` solo mutaba el primer paso; `SHA256SUMS` aparecia en 3 sitios): guardas endurecidas (cada paso `run:` con `shell: powershell` y `Continue`; comando `cat ... > dist-release/SHA256SUMS` literal) -> 111/111 |
+| 2.4 | n/a (borrado de guardas obsoletas) | 94 pasan en `packaging_guards`; 1369 en todo el cliente | `la_base_de_la_plantilla_coincide...` lee `release.yml` y falla en vacio si no instala el packager |
+| fix MIT-0 | guarda con `"MIT-0"` en la lista: `falta la licencia aceptada MIT-0` (aserciones) | `about.toml` con `MIT-0`: 94/94 | - |
+
+Incidente de proceso: el commit `469dd6d` (guarda de MIT-0) salio ANTES del `about.toml` porque el script Python de edicion fallo en silencio (CRLF) y encadene el commit y el push sin comprobarlo; ese commit queda con una guarda en rojo y `f818e66` la pone en verde. No hubo force-push.
+
+## Commits del lote 2
+
+`87bcb92` test guardas; `8784487` ci upload.* y `.gitignore`; `bab3bdf` ci release.yml; `9b08315` test borrar guardas GitLab; `469dd6d` fix guarda MIT-0; `f818e66` fix `about.toml`; mas el commit de docs de este cierre. Push a `origin` (con `-o ci.skip`) y `github`.
+
+## Ejecuciones de Actions
+
+| id | rama | resultado | detalle |
+|---|---|---|---|
+| 45728460416 | feat/migracion-github | failure | `licenses`: `MIT-0` (encase) fuera de la lista; resto omitido |
+| 45729351388 | feat/migracion-github | cancelled a mano | lanzada por error con la guarda aun sin `about.toml`; cancelada a los 20 s |
+| 45729401869 | feat/migracion-github | success | ensayo verde: licenses 4:56, package-linux 20:03, package-windows 37:00; check-tag y publish omitidos |
+| 45733083357 | prueba/licencia-rechazada (borrada) | failure esperado | `licenses` falla por licencia no aceptada |
+
+Detalle de medidas, GLIBC, disco y coste: `design.md`, seccion «Medidas del lote 2».
