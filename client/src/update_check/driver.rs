@@ -27,9 +27,18 @@ use crate::folder_settings::{update_settings, FolderSettingsRes};
 use crate::projects_ui::{Level, ProjectsScreenRes};
 use crate::toasts::UpdateRequest;
 
-/// `GET /projects/:id/releases/permalink/latest` del proyecto (id = ruta con `/` codificada).
+/// `owner/repo` del proyecto: UNICO sitio donde se nombra el repositorio (decision 0.8, opcion A).
+pub const RELEASE_REPO: &str = "VulnerablePlanet/origami-patterns";
+
+/// `GET /repos/{owner}/{repo}/releases/latest`: la ultima Release publicada y estable (la API
+/// ya excluye borradores y prelanzamientos; se vuelve a comprobar en `feed`). Un test fija que
+/// se deriva de `RELEASE_REPO`.
 pub const LATEST_RELEASE_URL: &str =
-    "https://gitlab.com/api/v4/projects/recyclators%2Forigami-patterns/releases/permalink/latest";
+    "https://api.github.com/repos/VulnerablePlanet/origami-patterns/releases/latest";
+
+/// Version de la API que se pide en `X-GitHub-Api-Version`. La nueva (no la 2022-11-28, que
+/// pierde soporte en 2028): el endpoint de Releases no cambia y esto queda grabado en binarios.
+pub const GITHUB_API_VERSION: &str = "2026-03-10";
 
 /// Tope de la consulta: un servidor que no contesta no debe dejar un hilo colgado mucho rato.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,18 +59,24 @@ pub fn response_body(status: u16, text: Option<&str>) -> FetchOutcome {
     }
 }
 
-/// La consulta real: `ehttp` (ya en el arbol, con `ureq` + rustls en nativo) en su propio hilo.
-pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
-    let (tx, rx) = mpsc::channel();
+/// La peticion de la consulta, sin enviarla (pura, para poder probarla).
+pub fn release_request(url: &str) -> ehttp::Request {
     let user_agent = format!("origami-patterns/{}", env!("CARGO_PKG_VERSION"));
-    let request = ehttp::Request {
+    ehttp::Request {
         headers: ehttp::Headers::new(&[
-            ("Accept", "application/json"),
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", GITHUB_API_VERSION),
             ("User-Agent", user_agent.as_str()),
         ]),
         ..ehttp::Request::get(url)
     }
-    .with_timeout(Some(REQUEST_TIMEOUT));
+    .with_timeout(Some(REQUEST_TIMEOUT))
+}
+
+/// La consulta real: `ehttp` (ya en el arbol, con `ureq` + rustls en nativo) en su propio hilo.
+pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
+    let (tx, rx) = mpsc::channel();
+    let request = release_request(url);
     ehttp::fetch(request, move |result| {
         let outcome = result
             .map_err(|e| e.to_string())
@@ -664,6 +679,27 @@ mod tests {
             assert!(!is_allowed_release_url(mal), "{mal:?}");
         }
         assert!(open_release_url("https://gitlab.com.evil.com/r").is_err());
+    }
+
+    #[test]
+    fn la_peticion_lleva_las_cabeceras_de_la_api_de_github() {
+        let r = release_request(LATEST_RELEASE_URL);
+        assert_eq!(r.method, ehttp::Method::GET);
+        assert_eq!(r.url, LATEST_RELEASE_URL);
+        assert_eq!(r.headers.get("Accept"), Some("application/vnd.github+json"));
+        assert_eq!(r.headers.get("X-GitHub-Api-Version"), Some("2026-03-10"));
+        let agente = r.headers.get("User-Agent").expect("GitHub exige User-Agent");
+        assert_eq!(agente, format!("origami-patterns/{}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(GITHUB_API_VERSION, "2026-03-10");
+    }
+
+    #[test]
+    fn el_repositorio_se_nombra_en_un_solo_sitio_y_la_url_se_deriva_de_el() {
+        assert_eq!(RELEASE_REPO, "VulnerablePlanet/origami-patterns");
+        assert_eq!(
+            LATEST_RELEASE_URL,
+            format!("https://api.github.com/repos/{RELEASE_REPO}/releases/latest")
+        );
     }
 
     #[test]
