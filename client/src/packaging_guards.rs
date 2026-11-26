@@ -362,7 +362,7 @@ fn nsis_base_version(template: &str) -> Option<&str> {
     template.lines().next()?.strip_prefix("; BASE: cargo-packager ")?.split_whitespace().next()
 }
 
-/// Versiones fijadas con `cargo install cargo-packager ... --version X` en un `.gitlab-ci.yml`.
+/// Versiones fijadas con `cargo install cargo-packager ... --version X` en un workflow.
 fn ci_packager_versions(ci: &str) -> Vec<String> {
     ci.lines()
         .filter(|l| l.contains("cargo install") && l.contains("cargo-packager"))
@@ -511,13 +511,11 @@ fn la_base_de_la_plantilla_coincide_con_la_version_del_packager_de_la_ci() {
         repo_root().join(format!("packaging/nsis/installer-{base}.nsi")).is_file(),
         "falta la copia prístina `installer-{base}.nsi` de la base declarada"
     );
-    // Subir el packager sin rehacer la plantilla en el mismo commit rompe esto. Mientras el CI
-    // de release no exista (lote 6) no hay versiones que comparar.
-    for v in ci_packager_versions(&read(".gitlab-ci.yml")) {
-        assert_eq!(
-            v, base,
-            "`.gitlab-ci.yml` instala cargo-packager {v}, la plantilla es de {base}"
-        );
+    // Subir el packager sin rehacer la plantilla en el mismo commit rompe esto.
+    let versiones = ci_packager_versions(&read(WF_REL));
+    assert!(!versiones.is_empty(), "`{WF_REL}` no instala cargo-packager: la guarda iria en vacio");
+    for v in versiones {
+        assert_eq!(v, base, "`{WF_REL}` instala cargo-packager {v}, la plantilla es de {base}");
     }
 }
 
@@ -569,17 +567,15 @@ fn la_guarda_de_expresiones_escapadas_distingue_una_y_dos_barras() {
 }
 
 // ---------------------------------------------------------------------------------------------
-// CI de release (lote 6): guardas sobre `.gitlab-ci.yml`.
+// LECTOR MINIMO DE `.gitlab-ci.yml`, solo para la guarda de paridad (tarea 1.10).
 //
-// No se parsea el YAML entero (no hay dependencia de YAML en el arbol y no se añade una para
-// esto): el fichero es plano, con claves de primer nivel (jobs, plantillas, `workflow`...) y todo
-// lo demas indentado. Se trocea por esas claves y cada guarda mira el texto de SU bloque. La
-// validacion de sintaxis la hace `glab ci lint`/un parser real fuera de los tests.
+// Las guardas propias de GitLab (etapas, `workflow:rules`, plantillas `extends`, `glab`...) se
+// borraron en el lote 2 (tarea 2.4): describian un mecanismo que ya no existe, y su sustituto es
+// estructural (ver las de `release.yml`). Esto es lo unico que se queda, y se retira en el corte
+// junto con `.gitlab-ci.yml` (tarea 4.6).
 // ---------------------------------------------------------------------------------------------
 
 const CI_FILE: &str = ".gitlab-ci.yml";
-/// Claves de primer nivel que NO son jobs.
-const CI_RESERVED: [&str; 6] = ["stages", "workflow", "default", "variables", "include", "cache"];
 /// Los jobs de verificacion que existian antes del lote 6 (los nombres, no un numero).
 const CI_JOBS_DE_PRUEBA: [&str; 9] = [
     "engine:test",
@@ -591,13 +587,6 @@ const CI_JOBS_DE_PRUEBA: [&str; 9] = [
     "figure-worker:wasm-build",
     "persistence:test",
     "db:migrate",
-];
-const CI_JOBS_DE_RELEASE: [&str; 5] = [
-    "release:check-tag",
-    "release:licenses",
-    "package:windows",
-    "package:linux",
-    "release:publish",
 ];
 
 /// Bloques de primer nivel `(clave, texto)`; el texto incluye la linea de la clave y omite los
@@ -632,281 +621,6 @@ fn ci_block(ci: &str, name: &str) -> String {
         .find(|(k, _)| k == name)
         .unwrap_or_else(|| panic!("`{CI_FILE}` no declara `{name}`"))
         .1
-}
-
-/// Nombres de job: claves de primer nivel que no son reservadas ni plantillas (`.x`).
-fn ci_job_names(ci: &str) -> Vec<String> {
-    ci_blocks(ci)
-        .into_iter()
-        .map(|(k, _)| k)
-        .filter(|k| !k.starts_with('.') && !CI_RESERVED.contains(&k.as_str()))
-        .collect()
-}
-
-/// Plantillas de `extends:` de un bloque (`extends: .a` o `extends: [.a, .b]`).
-fn ci_extends(block: &str) -> Vec<String> {
-    block
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("extends:"))
-        .flat_map(|v| {
-            v.trim()
-                .trim_matches(['[', ']'])
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .collect::<Vec<_>>()
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-fn ci_tiene_rules_propias(block: &str) -> bool {
-    block.lines().any(|l| l.starts_with("  rules:"))
-}
-
-fn es_job_de_release(name: &str) -> bool {
-    name.starts_with("release:") || name.starts_with("package:")
-}
-
-#[test]
-fn el_lector_de_bloques_separa_trabajos_y_plantillas() {
-    let ci = "# c\nstages:\n  - test\n\n.t:\n  rules:\n    - when: always\njob:a:\n  extends: .t\n  script:\n    - x: y\n";
-    let keys: Vec<_> = ci_blocks(ci).into_iter().map(|(k, _)| k).collect();
-    assert_eq!(keys, ["stages", ".t", "job:a"]);
-    assert_eq!(ci_job_names(ci), ["job:a"]);
-    assert_eq!(ci_extends(&ci_block(ci, "job:a")), [".t"]);
-    assert_eq!(ci_extends("j:\n  extends: [.a, .b]\n"), [".a", ".b"]);
-    assert!(ci_tiene_rules_propias(&ci_block(ci, ".t")));
-    assert!(!ci_tiene_rules_propias(&ci_block(ci, "job:a")));
-}
-
-#[test]
-fn las_etapas_son_test_package_release() {
-    let stages = ci_block(&read(CI_FILE), "stages");
-    let items: Vec<_> =
-        stages.lines().skip(1).map(|l| l.trim().trim_start_matches("- ").to_string()).collect();
-    assert_eq!(items, ["test", "package", "release"]);
-}
-
-#[test]
-fn el_workflow_acepta_etiquetas_de_release_y_conserva_sus_reglas() {
-    let wf = ci_block(&read(CI_FILE), "workflow");
-    for rule in [
-        r#"$CI_PIPELINE_SOURCE == "merge_request_event""#,
-        "$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH",
-        r#"$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api""#,
-        r"$CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+$/",
-    ] {
-        assert!(wf.contains(rule), "`workflow:rules` perdio `{rule}`:\n{wf}");
-    }
-}
-
-#[test]
-fn la_plantilla_no_en_etiqueta_excluye_etiquetas_y_deja_pasar_el_resto() {
-    let t = ci_block(&read(CI_FILE), ".no_en_etiqueta");
-    let tag = t.find("if: $CI_COMMIT_TAG").expect("excluye las etiquetas");
-    let never = t.find("when: never").expect("con `when: never`");
-    let resto = t.rfind("when: on_success").expect("y deja pasar el resto");
-    assert!(tag < never && never < resto, "orden de reglas incorrecto:\n{t}");
-}
-
-#[test]
-fn los_jobs_de_prueba_existen_y_no_corren_en_etiquetas() {
-    let ci = read(CI_FILE);
-    let names = ci_job_names(&ci);
-    for job in CI_JOBS_DE_PRUEBA {
-        assert!(names.iter().any(|n| n == job), "falta el job existente `{job}`");
-    }
-    // Todo job que no es de release es de prueba (los reales, no un numero fijo).
-    for job in names.iter().filter(|n| !es_job_de_release(n)) {
-        let block = ci_block(&ci, job);
-        if job == "db:migrate" {
-            continue; // lleva sus propias reglas, ver la guarda de abajo
-        }
-        assert!(
-            ci_extends(&block).iter().any(|e| e == ".no_en_etiqueta"),
-            "`{job}` debe llevar `extends: .no_en_etiqueta` (no corre en etiquetas)"
-        );
-        assert!(!ci_tiene_rules_propias(&block), "`{job}` pisaria las reglas de la plantilla");
-    }
-}
-
-#[test]
-fn db_migrate_no_corre_en_etiquetas_y_conserva_su_regla_de_cambios() {
-    let b = ci_block(&read(CI_FILE), "db:migrate");
-    let tag = b.find("if: $CI_COMMIT_TAG").expect("excluye las etiquetas");
-    let never = b.find("when: never").expect("con `when: never`");
-    let changes = b.find("changes:").expect("conserva `changes:`");
-    assert!(b.contains("db/**/*"), "perdio la regla `changes: db/**/*`");
-    assert!(tag < never && never < changes, "la exclusion va ANTES de `changes`:\n{b}");
-}
-
-/// Decision del usuario (2026-11-23): el ensayo `RELEASE_DRY_RUN=1` SOLO empaqueta. Se lanza sobre
-/// `staging` (las pruebas ya pasaron en el MR) y en el mismo Docker `engine:test` competiria con
-/// el empaquetado. Los jobs de prueba y `db:migrate` quedan fuera del ensayo.
-#[test]
-fn el_ensayo_solo_empaqueta_y_no_corre_pruebas_ni_db_migrate() {
-    let ci = read(CI_FILE);
-    let dry = r#"if: $RELEASE_DRY_RUN == "1""#;
-    let plantilla = ci_block(&ci, ".no_en_etiqueta");
-    let d = plantilla.find(dry).expect("`.no_en_etiqueta` excluye el ensayo");
-    let never = plantilla[d..].find("when: never").expect("con `when: never`") + d;
-    let resto = plantilla.rfind("when: on_success").expect("y deja pasar el resto");
-    assert!(never < resto, "la exclusion del ensayo va ANTES de `when: on_success`:\n{plantilla}");
-
-    let b = ci_block(&ci, "db:migrate");
-    let d = b.find(dry).expect("`db:migrate` excluye el ensayo");
-    let never = b[d..].find("when: never").expect("con `when: never`") + d;
-    let changes = b.find("changes:").expect("conserva `changes:`");
-    assert!(never < changes, "la exclusion del ensayo va ANTES de `changes`:\n{b}");
-}
-
-#[test]
-fn los_jobs_de_release_solo_corren_en_etiqueta_o_ensayo() {
-    let ci = read(CI_FILE);
-    let names = ci_job_names(&ci);
-    for job in CI_JOBS_DE_RELEASE {
-        assert!(names.iter().any(|n| n == job), "falta el job de release `{job}`");
-        let block = ci_block(&ci, job);
-        assert!(!ci_tiene_rules_propias(&block), "`{job}` pisaria las reglas de su plantilla");
-    }
-    // Ninguna otra cosa se llama release:/package: sin estar en la lista.
-    for n in names.iter().filter(|n| es_job_de_release(n)) {
-        assert!(CI_JOBS_DE_RELEASE.contains(&n.as_str()), "job de release no vigilado: `{n}`");
-    }
-    let release = ci_block(&ci, ".release");
-    assert!(release.contains("if: $CI_COMMIT_TAG"), "{release}");
-    assert!(
-        release.contains(r#"$RELEASE_DRY_RUN == "1" && $CI_PIPELINE_SOURCE == "web""#),
-        "el ensayo solo vale en un pipeline lanzado a mano:\n{release}"
-    );
-    for job in ["release:licenses", "package:windows", "package:linux"] {
-        assert_eq!(ci_extends(&ci_block(&ci, job)), [".release"], "`{job}` debe extender .release");
-    }
-}
-
-#[test]
-fn check_tag_y_publish_nunca_corren_en_el_ensayo() {
-    let ci = read(CI_FILE);
-    let solo = ci_block(&ci, ".release_solo_etiqueta");
-    assert!(solo.contains(r#"if: $CI_COMMIT_TAG && $RELEASE_DRY_RUN != "1""#), "{solo}");
-    assert!(!solo.contains(r#"$RELEASE_DRY_RUN == "1""#), "{solo}");
-    for job in ["release:check-tag", "release:publish"] {
-        assert_eq!(
-            ci_extends(&ci_block(&ci, job)),
-            [".release_solo_etiqueta"],
-            "`{job}` debe extender .release_solo_etiqueta"
-        );
-    }
-}
-
-#[test]
-fn los_paquetes_no_exigen_check_tag_en_el_ensayo() {
-    // En el ensayo `release:check-tag` no existe: un `needs` normal haria fallar el pipeline.
-    let ci = read(CI_FILE);
-    for job in ["package:windows", "package:linux"] {
-        let b = ci_block(&ci, job);
-        assert!(
-            b.contains("job: release:check-tag") && b.contains("optional: true"),
-            "`{job}` debe necesitar `release:check-tag` como opcional:\n{b}"
-        );
-        assert!(b.contains("release:licenses"), "`{job}` necesita las licencias");
-    }
-}
-
-#[test]
-fn package_windows_usa_el_runner_etiquetado_windows_y_linux_no() {
-    let ci = read(CI_FILE);
-    let win = ci_block(&ci, "package:windows");
-    assert!(win.contains("tags: [windows]"), "package:windows va al runner shell:\n{win}");
-    assert!(!ci_block(&ci, "package:linux").contains("tags:"), "package:linux va al runner Docker");
-    assert!(ci_block(&ci, "package:linux").contains("image: ubuntu:22.04"));
-}
-
-#[test]
-fn los_dos_jobs_de_paquete_instalan_el_packager_de_la_plantilla() {
-    // Esta guarda hace REAL la comparacion de `la_base_de_la_plantilla_coincide...`: sin ella,
-    // un CI sin la linea de instalacion la dejaria pasar en vacio.
-    let ci = read(CI_FILE);
-    let base = nsis_base_version(&read(NSIS_TEMPLATE)).unwrap().to_string();
-    for job in ["package:windows", "package:linux"] {
-        let v = ci_packager_versions(&ci_block(&ci, job));
-        assert_eq!(v, std::slice::from_ref(&base), "`{job}` debe instalar cargo-packager {base}");
-    }
-    assert_eq!(ci_packager_versions(&ci).len(), 2, "solo los dos jobs de paquete lo instalan");
-}
-
-#[test]
-fn package_linux_fija_la_toolchain_del_repo() {
-    let toolchain = read("rust-toolchain.toml");
-    let channel = toolchain
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("channel"))
-        .and_then(|v| v.split('"').nth(1))
-        .expect("rust-toolchain.toml fija channel")
-        .to_string();
-    let b = ci_block(&read(CI_FILE), "package:linux");
-    assert!(b.contains(&format!("--default-toolchain {channel}")), "rustup-init != {channel}");
-    assert!(
-        b.contains(&format!("RUSTUP_TOOLCHAIN: \"{channel}\"")),
-        "RUSTUP_TOOLCHAIN != {channel}"
-    );
-    assert!(b.contains("sha256sum -c"), "rustup-init debe verificarse con su suma");
-}
-
-#[test]
-fn package_linux_instala_las_dependencias_medidas_en_el_spike() {
-    let b = ci_block(&read(CI_FILE), "package:linux");
-    for dep in ["build-essential", "pkg-config", "libwayland-dev", "file", "curl"] {
-        assert!(b.contains(dep), "falta `{dep}` en el apt-get de package:linux");
-    }
-    assert!(b.contains("--formats deb,appimage"));
-    assert!(b.contains("APPIMAGE_EXTRACT_AND_RUN"), "el AppImage corre sin FUSE");
-}
-
-#[test]
-fn release_publish_usa_glab_y_no_release_cli() {
-    let ci = read(CI_FILE);
-    let b = ci_block(&ci, "release:publish");
-    assert!(b.contains("glab release create"), "{b}");
-    assert!(b.contains("--assets-links"), "{b}");
-    assert!(b.contains("RELEASE_TOKEN"), "plan B documentado si CI_JOB_TOKEN no basta");
-    assert!(!ci.contains("release-cli"), "release-cli esta deprecado (design D12)");
-    assert!(
-        !b.lines().any(|l| l.starts_with("  release:")),
-        "no usar la clave `release:` del YAML"
-    );
-}
-
-#[test]
-fn check_tag_compila_version_rs_suelto_y_este_es_std_puro() {
-    let b = ci_block(&read(CI_FILE), "release:check-tag");
-    let path = "client/src/update_check/version.rs";
-    assert!(b.contains("rustc") && b.contains("--test") && b.contains(path), "{b}");
-    let src = read(path);
-    let code: Vec<_> = src.lines().filter(|l| !l.trim_start().starts_with("//")).collect();
-    assert!(
-        !code.iter().any(|l| l.contains("crate::")),
-        "`{path}` lo compila `rustc --test` suelto: no puede usar `crate::`"
-    );
-    assert!(src.contains("fn la_etiqueta_de_ci_coincide"), "el test que lee CI_COMMIT_TAG");
-}
-
-#[test]
-fn release_licenses_escribe_donde_el_empaquetado_lo_lee() {
-    let ci = read(CI_FILE);
-    let b = ci_block(&ci, "release:licenses");
-    for path in ["packaging/about/about.toml", "packaging/about/about.hbs"] {
-        assert!(b.contains(path), "cargo about debe usar `{path}`");
-        assert!(repo_root().join(path).is_file(), "`{path}` no existe");
-    }
-    assert!(b.contains("cargo install cargo-about --locked --version"), "{b}");
-    assert!(b.contains("packaging/generated/THIRD_PARTY_LICENSES.html"), "{b}");
-    assert!(
-        read("client/Cargo.toml").contains("../packaging/generated/THIRD_PARTY_LICENSES.html"),
-        "el empaquetado debe leer el mismo archivo que genera el job"
-    );
-    // Los paquetes lo reciben como artefacto del job (el repo no lo versiona).
-    assert!(b.contains("packaging/generated/"), "artifacts de release:licenses");
 }
 
 /// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
