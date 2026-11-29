@@ -2120,3 +2120,375 @@ fn mutacion_cambiar_uno_de_los_tres_sitios_rompe_la_coherencia() {
         format!("homepage = \"{GITHUB}{repo}\"\n[package.metadata.packager]\nname = \"x\"\n");
     assert!(homepage_coherente(&fuera, &driver).is_err());
 }
+
+// ---------------------------------------------------------------------------------------------
+// GUARDAS DE `.github/workflows/mirror-gitlab.yml` (change `migracion-github`, lote 4, tarea 4.3).
+//
+// El espejo GitHub -> GitLab es el UNICO workflow que maneja un secreto con permiso de escritura
+// en otro servicio, asi que sus guardas son las mas estrictas: solo se dispara con `push` (nunca
+// con eventos de PR, que en un fork correrian con codigo ajeno), no escribe en GitHub, fija sus
+// acciones por SHA, empuja solo ramas y etiquetas (nunca `refs/pull/*`) y NO fuerza: si GitLab
+// divergiera, el push falla en voz alta en vez de pisar historia. El token entra solo por
+// `secrets.GITLAB_MIRROR_TOKEN`, a una variable de entorno, y nunca se imprime.
+// ---------------------------------------------------------------------------------------------
+
+const WF_MIRROR: &str = ".github/workflows/mirror-gitlab.yml";
+const MIRROR_SECRET: &str = "GITLAB_MIRROR_TOKEN";
+
+fn ok_en_mirror(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("{WF_MIRROR}: {e}");
+    }
+}
+
+/// Lineas de COMANDO del workflow (las de `run:`), para no confundir un comentario con codigo.
+fn mir_lineas_de_codigo(wf: &str) -> Vec<String> {
+    wf_lines(wf).into_iter().map(|l| l.trim().to_string()).collect()
+}
+
+fn mir_comprueba_solo_push(wf: &str) -> Result<(), String> {
+    let on = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "on")
+        .map(|(_, b)| b)
+        .ok_or("`mirror-gitlab.yml` no declara `on:`")?;
+    // Las claves de DOS espacios bajo `on:` son los eventos: debe haber exactamente `push`.
+    let eventos: Vec<&str> = on
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.strip_prefix("  ").filter(|r| !r.starts_with(' ')))
+        .filter_map(|r| r.split_once(':').map(|(k, _)| k.trim()))
+        .collect();
+    if eventos != ["push"] {
+        return Err(format!("`on:` debe declarar SOLO `push`, declara {eventos:?}"));
+    }
+    // Defensa en profundidad: ni siquiera nombrado en el codigo (`on: [push, pull_request]`).
+    for prohibido in ["pull_request", "pull_request_target", "workflow_run", "issue_comment"] {
+        if wf_lines(wf).iter().any(|l| l.contains(prohibido)) {
+            return Err(format!("el espejo no puede mencionar `{prohibido}`"));
+        }
+    }
+    Ok(())
+}
+
+fn mir_comprueba_permisos(wf: &str) -> Result<(), String> {
+    wf_comprueba_permisos(wf)?;
+    // Ningun job sube privilegios: el espejo no escribe en GitHub.
+    for (name, body) in wf_jobs(wf) {
+        if body.lines().any(|l| l.trim().starts_with("permissions:")) {
+            return Err(format!(
+                "`{name}` redeclara `permissions:`: el espejo no escribe en GitHub"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn mir_comprueba_checkout(wf: &str) -> Result<(), String> {
+    let lineas = mir_lineas_de_codigo(wf);
+    if !wf_usos(wf).iter().any(|(v, _)| v.starts_with("actions/checkout@")) {
+        return Err("el espejo necesita `actions/checkout` para tener todas las refs".into());
+    }
+    // Historia COMPLETA (sin ella GitLab recibiria ramas truncadas) y sin dejar el token de
+    // GitHub en `.git/config` (el unico secreto del job es el de GitLab).
+    for need in ["fetch-depth: 0", "persist-credentials: false"] {
+        if !lineas.iter().any(|l| l == need) {
+            return Err(format!("`actions/checkout` debe llevar `{need}`"));
+        }
+    }
+    Ok(())
+}
+
+/// Texto de las instrucciones `git push` del workflow (la linea y sus continuaciones `\`).
+fn mir_pushes(wf: &str) -> Vec<String> {
+    let lineas = mir_lineas_de_codigo(wf);
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < lineas.len() {
+        if lineas[i].contains("git push") {
+            let mut texto = lineas[i].trim_end_matches('\\').trim().to_string();
+            while lineas[i].ends_with('\\') && i + 1 < lineas.len() {
+                i += 1;
+                texto.push(' ');
+                texto.push_str(lineas[i].trim_end_matches('\\').trim());
+            }
+            out.push(texto);
+        }
+        i += 1;
+    }
+    out
+}
+
+fn mir_comprueba_refspecs(wf: &str) -> Result<(), String> {
+    let pushes = mir_pushes(wf);
+    if pushes.is_empty() {
+        return Err("el espejo no ejecuta ningun `git push`".into());
+    }
+    let codigo = mir_lineas_de_codigo(wf);
+    // Destinos explicitos: las ramas se componen en el script (`git push` no excluye `origin/HEAD`
+    // con un refspec negativo: medido) y las etiquetas van como glob.
+    if !codigo.iter().any(|l| l.contains(":refs/heads/")) {
+        return Err("falta el refspec de ramas `...:refs/heads/...`".into());
+    }
+    for p in &pushes {
+        if !p.contains("'refs/tags/*:refs/tags/*'") {
+            return Err(format!("el `git push` debe llevar `'refs/tags/*:refs/tags/*'`: `{p}`"));
+        }
+        // Sin forzar ni espejar: GitHub es la fuente de verdad, pero un push NO fast-forward es
+        // una senal (alguien escribio en GitLab) que debe romper el workflow, no borrarse.
+        for prohibido in ["--force", "--mirror", "--prune", "--delete", "--all", " -f "] {
+            if p.contains(prohibido) {
+                return Err(format!("el espejo no usa `{}`: `{p}`", prohibido.trim()));
+            }
+        }
+    }
+    for l in &codigo {
+        for prohibido in ["refs/pull", "refs/merge-requests", "refs/remotes/pull"] {
+            if l.contains(prohibido) {
+                return Err(format!("el espejo nunca empuja `{prohibido}`: `{l}`"));
+            }
+        }
+        // Un refspec con `+` fuerza el push de esa ref.
+        if ["\"+", "'+", " +refs", ":+"].iter().any(|f| l.contains(f)) {
+            return Err(format!("un refspec con `+` fuerza el push: `{l}`"));
+        }
+    }
+    Ok(())
+}
+
+fn mir_comprueba_token(wf: &str) -> Result<(), String> {
+    let mut definido = false;
+    for line in wf_lines(wf) {
+        let t = line.trim();
+        for (i, _) in t.match_indices("secrets.") {
+            let name: String = t[i + "secrets.".len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if name != MIRROR_SECRET {
+                return Err(format!("solo `secrets.{MIRROR_SECRET}` es admisible, hay `{t}`"));
+            }
+            // Solo como valor de una variable de `env:`: dentro de un `run:` quedaria en el texto
+            // del script y, si alguien lo imprime, en el registro.
+            if t != format!("{MIRROR_SECRET}: ${{{{ secrets.{MIRROR_SECRET} }}}}") {
+                return Err(format!("el secreto entra solo por `env:` con su nombre: `{t}`"));
+            }
+            definido = true;
+        }
+        // Un token literal (`glpat-...`) o impreso por pantalla.
+        if t.contains("glpat-") {
+            return Err(format!("token literal en el workflow: `{t}`"));
+        }
+        let usa_variable = t.contains(&format!("${MIRROR_SECRET}"))
+            || t.contains(&format!("${{{MIRROR_SECRET}}}"));
+        if usa_variable
+            && (t.starts_with("echo ") || t.starts_with("printf ") || t.contains("set -x"))
+        {
+            return Err(format!("el token no se imprime: `{t}`"));
+        }
+    }
+    if !definido {
+        return Err(format!("el espejo debe leer `secrets.{MIRROR_SECRET}` en un `env:`"));
+    }
+    // El push usa la variable, y la URL apunta al proyecto de GitLab (no a otro host).
+    let pushes = mir_pushes(wf);
+    if !pushes.iter().all(|p| {
+        p.contains(&format!(
+            "oauth2:${{{MIRROR_SECRET}}}@gitlab.com/recyclators/origami-patterns.git"
+        ))
+    }) {
+        return Err("el `git push` debe ir a `oauth2:${GITLAB_MIRROR_TOKEN}@gitlab.com/recyclators/origami-patterns.git`".into());
+    }
+    if wf_lines(wf).iter().any(|l| l.trim().starts_with("set -x") || l.contains("--verbose")) {
+        return Err("sin `set -x` ni `--verbose`: el registro no debe poder mostrar la URL".into());
+    }
+    Ok(())
+}
+
+fn mir_comprueba_concurrencia(wf: &str) -> Result<(), String> {
+    let c = wf_top(wf)
+        .into_iter()
+        .find(|(k, _)| k == "concurrency")
+        .map(|(_, b)| b)
+        .ok_or("falta `concurrency:`")?;
+    // Se encolan, no se cancelan: cada ejecucion empuja TODAS las refs, pero cancelar a mitad de
+    // un push dejaria a GitLab con una rama a medias.
+    if c.contains("group:") && c.lines().any(|l| l.trim() == "cancel-in-progress: false") {
+        Ok(())
+    } else {
+        Err("`concurrency` debe tener `group:` y `cancel-in-progress: false`".into())
+    }
+}
+
+fn mir_cumple_todo(wf: &str) -> Result<(), String> {
+    mir_comprueba_solo_push(wf)?;
+    mir_comprueba_permisos(wf)?;
+    wf_comprueba_acciones_fijadas(wf)?;
+    wf_comprueba_runners_hospedados(wf)?;
+    mir_comprueba_checkout(wf)?;
+    mir_comprueba_refspecs(wf)?;
+    mir_comprueba_token(wf)?;
+    mir_comprueba_concurrencia(wf)
+}
+
+#[test]
+fn espejo_solo_se_dispara_con_push() {
+    ok_en_mirror(mir_comprueba_solo_push(&read(WF_MIRROR)));
+}
+
+#[test]
+fn espejo_solo_concede_contents_read() {
+    ok_en_mirror(mir_comprueba_permisos(&read(WF_MIRROR)));
+}
+
+#[test]
+fn espejo_fija_toda_accion_por_sha_y_usa_runner_hospedado() {
+    let wf = read(WF_MIRROR);
+    ok_en_mirror(wf_comprueba_acciones_fijadas(&wf));
+    ok_en_mirror(wf_comprueba_runners_hospedados(&wf));
+}
+
+#[test]
+fn espejo_hace_checkout_completo_sin_persistir_credenciales() {
+    ok_en_mirror(mir_comprueba_checkout(&read(WF_MIRROR)));
+}
+
+#[test]
+fn espejo_empuja_ramas_y_etiquetas_sin_forzar_ni_refs_de_pr() {
+    ok_en_mirror(mir_comprueba_refspecs(&read(WF_MIRROR)));
+}
+
+#[test]
+fn espejo_usa_el_token_solo_por_el_secreto_y_nunca_lo_imprime() {
+    ok_en_mirror(mir_comprueba_token(&read(WF_MIRROR)));
+}
+
+#[test]
+fn espejo_encola_las_ejecuciones_sin_cancelarlas() {
+    ok_en_mirror(mir_comprueba_concurrencia(&read(WF_MIRROR)));
+}
+
+#[test]
+fn espejo_cumple_todas_las_reglas_juntas() {
+    ok_en_mirror(mir_cumple_todo(&read(WF_MIRROR)));
+}
+
+// --- Mutaciones: cada guarda DEBE fallar ante una copia rota del espejo real ------------------
+
+#[test]
+fn mutacion_otro_evento_rompe_la_guarda_de_solo_push() {
+    let wf = read(WF_MIRROR);
+    mir_comprueba_solo_push(&wf).unwrap_or_else(|e| panic!("{e}"));
+    let con_pr = muta(&wf, "push:", "pull_request:\n  push:");
+    assert!(mir_comprueba_solo_push(&con_pr).is_err());
+    let con_target = muta(&wf, "push:", "pull_request_target:\n  push:");
+    assert!(mir_comprueba_solo_push(&con_target).is_err());
+    let con_manual = muta(&wf, "push:", "workflow_dispatch:\n  push:");
+    assert!(mir_comprueba_solo_push(&con_manual).is_err());
+    let sin_push = muta(&wf, "push:", "create:");
+    assert!(mir_comprueba_solo_push(&sin_push).is_err());
+}
+
+#[test]
+fn mutacion_permisos_de_mas_o_ausentes_rompen_la_guarda_del_espejo() {
+    let wf = read(WF_MIRROR);
+    mir_comprueba_permisos(&wf).unwrap_or_else(|e| panic!("{e}"));
+    assert!(mir_comprueba_permisos(&muta(&wf, "contents: read", "contents: write")).is_err());
+    assert!(mir_comprueba_permisos(&muta(&wf, "permissions:", "permisos:")).is_err());
+    let en_job = muta(&wf, "    runs-on:", "    permissions:\n      contents: read\n    runs-on:");
+    assert!(mir_comprueba_permisos(&en_job).is_err());
+}
+
+#[test]
+fn mutacion_accion_sin_sha_o_sin_version_rompe_la_guarda_del_espejo() {
+    let wf = read(WF_MIRROR);
+    let sha = wf_usos(&wf).first().and_then(|(v, _)| v.split_once('@').map(|(_, s)| s.to_string()));
+    let sha = sha.expect("el espejo usa al menos una accion");
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &sha, "v7")).is_err());
+    assert!(wf_comprueba_acciones_fijadas(&muta(&wf, &format!("{sha} # "), &format!("{sha} ")))
+        .is_err());
+    assert!(wf_comprueba_runners_hospedados(&muta(
+        &wf,
+        "runs-on: ubuntu-24.04",
+        "runs-on: self-hosted"
+    ))
+    .is_err());
+}
+
+#[test]
+fn mutacion_checkout_superficial_o_con_credenciales_rompe_la_guarda() {
+    let wf = read(WF_MIRROR);
+    mir_comprueba_checkout(&wf).unwrap_or_else(|e| panic!("{e}"));
+    assert!(mir_comprueba_checkout(&muta(&wf, "fetch-depth: 0", "fetch-depth: 1")).is_err());
+    assert!(mir_comprueba_checkout(&muta(&wf, "fetch-depth: 0", "ref: main")).is_err());
+    let persiste = muta(&wf, "persist-credentials: false", "persist-credentials: true");
+    assert!(mir_comprueba_checkout(&persiste).is_err());
+}
+
+#[test]
+fn mutacion_refspecs_de_pr_forzados_o_incompletos_rompen_la_guarda() {
+    let wf = read(WF_MIRROR);
+    mir_comprueba_refspecs(&wf).unwrap_or_else(|e| panic!("{e}"));
+    let con_pull = muta(
+        &wf,
+        "'refs/tags/*:refs/tags/*'",
+        "'refs/tags/*:refs/tags/*' 'refs/pull/*:refs/pull/*'",
+    );
+    assert!(mir_comprueba_refspecs(&con_pull).is_err());
+    assert!(mir_comprueba_refspecs(&muta(&wf, "git push", "git push --force")).is_err());
+    assert!(mir_comprueba_refspecs(&muta(&wf, "git push", "git push --mirror")).is_err());
+    assert!(mir_comprueba_refspecs(&muta(&wf, "git push", "git push --prune")).is_err());
+    assert!(
+        mir_comprueba_refspecs(&muta(&wf, "refs/tags/*:refs/tags/*", "refs/etiquetas/*")).is_err()
+    );
+    assert!(mir_comprueba_refspecs(&muta(&wf, ":refs/heads/", ":refs/ramas/")).is_err());
+    let forzado = muta(&wf, "\"${ref}:refs/heads/", "\"+${ref}:refs/heads/");
+    assert!(mir_comprueba_refspecs(&forzado).is_err());
+    let etiquetas_forzadas = muta(&wf, "'refs/tags/*:refs/tags/*'", "'+refs/tags/*:refs/tags/*'");
+    assert!(mir_comprueba_refspecs(&etiquetas_forzadas).is_err());
+    assert!(mir_comprueba_refspecs(&muta(&wf, "git push", "git fetch")).is_err());
+}
+
+#[test]
+fn mutacion_el_token_fuera_de_su_sitio_rompe_la_guarda() {
+    let wf = read(WF_MIRROR);
+    mir_comprueba_token(&wf).unwrap_or_else(|e| panic!("{e}"));
+    let otro = muta(&wf, "secrets.GITLAB_MIRROR_TOKEN", "secrets.OTRO_TOKEN");
+    assert!(mir_comprueba_token(&otro).is_err());
+    let en_run = muta(
+        &wf,
+        "git push",
+        "echo ${{ secrets.GITLAB_MIRROR_TOKEN }} >/dev/null\n          git push",
+    );
+    assert!(mir_comprueba_token(&en_run).is_err());
+    let literal = muta(&wf, "oauth2:${GITLAB_MIRROR_TOKEN}", "oauth2:glpat-abcdef");
+    assert!(mir_comprueba_token(&literal).is_err());
+    let impreso = muta(&wf, "git push", "echo \"$GITLAB_MIRROR_TOKEN\"\n          git push");
+    assert!(mir_comprueba_token(&impreso).is_err());
+    let traza = muta(&wf, "git push", "set -x\n          git push");
+    assert!(mir_comprueba_token(&traza).is_err());
+    let otro_host = muta(&wf, "gitlab.com/recyclators", "ejemplo.org/recyclators");
+    assert!(mir_comprueba_token(&otro_host).is_err());
+    let sin_secreto = muta(
+        &wf,
+        "GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}",
+        "GITLAB_MIRROR_TOKEN: x",
+    );
+    assert!(mir_comprueba_token(&sin_secreto).is_err());
+}
+
+#[test]
+fn mutacion_concurrencia_que_cancela_o_ausente_rompe_la_guarda_del_espejo() {
+    let wf = read(WF_MIRROR);
+    mir_comprueba_concurrencia(&wf).unwrap_or_else(|e| panic!("{e}"));
+    let cancela = muta(&wf, "cancel-in-progress: false", "cancel-in-progress: true");
+    assert!(mir_comprueba_concurrencia(&cancela).is_err());
+    assert!(mir_comprueba_concurrencia(&muta(&wf, "concurrency:", "concurrencia:")).is_err());
+}
+
+#[test]
+fn el_lector_de_pushes_une_las_continuaciones_y_ignora_comentarios() {
+    let wf = "jobs:\n  a:\n    steps:\n      - run: |\n          # git push comentado\n          git push url \\\n            'a:b' \\\n            'c:d'\n          echo hola\n";
+    assert_eq!(mir_pushes(wf), ["git push url 'a:b' 'c:d'"]);
+    assert!(mir_pushes("jobs:\n  a:\n    steps:\n      - run: echo\n").is_empty());
+}
