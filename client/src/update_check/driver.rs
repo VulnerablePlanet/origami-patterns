@@ -27,9 +27,18 @@ use crate::folder_settings::{update_settings, FolderSettingsRes};
 use crate::projects_ui::{Level, ProjectsScreenRes};
 use crate::toasts::UpdateRequest;
 
-/// `GET /projects/:id/releases/permalink/latest` del proyecto (id = ruta con `/` codificada).
+/// `owner/repo` del proyecto: UNICO sitio donde se nombra el repositorio (decision 0.8, opcion A).
+pub const RELEASE_REPO: &str = "VulnerablePlanet/origami-patterns";
+
+/// `GET /repos/{owner}/{repo}/releases/latest`: la ultima Release publicada y estable (la API
+/// ya excluye borradores y prelanzamientos; se vuelve a comprobar en `feed`). Un test fija que
+/// se deriva de `RELEASE_REPO`.
 pub const LATEST_RELEASE_URL: &str =
-    "https://gitlab.com/api/v4/projects/recyclators%2Forigami-patterns/releases/permalink/latest";
+    "https://api.github.com/repos/VulnerablePlanet/origami-patterns/releases/latest";
+
+/// Version de la API que se pide en `X-GitHub-Api-Version`. La nueva (no la 2022-11-28, que
+/// pierde soporte en 2028): el endpoint de Releases no cambia y esto queda grabado en binarios.
+pub const GITHUB_API_VERSION: &str = "2026-03-10";
 
 /// Tope de la consulta: un servidor que no contesta no debe dejar un hilo colgado mucho rato.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,18 +59,24 @@ pub fn response_body(status: u16, text: Option<&str>) -> FetchOutcome {
     }
 }
 
-/// La consulta real: `ehttp` (ya en el arbol, con `ureq` + rustls en nativo) en su propio hilo.
-pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
-    let (tx, rx) = mpsc::channel();
+/// La peticion de la consulta, sin enviarla (pura, para poder probarla).
+pub fn release_request(url: &str) -> ehttp::Request {
     let user_agent = format!("origami-patterns/{}", env!("CARGO_PKG_VERSION"));
-    let request = ehttp::Request {
+    ehttp::Request {
         headers: ehttp::Headers::new(&[
-            ("Accept", "application/json"),
+            ("Accept", "application/vnd.github+json"),
+            ("X-GitHub-Api-Version", GITHUB_API_VERSION),
             ("User-Agent", user_agent.as_str()),
         ]),
         ..ehttp::Request::get(url)
     }
-    .with_timeout(Some(REQUEST_TIMEOUT));
+    .with_timeout(Some(REQUEST_TIMEOUT))
+}
+
+/// La consulta real: `ehttp` (ya en el arbol, con `ureq` + rustls en nativo) en su propio hilo.
+pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
+    let (tx, rx) = mpsc::channel();
+    let request = release_request(url);
     ehttp::fetch(request, move |result| {
         let outcome = result
             .map_err(|e| e.to_string())
@@ -72,27 +87,41 @@ pub fn fetch_with_ehttp(url: &str) -> Receiver<FetchOutcome> {
     rx
 }
 
-/// Host al que apunta la consulta (`LATEST_RELEASE_URL`) y unico al que se abre un enlace.
-const RELEASE_HOST: &str = "gitlab.com";
+/// Host de las paginas de Releases: el UNICO al que se abre un enlace. Va aparte de la API
+/// (`api.github.com`) a proposito: el enlace que se abre es la pagina HTML, no la API.
+const RELEASE_HOST: &str = "github.com";
 
-/// Si `url` es un enlace que se puede abrir: `https://` y el host EXACTO de GitLab, sin
-/// credenciales, sin puerto y sin caracteres de control o espacios. El enlace viene de la red,
-/// asi que no se fia de prefijos (`https://gitlab.com.evil.com`) ni de `userinfo`
-/// (`https://gitlab.com@evil.com`).
+/// Si `url` es la pagina de una Release del repositorio (`RELEASE_REPO`): `https://`, host
+/// EXACTO `RELEASE_HOST`, sin credenciales ni puerto, y ruta `/{RELEASE_REPO}/releases/tag/{tag}`
+/// con `tag` solo de `[A-Za-z0-9._+-]`, sin `..` ni `.`. El enlace viene de la red: no se fia de
+/// prefijos (`github.com.evil.com`, `origami-patterns-fork`), de `userinfo`
+/// (`github.com@evil.com`) ni de rutas relativas (`..`, `%2e`) que el navegador normalizaria
+/// hasta salir del repositorio.
 pub fn is_allowed_release_url(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else { return false };
     if url.chars().any(|c| c.is_control() || c.is_whitespace() || c == '\\') {
         return false;
     }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // Sin `@` (userinfo) ni `:` (puerto): el host es la autoridad entera.
-    authority.eq_ignore_ascii_case(RELEASE_HOST)
+    let (authority, path) = match rest.find('/') {
+        Some(i) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    // Sin `@` (userinfo) ni `:` (puerto): el host es la autoridad entera, y en minusculas.
+    if authority != RELEASE_HOST {
+        return false;
+    }
+    let prefix = format!("/{RELEASE_REPO}/releases/tag/");
+    let Some(tag) = path.strip_prefix(prefix.as_str()) else { return false };
+    !tag.is_empty()
+        && tag != "."
+        && !tag.contains("..")
+        && tag.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'))
 }
 
-/// Abre la pagina de la Release. SOLO `https://gitlab.com/...`: el enlace viene de la red.
+/// Abre la pagina de la Release. SOLO las del repositorio: el enlace viene de la red.
 pub fn open_release_url(url: &str) -> Result<(), String> {
     if !is_allowed_release_url(url) {
-        return Err(format!("no se abre un enlace que no es https://gitlab.com: {url}"));
+        return Err(format!("no se abre un enlace que no es una Release de {RELEASE_REPO}: {url}"));
     }
     open_in_explorer(Path::new(url))
 }
@@ -187,6 +216,12 @@ pub fn update_check_step(
             if let Notice::NewVersion(info) =
                 decide(check.local, parsed, check.dismissed.as_deref())
             {
+                // Un enlace que no es de una Release del repositorio no deja aviso: el boton
+                // «Ver la version» nunca llevaria a ningun sitio.
+                if !is_allowed_release_url(&info.url) {
+                    debug!("respuesta de versiones descartada: enlace no permitido");
+                    return;
+                }
                 projects.toasts.push_update(
                     format!("Hay una versión nueva: {}.", info.tag),
                     info.tag,
@@ -295,8 +330,7 @@ mod tests {
     use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
 
-    const NUEVA: &str =
-        r#"{"tag_name":"v0.2.0","_links":{"self":"https://gitlab.example/r/v0.2.0"}}"#;
+    const NUEVA: &str = r#"{"tag_name":"v0.2.0","html_url":"https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"}"#;
 
     struct Mundo {
         _tmp: tempfile::TempDir,
@@ -406,7 +440,8 @@ mod tests {
             toasts[0].action,
             Some(ToastAction::Update {
                 tag: "v0.2.0".to_string(),
-                url: "https://gitlab.example/r/v0.2.0".to_string()
+                url: "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"
+                    .to_string()
             })
         );
     }
@@ -442,8 +477,7 @@ mod tests {
     fn la_misma_version_o_una_anterior_no_avisa() {
         for tag in ["v0.1.0", "v0.0.9"] {
             let cuerpo: &'static str = Box::leak(
-                format!(r#"{{"tag_name":"{tag}","_links":{{"self":"https://x/r"}}}}"#)
-                    .into_boxed_str(),
+                format!(r#"{{"tag_name":"{tag}","html_url":"https://x/r"}}"#).into_boxed_str(),
             );
             let mut m = mundo(Ok(cuerpo), None, None);
             m.pasos(5);
@@ -465,12 +499,14 @@ mod tests {
     /// Spec «silencio sin red o con error»: ni aviso, ni error visible, ni panico.
     #[test]
     fn cualquier_fallo_es_silencio() {
-        let casos: [Result<&'static str, &'static str>; 5] = [
+        let casos: [Result<&'static str, &'static str>; 7] = [
             Err("sin conexion"),
             Ok("<html>502</html>"),
             Ok("{"),
-            Ok(r#"{"message":"404 Not found"}"#),
-            Ok(r#"{"tag_name":"v9.0.0","_links":{"self":"javascript:alert(1)"}}"#),
+            Ok(r#"{"message":"Not Found"}"#),
+            Ok(r#"{"tag_name":"v9.0.0","html_url":"javascript:alert(1)"}"#),
+            Ok(r#"{"tag_name":"v9.0.0","html_url":"https://x/r","draft":true}"#),
+            Ok(r#"{"tag_name":"v9.0.0","html_url":"https://x/r","prerelease":true}"#),
         ];
         for respuesta in casos {
             let mut m = mundo(respuesta, None, None);
@@ -603,7 +639,10 @@ mod tests {
         let mut c = crate::project_store::StoreClientRes::inline();
         m.projects.apply_intent(crate::projects_ui::Intent::UpdateOpen(id), 0.0, &mut c);
         m.pasos(1);
-        assert_eq!(*m.abiertas.lock().unwrap(), ["https://gitlab.example/r/v0.2.0"]);
+        assert_eq!(
+            *m.abiertas.lock().unwrap(),
+            ["https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"]
+        );
         assert_eq!(m.en_disco().dismissed_update, None);
     }
 
@@ -636,34 +675,152 @@ mod tests {
         assert_eq!(m.avisos_de_version(), 1, "y la respuesta se sigue leyendo");
     }
 
+    const BASE: &str = "https://github.com/VulnerablePlanet/origami-patterns";
+
     #[test]
-    fn solo_se_abren_enlaces_https_de_gitlab_com() {
+    fn se_abre_la_pagina_de_una_release_del_repositorio() {
         for ok in [
-            "https://gitlab.com/recyclators/origami-patterns/-/releases/v0.2.0",
-            "https://gitlab.com",
-            "https://GitLab.com/x?y=1#z",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0-rc.1+b5",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/0.10.3",
         ] {
             assert!(is_allowed_release_url(ok), "{ok}");
         }
+        assert!(is_allowed_release_url(&format!("{BASE}/releases/tag/v0.2.0")));
+    }
+
+    #[test]
+    fn no_se_abre_un_host_disfrazado_ni_otro_esquema_puerto_o_subdominio() {
         for mal in [
-            "https://gitlab.com.evil.com/r",
-            "https://evilgitlab.com/r",
-            "https://x@evil.com/r",
-            "https://gitlab.com@evil.com/r",
-            "https://gitlab.com:444/r",
-            "https://gitlab.com./r",
-            "https://gitlab.com\\@evil.com/r",
-            "https://evil.com/gitlab.com",
-            "https://evil.com?u=https://gitlab.com/",
-            "http://gitlab.com/r",
-            "HTTPS://gitlab.com/r ",
-            "https://gitlab.com/r\nx",
-            "https://",
-            "",
+            "https://github.com.evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com@evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://x@github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com:444/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com:443/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com./VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com\\@evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "http://github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "HTTPS://github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://gist.github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://api.github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://www.github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://objects.githubusercontent.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://evilgithub.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://evil.example/github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://evil.example?u=https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v1",
         ] {
             assert!(!is_allowed_release_url(mal), "{mal:?}");
         }
-        assert!(open_release_url("https://gitlab.com.evil.com/r").is_err());
+    }
+
+    #[test]
+    fn no_se_abre_otro_repositorio_ni_un_prefijo_parecido() {
+        for mal in [
+            "https://github.com/otro/repo/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/otro/releases/tag/v0.2.0",
+            "https://github.com/vulnerableplanet/origami-patterns/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/origami-patterns-fork/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet/origami-patterns-fork/releases",
+            "https://github.com/VulnerablePlanet/origami-patternsX/releases/tag/v0.2.0",
+            "https://github.com/VulnerablePlanet",
+            "https://github.com/VulnerablePlanet/origami-patterns",
+            "https://github.com/VulnerablePlanet/origami-patterns/",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag",
+            "https://github.com/VulnerablePlanet/origami-patterns/releases/tag/",
+            "https://github.com/VulnerablePlanet/origami-patterns/issues/1",
+            "https://github.com/login/oauth/authorize",
+            "https://github.com",
+        ] {
+            assert!(!is_allowed_release_url(mal), "{mal:?}");
+        }
+    }
+
+    #[test]
+    fn no_se_abre_una_etiqueta_con_caracteres_fuera_de_la_lista_ni_con_rutas_relativas() {
+        for tag in [
+            "..",
+            ".",
+            "v0.2.0/..",
+            "../../../login",
+            "v1/../../x",
+            "%2e%2e",
+            "%2E",
+            "v0.2.0%2f..",
+            "v0.2.0?x=1",
+            "v0.2.0#x",
+            "v0.2.0/",
+            "v 1",
+            "v0.2.0\n",
+            "v0.2.0\t",
+            "a/b",
+            "v0.2.0@x",
+            "v0.2.0:x",
+            "v\u{f1}",
+            "v0.2.0\\",
+            "v0..2",
+        ] {
+            let url = format!("{BASE}/releases/tag/{tag}");
+            assert!(!is_allowed_release_url(&url), "{url:?}");
+        }
+        for mal in ["https://", "", "x", "javascript:alert(1)", "file:///C:/Windows/notepad.exe"] {
+            assert!(!is_allowed_release_url(mal), "{mal:?}");
+        }
+    }
+
+    #[test]
+    fn abrir_una_pagina_no_permitida_es_un_error_y_no_abre_nada() {
+        for mal in [
+            "https://github.com.evil.example/VulnerablePlanet/origami-patterns/releases/tag/v1",
+            "https://github.com/otro/repo/releases/tag/v1",
+            "https://gitlab.com/recyclators/origami-patterns/-/releases/v0.2.0",
+        ] {
+            assert!(open_release_url(mal).is_err(), "{mal}");
+        }
+    }
+
+    /// Spec «aviso sin accion automatica», escenario «enlace no permitido»: una Release mas nueva
+    /// cuyo `html_url` no pasa `is_allowed_release_url` no deja aviso.
+    #[test]
+    fn una_release_nueva_con_enlace_no_permitido_no_deja_aviso() {
+        let casos: [&'static str; 4] = [
+            r#"{"tag_name":"v0.2.0","html_url":"https://evil.example/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://github.com/otro/repo/releases/tag/v0.2.0"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://github.com@evil.example/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0"}"#,
+            r#"{"tag_name":"v0.2.0","html_url":"https://x/r"}"#,
+        ];
+        for cuerpo in casos {
+            let mut m = mundo(Ok(cuerpo), None, None);
+            m.pasos(5);
+            assert_eq!(m.consultas(), 1, "{cuerpo}");
+            assert_eq!(m.avisos_de_version(), 0, "{cuerpo}");
+            assert!(m.projects.notices().is_empty(), "ni un error visible: {cuerpo}");
+        }
+    }
+
+    /// Spec «limite de peticiones»: 60/h anonimas. Un 403 o un 429 no es un cuerpo que leer.
+    #[test]
+    fn el_limite_de_peticiones_de_la_api_es_un_error_sin_cuerpo_que_leer() {
+        let limite = r#"{"message":"API rate limit exceeded for 203.0.113.7.","status":"403"}"#;
+        for status in [403, 429] {
+            assert!(response_body(status, Some(limite)).is_err(), "{status}");
+            assert!(response_body(status, None).is_err(), "{status} sin texto");
+        }
+    }
+
+    /// Y de punta a punta: el 403/429 no deja aviso, ni error visible, ni segunda consulta.
+    #[test]
+    fn un_limite_de_peticiones_no_avisa_ni_se_reintenta() {
+        for status in [403u16, 429] {
+            let limite = response_body(status, Some(r#"{"message":"API rate limit exceeded"}"#));
+            let cuerpo: &'static str = Box::leak(format!("{limite:?}").into_boxed_str());
+            let mut m = mundo(Err(cuerpo), None, None);
+            m.pasos(20);
+            assert_eq!(m.consultas(), 1, "{status}: una sola peticion, sin reintento");
+            assert_eq!(m.avisos_de_version(), 0, "{status}");
+            assert!(m.projects.toasts.items().is_empty(), "{status}");
+            assert!(m.projects.notices().is_empty(), "{status}: ni un error visible");
+        }
     }
 
     #[test]

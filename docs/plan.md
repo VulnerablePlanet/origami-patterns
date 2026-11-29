@@ -16,7 +16,7 @@ inverso genérico (forma arbitraria → CP): eso es investigación abierta.
    (constraint-based dragging, `project_to_valid_configuration`).
 4. Definición de HECHO por fase: tests automatizados que demuestren las
    garantías matemáticas, no solo que "compila y se ve bien". El CI
-   (`.gitlab-ci.yml`) es la puerta de verificación.
+   (`.github/workflows/ci.yml`) es la puerta de verificación.
 5. Solo origami de panel delgado (dominio público); evitar mecanismos de
    plegado grueso tipo Hoberman (US4,981,732).
 

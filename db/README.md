@@ -175,10 +175,11 @@ decisión de claves arriba).
 
 ## CI (propuesta)
 
-Snippet de referencia para `.gitlab-ci.yml` (no se edita ese archivo desde
-aquí; el orquestador integra este job). Aplica las migraciones y el seed
-contra un servicio `postgres:16` efímero y falla el job si algún `psql`
-retorna código de error distinto de cero.
+Snippet de referencia en sintaxis de GitLab CI (la forma original del job). El CI
+actual es GitHub Actions: el job `db-migrate` de `.github/workflows/ci.yml` hace lo
+mismo (`container: postgres:16` con un `services.postgres`), y es el que vale. Aplica
+las migraciones y el seed contra un servicio `postgres:16` efímero y falla el job si
+algún `psql` retorna código de error distinto de cero.
 
 ```yaml
 db:migrate:
@@ -190,8 +191,8 @@ db:migrate:
     POSTGRES_DB: origami_ci
     POSTGRES_USER: origami
     POSTGRES_PASSWORD: origami
-    # En jobs de GitLab CI, el hostname del service es el nombre del
-    # servicio ("postgres"), no "localhost".
+    # En un job con `image:`/`container:`, el hostname del service es el
+    # nombre del servicio ("postgres"), no "localhost".
     PGHOST: postgres
     PGUSER: origami
     PGPASSWORD: origami

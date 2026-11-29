@@ -119,7 +119,8 @@ mod tests {
             FeedError::Malformed("x".into()),
             FeedError::MissingField("tag_name"),
             FeedError::UnsafeUrl("http://x".into()),
-            FeedError::Upcoming,
+            FeedError::Draft,
+            FeedError::Prerelease,
         ] {
             assert_eq!(decide(local(), Err(err), None), Notice::Nothing);
         }

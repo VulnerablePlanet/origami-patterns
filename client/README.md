@@ -85,7 +85,7 @@ así incluso el preflight CORS).
 
 Genera `client/dist/`: `index.html` + el `.wasm` optimizado + el JS de
 `wasm-bindgen`. Ese directorio `dist/` es el artefacto a desplegar en
-cualquier hosting estático (GitLab Pages, Netlify, S3+CloudFront, nginx
+cualquier hosting estático (GitHub Pages, Netlify, S3+CloudFront, nginx
 sirviendo un directorio, etc.) — no requiere servidor con estado ni
 runtime de Node/Rust en producción.
 
@@ -120,22 +120,20 @@ runtime de Node/Rust en producción.
 
 ## CI
 
-El cliente tiene sus puertas en `.gitlab-ci.yml` (la versión de Rust la fija
-`rust-toolchain.toml`; los jobs usan la imagen `rust:` de esa misma versión, no
-`latest`): `client:test` (`cargo test -p client`), `lint:clippy-client`
-(`cargo clippy -p client --all-targets -- -D warnings`) y `client:wasm-build`, que
+El cliente tiene sus puertas en `.github/workflows/ci.yml` (la versión de Rust la
+fija `rust-toolchain.toml`, que cada job instala con `rustup`; no hay `latest`):
+`client-test` (`cargo test -p client`), `lint-clippy-client`
+(`cargo clippy -p client --all-targets -- -D warnings`) y `client-wasm-build`, que
 valida SOLO que el crate compila a wasm (no requiere `trunk` ni genera artefactos de
 deploy — eso es un pipeline aparte):
 
 ```yaml
-client:wasm-build:
-  stage: test
-  extends: .no_en_etiqueta
-  image: rust:1.97.1
-  before_script:
-    - rustup target add wasm32-unknown-unknown
-  script:
-    - cargo build --target wasm32-unknown-unknown -p client
+client-wasm-build:
+  runs-on: ubuntu-24.04
+  steps:
+    - uses: actions/checkout@<sha>
+    - run: rustup toolchain install   # instala lo que fija rust-toolchain.toml
+    - run: cargo build --target wasm32-unknown-unknown -p client
 ```
 
-(Extracto: la definición real, con su caché, está en `.gitlab-ci.yml`.)
+(Extracto simplificado: la definición real, con su caché, está en `.github/workflows/ci.yml`.)
