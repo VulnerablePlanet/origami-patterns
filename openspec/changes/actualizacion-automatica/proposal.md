@@ -223,8 +223,10 @@ WASM: todo el módulo sigue en `cfg(not(target_arch = "wasm32"))`. El job `clien
 
 ## Preguntas abiertas
 
-1. **E2E antes de `v0.1.0`**: ¿se acepta que SOLO las builds de depuración (`cfg(debug_assertions)`) acepten un feed y una clave pública de prueba por variable de entorno, para ensayar la actualización completa contra un servidor local? Una guarda vigilaría que la build de release lo ignora. Gana: probar el camino entero antes de que exista ninguna instalación real. Pierde: código que solo existe en depuración. Alternativa: esperar al E2E real con `v0.1.1`.
-2. **Hosts de descarga**: ¿basta con `https` + firma (sin lista), o se quiere además una lista de hosts de descarga (que habría que mantener al pasar a dominio propio)? La propuesta se inclina por `https` + firma; el diseño lo cerrará si el usuario no tiene preferencia.
+**RESUELTAS por el usuario el 2026-11-29, opción a en ambas** (detalle en `design.md`).
+
+1. **E2E antes de `v0.1.0`** — RESUELTA: SOLO las builds de depuración (`cfg(debug_assertions)`) leen un feed y una clave pública de prueba por variable de entorno; en release ese código no existe. Diseño D10: `ORIGAMI_UPDATE_TEST_FEED` y `ORIGAMI_UPDATE_TEST_PUBKEY` (ambas o ninguna), solo esa clave, y `http` admitido únicamente a loopback. Lo prueban una guarda de código (las variables solo bajo `#[cfg(debug_assertions)]`) y un paso de `release.yml` que busca el literal en el binario empaquetado (medido: con `debug-assertions = false` el literal no llega al binario).
+2. **Hosts de descarga** — RESUELTA: `https` en la URL inicial y en cada salto + firma minisign + tope de tamaño, SIN lista de hosts de descarga. La lista de hosts aplica solo a `UPDATE_FEED_URL`. Diseño D2.
 
 ## Fuentes
 
