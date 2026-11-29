@@ -1,0 +1,57 @@
+# ESPEJO GitHub -> GitLab (change `migracion-github`, D-espejo). GitHub es la unica fuente de
+# verdad; GitLab se queda como copia de SOLO LECTURA (no se archiva: un proyecto archivado no
+# acepta push). Cada push a una rama o etiqueta empuja TODAS las ramas y etiquetas a GitLab, asi
+# que tambien captura los merges hechos en la web de GitHub.
+#
+# Lo vigilan las guardas de `client/src/packaging_guards.rs` (por mutacion):
+#  - SOLO `push`: nunca `pull_request` ni `pull_request_target`, que en un fork correrian codigo
+#    ajeno con el secreto a mano.
+#  - `permissions: contents: read`: el espejo no escribe en GitHub.
+#  - NO fuerza (sin `--force`, `--mirror`, `--prune` ni `+` en el refspec). Si alguien escribe en
+#    GitLab y su historia diverge, el push NO es fast-forward y el workflow FALLA en voz alta en
+#    vez de pisar nada; se resuelve a mano. Consecuencia asumida: tampoco propaga los borrados de
+#    ramas ni los force-push hechos en GitHub (hay que replicarlos a mano en GitLab).
+#  - Refspecs explicitos de ramas y etiquetas; jamas `refs/pull/*`.
+#  - El token (`GITLAB_MIRROR_TOKEN`, token de proyecto con `write_repository`) entra solo por
+#    `env:`, nunca se imprime y GitHub lo enmascara en el registro.
+name: Mirror GitLab
+
+on:
+  push:
+
+permissions:
+  contents: read
+
+# Se ENCOLAN, no se cancelan: cada ejecucion empuja todas las refs, pero cancelar a mitad de un
+# push dejaria a GitLab con una rama a medias.
+concurrency:
+  group: mirror-gitlab
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # Historia completa y todas las refs (`fetch-depth: 0` trae ramas y etiquetas); sin dejar
+      # el token de GitHub en `.git/config`.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Empujar ramas y etiquetas a GitLab
+        env:
+          GITLAB_MIRROR_TOKEN: ${{ secrets.GITLAB_MIRROR_TOKEN }}
+        run: |
+          # Una refspec por rama de `origin`, sin `origin/HEAD` (un refspec negativo no lo excluye
+          # en `git push`: se midio). Etiquetas por glob.
+          specs=()
+          while read -r ref; do
+            branch="${ref#refs/remotes/origin/}"
+            [ "$branch" = HEAD ] && continue
+            specs+=("${ref}:refs/heads/${branch}")
+          done < <(git for-each-ref --format='%(refname)' refs/remotes/origin)
+          git push \
+            "https://oauth2:${GITLAB_MIRROR_TOKEN}@gitlab.com/recyclators/origami-patterns.git" \
+            "${specs[@]}" \
+            'refs/tags/*:refs/tags/*'

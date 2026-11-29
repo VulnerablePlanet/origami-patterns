@@ -1,9 +1,9 @@
 # CI = puerta de verificacion matematica del proyecto (change `migracion-github`, lote 1).
 # Ninguna fase avanza si `engine-test` falla (ver docs/plan.md).
 #
-# PARIDAD EXACTA con la `.gitlab-ci.yml` que sustituye: los mismos comandos `cargo`/`psql`, con
-# las mismas banderas (lo vigila una guarda en `client/src/packaging_guards.rs`). Las mejoras de
-# CI van despues, en otro cambio.
+# Heredo SIN variacion los comandos `cargo`/`psql` de la antigua `.gitlab-ci.yml` (borrada en el
+# corte a GitHub; la paridad se vigilo con una guarda hasta entonces). Las mejoras de CI van
+# despues, en otro cambio.
 #
 # Toolchain: `rust-toolchain.toml` es la UNICA fuente. `rustup toolchain install` sin argumentos
 # la lee e instala 1.97.1 con rustfmt, clippy y el target wasm. No hay version aqui.
