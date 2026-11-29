@@ -185,7 +185,7 @@ Rama de trabajo `feat/corte-github` (desde `staging` = `d6e8643`; `feat/migracio
 
 Notas:
 - Decision forzado/no forzado: NO forzado. `design.md` D-espejo ya decia «sin `--force` salvo que se mida necesario» y no se midio ninguna necesidad: GitLab no recibe pushes humanos (4.7), asi que sus refs solo avanzan por fast-forward; si alguien escribe alli, el workflow falla en vez de pisar. Consecuencia: no propaga borrados de rama ni force-push de GitHub.
-- El script de empuje se ejecuto en local contra un repo bare (38 refs, 0 `refs/heads/HEAD`); el workflow en si NO se ha ejecutado en Actions todavia.
+- El script de empuje se ejecuto en local contra un repo bare (38 refs, 0 `refs/heads/HEAD`); el workflow SI corrio en Actions al empujar `feat/corte-github`: run `46210736103` verde en 12 s, empujo `feat/corte-github` y `feat/migracion-github` (las unicas refs nuevas para GitLab), el token salio enmascarado (`***`). Pendiente el escenario de merge en la web (4.9).
 - Las guardas no leen ya `.gitlab-ci.yml`: `grep -rn gitlab-ci client/` solo encuentra una mencion en un comentario (`WF_JOBS_DE_CI`). Los documentos vivos corregidos: `docs/plan.md` y el comentario de `ci.yml`.
 
 ## Push a `github` (4.2): ramas y etiquetas
@@ -203,3 +203,10 @@ Ramas empujadas con el SHA de origen (todas `new branch`): `diag/patrones-sin-fi
 ## gitleaks final (4.11)
 
 gitleaks v8.30.1 en Docker (`git /repo --log-opts=--all --redact`, `.git` compartido montado en solo lectura): 714 commits escaneados (rev-list --all da 768: la diferencia son merges sin diff), 0 hallazgos. Informe en el scratchpad de la sesion (`gitleaks/report-final.json`, `[]`); el del lote 1 tambien `[]` con 690 commits.
+
+## Ejecuciones de Actions (lote 4)
+
+| id | rama | resultado | detalle |
+|---|---|---|---|
+| 46210736103 | feat/corte-github | success | `Mirror GitLab`, 12 s; primera ejecucion real del espejo |
+| 46210786749 | PR #1 (`feat/corte-github`, cabeza previa a este commit de docs) | success 9/9 | `ci.yml`: los 9 jobs verdes a la primera, sin reintentos |
