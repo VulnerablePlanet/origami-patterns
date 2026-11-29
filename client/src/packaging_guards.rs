@@ -567,63 +567,6 @@ fn la_guarda_de_expresiones_escapadas_distingue_una_y_dos_barras() {
     assert!(escaped_mustaches(r"a.{{x}}").is_empty());
 }
 
-// ---------------------------------------------------------------------------------------------
-// LECTOR MINIMO DE `.gitlab-ci.yml`, solo para la guarda de paridad (tarea 1.10).
-//
-// Las guardas propias de GitLab (etapas, `workflow:rules`, plantillas `extends`, `glab`...) se
-// borraron en el lote 2 (tarea 2.4): describian un mecanismo que ya no existe, y su sustituto es
-// estructural (ver las de `release.yml`). Esto es lo unico que se queda, y se retira en el corte
-// junto con `.gitlab-ci.yml` (tarea 4.6).
-// ---------------------------------------------------------------------------------------------
-
-const CI_FILE: &str = ".gitlab-ci.yml";
-/// Los jobs de verificacion que existian antes del lote 6 (los nombres, no un numero).
-const CI_JOBS_DE_PRUEBA: [&str; 9] = [
-    "engine:test",
-    "lint:fmt",
-    "lint:clippy",
-    "lint:clippy-client",
-    "client:test",
-    "client:wasm-build",
-    "figure-worker:wasm-build",
-    "persistence:test",
-    "db:migrate",
-];
-
-/// Bloques de primer nivel `(clave, texto)`; el texto incluye la linea de la clave y omite los
-/// comentarios de linea completa y las lineas vacias.
-fn ci_blocks(ci: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    for line in ci.lines() {
-        let t = line.trim_end();
-        if t.trim_start().is_empty() || t.trim_start().starts_with('#') {
-            continue;
-        }
-        let top_level = !t.starts_with(' ') && !t.starts_with('-') && !t.starts_with('\t');
-        // El `:` de la clave es el que cierra la linea o va seguido de espacio: los nombres de job
-        // llevan `:` dentro (`engine:test`).
-        let key_end = if t.ends_with(':') { Some(t.len() - 1) } else { t.find(": ") };
-        match key_end {
-            Some(end) if top_level => out.push((t[..end].trim().to_string(), format!("{t}\n"))),
-            _ => {
-                if let Some((_, body)) = out.last_mut() {
-                    body.push_str(t);
-                    body.push('\n');
-                }
-            }
-        }
-    }
-    out
-}
-
-fn ci_block(ci: &str, name: &str) -> String {
-    ci_blocks(ci)
-        .into_iter()
-        .find(|(k, _)| k == name)
-        .unwrap_or_else(|| panic!("`{CI_FILE}` no declara `{name}`"))
-        .1
-}
-
 /// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
 /// La linea anterior a `pub mod update_check;` (lib.rs) y a la del plugin (main.rs) debe ser el
 /// `cfg` que excluye wasm32. El codigo de produccion de `update_check` tampoco nombra `ehttp`
@@ -685,8 +628,7 @@ fn el_deb_instala_las_licencias_de_terceros_en_la_ruta_estandar_de_debian() {
 // ---------------------------------------------------------------------------------------------
 // GUARDAS DE `.github/workflows/*.yml` (change `migracion-github`, lote 1).
 //
-// Misma idea que el lector de `.gitlab-ci.yml` de arriba: sin parser YAML (no hay dependencia y
-// no se justifica una por esto), se trocea el texto por indentacion. Un workflow de Actions tiene
+// Sin parser YAML (no hay dependencia y no se justifica una por esto), se trocea el texto por indentacion. Un workflow de Actions tiene
 // DOS niveles que importan: las claves de columna 0 (`on`, `permissions`, `concurrency`, `jobs`)
 // y, bajo `jobs:`, las de DOS espacios (los jobs). Cada guarda mira el texto de SU bloque.
 // ---------------------------------------------------------------------------------------------
@@ -763,7 +705,7 @@ fn el_lector_de_workflows_separa_claves_de_columna_0_y_jobs_de_dos_espacios() {
 // motivo del fallo sale). Asi cada una se prueba dos veces: contra el `ci.yml` real y contra una
 // COPIA MUTADA de el que debe hacerla fallar. Una guarda que nunca ha fallado no demuestra nada.
 
-/// Los 9 jobs de `ci.yml` (D4 del diseno), en el orden de `.gitlab-ci.yml`.
+/// Los 9 jobs de `ci.yml` (D4 del diseno), en el orden de la antigua `.gitlab-ci.yml`.
 const WF_JOBS_DE_CI: [&str; 9] = [
     "engine-test",
     "lint-fmt",
@@ -989,37 +931,6 @@ fn wf_comprueba_postgres(wf: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Comandos `cargo`/`psql` (y la espera de `pg_isready`) de un job de `.gitlab-ci.yml`.
-fn gitlab_comandos(gitlab: &str, job: &str) -> Vec<String> {
-    ci_block(gitlab, job)
-        .lines()
-        .map(|l| l.trim().strip_prefix("- ").unwrap_or(l.trim()))
-        .filter(|l| {
-            l.starts_with("cargo ") || l.starts_with("psql ") || l.starts_with("until pg_isready")
-        })
-        .map(str::to_string)
-        .collect()
-}
-
-/// Paridad exacta (decision del usuario): cada comando de los 9 jobs de GitLab aparece SIN
-/// variacion de banderas en el job equivalente de `ci.yml`. Las mejoras van despues.
-fn wf_comprueba_paridad(wf: &str, gitlab: &str) -> Result<(), String> {
-    for gl_job in CI_JOBS_DE_PRUEBA {
-        let comandos = gitlab_comandos(gitlab, gl_job);
-        if comandos.is_empty() {
-            return Err(format!("`{gl_job}` no tiene comandos cargo/psql en `{CI_FILE}`"));
-        }
-        let wf_name = gl_job.replace(':', "-");
-        let propios = wf_comandos(&wf_job(wf, &wf_name)?);
-        for c in comandos {
-            if !propios.contains(&c) {
-                return Err(format!("`{wf_name}` no ejecuta `{c}` tal cual `{gl_job}`"));
-            }
-        }
-    }
-    Ok(())
-}
-
 fn wf_channel() -> String {
     read("rust-toolchain.toml")
         .lines()
@@ -1104,11 +1015,6 @@ fn ci_cancela_la_ejecucion_anterior() {
 #[test]
 fn ci_declara_postgres_para_persistencia_y_migraciones() {
     ok_en_ci(wf_comprueba_postgres(&read(WF_CI)));
-}
-
-#[test]
-fn ci_repite_sin_variacion_los_comandos_de_gitlab() {
-    ok_en_ci(wf_comprueba_paridad(&read(WF_CI), &read(CI_FILE)));
 }
 
 // --- Mutaciones: cada guarda DEBE fallar ante una copia rota del `ci.yml` real ---------------
@@ -1226,43 +1132,7 @@ fn mutacion_postgres_mal_declarado_rompe_la_guarda() {
 }
 
 #[test]
-fn mutacion_cualquier_variacion_de_un_comando_rompe_la_paridad() {
-    let wf = read(WF_CI);
-    let gl = read(CI_FILE);
-    for (from, to) in [
-        (
-            "cargo clippy --workspace --exclude client --all-targets -- -D warnings",
-            "cargo clippy --workspace --exclude client -- -D warnings",
-        ),
-        (
-            "cargo clippy -p client --all-targets -- -D warnings",
-            "cargo clippy -p client --all-targets",
-        ),
-        ("cargo fmt --all --check", "cargo fmt --all"),
-        ("cargo test -p client", "cargo test -p client --release"),
-        (
-            "cargo build --target wasm32-unknown-unknown -p client",
-            "cargo check --target wasm32-unknown-unknown -p client",
-        ),
-        (
-            "cargo build --target wasm32-unknown-unknown -p figure-worker",
-            "cargo build -p figure-worker",
-        ),
-        ("cargo test -p persistence", "cargo test -p persistence --lib"),
-        (
-            "psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql",
-            "psql -f db/migrations/0001_init.down.sql",
-        ),
-    ] {
-        assert!(wf_comprueba_paridad(&muta(&wf, from, to), &gl).is_err(), "no detecta `{to}`");
-    }
-}
-
-#[test]
-fn la_paridad_lee_los_comandos_de_gitlab_de_cada_job() {
-    let gl = read(CI_FILE);
-    assert_eq!(gitlab_comandos(&gl, "client:test"), ["cargo test -p client"]);
-    assert_eq!(gitlab_comandos(&gl, "db:migrate").len(), 4, "pg_isready y los tres psql");
+fn el_lector_de_versiones_distingue_x_y_z_de_otros_numeros() {
     assert_eq!(wf_versiones("rustup 1.97.1 y 2.0 y v4.2.2"), ["1.97.1", "4.2.2"]);
 }
 
