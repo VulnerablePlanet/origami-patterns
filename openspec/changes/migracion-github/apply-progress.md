@@ -1,6 +1,6 @@
 # Apply-progress: migracion-github
 
-Modo: openspec, STRICT TDD (`cargo test -p client --lib`). Lote 1 (tareas 0.x/1.1-1.14) y lote 2 (tareas 2.1-2.9; 2.10 es del usuario).
+Modo: openspec, STRICT TDD (`cargo test -p client --lib`). Lote 1 (tareas 0.x/1.1-1.14), lote 2 (tareas 2.1-2.9; 2.10 es del usuario), lote 3 (3.1-3.11) y parte del agente del lote 4 (4.2-4.6 abierto, 4.11).
 
 ## Estado
 
@@ -157,3 +157,49 @@ Notas:
 | id | rama | resultado | detalle |
 |---|---|---|---|
 | 45740658222 | feat/migracion-github (`6d9f288`) | success 9/9 | `engine-test`, `client-test`, `lint-fmt`, `lint-clippy`, `lint-clippy-client`, `client-wasm-build`, `figure-worker-wasm-build`, `persistence-test`, `db-migrate`; 1 ejecucion, sin reintentos |
+
+---
+
+# Lote 4 (corte): parte del agente
+
+Rama de trabajo `feat/corte-github` (desde `staging` = `d6e8643`; `feat/migracion-github` ya estaba mergeada por el MR !42 de GitLab).
+
+## Estado
+
+| Tarea | Estado | Evidencia |
+|---|---|---|
+| 0.4, 3.10, 3.11, 4.1 | marcadas hechas | secreto `GITLAB_MIRROR_TOKEN` en GitHub; MR !42 (`d6e8643`); pipeline GitLab 3117080998 y `ci.yml` 45740658222 9/9; la otra sesion congelada y limpia |
+| 4.2 | hecho | 25 ramas vivas + 2 etiquetas `abandonado/*` empujadas a `github` sin forzar; 30 refs con el mismo SHA en origen y destino; 0 `merge-requests`, 0 `refs/pull` |
+| 4.3 | hecho | 8 guardas + 7 mutaciones; rojo medido: 15 fallos de asercion con un borrador violador a proposito |
+| 4.4 | hecho | `.github/workflows/mirror-gitlab.yml` (`428de13`); NO forzado |
+| 4.5 | hecho | `origin` = GitHub, `gitlab` = GitLab, `github` borrado; 5 ramas locales con upstream `gone`, todas en `staging` |
+| 4.6 | `[~]` codigo hecho, PR #1 abierto | `faad7a0` borra `.gitlab-ci.yml` y la guarda 1.10; merge pendiente del usuario |
+| 4.11 | hecho | gitleaks v8.30.1, 714 commits, 0 hallazgos |
+| 4.7-4.10, 4.12-4.14 | pendientes | del usuario o dependen de el |
+
+## TDD Cycle Evidence (4.3)
+
+| Tarea | RED (medido) | GREEN | REFACTOR |
+|---|---|---|---|
+| 4.3 | con un `mirror-gitlab.yml` borrador violador (`on: [push, pull_request]`, `ubuntu-latest`, `actions/checkout@v4`, `git push --force --mirror` con token literal): 15 fallos de aserción (8 guardas `espejo_*` + 7 `mutacion_*`; p. ej. el de `espejo_solo_se_dispara_con_push`: debe declarar SOLO push, declara []); el unico test que pasa es el del lector. Sin el archivo seria un rojo por lectura, no por aserción: por eso se midio con el borrador | 113/113 en `packaging_guards` con el workflow real | el primer diseno excluia `origin/HEAD` con un refspec negativo; medido que `git push` NO lo respeta (creo `refs/heads/HEAD`), asi que el workflow compone un refspec por rama y las guardas se reescribieron para ese diseno (`mir_comprueba_refspecs`) |
+
+Notas:
+- Decision forzado/no forzado: NO forzado. `design.md` D-espejo ya decia «sin `--force` salvo que se mida necesario» y no se midio ninguna necesidad: GitLab no recibe pushes humanos (4.7), asi que sus refs solo avanzan por fast-forward; si alguien escribe alli, el workflow falla en vez de pisar. Consecuencia: no propaga borrados de rama ni force-push de GitHub.
+- El script de empuje se ejecuto en local contra un repo bare (38 refs, 0 `refs/heads/HEAD`); el workflow en si NO se ha ejecutado en Actions todavia.
+- Las guardas no leen ya `.gitlab-ci.yml`: `grep -rn gitlab-ci client/` solo encuentra una mencion en un comentario (`WF_JOBS_DE_CI`). Los documentos vivos corregidos: `docs/plan.md` y el comentario de `ci.yml`.
+
+## Push a `github` (4.2): ramas y etiquetas
+
+Ramas empujadas con el SHA de origen (todas `new branch`): `diag/patrones-sin-figura` 17f8b87, `feat/actualizacion-automatica` 2282bac, `feat/asignacion-automatica-y-reparacion` 393b721, `feat/asignar-montes-y-valles` 543b981, `feat/corte-temprano-de-la-pista` 25e6a85, `feat/estado-plano-con-capas` f2f6c22, `feat/etapas-en-cualquier-patron` 2ed8ab2, `feat/modelo-energia` 3c48f19, `feat/pista-de-plegado` 3c61dff, `feat/pista-por-etapas` dd285bf, `feat/solver-newton` 686d1a7, `feat/tramo-aproximado` 37dae3b, `fix/import-dragon-pdf` bc96718, `fix/pliegues-fantasma` 73fb01a, `spike/{barra-hasta-el-final 290f130, contacto-en-la-bisagra f0763eb, etapas-simples-generadas 19ffd7c, figura-sin-pellizcos 7934021, invertido-fusionado a97ccab, plegado-por-etapas 6af551a, plegado-por-pasos 916d4d4, solapa-desplegada a6fb1fc, solver-contacto-capas 5d09fe9, solver-disperso 47d9493, traspaso-por-etapas ae01250}`. Ya iguales: `main` ecd7ddd, `staging` d6e8643. Etiquetas: `abandonado/fase-5.6-layer-ordering` (97a75c6) y `abandonado/fase-5.7-box-pleating` (85f7bf1). Solo en GitHub: `feat/migracion-github` (7736a26), borrada en GitLab tras su MR.
+
+## Puertas (4.6), con `CARGO_TARGET_DIR=/f/cargo-target/github`
+
+`cargo fmt --all -- --check`, `cargo clippy -p client --all-targets -- -D warnings` y `cargo check -p client --target wasm32-unknown-unknown`: exit 0. `cargo test -p client --lib`: 1396 passed, 0 failed, 7 ignored (lote 3: 1382).
+
+## Commits del lote 4
+
+`4b069a8` docs (marcas 0.4/3.10/3.11/4.1), `428de13` espejo y guardas, `faad7a0` borrado de `.gitlab-ci.yml` y de la guarda 1.10; un commit final de docs (este archivo, `tasks.md`, `design.md`).
+
+## gitleaks final (4.11)
+
+gitleaks v8.30.1 en Docker (`git /repo --log-opts=--all --redact`, `.git` compartido montado en solo lectura): 714 commits escaneados (rev-list --all da 768: la diferencia son merges sin diff), 0 hallazgos. Informe en el scratchpad de la sesion (`gitleaks/report-final.json`, `[]`); el del lote 1 tambien `[]` con 690 commits.
