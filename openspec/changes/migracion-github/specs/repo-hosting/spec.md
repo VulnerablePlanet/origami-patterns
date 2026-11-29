@@ -58,7 +58,7 @@ PRs, CI y releases MUST vivir solo en GitHub; GitLab MUST NOT ejecutar CI/CD (de
 
 ### Requirement: espejo GitHub a GitLab
 
-`.github/workflows/mirror-gitlab.yml` MUST empujar a `recyclators/origami-patterns` las ramas y etiquetas en cada `push`, con un token de proyecto de GitLab de permisos mínimos guardado como secreto `GITLAB_MIRROR_TOKEN`. MUST declarar `permissions: contents: read`, fijar por SHA de 40 caracteres cualquier acción de terceros, NO ejecutarse en eventos de PR de forks (ni `pull_request` ni `pull_request_target`) y MUST NOT empujar `refs/pull/*`. [G][CI]
+`.github/workflows/mirror-gitlab.yml` MUST empujar a `recyclators/origami-patterns` las ramas y etiquetas en cada `push`, con un token PERSONAL de GitLab de permisos mínimos (solo `write_repository`) guardado como secreto `GITLAB_MIRROR_TOKEN`. Decisión del usuario (2026-11-29, opción A): en GitLab.com los tokens de proyecto y de grupo exigen Premium, así que el espejo empuja como el propio usuario (Maintainer). MUST declarar `permissions: contents: read`, fijar por SHA de 40 caracteres cualquier acción de terceros, NO ejecutarse en eventos de PR de forks (ni `pull_request` ni `pull_request_target`) y MUST NOT empujar `refs/pull/*`. [G][CI]
 
 #### Scenario: merge en la web
 - GIVEN un PR fusionado desde la web de GitHub en `staging`
@@ -75,14 +75,30 @@ PRs, CI y releases MUST vivir solo en GitHub; GitLab MUST NOT ejecutar CI/CD (de
 - WHEN se listan las refs de GitLab
 - THEN hay 0 refs `refs/pull/*`
 
+### Requirement: renovación del token del espejo
+
+El token `GITLAB_MIRROR_TOKEN` MUST tener fecha de caducidad (actual: 2027-01-31) y MUST renovarse antes de ella. Si caduca, el espejo MUST fallar en voz alta (workflow rojo), sin pisar nada en GitLab.
+
+#### Scenario: token caducado
+- GIVEN el token del espejo caducado
+- WHEN se empuja a `main` o `staging` de GitHub
+- THEN `Mirror GitLab` termina en rojo y GitLab conserva su último estado
+
 ### Requirement: GitLab en solo lectura
 
-Las ramas de GitLab MUST estar protegidas de modo que solo el token del espejo pueda empujar, y el README o la descripción del proyecto MUST indicar que el desarrollo está en GitHub. El proyecto MUST NOT archivarse (un proyecto archivado no acepta push).
+`main` y `staging` de GitLab MUST estar protegidas para Maintainers (push y merge) y sin force-push, y el README o la descripción del proyecto MUST indicar que el desarrollo está en GitHub. El proyecto MUST NOT archivarse (un proyecto archivado no acepta push).
 
-#### Scenario: push de una persona
-- GIVEN un usuario sin el token del espejo
-- WHEN empuja a una rama de GitLab
-- THEN GitLab lo rechaza
+Con la opción A el token es personal, así que la protección de ramas NO distingue el espejo de un push humano del mismo usuario: no se exige que un push humano sea rechazado. La garantía es otra: CI/CD desactivado, sin runners, ramas protegidas contra force-push y descripción que remite a GitHub.
+
+#### Scenario: protección de ramas
+- GIVEN `main` y `staging` de GitLab
+- WHEN se consulta su protección
+- THEN push y merge están limitados a Maintainers y el force-push está desactivado
+
+#### Scenario: GitLab sin CI
+- GIVEN el espejo tras el corte
+- WHEN se empuja una rama
+- THEN GitLab no crea pipelines y la API lista 0 runners
 
 #### Scenario: README
 - GIVEN el proyecto de GitLab tras el corte
