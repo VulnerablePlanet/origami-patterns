@@ -1,7 +1,11 @@
 [package]
 name = "formats"
-version = "0.1.0"
+version.workspace = true
 edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
 description = "I/O del editor (Fase 6.5): FOLD 1.2 import/export, export SVG y archivo de proyecto .origami — Rust puro, sin Bevy"
 
 [dependencies]

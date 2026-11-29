@@ -168,9 +168,9 @@ impl Importer for SvgImporter {
 // PDF
 // ---------------------------------------------------------------------------
 
-fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> String {
+fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> Option<String> {
     use crate::pdf_import::PdfNote;
-    match n {
+    let texto = match n {
         PdfNote::CurvedPath => {
             "un trazo con curvas se descarto entero: el motor no pliega curvas".to_string()
         }
@@ -218,7 +218,12 @@ fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> String {
         PdfNote::TrimmedOvershoot { count, longest } => format!(
             "{count} trazo(s) recortados hasta el nudo por el que pasaban (el rabillo mayor medía {longest:.3}): estaban dibujados de mas"
         ),
-    }
+        // No se dice aqui: el aviso de asignacion lo da quien tiene el documento ya
+        // importado (`avisos_de_asignacion` del cliente, el mismo para TODOS los
+        // formatos). Darlo tambien desde el PDF lo repetiria con otras cifras.
+        PdfNote::AssignmentNotMountainValley { .. } => return None,
+    };
+    Some(texto)
 }
 
 pub struct PdfImporter;
@@ -236,7 +241,7 @@ impl Importer for PdfImporter {
     fn import(&self, input: &ImportInput<'_>) -> Result<ImportOutcome, ImportError> {
         let out = crate::pdf_import::parse_pdf(input.bytes)
             .map_err(|e| ImportError::from_parser(&e, detect::unsupported_from_pdf))?;
-        let avisos = out.notes.iter().map(pdf_note_text).collect();
+        let avisos = out.notes.iter().filter_map(pdf_note_text).collect();
         Ok(patron(out.cp, avisos, false))
     }
 }
@@ -314,5 +319,22 @@ impl Importer for OrigamiImporter {
         let file = crate::project::load_project(text)
             .map_err(|e| ImportError::Malformed(e.to_string()))?;
         Ok(ImportOutcome::Project(Box::new(file)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_import::PdfNote;
+
+    /// AVISO ÚNICO (decisión del usuario, 2026-11-18): la nota del PDF «estos colores no
+    /// son montaña/valle» NO se muestra como mensaje; el aviso genérico del cliente
+    /// (`avisos_de_asignacion`) la sustituye en todos los formatos. Las demás notas del
+    /// PDF siguen teniendo texto.
+    #[test]
+    fn nota_no_mv_sin_mensaje() {
+        let nota = PdfNote::AssignmentNotMountainValley { degree_four: 196, maekawa_ok: 0 };
+        assert_eq!(pdf_note_text(&nota), None);
+        assert!(pdf_note_text(&PdfNote::CurvedPath).is_some());
     }
 }

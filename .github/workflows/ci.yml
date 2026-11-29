@@ -1,0 +1,240 @@
+# CI = puerta de verificacion matematica del proyecto (change `migracion-github`, lote 1).
+# Ninguna fase avanza si `engine-test` falla (ver docs/plan.md).
+#
+# Heredo SIN variacion los comandos `cargo`/`psql` de la antigua `.gitlab-ci.yml` (borrada en el
+# corte a GitHub; la paridad se vigilo con una guarda hasta entonces). Las mejoras de CI van
+# despues, en otro cambio.
+#
+# Toolchain: `rust-toolchain.toml` es la UNICA fuente. `rustup toolchain install` sin argumentos
+# la lee e instala 1.97.1 con rustfmt, clippy y el target wasm. No hay version aqui.
+name: CI
+
+# CUANDO hay ejecucion: en los PR contra main/staging, en el push a main/staging y a mano. Una
+# rama sin PR no gasta minutos, y las etiquetas NO disparan CI (las atiende `release.yml`).
+# Nunca `pull_request_target`: correria con secretos sobre codigo de un fork.
+on:
+  pull_request:
+    branches: [main, staging]
+  push:
+    branches: [main, staging]
+  workflow_dispatch:
+
+# Permisos minimos a nivel de workflow; ningun job necesita mas.
+permissions:
+  contents: read
+
+# Un push nuevo CANCELA la ejecucion anterior de la misma rama o PR (= `interruptible` de GitLab).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # El directorio `incremental/` de Bevy no sirve en CI y solo infla la cache.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # LA PUERTA MATEMATICA, y por eso NO compila el cliente: `--exclude client` impide que la
+  # tumbe una dependencia grafica (Bevy). `--profile ci` es optimizado pero CON `debug-assertions`.
+  engine-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: engine-test
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo test --workspace --exclude client --profile ci
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  # PUERTA DE FORMATO: rustfmt solo lee fuentes, sin cache ni librerias de sistema.
+  lint-fmt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo fmt --all --check
+
+  lint-clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint-clippy
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo clippy --workspace --exclude client --all-targets -- -D warnings
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  # Los tres jobs de Bevy: sudo apt-get de las librerias del stack de ventanas y disco liberado
+  # (el runner trae 14 GB libres y el `target/` de Bevy es grande).
+  lint-clippy-client:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Liberar disco (antes)
+        run: df -h /
+      - name: Liberar disco
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - name: Liberar disco (despues)
+        run: df -h /
+      - name: Librerias de sistema de Bevy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libudev-dev
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint-clippy-client
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo clippy -p client --all-targets -- -D warnings
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  client-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Liberar disco (antes)
+        run: df -h /
+      - name: Liberar disco
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - name: Liberar disco (despues)
+        run: df -h /
+      - name: Librerias de sistema de Bevy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libudev-dev
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: client-test
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo test -p client
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  client-wasm-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Liberar disco (antes)
+        run: df -h /
+      - name: Liberar disco
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - name: Liberar disco (despues)
+        run: df -h /
+      - name: Librerias de sistema de Bevy
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev libudev-dev
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: client-wasm-build
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo build --target wasm32-unknown-unknown -p client
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  # Segundo binario wasm (el worker de la figura final): solo el motor, sin Bevy.
+  figure-worker-wasm-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: figure-worker-wasm-build
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo build --target wasm32-unknown-unknown -p figure-worker
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  # `persistence` contra un PostgreSQL REAL. El job corre en el host: el servicio se alcanza por
+  # `localhost` (en GitLab era el hostname `postgres`).
+  persistence-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: origami_ci
+          POSTGRES_USER: origami
+          POSTGRES_PASSWORD: origami
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U origami"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://origami:origami@localhost:5432/origami_ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: persistence-test
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - run: cargo test -p persistence
+      - name: Tamano de target
+        if: always()
+        run: du -sh target
+
+  # Aplica migraciones y seed contra un PostgreSQL efimero y falla si algun `psql` falla. En
+  # contenedor el servicio se llama por su etiqueta (`postgres`). Corre SIEMPRE: el filtro de
+  # rutas `changes:` de GitLab no tiene equivalente por job y el job cuesta segundos.
+  db-migrate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    container: postgres:16
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: origami_ci
+          POSTGRES_USER: origami
+          POSTGRES_PASSWORD: origami
+        options: >-
+          --health-cmd "pg_isready -U origami"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      PGHOST: postgres
+      PGUSER: origami
+      PGPASSWORD: origami
+      PGDATABASE: origami_ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: until pg_isready -h "$PGHOST" -U "$PGUSER"; do sleep 1; done
+      - run: psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.up.sql
+      - run: psql -v ON_ERROR_STOP=1 -f db/seed.sql
+      - run: psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql

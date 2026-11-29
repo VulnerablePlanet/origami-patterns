@@ -18,8 +18,25 @@ tecla `G`.
 
 ```sh
 cargo run -p client      # ventana nativa
-cargo test -p client     # 93 tests, lógica pura sin ventana
+cargo test -p client     # lógica pura, sin ventana (lo mismo que corre `client:test` en el CI)
 ```
+
+## Binario e instaladores de escritorio
+
+El binario de escritorio se llama **`origami-patterns`** (`[[bin]]` de
+`Cargo.toml`; el paquete sigue siendo `client`, y `index.html` no declara
+`data-target-name` porque rompe `trunk build`). Se empaqueta con
+`cargo packager` 0.11.8 a partir de `[package.metadata.packager]` de este
+`Cargo.toml` (NSIS por usuario con la plantilla `../packaging/nsis/installer.nsi`;
+`.deb` con `../packaging/linux/origami-patterns.desktop`; AppImage). El empaquetado
+solo corre en el CI al empujar una etiqueta `vX.Y.Z`: no se compila en release en
+local. Instalación, registros, «Abrir con», el aviso de versión
+(`ORIGAMI_NO_UPDATE_CHECK=1`) y cómo publicar un release: ver el
+[README raíz](../README.md#instalar-el-editor-de-escritorio) y el
+[ADR-0014](../docs/adr/0014-distribucion-de-escritorio.md).
+
+Argumentos de arranque: `cargo run -p client -- <archivo>` acepta `.origami`,
+`.cp`, `.fold`, `.svg` y `.pdf` (el mismo camino que el doble clic).
 
 ## Deploy web estático (WASM) — Fase 3.4
 
@@ -58,15 +75,17 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 ```
 
 `ORIGAMI_INFERENCE_ENDPOINT` (Fase 3.5) configura a qué URL llama la tecla `G`
-para pedir candidatos del VAE. Si se omite, el build usa el default de
-desarrollo (`http://127.0.0.1:8080/infer`). Se resuelve con `option_env!`, así
-que omitirla nunca rompe el build. Para producción, apúntala a la URL real del
+para pedir candidatos del VAE. Si se omite, un build de debug usa el default de
+desarrollo (`http://127.0.0.1:8080/infer`) y un build web usa `/infer`
+(mismo origen); un build **release de escritorio** sin la variable NO tiene IA
+(sin botón «Generar», sin tecla `G`, sin peticiones). Se resuelve con
+`option_env!` al compilar, así que omitirla nunca rompe el build. Para producción, apúntala a la URL real del
 `ai-service` (típicamente `/infer` mismo-origen tras un reverse proxy, evitando
 así incluso el preflight CORS).
 
 Genera `client/dist/`: `index.html` + el `.wasm` optimizado + el JS de
 `wasm-bindgen`. Ese directorio `dist/` es el artefacto a desplegar en
-cualquier hosting estático (GitLab Pages, Netlify, S3+CloudFront, nginx
+cualquier hosting estático (GitHub Pages, Netlify, S3+CloudFront, nginx
 sirviendo un directorio, etc.) — no requiere servidor con estado ni
 runtime de Node/Rust en producción.
 
@@ -99,24 +118,22 @@ runtime de Node/Rust en producción.
   crea el `<canvas>` en el navegador y maneja el bucle de eventos sin
   necesidad de un `main` diferenciado por target.
 
-## CI (propuesta)
+## CI
 
-Puerta ligera que valida SOLO que el crate compila a wasm (no requiere
-`trunk` ni genera artefactos de deploy — eso queda para un pipeline de
-deploy aparte). Pensada para añadirse como job nuevo en `.gitlab-ci.yml`,
-en el stage `test` junto a `engine:test`:
+El cliente tiene sus puertas en `.github/workflows/ci.yml` (la versión de Rust la
+fija `rust-toolchain.toml`, que cada job instala con `rustup`; no hay `latest`):
+`client-test` (`cargo test -p client`), `lint-clippy-client`
+(`cargo clippy -p client --all-targets -- -D warnings`) y `client-wasm-build`, que
+valida SOLO que el crate compila a wasm (no requiere `trunk` ni genera artefactos de
+deploy — eso es un pipeline aparte):
 
 ```yaml
-client:wasm-build:
-  stage: test
-  image: rust:latest
-  cache:
-    key: cargo-cache
-    paths:
-      - target/
-      - .cargo/registry/
-  before_script:
-    - rustup target add wasm32-unknown-unknown
-  script:
-    - cargo build --target wasm32-unknown-unknown -p client
+client-wasm-build:
+  runs-on: ubuntu-24.04
+  steps:
+    - uses: actions/checkout@<sha>
+    - run: rustup toolchain install   # instala lo que fija rust-toolchain.toml
+    - run: cargo build --target wasm32-unknown-unknown -p client
 ```
+
+(Extracto simplificado: la definición real, con su caché, está en `.github/workflows/ci.yml`.)

@@ -74,17 +74,42 @@ const ARC_MIN_RADIUS: f32 = 0.15;
 const ARC_SEGMENTS: usize = 64;
 /// Distancia rayo-anillo (unidades de mundo) que cuenta como agarre del gizmo.
 const ARC_PICK_TOLERANCE: f32 = 0.06;
-/// Endpoint del ai-service (Fase 3.2/3.5). Configurable en tiempo de BUILD vía
-/// la variable de entorno `ORIGAMI_INFERENCE_ENDPOINT` (p. ej. el deploy la
-/// fija a su URL mismo-origen: `ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build
-/// --release`); si no está definida, cae al puerto de desarrollo por defecto.
-/// El cliente solo necesita que responda el contrato de
-/// `ai-service/src/http.rs` (`POST /infer`). Se resuelve con `option_env!` (no
-/// `env!`) para que la ausencia de la variable NO rompa el build de desarrollo.
-const INFERENCE_ENDPOINT: &str = match option_env!("ORIGAMI_INFERENCE_ENDPOINT") {
-    Some(url) => url,
-    None => "http://127.0.0.1:8080/infer",
-};
+/// Endpoint de desarrollo del ai-service (Fase 3.2/3.5): solo se usa con
+/// `debug_assertions` (debug y `--profile ci`) y sin variable.
+pub const DEV_INFERENCE_ENDPOINT: &str = "http://127.0.0.1:8080/infer";
+/// Endpoint mismo-origen de la web (reverse proxy) cuando el build wasm no fija
+/// la variable y no es de desarrollo.
+pub const WEB_INFERENCE_ENDPOINT: &str = "/infer";
+
+/// Resuelve el endpoint de inferencia (spec `inference-availability`). PURA:
+/// recibe la variable `ORIGAMI_INFERENCE_ENDPOINT` ya leída, si el build tiene
+/// `debug_assertions` y si es wasm, para poder probar todas las ramas desde un
+/// test. Una variable vacía o solo espacios cuenta como no definida.
+///
+/// 1. variable definida -> esa (recortada), en cualquier perfil;
+/// 2. `dev` -> el puerto de desarrollo;
+/// 3. wasm -> `/infer` mismo-origen (la web no pierde la IA);
+/// 4. si no -> `None`: release nativo sin servicio, la IA no está disponible.
+pub fn inference_endpoint(var: Option<&str>, dev: bool, wasm: bool) -> Option<&str> {
+    match var.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(url) => Some(url),
+        None if dev => Some(DEV_INFERENCE_ENDPOINT),
+        None if wasm => Some(WEB_INFERENCE_ENDPOINT),
+        None => None,
+    }
+}
+
+/// Endpoint de ESTE build: la variable se lee al COMPILAR (`option_env!`, no
+/// `env!`, para no romper el build de desarrollo; así la fija el deploy web:
+/// `ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release`). El cliente solo
+/// necesita que responda el contrato de `ai-service/src/http.rs`.
+pub fn build_inference_endpoint() -> Option<&'static str> {
+    inference_endpoint(
+        option_env!("ORIGAMI_INFERENCE_ENDPOINT"),
+        cfg!(debug_assertions),
+        cfg!(target_arch = "wasm32"),
+    )
+}
 /// Candidatos pedidos por petición de generación en vivo (tecla `G`): pequeño
 /// y sensato para no saturar la UI de ciclado ni el `MAX_COUNT` del servicio.
 const INFERENCE_COUNT: usize = 12;
@@ -138,6 +163,9 @@ pub struct PaperMesh(pub Handle<Mesh>);
 pub struct PhysicsView {
     pub session: PhysicsSession,
     pub cp: engine::cp::CreasePattern,
+    /// Las hojas de cada pliegue de `cp` en la malla de la sesión y el levantado de sus líneas
+    /// (se construye una vez, en [`PhysicsView::new`]).
+    pub pattern_lines: crate::pattern_lines::PatternLines,
     /// ¿Ya se miró si la figura llega a plegarse? La medida solo existe con el
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
@@ -149,6 +177,28 @@ pub struct PhysicsView {
     /// Si el afinado estaba en marcha en el frame anterior. Sirve para detectar
     /// el instante en que TERMINA y rehacer el aviso.
     pub refining_last_frame: Option<bool>,
+    /// El aviso elástico medido (`None` = aún no hay o no hacía falta).
+    pub elastic: Option<crate::elastic_notice::ElasticNotice>,
+    /// El último texto elástico entregado a la barra de estado, para reconocerlo como propio.
+    pub elastic_shown: Option<String>,
+}
+
+impl PhysicsView {
+    /// Una vista nueva de `session` sobre su patrón `cp`: calcula UNA vez de qué hojas de la
+    /// malla de la sesión es cada pliegue (las líneas del patrón se levantan sobre ellas).
+    pub fn new(session: PhysicsSession, cp: engine::cp::CreasePattern) -> Self {
+        let pattern_lines = crate::pattern_lines::PatternLines::new(&session.mesh.triangles, &cp);
+        Self {
+            session,
+            cp,
+            pattern_lines,
+            distortion_checked: false,
+            refinement_tried: false,
+            refining_last_frame: None,
+            elastic: None,
+            elastic_shown: None,
+        }
+    }
 }
 
 /// Sesión de simulación física activa (Fase 8.7). `None` = modo física apagado
@@ -337,6 +387,13 @@ impl Plugin for ClientPlugin {
                 // no hay foco que sanear ni pliegue que pulsar.
                 .in_set(ScreenSet::Editor),
         );
+        // Las líneas del patrón en 3D: su propio grupo de gizmos, con el trazo fino
+        // (`pattern_lines::PATTERN_LINE_WIDTH`) sin tocar el de los demás gizmos.
+        bevy::gizmos::AppGizmoBuilder::insert_gizmo_config(
+            app,
+            crate::pattern_lines::PatternGizmos,
+            crate::pattern_lines::pattern_gizmo_config(),
+        );
         app.add_plugins(EguiPlugin::default())
             // Pantallas (proyectos / editor): el recurso, los conjuntos `ScreenSet` y la
             // recogida de respuestas del almacén. Ver `app_screen`.
@@ -395,8 +452,26 @@ impl Plugin for ClientPlugin {
             .init_resource::<crate::build_task::Built3dRes>()
             .init_resource::<editor_ui::EditorLiveValidationRes>()
             .init_resource::<PhysicsSessionRes>()
+            .init_resource::<crate::final_figure::FinalFigureRes>()
+            .init_resource::<crate::mv_assign_ui::MvAssignRes>()
+            // Dónde se guarda la pista calculada: sin caché de disco salvo que el arranque
+            // (`main`) la ponga; es de la APP, no de la sesión.
+            .init_resource::<crate::final_figure::TrackDiskRes>()
+            // La apariencia del 3D es de la APP, no de la sesión: ver `appearance`.
+            // y arranca con «Sombrear por capas» elegido (`RenderAppearance::at_startup`).
+            .insert_resource(crate::appearance::RenderAppearance::at_startup())
+            .init_resource::<crate::appearance_render::AppearanceStatus>()
+            .init_resource::<crate::track_systems::TrackCache>()
+            .init_resource::<crate::layers_job::LayersJob>()
             .add_message::<UiActionMsg>()
-            .add_systems(Startup, setup)
+            .add_systems(
+                Startup,
+                (
+                    setup,
+                    crate::track_systems::setup_track_view,
+                    crate::appearance_render::setup_appearance_surfaces,
+                ),
+            )
             // La FASE manda; el booleano 2D/3D se DERIVA de ella. Va en
             // `PreUpdate` para que todos los gates del frame lean un valor ya
             // coherente, en vez de depender del orden dentro de `Update`.
@@ -424,6 +499,8 @@ impl Plugin for ClientPlugin {
                     // El diálogo de alerta va ANTES de publicar el hover: su fondo
                     // modal cubre la ventana y el lienzo no debe recibir el clic.
                     crate::import_alert::import_alert_ui,
+                    // Panel «Plegado» (vista 3D): antes del hover, que va al final.
+                    crate::final_figure_ui::fold_panel,
                     ui::publish_hover,
                 )
                     .chain()
@@ -508,6 +585,32 @@ impl Plugin for ClientPlugin {
                         // (después de sync_paper_mesh, que en modo física no toca
                         // nada porque el modelo rígido no cambia).
                         sync_physics_mesh,
+                        // Pista de plegado: recoge el cálculo, lo (re)lanza si el patrón cambió, la barra
+                        // la adopta y se vuelca en la malla del papel; marca el problema en el 2D. ANTES
+                        // de `editor_visibility`, que esconde el papel cuando se enseña la figura de capas.
+                        (
+                            crate::final_figure::poll_final_figure,
+                            crate::final_figure::drive_final_figure,
+                            crate::track_systems::adopt_track_bar,
+                            crate::track_systems::build_track_cache,
+                            // Las capas son trabajo opcional bajo demanda: se lanzan DESPUÉS de que
+                            // la barra ya pinte y se calculan en segundo plano.
+                            crate::layers_job::compute_track_layers,
+                            crate::track_systems::sync_track_view,
+                            // Los pliegues sobre el papel de la pista (el overlay de siempre calla).
+                            crate::track_systems::draw_track_creases,
+                            // Los modos de apariencia leen la malla que ya escribieron el plegado de
+                            // siempre, la física o la pista, por eso van DESPUÉS.
+                            crate::appearance_render::sync_paper_appearance,
+                            crate::appearance_render::sync_figure_appearance,
+                            crate::appearance_render::apply_tonemapping,
+                            crate::appearance_render::apply_paper_opacity,
+                            crate::appearance_render::apply_paper_texture,
+                            crate::final_figure_ui::draw_figure_failure_2d,
+                            crate::mv_assign_ui::draw_mv_assign_marks_2d,
+                            crate::final_figure_ui::figure_focus_on_enter,
+                        )
+                            .chain(),
                         editor_ui::editor_visibility,
                         editor_ui::editor_paper_surface,
                         draw_overlay,
@@ -523,6 +626,9 @@ impl Plugin for ClientPlugin {
                         // Ejecuta la generación pendiente (6.8) y adopta el
                         // documento resultante (mismo camino que abrir).
                         generators_ui::handle_generator.run_if(crate::read_only::editor_writable),
+                        // «Calcular montes y valles»: avanza a trozos y aplica (deshacible).
+                        crate::mv_assign_ui::drive_mv_assign
+                            .run_if(crate::read_only::editor_writable),
                         editor_ui::draw_editor,
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
@@ -1006,13 +1112,18 @@ fn request_inference(
     if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG) || button, already_loading) {
         return;
     }
+    // Sin endpoint (release nativo sin servicio) no hay petición posible: ni
+    // la tecla `G` ni un `UiAction::Generate` perdido llegan a la red.
+    let Some(endpoint) = build_inference_endpoint() else {
+        return;
+    };
     let request_seed = seed.0;
     seed.0 = seed.0.wrapping_add(1);
 
     let body = serde_json::json!({ "count": INFERENCE_COUNT, "seed": request_seed }).to_string();
     let request = ehttp::Request::new(
         ehttp::Method::POST,
-        INFERENCE_ENDPOINT,
+        endpoint,
         &[("Accept", "application/json"), ("Content-Type", "application/json")],
     )
     .with_body(body.into_bytes());
@@ -1133,11 +1244,22 @@ fn fold_animation_input(
     mut anim: ResMut<FoldAnimationRes>,
     model: Res<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
     // Botón "Plegar/Pausar" y Espacio son la MISMA entrada (4.4); drenado
     // antes de los gates, igual que en `cycle_candidates`.
     let button = actions.read().any(|msg| msg.0 == UiAction::ToggleFoldPlayback);
     if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() {
+        return;
+    }
+    // Con la PISTA al mando, «Plegar/Pausar» reproduce la barra desde donde esté (también si la
+    // movieron a mano).
+    if figure.drives {
+        if keys.just_pressed(KeyCode::Space) || button {
+            let bar = figure.bar;
+            anim.0.seek(bar);
+            anim.0.toggle();
+        }
         return;
     }
     // Con una sesión de FÍSICA, «Plegar/Pausar» arranca o detiene SU animación.
@@ -1288,7 +1410,23 @@ fn fold_scroll(
     mut model: ResMut<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
     mut physics: ResMut<PhysicsSessionRes>,
+    mut figure: ResMut<crate::final_figure::FinalFigureRes>,
 ) {
+    // Con la PISTA al mando la rueda mueve la barra de forma continua (sin los saltos de frame
+    // del modelo rígido) y, como siempre, pausa la reproducción. Ctrl+rueda sigue siendo zoom.
+    if figure.drives {
+        *residual = 0.0;
+        if transition.0.is_settled_3d() && matches!(gesture.0, ActiveGesture::None) {
+            let pointer = pointer_state(&buttons, &keys);
+            if let input_map::ScrollAction::Fold(lines) =
+                input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll))
+            {
+                anim.0.interrupt_for_manual_control();
+                figure.bar = crate::track_view::scrolled(figure.bar, f64::from(lines));
+            }
+        }
+        return;
+    }
     // Con una sesión de FÍSICA activa la rueda pliega ESA: `fold_progress` es la
     // fracción de plegado, el mismo papel que la posición fraccional sobre la
     // trayectoria rígida. Fijarla a mano detiene el avance automático — el
@@ -1340,11 +1478,17 @@ fn animate_fold(
     mut anim: ResMut<FoldAnimationRes>,
     mut model: ResMut<FoldModelRes>,
     mut history: ResMut<HistoryRes>,
+    mut figure: ResMut<crate::final_figure::FinalFigureRes>,
 ) {
     if !transition.0.is_settled_3d() || !matches!(gesture.0, ActiveGesture::None) {
         return;
     }
     if !anim.0.is_playing() {
+        return;
+    }
+    // Con la PISTA al mando la reproducción mueve la barra, no el modelo rígido.
+    if figure.drives {
+        figure.bar = anim.0.tick(time.delta_secs_f64());
         return;
     }
     let position = anim.0.tick(time.delta_secs_f64());
@@ -1381,7 +1525,12 @@ fn sync_paper_mesh(
     physics: Res<PhysicsSessionRes>,
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
+    // Con la PISTA al mando la malla es suya (`track_systems::sync_track_view`).
+    if figure.drives {
+        return;
+    }
     // Mientras hay sesión de FÍSICA, la malla es SUYA. Los dos systems escriben
     // el mismo asset, así que sin esta guarda el modelo rígido —que sigue siendo
     // el patrón anterior— la sobrescribe en cuanto la física deja de emitir, y
@@ -1436,13 +1585,7 @@ fn physics_mode_toggle(
             // Una sesión nueva descarta el plegado y el afinado anteriores: lo
             // anotado ya no describe lo que hay en memoria (ver `Built3dRes`).
             built.invalidate();
-            session.0 = Some(PhysicsView {
-                session: s,
-                cp,
-                distortion_checked: false,
-                refinement_tried: false,
-                refining_last_frame: None,
-            })
+            session.0 = Some(PhysicsView::new(s, cp))
         }
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
@@ -1464,7 +1607,17 @@ fn sync_physics_mesh(
     paper: Res<PaperMesh>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
+    // Con la PISTA al mando la física calla: ni integra ni escribe la malla, y con ella el
+    // recorrido que estaba construyendo deja de gastar CPU. Si la pista se suelta, sigue.
+    if figure.drives {
+        // El aviso elástico se retira: la barra recorre el plegado certificado.
+        if let Some(view) = session.0.as_mut() {
+            refresh_elastic_warning(view, &figure, &mut feedback.0);
+        }
+        return;
+    }
     let Some(view) = session.0.as_mut() else {
         return;
     };
@@ -1533,10 +1686,10 @@ fn sync_physics_mesh(
         if let Some(d) = view.session.fold_distortion() {
             view.distortion_checked = true;
             if d > engine::physics::DISTORTION_WARNING {
-                // Solo si no hay ya algo peor en pantalla: un rechazo describe
-                // un dibujo que ni siquiera se pudo construir, y pisarlo con
-                // esto sería cambiar un diagnóstico por otro menos urgente.
-                if !matches!(feedback.0, crate::editor::BuildFeedback::Rejected(_)) {
+                // Aquí solo se MIDE. El texto lo decide `elastic_notice`, y se rehace
+                // cada frame (`refresh_elastic_warning`): el veredicto de la figura
+                // plana llega de un trabajo en segundo plano y puede cambiarlo.
+                {
                     // DOS diagnosticos distintos, y confundirlos es desinformar.
                     //
                     // Cuando el patron tiene un CRUCE DE RECTAS —cuatro creases
@@ -1548,14 +1701,8 @@ fn sync_physics_mesh(
                     // simulador no ha encontrado la forma» seria echarnos la
                     // culpa de una propiedad del dibujo que ademas es correcta.
                     let cruces = engine::bar_hinge::straight_cross_vertices(&view.cp);
-                    let mut texto = if cruces.is_empty() {
-                        format!(
-                            "Plegado APROXIMADO: el simulador no ha encontrado la forma exacta \
-                             de esta figura y el papel de la pantalla sale estirado un {:.0} %. \
-                             La forma real puede existir igualmente — esto es un limite del \
-                             simulador con patrones de varios vertices, no un fallo de tu dibujo.",
-                            d * 100.0
-                        )
+                    let kind = if cruces.is_empty() {
+                        crate::elastic_notice::ElasticKind::NoExactForm
                     } else {
                         // Y ahora se puede decir CUANTO, no solo que no. La cota
                         // sale de contar cruces en el dibujo plano, sin simular
@@ -1563,29 +1710,25 @@ fn sync_physics_mesh(
                         let tope = engine::bar_hinge::intermediate_fold_ceiling(&view.cp);
                         let total =
                             view.cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
-                        format!(
-                            "Plegado ELASTICO: esta figura no tiene plegado RIGIDO. {} de sus \
-                             vertices son un cruce de dos rectas, y por ahi el papel solo puede \
-                             doblarse por una de las dos a la vez: como mucho {tope} de sus \
-                             {total} pliegues pueden estar a medio doblar a la vez sin estirar \
-                             el papel. Para cerrarlos todos tiene que curvarse, y eso es lo que \
-                             ves — con un {:.0} % de estirado. No es un fallo de tu dibujo ni \
-                             del simulador.",
-                            cruces.len(),
-                            d * 100.0
-                        )
+                        crate::elastic_notice::ElasticKind::Crossings {
+                            cruces: cruces.len(),
+                            tope,
+                            total,
+                        }
                     };
                     // Y si el afinado calculo algo y no lo adopto, se DICE. Es
                     // la diferencia entre «no hacia falta» y «se calculo una
                     // mejora y se tiro»: ver `nota_del_afinado`.
-                    if let Some(nota) = nota_del_afinado(view.session.last_refinement()) {
-                        texto.push_str(&nota);
-                    }
-                    feedback.0 = crate::editor::BuildFeedback::Warning(texto);
+                    view.elastic = Some(crate::elastic_notice::ElasticNotice {
+                        kind,
+                        distortion: d,
+                        refinement_note: nota_del_afinado(view.session.last_refinement()),
+                    });
                 }
             }
         }
     }
+    refresh_elastic_warning(view, &figure, &mut feedback.0);
     let sess = &mut view.session;
     let positions: Vec<Vec3> = sess.positions().iter().map(fold_model::engine_to_render).collect();
     let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
@@ -1594,6 +1737,35 @@ fn sync_physics_mesh(
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
         mesh.insert_indices(Indices::U32(buffers.indices));
     }
+}
+
+/// Pone en la barra de estado el aviso elástico que corresponde AHORA al veredicto de la figura
+/// plana (ver `elastic_notice`), sin pisar un rechazo ni un aviso ajeno.
+fn refresh_elastic_warning(
+    view: &mut PhysicsView,
+    figure: &crate::final_figure::FinalFigureRes,
+    feedback: &mut crate::editor::BuildFeedback,
+) {
+    use crate::editor::BuildFeedback;
+    let Some(notice) = &view.elastic else {
+        return;
+    };
+    let flat = crate::elastic_notice::flat_verdict(&figure.state, figure.current_hash);
+    let texto = crate::elastic_notice::elastic_text(notice, flat, figure.drives);
+    if texto == view.elastic_shown {
+        return;
+    }
+    let ours =
+        matches!(&*feedback, BuildFeedback::Warning(w) if Some(w) == view.elastic_shown.as_ref());
+    let free =
+        ours || (view.elastic_shown.is_none() && !matches!(&*feedback, BuildFeedback::Rejected(_)));
+    if free {
+        match &texto {
+            Some(t) => *feedback = BuildFeedback::Warning(t.clone()),
+            None => *feedback = BuildFeedback::Idle,
+        }
+    }
+    view.elastic_shown = texto;
 }
 
 /// Anillo del gizmo de rotación de la crease seleccionada (si la selección es
@@ -1649,9 +1821,11 @@ fn interaction_input(
     transition: Res<ViewTransitionRes>,
     mut history: ResMut<HistoryRes>,
     mut drag: ResMut<LeftDragRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
-    if !transition.0.is_settled_3d() {
+    // Con la pista al mando el modelo rígido está oculto: nada que agarrar.
+    if !transition.0.is_settled_3d() || figure.drives {
         return;
     }
     if buttons.just_released(MouseButton::Left) {
@@ -2014,6 +2188,7 @@ fn update_picking(
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     drag: Res<LeftDragRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
 ) {
     // Durante un gesto de interacción el cursor está "ocupado": ni hover ni
     // clicks de selección (evita deseleccionar la crease al agarrar su gizmo).
@@ -2021,7 +2196,11 @@ fn update_picking(
     // SELECCIÓN existente se conserva intacta. Con el cursor sobre la UI de
     // egui tampoco: ese click y ese hover son de la UI, no de la escena que
     // queda detrás.
-    if !matches!(gesture.0, ActiveGesture::None) || !transition.0.is_settled_3d() || ui_hover.0 {
+    if !matches!(gesture.0, ActiveGesture::None)
+        || !transition.0.is_settled_3d()
+        || ui_hover.0
+        || figure.drives
+    {
         if selection.0.hovered().is_some() {
             selection.0.set_hover(None);
         }
@@ -2048,6 +2227,28 @@ fn update_picking(
 }
 
 /// Color de una crease según su estado de interacción.
+/// Longitud del trazo y del hueco (unidades de mundo) del valle discontinuo.
+const VALLEY_DASH: f32 = 0.06;
+const VALLEY_GAP: f32 = 0.04;
+
+/// Dibuja un pliegue. El VALLE va discontinuo y la montaña continua: el patrón de trazo distingue
+/// los dos sin depender del rojo y el azul (accesibilidad, guía §3.4). Los demás, continuos.
+pub(crate) fn crease_line<Config: bevy::gizmos::config::GizmoConfigGroup>(
+    gizmos: &mut Gizmos<Config>,
+    assignment: engine::cp::CreaseAssignment,
+    a: Vec3,
+    b: Vec3,
+    color: Color,
+) {
+    if assignment == engine::cp::CreaseAssignment::Valley {
+        for (p, q) in crate::appearance::dash_segments(a, b, VALLEY_DASH, VALLEY_GAP) {
+            gizmos.line(p, q, color);
+        }
+    } else {
+        gizmos.line(a, b, color);
+    }
+}
+
 fn crease_color(base: [f32; 3], hovered: bool, selected: bool) -> Color {
     if hovered {
         Color::srgb(1.0, 0.9, 0.2)
@@ -2075,16 +2276,21 @@ fn draw_overlay(
     highlight: Res<CollisionHighlightRes>,
     transition: Res<ViewTransitionRes>,
     editor_mode: Res<EditorModeRes>,
-    camera: Single<&GlobalTransform, With<Camera3d>>,
     diag: Res<crate::fold_diagnosis::FoldDiagnosisRes>,
     editor_doc: Res<crate::editor_ui::EditorDocumentRes>,
     editor_selection: Res<crate::editor_ui::EditorSelectionRes>,
+    figure: Res<crate::final_figure::FinalFigureRes>,
     mut gizmos: Gizmos,
+    mut pattern: Gizmos<crate::pattern_lines::PatternGizmos>,
 ) {
-    // Posición del ojo: las líneas de pliegue se adelantan hacia ella para no
-    // empatar en profundidad con la superficie sobre la que viven. Ver
-    // `fold_model::toward_eye`.
-    let eye = camera.translation();
+    // Con la FIGURA FINAL a la vista, las líneas de pliegue del modelo animado (que sigue
+    // oculto debajo) serían un patrón fantasma encima de otra forma.
+    if figure.displayed || figure.drives {
+        return;
+    }
+    // Las líneas de pliegue van SOLO en el anverso, levantadas una fracción del grosor sobre
+    // sus hojas y con prueba de profundidad real (`PatternLines`): ya no se adelantan hacia el
+    // ojo, que las sacaba por delante de las capas que las cubren y desde los dos lados.
     // Con el MODO EDITOR activo (4.1) el overlay del documento plegable se
     // suprime entero (creases, vértices, slider): la escena es la del editor
     // (`editor_ui::draw_editor` — papel del sketch, rejilla y trazos).
@@ -2142,11 +2348,8 @@ fn draw_overlay(
             } else {
                 crease_color(base, false, false)
             };
-            gizmos.line(
-                fold_model::toward_eye(positions[crease.v0], eye),
-                fold_model::toward_eye(positions[crease.v1], eye),
-                color,
-            );
+            let (a, b) = view.pattern_lines.segment(k, crease.v0, crease.v1, &positions);
+            crease_line(&mut pattern, crease.assignment, a, b, color);
         }
         return;
     }
@@ -2163,11 +2366,8 @@ fn draw_overlay(
         let hovered = selection.0.hovered() == Some(target);
         let selected = selection.0.is_selected(target);
         let color = crease_color(base, hovered, selected);
-        gizmos.line(
-            fold_model::toward_eye(positions[crease.v0], eye),
-            fold_model::toward_eye(positions[crease.v1], eye),
-            color,
-        );
+        let (a, b) = model.0.pattern_lines.segment(i, crease.v0, crease.v1, &positions);
+        crease_line(&mut pattern, crease.assignment, a, b, color);
     }
     for (i, p) in positions.iter().enumerate() {
         let target = PickTarget::Vertex(i);
@@ -2219,7 +2419,10 @@ fn draw_overlay(
     // el engine mantenga la advertencia (el frenado ya viene aplicado del
     // engine; esto solo lo visualiza). Contorno + diagonales al centroide,
     // distinguible desde cualquier ángulo.
-    if let Some((face_a, face_b)) = highlight.0.highlighted() {
+    // Es rojo de colisión: por defecto NO se pinta (decisión: ningún rojo de traspaso o contacto
+    // salvo la marca de diagnóstico «Marcar traspaso», desactivada de serie).
+    let highlighted = highlight.0.highlighted().filter(|_| figure.mark_penetration);
+    if let Some((face_a, face_b)) = highlighted {
         let red = Color::srgb(1.0, 0.1, 0.1);
         for face in [face_a, face_b] {
             let Some(f) = model.0.cp.faces.get(face) else {
@@ -2481,13 +2684,7 @@ mod built_invalidation_tests {
             Material::default(),
         )
         .expect("el Miura monta sesión");
-        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView {
-            session,
-            cp,
-            distortion_checked: false,
-            refinement_tried: false,
-            refining_last_frame: None,
-        });
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView::new(session, cp));
     }
 
     fn physics_is_off(world: &World) -> bool {
@@ -2537,5 +2734,187 @@ mod built_invalidation_tests {
         world.run_system_once(select_predefined_shape).unwrap();
         world.run_system_once(cycle_candidates).unwrap();
         assert!(!physics_is_off(&world));
+    }
+}
+
+/// La barra con la PISTA al mando: la reproducción, la rueda y el teclado mueven la barra de la
+/// pista y no el modelo rígido, y el plegado de siempre no escribe la malla del papel.
+#[cfg(test)]
+mod track_routing_tests {
+    use super::*;
+    use crate::final_figure::FinalFigureRes;
+    use crate::fold_model::MIURA_3X3_JSON;
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
+
+    fn world(drives: bool, bar: f64) -> World {
+        let mut world = World::new();
+        let model = FoldModel::from_json(MIURA_3X3_JSON).expect("el fixture debe resolver");
+        world.insert_resource(HistoryRes(History::new(model.snapshot(), DEFAULT_CAPACITY)));
+        world.insert_resource(FoldModelRes(model));
+        world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.insert_resource(ButtonInput::<MouseButton>::default());
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.init_resource::<GestureRes>();
+        world.insert_resource(PresetRes(InputPreset::default()));
+        world.init_resource::<FoldAnimationRes>();
+        world.init_resource::<PhysicsSessionRes>();
+        world.insert_resource(Time::<()>::default());
+        world.insert_resource(AccumulatedMouseScroll::default());
+        let mut figure = FinalFigureRes::default();
+        figure.drives = drives;
+        figure.bar = bar;
+        world.insert_resource(figure);
+        world
+    }
+
+    fn bar(world: &World) -> f64 {
+        world.resource::<FinalFigureRes>().bar
+    }
+
+    fn rigid_fraction(world: &World) -> f64 {
+        world.resource::<FoldModelRes>().0.fraction()
+    }
+
+    /// GARANTIZA: reproduciendo, la animación mueve la BARRA (y deja el modelo rígido quieto)
+    /// cuando la pista manda; sin pista mueve el modelo de siempre.
+    #[test]
+    fn playback_moves_the_bar_when_the_track_drives_and_the_model_otherwise() {
+        for drives in [true, false] {
+            let mut w = world(drives, 0.2);
+            {
+                let mut anim = w.resource_mut::<FoldAnimationRes>();
+                anim.0.seek(0.2);
+                anim.0.play();
+            }
+            w.resource_mut::<Time<()>>().advance_by(std::time::Duration::from_millis(500));
+            w.run_system_once(animate_fold).unwrap();
+            if drives {
+                assert!((bar(&w) - 0.4).abs() < 1e-9, "la barra avanza: {}", bar(&w));
+                assert_eq!(rigid_fraction(&w), 0.0, "el rigido no se toca");
+            } else {
+                assert!(rigid_fraction(&w) > 0.0, "el rigido avanza");
+                assert_eq!(bar(&w), 0.2, "la barra no se toca");
+            }
+        }
+    }
+
+    /// GARANTIZA: Espacio reproduce la barra DESDE DONDE ESTÉ (aunque la movieran a mano).
+    #[test]
+    fn space_plays_the_bar_from_where_it_is() {
+        let mut w = world(true, 0.6);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Space);
+        w.run_system_once(fold_animation_input).unwrap();
+        let anim = &w.resource::<FoldAnimationRes>().0;
+        assert!(anim.is_playing());
+        assert_eq!(anim.position(), 0.6);
+    }
+
+    /// GARANTIZA: la rueda mueve la barra de forma continua, pausa la reproducción y no toca el
+    /// modelo rígido; Ctrl+rueda no la mueve (es zoom).
+    #[test]
+    fn the_wheel_moves_the_bar_continuously_and_pauses_playback() {
+        let mut w = world(true, 0.2);
+        w.resource_mut::<FoldAnimationRes>().0.play();
+        w.insert_resource(AccumulatedMouseScroll {
+            unit: MouseScrollUnit::Line,
+            delta: Vec2::new(0.0, 2.0),
+        });
+        w.run_system_once(fold_scroll).unwrap();
+        let expected = 0.2 + 2.0 * crate::track_view::SCROLL_PER_LINE;
+        assert!((bar(&w) - expected).abs() < 1e-9, "{}", bar(&w));
+        assert!(!w.resource::<FoldAnimationRes>().0.is_playing(), "el control manual pausa");
+        assert_eq!(rigid_fraction(&w), 0.0);
+        w.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        let before = bar(&w);
+        w.run_system_once(fold_scroll).unwrap();
+        assert_eq!(bar(&w), before, "Ctrl+rueda es zoom");
+    }
+
+    /// GARANTIZA: con la pista al mando el plegado rígido NO escribe la malla del papel (la
+    /// pisaría); en cuanto la suelta, vuelve a escribirla.
+    #[test]
+    fn the_rigid_fold_does_not_write_the_paper_mesh_while_the_track_drives() {
+        for drives in [true, false] {
+            let mut w = world(drives, 0.0);
+            let mut meshes = Assets::<Mesh>::default();
+            let handle = meshes.add(Mesh::new(
+                bevy::mesh::PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::default(),
+            ));
+            w.insert_resource(meshes);
+            w.insert_resource(PaperMesh(handle.clone()));
+            w.run_system_once(sync_paper_mesh).unwrap();
+            let written = w.resource::<Assets<Mesh>>().get(&handle).unwrap().count_vertices() > 0;
+            assert_eq!(written, !drives, "drives = {drives}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests_inference_endpoint {
+    use super::{inference_endpoint, DEV_INFERENCE_ENDPOINT, WEB_INFERENCE_ENDPOINT};
+
+    /// Spec «variable definida»: gana en cualquier perfil y plataforma.
+    #[test]
+    fn variable_definida_gana_en_cualquier_perfil() {
+        for dev in [false, true] {
+            for wasm in [false, true] {
+                assert_eq!(
+                    inference_endpoint(Some("https://ia.example/infer"), dev, wasm),
+                    Some("https://ia.example/infer")
+                );
+            }
+        }
+    }
+
+    /// Spec «debug sin variable»: se conserva el valor de desarrollo.
+    #[test]
+    fn debug_sin_variable_conserva_el_valor_de_desarrollo() {
+        assert_eq!(inference_endpoint(None, true, false), Some(DEV_INFERENCE_ENDPOINT));
+        assert_eq!(DEV_INFERENCE_ENDPOINT, "http://127.0.0.1:8080/infer");
+    }
+
+    /// Spec «release sin variable»: la IA no está disponible.
+    #[test]
+    fn release_nativo_sin_variable_no_tiene_ia() {
+        assert_eq!(inference_endpoint(None, false, false), None);
+    }
+
+    /// Una variable vacía o solo espacios cuenta como no definida.
+    #[test]
+    fn variable_vacia_o_con_espacios_cuenta_como_no_definida() {
+        for vacia in [
+            "", "   ", "	
+",
+        ] {
+            assert_eq!(inference_endpoint(Some(vacia), false, false), None, "{vacia:?}");
+            assert_eq!(
+                inference_endpoint(Some(vacia), true, false),
+                Some(DEV_INFERENCE_ENDPOINT),
+                "{vacia:?}"
+            );
+        }
+        assert_eq!(
+            inference_endpoint(
+                Some(
+                    "  /infer 
+"
+                ),
+                false,
+                false
+            ),
+            Some("/infer"),
+            "se recortan los espacios"
+        );
+    }
+
+    /// Spec «la web no cambia»: en wasm, sin variable y sin debug, es `/infer`
+    /// mismo-origen (nunca `None`: la web no se queda sin IA).
+    #[test]
+    fn la_web_sin_variable_usa_infer_mismo_origen() {
+        assert_eq!(WEB_INFERENCE_ENDPOINT, "/infer");
+        assert_eq!(inference_endpoint(None, false, true), Some(WEB_INFERENCE_ENDPOINT));
     }
 }

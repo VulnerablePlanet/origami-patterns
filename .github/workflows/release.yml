@@ -1,0 +1,217 @@
+# RELEASE: empaqueta los instaladores de escritorio y publica la Release (change `migracion-github`,
+# lote 2; sustituye a las etapas `package` y `release` de la antigua `.gitlab-ci.yml`).
+#
+# Dos disparadores y nada mas (lo vigilan guardas en `client/src/packaging_guards.rs`):
+# - el push de una etiqueta `vX.Y.Z`: comprueba la etiqueta, genera las licencias, empaqueta las
+#   dos plataformas y PUBLICA.
+# - `workflow_dispatch` SIN entradas: el ENSAYO. Empaqueta y deja los instaladores como artefactos.
+#   NUNCA publica: `check-tag` y `publish` exigen el push de una etiqueta, asi que un disparo manual
+#   no crea Release ni etiqueta, lo lance quien lo lance y sobre la rama o etiqueta que sea.
+#
+# Los permisos son de solo lectura; `contents: write` esta SOLO en `publish`, que no hace checkout
+# (no ejecuta codigo del repositorio con ese permiso). Toda accion va fijada por SHA.
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Un empaquetado a medias NO se cancela: un push nuevo de la misma etiqueta no debe dejar la
+# Release a medio subir.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  # La etiqueta debe ser EXACTAMENTE `v<version del workspace>`. Se compila SOLO `version.rs`
+  # (std puro) con `rustc --test`: es su test `la_etiqueta_de_ci_coincide` el que lee `CI_COMMIT_TAG`.
+  check-tag:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CI_COMMIT_TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Compilar y ejecutar los tests de version.rs
+        run: |
+          rustc --edition 2021 --test client/src/update_check/version.rs -o "$RUNNER_TEMP/version-tests"
+          "$RUNNER_TEMP/version-tests"
+
+  # `THIRD_PARTY_LICENSES.html` no se versiona: se genera aqui contra la lista de licencias
+  # aceptadas de `about.toml`. Una licencia fuera de la lista hace fallar `cargo about generate`.
+  licenses:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Cache de cargo-about
+        id: cache-about
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-about
+          key: cargo-about-0.8.4-${{ runner.os }}
+      - name: Instalar cargo-about
+        if: steps.cache-about.outputs.cache-hit != 'true'
+        run: cargo install cargo-about --locked --version 0.8.4
+      - name: Generar las licencias
+        run: |
+          mkdir -p packaging/generated
+          cargo about generate --manifest-path client/Cargo.toml -c packaging/about/about.toml packaging/about/about.hbs -o packaging/generated/THIRD_PARTY_LICENSES.html
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: licenses
+          path: packaging/generated/
+          retention-days: 7
+          if-no-files-found: error
+
+  # Instalador `.exe` (NSIS). PowerShell 5.1: sus errores en stderr no deben abortar el paso, por
+  # eso cada paso fija `$ErrorActionPreference = "Continue"`; GitHub termina el paso con el codigo
+  # de salida del ULTIMO comando nativo, asi que cada paso lleva uno solo al final.
+  package-windows:
+    needs: [check-tag, licenses]
+    if: ${{ !cancelled() && needs.licenses.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.check-tag.result) }}
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: packaging/generated
+      - name: Toolchain de rust-toolchain.toml
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          rustup toolchain install
+      - name: Cache de cargo-packager
+        id: cache-packager
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-packager.exe
+          key: cargo-packager-0.11.8-${{ runner.os }}
+      - name: Instalar cargo-packager
+        if: steps.cache-packager.outputs.cache-hit != 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          cargo install cargo-packager --locked --version 0.11.8
+      - name: Compilar el cliente
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          cargo build --release -p client --locked
+      - name: Empaquetar el instalador
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Continue"
+          cargo packager --release --formats nsis -p client
+      - name: Sumas SHA-256
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/upload.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-windows
+          path: dist-release/
+          retention-days: 7
+          if-no-files-found: error
+
+  # `.deb` y AppImage. Corren en un CONTENEDOR `ubuntu:22.04` sobre el runner de 24.04: el binario
+  # se enlaza contra glibc 2.35 y arranca en cualquier distribucion igual o mas nueva. NUNCA
+  # `runs-on: ubuntu-22.04` (esa imagen se retira). `git` se instala ANTES de `actions/checkout`:
+  # con git hace un clon real; sin el, cae a la descarga del archivo por la API.
+  package-linux:
+    needs: [check-tag, licenses]
+    if: ${{ !cancelled() && needs.licenses.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.check-tag.result) }}
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 120
+    env:
+      DEBIAN_FRONTEND: noninteractive
+      RUSTUP_TOOLCHAIN: "1.97.1"
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Dependencias de sistema (incluido git)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config libwayland-dev file
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: licenses
+          path: packaging/generated
+      - name: Instalar rustup y la toolchain del repo
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+          echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain 1.97.1 --profile minimal --no-modify-path
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Cache de cargo-packager
+        id: cache-packager
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cargo/bin/cargo-packager
+          key: cargo-packager-0.11.8-${{ runner.os }}
+      - name: Instalar cargo-packager
+        if: steps.cache-packager.outputs.cache-hit != 'true'
+        run: cargo install cargo-packager --locked --version 0.11.8
+      - name: Espacio en disco (antes)
+        run: df -h /
+      - name: Compilar el cliente
+        run: cargo build --release -p client --locked
+      - name: Empaquetar .deb y AppImage
+        run: cargo packager --release --formats deb,appimage -p client
+      - name: Sumas SHA-256
+        run: bash packaging/ci/upload.sh
+      - name: Medidas
+        if: always()
+        run: |
+          df -h /
+          du -sh target
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-linux
+          path: dist-release/
+          retention-days: 7
+          if-no-files-found: error
+
+  # UNICO job con permiso de escritura y SIN checkout. La Release se crea como BORRADOR, se suben
+  # todos los assets y SOLO entonces se publica: `releases/latest` nunca ve una Release a medias, y
+  # si algo falla antes de `edit` queda en borrador. Es idempotente: `rerun --failed` no duplica.
+  publish:
+    needs: [check-tag, licenses, package-windows, package-linux]
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist-release
+          merge-multiple: true
+      - name: Publicar la Release
+        run: |
+          set -eu
+          cat dist-release/*.sha256 > dist-release/SHA256SUMS
+          printf '%s\n' "Instaladores de escritorio de Origami Patterns $TAG para Windows (.exe) y Linux (.deb y AppImage)." "" "Sin firma de codigo: Windows SmartScreen avisara al ejecutar el instalador. Comprueba la descarga con su archivo .sha256 o con SHA256SUMS." > notes.md
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --draft --verify-tag --title "Origami Patterns $TAG" --notes-file notes.md
+          gh release upload "$TAG" dist-release/* --clobber
+          gh release edit "$TAG" --draft=false --latest

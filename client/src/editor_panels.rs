@@ -177,6 +177,18 @@ pub fn editor_panels(
         });
         color_legend(ui);
 
+        // Montes y valles: calcular la asignación (para los patrones que solo traen la
+        // estructura, como los PDF de Lang). El cálculo corre en `drive_mv_assign`.
+        ui.add_space(6.0);
+        ui.separator();
+        crate::mv_assign_ui::mv_assign_panel(
+            ui,
+            &mut panels.mv,
+            &document.0,
+            selection.0.len(),
+            &mut focus.0,
+        );
+
         // Axiomas de Huzita-Justin (6.6): visible solo con la herramienta
         // activa. Cambiar de axioma reinicia los picks; el estado y la
         // geometría son PUROS (editor_core::axiom_tool).

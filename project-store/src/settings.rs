@@ -24,11 +24,28 @@ pub struct AppSettings {
     /// Carpeta de proyectos elegida por el usuario; `None` = la de por defecto.
     #[serde(default)]
     pub projects_dir: Option<PathBuf>,
+    /// «Avisar de versiones nuevas» (solo escritorio). Un `config.json` anterior al aviso no
+    /// tiene el campo y cuenta como ACTIVO.
+    #[serde(default = "yes")]
+    pub check_updates: bool,
+    /// La etiqueta de la Release que el usuario pidio no volver a avisar (`v0.2.0`). Una mas
+    /// nueva vuelve a avisar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dismissed_update: Option<String>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        AppSettings { schema: SETTINGS_SCHEMA, projects_dir: None }
+        AppSettings {
+            schema: SETTINGS_SCHEMA,
+            projects_dir: None,
+            check_updates: true,
+            dismissed_update: None,
+        }
     }
 }
 
@@ -165,6 +182,7 @@ mod tests {
         let s = AppSettings {
             schema: SETTINGS_SCHEMA,
             projects_dir: Some(PathBuf::from("D:\\Mis documentos\\Origami Patterns")),
+            ..Default::default()
         };
         run(save_settings(&v, &s)).unwrap();
         let l = run(load_settings(&v));
@@ -204,6 +222,47 @@ mod tests {
         let l = run(load_settings(&v));
         assert_eq!(l.settings.projects_dir, Some(PathBuf::from("C:\\x")));
         assert_eq!(l.warning, None);
+    }
+
+    /// Un `config.json` escrito ANTES del aviso de actualizacion no tiene los campos nuevos: carga
+    /// sin aviso y el ajuste vale activo (spec update-notice, «config antigua»).
+    #[test]
+    fn config_antiguo_sin_check_updates_vale_activo() {
+        let v = MemVfs::new();
+        v.put(&cfg_path(), br#"{"schema":1,"projects_dir":"C:\\x"}"#);
+        let l = run(load_settings(&v));
+        assert_eq!(l.warning, None);
+        assert!(l.settings.check_updates, "por defecto el aviso esta activo");
+        assert_eq!(l.settings.dismissed_update, None);
+        assert_eq!(l.settings.projects_dir, Some(PathBuf::from("C:\\x")));
+    }
+
+    #[test]
+    fn el_ajuste_de_avisos_y_la_version_descartada_hacen_ida_y_vuelta() {
+        let v = MemVfs::new();
+        let s = AppSettings {
+            check_updates: false,
+            dismissed_update: Some("v0.2.0".to_string()),
+            ..Default::default()
+        };
+        run(save_settings(&v, &s)).unwrap();
+        assert_eq!(run(load_settings(&v)).settings, s);
+    }
+
+    #[test]
+    fn sin_version_descartada_el_campo_no_se_escribe() {
+        let json: serde_json::Value =
+            serde_json::from_str(&AppSettings::default().to_json()).unwrap();
+        assert_eq!(json["check_updates"], true);
+        assert!(json.get("dismissed_update").is_none(), "{json}");
+    }
+
+    /// Los campos nuevos no suben el esquema: un binario viejo lee el archivo nuevo (serde ignora
+    /// lo que no conoce) y uno nuevo lee el viejo.
+    #[test]
+    fn el_esquema_sigue_en_1() {
+        assert_eq!(SETTINGS_SCHEMA, 1);
+        assert_eq!(AppSettings::default().schema, 1);
     }
 
     #[test]

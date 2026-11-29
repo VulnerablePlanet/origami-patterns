@@ -134,6 +134,12 @@ impl FoldAnimation {
         self.direction = self.direction.reversed();
     }
 
+    /// Salta a `position` (acotada a `[0, 1]`) sin tocar `playing` ni la dirección: la
+    /// reproducción CONTINÚA desde donde está la barra aunque la hayan movido a mano.
+    pub fn seek(&mut self, position: f64) {
+        self.position = position.clamp(0.0, 1.0);
+    }
+
     /// Vuelve al origen de la trayectoria (posición 0.0, plano). No cambia
     /// `playing` ni `direction`: reiniciar no implica ni reproducir ni
     /// cambiar de sentido.
@@ -310,5 +316,22 @@ mod tests {
             prev = cur;
         }
         assert_eq!(anim.tick(1000.0), 0.0);
+    }
+
+    /// GARANTIZA: `seek` salta a la posición (acotada) sin cambiar si reproduce ni la dirección, y
+    /// la reproducción sigue desde ahí.
+    #[test]
+    fn seek_jumps_without_touching_playback() {
+        let mut anim = FoldAnimation::new(1.0);
+        anim.play();
+        anim.seek(0.25);
+        assert_eq!(anim.position(), 0.25);
+        assert!(anim.is_playing(), "sigue reproduciendo");
+        assert!((anim.tick(0.5) - 0.75).abs() < 1e-12, "continua desde donde se salto");
+        anim.seek(7.0);
+        assert_eq!(anim.position(), 1.0, "acotada");
+        anim.seek(-3.0);
+        assert_eq!(anim.position(), 0.0);
+        assert_eq!(anim.direction(), Direction::Forward);
     }
 }
