@@ -210,3 +210,31 @@ gitleaks v8.30.1 en Docker (`git /repo --log-opts=--all --redact`, `.git` compar
 |---|---|---|---|
 | 46210736103 | feat/corte-github | success | `Mirror GitLab`, 12 s; primera ejecucion real del espejo |
 | 46210786749 | PR #1 (`feat/corte-github`, cabeza previa a este commit de docs) | success 9/9 | `ci.yml`: los 9 jobs verdes a la primera, sin reintentos |
+
+## Cierre del lote 4 (2026-11-29)
+
+Estado: lote 4 COMPLETO salvo 4.12 (dependabot, opcional, decisión del usuario). Rama `docs/cierre-lote-4`, solo documentación; no se tocó código Rust ni workflows.
+
+| Tarea | Estado | Evidencia |
+|---|---|---|
+| 0.3 | `[-]` ya no aplica | repo público, Actions gratis |
+| 2.10 | hecha | `main` con workflows (PR #2, `eba3062`), `default_branch` = `main` |
+| 4.6 | hecha | PR #1 mergeado (`614a26a`) |
+| 4.7 | hecha (opción A) | CI/CD off, `main`/`staging` protegidas para Maintainers, descripción, no archivado |
+| 4.8 | hecha | 3 runners borrados, 0 en la API; contenedor parado |
+| 4.9 | hecha (opción A) | espejo en 12 s con el mismo SHA (runs `46213478458`, `46226617159`); 0 `refs/pull/*` |
+| 4.10 | hecha | ruleset «main y staging» activo sin bypass + ajustes de Actions |
+| 4.13 | hecha | público, `main`, secret scanning y push protection |
+| 4.14 | hecha | checklist verificada abajo |
+
+Decisión del usuario, opción A: `GITLAB_MIRROR_TOKEN` es un token PERSONAL de GitLab (`write_repository`, caduca 2027-01-31) porque los de proyecto/grupo exigen Premium. El espejo empuja como el usuario (Maintainer): proteger ramas no distingue espejo de push humano, así que se elimina el escenario «push humano rechazado». Spec `repo-hosting` y D-espejo reescritos; nuevo requisito de renovar el token antes de 2027-01-31 (el espejo falla en rojo al caducar). Alternativa B (deploy key SSH de escritura) descartada por ahora.
+
+### Checklist 4.14 (comprobada por el agente)
+
+- `main`: `origin` = `gitlab` = `eba3062bc723e8dea1ac2c1a8a4bc339954b6c88`. `staging`: ambos = `614a26a4700cba452ec81bfd43da7a925c63d517`.
+- `git ls-remote gitlab | grep -c refs/pull/` = 0; `git ls-remote origin | grep -c merge-requests` = 0. Matiz: GitLab conserva 14 `refs/merge-requests/*` propias (anteriores al corte); el espejo no las empuja.
+- `gh api repos/VulnerablePlanet/origami-patterns`: `visibility` `public`, `default_branch` `main`.
+- `gh api .../rulesets`: «main y staging», `enforcement: active`.
+- `gh run list --workflow "Mirror GitLab"`: últimas tres success; la más reciente `46226617159` sobre `eba3062`.
+
+Riesgos abiertos: caducidad del token (2027-01-31); el espejo no propaga borrados ni force-push (ver D-espejo); el ruleset trae `require_extra_approval_for_unattributed_changes` por defecto (se anota en el PR de cierre si afecta).
