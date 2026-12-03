@@ -1,17 +1,13 @@
-//! Cuando preguntar y cuando avisar (change `instalador-escritorio`, lote 7). Logica PURA.
+//! Cuando preguntar y cuando avisar (change `instalador-escritorio`, lote 7; ampliado en
+//! `actualizacion-automatica`, lote 1). Logica PURA.
 
-use super::feed::{FeedError, ReleaseInfo};
+use super::endpoints::is_allowed_notice_url;
+use super::feed::{FeedError, Manifest, PackageFormat};
+use super::install_kind::InstallKind;
 use super::version::{is_newer, Version};
 
 /// Variable de entorno para apagar la consulta sin tocar la configuracion.
 pub const OPT_OUT_ENV: &str = "ORIGAMI_NO_UPDATE_CHECK";
-
-/// Lo que se le dice al usuario.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LegacyNotice {
-    Nothing,
-    NewVersion(ReleaseInfo),
-}
 
 /// ¿Hay que hacer la consulta? Solo con el ajuste del usuario activo Y sin opt-out por entorno.
 /// Cualquier valor de `ORIGAMI_NO_UPDATE_CHECK` apaga la consulta salvo vacio, `0` o `false`.
@@ -22,29 +18,6 @@ pub fn should_check(enabled: bool, env_opt_out: Option<&str>) -> bool {
     });
     enabled && !opted_out
 }
-
-/// Decide el aviso. Un error de la consulta o de su lectura es SIEMPRE `Nothing` (el usuario no
-/// debe enterarse de un fallo de red); la version descartada no vuelve a avisar, una mas nueva si.
-pub fn decide_legacy(
-    local: Version,
-    fetched: Result<ReleaseInfo, FeedError>,
-    dismissed: Option<&str>,
-) -> LegacyNotice {
-    let Ok(release) = fetched else {
-        return LegacyNotice::Nothing;
-    };
-    let Some(remote) = Version::parse(&release.tag) else {
-        return LegacyNotice::Nothing;
-    };
-    if !is_newer(remote, local) || dismissed == Some(release.tag.as_str()) {
-        return LegacyNotice::Nothing;
-    }
-    LegacyNotice::NewVersion(release)
-}
-
-use super::endpoints::is_allowed_notice_url;
-use super::feed::{Manifest, PackageFormat};
-use super::install_kind::InstallKind;
 
 /// Lo que se le ofrece al usuario de una version nueva.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,16 +69,6 @@ pub fn decide(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update_check::feed::{FeedError, ReleaseInfo};
-    use crate::update_check::version::Version;
-
-    fn local() -> Version {
-        Version::parse("0.1.0").unwrap()
-    }
-
-    fn release(tag: &str) -> ReleaseInfo {
-        ReleaseInfo { tag: tag.to_string(), url: format!("https://example.test/releases/{tag}") }
-    }
 
     #[test]
     fn con_el_ajuste_activo_y_sin_variable_se_consulta() {
@@ -129,54 +92,6 @@ mod tests {
     fn una_variable_vacia_o_en_cero_no_cuenta_como_opt_out() {
         for off in ["", "  ", "0", "false", "FALSE"] {
             assert!(should_check(true, Some(off)), "ORIGAMI_NO_UPDATE_CHECK={off:?}");
-        }
-    }
-
-    #[test]
-    fn una_version_nueva_se_avisa_con_su_release() {
-        assert_eq!(
-            decide_legacy(local(), Ok(release("v0.2.0")), None),
-            LegacyNotice::NewVersion(release("v0.2.0"))
-        );
-    }
-
-    #[test]
-    fn la_misma_version_o_una_anterior_no_avisa() {
-        assert_eq!(decide_legacy(local(), Ok(release("v0.1.0")), None), LegacyNotice::Nothing);
-        assert_eq!(decide_legacy(local(), Ok(release("v0.0.9")), None), LegacyNotice::Nothing);
-    }
-
-    #[test]
-    fn una_etiqueta_que_no_es_version_no_avisa() {
-        assert_eq!(decide_legacy(local(), Ok(release("latest")), None), LegacyNotice::Nothing);
-    }
-
-    #[test]
-    fn la_version_descartada_no_vuelve_a_avisar() {
-        assert_eq!(
-            decide_legacy(local(), Ok(release("v0.2.0")), Some("v0.2.0")),
-            LegacyNotice::Nothing
-        );
-    }
-
-    #[test]
-    fn una_version_aun_mas_nueva_que_la_descartada_si_avisa() {
-        assert_eq!(
-            decide_legacy(local(), Ok(release("v0.3.0")), Some("v0.2.0")),
-            LegacyNotice::NewVersion(release("v0.3.0"))
-        );
-    }
-
-    #[test]
-    fn cualquier_error_es_silencio() {
-        for err in [
-            FeedError::Malformed("x".into()),
-            FeedError::MissingField("tag_name"),
-            FeedError::UnsafeUrl("http://x".into()),
-            FeedError::Draft,
-            FeedError::Prerelease,
-        ] {
-            assert_eq!(decide_legacy(local(), Err(err), None), LegacyNotice::Nothing);
         }
     }
 

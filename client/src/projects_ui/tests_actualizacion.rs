@@ -10,7 +10,12 @@ const URL: &str = "https://github.example/VulnerablePlanet/origami-patterns/rele
 
 fn con_aviso() -> (ProjectsScreenRes, StoreClientRes, u64) {
     let mut state = ProjectsScreenRes::default();
-    let id = state.toasts.push_update("Hay una versión nueva: v0.2.0.", TAG, URL);
+    let id = state.toasts.push_update(
+        "Hay una versión nueva: v0.2.0.",
+        TAG,
+        Some(URL.to_string()),
+        false,
+    );
     (state, client(), id)
 }
 

@@ -1102,7 +1102,8 @@ mod tests {
         let id = state.toasts.push_update(
             "Hay una versión nueva: v0.2.0.",
             "v0.2.0",
-            "https://github.example/releases/v0.2.0",
+            Some("https://github.example/releases/v0.2.0".to_string()),
+            false,
         );
         (state, id)
     }

@@ -1372,15 +1372,16 @@ impl ProjectsScreenRes {
     /// Un botón del aviso de actualización: consume el aviso y deja la petición para quien toca
     /// el sistema. Un aviso ya caducado, o de otra clase, no hace nada.
     fn press_update_toast(&mut self, toast: u64, dismiss: bool) {
-        let Some(crate::toasts::ToastAction::Update { tag, url }) = self.toasts.press_action(toast)
+        let Some(crate::toasts::ToastAction::Update { tag, page, .. }) =
+            self.toasts.press_action(toast)
         else {
             return;
         };
-        self.update_requests.push(if dismiss {
-            crate::toasts::UpdateRequest::Dismiss(tag)
-        } else {
-            crate::toasts::UpdateRequest::OpenRelease(url)
-        });
+        if dismiss {
+            self.update_requests.push(crate::toasts::UpdateRequest::Dismiss(tag));
+        } else if let Some(page) = page {
+            self.update_requests.push(crate::toasts::UpdateRequest::OpenRelease(page));
+        }
     }
 
     /// Las peticiones de los botones del aviso de actualización, una sola vez.

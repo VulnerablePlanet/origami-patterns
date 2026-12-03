@@ -1898,13 +1898,15 @@ fn mutacion_un_script_con_curl_o_sin_suma_rompe_la_guarda() {
     }
 }
 
-// --- Coherencia del repositorio con el feed de versiones (change `migracion-github`, 3.6) -----
+// --- Coherencia del repositorio en los manifiestos (change `migracion-github`, 3.6) ------------
 //
-// `RELEASE_REPO` de `update_check/driver.rs` es el UNICO sitio que nombra el repositorio en el
-// codigo; el `repository` de `Cargo.toml` (lo que ven `cargo` y el `.deb`) y el `homepage` del
-// packager se derivan de el. Un cambio de repo que toque solo uno de los tres lo atrapa esto.
+// El `repository` del `Cargo.toml` raiz (lo que ven `cargo` y el `.deb`) es el UNICO sitio que
+// nombra el repositorio; el `homepage` del packager debe ser ese mismo valor. Desde el change
+// `actualizacion-automatica` el binario ya NO nombra el repositorio (antes lo hacia
+// `RELEASE_REPO` en `update_check/driver.rs`: la regla de enlaces es generica y el feed vive en
+// Pages), asi que la coherencia se comprueba entre los dos manifiestos. Un cambio de repo que
+// toque solo uno de los dos lo atrapa esto.
 
-const DRIVER_RS: &str = "client/src/update_check/driver.rs";
 const GITHUB: &str = "https://github.com/";
 
 /// Valor entre comillas de la primera linea que empieza por `clave = "..."`.
@@ -1917,28 +1919,24 @@ fn valor_de(texto: &str, clave: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `owner/repo` de `pub const RELEASE_REPO: &str = "owner/repo";`.
-fn release_repo(driver: &str) -> Result<String, String> {
-    driver
-        .lines()
-        .find(|l| l.trim_start().starts_with("pub const RELEASE_REPO"))
-        .and_then(|l| l.split('"').nth(1))
-        .map(str::to_string)
-        .ok_or_else(|| "driver.rs no declara `pub const RELEASE_REPO: &str = \"...\"`".to_string())
-}
-
-/// El `repository` del `[workspace.package]` raiz es `https://github.com/` + `RELEASE_REPO`.
-fn repositorio_coherente(cargo_raiz: &str, driver: &str) -> Result<(), String> {
-    let esperado = format!("{GITHUB}{}", release_repo(driver)?);
-    match valor_de(cargo_raiz, "repository") {
-        Some(v) if v == esperado => Ok(()),
-        otro => Err(format!("`repository` de Cargo.toml es {otro:?}; deberia ser {esperado:?}")),
+/// El `repository` del `[workspace.package]` raiz: `https://github.com/<owner>/<repo>`.
+fn repositorio_de_github(cargo_raiz: &str) -> Result<String, String> {
+    let repo = valor_de(cargo_raiz, "repository").ok_or("Cargo.toml no declara `repository`")?;
+    let resto = repo.strip_prefix(GITHUB).ok_or_else(|| {
+        format!("`repository` de Cargo.toml es {repo:?}; deberia ser de {GITHUB}")
+    })?;
+    let segmentos: Vec<&str> = resto.split('/').collect();
+    if segmentos.len() != 2 || segmentos.iter().any(|s| s.is_empty()) {
+        return Err(format!(
+            "`repository` de Cargo.toml debe ser {GITHUB}<owner>/<repo>: {repo:?}"
+        ));
     }
+    Ok(repo)
 }
 
-/// El `homepage` de `[package.metadata.packager]` de `client/Cargo.toml` es esa misma URL.
-fn homepage_coherente(cargo_cliente: &str, driver: &str) -> Result<(), String> {
-    let esperado = format!("{GITHUB}{}", release_repo(driver)?);
+/// El `homepage` de `[package.metadata.packager]` de `client/Cargo.toml` es ese mismo valor.
+fn homepage_coherente(cargo_cliente: &str, cargo_raiz: &str) -> Result<(), String> {
+    let esperado = repositorio_de_github(cargo_raiz)?;
     let seccion = cargo_cliente
         .split("\n[")
         .find(|s| s.starts_with("package.metadata.packager]"))
@@ -1950,45 +1948,48 @@ fn homepage_coherente(cargo_cliente: &str, driver: &str) -> Result<(), String> {
 }
 
 #[test]
-fn el_repository_de_cargo_toml_sale_de_release_repo() {
-    if let Err(e) = repositorio_coherente(&read("Cargo.toml"), &read(DRIVER_RS)) {
+fn el_repository_de_cargo_toml_es_el_de_github() {
+    if let Err(e) = repositorio_de_github(&read("Cargo.toml")) {
         panic!("{e}");
     }
 }
 
 #[test]
-fn el_homepage_del_packager_sale_de_release_repo() {
-    if let Err(e) = homepage_coherente(&read("client/Cargo.toml"), &read(DRIVER_RS)) {
+fn el_homepage_del_packager_es_el_repository() {
+    if let Err(e) = homepage_coherente(&read("client/Cargo.toml"), &read("Cargo.toml")) {
         panic!("{e}");
     }
 }
 
 #[test]
-fn mutacion_cambiar_uno_de_los_tres_sitios_rompe_la_coherencia() {
-    let (raiz, cliente, driver) = (read("Cargo.toml"), read("client/Cargo.toml"), read(DRIVER_RS));
+fn mutacion_cambiar_uno_de_los_dos_sitios_rompe_la_coherencia() {
+    let (raiz, cliente) = (read("Cargo.toml"), read("client/Cargo.toml"));
     // Parten de copias que la guarda ya acepta: si no, la mutacion no probaria nada.
-    repositorio_coherente(&raiz, &driver).unwrap_or_else(|e| panic!("{e}"));
-    homepage_coherente(&cliente, &driver).unwrap_or_else(|e| panic!("{e}"));
-    let repo = release_repo(&driver).unwrap();
-    // 1. otro `repository` (incluido el de GitLab de antes).
-    let gitlab =
-        raiz.replace(&format!("{GITHUB}{repo}"), "https://gitlab.com/recyclators/origami-patterns");
-    assert!(repositorio_coherente(&gitlab, &driver).is_err());
+    homepage_coherente(&cliente, &raiz).unwrap_or_else(|e| panic!("{e}"));
+    let repo = repositorio_de_github(&raiz).unwrap();
+    // 1. otro `repository` (incluido el de GitLab de antes): el `homepage` ya no coincide.
+    let gitlab = raiz.replace(&repo, "https://gitlab.com/recyclators/origami-patterns");
+    assert!(repositorio_de_github(&gitlab).is_err());
+    assert!(homepage_coherente(&cliente, &gitlab).is_err());
     // 2. otro `homepage`.
-    let otro_home = cliente.replace(&format!("{GITHUB}{repo}"), "https://github.com/otro/repo");
-    assert!(homepage_coherente(&otro_home, &driver).is_err());
-    // 3. el repo del codigo cambia y los manifiestos no.
-    let otro_repo = driver.replace(&repo, "otro/repo");
-    assert!(repositorio_coherente(&raiz, &otro_repo).is_err());
+    let otro_home = cliente.replace(&repo, "https://github.com/otro/repo");
+    assert!(homepage_coherente(&otro_home, &raiz).is_err());
+    // 3. el `repository` cambia a otro repo de GitHub y el `homepage` no.
+    let otro_repo = raiz.replace(&repo, "https://github.com/otro/repo");
+    assert!(repositorio_de_github(&otro_repo).is_ok());
     assert!(homepage_coherente(&cliente, &otro_repo).is_err());
-    // 4. falta la clave, o falta la constante.
-    assert!(repositorio_coherente("[workspace.package]\n", &driver).is_err());
-    assert!(homepage_coherente("[package.metadata.packager]\nname = \"x\"\n", &driver).is_err());
-    assert!(repositorio_coherente(&raiz, "const X: u8 = 1;").is_err());
+    // 4. falta la clave, o el `repository` no es `<owner>/<repo>`.
+    assert!(repositorio_de_github("[workspace.package]\n").is_err());
+    assert!(homepage_coherente("[package.metadata.packager]\nname = \"x\"\n", &raiz).is_err());
+    for malo in
+        ["https://github.com/solo-owner", "https://github.com/a/b/c", "https://github.com//b"]
+    {
+        let r = format!("repository = \"{malo}\"\n");
+        assert!(repositorio_de_github(&r).is_err(), "{malo}");
+    }
     // 5. un `homepage` fuera de la seccion del packager no cuenta.
-    let fuera =
-        format!("homepage = \"{GITHUB}{repo}\"\n[package.metadata.packager]\nname = \"x\"\n");
-    assert!(homepage_coherente(&fuera, &driver).is_err());
+    let fuera = format!("homepage = \"{repo}\"\n[package.metadata.packager]\nname = \"x\"\n");
+    assert!(homepage_coherente(&fuera, &raiz).is_err());
 }
 
 // ---------------------------------------------------------------------------------------------

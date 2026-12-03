@@ -26,9 +26,10 @@ pub const NO_EXPIRY: f32 = f32::INFINITY;
 pub enum ToastAction {
     /// Sacar el proyecto de la papelera.
     Undo(ProjectId),
-    /// Hay una versión nueva: abrir su Release o no avisar más de ella (etiqueta `v0.2.0` y
-    /// enlace `https://` de la Release).
-    Update { tag: String, url: String },
+    /// Hay una versión nueva: abrir su página o no avisar más de ella (etiqueta `v0.2.0`;
+    /// `page` ya validada con `is_allowed_notice_url`, o `None` y entonces sin «Ver la versión»;
+    /// `install` si se ofrece «Actualizar ahora»).
+    Update { tag: String, page: Option<String>, install: bool },
 }
 
 /// Lo que un botón del aviso de versión nueva pide a quien toca el sistema.
@@ -76,14 +77,15 @@ impl ToastsRes {
         &mut self,
         text: impl Into<String>,
         tag: impl Into<String>,
-        url: impl Into<String>,
+        page: Option<String>,
+        install: bool,
     ) -> u64 {
-        let (tag, url) = (tag.into(), url.into());
+        let tag = tag.into();
         let same = |t: &Toast| matches!(&t.action, Some(ToastAction::Update { tag: other, .. }) if *other == tag);
         if let Some(existing) = self.items.iter().find(|t| same(t)) {
             return existing.id;
         }
-        self.push(text.into(), Some(ToastAction::Update { tag, url }), NO_EXPIRY)
+        self.push(text.into(), Some(ToastAction::Update { tag, page, install }), NO_EXPIRY)
     }
 
     /// Retira los avisos de versión nueva (el usuario apagó los avisos). Los demás no se tocan.
@@ -218,13 +220,18 @@ mod tests {
     #[test]
     fn el_aviso_de_version_nueva_lleva_etiqueta_y_enlace_y_no_caduca_por_tiempo() {
         let mut t = ToastsRes::default();
-        let id =
-            t.push_update("Hay una versión nueva: v0.2.0.", "v0.2.0", "https://x.test/r/v0.2.0");
+        let id = t.push_update(
+            "Hay una versión nueva: v0.2.0.",
+            "v0.2.0",
+            Some("https://x.test/r/v0.2.0".to_string()),
+            false,
+        );
         assert_eq!(
             t.items()[0].action,
             Some(ToastAction::Update {
                 tag: "v0.2.0".to_string(),
-                url: "https://x.test/r/v0.2.0".to_string()
+                page: Some("https://x.test/r/v0.2.0".to_string()),
+                install: false
             })
         );
         t.tick(INFO_SECS + 1.0, &[]);
@@ -247,7 +254,7 @@ mod tests {
         let (a, _) = ids();
         let mut t = ToastsRes::default();
         t.push_undo("a", a);
-        t.push_update("x", "v0.2.0", "https://x.test/r");
+        t.push_update("x", "v0.2.0", Some("https://x.test/r".to_string()), false);
         t.push_info("Listo");
         t.remove_updates();
         assert_eq!(t.items().len(), 2);
@@ -257,7 +264,7 @@ mod tests {
     #[test]
     fn el_aviso_de_version_nueva_se_entrega_una_sola_vez() {
         let mut t = ToastsRes::default();
-        let id = t.push_update("x", "v0.2.0", "https://x.test/r");
+        let id = t.push_update("x", "v0.2.0", Some("https://x.test/r".to_string()), false);
         assert!(matches!(t.press_action(id), Some(ToastAction::Update { .. })));
         assert_eq!(t.press_action(id), None);
     }
@@ -265,8 +272,8 @@ mod tests {
     #[test]
     fn dos_avisos_de_la_misma_version_no_se_acumulan() {
         let mut t = ToastsRes::default();
-        t.push_update("x", "v0.2.0", "https://x.test/r");
-        t.push_update("x", "v0.2.0", "https://x.test/r");
+        t.push_update("x", "v0.2.0", Some("https://x.test/r".to_string()), false);
+        t.push_update("x", "v0.2.0", Some("https://x.test/r".to_string()), false);
         assert_eq!(t.items().len(), 1);
     }
 

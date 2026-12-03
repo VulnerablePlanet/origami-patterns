@@ -27,7 +27,8 @@ product-name = "Origami Patterns"
 identifier = "com.origamipatterns.editor"
 publisher = "Origami Patterns"
 # El packager NO lo toma de `repository`: sin esto el `.deb` no escribe `Homepage:`. Lo fija una
-# guarda de `packaging_guards.rs` a `https://github.com/` + `RELEASE_REPO` (update_check/driver.rs).
+# guarda de `packaging_guards.rs` al `repository` del `Cargo.toml` raiz (el binario ya no nombra el
+# repositorio: change `actualizacion-automatica`).
 homepage = "https://github.com/VulnerablePlanet/origami-patterns"
 description = "Editor de patrones de origami"
 # Segunda linea de `Description:` del `.deb`; sin ella el packager escribe ` (none)`.
