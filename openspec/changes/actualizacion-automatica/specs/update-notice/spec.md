@@ -10,7 +10,7 @@ La consulta MUST ser una única petición GET por arranque a `UPDATE_FEED_URL` (
 (Previously: la fuente era `api.github.com/repos/…/releases/latest` y se leían `tag_name`, `html_url`, `draft` y `prerelease`)
 
 #### Scenario: manifiesto válido
-- GIVEN `{"version":"0.2.0","notes":"…","pub_date":"2026-12-01T00:00:00Z","page":"https://vulnerableplanet.github.io/updates/origami-patterns/","platforms":{…}}`
+- GIVEN `{"version":"0.2.0","notes":"…","pub_date":"2026-12-01T00:00:00Z","page":"https://github.com/<owner>/<repo>/releases/tag/v0.2.0","platforms":{…}}`
 - WHEN se interpreta
 - THEN devuelve la versión `0.2.0` y el enlace `page`
 
@@ -113,15 +113,20 @@ El aviso MUST mostrar la versión nueva, y MUST ofrecer un enlace «Ver la versi
 
 ### Requirement: enlaces del aviso permitidos
 
-`is_allowed_notice_url` MUST aceptar solo URLs `https` con host EXACTO igual al de `UPDATE_FEED_URL` o a `github.com`, sin userinfo, sin puerto, sin `..` y sin `\`. No MUST contener el nombre del repositorio. [P]
+`is_allowed_notice_url` MUST aceptar solo `https://github.com/<seg>/<seg>/releases/tag/v<versión del manifiesto>`, con host EXACTO `github.com`, segmentos `<seg>` de `[A-Za-z0-9._-]`, sin userinfo, sin puerto, sin `..` y sin `\`. El binario MUST NOT contener el nombre del repositorio (la regla es genérica). [P]
 
-#### Scenario: enlace del sitio de Pages
-- GIVEN `https://vulnerableplanet.github.io/updates/origami-patterns/`
+#### Scenario: página de la Release de la versión
+- GIVEN `https://github.com/<owner>/<repo>/releases/tag/v0.2.0` y un manifiesto con `version` `0.2.0`
 - WHEN se valida
 - THEN es aceptado
 
+#### Scenario: etiqueta de otra versión o ruta distinta
+- GIVEN `…/releases/tag/v0.1.0` con un manifiesto `0.2.0`, o una ruta que no es `/releases/tag/v…`, o el sitio de Pages
+- WHEN se valida
+- THEN es rechazado
+
 #### Scenario: host disfrazado
-- GIVEN `https://vulnerableplanet.github.io.evil.example/…` o `https://vulnerableplanet.github.io@evil.example/…`
+- GIVEN `https://github.com.evil.example/…` o `https://github.com@evil.example/…`
 - WHEN se valida
 - THEN es rechazado
 

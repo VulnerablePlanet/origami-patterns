@@ -41,6 +41,11 @@ El manifiesto MUST tener formato compatible con cargo-packager: `version`, `note
 - WHEN el usuario pulsa «Actualizar ahora» o se evalúa el aviso
 - THEN no se ofrece el botón y no hay error visible en el aviso automático
 
+#### Scenario: formato incoherente con la instalación
+- GIVEN un manifiesto cuyo `format` de la plataforma no coincide con el tipo de instalación (p. ej. `appimage` en una instalación NSIS) o no es `nsis`/`appimage`
+- WHEN se evalúa el aviso
+- THEN no se ofrece «Actualizar ahora» y no hay error visible en el aviso automático
+
 #### Scenario: campos obligatorios ausentes
 - GIVEN un manifiesto sin `version`, o con `url` o `signature` no textuales
 - WHEN se interpreta
@@ -91,7 +96,7 @@ La app MUST detectar su tipo de instalación y ofrecer según él: NSIS (Windows
 
 ### Requirement: descarga con tope de tamaño y de tiempo
 
-La descarga MUST tener un tope de tamaño (por encima del mayor paquete esperado, ~32 MB medidos) y un tiempo máximo. Superar el tope MUST abortar la descarga y descartar lo recibido. [P]
+La descarga MUST tener un tope de tamaño (128 MiB, por encima del mayor paquete esperado, ~32 MB medidos) y tiempos máximos (conexión 10 s, cuerpo 15 min); la consulta del feed MUST tener su propio tope (64 KiB y 10 s). Superar un tope MUST abortar la descarga y descartar lo recibido. La descarga MUST mostrar progreso y MUST poder cancelarse. [P]
 
 #### Scenario: dentro del tope
 - GIVEN un paquete por debajo del tope
@@ -102,6 +107,11 @@ La descarga MUST tener un tope de tamaño (por encima del mayor paquete esperado
 - GIVEN un servidor que sirve un cuerpo mayor que el tope (o con `Content-Length` mayor)
 - WHEN se descarga
 - THEN se aborta, se descarta lo recibido y el usuario ve un error comprensible
+
+#### Scenario: cancelar
+- GIVEN una descarga en curso
+- WHEN el usuario pulsa «Cancelar»
+- THEN se aborta, se descarta lo recibido, no se prepara ni se aplica nada y la app sigue usable
 
 #### Scenario: tiempo agotado
 - GIVEN un servidor que no termina de responder
@@ -132,6 +142,11 @@ La URL inicial del feed (`UPDATE_FEED_URL`) MUST ser una constante única con `h
 - WHEN se procesa
 - THEN se rechaza
 
+#### Scenario: forma de `Location`
+- GIVEN una redirección cuyo `Location` es una URL absoluta `https` o una ruta absoluta (`/…`)
+- WHEN se procesa
+- THEN se sigue; cualquier otra forma (ruta relativa, esquema distinto, vacía) se rechaza
+
 #### Scenario: demasiados saltos
 - GIVEN una cadena de redirecciones mayor que el tope
 - WHEN se procesa
@@ -149,7 +164,7 @@ La URL inicial del feed (`UPDATE_FEED_URL`) MUST ser una constante única con `h
 
 ### Requirement: verificación minisign con dos claves
 
-Antes de usar un paquete, la app MUST verificar su firma minisign contra las claves públicas embebidas (principal y reserva); MUST valer una firma válida con CUALQUIERA de las dos. El comentario firmado MUST declarar una versión igual a la del manifiesto, y esa versión MUST ser mayor que la local. Un paquete sin verificar MUST NOT escribirse como instalable ni lanzarse. [P]
+Antes de usar un paquete, la app MUST verificar su firma minisign contra las claves públicas embebidas (principal y reserva); MUST valer una firma válida con CUALQUIERA de las dos. El comentario firmado MUST declarar una versión igual a la del manifiesto, y esa versión MUST ser mayor que la local. El paquete MUST verificarse ANTES de cerrar la app y MUST re-verificarse en disco justo antes de aplicarlo. Un paquete sin verificar MUST NOT escribirse como instalable ni lanzarse. [P]
 
 #### Scenario: firma válida con la clave principal
 - GIVEN un paquete firmado con la clave de prueba principal y versión firmada igual a la del manifiesto y mayor que la local
@@ -217,7 +232,17 @@ El instalador o el reemplazo MUST lanzarse solo tras la despedida de sesión (gu
 #### Scenario: sin lock huérfano
 - GIVEN una actualización completada desde un proyecto abierto
 - WHEN se inspecciona la carpeta del proyecto
-- THEN no queda ningún `.lock`
+- THEN no queda `lock.json` y el bloqueo del sistema está libre (`is_locked_elsewhere == false`); el archivo vacío `lock` persiste por diseño (`FileLocks::release`)
+
+#### Scenario: seguir editando
+- GIVEN la despedida de sesión en curso por «Actualizar ahora» con cambios sin guardar
+- WHEN el usuario elige «Seguir editando»
+- THEN no se sale ni se aplica nada
+
+#### Scenario: salir sin guardar
+- GIVEN la misma despedida
+- WHEN el usuario confirma «Salir sin guardar»
+- THEN se sale y se aplica la actualización (acción explícita del usuario)
 
 #### Scenario: la despedida falla
 - GIVEN que guardar o liberar el `.lock` falla
@@ -231,31 +256,41 @@ El instalador o el reemplazo MUST lanzarse solo tras la despedida de sesión (gu
 
 ### Requirement: instalación en NSIS
 
-En una instalación NSIS la app MUST lanzar el instalador verificado en modo pasivo y con relanzado (`/P /R`) y salir por `AppExit`. [P][M]
+En una instalación NSIS la app MUST lanzar el instalador verificado en modo pasivo, sin recrear el acceso directo del escritorio y con relanzado (`/P /NS /R`), tras salir por `AppExit` (el lanzamiento ocurre cuando `app.run()` ya volvió). Antes de salir MUST comprobar que no hay OTRA instancia de la app (el instalador pasivo las mata); si la hay, MUST NOT salir y MUST pedir cerrar las otras ventanas. [P][M]
 
 #### Scenario: lanzamiento
 - GIVEN un instalador verificado y la despedida completada
 - WHEN se aplica la actualización
-- THEN se lanza `setup.exe /P /R` y la app sale por `AppExit`
+- THEN la app sale por `AppExit` y después se lanza `setup.exe /P /NS /R`
+
+#### Scenario: otra instancia abierta
+- GIVEN otra instancia de la app en ejecución
+- WHEN el usuario pulsa «Actualizar ahora» y la verificación pasa
+- THEN la app no sale, el usuario ve «cierra las otras ventanas» y puede reintentar
 
 #### Scenario: fallo al lanzar
-- GIVEN que el sistema no puede lanzar el instalador
+- GIVEN que el sistema no puede lanzar el instalador (la app ya cerró, p. ej. un antivirus borró el `.exe`)
 - WHEN se aplica
-- THEN la app NO sale, la versión instalada queda intacta y el usuario ve un error con el enlace manual
+- THEN el paquete se había verificado ANTES de cerrar, se re-verifica en disco justo antes de lanzar, y si el lanzamiento falla se muestra un diálogo nativo con el enlace de descarga manual y la versión instalada queda intacta
 
-### Requirement: instalación en AppImage con vuelta atrás
+### Requirement: instalación en AppImage con cambio atómico
 
-En un AppImage la app MUST reemplazar su archivo conservando una copia de la versión actual y MUST restaurar la copia si el reemplazo falla a mitad. [P][M]
+En un AppImage la app MUST preparar el archivo nuevo como `.<nombre>.update.part` en la MISMA carpeta (mismo sistema de archivos), con el modo del original, sincronizado a disco y re-verificado, y MUST sustituir el original por `rename` atómico. El original MUST NOT tocarse antes de ese paso, de modo que no hay estado intermedio que restaurar. Se conserva el nombre del archivo. [P][M]
 
 #### Scenario: reemplazo correcto
 - GIVEN un AppImage nuevo verificado
 - WHEN se aplica
-- THEN el archivo en `APPIMAGE` es el nuevo, es ejecutable y la app se relanza tras `AppExit`
+- THEN el archivo en `APPIMAGE` es el nuevo, conserva el modo (ejecutable) y la app se relanza tras `AppExit`
 
-#### Scenario: fallo a mitad del reemplazo
-- GIVEN un fallo simulado después de mover la copia y antes de terminar de escribir
+#### Scenario: fallo antes del renombrado
+- GIVEN un fallo simulado al escribir o verificar el `.part`
 - WHEN se aplica
-- THEN el archivo original queda restaurado byte a byte y el usuario ve un error comprensible
+- THEN el AppImage actual queda intacto byte a byte, el `.part` se limpia y el usuario ve un error comprensible
+
+#### Scenario: restos de un intento anterior
+- GIVEN un `.part` huérfano de una ejecución anterior
+- WHEN arranca la app
+- THEN se elimina
 
 ### Requirement: los datos del usuario no se tocan
 
@@ -264,7 +299,7 @@ Actualizar o desinstalar MUST NEVER borrar proyectos, `config.json`, caché ni r
 #### Scenario: actualización NSIS sobre instalación existente
 - GIVEN proyectos, `config.json`, caché y registros con su hash
 - WHEN se actualiza desde una versión anterior
-- THEN los hashes son idénticos después y no quedan `.lock`
+- THEN los hashes son idénticos después, no queda `lock.json` y el bloqueo está libre (el archivo vacío `lock` persiste por diseño y su contenido vacío no cuenta)
 
 #### Scenario: desinstalación
 - GIVEN los mismos datos
@@ -273,7 +308,7 @@ Actualizar o desinstalar MUST NEVER borrar proyectos, `config.json`, caché ni r
 
 ### Requirement: errores visibles solo en la acción explícita
 
-Un fallo de red, de descarga, de firma o de instalación MUST mostrar al usuario un error comprensible SOLO cuando proviene de «Actualizar ahora»; en el aviso automático MUST ser silencio. En ambos casos la versión actual MUST seguir intacta y usable. [P]
+Un fallo de red, de descarga, de firma o de instalación MUST mostrar al usuario un error comprensible SOLO cuando proviene de «Actualizar ahora»; en el aviso automático MUST ser silencio. En ambos casos la versión instalada MUST seguir intacta. [P]
 
 #### Scenario: firma inválida en la acción explícita
 - GIVEN una firma que no verifica
@@ -292,7 +327,7 @@ Un fallo de red, de descarga, de firma o de instalación MUST mostrar al usuario
 
 ### Requirement: modo de depuración para el E2E
 
-SOLO las builds con `cfg(debug_assertions)` MAY leer por variable de entorno un feed y una clave pública de prueba para ensayar la actualización antes de `v0.1.0`. En una build de release ese código MUST NOT existir. [G]
+SOLO las builds con `cfg(debug_assertions)` MAY leer por variable de entorno (`ORIGAMI_UPDATE_TEST_FEED` y `ORIGAMI_UPDATE_TEST_PUBKEY`, ambas o ninguna) un feed y una clave pública de prueba para ensayar la actualización antes de `v0.1.0`; con ellas se usa ese feed, SOLO esa clave, y se admite `http` únicamente a loopback (`127.0.0.1`, `localhost`, `[::1]`). En una build de release ese código MUST NOT existir. [G]
 
 #### Scenario: build de depuración con variables
 - GIVEN una build de depuración con el feed y la clave de prueba definidos por entorno

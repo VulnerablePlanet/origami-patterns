@@ -85,7 +85,7 @@ toast: «Ver la versión» | «No avisar de esta» | «Actualizar ahora» (solo 
 «Actualizar ahora» ─> GET platforms[<os>-<arch>].url (tope de tamaño) ─> minisign con clave principal O reserva,
         y versión del comentario firmado == versión del manifiesto > versión local
         ─> escribir en temporal ─> despedida de sesión (guardar y liberar el .lock, ADR-0013)
-        ─> NSIS: lanzar `setup.exe /P /R` y AppExit  |  AppImage: reemplazo con copia y vuelta atrás, y AppExit (relanzar)
+        ─> NSIS: AppExit y después `setup.exe /P /NS /R`  |  AppImage: `.part` en la misma carpeta + `rename` atómico tras AppExit (relanzar)
 cualquier fallo ─> versión actual intacta + enlace manual
 ```
 
@@ -206,13 +206,13 @@ WASM: todo el módulo sigue en `cfg(not(target_arch = "wasm32"))`. El job `clien
 
 ## Criterios de éxito
 
-- [ ] `cargo test -p client update_check` verde con: parser de manifiesto (campos mínimos, extra ignorados, plataforma ausente, `https` obligatorio); política de redirecciones (salto a `http` rechazado, tope, host inicial distinto rechazado); firma con un par de PRUEBA versionado (válida, byte alterado, clave ajena, versión firmada ≠ manifiesto, clave de reserva aceptada); `install_kind`; AppImage con fallo a mitad que restaura la copia.
+- [ ] `cargo test -p client update_check` verde con: parser de manifiesto (campos mínimos, extra ignorados, plataforma ausente, `https` obligatorio); política de redirecciones (salto a `http` rechazado, tope, host inicial distinto rechazado); firma con un par de PRUEBA versionado (válida, byte alterado, clave ajena, versión firmada ≠ manifiesto, clave de reserva aceptada); `install_kind`; AppImage con fallo antes del renombrado que deja el original intacto.
 - [ ] `grep` del binario/código: 0 apariciones de `api.github.com` y de `RELEASE_REPO` en `client/src/update_check/` (fuera de tests).
 - [ ] `check_updates=false` u `ORIGAMI_NO_UPDATE_CHECK`: 0 peticiones (test existente sigue verde).
 - [ ] Ensayo de `release.yml`: `.exe`, `.deb`, AppImage, sus `.sig` y `latest.json` como artefactos; los `.sig` verifican con la pública efímera del job; 0 Releases, 0 etiquetas y 0 commits nuevos en el repo de Pages.
 - [ ] Guardas nuevas, cada una probada por mutación: secreto solo en `sign`/`publish-feed`; `sign` sin `cargo build`; `publish-feed` después de `publish`; públicas embebidas = `packaging/keys/*.pub`; `UPDATE_FEED_URL` con la forma fijada.
 - [ ] `v0.1.0`: `curl` a `UPDATE_FEED_URL` = 200 con `version` `0.1.0`; la app con versión menor muestra el aviso.
-- [ ] Manual Windows: actualización de una versión menor a la publicada con proyectos, `config.json`, caché y registros idénticos (hash) antes y después, y ningún `.lock` huérfano.
+- [ ] Manual Windows: actualización de una versión menor a la publicada con proyectos, `config.json`, caché y registros idénticos (hash) antes y después, y sin `lock.json` huérfano (el archivo vacío `lock` persiste por diseño).
 - [ ] `client-wasm-build` verde: nada del actualizador compila en wasm.
 
 ## Dependencias

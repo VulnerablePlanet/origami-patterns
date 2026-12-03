@@ -6,15 +6,20 @@
 
 ### Requirement: job de firma sin compilación
 
-`release.yml` MUST tener un job `sign` que solo corra con `push` de una etiqueta `vX.Y.Z`, con `environment` restringido por regla de despliegue a etiquetas `v*`. `sign` MUST NOT compilar (ni `cargo build`, `cargo run`, `cargo install` ni `build.rs` de terceros): solo descarga los paquetes, los firma con minisign con un comentario firmado que incluya `version` y `timestamp`, y genera `latest.json`. [G][CI]
+`release.yml` MUST tener 8 jobs, entre ellos `sign` y `sign-rehearsal`, que comparten `packaging/ci/sign.sh`. `sign` MUST correr solo con `push` de una etiqueta `vX.Y.Z`, con `environment` (`release-signing`) restringido por regla de despliegue a etiquetas `v*`. `sign-rehearsal` MUST correr solo con `workflow_dispatch`, sin `environment` y sin secretos. Ninguno MUST compilar (ni `cargo build`, `cargo run`, `cargo install` ni `build.rs` de terceros): solo descargan los paquetes, los firman con minisign con un comentario firmado `timestamp:N<TAB>file:NOMBRE<TAB>version:X.Y.Z` y generan `latest.json`. `sign.sh` MUST quitar `\r` al volcar el secreto a un archivo (minisign en Windows escribe CRLF), con permisos 600 y borrado al salir. [G][CI]
 
 #### Scenario: firma solo con etiqueta
 - GIVEN `release.yml`
 - WHEN se leen las condiciones de `sign`
 - THEN exige evento `push` de etiqueta y declara `environment` [G]
 
+#### Scenario: secreto con CRLF
+- GIVEN un secreto cuyo texto termina líneas en `\r\n`
+- WHEN `sign.sh` lo vuelca a un archivo
+- THEN el archivo no contiene `\r`, tiene permisos 600 y se borra al salir [T]
+
 #### Scenario: sin compilar
-- GIVEN el job `sign`
+- GIVEN los jobs `sign` y `sign-rehearsal`
 - WHEN se buscan `cargo build`, `cargo run`, `cargo install` o `cargo test`
 - THEN no aparece ninguno (la guarda falla si se añade uno; probada por mutación) [G]
 
@@ -30,7 +35,7 @@
 
 ### Requirement: secretos de firma acotados
 
-Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en el job `sign`, y la deploy key del repo de Pages (`PAGES_DEPLOY_KEY`) solo en `publish-feed`. Ningún job de paquete (`package-*`), `licenses`, `check-tag` ni `publish` MUST referenciarlos. [G]
+Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en el job `sign`, y la deploy key del repo de Pages (`PAGES_DEPLOY_KEY`) solo en `publish-feed`. Ningún job de paquete (`package-*`), `licenses`, `check-tag`, `sign-rehearsal` ni `publish` MUST referenciarlos. [G]
 
 #### Scenario: clave de firma en un solo job
 - GIVEN `release.yml`
@@ -49,12 +54,22 @@ Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en e
 
 ### Requirement: orden de publicación con el feed el último
 
-`sign` MUST depender de `package-windows` y `package-linux`; `publish` MUST depender de `sign`; `publish-feed` MUST depender de `publish` y MUST empujar `latest.json` al repo de Pages con un commit por versión. El feed MUST publicarse el ÚLTIMO, de modo que nunca apunte a activos inexistentes. Si `publish-feed` falla, la Release ya publicada MUST permanecer y el feed seguir en la versión anterior. [G][CI]
+`sign` y `sign-rehearsal` MUST depender de `package-windows` y `package-linux`; `publish` MUST depender de `sign`; `publish-feed` MUST depender de `publish` y MUST empujar `latest.json` a la rama `gh-pages` del repo de Pages (no a `main`) con un commit por versión, con la deploy key y `known_hosts` fijado. `publish` MUST comprobar, antes de `--draft=false`, que cada `url` del manifiesto está entre los `browser_download_url` de la Release. `publish-feed` MUST negarse a BAJAR la versión del feed. El feed MUST publicarse el ÚLTIMO, de modo que nunca apunte a activos inexistentes. Si `publish-feed` falla, la Release ya publicada MUST permanecer y el feed seguir en la versión anterior. [G][CI]
 
 #### Scenario: cadena de dependencias
 - GIVEN `release.yml`
 - WHEN se leen los `needs`
-- THEN `sign` necesita ambos `package-*`, `publish` necesita `sign` y `publish-feed` necesita `publish` [G]
+- THEN `sign` y `sign-rehearsal` necesitan ambos `package-*`, `publish` necesita `sign` y `publish-feed` necesita `publish` [G]
+
+#### Scenario: URL del manifiesto inexistente
+- GIVEN un `latest.json` con una `url` que no está entre los `browser_download_url` de la Release (p. ej. nombre con espacios renombrado por GitHub)
+- WHEN corre `publish`
+- THEN falla mientras la Release sigue en borrador [CI]
+
+#### Scenario: el feed no baja de versión
+- GIVEN un feed en `0.3.0` y una etiqueta `v0.2.1`
+- WHEN corre `publish-feed`
+- THEN se niega a empujar y el feed sigue en `0.3.0` [CI]
 
 #### Scenario: feed sin activos
 - GIVEN una etiqueta cuyo `publish` falla
@@ -69,16 +84,16 @@ Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en e
 #### Scenario: un commit por versión
 - GIVEN una etiqueta `v0.2.0`
 - WHEN corre `publish-feed`
-- THEN el repo de Pages recibe un commit que cambia `updates/origami-patterns/latest.json` a `0.2.0` [CI]
+- THEN la rama `gh-pages` del repo de Pages recibe un commit que cambia `updates/origami-patterns/latest.json` a `0.2.0` [CI]
 
 ### Requirement: ensayo con clave efímera sin publicar
 
-En `workflow_dispatch`, `sign` MUST firmar con una clave EFÍMERA generada en el propio job y dejar `.sig` y `latest.json` como artefactos; `publish` y `publish-feed` MUST NOT correr, ningún secreto de firma ni la deploy key MUST usarse, y MUST NOT crearse Release, etiqueta ni commit en el repo de Pages. La clave efímera MUST NOT coincidir con ninguna clave embebida. [G][CI]
+En `workflow_dispatch`, `sign-rehearsal` MUST firmar con una clave EFÍMERA sin contraseña (`-W`) generada en el propio job y dejar `.sig` y `latest.json` como artefactos; `sign`, `publish` y `publish-feed` MUST NOT correr, ningún secreto de firma ni la deploy key MUST usarse (por eso la contraseña real solo se prueba en la primera etiqueta), y MUST NOT crearse Release, etiqueta ni commit en el repo de Pages. La clave efímera MUST NOT coincidir con ninguna clave embebida. [G][CI]
 
 #### Scenario: ensayo
 - GIVEN un `workflow_dispatch` sobre `staging`
 - WHEN termina
-- THEN existen `.exe`, `.deb`, AppImage, sus `.sig` y `latest.json` como artefactos, y `publish` y `publish-feed` figuran omitidos [CI]
+- THEN existen `.exe`, `.deb`, AppImage, sus `.sig` y `latest.json` como artefactos, y `sign`, `publish` y `publish-feed` figuran omitidos [CI]
 
 #### Scenario: verificación con la pública efímera
 - GIVEN los artefactos del ensayo
@@ -98,7 +113,7 @@ En `workflow_dispatch`, `sign` MUST firmar con una clave EFÍMERA generada en el
 #### Scenario: ensayo sobre una etiqueta
 - GIVEN un `workflow_dispatch` lanzado con `--ref` de una etiqueta
 - WHEN se evalúa
-- THEN `sign` usa clave efímera y `publish` y `publish-feed` no corren [G]
+- THEN corre `sign-rehearsal` con clave efímera y `sign`, `publish` y `publish-feed` no corren [G]
 
 ## MODIFIED Requirements
 
@@ -119,7 +134,7 @@ En `workflow_dispatch`, `sign` MUST firmar con una clave EFÍMERA generada en el
 
 ### Requirement: ensayo sin publicación
 
-`release.yml` MUST admitir `workflow_dispatch` SIN entradas y MUST publicar SOLO con el push de una etiqueta `vX.Y.Z`: `publish` y `publish-feed` MUST NOT correr ni crearse ninguna Release, etiqueta o commit en Pages en un `workflow_dispatch`, valga lo que valga cualquier entrada. Lanzado a mano, MUST empaquetar, firmar con clave efímera y dejar instaladores, `.sig` y `latest.json` como artefactos. [G][CI]
+`release.yml` MUST admitir `workflow_dispatch` SIN entradas y MUST publicar SOLO con el push de una etiqueta `vX.Y.Z`: `publish` y `publish-feed` MUST NOT correr ni crearse ninguna Release, etiqueta o commit en Pages en un `workflow_dispatch`, valga lo que valga cualquier entrada. Lanzado a mano, MUST empaquetar, firmar con clave efímera (`sign-rehearsal`) y dejar instaladores, `.sig` y `latest.json` como artefactos. [G][CI]
 (Previously: solo empaquetaba y dejaba instaladores y `.sha256`; `publish` era el único job omitido)
 
 #### Scenario: ensayo
@@ -130,16 +145,16 @@ En `workflow_dispatch`, `sign` MUST firmar con una clave EFÍMERA generada en el
 #### Scenario: ensayo sobre una etiqueta
 - GIVEN un `workflow_dispatch` lanzado con `--ref` de una etiqueta
 - WHEN se evalúa
-- THEN `publish` y `publish-feed` no corren
+- THEN `sign`, `publish` y `publish-feed` no corren
 
 #### Scenario: sin entrada dry_run
 - GIVEN `release.yml`
 - WHEN se leen sus disparadores
-- THEN `workflow_dispatch` no declara `inputs` y `publish` y `publish-feed` exigen evento `push` de etiqueta [G]
+- THEN `workflow_dispatch` no declara `inputs` y `sign`, `publish` y `publish-feed` exigen evento `push` de etiqueta [G]
 
 ### Requirement: jobs existentes intactos
 
-`ci.yml` MUST NOT correr en etiquetas y `release.yml` MUST NOT correr en ramas ni PR (salvo `workflow_dispatch`). Los jobs de empaquetado MUST depender de `check-tag` y `licenses`; `sign`, `publish` y `publish-feed` MUST encadenarse según «orden de publicación con el feed el último». [G]
+`ci.yml` MUST NOT correr en etiquetas y `release.yml` MUST NOT correr en ramas ni PR (salvo `workflow_dispatch`). Los jobs de empaquetado MUST depender de `check-tag` y `licenses`; `sign`, `sign-rehearsal`, `publish` y `publish-feed` MUST encadenarse según «orden de publicación con el feed el último». [G]
 (Previously: `publish` dependía directamente de `check-tag` y `licenses`)
 
 #### Scenario: rama
@@ -150,17 +165,17 @@ En `workflow_dispatch`, `sign` MUST firmar con una clave EFÍMERA generada en el
 #### Scenario: etiqueta
 - GIVEN una etiqueta `vX.Y.Z`
 - WHEN se evalúa
-- THEN corren `check-tag`, `licenses`, `package-windows`, `package-linux`, `sign`, `publish` y `publish-feed`
+- THEN corren `check-tag`, `licenses`, `package-windows`, `package-linux`, `sign`, `publish` y `publish-feed` (no `sign-rehearsal`, que es solo de `workflow_dispatch`)
 
 ### Requirement: sin rastro de GitLab ni runner propio
 
-`release.yml` y `packaging/ci/upload.*` MUST NOT referenciar `CI_JOB_TOKEN`, `RELEASE_TOKEN`, el registro genérico de paquetes ni `self-hosted`. El único permiso `contents: write` MUST estar en `publish`; los demás jobs MUST declarar `contents: read`. `publish-feed` MUST escribir al repo de Pages solo con la deploy key y MUST NOT usar `contents: write` ni `GITHUB_TOKEN` para ello. Las acciones de terceros MUST fijarse por SHA. [G]
+`release.yml` y `packaging/ci/upload.*` MUST NOT referenciar `CI_JOB_TOKEN`, `RELEASE_TOKEN`, el registro genérico de paquetes ni `self-hosted`. El único permiso `contents: write` MUST estar en `publish`; los demás jobs MUST declarar `contents: read`. `publish-feed` MUST escribir al repo de Pages solo con la deploy key y MUST NOT usar `contents: write` ni `GITHUB_TOKEN` para ello. `sign`, `sign-rehearsal` y `publish-feed` MUST declarar `contents: read`. Las acciones de terceros MUST fijarse por SHA. [G]
 (Previously: igual, sin los jobs `sign` ni `publish-feed`)
 
 #### Scenario: permiso de escritura acotado
 - GIVEN `release.yml`
 - WHEN se leen los permisos de cada job
-- THEN `contents: write` solo aparece en `publish`, y `sign` y `publish-feed` declaran `contents: read` [G]
+- THEN `contents: write` solo aparece en `publish`, y `sign`, `sign-rehearsal` y `publish-feed` declaran `contents: read` [G]
 
 #### Scenario: restos de GitLab
 - GIVEN el repo
@@ -168,6 +183,6 @@ En `workflow_dispatch`, `sign` MUST firmar con una clave EFÍMERA generada en el
 - THEN no hay ninguna [G]
 
 #### Scenario: acciones fijadas
-- GIVEN las acciones usadas en `sign` y `publish-feed`
+- GIVEN las acciones usadas en `sign`, `sign-rehearsal` y `publish-feed`
 - WHEN se leen sus referencias
 - THEN todas están fijadas por SHA [G]
