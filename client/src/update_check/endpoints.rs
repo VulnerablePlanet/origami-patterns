@@ -470,7 +470,7 @@ mod tests {
             (format!("{REPO}/releases/download/v0.2.0/x.exe"), "0.2.0"),
             (format!("{REPO}/issues/1"), "0.2.0"),
             (format!("{REPO}/releases"), "0.2.0"),
-            (format!("{REPO}"), "0.2.0"),
+            (REPO.to_string(), "0.2.0"),
             ("https://github.com/owner-x/releases/tag/v0.2.0".to_string(), "0.2.0"),
             ("https://github.com/a/b/c/releases/tag/v0.2.0".to_string(), "0.2.0"),
             (
