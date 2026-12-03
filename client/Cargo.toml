@@ -204,6 +204,13 @@ dirs = "7"
 # Capa de formato a archivo del registro de escritorio (`logging`): la misma crate que
 # `bevy_log` ya trae (0.3, sin versión nueva en el árbol).
 tracing-subscriber = "0.3"
+# Transporte de la actualizacion (cambio `actualizacion-automatica`): `ureq` 3.3 DIRECTO, no
+# `ehttp`, porque `ehttp` sigue las redirecciones solo (baja a `http` sin avisar) y lee el cuerpo
+# sin tope. Con `max_redirects(0)` el bucle de saltos es nuestro (`update_check/transport.rs`,
+# el UNICO archivo que lo nombra). Ya esta en el arbol (lo trae `ehttp`): 0 crates nuevos.
+ureq = "3.3"
+# Para comprobar que la `signature` del manifiesto es base64 (ya en el arbol por `ureq`).
+base64 = "0.22"
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.
