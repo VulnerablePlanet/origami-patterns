@@ -569,8 +569,8 @@ fn la_guarda_de_expresiones_escapadas_distingue_una_y_dos_barras() {
 
 /// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
 /// La linea anterior a `pub mod update_check;` (lib.rs) y a la del plugin (main.rs) debe ser el
-/// `cfg` que excluye wasm32. El codigo de produccion de `update_check` tampoco nombra `ehttp`
-/// fuera de `driver.rs` (el unico adaptador).
+/// `cfg` que excluye wasm32. El codigo de produccion de `update_check` no nombra `ehttp` en
+/// ningun archivo (el transporte es `ureq`, solo en `transport.rs`).
 #[test]
 fn el_aviso_de_actualizacion_no_compila_en_la_web() {
     let previous_line = |text: &str, needle: &str| {
@@ -581,10 +581,276 @@ fn el_aviso_de_actualizacion_no_compila_en_la_web() {
     let gate = r#"#[cfg(not(target_arch = "wasm32"))]"#;
     assert_eq!(previous_line(&read("client/src/lib.rs"), "pub mod update_check;"), gate);
     assert_eq!(previous_line(&read("client/src/main.rs"), "UpdateCheckPlugin"), gate);
-    for file in ["feed", "policy", "version"] {
-        let src = read(&format!("client/src/update_check/{file}.rs"));
-        let production = src.split("#[cfg(test)]").next().unwrap();
-        assert!(!production.contains("ehttp"), "`{file}.rs` no es el adaptador de red");
+    for (name, production) in archivos_de_update_check() {
+        assert!(!production.contains("ehttp"), "`{name}` no es el adaptador de red");
+    }
+}
+
+// --- Guardas del motor de actualizacion (change `actualizacion-automatica`, lote 1, 1.14) ------
+//
+// El motor vive en `client/src/update_check/`. Estas guardas fijan lo que NO debe volver a
+// aparecer (la API de Releases, el nombre del repositorio, `ehttp`, una salida abrupta), que
+// `ureq` solo se nombre en el transporte y que las dependencias de red de la actualizacion solo
+// vivan en la tabla NATIVA (la web no las compila). Cada una se prueba contra el archivo real y,
+// por MUTACION, contra una copia estropeada: si la mutacion no hiciera fallar la guarda, la
+// guarda no estaria guardando nada.
+
+const UPDATE_CHECK_DIR: &str = "client/src/update_check";
+const ENDPOINTS_RS: &str = "client/src/update_check/endpoints.rs";
+const TRANSPORT_RS: &str = "client/src/update_check/transport.rs";
+const TABLA_NATIVA: &str = r#"[target.'cfg(not(target_arch = "wasm32"))'.dependencies]"#;
+
+/// El codigo de PRODUCCION de un archivo: lo anterior al modulo de tests.
+fn produccion(src: &str) -> &str {
+    src.split("#[cfg(test)]").next().unwrap_or(src)
+}
+
+/// Los `.rs` de `update_check/` con su codigo de produccion, ordenados por nombre.
+fn archivos_de_update_check() -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = fs::read_dir(repo_root().join(UPDATE_CHECK_DIR))
+        .expect("existe client/src/update_check")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let src = fs::read_to_string(&p).unwrap();
+            (name, produccion(&src).to_string())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Valor entre comillas de `pub const <nombre>: &str = "...";` (la cadena puede ir en la linea
+/// siguiente).
+fn constante_str(src: &str, nombre: &str) -> Option<String> {
+    let start = src.find(&format!("pub const {nombre}"))?;
+    let decl = &src[start..start + src[start..].find(';')?];
+    Some(decl.split('"').nth(1)?.to_string())
+}
+
+/// `UPDATE_FEED_URL`: `https`, sin credenciales ni puerto, con ruta, con el host de
+/// `UPDATE_FEED_HOST`, y declarada en UN solo archivo (`otros` son los demas, ya sin tests).
+fn feed_url_ok(endpoints: &str, otros: &[(String, String)]) -> Result<(), String> {
+    let url = constante_str(produccion(endpoints), "UPDATE_FEED_URL")
+        .ok_or("endpoints.rs no declara `pub const UPDATE_FEED_URL`")?;
+    let host = constante_str(produccion(endpoints), "UPDATE_FEED_HOST")
+        .ok_or("endpoints.rs no declara `pub const UPDATE_FEED_HOST`")?;
+    let resto = url.strip_prefix("https://").ok_or_else(|| format!("{url:?} no es https"))?;
+    let (autoridad, ruta) =
+        resto.split_once('/').ok_or_else(|| format!("{url:?} no lleva ruta"))?;
+    if autoridad.contains(['@', ':']) {
+        return Err(format!("{url:?} lleva credenciales o puerto"));
+    }
+    if autoridad != host || host.is_empty() || ruta.is_empty() {
+        return Err(format!("{url:?} no es del host {host:?}"));
+    }
+    for (name, src) in otros {
+        if name != "endpoints.rs" && (src.contains("const UPDATE_FEED_") || src.contains(&host)) {
+            return Err(format!("`{name}` repite la URL o el host del feed: un solo sitio"));
+        }
+    }
+    Ok(())
+}
+
+/// Lo que NO puede aparecer en el codigo de produccion de `update_check/`.
+const PROHIBIDO_EN_UPDATE_CHECK: [&str; 8] = [
+    "api.github.com",
+    "RELEASE_REPO",
+    "LATEST_RELEASE_URL",
+    "GITHUB_API_VERSION",
+    "parse_latest_release",
+    "VulnerablePlanet/origami-patterns",
+    "ehttp",
+    "process::exit",
+];
+
+fn sin_rastro_prohibido(files: &[(String, String)]) -> Result<(), String> {
+    for (name, src) in files {
+        for term in PROHIBIDO_EN_UPDATE_CHECK {
+            if src.contains(term) {
+                return Err(format!("`{name}` (produccion) contiene `{term}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// ¿El codigo usa la crate `ureq` (`ureq::...` o `use ureq`)? Nombrarla en un comentario o dentro de
+/// un identificador propio (`ureq_http`) no cuenta: lo que se vigila es el uso de la crate.
+fn usa_ureq(src: &str) -> bool {
+    src.contains("ureq::") || src.contains("use ureq")
+}
+
+/// `ureq` solo se usa en `transport.rs` (y ahi SI, o la guarda no vigilaria nada).
+fn ureq_solo_en_transport(files: &[(String, String)]) -> Result<(), String> {
+    for (name, src) in files {
+        let nombra = usa_ureq(src);
+        if name == "transport.rs" && !nombra {
+            return Err("`transport.rs` ya no usa `ureq`: la guarda no vigila nada".to_string());
+        }
+        if name != "transport.rs" && nombra {
+            return Err(format!("`{name}` usa `ureq`: solo el transporte"));
+        }
+    }
+    Ok(())
+}
+
+/// `ureq` y `base64` en `client/Cargo.toml`: SOLO bajo la tabla nativa, y en ella.
+fn deps_solo_en_tabla_nativa(cargo_cliente: &str) -> Result<(), String> {
+    let mut tabla = String::new();
+    let mut vistas: Vec<(String, String)> = Vec::new();
+    for line in cargo_cliente.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            tabla = l.to_string();
+        } else if !l.starts_with('#') {
+            for dep in ["ureq", "base64"] {
+                if l.strip_prefix(dep).is_some_and(|r| r.trim_start().starts_with('=')) {
+                    vistas.push((dep.to_string(), tabla.clone()));
+                }
+            }
+        }
+    }
+    for dep in ["ureq", "base64"] {
+        let donde: Vec<&String> = vistas.iter().filter(|(d, _)| d == dep).map(|(_, t)| t).collect();
+        if donde != [&TABLA_NATIVA.to_string()] {
+            return Err(format!("`{dep}` debe estar SOLO en {TABLA_NATIVA}: esta en {donde:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn ok_en_update_check(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("update_check: {e}");
+    }
+}
+
+#[test]
+fn update_feed_url_tiene_su_forma_y_se_declara_en_un_solo_archivo() {
+    ok_en_update_check(feed_url_ok(&read(ENDPOINTS_RS), &archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_estropear_la_url_del_feed_hace_fallar_la_guarda() {
+    let endpoints = read(ENDPOINTS_RS);
+    let otros = archivos_de_update_check();
+    feed_url_ok(&endpoints, &otros).unwrap_or_else(|e| panic!("{e}"));
+    let url = constante_str(&endpoints, "UPDATE_FEED_URL").unwrap();
+    for (nombre, mala) in [
+        ("http", url.replacen("https://", "http://", 1)),
+        ("puerto", url.replacen("github.io/", "github.io:8443/", 1)),
+        ("credenciales", url.replacen("https://", "https://usuario@", 1)),
+        ("otro host", url.replacen("vulnerableplanet", "otro", 1)),
+        ("sin ruta", "https://vulnerableplanet.github.io".to_string()),
+    ] {
+        let mutada = endpoints.replacen(&url, &mala, 1);
+        assert_ne!(mutada, endpoints, "{nombre}: la mutacion no cambio nada");
+        assert!(feed_url_ok(&mutada, &otros).is_err(), "{nombre}");
+    }
+    // Declarada en un segundo archivo: tambien falla.
+    let mut dos = otros.clone();
+    dos.push(("otro.rs".to_string(), "pub const UPDATE_FEED_URL: &str = \"x\";".to_string()));
+    assert!(feed_url_ok(&endpoints, &dos).is_err());
+    let mut host = otros;
+    host.push((
+        "otro.rs".to_string(),
+        "const H: &str = \"vulnerableplanet.github.io\";".to_string(),
+    ));
+    assert!(feed_url_ok(&endpoints, &host).is_err());
+}
+
+#[test]
+fn update_check_no_nombra_la_api_ni_el_repo_ni_ehttp_ni_sale_de_golpe() {
+    ok_en_update_check(sin_rastro_prohibido(&archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_cada_termino_prohibido_hace_fallar_la_guarda() {
+    let limpios = archivos_de_update_check();
+    sin_rastro_prohibido(&limpios).unwrap_or_else(|e| panic!("{e}"));
+    for term in PROHIBIDO_EN_UPDATE_CHECK {
+        let mut sucios = limpios.clone();
+        sucios[0].1.push_str(&format!("\nconst X: &str = \"{term}\";\n"));
+        assert!(sin_rastro_prohibido(&sucios).is_err(), "{term}");
+    }
+}
+
+#[test]
+fn un_termino_prohibido_en_los_tests_no_cuenta() {
+    // La guarda mira SOLO la produccion: `produccion` corta en el modulo de tests.
+    let src = "fn x() {}\n#[cfg(test)]\nmod tests { const X: &str = \"api.github.com\"; }\n";
+    let files = vec![("a.rs".to_string(), produccion(src).to_string())];
+    assert_eq!(sin_rastro_prohibido(&files), Ok(()));
+    let en_produccion = "const X: &str = \"api.github.com\";\n#[cfg(test)]\nmod tests {}\n";
+    let files = vec![("a.rs".to_string(), produccion(en_produccion).to_string())];
+    assert!(sin_rastro_prohibido(&files).is_err());
+}
+
+#[test]
+fn ureq_solo_se_nombra_en_el_transporte() {
+    ok_en_update_check(ureq_solo_en_transport(&archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_nombrar_ureq_fuera_del_transporte_o_quitarlo_de_el_falla() {
+    let limpios = archivos_de_update_check();
+    ureq_solo_en_transport(&limpios).unwrap_or_else(|e| panic!("{e}"));
+    assert!(limpios.iter().any(|(n, _)| n == "transport.rs"));
+    for i in 0..limpios.len() {
+        if limpios[i].0 == "transport.rs" {
+            continue;
+        }
+        let mut sucios = limpios.clone();
+        sucios[i].1.push_str("\nuse ureq::Agent;\n");
+        assert!(ureq_solo_en_transport(&sucios).is_err(), "{}", limpios[i].0);
+    }
+    let sin = limpios
+        .iter()
+        .map(|(n, s)| {
+            (n.clone(), if n == "transport.rs" { s.replace("ureq", "xx") } else { s.clone() })
+        })
+        .collect::<Vec<_>>();
+    assert!(ureq_solo_en_transport(&sin).is_err(), "transport.rs sin ureq");
+    // Y el codigo real del transporte esta ahi.
+    assert!(read(TRANSPORT_RS).contains("ureq::config::Config"));
+}
+
+#[test]
+fn ureq_y_base64_solo_estan_en_la_tabla_nativa() {
+    ok_en_update_check(deps_solo_en_tabla_nativa(&read("client/Cargo.toml")));
+}
+
+#[test]
+fn mutacion_mover_ureq_o_base64_fuera_de_la_tabla_nativa_falla() {
+    // Con LF: en Windows el checkout puede traer CRLF y las sustituciones de abajo no casarian.
+    let cargo = read("client/Cargo.toml").replace("\r\n", "\n");
+    deps_solo_en_tabla_nativa(&cargo).unwrap_or_else(|e| panic!("{e}"));
+    for dep in ["ureq", "base64"] {
+        let linea = cargo
+            .lines()
+            .find(|l| l.starts_with(&format!("{dep} =")))
+            .unwrap_or_else(|| panic!("`{dep}` no esta en Cargo.toml"))
+            .to_string();
+        // Fuera: movido a `[dependencies]` (la tabla comun, que la web SI compila).
+        let comun = cargo.replacen(&format!("{linea}\n"), "", 1).replacen(
+            "[dependencies]\n",
+            &format!("[dependencies]\n{linea}\n"),
+            1,
+        );
+        assert!(deps_solo_en_tabla_nativa(&comun).is_err(), "{dep} en [dependencies]");
+        // Duplicado en la tabla de wasm.
+        let wasm = cargo.replacen(
+            "[target.'cfg(target_arch = \"wasm32\")'.dependencies]\n",
+            &format!("[target.'cfg(target_arch = \"wasm32\")'.dependencies]\n{linea}\n"),
+            1,
+        );
+        assert!(deps_solo_en_tabla_nativa(&wasm).is_err(), "{dep} en la tabla wasm");
+        // Quitado del todo.
+        let sin = cargo.replacen(&format!("{linea}\n"), "", 1);
+        assert!(deps_solo_en_tabla_nativa(&sin).is_err(), "{dep} ausente");
     }
 }
 
