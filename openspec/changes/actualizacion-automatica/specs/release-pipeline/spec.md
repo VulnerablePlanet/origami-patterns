@@ -54,7 +54,7 @@ Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en e
 
 ### Requirement: orden de publicación con el feed el último
 
-`sign` y `sign-rehearsal` MUST depender de `package-windows` y `package-linux`; `publish` MUST depender de `sign`; `publish-feed` MUST depender de `publish` y MUST empujar `latest.json` a la rama `gh-pages` del repo de Pages (no a `main`) con un commit por versión, con la deploy key y `known_hosts` fijado. `publish` MUST comprobar, antes de `--draft=false`, que cada `url` del manifiesto está entre los `browser_download_url` de la Release. `publish-feed` MUST negarse a BAJAR la versión del feed. El feed MUST publicarse el ÚLTIMO, de modo que nunca apunte a activos inexistentes. Si `publish-feed` falla, la Release ya publicada MUST permanecer y el feed seguir en la versión anterior. [G][CI]
+`sign` y `sign-rehearsal` MUST depender de `package-windows` y `package-linux`; `publish` MUST depender de `sign`; `publish-feed` MUST depender de `publish` y MUST empujar `latest.json` a la rama `gh-pages` del repo de Pages (no a `main`) con un commit por versión, con la deploy key y `known_hosts` fijado. `publish` MUST comprobar, antes de `--draft=false`, que cada `url` del manifiesto está entre los `browser_download_url` de la Release, y que `page` existe y es exactamente la página de esa Release (`https://github.com/<owner>/<repo>/releases/tag/v<version>`): la app no tiene enlace de reserva. `publish-feed` MUST negarse a BAJAR la versión del feed. El feed MUST publicarse el ÚLTIMO, de modo que nunca apunte a activos inexistentes. Si `publish-feed` falla, la Release ya publicada MUST permanecer y el feed seguir en la versión anterior. [G][CI]
 
 #### Scenario: cadena de dependencias
 - GIVEN `release.yml`

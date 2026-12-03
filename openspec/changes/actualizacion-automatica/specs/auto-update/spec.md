@@ -308,12 +308,17 @@ Actualizar o desinstalar MUST NEVER borrar proyectos, `config.json`, caché ni r
 
 ### Requirement: errores visibles solo en la acción explícita
 
-Un fallo de red, de descarga, de firma o de instalación MUST mostrar al usuario un error comprensible SOLO cuando proviene de «Actualizar ahora»; en el aviso automático MUST ser silencio. En ambos casos la versión instalada MUST seguir intacta. [P]
+Un fallo de red, de descarga, de firma o de instalación MUST mostrar al usuario un error comprensible SOLO cuando proviene de «Actualizar ahora»; en el aviso automático MUST ser silencio. En ambos casos la versión instalada MUST seguir intacta. El «enlace manual» es el campo `page` del manifiesto y MUST mostrarse solo si pasa `is_allowed_notice_url`; si falta o no pasa, el error MUST mostrarse igualmente, SIN enlace: el binario MUST NOT llevar una dirección de descarga de reserva. Vale también para el diálogo posterior al cierre. [P]
 
 #### Scenario: firma inválida en la acción explícita
 - GIVEN una firma que no verifica
 - WHEN el usuario pulsó «Actualizar ahora»
 - THEN ve un error comprensible con el enlace manual, no se instala nada y la app sigue usable
+
+#### Scenario: error sin enlace válido
+- GIVEN un manifiesto sin `page`, o con un `page` que no pasa la validación
+- WHEN falla una actualización pedida por el usuario, antes o después de cerrar
+- THEN ve el mismo error comprensible sin enlace y la versión instalada sigue intacta
 
 #### Scenario: Pages caído en el aviso automático
 - GIVEN que el feed no responde o devuelve 404
