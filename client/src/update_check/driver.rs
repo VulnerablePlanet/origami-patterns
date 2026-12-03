@@ -260,6 +260,11 @@ fn apply_requests(
                     );
                 }
             }
+            // Sin manejador hasta el lote 4 (la salida ordenada y la aplicacion): el boton no
+            // llega a mostrarse en produccion porque `install_kind` es `Unmanaged`.
+            UpdateRequest::Install(tag) | UpdateRequest::Cancel(tag) => {
+                debug!("peticion de actualizar la version {tag} sin manejador: se ignora");
+            }
             UpdateRequest::Dismiss(tag) => {
                 let result = update_settings(config_dir.as_deref(), |s| {
                     s.dismissed_update = Some(tag.clone())

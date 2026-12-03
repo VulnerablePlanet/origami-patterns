@@ -233,6 +233,15 @@ pub fn decide_abrir_tras_importar(files: usize, created: usize) -> bool {
     files == 1 && created == 1
 }
 
+/// Que botón del aviso de actualización se pulsó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateButton {
+    Open,
+    Dismiss,
+    Install,
+    Cancel,
+}
+
 /// Lo que el usuario pidió en el último fotograma pintado.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
@@ -249,6 +258,10 @@ pub enum Intent {
     UpdateOpen(u64),
     /// «No avisar de esta» del aviso de actualización.
     UpdateDismiss(u64),
+    /// «Actualizar ahora» (o «Reintentar» tras un error) del aviso de actualización.
+    UpdateInstall(u64),
+    /// «Cancelar» la descarga en curso.
+    UpdateCancel(u64),
     ShowTrash,
     ShowProjects,
     AskPurge(ProjectId),
@@ -1370,18 +1383,29 @@ impl ProjectsScreenRes {
     }
 
     /// Un botón del aviso de actualización: consume el aviso y deja la petición para quien toca
-    /// el sistema. Un aviso ya caducado, o de otra clase, no hace nada.
-    fn press_update_toast(&mut self, toast: u64, dismiss: bool) {
-        let Some(crate::toasts::ToastAction::Update { tag, page, .. }) =
-            self.toasts.press_action(toast)
+    /// el sistema. Un aviso ya caducado, de otra clase o en un estado donde ese botón no existe
+    /// (p. ej. «Cancelar» sobre un aviso que no es una descarga) no hace nada y no se pierde.
+    fn press_update_toast(&mut self, toast: u64, button: UpdateButton) {
+        use crate::toasts::{ToastAction as Action, UpdateRequest as Request};
+        let Some(action) =
+            self.toasts.items().iter().find(|t| t.id == toast).and_then(|t| t.action.clone())
         else {
             return;
         };
-        if dismiss {
-            self.update_requests.push(crate::toasts::UpdateRequest::Dismiss(tag));
-        } else if let Some(page) = page {
-            self.update_requests.push(crate::toasts::UpdateRequest::OpenRelease(page));
-        }
+        let request = match (button, action) {
+            (UpdateButton::Open, Action::Update { page: Some(page), .. })
+            | (UpdateButton::Open, Action::UpdateFailed { page: Some(page), .. }) => {
+                Request::OpenRelease(page)
+            }
+            (UpdateButton::Dismiss, Action::Update { tag, .. }) => Request::Dismiss(tag),
+            // «Actualizar ahora» solo si el aviso lo ofrecia; «Reintentar» siempre.
+            (UpdateButton::Install, Action::Update { tag, install: true, .. })
+            | (UpdateButton::Install, Action::UpdateFailed { tag, .. }) => Request::Install(tag),
+            (UpdateButton::Cancel, Action::UpdateProgress { tag, .. }) => Request::Cancel(tag),
+            _ => return,
+        };
+        self.toasts.press_action(toast);
+        self.update_requests.push(request);
     }
 
     /// Las peticiones de los botones del aviso de actualización, una sola vez.
@@ -1784,8 +1808,10 @@ impl ProjectsScreenRes {
             Intent::Export(id) => self.export_project(id, client),
             Intent::UndoToast(id) => self.press_toast(id, client),
             Intent::DismissToast(id) => self.toasts.dismiss(id),
-            Intent::UpdateOpen(id) => self.press_update_toast(id, false),
-            Intent::UpdateDismiss(id) => self.press_update_toast(id, true),
+            Intent::UpdateOpen(id) => self.press_update_toast(id, UpdateButton::Open),
+            Intent::UpdateDismiss(id) => self.press_update_toast(id, UpdateButton::Dismiss),
+            Intent::UpdateInstall(id) => self.press_update_toast(id, UpdateButton::Install),
+            Intent::UpdateCancel(id) => self.press_update_toast(id, UpdateButton::Cancel),
             Intent::ShowTrash => self.show_trash(client),
             Intent::ShowProjects => self.show_projects(),
             Intent::AskPurge(id) => self.ask_purge(id),

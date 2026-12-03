@@ -71,3 +71,65 @@ fn el_boton_de_deshacer_no_abre_enlaces_ni_descarta_versiones() {
     state.apply_intent(Intent::UndoToast(id), 0.0, &mut c);
     assert!(state.take_update_requests().is_empty());
 }
+
+// --- «Actualizar ahora»: botones de instalar, reintentar y cancelar (lote 1.13) ---
+
+fn aviso(install: bool, page: Option<&str>) -> (ProjectsScreenRes, StoreClientRes, u64) {
+    let mut state = ProjectsScreenRes::default();
+    let id = state.toasts.push_update(
+        "Hay una versión nueva: v0.2.0.",
+        TAG,
+        page.map(str::to_string),
+        install,
+    );
+    (state, client(), id)
+}
+
+#[test]
+fn actualizar_ahora_pide_instalar_la_version_y_consume_el_aviso() {
+    let (mut state, mut c, id) = aviso(true, Some(URL));
+    state.apply_intent(Intent::UpdateInstall(id), 0.0, &mut c);
+    assert_eq!(state.take_update_requests(), [UpdateRequest::Install(TAG.to_string())]);
+    assert!(state.toasts.items().is_empty());
+    assert!(state.take_update_requests().is_empty(), "una sola vez");
+}
+
+#[test]
+fn un_aviso_que_no_ofrece_instalar_ignora_la_peticion_de_instalar() {
+    let (mut state, mut c, id) = aviso(false, Some(URL));
+    state.apply_intent(Intent::UpdateInstall(id), 0.0, &mut c);
+    assert!(state.take_update_requests().is_empty());
+    assert_eq!(state.toasts.items().len(), 1, "y el aviso sigue ahi");
+}
+
+#[test]
+fn reintentar_tras_un_error_pide_instalar_otra_vez() {
+    let (mut state, mut c, id) = aviso(true, Some(URL));
+    state.toasts.show_update_error(TAG, "No se pudo actualizar.", Some(URL.to_string()));
+    state.apply_intent(Intent::UpdateInstall(id), 0.0, &mut c);
+    assert_eq!(state.take_update_requests(), [UpdateRequest::Install(TAG.to_string())]);
+    assert!(state.toasts.items().is_empty());
+}
+
+#[test]
+fn cancelar_la_descarga_pide_cancelar_esa_version() {
+    let (mut state, mut c, id) = aviso(true, Some(URL));
+    state.toasts.show_update_progress(TAG, 10, Some(100));
+    state.apply_intent(Intent::UpdateCancel(id), 0.0, &mut c);
+    assert_eq!(state.take_update_requests(), [UpdateRequest::Cancel(TAG.to_string())]);
+}
+
+#[test]
+fn cancelar_sobre_un_aviso_que_no_es_una_descarga_no_hace_nada() {
+    let (mut state, mut c, id) = aviso(true, Some(URL));
+    state.apply_intent(Intent::UpdateCancel(id), 0.0, &mut c);
+    assert!(state.take_update_requests().is_empty());
+    assert_eq!(state.toasts.items().len(), 1, "el aviso no se pierde");
+}
+
+#[test]
+fn ver_la_version_sin_pagina_no_pide_abrir_nada() {
+    let (mut state, mut c, id) = aviso(false, None);
+    state.apply_intent(Intent::UpdateOpen(id), 0.0, &mut c);
+    assert!(state.take_update_requests().is_empty());
+}

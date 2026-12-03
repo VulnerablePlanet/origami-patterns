@@ -30,6 +30,12 @@ pub enum ToastAction {
     /// `page` ya validada con `is_allowed_notice_url`, o `None` y entonces sin «Ver la versión»;
     /// `install` si se ofrece «Actualizar ahora»).
     Update { tag: String, page: Option<String>, install: bool },
+    /// «Actualizar ahora» en marcha (descarga y verificación): `done` bytes de `total` (si el
+    /// servidor lo declaró). Su botón es «Cancelar».
+    UpdateProgress { tag: String, done: u64, total: Option<u64> },
+    /// «Actualizar ahora» falló (solo tras la acción explícita del usuario): «Reintentar» y, si
+    /// hay `page`, «Ver la versión».
+    UpdateFailed { tag: String, page: Option<String> },
 }
 
 /// Lo que un botón del aviso de versión nueva pide a quien toca el sistema.
@@ -39,6 +45,11 @@ pub enum UpdateRequest {
     OpenRelease(String),
     /// Guardar la etiqueta como «no avisar de esta» en `config.json`.
     Dismiss(String),
+    /// «Actualizar ahora» (o «Reintentar») de la versión con esa etiqueta. El driver que la
+    /// atienda llega en el lote 4: hasta entonces el botón no se muestra en producción.
+    Install(String),
+    /// «Cancelar» la descarga en curso de la versión con esa etiqueta.
+    Cancel(String),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -48,6 +59,18 @@ pub struct Toast {
     pub action: Option<ToastAction>,
     /// Segundos que le quedan.
     pub remaining: f32,
+}
+
+/// ¿Es un aviso de la versión `tag` en cualquiera de sus estados (nuevo, en curso, fallido)?
+fn is_update_of(toast: &Toast, tag: &str) -> bool {
+    matches!(
+        &toast.action,
+        Some(
+            ToastAction::Update { tag: other, .. }
+                | ToastAction::UpdateProgress { tag: other, .. }
+                | ToastAction::UpdateFailed { tag: other, .. }
+        ) if other == tag
+    )
 }
 
 #[derive(Resource, Debug, Default)]
@@ -81,16 +104,52 @@ impl ToastsRes {
         install: bool,
     ) -> u64 {
         let tag = tag.into();
-        let same = |t: &Toast| matches!(&t.action, Some(ToastAction::Update { tag: other, .. }) if *other == tag);
-        if let Some(existing) = self.items.iter().find(|t| same(t)) {
+        if let Some(existing) = self.items.iter().find(|t| is_update_of(t, &tag)) {
             return existing.id;
         }
         self.push(text.into(), Some(ToastAction::Update { tag, page, install }), NO_EXPIRY)
     }
 
-    /// Retira los avisos de versión nueva (el usuario apagó los avisos). Los demás no se tocan.
+    /// «Actualizar ahora» en marcha: el aviso de la versión `tag` pasa a mostrar el progreso
+    /// (se crea si no estaba: pulsar «Actualizar ahora» consumió el aviso). No caduca.
+    pub fn show_update_progress(&mut self, tag: &str, done: u64, total: Option<u64>) {
+        let text = match total {
+            Some(total) if total > 0 => {
+                format!("Descargando {tag}… {} %", (done.saturating_mul(100) / total).min(100))
+            }
+            _ => format!("Descargando {tag}… {} KiB", done / 1024),
+        };
+        let action = ToastAction::UpdateProgress { tag: tag.to_string(), done, total };
+        self.replace_update(tag, text, action);
+    }
+
+    /// «Actualizar ahora» falló: el aviso de la versión `tag` pasa a mostrar el error con
+    /// «Reintentar» (y «Ver la versión» si hay `page`). Solo tras la acción del usuario; no caduca.
+    pub fn show_update_error(&mut self, tag: &str, text: impl Into<String>, page: Option<String>) {
+        let action = ToastAction::UpdateFailed { tag: tag.to_string(), page };
+        self.replace_update(tag, text.into(), action);
+    }
+
+    /// Sustituye EN EL SITIO (mismo id) el aviso de la versión `tag`, o crea uno si no hay.
+    fn replace_update(&mut self, tag: &str, text: String, action: ToastAction) {
+        match self.items.iter_mut().find(|t| is_update_of(t, tag)) {
+            Some(toast) => {
+                toast.text = text;
+                toast.action = Some(action);
+                toast.remaining = NO_EXPIRY;
+            }
+            None => {
+                self.push(text, Some(action), NO_EXPIRY);
+            }
+        }
+    }
+
+    /// Retira los avisos de versión nueva y sus errores (el usuario apagó los avisos). Los demás
+    /// no se tocan, tampoco una descarga en curso: la pidió el usuario.
     pub fn remove_updates(&mut self) {
-        self.items.retain(|t| !matches!(t.action, Some(ToastAction::Update { .. })));
+        self.items.retain(|t| {
+            !matches!(t.action, Some(ToastAction::Update { .. } | ToastAction::UpdateFailed { .. }))
+        });
     }
 
     /// Aviso informativo, sin acción.
@@ -286,5 +345,114 @@ mod tests {
         t.dismiss(x);
         let z = t.push_info("c");
         assert!(x != y && y != z && x != z);
+    }
+
+    // --- «Actualizar ahora»: estados de progreso y de error (lote 1.13) ---
+
+    fn update_toast(t: &mut ToastsRes, install: bool) -> u64 {
+        t.push_update(
+            "Hay una versión nueva: v0.2.0.",
+            "v0.2.0",
+            Some("https://github.com/o/r/releases/tag/v0.2.0".to_string()),
+            install,
+        )
+    }
+
+    #[test]
+    fn el_progreso_sustituye_al_aviso_de_esa_version_y_no_caduca() {
+        let mut t = ToastsRes::default();
+        let id = update_toast(&mut t, true);
+        t.show_update_progress("v0.2.0", 42, Some(100));
+        assert_eq!(t.items().len(), 1, "sustituye, no acumula");
+        assert_eq!(t.items()[0].id, id, "mismo aviso, mismo id");
+        assert_eq!(
+            t.items()[0].action,
+            Some(ToastAction::UpdateProgress {
+                tag: "v0.2.0".to_string(),
+                done: 42,
+                total: Some(100)
+            })
+        );
+        assert!(t.items()[0].text.contains("42 %"), "{}", t.items()[0].text);
+        t.tick(3600.0, &[]);
+        assert_eq!(t.items().len(), 1, "una descarga en curso no caduca por tiempo");
+        // Y se actualiza en el sitio.
+        t.show_update_progress("v0.2.0", 80, Some(100));
+        assert_eq!(t.items().len(), 1);
+        assert!(t.items()[0].text.contains("80 %"), "{}", t.items()[0].text);
+    }
+
+    #[test]
+    fn sin_total_declarado_el_progreso_cuenta_kib() {
+        let mut t = ToastsRes::default();
+        update_toast(&mut t, true);
+        t.show_update_progress("v0.2.0", 3 * 1024, None);
+        assert!(t.items()[0].text.contains("3 KiB"), "{}", t.items()[0].text);
+        assert!(!t.items()[0].text.contains('%'));
+    }
+
+    #[test]
+    fn el_error_sustituye_al_progreso_con_su_mensaje_y_no_caduca() {
+        let mut t = ToastsRes::default();
+        update_toast(&mut t, true);
+        t.show_update_progress("v0.2.0", 10, Some(100));
+        t.show_update_error(
+            "v0.2.0",
+            "No se pudo actualizar: firma inválida.",
+            Some("https://github.com/o/r/releases/tag/v0.2.0".to_string()),
+        );
+        assert_eq!(t.items().len(), 1);
+        assert_eq!(t.items()[0].text, "No se pudo actualizar: firma inválida.");
+        assert_eq!(
+            t.items()[0].action,
+            Some(ToastAction::UpdateFailed {
+                tag: "v0.2.0".to_string(),
+                page: Some("https://github.com/o/r/releases/tag/v0.2.0".to_string())
+            })
+        );
+        t.tick(3600.0, &[]);
+        assert_eq!(t.items().len(), 1, "un error visible se queda hasta que el usuario decide");
+    }
+
+    #[test]
+    fn el_progreso_de_otra_version_no_toca_el_aviso_de_esta() {
+        let mut t = ToastsRes::default();
+        update_toast(&mut t, true);
+        t.show_update_progress("v0.9.9", 1, Some(2));
+        assert_eq!(t.items().len(), 2, "cada version tiene su aviso");
+        assert!(matches!(
+            &t.items()[0].action,
+            Some(ToastAction::Update { tag, .. }) if tag == "v0.2.0"
+        ));
+        assert!(matches!(
+            &t.items()[1].action,
+            Some(ToastAction::UpdateProgress { tag, .. }) if tag == "v0.9.9"
+        ));
+    }
+
+    #[test]
+    fn el_progreso_sin_aviso_previo_lo_crea_porque_pulsar_actualizar_ahora_lo_consumio() {
+        let mut t = ToastsRes::default();
+        t.show_update_progress("v0.2.0", 5, Some(10));
+        assert_eq!(t.items().len(), 1);
+        assert!(t.items()[0].text.contains("50 %"), "{}", t.items()[0].text);
+        t.show_update_error("v0.2.0", "Falló.", None);
+        assert_eq!(t.items().len(), 1, "el error sustituye al progreso");
+    }
+
+    #[test]
+    fn retirar_los_avisos_quita_el_aviso_y_el_error_pero_no_una_descarga_en_curso() {
+        let mut t = ToastsRes::default();
+        update_toast(&mut t, true);
+        t.remove_updates();
+        assert!(t.items().is_empty(), "el aviso se va");
+        update_toast(&mut t, true);
+        t.show_update_error("v0.2.0", "x", None);
+        t.remove_updates();
+        assert!(t.items().is_empty(), "el error tambien");
+        update_toast(&mut t, true);
+        t.show_update_progress("v0.2.0", 1, Some(2));
+        t.remove_updates();
+        assert_eq!(t.items().len(), 1, "no se aborta una descarga que el usuario pidio");
     }
 }
