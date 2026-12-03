@@ -20,7 +20,7 @@ use project_store::settings::load_settings;
 use project_store::StdVfs;
 
 use super::feed::parse_latest_release;
-use super::policy::{decide, should_check, Notice, OPT_OUT_ENV};
+use super::policy::{decide_legacy, should_check, LegacyNotice, OPT_OUT_ENV};
 use super::version::Version;
 use crate::folder_settings::driver::open_in_explorer;
 use crate::folder_settings::{update_settings, FolderSettingsRes};
@@ -213,8 +213,8 @@ pub fn update_check_step(
             if !panel.check_updates() {
                 return;
             }
-            if let Notice::NewVersion(info) =
-                decide(check.local, parsed, check.dismissed.as_deref())
+            if let LegacyNotice::NewVersion(info) =
+                decide_legacy(check.local, parsed, check.dismissed.as_deref())
             {
                 // Un enlace que no es de una Release del repositorio no deja aviso: el boton
                 // «Ver la version» nunca llevaria a ningun sitio.

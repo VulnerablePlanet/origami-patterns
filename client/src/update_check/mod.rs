@@ -1,6 +1,10 @@
-//! Aviso de actualizacion (change `instalador-escritorio`). Solo escritorio.
+//! Aviso de actualizacion (change `instalador-escritorio`) y actualizacion desde la app (change
+//! `actualizacion-automatica`). Solo escritorio.
 
 pub mod driver;
+pub mod endpoints;
 pub mod feed;
+pub mod install_kind;
 pub mod policy;
+pub mod transport;
 pub mod version;
