@@ -697,7 +697,10 @@ fn ureq_solo_en_transport(files: &[(String, String)]) -> Result<(), String> {
     Ok(())
 }
 
-/// `ureq` y `base64` en `client/Cargo.toml`: SOLO bajo la tabla nativa, y en ella.
+/// Dependencias del actualizador que la web NO compila: SOLO en la tabla nativa.
+const DEPS_SOLO_NATIVAS: [&str; 3] = ["ureq", "base64", "minisign-verify"];
+
+/// `ureq`, `base64` y `minisign-verify` en `client/Cargo.toml`: SOLO bajo la tabla nativa, y en ella.
 fn deps_solo_en_tabla_nativa(cargo_cliente: &str) -> Result<(), String> {
     let mut tabla = String::new();
     let mut vistas: Vec<(String, String)> = Vec::new();
@@ -706,14 +709,14 @@ fn deps_solo_en_tabla_nativa(cargo_cliente: &str) -> Result<(), String> {
         if l.starts_with('[') {
             tabla = l.to_string();
         } else if !l.starts_with('#') {
-            for dep in ["ureq", "base64"] {
+            for dep in DEPS_SOLO_NATIVAS {
                 if l.strip_prefix(dep).is_some_and(|r| r.trim_start().starts_with('=')) {
                     vistas.push((dep.to_string(), tabla.clone()));
                 }
             }
         }
     }
-    for dep in ["ureq", "base64"] {
+    for dep in DEPS_SOLO_NATIVAS {
         let donde: Vec<&String> = vistas.iter().filter(|(d, _)| d == dep).map(|(_, t)| t).collect();
         if donde != [&TABLA_NATIVA.to_string()] {
             return Err(format!("`{dep}` debe estar SOLO en {TABLA_NATIVA}: esta en {donde:?}"));
@@ -828,7 +831,7 @@ fn mutacion_mover_ureq_o_base64_fuera_de_la_tabla_nativa_falla() {
     // Con LF: en Windows el checkout puede traer CRLF y las sustituciones de abajo no casarian.
     let cargo = read("client/Cargo.toml").replace("\r\n", "\n");
     deps_solo_en_tabla_nativa(&cargo).unwrap_or_else(|e| panic!("{e}"));
-    for dep in ["ureq", "base64"] {
+    for dep in ["ureq", "base64", "minisign-verify"] {
         let linea = cargo
             .lines()
             .find(|l| l.starts_with(&format!("{dep} =")))
@@ -852,6 +855,645 @@ fn mutacion_mover_ureq_o_base64_fuera_de_la_tabla_nativa_falla() {
         let sin = cargo.replacen(&format!("{linea}\n"), "", 1);
         assert!(deps_solo_en_tabla_nativa(&sin).is_err(), "{dep} ausente");
     }
+}
+
+// --- Guardas de la firma y las claves (change `actualizacion-automatica`, lote 2, 2.11) ----------
+//
+// Fijan que la confianza del actualizador es EXACTAMENTE lo versionado: las dos claves publicas de
+// `packaging/keys/`, ninguna privada en el repositorio, y que el modo de depuracion del E2E (las
+// variables `ORIGAMI_UPDATE_TEST_*`) no pueda existir en una build de release. Como el resto, cada
+// una se prueba contra los archivos reales y, por MUTACION, contra una copia estropeada.
+
+const KEYS_RS: &str = "client/src/update_check/keys.rs";
+const CLAVES_DIR: &str = "packaging/keys";
+const TESTDATA_DIR: &str = "client/src/update_check/testdata";
+/// IDs de las dos claves reales (tarea 0.2): los que minisign imprime al generarlas.
+const ID_PRINCIPAL: &str = "AF05B142A5A6D8FB";
+const ID_RESERVA: &str = "B2FAB7F68D6C076D";
+const INCLUDE_PRINCIPAL: &str = "../../../packaging/keys/principal.pub";
+const INCLUDE_RESERVA: &str = "../../../packaging/keys/reserva.pub";
+
+fn base64_de(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Rutas de los `include_str!("...")` del texto, en orden.
+fn includes_de(src: &str) -> Vec<String> {
+    const ABRE: &str = "include_str!(\"";
+    let mut out = Vec::new();
+    let mut resto = src;
+    while let Some(i) = resto.find(ABRE) {
+        resto = &resto[i + ABRE.len()..];
+        let Some(fin) = resto.find('"') else { break };
+        out.push(resto[..fin].to_string());
+        resto = &resto[fin..];
+    }
+    out
+}
+
+/// `keys.rs` embebe EXACTAMENTE las dos `.pub` versionadas (principal y luego reserva) y la carpeta
+/// no guarda ninguna otra: `nombres` son los `.pub` que hay en `packaging/keys/`.
+fn keys_embebe_las_dos_pub(keys_rs: &str, nombres: &[String]) -> Result<(), String> {
+    let prod = produccion(keys_rs);
+    let includes = includes_de(prod);
+    if includes != [INCLUDE_PRINCIPAL, INCLUDE_RESERVA] {
+        return Err(format!(
+            "keys.rs debe embeber exactamente [{INCLUDE_PRINCIPAL}, {INCLUDE_RESERVA}], embebe {includes:?}"
+        ));
+    }
+    // Y cada constante lleva SU archivo (no la una por la otra).
+    for (constante, ruta) in
+        [("PRINCIPAL_PUB", INCLUDE_PRINCIPAL), ("RESERVA_PUB", INCLUDE_RESERVA)]
+    {
+        let decl = prod
+            .find(&format!("pub const {constante}"))
+            .ok_or_else(|| format!("keys.rs no declara `pub const {constante}`"))?;
+        let primera = includes_de(&prod[decl..]).into_iter().next();
+        if primera.as_deref() != Some(ruta) {
+            return Err(format!("`{constante}` debe embeber {ruta}, embebe {primera:?}"));
+        }
+    }
+    if nombres != ["principal.pub", "reserva.pub"] {
+        return Err(format!(
+            "{CLAVES_DIR}/ debe tener solo principal.pub y reserva.pub: {nombres:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// ID (hexadecimal, como lo imprime minisign) de una clave publica, leido de SUS BYTES.
+fn id_de_clave(texto: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let cuerpo = texto.lines().nth(1).ok_or("falta la segunda linea (la clave)")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cuerpo.trim())
+        .map_err(|e| format!("la clave no es base64: {e}"))?;
+    if bytes.len() != 42 || &bytes[..2] != b"Ed" {
+        return Err(format!("no es una clave publica Ed25519 de minisign ({} bytes)", bytes.len()));
+    }
+    // Los 8 bytes del ID van en little-endian; minisign los imprime del ultimo al primero.
+    Ok(bytes[2..10].iter().rev().map(|b| format!("{b:02X}")).collect())
+}
+
+/// Las dos claves reales: sus IDs son los esperados (el del comentario y el de los bytes), son
+/// distintas entre si y ninguna es una de las de prueba (`de_prueba`, texto de cada `.pub`).
+fn claves_reales_ok(principal: &str, reserva: &str, de_prueba: &[String]) -> Result<(), String> {
+    let cuerpo = |t: &str| t.lines().nth(1).unwrap_or("").trim().to_string();
+    for (nombre, texto, esperado) in
+        [("principal", principal, ID_PRINCIPAL), ("reserva", reserva, ID_RESERVA)]
+    {
+        let de_bytes = id_de_clave(texto).map_err(|e| format!("{nombre}: {e}"))?;
+        if de_bytes != esperado {
+            return Err(format!(
+                "{nombre}: los bytes son de la clave {de_bytes}, no de {esperado}"
+            ));
+        }
+        let comentario = texto.lines().next().unwrap_or("");
+        if comentario != format!("untrusted comment: minisign public key {esperado}") {
+            return Err(format!(
+                "{nombre}: el comentario no declara el ID {esperado}: {comentario:?}"
+            ));
+        }
+    }
+    if cuerpo(principal) == cuerpo(reserva) {
+        return Err("la principal y la reserva son la misma clave".to_string());
+    }
+    for (i, prueba) in de_prueba.iter().enumerate() {
+        let c = cuerpo(prueba);
+        if c == cuerpo(principal) || c == cuerpo(reserva) {
+            return Err(format!("la clave de prueba #{i} es una de las dos claves reales"));
+        }
+    }
+    Ok(())
+}
+
+/// Los `.pub` embebidos van en LF (`bytes` sin `\r`) y `.gitattributes` lo impone, y deja los datos
+/// de prueba sin traducir (`-text`) y el script en LF.
+fn pub_en_lf(bytes: &[(String, Vec<u8>)], gitattributes: &str) -> Result<(), String> {
+    for (nombre, contenido) in bytes {
+        if contenido.contains(&b'\r') {
+            return Err(format!("{nombre} tiene CRLF: el binario embeberia otros bytes"));
+        }
+    }
+    // Atributos de la regla que empieza por `patron` (la ultima manda en git; aqui solo hay una).
+    let atributos = |patron: &str| -> Option<Vec<String>> {
+        gitattributes
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.strip_prefix(patron))
+            .find(|resto| resto.starts_with(char::is_whitespace))
+            .map(|resto| resto.split_whitespace().map(str::to_string).collect())
+    };
+    let tiene = |attrs: &[String], a: &str| attrs.iter().any(|x| x == a);
+    let claves = atributos("packaging/keys/*.pub")
+        .ok_or(".gitattributes no tiene regla para packaging/keys/*.pub")?;
+    if !tiene(&claves, "text") || !tiene(&claves, "eol=lf") {
+        return Err(format!("las claves necesitan `text eol=lf`: {claves:?}"));
+    }
+    let datos = atributos("client/src/update_check/testdata/*")
+        .ok_or(".gitattributes no tiene regla para los datos de prueba")?;
+    if !tiene(&datos, "-text") {
+        return Err(format!("los datos de prueba necesitan `-text`: {datos:?}"));
+    }
+    let script = atributos("client/src/update_check/testdata/generar.sh")
+        .ok_or(".gitattributes no tiene regla para generar.sh")?;
+    if !tiene(&script, "text") || !tiene(&script, "eol=lf") {
+        return Err(format!("generar.sh necesita `text eol=lf`: {script:?}"));
+    }
+    Ok(())
+}
+
+/// Ninguna clave PRIVADA minisign en `files` (nombre, contenido). Sin excepciones: ni siquiera de
+/// prueba (`generar.sh` las crea en un directorio temporal del contenedor).
+fn sin_claves_privadas(files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    // El cuerpo de una clave secreta empieza por `Ed` + el algoritmo de derivacion (`Sc` con
+    // contrasena, dos ceros sin ella: `-W`) + `B2`. Se calcula, no se escribe, para que este
+    // archivo no contenga lo que busca. NO depende del comentario, que se puede editar.
+    let prefijos = [
+        base64_de(&[0x45, 0x64, 0x53, 0x63, 0x42, 0x32]),
+        base64_de(&[0x45, 0x64, 0x00, 0x00, 0x42, 0x32]),
+    ];
+    // Una clave real son 212 caracteres; la prosa que la menciona no llega ni de lejos.
+    const LARGO_MINIMO: usize = 150;
+    let es_base64 = |l: &str| l.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+    let frase = frase_de_clave_secreta();
+    for (nombre, bytes) in files {
+        let texto = String::from_utf8_lossy(bytes);
+        let lineas: Vec<&str> = texto.lines().map(str::trim).collect();
+        for (i, l) in lineas.iter().enumerate() {
+            if l.len() >= LARGO_MINIMO && prefijos.iter().any(|p| l.starts_with(p.as_str())) {
+                return Err(format!(
+                    "{nombre}:{}: parece el cuerpo de una clave privada minisign",
+                    i + 1
+                ));
+            }
+            // Con el comentario de minisign encima: la siguiente linea larga en base64 es la clave.
+            if l.contains(&frase) {
+                let siguiente = lineas[i + 1..].iter().find(|s| !s.is_empty());
+                if siguiente.is_some_and(|s| s.len() >= LARGO_MINIMO && es_base64(s)) {
+                    return Err(format!(
+                        "{nombre}:{}: comentario de clave privada minisign",
+                        i + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `ORIGAMI_UPDATE_TEST_` solo aparece dentro de items bajo `#[cfg(debug_assertions)]` en el
+/// codigo de PRODUCCION de `files`, y aparece al menos una vez (si no, la guarda no vigila nada).
+fn test_env_solo_bajo_cfg(files: &[(String, String)]) -> Result<(), String> {
+    const NOMBRE: &str = concat!("ORIGAMI_UPDATE_", "TEST_");
+    let mut vistas = 0;
+    for (archivo, src) in files {
+        let regiones = regiones_cfg_debug(src);
+        for (i, _) in src.match_indices(NOMBRE) {
+            vistas += 1;
+            if !regiones.iter().any(|&(desde, hasta)| desde <= i && i < hasta) {
+                let linea = src[..i].matches('\n').count() + 1;
+                return Err(format!(
+                    "{archivo}:{linea}: `{NOMBRE}*` fuera de un item `#[cfg(debug_assertions)]`"
+                ));
+            }
+        }
+    }
+    if vistas == 0 {
+        return Err(format!("ningun `{NOMBRE}*` en el codigo: la guarda no vigila nada"));
+    }
+    Ok(())
+}
+
+/// Tramos `[desde, hasta)` del texto que son un item (o un bloque) con la linea EXACTA
+/// `#[cfg(debug_assertions)]` encima (`cfg(not(debug_assertions))` no cuenta).
+fn regiones_cfg_debug(src: &str) -> Vec<(usize, usize)> {
+    let mut regiones = Vec::new();
+    let mut desplazamiento = 0;
+    for linea in src.split_inclusive('\n') {
+        if linea.trim() == "#[cfg(debug_assertions)]" {
+            if let Some(fin) = fin_del_item(src, desplazamiento + linea.len()) {
+                regiones.push((desplazamiento, fin));
+            }
+        }
+        desplazamiento += linea.len();
+    }
+    regiones
+}
+
+/// Donde acaba el item que empieza en `desde`: en el `;` de nivel 0 o en la `}` que cierra su
+/// primera `{`. Salta comentarios de linea y cadenas (las llaves de `format!` van entre comillas).
+fn fin_del_item(src: &str, desde: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    let (mut i, mut nivel) = (desde, 0i32);
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' => nivel += 1,
+            b'}' => {
+                nivel -= 1;
+                if nivel == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b';' if nivel == 0 => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn nombres_pub(dir: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(repo_root().join(dir))
+        .unwrap_or_else(|e| panic!("{dir}: {e}"))
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pub"))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Texto de cada `.pub` de los datos de prueba.
+fn pub_de_prueba() -> Vec<String> {
+    nombres_pub(TESTDATA_DIR).iter().map(|n| read(&format!("{TESTDATA_DIR}/{n}"))).collect()
+}
+
+/// Todos los archivos del repositorio (versionados o nuevos y no ignorados), con su contenido.
+/// Hasta 1 MiB cada uno: una clave privada ocupa unos 300 bytes.
+fn archivos_del_repo() -> Vec<(String, Vec<u8>)> {
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .current_dir(repo_root())
+        .output()
+        .expect("`git` esta disponible (las guardas lo usan para listar los archivos)");
+    assert!(out.status.success(), "git ls-files fallo");
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| {
+            let path = repo_root().join(n);
+            let small = fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20)?;
+            let _ = small;
+            Some((n.to_string(), fs::read(&path).ok()?))
+        })
+        .collect()
+}
+
+/// Los `.rs` de `client/src/` (recursivo) con su codigo de produccion, SIN `packaging_guards.rs`:
+/// es un archivo solo de pruebas y cita la variable a proposito para vigilarla.
+fn fuentes_de_client_en_produccion() -> Vec<(String, String)> {
+    fn recorre(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in fs::read_dir(dir).expect("client/src").filter_map(Result::ok) {
+            let p = e.path();
+            if p.is_dir() {
+                recorre(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && p.file_name().is_some_and(|n| n != "packaging_guards.rs")
+            {
+                let src = fs::read_to_string(&p).unwrap();
+                let rel = p.strip_prefix(repo_root()).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, produccion(&src).to_string()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    recorre(&repo_root().join("client/src"), &mut out);
+    out.sort();
+    out
+}
+
+fn ok_o_panico(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("{e}");
+    }
+}
+
+/// Con LF: en Windows el checkout puede traer CRLF y las sustituciones no casarian.
+fn lf(texto: &str) -> String {
+    texto.replace("\r\n", "\n")
+}
+
+#[test]
+fn keys_rs_embebe_exactamente_las_dos_pub_versionadas() {
+    ok_o_panico(keys_embebe_las_dos_pub(&read(KEYS_RS), &nombres_pub(CLAVES_DIR)));
+    assert_eq!(nombres_pub(CLAVES_DIR), ["principal.pub", "reserva.pub"]);
+}
+
+#[test]
+fn mutacion_cambiar_lo_que_embebe_keys_rs_falla() {
+    let keys = lf(&read(KEYS_RS));
+    let nombres = nombres_pub(CLAVES_DIR);
+    ok_o_panico(keys_embebe_las_dos_pub(&keys, &nombres));
+    assert_eq!(includes_de(produccion(&keys)), [INCLUDE_PRINCIPAL, INCLUDE_RESERVA]);
+    let mut casos: Vec<(&str, String, Vec<String>)> = vec![
+        // La principal apunta a la reserva (dos veces la misma).
+        ("misma clave dos veces", keys.replacen(INCLUDE_PRINCIPAL, INCLUDE_RESERVA, 1), nombres.clone()),
+        // Una ruta que ya no es la versionada.
+        (
+            "otra ruta",
+            keys.replacen(INCLUDE_RESERVA, "testdata/prueba-reserva.pub", 1),
+            nombres.clone(),
+        ),
+        (
+            "ruta de la principal cambiada",
+            keys.replacen(INCLUDE_PRINCIPAL, "../../../packaging/keys/principal-vieja.pub", 1),
+            nombres.clone(),
+        ),
+        // Un tercer include.
+        (
+            "tercer include",
+            keys.replacen(
+                "/// Las claves de produccion",
+                "const EXTRA: &str = include_str!(\"../../../packaging/keys/otra.pub\");\n/// Las claves de produccion",
+                1,
+            ),
+            nombres.clone(),
+        ),
+        // Una `.pub` de mas, o de menos, en la carpeta.
+        ("pub de mas", keys.clone(), [nombres.clone(), vec!["otra.pub".to_string()]].concat()),
+        ("pub de menos", keys.clone(), nombres[..1].to_vec()),
+    ];
+    // Los cuerpos de los tests tambien cuentan: un include SOLO dentro de `mod tests` no vale
+    // como include de produccion.
+    casos.push((
+        "sin includes en produccion",
+        keys.replace("include_str!", "concat!"),
+        nombres.clone(),
+    ));
+    for (nombre, texto, carpeta) in casos {
+        assert!((&texto, &carpeta) != (&keys, &nombres), "{nombre}: la mutacion no cambio nada");
+        assert!(keys_embebe_las_dos_pub(&texto, &carpeta).is_err(), "{nombre}");
+    }
+}
+
+#[test]
+fn las_dos_claves_reales_tienen_su_id_son_distintas_y_no_son_las_de_prueba() {
+    let principal = read(&format!("{CLAVES_DIR}/principal.pub"));
+    let reserva = read(&format!("{CLAVES_DIR}/reserva.pub"));
+    let prueba = pub_de_prueba();
+    assert!(prueba.len() >= 3, "las claves de prueba existen: {}", prueba.len());
+    ok_o_panico(claves_reales_ok(&principal, &reserva, &prueba));
+    assert_eq!(id_de_clave(&principal).unwrap(), ID_PRINCIPAL);
+    assert_eq!(id_de_clave(&reserva).unwrap(), ID_RESERVA);
+}
+
+#[test]
+fn mutacion_estropear_las_claves_reales_hace_fallar_la_guarda() {
+    let principal = lf(&read(&format!("{CLAVES_DIR}/principal.pub")));
+    let reserva = lf(&read(&format!("{CLAVES_DIR}/reserva.pub")));
+    let prueba = pub_de_prueba();
+    ok_o_panico(claves_reales_ok(&principal, &reserva, &prueba));
+    let cuerpo = |t: &str| t.lines().nth(1).unwrap().to_string();
+    let casos: Vec<(&str, String, String)> = vec![
+        ("la principal es la reserva", reserva.clone(), reserva.clone()),
+        ("la reserva es la principal", principal.clone(), principal.clone()),
+        ("intercambiadas", reserva.clone(), principal.clone()),
+        (
+            "comentario con otro ID",
+            principal.replacen(ID_PRINCIPAL, "0000000000000000", 1),
+            reserva.clone(),
+        ),
+        (
+            "bytes de otra clave bajo el ID de la principal",
+            principal.replacen(&cuerpo(&principal), &cuerpo(&reserva), 1),
+            reserva.clone(),
+        ),
+        ("la principal es una de prueba", prueba[0].clone(), reserva.clone()),
+        ("la reserva es una de prueba", principal.clone(), prueba[1].clone()),
+        ("clave ilegible", "no es una clave".to_string(), reserva.clone()),
+    ];
+    for (nombre, p, r) in casos {
+        assert!(claves_reales_ok(&p, &r, &prueba).is_err(), "{nombre}");
+    }
+}
+
+#[test]
+fn los_pub_embebidos_van_en_lf_y_gitattributes_lo_impone() {
+    let bytes: Vec<(String, Vec<u8>)> = nombres_pub(CLAVES_DIR)
+        .into_iter()
+        .map(|n| {
+            let path = format!("{CLAVES_DIR}/{n}");
+            (path.clone(), fs::read(repo_root().join(path)).unwrap())
+        })
+        .collect();
+    assert_eq!(bytes.len(), 2);
+    ok_o_panico(pub_en_lf(&bytes, &read(".gitattributes")));
+}
+
+#[test]
+fn mutacion_crlf_o_sin_regla_en_gitattributes_falla() {
+    let bytes: Vec<(String, Vec<u8>)> = nombres_pub(CLAVES_DIR)
+        .into_iter()
+        .map(|n| {
+            let path = format!("{CLAVES_DIR}/{n}");
+            (path.clone(), fs::read(repo_root().join(path)).unwrap())
+        })
+        .collect();
+    let ga = lf(&read(".gitattributes"));
+    ok_o_panico(pub_en_lf(&bytes, &ga));
+    // Un `.pub` con CRLF (lo que escribe minisign en Windows).
+    let mut con_crlf = bytes.clone();
+    con_crlf[1].1 =
+        String::from_utf8(con_crlf[1].1.clone()).unwrap().replace('\n', "\r\n").into_bytes();
+    assert_ne!(con_crlf, bytes);
+    assert!(pub_en_lf(&con_crlf, &ga).is_err(), "CRLF");
+    // La regla de las claves, quitada o debilitada.
+    let regla = "packaging/keys/*.pub text eol=lf";
+    assert!(ga.contains(regla));
+    for (nombre, mala) in [
+        ("sin regla", ga.replace(regla, "")),
+        ("sin eol=lf", ga.replace(regla, "packaging/keys/*.pub text")),
+        ("-text", ga.replace(regla, "packaging/keys/*.pub -text")),
+        ("eol=crlf", ga.replace(regla, "packaging/keys/*.pub text eol=crlf")),
+        // Los datos de prueba: sin `-text`, un checkout con autocrlf los corromperia.
+        (
+            "testdata traducible",
+            ga.replace(
+                "client/src/update_check/testdata/* -text",
+                "client/src/update_check/testdata/* text",
+            ),
+        ),
+        (
+            "script sin LF",
+            ga.replace("testdata/generar.sh text eol=lf", "testdata/generar.sh text"),
+        ),
+    ] {
+        assert_ne!(mala, ga, "{nombre}: la mutacion no cambio nada");
+        assert!(pub_en_lf(&bytes, &mala).is_err(), "{nombre}");
+    }
+}
+
+/// Una clave privada minisign de EJEMPLO (los mismos 158 bytes de forma que la real, con el
+/// relleno que sea): se construye en tiempo de ejecucion para que este archivo no contenga el
+/// texto que la guarda busca. `kdf` es `Sc` con contrasena y `00 00` sin ella (`-W`).
+fn clave_privada_de_ejemplo(kdf: [u8; 2], comentario: Option<&str>) -> Vec<u8> {
+    let mut cuerpo = vec![0x45, 0x64, kdf[0], kdf[1], 0x42, 0x32];
+    cuerpo.resize(158, 7);
+    let mut texto = String::new();
+    if let Some(c) = comentario {
+        texto.push_str(&format!("untrusted comment: {c}\n"));
+    }
+    texto.push_str(&base64_de(&cuerpo));
+    texto.push('\n');
+    texto.into_bytes()
+}
+
+/// Lo que minisign escribe como comentario de una clave secreta (con o sin contrasena). Partido
+/// en dos para que no aparezca entero en este archivo.
+fn frase_de_clave_secreta() -> String {
+    concat!("minisign encrypted ", "secret key").to_string()
+}
+
+#[test]
+fn el_repositorio_no_contiene_ninguna_clave_privada() {
+    let files = archivos_del_repo();
+    // Sin excepciones: esta guarda tambien lee su propio archivo y los datos de prueba.
+    for esperado in
+        ["client/src/packaging_guards.rs", "client/src/update_check/testdata/generar.sh"]
+    {
+        assert!(files.iter().any(|(n, _)| n == esperado), "{esperado} se escanea");
+    }
+    ok_o_panico(sin_claves_privadas(&files));
+}
+
+#[test]
+fn mutacion_una_clave_privada_en_cualquier_forma_hace_fallar_la_guarda() {
+    let limpios = vec![("a.txt".to_string(), b"nada".to_vec())];
+    ok_o_panico(sin_claves_privadas(&limpios));
+    let frase = frase_de_clave_secreta();
+    let casos: Vec<(&str, Vec<u8>)> = vec![
+        ("con contrasena", clave_privada_de_ejemplo(*b"Sc", Some(&frase))),
+        ("sin contrasena (-W)", clave_privada_de_ejemplo([0, 0], Some(&frase))),
+        // El comentario se puede editar: el cuerpo la delata igual.
+        ("comentario editado", clave_privada_de_ejemplo(*b"Sc", Some("mi clave"))),
+        ("sin comentario", clave_privada_de_ejemplo([0, 0], None)),
+        // El cuerpo con otro algoritmo de derivacion: la frase del comentario la delata.
+        ("kdf desconocida bajo el comentario", clave_privada_de_ejemplo(*b"XX", Some(&frase))),
+        // Con CRLF (minisign en Windows).
+        (
+            "con CRLF",
+            String::from_utf8(clave_privada_de_ejemplo(*b"Sc", Some(&frase)))
+                .unwrap()
+                .replace('\n', "\r\n")
+                .into_bytes(),
+        ),
+        // Dentro de un archivo mas grande.
+        (
+            "dentro de otro archivo",
+            [
+                b"# notas\n\n".to_vec(),
+                clave_privada_de_ejemplo([0, 0], Some(&frase)),
+                b"\nfin\n".to_vec(),
+            ]
+            .concat(),
+        ),
+    ];
+    for (nombre, bytes) in casos {
+        let mut sucios = limpios.clone();
+        sucios.push(("secreta.key".to_string(), bytes));
+        assert!(sin_claves_privadas(&sucios).is_err(), "{nombre}");
+    }
+}
+
+#[test]
+fn la_guarda_de_claves_privadas_no_se_dispara_con_lo_que_no_lo_es() {
+    let frase = frase_de_clave_secreta();
+    let publica = lf(&read(&format!("{CLAVES_DIR}/principal.pub")));
+    let no_son: Vec<(&str, Vec<u8>)> = vec![
+        ("clave publica", publica.into_bytes()),
+        // La documentacion menciona la frase: sin el cuerpo de una clave detras no es una clave.
+        (
+            "prosa con la frase",
+            format!("el comentario es `{frase}` en ambas formas\n").into_bytes(),
+        ),
+        ("la frase y una linea corta", format!("untrusted comment: {frase}\nRWQ=\n").into_bytes()),
+        ("una firma", b"untrusted comment: signature from minisign secret key\nRUQabc\n".to_vec()),
+        ("binario", vec![0u8, 255, 10, 13, 0, 1, 2]),
+    ];
+    for (nombre, bytes) in no_son {
+        ok_o_panico(
+            sin_claves_privadas(&[(nombre.to_string(), bytes)])
+                .map_err(|e| format!("{nombre}: {e}")),
+        );
+    }
+}
+
+#[test]
+fn la_variable_de_prueba_solo_existe_bajo_cfg_debug_assertions() {
+    ok_o_panico(test_env_solo_bajo_cfg(&fuentes_de_client_en_produccion()));
+}
+
+#[test]
+fn mutacion_la_variable_de_prueba_fuera_del_cfg_hace_fallar_la_guarda() {
+    let limpios = fuentes_de_client_en_produccion();
+    ok_o_panico(test_env_solo_bajo_cfg(&limpios));
+    let i = limpios.iter().position(|(n, _)| n.ends_with("update_check/keys.rs")).unwrap();
+    let keys = lf(&limpios[i].1);
+    let con = |texto: String| {
+        let mut v = limpios.clone();
+        v[i].1 = texto;
+        v
+    };
+    // Quitar el `cfg` del modulo que lee las variables (el caso de la spec).
+    let sin_cfg =
+        keys.replacen("\n#[cfg(debug_assertions)]\npub mod prueba", "\npub mod prueba", 1);
+    assert_ne!(sin_cfg, keys, "la mutacion no cambio nada");
+    assert!(test_env_solo_bajo_cfg(&con(sin_cfg)).is_err(), "sin cfg");
+    // Un `cfg` de otra cosa no cuenta.
+    let otro_cfg = keys.replacen(
+        "\n#[cfg(debug_assertions)]\npub mod prueba",
+        "\n#[cfg(not(debug_assertions))]\npub mod prueba",
+        1,
+    );
+    assert_ne!(otro_cfg, keys);
+    assert!(test_env_solo_bajo_cfg(&con(otro_cfg)).is_err(), "cfg(not(debug_assertions))");
+    // La variable citada fuera de cualquier region, aunque sea en un comentario o en otro archivo.
+    let literal = concat!("ORIGAMI_UPDATE_", "TEST_FEED");
+    for (nombre, extra) in [
+        ("constante suelta", format!("\nconst X: &str = \"{literal}\";\n")),
+        ("comentario suelto", format!("\n// {literal}\n")),
+        ("lectura directa", format!("\nfn f() {{ let _ = std::env::var(\"{literal}\"); }}\n")),
+    ] {
+        let mut suelto = limpios.clone();
+        let j = suelto.iter().position(|(n, _)| n.ends_with("update_check/driver.rs")).unwrap();
+        suelto[j].1.push_str(&extra);
+        assert!(test_env_solo_bajo_cfg(&suelto).is_err(), "{nombre}");
+    }
+    // Y la guarda no vigila nada si la variable desaparece del todo.
+    let sin_variable: Vec<(String, String)> = limpios
+        .iter()
+        .map(|(n, s)| (n.clone(), s.replace("ORIGAMI_UPDATE_TEST_", "OTRA_")))
+        .collect();
+    assert!(test_env_solo_bajo_cfg(&sin_variable).is_err(), "sin la variable");
+}
+
+#[test]
+fn la_guarda_de_cfg_acepta_la_variable_dentro_de_un_item_con_cfg() {
+    let literal = concat!("ORIGAMI_UPDATE_", "TEST_FEED");
+    let src = format!(
+        "#[cfg(debug_assertions)]\npub const A: &str = \"{literal}\";\n\n#[cfg(debug_assertions)]\npub mod prueba {{\n    pub fn f() {{ let _ = \"{literal}\"; }}\n}}\n"
+    );
+    assert_eq!(test_env_solo_bajo_cfg(&[("a.rs".to_string(), src)]), Ok(()));
+    // Un item con cfg NO cubre al siguiente.
+    let dos = format!(
+        "#[cfg(debug_assertions)]\npub const A: &str = \"{literal}\";\npub const B: &str = \"{literal}\";\n"
+    );
+    assert!(test_env_solo_bajo_cfg(&[("a.rs".to_string(), dos)]).is_err());
 }
 
 /// Spec desktop-logging, «sin consola en release»: el subsistema `windows` solo con
