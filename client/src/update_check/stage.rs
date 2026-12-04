@@ -10,6 +10,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use minisign_verify::PublicKey;
 
@@ -222,6 +223,101 @@ fn original_mode(appimage: &Path) -> Result<Option<u32>, StageError> {
     {
         let _ = meta;
         Ok(None)
+    }
+}
+
+/// Cuanto debe llevar un resto en disco para que la limpieza lo borre. Otra instancia de la app
+/// puede estar PREPARANDO una actualizacion justo ahora (escribiendo el `.part` o el instalador, o
+/// esperando a cerrar para lanzarlo): lo que se modifico hace poco no es un resto.
+pub const LEFTOVER_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// Lo que hizo la limpieza (informativo: nunca es un error).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CleanupReport {
+    /// Restos borrados.
+    pub removed: usize,
+    /// Restos que se dejan por ser recientes (pueden ser de otra instancia).
+    pub kept_recent: usize,
+    /// Restos que no se pudieron borrar (p. ej. el instalador sigue en ejecucion en Windows).
+    pub failed: usize,
+}
+
+/// Limpieza al arrancar: borra los restos de un intento anterior y NADA mas.
+///
+/// - el `.<nombre>.update.part` del AppImage PROPIO (`appimage`), si lo hay;
+/// - los archivos que creo `stage_nsis` dentro de `<temp_root>/origami-patterns-update` (y la
+///   carpeta, si queda vacia).
+///
+/// Nunca toca proyectos, ajustes, cache ni registros, ni se sale de esos dos sitios. Un enlace
+/// simbolico se quita SIN seguirlo. Lo reciente (menos de `min_age`) se deja: puede ser de otra
+/// instancia que esta preparando una actualizacion. Un fallo al borrar se cuenta y se sigue: en
+/// Windows el instalador de la actualizacion que acaba de terminar puede seguir en ejecucion y no
+/// dejarse borrar; se borrara en el siguiente arranque. NO devuelve `Result`: nada de esto debe
+/// poder impedir que la app arranque.
+pub fn cleanup_leftovers(
+    appimage: Option<&Path>,
+    temp_root: &Path,
+    now: SystemTime,
+    min_age: Duration,
+) -> CleanupReport {
+    let mut report = CleanupReport::default();
+    if let Some(appimage) = appimage {
+        sweep(&part_path(appimage), now, min_age, &mut report);
+    }
+    let dir = temp_root.join(NSIS_DIR);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_symlink() => sweep(&dir, now, min_age, &mut report),
+        Ok(meta) if meta.is_dir() => {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    if is_nsis_leftover(&entry.file_name()) {
+                        sweep(&entry.path(), now, min_age, &mut report);
+                    }
+                }
+            }
+            // Solo si la propia carpeta tampoco es reciente (otra instancia pudo acabar de
+            // crearla) y esta vacia: `remove_dir` falla si no lo esta, y eso esta bien.
+            if is_old(&dir, now, min_age) == Some(true) {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+        _ => {}
+    }
+    report
+}
+
+/// Lo que `stage_nsis` deja en su carpeta: el instalador y su temporal.
+fn is_nsis_leftover(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| {
+        n.starts_with("origami-patterns-") && (n.ends_with("-setup.exe") || n.ends_with(".exe.tmp"))
+    })
+}
+
+/// `Some(true)` si `path` (sin seguir enlaces) lleva al menos `min_age` sin modificarse. `None` si
+/// no se puede saber; un reloj que va por detras de la modificacion cuenta como RECIENTE.
+fn is_old(path: &Path, now: SystemTime, min_age: Duration) -> Option<bool> {
+    let modified = fs::symlink_metadata(path).ok()?.modified().ok()?;
+    Some(now.duration_since(modified).is_ok_and(|age| age >= min_age))
+}
+
+/// Borra un resto si es un archivo (o un enlace) viejo; las carpetas no se tocan.
+fn sweep(path: &Path, now: SystemTime, min_age: Duration, report: &mut CleanupReport) {
+    let Ok(meta) = fs::symlink_metadata(path) else { return };
+    let is_link = meta.file_type().is_symlink();
+    if meta.is_dir() && !is_link {
+        return;
+    }
+    match is_old(path, now, min_age) {
+        Some(true) => {
+            let gone = if is_link { remove_link(path) } else { fs::remove_file(path) };
+            if gone.is_ok() {
+                report.removed += 1;
+            } else {
+                report.failed += 1;
+            }
+        }
+        Some(false) => report.kept_recent += 1,
+        None => report.failed += 1,
     }
 }
 
@@ -507,5 +603,144 @@ mod tests {
         assert!(!fs::symlink_metadata(&staged.part).unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&staged.part).unwrap(), CARGA);
         assert_eq!(fs::read(&victima).unwrap(), b"no tocar");
+    }
+
+    // --- 3.5: limpieza al arrancar -------------------------------------------------------------
+
+    /// Una hora despues de crearlo todo: con el tope de 10 minutos, todo es un resto viejo.
+    fn dentro_de_una_hora() -> SystemTime {
+        SystemTime::now() + Duration::from_secs(3600)
+    }
+
+    fn escribe(ruta: &Path, texto: &str) {
+        fs::create_dir_all(ruta.parent().unwrap()).unwrap();
+        fs::write(ruta, texto).unwrap();
+    }
+
+    #[test]
+    fn borra_el_part_huerfano_junto_al_appimage_y_no_toca_nada_mas() {
+        let apps = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let appimage = apps.path().join("Origami.AppImage");
+        escribe(&appimage, "el appimage");
+        escribe(&apps.path().join(".Origami.AppImage.update.part"), "huerfano");
+        // Del AppImage de OTRO nombre y archivos sueltos: no son suyos.
+        escribe(&apps.path().join(".Otro.AppImage.update.part"), "de otro");
+        escribe(&apps.path().join("notas.txt"), "mis notas");
+        let r = cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r, CleanupReport { removed: 1, kept_recent: 0, failed: 0 });
+        assert_eq!(nombres(apps.path()), [".Otro.AppImage.update.part", "Origami.AppImage", "notas.txt"]);
+        assert_eq!(fs::read(&appimage).unwrap(), b"el appimage");
+    }
+
+    #[test]
+    fn borra_la_carpeta_temporal_nsis_vieja_y_solo_esa() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(NSIS_DIR);
+        escribe(&dir.join("origami-patterns-0.2.0-setup.exe"), "instalador");
+        escribe(&dir.join("origami-patterns-0.3.0-setup.exe.tmp"), "parcial");
+        // Vecinos que NO son suyos: otra carpeta, otra con nombre parecido, un archivo suelto.
+        escribe(&temp.path().join("otra-cosa").join("x.txt"), "x");
+        escribe(&temp.path().join("origami-patterns-update-otra").join("y.txt"), "y");
+        escribe(&temp.path().join("origami-patterns-0.2.0-setup.exe"), "fuera de la carpeta");
+        let r = cleanup_leftovers(None, temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r, CleanupReport { removed: 2, kept_recent: 0, failed: 0 });
+        assert_eq!(
+            nombres(temp.path()),
+            ["origami-patterns-0.2.0-setup.exe", "origami-patterns-update-otra", "otra-cosa"]
+        );
+        assert_eq!(fs::read(temp.path().join("otra-cosa").join("x.txt")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn dentro_de_la_carpeta_solo_borra_lo_que_el_creo() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join(NSIS_DIR);
+        escribe(&dir.join("origami-patterns-0.2.0-setup.exe"), "instalador");
+        escribe(&dir.join("notas.txt"), "no es del actualizador");
+        escribe(&dir.join("subcarpeta").join("z"), "z");
+        let r = cleanup_leftovers(None, temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r.removed, 1);
+        // La carpeta se queda: no esta vacia.
+        assert_eq!(nombres(&dir), ["notas.txt", "subcarpeta"]);
+    }
+
+    #[test]
+    fn un_resto_reciente_podria_ser_de_otra_instancia_y_se_deja() {
+        let apps = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let appimage = apps.path().join("Origami.AppImage");
+        escribe(&appimage, "el appimage");
+        escribe(&apps.path().join(".Origami.AppImage.update.part"), "se esta escribiendo");
+        escribe(&temp.path().join(NSIS_DIR).join("origami-patterns-0.2.0-setup.exe"), "preparado");
+        // `ahora` de verdad: lo recien escrito tiene segundos, no 10 minutos.
+        let r = cleanup_leftovers(Some(&appimage), temp.path(), SystemTime::now(), LEFTOVER_MIN_AGE);
+        assert_eq!(r, CleanupReport { removed: 0, kept_recent: 2, failed: 0 });
+        assert!(apps.path().join(".Origami.AppImage.update.part").exists());
+        assert!(temp.path().join(NSIS_DIR).join("origami-patterns-0.2.0-setup.exe").exists());
+        // Con un reloj ANTERIOR a la modificacion (reloj retrasado) tampoco se borra: ante la duda, se deja.
+        let pasado = SystemTime::now() - Duration::from_secs(3600);
+        let r = cleanup_leftovers(Some(&appimage), temp.path(), pasado, LEFTOVER_MIN_AGE);
+        assert_eq!(r.removed, 0);
+    }
+
+    #[test]
+    fn sin_nada_que_limpiar_no_hace_nada_ni_falla() {
+        let temp = tempfile::tempdir().unwrap();
+        let r = cleanup_leftovers(None, temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r, CleanupReport::default());
+        let r = cleanup_leftovers(
+            Some(&temp.path().join("no-existe").join("X.AppImage")),
+            &temp.path().join("tampoco"),
+            dentro_de_una_hora(),
+            LEFTOVER_MIN_AGE,
+        );
+        assert_eq!(r, CleanupReport::default());
+    }
+
+    #[test]
+    fn una_carpeta_con_el_nombre_del_part_no_se_borra() {
+        let apps = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let appimage = apps.path().join("Origami.AppImage");
+        escribe(&appimage, "x");
+        escribe(&apps.path().join(".Origami.AppImage.update.part").join("dentro"), "d");
+        let r = cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r.removed, 0);
+        assert!(apps.path().join(".Origami.AppImage.update.part").join("dentro").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_enlace_simbolico_se_quita_sin_seguirlo() {
+        let apps = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let ajena = tempfile::tempdir().unwrap();
+        escribe(&ajena.path().join("origami-patterns-0.2.0-setup.exe"), "de otro, no tocar");
+        escribe(&ajena.path().join("victima"), "no tocar");
+        // La carpeta NSIS es un enlace a una carpeta ajena; el `.part` es un enlace a un archivo ajeno.
+        std::os::unix::fs::symlink(ajena.path(), temp.path().join(NSIS_DIR)).unwrap();
+        let appimage = apps.path().join("Origami.AppImage");
+        escribe(&appimage, "x");
+        std::os::unix::fs::symlink(ajena.path().join("victima"), part_path(&appimage)).unwrap();
+        let r = cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r, CleanupReport { removed: 2, kept_recent: 0, failed: 0 });
+        assert_eq!(nombres(ajena.path()), ["origami-patterns-0.2.0-setup.exe", "victima"]);
+        assert_eq!(nombres(temp.path()), Vec::<String>::new());
+        assert_eq!(nombres(apps.path()), ["Origami.AppImage"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn un_instalador_aun_en_ejecucion_no_se_puede_borrar_y_se_ignora() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join(NSIS_DIR).join("origami-patterns-0.2.0-setup.exe");
+        escribe(&exe, "en uso");
+        // `share_mode(0)`: nadie mas puede abrirlo ni borrarlo, como un ejecutable en marcha.
+        let _en_uso = fs::OpenOptions::new().read(true).share_mode(0).open(&exe).unwrap();
+        let r = cleanup_leftovers(None, temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        assert_eq!(r, CleanupReport { removed: 0, kept_recent: 0, failed: 1 });
+        assert!(exe.exists());
     }
 }
