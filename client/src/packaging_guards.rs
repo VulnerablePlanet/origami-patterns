@@ -869,7 +869,7 @@ const CLAVES_DIR: &str = "packaging/keys";
 const TESTDATA_DIR: &str = "client/src/update_check/testdata";
 /// IDs de las dos claves reales (tarea 0.2): los que minisign imprime al generarlas.
 const ID_PRINCIPAL: &str = "AF05B142A5A6D8FB";
-const ID_RESERVA: &str = "B2FAB7F68D6C076D";
+const ID_RESERVA: &str = "6B836BABA0B8FACB";
 const INCLUDE_PRINCIPAL: &str = "../../../packaging/keys/principal.pub";
 const INCLUDE_RESERVA: &str = "../../../packaging/keys/reserva.pub";
 

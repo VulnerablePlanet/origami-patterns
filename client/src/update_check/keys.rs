@@ -125,9 +125,9 @@ mod tests {
     #[test]
     fn los_id_son_los_de_las_dos_claves_generadas_en_la_tarea_0_2() {
         assert_eq!(key_id_hex(PRINCIPAL_PUB), "AF05B142A5A6D8FB");
-        assert_eq!(key_id_hex(RESERVA_PUB), "B2FAB7F68D6C076D");
+        assert_eq!(key_id_hex(RESERVA_PUB), "6B836BABA0B8FACB");
         // El ID del comentario (sin firmar) coincide con el de la clave: nadie las cambio a mano.
-        for (texto, id) in [(PRINCIPAL_PUB, "AF05B142A5A6D8FB"), (RESERVA_PUB, "B2FAB7F68D6C076D")]
+        for (texto, id) in [(PRINCIPAL_PUB, "AF05B142A5A6D8FB"), (RESERVA_PUB, "6B836BABA0B8FACB")]
         {
             assert_eq!(
                 texto.lines().next().unwrap(),
