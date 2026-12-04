@@ -1,0 +1,328 @@
+//! Preparar el paquete verificado en disco (change `actualizacion-automatica`, lote 3). Solo
+//! escritorio. Aqui solo se ESCRIBE y se limpia: lanzar el instalador o renombrar el AppImage es
+//! del lote 4, despues de que `app.run()` haya vuelto.
+//!
+//! Regla comun: lo que se escribe NUNCA aparece con su nombre definitivo a medias. Se escribe con
+//! otro nombre en la MISMA carpeta (mismo sistema de archivos) y se renombra, o se borra si algo
+//! falla.
+
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use super::signature::{Proof, SigError, VerifiedPackage};
+
+/// Carpeta, dentro de la temporal del sistema, donde se deja el instalador NSIS.
+pub const NSIS_DIR: &str = "origami-patterns-update";
+
+/// Por que no se pudo preparar el paquete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageError {
+    /// Fallo de entrada/salida (texto del sistema; los `io::Error` no se comparan).
+    Io(String),
+    /// Lo escrito no verifica al releerlo del disco.
+    Verify(SigError),
+    /// El destino no es lo que se esperaba (p. ej. un archivo donde va la carpeta).
+    Unsafe(String),
+}
+
+fn io_err(what: &str, e: &io::Error) -> StageError {
+    StageError::Io(format!("{what}: {e}"))
+}
+
+/// El sistema de archivos que necesita preparar un paquete, MINIMO para poder inyectar un fallo
+/// en el punto exacto (escribir a medias, leer algo distinto).
+pub trait StageFs {
+    /// Crea `path` NUEVO (no pisa nada ni sigue un enlace), escribe todo, le pone `mode` si se da
+    /// (solo unix) y lo sincroniza a disco.
+    fn write_new(&self, path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()>;
+    /// Lee el archivo entero (el re-verificado se hace sobre lo que HAY en disco).
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>>;
+    /// Borra un archivo (o un enlace, sin seguirlo).
+    fn remove_file(&self, path: &Path) -> io::Result<()>;
+}
+
+/// El sistema de archivos real.
+pub struct RealFs;
+
+impl StageFs for RealFs {
+    fn write_new(&self, path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+        // `create_new` = O_EXCL: falla si ya hay algo y NO sigue un enlace simbolico plantado.
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        file.write_all(bytes)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            use std::os::unix::fs::PermissionsExt;
+            // Tras crear, no en `open`: el `umask` recortaria el modo del original.
+            file.set_permissions(fs::Permissions::from_mode(mode & 0o777))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
+        file.sync_all()
+    }
+
+    fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+        fs::read(path)
+    }
+
+    fn remove_file(&self, path: &Path) -> io::Result<()> {
+        fs::remove_file(path)
+    }
+}
+
+/// Borra `path` si existe; que no exista no es un error.
+fn remove_if_exists(fs: &dyn StageFs, path: &Path) -> io::Result<()> {
+    match fs.remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Quita `path` si es un enlace simbolico, SIN seguirlo (en Windows un enlace a carpeta se borra
+/// con `remove_dir`).
+fn remove_link(path: &Path) -> io::Result<()> {
+    fs::remove_file(path).or_else(|_| fs::remove_dir(path))
+}
+
+/// `.<nombre>.update.part` en la MISMA carpeta que el AppImage (mismo sistema de archivos: el
+/// `rename` posterior es atomico). Puro.
+pub fn part_path(appimage: &Path) -> PathBuf {
+    let mut name = OsString::from(".");
+    name.push(appimage.file_name().unwrap_or_default());
+    name.push(".update.part");
+    appimage.with_file_name(name)
+}
+
+/// `origami-patterns-<X.Y.Z>-setup.exe`. El nombre sale de la `Version` VERIFICADA (tres numeros):
+/// ni la URL ni el manifiesto aportan una sola letra, asi que no hay nombre que escape de la carpeta.
+pub fn nsis_file_name(version: crate::update_check::version::Version) -> String {
+    format!("origami-patterns-{}.{}.{}-setup.exe", version.major, version.minor, version.patch)
+}
+
+/// El instalador NSIS ya escrito.
+#[derive(Debug, Clone)]
+pub struct StagedNsis {
+    pub path: PathBuf,
+    proof: Proof,
+}
+
+impl StagedNsis {
+    /// Para re-verificar el archivo justo antes de lanzarlo (4.5).
+    pub fn proof(&self) -> &Proof {
+        &self.proof
+    }
+}
+
+/// Escribe el instalador verificado en `<temp_root>/origami-patterns-update/<nombre>`.
+///
+/// Solo acepta un [`VerifiedPackage`]: los bytes que no verificaron no tienen forma de llegar aqui.
+/// Se escribe `<nombre>.tmp` en la misma carpeta y se renombra al nombre definitivo; si algo falla
+/// se borra el temporal, de modo que NUNCA queda un `setup.exe` parcial. Un resto previo (del mismo
+/// nombre o su `.tmp`) se sustituye. La temporal se inyecta: los tests no tocan la real.
+pub fn stage_nsis(
+    pkg: &VerifiedPackage,
+    temp_root: &Path,
+    fs: &dyn StageFs,
+) -> Result<StagedNsis, StageError> {
+    let dir = temp_root.join(NSIS_DIR);
+    prepare_dir(&dir)?;
+    let name = nsis_file_name(pkg.version());
+    let path = dir.join(&name);
+    let tmp = dir.join(format!("{name}.tmp"));
+
+    remove_if_exists(fs, &tmp).map_err(|e| io_err("no se pudo limpiar el temporal previo", &e))?;
+    let written = fs
+        .write_new(&tmp, pkg.bytes(), None)
+        .map_err(|e| io_err("no se pudo escribir el instalador", &e))
+        .and_then(|()| {
+            remove_if_exists(fs, &path)
+                .map_err(|e| io_err("no se pudo sustituir el instalador previo", &e))
+        })
+        .and_then(|()| {
+            std::fs::rename(&tmp, &path).map_err(|e| io_err("no se pudo colocar el instalador", &e))
+        });
+    if let Err(e) = written {
+        // Nada parcial: si el temporal no se pudo borrar, la limpieza del arranque lo recoge.
+        let _ = remove_if_exists(fs, &tmp);
+        return Err(e);
+    }
+    Ok(StagedNsis { path, proof: pkg.proof().clone() })
+}
+
+/// Deja `dir` listo: carpeta real y existente. Un enlace simbolico (plantado en la temporal
+/// compartida) se QUITA sin seguirlo y se crea la carpeta de verdad; un archivo no se toca.
+fn prepare_dir(dir: &Path) -> Result<(), StageError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            remove_link(dir).map_err(|e| io_err("no se pudo quitar el enlace de la carpeta", &e))?;
+        }
+        Ok(meta) if meta.is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(StageError::Unsafe(format!("{} existe y no es una carpeta", dir.display())));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err("no se pudo mirar la carpeta", &e)),
+    }
+    fs::create_dir_all(dir).map_err(|e| io_err("no se pudo crear la carpeta", &e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::update_check::signature::verify_into_package;
+    use crate::update_check::version::Version;
+    use minisign_verify::PublicKey;
+    use std::cell::RefCell;
+
+    pub(super) const CARGA: &[u8] = include_bytes!("testdata/carga.bin");
+    const SIG_020: &str = include_str!("testdata/prueba-principal-v0.2.0.sig");
+    const SIG_030: &str = include_str!("testdata/prueba-principal-v0.3.0.sig");
+
+    pub(super) fn keys() -> Vec<PublicKey> {
+        vec![
+            PublicKey::decode(include_str!("testdata/prueba-principal.pub")).unwrap(),
+            PublicKey::decode(include_str!("testdata/prueba-reserva.pub")).unwrap(),
+        ]
+    }
+
+    pub(super) fn v(s: &str) -> Version {
+        Version::parse(s).unwrap()
+    }
+
+    pub(super) fn paquete(sig: &str, version: &str) -> VerifiedPackage {
+        verify_into_package(CARGA.to_vec(), sig, &keys(), v(version)).expect("paquete de prueba")
+    }
+
+    /// Nombres de lo que hay en una carpeta, ordenados.
+    pub(super) fn nombres(dir: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// Un sistema de archivos que falla donde se le dice. `escribe_a_medias`: crea el archivo con
+    /// la mitad de los bytes y DESPUES falla (el peor caso: queda un parcial en disco).
+    #[derive(Default)]
+    pub(super) struct Falla {
+        pub escribe_a_medias: bool,
+        pub lee_otra_cosa: Option<Vec<u8>>,
+        pub no_borra: bool,
+        pub llamadas: RefCell<Vec<String>>,
+    }
+
+    impl StageFs for Falla {
+        fn write_new(&self, path: &Path, bytes: &[u8], mode: Option<u32>) -> io::Result<()> {
+            self.llamadas.borrow_mut().push(format!("write {}", path.display()));
+            if self.escribe_a_medias {
+                RealFs.write_new(path, &bytes[..bytes.len() / 2], mode)?;
+                return Err(io::Error::other("disco lleno (simulado)"));
+            }
+            RealFs.write_new(path, bytes, mode)
+        }
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            match &self.lee_otra_cosa {
+                Some(otra) => Ok(otra.clone()),
+                None => RealFs.read(path),
+            }
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.llamadas.borrow_mut().push(format!("remove {}", path.display()));
+            if self.no_borra {
+                return Err(io::Error::other("no se puede borrar (simulado)"));
+            }
+            RealFs.remove_file(path)
+        }
+    }
+
+    #[test]
+    fn el_part_vive_junto_al_appimage_y_oculto() {
+        assert_eq!(
+            part_path(Path::new("/home/ana/Apps/Origami.AppImage")),
+            PathBuf::from("/home/ana/Apps/.Origami.AppImage.update.part")
+        );
+        assert_eq!(part_path(Path::new("x")), PathBuf::from(".x.update.part"));
+    }
+
+    // --- 3.3: NSIS -----------------------------------------------------------------------------
+
+    #[test]
+    fn el_instalador_se_escribe_con_el_nombre_de_la_version_verificada() {
+        let raiz = tempfile::tempdir().unwrap();
+        let staged = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &RealFs).unwrap();
+        assert_eq!(
+            staged.path,
+            raiz.path().join("origami-patterns-update").join("origami-patterns-0.2.0-setup.exe")
+        );
+        assert_eq!(fs::read(&staged.path).unwrap(), CARGA);
+        assert_eq!(nombres(&raiz.path().join(NSIS_DIR)), ["origami-patterns-0.2.0-setup.exe"]);
+        // El nombre sale de la version verificada, no de nada mas.
+        let otra = stage_nsis(&paquete(SIG_030, "0.3.0"), raiz.path(), &RealFs).unwrap();
+        assert_eq!(otra.path.file_name().unwrap(), "origami-patterns-0.3.0-setup.exe");
+        // La prueba que se entrega sirve para re-verificar el archivo escrito.
+        assert_eq!(staged.proof().recheck(&fs::read(&staged.path).unwrap(), &keys()), Ok(()));
+    }
+
+    #[test]
+    fn un_resto_previo_se_sustituye() {
+        let raiz = tempfile::tempdir().unwrap();
+        let dir = raiz.path().join(NSIS_DIR);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("origami-patterns-0.2.0-setup.exe"), b"resto viejo").unwrap();
+        fs::write(dir.join("origami-patterns-0.2.0-setup.exe.tmp"), b"parcial viejo").unwrap();
+        let staged = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &RealFs).unwrap();
+        assert_eq!(fs::read(&staged.path).unwrap(), CARGA);
+        assert_eq!(nombres(&dir), ["origami-patterns-0.2.0-setup.exe"]);
+    }
+
+    #[test]
+    fn un_error_al_escribir_no_deja_archivo_parcial() {
+        let raiz = tempfile::tempdir().unwrap();
+        let falla = Falla { escribe_a_medias: true, ..Falla::default() };
+        let err = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &falla).unwrap_err();
+        assert!(matches!(err, StageError::Io(_)), "{err:?}");
+        // Ni el definitivo ni el temporal: la carpeta queda vacia.
+        assert_eq!(nombres(&raiz.path().join(NSIS_DIR)), Vec::<String>::new());
+    }
+
+    #[test]
+    fn un_error_al_sustituir_borra_el_temporal_y_no_toca_otra_cosa() {
+        let raiz = tempfile::tempdir().unwrap();
+        let dir = raiz.path().join(NSIS_DIR);
+        // Donde va el instalador hay una carpeta con contenido: ni se borra ni se renombra encima.
+        let estorbo = dir.join("origami-patterns-0.2.0-setup.exe");
+        fs::create_dir_all(&estorbo).unwrap();
+        fs::write(estorbo.join("dentro"), b"x").unwrap();
+        let err = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &RealFs).unwrap_err();
+        assert!(matches!(err, StageError::Io(_)), "{err:?}");
+        assert_eq!(nombres(&dir), ["origami-patterns-0.2.0-setup.exe"]);
+        assert_eq!(fs::read(estorbo.join("dentro")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn si_la_ruta_de_la_carpeta_es_un_archivo_no_se_escribe() {
+        let raiz = tempfile::tempdir().unwrap();
+        fs::write(raiz.path().join(NSIS_DIR), b"soy un archivo").unwrap();
+        let err = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &RealFs).unwrap_err();
+        assert!(matches!(err, StageError::Unsafe(_)), "{err:?}");
+        assert_eq!(fs::read(raiz.path().join(NSIS_DIR)).unwrap(), b"soy un archivo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn si_la_carpeta_es_un_enlace_simbolico_se_quita_el_enlace_y_no_se_sigue() {
+        let raiz = tempfile::tempdir().unwrap();
+        let ajena = tempfile::tempdir().unwrap();
+        fs::write(ajena.path().join("importante"), b"no tocar").unwrap();
+        std::os::unix::fs::symlink(ajena.path(), raiz.path().join(NSIS_DIR)).unwrap();
+        let staged = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &RealFs).unwrap();
+        // Se escribio en una carpeta REAL nueva, y la ajena sigue como estaba.
+        assert!(!fs::symlink_metadata(raiz.path().join(NSIS_DIR)).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&staged.path).unwrap(), CARGA);
+        assert_eq!(nombres(ajena.path()), ["importante"]);
+        assert_eq!(fs::read(ajena.path().join("importante")).unwrap(), b"no tocar");
+    }
+}

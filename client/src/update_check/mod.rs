@@ -8,5 +8,6 @@ pub mod install_kind;
 pub mod keys;
 pub mod policy;
 pub mod signature;
+pub mod stage;
 pub mod transport;
 pub mod version;

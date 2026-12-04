@@ -78,6 +78,76 @@ pub fn verify_package(
     Err(error)
 }
 
+/// La prueba de que un paquete verifico: la version firmada y la firma. NO lleva los bytes (el
+/// paquete puede pesar 128 MiB): sirve para RE-verificar el archivo que despues se lee del disco
+/// (el `.part` del AppImage, el instalador NSIS justo antes de lanzarlo). Campos privados: solo
+/// una verificacion con exito la construye.
+#[derive(Debug, Clone)]
+pub struct Proof {
+    version: Version,
+    signature: String,
+}
+
+impl Proof {
+    /// La version que firmo la clave (ya igual a la del manifiesto).
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
+    /// Vuelve a verificar `bytes` (releidos del disco) contra la firma y la version de esta prueba.
+    pub fn recheck(&self, bytes: &[u8], keys: &[PublicKey]) -> Result<(), SigError> {
+        verify_package(bytes, &self.signature, keys, self.version).map(|_| ())
+    }
+}
+
+/// Un paquete cuyos bytes VERIFICARON: el unico tipo que `stage` acepta escribir como instalable.
+/// Campos privados y sin constructor publico: la unica forma de tener uno es [`verify_into_package`].
+pub struct VerifiedPackage {
+    bytes: Vec<u8>,
+    proof: Proof,
+    key: KeyUsed,
+}
+
+impl VerifiedPackage {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+    pub fn version(&self) -> Version {
+        self.proof.version
+    }
+    pub fn key_used(&self) -> KeyUsed {
+        self.key
+    }
+    pub fn proof(&self) -> &Proof {
+        &self.proof
+    }
+}
+
+impl std::fmt::Debug for VerifiedPackage {
+    // Sin volcar los bytes: pueden ser decenas de MiB.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifiedPackage")
+            .field("version", &self.proof.version)
+            .field("bytes", &self.bytes.len())
+            .field("key", &self.key)
+            .finish()
+    }
+}
+
+/// Como [`verify_package`], pero entrega el paquete verificado (los bytes ya son suyos).
+pub fn verify_into_package(
+    bytes: Vec<u8>,
+    sig_b64: &str,
+    keys: &[PublicKey],
+    manifest_version: Version,
+) -> Result<VerifiedPackage, SigError> {
+    let key = verify_package(&bytes, sig_b64, keys, manifest_version)?;
+    // La version de la prueba es la del manifiesto, que `verify_package` acaba de exigir IGUAL a la
+    // firmada: el nombre de archivo que salga de ella es el de la version verificada.
+    let proof = Proof { version: manifest_version, signature: sig_b64.to_string() };
+    Ok(VerifiedPackage { bytes, proof, key })
+}
+
 /// El comentario de confianza ya VERIFICADO declara exactamente la version del manifiesto.
 ///
 /// Los campos van separados por TABULADOR y el campo es `version:<texto>`. Se compara el TEXTO
@@ -330,5 +400,51 @@ mod tests {
                 "recortada a {n} caracteres"
             );
         }
+    }
+
+    #[test]
+    fn verificar_con_exito_entrega_el_paquete_con_sus_bytes_y_su_version() {
+        let keys = [principal(), reserva()];
+        let pkg = verify_into_package(CARGA.to_vec(), SIG_RESERVA_020, &keys, v("0.2.0")).unwrap();
+        assert_eq!(pkg.bytes(), CARGA);
+        assert_eq!(pkg.version(), v("0.2.0"));
+        assert_eq!(pkg.proof().version(), v("0.2.0"));
+        assert_eq!(pkg.key_used(), KeyUsed(1));
+        // El Debug no vuelca los bytes.
+        assert!(format!("{pkg:?}").contains(&format!("bytes: {}", CARGA.len())));
+    }
+
+    #[test]
+    fn un_paquete_que_no_verifica_no_se_entrega() {
+        let keys = [principal(), reserva()];
+        let mut alterado = CARGA.to_vec();
+        alterado[3] ^= 0x40;
+        assert_eq!(
+            verify_into_package(alterado, SIG_PRINCIPAL_020, &keys, v("0.2.0")).unwrap_err(),
+            SigError::Invalid
+        );
+        assert_eq!(
+            verify_into_package(CARGA.to_vec(), SIG_V030, &keys, v("0.2.0")).unwrap_err(),
+            SigError::VersionMismatch
+        );
+        assert_eq!(
+            verify_into_package(CARGA.to_vec(), SIG_AJENA_020, &keys, v("0.2.0")).unwrap_err(),
+            SigError::UnknownKey
+        );
+    }
+
+    #[test]
+    fn la_prueba_reverifica_lo_leido_del_disco() {
+        let keys = [principal(), reserva()];
+        let pkg = verify_into_package(CARGA.to_vec(), SIG_PRINCIPAL_020, &keys, v("0.2.0")).unwrap();
+        let proof = pkg.proof().clone();
+        assert_eq!(proof.recheck(CARGA, &keys), Ok(()));
+        // Un byte distinto, recortado o sin claves: no.
+        let mut alterado = CARGA.to_vec();
+        alterado[0] ^= 1;
+        assert_eq!(proof.recheck(&alterado, &keys), Err(SigError::Invalid));
+        assert_eq!(proof.recheck(&CARGA[1..], &keys), Err(SigError::Invalid));
+        assert_eq!(proof.recheck(CARGA, &[]), Err(SigError::NoKeys));
+        assert_eq!(proof.recheck(CARGA, &[reserva()]), Err(SigError::UnknownKey));
     }
 }
