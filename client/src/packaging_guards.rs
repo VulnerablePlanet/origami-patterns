@@ -3409,16 +3409,8 @@ const MAIN_RS: &str = "client/src/main.rs";
 /// - la limpieza del arranque va antes de `.run()`, y despues de la sonda de `from_system`, que crea y
 ///   borra el mismo `.part` que la limpieza mira.
 fn main_aplica_tras_run(src: &str) -> Result<(), String> {
-    let codigo: String = src
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .map(|l| {
-            format!(
-                "{l}
-"
-            )
-        })
-        .collect();
+    let codigo: String =
+        src.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(|l| [l, "\n"]).collect();
     for salida in ["process::exit", "process::abort"] {
         if codigo.contains(salida) {
             return Err(format!("`main.rs` usa `{salida}`"));
