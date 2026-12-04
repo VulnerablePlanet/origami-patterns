@@ -1,6 +1,6 @@
-# apply-progress: actualizacion-automatica, lotes 1 y 2
+# apply-progress: actualizacion-automatica, lotes 1, 2 y 3
 
-Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15) y lote 2 (2.1 a 2.12) hechos y verificados.
+Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15), lote 2 (2.1 a 2.12) y lote 3 (3.1 a 3.8) hechos y verificados.
 
 ## Evidencia TDD, lote 1 (feed y transporte)
 
@@ -42,6 +42,24 @@ Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15) y lote 2 (2.1 
 ## Compuertas del lote 2
 fmt --check OK; clippy -D warnings OK (normal y `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 OK (`-j 2`); `cargo test -p client --lib` 1512 ok / 0 fallos / 11 ignorados; `update_check` 139 ok / 4 ignorados; `packaging_guards` 132 ok.
 
+## Evidencia TDD, lote 3 (instalacion)
+
+| Tarea | Rojo real (fallo de asercion) | Verde |
+|---|---|---|
+| 3.1 | 5 de 13: `left: Unmanaged right: AppImage / Nsis / Deb`; los 8 que esperan `Unmanaged` por MUTACION (6 mutaciones, todas cazadas) | 13/13 |
+| 3.2 | 3 de 6: `left: Unmanaged right: AppImage`, `assertion failed: dir_writable(..)`, `assertion failed: con.uninstaller_beside_exe` | 19/19 (`install_kind`) |
+| 3.3 | `Err(NoKeys)` (stub de `verify_into_package`, 3 tests); `stage_nsis` stub `Io("sin implementar")` (4 de 6) | `stage` 6/6, `signature` 17/17 |
+| 3.4 | 4 de 12: `left: Io("sin implementar") right: Verify(Invalid)`, `..exists()` | 12/12 |
+| 3.5 | 5 de 7: `CleanupReport { removed: 0.. } vs { removed: 1/2.. }`, `kept_recent: 2`, `failed: 1` | 19/19 |
+| 3.6 | 6 de 7: `left: Ok(0) right: Ok(1)` | 7/7 |
+| 3.7 | `left: Err(Unverifiable("sin implementar")) right: Ok(0)`; [G] sin cazar contra la guarda stub (`sin CREATE_NO_WINDOW en la llamada`, `paquete`) | `instances` 9/9; `packaging_guards` 136/136 |
+| 3.8 | compuertas | ver abajo |
+
+Mutaciones del lote 3 (cada una hace fallar >= 1 test): `exe.starts_with(appdir)` -> `Some(appimage)` (3), `depth < 2` -> `< 0` (1), sin `has_parent_dir(exe)` (1), `/usr` por texto (1), sin `in_cargo_target` (1), `dir_writable` con `Err(_) => false` (1), nsis sin borrar el `.tmp` (2), appimage sin borrar el `.part` (2), sin `kept_recent` (1), filtro de nombre `true` (1; detectado a la segunda: faltaba un archivo ajeno con el prefijo de la app), instancias contando ajenas (6), `recheck` vacio (2).
+
+## Compuertas del lote 3
+fmt --check OK; clippy -D warnings OK (normal y `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1566 ok / 0 fallos / 11 ignorados; `update_check::` (incluye `stage`, `install_kind`, `instances`) y `packaging_guards` 136 ok. Sin dependencias nuevas (todo con `std`); Cargo.lock sin cambios.
+
 ## Desviaciones
 Lote 1:
 - `next_hop` recibe `hops_done` (5.º parametro).
@@ -66,6 +84,20 @@ Lote 2:
 - No se ejecutaron tests con `debug_assertions` apagado (la mitad `cfg(not(debug_assertions))` de `select_endpoints` solo se compila-comprueba con clippy): reconstruiria todo el arbol en codegen.
 - Los edits con Python sobre archivos CRLF del arbol de trabajo los dejan en LF; el indice ya es LF (`autocrlf`), sin efecto en el diff.
 
+Lote 3:
+- `InstallKind` se queda como enum `Copy` SIN datos (lo usan `decide` y el driver). La ruta del AppImage se pide aparte: `appimage_target(&InstallFacts) -> Option<PathBuf>` (`Some` solo si el tipo es `AppImage`); `classify` es unico y `Detected { kind, appimage }` es publico. El `Nsis{dir}` del diseno no hace falta: la carpeta sale de `current_exe`.
+- `InstallFacts` lleva `Os` inyectado (no `cfg!`) para probar Linux desde Windows; `from_system()` lee el entorno y `from_parts(os, exe, APPIMAGE, APPDIR)` hace el resto con el entorno inyectado. Canonicaliza ejecutable, `APPIMAGE` y `APPDIR` (la ruta del AppImage que devuelve es la CANONICA: si `APPIMAGE` es un enlace, se sustituye el archivo real).
+- AppImage propio: `APPDIR` de >= 2 niveles (`/` o `/tmp` no valen) y sin `..`; `current_exe` dentro de `APPDIR` por componentes. Ademas `in_cargo_target` (`target/<perfil>/` o `target/<triple>/<perfil>/`, perfiles debug/release/ci) fuerza `Unmanaged`.
+- Carpeta escribible = intentar crear el `.part` con `create_new` y borrarlo al momento (la unica prueba fiable con ACL/montajes de solo lectura; `std` no tiene `access(2)` y evitamos `libc`). Un `.part` ajeno existente cuenta como escribible y no se toca. Si la sonda acierta y la escritura falla, es un error normal de `stage_appimage` con el original intacto.
+- `VerifiedPackage` + `Proof` en `signature.rs`: `verify_into_package(Vec<u8>, ..)` se construye sobre `verify_package` (sin cambiar sus tests). `Proof` (version + firma, sin bytes: el paquete puede pesar 128 MiB) re-verifica en disco con `recheck(bytes, keys)`; la usaran 4.5 y 4.6. `stage_*` devuelven `StagedNsis`/`StagedAppImage` con su `Proof`.
+- `StageFs` minimo (`write_new`, `read`, `remove_file`); el `rename` va directo con `std::fs` (el fallo se prueba con una carpeta en el destino).
+- `stage_nsis` no re-lee el archivo (la tarea solo lo pide para el AppImage; 4.5 re-verifica antes de lanzar).
+- Limpieza (3.5): no borra restos de menos de 10 min (`LEFTOVER_MIN_AGE`) por si otra instancia esta preparando; el efecto es que tras actualizar el instalador (en uso o reciente) se borra en el SIGUIENTE arranque. Un enlace en el lugar de la carpeta o del `.part` se quita sin seguirlo. Nunca devuelve error.
+- `tasklist` (3.6/3.7): se pide la lista SIN filtrar y se exige ver el PID propio; `INFO: No hay tareas` (o salida vacia/truncada) = `Err(Unverifiable)`, no 0 (la tarea decia 0). El lote 4 debe tratar el `Err` como «no seguro». Parser puro compilado en todas las plataformas; `other_instances` y `tasklist_path` solo `cfg(windows)`.
+- Sin `#[allow(dead_code)]`: todo es `pub` en una lib. `production_install_kind()` sigue en `Unmanaged` y el driver no cambia.
+- Tests `cfg(unix)` NO ejecutados aqui (Windows), los vera el CI de Linux: `el_part_conserva_el_modo_del_original`, `un_enlace_simbolico_en_el_lugar_del_part...`, `si_la_carpeta_es_un_enlace_simbolico...` (stage), `la_sonda_de_escritura_falla_en_una_carpeta_de_solo_lectura` (install_kind; se salta si es root) y `un_enlace_simbolico_se_quita_sin_seguirlo` (limpieza). Tests `cfg(windows)` SI ejecutados.
+
 ## Archivos
 Lote 1: client/Cargo.toml, Cargo.lock; client/src/update_check/{mod,endpoints,transport,feed,policy,install_kind,driver}.rs; client/src/{toasts,projects_ui,packaging_guards}.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; tasks.md.
 Lote 2: client/Cargo.toml, Cargo.lock; .gitattributes; client/src/update_check/{mod,signature,keys,feed,driver}.rs; client/src/update_check/testdata/*; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
+Lote 3: client/src/update_check/{mod,install_kind,stage,instances,signature}.rs; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
