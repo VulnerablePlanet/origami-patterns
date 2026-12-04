@@ -128,7 +128,10 @@ fn classify(facts: &InstallFacts) -> Detected {
 fn owned_appimage<'a>(facts: &'a InstallFacts, exe: &Path) -> Option<&'a Path> {
     let appimage = facts.appimage.as_deref()?;
     let appdir = facts.appdir.as_deref()?;
-    if !appimage.has_root() || !appdir.has_root() || has_parent_dir(appimage) || has_parent_dir(appdir)
+    if !appimage.has_root()
+        || !appdir.has_root()
+        || has_parent_dir(appimage)
+        || has_parent_dir(appdir)
     {
         return None;
     }
@@ -272,7 +275,9 @@ mod tests {
     fn windows_con_el_desinstalador_junto_al_ejecutable_es_nsis() {
         let f = InstallFacts {
             os: Os::Windows,
-            current_exe: Some(PathBuf::from(r"C:\Users\ana\AppData\Local\Origami Patterns\origami-patterns.exe")),
+            current_exe: Some(PathBuf::from(
+                r"C:\Users\ana\AppData\Local\Origami Patterns\origami-patterns.exe",
+            )),
             uninstaller_beside_exe: true,
             appimage: None,
             appdir: None,
@@ -299,7 +304,9 @@ mod tests {
     fn windows_en_el_directorio_de_salida_de_cargo_no_se_gestiona_aunque_haya_desinstalador() {
         let f = InstallFacts {
             os: Os::Windows,
-            current_exe: Some(PathBuf::from(r"C:\Projects\origami\target\debug\origami-patterns.exe")),
+            current_exe: Some(PathBuf::from(
+                r"C:\Projects\origami\target\debug\origami-patterns.exe",
+            )),
             uninstaller_beside_exe: true,
             appimage: None,
             appdir: None,
@@ -318,9 +325,18 @@ mod tests {
     #[test]
     fn un_appimage_que_no_se_puede_sustituir_degrada_a_aviso() {
         let casos = [
-            ("carpeta no escribible", AppImageFile { is_file: true, read_only: false, dir_writable: false }),
-            ("archivo de solo lectura", AppImageFile { is_file: true, read_only: true, dir_writable: true }),
-            ("no es un archivo regular", AppImageFile { is_file: false, read_only: false, dir_writable: true }),
+            (
+                "carpeta no escribible",
+                AppImageFile { is_file: true, read_only: false, dir_writable: false },
+            ),
+            (
+                "archivo de solo lectura",
+                AppImageFile { is_file: true, read_only: true, dir_writable: true },
+            ),
+            (
+                "no es un archivo regular",
+                AppImageFile { is_file: false, read_only: false, dir_writable: true },
+            ),
         ];
         for (nombre, file) in casos {
             let f = InstallFacts { appimage_file: Some(file), ..appimage_propio() };
@@ -345,7 +361,10 @@ mod tests {
         assert_eq!(install_kind(&linux("/usr/local/bin/origami-patterns")), InstallKind::Deb);
         // Por componentes, no por texto: `/usr2` no es `/usr`.
         assert_eq!(install_kind(&linux("/usr2/bin/origami-patterns")), InstallKind::Unmanaged);
-        assert_eq!(install_kind(&linux("/home/ana/usr/bin/origami-patterns")), InstallKind::Unmanaged);
+        assert_eq!(
+            install_kind(&linux("/home/ana/usr/bin/origami-patterns")),
+            InstallKind::Unmanaged
+        );
     }
 
     #[test]
@@ -375,13 +394,19 @@ mod tests {
             appdir: Some(PathBuf::from("/tmp/.mount_otroXyZ987")),
             ..linux("/home/ana/bin/origami-patterns")
         };
-        assert_eq!(install_kind(&InstallFacts { appimage_file: escribible(), ..ajeno.clone() }), InstallKind::Unmanaged);
+        assert_eq!(
+            install_kind(&InstallFacts { appimage_file: escribible(), ..ajeno.clone() }),
+            InstallKind::Unmanaged
+        );
         // Sin `APPDIR` (la app no la define, o la perdio): nunca.
         let sin_appdir = InstallFacts { appdir: None, ..appimage_propio() };
         assert_eq!(install_kind(&sin_appdir), InstallKind::Unmanaged);
         assert_eq!(appimage_target(&sin_appdir), None);
         // Desde un `.deb` (bajo /usr) con la variable heredada: es Deb, no AppImage.
-        let deb = InstallFacts { current_exe: Some(PathBuf::from("/usr/bin/origami-patterns")), ..appimage_propio() };
+        let deb = InstallFacts {
+            current_exe: Some(PathBuf::from("/usr/bin/origami-patterns")),
+            ..appimage_propio()
+        };
         assert_eq!(install_kind(&deb), InstallKind::Deb);
         assert_eq!(appimage_target(&deb), None);
     }
@@ -403,7 +428,8 @@ mod tests {
             assert_eq!(install_kind(&f), InstallKind::Unmanaged, "APPDIR={appdir:?}");
         }
         // `APPIMAGE` relativo: no se sabe que archivo es.
-        let f = InstallFacts { appimage: Some(PathBuf::from("Origami.AppImage")), ..appimage_propio() };
+        let f =
+            InstallFacts { appimage: Some(PathBuf::from("Origami.AppImage")), ..appimage_propio() };
         assert_eq!(install_kind(&f), InstallKind::Unmanaged);
     }
 
@@ -490,9 +516,19 @@ mod tests {
         );
         assert_eq!(install_kind(&facts), InstallKind::Unmanaged);
         // Sin `APPDIR` y con la variable vacia.
-        let sin = InstallFacts::from_parts(Os::Linux, Some(exe.clone()), Some(appimage.into_os_string()), None);
+        let sin = InstallFacts::from_parts(
+            Os::Linux,
+            Some(exe.clone()),
+            Some(appimage.into_os_string()),
+            None,
+        );
         assert_eq!(install_kind(&sin), InstallKind::Unmanaged);
-        let vacia = InstallFacts::from_parts(Os::Linux, Some(exe), Some(OsString::new()), Some(OsString::new()));
+        let vacia = InstallFacts::from_parts(
+            Os::Linux,
+            Some(exe),
+            Some(OsString::new()),
+            Some(OsString::new()),
+        );
         assert_eq!(vacia.appimage, None);
         assert_eq!(vacia.appdir, None);
     }
@@ -536,7 +572,10 @@ mod tests {
         assert!(dir_writable(dir.path(), &sonda));
         assert!(!sonda.exists());
         // Una carpeta que no existe no es escribible.
-        assert!(!dir_writable(&dir.path().join("no-existe"), &dir.path().join("no-existe").join(".p")));
+        assert!(!dir_writable(
+            &dir.path().join("no-existe"),
+            &dir.path().join("no-existe").join(".p")
+        ));
         // Un `.part` ajeno ya presente no se pisa ni se borra.
         fs::write(&sonda, b"de otra instancia").unwrap();
         assert!(dir_writable(dir.path(), &sonda));

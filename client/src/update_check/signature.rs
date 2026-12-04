@@ -436,7 +436,8 @@ mod tests {
     #[test]
     fn la_prueba_reverifica_lo_leido_del_disco() {
         let keys = [principal(), reserva()];
-        let pkg = verify_into_package(CARGA.to_vec(), SIG_PRINCIPAL_020, &keys, v("0.2.0")).unwrap();
+        let pkg =
+            verify_into_package(CARGA.to_vec(), SIG_PRINCIPAL_020, &keys, v("0.2.0")).unwrap();
         let proof = pkg.proof().clone();
         assert_eq!(proof.recheck(CARGA, &keys), Ok(()));
         // Un byte distinto, recortado o sin claves: no.

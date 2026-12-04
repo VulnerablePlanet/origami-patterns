@@ -3271,3 +3271,128 @@ fn el_lector_de_pushes_une_las_continuaciones_y_ignora_comentarios() {
     assert_eq!(mir_pushes(wf), ["git push url 'a:b' 'c:d'"]);
     assert!(mir_pushes("jobs:\n  a:\n    steps:\n      - run: echo\n").is_empty());
 }
+
+// ---------------------------------------------------------------------------------------------
+// Lote 3 de `actualizacion-automatica`: instalacion. Cada guarda se prueba por MUTACION: la
+// mutacion debe cambiar algo (`muta_desde` falla si no aplica) y la guarda debe dejar de pasar.
+// ---------------------------------------------------------------------------------------------
+
+const INSTANCES_RS: &str = "client/src/update_check/instances.rs";
+
+/// El adaptador que ejecuta `tasklist` no abre una ventana de consola y lo llama por su ruta
+/// absoluta de `System32`, no por el `PATH`.
+fn tasklist_sin_ventana_y_absoluto(src: &str) -> Result<(), String> {
+    // Solo codigo de produccion y sin comentarios: nombrarlo en uno no cuenta.
+    let codigo: String = produccion(src)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    for (pide, motivo) in [
+        (
+            "const CREATE_NO_WINDOW: u32 = 0x0800_0000;",
+            "la constante CREATE_NO_WINDOW (0x0800_0000)",
+        ),
+        (
+            ".creation_flags(CREATE_NO_WINDOW)",
+            "`.creation_flags(CREATE_NO_WINDOW)` en la llamada a tasklist",
+        ),
+        ("Command::new(tasklist_path(", "tasklist por su ruta absoluta (`tasklist_path`)"),
+    ] {
+        if !codigo.contains(pide) {
+            return Err(format!("instances.rs: falta {motivo}"));
+        }
+    }
+    if codigo.contains("Command::new(\"tasklist") {
+        return Err("instances.rs: tasklist se busca en el PATH".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn el_adaptador_de_tasklist_no_abre_ventana_y_usa_ruta_absoluta() {
+    ok_o_panico(tasklist_sin_ventana_y_absoluto(&lf(&read(INSTANCES_RS))));
+}
+
+#[test]
+fn mutacion_tasklist_con_ventana_o_por_el_path_hace_fallar_la_guarda() {
+    let src = lf(&read(INSTANCES_RS));
+    let casos = [
+        (
+            "sin CREATE_NO_WINDOW en la llamada",
+            ".creation_flags(CREATE_NO_WINDOW)",
+            ".creation_flags(0)",
+        ),
+        (
+            "otra constante",
+            "const CREATE_NO_WINDOW: u32 = 0x0800_0000;",
+            "const CREATE_NO_WINDOW: u32 = 0;",
+        ),
+        (
+            "por el PATH",
+            "Command::new(tasklist_path(std::env::var_os(\"SystemRoot\")))",
+            "Command::new(\"tasklist\")",
+        ),
+        (
+            "por el PATH con extension",
+            "Command::new(tasklist_path(",
+            "Command::new(\"tasklist.exe\"); Command::new(tasklist_path(",
+        ),
+    ];
+    for (nombre, from, to) in casos {
+        let mutado = muta_desde(&src, "", from, to);
+        assert_ne!(mutado, src, "{nombre}: la mutacion no cambio nada");
+        assert!(tasklist_sin_ventana_y_absoluto(&mutado).is_err(), "{nombre}");
+    }
+}
+
+/// `VerifiedPackage` y `Proof` solo se construyen en `signature.rs`: si cualquier otro archivo
+/// pudiera escribir `VerifiedPackage { .. }`, `stage` aceptaria bytes que nunca verificaron.
+fn verified_package_solo_en_signature(files: &[(String, String)]) -> Result<(), String> {
+    let mut hay_en_signature = false;
+    for (name, src) in files {
+        // La forma del constructor (campos), no cualquier `Proof {` (p. ej. el cuerpo de un `fn`).
+        let forja = src.contains("VerifiedPackage { bytes") || src.contains("Proof { version");
+        if name == "signature.rs" {
+            hay_en_signature = forja;
+        } else if forja {
+            return Err(format!(
+                "`{name}` construye un `VerifiedPackage`/`Proof`: solo `signature.rs`"
+            ));
+        }
+    }
+    if hay_en_signature {
+        Ok(())
+    } else {
+        Err("`signature.rs` ya no construye `VerifiedPackage`: la guarda no vigila nada"
+            .to_string())
+    }
+}
+
+#[test]
+fn verified_package_solo_se_construye_en_signature_rs() {
+    ok_o_panico(verified_package_solo_en_signature(&archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_construir_un_paquete_verificado_fuera_de_signature_hace_fallar_la_guarda() {
+    let limpios = archivos_de_update_check();
+    assert!(limpios
+        .iter()
+        .any(|(n, s)| n == "signature.rs" && s.contains("VerifiedPackage { bytes")));
+    for (nombre, forja) in [
+        (
+            "paquete",
+            "\nfn forja() -> VerifiedPackage { VerifiedPackage { bytes: vec![], proof, key } }\n",
+        ),
+        ("prueba", "\nfn forja() { let _ = Proof { version, signature }; }\n"),
+    ] {
+        let mut v = limpios.clone();
+        let i = v.iter().position(|(n, _)| n == "stage.rs").unwrap();
+        v[i].1.push_str(forja);
+        assert!(verified_package_solo_en_signature(&v).is_err(), "{nombre}");
+    }
+}

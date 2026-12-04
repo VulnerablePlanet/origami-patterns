@@ -5,6 +5,7 @@ pub mod driver;
 pub mod endpoints;
 pub mod feed;
 pub mod install_kind;
+pub mod instances;
 pub mod keys;
 pub mod policy;
 pub mod signature;

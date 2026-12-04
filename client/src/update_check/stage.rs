@@ -204,7 +204,8 @@ fn write_and_recheck(
     fs: &dyn StageFs,
 ) -> Result<(), StageError> {
     remove_if_exists(fs, part).map_err(|e| io_err("no se pudo limpiar el .part previo", &e))?;
-    fs.write_new(part, pkg.bytes(), mode).map_err(|e| io_err("no se pudo escribir el .part", &e))?;
+    fs.write_new(part, pkg.bytes(), mode)
+        .map_err(|e| io_err("no se pudo escribir el .part", &e))?;
     // Lo que cuenta es lo que HAY en disco, no lo que se creyo escribir.
     let on_disk = fs.read(part).map_err(|e| io_err("no se pudo releer el .part", &e))?;
     pkg.proof().recheck(&on_disk, keys).map_err(StageError::Verify)
@@ -326,11 +327,15 @@ fn sweep(path: &Path, now: SystemTime, min_age: Duration, report: &mut CleanupRe
 fn prepare_dir(dir: &Path) -> Result<(), StageError> {
     match fs::symlink_metadata(dir) {
         Ok(meta) if meta.file_type().is_symlink() => {
-            remove_link(dir).map_err(|e| io_err("no se pudo quitar el enlace de la carpeta", &e))?;
+            remove_link(dir)
+                .map_err(|e| io_err("no se pudo quitar el enlace de la carpeta", &e))?;
         }
         Ok(meta) if meta.is_dir() => return Ok(()),
         Ok(_) => {
-            return Err(StageError::Unsafe(format!("{} existe y no es una carpeta", dir.display())));
+            return Err(StageError::Unsafe(format!(
+                "{} existe y no es una carpeta",
+                dir.display()
+            )));
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(io_err("no se pudo mirar la carpeta", &e)),
@@ -492,7 +497,10 @@ mod tests {
         std::os::unix::fs::symlink(ajena.path(), raiz.path().join(NSIS_DIR)).unwrap();
         let staged = stage_nsis(&paquete(SIG_020, "0.2.0"), raiz.path(), &RealFs).unwrap();
         // Se escribio en una carpeta REAL nueva, y la ajena sigue como estaba.
-        assert!(!fs::symlink_metadata(raiz.path().join(NSIS_DIR)).unwrap().file_type().is_symlink());
+        assert!(!fs::symlink_metadata(raiz.path().join(NSIS_DIR))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         assert_eq!(fs::read(&staged.path).unwrap(), CARGA);
         assert_eq!(nombres(ajena.path()), ["importante"]);
         assert_eq!(fs::read(ajena.path().join("importante")).unwrap(), b"no tocar");
@@ -530,7 +538,8 @@ mod tests {
         for modo in [0o775, 0o750] {
             let (_dir, ruta) = appimage_instalado();
             fs::set_permissions(&ruta, fs::Permissions::from_mode(modo)).unwrap();
-            let staged = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
+            let staged =
+                stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
             let del_part = fs::metadata(&staged.part).unwrap().permissions().mode() & 0o777;
             assert_eq!(del_part, modo, "modo {modo:o}");
         }
@@ -598,7 +607,8 @@ mod tests {
         let ajeno = tempfile::tempdir().unwrap();
         let victima = ajeno.path().join("importante");
         fs::write(&victima, b"no tocar").unwrap();
-        std::os::unix::fs::symlink(&victima, dir.path().join(".Origami.AppImage.update.part")).unwrap();
+        std::os::unix::fs::symlink(&victima, dir.path().join(".Origami.AppImage.update.part"))
+            .unwrap();
         let staged = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
         assert!(!fs::symlink_metadata(&staged.part).unwrap().file_type().is_symlink());
         assert_eq!(fs::read(&staged.part).unwrap(), CARGA);
@@ -627,9 +637,13 @@ mod tests {
         // Del AppImage de OTRO nombre y archivos sueltos: no son suyos.
         escribe(&apps.path().join(".Otro.AppImage.update.part"), "de otro");
         escribe(&apps.path().join("notas.txt"), "mis notas");
-        let r = cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        let r =
+            cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
         assert_eq!(r, CleanupReport { removed: 1, kept_recent: 0, failed: 0 });
-        assert_eq!(nombres(apps.path()), [".Otro.AppImage.update.part", "Origami.AppImage", "notas.txt"]);
+        assert_eq!(
+            nombres(apps.path()),
+            [".Otro.AppImage.update.part", "Origami.AppImage", "notas.txt"]
+        );
         assert_eq!(fs::read(&appimage).unwrap(), b"el appimage");
     }
 
@@ -674,7 +688,8 @@ mod tests {
         escribe(&apps.path().join(".Origami.AppImage.update.part"), "se esta escribiendo");
         escribe(&temp.path().join(NSIS_DIR).join("origami-patterns-0.2.0-setup.exe"), "preparado");
         // `ahora` de verdad: lo recien escrito tiene segundos, no 10 minutos.
-        let r = cleanup_leftovers(Some(&appimage), temp.path(), SystemTime::now(), LEFTOVER_MIN_AGE);
+        let r =
+            cleanup_leftovers(Some(&appimage), temp.path(), SystemTime::now(), LEFTOVER_MIN_AGE);
         assert_eq!(r, CleanupReport { removed: 0, kept_recent: 2, failed: 0 });
         assert!(apps.path().join(".Origami.AppImage.update.part").exists());
         assert!(temp.path().join(NSIS_DIR).join("origami-patterns-0.2.0-setup.exe").exists());
@@ -705,7 +720,8 @@ mod tests {
         let appimage = apps.path().join("Origami.AppImage");
         escribe(&appimage, "x");
         escribe(&apps.path().join(".Origami.AppImage.update.part").join("dentro"), "d");
-        let r = cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        let r =
+            cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
         assert_eq!(r.removed, 0);
         assert!(apps.path().join(".Origami.AppImage.update.part").join("dentro").exists());
     }
@@ -723,7 +739,8 @@ mod tests {
         let appimage = apps.path().join("Origami.AppImage");
         escribe(&appimage, "x");
         std::os::unix::fs::symlink(ajena.path().join("victima"), part_path(&appimage)).unwrap();
-        let r = cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
+        let r =
+            cleanup_leftovers(Some(&appimage), temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
         assert_eq!(r, CleanupReport { removed: 2, kept_recent: 0, failed: 0 });
         assert_eq!(nombres(ajena.path()), ["origami-patterns-0.2.0-setup.exe", "victima"]);
         assert_eq!(nombres(temp.path()), Vec::<String>::new());
