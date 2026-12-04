@@ -6,5 +6,6 @@ pub mod endpoints;
 pub mod feed;
 pub mod install_kind;
 pub mod policy;
+pub mod signature;
 pub mod transport;
 pub mod version;
