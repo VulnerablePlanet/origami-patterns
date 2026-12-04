@@ -22,11 +22,10 @@ use bevy::prelude::*;
 use project_store::settings::load_settings;
 use project_store::StdVfs;
 
-use super::endpoints::{
-    is_allowed_notice_url, TransportRule, FEED_MAX_BYTES, FEED_TIMEOUT, UPDATE_FEED_URL,
-};
+use super::endpoints::{is_allowed_notice_url, TransportRule, FEED_MAX_BYTES, FEED_TIMEOUT};
 use super::feed::{parse_manifest, platform_key};
 use super::install_kind::InstallKind;
+use super::keys::{production_endpoints, select_endpoints, UpdateEndpoints};
 use super::policy::{decide, should_check, Notice, OPT_OUT_ENV};
 use super::transport::{fetch, ureq_http, FetchSpec, HttpFn};
 use super::version::Version;
@@ -115,6 +114,9 @@ pub struct UpdateCheckRes {
     open: OpenFn,
     /// Como esta instalada la app: de ello depende que se ofrezca «Actualizar ahora».
     install_kind: InstallKind,
+    /// A donde se consulta, con que claves se verifica y con que regla de transporte. En
+    /// produccion son los fijos; una build de depuracion puede cambiarlos por entorno.
+    endpoints: UpdateEndpoints,
 }
 
 impl UpdateCheckRes {
@@ -127,18 +129,40 @@ impl UpdateCheckRes {
             fetch,
             open,
             install_kind: production_install_kind(),
+            endpoints: production_endpoints(),
         }
     }
 
     /// El real: version del paquete, entorno del proceso, transporte `ureq` y el navegador.
     pub fn system(local: Version) -> Self {
-        let http: Arc<HttpFn<'static>> = Arc::new(ureq_http(TransportRule::Https, None));
-        UpdateCheckRes::new(
+        UpdateCheckRes::with_env(
             local,
-            std::env::var(OPT_OUT_ENV).ok(),
-            feed_fetcher(http, TransportRule::Https),
+            &|name| std::env::var(name).ok(),
+            &|rule| Arc::new(ureq_http(rule, None)),
             Box::new(open_notice_url),
         )
+    }
+
+    /// Como `system`, con el entorno, el transporte y el navegador inyectados. Los destinos salen
+    /// de `select_endpoints`: produccion, salvo en una build de depuracion con las dos variables
+    /// de prueba. El transporte se construye con la regla que toque (`http` a loopback solo si es
+    /// el modo de depuracion).
+    pub fn with_env(
+        local: Version,
+        get_env: &dyn Fn(&str) -> Option<String>,
+        make_http: &dyn Fn(TransportRule) -> Arc<HttpFn<'static>>,
+        open: OpenFn,
+    ) -> Self {
+        let endpoints = select_endpoints(get_env);
+        let fetch = feed_fetcher(make_http(endpoints.rule), endpoints.rule);
+        let mut check = UpdateCheckRes::new(local, get_env(OPT_OUT_ENV), fetch, open);
+        check.endpoints = endpoints;
+        check
+    }
+
+    /// Las claves con las que se verifica un paquete (las dos embebidas, o la de prueba).
+    pub fn keys(&self) -> &[minisign_verify::PublicKey] {
+        &self.endpoints.keys
     }
 
     /// El tipo de instalacion con el que decide el aviso.
@@ -188,7 +212,7 @@ pub fn update_check_step(
                 return;
             };
             check.stage = Stage::Done;
-            let parsed = parse_manifest(&body, platform_key());
+            let parsed = parse_manifest(&body, platform_key(), check.endpoints.rule);
             if let Err(why) = &parsed {
                 debug!("manifiesto de versiones descartado: {why:?}");
             }
@@ -224,7 +248,7 @@ fn start(check: &mut UpdateCheckRes, panel: &mut FolderSettingsRes) {
         check.stage = Stage::Done;
         return;
     }
-    check.stage = Stage::Fetching(Mutex::new((check.fetch)(UPDATE_FEED_URL)));
+    check.stage = Stage::Fetching(Mutex::new((check.fetch)(&check.endpoints.feed_url)));
 }
 
 /// Lo que el usuario pidio con el interruptor y con los botones del aviso.
@@ -473,6 +497,134 @@ mod tests {
             r#"{{"version":"0.2.0","page":"{PAGE}","platforms":{{"{}":{{"url":"https://github.com/o/r/releases/download/v0.2.0/paquete","signature":"dGVzdA==","format":"{formato}"}}}}}}"#,
             platform_key()
         )
+    }
+
+    #[cfg(debug_assertions)]
+    /// Un `Mundo` cuyo conductor se construye con `with_env` sobre una red falsa. Devuelve las
+    /// reglas con las que se pidio el transporte (una por construccion).
+    fn mundo_con_entorno(
+        env: &[(&str, &str)],
+        red: impl Fn(&str) -> Result<Resp, String> + Send + Sync + 'static,
+    ) -> (Mundo, Arc<Mutex<Vec<TransportRule>>>) {
+        let urls = Arc::new(Mutex::new(Vec::new()));
+        let reglas = Arc::new(Mutex::new(Vec::new()));
+        let mut m = mundo_con(
+            Box::new(|_| mpsc::channel().1),
+            urls.clone(),
+            Arc::new(AtomicUsize::new(0)),
+            None,
+            None,
+        );
+        let entorno: std::collections::HashMap<String, String> =
+            env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let red = Arc::new(red);
+        let make_http = {
+            let (urls, reglas) = (urls.clone(), reglas.clone());
+            move |rule: TransportRule| -> Arc<HttpFn<'static>> {
+                reglas.lock().unwrap().push(rule);
+                let (urls, red) = (urls.clone(), red.clone());
+                Arc::new(move |url: &str, _resto| {
+                    urls.lock().unwrap().push(url.to_string());
+                    red(url)
+                })
+            }
+        };
+        m.check = UpdateCheckRes::with_env(
+            Version::parse("0.1.0").unwrap(),
+            &|name| entorno.get(name).cloned(),
+            &make_http,
+            Box::new(|_| Ok(())),
+        );
+        (m, reglas)
+    }
+
+    /// Spec auto-update, «modo de depuracion»: en una build de depuracion, con las DOS variables,
+    /// la consulta va al feed de prueba, se verifica SOLO con la clave de prueba, y un paquete en
+    /// `http://127.0.0.1:...` es utilizable (el E2E 4.11 lo necesita para ofrecer instalar).
+    #[cfg(debug_assertions)]
+    mod modo_de_depuracion {
+        use super::*;
+        use crate::update_check::keys::embedded_keys;
+        use crate::update_check::keys::prueba::{ENV_FEED, ENV_PUBKEY};
+
+        const FEED_PRUEBA: &str = "http://127.0.0.1:8000/latest.json";
+        const PUB_PRUEBA: &str = include_str!("testdata/prueba-principal.pub");
+
+        fn manifiesto_loopback(formato: &str) -> String {
+            format!(
+                r#"{{"version":"0.2.0","page":"{PAGE}","platforms":{{"{}":{{"url":"http://127.0.0.1:8000/origami-patterns-0.2.0-paquete","signature":"dGVzdA==","format":"{formato}"}}}}}}"#,
+                platform_key()
+            )
+        }
+
+        fn formato_de_aqui() -> (InstallKind, &'static str) {
+            if platform_key().starts_with("windows") {
+                (InstallKind::Nsis, "nsis")
+            } else {
+                (InstallKind::AppImage, "appimage")
+            }
+        }
+
+        #[test]
+        fn las_variables_cambian_el_feed_la_clave_y_la_regla() {
+            let (mut m, reglas) =
+                mundo_con_entorno(&[(ENV_FEED, FEED_PRUEBA), (ENV_PUBKEY, PUB_PRUEBA)], |_| {
+                    resp(200, None, NUEVA)
+                });
+            m.hasta_terminar();
+            assert_eq!(m.peticiones(), [FEED_PRUEBA.to_string()]);
+            assert_eq!(*reglas.lock().unwrap(), [TransportRule::LoopbackHttp]);
+            assert_eq!(m.check.keys(), [minisign_verify::PublicKey::decode(PUB_PRUEBA).unwrap()]);
+        }
+
+        #[test]
+        fn un_paquete_en_loopback_se_ofrece_para_instalar_solo_con_la_regla_de_depuracion() {
+            let (tipo, formato) = formato_de_aqui();
+            let cuerpo = manifiesto_loopback(formato);
+            let (mut m, _) = mundo_con_entorno(
+                &[(ENV_FEED, FEED_PRUEBA), (ENV_PUBKEY, PUB_PRUEBA)],
+                move |_| resp(200, None, &cuerpo),
+            );
+            m.check.install_kind = tipo;
+            m.hasta_terminar();
+            assert!(
+                matches!(
+                    m.projects.toasts.items()[0].action,
+                    Some(ToastAction::Update { install: true, .. })
+                ),
+                "{:?}",
+                m.projects.toasts.items()[0].action
+            );
+        }
+
+        #[test]
+        fn con_https_el_mismo_paquete_en_loopback_es_solo_un_aviso() {
+            // Sin variables: produccion. El manifiesto (que llega del feed fijo) anuncia un
+            // paquete en `http://127.0.0.1`: se sigue rechazando, no se ofrece instalar.
+            let (tipo, formato) = formato_de_aqui();
+            let cuerpo = manifiesto_loopback(formato);
+            let (mut m, reglas) = mundo_con_entorno(&[], move |_| resp(200, None, &cuerpo));
+            m.check.install_kind = tipo;
+            m.hasta_terminar();
+            assert_eq!(*reglas.lock().unwrap(), [TransportRule::Https]);
+            assert_eq!(m.peticiones(), [UPDATE_FEED_URL.to_string()]);
+            assert_eq!(m.check.keys(), embedded_keys());
+            assert!(matches!(
+                m.projects.toasts.items()[0].action,
+                Some(ToastAction::Update { install: false, .. })
+            ));
+        }
+
+        #[test]
+        fn una_sola_variable_deja_produccion() {
+            for env in [[(ENV_FEED, FEED_PRUEBA)], [(ENV_PUBKEY, PUB_PRUEBA)]] {
+                let (mut m, reglas) = mundo_con_entorno(&env, |_| resp(200, None, NUEVA));
+                m.hasta_terminar();
+                assert_eq!(m.peticiones(), [UPDATE_FEED_URL.to_string()]);
+                assert_eq!(*reglas.lock().unwrap(), [TransportRule::Https]);
+                assert_eq!(m.check.keys(), embedded_keys());
+            }
+        }
     }
 
     #[test]
