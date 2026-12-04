@@ -253,6 +253,21 @@ mod tests {
         }
     }
 
+    /// Una instalacion de Windows con el ejecutable en `rel` (desde la raiz, con `/`). `Path` usa la
+    /// sintaxis del sistema donde corre el TEST: en Linux `C:\...` es una ruta relativa de un solo
+    /// componente, y las reglas se probarian con una ruta que la app nunca veria.
+    fn windows(rel: &str, uninstaller_beside_exe: bool) -> InstallFacts {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        InstallFacts {
+            os: Os::Windows,
+            current_exe: Some(PathBuf::from(format!("{root}{rel}"))),
+            uninstaller_beside_exe,
+            appimage: None,
+            appdir: None,
+            appimage_file: None,
+        }
+    }
+
     const MONTAJE: &str = "/tmp/.mount_origamAbC123";
     const MI_EXE: &str = "/tmp/.mount_origamAbC123/usr/bin/origami-patterns";
     const MI_APPIMAGE: &str = "/home/ana/Apps/Origami.AppImage";
@@ -273,45 +288,20 @@ mod tests {
 
     #[test]
     fn windows_con_el_desinstalador_junto_al_ejecutable_es_nsis() {
-        let f = InstallFacts {
-            os: Os::Windows,
-            current_exe: Some(PathBuf::from(
-                r"C:\Users\ana\AppData\Local\Origami Patterns\origami-patterns.exe",
-            )),
-            uninstaller_beside_exe: true,
-            appimage: None,
-            appdir: None,
-            appimage_file: None,
-        };
+        let f = windows("Users/ana/AppData/Local/Origami Patterns/origami-patterns.exe", true);
         assert_eq!(install_kind(&f), InstallKind::Nsis);
         assert_eq!(appimage_target(&f), None);
     }
 
     #[test]
     fn windows_sin_desinstalador_no_se_gestiona() {
-        let f = InstallFacts {
-            os: Os::Windows,
-            current_exe: Some(PathBuf::from(r"C:\apps\origami-patterns.exe")),
-            uninstaller_beside_exe: false,
-            appimage: None,
-            appdir: None,
-            appimage_file: None,
-        };
+        let f = windows("apps/origami-patterns.exe", false);
         assert_eq!(install_kind(&f), InstallKind::Unmanaged);
     }
 
     #[test]
     fn windows_en_el_directorio_de_salida_de_cargo_no_se_gestiona_aunque_haya_desinstalador() {
-        let f = InstallFacts {
-            os: Os::Windows,
-            current_exe: Some(PathBuf::from(
-                r"C:\Projects\origami\target\debug\origami-patterns.exe",
-            )),
-            uninstaller_beside_exe: true,
-            appimage: None,
-            appdir: None,
-            appimage_file: None,
-        };
+        let f = windows("Projects/origami/target/debug/origami-patterns.exe", true);
         assert_eq!(install_kind(&f), InstallKind::Unmanaged);
     }
 

@@ -101,3 +101,6 @@ Lote 3:
 Lote 1: client/Cargo.toml, Cargo.lock; client/src/update_check/{mod,endpoints,transport,feed,policy,install_kind,driver}.rs; client/src/{toasts,projects_ui,packaging_guards}.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; tasks.md.
 Lote 2: client/Cargo.toml, Cargo.lock; .gitattributes; client/src/update_check/{mod,signature,keys,feed,driver}.rs; client/src/update_check/testdata/*; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
 Lote 3: client/src/update_check/{mod,install_kind,stage,instances,signature}.rs; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
+
+### Lote 3: corrección tras el CI
+La ejecución 47438783261 (Linux, `222e22f`) falló en `windows_con_el_desinstalador_junto_al_ejecutable_es_nsis` (`left: Unmanaged right: Nsis`): el test usaba `C:\...`, que en Linux no tiene raíz. Era el test, no el código: los tres tests de Windows construyen ahora la ruta con la raíz del sistema donde corren. Los cinco tests solo-unix pasaron en esa misma ejecución.
