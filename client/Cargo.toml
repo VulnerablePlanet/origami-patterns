@@ -212,6 +212,9 @@ tracing-subscriber = "0.3"
 ureq = "3.3"
 # Para comprobar que la `signature` del manifiesto es base64 (ya en el arbol por `ureq`).
 base64 = "0.22"
+# Verificacion de la firma minisign del paquete (cambio `actualizacion-automatica`, lote 2). Sin
+# dependencias propias; SOLO en la tabla nativa: la web no compila `update_check`.
+minisign-verify = "0.3"
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.
