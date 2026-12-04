@@ -1,0 +1,2 @@
+# Las claves publicas minisign se embeben en el binario: siempre LF (minisign en Windows escribe CRLF).
+packaging/keys/*.pub text eol=lf
