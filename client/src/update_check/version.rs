@@ -37,6 +37,11 @@ impl Version {
         Some(Version { major: parts.next()??, minor: parts.next()??, patch: parts.next()??, pre })
     }
 
+    /// `X.Y.Z`, sin `v` ni prerrelease.
+    pub fn number(&self) -> String {
+        format!("{}.{}.{}", self.major, self.minor, self.patch)
+    }
+
     /// Clave de orden: una final (`pre == false`) pesa mas que su prerrelease.
     fn key(&self) -> (u64, u64, u64, bool) {
         (self.major, self.minor, self.patch, !self.pre)
