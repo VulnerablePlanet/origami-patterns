@@ -45,8 +45,7 @@ pub enum UpdateRequest {
     OpenRelease(String),
     /// Guardar la etiqueta como «no avisar de esta» en `config.json`.
     Dismiss(String),
-    /// «Actualizar ahora» (o «Reintentar») de la versión con esa etiqueta. El driver que la
-    /// atienda llega en el lote 4: hasta entonces el botón no se muestra en producción.
+    /// «Actualizar ahora» (o «Reintentar») de la versión con esa etiqueta.
     Install(String),
     /// «Cancelar» la descarga en curso de la versión con esa etiqueta.
     Cancel(String),
@@ -121,6 +120,24 @@ impl ToastsRes {
         };
         let action = ToastAction::UpdateProgress { tag: tag.to_string(), done, total };
         self.replace_update(tag, text, action);
+    }
+
+    /// Ya está descargada: se verifica, se escribe y se mira si se puede salir. Se puede cancelar.
+    pub fn show_update_checking(&mut self, tag: &str) {
+        let action = ToastAction::UpdateProgress { tag: tag.to_string(), done: 0, total: None };
+        self.replace_update(tag, format!("Comprobando {tag}…"), action);
+    }
+
+    /// El aviso de la versión `tag` vuelve a ofrecer «Actualizar ahora» (se canceló, o el usuario
+    /// eligió seguir editando).
+    pub fn show_update_offer(&mut self, tag: &str, text: impl Into<String>, page: Option<String>) {
+        let action = ToastAction::Update { tag: tag.to_string(), page, install: true };
+        self.replace_update(tag, text.into(), action);
+    }
+
+    /// Retira el aviso de la versión `tag`, esté como esté (la aplicación se va a cerrar).
+    pub fn remove_update(&mut self, tag: &str) {
+        self.items.retain(|t| !is_update_of(t, tag));
     }
 
     /// «Actualizar ahora» falló: el aviso de la versión `tag` pasa a mostrar el error con

@@ -133,3 +133,82 @@ fn ver_la_version_sin_pagina_no_pide_abrir_nada() {
     state.apply_intent(Intent::UpdateOpen(id), 0.0, &mut c);
     assert!(state.take_update_requests().is_empty());
 }
+
+// --- En el editor (lote 4) ---
+
+/// Pinta un fotograma del editor y devuelve los textos que salen, con su sitio.
+fn en_el_editor(
+    ctx: &egui::Context,
+    state: &mut ProjectsScreenRes,
+    time: f64,
+    events: Vec<egui::Event>,
+) -> Vec<(String, egui::Pos2)> {
+    fn textos(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                out.push((t.galley.text().to_string(), t.visual_bounding_rect().center()));
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| textos(s, out)),
+            _ => {}
+        }
+    }
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+        time: Some(time),
+        events,
+        ..Default::default()
+    };
+    let full = ctx.run(input, |ctx| paint_update_toasts(ctx, state));
+    let mut out = Vec::new();
+    full.shapes.iter().for_each(|s| textos(&s.shape, &mut out));
+    out
+}
+
+#[test]
+fn en_el_editor_se_ve_la_descarga_y_se_puede_cancelar() {
+    let (mut state, _, _) = aviso(true, Some(URL));
+    state.toasts.show_update_progress(TAG, 42, Some(100));
+    let ctx = egui::Context::default();
+    en_el_editor(&ctx, &mut state, 0.0, vec![]);
+    let textos = en_el_editor(&ctx, &mut state, 0.1, vec![]);
+    assert!(textos.iter().any(|(t, _)| t.contains("42 %")), "{textos:?}");
+    let pos = textos.iter().find(|(t, _)| t == "Cancelar").expect("«Cancelar»").1;
+    let boton = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let clic = vec![egui::Event::PointerMoved(pos), boton(true), boton(false)];
+    en_el_editor(&ctx, &mut state, 0.2, clic);
+    en_el_editor(&ctx, &mut state, 0.3, vec![]);
+    state.apply_update_intents();
+    assert_eq!(state.take_update_requests(), [UpdateRequest::Cancel(TAG.to_string())]);
+}
+
+#[test]
+fn en_el_editor_se_ve_el_error_y_ningun_otro_aviso() {
+    let (mut state, _, _) = aviso(true, Some(URL));
+    state.toasts.push_info("Listo");
+    let ctx = egui::Context::default();
+    en_el_editor(&ctx, &mut state, 0.0, vec![]);
+    assert!(en_el_editor(&ctx, &mut state, 0.1, vec![]).is_empty(), "el aviso es de la lista");
+    state.toasts.show_update_error(TAG, "No se pudo descargar.", Some(URL.to_string()));
+    en_el_editor(&ctx, &mut state, 0.2, vec![]);
+    let textos = en_el_editor(&ctx, &mut state, 0.3, vec![]);
+    assert!(textos.iter().any(|(t, _)| t == "No se pudo descargar."), "{textos:?}");
+    assert!(textos.iter().any(|(t, _)| t == "Reintentar"), "{textos:?}");
+    assert!(!textos.iter().any(|(t, _)| t == "Listo"), "{textos:?}");
+}
+
+/// Lo que no es del aviso de actualización se queda para quien tiene el almacén.
+#[test]
+fn los_botones_de_actualizar_no_se_llevan_las_demas_peticiones() {
+    let (mut state, _, id) = aviso(true, Some(URL));
+    state.request(Intent::New);
+    state.request(Intent::UpdateInstall(id));
+    state.request(Intent::FocusSearch);
+    state.apply_update_intents();
+    assert_eq!(state.take_update_requests(), [UpdateRequest::Install(TAG.to_string())]);
+    assert_eq!(state.take_intents(), [Intent::New, Intent::FocusSearch]);
+}

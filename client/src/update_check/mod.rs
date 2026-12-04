@@ -6,6 +6,7 @@ pub mod driver;
 pub mod endpoints;
 pub mod feed;
 pub mod handoff;
+pub mod install;
 pub mod install_kind;
 pub mod instances;
 pub mod keys;

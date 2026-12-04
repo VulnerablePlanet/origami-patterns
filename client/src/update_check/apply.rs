@@ -19,7 +19,7 @@ use std::process::{Command, Stdio};
 use bevy::log::error;
 use minisign_verify::PublicKey;
 
-use super::handoff::{Staged, UpdateHandoff};
+use super::handoff::{Staged, UpdateHandoff, UpdatePlan};
 use super::signature::Proof;
 use super::stage::{StagedAppImage, StagedNsis};
 
@@ -100,6 +100,14 @@ pub fn apply_appimage(
         env: relaunch_env(vars),
     })
     .map_err(|e| ApplyError::InstalledNotOpened(e.to_string()))
+}
+
+/// ¿Sirve todavia lo que un plan dejo en disco? (reintentar sin volver a descargarlo).
+pub fn recheck_staged(plan: &UpdatePlan) -> Result<(), ApplyError> {
+    match plan.staged() {
+        Staged::Nsis(nsis) => recheck(&nsis.path, nsis.proof(), plan.keys()),
+        Staged::AppImage(appimage) => recheck(&appimage.part, appimage.proof(), plan.keys()),
+    }
 }
 
 /// Vuelve a verificar lo que HAY en disco: un archivo normal, en ruta absoluta, cuya firma y version
@@ -233,7 +241,6 @@ pub fn system_spawn(launch: &Launch) -> io::Result<()> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::update_check::handoff::UpdatePlan;
     use std::cell::RefCell;
 
     /// Un `spawn` que anota lo que se le pide. `falla`: el sistema no lo lanza.

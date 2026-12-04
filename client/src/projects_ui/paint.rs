@@ -5,7 +5,7 @@ use super::*;
 use crate::editor_panels::{CLOSE_ICON, MORE_ACTIONS_ICON};
 use crate::keyboard::{grid_move, NavKey, Stop};
 use crate::projects_view::visible_range;
-use crate::toasts::ToastAction;
+use crate::toasts::{Toast, ToastAction};
 
 /// El relleno es OPACO a propósito: por detrás del lienzo de egui sigue la
 /// escena 3D del editor, y en la lista de proyectos no debe asomar nada de ella.
@@ -36,7 +36,7 @@ pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: U
         ListView::Trash => paint_trash(ui, state, now, &mut requested),
     });
     paint_confirm(ctx, state, &mut requested);
-    paint_toasts(ctx, state, &mut requested);
+    paint_toasts(ctx, state, &mut requested, |_| true);
     state.focus_card(focused);
     for intent in requested {
         state.request(intent);
@@ -624,10 +624,32 @@ fn paint_confirm(ctx: &egui::Context, state: &ProjectsScreenRes, out: &mut Vec<I
     }
 }
 
+/// En el EDITOR solo se pinta lo que el usuario puso en marcha con «Actualizar ahora»: el progreso (con
+/// su «Cancelar») y el error. La aplicación va a cerrarse cuando termine; tiene que verse también si
+/// mientras tanto abrió un proyecto. Los demás avisos siguen siendo de la lista.
+pub fn paint_update_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes) {
+    let mut requested = Vec::new();
+    paint_toasts(ctx, state, &mut requested, |toast| {
+        matches!(
+            toast.action,
+            Some(ToastAction::UpdateProgress { .. } | ToastAction::UpdateFailed { .. })
+        )
+    });
+    for intent in requested {
+        state.request(intent);
+    }
+}
+
 /// Los avisos con acciones, abajo a la derecha. Los que tienen el cursor o el
 /// foco encima se anotan para que su cuenta atrás se detenga.
-fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Vec<Intent>) {
-    if state.toasts.items().is_empty() {
+/// `visible`: cuáles se pintan en esta pantalla.
+fn paint_toasts(
+    ctx: &egui::Context,
+    state: &mut ProjectsScreenRes,
+    out: &mut Vec<Intent>,
+    visible: fn(&Toast) -> bool,
+) {
+    if !state.toasts.items().iter().any(visible) {
         state.hold_toasts(Vec::new());
         return;
     }
@@ -636,7 +658,7 @@ fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Ve
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            for toast in state.toasts.items() {
+            for toast in state.toasts.items().iter().filter(|t| visible(t)) {
                 let frame = egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(&toast.text);

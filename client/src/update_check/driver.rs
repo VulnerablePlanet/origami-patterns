@@ -3,7 +3,8 @@
 //!
 //! UNA consulta por arranque al feed de versiones (`UPDATE_FEED_URL`, un manifiesto en GitHub
 //! Pages), en un hilo, y un aviso con enlace. NUNCA descarga ni instala nada por si sola: el
-//! `url` del paquete que trae el manifiesto no se pide sin una accion explicita del usuario.
+//! `url` del paquete que trae el manifiesto no se pide sin una accion explicita del usuario
+//! («Actualizar ahora», que lleva `install`).
 //!
 //! - Con `check_updates = false` o `ORIGAMI_NO_UPDATE_CHECK` no se hace ninguna peticion.
 //! - Cualquier fallo (red, HTTP, redireccion, tope, JSON) es silencio: un `debug!` y nada mas.
@@ -16,21 +17,29 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use bevy::log::debug;
 use bevy::prelude::*;
 use project_store::settings::load_settings;
 use project_store::StdVfs;
 
-use super::endpoints::{is_allowed_notice_url, TransportRule, FEED_MAX_BYTES, FEED_TIMEOUT};
+use super::endpoints::{
+    is_allowed_notice_url, TransportRule, FEED_MAX_BYTES, FEED_TIMEOUT, PACKAGE_BODY_TIMEOUT,
+};
 use super::feed::{parse_manifest, platform_key};
-use super::install_kind::InstallKind;
+use super::handoff::UpdateHandoff;
+use super::install::{
+    package_downloader, DownloadFn, InstallSetup, InstallTools, Installer, Offered,
+};
+use super::install_kind::{appimage_target, install_kind, InstallFacts, InstallKind};
 use super::keys::{production_endpoints, select_endpoints, UpdateEndpoints};
 use super::policy::{decide, should_check, Notice, OPT_OUT_ENV};
 use super::transport::{fetch, ureq_http, FetchSpec, HttpFn};
 use super::version::Version;
 use crate::folder_settings::driver::open_in_explorer;
 use crate::folder_settings::{update_settings, FolderSettingsRes};
+use crate::project_session::{project_leave_driver, ExitForUpdate, ProjectSessionRes};
 use crate::projects_ui::{Level, ProjectsScreenRes};
 use crate::toasts::UpdateRequest;
 
@@ -38,6 +47,8 @@ use crate::toasts::UpdateRequest;
 pub type FetchOutcome = Result<String, String>;
 /// Lanza la consulta de `url` en un hilo y devuelve el canal por el que llegara el cuerpo.
 pub type FetchFn = Box<dyn Fn(&str) -> Receiver<FetchOutcome> + Send + Sync>;
+/// Construye un transporte con esa regla y ese tiempo para recibir el cuerpo.
+pub type MakeHttp<'a> = dyn Fn(TransportRule, Option<Duration>) -> Arc<HttpFn<'static>> + 'a;
 /// Abre `url` en el navegador del sistema.
 pub type OpenFn = Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
@@ -72,13 +83,6 @@ pub fn feed_fetcher(http: Arc<HttpFn<'static>>, rule: TransportRule) -> FetchFn 
         }
         rx
     })
-}
-
-/// Como esta instalada la app para decidir si se ofrece «Actualizar ahora». HASTA el lote 4 (el
-/// manejador del boton y la deteccion real) es `Unmanaged` SIEMPRE: el boton nunca se muestra
-/// sin un manejador detras.
-pub fn production_install_kind() -> InstallKind {
-    InstallKind::Unmanaged
 }
 
 /// Abre la pagina de una version. SOLO la que pasa `is_allowed_notice_url`: el enlace viene de la
@@ -117,10 +121,25 @@ pub struct UpdateCheckRes {
     /// A donde se consulta, con que claves se verifica y con que regla de transporte. En
     /// produccion son los fijos; una build de depuracion puede cambiarlos por entorno.
     endpoints: UpdateEndpoints,
+    /// «Actualizar ahora»: de la peticion del usuario a la despedida.
+    installer: Installer,
 }
 
 impl UpdateCheckRes {
-    pub fn new(local: Version, opt_out: Option<String>, fetch: FetchFn, open: OpenFn) -> Self {
+    pub fn new(
+        local: Version,
+        opt_out: Option<String>,
+        fetch: FetchFn,
+        download: Arc<DownloadFn>,
+        open: OpenFn,
+        setup: InstallSetup,
+    ) -> Self {
+        let tools = InstallTools {
+            download,
+            other_instances: setup.other_instances,
+            temp_root: setup.temp_root,
+            appimage: appimage_target(&setup.facts),
+        };
         UpdateCheckRes {
             stage: Stage::Waiting,
             local,
@@ -128,34 +147,40 @@ impl UpdateCheckRes {
             dismissed: None,
             fetch,
             open,
-            install_kind: production_install_kind(),
+            install_kind: install_kind(&setup.facts),
             endpoints: production_endpoints(),
+            installer: Installer::new(tools, setup.handoff),
         }
     }
 
     /// El real: version del paquete, entorno del proceso, transporte `ureq` y el navegador.
-    pub fn system(local: Version) -> Self {
+    pub fn system(local: Version, setup: InstallSetup) -> Self {
         UpdateCheckRes::with_env(
             local,
             &|name| std::env::var(name).ok(),
-            &|rule| Arc::new(ureq_http(rule, None)),
+            &|rule, body_timeout| Arc::new(ureq_http(rule, body_timeout)),
             Box::new(open_notice_url),
+            setup,
         )
     }
 
     /// Como `system`, con el entorno, el transporte y el navegador inyectados. Los destinos salen
     /// de `select_endpoints`: produccion, salvo en una build de depuracion con las dos variables
-    /// de prueba. El transporte se construye con la regla que toque (`http` a loopback solo si es
-    /// el modo de depuracion).
+    /// de prueba. Los dos transportes (la consulta y el paquete, que tiene su propio tiempo para el
+    /// cuerpo) se construyen con la regla que toque: `http` a loopback solo en ese modo.
     pub fn with_env(
         local: Version,
         get_env: &dyn Fn(&str) -> Option<String>,
-        make_http: &dyn Fn(TransportRule) -> Arc<HttpFn<'static>>,
+        make_http: &MakeHttp<'_>,
         open: OpenFn,
+        setup: InstallSetup,
     ) -> Self {
         let endpoints = select_endpoints(get_env);
-        let fetch = feed_fetcher(make_http(endpoints.rule), endpoints.rule);
-        let mut check = UpdateCheckRes::new(local, get_env(OPT_OUT_ENV), fetch, open);
+        let rule = endpoints.rule;
+        let fetch = feed_fetcher(make_http(rule, None), rule);
+        let download = package_downloader(make_http(rule, Some(PACKAGE_BODY_TIMEOUT)), rule);
+        let opt_out = get_env(OPT_OUT_ENV);
+        let mut check = UpdateCheckRes::new(local, opt_out, fetch, download, open, setup);
         check.endpoints = endpoints;
         check
     }
@@ -220,17 +245,36 @@ pub fn update_check_step(
             if !panel.check_updates() {
                 return;
             }
-            if let Notice::NewVersion(offer) =
+            let found = parsed.as_ref().ok().map(|m| (m.version, m.platform.clone()));
+            let Notice::NewVersion(offer) =
                 decide(check.local, parsed, check.dismissed.as_deref(), check.install_kind)
-            {
-                projects.toasts.push_update(
-                    format!("Hay una versión nueva: {}.", offer.tag),
-                    offer.tag,
-                    offer.page,
-                    offer.install,
-                );
+            else {
+                return;
+            };
+            let text = notice_text(&offer.tag, check.install_kind);
+            // Lo que hara falta si el usuario pulsa «Actualizar ahora». Nada se pide hasta entonces.
+            if let (true, Some((version, Some(package)))) = (offer.install, found) {
+                check.installer.offer(Offered {
+                    tag: offer.tag.clone(),
+                    text: text.clone(),
+                    page: offer.page.clone(),
+                    version,
+                    package,
+                });
             }
+            projects.toasts.push_update(text, offer.tag, offer.page, offer.install);
         }
+    }
+}
+
+/// El texto del aviso. En un `.deb` manda el gestor de paquetes: la aplicacion no se toca a si misma.
+fn notice_text(tag: &str, kind: InstallKind) -> String {
+    let text = format!("Hay una versión nueva: {tag}.");
+    match kind {
+        InstallKind::Deb => {
+            format!("{text} Descarga el .deb e instálalo con tu gestor de paquetes.")
+        }
+        InstallKind::Nsis | InstallKind::AppImage | InstallKind::Unmanaged => text,
     }
 }
 
@@ -261,7 +305,10 @@ fn apply_requests(
     if let Some(value) = panel.take_check_updates_change() {
         match update_settings(config_dir.as_deref(), |s| s.check_updates = value) {
             // Apagado y guardado: un aviso pendiente o visible desaparece con la casilla.
-            Ok(_) if !value => projects.toasts.remove_updates(),
+            Ok(_) if !value => {
+                projects.toasts.remove_updates();
+                check.installer.discard();
+            }
             Ok(_) => {}
             Err(why) => {
                 panel.check_updates_not_saved(!value);
@@ -284,12 +331,13 @@ fn apply_requests(
                     );
                 }
             }
-            // Sin manejador hasta el lote 4 (la salida ordenada y la aplicacion): el boton no
-            // llega a mostrarse en produccion porque `install_kind` es `Unmanaged`.
-            UpdateRequest::Install(tag) | UpdateRequest::Cancel(tag) => {
-                debug!("peticion de actualizar la version {tag} sin manejador: se ignora");
+            UpdateRequest::Install(tag) => {
+                let keys = &check.endpoints.keys;
+                check.installer.begin(&tag, check.local, keys, &mut projects.toasts);
             }
+            UpdateRequest::Cancel(tag) => check.installer.cancel(&tag, &mut projects.toasts),
             UpdateRequest::Dismiss(tag) => {
+                check.installer.discard();
                 let result = update_settings(config_dir.as_deref(), |s| {
                     s.dismissed_update = Some(tag.clone())
                 });
@@ -303,17 +351,64 @@ fn apply_requests(
     }
 }
 
-/// El sistema de Bevy: un paso por fotograma.
+/// El sistema de Bevy: un paso por fotograma. Las peticiones del usuario van ANTES de mirar el hilo de
+/// la actualizacion: un «Cancelar» gana a un resultado que llega en el mismo fotograma.
 pub fn update_check_system(
     mut check: ResMut<UpdateCheckRes>,
     mut panel: Option<ResMut<FolderSettingsRes>>,
     mut projects: Option<ResMut<ProjectsScreenRes>>,
+    mut session: Option<ResMut<ProjectSessionRes>>,
+    mut exit: MessageWriter<AppExit>,
+    mut for_update: MessageWriter<ExitForUpdate>,
 ) {
+    // Los botones del aviso se atienden AQUI (y no solo en `projects_actions`, que no corre en el editor
+    // ni tiene un orden fijado con este sistema).
+    if let Some(projects) = projects.as_deref_mut() {
+        projects.apply_update_intents();
+    }
     update_check_step(&mut check, panel.as_deref_mut(), projects.as_deref_mut());
+    if !check.installer.is_active() {
+        return;
+    }
+    let Some(projects) = projects.as_deref_mut() else { return };
+    // Con un proyecto abierto, quien cierra y lo anuncia es su despedida (`project_leave_driver`).
+    if check.installer.step(&mut projects.toasts, session.as_deref_mut()) {
+        for_update.write(ExitForUpdate);
+        exit.write(AppExit::Success);
+    }
+}
+
+/// La despedida para actualizar TERMINO (todo guardado y suelto): se compromete el plan, y `main` lo
+/// aplicara cuando la aplicacion ya no exista. Corre en `Last`, en el mismo fotograma del anuncio. Sin
+/// plan preparado, `commit` no hace nada.
+pub fn commit_update(mut announced: MessageReader<ExitForUpdate>, check: Res<UpdateCheckRes>) {
+    if announced.read().count() > 0 {
+        check.installer.handoff().commit();
+    }
+}
+
+/// Cablea los sistemas (aparte del plugin para probarlos con un `UpdateCheckRes` de mentira).
+pub fn add_update_systems(app: &mut App) {
+    app.add_message::<ExitForUpdate>()
+        // Antes de la despedida: si el usuario eligio «Seguir editando», el plan sale del relevo antes
+        // de que nada mas pueda terminar en este fotograma.
+        .add_systems(Update, update_check_system.before(project_leave_driver))
+        .add_systems(Last, commit_update);
 }
 
 /// Registra el aviso de actualizacion. Solo escritorio (el modulo no compila a wasm32).
-pub struct UpdateCheckPlugin;
+pub struct UpdateCheckPlugin {
+    facts: InstallFacts,
+    handoff: UpdateHandoff,
+}
+
+impl UpdateCheckPlugin {
+    /// `facts`: como esta instalada la aplicacion. `handoff`: el relevo que `main` mirara despues de
+    /// que `app.run()` vuelva.
+    pub fn new(facts: InstallFacts, handoff: UpdateHandoff) -> Self {
+        UpdateCheckPlugin { facts, handoff }
+    }
+}
 
 impl Plugin for UpdateCheckPlugin {
     fn build(&self, app: &mut App) {
@@ -321,7 +416,9 @@ impl Plugin for UpdateCheckPlugin {
         let Some(local) = Version::parse(env!("CARGO_PKG_VERSION")) else {
             return;
         };
-        app.insert_resource(UpdateCheckRes::system(local)).add_systems(Update, update_check_system);
+        let setup = InstallSetup::system(self.facts.clone(), self.handoff.clone());
+        app.insert_resource(UpdateCheckRes::system(local, setup));
+        add_update_systems(app);
     }
 }
 
@@ -397,8 +494,27 @@ mod tests {
                 Version::parse("0.1.0").unwrap(),
                 entorno.map(str::to_string),
                 fetch,
+                Arc::new(|_: &str, _: &mut dyn FnMut(u64, Option<u64>), _: &AtomicBool| {
+                    panic!("sin un clic no se pide el paquete")
+                }),
                 open,
+                instalacion_suelta(),
             ),
+        }
+    }
+
+    /// Una ejecucion que no se gestiona (como la de desarrollo).
+    fn instalacion_suelta() -> InstallSetup {
+        InstallSetup {
+            facts: InstallFacts::from_parts(
+                crate::update_check::install_kind::Os::Other,
+                None,
+                None,
+                None,
+            ),
+            other_instances: Arc::new(|| panic!("sin un clic no se pregunta por otras ventanas")),
+            temp_root: PathBuf::from("sin-usar"),
+            handoff: UpdateHandoff::default(),
         }
     }
 
@@ -501,7 +617,7 @@ mod tests {
 
     #[cfg(debug_assertions)]
     /// Un `Mundo` cuyo conductor se construye con `with_env` sobre una red falsa. Devuelve las
-    /// reglas con las que se pidio el transporte (una por construccion).
+    /// reglas con las que se pidio el transporte (dos: la consulta y el paquete).
     fn mundo_con_entorno(
         env: &[(&str, &str)],
         red: impl Fn(&str) -> Result<Resp, String> + Send + Sync + 'static,
@@ -520,7 +636,7 @@ mod tests {
         let red = Arc::new(red);
         let make_http = {
             let (urls, reglas) = (urls.clone(), reglas.clone());
-            move |rule: TransportRule| -> Arc<HttpFn<'static>> {
+            move |rule: TransportRule, _cuerpo: Option<Duration>| -> Arc<HttpFn<'static>> {
                 reglas.lock().unwrap().push(rule);
                 let (urls, red) = (urls.clone(), red.clone());
                 Arc::new(move |url: &str, _resto| {
@@ -534,6 +650,7 @@ mod tests {
             &|name| entorno.get(name).cloned(),
             &make_http,
             Box::new(|_| Ok(())),
+            instalacion_suelta(),
         );
         (m, reglas)
     }
@@ -573,7 +690,7 @@ mod tests {
                 });
             m.hasta_terminar();
             assert_eq!(m.peticiones(), [FEED_PRUEBA.to_string()]);
-            assert_eq!(*reglas.lock().unwrap(), [TransportRule::LoopbackHttp]);
+            assert_eq!(*reglas.lock().unwrap(), [TransportRule::LoopbackHttp; 2]);
             assert_eq!(m.check.keys(), [minisign_verify::PublicKey::decode(PUB_PRUEBA).unwrap()]);
         }
 
@@ -606,7 +723,7 @@ mod tests {
             let (mut m, reglas) = mundo_con_entorno(&[], move |_| resp(200, None, &cuerpo));
             m.check.install_kind = tipo;
             m.hasta_terminar();
-            assert_eq!(*reglas.lock().unwrap(), [TransportRule::Https]);
+            assert_eq!(*reglas.lock().unwrap(), [TransportRule::Https; 2]);
             assert_eq!(m.peticiones(), [UPDATE_FEED_URL.to_string()]);
             assert_eq!(m.check.keys(), embedded_keys());
             assert!(matches!(
@@ -621,7 +738,7 @@ mod tests {
                 let (mut m, reglas) = mundo_con_entorno(&env, |_| resp(200, None, NUEVA));
                 m.hasta_terminar();
                 assert_eq!(m.peticiones(), [UPDATE_FEED_URL.to_string()]);
-                assert_eq!(*reglas.lock().unwrap(), [TransportRule::Https]);
+                assert_eq!(*reglas.lock().unwrap(), [TransportRule::Https; 2]);
                 assert_eq!(m.check.keys(), embedded_keys());
             }
         }
@@ -1002,28 +1119,7 @@ mod tests {
         assert!(m.peticiones().is_empty());
     }
 
-    // --- «Actualizar ahora» no sale sin manejador -------------------------------------------
-
-    #[test]
-    fn en_produccion_no_se_ofrece_actualizar_ahora_hasta_que_haya_manejador() {
-        // La instalacion que usa `UpdateCheckRes::system` es `Unmanaged` hasta el lote 4.
-        assert_eq!(production_install_kind(), InstallKind::Unmanaged);
-        let res = UpdateCheckRes::system(Version::parse("0.1.0").unwrap());
-        assert_eq!(res.install_kind(), InstallKind::Unmanaged);
-        // Y con un paquete valido para esta plataforma, el aviso sale SIN el boton.
-        for formato in ["nsis", "appimage"] {
-            let cuerpo: &'static str = Box::leak(manifiesto_con_paquete(formato).into_boxed_str());
-            let mut m = mundo(Ok(cuerpo), None, None);
-            m.pasos(3);
-            assert!(
-                matches!(
-                    m.projects.toasts.items()[0].action,
-                    Some(ToastAction::Update { install: false, .. })
-                ),
-                "{formato}"
-            );
-        }
-    }
+    // --- El formato del paquete tiene que encajar con la instalacion (el resto, en `tests_instalar`)
 
     #[test]
     fn con_una_instalacion_que_lo_admite_el_aviso_ofrece_actualizar_ahora() {
@@ -1052,3 +1148,6 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod tests_instalar;

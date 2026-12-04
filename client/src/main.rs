@@ -59,6 +59,9 @@ fn main() {
     // Aviso de versión nueva: una consulta por arranque, solo escritorio (el módulo no compila a
     // wasm32). Se apaga desde el panel «Carpeta de proyectos…» o con `ORIGAMI_NO_UPDATE_CHECK`.
     #[cfg(not(target_arch = "wasm32"))]
-    app.add_plugins(client::update_check::driver::UpdateCheckPlugin);
+    app.add_plugins(client::update_check::driver::UpdateCheckPlugin::new(
+        client::update_check::install_kind::InstallFacts::from_system(),
+        Default::default(),
+    ));
     app.run();
 }
