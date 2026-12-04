@@ -11,6 +11,8 @@ use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use minisign_verify::PublicKey;
+
 use super::signature::{Proof, SigError, VerifiedPackage};
 
 /// Carpeta, dentro de la temporal del sistema, donde se deja el instalador NSIS.
@@ -150,6 +152,79 @@ pub fn stage_nsis(
     Ok(StagedNsis { path, proof: pkg.proof().clone() })
 }
 
+/// El AppImage nuevo ya escrito junto al original, a la espera del `rename`.
+#[derive(Debug, Clone)]
+pub struct StagedAppImage {
+    /// `.<nombre>.update.part`, en la misma carpeta.
+    pub part: PathBuf,
+    /// El archivo que el `rename` sustituira (el `APPIMAGE` actual).
+    pub target: PathBuf,
+    proof: Proof,
+}
+
+impl StagedAppImage {
+    /// Para re-verificar el `.part` justo antes del `rename` (4.6).
+    pub fn proof(&self) -> &Proof {
+        &self.proof
+    }
+}
+
+/// Prepara `.<nombre>.update.part` junto a `appimage`: misma carpeta (mismo sistema de archivos),
+/// con el modo del original, sincronizado a disco y RE-VERIFICADO leyendolo de nuevo.
+///
+/// El original no se toca en ningun momento: el cambio es el `rename` del lote 4, atomico, asi que
+/// no hay estado intermedio que restaurar. Cualquier fallo antes (escribir, releer, verificar)
+/// borra el `.part` y devuelve el error.
+///
+/// El `.part` se crea sin seguir un enlace plantado en su lugar: se borra lo que haya (el enlace
+/// mismo, no su destino) y se crea con `create_new`.
+pub fn stage_appimage(
+    pkg: &VerifiedPackage,
+    appimage: &Path,
+    keys: &[PublicKey],
+    fs: &dyn StageFs,
+) -> Result<StagedAppImage, StageError> {
+    let mode = original_mode(appimage)?;
+    let part = part_path(appimage);
+    let staged = write_and_recheck(pkg, &part, mode, keys, fs);
+    if staged.is_err() {
+        // Si ni el borrado puede, lo recoge la limpieza del arranque.
+        let _ = remove_if_exists(fs, &part);
+    }
+    staged?;
+    Ok(StagedAppImage { part, target: appimage.to_path_buf(), proof: pkg.proof().clone() })
+}
+
+fn write_and_recheck(
+    pkg: &VerifiedPackage,
+    part: &Path,
+    mode: Option<u32>,
+    keys: &[PublicKey],
+    fs: &dyn StageFs,
+) -> Result<(), StageError> {
+    remove_if_exists(fs, part).map_err(|e| io_err("no se pudo limpiar el .part previo", &e))?;
+    fs.write_new(part, pkg.bytes(), mode).map_err(|e| io_err("no se pudo escribir el .part", &e))?;
+    // Lo que cuenta es lo que HAY en disco, no lo que se creyo escribir.
+    let on_disk = fs.read(part).map_err(|e| io_err("no se pudo releer el .part", &e))?;
+    pkg.proof().recheck(&on_disk, keys).map_err(StageError::Verify)
+}
+
+/// El modo (`rwx`) del AppImage actual; `None` fuera de unix. Si no se puede mirar, el original no
+/// esta donde se decia y no hay nada que sustituir: error.
+fn original_mode(appimage: &Path) -> Result<Option<u32>, StageError> {
+    let meta = fs::metadata(appimage).map_err(|e| io_err("no se pudo mirar el AppImage", &e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(Some(meta.permissions().mode() & 0o777))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Ok(None)
+    }
+}
+
 /// Deja `dir` listo: carpeta real y existente. Un enlace simbolico (plantado en la temporal
 /// compartida) se QUITA sin seguirlo y se crea la carpeta de verdad; un archivo no se toca.
 fn prepare_dir(dir: &Path) -> Result<(), StageError> {
@@ -231,7 +306,8 @@ mod tests {
         }
         fn remove_file(&self, path: &Path) -> io::Result<()> {
             self.llamadas.borrow_mut().push(format!("remove {}", path.display()));
-            if self.no_borra {
+            // Lo que no existe da `NotFound` como siempre; lo que existe, no se deja borrar.
+            if self.no_borra && path.exists() {
                 return Err(io::Error::other("no se puede borrar (simulado)"));
             }
             RealFs.remove_file(path)
@@ -324,5 +400,112 @@ mod tests {
         assert_eq!(fs::read(&staged.path).unwrap(), CARGA);
         assert_eq!(nombres(ajena.path()), ["importante"]);
         assert_eq!(fs::read(ajena.path().join("importante")).unwrap(), b"no tocar");
+    }
+
+    // --- 3.4: AppImage -------------------------------------------------------------------------
+
+    /// Un AppImage «instalado» con contenido conocido; devuelve su carpeta y su ruta.
+    fn appimage_instalado() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("Origami.AppImage");
+        fs::write(&ruta, b"version vieja del appimage").unwrap();
+        (dir, ruta)
+    }
+
+    const VIEJO: &[u8] = b"version vieja del appimage";
+
+    #[test]
+    fn el_part_se_escribe_junto_al_original_verificado_y_el_original_no_se_toca() {
+        let (dir, ruta) = appimage_instalado();
+        let staged = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
+        assert_eq!(staged.part, dir.path().join(".Origami.AppImage.update.part"));
+        assert_eq!(staged.target, ruta);
+        assert_eq!(fs::read(&staged.part).unwrap(), CARGA);
+        assert_eq!(fs::read(&ruta).unwrap(), VIEJO);
+        assert_eq!(nombres(dir.path()), [".Origami.AppImage.update.part", "Origami.AppImage"]);
+        assert_eq!(staged.proof().recheck(&fs::read(&staged.part).unwrap(), &keys()), Ok(()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn el_part_conserva_el_modo_del_original() {
+        use std::os::unix::fs::PermissionsExt;
+        // Dos modos distintos: uno que el `umask` habitual (022) recortaria y uno estandar.
+        for modo in [0o775, 0o750] {
+            let (_dir, ruta) = appimage_instalado();
+            fs::set_permissions(&ruta, fs::Permissions::from_mode(modo)).unwrap();
+            let staged = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
+            let del_part = fs::metadata(&staged.part).unwrap().permissions().mode() & 0o777;
+            assert_eq!(del_part, modo, "modo {modo:o}");
+        }
+    }
+
+    #[test]
+    fn un_fallo_al_escribir_deja_el_original_intacto_y_limpia_el_part() {
+        let (dir, ruta) = appimage_instalado();
+        let falla = Falla { escribe_a_medias: true, ..Falla::default() };
+        let err = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &falla).unwrap_err();
+        assert!(matches!(err, StageError::Io(_)), "{err:?}");
+        assert_eq!(fs::read(&ruta).unwrap(), VIEJO);
+        assert_eq!(nombres(dir.path()), ["Origami.AppImage"]);
+    }
+
+    #[test]
+    fn si_lo_releido_no_verifica_el_original_queda_intacto_y_el_part_se_limpia() {
+        let (dir, ruta) = appimage_instalado();
+        // El disco «devuelve» otra cosa que lo escrito (corrupcion, antivirus...).
+        let mut otra = CARGA.to_vec();
+        otra[5] ^= 0x10;
+        let falla = Falla { lee_otra_cosa: Some(otra), ..Falla::default() };
+        let err = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &falla).unwrap_err();
+        assert_eq!(err, StageError::Verify(SigError::Invalid));
+        assert_eq!(fs::read(&ruta).unwrap(), VIEJO);
+        assert_eq!(nombres(dir.path()), ["Origami.AppImage"]);
+        // Sin claves tampoco se da por bueno.
+        let err = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &[], &RealFs).unwrap_err();
+        assert_eq!(err, StageError::Verify(SigError::NoKeys));
+        assert_eq!(nombres(dir.path()), ["Origami.AppImage"]);
+    }
+
+    #[test]
+    fn un_part_de_un_intento_anterior_se_sustituye() {
+        let (dir, ruta) = appimage_instalado();
+        fs::write(dir.path().join(".Origami.AppImage.update.part"), b"resto de antes").unwrap();
+        let staged = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
+        assert_eq!(fs::read(&staged.part).unwrap(), CARGA);
+    }
+
+    #[test]
+    fn si_el_original_no_existe_no_se_escribe_nada() {
+        let dir = tempfile::tempdir().unwrap();
+        let ruta = dir.path().join("Origami.AppImage");
+        let err = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap_err();
+        assert!(matches!(err, StageError::Io(_)), "{err:?}");
+        assert_eq!(nombres(dir.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn si_el_part_no_se_puede_borrar_el_error_se_devuelve_igualmente() {
+        let (dir, ruta) = appimage_instalado();
+        let falla = Falla { escribe_a_medias: true, no_borra: true, ..Falla::default() };
+        let err = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &falla).unwrap_err();
+        assert!(matches!(err, StageError::Io(_)), "{err:?}");
+        // El original sigue igual; el parcial que no se pudo borrar lo recoge la limpieza del arranque.
+        assert_eq!(fs::read(&ruta).unwrap(), VIEJO);
+        assert!(dir.path().join(".Origami.AppImage.update.part").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn un_enlace_simbolico_en_el_lugar_del_part_se_sustituye_sin_seguirlo() {
+        let (dir, ruta) = appimage_instalado();
+        let ajeno = tempfile::tempdir().unwrap();
+        let victima = ajeno.path().join("importante");
+        fs::write(&victima, b"no tocar").unwrap();
+        std::os::unix::fs::symlink(&victima, dir.path().join(".Origami.AppImage.update.part")).unwrap();
+        let staged = stage_appimage(&paquete(SIG_020, "0.2.0"), &ruta, &keys(), &RealFs).unwrap();
+        assert!(!fs::symlink_metadata(&staged.part).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&staged.part).unwrap(), CARGA);
+        assert_eq!(fs::read(&victima).unwrap(), b"no tocar");
     }
 }
