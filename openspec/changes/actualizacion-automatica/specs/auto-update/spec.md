@@ -79,6 +79,11 @@ La app MUST detectar su tipo de instalación y ofrecer según él: NSIS (Windows
 - WHEN se muestra el aviso
 - THEN incluye «Actualizar ahora»
 
+#### Scenario: `APPIMAGE` heredada de otra aplicación
+- GIVEN la app arranca con la variable `APPIMAGE` de OTRO programa (p. ej. desde un terminal que es un AppImage) y su ejecutable no está dentro de `APPDIR`
+- WHEN detecta su tipo de instalación
+- THEN MUST NOT tratarse como AppImage ni ofrecer «Actualizar ahora»: el archivo de `APPIMAGE` no es suyo
+
 #### Scenario: AppImage no escribible
 - GIVEN `APPIMAGE` apunta a un archivo de solo lectura
 - WHEN se muestra el aviso
