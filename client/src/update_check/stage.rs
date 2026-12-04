@@ -672,11 +672,13 @@ mod tests {
         let dir = temp.path().join(NSIS_DIR);
         escribe(&dir.join("origami-patterns-0.2.0-setup.exe"), "instalador");
         escribe(&dir.join("notas.txt"), "no es del actualizador");
+        // Con el prefijo de la app pero sin ser un instalador ni su temporal: tampoco.
+        escribe(&dir.join("origami-patterns-notas.txt"), "tampoco");
         escribe(&dir.join("subcarpeta").join("z"), "z");
         let r = cleanup_leftovers(None, temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
         assert_eq!(r.removed, 1);
         // La carpeta se queda: no esta vacia.
-        assert_eq!(nombres(&dir), ["notas.txt", "subcarpeta"]);
+        assert_eq!(nombres(&dir), ["notas.txt", "origami-patterns-notas.txt", "subcarpeta"]);
     }
 
     #[test]
