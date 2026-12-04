@@ -1,6 +1,6 @@
-# apply-progress: actualizacion-automatica, lotes 1, 2 y 3
+# apply-progress: actualizacion-automatica, lotes 1, 2, 3 y 4
 
-Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15), lote 2 (2.1 a 2.12) y lote 3 (3.1 a 3.8) hechos y verificados.
+Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15), lote 2 (2.1 a 2.12), lote 3 (3.1 a 3.8) y lote 4 (4.1 a 4.10) hechos y verificados. 4.11 y 4.12 son pruebas manuales del usuario: pendientes.
 
 ## Evidencia TDD, lote 1 (feed y transporte)
 
@@ -60,6 +60,24 @@ Mutaciones del lote 3 (cada una hace fallar >= 1 test): `exe.starts_with(appdir)
 ## Compuertas del lote 3
 fmt --check OK; clippy -D warnings OK (normal y `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1566 ok / 0 fallos / 11 ignorados; `update_check::` (incluye `stage`, `install_kind`, `instances`) y `packaging_guards` 136 ok. Sin dependencias nuevas (todo con `std`); Cargo.lock sin cambios.
 
+## Evidencia TDD, lote 4 (salida y aplicacion)
+
+| Tarea | Rojo real (fallo de asercion) | Verde |
+|---|---|---|
+| 4.1 | `left: false right: true`; `left: Some(Exit) right: Some(ExitForUpdate)`; `left: Wait right: Finish {..}` | `project_session` 150 ok antes, 163 ok despues |
+| 4.2 | `left: (0, 0) right: (1, 1)`; `left: (1, 0) right: (1, 1)` | 13/13 |
+| 4.3 | 7 de 8: `left: None right: Some("https://..")` | 9/9 |
+| 4.4 | «no llego a pasar: cerrar / empezar la despedida» | `tests_instalar` 10/10 |
+| 4.5 a 4.7 | 12 de 17: `left: Err(Unusable("sin implementar")) right: Ok(())`; `left: (0, []) right: (1, [])` | `apply` 17/17 |
+| 4.8 | `install` 22 de 23; driver 9 de 10; editor 2 de 3 | `install` 23/23, `tests_instalar` 10/10 |
+| 4.9 | «debe tener una vez `spawn_cleanup(` y lo tiene 0»; «el hilo arranca» | `packaging_guards` 138, limpieza 2/2 |
+| 4.10 | compuertas | ver abajo |
+
+Mutaciones: el detalle, tarea por tarea, en `tasks.md`. Todas cazadas salvo dos que quedaron vivas porque el codigo mutado sobraba; ese codigo se elimino.
+
+## Compuertas del lote 4
+fmt --check OK; clippy -D warnings OK (normal y `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1644 ok / 0 fallos / 11 ignorados; `packaging_guards` 138 ok. Sin dependencias nuevas. Los modulos sin Bevy del actualizador, ademas, en un contenedor Linux: 100 ok con los tests `cfg(unix)`.
+
 ## Desviaciones
 Lote 1:
 - `next_hop` recibe `hops_done` (5.º parametro).
@@ -97,10 +115,25 @@ Lote 3:
 - Sin `#[allow(dead_code)]`: todo es `pub` en una lib. `production_install_kind()` sigue en `Unmanaged` y el driver no cambia.
 - Tests `cfg(unix)` NO ejecutados aqui (Windows), los vera el CI de Linux: `el_part_conserva_el_modo_del_original`, `un_enlace_simbolico_en_el_lugar_del_part...`, `si_la_carpeta_es_un_enlace_simbolico...` (stage), `la_sonda_de_escritura_falla_en_una_carpeta_de_solo_lectura` (install_kind; se salta si es root) y `un_enlace_simbolico_se_quita_sin_seguirlo` (limpieza). Tests `cfg(windows)` SI ejecutados.
 
+Lote 4:
+- «El plan es dueno de su archivo»: `UpdatePlan` borra lo preparado al soltarse si no se aplico. No estaba en el diseno; cubre de una vez cancelar, «No avisar de esta», cerrar sin actualizar y un resultado que llega tarde.
+- `UpdateHandoff::withdraw()` (nuevo): al elegir «Seguir editando» el plan SALE del relevo y se guarda; volver a pedirlo lo re-verifica en disco y vuelve a mirar las otras ventanas, sin descargar otra vez.
+- Entre dos salidas manda la primera: si el usuario ya estaba cerrando la ventana cuando acaba la descarga, se cierra SIN instalar.
+- `install.rs` nuevo (el diseno lo ponia en el driver). `UpdateCheckPlugin` pasa a tener datos (hechos de la instalacion y relevo).
+- Tope total de la descarga 15 min 10 s (conexion + cuerpo): sin el, un servidor que acepta y no contesta no tenia limite.
+- AppImage relanzado con su propia carpeta como directorio de trabajo, y sin las variables del runtime (`APPIMAGE`, `APPDIR`, `ARGV0`, `OWD`) ni rutas de `APPDIR` en ninguna variable con forma de lista. Los elementos vacios de las variables tocadas tambien se quitan.
+- Si el AppImage nuevo quedo instalado y solo falla el relanzado, el aviso no lleva enlace (no hay nada que descargar); la tarea 4.7 pedia enlace en todo fallo.
+- El progreso («Cancelar») y el error de una actualizacion se pintan TAMBIEN en el editor: antes los avisos solo salian en la lista, y la app se iba a cerrar sin que se viera. Los demas avisos siguen solo en la lista, incluido el de «Hay una version nueva».
+- Los botones del aviso los atiende el sistema de la actualizacion antes de mirar el hilo: «Cancelar» gana a un resultado del mismo fotograma.
+- La guarda de `main.rs` exige ademas que la limpieza vaya despues de la sonda de `from_system`.
+- Se quitaron dos defensas que ninguna prueba podia distinguir (mutacion viva): la segunda comprobacion de cancelado en el hilo (el canal soltado ya tira el plan) y un caso aparte para «ya estaba cerrando» (lo resuelve `withdraw`).
+
 ## Archivos
 Lote 1: client/Cargo.toml, Cargo.lock; client/src/update_check/{mod,endpoints,transport,feed,policy,install_kind,driver}.rs; client/src/{toasts,projects_ui,packaging_guards}.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; tasks.md.
 Lote 2: client/Cargo.toml, Cargo.lock; .gitattributes; client/src/update_check/{mod,signature,keys,feed,driver}.rs; client/src/update_check/testdata/*; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
 Lote 3: client/src/update_check/{mod,install_kind,stage,instances,signature}.rs; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
+
+Lote 4: client/src/{main,project_session,projects_ui,toasts,packaging_guards}.rs; client/src/project_session/tests_actualizar.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; client/src/update_check/{mod,version,handoff,apply,install,driver,stage,test_support}.rs; client/src/update_check/install/tests.rs; client/src/update_check/driver/tests_instalar.rs; tasks.md; apply-progress.md.
 
 ### Lote 3: corrección tras el CI
 La ejecución 47438783261 (Linux, `222e22f`) falló en `windows_con_el_desinstalador_junto_al_ejecutable_es_nsis` (`left: Unmanaged right: Nsis`): el test usaba `C:\...`, que en Linux no tiene raíz. Era el test, no el código: los tres tests de Windows construyen ahora la ruta con la raíz del sistema donde corren. Los cinco tests solo-unix pasaron en esa misma ejecución.
