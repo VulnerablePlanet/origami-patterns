@@ -3396,3 +3396,86 @@ fn mutacion_construir_un_paquete_verificado_fuera_de_signature_hace_fallar_la_gu
         assert!(verified_package_solo_en_signature(&v).is_err(), "{nombre}");
     }
 }
+
+// --- `main.rs`: la actualizacion se aplica cuando la aplicacion YA no existe (lote 4, 4.9) ----------
+
+const MAIN_RS: &str = "client/src/main.rs";
+
+/// El orden de `main`, en el CODIGO (los comentarios no cuentan):
+///
+/// - ninguna salida abrupta: se saltaria los `drop` (el hilo del almacen, los bloqueos);
+/// - UNA llamada a `.run()`, y `apply_after_exit(` despues, nunca antes: con la aplicacion viva, el
+///   instalador la mataria sin guardar;
+/// - la limpieza del arranque va antes de `.run()`, y despues de la sonda de `from_system`, que crea y
+///   borra el mismo `.part` que la limpieza mira.
+fn main_aplica_tras_run(src: &str) -> Result<(), String> {
+    let codigo: String = src
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .map(|l| {
+            format!(
+                "{l}
+"
+            )
+        })
+        .collect();
+    for salida in ["process::exit", "process::abort"] {
+        if codigo.contains(salida) {
+            return Err(format!("`main.rs` usa `{salida}`"));
+        }
+    }
+    let unica = |needle: &str| match codigo.matches(needle).count() {
+        1 => Ok(codigo.find(needle).unwrap()),
+        n => Err(format!("`main.rs` debe tener una vez `{needle}` y lo tiene {n}")),
+    };
+    let sonda = unica("InstallFacts::from_system(")?;
+    let limpieza = unica("spawn_cleanup(")?;
+    let plugin = unica("UpdateCheckPlugin::new(")?;
+    let run = unica("app.run();")?;
+    let aplica = unica("apply_after_exit(")?;
+    if !(sonda < limpieza && limpieza < run && plugin < run) {
+        return Err("el orden debe ser sonda, limpieza y plugin antes de `app.run()`".to_string());
+    }
+    if aplica < run {
+        return Err("`apply_after_exit` va DESPUES de `app.run()`".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn main_aplica_la_actualizacion_despues_de_run_y_sin_salidas_abruptas() {
+    ok_o_panico(main_aplica_tras_run(&read(MAIN_RS)));
+}
+
+#[test]
+fn mutacion_main_que_aplica_antes_o_sale_de_golpe_hace_fallar_la_guarda() {
+    let bueno = read(MAIN_RS);
+    ok_o_panico(main_aplica_tras_run(&bueno));
+    let en_main = |from: &str, to: &str| muta_desde(&bueno, "fn main() {", from, to);
+    for (nombre, malo) in [
+        ("salida abrupta", en_main("app.run();", "app.run(); std::process::exit(0);")),
+        ("aborta", en_main("app.run();", "app.run(); std::process::abort();")),
+        ("aplica antes", en_main("let mut app", "apply_after_exit(); let mut app")),
+        (
+            "aplica SOLO antes",
+            en_main("apply_after_exit(", "otra_cosa(").replacen(
+                "let mut app",
+                "client::update_check::apply::apply_after_exit(); let mut app",
+                1,
+            ),
+        ),
+        ("no aplica", en_main("apply_after_exit(", "no_aplica(")),
+        ("no limpia", en_main("spawn_cleanup(", "no_limpia(")),
+        ("no arranca", en_main("app.run();", "")),
+        (
+            "limpia antes de la sonda",
+            en_main("spawn_cleanup(", "no_limpia(").replacen(
+                "let mut app",
+                "spawn_cleanup(); let mut app",
+                1,
+            ),
+        ),
+    ] {
+        assert!(main_aplica_tras_run(&malo).is_err(), "{nombre}");
+    }
+}

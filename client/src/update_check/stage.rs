@@ -10,8 +10,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
+use bevy::log::debug;
 use minisign_verify::PublicKey;
 
 use super::signature::{Proof, SigError, VerifiedPackage};
@@ -285,6 +287,30 @@ pub fn cleanup_leftovers(
         _ => {}
     }
     report
+}
+
+/// La limpieza del arranque, en su propio hilo: la ventana no espera al disco (una temporal enorme o un
+/// AppImage en red) y un fallo, sea el que sea, se queda en ese hilo. `None` si no arranco: se limpiara
+/// otro dia. Llamarla DESPUES de `InstallFacts::from_system`, cuya sonda crea y borra el mismo `.part`.
+pub fn spawn_cleanup(
+    appimage: Option<PathBuf>,
+    temp_root: PathBuf,
+) -> Option<JoinHandle<CleanupReport>> {
+    let clean = move || {
+        let now = SystemTime::now();
+        let report = cleanup_leftovers(appimage.as_deref(), &temp_root, now, LEFTOVER_MIN_AGE);
+        if report != CleanupReport::default() {
+            debug!("restos de una actualizacion anterior: {report:?}");
+        }
+        report
+    };
+    match std::thread::Builder::new().name("update-cleanup".to_string()).spawn(clean) {
+        Ok(handle) => Some(handle),
+        Err(why) => {
+            debug!("no se pudo lanzar la limpieza de restos: {why}");
+            None
+        }
+    }
 }
 
 /// Lo que `stage_nsis` deja en su carpeta: el instalador y su temporal.
@@ -761,5 +787,40 @@ mod tests {
         let r = cleanup_leftovers(None, temp.path(), dentro_de_una_hora(), LEFTOVER_MIN_AGE);
         assert_eq!(r, CleanupReport { removed: 0, kept_recent: 0, failed: 1 });
         assert!(exe.exists());
+    }
+
+    // --- 4.9: la limpieza del arranque ------------------------------------------------------------
+
+    #[test]
+    fn la_limpieza_del_arranque_borra_lo_viejo_deja_lo_reciente_y_no_toca_el_appimage() {
+        let (dir, appimage) = appimage_instalado();
+        let temp = dir.path().join("temp");
+        let carpeta = temp.join(NSIS_DIR);
+        fs::create_dir_all(&carpeta).unwrap();
+        let viejo = carpeta.join("origami-patterns-0.2.0-setup.exe");
+        let reciente = carpeta.join("origami-patterns-0.3.0-setup.exe");
+        let part = part_path(&appimage);
+        for p in [&viejo, &reciente, &part] {
+            fs::write(p, b"resto").unwrap();
+        }
+        // El limite es el de produccion: justo pasado se borra, muy por debajo se queda.
+        let hace = SystemTime::now() - LEFTOVER_MIN_AGE - Duration::from_secs(60);
+        for p in [&viejo, &part] {
+            fs::File::options().write(true).open(p).unwrap().set_modified(hace).unwrap();
+        }
+        let hilo = spawn_cleanup(Some(appimage.clone()), temp).expect("el hilo arranca");
+        let informe = hilo.join().expect("y termina");
+        assert_eq!(informe, CleanupReport { removed: 2, kept_recent: 1, failed: 0 });
+        assert!(!viejo.exists() && !part.exists() && reciente.exists());
+        assert_eq!(fs::read(&appimage).unwrap(), VIEJO);
+    }
+
+    #[test]
+    fn la_limpieza_del_arranque_sin_nada_que_mirar_no_falla() {
+        let dir = tempfile::tempdir().unwrap();
+        let nada = dir.path().join("no-existe");
+        let hilo = spawn_cleanup(Some(nada.join("App.AppImage")), nada.clone()).expect("arranca");
+        assert_eq!(hilo.join().expect("termina"), CleanupReport::default());
+        assert!(!nada.exists(), "ni crea nada");
     }
 }
