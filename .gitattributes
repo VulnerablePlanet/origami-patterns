@@ -1,2 +1,7 @@
 # Las claves publicas minisign se embeben en el binario: siempre LF (minisign en Windows escribe CRLF).
 packaging/keys/*.pub text eol=lf
+# Datos de prueba de la verificacion de firmas: la carga y las firmas se comparan BYTE A BYTE (un
+# fin de linea traducido invalidaria la firma), asi que git no toca NADA ahi. El script si es texto
+# y lo ejecuta `bash` en un contenedor Linux: siempre LF.
+client/src/update_check/testdata/* -text
+client/src/update_check/testdata/generar.sh text eol=lf
