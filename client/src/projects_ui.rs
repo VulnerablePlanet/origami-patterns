@@ -233,6 +233,15 @@ pub fn decide_abrir_tras_importar(files: usize, created: usize) -> bool {
     files == 1 && created == 1
 }
 
+/// Que botón del aviso de actualización se pulsó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateButton {
+    Open,
+    Dismiss,
+    Install,
+    Cancel,
+}
+
 /// Lo que el usuario pidió en el último fotograma pintado.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intent {
@@ -249,6 +258,10 @@ pub enum Intent {
     UpdateOpen(u64),
     /// «No avisar de esta» del aviso de actualización.
     UpdateDismiss(u64),
+    /// «Actualizar ahora» (o «Reintentar» tras un error) del aviso de actualización.
+    UpdateInstall(u64),
+    /// «Cancelar» la descarga en curso.
+    UpdateCancel(u64),
     ShowTrash,
     ShowProjects,
     AskPurge(ProjectId),
@@ -1370,17 +1383,29 @@ impl ProjectsScreenRes {
     }
 
     /// Un botón del aviso de actualización: consume el aviso y deja la petición para quien toca
-    /// el sistema. Un aviso ya caducado, o de otra clase, no hace nada.
-    fn press_update_toast(&mut self, toast: u64, dismiss: bool) {
-        let Some(crate::toasts::ToastAction::Update { tag, url }) = self.toasts.press_action(toast)
+    /// el sistema. Un aviso ya caducado, de otra clase o en un estado donde ese botón no existe
+    /// (p. ej. «Cancelar» sobre un aviso que no es una descarga) no hace nada y no se pierde.
+    fn press_update_toast(&mut self, toast: u64, button: UpdateButton) {
+        use crate::toasts::{ToastAction as Action, UpdateRequest as Request};
+        let Some(action) =
+            self.toasts.items().iter().find(|t| t.id == toast).and_then(|t| t.action.clone())
         else {
             return;
         };
-        self.update_requests.push(if dismiss {
-            crate::toasts::UpdateRequest::Dismiss(tag)
-        } else {
-            crate::toasts::UpdateRequest::OpenRelease(url)
-        });
+        let request = match (button, action) {
+            (UpdateButton::Open, Action::Update { page: Some(page), .. })
+            | (UpdateButton::Open, Action::UpdateFailed { page: Some(page), .. }) => {
+                Request::OpenRelease(page)
+            }
+            (UpdateButton::Dismiss, Action::Update { tag, .. }) => Request::Dismiss(tag),
+            // «Actualizar ahora» solo si el aviso lo ofrecia; «Reintentar» siempre.
+            (UpdateButton::Install, Action::Update { tag, install: true, .. })
+            | (UpdateButton::Install, Action::UpdateFailed { tag, .. }) => Request::Install(tag),
+            (UpdateButton::Cancel, Action::UpdateProgress { tag, .. }) => Request::Cancel(tag),
+            _ => return,
+        };
+        self.toasts.press_action(toast);
+        self.update_requests.push(request);
     }
 
     /// Las peticiones de los botones del aviso de actualización, una sola vez.
@@ -1782,9 +1807,13 @@ impl ProjectsScreenRes {
             Intent::Restore(id) => self.restore_project(id, client),
             Intent::Export(id) => self.export_project(id, client),
             Intent::UndoToast(id) => self.press_toast(id, client),
-            Intent::DismissToast(id) => self.toasts.dismiss(id),
-            Intent::UpdateOpen(id) => self.press_update_toast(id, false),
-            Intent::UpdateDismiss(id) => self.press_update_toast(id, true),
+            Intent::DismissToast(_)
+            | Intent::UpdateOpen(_)
+            | Intent::UpdateDismiss(_)
+            | Intent::UpdateInstall(_)
+            | Intent::UpdateCancel(_) => {
+                self.apply_update_intent(&intent);
+            }
             Intent::ShowTrash => self.show_trash(client),
             Intent::ShowProjects => self.show_projects(),
             Intent::AskPurge(id) => self.ask_purge(id),
@@ -1844,6 +1873,33 @@ impl ProjectsScreenRes {
     /// El usuario pidió algo en el fotograma pintado (lo ejecuta `Update`).
     pub fn request(&mut self, intent: Intent) {
         self.intents.push(intent);
+    }
+
+    /// Ejecuta SOLO lo pedido con los botones del aviso de actualización, que no necesita el almacén:
+    /// en el editor, donde `projects_actions` no corre, también se puede cancelar una descarga.
+    pub fn apply_update_intents(&mut self) {
+        for intent in std::mem::take(&mut self.intents) {
+            if !self.apply_update_intent(&intent) {
+                self.intents.push(intent);
+            }
+        }
+    }
+
+    /// Un botón del aviso de actualización. `false` si la petición es de otra clase.
+    fn apply_update_intent(&mut self, intent: &Intent) -> bool {
+        let (toast, button) = match intent {
+            Intent::UpdateOpen(id) => (*id, UpdateButton::Open),
+            Intent::UpdateDismiss(id) => (*id, UpdateButton::Dismiss),
+            Intent::UpdateInstall(id) => (*id, UpdateButton::Install),
+            Intent::UpdateCancel(id) => (*id, UpdateButton::Cancel),
+            Intent::DismissToast(id) => {
+                self.toasts.dismiss(*id);
+                return true;
+            }
+            _ => return false,
+        };
+        self.press_update_toast(toast, button);
+        true
     }
 
     fn take_intents(&mut self) -> Vec<Intent> {
@@ -2091,13 +2147,23 @@ pub fn projects_ui(mut contexts: EguiContexts, mut state: ResMut<ProjectsScreenR
     Ok(())
 }
 
+/// Pinta sobre el editor los avisos de una actualización en marcha.
+pub fn update_toasts_ui(
+    mut contexts: EguiContexts,
+    mut state: ResMut<ProjectsScreenRes>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    paint_update_toasts(ctx, &mut state);
+    Ok(())
+}
+
 fn now_ms() -> UtcMillis {
     use project_store::Clock;
     SystemClock.now()
 }
 
 mod paint;
-pub use paint::{paint_projects, screen_frame};
+pub use paint::{paint_projects, paint_update_toasts, screen_frame};
 
 /// Cablea la pantalla de proyectos en la app.
 pub struct ProjectsPlugin;
@@ -2113,7 +2179,10 @@ impl Plugin for ProjectsPlugin {
             .add_systems(Update, projects_actions.in_set(ScreenSet::Projects))
             .add_systems(
                 bevy_egui::EguiPrimaryContextPass,
-                projects_ui.in_set(ScreenSet::Projects),
+                (
+                    projects_ui.in_set(ScreenSet::Projects),
+                    update_toasts_ui.after(crate::ui::workspace_ui).in_set(ScreenSet::Editor),
+                ),
             );
     }
 }
