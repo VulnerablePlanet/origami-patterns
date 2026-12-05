@@ -56,9 +56,65 @@ fn main() {
         app.insert_resource(client::launch_args::LaunchArgsRes::new(files.paths))
             .add_plugins(client::launch_args::LaunchArgsPlugin);
     }
-    // Aviso de versión nueva: una consulta por arranque, solo escritorio (el módulo no compila a
-    // wasm32). Se apaga desde el panel «Carpeta de proyectos…» o con `ORIGAMI_NO_UPDATE_CHECK`.
+    // Versión nueva: una consulta por arranque, un aviso y, si el usuario lo pide, «Actualizar ahora».
+    // Solo escritorio (el módulo no compila a wasm32). Se apaga desde el panel «Carpeta de
+    // proyectos…» o con `ORIGAMI_NO_UPDATE_CHECK`.
     #[cfg(not(target_arch = "wasm32"))]
-    app.add_plugins(client::update_check::driver::UpdateCheckPlugin);
+    let (facts, update) = (
+        client::update_check::install_kind::InstallFacts::from_system(),
+        client::update_check::handoff::UpdateHandoff::default(),
+    );
+    // Restos de un intento anterior, en su propio hilo. Va DESPUÉS de `from_system`, cuya sonda de
+    // escritura crea y borra el mismo archivo que la limpieza mira.
+    #[cfg(not(target_arch = "wasm32"))]
+    drop(client::update_check::stage::spawn_cleanup(
+        client::update_check::install_kind::appimage_target(&facts),
+        std::env::temp_dir(),
+    ));
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::update_check::driver::UpdateCheckPlugin::new(facts, update.clone()));
+
     app.run();
+
+    // Aquí la aplicación YA no existe: `run` la consume y la suelta, y con ella el almacén terminó su
+    // cola y liberó sus bloqueos. Solo ahora se lanza el instalador o se sustituye el AppImage, y solo
+    // si la despedida se hizo para eso; en un cierre normal no hay plan y no pasa nada.
+    #[cfg(not(target_arch = "wasm32"))]
+    client::update_check::apply::apply_after_exit(
+        &update,
+        &std::env::vars_os().collect::<Vec<_>>(),
+        &client::update_check::apply::system_spawn,
+        &show_update_failure,
+    );
+}
+
+/// Cuenta un fallo al aplicar la actualización, con la aplicación ya cerrada: un diálogo del sistema.
+///
+/// Va en un hilo propio: el principal acaba de salir del bucle de eventos de la ventana, y el diálogo
+/// de Windows tiene el suyo, que no debe heredar mensajes pendientes. En Linux lo pinta `zenity`.
+#[cfg(not(target_arch = "wasm32"))]
+fn show_update_failure(notice: &client::update_check::apply::FailureNotice) {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+
+    let notice = notice.clone();
+    let shown = std::thread::Builder::new().name("update-failure".to_string()).spawn(move || {
+        let dialog =
+            MessageDialog::new().set_level(MessageLevel::Warning).set_title("Origami Patterns");
+        let Some(page) = notice.page else {
+            dialog.set_description(notice.text).set_buttons(MessageButtons::Ok).show();
+            return;
+        };
+        let question =
+            format!("{}\n\n¿Abrir la página de la versión para descargarla a mano?", notice.text);
+        let answer = dialog.set_description(question).set_buttons(MessageButtons::YesNo).show();
+        if answer == MessageDialogResult::Yes {
+            if let Err(why) = client::update_check::driver::open_notice_url(&page) {
+                error!("no se pudo abrir la página de la versión: {why}");
+            }
+        }
+    });
+    // Se espera al diálogo: si `main` volviera antes, el proceso se lo llevaría por delante.
+    if let Ok(thread) = shown {
+        let _ = thread.join();
+    }
 }
