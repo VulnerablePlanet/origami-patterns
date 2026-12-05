@@ -87,19 +87,7 @@ pub(super) fn herramientas_fijadas(script: &str, packager: &str) -> Result<(), S
         return Err(format!("las herramientas son {NOMBRES:?}, hay {nombres:?}"));
     }
     for h in &tabla {
-        let hex = |c: char| c.is_ascii_digit() || ('a'..='f').contains(&c);
-        if h.suma.len() != 64 || !h.suma.chars().all(hex) {
-            return Err(format!("{}: `{}` no es un SHA-256", h.nombre, h.suma));
-        }
-        let partes: Vec<&str> = h.url.split('/').collect();
-        let ["https:", "", "github.com", _, _, "releases", "download", etiqueta, archivo] =
-            partes[..]
-        else {
-            return Err(format!("{}: `{}` no es un activo de una Release", h.nombre, h.url));
-        };
-        if etiqueta.is_empty() || archivo.is_empty() || MOVILES.contains(&etiqueta) {
-            return Err(format!("{}: la etiqueta `{etiqueta}` no es fija", h.nombre));
-        }
+        activo_fijado(h)?;
     }
     let mut sumas: Vec<&str> = tabla.iter().map(|h| h.suma.as_str()).collect();
     sumas.sort();
@@ -118,6 +106,28 @@ pub(super) fn herramientas_fijadas(script: &str, packager: &str) -> Result<(), S
 
 /// Etiquetas que su dueño mueve de version en version.
 const MOVILES: [&str; 4] = ["continuous", "latest", "nightly", "master"];
+
+/// Un SHA-256 en hexadecimal: 64 digitos, en minusculas.
+pub(super) fn es_sha256(s: &str) -> bool {
+    s.len() == 64 && s.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// La herramienta lleva su SHA-256 y es un activo de una Release con etiqueta FIJA. Devuelve el
+/// nombre del archivo en la direccion.
+pub(super) fn activo_fijado(h: &Herramienta) -> Result<&str, String> {
+    if !es_sha256(&h.suma) {
+        return Err(format!("{}: `{}` no es un SHA-256", h.nombre, h.suma));
+    }
+    let partes: Vec<&str> = h.url.split('/').collect();
+    let ["https:", "", "github.com", _, _, "releases", "download", etiqueta, archivo] = partes[..]
+    else {
+        return Err(format!("{}: `{}` no es un activo de una Release", h.nombre, h.url));
+    };
+    if etiqueta.is_empty() || archivo.is_empty() || MOVILES.contains(&etiqueta) {
+        return Err(format!("{}: la etiqueta `{etiqueta}` no es fija", h.nombre));
+    }
+    Ok(archivo)
+}
 
 /// Ninguna orden del workflow ni de los scripts baja nada de una etiqueta movil.
 fn sin_etiquetas_moviles(nombre: &str, texto: &str) -> Result<(), String> {

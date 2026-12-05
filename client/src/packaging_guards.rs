@@ -12,6 +12,8 @@ use std::path::PathBuf;
 mod appimage_tools;
 /// El paso que busca el literal de prueba en el ejecutable (`.sh` y `.ps1`).
 mod check_binary;
+/// Las herramientas con las que se crea el instalador NSIS, fijadas por suma.
+mod nsis_tools;
 /// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
 mod release_update;
 /// Los scripts de `packaging/ci/`, ejecutados de verdad con `bash`.
@@ -2415,7 +2417,8 @@ fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String>
     rel_comprueba_licencias(wf)?;
     rel_comprueba_publish(wf)?;
     release_update::todo(wf)?;
-    appimage_tools::pasos_del_job(wf)
+    appimage_tools::pasos_del_job(wf)?;
+    nsis_tools::pasos_del_job(wf)
 }
 
 fn ok_en_rel(r: Result<(), String>) {

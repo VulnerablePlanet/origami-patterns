@@ -126,11 +126,19 @@ jobs:
       - name: Sin el literal de prueba en el binario
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/check-binary.ps1 target/release/origami-patterns.exe
+      # NSIS y sus dos plugins van DENTRO del instalador: el packager los bajaria sin comprobar (uno)
+      # o solo por SHA-1 (dos). Se dejan antes fijados por SHA-256 y despues se mira que no bajo nada.
+      - name: Herramientas de NSIS fijadas
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/nsis-tools.ps1 prepare
       - name: Empaquetar el instalador
         shell: powershell
         run: |
           $ErrorActionPreference = "Continue"
           cargo packager --release --formats nsis -p client
+      - name: El instalador se creo con las herramientas fijadas
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/nsis-tools.ps1 check
       - name: Sumas SHA-256
         shell: powershell
         run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/upload.ps1
