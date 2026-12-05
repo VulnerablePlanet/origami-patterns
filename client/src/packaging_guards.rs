@@ -8,6 +8,14 @@
 use std::fs;
 use std::path::PathBuf;
 
+/// El paso que busca el literal de prueba en el ejecutable (`.sh` y `.ps1`).
+mod check_binary;
+/// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
+mod release_update;
+/// Los scripts de `packaging/ci/`, ejecutados de verdad con `bash`.
+#[cfg(unix)]
+mod scripts;
+
 /// Raíz del workspace: el padre de la carpeta del crate `client`.
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("client/ tiene padre").to_path_buf()
@@ -1629,13 +1637,13 @@ const WF_JOBS_DE_CI: [&str; 9] = [
 /// Comando de la puerta matematica: la que NO compila el cliente.
 const WF_COMANDO_MOTOR: &str = "cargo test --workspace --exclude client --profile ci";
 
-/// Texto de un job de `ci.yml` por nombre.
+/// Texto de un job de un workflow por nombre.
 fn wf_job(wf: &str, name: &str) -> Result<String, String> {
     wf_jobs(wf)
         .into_iter()
         .find(|(k, _)| k == name)
         .map(|(_, body)| body)
-        .ok_or_else(|| format!("`ci.yml` no declara el job `{name}`"))
+        .ok_or_else(|| format!("el workflow no declara el job `{name}`"))
 }
 
 /// Comandos de un bloque: cada linea sin el `- ` de lista ni el `run: ` (cubre `run: cmd` y los
@@ -2055,9 +2063,17 @@ fn el_lector_de_versiones_distingue_x_y_z_de_otros_numeros() {
 
 const WF_REL: &str = ".github/workflows/release.yml";
 
-/// Los 5 jobs de `release.yml` (D7 del diseno). Ninguno mas: el ensayo no lleva jobs de prueba.
-const WF_JOBS_DE_RELEASE: [&str; 5] =
-    ["check-tag", "licenses", "package-windows", "package-linux", "publish"];
+/// Los 8 jobs de `release.yml` (D12 del diseno de `actualizacion-automatica`). Ninguno mas.
+const WF_JOBS_DE_RELEASE: [&str; 8] = [
+    "check-tag",
+    "licenses",
+    "package-windows",
+    "package-linux",
+    "sign",
+    "sign-rehearsal",
+    "publish",
+    "publish-feed",
+];
 
 /// Condicion que solo se cumple al empujar una etiqueta: un `workflow_dispatch` nunca la cumple.
 const WF_SOLO_ETIQUETA: [&str; 2] = ["github.event_name == 'push'", "github.ref_type == 'tag'"];
@@ -2085,7 +2101,7 @@ fn muta_desde(wf: &str, ancla: &str, from: &str, to: &str) -> String {
     lines.join("\n")
 }
 
-fn rel_comprueba_cinco_jobs(wf: &str) -> Result<(), String> {
+fn rel_comprueba_ocho_jobs(wf: &str) -> Result<(), String> {
     let names: Vec<String> = wf_jobs(wf).into_iter().map(|(k, _)| k).collect();
     for want in WF_JOBS_DE_RELEASE {
         if !names.iter().any(|n| n == want) {
@@ -2093,7 +2109,7 @@ fn rel_comprueba_cinco_jobs(wf: &str) -> Result<(), String> {
         }
     }
     if names.len() != WF_JOBS_DE_RELEASE.len() {
-        return Err(format!("`release.yml` debe tener exactamente 5 jobs, tiene {names:?}"));
+        return Err(format!("`release.yml` debe tener exactamente 8 jobs, tiene {names:?}"));
     }
     Ok(())
 }
@@ -2125,7 +2141,8 @@ fn rel_comprueba_disparadores(wf: &str) -> Result<(), String> {
 }
 
 fn rel_comprueba_etiqueta_obligatoria(wf: &str) -> Result<(), String> {
-    for job in ["check-tag", "publish"] {
+    // La condicion ENTERA la compara `release_update::condiciones`.
+    for job in ["check-tag", "sign", "publish", "publish-feed"] {
         let body = wf_job(wf, job)?;
         let cond = body.lines().find(|l| l.trim().starts_with("if:")).unwrap_or("");
         for need in WF_SOLO_ETIQUETA {
@@ -2141,7 +2158,11 @@ fn rel_comprueba_dependencias(wf: &str) -> Result<(), String> {
     for (job, deps) in [
         ("package-windows", &["check-tag", "licenses"][..]),
         ("package-linux", &["check-tag", "licenses"][..]),
-        ("publish", &["check-tag", "licenses", "package-windows", "package-linux"][..]),
+        // `publish` ya no depende de los paquetes a solas, sino de que esten FIRMADOS (la cadena
+        // exacta la fija `release_update::cadena`).
+        ("sign", &["check-tag", "package-windows", "package-linux"][..]),
+        ("publish", &["sign"][..]),
+        ("publish-feed", &["publish"][..]),
     ] {
         let body = wf_job(wf, job)?;
         let needs = body.lines().find(|l| l.trim().starts_with("needs:")).unwrap_or("");
@@ -2217,7 +2238,8 @@ fn sin_restos_prohibidos(nombre: &str, texto: &str) -> Result<(), String> {
 
 fn rel_comprueba_sin_restos(wf: &str) -> Result<(), String> {
     sin_restos_prohibidos("release.yml", wf)?;
-    wf_comprueba_sin_secretos(wf)
+    // Los unicos secretos son los de la firma y el feed, cada uno en su paso.
+    release_update::secretos(wf)
 }
 
 fn rel_comprueba_packager(wf: &str, base: &str) -> Result<(), String> {
@@ -2289,9 +2311,14 @@ fn rel_comprueba_package_windows(wf: &str) -> Result<(), String> {
     if pasos == 0 || shells != pasos {
         return Err(format!("{pasos} pasos `run:` pero {shells} con `shell: powershell`"));
     }
-    // El paso de sumas llama a `powershell -File` y no necesita la variable: los demas si.
-    if continues + 1 != pasos {
-        return Err(format!("{continues} pasos fijan `Continue` de {pasos} (menos el de sumas)"));
+    // Los pasos que llaman a un script con `powershell -File` (las sumas y el binario) no necesitan
+    // la variable: los demas si.
+    const SCRIPT: &str = "run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/";
+    let scripts = b.lines().filter(|l| l.trim().starts_with(SCRIPT)).count();
+    if continues + scripts != pasos {
+        return Err(format!(
+            "{continues} pasos fijan `Continue` de {pasos} ({scripts} llaman a un script)"
+        ));
     }
     for need in [
         "runs-on: windows-2022",
@@ -2357,6 +2384,8 @@ fn rel_comprueba_publish(wf: &str) -> Result<(), String> {
         "--draft=false --latest",
         "cat dist-release/*.sha256 > dist-release/SHA256SUMS",
         "GH_TOKEN: ${{ github.token }}",
+        // La lista incluye los borradores y distingue «no hay» de «no se pudo preguntar».
+        "gh api --paginate \"repos/$GH_REPO/releases?per_page=100\"",
     ] {
         if !b.contains(need) {
             return Err(format!("`publish` no contiene `{need}`"));
@@ -2367,7 +2396,7 @@ fn rel_comprueba_publish(wf: &str) -> Result<(), String> {
 
 /// Cada regla de `release.yml` junta, para el unico test contra el archivo real y las mutaciones.
 fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String> {
-    rel_comprueba_cinco_jobs(wf)?;
+    rel_comprueba_ocho_jobs(wf)?;
     rel_comprueba_disparadores(wf)?;
     rel_comprueba_etiqueta_obligatoria(wf)?;
     rel_comprueba_dependencias(wf)?;
@@ -2382,7 +2411,8 @@ fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String>
     rel_comprueba_package_windows(wf)?;
     rel_comprueba_check_tag(wf)?;
     rel_comprueba_licencias(wf)?;
-    rel_comprueba_publish(wf)
+    rel_comprueba_publish(wf)?;
+    release_update::todo(wf)
 }
 
 fn ok_en_rel(r: Result<(), String>) {
@@ -2396,8 +2426,8 @@ fn nsis_base() -> String {
 }
 
 #[test]
-fn release_declara_exactamente_los_cinco_jobs() {
-    ok_en_rel(rel_comprueba_cinco_jobs(&read(WF_REL)));
+fn release_declara_exactamente_los_ocho_jobs() {
+    ok_en_rel(rel_comprueba_ocho_jobs(&read(WF_REL)));
 }
 
 #[test]
@@ -2540,11 +2570,11 @@ fn los_scripts_de_paquete_calculan_sumas_y_no_suben_nada() {
 // --- Mutaciones de las guardas de release ------------------------------------------------------
 
 #[test]
-fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_cinco() {
+fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_ocho() {
     let wf = read(WF_REL);
-    assert!(rel_comprueba_cinco_jobs(&muta(&wf, "  publish:", "  publicar:")).is_err());
+    assert!(rel_comprueba_ocho_jobs(&muta(&wf, "  publish:", "  publicar:")).is_err());
     let con_extra = format!("{wf}\n  extra:\n    runs-on: ubuntu-24.04\n");
-    assert!(rel_comprueba_cinco_jobs(&con_extra).is_err());
+    assert!(rel_comprueba_ocho_jobs(&con_extra).is_err());
 }
 
 #[test]
@@ -2586,11 +2616,13 @@ fn mutacion_quitar_una_dependencia_rompe_la_guarda() {
     assert!(rel_comprueba_dependencias(&sin_check).is_err());
     let sin_paquetes = muta_desde(
         &wf,
-        "  publish:",
-        "needs: [check-tag, licenses, package-windows, package-linux]",
-        "needs: [check-tag, licenses, package-windows]",
+        "  sign:",
+        "needs: [check-tag, package-windows, package-linux]",
+        "needs: [check-tag, package-windows]",
     );
     assert!(rel_comprueba_dependencias(&sin_paquetes).is_err());
+    let sin_firma = muta_desde(&wf, "  publish:", "needs: [sign]", "needs: [package-linux]");
+    assert!(rel_comprueba_dependencias(&sin_firma).is_err());
     let sin_licencias =
         muta_desde(&wf, "  package-windows:", "needs.licenses.result == 'success'", "true");
     assert!(rel_comprueba_dependencias(&sin_licencias).is_err());
@@ -2760,10 +2792,8 @@ fn mutacion_publish_pierde_una_pieza_y_la_guarda_lo_ve() {
             "cat dist-release/*.sha256 > dist-release/SUMAS",
         ),
         // El orden: publicar antes de crear/subir.
-        (
-            "gh release view \"$TAG\"",
-            "gh release edit \"$TAG\" --draft=false --latest\n          gh release view \"$TAG\"",
-        ),
+        ("previas=\"", "gh release edit \"$TAG\" --draft=false --latest\n          previas=\""),
+        ("gh api --paginate", "gh api"),
     ] {
         let m = muta_desde(&wf, "  publish:", from, to);
         assert!(rel_comprueba_publish(&m).is_err(), "no detecta `{to}`");
