@@ -140,6 +140,45 @@ En `workflow_dispatch`, `sign-rehearsal` MUST firmar con una clave EFÍMERA sin 
 - WHEN se evalúa
 - THEN corre `sign-rehearsal` con clave efímera y `sign`, `publish` y `publish-feed` no corren [G]
 
+### Requirement: herramientas de empaquetado fijadas
+
+`package-linux` MUST crear el AppImage SOLO con herramientas de versión fija: antes de `cargo packager`, `packaging/ci/appimage-tools.sh prepare` MUST dejar en la caché del packager (`$XDG_CACHE_HOME` si es absoluta o `$HOME/.cache`, más `.cargo-packager/AppImage`) `AppRun`, `linuxdeploy`, el plugin de AppImage y el runtime, con modo 0755, bajados por `https` de una etiqueta que no se mueve (nunca `continuous`) y con el SHA-256 versionado en el script. Lo que no tenga esa suma MUST sustituirse o hacer fallar el paso; nunca MUST quedar donde el packager lo usaría. El `linuxdeploy` que el propio packager modifica (3 bytes a cero en la posición 8) MUST reconocerse como el mismo, y solo ese cambio. El runtime MUST pasarse al packager como archivo local (`LDAI_RUNTIME_FILE`): es el código que se ejecuta al abrir el AppImage firmado. Después de empaquetar, `appimage-tools.sh check` MUST comprobar que en la caché solo están esas cuatro y que el AppImage empieza por el runtime fijado, byte a byte salvo los 16 de `.digest_md5`. Subir la versión de cargo-packager MUST obligar a revisar el script. [G][CI]
+
+#### Scenario: herramientas antes de empaquetar
+- GIVEN `package-linux`
+- WHEN se lee el orden de sus pasos
+- THEN `appimage-tools.sh prepare` va antes de `cargo packager`, `check` después y antes de las sumas, y ninguno es opcional [G]
+
+#### Scenario: versión fija
+- GIVEN la tabla del script
+- WHEN se leen las direcciones y las sumas
+- THEN cada una es un activo de una Release con etiqueta fija y lleva un SHA-256 de 64 dígitos hexadecimales, y ni `release.yml` ni `packaging/ci/` bajan nada de `continuous` [G]
+
+#### Scenario: suma incorrecta o descarga fallida
+- GIVEN un archivo servido con otros bytes, o una descarga que falla
+- WHEN corre `prepare`
+- THEN termina con error nombrando la herramienta, no queda en la caché y no se anuncia ningún runtime
+
+#### Scenario: archivo previo con otra suma
+- GIVEN una caché con otra versión de una herramienta
+- WHEN corre `prepare`
+- THEN se sustituye por la fijada o, si no se puede bajar, desaparece y el paso falla
+
+#### Scenario: segunda ejecución
+- GIVEN un `linuxdeploy` que el packager ya modificó
+- WHEN corre `prepare` otra vez
+- THEN lo reconoce sin bajarlo; con cualquier otro cambio, lo sustituye
+
+#### Scenario: runtime sin descargar
+- GIVEN las herramientas preparadas y el packager sin red
+- WHEN se empaqueta
+- THEN el AppImage se crea y lleva el runtime fijado
+
+#### Scenario: otro runtime
+- GIVEN un AppImage creado con el runtime que el plugin baja por su cuenta
+- WHEN corre `check`
+- THEN el job falla y no hay paquete que firmar
+
 ## MODIFIED Requirements
 
 ### Requirement: Release con sumas

@@ -95,6 +95,36 @@ Donde corrio cada cosa: los tests de scripts son `cfg(unix)` y NO corren en Wind
 ## Compuertas del lote 5
 fmt --check OK; clippy -D warnings OK (normal y con `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1672 ok / 0 fallos / 11 ignorados; en Docker `packaging_guards` 201 ok con `--include-ignored`, clippy `cfg(unix)` OK, `shellcheck -x packaging/ci/*.sh` OK, `actionlint` 1.7.12 OK sobre los tres workflows. No se lanzo ningun workflow ni se creo ninguna Release, etiqueta o commit en Pages.
 
+## 5.11b: herramientas del AppImage fijadas (tras el ensayo 5.12)
+**Fallo** (ejecución 47456096951, `efe2f60`). `cargo-packager` 0.11.8 baja sin comprobar `AppRun`, `linuxdeploy` y el plugin de AppImage, y este de la etiqueta móvil `continuous`. El activo cambió el 2026-12-01 y su `appimagetool` (build 370) exige que `AppRun` lo pueda ejecutar cualquiera; el packager lo deja en 0764 y la copia queda en 0744. `appimagetool` baja además el runtime de otro `continuous`: es el código que se ejecuta al abrir el AppImage que firmamos. Un `chmod` habría tapado el síntoma y dejado sin control lo que se firma.
+
+**Versiones y sumas** (calculadas sobre lo descargado):
+| Archivo en la caché | Etiqueta | SHA-256 | `digest` de la API |
+|---|---|---|---|
+| `AppRun-x86_64` | tauri-apps/binary-releases `apprun-old` | `f30140a43a0a59e46db21bdefdf749b9e9f2c6946e92afabbacf98b8ae73fb4f` | coincide |
+| `linuxdeploy-x86_64.AppImage` | tauri-apps/binary-releases `linuxdeploy` | `e762bea85c8eb0d4b3508d46e5c1f037f717d0f9303ae3b4aafc8b04991fa1ef` | no lo da; la misma suma la fijan otros proyectos (openclaw, unsloth) |
+| `linuxdeploy-plugin-appimage.AppImage` | linuxdeploy-plugin-appimage `1-alpha-20250213-1` | `992d502a248e14ab185448ddf6f6e7d25558cb84d4623c354c3af350c25fccb3` | no lo da; la misma suma la fijan otros proyectos (unsloth, nunchuk) |
+| `runtime-x86_64` | type2-runtime `20251108` | `2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d` | coincide |
+
+Por qué esas: son las últimas etiquetas fijas de cada repositorio. El plugin `1-alpha-20230713-1` también funciona, pero es más antiguo y comprime con gzip en vez de zstd. `LDAI_RUNTIME_FILE` está en el código del plugin en esa etiqueta (`src/main.cpp`: añade `--runtime-file`).
+
+| Qué | Rojo (real) | Verde | Mutaciones |
+|---|---|---|---|
+| Guardas (`packaging_guards/appimage_tools.rs`) | 5: «`package-linux` debe tener UN paso … y tiene 0», «las herramientas son [...], hay []» | 6 tests (Windows y Docker) | 51 en 2 tests |
+| `appimage-tools.sh prepare` | 7: `left: [] right: ["AppRun-x86_64", ...]`, `left: 500 right: 493`, «codigo Some(0)» | 7/7 (Docker) | 39/39 entre los dos |
+| `appimage-tools.sh check` | 4 y 1 del uso: «debia fallar con "no lleva el runtime fijado"; codigo Some(0)» | 5/5 (Docker) | (las mismas) |
+
+**Prueba real** (`ubuntu:22.04`, `cargo-packager` 0.11.8 compilado en el contenedor, app de juguete, pasos extraídos de `release.yml` y lanzados con `sh -e` y `HOME=/github/home`): (1) sin el arreglo, el mismo error que en el CI; (2) `prepare` con red y empaquetado con `--network none`: código 0, `check` conforme; (3) repetición sin red tras el `dd`: no baja nada y vuelve a empaquetar; (4) control sin `LDAI_RUNTIME_FILE` y con red: el packager termina BIEN con el runtime de `continuous` y `check` falla: sin ese paso sería invisible; (5) el AppImage arranca con `--appimage-extract-and-run` en 22.04 y 24.04 como uid 1234, y su `AppRun` es 0755. De los 944632 bytes del runtime solo cambian 16 (`.digest_md5`, en 932096).
+
+**Desviaciones:** el paso `check` posterior no estaba en el encargo (lo justifica el control 4); la primera tanda de mutaciones dejó 4 vivas (una mutaba un comentario; las otras tres eran huecos de los tests, cubiertos) y la segunda se descartó porque corría sobre el árbol anterior.
+
+**Compuertas:** fmt, clippy en sus dos variantes, clippy del código `cfg(unix)`, wasm32, `cargo test -p client --lib` 1678 ok / 0 fallos / 11 ignorados (Windows), `packaging_guards` 219 ok con `--include-ignored` (Docker `ubuntu:24.04`), `shellcheck -x packaging/ci/*.sh` y `actionlint` 1.7.12. NO ejecutado: el empaquetado de la app real (es el 5.12) ni el arranque por FUSE.
+
+**Pendiente y riesgos:**
+- Nadie avisa de versiones nuevas. Revisar cuando se suba cargo-packager (una guarda lo exige), cuando haya un aviso de seguridad o una etiqueta nueva de `type2-runtime`, y al menos antes de cada versión mayor. `continuous` ya lleva un arreglo que `20251108` no tiene (`8f39b89e`: con `--appimage-extract-and-run`, la carpeta de `/tmp` se crea 0755 en vez de 0700; afecta a la confidencialidad de lo extraído, que aquí es público).
+- Si un autor borra o sustituye un activo, el job falla y no se publica: es lo que se busca, pero habría que alojar una copia.
+- NSIS (Windows), sin cambiar: `package/nsis/mod.rs:317` baja `NSIS-ApplicationID.zip` (línea 34) SIN suma y no está en `NSIS_REQUIRED_FILES_HASH` (líneas 56-61); su `ApplicationID.dll` va DENTRO del instalador que firmamos (`packaging/nsis/installer.nsi:681` y `:687`). NSIS 3.09 y `nsis_tauri_utils.dll` se comprueban, pero con SHA-1 (líneas 303 y 325).
+
 ## Desviaciones
 Lote 1:
 - `next_hop` recibe `hops_done` (5.º parametro).
@@ -165,6 +195,8 @@ Lote 3: client/src/update_check/{mod,install_kind,stage,instances,signature}.rs;
 Lote 4: client/src/{main,project_session,projects_ui,toasts,packaging_guards}.rs; client/src/project_session/tests_actualizar.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; client/src/update_check/{mod,version,handoff,apply,install,driver,stage,test_support}.rs; client/src/update_check/install/tests.rs; client/src/update_check/driver/tests_instalar.rs; tasks.md; apply-progress.md.
 
 Lote 5: .github/workflows/release.yml; .gitattributes; packaging/ci/{lib-secreto,lib-release,sign,check-release,publish-feed,check-binary}.sh; packaging/ci/check-binary.ps1; packaging/ci/github_known_hosts; client/src/packaging_guards.rs; client/src/packaging_guards/{scripts,check_binary,release_update}.rs; client/src/packaging_guards/scripts/publish.rs; specs/release-pipeline/spec.md; design.md; tasks.md; apply-progress.md.
+
+5.11b: .github/workflows/release.yml; packaging/ci/appimage-tools.sh; client/src/packaging_guards.rs; client/src/packaging_guards/{appimage_tools,release_update,scripts}.rs; client/src/packaging_guards/scripts/appimage_tools.rs; specs/release-pipeline/spec.md; tasks.md; apply-progress.md. Fuera del repositorio: `F:\origami-e2e\linux\compilar-appimage.sh`.
 
 ### Lote 3: corrección tras el CI
 La ejecución 47438783261 (Linux, `222e22f`) falló en `windows_con_el_desinstalador_junto_al_ejecutable_es_nsis` (`left: Unmanaged right: Nsis`): el test usaba `C:\...`, que en Linux no tiene raíz. Era el test, no el código: los tres tests de Windows construyen ahora la ruta con la raíz del sistema donde corren. Los cinco tests solo-unix pasaron en esa misma ejecución.
