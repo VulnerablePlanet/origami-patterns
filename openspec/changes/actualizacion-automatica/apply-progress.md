@@ -1,4 +1,4 @@
-# apply-progress: actualizacion-automatica, lotes 1, 2, 3 y 4
+# apply-progress: actualizacion-automatica, lotes 1, 2, 3, 4 y 5
 
 Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15), lote 2 (2.1 a 2.12), lote 3 (3.1 a 3.8) y lote 4 (4.1 a 4.10) hechos y verificados. 4.11 y 4.12 son pruebas manuales del usuario: pendientes.
 
@@ -78,6 +78,23 @@ Mutaciones: el detalle, tarea por tarea, en `tasks.md`. Todas cazadas salvo dos 
 ## Compuertas del lote 4
 fmt --check OK; clippy -D warnings OK (normal y `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1644 ok / 0 fallos / 11 ignorados; `packaging_guards` 138 ok. Sin dependencias nuevas. Los modulos sin Bevy del actualizador, ademas, en un contenedor Linux: 100 ok con los tests `cfg(unix)`.
 
+## Evidencia TDD, lote 5 (CI de release)
+| Tarea | Rojo (real) | Verde | Mutaciones |
+|---|---|---|---|
+| 5.1 ocho jobs | «falta el job `sign` (hay [...5...])» | 166 `packaging_guards` (Windows) | las de 5.7-5.10 |
+| 5.2 `lib-secreto.sh` | 6/6: `"644"` vs `"600"`, `\r` en el archivo, «codigo Some(0)» | 6/6 (Docker) | 10/10 |
+| 5.3 `sign.sh`, `lib-release.sh` | 11: `left: [] right: ["latest.json", ...]`, «no coincide con su .sha256» | 11/11 (Docker; 2 con minisign 0.11 real) | 31/31 |
+| 5.4 `publish-feed.sh`, `check-release.sh` | 11: «no se baja la version del feed», «byte a byte» | 11/11 (Docker) | 23/24, la viva es equivalente |
+| 5.5 `github_known_hosts` | huella de una clave inventada | 1/1 + prueba contra GitHub real | por igualdad exacta |
+| 5.6 guion de `publish` | 6/6: `Some(64)` vs `Some(0)` | 6/6 (Docker) | 13/13 |
+| 5.6 `check-binary.{sh,ps1}` | «debia fallar con "en ASCII": Some(0)» | 3/3 (Windows y Docker) | 5/5 (el `.sh`) |
+| 5.7-5.10 guardas | contra el `release.yml` de 5 jobs y contra reglas `Ok(())` (10/10) | 25/25 `release_update` | 133 en 10 tests |
+
+Donde corrio cada cosa: los tests de scripts son `cfg(unix)` y NO corren en Windows; se ejecutaron en un contenedor `ubuntu:24.04` (bash, jq, git, openssh, minisign 0.11) con un crate minimo que incluye los modulos reales. En el CI corren en `client-test`, salvo los 2 `#[ignore]` que piden `minisign` de verdad.
+
+## Compuertas del lote 5
+fmt --check OK; clippy -D warnings OK (normal y con `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1672 ok / 0 fallos / 11 ignorados; en Docker `packaging_guards` 201 ok con `--include-ignored`, clippy `cfg(unix)` OK, `shellcheck -x packaging/ci/*.sh` OK, `actionlint` 1.7.12 OK sobre los tres workflows. No se lanzo ningun workflow ni se creo ninguna Release, etiqueta o commit en Pages.
+
 ## Desviaciones
 Lote 1:
 - `next_hop` recibe `hops_done` (5.º parametro).
@@ -128,12 +145,26 @@ Lote 4:
 - La guarda de `main.rs` exige ademas que la limpieza vaya despues de la sonda de `from_system`.
 - Se quitaron dos defensas que ninguna prueba podia distinguir (mutacion viva): la segunda comprobacion de cancelado en el hilo (el canal soltado ya tira el plan) y un caso aparte para «ya estaba cerrando» (lo resuelve `withdraw`).
 
+Lote 5:
+- `browser_download_url` NO se puede comparar en borrador: son `.../untagged-<hex>/...` y dejan de valer al publicar (confirmado con codigo y enlaces publicos de otros proyectos, no creando un borrador propio). Comparar contra ellas habria hecho fallar TODA release. En su lugar: (1) `publish`, en borrador, compara nombres `uploaded`, bytes descargados y la forma exacta de `url`/`page`; (2) `publish-feed`, ya publicada y antes de empujar, baja `page`, `latest.json` y los dos paquetes sin credenciales y los verifica (`check-release.sh`, nuevo). Ajustados spec, D12 y tareas 5.6/5.9.
+- Una version ya PUBLICADA es inmutable: si la Release es publica, `publish` no sube ni edita, solo compara; distinta = fallo. Antes `--clobber` la habria pisado, dejando en el feed firmas que no verifican. Consecuencia: con la version ya publicada hay que usar `gh run rerun --failed`, no «re-run all jobs».
+- El feed con la misma version y OTRO contenido es un fallo (no «no hacer nada»).
+- `publish` pregunta con `gh api --paginate .../releases` y no con `gh release view`: ve los borradores y distingue «no hay» de un fallo de red.
+- `publish-feed` sin `concurrency` de GitHub: cancela la ejecucion en espera, que podria ser la version mayor. Lo resuelven el push sin forzar, la relectura y la comparacion numerica.
+- `sign.sh`, `check-release.sh` y `publish-feed.sh` vuelven a exigir evento `push` y la etiqueta de la version del workspace (segunda barrera, aparte del `if`).
+- El ensayo deja tambien `efimera.pub` en el artefacto (hace falta para verificar las firmas en 5.12).
+- El paso del binario es un script por sistema (`check-binary.{sh,ps1}`) con control positivo y busqueda tambien en UTF-16LE.
+- `SHA256SUMS` cubre ademas los `.sig` y `latest.json`.
+- Primera tanda de mutaciones descartada: el corredor anadia un salto de linea al sustituto y rompia la sintaxis de algunas; corregido, se repitieron las 83 marcando como invalida cualquiera con error de sintaxis (0 invalidas).
+
 ## Archivos
 Lote 1: client/Cargo.toml, Cargo.lock; client/src/update_check/{mod,endpoints,transport,feed,policy,install_kind,driver}.rs; client/src/{toasts,projects_ui,packaging_guards}.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; tasks.md.
 Lote 2: client/Cargo.toml, Cargo.lock; .gitattributes; client/src/update_check/{mod,signature,keys,feed,driver}.rs; client/src/update_check/testdata/*; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
 Lote 3: client/src/update_check/{mod,install_kind,stage,instances,signature}.rs; client/src/packaging_guards.rs; tasks.md; apply-progress.md.
 
 Lote 4: client/src/{main,project_session,projects_ui,toasts,packaging_guards}.rs; client/src/project_session/tests_actualizar.rs; client/src/projects_ui/{paint,tests_actualizacion}.rs; client/src/update_check/{mod,version,handoff,apply,install,driver,stage,test_support}.rs; client/src/update_check/install/tests.rs; client/src/update_check/driver/tests_instalar.rs; tasks.md; apply-progress.md.
+
+Lote 5: .github/workflows/release.yml; .gitattributes; packaging/ci/{lib-secreto,lib-release,sign,check-release,publish-feed,check-binary}.sh; packaging/ci/check-binary.ps1; packaging/ci/github_known_hosts; client/src/packaging_guards.rs; client/src/packaging_guards/{scripts,check_binary,release_update}.rs; client/src/packaging_guards/scripts/publish.rs; specs/release-pipeline/spec.md; design.md; tasks.md; apply-progress.md.
 
 ### Lote 3: corrección tras el CI
 La ejecución 47438783261 (Linux, `222e22f`) falló en `windows_con_el_desinstalador_junto_al_ejecutable_es_nsis` (`left: Unmanaged right: Nsis`): el test usaba `C:\...`, que en Linux no tiene raíz. Era el test, no el código: los tres tests de Windows construyen ahora la ruta con la raíz del sistema donde corren. Los cinco tests solo-unix pasaron en esa misma ejecución.

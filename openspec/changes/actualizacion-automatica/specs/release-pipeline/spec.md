@@ -6,7 +6,7 @@
 
 ### Requirement: job de firma sin compilación
 
-`release.yml` MUST tener 8 jobs, entre ellos `sign` y `sign-rehearsal`, que comparten `packaging/ci/sign.sh`. `sign` MUST correr solo con `push` de una etiqueta `vX.Y.Z`, con `environment` (`release-signing`) restringido por regla de despliegue a etiquetas `v*`. `sign-rehearsal` MUST correr solo con `workflow_dispatch`, sin `environment` y sin secretos. Ninguno MUST compilar (ni `cargo build`, `cargo run`, `cargo install` ni `build.rs` de terceros): solo descargan los paquetes, los firman con minisign con un comentario firmado `timestamp:N<TAB>file:NOMBRE<TAB>version:X.Y.Z` y generan `latest.json`. `sign.sh` MUST quitar `\r` al volcar el secreto a un archivo (minisign en Windows escribe CRLF), con permisos 600 y borrado al salir. [G][CI]
+`release.yml` MUST tener 8 jobs, entre ellos `sign` y `sign-rehearsal`, que comparten `packaging/ci/sign.sh`. `sign` MUST correr solo con `push` de una etiqueta `vX.Y.Z`, con `environment` (`release-signing`) restringido por regla de despliegue a etiquetas `v*`. `sign-rehearsal` MUST correr solo con `workflow_dispatch`, sin `environment` y sin secretos. Ninguno MUST compilar (ni `cargo build`, `cargo run`, `cargo install` ni `build.rs` de terceros): solo descargan los paquetes, los firman con minisign con un comentario firmado `timestamp:N<TAB>file:NOMBRE<TAB>version:X.Y.Z` y generan `latest.json`. `sign.sh` MUST quitar `\r` al volcar el secreto a un archivo (minisign en Windows escribe CRLF), con permisos 600 y borrado al salir. Antes de firmar MUST comprobar el `.sha256` de cada paquete descargado, y después MUST verificar cada `.sig` con la clave pública VERSIONADA `packaging/keys/principal.pub` (en el ensayo, con la efímera): un secreto que no sea su pareja falla aquí y no en las apps. El artefacto de `sign` MUST contener solo los `.sig` y `latest.json`. [G][CI]
 
 #### Scenario: firma solo con etiqueta
 - GIVEN `release.yml`
@@ -26,7 +26,12 @@
 #### Scenario: un .sig por paquete
 - GIVEN los paquetes `.exe`, `.deb` y `.AppImage`
 - WHEN termina `sign`
-- THEN existe un `.sig` por cada uno, cuyo comentario firmado declara la versión de la etiqueta [CI]
+- THEN existe un `.sig` por cada uno, cuyo comentario firmado declara la versión de la etiqueta [T][CI]
+
+#### Scenario: secreto que no es la pareja de la clave embebida
+- GIVEN un `MINISIGN_SECRET_KEY` cuya pública no es `packaging/keys/principal.pub`
+- WHEN corre `sign`
+- THEN falla y no sube ningún artefacto [T]
 
 #### Scenario: manifiesto generado
 - GIVEN los paquetes firmados
@@ -54,7 +59,7 @@ Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en e
 
 ### Requirement: orden de publicación con el feed el último
 
-`sign` y `sign-rehearsal` MUST depender de `package-windows` y `package-linux`; `publish` MUST depender de `sign`; `publish-feed` MUST depender de `publish` y MUST empujar `latest.json` a la rama `gh-pages` del repo de Pages (no a `main`) con un commit por versión, con la deploy key y `known_hosts` fijado. `publish` MUST comprobar, antes de `--draft=false`, que cada `url` del manifiesto está entre los `browser_download_url` de la Release, y que `page` existe y es exactamente la página de esa Release (`https://github.com/<owner>/<repo>/releases/tag/v<version>`): la app no tiene enlace de reserva. `publish-feed` MUST negarse a BAJAR la versión del feed. El feed MUST publicarse el ÚLTIMO, de modo que nunca apunte a activos inexistentes. Si `publish-feed` falla, la Release ya publicada MUST permanecer y el feed seguir en la versión anterior. [G][CI]
+`sign` y `sign-rehearsal` MUST depender de `package-windows` y `package-linux`; `publish` MUST depender de `sign`; `publish-feed` MUST depender de `publish` y MUST empujar `latest.json` a la rama `gh-pages` del repo de Pages (no a `main`) con un commit por versión, con la deploy key y `known_hosts` fijado. Mientras la Release es un BORRADOR, la API da direcciones provisionales (`…/untagged-<hex>/…`) que dejan de valer al publicarla: por eso la comprobación va en dos tiempos. (1) `publish` MUST comprobar, antes de `--draft=false`, que los activos en estado `uploaded` son exactamente los archivos de esta ejecución (mismos nombres y, descargándolos, mismos bytes), que cada `url` del manifiesto es exactamente `https://github.com/<owner>/<repo>/releases/download/v<version>/<nombre>` con `<nombre>` uno de esos activos, que la firma que anuncia es la de su `.sig`, y que `page` es exactamente `https://github.com/<owner>/<repo>/releases/tag/v<version>`: la app no tiene enlace de reserva. (2) `publish-feed` MUST comprobar, con la Release ya publicada y ANTES de empujar el feed, sin credenciales y con reintentos acotados, que `page` y cada `url` responden 200, que el `latest.json` publicado coincide byte a byte con el firmado y que cada paquete descargado verifica con `packaging/keys/principal.pub` (prehash, versión y nombre firmados). Una versión ya publicada es INMUTABLE: re-ejecutar `publish` MUST NOT cambiar sus activos y MUST fallar si difieren. `publish-feed` MUST negarse a BAJAR la versión del feed (comparación numérica), MUST NOT hacer nada si ya publica la misma versión con el mismo contenido y MUST fallar si es la misma versión con otro contenido o si el feed previo no se puede leer. El feed MUST publicarse el ÚLTIMO, de modo que nunca apunte a activos inexistentes. Si `publish-feed` falla, la Release ya publicada MUST permanecer y el feed seguir en la versión anterior. [G][CI]
 
 #### Scenario: cadena de dependencias
 - GIVEN `release.yml`
@@ -62,14 +67,34 @@ Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en e
 - THEN `sign` y `sign-rehearsal` necesitan ambos `package-*`, `publish` necesita `sign` y `publish-feed` necesita `publish` [G]
 
 #### Scenario: URL del manifiesto inexistente
-- GIVEN un `latest.json` con una `url` que no está entre los `browser_download_url` de la Release (p. ej. nombre con espacios renombrado por GitHub)
+- GIVEN un `latest.json` con una `url` cuyo nombre no es el de un activo subido de la Release (p. ej. nombre con espacios renombrado por GitHub)
 - WHEN corre `publish`
-- THEN falla mientras la Release sigue en borrador [CI]
+- THEN falla mientras la Release sigue en borrador [T][CI]
+
+#### Scenario: activo publicado que no responde o no verifica
+- GIVEN una Release ya publicada y una `url` (o la `page`) que no da 200, o un paquete cuyos bytes no son los firmados
+- WHEN corre `publish-feed`
+- THEN falla antes de usar la deploy key y el feed sigue en la versión anterior [T][CI]
+
+#### Scenario: versión ya publicada
+- GIVEN la Release `v0.2.0` publicada y una re-ejecución completa del workflow (paquetes y firmas nuevos)
+- WHEN corre `publish`
+- THEN falla sin tocar sus activos, y `publish-feed` no corre [T]
+
+#### Scenario: misma versión en el feed
+- GIVEN un feed en `0.2.0`
+- WHEN corre `publish-feed` para `v0.2.0`
+- THEN con el mismo contenido no crea ningún commit y termina bien; con otro contenido falla y no lo cambia [T]
+
+#### Scenario: dos etiquetas a la vez
+- GIVEN dos ejecuciones de etiquetas distintas que empujan el feed a la vez
+- WHEN el push de una se rechaza porque la otra se adelantó
+- THEN vuelve a leer la rama y a comparar, con un número acotado de intentos y sin forzar: el feed acaba en la versión mayor [T]
 
 #### Scenario: el feed no baja de versión
 - GIVEN un feed en `0.3.0` y una etiqueta `v0.2.1`
 - WHEN corre `publish-feed`
-- THEN se niega a empujar y el feed sigue en `0.3.0` [CI]
+- THEN se niega a empujar y el feed sigue en `0.3.0` [T][CI]
 
 #### Scenario: feed sin activos
 - GIVEN una etiqueta cuyo `publish` falla
@@ -88,7 +113,7 @@ Los secretos `MINISIGN_SECRET_KEY` y `MINISIGN_PASSWORD` MUST aparecer solo en e
 
 ### Requirement: ensayo con clave efímera sin publicar
 
-En `workflow_dispatch`, `sign-rehearsal` MUST firmar con una clave EFÍMERA sin contraseña (`-W`) generada en el propio job y dejar `.sig` y `latest.json` como artefactos; `sign`, `publish` y `publish-feed` MUST NOT correr, ningún secreto de firma ni la deploy key MUST usarse (por eso la contraseña real solo se prueba en la primera etiqueta), y MUST NOT crearse Release, etiqueta ni commit en el repo de Pages. La clave efímera MUST NOT coincidir con ninguna clave embebida. [G][CI]
+En `workflow_dispatch`, `sign-rehearsal` MUST firmar con una clave EFÍMERA sin contraseña (`-W`) generada en el propio job y dejar `.sig`, `latest.json` y su clave PÚBLICA (`efimera.pub`) como artefactos; `sign`, `publish` y `publish-feed` MUST NOT correr, ningún secreto de firma ni la deploy key MUST usarse (por eso la contraseña real solo se prueba en la primera etiqueta), y MUST NOT crearse Release, etiqueta ni commit en el repo de Pages. La clave efímera MUST NOT coincidir con ninguna clave embebida. [G][CI]
 
 #### Scenario: ensayo
 - GIVEN un `workflow_dispatch` sobre `staging`
@@ -119,7 +144,7 @@ En `workflow_dispatch`, `sign-rehearsal` MUST firmar con una clave EFÍMERA sin 
 
 ### Requirement: Release con sumas
 
-`publish` MUST adjuntar a la GitHub Release los paquetes, un archivo `.sha256` por paquete, un `SHA256SUMS` con todos, un `.sig` por paquete y `latest.json` (registro auditable del manifiesto). [CI]
+`publish` MUST adjuntar a la GitHub Release los paquetes, un archivo `.sha256` por paquete, un `.sig` por paquete, `latest.json` (registro auditable del manifiesto) y un `SHA256SUMS` que cubre paquetes, `.sig` y `latest.json`. [T][CI]
 (Previously: solo paquetes, `.sha256` y `SHA256SUMS`)
 
 #### Scenario: sumas
