@@ -6,6 +6,9 @@
   (consulta a la API de GitLab), la mención de `.gitlab-ci.yml` en D10 y en la guarda de
   la plantilla NSIS, y la forma de D11 (ahora en contenedor). El resto del ADR-0014
   (D1-D9, D13, la plantilla NSIS, las etapas 2 y 3, la ausencia de firma) sigue vigente.
+  **Superado en parte por [ADR-0016](0016-actualizacion-desde-la-app.md)** (los puntos 6 y 7,
+  la consulta a `api.github.com` y `RELEASE_REPO` en el binario, y el recuento de cinco jobs del
+  punto 3: `release.yml` pasa a ocho, con firma y feed).
   Es compatible con el ADR-0011 («Identidad en escritorio y web»): no añade cuentas,
   puertos ni protocolos.
 - **Contexto:** el proyecto vivía en GitLab (`recyclators/origami-patterns`) con un

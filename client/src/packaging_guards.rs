@@ -8,6 +8,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+/// El ADR-0016 y la marca «Superado en parte» de los ADR que supera.
+mod adr;
 /// Las herramientas con las que se crea el AppImage, fijadas por suma.
 mod appimage_tools;
 /// El paso que busca el literal de prueba en el ejecutable (`.sh` y `.ps1`).
