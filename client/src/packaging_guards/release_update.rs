@@ -94,7 +94,7 @@ fn needs(job: &str) -> Vec<String> {
 }
 
 /// Posicion del UNICO paso cuyo guion es exactamente `orden`.
-fn paso_con_orden(job: &str, nombre: &str, orden: &str) -> Result<usize, String> {
+pub(super) fn paso_con_orden(job: &str, nombre: &str, orden: &str) -> Result<usize, String> {
     let pasos = pasos(job);
     let hay: Vec<usize> = (0..pasos.len()).filter(|&i| guion(&pasos[i]).trim() == orden).collect();
     match hay[..] {
@@ -411,7 +411,7 @@ const HOST_GITHUB: &str =
     "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n";
 
 /// Lineas de un script que no son comentario.
-fn codigo_sh(texto: &str) -> Vec<&str> {
+pub(super) fn codigo_sh(texto: &str) -> Vec<&str> {
     texto.lines().filter(|l| !l.trim_start().starts_with('#')).collect()
 }
 
@@ -555,8 +555,15 @@ fn publish_feed_empuja_a_donde_consulta_la_app() {
 
 #[test]
 fn los_scripts_de_firma_y_feed_no_fuerzan_ni_imprimen_ni_compilan() {
-    for s in ["lib-release", "lib-secreto", "sign", "check-release", "publish-feed", "check-binary"]
-    {
+    for s in [
+        "lib-release",
+        "lib-secreto",
+        "sign",
+        "check-release",
+        "publish-feed",
+        "check-binary",
+        "appimage-tools",
+    ] {
         let ruta = format!("packaging/ci/{s}.sh");
         ok_o_panico(script_prudente(&ruta, &read(&ruta)));
     }
@@ -594,7 +601,7 @@ fn el_lector_de_pasos_separa_guiones_y_env() {
 
 /// Cada mutacion parte de un archivo que la regla ACEPTA y lo estropea: la regla debe rechazarlo.
 /// `(job, texto, sustituto)`: se cambia la primera aparicion dentro de ese job.
-fn debe_cazar(regla: fn(&str) -> Result<(), String>, casos: &[(&str, &str, &str)]) {
+pub(super) fn debe_cazar(regla: fn(&str) -> Result<(), String>, casos: &[(&str, &str, &str)]) {
     let wf = read(WF_REL);
     ok_en_rel(regla(&wf));
     for (job, de, a) in casos {

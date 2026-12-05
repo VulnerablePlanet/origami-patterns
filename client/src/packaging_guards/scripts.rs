@@ -21,6 +21,8 @@ use crate::update_check::keys::embedded_keys;
 use crate::update_check::signature::{verify_package, KeyUsed, SigError};
 use crate::update_check::version::Version;
 
+/// Las herramientas fijadas del AppImage.
+mod appimage_tools;
 /// El guion del job `publish`, extraido del workflow.
 mod publish;
 

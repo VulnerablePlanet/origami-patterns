@@ -8,6 +8,8 @@
 use std::fs;
 use std::path::PathBuf;
 
+/// Las herramientas con las que se crea el AppImage, fijadas por suma.
+mod appimage_tools;
 /// El paso que busca el literal de prueba en el ejecutable (`.sh` y `.ps1`).
 mod check_binary;
 /// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
@@ -2412,7 +2414,8 @@ fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String>
     rel_comprueba_check_tag(wf)?;
     rel_comprueba_licencias(wf)?;
     rel_comprueba_publish(wf)?;
-    release_update::todo(wf)
+    release_update::todo(wf)?;
+    appimage_tools::pasos_del_job(wf)
 }
 
 fn ok_en_rel(r: Result<(), String>) {

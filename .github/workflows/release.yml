@@ -188,8 +188,14 @@ jobs:
       # En el EJECUTABLE y antes de empaquetar: dentro de los paquetes va comprimido.
       - name: Sin el literal de prueba en el binario
         run: bash packaging/ci/check-binary.sh target/release/origami-patterns
+      # El packager bajaria estas herramientas sin comprobarlas, y una de una etiqueta movil. El paso
+      # las deja en su cache, fijadas por suma, y anuncia en `LDAI_RUNTIME_FILE` el runtime del AppImage.
+      - name: Herramientas fijadas del AppImage
+        run: bash packaging/ci/appimage-tools.sh prepare >> "$GITHUB_ENV"
       - name: Empaquetar .deb y AppImage
         run: cargo packager --release --formats deb,appimage -p client
+      - name: El AppImage lleva el runtime fijado
+        run: bash packaging/ci/appimage-tools.sh check target/release/origami-patterns_*.AppImage
       - name: Sumas SHA-256
         run: bash packaging/ci/upload.sh
       - name: Medidas
