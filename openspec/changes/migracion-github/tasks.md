@@ -74,8 +74,8 @@
 ## Lote 5: v0.1.0
 - [ ] 5.1 Confirmar versión `0.1.0` en `Cargo.toml` y que `check-tag` la acepta con `v0.1.0`. Dep: 4.14.
 - [ ] 5.2 Empujar la etiqueta `v0.1.0`. Hecho: `check-tag`, `licenses`, `package-*` y `publish` verdes; Release publicada con paquetes, `.sha256` y `SHA256SUMS`. Dep: 5.1.
-- [ ] 5.3 [CI] `releases/latest` devuelve `v0.1.0` (no borrador); una falla de `publish` simulada deja borrador. Dep: 5.2.
-- [ ] 5.4 [M] La app lee `releases/latest` y muestra el aviso con una versión anterior; comprobar que el espejo recibe la etiqueta. Dep: 5.2.
+- [ ] 5.3 [CI] `curl` a `UPDATE_FEED_URL` = 200 con `version` `0.1.0`; Release no borrador; una falla de `publish` simulada deja borrador. Dep: 5.2.
+- [ ] 5.4 [M] la app, con versión menor, lee el manifiesto de Pages y muestra el aviso; el espejo recibe la etiqueta. Dep: 5.2.
 
 ## Cierre
 - [ ] C.1 sdd-archive de `instalador-escritorio` (PRERREQUISITO de C.2: sus specs base). Dep: 5.4.

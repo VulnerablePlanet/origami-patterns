@@ -8,6 +8,20 @@
 use std::fs;
 use std::path::PathBuf;
 
+/// El ADR-0016 y la marca «Superado en parte» de los ADR que supera.
+mod adr;
+/// Las herramientas con las que se crea el AppImage, fijadas por suma.
+mod appimage_tools;
+/// El paso que busca el literal de prueba en el ejecutable (`.sh` y `.ps1`).
+mod check_binary;
+/// Las herramientas con las que se crea el instalador NSIS, fijadas por suma.
+mod nsis_tools;
+/// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
+mod release_update;
+/// Los scripts de `packaging/ci/`, ejecutados de verdad con `bash`.
+#[cfg(unix)]
+mod scripts;
+
 /// Raíz del workspace: el padre de la carpeta del crate `client`.
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("client/ tiene padre").to_path_buf()
@@ -569,8 +583,8 @@ fn la_guarda_de_expresiones_escapadas_distingue_una_y_dos_barras() {
 
 /// Spec update-notice, «solo escritorio»: la web NO compila el modulo de consulta ni lo registra.
 /// La linea anterior a `pub mod update_check;` (lib.rs) y a la del plugin (main.rs) debe ser el
-/// `cfg` que excluye wasm32. El codigo de produccion de `update_check` tampoco nombra `ehttp`
-/// fuera de `driver.rs` (el unico adaptador).
+/// `cfg` que excluye wasm32. El codigo de produccion de `update_check` no nombra `ehttp` en
+/// ningun archivo (el transporte es `ureq`, solo en `transport.rs`).
 #[test]
 fn el_aviso_de_actualizacion_no_compila_en_la_web() {
     let previous_line = |text: &str, needle: &str| {
@@ -581,11 +595,919 @@ fn el_aviso_de_actualizacion_no_compila_en_la_web() {
     let gate = r#"#[cfg(not(target_arch = "wasm32"))]"#;
     assert_eq!(previous_line(&read("client/src/lib.rs"), "pub mod update_check;"), gate);
     assert_eq!(previous_line(&read("client/src/main.rs"), "UpdateCheckPlugin"), gate);
-    for file in ["feed", "policy", "version"] {
-        let src = read(&format!("client/src/update_check/{file}.rs"));
-        let production = src.split("#[cfg(test)]").next().unwrap();
-        assert!(!production.contains("ehttp"), "`{file}.rs` no es el adaptador de red");
+    for (name, production) in archivos_de_update_check() {
+        assert!(!production.contains("ehttp"), "`{name}` no es el adaptador de red");
     }
+}
+
+// --- Guardas del motor de actualizacion (change `actualizacion-automatica`, lote 1, 1.14) ------
+//
+// El motor vive en `client/src/update_check/`. Estas guardas fijan lo que NO debe volver a
+// aparecer (la API de Releases, el nombre del repositorio, `ehttp`, una salida abrupta), que
+// `ureq` solo se nombre en el transporte y que las dependencias de red de la actualizacion solo
+// vivan en la tabla NATIVA (la web no las compila). Cada una se prueba contra el archivo real y,
+// por MUTACION, contra una copia estropeada: si la mutacion no hiciera fallar la guarda, la
+// guarda no estaria guardando nada.
+
+const UPDATE_CHECK_DIR: &str = "client/src/update_check";
+const ENDPOINTS_RS: &str = "client/src/update_check/endpoints.rs";
+const TRANSPORT_RS: &str = "client/src/update_check/transport.rs";
+const TABLA_NATIVA: &str = r#"[target.'cfg(not(target_arch = "wasm32"))'.dependencies]"#;
+
+/// El codigo de PRODUCCION de un archivo: lo anterior al modulo de tests.
+fn produccion(src: &str) -> &str {
+    src.split("#[cfg(test)]").next().unwrap_or(src)
+}
+
+/// Los `.rs` de `update_check/` con su codigo de produccion, ordenados por nombre.
+fn archivos_de_update_check() -> Vec<(String, String)> {
+    let mut files: Vec<(String, String)> = fs::read_dir(repo_root().join(UPDATE_CHECK_DIR))
+        .expect("existe client/src/update_check")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "rs"))
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let src = fs::read_to_string(&p).unwrap();
+            (name, produccion(&src).to_string())
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Valor entre comillas de `pub const <nombre>: &str = "...";` (la cadena puede ir en la linea
+/// siguiente).
+fn constante_str(src: &str, nombre: &str) -> Option<String> {
+    let start = src.find(&format!("pub const {nombre}"))?;
+    let decl = &src[start..start + src[start..].find(';')?];
+    Some(decl.split('"').nth(1)?.to_string())
+}
+
+/// `UPDATE_FEED_URL`: `https`, sin credenciales ni puerto, con ruta, con el host de
+/// `UPDATE_FEED_HOST`, y declarada en UN solo archivo (`otros` son los demas, ya sin tests).
+fn feed_url_ok(endpoints: &str, otros: &[(String, String)]) -> Result<(), String> {
+    let url = constante_str(produccion(endpoints), "UPDATE_FEED_URL")
+        .ok_or("endpoints.rs no declara `pub const UPDATE_FEED_URL`")?;
+    let host = constante_str(produccion(endpoints), "UPDATE_FEED_HOST")
+        .ok_or("endpoints.rs no declara `pub const UPDATE_FEED_HOST`")?;
+    let resto = url.strip_prefix("https://").ok_or_else(|| format!("{url:?} no es https"))?;
+    let (autoridad, ruta) =
+        resto.split_once('/').ok_or_else(|| format!("{url:?} no lleva ruta"))?;
+    if autoridad.contains(['@', ':']) {
+        return Err(format!("{url:?} lleva credenciales o puerto"));
+    }
+    if autoridad != host || host.is_empty() || ruta.is_empty() {
+        return Err(format!("{url:?} no es del host {host:?}"));
+    }
+    for (name, src) in otros {
+        if name != "endpoints.rs" && (src.contains("const UPDATE_FEED_") || src.contains(&host)) {
+            return Err(format!("`{name}` repite la URL o el host del feed: un solo sitio"));
+        }
+    }
+    Ok(())
+}
+
+/// Lo que NO puede aparecer en el codigo de produccion de `update_check/`.
+const PROHIBIDO_EN_UPDATE_CHECK: [&str; 8] = [
+    "api.github.com",
+    "RELEASE_REPO",
+    "LATEST_RELEASE_URL",
+    "GITHUB_API_VERSION",
+    "parse_latest_release",
+    "VulnerablePlanet/origami-patterns",
+    "ehttp",
+    "process::exit",
+];
+
+fn sin_rastro_prohibido(files: &[(String, String)]) -> Result<(), String> {
+    for (name, src) in files {
+        for term in PROHIBIDO_EN_UPDATE_CHECK {
+            if src.contains(term) {
+                return Err(format!("`{name}` (produccion) contiene `{term}`"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// ¿El codigo usa la crate `ureq` (`ureq::...` o `use ureq`)? Nombrarla en un comentario o dentro de
+/// un identificador propio (`ureq_http`) no cuenta: lo que se vigila es el uso de la crate.
+fn usa_ureq(src: &str) -> bool {
+    src.contains("ureq::") || src.contains("use ureq")
+}
+
+/// `ureq` solo se usa en `transport.rs` (y ahi SI, o la guarda no vigilaria nada).
+fn ureq_solo_en_transport(files: &[(String, String)]) -> Result<(), String> {
+    for (name, src) in files {
+        let nombra = usa_ureq(src);
+        if name == "transport.rs" && !nombra {
+            return Err("`transport.rs` ya no usa `ureq`: la guarda no vigila nada".to_string());
+        }
+        if name != "transport.rs" && nombra {
+            return Err(format!("`{name}` usa `ureq`: solo el transporte"));
+        }
+    }
+    Ok(())
+}
+
+/// Dependencias del actualizador que la web NO compila: SOLO en la tabla nativa.
+const DEPS_SOLO_NATIVAS: [&str; 3] = ["ureq", "base64", "minisign-verify"];
+
+/// `ureq`, `base64` y `minisign-verify` en `client/Cargo.toml`: SOLO bajo la tabla nativa, y en ella.
+fn deps_solo_en_tabla_nativa(cargo_cliente: &str) -> Result<(), String> {
+    let mut tabla = String::new();
+    let mut vistas: Vec<(String, String)> = Vec::new();
+    for line in cargo_cliente.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            tabla = l.to_string();
+        } else if !l.starts_with('#') {
+            for dep in DEPS_SOLO_NATIVAS {
+                if l.strip_prefix(dep).is_some_and(|r| r.trim_start().starts_with('=')) {
+                    vistas.push((dep.to_string(), tabla.clone()));
+                }
+            }
+        }
+    }
+    for dep in DEPS_SOLO_NATIVAS {
+        let donde: Vec<&String> = vistas.iter().filter(|(d, _)| d == dep).map(|(_, t)| t).collect();
+        if donde != [&TABLA_NATIVA.to_string()] {
+            return Err(format!("`{dep}` debe estar SOLO en {TABLA_NATIVA}: esta en {donde:?}"));
+        }
+    }
+    Ok(())
+}
+
+fn ok_en_update_check(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("update_check: {e}");
+    }
+}
+
+#[test]
+fn update_feed_url_tiene_su_forma_y_se_declara_en_un_solo_archivo() {
+    ok_en_update_check(feed_url_ok(&read(ENDPOINTS_RS), &archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_estropear_la_url_del_feed_hace_fallar_la_guarda() {
+    let endpoints = read(ENDPOINTS_RS);
+    let otros = archivos_de_update_check();
+    feed_url_ok(&endpoints, &otros).unwrap_or_else(|e| panic!("{e}"));
+    let url = constante_str(&endpoints, "UPDATE_FEED_URL").unwrap();
+    for (nombre, mala) in [
+        ("http", url.replacen("https://", "http://", 1)),
+        ("puerto", url.replacen("github.io/", "github.io:8443/", 1)),
+        ("credenciales", url.replacen("https://", "https://usuario@", 1)),
+        ("otro host", url.replacen("vulnerableplanet", "otro", 1)),
+        ("sin ruta", "https://vulnerableplanet.github.io".to_string()),
+    ] {
+        let mutada = endpoints.replacen(&url, &mala, 1);
+        assert_ne!(mutada, endpoints, "{nombre}: la mutacion no cambio nada");
+        assert!(feed_url_ok(&mutada, &otros).is_err(), "{nombre}");
+    }
+    // Declarada en un segundo archivo: tambien falla.
+    let mut dos = otros.clone();
+    dos.push(("otro.rs".to_string(), "pub const UPDATE_FEED_URL: &str = \"x\";".to_string()));
+    assert!(feed_url_ok(&endpoints, &dos).is_err());
+    let mut host = otros;
+    host.push((
+        "otro.rs".to_string(),
+        "const H: &str = \"vulnerableplanet.github.io\";".to_string(),
+    ));
+    assert!(feed_url_ok(&endpoints, &host).is_err());
+}
+
+#[test]
+fn update_check_no_nombra_la_api_ni_el_repo_ni_ehttp_ni_sale_de_golpe() {
+    ok_en_update_check(sin_rastro_prohibido(&archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_cada_termino_prohibido_hace_fallar_la_guarda() {
+    let limpios = archivos_de_update_check();
+    sin_rastro_prohibido(&limpios).unwrap_or_else(|e| panic!("{e}"));
+    for term in PROHIBIDO_EN_UPDATE_CHECK {
+        let mut sucios = limpios.clone();
+        sucios[0].1.push_str(&format!("\nconst X: &str = \"{term}\";\n"));
+        assert!(sin_rastro_prohibido(&sucios).is_err(), "{term}");
+    }
+}
+
+#[test]
+fn un_termino_prohibido_en_los_tests_no_cuenta() {
+    // La guarda mira SOLO la produccion: `produccion` corta en el modulo de tests.
+    let src = "fn x() {}\n#[cfg(test)]\nmod tests { const X: &str = \"api.github.com\"; }\n";
+    let files = vec![("a.rs".to_string(), produccion(src).to_string())];
+    assert_eq!(sin_rastro_prohibido(&files), Ok(()));
+    let en_produccion = "const X: &str = \"api.github.com\";\n#[cfg(test)]\nmod tests {}\n";
+    let files = vec![("a.rs".to_string(), produccion(en_produccion).to_string())];
+    assert!(sin_rastro_prohibido(&files).is_err());
+}
+
+#[test]
+fn ureq_solo_se_nombra_en_el_transporte() {
+    ok_en_update_check(ureq_solo_en_transport(&archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_nombrar_ureq_fuera_del_transporte_o_quitarlo_de_el_falla() {
+    let limpios = archivos_de_update_check();
+    ureq_solo_en_transport(&limpios).unwrap_or_else(|e| panic!("{e}"));
+    assert!(limpios.iter().any(|(n, _)| n == "transport.rs"));
+    for i in 0..limpios.len() {
+        if limpios[i].0 == "transport.rs" {
+            continue;
+        }
+        let mut sucios = limpios.clone();
+        sucios[i].1.push_str("\nuse ureq::Agent;\n");
+        assert!(ureq_solo_en_transport(&sucios).is_err(), "{}", limpios[i].0);
+    }
+    let sin = limpios
+        .iter()
+        .map(|(n, s)| {
+            (n.clone(), if n == "transport.rs" { s.replace("ureq", "xx") } else { s.clone() })
+        })
+        .collect::<Vec<_>>();
+    assert!(ureq_solo_en_transport(&sin).is_err(), "transport.rs sin ureq");
+    // Y el codigo real del transporte esta ahi.
+    assert!(read(TRANSPORT_RS).contains("ureq::config::Config"));
+}
+
+#[test]
+fn ureq_y_base64_solo_estan_en_la_tabla_nativa() {
+    ok_en_update_check(deps_solo_en_tabla_nativa(&read("client/Cargo.toml")));
+}
+
+#[test]
+fn mutacion_mover_ureq_o_base64_fuera_de_la_tabla_nativa_falla() {
+    // Con LF: en Windows el checkout puede traer CRLF y las sustituciones de abajo no casarian.
+    let cargo = read("client/Cargo.toml").replace("\r\n", "\n");
+    deps_solo_en_tabla_nativa(&cargo).unwrap_or_else(|e| panic!("{e}"));
+    for dep in ["ureq", "base64", "minisign-verify"] {
+        let linea = cargo
+            .lines()
+            .find(|l| l.starts_with(&format!("{dep} =")))
+            .unwrap_or_else(|| panic!("`{dep}` no esta en Cargo.toml"))
+            .to_string();
+        // Fuera: movido a `[dependencies]` (la tabla comun, que la web SI compila).
+        let comun = cargo.replacen(&format!("{linea}\n"), "", 1).replacen(
+            "[dependencies]\n",
+            &format!("[dependencies]\n{linea}\n"),
+            1,
+        );
+        assert!(deps_solo_en_tabla_nativa(&comun).is_err(), "{dep} en [dependencies]");
+        // Duplicado en la tabla de wasm.
+        let wasm = cargo.replacen(
+            "[target.'cfg(target_arch = \"wasm32\")'.dependencies]\n",
+            &format!("[target.'cfg(target_arch = \"wasm32\")'.dependencies]\n{linea}\n"),
+            1,
+        );
+        assert!(deps_solo_en_tabla_nativa(&wasm).is_err(), "{dep} en la tabla wasm");
+        // Quitado del todo.
+        let sin = cargo.replacen(&format!("{linea}\n"), "", 1);
+        assert!(deps_solo_en_tabla_nativa(&sin).is_err(), "{dep} ausente");
+    }
+}
+
+// --- Guardas de la firma y las claves (change `actualizacion-automatica`, lote 2, 2.11) ----------
+//
+// Fijan que la confianza del actualizador es EXACTAMENTE lo versionado: las dos claves publicas de
+// `packaging/keys/`, ninguna privada en el repositorio, y que el modo de depuracion del E2E (las
+// variables `ORIGAMI_UPDATE_TEST_*`) no pueda existir en una build de release. Como el resto, cada
+// una se prueba contra los archivos reales y, por MUTACION, contra una copia estropeada.
+
+const KEYS_RS: &str = "client/src/update_check/keys.rs";
+const CLAVES_DIR: &str = "packaging/keys";
+const TESTDATA_DIR: &str = "client/src/update_check/testdata";
+/// IDs de las dos claves reales (tarea 0.2): los que minisign imprime al generarlas.
+const ID_PRINCIPAL: &str = "AF05B142A5A6D8FB";
+const ID_RESERVA: &str = "6B836BABA0B8FACB";
+const INCLUDE_PRINCIPAL: &str = "../../../packaging/keys/principal.pub";
+const INCLUDE_RESERVA: &str = "../../../packaging/keys/reserva.pub";
+
+fn base64_de(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Rutas de los `include_str!("...")` del texto, en orden.
+fn includes_de(src: &str) -> Vec<String> {
+    const ABRE: &str = "include_str!(\"";
+    let mut out = Vec::new();
+    let mut resto = src;
+    while let Some(i) = resto.find(ABRE) {
+        resto = &resto[i + ABRE.len()..];
+        let Some(fin) = resto.find('"') else { break };
+        out.push(resto[..fin].to_string());
+        resto = &resto[fin..];
+    }
+    out
+}
+
+/// `keys.rs` embebe EXACTAMENTE las dos `.pub` versionadas (principal y luego reserva) y la carpeta
+/// no guarda ninguna otra: `nombres` son los `.pub` que hay en `packaging/keys/`.
+fn keys_embebe_las_dos_pub(keys_rs: &str, nombres: &[String]) -> Result<(), String> {
+    let prod = produccion(keys_rs);
+    let includes = includes_de(prod);
+    if includes != [INCLUDE_PRINCIPAL, INCLUDE_RESERVA] {
+        return Err(format!(
+            "keys.rs debe embeber exactamente [{INCLUDE_PRINCIPAL}, {INCLUDE_RESERVA}], embebe {includes:?}"
+        ));
+    }
+    // Y cada constante lleva SU archivo (no la una por la otra).
+    for (constante, ruta) in
+        [("PRINCIPAL_PUB", INCLUDE_PRINCIPAL), ("RESERVA_PUB", INCLUDE_RESERVA)]
+    {
+        let decl = prod
+            .find(&format!("pub const {constante}"))
+            .ok_or_else(|| format!("keys.rs no declara `pub const {constante}`"))?;
+        let primera = includes_de(&prod[decl..]).into_iter().next();
+        if primera.as_deref() != Some(ruta) {
+            return Err(format!("`{constante}` debe embeber {ruta}, embebe {primera:?}"));
+        }
+    }
+    if nombres != ["principal.pub", "reserva.pub"] {
+        return Err(format!(
+            "{CLAVES_DIR}/ debe tener solo principal.pub y reserva.pub: {nombres:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// ID (hexadecimal, como lo imprime minisign) de una clave publica, leido de SUS BYTES.
+fn id_de_clave(texto: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let cuerpo = texto.lines().nth(1).ok_or("falta la segunda linea (la clave)")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cuerpo.trim())
+        .map_err(|e| format!("la clave no es base64: {e}"))?;
+    if bytes.len() != 42 || &bytes[..2] != b"Ed" {
+        return Err(format!("no es una clave publica Ed25519 de minisign ({} bytes)", bytes.len()));
+    }
+    // Los 8 bytes del ID van en little-endian; minisign los imprime del ultimo al primero.
+    Ok(bytes[2..10].iter().rev().map(|b| format!("{b:02X}")).collect())
+}
+
+/// Las dos claves reales: sus IDs son los esperados (el del comentario y el de los bytes), son
+/// distintas entre si y ninguna es una de las de prueba (`de_prueba`, texto de cada `.pub`).
+fn claves_reales_ok(principal: &str, reserva: &str, de_prueba: &[String]) -> Result<(), String> {
+    let cuerpo = |t: &str| t.lines().nth(1).unwrap_or("").trim().to_string();
+    for (nombre, texto, esperado) in
+        [("principal", principal, ID_PRINCIPAL), ("reserva", reserva, ID_RESERVA)]
+    {
+        let de_bytes = id_de_clave(texto).map_err(|e| format!("{nombre}: {e}"))?;
+        if de_bytes != esperado {
+            return Err(format!(
+                "{nombre}: los bytes son de la clave {de_bytes}, no de {esperado}"
+            ));
+        }
+        let comentario = texto.lines().next().unwrap_or("");
+        if comentario != format!("untrusted comment: minisign public key {esperado}") {
+            return Err(format!(
+                "{nombre}: el comentario no declara el ID {esperado}: {comentario:?}"
+            ));
+        }
+    }
+    if cuerpo(principal) == cuerpo(reserva) {
+        return Err("la principal y la reserva son la misma clave".to_string());
+    }
+    for (i, prueba) in de_prueba.iter().enumerate() {
+        let c = cuerpo(prueba);
+        if c == cuerpo(principal) || c == cuerpo(reserva) {
+            return Err(format!("la clave de prueba #{i} es una de las dos claves reales"));
+        }
+    }
+    Ok(())
+}
+
+/// Los `.pub` embebidos van en LF (`bytes` sin `\r`) y `.gitattributes` lo impone, y deja los datos
+/// de prueba sin traducir (`-text`) y el script en LF.
+fn pub_en_lf(bytes: &[(String, Vec<u8>)], gitattributes: &str) -> Result<(), String> {
+    for (nombre, contenido) in bytes {
+        if contenido.contains(&b'\r') {
+            return Err(format!("{nombre} tiene CRLF: el binario embeberia otros bytes"));
+        }
+    }
+    // Atributos de la regla que empieza por `patron` (la ultima manda en git; aqui solo hay una).
+    let atributos = |patron: &str| -> Option<Vec<String>> {
+        gitattributes
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.strip_prefix(patron))
+            .find(|resto| resto.starts_with(char::is_whitespace))
+            .map(|resto| resto.split_whitespace().map(str::to_string).collect())
+    };
+    let tiene = |attrs: &[String], a: &str| attrs.iter().any(|x| x == a);
+    let claves = atributos("packaging/keys/*.pub")
+        .ok_or(".gitattributes no tiene regla para packaging/keys/*.pub")?;
+    if !tiene(&claves, "text") || !tiene(&claves, "eol=lf") {
+        return Err(format!("las claves necesitan `text eol=lf`: {claves:?}"));
+    }
+    let datos = atributos("client/src/update_check/testdata/*")
+        .ok_or(".gitattributes no tiene regla para los datos de prueba")?;
+    if !tiene(&datos, "-text") {
+        return Err(format!("los datos de prueba necesitan `-text`: {datos:?}"));
+    }
+    let script = atributos("client/src/update_check/testdata/generar.sh")
+        .ok_or(".gitattributes no tiene regla para generar.sh")?;
+    if !tiene(&script, "text") || !tiene(&script, "eol=lf") {
+        return Err(format!("generar.sh necesita `text eol=lf`: {script:?}"));
+    }
+    Ok(())
+}
+
+/// Ninguna clave PRIVADA minisign en `files` (nombre, contenido). Sin excepciones: ni siquiera de
+/// prueba (`generar.sh` las crea en un directorio temporal del contenedor).
+fn sin_claves_privadas(files: &[(String, Vec<u8>)]) -> Result<(), String> {
+    // El cuerpo de una clave secreta empieza por `Ed` + el algoritmo de derivacion (`Sc` con
+    // contrasena, dos ceros sin ella: `-W`) + `B2`. Se calcula, no se escribe, para que este
+    // archivo no contenga lo que busca. NO depende del comentario, que se puede editar.
+    let prefijos = [
+        base64_de(&[0x45, 0x64, 0x53, 0x63, 0x42, 0x32]),
+        base64_de(&[0x45, 0x64, 0x00, 0x00, 0x42, 0x32]),
+    ];
+    // Una clave real son 212 caracteres; la prosa que la menciona no llega ni de lejos.
+    const LARGO_MINIMO: usize = 150;
+    let es_base64 = |l: &str| l.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b));
+    let frase = frase_de_clave_secreta();
+    for (nombre, bytes) in files {
+        let texto = String::from_utf8_lossy(bytes);
+        let lineas: Vec<&str> = texto.lines().map(str::trim).collect();
+        for (i, l) in lineas.iter().enumerate() {
+            if l.len() >= LARGO_MINIMO && prefijos.iter().any(|p| l.starts_with(p.as_str())) {
+                return Err(format!(
+                    "{nombre}:{}: parece el cuerpo de una clave privada minisign",
+                    i + 1
+                ));
+            }
+            // Con el comentario de minisign encima: la siguiente linea larga en base64 es la clave.
+            if l.contains(&frase) {
+                let siguiente = lineas[i + 1..].iter().find(|s| !s.is_empty());
+                if siguiente.is_some_and(|s| s.len() >= LARGO_MINIMO && es_base64(s)) {
+                    return Err(format!(
+                        "{nombre}:{}: comentario de clave privada minisign",
+                        i + 1
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `ORIGAMI_UPDATE_TEST_` solo aparece dentro de items bajo `#[cfg(debug_assertions)]` en el
+/// codigo de PRODUCCION de `files`, y aparece al menos una vez (si no, la guarda no vigila nada).
+fn test_env_solo_bajo_cfg(files: &[(String, String)]) -> Result<(), String> {
+    const NOMBRE: &str = concat!("ORIGAMI_UPDATE_", "TEST_");
+    let mut vistas = 0;
+    for (archivo, src) in files {
+        let regiones = regiones_cfg_debug(src);
+        for (i, _) in src.match_indices(NOMBRE) {
+            vistas += 1;
+            if !regiones.iter().any(|&(desde, hasta)| desde <= i && i < hasta) {
+                let linea = src[..i].matches('\n').count() + 1;
+                return Err(format!(
+                    "{archivo}:{linea}: `{NOMBRE}*` fuera de un item `#[cfg(debug_assertions)]`"
+                ));
+            }
+        }
+    }
+    if vistas == 0 {
+        return Err(format!("ningun `{NOMBRE}*` en el codigo: la guarda no vigila nada"));
+    }
+    Ok(())
+}
+
+/// Tramos `[desde, hasta)` del texto que son un item (o un bloque) con la linea EXACTA
+/// `#[cfg(debug_assertions)]` encima (`cfg(not(debug_assertions))` no cuenta).
+fn regiones_cfg_debug(src: &str) -> Vec<(usize, usize)> {
+    let mut regiones = Vec::new();
+    let mut desplazamiento = 0;
+    for linea in src.split_inclusive('\n') {
+        if linea.trim() == "#[cfg(debug_assertions)]" {
+            if let Some(fin) = fin_del_item(src, desplazamiento + linea.len()) {
+                regiones.push((desplazamiento, fin));
+            }
+        }
+        desplazamiento += linea.len();
+    }
+    regiones
+}
+
+/// Donde acaba el item que empieza en `desde`: en el `;` de nivel 0 o en la `}` que cierra su
+/// primera `{`. Salta comentarios de linea y cadenas (las llaves de `format!` van entre comillas).
+fn fin_del_item(src: &str, desde: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    let (mut i, mut nivel) = (desde, 0i32);
+    while i < b.len() {
+        match b[i] {
+            b'/' if b.get(i + 1) == Some(&b'/') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'{' => nivel += 1,
+            b'}' => {
+                nivel -= 1;
+                if nivel == 0 {
+                    return Some(i + 1);
+                }
+            }
+            b';' if nivel == 0 => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn nombres_pub(dir: &str) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(repo_root().join(dir))
+        .unwrap_or_else(|e| panic!("{dir}: {e}"))
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().is_some_and(|x| x == "pub"))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    v.sort();
+    v
+}
+
+/// Texto de cada `.pub` de los datos de prueba.
+fn pub_de_prueba() -> Vec<String> {
+    nombres_pub(TESTDATA_DIR).iter().map(|n| read(&format!("{TESTDATA_DIR}/{n}"))).collect()
+}
+
+/// Todos los archivos del repositorio (versionados o nuevos y no ignorados), con su contenido.
+/// Hasta 1 MiB cada uno: una clave privada ocupa unos 300 bytes.
+fn archivos_del_repo() -> Vec<(String, Vec<u8>)> {
+    let out = std::process::Command::new("git")
+        .args(["ls-files", "--cached", "--others", "--exclude-standard", "-z"])
+        .current_dir(repo_root())
+        .output()
+        .expect("`git` esta disponible (las guardas lo usan para listar los archivos)");
+    assert!(out.status.success(), "git ls-files fallo");
+    String::from_utf8_lossy(&out.stdout)
+        .split('\0')
+        .filter(|n| !n.is_empty())
+        .filter_map(|n| {
+            let path = repo_root().join(n);
+            let small = fs::metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 1 << 20)?;
+            let _ = small;
+            Some((n.to_string(), fs::read(&path).ok()?))
+        })
+        .collect()
+}
+
+/// Los `.rs` de `client/src/` (recursivo) con su codigo de produccion, SIN `packaging_guards.rs`:
+/// es un archivo solo de pruebas y cita la variable a proposito para vigilarla.
+fn fuentes_de_client_en_produccion() -> Vec<(String, String)> {
+    fn recorre(dir: &std::path::Path, out: &mut Vec<(String, String)>) {
+        for e in fs::read_dir(dir).expect("client/src").filter_map(Result::ok) {
+            let p = e.path();
+            if p.is_dir() {
+                recorre(&p, out);
+            } else if p.extension().is_some_and(|x| x == "rs")
+                && p.file_name().is_some_and(|n| n != "packaging_guards.rs")
+            {
+                let src = fs::read_to_string(&p).unwrap();
+                let rel = p.strip_prefix(repo_root()).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, produccion(&src).to_string()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    recorre(&repo_root().join("client/src"), &mut out);
+    out.sort();
+    out
+}
+
+fn ok_o_panico(r: Result<(), String>) {
+    if let Err(e) = r {
+        panic!("{e}");
+    }
+}
+
+/// Con LF: en Windows el checkout puede traer CRLF y las sustituciones no casarian.
+fn lf(texto: &str) -> String {
+    texto.replace("\r\n", "\n")
+}
+
+#[test]
+fn keys_rs_embebe_exactamente_las_dos_pub_versionadas() {
+    ok_o_panico(keys_embebe_las_dos_pub(&read(KEYS_RS), &nombres_pub(CLAVES_DIR)));
+    assert_eq!(nombres_pub(CLAVES_DIR), ["principal.pub", "reserva.pub"]);
+}
+
+#[test]
+fn mutacion_cambiar_lo_que_embebe_keys_rs_falla() {
+    let keys = lf(&read(KEYS_RS));
+    let nombres = nombres_pub(CLAVES_DIR);
+    ok_o_panico(keys_embebe_las_dos_pub(&keys, &nombres));
+    assert_eq!(includes_de(produccion(&keys)), [INCLUDE_PRINCIPAL, INCLUDE_RESERVA]);
+    let mut casos: Vec<(&str, String, Vec<String>)> = vec![
+        // La principal apunta a la reserva (dos veces la misma).
+        ("misma clave dos veces", keys.replacen(INCLUDE_PRINCIPAL, INCLUDE_RESERVA, 1), nombres.clone()),
+        // Una ruta que ya no es la versionada.
+        (
+            "otra ruta",
+            keys.replacen(INCLUDE_RESERVA, "testdata/prueba-reserva.pub", 1),
+            nombres.clone(),
+        ),
+        (
+            "ruta de la principal cambiada",
+            keys.replacen(INCLUDE_PRINCIPAL, "../../../packaging/keys/principal-vieja.pub", 1),
+            nombres.clone(),
+        ),
+        // Un tercer include.
+        (
+            "tercer include",
+            keys.replacen(
+                "/// Las claves de produccion",
+                "const EXTRA: &str = include_str!(\"../../../packaging/keys/otra.pub\");\n/// Las claves de produccion",
+                1,
+            ),
+            nombres.clone(),
+        ),
+        // Una `.pub` de mas, o de menos, en la carpeta.
+        ("pub de mas", keys.clone(), [nombres.clone(), vec!["otra.pub".to_string()]].concat()),
+        ("pub de menos", keys.clone(), nombres[..1].to_vec()),
+    ];
+    // Los cuerpos de los tests tambien cuentan: un include SOLO dentro de `mod tests` no vale
+    // como include de produccion.
+    casos.push((
+        "sin includes en produccion",
+        keys.replace("include_str!", "concat!"),
+        nombres.clone(),
+    ));
+    for (nombre, texto, carpeta) in casos {
+        assert!((&texto, &carpeta) != (&keys, &nombres), "{nombre}: la mutacion no cambio nada");
+        assert!(keys_embebe_las_dos_pub(&texto, &carpeta).is_err(), "{nombre}");
+    }
+}
+
+#[test]
+fn las_dos_claves_reales_tienen_su_id_son_distintas_y_no_son_las_de_prueba() {
+    let principal = read(&format!("{CLAVES_DIR}/principal.pub"));
+    let reserva = read(&format!("{CLAVES_DIR}/reserva.pub"));
+    let prueba = pub_de_prueba();
+    assert!(prueba.len() >= 3, "las claves de prueba existen: {}", prueba.len());
+    ok_o_panico(claves_reales_ok(&principal, &reserva, &prueba));
+    assert_eq!(id_de_clave(&principal).unwrap(), ID_PRINCIPAL);
+    assert_eq!(id_de_clave(&reserva).unwrap(), ID_RESERVA);
+}
+
+#[test]
+fn mutacion_estropear_las_claves_reales_hace_fallar_la_guarda() {
+    let principal = lf(&read(&format!("{CLAVES_DIR}/principal.pub")));
+    let reserva = lf(&read(&format!("{CLAVES_DIR}/reserva.pub")));
+    let prueba = pub_de_prueba();
+    ok_o_panico(claves_reales_ok(&principal, &reserva, &prueba));
+    let cuerpo = |t: &str| t.lines().nth(1).unwrap().to_string();
+    let casos: Vec<(&str, String, String)> = vec![
+        ("la principal es la reserva", reserva.clone(), reserva.clone()),
+        ("la reserva es la principal", principal.clone(), principal.clone()),
+        ("intercambiadas", reserva.clone(), principal.clone()),
+        (
+            "comentario con otro ID",
+            principal.replacen(ID_PRINCIPAL, "0000000000000000", 1),
+            reserva.clone(),
+        ),
+        (
+            "bytes de otra clave bajo el ID de la principal",
+            principal.replacen(&cuerpo(&principal), &cuerpo(&reserva), 1),
+            reserva.clone(),
+        ),
+        ("la principal es una de prueba", prueba[0].clone(), reserva.clone()),
+        ("la reserva es una de prueba", principal.clone(), prueba[1].clone()),
+        ("clave ilegible", "no es una clave".to_string(), reserva.clone()),
+    ];
+    for (nombre, p, r) in casos {
+        assert!(claves_reales_ok(&p, &r, &prueba).is_err(), "{nombre}");
+    }
+}
+
+#[test]
+fn los_pub_embebidos_van_en_lf_y_gitattributes_lo_impone() {
+    let bytes: Vec<(String, Vec<u8>)> = nombres_pub(CLAVES_DIR)
+        .into_iter()
+        .map(|n| {
+            let path = format!("{CLAVES_DIR}/{n}");
+            (path.clone(), fs::read(repo_root().join(path)).unwrap())
+        })
+        .collect();
+    assert_eq!(bytes.len(), 2);
+    ok_o_panico(pub_en_lf(&bytes, &read(".gitattributes")));
+}
+
+#[test]
+fn mutacion_crlf_o_sin_regla_en_gitattributes_falla() {
+    let bytes: Vec<(String, Vec<u8>)> = nombres_pub(CLAVES_DIR)
+        .into_iter()
+        .map(|n| {
+            let path = format!("{CLAVES_DIR}/{n}");
+            (path.clone(), fs::read(repo_root().join(path)).unwrap())
+        })
+        .collect();
+    let ga = lf(&read(".gitattributes"));
+    ok_o_panico(pub_en_lf(&bytes, &ga));
+    // Un `.pub` con CRLF (lo que escribe minisign en Windows).
+    let mut con_crlf = bytes.clone();
+    con_crlf[1].1 =
+        String::from_utf8(con_crlf[1].1.clone()).unwrap().replace('\n', "\r\n").into_bytes();
+    assert_ne!(con_crlf, bytes);
+    assert!(pub_en_lf(&con_crlf, &ga).is_err(), "CRLF");
+    // La regla de las claves, quitada o debilitada.
+    let regla = "packaging/keys/*.pub text eol=lf";
+    assert!(ga.contains(regla));
+    for (nombre, mala) in [
+        ("sin regla", ga.replace(regla, "")),
+        ("sin eol=lf", ga.replace(regla, "packaging/keys/*.pub text")),
+        ("-text", ga.replace(regla, "packaging/keys/*.pub -text")),
+        ("eol=crlf", ga.replace(regla, "packaging/keys/*.pub text eol=crlf")),
+        // Los datos de prueba: sin `-text`, un checkout con autocrlf los corromperia.
+        (
+            "testdata traducible",
+            ga.replace(
+                "client/src/update_check/testdata/* -text",
+                "client/src/update_check/testdata/* text",
+            ),
+        ),
+        (
+            "script sin LF",
+            ga.replace("testdata/generar.sh text eol=lf", "testdata/generar.sh text"),
+        ),
+    ] {
+        assert_ne!(mala, ga, "{nombre}: la mutacion no cambio nada");
+        assert!(pub_en_lf(&bytes, &mala).is_err(), "{nombre}");
+    }
+}
+
+/// Una clave privada minisign de EJEMPLO (los mismos 158 bytes de forma que la real, con el
+/// relleno que sea): se construye en tiempo de ejecucion para que este archivo no contenga el
+/// texto que la guarda busca. `kdf` es `Sc` con contrasena y `00 00` sin ella (`-W`).
+fn clave_privada_de_ejemplo(kdf: [u8; 2], comentario: Option<&str>) -> Vec<u8> {
+    let mut cuerpo = vec![0x45, 0x64, kdf[0], kdf[1], 0x42, 0x32];
+    cuerpo.resize(158, 7);
+    let mut texto = String::new();
+    if let Some(c) = comentario {
+        texto.push_str(&format!("untrusted comment: {c}\n"));
+    }
+    texto.push_str(&base64_de(&cuerpo));
+    texto.push('\n');
+    texto.into_bytes()
+}
+
+/// Lo que minisign escribe como comentario de una clave secreta (con o sin contrasena). Partido
+/// en dos para que no aparezca entero en este archivo.
+fn frase_de_clave_secreta() -> String {
+    concat!("minisign encrypted ", "secret key").to_string()
+}
+
+#[test]
+fn el_repositorio_no_contiene_ninguna_clave_privada() {
+    let files = archivos_del_repo();
+    // Sin excepciones: esta guarda tambien lee su propio archivo y los datos de prueba.
+    for esperado in
+        ["client/src/packaging_guards.rs", "client/src/update_check/testdata/generar.sh"]
+    {
+        assert!(files.iter().any(|(n, _)| n == esperado), "{esperado} se escanea");
+    }
+    ok_o_panico(sin_claves_privadas(&files));
+}
+
+#[test]
+fn mutacion_una_clave_privada_en_cualquier_forma_hace_fallar_la_guarda() {
+    let limpios = vec![("a.txt".to_string(), b"nada".to_vec())];
+    ok_o_panico(sin_claves_privadas(&limpios));
+    let frase = frase_de_clave_secreta();
+    let casos: Vec<(&str, Vec<u8>)> = vec![
+        ("con contrasena", clave_privada_de_ejemplo(*b"Sc", Some(&frase))),
+        ("sin contrasena (-W)", clave_privada_de_ejemplo([0, 0], Some(&frase))),
+        // El comentario se puede editar: el cuerpo la delata igual.
+        ("comentario editado", clave_privada_de_ejemplo(*b"Sc", Some("mi clave"))),
+        ("sin comentario", clave_privada_de_ejemplo([0, 0], None)),
+        // El cuerpo con otro algoritmo de derivacion: la frase del comentario la delata.
+        ("kdf desconocida bajo el comentario", clave_privada_de_ejemplo(*b"XX", Some(&frase))),
+        // Con CRLF (minisign en Windows).
+        (
+            "con CRLF",
+            String::from_utf8(clave_privada_de_ejemplo(*b"Sc", Some(&frase)))
+                .unwrap()
+                .replace('\n', "\r\n")
+                .into_bytes(),
+        ),
+        // Dentro de un archivo mas grande.
+        (
+            "dentro de otro archivo",
+            [
+                b"# notas\n\n".to_vec(),
+                clave_privada_de_ejemplo([0, 0], Some(&frase)),
+                b"\nfin\n".to_vec(),
+            ]
+            .concat(),
+        ),
+    ];
+    for (nombre, bytes) in casos {
+        let mut sucios = limpios.clone();
+        sucios.push(("secreta.key".to_string(), bytes));
+        assert!(sin_claves_privadas(&sucios).is_err(), "{nombre}");
+    }
+}
+
+#[test]
+fn la_guarda_de_claves_privadas_no_se_dispara_con_lo_que_no_lo_es() {
+    let frase = frase_de_clave_secreta();
+    let publica = lf(&read(&format!("{CLAVES_DIR}/principal.pub")));
+    let no_son: Vec<(&str, Vec<u8>)> = vec![
+        ("clave publica", publica.into_bytes()),
+        // La documentacion menciona la frase: sin el cuerpo de una clave detras no es una clave.
+        (
+            "prosa con la frase",
+            format!("el comentario es `{frase}` en ambas formas\n").into_bytes(),
+        ),
+        ("la frase y una linea corta", format!("untrusted comment: {frase}\nRWQ=\n").into_bytes()),
+        ("una firma", b"untrusted comment: signature from minisign secret key\nRUQabc\n".to_vec()),
+        ("binario", vec![0u8, 255, 10, 13, 0, 1, 2]),
+    ];
+    for (nombre, bytes) in no_son {
+        ok_o_panico(
+            sin_claves_privadas(&[(nombre.to_string(), bytes)])
+                .map_err(|e| format!("{nombre}: {e}")),
+        );
+    }
+}
+
+#[test]
+fn la_variable_de_prueba_solo_existe_bajo_cfg_debug_assertions() {
+    ok_o_panico(test_env_solo_bajo_cfg(&fuentes_de_client_en_produccion()));
+}
+
+#[test]
+fn mutacion_la_variable_de_prueba_fuera_del_cfg_hace_fallar_la_guarda() {
+    let limpios = fuentes_de_client_en_produccion();
+    ok_o_panico(test_env_solo_bajo_cfg(&limpios));
+    let i = limpios.iter().position(|(n, _)| n.ends_with("update_check/keys.rs")).unwrap();
+    let keys = lf(&limpios[i].1);
+    let con = |texto: String| {
+        let mut v = limpios.clone();
+        v[i].1 = texto;
+        v
+    };
+    // Quitar el `cfg` del modulo que lee las variables (el caso de la spec).
+    let sin_cfg =
+        keys.replacen("\n#[cfg(debug_assertions)]\npub mod prueba", "\npub mod prueba", 1);
+    assert_ne!(sin_cfg, keys, "la mutacion no cambio nada");
+    assert!(test_env_solo_bajo_cfg(&con(sin_cfg)).is_err(), "sin cfg");
+    // Un `cfg` de otra cosa no cuenta.
+    let otro_cfg = keys.replacen(
+        "\n#[cfg(debug_assertions)]\npub mod prueba",
+        "\n#[cfg(not(debug_assertions))]\npub mod prueba",
+        1,
+    );
+    assert_ne!(otro_cfg, keys);
+    assert!(test_env_solo_bajo_cfg(&con(otro_cfg)).is_err(), "cfg(not(debug_assertions))");
+    // La variable citada fuera de cualquier region, aunque sea en un comentario o en otro archivo.
+    let literal = concat!("ORIGAMI_UPDATE_", "TEST_FEED");
+    for (nombre, extra) in [
+        ("constante suelta", format!("\nconst X: &str = \"{literal}\";\n")),
+        ("comentario suelto", format!("\n// {literal}\n")),
+        ("lectura directa", format!("\nfn f() {{ let _ = std::env::var(\"{literal}\"); }}\n")),
+    ] {
+        let mut suelto = limpios.clone();
+        let j = suelto.iter().position(|(n, _)| n.ends_with("update_check/driver.rs")).unwrap();
+        suelto[j].1.push_str(&extra);
+        assert!(test_env_solo_bajo_cfg(&suelto).is_err(), "{nombre}");
+    }
+    // Y la guarda no vigila nada si la variable desaparece del todo.
+    let sin_variable: Vec<(String, String)> = limpios
+        .iter()
+        .map(|(n, s)| (n.clone(), s.replace("ORIGAMI_UPDATE_TEST_", "OTRA_")))
+        .collect();
+    assert!(test_env_solo_bajo_cfg(&sin_variable).is_err(), "sin la variable");
+}
+
+#[test]
+fn la_guarda_de_cfg_acepta_la_variable_dentro_de_un_item_con_cfg() {
+    let literal = concat!("ORIGAMI_UPDATE_", "TEST_FEED");
+    let src = format!(
+        "#[cfg(debug_assertions)]\npub const A: &str = \"{literal}\";\n\n#[cfg(debug_assertions)]\npub mod prueba {{\n    pub fn f() {{ let _ = \"{literal}\"; }}\n}}\n"
+    );
+    assert_eq!(test_env_solo_bajo_cfg(&[("a.rs".to_string(), src)]), Ok(()));
+    // Un item con cfg NO cubre al siguiente.
+    let dos = format!(
+        "#[cfg(debug_assertions)]\npub const A: &str = \"{literal}\";\npub const B: &str = \"{literal}\";\n"
+    );
+    assert!(test_env_solo_bajo_cfg(&[("a.rs".to_string(), dos)]).is_err());
 }
 
 /// Spec desktop-logging, «sin consola en release»: el subsistema `windows` solo con
@@ -721,13 +1643,13 @@ const WF_JOBS_DE_CI: [&str; 9] = [
 /// Comando de la puerta matematica: la que NO compila el cliente.
 const WF_COMANDO_MOTOR: &str = "cargo test --workspace --exclude client --profile ci";
 
-/// Texto de un job de `ci.yml` por nombre.
+/// Texto de un job de un workflow por nombre.
 fn wf_job(wf: &str, name: &str) -> Result<String, String> {
     wf_jobs(wf)
         .into_iter()
         .find(|(k, _)| k == name)
         .map(|(_, body)| body)
-        .ok_or_else(|| format!("`ci.yml` no declara el job `{name}`"))
+        .ok_or_else(|| format!("el workflow no declara el job `{name}`"))
 }
 
 /// Comandos de un bloque: cada linea sin el `- ` de lista ni el `run: ` (cubre `run: cmd` y los
@@ -1147,9 +2069,17 @@ fn el_lector_de_versiones_distingue_x_y_z_de_otros_numeros() {
 
 const WF_REL: &str = ".github/workflows/release.yml";
 
-/// Los 5 jobs de `release.yml` (D7 del diseno). Ninguno mas: el ensayo no lleva jobs de prueba.
-const WF_JOBS_DE_RELEASE: [&str; 5] =
-    ["check-tag", "licenses", "package-windows", "package-linux", "publish"];
+/// Los 8 jobs de `release.yml` (D12 del diseno de `actualizacion-automatica`). Ninguno mas.
+const WF_JOBS_DE_RELEASE: [&str; 8] = [
+    "check-tag",
+    "licenses",
+    "package-windows",
+    "package-linux",
+    "sign",
+    "sign-rehearsal",
+    "publish",
+    "publish-feed",
+];
 
 /// Condicion que solo se cumple al empujar una etiqueta: un `workflow_dispatch` nunca la cumple.
 const WF_SOLO_ETIQUETA: [&str; 2] = ["github.event_name == 'push'", "github.ref_type == 'tag'"];
@@ -1177,7 +2107,7 @@ fn muta_desde(wf: &str, ancla: &str, from: &str, to: &str) -> String {
     lines.join("\n")
 }
 
-fn rel_comprueba_cinco_jobs(wf: &str) -> Result<(), String> {
+fn rel_comprueba_ocho_jobs(wf: &str) -> Result<(), String> {
     let names: Vec<String> = wf_jobs(wf).into_iter().map(|(k, _)| k).collect();
     for want in WF_JOBS_DE_RELEASE {
         if !names.iter().any(|n| n == want) {
@@ -1185,7 +2115,7 @@ fn rel_comprueba_cinco_jobs(wf: &str) -> Result<(), String> {
         }
     }
     if names.len() != WF_JOBS_DE_RELEASE.len() {
-        return Err(format!("`release.yml` debe tener exactamente 5 jobs, tiene {names:?}"));
+        return Err(format!("`release.yml` debe tener exactamente 8 jobs, tiene {names:?}"));
     }
     Ok(())
 }
@@ -1217,7 +2147,8 @@ fn rel_comprueba_disparadores(wf: &str) -> Result<(), String> {
 }
 
 fn rel_comprueba_etiqueta_obligatoria(wf: &str) -> Result<(), String> {
-    for job in ["check-tag", "publish"] {
+    // La condicion ENTERA la compara `release_update::condiciones`.
+    for job in ["check-tag", "sign", "publish", "publish-feed"] {
         let body = wf_job(wf, job)?;
         let cond = body.lines().find(|l| l.trim().starts_with("if:")).unwrap_or("");
         for need in WF_SOLO_ETIQUETA {
@@ -1233,7 +2164,11 @@ fn rel_comprueba_dependencias(wf: &str) -> Result<(), String> {
     for (job, deps) in [
         ("package-windows", &["check-tag", "licenses"][..]),
         ("package-linux", &["check-tag", "licenses"][..]),
-        ("publish", &["check-tag", "licenses", "package-windows", "package-linux"][..]),
+        // `publish` ya no depende de los paquetes a solas, sino de que esten FIRMADOS (la cadena
+        // exacta la fija `release_update::cadena`).
+        ("sign", &["check-tag", "package-windows", "package-linux"][..]),
+        ("publish", &["sign"][..]),
+        ("publish-feed", &["publish"][..]),
     ] {
         let body = wf_job(wf, job)?;
         let needs = body.lines().find(|l| l.trim().starts_with("needs:")).unwrap_or("");
@@ -1309,7 +2244,8 @@ fn sin_restos_prohibidos(nombre: &str, texto: &str) -> Result<(), String> {
 
 fn rel_comprueba_sin_restos(wf: &str) -> Result<(), String> {
     sin_restos_prohibidos("release.yml", wf)?;
-    wf_comprueba_sin_secretos(wf)
+    // Los unicos secretos son los de la firma y el feed, cada uno en su paso.
+    release_update::secretos(wf)
 }
 
 fn rel_comprueba_packager(wf: &str, base: &str) -> Result<(), String> {
@@ -1381,9 +2317,14 @@ fn rel_comprueba_package_windows(wf: &str) -> Result<(), String> {
     if pasos == 0 || shells != pasos {
         return Err(format!("{pasos} pasos `run:` pero {shells} con `shell: powershell`"));
     }
-    // El paso de sumas llama a `powershell -File` y no necesita la variable: los demas si.
-    if continues + 1 != pasos {
-        return Err(format!("{continues} pasos fijan `Continue` de {pasos} (menos el de sumas)"));
+    // Los pasos que llaman a un script con `powershell -File` (las sumas y el binario) no necesitan
+    // la variable: los demas si.
+    const SCRIPT: &str = "run: powershell -NoProfile -ExecutionPolicy Bypass -File packaging/ci/";
+    let scripts = b.lines().filter(|l| l.trim().starts_with(SCRIPT)).count();
+    if continues + scripts != pasos {
+        return Err(format!(
+            "{continues} pasos fijan `Continue` de {pasos} ({scripts} llaman a un script)"
+        ));
     }
     for need in [
         "runs-on: windows-2022",
@@ -1449,6 +2390,8 @@ fn rel_comprueba_publish(wf: &str) -> Result<(), String> {
         "--draft=false --latest",
         "cat dist-release/*.sha256 > dist-release/SHA256SUMS",
         "GH_TOKEN: ${{ github.token }}",
+        // La lista incluye los borradores y distingue «no hay» de «no se pudo preguntar».
+        "gh api --paginate \"repos/$GH_REPO/releases?per_page=100\"",
     ] {
         if !b.contains(need) {
             return Err(format!("`publish` no contiene `{need}`"));
@@ -1459,7 +2402,7 @@ fn rel_comprueba_publish(wf: &str) -> Result<(), String> {
 
 /// Cada regla de `release.yml` junta, para el unico test contra el archivo real y las mutaciones.
 fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String> {
-    rel_comprueba_cinco_jobs(wf)?;
+    rel_comprueba_ocho_jobs(wf)?;
     rel_comprueba_disparadores(wf)?;
     rel_comprueba_etiqueta_obligatoria(wf)?;
     rel_comprueba_dependencias(wf)?;
@@ -1474,7 +2417,10 @@ fn rel_comprueba_todo(wf: &str, channel: &str, base: &str) -> Result<(), String>
     rel_comprueba_package_windows(wf)?;
     rel_comprueba_check_tag(wf)?;
     rel_comprueba_licencias(wf)?;
-    rel_comprueba_publish(wf)
+    rel_comprueba_publish(wf)?;
+    release_update::todo(wf)?;
+    appimage_tools::pasos_del_job(wf)?;
+    nsis_tools::pasos_del_job(wf)
 }
 
 fn ok_en_rel(r: Result<(), String>) {
@@ -1488,8 +2434,8 @@ fn nsis_base() -> String {
 }
 
 #[test]
-fn release_declara_exactamente_los_cinco_jobs() {
-    ok_en_rel(rel_comprueba_cinco_jobs(&read(WF_REL)));
+fn release_declara_exactamente_los_ocho_jobs() {
+    ok_en_rel(rel_comprueba_ocho_jobs(&read(WF_REL)));
 }
 
 #[test]
@@ -1632,11 +2578,11 @@ fn los_scripts_de_paquete_calculan_sumas_y_no_suben_nada() {
 // --- Mutaciones de las guardas de release ------------------------------------------------------
 
 #[test]
-fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_cinco() {
+fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_ocho() {
     let wf = read(WF_REL);
-    assert!(rel_comprueba_cinco_jobs(&muta(&wf, "  publish:", "  publicar:")).is_err());
+    assert!(rel_comprueba_ocho_jobs(&muta(&wf, "  publish:", "  publicar:")).is_err());
     let con_extra = format!("{wf}\n  extra:\n    runs-on: ubuntu-24.04\n");
-    assert!(rel_comprueba_cinco_jobs(&con_extra).is_err());
+    assert!(rel_comprueba_ocho_jobs(&con_extra).is_err());
 }
 
 #[test]
@@ -1678,11 +2624,13 @@ fn mutacion_quitar_una_dependencia_rompe_la_guarda() {
     assert!(rel_comprueba_dependencias(&sin_check).is_err());
     let sin_paquetes = muta_desde(
         &wf,
-        "  publish:",
-        "needs: [check-tag, licenses, package-windows, package-linux]",
-        "needs: [check-tag, licenses, package-windows]",
+        "  sign:",
+        "needs: [check-tag, package-windows, package-linux]",
+        "needs: [check-tag, package-windows]",
     );
     assert!(rel_comprueba_dependencias(&sin_paquetes).is_err());
+    let sin_firma = muta_desde(&wf, "  publish:", "needs: [sign]", "needs: [package-linux]");
+    assert!(rel_comprueba_dependencias(&sin_firma).is_err());
     let sin_licencias =
         muta_desde(&wf, "  package-windows:", "needs.licenses.result == 'success'", "true");
     assert!(rel_comprueba_dependencias(&sin_licencias).is_err());
@@ -1852,10 +2800,8 @@ fn mutacion_publish_pierde_una_pieza_y_la_guarda_lo_ve() {
             "cat dist-release/*.sha256 > dist-release/SUMAS",
         ),
         // El orden: publicar antes de crear/subir.
-        (
-            "gh release view \"$TAG\"",
-            "gh release edit \"$TAG\" --draft=false --latest\n          gh release view \"$TAG\"",
-        ),
+        ("previas=\"", "gh release edit \"$TAG\" --draft=false --latest\n          previas=\""),
+        ("gh api --paginate", "gh api"),
     ] {
         let m = muta_desde(&wf, "  publish:", from, to);
         assert!(rel_comprueba_publish(&m).is_err(), "no detecta `{to}`");
@@ -1898,13 +2844,15 @@ fn mutacion_un_script_con_curl_o_sin_suma_rompe_la_guarda() {
     }
 }
 
-// --- Coherencia del repositorio con el feed de versiones (change `migracion-github`, 3.6) -----
+// --- Coherencia del repositorio en los manifiestos (change `migracion-github`, 3.6) ------------
 //
-// `RELEASE_REPO` de `update_check/driver.rs` es el UNICO sitio que nombra el repositorio en el
-// codigo; el `repository` de `Cargo.toml` (lo que ven `cargo` y el `.deb`) y el `homepage` del
-// packager se derivan de el. Un cambio de repo que toque solo uno de los tres lo atrapa esto.
+// El `repository` del `Cargo.toml` raiz (lo que ven `cargo` y el `.deb`) es el UNICO sitio que
+// nombra el repositorio; el `homepage` del packager debe ser ese mismo valor. Desde el change
+// `actualizacion-automatica` el binario ya NO nombra el repositorio (antes lo hacia
+// `RELEASE_REPO` en `update_check/driver.rs`: la regla de enlaces es generica y el feed vive en
+// Pages), asi que la coherencia se comprueba entre los dos manifiestos. Un cambio de repo que
+// toque solo uno de los dos lo atrapa esto.
 
-const DRIVER_RS: &str = "client/src/update_check/driver.rs";
 const GITHUB: &str = "https://github.com/";
 
 /// Valor entre comillas de la primera linea que empieza por `clave = "..."`.
@@ -1917,28 +2865,24 @@ fn valor_de(texto: &str, clave: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `owner/repo` de `pub const RELEASE_REPO: &str = "owner/repo";`.
-fn release_repo(driver: &str) -> Result<String, String> {
-    driver
-        .lines()
-        .find(|l| l.trim_start().starts_with("pub const RELEASE_REPO"))
-        .and_then(|l| l.split('"').nth(1))
-        .map(str::to_string)
-        .ok_or_else(|| "driver.rs no declara `pub const RELEASE_REPO: &str = \"...\"`".to_string())
-}
-
-/// El `repository` del `[workspace.package]` raiz es `https://github.com/` + `RELEASE_REPO`.
-fn repositorio_coherente(cargo_raiz: &str, driver: &str) -> Result<(), String> {
-    let esperado = format!("{GITHUB}{}", release_repo(driver)?);
-    match valor_de(cargo_raiz, "repository") {
-        Some(v) if v == esperado => Ok(()),
-        otro => Err(format!("`repository` de Cargo.toml es {otro:?}; deberia ser {esperado:?}")),
+/// El `repository` del `[workspace.package]` raiz: `https://github.com/<owner>/<repo>`.
+fn repositorio_de_github(cargo_raiz: &str) -> Result<String, String> {
+    let repo = valor_de(cargo_raiz, "repository").ok_or("Cargo.toml no declara `repository`")?;
+    let resto = repo.strip_prefix(GITHUB).ok_or_else(|| {
+        format!("`repository` de Cargo.toml es {repo:?}; deberia ser de {GITHUB}")
+    })?;
+    let segmentos: Vec<&str> = resto.split('/').collect();
+    if segmentos.len() != 2 || segmentos.iter().any(|s| s.is_empty()) {
+        return Err(format!(
+            "`repository` de Cargo.toml debe ser {GITHUB}<owner>/<repo>: {repo:?}"
+        ));
     }
+    Ok(repo)
 }
 
-/// El `homepage` de `[package.metadata.packager]` de `client/Cargo.toml` es esa misma URL.
-fn homepage_coherente(cargo_cliente: &str, driver: &str) -> Result<(), String> {
-    let esperado = format!("{GITHUB}{}", release_repo(driver)?);
+/// El `homepage` de `[package.metadata.packager]` de `client/Cargo.toml` es ese mismo valor.
+fn homepage_coherente(cargo_cliente: &str, cargo_raiz: &str) -> Result<(), String> {
+    let esperado = repositorio_de_github(cargo_raiz)?;
     let seccion = cargo_cliente
         .split("\n[")
         .find(|s| s.starts_with("package.metadata.packager]"))
@@ -1950,45 +2894,48 @@ fn homepage_coherente(cargo_cliente: &str, driver: &str) -> Result<(), String> {
 }
 
 #[test]
-fn el_repository_de_cargo_toml_sale_de_release_repo() {
-    if let Err(e) = repositorio_coherente(&read("Cargo.toml"), &read(DRIVER_RS)) {
+fn el_repository_de_cargo_toml_es_el_de_github() {
+    if let Err(e) = repositorio_de_github(&read("Cargo.toml")) {
         panic!("{e}");
     }
 }
 
 #[test]
-fn el_homepage_del_packager_sale_de_release_repo() {
-    if let Err(e) = homepage_coherente(&read("client/Cargo.toml"), &read(DRIVER_RS)) {
+fn el_homepage_del_packager_es_el_repository() {
+    if let Err(e) = homepage_coherente(&read("client/Cargo.toml"), &read("Cargo.toml")) {
         panic!("{e}");
     }
 }
 
 #[test]
-fn mutacion_cambiar_uno_de_los_tres_sitios_rompe_la_coherencia() {
-    let (raiz, cliente, driver) = (read("Cargo.toml"), read("client/Cargo.toml"), read(DRIVER_RS));
+fn mutacion_cambiar_uno_de_los_dos_sitios_rompe_la_coherencia() {
+    let (raiz, cliente) = (read("Cargo.toml"), read("client/Cargo.toml"));
     // Parten de copias que la guarda ya acepta: si no, la mutacion no probaria nada.
-    repositorio_coherente(&raiz, &driver).unwrap_or_else(|e| panic!("{e}"));
-    homepage_coherente(&cliente, &driver).unwrap_or_else(|e| panic!("{e}"));
-    let repo = release_repo(&driver).unwrap();
-    // 1. otro `repository` (incluido el de GitLab de antes).
-    let gitlab =
-        raiz.replace(&format!("{GITHUB}{repo}"), "https://gitlab.com/recyclators/origami-patterns");
-    assert!(repositorio_coherente(&gitlab, &driver).is_err());
+    homepage_coherente(&cliente, &raiz).unwrap_or_else(|e| panic!("{e}"));
+    let repo = repositorio_de_github(&raiz).unwrap();
+    // 1. otro `repository` (incluido el de GitLab de antes): el `homepage` ya no coincide.
+    let gitlab = raiz.replace(&repo, "https://gitlab.com/recyclators/origami-patterns");
+    assert!(repositorio_de_github(&gitlab).is_err());
+    assert!(homepage_coherente(&cliente, &gitlab).is_err());
     // 2. otro `homepage`.
-    let otro_home = cliente.replace(&format!("{GITHUB}{repo}"), "https://github.com/otro/repo");
-    assert!(homepage_coherente(&otro_home, &driver).is_err());
-    // 3. el repo del codigo cambia y los manifiestos no.
-    let otro_repo = driver.replace(&repo, "otro/repo");
-    assert!(repositorio_coherente(&raiz, &otro_repo).is_err());
+    let otro_home = cliente.replace(&repo, "https://github.com/otro/repo");
+    assert!(homepage_coherente(&otro_home, &raiz).is_err());
+    // 3. el `repository` cambia a otro repo de GitHub y el `homepage` no.
+    let otro_repo = raiz.replace(&repo, "https://github.com/otro/repo");
+    assert!(repositorio_de_github(&otro_repo).is_ok());
     assert!(homepage_coherente(&cliente, &otro_repo).is_err());
-    // 4. falta la clave, o falta la constante.
-    assert!(repositorio_coherente("[workspace.package]\n", &driver).is_err());
-    assert!(homepage_coherente("[package.metadata.packager]\nname = \"x\"\n", &driver).is_err());
-    assert!(repositorio_coherente(&raiz, "const X: u8 = 1;").is_err());
+    // 4. falta la clave, o el `repository` no es `<owner>/<repo>`.
+    assert!(repositorio_de_github("[workspace.package]\n").is_err());
+    assert!(homepage_coherente("[package.metadata.packager]\nname = \"x\"\n", &raiz).is_err());
+    for malo in
+        ["https://github.com/solo-owner", "https://github.com/a/b/c", "https://github.com//b"]
+    {
+        let r = format!("repository = \"{malo}\"\n");
+        assert!(repositorio_de_github(&r).is_err(), "{malo}");
+    }
     // 5. un `homepage` fuera de la seccion del packager no cuenta.
-    let fuera =
-        format!("homepage = \"{GITHUB}{repo}\"\n[package.metadata.packager]\nname = \"x\"\n");
-    assert!(homepage_coherente(&fuera, &driver).is_err());
+    let fuera = format!("homepage = \"{repo}\"\n[package.metadata.packager]\nname = \"x\"\n");
+    assert!(homepage_coherente(&fuera, &raiz).is_err());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2361,4 +3308,204 @@ fn el_lector_de_pushes_une_las_continuaciones_y_ignora_comentarios() {
     let wf = "jobs:\n  a:\n    steps:\n      - run: |\n          # git push comentado\n          git push url \\\n            'a:b' \\\n            'c:d'\n          echo hola\n";
     assert_eq!(mir_pushes(wf), ["git push url 'a:b' 'c:d'"]);
     assert!(mir_pushes("jobs:\n  a:\n    steps:\n      - run: echo\n").is_empty());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Lote 3 de `actualizacion-automatica`: instalacion. Cada guarda se prueba por MUTACION: la
+// mutacion debe cambiar algo (`muta_desde` falla si no aplica) y la guarda debe dejar de pasar.
+// ---------------------------------------------------------------------------------------------
+
+const INSTANCES_RS: &str = "client/src/update_check/instances.rs";
+
+/// El adaptador que ejecuta `tasklist` no abre una ventana de consola y lo llama por su ruta
+/// absoluta de `System32`, no por el `PATH`.
+fn tasklist_sin_ventana_y_absoluto(src: &str) -> Result<(), String> {
+    // Solo codigo de produccion y sin comentarios: nombrarlo en uno no cuenta.
+    let codigo: String = produccion(src)
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join(
+            "
+",
+        );
+    for (pide, motivo) in [
+        (
+            "const CREATE_NO_WINDOW: u32 = 0x0800_0000;",
+            "la constante CREATE_NO_WINDOW (0x0800_0000)",
+        ),
+        (
+            ".creation_flags(CREATE_NO_WINDOW)",
+            "`.creation_flags(CREATE_NO_WINDOW)` en la llamada a tasklist",
+        ),
+        ("Command::new(tasklist_path(", "tasklist por su ruta absoluta (`tasklist_path`)"),
+    ] {
+        if !codigo.contains(pide) {
+            return Err(format!("instances.rs: falta {motivo}"));
+        }
+    }
+    if codigo.contains("Command::new(\"tasklist") {
+        return Err("instances.rs: tasklist se busca en el PATH".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn el_adaptador_de_tasklist_no_abre_ventana_y_usa_ruta_absoluta() {
+    ok_o_panico(tasklist_sin_ventana_y_absoluto(&lf(&read(INSTANCES_RS))));
+}
+
+#[test]
+fn mutacion_tasklist_con_ventana_o_por_el_path_hace_fallar_la_guarda() {
+    let src = lf(&read(INSTANCES_RS));
+    let casos = [
+        (
+            "sin CREATE_NO_WINDOW en la llamada",
+            ".creation_flags(CREATE_NO_WINDOW)",
+            ".creation_flags(0)",
+        ),
+        (
+            "otra constante",
+            "const CREATE_NO_WINDOW: u32 = 0x0800_0000;",
+            "const CREATE_NO_WINDOW: u32 = 0;",
+        ),
+        (
+            "por el PATH",
+            "Command::new(tasklist_path(std::env::var_os(\"SystemRoot\")))",
+            "Command::new(\"tasklist\")",
+        ),
+        (
+            "por el PATH con extension",
+            "Command::new(tasklist_path(",
+            "Command::new(\"tasklist.exe\"); Command::new(tasklist_path(",
+        ),
+    ];
+    for (nombre, from, to) in casos {
+        let mutado = muta_desde(&src, "", from, to);
+        assert_ne!(mutado, src, "{nombre}: la mutacion no cambio nada");
+        assert!(tasklist_sin_ventana_y_absoluto(&mutado).is_err(), "{nombre}");
+    }
+}
+
+/// `VerifiedPackage` y `Proof` solo se construyen en `signature.rs`: si cualquier otro archivo
+/// pudiera escribir `VerifiedPackage { .. }`, `stage` aceptaria bytes que nunca verificaron.
+fn verified_package_solo_en_signature(files: &[(String, String)]) -> Result<(), String> {
+    let mut hay_en_signature = false;
+    for (name, src) in files {
+        // La forma del constructor (campos), no cualquier `Proof {` (p. ej. el cuerpo de un `fn`).
+        let forja = src.contains("VerifiedPackage { bytes") || src.contains("Proof { version");
+        if name == "signature.rs" {
+            hay_en_signature = forja;
+        } else if forja {
+            return Err(format!(
+                "`{name}` construye un `VerifiedPackage`/`Proof`: solo `signature.rs`"
+            ));
+        }
+    }
+    if hay_en_signature {
+        Ok(())
+    } else {
+        Err("`signature.rs` ya no construye `VerifiedPackage`: la guarda no vigila nada"
+            .to_string())
+    }
+}
+
+#[test]
+fn verified_package_solo_se_construye_en_signature_rs() {
+    ok_o_panico(verified_package_solo_en_signature(&archivos_de_update_check()));
+}
+
+#[test]
+fn mutacion_construir_un_paquete_verificado_fuera_de_signature_hace_fallar_la_guarda() {
+    let limpios = archivos_de_update_check();
+    assert!(limpios
+        .iter()
+        .any(|(n, s)| n == "signature.rs" && s.contains("VerifiedPackage { bytes")));
+    for (nombre, forja) in [
+        (
+            "paquete",
+            "\nfn forja() -> VerifiedPackage { VerifiedPackage { bytes: vec![], proof, key } }\n",
+        ),
+        ("prueba", "\nfn forja() { let _ = Proof { version, signature }; }\n"),
+    ] {
+        let mut v = limpios.clone();
+        let i = v.iter().position(|(n, _)| n == "stage.rs").unwrap();
+        v[i].1.push_str(forja);
+        assert!(verified_package_solo_en_signature(&v).is_err(), "{nombre}");
+    }
+}
+
+// --- `main.rs`: la actualizacion se aplica cuando la aplicacion YA no existe (lote 4, 4.9) ----------
+
+const MAIN_RS: &str = "client/src/main.rs";
+
+/// El orden de `main`, en el CODIGO (los comentarios no cuentan):
+///
+/// - ninguna salida abrupta: se saltaria los `drop` (el hilo del almacen, los bloqueos);
+/// - UNA llamada a `.run()`, y `apply_after_exit(` despues, nunca antes: con la aplicacion viva, el
+///   instalador la mataria sin guardar;
+/// - la limpieza del arranque va antes de `.run()`, y despues de la sonda de `from_system`, que crea y
+///   borra el mismo `.part` que la limpieza mira.
+fn main_aplica_tras_run(src: &str) -> Result<(), String> {
+    let codigo: String =
+        src.lines().filter(|l| !l.trim_start().starts_with("//")).flat_map(|l| [l, "\n"]).collect();
+    for salida in ["process::exit", "process::abort"] {
+        if codigo.contains(salida) {
+            return Err(format!("`main.rs` usa `{salida}`"));
+        }
+    }
+    let unica = |needle: &str| match codigo.matches(needle).count() {
+        1 => Ok(codigo.find(needle).unwrap()),
+        n => Err(format!("`main.rs` debe tener una vez `{needle}` y lo tiene {n}")),
+    };
+    let sonda = unica("InstallFacts::from_system(")?;
+    let limpieza = unica("spawn_cleanup(")?;
+    let plugin = unica("UpdateCheckPlugin::new(")?;
+    let run = unica("app.run();")?;
+    let aplica = unica("apply_after_exit(")?;
+    if !(sonda < limpieza && limpieza < run && plugin < run) {
+        return Err("el orden debe ser sonda, limpieza y plugin antes de `app.run()`".to_string());
+    }
+    if aplica < run {
+        return Err("`apply_after_exit` va DESPUES de `app.run()`".to_string());
+    }
+    Ok(())
+}
+
+#[test]
+fn main_aplica_la_actualizacion_despues_de_run_y_sin_salidas_abruptas() {
+    ok_o_panico(main_aplica_tras_run(&read(MAIN_RS)));
+}
+
+#[test]
+fn mutacion_main_que_aplica_antes_o_sale_de_golpe_hace_fallar_la_guarda() {
+    let bueno = read(MAIN_RS);
+    ok_o_panico(main_aplica_tras_run(&bueno));
+    let en_main = |from: &str, to: &str| muta_desde(&bueno, "fn main() {", from, to);
+    for (nombre, malo) in [
+        ("salida abrupta", en_main("app.run();", "app.run(); std::process::exit(0);")),
+        ("aborta", en_main("app.run();", "app.run(); std::process::abort();")),
+        ("aplica antes", en_main("let mut app", "apply_after_exit(); let mut app")),
+        (
+            "aplica SOLO antes",
+            en_main("apply_after_exit(", "otra_cosa(").replacen(
+                "let mut app",
+                "client::update_check::apply::apply_after_exit(); let mut app",
+                1,
+            ),
+        ),
+        ("no aplica", en_main("apply_after_exit(", "no_aplica(")),
+        ("no limpia", en_main("spawn_cleanup(", "no_limpia(")),
+        ("no arranca", en_main("app.run();", "")),
+        (
+            "limpia antes de la sonda",
+            en_main("spawn_cleanup(", "no_limpia(").replacen(
+                "let mut app",
+                "spawn_cleanup(); let mut app",
+                1,
+            ),
+        ),
+    ] {
+        assert!(main_aplica_tras_run(&malo).is_err(), "{nombre}");
+    }
 }
