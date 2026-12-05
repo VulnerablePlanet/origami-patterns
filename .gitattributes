@@ -5,3 +5,7 @@ packaging/keys/*.pub text eol=lf
 # y lo ejecuta `bash` en un contenedor Linux: siempre LF.
 client/src/update_check/testdata/* -text
 client/src/update_check/testdata/generar.sh text eol=lf
+# Scripts que ejecuta `release.yml` en Linux y la clave de host de GitHub: siempre LF (con CRLF, `bash`
+# falla y `ssh` no reconoce la clave).
+packaging/ci/*.sh text eol=lf
+packaging/ci/github_known_hosts text eol=lf
