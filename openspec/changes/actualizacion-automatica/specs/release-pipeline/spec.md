@@ -179,6 +179,43 @@ En `workflow_dispatch`, `sign-rehearsal` MUST firmar con una clave EFÍMERA sin 
 - WHEN corre `check`
 - THEN el job falla y no hay paquete que firmar
 
+`package-windows` MUST crear el instalador NSIS SOLO con herramientas de versión fija, por la misma razón: NSIS (su stub es el código que se ejecuta al abrir el instalador firmado) y los plugins `ApplicationID` y `nsis_tauri_utils` van dentro del instalador, y cargo-packager 0.11.8 baja el primero sin comprobar nada y los otros dos solo por SHA-1, y solo al bajarlos. Antes de `cargo packager`, `packaging/ci/nsis-tools.ps1 prepare` MUST dejar en la caché del packager (la carpeta conocida LocalAppData, la de `dirs::cache_dir()`, NO `%LOCALAPPDATA%`, más `.cargo-packager`) la carpeta `NSIS` montada como la monta el packager con `nsis-3.09.zip`, `NSIS-ApplicationID.zip` y `nsis_tauri_utils.dll`, bajados por `https` de las mismas direcciones de etiqueta fija y con el SHA-256 de cada uno versionado en el script; y la carpeta que resulta MUST tener la suma de árbol versionada (SHA-256 de las líneas `<SHA-256> <ruta>` de sus archivos ordenadas por la ruta). Una carpeta `NSIS` distinta, o con un enlace dentro o en su lugar, MUST sustituirse o desaparecer haciendo fallar el paso; nunca MUST quedar donde el packager la usaría. Después de empaquetar, `nsis-tools.ps1 check` MUST comprobar que en la caché solo está `NSIS` y que sigue teniendo esa suma de árbol: el packager no bajó ni extrajo nada. El script MUST aceptar otra caché (`-Cache`) solo para sus tests. Subir la versión de cargo-packager MUST obligar a revisar el script. [G][CI]
+
+#### Scenario: herramientas de NSIS antes de empaquetar
+- GIVEN `package-windows`
+- WHEN se lee el orden de sus pasos
+- THEN `nsis-tools.ps1 prepare` va antes de `cargo packager`, `check` después y antes de las sumas, ninguno es opcional, y el job no pasa `-Cache` ni toca la carpeta conocida en el registro [G]
+
+#### Scenario: versión fija en Windows
+- GIVEN la tabla de `nsis-tools.ps1`
+- WHEN se leen las direcciones y las sumas
+- THEN cada una es un activo de una Release con etiqueta fija, el archivo de la dirección es el de la tabla, cada una lleva un SHA-256 de 64 dígitos hexadecimales, la carpeta lleva su suma de árbol y ninguna suma se repite [G]
+
+#### Scenario: misma caché que el packager
+- GIVEN el script sin `-Cache`
+- WHEN se pregunta dónde está la caché (`where`), también con otro `%LOCALAPPDATA%`
+- THEN es `dirs::cache_dir()` más `.cargo-packager`, y no se crea nada
+
+#### Scenario: suma incorrecta o descarga fallida en Windows
+- GIVEN un archivo servido con otros bytes, una descarga que falla (también después de escribir todos los bytes) o una carpeta montada con otra suma de árbol
+- WHEN corre `prepare`
+- THEN termina con error nombrando lo que falla y en la caché no queda nada: ni `NSIS` ni la descarga a medias
+
+#### Scenario: carpeta NSIS previa distinta
+- GIVEN una `NSIS` con un archivo cambiado, de más o de menos, uno de solo lectura, o un enlace (dentro o en su lugar, también a una carpeta con los bytes buenos)
+- WHEN corre `prepare`
+- THEN se sustituye por la fijada sin tocar lo que hay al otro lado del enlace o, si no se puede bajar, desaparece y el paso falla
+
+#### Scenario: segunda ejecución en Windows
+- GIVEN la carpeta `NSIS` fijada, preparada antes o dejada por el propio packager
+- WHEN corre `prepare` otra vez
+- THEN no baja nada
+
+#### Scenario: el packager bajó algo por su cuenta
+- GIVEN tras empaquetar, otra entrada en la caché junto a `NSIS` (otra herramienta, `nsis-3.09` a medio renombrar, un oculto) o un archivo de `NSIS` cambiado, de más, de menos o un enlace
+- WHEN corre `check`
+- THEN el job falla y no hay instalador que firmar
+
 ## MODIFIED Requirements
 
 ### Requirement: Release con sumas
