@@ -1,6 +1,8 @@
-# apply-progress: actualizacion-automatica, lotes 1, 2, 3, 4 y 5
+# apply-progress: actualizacion-automatica, lotes 1, 2, 3, 4, 5 y 6
 
-Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15), lote 2 (2.1 a 2.12), lote 3 (3.1 a 3.8) y lote 4 (4.1 a 4.10) hechos y verificados. 4.11 y 4.12 son pruebas manuales del usuario: pendientes.
+Rama `feat/actualizacion-automatica`. Estado: lote 1 (1.1 a 1.15), lote 2 (2.1 a 2.12), lote 3 (3.1 a 3.8) y lote 4 (4.1 a 4.10) hechos y verificados. 4.11 y 4.12 son pruebas manuales del usuario: pendientes. Lote 5 (5.1 a 5.13, con 5.11b y 5.11c) y lote 6 (6.1 a 6.5, documentación) hechos y verificados.
+
+**Decisión del usuario (2026-12-04): la `v0.1.0` sale solo con la actualización automática**, sobre lo que hoy hay en `main`; el resto del trabajo pendiente llegará como actualizaciones. Recogida en el ADR-0016 (decisión 7 de «Decisiones del usuario»).
 
 ## Evidencia TDD, lote 1 (feed y transporte)
 
@@ -153,6 +155,31 @@ Por qué esas: son las últimas etiquetas fijas de cada repositorio. El plugin `
 - NO ejecutado: `cargo packager` real con la carpeta preparada ni el instalador (lo hace el ensayo en GitHub, que lanza el orquestador). Lo que lo sustituye: la suma de árbol coincide con la de la caché que dejó el packager real y se usó para empaquetar en este equipo.
 - Si el runner trajera algo en `%LOCALAPPDATA%\.cargo-packager` (hoy no: es una máquina nueva), `check` fallaría aunque el packager no lo usase: es lo seguro.
 - Nadie avisa de versiones nuevas: revisar al subir cargo-packager (una guarda lo exige). `nsis-3.09` es de 2023 (NSIS va por la 3.11); cambiarla es cambiar el packager o su plantilla, no solo este script.
+
+## Evidencia TDD, lote 6 (documentación)
+| Tarea | Rojo (real) | Verde | Mutaciones |
+|---|---|---|---|
+| 6.1 guardas (`packaging_guards/adr.rs`) | 4 de 4 por aserción: «falta docs/adr/0016-actualizacion-desde-la-app.md: el cambio `actualizacion-automatica` lo exige (6.2)» (3) y `left: Err("la cabecera `Estado` no dice «Superado en parte por [ADR-0016](0016-actualizacion-desde-la-app.md)»") right: Ok(())` | 4/4 | las propias de la guarda (24 fragmentos, correo, clave secreta, 5 formas de romper la marca) + 10 EXTERNAS sobre los archivos reales (marca de 0014 con otro ADR, enlace de 0015 cambiado, «Superado» sin «en parte», sin «Enforce HTTPS», sin la regla `updates`, sin la decisión de `v0.1.0`, ID de la reserva cambiado, título cambiado, correo, y sin el archivo del ADR): todas cazadas |
+| 6.2 ADR-0016 | (cubierto por 6.1) | `el_adr_0016_existe_y_dice_lo_que_no_puede_faltar` | — |
+| 6.3 marca en ADR-0014 y ADR-0015 | (cubierto por 6.1) | `adr_0014_y_adr_0015_se_declaran_superados_en_parte_por_el_0016` | — |
+| 6.4 `migracion-github` 5.3 y 5.4 | n/a (texto de tareas) | `git diff`: dos líneas | — |
+
+Qué hace la guarda: lee el texto, quita los `*` y reduce todo espacio (LF, CRLF y saltos de línea a media frase) a uno, de modo que una marca partida entre dos líneas o en negrita se reconoce. La marca debe estar DENTRO de la cabecera `Estado` y llevar el enlace al archivo del ADR nuevo (un ADR que supera a otro sin que el superado lo diga deja creer vigente lo viejo). Las mutaciones sustituyen TODAS las apariciones del fragmento: con una sola, un fragmento repetido (`AppImage`, `0.8`, `CRLF`) pasaría la mutación sin que la guarda lo viera.
+
+## Compuertas del lote 6
+fmt --check OK; clippy -D warnings OK (normal y con `CARGO_PROFILE_DEV_DEBUG_ASSERTIONS=false`); wasm32 check OK (`-j 2`, target aparte); `cargo test -p client --lib` 1696 ok / 0 fallos / 11 ignorados (Windows); `packaging_guards` 190 (186 + 4). Sin Docker: el lote no toca scripts ni `release.yml`. No se lanzó ningún workflow ni se creó Release, etiqueta ni commit en Pages.
+
+## Desviaciones (lote 6)
+- ADR-0015: la marca incluye también el recuento de cinco jobs del punto 3, que el encargo no listaba (ahora son ocho).
+- «Qué supera» añade una fila del ADR-0014 («Consecuencias»: herramientas del AppImage sin versión ni hash, ya fijadas) que el encargo no nombraba.
+- El procedimiento de dominio propio sigue la redacción de la propuesta («Enforce HTTPS» activo ANTES de dar el dominio por puesto), que es ambigua en el orden con GitHub (la opción solo aparece cuando el dominio ya está configurado y GitHub ha emitido el certificado, hasta 24 h). El ADR añade una comprobación con `curl` de que el 301 va a `https://` y conserva la ruta, y la lista como «volver a medir» antes de configurar nada. No se ha ejecutado: es un paso [U] futuro.
+- El ADR dice que el `\r` de una clave «se habría quedado dentro de la clave»; lo medido es que minisign 0.12 escribe CRLF y que el secreto se subió desde Windows (5.2). Lo que habría pasado sin quitarlo no se midió: no se afirma.
+
+## No confirmado en los documentos
+- Que el ensayo 47461646684 y la 47456096951 sean los únicos del lote (las cifras vienen de 5.11b y 5.12 en `tasks.md`).
+- El nombre exacto de la regla de despliegue de etiquetas de los entornos (`Tag v*`) se toma de 0.3; no se volvió a consultar la API.
+
+Lote 6: docs/adr/{0014-distribucion-de-escritorio,0015-ci-y-releases-en-github}.md; docs/adr/0016-actualizacion-desde-la-app.md; client/src/packaging_guards.rs; client/src/packaging_guards/adr.rs; openspec/changes/migracion-github/tasks.md; tasks.md; apply-progress.md.
 
 ## Desviaciones
 Lote 1:
