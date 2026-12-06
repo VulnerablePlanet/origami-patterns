@@ -96,14 +96,26 @@ fn origin_of(path: &Path) -> String {
 /// Dónde buscaba el autoguardado antiguo: el directorio de trabajo (de donde se
 /// lanzó) y la carpeta del ejecutable.
 pub fn legacy_dirs() -> Vec<PathBuf> {
+    let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf));
+    legacy_dirs_from(std::env::current_dir().ok(), exe_dir, cfg!(debug_assertions))
+}
+
+/// La decision pura de [`legacy_dirs`]. El cwd SOLO cuenta en desarrollo
+/// (`include_cwd`) y va primero: en una release un `origami-autosave.origami`
+/// suelto en el directorio desde donde se lance NO se lee. Sin repetir carpeta.
+pub fn legacy_dirs_from(
+    cwd: Option<PathBuf>,
+    exe_dir: Option<PathBuf>,
+    include_cwd: bool,
+) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
+    if let Some(cwd) = cwd.filter(|_| include_cwd) {
         dirs.push(cwd);
     }
-    if let Some(exe_dir) =
-        std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        dirs.push(exe_dir);
+    if let Some(exe_dir) = exe_dir {
+        if !dirs.contains(&exe_dir) {
+            dirs.push(exe_dir);
+        }
     }
     dirs
 }
@@ -132,6 +144,58 @@ pub fn start_migration_from(world: &mut World, sources: Vec<LegacySource>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- carpetas candidatas (P1) ---------------------------------------------
+
+    fn pb(s: &str) -> PathBuf {
+        PathBuf::from(s)
+    }
+
+    #[test]
+    fn legacy_dirs_from_release_excluye_el_cwd() {
+        let dirs = legacy_dirs_from(Some(pb("/cwd")), Some(pb("/exe")), false);
+        assert_eq!(dirs, vec![pb("/exe")]);
+    }
+
+    #[test]
+    fn legacy_dirs_from_desarrollo_incluye_el_cwd_primero() {
+        let dirs = legacy_dirs_from(Some(pb("/cwd")), Some(pb("/exe")), true);
+        assert_eq!(dirs, vec![pb("/cwd"), pb("/exe")]);
+    }
+
+    #[test]
+    fn legacy_dirs_from_no_duplica_el_cwd_igual_al_ejecutable() {
+        let dirs = legacy_dirs_from(Some(pb("/mismo")), Some(pb("/mismo")), true);
+        assert_eq!(dirs, vec![pb("/mismo")]);
+        // Sin cwd (la web no tiene) o sin ejecutable, solo queda lo que haya.
+        assert_eq!(legacy_dirs_from(None, Some(pb("/exe")), true), vec![pb("/exe")]);
+        assert_eq!(legacy_dirs_from(Some(pb("/cwd")), None, true), vec![pb("/cwd")]);
+        assert!(legacy_dirs_from(Some(pb("/cwd")), None, false).is_empty());
+    }
+
+    /// [G] `legacy_dirs` (la de produccion) delega en la pura con el perfil.
+    fn legacy_dirs_delega_con_el_perfil(src: &str) -> bool {
+        let Some(start) = src.find("pub fn legacy_dirs()") else { return false };
+        let body = &src[start..];
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        body.contains("legacy_dirs_from(") && body.contains("cfg!(debug_assertions)")
+    }
+
+    #[test]
+    fn legacy_dirs_pasa_cfg_debug_assertions_a_la_funcion_pura() {
+        let src = include_str!("legacy_autosave.rs");
+        assert!(legacy_dirs_delega_con_el_perfil(src), "legacy_dirs no delega con el perfil");
+        // Copias mutadas: la guarda debe detectar cada rotura.
+        assert!(!legacy_dirs_delega_con_el_perfil(&src.replace("cfg!(debug_assertions)", "true")));
+        let ini = src.find("pub fn legacy_dirs()").unwrap();
+        let fin = ini + src[ini..].find("\n}").unwrap() + 2;
+        let sin_delegar = format!(
+            "{}pub fn legacy_dirs() -> Vec<PathBuf> {{\n    Vec::new() // cfg!(debug_assertions)\n}}\n{}",
+            &src[..ini],
+            &src[fin..]
+        );
+        assert!(!legacy_dirs_delega_con_el_perfil(&sin_delegar));
+    }
 
     fn escribir(dir: &Path, contenido: &[u8]) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();

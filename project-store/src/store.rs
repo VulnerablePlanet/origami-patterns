@@ -509,6 +509,16 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         }
 
         let bytes = save_project(meta.name.as_str(), document, view).into_bytes();
+        if bytes == current {
+            // Bytes idénticos = nada cambió: ni `.origami`, ni `meta.json`, ni
+            // `revision`/`modified_at` (abrir y cerrar sin tocar no es una edición).
+            // La miniatura sí sigue su política (puede faltar) y se barren los residuos.
+            // Efecto aceptado: un `meta.json` atrasado (`cache_stale`) no se repara
+            // aquí; se repara con el siguiente cambio real.
+            self.write_thumb(id, document, thumb).await;
+            self.sweep_tmp(&Self::dir(id)?).await;
+            return Ok(Saved { fingerprint: current_fp, meta, cache_stale: false });
+        }
         self.vfs.write_atomic(&origami, &bytes).await?;
         let fingerprint = Fingerprint::of(&bytes);
 

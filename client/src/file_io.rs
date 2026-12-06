@@ -843,6 +843,36 @@ pub(crate) const MAX_PRACTICAL_GRID_DIVISIONS: u32 = 64;
 /// Menor cuenta que aun pinta lineas interiores utiles.
 const MIN_PRACTICAL_GRID_DIVISIONS: u32 = 4;
 
+/// La nota que se le dice al usuario cuando la inferencia no encontro una rejilla regular
+/// (texto aprobado, sin jerga: el razonamiento tecnico va al registro).
+///
+/// - `de_escala`: se puso una rejilla de ayuda a la escala del patron. `families` es la
+///   rejilla REAL que vera el editor (tras `ensure_usable_grid`), no un valor fijo.
+/// - sin `de_escala`: solo fallaron las diagonales; los ejes si encajaron.
+fn grid_note_for_user(families: editor_core::document::GridFamilies, de_escala: bool) -> String {
+    const IMAN: &str = "El imán a extremos, cruces y puntos medios funciona igual sin rejilla.";
+    if de_escala {
+        format!(
+            concat!(
+                "Este patrón no encaja en una rejilla regular: sus pliegues no caen en ",
+                "divisiones iguales del papel (es lo normal con ángulos como 22,5° o con ",
+                "diseños de árbol). Hemos puesto una rejilla de ayuda de {}×{} a la escala ",
+                "del patrón; no es la suya, y puedes cambiarla en el panel Rejilla. {}"
+            ),
+            families.vertical, families.horizontal, IMAN
+        )
+    } else {
+        format!(
+            concat!(
+                "Las diagonales de este patrón no encajan en una rejilla regular (es lo ",
+                "normal con ángulos como 22,5°); la rejilla se queda sin diagonales y puedes ",
+                "cambiarla en el panel Rejilla. {}"
+            ),
+            IMAN
+        )
+    }
+}
+
 /// LA MALLA DEL PATRON NO DESAPARECE NUNCA al ENTRAR a un documento cargado (desde el
 /// gestor de proyectos, abrir archivo, pegar, recuperar el autoguardado).
 ///
@@ -1043,39 +1073,25 @@ fn document_from_pattern_localizando(
         // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
         // misma razón son un aviso, no tres.
         if !grid_notes.is_empty() {
-            let mut motivos: Vec<&str> = grid_notes
-                .iter()
-                .map(|editor_core::grid_inference::GridNote::NoGridDetected { reason, .. }| {
-                    reason.as_str()
-                })
-                .collect();
-            motivos.sort_unstable();
-            motivos.dedup();
-            let alcance = if matches!(spec, editor_core::document::GridSpec::Off) {
-                "sin rejilla"
-            } else {
-                "sin rejilla en algún eje"
+            // El razonamiento tecnico (denominadores, tolerancias, ADR) es para quien
+            // depura: va al registro, no a la barra del usuario.
+            for editor_core::grid_inference::GridNote::NoGridDetected { axis, reason } in
+                &grid_notes
+            {
+                info!("rejilla sin inferir ({axis:?}): {reason}");
+            }
+            // Y se dice QUE HACER. Un patron del metodo del arbol (los de Lang) no cae en
+            // ninguna rejilla y nunca va a caer: sin esta linea el usuario concluye que
+            // el editor no le deja dibujar, cuando el panel de Rejilla se la pone de un
+            // clic y el snap de OBJETO no necesita rejilla. El N sale de la rejilla que
+            // vera el editor al adoptar el documento (`adopt_opened` aplica
+            // `ensure_usable_grid`, que puede recortar un eje denso).
+            let aplicada = {
+                let mut copia = doc.clone();
+                ensure_usable_grid(&mut copia);
+                copia.grid_families()
             };
-            // Y se dice QUE HACER. Un patron del metodo del arbol (los de Lang)
-            // no cae en ninguna rejilla y nunca va a caer: sus coordenadas no son
-            // fracciones del papel. Sin esta linea, el usuario lee «sin rejilla»
-            // y concluye que el editor no le deja dibujar, cuando el panel de
-            // Rejilla se la pone de un clic — y el snap que de verdad sirve en un
-            // patron asi es el de OBJETO (extremo, interseccion, punto medio, y
-            // cualquier punto sobre la linea con Ctrl), que no necesita rejilla.
-            let puesta = if de_escala {
-                let f = doc.grid_families();
-                format!(
-                    "; se deja una de {}x{} A LA ESCALA del patrón para poder dibujar (no es su rejilla:                      el patrón no cae en ninguna), ajustable en el panel Rejilla",
-                    f.vertical, f.horizontal
-                )
-            } else {
-                "; puedes poner una a mano en el panel Rejilla".to_string()
-            };
-            avisos.push(format!(
-                "{alcance} ({}){puesta} — y el snap de extremo/intersección/punto medio funciona sin rejilla",
-                motivos.join("; ")
-            ));
+            avisos.push(grid_note_for_user(aplicada, de_escala));
         }
     }
 
@@ -1787,7 +1803,7 @@ mod tests {
         let n = note.expect("y se avisa");
         let bajo = n.to_lowercase();
         assert!(
-            bajo.contains("escala") && bajo.contains("no es su rejilla"),
+            bajo.contains("escala") && bajo.contains("no es la suya"),
             "el aviso dice que es una ayuda de dibujo, no la rejilla del patron: {n}"
         );
     }
@@ -2130,6 +2146,106 @@ mod tests {
             n.contains("sin rejilla"),
             "el límite del ADR-0006 se DICE, no se deja adivinar: {n}"
         );
+    }
+
+    // ---- P3b/P3c: la nota de «sin rejilla» se lee como texto de usuario ----
+
+    const JERGA: [&str; 5] = ["denominador", "tolerancia", "ADR-", "m.c.m.", "  "];
+
+    /// El `.cp` a 22,5° de `ningun_aviso_del_import_se_traga`: ningun pliegue cae en una
+    /// fraccion acotada del papel.
+    fn cp_a_22_5_grados() -> String {
+        let t = (22.5_f64).to_radians().tan();
+        format!("1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\n2 0 0 1 {t}\n")
+    }
+
+    /// La rejilla que VERA el editor al adoptar el documento (la que lleva la nota).
+    fn rejilla_aplicada(doc: &EditorDocument) -> (u32, u32) {
+        let mut copia = doc.clone();
+        ensure_usable_grid(&mut copia);
+        let f = copia.grid_families();
+        (f.vertical, f.horizontal)
+    }
+
+    #[test]
+    fn la_nota_de_sin_rejilla_no_lleva_jerga_ni_espacios_dobles_y_dice_la_rejilla_real() {
+        let (doc, _prefs, note) =
+            parse_incoming(&cp_a_22_5_grados(), IncomingKind::Pattern).expect("importa");
+        let n = note.expect("se avisa");
+        for jerga in JERGA {
+            assert!(!n.contains(jerga), "«{jerga}» en el texto de usuario: {n}");
+        }
+        assert!(n.contains("Este patrón no encaja en una rejilla regular"), "{n}");
+        let (v, h) = rejilla_aplicada(&doc);
+        assert!(n.contains(&format!("rejilla de ayuda de {v}×{h}")), "N = {v}×{h}: {n}");
+        assert!(n.contains("no es la suya"), "{n}");
+    }
+
+    /// Triangulacion: otra escala, otro N; y el N de uno NO es el del otro.
+    #[test]
+    fn otra_escala_otro_n_en_la_nota() {
+        // Siete pliegues verticales cada 1,2517 sobre un papel de 10: la mediana del
+        // espaciado da 8 divisiones y ninguna fraccion acotada los describe.
+        let xs: Vec<f64> = (1..=7).map(|k| 1.2517 * f64::from(k)).collect();
+        let mut vertices = String::from("[0,0],[10,0],[10,10],[0,10]");
+        let mut aristas = String::from("[0,1],[1,2],[2,3],[3,0]");
+        let mut asignacion = String::from(r#""B","B","B","B""#);
+        for (i, x) in xs.iter().enumerate() {
+            vertices.push_str(&format!(",[{x},0],[{x},10]"));
+            aristas.push_str(&format!(",[{},{}]", 4 + 2 * i, 5 + 2 * i));
+            asignacion.push_str(r#","M""#);
+        }
+        let fold_text = format!(
+            r#"{{"vertices_coords":[{vertices}],"edges_vertices":[{aristas}],"edges_assignment":[{asignacion}]}}"#
+        );
+        let (doc_a, _, nota_a) = parse_incoming(&fold_text, IncomingKind::Pattern).unwrap();
+        let (doc_b, _, nota_b) =
+            parse_incoming(&cp_a_22_5_grados(), IncomingKind::Pattern).unwrap();
+        let (nota_a, nota_b) = (nota_a.expect("aviso a"), nota_b.expect("aviso b"));
+        let (a, b) = (rejilla_aplicada(&doc_a), rejilla_aplicada(&doc_b));
+        assert_ne!(a, b, "las dos fixtures deben dar rejillas distintas para triangular");
+        assert!(nota_a.contains(&format!("rejilla de ayuda de {}×{}", a.0, a.1)), "{nota_a}");
+        assert!(nota_b.contains(&format!("rejilla de ayuda de {}×{}", b.0, b.1)), "{nota_b}");
+        assert!(!nota_a.contains(&format!("de {}×{}", b.0, b.1)), "{nota_a}");
+    }
+
+    /// El texto aprobado, palabra por palabra, para N distinto (la funcion es pura).
+    #[test]
+    fn la_nota_de_escala_es_el_texto_aprobado_con_la_rejilla_dada() {
+        let f =
+            |v, h| editor_core::document::GridFamilies { vertical: v, horizontal: h, diag45: 0 };
+        let esperado = |n: &str| {
+            format!(
+                "Este patrón no encaja en una rejilla regular: sus pliegues no caen en divisiones iguales del papel (es lo normal con ángulos como 22,5° o con diseños de árbol). Hemos puesto una rejilla de ayuda de {n} a la escala del patrón; no es la suya, y puedes cambiarla en el panel Rejilla. El imán a extremos, cruces y puntos medios funciona igual sin rejilla."
+            )
+        };
+        assert_eq!(grid_note_for_user(f(16, 16), true), esperado("16×16"));
+        assert_eq!(grid_note_for_user(f(8, 8), true), esperado("8×8"));
+        assert_eq!(grid_note_for_user(f(12, 5), true), esperado("12×5"));
+    }
+
+    /// Solo fallan las diagonales: el texto aprobado por el usuario (2026-12-05), sin N.
+    #[test]
+    fn la_nota_de_solo_diagonales_es_el_texto_aprobado() {
+        let f = editor_core::document::GridFamilies { vertical: 8, horizontal: 8, diag45: 0 };
+        let n = grid_note_for_user(f, false);
+        assert_eq!(
+            n,
+            "Las diagonales de este patrón no encajan en una rejilla regular (es lo normal con ángulos como 22,5°); la rejilla se queda sin diagonales y puedes cambiarla en el panel Rejilla. El imán a extremos, cruces y puntos medios funciona igual sin rejilla."
+        );
+        for jerga in JERGA {
+            assert!(!n.contains(jerga), "«{jerga}»: {n}");
+        }
+    }
+
+    /// Una rejilla que SI se infiere no emite la nota de «sin rejilla».
+    #[test]
+    fn un_patron_con_rejilla_inferida_no_lleva_la_nota_de_sin_rejilla() {
+        let fold_text = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1],[0.25,0],[0.25,1],[0,0.5],[1,0.5]],"edges_vertices":[[0,1],[1,2],[2,3],[3,0],[4,5],[6,7]],"edges_assignment":["B","B","B","B","M","V"]}"#;
+        let (_doc, _prefs, note) = parse_incoming(fold_text, IncomingKind::Pattern).unwrap();
+        let n = note.unwrap_or_default();
+        assert!(!n.contains("rejilla regular"), "{n}");
+        assert!(!n.contains("rejilla de ayuda"), "{n}");
     }
 
     /// GARANTIZA (tarea 5.1, Decisión 1 diferida del diseño): cuando el

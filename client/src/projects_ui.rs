@@ -457,6 +457,9 @@ pub struct ProjectsScreenRes {
     import_requested: bool,
     /// El resumen de la última importación terminada (lo recoge quien no pinta los avisos).
     import_report: Option<String>,
+    /// El resumen de una importación de arranque que acaba abriendo SU proyecto: viaja con la
+    /// apertura (`on_reply`, `Tag::Open`) hasta la barra de estado del editor.
+    report_after_open: Option<(ProjectId, String)>,
     /// Las alertas de los archivos que no se pudieron importar, pendientes del diálogo.
     import_alerts: Vec<crate::import_alert::ImportAlert>,
     /// El proyecto recién creado con «+ Nuevo proyecto», hasta que se entra en él.
@@ -520,6 +523,7 @@ impl Default for ProjectsScreenRes {
             next_batch: 1,
             import_requested: false,
             import_report: None,
+            report_after_open: None,
             import_alerts: Vec::new(),
             just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
@@ -1058,7 +1062,14 @@ impl ProjectsScreenRes {
         }
         // El mismo resumen, para quien no pinta los avisos de la lista (el editor).
         let texts: Vec<&str> = said.iter().map(|(_, text, _)| text.as_str()).collect();
-        self.import_report = (!texts.is_empty()).then(|| texts.join(" "));
+        let report = (!texts.is_empty()).then(|| texts.join(" "));
+        // Si el lote abre SU proyecto, el resumen viaja con la apertura (el editor aun no es
+        // la pantalla activa, y reiniciar la sesion lo borraria): no sale por el canal de
+        // los arrastres. Con varios archivos nada se abre y no se filtra al editor.
+        match (open_it, done.created.first(), report) {
+            (true, Some((id, _)), Some(text)) => self.report_after_open = Some((*id, text)),
+            (_, _, report) => self.import_report = report,
+        }
         for (level, text, open) in said {
             self.push_notice(level, text, open);
         }
@@ -1076,6 +1087,8 @@ impl ProjectsScreenRes {
     }
 
     fn fail(&mut self, summary: &str, error: &StoreError) {
+        // Si no se pudo abrir, el resumen ya esta en los avisos de la lista.
+        self.report_after_open = None;
         self.just_created = None;
         self.flow = Flow::Idle;
         self.push_failure(summary, error);
@@ -1153,10 +1166,19 @@ impl ProjectsScreenRes {
                 self.flow = Flow::Idle;
                 self.entering = true;
                 self.entering_id = writable.then_some(id);
-                let message = (!writable).then(|| {
+                // El aviso de solo lectura va PRIMERO: limita lo que se puede hacer.
+                let read_only = (!writable).then(|| {
                     "Este proyecto está abierto en otra ventana. Estás en modo solo lectura."
                         .to_string()
                 });
+                // El resumen de la importacion de arranque (se consume SIEMPRE; solo vale si
+                // es de este proyecto).
+                let report = self.report_after_open.take().filter(|(rid, _)| *rid == id);
+                let message = match (read_only, report) {
+                    (Some(a), Some((_, b))) => Some(format!("{a} {b}")),
+                    (Some(a), None) => Some(a),
+                    (None, report) => report.map(|(_, b)| b),
+                };
                 return Some(PendingOpen {
                     id,
                     name: opened.meta.name.as_str().to_string(),
