@@ -2001,7 +2001,7 @@ mod leave_tests {
     }
 
     #[test]
-    fn volver_sin_cambios_guarda_igualmente_para_regenerar_la_miniatura() {
+    fn volver_sin_cambios_envia_save_con_miniatura() {
         let mut s = session();
         let doc = EditorDocument::default();
         assert!(!s.is_dirty(&doc, None));

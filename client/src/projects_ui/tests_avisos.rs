@@ -280,3 +280,68 @@ fn una_respuesta_tardia_no_suelta_el_bloqueo_del_proyecto_ya_entregado() {
     assert!(state.on_reply(&vieja, &mut c).is_none());
     assert!(bloqueado(&c, id), "la respuesta vieja NO suelta el bloqueo del proyecto entregado");
 }
+
+// ---- Avisos largos: ajuste de linea, sin desbordar el panel (P3a) ----
+
+/// Ventana de la prueba: la barra de herramientas de la lista necesita ~480 px y, si no
+/// cabe, ENSANCHA el panel entero (egui expande `max_rect`): con 400 px el aviso se
+/// ajustaria a un ancho que no es el de la ventana. A 400 px del PANEL se prueba en
+/// `paint::tests` (`paint_notices` solo).
+const ANCHO_VENTANA: f32 = 600.0;
+
+/// Lo mas a la derecha que llega el texto de los avisos (los que empiezan por `inicio`) y
+/// cuantos textos son.
+fn derecha_de_los_avisos(state: &mut ProjectsScreenRes, ancho: f32, inicio: &str) -> (f32, usize) {
+    fn walk(s: &egui::Shape, inicio: &str, out: &mut Vec<f32>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text().starts_with(inicio) => {
+                out.push(t.visual_bounding_rect().right())
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, inicio, out)),
+            _ => {}
+        }
+    }
+    let ctx = egui::Context::default();
+    let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ancho, 300.0));
+    let mut derechas = Vec::new();
+    for _ in 0..3 {
+        derechas.clear();
+        let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+        let full = ctx.run(input, |ctx| paint_projects(ctx, state, UtcMillis(0)));
+        full.shapes.iter().for_each(|s| walk(&s.shape, inicio, &mut derechas));
+    }
+    (derechas.iter().copied().fold(0.0, f32::max), derechas.len())
+}
+
+fn aviso_de(letras: usize) -> String {
+    let texto = "Aviso largo del import con muchas palabras sueltas ".repeat(letras / 50 + 1);
+    texto.chars().take(letras).collect()
+}
+
+#[test]
+fn un_aviso_largo_se_ajusta_y_no_desborda_el_panel() {
+    let mut state = ProjectsScreenRes::default();
+    state.push_notice(Level::Warning, aviso_de(300), None);
+    let (derecha, textos) = derecha_de_los_avisos(&mut state, ANCHO_VENTANA, "Aviso largo");
+    assert_eq!(textos, 1, "el aviso se pinta una vez");
+    assert!(derecha <= ANCHO_VENTANA, "el aviso llega a {derecha} px de {ANCHO_VENTANA}");
+}
+
+/// Triangulacion: con «Abrir» y «×» al lado el aviso tambien cabe, y uno corto no se parte.
+#[test]
+fn un_aviso_largo_con_boton_abrir_cabe_y_uno_corto_queda_en_una_linea() {
+    let mut state = ProjectsScreenRes::default();
+    state.push_notice(
+        Level::Info,
+        aviso_de(300),
+        Some(ProjectId::parse("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b").unwrap()),
+    );
+    let (derecha, textos) = derecha_de_los_avisos(&mut state, ANCHO_VENTANA, "Aviso largo");
+    assert_eq!(textos, 1);
+    assert!(derecha <= ANCHO_VENTANA, "el aviso llega a {derecha} px de {ANCHO_VENTANA}");
+
+    let mut corto = ProjectsScreenRes::default();
+    corto.push_notice(Level::Info, "Aviso largo breve.", None);
+    let (derecha, _) = derecha_de_los_avisos(&mut corto, ANCHO_VENTANA, "Aviso largo");
+    assert!(derecha < 200.0, "{derecha}");
+}

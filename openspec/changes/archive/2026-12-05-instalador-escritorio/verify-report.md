@@ -199,3 +199,36 @@ Ninguno.
 **LISTO CON AVISOS.** 1314 + 216 tests en verde, fmt/clippy (3 variantes) y wasm limpios, YAML valido, pipeline previo 9/9, todas las reglas duras OK y ningun hallazgo critico. Los avisos son documentales (A2, A5), de cobertura (A3, A4), de TDD ya reconocido (A6) y de verificacion pendiente del CI/usuario (A1). Apto para MR a `staging`; el ensayo 6.5 es la prueba real que falta antes de la primera etiqueta.
 
 skill_resolution: none-applicable
+
+
+---
+
+## 10. Verificación manual con los paquetes oficiales de v0.1.0 (2026-12-05)
+
+El usuario ejecutó las tareas [USUARIO] con los paquetes OFICIALES de la Release `v0.1.0` (bajados con `gh release download`; los tres verifican contra `SHA256SUMS`). Esta sección cierra los pendientes manuales de la sección 8.
+
+| Tarea | Resultado | Resumen |
+|-------|-----------|---------|
+| 9.1 | PARCIAL (`[x]`) | Instalador sin UAC en `%LOCALAPPDATA%\Programs\Origami Patterns`; `.origami` predeterminado, `.cp/.fold/.svg/.pdf` solo en `OpenWithProgids`; sin consola; registro con INFO. El pánico en el registro no se pudo provocar: trasladado. |
+| 9.2 | OK (`[x]`) | Desinstalar quita INSTDIR, `Uninstall`, ProgIDs y `OpenWithProgids`; ningún dato de usuario borrado. Dos hallazgos menores trasladados. |
+| 9.3 | OK (`[x]`) | `.deb` con todas las dependencias resueltas y ventana vista por WSLg; AppImage con solo `fuse3`, registro XDG idempotente, reescritura del `.desktop` al mover, arranque sin red. Límite: doble clic y «Abrir con» de GNOME no probables en WSLg. |
+| 2.7 | OK con un bug (`[x]`) | a, c, d, e, f correctos; (b) el aviso de importación NO se ve (trasladado). Hecho con el `.exe` instalado, no con `cargo run`. |
+| 7.7 | OK (`[x]`) | Puntos 1 y 2: 1 conexión con avisos activos; 0 con `ORIGAMI_NO_UPDATE_CHECK=1`, con la casilla desmarcada y sin red. Punto 3 en la C.4 de `actualizacion-automatica`. |
+| 1.9 | TRASLADADA (`[-]`) | El CI no ejecuta `trunk build`; se añade en la v0.1.1. |
+| 9.4 | TRASLADADA (`[-]`) | Va con 1.9. |
+| 0.2 | TRASLADADA (`[-]`) | Visibilidad `PUBLIC` hecha (2026-12-05); sin evidencia de revisión/rotación de secretos (gitleaks: 0 hallazgos). |
+
+### Hallazgos (todos trasladados a `correcciones-v0-1-1`)
+
+1. La app instalada ejecuta la migración heredada de `origami-autosave.origami` desde el directorio actual (lanzada desde un shell en el repo, importó ese archivo como proyecto y escribió `proyectos/migrated.json`).
+2. Aviso de importación perdido al abrir un `.origami` de fuera de R: `report_to_editor` descarta el resumen si la pantalla no es Editor y los toasts de la lista no se pintan en el editor.
+3. Avisos de la lista de proyectos: no ajustan línea y exponen jerga interna (p. ej. nota de rejilla de `crane.fold`).
+4. Abrir y cerrar un proyecto sin cambios sube `revision` y `modified_at` en `meta.json`.
+5. Desinstalador: `(default)` de `.origami` huérfano; `uninstall.exe /P` no es pasivo.
+6. `trunk build` ausente del CI.
+7. Prueba real del pánico en el registro pendiente.
+8. Revisión/rotación de secretos pendiente ([USUARIO]).
+
+Nota de método: con la app abierta, el tamaño que lista el Explorador sale 0; leer el registro tras cerrar la app.
+
+**Veredicto actualizado**: los pendientes manuales de la sección 8 quedan cerrados o trasladados; sin hallazgos críticos.

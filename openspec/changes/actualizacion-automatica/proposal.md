@@ -1,6 +1,6 @@
 # Propuesta: actualización desde la app con manifiesto firmado en GitHub Pages
 
-Cambio `actualizacion-automatica` · fase `sdd-propose` · 2026-11-29 · rama `feat/actualizacion-automatica` · base: `exploration.md` (mismo directorio; sus §7 «Hosting» y la recomendación 5 quedan OBSOLETAS: la migración a GitHub ya está hecha, ver `openspec/changes/migracion-github/` y ADR-0015).
+Cambio `actualizacion-automatica` · fase `sdd-propose` · 2026-11-29 · rama `feat/actualizacion-automatica` · base: `exploration.md` (mismo directorio; sus §7 «Hosting» y la recomendación 5 quedan OBSOLETAS: la migración a GitHub ya está hecha, ver `openspec/changes/archive/2026-12-05-migracion-github/` y ADR-0015).
 
 Convención: **[V]** verificado en una fuente citada al final; **[M]** medido en este repo o con `curl`/`gh` el 2026-11-29; **[?]** no verificado, se mide en diseño o en aplicación.
 
@@ -162,7 +162,7 @@ Las bases de `update-notice` y `release-pipeline` siguen en cambios SIN archivar
 | `packaging/keys/` (nuevo), quizá `packaging/ci/` | Claves públicas; script de generación del manifiesto |
 | Repo `VulnerablePlanet/VulnerablePlanet.github.io` (nuevo, fuera de este repo) | Sitio de Pages con `.nojekyll` y `updates/origami-patterns/latest.json` |
 | `docs/adr/0016-…` (nuevo); ADR-0014 y ADR-0015 | Una línea «Superado en parte por ADR-0016» en cada uno |
-| `openspec/changes/migracion-github/tasks.md` | 5.3/5.4 dicen «`releases/latest`»; tras este cambio el criterio de 5.4 es «la app lee el manifiesto de Pages» |
+| `openspec/changes/archive/2026-12-05-migracion-github/tasks.md` | 5.3/5.4 dicen «`releases/latest`»; tras este cambio el criterio de 5.4 es «la app lee el manifiesto de Pages» |
 | `engine`, `editor-core`, `formats`, `data`, `persistence`, `ai-service`, `project-store` | Sin cambios previstos (`project-store` solo si hiciera falta un ajuste nuevo; el modelo a petición no lo exige) |
 
 WASM: todo el módulo sigue en `cfg(not(target_arch = "wasm32"))`. El job `client-wasm-build` lo vigila.

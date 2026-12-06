@@ -332,7 +332,8 @@ Var AppStartMenuFolder
 !insertmacro MUI_PAGE_FINISH
 
 ; Uninstaller Pages
-; 1. Confirm uninstall page (sin casilla de borrar datos de usuario)
+; 1. Confirm uninstall page (sin casilla de borrar datos de usuario). En modo pasivo (/P) se salta.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE un.SkipIfPassive
 !insertmacro MUI_UNPAGE_CONFIRM
 
 ; 2. Uninstalling Page
@@ -576,6 +577,10 @@ FunctionEnd
 Function un.onInit
   !insertmacro SetContext
 
+  ${GetOptions} $CMDLINE "/P" $PassiveMode
+  IfErrors +2 0
+    StrCpy $PassiveMode 1
+
   !if "${INSTALLMODE}" == "both"
     !insertmacro MULTIUSER_UNINIT
   !endif
@@ -603,14 +608,22 @@ Section Uninstall
   ; Delete app associations
   {{#each file_associations as |association| ~}}
     {{#each association.extensions as |ext| ~}}
-      ; Solo se devuelve el predeterminado si sigue siendo nuestra clase: si el usuario lo
-      ; cambio, se respeta y solo se borra nuestra clase.
+      ; Solo se devuelve el predeterminado si NO es nuestro: vacio o nuestra clase (tambien en el
+      ; `_backup`, que una reinstalacion envenena) se borra; uno ajeno se restaura. NO se usa la
+      ; macro APP_UNASSOCIATE: restaura el `_backup` sin mirar de quien es.
       ReadRegStr $R7 SHCTX "Software\Classes\.{{ext}}" ""
       ${If} $R7 == "{{or association.name ext}}"
-        !insertmacro APP_UNASSOCIATE "{{ext}}" "{{or association.name ext}}"
-      ${Else}
-        DeleteRegKey SHCTX "Software\Classes\\{{or association.name ext}}"
+        ReadRegStr $R6 SHCTX "Software\Classes\.{{ext}}" "{{or association.name ext}}_backup"
+        ${If} $R6 == ""
+        ${OrIf} $R6 == "{{or association.name ext}}"
+          DeleteRegValue SHCTX "Software\Classes\.{{ext}}" ""
+        ${Else}
+          WriteRegStr SHCTX "Software\Classes\.{{ext}}" "" "$R6"
+        ${EndIf}
+      ${ElseIf} $R7 == ""
+        DeleteRegValue SHCTX "Software\Classes\.{{ext}}" ""
       ${EndIf}
+      DeleteRegKey SHCTX "Software\Classes\\{{or association.name ext}}"
       DeleteRegValue SHCTX "Software\Classes\.{{ext}}" "{{or association.name ext}}_backup"
     {{/each}}
   {{/each}}
@@ -674,6 +687,10 @@ FunctionEnd
 
 Function SkipIfPassive
   ${IfThen} $PassiveMode == 1  ${|} Abort ${|}
+FunctionEnd
+
+Function un.SkipIfPassive
+  ${IfThen} $PassiveMode == 1 ${|} Abort ${|}
 FunctionEnd
 
 Function CreateDesktopShortcut

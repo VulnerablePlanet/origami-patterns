@@ -108,6 +108,56 @@ fn un_archivo_de_arranque_que_crea_un_proyecto_lo_deja_listo_para_abrir() {
 }
 
 #[test]
+fn el_resumen_de_un_archivo_de_arranque_viaja_con_el_proyecto_abierto() {
+    use super::tests::pump;
+    let (mut state, mut c) = con_hilo();
+    state.import_batch(vec![fold("a.fold")], true, &mut c);
+    hasta_terminar(&mut state, &mut c);
+    state.open_after_import_if_ready(&mut c);
+    let open = pump(&mut state, &mut c).expect("se abre");
+    assert!(open.writable);
+    let mensaje = open.message.expect("el resumen llega al editor");
+    assert!(mensaje.contains("Se importó una copia de «a.fold»"), "{mensaje}");
+    // Se entrega UNA vez: ni queda pendiente ni sale por el canal de los arrastres.
+    assert_eq!(state.report_after_open, None);
+    assert_eq!(state.take_import_report(), None);
+}
+
+#[test]
+fn el_aviso_de_solo_lectura_va_primero_y_el_resumen_se_conserva() {
+    use super::tests::pump;
+    use project_store::block_on::block_on;
+    use project_store::Locks;
+    let (mut state, mut c) = con_hilo();
+    state.import_batch(vec![fold("a.fold")], true, &mut c);
+    hasta_terminar(&mut state, &mut c);
+    let id = state.open_after_import.expect("se abre");
+    let otra = c.inline_locks().unwrap().peer("otra ventana");
+    block_on(otra.acquire(id)).unwrap().unwrap();
+    state.open_after_import_if_ready(&mut c);
+    let open = pump(&mut state, &mut c).expect("abre para mirar");
+    assert!(!open.writable);
+    let mensaje = open.message.expect("mensaje");
+    let lectura = mensaje.find("solo lectura").expect("avisa de solo lectura");
+    let resumen = mensaje.find("Se importó una copia de").expect("conserva el resumen");
+    assert!(lectura < resumen, "el aviso de solo lectura va primero: {mensaje}");
+}
+
+#[test]
+fn con_varios_archivos_el_resumen_no_se_filtra_al_proyecto_que_se_abre_a_mano() {
+    use super::tests::pump;
+    let (mut state, mut c) = con_hilo();
+    state.import_batch(vec![fold("a.fold"), fold("b.fold")], true, &mut c);
+    hasta_terminar(&mut state, &mut c);
+    listed(&mut state, &mut c);
+    assert_eq!(state.report_after_open, None, "no se abre ninguno: nadie recibe el resumen");
+    let id = state.cards(UtcMillis(0))[0].id;
+    assert!(state.open_project(id, &mut c));
+    let open = pump(&mut state, &mut c).expect("se abre a mano");
+    assert_eq!(open.message, None, "el resumen de varios se queda en la lista");
+}
+
+#[test]
 fn varios_archivos_de_arranque_se_importan_sin_abrir_ninguno() {
     let (mut state, mut c) = con_hilo();
     state.import_batch(vec![fold("a.fold"), fold("b.fold")], true, &mut c);

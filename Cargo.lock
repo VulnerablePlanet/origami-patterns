@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "ai-service"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "axum",
@@ -1978,7 +1978,7 @@ checksum = "c8d4a3bb8b1e0c1050499d1815f5ab16d04f0959b233085fb31653fbfc9d98f9"
 
 [[package]]
 name = "client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "bevy",
@@ -2342,7 +2342,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "data"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "engine",
  "nalgebra",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "editor-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "data",
  "engine",
@@ -2644,7 +2644,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "approx",
  "faer",
@@ -2882,7 +2882,7 @@ dependencies = [
 
 [[package]]
 name = "figure-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "editor-core",
  "engine",
@@ -2894,7 +2894,7 @@ dependencies = [
 
 [[package]]
 name = "figure-worker"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "figure-protocol",
  "js-sys",
@@ -3045,7 +3045,7 @@ dependencies = [
 
 [[package]]
 name = "formats"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "editor-core",
  "engine",
@@ -4898,7 +4898,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "persistence"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "data",
  "engine",
@@ -5109,7 +5109,7 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "project-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "editor-core",
  "engine",

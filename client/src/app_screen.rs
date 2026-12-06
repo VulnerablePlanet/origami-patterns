@@ -871,6 +871,38 @@ pub(crate) mod tests {
         assert_eq!(miniaturas(&mut app), 2, "al salir");
     }
 
+    /// P4, de extremo a extremo: abrir un proyecto y volver sin tocar nada NO es una
+    /// edicion. El primer ciclo puede escribir la vista (bytes distintos); el segundo,
+    /// con el mismo documento y la misma vista, no mueve `revision` ni `modified_at`.
+    #[test]
+    fn abrir_y_volver_sin_cambios_no_toca_la_revision_ni_la_fecha() {
+        let mut app = app_en_proyectos();
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        let AppScreen::Editor(Some(id)) = screen(&app) else { panic!("{:?}", screen(&app)) };
+        let meta_en_disco = |app: &App| {
+            let c = app.world().non_send_resource::<StoreClientRes>();
+            block_on(c.inline_store().unwrap().open(id)).unwrap().unwrap().meta
+        };
+        let volver = |app: &mut App| {
+            app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+            avanzar(app, 10);
+            assert_eq!(screen(app), AppScreen::Projects);
+        };
+
+        volver(&mut app); // primer ciclo: puede escribir la vista
+        let tras_el_primero = meta_en_disco(&app);
+
+        pedir(&mut app, Intent::Open(id));
+        hasta_el_editor(&mut app);
+        assert_eq!(screen(&app), AppScreen::Editor(Some(id)));
+        volver(&mut app); // segundo ciclo: sin ningun cambio
+        let tras_el_segundo = meta_en_disco(&app);
+
+        assert_eq!(tras_el_segundo.revision, tras_el_primero.revision, "la revision no sube");
+        assert_eq!(tras_el_segundo.modified_at, tras_el_primero.modified_at, "ni la fecha");
+    }
+
     fn nuevo_proyecto(app: &mut App) {
         app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::NewProject);
     }
@@ -1245,6 +1277,59 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         false
+    }
+
+    // ---- P2: el resumen de un archivo de arranque llega a la barra del editor ----
+
+    /// Una app en la lista que arranca con `rutas` como argumentos (escritorio: el
+    /// plugin de argumentos no existe en la web).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn app_con_archivos_de_arranque(rutas: Vec<std::path::PathBuf>, dir: &std::path::Path) -> App {
+        use crate::folder_settings::{FolderEnv, FolderSettingsRes};
+        use crate::launch_args::{LaunchArgsPlugin, LaunchArgsRes};
+        let env = FolderEnv {
+            current_root: dir.join("raiz"),
+            default_dir: None,
+            config_dir: None,
+            install_dir: std::path::PathBuf::new(),
+        };
+        let mut app = con_arrastre(app_en_proyectos());
+        app.insert_resource(FolderSettingsRes::new(env, None))
+            .insert_resource(LaunchArgsRes::new(rutas))
+            .add_plugins(LaunchArgsPlugin);
+        app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn un_archivo_de_arranque_deja_su_resumen_en_la_barra_de_estado_del_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let archivo = dir.path().join("externo.fold");
+        std::fs::write(&archivo, FOLD_SOLTADO).unwrap();
+        let mut app = app_con_archivos_de_arranque(vec![archivo], dir.path());
+        assert!(
+            hasta(&mut app, |a| matches!(screen(a), AppScreen::Editor(_))),
+            "un archivo y un proyecto: se abre solo"
+        );
+        avanzar(&mut app, 5);
+        let estado = app.world().resource::<FileStatusRes>().0.clone().unwrap_or_default();
+        assert!(estado.contains("Se importó una copia de «externo.fold»"), "{estado}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dos_archivos_de_arranque_se_quedan_en_la_lista_sin_filtrar_nada_al_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.fold"), dir.path().join("b.fold"));
+        std::fs::write(&a, FOLD_SOLTADO).unwrap();
+        std::fs::write(&b, FOLD_SOLTADO).unwrap();
+        let mut app = app_con_archivos_de_arranque(vec![a, b], dir.path());
+        assert!(hasta(&mut app, |app| proyectos_en_disco(app) == 2), "se importan los dos");
+        avanzar(&mut app, 5);
+        assert_eq!(screen(&app), AppScreen::Projects, "no se abre ninguno");
+        assert_eq!(app.world().resource::<FileStatusRes>().0, None);
+        let state = app.world().resource::<ProjectsScreenRes>();
+        assert!(state.notices().iter().any(|n| n.text.contains("Se importaron 2")));
     }
 
     #[test]

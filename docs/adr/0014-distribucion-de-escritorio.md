@@ -193,4 +193,4 @@ nueva para lo que resuelve una rotación pura, D3) y **la IA tras una feature de
   la visibilidad es decisión del autor tras revisar el informe de secretos.
 - Verificaciones manuales pendientes (instalar y desinstalar en Windows real, AppImage
   y `.deb` en un Ubuntu 22.04 limpio, primera Release real) se listan en
-  `openspec/changes/instalador-escritorio/apply-progress.md`.
+  `openspec/changes/archive/2026-12-05-instalador-escritorio/apply-progress.md`.
