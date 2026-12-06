@@ -14,6 +14,10 @@ mod adr;
 mod appimage_tools;
 /// El paso que busca el literal de prueba en el ejecutable (`.sh` y `.ps1`).
 mod check_binary;
+/// `.github/dependabot.yml`: solo `github-actions`, mensual, contra `staging`.
+mod dependabot;
+/// El desinstalador de la plantilla NSIS: desasociar sin la macro y modo pasivo.
+mod nsis_desinstalador;
 /// Las herramientas con las que se crea el instalador NSIS, fijadas por suma.
 mod nsis_tools;
 /// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
@@ -1627,8 +1631,9 @@ fn el_lector_de_workflows_separa_claves_de_columna_0_y_jobs_de_dos_espacios() {
 // motivo del fallo sale). Asi cada una se prueba dos veces: contra el `ci.yml` real y contra una
 // COPIA MUTADA de el que debe hacerla fallar. Una guarda que nunca ha fallado no demuestra nada.
 
-/// Los 9 jobs de `ci.yml` (D4 del diseno), en el orden de la antigua `.gitlab-ci.yml`.
-const WF_JOBS_DE_CI: [&str; 9] = [
+/// Los jobs de `ci.yml`: los 9 de la antigua `.gitlab-ci.yml` (D4 del diseno, en su orden) y
+/// `client-trunk-build` (change `correcciones-v0-1-1`, P6). La cifra vive SOLO aqui.
+const WF_JOBS_DE_CI: [&str; 10] = [
     "engine-test",
     "lint-fmt",
     "lint-clippy",
@@ -1638,6 +1643,7 @@ const WF_JOBS_DE_CI: [&str; 9] = [
     "figure-worker-wasm-build",
     "persistence-test",
     "db-migrate",
+    "client-trunk-build",
 ];
 
 /// Comando de la puerta matematica: la que NO compila el cliente.
@@ -1663,7 +1669,7 @@ fn wf_comandos(block: &str) -> Vec<String> {
         .collect()
 }
 
-fn wf_comprueba_nueve_jobs(wf: &str) -> Result<(), String> {
+fn wf_comprueba_jobs_de_ci(wf: &str) -> Result<(), String> {
     let names: Vec<String> = wf_jobs(wf).into_iter().map(|(k, _)| k).collect();
     for want in WF_JOBS_DE_CI {
         if !names.iter().any(|n| n == want) {
@@ -1671,7 +1677,52 @@ fn wf_comprueba_nueve_jobs(wf: &str) -> Result<(), String> {
         }
     }
     if names.len() != WF_JOBS_DE_CI.len() {
-        return Err(format!("`ci.yml` debe tener exactamente 9 jobs, tiene {names:?}"));
+        return Err(format!(
+            "`ci.yml` debe tener exactamente {} jobs, tiene {names:?}",
+            WF_JOBS_DE_CI.len()
+        ));
+    }
+    Ok(())
+}
+
+/// El job que construye la web con `trunk`: independiente, con el binario fijado por SHA256 y con
+/// `dist/` comprobado (spec ci-pipeline «los jobs de CI con los mismos comandos»).
+fn wf_comprueba_trunk(wf: &str) -> Result<(), String> {
+    let job = wf_job(wf, "client-trunk-build")?;
+    if job.lines().any(|l| l.trim_start().starts_with("needs:")) {
+        return Err("`client-trunk-build` no depende de otro job (corre en paralelo)".into());
+    }
+    let cmds = wf_comandos(&job);
+    let hay = |p: &str| cmds.iter().any(|c| c.contains(p));
+    if hay("cargo install") {
+        return Err("trunk se baja precompilado, no con `cargo install`".into());
+    }
+    if !hay("/releases/download/v0.21.14/") {
+        return Err("la URL de trunk debe llevar la version fija `/v0.21.14/`".into());
+    }
+    if !cmds.iter().any(|c| c.contains("sha256sum -c") && !c.contains("||")) {
+        return Err("falta `sha256sum -c` (sin `||`) sobre el binario de trunk".into());
+    }
+    let es_suma = |w: &str| {
+        let w = w.trim_matches('"');
+        w.len() == 64 && w.chars().all(|ch| matches!(ch, '0'..='9' | 'a'..='f'))
+    };
+    if !cmds.iter().any(|c| c.split_whitespace().any(es_suma)) {
+        return Err("falta la suma SHA256 fija (64 hex) de trunk".into());
+    }
+    if !hay("trunk build --release") {
+        return Err("falta `trunk build --release`".into());
+    }
+    for nombre in [
+        "client-*.js",
+        "client-*_bg.wasm",
+        "figure-worker.js",
+        "figure-worker_bg.wasm",
+        "figure-worker_loader.js",
+    ] {
+        if !hay(nombre) {
+            return Err(format!("`dist/` se comprueba sin `{nombre}`"));
+        }
     }
     Ok(())
 }
@@ -1890,8 +1941,13 @@ fn ok_en_ci(r: Result<(), String>) {
 }
 
 #[test]
-fn ci_declara_los_nueve_jobs() {
-    ok_en_ci(wf_comprueba_nueve_jobs(&read(WF_CI)));
+fn ci_declara_los_jobs_de_la_lista() {
+    ok_en_ci(wf_comprueba_jobs_de_ci(&read(WF_CI)));
+}
+
+#[test]
+fn ci_construye_la_web_con_trunk_fijado_y_comprueba_dist() {
+    ok_en_ci(wf_comprueba_trunk(&read(WF_CI)));
 }
 
 #[test]
@@ -1942,11 +1998,37 @@ fn ci_declara_postgres_para_persistencia_y_migraciones() {
 // --- Mutaciones: cada guarda DEBE fallar ante una copia rota del `ci.yml` real ---------------
 
 #[test]
-fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_los_nueve() {
+fn mutacion_un_job_borrado_o_sobrante_rompe_la_guarda_de_la_lista() {
     let wf = read(WF_CI);
-    assert!(wf_comprueba_nueve_jobs(&muta(&wf, "  db-migrate:", "  db-migrar:")).is_err());
+    assert!(wf_comprueba_jobs_de_ci(&muta(&wf, "  db-migrate:", "  db-migrar:")).is_err());
     let con_extra = format!("{wf}  extra:\n    runs-on: ubuntu-24.04\n");
-    assert!(wf_comprueba_nueve_jobs(&con_extra).is_err());
+    assert!(wf_comprueba_jobs_de_ci(&con_extra).is_err());
+    // Sin el job de trunk la lista tampoco coincide.
+    assert!(
+        wf_comprueba_jobs_de_ci(&muta(&wf, "  client-trunk-build:", "  client-trunk:")).is_err()
+    );
+}
+
+#[test]
+fn mutacion_cada_pieza_del_job_de_trunk_rompe_su_guarda() {
+    let wf = read(WF_CI);
+    let suma = "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b";
+    for (from, to) in [
+        ("sha256sum -c -", "echo sin-comprobar"),
+        ("sha256sum -c -", "sha256sum -c - || true"),
+        (suma, "abc"),
+        ("/releases/download/v0.21.14/", "/releases/download/v0.21.13/"),
+        ("trunk build --release --locked", "trunk build --locked"),
+        ("trunk --version", "cargo install trunk"),
+        ("key: client-trunk-build", "key: client-trunk-build\n    needs: engine-test"),
+        ("client-*_bg.wasm", "client-*.wasm"),
+        ("figure-worker_loader.js", "figure-worker_cargador.js"),
+    ] {
+        assert!(
+            wf_comprueba_trunk(&muta(&wf, from, to)).is_err(),
+            "la mutacion `{from}` -> `{to}` debe romper la guarda de trunk"
+        );
+    }
 }
 
 #[test]

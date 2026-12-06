@@ -238,3 +238,40 @@ jobs:
       - run: psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.up.sql
       - run: psql -v ON_ERROR_STOP=1 -f db/seed.sql
       - run: psql -v ON_ERROR_STOP=1 -f db/migrations/0001_init.down.sql
+
+  # La WEB de verdad: `trunk build --release` (lo que sube a produccion), que `cargo build
+  # --target wasm32` no cubre (glue de wasm-bindgen, wasm-opt, el worker de la figura). Independiente
+  # (sin `needs`): corre en paralelo y, si falla, el PR no cumple la comprobacion. trunk va
+  # PRECOMPILADO y fijado por SHA256 (0.21.14 = la version del desarrollo local); wasm-bindgen sale
+  # de `Cargo.lock`. Riesgo aceptado: trunk baja wasm-bindgen y wasm-opt sin verificar su suma.
+  client-trunk-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Liberar disco
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: client-trunk-build
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/staging' || github.event_name == 'workflow_dispatch' }}
+      - name: Instalar trunk 0.21.14 (fijado por SHA256)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/trunk.tar.gz https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
+          echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  /tmp/trunk.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trunk.tar.gz -C /tmp && sudo install -m 0755 /tmp/trunk /usr/local/bin/trunk
+          trunk --version
+      - name: Construir la web
+        working-directory: client
+        run: trunk build --release --locked
+      - name: Comprobar dist/
+        working-directory: client/dist
+        run: |
+          set -euo pipefail
+          test -f index.html
+          js=(client-*.js); wasm=(client-*_bg.wasm)
+          test ${#js[@]} -eq 1 && test -f "${js[0]}" && test ${#wasm[@]} -eq 1 && test -f "${wasm[0]}"
+          for f in figure-worker.js figure-worker_bg.wasm figure-worker_loader.js; do test -f "$f"; done
+          grep -q "${js[0]}" index.html
