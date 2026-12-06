@@ -1247,6 +1247,59 @@ pub(crate) mod tests {
         false
     }
 
+    // ---- P2: el resumen de un archivo de arranque llega a la barra del editor ----
+
+    /// Una app en la lista que arranca con `rutas` como argumentos (escritorio: el
+    /// plugin de argumentos no existe en la web).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn app_con_archivos_de_arranque(rutas: Vec<std::path::PathBuf>, dir: &std::path::Path) -> App {
+        use crate::folder_settings::{FolderEnv, FolderSettingsRes};
+        use crate::launch_args::{LaunchArgsPlugin, LaunchArgsRes};
+        let env = FolderEnv {
+            current_root: dir.join("raiz"),
+            default_dir: None,
+            config_dir: None,
+            install_dir: std::path::PathBuf::new(),
+        };
+        let mut app = con_arrastre(app_en_proyectos());
+        app.insert_resource(FolderSettingsRes::new(env, None))
+            .insert_resource(LaunchArgsRes::new(rutas))
+            .add_plugins(LaunchArgsPlugin);
+        app
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn un_archivo_de_arranque_deja_su_resumen_en_la_barra_de_estado_del_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let archivo = dir.path().join("externo.fold");
+        std::fs::write(&archivo, FOLD_SOLTADO).unwrap();
+        let mut app = app_con_archivos_de_arranque(vec![archivo], dir.path());
+        assert!(
+            hasta(&mut app, |a| matches!(screen(a), AppScreen::Editor(_))),
+            "un archivo y un proyecto: se abre solo"
+        );
+        avanzar(&mut app, 5);
+        let estado = app.world().resource::<FileStatusRes>().0.clone().unwrap_or_default();
+        assert!(estado.contains("Se importó una copia de «externo.fold»"), "{estado}");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dos_archivos_de_arranque_se_quedan_en_la_lista_sin_filtrar_nada_al_editor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.fold"), dir.path().join("b.fold"));
+        std::fs::write(&a, FOLD_SOLTADO).unwrap();
+        std::fs::write(&b, FOLD_SOLTADO).unwrap();
+        let mut app = app_con_archivos_de_arranque(vec![a, b], dir.path());
+        assert!(hasta(&mut app, |app| proyectos_en_disco(app) == 2), "se importan los dos");
+        avanzar(&mut app, 5);
+        assert_eq!(screen(&app), AppScreen::Projects, "no se abre ninguno");
+        assert_eq!(app.world().resource::<FileStatusRes>().0, None);
+        let state = app.world().resource::<ProjectsScreenRes>();
+        assert!(state.notices().iter().any(|n| n.text.contains("Se importaron 2")));
+    }
+
     #[test]
     fn soltar_archivos_en_la_lista_importa_los_buenos_sin_abrirlos_y_avisa_de_los_fallidos() {
         let mut app = con_arrastre(app_en_proyectos());
