@@ -871,6 +871,38 @@ pub(crate) mod tests {
         assert_eq!(miniaturas(&mut app), 2, "al salir");
     }
 
+    /// P4, de extremo a extremo: abrir un proyecto y volver sin tocar nada NO es una
+    /// edicion. El primer ciclo puede escribir la vista (bytes distintos); el segundo,
+    /// con el mismo documento y la misma vista, no mueve `revision` ni `modified_at`.
+    #[test]
+    fn abrir_y_volver_sin_cambios_no_toca_la_revision_ni_la_fecha() {
+        let mut app = app_en_proyectos();
+        pedir(&mut app, Intent::New);
+        hasta_el_editor(&mut app);
+        let AppScreen::Editor(Some(id)) = screen(&app) else { panic!("{:?}", screen(&app)) };
+        let meta_en_disco = |app: &App| {
+            let c = app.world().non_send_resource::<StoreClientRes>();
+            block_on(c.inline_store().unwrap().open(id)).unwrap().unwrap().meta
+        };
+        let volver = |app: &mut App| {
+            app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
+            avanzar(app, 10);
+            assert_eq!(screen(app), AppScreen::Projects);
+        };
+
+        volver(&mut app); // primer ciclo: puede escribir la vista
+        let tras_el_primero = meta_en_disco(&app);
+
+        pedir(&mut app, Intent::Open(id));
+        hasta_el_editor(&mut app);
+        assert_eq!(screen(&app), AppScreen::Editor(Some(id)));
+        volver(&mut app); // segundo ciclo: sin ningun cambio
+        let tras_el_segundo = meta_en_disco(&app);
+
+        assert_eq!(tras_el_segundo.revision, tras_el_primero.revision, "la revision no sube");
+        assert_eq!(tras_el_segundo.modified_at, tras_el_primero.modified_at, "ni la fecha");
+    }
+
     fn nuevo_proyecto(app: &mut App) {
         app.world_mut().resource_mut::<FileActionRes>().0 = Some(FileAction::NewProject);
     }
