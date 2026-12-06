@@ -6,7 +6,7 @@ members = ["engine", "data", "ai-service", "client", "persistence", "editor-core
 # `version` es LA versión del producto: el CI de release exige que la etiqueta
 # `vX.Y.Z` coincida con ella. `publish = false`: nada se sube a crates.io.
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 license = "Apache-2.0"
 authors = ["Sergio Andres Botero Castro <boterocastrosergioandres@gmail.com>"]
 repository = "https://github.com/VulnerablePlanet/origami-patterns"
