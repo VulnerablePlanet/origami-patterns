@@ -20,6 +20,8 @@ mod dependabot;
 mod nsis_desinstalador;
 /// Las herramientas con las que se crea el instalador NSIS, fijadas por suma.
 mod nsis_tools;
+/// `main.rs` instala el gancho de panico tras abrir el registro (P7).
+mod panic_hook;
 /// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
 mod release_update;
 /// Los scripts de `packaging/ci/`, ejecutados de verdad con `bash`.
