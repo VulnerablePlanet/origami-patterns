@@ -43,6 +43,8 @@ contract_tests!(
     missing_thumbnail_never_blocks,
     save_and_open_roundtrip,
     save_and_open_keeps_every_f64_bit,
+    saving_identical_bytes_keeps_revision_and_dates_but_applies_the_thumbnail,
+    a_real_change_still_advances_the_revision,
     save_rejects_missing_and_trashed,
     save_with_a_stale_fingerprint_conflicts,
     the_origami_carries_the_stores_name,

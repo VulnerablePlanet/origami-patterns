@@ -46,6 +46,8 @@ contract_tests!(
     missing_thumbnail_never_blocks,
     save_and_open_roundtrip,
     save_and_open_keeps_every_f64_bit,
+    saving_identical_bytes_keeps_revision_and_dates_but_applies_the_thumbnail,
+    a_real_change_still_advances_the_revision,
     save_rejects_missing_and_trashed,
     save_with_a_stale_fingerprint_conflicts,
     the_origami_carries_the_stores_name,
@@ -542,10 +544,9 @@ fn persisting_skips_a_meta_whose_origami_changed_in_between() {
         // meta.json falla y queda ausente.
         store.vfs().set_now(T0 + 5_000);
         clock.0.set(T0 + 5_000);
-        let abierto = store.open(m.id).await.unwrap();
+        // Documento DISTINTO: con bytes idénticos el guardado ya no escribe nada.
         store.vfs().inject(Op::Write, "meta.json", Fault::Quota, Some(1));
-        let s =
-            store.save(m.id, &abierto.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
+        let s = store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
         assert!(s.cache_stale);
         assert!(store.vfs().peek(&path(m.id, META_FILE)).is_none());
 
