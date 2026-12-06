@@ -162,7 +162,7 @@ pub fn install_kind(facts: &InstallFacts) -> InstallKind;     // Nsis{dir} | App
 | | `packaging/ci/sign.sh`, `publish-feed.sh`, `github_known_hosts` | Nuevos |
 | | `client/src/packaging_guards.rs` | Mod: guardas nuevas y de 5 a 8 jobs |
 | 6 Docs | `docs/adr/0016-actualizacion-desde-la-app.md` | Nuevo |
-| | `docs/adr/0014-*.md`, `0015-*.md`, `openspec/changes/migracion-github/tasks.md` | Mod: «Superado en parte por ADR-0016»; criterio de 5.4 |
+| | `docs/adr/0014-*.md`, `0015-*.md`, `openspec/changes/archive/2026-12-05-migracion-github/tasks.md` | Mod: «Superado en parte por ADR-0016»; criterio de 5.4 |
 
 ## Estrategia de pruebas (TDD estricto, `cargo test -p client update_check`)
 

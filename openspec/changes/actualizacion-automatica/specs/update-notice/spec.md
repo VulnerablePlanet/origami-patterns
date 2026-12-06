@@ -1,6 +1,6 @@
 # Delta for update-notice
 
-> Base: `openspec/changes/instalador-escritorio/specs/update-notice/spec.md` más el delta de `openspec/changes/migracion-github/specs/update-notice/spec.md`, ambos SIN archivar. **Este delta se aplica tras archivar `instalador-escritorio` y `migracion-github`.** Los requisitos no citados (comparación de versiones, ajuste desactivable, el aviso se ve y no caduca solo, solo escritorio) NO cambian. [P] puro, [G] guarda, [M] manual.
+> Base: `openspec/changes/archive/2026-12-05-instalador-escritorio/specs/update-notice/spec.md` más el delta de `openspec/changes/archive/2026-12-05-migracion-github/specs/update-notice/spec.md`, ambos SIN archivar. **Este delta se aplica tras archivar `instalador-escritorio` y `migracion-github`.** Los requisitos no citados (comparación de versiones, ajuste desactivable, el aviso se ve y no caduca solo, solo escritorio) NO cambian. [P] puro, [G] guarda, [M] manual.
 
 ## MODIFIED Requirements
 

@@ -1,6 +1,6 @@
 # Delta for release-pipeline
 
-> Base: `openspec/changes/instalador-escritorio/specs/release-pipeline/spec.md` más el delta de `openspec/changes/migracion-github/specs/release-pipeline/spec.md`, ambos SIN archivar. **Este delta se aplica tras archivar `instalador-escritorio` y `migracion-github`.** Los requisitos no citados (etiqueta igual a versión, paquetes por plataforma, licencias generadas y vigiladas, publicación como borrador y al final) NO cambian. [P] puro, [G] guarda sobre los workflows, [CI] solo en Actions, [M] manual.
+> Base: `openspec/changes/archive/2026-12-05-instalador-escritorio/specs/release-pipeline/spec.md` más el delta de `openspec/changes/archive/2026-12-05-migracion-github/specs/release-pipeline/spec.md`, ambos SIN archivar. **Este delta se aplica tras archivar `instalador-escritorio` y `migracion-github`.** Los requisitos no citados (etiqueta igual a versión, paquetes por plataforma, licencias generadas y vigiladas, publicación como borrador y al final) NO cambian. [P] puro, [G] guarda sobre los workflows, [CI] solo en Actions, [M] manual.
 
 ## ADDED Requirements
 

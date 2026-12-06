@@ -6,6 +6,8 @@
 
 Reunir en un solo cambio los defectos y pendientes que la verificación manual de la v0.1.0 (2026-12-05) dejó fuera de los dos cambios archivados, para corregirlos en la v0.1.1.
 
+> Decisión del usuario (2026-12-05): la v0.1.1 lleva SOLO este cambio (`correcciones-v0-1-1`); la funcionalidad de asignación saldrá como v0.2.0.
+
 ## Alcance
 
 1. La app instalada ejecuta la migración heredada de `origami-autosave.origami` desde el DIRECTORIO ACTUAL (lanzada desde un shell en el repo importó ese archivo como proyecto y escribió `proyectos/migrated.json`). Decidir si la app instalada debe migrar desde el cwd.

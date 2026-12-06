@@ -179,7 +179,7 @@ fmt --check OK; clippy -D warnings OK (normal y con `CARGO_PROFILE_DEV_DEBUG_ASS
 - Que el ensayo 47461646684 y la 47456096951 sean los únicos del lote (las cifras vienen de 5.11b y 5.12 en `tasks.md`).
 - El nombre exacto de la regla de despliegue de etiquetas de los entornos (`Tag v*`) se toma de 0.3; no se volvió a consultar la API.
 
-Lote 6: docs/adr/{0014-distribucion-de-escritorio,0015-ci-y-releases-en-github}.md; docs/adr/0016-actualizacion-desde-la-app.md; client/src/packaging_guards.rs; client/src/packaging_guards/adr.rs; openspec/changes/migracion-github/tasks.md; tasks.md; apply-progress.md.
+Lote 6: docs/adr/{0014-distribucion-de-escritorio,0015-ci-y-releases-en-github}.md; docs/adr/0016-actualizacion-desde-la-app.md; client/src/packaging_guards.rs; client/src/packaging_guards/adr.rs; openspec/changes/archive/2026-12-05-migracion-github/tasks.md; tasks.md; apply-progress.md.
 
 ## Desviaciones
 Lote 1:
