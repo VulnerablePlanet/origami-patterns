@@ -45,7 +45,7 @@ pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: U
 
 fn paint_notices(ui: &mut egui::Ui, state: &ProjectsScreenRes, out: &mut Vec<Intent>) {
     for (i, notice) in state.notices().iter().enumerate() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let color = match notice.level {
                 Level::Info => egui::Color32::LIGHT_GRAY,
                 Level::Warning => WARNING,
@@ -813,6 +813,44 @@ mod tests {
 
     fn contiene(textos: &[String], parte: &str) -> bool {
         textos.iter().any(|t| t.contains(parte))
+    }
+
+    /// Spec «aviso largo con ajuste de línea»: con 400 px disponibles el texto baja de
+    /// línea y NINGUNO de los textos del aviso (ni «Abrir» ni «×») pasa de los 400 px.
+    #[test]
+    fn la_lista_de_avisos_cabe_en_400_px_con_ajuste_de_linea() {
+        fn derechas(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.visual_bounding_rect().right()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| derechas(s, out)),
+                _ => {}
+            }
+        }
+        let mut state = ProjectsScreenRes::default();
+        let largo: String =
+            "Aviso largo con muchas palabras ".repeat(10).chars().take(300).collect();
+        let id = ProjectId::parse("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b").unwrap();
+        state.push_notice(Level::Info, largo, Some(id));
+        let ctx = egui::Context::default();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut textos = Vec::new();
+        for _ in 0..3 {
+            textos.clear();
+            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            let full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+                    paint_notices(ui, &state, &mut Vec::new());
+                });
+            });
+            full.shapes.iter().for_each(|s| derechas(&s.shape, &mut textos));
+        }
+        assert!(textos.iter().any(|(t, _)| t.starts_with("Aviso largo")), "{textos:?}");
+        assert!(textos.iter().any(|(t, _)| t == "Abrir"), "{textos:?}");
+        for (texto, derecha) in &textos {
+            assert!(*derecha <= 400.0, "«{texto}» llega a {derecha} px de 400");
+        }
     }
 
     /// LOW 1 (L19c): «Abierto en otra ventana» no se pega a la fecha (juntos medían
