@@ -46,6 +46,45 @@ Cada incremental de test tardo entre 20 s y ~1 min. No se ejecuto el workspace e
 - El job `client-wasm-build` debe validar P2/P3 (`file_io.rs`, `paint.rs`, `ui.rs`, `legacy_autosave.rs` compilan a wasm32; `LaunchArgsPlugin` solo en tests `#[cfg(not(wasm32))]`).
 - P1: en debug sigue leyendose el cwd; en release (el instalador) ya no (verificable a mano con un `origami-autosave.origami` en el cwd).
 
+## Lote B (almacen: P4), aplicado
+
+Hechas: B.1 a B.7. Commits (SIN push): ff4e46c (project-store), e4a6f77 (cliente: rename + E2E).
+
+| Tarea | Test | RED observado | GREEN | Mutacion |
+|-------|------|---------------|-------|----------|
+| B.1/B.2 | `saving_identical_bytes_keeps_revision_and_dates_but_applies_the_thumbnail` | `bytes iguales: la revisión no sube` (left 2, right 1) | `save` sale antes de escribir si `bytes == current` | n/a |
+| B.1 | `a_real_change_still_advances_the_revision` | verde desde el principio (guarda de la invariante; cubre tambien un cambio solo de vista) | verde | n/a |
+| B.3 | `save_and_open_roundtrip`, `thumbnails_respect_the_size_caps` (4 a 1), `list_never_writes_...`, `persisting_skips_a_meta_whose_origami_changed_in_between` | fallaban al aplicar B.2 (`no pisa el meta.json nuevo`, left 1) por re-guardar el mismo documento | ajustados | n/a |
+| B.5 | rename `volver_sin_cambios_envia_save_con_miniatura` | n/a | pasa | n/a |
+| B.6 | `abrir_y_volver_sin_cambios_no_toca_la_revision_ni_la_fecha` | con el early-return desactivado temporalmente: `la revision no sube` (left 2, right 1) | pasa con el codigo real | la propia desactivacion temporal (`if false && ...`), revertida |
+
+Comandos (CARGO_TARGET_DIR=F:\cargo-target\origami, `--profile ci`): `-p project-store` completo 218+39+43 passed (cada incremental 19 s); `-p client --lib` filtros `project_session` 163, `projects_ui` 217, `project_store` 64, `app_screen` 38.
+
+Desviaciones y hallazgos:
+1. Design/tasks decian que el `revision 4->1` era de `save_and_open_keeps_every_f64_bit`; es de `thumbnails_respect_the_size_caps` (el f64 no cambia: un solo guardado).
+2. DOS tests mas cambiaban de significado (no listados en el diseno): `list_never_writes_and_the_rebuilt_meta_is_persisted_apart` y `persisting_skips_a_meta_whose_origami_changed_in_between` re-guardaban `abierto.file.document` (bytes iguales); ahora guardan `rich_document()` para seguir probando un `save` real.
+3. En el ciclo del E2E no hace falta distinguir el primer ciclo: se compara el 2.o contra lo que dejo el 1.o.
+4. Hueco aceptado documentado en el comentario de `save`: un `meta.json` atrasado (`cache_stale`) no se repara con un guardado idéntico.
+5. OPFS (`web.rs:577`) sigue manual; no se toco.
+
+## Lote D (panico: P7), aplicado
+
+Hechas: D.1 a D.4. Commits (SIN push): 45827cc (proceso hijo), b4799fe (guarda de main.rs).
+
+| Tarea | Test | RED observado | GREEN | Mutacion |
+|-------|------|---------------|-------|----------|
+| D.1 | `el_hook_escribe_el_panico_y_encadena_el_previo` (+ `hijo_que_entra_en_panico`, `#[ignore]`) | verde a la primera (0.73 s), como preveia el diseno | pasa | D.2 |
+| D.2 | (mismo) | forzado por mutacion: `w.write_all` comentado en `logging.rs` -> FALLA en `mensaje en el registro` (panic_log.rs:56) | restaurado, pasa | la propia |
+| D.3 | `main_instala_el_hook_tras_abrir_el_registro` + `mutacion_el_hook_fuera_de_orden_o_ausente_rompe_la_guarda` | RED real contra un `main.rs` temporal sin el hook: `tras abrir el registro debe ir client::logging::install_panic_hook();` | pasa con el `main.rs` real | 6 copias: quitado, antes del registro, fuera del `if`, `.is_err()`, rama distinta, doble |
+
+Comandos: `cargo test -p client --profile ci --test panic_log` (1 passed, 1 ignored, 26 s compilando); `--lib packaging_guards` 200 passed.
+
+Decisiones: el hijo es el propio ejecutable de tests (sin ventana, sin bandera de produccion nueva); `LogDirs{state_dir: Some(tmp)}` fuerza la ruta en todas las plataformas; se busca el `.log` recursivamente (cuelga de `Origami Patterns/logs`); el hijo lleva `RUST_BACKTRACE=0` porque la traza sale de `force_capture`; el stderr se lee con `output()` (sin hilos ni `sleep`). La guarda de main.rs vive en un submodulo `packaging_guards/panic_hook.rs` (convencion de C).
+
+## Cierre B+D
+
+`cargo fmt --all -- --check` limpio; `cargo clippy -p client --profile ci --all-targets -- -D warnings` limpio; `cargo clippy -p project-store --profile ci --all-targets -- -D warnings` limpio. WASM sin compilar local (P4 es logica pura sobre `Vfs`; lo valida `client-wasm-build`). Tras el rustfmt de project-store se hizo `--amend` del commit ff4e46c (aun sin push).
+
 ## Lote C (empaquetado y CI: P5, P6, P9), aplicado (lote previo, intacto)
 
 Hechas: C.1, C.2, C.3, C.4, C.5, C.7, C.8. Pendiente por diseno: C.6 (REMOVED/ADDED de `ci-pipeline`, se aplica al archivar, no es codigo).
