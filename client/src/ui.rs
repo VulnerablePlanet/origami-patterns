@@ -699,7 +699,9 @@ fn status_bar(
             ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
             if let Some(msg) = &file_status.0 {
                 ui.separator();
-                ui.label(msg);
+                // Un resumen largo se recorta al ancho que queda (no desborda la ventana) y
+                // el texto completo sale al pasar el raton.
+                ui.add(egui::Label::new(msg.as_str()).truncate()).on_hover_text(msg.as_str());
             }
             if editor_mode.0 {
                 // Lectura en vivo del cursor (6.4): la regla más útil.
@@ -969,5 +971,104 @@ mod feedback_note_tests {
         ] {
             assert!(file_entry_enabled(viva, false), "{viva:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod status_bar_tests {
+    use super::*;
+    use crate::file_io::FileStatusRes;
+
+    const ANCHO: f32 = 400.0;
+    const INICIO: &str = "Se importó una copia de";
+
+    fn largo() -> String {
+        format!("{INICIO} «largo.fold» en tu carpeta de proyectos. {}", "palabra ".repeat(40))
+    }
+
+    /// Textos pintados que empiezan por el resumen: (posicion, derecha visual, texto).
+    fn mensajes(shapes: &[egui::epaint::ClippedShape]) -> Vec<(egui::Pos2, f32)> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<(egui::Pos2, f32)>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().starts_with(INICIO) => {
+                    out.push((t.pos, t.visual_bounding_rect().right()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    /// Un fotograma de la barra de estado del editor con `texto` en una ventana de 400 px.
+    fn fotograma(
+        ctx: &egui::Context,
+        texto: &str,
+        t: f64,
+        eventos: Vec<egui::Event>,
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ANCHO, 300.0));
+        let input = egui::RawInput {
+            screen_rect: Some(pantalla),
+            time: Some(t),
+            events: eventos,
+            ..Default::default()
+        };
+        let estado = FileStatusRes(Some(texto.to_string()));
+        ctx.run(input, |ctx| {
+            status_bar(
+                ctx,
+                &InferenceStateRes::default(),
+                &EditorFeedbackRes::default(),
+                &EditorModeRes(true),
+                &EditorPenRes(SegmentAssignment::Mountain),
+                &EditorCursorRes(None),
+                &estado,
+            );
+        })
+        .shapes
+    }
+
+    fn reposo(ctx: &egui::Context, texto: &str) -> Vec<egui::epaint::ClippedShape> {
+        let mut shapes = Vec::new();
+        for i in 0..3 {
+            shapes = fotograma(ctx, texto, f64::from(i) * 0.05, vec![]);
+        }
+        shapes
+    }
+
+    /// Spec «un resumen largo no se corta sin remedio»: recortado dentro del ancho.
+    #[test]
+    fn a_long_import_summary_is_truncated_inside_the_window() {
+        let ctx = egui::Context::default();
+        let msgs = mensajes(&reposo(&ctx, &largo()));
+        assert_eq!(msgs.len(), 1, "el resumen se pinta una vez");
+        assert!(msgs[0].1 <= ANCHO + 0.5, "el resumen llega a {} px de {ANCHO}", msgs[0].1);
+    }
+
+    /// Triangulacion: uno corto cabe entero (no se recorta de mas).
+    #[test]
+    fn a_short_summary_is_not_cut() {
+        let ctx = egui::Context::default();
+        let corto = format!("{INICIO} «a.fold».");
+        let msgs = mensajes(&reposo(&ctx, &corto));
+        assert_eq!(msgs.len(), 1);
+        assert!(msgs[0].1 < ANCHO, "{}", msgs[0].1);
+    }
+
+    /// Spec: el texto COMPLETO aparece al pasar el raton (un segundo texto: el tooltip).
+    #[test]
+    fn hovering_the_truncated_summary_shows_the_whole_text() {
+        let ctx = egui::Context::default();
+        let texto = largo();
+        let pos = mensajes(&reposo(&ctx, &texto))[0].0 + egui::vec2(8.0, 4.0);
+        let mut shapes = fotograma(&ctx, &texto, 0.2, vec![egui::Event::PointerMoved(pos)]);
+        for t in [0.5, 0.9, 1.2, 1.5] {
+            shapes = fotograma(&ctx, &texto, t, vec![]);
+        }
+        // En reposo hay UNO (otro test); con el raton encima aparece el tooltip con el texto.
+        assert!(mensajes(&shapes).len() >= 2, "falta el tooltip con el texto entero");
     }
 }
