@@ -237,7 +237,7 @@ Tradeoffs principales:
 - Enlaces permanentes de Releases de GitLab: <https://docs.gitlab.com/user/project/releases/release_fields/>
 - GitHub: <https://docs.github.com/en/billing/concepts/product-billing/github-actions>, <https://docs.github.com/en/repositories/releasing-projects-on-github/linking-to-releases>; imágenes de runners: <https://github.blog/changelog/2026-05-14-github-actions-upcoming-image-migrations>
 - Artifact Signing: <https://learn.microsoft.com/en-us/azure/artifact-signing/quickstart>, <https://learn.microsoft.com/en-us/azure/artifact-signing/faq>, <https://azure.microsoft.com/pricing/details/artifact-signing/>
-- Repo (medido): `client/src/update_check/*.rs`, `client/Cargo.toml`, `packaging/nsis/installer.nsi`, `.gitlab-ci.yml`, `docs/adr/0014-distribucion-de-escritorio.md`, `openspec/changes/instalador-escritorio/specs/{update-notice,release-pipeline}/spec.md`, `cargo tree -p client -e normal` (sin compilar).
+- Repo (medido): `client/src/update_check/*.rs`, `client/Cargo.toml`, `packaging/nsis/installer.nsi`, `.gitlab-ci.yml`, `docs/adr/0014-distribucion-de-escritorio.md`, `openspec/changes/archive/2026-12-05-instalador-escritorio/specs/{update-notice,release-pipeline}/spec.md`, `cargo tree -p client -e normal` (sin compilar).
 
 ## Listo para propuesta
 
