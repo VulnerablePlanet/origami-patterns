@@ -33,18 +33,19 @@ Texto aprobado para P3: «Este patrón no encaja en una rejilla regular: sus pli
 
 ## Capacidades
 
+> Decisión del usuario (2026-12-05): NO se crean `legacy-autosave-migration`, `project-save-idempotence` ni `import-notices`; sus requisitos se reparten como sigue.
+
 ### Nuevas
-- `legacy-autosave-migration` (P1): de qué carpetas migra el autoguardado heredado según el perfil de compilación.
-- `project-save-idempotence` (P4): guardar el mismo contenido no altera `revision`/`modified_at` y sí aplica la miniatura; contrato común de los almacenes std y web.
-- `import-notices` (P3): avisos de importación legibles (ajuste de línea, sin jerga interna, rejilla real en el texto).
+- `project-store` (P1, P4): spec completa del dominio del almacén de proyectos. P1: la migración del autoguardado heredado `origami-autosave.origami` busca en el cwd SOLO en desarrollo; en release, solo rutas conocidas. P4: guardar bytes idénticos no sube `revision` ni `modified_at`, pero sí aplica la política de miniatura (contrato común std y web).
 
 ### Modificadas
-- `desktop-launch` (P2): «archivo fuera de la carpeta» concreta el aviso: el resumen (con notas) llega a la barra de estado del editor; con varios archivos no se filtra al editor.
-- `desktop-packaging` (P5): «desinstalación que no toca datos» añade quitar el `(default)` propio o vacío; requisito NUEVO de desinstalación pasiva con `/P`.
-- `ci-pipeline` (P6, P9): «los 9 jobs» pasa a 10 con el job de `trunk build`; requisito NUEVO de Dependabot para `github-actions`.
-- `desktop-logging` (P7): «hook de pánico» pasa de [P/M] a prueba de integración + guarda de cableado en `main.rs`.
+- `pattern-import` (P3): los avisos de importación se ven completos con ajuste de línea; la nota de «sin rejilla» usa el texto aprobado, sin jerga ni dobles espacios, con el N×N de la rejilla REAL puesta. Se añade como requisitos ADDED (la spec base no cambia).
+- `desktop-launch` (P2): «archivo fuera de la carpeta» concreta el aviso: el resumen (con notas) llega a la barra de estado del editor; con varios archivos no se abre ninguno y el resumen va a la lista.
+- `desktop-packaging` (P5): «desinstalación que no toca datos» añade quitar el `(default)` propio o vacío de `.origami`; requisito NUEVO de desinstalación pasiva con `/P`.
+- `ci-pipeline` (P6, P9): «los 9 jobs» pasa a «los 10 jobs» con el job de `trunk build --release` (trunk fijado por SHA256, comprueba artefactos de `dist/`); requisito NUEVO de Dependabot mensual y agrupado solo para `github-actions`.
+- `desktop-logging` (P7): «hook de pánico» pasa de [P/M] a test de integración en proceso propio + guarda de cableado en `main.rs`.
 
-Sin delta: `grid-inference`, `pattern-import`, `paper-inference`, `release-pipeline`, `update-notice`.
+Sin delta: `grid-inference` (el texto técnico de `editor-core` se conserva), `paper-inference`, `release-pipeline`, `update-notice`.
 
 ## Enfoque
 
