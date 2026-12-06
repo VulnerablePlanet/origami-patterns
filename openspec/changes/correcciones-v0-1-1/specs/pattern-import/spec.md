@@ -35,6 +35,11 @@ Cuando la inferencia no encuentra una rejilla regular, la nota MUST decir exacta
 - WHEN se compone la nota
 - THEN contiene «8×8» y no «16×16»
 
+#### Scenario: solo fallan las diagonales
+- GIVEN un patrón cuyos ejes encajan en una rejilla pero cuyas diagonales no (no se pone rejilla de ayuda a escala)
+- WHEN se compone la nota
+- THEN dice exactamente «Las diagonales de este patrón no encajan en una rejilla regular (es lo normal con ángulos como 22,5°); la rejilla se queda sin diagonales y puedes cambiarla en el panel Rejilla. El imán a extremos, cruces y puntos medios funciona igual sin rejilla.» (texto aprobado por el usuario el 2026-12-05) [P]
+
 #### Scenario: patrón con rejilla inferida
 - GIVEN un patrón cuya rejilla se infiere con éxito
 - WHEN se importa

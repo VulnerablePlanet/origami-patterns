@@ -27,6 +27,11 @@ Un `.origami` fuera de la raíz, o cualquier `.cp/.fold/.svg/.pdf`, MUST importa
 - WHEN el arranque completo llega a `AppScreen::Editor`
 - THEN la barra de estado del editor contiene «Se importó una copia de «…»» y su nota de rejilla
 
+#### Scenario: un resumen largo no se corta sin remedio en la barra
+- GIVEN un resumen de importación más ancho que la barra de estado del editor
+- WHEN se pinta la barra
+- THEN el texto se muestra recortado dentro del ancho disponible (sin desbordar la ventana) y el texto COMPLETO aparece al pasar el ratón por encima (decisión del usuario del 2026-12-05) [P]
+
 #### Scenario: con varios archivos nada se filtra al editor
 - GIVEN dos archivos externos en el mismo arranque
 - WHEN termina la importación

@@ -211,8 +211,11 @@ updates:
 - P4: el hueco de `cache_stale` descrito arriba.
 - P2+P3: la barra de estado del editor (`ui.rs:697`) también usa `ui.horizontal`, así que el resumen largo saldrá cortado ahí (ver la pregunta 2).
 
-## Preguntas abiertas para el usuario
+## Decisiones del usuario (2026-12-05)
 
-1. P3, caso sin `de_escala` (solo fallan las diagonales). ¿Vale este texto? «Las diagonales de este patrón no encajan en una rejilla regular (es lo normal con ángulos como 22,5°); la rejilla se queda sin diagonales y puedes cambiarla en el panel Rejilla. El imán a extremos, cruces y puntos medios funciona igual sin rejilla.»
-2. P2: la barra de estado del editor corta el texto largo. ¿Lo dejamos así? ¿O usamos `Label::truncate()` con el texto completo al pasar el ratón (verificado en `label.rs:71`), con el mensaje al final de la barra? Esto amplía el alcance.
-3. P9: ¿`target-branch: "staging"` o la rama por defecto?
+Resueltas las preguntas abiertas del diseño (todas según la recomendación):
+
+1. P3, caso sin `de_escala` (solo fallan las diagonales): APROBADO el texto «Las diagonales de este patrón no encajan en una rejilla regular (es lo normal con ángulos como 22,5°); la rejilla se queda sin diagonales y puedes cambiarla en el panel Rejilla. El imán a extremos, cruces y puntos medios funciona igual sin rejilla.» (escenario en `specs/pattern-import`).
+2. P2: ENTRA en el alcance, en pequeño: la barra de estado del editor (`ui.rs:697`, hoy `ui.horizontal`) muestra el mensaje con `Label::truncate()` (texto recortado al ancho disponible) y el texto completo al pasar el ratón (verificado en `label.rs:71`). Test en ROJO con ancho fijo, como el de P3. Motivo: arreglar que el aviso llegue al editor para que salga cortado reproduciría allí el fallo de la lista.
+3. P9: `target-branch: "staging"` (respeta el flujo rama → `staging` → `main`).
+4. `ci-pipeline`: el requisito «los 9 jobs con los mismos comandos» se sustituye por REMOVED + ADDED «los jobs de CI con los mismos comandos» (sin número en el nombre; la cifra vive solo en `WF_JOBS_DE_CI`). REMOVED autorizado por el usuario.
