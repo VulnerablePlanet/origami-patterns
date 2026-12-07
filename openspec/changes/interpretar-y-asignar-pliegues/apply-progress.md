@@ -449,3 +449,84 @@ Decisión del usuario («comprobar siempre»). Antes, sin ningún pliegue libre 
 | `engine/src/mv_assign.rs` | `new_checking` + `build` (nuevo `pub(crate)`, `new` igual) |
 | `engine/src/assignment/job.rs` | sin atajo; `layers_checked` fuera |
 | `engine/tests/interpret_assign_test.rs` | 3 tests nuevos, 1 reescrito |
+
+## Lote 2 — 2.6: el nogood NO es sólido tal como sale hoy — PARADA N (2026-12-07)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion` (HEAD `e8e7690`). **Nada commiteado**: el código de la 2.6 queda en el árbol de trabajo a la espera de la decisión del usuario (la orden era PARAR ante un nogood no sólido, sin debilitarlo en silencio). La 2.7 no se empezó.
+
+### Lo hecho (sin commitear)
+- `engine/src/assignment/job.rs`: refactor sin cambio de comportamiento: `start_global` → `global_input(cp, domains, model) -> GlobalInput{cp, free, unfolded}` + `GlobalInput::job(params)` (`new` / `new_checking`), `pub(crate)`, para que la fuerza bruta use EXACTAMENTE el CP' del job. Los 9 tests de `interpret_assign_test` siguen en verde.
+- `engine/src/assignment/nogood.rs` (nuevo, `pub(crate)`): `nogood_creases(convex, n_input, conflict)` = `E` del diseño (pliegues de la entrada que bordean una cara del conflicto + los que cruza el camino dual más corto que las une: árbol greedy por BFS multi-origen, determinista) y `nogood_clause(e, domains, model, parity) -> Vec<NogoodLit>` (solo los `Optional` de `E`, y la `P` si `E` toca un contorno; vacía = ninguna alternativa local).
+- Test `nogood_es_solido_fuerza_bruta`: enumera TODAS las elecciones (plegado/sin plegar de cada bisagra × `P`) y las juzga con el oráculo global (las capas sobre CP'). Tiras de 4-5 paneles con los cinco papeles {V real, M real, bisagra, contorno 0, contorno 1} en todas las combinaciones; rejillas 3×3 (paneles iguales de control y 2-1-2) con bisagras en una o dos rectas, todas las M/V de las fijas, con y sin contornos. **4456 instancias, 77 168 elecciones, 2060 conflictos, 1656 pares (nogood, resuelta), 584 nogoods que podan; 1,75 s. PASA**, pero NO cubre el contraejemplo de abajo.
+- Test `nogood_contraejemplo_minimo_traza_incompleta`: **RED** (falla hoy, a propósito: documenta la parada).
+
+### Evidencia TDD
+- RED (razón correcta): con `nogood_creases` en esbozo (`E` vacío) la fuerza bruta cae en «tira [2,1,2,1] #3: el nogood [] … excluye (P true), que el global RESUELVE».
+- GREEN: `E` del diseño → la fuerza bruta pasa.
+- Mutación M1 (quitar el camino dual): SOBREVIVE en la batería fija (sus conflictos tienen las caras contiguas). Al buscar un caso que lo cace (tiras al azar de 5-7 paneles) apareció el contraejemplo… que TAMBIÉN tumba el código sin mutar. Ahí se paró. Resto de mutantes no corridos (no tiene sentido mutar algo que no es sólido).
+
+### Contraejemplo mínimo (enumeración exhaustiva de tiras de 3-6 paneles, largos 1-3, 1-3 bisagras)
+3, 4 y 5 paneles: 0 contraejemplos (15 552 instancias con 5 paneles). 6 paneles: 20 de 145 800. El más pequeño: **tira de paneles 1,1,1,1,1,2; bisagra en x=1; valles reales en x=2,3,4,5**.
+- Bisagra sin plegar: paneles 2,1,1,1,2 con V,V,V,V. No pliega (comprobado a mano con la reducción 1D de crimps y pliegues de extremo: ningún extremo cabe y no hay pares M/V opuestos). Las capas: `Unsatisfiable`, correcto.
+- Bisagra plegada: paneles 1,1,1,1,1,2, cinco pliegues de extremo seguidos. Pliega. Las capas: `Assigned`, correcto.
+- `conflict_faces` del primer caso NO contiene las caras 0 ni 1, así que `E` no contiene la bisagra y **el nogood sale VACÍO**: el bucle de la 2.7 devolvería un `Unsatisfiable` FALSO. Es exactamente el escenario de la spec «nogood necesario».
+- Otro caso (7 paneles, del muestreo): paneles 3,1,1,3,3,2,2; H,H,M,V,V,H; conflicto `TacoTaco [3,2,5,4]` con `conflict_faces [2..6]`; la subtira 2..6 sola (1,3,3,4 con M,V,V) SÍ pliega. Luego la cadena NO es una prueba completa: le faltan caras.
+
+### Causa (medida, no arreglada)
+El argumento [S] de D5 es correcto si `conflict_faces` es una explicación COMPLETA del conflicto. No lo es: `flat_layers::solver::Initial::process` propaga por NIVELES con `pending` (lo forzado en el nivel no pasa a `ba` hasta el final del nivel) y, cuando dos restricciones fuerzan valores opuestos a la misma variable dentro del nivel, `error_faces(ty, faces, &self.ba, &self.bp)` arranca de esa variable, ve `ba[j] == 0` y hace `continue`: **no sigue `bp[j]`**, la otra rama de la cadena se pierde (Flat-Folder escribe en `BA` al momento y no tiene este hueco).
+Experimento (aplicado y REVERTIDO, `solver.rs` sin cambios): seguir también `bp[j]` cuando es `Parent::From` aunque `ba[j] == 0` (2 líneas). Con él, el contraejemplo incluye la cara 1 y la bisagra entra en `E`; **0 contraejemplos** en las 145 800 tiras exhaustivas de 6 paneles (583 200 elecciones, 93 404 conflictos), en 39 695 tiras al azar de 5-7 paneles (163 949 elecciones, 29 317 conflictos, 11 de componente) y en la batería del test. No llegó a comprobarse si rompe algún test de `flat_layers` (esa corrida se interrumpió).
+
+### Opciones para el usuario
+- (a) **Arreglar la traza de `error_faces`** (2 líneas en `flat_layers/solver.rs`, desviación documentada como la nº 8 de la 2.0) y mantener `E` del diseño. Es el único que conserva nogoods podadores; la fuerza bruta (con el contraejemplo dentro) es su red. Riesgo: cambia `conflict_faces` (más caras) para todo el que lo lea (informes, marcas 2D); hay que correr `flat_layers` entero.
+- (b) **Respaldo del diseño**: `E` = pliegues de la COMPONENTE (o todos los opcionales). Sólido sin tocar el solver, pero apenas poda: en la práctica, enumerar las elecciones a ciegas hasta `MAX_ROUNDS`.
+- (c) (a) + red de seguridad en el bucle: antes de declarar `Unsatisfiable` por cláusula vacía, una última vuelta con el nogood de componente. Más coste, más prudente.
+- Recomendación: (a), con el test del contraejemplo y la batería exhaustiva de 6 paneles reducida a lo que quepa en segundos.
+
+### Riesgos
+- Los conflictos de COMPONENTE (búsqueda) no salen en las rejillas ni en las tiras fijas (0); 11 en el muestreo con el arreglo, todos sólidos. Su solidez no tiene argumento propio (las restricciones con variables ya asignadas pueden traer caras de fuera); queda como riesgo.
+- `CreaseValue` se usa en `nogood.rs`: sigue siendo `pub` en `job.rs`.
+
+### Archivos (sin commitear)
+| Archivo | Acción |
+|---|---|
+| `engine/src/assignment/job.rs` | `global_input` / `GlobalInput` (refactor) |
+| `engine/src/assignment/mod.rs` | `pub(crate) mod nogood` |
+| `engine/src/assignment/nogood.rs` | nuevo: `nogood_creases`, `nogood_clause`, fuerza bruta y contraejemplo (RED) |
+
+### 2.6 tras la decisión (a) del usuario (2026-12-07): NUEVA PARADA por un dorado de Flat-Folder
+- Arreglo hecho SIN commitear (`flat_layers/solver.rs`: `error_faces` sigue `bp[j]` si es `Parent::From` aunque `ba[j]==0`; desviación nº 9 en `flat_layers/mod.rs`). RED directo en `engine/tests/flat_layers_solver_test.rs::las_caras_en_conflicto_siguen_a_las_variables_pendientes_del_nivel`: falló con `conflict_faces: [2, 3, 4, 5]`; GREEN: `[1, 2, 3, 4, 5]`.
+- Corrección a la condición del coordinador («incluyen las caras 0 y 1»): la cara 0 NO solapa con ninguna (no tiene ninguna variable de par), así que no puede aparecer en ninguna explicación. Entra por el BORDE sin plegar F0|F1 de la cara 1: las taco-tortilla `[3,2,1]` y `[5,4,1]` existen solo por ese borde (en la subtira 1..5, donde ese borde es papel, no existen y la subtira pliega). Es justo la regla «bordea una cara del conflicto» de `E`. El test afirma `[1,2,3,4,5]` y que la cara 0 no tiene variables.
+- Batería 2.6: añadida `tiras_de_seis` (6 paneles de largo 1-2, 1-2 bisagras, resto V/M real, exhaustiva: 10 240 instancias, 30 720 elecciones, 5168 conflictos, 2712 pares, 4 s) con el contraejemplo dentro; el test del contraejemplo pasa a verde. Total del test: 14 696 instancias, 107 888 elecciones, 7228 conflictos, 4368 pares. Tests temporales de depuración eliminados.
+- Suites con el arreglo (`--profile ci`): engine `--lib` 101 ok; todos los `flat_layers_*`, `flat_figure_*`, `flat_fold_test`, `flat_diagnosis_test`, `flat_portability_test`, `mv_assign_test`, `interpret_assign_test` en verde; `figure-protocol` entero en verde (dorados incluidos); `formats`: TODO verde salvo **`flat_layers_oracle_test::la_preparacion_de_los_generados_coincide_con_flat_folder`**: Miura β=1,2 da `UNSAT taco-tortilla 0,1,4 | 0,1,4,5` en vez del `0,1,4` del JS de Flat-Folder. Con el `solver.rs` de HEAD pasa: el cambio lo causa el arreglo. NO tocado (condición del coordinador).
+- Hallazgo aparte, PREEXISTENTE (falla igual con el `solver.rs` de HEAD): el proptest `flat_fold::tests::borde_predicado_contra_oraculo_en_abanicos` encontró al azar `pesos=[5,4,3,1,1,5], m=0` ⇒ `restricciones imposibles: MissingVariable { ty: TacoTaco, faces: [2,3,3,4] }` (sale de `build_constraints`, antes de propagar: el residuo de la 2.0). Semilla `cc 6b364d4fc7ed5668fd427442fb9f9b5010e8a5cbbd5cd7668000d168446ade63`; el archivo de regresiones que proptest escribió solo se restauró (no se guarda).
+- Consumidores de `conflict_faces`: `figure-protocol/src/assign.rs` (culpables `UnsatisfiableFace` de `AssignVerdict::Unsatisfiable`) y `run.rs` (culpables de `FigureVerdict::Unsatisfiable`), `canon.rs` (renumeración), y en el cliente `mv_assign_ui.rs`/`final_figure.rs` solo los PINTAN y listan. Ningún veredicto ni decisión cambia; solo puede haber MÁS caras marcadas en los conflictos que se resuelven dentro de un nivel. `editor-core` no los lee.
+- Casos hallados para la 2.7 (oráculo): en tiras NINGUNA tiene «todo plegado» en conflicto con otra elección resuelta (en 1D plegar una bisagra con M/V libre no estorba); en rejillas 5×5 con paneles 2-1-2 sí (p. ej. bisagras en la recta 0, M/V #74: todo plegado ⇒ conflicto, todo sin plegar ⇒ resuelto). Todas en conflicto con nogood no vacío: tira 2,1,2,1,1,1 con papeles [V,V,H,V,V].
+
+### 2.6 CERRADA (2026-12-07, decisión del usuario: opción (a) y, para el dorado, opción (i))
+- `9047a18` `fix(engine)`: `error_faces` sigue también `bp[j]` si es `Parent::From` aunque `ba[j]==0`; desviación nº 9 documentada en `flat_layers/mod.rs`. RED directo `flat_layers_solver_test::las_caras_en_conflicto_siguen_a_las_variables_pendientes_del_nivel` (`[2,3,4,5]` → `[1,2,3,4,5]`, y la cara 0 sin variables).
+- Dorado de Flat-Folder `la_preparacion_de_los_generados_coincide_con_flat_folder` (Miura β=1,2): `0,1,4` → `0,1,4,5`, con comentario que cita la desviación nº 9. **Medida de que la cara 5 NO sobra**: `formats/tests/flat_layers_oracle_test.rs::la_explicacion_de_flat_folder_en_miura_beta_12_no_basta_y_la_cara_5_si` enumera todas las asignaciones de las variables con ambas caras en el conjunto (semilla fijada) contra TODAS las restricciones entre esas caras (taco-taco, taco-tortilla, tortilla-tortilla y las transitividades reales, reducidas y sin reducir): con {0,1,4} HAY asignación (la explicación de Flat-Folder es incompleta); con {0,1,4,5}, NO.
+- `9ca4a51` `feat(engine)`: `assignment/nogood.rs` + refactor `global_input`. Mutantes (uno a uno, restaurado y comprobado con `diff`): M2 sin los bordes de las caras → CAZADO (contraejemplo y fuerza bruta); M3 sin literal de `P` → CAZADO (tira [2,1,2,1] #3); M4 solo las caras de la restricción, sin la cadena → CAZADO; M5 estado actual invertido → CAZADO (el nogood excluiría su origen). M1 sin camino dual → SOBREVIVE: equivalente en todo lo medido (las familias del test y 58 996 tiras al azar de 5-8 paneles, 272 051 elecciones, 59 236 conflictos, 33 de componente: los conflictos de una tira son contiguos o los cubre la regla de bordes). Se conserva porque el argumento de D5 lo exige si las caras no son contiguas. M6 (no filtrar las diagonales del convexificado) equivalente por construcción: no tienen dominio y `nogood_clause` las descarta; además no las hay en estas instancias.
+
+## Lote 2 — 2.7: bucle de rondas SAT → capas con nogoods (2026-12-07) — CERRADA (`7b77dfb`)
+
+Modo: Strict TDD. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 --test interpret_assign_test`.
+
+### Qué hace
+`Unsatisfiable` de las capas ⇒ `nogood_creases` sobre el convexificado de esa vuelta ⇒ `nogood_clause` ⇒ cláusula al MISMO `SatSolver` (lo aprendido y el tope `sat_conflict_cap` son de todo el cálculo, no por vuelta) ⇒ otra vez fase SAT. Cláusula vacía ⇒ `Unsatisfiable{conflict, rounds}`; el SAT sin modelo tras alguna vuelta ⇒ `Unsatisfiable` con el ÚLTIMO conflicto (nunca `LocallyUnsat`: las tablas solas tenían modelo); `rounds >= max_rounds` ⇒ `TooExpensive{Rounds, explored: rounds}`. `rounds` cuenta las vueltas a las capas (1 = la primera).
+
+### Evidencia TDD
+- RED (razón correcta): `bisagras_unsat_global_itera` cayó con `Unsatisfiable { … TacoTaco [0,1,6,7] … rounds: 1 }` (no iteraba); `crimp_en_borde_sin_salida_es_unsatisfiable_tras_iterar` cayó con `rounds` 1 ≠ 2. `vertice_sin_comprobar_que_no_pliega_es_fallo_global` pasó a la primera: cubre una rama que ya existía (la de la 2.5 sin test); su fuerza la da el mutante N8.
+- GREEN: los 12 de `interpret_assign_test`; lib 101; `mv_assign_test` 14.
+- Mutantes (uno a uno, restaurados y comprobados con `diff`): N1 no añadir el nogood (CAZADO, 2 tests); N2 `Unsat` tras vueltas como `LocallyUnsat` (CAZADO); N4 `rounds` sin contar la vuelta (CAZADO, 2); N5 polaridad del literal invertida (CAZADO, 2); N6 tope de vueltas a 1 (CAZADO, 2); N7 sin guardar el último conflicto (CAZADO); N8 la rama `NotFlat` del global a `TooExpensive` (CAZADO: el vértice de grado 12 va por `GlobalFailure::NotFlat`; el test se endureció a esa variante). N3 (quitar el atajo de cláusula vacía) es EQUIVALENTE: añadir la cláusula vacía deja el solver sin modelo y la siguiente rebanada da el mismo `Unsatisfiable` con las mismas vueltas.
+
+### Decisiones tomadas
+- Nombres de test: en las tiras NUNCA pasa que «todo plegado» choque y otra elección resuelva (medido con el oráculo sobre las familias de la 2.6: en 1D plegar una bisagra con M/V libre no estorba), así que el «crimp del borde» no puede ser «nogood y luego Solved»; ese papel lo hace la rejilla 5×5 (`bisagras_unsat_global_itera`) y el crimp del borde cubre el `Unsatisfiable` real tras iterar.
+- `MAX_ROUNDS = 64` provisional (calibración 11.2), como `SAT_SLICE` y `SAT_CONFLICT_CAP`. `InterpretParams` gana `max_rounds` (sin usos fuera del engine).
+- Sin convexificado (no ocurre: hubo capas) el nogood es el de respaldo (todos los pliegues).
+- `TooExpensive{Rounds}` está implementado pero su test es la 2.8.
+
+### Lote 2 — 2.0b (nueva, abierta)
+Proptest `borde_predicado_contra_oraculo_en_abanicos`: 5 de 30 ejecuciones con semilla nueva caen con `MissingVariable` en `build_constraints` (≈17 % de las ejecuciones del CI). Casos, semillas y alcance en tasks.md 2.0b. Ya existía antes de este lote; no se tocó el test.
+
+### Tests corridos al cierre (todos `--profile ci`)
+Ver la sección final del lote en el informe de la 2.7; wasm, fmt y clippy limpios antes de cada commit.
