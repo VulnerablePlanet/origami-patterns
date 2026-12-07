@@ -20,7 +20,11 @@ use crate::grid_inference::{infer_noisy_lattice, NoisyLattice, Seg};
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
 use engine::planar::{PlanarError, SegmentAssignment};
-use engine::proposals::Lattice;
+use engine::proposals::{
+    CompletionStatus, Lattice, Proposal, ProposalJob, ProposalOutcome, ProposalParams,
+    ProposalStatus,
+};
+use std::collections::BTreeMap;
 
 type P = (f64, f64);
 
@@ -223,4 +227,315 @@ pub fn proposal_input(doc: &EditorDocument) -> Result<ProposalInput, PlanarError
     let noisy = infer_noisy_lattice(extent, &vertices, &segments);
     let lattice = noisy.map(|n| n.lattice(extent));
     Ok(ProposalInput { cp, roles, owners, noisy, lattice, hash: binding_hash(doc) })
+}
+
+/// Por qué no se pudo aceptar una propuesta. En TODOS los casos el documento queda intacto.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AcceptError {
+    /// El documento cambió por otra edición desde que se calcularon: el conjunto se descarta.
+    Stale,
+    /// No hay propuesta con ese índice.
+    NoSuchProposal,
+    /// Se calculó sobre la geometría AJUSTADA: hay que aceptar antes el ajuste.
+    RequiresSnap,
+    /// La referencia no se pudo promover.
+    Promote(PromoteError),
+    /// Algún trazo que cambia (o la capa activa, para lo añadido) no es editable.
+    LayerLocked,
+    /// Con lo aceptado, el documento no planariza (no se aplica).
+    DoesNotPlanarize(String),
+}
+
+/// Lo que hizo [`ProposalSet::accept`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Accepted {
+    /// Ajuste: cuántos trazos movió.
+    Snap { moved: usize },
+    /// Referencias promovidas (sus mismos ID).
+    Promoted { elements: Vec<ElementId> },
+    /// Trazos añadidos.
+    Completed { elements: Vec<ElementId> },
+}
+
+/// Un conjunto de propuestas ATADO a la huella ([`binding_hash`]) del documento del que salió.
+/// Aceptar una la aplica (UNA mutación) y RE-ATA las demás a la huella nueva; cualquier otra
+/// edición del documento lo deja obsoleto y se descarta entero (no se aplica nada calculado para
+/// otro dibujo).
+#[derive(Debug, Clone)]
+pub struct ProposalSet {
+    hash: u64,
+    items: Vec<Proposal>,
+    completion: CompletionStatus,
+    /// Por pliegue de la entrada, su trazo; y las posiciones de sus vértices.
+    owners: Vec<Option<ElementId>>,
+    creases: Vec<(usize, usize)>,
+    vertices: Vec<P>,
+    snap_accepted: bool,
+}
+
+/// Calcula las propuestas de `doc` de una vez (el cliente, por rebanadas, usa
+/// [`proposal_input`] + `ProposalJob` + [`ProposalSet::new`]). No toca el documento.
+pub fn propose(doc: &EditorDocument, params: ProposalParams) -> Result<ProposalSet, PlanarError> {
+    let input = proposal_input(doc)?;
+    let mut job = ProposalJob::new(&input.cp, &input.roles, input.lattice, params)
+        .expect("roles y pliegues van en paralelo por construcción");
+    loop {
+        if let ProposalStatus::Done(outcome) = job.step(u64::MAX) {
+            return Ok(ProposalSet::new(&input, outcome));
+        }
+    }
+}
+
+fn on_line(q: P, a: P, b: P, tol: f64) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l = dx.hypot(dy);
+    l > 0.0 && ((q.0 - a.0) * dy - (q.1 - a.1) * dx).abs() / l <= tol
+}
+
+impl ProposalSet {
+    /// El conjunto de lo que propuso el motor sobre `input`.
+    pub fn new(input: &ProposalInput, outcome: ProposalOutcome) -> Self {
+        ProposalSet {
+            hash: input.hash,
+            items: outcome.proposals,
+            completion: outcome.completion,
+            owners: input.owners.clone(),
+            creases: input.cp.creases.iter().map(|c| (c.v0, c.v1)).collect(),
+            vertices: input.cp.vertices.iter().map(|v| (v.position.x, v.position.y)).collect(),
+            snap_accepted: false,
+        }
+    }
+
+    /// Las propuestas pendientes, en el orden del motor (el ajuste, si lo hay, el primero).
+    pub fn proposals(&self) -> &[Proposal] {
+        &self.items
+    }
+
+    /// Qué pasó con las completaciones al calcular.
+    pub fn completion(&self) -> &CompletionStatus {
+        &self.completion
+    }
+
+    /// La huella a la que está atado.
+    pub fn hash(&self) -> u64 {
+        self.hash
+    }
+
+    /// ¿Sigue valiendo para `doc`? Si no (otra edición lo cambió), se DESCARTA: queda vacío.
+    pub fn refresh(&mut self, doc: &EditorDocument) -> bool {
+        if binding_hash(doc) != self.hash {
+            self.items.clear();
+            return false;
+        }
+        true
+    }
+
+    /// Acepta la propuesta `index`: UNA mutación de `doc` (o ninguna, con error). Las demás se
+    /// re-atan a la huella nueva.
+    pub fn accept(
+        &mut self,
+        doc: &mut EditorDocument,
+        index: usize,
+    ) -> Result<Accepted, AcceptError> {
+        if !self.refresh(doc) {
+            return Err(AcceptError::Stale);
+        }
+        let proposal = self.items.get(index).ok_or(AcceptError::NoSuchProposal)?.clone();
+        let requires = match &proposal {
+            Proposal::Snap { .. } => false,
+            Proposal::PromoteReference { requires_snap, .. }
+            | Proposal::Completion { requires_snap, .. } => *requires_snap,
+        };
+        if requires && !self.snap_accepted {
+            return Err(AcceptError::RequiresSnap);
+        }
+        let mut work = doc.clone();
+        let accepted = match &proposal {
+            Proposal::Snap { moves, .. } => {
+                let to: BTreeMap<usize, P> = moves.iter().map(|m| (m.vertex, m.to)).collect();
+                Accepted::Snap { moved: self.apply_snap(&mut work, &to)? }
+            }
+            Proposal::PromoteReference { creases, .. } => {
+                let mut elements: Vec<ElementId> = Vec::new();
+                for &c in creases {
+                    if let Some(id) = self.owners.get(c).copied().flatten() {
+                        if !elements.contains(&id) {
+                            elements.push(id);
+                        }
+                    }
+                }
+                for &id in &elements {
+                    promote_reference(&mut work, id).map_err(AcceptError::Promote)?;
+                }
+                Accepted::Promoted { elements }
+            }
+            Proposal::Completion { segments, .. } => {
+                let mut elements = Vec::new();
+                for &(a, b) in segments {
+                    let id = work
+                        .add_crease(a, b, SegmentAssignment::Valley)
+                        .map_err(|_| AcceptError::LayerLocked)?
+                        .ok_or_else(|| AcceptError::DoesNotPlanarize("tramo degenerado".into()))?;
+                    work.set_stroke_info(id, computed(CreaseRole::Completion))
+                        .map_err(|_| AcceptError::LayerLocked)?;
+                    elements.push(id);
+                }
+                Accepted::Completed { elements }
+            }
+        };
+        work.to_crease_pattern().map_err(|e| AcceptError::DoesNotPlanarize(e.to_string()))?;
+        *doc = work;
+        self.items.remove(index);
+        if matches!(proposal, Proposal::Snap { .. }) {
+            self.snap_accepted = true;
+        }
+        self.hash = binding_hash(doc);
+        Ok(accepted)
+    }
+
+    /// Mueve los trazos según el ajuste `to` (vértice de la entrada → destino). Un trazo cuyos
+    /// puntos (extremos y cruces) siguen alineados tras moverlos solo cambia de extremos; si no,
+    /// se parte por sus puntos movidos (misma capa, grupo e `info`). Devuelve cuántos cambiaron.
+    fn apply_snap(
+        &self,
+        work: &mut EditorDocument,
+        to: &BTreeMap<usize, P>,
+    ) -> Result<usize, AcceptError> {
+        let s = scale(work);
+        let tol = 1e-9 * s;
+        let pos = |v: usize| to.get(&v).copied().unwrap_or(self.vertices[v]);
+        // La cadena de vértices de la entrada sobre cada trazo.
+        let mut chains: BTreeMap<ElementId, Vec<usize>> = BTreeMap::new();
+        for (i, owner) in self.owners.iter().enumerate() {
+            if let Some(id) = owner {
+                let (a, b) = self.creases[i];
+                let chain = chains.entry(*id).or_default();
+                for v in [a, b] {
+                    if !chain.contains(&v) {
+                        chain.push(v);
+                    }
+                }
+            }
+        }
+        let moved_from: Vec<(P, P)> = to.iter().map(|(&v, &q)| (self.vertices[v], q)).collect();
+        let by_position =
+            |p: P| moved_from.iter().find(|(f, _)| dist(*f, p) <= tol).map_or(p, |&(_, q)| q);
+        let mut moved = 0usize;
+        let ids: Vec<ElementId> = work.elements().iter().map(|e| e.id).collect();
+        for id in ids {
+            let e = *work.element(id).expect("existe");
+            let (p1, p2) = e.kind.endpoints();
+            let Some(chain) = chains.get(&id) else {
+                // Sin cadena (cortes, referencias que no entraron): sus extremos siguen a los
+                // vértices que se mueven.
+                let (q1, q2) = (by_position(p1), by_position(p2));
+                if (q1, q2) != (p1, p2) {
+                    work.set_element_endpoints(id, q1, q2).map_err(|_| AcceptError::LayerLocked)?;
+                    moved += 1;
+                }
+                continue;
+            };
+            if !chain.iter().any(|v| to.contains_key(v)) {
+                continue;
+            }
+            let (dx, dy) = (p2.0 - p1.0, p2.1 - p1.1);
+            let t = |q: P| (q.0 - p1.0) * dx + (q.1 - p1.1) * dy;
+            let mut chain = chain.clone();
+            chain.sort_by(|&a, &b| t(self.vertices[a]).total_cmp(&t(self.vertices[b])));
+            let pts: Vec<P> = chain.iter().map(|&v| pos(v)).collect();
+            let (a, b) = (pts[0], pts[pts.len() - 1]);
+            let recta = pts.iter().all(|&q| on_line(q, a, b, tol));
+            match e.kind {
+                ElementKind::Crease { assignment, .. } if !recta => {
+                    // Se parte por los puntos donde dobla (los alineados se quedan dentro).
+                    let mut cortes = vec![a];
+                    for w in 1..pts.len() - 1 {
+                        if !on_line(pts[w], *cortes.last().unwrap(), pts[w + 1], tol) {
+                            cortes.push(pts[w]);
+                        }
+                    }
+                    cortes.push(b);
+                    let piezas: Vec<_> =
+                        cortes.windows(2).map(|w| (w[0], w[1], assignment)).collect();
+                    work.split_crease(id, &piezas).map_err(|_| AcceptError::LayerLocked)?;
+                }
+                _ => {
+                    work.set_element_endpoints(id, a, b).map_err(|_| AcceptError::LayerLocked)?;
+                }
+            }
+            moved += 1;
+        }
+        Ok(moved)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine::proposals::VertexMove;
+
+    /// GARANTIZA el camino que el motor casi nunca da (una recta de la rejilla con pendiente
+    /// empinada, a < 0,2 celdas de puntos de la rejilla que no están en ella): si tras el ajuste
+    /// los puntos de un trazo ya no están alineados, el trazo se PARTE por donde dobla (misma
+    /// capa, grupo e `info`), que es la geometría que el motor comprobó; los trazos que siguen
+    /// rectos solo cambian de extremos (o nada).
+    #[test]
+    fn un_ajuste_que_dobla_un_trazo_lo_parte_por_donde_dobla() {
+        let mut doc = EditorDocument::new(4.0, 4).unwrap();
+        let info =
+            StrokeInfo { role: CreaseRole::Free, fold: FoldState::Assigned, computed: false };
+        for x in [1.0, 2.0, 3.0] {
+            let id =
+                doc.add_crease((x, 0.0), (x, 4.0), SegmentAssignment::Valley).unwrap().unwrap();
+            doc.set_stroke_info(id, info).unwrap();
+        }
+        let h =
+            doc.add_crease((0.0, 2.0), (4.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        doc.set_stroke_info(h, info).unwrap();
+        let input = proposal_input(&doc).unwrap();
+        let at = |x: f64, y: f64| {
+            input
+                .cp
+                .vertices
+                .iter()
+                .position(|p| (p.position.x - x).abs() < 1e-12 && (p.position.y - y).abs() < 1e-12)
+                .unwrap()
+        };
+        // (2,2) sube 0,25 y (3,2) sube 0,5: (1,2), (2,2.25) y (3,2.5) quedan ALINEADOS (un solo
+        // trozo); (0,2) y (4,2) no.
+        let snap = Proposal::Snap {
+            moves: vec![
+                VertexMove { vertex: at(2.0, 2.0), from: (2.0, 2.0), to: (2.0, 2.25) },
+                VertexMove { vertex: at(3.0, 2.0), from: (3.0, 2.0), to: (3.0, 2.5) },
+            ],
+            kawasaki_before: 1,
+            kawasaki_after: 0,
+        };
+        let outcome =
+            ProposalOutcome { proposals: vec![snap], completion: CompletionStatus::NotNeeded };
+        let mut set = ProposalSet::new(&input, outcome);
+        let n = doc.len();
+        assert_eq!(set.accept(&mut doc, 0), Ok(Accepted::Snap { moved: 3 }));
+        assert!(doc.element(h).is_none(), "la horizontal dobla: se parte");
+        let mut trozos: Vec<_> = doc
+            .elements()
+            .iter()
+            .filter(|e| e.kind.endpoints().0 .1 != 0.0)
+            .map(|e| match e.kind {
+                ElementKind::Crease { p1, p2, assignment } => ((p1, p2), assignment, e.info),
+                ElementKind::Reference { .. } => unreachable!("no hay referencias"),
+            })
+            .collect();
+        trozos.sort_by(|a, b| a.0 .0 .0.total_cmp(&b.0 .0 .0));
+        assert_eq!(
+            trozos,
+            vec![
+                (((0.0, 2.0), (1.0, 2.0)), SegmentAssignment::Mountain, info),
+                (((1.0, 2.0), (3.0, 2.5)), SegmentAssignment::Mountain, info),
+                (((3.0, 2.5), (4.0, 2.0)), SegmentAssignment::Mountain, info),
+            ]
+        );
+        assert_eq!(doc.len(), n + 2);
+        doc.to_crease_pattern().expect("planariza");
+    }
 }

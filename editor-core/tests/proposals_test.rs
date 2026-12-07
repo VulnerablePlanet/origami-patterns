@@ -3,10 +3,14 @@
 //! (calcular sin aceptar no cambia nada) y el reintento ignorando la asignación del archivo.
 
 use editor_core::document::{EditorDocument, ElementId, ElementKind, FoldState, StrokeInfo};
-use editor_core::proposals::{glued_reference, promote_reference, proposal_input, PromoteError};
+use editor_core::proposals::{
+    binding_hash, glued_reference, promote_reference, proposal_input, propose, AcceptError,
+    PromoteError,
+};
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreaseAssignment;
 use engine::planar::{PlanarError, SegmentAssignment};
+use engine::proposals::{Proposal, ProposalParams};
 
 type P = (f64, f64);
 
@@ -115,4 +119,168 @@ fn promover_gris_pega_sus_extremos() {
     assert_eq!(doc, antes);
     // Promover algo que no es una referencia gris tampoco.
     assert_eq!(promote_reference(&mut doc, r), Err(PromoteError::NotAReference));
+}
+
+/// Historial por instantáneas con la semántica del cliente (`History::push_if_changed`).
+struct Historial(Vec<EditorDocument>);
+
+impl Historial {
+    fn new(doc: &EditorDocument) -> Self {
+        Historial(vec![doc.clone()])
+    }
+    fn push_if_changed(&mut self, doc: &EditorDocument) -> bool {
+        if self.0.last() == Some(doc) {
+            return false;
+        }
+        self.0.push(doc.clone());
+        true
+    }
+    fn undo(&mut self) -> EditorDocument {
+        self.0.pop();
+        self.0.last().cloned().expect("hay algo que deshacer")
+    }
+}
+
+fn json(doc: &EditorDocument) -> String {
+    serde_json::to_string(doc).expect("serializa")
+}
+
+/// Rejilla `n × n` de rectas LARGAS de borde a borde (`Free`); la horizontal `y = fila` va
+/// inclinada y dibujada al revés: de `(n, fila + desvio)` a `(0, fila)`.
+fn rejilla_larga(n: u32, fila: f64, desvio: f64) -> EditorDocument {
+    let mut doc = EditorDocument::new(f64::from(n), n).unwrap();
+    let libre = StrokeInfo { role: CreaseRole::Free, fold: FoldState::Assigned, computed: false };
+    let nf = f64::from(n);
+    for k in 1..n {
+        let k = f64::from(k);
+        let h = if (k - fila).abs() < 1e-12 {
+            ((nf, k + desvio), (0.0, k))
+        } else {
+            ((0.0, k), (nf, k))
+        };
+        for (a, b) in [((k, 0.0), (k, nf)), h] {
+            let id = doc.add_crease(a, b, SegmentAssignment::Valley).unwrap().unwrap();
+            doc.set_stroke_info(id, libre).unwrap();
+        }
+    }
+    doc
+}
+
+/// Acepta la ÚNICA propuesta de `doc`, comprueba que es UNA mutación (una entrada de historial)
+/// y que un Ctrl+Z devuelve el documento IDÉNTICO. Devuelve el documento aceptado.
+fn aceptar_y_deshacer(mut doc: EditorDocument, esperada: fn(&Proposal) -> bool) -> EditorDocument {
+    let mut set = propose(&doc, ProposalParams::default()).expect("propone");
+    assert_eq!(set.proposals().len(), 1, "{:?}", set.proposals());
+    assert!(esperada(&set.proposals()[0]), "{:?}", set.proposals());
+    let mut historial = Historial::new(&doc);
+    let antes = json(&doc);
+    set.accept(&mut doc, 0).expect("se acepta");
+    assert!(historial.push_if_changed(&doc));
+    assert_eq!(historial.0.len(), 2, "UNA entrada de historial");
+    assert!(set.proposals().is_empty(), "la aceptada sale del conjunto");
+    doc.to_crease_pattern().expect("lo aceptado planariza");
+    let deshecho = historial.undo();
+    assert_eq!(json(&deshecho), antes, "un Ctrl+Z: el documento idéntico");
+    assert_eq!(deshecho, historial.0[0]);
+    doc
+}
+
+/// 8.4 — GARANTIZA: completar, promover y ajustar se aceptan cada una como UNA mutación con su
+/// Ctrl+Z al documento idéntico; lo añadido queda marcado «calculado» con su rol (`Completion`,
+/// `Reference`) y `Unassigned`; el ajuste MUEVE la geometría del autor (no añade nada) y, tras
+/// él, el patrón ya no pide propuestas. Lo que exige el ajuste no se acepta sin él.
+#[test]
+fn aceptar_propuesta_y_ctrl_z_identico() {
+    // Completación: el tramo que falta en un plisado.
+    let doc = aceptar_y_deshacer(
+        plisado(4, &[HUECO]),
+        |p| matches!(p, Proposal::Completion { segments, requires_snap: false } if segments.len() == 1),
+    );
+    let nuevos: Vec<_> = doc.elements().iter().filter(|e| e.info.computed).collect();
+    assert_eq!(nuevos.len(), 1);
+    let (a, b) = nuevos[0].kind.endpoints();
+    assert!((cerca(a, HUECO.0) && cerca(b, HUECO.1)) || (cerca(a, HUECO.1) && cerca(b, HUECO.0)));
+    assert!(matches!(nuevos[0].kind, ElementKind::Crease { .. }));
+    assert_eq!(
+        nuevos[0].info,
+        StrokeInfo { role: CreaseRole::Completion, fold: FoldState::Unassigned, computed: true }
+    );
+    assert!(propose(&doc, ProposalParams::default()).unwrap().proposals().is_empty());
+
+    // Promoción: el gris sobre el hueco (con extremos sueltos) pasa a pliegue, MISMO id.
+    let mut con_gris = plisado(4, &[HUECO]);
+    let g = gris(&mut con_gris, (1.0012, 2.0005), (1.999, 2.0));
+    let n = con_gris.len();
+    let doc = aceptar_y_deshacer(con_gris, |p| {
+        matches!(p, Proposal::PromoteReference { requires_snap: false, .. })
+    });
+    assert_eq!(doc.len(), n, "promover no añade elementos: cambia el gris");
+    let e = doc.element(g).unwrap();
+    assert_eq!(
+        e.kind,
+        ElementKind::Crease { p1: HUECO.0, p2: HUECO.1, assignment: SegmentAssignment::Valley }
+    );
+    assert_eq!(
+        e.info,
+        StrokeInfo { role: CreaseRole::Reference, fold: FoldState::Unassigned, computed: true }
+    );
+
+    // Ajuste: la horizontal y = 2 inclinada 0,03 (cruces a ≤ 0,03 celdas de la rejilla), y una
+    // línea de construcción (no gris) que sale de su extremo en el borde.
+    let mut ruidoso = rejilla_larga(4, 2.0, 0.03);
+    let inclinada = ruidoso
+        .elements()
+        .iter()
+        .find(|e| e.kind.endpoints() == ((4.0, 2.03), (0.0, 2.0)))
+        .unwrap()
+        .id;
+    let guia = ruidoso.add_reference((4.0, 2.03), (3.5, 3.5)).unwrap().unwrap();
+    let n = ruidoso.len();
+    let doc = aceptar_y_deshacer(
+        ruidoso,
+        |p| matches!(p, Proposal::Snap { kawasaki_before, kawasaki_after, .. } if kawasaki_after < kawasaki_before),
+    );
+    assert_eq!(doc.len(), n, "el ajuste no añade ni parte trazos: la recta sigue recta");
+    assert!(doc.elements().iter().all(|e| !e.info.computed), "mover no es añadir");
+    assert_eq!(
+        doc.element(inclinada).map(|e| e.kind.endpoints()),
+        Some(((4.0, 2.0), (0.0, 2.0))),
+        "la MISMA recta (mismo id y sentido), ya en la rejilla"
+    );
+    assert_eq!(doc.element(guia).unwrap().kind.endpoints(), ((4.0, 2.0), (3.5, 3.5)));
+    assert!(propose(&doc, ProposalParams::default()).unwrap().proposals().is_empty());
+
+    // Ajuste + completación que lo exige: sin aceptar antes el ajuste, no se acepta.
+    let mut ruidoso = rejilla_larga(5, 3.0, 0.04);
+    let quitar = ruidoso
+        .elements()
+        .iter()
+        .find(|e| e.kind.endpoints() == ((1.0, 0.0), (1.0, 5.0)))
+        .unwrap()
+        .id;
+    ruidoso
+        .split_crease(
+            quitar,
+            &[
+                ((1.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley),
+                ((1.0, 2.0), (1.0, 5.0), SegmentAssignment::Valley),
+            ],
+        )
+        .unwrap();
+    let mut set = propose(&ruidoso, ProposalParams::default()).unwrap();
+    let i_snap = set.proposals().iter().position(|p| matches!(p, Proposal::Snap { .. })).unwrap();
+    let i_comp = set
+        .proposals()
+        .iter()
+        .position(|p| matches!(p, Proposal::Completion { requires_snap: true, .. }))
+        .expect("completación sobre la geometría ajustada");
+    let antes = ruidoso.clone();
+    assert_eq!(set.accept(&mut ruidoso, i_comp), Err(AcceptError::RequiresSnap));
+    assert_eq!(ruidoso, antes, "un error no toca nada");
+    set.accept(&mut ruidoso, i_snap).expect("ajuste");
+    let i_comp =
+        set.proposals().iter().position(|p| matches!(p, Proposal::Completion { .. })).unwrap();
+    set.accept(&mut ruidoso, i_comp).expect("ya con el ajuste");
+    assert!(propose(&ruidoso, ProposalParams::default()).unwrap().proposals().is_empty());
+    let _ = binding_hash(&ruidoso);
 }
