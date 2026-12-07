@@ -871,6 +871,15 @@ impl EditorDocument {
             if p1 == p2 {
                 return Err(format!("el elemento {} es degenerado", e.id));
             }
+            // «Sin plegar» es entrada de `planarize`, no un estado del trazo:
+            // su sitio es `StrokeInfo`, nunca `ElementKind`.
+            if matches!(e.kind, ElementKind::Crease { assignment: SegmentAssignment::Unfolded, .. })
+            {
+                return Err(format!(
+                    "el elemento {} lleva «sin plegar» dentro de su tipo: ese estado va aparte",
+                    e.id
+                ));
+            }
         }
         for g in &self.guides {
             if g.id >= self.next_id || !seen.insert(g.id) {
@@ -1038,6 +1047,7 @@ impl EditorDocument {
                 SegmentAssignment::Valley => SegmentAssignment::Mountain,
                 // Inalcanzable (los cortes no capturan arriba); defensivo.
                 SegmentAssignment::Cut => SegmentAssignment::Cut,
+                SegmentAssignment::Unfolded => SegmentAssignment::Unfolded,
             };
         }
         Some(id)
@@ -1545,6 +1555,7 @@ impl EditorDocument {
                     SegmentAssignment::Mountain => 0,
                     SegmentAssignment::Valley => 1,
                     SegmentAssignment::Cut => 2,
+                    SegmentAssignment::Unfolded => 3,
                 };
                 tag.hash(&mut h);
             }
@@ -2143,6 +2154,24 @@ mod tests {
         );
         assert_eq!(d.grid_families(), fams, "y las familias son las pedidas, no ceros");
         assert!(d.check_integrity().is_ok(), "el documento sigue guardable");
+    }
+
+    /// 3.1: `SegmentAssignment::Unfolded` es SOLO entrada de `planarize`; el
+    /// estado «sin plegar» vive en `StrokeInfo`, no dentro de `ElementKind`.
+    /// Un `.origami` que lo traiga ahí (editado a mano) lo caza la integridad.
+    #[test]
+    fn check_integrity_rechaza_unfolded_dentro_de_element_kind() {
+        let mut d = doc();
+        d.add_crease((0.2, 0.2), (0.8, 0.2), SegmentAssignment::Valley).unwrap().unwrap();
+        assert!(d.check_integrity().is_ok(), "con un valle normal es íntegro");
+        for e in &mut d.elements {
+            if let ElementKind::Crease { assignment, .. } = &mut e.kind {
+                *assignment = SegmentAssignment::Unfolded;
+            }
+        }
+        let err =
+            d.check_integrity().expect_err("Unfolded dentro de ElementKind es integridad rota");
+        assert!(err.contains("sin plegar"), "el motivo es explicable: {err}");
     }
 
     /// GARANTIZA: 0 divisiones APAGA esa familia, sin apagar las demás.

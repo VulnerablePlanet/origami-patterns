@@ -720,6 +720,9 @@ fn status_bar(
                     SegmentAssignment::Cut => {
                         ("Pluma: corte", egui::Color32::from_rgb(158, 89, 217))
                     }
+                    SegmentAssignment::Unfolded => {
+                        ("Pluma: sin plegar", egui::Color32::from_rgb(140, 140, 148))
+                    }
                 };
                 ui.colored_label(color, label);
             }

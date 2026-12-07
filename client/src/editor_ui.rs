@@ -2625,6 +2625,10 @@ pub fn draw_editor(
                 }
                 ElementKind::Crease { assignment: SegmentAssignment::Valley, .. } => VALLEY_COLOR,
                 ElementKind::Crease { assignment: SegmentAssignment::Cut, .. } => CUT_COLOR,
+                // «Sin plegar» no entra al documento (lo rechaza la integridad); gris por si acaso.
+                ElementKind::Crease { assignment: SegmentAssignment::Unfolded, .. } => {
+                    REFERENCE_COLOR
+                }
                 ElementKind::Reference { .. } => REFERENCE_COLOR,
             }
         };
@@ -2713,6 +2717,7 @@ pub fn draw_editor(
                 SegmentAssignment::Mountain => MOUNTAIN_PREVIEW_COLOR,
                 SegmentAssignment::Valley => VALLEY_PREVIEW_COLOR,
                 SegmentAssignment::Cut => CUT_PREVIEW_COLOR,
+                SegmentAssignment::Unfolded => REFERENCE_COLOR,
             };
             gizmos.line(editor::paper_point_to_render(a), editor::paper_point_to_render(b), color);
             if !matches!(kind, SnapKind::Grid | SnapKind::Raw) {

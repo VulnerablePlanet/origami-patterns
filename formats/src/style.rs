@@ -132,6 +132,8 @@ pub fn stroke_for(assignment: SegmentAssignment) -> Stroke {
         SegmentAssignment::Mountain => Stroke::Mountain,
         SegmentAssignment::Valley => Stroke::Valley,
         SegmentAssignment::Cut => Stroke::Border,
+        // Nunca llega desde un documento (la integridad lo rechaza); gris de construcción.
+        SegmentAssignment::Unfolded => Stroke::Auxiliary,
     }
 }
 
@@ -150,6 +152,7 @@ mod tests {
         assert_eq!(p.style(Stroke::Auxiliary).rgb, (0x73, 0x8c, 0x9e), "auxiliar gris");
         // El corte comparte trazo con el borde: «edges of the paper OR CUTS».
         assert_eq!(stroke_for(SegmentAssignment::Cut), Stroke::Border);
+        assert_eq!(stroke_for(SegmentAssignment::Unfolded), Stroke::Auxiliary);
     }
 
     /// GARANTIZA lo que hace util al perfil de impresion: en B/N nada depende

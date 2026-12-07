@@ -1110,6 +1110,7 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
         SegmentAssignment::Mountain => "Montaña",
         SegmentAssignment::Valley => "Valle",
         SegmentAssignment::Cut => "Corte",
+        SegmentAssignment::Unfolded => "Sin plegar",
     }
 }
 

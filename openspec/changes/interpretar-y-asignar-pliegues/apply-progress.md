@@ -684,3 +684,33 @@ Verificación COMPLETA (todo `--profile ci`, `CARGO_PROFILE_TEST_DEBUG=0`, `-j 2
 
 ### Qué queda abierto del lote 2
 Nada bloqueante. Quedan PROVISIONALES a calibrar en 11.2: `SAT_SLICE` 1000, `SAT_CONFLICT_CAP` 100 000, `MAX_ROUNDS` 64. La lista de referencias pendientes vive en el job (`pending_references`), a decidir en el lote 9 si viaja en el veredicto. 10.6b (el tope en unidades no acota el tiempo) sigue en pie.
+
+## Lote 3 — Motor: «sin plegar» hacia `Flat` (2026-12-07)
+
+### 3.1 `planarize_unfolded_a_flat` + integridad
+- RED 1 (razón correcta, de compilación): `E0599 no variant ... named Unfolded found for enum SegmentAssignment`. GREEN: `SegmentAssignment::Unfolded` (SOLO entrada de `planarize`) → `CreaseAssignment::Flat` en `as_crease`. El test planariza un cuadrado con una horizontal `Unfolded` y un valle vertical: dos tramos `Flat`, dos de valle, ninguna montaña.
+- Mutantes (de uno en uno, restaurados y comprobados con `git diff`): P1 `Unfolded→Valley` CAZADO (el conteo de `Flat` da 0); P2 `Unfolded→Cut` CAZADO (`planarize` falla).
+- RED 2 `check_integrity_rechaza_unfolded_dentro_de_element_kind` (`editor-core/src/document.rs`; la `check_integrity` de la tarea es la del DOCUMENTO, no la de `cp.rs`): primero se añadieron los brazos obligados de los `match` exhaustivos (ver abajo) y el test falló por la razón correcta (`expect_err` sobre `Ok`). GREEN: rechazo en el bucle de elementos con motivo explicable («lleva «sin plegar» dentro de su tipo»). Mutantes: I1 `Unfolded→Cut` en la condición CAZADO; I2 condición `false && …` CAZADO.
+- Brazos añadidos por el `match` exhaustivo (cambio mínimo, ningún comportamiento nuevo porque la integridad impide que exista dentro de `ElementKind`): `editor-core/src/document.rs` (invertir M/V: queda igual; `validation_hash`: etiqueta 3), `client/src/{editor_panels,editor_ui,ui}.rs` (etiqueta «Sin plegar», color gris de referencia), `formats/src/style.rs` (`stroke_for` → `Stroke::Auxiliary`, el trazo gris que pide la spec para SVG/PDF; con aserción en `color_profile_matches_the_oripa_legend`; mutante `Auxiliary→Border` CAZADO).
+- «fold/maekawa/`bar_hinge` lo tratan como no-pliegue»: comprobado leyendo (`maekawa.rs` ignora `Flat`, `flat_fold` filtra por `fold`, `bar_hinge` filtra con `is_fold`) y medido en la 3.2.
+
+### 3.2 `flat_en_bar_hinge_diedro_cero` (medición) — `engine/tests/unfolded_bar_hinge_test.rs`
+- RESULTADO: el comportamiento YA era correcto, VERDE A LA PRIMERA (no hay RED que perseguir). **No hace falta forzar `BuildRequest::Physics`**: el 3D con bisagras sin plegar sale por el camino RÍGIDO (`bar_hinge_solve`), 1 GDL, sin `DisconnectedFaces`.
+- MEDIDA: |θ| máximo de los tramos `Flat` en toda la trayectoria = **0 exacto** (0e0; la cota de la tarea es 1e-6), con el valle llegando a |θ| = 3,1102 (≈ 0,99π); longitudes de barra conservadas (< 1e-9) en cada fotograma y la mitad izquierda plana (volumen < 1e-9). Igual en la horizontal y en la diagonal. Cotas, no huellas: la física no es portable bit a bit.
+- Dos tests: la horizontal (la del enunciado) y una DIAGONAL, añadida porque con la horizontal el mutante «`is_fold` cuenta `Flat`» SOBREVIVÍA (un cruce recto de valle + Flat es un mecanismo de 1 GDL con el mismo resultado); con la diagonal el vértice de cruce cambia y el mutante cae.
+- Mutantes: B1 `Unfolded→Mountain` CAZADO; B2 `Unfolded→Valley` CAZADO (ambos tests); B3 `CreaseAssignment::is_fold` incluye `Flat` SOBREVIVIÓ con la horizontal → añadida la diagonal → CAZADO.
+
+### Decisiones tomadas
+- «`check_integrity`» de la tarea = `EditorDocument::check_integrity` (el documento); la de `cp.rs` valida el CP y no ve `SegmentAssignment`.
+- Los brazos de cliente/formats son los mínimos para compilar; no se diseña UI ni exportación de «sin plegar» (lotes 6, 7 y 10).
+- El test de la 3.2 mide con `planarize` (no con un JSON a mano) para cubrir la cadena entera `Unfolded → Flat → bar_hinge`.
+
+### 3.3 Cierre del lote 3 — verificación (todo `--profile ci`, `-j 2`, `CARGO_PROFILE_TEST_DEBUG=0`)
+- `cargo test -p engine`: 669 passed, 0 failed, 11 ignored (+3 sobre el cierre del lote 2: 1 lib en `planar` y 2 de integración en `unfolded_bar_hinge_test`).
+- `cargo test -p figure-protocol`: 83 passed, 0 failed, 31 ignored. `-p editor-core`: 182 passed, 0 failed. `-p formats`: 326 passed, 0 failed, 26 ignored.
+- `cargo fmt --all -- --check` limpio; `cargo clippy --workspace --all-targets --profile ci -- -D warnings` limpio (incluye client nativo); `cargo check -p client --target wasm32-unknown-unknown --profile ci` verde.
+- Sin procesos cargo/rustc vivos al terminar.
+
+### Riesgos
+- `SegmentAssignment` ganó una variante: cualquier `match` exhaustivo nuevo en lotes posteriores la verá; los brazos actuales de client/formats son provisionales (los lotes 6, 7 y 10 deciden la UI y la exportación reales de «sin plegar»).
+- El test de la 3.2 mide en un cuadrado con un solo valle; un `Flat` que pasara por un vértice con varios pliegues no está medido (lo cubrirá la figura real del dragón en el lote 5/8).
