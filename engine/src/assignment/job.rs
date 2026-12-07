@@ -6,21 +6,29 @@
 //!    [`InterpretOutcome::NotFlat`] y no se llega al SAT.
 //! 3. SAT: una unidad = una rebanada de [`InterpretParams::sat_slice`] conflictos, bajo la
 //!    asunción de TODAS las activaciones. `Unsat` ⇒ [`InterpretOutcome::LocallyUnsat`] con el
-//!    núcleo; `Sat` ⇒ [`InterpretOutcome::LocalSolution`]; tope agotado ⇒ `TooExpensive`.
+//!    núcleo; `Sat` ⇒ fase GLOBAL; tope agotado ⇒ `TooExpensive`.
 //!
 //! El resultado NO depende del troceo: `step(n)` solo decide cuántas unidades se hacen por
 //! llamada, y la rebanada del SAT es una constante del job (no del `n`), de modo que la
 //! secuencia de llamadas al solver es la misma con `step(1)` que con `step(u64::MAX)`.
-//! Las fases siguientes (global con nogoods, 2.5-2.9) cuelgan de aquí.
+//! 4. GLOBAL: con el modelo del SAT se arma el patrón CP' (lo «sin plegar» pasa a `Flat`; los
+//!    contornos y los `MvReal` quedan FIJADOS; el resto, plegado y LIBRE) y se lo da a
+//!    [`MvAssignJob`], sin cambiar su contrato. Una unidad = una unidad suya.
+//!
+//! Las fases siguientes (nogoods, topes de rondas, 2.6-2.9) cuelgan de aquí.
 
-use crate::assignment::domain::{crease_domain, CreaseDomain};
+use crate::assignment::domain::{crease_domain, CreaseDomain, MvDomain};
 use crate::assignment::encode::{encode, Activation, Encoding};
 use crate::assignment::role::CreaseRole;
 use crate::assignment::sat::{Lit, SatResult, SatSolver};
 use crate::assignment::table::{
     EmptyReason, LocalTables, LocalVerdict, TableJob, TableParams, TableStatus,
 };
-use crate::cp::{CreasePattern, VertexId};
+use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
+use crate::flat_layers::job::Unsatisfiability;
+use crate::mv_assign::{
+    AssignOutcome, AssignParams, AssignStatus, Assigned, MvAssignJob, SolutionCount,
+};
 
 /// Conflictos del SAT por unidad (una rebanada). PROVISIONAL: lo fija la calibración (11.2),
 /// igual en escritorio y web.
@@ -30,7 +38,7 @@ pub const SAT_SLICE: u64 = 1_000;
 pub const SAT_CONFLICT_CAP: u64 = 100_000;
 
 /// Parámetros del job.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterpretParams {
     /// Conflictos del SAT por unidad. Constante del job: el troceo de `step` no la cambia.
     pub sat_slice: u64,
@@ -41,6 +49,8 @@ pub struct InterpretParams {
     pub promote_references: bool,
     /// Caché de las tablas por huella.
     pub tables: TableParams,
+    /// Topes y tolerancia de las capas globales (`MvAssignJob`).
+    pub assign: AssignParams,
 }
 
 impl Default for InterpretParams {
@@ -50,6 +60,7 @@ impl Default for InterpretParams {
             sat_conflict_cap: SAT_CONFLICT_CAP,
             promote_references: false,
             tables: TableParams::default(),
+            assign: AssignParams::default(),
         }
     }
 }
@@ -90,8 +101,18 @@ pub struct NotFlatVertex {
     pub reason: EmptyReason,
 }
 
-/// Veredicto del cálculo hasta ahora. Las variantes globales (`Assigned`, `Unsatisfiable`)
-/// llegan con 2.5-2.9; `LocalSolution` es la elección del SAT local, la entrada del global.
+/// Por qué las capas globales no pudieron ni buscar, estando las tablas locales satisfechas.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GlobalFailure {
+    /// El patrón no pliega plano en conjunto (holonomía, geometría): `issues` hallazgos.
+    NotFlat { issues: usize },
+    /// Vértices con todos sus pliegues fijados que no pliegan por sí solos.
+    PinnedVertices { vertices: Vec<VertexId> },
+    /// Error previo a las capas (entrada, cara no convexa, restricciones).
+    Failed(String),
+}
+
+/// Veredicto del cálculo hasta ahora. El cierre del enum es la 2.9.
 #[derive(Debug, Clone, PartialEq)]
 pub enum InterpretOutcome {
     /// Algún vértice no pliega plano con NINGUNA elección del dominio.
@@ -102,9 +123,26 @@ pub enum InterpretOutcome {
     },
     /// Cada vértice admite alguna tupla, pero no a la vez: núcleo de vértices responsables.
     LocallyUnsat { vertices: Vec<VertexId> },
-    /// El SAT local halló una elección que cumple todas las tablas; un valor por pliegue de
-    /// la entrada.
-    LocalSolution { creases: Vec<CreaseValue>, unchecked: usize },
+    /// El SAT local eligió qué se pliega y las capas globales hallaron la asignación.
+    Assigned {
+        /// La asignación de las capas sobre CP': una por pliegue de la entrada; lo «sin
+        /// plegar» es `Flat` y los bordes y referencias sin promover, lo que eran.
+        assigned: Assigned,
+        /// Índices (de la entrada) de los pliegues que quedan «sin plegar».
+        unfolded: Vec<usize>,
+        /// Vértices sin comprobar localmente (los decide el global).
+        unchecked: usize,
+        /// Vueltas del bucle SAT → global (con nogoods, 2.7, puede ser más de una).
+        rounds: u32,
+        /// `false` = no había ningún pliegue libre y las capas NO se buscaron: CP' cumple las
+        /// tablas locales, pero el orden global de capas no se ha comprobado.
+        layers_checked: bool,
+    },
+    /// Las capas no admiten NINGUNA asignación de los libres con lo elegido por el SAT.
+    /// (Sin nogoods, 2.7, es el conflicto de la primera vuelta.)
+    Unsatisfiable { conflict: Unsatisfiability, rounds: u32 },
+    /// Las capas no pudieron buscar.
+    Global(GlobalFailure),
     /// Tope agotado antes de decidir.
     TooExpensive { stage: Stage, explored: u64 },
 }
@@ -115,6 +153,8 @@ pub enum InterpretPhase {
     Tables,
     Encode,
     Sat,
+    /// Capas globales: `total` = 0 (no se conoce de antemano).
+    Global,
 }
 
 /// Estado de [`InterpretJob::step`].
@@ -168,10 +208,19 @@ struct Encoded {
     unchecked: usize,
 }
 
+/// Las capas globales en curso, con lo que hace falta para leer su resultado.
+struct GlobalRun {
+    job: Box<MvAssignJob>,
+    unfolded: Vec<usize>,
+    unchecked: usize,
+    rounds: u32,
+}
+
 enum State {
     Tables(TableJob),
     Encode(LocalTables),
     Sat(Box<Encoded>),
+    Global(Box<GlobalRun>),
     Done(InterpretOutcome),
 }
 
@@ -249,6 +298,11 @@ impl InterpretJob {
                 done: e.run.explored().min(self.params.sat_conflict_cap),
                 total: self.params.sat_conflict_cap,
             },
+            State::Global(g) => InterpretStatus::Running {
+                phase: InterpretPhase::Global,
+                done: g.job.units_done(),
+                total: 0,
+            },
         }
     }
 
@@ -272,7 +326,11 @@ impl InterpretJob {
             State::Encode(tables) => self.encode_unit(&tables),
             State::Sat(mut e) => match e.run.step() {
                 None => State::Sat(e),
-                Some(r) => State::Done(self.sat_outcome(&mut e, r)),
+                Some(r) => self.sat_outcome(&mut e, r),
+            },
+            State::Global(mut g) => match g.job.step(1) {
+                AssignStatus::Running { .. } => State::Global(g),
+                AssignStatus::Done => State::Done(Self::global_outcome(*g)),
             },
             done @ State::Done(_) => done,
         };
@@ -296,11 +354,12 @@ impl InterpretJob {
         State::Sat(Box::new(Encoded { run, creases, activations, unchecked }))
     }
 
-    fn sat_outcome(&self, e: &mut Encoded, r: SatResult) -> InterpretOutcome {
+    fn sat_outcome(&self, e: &mut Encoded, r: SatResult) -> State {
         match r {
-            SatResult::Undef => {
-                InterpretOutcome::TooExpensive { stage: Stage::Local, explored: e.run.explored() }
-            }
+            SatResult::Undef => State::Done(InterpretOutcome::TooExpensive {
+                stage: Stage::Local,
+                explored: e.run.explored(),
+            }),
             SatResult::Unsat => {
                 let nucleo = e.run.solver.unsat_core();
                 let vertices = e
@@ -309,10 +368,10 @@ impl InterpretJob {
                     .filter(|a| nucleo.contains(&a.lit))
                     .map(|a| a.vertex)
                     .collect();
-                InterpretOutcome::LocallyUnsat { vertices }
+                State::Done(InterpretOutcome::LocallyUnsat { vertices })
             }
             SatResult::Sat => {
-                let creases = e
+                let creases: Vec<CreaseValue> = e
                     .creases
                     .iter()
                     .map(|c| match c {
@@ -321,8 +380,113 @@ impl InterpretJob {
                         Some(l) => CreaseValue::Folded { mountain: e.run.solver.value(l.mountain) },
                     })
                     .collect();
-                InterpretOutcome::LocalSolution { creases, unchecked: e.unchecked }
+                self.start_global(&creases, e.unchecked)
             }
+        }
+    }
+
+    /// CP\' y los libres a partir del modelo local, y arranque de las capas.
+    fn start_global(&self, model: &[CreaseValue], unchecked: usize) -> State {
+        let mut cp = self.cp.clone();
+        let mut free = vec![false; cp.creases.len()];
+        let mut unfolded = Vec::new();
+        for (i, value) in model.iter().enumerate() {
+            let c = &mut cp.creases[i];
+            match (*value, self.domains[i]) {
+                // Borde, auxiliar, referencia sin promover: no se pliegan. Un M/V de marcador
+                // (referencia sin promover) pasa a `Flat`; el resto queda como estaba.
+                (CreaseValue::NotVariable, _) => {
+                    if c.assignment.is_fold() {
+                        c.assignment = CreaseAssignment::Flat;
+                    }
+                }
+                (CreaseValue::Unfolded, _) => {
+                    c.assignment = CreaseAssignment::Flat;
+                    unfolded.push(i);
+                }
+                (CreaseValue::Folded { mountain }, Some(d)) => match d.mv {
+                    // El M/V real, tal cual.
+                    MvDomain::Drawn => {}
+                    // Contorno: lo que dicta la `P` del SAT.
+                    MvDomain::Parity(_) => {
+                        c.assignment = if mountain {
+                            CreaseAssignment::Mountain
+                        } else {
+                            CreaseAssignment::Valley
+                        };
+                    }
+                    // Plegado y LIBRE: lo decide el global.
+                    MvDomain::Free => free[i] = true,
+                },
+                (CreaseValue::Folded { .. }, None) => {
+                    unreachable!("un pliegue plegado tiene dominio")
+                }
+            }
+        }
+        if !free.iter().any(|&f| f) {
+            // Nada libre: `MvAssignJob` no buscaría capas (`NothingFree`). CP' ya es la
+            // asignación; se dice que las capas no se comprobaron.
+            let pinned = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
+            let assigned = Assigned {
+                assignment: cp.creases.iter().map(|c| c.assignment).collect(),
+                free: 0,
+                pinned,
+                mountains: 0,
+                valleys: 0,
+                solutions: SolutionCount { distinct: 1, exact: true },
+            };
+            return State::Done(InterpretOutcome::Assigned {
+                assigned,
+                unfolded,
+                unchecked,
+                rounds: 1,
+                layers_checked: false,
+            });
+        }
+        let job = Box::new(MvAssignJob::new(&cp, &free, self.params.assign));
+        State::Global(Box::new(GlobalRun { job, unfolded, unchecked, rounds: 1 }))
+    }
+
+    fn global_outcome(g: GlobalRun) -> InterpretOutcome {
+        let GlobalRun { job, unfolded, unchecked, rounds } = g;
+        let explored = job.units_done();
+        let assigned = |assigned, layers_checked| InterpretOutcome::Assigned {
+            assigned,
+            unfolded: unfolded.clone(),
+            unchecked,
+            rounds,
+            layers_checked,
+        };
+        match job.into_outcome() {
+            Some(AssignOutcome::Assigned(a)) => assigned(a, true),
+            Some(AssignOutcome::Unsatisfiable(conflict)) => {
+                InterpretOutcome::Unsatisfiable { conflict, rounds }
+            }
+            Some(AssignOutcome::TooExpensive { .. }) => {
+                InterpretOutcome::TooExpensive { stage: Stage::Global, explored }
+            }
+            Some(AssignOutcome::NotFlat(d)) => {
+                InterpretOutcome::Global(GlobalFailure::NotFlat { issues: d.issues.len() })
+            }
+            Some(AssignOutcome::PinnedVertices(issues)) => {
+                let vertices = issues
+                    .iter()
+                    .filter_map(|i| match i {
+                        crate::flat_diagnosis::FlatIssue::LocalFlatFold { vertex, .. } => {
+                            Some(*vertex)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                InterpretOutcome::Global(GlobalFailure::PinnedVertices { vertices })
+            }
+            Some(AssignOutcome::Failed(e)) => {
+                InterpretOutcome::Global(GlobalFailure::Failed(format!("{e:?}")))
+            }
+            // `start_global` ya resolvió el caso sin libres: no llega aquí.
+            Some(AssignOutcome::NothingFree) | None => InterpretOutcome::Global(
+                GlobalFailure::Failed("las capas no devolvieron veredicto".into()),
+            ),
         }
     }
 }
@@ -411,9 +575,22 @@ mod tests {
             // Un job terminado sigue devolviendo lo mismo.
             assert_eq!(a.step(1), InterpretStatus::Done(de_uno.clone()), "{nombre}");
             match &de_uno {
-                InterpretOutcome::LocalSolution { creases, unchecked } => {
+                InterpretOutcome::Assigned { assigned, unchecked, .. } => {
                     resueltos += 1;
                     assert_eq!(*unchecked, 0);
+                    // Lo que las capas asignaron cumple las tablas locales (M/V y plegado).
+                    let creases: Vec<CreaseValue> = cp
+                        .creases
+                        .iter()
+                        .zip(&assigned.assignment)
+                        .map(|(c, a)| match (c.assignment.is_fold(), a) {
+                            (false, _) => CreaseValue::NotVariable,
+                            (true, CreaseAssignment::Flat) => CreaseValue::Unfolded,
+                            (true, a) => {
+                                CreaseValue::Folded { mountain: *a == CreaseAssignment::Mountain }
+                            }
+                        })
+                        .collect();
                     // El modelo cumple cada tabla local.
                     let doms: Vec<_> =
                         roles
@@ -443,7 +620,7 @@ mod tests {
                         assert!(permitida(vt, folded, mountain), "{nombre}: vertice {}", vt.vertex);
                     }
                     // Los bordes del papel no son variables; las crestas pliegan siempre.
-                    for (c, v) in cp.creases.iter().zip(creases) {
+                    for (c, v) in cp.creases.iter().zip(&creases) {
                         assert_eq!(
                             *v == CreaseValue::NotVariable,
                             c.assignment == CreaseAssignment::Border,
