@@ -710,3 +710,51 @@ fn veredictos_interpret_outcome() {
         otro => panic!("TooExpensive: {otro:?}"),
     }
 }
+
+// ------------------------------------------------- 2.10: la Reference sin promover no participa
+
+#[test]
+fn referencia_sin_promover_no_participa() {
+    // La diagonal es una `Reference` con marcador M/V (valle). Sin promover: no se pliega ni
+    // cambia de estado, el cálculo es el mismo que si la diagonal fuese ya «plana», y el job
+    // la declara propuesta PENDIENTE (el motor no la promueve a escondidas).
+    let cp = papel(true);
+    let r =
+        roles(&cp, |d| if d == Dir::Diagonal { CreaseRole::Reference } else { CreaseRole::Ridge });
+    let diagonal = (0..cp.creases.len()).find(|&i| dir(&cp, i) == Dir::Diagonal).expect("diag");
+    let job = InterpretJob::new(&cp, &r, InterpretParams::default()).expect("job");
+    assert_eq!(job.pending_references(), vec![diagonal], "queda pendiente de aceptar");
+
+    let con_marcador = correr_troceado(&cp, &r);
+    let mut plana = cp.clone();
+    plana.creases[diagonal].assignment = Flat;
+    assert_eq!(
+        correr_troceado(&plana, &r),
+        con_marcador,
+        "el marcador M/V de la referencia no influye: no participa"
+    );
+    let (a, unfolded) = assigned(con_marcador);
+    assert_eq!(a[diagonal], Flat, "no se pliega");
+    assert!(unfolded.is_empty(), "y el SAT no decide nada sobre ella: {unfolded:?}");
+
+    // Una referencia SIN marcador (la `.cp` de código 4, ya `Flat`) también queda pendiente.
+    let job = InterpretJob::new(&plana, &r, InterpretParams::default()).expect("job");
+    assert_eq!(job.pending_references(), vec![diagonal]);
+
+    // Aceptada la promoción, SÍ participa: con ella plegada el centro es impar, así que el SAT
+    // la deja «sin plegar», y ya no está pendiente.
+    let promovida = InterpretParams { promote_references: true, ..InterpretParams::default() };
+    let job = InterpretJob::new(&cp, &r, promovida).expect("job");
+    assert!(job.pending_references().is_empty());
+    match correr_con(&cp, &r, promovida) {
+        InterpretOutcome::Assigned { unfolded, .. } => assert_eq!(unfolded, vec![diagonal]),
+        otro => panic!("{otro:?}"),
+    }
+
+    // Sin ninguna referencia no hay nada pendiente: una bisagra «sin plegar» no es una
+    // propuesta, la decide el SAT.
+    let bisagra =
+        roles(&cp, |d| if d == Dir::Diagonal { CreaseRole::Hinge } else { CreaseRole::Ridge });
+    let job = InterpretJob::new(&cp, &bisagra, InterpretParams::default()).expect("job");
+    assert!(job.pending_references().is_empty());
+}

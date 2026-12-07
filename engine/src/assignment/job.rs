@@ -246,6 +246,8 @@ pub struct InterpretJob {
     cp: CreasePattern,
     domains: Vec<Option<CreaseDomain>>,
     params: InterpretParams,
+    /// Índices de las `Reference` cuya promoción NO se ha aceptado (propuestas pendientes).
+    pending: Vec<usize>,
     state: State,
 }
 
@@ -355,7 +357,20 @@ impl InterpretJob {
             .collect();
         let tables = TableJob::new(cp, &domains, params.tables)
             .expect("domains y cp.creases van en paralelo por construccion");
-        Ok(InterpretJob { cp: cp.clone(), domains, params, state: State::Tables(tables) })
+        let pending = if params.promote_references {
+            Vec::new()
+        } else {
+            (0..roles.len()).filter(|&i| roles[i] == CreaseRole::Reference).collect()
+        };
+        Ok(InterpretJob { cp: cp.clone(), domains, params, pending, state: State::Tables(tables) })
+    }
+
+    /// Las `Reference` que el cálculo dejó FUERA porque su promoción a pliegue no se aceptó
+    /// (índices de la entrada, en orden). No se pliegan ni cambian de estado; son la materia
+    /// de la propuesta «pasar la referencia a pliegue» que el informe debe mencionar. El job
+    /// nunca promueve una: solo [`InterpretParams::promote_references`] las mete al cálculo.
+    pub fn pending_references(&self) -> Vec<usize> {
+        self.pending.clone()
     }
 
     /// Hace hasta `max_units` unidades (mínimo 1) y dice cómo va.
