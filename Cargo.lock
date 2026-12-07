@@ -2557,6 +2557,7 @@ dependencies = [
  "engine",
  "nalgebra",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

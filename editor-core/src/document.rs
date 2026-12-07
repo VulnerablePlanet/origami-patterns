@@ -32,6 +32,7 @@
 //!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
 
 use crate::constraints::Constraint;
+use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
 use engine::planar::{planarize, planarize_with_border, PlanarError, Segment, SegmentAssignment};
 
@@ -75,6 +76,46 @@ impl ElementKind {
     }
 }
 
+/// Estado de pliegue de un trazo, APARTE de su M/V (`ElementKind::Crease.assignment`).
+///
+/// - `Assigned`: pliega con el M/V que lleva (lo de siempre).
+/// - `Unassigned`: pliega, pero su M/V es solo un marcador (la lectura del color al importar):
+///   el patrón que sale es IDÉNTICO al de `Assigned` y espera a que el asignador decida.
+/// - `Unfolded`: «sin plegar»: el motor lo ve como `Flat`, pero conserva su identidad de trazo
+///   y su rol (una bisagra que Lang y Demaine dejan sin plegar no es una línea auxiliar).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+pub enum FoldState {
+    #[default]
+    Assigned,
+    Unassigned,
+    Unfolded,
+}
+
+/// Lo que el documento sabe de un trazo ADEMÁS de su geometría y su M/V: qué es en el dibujo del
+/// autor (`role`), su estado de pliegue (`fold`) y si lo puso el cálculo (`computed`).
+///
+/// `Default` = `MvReal` / `Assigned` / `false`: el trazo dibujado por el usuario y TODO `.origami`
+/// anterior. Ese valor no se escribe (`Element::info` lo omite), así que un documento sin roles ni
+/// «sin plegar» serializa byte a byte como antes. Es `Copy` porque `Element` lo es.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct StrokeInfo {
+    #[serde(default)]
+    pub role: CreaseRole,
+    #[serde(default)]
+    pub fold: FoldState,
+    #[serde(default)]
+    pub computed: bool,
+}
+
+impl StrokeInfo {
+    /// ¿Es el valor por defecto (el que no se escribe)?
+    pub fn is_default(&self) -> bool {
+        *self == StrokeInfo::default()
+    }
+}
+
 /// Elemento con identidad estable, capa y agrupación opcional.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Element {
@@ -82,6 +123,9 @@ pub struct Element {
     pub layer: LayerId,
     pub group: Option<GroupId>,
     pub kind: ElementKind,
+    /// Rol, estado de pliegue y «calculado» del trazo. Ausente en los `.origami` antiguos.
+    #[serde(default, skip_serializing_if = "StrokeInfo::is_default")]
+    pub info: StrokeInfo,
 }
 
 /// Capa: organización, visibilidad (solo VISTA) y bloqueo (solo EDICIÓN).
@@ -244,7 +288,7 @@ pub enum EndpointRef {
 /// capa activa). Puro y clonable: el adaptador decide dónde vive.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
-    items: Vec<ElementKind>,
+    items: Vec<(ElementKind, StrokeInfo)>,
 }
 
 impl Clipboard {
@@ -947,7 +991,13 @@ impl EditorDocument {
             return Ok(None);
         }
         let id = self.fresh_id();
-        self.elements.push(Element { id, layer, group: None, kind: build(a, b) });
+        self.elements.push(Element {
+            id,
+            layer,
+            group: None,
+            kind: build(a, b),
+            info: StrokeInfo::default(),
+        });
         Ok(Some(id))
     }
 
@@ -1012,6 +1062,26 @@ impl EditorDocument {
         match self.elements.iter_mut().find(|el| el.id == id) {
             Some(Element { kind: ElementKind::Crease { assignment: a, .. }, .. }) => {
                 *a = assignment;
+                Ok(())
+            }
+            _ => Err(DocumentError::NotFound),
+        }
+    }
+
+    /// Fija el `StrokeInfo` (rol, estado de pliegue, «calculado») de una crease por ID. Solo las
+    /// creases lo llevan: sobre una referencia, `NotFound`. `LayerLocked` si su capa no es editable.
+    pub fn set_stroke_info(
+        &mut self,
+        id: ElementId,
+        info: StrokeInfo,
+    ) -> Result<(), DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        match self.elements.iter_mut().find(|el| el.id == id) {
+            Some(el @ Element { kind: ElementKind::Crease { .. }, .. }) => {
+                el.info = info;
                 Ok(())
             }
             _ => Err(DocumentError::NotFound),
@@ -1251,6 +1321,7 @@ impl EditorDocument {
                 layer: e.layer,
                 group: e.group,
                 kind: ElementKind::Crease { p1, p2, assignment },
+                info: e.info,
             });
         }
         let ids = new.iter().map(|el| el.id).collect();
@@ -1283,6 +1354,41 @@ impl EditorDocument {
         changed
     }
 
+    /// «Invertir todo»: cambia M↔V de TODOS los contornos (`CreaseRole::Contour`) a la vez.
+    ///
+    /// La paridad de los contornos es UNA sola elección global (`m = P xor parity`): invertir
+    /// solo algunos la rompería. Por eso es todo o nada: si algún contorno está en una capa no
+    /// editable devuelve `Err(LayerLocked)` SIN cambiar nada. Es una única llamada sobre el
+    /// documento, así que el historial por instantáneas la deshace con UN Ctrl+Z. Devuelve
+    /// cuántos contornos invirtió; los cortes y todo lo que no es contorno no se tocan.
+    pub fn invert_all(&mut self) -> Result<usize, DocumentError> {
+        let es_contorno = |e: &Element| {
+            matches!(e.info.role, CreaseRole::Contour { .. })
+                && matches!(
+                    e.kind,
+                    ElementKind::Crease {
+                        assignment: SegmentAssignment::Mountain | SegmentAssignment::Valley,
+                        ..
+                    }
+                )
+        };
+        if let Some(e) = self.elements.iter().find(|e| es_contorno(e) && !self.element_editable(e))
+        {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        let mut invertidos = 0usize;
+        for e in self.elements.iter_mut().filter(|e| es_contorno(e)) {
+            if let ElementKind::Crease { assignment, .. } = &mut e.kind {
+                *assignment = match *assignment {
+                    SegmentAssignment::Mountain => SegmentAssignment::Valley,
+                    _ => SegmentAssignment::Mountain,
+                };
+                invertidos += 1;
+            }
+        }
+        Ok(invertidos)
+    }
+
     // -- portapapeles (6.3) ----------------------------------------------------
 
     /// Copia las geometrías de los elementos de `ids` (existentes y VISIBLES:
@@ -1292,7 +1398,7 @@ impl EditorDocument {
             .iter()
             .filter_map(|&id| self.element(id))
             .filter(|e| self.element_visible(e))
-            .map(|e| e.kind)
+            .map(|e| (e.kind, e.info))
             .collect();
         Clipboard { items }
     }
@@ -1306,14 +1412,18 @@ impl EditorDocument {
         offset: (f64, f64),
     ) -> Result<Vec<ElementId>, DocumentError> {
         let mut new_ids = Vec::with_capacity(clipboard.items.len());
-        for kind in &clipboard.items {
+        for &(kind, info) in &clipboard.items {
             let (p1, p2) = kind.endpoints();
             let (q1, q2) = ((p1.0 + offset.0, p1.1 + offset.1), (p2.0 + offset.0, p2.1 + offset.1));
-            let added = match *kind {
+            let added = match kind {
                 ElementKind::Crease { assignment, .. } => self.add_crease(q1, q2, assignment)?,
                 ElementKind::Reference { .. } => self.add_reference(q1, q2)?,
             };
             if let Some(id) = added {
+                // Pegar conserva el rol y el estado de pliegue del trazo copiado.
+                if let Some(el) = self.elements.iter_mut().find(|el| el.id == id) {
+                    el.info = info;
+                }
                 new_ids.push(id);
             }
         }
@@ -1503,7 +1613,16 @@ impl EditorDocument {
             .elements
             .iter()
             .filter_map(|e| match e.kind {
-                ElementKind::Crease { p1, p2, assignment } => Some(Segment { p1, p2, assignment }),
+                ElementKind::Crease { p1, p2, assignment } => {
+                    // «Sin plegar» entra a `planarize` como `Unfolded` (sale `Flat`);
+                    // `Unassigned` usa su marcador M/V: el CP es el de siempre.
+                    let assignment = if e.info.fold == FoldState::Unfolded {
+                        SegmentAssignment::Unfolded
+                    } else {
+                        assignment
+                    };
+                    Some(Segment { p1, p2, assignment })
+                }
                 ElementKind::Reference { .. } => None,
             })
             .collect();
@@ -1515,7 +1634,7 @@ impl EditorDocument {
     }
 
     /// Huella barata de TODO lo que determina [`Self::to_crease_pattern`] —
-    /// papel y creases (extremos + asignación); las referencias, guías, capas,
+    /// papel y creases (extremos + asignación + estado de pliegue); las referencias, guías, capas,
     /// restricciones y rejilla NO entran (no afectan al planarizado). Es la
     /// clave de invalidación de la validación en vivo (6.9): comparar un `u64`
     /// por frame en vez del documento entero, y NO recalcular cuando se edita
@@ -1558,6 +1677,9 @@ impl EditorDocument {
                     SegmentAssignment::Unfolded => 3,
                 };
                 tag.hash(&mut h);
+                // El estado de pliegue cambia el CP (`Unfolded` sale `Flat`) o lo que se valida;
+                // el rol y `computed` no: no entran.
+                e.info.fold.hash(&mut h);
             }
         }
         h.finish()
@@ -2370,5 +2492,279 @@ mod tests {
             d.elements().iter().any(|e| e.id == id),
             "redimensionar NO borra: encoger y volver a agrandar debe recuperar el dibujo"
         );
+    }
+
+    /// 6.1: el valor por defecto de `StrokeInfo` (MvReal / Assigned / no calculado) NO se
+    /// escribe: un documento sin «sin plegar» ni roles serializa EXACTAMENTE como antes.
+    #[test]
+    fn stroke_info_default_no_serializa() {
+        use engine::assignment::role::CreaseRole;
+        let mut d = doc();
+        let id =
+            d.add_crease((0.25, 0.25), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        let e = *d.element(id).unwrap();
+        assert_eq!(e.info, StrokeInfo::default());
+        assert_eq!(e.info.role, CreaseRole::MvReal);
+        assert_eq!(e.info.fold, FoldState::Assigned);
+        assert!(!e.info.computed);
+        let valor = serde_json::to_value(e).unwrap();
+        assert!(valor.get("info").is_none(), "el valor por defecto no se escribe: {valor}");
+
+        let raro =
+            StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unfolded, computed: true };
+        d.set_stroke_info(id, raro).unwrap();
+        let e2 = *d.element(id).unwrap();
+        assert_ne!(e2, e, "PartialEq distingue el info");
+        let valor = serde_json::to_value(e2).unwrap();
+        assert!(valor.get("info").is_some(), "un info no por defecto SÍ se escribe");
+        let vuelta: Element = serde_json::from_value(valor).unwrap();
+        assert_eq!(vuelta, e2, "ida y vuelta sin pérdida");
+        // Cada campo por separado basta para escribirlo.
+        for info in [
+            StrokeInfo { role: CreaseRole::Ridge, ..StrokeInfo::default() },
+            StrokeInfo { fold: FoldState::Unassigned, ..StrokeInfo::default() },
+            StrokeInfo { computed: true, ..StrokeInfo::default() },
+        ] {
+            d.set_stroke_info(id, info).unwrap();
+            let v = serde_json::to_value(*d.element(id).unwrap()).unwrap();
+            assert!(v.get("info").is_some(), "{info:?} debe escribirse");
+        }
+    }
+
+    /// 6.1: un documento y un elemento de antes (sin el campo `info`) abren igual: ningún
+    /// trazo queda «sin plegar» y el documento es IGUAL al construido hoy.
+    #[test]
+    fn json_antiguo_abre_igual() {
+        let mut d = doc();
+        d.add_crease((0.25, 0.25), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((0.1, 0.9), (0.9, 0.9), SegmentAssignment::Valley).unwrap().unwrap();
+        d.add_reference((0.1, 0.1), (0.9, 0.2)).unwrap().unwrap();
+        let json = serde_json::to_string(&d).unwrap();
+        assert!(!json.contains("info"), "un documento de siempre no escribe `info`");
+        let abierto: EditorDocument = serde_json::from_str(&json).unwrap();
+        assert_eq!(abierto, d);
+        assert!(abierto.elements().iter().all(|e| e.info == StrokeInfo::default()));
+        // Un elemento escrito a mano con la forma de ANTES.
+        let viejo = r#"{"id":3,"layer":0,"group":null,"kind":{"Crease":{"p1":[0.25,0.25],"p2":[0.75,0.75],"assignment":"Valley"}}}"#;
+        let e: Element = serde_json::from_str(viejo).unwrap();
+        assert_eq!(e.info, StrokeInfo::default());
+        assert_eq!(e.info.fold, FoldState::Assigned);
+    }
+
+    /// 6.2: partir un trazo y copiarlo/pegarlo/duplicarlo conserva su `StrokeInfo`; mover o
+    /// transformar un trazo tampoco lo pierde.
+    #[test]
+    fn split_crease_y_copiar_conservan_info() {
+        use engine::assignment::role::CreaseRole;
+        let info =
+            StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unfolded, computed: true };
+        let mut d = doc();
+        let id = d.add_crease((0.1, 0.5), (0.9, 0.5), SegmentAssignment::Valley).unwrap().unwrap();
+        d.set_stroke_info(id, info).unwrap();
+
+        // Pegar y duplicar: el portapapeles lleva el info.
+        let clip = d.copy_elements(&[id]);
+        let pegado = d.paste(&clip, (0.0, 0.1)).unwrap();
+        let dup = d.duplicate_elements(&[id], (0.0, -0.1)).unwrap();
+        for nuevo in pegado.iter().chain(&dup) {
+            assert_eq!(d.element(*nuevo).unwrap().info, info, "copiar conserva el info");
+        }
+        // Una referencia copiada sigue sin info.
+        let r = d.add_reference((0.1, 0.9), (0.9, 0.9)).unwrap().unwrap();
+        let clip = d.copy_elements(&[r]);
+        let pegada = d.paste(&clip, (0.0, -0.05)).unwrap();
+        assert_eq!(d.element(pegada[0]).unwrap().info, StrokeInfo::default());
+
+        // Mover un extremo o reflejar no lo pierde.
+        d.move_endpoint(id, EndpointRef::P1, (0.2, 0.5)).unwrap();
+        assert_eq!(d.element(id).unwrap().info, info, "mover un extremo conserva el info");
+        d.mirror_elements(&[id], GuideAxis::Vertical, 1.0);
+        assert_eq!(d.element(id).unwrap().info, info, "reflejar conserva el info");
+
+        // Partir: TODOS los trozos heredan el info del trazo original.
+        let trozos = d
+            .split_crease(
+                id,
+                &[
+                    ((0.2, 0.5), (0.5, 0.5), SegmentAssignment::Valley),
+                    ((0.5, 0.5), (0.9, 0.5), SegmentAssignment::Mountain),
+                ],
+            )
+            .unwrap();
+        assert_eq!(trozos.len(), 2);
+        for t in trozos {
+            assert_eq!(d.element(t).unwrap().info, info, "cada trozo conserva el info");
+        }
+    }
+
+    /// 6.3: `Unassigned` (y cualquier rol) usa el marcador M/V: el patrón que sale es IDÉNTICO
+    /// al de hoy. Se compara el CP entero serializado, bit a bit.
+    #[test]
+    fn to_crease_pattern_unassigned_identico() {
+        use engine::assignment::role::CreaseRole;
+        let mut base = doc();
+        base.add_crease((0.2, 0.0), (0.2, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        base.add_crease((0.0, 0.6), (2.0, 0.6), SegmentAssignment::Valley).unwrap().unwrap();
+        base.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let esperado = serde_json::to_string(&base.to_crease_pattern().unwrap()).unwrap();
+
+        let mut marcado = base.clone();
+        let ids: Vec<ElementId> = marcado.elements().iter().map(|e| e.id).collect();
+        for (i, id) in ids.into_iter().enumerate() {
+            let role =
+                if i % 2 == 0 { CreaseRole::Contour { parity: 1 } } else { CreaseRole::Ridge };
+            marcado
+                .set_stroke_info(
+                    id,
+                    StrokeInfo { role, fold: FoldState::Unassigned, computed: true },
+                )
+                .unwrap();
+        }
+        let obtenido = serde_json::to_string(&marcado.to_crease_pattern().unwrap()).unwrap();
+        assert_eq!(obtenido, esperado, "Unassigned usa el marcador M/V: CP idéntico");
+    }
+
+    /// 6.3: `Unfolded` sale como `Flat` y solo ese trazo; los demás conservan su M/V.
+    #[test]
+    fn unfolded_sale_como_flat() {
+        use engine::cp::CreaseAssignment;
+        let mut d = doc();
+        d.add_crease((0.5, 0.0), (0.5, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let bisagra =
+            d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Valley).unwrap().unwrap();
+        let cuenta = |cp: &CreasePattern, a: CreaseAssignment| {
+            cp.creases.iter().filter(|c| c.assignment == a).count()
+        };
+        let antes = d.to_crease_pattern().unwrap();
+        assert_eq!(cuenta(&antes, CreaseAssignment::Flat), 0);
+
+        let info = StrokeInfo { fold: FoldState::Unfolded, ..StrokeInfo::default() };
+        d.set_stroke_info(bisagra, info).unwrap();
+        let cp = d.to_crease_pattern().unwrap();
+        // La horizontal cruza la vertical y la diagonal: 3 tramos, todos Flat.
+        assert_eq!(cuenta(&cp, CreaseAssignment::Flat), 3, "el trazo sin plegar sale como Flat");
+        assert_eq!(
+            cuenta(&cp, CreaseAssignment::Mountain),
+            3,
+            "la vertical (3 tramos) sigue montaña"
+        );
+        assert_eq!(cuenta(&cp, CreaseAssignment::Valley), 3, "la diagonal (3 tramos) sigue valle");
+        // El kind del documento NO cambió: sigue siendo valle (la última lectura M/V).
+        assert!(matches!(
+            d.element(bisagra).unwrap().kind,
+            ElementKind::Crease { assignment: SegmentAssignment::Valley, .. }
+        ));
+        assert!(d.check_integrity().is_ok());
+    }
+
+    /// 6.4: la huella de validación incluye el estado de pliegue (cambia el CP o lo que se
+    /// valida) y NO el rol ni `computed` (no cambian el CP).
+    #[test]
+    fn hash_cambia_con_fold_no_con_rol() {
+        use engine::assignment::role::CreaseRole;
+        let mut d = doc();
+        let id =
+            d.add_crease((0.25, 0.25), (0.75, 0.75), SegmentAssignment::Mountain).unwrap().unwrap();
+        let base = d.validation_hash();
+
+        for role in [CreaseRole::Hinge, CreaseRole::Ridge, CreaseRole::Contour { parity: 1 }] {
+            d.set_stroke_info(id, StrokeInfo { role, ..StrokeInfo::default() }).unwrap();
+            assert_eq!(d.validation_hash(), base, "el rol {role:?} no cambia la huella");
+        }
+        d.set_stroke_info(id, StrokeInfo { computed: true, ..StrokeInfo::default() }).unwrap();
+        assert_eq!(d.validation_hash(), base, "`computed` no cambia la huella");
+
+        d.set_stroke_info(id, StrokeInfo { fold: FoldState::Unfolded, ..StrokeInfo::default() })
+            .unwrap();
+        let sin_plegar = d.validation_hash();
+        assert_ne!(sin_plegar, base, "«sin plegar» cambia el CP: cambia la huella");
+        d.set_stroke_info(id, StrokeInfo { fold: FoldState::Unassigned, ..StrokeInfo::default() })
+            .unwrap();
+        let sin_asignar = d.validation_hash();
+        assert_ne!(sin_asignar, base, "el estado de pliegue entra a la huella");
+        assert_ne!(sin_asignar, sin_plegar, "los tres estados se distinguen");
+        // Volver al estado de antes devuelve la huella de antes.
+        d.set_stroke_info(id, StrokeInfo::default()).unwrap();
+        assert_eq!(d.validation_hash(), base);
+    }
+
+    /// 6.7: `invert_all` cambia M↔V de TODOS los contornos a la vez, en UNA sola llamada (un
+    /// único cambio de documento, un solo Ctrl+Z del historial por instantáneas), y solo de
+    /// ellos: crestas, bisagras y M/V reales no se tocan. Aplicarla dos veces devuelve el
+    /// documento de antes.
+    #[test]
+    fn invertir_todo_una_mutacion() {
+        use engine::assignment::role::CreaseRole;
+        let mut d = doc();
+        let mut ids = Vec::new();
+        let trazos = [
+            (
+                (0.1, 0.1),
+                (0.9, 0.1),
+                SegmentAssignment::Mountain,
+                CreaseRole::Contour { parity: 0 },
+            ),
+            ((0.1, 0.3), (0.9, 0.3), SegmentAssignment::Valley, CreaseRole::Contour { parity: 1 }),
+            (
+                (0.1, 0.5),
+                (0.9, 0.5),
+                SegmentAssignment::Mountain,
+                CreaseRole::Contour { parity: 0 },
+            ),
+            ((0.1, 0.7), (0.9, 0.7), SegmentAssignment::Mountain, CreaseRole::Ridge),
+            ((0.1, 0.9), (0.9, 0.9), SegmentAssignment::Valley, CreaseRole::MvReal),
+            ((0.1, 1.1), (0.9, 1.1), SegmentAssignment::Valley, CreaseRole::Hinge),
+        ];
+        for (p1, p2, a, role) in trazos {
+            let id = d.add_crease(p1, p2, a).unwrap().unwrap();
+            d.set_stroke_info(id, StrokeInfo { role, fold: FoldState::Unassigned, computed: true })
+                .unwrap();
+            ids.push(id);
+        }
+        let antes = d.clone();
+        let asignacion = |d: &EditorDocument, id| match d.element(id).unwrap().kind {
+            ElementKind::Crease { assignment, .. } => assignment,
+            _ => unreachable!(),
+        };
+
+        assert_eq!(d.invert_all(), Ok(3), "tres contornos");
+        use SegmentAssignment::{Mountain, Valley};
+        let esperado = [Valley, Mountain, Valley, Mountain, Valley, Valley];
+        for (id, e) in ids.iter().zip(esperado) {
+            assert_eq!(asignacion(&d, *id), e, "id {id}");
+        }
+        // Solo cambió la asignación de los contornos: nada más del documento.
+        for (a, b) in antes.elements().iter().zip(d.elements()) {
+            assert_eq!(a.info, b.info);
+            assert_eq!(a.kind.endpoints(), b.kind.endpoints());
+        }
+        assert_ne!(d.validation_hash(), antes.validation_hash(), "el CP cambia");
+        // Doble inversión = el documento de antes.
+        assert_eq!(d.invert_all(), Ok(3));
+        assert_eq!(d, antes);
+    }
+
+    /// 6.7: todo o nada. Un contorno en una capa bloqueada impide la inversión ENTERA (una
+    /// polaridad a medias rompería la paridad global) y no cambia nada.
+    #[test]
+    fn invertir_todo_con_capa_bloqueada_no_toca_nada() {
+        use engine::assignment::role::CreaseRole;
+        let mut d = doc();
+        let contorno =
+            StrokeInfo { role: CreaseRole::Contour { parity: 0 }, ..StrokeInfo::default() };
+        let a = d.add_crease((0.1, 0.1), (0.9, 0.1), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.set_stroke_info(a, contorno).unwrap();
+        let capa = d.add_layer("Bloqueada");
+        d.set_active_layer(capa).unwrap();
+        let b = d.add_crease((0.1, 0.3), (0.9, 0.3), SegmentAssignment::Valley).unwrap().unwrap();
+        d.set_stroke_info(b, contorno).unwrap();
+        d.set_layer_locked(capa, true).unwrap();
+        let antes = d.clone();
+        assert_eq!(d.invert_all(), Err(DocumentError::LayerLocked(capa)));
+        assert_eq!(d, antes, "ni siquiera el contorno editable cambió");
+        // Sin contornos: Ok(0) y sin cambios.
+        let mut vacio = doc();
+        assert_eq!(vacio.invert_all(), Ok(0));
     }
 }
