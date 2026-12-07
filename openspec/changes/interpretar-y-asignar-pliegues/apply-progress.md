@@ -233,7 +233,14 @@ Mutaciones (tras verde; cada una restaurada después):
 
 ### Tests corridos (todos `--profile ci`)
 
-TESTS_PENDIENTES
+- `cargo test -p engine --profile ci --lib`: 95 passed, 5 ignored (los mismos de antes; +2 unitarios del overlay).
+- Integración `engine` (15 archivos: `flat_layers_{cells,constraints,math,overlay,search,solver,sweep_status}`, `flat_figure_{thickness,triangulate,verify,zfield}`, `flat_fold_test`, `flat_diagnosis_test`, `flat_portability_test`, `mv_assign_test`): 195 passed, 0 failed.
+- `cargo test -p figure-protocol --profile ci` (huellas doradas de la figura, que pasan por el resolvedor de capas): 83 passed, 31 ignored, 0 failed.
+- Proptest de abanicos con 8192 casos (una vez, cambio temporal revertido): ok.
+- Muestra al azar de 24 000 llamadas (arnés temporal fuera del repo): tabla de arriba.
+- `cargo fmt --all -- --check` y `cargo clippy -p engine --all-targets --profile ci -- -D warnings`: ok.
+
+Commit: `6066511 fix(engine): el eps adaptativo del overlay solo acepta grafos fieles a las líneas`.
 
 ### Archivos
 | Archivo | Acción |
