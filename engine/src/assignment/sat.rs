@@ -28,6 +28,11 @@ impl Lit {
     pub fn neg(var: usize) -> Self {
         Lit { var, negado: true }
     }
+
+    /// Valor del literal en un modelo guardado con [`SatSolver::model`].
+    pub fn eval(self, model: &[bool]) -> bool {
+        model[self.var] != self.negado
+    }
 }
 
 impl Not for Lit {
@@ -158,6 +163,12 @@ impl SatSolver {
     /// Valor del literal en el ultimo modelo (tras `Sat`).
     pub fn value(&self, l: Lit) -> bool {
         self.s.value_lit(a_batsat(l, &self.vars)) == lbool::TRUE
+    }
+
+    /// El ultimo modelo entero (tras `Sat`): el valor de cada variable, por indice. Sirve para
+    /// guardarlo antes de otra llamada (que lo pisa).
+    pub fn model(&self) -> Vec<bool> {
+        (0..self.vars.len()).map(|v| self.value(Lit::pos(v))).collect()
     }
 
     /// Conflictos totales del solver (contador propio de BatSat).

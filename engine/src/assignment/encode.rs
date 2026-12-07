@@ -16,7 +16,7 @@
 //! pliegue «plegado», y `m` libre = la M/V dibujada (el marcador del patrón).
 
 use crate::assignment::domain::{CreaseDomain, FoldDomain, MvDomain};
-use crate::assignment::sat::{Lit, SatSolver};
+use crate::assignment::sat::{Lit, SatResult, SatSolver};
 use crate::assignment::table::{LocalTables, LocalVerdict};
 use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
 
@@ -144,12 +144,176 @@ pub fn encode(
     Ok(Encoding { solver, creases, activations, parity })
 }
 
+/// Totalizador «al menos» RECORTADO (Bailleux-Boufkhad 2003; recorte de Büttner-Rintanen 2005):
+/// salidas `out[j]` con `Σ lits ≥ j+1 ⇒ out[j]`, solo hasta `min(n, ub+1)` salidas. Basta la
+/// dirección «al menos» para acotar por ARRIBA: asumir `¬out[k]` (k ≤ ub) es «a lo sumo k».
+///
+/// BatSat no trae cardinalidad: este es propio. Árbol binario; en cada nodo, `a_i ∧ b_j ⇒
+/// r_{i+j}` para `1 ≤ i+j ≤ ub+1` (con `a_0 = b_0 = cierto`), y ningún nodo guarda más de
+/// `ub+1` salidas: el tamaño es O(n·ub) en vez de O(n²).
+pub fn totalizer(solver: &mut SatSolver, lits: &[Lit], ub: usize) -> Vec<Lit> {
+    let tope = ub + 1;
+    match lits.len() {
+        0 => Vec::new(),
+        1 => vec![lits[0]],
+        n => {
+            let a = totalizer(solver, &lits[..n / 2], ub);
+            let b = totalizer(solver, &lits[n / 2..], ub);
+            let r: Vec<Lit> = (0..(a.len() + b.len()).min(tope))
+                .map(|_| Lit::pos(solver.new_var(false)))
+                .collect();
+            for i in 0..=a.len() {
+                for j in 0..=b.len() {
+                    let suma = i + j;
+                    if suma == 0 || suma > r.len() {
+                        continue;
+                    }
+                    let mut clausula = Vec::with_capacity(3);
+                    if i > 0 {
+                        clausula.push(!a[i - 1]);
+                    }
+                    if j > 0 {
+                        clausula.push(!b[j - 1]);
+                    }
+                    clausula.push(r[suma - 1]);
+                    solver.add_clause(&clausula);
+                }
+            }
+            r
+        }
+    }
+}
+
+/// Estado del descenso.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DescentStatus {
+    /// Sigue (una llamada al solver por paso).
+    Running,
+    /// El mínimo de literales de coste ciertos, PROBADO (la cota siguiente es `Unsat`). El
+    /// modelo se lee con [`CountDescent::best_value`].
+    Optimal { count: usize },
+    /// Sin modelo ni siquiera sin cota.
+    Infeasible,
+    /// Tope de conflictos agotado antes de probar el mínimo (NUNCA `Infeasible`).
+    TooExpensive { explored: u64 },
+}
+
+/// Mínimo número de literales de coste ciertos por DESCENSO con asunciones (búsqueda lineal
+/// SAT-UNSAT): cada modelo con `c` ciertos añade la asunción «a lo sumo `c−1`» (`¬out[c−1]`
+/// del [`totalizer`]) hasta que el solver dice `Unsat`. El totalizador se construye UNA vez,
+/// con el UB del primer modelo (recorte a UB+1); los modelos siguientes solo bajan la cota.
+///
+/// Un paso = UNA llamada al solver con presupuesto `slice` conflictos: el troceo del llamador no
+/// cambia la secuencia de llamadas ni el resultado.
+pub struct CountDescent {
+    solver: SatSolver,
+    assumptions: Vec<Lit>,
+    costs: Vec<Lit>,
+    outputs: Vec<Lit>,
+    /// Cota en vigor (`¬out[k]`), si la hay.
+    bound: Option<Lit>,
+    best: Option<(usize, Vec<bool>)>,
+    first: Option<usize>,
+    slice: u64,
+    cap: u64,
+    base: u64,
+    done: Option<DescentStatus>,
+}
+
+impl CountDescent {
+    /// `assumptions`: las que valen siempre (p. ej. las activaciones de los vértices).
+    pub fn new(
+        solver: SatSolver,
+        assumptions: Vec<Lit>,
+        costs: Vec<Lit>,
+        slice: u64,
+        cap: u64,
+    ) -> Self {
+        let base = solver.conflicts();
+        CountDescent {
+            solver,
+            assumptions,
+            costs,
+            outputs: Vec::new(),
+            bound: None,
+            best: None,
+            first: None,
+            slice: slice.max(1),
+            cap,
+            base,
+            done: None,
+        }
+    }
+
+    /// Conflictos gastados desde que empezó.
+    pub fn explored(&self) -> u64 {
+        self.solver.conflicts() - self.base
+    }
+
+    /// Salidas del totalizador construidas (0 si aún no hizo falta).
+    pub fn outputs(&self) -> usize {
+        self.outputs.len()
+    }
+
+    /// Literales de coste ciertos en el PRIMER modelo (el UB del recorte).
+    pub fn first_count(&self) -> Option<usize> {
+        self.first
+    }
+
+    /// Valor de `lit` en el mejor modelo hallado (falso si no hay ninguno).
+    pub fn best_value(&self, lit: Lit) -> bool {
+        self.best.as_ref().is_some_and(|(_, m)| lit.eval(m))
+    }
+
+    /// Una llamada al solver.
+    pub fn step(&mut self) -> DescentStatus {
+        if let Some(d) = &self.done {
+            return d.clone();
+        }
+        let mut asu = self.assumptions.clone();
+        asu.extend(self.bound);
+        let status = match self.solver.solve(&asu, Some(self.slice)) {
+            SatResult::Undef if self.explored() >= self.cap => {
+                Some(DescentStatus::TooExpensive { explored: self.explored() })
+            }
+            SatResult::Undef => None,
+            // Con cota: no hay nada mejor que el mejor modelo. Sin cota: no hay modelo.
+            SatResult::Unsat => Some(match &self.best {
+                Some((count, _)) => DescentStatus::Optimal { count: *count },
+                None => DescentStatus::Infeasible,
+            }),
+            SatResult::Sat => {
+                let model = self.solver.model();
+                let count = self.costs.iter().filter(|l| l.eval(&model)).count();
+                self.first.get_or_insert(count);
+                self.best = Some((count, model));
+                if count == 0 {
+                    Some(DescentStatus::Optimal { count: 0 })
+                } else {
+                    if self.outputs.is_empty() {
+                        self.outputs = totalizer(&mut self.solver, &self.costs, count - 1);
+                    }
+                    self.bound = Some(!self.outputs[count - 1]);
+                    None
+                }
+            }
+        };
+        match status {
+            Some(s) => {
+                self.done = Some(s.clone());
+                s
+            }
+            None => DescentStatus::Running,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::assignment::domain::crease_domain;
     use crate::assignment::role::CreaseRole;
-    use crate::assignment::sat::SatResult;
+
     use crate::assignment::table::tests::{del_vertice, dominios, permitida, vertice_interior};
     use crate::assignment::table::{build_tables, LocalVerdict};
     use crate::cp::CreasePattern;
@@ -259,5 +423,124 @@ mod tests {
         let doms = dominios(&cp, CreaseRole::Ridge);
         let tablas = build_tables(&cp, &doms).expect("tablas");
         assert!(encode(&cp, &doms, &tablas).expect("codifica").parity.is_none());
+    }
+
+    /// Generador congruencial determinista (sin dependencias): instancias reproducibles.
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            self.0 >> 33
+        }
+    }
+
+    /// Corre el descenso hasta el final (con tope de pasos para que el test termine).
+    fn descender(d: &mut CountDescent) -> DescentStatus {
+        for _ in 0..10_000 {
+            match d.step() {
+                DescentStatus::Running => {}
+                fin => return fin,
+            }
+        }
+        panic!("el descenso no termina");
+    }
+
+    #[test]
+    fn totalizer_recorta_a_ub_mas_1() {
+        // (1) Salidas: `min(n, ub+1)`, y asumir `¬out[k]` es EXACTAMENTE «a lo sumo k ciertos»
+        // para todo k que cubren (comparado con la enumeración de las 2^n asignaciones).
+        for n in 1..=6usize {
+            for ub in 0..n + 1 {
+                let mut s = SatSolver::new();
+                let lits: Vec<Lit> = (0..n).map(|_| Lit::pos(s.new_var(false))).collect();
+                let out = totalizer(&mut s, &lits, ub);
+                assert_eq!(out.len(), n.min(ub + 1), "n {n}, ub {ub}: recorte a UB+1");
+                for (k, &o) in out.iter().enumerate() {
+                    for x in 0u32..1 << n {
+                        let mut asu: Vec<Lit> =
+                            (0..n).map(|i| fijar(lits[i], x & (1 << i) != 0)).collect();
+                        asu.push(!o);
+                        let r = s.solve(&asu, None);
+                        let cabe = x.count_ones() as usize <= k;
+                        assert_eq!(r == SatResult::Sat, cabe, "n {n}, ub {ub}, k {k}, x {x:b}");
+                    }
+                }
+            }
+        }
+
+        // (2) Descenso por asunciones = mínimo de la fuerza bruta, en instancias al azar
+        // pequeñas (cláusulas de 2-3 literales sobre n variables de coste y 2 auxiliares). Y el totalizador del
+        // descenso se construye con el UB del PRIMER modelo: nunca más de UB+1 salidas.
+        let mut rng = Lcg(0x5eed);
+        let (mut factibles, mut infactibles, mut con_descenso) = (0, 0, 0);
+        for caso in 0..400 {
+            let n = 2 + (caso % 7);
+            let total = n + 2;
+            let m = 1 + (rng.next() as usize % (4 * total));
+            let clausulas: Vec<Vec<(usize, bool)>> = (0..m)
+                .map(|_| {
+                    let ancho = 2 + (rng.next() as usize % 2);
+                    (0..ancho)
+                        .map(|_| (rng.next() as usize % total, rng.next().is_multiple_of(2)))
+                        .collect()
+                })
+                .collect();
+            let cumple = |x: u32| {
+                clausulas.iter().all(|c| c.iter().any(|&(v, pos)| (x & (1 << v) != 0) == pos))
+            };
+            let minimo = (0u32..1 << total)
+                .filter(|&x| cumple(x))
+                .map(|x| (x & ((1 << n) - 1)).count_ones() as usize)
+                .min();
+            let mut s = SatSolver::new();
+            // Polaridad «cierto» en el coste: el primer modelo NO es el mínimo, hay descenso.
+            let vars: Vec<Lit> = (0..total).map(|_| Lit::pos(s.new_var(true))).collect();
+            for c in &clausulas {
+                let lits: Vec<Lit> = c.iter().map(|&(v, pos)| fijar(vars[v], pos)).collect();
+                s.add_clause(&lits);
+            }
+            let costes = vars[..n].to_vec();
+            let mut d = CountDescent::new(s, Vec::new(), costes, 1_000, u64::MAX);
+            match (descender(&mut d), minimo) {
+                (DescentStatus::Optimal { count }, Some(min)) => {
+                    assert_eq!(count, min, "caso {caso}: mínimo de la fuerza bruta");
+                    let modelo: u32 =
+                        (0..total).filter(|&v| d.best_value(vars[v])).map(|v| 1 << v).sum();
+                    assert!(cumple(modelo), "caso {caso}: el modelo cumple las cláusulas");
+                    assert_eq!((modelo & ((1 << n) - 1)).count_ones() as usize, min);
+                    let primero = d.first_count().expect("hubo un primer modelo");
+                    assert!(d.outputs() <= primero, "caso {caso}: recorte a UB+1");
+                    factibles += 1;
+                    con_descenso += usize::from(primero > min);
+                }
+                (DescentStatus::Infeasible, None) => infactibles += 1,
+                (otro, min) => panic!("caso {caso}: {otro:?} frente a la fuerza bruta {min:?}"),
+            }
+        }
+        assert!(
+            factibles > 50 && infactibles > 5 && con_descenso > 20,
+            "el test no es vacío: {factibles} factibles, {infactibles} infactibles, \
+             {con_descenso} con descenso"
+        );
+
+        // (3) Las asunciones base cuentan, y el tope da `TooExpensive`, nunca `Infeasible`.
+        let mut s = SatSolver::new();
+        let a = Lit::pos(s.new_var(true));
+        let b = Lit::pos(s.new_var(true));
+        s.add_clause(&[a, b]);
+        let mut d = CountDescent::new(s, vec![!a], vec![a, b], 1_000, u64::MAX);
+        assert_eq!(descender(&mut d), DescentStatus::Optimal { count: 1 });
+        assert!(d.best_value(b) && !d.best_value(a));
+        let mut p = SatSolver::new();
+        crate::assignment::sat::tests::palomar(&mut p, 10);
+        let mut d = CountDescent::new(p, Vec::new(), Vec::new(), 10, 100);
+        match descender(&mut d) {
+            DescentStatus::TooExpensive { explored } => assert!(explored >= 100),
+            otro => panic!("se esperaba TooExpensive: {otro:?}"),
+        }
     }
 }
