@@ -284,3 +284,60 @@ fn aceptar_propuesta_y_ctrl_z_identico() {
     assert!(propose(&ruidoso, ProposalParams::default()).unwrap().proposals().is_empty());
     let _ = binding_hash(&ruidoso);
 }
+
+/// 8.5 — GARANTIZA: el conjunto de propuestas está ATADO a la huella del documento. Al aceptar
+/// una, las demás se re-atan a la huella nueva y se pueden aceptar; cualquier OTRA edición que
+/// cambie lo que se pliega (o las referencias grises, que `validation_hash` no ve) lo descarta
+/// entero sin tocar nada; lo que no cambia el patrón (una guía, renombrar una capa) no.
+#[test]
+fn propuestas_atadas_al_hash() {
+    let huecos = [((1.0, 1.0), (1.0, 2.0)), ((3.0, 3.0), (4.0, 3.0))];
+    let original = plisado(5, &huecos);
+
+    // Aceptar una re-ata la otra.
+    let mut doc = original.clone();
+    let mut set = propose(&doc, ProposalParams::default()).unwrap();
+    assert_eq!(set.proposals().len(), 2, "{:?}", set.proposals());
+    assert_eq!(set.hash(), binding_hash(&doc));
+    set.accept(&mut doc, 0).expect("la primera");
+    assert_eq!(set.hash(), binding_hash(&doc), "re-atado a la huella nueva");
+    assert_eq!(set.proposals().len(), 1);
+    set.accept(&mut doc, 0).expect("la segunda sigue valiendo");
+    assert!(propose(&doc, ProposalParams::default()).unwrap().proposals().is_empty());
+
+    // Tras aceptar y deshacer, el conjunto (atado a lo aceptado) ya no vale para lo deshecho.
+    let mut doc = original.clone();
+    let mut set = propose(&doc, ProposalParams::default()).unwrap();
+    set.accept(&mut doc, 0).unwrap();
+    let mut deshecho = original.clone();
+    assert_eq!(set.accept(&mut deshecho, 0), Err(AcceptError::Stale));
+    assert_eq!(deshecho, original);
+
+    // Otra edición del patrón: se descarta entero, sin tocar nada.
+    let mut doc = original.clone();
+    let mut set = propose(&doc, ProposalParams::default()).unwrap();
+    doc.add_crease((0.5, 0.0), (0.5, 5.0), SegmentAssignment::Mountain).unwrap();
+    let editado = doc.clone();
+    assert_eq!(set.accept(&mut doc, 0), Err(AcceptError::Stale));
+    assert_eq!(doc, editado);
+    assert!(set.proposals().is_empty(), "descartado");
+    assert!(!set.refresh(&doc));
+
+    // Mover una referencia gris no cambia `validation_hash`, pero SÍ descarta su promoción.
+    let mut doc = plisado(4, &[HUECO]);
+    let g = gris(&mut doc, (1.0012, 2.0005), (1.999, 2.0));
+    let mut set = propose(&doc, ProposalParams::default()).unwrap();
+    assert!(matches!(set.proposals(), [Proposal::PromoteReference { .. }]));
+    let huella = doc.validation_hash();
+    doc.set_element_endpoints(g, (1.0, 2.0), (1.5, 2.0)).unwrap();
+    assert_eq!(doc.validation_hash(), huella);
+    assert_eq!(set.accept(&mut doc, 0), Err(AcceptError::Stale));
+
+    // Lo que no cambia el patrón ni las referencias no descarta nada.
+    let mut doc = original.clone();
+    let mut set = propose(&doc, ProposalParams::default()).unwrap();
+    doc.add_guide(editor_core::document::GuideAxis::Vertical, 2.5).unwrap();
+    assert!(set.refresh(&doc));
+    assert_eq!(set.proposals().len(), 2);
+    set.accept(&mut doc, 1).expect("sigue valiendo");
+}
