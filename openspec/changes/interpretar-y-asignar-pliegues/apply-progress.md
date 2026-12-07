@@ -369,3 +369,57 @@ Quitar el filtro `is_fold()` de `InterpretJob::new` no rompe ningún test: los t
 
 ### Siguiente
 2.5: del `LocalSolution` al `MvAssignJob` (CP' con `¬f` → `Flat`, contornos y `MvReal` fijados) y primer veredicto global `Assigned` en `engine/tests/interpret_assign_test.rs`.
+
+## Lote 2 — 2.5: del SAT local a las capas globales (`Assigned`) (2026-12-07)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 --test interpret_assign_test`.
+
+### Lectura del diseño frente a la pista del ejecutor anterior
+La pista («CP' con `¬f`→`Flat`, contornos y `MvReal` fijados») coincide con D5, con DOS matices que no decía:
+- Los pliegues plegados con M/V LIBRE (`Ridge`, `Completion`, `Free`, `Hinge`/`Reference` promovidos y plegados) quedan LIBRES en `MvAssignJob`; solo `Contour` (con la M/V que dicta la `P` del SAT) y `MvReal` (la dibujada) se fijan. El M/V local de los libres es una elección del SAT que el global NO hereda.
+- Un trazo `NotVariable` que sí era M/V en el patrón (una `Reference` sin promover con marcador) pasa a `Flat` en CP' (no se pliega ni entra en las capas); sin eso el marcador contaría como pliegue fijado.
+
+### Evidencia TDD
+
+| Test (`engine/tests/interpret_assign_test.rs`) | RED (razón correcta) | GREEN |
+|---|---|---|
+| `interpret_estructural_sintetico_solved` (papel 2×2, dos crestas, diagonal `Hinge` esquina→centro: con ella plegada el centro es de grado 5) | E0599 «no variant named `Assigned` found for enum `InterpretOutcome`» (el job terminaba en `LocalSolution`, sin fase global) | `Assigned`: la diagonal es lo único en `unfolded`, sale `Flat`, las 4 crestas cumplen Maekawa (|M−V|=2), bordes intactos |
+| `el_troceo_no_cambia_el_veredicto_global` | (mismo E0599) | `step(1)` == `step(MAX)` |
+| `los_mvreal_quedan_fijados_en_el_global` | (mismo) | 3 `MvReal` monte + 1 cresta ⇒ los 3 intactos y la cresta valle |
+| `los_contornos_quedan_fijados_en_el_global` | (mismo) | 3 `Contour{0}` + cresta ⇒ los 3 monte (la `P` inicial del SAT) y la cresta valle; sin fijarlos, el asignador voltea a «más valles» |
+| `sin_pliegues_libres_no_se_buscan_capas` | (mismo) | todo `MvReal` ⇒ `Assigned{layers_checked:false}` |
+| `la_referencia_sin_promover_queda_sin_plegar_aunque_traiga_marcador` | (mismo) | añadido tras ver la mutación M4 sobrevivir sin él |
+
+Nota honesta: el RED es de compilación (la API no existía), como en 2.2-2.4; los tests dieron verde a la primera tras el GREEN. La fuerza de los tests la dan las mutaciones.
+
+Mutaciones (tras verde, cada una restaurada; salida en el log del ejecutor):
+
+| Mutante | Resultado |
+|---|---|
+| M1 `Unfolded` sin pasar a `Flat` | CAZADO (`interpret_estructural_sintetico_solved`) |
+| M2 `MvReal` libre en vez de fijo | CAZADO (`los_mvreal_quedan_fijados…`, `sin_pliegues_libres…`) |
+| M3 contornos libres (además de la M/V del SAT) | CAZADO (`los_contornos_quedan_fijados…`) |
+| M4 `NotVariable` con marcador sin pasar a `Flat` | sobrevivió al primer juego → test 6 añadido → CAZADO |
+| M5 `unfolded` sin rellenar | CAZADO |
+| M6 `layers_checked` siempre `true` | CAZADO (`sin_pliegues_libres…`) |
+| M7 los libres nunca libres | CAZADO (2 tests) |
+| M8 polaridad de contorno invertida | CAZADO (`los_contornos…`) |
+
+### Decisiones tomadas (no estaban escritas)
+- `InterpretOutcome::LocalSolution` DESAPARECE: lo sustituye `Assigned{assigned: mv_assign::Assigned, unfolded: Vec<usize> (índices de la entrada que el SAT dejó «sin plegar»), unchecked, rounds, layers_checked}`. El test de 2.4 `interpret_job_independiente_del_troceo` se adapta: comprueba que la asignación de las CAPAS cumple las tablas locales (no el modelo del SAT). Añadidos `InterpretOutcome::Unsatisfiable{conflict: Unsatisfiability, rounds}` y `InterpretOutcome::Global(GlobalFailure::{NotFlat{issues}, PinnedVertices{vertices}, Failed(String)})`; `TooExpensive{stage: Global}` cuando las capas se rinden. El cierre del enum es la 2.9.
+- Sin NINGÚN pliegue libre (todo `Contour`/`MvReal`/sin plegar), `MvAssignJob` diría `NothingFree` sin mirar capas: `InterpretJob` devuelve `Assigned` con `layers_checked: false` y la asignación de CP', en vez de fingir una comprobación. Riesgo declarado: ese veredicto no verifica el orden global de capas (la UI deberá tratarlo como «cumple las tablas locales»). Si se prefiere verificar siempre, es una tarea nueva (pasar CP' fijado por `FlatLayerJob`).
+- `InterpretParams` gana `assign: AssignParams` (topes y tolerancia de las capas; por defecto `work_cap` 400) y pierde `Eq` (`AssignParams` lleva `f64`). `InterpretPhase::Global` con `total = 0` (sin total conocido). Una unidad de la fase global = una de `MvAssignJob::step(1)`, así el troceo no cambia el resultado.
+- `Unsatisfiable` aquí es el conflicto de la PRIMERA vuelta: hasta la 2.7 (nogoods) no se itera, así que todavía no es el «cláusula vacía» del diseño. `rounds` vale siempre 1.
+- No se tocó el contrato de `MvAssignJob` (D5).
+
+### No probado (declarado)
+Las ramas `Unsatisfiable`, `TooExpensive{Global}` y `GlobalFailure::*` están implementadas y mapeadas pero NINGÚN test las provoca todavía (necesitan un patrón localmente válido y globalmente imposible, y un tope agotado: 2.7 y 2.8 los traen). Quitar la ramas del mapeo no rompe nada hoy.
+
+### Incidencias del entorno
+Dos bucles de mutación lanzados a la vez (uno quedó vivo tras matar su `cargo`) pisaron `job.rs` unos minutos; se paró todo y se repitió M3-M8 en una sola pasada limpia, y `job.rs` se verificó idéntico al original (`diff`) antes de la verificación final.
+
+### Archivos
+| Archivo | Acción |
+|---|---|
+| `engine/src/assignment/job.rs` | fase GLOBAL (`GlobalRun`, `start_global`, `global_outcome`), `Assigned`/`Unsatisfiable`/`Global`/`GlobalFailure`, `InterpretParams.assign`; test de 2.4 adaptado |
+| `engine/tests/interpret_assign_test.rs` | nuevo, 6 tests |
