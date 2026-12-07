@@ -423,3 +423,29 @@ Dos bucles de mutación lanzados a la vez (uno quedó vivo tras matar su `cargo`
 |---|---|
 | `engine/src/assignment/job.rs` | fase GLOBAL (`GlobalRun`, `start_global`, `global_outcome`), `Assigned`/`Unsatisfiable`/`Global`/`GlobalFailure`, `InterpretParams.assign`; test de 2.4 adaptado |
 | `engine/tests/interpret_assign_test.rs` | nuevo, 6 tests |
+
+## Lote 2 — 2.5b: sin libres también se comprueban las capas (2026-12-07)
+
+Decisión del usuario («comprobar siempre»). Antes, sin ningún pliegue libre `InterpretJob` devolvía `Assigned{layers_checked:false}` sin mirar capas; una M/V fijada puede no tener orden (Hu Tao al 50 % fijado da `Unsatisfiable` por TacoTortilla).
+
+### Evidencia TDD
+- RED (razón correcta): `sin_libres_tambien_se_comprueban_las_capas` (tira de paneles 2,1,2 con valle+valle, todo `MvReal`; vértices de borde, sin tablas locales) falló con `Assigned { ..., layers_checked: false }` en vez de `Unsatisfiable`; `sin_libres_con_el_tope_agotado_es_demasiado_caro_en_global` falló igual con `Assigned`. `sin_libres_que_pliega...` (valle+monte) ya pasaba (es el control: sigue `Assigned`).
+- GREEN: `MvAssignJob::new_checking` (`pub(crate)`) + `build(.., check_when_nothing_free)` en `mv_assign.rs`; `start_global` lo usa cuando no hay libres; se borra el atajo. Tests: imposible ⇒ `Unsatisfiable{rounds:1}` con caras < 3 y mismo veredicto con `step(1)` y `step(∞)`; posible ⇒ `Assigned{free:0, pinned:2}` con la asignación intacta; rejilla 4x4 con su M/V hallada, `work_cap=Some(0)` ⇒ `TooExpensive{Global}` y con el tope por defecto ⇒ `Assigned`.
+- Mutantes (uno a uno, restaurado y verificado con `diff`): M1 `new_checking`→`new` (4 tests caen), M2 invertir `free.any` (7 caen), M3 `new_checking` con todo libre (3 caen), M4 `rounds+1` en `Unsatisfiable` (cae el de imposible). Todos CAZADOS.
+
+### Decisiones
+- `layers_checked` ELIMINADO del enum: siempre `true`; grep en el workspace: solo `engine::assignment` y su test. No hay caso legítimo sin comprobar.
+- Contrato público de `MvAssignJob` (D5) intacto: `new` sigue diciendo `NothingFree`; solo se añade un constructor `pub(crate)` que comparte `build`.
+- El test de 2.5 `sin_pliegues_libres_no_se_buscan_capas` se reescribe como `sin_pliegues_libres_el_asignado_conserva_lo_fijado` (ya no afirma `layers_checked=false`).
+- Incidencia: un primer `cargo test` sin `CARGO_TARGET_DIR` compiló en `target/` del worktree (el entorno no persiste entre llamadas); matado y borrado.
+
+### Riesgos
+- Sin libres, el coste ya no es nulo: patrones grandes totalmente fijados pagan la búsqueda de capas (acotada por `assign.work_cap`; si se agota ⇒ `TooExpensive{Global}`).
+- No se halló un caso pequeño totalmente fijado que necesite búsqueda más allá de la semilla salvo la rejilla 4x4 con tope 0; el tope solo se ejercita con ese caso.
+
+### Archivos
+| Archivo | Acción |
+|---|---|
+| `engine/src/mv_assign.rs` | `new_checking` + `build` (nuevo `pub(crate)`, `new` igual) |
+| `engine/src/assignment/job.rs` | sin atajo; `layers_checked` fuera |
+| `engine/tests/interpret_assign_test.rs` | 3 tests nuevos, 1 reescrito |

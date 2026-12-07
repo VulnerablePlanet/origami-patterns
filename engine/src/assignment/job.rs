@@ -26,9 +26,7 @@ use crate::assignment::table::{
 };
 use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
 use crate::flat_layers::job::Unsatisfiability;
-use crate::mv_assign::{
-    AssignOutcome, AssignParams, AssignStatus, Assigned, MvAssignJob, SolutionCount,
-};
+use crate::mv_assign::{AssignOutcome, AssignParams, AssignStatus, Assigned, MvAssignJob};
 
 /// Conflictos del SAT por unidad (una rebanada). PROVISIONAL: lo fija la calibración (11.2),
 /// igual en escritorio y web.
@@ -134,9 +132,6 @@ pub enum InterpretOutcome {
         unchecked: usize,
         /// Vueltas del bucle SAT → global (con nogoods, 2.7, puede ser más de una).
         rounds: u32,
-        /// `false` = no había ningún pliegue libre y las capas NO se buscaron: CP' cumple las
-        /// tablas locales, pero el orden global de capas no se ha comprobado.
-        layers_checked: bool,
     },
     /// Las capas no admiten NINGUNA asignación de los libres con lo elegido por el SAT.
     /// (Sin nogoods, 2.7, es el conflicto de la primera vuelta.)
@@ -423,42 +418,22 @@ impl InterpretJob {
                 }
             }
         }
-        if !free.iter().any(|&f| f) {
-            // Nada libre: `MvAssignJob` no buscaría capas (`NothingFree`). CP' ya es la
-            // asignación; se dice que las capas no se comprobaron.
-            let pinned = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
-            let assigned = Assigned {
-                assignment: cp.creases.iter().map(|c| c.assignment).collect(),
-                free: 0,
-                pinned,
-                mountains: 0,
-                valleys: 0,
-                solutions: SolutionCount { distinct: 1, exact: true },
-            };
-            return State::Done(InterpretOutcome::Assigned {
-                assigned,
-                unfolded,
-                unchecked,
-                rounds: 1,
-                layers_checked: false,
-            });
-        }
-        let job = Box::new(MvAssignJob::new(&cp, &free, self.params.assign));
+        // Sin NINGÚN libre también se buscan las capas: una M/V fijada puede no tener orden.
+        let job = Box::new(if free.iter().any(|&f| f) {
+            MvAssignJob::new(&cp, &free, self.params.assign)
+        } else {
+            MvAssignJob::new_checking(&cp, self.params.assign)
+        });
         State::Global(Box::new(GlobalRun { job, unfolded, unchecked, rounds: 1 }))
     }
 
     fn global_outcome(g: GlobalRun) -> InterpretOutcome {
         let GlobalRun { job, unfolded, unchecked, rounds } = g;
         let explored = job.units_done();
-        let assigned = |assigned, layers_checked| InterpretOutcome::Assigned {
-            assigned,
-            unfolded: unfolded.clone(),
-            unchecked,
-            rounds,
-            layers_checked,
-        };
         match job.into_outcome() {
-            Some(AssignOutcome::Assigned(a)) => assigned(a, true),
+            Some(AssignOutcome::Assigned(assigned)) => {
+                InterpretOutcome::Assigned { assigned, unfolded, unchecked, rounds }
+            }
             Some(AssignOutcome::Unsatisfiable(conflict)) => {
                 InterpretOutcome::Unsatisfiable { conflict, rounds }
             }
@@ -483,7 +458,7 @@ impl InterpretJob {
             Some(AssignOutcome::Failed(e)) => {
                 InterpretOutcome::Global(GlobalFailure::Failed(format!("{e:?}")))
             }
-            // `start_global` ya resolvió el caso sin libres: no llega aquí.
+            // `new_checking` no devuelve `NothingFree` y con libres tampoco: no llega aquí.
             Some(AssignOutcome::NothingFree) | None => InterpretOutcome::Global(
                 GlobalFailure::Failed("las capas no devolvieron veredicto".into()),
             ),
