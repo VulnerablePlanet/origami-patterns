@@ -54,6 +54,15 @@
 //!    el barrido cuenta como uno que no cierra. Con el criterio original el resolvedor NO era
 //!    invariante por giro en abanicos plegados (`Solved` falso o `MissingVariable` según el
 //!    giro): ver la documentación de [`overlay`].
+//! 9. `error_faces` sigue también la traza de las variables forzadas en el nivel en curso
+//!    (pendientes: tienen padre en `bp` pero aún no están en `ba`). La propagación es por
+//!    niveles y Flat-Folder escribe `BA` al momento; sin esto, cuando dos restricciones del
+//!    mismo nivel forzaban valores opuestos, la explicación perdía una rama y las caras en
+//!    conflicto no bastaban para reproducir el conflicto (tira 1,1,1,1,1,2 con el primer
+//!    pliegue sin plegar y cuatro valles: faltaba la cara 1, la que lleva las taco-tortilla
+//!    que existen por su borde sin plegar). Las caras en conflicto
+//!    pueden ser MÁS que en el original; los nogoods del asignador por roles
+//!    (`assignment::nogood`) dependen de que la explicación sea completa.
 //!
 //! Este módulo es ADITIVO: `layer_order`, `LayerCertificate` y `box_pleating` no se tocan.
 

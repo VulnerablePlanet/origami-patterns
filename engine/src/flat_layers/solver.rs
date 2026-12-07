@@ -404,6 +404,11 @@ impl<'a> Propagator<'a> {
     /// `error_faces`: las caras implicadas en el conflicto de la restricción `ty` sobre
     /// `faces`: las de las variables de la restricción y, siguiendo la traza `bp`, las de
     /// todas las que llevaron a asignarlas. Ordenadas y sin repetir.
+    ///
+    /// Una variable forzada en el nivel EN CURSO todavía no está en `ba` (está pendiente) pero
+    /// ya tiene su padre en `bp`: también se sigue. Sin eso, cuando dos restricciones del mismo
+    /// nivel la fuerzan a valores opuestos, se perdía la rama de una de ellas y la explicación
+    /// quedaba incompleta (desviación nº 9 respecto de Flat-Folder, ver el módulo).
     pub fn error_faces(
         &mut self,
         ty: ConstraintType,
@@ -420,7 +425,8 @@ impl<'a> Propagator<'a> {
         let mut list: Vec<[u32; 4]> = Vec::new();
         while let Some(i) = vars.pop() {
             seen.insert(i);
-            if ba.get(i).copied().unwrap_or(0) == 0 {
+            let pendiente = matches!(bp.get(i), Some(Parent::From { .. }));
+            if ba.get(i).copied().unwrap_or(0) == 0 && !pendiente {
                 continue;
             }
             if let Some(&Parent::From { ty: pty, var, ci }) = bp.get(i) {

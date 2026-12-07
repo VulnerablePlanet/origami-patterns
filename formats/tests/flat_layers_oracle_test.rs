@@ -278,7 +278,12 @@ fn la_preparacion_de_los_generados_coincide_con_flat_folder() {
         (
             "miura beta 1.2",
             cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
-            "UNSAT\ttaco-tortilla\t0,1,4\t0,1,4",
+            // El JS da las caras en conflicto 0,1,4; el port, 0,1,4,5 (desviación nº 9 de
+            // `engine::flat_layers`: `error_faces` sigue también las variables pendientes del
+            // nivel). MEDIDO: 0,1,4 solas son satisfacibles y 0,1,4,5 no; la cara 5 es parte
+            // de la explicación (ver
+            // `la_explicacion_de_flat_folder_en_miura_beta_12_no_basta_y_la_cara_5_si`).
+            "UNSAT\ttaco-tortilla\t0,1,4\t0,1,4,5",
         ),
         (
             "tree_star 5",
@@ -298,6 +303,90 @@ fn la_preparacion_de_los_generados_coincide_con_flat_folder() {
     ];
     for (what, cp, expected) in cases {
         assert_eq!(prepare_line_of_cp(&cp), expected, "{what}");
+    }
+}
+
+/// ¿Hay alguna asignación de las variables con AMBAS caras en `caras` que respete la semilla y
+/// TODAS las restricciones (taco-taco, taco-tortilla, tortilla-tortilla y las transitividades
+/// reales) cuyas caras estén todas en `caras`? Fuerza bruta: solo para conjuntos pequeños.
+/// Un `false` dice que esas caras SOLAS bastan para el UNSAT (el resto de restricciones solo
+/// puede añadir conflictos, nunca quitarlos).
+fn satisfacible_con_solo(cp: &CreasePattern, caras: &[u32], reducida: bool) -> bool {
+    use engine::flat_layers::constraints::{for_each_transitivity, table, Implied};
+    use engine::flat_layers::math::unpair_key;
+    use engine::flat_layers::variables::variable_index;
+    let frame = flat_frame(cp, 1e-7).unwrap_or_else(|d| panic!("sin frame: {:?}", d.issues));
+    let input = FlatInput::from_cp(cp, &frame);
+    let g = build_overlay(&input).unwrap_or_else(|e| panic!("sin overlay: {e:?}"));
+    let problem = LayerProblem::build(&g).unwrap_or_else(|e| panic!("sin problema: {e:?}"));
+    let semilla = seed_assignment(&g, &problem, &marks_of_cp(cp), &frame.face_flipped)
+        .unwrap_or_else(|e| panic!("sin semilla: {e:?}"));
+    let dentro = |f: u32| caras.contains(&f);
+    let vars: Vec<usize> = (0..problem.bf.len())
+        .filter(|&i| {
+            let (a, b) = unpair_key(problem.bf[i]);
+            dentro(a) && dentro(b)
+        })
+        .collect();
+    let mut filas: Vec<(ConstraintType, Vec<u32>)> = Vec::new();
+    let c = &problem.constraints;
+    for f in &c.taco_taco {
+        filas.push((ConstraintType::TacoTaco, f.to_vec()));
+    }
+    for f in &c.taco_tortilla {
+        filas.push((ConstraintType::TacoTortilla, f.to_vec()));
+    }
+    for f in &c.tortilla_tortilla {
+        filas.push((ConstraintType::TortillaTortilla, f.to_vec()));
+    }
+    for_each_transitivity(&problem.bf, &g, reducida.then_some(&problem.cc), |a, b, x| {
+        filas.push((ConstraintType::Transitivity, vec![a, b, x]));
+    });
+    filas.retain(|(_, f)| f.iter().all(|&x| dentro(x)));
+    let pares = |ty: ConstraintType, f: &[u32]| -> Vec<(u32, u32)> {
+        engine::flat_layers::constraints::constraint_pairs(ty, f)
+    };
+    let libres: Vec<usize> = vars.iter().copied().filter(|&i| semilla[i] == 0).collect();
+    assert!(libres.len() <= 20, "{} variables libres: demasiadas", libres.len());
+    'asignacion: for bits in 0u32..(1 << libres.len()) {
+        let mut ba = semilla.clone();
+        for (k, &i) in libres.iter().enumerate() {
+            ba[i] = if bits >> k & 1 == 1 { 2 } else { 1 };
+        }
+        for (ty, f) in &filas {
+            let tab = table(*ty);
+            let digitos: Vec<u8> = pares(*ty, f)
+                .iter()
+                .map(|&(x, y)| {
+                    let v = ba[variable_index(&problem.bf, x as usize, y as usize)
+                        .expect("par de una restricción")];
+                    if y < x {
+                        3 - v
+                    } else {
+                        v
+                    }
+                })
+                .collect();
+            if *tab.implied(tab.code(&digitos)) != Implied::Dead {
+                continue 'asignacion;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+#[test]
+fn la_explicacion_de_flat_folder_en_miura_beta_12_no_basta_y_la_cara_5_si() {
+    // Desviación nº 9 (`engine::flat_layers`): el port da las caras en conflicto 0,1,4,5 donde
+    // el JS de Flat-Folder da 0,1,4. MEDIDO por fuerza bruta: con SOLO las caras 0,1,4 (sus
+    // variables, la semilla y todas las restricciones entre ellas, con transitividad reducida
+    // o completa) HAY asignación; con 0,1,4,5, NO. La cara 5 no sobra: la explicación de
+    // Flat-Folder es incompleta (pierde la rama de una variable forzada dentro del nivel).
+    let cp = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
+    for reducida in [true, false] {
+        assert!(satisfacible_con_solo(&cp, &[0, 1, 4], reducida), "0,1,4 reducida {reducida}");
+        assert!(!satisfacible_con_solo(&cp, &[0, 1, 4, 5], reducida), "0,1,4,5 {reducida}");
     }
 }
 
