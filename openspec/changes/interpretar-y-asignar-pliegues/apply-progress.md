@@ -998,3 +998,72 @@ Defecto ANTERIOR al cambio, destapado por la 7.4 (que lo fijaba con `("PDF", pdf
 ### Riesgos
 - Los PDF exportados ANTES de este arreglo no llevan la marca: siguen reimportándose mal (la leyenda dentro, la montaña de Impresión fuera). Reconocerlos sin marca exigiría una heurística por posición o por la forma del pie, que tocaría PDF ajenos: no se hace.
 - Defecto aparte, sin tocar: el SVG de Impresión reimportado pierde la montaña (negro continuo = contorno en `svg_import`).
+
+## Lote 8 — Aplicar, propuestas y reintento (`editor-core`) (2026-12-07)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`, HEAD de partida 96d87b9. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p editor-core --profile ci -j 2 <filtro>` (`--lib` o `--test proposals_test`/`assign_apply_test`). Mutantes con `mut.py` (scratchpad `lote8/`): copia en memoria, UNA mutación, test, restauración comprobada por md5; todos los archivos quedaron restaurados.
+
+### Qué se entrega (API nueva de `editor-core`)
+- `import`: `ImportOptions.roles: Option<&[CreaseRole]>` (en paralelo a `cp.creases`), `stroke_info_for(rol)`, `ImportError::RolesLengthMismatch`. `ImportOptions` gana el parámetro de vida `'a` (sigue `Copy`).
+- `assign_apply`: `Flat` ⇒ `FoldState::Unfolded`; `computed` en lo que cambia; `crease_elements` da dueño también a los tramos `Flat` (los «sin plegar» de un trazo).
+- `grid_inference`: `infer_noisy_lattice(extent, vertices, segments) -> Option<NoisyLattice>`, `NoisyLattice::lattice(extent) -> engine::proposals::Lattice`; constantes `MAX_NOISY_DIVISIONS` (64), `MAX_SUBDIVISION` (3), `NOISY_BULK` (0,9), `MIN_NOISY_FIT` (0,5).
+- `proposals` (módulo nuevo): `REFERENCE_GLUE_TOLERANCE`, `glued_reference`, `promote_reference` (+ `PromoteError`), `binding_hash`, `ProposalInput` + `proposal_input`, `ProposalSet` (`new`, `proposals`, `completion`, `hash`, `refresh`, `accept`) + `Accepted`/`AcceptError`, `propose`.
+- `assign_plan` (módulo nuevo): `Recalc::{Normal, IgnoreFileAssignment}`, `AssignPlan {cp, roles, promote_references, pending_references, automatic_retry, offer_ignore_file}` + `params()`, `assign_plan(doc, modo)`.
+- `document`: `EditorDocument::set_reference_info` (pública) y `set_imported_info`/`replace_element` (`pub(crate)`).
+
+### Evidencia TDD (RED / GREEN / mutación)
+- 8.1 `import_aplica_roles_y_estado` (`import.rs`): RED de compilación (E0560 `roles`, E0599 `RolesLengthMismatch`). Primer verde falló por MI fixture (`CutTooShort`: el corte entre dos verticales); con el corte desde el borde, verde. Mutantes (5, cazados): M1 bisagra fuera del `match` (lo caza el compilador, `match` exhaustivo: no cuenta), M1b bisagra `Assigned`, M2 rol cruzado (`roles[i-1]`), M3 sin comprobar el largo, M4 `Free` sin asignar.
+- 8.2 `apply_assignment_unfolded_un_ctrl_z` (`tests/assign_apply_test.rs`): RED real `(1, 0, 0)` frente a `(4, 1, 0)` (el `Flat` no tocaba nada). Mutantes (6, cazados): A1 sin `computed`, A2 un `Unassigned` con el mismo M/V no cambia, A3 los `Flat` sin dueño, A4 el marcador pisado, A5 los trozos partidos sin `info`, A6 tocar también lo que no cambia (marca al `MvReal`).
+- 8.3 `rejilla_con_ruido` (`grid_inference.rs`): RED de compilación (E0425). Mutantes (8, cazados): G1 sin subdivisión, G2 sin mayoría (`NOISY_BULK` 1: sale 16), G5 diagonal exacta, G7 sin mínimo; G3 (norma máxima en vez de euclídea) y G4 (diagonales con celda no cuadrada) SOBREVIVIERON al primer test y se cazaron añadiendo los casos 6b (0,08 + 0,08 celdas = 0,113, fuera) y 5b (papel 2 × 1).
+- 8.3b `promover_gris_pega_sus_extremos` (`tests/proposals_test.rs`): RED de compilación (E0432 `proposals`, E0599 `set_reference_info`). Mutantes (6, cazados): B1 sin preferir vértice, B2 tolerancia 0, B3 la entrada sin referencias, B5 promover sin pegar, B6 sin proyección sobre el trazo, B7 tolerancia absoluta.
+- Commits: `77436ed` (8.1), `a602418` (8.2), `3d7519f` (8.3), `682ee68` (8.3b), `07adc83` (8.4), `68c2967` (8.5), `c95226f` (8.6 + 8.7) y el de cierre (8.8, con la medición ampliada del dragón y la documentación).
+- 8.4 `aceptar_propuesta_y_ctrl_z_identico`: RED de compilación (E0432 `propose`, `AcceptError`); VERDE a la primera tras implementar. Mutantes: P1 completación sin marca, P2 sin `RequiresSnap`, P3 el ajuste no se recuerda, P5 la aceptada no sale, cazados; P4 (partir siempre), P6 (sin ordenar la cadena) y P7 (no mover lo que no tiene cadena) SOBREVIVIERON y se cazaron reforzando el test: la recta ajustada conserva ID y SENTIDO (dibujada al revés) y una línea de construcción que sale del vértice movido lo sigue. El camino «el ajuste dobla un trazo» (casi inalcanzable desde el motor: exige una recta de pendiente empinada) tiene su test unitario `un_ajuste_que_dobla_un_trazo_lo_parte_por_donde_dobla` (S1 sin fundir alineados, cazado; S2 trozos con otra asignación, sobrevivió hasta comparar la asignación, cazado).
+- 8.5 `propuestas_atadas_al_hash`: VERDE A LA PRIMERA (lo implementó la 8.4). Mutantes (4, cazados): H1 la huella sin referencias grises, H2 sin re-atar, H3 sin vaciar al descartar, H4 nunca obsoleto.
+- 8.6 `calcular_sin_aceptar_no_cambia_nada`: RED de compilación (E0432 `assign_plan`). Mutantes: C1 sin pendientes, C2 toda referencia pendiente (no solo las grises), cazados; C3 (`promote_references` siempre falso) sobrevivió y lo caza la 8.7. La regla de oro la garantiza el TIPO (`assign_plan`, `proposal_input` y `propose` toman `&EditorDocument`): no hay mutante que mute el documento sin cambiar la firma; el test fija bytes del JSON, `PartialEq` y que `push_if_changed` no apila.
+- 8.7 `recalcular_ignorando_mvreal` y `sin_mvreal_reintento_de_estado_plano`: RED de compilación (E0609 `automatic_retry`, E0599 `IgnoreFileAssignment`). Un fallo de MI fixture (corte colgante) corregido. Mutantes (4, cazados): R1 un `MvReal` sin plegar cuenta, R2 «ignorar» no libera, R3 reintento siempre, R4 (= C3) promovidas fuera.
+- Total del lote: 48 mutantes probados, 47 cazados (los 6 supervivientes iniciales se cazaron reforzando tests) y 1 no válido (M1, lo para el compilador). Ningún equivalente declarado.
+
+### 8.3 — MEDICIÓN con el dragón (`formats/tests/dragon_rejilla_test.rs`, `#[ignore]`, `ORIGAMI_FIXTURES=…\fixtures-lote5`)
+Camino: `parse_pdf` → `document_from_crease_pattern_with` CON roles (8.1) → `to_crease_pattern` → `infer_noisy_lattice` → `ProposalJob`; y después el camino completo del editor (`proposal_input` con el gris pegado y `propose`).
+- Documento: papel 373,351 × 373,346; 324 vértices y 717 pliegues sin el gris (326 / 723 con los 4 tramos grises pegados: las mismas cifras que el pegado a mano de la 5.8b).
+- Rejilla inferida: familias 22 × 22, sin diagonales, subdivisión /2 (celda 8,485). Vértices a ≤ `SNAP_MAX_MOVE_CELLS` (0,1): con /1 316 de 324 (máx 0,707: los cruces de diagonales en centros de celda); con /2 320 de 324 (máx 0,129); con /3 312. Los 4 de fuera: (153,509, 168,929) y (219,842, 168,929) a 0,129, (152,370, 168,902) y (220,981, 168,902) a 0,104 (simétricos respecto a x ≈ 186,68).
+- ¿Propone el ajuste? NO, ni con el umbral medido en celdas BASE (0,2 de /2, solo informativo: no se cambió nada). Causa medida: aun SIN umbral, llevar cada vértice a su punto de rejilla FUNDIRÍA vértices distintos en 4 puntos: {(152,370, 168,902), (152,735, 169,703), (153,509, 168,929)}, su simétrico en x ≈ 220, {(186,676, 50,913), (186,683, 51,398)} y {(186,676, 67,884), (186,684, 68,410)}. Son detalles del dibujo a 0,5-1,1 pt (0,06-0,13 celdas de /2), no ruido; el ajuste los rechaza por «mismos vértices y pliegues» antes de mirar el umbral.
+- Kawasaki: sin cambio, porque no hay ajuste (`InterpretJob` sin propuestas: 98 con residuo ≤ 0,1°, 13 por encima y 4 impares, lo mismo que la 5.8b).
+- Camino completo del editor (`proposal_input` con el gris pegado + `propose`, añadido al mismo test en el cierre): 326 vértices, 723 pliegues (4 tramos grises pegados), rejilla 22 × 22 /2 con 4 fuera (máx 0,1291), propuestas `[]`: el gris pegado no cambia la rejilla ni destapa ajuste; la promoción tampoco se propone porque la fase de propuestas no llega a la completación (siguiente punto).
+- Completación: sigue `Unavailable("Mountain sobre Valley" cerca de (50,91, 339,41))` (la 11.3a).
+- Con la rejilla de la 8.3 el `Lattice` del motor basta (celda subdividida, por ejes): NO hizo falta cambiar el contrato del motor.
+
+### Decisiones tomadas (no estaban escritas)
+- `ImportOptions` lleva los roles como campo (`Option<&'a [CreaseRole]>`): `document_from_crease_pattern_with` los consume, como pide la 8.1. Consumidores con literal (7): `client/src/file_io.rs` (2), `figure-protocol/tests/dragon_pdf_test.rs`, `formats/src/pdf_import.rs`, `formats/src/raster_import.rs` (2) y `formats/tests/pattern_import_test.rs` (2): todos `roles: None`. El cliente NO pasa aún `PatternImport.roles` (hay que llevarlo por `document_from_pattern_localizando`): queda apuntado en la tarea 10.1 para que no se pierda.
+- Un corte importado guarda su rol (`Border`) con `Assigned`; el gris, rol `Reference` y `Unassigned` sobre el elemento `Reference` (su `info` no lo lee `to_crease_pattern`).
+- `apply_assignment`: un trazo `Unassigned` cuyo M/V coincide con el marcador SÍ cambia (pasa a asignado por el cálculo, `computed`); un trazo cuyo valor y estado no cambian no se toca (así un `MvReal` respetado no se marca). Lo «sin plegar» conserva el M/V como marcador.
+- Rejilla con ruido: la tolerancia de «encaja» es `SNAP_MAX_MOVE_CELLS`, medida como el ajuste del motor (euclídea, en celdas de la rejilla SUBDIVIDIDA), para que inferir y ajustar digan lo mismo. Las divisiones base salen de la MAYORÍA (`NOISY_BULK` 0,9 de la mejor), y la subdivisión es común a los dos ejes. Diagonales solo con celda cuadrada (las de `Lattice` son las de la celda).
+- La rejilla de las propuestas se infiere de la ENTRADA del motor (con el gris pegado), porque el ajuste del motor mira todos sus vértices.
+- Pegar el gris: vértice más cercano a ≤ `REFERENCE_GLUE_TOLERANCE` (5e-4 del lado mayor, el valor de `TOLERANCIA_VERTICES` del import de PDF, que es privado en `formats`: `editor-core` no puede depender de `formats`); si no, el punto si ya está sobre el dibujo; si no, su proyección sobre el trazo más cercano. Solo las referencias con rol `Reference` (no las líneas de construcción del usuario). Si las referencias pegadas no planarizan con el dibujo (p. ej. una sobre un pliegue), las propuestas se calculan sin ellas.
+- Promover convierte la referencia EN SU SITIO (mismo ID, capa, grupo, posición) en pliegue con marcador valle, `Reference`/`Unassigned`/`computed`.
+- El conjunto de propuestas se ata a `binding_hash` = `validation_hash` + referencias grises (geometría y rol): `validation_hash` no ve las referencias y la promoción sale de ellas. Desviación declarada del texto del diseño («se ata a `validation_hash`»), por ese motivo.
+- Aceptar = copia + sustitución entera al final (o todo o nada); además se exige que lo aceptado planarice. Lo que lleva `requires_snap` no se acepta sin haber aceptado antes el ajuste (`RequiresSnap`).
+- Ajuste en el documento: cada trazo se mueve por su cadena de vértices de la entrada; si sigue alineado, solo cambian sus extremos (conserva ID y sentido); si no, se parte por donde dobla (la geometría que comprobó el motor). Lo que no tiene cadena (cortes, construcción) mueve los extremos que coinciden con un vértice movido. Mover no marca `computed` (no se añade geometría).
+- Reintento: `AssignPlan.automatic_retry` = no hay `MvReal` que PLIEGUE (un corte o un «sin plegar» no cuentan). Como `MvReal` es el rol por defecto, en la práctica el reintento automático queda solo para los patrones libres (`Free`) y estructurales: es lo que dice D3. `Recalc::IgnoreFileAssignment` pasa las `MvReal` a `Free`.
+- `promote_references` = hay alguna `Reference` en el patrón (las sin promover no entran a `to_crease_pattern`); las pendientes las da `pending_references` (IDs de elementos).
+
+### Riesgos
+- El dragón sigue sin ajuste: con la rejilla decidida (familias + subdivisión) hay 4 grupos de vértices que se fundirían. Ni subir el umbral lo arregla. Es materia de la PARADA C (11.1): sin un ajuste que FUNDA (fuera de alcance: «reparar fundiendo») o un criterio por zonas, los 98+13 Kawasaki quedan.
+- `REFERENCE_GLUE_TOLERANCE` duplica el valor de una constante privada de `formats`: si cambia una, no cambia la otra (documentado en ambos sentidos solo en `editor-core`).
+- `proposal_input` cae al cálculo sin referencias si alguna no planariza: no se ofrece promover NINGUNA en ese caso (no se busca cuál choca).
+- El ajuste en el documento por coincidencia de posición (tolerancia 1e-9 del papel) para lo que no tiene cadena.
+- `client` sigue sin usar nada de esto (lote 10): `roles: None` en el import del cliente.
+
+### 8.8 Cierre del lote 8 — verificación (todo `--profile ci`, `-j 2`, `CARGO_PROFILE_TEST_DEBUG=0`)
+- `cargo test -p editor-core`: 200 pasados, 0 fallos (190 al cerrar el lote 6 → +10: 8.1, 8.2, 8.3, 8.3b, 8.4 + unitario del ajuste que dobla, 8.5, 8.6, 8.7 ×2).
+- `cargo test -p engine`: 676 pasados, 0 fallos, 11 ignorados (sin cambios en el motor).
+- `cargo test -p formats`: 345 pasados, 0 fallos, 29 ignorados (+1 ignorado: la medición del dragón de la 8.3).
+- `cargo test -p figure-protocol`: 83 pasados, 0 fallos, 31 ignorados.
+- `cargo test -p project-store`: 304 pasados, 0 fallos, 2 ignorados.
+- `client` (`--lib`): `file_io` 65, `editor` 76, `project_session` 163 (1 ignorado), 0 fallos.
+- `cargo check -p client --target wasm32-unknown-unknown --profile ci`: limpio.
+- `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings`: limpios.
+- Medición `#[ignore]` del dragón (`formats --test dragon_rejilla_test -- --ignored`): ver «8.3 — MEDICIÓN».
+- tasks.md: 8.1-8.8 marcadas; quedan 24 pendientes, contadas con grep, en los lotes 9-11.
+
+SIGUIENTE: lote 9 (protocolo 7). El cliente (lote 10) consume `assign_plan`, `apply_assignment`, `proposal_input`/`ProposalSet` y debe cablear `PatternImport.roles` en el import (anotado en la 10.1). La PARADA C (11.1) tiene ya la medición del dragón con la rejilla decidida: el ajuste no sale por fusión de vértices, no por el umbral.

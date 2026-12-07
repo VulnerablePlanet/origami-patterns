@@ -246,4 +246,21 @@ fn medir_rejilla_con_ruido_del_dragon() {
             describir(&o)
         );
     }
+
+    // El camino COMPLETO del editor (8.3b-8.4): `proposal_input` con el gris PEGADO y la rejilla
+    // inferida de esa entrada, y `propose`.
+    let input = editor_core::proposals::proposal_input(&doc).expect("entrada de propuestas");
+    let grises = input.roles.iter().filter(|r| **r == CreaseRole::Reference).count();
+    let n = input.noisy.expect("rejilla");
+    eprintln!(
+        "editor (gris pegado): {} vertices, {} pliegues ({grises} tramos grises); rejilla {:?} /{} fuera {} (max {:.4})",
+        input.cp.vertices.len(),
+        input.cp.creases.len(),
+        n.families,
+        n.subdivision,
+        n.outliers,
+        n.max_deviation_cells
+    );
+    let set = editor_core::proposals::propose(&doc, ProposalParams::default()).expect("propone");
+    eprintln!("editor: propuestas {:?}; completion {:?}", set.proposals(), set.completion());
 }
