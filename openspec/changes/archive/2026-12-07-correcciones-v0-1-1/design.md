@@ -85,9 +85,11 @@ ${If} $R7 == "{{or association.name ext}}"
 ${ElseIf} $R7 == ""
   DeleteRegValue SHCTX "Software\Classes\.{{ext}}" ""
 ${EndIf}
-DeleteRegKey SHCTX "Software\Classes\{{or association.name ext}}"
+DeleteRegKey SHCTX "Software\Classes\\{{or association.name ext}}"
 DeleteRegValue SHCTX "Software\Classes\.{{ext}}" "{{or association.name ext}}_backup"
 ```
+
+ERRATA (archivo, 2026-12-07): el `DeleteRegKey` de la plantilla real lleva DOS barras invertidas antes de `{{` (`\\{{`); con una sola, Handlebars escapa la expresión (así está en `packaging/nsis/installer.nsi`).
 
 `un.onInit` copia las tres líneas de `.onInit` (368-372). `${GetOptions}` ya se usa en `Section Uninstall` (línea 664), así que compila en el desinstalador. Con `$PassiveMode` correcto, `CheckIfAppIsRunning` deja de mostrar el MessageBox en el modo pasivo.
 
