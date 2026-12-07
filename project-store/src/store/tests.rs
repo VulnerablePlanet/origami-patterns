@@ -221,6 +221,33 @@ fn a_meta_failure_after_the_origami_still_opens_and_lists() {
     });
 }
 
+/// 6.5: la versión que anota `meta.json` es la del archivo que se escribió: 1 sin trazos «sin
+/// plegar» (como siempre) y 2 en cuanto hay alguno.
+#[test]
+fn the_meta_format_version_follows_the_written_file() {
+    use editor_core::document::{FoldState, StrokeInfo};
+    run(async {
+        let (store, _clock) = new_store(MemVfs::new()).await;
+        let m = store.create(Some("Cruz")).await.unwrap();
+        assert_eq!(m.format_version, 1, "un proyecto nuevo es versión 1");
+        let mut doc = rich_document();
+        let s = store.save(m.id, &doc, None, None, ThumbPolicy::Skip).await.unwrap();
+        assert_eq!(s.meta.format_version, 1);
+
+        let id = doc
+            .elements()
+            .iter()
+            .find(|e| matches!(e.kind, editor_core::document::ElementKind::Crease { .. }))
+            .unwrap()
+            .id;
+        doc.set_stroke_info(id, StrokeInfo { fold: FoldState::Unfolded, ..StrokeInfo::default() })
+            .unwrap();
+        let s = store.save(m.id, &doc, None, Some(s.fingerprint), ThumbPolicy::Skip).await.unwrap();
+        assert_eq!(s.meta.format_version, 2, "con «sin plegar» el archivo es v2");
+        assert_eq!(store.open(m.id).await.unwrap().file.version, 2);
+    });
+}
+
 /// PS-CT-3: un corte tras escribir `meta.json` del RENOMBRADO y antes de tocar
 /// el `.origami`: el listado muestra el nombre nuevo y el proyecto abre.
 #[test]

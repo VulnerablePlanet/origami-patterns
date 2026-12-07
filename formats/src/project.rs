@@ -11,12 +11,31 @@
 //! garantiza invariantes y un archivo editado a mano no debe colar
 //! geometría rota (mismo principio que la puerta de validación del 3D).
 
-use editor_core::document::EditorDocument;
+use editor_core::document::{EditorDocument, FoldState};
 use serde::{Deserialize, Serialize};
 
-/// Versión del formato de proyecto. Se incrementa solo con cambios
-/// incompatibles; la carga rechaza versiones mayores con error explicable.
-pub const PROJECT_VERSION: u32 = 1;
+/// Versión MÁS ALTA del formato de proyecto que esta build lee y escribe. Se incrementa solo
+/// con cambios incompatibles; la carga rechaza versiones mayores con error explicable.
+///
+/// Qué versión lleva un archivo CONCRETO lo decide [`version_for`]: la 2 existe solo para el
+/// estado «sin plegar» y los documentos que no lo usan se siguen escribiendo como versión 1.
+pub const PROJECT_VERSION: u32 = 2;
+
+/// La versión de siempre: sin ningún trazo «sin plegar». Los `.origami` anteriores y todo
+/// documento que no use ese estado se escriben así, byte a byte como antes.
+pub const PROJECT_VERSION_BASE: u32 = 1;
+
+/// Versión con la que se escribe `document`: la 2 SOLO si algún trazo está «sin plegar»
+/// (una build antigua lo plegaría en silencio con su último M/V, así que debe negarse a
+/// abrirlo: ver [`ProjectError::UnsupportedVersion`]); la 1 en cualquier otro caso. El rol y el
+/// «sin asignar» no la suben: el patrón que producen es el de siempre.
+pub fn version_for(document: &EditorDocument) -> u32 {
+    if document.elements().iter().any(|e| e.info.fold == FoldState::Unfolded) {
+        PROJECT_VERSION
+    } else {
+        PROJECT_VERSION_BASE
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProjectError {
@@ -62,7 +81,7 @@ pub struct ProjectFile {
 /// Serializa un proyecto (JSON con indentación, apto para diff/git).
 pub fn save_project(name: &str, document: &EditorDocument, view: Option<ViewPrefs>) -> String {
     let file = ProjectFile {
-        version: PROJECT_VERSION,
+        version: version_for(document),
         name: name.to_string(),
         document: document.clone(),
         view,
@@ -74,15 +93,23 @@ pub fn save_project(name: &str, document: &EditorDocument, view: Option<ViewPref
 /// OBLIGATORIA. La vista se sanea aparte (una vista rara no corrompe nada:
 /// se descarta y se abre encuadrado).
 pub fn load_project(json: &str) -> Result<ProjectFile, ProjectError> {
+    load_project_up_to(json, PROJECT_VERSION)
+}
+
+/// [`load_project`] con el tope de versión explícito. Existe para fijar en un test lo que hace
+/// un lector que NO conoce el «sin plegar» (tope [`PROJECT_VERSION_BASE`]) ante un archivo v2:
+/// avisa con [`ProjectError::UnsupportedVersion`] y no entrega ningún documento, en vez de
+/// plegar la bisagra en silencio con su último M/V.
+pub fn load_project_up_to(json: &str, max_version: u32) -> Result<ProjectFile, ProjectError> {
     // Lector EXACTO, no `serde_json::from_str`: el por defecto relee mal ~9 % de
     // los `f64` (ver `exact_json`). Solo cambia la LECTURA; el formato v1 no.
     let value = crate::exact_json::parse(json).map_err(|e| ProjectError::Json(e.to_string()))?;
     let mut file: ProjectFile =
         serde_json::from_value(value).map_err(|e| ProjectError::Json(e.to_string()))?;
-    if file.version > PROJECT_VERSION {
+    if file.version > max_version {
         return Err(ProjectError::UnsupportedVersion {
             found: file.version,
-            supported: PROJECT_VERSION,
+            supported: max_version,
         });
     }
     file.document.check_integrity().map_err(ProjectError::CorruptDocument)?;
@@ -139,7 +166,10 @@ pub fn with_name(json: &str, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use editor_core::document::{EditorDocument, GridFamilies, GridSpec, GuideAxis};
+    use editor_core::document::{
+        EditorDocument, FoldState, GridFamilies, GridSpec, GuideAxis, StrokeInfo,
+    };
+    use engine::assignment::role::CreaseRole;
     use engine::planar::SegmentAssignment;
 
     fn rich_document() -> EditorDocument {
@@ -193,7 +223,8 @@ mod tests {
         let view = Some(ViewPrefs { center: (0.7, 0.7), half_extent: 0.4 });
         let json = save_project("cruz-descentrada", &d, view);
         let loaded = load_project(&json).expect("carga");
-        assert_eq!(loaded.version, PROJECT_VERSION);
+        assert_eq!(loaded.version, version_for(&d));
+        assert_eq!(loaded.version, PROJECT_VERSION_BASE, "sin «sin plegar», versión 1");
         assert_eq!(loaded.name, "cruz-descentrada");
         assert_eq!(loaded.document, d, "documento bit a bit igual");
         assert_eq!(loaded.view, view);
@@ -287,5 +318,168 @@ mod tests {
         d.set_grid_spec(GridSpec::Off);
         let loaded = load_project(&save_project("apagada", &d, None)).expect("carga");
         assert_eq!(loaded.document.grid_spec(), GridSpec::Off);
+    }
+
+    /// El documento del dorado (6.5): el MISMO con el que se escribió
+    /// `tests/fixtures/proyecto_v1_dorado.origami` con el código anterior al «sin plegar».
+    fn documento_dorado() -> EditorDocument {
+        let mut d = EditorDocument::new(2.0, 16).unwrap();
+        let a = d.add_crease((0.7, 0.0), (0.7, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let b = d.add_crease((0.0, 0.7), (2.0, 0.7), SegmentAssignment::Valley).unwrap().unwrap();
+        d.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Cut).unwrap().unwrap();
+        d.add_crease((0.1234567890123, 0.3), (1.9, 1.71234567), SegmentAssignment::Valley).unwrap();
+        d.add_reference((0.0, 0.0), (2.0, 1.0)).unwrap().unwrap();
+        d.group(&[a, b]).unwrap();
+        let extra = d.add_layer("Detalle");
+        d.set_layer_locked(extra, true).unwrap();
+        d.add_guide(GuideAxis::Vertical, 0.7).unwrap();
+        d.add_guide(GuideAxis::Horizontal, 1.1).unwrap();
+        d
+    }
+
+    const DORADO_V1: &str = include_str!("../tests/fixtures/proyecto_v1_dorado.origami");
+
+    fn vista_dorada() -> Option<ViewPrefs> {
+        Some(ViewPrefs { center: (0.7, 0.7), half_extent: 0.4 })
+    }
+
+    /// 6.5: sin ningún trazo «sin plegar» el archivo es versión 1 e IDÉNTICO, byte a byte, al
+    /// que escribía el código anterior (el dorado se generó con el commit previo al cambio). Un
+    /// rol o un «sin asignar» tampoco suben la versión: el CP es el de siempre.
+    #[test]
+    fn project_version_1_sin_unfolded() {
+        let json = save_project("dorado-v1", &documento_dorado(), vista_dorada());
+        assert_eq!(json.as_bytes(), DORADO_V1.as_bytes(), "v1 byte a byte como hoy");
+        assert!(json.contains("\"version\": 1"));
+        assert!(!json.contains("info"), "sin roles ni «sin plegar» no se escribe `info`");
+
+        // El dorado abre igual con el código nuevo.
+        let abierto = load_project(DORADO_V1).expect("el dorado abre");
+        assert_eq!(abierto.version, 1);
+        assert_eq!(abierto.name, "dorado-v1");
+        assert_eq!(abierto.document, documento_dorado());
+        assert_eq!(abierto.view, vista_dorada());
+
+        // Roles y «sin asignar» (sin «sin plegar») siguen siendo versión 1.
+        let mut d = documento_dorado();
+        let ids: Vec<_> = d.elements().iter().map(|e| e.id).collect();
+        for id in ids {
+            let _ = d.set_stroke_info(
+                id,
+                StrokeInfo {
+                    role: CreaseRole::Contour { parity: 0 },
+                    fold: FoldState::Unassigned,
+                    computed: true,
+                },
+            );
+        }
+        let json = save_project("con-roles", &d, None);
+        assert!(json.contains("\"version\": 1"), "sin «sin plegar» sigue siendo v1");
+        assert!(json.contains("info"));
+    }
+
+    /// 6.5: con algún trazo «sin plegar» se escribe versión 2.
+    #[test]
+    fn project_version_2_con_unfolded() {
+        let mut d = documento_dorado();
+        let id = d
+            .elements()
+            .iter()
+            .find(|e| matches!(e.kind, editor_core::document::ElementKind::Crease { .. }))
+            .unwrap()
+            .id;
+        d.set_stroke_info(id, StrokeInfo { fold: FoldState::Unfolded, ..StrokeInfo::default() })
+            .unwrap();
+        let json = save_project("sin-plegar", &d, None);
+        assert!(json.contains("\"version\": 2"), "con «sin plegar» es v2");
+        assert!(!json.contains("\"version\": 1"));
+        let abierto = load_project(&json).expect("la v2 abre");
+        assert_eq!(abierto.version, 2);
+        assert_eq!(abierto.document, d);
+    }
+
+    fn primer_crease(d: &EditorDocument) -> editor_core::document::ElementId {
+        d.elements()
+            .iter()
+            .find(|e| matches!(e.kind, editor_core::document::ElementKind::Crease { .. }))
+            .unwrap()
+            .id
+    }
+
+    /// 6.6: guardar y reabrir conserva el estado «sin plegar» y el rol de cada trazo, y el
+    /// patrón que sale de lo reabierto trae el tramo como `Flat`.
+    #[test]
+    fn ida_y_vuelta_unfolded_conserva_estado_y_rol() {
+        use engine::cp::CreaseAssignment;
+        let mut d = documento_dorado();
+        let ids: Vec<_> = d
+            .elements()
+            .iter()
+            .filter(|e| matches!(e.kind, editor_core::document::ElementKind::Crease { .. }))
+            .map(|e| e.id)
+            .collect();
+        let infos = [
+            StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unfolded, computed: true },
+            StrokeInfo { role: CreaseRole::Contour { parity: 1 }, ..StrokeInfo::default() },
+            StrokeInfo { role: CreaseRole::Ridge, fold: FoldState::Unassigned, computed: false },
+            StrokeInfo::default(),
+        ];
+        for (id, info) in ids.iter().zip(infos) {
+            d.set_stroke_info(*id, info).unwrap();
+        }
+        let json = save_project("ida-y-vuelta", &d, vista_dorada());
+        let abierto = load_project(&json).expect("abre");
+        assert_eq!(abierto.version, 2);
+        assert_eq!(abierto.document, d, "el documento vuelve igual");
+        for (id, info) in ids.iter().zip(infos) {
+            assert_eq!(abierto.document.element(*id).unwrap().info, info, "id {id}");
+        }
+        // Guardar lo reabierto reproduce los mismos bytes.
+        assert_eq!(save_project("ida-y-vuelta", &abierto.document, vista_dorada()), json);
+
+        // Y el patrón de un documento reabierto trae la bisagra como Flat (el dorado tiene un
+        // pliegue colgante a propósito y no planariza: se usa uno limpio).
+        let mut limpio = EditorDocument::new(2.0, 8).unwrap();
+        limpio.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let bisagra =
+            limpio.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        limpio
+            .set_stroke_info(
+                bisagra,
+                StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unfolded, computed: true },
+            )
+            .unwrap();
+        let reabierto = load_project(&save_project("limpio", &limpio, None)).unwrap().document;
+        let cp = reabierto.to_crease_pattern().expect("planariza");
+        let planos = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Flat).count();
+        assert_eq!(planos, 2, "la bisagra (2 tramos) vuelve como Flat");
+    }
+
+    /// 6.6: un lector que no conoce la versión AVISA con un error tipado y NO carga el
+    /// documento: nunca pliega en silencio un trazo «sin plegar» con su último M/V. Se prueba
+    /// la versión futura (3) y el lector ANTERIOR a este cambio (tope 1) ante un archivo v2.
+    #[test]
+    fn version_futura_avisa_no_pliega_en_silencio() {
+        let mut d = documento_dorado();
+        let id = primer_crease(&d);
+        d.set_stroke_info(id, StrokeInfo { fold: FoldState::Unfolded, ..StrokeInfo::default() })
+            .unwrap();
+        let v2 = save_project("x", &d, None);
+        assert!(v2.contains("\"version\": 2"));
+
+        // Un lector con el tope de ANTES (1) rechaza la v2 con el aviso, sin documento.
+        let err = load_project_up_to(&v2, PROJECT_VERSION_BASE).expect_err("la v2 no se lee");
+        assert_eq!(err, ProjectError::UnsupportedVersion { found: 2, supported: 1 });
+        let aviso = err.to_string();
+        assert!(aviso.contains('2') && aviso.contains("no soportada"), "aviso explicable: {aviso}");
+
+        // Esta build lee la 2 pero no la 3.
+        let v3 = v2.replacen("\"version\": 2", "\"version\": 3", 1);
+        assert_eq!(
+            load_project(&v3),
+            Err(ProjectError::UnsupportedVersion { found: 3, supported: PROJECT_VERSION })
+        );
+        // Un v1 sigue abriendo con el tope de siempre.
+        assert!(load_project_up_to(DORADO_V1, PROJECT_VERSION_BASE).is_ok());
     }
 }
