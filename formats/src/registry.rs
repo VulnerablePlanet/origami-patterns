@@ -68,6 +68,11 @@ pub struct PatternImport {
     /// plegado y localizarlos en el lienzo (hoy solo el PNG: sus pliegues salen de
     /// píxeles y es donde falta alguno). La medida la hace quien tiene el documento.
     pub locate_blocking: bool,
+    /// El ROL de cada pliegue, en paralelo a `cp.creases` (uno por pliegue): qué es en el dibujo
+    /// del autor (monte/valle real, contorno, cresta, bisagra, referencia, borde). `None` = sin
+    /// información (quien construye un `PatternImport` a mano): se trata como todo `MvReal`.
+    /// Es información AÑADIDA: clasificar no toca la asignación ni la geometría.
+    pub roles: Option<Vec<engine::assignment::role::CreaseRole>>,
 }
 
 /// El resultado de importar.
@@ -412,6 +417,7 @@ mod tests {
                 cp: crate::cp::parse(CP_CUADRADO).cp,
                 warnings: vec!["formato falso importado".to_string()],
                 locate_blocking: false,
+                roles: None,
             }))
         }
     }

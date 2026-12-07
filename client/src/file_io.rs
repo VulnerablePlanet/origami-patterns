@@ -2848,6 +2848,7 @@ mod tests {
                 cp,
                 warnings: vec!["formato falso importado".to_string()],
                 locate_blocking: false,
+                roles: None,
             }))
         }
     }
