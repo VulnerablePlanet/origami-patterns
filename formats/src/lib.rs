@@ -44,6 +44,7 @@
 //!   La carga re-valida SIEMPRE la integridad (`check_integrity`): un
 //!   archivo editado a mano jamás cuela invariantes rotos.
 
+pub mod conventions;
 pub mod cp;
 pub mod detect;
 mod exact_json;
