@@ -308,3 +308,27 @@ Commit: `6c7cad2` (test de medición + docs). Sin cambios de topes ni de diseño
 
 ### Siguiente
 Decisión del usuario sobre cómo cerrar la 2.1 (fixtures a/b/c arriba). La 2.2 no depende de esto para empezar, pero la PARADA M queda abierta.
+
+### Lote 2 — 2.1 (sustitutos), 2026-12-07: PARADA M SIGUE ABIERTA
+
+Decisión del usuario: opción (c) ampliada. Test `medir_sustitutos_con_tope_por_defecto` (`#[ignore]`, mismo archivo). Bookman, GenericMan16 y Hu Tao (FOLD de `fold-255c3e0`) NO traen roles: se fija su M/V REAL en una fracción (1 de cada 2 y 1 de cada 10 de los pliegues M/V, en orden) y el resto queda libre; más «todo libre». `work_cap` por defecto 400, `--profile ci`, i5-14400; 7 repeticiones (1 si la primera pasa de 3 s). Resultados deterministas (mismo veredicto y unidades en las repeticiones).
+
+| Patrón (caras, M/V) | Fijados | Veredicto | Unidades | Tiempo mediana / min / max |
+|---|---|---|---|---|
+| Bookman (126, 454) | 227 (50 %) | Solved, 2 soluciones (todas) | 6016 | 62,4 / 59,9 / 63,7 ms |
+| Bookman | 45 (10 %) | **TooExpensive** (componente 1, 5003 variables, 400 explorados) | 1426 | 1204 / 1189 / 1279 ms |
+| Bookman | 0 | Solved, 4+ soluciones | 202 | 136 / 125 / 147 ms |
+| GenericMan16 (100, 636) | 318 (50 %) | Solved, 1 solución | 1899 | 12,8 / 12,6 / 13,2 ms |
+| GenericMan16 | 63 (10 %) | Solved, 12 soluciones | 1465 | 16,0 / 15,4 / 17,3 ms |
+| GenericMan16 | 0 | Solved, 3+ | 75 | 23,3 / 21,9 / 24,4 ms |
+| Hu Tao (471, 1432) | 716 (50 %) | `Unsatisfiable` (TacoTortilla, caras 48/19/0) | 1633 | 86,2 / 82,5 / 88,6 ms |
+| Hu Tao | 143 (10 %) | `Unsatisfiable` (TacoTortilla, caras 69/46/14) | 494 | 58,2 / 55,8 / 66,7 ms |
+| Hu Tao | 0 | **TooExpensive** (componente 1, 52 524 variables, 400 explorados) | 409 | **13 420 ms** (1 rep) |
+
+Lecturas:
+- Salta la PARADA M: dos `TooExpensive` (Bookman 10 % fijado, 1,2 s; Hu Tao todo libre, 13,4 s, que coincide con los 28 s del doc de `mv_assign` en otra máquina/perfil). No se cambia ningún tope.
+- Bookman: fijar MÁS no es monótono en coste (50 % fijado = 6016 unidades pero 62 ms; 10 % = TooExpensive): el tope de 400 propagaciones por componente es sensible a qué se fija, no solo a cuánto.
+- Hu Tao con M/V real parcialmente fijado da `Unsatisfiable` por TacoTortilla: su M/V importado NO es una solución con orden de capas válido (coherente con la memoria «Por qué hutao y dragon no dan figura plana»); la fijación por fracción NO es un sustituto válido para Hu Tao. Solo «todo libre» lo es, y excede el tope.
+- Limitación: sin roles, «fijar una fracción de M/V real» no imita «solo contornos fijados» (265 tramos por paridad en el dragón); es un sustituto de coste, no de estructura.
+
+Verificación: `cargo fmt --check -p engine` y `cargo clippy -p engine --all-targets --profile ci -- -D warnings` limpios (clippy pidió `is_multiple_of` en el test; corregido).

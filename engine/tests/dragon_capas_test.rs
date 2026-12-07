@@ -451,3 +451,80 @@ fn medir_dragon_con_tolerancia_holgada() {
         ms(elapsed)
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// 2.1 con SUSTITUTOS que sí pliegan (decisión del usuario, 2026-12-07).
+// ---------------------------------------------------------------------------------------------
+
+/// Los FOLD de Bookman, GenericMan16 y Hu Tao NO traen roles (contorno/cresta/bisagra): se fija
+/// su M/V REAL en una fracción de los pliegues (los de índice múltiplo de `1/fraction`, en
+/// orden) y el resto queda libre. Como la asignación real es una solución, el veredicto
+/// esperado es `Assigned`. `fixed_every = 0` = todos libres.
+fn run_assign_pinned(
+    cp: &CreasePattern,
+    fixed_every: usize,
+    params: AssignParams,
+) -> (AssignOutcome, u64, Duration, usize) {
+    let mut seen = 0usize;
+    let free: Vec<bool> = cp
+        .creases
+        .iter()
+        .map(|c| {
+            if !c.assignment.is_fold() {
+                return false;
+            }
+            seen += 1;
+            fixed_every == 0 || !seen.is_multiple_of(fixed_every)
+        })
+        .collect();
+    let pinned =
+        cp.creases.iter().zip(&free).filter(|(c, &f)| c.assignment.is_fold() && !f).count();
+    let t = Instant::now();
+    let mut job = MvAssignJob::new(cp, &free, params);
+    while let AssignStatus::Running { .. } = job.step(100) {}
+    let units = job.units_done();
+    let elapsed = t.elapsed();
+    (job.into_outcome().expect("terminado"), units, elapsed, pinned)
+}
+
+/// 2.1 con sustitutos, `work_cap` por defecto (400). Fija 1 de cada 2 (50 %) y 1 de cada 10
+/// (10 %) de los M/V reales, y también todo libre. Si la primera repetición tarda más de 3 s no
+/// se repite (el tiempo de pared ya es la respuesta).
+#[test]
+#[ignore = "medición: lee el corpus de ORIGAMI_FOLD_DIR"]
+fn medir_sustitutos_con_tope_por_defecto() {
+    let params = AssignParams::default();
+    for name in ["bookman", "genericman16", "hutao"] {
+        let Some(cp) = load_fold(name) else { continue };
+        let folds = cp.creases.iter().filter(|c| c.assignment.is_fold()).count();
+        for (label, every) in [("50 % fijados", 2usize), ("10 % fijados", 10), ("todo libre", 0)] {
+            let mut times = Vec::new();
+            let mut first: Option<String> = None;
+            let mut pinned = 0;
+            for _ in 0..reps() {
+                let (o, units, el, p) = run_assign_pinned(&cp, every, params);
+                pinned = p;
+                let line = format!("{} | unidades {units}", describe(&o));
+                match &first {
+                    None => first = Some(line),
+                    Some(f) => assert_eq!(f, &line, "no reproducible"),
+                }
+                let slow = el > Duration::from_secs(3);
+                times.push(el);
+                if slow {
+                    break;
+                }
+            }
+            let n = times.len();
+            let (med, min, max) = median_min_max(times);
+            eprintln!(
+                "{name} ({} caras, {folds} M/V, {pinned} fijados) [{label}]: {} | {n} reps: mediana {}, min {}, max {}",
+                cp.faces.len(),
+                first.unwrap(),
+                ms(med),
+                ms(min),
+                ms(max)
+            );
+        }
+    }
+}
