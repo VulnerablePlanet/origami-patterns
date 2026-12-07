@@ -1380,4 +1380,115 @@ mod tests {
         let roles = roles_de(&cp, CreaseRole::Ridge);
         assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
     }
+
+    #[test]
+    fn patron_limpio_sin_propuestas() {
+        let vacio =
+            ProposalOutcome { proposals: Vec::new(), completion: CompletionStatus::NotNeeded };
+        // Miura 3×3 (fixture): con su M/V real y con M/V libre; sin rejilla y con una rejilla que
+        // no es la suya (algún vértice queda lejos de todo punto: no hay ajuste).
+        let miura = CreasePattern::from_json_str(include_str!("../tests/fixtures/miura_3x3.json"))
+            .expect("fixture");
+        for rol in [CreaseRole::MvReal, CreaseRole::Free, CreaseRole::Ridge] {
+            let roles = roles_de(&miura, rol);
+            for rejilla in
+                [None, Some(Lattice { origin: (0.0, 0.0), cell: (0.25, 0.25), diagonals: true })]
+            {
+                assert_eq!(correr(&miura, &roles, rejilla), vacio, "miura {rol:?} {rejilla:?}");
+            }
+        }
+        // Waterbomb sintético (dos diagonales y dos medianas) sobre SU rejilla, con diagonales:
+        // todo está ya en la rejilla y pliega.
+        let waterbomb = planarize(
+            2.0,
+            &[
+                Segment::valley((0.0, 0.0), (2.0, 2.0)),
+                Segment::valley((0.0, 2.0), (2.0, 0.0)),
+                Segment::mountain((1.0, 0.0), (1.0, 2.0)),
+                Segment::mountain((0.0, 1.0), (2.0, 1.0)),
+            ],
+        )
+        .expect("planariza");
+        for rol in [CreaseRole::Free, CreaseRole::Ridge] {
+            let roles = roles_de(&waterbomb, rol);
+            for rejilla in [None, Some(con_diagonales())] {
+                assert_eq!(correr(&waterbomb, &roles, rejilla), vacio, "waterbomb {rol:?}");
+            }
+        }
+        // Y el plisado cruzado completo.
+        let cp = plisado(4, &[]);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        assert_eq!(correr(&cp, &roles, Some(con_diagonales())), vacio);
+    }
+
+    #[test]
+    fn proposal_job_independiente_del_troceo() {
+        let ruido = [((1.0, 1.0), (0.03, -0.02)), ((2.0, 2.0), (-0.04, 0.01))];
+        let mut casos: Vec<(CreasePattern, Vec<CreaseRole>, Option<Lattice>)> = Vec::new();
+        // Plisados con tramos que faltan (sueltos, seguidos, varios), con y sin ruido.
+        let quitas: [&[(P, P)]; 4] = [
+            &[((1.0, 2.0), (2.0, 2.0))],
+            &[((1.0, 2.0), (2.0, 2.0)), ((2.0, 2.0), (3.0, 2.0))],
+            &[((1.0, 1.0), (1.0, 2.0)), ((2.0, 3.0), (3.0, 3.0)), ((3.0, 1.0), (3.0, 2.0))],
+            &[((1.0, 2.0), (2.0, 2.0)), ((2.0, 2.0), (2.0, 3.0))],
+        ];
+        for quita in quitas {
+            for n in [4, 5] {
+                let cp = plisado(n, quita);
+                let r = roles_de(&cp, CreaseRole::Ridge);
+                casos.push((cp.clone(), r.clone(), Some(con_diagonales())));
+                casos.push((con_ruido(&cp, &ruido), r, Some(con_diagonales())));
+            }
+        }
+        // La referencia gris (marcador `Flat`).
+        let mut gris = plisado(4, &[]);
+        let g = pliegue(&gris, (1.0, 2.0), (2.0, 2.0));
+        gris.creases[g].assignment = CreaseAssignment::Flat;
+        let mut r = roles_de(&plisado(4, &[]), CreaseRole::Ridge);
+        r[g] = CreaseRole::Reference;
+        casos.push((gris, r, Some(con_diagonales())));
+
+        let mut caros = 0;
+        for (k, (cp, roles, rejilla)) in casos.iter().enumerate() {
+            // Troceo: el mismo veredicto con cualquier `step(n)` (y con la rebanada mínima).
+            let base = correr_con(cp, roles, *rejilla, ProposalParams::default(), u64::MAX);
+            assert!(
+                matches!(base.completion, CompletionStatus::Minimal { .. }),
+                "caso {k}: {base:?}"
+            );
+            for por_paso in [1, 3] {
+                let o = correr_con(cp, roles, *rejilla, ProposalParams::default(), por_paso);
+                assert_eq!(o, base, "caso {k}, step({por_paso})");
+            }
+            let fina = ProposalParams { sat_slice: 1, ..ProposalParams::default() };
+            assert_eq!(correr_con(cp, roles, *rejilla, fina, 1), base, "caso {k}, rebanada 1");
+            // Tope declarado (0 conflictos): o decide igual sin necesitar ninguno, o dice
+            // `TooExpensive`; NUNCA otro veredicto. Y el ajuste, que no es del SAT, se conserva.
+            let tope =
+                ProposalParams { sat_slice: 1, sat_conflict_cap: 0, ..ProposalParams::default() };
+            let o = correr_con(cp, roles, *rejilla, tope, 1);
+            assert_eq!(
+                o,
+                correr_con(cp, roles, *rejilla, tope, u64::MAX),
+                "caso {k}, tope troceado"
+            );
+            match o.completion {
+                CompletionStatus::TooExpensive { explored } => {
+                    assert!(explored >= 1, "caso {k}");
+                    caros += 1;
+                    let ajustes = |x: &ProposalOutcome| {
+                        x.proposals.iter().filter(|p| matches!(p, Proposal::Snap { .. })).count()
+                    };
+                    assert_eq!(ajustes(&o), ajustes(&base), "caso {k}: el ajuste se conserva");
+                    assert_eq!(
+                        o.proposals.len(),
+                        ajustes(&o),
+                        "caso {k}: ni una completación a medias"
+                    );
+                }
+                _ => assert_eq!(o, base, "caso {k}: con tope, otro veredicto"),
+            }
+        }
+        assert!(caros > 0, "el test no es vacío: algún caso necesita conflictos");
+    }
 }
