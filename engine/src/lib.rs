@@ -31,6 +31,7 @@ pub mod packing;
 pub mod physics;
 pub mod planar;
 pub mod projection;
+pub mod proposals;
 pub mod skeleton;
 pub mod tree;
 pub mod validate;
