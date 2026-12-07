@@ -621,3 +621,66 @@ Commit: `0fefeaa fix(engine): el eps adaptativo rechaza segmentos con lineas no 
 
 ### Siguiente
 2.8 (`tope_agotado_es_too_expensive`). El oráculo de capas ya no tiene residuos medidos en abanicos (0 de 360 000 + 737 280 llamadas); los nogoods de la 2.6/2.7 se apoyan en él.
+
+## Lote 2 — 2.8: los topes son `TooExpensive`, nunca `Unsatisfiable` (2026-12-07) — CERRADA (`5f2b217`)
+
+Modo: Strict TDD. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 --test interpret_assign_test tope`.
+
+### Evidencia TDD
+- RED: honesto, NO hubo rojo. Las tres ramas (`TooExpensive{Local}` por `SAT_CONFLICT_CAP`, `{Global}` por `work_cap`, `{Rounds}` por `max_rounds`) ya existían desde 2.4/2.5/2.7; los tests pasaron en verde a la primera. Su fuerza la dan los mutantes. Un primer intento de dos tests falló por MI hipótesis, no por el código: (a) el caso `Global` con `work_cap: Some(0)` sobre la rejilla 5×5 de la 2.7 no se rinde (la segunda vuelta no tiene libres y las capas deciden con la semilla, sin gastar trabajo); se cambió a la rejilla 4×4 con todo `Ridge` libre, que sí necesita búsqueda; (b) la rejilla de bisagras del caso `Local` daba `Global(PinnedVertices)` con el tope por defecto, no `Assigned`; medida una familia (n=2..5, bisagras horizontales/verticales) y se eligió la 3×3 con las horizontales `Hinge` y las verticales `Ridge`, que con el tope por defecto da `Assigned` y con `sat_slice: 1, sat_conflict_cap: 0` da `TooExpensive{Local}` (el SAT necesita un conflicto: la rebanada mínima es 1).
+- Tests (4): `tope_agotado_es_too_expensive_local` (`explored >= 1`; con el tope por defecto, `Assigned`), `..._global` (rejilla 4×4 libre con `work_cap: Some(0)`; por defecto `Assigned`), `..._rondas` (rejilla 5×5 de la 2.7: `max_rounds: 1` ⇒ `{Rounds, explored: 1}`; con 2 ⇒ `Assigned{rounds:2}`) y `el_tope_de_rondas_no_se_confunde_con_unsatisfiable` (el crimp imposible del borde: con `max_rounds: 1` es `TooExpensive{Rounds}`, con el tope por defecto `Unsatisfiable{rounds:2}`). Todos corren con `step(1)` y `step(∞)` y exigen el MISMO veredicto (`correr_con`), y todos terminan (el bucle de la prueba tiene tope de 100 000 pasos).
+- Mutantes (uno a uno, restaurados con `git checkout` y comprobados con `git diff`): M1 `Undef` local → `LocallyUnsat` CAZADO; M2 `explored: 0` en local CAZADO; M3 `TooExpensive{Global}` → `Global(Failed)` CAZADO (2 tests); M4 `TooExpensive{Rounds}` → `Unsatisfiable` CAZADO (2 tests); M5 `rounds >= max` → `rounds > max` CAZADO (2 tests); M6 `explored` de rondas +1 CAZADO.
+
+### Decisiones
+- `explored` de `Stage::Rounds` es el número de vueltas a las capas hechas (1 con `max_rounds: 1`), no conflictos.
+- Un tope bajo de rondas puede convertir un `Unsatisfiable` real en `TooExpensive`: es lo correcto (no se agotaron las alternativas) y queda fijado por `el_tope_de_rondas_no_se_confunde_con_unsatisfiable`.
+
+## Lote 2 — 2.9: un caso por veredicto de `InterpretOutcome`, con su localización (2026-12-07) — CERRADA (`5f2b217`)
+
+### Evidencia TDD
+- RED: ninguno (el enum se cerró en 2.5/2.7 y cada rama tiene su mapeo); verde a la primera, fuerza por mutación. El primer intento falló por mis expectativas: con todo `Ridge` y la diagonal, el `NotFlat` señala SOLO el centro (el extremo en la esquina es de borde y admite cualquier tupla; la medida «dos vértices» de la 2.4 era de otra rejilla); y un rayo a 40° que se salía del papel (`OutOfPaper`), corregido.
+- Test `veredictos_interpret_outcome` (integración, un solo test con 7 casos, todos con `step(1)` == `step(∞)`): `Assigned` (`unfolded` = la diagonal, `unchecked 0`, `rounds 1`), `NotFlat` por grado impar (el centro, `OddDegree{5}`), `NotFlat` por Kawasaki (cuatro rayos a 0°/40°/180°/270°: solo el centro, `Kawasaki{residual > 1e-3}`), `LocallyUnsat` (papel 2×2 con cuatro contornos de paridad 0: `vertices == [centro]`), `Unsatisfiable` por CLÁUSULA VACÍA (tira 2,1,2 con V,V todo `MvReal`: `rounds 1`, caras < 3), `Unsatisfiable` tras iterar (crimp del borde: `rounds 2`, caras < 6) y `TooExpensive{Rounds, explored 1}`.
+- Mutantes: N1 motivo del vértice fijo `Assignment` CAZADO; N2 núcleo = todos los vértices CAZADO; N3 `unfolded` vacío CAZADO; N4 `rounds` sin sumar la vuelta CAZADO; N5 cláusula vacía → `TooExpensive` SOBREVIVIÓ en el primer juego (el `Unsatisfiable` del test llegaba por el SAT sin modelo, no por la cláusula vacía) → añadido el caso de la tira todo `MvReal` → CAZADO.
+
+### Decisiones
+- `GlobalFailure` no entra en el «un caso por veredicto» de la tarea (no es uno de los cinco nombrados); queda cubierto por `vertice_sin_comprobar_que_no_pliega_es_fallo_global` (2.7).
+
+## Lote 2 — 2.10: la `Reference` sin promover no participa y queda como propuesta pendiente (2026-12-07) — CERRADA (`4576027`)
+
+### Qué dice la spec y qué se implementa
+La spec («referencia sin aceptar»): la gris no participa, ni se pliega ni cambia de estado, y «el informe (si procede) la menciona como propuesta pendiente». El mecanismo de propuestas es del lote 4 (`ProposalJob`) y del 8; aquí SOLO lo mínimo que el motor puede devolver hoy: `InterpretJob::pending_references() -> Vec<usize>` = índices de la entrada con rol `Reference` mientras `promote_references` sea `false` (vacío si es `true`). No cambia el enum `InterpretOutcome` (no hay variante nueva ni campo en cada variante): el informe de la UI/protocolo lo lee del job.
+
+### Evidencia TDD
+- RED (razón correcta, de compilación como en 2.2-2.4): `E0599 no method named pending_references found for struct InterpretJob`. El comportamiento de «no participa» ya estaba cubierto por la 2.5 (`la_referencia_sin_promover_queda_sin_plegar_aunque_traiga_marcador`); lo nuevo es la lista.
+- GREEN: campo `pending` calculado en `InterpretJob::new` + el accesor.
+- Test `referencia_sin_promover_no_participa`: la diagonal `Reference` con marcador valle da un `InterpretOutcome` IDÉNTICO al del mismo patrón con la diagonal ya `Flat` (el marcador no influye ⇒ no participa), `Flat` en la salida y fuera de `unfolded`, `pending_references == [diagonal]` (también con la diagonal ya `Flat`, el caso `.cp` código 4); con `promote_references: true` SÍ participa (el SAT la deja «sin plegar» porque con ella el centro es impar) y la lista queda vacía; con la diagonal `Hinge` (que no es propuesta) la lista es vacía.
+- Mutantes: Q1 lista siempre vacía CAZADO; Q2 condición invertida CAZADO; Q3 dominio promovido siempre (`crease_domain(r, true)`) CAZADO (2 tests); Q4 incluir `Hinge` en la lista SOBREVIVIÓ → añadido el caso de la bisagra → CAZADO.
+
+### Decisiones
+- La lista vive en el JOB, no en el veredicto: el veredicto `Assigned` también la necesita (es el caso de la spec: la gris sin aceptar y el cálculo termina bien) y meterla en cada variante habría tocado el contrato público del enum que el lote 9 aún tiene que fijar. Si el lote 9 prefiere llevarla en el veredicto, es mover una llamada.
+- NO se adelanta el lote 4: nada aquí calcula la propuesta (qué hacer con la referencia), solo dice cuáles quedan pendientes.
+
+## Lote 2 — 2.11: no regresión, `roles: None` y todo `MvReal` (2026-12-07) — CERRADA (`19dd46f`)
+
+### Qué se compara
+`AssignReport` y el enrutado por roles viven en `figure-protocol` (lote 9; hoy `AssignRequest` no lleva `roles`). A nivel de motor, lo que decide si «roles: None» y «todo MvReal» dan lo mismo es (a) `structural_mode` y (b) que el motor por roles, aun FORZADO, no cambie lo que hoy hace `mv_assign`. Test `roles_none_y_mvreal_misma_asignacion` (integración) sobre cinco patrones que ya pliegan: Miura 3×3 (fixture), waterbomb 1×1 (dos diagonales y dos medianas, con la M/V que `assign_mountain_valley` le halla), tira 2-1-2 V,M, tira acordeón V,M,V y tira 2-1-2 M,V. Para cada uno: (1) `structural_mode(None)`, `(Some(todo MvReal))` y `(Some(todo Free))` son `false` (camino de hoy); (2) `InterpretJob` con todo `MvReal` da `Assigned` con la asignación DIBUJADA intacta, `free 0`, sin «sin plegar», 1 vuelta, y `assign_mountain_valley` sin libres da `NothingFree` (el camino de hoy no calcula nada); (3) `InterpretJob` con todo `Free` da un `Assigned` IGUAL (`PartialEq` de toda la estructura: asignación, contadores y `solutions`) al de `assign_mountain_valley` con todos los pliegues libres.
+
+### Evidencia TDD
+- RED: ninguno, la propiedad ya se cumplía (verde a la primera, y lo digo). Un intento previo falló por una fixture MÍA: un waterbomb con diagonales monte y medianas valle (4+4) viola Maekawa en el centro (`NotFlat`, no un fallo del motor); se tomó la M/V del asignador de hoy como dibujada.
+- Mutantes: R1 `MvDomain::Drawn` → libre en el global CAZADO; R2 `Free` cuenta como estructural (`structural_mode`) CAZADO; R3 dominio de `MvReal` con M/V libre CAZADO; R5 los `Free` no se liberan en el global CAZADO. (Un intento de R4 no compiló —match no exhaustivo— y se descartó.)
+
+### Decisiones
+- La comparación a nivel de `AssignReport` del protocolo y la ruta `roles None → MvAssignJob` se prueban en 9.3 (`roles_none_ruta_de_hoy`); aquí queda la garantía del motor.
+- No se compara el 3D (tolerancia): esta tarea no toca física.
+
+## Lote 2 — 2.12: cierre del lote (2026-12-07)
+
+Verificación COMPLETA (todo `--profile ci`, `CARGO_PROFILE_TEST_DEBUG=0`, `-j 2`):
+- `cargo test -p engine`: lib 102 passed / 5 ignored; 49 binarios de integración; en total 666 passed, 0 failed, 11 ignored (3 min 11 s). `interpret_assign_test` 19, `mv_assign_test` 14.
+- `cargo test -p figure-protocol`: 83 passed, 0 failed, 31 ignored (sin cambios).
+- `cargo test -p formats --test flat_layers_oracle_test`: 13 passed, 0 failed, 7 ignored (dorados de Flat-Folder intactos).
+- Proptest `borde_predicado_contra_oraculo_en_abanicos` (1024 casos, semilla nueva en cada ejecución) 6 ejecuciones aparte de las de la suite: 0 fallos en las 6 (1,3-1,4 s cada una).
+- `cargo check --target wasm32-unknown-unknown -p client --profile ci`: verde; `cargo fmt --all -- --check`: limpio; `cargo clippy -p engine --all-targets --profile ci -- -D warnings`: limpio.
+
+### Qué queda abierto del lote 2
+Nada bloqueante. Quedan PROVISIONALES a calibrar en 11.2: `SAT_SLICE` 1000, `SAT_CONFLICT_CAP` 100 000, `MAX_ROUNDS` 64. La lista de referencias pendientes vive en el job (`pending_references`), a decidir en el lote 9 si viaja en el veredicto. 10.6b (el tope en unidades no acota el tiempo) sigue en pie.
