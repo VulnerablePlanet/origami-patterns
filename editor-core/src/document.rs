@@ -1088,6 +1088,15 @@ impl EditorDocument {
         }
     }
 
+    /// Fija el `info` de un elemento recién IMPORTADO, crease o referencia (el gris del archivo es
+    /// una referencia con rol `Reference`). Solo para el importador: no mira capas (la capa del
+    /// import es nueva) y no es una edición del usuario.
+    pub(crate) fn set_imported_info(&mut self, id: ElementId, info: StrokeInfo) {
+        if let Some(el) = self.elements.iter_mut().find(|el| el.id == id) {
+            el.info = info;
+        }
+    }
+
     /// Alterna montaña↔valle de la crease editable más cercana (tecla `C`).
     /// Las referencias y los CORTES no capturan (una referencia no tiene
     /// asignación; un corte no tiene dirección de pliegue que alternar).

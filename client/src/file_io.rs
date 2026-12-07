@@ -975,6 +975,7 @@ fn document_from_pattern_localizando(
             // vuelve a leer `grid_divisions` (ver su doc-comment).
             grid_divisions: 1,
             paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+            roles: None,
         },
     )
     .map_err(|e| format!("el patrón no importa como documento: {e:?}"))?;

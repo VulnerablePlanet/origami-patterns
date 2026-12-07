@@ -2081,6 +2081,7 @@ endstream
             &editor_core::import::ImportOptions {
                 grid_divisions: 1,
                 paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+                roles: None,
             },
         )
         .expect("documento");

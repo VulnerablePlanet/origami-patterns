@@ -44,7 +44,11 @@ fn cp_real_produce_documento_plegable() {
 
     let imported = document_from_crease_pattern_with(
         &outcome.cp,
-        &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::BoundingBox },
+        &ImportOptions {
+            grid_divisions: 8,
+            paper_fallback: PaperFallback::BoundingBox,
+            roles: None,
+        },
     )
     .expect(".cp sin contorno Border declarado importa igual, con la caja envolvente");
     assert!(
@@ -82,7 +86,7 @@ fn fold_roundtrip_no_regresa_tras_front_c() {
 
     let imported = document_from_crease_pattern_with(
         &outcome.cp,
-        &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::Strict },
+        &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::Strict, roles: None },
     )
     .expect("el CP re-importado SÍ tiene un lazo Border: el modo ESTRICTO basta");
     let cp2 = imported.document.to_crease_pattern().expect("re-planariza");

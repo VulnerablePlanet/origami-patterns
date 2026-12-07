@@ -33,7 +33,8 @@
 
 use std::collections::HashMap;
 
-use crate::document::EditorDocument;
+use crate::document::{EditorDocument, FoldState, StrokeInfo};
+use engine::assignment::role::CreaseRole;
 use engine::cp::{CreaseAssignment, CreasePattern};
 
 /// Tolerancia RELATIVA de las comprobaciones geométricas del importador
@@ -53,6 +54,8 @@ pub enum ImportError {
     /// pérdida (sin lazo Border, lazo abierto/ramificado, varios lazos —
     /// agujeros/kirigami — o degenerado). El mensaje detalla qué falló.
     UnsupportedPaperShape(String),
+    /// Los roles no van en paralelo a `cp.creases` (uno por crease): no se reparten a ciegas.
+    RolesLengthMismatch { creases: usize, roles: usize },
 }
 
 /// Importa un `CreasePattern` como documento editable. `grid_divisions`
@@ -70,7 +73,7 @@ pub fn document_from_crease_pattern(
 ) -> Result<EditorDocument, ImportError> {
     document_from_crease_pattern_with(
         cp,
-        &ImportOptions { grid_divisions, paper_fallback: PaperFallback::Strict },
+        &ImportOptions { grid_divisions, paper_fallback: PaperFallback::Strict, roles: None },
     )
     .map(|outcome| outcome.document)
 }
@@ -95,12 +98,32 @@ pub enum PaperFallback {
 
 /// Opciones de [`document_from_crease_pattern_with`].
 #[derive(Debug, Clone, Copy)]
-pub struct ImportOptions {
+pub struct ImportOptions<'a> {
     /// Rejilla del documento resultante (ayuda de HERRAMIENTA, no toca la
     /// geometría importada — igual que en `document_from_crease_pattern`).
     pub grid_divisions: u32,
     /// Qué hacer cuando el CP no declara un único lazo Border cerrado.
     pub paper_fallback: PaperFallback,
+    /// El ROL de cada crease del CP (en paralelo a `cp.creases`, como `PatternImport.roles` de
+    /// `formats`): se guarda en el `info` del trazo (ver [`stroke_info_for`]). `None` = todo con
+    /// el valor por defecto (`MvReal`), como antes de los roles.
+    pub roles: Option<&'a [CreaseRole]>,
+}
+
+/// El `info` con el que entra un trazo de rol `role`: los roles ESTRUCTURALES (contorno, cresta,
+/// bisagra, referencia, completación) quedan `Unassigned` (el M/V del archivo es solo un
+/// marcador: el asignador decide); `MvReal`, `Free` y `Border`, `Assigned`. `MvReal` es el valor
+/// por defecto, que no se escribe: un archivo con montes y valles reales abre como siempre.
+pub fn stroke_info_for(role: CreaseRole) -> StrokeInfo {
+    let fold = match role {
+        CreaseRole::Contour { .. }
+        | CreaseRole::Ridge
+        | CreaseRole::Hinge
+        | CreaseRole::Reference
+        | CreaseRole::Completion => FoldState::Unassigned,
+        CreaseRole::MvReal | CreaseRole::Free | CreaseRole::Border => FoldState::Assigned,
+    };
+    StrokeInfo { role, fold, computed: false }
 }
 
 /// Aviso no bloqueante del importador: información que el llamador (la UI)
@@ -137,6 +160,14 @@ pub fn document_from_crease_pattern_with(
 ) -> Result<ImportOutcome, ImportError> {
     if cp.vertices.is_empty() {
         return Err(ImportError::EmptyPattern);
+    }
+    if let Some(roles) = options.roles {
+        if roles.len() != cp.creases.len() {
+            return Err(ImportError::RolesLengthMismatch {
+                creases: cp.creases.len(),
+                roles: roles.len(),
+            });
+        }
     }
     for (i, v) in cp.vertices.iter().enumerate() {
         if !v.position.x.is_finite() || !v.position.y.is_finite() {
@@ -177,7 +208,7 @@ pub fn document_from_crease_pattern_with(
         std::collections::HashSet::new();
     let qcut = |p: (f64, f64)| ((p.0 / 1e-9).round() as i64, (p.1 / 1e-9).round() as i64);
 
-    for c in &cp.creases {
+    for (i, c) in cp.creases.iter().enumerate() {
         let a = cp.vertices[c.v0].position;
         let b = cp.vertices[c.v1].position;
         let p1 = (a.x - min_x, a.y - min_y);
@@ -205,6 +236,9 @@ pub fn document_from_crease_pattern_with(
         // La capa recién creada nunca está bloqueada; degenerados no existen
         // en un CP bien formado (CpError los rechaza al cargar).
         debug_assert!(matches!(result, Ok(Some(_))), "crease degenerada en un CP bien formado");
+        if let (Ok(Some(id)), Some(roles)) = (result, options.roles) {
+            doc.set_imported_info(id, stroke_info_for(roles[i]));
+        }
     }
     Ok(ImportOutcome { document: doc, notes })
 }
@@ -657,7 +691,11 @@ mod tests {
 
         let outcome = document_from_crease_pattern_with(
             &sin_borde,
-            &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::BoundingBox },
+            &ImportOptions {
+                grid_divisions: 8,
+                paper_fallback: PaperFallback::BoundingBox,
+                roles: None,
+            },
         )
         .expect("con caja envolvente abre");
 
@@ -690,7 +728,11 @@ mod tests {
 
         let outcome = document_from_crease_pattern_with(
             &roto,
-            &ImportOptions { grid_divisions: 8, paper_fallback: PaperFallback::BoundingBox },
+            &ImportOptions {
+                grid_divisions: 8,
+                paper_fallback: PaperFallback::BoundingBox,
+                roles: None,
+            },
         )
         .expect("con fallback de caja envolvente, un borde roto SÍ abre");
 
@@ -720,5 +762,137 @@ mod tests {
             document_from_crease_pattern(&cp, 8),
             Err(ImportError::NonFiniteCoordinate { .. })
         ));
+    }
+
+    /// 8.1 — GARANTIZA: el import guarda el ROL que trae el archivo (en paralelo a `cp.creases`)
+    /// en el `info` de cada trazo; los roles estructurales (contorno, cresta, bisagra,
+    /// referencia) quedan `Unassigned` (su M/V es solo el marcador leído), `MvReal` queda con el
+    /// valor por defecto (el `.origami` no cambia) y `Free`/borde, `Assigned`. La geometría y el
+    /// CP son los MISMOS que sin roles; sin roles, todo como hoy; y con una lista de otro largo,
+    /// un error tipado (nunca roles cruzados).
+    #[test]
+    fn import_aplica_roles_y_estado() {
+        use crate::document::{FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+
+        // Siete verticales de borde a borde (no se cruzan) y un corte desde el borde.
+        let xs = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75];
+        let mut segments: Vec<Segment> = xs
+            .iter()
+            .map(|&x| Segment {
+                p1: (x, 0.0),
+                p2: (x, 2.0),
+                assignment: if x < 1.0 {
+                    SegmentAssignment::Mountain
+                } else {
+                    SegmentAssignment::Valley
+                },
+            })
+            .collect();
+        segments.push(Segment {
+            p1: (0.0, 1.0),
+            p2: (0.25, 1.0),
+            assignment: SegmentAssignment::Cut,
+        });
+        let mut cp = planarize(2.0, &segments).unwrap();
+        let mid_x = |cp: &CreasePattern, i: usize| {
+            let c = &cp.creases[i];
+            (cp.vertices[c.v0].position.x + cp.vertices[c.v1].position.x) / 2.0
+        };
+        // La vertical de x = 1,75 es el gris: `Flat` en el archivo.
+        for i in 0..cp.creases.len() {
+            if cp.creases[i].assignment.is_fold() && (mid_x(&cp, i) - 1.75).abs() < 1e-9 {
+                cp.creases[i].assignment = CreaseAssignment::Flat;
+            }
+        }
+        let role_at = |x: f64| match x {
+            x if (x - 0.25).abs() < 1e-9 => CreaseRole::Contour { parity: 0 },
+            x if (x - 0.5).abs() < 1e-9 => CreaseRole::Contour { parity: 1 },
+            x if (x - 0.75).abs() < 1e-9 => CreaseRole::Ridge,
+            x if (x - 1.0).abs() < 1e-9 => CreaseRole::Hinge,
+            x if (x - 1.25).abs() < 1e-9 => CreaseRole::MvReal,
+            x if (x - 1.5).abs() < 1e-9 => CreaseRole::Free,
+            _ => CreaseRole::Reference,
+        };
+        let roles: Vec<CreaseRole> = (0..cp.creases.len())
+            .map(|i| match cp.creases[i].assignment {
+                CreaseAssignment::Border | CreaseAssignment::Cut => CreaseRole::Border,
+                _ => role_at(mid_x(&cp, i)),
+            })
+            .collect();
+
+        let options = |roles| ImportOptions {
+            grid_divisions: 8,
+            paper_fallback: PaperFallback::Strict,
+            roles,
+        };
+        let sin = document_from_crease_pattern_with(&cp, &options(None)).unwrap().document;
+        let con = document_from_crease_pattern_with(&cp, &options(Some(&roles))).unwrap().document;
+
+        // Sin roles: todo con el valor por defecto, como hoy.
+        assert!(sin.elements().iter().all(|e| e.info.is_default()));
+        // Misma geometría, mismo orden, mismos tipos: solo cambia el `info`.
+        assert_eq!(sin.len(), con.len());
+        for (a, b) in sin.elements().iter().zip(con.elements()) {
+            assert_eq!((a.id, a.layer, a.kind), (b.id, b.layer, b.kind));
+        }
+        assert_eq!(
+            serde_json::to_string(&sin.to_crease_pattern().unwrap()).unwrap(),
+            serde_json::to_string(&con.to_crease_pattern().unwrap()).unwrap(),
+            "clasificar no cambia el patrón"
+        );
+
+        let info_at = |x: f64| {
+            let e = con
+                .elements()
+                .iter()
+                .find(|e| {
+                    let (p1, p2) = e.kind.endpoints();
+                    (p1.0 - x).abs() < 1e-9 && (p2.0 - x).abs() < 1e-9 && p1.1 != p2.1
+                })
+                .unwrap_or_else(|| panic!("no hay trazo en x = {x}"));
+            (e.kind, e.info)
+        };
+        let structural = |role| StrokeInfo { role, fold: FoldState::Unassigned, computed: false };
+        for (x, role) in [
+            (0.25, CreaseRole::Contour { parity: 0 }),
+            (0.5, CreaseRole::Contour { parity: 1 }),
+            (0.75, CreaseRole::Ridge),
+            (1.0, CreaseRole::Hinge),
+        ] {
+            let (kind, info) = info_at(x);
+            assert_eq!(info, structural(role), "x = {x}");
+            // El M/V del archivo se queda como MARCADOR (no se inventa ni se borra).
+            assert!(matches!(kind, ElementKind::Crease { .. }), "x = {x}");
+        }
+        assert_eq!(info_at(1.25).1, StrokeInfo::default(), "MvReal no escribe nada");
+        assert_eq!(
+            info_at(1.5).1,
+            StrokeInfo { role: CreaseRole::Free, fold: FoldState::Assigned, computed: false }
+        );
+        let (kind, info) = info_at(1.75);
+        assert!(matches!(kind, ElementKind::Reference { .. }), "el gris sigue siendo referencia");
+        assert_eq!(info, structural(CreaseRole::Reference));
+        let corte = con
+            .elements()
+            .iter()
+            .find(|e| {
+                matches!(e.kind, ElementKind::Crease { assignment: SegmentAssignment::Cut, .. })
+            })
+            .expect("el corte");
+        assert_eq!(
+            corte.info,
+            StrokeInfo { role: CreaseRole::Border, fold: FoldState::Assigned, computed: false }
+        );
+
+        // Roles de otro largo: error tipado, nada a medias.
+        let cortos = &roles[..roles.len() - 1];
+        assert_eq!(
+            document_from_crease_pattern_with(&cp, &options(Some(cortos))).map(|o| o.document),
+            Err(ImportError::RolesLengthMismatch {
+                creases: cp.creases.len(),
+                roles: roles.len() - 1
+            })
+        );
     }
 }
