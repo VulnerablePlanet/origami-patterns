@@ -48,6 +48,12 @@
 //!    adaptativo, las celdas o las caras por celda, y el grafo es idéntico al de una pasada
 //!    (741/741 ejemplos contra el JS). Flat-Folder lo hace de una vez; aquí un paso no pasa de
 //!    ~12 ms en el patrón mayor medido (1428 caras).
+//! 8. El `eps` adaptativo exige que la racha de barridos dé el MISMO grafo (no solo los mismos
+//!    conteos de puntos y segmentos), que cada línea quede cubierta por sus segmentos y que el
+//!    grafo sea plano (ningún punto en el interior de un segmento); si no,
+//!    el barrido cuenta como uno que no cierra. Con el criterio original el resolvedor NO era
+//!    invariante por giro en abanicos plegados (`Solved` falso o `MissingVariable` según el
+//!    giro): ver la documentación de [`overlay`].
 //!
 //! Este módulo es ADITIVO: `layer_order`, `LayerCertificate` y `box_pleating` no se tocan.
 

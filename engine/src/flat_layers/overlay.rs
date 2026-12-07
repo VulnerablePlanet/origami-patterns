@@ -41,11 +41,22 @@
 //! del barrido son los mismos, pero el estado del barrido es una lista ordenada
 //! ([`SweepStatus`]). Nunca entra en pánico: una entrada no finita o sin grafo estable es
 //! un [`OverlayError`].
+//!
+//! DESVIACIÓN en el `eps` adaptativo (tarea 2.0 de `interpretar-y-asignar-pliegues`): la
+//! racha exige el MISMO grafo (número de puntos y líneas de cada segmento), no solo los
+//! mismos conteos, y un barrido cuyo grafo no cubre cada línea de punta a punta o no es plano
+//! (un punto en el interior de un segmento) cuenta como un barrido que no cierra. Medido en
+//! abanicos plegados: un `eps` grueso fundía dos cuerdas a 5° con los MISMOS conteos que el
+//! grafo bueno; tres `eps` seguidos perdían el último tramo de un pliegue casi horizontal; y
+//! otros tres dejaban sin partir el segmento de dos pliegues colineales de distinta longitud
+//! (grafos equivocados, pero estables). El resolvedor de capas se quedaba sin restricciones
+//! (`Solved` falso) o con un par que no es variable (`MissingVariable`), según el giro del
+//! papel. Ver [`PointsSegmentsBuilder`].
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::flat_layers::math::{
-    add, bounding_box, distsq, dot, min_line_length, mul, perp, pseudo_angle, sort_faces, sub,
+    add, bounding_box, distsq, dot, mag, min_line_length, mul, perp, pseudo_angle, sort_faces, sub,
     unit, Pt, FLOAT_EPS,
 };
 use crate::flat_layers::sweep_status::SweepStatus;
@@ -124,6 +135,13 @@ enum EpsStage {
 /// [`lines_to_points_segments`] (que es este mismo constructor llevado hasta el final), porque
 /// los barridos y su orden son los mismos. Un barrido en un patrón de 1400 caras cuesta ~10 ms;
 /// el conjunto, ~40 ms.
+///
+/// DESVIACIÓN de Flat-Folder (que compara solo los CONTEOS de puntos y segmentos): la racha
+/// de `k = 3` barridos tiene que dar el MISMO grafo ([`GraphPrint`]) y cada barrido tiene que
+/// CUBRIR sus líneas ([`covers_lines`]) y ser PLANO ([`point_inside_segment`]); un barrido
+/// que no lo cumple cuenta como uno que no cierra. El `eps` final es el primero de la mejor racha, luego un barrido ya validado (el
+/// barrido es determinista); solo si NINGÚN barrido fue válido queda el respaldo original
+/// (`eps_i = 2`), como en Flat-Folder.
 #[derive(Debug, Clone)]
 pub struct PointsSegmentsBuilder {
     lines: Vec<[Pt; 2]>,
@@ -133,10 +151,97 @@ pub struct PointsSegmentsBuilder {
     /// Mayor racha de repeticiones vista y el exponente en que se vio.
     k_: usize,
     i_: u32,
-    n_v: usize,
-    n_e: usize,
+    /// Huella del último barrido válido (`None` tras uno que no cierra).
+    last: Option<GraphPrint>,
     count: usize,
     stage: EpsStage,
+}
+
+/// Huella de un barrido para decidir si dos `eps` dan el MISMO grafo: el número de puntos y
+/// el multiconjunto de las listas de líneas de cada segmento (que no depende de cómo se
+/// numeren los puntos). Dos `eps` con los mismos conteos pueden dar grafos distintos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GraphPrint {
+    points: usize,
+    segment_lines: Vec<Vec<usize>>,
+}
+
+impl GraphPrint {
+    fn of(points: &[Pt], segments_edges: &[Vec<usize>]) -> GraphPrint {
+        let mut segment_lines = segments_edges.to_vec();
+        segment_lines.sort_unstable();
+        GraphPrint { points: points.len(), segment_lines }
+    }
+}
+
+/// Fracción de `eps` a la que un punto cuenta como DENTRO de un segmento ([`point_inside_segment`]).
+/// Lo medido son puntos sobre la recta del segmento (3e-16 y 5e-16); `eps/1024` deja fuera
+/// cualquier cercanía de la escala del propio `eps`, que el barrido decide a su manera.
+const T_JUNCTION_FRACTION: f64 = 1.0 / 1024.0;
+
+/// ¿Cae algún punto del grafo en el INTERIOR de un segmento (a menos de `tol` de su recta y
+/// a más de `tol` de sus extremos)? Un grafo así no es plano: el barrido dejó un cruce, o el
+/// extremo de una línea colineal más corta, sin partir el segmento. Busca los candidatos por
+/// el eje en que el segmento es más estrecho (puntos ordenados por `x` y por `y`).
+fn point_inside_segment(points: &[Pt], segments_points: &[[usize; 2]], tol: f64) -> bool {
+    let sorted_by = |k: usize| {
+        let mut order: Vec<usize> = (0..points.len()).collect();
+        order.sort_by(|&a, &b| points[a][k].total_cmp(&points[b][k]));
+        order
+    };
+    let by_axis = [sorted_by(0), sorted_by(1)];
+    segments_points.iter().any(|&[a, b]| {
+        let (Some(&p), Some(&q)) = (points.get(a), points.get(b)) else { return true };
+        let d = sub(q, p);
+        let (len, u) = (mag(d), unit(d));
+        let k = if d[0].abs() <= d[1].abs() { 0 } else { 1 };
+        let (lo, hi) = (p[k].min(q[k]) - tol, p[k].max(q[k]) + tol);
+        let order = &by_axis[k];
+        let start = order.partition_point(|&c| points[c][k] < lo);
+        order[start..].iter().take_while(|&&c| points[c][k] <= hi).any(|&c| {
+            let r = sub(points[c], p);
+            let t = dot(r, u);
+            c != a && c != b && t > tol && t < len - tol && dot(r, perp(u)).abs() < tol
+        })
+    })
+}
+
+/// ¿Cubren los segmentos de cada línea toda la línea? Proyecta los extremos de cada segmento
+/// sobre su línea y exige que los intervalos cubran `[0, longitud]` sin huecos de más de
+/// `tol`. El barrido funde un punto con otro a menos de `eps` en cada coordenada, así que en
+/// un grafo bueno los extremos quedan a menos de `√2·eps` de los de la línea; `tol = 2·eps`.
+/// Un segmento puede pasar del extremo de la línea (dos líneas colineales encadenadas viajan
+/// en un solo segmento): eso no es un fallo.
+fn covers_lines(
+    lines: &[[Pt; 2]],
+    points: &[Pt],
+    segments_points: &[[usize; 2]],
+    segments_edges: &[Vec<usize>],
+    tol: f64,
+) -> bool {
+    let mut spans: Vec<Vec<(f64, f64)>> = vec![Vec::new(); lines.len()];
+    for (pair, edges) in segments_points.iter().zip(segments_edges) {
+        let (Some(&p), Some(&q)) = (points.get(pair[0]), points.get(pair[1])) else {
+            return false;
+        };
+        for &li in edges {
+            let Some(&[a, b]) = lines.get(li) else { return false };
+            let u = unit(sub(b, a));
+            let (tp, tq) = (dot(sub(p, a), u), dot(sub(q, a), u));
+            spans[li].push((tp.min(tq), tp.max(tq)));
+        }
+    }
+    spans.iter_mut().zip(lines).all(|(s, &[a, b])| {
+        s.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let mut reach = tol;
+        for &(from, to) in s.iter() {
+            if from > reach {
+                return false;
+            }
+            reach = reach.max(to + tol);
+        }
+        reach >= distsq(a, b).sqrt()
+    })
 }
 
 impl PointsSegmentsBuilder {
@@ -155,8 +260,7 @@ impl PointsSegmentsBuilder {
             i: 3,
             k_: 0,
             i_: 1,
-            n_v: 0,
-            n_e: 0,
+            last: None,
             count: 0,
             stage: EpsStage::Attempts,
         })
@@ -175,16 +279,19 @@ impl PointsSegmentsBuilder {
                     return self.finish().map(Some);
                 }
                 self.i += 1;
-                let Some((v, ev, _)) = lines_eps_to_points_segments(&self.lines, eps) else {
-                    self.n_v = 0;
-                    self.n_e = 0;
+                let Some((v, _, se)) =
+                    lines_eps_to_points_segments(&self.lines, eps).filter(|(v, sp, se)| {
+                        covers_lines(&self.lines, v, sp, se, 2.0 * eps)
+                            && !point_inside_segment(v, sp, eps * T_JUNCTION_FRACTION)
+                    })
+                else {
+                    self.last = None;
                     self.count = 0;
                     return Ok(None);
                 };
-                self.count =
-                    if v.len() == self.n_v && ev.len() == self.n_e { self.count + 1 } else { 1 };
-                self.n_v = v.len();
-                self.n_e = ev.len();
+                let print = GraphPrint::of(&v, &se);
+                self.count = if self.last.as_ref() == Some(&print) { self.count + 1 } else { 1 };
+                self.last = Some(print);
                 if self.count > self.k_ {
                     self.k_ = self.count;
                     self.i_ = i;
@@ -791,4 +898,31 @@ pub fn cells_faces(
         }
     }
     Ok((cf, fc))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La línea `[0,3]` del eje `x` con puntos en 0, 1, 2 y 3.
+    const PUNTOS: [Pt; 4] = [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0]];
+    const LINEA: [[Pt; 2]; 1] = [[[0.0, 0.0], [3.0, 0.0]]];
+
+    #[test]
+    fn cobertura_exige_toda_la_linea_sin_huecos() {
+        let todo =
+            covers_lines(&LINEA, &PUNTOS, &[[0, 1], [1, 2], [2, 3]], &vec![vec![0]; 3], 1e-9);
+        assert!(todo);
+        // Los dos extremos cubiertos, pero falta el tramo del medio.
+        assert!(!covers_lines(&LINEA, &PUNTOS, &[[0, 1], [2, 3]], &vec![vec![0]; 2], 1e-9));
+        // Falta el último tramo.
+        assert!(!covers_lines(&LINEA, &PUNTOS, &[[0, 1], [1, 2]], &vec![vec![0]; 2], 1e-9));
+    }
+
+    #[test]
+    fn la_huella_distingue_el_numero_de_puntos() {
+        let se = vec![vec![0], vec![1]];
+        assert_eq!(GraphPrint::of(&PUNTOS[..3], &se), GraphPrint::of(&PUNTOS[1..], &se));
+        assert_ne!(GraphPrint::of(&PUNTOS[..3], &se), GraphPrint::of(&PUNTOS, &se));
+    }
 }

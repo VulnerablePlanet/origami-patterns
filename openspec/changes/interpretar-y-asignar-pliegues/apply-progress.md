@@ -157,3 +157,97 @@ Qué hace el test (sin ajustar el predicado al oráculo): el predicado debe coin
 
 ### Siguiente
 Lote 2 empieza por 2.1 (medir el dragón con `work_cap` 400, PARADA M). Antes, decidir 1.4 (criterio del oráculo / defecto de `flat_layers`): el bucle global de 2.x confía en `FlatLayerJob` como oráculo, y aquí se ha visto que puede decir `Solved` donde no hay plegado.
+
+## Lote 2 — 2.0: el oráculo de capas no era invariante por giro — CERRADA (arreglada)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion` (base a07dc7c). Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 <filtro>`.
+
+### Causa medida
+
+NO estaba en las restricciones ni en el solver: el GRAFO DE SOLAPAMIENTO (`flat_layers::overlay`) salía equivocado, y el `eps` adaptativo de Flat-Folder lo aceptaba. Flat-Folder prueba `eps = d/2^i` (i = 3, 4, …) y toma el primer `i` de la primera racha de 3 barridos con los MISMOS CONTEOS de puntos y segmentos. Los conteos no bastan: medido barrido a barrido (`i`, V, E, distancia máxima de un extremo de segmento a la recta de una línea que lleva):
+
+| Caso | Qué pasaba | Medida |
+|---|---|---|
+| A. `[14,7,3,3,9]`×5° V·M·V·V, inscrito, sin girar | `i=3` funde dos cuerdas que forman 5° (comparten el punto de 35°) con los MISMOS conteos (12 V, 21 E) que `i=4..19`; se elegía `i=3` | fusión 2,3e-2 en `i=3` frente a 2,9e-16 en `i≥4`; con giro 1 `i=3` da 11/19 y se elige `i=4`. Falta la taco-tortilla `[0,1,4]` (el pliegue de 70° de las caras 0-1 con la cara 4 en medio) ⇒ `Solved` falso. El caso `[10,5,5,5,2,2,7]`: igual, `i=3` elegido solo con giros 0,37 y 0,47 (fusión 1,65e-2) |
+| B. `[7,9,11,9]` todo V, inscrito, girado 2,5 | `i=6,7,8` dan el MISMO grafo equivocado (9 V, 15 E): el pliegue casi horizontal (pendiente 0,03) pierde su último tramo y el cruce con la cuerda 4; el bueno (10/18) sale con `i≥11` | la línea 6 queda cubierta hasta 0,93 de 1 ⇒ celdas con caras mal asignadas ⇒ `Err(Constraints(MissingVariable{TortillaTortilla, [0,1,2,2]}))` |
+| C. `[10,7,4,4,6,2,3]` todo V, CUADRADO, girado 2,5 (lo halló el proptest con 8192 casos) | `i=3,4,5` dan el MISMO grafo (17 V, 28 E) en que el segmento de dos pliegues COLINEALES de distinta longitud (casi horizontales) pasa por encima del extremo del corto y de un cruce sin partirse; el bueno (17/30) es estable de `i=6` a `i=23` | dos puntos a 3e-16 y 5e-16 de la recta del segmento, en su interior ⇒ `MissingVariable` |
+
+Lo común: el barrido de Flat-Folder decide con un `eps` TOLERANTE (orden por `y` con `eps`, «en la recta» con `eps`), y con un `eps` grueso produce grafos equivocados que pueden ser estables por conteo, o incluso idénticos, en tres `eps` seguidos. Depende del giro porque el giro cambia qué rasgos quedan casi horizontales y qué `eps` da conteos repetidos.
+
+### Hipótesis refutadas (con su medida)
+
+- «Coincidencias casi exactas de bordes plegados que el overlay no ve con su `eps`» (la inicial): REFUTADA. Las coincidencias exactas (dos pliegues plegados sobre la misma recta, ±1e-16) se funden bien en todos los `eps` (fusión 2,9e-16). El fallo es el CONTRARIO: el `eps` grueso funde o desordena lo que NO coincide (cuerdas a 5°, 2,3e-2 de separación).
+- «El solver o las restricciones construyen mal los taco-tortilla»: refutada; con el grafo bueno (`i=4`) salen exactamente las 6 taco-tortilla del giro 1 y `Unsatisfiable`.
+- «Los veredictos falsos y los `MissingVariable` son el mismo mecanismo»: refutada por medida. Sobre 3000 abanicos × 4 giros × 2 papeles (24 000 llamadas) antes del arreglo: 4 veredictos distintos de la tira (todos con fusión en el `eps` elegido) y 29 `MissingVariable` de restricciones, 16 de ellos SIN fusión (eran los casos B y C).
+- «Basta con exigir que cada extremo de segmento quede a ≤ 2·eps de sus líneas»: probado y RETIRADO: no cambió nada en la muestra (las fusiones que quedan son ≤ 0,6·eps en el `eps` elegido) y ningún test lo exige.
+
+### Arreglo (desviación nº 8 de Flat-Folder, documentada en `flat_layers/mod.rs` y `overlay.rs`)
+
+En `PointsSegmentsBuilder::step`:
+1. La racha exige el MISMO grafo (`GraphPrint`: nº de puntos + multiconjunto de las listas de líneas de cada segmento), no solo los conteos. Arregla A.
+2. Un barrido cuenta como «no cierra» si su grafo no CUBRE cada línea de punta a punta (`covers_lines`, intervalos proyectados con tolerancia 2·eps; un segmento puede pasar del extremo: colineales encadenadas) o NO ES PLANO (`point_inside_segment`: ningún punto a menos de `eps/1024` de la recta de un segmento en su interior; búsqueda por el eje más estrecho, sin O(P·E)). Arregla B y C.
+3. El `eps` final es el primero de la mejor racha (un barrido ya validado; el barrido es determinista). Si no hay ningún barrido válido queda el respaldo original (`eps_i = 2`), como en Flat-Folder.
+
+Los 5 fixtures dorados de Flat-Folder (`chords8/14/30`, `fan`, `overlap`) conservan `eps_i`, puntos, segmentos y celdas bit a bit. El corpus de 741 ejemplos de Flat-Folder NO está en el repo: no se ha podido comparar (ver riesgos).
+
+### Resultado medido (misma muestra de 24 000 llamadas, deterministas)
+
+| | antes | después |
+|---|---|---|
+| veredicto distinto de la tira (inscrito / cuadrado) | 0 / 4 | 0 / 0 |
+| `Constraints(MissingVariable)` | 13 / 16 | 0 / 0 |
+| otros errores (`Solver(MissingVariable)`, `State(BadInput)`) | 4 / 6 | 1 / 0 |
+
+Además el proptest de abanicos con 8192 casos (× 3 giros × 2 papeles = 49 152 llamadas): VERDE.
+
+Residuos (NO arreglados, medidos):
+- 1 de 24 000: `[7,4,5,7,3,5,5]` M/V `V·M·M·M·M·V`, inscrito, girado 4,4 ⇒ `Err(Solver(MissingVariable{0,1}))`. Hay un rasgo REAL de ~1e-5 (con `eps ≤ 8e-6` aparecen 2 puntos más: 27/52 frente a 25/48) y el `eps` elegido (`d/1024`) lo funde. Es un ERROR (el oráculo no decide), no un veredicto falso.
+- 185 de 24 000 grafos elegidos tienen un segmento de UNA línea con un extremo desplazado 1e-5…1,5e-2 (≤ 0,6·eps): el barrido funde dos puntos distintos más cercanos que `eps`. Es la semántica misma del `eps` de Flat-Folder; 0 efectos en el veredicto medido.
+
+### Evidencia TDD
+
+| Test | RED (razón correcta) | GREEN |
+|---|---|---|
+| `flat_layers_overlay_test::el_eps_adaptativo_no_funde_rectas_distintas_aunque_los_conteos_coincidan` (líneas literales del caso A: no depende de `cos`/`sin` de la plataforma) | «el segmento 8 se aparta 2,275e-2 de la línea 2» | ok |
+| `…::el_eps_adaptativo_no_acepta_un_grafo_que_pierde_un_tramo_de_linea` (caso B) | «la línea 6 queda cubierta hasta 0,930 de 1» | ok |
+| `…::el_eps_adaptativo_no_acepta_un_segmento_que_pasa_por_encima_de_un_punto` (caso C) | «el punto 6 cae dentro del segmento 11 (a 3,15e-16 de su recta)» | ok |
+| `flat_fold::tests::el_oraculo_de_capas_es_invariante_por_giro_en_abanicos` (sustituye a `el_oraculo_de_capas_cambia_con_el_giro_y_la_tira_no`: los casos A, A' y B en 9 giros deben dar el veredicto de la tira) | `[14,7,3,3,9]` girado 0: `Some(true)` y se esperaba `Some(false)` | ok |
+| `flat_fold::tests::borde_predicado_contra_oraculo_en_abanicos` (proptest; ya NO exime los giros inestables; añade papel CUADRADO; `Constraints(_)` = fallo) | contra el overlay ORIGINAL: cuadrado girado 4,4, `[7,9,9,11]` M·M·M, otro veredicto | ok con 1024 (CI) y con 8192 casos |
+
+`engine/proptest-regressions/flat_fold.txt` (nuevo, generado por proptest) guarda los dos casos mínimos hallados; se commitea para que se reprueben siempre.
+
+Además, dos tests unitarios en `overlay.rs` (`cobertura_exige_toda_la_linea_sin_huecos`, `la_huella_distingue_el_numero_de_puntos`): añadidos tras la mutación, porque los barridos reales no producen esos fallos.
+
+Mutaciones (tras verde; cada una restaurada después):
+
+| Mutante | Resultado |
+|---|---|
+| M1 huella = solo conteos (el criterio de Flat-Folder) | CAZADO (`…no_funde_rectas_distintas…`) |
+| M2 sin `covers_lines` | CAZADO (`…pierde_un_tramo_de_linea`) |
+| M3 sin la comprobación del extremo final | CAZADO (ídem) |
+| M4 sin `point_inside_segment` | CAZADO (`…pasa_por_encima_de_un_punto`) |
+| M5 sin comprobar huecos intermedios | sobrevivió a los de integración → CAZADO por `cobertura_exige_toda_la_linea_sin_huecos` |
+| M6 tolerancia de cobertura 0 | CAZADO (casos A y B) |
+| M7 huella sin el nº de puntos | sobrevivió → CAZADO por `la_huella_distingue_el_numero_de_puntos` |
+| M8 buscar candidatos por el eje ANCHO | sobrevive: EQUIVALENTE (el intervalo del eje ancho también contiene todos los puntos del segmento; solo cambia el coste) |
+
+### Tests corridos (todos `--profile ci`)
+
+TESTS_PENDIENTES
+
+### Archivos
+| Archivo | Acción |
+|---|---|
+| `engine/src/flat_layers/overlay.rs` | `GraphPrint`, `covers_lines`, `point_inside_segment`, `T_JUNCTION_FRACTION`; la racha de `PointsSegmentsBuilder` compara grafos y descarta los no fieles; doc de la desviación |
+| `engine/src/flat_layers/mod.rs` | desviación nº 8 en la doc del módulo |
+| `engine/src/flat_fold.rs` | test de invariancia (sustituye al que fijaba el defecto), `abanico_cuadrado`, proptest sin exención y con papel cuadrado |
+| `engine/tests/flat_layers_overlay_test.rs` | `assert_fiel` (sin fusión, cobertura, planaridad) y 3 tests con líneas literales |
+| `engine/proptest-regressions/flat_fold.txt` | nuevo (semillas de proptest) |
+
+### Riesgos
+- El `eps_i` puede ser MÁS FINO que el de Flat-Folder donde el grueso daba un grafo no fiel; el corpus de 741 ejemplos con que se validó el port no está en el repo y no se ha recomparado. Lo que SÍ se ha comprobado: 5 fixtures dorados bit a bit y todos los tests de `flat_layers_*`, `flat_figure_*`, `flat_fold`, `mv_assign`.
+- Coste: `point_inside_segment` ordena los puntos dos veces por barrido y busca por el eje estrecho; en rejillas (box pleating) el candidato por segmento es una fila. No se ha medido en el patrón de 1428 caras.
+- Si NINGÚN barrido es fiel, el respaldo (`eps_i = 2`) es el original y no se valida: no se ha encontrado un caso así.
+
+### Siguiente
+2.1 (medir el dragón con `work_cap` 400, PARADA M). El oráculo global de D5 queda sin los veredictos falsos medidos; queda el residuo de rasgos por debajo del `eps` (error, no veredicto).

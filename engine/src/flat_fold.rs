@@ -913,11 +913,81 @@ mod tests {
         CreasePattern { vertices, creases, faces }
     }
 
-    /// Veredicto del resolvedor de capas; `None` = no decide (error previo a las capas).
+    /// Papel CUADRADO `[-1,1]x[0,2]` con el vértice del abanico en `(0,0)`, la mitad del lado
+    /// de abajo: los sectores suman 36 unidades (180°) y cada pliegue llega al borde del
+    /// cuadrado; las dos esquinas de arriba son vértices del contorno. El cuadrado es convexo y
+    /// estrellado desde el vértice, así que la plegabilidad es la del vértice. Todo girado `giro`.
+    fn abanico_cuadrado(sectores: &[usize], mountain: &[bool], giro: f64) -> CreasePattern {
+        let mut cortes = vec![0];
+        for s in sectores {
+            cortes.push(cortes.last().unwrap() + s);
+        }
+        assert_eq!(*cortes.last().unwrap(), 36);
+        // Punto del borde en la dirección `a` ∈ (0, π) desde (0, 0) (nunca una esquina: las
+        // esquinas no caen en múltiplos de 5°).
+        let borde = |a: f64| {
+            let (c, s) = (a.cos(), a.sin());
+            let t = (2.0 / s).min(if c == 0.0 { f64::INFINITY } else { 1.0 / c.abs() });
+            (t * c, t * s)
+        };
+        let ultimo = cortes.len() - 1;
+        let mut contorno: Vec<(f64, (f64, f64), Option<usize>)> = cortes
+            .iter()
+            .enumerate()
+            .map(|(k, &u)| {
+                let a = u as f64 * UNIDAD;
+                let p = match k {
+                    0 => (1.0, 0.0),
+                    _ if k == ultimo => (-1.0, 0.0),
+                    _ => borde(a),
+                };
+                (a, p, Some(k))
+            })
+            .collect();
+        for (x, y) in [(1.0f64, 2.0f64), (-1.0, 2.0)] {
+            contorno.push((y.atan2(x), (x, y), None));
+        }
+        contorno.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let (c, s) = (giro.cos(), giro.sin());
+        let girar = |(x, y): (f64, f64)| Point2::new(c * x - s * y, s * x + c * y);
+        // Vértice 0 = el centro; 1 + i = el punto i del contorno.
+        let mut vertices = vec![Vertex { position: Point2::new(0.0, 0.0), is_boundary: true }];
+        let mut de_corte = vec![0; cortes.len()];
+        for (i, &(_, p, k)) in contorno.iter().enumerate() {
+            vertices.push(Vertex { position: girar(p), is_boundary: true });
+            if let Some(k) = k {
+                de_corte[k] = i + 1;
+            }
+        }
+        let n = contorno.len();
+        let mut creases = vec![arista(0, 1, CreaseAssignment::Border)];
+        for i in 1..n {
+            creases.push(arista(i, i + 1, CreaseAssignment::Border));
+        }
+        creases.push(arista(n, 0, CreaseAssignment::Border));
+        for (k, &m) in mountain.iter().enumerate() {
+            creases.push(arista(0, de_corte[k + 1], mv(m)));
+        }
+        let faces = (0..ultimo)
+            .map(|k| {
+                let mut f = vec![0];
+                f.extend(de_corte[k]..=de_corte[k + 1]);
+                Face { vertices: f }
+            })
+            .collect();
+        CreasePattern { vertices, creases, faces }
+    }
+
+    /// Veredicto del resolvedor de capas; `None` = no decide. Un fallo al construir las
+    /// restricciones (un par de caras que no es variable) es un grafo de solapamiento roto: el
+    /// test FALLA.
     fn oraculo_2d(cp: &CreasePattern) -> Option<bool> {
         match solve_flat_layers(cp, &LayerParams::default().without_cap()) {
             Ok(FlatLayers::Solved(_)) => Some(true),
             Ok(FlatLayers::Unsatisfiable(_)) => Some(false),
+            Err(crate::flat_layers::job::LayerError::Constraints(e)) => {
+                panic!("restricciones imposibles: {e:?}")
+            }
             _ => None,
         }
     }
@@ -932,31 +1002,34 @@ mod tests {
         s
     }
 
-    /// MEDIDO (2026-11-22): el resolvedor de capas NO es invariante por giro en algunos
-    /// abanicos con sectores iguales. `[14,7,3,3,9]` (×5°) con V·M·V·V: `Solved` sin girar y
-    /// `Unsatisfiable` girado 0,1, 0,37, 1 o 2,5 rad. `[10,5,5,5,2,2,7]` con V·V·V·M·V·V:
-    /// `Solved` solo girado 0,37 y 0,47 rad (de ocho giros). En otros da `MissingVariable`.
-    /// La tira equivalente (coordenadas enteras, exacta) y el predicado dicen que NO pliegan, y
-    /// a mano tampoco: en 1D el crimp del par igual deja dos solapas largas con la misma M/V a
-    /// ambos lados de una corta, y cada una tendría que atravesar el pliegue de la otra.
+    /// El resolvedor de capas es invariante por giro en los abanicos que lo destaparon (tarea
+    /// 2.0). Antes: `[14,7,3,3,9]` (×5°) con V·M·V·V daba `Solved` sin girar;
+    /// `[10,5,5,5,2,2,7]` con V·V·V·M·V·V, `Solved` girado 0,37 y 0,47 rad; y `[7,9,11,9]`
+    /// todo valle, `MissingVariable` girado 2,5 rad. La tira equivalente (coordenadas enteras,
+    /// exacta) dice que los dos primeros NO pliegan (a mano: tras el crimp del par igual quedan
+    /// dos solapas largas con la misma M/V a ambos lados de una corta, y cada una tendría que
+    /// atravesar el pliegue de la otra) y que el tercero sí. La causa estaba en el `eps`
+    /// adaptativo del overlay: ver `PointsSegmentsBuilder`.
     #[test]
-    fn el_oraculo_de_capas_cambia_con_el_giro_y_la_tira_no() {
-        for (sectores, montes) in [
-            (vec![14, 7, 3, 3, 9], vec![false, true, false, false]),
-            (vec![10, 5, 5, 5, 2, 2, 7], vec![false, false, false, true, false, false]),
+    fn el_oraculo_de_capas_es_invariante_por_giro_en_abanicos() {
+        const GIROS_MEDIDOS: [f64; 9] = [0.0, 0.1, 0.37, 0.47, 1.0, 2.4, 2.5, 4.4, 5.9];
+        for (sectores, montes, pliega) in [
+            (vec![14, 7, 3, 3, 9], vec![false, true, false, false], false),
+            (vec![10, 5, 5, 5, 2, 2, 7], vec![false, false, false, true, false, false], false),
+            (vec![7, 9, 11, 9], vec![false, false, false], true),
         ] {
             let angulos: Vec<f64> = sectores.iter().map(|&u| u as f64 * UNIDAD).collect();
             let lineal: Vec<f64> = sectores.iter().map(|&u| u as f64).collect();
-            assert!(!border_assignment_foldable(&angulos, mascara(&montes), TOL));
-            assert!(!oraculo_pliega(&tira(&lineal, &montes)));
-            assert_eq!(oraculo_2d(&abanico(&sectores, &montes, 1.0)), Some(false));
+            assert_eq!(border_assignment_foldable(&angulos, mascara(&montes), TOL), pliega);
+            assert_eq!(oraculo_pliega(&tira(&lineal, &montes)), pliega);
+            for g in GIROS_MEDIDOS {
+                assert_eq!(
+                    oraculo_2d(&abanico(&sectores, &montes, g)),
+                    Some(pliega),
+                    "{sectores:?} {montes:?} girado {g}"
+                );
+            }
         }
-        // El defecto del oráculo, fijado: si un día se arregla, este test lo dirá.
-        let veredictos: Vec<Option<bool>> = [0.0, 1.0]
-            .iter()
-            .map(|&g| oraculo_2d(&abanico(&[14, 7, 3, 3, 9], &[false, true, false, false], g)))
-            .collect();
-        assert_eq!(veredictos, vec![Some(true), Some(false)], "el oraculo ya es invariante");
     }
 
     proptest! {
@@ -964,8 +1037,11 @@ mod tests {
 
         /// Cada abanico al azar (d <= 6): la estrella leída del patrón da los sectores de
         /// partida; el predicado coincide SIEMPRE con la tira equivalente (exacta) y con el
-        /// resolvedor de capas 2D cuando este da el MISMO veredicto en los tres giros (ver
-        /// `el_oraculo_de_capas_cambia_con_el_giro_y_la_tira_no`).
+        /// resolvedor de capas 2D en los tres giros, con papel inscrito y con papel cuadrado,
+        /// siempre que este decida (tarea 2.0: antes solo donde el veredicto era estable por
+        /// giro). El resolvedor puede no decidir si el abanico plegado tiene rasgos por debajo
+        /// de su `eps` (medido: 1 de 24 000 llamadas), pero nunca da OTRO veredicto ni
+        /// restricciones imposibles.
         #[test]
         fn borde_predicado_contra_oraculo_en_abanicos(
             pesos in proptest::collection::vec(1usize..6, 2..=7),
@@ -997,14 +1073,20 @@ mod tests {
                 oraculo_pliega(&tira(&lineal, &mountain)),
                 "tira: sectores {:?} montes {:?}", sectores, mountain
             );
-            let veredictos: Vec<Option<bool>> =
-                GIROS.iter().map(|&g| oraculo_2d(&abanico(&sectores, &mountain, g))).collect();
-            if veredictos[0].is_some() && veredictos.iter().all(|v| *v == veredictos[0]) {
-                prop_assert_eq!(
-                    Some(predicado),
-                    veredictos[0],
-                    "abanico: sectores {:?} montes {:?}", sectores, mountain
-                );
+            for &g in &GIROS {
+                for (papel, cp) in [
+                    ("inscrito", abanico(&sectores, &mountain, g)),
+                    ("cuadrado", abanico_cuadrado(&sectores, &mountain, g)),
+                ] {
+                    if let Some(v) = oraculo_2d(&cp) {
+                        prop_assert_eq!(
+                            v,
+                            predicado,
+                            "papel {} girado {}: sectores {:?} montes {:?}",
+                            papel, g, sectores, mountain
+                        );
+                    }
+                }
             }
         }
     }
