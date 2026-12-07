@@ -530,3 +530,94 @@ Proptest `borde_predicado_contra_oraculo_en_abanicos`: 5 de 30 ejecuciones con s
 
 ### Tests corridos al cierre (todos `--profile ci`)
 Ver la sección final del lote en el informe de la 2.7; wasm, fmt y clippy limpios antes de cada commit.
+
+## Lote 2 — 2.0b: el `eps` adaptativo aceptaba dos grafos no fieles más — CERRADA (arreglada)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion` (base `63fc499`). Decisión del usuario 2026-12-07: «buscar la causa ahora». Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 <filtro>`.
+
+### Causa medida (en el overlay; las restricciones y el solver están bien)
+
+Reproducidos los cuatro casos mínimos: los cuatro fallan SOLO con el papel inscrito y en UN giro (los otros 5 de 6 dan `Unsatisfiable`, el veredicto de la tira). Barrido a barrido (`i`, puntos, segmentos, huella del grafo y dos métricas nuevas):
+
+| Caso (todo valle, inscrito) | Giro | Qué pasa | Medida |
+|---|---|---|---|
+| `[5,4,3,1,1,5]` → sectores `[12,7,5,2,2,8]` | 2,5 | `i=4,5,6` dan el MISMO grafo (16 P, 29 S): un punto ESPURIO a 0,0114 del vértice (≈1 `eps` de `i=4`) y el segmento corto punto–vértice lleva las líneas 8, 10, 11 y 12: pliegues a 10° entre sí, entre ellos los dos que bordean la cara 3 (10 = cara 2|3, 11 = cara 3|4) ⇒ `fill_edge_edge` empareja aristas de una MISMA cara ⇒ `TacoTaco [2,3,3,4]` con la variable (3,3) ⇒ `MissingVariable` | los extremos lejanos de esas líneas a 0,342 de la recta de las otras (31-126 `eps`); en el grafo bueno (17 P, 31 S, `i ≥ 9`), 8,6e-16. `i=7,8` dan OTRO grafo malo (16/29, 0,110 = 81-162 `eps`) |
+| `[3,1,1,3,4,4]` → `[10,2,2,6,8,8]` | 2,5 | igual con `i=3,4,5` (11 P, 19 S): segmento corto con las líneas 8, 9, 10, 12 ⇒ `TacoTaco [0,1,1,2]` | 0,342 (15-63 `eps`); bueno (12/21, `i ≥ 7`) 3,9e-16 |
+| `[2,1,1,3,2,2,4]` → `[10,2,2,6,4,4,8]` | 2,5 | igual con `i=3,4,5` (11 P, 20 S) ⇒ `TacoTaco [0,1,1,2]` | 0,342; bueno (12/22, `i ≥ 7`) 1,0e-15 |
+| `[1,5,1,2,1,3]` → `[6,12,3,5,3,7]` | 0,37 | OTRO mecanismo: `i=3..9` no cierran; `i=10,11,12` dan el MISMO grafo (22 P, 41 S) en el que el tramo de la cuerda 6 (P2–P6) y el del pliegue 9 (P5–vértice) se CRUZAN sin punto; el bueno (23 P, 43 S) es estable de `i=13` a 27 ⇒ celdas mal ⇒ `TacoTortilla [1,2,3]` con un par que no es variable | el cruce está a 3,5e-4 de P5 y 1,3e-3 de P6: MÁS que `eps` en `i=11,12` (1,3e-4 y 6,4e-5). Ningún punto cae dentro de un segmento: la comprobación de planaridad de la 2.0 no lo ve. Colinealidad 0 en todos los barridos |
+
+Lo común con la 2.0: el barrido decide con un `eps` tolerante y produce grafos equivocados ESTABLES en tres `eps` seguidos. El criterio de Flat-Folder (solo conteos) elige el mismo `eps` en los cuatro (los conteos de los barridos malos se repiten), así que el JS tiene el mismo defecto (con su `BI.get` → `undefined` → `TypeError`); no se ha ejecutado el JS (no está en el repo).
+
+### Hipótesis refutadas (con su medida)
+
+- «Residuo de `eps` de la 2.0: rasgos por debajo del `eps`» (la de la tarea): REFUTADA tal cual. No hay rasgo real por debajo del `eps` elegido: el grafo bueno es estable de `i=7..9` a `i=27` y no tiene puntos más cercanos que `eps`. Es un grafo FALSO (un punto que no existe; un cruce que el barrido no ve a más de `eps`), no la fusión legítima de un rasgo pequeño.
+- «Una `TacoTaco` con caras repetidas viene de `build_constraints`»: refutada. `fill_edge_edge` hace lo que dice Flat-Folder con lo que recibe; recibe un segmento con dos aristas de la misma cara, que en un grafo fiel no puede existir (una cara es convexa).
+- «Basta la huella de la racha (desviación nº 8)»: refutada: la racha ve el MISMO grafo tres veces; `covers_lines` y `point_inside_segment` pasan en los cuatro grafos malos (medido: `cov true`, `pis false`).
+- «Un único mecanismo»: refutada: tres casos son colinealidad (métrica 15-162 `eps`, cruce no); el cuarto es un cruce sin punto (colinealidad 0).
+
+### Arreglo (desviación nº 10, documentada en `flat_layers/mod.rs` y `overlay.rs`; amplía la nº 8)
+
+En `PointsSegmentsBuilder::step`, un barrido cuenta como «no cierra» también si:
+1. `lines_collinear_on_segments` (tol `2·eps`): en algún segmento viajan líneas NO colineales. Para cada par, los extremos de la más CORTA contra la recta de la más LARGA (no amplifica el ruido de dirección de una línea corta).
+2. `segments_cross` (tol `eps/1024`, como `point_inside_segment`): dos segmentos sin extremo común se cruzan por su interior (cada uno con sus extremos a lados opuestos de la recta del otro, a más de `tol`). Barrido por `x` (segmentos ordenados por `x` mínima; solo se comparan los que se solapan en `x`).
+
+### Resultado medido
+
+| | antes (`63fc499`) | después |
+|---|---|---|
+| Muestra determinista: 60 000 abanicos al azar (2-7 pesos 1-5, M/V al azar) × 3 giros × 2 papeles = 360 000 llamadas: `Constraints(MissingVariable)` | 5 | 0 |
+| ídem `Solver(MissingVariable)` (el oráculo no decide) | 3 | 0 |
+| ídem veredicto DISTINTO de la tira (falso) | 1 (`[7,6,7,5,3,5,3]` V·M·V·M·M·M, inscrito, 4,4) | 0 |
+| Proptest `borde_predicado_contra_oraculo_en_abanicos`, semilla nueva | 5 de 30 ejecuciones de 1024 casos | 0 en DOS ejecuciones de 30 720 casos (≈ 60 ejecuciones del CI, 737 280 llamadas) |
+| Residuo declarado de la 2.0 (`[7,4,5,7,3,5,5]` V·M·M·M·M·V, inscrito, 4,4: `Solver(MissingVariable{0,1})`) | no decide | `Unsatisfiable` = la tira |
+
+Coste (`dragon_capas_test::medir_coste_del_overlay`, 7 repeticiones, mediana del overlay completo, antes → después): Miura 3×3 0,08 → 0,08 ms; Miura 12×12 1,02 → 1,03; Bookman 1,29 → 1,43; GenericMan16 1,81 → 1,90; Hu Tao 3,80 → 3,76; dragón sin plegar 14,47 → 15,21; Miura 34×42 (1428 caras) 9,20 → 9,80. Mismos `eps_i`, puntos y segmentos en los siete. ≤ +11 % en el peor (Bookman), +5 % en el dragón.
+
+### Evidencia TDD
+
+| Test | RED (razón correcta) | GREEN |
+|---|---|---|
+| `flat_layers_overlay_test::el_eps_adaptativo_no_acepta_un_segmento_con_lineas_que_no_son_colineales` (casos 1-3, líneas LITERALES: el giro usa `cos`/`sin`) | «inscrito 12-7-5-2-2-8 girado 2,5: el segmento 2 se aparta 1,98e-3 de la línea 8» | ok (17/31, 12/21, 12/22) |
+| `…::el_eps_adaptativo_no_acepta_dos_segmentos_que_se_cruzan_sin_punto` (caso 4, literales; `assert_fiel` gana la comprobación de cruces) | «los segmentos 5 y 13 se cruzan por su interior» | ok (23/43) |
+| `flat_fold::tests::el_oraculo_de_capas_decide_en_los_abanicos_de_la_2_0b` (los cuatro de punta a punta: el oráculo decide y da el veredicto de la tira) | `restricciones imposibles: MissingVariable { ty: TacoTaco, faces: [2, 3, 3, 4] }` | ok |
+
+Mutaciones (tras verde; una a una, restaurada y comprobada con `git diff --stat`):
+
+| Mutante | Resultado |
+|---|---|
+| M1 sin `lines_collinear_on_segments` | CAZADO (colineales + de punta a punta) |
+| M2 sin `segments_cross` | CAZADO (cruce + de punta a punta) |
+| M4 tolerancia de colinealidad `200·eps` | CAZADO (colineales) |
+| M5 cruces sin ordenar por `x` (el corte de la ventana falla) | CAZADO (cruce + de punta a punta) |
+| M6 colinealidad con un solo extremo de la línea corta | CAZADO (colineales + de punta a punta) |
+
+No probado (declarado): el mutante «medir contra la línea CORTA en vez de la larga» (en estos casos las líneas implicadas miden lo mismo: equivalente aquí); la exclusión de segmentos con extremo común (con extremo común el lado es 0 y no cuenta: equivalente por construcción).
+
+`engine/proptest-regressions/flat_fold.txt`: SIN cambios (las ejecuciones verdes no escriben; la semilla del primer caso no se guarda: la cubre el test determinista).
+
+### Tests corridos (todos `--profile ci`)
+
+- `cargo test -p engine --lib`: 102 passed, 5 ignored (+1: el de punta a punta).
+- Integración `engine`: `flat_diagnosis` 22, `flat_figure_{thickness 4, triangulate 13, verify 11, zfield 15}`, `flat_fold_test` 25, `flat_layers_{cells 8, constraints 16, math 5, overlay 14, search 29, solver 14, sweep_status 3}`, `flat_portability` 5, `interpret_assign` 12, `mv_assign` 14: 216 passed, 0 failed.
+- Dorados: `cargo test -p figure-protocol` 83 passed, 31 ignored, 0 failed (huellas de la figura, pasan por el resolvedor de capas); `cargo test -p formats --test flat_layers_oracle_test` (dorados de Flat-Folder) 13 passed, 7 ignored, 0 failed. NINGÚN dorado cambia; los 5 fixtures del overlay (`chords8/14/30`, `fan`, `overlap`) siguen bit a bit.
+
+### Archivos
+
+| Archivo | Acción |
+|---|---|
+| `engine/src/flat_layers/overlay.rs` | `lines_collinear_on_segments`, `segments_cross`; dos condiciones más en el filtro del barrido; doc |
+| `engine/src/flat_layers/mod.rs` | desviación nº 10 |
+| `engine/tests/flat_layers_overlay_test.rs` | `assert_fiel` comprueba cruces; 2 tests con líneas literales (4 casos) |
+| `engine/src/flat_fold.rs` | test de punta a punta de los cuatro casos; doc del proptest |
+
+### Riesgos
+
+- Más barridos pueden «no cerrar» y el `eps` elegido puede ser más FINO que el de Flat-Folder donde el grueso era un grafo falso. Si NINGÚN barrido cierra queda el respaldo original (`eps_i = 2`, sin validar), como antes. En los siete patrones medidos no cambia ningún `eps_i`.
+- La colinealidad mide contra la recta de la línea más larga con `2·eps`: dos pliegues casi colineales (importados, desviación δ) que el barrido junta solo en parte se rechazan a ese `eps`; el resultado es un `eps` más fino. No se ha visto en el corpus local.
+- `segments_cross` es O(S·k) con k = segmentos que se solapan en `x`; en un grafo con muchos segmentos largos casi horizontales tiende a O(S²). Medido: ≤ +11 % en el overlay del corpus local.
+- El corpus de 741 ejemplos de Flat-Folder sigue sin estar en el repo.
+
+Commit: `0fefeaa fix(engine): el eps adaptativo rechaza segmentos con lineas no colineales y cruces sin punto`. Verificación de cierre: `cargo check -p engine --target wasm32-unknown-unknown --profile ci` ok; `cargo fmt -p engine -- --check` ok; `cargo clippy -p engine --all-targets --profile ci -- -D warnings` ok (un `type_complexity` en el test, resuelto con `type Caso`).
+
+### Siguiente
+2.8 (`tope_agotado_es_too_expensive`). El oráculo de capas ya no tiene residuos medidos en abanicos (0 de 360 000 + 737 280 llamadas); los nogoods de la 2.6/2.7 se apoyan en él.
