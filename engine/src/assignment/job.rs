@@ -15,10 +15,16 @@
 //!    contornos y los `MvReal` quedan FIJADOS; el resto, plegado y LIBRE) y se lo da a
 //!    [`MvAssignJob`], sin cambiar su contrato. Una unidad = una unidad suya.
 //!
-//! Las fases siguientes (nogoods, topes de rondas, 2.6-2.9) cuelgan de aquí.
+//! 5. NOGOODS (D5): si las capas dicen `Unsatisfiable`, el conflicto vuelve al SAT como
+//!    cláusula ([`crate::assignment::nogood`]: cambiar el plegado de algún pliegue opcional que
+//!    bordea el conflicto o lo une, o la `P` si toca un contorno) y se vuelve a la fase SAT, con
+//!    el MISMO solver (lo aprendido y el tope de conflictos se conservan). Termina en `Assigned`,
+//!    en `Unsatisfiable` real (cláusula vacía, o el SAT ya sin modelo), o en `TooExpensive`
+//!    (`MAX_ROUNDS` vueltas, o los topes de cada fase).
 
 use crate::assignment::domain::{crease_domain, CreaseDomain, MvDomain};
 use crate::assignment::encode::{encode, Activation, Encoding};
+use crate::assignment::nogood::{nogood_clause, nogood_creases, NogoodLit};
 use crate::assignment::role::CreaseRole;
 use crate::assignment::sat::{Lit, SatResult, SatSolver};
 use crate::assignment::table::{
@@ -35,6 +41,10 @@ pub const SAT_SLICE: u64 = 1_000;
 /// Conflictos totales del SAT antes de rendirse con `TooExpensive`. PROVISIONAL (11.2).
 pub const SAT_CONFLICT_CAP: u64 = 100_000;
 
+/// Vueltas SAT → capas como mucho; al agotarse, `TooExpensive{Rounds}` (nunca
+/// `Unsatisfiable`). PROVISIONAL (11.2).
+pub const MAX_ROUNDS: u32 = 64;
+
 /// Parámetros del job.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InterpretParams {
@@ -49,6 +59,8 @@ pub struct InterpretParams {
     pub tables: TableParams,
     /// Topes y tolerancia de las capas globales (`MvAssignJob`).
     pub assign: AssignParams,
+    /// Vueltas SAT → capas como mucho (cada `Unsatisfiable` de las capas añade un nogood).
+    pub max_rounds: u32,
 }
 
 impl Default for InterpretParams {
@@ -59,6 +71,7 @@ impl Default for InterpretParams {
             promote_references: false,
             tables: TableParams::default(),
             assign: AssignParams::default(),
+            max_rounds: MAX_ROUNDS,
         }
     }
 }
@@ -133,8 +146,8 @@ pub enum InterpretOutcome {
         /// Vueltas del bucle SAT → global (con nogoods, 2.7, puede ser más de una).
         rounds: u32,
     },
-    /// Las capas no admiten NINGUNA asignación de los libres con lo elegido por el SAT.
-    /// (Sin nogoods, 2.7, es el conflicto de la primera vuelta.)
+    /// Ninguna elección local tiene orden de capas: el nogood del último conflicto salió vacío,
+    /// o con los nogoods acumulados el SAT ya no tiene modelo. `conflict` = el último.
     Unsatisfiable { conflict: Unsatisfiability, rounds: u32 },
     /// Las capas no pudieron buscar.
     Global(GlobalFailure),
@@ -200,15 +213,24 @@ struct Encoded {
     run: SatRun,
     creases: Vec<Option<crate::assignment::encode::CreaseLits>>,
     activations: Vec<Activation>,
+    /// La `P` de los contornos, si hay.
+    parity: Option<Lit>,
     unchecked: usize,
+    /// Vueltas a las capas ya terminadas (sin solución).
+    rounds: u32,
+    /// El conflicto de la última vuelta: con él, un `Unsat` del SAT es `Unsatisfiable`.
+    last: Option<Unsatisfiability>,
 }
 
-/// Las capas globales en curso, con lo que hace falta para leer su resultado.
+/// Las capas globales en curso, con lo que hace falta para leer su resultado y, si no hay
+/// solución, volver al SAT con el nogood.
 struct GlobalRun {
     job: Box<MvAssignJob>,
     unfolded: Vec<usize>,
-    unchecked: usize,
-    rounds: u32,
+    sat: Box<Encoded>,
+    /// El modelo local de esta vuelta y su `P`.
+    model: Vec<CreaseValue>,
+    parity: Option<bool>,
 }
 
 enum State {
@@ -390,11 +412,11 @@ impl InterpretJob {
             State::Encode(tables) => self.encode_unit(&tables),
             State::Sat(mut e) => match e.run.step() {
                 None => State::Sat(e),
-                Some(r) => self.sat_outcome(&mut e, r),
+                Some(r) => self.sat_outcome(e, r),
             },
             State::Global(mut g) => match g.job.step(1) {
                 AssignStatus::Running { .. } => State::Global(g),
-                AssignStatus::Done => State::Done(Self::global_outcome(*g)),
+                AssignStatus::Done => self.global_outcome(*g),
             },
             done @ State::Done(_) => done,
         };
@@ -411,18 +433,32 @@ impl InterpretJob {
         }
         let enc = encode(&self.cp, &self.domains, tables)
             .expect("domains y cp.creases van en paralelo por construccion");
-        let Encoding { solver, creases, activations, parity: _ } = enc;
+        let Encoding { solver, creases, activations, parity } = enc;
         let asunciones = activations.iter().map(|a| a.lit).collect();
         let run =
             SatRun::new(solver, asunciones, self.params.sat_slice, self.params.sat_conflict_cap);
-        State::Sat(Box::new(Encoded { run, creases, activations, unchecked }))
+        State::Sat(Box::new(Encoded {
+            run,
+            creases,
+            activations,
+            parity,
+            unchecked,
+            rounds: 0,
+            last: None,
+        }))
     }
 
-    fn sat_outcome(&self, e: &mut Encoded, r: SatResult) -> State {
+    fn sat_outcome(&self, mut e: Box<Encoded>, r: SatResult) -> State {
         match r {
             SatResult::Undef => State::Done(InterpretOutcome::TooExpensive {
                 stage: Stage::Local,
                 explored: e.run.explored(),
+            }),
+            // Tras una vuelta sin solución, es la suma de los nogoods la que deja al SAT sin
+            // modelo: ninguna elección local tiene orden de capas.
+            SatResult::Unsat if e.last.is_some() => State::Done(InterpretOutcome::Unsatisfiable {
+                conflict: e.last.take().expect("comprobado"),
+                rounds: e.rounds,
             }),
             SatResult::Unsat => {
                 let nucleo = e.run.solver.unsat_core();
@@ -444,27 +480,86 @@ impl InterpretJob {
                         Some(l) => CreaseValue::Folded { mountain: e.run.solver.value(l.mountain) },
                     })
                     .collect();
-                self.start_global(&creases, e.unchecked)
+                let parity = e.parity.map(|p| e.run.solver.value(p));
+                self.start_global(e, creases, parity)
             }
         }
     }
 
     /// CP' y los libres a partir del modelo local, y arranque de las capas.
-    fn start_global(&self, model: &[CreaseValue], unchecked: usize) -> State {
-        let input = global_input(&self.cp, &self.domains, model);
+    fn start_global(
+        &self,
+        sat: Box<Encoded>,
+        model: Vec<CreaseValue>,
+        parity: Option<bool>,
+    ) -> State {
+        let input = global_input(&self.cp, &self.domains, &model);
         let job = Box::new(input.job(self.params.assign));
-        State::Global(Box::new(GlobalRun { job, unfolded: input.unfolded, unchecked, rounds: 1 }))
+        State::Global(Box::new(GlobalRun { job, unfolded: input.unfolded, sat, model, parity }))
     }
 
-    fn global_outcome(g: GlobalRun) -> InterpretOutcome {
-        let GlobalRun { job, unfolded, unchecked, rounds } = g;
+    /// Una vuelta sin orden de capas: su nogood al SAT y otra vuelta, o el veredicto.
+    fn nogood_round(
+        &self,
+        mut sat: Box<Encoded>,
+        model: &[CreaseValue],
+        parity: Option<bool>,
+        conflict: Unsatisfiability,
+        convex: Option<CreasePattern>,
+        rounds: u32,
+    ) -> State {
+        // Sin convexificado (no ocurre: hubo capas) el nogood es el de respaldo: TODO.
+        let n = self.cp.creases.len();
+        let e = convex.map_or_else(|| (0..n).collect(), |c| nogood_creases(&c, n, &conflict));
+        let clause = nogood_clause(&e, &self.domains, model, parity);
+        if clause.is_empty() {
+            return State::Done(InterpretOutcome::Unsatisfiable { conflict, rounds });
+        }
+        if rounds >= self.params.max_rounds {
+            return State::Done(InterpretOutcome::TooExpensive {
+                stage: Stage::Rounds,
+                explored: u64::from(rounds),
+            });
+        }
+        let lits: Vec<Lit> = clause
+            .iter()
+            .map(|l| match *l {
+                NogoodLit::Fold { crease, folded } => {
+                    let f = sat.creases[crease].expect("un pliegue opcional es variable").fold;
+                    if folded {
+                        !f
+                    } else {
+                        f
+                    }
+                }
+                NogoodLit::Parity { value } => {
+                    let p = sat.parity.expect("hay contornos: hay P");
+                    if value {
+                        !p
+                    } else {
+                        p
+                    }
+                }
+            })
+            .collect();
+        // Si el solver queda ya insatisfacible, la próxima rebanada dice `Unsat`.
+        sat.run.solver.add_clause(&lits);
+        sat.rounds = rounds;
+        sat.last = Some(conflict);
+        State::Sat(sat)
+    }
+
+    fn global_outcome(&self, g: GlobalRun) -> State {
+        let GlobalRun { job, unfolded, sat, model, parity } = g;
+        let (unchecked, rounds) = (sat.unchecked, sat.rounds + 1);
         let explored = job.units_done();
-        match job.into_outcome() {
+        let convex = job.convex_input().cloned();
+        State::Done(match job.into_outcome() {
             Some(AssignOutcome::Assigned(assigned)) => {
                 InterpretOutcome::Assigned { assigned, unfolded, unchecked, rounds }
             }
             Some(AssignOutcome::Unsatisfiable(conflict)) => {
-                InterpretOutcome::Unsatisfiable { conflict, rounds }
+                return self.nogood_round(sat, &model, parity, conflict, convex, rounds);
             }
             Some(AssignOutcome::TooExpensive { .. }) => {
                 InterpretOutcome::TooExpensive { stage: Stage::Global, explored }
@@ -491,7 +586,7 @@ impl InterpretJob {
             Some(AssignOutcome::NothingFree) | None => InterpretOutcome::Global(
                 GlobalFailure::Failed("las capas no devolvieron veredicto".into()),
             ),
-        }
+        })
     }
 }
 

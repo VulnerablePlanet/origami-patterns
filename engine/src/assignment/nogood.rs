@@ -14,9 +14,6 @@
 //! libres no entra: la decide el global. Si nada de eso cambia, el conflicto se repite. La
 //! prueba de fuerza bruta de este módulo lo comprueba en tiras y rejillas 3×3.
 
-// Hasta que el bucle de rondas (2.7) los use, solo los usa la prueba de fuerza bruta.
-#![cfg_attr(not(test), allow(dead_code))]
-
 use std::collections::{BTreeSet, HashMap, VecDeque};
 
 use crate::assignment::domain::{CreaseDomain, FoldDomain, MvDomain};

@@ -2,7 +2,9 @@
 //! (`MvAssignJob`). Casos sintéticos pequeños y deterministas; sin tiempos.
 
 use engine::assignment::job::Stage;
-use engine::assignment::job::{InterpretJob, InterpretOutcome, InterpretParams, InterpretStatus};
+use engine::assignment::job::{
+    GlobalFailure, InterpretJob, InterpretOutcome, InterpretParams, InterpretStatus,
+};
 use engine::assignment::role::CreaseRole;
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::flat_layers::job::Unsatisfiability;
@@ -351,4 +353,129 @@ fn sin_libres_con_el_tope_agotado_es_demasiado_caro_en_global() {
     assert!(matches!(o, InterpretOutcome::TooExpensive { stage: Stage::Global, .. }), "{o:?}");
     // Con el tope por defecto, el mismo patrón se comprueba y queda asignado.
     assert!(matches!(con(AssignParams::default().work_cap), InterpretOutcome::Assigned { .. }));
+}
+
+// ------------------------------------------------- 2.7: bucle de rondas con nogoods (D5)
+
+/// Corre con `step(1)` y con `step(∞)`, comprueba que dan lo mismo y lo devuelve.
+fn correr_troceado(cp: &CreasePattern, roles: &[CreaseRole]) -> InterpretOutcome {
+    let de_golpe = correr(cp, roles, u64::MAX);
+    assert_eq!(correr(cp, roles, 1), de_golpe, "el troceo no cambia el veredicto");
+    de_golpe
+}
+
+/// Rejilla 3×3 en papel 5×5 con rectas en 2 y 3 (paneles 2-1-2): la recta x=2 son tres
+/// bisagras; los otros nueve tramos, `MvReal` con la M/V del bit `k` de `mv` (en orden de
+/// índice: 1 = monte).
+fn rejilla_212_con_bisagras(mv: u32) -> (CreasePattern, Vec<CreaseRole>, Vec<usize>) {
+    let segs = [
+        Segment::valley((2.0, 0.0), (2.0, 5.0)),
+        Segment::valley((3.0, 0.0), (3.0, 5.0)),
+        Segment::valley((0.0, 2.0), (5.0, 2.0)),
+        Segment::valley((0.0, 3.0), (5.0, 3.0)),
+    ];
+    let mut cp = planarize(5.0, &segs).expect("planariza");
+    let en_x2 = |cp: &CreasePattern, i: usize| {
+        let c = &cp.creases[i];
+        let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+        (a.x - 2.0).abs() < 1e-9 && (b.x - 2.0).abs() < 1e-9
+    };
+    let pliegues: Vec<usize> =
+        (0..cp.creases.len()).filter(|&i| cp.creases[i].assignment.is_fold()).collect();
+    let bisagras: Vec<usize> = pliegues.iter().copied().filter(|&i| en_x2(&cp, i)).collect();
+    let fijos: Vec<usize> = pliegues.iter().copied().filter(|&i| !en_x2(&cp, i)).collect();
+    assert_eq!((bisagras.len(), fijos.len()), (3, 9));
+    let mut roles = vec![CreaseRole::Border; cp.creases.len()];
+    for &i in &bisagras {
+        roles[i] = CreaseRole::Hinge;
+    }
+    for (k, &i) in fijos.iter().enumerate() {
+        cp.creases[i].assignment = if mv >> k & 1 == 1 { Mountain } else { Valley };
+        roles[i] = CreaseRole::MvReal;
+    }
+    (cp, roles, bisagras)
+}
+
+#[test]
+fn bisagras_unsat_global_itera() {
+    // Con la M/V nº 74 de los tramos fijos, la rejilla con las tres bisagras plegadas (la
+    // primera propuesta del SAT) NO tiene orden de capas; sin plegar ninguna, sí (medido con
+    // el oráculo en la fuerza bruta de la 2.6; plegar solo alguna deja vértices de grado 3, que
+    // las tablas locales prohíben). El bucle añade el nogood y prueba otra elección en vez de
+    // devolver la fallida.
+    let (cp, roles, bisagras) = rejilla_212_con_bisagras(74);
+    match correr_troceado(&cp, &roles) {
+        InterpretOutcome::Assigned { assigned, unfolded, rounds, .. } => {
+            assert_eq!(rounds, 2, "una vuelta fallida y otra buena");
+            assert_eq!(unfolded, bisagras, "las tres bisagras quedan sin plegar");
+            for &i in &bisagras {
+                assert_eq!(assigned.assignment[i], Flat);
+            }
+            for (i, c) in cp.creases.iter().enumerate() {
+                if c.assignment.is_fold() && !bisagras.contains(&i) {
+                    assert_eq!(assigned.assignment[i], c.assignment, "el M/V real no se toca");
+                }
+            }
+        }
+        otro => panic!("se esperaba Assigned tras iterar: {otro:?}"),
+    }
+}
+
+#[test]
+fn crimp_en_borde_sin_salida_es_unsatisfiable_tras_iterar() {
+    // Paneles 2,1,2,1,1,1 con V,V (el crimp imposible del borde: cada panel largo cruza el
+    // pliegue del otro), una bisagra y V,V. Ni plegada ni sin plegar hay orden de capas, pero
+    // el primer nogood NO es vacío (la bisagra bordea el conflicto): el bucle prueba la otra
+    // elección y, sin más alternativas, el SAT ya no tiene modelo. `Unsatisfiable` real, con
+    // las caras del último conflicto.
+    let cp =
+        tira(9.0, &[(2.0, Valley), (3.0, Valley), (5.0, Valley), (6.0, Valley), (7.0, Valley)]);
+    let mut roles = todo_mvreal(&cp);
+    let bisagra = cp.creases.len() - 3;
+    roles[bisagra] = CreaseRole::Hinge;
+    match correr_troceado(&cp, &roles) {
+        InterpretOutcome::Unsatisfiable { conflict, rounds } => {
+            assert_eq!(rounds, 2, "las dos elecciones de la bisagra, una por vuelta");
+            let caras = match conflict {
+                Unsatisfiability::Constraint(c) => c.conflict_faces,
+                Unsatisfiability::Component { faces, .. } => faces,
+            };
+            assert!(!caras.is_empty(), "el conflicto se localiza");
+        }
+        otro => panic!("se esperaba Unsatisfiable: {otro:?}"),
+    }
+}
+
+#[test]
+fn vertice_sin_comprobar_que_no_pliega_es_fallo_global() {
+    // Doce crestas desde el centro de un papel 4×4: grado efectivo 12 > 10, el vértice queda
+    // sin comprobar (sin restricción local) y el SAT lo acepta. Los sectores (37°, 23° y diez
+    // de 30°) NO cumplen Kawasaki: lo rechaza el global, sin buscar capas.
+    let centro = (2.0, 2.0);
+    let mut grados = 0.0;
+    let mut segs = Vec::new();
+    for k in 0..12 {
+        let a = f64::to_radians(grados);
+        let (dx, dy) = (a.cos(), a.sin());
+        // Hasta el borde del cuadrado [0,4]².
+        let t = [dx, dy]
+            .iter()
+            .filter(|d| d.abs() > 1e-12)
+            .map(|d| 2.0 / d.abs())
+            .fold(f64::INFINITY, f64::min);
+        segs.push(Segment::valley(centro, (centro.0 + t * dx, centro.1 + t * dy)));
+        grados += if k == 0 {
+            37.0
+        } else if k == 1 {
+            23.0
+        } else {
+            30.0
+        };
+    }
+    let cp = planarize(4.0, &segs).expect("planariza");
+    let r = roles(&cp, |_| CreaseRole::Ridge);
+    match correr_troceado(&cp, &r) {
+        InterpretOutcome::Global(GlobalFailure::NotFlat { issues }) => assert!(issues > 0),
+        otro => panic!("se esperaba un fallo global por no plano: {otro:?}"),
+    }
 }
