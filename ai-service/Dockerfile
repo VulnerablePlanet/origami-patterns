@@ -12,7 +12,7 @@
 # Etapa 1 — compilación
 # ---------------------------------------------------------------------------
 # Versión FIJADA, y debe coincidir con el `channel` de `rust-toolchain.toml` y
-# con la `image:` de `.gitlab-ci.yml`. Si divergen, la imagen puede compilar
+# con el `rust-toolchain.toml` que instala `.github/workflows/ci.yml`. Si divergen, la imagen puede compilar
 # con un compilador distinto al que valida el CI — que es exactamente el
 # problema que `rust-toolchain.toml` vino a resolver.
 FROM rust:1.97.1 AS builder

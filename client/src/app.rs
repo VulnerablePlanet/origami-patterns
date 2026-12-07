@@ -74,17 +74,42 @@ const ARC_MIN_RADIUS: f32 = 0.15;
 const ARC_SEGMENTS: usize = 64;
 /// Distancia rayo-anillo (unidades de mundo) que cuenta como agarre del gizmo.
 const ARC_PICK_TOLERANCE: f32 = 0.06;
-/// Endpoint del ai-service (Fase 3.2/3.5). Configurable en tiempo de BUILD vía
-/// la variable de entorno `ORIGAMI_INFERENCE_ENDPOINT` (p. ej. el deploy la
-/// fija a su URL mismo-origen: `ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build
-/// --release`); si no está definida, cae al puerto de desarrollo por defecto.
-/// El cliente solo necesita que responda el contrato de
-/// `ai-service/src/http.rs` (`POST /infer`). Se resuelve con `option_env!` (no
-/// `env!`) para que la ausencia de la variable NO rompa el build de desarrollo.
-const INFERENCE_ENDPOINT: &str = match option_env!("ORIGAMI_INFERENCE_ENDPOINT") {
-    Some(url) => url,
-    None => "http://127.0.0.1:8080/infer",
-};
+/// Endpoint de desarrollo del ai-service (Fase 3.2/3.5): solo se usa con
+/// `debug_assertions` (debug y `--profile ci`) y sin variable.
+pub const DEV_INFERENCE_ENDPOINT: &str = "http://127.0.0.1:8080/infer";
+/// Endpoint mismo-origen de la web (reverse proxy) cuando el build wasm no fija
+/// la variable y no es de desarrollo.
+pub const WEB_INFERENCE_ENDPOINT: &str = "/infer";
+
+/// Resuelve el endpoint de inferencia (spec `inference-availability`). PURA:
+/// recibe la variable `ORIGAMI_INFERENCE_ENDPOINT` ya leída, si el build tiene
+/// `debug_assertions` y si es wasm, para poder probar todas las ramas desde un
+/// test. Una variable vacía o solo espacios cuenta como no definida.
+///
+/// 1. variable definida -> esa (recortada), en cualquier perfil;
+/// 2. `dev` -> el puerto de desarrollo;
+/// 3. wasm -> `/infer` mismo-origen (la web no pierde la IA);
+/// 4. si no -> `None`: release nativo sin servicio, la IA no está disponible.
+pub fn inference_endpoint(var: Option<&str>, dev: bool, wasm: bool) -> Option<&str> {
+    match var.map(str::trim).filter(|v| !v.is_empty()) {
+        Some(url) => Some(url),
+        None if dev => Some(DEV_INFERENCE_ENDPOINT),
+        None if wasm => Some(WEB_INFERENCE_ENDPOINT),
+        None => None,
+    }
+}
+
+/// Endpoint de ESTE build: la variable se lee al COMPILAR (`option_env!`, no
+/// `env!`, para no romper el build de desarrollo; así la fija el deploy web:
+/// `ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release`). El cliente solo
+/// necesita que responda el contrato de `ai-service/src/http.rs`.
+pub fn build_inference_endpoint() -> Option<&'static str> {
+    inference_endpoint(
+        option_env!("ORIGAMI_INFERENCE_ENDPOINT"),
+        cfg!(debug_assertions),
+        cfg!(target_arch = "wasm32"),
+    )
+}
 /// Candidatos pedidos por petición de generación en vivo (tecla `G`): pequeño
 /// y sensato para no saturar la UI de ciclado ni el `MAX_COUNT` del servicio.
 const INFERENCE_COUNT: usize = 12;
@@ -1087,13 +1112,18 @@ fn request_inference(
     if !input_map::generate_requested(keys.just_pressed(KeyCode::KeyG) || button, already_loading) {
         return;
     }
+    // Sin endpoint (release nativo sin servicio) no hay petición posible: ni
+    // la tecla `G` ni un `UiAction::Generate` perdido llegan a la red.
+    let Some(endpoint) = build_inference_endpoint() else {
+        return;
+    };
     let request_seed = seed.0;
     seed.0 = seed.0.wrapping_add(1);
 
     let body = serde_json::json!({ "count": INFERENCE_COUNT, "seed": request_seed }).to_string();
     let request = ehttp::Request::new(
         ehttp::Method::POST,
-        INFERENCE_ENDPOINT,
+        endpoint,
         &[("Accept", "application/json"), ("Content-Type", "application/json")],
     )
     .with_body(body.into_bytes());
@@ -2819,5 +2849,72 @@ mod track_routing_tests {
             let written = w.resource::<Assets<Mesh>>().get(&handle).unwrap().count_vertices() > 0;
             assert_eq!(written, !drives, "drives = {drives}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests_inference_endpoint {
+    use super::{inference_endpoint, DEV_INFERENCE_ENDPOINT, WEB_INFERENCE_ENDPOINT};
+
+    /// Spec «variable definida»: gana en cualquier perfil y plataforma.
+    #[test]
+    fn variable_definida_gana_en_cualquier_perfil() {
+        for dev in [false, true] {
+            for wasm in [false, true] {
+                assert_eq!(
+                    inference_endpoint(Some("https://ia.example/infer"), dev, wasm),
+                    Some("https://ia.example/infer")
+                );
+            }
+        }
+    }
+
+    /// Spec «debug sin variable»: se conserva el valor de desarrollo.
+    #[test]
+    fn debug_sin_variable_conserva_el_valor_de_desarrollo() {
+        assert_eq!(inference_endpoint(None, true, false), Some(DEV_INFERENCE_ENDPOINT));
+        assert_eq!(DEV_INFERENCE_ENDPOINT, "http://127.0.0.1:8080/infer");
+    }
+
+    /// Spec «release sin variable»: la IA no está disponible.
+    #[test]
+    fn release_nativo_sin_variable_no_tiene_ia() {
+        assert_eq!(inference_endpoint(None, false, false), None);
+    }
+
+    /// Una variable vacía o solo espacios cuenta como no definida.
+    #[test]
+    fn variable_vacia_o_con_espacios_cuenta_como_no_definida() {
+        for vacia in [
+            "", "   ", "	
+",
+        ] {
+            assert_eq!(inference_endpoint(Some(vacia), false, false), None, "{vacia:?}");
+            assert_eq!(
+                inference_endpoint(Some(vacia), true, false),
+                Some(DEV_INFERENCE_ENDPOINT),
+                "{vacia:?}"
+            );
+        }
+        assert_eq!(
+            inference_endpoint(
+                Some(
+                    "  /infer 
+"
+                ),
+                false,
+                false
+            ),
+            Some("/infer"),
+            "se recortan los espacios"
+        );
+    }
+
+    /// Spec «la web no cambia»: en wasm, sin variable y sin debug, es `/infer`
+    /// mismo-origen (nunca `None`: la web no se queda sin IA).
+    #[test]
+    fn la_web_sin_variable_usa_infer_mismo_origen() {
+        assert_eq!(WEB_INFERENCE_ENDPOINT, "/infer");
+        assert_eq!(inference_endpoint(None, false, true), Some(WEB_INFERENCE_ENDPOINT));
     }
 }

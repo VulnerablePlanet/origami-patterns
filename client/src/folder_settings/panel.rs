@@ -20,6 +20,8 @@ pub enum FolderAction {
     AskDelete,
     ConfirmDelete,
     CancelDelete,
+    /// «Avisar de versiones nuevas» (el valor NUEVO que pide el usuario).
+    SetCheckUpdates(bool),
 }
 
 impl FolderSettingsRes {
@@ -37,6 +39,7 @@ impl FolderSettingsRes {
             FolderAction::AskDelete => self.ask_delete_old(),
             FolderAction::ConfirmDelete => self.confirm_delete_old(),
             FolderAction::CancelDelete => self.cancel_delete_old(),
+            FolderAction::SetCheckUpdates(value) => self.set_check_updates(value),
         }
     }
 }
@@ -275,6 +278,12 @@ pub fn paint_folder_panel(ctx: &egui::Context, panel: &FolderSettingsRes) -> Vec
             }
             ui.separator();
             paint_state(ui, panel, &mut out);
+            ui.separator();
+            let mut check = panel.check_updates();
+            if ui.checkbox(&mut check, "Avisar de versiones nuevas").changed() {
+                out.push(FolderAction::SetCheckUpdates(check));
+            }
+            ui.weak("Una consulta al arrancar a la página de versiones. Nunca descarga nada.");
             ui.separator();
             if ui.add_enabled(!busy, egui::Button::new("Cerrar")).clicked() {
                 out.push(FolderAction::Close);

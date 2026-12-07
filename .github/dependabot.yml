@@ -1,0 +1,17 @@
+# Las acciones de `ci.yml` y `release.yml` van fijadas por SHA (guarda en client/src/packaging_guards),
+# asi que no se actualizan solas: Dependabot propone el cambio de SHA una vez al mes, en UN solo PR.
+# Los PR entran por `staging` (flujo rama -> `staging` -> `main`); sin `target-branch` irian a `main`.
+# Solo `github-actions`: las dependencias de `cargo` se suben a mano. Una guarda lo vigila.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    target-branch: "staging"
+    schedule:
+      interval: "monthly"
+    groups:
+      acciones:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "ci"

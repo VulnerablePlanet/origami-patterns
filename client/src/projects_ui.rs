@@ -215,11 +215,31 @@ impl std::fmt::Debug for Planner {
 #[derive(Debug, Default)]
 struct ImportBatch {
     pending: usize,
+    /// Cuántos archivos traía el lote (para decidir si se abre el resultado, D5).
+    files: usize,
+    /// El lote viene de los argumentos de arranque y puede abrirse al terminar.
+    open_after: bool,
     created: Vec<(ProjectId, String)>,
     notes: Vec<(String, String)>,
     failed: Vec<(String, String)>,
     /// Los fallidos que merecen el diálogo de alerta (tipo no soportado o vetado).
     alerts: Vec<crate::import_alert::ImportAlert>,
+}
+
+/// D5 (`instalador-escritorio`): tras importar un lote se abre el proyecto resultante
+/// solo si traía UN archivo y creó UN proyecto. Con varios, o con fallos, la lista se
+/// queda a la vista con lo importado destacado.
+pub fn decide_abrir_tras_importar(files: usize, created: usize) -> bool {
+    files == 1 && created == 1
+}
+
+/// Que botón del aviso de actualización se pulsó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateButton {
+    Open,
+    Dismiss,
+    Install,
+    Cancel,
 }
 
 /// Lo que el usuario pidió en el último fotograma pintado.
@@ -234,6 +254,14 @@ pub enum Intent {
     Export(ProjectId),
     UndoToast(u64),
     DismissToast(u64),
+    /// «Ver la versión» del aviso de actualización.
+    UpdateOpen(u64),
+    /// «No avisar de esta» del aviso de actualización.
+    UpdateDismiss(u64),
+    /// «Actualizar ahora» (o «Reintentar» tras un error) del aviso de actualización.
+    UpdateInstall(u64),
+    /// «Cancelar» la descarga en curso.
+    UpdateCancel(u64),
     ShowTrash,
     ShowProjects,
     AskPurge(ProjectId),
@@ -429,12 +457,17 @@ pub struct ProjectsScreenRes {
     import_requested: bool,
     /// El resumen de la última importación terminada (lo recoge quien no pinta los avisos).
     import_report: Option<String>,
+    /// El resumen de una importación de arranque que acaba abriendo SU proyecto: viaja con la
+    /// apertura (`on_reply`, `Tag::Open`) hasta la barra de estado del editor.
+    report_after_open: Option<(ProjectId, String)>,
     /// Las alertas de los archivos que no se pudieron importar, pendientes del diálogo.
     import_alerts: Vec<crate::import_alert::ImportAlert>,
     /// El proyecto recién creado con «+ Nuevo proyecto», hasta que se entra en él.
     just_created: Option<ProjectId>,
     /// Avisos no modales con «Deshacer».
     pub toasts: crate::toasts::ToastsRes,
+    /// Lo que pidieron los botones del aviso de actualización (lo ejecuta `update_check`).
+    update_requests: Vec<crate::toasts::UpdateRequest>,
     view: ListView,
     confirm: Option<Confirm>,
     export_ready: Option<(String, Vec<u8>)>,
@@ -454,6 +487,8 @@ pub struct ProjectsScreenRes {
     viewport: std::ops::Range<usize>,
     /// Contador de «pasadas» de miniaturas (marca el uso de cada hueco).
     thumb_tick: u64,
+    /// Proyecto recién importado desde los argumentos de arranque, listo para abrir.
+    open_after_import: Option<ProjectId>,
 }
 
 impl Default for ProjectsScreenRes {
@@ -488,9 +523,11 @@ impl Default for ProjectsScreenRes {
             next_batch: 1,
             import_requested: false,
             import_report: None,
+            report_after_open: None,
             import_alerts: Vec::new(),
             just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
+            update_requests: Vec::new(),
             view: ListView::Projects,
             confirm: None,
             export_ready: None,
@@ -506,6 +543,7 @@ impl Default for ProjectsScreenRes {
             thumbs: HashMap::new(),
             viewport: 0..0,
             thumb_tick: 0,
+            open_after_import: None,
         }
     }
 }
@@ -824,7 +862,19 @@ impl ProjectsScreenRes {
     /// hace aquí (el hilo que pinta), sino en un hilo aparte; [`Self::poll_planned`]
     /// recoge lo que va terminando. Hay un tope de [`MAX_IMPORT_FILES`] archivos por
     /// lote; el resto se avisa (soltar 500 archivos por error no debe colgar nada).
-    pub fn import_files(&mut self, mut files: Vec<IncomingFile>, client: &mut StoreClientRes) {
+    pub fn import_files(&mut self, files: Vec<IncomingFile>, client: &mut StoreClientRes) {
+        self.import_batch(files, false, client);
+    }
+
+    /// Como [`Self::import_files`], con el origen resuelto por quien entrega el lote:
+    /// `open_after` pide abrir el proyecto resultante al terminar si el lote es de UN
+    /// archivo y crea UN proyecto (D5). Solo lo pide el lote de los argumentos de arranque.
+    pub fn import_batch(
+        &mut self,
+        mut files: Vec<IncomingFile>,
+        open_after: bool,
+        client: &mut StoreClientRes,
+    ) {
         if files.is_empty() {
             return;
         }
@@ -839,7 +889,15 @@ impl ProjectsScreenRes {
         }
         let batch_id = self.next_batch;
         self.next_batch += 1;
-        self.batches.insert(batch_id, ImportBatch { pending: files.len(), ..Default::default() });
+        self.batches.insert(
+            batch_id,
+            ImportBatch {
+                pending: files.len(),
+                files: files.len(),
+                open_after,
+                ..Default::default()
+            },
+        );
         let mut jobs = Vec::new();
         for file in files {
             let IncomingFile { name, bytes } = file;
@@ -865,6 +923,17 @@ impl ProjectsScreenRes {
             });
         }
         self.import_finished_if_done(batch_id);
+    }
+
+    /// Abre el proyecto que dejó listo una importación del arranque, en cuanto la
+    /// pantalla puede (no hay otro «crear / abrir» en marcha).
+    pub fn open_after_import_if_ready(&mut self, client: &mut StoreClientRes) {
+        let Some(id) = self.open_after_import else { return };
+        if self.is_busy() {
+            return;
+        }
+        self.open_after_import = None;
+        self.open_project(id, client);
     }
 
     /// Recoge lo que el hilo de decodificación ya terminó y lo pasa al almacén.
@@ -954,6 +1023,10 @@ impl ProjectsScreenRes {
             return;
         }
         let Some(done) = self.batches.remove(&batch) else { return };
+        let open_it = done.open_after && decide_abrir_tras_importar(done.files, done.created.len());
+        if let (true, Some((id, _))) = (open_it, done.created.first()) {
+            self.open_after_import = Some(*id);
+        }
         self.import_alerts.extend(done.alerts.iter().cloned());
         if let Some((last, _)) = done.created.last() {
             self.highlight = Some(*last);
@@ -964,6 +1037,11 @@ impl ProjectsScreenRes {
         let mut said: Vec<(Level, String, Option<ProjectId>)> = Vec::new();
         match done.created.as_slice() {
             [] => {}
+            [(id, name)] if open_it => said.push((
+                Level::Info,
+                format!("Se importó una copia de «{name}» en tu carpeta de proyectos."),
+                Some(*id),
+            )),
             [(id, name)] => said.push((Level::Info, format!("Se importó «{name}»."), Some(*id))),
             many => {
                 said.push((Level::Info, format!("Se importaron {} proyectos.", many.len()), None))
@@ -984,7 +1062,14 @@ impl ProjectsScreenRes {
         }
         // El mismo resumen, para quien no pinta los avisos de la lista (el editor).
         let texts: Vec<&str> = said.iter().map(|(_, text, _)| text.as_str()).collect();
-        self.import_report = (!texts.is_empty()).then(|| texts.join(" "));
+        let report = (!texts.is_empty()).then(|| texts.join(" "));
+        // Si el lote abre SU proyecto, el resumen viaja con la apertura (el editor aun no es
+        // la pantalla activa, y reiniciar la sesion lo borraria): no sale por el canal de
+        // los arrastres. Con varios archivos nada se abre y no se filtra al editor.
+        match (open_it, done.created.first(), report) {
+            (true, Some((id, _)), Some(text)) => self.report_after_open = Some((*id, text)),
+            (_, _, report) => self.import_report = report,
+        }
         for (level, text, open) in said {
             self.push_notice(level, text, open);
         }
@@ -1002,6 +1087,8 @@ impl ProjectsScreenRes {
     }
 
     fn fail(&mut self, summary: &str, error: &StoreError) {
+        // Si no se pudo abrir, el resumen ya esta en los avisos de la lista.
+        self.report_after_open = None;
         self.just_created = None;
         self.flow = Flow::Idle;
         self.push_failure(summary, error);
@@ -1079,10 +1166,19 @@ impl ProjectsScreenRes {
                 self.flow = Flow::Idle;
                 self.entering = true;
                 self.entering_id = writable.then_some(id);
-                let message = (!writable).then(|| {
+                // El aviso de solo lectura va PRIMERO: limita lo que se puede hacer.
+                let read_only = (!writable).then(|| {
                     "Este proyecto está abierto en otra ventana. Estás en modo solo lectura."
                         .to_string()
                 });
+                // El resumen de la importacion de arranque (se consume SIEMPRE; solo vale si
+                // es de este proyecto).
+                let report = self.report_after_open.take().filter(|(rid, _)| *rid == id);
+                let message = match (read_only, report) {
+                    (Some(a), Some((_, b))) => Some(format!("{a} {b}")),
+                    (Some(a), None) => Some(a),
+                    (None, report) => report.map(|(_, b)| b),
+                };
                 return Some(PendingOpen {
                     id,
                     name: opened.meta.name.as_str().to_string(),
@@ -1306,6 +1402,37 @@ impl ProjectsScreenRes {
         if let Some(crate::toasts::ToastAction::Undo(id)) = self.toasts.press_action(toast) {
             self.restore_project(id, client);
         }
+    }
+
+    /// Un botón del aviso de actualización: consume el aviso y deja la petición para quien toca
+    /// el sistema. Un aviso ya caducado, de otra clase o en un estado donde ese botón no existe
+    /// (p. ej. «Cancelar» sobre un aviso que no es una descarga) no hace nada y no se pierde.
+    fn press_update_toast(&mut self, toast: u64, button: UpdateButton) {
+        use crate::toasts::{ToastAction as Action, UpdateRequest as Request};
+        let Some(action) =
+            self.toasts.items().iter().find(|t| t.id == toast).and_then(|t| t.action.clone())
+        else {
+            return;
+        };
+        let request = match (button, action) {
+            (UpdateButton::Open, Action::Update { page: Some(page), .. })
+            | (UpdateButton::Open, Action::UpdateFailed { page: Some(page), .. }) => {
+                Request::OpenRelease(page)
+            }
+            (UpdateButton::Dismiss, Action::Update { tag, .. }) => Request::Dismiss(tag),
+            // «Actualizar ahora» solo si el aviso lo ofrecia; «Reintentar» siempre.
+            (UpdateButton::Install, Action::Update { tag, install: true, .. })
+            | (UpdateButton::Install, Action::UpdateFailed { tag, .. }) => Request::Install(tag),
+            (UpdateButton::Cancel, Action::UpdateProgress { tag, .. }) => Request::Cancel(tag),
+            _ => return,
+        };
+        self.toasts.press_action(toast);
+        self.update_requests.push(request);
+    }
+
+    /// Las peticiones de los botones del aviso de actualización, una sola vez.
+    pub fn take_update_requests(&mut self) -> Vec<crate::toasts::UpdateRequest> {
+        std::mem::take(&mut self.update_requests)
     }
 
     /// Abre la vista «Papelera»: primero purga lo vencido y luego relee la lista.
@@ -1702,7 +1829,13 @@ impl ProjectsScreenRes {
             Intent::Restore(id) => self.restore_project(id, client),
             Intent::Export(id) => self.export_project(id, client),
             Intent::UndoToast(id) => self.press_toast(id, client),
-            Intent::DismissToast(id) => self.toasts.dismiss(id),
+            Intent::DismissToast(_)
+            | Intent::UpdateOpen(_)
+            | Intent::UpdateDismiss(_)
+            | Intent::UpdateInstall(_)
+            | Intent::UpdateCancel(_) => {
+                self.apply_update_intent(&intent);
+            }
             Intent::ShowTrash => self.show_trash(client),
             Intent::ShowProjects => self.show_projects(),
             Intent::AskPurge(id) => self.ask_purge(id),
@@ -1762,6 +1895,33 @@ impl ProjectsScreenRes {
     /// El usuario pidió algo en el fotograma pintado (lo ejecuta `Update`).
     pub fn request(&mut self, intent: Intent) {
         self.intents.push(intent);
+    }
+
+    /// Ejecuta SOLO lo pedido con los botones del aviso de actualización, que no necesita el almacén:
+    /// en el editor, donde `projects_actions` no corre, también se puede cancelar una descarga.
+    pub fn apply_update_intents(&mut self) {
+        for intent in std::mem::take(&mut self.intents) {
+            if !self.apply_update_intent(&intent) {
+                self.intents.push(intent);
+            }
+        }
+    }
+
+    /// Un botón del aviso de actualización. `false` si la petición es de otra clase.
+    fn apply_update_intent(&mut self, intent: &Intent) -> bool {
+        let (toast, button) = match intent {
+            Intent::UpdateOpen(id) => (*id, UpdateButton::Open),
+            Intent::UpdateDismiss(id) => (*id, UpdateButton::Dismiss),
+            Intent::UpdateInstall(id) => (*id, UpdateButton::Install),
+            Intent::UpdateCancel(id) => (*id, UpdateButton::Cancel),
+            Intent::DismissToast(id) => {
+                self.toasts.dismiss(*id);
+                return true;
+            }
+            _ => return false,
+        };
+        self.press_update_toast(toast, button);
+        true
     }
 
     fn take_intents(&mut self) -> Vec<Intent> {
@@ -2009,13 +2169,23 @@ pub fn projects_ui(mut contexts: EguiContexts, mut state: ResMut<ProjectsScreenR
     Ok(())
 }
 
+/// Pinta sobre el editor los avisos de una actualización en marcha.
+pub fn update_toasts_ui(
+    mut contexts: EguiContexts,
+    mut state: ResMut<ProjectsScreenRes>,
+) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    paint_update_toasts(ctx, &mut state);
+    Ok(())
+}
+
 fn now_ms() -> UtcMillis {
     use project_store::Clock;
     SystemClock.now()
 }
 
 mod paint;
-pub use paint::{paint_projects, screen_frame};
+pub use paint::{paint_projects, paint_update_toasts, screen_frame};
 
 /// Cablea la pantalla de proyectos en la app.
 pub struct ProjectsPlugin;
@@ -2031,13 +2201,19 @@ impl Plugin for ProjectsPlugin {
             .add_systems(Update, projects_actions.in_set(ScreenSet::Projects))
             .add_systems(
                 bevy_egui::EguiPrimaryContextPass,
-                projects_ui.in_set(ScreenSet::Projects),
+                (
+                    projects_ui.in_set(ScreenSet::Projects),
+                    update_toasts_ui.after(crate::ui::workspace_ui).in_set(ScreenSet::Editor),
+                ),
             );
     }
 }
 
 #[cfg(test)]
 mod tests_papelera;
+
+#[cfg(test)]
+mod tests_actualizacion;
 
 #[cfg(test)]
 mod tests_rename;

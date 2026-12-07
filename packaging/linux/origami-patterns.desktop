@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name={{name}}
+Comment=Editor de patrones de origami
+Exec={{exec}} %F
+Icon={{icon}}
+Terminal=false
+Categories=Graphics;
+MimeType=application/x-origami;application/x-origami-cp;application/x-fold;image/svg+xml;application/pdf;

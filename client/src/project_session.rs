@@ -48,9 +48,20 @@ pub enum AfterLeave {
     ToProjects,
     /// Cerrar la aplicación.
     Exit,
+    /// Cerrar la aplicación PARA ACTUALIZARLA («Actualizar ahora»). Se despide exactamente igual
+    /// que [`AfterLeave::Exit`]; lo único distinto es que, al terminar, anuncia [`ExitForUpdate`].
+    ExitForUpdate,
     /// Empezar un proyecto nuevo (guardando antes el actual): «Proyecto nuevo» del
     /// menú Archivo con un proyecto del almacén abierto.
     NewProject,
+}
+
+impl AfterLeave {
+    /// ¿Termina cerrando la aplicación? Quien pregunte «¿se está saliendo?» pregunta ESTO, no
+    /// compara con `Exit`: salir para actualizar es salir.
+    pub fn exits(self) -> bool {
+        matches!(self, AfterLeave::Exit | AfterLeave::ExitForUpdate)
+    }
 }
 
 /// La despedida del proyecto abierto: guardar, liberar y soltar la sesión.
@@ -76,6 +87,11 @@ impl Leaving {
         self.then
     }
 
+    /// ¿Esta despedida termina cerrando la aplicación (sin más, o para actualizarla)?
+    pub fn exits(&self) -> bool {
+        self.then.exits()
+    }
+
     /// El motivo por el que no se pudo guardar al despedirse.
     pub fn failed(&self) -> Option<&str> {
         self.failed.as_deref()
@@ -97,6 +113,15 @@ pub enum LeaveStep {
     /// la sesión activa del almacén y ejecuta `then`.
     Finish { id: ProjectId, then: AfterLeave },
 }
+
+/// La aplicación se cierra para ACTUALIZARSE: el proyecto ya se guardó y se soltó, y `AppExit` va
+/// escrito en el mismo fotograma. Neutro a propósito: este módulo (que también compila para la
+/// web) no sabe qué se hará después; quien prepara la actualización lo escucha.
+///
+/// Solo existe si la despedida TERMINÓ: mientras se guarda, si falla o si el usuario elige
+/// «Seguir editando», no se escribe.
+#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExitForUpdate;
 
 /// Lo que dice el indicador del encabezado del editor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -649,7 +674,7 @@ impl ProjectSessionRes {
             actions.push(HeaderAction::OverwriteLeave);
         }
         // Al cerrar, lo propio se puede sacar a un archivo antes de decidir.
-        if leaving.then == AfterLeave::Exit {
+        if leaving.exits() {
             actions.push(HeaderAction::ExportMine);
         }
         actions.push(HeaderAction::KeepEditing);
@@ -676,7 +701,7 @@ impl ProjectSessionRes {
     /// El texto de un botón del encabezado en el contexto actual: «descartar» dice
     /// «Salir» al cerrar la aplicación y «Volver» al ir a la lista.
     pub fn action_label(&self, action: HeaderAction) -> &'static str {
-        let exiting = self.leaving.as_ref().is_some_and(|l| l.then == AfterLeave::Exit);
+        let exiting = self.leaving.as_ref().is_some_and(Leaving::exits);
         match (action, exiting) {
             (HeaderAction::AskDiscard, true) => "Salir sin guardar",
             (HeaderAction::ConfirmDiscard, true) => "Sí, salir sin guardar",
@@ -695,7 +720,7 @@ impl ProjectSessionRes {
 
     /// Pide despedirse del proyecto (volver a la lista o cerrar la aplicación).
     /// Sin proyecto no hay de qué despedirse (`false`). Si ya se está saliendo
-    /// hacia la lista y llega un cierre de ventana, el cierre manda.
+    /// hacia la lista y llega un cierre (de ventana, o para actualizar), el cierre manda.
     pub fn begin_leave(&mut self, then: AfterLeave) -> bool {
         if self.id.is_none() {
             return false;
@@ -703,8 +728,11 @@ impl ProjectSessionRes {
         self.cancel_unsent_copy();
         match &mut self.leaving {
             Some(leaving) => {
-                if then == AfterLeave::Exit && leaving.then != AfterLeave::Exit {
-                    leaving.then = AfterLeave::Exit;
+                // Entre dos salidas manda la PRIMERA: cerrar la ventana no degrada una salida
+                // para actualizar, y una descarga que termina no convierte un cierre en marcha
+                // en una instalación.
+                if then.exits() && !leaving.then.exits() {
+                    leaving.then = then;
                     leaving.waited = 0.0;
                 }
             }
@@ -740,14 +768,14 @@ impl ProjectSessionRes {
         let then = leaving.then;
         // Con una «Guardar como copia» a medias no se sale: se dejaría una copia vacía en
         // la lista. Se espera a que termine (tiene tope, como todo lo demás).
-        let copy_limit = if then == AfterLeave::Exit { EXIT_WAIT_SECS } else { BACK_WAIT_SECS };
+        let copy_limit = if then.exits() { EXIT_WAIT_SECS } else { BACK_WAIT_SECS };
         if copying && leaving.waited < copy_limit {
             return LeaveStep::Wait;
         }
         // Al cerrar la ventana solo se sale sin avisar si NO hay nada que perder
         // (W1, INV-3): con cambios sin guardar, un fallo o un almacén que no
         // contesta dejan la ventana abierta con aviso; salir lo decide el usuario.
-        let nothing_at_risk = then == AfterLeave::Exit
+        let nothing_at_risk = then.exits()
             && !dirty
             && (leaving.waited >= EXIT_WAIT_SECS || leaving.failed.is_some());
         let nothing_to_save = !self.writable;
@@ -756,7 +784,7 @@ impl ProjectSessionRes {
         }
         // Ni volver a la lista ni cerrar esperan para siempre: pasado su tope se
         // avisa (sin soltar ni descartar nada) y se ofrece lo mismo que ante un fallo.
-        let limit = if then == AfterLeave::Exit { EXIT_WAIT_SECS } else { BACK_WAIT_SECS };
+        let limit = if then.exits() { EXIT_WAIT_SECS } else { BACK_WAIT_SECS };
         if self.in_flight.is_some() && leaving.failed.is_none() && leaving.waited >= limit {
             leaving.failed = Some(STORE_UNRESPONSIVE.to_string());
             return LeaveStep::Wait;
@@ -1044,7 +1072,7 @@ impl ProjectSessionRes {
                 text: "Se perderán los cambios sin guardar.".into(),
                 danger: true,
             });
-        } else if leaving.then() == AfterLeave::Exit {
+        } else if leaving.exits() {
             lines.push(DialogLine {
                 text: "La aplicación sigue abierta para no perder tu trabajo.".into(),
                 danger: false,
@@ -1283,6 +1311,7 @@ pub fn project_leave_driver(
     screen: Option<ResMut<AppScreenRes>>,
     projects: Option<ResMut<crate::projects_ui::ProjectsScreenRes>>,
     mut exit: MessageWriter<AppExit>,
+    mut update: MessageWriter<ExitForUpdate>,
 ) {
     if session.leaving().is_none() {
         return;
@@ -1311,7 +1340,7 @@ pub fn project_leave_driver(
             // próximo fotograma ni cuando B se abra; así no hay hueco en el que una
             // edición no vaya a ningún proyecto. La salida de la aplicación no cambia
             // de pantalla.
-            if then != AfterLeave::Exit {
+            if !then.exits() {
                 if let Some(mut screen) = screen {
                     screen.show_projects_now();
                 }
@@ -1319,6 +1348,12 @@ pub fn project_leave_driver(
             match then {
                 AfterLeave::ToProjects => {}
                 AfterLeave::Exit => {
+                    exit.write(AppExit::Success);
+                }
+                AfterLeave::ExitForUpdate => {
+                    // El aviso va ANTES que la salida y en el mismo fotograma: quien lo lee en
+                    // `Last` se compromete con una despedida que ya terminó, nunca antes.
+                    update.write(ExitForUpdate);
                     exit.write(AppExit::Success);
                 }
                 AfterLeave::NewProject => {
@@ -1397,6 +1432,7 @@ impl Plugin for ProjectSessionPlugin {
                 project_export_driver.after(project_session_replies).in_set(ScreenSet::Editor),
             )
             .add_message::<WindowCloseRequested>()
+            .add_message::<ExitForUpdate>()
             .add_systems(Update, project_autosave_tick.in_set(ScreenSet::Editor))
             .add_systems(Update, project_back_shortcut.in_set(ScreenSet::Editor))
             .add_systems(Update, project_rename_driver.before(project_session_replies))
@@ -1438,6 +1474,9 @@ mod tests_dialogo;
 
 #[cfg(test)]
 mod tests_ocultar;
+
+#[cfg(test)]
+mod tests_actualizar;
 
 #[cfg(test)]
 mod tests {
@@ -1962,7 +2001,7 @@ mod leave_tests {
     }
 
     #[test]
-    fn volver_sin_cambios_guarda_igualmente_para_regenerar_la_miniatura() {
+    fn volver_sin_cambios_envia_save_con_miniatura() {
         let mut s = session();
         let doc = EditorDocument::default();
         assert!(!s.is_dirty(&doc, None));

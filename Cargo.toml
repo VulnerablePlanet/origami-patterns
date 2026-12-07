@@ -2,6 +2,16 @@
 resolver = "2"
 members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store", "figure-protocol", "figure-worker"]
 
+# Metadatos compartidos por los 10 paquetes (change `instalador-escritorio`).
+# `version` es LA versión del producto: el CI de release exige que la etiqueta
+# `vX.Y.Z` coincida con ella. `publish = false`: nada se sube a crates.io.
+[workspace.package]
+version = "0.1.1"
+license = "Apache-2.0"
+authors = ["Sergio Andres Botero Castro <boterocastrosergioandres@gmail.com>"]
+repository = "https://github.com/VulnerablePlanet/origami-patterns"
+publish = false
+
 # Perfil de la CI: OPTIMIZADO pero con las comprobaciones de debug PUESTAS.
 #
 # `engine:test` corría en debug y tardaba entre 50 y 60 minutos, contra el tope

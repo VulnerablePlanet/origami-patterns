@@ -22,8 +22,8 @@ antes pasar por las restricciones matemáticas duras del motor.
    todo movimiento se proyecta al subespacio de configuraciones válidas
    (`project_to_valid_configuration`).
 4. **HECHO = tests.** Cada fase se cierra con tests que demuestran la garantía
-   matemática, no con "compila y se ve bien". El CI (`.gitlab-ci.yml`) es la
-   puerta de verificación.
+   matemática, no con "compila y se ve bien". El CI
+   (`.github/workflows/ci.yml`) es la puerta de verificación.
 
 ## Estructura del repositorio
 
@@ -59,8 +59,10 @@ antes pasar por las restricciones matemáticas duras del motor.
   `docker-compose.yml` de la raíz (levanta Postgres con el esquema ya
   aplicado). Docker cubre solo las dependencias de servicio: el cliente se
   compila y ejecuta siempre nativo.
-- En **Linux**, el build nativo del cliente necesita añadir la feature de
-  ventana de Bevy (`x11` o `wayland`) — en Windows/macOS funciona tal cual.
+- En **Linux**, el build nativo del cliente necesita `libwayland-dev` (lo exige
+  el enlazado, vía `rfd`); la ventana sale por X11 sin tocar features (en una
+  sesión Wayland, vía XWayland). Ver el comentario de `client/Cargo.toml`. En
+  Windows/macOS funciona tal cual.
 
 ## Arranque rápido
 
@@ -173,6 +175,114 @@ Cubierto por `engine/tests/physics_test.rs` y `ccd_test.rs`. Límites v1 declara
 en el ADR: contacto sin fricción. El backend web es **WebGPU** (los gizmos del
 editor 2D no se renderizan bajo WebGL2).
 
+## Instalar el editor de escritorio
+
+Cada etiqueta `vX.Y.Z` publica en la página de Releases del proyecto un instalador
+de Windows (`.exe`), un `.deb` y un AppImage de Linux, cada uno con su `.sha256`
+(más un `SHA256SUMS`). Las decisiones y sus alternativas están en el
+[ADR-0014](docs/adr/0014-distribucion-de-escritorio.md). El binario se llama
+`origami-patterns` (`cargo run -p client` lo sigue eligiendo solo).
+
+### Windows
+
+- Ejecuta el instalador: es **por usuario**, no pide administrador y deja el
+  programa en `%LOCALAPPDATA%\Programs\Origami Patterns`.
+- **No está firmado** (sin firma de código por ahora): Windows SmartScreen mostrará
+  «Windows protegió su PC». Pulsa **Más información** y luego **Ejecutar de todas
+  formas**. Si quieres comprobar la descarga, compara su SHA-256 con el del
+  archivo `.sha256` (`Get-FileHash <archivo>`).
+- Asocia los archivos `.origami` (doble clic abre el proyecto). Para `.cp`, `.fold`,
+  `.svg` y `.pdf` solo aparece «Origami Patterns» en **Abrir con**: el instalador
+  NO cambia el programa predeterminado de esas extensiones.
+
+### Linux
+
+- **AppImage:** `chmod +x Origami*.AppImage` y ejecútalo. Al arrancar se registra
+  solo (XDG) para los archivos `.origami`, `.cp` y `.fold`, y en «Abrir con» para SVG
+  y PDF; si lo mueves, se reescribe la entrada en el siguiente arranque. Si tu
+  sistema no tiene FUSE, lánzalo con `APPIMAGE_EXTRACT_AND_RUN=1`.
+- **`.deb`:** `sudo apt install ./origami-patterns_<versión>_amd64.deb` (con el
+  `./`, para que apt resuelva las dependencias). Requiere glibc 2.35 o superior:
+  Ubuntu 22.04+, Debian 12+, Fedora 36+ (el AppImage también).
+- La ventana usa X11; en una sesión Wayland corre vía XWayland.
+
+### Datos, registros y desinstalación
+
+- **Registros** (un archivo por arranque, se conservan los últimos 10; ahí queda
+  también la traza de un pánico): `%LOCALAPPDATA%\Origami Patterns\logs` en Windows
+  y `~/.local/state/Origami Patterns/logs` en Linux (`$XDG_STATE_HOME`; si no existe
+  cae a `~/.local/share`). En release de Windows no se abre ninguna consola.
+- **Proyectos y configuración:** ver el [ADR-0013](docs/adr/0013-almacen-local-de-proyectos.md)
+  (por defecto `%APPDATA%\Origami Patterns\proyectos`; `config.json` en el
+  directorio de configuración del sistema).
+- **Desinstalar NO borra proyectos, `config.json`, caché ni registros**: solo el
+  programa y sus claves de registro.
+
+### Abrir archivos desde el sistema
+
+`origami-patterns <archivo>` (o doble clic / «Abrir con») acepta `.origami`, `.cp`,
+`.fold`, `.svg` y `.pdf`. Un `.origami` que sea
+`<carpeta de proyectos>/<uuid>/project.origami` se abre como proyecto (en solo
+lectura si otra instancia lo tiene abierto). Cualquier otro archivo se **importa**
+como una copia, igual que arrastrarlo; si es uno solo y crea un proyecto, se abre
+y se avisa de que es una copia. Con varios archivos no se abre ninguno: salen
+destacados en la lista.
+
+### Aviso de versión nueva
+
+Al arrancar, el editor de escritorio consulta una vez a `api.github.com` cuál es la
+última Release del repositorio; si es más nueva, la pantalla de proyectos muestra un aviso
+con «Ver la versión» y «No avisar de esta»; no caduca solo (si llega con el editor
+abierto, espera a que vuelvas a la lista) y cerrarlo con la X solo lo oculta hasta el
+próximo arranque. **En una primera ejecución, sin
+configuración guardada, el aviso está activo** y hay esa petición. Para desactivarlo:
+la casilla **«Avisar de versiones nuevas»** del panel «Carpeta de proyectos…», o
+`ORIGAMI_NO_UPDATE_CHECK=1` (cualquier valor la apaga salvo vacío, `0` o `false`).
+Si no hay red o la respuesta no es válida, no se avisa de nada. La web no lo
+incluye. La descarga verificada y la autoactualización firmada (etapas 2 y 3) están
+solo documentadas en el ADR-0014.
+
+### «Generar con IA» en el escritorio
+
+Un build **release** de escritorio sin `ORIGAMI_INFERENCE_ENDPOINT` (variable de
+tiempo de compilación) **oculta** la generación con IA: sin botón «Generar», sin
+tecla `G` y sin ninguna petición de red. Los builds de debug conservan
+`http://127.0.0.1:8080/infer`, y la web fija `/infer`. Los instaladores del CI no
+definen la variable, así que no traen IA.
+
+## Publicar un release (mantenedores)
+
+1. Sube la versión en `[workspace.package].version` del `Cargo.toml` raíz.
+2. Crea la etiqueta **`vX.Y.Z` igual a esa versión** y súbela. Solo `v` más tres
+   números crea pipeline; el job `release:check-tag` falla ANTES de empaquetar si la
+   etiqueta no coincide con la versión.
+3. El workflow `.github/workflows/release.yml` se dispara SOLO con esa etiqueta y
+   ejecuta `check-tag` (falla ANTES de empaquetar si la etiqueta no coincide con la
+   versión), `licenses` (genera `THIRD_PARTY_LICENSES.html` con cargo-about contra la
+   lista de licencias aceptadas de `packaging/about/about.toml`), `package-windows`,
+   `package-linux` (en un contenedor `ubuntu:22.04`, para que el binario no pida una
+   glibc más nueva que la 2.35) y `publish`, que crea la Release como borrador, sube
+   los paquetes y las sumas (`.sha256` y `SHA256SUMS`) y SOLO entonces la publica. Si
+   `publish` falla, la Release queda en borrador y `releases/latest` no cambia. No
+   corren los jobs de prueba: eso es `ci.yml`.
+4. No hace falta ningún token: `publish` usa el `GITHUB_TOKEN` del propio workflow, con
+   `contents: write` solo en ese job.
+
+**Ensayo sin publicar:** Actions → *release* → *Run workflow* sobre una rama (o
+`gh workflow run release.yml --ref <rama>`). No tiene entradas y NUNCA publica:
+`check-tag` y `publish` se omiten, y los `.exe`, `.deb`, AppImage y `.sha256` quedan
+como artefactos de la ejecución (se borran a los 7 días).
+
+**Dónde vive el código.** GitHub (`VulnerablePlanet/origami-patterns`) es la fuente de
+verdad: ahí están los issues, los PR y el CI. GitLab queda como ESPEJO de solo
+lectura (no archivado): no se empuja a él a mano.
+
+## Licencia
+
+Apache-2.0 (archivo [`LICENSE`](LICENSE)). Las licencias de las dependencias
+llegan en `THIRD_PARTY_LICENSES.html`, que genera el CI de release (cargo-about)
+y se instala junto al programa; no se versiona en el repositorio.
+
 ## Pila completa en local (visor + IA + base de datos)
 
 Los tres componentes son independientes; levántalos solo si necesitas la
@@ -259,8 +369,8 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 
 ## Tests y CI
 
-`cargo test --workspace` corre toda la matemática. El pipeline
-(`.gitlab-ci.yml`) además:
+`cargo test --workspace` corre toda la matemática. El workflow
+`.github/workflows/ci.yml` además:
 
 - compila `client` a `wasm32-unknown-unknown` (puerta de compatibilidad web);
 - corre los tests de integración de `persistence` contra un PostgreSQL real

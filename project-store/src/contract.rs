@@ -276,9 +276,8 @@ pub async fn list_never_writes_and_the_rebuilt_meta_is_persisted_apart<V: Vfs>(v
     store.vfs().remove_file(&meta_path).await.unwrap();
     let viejos: Vec<ProjectMeta> =
         store.list().await.unwrap().into_iter().map(|p| p.meta).collect();
-    let abierto = store.open(m.id).await.unwrap();
-    let guardado =
-        store.save(m.id, &abierto.file.document, None, None, ThumbPolicy::Skip).await.unwrap();
+    // Un cambio REAL (bytes distintos): un guardado idéntico ya no toca el meta.json.
+    let guardado = store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
     assert_eq!(store.persist_rebuilt_meta(&viejos).await, 0, "no pisa el meta.json nuevo");
     let en_disco = store.vfs().read(&meta_path).await.unwrap().unwrap();
     assert_eq!(en_disco, guardado.meta.to_json().into_bytes());
@@ -453,10 +452,10 @@ pub async fn save_and_open_roundtrip<V: Vfs>(vfs: V) {
     clock.0.advance(1);
     let again =
         store.save(m.id, &doc, view, Some(saved.fingerprint), ThumbPolicy::Skip).await.unwrap();
-    assert_eq!(again.meta.revision, 2);
+    assert_eq!(again.meta.revision, 1, "bytes iguales: no es un cambio");
     assert_eq!(again.fingerprint, saved.fingerprint, "mismo contenido, misma huella");
     let listed = store.list().await.unwrap();
-    assert_eq!(listed[0].meta.modified_at, UtcMillis(T0 + 60_001), "meta.json al día");
+    assert_eq!(listed[0].meta.modified_at, UtcMillis(T0 + 60_000), "meta.json intacto");
 }
 
 /// PS-CT-2: la fidelidad del `f64` por el almacén completo (el lector exacto).
@@ -468,6 +467,71 @@ pub async fn save_and_open_keeps_every_f64_bit<V: Vfs>(vfs: V) {
     let opened = store.open(m.id).await.unwrap();
     assert_eq!(opened.file.document, doc, "40 pliegues aleatorios vuelven bit a bit");
     assert_eq!(opened.fingerprint, saved.fingerprint);
+}
+
+/// P4: guardar los MISMOS bytes no es un cambio. No sube `revision`, no mueve
+/// `modified_at` ni reescribe `.origami`/`meta.json`, pero la política de
+/// miniatura se sigue aplicando (volver al listado regenera la que faltaba).
+pub async fn saving_identical_bytes_keeps_revision_and_dates_but_applies_the_thumbnail<V: Vfs>(
+    vfs: V,
+) {
+    let (store, clock) = new_store(vfs).await;
+    let m = store.create(Some("Quieto")).await.unwrap();
+    let doc = rich_document();
+    let primero = store.save(m.id, &doc, None, None, ThumbPolicy::Skip).await.unwrap();
+    assert_eq!(primero.meta.revision, 1);
+    let origami_antes = store.vfs().read(&project_path(m.id, PROJECT_FILE)).await.unwrap();
+    let meta_antes = store.vfs().read(&project_path(m.id, META_FILE)).await.unwrap();
+
+    // La miniatura falta antes del guardado idéntico…
+    store.vfs().remove_file(&project_path(m.id, THUMB_FILE)).await.unwrap();
+    assert_eq!(store.thumbnail(m.id).await, Ok(None));
+
+    clock.0.advance(60_000);
+    let otra = store
+        .save(m.id, &doc, None, Some(primero.fingerprint), ThumbPolicy::regenerate())
+        .await
+        .unwrap();
+    assert_eq!(otra.meta.revision, 1, "bytes iguales: la revisión no sube");
+    assert_eq!(otra.meta.modified_at, primero.meta.modified_at, "ni se mueve la fecha");
+    assert_eq!(otra.fingerprint, primero.fingerprint);
+    assert!(!otra.cache_stale);
+    assert_eq!(otra.meta, primero.meta);
+    assert_eq!(
+        store.vfs().read(&project_path(m.id, PROJECT_FILE)).await.unwrap(),
+        origami_antes,
+        ".origami intacto"
+    );
+    assert_eq!(
+        store.vfs().read(&project_path(m.id, META_FILE)).await.unwrap(),
+        meta_antes,
+        "meta.json intacto"
+    );
+    // …y la política de miniatura SÍ se aplicó.
+    assert!(store.thumbnail(m.id).await.unwrap().is_some(), "la miniatura se regeneró");
+}
+
+/// P4, el inverso: un cambio real sigue avanzando `revision` y `modified_at`.
+pub async fn a_real_change_still_advances_the_revision<V: Vfs>(vfs: V) {
+    let (store, clock) = new_store(vfs).await;
+    let m = store.create(Some("Cambia")).await.unwrap();
+    let a = store.save(m.id, &rich_document(), None, None, ThumbPolicy::Skip).await.unwrap();
+    clock.0.advance(5_000);
+    let b = store
+        .save(m.id, &random_document(3, 6), None, Some(a.fingerprint), ThumbPolicy::Skip)
+        .await
+        .unwrap();
+    assert_eq!(b.meta.revision, a.meta.revision + 1);
+    assert_eq!(b.meta.modified_at, UtcMillis(T0 + 5_000));
+    assert_ne!(b.fingerprint, a.fingerprint);
+    // Un cambio solo de la vista también son bytes distintos.
+    clock.0.advance(1);
+    let view = Some(ViewPrefs { center: (0.1, 0.2), half_extent: 0.3 });
+    let c = store
+        .save(m.id, &random_document(3, 6), view, Some(b.fingerprint), ThumbPolicy::Skip)
+        .await
+        .unwrap();
+    assert_eq!(c.meta.revision, a.meta.revision + 2);
 }
 
 /// PS-CT-2: `save` de algo que no existe o que está en la papelera.
@@ -695,7 +759,7 @@ pub async fn thumbnails_respect_the_size_caps<V: Vfs>(vfs: V) {
     let antes = store.vfs().read(&project_path(m.id, THUMB_FILE)).await.unwrap();
     let pequeno = ThumbPolicy::Regenerate { max_bytes: 100 };
     let s2 = store.save(m.id, &grande, None, None, pequeno).await.unwrap();
-    assert_eq!(s2.meta.revision, 4);
+    assert_eq!(s2.meta.revision, 1, "los bytes no cambiaron: solo la politica de miniatura");
     assert_eq!(store.vfs().read(&project_path(m.id, THUMB_FILE)).await.unwrap(), antes);
 
     // `Skip` (autosave) no la toca; sin miniatura, `thumbnail` da `None`.
@@ -1132,6 +1196,8 @@ pub async fn run_all<V: Vfs>(make: impl Fn() -> V) {
     missing_thumbnail_never_blocks(make()).await;
     save_and_open_roundtrip(make()).await;
     save_and_open_keeps_every_f64_bit(make()).await;
+    saving_identical_bytes_keeps_revision_and_dates_but_applies_the_thumbnail(make()).await;
+    a_real_change_still_advances_the_revision(make()).await;
     save_rejects_missing_and_trashed(make()).await;
     save_with_a_stale_fingerprint_conflicts(make()).await;
     the_origami_carries_the_stores_name(make()).await;

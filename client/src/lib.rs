@@ -63,10 +63,18 @@ pub mod import_alert;
 pub mod input_gate;
 pub mod input_map;
 pub mod keyboard;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod launch_args;
 pub mod layer_shading;
 pub mod layers_job;
 pub mod legacy_autosave;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod linux_integration;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod logging;
 pub mod mv_assign_ui;
+#[cfg(test)]
+mod packaging_guards;
 pub mod paper_grain;
 pub mod pattern_lines;
 pub mod physics_pacing;
@@ -90,6 +98,8 @@ pub mod track_systems;
 pub mod track_view;
 pub mod ui;
 pub mod ui_panel;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod update_check;
 pub mod view_transition;
 pub mod web_durability;
 pub mod web_import;

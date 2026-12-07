@@ -227,9 +227,27 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "? Ayuda (?)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
 ];
 
-/// Entradas del catálogo de una superficie dada, en orden (7.3).
+/// ¿Hay IA en este build? (endpoint de inferencia resuelto). Con `false`
+/// desaparecen el botón `Generate`, su entrada del palette y la línea `G` de
+/// la ayuda (spec `inference-availability`).
+pub fn ai_available() -> bool {
+    crate::app::build_inference_endpoint().is_some()
+}
+
+/// ¿Se muestra esta entrada del catálogo? Solo `Generate` depende de la IA.
+fn visible_with(spec: &ButtonSpec, ai: bool) -> bool {
+    ai || spec.action != UiAction::Generate
+}
+
+/// Entradas del catálogo de una superficie dada, en orden (7.3), con la IA
+/// del build actual.
 pub fn actions_in(surface: Surface) -> impl Iterator<Item = &'static ButtonSpec> {
-    ACTION_CATALOG.iter().filter(move |s| s.surface == surface)
+    actions_in_with(surface, ai_available())
+}
+
+/// [`actions_in`] con la disponibilidad de IA explícita (pura, testeable).
+pub fn actions_in_with(surface: Surface, ai: bool) -> impl Iterator<Item = &'static ButtonSpec> {
+    ACTION_CATALOG.iter().filter(move |s| s.surface == surface && visible_with(s, ai))
 }
 
 /// Habilitado visual del botón "Generar": EXACTAMENTE el mismo predicado que
@@ -246,11 +264,27 @@ pub fn generate_button_enabled(inference_loading: bool) -> bool {
 /// = catálogo entero). El palette es otra CARA del mismo catálogo: emite el
 /// mismo `UiAction` que el botón/tecla — un camino por acción, como siempre.
 pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
+    palette_matches_with(query, ai_available())
+}
+
+/// [`palette_matches`] con la disponibilidad de IA explícita (pura).
+pub fn palette_matches_with(query: &str, ai: bool) -> Vec<&'static ButtonSpec> {
     let q = query.trim().to_ascii_lowercase();
     ACTION_CATALOG
         .iter()
+        .filter(|spec| visible_with(spec, ai))
         .filter(|spec| q.is_empty() || spec.label.to_ascii_lowercase().contains(&q))
         .collect()
+}
+
+/// Líneas de la ayuda del build actual (sin la línea `G` si no hay IA).
+pub fn help_lines() -> Vec<&'static str> {
+    help_lines_with(ai_available())
+}
+
+/// [`help_lines`] con la disponibilidad de IA explícita (pura).
+pub fn help_lines_with(ai: bool) -> Vec<&'static str> {
+    HELP_LINES.iter().copied().filter(|l| ai || !l.starts_with("G  ")).collect()
 }
 
 /// Contenido estático del overlay de ayuda (tecla o botón `?`), en ASCII
@@ -466,6 +500,35 @@ mod tests {
         assert!(palette_matches("xyzzy").is_empty());
         let candidato = palette_matches("candidato");
         assert_eq!(candidato.len(), 2, "anterior y siguiente");
+    }
+
+    /// GARANTIZA (4.3): sin IA no queda el botón `Generate` en ninguna
+    /// superficie ni en el palette; con IA el catálogo sigue entero.
+    #[test]
+    fn sin_ia_el_catalogo_no_ofrece_generar() {
+        let con_ia: Vec<_> = actions_in_with(Surface::Ia, true).map(|s| s.action).collect();
+        let sin_ia: Vec<_> = actions_in_with(Surface::Ia, false).map(|s| s.action).collect();
+        assert!(con_ia.contains(&UiAction::Generate));
+        assert!(!sin_ia.contains(&UiAction::Generate), "el botón Generar desaparece");
+        assert_eq!(con_ia.len(), sin_ia.len() + 1, "solo desaparece Generar");
+        assert!(palette_matches_with("generar", true)
+            .iter()
+            .any(|s| s.action == UiAction::Generate));
+        assert!(
+            palette_matches_with("generar", false).iter().all(|s| s.action != UiAction::Generate),
+            "el palette tampoco puede emitir Generate"
+        );
+        assert_eq!(palette_matches_with("", false).len(), ACTION_CATALOG.len() - 1);
+    }
+
+    /// GARANTIZA (4.3): la línea `G` de la ayuda solo existe con IA.
+    #[test]
+    fn sin_ia_la_ayuda_no_menciona_la_tecla_g() {
+        let linea_g = |ai| help_lines_with(ai).iter().any(|l| l.starts_with("G  "));
+        assert!(linea_g(true));
+        assert!(!linea_g(false), "sin IA no se anuncia un atajo que no hace nada");
+        assert_eq!(help_lines_with(true).len(), HELP_LINES.len());
+        assert_eq!(help_lines_with(false).len(), HELP_LINES.len() - 1);
     }
 
     /// GARANTIZA: el overlay de ayuda nace oculto y `toggle` alterna ida y

@@ -5,7 +5,7 @@ use super::*;
 use crate::editor_panels::{CLOSE_ICON, MORE_ACTIONS_ICON};
 use crate::keyboard::{grid_move, NavKey, Stop};
 use crate::projects_view::visible_range;
-use crate::toasts::ToastAction;
+use crate::toasts::{Toast, ToastAction};
 
 /// El relleno es OPACO a propósito: por detrás del lienzo de egui sigue la
 /// escena 3D del editor, y en la lista de proyectos no debe asomar nada de ella.
@@ -36,7 +36,7 @@ pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: U
         ListView::Trash => paint_trash(ui, state, now, &mut requested),
     });
     paint_confirm(ctx, state, &mut requested);
-    paint_toasts(ctx, state, &mut requested);
+    paint_toasts(ctx, state, &mut requested, |_| true);
     state.focus_card(focused);
     for intent in requested {
         state.request(intent);
@@ -45,7 +45,7 @@ pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: U
 
 fn paint_notices(ui: &mut egui::Ui, state: &ProjectsScreenRes, out: &mut Vec<Intent>) {
     for (i, notice) in state.notices().iter().enumerate() {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let color = match notice.level {
                 Level::Info => egui::Color32::LIGHT_GRAY,
                 Level::Warning => WARNING,
@@ -624,10 +624,32 @@ fn paint_confirm(ctx: &egui::Context, state: &ProjectsScreenRes, out: &mut Vec<I
     }
 }
 
+/// En el EDITOR solo se pinta lo que el usuario puso en marcha con «Actualizar ahora»: el progreso (con
+/// su «Cancelar») y el error. La aplicación va a cerrarse cuando termine; tiene que verse también si
+/// mientras tanto abrió un proyecto. Los demás avisos siguen siendo de la lista.
+pub fn paint_update_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes) {
+    let mut requested = Vec::new();
+    paint_toasts(ctx, state, &mut requested, |toast| {
+        matches!(
+            toast.action,
+            Some(ToastAction::UpdateProgress { .. } | ToastAction::UpdateFailed { .. })
+        )
+    });
+    for intent in requested {
+        state.request(intent);
+    }
+}
+
 /// Los avisos con acciones, abajo a la derecha. Los que tienen el cursor o el
 /// foco encima se anotan para que su cuenta atrás se detenga.
-fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Vec<Intent>) {
-    if state.toasts.items().is_empty() {
+/// `visible`: cuáles se pintan en esta pantalla.
+fn paint_toasts(
+    ctx: &egui::Context,
+    state: &mut ProjectsScreenRes,
+    out: &mut Vec<Intent>,
+    visible: fn(&Toast) -> bool,
+) {
+    if !state.toasts.items().iter().any(visible) {
         state.hold_toasts(Vec::new());
         return;
     }
@@ -636,18 +658,72 @@ fn paint_toasts(ctx: &egui::Context, state: &mut ProjectsScreenRes, out: &mut Ve
         .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
-            for toast in state.toasts.items() {
+            for toast in state.toasts.items().iter().filter(|t| visible(t)) {
                 let frame = egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
                         ui.label(&toast.text);
-                        if let Some(ToastAction::Undo(_)) = &toast.action {
-                            let undo = ui.button("Deshacer");
-                            if undo.clicked() {
-                                out.push(Intent::UndoToast(toast.id));
+                        match &toast.action {
+                            Some(ToastAction::Undo(_)) => {
+                                let undo = ui.button("Deshacer");
+                                if undo.clicked() {
+                                    out.push(Intent::UndoToast(toast.id));
+                                }
+                                if undo.has_focus() {
+                                    held.push(toast.id);
+                                }
                             }
-                            if undo.has_focus() {
-                                held.push(toast.id);
+                            Some(ToastAction::Update { page, install, .. }) => {
+                                let mut buttons = Vec::new();
+                                if *install {
+                                    let now = ui.button("Actualizar ahora");
+                                    if now.clicked() {
+                                        out.push(Intent::UpdateInstall(toast.id));
+                                    }
+                                    buttons.push(now);
+                                }
+                                if page.is_some() {
+                                    let open = ui.button("Ver la versión");
+                                    if open.clicked() {
+                                        out.push(Intent::UpdateOpen(toast.id));
+                                    }
+                                    buttons.push(open);
+                                }
+                                let dismiss = ui.button("No avisar de esta");
+                                if dismiss.clicked() {
+                                    out.push(Intent::UpdateDismiss(toast.id));
+                                }
+                                buttons.push(dismiss);
+                                if buttons.iter().any(|b| b.has_focus()) {
+                                    held.push(toast.id);
+                                }
                             }
+                            Some(ToastAction::UpdateProgress { .. }) => {
+                                let cancel = ui.button("Cancelar");
+                                if cancel.clicked() {
+                                    out.push(Intent::UpdateCancel(toast.id));
+                                }
+                                if cancel.has_focus() {
+                                    held.push(toast.id);
+                                }
+                            }
+                            Some(ToastAction::UpdateFailed { page, .. }) => {
+                                let retry = ui.button("Reintentar");
+                                if retry.clicked() {
+                                    out.push(Intent::UpdateInstall(toast.id));
+                                }
+                                let mut focused = retry.has_focus();
+                                if page.is_some() {
+                                    let open = ui.button("Ver la versión");
+                                    if open.clicked() {
+                                        out.push(Intent::UpdateOpen(toast.id));
+                                    }
+                                    focused |= open.has_focus();
+                                }
+                                if focused {
+                                    held.push(toast.id);
+                                }
+                            }
+                            None => {}
                         }
                         if ui.small_button(CLOSE_ICON).on_hover_text("Cerrar").clicked() {
                             out.push(Intent::DismissToast(toast.id));
@@ -737,6 +813,44 @@ mod tests {
 
     fn contiene(textos: &[String], parte: &str) -> bool {
         textos.iter().any(|t| t.contains(parte))
+    }
+
+    /// Spec «aviso largo con ajuste de línea»: con 400 px disponibles el texto baja de
+    /// línea y NINGUNO de los textos del aviso (ni «Abrir» ni «×») pasa de los 400 px.
+    #[test]
+    fn la_lista_de_avisos_cabe_en_400_px_con_ajuste_de_linea() {
+        fn derechas(shape: &egui::Shape, out: &mut Vec<(String, f32)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    out.push((t.galley.text().to_string(), t.visual_bounding_rect().right()))
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| derechas(s, out)),
+                _ => {}
+            }
+        }
+        let mut state = ProjectsScreenRes::default();
+        let largo: String =
+            "Aviso largo con muchas palabras ".repeat(10).chars().take(300).collect();
+        let id = ProjectId::parse("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b").unwrap();
+        state.push_notice(Level::Info, largo, Some(id));
+        let ctx = egui::Context::default();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        let mut textos = Vec::new();
+        for _ in 0..3 {
+            textos.clear();
+            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            let full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::new()).show(ctx, |ui| {
+                    paint_notices(ui, &state, &mut Vec::new());
+                });
+            });
+            full.shapes.iter().for_each(|s| derechas(&s.shape, &mut textos));
+        }
+        assert!(textos.iter().any(|(t, _)| t.starts_with("Aviso largo")), "{textos:?}");
+        assert!(textos.iter().any(|(t, _)| t == "Abrir"), "{textos:?}");
+        for (texto, derecha) in &textos {
+            assert!(*derecha <= 400.0, "«{texto}» llega a {derecha} px de 400");
+        }
     }
 
     /// LOW 1 (L19c): «Abierto en otra ventana» no se pega a la fecha (juntos medían
@@ -1077,6 +1191,161 @@ mod tests {
         frame_en(&ctx, &mut state, 0.2, pulsar(sobre_la_miniatura));
         frame_en(&ctx, &mut state, 0.3, vec![]);
         assert!(state.take_intents().contains(&Intent::Open(id)));
+    }
+
+    // ---- Aviso de versión nueva (instalador-escritorio, lote 7) ----
+
+    fn con_aviso_de_version() -> (ProjectsScreenRes, u64) {
+        let mut state = ProjectsScreenRes::default();
+        let id = state.toasts.push_update(
+            "Hay una versión nueva: v0.2.0.",
+            "v0.2.0",
+            Some("https://github.example/releases/v0.2.0".to_string()),
+            false,
+        );
+        (state, id)
+    }
+
+    #[test]
+    fn el_aviso_de_version_nueva_enseña_la_version_y_sus_dos_botones() {
+        let (mut state, _) = con_aviso_de_version();
+        let t = pintado(&mut state);
+        for esperado in ["Hay una versión nueva: v0.2.0.", "Ver la versión", "No avisar de esta"]
+        {
+            assert!(contiene(&t, esperado), "falta «{esperado}»: {t:?}");
+        }
+        assert!(!contiene(&t, "Deshacer"), "no es un aviso de papelera: {t:?}");
+    }
+
+    /// El aviso llega con el usuario en el editor (el reloj corre, nadie pinta la lista) y se
+    /// ve al volver: no caduca por el camino.
+    #[test]
+    fn el_aviso_que_llega_en_el_editor_se_ve_al_volver_a_la_lista() {
+        let (mut state, _) = con_aviso_de_version();
+        for _ in 0..300 {
+            state.tick_toasts(1.0);
+        }
+        let t = pintado(&mut state);
+        for esperado in ["Hay una versión nueva: v0.2.0.", "Ver la versión", "No avisar de esta"]
+        {
+            assert!(contiene(&t, esperado), "falta «{esperado}»: {t:?}");
+        }
+    }
+
+    #[test]
+    fn los_botones_del_aviso_de_version_piden_abrir_o_descartar() {
+        for (boton, pedido) in [
+            ("Ver la versión", Intent::UpdateOpen as fn(u64) -> Intent),
+            ("No avisar de esta", Intent::UpdateDismiss as fn(u64) -> Intent),
+        ] {
+            let (mut state, id) = con_aviso_de_version();
+            let ctx = egui::Context::default();
+            frame_en(&ctx, &mut state, 0.0, vec![]);
+            let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+            let pos = posicion_de(&full.shapes, boton);
+            frame_en(&ctx, &mut state, 0.2, pulsar(pos));
+            frame_en(&ctx, &mut state, 0.3, vec![]);
+            let intents = state.take_intents();
+            assert!(intents.contains(&pedido(id)), "{boton}: {intents:?}");
+        }
+    }
+
+    // ---- «Actualizar ahora»: que botones salen en cada aviso (actualizacion-automatica, 1.13) ----
+
+    fn aviso_con(install: bool, page: Option<&str>) -> (ProjectsScreenRes, u64) {
+        let mut state = ProjectsScreenRes::default();
+        let id = state.toasts.push_update(
+            "Hay una versión nueva: v0.2.0.",
+            "v0.2.0",
+            page.map(str::to_string),
+            install,
+        );
+        (state, id)
+    }
+
+    const PAGINA: &str = "https://github.com/o/r/releases/tag/v0.2.0";
+
+    #[test]
+    fn actualizar_ahora_sale_solo_con_install_y_ver_la_version_solo_con_page() {
+        // (install, page) -> (hay «Actualizar ahora», hay «Ver la versión»)
+        for (install, page, boton_actualizar, boton_ver) in [
+            (true, Some(PAGINA), true, true),
+            (true, None, true, false),
+            (false, Some(PAGINA), false, true),
+            (false, None, false, false),
+        ] {
+            let (mut state, _) = aviso_con(install, page);
+            let t = pintado(&mut state);
+            assert_eq!(
+                contiene(&t, "Actualizar ahora"),
+                boton_actualizar,
+                "{install} {page:?}: {t:?}"
+            );
+            assert_eq!(contiene(&t, "Ver la versión"), boton_ver, "{install} {page:?}: {t:?}");
+            assert!(contiene(&t, "No avisar de esta"), "siempre se puede descartar: {t:?}");
+        }
+    }
+
+    #[test]
+    fn el_boton_de_actualizar_ahora_pide_instalar() {
+        let (mut state, id) = aviso_con(true, Some(PAGINA));
+        let ctx = egui::Context::default();
+        frame_en(&ctx, &mut state, 0.0, vec![]);
+        let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+        let pos = posicion_de(&full.shapes, "Actualizar ahora");
+        frame_en(&ctx, &mut state, 0.2, pulsar(pos));
+        frame_en(&ctx, &mut state, 0.3, vec![]);
+        let intents = state.take_intents();
+        assert!(intents.contains(&Intent::UpdateInstall(id)), "{intents:?}");
+    }
+
+    #[test]
+    fn una_descarga_en_curso_enseña_el_progreso_y_solo_cancelar() {
+        let (mut state, id) = aviso_con(true, Some(PAGINA));
+        state.toasts.show_update_progress("v0.2.0", 42, Some(100));
+        let t = pintado(&mut state);
+        assert!(contiene(&t, "42 %"), "{t:?}");
+        assert!(contiene(&t, "Cancelar"), "{t:?}");
+        for ausente in ["Actualizar ahora", "Ver la versión", "No avisar de esta"] {
+            assert!(!contiene(&t, ausente), "no en una descarga: {ausente} {t:?}");
+        }
+        let ctx = egui::Context::default();
+        frame_en(&ctx, &mut state, 0.0, vec![]);
+        let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+        let pos = posicion_de(&full.shapes, "Cancelar");
+        frame_en(&ctx, &mut state, 0.2, pulsar(pos));
+        frame_en(&ctx, &mut state, 0.3, vec![]);
+        assert!(state.take_intents().contains(&Intent::UpdateCancel(id)));
+    }
+
+    #[test]
+    fn un_error_ofrece_reintentar_y_el_enlace_solo_si_lo_hay() {
+        for (page, enlace) in [(Some(PAGINA), true), (None, false)] {
+            let (mut state, _) = aviso_con(true, Some(PAGINA));
+            state.toasts.show_update_error(
+                "v0.2.0",
+                "No se pudo actualizar: la firma no es válida.",
+                page.map(str::to_string),
+            );
+            let t = pintado(&mut state);
+            assert!(contiene(&t, "No se pudo actualizar: la firma no es válida."), "{t:?}");
+            assert!(contiene(&t, "Reintentar"), "{t:?}");
+            assert_eq!(contiene(&t, "Ver la versión"), enlace, "{page:?}: {t:?}");
+            assert!(!contiene(&t, "Actualizar ahora"), "{t:?}");
+        }
+    }
+
+    #[test]
+    fn reintentar_pide_instalar_otra_vez() {
+        let (mut state, id) = aviso_con(true, Some(PAGINA));
+        state.toasts.show_update_error("v0.2.0", "Falló.", Some(PAGINA.to_string()));
+        let ctx = egui::Context::default();
+        frame_en(&ctx, &mut state, 0.0, vec![]);
+        let full = frame_en(&ctx, &mut state, 0.1, vec![]);
+        let pos = posicion_de(&full.shapes, "Reintentar");
+        frame_en(&ctx, &mut state, 0.2, pulsar(pos));
+        frame_en(&ctx, &mut state, 0.3, vec![]);
+        assert!(state.take_intents().contains(&Intent::UpdateInstall(id)));
     }
 
     #[test]
