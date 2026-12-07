@@ -304,7 +304,7 @@ Lecturas:
 - Coste: ≤ ~16 % en la etapa de puntos+segmentos (peor caso: la rejilla de 1428 caras, +1 ms de ~6) y ≤ ~9 % en el overlay completo salvo ruido; ningún patrón pasa del 20 % de forma sostenida. Sobre un job entero (la propagación de capas del patrón mayor medido cuesta 4,7 ms por propagación, ver `job.rs`), es despreciable. No hace falta mitigar. Si hiciera falta: validar `covers_lines`/`point_inside_segment` solo en el barrido que decide la racha (una vez, no en cada barrido de la racha) y no antes.
 - LIMITACIONES: (1) el patrón de 1428 caras del corpus de Flat-Folder NO está en el repo ni en disco (`FF_EXAMPLES_DIR` sin definir); se sustituye por una Miura sintética de 34×42 = 1428 caras (rejilla, el peor caso de coincidencias) y por Hu Tao (471 caras, el mayor real que pliega). (2) el dragón no tiene desarrollo plano: su overlay se midió SIN plegar (todas las posiciones del papel), NO es representativo del coste plegado. (3) el dragón completo con `FlatLayerJob` no se pudo comparar por la misma razón (`NotFlat`).
 
-Commit: ver abajo. Sin cambios de topes ni de diseño.
+Commit: `6c7cad2` (test de medición + docs). Sin cambios de topes ni de diseño.
 
 ### Siguiente
 Decisión del usuario sobre cómo cerrar la 2.1 (fixtures a/b/c arriba). La 2.2 no depende de esto para empezar, pero la PARADA M queda abierta.
