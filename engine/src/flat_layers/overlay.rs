@@ -52,6 +52,13 @@
 //! (grafos equivocados, pero estables). El resolvedor de capas se quedaba sin restricciones
 //! (`Solved` falso) o con un par que no es variable (`MissingVariable`), según el giro del
 //! papel. Ver [`PointsSegmentsBuilder`].
+//!
+//! AMPLIADA en la tarea 2.0b (desviación nº 10 en `flat_layers`): tampoco cierra un barrido
+//! con líneas NO colineales en un mismo segmento ([`lines_collinear_on_segments`]) ni con dos
+//! segmentos que se cruzan sin punto ([`segments_cross`]). Medido en abanicos plegados todo
+//! valle: tres `eps` seguidos daban el MISMO grafo con pliegues a 10° en un segmento corto junto
+//! al vértice, o con un cruce que el barrido no vio; las restricciones salían con una cara
+//! repetida o un par que no es variable (`MissingVariable`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -138,7 +145,9 @@ enum EpsStage {
 ///
 /// DESVIACIÓN de Flat-Folder (que compara solo los CONTEOS de puntos y segmentos): la racha
 /// de `k = 3` barridos tiene que dar el MISMO grafo ([`GraphPrint`]) y cada barrido tiene que
-/// CUBRIR sus líneas ([`covers_lines`]) y ser PLANO ([`point_inside_segment`]); un barrido
+/// CUBRIR sus líneas ([`covers_lines`]), llevar en cada segmento solo líneas COLINEALES
+/// ([`lines_collinear_on_segments`], tarea 2.0b) y ser PLANO ([`point_inside_segment`] y
+/// [`segments_cross`], tarea 2.0b); un barrido
 /// que no lo cumple cuenta como uno que no cierra. El `eps` final es el primero de la mejor racha, luego un barrido ya validado (el
 /// barrido es determinista); solo si NINGÚN barrido fue válido queda el respaldo original
 /// (`eps_i = 2`), como en Flat-Folder.
@@ -202,6 +211,60 @@ fn point_inside_segment(points: &[Pt], segments_points: &[[usize; 2]], tol: f64)
             let r = sub(points[c], p);
             let t = dot(r, u);
             c != a && c != b && t > tol && t < len - tol && dot(r, perp(u)).abs() < tol
+        })
+    })
+}
+
+/// ¿Son COLINEALES las líneas que viajan en un mismo segmento? Para cada par, los extremos de
+/// la más corta tienen que quedar a menos de `tol` de la recta de la más larga (se mide contra
+/// la larga para no amplificar el ruido de dirección de una línea corta). En un grafo fiel dos
+/// líneas solo comparten un tramo si son la misma recta (medido: ~1e-15). Cerca de un vértice
+/// donde se juntan pliegues a pocos grados, un `eps` grueso puede poner en un segmento corto
+/// líneas que solo están a menos de `eps` en ese tramo y luego se separan (tarea 2.0b: líneas a
+/// 10° entre sí, 0,11-0,34 de separación en su otro extremo, 15-162 `eps`).
+fn lines_collinear_on_segments(lines: &[[Pt; 2]], segments_edges: &[Vec<usize>], tol: f64) -> bool {
+    segments_edges.iter().all(|edges| {
+        let Some(&first) = edges.first() else { return true };
+        let Some(&[a0, b0]) = lines.get(first) else { return false };
+        edges[1..].iter().all(|&li| {
+            let Some(&[a1, b1]) = lines.get(li) else { return false };
+            let (long, short) = if distsq(a0, b0) >= distsq(a1, b1) {
+                ([a0, b0], [a1, b1])
+            } else {
+                ([a1, b1], [a0, b0])
+            };
+            let n = perp(unit(sub(long[1], long[0])));
+            short.iter().all(|&p| dot(sub(p, long[0]), n).abs() <= tol)
+        })
+    })
+}
+
+/// ¿Se CRUZAN dos segmentos por su interior (cada uno con sus dos extremos a más de `tol` de la
+/// recta del otro, a lados opuestos)? Un grafo así no es plano: el barrido no vio un cruce
+/// (tarea 2.0b: un cruce a 3,5e-4 y 1,3e-3 de los puntos más cercanos, más que `eps`, sin
+/// punto). Los que comparten un extremo no cuentan; un extremo que roza el otro segmento lo ve
+/// [`point_inside_segment`]. Barrido por `x`: solo se comparan segmentos cuyos intervalos en `x`
+/// se solapan.
+fn segments_cross(points: &[Pt], segments_points: &[[usize; 2]], tol: f64) -> bool {
+    let mut boxes: Vec<(f64, f64, usize)> = Vec::with_capacity(segments_points.len());
+    for (s, &[a, b]) in segments_points.iter().enumerate() {
+        let (Some(p), Some(q)) = (points.get(a), points.get(b)) else { return true };
+        boxes.push((p[0].min(q[0]), p[0].max(q[0]), s));
+    }
+    boxes.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let side = |p: Pt, q: Pt, r: Pt| dot(sub(r, p), perp(unit(sub(q, p))));
+    let strictly_apart = |x: f64, y: f64| x.abs() > tol && y.abs() > tol && (x > 0.0) != (y > 0.0);
+    boxes.iter().enumerate().any(|(k, &(_, hi, s))| {
+        let [a, b] = segments_points[s];
+        let (p, q) = (points[a], points[b]);
+        boxes[k + 1..].iter().take_while(|&&(lo, _, _)| lo <= hi).any(|&(_, _, t)| {
+            let [c, d] = segments_points[t];
+            if a == c || a == d || b == c || b == d {
+                return false;
+            }
+            let (r, w) = (points[c], points[d]);
+            strictly_apart(side(p, q, r), side(p, q, w))
+                && strictly_apart(side(r, w, p), side(r, w, q))
         })
     })
 }
@@ -282,7 +345,9 @@ impl PointsSegmentsBuilder {
                 let Some((v, _, se)) =
                     lines_eps_to_points_segments(&self.lines, eps).filter(|(v, sp, se)| {
                         covers_lines(&self.lines, v, sp, se, 2.0 * eps)
+                            && lines_collinear_on_segments(&self.lines, se, 2.0 * eps)
                             && !point_inside_segment(v, sp, eps * T_JUNCTION_FRACTION)
+                            && !segments_cross(v, sp, eps * T_JUNCTION_FRACTION)
                     })
                 else {
                     self.last = None;

@@ -1032,6 +1032,35 @@ mod tests {
         }
     }
 
+    /// Los cuatro casos mínimos del proptest de abanicos (tarea 2.0b), todos valle sobre el
+    /// polígono inscrito, en el giro en que fallaban: el resolvedor de capas salía con
+    /// restricciones imposibles (`MissingVariable`: `TacoTaco [2,3,3,4]`, `[0,1,1,2]` dos veces
+    /// y `TacoTortilla [1,2,3]`) porque el `eps` adaptativo aceptaba un grafo no fiel (líneas no
+    /// colineales en un mismo segmento cerca del vértice; dos segmentos que se cruzan sin punto).
+    /// Los grafos se fijan con líneas literales en `flat_layers_overlay_test`; aquí se pide que el
+    /// oráculo decida y dé el veredicto de la tira. Los pesos son los que encogió proptest.
+    #[test]
+    fn el_oraculo_de_capas_decide_en_los_abanicos_de_la_2_0b() {
+        for (pesos, giro) in [
+            (vec![5, 4, 3, 1, 1, 5], 2.5),
+            (vec![3, 1, 1, 3, 4, 4], 2.5),
+            (vec![2, 1, 1, 3, 2, 2, 4], 2.5),
+            (vec![1, 5, 1, 2, 1, 3], 0.37),
+        ] {
+            let sectores = sectores_de(&pesos);
+            let montes = vec![false; sectores.len() - 1];
+            let angulos: Vec<f64> = sectores.iter().map(|&u| u as f64 * UNIDAD).collect();
+            let lineal: Vec<f64> = sectores.iter().map(|&u| u as f64).collect();
+            let pliega = border_assignment_foldable(&angulos, 0, TOL);
+            assert_eq!(oraculo_pliega(&tira(&lineal, &montes)), pliega, "{sectores:?}");
+            assert_eq!(
+                oraculo_2d(&abanico(&sectores, &montes, giro)),
+                Some(pliega),
+                "{sectores:?} girado {giro}"
+            );
+        }
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(1024))]
 
@@ -1039,9 +1068,9 @@ mod tests {
         /// partida; el predicado coincide SIEMPRE con la tira equivalente (exacta) y con el
         /// resolvedor de capas 2D en los tres giros, con papel inscrito y con papel cuadrado,
         /// siempre que este decida (tarea 2.0: antes solo donde el veredicto era estable por
-        /// giro). El resolvedor puede no decidir si el abanico plegado tiene rasgos por debajo
-        /// de su `eps` (medido: 1 de 24 000 llamadas), pero nunca da OTRO veredicto ni
-        /// restricciones imposibles.
+        /// giro). El resolvedor podría no decidir si el abanico plegado tuviera rasgos por
+        /// debajo de su `eps` (tarea 2.0: 1 de 24 000 llamadas; tras la 2.0b, 0 de 360 000 y
+        /// ese caso decide), pero nunca da OTRO veredicto ni restricciones imposibles.
         #[test]
         fn borde_predicado_contra_oraculo_en_abanicos(
             pesos in proptest::collection::vec(1usize..6, 2..=7),
