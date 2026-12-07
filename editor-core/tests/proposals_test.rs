@@ -341,3 +341,169 @@ fn propuestas_atadas_al_hash() {
     assert_eq!(set.proposals().len(), 2);
     set.accept(&mut doc, 1).expect("sigue valiendo");
 }
+
+/// 8.6 — REGLA DE ORO: calcular (interpretar con el cálculo de asignación y proponer) SIN
+/// aceptar nada deja el documento BYTE A BYTE igual y la pila de deshacer no crece, aunque haya
+/// propuestas de los tres tipos pendientes y referencias grises sin promover.
+#[test]
+fn calcular_sin_aceptar_no_cambia_nada() {
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    use engine::assignment::job::{InterpretJob, InterpretOutcome, InterpretStatus};
+
+    // Gris sobre un hueco, otro hueco suelto y una recta con ruido.
+    let mut doc = rejilla_larga(5, 3.0, 0.04);
+    let quitar = |doc: &EditorDocument, a: P, b: P| {
+        doc.elements().iter().find(|e| e.kind.endpoints() == (a, b)).unwrap().id
+    };
+    let v1 = quitar(&doc, (1.0, 0.0), (1.0, 5.0));
+    doc.split_crease(
+        v1,
+        &[
+            ((1.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley),
+            ((1.0, 2.0), (1.0, 5.0), SegmentAssignment::Valley),
+        ],
+    )
+    .unwrap();
+    let v4 = quitar(&doc, (4.0, 0.0), (4.0, 5.0));
+    doc.split_crease(
+        v4,
+        &[
+            ((4.0, 0.0), (4.0, 1.0), SegmentAssignment::Valley),
+            ((4.0, 2.0), (4.0, 5.0), SegmentAssignment::Valley),
+        ],
+    )
+    .unwrap();
+    let g = gris(&mut doc, (4.0008, 1.0), (4.0, 1.999));
+    // Una línea de construcción del usuario (referencia NO gris): no es candidata.
+    doc.add_reference((0.0, 0.0), (5.0, 5.0)).unwrap();
+
+    let mut historial = Historial::new(&doc);
+    let antes = json(&doc);
+
+    let plan = assign_plan(&doc, Recalc::Normal).expect("planariza");
+    assert_eq!(plan.pending_references, vec![g], "el gris sin promover queda fuera");
+    let mut job = InterpretJob::new(&plan.cp, &plan.roles, plan.params()).unwrap();
+    let outcome = loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            break o;
+        }
+    };
+    assert!(!matches!(outcome, InterpretOutcome::Assigned { .. }), "{outcome:?}");
+    let set = propose(&doc, ProposalParams::default()).unwrap();
+    let tipos: Vec<&str> = set
+        .proposals()
+        .iter()
+        .map(|p| match p {
+            Proposal::Snap { .. } => "ajuste",
+            Proposal::PromoteReference { .. } => "promover",
+            Proposal::Completion { .. } => "completar",
+        })
+        .collect();
+    assert!(tipos.contains(&"ajuste") && tipos.contains(&"promover"), "{tipos:?}");
+    assert!(tipos.contains(&"completar"), "{tipos:?}");
+
+    assert_eq!(json(&doc), antes, "0 cambios: el documento byte a byte igual");
+    assert_eq!(doc, historial.0[0]);
+    assert!(!historial.push_if_changed(&doc), "la pila de deshacer no crece");
+    assert_eq!(historial.0.len(), 1);
+}
+
+fn interpretar(
+    plan: &editor_core::assign_plan::AssignPlan,
+) -> engine::assignment::job::InterpretOutcome {
+    use engine::assignment::job::{InterpretJob, InterpretStatus};
+    let mut job = InterpretJob::new(&plan.cp, &plan.roles, plan.params()).unwrap();
+    loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            return o;
+        }
+    }
+}
+
+/// Un «+» de dos rectas de borde a borde, las dos MONTE con el `info` dado: el vértice central
+/// tiene 4 montes (Maekawa roto).
+fn mas(info: StrokeInfo) -> EditorDocument {
+    let mut doc = EditorDocument::new(1.0, 4).unwrap();
+    for (a, b) in [((0.5, 0.0), (0.5, 1.0)), ((0.0, 0.5), (1.0, 0.5))] {
+        let id = doc.add_crease(a, b, SegmentAssignment::Mountain).unwrap().unwrap();
+        doc.set_stroke_info(id, info).unwrap();
+    }
+    doc
+}
+
+/// 8.7 — GARANTIZA: con montes y valles REALES del archivo (`MvReal`) que no pliegan, el cálculo
+/// NO se repite solo «desde cero» (`automatic_retry` falso) y se ofrece el botón explícito
+/// (`offer_ignore_file`); con el flag explícito (`Recalc::IgnoreFileAssignment`) se parte de cero
+/// (las `MvReal` pasan a libres), se resuelve y se aplica como UNA mutación con su Ctrl+Z.
+#[test]
+fn recalcular_ignorando_mvreal() {
+    use editor_core::assign_apply::apply_assignment;
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    use engine::assignment::job::InterpretOutcome;
+
+    let mut doc = mas(StrokeInfo::default());
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(!plan.automatic_retry, "con MvReal no se reintenta solo");
+    assert!(plan.offer_ignore_file, "se ofrece el botón");
+    let fijado = interpretar(&plan);
+    assert!(!matches!(fijado, InterpretOutcome::Assigned { .. }), "{fijado:?}");
+
+    let plan = assign_plan(&doc, Recalc::IgnoreFileAssignment).unwrap();
+    assert!(!plan.automatic_retry && !plan.offer_ignore_file, "ya es el «desde cero»");
+    assert!(plan.roles.iter().all(|r| *r != CreaseRole::MvReal), "{:?}", plan.roles);
+    let InterpretOutcome::Assigned { assigned, .. } = interpretar(&plan) else {
+        panic!("desde cero el «+» pliega");
+    };
+    let mut historial = Historial::new(&doc);
+    let antes = json(&doc);
+    let applied = apply_assignment(&mut doc, &plan.cp, &assigned.assignment);
+    assert!(applied.changed > 0);
+    assert!(historial.push_if_changed(&doc));
+    assert_eq!(historial.0.len(), 2, "UNA mutación");
+    assert!(doc.elements().iter().any(|e| e.info.computed), "lo cambiado queda calculado");
+    assert_eq!(json(&historial.undo()), antes, "un Ctrl+Z: idéntico");
+}
+
+/// 8.7 — GARANTIZA: sin trazos `MvReal` el reintento «desde cero» de `estado-plano` sigue
+/// siendo el de hoy (`automatic_retry`) y no hay botón; basta UN `MvReal` que pliegue para
+/// quitarlo; un corte (que no pliega) no cuenta. Y las referencias ya promovidas entran al
+/// cálculo (`promote_references`): sin ellas el patrón no pliega.
+#[test]
+fn sin_mvreal_reintento_de_estado_plano() {
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    use engine::assignment::job::InterpretOutcome;
+
+    let libre = StrokeInfo { role: CreaseRole::Free, fold: FoldState::Assigned, computed: false };
+    let doc = mas(libre);
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(plan.automatic_retry && !plan.offer_ignore_file);
+
+    // Estructural (bisagras y crestas): tampoco hay MvReal.
+    let mut doc =
+        mas(StrokeInfo { role: CreaseRole::Ridge, fold: FoldState::Unassigned, computed: false });
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(plan.automatic_retry && !plan.offer_ignore_file);
+    // Un corte con el `info` por defecto (rol `MvReal`) no pliega: no cuenta.
+    doc.add_crease((1.0, 0.25), (0.5, 0.25), SegmentAssignment::Cut).unwrap();
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(plan.automatic_retry && !plan.offer_ignore_file);
+    // Un `MvReal` «sin plegar» (sale `Flat`) tampoco pliega: no cuenta.
+    let quieto =
+        doc.add_crease((0.0, 1.0), (0.5, 0.5), SegmentAssignment::Valley).unwrap().unwrap();
+    doc.set_stroke_info(quieto, StrokeInfo { fold: FoldState::Unfolded, ..StrokeInfo::default() })
+        .unwrap();
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(plan.automatic_retry && !plan.offer_ignore_file);
+    // Un solo trazo `MvReal` que pliega: ya no hay reintento automático.
+    doc.add_crease((0.0, 0.0), (0.5, 0.5), SegmentAssignment::Valley).unwrap();
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(!plan.automatic_retry && plan.offer_ignore_file);
+
+    // Promovida, la referencia entra al cálculo y el plisado pliega.
+    let mut doc = plisado(4, &[HUECO]);
+    let g = gris(&mut doc, (1.0012, 2.0005), (1.999, 2.0));
+    promote_reference(&mut doc, g).unwrap();
+    let plan = assign_plan(&doc, Recalc::Normal).unwrap();
+    assert!(plan.promote_references && plan.pending_references.is_empty());
+    assert!(matches!(interpretar(&plan), InterpretOutcome::Assigned { .. }));
+}
