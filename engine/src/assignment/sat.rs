@@ -73,6 +73,10 @@ pub struct SatSolver {
     presupuesto: Arc<Presupuesto>,
     vars: Vec<batsat::Var>,
     buf: Vec<BLit>,
+    /// Asunciones de la ULTIMA llamada a `solve`, y si terminó en `Unsat`: base de
+    /// [`SatSolver::unsat_core`].
+    ultimas: Vec<Lit>,
+    ultima_unsat: bool,
 }
 
 impl Default for SatSolver {
@@ -96,6 +100,8 @@ impl SatSolver {
             presupuesto,
             vars: Vec::new(),
             buf: Vec::new(),
+            ultimas: Vec::new(),
+            ultima_unsat: false,
         }
     }
 
@@ -123,6 +129,9 @@ impl SatSolver {
         let asu: Vec<BLit> = asunciones.iter().map(|&l| a_batsat(l, &self.vars)).collect();
         let r = self.s.solve_limited(&asu);
         self.presupuesto.limite.store(u64::MAX, Ordering::Relaxed);
+        self.ultimas.clear();
+        self.ultimas.extend_from_slice(asunciones);
+        self.ultima_unsat = r == lbool::FALSE;
         if r == lbool::TRUE {
             SatResult::Sat
         } else if r == lbool::FALSE {
@@ -130,6 +139,20 @@ impl SatSolver {
         } else {
             SatResult::Undef
         }
+    }
+
+    /// Nucleo de la ultima llamada `Unsat`: las asunciones (tal cual se pasaron, en el orden
+    /// en que se pasaron) responsables de la contradiccion. Vacio si la ultima llamada no fue
+    /// `Unsat`, o si lo es ya sin asunciones (el solver es insatisfacible por si solo).
+    pub fn unsat_core(&self) -> Vec<Lit> {
+        if !self.ultima_unsat {
+            return Vec::new();
+        }
+        self.ultimas
+            .iter()
+            .copied()
+            .filter(|l| self.s.unsat_core_contains_var(self.vars[l.var]))
+            .collect()
     }
 
     /// Valor del literal en el ultimo modelo (tras `Sat`).
@@ -195,5 +218,46 @@ pub(crate) mod tests {
         for (v, esperado) in vs {
             assert_eq!(q.value(Lit::pos(v)), esperado);
         }
+    }
+
+    #[test]
+    fn sat_unsat_core_localiza_asunciones() {
+        // (!a v !b) y (!c v d): asumir a, b, c y e es Unsat y SOLO a y b son responsables.
+        let mut s = SatSolver::new();
+        let a = Lit::pos(s.new_var(false));
+        let b = Lit::pos(s.new_var(false));
+        let c = Lit::pos(s.new_var(false));
+        let d = Lit::pos(s.new_var(false));
+        let e = Lit::pos(s.new_var(false));
+        s.add_clause(&[!a, !b]);
+        s.add_clause(&[!c, d]);
+        assert_eq!(s.solve(&[c, e, a, b], None), SatResult::Unsat);
+        let mut nucleo = s.unsat_core();
+        nucleo.sort_by_key(|l| (l.var, l.negado));
+        assert_eq!(nucleo, vec![a, b]);
+
+        // Una asuncion NEGADA tambien se devuelve tal cual se paso: (!a v b), asumir a y !b.
+        let mut t = SatSolver::new();
+        let x = Lit::pos(t.new_var(false));
+        let y = Lit::pos(t.new_var(false));
+        let z = Lit::pos(t.new_var(false));
+        t.add_clause(&[!x, y]);
+        assert_eq!(t.solve(&[z, x, !y], None), SatResult::Unsat);
+        let mut nucleo = t.unsat_core();
+        nucleo.sort_by_key(|l| (l.var, l.negado));
+        assert_eq!(nucleo, vec![x, !y]);
+
+        // Una cadena: el nucleo incluye a TODAS las asunciones que la cierran.
+        let mut u = SatSolver::new();
+        let v: Vec<Lit> = (0..4).map(|_| Lit::pos(u.new_var(false))).collect();
+        for w in v.windows(2) {
+            u.add_clause(&[!w[0], w[1]]);
+        }
+        assert_eq!(u.solve(&[v[0], !v[3]], None), SatResult::Unsat);
+        assert_eq!(u.unsat_core().len(), 2);
+
+        // Tras un resultado que NO es Unsat no hay nucleo.
+        assert_eq!(u.solve(&[v[0]], None), SatResult::Sat);
+        assert!(u.unsat_core().is_empty());
     }
 }
