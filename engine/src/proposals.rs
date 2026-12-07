@@ -7,7 +7,17 @@
 //! La REJILLA entra como parámetro ([`Lattice`]): la infiere `editor-core` (con ruido,
 //! `infer_noisy_lattice`), y el motor no depende de `editor-core`.
 
+use crate::assignment::domain::{crease_domain, CreaseDomain, FoldDomain, MvDomain};
+use crate::assignment::encode::{
+    encode, encode_preferring, Activation, CountDescent, DescentStatus, Encoding,
+};
+use crate::assignment::job::{SatRun, SAT_CONFLICT_CAP, SAT_SLICE};
+use crate::assignment::role::CreaseRole;
+use crate::assignment::sat::{Lit, SatResult};
+use crate::assignment::table::{LocalTables, TableJob, TableParams, TableStatus};
 use crate::cp::{CreaseAssignment, CreaseId, CreasePattern, VertexId};
+use crate::planar::{planarize_with_border, Segment, SegmentAssignment};
+use std::collections::HashMap;
 
 type P = (f64, f64);
 
@@ -238,9 +248,568 @@ pub fn candidate_rays(
     out
 }
 
+/// Una propuesta. Ninguna se aplica aquí.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Proposal {
+    /// (c) Pasar a pliegue estas `Reference` (índices de pliegue de la entrada). El cálculo de
+    /// asignación NO las ve hasta que el usuario acepta (`InterpretParams::promote_references`).
+    PromoteReference { creases: Vec<CreaseId>, requires_snap: bool },
+    /// (b) Completación: tramos nuevos por direcciones de la rejilla (extremos ordenados, tramos
+    /// en orden). Con `requires_snap` se calcularon sobre la geometría AJUSTADA (virtual): solo
+    /// valen si se acepta el ajuste.
+    Completion { segments: Vec<((f64, f64), (f64, f64))>, requires_snap: bool },
+}
+
+/// Qué pasó con las completaciones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompletionStatus {
+    /// Las tablas locales (sobre la geometría de trabajo) ya se satisfacen a la vez: ni completar
+    /// ni promover arregla nada LOCAL. Si el global falla, lo dice `InterpretJob`.
+    NotNeeded,
+    /// El conjunto MÍNIMO en número de tramos, PROBADO (la cota siguiente es `Unsat`).
+    Minimal { tramos: usize },
+    /// Ni con todas las candidatas se cierran estos vértices (índices de la entrada): no hay
+    /// completación por la rejilla.
+    NotFound { vertices: Vec<VertexId> },
+    /// Tope de conflictos agotado antes de decidir: ni «mínimo» ni «no hay».
+    TooExpensive { explored: u64 },
+    /// El patrón no se pudo rehacer con las candidatas (borde no reconocible, planarizado).
+    Unavailable(String),
+}
+
+/// Resultado del job: las propuestas y qué pasó con las completaciones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProposalOutcome {
+    pub proposals: Vec<Proposal>,
+    pub completion: CompletionStatus,
+}
+
+/// Parámetros del job.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProposalParams {
+    /// Conflictos del SAT por unidad. Constante del job: el troceo de `step` no la cambia.
+    pub sat_slice: u64,
+    /// Conflictos de cada SAT (el local y el del mínimo); al agotarse, `TooExpensive`.
+    pub sat_conflict_cap: u64,
+    /// Caché de las tablas por huella.
+    pub tables: TableParams,
+}
+
+impl Default for ProposalParams {
+    fn default() -> Self {
+        ProposalParams {
+            sat_slice: SAT_SLICE,
+            sat_conflict_cap: SAT_CONFLICT_CAP,
+            tables: TableParams::default(),
+        }
+    }
+}
+
+/// Entrada mal formada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalError {
+    /// `roles` no va en paralelo a `cp.creases`.
+    LengthMismatch { creases: usize, roles: usize },
+}
+
+/// Fase en curso (para el progreso).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalPhase {
+    /// Tablas locales de lo dibujado.
+    Tables,
+    /// SAT local de lo dibujado, si ninguna tabla está vacía (su núcleo da los defectuosos).
+    LocalSat,
+    /// Rayos candidatos y patrón aumentado.
+    Candidates,
+    /// Tablas del patrón aumentado.
+    CandidateTables,
+    /// Descenso al mínimo.
+    Minimize,
+}
+
+/// Estado de [`ProposalJob::step`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProposalStatus {
+    Running { phase: ProposalPhase, done: u64, total: u64 },
+    Done(ProposalOutcome),
+}
+
+/// De dónde sale un pliegue del patrón aumentado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Origin {
+    Border,
+    /// Un tramo (o el pliegue entero) del pliegue `i` de la entrada.
+    Original(CreaseId),
+    /// Un tramo de la candidata `k`.
+    Candidate(usize),
+}
+
+/// El patrón de trabajo con las candidatas, planarizado, y el dominio de cada pliegue.
+struct Augmented {
+    cp: CreasePattern,
+    origin: Vec<Origin>,
+    domains: Vec<Option<CreaseDomain>>,
+    /// Pliegues con coste (un tramo cada uno), en orden de índice.
+    costs: Vec<CreaseId>,
+}
+
+enum State {
+    Tables(TableJob),
+    LocalSat(Box<SatRun>, Vec<Activation>),
+    Candidates(Vec<VertexId>),
+    CandidateTables(TableJob, Box<Augmented>, Vec<VertexId>),
+    Minimize(Box<CountDescent>, Box<Augmented>, Vec<Lit>, Vec<VertexId>),
+    Done(ProposalOutcome),
+}
+
+/// El borde del papel como polígono (esquinas, sin puntos alineados), recorriendo los pliegues
+/// `Border`. `None` si no forman UN solo ciclo simple.
+fn border_polygon(cp: &CreasePattern) -> Option<Vec<P>> {
+    let mut vecinos: HashMap<VertexId, Vec<VertexId>> = HashMap::new();
+    for c in cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border) {
+        vecinos.entry(c.v0).or_default().push(c.v1);
+        vecinos.entry(c.v1).or_default().push(c.v0);
+    }
+    if vecinos.len() < 3 || vecinos.values().any(|v| v.len() != 2) {
+        return None;
+    }
+    let inicio = *vecinos.keys().min()?;
+    let mut ciclo = vec![inicio];
+    let (mut previo, mut actual) = (inicio, vecinos[&inicio][0]);
+    while actual != inicio {
+        if ciclo.len() >= vecinos.len() {
+            return None;
+        }
+        ciclo.push(actual);
+        let n = &vecinos[&actual];
+        let siguiente = if n[0] == previo { n[1] } else { n[0] };
+        previo = actual;
+        actual = siguiente;
+    }
+    if ciclo.len() != vecinos.len() {
+        return None;
+    }
+    let tol = length_tolerance(cp);
+    let m = ciclo.len();
+    let esquinas: Vec<P> = (0..m)
+        .filter(|&k| {
+            let (a, b, c) =
+                (pos(cp, ciclo[(k + m - 1) % m]), pos(cp, ciclo[k]), pos(cp, ciclo[(k + 1) % m]));
+            let (u, w) = (sub(b, a), sub(c, b));
+            cross(u, w).abs() > tol * u.0.hypot(u.1).max(w.0.hypot(w.1))
+        })
+        .map(|k| pos(cp, ciclo[k]))
+        .collect();
+    (esquinas.len() >= 3).then_some(esquinas)
+}
+
+/// Los pliegues de `cp` (menos el borde) como trazos de `planar`, con su índice de origen.
+/// `as_fold(i)`: un `Flat` que entra como pliegue (valle de marcador: la estrella de las tablas
+/// solo ve pliegues M/V).
+fn crease_segments(
+    cp: &CreasePattern,
+    as_fold: &dyn Fn(CreaseId) -> bool,
+) -> Vec<(Segment, CreaseId)> {
+    cp.creases
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let assignment = match c.assignment {
+                CreaseAssignment::Border => return None,
+                CreaseAssignment::Mountain => SegmentAssignment::Mountain,
+                CreaseAssignment::Valley => SegmentAssignment::Valley,
+                CreaseAssignment::Flat if as_fold(i) => SegmentAssignment::Valley,
+                CreaseAssignment::Flat => SegmentAssignment::Unfolded,
+                CreaseAssignment::Cut => SegmentAssignment::Cut,
+            };
+            Some((Segment { p1: pos(cp, c.v0), p2: pos(cp, c.v1), assignment }, i))
+        })
+        .collect()
+}
+
+/// `p` está sobre el tramo `a`-`b` (con tolerancia).
+fn on_segment(a: P, b: P, p: P, tol: f64) -> bool {
+    let e = sub(b, a);
+    let largo = e.0.hypot(e.1);
+    let w = sub(p, a);
+    let t = (w.0 * e.0 + w.1 * e.1) / largo;
+    cross(e, w).abs() / largo <= tol && t >= -tol && t <= largo + tol
+}
+
+/// Una `Reference` de la entrada que puede promoverse (con marcador M/V o ya `Flat`).
+fn promotable(cp: &CreasePattern, roles: &[CreaseRole], i: CreaseId) -> bool {
+    roles[i] == CreaseRole::Reference
+        && matches!(
+            cp.creases[i].assignment,
+            CreaseAssignment::Mountain | CreaseAssignment::Valley | CreaseAssignment::Flat
+        )
+}
+
+/// El patrón de trabajo + las candidatas, planarizado por el MISMO camino que el editor; cada
+/// pliegue con su origen y su dominio: los de la entrada, el de su rol, salvo las `Reference`,
+/// que aquí entran PROMOVIDAS (solo para calcular la propuesta); las candidatas, «pliega o no» con
+/// M/V libre. Coste 1 por tramo: candidatas y referencias.
+fn augment(
+    work: &CreasePattern,
+    roles: &[CreaseRole],
+    candidates: &[Candidate],
+) -> Result<Augmented, String> {
+    let borde = border_polygon(work).ok_or("el borde del papel no es un ciclo simple")?;
+    let originales = crease_segments(work, &|i| promotable(work, roles, i));
+    let mut segs: Vec<Segment> = originales.iter().map(|(s, _)| *s).collect();
+    let mut fuentes: Vec<(P, P, Origin)> =
+        originales.iter().map(|(s, i)| (s.p1, s.p2, Origin::Original(*i))).collect();
+    for (k, c) in candidates.iter().enumerate() {
+        segs.push(Segment::valley(c.a, c.b));
+        fuentes.push((c.a, c.b, Origin::Candidate(k)));
+    }
+    let cp = planarize_with_border(&borde, &segs).map_err(|e| e.to_string())?;
+    let tol = 10.0 * length_tolerance(&cp);
+    let mut origin = Vec::with_capacity(cp.creases.len());
+    for c in &cp.creases {
+        if c.assignment == CreaseAssignment::Border {
+            origin.push(Origin::Border);
+            continue;
+        }
+        let (p, q) = (pos(&cp, c.v0), pos(&cp, c.v1));
+        let o = fuentes
+            .iter()
+            .find(|(a, b, _)| on_segment(*a, *b, p, tol) && on_segment(*a, *b, q, tol))
+            .map(|f| f.2)
+            .ok_or("un tramo del patrón aumentado no tiene origen")?;
+        origin.push(o);
+    }
+    let candidata = CreaseDomain { fold: FoldDomain::Optional, mv: MvDomain::Free };
+    let domains: Vec<Option<CreaseDomain>> = origin
+        .iter()
+        .zip(&cp.creases)
+        .map(|(o, c)| match *o {
+            Origin::Border => None,
+            Origin::Candidate(_) => Some(candidata),
+            Origin::Original(i) if promotable(work, roles, i) => crease_domain(roles[i], true),
+            Origin::Original(i) => {
+                c.assignment.is_fold().then(|| crease_domain(roles[i], false)).flatten()
+            }
+        })
+        .collect();
+    let costs = (0..cp.creases.len())
+        .filter(|&i| match origin[i] {
+            Origin::Candidate(_) => true,
+            Origin::Original(o) => promotable(work, roles, o),
+            Origin::Border => false,
+        })
+        .collect();
+    Ok(Augmented { cp, origin, domains, costs })
+}
+
+/// Componentes conexas (por vértices compartidos) de los pliegues `ids` de `cp`, cada una en el
+/// orden de `ids`.
+fn components(cp: &CreasePattern, ids: &[CreaseId]) -> Vec<Vec<CreaseId>> {
+    fn raiz(p: &mut [usize], mut x: usize) -> usize {
+        while p[x] != x {
+            p[x] = p[p[x]];
+            x = p[x];
+        }
+        x
+    }
+    let mut padre: Vec<usize> = (0..ids.len()).collect();
+    for i in 0..ids.len() {
+        for j in i + 1..ids.len() {
+            let (a, b) = (&cp.creases[ids[i]], &cp.creases[ids[j]]);
+            if a.v0 == b.v0 || a.v0 == b.v1 || a.v1 == b.v0 || a.v1 == b.v1 {
+                let (ri, rj) = (raiz(&mut padre, i), raiz(&mut padre, j));
+                padre[ri.max(rj)] = ri.min(rj);
+            }
+        }
+    }
+    let mut grupos: Vec<Vec<CreaseId>> = Vec::new();
+    let mut de_raiz: HashMap<usize, usize> = HashMap::new();
+    for (i, &id) in ids.iter().enumerate() {
+        let r = raiz(&mut padre, i);
+        let g = *de_raiz.entry(r).or_insert_with(|| {
+            grupos.push(Vec::new());
+            grupos.len() - 1
+        });
+        grupos[g].push(id);
+    }
+    grupos
+}
+
+/// Tramo con los extremos en orden.
+fn ordered(a: P, b: P) -> (P, P) {
+    if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// El cálculo de propuestas como máquina de estados (D6/D7), con el patrón de `InterpretJob`:
+/// `step(n)` hace `n` unidades y el resultado NO depende del troceo.
+///
+/// Unidades: un vértice de las tablas de lo dibujado; una rebanada del SAT local (solo si
+/// ninguna tabla está vacía: su núcleo da los vértices defectuosos); los rayos y el patrón
+/// aumentado (una, con un planarizado); un vértice de las tablas del aumentado; una llamada del
+/// descenso al mínimo ([`CountDescent`]).
+///
+/// Tope declarado: `sat_conflict_cap` en cada SAT; agotado ⇒ `TooExpensive`, NUNCA un
+/// `NotFound` ni un mínimo falso.
+pub struct ProposalJob {
+    roles: Vec<CreaseRole>,
+    lattice: Option<Lattice>,
+    params: ProposalParams,
+    /// Dominios de lo dibujado (las `Reference` sin promover, fuera: como en `InterpretJob`).
+    domains: Vec<Option<CreaseDomain>>,
+    /// La geometría de trabajo (una copia: la entrada no se toca).
+    work: CreasePattern,
+    state: State,
+}
+
+impl ProposalJob {
+    /// `roles` va en paralelo a `cp.creases`. `lattice`: la rejilla detectada (`None` = sin
+    /// rejilla: no hay direcciones por las que completar).
+    pub fn new(
+        cp: &CreasePattern,
+        roles: &[CreaseRole],
+        lattice: Option<Lattice>,
+        params: ProposalParams,
+    ) -> Result<ProposalJob, ProposalError> {
+        if roles.len() != cp.creases.len() {
+            return Err(ProposalError::LengthMismatch {
+                creases: cp.creases.len(),
+                roles: roles.len(),
+            });
+        }
+        let domains: Vec<Option<CreaseDomain>> = roles
+            .iter()
+            .zip(&cp.creases)
+            .map(|(&r, c)| c.assignment.is_fold().then(|| crease_domain(r, false)).flatten())
+            .collect();
+        let job = TableJob::new(cp, &domains, params.tables)
+            .expect("domains y cp.creases van en paralelo por construccion");
+        Ok(ProposalJob {
+            roles: roles.to_vec(),
+            lattice,
+            params,
+            domains,
+            work: cp.clone(),
+            state: State::Tables(job),
+        })
+    }
+
+    /// Hace hasta `max_units` unidades (mínimo 1) y dice cómo va.
+    pub fn step(&mut self, max_units: u64) -> ProposalStatus {
+        let mut budget = max_units.max(1);
+        while budget > 0 && !matches!(self.state, State::Done(_)) {
+            self.unit();
+            budget -= 1;
+        }
+        self.status()
+    }
+
+    fn status(&self) -> ProposalStatus {
+        let cap = self.params.sat_conflict_cap;
+        let (phase, done, total) = match &self.state {
+            State::Done(o) => return ProposalStatus::Done(o.clone()),
+            State::Tables(j) => (ProposalPhase::Tables, j.done(), self.work.vertices.len() as u64),
+            State::LocalSat(r, _) => (ProposalPhase::LocalSat, r.explored().min(cap), cap),
+            State::Candidates(_) => (ProposalPhase::Candidates, 0, 1),
+            State::CandidateTables(j, a, _) => {
+                (ProposalPhase::CandidateTables, j.done(), a.cp.vertices.len() as u64)
+            }
+            State::Minimize(d, ..) => (ProposalPhase::Minimize, d.explored().min(cap), cap),
+        };
+        ProposalStatus::Running { phase, done, total }
+    }
+
+    /// El veredicto.
+    fn done(&self, proposals: Vec<Proposal>, completion: CompletionStatus) -> State {
+        State::Done(ProposalOutcome { proposals, completion })
+    }
+
+    /// UNA unidad de trabajo.
+    fn unit(&mut self) {
+        let state = std::mem::replace(
+            &mut self.state,
+            State::Done(ProposalOutcome {
+                proposals: Vec::new(),
+                completion: CompletionStatus::NotNeeded,
+            }),
+        );
+        self.state = match state {
+            State::Tables(mut job) => {
+                if job.step(1) != TableStatus::Done {
+                    State::Tables(job)
+                } else {
+                    let tables = job.into_tables().expect("TableStatus::Done implica tablas");
+                    self.after_tables(&tables)
+                }
+            }
+            State::LocalSat(mut run, activations) => match run.step() {
+                None => State::LocalSat(run, activations),
+                Some(SatResult::Sat) => self.done(Vec::new(), CompletionStatus::NotNeeded),
+                Some(SatResult::Undef) => self
+                    .done(Vec::new(), CompletionStatus::TooExpensive { explored: run.explored() }),
+                Some(SatResult::Unsat) => {
+                    let nucleo = run.solver.unsat_core();
+                    let defectuosos = activations
+                        .iter()
+                        .filter(|a| nucleo.contains(&a.lit))
+                        .map(|a| a.vertex)
+                        .collect();
+                    State::Candidates(defectuosos)
+                }
+            },
+            State::Candidates(defectuosos) => self.candidates(defectuosos),
+            State::CandidateTables(mut job, aug, defectuosos) => {
+                if job.step(1) != TableStatus::Done {
+                    State::CandidateTables(job, aug, defectuosos)
+                } else {
+                    let tables = job.into_tables().expect("TableStatus::Done implica tablas");
+                    self.start_minimize(&tables, aug, defectuosos)
+                }
+            }
+            State::Minimize(mut d, aug, folds, defectuosos) => match d.step() {
+                DescentStatus::Running => State::Minimize(d, aug, folds, defectuosos),
+                DescentStatus::Optimal { count } => self.minimal(&d, &aug, &folds, count),
+                DescentStatus::Infeasible => {
+                    self.done(Vec::new(), CompletionStatus::NotFound { vertices: defectuosos })
+                }
+                DescentStatus::TooExpensive { explored } => {
+                    self.done(Vec::new(), CompletionStatus::TooExpensive { explored })
+                }
+            },
+            done @ State::Done(_) => done,
+        };
+    }
+
+    /// Tras las tablas de lo dibujado: los vértices con tabla vacía son los defectuosos; si no
+    /// hay ninguno, decide el SAT local (con su núcleo, si es `Unsat`).
+    fn after_tables(&self, tables: &LocalTables) -> State {
+        let vacios: Vec<VertexId> = tables.not_flat().map(|(v, _)| v).collect();
+        if !vacios.is_empty() {
+            return State::Candidates(vacios);
+        }
+        let Encoding { solver, activations, .. } = encode(&self.work, &self.domains, tables)
+            .expect("domains y cp.creases van en paralelo por construccion");
+        let asunciones = activations.iter().map(|a| a.lit).collect();
+        let run =
+            SatRun::new(solver, asunciones, self.params.sat_slice, self.params.sat_conflict_cap);
+        State::LocalSat(Box::new(run), activations)
+    }
+
+    /// Rayos desde los defectuosos y el patrón aumentado.
+    fn candidates(&self, defectuosos: Vec<VertexId>) -> State {
+        let rayos =
+            self.lattice.map(|l| candidate_rays(&self.work, &defectuosos, &l)).unwrap_or_default();
+        let hay_referencias = (0..self.roles.len()).any(|i| promotable(&self.work, &self.roles, i));
+        if rayos.is_empty() && !hay_referencias {
+            return self.done(Vec::new(), CompletionStatus::NotFound { vertices: defectuosos });
+        }
+        match augment(&self.work, &self.roles, &rayos) {
+            Err(e) => self.done(Vec::new(), CompletionStatus::Unavailable(e)),
+            Ok(aug) => {
+                let job = TableJob::new(&aug.cp, &aug.domains, self.params.tables)
+                    .expect("domains y cp.creases van en paralelo por construccion");
+                State::CandidateTables(job, Box::new(aug), defectuosos)
+            }
+        }
+    }
+
+    /// Codifica el aumentado (lo que tiene coste prueba primero «sin plegar») y arranca el
+    /// descenso. Un vértice con la tabla vacía en el aumentado no lo arregla ninguna elección.
+    fn start_minimize(
+        &self,
+        tables: &LocalTables,
+        aug: Box<Augmented>,
+        defectuosos: Vec<VertexId>,
+    ) -> State {
+        if tables.not_flat().next().is_some() {
+            return self.done(Vec::new(), CompletionStatus::NotFound { vertices: defectuosos });
+        }
+        let mut primero_sin_plegar = vec![false; aug.cp.creases.len()];
+        for &c in &aug.costs {
+            primero_sin_plegar[c] = true;
+        }
+        let Encoding { solver, creases, activations, .. } =
+            encode_preferring(&aug.cp, &aug.domains, tables, &primero_sin_plegar)
+                .expect("domains y cp.creases van en paralelo por construccion");
+        let folds: Vec<Lit> = aug
+            .costs
+            .iter()
+            .map(|&c| creases[c].expect("un pliegue con coste participa").fold)
+            .collect();
+        let asunciones = activations.iter().map(|a| a.lit).collect();
+        let d = CountDescent::new(
+            solver,
+            asunciones,
+            folds.clone(),
+            self.params.sat_slice,
+            self.params.sat_conflict_cap,
+        );
+        State::Minimize(Box::new(d), aug, folds, defectuosos)
+    }
+
+    /// Las propuestas del mínimo: cada grupo CONEXO de referencias elegidas es una promoción, y
+    /// cada grupo CONEXO de tramos candidatos elegidos, una completación (aceptar medio grupo
+    /// dejaría un vértice impar). Orden: promociones, luego completaciones.
+    fn minimal(&self, d: &CountDescent, aug: &Augmented, folds: &[Lit], count: usize) -> State {
+        if count == 0 {
+            return self.done(Vec::new(), CompletionStatus::NotNeeded);
+        }
+        let elegidos: Vec<CreaseId> = aug
+            .costs
+            .iter()
+            .zip(folds)
+            .filter(|(_, &f)| d.best_value(f))
+            .map(|(&c, _)| c)
+            .collect();
+        let (refs, nuevos): (Vec<CreaseId>, Vec<CreaseId>) =
+            elegidos.into_iter().partition(|&c| matches!(aug.origin[c], Origin::Original(_)));
+        let mut out = Vec::new();
+        for grupo in components(&aug.cp, &refs) {
+            let mut creases: Vec<CreaseId> = grupo
+                .iter()
+                .filter_map(|&c| match aug.origin[c] {
+                    Origin::Original(i) => Some(i),
+                    _ => None,
+                })
+                .collect();
+            creases.sort_unstable();
+            creases.dedup();
+            out.push(Proposal::PromoteReference { creases, requires_snap: false });
+        }
+        out.sort_by_key(|p| match p {
+            Proposal::PromoteReference { creases, .. } => creases.first().copied(),
+            _ => None,
+        });
+        let mut completaciones: Vec<(Vec<(P, P)>, Proposal)> = components(&aug.cp, &nuevos)
+            .into_iter()
+            .map(|grupo| {
+                let mut segments: Vec<(P, P)> = grupo
+                    .iter()
+                    .map(|&c| {
+                        let c = &aug.cp.creases[c];
+                        ordered(pos(&aug.cp, c.v0), pos(&aug.cp, c.v1))
+                    })
+                    .collect();
+                segments.sort_by(|x, y| x.partial_cmp(y).expect("coordenadas finitas"));
+                (segments.clone(), Proposal::Completion { segments, requires_snap: false })
+            })
+            .collect();
+        completaciones.sort_by(|x, y| x.0.partial_cmp(&y.0).expect("coordenadas finitas"));
+        out.extend(completaciones.into_iter().map(|(_, p)| p));
+        self.done(out, CompletionStatus::Minimal { tramos: count })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assignment::job::{
+        InterpretJob, InterpretOutcome, InterpretParams, InterpretStatus,
+    };
+    use crate::assignment::role::CreaseRole;
     use crate::cp::CreasePattern;
     use crate::planar::{planarize, Segment};
 
@@ -356,5 +925,205 @@ mod tests {
             let largo = dx.abs().max(dy.abs());
             assert!((largo - 1.0).abs() < 1e-9, "en este plisado todo rayo mide una celda: {x:?}");
         }
+    }
+
+    fn ortogonal() -> Lattice {
+        Lattice { origin: (0.0, 0.0), cell: (1.0, 1.0), diagonals: false }
+    }
+
+    fn con_diagonales() -> Lattice {
+        Lattice { diagonals: true, ..ortogonal() }
+    }
+
+    /// Rol `rol` en los pliegues M/V y `Border` en el resto.
+    fn roles_de(cp: &CreasePattern, rol: CreaseRole) -> Vec<CreaseRole> {
+        cp.creases
+            .iter()
+            .map(|c| if c.assignment.is_fold() { rol } else { CreaseRole::Border })
+            .collect()
+    }
+
+    /// Índice del pliegue entre `a` y `b`.
+    fn pliegue(cp: &CreasePattern, a: P, b: P) -> usize {
+        let (va, vb) = (v(cp, a), v(cp, b));
+        cp.creases
+            .iter()
+            .position(|c| (c.v0 == va && c.v1 == vb) || (c.v0 == vb && c.v1 == va))
+            .unwrap_or_else(|| panic!("no hay pliegue {a:?}-{b:?}"))
+    }
+
+    fn correr_con(
+        cp: &CreasePattern,
+        roles: &[CreaseRole],
+        lattice: Option<Lattice>,
+        params: ProposalParams,
+        por_paso: u64,
+    ) -> ProposalOutcome {
+        let mut job = ProposalJob::new(cp, roles, lattice, params).expect("job");
+        for _ in 0..1_000_000 {
+            if let ProposalStatus::Done(o) = job.step(por_paso) {
+                return o;
+            }
+        }
+        panic!("no termina");
+    }
+
+    /// El veredicto con `step(1)` y con `step(∞)`: tienen que ser el MISMO.
+    fn correr(
+        cp: &CreasePattern,
+        roles: &[CreaseRole],
+        lattice: Option<Lattice>,
+    ) -> ProposalOutcome {
+        let params = ProposalParams::default();
+        let a = correr_con(cp, roles, lattice, params, 1);
+        let b = correr_con(cp, roles, lattice, params, u64::MAX);
+        assert_eq!(a, b, "el troceo cambió el resultado");
+        a
+    }
+
+    /// Huella de la geometría (la regla de oro: la entrada no cambia).
+    fn huella(cp: &CreasePattern) -> String {
+        serde_json::to_string(cp).expect("serializa")
+    }
+
+    /// Las completaciones del veredicto, con su `requires_snap`.
+    fn completaciones(o: &ProposalOutcome) -> Vec<(Vec<(P, P)>, bool)> {
+        o.proposals
+            .iter()
+            .filter_map(|p| match p {
+                Proposal::Completion { segments, requires_snap } => {
+                    Some((segments.clone(), *requires_snap))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Mismas completaciones (las coordenadas salen de `planar`: iguales salvo ULPs).
+    fn mismas(a: &[(Vec<(P, P)>, bool)], b: &[(Vec<(P, P)>, bool)]) -> bool {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|((sa, ra), (sb, rb))| {
+                ra == rb
+                    && sa.len() == sb.len()
+                    && sa.iter().zip(sb).all(|(x, y)| cerca(x.0, y.0) && cerca(x.1, y.1))
+            })
+    }
+
+    #[test]
+    fn completacion_minima_propone_ese_pliegue() {
+        // Quitar UN tramo de un plisado cruzado deja sus dos extremos impares; la completación
+        // mínima (1 tramo) es ESE tramo, con o sin diagonales en la rejilla (con diagonales hay
+        // más candidatas, y ninguna de un solo tramo cierra los dos).
+        for (quitado, rejilla) in [
+            (((1.0, 2.0), (2.0, 2.0)), ortogonal()),
+            (((1.0, 2.0), (2.0, 2.0)), con_diagonales()),
+            (((2.0, 1.0), (2.0, 2.0)), con_diagonales()),
+            (((3.0, 2.0), (3.0, 3.0)), con_diagonales()),
+        ] {
+            let cp = plisado(4, &[quitado]);
+            let antes = huella(&cp);
+            let roles = roles_de(&cp, CreaseRole::Ridge);
+            let o = correr(&cp, &roles, Some(rejilla));
+            assert_eq!(o.completion, CompletionStatus::Minimal { tramos: 1 }, "{quitado:?}");
+            assert_eq!(o.proposals.len(), 1, "{o:?}");
+            assert!(mismas(&completaciones(&o), &[(vec![quitado], false)]), "{quitado:?}: {o:?}");
+            assert_eq!(huella(&cp), antes, "la entrada no cambia");
+        }
+        // Dos tramos que faltan, lejos uno del otro: DOS propuestas (aceptables por separado),
+        // y el mínimo cuenta los dos.
+        let quitados = [((1.0, 2.0), (2.0, 2.0)), ((3.0, 3.0), (3.0, 4.0))];
+        let cp = plisado(5, &quitados);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(con_diagonales()));
+        assert_eq!(o.completion, CompletionStatus::Minimal { tramos: 2 });
+        assert_eq!(o.proposals.len(), 2, "{o:?}");
+        let esperadas: Vec<(Vec<(P, P)>, bool)> =
+            quitados.iter().map(|&q| (vec![q], false)).collect();
+        assert!(mismas(&completaciones(&o), &esperadas), "{o:?}");
+        // Dos tramos SEGUIDOS que faltan: (2,2) queda par y los extremos, impares. El mínimo son
+        // los dos tramos, y van en UNA propuesta (aceptar medio dejaría (2,2) impar).
+        let seguidos = [((1.0, 2.0), (2.0, 2.0)), ((2.0, 2.0), (3.0, 2.0))];
+        let cp = plisado(4, &seguidos);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert_eq!(o.completion, CompletionStatus::Minimal { tramos: 2 });
+        assert!(mismas(&completaciones(&o), &[(seguidos.to_vec(), false)]), "{o:?}");
+        // Sin rejilla no hay candidatas: no se inventa ninguna dirección.
+        let cp = plisado(4, &[((1.0, 2.0), (2.0, 2.0))]);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, None);
+        assert!(o.proposals.is_empty());
+        assert!(matches!(o.completion, CompletionStatus::NotFound { .. }), "{:?}", o.completion);
+    }
+
+    #[test]
+    fn promover_referencia_solo_en_propuesta() {
+        // El tramo (1,2)-(2,2) del plisado está, pero es una REFERENCIA (gris): sin promover no
+        // participa, así que el cálculo de asignación ve dos impares.
+        let rejilla = Some(con_diagonales());
+        for como_flat in [false, true] {
+            let mut cp = plisado(4, &[]);
+            let gris = pliegue(&cp, (1.0, 2.0), (2.0, 2.0));
+            if como_flat {
+                // El caso `.cp` código 4: la referencia llega ya sin M/V.
+                cp.creases[gris].assignment = CreaseAssignment::Flat;
+            }
+            let mut roles = roles_de(&cp, CreaseRole::Ridge);
+            roles[gris] = CreaseRole::Reference;
+            let antes = huella(&cp);
+            // Para la PROPUESTA entra como candidata (y sale más barata que cualquier rayo nuevo,
+            // que además no puede ir por donde ella ya está).
+            let o = correr(&cp, &roles, rejilla);
+            assert_eq!(o.completion, CompletionStatus::Minimal { tramos: 1 }, "flat {como_flat}");
+            assert_eq!(
+                o.proposals,
+                vec![Proposal::PromoteReference { creases: vec![gris], requires_snap: false }],
+                "flat {como_flat}"
+            );
+            assert_eq!(huella(&cp), antes, "proponer no promueve nada");
+            // Y el cálculo de asignación la sigue dejando FUERA: los dos impares siguen ahí.
+            let mut job = InterpretJob::new(&cp, &roles, InterpretParams::default()).expect("job");
+            let veredicto = loop {
+                if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+                    break o;
+                }
+            };
+            match veredicto {
+                InterpretOutcome::NotFlat { vertices, .. } => {
+                    let mut vs: Vec<usize> = vertices.iter().map(|x| x.vertex).collect();
+                    vs.sort_unstable();
+                    let mut esperados = vec![v(&cp, (1.0, 2.0)), v(&cp, (2.0, 2.0))];
+                    esperados.sort_unstable();
+                    assert_eq!(vs, esperados, "flat {como_flat}");
+                }
+                otro => panic!("la referencia sin promover no participa: {otro:?}"),
+            }
+            assert_eq!(job.pending_references(), vec![gris]);
+        }
+        // Una referencia que NO hace falta no se propone: el patrón ya cierra sin ella.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 4.0)),
+                Segment::valley((0.0, 2.0), (4.0, 2.0)),
+                Segment {
+                    p1: (0.0, 0.0),
+                    p2: (2.0, 2.0),
+                    assignment: crate::planar::SegmentAssignment::Unfolded,
+                },
+            ],
+        )
+        .expect("planariza");
+        let mut roles = roles_de(&cp, CreaseRole::Ridge);
+        for (i, c) in cp.creases.iter().enumerate() {
+            if c.assignment == CreaseAssignment::Flat {
+                roles[i] = CreaseRole::Reference;
+            }
+        }
+        let o = correr(&cp, &roles, rejilla);
+        assert_eq!(
+            o,
+            ProposalOutcome { proposals: Vec::new(), completion: CompletionStatus::NotNeeded }
+        );
     }
 }

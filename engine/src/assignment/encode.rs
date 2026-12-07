@@ -68,6 +68,19 @@ pub fn encode(
     domains: &[Option<CreaseDomain>],
     tables: &LocalTables,
 ) -> Result<Encoding, EncodeError> {
+    encode_preferring(cp, domains, tables, &[])
+}
+
+/// Como [`encode`], pero los pliegues `i` con `unfolded_first[i]` prueban PRIMERO «sin plegar»
+/// (polaridad inicial; no cambia qué es satisfacible). Lo usan las propuestas: un pliegue con
+/// coste arranca sin usarse, y el primer modelo da un UB pequeño. Índices fuera de la lista:
+/// «plegado» primero, como en [`encode`].
+pub fn encode_preferring(
+    cp: &CreasePattern,
+    domains: &[Option<CreaseDomain>],
+    tables: &LocalTables,
+    unfolded_first: &[bool],
+) -> Result<Encoding, EncodeError> {
     if domains.len() != cp.creases.len() {
         return Err(EncodeError::LengthMismatch {
             creases: cp.creases.len(),
@@ -84,7 +97,7 @@ pub fn encode(
             continue;
         };
         let dibujada_monte = cp.creases[i].assignment == CreaseAssignment::Mountain;
-        let fold = Lit::pos(solver.new_var(true));
+        let fold = Lit::pos(solver.new_var(!unfolded_first.get(i).copied().unwrap_or(false)));
         if d.fold == FoldDomain::Always {
             solver.add_clause(&[fold]);
         }
