@@ -471,7 +471,7 @@ fn reduce(kind: VertexKind, sectors: &[f64], tuple: LocalTuple) -> (Vec<f64>, u3
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::assignment::domain::{crease_domain, CreaseDomain};
     use crate::assignment::role::CreaseRole;
@@ -488,7 +488,7 @@ mod tests {
 
     /// Vértice interior 0 en el origen con un pliegue (valle dibujado) por cada sector: el
     /// pliegue `k` sale con el ángulo acumulado de `sectores[..k]`. El anillo exterior es borde.
-    fn vertice_interior(sectores: &[f64]) -> CreasePattern {
+    pub(crate) fn vertice_interior(sectores: &[f64]) -> CreasePattern {
         let mut vertices = vec![Vertex { position: Point2::new(0.0, 0.0), is_boundary: false }];
         let mut creases = Vec::new();
         let mut a: f64 = 0.0;
@@ -505,18 +505,18 @@ mod tests {
     }
 
     /// Dominios con el mismo rol para todos los pliegues; los bordes, fuera.
-    fn dominios(cp: &CreasePattern, rol: CreaseRole) -> Vec<Option<CreaseDomain>> {
+    pub(crate) fn dominios(cp: &CreasePattern, rol: CreaseRole) -> Vec<Option<CreaseDomain>> {
         cp.creases
             .iter()
             .map(|c| if c.assignment.is_fold() { crease_domain(rol, false) } else { None })
             .collect()
     }
 
-    fn del_vertice(t: &LocalTables, v: usize) -> &VertexTable {
+    pub(crate) fn del_vertice(t: &LocalTables, v: usize) -> &VertexTable {
         t.vertices.iter().find(|x| x.vertex == v).expect("vertice con tabla")
     }
 
-    fn permitida(vt: &VertexTable, folded: u32, mountain: u32) -> bool {
+    pub(crate) fn permitida(vt: &VertexTable, folded: u32, mountain: u32) -> bool {
         match &vt.verdict {
             LocalVerdict::Table(t) => t.contains(&LocalTuple { folded, mountain }),
             LocalVerdict::Empty(_) => false,

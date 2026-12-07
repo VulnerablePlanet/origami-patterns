@@ -3,9 +3,11 @@
 //! - [`role`]: el rol de cada trazo (qué es en el dibujo del autor).
 //! - [`domain`]: rol → dominio (si pliega y con qué M/V); decide si hay modo estructural.
 //! - [`table`]: tablas locales por vértice (interior y de borde), troceables y con caché.
+//! - [`encode`]: la codificación SAT de las tablas (selector por tupla, `P` única, activaciones).
 //! - [`sat`]: envoltorio del solver SAT (BatSat).
 
 pub mod domain;
+pub mod encode;
 pub mod role;
 pub mod sat;
 pub mod table;
