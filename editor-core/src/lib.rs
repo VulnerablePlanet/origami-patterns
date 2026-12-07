@@ -39,6 +39,7 @@ pub mod generators;
 pub mod grid_inference;
 pub mod import;
 pub mod paper_cut;
+pub mod proposals;
 pub mod selection;
 pub mod snapping;
 pub mod stage;

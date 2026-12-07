@@ -1088,6 +1088,46 @@ impl EditorDocument {
         }
     }
 
+    /// Fija el `info` de una REFERENCIA por ID (el gris de un archivo lleva rol `Reference`: es lo
+    /// que la hace candidata a pliegue). Sobre una crease, `NotFound` (para eso,
+    /// [`Self::set_stroke_info`]); `LayerLocked` si su capa no es editable.
+    pub fn set_reference_info(
+        &mut self,
+        id: ElementId,
+        info: StrokeInfo,
+    ) -> Result<(), DocumentError> {
+        let e = self.element(id).copied().ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        match self.elements.iter_mut().find(|el| el.id == id) {
+            Some(el @ Element { kind: ElementKind::Reference { .. }, .. }) => {
+                el.info = info;
+                Ok(())
+            }
+            _ => Err(DocumentError::NotFound),
+        }
+    }
+
+    /// Cambia EN SU SITIO (mismo ID, capa, grupo y posición en la lista) el tipo y el `info` de un
+    /// elemento: la promoción de una referencia a pliegue. Sin comprobar capas: el llamador ya lo
+    /// hizo (o trabaja sobre una copia virtual). `false` si el ID no existe.
+    pub(crate) fn replace_element(
+        &mut self,
+        id: ElementId,
+        kind: ElementKind,
+        info: StrokeInfo,
+    ) -> bool {
+        match self.elements.iter_mut().find(|el| el.id == id) {
+            Some(el) => {
+                el.kind = kind;
+                el.info = info;
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Fija el `info` de un elemento recién IMPORTADO, crease o referencia (el gris del archivo es
     /// una referencia con rol `Reference`). Solo para el importador: no mira capas (la capa del
     /// import es nueva) y no es una edición del usuario.
