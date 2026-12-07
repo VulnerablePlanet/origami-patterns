@@ -336,13 +336,35 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         let mut start_point: Option<(f64, f64)> = None;
         let mut pending: Vec<((f64, f64), (f64, f64))> = Vec::new();
         let mut curva_en_el_trazo = false;
+        // CONTENIDO MARCADO: una pila con un `bool` por secuencia abierta (`BMC`/`BDC` … `EMC`),
+        // cierto si esta dentro de la LEYENDA de nuestro propio export ([`crate::pdf::LEGEND_TAG`]).
+        // Sus muestras de trazo no son pliegues. Solo cuenta esa etiqueta: el contenido marcado de
+        // un PDF ajeno se lee igual que siempre.
+        let mut marcado: Vec<bool> = Vec::new();
+        let mut previo: Option<String> = None;
 
         for t in tokens {
             match t {
                 Token::Num(n) => nums.push(n),
                 Token::Array(vacio) => array_vacio = Some(vacio),
                 Token::Op(op) => {
+                    let en_leyenda = marcado.last() == Some(&true);
                     match op.as_str() {
+                        "BMC" | "BDC" => {
+                            let propia = op == "BMC"
+                                && previo.as_deref().and_then(|p| p.strip_prefix('/'))
+                                    == Some(crate::pdf::LEGEND_TAG);
+                            marcado.push(en_leyenda || propia);
+                        }
+                        "EMC" => {
+                            marcado.pop();
+                        }
+                        "s" | "S" if en_leyenda => {
+                            pending.clear();
+                            curva_en_el_trazo = false;
+                            current = None;
+                            start_point = None;
+                        }
                         "q" => stack.push(st),
                         "Q" => {
                             if let Some(s) = stack.pop() {
@@ -464,6 +486,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                         nums.clear();
                         array_vacio = None;
                     }
+                    previo = Some(op);
                 }
             }
         }
@@ -2125,6 +2148,38 @@ endstream
             |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
         assert_eq!(cuenta(CreaseAssignment::Mountain), 1, "la montana vuelve como montana");
         assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el valle vuelve como valle");
+    }
+
+    /// 7.6: solo se descarta el contenido marcado con la etiqueta PROPIA de la leyenda del
+    /// export ([`crate::pdf::LEGEND_TAG`]), con lo que lleve anidado; lo que sigue a su `EMC` se
+    /// lee, y el contenido marcado de un PDF ajeno (`/Artifact`, `/OC … BDC`) se lee igual que
+    /// si no estuviera marcado.
+    #[test]
+    fn solo_la_leyenda_propia_se_descarta() {
+        use crate::pdf::LEGEND_TAG;
+        let cuadro = "0 0 0 RG [] 0 d\n0 0 m 100 0 l 100 100 l 0 100 l h S\n";
+        let rojo = |x: i32| format!("1 0 0 RG\n{x} 0 m {x} 100 l S\n");
+        let montanas = |c: &str| {
+            let out = parse_pdf(&fixtures::pdf_de(c)).expect("importa");
+            out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain).count()
+        };
+        // La leyenda en MEDIO: no aporta, y su `EMC` la cierra (lo de despues se lee).
+        let propia =
+            format!("{cuadro}{}/{LEGEND_TAG} BMC\n{}EMC\n{}", rojo(20), rojo(40), rojo(60));
+        assert_eq!(montanas(&propia), 2, "20 y 60; la 40 es de la leyenda");
+        // Lo anidado DENTRO de la leyenda tambien es leyenda.
+        let anidada = format!(
+            "{cuadro}/{LEGEND_TAG} BMC\n/Artifact BMC\n{}EMC\n{}EMC\n{}",
+            rojo(20),
+            rojo(40),
+            rojo(60)
+        );
+        assert_eq!(montanas(&anidada), 1, "solo la 60, fuera de la leyenda");
+        // Etiquetas AJENAS: se leen como si no estuvieran.
+        for envoltorio in ["/Artifact BMC", "/OC /MC0 BDC", "/Span << /ActualText (x) >> BDC"] {
+            let c = format!("{cuadro}{envoltorio}\n{}{}EMC\n", rojo(20), rojo(40));
+            assert_eq!(montanas(&c), 2, "{envoltorio}: contenido marcado ajeno");
+        }
     }
     // ---- Roles (lote 5) ------------------------------------------------------------------
 

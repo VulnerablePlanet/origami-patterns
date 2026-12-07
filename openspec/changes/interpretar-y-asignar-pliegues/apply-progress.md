@@ -960,3 +960,41 @@ Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat
 
 ### Siguiente
 Lote 8 (`editor-core`): aplicar roles al importar, `Flat`→`Unfolded`, rejilla con ruido, propuestas.
+
+## 7.6 — El PDF propio reimportado perdía la montaña y leía la leyenda (decisión del usuario 2026-12-07)
+
+Defecto ANTERIOR al cambio, destapado por la 7.4 (que lo fijaba con `("PDF", pdf, 2, 2)` y el comentario «es lo de siempre»). Se arregla antes del lote 8.
+
+### Causa MEDIDA (test temporal `zz_diag_tmp.rs`, ya borrado, sobre el documento de la 7.4 en el perfil por defecto, Impresión)
+- El content stream de `to_pdf` dibuja, tras el patrón, el pie con CUATRO muestras de 9 mm (montaña, valle, borde/corte, referencia) a `y = 59,5 pt`, por DEBAJO del papel (`y` de 191,3 a 701,6 pt), y el texto (que el import ya ignora).
+- `parse_pdf` devolvía: valle diagonal, valle de la leyenda, plano (la horizontal «sin plegar») y plano de la leyenda; notas `PrunedAnnotation { count: 2 }`, `BorderIgnored { count: 5 }`, `DashConvention`, `AuxiliaryAsReference { count: 2 }`.
+- Cadena: (1) la poda de anotaciones se come SOLO las dos muestras negras de la leyenda (montaña y borde de Impresión: extremos libres); (2) la muestra de VALLE sobrevive (no es borde) y estira la caja de pliegues por debajo del papel; (3) la regla «EL PAPEL TIENE QUE CONTENER AL PATRÓN» ve que el contorno ya no la envuelve y DESCARTA TODO EL NEGRO: los 4 lados del papel y la montaña del dibujo (en Impresión la montaña es negro continuo = clase borde, que la reclasificación `SolidBlackAsMountain` habría convertido en montaña si hubiera sobrevivido); (4) las muestras de valle y referencia entran como pliegues. En el perfil Color: (2, 2, 2) — la montaña roja de la leyenda también entraba.
+
+### Hipótesis refutadas (con su medida)
+- «La poda de anotaciones toma la montaña por anotación»: NO. La montaña del dibujo muere en el INTERIOR de los lados de arriba y abajo (`en_cruce`) y sobrevive a la poda; `PrunedAnnotation` = 2 = las dos muestras negras de la leyenda. La que la tira es `BorderIgnored` (5 = 4 lados + la montaña).
+- «La leyenda no se reconoce como anotación por su color/longitud»: solo en parte. La poda de anotaciones mira solo la clase BORDE (negro continuo); las muestras de color (valle, referencia y, en Color, montaña) no son borde y no hay regla que las pode. Ni debe haberla por posición: «fuera del contorno» es justo lo que la regla del logotipo de Lang trata ya, y cambiarla tocaría el import de PDF ajenos.
+
+### Arreglo elegido: (a) con marca puesta por el export, sin cambiar lo visible
+- `pdf.rs`: la leyenda va dentro de contenido marcado con etiqueta PROPIA, `/OrigamiPatternsLegend BMC … EMC` (`pub(crate) const LEGEND_TAG`). Un visor no la pinta: el PDF se VE igual. Los bytes cambian (+`/OrigamiPatternsLegend BMC\n` y `EMC\n`, 32 bytes, solo con leyenda): el md5 de cualquier PDF exportado con leyenda cambia. No hay ningún test con huella de bytes de PDF en el repo.
+- `pdf_import.rs`: pila de contenido marcado (`BMC`/`BDC` empujan, `EMC` saca); una secuencia es «leyenda» si es `BMC` con nuestra etiqueta o está anidada en una. Dentro de la leyenda, `S`/`s` descarta el trazo pendiente (ni pliegue ni auxiliar). El estado gráfico (color, `cm`, `q`/`Q`, guion) se sigue interpretando igual, para que lo que venga después no herede un estado roto.
+- Por qué no las otras: (b) «dibujar la leyenda de forma que el import la reconozca» sin marca exigía cambiar lo visible (p. ej. meterla en el papel o quitarle las muestras); (c) tocar la regla de poda o la del contorno cambiaba el import de PDF ajenos (el logotipo de Lang) y tocaba el criterio del dragón. Con la etiqueta propia, un PDF que no la lleva se lee BIT A BIT igual: el `dragon.pdf` no tiene ni un `BMC`/`BDC`/`EMC` (contado en sus 2 streams descomprimidos).
+
+### TDD (STRICT)
+- RED (antes del código): `export_unfolded_test::pdf_propio_reimporta_sin_perder_pliegues_ni_leer_la_leyenda` — Color daba (M, V, planos) = (2, 2, 2) frente a (1, 1, 1) del SVG; y `reimportar_unfolded_vuelve_referencia` corregido al caso `("PDF", pdf, 2, 1)` (el mismo que el SVG) fallaba con 2 planos; quitado el «es lo de siempre».
+- El test nuevo exige, en los perfiles Color e Impresión: mismas cuentas M/V/planos que el SVG a color; mismos pliegues (geometría relativa a la esquina del dibujo, redondeada a 1e-3) que el PDF SIN leyenda; el contorno sobrevive; ningún trazo por debajo del papel.
+- Hallazgo al escribirlo: el SVG de IMPRESIÓN reimportado da (0, 1, 1): `svg_import` lee el negro continuo como contorno y no tiene la reclasificación del PDF. Es otro defecto aparte, NO se toca aquí; la referencia del test es el SVG a color.
+- GREEN: `pdf.rs` + `pdf_import.rs` (arriba). Unidad añadida para que la pila sea observable: `pdf_import::tests::solo_la_leyenda_propia_se_descarta` (leyenda en medio: lo de después del `EMC` se lee; lo anidado dentro es leyenda; `/Artifact BMC`, `/OC /MC0 BDC` y `/Span << … >> BDC` se leen como si no estuvieran).
+- Mutantes (5, de uno en uno, restaurados con md5 `pdf.rs` 76d8cbe5…, `pdf_import.rs` c634a4ce…): M1 sin herencia (`push(propia)`) cazado; M2 `EMC` no saca cazado; M3 cualquier etiqueta `BMC` vale cazado; M4 la rama de la leyenda no descarta cazado (2 tests de integración); M5 el export no emite el `BMC` cazado (2 tests de integración). Ningún equivalente.
+
+### No regresión
+- `cargo test -p formats --profile ci`: 295 lib (294 + 1) + integración (export_unfolded 6/6, pattern_import 2/2, flat_* y project_exact sin cambios), 0 failed.
+- Mediciones `#[ignore]` con `ORIGAMI_FIXTURES=…\fixtures-lote5`: `import_dragon_roles_test` → 192 vértices / 419 pliegues + 2 grises, roles 75/68/168/108/2, diferencia máxima de coordenada 0e0 (IDÉNTICO al volcado previo); `dragon_interpretar_test` → 326 v / 723 p / 398 caras, NotFlat 115 vértices, sin cambios. `dragon_pdf_test` es una herramienta de volcado (pide `DRAGON_DUMP`, escribe fuera del repo): no es medición y no se ejecutó.
+- El tope del 20 %, la poda, el curado, la soldadura y el recorte del rabillo: sin tocar.
+
+### 7.6 Cierre — verificación (todo `--profile ci`, `-j 2`)
+- `cargo test -p formats`: 0 failed (arriba). `-p editor-core`: 190 passed (166 lib + 24 integración), 0 failed. `-p figure-protocol`: 83 passed, 0 failed. `-p client --lib file_io`: 65/0. `cargo check -p client --target wasm32-unknown-unknown --profile ci` verde.
+- `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings` limpios.
+
+### Riesgos
+- Los PDF exportados ANTES de este arreglo no llevan la marca: siguen reimportándose mal (la leyenda dentro, la montaña de Impresión fuera). Reconocerlos sin marca exigiría una heurística por posición o por la forma del pie, que tocaría PDF ajenos: no se hace.
+- Defecto aparte, sin tocar: el SVG de Impresión reimportado pierde la montaña (negro continuo = contorno en `svg_import`).

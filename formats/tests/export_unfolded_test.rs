@@ -139,10 +139,9 @@ fn reimportar_unfolded_vuelve_referencia() {
 
     // FOLD y `.cp` salen del CP planarizado (la horizontal son 3 tramos); SVG y PDF, del documento
     // (un trazo por elemento): (pliegues M/V, tramos planos) esperados en cada uno. El PDF trae
-    // ademas la leyenda de la pagina, cuyas muestras (un valle y un auxiliar) tambien se leen, y
-    // el import poda lo que su heuristica toma por anotacion (la montana): es lo de siempre.
+    // ademas la leyenda de la pagina, que el import NO lee como pliegues (7.6).
     let casos =
-        [("FOLD", fold, 6, 3), (".cp", dot_cp, 6, 3), ("SVG", svg, 2, 1), ("PDF", pdf, 2, 2)];
+        [("FOLD", fold, 6, 3), (".cp", dot_cp, 6, 3), ("SVG", svg, 2, 1), ("PDF", pdf, 2, 1)];
     for (nombre, bytes, esperados_mv, esperados_planos) in casos {
         let p = match REGISTRY.import(&bytes, None, Scope::Pattern) {
             Ok(ImportOutcome::Pattern(p)) => p,
@@ -182,6 +181,80 @@ fn reimportar_unfolded_vuelve_referencia() {
             esperados_planos,
             "{nombre}: la horizontal vuelve como referencia"
         );
+    }
+}
+
+/// 7.6: el PDF que exporta este proyecto, CON su leyenda, vuelve a entrar con TODOS los pliegues
+/// del dibujo y NINGUNO de la leyenda: las mismas cuentas M, V y planos que el SVG del mismo
+/// documento, la misma geometria que el PDF sin leyenda, y ningun pliegue fuera del papel. En los
+/// dos perfiles: en el de Impresion la montana es negro continuo, como el contorno.
+#[test]
+fn pdf_propio_reimporta_sin_perder_pliegues_ni_leer_la_leyenda() {
+    use formats::registry::{ImportOutcome, Scope, REGISTRY};
+    use formats::style::ExportProfile;
+
+    let importa = |nombre: &str, bytes: &[u8]| match REGISTRY.import(bytes, None, Scope::Pattern) {
+        Ok(ImportOutcome::Pattern(p)) => p.cp,
+        Ok(ImportOutcome::Project(_)) => panic!("{nombre}: era un patron"),
+        Err(e) => panic!("{nombre}: no reimporta: {e:?}"),
+    };
+    let cuentas = |cp: &engine::cp::CreasePattern| {
+        (
+            cuenta(cp, CreaseAssignment::Mountain),
+            cuenta(cp, CreaseAssignment::Valley),
+            cuenta(cp, CreaseAssignment::Flat),
+        )
+    };
+    // Los pliegues (no el contorno), como pares de extremos ordenados y redondeados, relativos a
+    // la esquina del dibujo: sin pie, la pagina centra el papel en otra altura.
+    let pliegues = |cp: &engine::cp::CreasePattern| {
+        let x0 = cp.vertices.iter().map(|v| v.position.x).fold(f64::INFINITY, f64::min);
+        let y0 = cp.vertices.iter().map(|v| v.position.y).fold(f64::INFINITY, f64::min);
+        let mut v: Vec<_> = cp
+            .creases
+            .iter()
+            .filter(|c| c.assignment != CreaseAssignment::Border)
+            .map(|c| {
+                let r = |i: usize| {
+                    let p = cp.vertices[i].position;
+                    (((p.x - x0) * 1e3).round() as i64, ((p.y - y0) * 1e3).round() as i64)
+                };
+                let (a, b) = (r(c.v0), r(c.v1));
+                (a.min(b), a.max(b), format!("{:?}", c.assignment))
+            })
+            .collect();
+        v.sort();
+        v
+    };
+
+    let (d, _) = documento(true);
+    // La referencia es el SVG a COLOR: el SVG de Impresion pierde la montana (negro continuo =
+    // contorno en `svg_import`, que no tiene la reclasificacion del PDF), otro defecto aparte.
+    let svg = importa("SVG", formats::svg::to_svg_with(&d, ExportProfile::Color).as_bytes());
+    assert_eq!(cuentas(&svg), (1, 1, 1), "el SVG es la referencia (M, V, planos)");
+    for perfil in [ExportProfile::Color, ExportProfile::Print] {
+        let con = formats::pdf::PdfOptions { profile: perfil, ..Default::default() };
+        let sin = formats::pdf::PdfOptions { legend: false, ..con };
+        let pdf = importa("PDF", &formats::pdf::to_pdf(&d, &con));
+        let pdf_sin = importa("PDF sin leyenda", &formats::pdf::to_pdf(&d, &sin));
+
+        assert_eq!(cuentas(&pdf), cuentas(&svg), "{perfil:?}: (M, V, planos) del PDF = SVG");
+        assert_eq!(pliegues(&pdf), pliegues(&pdf_sin), "{perfil:?}: la leyenda no aporta pliegues");
+
+        // Ningun pliegue fuera del contorno del papel: la leyenda va DEBAJO de el.
+        let bordes: Vec<_> =
+            pdf.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).collect();
+        assert!(!bordes.is_empty(), "{perfil:?}: el contorno del papel sobrevive");
+        let ys = |cs: &[&engine::cp::Crease]| {
+            cs.iter()
+                .flat_map(|c| [c.v0, c.v1])
+                .map(|i| pdf.vertices[i].position.y)
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), y| (lo.min(y), hi.max(y)))
+        };
+        let (papel_lo, _) = ys(&bordes);
+        let todos: Vec<_> = pdf.creases.iter().collect();
+        let (lo, _) = ys(&todos);
+        assert!(lo >= papel_lo - 1e-6, "{perfil:?}: hay trazos bajo el papel ({lo} < {papel_lo})");
     }
 }
 
