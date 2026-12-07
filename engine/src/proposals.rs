@@ -14,12 +14,21 @@ use crate::assignment::encode::{
 use crate::assignment::job::{SatRun, SAT_CONFLICT_CAP, SAT_SLICE};
 use crate::assignment::role::CreaseRole;
 use crate::assignment::sat::{Lit, SatResult};
-use crate::assignment::table::{LocalTables, TableJob, TableParams, TableStatus};
+use crate::assignment::table::{
+    LocalTables, TableJob, TableParams, TableStatus, LOCAL_ANGLE_TOLERANCE,
+};
 use crate::cp::{CreaseAssignment, CreaseId, CreasePattern, VertexId};
+use crate::flat_fold::kawasaki_residual;
 use crate::planar::{planarize_with_border, Segment, SegmentAssignment};
 use std::collections::HashMap;
 
 type P = (f64, f64);
+
+/// Movimiento máximo del ajuste a rejilla, en CELDAS (la menor de las dos). PROVISIONAL: es el punto
+/// ÚNICO de calibración del ajuste que nombra el diseño (D7); lo fija la 11.1
+/// (`calibrar_ajuste_a_rejilla`, PARADA C) con el corpus. 0,1 deja margen ×2 sobre lo medido en el
+/// dragón (0,05 celdas) y sigue siendo «≪ celda».
+pub const SNAP_MAX_MOVE_CELLS: f64 = 0.1;
 
 /// Rejilla detectada: los puntos `origin + (i·cell.0, j·cell.1)` y las direcciones de sus rectas
 /// (horizontal, vertical y, con `diagonals`, las dos diagonales de la celda).
@@ -31,6 +40,13 @@ pub struct Lattice {
 }
 
 impl Lattice {
+    /// El punto de la rejilla más cercano a `p`.
+    fn nearest(&self, p: P) -> P {
+        let (ox, oy) = self.origin;
+        let (cx, cy) = self.cell;
+        (ox + ((p.0 - ox) / cx).round() * cx, oy + ((p.1 - oy) / cy).round() * cy)
+    }
+
     /// Las direcciones (unitarias, en los dos sentidos) de las rectas de la rejilla.
     fn directions(&self) -> Vec<P> {
         let mut d = vec![(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)];
@@ -248,9 +264,22 @@ pub fn candidate_rays(
     out
 }
 
+/// Un vértice que el ajuste movería (índice de la entrada).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VertexMove {
+    pub vertex: VertexId,
+    pub from: (f64, f64),
+    pub to: (f64, f64),
+}
+
 /// Una propuesta. Ninguna se aplica aquí.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Proposal {
+    /// (a) Ajuste de extremos a la rejilla: UNA propuesta con TODOS los movimientos. Solo si cada
+    /// uno es ≤ `snap_max_move_cells` celdas, BAJA los vértices con Kawasaki por encima de la
+    /// tolerancia local y no crea impares ni degenerados (rehecho por `planar`, mismos vértices y
+    /// pliegues: nada se funde, nada cae sobre otro pliegue). Cuentas antes y después.
+    Snap { moves: Vec<VertexMove>, kawasaki_before: usize, kawasaki_after: usize },
     /// (c) Pasar a pliegue estas `Reference` (índices de pliegue de la entrada). El cálculo de
     /// asignación NO las ve hasta que el usuario acepta (`InterpretParams::promote_references`).
     PromoteReference { creases: Vec<CreaseId>, requires_snap: bool },
@@ -293,6 +322,8 @@ pub struct ProposalParams {
     pub sat_conflict_cap: u64,
     /// Caché de las tablas por huella.
     pub tables: TableParams,
+    /// Movimiento máximo del ajuste, en celdas.
+    pub snap_max_move_cells: f64,
 }
 
 impl Default for ProposalParams {
@@ -301,6 +332,7 @@ impl Default for ProposalParams {
             sat_slice: SAT_SLICE,
             sat_conflict_cap: SAT_CONFLICT_CAP,
             tables: TableParams::default(),
+            snap_max_move_cells: SNAP_MAX_MOVE_CELLS,
         }
     }
 }
@@ -315,6 +347,8 @@ pub enum ProposalError {
 /// Fase en curso (para el progreso).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProposalPhase {
+    /// Ajuste a la rejilla (una unidad).
+    Snap,
     /// Tablas locales de lo dibujado.
     Tables,
     /// SAT local de lo dibujado, si ninguna tabla está vacía (su núcleo da los defectuosos).
@@ -354,6 +388,7 @@ struct Augmented {
 }
 
 enum State {
+    Snap,
     Tables(TableJob),
     LocalSat(Box<SatRun>, Vec<Activation>),
     Candidates(Vec<VertexId>),
@@ -425,6 +460,103 @@ fn crease_segments(
             Some((Segment { p1: pos(cp, c.v0), p2: pos(cp, c.v1), assignment }, i))
         })
         .collect()
+}
+
+/// `cp` rehecho por `planar` (el mismo camino que el editor). `None` si no se puede.
+fn replanarize(cp: &CreasePattern) -> Option<CreasePattern> {
+    let borde = border_polygon(cp)?;
+    let segs: Vec<Segment> = crease_segments(cp, &|_| false).into_iter().map(|(s, _)| s).collect();
+    planarize_with_border(&borde, &segs).ok()
+}
+
+/// Vértices interiores con un número IMPAR de pliegues M/V.
+fn odd_vertices(cp: &CreasePattern) -> usize {
+    let mut grado = vec![0usize; cp.vertices.len()];
+    for c in cp.creases.iter().filter(|c| c.assignment.is_fold()) {
+        grado[c.v0] += 1;
+        grado[c.v1] += 1;
+    }
+    cp.interior_vertices().filter(|&v| grado[v] % 2 == 1).count()
+}
+
+/// Vértices interiores de grado PAR (con los pliegues que participan) que incumplen Kawasaki por
+/// encima de la tolerancia local ÚNICA ([`LOCAL_ANGLE_TOLERANCE`], la de las tablas). Los impares
+/// no cuentan: son otro defecto, y el ajuste no puede crearlos ni quitarlos.
+fn kawasaki_count(cp: &CreasePattern, domains: &[Option<CreaseDomain>]) -> usize {
+    cp.interior_vertices()
+        .filter(|&v| {
+            let mut angulos: Vec<f64> = cp
+                .creases
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| (c.v0 == v || c.v1 == v) && domains[*i].is_some())
+                .map(|(_, c)| {
+                    let d = sub(pos(cp, if c.v0 == v { c.v1 } else { c.v0 }), pos(cp, v));
+                    d.1.atan2(d.0)
+                })
+                .collect();
+            if angulos.len() < 2 || angulos.len() % 2 == 1 {
+                return false;
+            }
+            angulos.sort_by(f64::total_cmp);
+            let n = angulos.len();
+            let sectores: Vec<f64> = (0..n)
+                .map(|k| {
+                    let s = angulos[(k + 1) % n] - angulos[k];
+                    if k + 1 == n {
+                        s + std::f64::consts::TAU
+                    } else {
+                        s
+                    }
+                })
+                .collect();
+            kawasaki_residual(&sectores) > LOCAL_ANGLE_TOLERANCE
+        })
+        .count()
+}
+
+/// (a) El ajuste a la rejilla, si cumple TODO lo de [`Proposal::Snap`]: la propuesta y la
+/// geometría ajustada (VIRTUAL: una copia; la entrada no se toca). Si un solo vértice queda a más
+/// del umbral, la rejilla no es la de este patrón y no se propone nada (no se ajusta a medias).
+fn snap_proposal(
+    cp: &CreasePattern,
+    domains: &[Option<CreaseDomain>],
+    lattice: &Lattice,
+    max_cells: f64,
+) -> Option<(Proposal, CreasePattern)> {
+    let limite = max_cells * lattice.cell.0.min(lattice.cell.1);
+    let tol = length_tolerance(cp);
+    let mut ajustado = cp.clone();
+    let mut moves = Vec::new();
+    for (i, v) in cp.vertices.iter().enumerate() {
+        let p = (v.position.x, v.position.y);
+        let q = lattice.nearest(p);
+        let d = (q.0 - p.0).hypot(q.1 - p.1);
+        if d > limite {
+            return None;
+        }
+        if d > tol {
+            moves.push(VertexMove { vertex: i, from: p, to: q });
+            ajustado.vertices[i].position = nalgebra::Point2::new(q.0, q.1);
+        }
+    }
+    if moves.is_empty() {
+        return None;
+    }
+    // Sin degenerados ni cambio de topología: rehecho por `planar`, el ajustado tiene los mismos
+    // vértices y pliegues (dos vértices al mismo punto se fundirían; uno sobre el interior de otro
+    // pliegue lo partiría; un pliegue de largo cero no planariza) y no más impares.
+    let (antes, despues) = (replanarize(cp)?, replanarize(&ajustado)?);
+    if antes.vertices.len() != despues.vertices.len()
+        || antes.creases.len() != despues.creases.len()
+        || odd_vertices(&despues) > odd_vertices(&antes)
+    {
+        return None;
+    }
+    let kawasaki_before = kawasaki_count(cp, domains);
+    let kawasaki_after = kawasaki_count(&ajustado, domains);
+    (kawasaki_after < kawasaki_before)
+        .then_some((Proposal::Snap { moves, kawasaki_before, kawasaki_after }, ajustado))
 }
 
 /// `p` está sobre el tramo `a`-`b` (con tolerancia).
@@ -547,7 +679,8 @@ fn ordered(a: P, b: P) -> (P, P) {
 /// El cálculo de propuestas como máquina de estados (D6/D7), con el patrón de `InterpretJob`:
 /// `step(n)` hace `n` unidades y el resultado NO depende del troceo.
 ///
-/// Unidades: un vértice de las tablas de lo dibujado; una rebanada del SAT local (solo si
+/// Unidades: el ajuste a la rejilla (una, con dos planarizados); un vértice de las tablas de lo
+/// dibujado (sobre la geometría de trabajo: la ajustada si hay ajuste); una rebanada del SAT local (solo si
 /// ninguna tabla está vacía: su núcleo da los vértices defectuosos); los rayos y el patrón
 /// aumentado (una, con un planarizado); un vértice de las tablas del aumentado; una llamada del
 /// descenso al mínimo ([`CountDescent`]).
@@ -560,8 +693,10 @@ pub struct ProposalJob {
     params: ProposalParams,
     /// Dominios de lo dibujado (las `Reference` sin promover, fuera: como en `InterpretJob`).
     domains: Vec<Option<CreaseDomain>>,
-    /// La geometría de trabajo (una copia: la entrada no se toca).
+    /// La geometría de trabajo: una copia de la entrada, o la AJUSTADA (virtual) si hay ajuste.
     work: CreasePattern,
+    /// El ajuste propuesto, si lo hay (va el primero de las propuestas).
+    snap: Option<Proposal>,
     state: State,
 }
 
@@ -585,15 +720,14 @@ impl ProposalJob {
             .zip(&cp.creases)
             .map(|(&r, c)| c.assignment.is_fold().then(|| crease_domain(r, false)).flatten())
             .collect();
-        let job = TableJob::new(cp, &domains, params.tables)
-            .expect("domains y cp.creases van en paralelo por construccion");
         Ok(ProposalJob {
             roles: roles.to_vec(),
             lattice,
             params,
             domains,
             work: cp.clone(),
-            state: State::Tables(job),
+            snap: None,
+            state: State::Snap,
         })
     }
 
@@ -611,6 +745,7 @@ impl ProposalJob {
         let cap = self.params.sat_conflict_cap;
         let (phase, done, total) = match &self.state {
             State::Done(o) => return ProposalStatus::Done(o.clone()),
+            State::Snap => (ProposalPhase::Snap, 0, 1),
             State::Tables(j) => (ProposalPhase::Tables, j.done(), self.work.vertices.len() as u64),
             State::LocalSat(r, _) => (ProposalPhase::LocalSat, r.explored().min(cap), cap),
             State::Candidates(_) => (ProposalPhase::Candidates, 0, 1),
@@ -622,8 +757,11 @@ impl ProposalJob {
         ProposalStatus::Running { phase, done, total }
     }
 
-    /// El veredicto.
-    fn done(&self, proposals: Vec<Proposal>, completion: CompletionStatus) -> State {
+    /// El veredicto, con el ajuste (si lo hay) delante: no depende del SAT, así que también va
+    /// con `TooExpensive` o `NotFound`.
+    fn done(&self, rest: Vec<Proposal>, completion: CompletionStatus) -> State {
+        let mut proposals: Vec<Proposal> = self.snap.iter().cloned().collect();
+        proposals.extend(rest);
         State::Done(ProposalOutcome { proposals, completion })
     }
 
@@ -637,6 +775,23 @@ impl ProposalJob {
             }),
         );
         self.state = match state {
+            State::Snap => {
+                if let Some(l) = self.lattice {
+                    let ajuste = snap_proposal(
+                        &self.work,
+                        &self.domains,
+                        &l,
+                        self.params.snap_max_move_cells,
+                    );
+                    if let Some((p, ajustado)) = ajuste {
+                        self.snap = Some(p);
+                        self.work = ajustado;
+                    }
+                }
+                let job = TableJob::new(&self.work, &self.domains, self.params.tables)
+                    .expect("domains y cp.creases van en paralelo por construccion");
+                State::Tables(job)
+            }
             State::Tables(mut job) => {
                 if job.step(1) != TableStatus::Done {
                     State::Tables(job)
@@ -754,6 +909,7 @@ impl ProposalJob {
     /// cada grupo CONEXO de tramos candidatos elegidos, una completación (aceptar medio grupo
     /// dejaría un vértice impar). Orden: promociones, luego completaciones.
     fn minimal(&self, d: &CountDescent, aug: &Augmented, folds: &[Lit], count: usize) -> State {
+        let requires_snap = self.snap.is_some();
         if count == 0 {
             return self.done(Vec::new(), CompletionStatus::NotNeeded);
         }
@@ -777,7 +933,7 @@ impl ProposalJob {
                 .collect();
             creases.sort_unstable();
             creases.dedup();
-            out.push(Proposal::PromoteReference { creases, requires_snap: false });
+            out.push(Proposal::PromoteReference { creases, requires_snap });
         }
         out.sort_by_key(|p| match p {
             Proposal::PromoteReference { creases, .. } => creases.first().copied(),
@@ -794,7 +950,7 @@ impl ProposalJob {
                     })
                     .collect();
                 segments.sort_by(|x, y| x.partial_cmp(y).expect("coordenadas finitas"));
-                (segments.clone(), Proposal::Completion { segments, requires_snap: false })
+                (segments.clone(), Proposal::Completion { segments, requires_snap })
             })
             .collect();
         completaciones.sort_by(|x, y| x.0.partial_cmp(&y.0).expect("coordenadas finitas"));
@@ -1125,5 +1281,103 @@ mod tests {
             o,
             ProposalOutcome { proposals: Vec::new(), completion: CompletionStatus::NotNeeded }
         );
+    }
+
+    /// Mueve los vértices de `cp` que están en `ruido` (posición exacta → desplazamiento): el
+    /// ruido de un import (la topología es la curada; las coordenadas, no).
+    fn con_ruido(cp: &CreasePattern, ruido: &[(P, P)]) -> CreasePattern {
+        let mut out = cp.clone();
+        for &(p, d) in ruido {
+            let i = v(cp, p);
+            out.vertices[i].position = nalgebra::Point2::new(p.0 + d.0, p.1 + d.1);
+        }
+        out
+    }
+
+    fn snap_de(o: &ProposalOutcome) -> Option<(&[VertexMove], usize, usize)> {
+        o.proposals.iter().find_map(|p| match p {
+            Proposal::Snap { moves, kawasaki_before, kawasaki_after } => {
+                Some((moves.as_slice(), *kawasaki_before, *kawasaki_after))
+            }
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn ajuste_a_rejilla_una_propuesta() {
+        let ruido =
+            [((1.0, 1.0), (0.03, -0.02)), ((2.0, 2.0), (-0.04, 0.01)), ((3.0, 2.0), (0.02, 0.05))];
+        // (1) Ruido ≤ umbral en un plisado que pliega: UNA propuesta con TODOS los movimientos
+        // (de la posición ruidosa al punto exacto), que baja Kawasaki a cero; nada más.
+        let limpio = plisado(4, &[]);
+        let cp = con_ruido(&limpio, &ruido);
+        let antes = huella(&cp);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert_eq!(o.proposals.len(), 1, "{o:?}");
+        let (moves, kb, ka) = snap_de(&o).expect("propuesta de ajuste");
+        assert_eq!(moves.len(), ruido.len());
+        for &(p, d) in &ruido {
+            let m = moves.iter().find(|m| m.vertex == v(&limpio, p)).expect("movimiento");
+            assert!(cerca(m.to, p) && cerca(m.from, (p.0 + d.0, p.1 + d.1)), "{m:?}");
+        }
+        assert!(kb > 0 && ka == 0, "baja Kawasaki: {kb} → {ka}");
+        assert_eq!(o.completion, CompletionStatus::NotNeeded);
+        assert_eq!(huella(&cp), antes, "proponer no mueve nada");
+
+        // (2) Ruido + un tramo que falta: el ajuste, y la completación calculada sobre la
+        // geometría AJUSTADA (virtual), con sus coordenadas exactas y `requires_snap`.
+        let cp = con_ruido(&plisado(4, &[((1.0, 2.0), (2.0, 2.0))]), &ruido);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(con_diagonales()));
+        assert!(snap_de(&o).is_some(), "{o:?}");
+        assert_eq!(o.completion, CompletionStatus::Minimal { tramos: 1 });
+        assert_eq!(o.proposals.len(), 2, "{o:?}");
+        assert!(matches!(o.proposals[0], Proposal::Snap { .. }), "el ajuste va el primero");
+        assert!(mismas(&completaciones(&o), &[(vec![((1.0, 2.0), (2.0, 2.0))], true)]), "{o:?}");
+
+        // (3) Ruido por ENCIMA del umbral: no es esta rejilla; no hay ajuste.
+        let cp = con_ruido(&limpio, &[((2.0, 2.0), (0.3, 0.0))]);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
+
+        // (4) Un ajuste que NO baja Kawasaki no se propone: una recta paralela desplazada
+        // (sin vértices interiores) no tiene nada que arreglar.
+        let cp = planarize(4.0, &[Segment::valley((2.03, 0.0), (2.03, 4.0))]).expect("planariza");
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert!(o.proposals.is_empty(), "{o:?}");
+
+        // (5) DEGENERADO: dos rectas a 0,04 celdas caerían una sobre otra (sus vértices, al mismo
+        // punto). Aunque otro vértice ruidoso sí mejoraría, no se propone.
+        let base = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 4.0)),
+                Segment::valley((2.04, 0.0), (2.04, 4.0)),
+                Segment::valley((1.0, 0.0), (1.0, 4.0)),
+                Segment::valley((0.0, 1.0), (4.0, 1.0)),
+            ],
+        )
+        .expect("planariza");
+        let cp = con_ruido(&base, &[((1.0, 1.0), (0.03, 0.02))]);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
+
+        // (6) Un vértice que caería sobre el INTERIOR de otro pliegue (cambia la topología: el
+        // pliegue se partiría) tampoco, aunque el ruido de (1,3) sí mejoraría.
+        let base = planarize(
+            4.0,
+            &[
+                Segment::valley((1.0, 0.0), (1.0, 4.0)),
+                Segment::valley((0.0, 3.0), (4.0, 3.0)),
+                Segment::valley((1.04, 2.0), (4.0, 2.0)),
+                Segment::valley((1.04, 2.0), (4.0, 1.0)),
+            ],
+        )
+        .expect("planariza");
+        let cp = con_ruido(&base, &[((1.0, 3.0), (0.03, 0.02))]);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
     }
 }
