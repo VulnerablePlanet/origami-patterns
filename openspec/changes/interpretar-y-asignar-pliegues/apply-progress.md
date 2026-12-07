@@ -906,3 +906,57 @@ Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat
 
 ### Siguiente
 Lote 7 (exportar «sin plegar» a FOLD/`.cp`/SVG/PDF y reimportar como `Reference`). El lote 8 aplica roles al importar (`document_from_crease_pattern_with` → `set_stroke_info`) y `Flat`→`Unfolded` al aplicar la asignación.
+
+## Lote 7 — Exportar «sin plegar» (`formats`) (2026-12-07)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`, HEAD de partida 0b120aa. Comando: `cargo test -p formats --profile ci -j 2 --test export_unfolded_test` (los 5 tests nuevos viven en `formats/tests/export_unfolded_test.rs`). Mutantes con `mut.py` (copia por md5, mutación de UNO en uno, test, restauración comprobada).
+
+### Por qué camino llega «sin plegar» al exportador (lo que había que aclarar)
+- FOLD y `.cp`: `EditorDocument::to_crease_pattern()` (lote 6.3) ⇒ `CreasePattern` con `Flat` ⇒ `to_fold`/`to_cp`. El exportador NO ve `StrokeInfo`: recibe `Flat` a secas. NO hace falta distinguirlo: `to_crease_pattern` no incluye las `Reference`, así que en un CP que sale de un documento TODO `Flat` es un tramo «sin plegar»; y el diseño pide justo eso (FOLD `F`, `.cp` auxiliar, y al volver `Reference` sin identidad). La identidad solo la conserva `.origami`.
+- SVG, PDF y PNG NO pasan por el CP: reciben el `EditorDocument` y deciden el trazo por elemento con `stroke_for(assignment)`. Ahí el marcador M/V del documento SIGUE siendo montaña/valle (el `kind` no cambia, 6.3), y `info.fold` no se miraba: un trazo «sin plegar» salía ROJO/AZUL como un pliegue real. Ese era el hueco real del lote. Solución: `style::stroke_for_element(&Element)`, que da `Auxiliary` si `info.fold == Unfolded`, y lo usan los tres exportadores.
+
+### 7.1 `fold_exporta_unfolded_como_f`
+- Pasó a la primera: el comportamiento ya existía (6.3 da `Flat`; `to_fold` escribe `F`). Demuestra que el CP de un documento con una horizontal «sin plegar» (3 tramos) sale con 3 `F`, 3 `M`, 3 `V`; y sin «sin plegar» no sale ni una `F`.
+- Mutantes (2, cazados): M1 `Flat => "U"` en `fold.rs`; M2 `to_crease_pattern` ignora el estado (`false && ...`, lo caza también en 7.2 y 7.4).
+
+### 7.2 `cp_exporta_unfolded_como_auxiliar` (+ `cp_exporta_el_corte_como_codigo_1`)
+- HALLAZGO: NO existía exportador `.cp` (solo `cp::parse`). RED de compilación: `E0425 cannot find function to_cp in module formats::cp`. GREEN: `cp::to_cp(&CreasePattern) -> String` (una línea `tipo x0 y0 x1 y1` por pliegue, coordenadas con la forma más corta que vuelve al mismo `f64`, sin cabecera) y `type_code`: M 2, V 3, borde 1, `Flat` 4 (el código de la spec; ORIPA llama a 4 UNASSIGNED y a 0 AUX, y el import ya lee ambos como `Flat`). Reimportado con `parse`: misma geometría bit a bit y mismas cuentas.
+- `Cut` no tiene código propio en `.cp`: sale como 1 (el CUT de ORIPA: «bordes del papel o cortes») y vuelve como `Border`. Lo fija el segundo test porque el primero no lo cubría (M5 sobrevivió hasta añadirlo).
+- NO se enchufa a la UI (no hay «Exportar .cp» en el cliente, ni lo pide la tarea): es API pura de `formats`.
+- Mutantes (5, cazados): M3 `Flat => 0`; M4 montaña = 3; M5 corte = 4; M5b borde = 0; (y M2 de arriba).
+
+### 7.3 `svg_y_pdf_exportan_unfolded_en_gris`
+- RED real: el SVG del documento traía el trazo `stroke="#3373e6"` (valle azul) donde la referencia gris da `#738c9e` con guion. GREEN: `stroke_for_element` en `style.rs`; `svg.rs`, `pdf.rs` y `raster.rs` lo llaman en vez del `match` local (se quitó el `use ElementKind` que sobraba). El test compara, en perfil Color y Print, el SVG y el PDF de un documento con el trazo «sin plegar» contra el de otro con una REFERENCIA en el mismo sitio (idénticos bit a bit), y el PNG igual.
+- PNG no estaba en la spec (solo SVG y PDF) pero salía rojo/azul igual; se arregló por la misma función. El contador de montañas/valles de la leyenda del PDF ya no cuenta el trazo «sin plegar» (es lo correcto: no es pliegue).
+- Mutantes (6, cazados): M6 sin brazo `Unfolded`; M7 la referencia sale montaña; M8/M9/M10 SVG, PDF y PNG vuelven cada uno al `match` viejo (los tres se cazan por separado).
+
+### 7.4 `reimportar_unfolded_vuelve_referencia`
+- FOLD y `.cp`: pasaron a la primera (el lote 5 ya lee `F`/4 como `Flat` + `Reference`).
+- SVG: RED real `SVG: los tramos sin plegar vuelven`. Dos defectos del import YA existentes que rompían el círculo (también para una referencia de HOY, que volvía como VALLE): (1) el gris `#738c9e` que emite `svg.rs` no estaba en la leyenda (`LEGEND`) y se descartaba con aviso; (2) el guion GANABA sobre el color y el auxiliar se exporta a rayas, así que se leía como valle. GREEN en `svg_import.rs`: el gris entra como `Flat` y el guion solo manda cuando el color NO es de lo que no pliega (gris/amarillo ⇒ `Flat` aunque vaya a rayas; negro o rojo a rayas siguen siendo valle: el test `el_guion_distingue_valle_cuando_el_color_no` sigue verde).
+- PDF: pasó (el gris entra como `Flat` + `Reference` por el lote 5). El PDF trae además la leyenda de la página, cuyas muestras (un valle y un auxiliar) también se leen, y su heurística de anotaciones poda las montañas del dibujo; ambos hechos son anteriores a este lote y el test los fija con las cuentas exactas (2 M/V, 2 planos).
+- Cada formato: los tramos planos son `Reference` y NINGÚN rol fuera de `MvReal`/`Border`/`Reference` (sin identidad «sin plegar»).
+- Mutantes (2, cazados): M11 sin el gris en `LEGEND`; M12 el guion gana siempre.
+
+### No regresión del export (documento SIN «sin plegar»)
+- Antes de tocar código se volcaron, con HEAD 0b120aa, FOLD, SVG color, SVG impresión, PDF y PNG de un documento con M, V, corte, referencia y un rol Hinge `Assigned` (dos ejecuciones dan los mismos md5: determinista). Después del cambio los cinco archivos son IDÉNTICOS byte a byte (md5 coincidentes). El volcado fue un test temporal (`zz_tmp_noreg.rs`, ya borrado).
+
+### Decisiones tomadas
+- Un `Flat` en un CP que sale del documento es siempre «sin plegar» (las referencias no entran al CP): no hace falta un marcador extra hacia FOLD/`.cp`.
+- `.cp`: Flat → 4 (spec), no 0; `Cut` → 1.
+- `stroke_for_element` en `style.rs` (única fuente de verdad del trazo de un elemento) en vez de repetir la condición en cada exportador; el `stroke_for(assignment)` provisional del lote 3 se queda para el CP/otros usos.
+- El gris auxiliar entra a la leyenda del importador SVG: un SVG ajeno con un gris cercano a `#738c9e` (distancia RGB < 0,35) pasa de «color desconocido» a `Flat` (auxiliar): coherente con la leyenda de ORIPA y con el PDF.
+- Fin de línea: `svg.rs`, `pdf.rs`, `raster.rs`, `cp.rs` y `svg_import.rs` son CRLF y se dejaron CRLF; `style.rs` es LF.
+
+### Riesgos
+- Perfil Print del SVG: todo sale negro y los auxiliares tienen su estilo propio; un SVG de impresión reimportado no distingue «sin plegar» (nunca lo hizo con las referencias): no es nuevo.
+- Un SVG ajeno con trazos grises (hasta ahora ignorados con aviso) entra ahora como referencias: más geometría que antes, con rol `Reference` (no pliega).
+- `.cp` sigue sin entrada en el menú del cliente; el lote 10 decide si la quiere.
+
+### 7.5 Cierre del lote 7 — verificación (todo `--profile ci`, `-j 2`)
+- `cargo test -p formats`: 294 lib + integración (export_unfolded_test 5/5; el resto sin cambios), 0 failed. `-p editor-core`: 166 lib + integración, 0 failed. `-p engine`: 676 passed, 0 failed. `-p figure-protocol`: 83 passed, 0 failed, 31 ignored. `-p client --lib file_io`: 65/0; `--lib projects_ui`: 217/0.
+- `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings` limpios; `cargo check -p client --target wasm32-unknown-unknown --profile ci` verde.
+- Mutantes del lote: 2 + 5 + 6 + 2 = 15 probados, 15 cazados (uno, M5, sobrevivió hasta añadir `cp_exporta_el_corte_como_codigo_1`); ningún equivalente.
+- Consumidores tocados fuera de `formats`: ninguno (la API pública solo CRECE: `cp::to_cp`, `style::stroke_for_element`).
+
+### Siguiente
+Lote 8 (`editor-core`): aplicar roles al importar, `Flat`→`Unfolded`, rejilla con ruido, propuestas.

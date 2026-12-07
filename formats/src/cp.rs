@@ -145,6 +145,34 @@ pub fn parse(text: &str) -> CpOutcome {
     CpOutcome { cp: CreasePattern { vertices, creases, faces: Vec::new() }, notes }
 }
 
+/// Código `OriLine.Type` de una asignación al EXPORTAR (la inversa de [`map_type`] en lo que
+/// tiene inversa): montaña 2, valle 3, contorno 1, y 4 (UNASSIGNED) para `Flat`.
+///
+/// `Flat` es auxiliar/«sin plegar»: un `.cp` no distingue entre las dos cosas, y al reimportar
+/// el 4 vuelve como `Flat` (referencia), de modo que fuera de `.origami` se pierde la identidad
+/// «sin plegar». `Cut` (kirigami) no tiene código propio: sale como 1, el CUT de ORIPA («bordes
+/// del papel O cortes»), y al volver entra como `Border`.
+fn type_code(assignment: CreaseAssignment) -> u8 {
+    match assignment {
+        CreaseAssignment::Mountain => 2,
+        CreaseAssignment::Valley => 3,
+        CreaseAssignment::Border | CreaseAssignment::Cut => 1,
+        CreaseAssignment::Flat => 4,
+    }
+}
+
+/// Exporta un `CreasePattern` como `.cp` de ORIPA: una línea `tipo x0 y0 x1 y1` por pliegue,
+/// sin cabecera. Las coordenadas salen con la representación más corta que vuelve al mismo
+/// `f64` (bit a bit al reimportar con [`parse`]).
+pub fn to_cp(cp: &CreasePattern) -> String {
+    let mut out = String::new();
+    for c in &cp.creases {
+        let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
+        out.push_str(&format!("{} {} {} {} {}\n", type_code(c.assignment), a.x, a.y, b.x, b.y));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -19,8 +19,8 @@
 //! menos los márgenes, y el pie declara el tamaño IMPRESO resultante en
 //! milímetros. Imprimir «al 100 %» (sin ajuste de página) reproduce ese tamaño.
 
-use crate::style::{stroke_for, ExportProfile, Stroke, BASE_WIDTH};
-use editor_core::document::{EditorDocument, ElementKind};
+use crate::style::{stroke_for_element, ExportProfile, Stroke, BASE_WIDTH};
+use editor_core::document::EditorDocument;
 
 /// Puntos PostScript por milímetro: la unidad del PDF es 1/72 de pulgada.
 const MM_TO_PT: f64 = 72.0 / 25.4;
@@ -227,10 +227,7 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
             if !document.element_visible(e) {
                 continue;
             }
-            let stroke = match e.kind {
-                ElementKind::Crease { assignment, .. } => stroke_for(assignment),
-                ElementKind::Reference { .. } => Stroke::Auxiliary,
-            };
+            let stroke = stroke_for_element(e);
             if stroke != target {
                 continue;
             }

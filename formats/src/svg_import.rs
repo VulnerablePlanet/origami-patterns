@@ -198,8 +198,11 @@ const LEGEND: &[((u8, u8, u8), Meaning)] = &[
     ((0x33, 0x73, 0xe6), Meaning::Assignment(CreaseAssignment::Valley)),
     ((0x00, 0x00, 0x00), Meaning::Assignment(CreaseAssignment::Border)),
     ((0xff, 0xff, 0x00), Meaning::Assignment(CreaseAssignment::Flat)), // faceta: no pliega
-    ((0x00, 0xff, 0x00), Meaning::Unsupported),                        // corte
-    ((0xff, 0x00, 0xff), Meaning::Unsupported),                        // libre
+    // Gris de construccion de la leyenda de ORIPA, el que emite `crate::svg` para las auxiliares
+    // y los tramos «sin plegar»: vuelven como `Flat` (referencia) y no se pierden en silencio.
+    ((0x73, 0x8c, 0x9e), Meaning::Assignment(CreaseAssignment::Flat)),
+    ((0x00, 0xff, 0x00), Meaning::Unsupported), // corte
+    ((0xff, 0x00, 0xff), Meaning::Unsupported), // libre
 ];
 
 /// Acepta `#rgb`, `#rrggbb`, `rgb(r,g,b)` y los nombres de la leyenda.
@@ -558,11 +561,15 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         // El GUION manda sobre el color: un contorno de papel jamas se dibuja
         // discontinuo, asi que un trazo negro a rayas es un valle, no un borde.
         // Es la convencion de los patrones de libro y la del perfil de
-        // Impresion de este proyecto.
-        let significado = if dashed(node) {
+        // Impresion de este proyecto. La excepcion es el color de lo que NO pliega (el gris de
+        // construccion que emite `crate::svg` con guion, o el amarillo de faceta): esos
+        // trazos son `Flat` aunque vayan a rayas, o una referencia volveria como valle.
+        let por_color = meaning_of(&raw);
+        let no_pliega = matches!(por_color, Some(Meaning::Assignment(CreaseAssignment::Flat)));
+        let significado = if dashed(node) && !no_pliega {
             Some(Meaning::Assignment(CreaseAssignment::Valley))
         } else {
-            meaning_of(&raw)
+            por_color
         };
         match significado {
             Some(Meaning::Assignment(a)) => {

@@ -24,6 +24,7 @@
 //! ambigüedad: el contorno es el perímetro y un corte vive DENTRO del papel,
 //! así que la posición ya los distingue sin gastar un color en ello.
 
+use editor_core::document::{Element, ElementKind, FoldState};
 use engine::planar::SegmentAssignment;
 
 /// El medio para el que se prepara el export.
@@ -134,6 +135,18 @@ pub fn stroke_for(assignment: SegmentAssignment) -> Stroke {
         SegmentAssignment::Cut => Stroke::Border,
         // Nunca llega desde un documento (la integridad lo rechaza); gris de construcción.
         SegmentAssignment::Unfolded => Stroke::Auxiliary,
+    }
+}
+
+/// El trazo que le toca a un ELEMENTO del documento: como [`stroke_for`], salvo que un pliegue
+/// «sin plegar» (`info.fold`) sale como construcción gris ([`Stroke::Auxiliary`]) aunque su
+/// marcador M/V siga siendo montaña o valle: así lo ve quien recibe el archivo, que no puede
+/// plegar por él. Las referencias son siempre auxiliares.
+pub fn stroke_for_element(e: &Element) -> Stroke {
+    match e.kind {
+        ElementKind::Crease { .. } if e.info.fold == FoldState::Unfolded => Stroke::Auxiliary,
+        ElementKind::Crease { assignment, .. } => stroke_for(assignment),
+        ElementKind::Reference { .. } => Stroke::Auxiliary,
     }
 }
 
