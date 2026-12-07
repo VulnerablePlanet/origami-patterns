@@ -6,6 +6,7 @@ use engine::assignment::job::{
     GlobalFailure, InterpretJob, InterpretOutcome, InterpretParams, InterpretStatus,
 };
 use engine::assignment::role::CreaseRole;
+use engine::assignment::table::EmptyReason;
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Face, Vertex};
 use engine::flat_layers::job::Unsatisfiability;
 use engine::mv_assign::{assign_mountain_valley, AssignOutcome, AssignParams};
@@ -477,5 +478,235 @@ fn vertice_sin_comprobar_que_no_pliega_es_fallo_global() {
     match correr_troceado(&cp, &r) {
         InterpretOutcome::Global(GlobalFailure::NotFlat { issues }) => assert!(issues > 0),
         otro => panic!("se esperaba un fallo global por no plano: {otro:?}"),
+    }
+}
+
+// ------------------------------------------------- 2.8: los topes son TooExpensive, nunca Unsatisfiable
+
+/// Como [`correr`], con los parámetros dados; comprueba además el troceo.
+fn correr_con(
+    cp: &CreasePattern,
+    roles: &[CreaseRole],
+    params: InterpretParams,
+) -> InterpretOutcome {
+    let uno = |por_paso: u64| {
+        let mut job = InterpretJob::new(cp, roles, params).expect("job");
+        for _ in 0..100_000 {
+            if let InterpretStatus::Done(o) = job.step(por_paso) {
+                return o;
+            }
+        }
+        panic!("la llamada no termina con el tope puesto");
+    };
+    let de_golpe = uno(u64::MAX);
+    assert_eq!(uno(1), de_golpe, "el troceo no cambia el veredicto con tope");
+    de_golpe
+}
+
+fn roles_de(cp: &CreasePattern, r: CreaseRole) -> Vec<CreaseRole> {
+    cp.creases.iter().map(|c| if c.assignment.is_fold() { r } else { CreaseRole::Border }).collect()
+}
+
+/// Papel 3×3 con sus rectas enteras: las horizontales son bisagras (el SAT decide si se
+/// pliegan) y las verticales, crestas.
+fn rejilla_de_bisagras() -> (CreasePattern, Vec<CreaseRole>) {
+    let cp = grid(3.0, 3.0, &[1.0, 2.0], &[1.0, 2.0], Valley);
+    let roles =
+        roles(&cp, |d| if d == Dir::Horizontal { CreaseRole::Hinge } else { CreaseRole::Ridge });
+    (cp, roles)
+}
+
+#[test]
+fn tope_agotado_es_too_expensive_local() {
+    // Con una rebanada de 1 conflicto y un tope de 0, el SAT no llega a decidir: es
+    // `TooExpensive{Local}` con los conflictos gastados, NUNCA `LocallyUnsat`.
+    let (cp, roles) = rejilla_de_bisagras();
+    let corto = InterpretParams { sat_slice: 1, sat_conflict_cap: 0, ..InterpretParams::default() };
+    match correr_con(&cp, &roles, corto) {
+        InterpretOutcome::TooExpensive { stage: Stage::Local, explored } => {
+            assert!(explored >= 1, "gastó conflictos: {explored}");
+        }
+        otro => panic!("se esperaba TooExpensive{{Local}}: {otro:?}"),
+    }
+    assert!(matches!(
+        correr_con(&cp, &roles, InterpretParams::default()),
+        InterpretOutcome::Assigned { .. }
+    ));
+}
+
+#[test]
+fn tope_agotado_es_too_expensive_global() {
+    // Capas con tope de trabajo 0, con libres (rejilla 5×5 de la 2.7): no deciden. (El caso
+    // sin libres está en `sin_libres_con_el_tope_agotado_es_demasiado_caro_en_global`.)
+    let cp = grid(4.0, 4.0, &[1.0, 2.0, 3.0], &[1.0, 2.0, 3.0], Valley);
+    let roles = roles_de(&cp, CreaseRole::Ridge);
+    let corto = InterpretParams {
+        assign: AssignParams { work_cap: Some(0), ..AssignParams::default() },
+        ..InterpretParams::default()
+    };
+    match correr_con(&cp, &roles, corto) {
+        InterpretOutcome::TooExpensive { stage: Stage::Global, .. } => {}
+        otro => panic!("se esperaba TooExpensive{{Global}}: {otro:?}"),
+    }
+    assert!(matches!(
+        correr_con(&cp, &roles, InterpretParams::default()),
+        InterpretOutcome::Assigned { .. }
+    ));
+}
+
+#[test]
+fn tope_agotado_es_too_expensive_rondas() {
+    // La 2.7 necesita DOS vueltas para resolver la rejilla 5×5: con `max_rounds = 1` el tope
+    // se agota tras la primera, con `explored` = las vueltas hechas.
+    let (cp, roles, _) = rejilla_212_con_bisagras(74);
+    let una = InterpretParams { max_rounds: 1, ..InterpretParams::default() };
+    match correr_con(&cp, &roles, una) {
+        InterpretOutcome::TooExpensive { stage: Stage::Rounds, explored } => {
+            assert_eq!(explored, 1, "una vuelta hecha");
+        }
+        otro => panic!("se esperaba TooExpensive{{Rounds}}: {otro:?}"),
+    }
+    // Con dos vueltas ya alcanza: el tope es lo único que cambia.
+    let dos = InterpretParams { max_rounds: 2, ..InterpretParams::default() };
+    assert!(matches!(correr_con(&cp, &roles, dos), InterpretOutcome::Assigned { rounds: 2, .. }));
+}
+
+#[test]
+fn el_tope_de_rondas_no_se_confunde_con_unsatisfiable() {
+    // El crimp imposible del borde (2.7) da `Unsatisfiable` tras 2 vueltas. Con `max_rounds = 1`
+    // el cálculo NO puede afirmarlo: no agotó las alternativas, así que es `TooExpensive`.
+    let cp =
+        tira(9.0, &[(2.0, Valley), (3.0, Valley), (5.0, Valley), (6.0, Valley), (7.0, Valley)]);
+    let mut roles = todo_mvreal(&cp);
+    let bisagra = cp.creases.len() - 3;
+    roles[bisagra] = CreaseRole::Hinge;
+    let una = InterpretParams { max_rounds: 1, ..InterpretParams::default() };
+    assert!(matches!(
+        correr_con(&cp, &roles, una),
+        InterpretOutcome::TooExpensive { stage: Stage::Rounds, explored: 1 }
+    ));
+    assert!(matches!(
+        correr_con(&cp, &roles, InterpretParams::default()),
+        InterpretOutcome::Unsatisfiable { rounds: 2, .. }
+    ));
+}
+
+// ------------------------------------------------- 2.9: un caso por veredicto, con su localización
+
+/// Índice del vértice de `cp` en `(x, y)`.
+fn vertice_en(cp: &CreasePattern, x: f64, y: f64) -> usize {
+    cp.vertices
+        .iter()
+        .position(|v| (v.position.x - x).abs() < 1e-9 && (v.position.y - y).abs() < 1e-9)
+        .unwrap_or_else(|| panic!("no hay vértice en ({x}, {y})"))
+}
+
+fn caras_del_conflicto(c: &Unsatisfiability) -> Vec<u32> {
+    match c {
+        Unsatisfiability::Constraint(c) => c.conflict_faces.clone(),
+        Unsatisfiability::Component { faces, .. } => faces.clone(),
+    }
+}
+
+#[test]
+fn veredictos_interpret_outcome() {
+    // Assigned: la localización son los pliegues «sin plegar» (índices de la entrada).
+    let cp = papel(true);
+    let r = roles(&cp, |d| if d == Dir::Diagonal { CreaseRole::Hinge } else { CreaseRole::Ridge });
+    match correr_troceado(&cp, &r) {
+        InterpretOutcome::Assigned { assigned, unfolded, unchecked, rounds } => {
+            let diagonal = (0..cp.creases.len()).find(|&i| dir(&cp, i) == Dir::Diagonal);
+            assert_eq!(unfolded, vec![diagonal.expect("diagonal")]);
+            assert_eq!((unchecked, rounds), (0, 1));
+            assert_eq!(assigned.assignment.len(), cp.creases.len());
+        }
+        otro => panic!("Assigned: {otro:?}"),
+    }
+
+    // NotFlat por grado impar: el centro (cinco pliegues con la diagonal); la esquina es de
+    // borde y admite cualquier tupla.
+    let r = roles(&cp, |_| CreaseRole::Ridge);
+    match correr_troceado(&cp, &r) {
+        InterpretOutcome::NotFlat { vertices, unchecked } => {
+            assert_eq!(unchecked, 0);
+            assert_eq!(vertices.len(), 1, "{vertices:?}");
+            assert_eq!(vertices[0].vertex, vertice_en(&cp, 1.0, 1.0), "el centro");
+            assert!(
+                matches!(vertices[0].reason, EmptyReason::OddDegree { degree: 5 }),
+                "{:?}",
+                vertices[0].reason
+            );
+        }
+        otro => panic!("NotFlat (impar): {otro:?}"),
+    }
+
+    // NotFlat por Kawasaki: cuatro rayos a 0°, 40°, 180° y 270° desde el centro; el vértice del
+    // centro es el único señalado, con residuo > 0.
+    let segs = [
+        Segment::valley((2.0, 2.0), (4.0, 2.0)),
+        Segment::valley((2.0, 2.0), (4.0, 2.0 + 2.0 * 40f64.to_radians().tan())),
+        Segment::valley((2.0, 2.0), (0.0, 2.0)),
+        Segment::valley((2.0, 2.0), (2.0, 0.0)),
+    ];
+    let cp_k = planarize(4.0, &segs).expect("planariza");
+    let r = roles(&cp_k, |_| CreaseRole::Ridge);
+    match correr_troceado(&cp_k, &r) {
+        InterpretOutcome::NotFlat { vertices, .. } => {
+            let centro = vertice_en(&cp_k, 2.0, 2.0);
+            let del_centro: Vec<_> = vertices.iter().filter(|v| v.vertex == centro).collect();
+            assert_eq!(del_centro.len(), 1, "{vertices:?}");
+            match del_centro[0].reason {
+                EmptyReason::Kawasaki { residual } => assert!(residual > 1e-3, "{residual}"),
+                ref otro => panic!("motivo: {otro:?}"),
+            }
+        }
+        otro => panic!("NotFlat (Kawasaki): {otro:?}"),
+    }
+
+    // LocallyUnsat: papel 2×2 con las cuatro rectas del centro, contornos todos de paridad 0
+    // (las cuatro `m = P`): cada vértice admite tupla, pero el centro (Maekawa) no a la vez.
+    let cp = papel(false);
+    let r = roles(&cp, |_| CreaseRole::Contour { parity: 0 });
+    match correr_troceado(&cp, &r) {
+        InterpretOutcome::LocallyUnsat { vertices } => {
+            assert_eq!(vertices, vec![vertice_en(&cp, 1.0, 1.0)], "el vértice central");
+        }
+        otro => panic!("LocallyUnsat: {otro:?}"),
+    }
+
+    // Unsatisfiable por cláusula vacía (nada que cambiar: todo `MvReal`): a la primera vuelta,
+    // con las caras de los paneles que se cruzan.
+    let sin_salida = tira(5.0, &[(2.0, Valley), (3.0, Valley)]);
+    match correr_troceado(&sin_salida, &todo_mvreal(&sin_salida)) {
+        InterpretOutcome::Unsatisfiable { conflict, rounds } => {
+            let caras = caras_del_conflicto(&conflict);
+            assert!(!caras.is_empty() && caras.iter().all(|&f| (f as usize) < 3), "{caras:?}");
+            assert_eq!(rounds, 1);
+        }
+        otro => panic!("Unsatisfiable (cláusula vacía): {otro:?}"),
+    }
+
+    // Unsatisfiable tras iterar (el SAT se queda sin modelo): la tira de 6 paneles.
+    let cp =
+        tira(9.0, &[(2.0, Valley), (3.0, Valley), (5.0, Valley), (6.0, Valley), (7.0, Valley)]);
+    let mut r = todo_mvreal(&cp);
+    let bisagra = cp.creases.len() - 3;
+    r[bisagra] = CreaseRole::Hinge;
+    match correr_troceado(&cp, &r) {
+        InterpretOutcome::Unsatisfiable { conflict, rounds } => {
+            let caras = caras_del_conflicto(&conflict);
+            assert!(!caras.is_empty() && caras.iter().all(|&f| (f as usize) < 6), "{caras:?}");
+            assert_eq!(rounds, 2);
+        }
+        otro => panic!("Unsatisfiable: {otro:?}"),
+    }
+
+    // TooExpensive: la etapa donde se agotó el tope y lo explorado.
+    let una = InterpretParams { max_rounds: 1, ..InterpretParams::default() };
+    match correr_con(&cp, &r, una) {
+        InterpretOutcome::TooExpensive { stage, explored } => {
+            assert_eq!((stage, explored), (Stage::Rounds, 1));
+        }
+        otro => panic!("TooExpensive: {otro:?}"),
     }
 }
