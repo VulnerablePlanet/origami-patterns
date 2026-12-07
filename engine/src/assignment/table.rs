@@ -253,6 +253,11 @@ impl TableJob {
         }
     }
 
+    /// Vértices ya procesados.
+    pub fn done(&self) -> u64 {
+        self.next as u64
+    }
+
     /// Cifras hasta ahora.
     pub fn stats(&self) -> TableStats {
         self.stats
