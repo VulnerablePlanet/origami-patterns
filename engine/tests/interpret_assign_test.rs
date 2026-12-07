@@ -1,6 +1,7 @@
 //! `InterpretJob` de punta a punta: roles → tablas → SAT local → capas globales
 //! (`MvAssignJob`). Casos sintéticos pequeños y deterministas; sin tiempos.
 
+use engine::assignment::domain::structural_mode;
 use engine::assignment::job::Stage;
 use engine::assignment::job::{
     GlobalFailure, InterpretJob, InterpretOutcome, InterpretParams, InterpretStatus,
@@ -757,4 +758,99 @@ fn referencia_sin_promover_no_participa() {
         roles(&cp, |d| if d == Dir::Diagonal { CreaseRole::Hinge } else { CreaseRole::Ridge });
     let job = InterpretJob::new(&cp, &bisagra, InterpretParams::default()).expect("job");
     assert!(job.pending_references().is_empty());
+}
+
+// ------------------------------------------------- 2.11: NO REGRESIÓN, `roles: None` y todo `MvReal`
+
+const MIURA_3X3: &str = include_str!("fixtures/miura_3x3.json");
+
+/// Los patrones que ya plegaban, con la M/V que traen dibujada.
+fn patrones_que_pliegan() -> Vec<(&'static str, CreasePattern)> {
+    // Waterbomb 1×1 (las dos diagonales y las dos medianas, de ocho sectores iguales) con la
+    // M/V que el asignador de hoy le halla: una dibujada que SÍ pliega.
+    let mut waterbomb = planarize(
+        2.0,
+        &[
+            Segment::mountain((0.0, 0.0), (2.0, 2.0)),
+            Segment::mountain((0.0, 2.0), (2.0, 0.0)),
+            Segment::valley((1.0, 0.0), (1.0, 2.0)),
+            Segment::valley((0.0, 1.0), (2.0, 1.0)),
+        ],
+    )
+    .expect("planariza");
+    let pliegues: Vec<bool> = waterbomb.creases.iter().map(|c| c.assignment.is_fold()).collect();
+    match assign_mountain_valley(&waterbomb, &pliegues, AssignParams::default()) {
+        AssignOutcome::Assigned(a) => {
+            for (c, x) in waterbomb.creases.iter_mut().zip(a.assignment) {
+                c.assignment = x;
+            }
+        }
+        otro => panic!("el waterbomb debe plegar: {otro:?}"),
+    }
+    vec![
+        ("miura 3x3", CreasePattern::from_json_str(MIURA_3X3).expect("fixture")),
+        ("waterbomb", waterbomb),
+        ("tira 2-1-2 V,M", tira(5.0, &[(2.0, Valley), (3.0, Mountain)])),
+        ("tira acordeón", tira(4.0, &[(1.0, Valley), (2.0, Mountain), (3.0, Valley)])),
+        ("tira 2-1-2 M,V", tira(5.0, &[(2.0, Mountain), (3.0, Valley)])),
+    ]
+}
+
+fn todos_con(cp: &CreasePattern, rol: CreaseRole) -> Vec<CreaseRole> {
+    cp.creases
+        .iter()
+        .map(|c| if c.assignment.is_fold() { rol } else { CreaseRole::Border })
+        .collect()
+}
+
+#[test]
+fn roles_none_y_mvreal_misma_asignacion() {
+    for (nombre, cp) in patrones_que_pliegan() {
+        let dibujada: Vec<CreaseAssignment> = cp.creases.iter().map(|c| c.assignment).collect();
+        let pliegues: Vec<bool> = cp.creases.iter().map(|c| c.assignment.is_fold()).collect();
+        let mvreal = todos_con(&cp, CreaseRole::MvReal);
+        let libres = todos_con(&cp, CreaseRole::Free);
+
+        // 1. El enrutado: ni sin roles ni con todo `MvReal`/`Free` se entra en el modo
+        //    estructural; el camino es el de hoy (`MvAssignJob`).
+        assert!(!structural_mode(None), "{nombre}");
+        assert!(!structural_mode(Some(&mvreal)), "{nombre}: todo MvReal");
+        assert!(!structural_mode(Some(&libres)), "{nombre}: todo Free");
+
+        // 2. Aun forzando el motor por roles, todo `MvReal` no toca NINGUNA M/V ni pliega algo
+        //    distinto: la misma asignación que hoy deja el patrón (el camino de hoy, sin
+        //    libres, no calcula nada).
+        match correr_troceado(&cp, &mvreal) {
+            InterpretOutcome::Assigned { assigned, unfolded, unchecked, rounds } => {
+                assert_eq!(assigned.assignment, dibujada, "{nombre}: la M/V dibujada no cambia");
+                assert_eq!((assigned.free, unfolded.len(), unchecked, rounds), (0, 0, 0, 1));
+            }
+            otro => panic!("{nombre}: todo MvReal: {otro:?}"),
+        }
+        assert!(
+            matches!(
+                assign_mountain_valley(
+                    &cp,
+                    &vec![false; cp.creases.len()],
+                    AssignParams::default()
+                ),
+                AssignOutcome::NothingFree
+            ),
+            "{nombre}: el camino de hoy sin libres"
+        );
+
+        // 3. Y con todo `Free` (el rol del patrón sin convención) el motor por roles da
+        //    EXACTAMENTE lo que el asignador de hoy con todos los pliegues libres.
+        let hoy = match assign_mountain_valley(&cp, &pliegues, AssignParams::default()) {
+            AssignOutcome::Assigned(a) => a,
+            otro => panic!("{nombre}: hoy: {otro:?}"),
+        };
+        match correr_troceado(&cp, &libres) {
+            InterpretOutcome::Assigned { assigned, unfolded, .. } => {
+                assert!(unfolded.is_empty(), "{nombre}");
+                assert_eq!(assigned, hoy, "{nombre}: mismo informe que el camino de hoy");
+            }
+            otro => panic!("{nombre}: todo Free: {otro:?}"),
+        }
+    }
 }
