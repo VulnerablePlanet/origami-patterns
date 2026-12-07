@@ -86,7 +86,7 @@ Sobre `staging` b5da74d, carpeta `origami-patterns-integracion`. Checklist:
 - [x] Escritorio: mismo recorrido.
 Veredicto del usuario: «probé la web y todo funciona». PARADA P superada; arranca el Lote 1.
 
-## Lote 1 — Motor: rol, dominio y tablas locales — 9 de 10 tareas (1.4 abierta: criterio del oráculo)
+## Lote 1 — Motor: rol, dominio y tablas locales — 10 de 10 tareas (1.4 cerrada con criterio ajustado el 2026-12-07)
 
 Modo: Strict TDD. Rama `wip/lote-1` (worktree aparte, base f7b5c34). Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 --lib <filtro>`.
 
@@ -119,7 +119,7 @@ Además: con papel CUADRADO el oráculo da `Err(Constraints(MissingVariable{Tort
 
 Qué hace el test (sin ajustar el predicado al oráculo): el predicado debe coincidir SIEMPRE con la tira equivalente (oráculo exacto, coordenadas enteras) y con el abanico 2D cuando este da el MISMO veredicto en los tres giros. `el_oraculo_de_capas_cambia_con_el_giro_y_la_tira_no` fija los dos casos y el defecto (si un día el oráculo se arregla, ese test avisa). La estrella de borde se comprueba en los tres giros, uno en (π, 2π) para cubrir las dos ramas del arco del papel.
 
-**Decisión pendiente del usuario** (por eso 1.4 queda sin marcar): aceptar este criterio («tira exacta siempre + abanico 2D donde es estable por giro»), o investigar el defecto de `flat_layers` (veredicto `Solved` falso: riesgo de SOLIDEZ del oráculo global que el diseño usa en D5; probablemente coincidencias casi exactas de bordes plegados que el overlay no ve con su `eps`). No se ha tocado `flat_layers`.
+**Decisión del usuario (2026-12-07): aceptar el criterio** «tira exacta siempre + abanico 2D donde es estable por giro» y cerrar 1.4; la investigación del defecto de `flat_layers` queda como tarea 2.0 con parada antes de 2.5. Las opciones que se consideraron: aceptar este criterio («tira exacta siempre + abanico 2D donde es estable por giro»), o investigar el defecto de `flat_layers` (veredicto `Solved` falso: riesgo de SOLIDEZ del oráculo global que el diseño usa en D5; probablemente coincidencias casi exactas de bordes plegados que el overlay no ve con su `eps`). No se ha tocado `flat_layers`.
 
 ### Decisiones tomadas (consistentes con design, no estaban escritas)
 
