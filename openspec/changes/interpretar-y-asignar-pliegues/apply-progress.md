@@ -835,3 +835,8 @@ Qué se mide: import con roles → planarizado con `engine::planar` (caja de los
 
 ### Siguiente
 Lote 6 (documento y `.origami` v2). Antes, decidir las «Decisiones abiertas» de la 5.8b (el ajuste del dragón y la completación `Unavailable`), que condicionan 11.1/11.3.
+
+### Decisión del usuario tras la 5.8b (2026-12-07)
+
+- Ajuste a rejilla: la rejilla sale de `infer_noisy_lattice` con subdivisión y familias (8.3). Se descartan subir `SNAP_MAX_MOVE_CELLS` y el ajuste parcial: el criterio «todo o nada» se mantiene. Motivo: un vértice a 0,5 celdas suele estar en otra subdivisión o en un cruce de diagonales, no ser ruido.
+- Los dos defectos de la 5.8b se apuntan y no se arreglan ahora: 8.3b (pegar los extremos del gris al promover) y 11.3a (completación con candidata casi colineal). Quedan 45 pendientes.
