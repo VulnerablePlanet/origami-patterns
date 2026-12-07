@@ -840,3 +840,69 @@ Lote 6 (documento y `.origami` v2). Antes, decidir las «Decisiones abiertas» d
 
 - Ajuste a rejilla: la rejilla sale de `infer_noisy_lattice` con subdivisión y familias (8.3). Se descartan subir `SNAP_MAX_MOVE_CELLS` y el ajuste parcial: el criterio «todo o nada» se mantiene. Motivo: un vértice a 0,5 celdas suele estar en otra subdivisión o en un cruce de diagonales, no ser ruido.
 - Los dos defectos de la 5.8b se apuntan y no se arreglan ahora: 8.3b (pegar los extremos del gris al promover) y 11.3a (completación con candidata casi colineal). Quedan 45 pendientes.
+
+
+## Lote 6 — Documento y `.origami` v2 (2026-12-07)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`, HEAD de partida b125c67. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p <crate> --profile ci -j 2 --lib <filtro>`. Mutantes con un script (copia de respaldo, mutación, test, restauración) comprobado con `md5sum` antes y después; todos los archivos quedaron restaurados.
+
+### Compatibilidad de archivos (lo delicado)
+- DORADO v1: ANTES de tocar nada se escribió, con el código de HEAD b125c67, `formats/tests/fixtures/proyecto_v1_dorado.origami` (md5 `841d02f3fa76cac40349e218bc70ff40`; documento con cuadrado, M/V/corte, referencia, grupo, capa bloqueada, 2 guías y vista). Después del cambio, `project_version_1_sin_unfolded` escribe el mismo documento con `save_project` y exige IGUALDAD BYTE A BYTE con ese archivo, y abre el archivo con el código nuevo (documento, nombre, vista y versión 1 iguales). El archivo lleva `-text` en `.gitattributes` (como `update_check/testdata`) para que `autocrlf` no lo traduzca en Windows.
+- No hay otros `.origami` ni dorados en el repositorio (`git ls-files`: solo JSON de `engine/tests/fixtures`, que no son proyectos). Los proyectos reales del usuario NO se tocaron. Lo que sí cubre el camino real son los tests de `project-store` (219+39+43+… = 304 verdes) y `client` (`project_session` 163, `file_io` 65, `editor` 76), que guardan y reabren proyectos por `save_project`/`load_project`.
+- Un documento con roles y «sin asignar» pero SIN «sin plegar» sigue siendo versión 1 (el CP es el de siempre; un lector antiguo ignora el campo `info` desconocido, que ningún `Element` rechaza porque no hay `deny_unknown_fields`).
+- Lector antiguo ante v2: el patrón existente es `ProjectError::UnsupportedVersion {found, supported}` (la carga rechaza `version > tope` con error explicable; el almacén lo lista como `Damaged` con el motivo y `open` da el error tipado). HEAD tenía `PROJECT_VERSION = 1` y `if file.version > PROJECT_VERSION`: una v2 ya fallaba en esas builds, sin plegar nada. Se fijó con `load_project_up_to(json, 1)`, que es exactamente la comprobación del lector de antes.
+
+### 6.1 `stroke_info_default_no_serializa` y `json_antiguo_abre_igual` (`editor-core/src/document.rs`)
+- RED 1 (de compilación, razón correcta): `E0422 cannot find struct ... StrokeInfo` y `E0609 no field info on type Element`. GREEN: `FoldState {Assigned (default), Unassigned, Unfolded}`, `StrokeInfo {role, fold, computed}` (`Default`, `Copy`, `is_default`), `Element.info` con `#[serde(default, skip_serializing_if = "StrokeInfo::is_default")]`, y `EditorDocument::set_stroke_info(id, info)` (solo creases; `LayerLocked`/`NotFound`). `serde_json` entra como dev-dependency de editor-core (no lo tenía; ya está en el lockfile).
+- `json_antiguo_abre_igual` pasó a la primera con el código (es no regresión: el valor por defecto no se escribe, y un elemento escrito a mano con la forma de ANTES abre con `StrokeInfo::default()`); su RED fue el de compilación compartido.
+- Mutantes (4, cazados): M1 sin `skip_serializing_if`; M2 `is_default` ignorando `computed`; M3 `Default` de `FoldState` = `Unassigned`; M4 sin `default` en el campo `info` (lo caza `json_antiguo_abre_igual`).
+
+### 6.2 `split_crease_y_copiar_conservan_info`
+- RED real: `assertion left == right failed: copiar conserva el info; left: StrokeInfo{MvReal, Assigned, false}; right: StrokeInfo{Hinge, Unfolded, true}`. `split_crease` ya heredaba `e.info` desde la 6.1 (lo escribí al añadir el campo); lo que fallaba era el portapapeles. GREEN: `Clipboard.items: Vec<(ElementKind, StrokeInfo)>` (campo privado, sin consumidores fuera) y `paste` reaplica el info. El test cubre además `duplicate_elements`, mover un extremo, reflejar y que una referencia pegada no coja info.
+- Mutantes (4, cazados): S1 `split_crease` con info por defecto; S2 `copy_elements` sin info; S3 `paste` sin reaplicar; S4 la referencia copiada coge un info ajeno.
+
+### 6.3 `to_crease_pattern_unassigned_identico` y `unfolded_sale_como_flat`
+- `to_crease_pattern_unassigned_identico` pasó a la primera (no regresión: `Unassigned` ya usaba el marcador; compara el CP SERIALIZADO entero, con roles y `computed` distintos). `unfolded_sale_como_flat`: RED `left: 0 right: 3` («el trazo sin plegar sale como Flat»). GREEN: un trazo con `info.fold == Unfolded` entra a `planarize` con `SegmentAssignment::Unfolded`; el `kind` del documento NO cambia (sigue guardando el último M/V).
+- Un error de MI test (conté 2 tramos de la vertical, son 3 porque cruza la horizontal y la diagonal) lo corregí antes del verde definitivo.
+- Mutantes (3, cazados): U1 condición `!= Assigned` (lo caza el test de `Unassigned`); U2 `Unfolded`→`Cut` (`planarize` falla); U3 condición `false`.
+- Los brazos provisionales del lote 3 (`SegmentAssignment::Unfolded` en `document.rs`, `editor_panels`, `editor_ui`, `ui`, `style.rs`) se QUEDAN: son los brazos de `match` exhaustivos y el diseño mantiene la variante como entrada de `planarize`. Nada visible cambió.
+
+### 6.4 `hash_cambia_con_fold_no_con_rol`
+- RED: `left != right failed: «sin plegar» cambia el CP: cambia la huella` (misma huella). GREEN: `e.info.fold.hash(&mut h)` tras la etiqueta M/V. Rol y `computed` no entran; volver al estado de antes devuelve la huella de antes; los tres estados se distinguen.
+- Mutantes (4, cazados): H1 sin fold; H2 el rol entra; H3 `computed` entra; H4 solo `Unfolded` entra (no distingue `Unassigned`).
+
+### 6.5 `project_version_1_sin_unfolded` y `project_version_2_con_unfolded` (`formats/src/project.rs`)
+- `project_version_1_sin_unfolded` pasó a la primera (no regresión, ya que el dorado se generó con HEAD). `project_version_2_con_unfolded`: RED `panicked ... con «sin plegar» es v2` (escribía 1). GREEN: `PROJECT_VERSION` pasa a 2 y significa el TOPE que lee y escribe esta build; `PROJECT_VERSION_BASE = 1`; `version_for(doc)` = 2 solo si algún trazo es `Unfolded`; `save_project` escribe `version_for`.
+- Consumidores tocados: el test existente `project_roundtrip_is_identity` afirmaba `loaded.version == PROJECT_VERSION`; ahora `== version_for(&d)` y `== PROJECT_VERSION_BASE`. `project-store/src/store.rs` anotaba `PROJECT_VERSION` en `meta.json` al crear y guardar: con la constante en 2 habría anotado 2 sobre archivos v1, así que usa `version_for(&doc)`; `damaged_meta` usa `PROJECT_VERSION_BASE` (el valor de siempre). Test añadido `the_meta_format_version_follows_the_written_file` (2 mutantes cazados: P1 anotar siempre 1, P2 `create` con otra versión). Este test lo escribí DESPUÉS del cambio del almacén (que es un arreglo de consumidor exigido por cambiar la constante): no tuvo RED propio, pero sus dos mutantes lo prueban.
+- `client`, `figure-protocol` y el resto compilan sin tocar (ningún otro uso de `PROJECT_VERSION`).
+- Mutantes (4 en formats, cazados): `version_for` siempre 2 / siempre 1 / `fold != Assigned` / `!info.is_default()`.
+
+### 6.6 `ida_y_vuelta_unfolded_conserva_estado_y_rol` y `version_futura_avisa_no_pliega_en_silencio`
+- RED de compilación: `E0425 cannot find function load_project_up_to`. GREEN: `load_project` delega en `load_project_up_to(json, PROJECT_VERSION)`. `ida_y_vuelta...` (cuatro trazos con info distinto, versión 2, mismos bytes al volver a guardar, y el CP del reabierto trae la bisagra como `Flat`) pasó a la primera con el código de 6.1-6.5. Un error de mi test (el dorado tiene un pliegue colgante a propósito y no planariza) lo resolví con un documento limpio para la parte del CP.
+- `version_futura...`: el lector de tope 1 ante una v2 da `UnsupportedVersion{found:2, supported:1}` con aviso explicable, la v3 se rechaza con tope 2 y la v1 sigue abriendo.
+- Mutantes (5, cazados): R1 `>=`, R2 sin comprobación, R3 `load_project` con tope 1, R4 `role` con `serde(skip)`, R5 `fold` con `serde(skip)`.
+
+### 6.7 `invertir_todo_una_mutacion` (+ `invertir_todo_con_capa_bloqueada_no_toca_nada`)
+- RED de compilación: `E0599 no method named invert_all`. GREEN: `EditorDocument::invert_all() -> Result<usize, DocumentError>`: cambia M↔V de todo trazo con rol `Contour{..}` y asignación M/V, en UNA llamada (el historial por instantáneas la deshace con un solo Ctrl+Z); todo o nada: si un contorno está en una capa no editable, `Err(LayerLocked)` y nada cambia (una polaridad a medias rompería la paridad global). Doble inversión = documento de antes; crestas, bisagras y `MvReal` no se tocan.
+- Mutantes (5, cazados): I1 todos los roles, I2 sin guarda de bloqueo, I3 el valle no se invierte, I4 cuenta mal, I5 solo invierte dos.
+
+### Decisiones tomadas (no estaban escritas)
+- `PROJECT_VERSION` = 2 es el TOPE de lectura/escritura y NO «la versión que se escribe»; esa la decide `version_for`. Alternativa descartada: dejar `PROJECT_VERSION = 1` y una constante nueva para el tope (rompía la lectura semántica del nombre para todos los consumidores).
+- `Reference` (el elemento) no lleva `StrokeInfo` útil: `set_stroke_info` solo acepta creases (`NotFound` en referencias). La 8.1 decide cómo entra el rol `Reference` del import.
+- `invert_all` es todo o nada ante capas bloqueadas (no parcial) y solo toca M/V (los cortes quedan).
+- `validation_hash` hashea el `FoldState` de TODA crease (también `Assigned`): cambia el valor numérico de la huella respecto a antes, pero es una caché en memoria y no se persiste.
+- Fin de línea: `rustfmt` convirtió a LF `formats/src/project.rs` y `project-store/src/store/tests.rs` (estaban en CRLF); los devolví a CRLF. Git los normaliza de todos modos (índice LF).
+
+### Riesgos
+- Un lector ANTERIOR que abra un archivo v1 con roles escritos (sin «sin plegar») ignora `info` y al guardar lo pierde. Es el coste de no subir la versión por el rol, y lo pide el diseño (CP idéntico).
+- `Cargo.lock` cambia en una línea (la dev-dependency `serde_json` de editor-core).
+- La UI (ver roles, «Invertir todo», editar «sin plegar») es del lote 10: hoy nada del cliente llama a `set_stroke_info` ni a `invert_all`.
+
+### 6.8 Cierre del lote 6 — verificación (todo `--profile ci`, `-j 2`, `CARGO_PROFILE_TEST_DEBUG=0`)
+- `cargo test -p editor-core`: 190 passed, 0 failed (lib 166; antes 182: +8). `-p formats`: 334 passed, 0 failed, 28 ignored (+4). `-p engine`: 676 passed, 0 failed (sin cambios). `-p figure-protocol`: 83 passed, 0 failed, 31 ignored. `-p project-store`: 304 passed, 0 failed (+1). `-p client --lib file_io`: 65/0; `project_session`: 163/0 (1 ignored); `editor`: 76/0.
+- `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings` limpios; `cargo check -p client --target wasm32-unknown-unknown --profile ci` verde.
+- Mutantes del lote: 4 + 4 + 3 + 4 + 6 + 5 + 5 = 31 probados, 31 cazados; ningún equivalente ni superviviente.
+- Gotchas: (1) un patrón de mutación mal escapado (`\&\&` literal, o `\n` sin traducir) no mutó o no compiló: un mutante que «pasa» sin diff es un script roto; mirar siempre «restaurado OK» y que el test FALLE por la aserción esperada; (2) `rustfmt` cambia el fin de línea del archivo entero si lo normaliza; (3) `ProjectError` deriva `PartialEq`: se puede comparar el `Err` entero.
+
+### Siguiente
+Lote 7 (exportar «sin plegar» a FOLD/`.cp`/SVG/PDF y reimportar como `Reference`). El lote 8 aplica roles al importar (`document_from_crease_pattern_with` → `set_stroke_info`) y `Flat`→`Unfolded` al aplicar la asignación.
