@@ -783,3 +783,55 @@ Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat
 
 ### Siguiente
 Lote 5 (import con roles, `formats`). Para el lote 8: `editor-core` tiene que traducir su rejilla con ruido (`infer_noisy_lattice`, aún no escrita) a `Lattice`, aplicar `Snap` moviendo vértices, `Completion` como trazos `Completion`/`Unassigned`/`computed` y `PromoteReference` cambiando el rol/estado de esos trazos (y `InterpretParams::promote_references` sigue siendo global: la granularidad por trazo es del 8).
+
+## Lote 5 — Import con roles (`formats`) (2026-12-07)
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p formats --profile ci -j 2 --lib <filtro>` (o `--test <archivo>`). Mutantes con un script (copia de respaldo, mutación, test, restauración) comprobado por `md5sum`. Fixtures: `dragon.pdf` copiado (el original NO se tocó) a una carpeta del scratchpad apuntada por `ORIGAMI_FIXTURES`.
+
+### Qué se entrega
+- `formats/src/conventions.rs` (nuevo, 5.1): `Hue {Green, Brown, Red, Blue, Gray, Black, Other}` + `Hue::from_rgb`, `Convention::Lang`, `detect(no_es_monte_valle, tonos)` y `roles_from_assignments(cp)` (M/V→`MvReal`, borde y corte→`Border`, `Flat`→`Reference`).
+- `pdf_import.rs` (5.2-5.4): el tono viaja como 4.º elemento de `ColoredSeg` por TODO el curado (poda, curado, soldadura, partido); al final, `PdfOutcome.roles` (uno por pliegue, en paralelo a `cp.creases`). Convención de Lang = Maekawa roto (`assignment_not_mountain_valley`) ∧ paleta ⊂ Lang con algún color estructural: verde→`Contour{0}`, marrón→`Contour{1}`, rojo→`Ridge`, azul→`Hinge`, borde→`Border`. Sin convención: `Free` si Maekawa falla, `MvReal` si se cumple. El gris deja de tirarse: entra DESPUÉS del curado como pliegue `Flat` + `Reference`, con su geometría exacta (sin curar: no mueve nada del patrón; los vértices del patrón conservan su índice). La nota `AuxiliaryIgnored` pasó a `AuxiliaryAsReference` (texto nuevo en `importers.rs`).
+- `registry.rs`/`importers.rs` (5.5-5.7): `PatternImport.roles: Option<Vec<CreaseRole>>` (todos los importadores devuelven `Some`); FOLD/`.cp`/SVG/PNG por `roles_from_assignments`; PDF por los suyos. La nota no-M/V sigue sin mensaje y ahora ALIMENTA la clasificación.
+- Consumidores: `client/src/file_io.rs` (un test construía `PatternImport` a mano: `roles: None`). Nada más usa `PdfOutcome`/`PatternImport` por literal; `figure-protocol` y `editor-core` solo leen `.cp` y `.notes`.
+
+### Evidencia TDD (RED / GREEN / mutación)
+- 5.1 `detecta_lang_por_paleta_y_maekawa`: RED de compilación NO puro (escribí test e implementación juntos); el primer verde falló por un HALLAZGO real: con radio 0,18 el AZUL de ORIPA (0,2, 0,45, 0,9) cae en «azul de Lang» (distancia 0,18; su rojo a 0,19). Radio fijado en 0,1 (los colores del `dragon.pdf` caen a 0). Mutantes (4, cazados): sin Maekawa, `Other` no veta, sin «algún estructural», radio 0,2.
+- 5.2-5.4: RED de compilación (E0609 `roles`, E0599 `AuxiliaryAsReference`), GREEN a la primera tras implementar. Tests: `clasifica_roles_lang`, `colores_ambiguos_son_libres` (fuera de paleta Y Lang con un color ajeno), `gris_es_referencia_no_se_tira` (geometría exacta, mismos pliegues con y sin gris, repetido/degenerado no se duplica). Mutantes (10, todos cazados): paridad del marrón, rojo↔azul, sin papel de borde, `detect` sin vetar `Other`, `Free`→`MvReal`, gris `take(0)`, `Reference`→`Free`, gris como `Mountain`, sin dedupe, sin descartar degenerados. Dos tests existentes cambiaron de aserción (el gris ahora entra como `Flat`): `el_gris_neutro_es_auxiliar_y_no_pliega` y `una_auxiliar_gris_en_un_vertice_bloqueante_se_senala_y_no_se_pliega` cuentan PLIEGUES, no creases.
+- 5.5-5.7: RED de compilación (E0609 `PatternImport.roles`). Tests: `roles_paralelos_a_creases` (PDF, `.cp` forzado), `mv_real_en_fold_cp_svg_png` (FOLD, `.cp`, SVG y PNG reales), `cp_codigo_4_es_referencia` (`.cp` 4 y 0, FOLD `F` y `U`), `nota_no_mv_alimenta_roles_sin_mensaje` (también Lang-colores con Maekawa cumplido ⇒ `MvReal`). Mutantes (8, cazados): roles `None` en PDF / en `patron` / en `.cp` forzado, la nota con mensaje, `MvReal`→`Free`, `Flat`→`MvReal`, `Border`→`Reference`, `detect(true, ..)` (ignorar Maekawa; lo caza el caso Lang+Maekawa).
+- 5.8 `import_dragon_roles_y_coordenadas` (`#[ignore]`, `formats/tests/import_dragon_roles_test.rs`): 421 trazos = 75 `Contour{0}` + 68 `Contour{1}` + 168 `Ridge` + 108 `Hinge` + 2 `Reference`, 0 `Border` (los 6 trazos negros son una firma que la poda quita: `PrunedAnnotation{6}`; el papel sale de la caja), 0 `Free`/`MvReal`; nota `AssignmentNotMountainValley{196, 0}`. COMPARACIÓN con el import previo (volcado con el código de `7bbc0ed` ANTES de tocar nada, guardado junto al PDF, fuera del repo): 192 vértices / 419 pliegues antes; ahora 194 vértices (los 2 nuevos son extremos del gris) / 419 pliegues propios + 2 grises; los 192 vértices, y cada pliegue con su asignación, IDÉNTICOS bit a bit (diferencia máxima 0). Mutantes (2, cazados): azul→`Ridge`, gris `take(1)`.
+
+### 5.8b — MEDICIÓN del dragón de punta a punta (`formats/tests/dragon_interpretar_test.rs`, `#[ignore]`, `--profile ci`, mediana de 3)
+Qué se mide: import con roles → planarizado con `engine::planar` (caja de los pliegues; los roles se reparten a los tramos por GEOMETRÍA porque el documento aún no guarda rol: lote 6) → `ProposalJob` con la rejilla INFERIDA en el test (22 divisiones, celda 16,971; 96,9 % de los vértices a ≤ 0,1 celdas) → propuestas aplicadas → `InterpretJob`.
+- Patrón planarizado: 326 vértices, 723 pliegues, 398 caras (40 `Border`, 135+130 contornos, 184 crestas, 230 bisagras, 4 `Reference`: los 2 trazos grises, partidos por el planarizado).
+- Hallazgo previo: los extremos del gris quedan a ~0,04 de un vértice (el import no los cura a propósito) y `planar` rechaza el pliegue colgante; en el test se pegan a ≤ 5e-4 del dibujo (2 de 4 extremos). Lo que el lote 8 tendrá que hacer al promover una referencia.
+- `InterpretJob` SIN propuestas, tope 400: `NotFlat` (115 vértices), 327 unidades (326 de tablas + 1 de codificación), 6,7 ms. Por etapa: tablas 326 unidades / 6,6 ms; codificación 1 / 0,1 ms; SAT y capas globales: NO se alcanzan. Motivos: 98 Kawasaki en (1e-4, 0,1]°, 13 Kawasaki > 0,1°, 4 impares.
+- `ProposalJob`: mediana 20,6 ms (tablas 326 unidades / 6,5 ms, candidatas 1, resto 13,9 ms). Salida: NINGUNA propuesta. El ajuste NO se propone porque 10 vértices quedan a más de 0,1 celdas de la rejilla (máx 0,50): «no se ajusta a medias». Completación `Unavailable("asignaciones en conflicto (Mountain sobre Valley) en el tramo cercano a (51.68, 340.00) …")`: el patrón aumentado no se pudo rehacer.
+- `InterpretJob` con (las no-propuestas) aplicadas, tope por defecto (400): `NotFlat` (115 vértices), 327 unidades, mediana 6,5 ms (6,3-6,6). Con 4000 («insistir»): idéntico (6,3 ms; nunca llega a las capas globales, así que el tope no interviene).
+- Veredicto: ni `TooExpensive` ni lento ⇒ la PARADA M2 literal NO se dispara. Pero el dragón NO se resuelve de punta a punta con lo del lote 4: lo bloquea el residuo Kawasaki (los 117 vértices del lote 0), que solo arregla el ajuste, y el ajuste está vetado por 10 vértices fuera de rejilla. Es la decisión de la 11.1 (`SNAP_MAX_MOVE_CELLS`, PARADA C), adelantada: ver «Decisiones abiertas».
+
+### Decisiones tomadas (no estaban escritas)
+- El gris entra SIEMPRE como `Reference` (cualquier PDF, no solo Lang): lo exige la spec («MUST NOT descartarse») y 7.4 lo da por hecho al reimportar. El editor lo mostrará como referencia (`Flat` → `add_reference`). La nota `AuxiliaryIgnored` se sustituyó (no se conserva una variante que miente).
+- El gris no entra al curado ni a la poda: es lo que garantiza «coordenadas idénticas» (comprobado bit a bit) a costa de que sus extremos no se enganchen (ver hallazgo de 5.8b).
+- Radio de color 0,1 (no 0,18): el azul/rojo de ORIPA no deben leerse como Lang. [S]: una sola fuente medida (el dragón); un PDF de Lang con otros tonos cae a `Free`, el comportamiento de hoy.
+- El estado `Unassigned` de la 5.2 NO es del lote 5: el `cp` conserva el marcador M/V (como pide D2) y el estado lo pone el lote 8 (8.1) al crear el elemento.
+- `Cut` → `Border` en `roles_from_assignments` (frontera libre, sin variable); `CreaseRole` no tiene variante de corte.
+- Las tareas 5.5-5.7 viven en `formats/src/importers.rs` (tests unitarios por el registro), no en `formats/tests`: usan `pdf_note_text`, privado. Los PDF sintéticos compartidos están en `pdf_import::fixtures` (`#[cfg(test)]`).
+- Los ficheros del árbol de trabajo están en CRLF (autocrlf) y los guardé en LF al editar con Python: git los normaliza; no hay ruido en el diff.
+
+### Decisiones abiertas (para el usuario)
+1. El ajuste a rejilla del dragón: o se sube `SNAP_MAX_MOVE_CELLS`, o se ajustan solo los vértices que están a ≤ umbral (ajuste parcial, hoy descartado por diseño «no a medias»), o la rejilla se infiere por familias/zonas (`infer_noisy_lattice`, lote 8). Sin ello, 98+13 vértices del dragón siguen en `NotFlat`.
+2. La completación `Unavailable` por «Mountain sobre Valley» en (51.68, 340.00): una candidata cae sobre un trazo existente casi colineal (a 0,003 del borde superior). Es un defecto del lote 4 en geometría ruidosa; se arregla o se acota en la 11.3.
+3. Enganchar los extremos del gris al patrón (curado propio de las referencias) en el import o al promover.
+
+### Riesgos
+- La rejilla del test se infiere por «máximo de vértices a ≤ 0,1 celdas»; si el lote 8 infiere otra, las cifras de propuestas pueden variar.
+- `Free` para cualquier fichero estructural fuera de la paleta de Lang: el asignador de hoy.
+
+### 5.9 Cierre del lote 5 — verificación (todo `--profile ci`, `-j 2`, `CARGO_PROFILE_TEST_DEBUG=0`)
+- `cargo test -p formats`: 334 passed, 0 failed, 28 ignored (lib 290/0/9). `cargo test -p engine`: 676/0/11 (sin cambios). `cargo test -p editor-core`: 182/0/0. `cargo test -p figure-protocol`: 83/0/31. `cargo test -p client file_io`: 65/0 (el único cambio en client es un literal de test).
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --profile ci -- -D warnings` y `cargo check -p client --target wasm32-unknown-unknown --profile ci`: limpios.
+- Commits: `fabd09e` (5.1), `f372708` (5.2-5.7), `102e53e` (5.8) y el de la 5.8b + cierre. Mutantes del lote: 26 probados, 26 cazados (4 + 10 + 8 + 2 + 2); ningún equivalente ni superviviente. La 5.8b es una medición, sin mutantes.
+- Gotchas: (1) `python open(..,'w')` en Windows escribe CRLF: usar `newline=''`; (2) el import del PDF NO cura el gris; (3) `planar` rechaza un pliegue colgante, así que un `Reference` que no toca el patrón rompe el planarizado de quien lo incluya.
+
+### Siguiente
+Lote 6 (documento y `.origami` v2). Antes, decidir las «Decisiones abiertas» de la 5.8b (el ajuste del dragón y la completación `Unavailable`), que condicionan 11.1/11.3.
