@@ -5,11 +5,13 @@
 //! - [`table`]: tablas locales por vértice (interior y de borde), troceables y con caché.
 //! - [`encode`]: la codificación SAT de las tablas (selector por tupla, `P` única, activaciones).
 //! - [`job`]: `InterpretJob`, la máquina de estados reanudable (tablas → SAT).
+//! - [`nogood`]: el nogood del bucle global (qué cambiar para no repetir un conflicto).
 //! - [`sat`]: envoltorio del solver SAT (BatSat).
 
 pub mod domain;
 pub mod encode;
 pub mod job;
+pub(crate) mod nogood;
 pub mod role;
 pub mod sat;
 pub mod table;

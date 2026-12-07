@@ -238,6 +238,75 @@ fn count_unchecked(tables: &LocalTables) -> usize {
         .count()
 }
 
+/// El patrón CP' que ven las capas globales para un modelo local, con sus libres.
+pub(crate) struct GlobalInput {
+    /// CP con lo «sin plegar» en `Flat`, los contornos con la M/V de la `P` y los `MvReal`
+    /// con la suya.
+    pub(crate) cp: CreasePattern,
+    /// Plegados con M/V LIBRE: los decide el global.
+    pub(crate) free: Vec<bool>,
+    /// Índices (de la entrada) de lo que queda «sin plegar».
+    pub(crate) unfolded: Vec<usize>,
+}
+
+impl GlobalInput {
+    /// Las capas sobre CP'. Sin NINGÚN libre también se buscan: una M/V fijada puede no
+    /// tener orden.
+    pub(crate) fn job(&self, params: AssignParams) -> MvAssignJob {
+        if self.free.iter().any(|&f| f) {
+            MvAssignJob::new(&self.cp, &self.free, params)
+        } else {
+            MvAssignJob::new_checking(&self.cp, params)
+        }
+    }
+}
+
+/// CP' a partir del modelo local: lo «sin plegar» pasa a `Flat`; contornos y `MvReal` quedan
+/// FIJADOS; el resto, plegado y LIBRE. `domains` y `model` van en paralelo a `cp.creases`.
+pub(crate) fn global_input(
+    cp: &CreasePattern,
+    domains: &[Option<CreaseDomain>],
+    model: &[CreaseValue],
+) -> GlobalInput {
+    let mut cp = cp.clone();
+    let mut free = vec![false; cp.creases.len()];
+    let mut unfolded = Vec::new();
+    for (i, value) in model.iter().enumerate() {
+        let c = &mut cp.creases[i];
+        match (*value, domains[i]) {
+            // Borde, auxiliar, referencia sin promover: no se pliegan. Un M/V de marcador
+            // (referencia sin promover) pasa a `Flat`; el resto queda como estaba.
+            (CreaseValue::NotVariable, _) => {
+                if c.assignment.is_fold() {
+                    c.assignment = CreaseAssignment::Flat;
+                }
+            }
+            (CreaseValue::Unfolded, _) => {
+                c.assignment = CreaseAssignment::Flat;
+                unfolded.push(i);
+            }
+            (CreaseValue::Folded { mountain }, Some(d)) => match d.mv {
+                // El M/V real, tal cual.
+                MvDomain::Drawn => {}
+                // Contorno: lo que dicta la `P` del SAT.
+                MvDomain::Parity(_) => {
+                    c.assignment = if mountain {
+                        CreaseAssignment::Mountain
+                    } else {
+                        CreaseAssignment::Valley
+                    };
+                }
+                // Plegado y LIBRE: lo decide el global.
+                MvDomain::Free => free[i] = true,
+            },
+            (CreaseValue::Folded { .. }, None) => {
+                unreachable!("un pliegue plegado tiene dominio")
+            }
+        }
+    }
+    GlobalInput { cp, free, unfolded }
+}
+
 impl InterpretJob {
     /// `roles` va en paralelo a `cp.creases`. Un pliegue que no es M/V en el patrón (borde,
     /// auxiliar, corte) no es variable, tenga el rol que tenga.
@@ -380,51 +449,11 @@ impl InterpretJob {
         }
     }
 
-    /// CP\' y los libres a partir del modelo local, y arranque de las capas.
+    /// CP' y los libres a partir del modelo local, y arranque de las capas.
     fn start_global(&self, model: &[CreaseValue], unchecked: usize) -> State {
-        let mut cp = self.cp.clone();
-        let mut free = vec![false; cp.creases.len()];
-        let mut unfolded = Vec::new();
-        for (i, value) in model.iter().enumerate() {
-            let c = &mut cp.creases[i];
-            match (*value, self.domains[i]) {
-                // Borde, auxiliar, referencia sin promover: no se pliegan. Un M/V de marcador
-                // (referencia sin promover) pasa a `Flat`; el resto queda como estaba.
-                (CreaseValue::NotVariable, _) => {
-                    if c.assignment.is_fold() {
-                        c.assignment = CreaseAssignment::Flat;
-                    }
-                }
-                (CreaseValue::Unfolded, _) => {
-                    c.assignment = CreaseAssignment::Flat;
-                    unfolded.push(i);
-                }
-                (CreaseValue::Folded { mountain }, Some(d)) => match d.mv {
-                    // El M/V real, tal cual.
-                    MvDomain::Drawn => {}
-                    // Contorno: lo que dicta la `P` del SAT.
-                    MvDomain::Parity(_) => {
-                        c.assignment = if mountain {
-                            CreaseAssignment::Mountain
-                        } else {
-                            CreaseAssignment::Valley
-                        };
-                    }
-                    // Plegado y LIBRE: lo decide el global.
-                    MvDomain::Free => free[i] = true,
-                },
-                (CreaseValue::Folded { .. }, None) => {
-                    unreachable!("un pliegue plegado tiene dominio")
-                }
-            }
-        }
-        // Sin NINGÚN libre también se buscan las capas: una M/V fijada puede no tener orden.
-        let job = Box::new(if free.iter().any(|&f| f) {
-            MvAssignJob::new(&cp, &free, self.params.assign)
-        } else {
-            MvAssignJob::new_checking(&cp, self.params.assign)
-        });
-        State::Global(Box::new(GlobalRun { job, unfolded, unchecked, rounds: 1 }))
+        let input = global_input(&self.cp, &self.domains, model);
+        let job = Box::new(input.job(self.params.assign));
+        State::Global(Box::new(GlobalRun { job, unfolded: input.unfolded, unchecked, rounds: 1 }))
     }
 
     fn global_outcome(g: GlobalRun) -> InterpretOutcome {
