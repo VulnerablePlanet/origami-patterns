@@ -332,3 +332,40 @@ Lecturas:
 - Limitación: sin roles, «fijar una fracción de M/V real» no imita «solo contornos fijados» (265 tramos por paridad en el dragón); es un sustituto de coste, no de estructura.
 
 Verificación: `cargo fmt --check -p engine` y `cargo clippy -p engine --all-targets --profile ci -- -D warnings` limpios (clippy pidió `is_multiple_of` en el test; corregido).
+
+## Lote 2 — 2.2 a 2.4: SAT con núcleo, codificación y `InterpretJob` (2026-12-06)
+
+Modo: Strict TDD. Rama `feat/asignacion-automatica-y-reparacion`, worktree `C:\Projects\origami-patterns-asignacion`. Comando: `CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 --lib <filtro>`. Commits: 2.2 `6bc5505`, 2.3 `5d883bc`, 2.4 `b18d1d8`.
+
+### Evidencia TDD
+
+| Tarea | RED (razón correcta) | GREEN | Mutación (tras verde) |
+|---|---|---|---|
+| 2.2 `sat_unsat_core_localiza_asunciones` | E0599: `SatSolver::unsat_core` no existe (4 usos) | `sat.rs`: guarda las asunciones de la última llamada y filtra las que están en el conflicto de BatSat (`unsat_core_contains_var`) | quitar el filtro (devuelve todas) → FALLA; quitar la guarda `ultima_unsat` → SOBREVIVE, EQUIVALENTE (BatSat vacía el conflicto en cada `solve`; la guarda es defensiva) |
+| 2.3 `encode_selector_por_tupla_y_paridad_unica` | E0425: `encode`, `Encoding`, `Lit` no existen | `encode.rs`; verde a la primera, con «el test no es vacío» asertado (hay tuplas permitidas y prohibidas, y al menos una `P` válida) | paridad ignorada (`m = P` siempre); sin cláusula de M/V del selector; tabla vacía sin forzar `¬act`; `P` con polaridad inicial falsa; una `P` por contorno (en vez de UNA) → las 5 FALLAN |
+| 2.4 `interpret_job_independiente_del_troceo` (+ `rebanadas_de_sat_no_cambian_el_veredicto_y_el_tope_corta`) | E0422/E0425/E0433: `InterpretJob`, `InterpretParams`, `InterpretOutcome`, `InterpretStatus`, `CreaseValue`, `SatRun` no existen | `job.rs`; un caso por veredicto local (Solved local, NotFlat, LocallyUnsat) con `step(1)` vs `step(u64::MAX)` y rebanada de SAT de 1 conflicto | tope que corta siempre; `step` ignora `max_units`; núcleo = todas las activaciones; sin puerta de `NotFlat`; modelo con monte siempre falso; rebanada ignorada → las 6 FALLAN |
+
+Un error de TEST propio, corregido antes de dar nada por bueno: la primera versión de `rebanadas_de_sat_...` usaba el palomar PHP(9,8) «sin tope», que NO termina (el spike del lote 0 lo medía con tope 20 000); se pasó a PHP(8,7) para el veredicto y PHP(10,9) con tope 100 para el corte.
+
+### Decisiones tomadas (consistentes con el diseño, no estaban escritas)
+
+- `SatSolver::unsat_core()` devuelve `Vec<Lit>` con las asunciones TAL CUAL se pasaron (no las negadas del conflicto de MiniSat) y en el orden de la última llamada; vacío si la última llamada no fue `Unsat`.
+- `Encoding { solver, creases (Option<CreaseLits{fold, mountain}> por pliegue), activations (un literal por vértice con tabla o con tabla vacía), parity (la P única) }`. Los pliegues `Always` fijan `f` con cláusula unitaria; `Drawn` fija `m` a la M/V dibujada; `Parity(p)` NO crea variable (`m = P` o `¬P`). Tabla vacía: `a` queda forzada a falso, así asumirla es `Unsat` con ella sola en el núcleo. `Unchecked` y `Unmodellable` no llevan activación. Polaridades iniciales: `P` verdadera (verde = monte), `f` plegado, `m` libre = M/V dibujada.
+- `InterpretJob::new` devuelve `Result` (longitud de `roles` distinta de `cp.creases`), no `Self` como en el esbozo de «Interfaces» del diseño; nadie lo usa aún fuera de `engine::assignment`. Un trazo cuyo `assignment` no es M/V (borde, auxiliar, corte) no es variable, tenga el rol que tenga. `InterpretParams { sat_slice, sat_conflict_cap, promote_references, tables }`: `promote_references` es GLOBAL (todas las `Reference` o ninguna); la granularidad por trazo llega con las propuestas (lote 4/8).
+- Unidades de `step`: un vértice (tablas), una (codificar, que incluye la puerta de `NotFlat`), una rebanada de `SAT_SLICE` conflictos (SAT). `SAT_SLICE = 1000` y `SAT_CONFLICT_CAP = 100 000` son PROVISIONALES hasta la calibración (11.2); mismas en escritorio y web.
+- Veredictos de ESTE lote: `NotFlat{vertices, unchecked}`, `LocallyUnsat{vertices}`, `TooExpensive{stage, explored}` (con `Stage::{Local, Global, Rounds}` ya declarado) y `LocalSolution{creases, unchecked}`. `LocalSolution` es el modelo del SAT local (un `CreaseValue::{NotVariable, Unfolded, Folded{mountain}}` por pliegue) y es la ENTRADA de la 2.5 (SAT → `MvAssignJob`), que lo convertirá en `Assigned`; las variantes globales y el cierre del enum son la 2.9. `unchecked` cuenta `Unchecked` y también `Unmodellable` (estrella no modelable: sin restricción local, decide el global).
+- `SatRun` (crate-privado) aísla la rebanada y el tope del SAT para probarlos sin una pila de tablas: `step()` = UNA llamada a `solve` con presupuesto `slice`; `Some(Undef)` solo cuando se gastó el tope (nunca `Unsat`). La 2.8 reutiliza esto.
+- Pequeños cambios a código de lotes previos: `TableJob::done()` (progreso) y los helpers de los tests de `table.rs` pasan a `pub(crate)` para reutilizarlos en `encode.rs` y `job.rs`.
+
+### Mutantes no probados (declarado)
+
+Quitar el filtro `is_fold()` de `InterpretJob::new` no rompe ningún test: los tests solo usan `Border` como rol de los bordes. No se añadió test (un trazo `Flat`/`Cut` con rol de pliegue no aparece hasta el import, lote 5); queda anotado.
+
+### Tests corridos (todos `--profile ci`)
+- `cargo test -p engine --profile ci -j 2 --lib`: 99 passed, 5 ignored (los spikes y mediciones).
+- `--test mv_assign_test --test flat_fold_test`: 14 + 25 passed (sin regresión de `mv_assign`/`flat_fold`).
+- `cargo check -p engine --target wasm32-unknown-unknown --profile ci`: verde (target instalado).
+- `cargo fmt -p engine` y `cargo clippy -p engine --all-targets --profile ci -- -D warnings`: limpios antes de cada commit.
+
+### Siguiente
+2.5: del `LocalSolution` al `MvAssignJob` (CP' con `¬f` → `Flat`, contornos y `MvReal` fijados) y primer veredicto global `Assigned` en `engine/tests/interpret_assign_test.rs`.
