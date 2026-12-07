@@ -258,3 +258,53 @@ Commit: `6066511 fix(engine): el eps adaptativo del overlay solo acepta grafos f
 
 ### Siguiente
 2.1 (medir el dragón con `work_cap` 400, PARADA M). El oráculo global de D5 queda sin los veredictos falsos medidos; queda el residuo de rasgos por debajo del `eps` (error, no veredicto).
+
+## Lote 2 — 2.1: medir el dragón con `work_cap` 400 — MEDIDA, BLOQUEADA POR EL FIXTURE (PARADA M pendiente de decisión)
+
+Modo: Strict TDD (la 2.1 es una medición `#[ignore]`: sin RED/GREEN; el test compila, es determinista y deja los números impresos). Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`. Máquina: Intel Core i5-14400, 31,8 GB, Windows 11. Perfil de TODAS las cifras: `--profile ci` (release + debug-assertions + overflow-checks), `-j 2`; nunca debug.
+
+Comando: `ORIGAMI_DRAGON_PROJECT=<project.origami del dragón> CARGO_PROFILE_TEST_DEBUG=0 cargo test -p engine --profile ci -j 2 --test dragon_capas_test <filtro> -- --ignored --nocapture --test-threads=1`. Archivo nuevo `engine/tests/dragon_capas_test.rs` (no existía: el diseño lo citaba como fuente de los 0,8 s, pero ese test no está en el repo ni en el historial de git).
+
+### 2.1 tal como está escrita: NO SE PUEDE medir el trabajo de búsqueda
+
+`MvAssignJob::new` sobre el dragón con TODOS los pliegues libres (los contornos de borde `B` no cuentan) y `work_cap` por defecto (400):
+
+| Dragón | Veredicto | Unidades | Tiempo (7 reps, mediana / min / max) |
+|---|---|---|---|
+| FOLD importado `fold-255c3e0/dragon_drop_cp.fold` (324 vértices, 717 pliegues, 394 caras) | `NotFlat`: 298 hallazgos = 149 `LocalFlatFold` + 149 `VertexHolonomy` (vértice 15: 0,031 de desplazamiento) | 0 | 1,01 / 0,97 / 1,29 ms |
+| `project.origami` «dragon» del usuario (mismo patrón planarizado) | idéntico (298 hallazgos) | 0 | 1,09 / 1,04 / 1,22 ms |
+| ídem con `rel_tolerance` 1e-3 (≈ 0,1°) | `NotFlat`: 185 = 2 `DegenerateCrease` + 149 `LocalFlatFold` + 34 `VertexHolonomy` | 0 | 1,08 ms |
+| ídem con `rel_tolerance` 1e-4 | `NotFlat`: 237 = 149 + 88 | 0 | 1,26 ms |
+| ídem ajustado a la rejilla de 22 (44 con medios) y trazos colapsados descartados (318 vértices, 711 pliegues) | `NotFlat`: 152 = 76 `LocalFlatFold` + 76 `VertexHolonomy` | 0 | ~1 ms |
+
+Lectura: el dragón que hay en disco NO PLIEGA PLANO ni con tolerancia holgada ni ajustado a la rejilla (los 34 vértices de holonomía a 1e-3 coinciden con los «34 rotos» del spike del lote 0 y del prototipo). El veredicto no es `TooExpensive` ni `Solved`: la búsqueda NI SIQUIERA EMPIEZA (0 unidades). Los 0,8 s de la propuesta (`h4_contornos.out`, SOLVED, 1 estado) y los 218 s «todo libre» salieron de un dragón REPARADO fuera del repo: ajuste a rejilla + línea gris tratada como pliegue + 3 tramos que faltan + 42 bisagras «sin plegar» (`Flat`) + 265 tramos de contorno fijados por su rol. Esos cuatro ingredientes son justo lo que construyen los lotes 3-5 (roles, propuestas de rejilla y de completación, `Flat`), y los `h4_*.out` y el fixture reparado no existen en disco (buscados en el repo, scratchpads, OneDrive, F:). Reconstruirlo a mano aquí sería inventar geometría (los 3 tramos que faltan no están localizados) y no mediría lo que el diseño promete.
+
+Para cerrar la 2.1 hace falta UNO de estos fixtures (decide el usuario): (a) el dragón reparado como `.origami`/`.fold` (con los roles, o al menos con qué trazos son contorno); (b) adelantar los roles y las propuestas (lotes 3-5) y medir con su salida; (c) medir un sustituto que SÍ pliega (Hu Tao con contornos fijados; Bookman, GenericMan16) y declarar que el dragón queda como medición de punta a punta del lote 11. Dato de referencia ya medido por `mv_assign` (doc del módulo): Hu Tao todo libre agota 400 unidades en 28 s; el corpus que sí resuelve necesita ≤ ~300 unidades.
+
+Los tests `#[ignore]` del archivo: `medir_dragon_global_con_tope_por_defecto` (la 2.1), `medir_dragon_global_sin_tope` (referencia, `ORIGAMI_WORK_CAP`), `medir_dragon_con_tolerancia_holgada` (sonda, `ORIGAMI_REL_TOL`), `medir_oraculo_completo_del_dragon`, `medir_coste_del_overlay`. Variables: `ORIGAMI_FOLD_DIR`, `ORIGAMI_DRAGON_PROJECT` (solo lectura), `ORIGAMI_SNAP`, `ORIGAMI_REPS`. El loader FOLD es mínimo y propio (el motor no puede depender de `formats`).
+
+### Coste del arreglo de la 2.0 (overlay), CON (`6066511`) y SIN (`a07dc7c`)
+
+Misma batería en los dos códigos (worktree temporal en `a07dc7c`, target `F:\cargo-target\origami-medicion`, ya eliminado), `--profile ci`, 9 repeticiones por medición, 2 rondas alternando SIN/CON. Medianas en ms de cada ronda (SIN: r1 / r2 → CON: r1 / r2); entre paréntesis la variación de la media de las dos medianas.
+
+| Patrón (caras, líneas) | puntos+segmentos SIN → CON | overlay completo SIN → CON | `eps_i` SIN / CON | grafo (puntos/segmentos) |
+|---|---|---|---|---|
+| Miura 3×3 sintético (9, 24) | 0,07 / 0,07 → 0,07 / 0,08 | 0,08 → 0,08 / 0,09 | 3 / 3 | 8 / 12, igual |
+| Miura 12×12 sintético (144, 312) | 0,79 / 0,71 → 0,72 / 0,86 (+5 %) | 1,02 / 1,01 → 1,00 / 1,12 (+4 %) | 3 / 3 | 35 / 66, igual |
+| Bookman (126, 482) | 0,92 / 0,91 → 0,93 / 1,04 (+8 %) | 1,30 / 1,30 → 1,29 / 1,46 (+6 %) | 4 / 4 | 25 / 51, igual |
+| GenericMan16 (100, 650) | 1,40 / 1,21 → 1,39 / 1,52 (+11 %) | 1,83 / 1,61 → 1,78 / 1,98 (+9 %) | 3 / 3 | 38 / 79, igual |
+| Hu Tao (471, 1481) | 2,48 / 2,67 → 2,70 / 2,62 (+3 %) | 3,40 / 3,71 → 3,59 / 3,60 (+1 %) | 3 / 3 | 54 / 113, igual |
+| Dragón SIN plegar (394, 717) | 12,06 / 13,04 → 12,56 / 12,29 (-1 %) | 14,33 / 12,57 → 15,62 / 15,47 (+16 %, RUIDO: la etapa de celdas no cambió) | 10 / 10 | 324 / 717, igual |
+| Miura 34×42 = 1428 caras sintético (2932 líneas) | 6,09 / 6,00 → 6,92 / 7,06 (+16 %) | 8,62 / 8,64 → 9,26 / 9,54 (+9 %) | 3 / 3 | 125 / 246, igual |
+
+Mínimos y máximos de cada ronda en la salida del test (rango típico ±5-10 %; el dragón hasta ±15 % en el overlay completo).
+
+Lecturas:
+- El `eps_i` y el grafo (puntos y segmentos) son IDÉNTICOS con y sin el arreglo en los siete patrones: el arreglo no cambia el resultado donde el criterio original ya acertaba, solo cuesta las dos pasadas de validación por barrido.
+- Coste: ≤ ~16 % en la etapa de puntos+segmentos (peor caso: la rejilla de 1428 caras, +1 ms de ~6) y ≤ ~9 % en el overlay completo salvo ruido; ningún patrón pasa del 20 % de forma sostenida. Sobre un job entero (la propagación de capas del patrón mayor medido cuesta 4,7 ms por propagación, ver `job.rs`), es despreciable. No hace falta mitigar. Si hiciera falta: validar `covers_lines`/`point_inside_segment` solo en el barrido que decide la racha (una vez, no en cada barrido de la racha) y no antes.
+- LIMITACIONES: (1) el patrón de 1428 caras del corpus de Flat-Folder NO está en el repo ni en disco (`FF_EXAMPLES_DIR` sin definir); se sustituye por una Miura sintética de 34×42 = 1428 caras (rejilla, el peor caso de coincidencias) y por Hu Tao (471 caras, el mayor real que pliega). (2) el dragón no tiene desarrollo plano: su overlay se midió SIN plegar (todas las posiciones del papel), NO es representativo del coste plegado. (3) el dragón completo con `FlatLayerJob` no se pudo comparar por la misma razón (`NotFlat`).
+
+Commit: ver abajo. Sin cambios de topes ni de diseño.
+
+### Siguiente
+Decisión del usuario sobre cómo cerrar la 2.1 (fixtures a/b/c arriba). La 2.2 no depende de esto para empezar, pero la PARADA M queda abierta.
