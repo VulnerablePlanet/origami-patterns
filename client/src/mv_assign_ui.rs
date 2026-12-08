@@ -49,8 +49,14 @@ use engine::flat_fold::local_flat_foldability_check;
 /// (un barrido del solapamiento del patron mayor medido), asi que la ventana sigue fluida.
 pub const FRAME_BUDGET_MS: f64 = 12.0;
 
-/// Tope de propagaciones de «Buscar mas a fondo» (el de por defecto es 400).
+/// Tope de propagaciones de «Insistir» (el de por defecto es 400).
 pub const DEEP_WORK_CAP: u64 = 4_000;
+
+/// Tras un tope agotado: repetir el calculo con [`DEEP_WORK_CAP`].
+pub const INSIST: &str = "Insistir";
+
+/// Detener el calculo (o la busqueda de propuestas) sin tocar el documento.
+pub const CANCEL: &str = "Cancelar";
 
 /// Que se pide: conservar o no la asignacion actual (`None` = automatico segun el patron).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +145,8 @@ pub struct FailureContext {
     pub structural: bool,
     /// Habia montes y valles REALES del archivo (`MvReal`) fijados en el calculo.
     pub ignore_file: bool,
+    /// Ya se calculo con el tope grande ([`DEEP_WORK_CAP`]): no se ofrece insistir otra vez.
+    pub deep: bool,
 }
 
 /// La linea de un sitio del informe: su motivo y su posicion en el papel.
@@ -181,6 +189,8 @@ struct Running {
     structural: bool,
     /// Habia `MvReal` fijados: si no hay solucion se ofrece el boton [`IGNORE_FILE`].
     pinned_file: bool,
+    /// El tope de busqueda con que se calcula (para el progreso).
+    cap: u64,
 }
 
 impl Running {
@@ -190,6 +200,7 @@ impl Running {
             selected: self.selected,
             structural: self.structural,
             ignore_file: self.pinned_file,
+            deep: self.cap >= DEEP_WORK_CAP,
         }
     }
 }
@@ -382,6 +393,21 @@ impl MvAssignRes {
     }
 
     /// Fase y unidades del calculo en marcha.
+    /// El progreso del calculo en marcha, para el panel: la fase, las unidades de trabajo
+    /// gastadas y el limite de busqueda. El limite es por zona y en propagaciones, no un total de
+    /// unidades: por eso no se pinta como fraccion (no seria verdad).
+    pub fn progress_text(&self) -> Option<String> {
+        let r = self.running.as_ref()?;
+        let what = match r.phase {
+            Some(phase) => phase_label(phase),
+            None => "preparando",
+        };
+        Some(format!(
+            "Calculando: {what} — {} unidades de trabajo (límite de búsqueda: {})",
+            r.units, r.cap
+        ))
+    }
+
     pub fn progress(&self) -> Option<(Option<PhaseTag>, u64)> {
         self.running.as_ref().map(|r| (r.phase, r.units))
     }
@@ -538,7 +564,7 @@ fn lower_first(s: &str) -> String {
 
 /// El aviso de un calculo sin asignacion.
 pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessage {
-    let FailureContext { keep, selected, structural, ignore_file } = *ctx;
+    let FailureContext { keep, selected, structural, ignore_file, deep } = *ctx;
     // Con `MvReal` fijados, los veredictos «sin solucion» ofrecen el boton explicito.
     let file_hint = if ignore_file {
         " Se han respetado los montes y valles del archivo: puedes recalcular ignorándolos."
@@ -601,13 +627,13 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         }
         AssignVerdict::TooExpensive { size, explored, stage } => {
             let not_yours = "No es un error de tu dibujo.";
-            let deeper = "Puedes buscar más a fondo (tardará más).";
+            let deeper = "Puedes insistir (tardará más).";
             let (summary, offer) = match stage {
                 None => (
                     format!(
                         "{NO_SE_PUEDE} el patrón es demasiado grande para el límite del cálculo \
                          (se probaron {explored} combinaciones en una zona de {size} pares de \
-                         capas sin terminar). {not_yours} Puedes buscar más a fondo (tardará más) \
+                         capas sin terminar). {not_yours} Puedes insistir (tardará más) \
                          o seleccionar una parte del patrón."
                     ),
                     true,
@@ -634,7 +660,7 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
                     false,
                 ),
             };
-            failed(FailureKind::TooExpensive, summary, offer && *explored < DEEP_WORK_CAP)
+            failed(FailureKind::TooExpensive, summary, offer && !deep)
         }
         AssignVerdict::NothingFree => MvMessage::Info(if selected {
             "La selección no tiene pliegues que se puedan recalcular (o están en una capa \
@@ -952,6 +978,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], req
         selected: !selected.is_empty(),
         structural,
         pinned_file,
+        cap: request.cap.unwrap_or(engine::mv_assign::DEFAULT_ASSIGN_WORK_CAP),
     });
 }
 
@@ -983,25 +1010,15 @@ fn finish(
             changed
         }
         AssignVerdict::Unsatisfiable { .. } if running.fallback.is_some() => {
-            let Running { fallback, hash, cp, keep, selected, structural, pinned_file, .. } =
-                running;
-            let Some(req) = fallback else { return false };
-            mv.running = Some(Running {
-                run: AssignRun::new(req),
-                hash,
-                cp,
-                fallback: None,
-                note: Some(
-                    "La asignación actual no era compatible: se ha calculado desde cero."
-                        .to_string(),
-                ),
-                phase: None,
-                units: 0,
-                keep,
-                selected,
-                structural,
-                pinned_file,
-            });
+            let mut running = running;
+            let Some(req) = running.fallback.take() else { return false };
+            running.run = AssignRun::new(req);
+            running.note = Some(
+                "La asignación actual no era compatible: se ha calculado desde cero.".to_string(),
+            );
+            running.phase = None;
+            running.units = 0;
+            mv.running = Some(running);
             false
         }
         verdict => {
@@ -1117,13 +1134,9 @@ pub fn mv_assign_panel(
     if mv.calculating() {
         ui.horizontal(|ui| {
             ui.spinner();
-            let what = match mv.progress() {
-                Some((Some(phase), units)) => format!("{} ({units})", phase_label(phase)),
-                _ => "Preparando…".to_string(),
-            };
-            ui.label(format!("Calculando: {what}"));
+            ui.label(mv.progress_text().unwrap_or_else(|| "Calculando: preparando…".to_string()));
         });
-        if ui.button("Cancelar").clicked() {
+        if ui.button(CANCEL).on_hover_text("detiene el cálculo; el patrón no cambia").clicked() {
             mv.cancel();
             mv.message = None;
         }
@@ -1169,7 +1182,14 @@ pub fn mv_assign_panel(
                     }
                 },
             );
-            if *offer && ui.button("Buscar más a fondo").clicked() {
+            if *offer
+                && ui
+                    .button(INSIST)
+                    .on_hover_text(format!(
+                        "repite el cálculo con un límite de búsqueda de {DEEP_WORK_CAP} (tardará                          más; puedes cancelarlo)"
+                    ))
+                    .clicked()
+            {
                 deeper = true;
             }
             if *ignore_file
@@ -1268,7 +1288,7 @@ fn proposals_section(
             };
             ui.label(format!("Buscando propuestas: {what}"));
         });
-        if ui.button("Cancelar").clicked() {
+        if ui.button(CANCEL).clicked() {
             mv.proposing = None;
         }
         return None;
@@ -2122,6 +2142,74 @@ mod tests {
         let t = painted(&mut mv, &bisagras, &[]);
         assert!(t.iter().any(|x| x == "Roles: 2 crestas · 1 bisagra"), "{t:?}");
         assert!(!t.iter().any(|x| x == INVERT_ALL), "{t:?}");
+    }
+
+    /// 10.6b — GARANTIZA (decisión del usuario 2026-12-07): el tope en unidades no acota el
+    /// tiempo (Hu Tao libre tarda segundos), así que mientras calcula el panel muestra el
+    /// PROGRESO (fase, unidades de trabajo gastadas y el límite de búsqueda) y un «Cancelar» que
+    /// detiene el cálculo SIN tocar el documento; si acaba en `TooExpensive` ofrece «Insistir»,
+    /// que repite con el límite grande (4000), y con ese ya no se ofrece otra vez.
+    #[test]
+    fn calcular_muestra_progreso_y_se_puede_cancelar() {
+        let mut doc = erased(generators::waterbomb(3, 1.0).unwrap());
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        let mut n = 0;
+        advance(&mut mv, &mut doc, &[], &mut history, || {
+            n += 1;
+            n <= 2
+        });
+        assert!(mv.calculating(), "a medias");
+        let texto = mv.progress_text().expect("progreso");
+        assert!(texto.starts_with("Calculando: "), "{texto}");
+        assert!(texto.contains(" unidades de trabajo"), "{texto}");
+        assert!(texto.contains("límite de búsqueda: 400)"), "{texto}");
+        let t = painted(&mut mv, &doc, &[]);
+        assert!(t.contains(&texto), "{t:?}");
+        pulsa(&mut mv, &doc, &[], CANCEL);
+        assert!(!mv.busy(), "Cancelar lo detiene");
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!((doc == antes, history.len()), (true, 1), "sin tocar el documento");
+
+        // Acabó en el tope: «Insistir» repite con 4000.
+        let tope = AssignVerdict::TooExpensive { size: 30, explored: 400, stage: None };
+        mv.message =
+            Some((doc.validation_hash(), failure_message(&tope, &FailureContext::default())));
+        let t = painted(&mut mv, &doc, &[]);
+        assert!(t.iter().any(|x| x == INSIST), "{t:?}");
+        assert!(!t.iter().any(|x| x.contains("Buscar más a fondo")), "{t:?}");
+        pulsa(&mut mv, &doc, &[], INSIST);
+        assert!(mv.calculating(), "insistir pide el cálculo");
+        let mut n = 0;
+        advance(&mut mv, &mut doc, &[], &mut history, || {
+            n += 1;
+            n <= 1
+        });
+        let texto = mv.progress_text().expect("progreso");
+        assert!(texto.contains("límite de búsqueda: 4000)"), "{texto}");
+        mv.cancel();
+        assert_eq!(doc, antes);
+        // Con el límite grande ya no se ofrece insistir otra vez; por etapas que no dependen del
+        // límite (las vueltas), tampoco.
+        let hondo = FailureContext { deep: true, ..FailureContext::default() };
+        assert!(matches!(failure_message(&tope, &hondo), MvMessage::Failed { deeper: false, .. }));
+        let vueltas = AssignVerdict::TooExpensive {
+            size: 0,
+            explored: 3,
+            stage: Some(figure_protocol::AssignStage::Rounds),
+        };
+        assert!(matches!(
+            failure_message(&vueltas, &FailureContext::default()),
+            MvMessage::Failed { deeper: false, .. }
+        ));
+        let MvMessage::Failed { summary, deeper: true, .. } =
+            failure_message(&tope, &FailureContext::default())
+        else {
+            panic!()
+        };
+        assert!(summary.contains("Puedes insistir"), "{summary}");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
