@@ -1,0 +1,842 @@
+//! 11.1 y 11.2 — MEDICIONES para la PARADA C (no cambian ninguna constante).
+//!
+//! `calibrar_ajuste_a_rejilla` (11.1): por patrón del corpus, la rejilla con ruido que infiere
+//! `editor_core::grid_inference::infer_noisy_lattice` (familias y subdivisión), el movimiento
+//! máximo que pediría el ajuste, cuántos grupos de vértices se FUNDIRÍAN si se llevara cada
+//! vértice a su punto de rejilla, Kawasaki antes y después, y si `ProposalJob` ofrece el ajuste
+//! con cada umbral candidato (`SNAP_MAX_MOVE_CELLS`). Criterio de la tarea: cero propuestas en lo
+//! que ya pliega (se ASERTA), el dragón recibe la oferta, «todo o nada». En el dragón, además, el
+//! detalle de los grupos que se fundirían, el ajuste por EXTREMOS de trazo (el de la medición de
+//! noviembre) y la receta de noviembre de punta a punta con las dos polaridades.
+//!
+//! `medir_sat_conflictos_reales` (11.2, nativo): µs por conflicto del SAT sobre las instancias
+//! reales y la rebanada más lenta con `SAT_SLICE`.
+//!
+//! ```text
+//! ORIGAMI_FIXTURES=<carpeta con dragon.pdf> cargo test -p formats --profile ci //!     --test calibracion_test -- --ignored --nocapture --test-threads 1
+//! ```
+//!
+//! Fixtures de terceros, SOLO LECTURA y fuera del repo: `ORIGAMI_FIXTURES` (el dragón),
+//! `ORIGAMI_FOLD_DIR` (Bookman, GenericMan16, Hu Tao; por defecto la carpeta del corpus del
+//! usuario) y `CRANE_FOLD` (la grulla). El que falte se omite con un aviso. Miura y waterbomb
+//! salen de los generadores. Vive en `formats` porque necesita el import.
+
+use editor_core::assign_apply::crease_elements;
+use editor_core::document::EditorDocument;
+use editor_core::grid_inference::{infer_noisy_lattice, Seg};
+use editor_core::import::{document_from_crease_pattern_with, ImportOptions, PaperFallback};
+use engine::assignment::job::{InterpretJob, InterpretOutcome, InterpretParams, InterpretStatus};
+use engine::assignment::role::CreaseRole;
+use engine::assignment::table::{EmptyReason, LOCAL_ANGLE_TOLERANCE};
+use engine::cp::{CreaseAssignment, CreasePattern};
+use engine::planar::{planarize_with_border, Segment, SegmentAssignment};
+use engine::proposals::{
+    Lattice, Proposal, ProposalJob, ProposalOutcome, ProposalParams, ProposalStatus,
+    SNAP_MAX_MOVE_CELLS,
+};
+use formats::registry::{ImportOutcome, Scope, REGISTRY};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+type P = (f64, f64);
+
+/// Umbrales candidatos (celdas de la rejilla SUBDIVIDIDA, como el motor).
+const CANDIDATOS: [f64; 6] = [0.05, 0.1, 0.15, 0.2, 0.3, 0.5];
+
+fn documento(bytes: &[u8], nombre: &str) -> Option<EditorDocument> {
+    let p = match REGISTRY.import(bytes, Some(nombre), Scope::Pattern) {
+        Ok(ImportOutcome::Pattern(p)) => p,
+        otro => {
+            eprintln!("[{nombre}] no importa como patron: {:?}", otro.err());
+            return None;
+        }
+    };
+    let opciones = ImportOptions {
+        grid_divisions: 1,
+        paper_fallback: PaperFallback::BoundingBox,
+        roles: p.roles.as_deref(),
+    };
+    match document_from_crease_pattern_with(&p.cp, &opciones) {
+        Ok(i) => Some(i.document),
+        Err(e) => {
+            eprintln!("[{nombre}] no abre como documento: {e:?}");
+            None
+        }
+    }
+}
+
+fn leer(ruta: &Path) -> Option<Vec<u8>> {
+    match std::fs::read(ruta) {
+        Ok(b) => Some(b),
+        Err(_) => {
+            eprintln!("SALTADO: no existe {}", ruta.display());
+            None
+        }
+    }
+}
+
+/// El corpus disponible: (nombre, documento).
+fn corpus() -> Vec<(String, EditorDocument)> {
+    let mut casos = Vec::new();
+    if let Some(dir) = std::env::var_os("ORIGAMI_FIXTURES") {
+        if let Some(b) = leer(&Path::new(&dir).join("dragon.pdf")) {
+            if let Some(d) = documento(&b, "dragon.pdf") {
+                casos.push(("dragon".to_string(), d));
+            }
+        }
+    } else {
+        eprintln!("SALTADO: ORIGAMI_FIXTURES sin definir (dragon)");
+    }
+    let crane = std::env::var_os("CRANE_FOLD")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\Downloads\crane.fold"));
+    if let Some(b) = leer(&crane) {
+        if let Some(d) = documento(&b, "crane.fold") {
+            casos.push(("grulla".to_string(), d));
+        }
+    }
+    let fold_dir = std::env::var_os("ORIGAMI_FOLD_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+    for n in ["bookman", "genericman16", "hutao"] {
+        let nombre = format!("{n}.fold");
+        if let Some(b) = leer(&fold_dir.join(&nombre)) {
+            if let Some(d) = documento(&b, &nombre) {
+                casos.push((n.to_string(), d));
+            }
+        }
+    }
+    for (c, r) in [(3, 3), (4, 4)] {
+        let d = editor_core::generators::miura(c, r, 1.2, 0.8, 1.0).expect("Miura valido");
+        casos.push((format!("miura {c}x{r}"), d));
+    }
+    for n in [3, 4] {
+        let d = editor_core::generators::waterbomb(n, 1.0).expect("waterbomb valido");
+        casos.push((format!("waterbomb {n}"), d));
+    }
+    casos
+}
+
+/// El rol de cada pliegue del CP del documento: el de su trazo (los bordes, `Border`).
+fn roles_del_cp(doc: &EditorDocument, cp: &CreasePattern) -> Vec<CreaseRole> {
+    crease_elements(doc, cp)
+        .into_iter()
+        .map(|owner| match owner.and_then(|id| doc.element(id)) {
+            Some(e) => e.info.role,
+            None => CreaseRole::Border,
+        })
+        .collect()
+}
+
+fn nearest(l: &Lattice, p: P) -> (P, (i64, i64)) {
+    let (i, j) = (((p.0 - l.origin.0) / l.cell.0).round(), ((p.1 - l.origin.1) / l.cell.1).round());
+    ((l.origin.0 + i * l.cell.0, l.origin.1 + j * l.cell.1), (i as i64, j as i64))
+}
+
+fn pos(cp: &CreasePattern, v: usize) -> P {
+    (cp.vertices[v].position.x, cp.vertices[v].position.y)
+}
+
+fn dist(a: P, b: P) -> f64 {
+    (a.0 - b.0).hypot(a.1 - b.1)
+}
+
+/// Pliegues que PLIEGAN incidentes en `v` (sin borde ni `Flat`).
+fn pliegues_de(cp: &CreasePattern, v: usize) -> Vec<usize> {
+    cp.vertex_star(v).into_iter().filter(|&c| cp.creases[c].assignment.is_fold()).collect()
+}
+
+fn residuo(cp: &CreasePattern, v: usize) -> f64 {
+    let mut angulos: Vec<f64> = pliegues_de(cp, v)
+        .iter()
+        .map(|&c| {
+            let k = &cp.creases[c];
+            let otro = if k.v0 == v { k.v1 } else { k.v0 };
+            let (a, b) = (pos(cp, v), pos(cp, otro));
+            (b.1 - a.1).atan2(b.0 - a.0)
+        })
+        .collect();
+    if angulos.len() < 2 {
+        return 0.0;
+    }
+    angulos.sort_by(f64::total_cmp);
+    let n = angulos.len();
+    let sectores: Vec<f64> = (0..n)
+        .map(|k| {
+            let s = angulos[(k + 1) % n] - angulos[k];
+            if k + 1 == n {
+                s + std::f64::consts::TAU
+            } else {
+                s
+            }
+        })
+        .collect();
+    // `|Σ (−1)^i α_i|`, la métrica de `engine::flat_fold` (privada del motor).
+    sectores.iter().enumerate().map(|(i, s)| if i % 2 == 0 { *s } else { -*s }).sum::<f64>().abs()
+}
+
+/// (Kawasaki roto en vértices interiores de grado PAR, vértices interiores de grado IMPAR),
+/// contando solo pliegues que pliegan: lo que cuenta el ajuste del motor (con la tolerancia
+/// de las tablas).
+fn defectos(cp: &CreasePattern) -> (usize, usize) {
+    let (mut k, mut impar) = (0, 0);
+    for v in cp.interior_vertices() {
+        let g = pliegues_de(cp, v).len();
+        if g == 0 {
+            continue;
+        }
+        if g % 2 == 1 {
+            impar += 1;
+        } else if residuo(cp, v) > LOCAL_ANGLE_TOLERANCE {
+            k += 1;
+        }
+    }
+    (k, impar)
+}
+
+/// Vértices interiores de grado par con residuo de Kawasaki por encima de `tol` (radianes).
+fn kawasaki_sobre(cp: &CreasePattern, tol: f64) -> usize {
+    cp.interior_vertices()
+        .filter(|&v| {
+            let g = pliegues_de(cp, v).len();
+            g > 0 && g.is_multiple_of(2) && residuo(cp, v) > tol
+        })
+        .count()
+}
+
+fn interpretar(cp: &CreasePattern, roles: &[CreaseRole]) -> InterpretOutcome {
+    let mut job = InterpretJob::new(cp, roles, InterpretParams::default()).expect("roles 1:1");
+    loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            return o;
+        }
+    }
+}
+
+fn resumen(o: &InterpretOutcome) -> String {
+    match o {
+        InterpretOutcome::NotFlat { vertices, .. } => {
+            let mut m: BTreeMap<&str, usize> = BTreeMap::new();
+            for v in vertices {
+                let k = match v.reason {
+                    EmptyReason::OddDegree { .. } => "impar",
+                    EmptyReason::Kawasaki { residual } if residual.to_degrees() <= 0.1 => {
+                        "Kawasaki<=0,1g"
+                    }
+                    EmptyReason::Kawasaki { .. } => "Kawasaki>0,1g",
+                    EmptyReason::Assignment => "asignacion",
+                };
+                *m.entry(k).or_default() += 1;
+            }
+            format!("NotFlat {m:?}")
+        }
+        InterpretOutcome::LocallyUnsat { vertices } => format!("LocallyUnsat ({})", vertices.len()),
+        InterpretOutcome::Assigned { assigned, unfolded, rounds, .. } => format!(
+            "Assigned (M {}, V {}, sin plegar {}, rondas {rounds})",
+            assigned.mountains,
+            assigned.valleys,
+            unfolded.len()
+        ),
+        InterpretOutcome::Unsatisfiable { rounds, .. } => {
+            format!("Unsatisfiable (rondas {rounds})")
+        }
+        InterpretOutcome::Global(g) => format!("Global({g:?})").chars().take(120).collect(),
+        InterpretOutcome::TooExpensive { stage, explored } => {
+            format!("TooExpensive ({stage:?}, {explored})")
+        }
+    }
+}
+
+fn proponer(cp: &CreasePattern, roles: &[CreaseRole], l: Lattice, umbral: f64) -> ProposalOutcome {
+    let p = ProposalParams { snap_max_move_cells: umbral, ..ProposalParams::default() };
+    let mut job = ProposalJob::new(cp, roles, Some(l), p).expect("roles 1:1");
+    loop {
+        if let ProposalStatus::Done(o) = job.step(u64::MAX) {
+            return o;
+        }
+    }
+}
+
+fn snap_de(o: &ProposalOutcome) -> Option<String> {
+    o.proposals.iter().find_map(|p| match p {
+        Proposal::Snap { moves, kawasaki_before, kawasaki_after } => Some(format!(
+            "SI ({} movimientos, Kawasaki {kawasaki_before} -> {kawasaki_after})",
+            moves.len()
+        )),
+        _ => None,
+    })
+}
+
+/// Un pliegue de la entrada como trazo: segmento y rol.
+#[derive(Clone, Copy)]
+struct Trazo {
+    seg: Segment,
+    rol: CreaseRole,
+}
+
+fn dist_punto_segmento(p: P, a: P, b: P) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let l2 = dx * dx + dy * dy;
+    let t =
+        if l2 <= 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2).clamp(0.0, 1.0) };
+    dist(p, (a.0 + t * dx, a.1 + t * dy))
+}
+
+/// Los pliegues de `cp` como trazos (sin bordes: los pone el contorno del papel), cada extremo
+/// pasado por `mover`; los de largo cero (fundidos) se pierden.
+fn trazos(cp: &CreasePattern, roles: &[CreaseRole], mover: &dyn Fn(usize) -> P) -> Vec<Trazo> {
+    cp.creases
+        .iter()
+        .zip(roles)
+        .filter_map(|(c, &rol)| {
+            let assignment = match c.assignment {
+                CreaseAssignment::Mountain => SegmentAssignment::Mountain,
+                CreaseAssignment::Valley => SegmentAssignment::Valley,
+                CreaseAssignment::Flat => SegmentAssignment::Unfolded,
+                _ => return None,
+            };
+            let (p1, p2) = (mover(c.v0), mover(c.v1));
+            (dist(p1, p2) > 0.0).then_some(Trazo { seg: Segment { p1, p2, assignment }, rol })
+        })
+        .collect()
+}
+
+/// Planariza los trazos dentro del papel y reparte los roles por GEOMETRÍA.
+fn armar(borde: &[P], ts: &[Trazo]) -> Result<(CreasePattern, Vec<CreaseRole>), String> {
+    let segs: Vec<Segment> = ts.iter().map(|t| t.seg).collect();
+    let cp = planarize_with_border(borde, &segs).map_err(|e| format!("planarizado: {e}"))?;
+    let mut roles = Vec::with_capacity(cp.creases.len());
+    for c in &cp.creases {
+        if c.assignment == CreaseAssignment::Border {
+            roles.push(CreaseRole::Border);
+            continue;
+        }
+        let (a, b) = (pos(&cp, c.v0), pos(&cp, c.v1));
+        let m = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let t = ts
+            .iter()
+            .min_by(|x, y| {
+                dist_punto_segmento(m, x.seg.p1, x.seg.p2)
+                    .total_cmp(&dist_punto_segmento(m, y.seg.p1, y.seg.p2))
+            })
+            .ok_or("sin trazos")?;
+        roles.push(t.rol);
+    }
+    Ok((cp, roles))
+}
+
+/// Los vértices de `cp` agrupados por su punto de rejilla de destino (solo los grupos de 2+).
+fn grupos_fundidos(cp: &CreasePattern, l: &Lattice) -> Vec<((i64, i64), Vec<usize>)> {
+    let mut destino: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for v in 0..cp.vertices.len() {
+        destino.entry(nearest(l, pos(cp, v)).1).or_default().push(v);
+    }
+    destino.into_iter().filter(|(_, g)| g.len() > 1).collect()
+}
+
+/// Detalle de un grupo que se fundiría: cada vértice con su destino, distancias, grado,
+/// pliegues (rol, largo, hacia dónde) y residuo de Kawasaki.
+fn detallar_grupo(cp: &CreasePattern, roles: &[CreaseRole], l: &Lattice, g: &[usize]) {
+    let celda = l.cell.0.min(l.cell.1);
+    for &v in g {
+        let p = pos(cp, v);
+        let (q, (i, j)) = nearest(l, p);
+        eprintln!(
+            "      v{v} ({:.3}, {:.3}) -> rejilla [{i}, {j}] = ({:.3}, {:.3}): {:.3} pt = {:.4} celdas; \
+             grado {} (pliegan {}), Kawasaki {:.4} grados",
+            p.0,
+            p.1,
+            q.0,
+            q.1,
+            dist(p, q),
+            dist(p, q) / celda,
+            cp.vertex_star(v).len(),
+            pliegues_de(cp, v).len(),
+            residuo(cp, v).to_degrees()
+        );
+        for c in cp.vertex_star(v) {
+            let k = &cp.creases[c];
+            let otro = if k.v0 == v { k.v1 } else { k.v0 };
+            let (a, b) = (p, pos(cp, otro));
+            eprintln!(
+                "        pliegue {c}: {:?} {:?}, largo {:.3} pt, hacia v{otro} ({:.3}, {:.3}), angulo {:.2} grados{}",
+                roles[c],
+                k.assignment,
+                dist(a, b),
+                b.0,
+                b.1,
+                (b.1 - a.1).atan2(b.0 - a.0).to_degrees(),
+                if g.contains(&otro) { "  <== DENTRO DEL GRUPO" } else { "" }
+            );
+        }
+    }
+    for (x, &a) in g.iter().enumerate() {
+        for &b in &g[x + 1..] {
+            let d = dist(pos(cp, a), pos(cp, b));
+            eprintln!("      v{a}-v{b}: {d:.3} pt = {:.4} celdas", d / celda);
+        }
+    }
+}
+
+#[test]
+#[ignore = "medicion: lee fixtures de terceros (ORIGAMI_FIXTURES, ORIGAMI_FOLD_DIR, CRANE_FOLD)"]
+fn calibrar_ajuste_a_rejilla() {
+    eprintln!("SNAP_MAX_MOVE_CELLS actual (provisional): {SNAP_MAX_MOVE_CELLS}");
+    for (nombre, doc) in corpus() {
+        let extent = doc.paper_extent();
+        let cp = match doc.to_crease_pattern() {
+            Ok(cp) => cp,
+            Err(e) => {
+                eprintln!("[{nombre}] no planariza: {e:?}");
+                continue;
+            }
+        };
+        let roles = roles_del_cp(&doc, &cp);
+        let vertices: Vec<P> = (0..cp.vertices.len()).map(|v| pos(&cp, v)).collect();
+        let segmentos: Vec<Seg> =
+            cp.creases.iter().map(|c| (pos(&cp, c.v0), pos(&cp, c.v1))).collect();
+        let (k0, i0) = defectos(&cp);
+        eprintln!(
+            "\n[{nombre}] papel {:.3} x {:.3}; {} vertices, {} pliegues; Kawasaki roto {k0}, impares {i0}",
+            extent.0,
+            extent.1,
+            cp.vertices.len(),
+            cp.creases.len()
+        );
+        eprintln!("  InterpretJob tal cual: {}", resumen(&interpretar(&cp, &roles)));
+        let Some(n) = infer_noisy_lattice(extent, &vertices, &segmentos) else {
+            eprintln!("  sin rejilla con ruido: el ajuste no se ofrece");
+            continue;
+        };
+        let l = n.lattice(extent);
+        let celda = l.cell.0.min(l.cell.1);
+        let mov: Vec<f64> = vertices.iter().map(|&p| dist(p, nearest(&l, p).0)).collect();
+        let maximo = mov.iter().copied().fold(0.0, f64::max);
+        let movidos = mov.iter().filter(|&&d| d > 1e-9 * celda).count();
+        eprintln!(
+            "  rejilla: familias {:?}, subdivision /{}, celda {:.4} x {:.4}, diagonales {}; \
+             movimiento maximo {:.4} pt = {:.4} celdas; vertices que se moverian {movidos}",
+            n.families,
+            n.subdivision,
+            l.cell.0,
+            l.cell.1,
+            l.diagonals,
+            maximo,
+            maximo / celda
+        );
+        let hist: Vec<String> = CANDIDATOS
+            .iter()
+            .map(|&u| format!("> {u}: {}", mov.iter().filter(|&&d| d / celda > u).count()))
+            .collect();
+        eprintln!("  vertices por encima de cada umbral: {}", hist.join(", "));
+
+        let fundidos = grupos_fundidos(&cp, &l);
+        eprintln!(
+            "  grupos que se FUNDIRIAN al llevar cada vertice a su punto: {}",
+            fundidos.len()
+        );
+
+        // Ajuste TOTAL (sin umbral), con las fusiones que traiga: re-planarizado del dibujo.
+        let mover = |v: usize| nearest(&l, pos(&cp, v)).0;
+        match armar(&doc.paper_outline(), &trazos(&cp, &roles, &mover)) {
+            Ok((aj, roles_aj)) => {
+                let (k1, i1) = defectos(&aj);
+                eprintln!(
+                    "  ajuste total (fundiendo): {} vertices, {} pliegues; Kawasaki roto {k0} -> {k1}, impares {i0} -> {i1}; InterpretJob: {}",
+                    aj.vertices.len(),
+                    aj.creases.len(),
+                    resumen(&interpretar(&aj, &roles_aj))
+                );
+            }
+            Err(e) => eprintln!("  ajuste total: no se rehace ({e})"),
+        }
+
+        for &u in &CANDIDATOS {
+            let o = proponer(&cp, &roles, l, u);
+            // Criterio de la 11.1: lo que ya pliega (sin Kawasaki roto ni impares) no recibe
+            // NINGUNA oferta de ajuste, con ningún umbral candidato.
+            assert!(
+                k0 + i0 > 0 || snap_de(&o).is_none(),
+                "[{nombre}] umbral {u}: se ofrece ajustar un patron que ya pliega"
+            );
+            eprintln!(
+                "  ProposalJob umbral {u}: ajuste {}; propuestas {}; completacion {}",
+                snap_de(&o).unwrap_or_else(|| "NO".to_string()),
+                o.proposals.len(),
+                format!("{:?}", o.completion).chars().take(90).collect::<String>()
+            );
+        }
+
+        if nombre == "dragon" {
+            dragon_por_extremos(&doc, &cp, &l);
+            receta_de_noviembre(&doc, &l, false, false, true);
+            receta_de_noviembre(&doc, &l, false, true, true);
+            receta_de_noviembre(&doc, &l, true, false, true);
+            receta_de_noviembre(&doc, &l, false, false, false);
+            eprintln!("  DETALLE de los grupos que se fundirian:");
+            for (ij, g) in &fundidos {
+                eprintln!("    grupo en el punto de rejilla {ij:?}:");
+                detallar_grupo(&cp, &roles, &l, g);
+            }
+        }
+    }
+}
+
+/// El ajuste como lo midió la investigación de noviembre: se llevan a la rejilla los EXTREMOS de
+/// los TRAZOS del documento (no los vértices del planarizado, que incluyen cruces) y se vuelve a
+/// planarizar. También con una celda CUADRADA (la caja del dragón no lo es por 0,005 pt).
+fn dragon_por_extremos(doc: &EditorDocument, cp: &CreasePattern, l: &Lattice) {
+    let celda = l.cell.0.min(l.cell.1);
+    let pliegues: Vec<(P, P, SegmentAssignment, CreaseRole)> = doc
+        .elements()
+        .iter()
+        .filter_map(|e| match e.kind {
+            editor_core::document::ElementKind::Crease { p1, p2, assignment } => {
+                Some((p1, p2, assignment, e.info.role))
+            }
+            editor_core::document::ElementKind::Reference { .. } => None,
+        })
+        .collect();
+    let extremos: Vec<P> = pliegues.iter().flat_map(|t| [t.0, t.1]).collect();
+    let mov: Vec<f64> = extremos.iter().map(|&p| dist(p, nearest(l, p).0)).collect();
+    let maximo = mov.iter().copied().fold(0.0, f64::max);
+    eprintln!(
+        "  POR EXTREMOS DE TRAZO (noviembre): {} trazos, movimiento maximo {:.4} pt = {:.4} celdas; por encima de 0,1: {}",
+        pliegues.len(),
+        maximo,
+        maximo / celda,
+        mov.iter().filter(|&&d| d / celda > 0.1).count()
+    );
+    let cuadrada = {
+        let c = (l.cell.0 + l.cell.1) / 2.0;
+        Lattice { origin: l.origin, cell: (c, c), diagonals: l.diagonals }
+    };
+    for (etiqueta, red) in [("celda de la caja", *l), ("celda CUADRADA", cuadrada)] {
+        let ts: Vec<Trazo> = pliegues
+            .iter()
+            .filter_map(|&(a, b, assignment, rol)| {
+                let (p1, p2) = (nearest(&red, a).0, nearest(&red, b).0);
+                (dist(p1, p2) > 0.0).then_some(Trazo { seg: Segment { p1, p2, assignment }, rol })
+            })
+            .collect();
+        let borde: Vec<P> = doc.paper_outline().iter().map(|&p| nearest(&red, p).0).collect();
+        match armar(&borde, &ts) {
+            Ok((aj, roles_aj)) => {
+                let (k, i) = defectos(&aj);
+                eprintln!(
+                    "    {etiqueta}: {} vertices, {} pliegues; Kawasaki > 1e-6 rad: {} -> {k}; > 1e-3 rad: {} -> {}; impares {i}; InterpretJob: {}",
+                    aj.vertices.len(),
+                    aj.creases.len(),
+                    kawasaki_sobre(cp, LOCAL_ANGLE_TOLERANCE),
+                    kawasaki_sobre(cp, 1e-3),
+                    kawasaki_sobre(&aj, 1e-3),
+                    resumen(&interpretar(&aj, &roles_aj))
+                );
+            }
+            Err(e) => eprintln!("    {etiqueta}: no se rehace ({e})"),
+        }
+    }
+    // Las propuestas que vería el dragón si el ajuste por extremos con celda cuadrada estuviera
+    // aceptado: el gris entra como referencia SIN promover (ajustado también).
+    let mut ts: Vec<Trazo> = Vec::new();
+    for e in doc.elements() {
+        let (a, b, assignment, rol) = match e.kind {
+            editor_core::document::ElementKind::Crease { p1, p2, assignment } => {
+                (p1, p2, assignment, e.info.role)
+            }
+            editor_core::document::ElementKind::Reference { p1, p2 }
+                if e.info.role == CreaseRole::Reference =>
+            {
+                (p1, p2, SegmentAssignment::Unfolded, CreaseRole::Reference)
+            }
+            _ => continue,
+        };
+        let (p1, p2) = (nearest(&cuadrada, a).0, nearest(&cuadrada, b).0);
+        if dist(p1, p2) > 0.0 {
+            ts.push(Trazo { seg: Segment { p1, p2, assignment }, rol });
+        }
+    }
+    let borde: Vec<P> = doc.paper_outline().iter().map(|&p| nearest(&cuadrada, p).0).collect();
+    match armar(&borde, &ts) {
+        Ok((aj, roles_aj)) => {
+            let t = std::time::Instant::now();
+            let o = proponer(&aj, &roles_aj, cuadrada, SNAP_MAX_MOVE_CELLS);
+            eprintln!(
+                "    propuestas sobre el ajustado (celda cuadrada, gris sin promover), {:.1} ms: completacion {:?}",
+                t.elapsed().as_secs_f64() * 1e3,
+                o.completion
+            );
+            for p in &o.proposals {
+                match p {
+                    Proposal::Snap { moves, .. } => {
+                        eprintln!("      Snap ({} movimientos)", moves.len())
+                    }
+                    Proposal::PromoteReference { creases, .. } => {
+                        eprintln!("      PromoteReference ({} tramos)", creases.len())
+                    }
+                    Proposal::Completion { segments, .. } => {
+                        let celdas: Vec<String> = segments
+                            .iter()
+                            .map(|(a, b)| {
+                                let c = 2.0 * cuadrada.cell.0;
+                                format!(
+                                    "({:.2},{:.2})-({:.2},{:.2})",
+                                    a.0 / c,
+                                    a.1 / c,
+                                    b.0 / c,
+                                    b.1 / c
+                                )
+                            })
+                            .collect();
+                        eprintln!("      Completion en celdas base: {}", celdas.join(" "))
+                    }
+                }
+            }
+        }
+        Err(e) => eprintln!("    propuestas sobre el ajustado: no se rehace ({e})"),
+    }
+}
+
+/// La RECETA de noviembre de punta a punta (medición para la PARADA C, no la API): ajuste por
+/// extremos con celda cuadrada, el gris promovido y los 3 tramos que faltan, en celdas BASE de 22:
+/// (10,18)-(12,18), (10,21)-(10,22), (12,21)-(12,22). `voltear` refleja la `y` de los tramos por si
+/// el marco de noviembre tenía la `y` al revés. Devuelve el veredicto y la polaridad elegida.
+/// El dragón con la RECETA de noviembre, como (cp, roles): ajuste por extremos de trazo con celda
+/// cuadrada, el gris como pliegue (`Reference` con marcador: hay que calcular con
+/// `promote_references`) y, con `tramos`, los 3 tramos que faltan, en celdas BASE de 22:
+/// (10,18)-(12,18), (10,21)-(10,22), (12,21)-(12,22). `voltear` refleja la `y` de los tramos.
+fn cp_de_la_receta(
+    doc: &EditorDocument,
+    l: &Lattice,
+    voltear: bool,
+    tramos: bool,
+) -> Result<(CreasePattern, Vec<CreaseRole>), String> {
+    let c = (l.cell.0 + l.cell.1) / 2.0;
+    let red = Lattice { origin: l.origin, cell: (c, c), diagonals: l.diagonals };
+    let base = 2.0 * c; // la rejilla de trabajo es /2
+    let mut ts: Vec<Trazo> = Vec::new();
+    for e in doc.elements() {
+        let (a, b, assignment, rol) = match e.kind {
+            editor_core::document::ElementKind::Crease { p1, p2, assignment } => {
+                (p1, p2, assignment, e.info.role)
+            }
+            editor_core::document::ElementKind::Reference { p1, p2 }
+                if e.info.role == CreaseRole::Reference =>
+            {
+                (p1, p2, SegmentAssignment::Valley, CreaseRole::Reference)
+            }
+            _ => continue,
+        };
+        let (p1, p2) = (nearest(&red, a).0, nearest(&red, b).0);
+        if dist(p1, p2) > 0.0 {
+            ts.push(Trazo { seg: Segment { p1, p2, assignment }, rol });
+        }
+    }
+    let y = |v: f64| if voltear { 22.0 - v } else { v };
+    let faltan =
+        [((10.0, 18.0), (12.0, 18.0)), ((10.0, 21.0), (10.0, 22.0)), ((12.0, 21.0), (12.0, 22.0))];
+    for ((x0, y0), (x1, y1)) in faltan.into_iter().filter(|_| tramos) {
+        ts.push(Trazo {
+            seg: Segment::valley((x0 * base, y(y0) * base), (x1 * base, y(y1) * base)),
+            rol: CreaseRole::Completion,
+        });
+    }
+    let borde: Vec<P> = doc.paper_outline().iter().map(|&p| nearest(&red, p).0).collect();
+    armar(&borde, &ts)
+}
+
+/// La receta de punta a punta (medición para la PARADA C): veredicto de `InterpretJob` y la
+/// polaridad que elige. `otra_polaridad` cambia el NOMBRE de la paridad de cada contorno.
+fn receta_de_noviembre(
+    doc: &EditorDocument,
+    l: &Lattice,
+    voltear: bool,
+    otra_polaridad: bool,
+    tramos: bool,
+) {
+    let (aj, mut roles) = match cp_de_la_receta(doc, l, voltear, tramos) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("    receta (voltear {voltear}): no se rehace ({e})");
+            return;
+        }
+    };
+    if otra_polaridad {
+        // La otra polaridad global: el SAT prueba primero P = verdadero (paridad 0 = monte), así
+        // que se cambia el NOMBRE de la paridad de cada contorno y se ve si también pliega.
+        for r in roles.iter_mut() {
+            if let CreaseRole::Contour { parity } = r {
+                *parity = 1 - *parity;
+            }
+        }
+    }
+    let params = InterpretParams { promote_references: true, ..InterpretParams::default() };
+    let t = std::time::Instant::now();
+    let mut job = InterpretJob::new(&aj, &roles, params).expect("roles 1:1");
+    let o = loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            break o;
+        }
+    };
+    let dt = t.elapsed();
+    let polaridad = match &o {
+        InterpretOutcome::Assigned { assigned, .. } => {
+            let mut cuenta: BTreeMap<String, usize> = BTreeMap::new();
+            for (r, a) in roles.iter().zip(&assigned.assignment) {
+                if let CreaseRole::Contour { parity } = r {
+                    *cuenta.entry(format!("paridad {parity} {a:?}")).or_default() += 1;
+                }
+            }
+            format!("{cuenta:?}")
+        }
+        _ => "-".to_string(),
+    };
+    eprintln!(
+        "    receta (voltear {voltear}, otra polaridad {otra_polaridad}, 3 tramos {tramos}): {} vertices, {} pliegues, impares {}; InterpretJob {} en {:.1} ms; contornos {polaridad}",
+        aj.vertices.len(),
+        aj.creases.len(),
+        defectos(&aj).1,
+        resumen(&o),
+        dt.as_secs_f64() * 1e3
+    );
+}
+
+/// Lo que mide [`descenso`]: el SAT REAL de una instancia, llamada a llamada.
+struct Medida {
+    veredicto: String,
+    conflictos: u64,
+    llamadas: u64,
+    total: std::time::Duration,
+    /// La llamada más lenta: una rebanada de `SAT_SLICE` conflictos como mucho (lo que tiene que
+    /// caber en un fotograma).
+    peor: std::time::Duration,
+}
+
+/// Tablas + codificación de (cp, roles) como `InterpretJob`, y un DESCENSO al mínimo
+/// ([`CountDescent`], el del cálculo de propuestas) en rebanadas de `SAT_SLICE` conflictos: el
+/// coste son los pliegues `Optional` que PLIEGAN (lo «sin plegar» máximo) o, si no hay ninguno,
+/// los MONTES de los pliegues de M/V libre (Maekawa lo hace combinatorio). `None` si alguna
+/// tabla sale vacía (no hay SAT que medir).
+fn descenso(cp: &CreasePattern, roles: &[CreaseRole], promover: bool, tope: u64) -> Option<Medida> {
+    use engine::assignment::domain::{crease_domain, FoldDomain, MvDomain};
+    use engine::assignment::encode::{encode, CountDescent, DescentStatus, Encoding};
+    use engine::assignment::job::SAT_SLICE;
+    use engine::assignment::table::{TableJob, TableParams, TableStatus};
+
+    let domains: Vec<_> = roles
+        .iter()
+        .zip(&cp.creases)
+        .map(|(&r, c)| c.assignment.is_fold().then(|| crease_domain(r, promover)).flatten())
+        .collect();
+    let mut tj = TableJob::new(cp, &domains, TableParams::default()).expect("1:1");
+    while tj.step(u64::MAX) != TableStatus::Done {}
+    let tables = tj.into_tables().expect("hechas");
+    if tables.not_flat().next().is_some() {
+        return None;
+    }
+    let Encoding { solver, creases, activations, .. } =
+        encode(cp, &domains, &tables).expect("codifica");
+    let opcionales: Vec<_> = (0..cp.creases.len())
+        .filter(|&i| domains[i].is_some_and(|d| d.fold == FoldDomain::Optional))
+        .filter_map(|i| creases[i].map(|l| l.fold))
+        .collect();
+    let costes = if opcionales.is_empty() {
+        (0..cp.creases.len())
+            .filter(|&i| domains[i].is_some_and(|d| d.mv == MvDomain::Free))
+            .filter_map(|i| creases[i].map(|l| l.mountain))
+            .collect()
+    } else {
+        opcionales
+    };
+    let asunciones = activations.iter().map(|a| a.lit).collect();
+    let mut d = CountDescent::new(solver, asunciones, costes, SAT_SLICE, tope);
+    let (mut llamadas, mut peor) = (0u64, std::time::Duration::ZERO);
+    let t0 = std::time::Instant::now();
+    let veredicto = loop {
+        let t = std::time::Instant::now();
+        let st = d.step();
+        peor = peor.max(t.elapsed());
+        llamadas += 1;
+        if st != DescentStatus::Running {
+            break format!("{st:?}");
+        }
+    };
+    Some(Medida { veredicto, conflictos: d.explored(), llamadas, total: t0.elapsed(), peor })
+}
+
+/// 11.2 (NATIVO; la web se mide aparte, ver apply-progress): µs por conflicto REAL del SAT sobre
+/// instancias del corpus, y la rebanada más lenta con `SAT_SLICE`. De aquí salen las propuestas
+/// para `SAT_SLICE`, `SAT_CONFLICT_CAP` y `MAX_ROUNDS` (no se cambian aquí).
+#[test]
+#[ignore = "medicion: lee fixtures de terceros (ORIGAMI_FIXTURES, ORIGAMI_FOLD_DIR, CRANE_FOLD)"]
+fn medir_sat_conflictos_reales() {
+    use engine::assignment::job::{MAX_ROUNDS, SAT_CONFLICT_CAP, SAT_SLICE};
+    eprintln!(
+        "constantes provisionales: SAT_SLICE {SAT_SLICE}, SAT_CONFLICT_CAP {SAT_CONFLICT_CAP}, MAX_ROUNDS {MAX_ROUNDS}"
+    );
+    let tope = SAT_CONFLICT_CAP;
+    let informar = |nombre: &str, m: Option<Medida>| {
+        match m {
+        None => eprintln!("[{nombre}] alguna tabla vacia: sin SAT que medir"),
+        Some(m) => eprintln!(
+            "[{nombre}] {}: {} conflictos en {} llamadas, {:.1} ms; {:.2} us/conflicto; peor llamada {:.2} ms",
+            m.veredicto,
+            m.conflictos,
+            m.llamadas,
+            m.total.as_secs_f64() * 1e3,
+            if m.conflictos > 0 {
+                m.total.as_secs_f64() * 1e6 / m.conflictos as f64
+            } else {
+                f64::NAN
+            },
+            m.peor.as_secs_f64() * 1e3
+        ),
+    }
+    };
+    for (nombre, doc) in corpus() {
+        let Ok(cp) = doc.to_crease_pattern() else { continue };
+        let roles = roles_del_cp(&doc, &cp);
+        if nombre == "dragon" {
+            let vertices: Vec<P> = (0..cp.vertices.len()).map(|v| pos(&cp, v)).collect();
+            let segmentos: Vec<Seg> =
+                cp.creases.iter().map(|c| (pos(&cp, c.v0), pos(&cp, c.v1))).collect();
+            let extent = doc.paper_extent();
+            let l = infer_noisy_lattice(extent, &vertices, &segmentos)
+                .expect("rejilla")
+                .lattice(extent);
+            for tramos in [true, false] {
+                let Ok((aj, roles_aj)) = cp_de_la_receta(&doc, &l, false, tramos) else { continue };
+                informar(
+                    &format!("dragon receta, 3 tramos {tramos}, min plegados"),
+                    descenso(&aj, &roles_aj, true, tope),
+                );
+                // Las vueltas SAT -> capas que de verdad hacen falta.
+                let params = InterpretParams { promote_references: true, ..Default::default() };
+                let mut job = InterpretJob::new(&aj, &roles_aj, params).expect("1:1");
+                let o = loop {
+                    if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+                        break o;
+                    }
+                };
+                eprintln!("    InterpretJob: {}", resumen(&o));
+            }
+            continue;
+        }
+        // Sin roles estructurales: el mismo patrón con M/V LIBRE (el reintento «desde cero»).
+        let libres: Vec<CreaseRole> = roles
+            .iter()
+            .map(|r| if *r == CreaseRole::MvReal { CreaseRole::Free } else { *r })
+            .collect();
+        informar(&format!("{nombre} libre, min montes"), descenso(&cp, &libres, false, tope));
+        // Y como bisagras (todo opcional, M/V libre): el mínimo de plegados es 0 y el SAT lo
+        // encuentra sin buscar; sirve de control de la propagación sola.
+        let bisagras: Vec<CreaseRole> = roles
+            .iter()
+            .map(|r| if *r == CreaseRole::MvReal { CreaseRole::Hinge } else { *r })
+            .collect();
+        informar(
+            &format!("{nombre} bisagras, min plegados"),
+            descenso(&cp, &bisagras, false, tope),
+        );
+    }
+}
