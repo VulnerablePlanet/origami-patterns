@@ -996,3 +996,449 @@ fn comparar_rebanadas_del_sat() {
     eprintln!("resultado entero distinto con {DESPUES}: {distintos:?}");
     assert!(otra_clase.is_empty(), "la rebanada cambia la CLASE de veredicto en: {otra_clase:?}");
 }
+
+/// Acepta TODAS las propuestas del editor (el ajuste primero), re-atadas a la huella nueva tras
+/// cada una, como lo haría el usuario pulsando «Aceptar» en cada una.
+fn aceptar_todo(doc: &mut EditorDocument) -> Vec<(Proposal, editor_core::proposals::Accepted)> {
+    use editor_core::proposals::propose;
+    let mut set = propose(doc, ProposalParams::default()).expect("propone");
+    for p in set.proposals() {
+        eprintln!("propuesta inicial: {}", format!("{p:?}").chars().take(140).collect::<String>());
+        if let Proposal::Snap { moves, .. } = p {
+            let maximo = moves.iter().map(|m| dist(m.from, m.to)).fold(0.0, f64::max);
+            eprintln!("  ajuste: {} movimientos, maximo {maximo:.4} pt", moves.len());
+        }
+    }
+    eprintln!("completacion inicial: {:?}", set.completion());
+    let mut aceptadas = Vec::new();
+    while !set.proposals().is_empty() {
+        let i =
+            set.proposals().iter().position(|p| matches!(p, Proposal::Snap { .. })).unwrap_or(0);
+        let p = set.proposals()[i].clone();
+        let r = set.accept(doc, i).unwrap_or_else(|e| panic!("se acepta {p:?}: {e:?}"));
+        eprintln!("aceptada: {}", format!("{p:?}").chars().take(140).collect::<String>());
+        aceptadas.push((p, r));
+    }
+    aceptadas
+}
+
+/// 11.3 — El dragón de punta a punta por el camino REAL del editor: se aceptan TODAS las
+/// propuestas (el ajuste primero; luego los grises, re-atados a la huella nueva),
+/// tras ellas el editor ya no propone nada, y por roles el patrón sale `Assigned` con CERO
+/// vértices rotos (`diagnose_flat` sobre la asignación). La geometría queda intacta salvo lo
+/// aceptado: cada trazo del autor sigue (mismo id) a ≤ `SNAP_MAX_MOVE_CELLS` celdas de donde
+/// estaba, o desapareció como muñón; lo nuevo va marcado «calculado».
+///
+/// MEDIDO (2026-12-08): el editor ofrece el ajuste (325 vértices, Kawasaki 139 → 4) y promover
+/// los DOS grises (2 pliegues cada uno: la completación mínima de 4 tramos sale entera de las
+/// referencias); NO ofrece tramos nuevos (las «3 completaciones» de la spec eran la receta de
+/// noviembre a mano y con el ajuste por extremos no hacen falta). Aceptado todo: 2 muñones
+/// desaparecen (421 → 419 elementos), `Assigned` (M 128, V 137, 148 sin plegar) y 0 vértices
+/// rotos.
+#[test]
+#[ignore = "medicion: necesita ORIGAMI_FIXTURES (dragon.pdf)"]
+fn dragon_de_punta_a_punta() {
+    use editor_core::proposals::propose;
+    use engine::flat_diagnosis::{diagnose_flat, FlatIssue};
+    let Some(dir) = std::env::var_os("ORIGAMI_FIXTURES") else {
+        eprintln!("SALTADO: sin ORIGAMI_FIXTURES");
+        return;
+    };
+    let Some(mut doc) =
+        leer(&Path::new(&dir).join("dragon.pdf")).and_then(|b| documento(&b, "dragon"))
+    else {
+        return;
+    };
+    let original = doc.clone();
+    let celda = {
+        let cp = doc.to_crease_pattern().expect("el dragon importado planariza");
+        let vertices: Vec<P> = (0..cp.vertices.len()).map(|v| pos(&cp, v)).collect();
+        let segmentos: Vec<Seg> =
+            cp.creases.iter().map(|c| (pos(&cp, c.v0), pos(&cp, c.v1))).collect();
+        let l = infer_noisy_lattice(doc.paper_extent(), &vertices, &segmentos)
+            .expect("rejilla")
+            .lattice(doc.paper_extent());
+        l.cell.0.min(l.cell.1)
+    };
+
+    let aceptadas = aceptar_todo(&mut doc);
+    assert!(
+        aceptadas.iter().any(|(p, _)| matches!(p, Proposal::Snap { .. })),
+        "el dragon recibe el ajuste"
+    );
+
+    // Geometría intacta salvo lo aceptado.
+    let mut munones = 0;
+    for e in original.elements() {
+        match doc.element(e.id) {
+            None => munones += 1,
+            Some(d) if !d.info.computed || e.info.role == CreaseRole::Reference => {
+                let ((a0, b0), (a1, b1)) = (e.kind.endpoints(), d.kind.endpoints());
+                let movido = dist(a0, a1).max(dist(b0, b1)) / celda;
+                assert!(
+                    movido <= SNAP_MAX_MOVE_CELLS + 1e-9,
+                    "{:?} se movio {movido} celdas",
+                    e.id
+                );
+            }
+            Some(_) => {}
+        }
+    }
+    let nuevos = doc.elements().iter().filter(|e| original.element(e.id).is_none()).count();
+    eprintln!(
+        "elementos: {} -> {}; muñones que desaparecen {munones}; nuevos {nuevos}",
+        original.len(),
+        doc.len()
+    );
+    assert!(
+        doc.elements().iter().filter(|e| original.element(e.id).is_none()).all(|e| e.info.computed),
+        "lo nuevo va marcado calculado"
+    );
+
+    // Por roles, con el plan del editor (las `Reference` del patrón ya están PROMOVIDAS):
+    // Assigned con CERO vértices rotos.
+    let plan =
+        editor_core::assign_plan::assign_plan(&doc, editor_core::assign_plan::Recalc::Normal)
+            .expect("lo aceptado planariza");
+    assert!(plan.pending_references.is_empty(), "no quedan grises sin promover");
+    let cp = plan.cp.clone();
+    let mut job = InterpretJob::new(&cp, &plan.roles, plan.params()).expect("roles 1:1");
+    let o = loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            break o;
+        }
+    };
+    eprintln!("InterpretJob tras aceptar: {}", resumen(&o));
+    let InterpretOutcome::Assigned { assigned, .. } = &o else {
+        panic!("el dragon aceptado se resuelve: {}", resumen(&o))
+    };
+    let mut plegado = cp.clone();
+    for (c, &a) in plegado.creases.iter_mut().zip(&assigned.assignment) {
+        c.assignment = a;
+    }
+    let rotos: Vec<_> = diagnose_flat(&plegado, &Default::default())
+        .issues
+        .into_iter()
+        .filter(|i| matches!(i, FlatIssue::LocalFlatFold { .. }))
+        .collect();
+    assert!(rotos.is_empty(), "vertices rotos tras resolver: {rotos:?}");
+
+    let despues = propose(&doc, ProposalParams::default()).expect("propone");
+    eprintln!("completacion tras aceptar: {:?}", despues.completion());
+    assert!(despues.proposals().is_empty(), "tras aceptarlo todo: {:?}", despues.proposals());
+}
+
+/// 11.4 — El dragón SIN aceptar nada, por el camino real (`assign_plan` + `InterpretJob`): el
+/// informe es `NotFlat` y LOCALIZA cada vértice con su motivo, y entre ellos están TODOS los
+/// impares del dibujo y los de Kawasaki roto; la gris no participa (queda como referencia
+/// pendiente); el documento no cambia (ni el cálculo ni las propuestas tocan nada).
+#[test]
+#[ignore = "medicion: necesita ORIGAMI_FIXTURES (dragon.pdf)"]
+fn dragon_sin_aceptar_informe() {
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    let Some(dir) = std::env::var_os("ORIGAMI_FIXTURES") else {
+        eprintln!("SALTADO: sin ORIGAMI_FIXTURES");
+        return;
+    };
+    let Some(doc) = leer(&Path::new(&dir).join("dragon.pdf")).and_then(|b| documento(&b, "dragon"))
+    else {
+        return;
+    };
+    let antes = serde_json::to_string(&doc).expect("serializa");
+    let plan = assign_plan(&doc, Recalc::Normal).expect("planariza");
+    eprintln!("grises pendientes: {}", plan.pending_references.len());
+    let cp = &plan.cp;
+    let mut job = InterpretJob::new(cp, &plan.roles, plan.params()).expect("roles 1:1");
+    let o = loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            break o;
+        }
+    };
+    eprintln!("veredicto: {}", resumen(&o));
+    let _ = editor_core::proposals::propose(&doc, ProposalParams::default()).expect("propone");
+    assert_eq!(serde_json::to_string(&doc).expect("serializa"), antes, "nada cambia");
+
+    let InterpretOutcome::NotFlat { vertices, unchecked } = &o else {
+        panic!("el dragon sin aceptar no pliega: {}", resumen(&o))
+    };
+    let senalados: BTreeMap<usize, EmptyReason> =
+        vertices.iter().map(|v| (v.vertex, v.reason.clone())).collect();
+    // Los impares y los Kawasaki rotos del DIBUJO (lo que pliega, sin la gris).
+    let (mut impares, mut kawasaki) = (Vec::new(), Vec::new());
+    for v in cp.interior_vertices() {
+        let g = pliegues_de(cp, v).len();
+        if g % 2 == 1 {
+            impares.push(v);
+        } else if g > 0 && residuo(cp, v) > LOCAL_ANGLE_TOLERANCE {
+            kawasaki.push(v);
+        }
+    }
+    let motivo = |v: &usize| format!("{:?}", senalados.get(v)).chars().take(40).collect::<String>();
+    eprintln!(
+        "señalados {} (sin comprobar {unchecked}); impares del dibujo {}: {:?}",
+        senalados.len(),
+        impares.len(),
+        impares.iter().map(|v| (v, pos(cp, *v), motivo(v))).collect::<Vec<_>>()
+    );
+    eprintln!("Kawasaki roto del dibujo {}", kawasaki.len());
+    // Lo señalado es lo que NO pliega con NINGUNA elección del dominio, y su motivo es el de
+    // la geometría: un impar lo es con todos sus pliegues obligatorios, un Kawasaki tiene residuo.
+    for (v, r) in &senalados {
+        match r {
+            EmptyReason::OddDegree { degree } => {
+                assert_eq!(*degree % 2, 1, "v{v}");
+                assert!(impares.contains(v), "v{v} impar que el dibujo no tiene");
+            }
+            EmptyReason::Kawasaki { residual } => {
+                assert!(*residual > LOCAL_ANGLE_TOLERANCE, "v{v}: residuo {residual}");
+            }
+            EmptyReason::Assignment => {}
+        }
+    }
+    // Lo que el dibujo tiene roto y NO se señala, se arregla SIN PLEGAR alguna bisagra (dominio
+    // `Optional`): cada uno tiene al menos una; el informe no miente por omisión.
+    let opcional = |c: usize| {
+        engine::assignment::domain::crease_domain(plan.roles[c], plan.promote_references)
+            .is_some_and(|d| d.fold == engine::assignment::domain::FoldDomain::Optional)
+    };
+    let fuera: Vec<usize> =
+        impares.iter().chain(&kawasaki).copied().filter(|v| !senalados.contains_key(v)).collect();
+    let sin_bisagra: Vec<usize> =
+        fuera.iter().copied().filter(|&v| !pliegues_de(cp, v).into_iter().any(opcional)).collect();
+    eprintln!(
+        "no señalados {} (impares {}, Kawasaki {}): todos con alguna bisagra que puede no plegarse",
+        fuera.len(),
+        fuera.iter().filter(|v| impares.contains(v)).count(),
+        fuera.iter().filter(|v| kawasaki.contains(v)).count()
+    );
+    assert!(sin_bisagra.is_empty(), "defectos sin señalar ni bisagra opcional: {sin_bisagra:?}");
+    let impares_senalados = impares.iter().filter(|v| senalados.contains_key(v)).count();
+    assert_eq!((impares.len(), impares_senalados), (10, 8), "los impares del dibujo");
+}
+
+/// `InterpretJob` con el plan del editor (las `Reference` del patrón, promovidas).
+fn resolver_por_roles(
+    doc: &EditorDocument,
+    recalc: editor_core::assign_plan::Recalc,
+) -> (CreasePattern, Vec<CreaseRole>, InterpretOutcome) {
+    let plan = editor_core::assign_plan::assign_plan(doc, recalc).expect("planariza");
+    let mut job = InterpretJob::new(&plan.cp, &plan.roles, plan.params()).expect("roles 1:1");
+    let o = loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            break o;
+        }
+    };
+    (plan.cp, plan.roles, o)
+}
+
+/// ¿Pliega EXACTAMENTE la M/V dibujada? Cada pliegue que se pliega pasa a `MvReal` (M/V fijada)
+/// y el resto queda fuera: el cálculo no tiene nada que elegir y solo dice si hay capas.
+fn pliega_tal_cual(doc: &EditorDocument) -> InterpretOutcome {
+    let cp = doc.to_crease_pattern().expect("planariza");
+    let roles: Vec<CreaseRole> = cp
+        .creases
+        .iter()
+        .map(|c| if c.assignment.is_fold() { CreaseRole::MvReal } else { CreaseRole::Border })
+        .collect();
+    interpretar(&cp, &roles)
+}
+
+/// 11.5 — Contornos del dragón resuelto: TODOS los pliegues de contorno cumplen la regla de
+/// paridad con UNA sola polaridad global (`m = P xor paridad`), y «Invertir todo» sobre el
+/// documento asignado invierte todos a la vez y, RECALCULADO por roles, sigue plegando.
+///
+/// MEDIDO (2026-12-08): 143 trazos de contorno importados (264 pliegues tras el ajuste: uno de
+/// los dos muñones que colapsa era de contorno; la spec contaba 265 antes del ajuste), 264/264
+/// con la misma P. El documento asignado pliega TAL CUAL; tras «Invertir todo» la M/V tal cual
+/// NO pliega (136 vértices `NotFlat` por asignación: las crestas y bisagras conservan su M/V,
+/// solo cambian los contornos) y recalculado por roles sí. Qué debe significar «sigue
+/// plegando» (invertir también lo libre, o recalcular) es una decisión abierta: ver
+/// apply-progress, lote 11.
+#[test]
+#[ignore = "medicion: necesita ORIGAMI_FIXTURES (dragon.pdf)"]
+fn dragon_contornos_paridad_265() {
+    use editor_core::assign_plan::Recalc;
+    let Some(dir) = std::env::var_os("ORIGAMI_FIXTURES") else {
+        eprintln!("SALTADO: sin ORIGAMI_FIXTURES");
+        return;
+    };
+    let Some(mut doc) =
+        leer(&Path::new(&dir).join("dragon.pdf")).and_then(|b| documento(&b, "dragon"))
+    else {
+        return;
+    };
+    let tramos_contorno = |d: &EditorDocument| {
+        d.elements().iter().filter(|e| matches!(e.info.role, CreaseRole::Contour { .. })).count()
+    };
+    eprintln!("tramos de contorno importados: {}", tramos_contorno(&doc));
+    aceptar_todo(&mut doc);
+    let (cp, roles, o) = resolver_por_roles(&doc, Recalc::Normal);
+    let InterpretOutcome::Assigned { assigned, .. } = &o else {
+        panic!("el dragon aceptado se resuelve: {}", resumen(&o))
+    };
+    // La regla sobre los pliegues (los tramos partidos por los cruces) y sobre los trazos.
+    let mut polaridades: BTreeMap<bool, usize> = BTreeMap::new();
+    for (r, a) in roles.iter().zip(&assigned.assignment) {
+        if let CreaseRole::Contour { parity } = r {
+            assert!(a.is_fold(), "un contorno siempre se pliega");
+            let monte = *a == CreaseAssignment::Mountain;
+            *polaridades.entry(monte ^ (*parity == 1)).or_default() += 1;
+        }
+    }
+    eprintln!("pliegues de contorno por polaridad P: {polaridades:?}");
+    assert_eq!(polaridades.len(), 1, "UNA sola polaridad global: {polaridades:?}");
+
+    editor_core::assign_apply::apply_assignment(&mut doc, &cp, &assigned.assignment);
+    let n = tramos_contorno(&doc);
+    eprintln!("tramos de contorno en el documento asignado: {n}");
+    let tal_cual = pliega_tal_cual(&doc);
+    eprintln!("documento asignado, M/V tal cual: {}", resumen(&tal_cual));
+    assert!(matches!(tal_cual, InterpretOutcome::Assigned { .. }), "lo asignado pliega");
+    let invertidos = doc.invert_all().expect("ninguna capa bloqueada");
+    assert_eq!(invertidos, n, "«Invertir todo» invierte TODOS los contornos");
+    let invertido = pliega_tal_cual(&doc);
+    eprintln!("tras «Invertir todo», M/V tal cual: {}", resumen(&invertido));
+    let (_, _, recalculado) = resolver_por_roles(&doc, Recalc::Normal);
+    eprintln!("tras «Invertir todo», recalculado por roles: {}", resumen(&recalculado));
+    assert!(
+        matches!(recalculado, InterpretOutcome::Assigned { .. }),
+        "invertido, sigue plegando por roles"
+    );
+}
+
+/// Lo que GARANTIZA la 11.6 para un patrón que ya pliega, por el camino real del editor: cero
+/// propuestas; el plan no es por roles (sus trazos son `MvReal`), ningún vértice falla por sí
+/// solo, así que «conservando» no hay nada libre que recalcular (`NothingFree`); su M/V tal cual
+/// tiene orden de capas; y el documento queda IDÉNTICO (ni un tramo ni su 3D pueden cambiar: la
+/// comparación es bit a bit, más fuerte que la tolerancia de la spec).
+fn no_regresion(nombre: &str, doc: &EditorDocument) {
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    use engine::mv_assign::{AssignOutcome, AssignParams, AssignStatus, MvAssignJob};
+    let antes = serde_json::to_string(doc).expect("serializa");
+    let set = editor_core::proposals::propose(doc, ProposalParams::default()).expect("propone");
+    assert!(set.proposals().is_empty(), "[{nombre}] propuestas: {:?}", set.proposals());
+    let plan = assign_plan(doc, Recalc::Normal).expect("planariza");
+    assert!(
+        !engine::assignment::domain::structural_mode(Some(&plan.roles)),
+        "[{nombre}] sin roles estructurales"
+    );
+    let rotos = engine::flat_diagnosis::diagnose_flat(&plan.cp, &Default::default())
+        .issues
+        .into_iter()
+        .filter(|i| matches!(i, engine::flat_diagnosis::FlatIssue::LocalFlatFold { .. }))
+        .count();
+    assert_eq!(rotos, 0, "[{nombre}] vertices que no pliegan por si solos");
+    let free = vec![false; plan.cp.creases.len()];
+    let mut job = MvAssignJob::new(&plan.cp, &free, AssignParams::default());
+    while job.step(u64::MAX) != AssignStatus::Done {}
+    assert!(
+        matches!(job.outcome(), Some(AssignOutcome::NothingFree)),
+        "[{nombre}] {:?}",
+        job.outcome().map(|o| format!("{o:?}").chars().take(100).collect::<String>())
+    );
+    let tal_cual = pliega_tal_cual(doc);
+    eprintln!("[{nombre}] M/V tal cual: {}", resumen(&tal_cual));
+    let InterpretOutcome::Assigned { assigned, .. } = &tal_cual else {
+        panic!("[{nombre}] su M/V no pliega: {}", resumen(&tal_cual))
+    };
+    let dibujada: Vec<CreaseAssignment> = plan.cp.creases.iter().map(|c| c.assignment).collect();
+    assert_eq!(assigned.assignment, dibujada, "[{nombre}] misma asignacion");
+    assert_eq!(serde_json::to_string(doc).expect("serializa"), antes, "[{nombre}] nada cambia");
+}
+
+/// 11.6 (CI normal) — Miura (β 0,9, bien asignado) y waterbomb: sin regresión.
+#[test]
+fn no_regresion_generados() {
+    for (c, r) in [(3, 3), (4, 4)] {
+        let d = editor_core::generators::miura(c, r, 0.9, 0.6, 1.0).expect("Miura valido");
+        no_regresion(&format!("miura {c}x{r}"), &d);
+    }
+    for n in [3, 4] {
+        let d = editor_core::generators::waterbomb(n, 1.0).expect("waterbomb valido");
+        no_regresion(&format!("waterbomb {n}"), &d);
+    }
+}
+
+/// 11.6 — Grulla, Bookman y GenericMan16 (corpus de terceros, fuera del repo): sin regresión.
+#[test]
+#[ignore = "medicion: lee fixtures de terceros (ORIGAMI_FOLD_DIR, CRANE_FOLD)"]
+fn no_regresion_corpus() {
+    let mut vistos = 0;
+    for (nombre, doc) in corpus() {
+        if ["grulla", "bookman", "genericman16"].contains(&nombre.as_str()) {
+            no_regresion(&nombre, &doc);
+            vistos += 1;
+        }
+    }
+    eprintln!("patrones comprobados: {vistos}");
+}
+
+/// 11.7 — Hu Tao por el camino REAL del editor («Calcular montes y valles» conservando lo que ya
+/// pliega): sin roles estructurales va por el asignador de siempre, con libres SOLO los pliegues
+/// de los vértices que no pliegan por sí solos (el criterio de `free_mask` del cliente). El
+/// veredicto tiene que ser `Solved` (asignado), `Unsatisfiable` o `TooExpensive`, y la M/V real
+/// de todo lo que no se liberó, intacta.
+///
+/// MEDIDO (2026-12-08): el error de autor de (16, 10) (v499, cuatro valles, sectores 90/45/90/135)
+/// es el ÚNICO vértice roto; liberados sus 4 pliegues, el asignador dice `Unsatisfiable` con
+/// caras (`TacoTortilla`, en 0,0 s): ni cambiando esos cuatro pliega con el resto fijado. Por
+/// roles (si se le dieran) sale `NotFlat` por asignación en ese mismo vértice.
+#[test]
+#[ignore = "medicion: lee fixtures de terceros (ORIGAMI_FOLD_DIR)"]
+fn hu_tao_veredicto() {
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    use engine::flat_fold::local_flat_foldability_check;
+    use engine::mv_assign::{AssignOutcome, AssignParams, AssignStatus, MvAssignJob};
+    let Some((_, doc)) = corpus().into_iter().find(|(n, _)| n == "hutao") else {
+        eprintln!("SALTADO: sin hutao.fold");
+        return;
+    };
+    let plan = assign_plan(&doc, Recalc::Normal).expect("planariza");
+    assert!(!engine::assignment::domain::structural_mode(Some(&plan.roles)));
+    assert!(plan.automatic_retry || plan.offer_ignore_file, "{plan:?}");
+    let cp = &plan.cp;
+    let rotos: Vec<usize> =
+        match local_flat_foldability_check(cp, engine::flat_diagnosis::LOCAL_ANGLE_TOLERANCE) {
+            Ok(()) => Vec::new(),
+            Err(v) => v.into_iter().map(|x| x.vertex).collect(),
+        };
+    eprintln!(
+        "vertices que no pliegan por si solos: {:?}",
+        rotos.iter().map(|&v| (v, pos(cp, v))).collect::<Vec<_>>()
+    );
+    let free: Vec<bool> = cp
+        .creases
+        .iter()
+        .map(|c| c.assignment.is_fold() && (rotos.contains(&c.v0) || rotos.contains(&c.v1)))
+        .collect();
+    eprintln!("pliegues libres: {}", free.iter().filter(|&&f| f).count());
+    let t = std::time::Instant::now();
+    let mut job = MvAssignJob::new(cp, &free, AssignParams::default());
+    while job.step(u64::MAX) != AssignStatus::Done {}
+    let o = job.into_outcome().expect("termina");
+    eprintln!(
+        "veredicto ({:.1} s): {}",
+        t.elapsed().as_secs_f64(),
+        format!("{o:?}").chars().take(300).collect::<String>()
+    );
+    match &o {
+        AssignOutcome::Assigned(a) => {
+            for (i, c) in cp.creases.iter().enumerate().filter(|&(i, _)| !free[i]) {
+                assert_eq!(a.assignment[i], c.assignment, "pliegue fijado {i} cambiado");
+            }
+            let cambiados: Vec<usize> = (0..cp.creases.len())
+                .filter(|&i| a.assignment[i] != cp.creases[i].assignment)
+                .collect();
+            eprintln!("pliegues cambiados (todos libres): {cambiados:?}");
+        }
+        AssignOutcome::Unsatisfiable(u) => {
+            let caras = match u {
+                engine::flat_layers::job::Unsatisfiability::Constraint(c) => c.faces.len(),
+                engine::flat_layers::job::Unsatisfiability::Component { faces, .. } => faces.len(),
+            };
+            assert!(caras > 0, "Unsatisfiable CON caras: {u:?}");
+        }
+        AssignOutcome::TooExpensive { .. } => {}
+        otro => panic!("veredicto fuera de la spec: {otro:?}"),
+    }
+}

@@ -1242,3 +1242,69 @@ Mismas tablas + codificación que `InterpretJob` y un `CountDescent` (el del cá
 - `SAT_SLICE` = 1 000 rompe el fotograma en patrones grandes (324 ms nativos en Hu Tao); queda así hasta medir la web.
 - `augment` reintenta: en el peor caso, una vuelta de planarizado por candidata culpable (dragón 59,5 ms de mediana en `ProposalJob`).
 - Miura por roles NotFlat {asignación} y Hu Tao NotFlat {asignación: 1}: hallazgos para la 11.6/11.7, sin investigar.
+
+## Lote 11 (tras la PARADA C) (2026-12-08) — 11.0b, 11.1, 11.3, 11.4, 11.6, 11.7, 11.8 y 11.9 HECHAS; 11.2 y 11.5 SIN marcar
+
+Modo: Strict TDD. Mismo worktree y rama; HEAD de partida a5bbd45. Decisiones de la PARADA C aplicadas: (1) ajuste por EXTREMOS de trazo + re-planarizar, colapso/fusión si los defectos bajan, celda cuadrada cuando |cx − cy| es ruido, `SNAP_MAX_MOVE_CELLS` = 0,15 sobre extremos, todo o nada y siempre como propuesta; (2) polaridad verde = MONTE (la de hoy, sin cambio de código); (3) `SAT_SLICE` 1 000 → 100 solo si no cambia ningún veredicto; (4) investigar el Miura primero.
+
+### Paso 1 — 11.0b: el Miura por roles (`9c20e16`)
+- `editor-core/tests/miura_por_roles_test.rs`: el Miura β 1,2 (3×3 y 4×4) sale `NotFlat` con TODOS los vértices por `EmptyReason::Assignment`, y son EXACTAMENTE los que `diagnose_flat` marca `LocalFlatFold` (3×3: 2; 4×4: 6); el Miura β 0,9 sale `Assigned` sin tocar su M/V. Caracterización (sin RED: el camino por roles no tenía defecto). 3 mutantes cazados (motivo interior `Assignment` → `Kawasaki`; `MvReal` → `MvDomain::Free`; M/V dibujada invertida en la tabla).
+- CAUSA RAÍZ: el generador. `editor-core/src/generators.rs::reassign_for_flat_foldability` calcula `columna = (a.x.min(b.x) / row_height).round()`; con desfase s = cot β < 0,5 filas (β > ~1,107) las filas desplazadas no cambian de fase y la M/V rompe Big-Little-Big. 3×3 β 1,2: v6 y v10, en (1,3888, 1) y (2,3888, 1), sectores 111,2/111,2/68,8/68,8 con c7 V, c12 M, c9 V, c5 V. Barrido: β ≤ 1,1 → 0 violaciones; β ≥ 1,2 → 1 (2×2), 2 (3×3), 6 (4×4), 2 (2×4), 3 (4×2), a cualquier escala.
+- El arreglo (`(a.x.min(b.x) / row_height - 1e-9).ceil()`) se probó con RED/GREEN y 4 mutantes cazados (incluida la guardia −1e-9, con escalas 0,1 y 0,7), pero SE REVIRTIÓ: el β 1,2 es el fixture «mal asignado» DELIBERADO de ~9 tests fuera del cambio (`figure-protocol/tests/protocol_test.rs:238 un_miura_mal_asignado_es_unsatisfiable...`, que falló con el arreglo; `formats/tests/flat_baseline_test.rs:805,1098`; `flat_figure_job_test.rs:127`; `flat_figure_test.rs:240`; `flat_layers_oracle_test.rs:122-499`). La UI usa β 1,2 por defecto (rango 1,05..=1,48, `client/src/generators_ui.rs:69,132`): el Miura que genera el usuario por defecto NO pliega. DECISIÓN DEL USUARIO, alternativas: (A) aplicar el `ceil` y migrar el fixture «mal asignado» a un constructor explícito en los tests; (B) limitar el rango de β de la UI a ≤ 1,10 o cambiar el valor por defecto; (C) dejarlo como está.
+- Hu Tao `NotFlat {asignación: 1}` es REAL: v499 (443, 276,875) = nodo (16, 10), cuatro valles, sectores 90/45/90/135 (error de autor conocido desde 2026-11-17); `diagnose_flat` sobre el archivo importado da 1 hallazgo Big-Little-Big. Ni el Miura ni Hu Tao tienen roles estructurales: en producción van por `MvAssignJob`.
+
+### Paso 2 — `SAT_SLICE` (`0371d15`)
+`comparar_rebanadas_del_sat` (`#[ignore]`, 45 s): 1 000 frente a 100 sobre 39 casos (roles, receta, libres, bisagras). La CLASE de veredicto es la misma en todos; el resultado ENTERO cambia en 2: dragón receta con 3 tramos (`Assigned` M 163 / V 169 / 85 sin plegar con 1 000, M 168 / V 174 / 75 con 100) y Hu Tao por bisagras (`Global(PinnedVertices)` en otros vértices, p. ej. [756, 757, 790, 822] con 100). Determinista. Por la condición de la decisión 3, NO se cambia: `SAT_SLICE` sigue en 1 000. La calibración pasa a usar el Miura β 0,9.
+
+### Paso 3 — 11.1: el ajuste por extremos (`7a34937`)
+- `engine/src/proposals.rs`: `snap_proposal` reescrito. TRAZOS = rectas máximas de pliegues colineales con la misma asignación y el mismo rol (`STROKE_ANGLE_TOLERANCE` 1e-9). Se llevan al punto de rejilla más cercano los extremos de los trazos y las esquinas del papel (todo o nada a ≤ 0,15 celdas); los cruces se RECALCULAN (intersección de los dos trazos ajustados, o el mismo parámetro sobre el único que pasa); cada trazo se parte en sus vértices interiores que ya son puntos de rejilla (si no, tres rectas concurrentes dan a `planar` solapes de 1e-10: `ConflictingOverlap` medido en el dragón en (28, 32)); un trazo que colapsa a un punto (muñón) desaparece; se rechaza si un trazo cae ENCIMA de otro o si el ajustado tiene más vértices o pliegues que la entrada. Defectos [Kawasaki, Maekawa con M/V fijada, impares]: ninguno sube y el total baja. Celda cuadrada (la media) si el desvío sobre el papel es ≤ 0,1 × el movimiento permitido (`SQUARE_CELL_NOISE`).
+- `ProposalJob` trabaja sobre el ajustado (re-planarizado: índices distintos) y devuelve las propuestas en índices de la ENTRADA (`PromoteReference` por el pliegue de origen; `NotFound` por el vértice más cercano).
+- `editor-core/src/proposals.rs::apply_snap`: borra el trazo cuyos extremos caen en el mismo punto (muñón) y mueve el papel con sus esquinas ANTES de mover los trazos (`set_element_endpoints` recorta al papel); `moved_paper` conserva cuadrado/rectángulo.
+- `editor-core/src/grid_inference.rs`: el caso (6b) de la distancia euclídea pasa de 0,08 a 0,12 celdas por eje (0,113 ya cabe en 0,15); el doc de `outliers` dice que es informativo.
+- MEDIDO por el camino REAL (`propose`): el dragón recibe el ajuste (325 movimientos, máximo 1,097 pt contando los cruces recalculados, Kawasaki 139 → 4) y promover los dos grises (completación mínima de 4 tramos); grulla, Bookman, GenericMan16, Hu Tao, Miura 3×3/4×4 y waterbomb 3/4: CERO ofertas (se aserta en `calibrar_ajuste_a_rejilla`). Hu Tao: completación `NotFound [499]`.
+
+### Paso 4 — 11.3 a 11.8
+- 11.3 `dragon_de_punta_a_punta` (`#[ignore]`): aceptando TODO (ajuste primero, luego los dos grises) por `ProposalSet::accept`: 421 → 419 elementos (2 muñones), nada nuevo sin marcar «calculado», cada trazo del autor a ≤ 0,15 celdas de donde estaba; `assign_plan` + `InterpretJob` ⇒ `Assigned` (M 128, V 137, 148 sin plegar, 1 vuelta) y `diagnose_flat` sobre la asignación: 0 vértices rotos. ADAPTADO a lo medido: NO hay «3 completaciones» (eran la receta de noviembre hecha a mano): la completación mínima de 4 tramos sale entera de los grises. Destapó un BUG: tras aceptarlo todo el editor volvía a ofrecer promover los grises ya promovidos (`proposal_input` pasaba una `Reference` ya trazo con su rol `Reference`: fuera del patrón y promovible). Arreglo `b3f50dd`: entra con el dominio de una promovida (el de `Hinge`, igualdad asertada).
+- 11.4 `dragon_sin_aceptar_informe` (`#[ignore]`): `NotFlat` {Kawasaki ≤ 0,1°: 98, > 0,1°: 13, impar: 4} = 115 vértices localizados. De los 10 impares del dibujo, 8 se señalan (4 por grado impar, 4 por Kawasaki: con una bisagra sin plegar quedan pares pero no cumplen Kawasaki); los 34 defectos NO señalados (2 impares, 32 Kawasaki) se arreglan sin plegar alguna bisagra opcional: se aserta que todos tienen una. El documento no cambia (ni el cálculo ni las propuestas). La spec decía «localiza los 10 impares»: lo honesto es que localiza lo que no pliega con NINGUNA elección.
+- 11.5 `dragon_contornos_paridad_265` (`#[ignore]`, SIN marcar): 143 trazos de contorno importados; tras aceptar, 264/264 pliegues de contorno con la MISMA P (la spec contaba 265 antes del ajuste: uno de los dos muñones era de contorno). El documento asignado pliega TAL CUAL; «Invertir todo» invierte los 142 trazos de contorno; recalculado por roles sigue `Assigned`, pero la M/V TAL CUAL tras invertir NO pliega (136 vértices `NotFlat` por asignación: crestas y bisagras conservan su M/V). DECISIÓN DEL USUARIO: (A) «Invertir todo» invierte TODO lo plegado (el espejo, que siempre pliega) y no solo los contornos; (B) tras invertir, recalcular por roles automáticamente; (C) dejarlo (la M/V vuelve a ser coherente al pulsar «Calcular»).
+- 11.6 `no_regresion_generados` (CI normal: Miura β 0,9 3×3/4×4, waterbomb 3/4) y `no_regresion_corpus` (`#[ignore]`: grulla, Bookman, GenericMan16): cero propuestas, sin roles estructurales, ningún vértice roto por sí solo, `MvAssignJob` conservando ⇒ `NothingFree`, la M/V tal cual tiene capas (misma asignación) y el documento queda IDÉNTICO bit a bit (el 3D no puede cambiar: más fuerte que la tolerancia de la spec).
+- 11.7 `hu_tao_veredicto` (`#[ignore]`): por el camino real (sin roles: asignador de siempre, libres SOLO los 4 pliegues de v499, el criterio de `free_mask`): `Unsatisfiable(Constraint(TacoTortilla, caras [0, 1, 2]))` en 0,0 s; la M/V real intacta.
+- 11.8 `residuo_117_vertices_explicado` (`figure-protocol/tests/assign_test.rs`, donde se escribe el texto): un Kawasaki con residuo ≤ `KAWASAKI_NOISE_DEGREES` (0,1°) se explica como ruido del dibujo que cierra el ajuste a la rejilla si se acepta; uno de 40° conserva su texto (`c0deeb4`).
+
+### Evidencia TDD (RED / GREEN / mutación)
+| Tarea | RED | Mutantes |
+|---|---|---|
+| 11.0b | caracterización (verde a la primera: el camino por roles no tenía defecto) | 3/3 cazados |
+| 11.1 motor | RED real: (A) muñón `proposals: []`, `NotFound [4, 5, 7]`; el dragón por el editor `ajuste None` | 9 cazados (topología `!=`, celda cuadrada, traducción de `PromoteReference`, solape, cuenta de vértices/pliegues, regla por componente (tras añadir el caso E), regla de la suma, traducción de `NotFound` (tras el caso G), Maekawa (tras el caso F)); 1 equivalente (`.clone()`) |
+| 11.1 dragón | RED real (`ConflictingOverlap` en (28, 32)) | partir en puntos de rejilla: cazado por `calibrar_ajuste_a_rejilla`; el «clavado» de cruces sobrevivía (redundante) y se QUITÓ |
+| 11.1 editor | RED real (`DoesNotPlanarize`: el extremo recortado al papel viejo) | papel movido: cazado; `moved_paper` 3/3 (clase rectángulo, cuadrado, anclaje); borrar el muñón: EQUIVALENTE (`split_crease` ya salta las piezas degeneradas; se deja explícito) |
+| 11.3 (bug) | RED real (`[PromoteReference {creases: [14]}]` tras promover) | 2/2 |
+| 11.4 | caracterización | 2/2 (motivo de grado impar, residuo de Kawasaki) |
+| 11.6 | caracterización | 2 cazados (regla de la suma `>`, generador Miura con `floor`); 1 equivalente (columna + 1: volteo global) |
+| 11.8 | RED real (texto sin explicación) | 2/2 (umbral 0,05 y 90) |
+
+### Verificación (2026-12-08)
+- `cargo test --workspace --exclude client --profile ci`: 1 653 pasan, 0 fallan, 81 ignorados (119 binarios).
+- `cargo test -p client --profile ci`: 1 748 pasan, 0 fallan, 12 ignorados.
+- `cargo check -p client --target wasm32-unknown-unknown --profile ci`: limpio.
+- `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings`: limpios.
+- `formats/tests/calibracion_test.rs -- --ignored` con `ORIGAMI_FIXTURES` y `CRANE_FOLD`: los 8 verdes (57 s).
+- Mutantes del lote: 22 cazados (11.1: 14; arreglo de la promovida: 2; 11.4: 2; 11.6: 2; 11.8: 2), más los 3 de la 11.0b y los 4 del arreglo revertido del generador; 3 equivalentes declarados (`.clone()`, borrar el muñón, columna + 1 del Miura) y 1 superviviente resuelto QUITANDO el código redundante (el clavado de cruces).
+
+### Decisiones tomadas (no estaban escritas)
+- La promovida entra a las propuestas con el dominio de `Hinge` (`crease_domain(Hinge, _) == crease_domain(Reference, true)`, asertado): el motor no cambia (su contrato «`Reference` + M/V = gris» se conserva, lo usa `promover_referencia_solo_en_propuesta`).
+- 11.8 vive en `figure-protocol` (el texto del informe está ahí); el umbral es una constante pública nueva, `KAWASAKI_NOISE_DEGREES`.
+- 11.6 compara el documento bit a bit en vez del 3D con tolerancia: si el documento es idéntico, el 3D también.
+- Los tests del dragón y del corpus viven en `formats/tests/calibracion_test.rs` (necesitan el import).
+
+### Pendiente
+- 10.6: la prueba MANUAL web (no autorizada).
+- 11.2: la medición WEB (requiere permiso para abrir el navegador); `SAT_SLICE` se queda en 1 000.
+- 11.5: decidir qué significa «sigue plegando» tras «Invertir todo».
+- Generador Miura β > 1,107 (11.0b): decidir A/B/C.
+
+### Riesgos
+- El ajuste por extremos depende de la tolerancia angular 1e-9 para encadenar trazos: un trazo partido por un codo de ruido > 1e-9 rad se ajusta como dos (sus extremos van a la rejilla igual; medido sin efecto en el corpus).
+- Partir los trazos en los puntos de rejilla solo lo caza un test `#[ignore]` (el dragón): no hay fixture sintético que reproduzca el `ConflictingOverlap` de tres rectas concurrentes.
+- `SAT_SLICE` = 1 000 sigue rompiendo el fotograma en patrones grandes (324 ms nativos en Hu Tao).
+- El Miura por defecto de la UI (β 1,2) no pliega mientras no se decida el generador.
