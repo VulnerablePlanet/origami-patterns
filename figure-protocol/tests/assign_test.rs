@@ -900,3 +900,37 @@ fn sin_reintento_con_mvreal() {
     let con_borde = AssignRequest { roles: Some(roles), ..libres.clone() };
     assert!(con_borde.retry_from_scratch().is_some());
 }
+
+/// 11.8 — GARANTIZA: un vértice que no cumple Kawasaki por un residuo pequeño (en
+/// (`LOCAL_ANGLE_TOLERANCE`, 0,1°], como los 117 del dragón) se EXPLICA en el informe: es ruido
+/// del dibujo y lo cierra el ajuste a la rejilla si se acepta. Uno roto de verdad (40°) no
+/// lleva esa explicación.
+#[test]
+fn residuo_117_vertices_explicado() {
+    let texto = |grados: f64| {
+        let d = 2.0 * grados.to_radians().tan();
+        let segs = [
+            Segment::valley((2.0, 2.0), (4.0, 2.0)),
+            Segment::valley((2.0, 2.0), (2.0 - d, 4.0)),
+            Segment::valley((2.0, 2.0), (0.0, 2.0)),
+            Segment::valley((2.0, 2.0), (2.0, 0.0)),
+        ];
+        let cp = planarize(4.0, &segs).expect("planariza");
+        let r =
+            run_assign(&with_roles(1, &cp, roles_of(&cp, CreaseRole::Ridge)), |_, _| {}, || true)
+                .unwrap();
+        let AssignVerdict::NotFlat { culprits } = &r.verdict else {
+            panic!("{grados}: {:?}", r.verdict)
+        };
+        let k: Vec<_> = culprits.iter().filter(|c| c.cause == CulpritCause::Kawasaki).collect();
+        assert_eq!(k.len(), 1, "{grados}: {culprits:?}");
+        k[0].text.clone()
+    };
+    // Rayo vertical inclinado 0,04° (residuo 0,08°: la suma alterna cuenta el desvío dos
+    // veces) y 40° (roto de verdad).
+    let ruido = texto(0.04);
+    assert!(ruido.contains("ajuste a la rejilla"), "{ruido}");
+    assert!(ruido.contains("ruido"), "{ruido}");
+    let roto = texto(40.0);
+    assert!(!roto.contains("ajuste a la rejilla"), "{roto}");
+}

@@ -20,6 +20,11 @@ use engine::flat_layers::job::Unsatisfiability;
 use engine::mv_assign::{AssignOutcome, AssignParams, AssignStatus, MvAssignJob};
 use serde::{Deserialize, Serialize};
 
+/// Residuo de Kawasaki (grados) por debajo del cual un vértice roto se explica como RUIDO del
+/// dibujo que cierra el ajuste a la rejilla (11.8): los 117 vértices del dragón con residuo en
+/// (`LOCAL_ANGLE_TOLERANCE`, 0,1°] del lote 0 (`spike_residuo_kawasaki`).
+pub const KAWASAKI_NOISE_DEGREES: f64 = 0.1;
+
 /// Marca de una [`AssignRequest`] en el cable: va la PRIMERA, y una `FigureRequest` empieza por
 /// su protocolo (un varint pequeno), asi que nunca se confunden.
 pub const ASSIGN_MAGIC: u64 = 0x4d56_5f41_5349_474e; // "MV_ASIGN"
@@ -427,6 +432,17 @@ impl AssignRun {
                                 CulpritCause::OddDegree,
                                 format!("{degree} pliegues pueden plegar: ninguna eleccion da grado par"),
                             ),
+                            EmptyReason::Kawasaki { residual }
+                                if residual.to_degrees() <= KAWASAKI_NOISE_DEGREES =>
+                            {
+                                (
+                                    CulpritCause::Kawasaki,
+                                    format!(
+                                        "los angulos no cumplen Kawasaki por {:.3} grados: es ruido del dibujo (no llega a {KAWASAKI_NOISE_DEGREES} grados) y lo cierra el ajuste a la rejilla si se acepta la propuesta",
+                                        residual.to_degrees()
+                                    ),
+                                )
+                            }
                             EmptyReason::Kawasaki { residual } => (
                                 CulpritCause::Kawasaki,
                                 format!(
