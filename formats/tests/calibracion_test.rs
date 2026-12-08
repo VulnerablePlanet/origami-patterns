@@ -1246,19 +1246,19 @@ fn pliega_tal_cual(doc: &EditorDocument) -> InterpretOutcome {
 
 /// 11.5 — Contornos del dragón resuelto: TODOS los pliegues de contorno cumplen la regla de
 /// paridad con UNA sola polaridad global (`m = P xor paridad`), y «Invertir todo» sobre el
-/// documento asignado invierte todos a la vez y, RECALCULADO por roles, sigue plegando.
+/// documento asignado es el ESPEJO exacto: invierte todo lo plegado a la vez y el resultado
+/// PLIEGA TAL CUAL, sin recalcular, con los 264 contornos en la polaridad CONTRARIA.
 ///
 /// MEDIDO (2026-12-08): 143 trazos de contorno importados (264 pliegues tras el ajuste: uno de
 /// los dos muñones que colapsa era de contorno; la spec contaba 265 antes del ajuste), 264/264
-/// con la misma P. El documento asignado pliega TAL CUAL; tras «Invertir todo» la M/V tal cual
-/// NO pliega (136 vértices `NotFlat` por asignación: las crestas y bisagras conservan su M/V,
-/// solo cambian los contornos) y recalculado por roles sí. Qué debe significar «sigue
-/// plegando» (invertir también lo libre, o recalcular) es una decisión abierta: ver
-/// apply-progress, lote 11.
+/// con la misma P. Antes «Invertir todo» invertía SOLO los contornos y la M/V tal cual no
+/// plegaba (136 vértices `NotFlat` por asignación: crestas y bisagras conservaban su M/V);
+/// decisión del usuario (2026-12-08): el espejo, que pliega siempre que el original plegara.
 #[test]
 #[ignore = "medicion: necesita ORIGAMI_FIXTURES (dragon.pdf)"]
 fn dragon_contornos_paridad_265() {
-    use editor_core::assign_plan::Recalc;
+    use editor_core::assign_plan::{assign_plan, Recalc};
+    use editor_core::document::{ElementKind, FoldState};
     let Some(dir) = std::env::var_os("ORIGAMI_FIXTURES") else {
         eprintln!("SALTADO: sin ORIGAMI_FIXTURES");
         return;
@@ -1278,32 +1278,82 @@ fn dragon_contornos_paridad_265() {
         panic!("el dragon aceptado se resuelve: {}", resumen(&o))
     };
     // La regla sobre los pliegues (los tramos partidos por los cruces) y sobre los trazos.
-    let mut polaridades: BTreeMap<bool, usize> = BTreeMap::new();
-    for (r, a) in roles.iter().zip(&assigned.assignment) {
-        if let CreaseRole::Contour { parity } = r {
-            assert!(a.is_fold(), "un contorno siempre se pliega");
-            let monte = *a == CreaseAssignment::Mountain;
-            *polaridades.entry(monte ^ (*parity == 1)).or_default() += 1;
+    let polaridades_de = |roles: &[CreaseRole], asignacion: &[CreaseAssignment]| {
+        let mut p: BTreeMap<bool, usize> = BTreeMap::new();
+        for (r, a) in roles.iter().zip(asignacion) {
+            if let CreaseRole::Contour { parity } = r {
+                assert!(a.is_fold(), "un contorno siempre se pliega");
+                let monte = *a == CreaseAssignment::Mountain;
+                *p.entry(monte ^ (*parity == 1)).or_default() += 1;
+            }
         }
-    }
+        p
+    };
+    let polaridades = polaridades_de(&roles, &assigned.assignment);
     eprintln!("pliegues de contorno por polaridad P: {polaridades:?}");
     assert_eq!(polaridades.len(), 1, "UNA sola polaridad global: {polaridades:?}");
+    let (&p_antes, &contornos) = polaridades.iter().next().expect("hay contornos");
 
     editor_core::assign_apply::apply_assignment(&mut doc, &cp, &assigned.assignment);
-    let n = tramos_contorno(&doc);
-    eprintln!("tramos de contorno en el documento asignado: {n}");
+    eprintln!("tramos de contorno en el documento asignado: {}", tramos_contorno(&doc));
     let tal_cual = pliega_tal_cual(&doc);
     eprintln!("documento asignado, M/V tal cual: {}", resumen(&tal_cual));
     assert!(matches!(tal_cual, InterpretOutcome::Assigned { .. }), "lo asignado pliega");
+
+    let antes = doc.clone();
+    let plegados = doc
+        .elements()
+        .iter()
+        .filter(|e| {
+            e.info.fold != FoldState::Unfolded
+                && matches!(
+                    e.kind,
+                    ElementKind::Crease {
+                        assignment: SegmentAssignment::Mountain | SegmentAssignment::Valley,
+                        ..
+                    }
+                )
+        })
+        .count();
     let invertidos = doc.invert_all().expect("ninguna capa bloqueada");
-    assert_eq!(invertidos, n, "«Invertir todo» invierte TODOS los contornos");
+    eprintln!("«Invertir todo»: {invertidos} trazos plegados invertidos");
+    assert_eq!(invertidos, plegados, "«Invertir todo» invierte TODO lo plegado: el espejo");
+    // El espejo: mismos trazos, mismos roles y estados; solo M↔V en lo plegado.
+    for (a, b) in antes.elements().iter().zip(doc.elements()) {
+        assert_eq!((a.id, a.info, a.kind.endpoints()), (b.id, b.info, b.kind.endpoints()));
+        if let (
+            ElementKind::Crease { assignment: x, .. },
+            ElementKind::Crease { assignment: y, .. },
+        ) = (a.kind, b.kind)
+        {
+            let plegado = a.info.fold != FoldState::Unfolded
+                && matches!(x, SegmentAssignment::Mountain | SegmentAssignment::Valley);
+            assert_eq!(x != y, plegado, "trazo {}: solo cambia lo plegado", a.id);
+        }
+    }
+    let espejo = doc.to_crease_pattern().expect("planariza");
+    let rotos = engine::flat_diagnosis::diagnose_flat(&espejo, &Default::default())
+        .issues
+        .into_iter()
+        .filter(|i| matches!(i, engine::flat_diagnosis::FlatIssue::LocalFlatFold { .. }))
+        .count();
+    eprintln!("tras «Invertir todo», vertices rotos: {rotos}");
+    assert_eq!(rotos, 0, "el espejo no rompe ningun vertice");
     let invertido = pliega_tal_cual(&doc);
     eprintln!("tras «Invertir todo», M/V tal cual: {}", resumen(&invertido));
-    let (_, _, recalculado) = resolver_por_roles(&doc, Recalc::Normal);
-    eprintln!("tras «Invertir todo», recalculado por roles: {}", resumen(&recalculado));
     assert!(
-        matches!(recalculado, InterpretOutcome::Assigned { .. }),
-        "invertido, sigue plegando por roles"
+        matches!(invertido, InterpretOutcome::Assigned { .. }),
+        "el espejo pliega TAL CUAL, sin recalcular"
+    );
+    // La paridad, sobre la M/V invertida (sin resolver nada): la misma regla, la otra P.
+    let plan = assign_plan(&doc, Recalc::Normal).expect("planariza");
+    let asignacion: Vec<CreaseAssignment> = plan.cp.creases.iter().map(|c| c.assignment).collect();
+    let despues = polaridades_de(&plan.roles, &asignacion);
+    eprintln!("tras «Invertir todo», contornos por polaridad P: {despues:?}");
+    assert_eq!(
+        despues,
+        BTreeMap::from([(!p_antes, contornos)]),
+        "{contornos}/{contornos}, P contraria"
     );
 }
 

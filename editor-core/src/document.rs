@@ -1403,30 +1403,31 @@ impl EditorDocument {
         changed
     }
 
-    /// «Invertir todo»: cambia M↔V de TODOS los contornos (`CreaseRole::Contour`) a la vez.
+    /// «Invertir todo»: el ESPEJO exacto. Cambia M↔V de TODO lo que se pliega a la vez:
+    /// contornos, crestas, bisagras plegadas, M/V reales y marcadores sin asignar (su M/V entra
+    /// al patrón igual que la de un asignado). Lo «sin plegar» (`FoldState::Unfolded`: su M/V no
+    /// entra al patrón), los cortes y las referencias no se tocan.
     ///
-    /// La paridad de los contornos es UNA sola elección global (`m = P xor parity`): invertir
-    /// solo algunos la rompería. Por eso es todo o nada: si algún contorno está en una capa no
-    /// editable devuelve `Err(LayerLocked)` SIN cambiar nada. Es una única llamada sobre el
-    /// documento, así que el historial por instantáneas la deshace con UN Ctrl+Z. Devuelve
-    /// cuántos contornos invirtió; los cortes y todo lo que no es contorno no se tocan.
+    /// Por qué el espejo y no solo los contornos (11.5, decisión del usuario 2026-12-08): la
+    /// paridad de los contornos es UNA elección global (`m = P xor parity`), pero las crestas y
+    /// las bisagras se pliegan en función de ella; invertir solo los contornos dejaba el dragón
+    /// asignado con 136 vértices que no plegaban. Dar la vuelta al papel cambia TODOS los montes
+    /// por valles y conserva la plegabilidad (Kawasaki no mira la M/V; Maekawa y Big-Little-Big
+    /// son simétricos; el orden de capas se invierte): lo que plegaba sigue plegando SIN
+    /// recalcular.
+    ///
+    /// Es todo o nada: si algún pliegue está en una capa no editable devuelve
+    /// `Err(LayerLocked)` SIN cambiar nada (un espejo a medias no es un espejo). Es una única
+    /// llamada sobre el documento, así que el historial por instantáneas la deshace con UN
+    /// Ctrl+Z. Devuelve cuántos trazos invirtió.
     pub fn invert_all(&mut self) -> Result<usize, DocumentError> {
-        let es_contorno = |e: &Element| {
-            matches!(e.info.role, CreaseRole::Contour { .. })
-                && matches!(
-                    e.kind,
-                    ElementKind::Crease {
-                        assignment: SegmentAssignment::Mountain | SegmentAssignment::Valley,
-                        ..
-                    }
-                )
-        };
-        if let Some(e) = self.elements.iter().find(|e| es_contorno(e) && !self.element_editable(e))
+        if let Some(e) =
+            self.elements.iter().find(|e| Self::invertible(e) && !self.element_editable(e))
         {
             return Err(DocumentError::LayerLocked(e.layer));
         }
         let mut invertidos = 0usize;
-        for e in self.elements.iter_mut().filter(|e| es_contorno(e)) {
+        for e in self.elements.iter_mut().filter(|e| Self::invertible(e)) {
             if let ElementKind::Crease { assignment, .. } = &mut e.kind {
                 *assignment = match *assignment {
                     SegmentAssignment::Mountain => SegmentAssignment::Valley,
@@ -1436,6 +1437,24 @@ impl EditorDocument {
             }
         }
         Ok(invertidos)
+    }
+
+    /// ¿Lo invierte el espejo? Un trazo de pliegue con M/V que se pliega (no «sin plegar»).
+    fn invertible(e: &Element) -> bool {
+        e.info.fold != FoldState::Unfolded
+            && matches!(
+                e.kind,
+                ElementKind::Crease {
+                    assignment: SegmentAssignment::Mountain | SegmentAssignment::Valley,
+                    ..
+                }
+            )
+    }
+
+    /// Cuántos trazos invertiría [`Self::invert_all`] (el cliente ofrece «Invertir todo» solo si
+    /// hay alguno).
+    pub fn invertible_folds(&self) -> usize {
+        self.elements.iter().filter(|e| Self::invertible(e)).count()
     }
 
     // -- portapapeles (6.3) ----------------------------------------------------
@@ -2738,9 +2757,10 @@ mod tests {
         assert_eq!(d.validation_hash(), base);
     }
 
-    /// 6.7: `invert_all` cambia M↔V de TODOS los contornos a la vez, en UNA sola llamada (un
-    /// único cambio de documento, un solo Ctrl+Z del historial por instantáneas), y solo de
-    /// ellos: crestas, bisagras y M/V reales no se tocan. Aplicarla dos veces devuelve el
+    /// 6.7 / 11.5: `invert_all` es el ESPEJO exacto: cambia M↔V de TODO lo que se pliega
+    /// (contornos, crestas, bisagras plegadas, M/V reales, marcadores sin asignar), en UNA sola
+    /// llamada (un único cambio de documento, un solo Ctrl+Z del historial por instantáneas).
+    /// Lo «sin plegar», los cortes y las referencias no se tocan. Aplicarla dos veces devuelve el
     /// documento de antes.
     #[test]
     fn invertir_todo_una_mutacion() {
@@ -2771,31 +2791,81 @@ mod tests {
                 .unwrap();
             ids.push(id);
         }
+        // Lo que NO es del espejo: una bisagra «sin plegar» (su M/V no entra al patrón), un corte
+        // y una referencia.
+        let sin_plegar =
+            d.add_crease((0.1, 1.3), (0.9, 1.3), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.set_stroke_info(
+            sin_plegar,
+            StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unfolded, computed: true },
+        )
+        .unwrap();
+        ids.push(sin_plegar);
+        let corte = d.add_crease((0.1, 1.5), (0.9, 1.5), SegmentAssignment::Cut).unwrap().unwrap();
+        ids.push(corte);
+        d.add_reference((0.1, 1.7), (0.9, 1.7)).unwrap().unwrap();
         let antes = d.clone();
         let asignacion = |d: &EditorDocument, id| match d.element(id).unwrap().kind {
             ElementKind::Crease { assignment, .. } => assignment,
             _ => unreachable!(),
         };
 
-        assert_eq!(d.invert_all(), Ok(3), "tres contornos");
-        use SegmentAssignment::{Mountain, Valley};
-        let esperado = [Valley, Mountain, Valley, Mountain, Valley, Valley];
+        assert_eq!(d.invertible_folds(), 6, "lo que se pliega con M/V");
+        assert_eq!(d.invert_all(), Ok(6), "los seis pliegues, no solo los tres contornos");
+        use SegmentAssignment::{Cut, Mountain, Valley};
+        let esperado = [Valley, Mountain, Valley, Valley, Mountain, Mountain, Mountain, Cut];
         for (id, e) in ids.iter().zip(esperado) {
             assert_eq!(asignacion(&d, *id), e, "id {id}");
         }
-        // Solo cambió la asignación de los contornos: nada más del documento.
+        // Solo cambió la asignación de los pliegues: nada más del documento.
         for (a, b) in antes.elements().iter().zip(d.elements()) {
             assert_eq!(a.info, b.info);
             assert_eq!(a.kind.endpoints(), b.kind.endpoints());
         }
         assert_ne!(d.validation_hash(), antes.validation_hash(), "el CP cambia");
         // Doble inversión = el documento de antes.
-        assert_eq!(d.invert_all(), Ok(3));
+        assert_eq!(d.invert_all(), Ok(6));
         assert_eq!(d, antes);
     }
 
-    /// 6.7: todo o nada. Un contorno en una capa bloqueada impide la inversión ENTERA (una
-    /// polaridad a medias rompería la paridad global) y no cambia nada.
+    /// 11.5: el espejo PLIEGA siempre que el original plegara, sin recalcular. Un Miura que
+    /// pliega, con la mitad de sus trazos marcados como contornos y el resto M/V reales:
+    /// invertir solo los contornos (lo de antes) rompe vértices; el espejo da el MISMO patrón
+    /// con cada M/V cambiada, que es el papel dado la vuelta.
+    #[test]
+    fn invertir_todo_es_el_espejo_y_sigue_plegando() {
+        use engine::assignment::role::CreaseRole;
+        use engine::cp::CreaseAssignment;
+        use engine::flat_diagnosis::diagnose_flat;
+        let mut d = crate::generators::miura(3, 3, 1.2, 0.8, 1.0).expect("Miura válido");
+        let ids: Vec<ElementId> = d.elements().iter().map(|e| e.id).collect();
+        for (i, id) in ids.iter().enumerate() {
+            let role =
+                if i % 2 == 0 { CreaseRole::Contour { parity: 0 } } else { CreaseRole::MvReal };
+            d.set_stroke_info(*id, StrokeInfo { role, ..StrokeInfo::default() }).unwrap();
+        }
+        let original = d.to_crease_pattern().unwrap();
+        assert!(diagnose_flat(&original, &Default::default()).issues.is_empty(), "pliega");
+
+        let n = d.invert_all().unwrap();
+        let espejo = d.to_crease_pattern().unwrap();
+        let rotos = diagnose_flat(&espejo, &Default::default()).issues;
+        assert!(rotos.is_empty(), "el espejo pliega sin recalcular: {rotos:?}");
+        assert_eq!(n, ids.len(), "todos sus trazos se pliegan");
+        assert_eq!(espejo.creases.len(), original.creases.len());
+        for (a, b) in original.creases.iter().zip(&espejo.creases) {
+            assert_eq!((a.v0, a.v1), (b.v0, b.v1), "la geometría no cambia");
+            let volteada = match a.assignment {
+                CreaseAssignment::Mountain => CreaseAssignment::Valley,
+                CreaseAssignment::Valley => CreaseAssignment::Mountain,
+                otra => otra,
+            };
+            assert_eq!(b.assignment, volteada, "cada M/V cambiada; el borde igual");
+        }
+    }
+
+    /// 6.7 / 11.5: todo o nada. Un pliegue en una capa bloqueada impide la inversión ENTERA (un
+    /// espejo a medias no es un espejo: rompería la paridad y el plegado) y no cambia nada.
     #[test]
     fn invertir_todo_con_capa_bloqueada_no_toca_nada() {
         use engine::assignment::role::CreaseRole;
@@ -2812,8 +2882,19 @@ mod tests {
         let antes = d.clone();
         assert_eq!(d.invert_all(), Err(DocumentError::LayerLocked(capa)));
         assert_eq!(d, antes, "ni siquiera el contorno editable cambió");
-        // Sin contornos: Ok(0) y sin cambios.
+        // También una M/V real (no solo un contorno) en la capa bloqueada lo impide.
+        let mut d = doc();
+        d.add_crease((0.1, 0.1), (0.9, 0.1), SegmentAssignment::Mountain).unwrap().unwrap();
+        let capa = d.add_layer("Bloqueada");
+        d.set_active_layer(capa).unwrap();
+        d.add_crease((0.1, 0.3), (0.9, 0.3), SegmentAssignment::Valley).unwrap().unwrap();
+        d.set_layer_locked(capa, true).unwrap();
+        let antes = d.clone();
+        assert_eq!(d.invert_all(), Err(DocumentError::LayerLocked(capa)));
+        assert_eq!(d, antes);
+        // Sin nada que invertir: Ok(0) y sin cambios.
         let mut vacio = doc();
+        assert_eq!(vacio.invertible_folds(), 0);
         assert_eq!(vacio.invert_all(), Ok(0));
     }
 }

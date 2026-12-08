@@ -225,7 +225,9 @@ struct Proposals {
     input: ProposalInput,
 }
 
-/// «Invertir todo»: M↔V de TODOS los contornos a la vez (la paridad es una sola eleccion).
+/// «Invertir todo»: el ESPEJO exacto, M↔V de TODO lo plegado a la vez (contornos, crestas,
+/// bisagras plegadas, M/V reales). Lo «sin plegar» y los cortes no cambian. Lo que plegaba sigue
+/// plegando sin recalcular: es el papel dado la vuelta.
 pub const INVERT_ALL: &str = "Invertir todo";
 
 /// Ver el rol de cada trazo en el lienzo, con un color por rol.
@@ -721,7 +723,7 @@ pub fn advance(
         changed |= accept_proposal(mv, doc, history, index);
     }
     if std::mem::take(&mut mv.invert) {
-        changed |= invert_contours(mv, doc, history);
+        changed |= invert_mirror(mv, doc, history);
     }
     if let Some(request) = mv.requested.take() {
         start(mv, doc, selected, request);
@@ -763,24 +765,24 @@ pub fn advance(
     }
 }
 
-/// «Invertir todo»: UNA entrada de deshacer, o ninguna con el motivo.
-fn invert_contours(
+/// «Invertir todo» (el espejo): UNA entrada de deshacer, o ninguna con el motivo.
+fn invert_mirror(
     mv: &mut MvAssignRes,
     doc: &mut EditorDocument,
     history: &mut History<EditorDocument>,
 ) -> bool {
     let (text, changed) = match doc.invert_all() {
-        Ok(0) => ("No hay contornos que invertir.".to_string(), false),
+        Ok(0) => ("No hay montes ni valles que invertir.".to_string(), false),
         Ok(n) => (
             format!(
-                "Invertidos {}: los montes y valles de todos los contornos a la vez (Ctrl+Z lo \
+                "Invertidos {}: el espejo exacto, todos los montes y valles a la vez (Ctrl+Z lo \
                  deshace).",
-                plural(n as u32, "contorno", "contornos")
+                plural(n as u32, "pliegue", "pliegues")
             ),
             history.push_if_changed(doc.clone()),
         ),
         Err(_) => {
-            ("Hay contornos en una capa bloqueada: no se ha invertido nada.".to_string(), false)
+            ("Hay pliegues en una capa bloqueada: no se ha invertido nada.".to_string(), false)
         }
     };
     mv.message = Some((doc.validation_hash(), MvMessage::Info(text)));
@@ -1267,8 +1269,9 @@ pub fn mv_assign_panel(
     focus
 }
 
-/// Los roles: el resumen del patron, el de la seleccion, «ver roles» e «Invertir todo» (solo
-/// con contornos).
+/// Los roles: el resumen del patron, el de la seleccion y «ver roles» (solo con roles); e
+/// «Invertir todo» si hay algun monte o valle plegado que invertir (el espejo no depende de los
+/// roles: un patron de M/V reales tambien se puede dar la vuelta).
 fn roles_section(
     ui: &mut egui::Ui,
     mv: &mut MvAssignRes,
@@ -1282,19 +1285,17 @@ fn roles_section(
     if let Some(sel) = selection_roles(document, selected) {
         ui.label(sel);
     }
-    if summary.is_none() {
-        return;
+    if summary.is_some() {
+        ui.checkbox(&mut mv.show_roles, SHOW_ROLES).on_hover_text(
+            "verde y marrón los contornos, rojo la cresta, azul la bisagra, gris la referencia",
+        );
     }
-    ui.checkbox(&mut mv.show_roles, SHOW_ROLES).on_hover_text(
-        "verde y marrón los contornos, rojo la cresta, azul la bisagra, gris la referencia",
-    );
-    let contours =
-        document.elements().iter().any(|e| matches!(e.info.role, CreaseRole::Contour { .. }));
-    if contours
+    if document.invertible_folds() > 0
         && ui
             .button(INVERT_ALL)
             .on_hover_text(
-                "cambia monte por valle en TODOS los contornos a la vez (Ctrl+Z lo deshace)",
+                "el espejo: cambia monte por valle en TODOS los pliegues a la vez; lo que plegaba \
+                 sigue plegando (Ctrl+Z lo deshace)",
             )
             .clicked()
     {
@@ -2181,10 +2182,11 @@ mod tests {
         assert_eq!(vivas, Some(1), "la completación del hueco");
     }
 
-    /// 10.5 — GARANTIZA (specs «rol por trazo» y «paridad de contornos»): el ROL de cada trazo
-    /// se VE en el editor (resumen del patrón, el de la selección y, a petición, en el lienzo
-    /// con un color por rol), y «Invertir todo» cambia M↔V de TODOS los contornos a la vez como
-    /// UNA entrada de deshacer. Sin contornos no hay nada que invertir: no se ofrece.
+    /// 10.5 / 11.5 — GARANTIZA (specs «rol por trazo» y «paridad de contornos»): el ROL de cada
+    /// trazo se VE en el editor (resumen del patrón, el de la selección y, a petición, en el
+    /// lienzo con un color por rol), y «Invertir todo» es el ESPEJO: cambia M↔V de TODO lo
+    /// plegado a la vez (contornos y crestas) como UNA entrada de deshacer. Se ofrece si hay algún
+    /// monte o valle plegado, con roles o sin ellos; sin ninguno, no.
     #[test]
     fn ver_roles_e_invertir_todo() {
         use editor_core::document::{ElementKind, FoldState, StrokeInfo};
@@ -2238,7 +2240,7 @@ mod tests {
         assert_eq!(role_color(CreaseRole::MvReal), None, "el M/V del archivo se ve como siempre");
         assert_eq!(role_color(CreaseRole::Border), None);
 
-        // Invertir todo: los dos contornos a la vez, UNA entrada; la cresta no se toca.
+        // Invertir todo: el espejo, los dos contornos y la cresta a la vez, UNA entrada.
         let mut history = History::new(doc.clone(), 50);
         assert!(painted(&mut mv, &doc, &[]).iter().any(|x| x == INVERT_ALL));
         pulsa(&mut mv, &doc, &[], INVERT_ALL);
@@ -2250,24 +2252,37 @@ mod tests {
         };
         assert_eq!(asignacion(&doc, vertical), SegmentAssignment::Valley);
         assert_eq!(asignacion(&doc, horizontal), SegmentAssignment::Mountain);
-        assert_eq!(asignacion(&doc, cresta), SegmentAssignment::Valley);
+        assert_eq!(asignacion(&doc, cresta), SegmentAssignment::Mountain, "también la cresta");
         assert!(
-            matches!(&mv.message, Some((_, MvMessage::Info(t))) if t.contains("2 contornos")),
+            matches!(&mv.message, Some((_, MvMessage::Info(t))) if t.contains("3 pliegues")),
             "{:?}",
             mv.message
         );
         assert_eq!(history.undo(), Some(&antes), "un Ctrl+Z: idéntico");
 
-        // Sin contornos: ni el botón.
+        // Sin roles pero con M/V (un Miura de M/V reales): el espejo se ofrece igual.
         let mut mv = MvAssignRes::default();
         let t = painted(&mut mv, &erased(miura()), &[]);
-        assert!(!t.iter().any(|x| x == INVERT_ALL), "{t:?}");
+        assert!(t.iter().any(|x| x == INVERT_ALL), "{t:?}");
         assert!(!t.iter().any(|x| x.starts_with("Roles:")), "sin roles que contar: {t:?}");
-        // Con roles pero sin contornos (crestas y bisagra): se ven, pero no hay qué invertir.
+        // Con roles sin contornos (crestas y bisagra plegada): también hay qué invertir.
         let (bisagras, _) = papel_con_bisagra();
         let t = painted(&mut mv, &bisagras, &[]);
         assert!(t.iter().any(|x| x == "Roles: 2 crestas · 1 bisagra"), "{t:?}");
-        assert!(!t.iter().any(|x| x == INVERT_ALL), "{t:?}");
+        assert!(t.iter().any(|x| x == INVERT_ALL), "{t:?}");
+        // Sin ningún monte ni valle plegado (una bisagra «sin plegar» y un corte): ni el botón.
+        let mut nada = EditorDocument::new(2.0, 2).unwrap();
+        let h =
+            nada.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        nada.set_stroke_info(
+            h,
+            StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unfolded, computed: true },
+        )
+        .unwrap();
+        nada.add_crease((0.0, 2.0), (2.0, 0.0), SegmentAssignment::Cut).unwrap().unwrap();
+        let t = painted(&mut mv, &nada, &[]);
+        assert!(t.iter().any(|x| x == "Roles: 1 bisagra"), "los roles se ven: {t:?}");
+        assert!(!t.iter().any(|x| x == INVERT_ALL), "nada que invertir: {t:?}");
     }
 
     /// 10.6b — GARANTIZA (decisión del usuario 2026-12-07): el tope en unidades no acota el
