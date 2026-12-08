@@ -1174,3 +1174,71 @@ Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat
 - `refresh_hint` sigue planarizando una vez por cambio de `validation_hash`; un cambio SOLO de rol no la cambia (hoy los roles solo cambian con el import, que trae documento nuevo).
 - Lo que se verá en el dragón real depende de la 11.3a (completación `Unavailable`) y de la PARADA C (ajuste que fundiría vértices): el panel lo dirá, pero no habrá propuesta que aceptar todavía.
 - La prueba manual web está pendiente: rendimiento real de las rebanadas con Hu Tao en wasm sin medir.
+
+## Lote 11 (hasta la PARADA C) (2026-12-07) — 11.3a, 11.6b, 11.8b y 11.8c HECHAS; 11.1 y 11.2 MEDIDAS y SIN marcar
+
+Modo: Strict TDD. Worktree `C:\Projects\origami-patterns-asignacion`, rama `feat/asignacion-automatica-y-reparacion`, HEAD de partida 7797ebb. Comandos con `CARGO_TARGET_DIR=F:\cargo-target\origami`, `--profile ci`, `CARGO_PROFILE_TEST_DEBUG=0 -j 2`. Mutantes con `mut.py` (scratchpad `lote11/`): UNA mutación, test, restauración comprobada por md5 (todas restauradas). Fixtures del dragón en el scratchpad (`fixtures-lote5`); el `dragon.pdf` original no se tocó. NO se ha cruzado la PARADA C: ninguna constante (`SNAP_MAX_MOVE_CELLS`, `SAT_SLICE`, `SAT_CONFLICT_CAP`, `MAX_ROUNDS`) ha cambiado.
+
+### Mediciones (`formats/tests/calibracion_test.rs`, dos `#[ignore]`)
+`ORIGAMI_FIXTURES=<carpeta con dragon.pdf> cargo test -p formats --profile ci --test calibracion_test -- --ignored --nocapture --test-threads 1`. Corpus: dragón (PDF de Lang), grulla (`CRANE_FOLD`), Bookman, GenericMan16 y Hu Tao (`ORIGAMI_FOLD_DIR`), Miura 3×3 y 4×4, waterbomb 3 y 4 (generadores). Vive en `formats` porque necesita el import.
+
+#### 11.1 — `calibrar_ajuste_a_rejilla` (umbrales candidatos 0,05 / 0,1 / 0,15 / 0,2 / 0,3 / 0,5 celdas)
+- Lo que YA pliega: CERO ofertas de ajuste con TODOS los umbrales (ahora se ASERTA). Grulla (24×24 diagonal /1): 34 vértices a más de 0,1 celdas (máx. 0,686), y ajustarlos ROMPERÍA Kawasaki (0 → 35): la guardia «Kawasaki tiene que bajar» lo frena. Bookman, GenericMan16, Hu Tao (32 diag /2), waterbomb: movimiento 0. Miura: rejilla inferida espuria (17×3, 22×4), movimiento ≤ 0,051 celdas, cero ofertas (la guardia otra vez).
+- El dragón (ajuste de HOY: vértices planarizados, celda de caja): 324 v / 717 p; Kawasaki roto (> 1e-6 rad) 139, impares 10; `InterpretJob` NotFlat {Kawasaki ≤ 0,1°: 98, > 0,1°: 13, impar 4}. Rejilla 22×22 /2, celda 8,4853 × 8,4851 (la caja NO es cuadrada: 373,351 × 373,346). Movimiento máximo 1,0953 pt = 0,1291 celdas (> 0,05: 6 vértices; > 0,1: 4; > 0,15: 0). 4 grupos de vértices caen en el mismo punto de rejilla ⇒ `ProposalJob` NO ofrece el ajuste con NINGÚN umbral (la regla «misma topología» lo rechaza). Criterio de la tarea: falla en «dragón ofrecido».
+- La CONTRADICCIÓN (lote 8 «4 grupos se fundirían: detalles reales» frente a noviembre «0 fusiones, máx. 0,894 pt, Kawasaki > 1e-3 24 → 4, pliega») RESUELTA midiendo: los 4 grupos son RUIDO. (22,6): v154 (186,676, 50,913) de grado 6 con Kawasaki a 1,78° + v169 de grado 2 a 0,485 pt por un muñón del contorno; (22,8): v155 de grado 6 (1,80°) + v170 de grado 2 a 0,526 pt por un muñón de bisagra; (18,20): v126 en rejilla + v135, cruce de la cresta con una bisagra inclinada 1,34° (1,095 pt, Kawasaki 174,6°) + v117 de grado 2 (0,880 pt); (26,20), su espejo (v188, v196, v206). Fundirlos ARREGLA Kawasaki en los nudos (los sectores quedan 45/45/90…). Por qué noviembre daba otra cosa: (1) ajustaba los EXTREMOS de los trazos y re-planarizaba (los cruces se recalculan y los muñones colapsan): medido, máx. 0,8798 pt = 0,1037 celdas (noviembre: 0,894), 4 extremos > 0,1; re-planarizado 318 v / 711 p (6 muñones colapsan: una fusión que noviembre no contaba); (2) usaba 1e-3 rad: Kawasaki > 1e-3 24 → 4 reproducido EXACTO; (3) con la celda de caja quedan 66 residuos > 1e-6 (todos ≤ 0,1°); con celda CUADRADA, 139 → 4 y `InterpretJob` NotFlat solo {impar: 4}. El lote 8 midió vértices planarizados (cruces incluidos) con la regla estricta: su «detalles reales» es FALSO.
+- La receta de noviembre de punta a punta (extremos + celda cuadrada + gris promovido + 3 tramos en celdas base (10,18)-(12,18), (10,21)-(10,22), (12,21)-(12,22), sin voltear `y`): `Assigned` (M 163, V 169, sin plegar 85, 1 vuelta) en ~0,5 s; contornos paridad 0 (verde) = monte 136, paridad 1 (marrón) = valle 129 (= 265). La OTRA polaridad también pliega: `Assigned` (M 165, V 156, sin plegar 96) en ~0,75 s. Con la `y` volteada: NotFlat impar 2 (el marco correcto es sin voltear). SIN los 3 tramos: `Assigned` (M 128, V 137, sin plegar 148) en 246 ms: los 3 tramos NO hacen falta una vez ajustado. `ProposalJob` sobre el dragón ajustado (cuadrado) con el gris sin promover: 2 × `PromoteReference` y completación `Minimal{tramos: 4}` (solo el gris), 56 ms.
+- Hallazgos de paso (para la 11.6/11.7, sin investigar): Miura 3×3 por roles NotFlat {asignación: 2}, Miura 4×4 {asignación: 6}; Hu Tao NotFlat {asignación: 1}, completación NotFound [499].
+
+#### PROPUESTA para la PARADA C (no aplicada)
+- Umbral: `SNAP_MAX_MOVE_CELLS` = 0,15, medido sobre los EXTREMOS de trazo (el dragón necesita 0,1037: margen 1,45×; el corpus no recibe ofertas con ningún umbral). El umbral SOLO no basta: hace falta cambiar el diseño del ajuste (a) ajustar EXTREMOS de trazo y re-planarizar, (b) admitir el colapso de muñones / la fusión cuando caen en el mismo punto de rejilla Y los defectos bajan (Kawasaki e impares), (c) celda cuadrada cuando |cx − cy| está dentro del ruido. Coste: tocar `snap_proposal` (motor) y su test 4.5; el criterio «todo o nada» se mantiene.
+- Alternativas: (1) dejar el ajuste por vértices con cualquier umbral: el dragón NUNCA recibe la oferta (medido); (2) soldar los muñones en el import (tolerancia ~0,9 pt: arriesgado, borraría detalle real en otros PDFs); (3) umbral 0,12 (margen 1,16×, más estricto; el corpus sigue en cero ofertas).
+- Polaridad por defecto: verde = MONTE (`Contour{0}` = monte, la de hoy: la variable P del SAT empieza en cierto). Pliega con menos «sin plegar» (85 frente a 96) y más rápido (~0,5 s frente a ~0,75 s); «Invertir todo» da la otra, que también pliega.
+
+#### 11.2 — `medir_sat_conflictos_reales` (NATIVO; la web, pendiente)
+Mismas tablas + codificación que `InterpretJob` y un `CountDescent` (el del cálculo de propuestas) en rebanadas de `SAT_SLICE` conflictos, con tope `SAT_CONFLICT_CAP`. Coste: plegados opcionales (mín. sin plegar) o, sin opcionales, montes de los pliegues de M/V libre. Resultados (µs/conflicto; peor llamada = una rebanada de 1 000 conflictos como mucho):
+
+| Instancia | Veredicto | Conflictos | µs/conflicto | Peor llamada |
+|---|---|---|---|---|
+| dragón receta con 3 tramos | Optimal 61 | 3 956 | 36,7 | 35,0 ms |
+| dragón receta sin tramos | Optimal 61 | 3 344 | 30,7 | 29,9 ms |
+| grulla libre (mín. montes) | Optimal 25 | 1 328 | 12,4 | 5,5 ms |
+| Bookman libre | Optimal 117 | 970 123 (tope 10×) | 63,2 | 116,7 ms |
+| GenericMan16 libre | Optimal 230 | 571 655 (tope 10×) | 122,1 | 292,1 ms |
+| Hu Tao libre | TooExpensive | 1 000 113 (tope 10×) | 135,0 | 323,7 ms |
+| waterbomb 4 libre | Optimal 22 | 34 708 | 21,4 | 24,2 ms |
+| Miura / bisagras (todo opcional) | Optimal 0-6 | 4-2 251 | 6,6-150 | ≤ 38 ms |
+
+(La primera pasada usó un tope de 10 × `SAT_CONFLICT_CAP`; el test se dejó con el tope real.) `InterpretJob` sobre la receta: 1 vuelta SAT → capas (con y sin tramos).
+- PROPUESTA: `SAT_SLICE` 1 000 → 100: con 1 000 una sola rebanada cuesta hasta 324 ms NATIVOS (en wasm, previsiblemente 2-3× más) y rompe el fotograma de `FRAME_BUDGET_MS` (12 ms); con 100, ~3-14 ms nativos a 30-135 µs/conflicto. Coste: más llamadas (re-propagar las asunciones en cada una); OJO, la rebanada es constante del job y cambia la secuencia de llamadas al solver: hay que comprobar que los veredictos del corpus no cambian antes de fijarla (por eso NO se ha cambiado). `SAT_CONFLICT_CAP` 100 000: se MANTIENE (el dragón necesita ~4 000, 25× de margen; a 30-135 µs son 3-14 s nativos antes de `TooExpensive`; alternativa 50 000 si la web resulta 3× más lenta). `MAX_ROUNDS` 64: se MANTIENE (ninguna instancia medida pasa de 1 vuelta; sin datos para bajarlo).
+- Cómo medir la WEB después (requiere permiso para abrir el navegador): o bien (a) `wasm-bindgen-test` con el mismo `descenso` y los bytes del fixture embebidos (`include_bytes!` tras una variable de entorno de compilación) corriendo en `wasm-pack test --headless --chrome`, o bien (b) en el cliente web, un registro temporal en `drive_mv_assign` de `performance.now()` por rebanada y `explored()` del `SatRun`, importando el dragón y pulsando «Calcular». Comparar µs/conflicto web/nativo y fijar las tres constantes iguales en escritorio y web.
+
+### Qué se entrega
+- 11.3a (`engine/src/proposals.rs`): `candidate_rays` toma como OCUPADA la dirección de la rejilla por la que ya sale un trazo dibujado con ruido (`same_direction`, tolerancia `SNAP_MAX_MOVE_CELLS` × celda; antes comparaba vectores unitarios con tolerancia absoluta y emitía una candidata casi colineal encima del trazo); en el caso T se miran los DOS extremos. `augment` ya no se rinde: si el planarizado falla, descarta las candidatas culpables (por posición del error o por índice de segmento) y reintenta; solo si no hay ninguna culpable devuelve el error. Dragón: la completación pasa de `Unavailable("Mountain sobre Valley")` a `NotFound{115 vértices}` (honesto: en la geometría con ruido los Kawasaki solo los arregla el ajuste); `ProposalJob` 20,6 → 59,5 ms de mediana. NO ofrece las 3 completaciones de noviembre: sobre la geometría con ruido no existen; sobre la ajustada no hacen falta (ver 11.1).
+- 11.6b (`formats/src/svg.rs`, `formats/src/svg_import.rs`): el SVG con el perfil de impresión lleva la marca `data-origami-patterns="impresion"` (`PRINT_MARK`) en `<svg>`; al importarlo, un trazo negro continuo MÁS FINO que el contorno (el `polygon`) es monte. Sin la marca (SVG ajenos) nada cambia. El SVG a color no cambia.
+- 11.8b (`client/src/mv_assign_ui.rs`): con selección, el panel dice `SELECTION_LIMITS` («Con selección: solo se recalculan sus pliegues.») SOLO si el cálculo NO va por roles; si va por roles (`by_roles`: `structural_mode` sobre los roles de los PLIEGUES, los que manda `assign_plan`), dice `SELECTION_IGNORED_BY_ROLES` («Con roles, el cálculo es del patrón entero: la selección no lo acota.»). Sin tocar el protocolo 7 ni el contrato de `MvAssignJob` (D5).
+- 11.8c (`client/src/mv_assign_ui.rs`, tests): el test antiguo se renombra `un_dibujo_que_no_planariza_falla_y_se_marca` (su fixture, `extremo_colgante`, no planariza; ahora aserta `FailureKind::Drawing`); el nuevo `un_vertice_con_kawasaki_roto_falla_y_se_marca` usa un vértice de grado 4 en (1, 1) que planariza y solo rompe Kawasaki (suma alterna 43,6°) ⇒ `FailureKind::NotFlat`, un ítem en (1, 1), marcas, documento e historia intactos.
+
+### Evidencia TDD (RED / GREEN / mutación)
+- 11.3a `completacion_con_candidata_casi_colineal`: RED real (se emitía la candidata (2, 2,0002)-(3, 2,0002) encima del monte casi horizontal). La parte `Unavailable` NO se reprodujo con un fixture sintético (solo en el dragón): la cubre `aumentado_descarta_la_candidata_que_no_planariza` (escrito tras el GREEN; candidata encima, nula y colgante). Mutantes (5, cazados): ruido = tolerancia absoluta, rendirse siempre, sin comprobación hacia delante, sin culpable por índice, caso T con un solo extremo.
+- 11.6b `svg_impresion_reimporta_sin_perder_la_montana`: RED real ((M, V, planos, borde) = (0, 1, 1, 5) frente a (1, 1, 1, 4)). Mutantes (6, cazados): export sin marca, import que ignora la marca, `<=` en vez de `<`, sin mirar el color, ancho del primer `line` en vez del contorno, marca también en el SVG a color (este SOBREVIVIÓ al principio y se cazó asertando que el SVG a color no lleva la marca).
+- 11.8b `con_roles_la_seleccion_no_acota_y_lo_dice`: RED real (con roles el panel pintaba el texto falso). Mutantes (3, cazados): `by_roles` siempre falso, contar también las referencias (una gris sin promover volvería «por roles» un patrón que no lo es; el test la incluye), texto viejo siempre.
+- 11.8c: el test nuevo pasa a la primera (el comportamiento ya era correcto; lo que faltaba era el test). Mutantes (2, cazados): `NotFlat` presentado como `LocallyUnsat`, `NotFlat` sin culpables.
+
+### Verificación (2026-12-07, HEAD 7797ebb más este lote)
+- `cargo test -p engine --profile ci`: 679 pasan, 0 fallan, 11 ignorados (53 binarios).
+- `cargo test -p formats --profile ci`: 346 pasan, 0 fallan, 31 ignorados (17 binarios; las dos mediciones nuevas, ignoradas).
+- `cargo test -p client --profile ci`: 1 748 pasan, 0 fallan, 12 ignorados.
+- `cargo check -p client --target wasm32-unknown-unknown --profile ci`: limpio.
+- `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings`: limpios.
+- Mutantes del lote: 21 válidos, 21 cazados (uno, «marca también en color», tras reforzar el test).
+
+### Decisiones tomadas (no estaban escritas)
+- El archivo de medición se llama `formats/tests/calibracion_test.rs` (no `calibrar_ajuste_a_rejilla_test.rs`): lleva las dos mediciones, 11.1 y 11.2.
+- 11.8b por la opción barata (texto veraz), no acotando el cálculo por roles: lo segundo exigiría cambiar el protocolo 7 / D5.
+- 11.6b con marca propia en el SVG en vez de la reclasificación del PDF: un SVG ajeno no la lleva y su import no cambia.
+
+### Riesgos
+- La PARADA C no es solo un número: con el ajuste de hoy, ningún umbral ofrece el dragón. Fijar el umbral sin cambiar el ajuste dejaría la 11.3 imposible.
+- `SAT_SLICE` = 1 000 rompe el fotograma en patrones grandes (324 ms nativos en Hu Tao); queda así hasta medir la web.
+- `augment` reintenta: en el peor caso, una vuelta de planarizado por candidata culpable (dragón 59,5 ms de mediana en `ProposalJob`).
+- Miura por roles NotFlat {asignación} y Hu Tao NotFlat {asignación: 1}: hallazgos para la 11.6/11.7, sin investigar.
