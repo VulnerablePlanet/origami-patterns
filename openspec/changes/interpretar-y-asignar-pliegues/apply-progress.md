@@ -1355,3 +1355,42 @@ Modo: Strict TDD. Mismo worktree y rama; HEAD de partida `b6b451e`. Decisiones d
 - El generador de Miura ya no emite la misma M/V que antes para β > ~1,107: un `.origami` guardado con un Miura generado antes conserva la suya (el documento guarda trazos, no parámetros); solo los generados de nuevo cambian.
 - «Invertir todo» invierte también los marcadores `Unassigned` (su M/V entra al CP igual); si algún día esos marcadores dejaran de entrar al CP, habría que revisar el criterio de `invertible`.
 - Con `SAT_SLICE` = 100 la solución concreta de patrones grandes puede diferir de la de antes (otra solución válida); determinista y la misma en escritorio y web.
+
+## Medición WEB del SAT (2026-12-08) — 11.2 HECHA
+
+### Método
+- Arnés TEMPORAL fuera del repo: `C:\Users\sergi\AppData\Local\Temp\claude\s\778550685012\scratchpad\medir-sat-web\` (cdylib con `engine` por ruta, `wasm-bindgen =0.2.126`, `js-sys` 0.3.103, el `Cargo.lock` del worktree, `[profile.ci]` igual al del workspace). Un binario nativo (`dump`, copia del test de calibración) construye los MISMOS 18 casos (dragón con la receta, con y sin 3 tramos; grulla, Bookman, GenericMan16, Hu Tao libre y como bisagras; Miura 3x3/4x4; waterbomb 3/4) y los vuelca a `casos.json` (serde, `float_roundtrip`); el wasm los embebe con `include_bytes!` y repite el `descenso` de `medir_sat_conflictos_reales` con `performance.now()`.
+- Compilado con `CARGO_TARGET_DIR=F:\cargo-target\origami-medir-web`, `--target wasm32-unknown-unknown --profile ci`; ligaduras con el `wasm-bindgen.exe` 0.2.126 de Trunk, `--target nodejs`; ejecutado con Node v24 (V8). Mediana de 3 pasadas por caso. El mismo código en nativo (`nativo.exe`, `Instant`) reproduce el test oficial (mismos conflictos y llamadas; µs/conflicto dentro del 3 %), así que la comparación es limpia.
+- Sin cambiar el repo: constantes `SAT_SLICE` 100, `SAT_CONFLICT_CAP` 100 000, `MAX_ROUNDS` 64.
+
+### Resultados (µs por conflicto; peor rebanada en ms)
+| caso | conflictos (100) | nativo µs | WEB µs | peor 100 nat / WEB | peor 1000 nat / WEB |
+|---|---|---|---|---|---|
+| dragón receta, 3 tramos | 4 080 | 39,2 | 46,4 | 6,1 / 7,0 | 40,5 / 48,1 |
+| dragón receta, sin tramos | 3 930 | 33,0 | 39,6 | 4,7 / 5,9 | 33,6 / 40,3 |
+| grulla libre | 1 371 | 13,5 | 15,7 | 1,6 / 1,8 | 5,6 / 6,8 |
+| grulla bisagras | 501 | 23,3 | 32,2 | 1,9 / 2,9 | 5,9 / 8,1 |
+| Bookman libre (tope) | 100 051 | 58,5 | 69,8 | 28,5 / 30,7 | 83,2 / 100,0 |
+| Bookman bisagras | 2 294 | 50,2 | 64,0 | 8,9 / 8,7 | 36,5 / 46,2 |
+| GenericMan16 libre (tope) | 100 098 | 118,1 | 143,3 | 50,8 / 56,8 | 200,5 / 236,3 |
+| GenericMan16 bisagras | 214 | 18,4 | 21,9 | 2,1 / 2,5 | 3,9 / 4,8 |
+| Hu Tao libre (tope) | 100 017 | 97,9 | 119,7 | 68,7 / 40,0 | 143,3 / 169,6 |
+| Hu Tao bisagras | 11 422 | 250,7 | 323,5 | 89,5 / 97,1 | 45,1 / 42,2 (1 166 conflictos) |
+| waterbomb 3 libre | 1 828 | 15,3 | 18,1 | 2,3 / 2,7 | 12,9 / 14,9 |
+| waterbomb 3 bisagras | 1 173 | 39,3 | 52,7 | 5,6 / 8,5 | 14,1 / 16,8 |
+| waterbomb 4 libre | 28 856 | 21,9 | 25,8 | 4,2 / 4,6 | 27,2 / 32,8 |
+| waterbomb 4 bisagras | 18 | 112,6 | 143,9 | 0,9 / 1,0 | 0,9 / 1,0 |
+| Miura 3x3 / 4x4 (libre y bisagras) | 3-29 | 9-18 | 8-24 | <0,1 | <0,1 |
+
+Tiempo total con el tope de 100 000 conflictos (`TooExpensive`): Bookman 5,9 s nativo / 7,0 s web; Hu Tao 9,8 / 12,0 s; GenericMan16 11,8 / 14,3 s.
+
+### Conclusión
+- Razón web/nativo: 1,15-1,3× (mediana ~1,2×). Wasm no es «2-3× más lento», como preveía la propuesta: la propagación de BatSat es cálculo entero y de memoria, y V8 la compila bien.
+- `SAT_SLICE` 100: la peor rebanada del dragón en web es 7,0 ms (cabe en 16 ms; con 1 000, 48 ms). En Hu Tao, GenericMan16 y Bookman la peor rebanada de 100 sigue siendo de 31 a 97 ms (con 1 000, de 100 a 236 ms) porque es el coste de re-propagar las asunciones, no del número de conflictos; ya ocurría en nativo y se aceptó.
+- `SAT_CONFLICT_CAP` 100 000 y `MAX_ROUNDS` 64: sin cambios; el peor caso web (`TooExpensive`) tarda 7-14 s, en rebanadas. La alternativa de 50 000 sigue anotada y no hace falta.
+- Las tres constantes valen tal cual y son iguales en escritorio y web: 11.2 marcada.
+
+### Riesgos
+- Node/V8 no es Chrome: el worker del navegador tiene su propio planificador; la razón podría variar unos puntos, no un orden de magnitud.
+- Medido con `--profile ci` (con `debug-assertions`); el build web real de Trunk puede ir algo más rápido.
+- 3 repeticiones por caso: la dispersión no se ha medido; diferencias de menos de ~10 % no son significativas.
