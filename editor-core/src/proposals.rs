@@ -14,7 +14,8 @@
 
 use crate::assign_apply::crease_elements;
 use crate::document::{
-    point_segment_distance, EditorDocument, ElementId, ElementKind, FoldState, StrokeInfo,
+    point_segment_distance, EditorDocument, Element, ElementId, ElementKind, FoldState, Paper,
+    StrokeInfo,
 };
 use crate::grid_inference::{infer_noisy_lattice, NoisyLattice, Seg};
 use engine::assignment::role::CreaseRole;
@@ -421,9 +422,18 @@ impl ProposalSet {
         let by_position =
             |p: P| moved_from.iter().find(|(f, _)| dist(*f, p) <= tol).map_or(p, |&(_, q)| q);
         let mut moved = 0usize;
-        let ids: Vec<ElementId> = work.elements().iter().map(|e| e.id).collect();
-        for id in ids {
-            let e = *work.element(id).expect("existe");
+        // Los trazos como estaban: `set_paper` y `set_element_endpoints` los recortan al papel.
+        let originales: Vec<Element> = work.elements().to_vec();
+        // El papel PRIMERO sigue a sus esquinas (con la celda cuadrada, 11.1, se mueven por el
+        // ruido de la caja): los extremos ajustados sobre el borde nuevo no se recortan al viejo.
+        let contorno = work.paper_outline();
+        let movido: Vec<P> = contorno.iter().map(|&p| by_position(p)).collect();
+        if movido != contorno {
+            work.set_paper(moved_paper(work.paper(), &movido))
+                .map_err(AcceptError::DoesNotPlanarize)?;
+        }
+        for e in originales {
+            let id = e.id;
             let (p1, p2) = e.kind.endpoints();
             let Some(chain) = chains.get(&id) else {
                 // Sin cadena (cortes, referencias que no entraron): sus extremos siguen a los
@@ -444,6 +454,12 @@ impl ProposalSet {
             chain.sort_by(|&a, &b| t(self.vertices[a]).total_cmp(&t(self.vertices[b])));
             let pts: Vec<P> = chain.iter().map(|&v| pos(v)).collect();
             let (a, b) = (pts[0], pts[pts.len() - 1]);
+            if dist(a, b) <= tol {
+                // Un MUÑÓN: sus dos extremos caen en el mismo punto de rejilla (11.1).
+                work.remove_element(id).map_err(|_| AcceptError::LayerLocked)?;
+                moved += 1;
+                continue;
+            }
             let recta = pts.iter().all(|&q| on_line(q, a, b, tol));
             match e.kind {
                 ElementKind::Crease { assignment, .. } if !recta => {
@@ -469,10 +485,46 @@ impl ProposalSet {
     }
 }
 
+/// El papel con su contorno movido a `outline` (en el orden de `paper.outline()`), conservando
+/// la clase de papel si sigue siéndolo (cuadrado, rectángulo anclado en el origen).
+fn moved_paper(paper: &Paper, outline: &[P]) -> Paper {
+    let (w, h) = outline.iter().fold((0.0f64, 0.0f64), |(w, h), p| (w.max(p.0), h.max(p.1)));
+    let rectangulo = outline.len() == 4
+        && outline.iter().all(|p| (p.0 == 0.0 || p.0 == w) && (p.1 == 0.0 || p.1 == h));
+    match paper {
+        Paper::Square { .. } | Paper::Rect { .. } if rectangulo && w == h => {
+            Paper::Square { size: w }
+        }
+        Paper::Square { .. } | Paper::Rect { .. } if rectangulo => {
+            Paper::Rect { width: w, height: h }
+        }
+        _ => Paper::Polygon { outline: outline.to_vec() },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use engine::proposals::VertexMove;
+
+    /// 11.1 — GARANTIZA: el papel que sigue al ajuste conserva su clase mientras siga siéndolo
+    /// (cuadrado si los lados quedan iguales, rectángulo si no) y solo pasa a polígono si deja de
+    /// ser un rectángulo anclado en el origen.
+    #[test]
+    fn el_papel_movido_conserva_su_clase() {
+        let caja = |w: f64, h: f64| vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
+        let rect = Paper::Rect { width: 4.0, height: 4.0001 };
+        assert_eq!(moved_paper(&rect, &caja(4.00005, 4.00005)), Paper::Square { size: 4.00005 });
+        assert_eq!(
+            moved_paper(&Paper::Square { size: 4.0 }, &caja(4.1, 2.0)),
+            Paper::Rect { width: 4.1, height: 2.0 }
+        );
+        let torcido = vec![(0.0, 0.0), (4.0, 0.1), (4.0, 4.0), (0.0, 4.0)];
+        assert_eq!(
+            moved_paper(&Paper::Square { size: 4.0 }, &torcido),
+            Paper::Polygon { outline: torcido.clone() }
+        );
+    }
 
     /// GARANTIZA el camino que el motor casi nunca da (una recta de la rejilla con pendiente
     /// empinada, a < 0,2 celdas de puntos de la rejilla que no están en ella): si tras el ajuste

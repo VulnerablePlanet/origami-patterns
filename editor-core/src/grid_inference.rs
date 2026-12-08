@@ -366,8 +366,9 @@ pub struct NoisyLattice {
     /// Distancia máxima de un vértice a su punto de la rejilla SUBDIVIDIDA, en celdas de esa
     /// rejilla (la menor de las dos), como la mide el ajuste del motor.
     pub max_deviation_cells: f64,
-    /// Vértices a más de `SNAP_MAX_MOVE_CELLS` celdas: con alguno, el ajuste no se propone (todo
-    /// o nada).
+    /// Vértices a más de `SNAP_MAX_MOVE_CELLS` celdas. Informativo: el ajuste del motor (11.1)
+    /// solo exige el umbral a los EXTREMOS de los trazos y las esquinas del papel; los cruces los
+    /// recalcula.
     pub outliers: usize,
 }
 
@@ -749,13 +750,13 @@ mod tests {
         assert!((r.max_deviation_cells - 0.4).abs() < 1e-9);
         assert!(r.max_deviation_cells > SNAP_MAX_MOVE_CELLS);
 
-        // (6b) La distancia es EUCLÍDEA, como la del ajuste: 0,08 celdas en cada eje son 0,113 y
-        // quedan fuera (por ejes, cabrían).
+        // (6b) La distancia es EUCLÍDEA, como la del ajuste: 0,12 celdas en cada eje son 0,170 y
+        // quedan fuera del umbral de 0,15 (por ejes, cabrían).
         let mut v = puntos(cuadrado, (8, 8), &base, 0.02, 8);
-        v.push((3.08 * c, 5.08 * c));
+        v.push((3.12 * c, 5.12 * c));
         let r = infer_noisy_lattice(cuadrado, &v, &[]).unwrap();
         assert_eq!((r.subdivision, r.outliers), (1, 1));
-        assert!((r.max_deviation_cells - 0.08 * 2f64.sqrt()).abs() < 1e-9);
+        assert!((r.max_deviation_cells - 0.12 * 2f64.sqrt()).abs() < 1e-9);
 
         // (5b) Con celda NO cuadrada no hay familia a 45° (la diagonal de la celda no lo es).
         let v = puntos(rect, (10, 4), &todas(10, 4), 0.02, 9);

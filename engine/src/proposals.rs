@@ -24,11 +24,11 @@ use std::collections::HashMap;
 
 type P = (f64, f64);
 
-/// Movimiento máximo del ajuste a rejilla, en CELDAS (la menor de las dos). PROVISIONAL: es el punto
-/// ÚNICO de calibración del ajuste que nombra el diseño (D7); lo fija la 11.1
-/// (`calibrar_ajuste_a_rejilla`, PARADA C) con el corpus. 0,1 deja margen ×2 sobre lo medido en el
-/// dragón (0,05 celdas) y sigue siendo «≪ celda».
-pub const SNAP_MAX_MOVE_CELLS: f64 = 0.1;
+/// Movimiento máximo del ajuste a rejilla, en CELDAS (la menor de las dos), medido sobre los
+/// EXTREMOS de los trazos y las esquinas del papel. Punto ÚNICO de calibración del ajuste (D7),
+/// fijado en la PARADA C (11.1, `calibrar_ajuste_a_rejilla`): 0,15 cubre el ruido de los extremos
+/// del dragón y sigue siendo «≪ celda»; el corpus limpio no recibe ninguna oferta con él.
+pub const SNAP_MAX_MOVE_CELLS: f64 = 0.15;
 
 /// Rejilla detectada: los puntos `origin + (i·cell.0, j·cell.1)` y las direcciones de sus rectas
 /// (horizontal, vertical y, con `diagonals`, las dos diagonales de la celda).
@@ -277,10 +277,14 @@ pub struct VertexMove {
 /// Una propuesta. Ninguna se aplica aquí.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Proposal {
-    /// (a) Ajuste de extremos a la rejilla: UNA propuesta con TODOS los movimientos. Solo si cada
-    /// uno es ≤ `snap_max_move_cells` celdas, BAJA los vértices con Kawasaki por encima de la
-    /// tolerancia local y no crea impares ni degenerados (rehecho por `planar`, mismos vértices y
-    /// pliegues: nada se funde, nada cae sobre otro pliegue). Cuentas antes y después.
+    /// (a) Ajuste de los EXTREMOS de los trazos (y las esquinas del papel) a la rejilla, todo o
+    /// nada: UNA propuesta con TODOS los vértices de la entrada que se mueven (extremos, esquinas
+    /// y los cruces que `planar` recalcula). Solo si cada extremo queda a ≤
+    /// `snap_max_move_cells` celdas, ningún defecto sube (Kawasaki, Maekawa con M/V fijada,
+    /// impares) y el total BAJA. Admite que un muñón colapse o que dos vértices se fundan en un
+    /// punto de rejilla; no que un trazo caiga sobre otro ni que aparezcan vértices o pliegues.
+    /// Con celda casi cuadrada (|cx − cy| es ruido) ajusta a la cuadrada. Cuentas de Kawasaki
+    /// antes y después.
     Snap { moves: Vec<VertexMove>, kawasaki_before: usize, kawasaki_after: usize },
     /// (c) Pasar a pliegue estas `Reference` (índices de pliegue de la entrada). El cálculo de
     /// asignación NO las ve hasta que el usuario acepta (`InterpretParams::promote_references`).
@@ -464,13 +468,6 @@ fn crease_segments(
         .collect()
 }
 
-/// `cp` rehecho por `planar` (el mismo camino que el editor). `None` si no se puede.
-fn replanarize(cp: &CreasePattern) -> Option<CreasePattern> {
-    let borde = border_polygon(cp)?;
-    let segs: Vec<Segment> = crease_segments(cp, &|_| false).into_iter().map(|(s, _)| s).collect();
-    planarize_with_border(&borde, &segs).ok()
-}
-
 /// Vértices interiores con un número IMPAR de pliegues M/V.
 fn odd_vertices(cp: &CreasePattern) -> usize {
     let mut grado = vec![0usize; cp.vertices.len()];
@@ -517,48 +514,369 @@ fn kawasaki_count(cp: &CreasePattern, domains: &[Option<CreaseDomain>]) -> usize
         .count()
 }
 
-/// (a) El ajuste a la rejilla, si cumple TODO lo de [`Proposal::Snap`]: la propuesta y la
-/// geometría ajustada (VIRTUAL: una copia; la entrada no se toca). Si un solo vértice queda a más
-/// del umbral, la rejilla no es la de este patrón y no se propone nada (no se ajusta a medias).
+/// Vértices interiores de grado par cuyos pliegues tienen TODOS la M/V fijada (`MvReal`) y no
+/// cumplen Maekawa (|M − V| ≠ 2). Con M/V libre o por paridad, Maekawa no es un defecto de la
+/// geometría: lo decide el cálculo.
+fn maekawa_fixed_count(cp: &CreasePattern, domains: &[Option<CreaseDomain>]) -> usize {
+    cp.interior_vertices()
+        .filter(|&v| {
+            let incidentes: Vec<usize> = (0..cp.creases.len())
+                .filter(|&i| {
+                    let c = &cp.creases[i];
+                    (c.v0 == v || c.v1 == v) && domains[i].is_some()
+                })
+                .collect();
+            if incidentes.is_empty() || incidentes.len() % 2 == 1 {
+                return false;
+            }
+            let fijos = incidentes.iter().all(|&i| {
+                domains[i].is_some_and(|d| d.mv == MvDomain::Drawn && d.fold == FoldDomain::Always)
+            });
+            let montes = incidentes
+                .iter()
+                .filter(|&&i| cp.creases[i].assignment == CreaseAssignment::Mountain)
+                .count() as i64;
+            fijos && (2 * montes - incidentes.len() as i64).abs() != 2
+        })
+        .count()
+}
+
+/// Los defectos que el ajuste puede arreglar o crear: (Kawasaki, Maekawa con M/V fijada,
+/// impares).
+fn defects(cp: &CreasePattern, domains: &[Option<CreaseDomain>]) -> [usize; 3] {
+    [kawasaki_count(cp, domains), maekawa_fixed_count(cp, domains), odd_vertices(cp)]
+}
+
+/// Dominios de lo dibujado (las `Reference` sin promover, fuera: como en `InterpretJob`).
+fn domains_of(cp: &CreasePattern, roles: &[CreaseRole]) -> Vec<Option<CreaseDomain>> {
+    roles
+        .iter()
+        .zip(&cp.creases)
+        .map(|(&r, c)| c.assignment.is_fold().then(|| crease_domain(r, false)).flatten())
+        .collect()
+}
+
+/// Un TRAZO: una recta máxima del dibujo, los pliegues colineales encadenados por vértices con
+/// la misma asignación y el mismo rol. Sus extremos son los del autor; sus vértices interiores,
+/// cruces (o uniones rectas) que `planar` recalcula.
+struct Stroke {
+    /// Los vértices en orden a lo largo del trazo (extremos incluidos).
+    vertices: Vec<VertexId>,
+    /// Sus pliegues, en el mismo orden.
+    creases: Vec<CreaseId>,
+}
+
+/// Tolerancia ANGULAR de «colineal» al encadenar trazos: los tramos de un trazo planarizado son
+/// colineales salvo el redondeo de los cruces; un vértice con ruido (un codo) no lo es.
+const STROKE_ANGLE_TOLERANCE: f64 = 1e-9;
+
+/// Los trazos de `cp` (sin el borde).
+fn strokes(cp: &CreasePattern, roles: &[CreaseRole]) -> Vec<Stroke> {
+    let dir = |c: CreaseId, desde: VertexId| {
+        let k = &cp.creases[c];
+        let d = sub(pos(cp, if k.v0 == desde { k.v1 } else { k.v0 }), pos(cp, desde));
+        let n = d.0.hypot(d.1);
+        (d.0 / n, d.1 / n)
+    };
+    let es_trazo = |c: CreaseId| cp.creases[c].assignment != CreaseAssignment::Border;
+    // La continuación de `c` al otro lado de `v`: el ÚNICO pliegue opuesto y colineal con la misma
+    // asignación y el mismo rol.
+    let sigue = |c: CreaseId, v: VertexId| -> Option<CreaseId> {
+        let u = dir(c, v);
+        let mut opuestos = cp.vertex_star(v).into_iter().filter(|&d| {
+            d != c
+                && es_trazo(d)
+                && cp.creases[d].assignment == cp.creases[c].assignment
+                && roles[d] == roles[c]
+                && {
+                    let w = dir(d, v);
+                    cross(u, w).abs() <= STROKE_ANGLE_TOLERANCE && u.0 * w.0 + u.1 * w.1 < 0.0
+                }
+        });
+        let primero = opuestos.next();
+        primero.filter(|_| opuestos.next().is_none())
+    };
+    let otro = |c: CreaseId, v: VertexId| {
+        let k = &cp.creases[c];
+        if k.v0 == v {
+            k.v1
+        } else {
+            k.v0
+        }
+    };
+    let mut visto = vec![false; cp.creases.len()];
+    let mut out = Vec::new();
+    for c0 in (0..cp.creases.len()).filter(|&c| es_trazo(c)) {
+        if visto[c0] {
+            continue;
+        }
+        visto[c0] = true;
+        // Hacia atrás desde v0 y hacia delante desde v1.
+        let (mut atras_v, mut atras_c) = (vec![cp.creases[c0].v0], Vec::new());
+        let (mut c, mut v) = (c0, cp.creases[c0].v0);
+        while let Some(d) = sigue(c, v).filter(|&d| !visto[d]) {
+            visto[d] = true;
+            v = otro(d, v);
+            atras_c.push(d);
+            atras_v.push(v);
+            c = d;
+        }
+        let (mut vertices, mut creases): (Vec<_>, Vec<_>) =
+            (atras_v.into_iter().rev().collect(), atras_c.into_iter().rev().collect());
+        creases.push(c0);
+        vertices.push(cp.creases[c0].v1);
+        let (mut c, mut v) = (c0, cp.creases[c0].v1);
+        while let Some(d) = sigue(c, v).filter(|&d| !visto[d]) {
+            visto[d] = true;
+            v = otro(d, v);
+            creases.push(d);
+            vertices.push(v);
+            c = d;
+        }
+        out.push(Stroke { vertices, creases });
+    }
+    out
+}
+
+/// Fracción del movimiento permitido por debajo de la cual la diferencia entre los lados de la
+/// celda es RUIDO: si la celda cuadrada (la media) no aleja ningún punto de la rejilla dentro
+/// del papel más que esto por el movimiento permitido, se ajusta a la cuadrada (11.1, PARADA C:
+/// la caja del dragón es 373,351 × 373,346 y con la celda de la caja quedan 66 residuos de
+/// Kawasaki; con la cuadrada, ninguno).
+const SQUARE_CELL_NOISE: f64 = 0.1;
+
+/// La rejilla del ajuste: la cuadrada si |cx − cy| es ruido sobre el papel, si no la de entrada.
+fn snap_lattice(cp: &CreasePattern, lattice: &Lattice, limite: f64) -> Lattice {
+    let (cx, cy) = lattice.cell;
+    let c = (cx + cy) / 2.0;
+    let (mut nx, mut ny) = (0.0f64, 0.0f64);
+    for v in &cp.vertices {
+        nx = nx.max(((v.position.x - lattice.origin.0) / cx).abs());
+        ny = ny.max(((v.position.y - lattice.origin.1) / cy).abs());
+    }
+    let desvio = ((cx - c).abs() * nx).max((cy - c).abs() * ny);
+    if desvio <= SQUARE_CELL_NOISE * limite {
+        Lattice { cell: (c, c), ..*lattice }
+    } else {
+        *lattice
+    }
+}
+
+/// El ajuste aceptable y la geometría ajustada (VIRTUAL), re-planarizada, con lo que hace falta
+/// para hablar después en índices de la ENTRADA.
+struct Snapped {
+    proposal: Proposal,
+    cp: CreasePattern,
+    /// Rol de cada pliegue del ajustado.
+    roles: Vec<CreaseRole>,
+    /// Pliegue de la entrada del que sale cada pliegue del ajustado (`None`: el borde).
+    crease_origin: Vec<Option<CreaseId>>,
+    /// Vértice de la entrada más cercano (tras el ajuste) a cada vértice del ajustado.
+    vertex_origin: Vec<VertexId>,
+    /// La rejilla del ajuste (la cuadrada si tocó).
+    lattice: Lattice,
+}
+
+/// (a) El ajuste a la rejilla (11.1, PARADA C), si cumple TODO lo de [`Proposal::Snap`]. Se
+/// mueven los EXTREMOS de los trazos y las esquinas del papel al punto de rejilla más cercano
+/// (todo o nada: si uno queda a más del umbral, no se propone), los cruces se RECALCULAN
+/// re-planarizando, y se admite que un muñón colapse o que dos vértices se fundan al caer en el
+/// mismo punto; NO que un trazo caiga encima de otro ni que aparezcan vértices o pliegues nuevos.
+/// Ningún defecto (Kawasaki, Maekawa con M/V fijada, impares) puede subir y el total tiene que
+/// BAJAR. La entrada no se toca.
 fn snap_proposal(
     cp: &CreasePattern,
+    roles: &[CreaseRole],
     domains: &[Option<CreaseDomain>],
     lattice: &Lattice,
     max_cells: f64,
-) -> Option<(Proposal, CreasePattern)> {
+) -> Option<Snapped> {
     let limite = max_cells * lattice.cell.0.min(lattice.cell.1);
+    let l = snap_lattice(cp, lattice, limite);
     let tol = length_tolerance(cp);
-    let mut ajustado = cp.clone();
-    let mut moves = Vec::new();
-    for (i, v) in cp.vertices.iter().enumerate() {
-        let p = (v.position.x, v.position.y);
-        let q = lattice.nearest(p);
-        let d = (q.0 - p.0).hypot(q.1 - p.1);
-        if d > limite {
+    let trazos = strokes(cp, roles);
+    let n = cp.vertices.len();
+    let mut nuevo: Vec<Option<P>> = vec![None; n];
+    let mut fijar = |v: VertexId| -> Option<()> {
+        let p = pos(cp, v);
+        let q = l.nearest(p);
+        ((q.0 - p.0).hypot(q.1 - p.1) <= limite).then(|| nuevo[v] = Some(q))
+    };
+    for t in &trazos {
+        fijar(t.vertices[0])?;
+        fijar(*t.vertices.last().expect("un trazo tiene extremos"))?;
+    }
+    let esquinas = border_polygon(cp)?;
+    let mut borde = Vec::with_capacity(esquinas.len());
+    for &e in &esquinas {
+        let q = l.nearest(e);
+        if (q.0 - e.0).hypot(q.1 - e.1) > limite {
             return None;
         }
-        if d > tol {
-            moves.push(VertexMove { vertex: i, from: p, to: q });
-            ajustado.vertices[i].position = nalgebra::Point2::new(q.0, q.1);
+        if let Some(v) = (0..n).find(|&v| {
+            let p = pos(cp, v);
+            (p.0 - e.0).hypot(p.1 - e.1) <= tol
+        }) {
+            nuevo[v] = Some(q);
+        }
+        borde.push(q);
+    }
+    // Los vértices interiores de los trazos: el cruce de dos trazos ajustados, o el mismo punto
+    // relativo sobre el único trazo que pasa.
+    let extremos = |t: &Stroke, nuevo: &[Option<P>]| {
+        let (a, b) = (t.vertices[0], *t.vertices.last().expect("extremos"));
+        ((pos(cp, a), pos(cp, b)), (nuevo[a].expect("fijado"), nuevo[b].expect("fijado")))
+    };
+    let mut pasan: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (k, t) in trazos.iter().enumerate() {
+        for &v in &t.vertices[1..t.vertices.len() - 1] {
+            pasan[v].push(k);
         }
     }
-    if moves.is_empty() {
+    for v in 0..n {
+        if nuevo[v].is_some() || pasan[v].is_empty() {
+            continue;
+        }
+        let (_, (a1, b1)) = extremos(&trazos[pasan[v][0]], &nuevo);
+        let cruce = pasan[v].get(1).and_then(|&k| {
+            let (_, (a2, b2)) = extremos(&trazos[k], &nuevo);
+            let (d1, d2) = (sub(b1, a1), sub(b2, a2));
+            let den = cross(d1, d2);
+            (den.abs() > tol * d1.0.hypot(d1.1).max(d2.0.hypot(d2.1))).then(|| {
+                let s = cross(sub(a2, a1), d2) / den;
+                (a1.0 + s * d1.0, a1.1 + s * d1.1)
+            })
+        });
+        nuevo[v] = Some(cruce.unwrap_or_else(|| {
+            let ((a, b), _) = extremos(&trazos[pasan[v][0]], &nuevo);
+            let e = sub(b, a);
+            let w = sub(pos(cp, v), a);
+            let s = (w.0 * e.0 + w.1 * e.1) / (e.0 * e.0 + e.1 * e.1);
+            (a1.0 + s * (b1.0 - a1.0), a1.1 + s * (b1.1 - a1.1))
+        }));
+    }
+    let a_donde = |v: VertexId| nuevo[v].unwrap_or_else(|| pos(cp, v));
+    let en_rejilla = |p: P| {
+        let q = l.nearest(p);
+        q == p
+    };
+    // Los trazos ajustados (los que colapsan a un punto, fuera) y que ninguno caiga sobre otro.
+    // Cada trazo se parte en sus vértices interiores que ya son puntos de rejilla (los extremos
+    // ajustados de OTROS trazos): si una recta pasa por el extremo de otras, el punto común no
+    // se deja a la aritmética de `planar`, que con tres rectas concurrentes ve solapes de 1e-10
+    // entre las piezas (medido en el dragón: `ConflictingOverlap` en (28, 32)).
+    let mut segs: Vec<(P, P, CreaseAssignment)> = Vec::new();
+    for t in &trazos {
+        let (_, (a, b)) = extremos(t, &nuevo);
+        if (b.0 - a.0).hypot(b.1 - a.1) <= tol {
+            continue;
+        }
+        let asignacion = cp.creases[t.creases[0]].assignment;
+        let mut desde = a;
+        for &v in &t.vertices[1..t.vertices.len() - 1] {
+            let p = a_donde(v);
+            if en_rejilla(p) && (p.0 - desde.0).hypot(p.1 - desde.1) > tol {
+                segs.push((desde, p, asignacion));
+                desde = p;
+            }
+        }
+        if (b.0 - desde.0).hypot(b.1 - desde.1) > tol {
+            segs.push((desde, b, asignacion));
+        }
+    }
+    for i in 0..segs.len() {
+        for j in i + 1..segs.len() {
+            let ((a, b, _), (c, d, _)) = (segs[i], segs[j]);
+            let e = sub(b, a);
+            let largo = e.0.hypot(e.1);
+            let fuera = |p: P| cross(e, sub(p, a)).abs() / largo > tol;
+            if fuera(c) || fuera(d) {
+                continue;
+            }
+            let t = |p: P| (sub(p, a).0 * e.0 + sub(p, a).1 * e.1) / largo;
+            let (t0, t1) = (t(c).min(t(d)), t(c).max(t(d)));
+            if t1.min(largo) - t0.max(0.0) > tol {
+                return None;
+            }
+        }
+    }
+    let planos: Vec<Segment> = segs
+        .iter()
+        .map(|&(p1, p2, a)| Segment {
+            p1,
+            p2,
+            assignment: match a {
+                CreaseAssignment::Mountain => SegmentAssignment::Mountain,
+                CreaseAssignment::Valley => SegmentAssignment::Valley,
+                CreaseAssignment::Cut => SegmentAssignment::Cut,
+                CreaseAssignment::Flat | CreaseAssignment::Border => SegmentAssignment::Unfolded,
+            },
+        })
+        .collect();
+    let ajustado = planarize_with_border(&borde, &planos).ok()?;
+    if ajustado.vertices.len() > n || ajustado.creases.len() > cp.creases.len() {
         return None;
     }
-    // Sin degenerados ni cambio de topología: rehecho por `planar`, el ajustado tiene los mismos
-    // vértices y pliegues (dos vértices al mismo punto se fundirían; uno sobre el interior de otro
-    // pliegue lo partiría; un pliegue de largo cero no planariza) y no más impares.
-    let (antes, despues) = (replanarize(cp)?, replanarize(&ajustado)?);
-    if antes.vertices.len() != despues.vertices.len()
-        || antes.creases.len() != despues.creases.len()
-        || odd_vertices(&despues) > odd_vertices(&antes)
+    // Cada pliegue del ajustado sale de un pliegue de la entrada (el que lo contiene tras moverse).
+    let crease_origin: Vec<Option<CreaseId>> = ajustado
+        .creases
+        .iter()
+        .map(|k| {
+            if k.assignment == CreaseAssignment::Border {
+                return None;
+            }
+            let (p, q) = (pos(&ajustado, k.v0), pos(&ajustado, k.v1));
+            let m = ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
+            let holgura = 1e3 * tol;
+            trazos.iter().flat_map(|t| t.creases.iter().copied()).find(|&c| {
+                let (a, b) = (a_donde(cp.creases[c].v0), a_donde(cp.creases[c].v1));
+                (b.0 - a.0).hypot(b.1 - a.1) > tol && on_segment(a, b, m, holgura)
+            })
+        })
+        .collect();
+    if ajustado
+        .creases
+        .iter()
+        .zip(&crease_origin)
+        .any(|(k, o)| k.assignment != CreaseAssignment::Border && o.is_none())
     {
         return None;
     }
-    let kawasaki_before = kawasaki_count(cp, domains);
-    let kawasaki_after = kawasaki_count(&ajustado, domains);
-    (kawasaki_after < kawasaki_before)
-        .then_some((Proposal::Snap { moves, kawasaki_before, kawasaki_after }, ajustado))
+    let roles_aj: Vec<CreaseRole> =
+        crease_origin.iter().map(|o| o.map_or(CreaseRole::Border, |c| roles[c])).collect();
+    let domains_aj = domains_of(&ajustado, &roles_aj);
+    let (antes, despues) = (defects(cp, domains), defects(&ajustado, &domains_aj));
+    let suma = |d: [usize; 3]| d.iter().sum::<usize>();
+    if despues.iter().zip(&antes).any(|(d, a)| d > a) || suma(despues) >= suma(antes) {
+        return None;
+    }
+    let vertex_origin: Vec<VertexId> = ajustado
+        .vertices
+        .iter()
+        .map(|w| {
+            let p = (w.position.x, w.position.y);
+            (0..n)
+                .min_by(|&x, &y| {
+                    let (a, b) = (a_donde(x), a_donde(y));
+                    (a.0 - p.0).hypot(a.1 - p.1).total_cmp(&(b.0 - p.0).hypot(b.1 - p.1))
+                })
+                .expect("la entrada tiene vértices")
+        })
+        .collect();
+    let moves: Vec<VertexMove> = (0..n)
+        .filter_map(|v| {
+            let (p, q) = (pos(cp, v), a_donde(v));
+            ((q.0 - p.0).hypot(q.1 - p.1) > tol).then_some(VertexMove { vertex: v, from: p, to: q })
+        })
+        .collect();
+    Some(Snapped {
+        proposal: Proposal::Snap { moves, kawasaki_before: antes[0], kawasaki_after: despues[0] },
+        cp: ajustado,
+        roles: roles_aj,
+        crease_origin,
+        vertex_origin,
+        lattice: l,
+    })
 }
 
 /// `p` está sobre el tramo `a`-`b` (con tolerancia).
@@ -725,13 +1043,18 @@ fn ordered(a: P, b: P) -> (P, P) {
 /// Tope declarado: `sat_conflict_cap` en cada SAT; agotado ⇒ `TooExpensive`, NUNCA un
 /// `NotFound` ni un mínimo falso.
 pub struct ProposalJob {
-    roles: Vec<CreaseRole>,
     lattice: Option<Lattice>,
     params: ProposalParams,
-    /// Dominios de lo dibujado (las `Reference` sin promover, fuera: como en `InterpretJob`).
-    domains: Vec<Option<CreaseDomain>>,
-    /// La geometría de trabajo: una copia de la entrada, o la AJUSTADA (virtual) si hay ajuste.
+    /// La geometría de trabajo: una copia de la entrada, o la AJUSTADA (virtual) si hay ajuste;
+    /// re-planarizada, así que sus índices NO son los de la entrada.
     work: CreasePattern,
+    /// Rol de cada pliegue de `work`.
+    work_roles: Vec<CreaseRole>,
+    /// Dominios de `work` (las `Reference` sin promover, fuera: como en `InterpretJob`).
+    domains: Vec<Option<CreaseDomain>>,
+    /// Con ajuste: pliegue y vértice de la ENTRADA de cada pliegue y vértice de `work`, para
+    /// devolver las propuestas en índices de la entrada. Sin ajuste, la identidad.
+    origin: Option<(Vec<Option<CreaseId>>, Vec<VertexId>)>,
     /// El ajuste propuesto, si lo hay (va el primero de las propuestas).
     snap: Option<Proposal>,
     state: State,
@@ -752,17 +1075,13 @@ impl ProposalJob {
                 roles: roles.len(),
             });
         }
-        let domains: Vec<Option<CreaseDomain>> = roles
-            .iter()
-            .zip(&cp.creases)
-            .map(|(&r, c)| c.assignment.is_fold().then(|| crease_domain(r, false)).flatten())
-            .collect();
         Ok(ProposalJob {
-            roles: roles.to_vec(),
             lattice,
             params,
-            domains,
+            domains: domains_of(cp, roles),
             work: cp.clone(),
+            work_roles: roles.to_vec(),
+            origin: None,
             snap: None,
             state: State::Snap,
         })
@@ -798,8 +1117,30 @@ impl ProposalJob {
     /// con `TooExpensive` o `NotFound`.
     fn done(&self, rest: Vec<Proposal>, completion: CompletionStatus) -> State {
         let mut proposals: Vec<Proposal> = self.snap.iter().cloned().collect();
-        proposals.extend(rest);
+        proposals.extend(rest.into_iter().map(|p| self.to_input(p)));
+        let completion = match (completion, &self.origin) {
+            (CompletionStatus::NotFound { vertices }, Some((_, vo))) => {
+                let mut vertices: Vec<VertexId> = vertices.iter().map(|&w| vo[w]).collect();
+                vertices.sort_unstable();
+                vertices.dedup();
+                CompletionStatus::NotFound { vertices }
+            }
+            (c, _) => c,
+        };
         State::Done(ProposalOutcome { proposals, completion })
+    }
+
+    /// Una propuesta calculada sobre `work`, en índices de la ENTRADA.
+    fn to_input(&self, p: Proposal) -> Proposal {
+        match (p, &self.origin) {
+            (Proposal::PromoteReference { creases, requires_snap }, Some((co, _))) => {
+                let mut creases: Vec<CreaseId> = creases.iter().filter_map(|&c| co[c]).collect();
+                creases.sort_unstable();
+                creases.dedup();
+                Proposal::PromoteReference { creases, requires_snap }
+            }
+            (p, _) => p,
+        }
     }
 
     /// UNA unidad de trabajo.
@@ -816,13 +1157,18 @@ impl ProposalJob {
                 if let Some(l) = self.lattice {
                     let ajuste = snap_proposal(
                         &self.work,
+                        &self.work_roles,
                         &self.domains,
                         &l,
                         self.params.snap_max_move_cells,
                     );
-                    if let Some((p, ajustado)) = ajuste {
-                        self.snap = Some(p);
-                        self.work = ajustado;
+                    if let Some(s) = ajuste {
+                        self.snap = Some(s.proposal);
+                        self.domains = domains_of(&s.cp, &s.roles);
+                        self.work = s.cp;
+                        self.work_roles = s.roles;
+                        self.lattice = Some(s.lattice);
+                        self.origin = Some((s.crease_origin, s.vertex_origin));
                     }
                 }
                 let job = TableJob::new(&self.work, &self.domains, self.params.tables)
@@ -894,11 +1240,12 @@ impl ProposalJob {
     fn candidates(&self, defectuosos: Vec<VertexId>) -> State {
         let rayos =
             self.lattice.map(|l| candidate_rays(&self.work, &defectuosos, &l)).unwrap_or_default();
-        let hay_referencias = (0..self.roles.len()).any(|i| promotable(&self.work, &self.roles, i));
+        let hay_referencias =
+            (0..self.work_roles.len()).any(|i| promotable(&self.work, &self.work_roles, i));
         if rayos.is_empty() && !hay_referencias {
             return self.done(Vec::new(), CompletionStatus::NotFound { vertices: defectuosos });
         }
-        match augment(&self.work, &self.roles, &rayos) {
+        match augment(&self.work, &self.work_roles, &rayos) {
             Err(e) => self.done(Vec::new(), CompletionStatus::Unavailable(e)),
             Ok(aug) => {
                 let job = TableJob::new(&aug.cp, &aug.domains, self.params.tables)
@@ -1385,8 +1732,9 @@ mod tests {
         let o = correr(&cp, &roles, Some(ortogonal()));
         assert!(o.proposals.is_empty(), "{o:?}");
 
-        // (5) DEGENERADO: dos rectas a 0,04 celdas caerían una sobre otra (sus vértices, al mismo
-        // punto). Aunque otro vértice ruidoso sí mejoraría, no se propone.
+        // (5) DEGENERADO: dos trazos a 0,04 celdas caerían uno ENCIMA del otro (no es un muñón
+        // que colapsa: es solape con longitud). Aunque otro vértice ruidoso sí mejoraría, no se
+        // propone (11.1: no se funden trazos, solo puntos).
         let base = planarize(
             4.0,
             &[
@@ -1401,8 +1749,9 @@ mod tests {
         let roles = roles_de(&cp, CreaseRole::Ridge);
         assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
 
-        // (6) Un vértice que caería sobre el INTERIOR de otro pliegue (cambia la topología: el
-        // pliegue se partiría) tampoco, aunque el ruido de (1,3) sí mejoraría.
+        // (6) Un extremo que caería sobre el INTERIOR de otro trazo tampoco: lo partiría y el
+        // ajustado tendría MÁS pliegues que la entrada (11.1: el ajuste solo puede quitar), aunque
+        // el ruido de (1,3) sí mejoraría.
         let base = planarize(
             4.0,
             &[
@@ -1415,6 +1764,161 @@ mod tests {
         .expect("planariza");
         let cp = con_ruido(&base, &[((1.0, 3.0), (0.03, 0.02))]);
         let roles = roles_de(&cp, CreaseRole::Ridge);
+        assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
+    }
+
+    /// 11.1 (decisión del usuario en la PARADA C): el ajuste mueve los EXTREMOS de los trazos
+    /// (las rectas máximas del dibujo), re-planariza (los cruces se recalculan) y admite el
+    /// COLAPSO de un muñón o la FUSIÓN de dos vértices que caen en el mismo punto de rejilla si
+    /// los defectos bajan; con la celda CUADRADA cuando |cx − cy| es ruido; umbral 0,15 celdas.
+    #[test]
+    fn ajuste_por_extremos_colapsa_munones_y_usa_celda_cuadrada() {
+        assert_eq!(SNAP_MAX_MOVE_CELLS, 0.15, "umbral fijado en la PARADA C");
+        let munon = (1.97, 2.02);
+
+        // (A) MUÑÓN: la recta y = 2 llega con ruido a (1,97, 2,02) y un tramo diminuto la une a
+        // (2, 2). Ajustar los extremos lleva los dos al mismo punto: el muñón COLAPSA, el cruce
+        // queda recto y Kawasaki baja de 2 a 0. UNA propuesta.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 4.0)),
+                Segment::valley((2.0, 2.0), (4.0, 2.0)),
+                Segment::valley((0.0, 2.0), munon),
+                Segment::valley(munon, (2.0, 2.0)),
+            ],
+        )
+        .expect("planariza");
+        let antes = huella(&cp);
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert_eq!(o.proposals.len(), 1, "{o:?}");
+        let (moves, kb, ka) = snap_de(&o).expect("el muñón se ofrece ajustar");
+        let m = moves.iter().find(|m| m.vertex == v(&cp, munon)).expect("mueve el muñón");
+        assert!(cerca(m.to, (2.0, 2.0)), "{m:?}");
+        assert_eq!((kb, ka), (2, 0));
+        assert_eq!(o.completion, CompletionStatus::NotNeeded);
+        assert_eq!(huella(&cp), antes, "proponer no mueve nada");
+
+        // (B) Tras el colapso, lo que se propone sobre la geometría AJUSTADA habla en índices de
+        // la ENTRADA: la referencia gris que cierra el impar en (2, 2) es el pliegue de la
+        // entrada, aunque el ajustado se haya re-planarizado con un pliegue menos.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 4.0)),
+                Segment { p1: (2.0, 2.0), p2: (4.0, 2.0), assignment: SegmentAssignment::Unfolded },
+                Segment::valley((0.0, 2.0), munon),
+                Segment::valley(munon, (2.0, 2.0)),
+            ],
+        )
+        .expect("planariza");
+        let gris = pliegue(&cp, (2.0, 2.0), (4.0, 2.0));
+        let mut roles = roles_de(&cp, CreaseRole::Ridge);
+        roles[gris] = CreaseRole::Reference;
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert!(snap_de(&o).is_some(), "{o:?}");
+        assert_eq!(o.completion, CompletionStatus::Minimal { tramos: 1 }, "{o:?}");
+        assert!(
+            o.proposals
+                .contains(&Proposal::PromoteReference { creases: vec![gris], requires_snap: true }),
+            "{o:?}"
+        );
+
+        // (C) Celda CUADRADA: la rejilla inferida trae 2e-5 de diferencia entre lados (ruido).
+        // Un vértice de grado 4 con rayos a 0°, 45°, 135° y 270° cumple Kawasaki en una rejilla
+        // cuadrada; con la celda de la caja (no cuadrada) las diagonales se tuercen y NO. Se
+        // ajusta a la cuadrada (todos los destinos en ella) y Kawasaki baja a 0.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley(munon, (4.0, 2.0)),
+                Segment::valley(munon, (4.0, 4.0)),
+                Segment::valley(munon, (0.0, 4.0)),
+                Segment::valley(munon, (2.0, 0.0)),
+            ],
+        )
+        .expect("planariza");
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let caja = Lattice { cell: (1.0, 1.0 + 2e-5), ..con_diagonales() };
+        let o = correr(&cp, &roles, Some(caja));
+        let (moves, kb, ka) = snap_de(&o).expect("se ofrece con la celda cuadrada");
+        assert_eq!((kb, ka), (1, 0));
+        let c = 1.0 + 1e-5;
+        for m in moves {
+            for x in [m.to.0 / c, m.to.1 / c] {
+                assert!(
+                    (x - x.round()).abs() < 1e-9,
+                    "destino fuera de la rejilla cuadrada: {m:?}"
+                );
+            }
+        }
+
+        // (E) Una fusión que cambia un defecto por otro NO se ofrece aunque el total baje: dos
+        // impares que se funden en (2, 2) dejan un vértice de grado 4 que rompe Kawasaki
+        // (impares 2 → 0, Kawasaki 0 → 1). Ningún defecto puede subir.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 2.0)),
+                Segment::valley((2.0, 2.0), (4.0, 2.0)),
+                Segment::valley(munon, (2.0, 2.0)),
+                Segment::valley((0.0, 2.0), munon),
+                Segment::valley(munon, (3.0, 4.0)),
+            ],
+        )
+        .expect("planariza");
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
+
+        // (F) Lo mismo con Maekawa cuando la M/V está FIJADA (`MvReal`): los dos impares se funden
+        // en un cruce recto de cuatro valles. Con M/V libre (crestas) se ofrece; fijada, no.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 2.0)),
+                Segment::valley((2.0, 2.0), (4.0, 2.0)),
+                Segment::valley(munon, (2.0, 2.0)),
+                Segment::valley((0.0, 2.0), munon),
+                Segment::valley(munon, (2.0, 4.0)),
+            ],
+        )
+        .expect("planariza");
+        let crestas = roles_de(&cp, CreaseRole::Ridge);
+        assert!(snap_de(&correr(&cp, &crestas, Some(ortogonal()))).is_some());
+        let fijadas = roles_de(&cp, CreaseRole::MvReal);
+        assert!(snap_de(&correr(&cp, &fijadas, Some(ortogonal()))).is_none());
+
+        // (G) Un vértice que el ajustado no puede cerrar se informa con su índice de la ENTRADA:
+        // tras colapsar el muñón, (2, 2) queda de grado 5 con las cuatro direcciones de la
+        // rejilla ocupadas, así que no hay completación.
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::valley((2.0, 0.0), (2.0, 4.0)),
+                Segment::valley((2.0, 2.0), (4.0, 2.0)),
+                Segment::valley((0.0, 2.0), munon),
+                Segment::valley(munon, (2.0, 2.0)),
+                Segment::valley((2.0, 2.0), (3.0, 4.0)),
+            ],
+        )
+        .expect("planariza");
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert!(snap_de(&o).is_some(), "{o:?}");
+        let CompletionStatus::NotFound { vertices } = &o.completion else {
+            panic!("sin completación posible: {o:?}")
+        };
+        assert_eq!(vertices.len(), 1, "{o:?}");
+        let p = pos(&cp, vertices[0]);
+        assert!((p.0 - 2.0).hypot(p.1 - 2.0) < 0.05, "el vértice de la entrada en (2, 2): {p:?}");
+
+        // (D) El umbral es 0,15 celdas sobre los extremos: 0,12 se ofrece, 0,16 no.
+        let limpio = plisado(4, &[]);
+        let roles = roles_de(&limpio, CreaseRole::Ridge);
+        let cp = con_ruido(&limpio, &[((2.0, 2.0), (0.12, 0.0))]);
+        assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_some());
+        let cp = con_ruido(&limpio, &[((2.0, 2.0), (0.16, 0.0))]);
         assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
     }
 

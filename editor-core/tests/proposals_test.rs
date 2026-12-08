@@ -2,7 +2,7 @@
 //! como UNA mutación con su Ctrl+Z, el conjunto atado a la huella del documento, la regla de oro
 //! (calcular sin aceptar no cambia nada) y el reintento ignorando la asignación del archivo.
 
-use editor_core::document::{EditorDocument, ElementId, ElementKind, FoldState, StrokeInfo};
+use editor_core::document::{EditorDocument, ElementId, ElementKind, FoldState, Paper, StrokeInfo};
 use editor_core::proposals::{
     binding_hash, glued_reference, promote_reference, proposal_input, propose, AcceptError,
     PromoteError,
@@ -283,6 +283,47 @@ fn aceptar_propuesta_y_ctrl_z_identico() {
     set.accept(&mut ruidoso, i_comp).expect("ya con el ajuste");
     assert!(propose(&ruidoso, ProposalParams::default()).unwrap().proposals().is_empty());
     let _ = binding_hash(&ruidoso);
+}
+
+/// 11.1 — GARANTIZA: aceptar el ajuste por EXTREMOS (PARADA C) en el documento. Un muñón (un
+/// trazo diminuto cuyos dos extremos caen en el mismo punto de rejilla) DESAPARECE, el trazo
+/// que llegaba con ruido acaba en el punto de rejilla, y si el papel no es cuadrado por RUIDO
+/// (4 × 4,0001) el ajuste usa la celda cuadrada y el papel se mueve con él. UNA mutación, un
+/// Ctrl+Z al documento idéntico, y lo aceptado ya no pide propuestas.
+#[test]
+fn aceptar_el_ajuste_colapsa_el_munon_y_mueve_el_papel() {
+    let libre = StrokeInfo { role: CreaseRole::Free, fold: FoldState::Assigned, computed: false };
+    let munon = (1.97, 2.02);
+    for (ancho, alto) in [(4.0, 4.0), (4.0, 4.0001)] {
+        let mut doc = EditorDocument::with_rect_paper(ancho, alto, 4).unwrap();
+        let mut trazo = |a: P, b: P| {
+            let id = doc.add_crease(a, b, SegmentAssignment::Valley).unwrap().unwrap();
+            doc.set_stroke_info(id, libre).unwrap();
+            id
+        };
+        trazo((2.0, 0.0), (2.0, alto));
+        trazo((2.0, 2.0), (ancho, 2.0));
+        let ruidoso = trazo((0.0, 2.0), munon);
+        let pequeno = trazo(munon, (2.0, 2.0));
+        let n = doc.len();
+        let doc = aceptar_y_deshacer(doc, |p| {
+            matches!(p, Proposal::Snap { kawasaki_before: 2, kawasaki_after: 0, .. })
+        });
+        let ctx = format!("papel {ancho} x {alto}");
+        assert_eq!(doc.len(), n - 1, "{ctx}: el muñón desaparece");
+        assert!(doc.element(pequeno).is_none(), "{ctx}");
+        let (a, b) = doc.element(ruidoso).unwrap().kind.endpoints();
+        // La celda cuadrada: la media de los dos lados de la caja (4 celdas por lado).
+        let c = (ancho + alto) / 8.0;
+        assert!(cerca(a, (0.0, 2.0 * c)) && cerca(b, (2.0 * c, 2.0 * c)), "{ctx}: {a:?} {b:?}");
+        let (w, h) = doc.paper_extent();
+        assert!(cerca((w, h), (4.0 * c, 4.0 * c)), "{ctx}: el papel sigue a la rejilla: {w} x {h}");
+        assert!(
+            !matches!(doc.paper(), Paper::Polygon { .. }),
+            "{ctx}: sigue siendo un papel recto"
+        );
+        assert!(propose(&doc, ProposalParams::default()).unwrap().proposals().is_empty(), "{ctx}");
+    }
 }
 
 /// 8.5 — GARANTIZA: el conjunto de propuestas está ATADO a la huella del documento. Al aceptar

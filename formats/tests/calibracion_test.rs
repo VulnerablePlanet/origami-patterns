@@ -469,6 +469,28 @@ fn calibrar_ajuste_a_rejilla() {
             );
         }
 
+        // 11.1 (PARADA C) por el camino REAL del editor (`propose`: roles del documento, grises
+        // pegados, rejilla inferida) con el umbral fijado: el dragón recibe la oferta de ajuste y
+        // ningún otro patrón del corpus recibe ninguna.
+        let set = editor_core::proposals::propose(&doc, ProposalParams::default())
+            .expect("el editor calcula las propuestas");
+        let ajuste = set.proposals().iter().find_map(|p| match p {
+            Proposal::Snap { moves, kawasaki_before, kawasaki_after } => {
+                Some((moves.len(), *kawasaki_before, *kawasaki_after))
+            }
+            _ => None,
+        });
+        eprintln!(
+            "  editor (propose) umbral {SNAP_MAX_MOVE_CELLS}: ajuste {ajuste:?}; {} propuestas; completacion {}",
+            set.proposals().len(),
+            format!("{:?}", set.completion()).chars().take(120).collect::<String>()
+        );
+        assert_eq!(
+            ajuste.is_some(),
+            nombre == "dragon",
+            "[{nombre}] oferta de ajuste por el editor: {ajuste:?}"
+        );
+
         if nombre == "dragon" {
             dragon_por_extremos(&doc, &cp, &l);
             receta_de_noviembre(&doc, &l, false, false, true);
