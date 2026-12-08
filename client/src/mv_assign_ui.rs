@@ -571,6 +571,14 @@ const NO_SE_PUEDE: &str = "No se pueden calcular montes y valles:";
 /// La UNICA accion de asignar del editor.
 pub const CALCULATE: &str = "Calcular montes y valles";
 
+/// Con selección y SIN roles estructurales: la selección acota el cálculo (`free`).
+pub const SELECTION_LIMITS: &str = "Con selección: solo se recalculan sus pliegues.";
+
+/// Con selección y CON roles estructurales: el cálculo por roles es del patrón entero (el
+/// protocolo ignora `free`), así que la selección no acota nada (11.8b).
+pub const SELECTION_IGNORED_BY_ROLES: &str =
+    "Con roles, el cálculo es del patrón entero: la selección no lo acota.";
+
 fn lower_first(s: &str) -> String {
     let mut c = s.chars();
     match c.next() {
@@ -1124,6 +1132,18 @@ pub fn draw_mv_assign_marks_2d(
     }
 }
 
+/// El cálculo irá GUIADO POR ROLES (`structural_mode` sobre los roles de los PLIEGUES, los mismos
+/// que [`assign_plan`] manda en la petición): entonces la selección no acota (11.8b).
+fn by_roles(document: &EditorDocument) -> bool {
+    let roles: Vec<CreaseRole> = document
+        .elements()
+        .iter()
+        .filter(|e| matches!(e.kind, ElementKind::Crease { .. }))
+        .map(|e| e.info.role)
+        .collect();
+    engine::assignment::domain::structural_mode(Some(&roles))
+}
+
 /// La seccion «Montes y valles» del panel del editor (la dibuja `editor_panels`, que ya
 /// desactiva el panel en solo lectura). Devuelve el sitio del informe que se pulso: quien la
 /// llama lo enfoca y centra el lienzo en el ([`center_view_on`]).
@@ -1180,7 +1200,7 @@ pub fn mv_assign_panel(
         mv.request(false);
     }
     if selected > 0 {
-        ui.small("Con selección: solo se recalculan sus pliegues.");
+        ui.small(if by_roles(document) { SELECTION_IGNORED_BY_ROLES } else { SELECTION_LIMITS });
     }
     let mut deeper = false;
     let mut ignore = false;
@@ -1561,8 +1581,9 @@ mod tests {
         );
     }
 
-    /// Miura borrado con un vertice interior movido: deja de cumplir Kawasaki.
-    fn kawasaki_roto() -> EditorDocument {
+    /// Miura borrado con el extremo de un trazo interior movido: el trazo queda COLGANDO y el
+    /// dibujo no planariza (no es un Kawasaki roto: ver [`kawasaki_roto`]).
+    fn extremo_colgante() -> EditorDocument {
         let mut doc = erased(miura());
         let (w, h) = doc.paper_extent();
         let id = doc
@@ -1581,9 +1602,12 @@ mod tests {
         doc
     }
 
+    /// 11.8c — antes se llamaba `un_vertice_con_kawasaki_roto_falla_y_se_marca`, pero su dibujo
+    /// no planariza: lo que prueba es que un fallo del DIBUJO se marca y no toca nada.
     #[test]
-    fn un_vertice_con_kawasaki_roto_falla_y_se_marca() {
-        let mut doc = kawasaki_roto();
+    fn un_dibujo_que_no_planariza_falla_y_se_marca() {
+        let mut doc = extremo_colgante();
+        assert!(doc.to_crease_pattern().is_err(), "el fixture no planariza");
         let mut history = History::new(doc.clone(), 50);
         let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
         mv.request(false);
@@ -1591,8 +1615,56 @@ mod tests {
         assert_eq!(history.len(), 1, "nada que deshacer");
         let marks = mv.marks(doc.validation_hash()).expect("se marca");
         assert!(!marks.is_empty());
-        let Some((_, MvMessage::Failed { summary, .. })) = &mv.message else { panic!() };
+        let Some((_, MvMessage::Failed { kind, summary, .. })) = &mv.message else { panic!() };
+        assert_eq!(*kind, FailureKind::Drawing);
         assert!(summary.starts_with("No se pueden calcular montes y valles:"), "{summary}");
+    }
+
+    /// Papel 2 × 2 con UN vértice interior de grado 4 en (1, 1) cuyos pliegues van al borde con
+    /// ángulos que NO cumplen Kawasaki: 0°, 90°, ~158° y 270° (sectores 90, 68,2, 111,8 y 90;
+    /// suma alterna 43,6°). Planariza (todo acaba en el borde) y el grado es PAR: lo único que
+    /// falla es Kawasaki.
+    fn kawasaki_roto() -> EditorDocument {
+        let mut doc = EditorDocument::new(2.0, 2).unwrap();
+        for b in [(2.0, 1.0), (1.0, 2.0), (0.0, 1.4), (1.0, 0.0)] {
+            doc.add_crease((1.0, 1.0), b, SegmentAssignment::Mountain).unwrap().unwrap();
+        }
+        doc
+    }
+
+    /// 11.8c — GARANTIZA que un vértice con Kawasaki ROTO (en un dibujo que SÍ planariza) falla
+    /// como «no pliega plano», se marca EN ese vértice y no toca nada.
+    #[test]
+    fn un_vertice_con_kawasaki_roto_falla_y_se_marca() {
+        let mut doc = kawasaki_roto();
+        let cp = doc.to_crease_pattern().expect("el fixture planariza");
+        let v = cp
+            .vertices
+            .iter()
+            .position(|x| (x.position.x - 1.0).abs() < 1e-9 && (x.position.y - 1.0).abs() < 1e-9)
+            .expect("el vertice (1, 1)");
+        assert_eq!(cp.vertex_star(v).len(), 4, "grado par: no es un impar");
+        assert!(engine::kawasaki::kawasaki_check(&cp, 1e-6).is_err(), "Kawasaki roto");
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!(history.len(), 1, "nada que deshacer");
+        assert_eq!(doc, antes);
+        let Some((_, MvMessage::Failed { kind, items, .. })) = &mv.message else {
+            panic!("{:?}", mv.message)
+        };
+        assert_eq!(*kind, FailureKind::NotFlat, "no es un fallo del dibujo");
+        let en_el_vertice = |g: &figure_protocol::CulpritGeom| match g {
+            figure_protocol::CulpritGeom::Point([x, y]) => {
+                (x - 1.0).abs() < 1e-6 && (y - 1.0).abs() < 1e-6
+            }
+            _ => false,
+        };
+        assert!(items.iter().any(|i| en_el_vertice(&i.geom)), "se senala (1, 1): {items:?}");
+        let marks = mv.marks(doc.validation_hash()).expect("se marca");
+        assert!(!marks.is_empty());
     }
 
     #[test]
@@ -1726,6 +1798,31 @@ mod tests {
         let h = doc.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
         doc.set_stroke_info(h, info(CreaseRole::Hinge)).unwrap();
         (doc, h)
+    }
+
+    /// 11.8b — GARANTIZA que el panel dice la VERDAD sobre la selección. Sin roles, la selección
+    /// acota el cálculo (solo se recalculan sus pliegues); con roles estructurales el cálculo es
+    /// del patrón ENTERO (el protocolo ignora `free` por roles) y el panel no puede prometer lo
+    /// contrario.
+    #[test]
+    fn con_roles_la_seleccion_no_acota_y_lo_dice() {
+        let mut sin_roles = erased(miura());
+        let ids: Vec<ElementId> = sin_roles.elements().iter().map(|e| e.id).collect();
+        // Una referencia GRIS sin promover no entra al cálculo: no lo vuelve «por roles».
+        let gris = sin_roles.add_reference((0.0, 0.1), (0.2, 0.1)).unwrap().unwrap();
+        let info =
+            editor_core::document::StrokeInfo { role: CreaseRole::Reference, ..Default::default() };
+        sin_roles.set_reference_info(gris, info).unwrap();
+        let t = painted(&mut MvAssignRes::default(), &sin_roles, &ids[..1]);
+        assert!(t.iter().any(|x| x == SELECTION_LIMITS), "sin roles la seleccion acota: {t:?}");
+
+        let (con_roles, bisagra) = papel_con_bisagra();
+        let t = painted(&mut MvAssignRes::default(), &con_roles, &[bisagra]);
+        assert!(!t.iter().any(|x| x == SELECTION_LIMITS), "con roles NO acota: {t:?}");
+        assert!(t.iter().any(|x| x == SELECTION_IGNORED_BY_ROLES), "y lo dice: {t:?}");
+        // Sin selección no se dice nada de la selección.
+        let t = painted(&mut MvAssignRes::default(), &con_roles, &[]);
+        assert!(!t.iter().any(|x| x == SELECTION_IGNORED_BY_ROLES || x == SELECTION_LIMITS));
     }
 
     /// 10.1 — GARANTIZA: con roles estructurales el cálculo va GUIADO POR ROLES (las fases del
