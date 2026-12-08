@@ -23,6 +23,7 @@ use bevy_egui::egui;
 use editor_core::assign_apply::{apply_assignment, crease_elements, AppliedAssignment};
 use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::{EditorDocument, ElementId};
+use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
 use figure_protocol::{
     AssignReport, AssignRequest, AssignRun, AssignStage, AssignStep, AssignVerdict, AssignedMv,
@@ -58,9 +59,36 @@ pub enum MvMessage {
     Applied(String),
     /// Nada que hacer o se descarto (sin marcas).
     Info(String),
-    /// No hay asignacion: que paso, por que y los sitios culpables.
-    Failed { kind: FailureKind, summary: String, items: Vec<FailureItem>, deeper: bool },
+    /// No hay asignacion: que paso, por que y los sitios culpables. `deeper`: se ofrece
+    /// insistir con mas tope; `ignore_file`: se ofrece «Recalcular ignorando la asignacion del
+    /// archivo» (habia montes y valles reales fijados).
+    Failed {
+        kind: FailureKind,
+        summary: String,
+        items: Vec<FailureItem>,
+        deeper: bool,
+        ignore_file: bool,
+    },
 }
+
+/// Lo que se pide calcular.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Request {
+    /// Tope de trabajo (`None` = el de por defecto).
+    pub cap: Option<u64>,
+    /// Normal, o el boton explicito que ignora la asignacion del archivo.
+    pub mode: Recalc,
+}
+
+impl Default for Request {
+    fn default() -> Self {
+        Request { cap: None, mode: Recalc::Normal }
+    }
+}
+
+/// El boton EXPLICITO que recalcula sin fijar los montes y valles reales del archivo (`MvReal`):
+/// nunca ocurre solo (decision del usuario, D3).
+pub const IGNORE_FILE: &str = "Recalcular ignorando la asignación del archivo";
 
 /// QUE paso cuando no hay asignacion: cada veredicto tiene su titulo y no se confunde con otro
 /// (un error del dibujo no es un tope agotado).
@@ -103,6 +131,8 @@ pub struct FailureContext {
     pub selected: bool,
     /// Calculo guiado por roles.
     pub structural: bool,
+    /// Habia montes y valles REALES del archivo (`MvReal`) fijados en el calculo.
+    pub ignore_file: bool,
 }
 
 /// La linea de un sitio del informe: su motivo y su posicion en el papel.
@@ -143,11 +173,18 @@ struct Running {
     selected: bool,
     /// Calculo guiado por roles.
     structural: bool,
+    /// Habia `MvReal` fijados: si no hay solucion se ofrece el boton [`IGNORE_FILE`].
+    pinned_file: bool,
 }
 
 impl Running {
     fn context(&self) -> FailureContext {
-        FailureContext { keep: self.keep, selected: self.selected, structural: self.structural }
+        FailureContext {
+            keep: self.keep,
+            selected: self.selected,
+            structural: self.structural,
+            ignore_file: self.pinned_file,
+        }
     }
 }
 
@@ -156,8 +193,8 @@ impl Running {
 pub struct MvAssignRes {
     /// Eleccion del usuario («conservar» / «ignorar»); `None` = automatica.
     pub keep_current: Option<bool>,
-    /// Peticion pendiente del panel (`Some(tope)`; el tope `None` = el de por defecto).
-    requested: Option<Option<u64>>,
+    /// Peticion pendiente del panel.
+    requested: Option<Request>,
     running: Option<Running>,
     next_job: u64,
     /// El ultimo resultado y la huella del documento a la que se refiere.
@@ -169,7 +206,12 @@ pub struct MvAssignRes {
 impl MvAssignRes {
     /// El panel pide calcular (con el tope de por defecto o, con «Buscar mas a fondo», el grande).
     pub fn request(&mut self, deep: bool) {
-        self.requested = Some(deep.then_some(DEEP_WORK_CAP));
+        self.requested = Some(Request { cap: deep.then_some(DEEP_WORK_CAP), mode: Recalc::Normal });
+    }
+
+    /// El boton [`IGNORE_FILE`]: recalcula desde cero sin fijar las `MvReal`.
+    pub fn request_ignoring_file(&mut self) {
+        self.requested = Some(Request { cap: None, mode: Recalc::IgnoreFileAssignment });
     }
 
     /// ¿Hay un calculo en marcha (o pedido)?
@@ -328,14 +370,21 @@ fn lower_first(s: &str) -> String {
 
 /// El aviso de un calculo sin asignacion.
 pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessage {
-    let FailureContext { keep, selected, structural } = *ctx;
+    let FailureContext { keep, selected, structural, ignore_file } = *ctx;
+    // Con `MvReal` fijados, los veredictos «sin solucion» ofrecen el boton explicito.
+    let file_hint = if ignore_file {
+        " Se han respetado los montes y valles del archivo: puedes recalcular ignorándolos."
+    } else {
+        ""
+    };
     let located = |kind: FailureKind, figure: FigureVerdict, lead: &str, hint: &str| {
         let f = failure_of_verdict(&figure).unwrap_or_else(|| failure_of_crash(""));
         MvMessage::Failed {
             kind,
-            summary: format!("{NO_SE_PUEDE} {lead}{}{hint}", lower_first(&f.summary)),
+            summary: format!("{NO_SE_PUEDE} {lead}{}{hint}{file_hint}", lower_first(&f.summary)),
             items: f.items,
             deeper: false,
+            ignore_file,
         }
     };
     let failed = |kind: FailureKind, summary: String, deeper: bool| MvMessage::Failed {
@@ -343,6 +392,7 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         summary,
         items: Vec::new(),
         deeper,
+        ignore_file: false,
     };
     match verdict {
         AssignVerdict::NotFlat { culprits } => located(
@@ -361,7 +411,7 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         AssignVerdict::Unsatisfiable { culprits } => {
             let hint = if selected {
                 " Prueba a seleccionar más trazos, o ninguno para calcularlo entero."
-            } else if keep {
+            } else if keep && !ignore_file {
                 " Prueba a ignorar la asignación actual."
             } else {
                 ""
@@ -447,8 +497,8 @@ pub fn advance(
     history: &mut History<EditorDocument>,
     mut more: impl FnMut() -> bool,
 ) -> bool {
-    if let Some(cap) = mv.requested.take() {
-        start(mv, doc, selected, cap);
+    if let Some(request) = mv.requested.take() {
+        start(mv, doc, selected, request);
     }
     loop {
         let Some(running) = mv.running.as_mut() else { return false };
@@ -469,12 +519,12 @@ pub fn advance(
 }
 
 /// Prepara el calculo de lo pedido (o deja el aviso si el dibujo ni siquiera es un patron).
-fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap: Option<u64>) {
+fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], request: Request) {
     mv.running = None;
     let hash = doc.validation_hash();
     // El plan lo decide el DOCUMENTO (roles de cada trazo): con roles estructurales el calculo
     // va guiado por roles; sin ellos, el de siempre (`free`).
-    let plan = match assign_plan(doc, Recalc::Normal) {
+    let plan = match assign_plan(doc, request.mode) {
         Ok(plan) => plan,
         Err(err) => {
             let f = failure_of_planar(&err);
@@ -485,6 +535,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
                     summary: format!("{NO_SE_PUEDE} {}", lower_first(&f.summary)),
                     items: f.items,
                     deeper: false,
+                    ignore_file: false,
                 },
             ));
             return;
@@ -492,15 +543,24 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
     };
     let structural = engine::assignment::domain::structural_mode(Some(&plan.roles));
     let cp = plan.cp;
-    let keep = mv.keep_current.unwrap_or_else(|| !looks_unassigned(&cp));
+    // «Recalcular ignorando la asignacion del archivo» parte de cero.
+    let keep =
+        request.mode == Recalc::Normal && mv.keep_current.unwrap_or_else(|| !looks_unassigned(&cp));
     mv.next_job += 1;
-    let mut req = AssignRequest::new(mv.next_job, cp.clone(), free_mask(doc, &cp, selected, keep));
-    req.work_cap = cap;
+    let free = free_mask(doc, &cp, selected, keep);
+    // ¿Quedan montes y valles REALES del archivo fijados? Por roles se fijan siempre; por el
+    // camino de siempre, los que `free` no libera.
+    let pinned_file = plan.offer_ignore_file
+        && plan.roles.iter().zip(&cp.creases).zip(&free).any(|((r, c), f)| {
+            *r == CreaseRole::MvReal && c.assignment.is_fold() && (structural || !f)
+        });
+    let mut req = AssignRequest::new(mv.next_job, cp.clone(), free);
+    req.work_cap = request.cap;
     req.roles = Some(plan.roles);
     req.promote_references = plan.promote_references;
-    // Conservando sin seleccion: si no hay solucion, se repite desde cero.
-    let fallback = (keep && selected.is_empty())
-        .then(|| AssignRequest { free: free_mask(doc, &cp, &[], false), ..req.clone() });
+    // Conservando sin seleccion: si no hay solucion, se repite desde cero. Con montes y valles
+    // REALES del archivo no (`retry_from_scratch` lo niega): queda el boton explicito.
+    let fallback = (keep && selected.is_empty()).then(|| req.retry_from_scratch()).flatten();
     mv.running = Some(Running {
         run: AssignRun::new(req),
         hash,
@@ -512,6 +572,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
         keep,
         selected: !selected.is_empty(),
         structural,
+        pinned_file,
     });
 }
 
@@ -543,7 +604,8 @@ fn finish(
             changed
         }
         AssignVerdict::Unsatisfiable { .. } if running.fallback.is_some() => {
-            let Running { fallback, hash, cp, keep, selected, structural, .. } = running;
+            let Running { fallback, hash, cp, keep, selected, structural, pinned_file, .. } =
+                running;
             let Some(req) = fallback else { return false };
             mv.running = Some(Running {
                 run: AssignRun::new(req),
@@ -559,6 +621,7 @@ fn finish(
                 keep,
                 selected,
                 structural,
+                pinned_file,
             });
             false
         }
@@ -689,11 +752,14 @@ pub fn mv_assign_panel(
         ui.small("Con selección: solo se recalculan sus pliegues.");
     }
     let mut deeper = false;
+    let mut ignore = false;
     match &mv.message {
         Some((h, MvMessage::Applied(text))) | Some((h, MvMessage::Info(text))) if *h == hash => {
             ui.label(text);
         }
-        Some((h, MvMessage::Failed { kind, summary, items, deeper: offer })) if *h == hash => {
+        Some((h, MvMessage::Failed { kind, summary, items, deeper: offer, ignore_file }))
+            if *h == hash =>
+        {
             ui.strong(kind.title());
             ui.colored_label(egui::Color32::from_rgb(235, 90, 80), summary);
             egui::ScrollArea::vertical().id_salt("mv_assign_items").max_height(160.0).show(
@@ -717,11 +783,25 @@ pub fn mv_assign_panel(
             if *offer && ui.button("Buscar más a fondo").clicked() {
                 deeper = true;
             }
+            if *ignore_file
+                && ui
+                    .button(IGNORE_FILE)
+                    .on_hover_text(
+                        "parte de cero sin fijar los montes y valles que trae el archivo \
+                         (Ctrl+Z lo deshace)",
+                    )
+                    .clicked()
+            {
+                ignore = true;
+            }
         }
         _ => {}
     }
     if deeper {
         mv.request(true);
+    }
+    if ignore {
+        mv.request_ignoring_file();
     }
     focus
 }
@@ -1168,7 +1248,7 @@ mod tests {
         assert_eq!((doc == antes, history.len()), (true, 1));
 
         // El tope: por roles, con su etapa y sin «pares de capas».
-        let ctx = FailureContext { keep: false, selected: false, structural: true };
+        let ctx = FailureContext { structural: true, ..FailureContext::default() };
         let tope =
             AssignVerdict::TooExpensive { size: 0, explored: 12, stage: Some(AssignStage::Local) };
         let MvMessage::Failed { kind, summary, items, .. } = failure_message(&tope, &ctx) else {
@@ -1197,6 +1277,82 @@ mod tests {
         ];
         let titulos: std::collections::HashSet<_> = todos.iter().map(|k| k.title()).collect();
         assert_eq!(titulos.len(), todos.len());
+    }
+
+    /// 10.3 — GARANTIZA (spec «reintento explícito con asignación del archivo»): con montes y
+    /// valles REALES del archivo (`MvReal`) fijados y sin solución, el cálculo NO se repite solo
+    /// ignorándolos: el documento no cambia, el informe lo dice y aparece el botón «Recalcular
+    /// ignorando la asignación del archivo», que parte de cero y aplica UNA entrada de deshacer.
+    /// Sin `MvReal` fijados (libres, o todo recalculado) el botón no aparece; y el reintento
+    /// automático «desde cero» de siempre solo existe sin `MvReal`.
+    #[test]
+    fn boton_recalcular_ignorando_solo_con_mvreal() {
+        use engine::assignment::role::CreaseRole;
+        let mut doc = tira_con_bisagra(CreaseRole::MvReal);
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes::default();
+        mv.request(false);
+        assert!(!run_all(&mut mv, &mut doc, &mut history), "no se reintenta solo");
+        assert_eq!((doc == antes, history.len()), (true, 1));
+        let Some((_, MvMessage::Failed { kind, summary, .. })) = mv.message.clone() else {
+            panic!("{:?}", mv.message)
+        };
+        assert_eq!(kind, FailureKind::Unsatisfiable);
+        assert!(summary.contains("del archivo"), "el informe lo dice: {summary}");
+        let t = painted(&mut mv, &doc, &[]);
+        assert!(t.iter().any(|x| x == IGNORE_FILE), "{t:?}");
+        pulsa(&mut mv, &doc, &[], IGNORE_FILE);
+        assert!(mv.busy(), "pulsar el botón pide el cálculo");
+        assert!(run_all(&mut mv, &mut doc, &mut history), "{:?}", mv.message);
+        assert_eq!(history.len(), 2, "UNA entrada");
+        assert!(matches!(&mv.message, Some((_, MvMessage::Applied(_)))), "{:?}", mv.message);
+        assert_eq!(history.undo(), Some(&antes), "un Ctrl+Z: idéntico");
+
+        // Sin MvReal fijados: ni botón.
+        let sin_boton = |mut doc: EditorDocument, keep: Option<bool>| {
+            let mut history = History::new(doc.clone(), 50);
+            let mut mv = MvAssignRes { keep_current: keep, ..Default::default() };
+            mv.request(false);
+            run_all(&mut mv, &mut doc, &mut history);
+            assert!(matches!(&mv.message, Some((_, MvMessage::Failed { .. }))), "{:?}", mv.message);
+            let t = painted(&mut mv, &doc, &[]);
+            assert!(!t.iter().any(|x| x == IGNORE_FILE), "{t:?}");
+        };
+        // El vértice impar dibujado a mano con todo recalculado: nada fijado.
+        let mut impar = EditorDocument::new(2.0, 2).unwrap();
+        for (a, b) in [((1.0, 0.0), (1.0, 2.0)), ((0.0, 1.0), (2.0, 1.0)), ((0.0, 0.0), (1.0, 1.0))]
+        {
+            impar.add_crease(a, b, SegmentAssignment::Valley).unwrap();
+        }
+        sin_boton(impar.clone(), Some(false));
+        // El mismo con trazos libres (`Free`): no hay asignación del archivo que ignorar.
+        let ids: Vec<ElementId> = impar.elements().iter().map(|e| e.id).collect();
+        for id in ids {
+            let libre = editor_core::document::StrokeInfo {
+                role: CreaseRole::Free,
+                ..editor_core::document::StrokeInfo::default()
+            };
+            let _ = impar.set_stroke_info(id, libre);
+        }
+        sin_boton(impar, Some(true));
+
+        // El reintento automático «desde cero»: solo sin MvReal.
+        let mut mv = MvAssignRes { keep_current: Some(true), ..Default::default() };
+        let con_mv = erased(miura());
+        start(&mut mv, &con_mv, &[], Request::default());
+        assert!(mv.running.as_ref().unwrap().fallback.is_none(), "con MvReal no hay reintento");
+        let mut libre = erased(miura());
+        let ids: Vec<ElementId> = libre.elements().iter().map(|e| e.id).collect();
+        for id in ids {
+            let info = editor_core::document::StrokeInfo {
+                role: CreaseRole::Free,
+                ..editor_core::document::StrokeInfo::default()
+            };
+            let _ = libre.set_stroke_info(id, info);
+        }
+        start(&mut mv, &libre, &[], Request::default());
+        assert!(mv.running.as_ref().unwrap().fallback.is_some(), "sin MvReal, el de siempre");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
