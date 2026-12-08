@@ -107,8 +107,9 @@ fn corpus() -> Vec<(String, EditorDocument)> {
         }
     }
     for (c, r) in [(3, 3), (4, 4)] {
-        // β 0,9: el generador lo asigna BIEN. Con β 1,2 (el que se usó hasta la PARADA C) da el
-        // fixture «mal asignado» de la batería de capas, que NO pliega (11.0b).
+        // β 0,9, el de las cifras medidas. Hasta la 11.0c el β 1,2 (el que se usó hasta la
+        // PARADA C) salía mal asignado del generador y no plegaba; desde la 11.0c pliega también,
+        // y `no_regresion_generados` lo cubre.
         let d = editor_core::generators::miura(c, r, 0.9, 0.6, 1.0).expect("Miura valido");
         casos.push((format!("miura {c}x{r}"), d));
     }
@@ -1346,12 +1347,15 @@ fn no_regresion(nombre: &str, doc: &EditorDocument) {
     assert_eq!(serde_json::to_string(doc).expect("serializa"), antes, "[{nombre}] nada cambia");
 }
 
-/// 11.6 (CI normal) — Miura (β 0,9, bien asignado) y waterbomb: sin regresión.
+/// 11.6 (CI normal) — Miura (β 0,9 y β 1,2, el valor por defecto del diálogo, que pliega desde
+/// la 11.0c) y waterbomb: sin regresión.
 #[test]
 fn no_regresion_generados() {
-    for (c, r) in [(3, 3), (4, 4)] {
-        let d = editor_core::generators::miura(c, r, 0.9, 0.6, 1.0).expect("Miura valido");
-        no_regresion(&format!("miura {c}x{r}"), &d);
+    for beta in [0.9, 1.2] {
+        for (c, r) in [(3, 3), (4, 4)] {
+            let d = editor_core::generators::miura(c, r, beta, 0.6, 1.0).expect("Miura valido");
+            no_regresion(&format!("miura {c}x{r} β {beta}"), &d);
+        }
     }
     for n in [3, 4] {
         let d = editor_core::generators::waterbomb(n, 1.0).expect("waterbomb valido");

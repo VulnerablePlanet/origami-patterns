@@ -41,6 +41,10 @@ use engine::flat_layers::variables::variables_of;
 use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph, OverlayStats};
 use std::path::PathBuf;
 
+#[path = "../../editor-core/tests/support/miura_mal_asignado.rs"]
+mod miura_support;
+use miura_support::miura_mal_asignado;
+
 fn cp_of(
     doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
     what: &str,
@@ -121,7 +125,8 @@ fn el_miura_4x4_da_ocho_celdas_como_flat_folder() {
 fn el_miura_con_beta_12_tiene_la_misma_estructura_con_otro_eps() {
     // El fixture «mal asignado» de 1C.4 (viola BLB local) tiene la MISMA geometría de
     // celdas: el defecto está en la asignación, no en el solapamiento. Flat-Folder: eps 3.
-    let cp = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
+    let cp =
+        miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"), 1.0);
     let (input, g) = overlay_of(&cp);
     assert_eq!(g.stats(&input), stats(25, 40, 16, 11, 18, 8, 3));
 }
@@ -170,7 +175,7 @@ fn los_demas_patrones_generados_coinciden_con_flat_folder() {
     );
     assert_solver_figures(
         "miura beta 1.2",
-        &cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+        &miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"), 1.0),
         [120, 38, 72, 0, 560, 488],
     );
     assert_solver_figures(
@@ -277,7 +282,10 @@ fn la_preparacion_de_los_generados_coincide_con_flat_folder() {
         ),
         (
             "miura beta 1.2",
-            cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+            miura_mal_asignado(
+                cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+                1.0,
+            ),
             // El JS da las caras en conflicto 0,1,4; el port, 0,1,4,5 (desviación nº 9 de
             // `engine::flat_layers`: `error_faces` sigue también las variables pendientes del
             // nivel). MEDIDO: 0,1,4 solas son satisfacibles y 0,1,4,5 no; la cara 5 es parte
@@ -383,7 +391,8 @@ fn la_explicacion_de_flat_folder_en_miura_beta_12_no_basta_y_la_cara_5_si() {
     // variables, la semilla y todas las restricciones entre ellas, con transitividad reducida
     // o completa) HAY asignación; con 0,1,4,5, NO. La cara 5 no sobra: la explicación de
     // Flat-Folder es incompleta (pierde la rama de una variable forzada dentro del nivel).
-    let cp = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
+    let cp =
+        miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"), 1.0);
     for reducida in [true, false] {
         assert!(satisfacible_con_solo(&cp, &[0, 1, 4], reducida), "0,1,4 reducida {reducida}");
         assert!(!satisfacible_con_solo(&cp, &[0, 1, 4, 5], reducida), "0,1,4,5 {reducida}");
@@ -496,7 +505,10 @@ fn la_busqueda_y_el_primer_estado_de_los_generados_coinciden_con_flat_folder() {
         ),
         (
             "miura beta 1.2",
-            cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+            miura_mal_asignado(
+                cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"),
+                1.0,
+            ),
             "UNSAT",
         ),
         ("tree_star 5", cp_of(generators::tree_star(5, 1.0), "tree_star 5"), "OK\t|1|\t4fb61eee"),
