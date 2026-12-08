@@ -181,13 +181,20 @@ pub fn editor_panels(
         // estructura, como los PDF de Lang). El cálculo corre en `drive_mv_assign`.
         ui.add_space(6.0);
         ui.separator();
-        crate::mv_assign_ui::mv_assign_panel(
+        // Pulsar un sitio del informe lo enfoca y CENTRA el lienzo en él (spec).
+        if let Some(p) = crate::mv_assign_ui::mv_assign_panel(
             ui,
             &mut panels.mv,
             &document.0,
-            selection.0.len(),
-            &mut focus.0,
-        );
+            selection.0.selected(),
+        ) {
+            focus.0 = Some(p);
+            panels.view.0 = Some(crate::mv_assign_ui::center_view_on(
+                panels.view.0,
+                document.0.paper_extent(),
+                p,
+            ));
+        }
 
         // Axiomas de Huzita-Justin (6.6): visible solo con la herramienta
         // activa. Cambiar de axioma reinicia los picks; el estado y la

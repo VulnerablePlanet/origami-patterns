@@ -602,10 +602,7 @@ pub fn figure_focus_on_enter(
         return;
     };
     focus.0 = Some(point);
-    let v =
-        view.0.unwrap_or_else(|| crate::editor_view::EditorView::reset(document.0.paper_extent()));
-    let delta = (point.0 - v.center.0, point.1 - v.center.1);
-    view.0 = Some(v.pan(delta, document.0.paper_extent()));
+    view.0 = Some(crate::mv_assign_ui::center_view_on(view.0, document.0.paper_extent(), point));
 }
 
 #[cfg(test)]

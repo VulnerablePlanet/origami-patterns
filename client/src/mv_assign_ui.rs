@@ -25,8 +25,8 @@ use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::{EditorDocument, ElementId};
 use engine::cp::CreasePattern;
 use figure_protocol::{
-    AssignReport, AssignRequest, AssignRun, AssignStep, AssignVerdict, AssignedMv, FigureVerdict,
-    PhaseTag,
+    AssignReport, AssignRequest, AssignRun, AssignStage, AssignStep, AssignVerdict, AssignedMv,
+    FigureVerdict, PhaseTag,
 };
 
 use crate::editor::BuildFeedback;
@@ -58,8 +58,70 @@ pub enum MvMessage {
     Applied(String),
     /// Nada que hacer o se descarto (sin marcas).
     Info(String),
-    /// No hay asignacion: por que y los sitios culpables.
-    Failed { summary: String, items: Vec<FailureItem>, deeper: bool },
+    /// No hay asignacion: que paso, por que y los sitios culpables.
+    Failed { kind: FailureKind, summary: String, items: Vec<FailureItem>, deeper: bool },
+}
+
+/// QUE paso cuando no hay asignacion: cada veredicto tiene su titulo y no se confunde con otro
+/// (un error del dibujo no es un tope agotado).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureKind {
+    /// El dibujo ni siquiera forma un patron (no planariza).
+    Drawing,
+    /// Algun vertice no pliega plano con ninguna asignacion (`NotFlat`).
+    NotFlat,
+    /// Cada vertice admite alguna eleccion, pero no todos a la vez (`LocallyUnsat`).
+    LocallyUnsat,
+    /// No hay orden de capas (`Unsatisfiable`).
+    Unsatisfiable,
+    /// Se agoto el tope antes de decidir (`TooExpensive`): NO es «sin solucion».
+    TooExpensive,
+    /// El calculo fallo (no es culpa del dibujo).
+    Failed,
+}
+
+impl FailureKind {
+    /// El titulo del informe.
+    pub fn title(self) -> &'static str {
+        match self {
+            FailureKind::Drawing => "El dibujo no forma un patrón",
+            FailureKind::NotFlat => "El dibujo no pliega plano",
+            FailureKind::LocallyUnsat => "Los vértices no se ponen de acuerdo",
+            FailureKind::Unsatisfiable => "Las capas no se pueden apilar",
+            FailureKind::TooExpensive => "Límite del cálculo agotado",
+            FailureKind::Failed => "El cálculo falló",
+        }
+    }
+}
+
+/// Con que se pidio el calculo (cambia el consejo del informe).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FailureContext {
+    /// Se conservaba la asignacion actual.
+    pub keep: bool,
+    /// Se calculo solo sobre la seleccion.
+    pub selected: bool,
+    /// Calculo guiado por roles.
+    pub structural: bool,
+}
+
+/// La linea de un sitio del informe: su motivo y su posicion en el papel.
+pub fn item_line(item: &FailureItem) -> String {
+    match item.focus_point() {
+        Some((x, y)) => format!("{} ({x:.2}, {y:.2})", item.text),
+        None => item.text.clone(),
+    }
+}
+
+/// La vista centrada en `point` del papel, conservando el zoom y el giro (`None` = la vista
+/// inicial del papel).
+pub fn center_view_on(
+    view: Option<crate::editor_view::EditorView>,
+    paper_extent: (f64, f64),
+    point: (f64, f64),
+) -> crate::editor_view::EditorView {
+    let v = view.unwrap_or_else(|| crate::editor_view::EditorView::reset(paper_extent));
+    v.pan((point.0 - v.center.0, point.1 - v.center.1), paper_extent)
 }
 
 /// Un calculo en marcha.
@@ -79,6 +141,14 @@ struct Running {
     keep: bool,
     /// Se calculo solo sobre la seleccion.
     selected: bool,
+    /// Calculo guiado por roles.
+    structural: bool,
+}
+
+impl Running {
+    fn context(&self) -> FailureContext {
+        FailureContext { keep: self.keep, selected: self.selected, structural: self.structural }
+    }
 }
 
 /// Recurso de SESION del calculo de montes y valles.
@@ -257,26 +327,35 @@ fn lower_first(s: &str) -> String {
 }
 
 /// El aviso de un calculo sin asignacion.
-pub fn failure_message(verdict: &AssignVerdict, keep: bool, selected: bool) -> MvMessage {
-    let located = |figure: FigureVerdict, lead: &str, hint: &str| {
+pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessage {
+    let FailureContext { keep, selected, structural } = *ctx;
+    let located = |kind: FailureKind, figure: FigureVerdict, lead: &str, hint: &str| {
         let f = failure_of_verdict(&figure).unwrap_or_else(|| failure_of_crash(""));
         MvMessage::Failed {
+            kind,
             summary: format!("{NO_SE_PUEDE} {lead}{}{hint}", lower_first(&f.summary)),
             items: f.items,
             deeper: false,
         }
     };
+    let failed = |kind: FailureKind, summary: String, deeper: bool| MvMessage::Failed {
+        kind,
+        summary,
+        items: Vec::new(),
+        deeper,
+    };
     match verdict {
         AssignVerdict::NotFlat { culprits } => located(
+            FailureKind::NotFlat,
             FigureVerdict::NotFlat { culprits: culprits.clone() },
             "ninguna asignación lo pliega plano, hay que corregir el dibujo primero. ",
             "",
         ),
-        // El calculo por roles aun no se pide desde la interfaz (lote 10): mientras tanto, el
-        // mismo aviso que los vertices que no pliegan.
+        // Los vertices, con el mismo pintado que los que no pliegan.
         AssignVerdict::LocallyUnsat { culprits } => located(
+            FailureKind::LocallyUnsat,
             FigureVerdict::NotFlat { culprits: culprits.clone() },
-            "los vértices no admiten una elección que pliegue a la vez. ",
+            "cada vértice admite alguna elección, pero no todos a la vez. ",
             "",
         ),
         AssignVerdict::Unsatisfiable { culprits } => {
@@ -287,25 +366,58 @@ pub fn failure_message(verdict: &AssignVerdict, keep: bool, selected: bool) -> M
             } else {
                 ""
             };
+            let lead = if structural {
+                "ninguna elección de qué se pliega admite un orden de capas. "
+            } else {
+                "los pliegues que se conservan no admiten ninguna asignación del resto. "
+            };
             located(
+                FailureKind::Unsatisfiable,
                 FigureVerdict::Unsatisfiable {
                     culprits: culprits.clone(),
                     constraint: String::new(),
                 },
-                "los pliegues que se conservan no admiten ninguna asignación del resto. ",
+                lead,
                 hint,
             )
         }
-        AssignVerdict::TooExpensive { size, explored, .. } => MvMessage::Failed {
-            summary: format!(
-                "{NO_SE_PUEDE} el patrón es demasiado grande para el límite del cálculo (se \
-                 probaron {explored} combinaciones en una zona de {size} pares de capas sin \
-                 terminar). No es un error de tu dibujo. Puedes buscar más a fondo (tardará más) \
-                 o seleccionar una parte del patrón."
-            ),
-            items: Vec::new(),
-            deeper: *explored < DEEP_WORK_CAP,
-        },
+        AssignVerdict::TooExpensive { size, explored, stage } => {
+            let not_yours = "No es un error de tu dibujo.";
+            let deeper = "Puedes buscar más a fondo (tardará más).";
+            let (summary, offer) = match stage {
+                None => (
+                    format!(
+                        "{NO_SE_PUEDE} el patrón es demasiado grande para el límite del cálculo \
+                         (se probaron {explored} combinaciones en una zona de {size} pares de \
+                         capas sin terminar). {not_yours} Puedes buscar más a fondo (tardará más) \
+                         o seleccionar una parte del patrón."
+                    ),
+                    true,
+                ),
+                Some(AssignStage::Local) => (
+                    format!(
+                        "{NO_SE_PUEDE} la búsqueda de qué se pliega agotó su límite (tras \
+                         {explored} intentos) sin decidir. {not_yours}"
+                    ),
+                    false,
+                ),
+                Some(AssignStage::Global) => (
+                    format!(
+                        "{NO_SE_PUEDE} el orden de las capas agotó su límite (tras {explored} \
+                         intentos) sin decidir. {not_yours} {deeper}"
+                    ),
+                    true,
+                ),
+                Some(AssignStage::Rounds) => (
+                    format!(
+                        "{NO_SE_PUEDE} se agotaron las vueltas entre qué se pliega y el orden de \
+                         las capas (tras {explored} intentos) sin decidir. {not_yours}"
+                    ),
+                    false,
+                ),
+            };
+            failed(FailureKind::TooExpensive, summary, offer && *explored < DEEP_WORK_CAP)
+        }
         AssignVerdict::NothingFree => MvMessage::Info(if selected {
             "La selección no tiene pliegues que se puedan recalcular (o están en una capa \
              bloqueada)."
@@ -317,13 +429,11 @@ pub fn failure_message(verdict: &AssignVerdict, keep: bool, selected: bool) -> M
         } else {
             "No hay pliegues que calcular.".to_string()
         }),
-        AssignVerdict::Failed { message } => MvMessage::Failed {
-            summary: format!(
-                "{NO_SE_PUEDE} el cálculo falló ({message}). No es un error de tu dibujo."
-            ),
-            items: Vec::new(),
-            deeper: false,
-        },
+        AssignVerdict::Failed { message } => failed(
+            FailureKind::Failed,
+            format!("{NO_SE_PUEDE} el cálculo falló ({message}). No es un error de tu dibujo."),
+            false,
+        ),
         AssignVerdict::Assigned(_) => MvMessage::Info(String::new()),
     }
 }
@@ -371,6 +481,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
             mv.message = Some((
                 hash,
                 MvMessage::Failed {
+                    kind: FailureKind::Drawing,
                     summary: format!("{NO_SE_PUEDE} {}", lower_first(&f.summary)),
                     items: f.items,
                     deeper: false,
@@ -379,6 +490,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
             return;
         }
     };
+    let structural = engine::assignment::domain::structural_mode(Some(&plan.roles));
     let cp = plan.cp;
     let keep = mv.keep_current.unwrap_or_else(|| !looks_unassigned(&cp));
     mv.next_job += 1;
@@ -399,6 +511,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
         units: 0,
         keep,
         selected: !selected.is_empty(),
+        structural,
     });
 }
 
@@ -430,7 +543,7 @@ fn finish(
             changed
         }
         AssignVerdict::Unsatisfiable { .. } if running.fallback.is_some() => {
-            let Running { fallback, hash, cp, keep, selected, .. } = running;
+            let Running { fallback, hash, cp, keep, selected, structural, .. } = running;
             let Some(req) = fallback else { return false };
             mv.running = Some(Running {
                 run: AssignRun::new(req),
@@ -445,12 +558,12 @@ fn finish(
                 units: 0,
                 keep,
                 selected,
+                structural,
             });
             false
         }
         verdict => {
-            mv.message =
-                Some((running.hash, failure_message(&verdict, running.keep, running.selected)));
+            mv.message = Some((running.hash, failure_message(&verdict, &running.context())));
             false
         }
     }
@@ -515,14 +628,16 @@ pub fn draw_mv_assign_marks_2d(
 }
 
 /// La seccion «Montes y valles» del panel del editor (la dibuja `editor_panels`, que ya
-/// desactiva el panel en solo lectura).
+/// desactiva el panel en solo lectura). Devuelve el sitio del informe que se pulso: quien la
+/// llama lo enfoca y centra el lienzo en el ([`center_view_on`]).
 pub fn mv_assign_panel(
     ui: &mut egui::Ui,
     mv: &mut MvAssignRes,
     document: &EditorDocument,
-    selected: usize,
-    focus: &mut Option<(f64, f64)>,
-) {
+    selected_ids: &[ElementId],
+) -> Option<(f64, f64)> {
+    let selected = selected_ids.len();
+    let mut focus = None;
     ui.label("Montes y valles");
     let hash = document.validation_hash();
     let unassigned = mv.looks_unassigned(hash) == Some(true);
@@ -560,7 +675,7 @@ pub fn mv_assign_panel(
             mv.cancel();
             mv.message = None;
         }
-        return;
+        return None;
     }
     // UNA sola accion de asignar (spec): la seleccion acota lo que se recalcula, no es otra.
     if ui
@@ -578,24 +693,22 @@ pub fn mv_assign_panel(
         Some((h, MvMessage::Applied(text))) | Some((h, MvMessage::Info(text))) if *h == hash => {
             ui.label(text);
         }
-        Some((h, MvMessage::Failed { summary, items, deeper: offer })) if *h == hash => {
+        Some((h, MvMessage::Failed { kind, summary, items, deeper: offer })) if *h == hash => {
+            ui.strong(kind.title());
             ui.colored_label(egui::Color32::from_rgb(235, 90, 80), summary);
             egui::ScrollArea::vertical().id_salt("mv_assign_items").max_height(160.0).show(
                 ui,
                 |ui| {
                     for item in items {
+                        let line = format!("• {}", item_line(item));
                         match item.focus_point() {
                             Some(p) => {
-                                if ui
-                                    .link(format!("• {}", item.text))
-                                    .on_hover_text(&item.detail)
-                                    .clicked()
-                                {
-                                    *focus = Some(p);
+                                if ui.link(line).on_hover_text(&item.detail).clicked() {
+                                    focus = Some(p);
                                 }
                             }
                             None => {
-                                ui.label(format!("• {}", item.text));
+                                ui.label(line);
                             }
                         }
                     }
@@ -610,6 +723,7 @@ pub fn mv_assign_panel(
     if deeper {
         mv.request(true);
     }
+    focus
 }
 
 #[cfg(test)]
@@ -770,10 +884,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn un_vertice_con_kawasaki_roto_falla_y_se_marca() {
+    /// Miura borrado con un vertice interior movido: deja de cumplir Kawasaki.
+    fn kawasaki_roto() -> EditorDocument {
         let mut doc = erased(miura());
-        // Mueve el extremo de un trazo interior: el vertice deja de cumplir Kawasaki.
         let (w, h) = doc.paper_extent();
         let id = doc
             .elements()
@@ -788,6 +901,12 @@ mod tests {
             .expect("un trazo interior");
         let (a, b) = doc.element(id).unwrap().kind.endpoints();
         doc.set_element_endpoints(id, (a.0 + 0.02, a.1), b).unwrap();
+        doc
+    }
+
+    #[test]
+    fn un_vertice_con_kawasaki_roto_falla_y_se_marca() {
+        let mut doc = kawasaki_roto();
         let mut history = History::new(doc.clone(), 50);
         let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
         mv.request(false);
@@ -834,21 +953,67 @@ mod tests {
         out
     }
 
-    /// Pinta el panel DOS veces (la primera no conoce los tamaños) y devuelve el texto.
-    fn painted(mv: &mut MvAssignRes, doc: &EditorDocument, selected: usize) -> Vec<String> {
-        let ctx = egui::Context::default();
-        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0));
-        let mut out = Vec::new();
-        for _ in 0..2 {
-            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
-            let full = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    mv_assign_panel(ui, mv, doc, selected, &mut None);
-                });
-            });
-            out = texts(&full.shapes);
+    /// Donde se pinto el primer texto que contiene `parte`.
+    fn posicion_de(shapes: &[egui::epaint::ClippedShape], parte: &str) -> egui::Pos2 {
+        fn walk(shape: &egui::Shape, parte: &str) -> Option<egui::Pos2> {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(parte) => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                egui::Shape::Vec(v) => v.iter().find_map(|s| walk(s, parte)),
+                _ => None,
+            }
         }
-        out
+        shapes.iter().find_map(|s| walk(&s.shape, parte)).unwrap_or_else(|| panic!("sin «{parte}»"))
+    }
+
+    /// Un fotograma del panel con estos eventos: lo pintado y el sitio pulsado (si lo hay).
+    fn frame(
+        ctx: &egui::Context,
+        mv: &mut MvAssignRes,
+        doc: &EditorDocument,
+        selected: &[ElementId],
+        events: Vec<egui::Event>,
+    ) -> (egui::FullOutput, Option<(f64, f64)>) {
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0));
+        let input = egui::RawInput { screen_rect: Some(pantalla), events, ..Default::default() };
+        let mut clicked = None;
+        let full = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = mv_assign_panel(ui, mv, doc, selected);
+            });
+        });
+        (full, clicked)
+    }
+
+    /// Pinta el panel DOS veces (la primera no conoce los tamaños) y devuelve el texto.
+    fn painted(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId]) -> Vec<String> {
+        let ctx = egui::Context::default();
+        frame(&ctx, mv, doc, selected, vec![]);
+        texts(&frame(&ctx, mv, doc, selected, vec![]).0.shapes)
+    }
+
+    /// Pulsa el texto que contiene `parte` (pulsar y soltar) y devuelve el sitio pulsado.
+    fn pulsa(
+        mv: &mut MvAssignRes,
+        doc: &EditorDocument,
+        selected: &[ElementId],
+        parte: &str,
+    ) -> Option<(f64, f64)> {
+        let ctx = egui::Context::default();
+        frame(&ctx, mv, doc, selected, vec![]);
+        let full = frame(&ctx, mv, doc, selected, vec![]).0;
+        let pos = posicion_de(&full.shapes, parte);
+        let ev = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let events = vec![egui::Event::PointerMoved(pos), ev(true), ev(false)];
+        let a = frame(&ctx, mv, doc, selected, events).1;
+        let b = frame(&ctx, mv, doc, selected, vec![]).1;
+        a.or(b)
     }
 
     /// 10.1 — GARANTIZA (spec «una sola acción»): el editor tiene EXACTAMENTE una acción de
@@ -857,9 +1022,10 @@ mod tests {
     #[test]
     fn una_sola_accion_de_asignar() {
         let doc = erased(miura());
+        let ids: Vec<ElementId> = doc.elements().iter().map(|e| e.id).collect();
         for selected in [0, 1, 3] {
             let mut mv = MvAssignRes::default();
-            let t = painted(&mut mv, &doc, selected);
+            let t = painted(&mut mv, &doc, &ids[..selected]);
             let acciones: Vec<&String> = t
                 .iter()
                 .filter(|x| x.starts_with("Calcular") || x.starts_with("Asignar"))
@@ -918,6 +1084,126 @@ mod tests {
         };
         assert!(text.contains("1 pliegue queda sin plegar."), "{text}");
         assert_eq!(history.undo(), Some(&antes), "un Ctrl+Z: idéntico");
+    }
+
+    /// Tira 9 × 1 con valles REALES del archivo (`MvReal`) en x = 2, 3, 6, 7 y una BISAGRA en
+    /// x = 5: con los valles fijados no hay orden de capas (`Unsatisfiable` por roles); con
+    /// ellos libres, si (la tira de `figure-protocol`, 9.4).
+    fn tira_con_bisagra(otros: engine::assignment::role::CreaseRole) -> EditorDocument {
+        use editor_core::document::{FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let mut doc = EditorDocument::with_rect_paper(9.0, 1.0, 1).unwrap();
+        for x in [2.0, 3.0, 5.0, 6.0, 7.0] {
+            let id =
+                doc.add_crease((x, 0.0), (x, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+            let info = if x == 5.0 {
+                StrokeInfo { role: CreaseRole::Hinge, fold: FoldState::Unassigned, computed: false }
+            } else {
+                StrokeInfo { role: otros, ..StrokeInfo::default() }
+            };
+            doc.set_stroke_info(id, info).unwrap();
+        }
+        doc
+    }
+
+    /// 10.2 — GARANTIZA (spec «informe honesto y localizable»): sin solución, el informe dice
+    /// QUÉ pasó con un título distinto por veredicto (el dibujo no pliega, las capas no se
+    /// apilan, el tope se agotó), cada sitio lleva su POSICIÓN y su MOTIVO, al pulsarlo el
+    /// lienzo se CENTRA en él, y nada de eso toca el documento ni la pila de deshacer. El tope
+    /// del cálculo por roles no habla de «pares de capas» (no los conoce).
+    #[test]
+    fn informe_localiza_impares_y_clic_centra() {
+        use figure_protocol::AssignStage;
+        // NotFlat: el vértice de grado impar (las crestas y la bisagra del papel con bisagra,
+        // dibujadas a mano: monte/valle del autor, sin roles estructurales).
+        let mut doc = EditorDocument::new(2.0, 2).unwrap();
+        for (a, b) in [((1.0, 0.0), (1.0, 2.0)), ((0.0, 1.0), (2.0, 1.0)), ((0.0, 0.0), (1.0, 1.0))]
+        {
+            doc.add_crease(a, b, SegmentAssignment::Valley).unwrap();
+        }
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        let Some((_, MvMessage::Failed { kind, items, .. })) = mv.message.clone() else {
+            panic!("{:?}", mv.message)
+        };
+        assert_eq!(kind, FailureKind::NotFlat);
+        let item = items.iter().find(|i| i.focus_point().is_some()).expect("un sitio localizado");
+        let p = item.focus_point().unwrap();
+        assert!((p.0 - 1.0).abs() < 1e-9 && (p.1 - 1.0).abs() < 1e-9, "el centro: {p:?}");
+        assert!(item.text.contains("impar"), "{}", item.text);
+        let line = item_line(item);
+        assert!(line.contains(&item.text), "el motivo: {line}");
+        assert!(line.contains(&format!("({:.2}, {:.2})", p.0, p.1)), "la posición: {line}");
+        let t = painted(&mut mv, &doc, &[]);
+        assert!(t.iter().any(|x| x == kind.title()), "{t:?}");
+        assert!(t.iter().any(|x| x.contains(&line)), "{t:?}");
+        let pulsado = pulsa(&mut mv, &doc, &[], &line).expect("el clic da el sitio");
+        assert_eq!(pulsado, p);
+        let v = center_view_on(None, doc.paper_extent(), pulsado);
+        assert!((v.center.0 - p.0).abs() < 1e-12 && (v.center.1 - p.1).abs() < 1e-12, "{v:?}");
+        let lejos = crate::editor_view::EditorView::reset(doc.paper_extent())
+            .pan((-0.3, 0.2), doc.paper_extent());
+        let v = center_view_on(Some(lejos), doc.paper_extent(), pulsado);
+        assert!((v.center.0 - p.0).abs() < 1e-12 && (v.center.1 - p.1).abs() < 1e-12, "{v:?}");
+        assert_eq!(v.half_extent, lejos.half_extent, "centrar no cambia el zoom");
+        assert_eq!(doc, antes, "el informe no toca el documento");
+        assert_eq!(history.len(), 1, "ni la pila de deshacer");
+
+        // Unsatisfiable por roles: las caras en conflicto, localizadas.
+        let mut doc = tira_con_bisagra(engine::assignment::role::CreaseRole::MvReal);
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes::default();
+        mv.request(false);
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        let Some((_, MvMessage::Failed { kind, items, summary, .. })) = mv.message.clone() else {
+            panic!("{:?}", mv.message)
+        };
+        assert_eq!(kind, FailureKind::Unsatisfiable);
+        assert!(!summary.contains("se conservan"), "por roles no hay «conservar»: {summary}");
+        assert!(!items.is_empty() && items.iter().all(|i| i.focus_point().is_some()));
+        assert_eq!((doc == antes, history.len()), (true, 1));
+
+        // El tope: por roles, con su etapa y sin «pares de capas».
+        let ctx = FailureContext { keep: false, selected: false, structural: true };
+        let tope =
+            AssignVerdict::TooExpensive { size: 0, explored: 12, stage: Some(AssignStage::Local) };
+        let MvMessage::Failed { kind, summary, items, .. } = failure_message(&tope, &ctx) else {
+            panic!()
+        };
+        assert_eq!(kind, FailureKind::TooExpensive);
+        assert!(!summary.contains("pares de capas") && items.is_empty(), "{summary}");
+        let hoy = AssignVerdict::TooExpensive { size: 30, explored: 400, stage: None };
+        let MvMessage::Failed { summary, .. } = failure_message(&hoy, &ctx) else { panic!() };
+        assert!(summary.contains("30 pares de capas"), "{summary}");
+        let globales =
+            AssignVerdict::TooExpensive { size: 0, explored: 12, stage: Some(AssignStage::Global) };
+        let MvMessage::Failed { summary: global, .. } = failure_message(&globales, &ctx) else {
+            panic!()
+        };
+        assert_ne!(global, failure_message_summary(&tope, &ctx), "cada etapa lo dice");
+
+        // Títulos distintos: no se confunde un veredicto con otro.
+        let todos = [
+            FailureKind::Drawing,
+            FailureKind::NotFlat,
+            FailureKind::LocallyUnsat,
+            FailureKind::Unsatisfiable,
+            FailureKind::TooExpensive,
+            FailureKind::Failed,
+        ];
+        let titulos: std::collections::HashSet<_> = todos.iter().map(|k| k.title()).collect();
+        assert_eq!(titulos.len(), todos.len());
+    }
+
+    fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
+        match failure_message(v, ctx) {
+            MvMessage::Failed { summary, .. } => summary,
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]
