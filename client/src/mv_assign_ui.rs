@@ -22,7 +22,7 @@ use bevy::prelude::*;
 use bevy_egui::egui;
 use editor_core::assign_apply::{apply_assignment, crease_elements, AppliedAssignment};
 use editor_core::assign_plan::{assign_plan, Recalc};
-use editor_core::document::{EditorDocument, ElementId};
+use editor_core::document::{EditorDocument, ElementId, ElementKind, FoldState, StrokeInfo};
 use editor_core::proposals::{
     binding_hash, proposal_input, AcceptError, Accepted, ProposalInput, ProposalSet,
 };
@@ -212,6 +212,112 @@ struct Proposals {
     input: ProposalInput,
 }
 
+/// «Invertir todo»: M↔V de TODOS los contornos a la vez (la paridad es una sola eleccion).
+pub const INVERT_ALL: &str = "Invertir todo";
+
+/// Ver el rol de cada trazo en el lienzo, con un color por rol.
+pub const SHOW_ROLES: &str = "Ver roles en el lienzo";
+
+/// El nombre llano de un rol.
+pub fn role_label(role: CreaseRole) -> String {
+    match role {
+        CreaseRole::MvReal => "monte/valle del archivo".to_string(),
+        CreaseRole::Free => "libre".to_string(),
+        CreaseRole::Border => "borde o corte".to_string(),
+        CreaseRole::Ridge => "cresta".to_string(),
+        CreaseRole::Hinge => "bisagra".to_string(),
+        CreaseRole::Contour { parity } => format!("contorno (paridad {parity})"),
+        CreaseRole::Reference => "referencia gris".to_string(),
+        CreaseRole::Completion => "completación".to_string(),
+    }
+}
+
+/// El estado de pliegue de un trazo, en llano.
+pub fn fold_label(fold: FoldState) -> &'static str {
+    match fold {
+        FoldState::Assigned => "asignado",
+        FoldState::Unassigned => "sin asignar",
+        FoldState::Unfolded => "sin plegar",
+    }
+}
+
+/// El color con que se ve un rol en el lienzo (`None`: se ve como siempre, por su M/V). Los de
+/// la convencion de Lang: verde y marron los contornos, rojo la cresta, azul la bisagra, gris la
+/// referencia.
+pub fn role_color(role: CreaseRole) -> Option<Color> {
+    match role {
+        CreaseRole::MvReal | CreaseRole::Border => None,
+        CreaseRole::Contour { parity: 0 } => Some(Color::srgb(0.15, 0.68, 0.3)),
+        CreaseRole::Contour { .. } => Some(Color::srgb(0.55, 0.36, 0.16)),
+        CreaseRole::Ridge => Some(Color::srgb(0.88, 0.2, 0.18)),
+        CreaseRole::Hinge => Some(Color::srgb(0.2, 0.42, 0.92)),
+        CreaseRole::Reference => Some(Color::srgb(0.6, 0.6, 0.6)),
+        CreaseRole::Completion => Some(Color::srgb(0.62, 0.35, 0.95)),
+        CreaseRole::Free => Some(Color::srgb(0.95, 0.6, 0.1)),
+    }
+}
+
+/// Los trazos con su color de rol, si «ver roles» esta encendido.
+pub fn role_overlay(mv: &MvAssignRes, doc: &EditorDocument) -> Vec<(Tramo, Color)> {
+    if !mv.show_roles {
+        return Vec::new();
+    }
+    doc.elements()
+        .iter()
+        .filter(|e| matches!(e.kind, ElementKind::Crease { .. } | ElementKind::Reference { .. }))
+        .filter_map(|e| role_color(e.info.role).map(|c| (e.kind.endpoints(), c)))
+        .collect()
+}
+
+/// «Roles: 2 contornos · 1 cresta …» (`None` si el patron no tiene roles que contar: todo es
+/// monte/valle del archivo).
+fn role_summary(doc: &EditorDocument) -> Option<String> {
+    const NAMES: [(&str, &str); 6] = [
+        ("contorno", "contornos"),
+        ("cresta", "crestas"),
+        ("bisagra", "bisagras"),
+        ("referencia gris", "referencias grises"),
+        ("completación", "completaciones"),
+        ("trazo libre", "trazos libres"),
+    ];
+    let slot = |role: CreaseRole| match role {
+        CreaseRole::Contour { .. } => Some(0),
+        CreaseRole::Ridge => Some(1),
+        CreaseRole::Hinge => Some(2),
+        CreaseRole::Reference => Some(3),
+        CreaseRole::Completion => Some(4),
+        CreaseRole::Free => Some(5),
+        CreaseRole::MvReal | CreaseRole::Border => None,
+    };
+    let mut counts = [0u32; 6];
+    for e in doc.elements() {
+        if matches!(e.kind, ElementKind::Crease { .. } | ElementKind::Reference { .. }) {
+            if let Some(k) = slot(e.info.role) {
+                counts[k] += 1;
+            }
+        }
+    }
+    let parts: Vec<String> = counts
+        .iter()
+        .zip(NAMES)
+        .filter(|(n, _)| **n > 0)
+        .map(|(n, (one, many))| plural(*n, one, many))
+        .collect();
+    (!parts.is_empty()).then(|| format!("Roles: {}", parts.join(" · ")))
+}
+
+/// El rol de la seleccion: «Selección: cresta, sin asignar» o «roles distintos».
+fn selection_roles(doc: &EditorDocument, ids: &[ElementId]) -> Option<String> {
+    let infos: Vec<StrokeInfo> =
+        ids.iter().filter_map(|&id| doc.element(id)).map(|e| e.info).collect();
+    let first = *infos.first()?;
+    if infos.iter().any(|i| *i != first) {
+        return Some("Selección: roles distintos".to_string());
+    }
+    let computed = if first.computed { ", calculado" } else { "" };
+    Some(format!("Selección: {}, {}{computed}", role_label(first.role), fold_label(first.fold)))
+}
+
 /// Un tramo del papel (extremos).
 pub type Tramo = ((f64, f64), (f64, f64));
 
@@ -232,6 +338,10 @@ pub struct MvAssignRes {
     proposals: Option<Proposals>,
     /// Propuesta que el panel pidio aceptar (la aplica `advance`, que tiene la historia).
     accept: Option<usize>,
+    /// «Invertir todo» pedido.
+    invert: bool,
+    /// «Ver roles en el lienzo».
+    pub show_roles: bool,
     next_job: u64,
     /// El ultimo resultado y la huella del documento a la que se refiere.
     pub message: Option<(u64, MvMessage)>,
@@ -258,7 +368,12 @@ impl MvAssignRes {
     /// ¿Queda trabajo para `advance` (calculo, busqueda de propuestas o una propuesta que
     /// aceptar)?
     pub fn busy(&self) -> bool {
-        self.calculating() || self.proposing.is_some() || self.accept.is_some()
+        self.calculating() || self.proposing.is_some() || self.accept.is_some() || self.invert
+    }
+
+    /// El panel pide «Invertir todo».
+    pub fn request_invert(&mut self) {
+        self.invert = true;
     }
 
     /// El panel pide aceptar la propuesta `index`.
@@ -554,6 +669,9 @@ pub fn advance(
     if let Some(index) = mv.accept.take() {
         changed |= accept_proposal(mv, doc, history, index);
     }
+    if std::mem::take(&mut mv.invert) {
+        changed |= invert_contours(mv, doc, history);
+    }
     if let Some(request) = mv.requested.take() {
         start(mv, doc, selected, request);
     }
@@ -592,6 +710,30 @@ pub fn advance(
             return changed;
         }
     }
+}
+
+/// «Invertir todo»: UNA entrada de deshacer, o ninguna con el motivo.
+fn invert_contours(
+    mv: &mut MvAssignRes,
+    doc: &mut EditorDocument,
+    history: &mut History<EditorDocument>,
+) -> bool {
+    let (text, changed) = match doc.invert_all() {
+        Ok(0) => ("No hay contornos que invertir.".to_string(), false),
+        Ok(n) => (
+            format!(
+                "Invertidos {}: los montes y valles de todos los contornos a la vez (Ctrl+Z lo \
+                 deshace).",
+                plural(n as u32, "contorno", "contornos")
+            ),
+            history.push_if_changed(doc.clone()),
+        ),
+        Err(_) => {
+            ("Hay contornos en una capa bloqueada: no se ha invertido nada.".to_string(), false)
+        }
+    };
+    mv.message = Some((doc.validation_hash(), MvMessage::Info(text)));
+    changed
 }
 
 /// Arranca la busqueda de propuestas del documento (sin tocarlo). Si el dibujo no se puede
@@ -957,6 +1099,7 @@ pub fn mv_assign_panel(
              pliegue.",
         );
     }
+    roles_section(ui, mv, document, selected_ids);
     let mut keep = mv.keep_current.unwrap_or(!unassigned);
     let keep_box = ui
         .add_enabled(
@@ -1053,6 +1196,60 @@ pub fn mv_assign_panel(
         focus = Some(p);
     }
     focus
+}
+
+/// Los roles: el resumen del patron, el de la seleccion, «ver roles» e «Invertir todo» (solo
+/// con contornos).
+fn roles_section(
+    ui: &mut egui::Ui,
+    mv: &mut MvAssignRes,
+    document: &EditorDocument,
+    selected: &[ElementId],
+) {
+    let summary = role_summary(document);
+    if let Some(summary) = &summary {
+        ui.label(summary);
+    }
+    if let Some(sel) = selection_roles(document, selected) {
+        ui.label(sel);
+    }
+    if summary.is_none() {
+        return;
+    }
+    ui.checkbox(&mut mv.show_roles, SHOW_ROLES).on_hover_text(
+        "verde y marrón los contornos, rojo la cresta, azul la bisagra, gris la referencia",
+    );
+    let contours =
+        document.elements().iter().any(|e| matches!(e.info.role, CreaseRole::Contour { .. }));
+    if contours
+        && ui
+            .button(INVERT_ALL)
+            .on_hover_text(
+                "cambia monte por valle en TODOS los contornos a la vez (Ctrl+Z lo deshace)",
+            )
+            .clicked()
+    {
+        mv.request_invert();
+    }
+}
+
+/// Sistema: con «ver roles», pinta cada trazo con el color de su rol.
+pub fn draw_roles_2d(
+    mode: Res<EditorModeRes>,
+    document: Res<EditorDocumentRes>,
+    mv: Res<MvAssignRes>,
+    mut gizmos: Gizmos,
+) {
+    if !mode.0 {
+        return;
+    }
+    for ((a, b), color) in role_overlay(&mv, &document.0) {
+        gizmos.line(
+            crate::editor::paper_point_to_render(a),
+            crate::editor::paper_point_to_render(b),
+            color,
+        );
+    }
 }
 
 /// Las propuestas: buscandolas (con su fase y «Cancelar») o la lista, cada una con «Aceptar».
@@ -1836,6 +2033,95 @@ mod tests {
         assert_eq!(world.resource::<EditorDocumentRes>().0, doc, "no toca el documento");
         let vivas = mv.live_proposals(&doc).map(|p| p.set.proposals().len());
         assert_eq!(vivas, Some(1), "la completación del hueco");
+    }
+
+    /// 10.5 — GARANTIZA (specs «rol por trazo» y «paridad de contornos»): el ROL de cada trazo
+    /// se VE en el editor (resumen del patrón, el de la selección y, a petición, en el lienzo
+    /// con un color por rol), y «Invertir todo» cambia M↔V de TODOS los contornos a la vez como
+    /// UNA entrada de deshacer. Sin contornos no hay nada que invertir: no se ofrece.
+    #[test]
+    fn ver_roles_e_invertir_todo() {
+        use editor_core::document::{ElementKind, FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let mut doc = EditorDocument::new(2.0, 2).unwrap();
+        let info = |role| StrokeInfo { role, fold: FoldState::Unassigned, computed: false };
+        let vertical =
+            doc.add_crease((1.0, 0.0), (1.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        doc.set_stroke_info(vertical, info(CreaseRole::Contour { parity: 0 })).unwrap();
+        let horizontal =
+            doc.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        doc.set_stroke_info(horizontal, info(CreaseRole::Contour { parity: 1 })).unwrap();
+        let cresta =
+            doc.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        doc.set_stroke_info(cresta, info(CreaseRole::Ridge)).unwrap();
+        let gris = doc.add_reference((1.0, 1.0), (2.0, 2.0)).unwrap().unwrap();
+        doc.set_reference_info(gris, info(CreaseRole::Reference)).unwrap();
+        let antes = doc.clone();
+
+        // El rol se ve: resumen, selección y lienzo.
+        let mut mv = MvAssignRes::default();
+        let t = painted(&mut mv, &doc, &[vertical]);
+        assert!(
+            t.iter().any(|x| x == "Roles: 2 contornos · 1 cresta · 1 referencia gris"),
+            "{t:?}"
+        );
+        assert!(t.iter().any(|x| x == "Selección: contorno (paridad 0), sin asignar"), "{t:?}");
+        let t = painted(&mut mv, &doc, &[vertical, cresta]);
+        assert!(t.iter().any(|x| x == "Selección: roles distintos"), "{t:?}");
+        assert!(t.iter().any(|x| x == SHOW_ROLES), "{t:?}");
+        assert!(role_overlay(&mv, &doc).is_empty(), "apagado no se pinta");
+        pulsa(&mut mv, &doc, &[], SHOW_ROLES);
+        assert!(mv.show_roles);
+        let overlay = role_overlay(&mv, &doc);
+        assert_eq!(overlay.len(), 4, "los cuatro trazos con rol: {overlay:?}");
+        let colores: std::collections::HashSet<_> =
+            overlay.iter().map(|(_, c)| format!("{c:?}")).collect();
+        assert_eq!(colores.len(), 4, "un color por rol (y por paridad)");
+        let estructurales = [
+            CreaseRole::Contour { parity: 0 },
+            CreaseRole::Contour { parity: 1 },
+            CreaseRole::Ridge,
+            CreaseRole::Hinge,
+            CreaseRole::Reference,
+            CreaseRole::Completion,
+            CreaseRole::Free,
+        ];
+        let distintos: std::collections::HashSet<_> =
+            estructurales.iter().map(|r| format!("{:?}", role_color(*r))).collect();
+        assert_eq!(distintos.len(), estructurales.len());
+        assert_eq!(role_color(CreaseRole::MvReal), None, "el M/V del archivo se ve como siempre");
+        assert_eq!(role_color(CreaseRole::Border), None);
+
+        // Invertir todo: los dos contornos a la vez, UNA entrada; la cresta no se toca.
+        let mut history = History::new(doc.clone(), 50);
+        assert!(painted(&mut mv, &doc, &[]).iter().any(|x| x == INVERT_ALL));
+        pulsa(&mut mv, &doc, &[], INVERT_ALL);
+        assert!(run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!(history.len(), 2, "UNA entrada");
+        let asignacion = |doc: &EditorDocument, id| match doc.element(id).unwrap().kind {
+            ElementKind::Crease { assignment, .. } => assignment,
+            _ => panic!(),
+        };
+        assert_eq!(asignacion(&doc, vertical), SegmentAssignment::Valley);
+        assert_eq!(asignacion(&doc, horizontal), SegmentAssignment::Mountain);
+        assert_eq!(asignacion(&doc, cresta), SegmentAssignment::Valley);
+        assert!(
+            matches!(&mv.message, Some((_, MvMessage::Info(t))) if t.contains("2 contornos")),
+            "{:?}",
+            mv.message
+        );
+        assert_eq!(history.undo(), Some(&antes), "un Ctrl+Z: idéntico");
+
+        // Sin contornos: ni el botón.
+        let mut mv = MvAssignRes::default();
+        let t = painted(&mut mv, &erased(miura()), &[]);
+        assert!(!t.iter().any(|x| x == INVERT_ALL), "{t:?}");
+        assert!(!t.iter().any(|x| x.starts_with("Roles:")), "sin roles que contar: {t:?}");
+        // Con roles pero sin contornos (crestas y bisagra): se ven, pero no hay qué invertir.
+        let (bisagras, _) = papel_con_bisagra();
+        let t = painted(&mut mv, &bisagras, &[]);
+        assert!(t.iter().any(|x| x == "Roles: 2 crestas · 1 bisagra"), "{t:?}");
+        assert!(!t.iter().any(|x| x == INVERT_ALL), "{t:?}");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {

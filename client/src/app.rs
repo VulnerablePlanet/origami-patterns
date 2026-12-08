@@ -609,6 +609,7 @@ impl Plugin for ClientPlugin {
                             crate::final_figure_ui::draw_figure_failure_2d,
                             crate::mv_assign_ui::draw_mv_assign_marks_2d,
                             crate::mv_assign_ui::draw_mv_proposals_2d,
+                            crate::mv_assign_ui::draw_roles_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
                         )
                             .chain(),
