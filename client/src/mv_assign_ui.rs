@@ -262,6 +262,13 @@ pub fn failure_message(verdict: &AssignVerdict, keep: bool, selected: bool) -> M
             "ninguna asignación lo pliega plano, hay que corregir el dibujo primero. ",
             "",
         ),
+        // El calculo por roles aun no se pide desde la interfaz (lote 10): mientras tanto, el
+        // mismo aviso que los vertices que no pliegan.
+        AssignVerdict::LocallyUnsat { culprits } => located(
+            FigureVerdict::NotFlat { culprits: culprits.clone() },
+            "los vértices no admiten una elección que pliegue a la vez. ",
+            "",
+        ),
         AssignVerdict::Unsatisfiable { culprits } => {
             let hint = if selected {
                 " Prueba a seleccionar más trazos, o ninguno para calcularlo entero."
@@ -279,7 +286,7 @@ pub fn failure_message(verdict: &AssignVerdict, keep: bool, selected: bool) -> M
                 hint,
             )
         }
-        AssignVerdict::TooExpensive { size, explored } => MvMessage::Failed {
+        AssignVerdict::TooExpensive { size, explored, .. } => MvMessage::Failed {
             summary: format!(
                 "{NO_SE_PUEDE} el patrón es demasiado grande para el límite del cálculo (se \
                  probaron {explored} combinaciones en una zona de {size} pares de capas sin \
@@ -686,6 +693,7 @@ mod tests {
             valleys: 7,
             distinct: 3,
             exact: false,
+            structural: None,
         };
         let applied = AppliedAssignment { changed: 4, split: 0, locked: 0 };
         assert_eq!(

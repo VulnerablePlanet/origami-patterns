@@ -223,7 +223,7 @@ impl Canonical {
         self.convex.as_ref()
     }
 
-    fn v(&self, i: usize) -> usize {
+    pub(crate) fn v(&self, i: usize) -> usize {
         self.vertex.get(i).copied().unwrap_or(i)
     }
 

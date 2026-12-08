@@ -249,6 +249,8 @@ pub struct InterpretJob {
     /// Índices de las `Reference` cuya promoción NO se ha aceptado (propuestas pendientes).
     pending: Vec<usize>,
     state: State,
+    /// Unidades de trabajo hechas (una por `unit`): no depende de cómo se trocee `step`.
+    units: u64,
 }
 
 /// Vértices sin comprobar: grado por encima del tope y estrellas no modelables.
@@ -362,7 +364,14 @@ impl InterpretJob {
         } else {
             (0..roles.len()).filter(|&i| roles[i] == CreaseRole::Reference).collect()
         };
-        Ok(InterpretJob { cp: cp.clone(), domains, params, pending, state: State::Tables(tables) })
+        Ok(InterpretJob {
+            cp: cp.clone(),
+            domains,
+            params,
+            pending,
+            state: State::Tables(tables),
+            units: 0,
+        })
     }
 
     /// Las `Reference` que el cálculo dejó FUERA porque su promoción a pliegue no se aceptó
@@ -371,6 +380,11 @@ impl InterpretJob {
     /// nunca promueve una: solo [`InterpretParams::promote_references`] las mete al cálculo.
     pub fn pending_references(&self) -> Vec<usize> {
         self.pending.clone()
+    }
+
+    /// Unidades de trabajo hechas hasta ahora. Es la misma con cualquier troceo de `step`.
+    pub fn units_done(&self) -> u64 {
+        self.units
     }
 
     /// Hace hasta `max_units` unidades (mínimo 1) y dice cómo va.
@@ -409,6 +423,7 @@ impl InterpretJob {
 
     /// UNA unidad de trabajo.
     fn unit(&mut self) {
+        self.units += 1;
         let state = std::mem::replace(
             &mut self.state,
             State::Done(InterpretOutcome::TooExpensive { stage: Stage::Local, explored: 0 }),

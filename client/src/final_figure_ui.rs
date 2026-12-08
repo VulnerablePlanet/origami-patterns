@@ -43,6 +43,11 @@ pub fn phase_label(phase: PhaseTag) -> &'static str {
         PhaseTag::Search => "buscando el orden de las capas",
         PhaseTag::Figure => "construyendo la figura",
         PhaseTag::Verify => "comprobando que no se atraviesa",
+        // Las del calculo de montes y valles guiado por roles (el lote 10 las muestra).
+        PhaseTag::Tables => "estudiando cada vértice",
+        PhaseTag::Encode => "planteando el problema",
+        PhaseTag::Sat => "eligiendo qué se pliega",
+        PhaseTag::Global => "comprobando el orden de las capas",
     }
 }
 
@@ -621,6 +626,10 @@ mod tests {
             PhaseTag::Search,
             PhaseTag::Figure,
             PhaseTag::Verify,
+            PhaseTag::Tables,
+            PhaseTag::Encode,
+            PhaseTag::Sat,
+            PhaseTag::Global,
         ];
         let labels: std::collections::HashSet<_> = all.iter().map(|p| phase_label(*p)).collect();
         assert_eq!(labels.len(), all.len());

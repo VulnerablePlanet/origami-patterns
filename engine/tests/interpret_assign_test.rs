@@ -854,3 +854,32 @@ fn roles_none_y_mvreal_misma_asignacion() {
         }
     }
 }
+
+// ------------------------------------------------- 9.3: las unidades del job (para el protocolo)
+
+#[test]
+fn las_unidades_gastadas_no_dependen_del_troceo() {
+    let cp = papel(true);
+    let r = roles(&cp, |d| if d == Dir::Diagonal { CreaseRole::Hinge } else { CreaseRole::Ridge });
+    let unidades = |por_paso: u64| {
+        let mut job = InterpretJob::new(&cp, &r, InterpretParams::default()).expect("job");
+        assert_eq!(job.units_done(), 0, "antes de empezar");
+        for _ in 0..100_000 {
+            if let InterpretStatus::Done(_) = job.step(por_paso) {
+                return job.units_done();
+            }
+        }
+        panic!("no termina");
+    };
+    let de_golpe = unidades(u64::MAX);
+    assert!(de_golpe >= 3, "al menos tablas, codificacion y SAT: {de_golpe}");
+    assert_eq!(unidades(1), de_golpe);
+    assert_eq!(unidades(7), de_golpe);
+    // Una unidad por llamada a `step(1)`: las llamadas hasta terminar SON las unidades.
+    let mut job = InterpretJob::new(&cp, &r, InterpretParams::default()).expect("job");
+    let mut llamadas = 0;
+    while !matches!(job.step(1), InterpretStatus::Done(_)) {
+        llamadas += 1;
+    }
+    assert_eq!(job.units_done(), llamadas + 1);
+}

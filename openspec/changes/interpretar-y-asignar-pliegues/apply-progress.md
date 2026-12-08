@@ -1067,3 +1067,48 @@ Camino: `parse_pdf` → `document_from_crease_pattern_with` CON roles (8.1) → 
 - tasks.md: 8.1-8.8 marcadas; quedan 24 pendientes, contadas con grep, en los lotes 9-11.
 
 SIGUIENTE: lote 9 (protocolo 7). El cliente (lote 10) consume `assign_plan`, `apply_assignment`, `proposal_input`/`ProposalSet` y debe cablear `PatternImport.roles` en el import (anotado en la 10.1). La PARADA C (11.1) tiene ya la medición del dragón con la rejilla decidida: el ajuste no sale por fusión de vértices, no por el umbral.
+
+## Lote 9 — Protocolo 7 (`figure-protocol`) (2026-12-07) — CERRADO (9.1-9.5)
+
+Modo: Strict TDD. Mutantes con `mut.py` (copia en memoria, UNO a la vez, restauración comprobada por md5; todos los archivos quedaron restaurados). Todo `--profile ci`, `-j 2`.
+
+### Qué se entrega
+- `AssignRequest` gana `roles: Option<Vec<CreaseRole>>` y `promote_references: bool` (al final) y la igualdad bit a bit los compara. `AssignRun` enruta con `structural_mode(roles)`: estructural ⇒ `InterpretJob` (que IGNORA `free`); `roles: None` o roles sin ninguno estructural (todo `MvReal`/`Free`) ⇒ `MvAssignJob` con `free`, la ruta de siempre (2.11). Los roles se permutan a la numeración canónica igual que `free` (`roles[c(k)]`) y todo índice vuelve a la de entrada (`Canonical::v` pasa a `pub(crate)`).
+- Veredictos: `AssignedMv.structural: Option<StructuralInfo{unfolded, unchecked, rounds}>` (`None` en la ruta de hoy); `AssignVerdict::LocallyUnsat{culprits}`; `TooExpensive` gana `stage: Option<AssignStage{Local,Global,Rounds}>` (`None` = ruta de hoy; `size` 0 en la ruta por roles); `NotFlat` por roles = un culpable por vértice con causa `OddDegree`/`Kawasaki`/`LocalFlatFold` (motivo `Assignment`); `Unsatisfiable` por caras (código compartido con la ruta de hoy) y, en `GlobalFailure::PinnedVertices`, por vértices; `GlobalFailure::{NotFlat,Failed}` ⇒ `Failed{message}`. `PhaseTag` gana `Tables, Encode, Sat, Global` (al final).
+- `AssignRequest::retry_from_scratch() -> Option<AssignRequest>`: el reintento «desde cero» (todo libre). `None` si algún pliegue tiene rol `MvReal` (9.4), si hay roles estructurales (nada fijado por `free`) o si ya estaba todo libre.
+- Motor: `InterpretJob::units_done()` (una unidad por `unit()`, igual con cualquier troceo) para el `units` del informe.
+- `PROTOCOL` 6→7, documentado en `lib.rs` como el salto anterior (3-6). El worker (`serve_request`) ya rechazaba otro protocolo con `Crashed`; no hizo falta tocarlo.
+
+### Evidencia TDD
+- 9.1 `roles_siguen_permutacion_canonica`: RED de compilación (E0560 `roles`). GREEN. Mutantes: R1 roles sin permutar, R2 «sin plegar» sin traducir de vuelta; cazados. Después se reforzó con `structural.unfolded` barajado (el mutante «unfolded sin traducir» SOBREVIVÍA; cazado).
+- 9.2 `protocol_es_7_y_veredictos_serializan`: RED de compilación (E0432/E0559/E0560/E0599) y luego RED real `left: 6 right: 7`. Mutantes (3, cazados): igualdad sin `roles`, sin `promote_references`, `PROTOCOL` = 6.
+- 9.3 `roles_none_ruta_de_hoy`: VERDE A LA PRIMERA tras el enrutado (lo digo); su fuerza: mutante «todo `Some(roles)` es estructural» CAZADO. `estructural_va_a_interpret_job` (RED real: `kinds` vacío, `structural` ausente), `los_vertices_culpables_vuelven_en_la_numeracion_de_entrada`, `unsatisfiable_y_tope_agotado_por_roles` (RED: `Failed` genérico), `la_promocion_de_referencias_viaja_en_la_peticion` (verde a la primera, mutante «promoción ignorada» cazado) y dos unitarios en `assign.rs` (etapas Local/Rounds y fallos globales, inalcanzables desde la petición por no llevar los topes del SAT). Mutantes (11, cazados; 1 no compiló y se rehízo): router siempre/nunca estructural, vértice sin traducir, `unfolded` sin traducir, etapa Global→Local, unidades 0, promoción ignorada, `rounds` 0, fase Sat→Encode, mensaje sin hallazgos, Kawasaki↔grado impar. Motor `las_unidades_gastadas_no_dependen_del_troceo`: RED de compilación (E0599); mutantes (3, cazados): sin incremento, `+= 2`, solo en tablas (dos primeros intentos eran débiles: el test no fijaba «una por llamada»; ahora cuenta las llamadas a `step(1)`).
+- 9.4 `sin_reintento_con_mvreal`: RED de compilación (E0599). Mutantes (5, cazados): sin comprobar `MvReal`, estructural reintenta, `MvReal` que no pliega cuenta, todo libre reintenta, el reintento no libera.
+
+### Comparación del `AssignReport` con `roles: None` contra HEAD (8ca2b28)
+Arnés temporal (borrado) que imprimía job, unidades y, por veredicto, la asignación completa y todos los contadores para Miura 3×3, waterbomb 3 y acordeón 4, DIBUJADOS y BORRADOS (todo monte), con todo libre y todo fijado (12 informes). Salida de HEAD y del código nuevo: archivos IDÉNTICOS byte a byte (md5 57a958ac…). Además `roles_none_ruta_de_hoy` fija en el repo que `roles: None` == `Some(todo MvReal)` == `Some(todo Free)`, sin fases por roles y con `structural == None`. Lo único que cambia en el tipo es que `AssignedMv`/`TooExpensive` llevan el campo nuevo (`None`).
+
+### Decisiones tomadas
+- `pending_references` NO viaja en el veredicto: las referencias grises sin promover ya las da `AssignPlan.pending_references` (documento, IDs de elemento), que es lo que el informe del cliente necesita; el motor las derivaría de los mismos roles. Duplicarlas en el cable obligaría a traducir índices para nada. Sigue en el job por si la UI quiere preguntarlo.
+- `promote_references` viaja en la PETICIÓN (el job la necesita; sale de `AssignPlan.promote_references`). Los topes del SAT (`sat_slice`, `sat_conflict_cap`, `max_rounds`) NO viajan: son constantes iguales en escritorio y web (D5); solo `work_cap`.
+- `NotFlat` no lleva el contador `unchecked` (los sin comprobar no son culpables); `unchecked` va en `Assigned.structural`. `TooExpensive.size` = 0 con roles (no se conoce).
+- `LocallyUnsat` es variante propia (D6) y el cliente la pinta como `NotFlat` hasta el lote 10.
+- El reintento «desde cero» es política del protocolo (`retry_from_scratch`) y coincide con `AssignPlan.automatic_retry` del documento; el botón explícito es otro cálculo (`Recalc::IgnoreFileAssignment`: `MvReal`→`Free`).
+- Con roles estructurales `free` se ignora y no se valida su longitud (sí la de `roles`).
+- `AssignStep::Running.units` por roles es el `done` de la fase (el de siempre no es monótono entre fases); el `units` del informe SÍ es `units_done()`.
+
+### Dorados
+Ninguno cambió: `figure-protocol` 93 pasados / 31 ignorados (83 + 10 nuevos); los de huellas de figura, `protocol_corpus`, `wasm_fixtures` y `milestones` intactos. El cable cambia (campos nuevos, `PROTOCOL` 7): una petición de 6 ya no decodifica, y el worker la rechaza por versión (`Ready{protocol}` en el handshake del cliente web; `track_disk_cache` ya incluye `PROTOCOL` en el nombre y la cabecera del archivo, así que invalida solo).
+
+### Consumidores tocados (mínimo, para compilar con 7; la UI es del lote 10)
+`client/src/mv_assign_ui.rs` (`TooExpensive{..}`, brazo para `LocallyUnsat`, literal de `AssignedMv` en un test) y `client/src/final_figure_ui.rs` (`phase_label` con las 4 fases nuevas + el test de etiquetas distintas). El worker web (`figure-worker`) solo usa `serve_request`: sin cambios.
+
+### Verificación de cierre (`--profile ci`, `-j 2`)
+`cargo test -p figure-protocol` 93 / 0 / 31 ign; `-p engine` 677 / 0 / 11 ign (+1: unidades); `-p editor-core` 200 / 0; `-p formats` 345 / 0 / 29 ign; `client --lib mv_assign` 8 y `final_figure` 49 (2 ign), 0 fallos; `cargo check -p client --target wasm32-unknown-unknown`: limpio; `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings`: limpios (clippy cazó `large_enum_variant` en mi `Finished::Today`: arreglado con `Box`). tasks.md: 9.1-9.5 marcadas; quedan 19 pendientes, contadas con grep, en los lotes 10-11.
+
+### Riesgos
+- `retry_from_scratch` está probado, pero nadie lo consume aún: el cliente sigue con su `fallback` propio hasta el lote 10 (10.1/10.3 deben sustituirlo).
+- `size: 0` y `stage` en `TooExpensive`: el mensaje del cliente («zona de N pares de capas») no sirve con roles; el lote 10 lo diferencia.
+- Los topes del SAT no son ajustables por petición (a propósito); si 11.2 los cambia, cambian en motor y en ambos mundos a la vez.
+
+SIGUIENTE: lote 10 (cliente y UI): `assign_plan` → `AssignRequest{roles, promote_references}`, informe con `NotFlat/LocallyUnsat/Unsatisfiable/TooExpensive{stage}`, y el cableado de `PatternImport.roles` en el import (10.1).
