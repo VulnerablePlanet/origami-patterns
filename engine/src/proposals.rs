@@ -19,7 +19,7 @@ use crate::assignment::table::{
 };
 use crate::cp::{CreaseAssignment, CreaseId, CreasePattern, VertexId};
 use crate::flat_fold::kawasaki_residual;
-use crate::planar::{planarize_with_border, Segment, SegmentAssignment};
+use crate::planar::{planarize_with_border, PlanarError, Segment, SegmentAssignment};
 use std::collections::HashMap;
 
 type P = (f64, f64);
@@ -96,11 +96,6 @@ fn sub(a: P, b: P) -> P {
     (a.0 - b.0, a.1 - b.1)
 }
 
-fn unit(a: P) -> P {
-    let n = a.0.hypot(a.1);
-    (a.0 / n, a.1 / n)
-}
-
 /// Lo que toca un rayo.
 #[derive(Debug, Clone, Copy)]
 struct Hit {
@@ -169,7 +164,8 @@ fn cast(
     })
 }
 
-/// Direcciones ya ocupadas en `v` por un pliegue suyo (de cualquier tipo).
+/// Lo que ocupa ya un pliegue que sale de `v` (de cualquier tipo): el vector hasta su otro
+/// extremo.
 fn occupied_at_vertex(cp: &CreasePattern, v: VertexId) -> Vec<P> {
     cp.creases
         .iter()
@@ -181,13 +177,17 @@ fn occupied_at_vertex(cp: &CreasePattern, v: VertexId) -> Vec<P> {
             } else {
                 return None;
             };
-            Some(unit(sub(pos(cp, otro), pos(cp, v))))
+            Some(sub(pos(cp, otro), pos(cp, v)))
         })
         .collect()
 }
 
-fn same_direction(a: P, b: P) -> bool {
-    a.0 * b.0 + a.1 * b.1 > 1.0 - 1e-9
+/// La dirección unitaria `d` de la rejilla ya la sigue el tramo `o` (vector desde el mismo punto):
+/// va hacia delante y su extremo se separa de la recta de `d` como mucho `noise` (el RUIDO de la
+/// rejilla). Un pliegue dibujado con ruido (inclinado unas milésimas) ocupa su dirección de la
+/// rejilla: una candidata por ahí correría pegada a él (11.3a).
+fn same_direction(o: P, d: P, noise: f64) -> bool {
+    o.0 * d.0 + o.1 * d.1 > 0.0 && cross(d, o).abs() <= noise
 }
 
 /// Clave canónica de un tramo para no repetirlo (extremos redondeados a la tolerancia).
@@ -213,6 +213,9 @@ pub fn candidate_rays(
     lattice: &Lattice,
 ) -> Vec<Candidate> {
     let tol = length_tolerance(cp);
+    // El ruido que se tolera para decir que un pliegue SIGUE una dirección de la rejilla: el
+    // mismo que el ajuste a la rejilla (y nunca menos que la tolerancia de longitud).
+    let noise = (SNAP_MAX_MOVE_CELLS * lattice.cell.0.min(lattice.cell.1)).max(tol);
     let dirs = lattice.directions();
     let mut out: Vec<Candidate> = Vec::new();
     let mut vistos = std::collections::HashSet::new();
@@ -229,7 +232,7 @@ pub fn candidate_rays(
         let ocupadas = occupied_at_vertex(cp, v);
         let desde = pos(cp, v);
         for &d in &dirs {
-            if ocupadas.iter().any(|&o| same_direction(o, d)) {
+            if ocupadas.iter().any(|&o| same_direction(o, d, noise)) {
                 continue;
             }
             if let Some(hit) = cast(cp, desde, d, Some(v), None, tol) {
@@ -245,15 +248,14 @@ pub fn candidate_rays(
             (Some(v), _) => occupied_at_vertex(cp, v),
             (None, Some(c)) => {
                 let c = &cp.creases[c];
-                let e = unit(sub(pos(cp, c.v1), pos(cp, c.v0)));
-                vec![e, (-e.0, -e.1)]
+                vec![sub(pos(cp, c.v0), hit.point), sub(pos(cp, c.v1), hit.point)]
             }
             (None, None) => Vec::new(),
         };
         // Sin volver por donde vino (daría el mismo tramo de nivel 1: ahorra un rayo).
         ocupadas.push((-llegada.0, -llegada.1));
         for &d in &dirs {
-            if ocupadas.iter().any(|&o| same_direction(o, d)) {
+            if ocupadas.iter().any(|&o| same_direction(o, d, noise)) {
                 continue;
             }
             if let Some(h) = cast(cp, hit.point, d, hit.vertex, hit.crease, tol) {
@@ -581,6 +583,12 @@ fn promotable(cp: &CreasePattern, roles: &[CreaseRole], i: CreaseId) -> bool {
 /// pliegue con su origen y su dominio: los de la entrada, el de su rol, salvo las `Reference`,
 /// que aquí entran PROMOVIDAS (solo para calcular la propuesta); las candidatas, «pliega o no» con
 /// M/V libre. Coste 1 por tramo: candidatas y referencias.
+///
+/// Si el planarizado falla en un sitio por donde pasa alguna candidata (en geometría con ruido,
+/// una candidata que pisa un pliegue casi colineal o acaba en un cruce que no cuadra), esas
+/// candidatas se DESCARTAN y se vuelve a planarizar (11.3a): una candidata es una sugerencia, no
+/// lo dibujado, y no puede tumbar el cálculo. Solo si el fallo no toca ninguna candidata (es del
+/// dibujo) se rinde. Lo que se minimiza después es entre las candidatas que quedan.
 fn augment(
     work: &CreasePattern,
     roles: &[CreaseRole],
@@ -588,14 +596,43 @@ fn augment(
 ) -> Result<Augmented, String> {
     let borde = border_polygon(work).ok_or("el borde del papel no es un ciclo simple")?;
     let originales = crease_segments(work, &|i| promotable(work, roles, i));
-    let mut segs: Vec<Segment> = originales.iter().map(|(s, _)| *s).collect();
-    let mut fuentes: Vec<(P, P, Origin)> =
-        originales.iter().map(|(s, i)| (s.p1, s.p2, Origin::Original(*i))).collect();
-    for (k, c) in candidates.iter().enumerate() {
-        segs.push(Segment::valley(c.a, c.b));
-        fuentes.push((c.a, c.b, Origin::Candidate(k)));
-    }
-    let cp = planarize_with_border(&borde, &segs).map_err(|e| e.to_string())?;
+    // «Toca el sitio del fallo»: holgada respecto de `planar` (1e-12), muy por debajo del ruido.
+    let toca = 1e3 * length_tolerance(work);
+    let mut vivas: Vec<usize> = (0..candidates.len()).collect();
+    let (cp, fuentes) = loop {
+        let mut segs: Vec<Segment> = originales.iter().map(|(s, _)| *s).collect();
+        let mut fuentes: Vec<(P, P, Origin)> =
+            originales.iter().map(|(s, i)| (s.p1, s.p2, Origin::Original(*i))).collect();
+        for &k in &vivas {
+            let c = &candidates[k];
+            segs.push(Segment::valley(c.a, c.b));
+            fuentes.push((c.a, c.b, Origin::Candidate(k)));
+        }
+        let error = match planarize_with_border(&borde, &segs) {
+            Ok(cp) => break (cp, fuentes),
+            Err(e) => e,
+        };
+        let culpables: Vec<usize> = match error {
+            PlanarError::ConflictingOverlap { x, y, .. }
+            | PlanarError::DanglingCrease { x, y }
+            | PlanarError::NonSimpleFace { x, y }
+            | PlanarError::DegenerateFace { x, y, .. } => vivas
+                .iter()
+                .copied()
+                .filter(|&k| on_segment(candidates[k].a, candidates[k].b, (x, y), toca))
+                .collect(),
+            PlanarError::OutOfPaper { segment }
+            | PlanarError::DegenerateSegment { segment }
+            | PlanarError::NonFiniteCoordinate { segment } => {
+                segment.checked_sub(originales.len()).map(|j| vivas[j]).into_iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        if culpables.is_empty() {
+            return Err(error.to_string());
+        }
+        vivas.retain(|k| !culpables.contains(k));
+    };
     let tol = 10.0 * length_tolerance(&cp);
     let mut origin = Vec::with_capacity(cp.creases.len());
     for c in &cp.creases {
@@ -1379,6 +1416,74 @@ mod tests {
         let cp = con_ruido(&base, &[((1.0, 3.0), (0.03, 0.02))]);
         let roles = roles_de(&cp, CreaseRole::Ridge);
         assert!(snap_de(&correr(&cp, &roles, Some(ortogonal()))).is_none());
+    }
+
+    /// 11.3a (de la 5.8b): en el dragón de Lang la completación salía
+    /// `Unavailable("Mountain sobre Valley")`: un rayo de nivel 2 salía de un punto en T sobre un
+    /// pliegue CASI colineal con la rejilla (inclinado por el ruido del dibujo) y corría pegado a
+    /// él, a milésimas; el planarizado los veía solapados con asignaciones distintas y el cálculo
+    /// se rendía. Una dirección de la rejilla que sigue un pliegue dentro del RUIDO de la rejilla
+    /// (`SNAP_MAX_MOVE_CELLS` celdas de desvío en su extremo) está OCUPADA: no hay candidata ahí.
+    #[test]
+    fn completacion_con_candidata_casi_colineal() {
+        // Papel 4×4, rejilla de 1. Un monte A casi horizontal (y = 2 → 2,0004 de borde a borde:
+        // 1e-4 rad, ruido de dibujo) y dos valles verticales en x = 1 y x = 3. El vértice (2,1)
+        // (un valle que baja al borde y otro que va a x = 1) es defectuoso; su rayo hacia arriba
+        // toca A por DENTRO en (2; 2,0002) y de ese punto en T saldrían rayos de nivel 2 a lo
+        // largo de A, a 1e-4 de él.
+        let inclinado = 4e-4;
+        let cp = planarize(
+            4.0,
+            &[
+                Segment::mountain((0.0, 2.0), (4.0, 2.0 + inclinado)),
+                Segment::valley((1.0, 0.0), (1.0, 4.0)),
+                Segment::valley((3.0, 0.0), (3.0, 4.0)),
+                Segment::valley((2.0, 0.0), (2.0, 1.0)),
+                Segment::valley((2.0, 1.0), (1.0, 1.0)),
+            ],
+        )
+        .expect("planariza");
+        let defectuoso = v(&cp, (2.0, 1.0));
+        let c = candidate_rays(&cp, &[defectuoso], &ortogonal());
+        let t = (2.0, 2.0 + inclinado / 2.0);
+        assert!(tiene(&c, (2.0, 1.0), t, 1), "el rayo hacia arriba se para en A: {c:?}");
+        // Ninguna candidata corre pegada a A: su desvío respecto de la recta de A es ruido.
+        let sobre_a = |p: P| (p.1 - (2.0 + inclinado * p.0 / 4.0)).abs() < 1e-3;
+        for x in &c {
+            assert!(
+                !(sobre_a(x.a) && sobre_a(x.b)),
+                "candidata casi colineal con un pliegue dibujado: {x:?}"
+            );
+        }
+        // Y el cálculo de propuestas no se rinde (`Unavailable`): o propone o dice que no hay.
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let o = correr(&cp, &roles, Some(ortogonal()));
+        assert!(!matches!(o.completion, CompletionStatus::Unavailable(_)), "{:?}", o.completion);
+    }
+
+    /// 11.3a: una candidata que no planariza con lo dibujado (aquí, un valle encima de un monte)
+    /// se DESCARTA y el aumentado se rehace con las demás; no tumba el cálculo.
+    #[test]
+    fn aumentado_descarta_la_candidata_que_no_planariza() {
+        let cp = planarize(
+            4.0,
+            &[Segment::mountain((0.0, 2.0), (4.0, 2.0)), Segment::valley((1.0, 0.0), (1.0, 2.0))],
+        )
+        .expect("planariza");
+        let roles = roles_de(&cp, CreaseRole::Ridge);
+        let encima = Candidate { a: (1.0, 2.0), b: (2.0, 2.0), level: 1 };
+        let buena = Candidate { a: (2.0, 0.0), b: (2.0, 2.0), level: 1 };
+        // Un tramo de largo nulo (`planar` lo rechaza por su índice, no por un sitio).
+        let nula = Candidate { a: (3.0, 0.0), b: (3.0, 1e-14), level: 1 };
+        let aug = augment(&cp, &roles, &[encima, buena, nula]).expect("se descartan las malas");
+        assert!(aug.origin.contains(&Origin::Candidate(1)), "la buena sigue: {:?}", aug.origin);
+        assert!(!aug.origin.contains(&Origin::Candidate(0)), "la que choca, fuera");
+        assert!(!aug.origin.contains(&Origin::Candidate(2)), "la nula, fuera");
+        // Una candidata colgante (acaba en el aire) también se descarta.
+        let roto = planarize(4.0, &[Segment::mountain((0.0, 2.0), (4.0, 2.0))]).expect("planariza");
+        let roles = roles_de(&roto, CreaseRole::Ridge);
+        let colgante = Candidate { a: (1.0, 2.0), b: (1.0, 3.0), level: 1 };
+        assert!(augment(&roto, &roles, &[colgante]).is_ok_and(|a| a.costs.is_empty()));
     }
 
     #[test]
