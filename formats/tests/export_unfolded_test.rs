@@ -228,8 +228,8 @@ fn pdf_propio_reimporta_sin_perder_pliegues_ni_leer_la_leyenda() {
     };
 
     let (d, _) = documento(true);
-    // La referencia es el SVG a COLOR: el SVG de Impresion pierde la montana (negro continuo =
-    // contorno en `svg_import`, que no tiene la reclasificacion del PDF), otro defecto aparte.
+    // La referencia es el SVG a COLOR (el de Impresion vuelve igual desde la 11.6b: ver
+    // `svg_impresion_reimporta_sin_perder_la_montana`).
     let svg = importa("SVG", formats::svg::to_svg_with(&d, ExportProfile::Color).as_bytes());
     assert_eq!(cuentas(&svg), (1, 1, 1), "el SVG es la referencia (M, V, planos)");
     for perfil in [ExportProfile::Color, ExportProfile::Print] {
@@ -272,4 +272,49 @@ fn cp_exporta_el_corte_como_codigo_1() {
     let unos = txt.lines().filter(|l| l.starts_with("1 ")).count();
     assert_eq!(unos, cuenta(&cp, CreaseAssignment::Border) + cortes, "borde y corte = 1: {txt}");
     assert!(!txt.lines().any(|l| l.starts_with("4 ")), "ningun corte sale como auxiliar");
+}
+
+/// 11.6b (de la 7.6): el SVG que exporta este proyecto con el perfil de IMPRESION (montana negra
+/// continua, como el contorno; valle negro discontinuo) vuelve a entrar con las MISMAS cuentas
+/// (M, V, planos) y los mismos pliegues que el SVG a color. Un SVG AJENO con el mismo dibujo (sin
+/// la marca del export) se sigue leyendo como hoy: el negro continuo es ambiguo y no se adivina.
+#[test]
+fn svg_impresion_reimporta_sin_perder_la_montana() {
+    use formats::registry::{ImportOutcome, Scope, REGISTRY};
+    use formats::style::ExportProfile;
+
+    let importa = |texto: &str| match REGISTRY.import(texto.as_bytes(), None, Scope::Pattern) {
+        Ok(ImportOutcome::Pattern(p)) => p,
+        Ok(ImportOutcome::Project(_)) => panic!("era un patron"),
+        Err(e) => panic!("no reimporta: {e:?}"),
+    };
+    let cuentas = |cp: &engine::cp::CreasePattern| {
+        (
+            cuenta(cp, CreaseAssignment::Mountain),
+            cuenta(cp, CreaseAssignment::Valley),
+            cuenta(cp, CreaseAssignment::Flat),
+            cuenta(cp, CreaseAssignment::Border),
+        )
+    };
+    let (mut d, _) = documento(true);
+    // Un corte: negro continuo y TAN grueso como el contorno en Impresion; sigue siendo borde.
+    d.add_crease((1.5, 0.0), (1.5, 0.5), S::Cut).unwrap().unwrap();
+    let texto_color = formats::svg::to_svg_with(&d, ExportProfile::Color);
+    assert!(!texto_color.contains(formats::svg::PRINT_MARK), "el SVG a color no cambia");
+    let color = importa(&texto_color);
+    let texto = formats::svg::to_svg_with(&d, ExportProfile::Print);
+    let impresion = importa(&texto);
+    assert_eq!(cuentas(&color.cp).0, 1, "la referencia: el SVG a color trae su montana");
+    assert_eq!(cuentas(&impresion.cp), cuentas(&color.cp), "(M, V, planos, borde) = color");
+    assert_eq!(impresion.cp.vertices.len(), color.cp.vertices.len());
+
+    assert_eq!(cuentas(&impresion.cp).3, 5, "4 lados del papel + el corte");
+
+    // El mismo dibujo SIN la marca del export (un SVG ajeno): como hasta ahora, la montana
+    // negra continua no se distingue del contorno y se avisa.
+    let ajeno = texto.replace(formats::svg::PRINT_MARK, "");
+    assert_ne!(ajeno, texto, "el SVG de impresion lleva la marca");
+    let ajeno = importa(&ajeno);
+    assert_eq!(cuentas(&ajeno.cp).0, 0, "el ajeno no gana montanas por adivinacion");
+    assert!(!ajeno.warnings.is_empty(), "y se avisa del convenio del guion: {:?}", ajeno.warnings);
 }

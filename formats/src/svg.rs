@@ -20,6 +20,12 @@
 use crate::style::{stroke_for_element, ExportProfile, Stroke, BASE_WIDTH};
 use editor_core::document::EditorDocument;
 
+/// Marca que el perfil de IMPRESIÓN pone en la etiqueta `<svg>` (11.6b): en ese perfil la montaña
+/// es negra continua como el contorno, y solo con la marca sabe `svg_import` que el negro continuo
+/// de DENTRO del papel es montaña (lo mismo que hace el import del PDF). Sin ella, un SVG ajeno se
+/// lee como siempre.
+pub const PRINT_MARK: &str = " data-origami-patterns=\"impresion\"";
+
 /// Cómo se compone el SVG.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SvgOptions {
@@ -76,9 +82,10 @@ pub fn to_svg_with_options(document: &EditorDocument, options: &SvgOptions) -> S
     let (mm_w, mm_h) = (w * k, h * k);
 
     let mut out = String::new();
+    let marca = if profile == ExportProfile::Print { PRINT_MARK } else { "" };
     out.push_str(&format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {w} {h}\" \
-         width=\"{mm_w:.3}mm\" height=\"{mm_h:.3}mm\">\n\
+         width=\"{mm_w:.3}mm\" height=\"{mm_h:.3}mm\"{marca}>\n\
          <g transform=\"translate(0,{h}) scale(1,-1)\" \
          stroke-linecap=\"round\" fill=\"none\">\n"
     ));

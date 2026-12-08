@@ -544,6 +544,15 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     // Contadores de los avisos de CONTENIDO (ver `SvgContentNote`).
     let mut images = 0usize;
     let mut partial_opacity = 0usize;
+    // El perfil de IMPRESION de este proyecto (`crate::svg::PRINT_MARK`): montana y contorno van
+    // en negro continuo y solo los distingue el GROSOR (el contorno, el `polygon`, mas grueso).
+    // Con la marca, una recta negra continua MAS FINA que el contorno es una montana (11.6b); sin
+    // ella (un SVG ajeno) el negro continuo sigue siendo ambiguo y se avisa, como siempre.
+    let marcado = doc.root_element().attribute("data-origami-patterns") == Some("impresion");
+    let ancho_contorno = marcado
+        .then(|| doc.descendants().find(|n| n.has_tag_name("polygon")))
+        .flatten()
+        .and_then(|n| num(n, "stroke-width"));
 
     for node in doc.descendants().filter(|n| n.is_element()) {
         if node.tag_name().name() == "image" {
@@ -566,8 +575,14 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         // trazos son `Flat` aunque vayan a rayas, o una referencia volveria como valle.
         let por_color = meaning_of(&raw);
         let no_pliega = matches!(por_color, Some(Meaning::Assignment(CreaseAssignment::Flat)));
+        let mas_fina_que_el_contorno =
+            ancho_contorno.is_some_and(|c| num(node, "stroke-width").is_some_and(|w| w < c));
         let significado = if dashed(node) && !no_pliega {
             Some(Meaning::Assignment(CreaseAssignment::Valley))
+        } else if por_color == Some(Meaning::Assignment(CreaseAssignment::Border))
+            && mas_fina_que_el_contorno
+        {
+            Some(Meaning::Assignment(CreaseAssignment::Mountain))
         } else {
             por_color
         };
