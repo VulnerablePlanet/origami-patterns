@@ -951,8 +951,13 @@ type Importado =
 /// editor que enfoca el lienzo. Se mide sobre el documento y no sobre el CP
 /// crudo del importador porque el papel se traslada al importar: las
 /// coordenadas que ve el usuario son las del documento.
+///
+/// `roles` es el ROL de cada pliegue de `cp` que da el registro (`PatternImport.roles`, en
+/// paralelo a `cp.creases`): se guarda en el `info` de cada trazo (lo que lee «Calcular montes y
+/// valles»). `None` = todo con el valor por defecto (`MvReal`).
 fn document_from_pattern_localizando(
     cp: &engine::cp::CreasePattern,
+    roles: Option<&[engine::assignment::role::CreaseRole]>,
     mut avisos: Vec<String>,
     localizar: bool,
 ) -> Result<Importado, String> {
@@ -975,7 +980,7 @@ fn document_from_pattern_localizando(
             // vuelve a leer `grid_divisions` (ver su doc-comment).
             grid_divisions: 1,
             paper_fallback: editor_core::import::PaperFallback::BoundingBox,
-            roles: None,
+            roles,
         },
     )
     .map_err(|e| format!("el patrón no importa como documento: {e:?}"))?;
@@ -1289,9 +1294,12 @@ fn import_bytes_con_nombre(
     use formats::registry::{ImportOutcome, Scope};
     let scope = if kind == IncomingKind::Project { Scope::Project } else { Scope::Pattern };
     match registry().import(bytes, name, scope).map_err(|e| failure(e, bytes))? {
-        ImportOutcome::Pattern(p) => {
-            Ok(document_from_pattern_localizando(&p.cp, p.warnings, p.locate_blocking)?)
-        }
+        ImportOutcome::Pattern(p) => Ok(document_from_pattern_localizando(
+            &p.cp,
+            p.roles.as_deref(),
+            p.warnings,
+            p.locate_blocking,
+        )?),
         ImportOutcome::Project(file) => {
             // Un proyecto cargado pasa por la misma red de rejilla que un patrón (la de
             // `document_from_pattern_localizando`): uno guardado con la división heredada de
@@ -1309,7 +1317,7 @@ fn import_bytes_con_nombre(
 /// hay NI UN pliegue lo dice (no se abre un documento vacío).
 fn import_forced_cp(bytes: &[u8]) -> Result<Importado, ImportFailure> {
     let p = registry().import_as_cp(bytes).map_err(|e| failure(e, bytes))?;
-    Ok(document_from_pattern_localizando(&p.cp, p.warnings, false)?)
+    Ok(document_from_pattern_localizando(&p.cp, p.roles.as_deref(), p.warnings, false)?)
 }
 
 /// Puente del selector de archivos del NAVEGADOR hacia la ECS.
@@ -2311,7 +2319,7 @@ mod tests {
     #[test]
     fn los_vertices_que_bloquean_el_plegado_se_avisan_con_su_posicion() {
         let (_doc, _prefs, note, info) =
-            document_from_pattern_localizando(&patron_con_nudo_atascado(), Vec::new(), true)
+            document_from_pattern_localizando(&patron_con_nudo_atascado(), None, Vec::new(), true)
                 .expect("importa");
         let note = note.expect("debe haber aviso");
         assert!(
@@ -2331,10 +2339,46 @@ mod tests {
     #[test]
     fn sin_localizar_no_hay_aviso_de_vertices() {
         let (_doc, _prefs, note, info) =
-            document_from_pattern_localizando(&patron_con_nudo_atascado(), Vec::new(), false)
+            document_from_pattern_localizando(&patron_con_nudo_atascado(), None, Vec::new(), false)
                 .expect("importa");
         assert_eq!(note, None);
         assert!(info.is_none());
+    }
+
+    /// 10.1 — GARANTIZA: el import del cliente GUARDA el rol de cada trazo que da el
+    /// registro (`PatternImport.roles`, lote 8): la línea auxiliar (código 4) de un `.cp` entra
+    /// como referencia gris con rol `Reference` y «sin asignar», que es lo que «Calcular montes
+    /// y valles» deja FUERA del cálculo y menciona como propuesta pendiente; el monte del
+    /// archivo queda `MvReal` (el valor por defecto, que no se escribe).
+    #[test]
+    fn el_import_del_cliente_guarda_los_roles() {
+        use editor_core::assign_plan::{assign_plan, Recalc};
+        use editor_core::document::{ElementKind, FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let cp = "1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\n4 0 1 1 0\n";
+        let (doc, _, _) = parse_incoming(cp, IncomingKind::Pattern).expect("importa");
+        let grises: Vec<_> = doc
+            .elements()
+            .iter()
+            .filter(|e| matches!(e.kind, ElementKind::Reference { .. }))
+            .collect();
+        assert_eq!(grises.len(), 1, "la línea auxiliar es una referencia");
+        assert_eq!(
+            grises[0].info,
+            StrokeInfo {
+                role: CreaseRole::Reference,
+                fold: FoldState::Unassigned,
+                computed: false
+            }
+        );
+        let monte = doc
+            .elements()
+            .iter()
+            .find(|e| matches!(e.kind, ElementKind::Crease { .. }))
+            .expect("el monte");
+        assert_eq!(monte.info, StrokeInfo::default(), "M/V real del archivo");
+        let plan = assign_plan(&doc, Recalc::Normal).expect("planariza");
+        assert_eq!(plan.pending_references, vec![grises[0].id], "la gris queda pendiente");
     }
 
     /// GARANTIZA que la lista de la barra de estado se acota: con muchos
@@ -2401,6 +2445,7 @@ mod tests {
         use engine::cp::CreaseAssignment::{Mountain, Valley};
         let (_doc, _prefs, note, _info) = document_from_pattern_localizando(
             &rejilla_con_colores(Mountain, Valley),
+            None,
             Vec::new(),
             false,
         )
@@ -2429,7 +2474,7 @@ mod tests {
     #[test]
     fn un_patron_correcto_no_avisa_de_asignacion() {
         let (_doc, _prefs, note, _info) =
-            document_from_pattern_localizando(&patron_con_nudo_atascado(), Vec::new(), false)
+            document_from_pattern_localizando(&patron_con_nudo_atascado(), None, Vec::new(), false)
                 .expect("importa");
         assert_eq!(note, None);
         let cp = patron_con_nudo_atascado();

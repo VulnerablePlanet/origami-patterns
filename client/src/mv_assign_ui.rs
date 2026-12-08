@@ -21,6 +21,7 @@
 use bevy::prelude::*;
 use bevy_egui::egui;
 use editor_core::assign_apply::{apply_assignment, crease_elements, AppliedAssignment};
+use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::{EditorDocument, ElementId};
 use engine::cp::CreasePattern;
 use figure_protocol::{
@@ -229,6 +230,12 @@ pub fn applied_text(a: &AssignedMv, applied: &AppliedAssignment, note: Option<&s
             text.push_str(&format!(" {n} trazos están en una capa bloqueada y no se han cambiado."))
         }
     }
+    let unfolded = a.structural.as_ref().map_or(0, |s| s.unfolded.len());
+    match unfolded {
+        0 => {}
+        1 => text.push_str(" 1 pliegue queda sin plegar."),
+        n => text.push_str(&format!(" {n} pliegues quedan sin plegar.")),
+    }
     if let Some(note) = note {
         text.push(' ');
         text.push_str(note);
@@ -237,6 +244,9 @@ pub fn applied_text(a: &AssignedMv, applied: &AppliedAssignment, note: Option<&s
 }
 
 const NO_SE_PUEDE: &str = "No se pueden calcular montes y valles:";
+
+/// La UNICA accion de asignar del editor.
+pub const CALCULATE: &str = "Calcular montes y valles";
 
 fn lower_first(s: &str) -> String {
     let mut c = s.chars();
@@ -352,8 +362,10 @@ pub fn advance(
 fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap: Option<u64>) {
     mv.running = None;
     let hash = doc.validation_hash();
-    let cp = match doc.to_crease_pattern() {
-        Ok(cp) => cp,
+    // El plan lo decide el DOCUMENTO (roles de cada trazo): con roles estructurales el calculo
+    // va guiado por roles; sin ellos, el de siempre (`free`).
+    let plan = match assign_plan(doc, Recalc::Normal) {
+        Ok(plan) => plan,
         Err(err) => {
             let f = failure_of_planar(&err);
             mv.message = Some((
@@ -367,10 +379,13 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], cap
             return;
         }
     };
+    let cp = plan.cp;
     let keep = mv.keep_current.unwrap_or_else(|| !looks_unassigned(&cp));
     mv.next_job += 1;
     let mut req = AssignRequest::new(mv.next_job, cp.clone(), free_mask(doc, &cp, selected, keep));
     req.work_cap = cap;
+    req.roles = Some(plan.roles);
+    req.promote_references = plan.promote_references;
     // Conservando sin seleccion: si no hay solucion, se repite desde cero.
     let fallback = (keep && selected.is_empty())
         .then(|| AssignRequest { free: free_mask(doc, &cp, &[], false), ..req.clone() });
@@ -547,17 +562,16 @@ pub fn mv_assign_panel(
         }
         return;
     }
-    let label = if selected > 0 {
-        "Calcular montes y valles de la selección"
-    } else {
-        "Calcular montes y valles"
-    };
+    // UNA sola accion de asignar (spec): la seleccion acota lo que se recalcula, no es otra.
     if ui
-        .button(label)
+        .button(CALCULATE)
         .on_hover_text("busca una asignación con la que el patrón pliega plano (Ctrl+Z la deshace)")
         .clicked()
     {
         mv.request(false);
+    }
+    if selected > 0 {
+        ui.small("Con selección: solo se recalculan sus pliegues.");
     }
     let mut deeper = false;
     match &mv.message {
@@ -802,6 +816,108 @@ mod tests {
         assert!(!run_all(&mut mv, &mut doc, &mut history));
         assert_eq!(history.len(), 1);
         assert_eq!(doc, erased(generators::waterbomb(3, 1.0).unwrap()));
+    }
+
+    // ---- Panel sin ventana (egui headless) ----
+
+    /// Todo el texto que una pasada de egui dejó pintado (botones, avisos, enlaces).
+    fn texts(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+        out
+    }
+
+    /// Pinta el panel DOS veces (la primera no conoce los tamaños) y devuelve el texto.
+    fn painted(mv: &mut MvAssignRes, doc: &EditorDocument, selected: usize) -> Vec<String> {
+        let ctx = egui::Context::default();
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 900.0));
+        let mut out = Vec::new();
+        for _ in 0..2 {
+            let input = egui::RawInput { screen_rect: Some(pantalla), ..Default::default() };
+            let full = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    mv_assign_panel(ui, mv, doc, selected, &mut None);
+                });
+            });
+            out = texts(&full.shapes);
+        }
+        out
+    }
+
+    /// 10.1 — GARANTIZA (spec «una sola acción»): el editor tiene EXACTAMENTE una acción de
+    /// asignar, «Calcular montes y valles», con o sin selección (la selección acota lo que se
+    /// recalcula, no es otra acción).
+    #[test]
+    fn una_sola_accion_de_asignar() {
+        let doc = erased(miura());
+        for selected in [0, 1, 3] {
+            let mut mv = MvAssignRes::default();
+            let t = painted(&mut mv, &doc, selected);
+            let acciones: Vec<&String> = t
+                .iter()
+                .filter(|x| x.starts_with("Calcular") || x.starts_with("Asignar"))
+                .collect();
+            assert_eq!(acciones, ["Calcular montes y valles"], "con {selected} seleccionados");
+        }
+    }
+
+    /// Papel 2 × 2: dos CRESTAS por el centro y una BISAGRA de la esquina al centro, como los
+    /// importa un PDF de Lang (estructurales, «sin asignar»). El centro tiene 5 pliegues: la
+    /// bisagra TIENE que quedar sin plegar.
+    fn papel_con_bisagra() -> (EditorDocument, ElementId) {
+        use editor_core::document::{FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let mut doc = EditorDocument::new(2.0, 2).unwrap();
+        let info = |role| StrokeInfo { role, fold: FoldState::Unassigned, computed: false };
+        for (a, b) in [((1.0, 0.0), (1.0, 2.0)), ((0.0, 1.0), (2.0, 1.0))] {
+            let id = doc.add_crease(a, b, SegmentAssignment::Valley).unwrap().unwrap();
+            doc.set_stroke_info(id, info(CreaseRole::Ridge)).unwrap();
+        }
+        let h = doc.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        doc.set_stroke_info(h, info(CreaseRole::Hinge)).unwrap();
+        (doc, h)
+    }
+
+    /// 10.1 — GARANTIZA: con roles estructurales el cálculo va GUIADO POR ROLES (las fases del
+    /// cálculo por roles, la bisagra puede quedar sin plegar) y se aplica como UNA entrada de
+    /// deshacer; el aviso dice cuántos quedan sin plegar. Por el camino de siempre (todo
+    /// libre) el vértice de 5 pliegues no tendría solución.
+    #[test]
+    fn el_calculo_va_guiado_por_roles() {
+        use editor_core::document::FoldState;
+        let (mut doc, bisagra) = papel_con_bisagra();
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes::default();
+        mv.request(false);
+        let mut steps = 0;
+        advance(&mut mv, &mut doc, &[], &mut history, || {
+            steps += 1;
+            steps <= 1
+        });
+        let roles_phase = |p: PhaseTag| {
+            matches!(p, PhaseTag::Tables | PhaseTag::Encode | PhaseTag::Sat | PhaseTag::Global)
+        };
+        assert!(
+            matches!(mv.progress(), Some((Some(p), _)) if roles_phase(p)),
+            "fase del cálculo por roles: {:?}",
+            mv.progress()
+        );
+        assert!(run_all(&mut mv, &mut doc, &mut history), "{:?}", mv.message);
+        assert_eq!(history.len(), 2, "UNA entrada nueva");
+        assert_eq!(doc.element(bisagra).unwrap().info.fold, FoldState::Unfolded);
+        let Some((_, MvMessage::Applied(text))) = &mv.message else {
+            panic!("debía aplicar: {:?}", mv.message)
+        };
+        assert!(text.contains("1 pliegue queda sin plegar."), "{text}");
+        assert_eq!(history.undo(), Some(&antes), "un Ctrl+Z: idéntico");
     }
 
     #[test]
