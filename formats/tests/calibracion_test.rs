@@ -107,7 +107,9 @@ fn corpus() -> Vec<(String, EditorDocument)> {
         }
     }
     for (c, r) in [(3, 3), (4, 4)] {
-        let d = editor_core::generators::miura(c, r, 1.2, 0.8, 1.0).expect("Miura valido");
+        // β 0,9: el generador lo asigna BIEN. Con β 1,2 (el que se usó hasta la PARADA C) da el
+        // fixture «mal asignado» de la batería de capas, que NO pliega (11.0b).
+        let d = editor_core::generators::miura(c, r, 0.9, 0.6, 1.0).expect("Miura valido");
         casos.push((format!("miura {c}x{r}"), d));
     }
     for n in [3, 4] {
@@ -839,4 +841,136 @@ fn medir_sat_conflictos_reales() {
             descenso(&cp, &bisagras, false, tope),
         );
     }
+}
+
+/// Un job hasta el final, con la rebanada del SAT dada (el resto, por defecto).
+fn interpretar_con(
+    cp: &CreasePattern,
+    roles: &[CreaseRole],
+    promover: bool,
+    rebanada: u64,
+) -> InterpretOutcome {
+    let params = InterpretParams {
+        sat_slice: rebanada,
+        promote_references: promover,
+        ..InterpretParams::default()
+    };
+    let mut job = InterpretJob::new(cp, roles, params).expect("roles 1:1");
+    loop {
+        if let InterpretStatus::Done(o) = job.step(u64::MAX) {
+            return o;
+        }
+    }
+}
+
+fn proponer_con(
+    cp: &CreasePattern,
+    roles: &[CreaseRole],
+    l: Option<Lattice>,
+    rebanada: u64,
+) -> ProposalOutcome {
+    let p = ProposalParams { sat_slice: rebanada, ..ProposalParams::default() };
+    let mut job = ProposalJob::new(cp, roles, l, p).expect("roles 1:1");
+    loop {
+        if let ProposalStatus::Done(o) = job.step(u64::MAX) {
+            return o;
+        }
+    }
+}
+
+/// 11.2 (decisión del usuario en la PARADA C): `SAT_SLICE` pasa de 1 000 a 100 SOLO si ningún
+/// veredicto del corpus cambia. La rebanada es constante del job y cambia la SECUENCIA de llamadas
+/// al solver (cada llamada re-propaga las asunciones), así que se compara el resultado ENTERO
+/// (`PartialEq`: la asignación, lo «sin plegar», las rondas, los conflictos explorados, las
+/// propuestas) de `InterpretJob` y `ProposalJob` con las dos rebanadas, sobre el corpus con sus
+/// roles, con M/V libre (el reintento «desde cero»), como bisagras, y el dragón con la receta.
+///
+/// MEDIDO (2026-12-08): la CLASE de veredicto no cambia en ninguno de los 39 casos (se aserta),
+/// pero el resultado entero cambia en DOS: el dragón con la receta y los 3 tramos sale `Assigned`
+/// con OTRA solución (M 163/V 169/85 sin plegar con 1 000; M 168/V 174/75 con 100) y Hu Tao como
+/// bisagras, `Global(PinnedVertices)` con otros vértices. Por la regla de la PARADA C, `SAT_SLICE`
+/// se queda en 1 000 (pendiente de decisión del usuario).
+#[test]
+#[ignore = "medicion: lee fixtures de terceros (ORIGAMI_FIXTURES, ORIGAMI_FOLD_DIR, CRANE_FOLD)"]
+fn comparar_rebanadas_del_sat() {
+    const ANTES: u64 = 1_000;
+    const DESPUES: u64 = 100;
+    let (mut distintos, mut otra_clase) = (Vec::new(), Vec::new());
+    let mut comparar = |nombre: String, iguales: bool, clase: bool, a: String, b: String| {
+        eprintln!("[{nombre}] {a}");
+        if !iguales {
+            eprintln!("   DISTINTO con {DESPUES}: {b}");
+            distintos.push(nombre.clone());
+        }
+        if !clase {
+            otra_clase.push(nombre);
+        }
+    };
+    for (nombre, doc) in corpus() {
+        let Ok(cp) = doc.to_crease_pattern() else { continue };
+        let roles = roles_del_cp(&doc, &cp);
+        let extent = doc.paper_extent();
+        let vertices: Vec<P> = (0..cp.vertices.len()).map(|v| pos(&cp, v)).collect();
+        let segmentos: Vec<Seg> =
+            cp.creases.iter().map(|c| (pos(&cp, c.v0), pos(&cp, c.v1))).collect();
+        let red = infer_noisy_lattice(extent, &vertices, &segmentos).map(|n| n.lattice(extent));
+        let mut casos: Vec<(String, CreasePattern, Vec<CreaseRole>, bool)> =
+            vec![(format!("{nombre} con sus roles"), cp.clone(), roles.clone(), false)];
+        if nombre == "dragon" {
+            let l = red.expect("rejilla del dragon");
+            for tramos in [true, false] {
+                if let Ok((aj, r)) = cp_de_la_receta(&doc, &l, false, tramos) {
+                    casos.push((format!("dragon receta, 3 tramos {tramos}"), aj, r, true));
+                }
+            }
+        } else {
+            let cambiar = |a: CreaseRole| {
+                roles.iter().map(|r| if *r == CreaseRole::MvReal { a } else { *r }).collect()
+            };
+            casos.push((format!("{nombre} libre"), cp.clone(), cambiar(CreaseRole::Free), false));
+            casos.push((
+                format!("{nombre} bisagras"),
+                cp.clone(),
+                cambiar(CreaseRole::Hinge),
+                false,
+            ));
+        }
+        for (caso, c, r, promover) in &casos {
+            let t = std::time::Instant::now();
+            let a = interpretar_con(c, r, *promover, ANTES);
+            let ta = t.elapsed();
+            let t = std::time::Instant::now();
+            let b = interpretar_con(c, r, *promover, DESPUES);
+            let tb = t.elapsed();
+            eprintln!(
+                "   InterpretJob {:.0} ms con {ANTES}, {:.0} ms con {DESPUES}",
+                ta.as_secs_f64() * 1e3,
+                tb.as_secs_f64() * 1e3
+            );
+            let clase = std::mem::discriminant(&a) == std::mem::discriminant(&b);
+            comparar(format!("{caso}: InterpretJob"), a == b, clase, resumen(&a), resumen(&b));
+            let pa = proponer_con(c, r, red, ANTES);
+            let pb = proponer_con(c, r, red, DESPUES);
+            let resumen_p = |o: &ProposalOutcome| {
+                format!("propuestas {}, completacion {:?}", o.proposals.len(), o.completion)
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+            };
+            let clases = |o: &ProposalOutcome| {
+                let p: Vec<_> = o.proposals.iter().map(std::mem::discriminant).collect();
+                (p, std::mem::discriminant(&o.completion))
+            };
+            let clase = clases(&pa) == clases(&pb);
+            comparar(
+                format!("{caso}: ProposalJob"),
+                pa == pb,
+                clase,
+                resumen_p(&pa),
+                resumen_p(&pb),
+            );
+        }
+    }
+    eprintln!("resultado entero distinto con {DESPUES}: {distintos:?}");
+    assert!(otra_clase.is_empty(), "la rebanada cambia la CLASE de veredicto en: {otra_clase:?}");
 }
