@@ -34,9 +34,15 @@ use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
 use crate::flat_layers::job::Unsatisfiability;
 use crate::mv_assign::{AssignOutcome, AssignParams, AssignStatus, Assigned, MvAssignJob};
 
-/// Conflictos del SAT por unidad (una rebanada). PROVISIONAL: lo fija la calibración (11.2),
-/// igual en escritorio y web.
-pub const SAT_SLICE: u64 = 1_000;
+/// Conflictos del SAT por unidad (una rebanada), igual en escritorio y web.
+///
+/// 100 (decisión del usuario 2026-12-08, tras `comparar_rebanadas_del_sat`): con 1 000 una
+/// rebanada llegaba a 324 ms nativos en Hu Tao y congelaba la vista. La rebanada NO es neutra:
+/// cortar el solve en otro presupuesto cambia reinicios y cláusulas aprendidas y el SAT puede
+/// devolver OTRO modelo válido. Medido sobre 39 casos: la clase de veredicto es la misma en
+/// todos; la solución concreta cambia en 2 (el dragón con la receta de 3 tramos, que con 100
+/// sigue plegando con 0 vértices rotos, y Hu Tao por bisagras). Falta la medición web (11.2).
+pub const SAT_SLICE: u64 = 100;
 
 /// Conflictos totales del SAT antes de rendirse con `TooExpensive`. PROVISIONAL (11.2).
 pub const SAT_CONFLICT_CAP: u64 = 100_000;

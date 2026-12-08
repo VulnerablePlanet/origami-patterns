@@ -901,23 +901,56 @@ fn proponer_con(
     }
 }
 
-/// 11.2 (decisión del usuario en la PARADA C): `SAT_SLICE` pasa de 1 000 a 100 SOLO si ningún
-/// veredicto del corpus cambia. La rebanada es constante del job y cambia la SECUENCIA de llamadas
-/// al solver (cada llamada re-propaga las asunciones), así que se compara el resultado ENTERO
-/// (`PartialEq`: la asignación, lo «sin plegar», las rondas, los conflictos explorados, las
-/// propuestas) de `InterpretJob` y `ProposalJob` con las dos rebanadas, sobre el corpus con sus
-/// roles, con M/V libre (el reintento «desde cero»), como bisagras, y el dragón con la receta.
+/// ¿Pliega la solución de un `Assigned`? Dos comprobaciones independientes del cálculo: el
+/// validador (`diagnose_flat`: ningún vértice roto por sí solo) y las CAPAS (la M/V resultante,
+/// fijada entera como `MvReal`, vuelve a dar `Assigned`, es decir, tiene orden de capas).
+fn verificar_que_pliega(nombre: &str, cp: &CreasePattern, o: &InterpretOutcome) {
+    let InterpretOutcome::Assigned { assigned, .. } = o else { return };
+    let mut plegado = cp.clone();
+    for (c, &a) in plegado.creases.iter_mut().zip(&assigned.assignment) {
+        c.assignment = a;
+    }
+    let rotos = engine::flat_diagnosis::diagnose_flat(&plegado, &Default::default())
+        .issues
+        .into_iter()
+        .filter(|i| matches!(i, engine::flat_diagnosis::FlatIssue::LocalFlatFold { .. }))
+        .count();
+    assert_eq!(rotos, 0, "[{nombre}] vertices rotos en la solucion");
+    let roles: Vec<CreaseRole> = plegado
+        .creases
+        .iter()
+        .map(|c| if c.assignment.is_fold() { CreaseRole::MvReal } else { CreaseRole::Border })
+        .collect();
+    let capas = interpretar(&plegado, &roles);
+    assert!(
+        matches!(capas, InterpretOutcome::Assigned { .. }),
+        "[{nombre}] la solucion no tiene capas: {}",
+        resumen(&capas)
+    );
+    eprintln!("   [{nombre}] pliega: 0 vertices rotos y con orden de capas");
+}
+
+/// 11.2: `SAT_SLICE` pasó de 1 000 a 100 (decisión del usuario 2026-12-08). La rebanada es
+/// constante del job y cambia la SECUENCIA de llamadas al solver (cada llamada re-propaga las
+/// asunciones), así que se compara el resultado ENTERO (`PartialEq`: la asignación, lo «sin
+/// plegar», las rondas, los conflictos explorados, las propuestas) de `InterpretJob` y
+/// `ProposalJob` con la rebanada de antes y la de ahora, sobre el corpus con sus roles, con M/V
+/// libre (el reintento «desde cero»), como bisagras, y el dragón con la receta.
 ///
 /// MEDIDO (2026-12-08): la CLASE de veredicto no cambia en ninguno de los 39 casos (se aserta),
 /// pero el resultado entero cambia en DOS: el dragón con la receta y los 3 tramos sale `Assigned`
 /// con OTRA solución (M 163/V 169/85 sin plegar con 1 000; M 168/V 174/75 con 100) y Hu Tao como
-/// bisagras, `Global(PinnedVertices)` con otros vértices. Por la regla de la PARADA C, `SAT_SLICE`
-/// se queda en 1 000 (pendiente de decisión del usuario).
+/// bisagras, `Global(PinnedVertices)` con otros vértices. El usuario aceptó ese cambio con la
+/// condición de que la solución nueva del dragón PLIEGUE: toda solución `Assigned` (con las dos
+/// rebanadas) se verifica con el validador y con las capas, y los casos distintos son
+/// EXACTAMENTE esos dos.
 #[test]
 #[ignore = "medicion: lee fixtures de terceros (ORIGAMI_FIXTURES, ORIGAMI_FOLD_DIR, CRANE_FOLD)"]
 fn comparar_rebanadas_del_sat() {
+    use engine::assignment::job::SAT_SLICE;
     const ANTES: u64 = 1_000;
-    const DESPUES: u64 = 100;
+    const DESPUES: u64 = SAT_SLICE;
+    assert_eq!(DESPUES, 100, "la rebanada decidida");
     let (mut distintos, mut otra_clase) = (Vec::new(), Vec::new());
     let mut comparar = |nombre: String, iguales: bool, clase: bool, a: String, b: String| {
         eprintln!("[{nombre}] {a}");
@@ -970,6 +1003,8 @@ fn comparar_rebanadas_del_sat() {
                 ta.as_secs_f64() * 1e3,
                 tb.as_secs_f64() * 1e3
             );
+            verificar_que_pliega(&format!("{caso} con {ANTES}"), c, &a);
+            verificar_que_pliega(&format!("{caso} con {DESPUES}"), c, &b);
             let clase = std::mem::discriminant(&a) == std::mem::discriminant(&b);
             comparar(format!("{caso}: InterpretJob"), a == b, clase, resumen(&a), resumen(&b));
             let pa = proponer_con(c, r, red, ANTES);
@@ -996,6 +1031,11 @@ fn comparar_rebanadas_del_sat() {
     }
     eprintln!("resultado entero distinto con {DESPUES}: {distintos:?}");
     assert!(otra_clase.is_empty(), "la rebanada cambia la CLASE de veredicto en: {otra_clase:?}");
+    assert_eq!(
+        distintos,
+        ["dragon receta, 3 tramos true: InterpretJob", "hutao bisagras: InterpretJob"],
+        "solo cambian los dos casos aceptados"
+    );
 }
 
 /// Acepta TODAS las propuestas del editor (el ajuste primero), re-atadas a la huella nueva tras
