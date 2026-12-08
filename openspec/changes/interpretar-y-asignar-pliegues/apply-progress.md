@@ -1308,3 +1308,50 @@ Modo: Strict TDD. Mismo worktree y rama; HEAD de partida a5bbd45. Decisiones de 
 - Partir los trazos en los puntos de rejilla solo lo caza un test `#[ignore]` (el dragón): no hay fixture sintético que reproduzca el `ConflictingOverlap` de tres rectas concurrentes.
 - `SAT_SLICE` = 1 000 sigue rompiendo el fotograma en patrones grandes (324 ms nativos en Hu Tao).
 - El Miura por defecto de la UI (β 1,2) no pliega mientras no se decida el generador.
+
+## Decisiones tras el lote 11 (2026-12-08) — 11.0c y 11.5 HECHAS; `SAT_SLICE` = 100 (11.2 sigue sin marcar)
+
+Modo: Strict TDD. Mismo worktree y rama; HEAD de partida `b6b451e`. Decisiones del usuario (2026-12-08): (1) arreglar el generador de Miura (`ceil`) y migrar el ejemplo «mal asignado» a un constructor explícito; (2) «Invertir todo» = el espejo exacto; (3) `SAT_SLICE` 1 000 → 100 si la solución nueva del dragón pliega.
+
+### 1 — 11.0c: el Miura pliega con todo β (`a40a871`)
+- `editor-core/src/generators.rs::reassign_for_flat_foldability`: `columna = (x_min / fila − 1e-9).ceil()` (antes `round`). Un pliegue que arranca en una fila desplazada (x = j + s, s = cot β > 0) cae SIEMPRE en la columna siguiente a la de su vecino sin desplazar (x = j); con `round` solo si s ≥ 0,5 (β < ~1,107). La guardia −1e-9 es para el x = j con ruido por ENCIMA (escala 0,72 con 4 columnas: medido, 144 casos rotos sin ella en un barrido de escalas 0,60-1,80).
+- RED real: `miura_folds_over_the_whole_dialog_beta_range` (β en `BETA_BASE_RANGE` en 45 pasos × tamaños 2..=4 × ρ {0,35; 0,8; 1,30} × escala {0,6; 0,72; 1,0; 1,8}: falló en 2×2 β 1,117); `el_miura_bien_asignado_pasa_por_roles_sin_tocar_su_mv` con β 1,2 (falló: «miura 3×3 β 1.2: ningún vértice roto»); cliente `el_miura_por_defecto_del_dialogo_pliega` (`GenParams::default()`: 3×2, β 1,2). `no_regresion_generados` (CI normal) incluye ahora β 1,2.
+- Constructor del «mal asignado»: `editor-core/tests/support/miura_mal_asignado.rs` (la geometría del generador + la regla vieja por `round`, explícita), compartido entre crates con `#[path]` (solo depende de `engine`). COMPROBADO antes de migrar: para (4, 4, 1,2, 0,8, 1,0), (4, 4, 1,2, 0,6, 0,5) y (3, 3, 1,2, 0,8, 1,0) el CP es IDÉNTICO en JSON byte a byte al del generador viejo (volcado antes del arreglo, comparado después), así que cada test migrado comprueba exactamente lo mismo; ninguna aserción cambió.
+- Tests migrados (11 usos en 7 archivos): `figure-protocol/tests/protocol_test.rs::un_miura_mal_asignado_es_unsatisfiable_con_poligonos_de_caras_del_cp_convexificado`; `formats/tests/flat_baseline_test.rs::generated()` (el caso `miura_4x4_beta12`, que usan los tests de la línea base: veredicto `NotFlat`, culpables, violaciones locales…); `formats/tests/flat_figure_job_test.rs::cada_fallo_tiene_su_variante_y_nunca_hay_figura`; `formats/tests/flat_figure_test.rs::el_miura_mal_asignado_no_da_figura`; `formats/tests/flat_layers_oracle_test.rs::{el_miura_con_beta_12_tiene_la_misma_estructura_con_otro_eps, los_demas_patrones_generados_coinciden_con_flat_folder, la_preparacion_de_los_generados_coincide_con_flat_folder, la_explicacion_de_flat_folder_en_miura_beta_12_no_basta_y_la_cara_5_si, la_busqueda_y_el_primer_estado_de_los_generados_coinciden_con_flat_folder}`; `formats/tests/flat_portability_report_test.rs::generated()` (`miura_4x4_beta12`); `editor-core/tests/miura_por_roles_test.rs::el_miura_mal_asignado_sale_not_flat_por_asignacion_donde_lo_dice_el_validador`.
+- Huellas y fixtures: NINGUNO cambió. Los presets (`client/src/presets.rs`, Domo β 1,2) y los candidatos (`client/src/candidates.rs`) usan `data::grammar::expand`, no el generador del editor (la gramática no se tocó); todo el cliente (PNG de proyectos, pistas, capas, apariencia) y `wasm_fixtures_test` usan β 0,9, donde `round` y `ceil` coinciden; los `.json`/`.origami` del repo no contienen Miuras generados. La calibración sigue con β 0,9 (sus cifras medidas no se mueven).
+- Mutantes: `round` (cazado: barrido, roles y cliente), sin guardia (sobrevivía con escalas 0,6/1,0/1,8: se añadió 0,72 y queda cazado), el constructor con la regla nueva (cazado: `protocol_test` y `miura_por_roles_test`), el generador con `round` frente al test del diálogo (cazado). EQUIVALENTE: `floor` con guardia (resta 1 a TODAS las columnas: volteo global, el espejo, que también pliega).
+
+### 2 — 11.5: «Invertir todo» es el espejo (`3a9b5ff`)
+- `EditorDocument::invert_all` invierte todo trazo `Crease` con M/V cuyo `fold` no es `Unfolded` (contornos, crestas, bisagras plegadas, `MvReal`, marcadores `Unassigned`: su M/V entra al CP igual que la de un asignado, y dejarlos rompería el espejo). Lo «sin plegar», los cortes y las referencias no cambian. Todo o nada con capas bloqueadas (ahora cualquier pliegue, no solo un contorno, lo bloquea), un solo deshacer, sin recalcular. Nuevo `invertible_folds()` (fuente única de qué se invierte; lo usa el cliente).
+- RED real: `invertir_todo_es_el_espejo_y_sigue_plegando` (Miura β 1,2 con la mitad de sus trazos como contornos: invertir solo contornos daba `CrimpStuck` en 4 vértices); `invertir_todo_una_mutacion` (6 pliegues, no 3; la bisagra «sin plegar», el corte y la referencia intactos); `invertir_todo_con_capa_bloqueada_no_toca_nada` (una `MvReal` bloqueada también impide).
+- Dragón (`dragon_contornos_paridad_265`, `#[ignore]`): tras aceptar ajuste y grises y asignar, «Invertir todo» invierte 401 trazos; mismos ids, roles, estados y extremos, solo M↔V en lo plegado; `diagnose_flat` 0 vértices rotos; pliega TAL CUAL (`Assigned` con la M/V fijada); 264/264 contornos con la polaridad CONTRARIA (`{true: 264}` → `{false: 264}`).
+- Cliente (`mv_assign_ui.rs`): DECISIÓN: el botón se muestra si `invertible_folds() > 0`, con roles o sin ellos (un patrón de M/V reales también se puede dar la vuelta); antes, solo con contornos y dentro de la sección de roles. Mensajes: «Invertidos N pliegues: el espejo exacto…», «No hay montes ni valles que invertir.», «Hay pliegues en una capa bloqueada…». `ver_roles_e_invertir_todo` actualizado: la cresta también se invierte («3 pliegues»), el Miura de M/V reales y el papel de crestas+bisagra MUESTRAN el botón, y un papel con solo una bisagra «sin plegar» y un corte NO.
+- Spec `crease-roles` («invertir todo») actualizada: el espejo de todos los montes y valles plegados.
+- Mutantes (7 cazados): solo contornos (unitarios y dragón), sin la guardia de «sin plegar», sin el bloqueo de capa, sin invertir los valles, botón siempre visible, botón solo con roles.
+
+### 3 — `SAT_SLICE` = 100 (`2a93b63`)
+- `engine/src/assignment/job.rs`: `SAT_SLICE` 1 000 → 100 (lo usan `InterpretJob` y `ProposalJob`; igual en escritorio y web).
+- VERIFICADO antes de aceptarlo: `comparar_rebanadas_del_sat` (ahora 1 000 frente a `SAT_SLICE`) comprueba TODA solución `Assigned` con las dos rebanadas: 0 vértices rotos con `diagnose_flat` y orden de capas (la M/V fijada entera como `MvReal` vuelve a dar `Assigned`). El dragón con la receta de 3 tramos con 100 (M 168 / V 174 / 75 sin plegar) PLIEGA. Distintos: exactamente `["dragon receta, 3 tramos true: InterpretJob", "hutao bisagras: InterpretJob"]` (se aserta); la clase de veredicto, igual en los 39.
+- Ningún test del workspace fijaba cifras dependientes de la rebanada: la batería completa pasa sin cambios (los 8 `#[ignore]` de calibración, incluidos `dragon_de_punta_a_punta` y `hu_tao_veredicto`, también).
+
+### Evidencia TDD
+| Tarea | RED | Mutantes |
+|---|---|---|
+| 11.0c | RED real (barrido, roles β 1,2, diálogo por defecto) | 4 cazados (1 tras añadir la escala 0,72); 1 equivalente (`floor`: volteo global) |
+| 11.5 | RED real (`CrimpStuck` en el espejo; 3 ≠ 6; `Ok(0)` con capa bloqueada) | 7 cazados |
+| `SAT_SLICE` | caracterización (verificación de que lo resuelto pliega) | — |
+
+### Verificación (2026-12-08)
+- `cargo test --workspace --exclude client --profile ci`: 1 655 pasan, 0 fallan, 81 ignorados.
+- `cargo test -p client --profile ci`: 1 749 pasan, 0 fallan, 12 ignorados.
+- `cargo check -p client --target wasm32-unknown-unknown --profile ci`, `cargo fmt --all -- --check` y `cargo clippy --workspace --all-targets --profile ci -- -D warnings`: limpios.
+- `formats/tests/calibracion_test.rs -- --ignored` con `ORIGAMI_FIXTURES`: los 8 verdes (32 s).
+
+### Pendiente
+- 10.6: la prueba MANUAL web.
+- 11.2: la medición WEB de `SAT_SLICE` = 100 (el orquestador, con permiso del usuario).
+
+### Riesgos
+- El generador de Miura ya no emite la misma M/V que antes para β > ~1,107: un `.origami` guardado con un Miura generado antes conserva la suya (el documento guarda trazos, no parámetros); solo los generados de nuevo cambian.
+- «Invertir todo» invierte también los marcadores `Unassigned` (su M/V entra al CP igual); si algún día esos marcadores dejaran de entrar al CP, habría que revisar el criterio de `invertible`.
+- Con `SAT_SLICE` = 100 la solución concreta de patrones grandes puede diferir de la de antes (otra solución válida); determinista y la misma en escritorio y web.

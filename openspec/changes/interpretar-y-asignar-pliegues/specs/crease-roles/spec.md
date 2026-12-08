@@ -32,12 +32,12 @@ El import MUST decidir si los colores son M/V o estructurales. Si no hay convenc
 
 ### Requirement: paridad de contornos y polaridad
 
-La paridad de los contornos MUST ser una sola elección global (verde monte / marrón valle, o al revés). Se SHALL tomar una polaridad y ofrecer «invertir todo».
+La paridad de los contornos MUST ser una sola elección global (verde monte / marrón valle, o al revés). Se SHALL tomar una polaridad y ofrecer «invertir todo». «Invertir todo» MUST ser el ESPEJO exacto del patrón: invierte TODOS los montes y valles que se pliegan (contornos, crestas, bisagras plegadas, M/V reales), sin recalcular y como un solo deshacer; lo «sin plegar», los cortes y el borde no cambian (decisión del usuario 2026-12-08: invertir solo los contornos dejaba el dragón con 136 vértices que no plegaban).
 
 #### Scenario: invertir todo
 - GIVEN un dragón asignado con una polaridad
 - WHEN el usuario pulsa «invertir todo»
-- THEN todos los contornos cambian de M/V a la vez y el resultado sigue siendo plegable
+- THEN todos los montes y valles plegados (y con ellos todos los contornos) cambian de M/V a la vez, los contornos quedan con la polaridad contraria y el resultado sigue siendo plegable TAL CUAL, sin recalcular (0 vértices rotos)
 
 #### Scenario: regla de paridad medida
 - GIVEN los 265 tramos de contorno del dragón
