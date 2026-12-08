@@ -285,6 +285,30 @@ fn aceptar_propuesta_y_ctrl_z_identico() {
     let _ = binding_hash(&ruidoso);
 }
 
+/// 11.3 — GARANTIZA: una referencia ya PROMOVIDA (trazo con rol `Reference`, como la deja
+/// aceptar la promoción) es un pliegue para las propuestas, como lo es para el cálculo
+/// (`assign_plan` la promueve): no se vuelve a ofrecer promoverla y el patrón que cerraba no pide
+/// nada más. Lo destapó el dragón de punta a punta: tras aceptarlo todo, el editor seguía
+/// ofreciendo promover los dos grises ya promovidos.
+#[test]
+fn una_referencia_promovida_no_se_vuelve_a_ofrecer() {
+    let mut doc = plisado(4, &[HUECO]);
+    gris(&mut doc, HUECO.0, HUECO.1);
+    let mut set = propose(&doc, ProposalParams::default()).unwrap();
+    assert!(
+        matches!(set.proposals(), [Proposal::PromoteReference { .. }]),
+        "{:?}",
+        set.proposals()
+    );
+    set.accept(&mut doc, 0).expect("se promueve");
+    let despues = propose(&doc, ProposalParams::default()).unwrap();
+    assert!(despues.proposals().is_empty(), "{:?}", despues.proposals());
+    assert_eq!(*despues.completion(), engine::proposals::CompletionStatus::NotNeeded);
+    // El dominio con el que entra es EXACTAMENTE el de una `Reference` promovida.
+    use engine::assignment::domain::crease_domain;
+    assert_eq!(crease_domain(CreaseRole::Hinge, false), crease_domain(CreaseRole::Reference, true));
+}
+
 /// 11.1 — GARANTIZA: aceptar el ajuste por EXTREMOS (PARADA C) en el documento. Un muñón (un
 /// trazo diminuto cuyos dos extremos caen en el mismo punto de rejilla) DESAPARECE, el trazo
 /// que llegaba con ruido acaba en el punto de rejilla, y si el papel no es cuadrado por RUIDO

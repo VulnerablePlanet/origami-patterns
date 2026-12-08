@@ -211,9 +211,22 @@ pub fn proposal_input(doc: &EditorDocument) -> Result<ProposalInput, PlanarError
         }
     };
     let owners = crease_elements(&work, &cp);
+    // Una `Reference` que en el documento ya es un TRAZO está promovida (`assign_plan` la
+    // promueve para el cálculo): para las propuestas es lo que el motor hace con una promovida,
+    // «pliega o no» con M/V libre, que es el dominio de `Hinge` (11.3). Sin esto se volvía a
+    // ofrecer promoverla y no contaba como pliegue.
+    let promovida = |id: ElementId| {
+        doc.element(id).is_some_and(|e| {
+            e.info.role == CreaseRole::Reference && matches!(e.kind, ElementKind::Crease { .. })
+        })
+    };
     let roles = owners
         .iter()
-        .map(|o| o.and_then(|id| work.element(id)).map_or(CreaseRole::Border, |e| e.info.role))
+        .map(|o| match o.and_then(|id| work.element(id)) {
+            None => CreaseRole::Border,
+            Some(e) if promovida(e.id) => CreaseRole::Hinge,
+            Some(e) => e.info.role,
+        })
         .collect();
     let vertices: Vec<P> = cp.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
     let segments: Vec<Seg> = cp
