@@ -23,8 +23,14 @@ use bevy_egui::egui;
 use editor_core::assign_apply::{apply_assignment, crease_elements, AppliedAssignment};
 use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::{EditorDocument, ElementId};
+use editor_core::proposals::{
+    binding_hash, proposal_input, AcceptError, Accepted, ProposalInput, ProposalSet,
+};
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
+use engine::proposals::{
+    CompletionStatus, Proposal, ProposalJob, ProposalParams, ProposalPhase, ProposalStatus,
+};
 use figure_protocol::{
     AssignReport, AssignRequest, AssignRun, AssignStage, AssignStep, AssignVerdict, AssignedMv,
     FigureVerdict, PhaseTag,
@@ -188,6 +194,30 @@ impl Running {
     }
 }
 
+/// La busqueda de propuestas en marcha (tras un calculo sin solucion), a rebanadas como el
+/// calculo. NO toca el documento.
+struct Proposing {
+    job: ProposalJob,
+    input: ProposalInput,
+    phase: Option<ProposalPhase>,
+    done: u64,
+    total: u64,
+}
+
+/// Las propuestas calculadas, atadas a la huella del documento del que salieron
+/// ([`binding_hash`]): aceptar una las re-ata; otra edicion las deja obsoletas.
+struct Proposals {
+    set: ProposalSet,
+    /// La entrada de la que salieron (para dibujar las referencias a promover).
+    input: ProposalInput,
+}
+
+/// Un tramo del papel (extremos).
+pub type Tramo = ((f64, f64), (f64, f64));
+
+/// El boton de aceptar cada propuesta.
+pub const ACCEPT: &str = "Aceptar";
+
 /// Recurso de SESION del calculo de montes y valles.
 #[derive(Resource, Default)]
 pub struct MvAssignRes {
@@ -196,6 +226,12 @@ pub struct MvAssignRes {
     /// Peticion pendiente del panel.
     requested: Option<Request>,
     running: Option<Running>,
+    /// Buscando propuestas.
+    proposing: Option<Proposing>,
+    /// Las ultimas propuestas.
+    proposals: Option<Proposals>,
+    /// Propuesta que el panel pidio aceptar (la aplica `advance`, que tiene la historia).
+    accept: Option<usize>,
     next_job: u64,
     /// El ultimo resultado y la huella del documento a la que se refiere.
     pub message: Option<(u64, MvMessage)>,
@@ -214,9 +250,20 @@ impl MvAssignRes {
         self.requested = Some(Request { cap: None, mode: Recalc::IgnoreFileAssignment });
     }
 
-    /// ¿Hay un calculo en marcha (o pedido)?
-    pub fn busy(&self) -> bool {
+    /// ¿Hay un calculo de montes y valles en marcha (o pedido)?
+    pub fn calculating(&self) -> bool {
         self.running.is_some() || self.requested.is_some()
+    }
+
+    /// ¿Queda trabajo para `advance` (calculo, busqueda de propuestas o una propuesta que
+    /// aceptar)?
+    pub fn busy(&self) -> bool {
+        self.calculating() || self.proposing.is_some() || self.accept.is_some()
+    }
+
+    /// El panel pide aceptar la propuesta `index`.
+    pub fn accept(&mut self, index: usize) {
+        self.accept = Some(index);
     }
 
     /// Fase y unidades del calculo en marcha.
@@ -228,6 +275,12 @@ impl MvAssignRes {
     pub fn cancel(&mut self) {
         self.requested = None;
         self.running = None;
+        self.proposing = None;
+    }
+
+    /// Las propuestas que siguen valiendo para `doc` (atadas a su huella).
+    fn live_proposals(&self, doc: &EditorDocument) -> Option<&Proposals> {
+        self.proposals.as_ref().filter(|p| p.set.hash() == binding_hash(doc))
     }
 
     /// Recalcula el aviso «este patron no trae montes y valles» si el patron cambio (una vez por
@@ -497,30 +550,214 @@ pub fn advance(
     history: &mut History<EditorDocument>,
     mut more: impl FnMut() -> bool,
 ) -> bool {
+    let mut changed = false;
+    if let Some(index) = mv.accept.take() {
+        changed |= accept_proposal(mv, doc, history, index);
+    }
     if let Some(request) = mv.requested.take() {
         start(mv, doc, selected, request);
     }
     loop {
-        let Some(running) = mv.running.as_mut() else { return false };
-        if !more() {
-            return false;
-        }
-        match running.run.step(1) {
-            AssignStep::Running { phase, units } => {
-                running.phase = Some(phase);
-                running.units = units;
+        if let Some(running) = mv.running.as_mut() {
+            if !more() {
+                return changed;
             }
-            AssignStep::Done(report) => {
-                let Some(running) = mv.running.take() else { return false };
-                return finish(mv, doc, history, running, *report);
+            match running.run.step(1) {
+                AssignStep::Running { phase, units } => {
+                    running.phase = Some(phase);
+                    running.units = units;
+                }
+                AssignStep::Done(report) => {
+                    let Some(running) = mv.running.take() else { return changed };
+                    changed |= finish(mv, doc, history, running, *report);
+                }
             }
+        } else if let Some(proposing) = mv.proposing.as_mut() {
+            if !more() {
+                return changed;
+            }
+            match proposing.job.step(1) {
+                ProposalStatus::Running { phase, done, total } => {
+                    proposing.phase = Some(phase);
+                    proposing.done = done;
+                    proposing.total = total;
+                }
+                ProposalStatus::Done(outcome) => {
+                    let Some(p) = mv.proposing.take() else { return changed };
+                    let set = ProposalSet::new(&p.input, outcome);
+                    mv.proposals = Some(Proposals { set, input: p.input });
+                }
+            }
+        } else {
+            return changed;
         }
     }
+}
+
+/// Arranca la busqueda de propuestas del documento (sin tocarlo). Si el dibujo no se puede
+/// preparar, no hay propuestas.
+fn start_proposals(mv: &mut MvAssignRes, doc: &EditorDocument) {
+    mv.proposals = None;
+    mv.proposing = None;
+    let Ok(input) = proposal_input(doc) else { return };
+    let Ok(job) =
+        ProposalJob::new(&input.cp, &input.roles, input.lattice, ProposalParams::default())
+    else {
+        return;
+    };
+    mv.proposing = Some(Proposing { job, input, phase: None, done: 0, total: 0 });
+}
+
+/// Acepta la propuesta `index`: UNA entrada de deshacer, o ninguna con el motivo.
+fn accept_proposal(
+    mv: &mut MvAssignRes,
+    doc: &mut EditorDocument,
+    history: &mut History<EditorDocument>,
+    index: usize,
+) -> bool {
+    let Some(p) = mv.proposals.as_mut() else { return false };
+    let (text, changed) = match p.set.accept(doc, index) {
+        Ok(accepted) => (accepted_text(&accepted), history.push_if_changed(doc.clone())),
+        Err(err) => {
+            if err == AcceptError::Stale {
+                mv.proposals = None;
+            }
+            (accept_error_text(&err), false)
+        }
+    };
+    mv.message = Some((doc.validation_hash(), MvMessage::Info(text)));
+    changed
+}
+
+/// El aviso tras aceptar una propuesta.
+pub fn accepted_text(a: &Accepted) -> String {
+    let what = match a {
+        Accepted::Snap { moved } => {
+            format!(
+                "Ajuste a la rejilla aceptado: {}.",
+                plural(*moved as u32, "trazo movido", "trazos movidos")
+            )
+        }
+        Accepted::Promoted { elements } => format!(
+            "Línea gris pasada a pliegue: {}.",
+            plural(elements.len() as u32, "trazo", "trazos")
+        ),
+        Accepted::Completed { elements } => format!(
+            "Completación aceptada: {}.",
+            plural(elements.len() as u32, "tramo añadido", "tramos añadidos")
+        ),
+    };
+    format!("{what} Vuelve a calcular montes y valles (Ctrl+Z la deshace).")
+}
+
+/// Por que no se acepto una propuesta (el documento no cambio).
+pub fn accept_error_text(e: &AcceptError) -> String {
+    match e {
+        AcceptError::Stale => {
+            "El patrón cambió: las propuestas ya no valen. Vuelve a calcular.".to_string()
+        }
+        AcceptError::NoSuchProposal => "Esa propuesta ya no está.".to_string(),
+        AcceptError::RequiresSnap => {
+            "Acepta antes el ajuste a la rejilla: esta propuesta se calculó sobre él.".to_string()
+        }
+        AcceptError::Promote(err) => {
+            format!("No se pudo pasar a pliegue la línea gris ({err:?}): no se ha cambiado nada.")
+        }
+        AcceptError::LayerLocked => {
+            "Hay trazos en una capa bloqueada: no se ha cambiado nada.".to_string()
+        }
+        AcceptError::DoesNotPlanarize(m) => {
+            format!("Con esa propuesta el dibujo no forma un patrón ({m}): no se ha cambiado nada.")
+        }
+    }
+}
+
+/// La frase de una propuesta.
+pub fn proposal_text(p: &Proposal) -> String {
+    let needs = |requires_snap: bool| if requires_snap { " (tras el ajuste)" } else { "" };
+    match p {
+        Proposal::Snap { moves, kawasaki_before, kawasaki_after } => {
+            let max = moves
+                .iter()
+                .map(|m| (m.to.0 - m.from.0).hypot(m.to.1 - m.from.1))
+                .fold(0.0, f64::max);
+            format!(
+                "Ajustar {} a la rejilla (como mucho {max:.3}): vértices con ángulos que no \
+                 cierran, de {kawasaki_before} a {kawasaki_after}.",
+                plural(moves.len() as u32, "vértice", "vértices")
+            )
+        }
+        Proposal::PromoteReference { creases, requires_snap } => format!(
+            "Pasar a pliegue la línea gris ({}){}.",
+            plural(creases.len() as u32, "tramo", "tramos"),
+            needs(*requires_snap)
+        ),
+        Proposal::Completion { segments, requires_snap } => format!(
+            "Añadir {} que falta{} para cerrar los vértices impares{}.",
+            plural(segments.len() as u32, "tramo", "tramos"),
+            if segments.len() == 1 { "" } else { "n" },
+            needs(*requires_snap)
+        ),
+    }
+}
+
+/// Que paso con las completaciones, si hay algo que decir.
+fn completion_note(c: &CompletionStatus) -> Option<String> {
+    match c {
+        CompletionStatus::NotNeeded | CompletionStatus::Minimal { .. } => None,
+        CompletionStatus::NotFound { vertices } => Some(format!(
+            "No hay tramos por la rejilla que cierren {}.",
+            plural(vertices.len() as u32, "vértice", "vértices")
+        )),
+        CompletionStatus::TooExpensive { .. } => {
+            Some("La búsqueda de tramos que faltan agotó su límite.".to_string())
+        }
+        CompletionStatus::Unavailable(m) => {
+            Some(format!("No se pudieron buscar tramos que falten ({m})."))
+        }
+    }
+}
+
+/// Nombre llano de cada fase de la busqueda de propuestas.
+pub fn proposal_phase_label(p: ProposalPhase) -> &'static str {
+    match p {
+        ProposalPhase::Snap => "probando el ajuste a la rejilla",
+        ProposalPhase::Tables => "estudiando cada vértice",
+        ProposalPhase::LocalSat => "buscando qué se pliega",
+        ProposalPhase::Candidates => "buscando tramos que falten",
+        ProposalPhase::CandidateTables => "estudiando los tramos nuevos",
+        ProposalPhase::Minimize => "buscando la completación mínima",
+    }
+}
+
+/// Los tramos que se dibujan en el lienzo por las propuestas vigentes de `doc`: los añadidos de
+/// cada completación, las referencias a promover y el movimiento de cada vértice del ajuste.
+pub fn proposal_segments(mv: &MvAssignRes, doc: &EditorDocument) -> Vec<Tramo> {
+    let Some(p) = mv.live_proposals(doc) else { return Vec::new() };
+    let at = |v: usize| {
+        let q = p.input.cp.vertices[v].position;
+        (q.x, q.y)
+    };
+    let mut out = Vec::new();
+    for prop in p.set.proposals() {
+        match prop {
+            Proposal::Snap { moves, .. } => out.extend(moves.iter().map(|m| (m.from, m.to))),
+            Proposal::PromoteReference { creases, .. } => out.extend(
+                creases
+                    .iter()
+                    .filter_map(|&c| p.input.cp.creases.get(c).map(|c| (at(c.v0), at(c.v1)))),
+            ),
+            Proposal::Completion { segments, .. } => out.extend(segments.iter().copied()),
+        }
+    }
+    out
 }
 
 /// Prepara el calculo de lo pedido (o deja el aviso si el dibujo ni siquiera es un patron).
 fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], request: Request) {
     mv.running = None;
+    mv.proposing = None;
+    mv.proposals = None;
     let hash = doc.validation_hash();
     // El plan lo decide el DOCUMENTO (roles de cada trazo): con roles estructurales el calculo
     // va guiado por roles; sin ellos, el de siempre (`free`).
@@ -626,6 +863,15 @@ fn finish(
             false
         }
         verdict => {
+            // Sin solucion sobre lo dibujado: se buscan PROPUESTAS (no se aplica ninguna).
+            if matches!(
+                verdict,
+                AssignVerdict::NotFlat { .. }
+                    | AssignVerdict::LocallyUnsat { .. }
+                    | AssignVerdict::Unsatisfiable { .. }
+            ) {
+                start_proposals(mv, doc);
+            }
             mv.message = Some((running.hash, failure_message(&verdict, &running.context())));
             false
         }
@@ -725,7 +971,7 @@ pub fn mv_assign_panel(
     if keep_box.changed() {
         mv.keep_current = Some(keep);
     }
-    if mv.busy() {
+    if mv.calculating() {
         ui.horizontal(|ui| {
             ui.spinner();
             let what = match mv.progress() {
@@ -803,7 +1049,112 @@ pub fn mv_assign_panel(
     if ignore {
         mv.request_ignoring_file();
     }
+    if let Some(p) = proposals_section(ui, mv, document) {
+        focus = Some(p);
+    }
     focus
+}
+
+/// Las propuestas: buscandolas (con su fase y «Cancelar») o la lista, cada una con «Aceptar».
+/// Ninguna se aplica sola. Devuelve el sitio de la que se pulso para verla.
+fn proposals_section(
+    ui: &mut egui::Ui,
+    mv: &mut MvAssignRes,
+    document: &EditorDocument,
+) -> Option<(f64, f64)> {
+    if let Some(p) = &mv.proposing {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            let what = match p.phase {
+                Some(phase) => format!("{} ({}/{})", proposal_phase_label(phase), p.done, p.total),
+                None => "preparando…".to_string(),
+            };
+            ui.label(format!("Buscando propuestas: {what}"));
+        });
+        if ui.button("Cancelar").clicked() {
+            mv.proposing = None;
+        }
+        return None;
+    }
+    let p = mv.live_proposals(document)?;
+    let mut accept = None;
+    let mut focus = None;
+    ui.add_space(4.0);
+    ui.label("Propuestas (ninguna se aplica sola)");
+    let items = p.set.proposals();
+    if items.is_empty() {
+        ui.small("No hay propuestas para este patrón.");
+    }
+    let snap_pending = items.iter().any(|x| matches!(x, Proposal::Snap { .. }));
+    for (i, prop) in items.iter().enumerate() {
+        let requires = matches!(
+            prop,
+            Proposal::PromoteReference { requires_snap: true, .. }
+                | Proposal::Completion { requires_snap: true, .. }
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!(requires && snap_pending), egui::Button::new(ACCEPT))
+                .on_hover_text("la aplica como un solo cambio (Ctrl+Z la deshace)")
+                .on_disabled_hover_text("acepta antes el ajuste a la rejilla")
+                .clicked()
+            {
+                accept = Some(i);
+            }
+            let text = proposal_text(prop);
+            match proposal_point(prop, &p.input) {
+                Some(point) => {
+                    if ui.link(text).on_hover_text("verla en el patrón").clicked() {
+                        focus = Some(point);
+                    }
+                }
+                None => {
+                    ui.label(text);
+                }
+            }
+        });
+    }
+    if let Some(note) = completion_note(p.set.completion()) {
+        ui.small(note);
+    }
+    if let Some(i) = accept {
+        mv.accept(i);
+    }
+    focus
+}
+
+/// Un punto del papel donde ver la propuesta.
+fn proposal_point(p: &Proposal, input: &ProposalInput) -> Option<(f64, f64)> {
+    let mid = |a: (f64, f64), b: (f64, f64)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    match p {
+        Proposal::Snap { moves, .. } => moves.first().map(|m| m.to),
+        Proposal::PromoteReference { creases, .. } => creases.first().and_then(|&c| {
+            let c = input.cp.creases.get(c)?;
+            let (a, b) = (input.cp.vertices[c.v0].position, input.cp.vertices[c.v1].position);
+            Some(mid((a.x, a.y), (b.x, b.y)))
+        }),
+        Proposal::Completion { segments, .. } => segments.first().map(|&(a, b)| mid(a, b)),
+    }
+}
+
+/// Sistema: dibuja en el lienzo 2D las propuestas vigentes (en violeta: no son del dibujo).
+pub fn draw_mv_proposals_2d(
+    mode: Res<EditorModeRes>,
+    document: Res<EditorDocumentRes>,
+    mv: Res<MvAssignRes>,
+    mut gizmos: Gizmos,
+) {
+    if !mode.0 || mv.proposals.is_none() {
+        return;
+    }
+    let color = Color::srgb(0.62, 0.35, 0.95);
+    for (a, b) in proposal_segments(&mv, &document.0) {
+        gizmos.line(
+            crate::editor::paper_point_to_render(a),
+            crate::editor::paper_point_to_render(b),
+            color,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1353,6 +1704,138 @@ mod tests {
         }
         start(&mut mv, &libre, &[], Request::default());
         assert!(mv.running.as_ref().unwrap().fallback.is_some(), "sin MvReal, el de siempre");
+    }
+
+    /// Plisado `n × n` (cada arista de celda un trazo libre, `Free`) sin los tramos de
+    /// `quitar` (el de `editor-core/tests/proposals_test.rs`).
+    fn plisado(n: u32, quitar: &[Tramo]) -> EditorDocument {
+        use editor_core::document::{FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let cerca =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-9 && (a.1 - b.1).abs() < 1e-9;
+        let mut doc = EditorDocument::new(f64::from(n), n).unwrap();
+        let libre =
+            StrokeInfo { role: CreaseRole::Free, fold: FoldState::Assigned, computed: false };
+        for k in 1..n {
+            let k = f64::from(k);
+            for j in 0..n {
+                let (j0, j1) = (f64::from(j), f64::from(j) + 1.0);
+                for (a, b) in [((k, j0), (k, j1)), ((j0, k), (j1, k))] {
+                    if quitar
+                        .iter()
+                        .any(|&(p, q)| (cerca(p, a) && cerca(q, b)) || (cerca(p, b) && cerca(q, a)))
+                    {
+                        continue;
+                    }
+                    let id = doc.add_crease(a, b, SegmentAssignment::Valley).unwrap().unwrap();
+                    doc.set_stroke_info(id, libre).unwrap();
+                }
+            }
+        }
+        doc
+    }
+
+    /// 10.4 — GARANTIZA (spec «aceptar una a una con deshacer» y regla de oro): un cálculo sin
+    /// solución busca PROPUESTAS (a rebanadas, como el cálculo) sin tocar el documento; el
+    /// panel las enseña con su «Aceptar»; aceptar una es UNA entrada de deshacer (lo añadido,
+    /// marcado «calculado»), la otra sigue visible y aceptable, y Ctrl+Z vuelve a lo previo.
+    #[test]
+    fn aceptar_propuesta_una_entrada_de_historia() {
+        use editor_core::document::{FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let huecos = [((1.0, 1.0), (1.0, 2.0)), ((3.0, 3.0), (4.0, 3.0))];
+        let mut doc = plisado(5, &huecos);
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!((doc == antes, history.len()), (true, 1), "buscar propuestas no toca nada");
+        let t = painted(&mut mv, &doc, &[]);
+        let propuestas: Vec<&String> =
+            t.iter().filter(|x| x.starts_with("Añadir 1 tramo")).collect();
+        assert_eq!(propuestas.len(), 2, "{t:?}");
+        assert_eq!(t.iter().filter(|x| *x == ACCEPT).count(), 2, "{t:?}");
+        assert_eq!(proposal_segments(&mv, &doc).len(), 2, "se dibujan en el lienzo");
+
+        // Aceptar la primera: UNA entrada; la otra sigue ahí y se puede aceptar.
+        pulsa(&mut mv, &doc, &[], ACCEPT);
+        assert!(run_all(&mut mv, &mut doc, &mut history), "{:?}", mv.message);
+        assert_eq!(history.len(), 2, "UNA entrada por propuesta");
+        let nuevos: Vec<_> = doc.elements().iter().filter(|e| e.info.computed).collect();
+        assert_eq!(nuevos.len(), 1);
+        assert_eq!(
+            nuevos[0].info,
+            StrokeInfo {
+                role: CreaseRole::Completion,
+                fold: FoldState::Unassigned,
+                computed: true
+            }
+        );
+        let t = painted(&mut mv, &doc, &[]);
+        assert_eq!(t.iter().filter(|x| *x == ACCEPT).count(), 1, "la otra sigue: {t:?}");
+        let una = doc.clone();
+        pulsa(&mut mv, &doc, &[], ACCEPT);
+        assert!(run_all(&mut mv, &mut doc, &mut history), "{:?}", mv.message);
+        assert_eq!(history.len(), 3);
+        assert!(!painted(&mut mv, &doc, &[]).iter().any(|x| x == ACCEPT));
+        assert_eq!(history.undo(), Some(&una), "un Ctrl+Z deshace UNA propuesta");
+        assert_eq!(history.undo(), Some(&antes));
+
+        // Otra edición deja el conjunto obsoleto: se descarta y no se aplica nada.
+        let mut doc = antes.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        run_all(&mut mv, &mut doc, &mut history);
+        doc.add_crease((0.0, 0.5), (0.5, 0.5), SegmentAssignment::Valley).unwrap();
+        let editado = doc.clone();
+        assert!(!painted(&mut mv, &doc, &[]).iter().any(|x| x == ACCEPT), "obsoletas: fuera");
+        mv.accept = Some(0);
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!((doc == editado, history.len()), (true, 1));
+    }
+
+    /// 10.4/10.6 — GARANTIZA: la búsqueda de propuestas va a REBANADAS como el cálculo: entre
+    /// fotogramas queda pendiente (el sistema sigue teniendo trabajo) y el sistema real la lleva
+    /// hasta el final sin tocar el documento.
+    #[test]
+    fn las_propuestas_se_buscan_a_rebanadas() {
+        use bevy::ecs::system::RunSystemOnce;
+        let doc = plisado(5, &[((1.0, 1.0), (1.0, 2.0))]);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        let (mut work, mut history) = (doc.clone(), History::new(doc.clone(), 50));
+        let mut llamadas = 0;
+        while mv.calculating() {
+            let mut n = 0;
+            advance(&mut mv, &mut work, &[], &mut history, || {
+                n += 1;
+                n <= 1
+            });
+            llamadas += 1;
+            assert!(llamadas < 100_000);
+        }
+        assert!(mv.proposing.is_some(), "la búsqueda sigue en el siguiente fotograma");
+        assert!(mv.busy(), "el sistema la sigue avanzando");
+        let mut world = World::new();
+        world.insert_resource(EditorDocumentRes(work));
+        world.insert_resource(EditorHistoryRes(history));
+        world.insert_resource(EditorSelectionRes::default());
+        world.insert_resource(EditorFeedbackRes::default());
+        world.insert_resource(EditorModeRes(true));
+        world.insert_resource(mv);
+        for _ in 0..10_000 {
+            world.run_system_once(drive_mv_assign).unwrap();
+            if !world.resource::<MvAssignRes>().busy() {
+                break;
+            }
+        }
+        let mv = world.resource::<MvAssignRes>();
+        assert!(!mv.busy());
+        assert_eq!(world.resource::<EditorDocumentRes>().0, doc, "no toca el documento");
+        let vivas = mv.live_proposals(&doc).map(|p| p.set.proposals().len());
+        assert_eq!(vivas, Some(1), "la completación del hueco");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
