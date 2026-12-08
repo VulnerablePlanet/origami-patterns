@@ -191,6 +191,8 @@ struct Running {
     pinned_file: bool,
     /// El tope de busqueda con que se calcula (para el progreso).
     cap: u64,
+    /// Referencias grises sin promover: fuera del calculo (el informe las menciona).
+    pending: usize,
 }
 
 impl Running {
@@ -327,6 +329,21 @@ fn selection_roles(doc: &EditorDocument, ids: &[ElementId]) -> Option<String> {
     }
     let computed = if first.computed { ", calculado" } else { "" };
     Some(format!("Selección: {}, {}{computed}", role_label(first.role), fold_label(first.fold)))
+}
+
+/// La referencia gris cuya promocion no se ha aceptado: no entra en el calculo.
+pub const PENDING_ONE: &str =
+    "1 referencia gris sin pasar a pliegue: no entra en el cálculo hasta que aceptes su propuesta.";
+
+/// La nota de las referencias grises pendientes de promover (`None` si no hay).
+pub fn pending_note(n: usize) -> Option<String> {
+    match n {
+        0 => None,
+        1 => Some(PENDING_ONE.to_string()),
+        n => Some(format!(
+            "{n} referencias grises sin pasar a pliegue: no entran en el cálculo hasta que              aceptes su propuesta."
+        )),
+    }
 }
 
 /// Un tramo del papel (extremos).
@@ -979,6 +996,7 @@ fn start(mv: &mut MvAssignRes, doc: &EditorDocument, selected: &[ElementId], req
         structural,
         pinned_file,
         cap: request.cap.unwrap_or(engine::mv_assign::DEFAULT_ASSIGN_WORK_CAP),
+        pending: plan.pending_references.len(),
     });
 }
 
@@ -1005,7 +1023,11 @@ fn finish(
         AssignVerdict::Assigned(a) => {
             let applied = apply_assignment(doc, &running.cp, &a.assignment);
             let changed = history.push_if_changed(doc.clone());
-            let text = applied_text(&a, &applied, running.note.as_deref());
+            let mut text = applied_text(&a, &applied, running.note.as_deref());
+            if let Some(note) = pending_note(running.pending) {
+                text.push(' ');
+                text.push_str(&note);
+            }
             mv.message = Some((doc.validation_hash(), MvMessage::Applied(text)));
             changed
         }
@@ -1031,7 +1053,14 @@ fn finish(
             ) {
                 start_proposals(mv, doc);
             }
-            mv.message = Some((running.hash, failure_message(&verdict, &running.context())));
+            let mut message = failure_message(&verdict, &running.context());
+            if let (MvMessage::Failed { summary, .. }, Some(note)) =
+                (&mut message, pending_note(running.pending))
+            {
+                summary.push(' ');
+                summary.push_str(&note);
+            }
+            mv.message = Some((running.hash, message));
             false
         }
     }
@@ -2210,6 +2239,55 @@ mod tests {
             panic!()
         };
         assert!(summary.contains("Puedes insistir"), "{summary}");
+    }
+
+    /// 10.1 — GARANTIZA (spec «referencia sin aceptar»): una referencia gris cuya promoción
+    /// NO se ha aceptado no participa (ni se pliega ni cambia) y el informe la menciona como
+    /// propuesta pendiente, tanto si hay asignación como si no.
+    #[test]
+    fn la_referencia_sin_aceptar_no_participa_y_se_menciona() {
+        use editor_core::document::{FoldState, StrokeInfo};
+        use engine::assignment::role::CreaseRole;
+        let gris_en = |doc: &mut EditorDocument, a, b| {
+            let id = doc.add_reference(a, b).unwrap().unwrap();
+            let info = StrokeInfo {
+                role: CreaseRole::Reference,
+                fold: FoldState::Unassigned,
+                computed: false,
+            };
+            doc.set_reference_info(id, info).unwrap();
+            id
+        };
+        let (mut doc, _) = papel_con_bisagra();
+        let gris = gris_en(&mut doc, (1.0, 1.0), (2.0, 0.0));
+        let antes = *doc.element(gris).unwrap();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes::default();
+        mv.request(false);
+        assert!(run_all(&mut mv, &mut doc, &mut history), "{:?}", mv.message);
+        assert_eq!(*doc.element(gris).unwrap(), antes, "la gris no se toca");
+        let Some((_, MvMessage::Applied(text))) = &mv.message else { panic!("{:?}", mv.message) };
+        assert!(text.contains(PENDING_ONE), "{text}");
+
+        let mut doc = tira_con_bisagra(CreaseRole::MvReal);
+        gris_en(&mut doc, (0.5, 0.0), (0.5, 1.0));
+        gris_en(&mut doc, (8.5, 0.0), (8.5, 1.0));
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes::default();
+        mv.request(false);
+        assert!(!run_all(&mut mv, &mut doc, &mut history));
+        let Some((_, MvMessage::Failed { summary, .. })) = &mv.message else {
+            panic!("{:?}", mv.message)
+        };
+        assert!(summary.contains("2 referencias grises sin pasar a pliegue"), "{summary}");
+        // Sin grises pendientes, nada que decir.
+        let (mut doc, _) = papel_con_bisagra();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes::default();
+        mv.request(false);
+        run_all(&mut mv, &mut doc, &mut history);
+        let Some((_, MvMessage::Applied(text))) = &mv.message else { panic!() };
+        assert!(!text.contains("sin pasar a pliegue"), "{text}");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
