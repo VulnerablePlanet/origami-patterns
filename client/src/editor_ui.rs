@@ -1021,7 +1021,7 @@ pub fn editor_draw_input(
                         // habías pedido cortar y el papel seguía entero.
                         Err(editor_core::paper_cut::CutError::NotBorderToBorder) => {
                             feedback.0 = BuildFeedback::Rejected(
-                                "Corte invalido: solo se corta de BORDE A BORDE.                                  Arrastra cruzando el papel de un lado al otro."
+                                "Corte invalido: solo se corta de BORDE A BORDE. Arrastra cruzando el papel de un lado al otro."
                                     .to_string(),
                             );
                             return;
@@ -2316,16 +2316,16 @@ fn flat_fold_message(kind: &engine::flat_fold::FlatFoldViolationKind) -> String 
             "Este vértice tiene {degree} pliegues: para plegar plano hacen falta un número PAR"
         ),
         K::Kawasaki { residual } => format!(
-            "Kawasaki: los ángulos alternos no se compensan (sobran {}°).              Ninguna asignación M/V lo arregla — hay que mover la geometría",
+            "Kawasaki: los ángulos alternos no se compensan (sobran {}°). Ninguna asignación M/V lo arregla — hay que mover la geometría",
             deg(residual)
         ),
         K::BigLittleBig { little, shared, .. } => format!(
-            "Big-Little-Big: el sector más pequeño ({}°) está delimitado por dos pliegues              {:?} iguales; uno de los dos debe cambiar",
+            "Big-Little-Big: el sector más pequeño ({}°) está delimitado por dos pliegues {:?} iguales; uno de los dos debe cambiar",
             deg(little),
             shared
         ),
         K::GeneralizedBigLittleBig { run_len, equal_sector, mountains, valleys, .. } => format!(
-            "Big-Little-Big generalizado: {run_len} sectores iguales de {}° rodeados por              otros mayores, con {mountains}M/{valleys}V en sus pliegues (la diferencia              no puede pasar de 1)",
+            "Big-Little-Big generalizado: {run_len} sectores iguales de {}° rodeados por otros mayores, con {mountains}M/{valleys}V en sus pliegues (la diferencia no puede pasar de 1)",
             deg(equal_sector)
         ),
         K::CrimpStuck { creases, sectors } => {
@@ -2337,7 +2337,7 @@ fn flat_fold_message(kind: &engine::flat_fold::FlatFoldViolationKind) -> String 
                 _ => String::new(),
             };
             format!(
-                "Con esta asignación M/V el vértice NO pliega plano: {} pliegues{}.                  Prueba a cambiar la montaña/valle de alguno con la tecla C",
+                "Con esta asignación M/V el vértice NO pliega plano: {} pliegues{}. Prueba a cambiar la montaña/valle de alguno con la tecla C",
                 creases.len(),
                 shape
             )

@@ -829,7 +829,7 @@ fn paper_panel(
         if ui
             .button(FLIP_H_ICON)
             .on_hover_text(
-                "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+                "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
             .clicked()
         {
@@ -839,7 +839,7 @@ fn paper_panel(
         if ui
             .button(FLIP_V_ICON)
             .on_hover_text(
-                "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+                "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
             .clicked()
         {
@@ -1130,7 +1130,7 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
 fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
     ui.label("Arbol (muñeco de palos)");
     ui.weak(
-        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo:          seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
+        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo: seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
     );
     ui.add_space(4.0);
 
@@ -1171,13 +1171,13 @@ fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
     // pregunta y hoy la respuesta es «casi nunca». Callarlo seria vender humo.
     ui.colored_label(
         egui::Color32::from_rgb(230, 170, 60),
-        "El diseño automatico esta INCOMPLETO: hoy solo convierte          la estrella de 4 puntas. Los demas arboles fallan con motivo.",
+        "El diseño automatico esta INCOMPLETO: hoy solo convierte la estrella de 4 puntas. Los demas arboles fallan con motivo.",
     );
     ui.add_space(4.0);
     let generate = ui
         .add_enabled(status.is_ready(), egui::Button::new("Generar patron"))
         .on_hover_text(
-            "Empaqueta las puntas en el papel y rellena con la molecula universal.              La escala que encuentra es una COTA INFERIOR del optimo: el              empaquetado optimo es NP-duro.",
+            "Empaqueta las puntas en el papel y rellena con la molecula universal. La escala que encuentra es una COTA INFERIOR del optimo: el empaquetado optimo es NP-duro.",
         )
         .clicked();
 

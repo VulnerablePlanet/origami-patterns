@@ -306,7 +306,7 @@ fn fold_bar(
         if physics_active {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut diagnosis.enabled, "Diagnóstico de pliegues").on_hover_text(
-                    "pinta cada pliegue segun lo que hace frente a lo que pide el mando:                      verde alcanza, ambar se queda corto, morado se dobla al reves",
+                    "pinta cada pliegue segun lo que hace frente a lo que pide el mando: verde alcanza, ambar se queda corto, morado se dobla al reves",
                 );
                 if diagnosis.enabled {
                     if let Some(ds) = crate::fold_diagnosis::current_diagnoses(&bar.physics) {
