@@ -16,6 +16,7 @@
 //!   las cierra todas sin guardar;
 //! - ningun fallo toca la version instalada.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -557,11 +558,29 @@ fn spawn_job(
     let phase = Arc::new(Mutex::new(start));
     let (tools, disk) = (Arc::clone(tools), Arc::clone(disk));
     let (its_cancel, its_phase) = (Arc::clone(&cancel), Arc::clone(&phase));
+    // Se lee AQUI, en el hilo que lanza: es el del test, y el hilo nuevo no hereda su valor.
+    #[cfg(test)]
+    let retention = tests::RETENCION_AL_ACABAR.with(Cell::get);
     std::thread::Builder::new().name("update-install".to_string()).spawn(move || {
         let set_phase = |now| *lock(&its_phase) = now;
         // Si ya nadie escucha, el resultado se suelta aqui mismo (y con el, su archivo).
-        let deliver = |outcome| drop(tx.send(outcome));
+        //
+        // El extremo del canal se suelta AQUI, dentro de `deliver` y por tanto con el candado del
+        // disco tomado, no al acabar el hilo. `std` libera lo que quedo en el canal en quien suelte
+        // el ULTIMO de los dos extremos: si el hilo soltara el suyo despues del candado, `cancel`
+        // (que suelta el otro) podia volver con el plan aun vivo y que se borrase luego desde el
+        // hilo, SIN candado, pisando lo que escribiera un intento nuevo con el mismo nombre.
+        let tx = Cell::new(Some(tx));
+        let deliver = |outcome| {
+            if let Some(tx) = tx.take() {
+                drop(tx.send(outcome));
+            }
+        };
         run_job(&job, held, &tools, &set_phase, &its_cancel, &disk, &deliver);
+        #[cfg(test)]
+        if let Some(retention) = retention {
+            std::thread::sleep(retention);
+        }
     })?;
     Ok(Running { rx: Mutex::new(rx), cancel, phase, shown: start })
 }
