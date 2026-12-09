@@ -1394,3 +1394,37 @@ Tiempo total con el tope de 100 000 conflictos (`TooExpensive`): Bookman 5,9 s n
 - Node/V8 no es Chrome: el worker del navegador tiene su propio planificador; la razón podría variar unos puntos, no un orden de magnitud.
 - Medido con `--profile ci` (con `debug-assertions`); el build web real de Trunk puede ir algo más rápido.
 - 3 repeticiones por caso: la dispersión no se ha medido; diferencias de menos de ~10 % no son significativas.
+
+## Arreglos tras la prueba manual web
+
+Fecha 2026-12-08. El usuario importó el PDF del dragón de Lang en la web (el código es el mismo que el escritorio) y siguió el flujo bueno: «Calcular montes y valles» → NotFlat + propuestas → aceptarlas → recalcular → «Asignados 265 pliegues: 128 montes, 137 valles» → 3D. Se confundió por cuatro cosas, arregladas en la tarea 10.8 (commits `0b37374` y `22f3e0f`, rama `feat/asignacion-automatica-y-reparacion`). La 10.6 sigue abierta.
+
+### TDD Cycle Evidence
+
+| Arreglo | RED | GREEN | REFACTOR |
+|---|---|---|---|
+| 10.8c huecos de espacios | `text_guards::ningun_texto_…` falla listando 15 literales (+ falsos positivos de relleno final, afinados antes del RED real) | corregidos los 15 literales | `is_multiple_of` (clippy) |
+| 10.8a calcular tras la última | `al_aceptar_la_ultima_…` y `aceptar_propuesta_una_entrada_de_historia` (4 entradas) fallan | `accept_proposal` pide `request(false)` si no quedan propuestas | mensaje en `accepted_text(a, remaining)` |
+| 10.8d gris promovida | `una_gris_promovida_deja_de_contarse_…` falla («1 referencia gris») | `role_summary` separa `Reference` de referencia y de pliegue promovido | — |
+| 10.8b 3D sin M/V | RED de compilación/borde: el test se escribió junto a `pattern_error_ui`; su RED se probó por mutación M3 | `pattern_error_ui` + `doc_looks_unassigned` | `concat!` para los textos |
+
+### Mutantes (los 7 cazados; el fuente se restauró tras cada uno)
+
+| Mutante | Tests que caen |
+|---|---|
+| M1 no recalcula al aceptar la última | `al_aceptar_la_ultima_…`, `aceptar_propuesta_una_entrada_de_historia` |
+| M1b recalcula con propuestas pendientes | `al_aceptar_la_ultima_…` |
+| M2 la gris promovida cuenta como referencia gris | `una_gris_promovida_…` |
+| M3 el panel 3D lista errores sin montes y valles | `sin_montes_y_valles_el_panel_lo_dice_…` |
+| M4 la detección siempre falsa | `el_aviso_de_sin_montes_y_valles_sale_de_la_deteccion_…` |
+| M5 hueco de espacios en `pending_note` | `los_textos_del_panel_no_llevan_huecos…`, `text_guards::…` |
+| M6 el mensaje no distingue cuántas quedan | `al_aceptar_la_ultima_…` |
+
+### Decisiones y hallazgos
+- Deshacer tras el cálculo automático: el cálculo es OTRA entrada de la historia (no se fusiona con la aceptación). Ctrl+Z quita solo la asignación y deja el documento tal como estaba tras aceptar la última propuesta (estado limpio: sin propuestas vivas, atadas a la huella vieja); otro Ctrl+Z deshace la propuesta. Fusionar ambas habría ocultado qué se aceptó y qué se calculó.
+- Una propuesta que no se acepta (patrón cambiado, capa bloqueada) no dispara el cálculo.
+- 3D sin montes y valles: se muestra solo el mensaje guía (no los errores impares/Kawasaki), porque con otra asignación pueden cambiar; la detección es la del panel 2D (`looks_unassigned`), calculada también desde la vista 3D.
+- Causa de la cuenta «2 referencias grises» obsoleta: `promote_reference` deja el pliegue con `CreaseRole::Reference` (para que el motor lo trate como referencia promovida) y `role_summary` contaba por rol, no por tipo de elemento. No era una caché ni el informe de import.
+- `cargo fmt` reúne las continuaciones `\` de literales nuevos y reintroduce los huecos (probablemente el origen del defecto en el código antiguo): en código nuevo se usa `concat!`.
+- Los 15 literales eran del cliente entero, no solo del panel; la ayuda (`ui_panel.rs`), los `println!` de medición y `packaging_guards` alinean columnas a propósito y están fuera de la guardia.
+
