@@ -287,27 +287,31 @@ pub fn role_overlay(mv: &MvAssignRes, doc: &EditorDocument) -> Vec<(Tramo, Color
 /// «Roles: 2 contornos · 1 cresta …» (`None` si el patron no tiene roles que contar: todo es
 /// monte/valle del archivo).
 fn role_summary(doc: &EditorDocument) -> Option<String> {
-    const NAMES: [(&str, &str); 6] = [
+    const NAMES: [(&str, &str); 7] = [
         ("contorno", "contornos"),
         ("cresta", "crestas"),
         ("bisagra", "bisagras"),
         ("referencia gris", "referencias grises"),
         ("completación", "completaciones"),
         ("trazo libre", "trazos libres"),
+        ("línea gris pasada a pliegue", "líneas grises pasadas a pliegue"),
     ];
-    let slot = |role: CreaseRole| match role {
+    // La referencia gris es una REFERENCIA (no pliega); al aceptar su promocion pasa a ser un
+    // pliegue que conserva el rol `Reference` (de donde salio): ya no es «una referencia gris».
+    let slot = |kind: &ElementKind, role: CreaseRole| match role {
         CreaseRole::Contour { .. } => Some(0),
         CreaseRole::Ridge => Some(1),
         CreaseRole::Hinge => Some(2),
-        CreaseRole::Reference => Some(3),
+        CreaseRole::Reference if matches!(kind, ElementKind::Reference { .. }) => Some(3),
+        CreaseRole::Reference => Some(6),
         CreaseRole::Completion => Some(4),
         CreaseRole::Free => Some(5),
         CreaseRole::MvReal | CreaseRole::Border => None,
     };
-    let mut counts = [0u32; 6];
+    let mut counts = [0u32; 7];
     for e in doc.elements() {
         if matches!(e.kind, ElementKind::Crease { .. } | ElementKind::Reference { .. }) {
-            if let Some(k) = slot(e.info.role) {
+            if let Some(k) = slot(&e.kind, e.info.role) {
                 counts[k] += 1;
             }
         }
@@ -343,7 +347,7 @@ pub fn pending_note(n: usize) -> Option<String> {
         0 => None,
         1 => Some(PENDING_ONE.to_string()),
         n => Some(format!(
-            "{n} referencias grises sin pasar a pliegue: no entran en el cálculo hasta que              aceptes su propuesta."
+            "{n} referencias grises sin pasar a pliegue: no entran en el cálculo hasta que aceptes su propuesta."
         )),
     }
 }
@@ -452,6 +456,14 @@ impl MvAssignRes {
         }
         let unassigned = doc.to_crease_pattern().is_ok_and(|cp| looks_unassigned(&cp));
         self.hint = Some((hash, unassigned));
+    }
+
+    /// ¿El patron de `doc` parece no traer montes y valles? Con la MISMA deteccion del panel 2D
+    /// (recalcula el aviso si el patron cambio), asi que sirve en cualquier vista: el panel
+    /// «Plegado» del 3D la usa para no listar como errores lo que es solo «falta asignar».
+    pub fn doc_looks_unassigned(&mut self, doc: &EditorDocument) -> bool {
+        self.refresh_hint(doc);
+        self.looks_unassigned(doc.validation_hash()) == Some(true)
     }
 
     /// ¿Parece que el patron de huella `hash` no trae montes y valles? (`None` si aun no se sabe.)
@@ -803,7 +815,10 @@ fn start_proposals(mv: &mut MvAssignRes, doc: &EditorDocument) {
     mv.proposing = Some(Proposing { job, input, phase: None, done: 0, total: 0 });
 }
 
-/// Acepta la propuesta `index`: UNA entrada de deshacer, o ninguna con el motivo.
+/// Acepta la propuesta `index`: UNA entrada de deshacer, o ninguna con el motivo. Al aceptar la
+/// ULTIMA pendiente arranca SOLA el calculo de montes y valles (el mismo camino que el boton, con
+/// sus opciones): el calculo es otra entrada de deshacer, asi que Ctrl+Z lo quita y deja el
+/// documento tal como estaba tras aceptar (nunca a medias).
 fn accept_proposal(
     mv: &mut MvAssignRes,
     doc: &mut EditorDocument,
@@ -811,8 +826,14 @@ fn accept_proposal(
     index: usize,
 ) -> bool {
     let Some(p) = mv.proposals.as_mut() else { return false };
+    let mut recalculate = false;
     let (text, changed) = match p.set.accept(doc, index) {
-        Ok(accepted) => (accepted_text(&accepted), history.push_if_changed(doc.clone())),
+        Ok(accepted) => {
+            let remaining = p.set.proposals().len();
+            let changed = history.push_if_changed(doc.clone());
+            recalculate = changed && remaining == 0;
+            (accepted_text(&accepted, remaining), changed)
+        }
         Err(err) => {
             if err == AcceptError::Stale {
                 mv.proposals = None;
@@ -821,11 +842,15 @@ fn accept_proposal(
         }
     };
     mv.message = Some((doc.validation_hash(), MvMessage::Info(text)));
+    if recalculate {
+        mv.request(false);
+    }
     changed
 }
 
-/// El aviso tras aceptar una propuesta.
-pub fn accepted_text(a: &Accepted) -> String {
+/// El aviso tras aceptar una propuesta: si quedan `remaining`, dice cuando se calcularan los
+/// montes y valles; si era la ultima, que ya se estan calculando.
+pub fn accepted_text(a: &Accepted, remaining: usize) -> String {
     let what = match a {
         Accepted::Snap { moved } => {
             format!(
@@ -842,7 +867,19 @@ pub fn accepted_text(a: &Accepted) -> String {
             plural(elements.len() as u32, "tramo añadido", "tramos añadidos")
         ),
     };
-    format!("{what} Vuelve a calcular montes y valles (Ctrl+Z la deshace).")
+    if remaining == 0 {
+        format!("{what} Calculando montes y valles… (Ctrl+Z la deshace).")
+    } else {
+        format!(
+            concat!(
+                "{} Quedan {}: los montes y valles se calcularán solos al aceptar la última ",
+                "(o pulsa «{}»). Ctrl+Z la deshace."
+            ),
+            what,
+            plural(remaining as u32, "propuesta", "propuestas"),
+            CALCULATE
+        )
+    }
 }
 
 /// Por que no se acepto una propuesta (el documento no cambio).
@@ -1237,7 +1274,7 @@ pub fn mv_assign_panel(
                 && ui
                     .button(INSIST)
                     .on_hover_text(format!(
-                        "repite el cálculo con un límite de búsqueda de {DEEP_WORK_CAP} (tardará                          más; puedes cancelarlo)"
+                        "repite el cálculo con un límite de búsqueda de {DEEP_WORK_CAP} (tardará más; puedes cancelarlo)"
                     ))
                     .clicked()
             {
@@ -2121,9 +2158,11 @@ mod tests {
         let una = doc.clone();
         pulsa(&mut mv, &doc, &[], ACCEPT);
         assert!(run_all(&mut mv, &mut doc, &mut history), "{:?}", mv.message);
-        assert_eq!(history.len(), 3);
+        // Al aceptar la ULTIMA se calculan los montes y valles solos: otra entrada (10.8a).
+        assert_eq!(history.len(), 4, "la ultima propuesta + el calculo automatico");
         assert!(!painted(&mut mv, &doc, &[]).iter().any(|x| x == ACCEPT));
-        assert_eq!(history.undo(), Some(&una), "un Ctrl+Z deshace UNA propuesta");
+        history.undo().expect("deshace el calculo automatico");
+        assert_eq!(history.undo(), Some(&una), "otro Ctrl+Z deshace UNA propuesta");
         assert_eq!(history.undo(), Some(&antes));
 
         // Otra edición deja el conjunto obsoleto: se descarta y no se aplica nada.
@@ -2400,6 +2439,147 @@ mod tests {
         run_all(&mut mv, &mut doc, &mut history);
         let Some((_, MvMessage::Applied(text))) = &mv.message else { panic!() };
         assert!(!text.contains("sin pasar a pliegue"), "{text}");
+    }
+
+    /// 10.8a — GARANTIZA (prueba manual web, 2026-12-08): al aceptar la ULTIMA propuesta pendiente
+    /// el calculo de montes y valles arranca SOLO (el mismo camino que el boton: a rebanadas,
+    /// cancelable, con «Conservar la asignacion actual»); mientras queden propuestas NO, y el aviso
+    /// dice que se calculara al aceptar la ultima o con el boton. El calculo es OTRA entrada de
+    /// deshacer: Ctrl+Z lo quita y deja el documento tal y como estaba tras aceptar, sin estado a
+    /// medias; otro Ctrl+Z deshace la propuesta.
+    #[test]
+    fn al_aceptar_la_ultima_propuesta_se_calculan_los_montes_y_valles_solos() {
+        let huecos = [((1.0, 1.0), (1.0, 2.0)), ((3.0, 3.0), (4.0, 3.0))];
+        let mut doc = plisado(5, &huecos);
+        let antes = doc.clone();
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        run_all(&mut mv, &mut doc, &mut history);
+
+        // La primera: quedan propuestas, no se calcula nada.
+        mv.accept(0);
+        assert!(run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!(history.len(), 2, "queda una propuesta: no se calcula");
+        let Some((_, MvMessage::Info(texto))) = &mv.message else { panic!("{:?}", mv.message) };
+        assert!(texto.contains("Quedan 1 propuesta"), "{texto}");
+        assert!(texto.contains("al aceptar la última"), "{texto}");
+        assert!(texto.contains(CALCULATE), "{texto}");
+        let tras_una = doc.clone();
+
+        // La ultima: el calculo queda PEDIDO en el mismo paso y avanza por rebanadas.
+        mv.accept(0);
+        advance(&mut mv, &mut doc, &[], &mut history, || false);
+        assert!(mv.calculating(), "se calcula solo al aceptar la última");
+        let tras_dos = doc.clone();
+        assert_eq!(history.len(), 3);
+        assert!(run_all(&mut mv, &mut doc, &mut history));
+        assert_eq!(history.len(), 4, "el calculo es otra entrada de deshacer");
+        let Some((_, MvMessage::Applied(texto))) = &mv.message else { panic!("{:?}", mv.message) };
+        assert!(texto.starts_with("Asignados "), "{texto}");
+        assert_ne!(doc, tras_dos, "ya hay montes y valles asignados");
+
+        // Ctrl+Z: sin estado a medias.
+        assert_eq!(history.undo(), Some(&tras_dos), "quita SOLO el calculo");
+        assert_eq!(history.undo(), Some(&tras_una));
+        assert_eq!(history.undo(), Some(&antes));
+    }
+
+    /// 10.8a — GARANTIZA: una propuesta que NO se acepta (patron cambiado) no dispara el calculo.
+    #[test]
+    fn una_propuesta_rechazada_no_dispara_el_calculo() {
+        let mut doc = plisado(5, &[((1.0, 1.0), (1.0, 2.0))]);
+        let mut history = History::new(doc.clone(), 50);
+        let mut mv = MvAssignRes { keep_current: Some(false), ..Default::default() };
+        mv.request(false);
+        run_all(&mut mv, &mut doc, &mut history);
+        doc.add_crease((0.0, 0.5), (0.5, 0.5), SegmentAssignment::Valley).unwrap();
+        mv.accept(0);
+        advance(&mut mv, &mut doc, &[], &mut history, || false);
+        assert!(!mv.calculating(), "una propuesta obsoleta no calcula");
+    }
+
+    /// 10.8b — GARANTIZA: el aviso de «sin montes y valles» se decide con la deteccion del panel
+    /// 2D (la misma), tambien fuera del editor, y un patron con M/V no lo dispara.
+    #[test]
+    fn el_aviso_de_sin_montes_y_valles_sale_de_la_deteccion_del_panel_2d() {
+        // Una rejilla 10x10 toda de valles: 81 vertices de grado 4 y ninguno cumple Maekawa.
+        let sin = plisado(10, &[]);
+        let mut mv = MvAssignRes::default();
+        assert_eq!(mv.looks_unassigned(sin.validation_hash()), None, "aun no se sabe");
+        assert!(mv.doc_looks_unassigned(&sin));
+        assert_eq!(mv.looks_unassigned(sin.validation_hash()), Some(true));
+        let con = generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        assert!(!MvAssignRes::default().doc_looks_unassigned(&con));
+    }
+
+    /// 10.8c — GARANTIZA (prueba manual web): ningun texto del panel lleva un hueco de espacios
+    /// (un salto de linea mal cortado dentro de la frase).
+    #[test]
+    fn los_textos_del_panel_no_llevan_huecos_de_espacios() {
+        let hueco = |t: &str| assert!(!t.contains("  "), "hueco de espacios en «{t}»");
+        for n in [1, 2, 7] {
+            hueco(&pending_note(n).unwrap());
+        }
+        hueco(PENDING_ONE);
+        let a = AssignedMv {
+            assignment: vec![],
+            free: 2,
+            pinned: 1,
+            mountains: 1,
+            valleys: 1,
+            distinct: 1,
+            exact: true,
+            structural: None,
+        };
+        let applied = AppliedAssignment { changed: 1, split: 2, locked: 3 };
+        hueco(&applied_text(&a, &applied, Some(&pending_note(2).unwrap())));
+        for v in [
+            AssignVerdict::NothingFree,
+            AssignVerdict::TooExpensive { size: 3, explored: 4, stage: None },
+        ] {
+            let ctx = FailureContext { keep: true, ..FailureContext::default() };
+            match failure_message(&v, &ctx) {
+                MvMessage::Failed { summary: t, .. } | MvMessage::Info(t) => hueco(&t),
+                other => panic!("{other:?}"),
+            }
+        }
+        for e in [AcceptError::Stale, AcceptError::NoSuchProposal, AcceptError::LayerLocked] {
+            hueco(&accept_error_text(&e));
+        }
+        for n in [0, 1, 3] {
+            hueco(&accepted_text(&Accepted::Snap { moved: 2 }, n));
+        }
+    }
+
+    /// 10.8d — GARANTIZA (prueba manual web): al pasar una referencia gris a pliegue el resumen de
+    /// roles deja de contarla como «referencia gris» (ya es un pliegue del dibujo); la cuenta
+    /// refleja el documento de AHORA, no el de antes de aceptar.
+    #[test]
+    fn una_gris_promovida_deja_de_contarse_como_referencia_gris() {
+        use editor_core::document::{FoldState, StrokeInfo};
+        let (mut doc, _) = papel_con_bisagra();
+        let gris = doc.add_reference((1.0, 1.0), (2.0, 2.0)).unwrap().unwrap();
+        let info = StrokeInfo {
+            role: CreaseRole::Reference,
+            fold: FoldState::Unassigned,
+            computed: false,
+        };
+        doc.set_reference_info(gris, info).unwrap();
+        let roles = |doc: &EditorDocument| {
+            painted(&mut MvAssignRes::default(), doc, &[])
+                .into_iter()
+                .find(|x| x.starts_with("Roles:"))
+                .expect("hay roles que contar")
+        };
+        assert_eq!(roles(&doc), "Roles: 2 crestas · 1 bisagra · 1 referencia gris");
+        editor_core::proposals::promote_reference(&mut doc, gris).unwrap();
+        let tras = roles(&doc);
+        assert!(
+            !tras.contains("referencia gris") && !tras.contains("referencias grises"),
+            "{tras}"
+        );
+        assert_eq!(tras, "Roles: 2 crestas · 1 bisagra · 1 línea gris pasada a pliegue");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
