@@ -12,8 +12,10 @@ fn texto<'a>(input: &ImportInput<'a>) -> Result<&'a str, ImportError> {
     })
 }
 
+/// Un patrón cuya asignación es REAL (FOLD, `.cp`, SVG, PNG): sus roles salen de ella.
 fn patron(cp: engine::cp::CreasePattern, warnings: Vec<String>, locate: bool) -> ImportOutcome {
-    ImportOutcome::Pattern(PatternImport { cp, warnings, locate_blocking: locate })
+    let roles = Some(crate::conventions::roles_from_assignments(&cp));
+    ImportOutcome::Pattern(PatternImport { cp, warnings, locate_blocking: locate, roles })
 }
 
 // ---------------------------------------------------------------------------
@@ -112,7 +114,8 @@ pub(crate) fn import_cp_forced(input: &ImportInput<'_>) -> Result<PatternImport,
     }
     let mut avisos = vec![FORCED_CP_NOTICE.to_string()];
     avisos.extend(cp_avisos(&out));
-    Ok(PatternImport { cp: out.cp, warnings: avisos, locate_blocking: false })
+    let roles = Some(crate::conventions::roles_from_assignments(&out.cp));
+    Ok(PatternImport { cp: out.cp, warnings: avisos, locate_blocking: false, roles })
 }
 
 // ---------------------------------------------------------------------------
@@ -189,8 +192,8 @@ fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> Option<String> {
         PdfNote::HealedGaps { count } => format!(
             "{count} extremo(s) pegados a su trazo vecino: microhuecos de dibujo, no del patron"
         ),
-        PdfNote::AuxiliaryIgnored { count } => format!(
-            "{count} trazo(s) GRISES ignorados: son lineas de construccion, no pliegues"
+        PdfNote::AuxiliaryAsReference { count } => format!(
+            "{count} trazo(s) GRISES importados como REFERENCIA: son lineas de construccion, no pliegan hasta que los promuevas"
         ),
         PdfNote::WeldedTJunction { count } => format!(
             "{count} trazo(s) partidos donde otro pliegue moria encima: ahi ahora hay un vertice de verdad"
@@ -242,7 +245,13 @@ impl Importer for PdfImporter {
         let out = crate::pdf_import::parse_pdf(input.bytes)
             .map_err(|e| ImportError::from_parser(&e, detect::unsupported_from_pdf))?;
         let avisos = out.notes.iter().filter_map(pdf_note_text).collect();
-        Ok(patron(out.cp, avisos, false))
+        // Los roles del PDF los decide su convencion de colores, no su asignacion leida.
+        Ok(ImportOutcome::Pattern(PatternImport {
+            cp: out.cp,
+            warnings: avisos,
+            locate_blocking: false,
+            roles: Some(out.roles),
+        }))
     }
 }
 
@@ -336,5 +345,165 @@ mod tests {
         let nota = PdfNote::AssignmentNotMountainValley { degree_four: 196, maekawa_ok: 0 };
         assert_eq!(pdf_note_text(&nota), None);
         assert!(pdf_note_text(&PdfNote::CurvedPath).is_some());
+    }
+    // ---- Roles (lote 5) ---------------------------------------------------------------
+
+    use crate::pdf_import::fixtures::{lang_sintetico, pdf_de};
+    use crate::registry::{ImportOutcome, Scope, REGISTRY};
+    use engine::assignment::role::CreaseRole;
+    use engine::cp::CreaseAssignment;
+
+    fn importar(bytes: &[u8]) -> PatternImport {
+        match REGISTRY.import(bytes, None, Scope::Pattern).expect("importa") {
+            ImportOutcome::Pattern(p) => p,
+            ImportOutcome::Project(_) => panic!("era un patron"),
+        }
+    }
+
+    /// GARANTIZA que los roles viajan EN PARALELO a `cp.creases` (uno por pliegue) por el
+    /// registro, tambien en el camino forzado de `.cp`, y que el PDF estructural trae los suyos.
+    #[test]
+    fn roles_paralelos_a_creases() {
+        let pdf = importar(&pdf_de(&lang_sintetico(true)));
+        let roles = pdf.roles.as_ref().expect("el PDF trae roles");
+        assert_eq!(roles.len(), pdf.cp.creases.len(), "1:1 con cp.creases");
+        assert!(roles.contains(&CreaseRole::Contour { parity: 0 }));
+        assert!(roles.contains(&CreaseRole::Reference), "el gris entra como referencia");
+        // Cada rol cuadra con SU pliegue, no solo en numero: borde <=> Border, gris <=> Reference.
+        for (c, r) in pdf.cp.creases.iter().zip(roles) {
+            assert_eq!(c.assignment == CreaseAssignment::Border, *r == CreaseRole::Border);
+            assert_eq!(c.assignment == CreaseAssignment::Flat, *r == CreaseRole::Reference);
+        }
+        let forzado =
+            REGISTRY.import_as_cp(b"2 0 0 1 1\n3 0 1 1 0\n").expect("un .cp forzado importa");
+        let roles = forzado.roles.expect("el .cp forzado trae roles");
+        assert_eq!(roles, vec![CreaseRole::MvReal, CreaseRole::MvReal]);
+    }
+
+    /// GARANTIZA que un archivo con monte/valle REAL (FOLD, `.cp`, SVG, PNG) queda `MvReal`,
+    /// con el borde en `Border` y SIN cambiar ni una asignacion: roles = informacion anadida.
+    #[test]
+    fn mv_real_en_fold_cp_svg_png() {
+        use editor_core::document::EditorDocument;
+        use engine::planar::SegmentAssignment;
+
+        let fold = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1],[0.5,0.5]],
+            "edges_vertices":[[0,1],[1,2],[2,3],[3,0],[0,4],[4,2],[1,4],[4,3]],
+            "edges_assignment":["B","B","B","B","M","V","M","V"]}"#;
+        let cp_txt = "1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\n3 1 0 0 1\n";
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.add_crease((0.5, 0.0), (0.5, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        d.add_crease((1.5, 0.0), (1.5, 2.0), SegmentAssignment::Valley).unwrap().unwrap();
+        d.add_crease((0.0, 1.0), (2.0, 1.0), SegmentAssignment::Mountain).unwrap().unwrap();
+        let svg = crate::svg::to_svg(&d);
+        let png = crate::raster::to_png(&d, &Default::default()).expect("png");
+
+        for (nombre, bytes) in [
+            ("FOLD", fold.as_bytes().to_vec()),
+            (".cp", cp_txt.as_bytes().to_vec()),
+            ("SVG", svg.into_bytes()),
+            ("PNG", png),
+        ] {
+            let p = importar(&bytes);
+            let roles = p.roles.as_ref().unwrap_or_else(|| panic!("{nombre}: sin roles"));
+            assert_eq!(roles.len(), p.cp.creases.len(), "{nombre}: 1:1");
+            let mut m_v = 0;
+            for (c, r) in p.cp.creases.iter().zip(roles) {
+                match c.assignment {
+                    CreaseAssignment::Mountain | CreaseAssignment::Valley => {
+                        assert_eq!(*r, CreaseRole::MvReal, "{nombre}: M/V real");
+                        m_v += 1;
+                    }
+                    CreaseAssignment::Border => assert_eq!(*r, CreaseRole::Border, "{nombre}"),
+                    other => panic!("{nombre}: asignacion inesperada {other:?}"),
+                }
+            }
+            assert!(m_v >= 2, "{nombre}: hay montes y valles ({m_v})");
+        }
+    }
+
+    /// GARANTIZA que lo auxiliar del archivo es una REFERENCIA, no un pliegue ni un descarte:
+    /// `.cp` codigo 4 (y el 0, AUX), FOLD `F` y FOLD `U`, con su geometria intacta.
+    #[test]
+    fn cp_codigo_4_es_referencia() {
+        let cp_txt =
+            "1 0 0 1 0\n1 1 0 1 1\n1 1 1 0 1\n1 0 1 0 0\n2 0 0 1 1\n4 1 0 0 1\n0 0 0.5 1 0.5\n";
+        let p = importar(cp_txt.as_bytes());
+        let roles = p.roles.expect("roles");
+        assert_eq!(p.cp.creases.len(), 7, "ninguna linea se descarta");
+        assert_eq!(roles[5], CreaseRole::Reference, "codigo 4");
+        assert_eq!(roles[6], CreaseRole::Reference, "codigo 0 (AUX)");
+        assert_eq!(roles[4], CreaseRole::MvReal);
+        let a = p.cp.vertices[p.cp.creases[5].v0].position;
+        let b = p.cp.vertices[p.cp.creases[5].v1].position;
+        assert_eq!(((a.x, a.y), (b.x, b.y)), ((1.0, 0.0), (0.0, 1.0)), "geometria intacta");
+
+        let fold = r#"{"vertices_coords":[[0,0],[1,0],[1,1],[0,1]],
+            "edges_vertices":[[0,1],[1,2],[2,3],[3,0],[0,2],[1,3]],
+            "edges_assignment":["B","B","B","B","F","U"]}"#;
+        let p = importar(fold.as_bytes());
+        let roles = p.roles.expect("roles");
+        assert_eq!(&roles[..4], &[CreaseRole::Border; 4]);
+        assert_eq!(&roles[4..], &[CreaseRole::Reference, CreaseRole::Reference], "F y U");
+    }
+
+    /// GARANTIZA que la nota «estos colores no son M/V» ALIMENTA la clasificacion (el PDF de
+    /// Lang sale estructural) y NO se muestra: ni un aviso del importador sobre ella. Y la
+    /// mitad negativa: un PDF M/V de verdad no es estructural.
+    #[test]
+    fn nota_no_mv_alimenta_roles_sin_mensaje() {
+        let bytes = pdf_de(&lang_sintetico(false));
+        let p = importar(&bytes);
+        // La nota existe (la dispara el criterio de Maekawa) y es lo que decide la convencion...
+        let notas = crate::pdf_import::parse_pdf(&bytes).expect("importa").notes;
+        assert!(notas.iter().any(|n| matches!(n, PdfNote::AssignmentNotMountainValley { .. })));
+        // ...pero no genera mensaje: los avisos son los de las demas notas, ni uno mas.
+        let esperados: Vec<String> = notas.iter().filter_map(pdf_note_text).collect();
+        assert_eq!(p.warnings, esperados, "ni un mensaje sobre la asignacion");
+        assert_eq!(esperados.len(), notas.len() - 1, "solo la nota no-M/V calla");
+        let roles = p.roles.expect("roles");
+        for esperado in [
+            CreaseRole::Contour { parity: 0 },
+            CreaseRole::Contour { parity: 1 },
+            CreaseRole::Ridge,
+            CreaseRole::Hinge,
+        ] {
+            assert!(roles.contains(&esperado), "la nota alimento la clasificacion: {esperado:?}");
+        }
+        // Un patron M/V de verdad (rojo montana, azul valle de ORIPA) no dispara nada de esto.
+        let mut mv = String::from("0 0 0 1 K [] 0 d\n0 0 m 200 0 l 200 20 l 0 20 l h S\n");
+        mv.push_str("1 0 0 RG\n0 10 m 200 10 l S\n");
+        for k in 5..=12 {
+            let x = 10 * k;
+            mv.push_str(&format!("1 0 0 RG\n{x} 10 m {x} 20 l S\n0 0 1 RG\n{x} 10 m {x} 0 l S\n"));
+        }
+        let roles = importar(&pdf_de(&mv)).roles.expect("roles");
+        assert!(roles.iter().all(|r| matches!(r, CreaseRole::MvReal | CreaseRole::Border)));
+        assert!(roles.contains(&CreaseRole::MvReal));
+        // Ni siquiera con los COLORES de Lang: si Maekawa se cumple (3-1 en cada cruce), la
+        // asignacion leida ES monte/valle y no hay convencion estructural.
+        let mut lang_mv = String::from(
+            "0 0 0 1 K [] 0 d
+0 0 m 200 0 l 200 20 l 0 20 l h S
+",
+        );
+        lang_mv.push_str(
+            "0.68 0 0.9 0 K
+0 10 m 200 10 l S
+",
+        );
+        for k in 5..=12 {
+            let x = 10 * k;
+            lang_mv.push_str(&format!(
+                "0.68 0 0.9 0 K
+{x} 10 m {x} 20 l S
+0.65 0.55 0 0 K
+{x} 10 m {x} 0 l S
+"
+            ));
+        }
+        let roles = importar(&pdf_de(&lang_mv)).roles.expect("roles");
+        assert!(roles.iter().all(|r| matches!(r, CreaseRole::MvReal | CreaseRole::Border)));
+        assert!(roles.contains(&CreaseRole::MvReal), "colores de Lang pero monte/valle real");
     }
 }

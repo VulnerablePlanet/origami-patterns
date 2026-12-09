@@ -608,6 +608,8 @@ impl Plugin for ClientPlugin {
                             crate::appearance_render::apply_paper_texture,
                             crate::final_figure_ui::draw_figure_failure_2d,
                             crate::mv_assign_ui::draw_mv_assign_marks_2d,
+                            crate::mv_assign_ui::draw_mv_proposals_2d,
+                            crate::mv_assign_ui::draw_roles_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
                         )
                             .chain(),
@@ -2461,11 +2463,11 @@ fn nota_del_afinado(desenlace: Option<engine::physics::RefinementOutcome>) -> Op
     match desenlace? {
         R::Adopted { .. } => None,
         R::NotWorthIt { mejor, .. } => Some(format!(
-            " Se intento afinar el recorrido en segundo plano y se llego a un {:.0} %              de estirado, pero la mejora no basto para sustituir al recorrido que ya              habia, asi que se descarto.",
+            " Se intento afinar el recorrido en segundo plano y se llego a un {:.0} % de estirado, pero la mejora no basto para sustituir al recorrido que ya habia, asi que se descarto.",
             mejor * 100.0
         )),
         R::NoCleanBand { .. } => Some(
-            " Se intento afinar el recorrido en segundo plano y no se pudo usar nada:              las formas intermedias que salian atravesaban el papel."
+            " Se intento afinar el recorrido en segundo plano y no se pudo usar nada: las formas intermedias que salian atravesaban el papel."
                 .to_string(),
         ),
     }

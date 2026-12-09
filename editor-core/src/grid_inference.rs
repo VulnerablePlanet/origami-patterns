@@ -10,6 +10,7 @@
 //! [`crate::document::GridFamilies`]): geometría, no un defecto.
 
 use crate::document::{GridFamilies, GridSpec};
+use engine::proposals::{Lattice, SNAP_MAX_MOVE_CELLS};
 
 /// Un segmento del patrón como par de extremos `(x, y)`: la forma que reciben
 /// [`infer_grid_families`] e [`infer_grid_spec`] para buscar la familia
@@ -338,6 +339,142 @@ pub fn grid_by_scale(paper_extent: (f64, f64), vertices: &[(f64, f64)]) -> GridF
 /// medio razonable; no pretende ser mas que eso.
 pub const DEFAULT_FALLBACK_DIVISIONS: u32 = 16;
 
+/// Divisiones máximas que [`infer_noisy_lattice`] prueba por familia (el mismo tope que la
+/// rejilla de escala, [`grid_by_scale`]).
+pub const MAX_NOISY_DIVISIONS: u32 = 64;
+
+/// Subdivisión máxima de la rejilla con ruido: /1, /2 o /3.
+pub const MAX_SUBDIVISION: u32 = 3;
+
+/// Una familia «es» de `n` divisiones si encaja al menos esta fracción de lo que encaja la mejor
+/// (la MAYORÍA manda: los vértices en medias o tercios de celda los recoge la subdivisión).
+pub const NOISY_BULK: f64 = 0.9;
+
+/// Por debajo de esta fracción de coordenadas a ≤ `SNAP_MAX_MOVE_CELLS` de su rejilla no hay
+/// rejilla: unos puntos al azar encajan ~2·0,1 = 20 % con cualquier número de divisiones.
+pub const MIN_NOISY_FIT: f64 = 0.5;
+
+/// Rejilla detectada con ruido ([`infer_noisy_lattice`]): divisiones BASE por familia, la
+/// subdivisión común y cómo encajan los vértices en la rejilla subdividida.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoisyLattice {
+    /// Divisiones base a lo ancho y a lo alto; `diag45` > 0 si hay pliegues a 45° (en celda
+    /// cuadrada; entonces vale las divisiones del lado mayor: una diagonal por celda).
+    pub families: GridFamilies,
+    /// 1, 2 o 3: la rejilla de trabajo tiene `families × subdivision` divisiones por eje.
+    pub subdivision: u32,
+    /// Distancia máxima de un vértice a su punto de la rejilla SUBDIVIDIDA, en celdas de esa
+    /// rejilla (la menor de las dos), como la mide el ajuste del motor.
+    pub max_deviation_cells: f64,
+    /// Vértices a más de `SNAP_MAX_MOVE_CELLS` celdas. Informativo: el ajuste del motor (11.1)
+    /// solo exige el umbral a los EXTREMOS de los trazos y las esquinas del papel; los cruces los
+    /// recalcula.
+    pub outliers: usize,
+}
+
+impl NoisyLattice {
+    /// La rejilla que recibe el motor (`engine::proposals::Lattice`): origen en la esquina del
+    /// papel del documento (el import lo ancla en el origen) y la celda subdividida.
+    pub fn lattice(&self, paper_extent: (f64, f64)) -> Lattice {
+        let s = f64::from(self.subdivision);
+        Lattice {
+            origin: (0.0, 0.0),
+            cell: (
+                paper_extent.0 / (f64::from(self.families.vertical) * s),
+                paper_extent.1 / (f64::from(self.families.horizontal) * s),
+            ),
+            diagonals: self.families.diag45 > 0,
+        }
+    }
+}
+
+/// Fracción de `coords` (normalizadas a `[0, 1]`) a ≤ `tol` celdas de un múltiplo de `1/n`.
+fn axis_fit(coords: &[f64], n: u32, tol: f64) -> f64 {
+    let n = f64::from(n);
+    let dentro = coords.iter().filter(|&&c| ((c * n) - (c * n).round()).abs() <= tol).count();
+    dentro as f64 / coords.len() as f64
+}
+
+/// Las divisiones BASE de una familia: la menor que encaja al menos [`NOISY_BULK`] de lo que
+/// encaja la mejor; `None` si ni la mejor llega a [`MIN_NOISY_FIT`].
+fn noisy_axis(coords: &[f64], tol: f64) -> Option<u32> {
+    if coords.is_empty() {
+        return None;
+    }
+    let fits: Vec<f64> = (1..=MAX_NOISY_DIVISIONS).map(|n| axis_fit(coords, n, tol)).collect();
+    let best = fits.iter().copied().fold(0.0, f64::max);
+    if best < MIN_NOISY_FIT {
+        return None;
+    }
+    (1..=MAX_NOISY_DIVISIONS).zip(&fits).find(|(_, &f)| f >= NOISY_BULK * best).map(|(n, _)| n)
+}
+
+/// Rejilla de un patrón con RUIDO (el dragón de Lang: ~0,05 celdas), donde [`infer_grid_spec`]
+/// (exacta a [`GRID_TOLERANCE`]) no ve ninguna. Por FAMILIAS: las divisiones a lo ancho y a lo
+/// alto se infieren por separado (la mayoría de las coordenadas manda, ver [`NOISY_BULK`]) y las
+/// diagonales a 45° se detectan por los pliegues de `segments`. Después, la SUBDIVISIÓN mínima
+/// (/1, /2, /3) que deja TODOS los vértices a ≤ `SNAP_MAX_MOVE_CELLS` de un punto de la rejilla
+/// subdividida, medido como el ajuste del motor (distancia euclídea en celdas, la menor). Si
+/// ninguna los encaja todos, la que deja menos fuera (la menor en empate) y cuántos: no se
+/// inventa otra rejilla, y el ajuste, que es todo o nada, no se propondrá. `None` si no hay
+/// rejilla (puntos al azar, sin vértices).
+pub fn infer_noisy_lattice(
+    paper_extent: (f64, f64),
+    vertices: &[(f64, f64)],
+    segments: &[Seg],
+) -> Option<NoisyLattice> {
+    let (w, h) = paper_extent;
+    if !(w > 0.0 && h > 0.0) || vertices.is_empty() {
+        return None;
+    }
+    let tol = SNAP_MAX_MOVE_CELLS;
+    let xs: Vec<f64> = vertices.iter().map(|p| (p.0 / w).clamp(0.0, 1.0)).collect();
+    let ys: Vec<f64> = vertices.iter().map(|p| (p.1 / h).clamp(0.0, 1.0)).collect();
+    let (vertical, horizontal) = (noisy_axis(&xs, tol)?, noisy_axis(&ys, tol)?);
+
+    let mut elegida: Option<(u32, usize, f64)> = None;
+    for s in 1..=MAX_SUBDIVISION {
+        let cx = w / f64::from(vertical * s);
+        let cy = h / f64::from(horizontal * s);
+        let celda = cx.min(cy);
+        let mut fuera = 0usize;
+        let mut maximo = 0.0f64;
+        for &(x, y) in vertices {
+            let dx = x - (x / cx).round() * cx;
+            let dy = y - (y / cy).round() * cy;
+            let d = dx.hypot(dy) / celda;
+            maximo = maximo.max(d);
+            if d > tol {
+                fuera += 1;
+            }
+        }
+        if elegida.is_none_or(|(_, f, _)| fuera < f) {
+            elegida = Some((s, fuera, maximo));
+        }
+        if fuera == 0 {
+            break;
+        }
+    }
+    let (subdivision, outliers, max_deviation_cells) = elegida?;
+
+    // Diagonales: algún pliegue a 45° (con el mismo margen de ruido en sus dos extremos) y celda
+    // cuadrada (la diagonal de la celda es entonces la de 45°).
+    let (cx, cy) = (w / f64::from(vertical), h / f64::from(horizontal));
+    let cuadrada = (cx - cy).abs() <= GRID_TOLERANCE * cx.max(cy);
+    let margen = 2.0 * tol * cx.min(cy);
+    let a_45 = segments.iter().any(|&(a, b)| {
+        let (dx, dy) = ((b.0 - a.0).abs(), (b.1 - a.1).abs());
+        dx.max(dy) > margen && (dx - dy).abs() <= margen
+    });
+    let diag45 = if cuadrada && a_45 { vertical.max(horizontal) } else { 0 };
+    Some(NoisyLattice {
+        families: GridFamilies { vertical, horizontal, diag45 },
+        subdivision,
+        max_deviation_cells,
+        outliers,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +641,134 @@ mod tests {
             !notes.iter().any(|GridNote::NoGridDetected { axis, .. }| *axis == GridAxis::Diag45),
             "la diagonal SÍ se detectó: no hay nota de que falte: {notes:?}"
         );
+    }
+
+    /// Generador determinista (LCG) para el ruido de los tests: valores en `[-1, 1]`.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 11) as f64 / (1u64 << 53) as f64) * 2.0 - 1.0
+        }
+    }
+
+    /// Los puntos `(i, j)` (en celdas) de un papel `w × h` con `nx × ny` celdas, con ruido
+    /// uniforme de hasta `ruido` celdas en cada eje.
+    fn puntos(
+        (w, h): (f64, f64),
+        (nx, ny): (u32, u32),
+        celdas: &[(f64, f64)],
+        ruido: f64,
+        semilla: u64,
+    ) -> Vec<(f64, f64)> {
+        let mut r = Lcg(semilla);
+        let (cx, cy) = (w / f64::from(nx), h / f64::from(ny));
+        celdas
+            .iter()
+            .map(|&(i, j)| {
+                let x = ((i + ruido * r.next()) * cx).clamp(0.0, w);
+                let y = ((j + ruido * r.next()) * cy).clamp(0.0, h);
+                (x, y)
+            })
+            .collect()
+    }
+
+    fn todas(nx: u32, ny: u32) -> Vec<(f64, f64)> {
+        (0..=nx).flat_map(|i| (0..=ny).map(move |j| (f64::from(i), f64::from(j)))).collect()
+    }
+
+    /// 8.3 — GARANTIZA: `infer_noisy_lattice` ve la rejilla de un patrón con RUIDO de hasta 0,05
+    /// celdas (que `infer_grid_spec`, a 1e-6, no ve), por FAMILIAS (divisiones a lo ancho y a lo
+    /// alto independientes, diagonales a 45° si las hay) y con la SUBDIVISIÓN mínima (/1, /2, /3)
+    /// que deja TODOS los vértices a ≤ `SNAP_MAX_MOVE_CELLS` de un punto de la rejilla (la misma
+    /// medida que el ajuste del motor: distancia euclídea en celdas de la rejilla subdividida). Si
+    /// ninguna subdivisión los encaja todos, lo DICE (`outliers`), no se inventa otra rejilla; y
+    /// sin rejilla, `None`.
+    #[test]
+    fn rejilla_con_ruido() {
+        use engine::proposals::SNAP_MAX_MOVE_CELLS;
+        let cuadrado = (373.0, 373.0);
+        let base = todas(8, 8);
+
+        // (1) Rejilla de 8 con ruido 0,05 celdas: /1, sin fuera; la exacta no la ve.
+        let v = puntos(cuadrado, (8, 8), &base, 0.05, 1);
+        assert_eq!(infer_grid_spec(cuadrado, &v, &[]).0, GridSpec::Off, "a 1e-6 no se ve");
+        let r = infer_noisy_lattice(cuadrado, &v, &[]).expect("rejilla con ruido");
+        assert_eq!(r.families, GridFamilies { vertical: 8, horizontal: 8, diag45: 0 });
+        assert_eq!((r.subdivision, r.outliers), (1, 0));
+        assert!(r.max_deviation_cells > 0.03 && r.max_deviation_cells <= 0.05 * 2f64.sqrt());
+        let l = r.lattice(cuadrado);
+        assert_eq!(l.origin, (0.0, 0.0));
+        assert!((l.cell.0 - 373.0 / 8.0).abs() < 1e-9 && (l.cell.1 - 373.0 / 8.0).abs() < 1e-9);
+        assert!(!l.diagonals);
+
+        // (2) Más unos cuantos vértices en MEDIAS celdas: /2 (no /1 ni /3), mismas familias.
+        let mut celdas = base.clone();
+        celdas.extend([(0.5, 3.0), (2.5, 2.5), (7.0, 6.5), (4.5, 0.0)]);
+        let v = puntos(cuadrado, (8, 8), &celdas, 0.03, 2);
+        let r = infer_noisy_lattice(cuadrado, &v, &[]).expect("rejilla /2");
+        assert_eq!(r.families, GridFamilies { vertical: 8, horizontal: 8, diag45: 0 });
+        assert_eq!((r.subdivision, r.outliers), (2, 0));
+        assert!((r.lattice(cuadrado).cell.0 - 373.0 / 16.0).abs() < 1e-9);
+
+        // (3) En TERCIOS: /3.
+        let mut celdas = base.clone();
+        celdas.extend([(1.0 / 3.0, 2.0), (5.0, 17.0 / 3.0), (20.0 / 3.0, 1.0 / 3.0)]);
+        let v = puntos(cuadrado, (8, 8), &celdas, 0.02, 3);
+        let r = infer_noisy_lattice(cuadrado, &v, &[]).expect("rejilla /3");
+        assert_eq!((r.subdivision, r.outliers), (3, 0));
+
+        // (4) Familias independientes: papel 2 × 1 con 10 columnas y 4 filas.
+        let rect = (2.0, 1.0);
+        let v = puntos(rect, (10, 4), &todas(10, 4), 0.04, 4);
+        let r = infer_noisy_lattice(rect, &v, &[]).expect("rejilla rectangular");
+        assert_eq!(r.families, GridFamilies { vertical: 10, horizontal: 4, diag45: 0 });
+        let l = r.lattice(rect);
+        assert!((l.cell.0 - 0.2).abs() < 1e-12 && (l.cell.1 - 0.25).abs() < 1e-12);
+
+        // (5) Diagonales a 45° (con ruido) en celda cuadrada: familia diagonal y la rejilla las lleva.
+        let v = puntos(cuadrado, (8, 8), &base, 0.03, 5);
+        let c = 373.0 / 8.0;
+        let diagonales: Vec<Seg> = vec![
+            ((0.0, 0.0), (8.0 * c + 0.02 * c, 8.0 * c - 0.03 * c)),
+            ((2.0 * c, 0.0), (0.0, 2.0 * c + 0.04 * c)),
+        ];
+        let r = infer_noisy_lattice(cuadrado, &v, &diagonales).expect("con diagonales");
+        assert_eq!(r.families, GridFamilies { vertical: 8, horizontal: 8, diag45: 8 });
+        assert!(r.lattice(cuadrado).diagonals);
+        // Una recta de pendiente 1/2 no es diagonal.
+        let r = infer_noisy_lattice(cuadrado, &v, &[((0.0, 0.0), (8.0 * c, 4.0 * c))]).unwrap();
+        assert_eq!(r.families.diag45, 0);
+
+        // (6) Un vértice a 0,4 celdas: ninguna subdivisión lo encaja (a 0,2 de /2 y de /3). Se
+        // DICE: la mínima subdivisión con menos fuera, y cuántos quedan fuera.
+        let mut v = puntos(cuadrado, (8, 8), &base, 0.02, 6);
+        v.push((3.4 * c, 5.0 * c));
+        let r = infer_noisy_lattice(cuadrado, &v, &[]).expect("la rejilla sigue siendo de 8");
+        assert_eq!(r.families, GridFamilies { vertical: 8, horizontal: 8, diag45: 0 });
+        assert_eq!((r.subdivision, r.outliers), (1, 1));
+        assert!((r.max_deviation_cells - 0.4).abs() < 1e-9);
+        assert!(r.max_deviation_cells > SNAP_MAX_MOVE_CELLS);
+
+        // (6b) La distancia es EUCLÍDEA, como la del ajuste: 0,12 celdas en cada eje son 0,170 y
+        // quedan fuera del umbral de 0,15 (por ejes, cabrían).
+        let mut v = puntos(cuadrado, (8, 8), &base, 0.02, 8);
+        v.push((3.12 * c, 5.12 * c));
+        let r = infer_noisy_lattice(cuadrado, &v, &[]).unwrap();
+        assert_eq!((r.subdivision, r.outliers), (1, 1));
+        assert!((r.max_deviation_cells - 0.12 * 2f64.sqrt()).abs() < 1e-9);
+
+        // (5b) Con celda NO cuadrada no hay familia a 45° (la diagonal de la celda no lo es).
+        let v = puntos(rect, (10, 4), &todas(10, 4), 0.02, 9);
+        let r = infer_noisy_lattice(rect, &v, &[((0.0, 0.0), (1.0, 1.0))]).unwrap();
+        assert_eq!(r.families.diag45, 0);
+        assert!(!r.lattice(rect).diagonals);
+
+        // (7) Sin rejilla (puntos al azar): `None`; y sin vértices, `None`.
+        let mut rr = Lcg(7);
+        let azar: Vec<(f64, f64)> =
+            (0..200).map(|_| ((rr.next() + 1.0) * 186.5, (rr.next() + 1.0) * 186.5)).collect();
+        assert_eq!(infer_noisy_lattice(cuadrado, &azar, &[]), None);
+        assert_eq!(infer_noisy_lattice(cuadrado, &[], &[]), None);
     }
 }

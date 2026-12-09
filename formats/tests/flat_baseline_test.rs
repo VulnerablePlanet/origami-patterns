@@ -61,6 +61,10 @@ use engine::fold_state::{reflected_fold_frame, ReflectedFrameError};
 use formats::fold::from_fold;
 use std::path::PathBuf;
 
+#[path = "../../editor-core/tests/support/miura_mal_asignado.rs"]
+mod miura_support;
+use miura_support::miura_mal_asignado;
+
 /// Un vertice es CULPABLE de holonomia si su desplazamiento supera esta fraccion
 /// del diametro. Es una cota de MEDICION de la tabla, no el umbral D* de B.5.
 const CULPRIT_REL: f64 = 1e-6;
@@ -802,7 +806,10 @@ fn generated() -> Vec<(String, CreasePattern)> {
         // MEDIDO en F0-B: con beta=1.2 el Miura generado viola BLB generalizado (6 de 9).
         (
             "miura_4x4_beta12".to_string(),
-            cp(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura 4x4 beta 1.2"),
+            miura_mal_asignado(
+                cp(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura 4x4 beta 1.2"),
+                1.0,
+            ),
         ),
         ("box_pleating_acordeon".to_string(), cp(generators::accordion(4, 2, 3, 1.0), "acordeon")),
         ("tree_star_5".to_string(), cp(generators::tree_star(5, 1.0), "tree_star 5")),

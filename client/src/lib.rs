@@ -89,6 +89,8 @@ pub mod projects_view;
 pub mod read_only;
 pub mod rename;
 pub mod selection;
+#[cfg(test)]
+mod text_guards;
 pub mod toasts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod track_disk_cache;

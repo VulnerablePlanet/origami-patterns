@@ -344,7 +344,7 @@ fn point_of(cp: &CreasePattern, v: usize) -> Option<[f64; 2]> {
     (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
 }
 
-fn vertex_geom(cp: &CreasePattern, v: usize) -> CulpritGeom {
+pub(crate) fn vertex_geom(cp: &CreasePattern, v: usize) -> CulpritGeom {
     point_of(cp, v).map_or(CulpritGeom::None, CulpritGeom::Point)
 }
 

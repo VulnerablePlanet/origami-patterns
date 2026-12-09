@@ -31,6 +31,7 @@
 //!   con ellos líneas de REFERENCIA (nunca pliegues), al estilo de ORIPA.
 
 pub mod assign_apply;
+pub mod assign_plan;
 pub mod axiom_tool;
 pub mod axioms;
 pub mod constraints;
@@ -39,6 +40,7 @@ pub mod generators;
 pub mod grid_inference;
 pub mod import;
 pub mod paper_cut;
+pub mod proposals;
 pub mod selection;
 pub mod snapping;
 pub mod stage;

@@ -22,8 +22,9 @@ use crate::appearance::{
 };
 use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
-use crate::final_figure::{notice, FailureItem, FinalFigureRes, Notice};
+use crate::final_figure::{notice, FailureItem, FigureFailure, FinalFigureRes, Notice};
 use crate::layers_job::{press_calculate, LayerData, LayersJob};
+use crate::mv_assign_ui::MvAssignRes;
 use crate::track_stages::{penetration_note, penetration_summary};
 use crate::track_systems::TrackCache;
 use crate::ui::UiActionMsg;
@@ -43,6 +44,11 @@ pub fn phase_label(phase: PhaseTag) -> &'static str {
         PhaseTag::Search => "buscando el orden de las capas",
         PhaseTag::Figure => "construyendo la figura",
         PhaseTag::Verify => "comprobando que no se atraviesa",
+        // Las del calculo de montes y valles guiado por roles (el lote 10 las muestra).
+        PhaseTag::Tables => "estudiando cada vértice",
+        PhaseTag::Encode => "planteando el problema",
+        PhaseTag::Sat => "eligiendo qué se pliega",
+        PhaseTag::Global => "comprobando el orden de las capas",
     }
 }
 
@@ -115,6 +121,8 @@ pub fn fold_panel(
     status: Res<AppearanceStatus>,
     mut layers_job: ResMut<LayersJob>,
     cache: Res<TrackCache>,
+    document: Res<EditorDocumentRes>,
+    mut mv: ResMut<MvAssignRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -168,8 +176,10 @@ pub fn fold_panel(
                         ctx.request_repaint_after(std::time::Duration::from_millis(200));
                     }
                     Notice::PatternError(failure) => {
-                        action =
-                            notice_ui(ui, &title, tone, &failure.summary, &failure.items, true);
+                        // La misma deteccion que el panel 2D, sin marcar el recurso cada frame.
+                        let unassigned =
+                            mv.bypass_change_detection().doc_looks_unassigned(&document.0);
+                        action = pattern_error_ui(ui, &title, tone, failure, unassigned);
                     }
                     Notice::Approximate { summary, items } => {
                         action = notice_ui(ui, &title, tone, summary, items, false);
@@ -480,6 +490,40 @@ fn appearance_section(
     });
 }
 
+/// El título del aviso cuando al patrón le faltan los montes y valles.
+pub const NEEDS_ASSIGNMENT_TITLE: &str = "Faltan los montes y valles";
+
+/// Lo que el panel dice cuando el patrón no trae montes y valles: antes de nada hay que
+/// calcularlos (los errores de monte/valle serian ruido: aun no hay asignacion).
+pub const NEEDS_ASSIGNMENT: &str = concat!(
+    "Este patrón no trae montes y valles (sus colores no lo son). ",
+    "Ve al editor y calcúlalos en la sección «Montes y valles» para que pliegue."
+);
+
+/// El aviso de un error del patrón. Si el patron no trae montes y valles, ABRE con esa causa y no
+/// lista los errores de asignacion (son ruido: no hay asignacion que juzgar); ya no se listan
+/// ni los demas, porque con otra asignacion pueden cambiar. Devuelve lo que pidió el usuario.
+fn pattern_error_ui(
+    ui: &mut egui::Ui,
+    title: &str,
+    tone: Tone,
+    failure: &FigureFailure,
+    unassigned: bool,
+) -> Option<PanelAction> {
+    if !unassigned {
+        return notice_ui(ui, title, tone, &failure.summary, &failure.items, true);
+    }
+    ui.colored_label(
+        tone_color(Tone::Warning),
+        egui::RichText::new(NEEDS_ASSIGNMENT_TITLE).strong(),
+    );
+    ui.label(NEEDS_ASSIGNMENT);
+    ui.button("Ir al editor")
+        .on_hover_text("abre el editor: allí está «Calcular montes y valles»")
+        .clicked()
+        .then_some(PanelAction::ViewInPattern(None))
+}
+
 /// Un aviso con título, resumen y los sitios del patrón. Devuelve lo que pidió el usuario.
 fn notice_ui(
     ui: &mut egui::Ui,
@@ -597,10 +641,7 @@ pub fn figure_focus_on_enter(
         return;
     };
     focus.0 = Some(point);
-    let v =
-        view.0.unwrap_or_else(|| crate::editor_view::EditorView::reset(document.0.paper_extent()));
-    let delta = (point.0 - v.center.0, point.1 - v.center.1);
-    view.0 = Some(v.pan(delta, document.0.paper_extent()));
+    view.0 = Some(crate::mv_assign_ui::center_view_on(view.0, document.0.paper_extent(), point));
 }
 
 #[cfg(test)]
@@ -608,6 +649,63 @@ mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
     use editor_core::document::EditorDocument;
+
+    /// 10.8b — GARANTIZA (prueba manual web): con un patron SIN montes y valles el panel
+    /// «Plegado» abre con el mensaje de calcularlos en el editor y NO lista los errores de
+    /// asignacion (ruido: no hay asignacion); con montes y valles lista lo de siempre.
+    #[test]
+    fn sin_montes_y_valles_el_panel_lo_dice_y_no_lista_errores_de_asignacion() {
+        use crate::final_figure::{Blame, FigureFailure};
+        let failure = FigureFailure {
+            blame: Blame::Pattern,
+            summary: "El patrón tiene un error: 217 vértices tienen mal la asignación monte/valle."
+                .to_string(),
+            items: vec![FailureItem {
+                text: "En este vértice las montañas y los valles no cuadran".into(),
+                detail: String::new(),
+                geom: CulpritGeom::Point([1.0, 1.0]),
+            }],
+        };
+        let pintado = |unassigned: bool| -> Vec<String> {
+            let ctx = egui::Context::default();
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 600.0));
+            let run = || {
+                ctx.run(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        pattern_error_ui(
+                            ui,
+                            "El patrón tiene un error",
+                            Tone::Error,
+                            &failure,
+                            unassigned,
+                        );
+                    });
+                })
+            };
+            run();
+            let mut out = Vec::new();
+            fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                    _ => {}
+                }
+            }
+            run().shapes.iter().for_each(|s| walk(&s.shape, &mut out));
+            out
+        };
+        let sin = pintado(true);
+        assert!(sin.iter().any(|x| x == NEEDS_ASSIGNMENT_TITLE), "{sin:?}");
+        assert!(sin.iter().any(|x| x.contains("sección «Montes y valles»")), "{sin:?}");
+        assert!(
+            !sin.iter().any(|x| x.contains("mal la asignación") || x.contains("no cuadran")),
+            "ningun error de asignacion: {sin:?}"
+        );
+        let con = pintado(false);
+        assert!(con.iter().any(|x| x.contains("217 vértices tienen mal la asignación")), "{con:?}");
+        assert!(con.iter().any(|x| x.contains("no cuadran")), "{con:?}");
+        assert!(!con.iter().any(|x| x == NEEDS_ASSIGNMENT_TITLE), "{con:?}");
+    }
 
     /// GARANTIZA: cada fase del cálculo tiene un nombre llano distinto y no vacío.
     #[test]
@@ -621,6 +719,10 @@ mod tests {
             PhaseTag::Search,
             PhaseTag::Figure,
             PhaseTag::Verify,
+            PhaseTag::Tables,
+            PhaseTag::Encode,
+            PhaseTag::Sat,
+            PhaseTag::Global,
         ];
         let labels: std::collections::HashSet<_> = all.iter().map(|p| phase_label(*p)).collect();
         assert_eq!(labels.len(), all.len());

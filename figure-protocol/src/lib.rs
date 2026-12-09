@@ -48,8 +48,8 @@ use engine::cp::CreasePattern;
 use serde::{Deserialize, Serialize};
 
 pub use assign::{
-    run_assign, AssignReport, AssignRequest, AssignRun, AssignStep, AssignVerdict, AssignedMv,
-    ASSIGN_MAGIC,
+    run_assign, AssignReport, AssignRequest, AssignRun, AssignStage, AssignStep, AssignVerdict,
+    AssignedMv, StructuralInfo, ASSIGN_MAGIC,
 };
 pub use run::{
     run_job, run_job_and_track, run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK,
@@ -76,7 +76,12 @@ pub use wire::{decode, encode, fingerprint, WireError};
 ///
 /// 6: calculo de montes y valles. `AssignRequest` (empieza por [`ASSIGN_MAGIC`]) y
 /// `WorkerMsg::Assigned` (al final), con el progreso por los `Progress` de siempre.
-pub const PROTOCOL: u32 = 6;
+///
+/// 7: calculo de montes y valles guiado por roles. `AssignRequest` gana `roles` y
+/// `promote_references` (al final); `AssignedMv` gana `structural`; `AssignVerdict` gana
+/// `LocallyUnsat` y `TooExpensive` la etapa donde se agoto el tope; `PhaseTag` gana `Tables`,
+/// `Encode`, `Sat` y `Global` (al final). Con `roles: None` el calculo y su informe son los de 6.
+pub const PROTOCOL: u32 = 7;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -145,6 +150,14 @@ pub enum PhaseTag {
     Search,
     Figure,
     Verify,
+    /// Calculo por roles: tablas locales de cada vertice.
+    Tables,
+    /// Calculo por roles: codificacion SAT.
+    Encode,
+    /// Calculo por roles: busqueda SAT.
+    Sat,
+    /// Calculo por roles: capas globales.
+    Global,
 }
 
 /// Lo que el worker publica hacia la ventana.

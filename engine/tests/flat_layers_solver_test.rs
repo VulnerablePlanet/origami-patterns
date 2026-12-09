@@ -332,3 +332,56 @@ fn el_molinete_de_cuatro_montanas_es_satisfacible_y_deja_una_componente_por_adiv
     assert!(p.components[0].len() < 6 && !p.components[1].is_empty());
     assert!(p.components[1].iter().all(|&v| p.assignment[v] == 0));
 }
+
+/// Tira [0, Σpaneles]×[0,1] con un pliegue vertical entre cada par de paneles (asignación
+/// `mv[k]`); la cara `k` es el panel `k`.
+fn strip(panels: &[f64], mv: &[CreaseAssignment]) -> CreasePattern {
+    let n = panels.len() - 1;
+    assert_eq!(mv.len(), n);
+    let mut xs = vec![0.0];
+    for p in panels {
+        xs.push(xs[xs.len() - 1] + p);
+    }
+    let mut vertices: Vec<Vertex> = xs.iter().map(|&x| vertex(x, 0.0, true)).collect();
+    vertices.extend(xs.iter().map(|&x| vertex(x, 1.0, true)));
+    let (b, t) = (|i: usize| i, |i: usize| n + 2 + i);
+    let mut creases = Vec::new();
+    for i in 0..=n {
+        creases.push(crease(b(i), b(i + 1), Border));
+        creases.push(crease(t(i), t(i + 1), Border));
+    }
+    creases.push(crease(b(0), t(0), Border));
+    creases.push(crease(b(n + 1), t(n + 1), Border));
+    for (i, &a) in mv.iter().enumerate() {
+        creases.push(crease(b(i + 1), t(i + 1), a));
+    }
+    let faces = (0..=n).map(|i| Face { vertices: vec![b(i), b(i + 1), t(i + 1), t(i)] }).collect();
+    CreasePattern { vertices, creases, faces }
+}
+
+#[test]
+fn las_caras_en_conflicto_siguen_a_las_variables_pendientes_del_nivel() {
+    // Paneles 1,1,1,1,1,2 con el primer pliegue SIN plegar (`Flat`) y valles en los otros
+    // cuatro: es la tira 2,1,1,1,2 con V,V,V,V, que no pliega. La subtira de las caras 2..5
+    // sola SÍ pliega, así que la cara 1 es parte de la explicación: sobre ella van las
+    // taco-tortilla [3,2,1] y [5,4,1], que existen porque su borde izquierdo es el pliegue sin
+    // plegar F0|F1 (en la subtira es borde de papel y no existen). La cara 0 no solapa con
+    // nada (no tiene ninguna variable): entra a través de ese borde de la cara 1, no como cara.
+    // Sin seguir la traza de una variable forzada a valores opuestos DENTRO del mismo nivel
+    // (aún pendiente, sin pasar a `ba`), la cadena se cortaba y la cara 1 no salía
+    // (desviación nº 9 de Flat-Folder).
+    let cp = strip(
+        &[1.0, 1.0, 1.0, 1.0, 1.0, 2.0],
+        &[CreaseAssignment::Flat, Valley, Valley, Valley, Valley],
+    );
+    let f = fixture(&cp);
+    let con_cara_0 = f.problem.bf.iter().filter(|&&k| k >> 32 == 0 || k & 0xffff_ffff == 0);
+    assert_eq!(con_cara_0.count(), 0, "la cara 0 no solapa con ninguna");
+    let Err(PrepareError::Unsatisfiable(u)) = prepare(&f.graph, &f.problem, f.seed()) else {
+        panic!("la tira 2,1,1,1,2 con cuatro valles no pliega");
+    };
+    assert_eq!(u.conflict_faces, vec![1, 2, 3, 4, 5], "{u:?}");
+    for face in &u.faces {
+        assert!(u.conflict_faces.contains(face), "{face} no está en {:?}", u.conflict_faces);
+    }
+}

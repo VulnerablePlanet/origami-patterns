@@ -17,6 +17,14 @@
   argumentar CONTRA su recomendación de wgpu crudo— aquí no hay recomendación
   previa que contradecir. La decisión se toma sobre terreno virgen.
 
+> SUPERADO por el [ADR-0011](0011-identidad-escritorio-y-web.md) en los puntos
+> 1 a 3: la web vive en otro repositorio, el editor convive en escritorio y en
+> web, y la identidad la emite un IdP (Zitadel). El escritorio usa el flujo de
+> apps nativas (RFC 8252); el editor web, un BFF (RFC 10017) en el servidor de
+> la web. El punto 4 se REFORMULA: el origen único y el editor bajo `/editor` se
+> conservan, pero en el despliegue de la web. El punto 6 (export en el editor)
+> sigue vigente.
+
 ## Decisión
 
 **1. UN proyecto, DOS artefactos de build.**

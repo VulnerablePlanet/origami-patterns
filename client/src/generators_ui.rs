@@ -280,3 +280,22 @@ pub fn handle_generator(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 11.0c: el Miura que el diálogo genera con sus valores POR DEFECTO (β 1,2) pliega: ningún
+    /// vértice roto. Antes el generador calculaba mal la fase de las filas con β > ~1,107 y el
+    /// patrón que recibía el usuario al pulsar «Generar» sin tocar nada no plegaba.
+    #[test]
+    fn el_miura_por_defecto_del_dialogo_pliega() {
+        let p = GenParams::default();
+        let cp = generators::miura(p.miura_cols, p.miura_rows, p.beta_base, p.rho_drive, p.scale)
+            .expect("los valores por defecto son válidos")
+            .to_crease_pattern()
+            .expect("planariza");
+        let d = engine::flat_diagnosis::diagnose_flat(&cp, &Default::default());
+        assert!(d.issues.is_empty(), "β {}: {:?}", p.beta_base, d.issues);
+    }
+}

@@ -30,7 +30,8 @@ use crate::vfs::Vfs;
 use crate::vpath::VPath;
 use editor_core::document::EditorDocument;
 use formats::project::{
-    load_project, save_project, ProjectError, ProjectFile, ViewPrefs, PROJECT_VERSION,
+    load_project, save_project, version_for, ProjectError, ProjectFile, ViewPrefs,
+    PROJECT_VERSION_BASE,
 };
 use formats::raster::decode_png_rgba8;
 use std::collections::BTreeSet;
@@ -116,7 +117,7 @@ fn damaged_meta(id: ProjectId, at: UtcMillis) -> ProjectMeta {
         created_at: at,
         modified_at: at,
         trashed_at: None,
-        format_version: PROJECT_VERSION,
+        format_version: PROJECT_VERSION_BASE,
         revision: 0,
     }
 }
@@ -462,7 +463,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
         };
         let doc = EditorDocument::default();
         let bytes = save_project(name.as_str(), &doc, None).into_bytes();
-        self.write_new(name, &bytes, PROJECT_VERSION, &doc).await
+        self.write_new(name, &bytes, version_for(&doc), &doc).await
     }
 
     // ----------------------------------------------------------- open/save
@@ -524,7 +525,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
 
         meta.modified_at = self.clock.now();
         meta.revision += 1;
-        meta.format_version = PROJECT_VERSION;
+        meta.format_version = version_for(document);
         // El documento YA está a salvo: si la caché no se puede escribir, se avisa
         // con `cache_stale` en vez de fallar (un error aquí haría creer que se
         // perdió el trabajo y descuadraría la huella que lleva el cliente).

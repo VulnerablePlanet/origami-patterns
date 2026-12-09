@@ -16,6 +16,10 @@ use figure_protocol::{
 };
 use nalgebra::Point2;
 
+#[path = "../../editor-core/tests/support/miura_mal_asignado.rs"]
+mod miura_support;
+use miura_support::miura_mal_asignado;
+
 fn cp_of(
     doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
     what: &str,
@@ -236,7 +240,8 @@ fn un_vertice_perturbado_da_culpables_dentro_de_su_vecindad_cerrada() {
 #[test]
 fn un_miura_mal_asignado_es_unsatisfiable_con_poligonos_de_caras_del_cp_convexificado() {
     // Miura beta = 1.2 es el fixture «mal asignado» (Unsatisfiable TacoTortilla, caras 0,1,4).
-    let cp = cp_of(generators::miura(4, 4, 1.2, 0.6, 0.5), "miura beta 1.2");
+    let cp =
+        miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.6, 0.5), "miura beta 1.2"), 0.5);
     let report = report_of(&request(2, cp.clone()));
     let FigureVerdict::Unsatisfiable { culprits, constraint } = &report.verdict else {
         panic!("debia ser Unsatisfiable: {:?}", report.verdict)

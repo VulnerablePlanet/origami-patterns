@@ -19,8 +19,8 @@
 //! menos los márgenes, y el pie declara el tamaño IMPRESO resultante en
 //! milímetros. Imprimir «al 100 %» (sin ajuste de página) reproduce ese tamaño.
 
-use crate::style::{stroke_for, ExportProfile, Stroke, BASE_WIDTH};
-use editor_core::document::{EditorDocument, ElementKind};
+use crate::style::{stroke_for_element, ExportProfile, Stroke, BASE_WIDTH};
+use editor_core::document::EditorDocument;
 
 /// Puntos PostScript por milímetro: la unidad del PDF es 1/72 de pulgada.
 const MM_TO_PT: f64 = 72.0 / 25.4;
@@ -75,6 +75,10 @@ impl Default for PdfOptions {
 
 /// Alto reservado al pie, en milímetros. Cero si no hay leyenda.
 const LEGEND_MM: f64 = 18.0;
+
+/// Etiqueta del contenido marcado (`BMC` … `EMC`) que envuelve la leyenda del pie. Es PROPIA de
+/// este proyecto: [`crate::pdf_import`] descarta lo que va dentro, y ningun PDF ajeno la lleva.
+pub(crate) const LEGEND_TAG: &str = "OrigamiPatternsLegend";
 
 /// Formatea un número para el content stream: tres decimales, sin notación
 /// exponencial (que el PDF no admite) y sin `-0`.
@@ -227,10 +231,7 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
             if !document.element_visible(e) {
                 continue;
             }
-            let stroke = match e.kind {
-                ElementKind::Crease { assignment, .. } => stroke_for(assignment),
-                ElementKind::Reference { .. } => Stroke::Auxiliary,
-            };
+            let stroke = stroke_for_element(e);
             if stroke != target {
                 continue;
             }
@@ -251,8 +252,15 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
     }
 
     // ---- Pie: leyenda y escala ----
+    //
+    // Va dentro de una secuencia de CONTENIDO MARCADO con una etiqueta propia: no se ve (un
+    // visor la ignora) y le dice al import que sus muestras de trazo NO son pliegues. Sin ella,
+    // el PDF propio reimportado leia las muestras como pliegues y, al quedar fuera del papel,
+    // hacian descartar el contorno —y con el, la montana negra del perfil de Impresion—.
     if options.legend {
+        c.buf.push_str(&format!("/{LEGEND_TAG} BMC\n"));
         draw_legend(&mut c, options, margin, page_w, draw_w, draw_h, s, counts);
+        c.buf.push_str("EMC\n");
     }
 
     assemble(page_w, page_h, &c.buf)

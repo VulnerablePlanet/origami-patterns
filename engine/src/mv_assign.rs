@@ -168,6 +168,22 @@ impl MvAssignJob {
     /// `free[i]` = el pliegue `i` de `cp` se recalcula (solo cuenta en los monte/valle); los
     /// demás monte/valle quedan FIJADOS.
     pub fn new(cp: &CreasePattern, free: &[bool], params: AssignParams) -> MvAssignJob {
+        Self::build(cp, free, params, false)
+    }
+
+    /// Como [`MvAssignJob::new`] con TODOS los pliegues fijados, pero SIN el atajo
+    /// `NothingFree`: comprueba que la asignación dada tiene un orden de capas (`Assigned` con
+    /// `free = 0`), o dice por qué no (`Unsatisfiable`, `PinnedVertices`, `TooExpensive`...).
+    pub(crate) fn new_checking(cp: &CreasePattern, params: AssignParams) -> MvAssignJob {
+        Self::build(cp, &vec![false; cp.creases.len()], params, true)
+    }
+
+    fn build(
+        cp: &CreasePattern,
+        free: &[bool],
+        params: AssignParams,
+        check_when_nothing_free: bool,
+    ) -> MvAssignJob {
         let mut job = MvAssignJob {
             input: cp.creases.iter().map(|c| c.assignment).collect(),
             free: Vec::new(),
@@ -184,7 +200,7 @@ impl MvAssignJob {
         job.free = cp.creases.iter().zip(free).map(|(c, &f)| f && c.assignment.is_fold()).collect();
         job.pinned =
             cp.creases.iter().zip(&job.free).filter(|(c, &f)| c.assignment.is_fold() && !f).count();
-        if !job.free.iter().any(|&f| f) {
+        if !check_when_nothing_free && !job.free.iter().any(|&f| f) {
             job.outcome = Some(AssignOutcome::NothingFree);
             return job;
         }
