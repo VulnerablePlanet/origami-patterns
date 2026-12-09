@@ -17,6 +17,14 @@ type Descarga = dyn Fn(&mut dyn FnMut(u64, Option<u64>), &AtomicBool) -> Result<
     + Send
     + Sync;
 
+thread_local! {
+    /// Cuanto se queda el hilo del intento antes de acabar, DESPUES de entregar y de soltar el
+    /// candado del disco. Lo lee `spawn_job` en el hilo que lanza (el del test): los demas tests,
+    /// que corren en paralelo, no lo ven.
+    pub(super) static RETENCION_AL_ACABAR: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
 struct Banco {
     dir: tempfile::TempDir,
     descargas: Arc<AtomicUsize>,
@@ -478,7 +486,9 @@ fn cancelar_con_el_resultado_ya_listo_no_prepara_ni_cierra_y_borra_lo_escrito() 
             let restos = b.restos();
             restos.len() == 1 && !restos[0].ends_with(".tmp")
         });
-        // El hilo entrega ANTES de soltar el candado del disco: poder tomarlo es que ya entrego.
+        // El hilo entrega Y suelta su extremo del canal ANTES de soltar el candado del disco: poder
+        // tomarlo es que ya entrego, y que `cancel` tira el plan (y su archivo) ahi mismo, sin que
+        // el hilo pueda hacerlo despues (ver `el_hilo_suelta_el_canal_antes_de_soltar_...`).
         espera("que lo entregue", || b.inst.disk.try_lock().is_ok());
         b.inst.cancel(TAG, &mut b.toasts);
         assert_eq!(b.restos(), Vec::<String>::new(), "{formato:?}");
@@ -490,6 +500,31 @@ fn cancelar_con_el_resultado_ya_listo_no_prepara_ni_cierra_y_borra_lo_escrito() 
         assert!(b.inst.handoff().take_committed().is_none(), "{formato:?}");
         assert!(b.ofrece_actualizar());
     }
+}
+
+/// Cancelar tira lo que ya hubiera contestado el hilo, y su archivo con ello, EN ESE MOMENTO. Solo es
+/// cierto si el hilo ya no tiene el canal cuando suelta el candado del disco: `std` libera lo que
+/// quedo en el canal en quien lo suelte el ULTIMO de los dos extremos, y si el hilo soltaba su
+/// extremo al ACABAR (despues del candado), `cancel` podia volver con el archivo aun en disco y
+/// borrarse luego desde el hilo, ya sin candado (pisando lo que escribiera un intento nuevo).
+#[test]
+fn el_hilo_suelta_el_canal_antes_de_soltar_el_candado_del_disco() {
+    RETENCION_AL_ACABAR.with(|r| r.set(Some(Duration::from_millis(500))));
+    let mut b = banco(PackageFormat::AppImage);
+    b.clic();
+    RETENCION_AL_ACABAR.with(|r| r.set(None));
+    espera("que el paquete este escrito", || !b.restos().is_empty());
+    espera("que lo entregue", || b.inst.disk.try_lock().is_ok());
+    let Attempt::Running(running) = &b.inst.attempt else { panic!("tenia que seguir en marcha") };
+    let rx = lock(&running.rx);
+    match rx.try_recv() {
+        Ok(Outcome::Ready(plan)) => drop(plan),
+        otro => panic!("tenia que haber un plan listo, y hay {:?}", otro.map(|_| ())),
+    }
+    assert!(
+        matches!(rx.try_recv(), Err(TryRecvError::Disconnected)),
+        "el hilo sigue teniendo el canal con el candado ya suelto"
+    );
 }
 
 /// Cancelar mientras pregunta por otras ventanas (puede tardar 15 s) y volver a pedirlo: el intento
