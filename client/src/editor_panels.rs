@@ -146,13 +146,12 @@ pub fn editor_panels(
             let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
             mutated |= paper_mutated;
             if paper_reset {
-                rejection.0 = None;
-                feedback.0 = BuildFeedback::Idle;
-                // La VISTA también vuelve al inicio: sin giro, encuadrando la
-                // hoja nueva (ver `EditorView::reset`, que la reconstruye en el
-                // siguiente fotograma). Si no, la hoja en blanco aparecía girada
-                // y con el zoom y el encuadre del patrón anterior.
-                panels.view.0 = None;
+                forget_the_old_drawing(
+                    &mut rejection.0,
+                    &mut feedback.0,
+                    &mut focus.0,
+                    &mut panels.view.0,
+                );
             }
             return;
         }
@@ -212,10 +211,12 @@ pub fn editor_panels(
         let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
         mutated |= paper_mutated;
         if paper_reset {
-            rejection.0 = None;
-            feedback.0 = BuildFeedback::Idle;
-            // Ver el mismo bloque en la fase Árbol: la vista vuelve al inicio.
-            panels.view.0 = None;
+            forget_the_old_drawing(
+                &mut rejection.0,
+                &mut feedback.0,
+                &mut focus.0,
+                &mut panels.view.0,
+            );
         }
 
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
@@ -744,6 +745,29 @@ const ROTATE_CW_ICON: &str = "↻ 15°";
 /// MOSTRAR el panel no puede editar el documento, pase lo que pase con el rango.
 const PAPER_SIDE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=f64::MAX;
 
+/// Lo que «Empezar de cero» olvida además del documento: todo lo que SEÑALA el
+/// dibujo anterior. Una sola función para las dos llamadas (fase Árbol y resto),
+/// porque cuando eran dos copias del mismo bloque a las dos se les olvidó el
+/// enfoque, y la cruz rosa quedaba sobre la hoja en blanco.
+/// - el marcador del último rechazo y el aviso de construcción;
+/// - la cruz del ENFOQUE, que pone pulsar un sitio del informe de montes y
+///   valles o de la lista de fallos del 3D;
+/// - la VISTA: vuelve al inicio, sin giro y encuadrando la hoja nueva (ver
+///   `EditorView::reset`, que la reconstruye en el siguiente fotograma). Si no,
+///   la hoja en blanco aparecía girada y con el zoom y el encuadre del patrón
+///   anterior.
+fn forget_the_old_drawing(
+    rejection: &mut Option<crate::editor_ui::RejectionInfo>,
+    feedback: &mut BuildFeedback,
+    focus: &mut Option<(f64, f64)>,
+    view: &mut Option<crate::editor_view::EditorView>,
+) {
+    *rejection = None;
+    *feedback = BuildFeedback::Idle;
+    *focus = None;
+    *view = None;
+}
+
 /// Panel de PAPEL (7.0): forma (cuadrado/rectángulo) y tamaño. Aplicar recorta
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
@@ -1246,6 +1270,31 @@ mod tests {
     fn apagar_la_rejilla_es_off_encenderla_vuelve_a_heredar() {
         assert_eq!(toggled_grid_spec(true), GridSpec::Off);
         assert_eq!(toggled_grid_spec(false), GridSpec::Inherit);
+    }
+
+    /// GARANTIZA: «Empezar de cero» olvida TODO lo que señalaba el dibujo
+    /// anterior, también la cruz rosa del ENFOQUE. Ese marcador lo pone pulsar
+    /// un sitio del informe de montes y valles o de la lista de fallos del 3D;
+    /// el botón limpiaba el rechazo, el aviso y la vista, pero no el enfoque, y
+    /// la cruz quedaba sobre la hoja en blanco apuntando a un punto de un dibujo
+    /// que ya no existe (visto en la prueba manual de escritorio de la v0.2.0).
+    #[test]
+    fn empezar_de_cero_olvida_el_enfoque_el_rechazo_el_aviso_y_la_vista() {
+        let mut rejection = Some(crate::editor_ui::RejectionInfo {
+            warning: false,
+            summary: "rechazo del dibujo anterior".into(),
+            items: vec![("vertice roto".into(), Some((0.25, 0.25)))],
+        });
+        let mut feedback = BuildFeedback::Rejected("dibujo anterior".into());
+        let mut focus = Some((0.125, 0.125));
+        let mut view = Some(crate::editor_view::EditorView::reset((2.0, 2.0)));
+
+        forget_the_old_drawing(&mut rejection, &mut feedback, &mut focus, &mut view);
+
+        assert!(rejection.is_none(), "el marcador del ultimo rechazo");
+        assert!(matches!(feedback, BuildFeedback::Idle), "el aviso de construccion");
+        assert_eq!(focus, None, "la cruz del enfoque");
+        assert!(view.is_none(), "la vista se reconstruye encuadrando la hoja nueva");
     }
 }
 
