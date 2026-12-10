@@ -1395,6 +1395,8 @@ pub fn window_plugin() -> WindowPlugin {
     WindowPlugin {
         primary_window: Some(Window {
             title: "Origami Patterns — visor 3D".into(),
+            // En la web el lienzo sigue a su contenedor; en escritorio no hace nada.
+            fit_canvas_to_parent: true,
             ..Default::default()
         }),
         close_when_requested: false,
@@ -2733,6 +2735,12 @@ mod close_tests {
         };
         assert_eq!(s.active, Some(ajeno), "el marcador de la otra ventana sigue");
     }
+    #[test]
+    fn window_plugin_fits_canvas() {
+        let window = window_plugin().primary_window.expect("ventana primaria");
+        assert!(window.fit_canvas_to_parent, "el lienzo web debe seguir a su contenedor");
+    }
+
     #[test]
     fn la_ventana_del_cliente_no_se_cierra_sola() {
         let plugin = window_plugin();
