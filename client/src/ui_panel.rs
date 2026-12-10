@@ -5,7 +5,7 @@
 //! acción sigue existiendo pero debe ser descubrible con BOTONES visibles
 //! (más su atajo) sin leer código. Este módulo define el catálogo de botones
 //! del panel ([`ACTION_CATALOG`]), el contenido estático del overlay de ayuda
-//! ([`HELP_LINES`], tecla `?`) y el estado puro de visibilidad de ese overlay
+//! ([`HELP`], tecla `?`) y el estado puro de visibilidad de ese overlay
 //! ([`HelpOverlay`]) — todo testeable headless, sin Bevy.
 //!
 //! Contrato de "UN solo camino por acción": un botón NO reimplementa nada.
@@ -16,6 +16,8 @@
 //! `predefined_shape_key`). El habilitado visual del botón "Generar" reutiliza
 //! también ese predicado ([`generate_button_enabled`]): la política "no
 //! duplicar peticiones en vuelo" tiene UNA definición, no dos.
+
+use bevy_egui::egui;
 
 use crate::input_map;
 
@@ -277,140 +279,235 @@ pub fn palette_matches_with(query: &str, ai: bool) -> Vec<&'static ButtonSpec> {
         .collect()
 }
 
-/// Líneas de la ayuda del build actual (sin la línea `G` si no hay IA).
-pub fn help_lines() -> Vec<&'static str> {
-    help_lines_with(ai_available())
+/// Filas de la ayuda del build actual (sin la fila `G` si no hay IA).
+pub fn help_rows() -> Vec<&'static HelpRow> {
+    help_rows_with(ai_available())
 }
 
-/// [`help_lines`] con la disponibilidad de IA explícita (pura).
-pub fn help_lines_with(ai: bool) -> Vec<&'static str> {
-    HELP_LINES.iter().copied().filter(|l| ai || !l.starts_with("G  ")).collect()
+/// [`help_rows`] con la disponibilidad de IA explícita (pura).
+pub fn help_rows_with(ai: bool) -> Vec<&'static HelpRow> {
+    HELP.iter().filter(|r| ai || !r.is_key("G")).collect()
 }
 
-/// Contenido estático del overlay de ayuda (tecla o botón `?`), en ASCII
-/// puro (ver [`ACTION_CATALOG`]). Es la cara HUMANA del mapa de atajos; la
-/// referencia técnica sigue siendo la tabla del doc-comment de `input_map`.
-pub const HELP_LINES: &[&str] = &[
-    "Atajos de teclado",
-    "",
-    "E             Modo editor 2D: disenar el crease pattern",
-    "  D / S / A   Herramienta: Dibujar / Seleccionar / Axiomas",
-    "  T           ARBOL: describes la FORMA con un muneco de palos y el",
-    "              motor DERIVA el patron. Una punta = una solapa. El",
-    "              patron queda atenuado y no roba el raton mientras tanto.",
-    "  P           Vuelve a los pliegues (lo mismo que elegir una",
-    "              herramienta o una pluma)",
-    "  [Dibujar]",
-    "  Arrastrar   BIzq dibuja un trazo (snap: rejilla con familias",
-    "              H/V y diagonales 45, extremos, cruces, medios,",
-    "              guias y angulos de 22.5)",
-    "  Ctrl        Al dibujar: snapea a CUALQUIER punto de la linea",
-    "              mas cercana (como ORIPA)",
-    "  BDer        Borra el trazo cercano al cursor",
-    "  M / V / X   Pluma montana / valle / corte. Elegir pluma ACTIVA la",
-    "              herramienta Dibujar: pulsas y ya puedes trazar.",
-    "  [Corte]     Son TIJERAS: recorta el papel de BORDE A BORDE y se queda",
-    "              el trozo mayor, asi un cuadrado llega a ser rombo u octagono.",
-    "              Un trazo que NO cruza el papel se rechaza con aviso (no deja",
-    "              linea). Ctrl+Z deshace el recorte; 'Empezar de cero' deja",
-    "              la hoja cuadrada en blanco (borra recortes, trazos y guias).",
-    "  C           Cambia montana<->valle del trazo cercano",
-    "  [Fase Arbol]  Una punta del muneco = una solapa del modelo.",
-    "  Click       En vacio: nueva punta desde el nodo blanco (o el 1o).",
-    "              Sobre un nodo: seleccionarlo. Arrastrar: moverlo.",
-    "  Supr        Borra el nodo seleccionado (solo puntas: borrar una",
-    "              union partiria el muneco)",
-    "  Shift+T     GENERAR el patron: empaqueta las puntas y rellena con la molecula universal.",
-    "              y rellena con la molecula universal. La escala hallada",
-    "              es COTA INFERIOR: el empaquetado optimo es NP-duro.",
-    "  [Seleccionar]",
-    "  Click       Selecciona (Ctrl anade/quita; vacio deselecciona)",
-    "  Arrastrar   desde extremo: mueve el extremo; desde el trazo:",
-    "              mueve la seleccion; desde vacio: rubber-band",
-    "  BDer        Menu contextual (copiar, pegar, agrupar...)",
-    "  Supr        Borra la seleccion",
-    "  Ctrl+C/V/D  Copiar / pegar / duplicar la seleccion",
-    "  [Restric.]  Con 1-2 elementos: anade restricciones (paralela,",
-    "              perpendicular, angulo, longitud, coincidencia,",
-    "              simetria). 'Resolver' ajusta la geometria; arrastrar",
-    "              re-resuelve fijando lo arrastrado. Verde=OK, amarillo=",
-    "              redundante, rojo=violada.",
-    "  [Axiomas]   Elige O1..O7, Incentro o por Valor en el panel; clic",
-    "              aporta punto o recta (segun pida: puntos snapeados,",
-    "              rectas del trazo/guia/borde mas cercano). Modo de",
-    "              salida: Referencia o crease Montana/Valle. Al",
-    "              completarse genera la construccion; Esc deshace.",
-    "  Enter       Pasa el patron a 3D: rigido certificado si pliega 1-GDL, y",
-    "              si no por FISICA. Entra SIN plegar: la rueda pliega a mano y",
-    "              Espacio anima.",
-    "  F6          Plegar por FISICA: aproximado, pero pliega patrones sin",
-    "              trayectoria rigida (el origami complejo no la tiene)",
-    "  Ctrl+Z / Y  Deshacer / rehacer el dibujo",
-    "  Rueda       Zoom al cursor",
-    "  H           Herramienta MANO: el boton izquierdo mueve el papel",
-    "              desde cualquier sitio (como en Figma/Illustrator).",
-    "  ESPACIO+BIzq  Mano TEMPORAL mientras Espacio este pulsado; tambien",
-    "              BCen. Mientras tanto NINGUNA herramienta dibuja.",
-    "  F           Reencuadra el papel (y lo endereza)",
-    "  R / Shift+R Gira la VISTA 15 grados en un sentido o en el otro (panel",
-    "              del papel: botones de giro y 0 grados para enderezar).",
-    "  Bordes      Arrastra desde la banda de regla para crear una GUIA",
-    "              (snapeable; soltarla fuera del papel la elimina)",
-    "  Ctrl+K      Paleta de comandos (todas las acciones, filtrables)",
-    "  [Archivo]   Menu Archivo: Nuevo/Abrir/Guardar proyecto (.origami),",
-    "              Importar patron (FOLD, .cp de ORIPA, SVG o PNG de rejilla),",
-    "              exportar FOLD,",
-    "              y exportar el PATRON a PDF,",
-    "              imagen PNG o SVG. Cada uno pide PERFIL: 'Color' es la",
-    "              leyenda de ORIPA (montana roja, valle azul, borde y",
-    "              corte negros); 'Impresion' va todo en negro con el valle",
-    "              discontinuo, lo unico que sobrevive a una laser B/N.",
-    "              El PDF lleva leyenda y la ESCALA impresa en mm: imprime",
-    "              al 100% (sin ajuste de pagina) y el tamano se respeta.",
-    "              En el navegador exportar DESCARGA y abrir/importar es",
-    "              PEGAR el JSON.",
-    "              Autoguardado cada 20s; al arrancar ofrece recuperarlo.",
-    "  (en vivo)   Vertice verde: pliega plano en local (Kawasaki +",
-    "              Maekawa + Big-Little-Big y crimp).",
-    "              Rojo: viola Kawasaki (ningun M/V lo salva).",
-    "              Ambar: pasa Kawasaki pero ese M/V no pliega plano.",
-    "              Borde ambar: al trazado le falta cerrar (colgante).",
-    "              OJO: el verde es LOCAL, vertice a vertice. Que todos",
-    "              plieguen plano NO implica que el patron lo haga (eso",
-    "              es NP-hard), ni que exista plegado rigido 1-GDL (solo",
-    "              tiras lo certifican). Enter da el veredicto completo.",
-    "",
-    "ARRASTRA BIzq GIRA el modelo 3D hacia cualquier lado.",
-    "              Sin modos y sin teclas: agarras y giras.",
-    "Shift+BIzq    TRASLADA el modelo (pan).",
-    "CLICK BIzq    Selecciona (pulsar y soltar SIN arrastrar).",
-    "Ctrl+click    Anadir/quitar de la seleccion.",
-    "",
-    "[Menu IA]     Generar, candidatos y presets viven en el menu IA",
-    "              (fuera del papel); tambien por atajo:",
-    "G             Generar candidatos (IA, ai-service)",
-    "RePag/AvPag   Candidato anterior / siguiente",
-    "1 / 2         Forma predefinida: domo / puente",
-    "Espacio       Play/pausa de la animacion de plegado (rigida o fisica)",
-    "F5            Simular fisica del papel (relajacion elastica con",
-    "              energias de estiramiento/flexion y colision continua)",
-    "Rueda         Plegar / desplegar a mano (trayectoria rigida o fisica)",
-    "Tab           Vista 3D <-> patron 2D",
-    "Ctrl+E        Traer el patron que se ve en 3D al EDITOR para modificarlo",
-    "              (presets, candidatos de la IA y patrones importados)",
-    "Izq/Der       Retroceder / avanzar un frame",
-    "Ctrl+Z / Y    Deshacer / rehacer",
-    "F             Encuadrar seleccion (o el modelo)",
-    "F1/F2/F3      Preset de input: Blender/Maya/CAD",
-    "?             Mostrar/ocultar esta ayuda",
-    "",
-    "Camara: los presets NO se han tocado y siguen valiendo",
-    "(BIzq/BCen/BDer = boton del raton)",
-    "  Blender   orbita BCen (o Alt+BIzq), panea Shift+BCen",
-    "  Maya      orbita Alt+BIzq, panea Alt/Shift+BCen, zoom Alt+BDer",
-    "  CAD       orbita Shift+BCen, panea BCen",
-    "  Ctrl+Rueda  zoom al cursor (todos los presets)",
+/// Una fila de la ayuda: un encabezado de sección o un par tecla/descripción.
+/// La descripción se parte en líneas dentro de su columna (ver `help_grid`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HelpRow {
+    /// Encabezado de un grupo de atajos.
+    Section(&'static str),
+    /// Tecla (o gesto) y lo que hace.
+    Key(&'static str, &'static str),
+}
+
+impl HelpRow {
+    /// `true` si es la fila de ESA tecla.
+    pub fn is_key(&self, keys: &str) -> bool {
+        matches!(self, HelpRow::Key(k, _) if *k == keys)
+    }
+}
+
+/// Contenido del overlay de ayuda (tecla o botón `?`). Es la cara HUMANA del
+/// mapa de atajos; la referencia técnica sigue siendo la tabla del
+/// doc-comment de `input_map`. Texto en español con acentos: lo pinta la
+/// fuente proporcional de egui, que sí los trae.
+pub const HELP: &[HelpRow] = &[
+    HelpRow::Section("Editor 2D"),
+    HelpRow::Key("E", "Modo editor 2D: diseñar el patrón de pliegues"),
+    HelpRow::Key("D / S / A", "Herramienta: Dibujar / Seleccionar / Axiomas"),
+    HelpRow::Key(
+        "T",
+        concat!(
+            "ÁRBOL: describes la FORMA con un muñeco de palos y el motor DERIVA el patrón. ",
+            "Una punta = una solapa. El patrón queda atenuado y no roba el ratón mientras tanto."
+        ),
+    ),
+    HelpRow::Key("P", "Vuelve a los pliegues (lo mismo que elegir una herramienta o una pluma)"),
+    HelpRow::Key("H", "Herramienta MANO: el botón izquierdo mueve el papel desde cualquier sitio"),
+    HelpRow::Key(
+        "Espacio+BIzq",
+        "Mano TEMPORAL mientras Espacio esté pulsado; también BCen. Ninguna herramienta dibuja.",
+    ),
+    HelpRow::Key("F", "Reencuadra el papel (y lo endereza)"),
+    HelpRow::Key(
+        "R / Shift+R",
+        "Gira la VISTA 15 grados en un sentido o en el otro (el panel del papel endereza)",
+    ),
+    HelpRow::Key(
+        "Bordes",
+        "Arrastra desde la banda de regla para crear una GUÍA (soltarla fuera del papel la elimina)",
+    ),
+    HelpRow::Key("Ctrl+K", "Paleta de comandos (todas las acciones, filtrables)"),
+    HelpRow::Key("Ctrl+Z / Y", "Deshacer / rehacer el dibujo"),
+    HelpRow::Key("Rueda", "Zoom al cursor"),
+    HelpRow::Section("Dibujar"),
+    HelpRow::Key(
+        "Arrastrar",
+        concat!(
+            "BIzq dibuja un trazo (con imán a la rejilla de familias H/V y diagonales de 45°, ",
+            "extremos, cruces, medios, guías y ángulos de 22,5°)"
+        ),
+    ),
+    HelpRow::Key("Ctrl", "Al dibujar: se pega a CUALQUIER punto de la línea más cercana (como ORIPA)"),
+    HelpRow::Key("BDer", "Borra el trazo cercano al cursor"),
+    HelpRow::Key(
+        "M / V / X",
+        "Pluma montaña / valle / corte. Elegir pluma ACTIVA la herramienta Dibujar.",
+    ),
+    HelpRow::Key("C", "Cambia montaña/valle del trazo cercano"),
+    HelpRow::Key(
+        "Corte",
+        concat!(
+            "Son TIJERAS: recorta el papel de BORDE A BORDE y se queda el trozo mayor, así un ",
+            "cuadrado llega a ser rombo u octógono. Un trazo que NO cruza el papel se rechaza ",
+            "con aviso. Ctrl+Z deshace el recorte; «Empezar de cero» deja la hoja cuadrada en ",
+            "blanco."
+        ),
+    ),
+    HelpRow::Section("Seleccionar"),
+    HelpRow::Key("Click", "Selecciona (Ctrl añade o quita; en vacío deselecciona)"),
+    HelpRow::Key(
+        "Arrastrar",
+        "Desde un extremo lo mueve; desde el trazo mueve la selección; desde vacío, rectángulo",
+    ),
+    HelpRow::Key("BDer", "Menú contextual (copiar, pegar, agrupar...)"),
+    HelpRow::Key("Supr", "Borra la selección"),
+    HelpRow::Key("Ctrl+C/V/D", "Copiar / pegar / duplicar la selección"),
+    HelpRow::Key(
+        "Restricciones",
+        concat!(
+            "Con 1-2 elementos: añade restricciones (paralela, perpendicular, ángulo, ",
+            "longitud, coincidencia, simetría). «Resolver» ajusta la geometría. ",
+            "Verde = OK, amarillo = redundante, rojo = violada."
+        ),
+    ),
+    HelpRow::Key(
+        "Axiomas",
+        concat!(
+            "Elige O1..O7, Incentro o por Valor en el panel; cada clic aporta un punto o una ",
+            "recta. Salida: Referencia o pliegue Montaña/Valle. Esc deshace."
+        ),
+    ),
+    HelpRow::Section("Fase árbol"),
+    HelpRow::Key("Click", "En vacío: nueva punta desde el nodo blanco. Sobre un nodo: seleccionarlo."),
+    HelpRow::Key("Supr", "Borra el nodo seleccionado (solo puntas: borrar una unión partiría el muñeco)"),
+    HelpRow::Key(
+        "Shift+T",
+        concat!(
+            "GENERAR el patrón: empaqueta las puntas y rellena con la molécula universal. ",
+            "La escala hallada es COTA INFERIOR: el empaquetado óptimo es NP-duro."
+        ),
+    ),
+    HelpRow::Section("Plegar en 3D"),
+    HelpRow::Key(
+        "Enter",
+        concat!(
+            "Pasa el patrón a 3D: rígido certificado si pliega con 1 grado de libertad y, si ",
+            "no, por FÍSICA. Entra SIN plegar: la rueda pliega a mano y Espacio anima."
+        ),
+    ),
+    HelpRow::Key(
+        "F6",
+        "Plegar por FÍSICA: aproximado, pero pliega patrones sin trayectoria rígida",
+    ),
+    HelpRow::Key(
+        "F5",
+        "Simular física del papel (relajación elástica con colisión continua)",
+    ),
+    HelpRow::Key("Tab", "Vista 3D / patrón 2D"),
+    HelpRow::Key(
+        "Ctrl+E",
+        "Traer el patrón que se ve en 3D al EDITOR (presets, candidatos de la IA e importados)",
+    ),
+    HelpRow::Key("Espacio", "Play/pausa de la animación de plegado (rígida o física)"),
+    HelpRow::Key("Rueda", "Plegar / desplegar a mano"),
+    HelpRow::Key("Izq/Der", "Retroceder / avanzar un fotograma"),
+    HelpRow::Key("ARRASTRA BIzq", "GIRA el modelo 3D hacia cualquier lado. Sin modos ni teclas."),
+    HelpRow::Key("Shift+BIzq", "TRASLADA el modelo"),
+    HelpRow::Key("CLICK BIzq", "Selecciona (pulsar y soltar SIN arrastrar)"),
+    HelpRow::Key("Ctrl+click", "Añadir o quitar de la selección"),
+    HelpRow::Section("Archivo"),
+    HelpRow::Key(
+        "Menú Archivo",
+        concat!(
+            "Nuevo, Abrir y Guardar proyecto (.origami). Importar patrón (FOLD, .cp de ORIPA, ",
+            "SVG, PDF o PNG de rejilla). Exportar el patrón a FOLD, PDF, PNG o SVG."
+        ),
+    ),
+    HelpRow::Key(
+        "Perfiles",
+        concat!(
+            "«Color» es la leyenda de ORIPA (montaña roja, valle azul, borde y corte negros); ",
+            "«Impresión» va todo en negro con el valle discontinuo, lo único que sobrevive a una ",
+            "láser en blanco y negro."
+        ),
+    ),
+    HelpRow::Key(
+        "PDF",
+        concat!(
+            "Lleva leyenda y la ESCALA impresa en mm: imprime al 100 % (sin ajuste de página) ",
+            "y el tamaño se respeta."
+        ),
+    ),
+    HelpRow::Key(
+        "Navegador",
+        "Exportar DESCARGA y abrir/importar es PEGAR el JSON. Autoguardado cada 20 s.",
+    ),
+    HelpRow::Section("Validación en vivo"),
+    HelpRow::Key("Verde", "Pliega plano en local (Kawasaki + Maekawa + Big-Little-Big y crimp)"),
+    HelpRow::Key("Rojo", "Viola Kawasaki: ningún montaña/valle lo salva"),
+    HelpRow::Key("Ámbar", "Pasa Kawasaki, pero esa asignación montaña/valle no pliega plano"),
+    HelpRow::Key("Borde ámbar", "Al trazado le falta cerrar (colgante)"),
+    HelpRow::Key(
+        "OJO",
+        concat!(
+            "El verde es LOCAL, vértice a vértice. Que todos plieguen plano NO implica que el ",
+            "patrón lo haga (eso es NP-duro), ni que exista plegado rígido 1-GDL (solo las ",
+            "tiras lo certifican). Enter da el veredicto completo."
+        ),
+    ),
+    HelpRow::Section("Menú IA"),
+    HelpRow::Key("G", "Generar candidatos (IA, ai-service)"),
+    HelpRow::Key("RePag/AvPag", "Candidato anterior / siguiente"),
+    HelpRow::Key("1 / 2", "Forma predefinida: domo / puente"),
+    HelpRow::Section("General"),
+    HelpRow::Key("F", "Encuadrar selección (o el modelo)"),
+    HelpRow::Key("F1/F2/F3", "Preset de input: Blender / Maya / CAD"),
+    HelpRow::Key("?", "Mostrar u ocultar esta ayuda"),
+    HelpRow::Key(
+        "Cámara",
+        concat!(
+            "Blender: orbita BCen (o Alt+BIzq), panea Shift+BCen. Maya: orbita Alt+BIzq, ",
+            "panea Alt/Shift+BCen, zoom Alt+BDer. CAD: orbita Shift+BCen, panea BCen."
+        ),
+    ),
+    HelpRow::Key("Ctrl+Rueda", "Zoom al cursor (todos los presets)"),
 ];
+
+/// Pinta la ayuda como cuadrícula tecla/descripción. La descripción se parte
+/// en líneas dentro de su columna, de modo que la continuación no cae bajo las
+/// teclas. Devuelve la respuesta de la cuadrícula (su `rect` es lo ocupado).
+pub fn help_grid(ui: &mut egui::Ui, rows: &[HelpRow]) -> egui::Response {
+    egui::Grid::new("help_grid")
+        .num_columns(2)
+        .spacing([12.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            for row in rows {
+                match row {
+                    HelpRow::Section(title) => {
+                        ui.heading(*title);
+                        ui.label("");
+                    }
+                    HelpRow::Key(keys, desc) => {
+                        ui.label(egui::RichText::new(*keys).monospace().strong());
+                        ui.add(egui::Label::new(*desc).wrap());
+                    }
+                }
+                ui.end_row();
+            }
+        })
+        .response
+}
 
 /// Estado puro de visibilidad del overlay de ayuda. Nace oculto (la ayuda es
 /// opcional, no un tutorial de arranque); `toggle` alterna.
@@ -435,6 +532,17 @@ impl HelpOverlay {
 mod tests {
     use super::*;
 
+    /// Toda la ayuda como texto plano: «tecla descripción» por fila.
+    fn help_text() -> String {
+        HELP.iter()
+            .map(|r| match r {
+                HelpRow::Section(t) => (*t).to_string(),
+                HelpRow::Key(k, d) => format!("{k} {d}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     /// GARANTIZA (4.4 → 7.3): cada acción de [`UiAction`] tiene EXACTAMENTE una
     /// SUPERFICIE primaria (barra o menú) — todas descubribles desde la UI,
     /// ninguna repetida. El contrato del pivot de Fase 4 sobrevive al cambio de
@@ -453,9 +561,8 @@ mod tests {
     }
 
     /// GARANTIZA: toda etiqueta anuncia su atajo entre paréntesis (el atajo es
-    /// descubrible desde el propio botón) y es ASCII puro, igual que la ayuda
-    /// (la fuente embebida `default_font` no cubre flechas ni acentos y un
-    /// glifo ausente se pinta como hueco).
+    /// descubrible desde el propio botón) y es ASCII puro (la fuente embebida
+    /// `default_font` no cubre flechas y un glifo ausente se pinta como hueco).
     #[test]
     fn labels_announce_shortcut_and_are_ascii() {
         for spec in ACTION_CATALOG {
@@ -465,9 +572,6 @@ mod tests {
                 spec.label
             );
             assert!(spec.label.is_ascii(), "etiqueta no ASCII: {:?}", spec.label);
-        }
-        for line in HELP_LINES {
-            assert!(line.is_ascii(), "línea de ayuda no ASCII: {line:?}");
         }
     }
 
@@ -521,14 +625,69 @@ mod tests {
         assert_eq!(palette_matches_with("", false).len(), ACTION_CATALOG.len() - 1);
     }
 
-    /// GARANTIZA (4.3): la línea `G` de la ayuda solo existe con IA.
+    /// GARANTIZA (4.3): la fila `G` de la ayuda solo existe con IA.
     #[test]
     fn sin_ia_la_ayuda_no_menciona_la_tecla_g() {
-        let linea_g = |ai| help_lines_with(ai).iter().any(|l| l.starts_with("G  "));
-        assert!(linea_g(true));
-        assert!(!linea_g(false), "sin IA no se anuncia un atajo que no hace nada");
-        assert_eq!(help_lines_with(true).len(), HELP_LINES.len());
-        assert_eq!(help_lines_with(false).len(), HELP_LINES.len() - 1);
+        let fila_g = |ai| help_rows_with(ai).iter().any(|r| r.is_key("G"));
+        assert!(fila_g(true));
+        assert!(!fila_g(false), "sin IA no se anuncia un atajo que no hace nada");
+        assert_eq!(help_rows_with(true).len(), HELP.len());
+        assert_eq!(help_rows_with(false).len(), HELP.len() - 1);
+    }
+
+    /// GARANTIZA (#4): ninguna descripción se repite (Shift+T salía dos veces).
+    #[test]
+    fn help_has_no_duplicated_descriptions() {
+        let mut vistas = std::collections::HashSet::new();
+        for fila in HELP {
+            if let HelpRow::Key(_, desc) = fila {
+                assert!(vistas.insert(*desc), "descripción repetida: {desc:?}");
+            }
+        }
+        let shift_t = HELP.iter().filter(|r| r.is_key("Shift+T")).count();
+        assert_eq!(shift_t, 1, "Shift+T una sola vez");
+    }
+
+    /// GARANTIZA (#4): la sección de archivo cita la importación de PDF.
+    #[test]
+    fn help_mentions_pdf_import() {
+        let importar = HELP.iter().any(|r| match r {
+            HelpRow::Key(_, d) => d.contains("Importar") && d.contains("PDF"),
+            _ => false,
+        });
+        assert!(importar, "la ayuda debe decir que se importa PDF");
+    }
+
+    /// GARANTIZA (#4): sin los sustitutos ASCII de antes («disenar», «muneco»,
+    /// «patron »...): la ayuda lleva acentos y ñ.
+    #[test]
+    fn help_text_is_accented_not_ascii_stand_ins() {
+        let todo = help_text();
+        for malo in ["disenar", "muneco", "patron ", "montana", "anade", "tamano", "ARBOL"] {
+            assert!(!todo.contains(malo), "queda un sustituto ASCII: {malo:?}");
+        }
+        for bueno in ["diseñar", "muñeco", "patrón", "montaña"] {
+            assert!(todo.contains(bueno), "falta {bueno:?} con su acento");
+        }
+    }
+
+    /// GARANTIZA (#4): una descripción larga se parte DENTRO de la columna de
+    /// descripción: la cuadrícula no pasa del ancho disponible.
+    #[test]
+    fn help_grid_wraps_long_descriptions_inside_the_width() {
+        let largo =
+            "una descripción muy larga que no cabe en una sola línea a 520 píxeles y debe partirse";
+        let rows = [HelpRow::Key("Ctrl+K", largo), HelpRow::Key("F", "corta")];
+        let ctx = egui::Context::default();
+        let mut ancho = f32::MAX;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::SidePanel::left("h").exact_width(520.0).show(ctx, |ui| {
+                    ancho = help_grid(ui, &rows).rect.width();
+                });
+            });
+        }
+        assert!(ancho <= 520.0, "la cuadrícula mide {ancho}");
     }
 
     /// GARANTIZA: el overlay de ayuda nace oculto y `toggle` alterna ida y
@@ -549,7 +708,7 @@ mod tests {
     /// en falta.
     #[test]
     fn help_covers_all_shortcuts() {
-        let joined = HELP_LINES.join("\n");
+        let joined = help_text();
         for needle in [
             "G",
             "RePag",
@@ -571,7 +730,7 @@ mod tests {
             "M / V",
             "Enter",
             "BDer",
-            "montana",
+            "montaña",
             // Navegación 3D (5.8): el arrastre izquierdo GIRA, Shift traslada y
             // el click selecciona. Ya no se busca "P " ni "manita": la
             // herramienta mano se retiró porque paneaba (traslación) cuando lo

@@ -819,9 +819,9 @@ fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
         .default_width(520.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                // Se salta la primera línea ("Atajos de teclado"): ya es el
-                // título de la ventana.
-                ui.monospace(ui_panel::help_lines()[1..].join("\n"));
+                let rows: Vec<ui_panel::HelpRow> =
+                    ui_panel::help_rows().into_iter().copied().collect();
+                ui_panel::help_grid(ui, &rows);
             });
         });
     if open != overlay.is_visible() {
