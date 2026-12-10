@@ -649,6 +649,8 @@ impl Plugin for ClientPlugin {
         // «Exportar» desde la lista entrega el `.origami` en las dos plataformas
         // («Guardar como…» en escritorio, descarga en el navegador).
         app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
+        // El «documento cargado» de la barra de estado caduca solo.
+        app.add_systems(Update, file_io::expire_loaded_status);
         // El diálogo de alerta de un import fallido, en las DOS pantallas: lo que la
         // lista (o un arrastre) no pudo importar pasa a él, y «Abrir igualmente como
         // .cp» lo adopta el editor.
