@@ -1031,7 +1031,7 @@ pub fn paint_project_header(
         SaveIndicator::ReadOnly => egui::Color32::GRAY,
         SaveIndicator::Error => egui::Color32::from_rgb(210, 70, 60),
     };
-    let label = ui.colored_label(color, indicator.label());
+    let label = paint_indicator(ui, indicator, color);
     // El detalle (por qué falló) en un globo.
     if let Some(detail) = session.problem_text() {
         label.on_hover_text(&detail);
@@ -1044,6 +1044,42 @@ pub fn paint_project_header(
     if let Some(action) = clicked {
         session.apply(action);
     }
+}
+
+/// Todos los estados del indicador, para medir el más ancho.
+const ALL_INDICATORS: [SaveIndicator; 5] = [
+    SaveIndicator::Saved,
+    SaveIndicator::Saving,
+    SaveIndicator::Unsaved,
+    SaveIndicator::ReadOnly,
+    SaveIndicator::Error,
+];
+
+/// Ancho que reserva el indicador: el del texto MÁS LARGO de todos los estados, para que lo que
+/// va después en la barra no salte al pasar de «Guardado» a «Sin guardar» o «Guardando…».
+fn indicator_slot_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ALL_INDICATORS
+        .iter()
+        .map(|i| {
+            ui.painter().layout_no_wrap(i.label().to_string(), font.clone(), egui::Color32::WHITE)
+        })
+        .map(|galley| galley.size().x)
+        .fold(0.0, f32::max)
+}
+
+/// Pinta el indicador de guardado en un hueco de ancho fijo.
+fn paint_indicator(
+    ui: &mut egui::Ui,
+    indicator: SaveIndicator,
+    color: egui::Color32,
+) -> egui::Response {
+    let width = indicator_slot_width(ui);
+    let height = ui.spacing().interact_size.y;
+    ui.add_sized(
+        [width, height],
+        egui::Label::new(egui::RichText::new(indicator.label()).color(color)),
+    )
 }
 
 /// Una línea del diálogo de despedida: el texto y si es una advertencia (en rojo).
@@ -2595,7 +2631,11 @@ mod header_tests {
     /// Pinta el nombre del proyecto en un `Context` sin ventana; con `click` pulsa en el centro
     /// del nombre (el rectangulo se mide en un fotograma previo, igual de colocado).
     fn paint_name(ctx: &egui::Context, s: &mut ProjectSessionRes, click: bool) -> egui::Rect {
-        fn run(ctx: &egui::Context, input: egui::RawInput, s: &mut ProjectSessionRes) -> egui::Rect {
+        fn run(
+            ctx: &egui::Context,
+            input: egui::RawInput,
+            s: &mut ProjectSessionRes,
+        ) -> egui::Rect {
             let mut rect = egui::Rect::NOTHING;
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
@@ -2622,6 +2662,31 @@ mod header_tests {
             }
         }
         rect
+    }
+
+    /// El hueco del indicador mide lo mismo en «Guardado», «Sin guardar» y «Guardando…»: lo que
+    /// viene detras en la barra no se desplaza al cambiar de estado.
+    #[test]
+    fn save_indicator_width_is_equal_in_all_states() {
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        for state in [SaveIndicator::Saved, SaveIndicator::Unsaved, SaveIndicator::Saving] {
+            let mut width = 0.0;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        width = paint_indicator(ui, state, egui::Color32::WHITE).rect.width();
+                    });
+                });
+            });
+            widths.push(width);
+        }
+        assert!(widths[0] > 0.0, "el indicador ocupa sitio");
+        assert_eq!(widths[0], widths[1], "Guardado y Sin guardar");
+        assert_eq!(widths[1], widths[2], "Sin guardar y Guardando");
+        // Y es al menos tan ancho como el texto mas largo.
+        let longest = ALL_INDICATORS.iter().map(|i| i.label().chars().count()).max().unwrap();
+        assert!(widths[0] >= longest as f32, "cabe el texto mas largo ({longest} letras)");
     }
 
     /// Un proyecto recien abierto muestra su nombre sin edicion pendiente.
