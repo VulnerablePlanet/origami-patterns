@@ -1220,10 +1220,10 @@ pub fn mv_assign_panel(
         mv.keep_current = Some(keep);
     }
     if mv.calculating() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(mv.progress_text().unwrap_or_else(|| "Calculando: preparando…".to_string()));
-        });
+        progress_row(
+            ui,
+            mv.progress_text().unwrap_or_else(|| "Calculando: preparando…".to_string()),
+        );
         if ui.button(CANCEL).on_hover_text("detiene el cálculo; el patrón no cambia").clicked() {
             mv.cancel();
             mv.message = None;
@@ -1359,6 +1359,15 @@ pub fn draw_roles_2d(
     }
 }
 
+/// Una fila «rueda + texto» que se PARTE en lineas en vez de ensanchar el panel.
+fn progress_row(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.horizontal_wrapped(|ui| {
+        ui.spinner();
+        ui.label(text);
+    })
+    .response
+}
+
 /// Las propuestas: buscandolas (con su fase y «Cancelar») o la lista, cada una con «Aceptar».
 /// Ninguna se aplica sola. Devuelve el sitio de la que se pulso para verla.
 fn proposals_section(
@@ -1367,14 +1376,11 @@ fn proposals_section(
     document: &EditorDocument,
 ) -> Option<(f64, f64)> {
     if let Some(p) = &mv.proposing {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            let what = match p.phase {
-                Some(phase) => format!("{} ({}/{})", proposal_phase_label(phase), p.done, p.total),
-                None => "preparando…".to_string(),
-            };
-            ui.label(format!("Buscando propuestas: {what}"));
-        });
+        let what = match p.phase {
+            Some(phase) => format!("{} ({}/{})", proposal_phase_label(phase), p.done, p.total),
+            None => "preparando…".to_string(),
+        };
+        progress_row(ui, format!("Buscando propuestas: {what}"));
         if ui.button(CANCEL).clicked() {
             mv.proposing = None;
         }
@@ -1466,6 +1472,23 @@ mod tests {
     use super::*;
     use editor_core::generators;
     use engine::planar::SegmentAssignment;
+
+    /// GARANTIZA (#7): la fila de progreso se PARTE en lugar de ensanchar el
+    /// panel: con un texto de 200 caracteres no pasa del ancho disponible.
+    #[test]
+    fn progress_row_wraps_inside_the_available_width() {
+        let ctx = egui::Context::default();
+        let text = "Calculando: ".to_string() + &"palabra ".repeat(30);
+        let mut width = f32::MAX;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::SidePanel::left("t").exact_width(300.0).show(ctx, |ui| {
+                    width = progress_row(ui, &text).rect.width();
+                });
+            });
+        }
+        assert!(width <= 300.0, "la fila mide {width}, mas que el panel");
+    }
 
     fn erased(mut doc: EditorDocument) -> EditorDocument {
         let ids: Vec<ElementId> = doc.elements().iter().map(|e| e.id).collect();

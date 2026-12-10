@@ -66,6 +66,40 @@ pub(crate) const MORE_ACTIONS_ICON: &str = "…";
 /// está en ninguna fuente de egui; «🗙» (U+1F5D9) es el que usa la propia egui.
 pub(crate) const CLOSE_ICON: &str = "🗙";
 
+/// Ancho minimo y maximo del panel del editor. Sin tope, una fila que no se
+/// parte (un texto de progreso largo) ensanchaba el panel y se comia el lienzo.
+pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
+pub(crate) const PANEL_MAX_WIDTH: f32 = 360.0;
+
+/// El panel izquierdo del editor: ancho acotado y contenido desplazable. El
+/// limite se sostiene aunque aparezca otro widget que no se parta.
+pub(crate) fn editor_side_panel<R>(
+    ctx: &egui::Context,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<egui::containers::scroll_area::ScrollAreaOutput<R>> {
+    egui::SidePanel::left("editor_panel")
+        .default_width(230.0)
+        .width_range(PANEL_MIN_WIDTH..=PANEL_MAX_WIDTH)
+        .show(ctx, |ui| {
+            // `ScrollArea::vertical` EXPANDE su ancho al del contenido que no se
+            // parte (medido en egui 0.33.3: `(false, false) => max(content)`), y
+            // el panel se ensancha con el. Se dibuja en un hijo recortado al
+            // rectangulo disponible y al panel solo se le reserva ese rectangulo.
+            let rect = ui.available_rect_before_wrap();
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let out = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut child, add_contents);
+            ui.allocate_rect(rect, egui::Sense::hover());
+            out
+        })
+}
+
 /// Panel izquierdo + menú contextual + diálogo de violaciones.
 #[allow(clippy::too_many_arguments)]
 pub fn editor_panels(
@@ -93,7 +127,7 @@ pub fn editor_panels(
     }
     let mut mutated = false;
 
-    egui::SidePanel::left("editor_panel").default_width(230.0).show(ctx, |ui| {
+    editor_side_panel(ctx, |ui| {
         ui.add_space(4.0);
         let current = stage.0.current();
         // UNA fila para todo: las tres herramientas de pliegue y el ARBOL.
@@ -1295,6 +1329,75 @@ mod tests {
         assert!(matches!(feedback, BuildFeedback::Idle), "el aviso de construccion");
         assert_eq!(focus, None, "la cruz del enfoque");
         assert!(view.is_none(), "la vista se reconstruye encuadrando la hoja nueva");
+    }
+}
+
+#[cfg(test)]
+mod side_panel_tests {
+    use super::*;
+
+    fn frames(
+        ctx: &egui::Context,
+        n: usize,
+        mut ui_fn: impl FnMut(&egui::Context) -> (egui::Rect, egui::Vec2),
+    ) -> (egui::Rect, egui::Vec2) {
+        let mut out = (egui::Rect::NOTHING, egui::Vec2::ZERO);
+        for _ in 0..n {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 640.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| out = ui_fn(ctx));
+        }
+        out
+    }
+
+    /// GARANTIZA (#7): un texto largo en una sola fila NO ensancha el panel
+    /// del editor: egui guarda el ancho del fotograma anterior, asi que se
+    /// mide tras varios fotogramas.
+    #[test]
+    fn panel_width_is_bounded_with_long_content() {
+        let ctx = egui::Context::default();
+        let long = "Calculando: ".to_string() + &"x".repeat(200);
+        let (rect, _) = frames(&ctx, 6, |ctx| {
+            let r = editor_side_panel(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(&long);
+                });
+            });
+            (r.response.rect, r.inner.content_size)
+        });
+        assert!(
+            rect.width() <= PANEL_MAX_WIDTH + 1.0,
+            "ancho {} > {PANEL_MAX_WIDTH}",
+            rect.width()
+        );
+        assert!(
+            rect.width() >= PANEL_MIN_WIDTH - 1.0,
+            "ancho {} < {PANEL_MIN_WIDTH}",
+            rect.width()
+        );
+    }
+
+    /// GARANTIZA (#8): el contenido mas alto que la ventana se desplaza dentro
+    /// del panel (ScrollArea), en lugar de cortarse o empujar la pantalla.
+    #[test]
+    fn panel_scrolls_content_taller_than_the_window() {
+        let ctx = egui::Context::default();
+        let (rect, content) = frames(&ctx, 4, |ctx| {
+            let r = editor_side_panel(ctx, |ui| {
+                for i in 0..100 {
+                    ui.label(format!("fila {i}"));
+                }
+            });
+            (r.response.rect, r.inner.content_size)
+        });
+        assert!(rect.height() <= 640.0 + 1.0, "el panel cabe en la ventana: {}", rect.height());
+        assert!(content.y > 640.0, "el contenido {} desborda y se desplaza", content.y);
     }
 }
 
