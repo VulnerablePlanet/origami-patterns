@@ -2032,6 +2032,7 @@ pub fn editor_selection_prune(
 /// el editor activo y sin arrastre en curso. El undo/redo de plegado 3D
 /// (`app::undo_redo`) queda inactivo fuera de la vista 3D asentada por su
 /// propio gate: ambos historiales nunca compiten por la misma pulsación.
+#[allow(clippy::too_many_arguments)]
 pub fn editor_undo_redo(
     mode: Res<EditorModeRes>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -3269,7 +3270,11 @@ mod undo_view_tests {
         let (mut world, _) = world(paper(373.0), paper(2.0));
         world.run_system_once(editor_undo_redo).unwrap();
         assert_eq!(world.resource::<EditorDocumentRes>().0.paper_extent(), (373.0, 373.0));
-        assert_eq!(world.resource::<EditorViewRes>().0, None, "el papel cambio: hay que reencuadrar");
+        assert_eq!(
+            world.resource::<EditorViewRes>().0,
+            None,
+            "el papel cambio: hay que reencuadrar"
+        );
     }
 
     /// GARANTIZA: un deshacer que no cambia el papel conserva zoom y posicion.

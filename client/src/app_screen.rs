@@ -1399,19 +1399,21 @@ pub(crate) mod tests {
         assert!(!app.world().resource::<DropRes>().hovering());
     }
 
-    // ---- S1: el nombre del proyecto nuevo queda en edicion (PM-NEW-1) ----
+    // ---- S1: el proyecto nuevo entra SIN el titulo en edicion; se renombra con un clic ----
 
     #[test]
-    fn un_proyecto_nuevo_entra_con_el_nombre_en_edicion_y_escape_conserva_sin_titulo() {
+    fn un_proyecto_nuevo_entra_sin_el_nombre_en_edicion_y_escape_conserva_sin_titulo() {
         use crate::project_session::ProjectSessionRes;
         let mut app = app_en_proyectos();
         pedir(&mut app, Intent::New);
         hasta_el_editor(&mut app);
         {
             let s = app.world().resource::<ProjectSessionRes>();
-            assert!(s.is_renaming(), "el nombre esta en edicion");
-            assert_eq!(s.rename_text(), Some("Sin título 1"));
+            assert!(!s.is_renaming(), "el titulo no roba el foco: los atajos funcionan ya");
+            assert_eq!(s.name(), "Sin título 1");
         }
+        // El clic en el titulo empieza a renombrar; Escape conserva el nombre por defecto.
+        assert!(app.world_mut().resource_mut::<ProjectSessionRes>().begin_rename());
         app.world_mut().resource_mut::<ProjectSessionRes>().cancel_rename();
         let s = app.world().resource::<ProjectSessionRes>();
         assert!(!s.is_renaming());

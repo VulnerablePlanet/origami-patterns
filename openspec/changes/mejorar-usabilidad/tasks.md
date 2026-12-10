@@ -4,13 +4,13 @@ Strict TDD: RED (test nombrado, falla) → GREEN → REFACTOR. Un commit convenc
 
 ## Lote A (client, formats)
 
-- [ ] A.1 #1 RED `window_plugin_fits_canvas` en `client/src/main.rs`/plugin; GREEN `fit_canvas_to_parent: true`.
-- [ ] A.2 #5 RED `formats/src/pdf.rs`: bytes contienen `0xB7`/`0xF1`/`0xE1`, sin `EF BF BD`; GREEN `Content.buf: Vec<u8>`, `assemble(&[u8])`, pie acentuado; migrar tests a bytes.
-- [ ] A.3 #3 RED `undo_after_reset_refits_view` y `undo_same_paper_keeps_view` (`run_system_once`); GREEN `view_after_history` en `editor_ui.rs`.
-- [ ] A.4 #2 RED `new_project_not_renaming` y `click_title_starts_rename`; GREEN quitar `begin_rename`/`rename_on_open` (`projects_ui.rs`, `project_session.rs`).
-- [ ] A.5 #18 RED ancho del indicador igual en «Guardado/Sin guardar/Guardando…» (egui headless); GREEN ancho fijo con `layout_no_wrap`.
-- [ ] A.6 #17 RED `durability_view(BestEffort, ack=false)` ⇒ `footer.text == None`; GREEN `Footer.text: Option<&str>` (`web_storage.rs`, `web_durability.rs`).
-- [ ] A.7 Cierre: fmt, clippy `-p client -p formats`, tests, push, `graphify update .`.
+- [x] A.1 #1 RED `window_plugin_fits_canvas` en `client/src/main.rs`/plugin; GREEN `fit_canvas_to_parent: true`.
+- [x] A.2 #5 RED `formats/src/pdf.rs`: bytes contienen `0xB7`/`0xF1`/`0xE1`, sin `EF BF BD`; GREEN `Content.buf: Vec<u8>`, `assemble(&[u8])`, pie acentuado; migrar tests a bytes.
+- [x] A.3 #3 RED `undo_after_reset_refits_view` y `undo_same_paper_keeps_view` (`run_system_once`); GREEN `view_after_history` en `editor_ui.rs`.
+- [x] A.4 #2 RED `new_project_not_renaming` y `click_title_starts_rename`; GREEN quitar `begin_rename`/`rename_on_open` (`projects_ui.rs`, `project_session.rs`).
+- [x] A.5 #18 RED ancho del indicador igual en «Guardado/Sin guardar/Guardando…» (egui headless); GREEN ancho fijo con `layout_no_wrap`.
+- [x] A.6 #17 RED `durability_view(BestEffort, ack=false)` ⇒ `footer.text == None`; GREEN `Footer.text: Option<&str>` (`web_storage.rs`, `web_durability.rs`).
+- [x] A.7 Cierre: fmt, clippy `-p client -p formats`, tests, push, `graphify update .`.
 
 ## Lote B (client)
 

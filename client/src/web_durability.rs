@@ -140,10 +140,7 @@ mod tests {
     fn sin_garantia_hay_aviso_unico_y_pie_de_advertencia() {
         let v = durability_view(&opfs(Some(Durability::BestEffort)), Some(false), 2);
         assert!(v.notice);
-        assert_eq!(
-            v.footer,
-            Some(Footer { text: None, warning: true, can_export_all: true })
-        );
+        assert_eq!(v.footer, Some(Footer { text: None, warning: true, can_export_all: true }));
     }
 
     /// Con el aviso unico en pantalla, el pie NO repite el mismo mensaje (#17): sin texto, pero
