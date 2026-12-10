@@ -1,6 +1,6 @@
 # Apply-progress: mejorar-usabilidad
 
-Modo: Strict TDD. Lote A completo (A.1 a A.7). Lotes B, C, D y V pendientes.
+Modo: Strict TDD. Lotes A y B completos. Lotes C, D y V pendientes.
 
 ## Evidencia del ciclo TDD (lote A)
 
@@ -22,3 +22,18 @@ c4834e1 A.1 · ca316d9 A.2 · c6396af A.3 · fda8d83 A.4 · 92f04a2 A.5 · efa30
 - A.3: `editor_undo_redo` pasa de 7 a 8 parametros: `#[allow(clippy::too_many_arguments)]` (convencion del repo, como `editor_camera`).
 - A.4: ademas de quitar `rename_on_open`, se quito `just_created` (campo huerfano) y se actualizo `client/tests/schedules.rs` y el test e2e de `app_screen`.
 - A.2: ademas de «·», se acentuaron «montaña» y «página» (design: pie acentuado).
+
+## Evidencia del ciclo TDD (lote B)
+
+| Tarea | Test(s) | RED | GREEN | Triangulacion / refactor |
+|---|---|---|---|---|
+| B.1 #7+#8 | `panel_width_is_bounded_with_long_content`, `panel_scrolls_content_taller_than_the_window` (editor_panels), `progress_row_wraps_inside_the_available_width` (mv_assign_ui) | no compilaba (`editor_side_panel`, `progress_row`); tras la 1a implementacion (`ScrollArea::vertical` directo) el ancho medido fue 1408 > 360 | `editor_side_panel` (width_range 220..=360, ScrollArea en hijo recortado, `allocate_rect`) + `progress_row` con `horizontal_wrapped` | mutacion: `horizontal` en `progress_row` => 1479 px, falla |
+| B.2 #4 | `help_has_no_duplicated_descriptions`, `help_mentions_pdf_import`, `help_text_is_accented_not_ascii_stand_ins`, `help_grid_wraps_long_descriptions_inside_the_width`, `sin_ia_la_ayuda_no_menciona_la_tecla_g` (migrado) | no compilaba (`HelpRow`, `HELP`, `help_grid`) | `HELP: &[HelpRow]` + `help_grid` (`egui::Grid`) en `ui.rs` | test ASCII-only retirado de `labels_announce_shortcut_and_are_ascii` (solo etiquetas); needle `montana` -> `montaña` |
+| B.3 #9 | `loaded_status_expires_after_8s`, `errors_are_kept_and_a_new_loaded_message_restarts_the_clock`, `loaded_message_does_not_mention_the_e_key` | no compilaba (`expire_loaded_status`, `LOADED_PREFIX`) | `LOADED_PREFIX`, `LOADED_STATUS_SECS`, sistema con `Local` | error no caduca; mensaje nuevo reinicia la cuenta |
+
+Commits lote B: 977890a B.1 · e18a34a B.2 · B.3 (ver git log) · cierre.
+
+Desviaciones lote B:
+- B.1: el diseño afirmaba que `ScrollArea::vertical().auto_shrink([false,false])` + `width_range` sostiene el limite. MEDIDO FALSO en egui 0.33.3: en la direccion no desplazable `auto_shrink false` hace `max(content)` (scroll_area.rs:1121) y el `rect` del panel crece. Solucion: dibujar el ScrollArea en un `ui.new_child` recortado al rect disponible y reservar solo ese rect.
+- B.2: `HELP_LINES`/`help_lines*` sustituidos por `HELP`/`help_rows*`; la ayuda pasa de monoespaciada a proporcional (claves en monospace). Secciones reagrupadas.
+- B.3: «sesión recuperada (tecla E…)» tambien pierde la pista de la tecla E (no caduca).

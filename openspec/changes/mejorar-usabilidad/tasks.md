@@ -14,10 +14,10 @@ Strict TDD: RED (test nombrado, falla) → GREEN → REFACTOR. Un commit convenc
 
 ## Lote B (client)
 
-- [ ] B.1 #7+#8 RED panel con `progress_text` de 200 caracteres ⇒ `rect.width() <= 360` y test de `ScrollArea` anidado; GREEN `width_range(220..=360)`, `ScrollArea::vertical().auto_shrink([false,false])`, `horizontal_wrapped` (`editor_panels.rs`, `mv_assign_ui.rs:1223,1370`).
-- [ ] B.2 #4 RED `HELP`: sin duplicados, con «PDF», sin `disenar|muneco|patron `, G filtrada sin IA; GREEN `HELP: &[HelpRow]` + `egui::Grid` (`ui_panel.rs`, `ui.rs`).
-- [ ] B.3 #9 RED `loaded_status_expires_after_8s` (error se conserva) y sin «tecla E»; GREEN `LOADED_PREFIX` + `expire_loaded_status` (`file_io.rs`).
-- [ ] B.4 Cierre del lote (como A.7).
+- [x] B.1 #7+#8 RED panel con `progress_text` de 200 caracteres ⇒ `rect.width() <= 360` y test de `ScrollArea` anidado; GREEN `width_range(220..=360)`, `ScrollArea::vertical().auto_shrink([false,false])`, `horizontal_wrapped` (`editor_panels.rs`, `mv_assign_ui.rs:1223,1370`).
+- [x] B.2 #4 RED `HELP`: sin duplicados, con «PDF», sin `disenar|muneco|patron `, G filtrada sin IA; GREEN `HELP: &[HelpRow]` + `egui::Grid` (`ui_panel.rs`, `ui.rs`).
+- [x] B.3 #9 RED `loaded_status_expires_after_8s` (error se conserva) y sin «tecla E»; GREEN `LOADED_PREFIX` + `expire_loaded_status` (`file_io.rs`).
+- [x] B.4 Cierre del lote (como A.7).
 
 ## Lote C (client, formats, figure-protocol)
 
