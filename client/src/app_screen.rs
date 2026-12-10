@@ -398,7 +398,6 @@ pub(crate) mod tests {
                 document,
                 view: None,
                 message: None,
-                rename_on_open: false,
             });
         request(&mut app, Transition::OpenProject(a));
         app.update();

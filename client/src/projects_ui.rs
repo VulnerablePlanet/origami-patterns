@@ -55,8 +55,6 @@ pub struct PendingOpen {
     pub view: Option<ViewPrefs>,
     /// Lo que el editor debe decir al llegar (p. ej. «solo lectura»).
     pub message: Option<String>,
-    /// Recién creado con «+ Nuevo proyecto»: el nombre entra en edición en línea.
-    pub rename_on_open: bool,
 }
 
 /// El documento recién abierto, a la espera de que la transición de pantalla lo
@@ -462,8 +460,6 @@ pub struct ProjectsScreenRes {
     report_after_open: Option<(ProjectId, String)>,
     /// Las alertas de los archivos que no se pudieron importar, pendientes del diálogo.
     import_alerts: Vec<crate::import_alert::ImportAlert>,
-    /// El proyecto recién creado con «+ Nuevo proyecto», hasta que se entra en él.
-    just_created: Option<ProjectId>,
     /// Avisos no modales con «Deshacer».
     pub toasts: crate::toasts::ToastsRes,
     /// Lo que pidieron los botones del aviso de actualización (lo ejecuta `update_check`).
@@ -525,7 +521,6 @@ impl Default for ProjectsScreenRes {
             import_report: None,
             report_after_open: None,
             import_alerts: Vec::new(),
-            just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
             update_requests: Vec::new(),
             view: ListView::Projects,
@@ -649,7 +644,6 @@ impl ProjectsScreenRes {
         }
         self.flow = Flow::Idle;
         self.flow_secs = 0.0;
-        self.just_created = None;
         self.push_notice(
             Level::Warning,
             "El almacén de proyectos no responde. Inténtalo de nuevo; si sigue igual, \
@@ -1089,7 +1083,6 @@ impl ProjectsScreenRes {
     fn fail(&mut self, summary: &str, error: &StoreError) {
         // Si no se pudo abrir, el resumen ya esta en los avisos de la lista.
         self.report_after_open = None;
-        self.just_created = None;
         self.flow = Flow::Idle;
         self.push_failure(summary, error);
         // «No existe»: la lista que se enseña está vieja (otra ventana lo borró).
@@ -1141,7 +1134,6 @@ impl ProjectsScreenRes {
             (Tag::Prefs | Tag::SetSort | Tag::AckDurability, _) => {}
             (Tag::Create, Ok(StoreReply::Created(meta))) => {
                 self.highlight = Some(meta.id);
-                self.just_created = Some(meta.id);
                 self.begin_open(meta.id, client);
             }
             (Tag::Abandoned(inner), result) => self.on_late_reply(*inner, result, client),
@@ -1187,7 +1179,6 @@ impl ProjectsScreenRes {
                     document: opened.file.document.clone(),
                     view: opened.file.view,
                     message,
-                    rename_on_open: self.just_created.take() == Some(id),
                 });
             }
             (Tag::Open { id, writable }, Err(e)) => {
@@ -2012,7 +2003,6 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
         mut document,
         view,
         message,
-        rename_on_open,
     } = opened;
     // LA MALLA DEL PATRON NO DESAPARECE al entrar: por aqui pasan abrir, reanudar,
     // reabrir y duplicar desde el gestor. Se corrige ANTES del historial y de la
@@ -2029,10 +2019,6 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     *world.resource_mut::<ProjectSessionRes>() =
         ProjectSessionRes::begin(id, writable, fingerprint, document.clone(), adopted_view)
             .named(name);
-    if rename_on_open && writable {
-        // «+ Nuevo proyecto»: el nombre queda en edición; Escape conserva «Sin título N».
-        world.resource_mut::<ProjectSessionRes>().begin_rename();
-    }
     world.resource_mut::<EditorDocumentRes>().0 = document;
     world.resource_mut::<FileStatusRes>().0 = message;
 }
@@ -2367,19 +2353,29 @@ mod tests {
         assert_eq!((open.id, open.name.as_str(), open.writable), (id, "Grulla", true));
     }
 
-    /// PM-NEW-1 (S1): un proyecto recién CREADO se entrega pidiendo poner el
-    /// nombre en edición; uno existente, no.
+    /// Un proyecto recién CREADO se abre SIN el título en edición (los atajos M/V/E/Enter
+    /// funcionan ya); el nombre se cambia haciendo clic en él.
     #[test]
-    fn solo_el_proyecto_recien_creado_pide_editar_su_nombre() {
+    fn new_project_not_renaming() {
+        use crate::app::{SavedOrbitRes, ViewTransitionRes};
+        use crate::editor_ui::{EditorDocumentRes, EditorHistoryRes, EditorViewRes};
+        use crate::file_io::FileStatusRes;
+        use crate::project_session::ProjectSessionRes;
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());
         assert!(state.new_project(0.0, &mut c));
         let nuevo = pump(&mut state, &mut c).expect("entra al nuevo");
-        assert!(nuevo.rename_on_open, "el nombre queda en edicion");
-        let id = existing(&mut c, "Grulla");
-        listed(&mut state, &mut c);
-        assert!(state.open_project(id, &mut c));
-        let abierto = pump(&mut state, &mut c).expect("abre");
-        assert!(!abierto.rename_on_open, "abrir uno existente no renombra");
+        let mut world = World::new();
+        world.init_resource::<EditorHistoryRes>();
+        world.init_resource::<EditorViewRes>();
+        world.init_resource::<EditorDocumentRes>();
+        world.init_resource::<FileStatusRes>();
+        world.init_resource::<ProjectSessionRes>();
+        world.init_resource::<SavedOrbitRes>();
+        world.init_resource::<ViewTransitionRes>();
+        adopt_opened(&mut world, nuevo);
+        let session = world.resource::<ProjectSessionRes>();
+        assert!(session.writable(), "el proyecto nuevo es editable");
+        assert!(!session.is_renaming(), "el titulo no queda en edicion");
     }
 
     #[test]

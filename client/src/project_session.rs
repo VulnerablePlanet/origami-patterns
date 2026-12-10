@@ -1128,7 +1128,7 @@ fn paint_leave_dialog(
     pressed
 }
 
-/// El nombre del proyecto en el encabezado: doble clic para renombrarlo. Mientras
+/// El nombre del proyecto en el encabezado: un clic para renombrarlo. Mientras
 /// se edita: Enter o perder el foco confirman, Escape cancela.
 fn paint_project_name(ui: &mut egui::Ui, session: &mut ProjectSessionRes) {
     if session.is_renaming() {
@@ -1152,8 +1152,8 @@ fn paint_project_name(ui: &mut egui::Ui, session: &mut ProjectSessionRes) {
         egui::Label::new(egui::RichText::new(session.name()).strong()).sense(egui::Sense::click()),
     );
     if session.writable() {
-        let name = name.on_hover_text("Doble clic para cambiar el nombre");
-        if name.double_clicked() {
+        let name = name.on_hover_text("Clic para cambiar el nombre");
+        if name.clicked() {
             session.begin_rename();
         }
     }
@@ -2590,6 +2590,65 @@ mod header_tests {
         };
         assert_eq!(expected, None);
         assert_eq!(s.problem(), None);
+    }
+
+    /// Pinta el nombre del proyecto en un `Context` sin ventana; con `click` pulsa en el centro
+    /// del nombre (el rectangulo se mide en un fotograma previo, igual de colocado).
+    fn paint_name(ctx: &egui::Context, s: &mut ProjectSessionRes, click: bool) -> egui::Rect {
+        fn run(ctx: &egui::Context, input: egui::RawInput, s: &mut ProjectSessionRes) -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        paint_project_name(ui, s);
+                        rect = ui.min_rect();
+                    });
+                });
+            });
+            rect
+        }
+        let rect = run(ctx, egui::RawInput::default(), s);
+        if click {
+            let at = rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Un fotograma por evento: egui decide el clic con el estado del anterior.
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+                run(ctx, egui::RawInput { events: vec![event], ..Default::default() }, s);
+            }
+        }
+        rect
+    }
+
+    /// Un proyecto recien abierto muestra su nombre sin edicion pendiente.
+    #[test]
+    fn new_project_title_is_not_in_edit_mode() {
+        let ctx = egui::Context::default();
+        let mut s = session(true);
+        paint_name(&ctx, &mut s, false);
+        assert!(!s.is_renaming(), "sin clic no hay renombrado");
+    }
+
+    /// Un solo clic en el titulo empieza a renombrar (antes pedia doble clic).
+    #[test]
+    fn click_title_starts_rename() {
+        let ctx = egui::Context::default();
+        let mut s = session(true);
+        paint_name(&ctx, &mut s, true);
+        assert!(s.is_renaming(), "un clic basta para renombrar");
+    }
+
+    /// En solo lectura el clic no renombra.
+    #[test]
+    fn click_title_read_only_does_not_rename() {
+        let ctx = egui::Context::default();
+        let mut s = session(false);
+        paint_name(&ctx, &mut s, true);
+        assert!(!s.is_renaming());
     }
 
     /// El pintado de egui no entra en panico en ningun estado.
