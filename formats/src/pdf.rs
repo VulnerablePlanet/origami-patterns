@@ -114,7 +114,8 @@ fn text_literal(s: &str) -> Vec<u8> {
 
 /// Acumula los operadores de dibujo de una página.
 struct Content {
-    buf: String,
+    /// Bytes del content stream: el texto va en WinAnsi (Latin-1), NO en UTF-8.
+    buf: Vec<u8>,
     /// Último estilo aplicado, para no repetir operadores de estado.
     last: Option<(u32, u32, u32, String, String)>,
 }
@@ -123,7 +124,12 @@ impl Content {
     fn new() -> Content {
         // `1 J` = extremos redondeados, el mismo remate que usa el lienzo del
         // editor y el export SVG.
-        Content { buf: String::from("1 J\n"), last: None }
+        Content { buf: b"1 J\n".to_vec(), last: None }
+    }
+
+    /// Añade texto ASCII al flujo.
+    fn put(&mut self, s: &str) {
+        self.buf.extend_from_slice(s.as_bytes());
     }
 
     /// Fija color, grosor y guiones si cambiaron respecto al trazo anterior.
@@ -142,12 +148,12 @@ impl Content {
         if self.last.as_ref() == Some(&key) {
             return;
         }
-        self.buf.push_str(&format!("{color}\n{} w\n{dash_op}\n", n(width)));
+        self.put(&format!("{color}\n{} w\n{dash_op}\n", n(width)));
         self.last = Some(key);
     }
 
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
-        self.buf.push_str(&format!("{} {} m {} {} l S\n", n(x1), n(y1), n(x2), n(y2)));
+        self.put(&format!("{} {} m {} {} l S\n", n(x1), n(y1), n(x2), n(y2)));
     }
 
     /// Polígono cerrado (el contorno del papel).
@@ -155,23 +161,26 @@ impl Content {
         if pts.len() < 2 {
             return;
         }
-        self.buf.push_str(&format!("{} {} m\n", n(pts[0].0), n(pts[0].1)));
+        self.put(&format!("{} {} m\n", n(pts[0].0), n(pts[0].1)));
         for p in &pts[1..] {
-            self.buf.push_str(&format!("{} {} l\n", n(p.0), n(p.1)));
+            self.put(&format!("{} {} l\n", n(p.0), n(p.1)));
         }
         // `h` cierra el contorno, `S` lo traza.
-        self.buf.push_str("h S\n");
+        self.put("h S\n");
     }
 
     fn text(&mut self, x: f64, y: f64, size: f64, gray: f64, s: &str) {
-        let lit = String::from_utf8_lossy(&text_literal(s)).into_owned();
-        self.buf.push_str(&format!(
-            "BT {g} {g} {g} rg /F1 {sz} Tf {x} {y} Td {lit} Tj ET\n",
+        // El literal se copia como BYTES: pasarlo por `String` lo rompería (un 0xB7 suelto no
+        // es UTF-8 y salía como U+FFFD).
+        self.put(&format!(
+            "BT {g} {g} {g} rg /F1 {sz} Tf {x} {y} Td ",
             g = n(gray),
             sz = n(size),
             x = n(x),
             y = n(y)
         ));
+        self.buf.extend_from_slice(&text_literal(s));
+        self.put(" Tj ET\n");
         // El estado de trazo no cambia con el texto, pero el de relleno sí;
         // no se cachea porque solo el pie usa relleno.
     }
@@ -258,9 +267,9 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
     // el PDF propio reimportado leia las muestras como pliegues y, al quedar fuera del papel,
     // hacian descartar el contorno —y con el, la montana negra del perfil de Impresion—.
     if options.legend {
-        c.buf.push_str(&format!("/{LEGEND_TAG} BMC\n"));
+        c.put(&format!("/{LEGEND_TAG} BMC\n"));
         draw_legend(&mut c, options, margin, page_w, draw_w, draw_h, s, counts);
-        c.buf.push_str("EMC\n");
+        c.put("EMC\n");
     }
 
     assemble(page_w, page_h, &c.buf)
@@ -286,7 +295,7 @@ fn draw_legend(
     let w = 0.9;
 
     let entries: [(Stroke, &str); 4] = [
-        (Stroke::Mountain, "montana"),
+        (Stroke::Mountain, "montaña"),
         (Stroke::Valley, "valle"),
         (Stroke::Border, "borde / corte"),
         (Stroke::Auxiliary, "referencia"),
@@ -310,7 +319,7 @@ fn draw_legend(
     let mm_h = draw_h / MM_TO_PT;
     let _ = scale;
     let caption = format!(
-        "Papel impreso: {:.1} x {:.1} mm  ·  {} montana / {} valle  ·  perfil {}  ·  imprimir al 100 % (sin ajuste de pagina)",
+        "Papel impreso: {:.1} x {:.1} mm  ·  {} montaña / {} valle  ·  perfil {}  ·  imprimir al 100 % (sin ajuste de página)",
         mm_w,
         mm_h,
         counts.0,
@@ -321,8 +330,7 @@ fn draw_legend(
 }
 
 /// Ensambla los objetos, la tabla xref y el tráiler.
-fn assemble(page_w: f64, page_h: f64, content: &str) -> Vec<u8> {
-    let content = content.as_bytes();
+fn assemble(page_w: f64, page_h: f64, content: &[u8]) -> Vec<u8> {
     let objects: [Vec<u8>; 5] = [
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -451,15 +459,15 @@ mod tests {
     #[test]
     fn content_stream_length_is_exact() {
         let bytes = to_pdf(&doc(), &PdfOptions::default());
-        let s = String::from_utf8_lossy(&bytes);
-        let decl: usize = s
-            .split("<< /Length ")
-            .nth(1)
-            .and_then(|t| t.split(' ').next())
-            .and_then(|t| t.parse().ok())
-            .expect("/Length");
-        let start = s.find("stream\n").expect("stream") + "stream\n".len();
-        let end = s.find("\nendstream").expect("endstream");
+        // Sobre BYTES: el stream lleva Latin-1 y `from_utf8_lossy` lo ensancharía.
+        let find = |needle: &[u8]| {
+            bytes.windows(needle.len()).position(|w| w == needle).expect("marcador")
+        };
+        let at = find(b"<< /Length ") + "<< /Length ".len();
+        let digits: Vec<u8> = bytes[at..].iter().copied().take_while(u8::is_ascii_digit).collect();
+        let decl: usize = std::str::from_utf8(&digits).expect("ascii").parse().expect("/Length");
+        let start = find(b"stream\n") + "stream\n".len();
+        let end = find(b"\nendstream");
         assert_eq!(end - start, decl, "/Length no coincide con el stream real");
     }
 
@@ -514,13 +522,12 @@ mod tests {
     #[test]
     fn the_legend_declares_the_printed_size_and_the_fold_counts() {
         let bytes = to_pdf(&doc(), &PdfOptions::default());
-        let s = String::from_utf8_lossy(&bytes);
-        assert!(s.contains("Papel impreso:"), "falta el tamano impreso");
-        assert!(s.contains("mm"), "el tamano va en milimetros");
-        assert!(s.contains("1 montana / 1 valle"), "recuento de pliegues");
-        assert!(s.contains("100 %"), "aviso de imprimir sin ajuste de pagina");
-        for etiqueta in ["montana", "valle", "borde / corte", "referencia"] {
-            assert!(s.contains(etiqueta), "falta la etiqueta {etiqueta} en la leyenda");
+        assert!(has_bytes(&bytes, b"Papel impreso:"), "falta el tamano impreso");
+        assert!(has_bytes(&bytes, b"mm"), "el tamano va en milimetros");
+        assert!(has_bytes(&bytes, b"1 monta\xF1a / 1 valle"), "recuento de pliegues");
+        assert!(has_bytes(&bytes, b"100 %"), "aviso de imprimir sin ajuste de pagina");
+        for etiqueta in [&b"monta\xF1a"[..], b"valle", b"borde / corte", b"referencia"] {
+            assert!(has_bytes(&bytes, etiqueta), "falta la etiqueta {etiqueta:?} en la leyenda");
         }
     }
 
@@ -565,8 +572,11 @@ mod tests {
         d.add_crease((0.0, 2.0), (2.0, 0.0), SegmentAssignment::Valley).unwrap().unwrap();
         d.set_layer_visible(hidden, false).unwrap();
 
-        let s = String::from_utf8_lossy(&to_pdf(&d, &PdfOptions::default())).into_owned();
-        assert!(s.contains("1 montana / 0 valle"), "la capa oculta no se cuenta ni se dibuja");
+        let bytes = to_pdf(&d, &PdfOptions::default());
+        assert!(
+            has_bytes(&bytes, b"1 monta\xF1a / 0 valle"),
+            "la capa oculta no se cuenta ni se dibuja"
+        );
     }
 
     /// GARANTIZA que el texto del pie no rompe el PDF cuando lleva parentesis o
@@ -591,5 +601,35 @@ mod tests {
         .into_owned();
         assert!(a4.contains("/MediaBox [0 0 595.276 841.890]"), "A4 en puntos");
         assert!(letter.contains("/MediaBox [0 0 612.000 792.000]"), "Letter en puntos");
+    }
+
+    /// ¿Aparece `needle` en los BYTES del archivo? (nunca por `from_utf8_lossy`.)
+    fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// GARANTIZA que el pie sale en WinAnsi: el punto medio es el byte 0xB7 y NO la
+    /// sustitucion U+FFFD (`EF BF BD`) que dejaba el paso por `from_utf8_lossy`.
+    #[test]
+    fn legend_middle_dot_is_the_latin1_byte() {
+        let bytes = to_pdf(&doc(), &PdfOptions::default());
+        assert!(has_bytes(&bytes, &[0xB7]), "falta el byte 0xB7 del punto medio");
+        assert!(!has_bytes(&bytes, &[0xEF, 0xBF, 0xBD]), "quedo un U+FFFD en el PDF");
+    }
+
+    /// GARANTIZA que las letras acentuadas del pie salen como su byte Latin-1.
+    #[test]
+    fn legend_accents_are_latin1_bytes() {
+        let bytes = to_pdf(&doc(), &PdfOptions::default());
+        assert!(has_bytes(&bytes, b"monta\xF1a"), "montana con enie 0xF1");
+        assert!(has_bytes(&bytes, b"p\xE1gina"), "pagina con a acentuada 0xE1");
+    }
+
+    /// GARANTIZA que lo que ya era ASCII sale igual que antes.
+    #[test]
+    fn ascii_legend_text_is_unchanged() {
+        let bytes = to_pdf(&doc(), &PdfOptions::default());
+        assert!(has_bytes(&bytes, b"Papel impreso: "), "el tamano impreso sigue en ASCII");
+        assert!(has_bytes(&bytes, b"(valle) Tj"), "la etiqueta ASCII no cambia");
     }
 }
