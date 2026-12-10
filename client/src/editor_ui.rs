@@ -2040,6 +2040,7 @@ pub fn editor_undo_redo(
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
+    mut view: ResMut<EditorViewRes>,
 ) {
     // Drenado del reader ANTES de los gates (mismo convenio que el resto).
     let (mut undo_button, mut redo_button) = (false, false);
@@ -2066,8 +2067,24 @@ pub fn editor_undo_redo(
         input_map::HistoryAction::None => None,
     };
     if let Some(snapshot) = restored {
+        view.0 = view_after_history(view.0, document.0.paper_extent(), snapshot.paper_extent());
         document.0 = snapshot;
         feedback.0 = BuildFeedback::Idle;
+    }
+}
+
+/// La vista tras deshacer/rehacer: se conserva si el papel restaurado tiene la misma
+/// extensión que el actual y, si difiere (p. ej. tras «Empezar de cero»), se SUELTA para que
+/// `editor_camera` la reencuadre al papel nuevo en vez de dejar el zoom del anterior.
+pub(crate) fn view_after_history(
+    view: Option<crate::editor_view::EditorView>,
+    current_extent: (f64, f64),
+    restored_extent: (f64, f64),
+) -> Option<crate::editor_view::EditorView> {
+    if current_extent == restored_extent {
+        view
+    } else {
+        None
     }
 }
 
@@ -3209,5 +3226,67 @@ mod tool_switch_tests {
         assert!(tool_clears_selection(EditorTool::Draw));
         assert!(tool_clears_selection(EditorTool::Axiom));
         assert!(!tool_clears_selection(EditorTool::Select));
+    }
+}
+
+/// Deshacer/rehacer reencuadra la vista SOLO si cambia el papel.
+#[cfg(test)]
+mod undo_view_tests {
+    use super::*;
+    use crate::editor_view::EditorView;
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn paper(side: f64) -> EditorDocument {
+        EditorDocument::new(side, 8).unwrap()
+    }
+
+    /// Editor con `before` como historial previo y `now` como documento actual; la vista
+    /// es la de `now` acercada (para distinguirla de un reencuadre).
+    fn world(before: EditorDocument, now: EditorDocument) -> (World, EditorView) {
+        let mut world = World::new();
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::KeyZ);
+        world.insert_resource(keys);
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorModeRes(true));
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorFeedbackRes>();
+        let mut history = EditorHistoryRes(History::new(before, DEFAULT_CAPACITY));
+        history.0.push(now.clone());
+        world.insert_resource(history);
+        let mut zoomed = EditorView::reset(now.paper_extent());
+        zoomed.half_extent *= 0.25;
+        world.insert_resource(EditorViewRes(Some(zoomed)));
+        world.insert_resource(EditorDocumentRes(now));
+        (world, zoomed)
+    }
+
+    /// GARANTIZA: tras «Empezar de cero» (otro papel), deshacer deja la vista sin fijar
+    /// para que `editor_camera` la reencuadre al papel restaurado.
+    #[test]
+    fn undo_after_reset_refits_view() {
+        let (mut world, _) = world(paper(373.0), paper(2.0));
+        world.run_system_once(editor_undo_redo).unwrap();
+        assert_eq!(world.resource::<EditorDocumentRes>().0.paper_extent(), (373.0, 373.0));
+        assert_eq!(world.resource::<EditorViewRes>().0, None, "el papel cambio: hay que reencuadrar");
+    }
+
+    /// GARANTIZA: un deshacer que no cambia el papel conserva zoom y posicion.
+    #[test]
+    fn undo_same_paper_keeps_view() {
+        let (mut world, zoomed) = world(paper(2.0), paper(2.0));
+        world.run_system_once(editor_undo_redo).unwrap();
+        assert_eq!(world.resource::<EditorViewRes>().0, Some(zoomed));
+    }
+
+    /// La decision aislada: solo una extension distinta suelta la vista.
+    #[test]
+    fn view_after_history_only_drops_it_when_the_extent_changes() {
+        let v = Some(EditorView::reset((2.0, 2.0)));
+        assert_eq!(view_after_history(v, (2.0, 2.0), (2.0, 2.0)), v);
+        assert_eq!(view_after_history(v, (2.0, 2.0), (373.0, 373.0)), None);
+        assert_eq!(view_after_history(v, (2.0, 2.0), (2.0, 3.0)), None);
+        assert_eq!(view_after_history(None, (2.0, 2.0), (3.0, 3.0)), None);
     }
 }
