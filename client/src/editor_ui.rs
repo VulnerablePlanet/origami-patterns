@@ -1411,7 +1411,7 @@ const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
 /// bajo daría líneas que a veces se ven y a veces no. Mezclar hacia el color de
 /// la hoja es determinista y da exactamente lo que se busca: presente pero
 /// callado.
-fn dim_toward_paper(color: Color, factor: f32) -> Color {
+pub(crate) fn dim_toward_paper(color: Color, factor: f32) -> Color {
     if factor >= 1.0 {
         return color;
     }

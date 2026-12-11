@@ -567,6 +567,57 @@ fn pattern_error_ui(
         .then_some(PanelAction::GoAssign)
 }
 
+/// Los fallos con el MISMO texto, juntos: una entrada con su recuento en vez de la misma frase
+/// repetida (con 529 vértices, seis líneas idénticas no dicen nada).
+pub struct ItemGroup<'a> {
+    first: &'a FailureItem,
+    /// Cuántos fallos comparten el texto.
+    pub count: usize,
+}
+
+impl<'a> ItemGroup<'a> {
+    /// El primero del grupo: a él lleva «Ver» y de él sale el tooltip.
+    pub fn first(&self) -> &'a FailureItem {
+        self.first
+    }
+
+    /// «529 × texto», o el texto solo si es único.
+    pub fn label(&self) -> String {
+        if self.count > 1 {
+            format!("{} × {}", self.count, self.first.text)
+        } else {
+            self.first.text.clone()
+        }
+    }
+}
+
+/// Agrupa por texto, en el orden de la primera aparición.
+pub fn group_items(items: &[FailureItem]) -> Vec<ItemGroup<'_>> {
+    let mut groups: Vec<ItemGroup<'_>> = Vec::new();
+    for item in items {
+        match groups.iter_mut().find(|g| g.first.text == item.text) {
+            Some(group) => group.count += 1,
+            None => groups.push(ItemGroup { first: item, count: 1 }),
+        }
+    }
+    groups
+}
+
+/// Cuánto se atenúa una marca que NO es la enfocada (1.0 = plena).
+const UNFOCUSED_EMPHASIS: f32 = 0.3;
+
+/// La intensidad de una marca: con un foco, solo la enfocada va a plena; las demás se atenúan
+/// (siguen a la vista, pero ya no compiten con la que se está mirando).
+pub fn mark_emphasis(item: &FailureItem, focus: Option<(f64, f64)>) -> f32 {
+    let Some((fx, fy)) = focus else {
+        return 1.0;
+    };
+    match item.focus_point() {
+        Some((x, y)) if (x - fx).abs() < 1e-9 && (y - fy).abs() < 1e-9 => 1.0,
+        _ => UNFOCUSED_EMPHASIS,
+    }
+}
+
 /// Un aviso con título, resumen y los sitios del patrón. Devuelve lo que pidió el usuario.
 fn notice_ui(
     ui: &mut egui::Ui,
@@ -579,9 +630,11 @@ fn notice_ui(
     ui.colored_label(tone_color(tone), egui::RichText::new(title).strong());
     ui.label(summary);
     let mut action = None;
-    for item in items.iter().take(MAX_LISTED) {
+    let groups = group_items(items);
+    for group in groups.iter().take(MAX_LISTED) {
+        let item = group.first();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("• {}", item.text)).on_hover_text(&item.detail);
+            ui.label(format!("• {}", group.label())).on_hover_text(&item.detail);
             if let Some(p) = item.focus_point() {
                 if ui.small_button("Ver").on_hover_text("lleva al patrón, a este sitio").clicked()
                 {
@@ -592,11 +645,9 @@ fn notice_ui(
             }
         });
     }
-    if items.len() > MAX_LISTED {
-        ui.weak(format!(
-            "… y {} más (todos están marcados en el patrón)",
-            items.len() - MAX_LISTED
-        ));
+    if groups.len() > MAX_LISTED {
+        let rest: usize = groups[MAX_LISTED..].iter().map(|g| g.count).sum();
+        ui.weak(format!("… y {rest} más (todos están marcados en el patrón)"));
     }
     if view_button
         && ui
@@ -615,6 +666,7 @@ pub fn draw_figure_failure_2d(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     figure: Res<FinalFigureRes>,
+    focus: Res<EditorFocusRes>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
@@ -624,28 +676,39 @@ pub fn draw_figure_failure_2d(
     let Some((tone, items)) = marks(&figure) else {
         return;
     };
-    paint_marks(&mut gizmos, document.0.paper_size() as f32, time.elapsed_secs(), tone, items);
+    paint_marks(
+        &mut gizmos,
+        document.0.paper_size() as f32,
+        time.elapsed_secs(),
+        tone,
+        items,
+        focus.0,
+    );
 }
 
 /// Pinta en el lienzo 2D los sitios de un aviso (puntos, segmentos, polígonos) con el pulso del
-/// tono. Lo comparten el aviso de la figura y el del cálculo de montes y valles.
+/// tono. Lo comparten el aviso de la figura y el del cálculo de montes y valles. Con `focus`
+/// (el sitio que se está mirando) solo ese va a plena intensidad: el resto se atenúa.
 pub fn paint_marks(
     gizmos: &mut Gizmos,
     size: f32,
     elapsed: f32,
     tone: Tone,
     items: &[FailureItem],
+    focus: Option<(f64, f64)>,
 ) {
     let lift = Vec3::Y * (size * 0.003);
     let radius = size * 0.012;
     let pulse = 0.65 + 0.35 * (elapsed * 4.0).sin().abs();
     let fade = 0.5 * (1.0 - pulse);
-    let color = match tone {
+    let pulsing = match tone {
         Tone::Warning => Color::srgb(1.0, 0.65 + fade * 0.3, 0.1 + fade),
         _ => Color::srgb(1.0, 0.2 + fade, 0.2 + fade),
     };
     let at = |p: &[f64; 2]| crate::editor::paper_point_to_render((p[0], p[1])) + lift;
     for item in items {
+        // Los gizmos no mezclan alfa de forma fiable: se atenúa hacia el papel.
+        let color = crate::editor_ui::dim_toward_paper(pulsing, mark_emphasis(item, focus));
         match &item.geom {
             CulpritGeom::Point(p) => {
                 let c = at(p);
@@ -985,5 +1048,41 @@ mod tests {
             why: Approximation { summary: "s".into(), items: vec![] },
         };
         assert!(marks(&figure).is_none(), "sin sitios no hay marca");
+    }
+
+    fn punto(text: &str, x: f64, y: f64) -> FailureItem {
+        FailureItem {
+            text: text.into(),
+            detail: format!("detalle {x}"),
+            geom: CulpritGeom::Point([x, y]),
+        }
+    }
+
+    /// GARANTIZA (#11): los fallos con el mismo texto son UNA entrada con su recuento, en el
+    /// orden de la primera aparición, y su «Ver» lleva al primero.
+    #[test]
+    fn group_items_counts_repeats_in_first_seen_order() {
+        let mut items: Vec<FailureItem> =
+            (0..529).map(|i| punto("vértice sin giro", i as f64, 0.5)).collect();
+        items.insert(3, punto("otro fallo", 9.0, 9.0));
+        let groups = group_items(&items);
+        assert_eq!(groups.len(), 2, "dos textos distintos, dos entradas");
+        assert_eq!(groups[0].count, 529);
+        assert_eq!(groups[0].label(), "529 × vértice sin giro");
+        assert_eq!(groups[0].first().focus_point(), Some((0.0, 0.5)), "el primero de su texto");
+        assert_eq!((groups[1].count, groups[1].label()), (1, "otro fallo".to_string()));
+        assert!(group_items(&[]).is_empty());
+    }
+
+    /// GARANTIZA (#11): con un foco, solo el enfocado va a plena opacidad; sin foco, todos.
+    #[test]
+    fn mark_emphasis_keeps_only_the_focused_one_at_full_strength() {
+        let a = punto("t", 0.25, 0.25);
+        let b = punto("t", 0.75, 0.25);
+        assert_eq!(mark_emphasis(&a, None), 1.0);
+        assert_eq!(mark_emphasis(&b, None), 1.0);
+        assert_eq!(mark_emphasis(&a, Some((0.25, 0.25))), 1.0);
+        let dim = mark_emphasis(&b, Some((0.25, 0.25)));
+        assert!(dim < 1.0 && dim > 0.0, "los demás se atenúan, no desaparecen: {dim}");
     }
 }

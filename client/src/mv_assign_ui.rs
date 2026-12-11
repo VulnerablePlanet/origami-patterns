@@ -38,7 +38,8 @@ use figure_protocol::{
 
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorModeRes, EditorSelectionRes,
+    EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorHistoryRes, EditorModeRes,
+    EditorSelectionRes,
 };
 use crate::final_figure::{failure_of_crash, failure_of_planar, failure_of_verdict, FailureItem};
 use crate::final_figure_ui::{paint_marks, phase_label, Tone};
@@ -1165,6 +1166,7 @@ pub fn draw_mv_assign_marks_2d(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     mv: Res<MvAssignRes>,
+    focus: Res<EditorFocusRes>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
@@ -1178,6 +1180,7 @@ pub fn draw_mv_assign_marks_2d(
             time.elapsed_secs(),
             Tone::Error,
             items,
+            focus.0,
         );
     }
 }
