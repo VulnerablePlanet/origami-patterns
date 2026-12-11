@@ -438,15 +438,21 @@ impl AssignRun {
                                 (
                                     CulpritCause::Kawasaki,
                                     format!(
-                                        "los angulos no cumplen Kawasaki por {:.3} grados: es ruido del dibujo (no llega a {KAWASAKI_NOISE_DEGREES} grados) y lo cierra el ajuste a la rejilla si se acepta la propuesta",
-                                        residual.to_degrees()
+                                        concat!(
+                                            "los ángulos no cierran por {:.3} grados: es una ",
+                                            "diferencia mínima del dibujo (menos de {} grados). ",
+                                            "Si aceptas una de las «Propuestas», el ajuste a la ",
+                                            "rejilla la cierra"
+                                        ),
+                                        residual.to_degrees(),
+                                        KAWASAKI_NOISE_DEGREES
                                     ),
                                 )
                             }
                             EmptyReason::Kawasaki { residual } => (
                                 CulpritCause::Kawasaki,
                                 format!(
-                                    "los angulos no cumplen Kawasaki con ninguna eleccion (residuo {:.3} grados)",
+                                    "los ángulos no cierran con ninguna elección (diferencia de {:.3} grados)",
                                     residual.to_degrees()
                                 ),
                             ),

@@ -149,11 +149,17 @@ pub struct FailureContext {
     pub deep: bool,
 }
 
-/// La linea de un sitio del informe: su motivo y su posicion en el papel.
+/// La linea de un sitio del informe: su motivo. La posicion en el papel no dice nada a quien
+/// dibuja y va al tooltip ([`item_tooltip`]); el sitio se localiza pulsando la linea.
 pub fn item_line(item: &FailureItem) -> String {
+    item.text.clone()
+}
+
+/// El tooltip de un sitio: el detalle del motor y, si esta localizado, su posicion en el papel.
+pub fn item_tooltip(item: &FailureItem) -> String {
     match item.focus_point() {
-        Some((x, y)) => format!("{} ({x:.2}, {y:.2})", item.text),
-        None => item.text.clone(),
+        Some((x, y)) => format!("{} (posición en el papel: {x:.2}, {y:.2})", item.detail),
+        None => item.detail.clone(),
     }
 }
 
@@ -617,7 +623,8 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         let f = failure_of_verdict(&figure).unwrap_or_else(|| failure_of_crash(""));
         MvMessage::Failed {
             kind,
-            summary: format!("{NO_SE_PUEDE} {lead}{}{hint}{file_hint}", lower_first(&f.summary)),
+            // El encabezado acaba en punto: la frase del motivo empieza con su mayúscula.
+            summary: format!("{NO_SE_PUEDE} {lead}{}{hint}{file_hint}", f.summary),
             items: f.items,
             deeper: false,
             ignore_file,
@@ -634,7 +641,8 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         AssignVerdict::NotFlat { culprits } => located(
             FailureKind::NotFlat,
             FigureVerdict::NotFlat { culprits: culprits.clone() },
-            "ninguna asignación lo pliega plano, hay que corregir el dibujo primero. ",
+            "ninguna asignación lo pliega plano tal como está dibujado: corrige el dibujo o \
+             acepta una propuesta. ",
             "",
         ),
         // Los vertices, con el mismo pintado que los que no pliegan.
@@ -1266,7 +1274,7 @@ pub fn mv_assign_panel(
                         let line = format!("• {}", item_line(item));
                         match item.focus_point() {
                             Some(p) => {
-                                if ui.link(line).on_hover_text(&item.detail).clicked() {
+                                if ui.link(line).on_hover_text(item_tooltip(item)).clicked() {
                                     focus = Some(p);
                                 }
                             }
@@ -1978,7 +1986,7 @@ mod tests {
         assert!(item.text.contains("impar"), "{}", item.text);
         let line = item_line(item);
         assert!(line.contains(&item.text), "el motivo: {line}");
-        assert!(line.contains(&format!("({:.2}, {:.2})", p.0, p.1)), "la posición: {line}");
+        assert!(!line.contains(&format!("({:.2}, {:.2})", p.0, p.1)), "sin coordenadas: {line}");
         let t = painted(&mut mv, &doc, &[]);
         assert!(t.iter().any(|x| x == kind.title()), "{t:?}");
         assert!(t.iter().any(|x| x.contains(&line)), "{t:?}");
@@ -2610,6 +2618,69 @@ mod tests {
             "{tras}"
         );
         assert_eq!(tras, "Roles: 2 crestas · 1 bisagra · 1 línea gris pasada a pliegue");
+    }
+
+    /// #10 — GARANTIZA: ninguna salida de `failure_message` empieza una frase en minúscula tras un
+    /// punto (el «. el patrón…» de pegar el motivo a un encabezado), y el aviso del dibujo ya no
+    /// manda «corregir primero» a quien puede aceptar una propuesta.
+    #[test]
+    fn failure_message_has_no_lowercase_after_a_period() {
+        use figure_protocol::{Culprit, CulpritCause, CulpritGeom};
+        let culprit = Culprit {
+            cause: CulpritCause::Kawasaki,
+            text: "los ángulos no cierran".to_string(),
+            geom: CulpritGeom::Point([1.0, 1.0]),
+        };
+        let verdicts = [
+            AssignVerdict::NotFlat { culprits: vec![culprit.clone()] },
+            AssignVerdict::NotFlat { culprits: vec![] },
+            AssignVerdict::LocallyUnsat { culprits: vec![culprit.clone()] },
+            AssignVerdict::Unsatisfiable { culprits: vec![culprit] },
+            AssignVerdict::TooExpensive { size: 3, explored: 4, stage: None },
+            AssignVerdict::TooExpensive { size: 3, explored: 4, stage: Some(AssignStage::Global) },
+            AssignVerdict::Failed { message: "x".to_string() },
+        ];
+        for v in &verdicts {
+            for bits in 0..16u8 {
+                let ctx = FailureContext {
+                    keep: bits & 1 != 0,
+                    selected: bits & 2 != 0,
+                    structural: bits & 4 != 0,
+                    ignore_file: bits & 8 != 0,
+                    deep: false,
+                };
+                let MvMessage::Failed { summary, items, .. } = failure_message(v, &ctx) else {
+                    panic!("{v:?}")
+                };
+                for item in &items {
+                    assert!(!item.text.contains("Kawasaki"), "jerga en «{}»", item.text);
+                }
+                let chars: Vec<char> = summary.chars().collect();
+                for w in chars.windows(3) {
+                    assert!(
+                        !(w[0] == '.' && w[1] == ' ' && w[2].is_lowercase()),
+                        "minúscula tras un punto en «{summary}»"
+                    );
+                }
+            }
+        }
+        let ctx = FailureContext::default();
+        let texto = failure_message_summary(&verdicts[0], &ctx);
+        assert!(texto.contains("corrige el dibujo o acepta una propuesta"), "{texto}");
+        assert!(!texto.contains("hay que corregir el dibujo primero"), "{texto}");
+    }
+
+    /// #10 — GARANTIZA: la línea de un sitio ya no lleva las coordenadas crudas (van al tooltip).
+    #[test]
+    fn item_line_has_no_raw_coordinates() {
+        let item = FailureItem {
+            text: "Este vértice tiene un número impar de pliegues.".to_string(),
+            detail: "detalle".to_string(),
+            geom: figure_protocol::CulpritGeom::Point([1.0, 1.25]),
+        };
+        let line = item_line(&item);
+        assert_eq!(line, item.text);
+        assert!(!line.contains("1.00") && !line.contains('('), "{line}");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {

@@ -396,8 +396,8 @@ fn item_of(c: &Culprit) -> FailureItem {
              un pliegue."
         }
         CulpritCause::Kawasaki => {
-            "Los ángulos alrededor de este vértice no cierran (Kawasaki): ningún cambio de monte o \
-             valle lo arregla, mueve, añade o quita un pliegue."
+            "Los ángulos alrededor de este vértice no cierran: ningún cambio de monte o valle lo \
+             arregla, mueve, añade o quita un pliegue."
         }
         CulpritCause::CycleMismatch => "Un lazo de pliegues no cierra aquí.",
         CulpritCause::NotIsometric => {
