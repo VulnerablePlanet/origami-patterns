@@ -41,7 +41,7 @@ Strict TDD: RED (test nombrado, falla) → GREEN → REFACTOR. Un commit convenc
 
 ## Lote V: verificación
 
-- [ ] V.1 `trunk build --release --locked` en `client/` (mismo `CARGO_TARGET_DIR`).
-- [ ] V.2 agent-browser headless a 1024×640 y 1600×900: #1, #7, #8, #17, #18, con capturas.
+- [x] V.1 `trunk build --release --locked` en `client/` (mismo `CARGO_TARGET_DIR`).
+- [x] V.2 agent-browser headless a 1024×640 y 1600×900: #1, #7, #8, #17, #18, con capturas.
 - [ ] V.3 Prueba manual del usuario (escritorio y web).
 - [ ] V.4 PR a staging con CI en verde.
