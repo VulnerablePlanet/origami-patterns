@@ -461,7 +461,7 @@ pub const HELP: &[HelpRow] = &[
         "OJO",
         concat!(
             "El verde es LOCAL, vértice a vértice. Que todos plieguen plano NO implica que el ",
-            "patrón lo haga (eso es NP-duro), ni que exista plegado rígido 1-GDL (solo las ",
+            "patrón lo haga (eso es NP-duro), ni que exista plegado rígido de un grado de libertad (solo las ",
             "tiras lo certifican). Enter da el veredicto completo."
         ),
     ),
@@ -745,7 +745,7 @@ mod tests {
             // estar explicados en la ayuda.
             "Kawasaki",
             "Maekawa",
-            "1-GDL",
+            "grado de libertad",
         ] {
             assert!(joined.contains(needle), "falta {needle:?} en la ayuda");
         }

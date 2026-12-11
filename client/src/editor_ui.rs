@@ -1211,12 +1211,12 @@ fn require_assignment(
     true
 }
 
-/// «1 vertice» / «N vertices»: la cuenta de bloqueos del aviso de 0 GDL.
+/// «1 vértice» / «N vértices»: la cuenta de bloqueos del aviso del papel rígido.
 fn plural_vertices(n: usize) -> String {
     if n == 1 {
-        "1 vertice".to_string()
+        "1 vértice".to_string()
     } else {
-        format!("{n} vertices")
+        format!("{n} vértices")
     }
 }
 
@@ -1235,12 +1235,12 @@ fn physics_rejection(report: &ValidationReport, reason: PhysicsReason) -> Option
         .iter()
         .map(|b| {
             let texto = if b.degree == 2 {
-                "Vertice con 2 pliegues en angulo (una V): no gira. Haz que alguno cruce \
-                 RECTO el vertice y siga hasta el otro lado del papel, o anade un cuarto \
+                "Vértice con 2 pliegues en ángulo (una V): no gira. Haz que alguno cruce \
+                 recto el vértice y siga hasta el otro lado del papel, o añade un cuarto \
                  pliegue."
             } else {
-                "Vertice con 3 pliegues en direcciones distintas: no gira. Haz que alguno \
-                 cruce RECTO el vertice, o anade un cuarto pliegue."
+                "Vértice con 3 pliegues en direcciones distintas: no gira. Haz que alguno \
+                 cruce recto el vértice, o añade un cuarto pliegue."
             };
             (texto.to_string(), Some(b.position))
         })
@@ -1248,7 +1248,7 @@ fn physics_rejection(report: &ValidationReport, reason: PhysicsReason) -> Option
     Some(RejectionInfo {
         warning: true,
         summary: format!(
-            "Papel RIGIDO (0 GDL): {} sin giro. Se simula con FISICA (aproximado).",
+            "El papel es rígido: {} sin giro. Se simula con física, de forma aproximada.",
             plural_vertices(report.rigid_blockers.len())
         ),
         items,
@@ -1267,21 +1267,23 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
             // dialogo, ver `physics_rejection`.
             Some(0) => match report.rigid_blockers.first() {
                 Some(first) => format!(
-                    "Papel RIGIDO (0 GDL): {} sin giro, el primero en ({:.2}, {:.2}). Se \
-                     simula con FISICA. Detalle: abre el editor (E).",
+                    "El papel es rígido: {} sin giro, el primero en ({:.2}, {:.2}). Se \
+                     simula con física. Detalle: abre el editor (E).",
                     plural_vertices(report.rigid_blockers.len()),
                     first.position.0,
                     first.position.1
                 ),
-                None => "Papel RIGIDO (0 GDL): un vertice no gira. Se simula con FISICA \
-                         (aproximado)."
+                None => "El papel es rígido (hay un vértice que no puede girar). Se simula con \
+                         física, de forma aproximada."
                     .to_string(),
             },
             Some(n) if n > 1 => format!(
-                "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
-                 (aproximado)"
+                "El papel tiene {n} grados de libertad: no hay una sola forma plegada sino una \
+                 familia. Se simula con física, de forma aproximada."
             ),
-            _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+            _ => "El papel no se pliega de forma rígida: se simula con física, de forma \
+                  aproximada."
+                .to_string(),
         });
     }
     // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
@@ -3251,7 +3253,7 @@ mod warning_tests {
     fn the_zero_dof_warning_names_the_count_and_the_first_position() {
         let r = report(vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 3.0, 2)]);
         let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
-        assert!(text.contains("2 vertices"), "{text}");
+        assert!(text.contains("2 vértices"), "{text}");
         assert!(text.contains("(1.50, 2.25)"), "{text}");
         assert!(text.chars().count() < 140, "demasiado largo: {} chars", text.chars().count());
     }
@@ -3260,7 +3262,7 @@ mod warning_tests {
     fn a_single_blocker_is_named_in_singular() {
         let r = report(vec![blocker(7, 1.0, 1.0, 3)]);
         let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
-        assert!(text.contains("1 vertice "), "{text}");
+        assert!(text.contains("1 vértice "), "{text}");
     }
 
     /// Sin bloqueos localizados el aviso no inventa ningún sitio.
@@ -3282,6 +3284,31 @@ mod warning_tests {
         assert_eq!(pos, vec![Some((1.5, 2.25)), Some((3.0, 4.0))]);
         assert!(info.items[0].0.contains("2 pliegues"));
         assert!(info.items[1].0.contains("3 pliegues"));
+    }
+
+    /// E.4: los avisos que ve el usuario no llevan jerga («GDL»), ni mayusculas sin
+    /// tilde («RIGIDO», «FISICA»), ni «vertice»/«anade» sin acento.
+    #[test]
+    fn visible_physics_notices_have_no_jargon_nor_missing_accents() {
+        let mut texts = Vec::new();
+        for dof in [Some(0), Some(3), None] {
+            for blockers in [Vec::new(), vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 4.0, 3)]] {
+                let mut r = report(blockers);
+                r.rigid_dof = dof;
+                texts.extend(physics_warning(&r, PhysicsReason::NotRigid));
+                if let Some(info) = physics_rejection(&r, PhysicsReason::NotRigid) {
+                    texts.push(info.summary);
+                    texts.extend(info.items.into_iter().map(|(t, _)| t));
+                }
+            }
+        }
+        assert!(texts.len() >= 6, "{texts:?}");
+        for t in &texts {
+            for bad in ["GDL", "RIGIDO", "FISICA", "RECTO", "vertice", "Vertice", "anade", "angulo"]
+            {
+                assert!(!t.contains(bad), "{bad:?} en {t:?}");
+            }
+        }
     }
 
     /// Solo el camino NotRigid con 0 GDL abre este detalle.
