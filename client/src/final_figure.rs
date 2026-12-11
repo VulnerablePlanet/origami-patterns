@@ -1673,6 +1673,7 @@ mod tests {
         world.insert_resource(FinalFigureRes::default());
         world.insert_resource(TrackDiskRes::default());
         world.init_resource::<MvAssignRes>();
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.clear_trackers();
         world.run_system_once(drive_final_figure).unwrap();
         assert!(!world.resource_ref::<EditorDocumentRes>().is_changed());

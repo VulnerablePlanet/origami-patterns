@@ -1,6 +1,6 @@
 # Apply-progress: mejorar-usabilidad
 
-Modo: Strict TDD. Lotes A y B completos. Lotes C, D y V pendientes.
+Modo: Strict TDD. Lotes A, B y C completos. Lotes D y V pendientes.
 
 ## Evidencia del ciclo TDD (lote A)
 
@@ -37,3 +37,28 @@ Desviaciones lote B:
 - B.1: el diseño afirmaba que `ScrollArea::vertical().auto_shrink([false,false])` + `width_range` sostiene el limite. MEDIDO FALSO en egui 0.33.3: en la direccion no desplazable `auto_shrink false` hace `max(content)` (scroll_area.rs:1121) y el `rect` del panel crece. Solucion: dibujar el ScrollArea en un `ui.new_child` recortado al rect disponible y reservar solo ese rect.
 - B.2: `HELP_LINES`/`help_lines*` sustituidos por `HELP`/`help_rows*`; la ayuda pasa de monoespaciada a proporcional (claves en monospace). Secciones reagrupadas.
 - B.3: «sesión recuperada (tecla E…)» tambien pierde la pista de la tecla E (no caduca).
+
+## Evidencia del ciclo TDD (lote C)
+
+| Tarea | Test(s) | RED | GREEN | Triangulacion / refactor |
+|---|---|---|---|---|
+| C.1 #14 | `an_edit_note_has_no_build_prefix_and_is_not_a_rejection` | no compilaba (`EditNote`) | variante `EditNote`; cortes y trazo sobre el borde la usan; `refresh_elastic_warning` no la pisa | texto con acentos, sin prefijo |
+| C.2 #12a | `needs_assignment_is_an_amber_note_that_names_the_way_out` | no compilaba (`NeedsAssignment`) | variante + texto ambar «Faltan los montes y valles: pulsa Calcular montes y valles» | no tine el boton |
+| C.3 refactor | los 23 tests de `editor_ui` | n/a | `EditorOverlay { focus, grid_view }` (SystemParam), `draw_editor` 15 -> 14 params | sin cambio de comportamiento |
+| C.4 #12b | `editor_build_unassigned_needs_assignment`, `editor_fold_physics_unassigned_needs_assignment`, `scroll_to_mv_section` | no compilaba (`scroll_to_section`) | `require_assignment` en `editor_build` y `editor_fold_physics`; `MvAssignRes.scroll_to_section` consumido por `mv_assign_panel` | control: los 11 tests previos de `reuse_tests` siguen verdes |
+| C.5 #12c | `drive_once_unassigned_fails_now`, `go_assign_clears_rejection_and_focus` | `go_assign` no existia (no compilaba); el de `drive_once` se anadio con C.6 y se verifico por MUTACION (`if false &&` => falla «no hay calculo en vuelo») | `fail_now(failure_needs_assignment())` en `drive_once`; `PanelAction::GoAssign` + `go_assign` | ver desviaciones |
+| C.6 #6 | `show_foreign_clears_shows_document`, `record_restores`, `drives_paper(..,false)`, `drive_once_does_not_start_when_a_foreign_model_is_shown`, `the_panel_names_the_foreign_model_and_the_way_to_your_pattern`, +3 asserts en `built_invalidation_tests` | no compilaba | `ForeignModel`, `Built3dRes::{show_foreign,shows_document,foreign}`; preset/candidato/VAE llaman a `show_foreign`; `drives_paper` 4o parametro; panel | `invalidate()` no cambia lo que se ve |
+| C.7 #10 | `residuo_117_vertices_explicado` (figure-protocol, ampliado), `failure_message_has_no_lowercase_after_a_period`, `item_line_has_no_raw_coordinates` | figure-protocol: fallo visto («es ruido del dibujo…»); client: ver desviaciones | texto del protocolo con «Propuestas», `lead` «corrige el dibujo o acepta una propuesta», sin `lower_first` tras el punto, `item_line` sin `(x, y)` + `item_tooltip`; sin «(Kawasaki)» | 7 veredictos x 16 contextos |
+| C.8 #15 | `un_svg_vectorizado_converge_a_svg_traced_image` (formats), `un_svg_vectorizado_abre_el_dialogo` (client) | formats: no compilaba (`SvgTracedImage`) | `UnsupportedKind::SvgTracedImage` + `unsupported_from_svg` + doc `import-formats.md` | `all_cubre_el_enum` (33) y la doc sincronizada |
+
+Commits lote C: 2a2700f C.1 · ecd868e C.2 · 2d05474 C.3 · 75de013 C.4 · 9986bd1 C.5 · cf945d1 C.6 · a9aad76 C.7 · 937fb12 C.8 · cierre (ver git log).
+
+Desviaciones lote C:
+- C.3: el bundle `EditorOverlay` solo agrupa `focus` y `grid_view` (lo que `draw_editor` ya tiene); `mv` y `marcas` se anadiran en el lote D cuando existan.
+- C.5: el test `drive_once_unassigned_fails_now` se escribio DESPUES de la implementacion (un reemplazo silencioso no lo inserto); su RED se comprobo por mutacion. `PanelAction::GoAssign` tambien limpia la nota vieja de la barra (`EditorFeedbackRes`).
+- C.5: los marcadores de Maekawa rojos al llegar sin asignar NO se tocan aqui: son del lote D (D.3, «Maekawa oculto si sin asignar»). Los marcadores de fallo (`marks`) ya salen vacios porque `fail_now` lleva `items = []`.
+- C.1: los tres rechazos de edicion (corte no borde a borde, corte invalido, trazo sobre el borde) pasan a `EditNote`; `No se pudo editar`/`No se pudo disenar` siguen como `Rejected`.
+- C.4: el pre-chequeo va despues de «nada que plegar» (design); un patron importado solo con `Unfolded` sigue diciendo «No hay nada que plegar».
+- C.7: en el cliente la RED no se observo por separado (se escribio junto a la implementacion); las aserciones fallan con el texto anterior por construccion.
+- C.8: `SvgTracedImage` va al FINAL de `UnsupportedKind::ALL` (el test `all_cubre_el_enum` exige el orden de `indice`).
+- Quedan fuera de C (jerga en otros avisos): «0 GDL»/«1-GDL» de `editor_ui.rs` y `ui_panel.rs`.

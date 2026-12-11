@@ -21,15 +21,15 @@ Strict TDD: RED (test nombrado, falla) → GREEN → REFACTOR. Un commit convenc
 
 ## Lote C (client, formats, figure-protocol)
 
-- [ ] C.1 #14 RED `feedback_note(EditNote)` sin prefijo y `!is_rejected`; GREEN variante `EditNote` (`editor.rs`, `ui_panel.rs`, `editor_ui.rs`).
-- [ ] C.2 #12a RED `NeedsAssignment` en `feedback_note` (ámbar, botón sin teñir); GREEN variante y texto.
-- [ ] C.3 `refactor`: bundle `EditorOverlay` (`SystemParam`: foco, vista, mv, marcas) para `draw_editor`; los tests existentes siguen verdes.
-- [ ] C.4 #12b (commit propio) RED `editor_build_unassigned_needs_assignment` (`!is_computing()`, sin tarea) y `scroll_to_mv_section`; GREEN pre-chequeo `doc_looks_unassigned` en `editor_build` y `editor_fold_physics`.
-- [ ] C.5 #12c RED `drive_once_unassigned_fails_now` (`Failed`, sin cálculo) y `go_assign_clears_rejection_and_focus`; GREEN `fail_now(NEEDS_ASSIGNMENT)`, `PanelAction::GoAssign` (`build_task.rs`, `app.rs`, `final_figure_ui.rs`); «Ir al editor» solo en el panel 3D.
-- [ ] C.6 #6 RED `show_foreign_clears_shows_document`, `record_restores`, `drives_paper(..,false)==false`; GREEN `show_foreign` en preset/candidato/VAE y leyenda (`app.rs:1005,1083,1217`, `track_systems.rs`, `final_figure*.rs`).
-- [ ] C.7 #10 RED ninguna salida de `failure_message` casa `". [a-záéíóú]"`; `item_line` sin `(x, y)`; GREEN textos en `figure-protocol/src/assign.rs:441`, `final_figure.rs`, `mv_assign_ui.rs` (PROTOCOL sigue en 7).
-- [ ] C.8 #15 RED `formats`: `unsupported_from_svg(TracedImage)` ⇒ `SvgTracedImage`; RED client: abre `ImportAlert`; GREEN `detect.rs`; otro error no cambia.
-- [ ] C.9 Cierre del lote (como A.7, añadir `-p figure-protocol`).
+- [x] C.1 #14 RED `feedback_note(EditNote)` sin prefijo y `!is_rejected`; GREEN variante `EditNote` (`editor.rs`, `ui_panel.rs`, `editor_ui.rs`).
+- [x] C.2 #12a RED `NeedsAssignment` en `feedback_note` (ámbar, botón sin teñir); GREEN variante y texto.
+- [x] C.3 `refactor`: bundle `EditorOverlay` (`SystemParam`: foco, vista, mv, marcas) para `draw_editor`; los tests existentes siguen verdes.
+- [x] C.4 #12b (commit propio) RED `editor_build_unassigned_needs_assignment` (`!is_computing()`, sin tarea) y `scroll_to_mv_section`; GREEN pre-chequeo `doc_looks_unassigned` en `editor_build` y `editor_fold_physics`.
+- [x] C.5 #12c RED `drive_once_unassigned_fails_now` (`Failed`, sin cálculo) y `go_assign_clears_rejection_and_focus`; GREEN `fail_now(NEEDS_ASSIGNMENT)`, `PanelAction::GoAssign` (`build_task.rs`, `app.rs`, `final_figure_ui.rs`); «Ir al editor» solo en el panel 3D.
+- [x] C.6 #6 RED `show_foreign_clears_shows_document`, `record_restores`, `drives_paper(..,false)==false`; GREEN `show_foreign` en preset/candidato/VAE y leyenda (`app.rs:1005,1083,1217`, `track_systems.rs`, `final_figure*.rs`).
+- [x] C.7 #10 RED ninguna salida de `failure_message` casa `". [a-záéíóú]"`; `item_line` sin `(x, y)`; GREEN textos en `figure-protocol/src/assign.rs:441`, `final_figure.rs`, `mv_assign_ui.rs` (PROTOCOL sigue en 7).
+- [x] C.8 #15 RED `formats`: `unsupported_from_svg(TracedImage)` ⇒ `SvgTracedImage`; RED client: abre `ImportAlert`; GREEN `detect.rs`; otro error no cambia.
+- [x] C.9 Cierre del lote (como A.7, añadir `-p figure-protocol`).
 
 ## Lote D (client)
 
