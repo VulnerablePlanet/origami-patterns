@@ -142,9 +142,17 @@ const HOVER_COLOR: Color = Color::srgb(0.55, 0.85, 0.60);
 const HANDLE_RADIUS_RENDER: f32 = 0.025;
 /// Rectángulo elástico del rubber-band.
 const RUBBER_BAND_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
-/// Crosshair del foco del diálogo de violaciones.
-const FOCUS_COLOR: Color = Color::srgb(1.0, 0.35, 0.85);
-const FOCUS_RADIUS: f32 = 0.07;
+/// Crosshair del foco del diálogo de violaciones: CIAN (el rosa de antes se perdía entre los
+/// marcadores rojos y ámbar; el cian no es de ninguna marca ni de ningún pliegue).
+const FOCUS_COLOR: Color = Color::srgb(0.10, 0.95, 1.0);
+/// Radio de la cruz como fracción de la mitad del lado visible: así mide LO MISMO EN PANTALLA con
+/// cualquier zoom (los marcadores, en unidades de papel, se encogen al alejar y la cruz no).
+const FOCUS_VIEW_RATIO: f64 = 0.08;
+
+/// El radio de la cruz del foco para una vista de `half_extent` (en unidades de papel).
+pub fn focus_radius(half_extent: f64) -> f32 {
+    (half_extent * FOCUS_VIEW_RATIO) as f32
+}
 /// Guías (6.4): cian translúcido tenue (referencia, no geometría).
 const GUIDE_COLOR: Color = Color::srgba(0.30, 0.80, 0.90, 0.7);
 /// Indicador del snap de objeto/ángulo capturado por el preview (6.1):
@@ -2550,6 +2558,8 @@ pub fn editor_visibility(
 pub struct EditorOverlay<'w> {
     pub focus: Res<'w, EditorFocusRes>,
     pub grid_view: Res<'w, EditorGridViewRes>,
+    /// La vista: el radio de la cruz del foco sigue al zoom.
+    pub view: Res<'w, EditorViewRes>,
 }
 
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
@@ -2581,7 +2591,7 @@ pub fn draw_editor(
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
-    let EditorOverlay { focus, grid_view } = overlay;
+    let EditorOverlay { focus, grid_view, view } = overlay;
     if !mode.0 {
         return;
     }
@@ -2751,8 +2761,14 @@ pub fn draw_editor(
     }
     // Crosshair del foco (click en el diálogo de violaciones).
     if let Some(p) = focus.0 {
-        let c = editor::paper_point_to_render(p);
-        let r = FOCUS_RADIUS;
+        // Un poco por encima de las marcas (que se alzan `size * 0.003`).
+        let c =
+            editor::paper_point_to_render(p) + Vec3::Y * (document.0.paper_size() as f32 * 0.006);
+        let half = view.0.map_or_else(
+            || crate::editor_view::EditorView::reset(document.0.paper_extent()).half_extent,
+            |v| v.half_extent,
+        );
+        let r = focus_radius(half);
         gizmos.line(
             c + Vec3::new(-r * 1.6, 0.0, 0.0),
             c + Vec3::new(r * 1.6, 0.0, 0.0),
@@ -2763,7 +2779,10 @@ pub fn draw_editor(
             c + Vec3::new(0.0, 0.0, r * 1.6),
             FOCUS_COLOR,
         );
-        gizmos.sphere(c, r, FOCUS_COLOR);
+        // Doble anillo en el plano del papel: se lee como «aquí», no como otra marca.
+        let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        gizmos.circle(Isometry3d::new(c, flat), r, FOCUS_COLOR);
+        gizmos.circle(Isometry3d::new(c, flat), r * 0.55, FOCUS_COLOR);
     }
     // Preview del arrastre en curso, ya snapeado (lo que se guardará), con
     // indicador visual del snap capturado cuando NO es rejilla (6.1): el
@@ -3394,5 +3413,30 @@ mod undo_view_tests {
         assert_eq!(view_after_history(v, (2.0, 2.0), (373.0, 373.0)), None);
         assert_eq!(view_after_history(v, (2.0, 2.0), (2.0, 3.0)), None);
         assert_eq!(view_after_history(None, (2.0, 2.0), (3.0, 3.0)), None);
+    }
+}
+
+#[cfg(test)]
+mod focus_cross_tests {
+    use super::*;
+
+    /// GARANTIZA (#13): el radio de la cruz crece con el zoom-out y encoge con el zoom-in en la
+    /// misma proporción que lo visible, así que en PANTALLA mide siempre lo mismo.
+    #[test]
+    fn focus_radius_is_proportional_to_the_visible_extent() {
+        let near = focus_radius(0.25);
+        let far = focus_radius(2.0);
+        assert!(near > 0.0 && far > near, "{near} {far}");
+        assert!((far / near - 8.0).abs() < 1e-4, "proporcional: {}", far / near);
+    }
+
+    /// GARANTIZA (#13): con el encuadre de arranque la cruz es mayor que cualquier marcador y su
+    /// color es cian (ni rojo, ni ámbar, ni el rosa de antes).
+    #[test]
+    fn focus_cross_is_bigger_than_the_markers_and_cyan() {
+        let start = crate::editor_view::EditorView::reset((2.0, 2.0)).half_extent;
+        assert!(focus_radius(start) > MARKER_VIOLATION_RADIUS);
+        let c = FOCUS_COLOR.to_srgba();
+        assert!(c.blue > 0.9 && c.green > 0.8 && c.red < 0.4, "cian: {c:?}");
     }
 }
