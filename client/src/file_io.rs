@@ -2865,6 +2865,25 @@ mod tests {
         assert!(barra.contains("JPG"), "{barra}");
     }
 
+    /// #15: un SVG vectorizado (potrace) NO se queda solo en la barra de estado: abre el diálogo
+    /// con su alerta propia, que dice qué importar en su lugar.
+    #[test]
+    fn un_svg_vectorizado_abre_el_dialogo() {
+        use bevy::ecs::system::RunSystemOnce;
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+<g fill="#000000" stroke="none">
+<path d="M80 4520 l0 -4430 4435 0 c-70 70 -126 131 -123 136 z"/>
+</g>
+</svg>"##;
+        let mut world = world_en_el_visor();
+        world.resource::<FilePickRes>().sender.send(elegido(svg.as_bytes())).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        let alertas = world.resource::<ImportAlertRes>();
+        assert!(alertas.is_open(), "el diálogo se abre");
+        let texto = format!("{:?}", alertas.alerts());
+        assert!(texto.contains("vectorizad"), "{texto}");
+    }
+
     /// Una malformación NO abre el diálogo: va a la barra.
     #[test]
     fn una_malformacion_no_abre_el_dialogo() {

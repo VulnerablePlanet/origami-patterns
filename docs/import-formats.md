@@ -251,6 +251,7 @@ revise el resultado). Un `.cp` válido abre directo, sin diálogo.
 | Modelo plegado (FOLD foldedForm) | solo trae el modelo PLEGADO (foldedForm), no el patrón de pliegues | vuelve a exportar desde el programa de origen eligiendo el patrón de pliegues (crease pattern) |
 | Modelo plegado en 3D (FOLD) | los vértices se alejan de su plano: parece un modelo plegado en 3D, no un patrón | exporta el patrón PLANO (crease pattern), no la forma plegada |
 | SVG que solo contiene una imagen | no hay trazos que leer, solo píxeles incrustados | si es un patrón en rejilla, expórtalo como PNG; si no, vectorízalo (Inkscape: Trazar mapa de bits) y revisa los colores |
+| SVG vectorizado de una imagen | es una imagen vectorizada (rellenos con curvas, como los de potrace): sus pliegues son huecos entre rellenos y no líneas | importa la imagen original (PNG) o, mejor, un FOLD o .cp del patrón |
 | PDF sin dibujo vectorial | el PDF no contiene dibujo vectorial (es una imagen escaneada o incrustada) | busca el PDF vectorial del autor o un PNG en rejilla |
 | PNG sin rejilla | no se detectó una rejilla regular de pliegues en la imagen | usa FOLD, .cp, SVG o PDF vectorial: un patrón a 22,5° o de árbol no se lee de una imagen |
 | Modelo 3D (OBJ) | es un modelo 3D (una malla de triángulos), no un patrón de pliegues | es un modelo 3D, no un patrón de pliegues: importa el patrón en FOLD, .cp, SVG o PDF |
