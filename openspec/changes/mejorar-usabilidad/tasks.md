@@ -39,6 +39,14 @@ Strict TDD: RED (test nombrado, falla) → GREEN → REFACTOR. Un commit convenc
 - [x] D.4 #16 RED secuencia `tick`: Regenerate, Skip, Regenerate (≥60 s) y miniatura en blanco no cambia `revision`; GREEN `autosave_thumb(age)` (`project_session.rs`).
 - [x] D.5 Cierre del lote (como A.7).
 
+## Lote E — hallazgos de la QA headless
+
+- [x] E.1 Aviso de importación obsoleto: RED una importación nueva (y abrir otro proyecto) retira los avisos de la anterior; GREEN `Notice.from_import` + `clear_import_notices` (`projects_ui.rs`).
+- [x] E.2 «Abrir» llevaba al proyecto anterior: RED solo queda un «Abrir» a la vista, el del último importado (causa: los avisos de dos importaciones convivían); mismo GREEN que E.1.
+- [x] E.3 «Documento cargado» con mayúscula (`LOADED_PREFIX`, `file_io.rs`); la caducidad sigue.
+- [x] E.4 Aviso del papel rígido sin jerga ni mayúsculas sin tilde (`editor_ui.rs`, ayuda en `ui_panel.rs`); guardia `visible_physics_notices_have_no_jargon_nor_missing_accents`.
+- [x] E.5 Cierre del lote (fmt, clippy, tests, push, graphify, trunk build).
+
 ## Lote V: verificación
 
 - [x] V.1 `trunk build --release --locked` en `client/` (mismo `CARGO_TARGET_DIR`).

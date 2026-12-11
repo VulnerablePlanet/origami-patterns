@@ -116,3 +116,17 @@ V.2 (agent-browser headless, `client/dist` servido en :8081; capturas `v2-*.png`
 | D.2 cruz cian de foco | no verificado | no verificado |
 
 Observacion: al renombrar, el campo de titulo se ensancha y desplaza el resto de la barra (es el modo edicion, no el estado de guardado).
+
+## Lote E (hallazgos de la QA headless, 2026-12-10)
+
+| Tarea | Test(s) | RED | GREEN | Triangulacion / refactor |
+|---|---|---|---|---|
+| E.1 | `una_importacion_nueva_reemplaza_los_avisos_de_la_anterior`, `abrir_un_proyecto_limpia_los_avisos_de_importacion` | fallaban: el aviso «suelto.cp» de A seguia tras importar B / tras `open_project` | `Notice.from_import`, `clear_import_notices` (en `import_finished_if_done` y `open_project`) | `un_arrastre_junto_al_arranque…` (tests_import_hilo) comprobaba el aviso de a.fold, que el lote siguiente ahora retira: pasa a leer `report_after_open` |
+| E.2 | `el_abrir_de_los_avisos_es_solo_el_del_ultimo_proyecto_importado` | fallaba: 2 avisos con «Abrir» (uno y dos) a la vez | mismo GREEN que E.1 | |
+| E.3 | `loaded_message_starts_with_a_capital` | `left: "documento cargado"` | `LOADED_PREFIX = "Documento cargado"` | tests de caducidad (B.3) intactos |
+| E.4 | `visible_physics_notices_have_no_jargon_nor_missing_accents` | «GDL» en «Papel RIGIDO (0 GDL)…» | textos de `physics_warning`/`physics_rejection` reescritos con tildes y sin «GDL»; ayuda: «grado de libertad» | tests existentes («1 vértice », «2 vértices») actualizados |
+
+E.2 conclusion: no habia un id obsoleto; el boton «Abrir» siempre llevaba al id de SU aviso. Los avisos «Se importó X» (ttl 20 s, `Info`) de dos importaciones seguidas convivian en la lista, cada uno con su «Abrir»: pulsar el del dragon abria el dragon. El hallazgo se cierra retirando los avisos de la importacion anterior (E.1).
+
+Commits lote E: dac3185 E.1/E.2 · ab95850 E.3 · a7d3151 E.4 · test(client) del arranque junto a arrastre · cierre.
+Cierre: fmt OK, clippy -D warnings OK, `cargo test -p client --profile ci --tests`: lib 1798 ok/11 ignorados, panic_log 1, schedules 8 (sin origami-patterns.exe en ejecucion).
