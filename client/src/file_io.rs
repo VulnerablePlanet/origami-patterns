@@ -791,7 +791,7 @@ fn loaded_message(note: Option<String>) -> String {
 
 /// Prefijo de los mensajes de «documento cargado»: lo único de la barra de
 /// estado que caduca (los errores se quedan hasta la siguiente acción).
-pub const LOADED_PREFIX: &str = "documento cargado";
+pub const LOADED_PREFIX: &str = "Documento cargado";
 
 /// Segundos que el «documento cargado» permanece en la barra de estado.
 pub const LOADED_STATUS_SECS: f64 = 8.0;
@@ -2601,6 +2601,14 @@ mod tests {
             world.resource::<FileStatusRes>().0.is_some(),
             "el mensaje nuevo reinició la cuenta"
         );
+    }
+
+    /// E.3: el mensaje empieza por mayúscula («Documento cargado»), como el resto de
+    /// la interfaz, y sigue caducando (empieza por el prefijo).
+    #[test]
+    fn loaded_message_starts_with_a_capital() {
+        assert_eq!(loaded_message(None), "Documento cargado");
+        assert_eq!(loaded_message(Some("papel 2x1".into())), "Documento cargado — papel 2x1");
     }
 
     /// GARANTIZA (#9): el mensaje ya no manda a una tecla que el usuario no pidió.
