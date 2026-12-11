@@ -1763,7 +1763,12 @@ fn refresh_elastic_warning(
         matches!(&*feedback, BuildFeedback::Warning(w) if Some(w) == view.elastic_shown.as_ref());
     let free = ours
         || (view.elastic_shown.is_none()
-            && !matches!(&*feedback, BuildFeedback::Rejected(_) | BuildFeedback::EditNote(_)));
+            && !matches!(
+                &*feedback,
+                BuildFeedback::Rejected(_)
+                    | BuildFeedback::EditNote(_)
+                    | BuildFeedback::NeedsAssignment
+            ));
     if free {
         match &texto {
             Some(t) => *feedback = BuildFeedback::Warning(t.clone()),

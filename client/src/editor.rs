@@ -160,6 +160,10 @@ pub enum BuildFeedback {
     /// sobre el borde): no viene de «Simular en 3D», así que no lleva el prefijo
     /// «Construir 3D rechazado» ni tiñe de rojo el botón del 3D.
     EditNote(String),
+    /// «Simular en 3D» sobre un patrón SIN montes y valles asignados: no se
+    /// lanza ningún cálculo, el modelo 3D no se toca y el aviso (ámbar, sin
+    /// teñir el botón) dice la salida: «Calcular montes y valles».
+    NeedsAssignment,
     /// El último intento construyó y cargó el documento 3D.
     Built,
     /// Hay un intento EN VUELO: validación y trayectoria corren en segundo
