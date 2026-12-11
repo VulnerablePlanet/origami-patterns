@@ -1142,6 +1142,7 @@ pub fn editor_fold_physics(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     mut build_task: ResMut<EditorBuildTaskRes>,
+    mut mv: ResMut<crate::mv_assign_ui::MvAssignRes>,
     mut out: BuildOutcome,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
@@ -1174,8 +1175,30 @@ pub fn editor_fold_physics(
     // Lo que sí se conserva es DECIRLO: el informe se guarda entero y el
     // diálogo lo enseña como aviso localizable en el lienzo.
     out.rejection.0 = None;
+    // Sin montes y valles tampoco hay física que correr (ver `editor_build`).
+    if require_assignment(&mut out, &mut mv, &document.0) {
+        return;
+    }
     build_task.start(cp, document.0.clone(), BuildRequest::Physics);
     out.feedback.0 = BuildFeedback::Computing;
+}
+
+/// Pre-chequeo INSTANTÁNEO de «Simular en 3D» / «Plegar física»: si el patrón
+/// parece no traer montes y valles (el mismo criterio que el panel), avisa con
+/// `NeedsAssignment`, pide al panel que baje a «Montes y valles» y devuelve
+/// `true` (quien llama NO lanza nada). El modelo 3D no se toca.
+fn require_assignment(
+    out: &mut BuildOutcome,
+    mv: &mut crate::mv_assign_ui::MvAssignRes,
+    document: &EditorDocument,
+) -> bool {
+    if !mv.doc_looks_unassigned(document) {
+        return false;
+    }
+    out.feedback.0 = BuildFeedback::NeedsAssignment;
+    out.rejection.0 = None;
+    mv.scroll_to_section = true;
+    true
 }
 
 /// «1 vertice» / «N vertices»: la cuenta de bloqueos del aviso de 0 GDL.
@@ -2108,6 +2131,7 @@ pub fn editor_build(
     // refactor de fases quito. Ahora lo impide el compilador.
     mode: Res<EditorModeRes>,
     mut build_task: ResMut<EditorBuildTaskRes>,
+    mut mv: ResMut<crate::mv_assign_ui::MvAssignRes>,
     mut out: BuildOutcome,
 ) {
     // Drenado incondicional del reader, mismo criterio que el resto.
@@ -2151,6 +2175,12 @@ pub fn editor_build(
             "No hay nada que plegar: dibuja al menos un monte (M) o un valle (V).".to_string(),
         );
         out.rejection.0 = None;
+        return;
+    }
+    // 1c. ¿El patrón NO trae montes y valles? Sin ellos no hay plegado que
+    //     simular: se avisa AL INSTANTE con la salida («Calcular montes y
+    //     valles») en vez de lanzar una tarea que acabaría en un fallo.
+    if require_assignment(&mut out, &mut mv, &document.0) {
         return;
     }
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
@@ -2855,6 +2885,7 @@ mod reuse_tests {
         world.init_resource::<EditorFeedbackRes>();
         world.init_resource::<EditorRejectionRes>();
         world.init_resource::<EditorStageRes>();
+        world.init_resource::<crate::mv_assign_ui::MvAssignRes>();
         let mut built = Built3dRes::default();
         built.record(built_from, request, BuildFeedback::Warning("aviso de ayer".into()));
         world.insert_resource(built);
@@ -2928,6 +2959,66 @@ mod reuse_tests {
         world.run_system_once(editor_fold_physics).unwrap();
         assert!(computing(&world));
         assert!(!in_viewer(&world));
+    }
+
+    /// Un patrón de 10×10 con todos los pliegues en valle: ningún vértice
+    /// cumple Maekawa, así que «parece no traer montes y valles».
+    fn unassigned_doc() -> EditorDocument {
+        let mut d = EditorDocument::new(10.0, 10).unwrap();
+        for k in 1..10 {
+            let k = f64::from(k);
+            for j in 0..10 {
+                let (j0, j1) = (f64::from(j), f64::from(j) + 1.0);
+                d.add_crease((k, j0), (k, j1), SegmentAssignment::Valley).unwrap();
+                d.add_crease((j0, k), (j1, k), SegmentAssignment::Valley).unwrap();
+            }
+        }
+        d
+    }
+
+    /// GARANTIZA (decisión 1): Enter sobre un patrón sin asignar NO lanza ninguna
+    /// construcción, avisa «Faltan los montes y valles» y se queda en el editor.
+    #[test]
+    fn editor_build_unassigned_needs_assignment() {
+        let mut world = world(unassigned_doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(!computing(&world), "no hay tarea de fondo");
+        assert!(!in_viewer(&world), "se queda en el editor");
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::NeedsAssignment);
+    }
+
+    /// GARANTIZA: lo mismo con F6 (la física tampoco corre sin asignar).
+    #[test]
+    fn editor_fold_physics_unassigned_needs_assignment() {
+        let mut world = world(unassigned_doc(), doc(), BuildRequest::Physics);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        world.run_system_once(editor_fold_physics).unwrap();
+        assert!(!computing(&world));
+        assert!(!in_viewer(&world));
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::NeedsAssignment);
+    }
+
+    /// GARANTIZA: el aviso pide que el panel baje a «Montes y valles», y el panel
+    /// consume la petición (una sola vez).
+    #[test]
+    fn scroll_to_mv_section() {
+        let mut world = world(unassigned_doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(world.resource::<crate::mv_assign_ui::MvAssignRes>().scroll_to_section);
+        let doc = world.resource::<EditorDocumentRes>().0.clone();
+        let ctx = bevy_egui::egui::Context::default();
+        let mut mv = world.resource_mut::<crate::mv_assign_ui::MvAssignRes>();
+        let _ = ctx.run(bevy_egui::egui::RawInput::default(), |ctx| {
+            bevy_egui::egui::CentralPanel::default().show(ctx, |ui| {
+                crate::mv_assign_ui::mv_assign_panel(ui, &mut mv, &doc, &[]);
+            });
+        });
+        assert!(!mv.scroll_to_section, "el panel consume la petición");
     }
 
     /// GARANTIZA: sin nada anotado (tras un preset, un rechazo, …) se calcula.

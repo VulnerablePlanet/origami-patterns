@@ -381,6 +381,9 @@ pub struct MvAssignRes {
     pub message: Option<(u64, MvMessage)>,
     /// `(huella, la asignacion no parece monte/valle)`: el aviso del panel, por patron.
     hint: Option<(u64, bool)>,
+    /// El editor pide que el panel baje hasta la sección «Montes y valles»
+    /// (llega con el aviso «Faltan los montes y valles»); el panel lo consume.
+    pub scroll_to_section: bool,
 }
 
 impl MvAssignRes {
@@ -1194,7 +1197,11 @@ pub fn mv_assign_panel(
 ) -> Option<(f64, f64)> {
     let selected = selected_ids.len();
     let mut focus = None;
-    ui.label("Montes y valles");
+    let title = ui.label("Montes y valles");
+    if mv.scroll_to_section {
+        title.scroll_to_me(Some(egui::Align::TOP));
+        mv.scroll_to_section = false;
+    }
     let hash = document.validation_hash();
     let unassigned = mv.looks_unassigned(hash) == Some(true);
     if unassigned {
