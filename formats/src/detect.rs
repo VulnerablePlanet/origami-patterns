@@ -70,6 +70,9 @@ pub enum UnsupportedKind {
     FoldedForm,
     Folded3d,
     SvgImageOnly,
+    /// SVG que es una imagen VECTORIZADA (potrace, «calcar mapa de bits»): rellenos con
+    /// curvas, sin las rectas de los pliegues.
+    SvgTracedImage,
     PdfWithoutVectors,
     PngWithoutGrid,
     /// Malla 3D en OBJ (texto con líneas `v`/`f`).
@@ -149,6 +152,7 @@ const UNSUPPORTED_ALL: &[UnsupportedKind] = &[
     UnsupportedKind::PlyModel,
     UnsupportedKind::GltfModel,
     UnsupportedKind::StepsDiagram,
+    UnsupportedKind::SvgTracedImage,
 ];
 
 impl UnsupportedKind {
@@ -183,6 +187,7 @@ impl UnsupportedKind {
             FoldedForm => "Modelo plegado (FOLD foldedForm)",
             Folded3d => "Modelo plegado en 3D (FOLD)",
             SvgImageOnly => "SVG que solo contiene una imagen",
+            SvgTracedImage => "SVG vectorizado de una imagen",
             PdfWithoutVectors => "PDF sin dibujo vectorial",
             PngWithoutGrid => "PNG sin rejilla",
             ObjModel => "Modelo 3D (OBJ)",
@@ -291,6 +296,10 @@ fn texts(kind: UnsupportedKind) -> (&'static str, &'static str) {
         SvgImageOnly => (
             "no hay trazos que leer, solo píxeles incrustados",
             "si es un patrón en rejilla, expórtalo como PNG; si no, vectorízalo (Inkscape: Trazar mapa de bits) y revisa los colores",
+        ),
+        SvgTracedImage => (
+            "es una imagen vectorizada (rellenos con curvas, como los de potrace): sus pliegues son huecos entre rellenos y no líneas",
+            "importa la imagen original (PNG) o, mejor, un FOLD o .cp del patrón",
         ),
         PdfWithoutVectors => (
             "el PDF no contiene dibujo vectorial (es una imagen escaneada o incrustada)",
@@ -994,6 +1003,9 @@ pub fn unsupported_from_svg(e: &crate::svg_import::SvgError) -> Option<Unsupport
         let detalle = format!("{count} imagen(es) incrustada(s)");
         return Some(Unsupported::new(UnsupportedKind::SvgImageOnly, Some(detalle)));
     }
+    if matches!(e, SvgError::TracedImage) {
+        return Some(Unsupported::new(UnsupportedKind::SvgTracedImage, None));
+    }
     None
 }
 
@@ -1076,6 +1088,7 @@ mod tests {
             FoldedForm => 22,
             Folded3d => 23,
             SvgImageOnly => 24,
+            SvgTracedImage => 32,
             PdfWithoutVectors => 25,
             PngWithoutGrid => 26,
             ObjModel => 27,
@@ -1821,7 +1834,7 @@ mod tests {
 
     #[test]
     fn all_cubre_el_enum() {
-        assert_eq!(UnsupportedKind::ALL.len(), 32);
+        assert_eq!(UnsupportedKind::ALL.len(), 33);
         for (i, &k) in UnsupportedKind::ALL.iter().enumerate() {
             assert_eq!(indice(k), i, "ALL desordenado o con repetidos");
         }
@@ -1871,6 +1884,14 @@ mod tests {
     fn embedded_image_only_converge_a_svg_image_only() {
         let u = unsupported_from_svg(&SvgError::EmbeddedImageOnly { count: 2 });
         assert_eq!(tipo(u), Some(UnsupportedKind::SvgImageOnly));
+    }
+
+    /// Un SVG que es una imagen vectorizada (potrace) es un veto de CONTENIDO (alerta
+    /// visible), no una malformación que se pierde en la barra de estado.
+    #[test]
+    fn un_svg_vectorizado_converge_a_svg_traced_image() {
+        let u = unsupported_from_svg(&SvgError::TracedImage);
+        assert_eq!(tipo(u), Some(UnsupportedKind::SvgTracedImage));
     }
 
     #[test]

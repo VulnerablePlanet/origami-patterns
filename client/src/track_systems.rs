@@ -43,8 +43,16 @@ pub struct PenetrationMeshRes(pub Handle<Mesh>);
 /// parcial de una etapa que no salió) del patrón de ahora, en la vista 3D y ya asentada (durante
 /// la transición 2D↔3D manda el plegado de siempre, que es el que sabe mezclarse con el patrón
 /// plano).
-pub fn drives_paper(figure: &FinalFigureRes, in_editor_2d: bool, settled_3d: bool) -> bool {
-    !in_editor_2d && settled_3d && figure.playable_track().is_some()
+///
+/// `shows_document` es `false` cuando lo que se ve es un modelo AJENO al documento (un preset, un
+/// candidato, la IA): la pista es del documento y taparía lo que se ve.
+pub fn drives_paper(
+    figure: &FinalFigureRes,
+    in_editor_2d: bool,
+    settled_3d: bool,
+    shows_document: bool,
+) -> bool {
+    !in_editor_2d && settled_3d && shows_document && figure.playable_track().is_some()
 }
 
 /// ¿Se pinta el rojo del traspaso? Con algo que se atraviesa en el fotograma que se ve Y la
@@ -327,8 +335,10 @@ pub fn sync_track_view(
     appearance: Res<RenderAppearance>,
     mut cache: ResMut<TrackCache>,
     mut painted: Local<Option<PaintKey>>,
+    built: Res<crate::build_task::Built3dRes>,
 ) {
-    let drives = drives_paper(&figure, mode.0, transition.0.is_settled_3d());
+    let drives =
+        drives_paper(&figure, mode.0, transition.0.is_settled_3d(), built.shows_document());
     if figure.drives != drives {
         figure.drives = drives;
         *painted = None;
@@ -491,14 +501,15 @@ mod tests {
     #[test]
     fn the_track_drives_only_when_complete_current_3d_and_settled() {
         let mut figure = with_track(7);
-        assert!(drives_paper(&figure, false, true));
-        assert!(!drives_paper(&figure, true, true), "editor 2D");
-        assert!(!drives_paper(&figure, false, false), "transicion en curso");
+        assert!(drives_paper(&figure, false, true, true));
+        assert!(!drives_paper(&figure, true, true, true), "editor 2D");
+        assert!(!drives_paper(&figure, false, false, true), "transicion en curso");
+        assert!(!drives_paper(&figure, false, true, false), "se ve un modelo ajeno: no lo tapa");
         figure.current_hash = Some(8);
-        assert!(!drives_paper(&figure, false, true), "patron cambiado");
+        assert!(!drives_paper(&figure, false, true, true), "patron cambiado");
         let mut approx = FinalFigureRes::default();
         approx.current_hash = Some(7);
-        assert!(!drives_paper(&approx, false, true), "sin pista");
+        assert!(!drives_paper(&approx, false, true, true), "sin pista");
     }
 
     /// La Miura 4x4 plegada solo hasta su hito de 12 pliegues: 3 etapas SIMPLES forzadas con
@@ -619,8 +630,8 @@ mod tests {
             why: crate::final_figure::Approximation { summary: "s".into(), items: vec![] },
         };
         figure.current_hash = Some(7);
-        assert!(drives_paper(&figure, false, true));
-        assert!(!drives_paper(&figure, true, true), "en el editor 2D no");
+        assert!(drives_paper(&figure, false, true, true));
+        assert!(!drives_paper(&figure, true, true, true), "en el editor 2D no");
         assert!(figure.complete_track().is_none());
         assert_eq!(
             layer_support(figure.complete_track().is_some(), 1.0, false),
@@ -880,6 +891,7 @@ mod tests {
                 TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
             world.insert_resource(figure);
             world.init_resource::<TrackCache>();
+            world.init_resource::<crate::build_task::Built3dRes>();
             let paint = world.register_system(sync_track_view);
             let recolor = world.register_system(sync_paper_appearance);
 
@@ -1060,6 +1072,7 @@ mod tests {
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
         world.insert_resource(RenderAppearance::default());
         world.init_resource::<TrackCache>();
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
         let mut figure = with_track(7);
         let track = two_frame_track();
@@ -1134,6 +1147,7 @@ mod tests {
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
         world.insert_resource(RenderAppearance::default());
         world.init_resource::<TrackCache>();
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
         let mut figure = with_track(7);
         let track = two_frame_track();
@@ -1182,6 +1196,7 @@ mod tests {
         world.insert_resource(paper);
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
         // Los datos de capas ya calculados (si no, el modo espera: ver el test de «calculando»).
         world.insert_resource(TrackCache {
@@ -1250,6 +1265,7 @@ mod tests {
         world.insert_resource(paper);
         world.insert_resource(EditorModeRes(false));
         world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.insert_resource(FoldModelRes(FoldModel::from_json(MIURA_3X3_JSON).unwrap()));
         world.init_resource::<TrackCache>();
         world.insert_resource(RenderAppearance {

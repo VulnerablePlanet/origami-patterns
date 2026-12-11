@@ -784,8 +784,39 @@ fn route_failure(failure: ImportFailure, status: &mut FileStatusRes, alerts: &mu
 /// inferido es el correcto.
 fn loaded_message(note: Option<String>) -> String {
     match note {
-        Some(n) => format!("documento cargado (tecla E para editarlo) — {n}"),
-        None => "documento cargado (tecla E para editarlo)".to_string(),
+        Some(n) => format!("{LOADED_PREFIX} — {n}"),
+        None => LOADED_PREFIX.to_string(),
+    }
+}
+
+/// Prefijo de los mensajes de «documento cargado»: lo único de la barra de
+/// estado que caduca (los errores se quedan hasta la siguiente acción).
+pub const LOADED_PREFIX: &str = "Documento cargado";
+
+/// Segundos que el «documento cargado» permanece en la barra de estado.
+pub const LOADED_STATUS_SECS: f64 = 8.0;
+
+/// Borra el «documento cargado» tras [`LOADED_STATUS_SECS`] s. Recuerda qué
+/// mensaje vio y desde cuándo: uno nuevo reinicia la cuenta, y cualquier texto
+/// que no empiece por [`LOADED_PREFIX`] (un error, por ejemplo) no se toca.
+pub fn expire_loaded_status(
+    time: Res<Time>,
+    mut status: ResMut<FileStatusRes>,
+    mut seen: Local<Option<(String, f64)>>,
+) {
+    let now = time.elapsed_secs_f64();
+    let Some(text) = status.0.as_deref().filter(|t| t.starts_with(LOADED_PREFIX)) else {
+        *seen = None;
+        return;
+    };
+    match seen.as_ref() {
+        Some((previous, since)) if previous == text => {
+            if now - since >= LOADED_STATUS_SECS {
+                status.0 = None;
+                *seen = None;
+            }
+        }
+        _ => *seen = Some((text.to_string(), now)),
     }
 }
 
@@ -1554,8 +1585,7 @@ pub fn file_windows(
                                     &mut feedback,
                                 );
                                 enter_pattern_editor(&mut stage, &mut transition);
-                                status.0 =
-                                    Some("sesión recuperada (tecla E para editarla)".to_string());
+                                status.0 = Some("sesión recuperada".to_string());
                             }
                             Err(e) => status.0 = Some(format!("autoguardado ilegible: {e}")),
                         }
@@ -2521,6 +2551,76 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // El «documento cargado» caduca (#9)
+    // -----------------------------------------------------------------------
+
+    /// Mundo con reloj y estado, y el sistema `expire_loaded_status` registrado
+    /// (su `Local` vive entre ejecuciones).
+    fn world_con_reloj() -> (World, bevy::ecs::system::SystemId) {
+        let mut world = World::new();
+        world.init_resource::<FileStatusRes>();
+        world.insert_resource(Time::<()>::default());
+        let id = world.register_system(expire_loaded_status);
+        (world, id)
+    }
+
+    fn avanza(world: &mut World, id: bevy::ecs::system::SystemId, segundos: f32) {
+        world.resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(segundos));
+        world.run_system(id).unwrap();
+    }
+
+    /// GARANTIZA (#9): el «documento cargado» desaparece a los 8 s, no antes.
+    #[test]
+    fn loaded_status_expires_after_8s() {
+        let (mut world, id) = world_con_reloj();
+        world.resource_mut::<FileStatusRes>().0 = Some(loaded_message(None));
+        avanza(&mut world, id, 0.0);
+        avanza(&mut world, id, 7.0);
+        assert!(world.resource::<FileStatusRes>().0.is_some(), "a los 7 s sigue");
+        avanza(&mut world, id, 1.5);
+        assert_eq!(world.resource::<FileStatusRes>().0, None, "a los 8,5 s caducó");
+    }
+
+    /// GARANTIZA (#9): un ERROR no caduca (lo transitorio es el «cargado»), y un
+    /// mensaje de cargado NUEVO reinicia la cuenta.
+    #[test]
+    fn errors_are_kept_and_a_new_loaded_message_restarts_the_clock() {
+        let (mut world, id) = world_con_reloj();
+        world.resource_mut::<FileStatusRes>().0 = Some("no se pudo abrir: roto".to_string());
+        avanza(&mut world, id, 0.0);
+        avanza(&mut world, id, 60.0);
+        assert!(world.resource::<FileStatusRes>().0.is_some(), "el error se conserva");
+
+        world.resource_mut::<FileStatusRes>().0 = Some(loaded_message(None));
+        avanza(&mut world, id, 0.0);
+        avanza(&mut world, id, 6.0);
+        world.resource_mut::<FileStatusRes>().0 = Some(loaded_message(Some("papel 2x1".into())));
+        avanza(&mut world, id, 0.0);
+        avanza(&mut world, id, 6.0);
+        assert!(
+            world.resource::<FileStatusRes>().0.is_some(),
+            "el mensaje nuevo reinició la cuenta"
+        );
+    }
+
+    /// E.3: el mensaje empieza por mayúscula («Documento cargado»), como el resto de
+    /// la interfaz, y sigue caducando (empieza por el prefijo).
+    #[test]
+    fn loaded_message_starts_with_a_capital() {
+        assert_eq!(loaded_message(None), "Documento cargado");
+        assert_eq!(loaded_message(Some("papel 2x1".into())), "Documento cargado — papel 2x1");
+    }
+
+    /// GARANTIZA (#9): el mensaje ya no manda a una tecla que el usuario no pidió.
+    #[test]
+    fn loaded_message_does_not_mention_the_e_key() {
+        for m in [loaded_message(None), loaded_message(Some("nota".into()))] {
+            assert!(m.starts_with(LOADED_PREFIX), "{m}");
+            assert!(!m.contains("tecla E"), "{m}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Importar lleva al editor 2D
     // -----------------------------------------------------------------------
 
@@ -2771,6 +2871,25 @@ mod tests {
         assert!(world.resource::<ImportAlertRes>().is_open(), "el diálogo se abre");
         let barra = world.resource::<FileStatusRes>().0.clone().expect("también en la barra");
         assert!(barra.contains("JPG"), "{barra}");
+    }
+
+    /// #15: un SVG vectorizado (potrace) NO se queda solo en la barra de estado: abre el diálogo
+    /// con su alerta propia, que dice qué importar en su lugar.
+    #[test]
+    fn un_svg_vectorizado_abre_el_dialogo() {
+        use bevy::ecs::system::RunSystemOnce;
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg">
+<g fill="#000000" stroke="none">
+<path d="M80 4520 l0 -4430 4435 0 c-70 70 -126 131 -123 136 z"/>
+</g>
+</svg>"##;
+        let mut world = world_en_el_visor();
+        world.resource::<FilePickRes>().sender.send(elegido(svg.as_bytes())).unwrap();
+        world.run_system_once(poll_picked_file).unwrap();
+        let alertas = world.resource::<ImportAlertRes>();
+        assert!(alertas.is_open(), "el diálogo se abre");
+        let texto = format!("{:?}", alertas.alerts());
+        assert!(texto.contains("vectorizad"), "{texto}");
     }
 
     /// Una malformación NO abre el diálogo: va a la barra.

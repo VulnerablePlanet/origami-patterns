@@ -930,7 +930,10 @@ fn residuo_117_vertices_explicado() {
     // veces) y 40° (roto de verdad).
     let ruido = texto(0.04);
     assert!(ruido.contains("ajuste a la rejilla"), "{ruido}");
-    assert!(ruido.contains("ruido"), "{ruido}");
+    // Coherente con el aviso del cliente («corrige el dibujo o acepta una propuesta»): nombra la
+    // sección «Propuestas» y no habla de «ruido» ni de Kawasaki.
+    assert!(ruido.contains("«Propuestas»"), "{ruido}");
+    assert!(!ruido.contains("ruido") && !ruido.contains("Kawasaki"), "{ruido}");
     let roto = texto(40.0);
     assert!(!roto.contains("ajuste a la rejilla"), "{roto}");
 }

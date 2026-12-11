@@ -93,6 +93,26 @@ pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
     }
 }
 
+/// «Ver marcas»: si se pintan los marcadores de fallo del lienzo 2D. Es de VISTA (no viaja con
+/// el proyecto) y nace VISIBLE; se reinicia con la sesión.
+#[derive(Resource)]
+pub struct MarksVisibleRes(pub bool);
+
+impl Default for MarksVisibleRes {
+    fn default() -> Self {
+        MarksVisibleRes(true)
+    }
+}
+
+/// Lo que hay que PINTAR del aviso de la figura: lo de [`marks`] salvo que «Ver marcas» esté
+/// apagado.
+pub fn visible_marks(figure: &FinalFigureRes, visible: bool) -> Option<(Tone, &[FailureItem])> {
+    if !visible {
+        return None;
+    }
+    marks(figure)
+}
+
 fn tone_color(tone: Tone) -> egui::Color32 {
     match tone {
         Tone::Error => egui::Color32::from_rgb(235, 90, 80),
@@ -109,6 +129,30 @@ enum PanelAction {
     Cancel,
     /// «Calcular de nuevo» lo que se canceló.
     Restart,
+    /// «Ir al editor» desde «Faltan los montes y valles»: llega a un editor limpio.
+    GoAssign,
+}
+
+/// Lo que el panel dice cuando el 3D enseña un modelo que no es el patrón del editor.
+fn foreign_note(kind: crate::build_task::ForeignModel) -> String {
+    format!(
+        "Estás viendo {}, no tu patrón. Para ver el tuyo, vuelve al editor y pulsa Simular en 3D.",
+        kind.label()
+    )
+}
+
+/// Prepara el editor para ASIGNAR: olvida el rechazo y el foco de un intento anterior (si no, el
+/// «Detalle del aviso» y la cruz de otro dibujo se quedan colgados) y la nota vieja de la barra.
+fn go_assign(
+    figure: &mut FinalFigureRes,
+    rejection: &mut crate::editor_ui::EditorRejectionRes,
+    focus: &mut EditorFocusRes,
+    feedback: &mut crate::editor_ui::EditorFeedbackRes,
+) {
+    figure.focus_on_enter = None;
+    rejection.0 = None;
+    focus.0 = None;
+    feedback.0 = crate::editor::BuildFeedback::Idle;
 }
 
 /// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
@@ -123,6 +167,10 @@ pub fn fold_panel(
     cache: Res<TrackCache>,
     document: Res<EditorDocumentRes>,
     mut mv: ResMut<MvAssignRes>,
+    built: Res<crate::build_task::Built3dRes>,
+    mut rejection: ResMut<crate::editor_ui::EditorRejectionRes>,
+    mut focus: ResMut<EditorFocusRes>,
+    mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -140,7 +188,18 @@ pub fn fold_panel(
         .default_width(280.0)
         .show(ctx, |ui| {
             ui.set_max_width(300.0);
-            if let Some(n) = notice(&figure.state, &figure.track, figure.current_hash) {
+            // Lo que se ve NO es el patrón del editor: el panel lo dice y no habla de él.
+            let foreign = built.foreign();
+            if let Some(kind) = foreign {
+                ui.label(foreign_note(kind));
+                ui.separator();
+            }
+            let current_notice = if foreign.is_some() {
+                None
+            } else {
+                notice(&figure.state, &figure.track, figure.current_hash)
+            };
+            if let Some(n) = current_notice {
                 let (title, tone) = notice_title(&n);
                 match n {
                     Notice::Computing { progress, phase, stage } => {
@@ -243,6 +302,10 @@ pub fn fold_panel(
     match action {
         Some(PanelAction::ViewInPattern(point)) => {
             figure.focus_on_enter = point;
+            writer.write(UiActionMsg(UiAction::ToggleEditor));
+        }
+        Some(PanelAction::GoAssign) => {
+            go_assign(&mut figure, &mut rejection, &mut focus, &mut feedback);
             writer.write(UiActionMsg(UiAction::ToggleEditor));
         }
         Some(PanelAction::Cancel) => figure.cancel_by_user(),
@@ -521,7 +584,58 @@ fn pattern_error_ui(
     ui.button("Ir al editor")
         .on_hover_text("abre el editor: allí está «Calcular montes y valles»")
         .clicked()
-        .then_some(PanelAction::ViewInPattern(None))
+        .then_some(PanelAction::GoAssign)
+}
+
+/// Los fallos con el MISMO texto, juntos: una entrada con su recuento en vez de la misma frase
+/// repetida (con 529 vértices, seis líneas idénticas no dicen nada).
+pub struct ItemGroup<'a> {
+    first: &'a FailureItem,
+    /// Cuántos fallos comparten el texto.
+    pub count: usize,
+}
+
+impl<'a> ItemGroup<'a> {
+    /// El primero del grupo: a él lleva «Ver» y de él sale el tooltip.
+    pub fn first(&self) -> &'a FailureItem {
+        self.first
+    }
+
+    /// «529 × texto», o el texto solo si es único.
+    pub fn label(&self) -> String {
+        if self.count > 1 {
+            format!("{} × {}", self.count, self.first.text)
+        } else {
+            self.first.text.clone()
+        }
+    }
+}
+
+/// Agrupa por texto, en el orden de la primera aparición.
+pub fn group_items(items: &[FailureItem]) -> Vec<ItemGroup<'_>> {
+    let mut groups: Vec<ItemGroup<'_>> = Vec::new();
+    for item in items {
+        match groups.iter_mut().find(|g| g.first.text == item.text) {
+            Some(group) => group.count += 1,
+            None => groups.push(ItemGroup { first: item, count: 1 }),
+        }
+    }
+    groups
+}
+
+/// Cuánto se atenúa una marca que NO es la enfocada (1.0 = plena).
+const UNFOCUSED_EMPHASIS: f32 = 0.3;
+
+/// La intensidad de una marca: con un foco, solo la enfocada va a plena; las demás se atenúan
+/// (siguen a la vista, pero ya no compiten con la que se está mirando).
+pub fn mark_emphasis(item: &FailureItem, focus: Option<(f64, f64)>) -> f32 {
+    let Some((fx, fy)) = focus else {
+        return 1.0;
+    };
+    match item.focus_point() {
+        Some((x, y)) if (x - fx).abs() < 1e-9 && (y - fy).abs() < 1e-9 => 1.0,
+        _ => UNFOCUSED_EMPHASIS,
+    }
 }
 
 /// Un aviso con título, resumen y los sitios del patrón. Devuelve lo que pidió el usuario.
@@ -536,9 +650,11 @@ fn notice_ui(
     ui.colored_label(tone_color(tone), egui::RichText::new(title).strong());
     ui.label(summary);
     let mut action = None;
-    for item in items.iter().take(MAX_LISTED) {
+    let groups = group_items(items);
+    for group in groups.iter().take(MAX_LISTED) {
+        let item = group.first();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("• {}", item.text)).on_hover_text(&item.detail);
+            ui.label(format!("• {}", group.label())).on_hover_text(&item.detail);
             if let Some(p) = item.focus_point() {
                 if ui.small_button("Ver").on_hover_text("lleva al patrón, a este sitio").clicked()
                 {
@@ -549,11 +665,9 @@ fn notice_ui(
             }
         });
     }
-    if items.len() > MAX_LISTED {
-        ui.weak(format!(
-            "… y {} más (todos están marcados en el patrón)",
-            items.len() - MAX_LISTED
-        ));
+    if groups.len() > MAX_LISTED {
+        let rest: usize = groups[MAX_LISTED..].iter().map(|g| g.count).sum();
+        ui.weak(format!("… y {rest} más (todos están marcados en el patrón)"));
     }
     if view_button
         && ui
@@ -572,37 +686,50 @@ pub fn draw_figure_failure_2d(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     figure: Res<FinalFigureRes>,
+    focus: Res<EditorFocusRes>,
+    visible: Res<MarksVisibleRes>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
         return;
     }
-    let Some((tone, items)) = marks(&figure) else {
+    let Some((tone, items)) = visible_marks(&figure, visible.0) else {
         return;
     };
-    paint_marks(&mut gizmos, document.0.paper_size() as f32, time.elapsed_secs(), tone, items);
+    paint_marks(
+        &mut gizmos,
+        document.0.paper_size() as f32,
+        time.elapsed_secs(),
+        tone,
+        items,
+        focus.0,
+    );
 }
 
 /// Pinta en el lienzo 2D los sitios de un aviso (puntos, segmentos, polígonos) con el pulso del
-/// tono. Lo comparten el aviso de la figura y el del cálculo de montes y valles.
+/// tono. Lo comparten el aviso de la figura y el del cálculo de montes y valles. Con `focus`
+/// (el sitio que se está mirando) solo ese va a plena intensidad: el resto se atenúa.
 pub fn paint_marks(
     gizmos: &mut Gizmos,
     size: f32,
     elapsed: f32,
     tone: Tone,
     items: &[FailureItem],
+    focus: Option<(f64, f64)>,
 ) {
     let lift = Vec3::Y * (size * 0.003);
     let radius = size * 0.012;
     let pulse = 0.65 + 0.35 * (elapsed * 4.0).sin().abs();
     let fade = 0.5 * (1.0 - pulse);
-    let color = match tone {
+    let pulsing = match tone {
         Tone::Warning => Color::srgb(1.0, 0.65 + fade * 0.3, 0.1 + fade),
         _ => Color::srgb(1.0, 0.2 + fade, 0.2 + fade),
     };
     let at = |p: &[f64; 2]| crate::editor::paper_point_to_render((p[0], p[1])) + lift;
     for item in items {
+        // Los gizmos no mezclan alfa de forma fiable: se atenúa hacia el papel.
+        let color = crate::editor_ui::dim_toward_paper(pulsing, mark_emphasis(item, focus));
         match &item.geom {
             CulpritGeom::Point(p) => {
                 let c = at(p);
@@ -705,6 +832,42 @@ mod tests {
         assert!(con.iter().any(|x| x.contains("217 vértices tienen mal la asignación")), "{con:?}");
         assert!(con.iter().any(|x| x.contains("no cuadran")), "{con:?}");
         assert!(!con.iter().any(|x| x == NEEDS_ASSIGNMENT_TITLE), "{con:?}");
+    }
+
+    /// GARANTIZA (decisión 1): «Ir al editor» desde el 3D sin asignar llega a un editor LIMPIO:
+    /// sin el «Detalle del aviso» de un intento anterior, sin foco, sin sitio pendiente y sin el
+    /// rechazo viejo en la barra.
+    #[test]
+    fn go_assign_clears_rejection_and_focus() {
+        use crate::editor::BuildFeedback;
+        use crate::editor_ui::{EditorFeedbackRes, EditorRejectionRes, RejectionInfo};
+        let mut figure = FinalFigureRes::default();
+        figure.focus_on_enter = Some((1.0, 2.0));
+        let mut rejection = EditorRejectionRes(Some(RejectionInfo {
+            warning: false,
+            summary: "viejo".into(),
+            items: vec![("x".into(), Some((1.0, 1.0)))],
+        }));
+        let mut focus = EditorFocusRes(Some((3.0, 3.0)));
+        let mut feedback = EditorFeedbackRes(BuildFeedback::Rejected("viejo".into()));
+        go_assign(&mut figure, &mut rejection, &mut focus, &mut feedback);
+        assert!(rejection.0.is_none());
+        assert!(focus.0.is_none());
+        assert!(figure.focus_on_enter.is_none());
+        assert_eq!(feedback.0, BuildFeedback::Idle);
+    }
+
+    /// GARANTIZA (#6): con una forma ajena a la vista el panel dice QUÉ se ve y cómo llegar a
+    /// «tu patrón», sin jerga.
+    #[test]
+    fn the_panel_names_the_foreign_model_and_the_way_to_your_pattern() {
+        use crate::build_task::ForeignModel;
+        for kind in [ForeignModel::Preset, ForeignModel::Candidate, ForeignModel::Generated] {
+            let text = foreign_note(kind);
+            assert!(text.starts_with("Estás viendo "), "{text}");
+            assert!(text.contains(kind.label()), "{text}");
+            assert!(text.contains("Simular en 3D"), "{text}");
+        }
     }
 
     /// GARANTIZA: cada fase del cálculo tiene un nombre llano distinto y no vacío.
@@ -906,5 +1069,58 @@ mod tests {
             why: Approximation { summary: "s".into(), items: vec![] },
         };
         assert!(marks(&figure).is_none(), "sin sitios no hay marca");
+    }
+
+    fn punto(text: &str, x: f64, y: f64) -> FailureItem {
+        FailureItem {
+            text: text.into(),
+            detail: format!("detalle {x}"),
+            geom: CulpritGeom::Point([x, y]),
+        }
+    }
+
+    /// GARANTIZA (#11): los fallos con el mismo texto son UNA entrada con su recuento, en el
+    /// orden de la primera aparición, y su «Ver» lleva al primero.
+    #[test]
+    fn group_items_counts_repeats_in_first_seen_order() {
+        let mut items: Vec<FailureItem> =
+            (0..529).map(|i| punto("vértice sin giro", i as f64, 0.5)).collect();
+        items.insert(3, punto("otro fallo", 9.0, 9.0));
+        let groups = group_items(&items);
+        assert_eq!(groups.len(), 2, "dos textos distintos, dos entradas");
+        assert_eq!(groups[0].count, 529);
+        assert_eq!(groups[0].label(), "529 × vértice sin giro");
+        assert_eq!(groups[0].first().focus_point(), Some((0.0, 0.5)), "el primero de su texto");
+        assert_eq!((groups[1].count, groups[1].label()), (1, "otro fallo".to_string()));
+        assert!(group_items(&[]).is_empty());
+    }
+
+    /// GARANTIZA (#11): con un foco, solo el enfocado va a plena opacidad; sin foco, todos.
+    #[test]
+    fn mark_emphasis_keeps_only_the_focused_one_at_full_strength() {
+        let a = punto("t", 0.25, 0.25);
+        let b = punto("t", 0.75, 0.25);
+        assert_eq!(mark_emphasis(&a, None), 1.0);
+        assert_eq!(mark_emphasis(&b, None), 1.0);
+        assert_eq!(mark_emphasis(&a, Some((0.25, 0.25))), 1.0);
+        let dim = mark_emphasis(&b, Some((0.25, 0.25)));
+        assert!(dim < 1.0 && dim > 0.0, "los demás se atenúan, no desaparecen: {dim}");
+    }
+
+    /// GARANTIZA (#20): con «Ver marcas» apagado no se pinta NINGUNA marca de fallo, y el estado
+    /// de arranque es VISIBLE.
+    #[test]
+    fn marks_hidden_paints_nothing() {
+        use crate::final_figure::{failure_of_planar, FigureState};
+        use engine::planar::PlanarError;
+        assert!(MarksVisibleRes::default().0, "nace visible");
+        let mut figure = FinalFigureRes::default();
+        figure.state = FigureState::Failed {
+            hash: 7,
+            failure: failure_of_planar(&PlanarError::DanglingCrease { x: 0.25, y: 0.5 }),
+        };
+        figure.current_hash = Some(7);
+        assert_eq!(visible_marks(&figure, true).map(|(_, items)| items.len()), Some(1));
+        assert!(visible_marks(&figure, false).is_none(), "apagadas: nada que pintar");
     }
 }

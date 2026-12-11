@@ -33,6 +33,7 @@ use figure_protocol::{
 
 use crate::appearance::LayerSupport;
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
+use crate::mv_assign_ui::MvAssignRes;
 use crate::track_stages::{approx_items, approx_summary, failure_items, failure_summary};
 use crate::track_view::TrackPose;
 
@@ -395,8 +396,8 @@ fn item_of(c: &Culprit) -> FailureItem {
              un pliegue."
         }
         CulpritCause::Kawasaki => {
-            "Los ángulos alrededor de este vértice no cierran (Kawasaki): ningún cambio de monte o \
-             valle lo arregla, mueve, añade o quita un pliegue."
+            "Los ángulos alrededor de este vértice no cierran: ningún cambio de monte o valle lo \
+             arregla, mueve, añade o quita un pliegue."
         }
         CulpritCause::CycleMismatch => "Un lazo de pliegues no cierra aquí.",
         CulpritCause::NotIsometric => {
@@ -1093,15 +1094,36 @@ fn finished_track(hash: u64, track: Option<FoldTrack>, cp: Option<&CreasePattern
     TrackState::Approximate { hash, why }
 }
 
+/// El fallo de un patrón al que le faltan los montes y valles: culpa del dibujo, sin sitios que
+/// marcar (no hay asignación que juzgar) y con la salida en el texto.
+fn failure_needs_assignment() -> FigureFailure {
+    FigureFailure {
+        blame: Blame::Pattern,
+        summary: crate::final_figure_ui::NEEDS_ASSIGNMENT.to_string(),
+        items: Vec::new(),
+    }
+}
+
 /// Sistema: decide si hay que calcular y lo lanza. Solo en la vista 3D se EMPIEZA un cálculo; en
 /// el 2D solo se cancela uno cuyo patrón ya cambió. Lee el documento sin marcarlo.
 pub fn drive_final_figure(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     disk: Res<TrackDiskRes>,
+    mut mv: ResMut<MvAssignRes>,
+    built: Res<crate::build_task::Built3dRes>,
     mut figure: ResMut<FinalFigureRes>,
 ) {
-    drive_once(&document.0, mode.0, &mut figure, &disk);
+    // El criterio de «sin montes y valles» cachea su veredicto en `mv`, pero un fotograma que no
+    // lo cambia no debe marcar el recurso (lo miran otros sistemas).
+    drive_once(
+        &document.0,
+        mode.0,
+        &mut figure,
+        &disk,
+        mv.bypass_change_detection(),
+        built.shows_document(),
+    );
 }
 
 /// El paso testeable de [`drive_final_figure`].
@@ -1110,6 +1132,8 @@ pub fn drive_once(
     in_editor_2d: bool,
     figure: &mut FinalFigureRes,
     disk: &TrackDiskRes,
+    mv: &mut MvAssignRes,
+    shows_document: bool,
 ) {
     let hash = document.validation_hash();
     if figure.current_hash != Some(hash) {
@@ -1128,7 +1152,18 @@ pub fn drive_once(
             if cancel_first {
                 figure.cancel();
             }
+            // Lo que se ve es un modelo ajeno (preset, candidato, IA): calcular la figura del
+            // patrón del editor sería describir otra cosa. Se espera a que se construya el suyo.
+            if !shows_document {
+                return;
+            }
             if figure.reuse_cached(hash) {
+                return;
+            }
+            // Sin montes y valles no hay figura que calcular (minutos de trabajo para acabar en
+            // «error de asignación»): se dice la causa AL INSTANTE, sin lanzar nada.
+            if mv.doc_looks_unassigned(document) {
+                figure.fail_now(hash, failure_needs_assignment());
                 return;
             }
             match document.to_crease_pattern() {
@@ -1565,23 +1600,65 @@ mod tests {
         pool();
         let mut res = FinalFigureRes::default();
         let doc = wb3_doc();
-        drive_once(&doc, true, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            true,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Idle), "en el 2D no se calcula");
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         let first = match res.state {
             FigureState::Computing { job, .. } => job,
             ref other => panic!("{other:?}"),
         };
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job == first));
         settle(&mut res);
         assert!(matches!(res.state, FigureState::Ready { .. }));
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Ready { .. }), "mismo patron: sin recalcular");
-        drive_once(&miura_doc(), false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &miura_doc(),
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job != first));
         // Editar en el 2D mientras calcula lo cancela.
-        drive_once(&wb3_doc(), true, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &wb3_doc(),
+            true,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Idle), "{:?}", res.state);
     }
 
@@ -1595,10 +1672,60 @@ mod tests {
         world.insert_resource(EditorDocumentRes(wb3_doc()));
         world.insert_resource(FinalFigureRes::default());
         world.insert_resource(TrackDiskRes::default());
+        world.init_resource::<MvAssignRes>();
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.clear_trackers();
         world.run_system_once(drive_final_figure).unwrap();
         assert!(!world.resource_ref::<EditorDocumentRes>().is_changed());
         assert!(matches!(world.resource::<FinalFigureRes>().state, FigureState::Computing { .. }));
+    }
+
+    /// Un patrón de 10×10 todo en valle: no trae montes y valles de verdad.
+    fn unassigned_doc() -> EditorDocument {
+        use engine::planar::SegmentAssignment;
+        let mut d = EditorDocument::new(10.0, 10).unwrap();
+        for k in 1..10 {
+            let k = f64::from(k);
+            for j in 0..10 {
+                let (j0, j1) = (f64::from(j), f64::from(j) + 1.0);
+                d.add_crease((k, j0), (k, j1), SegmentAssignment::Valley).unwrap();
+                d.add_crease((j0, k), (j1, k), SegmentAssignment::Valley).unwrap();
+            }
+        }
+        d
+    }
+
+    /// GARANTIZA (decisión 1): en 3D, un patrón sin montes y valles falla AL INSTANTE con la
+    /// causa («faltan los montes y valles») y sin lanzar ningún cálculo.
+    #[test]
+    fn drive_once_unassigned_fails_now() {
+        pool();
+        let mut res = FinalFigureRes::default();
+        let (disk, mut mv) = (TrackDiskRes::default(), MvAssignRes::default());
+        drive_once(&unassigned_doc(), false, &mut res, &disk, &mut mv, true);
+        assert!(!res.is_busy(), "no hay calculo en vuelo");
+        match &res.state {
+            FigureState::Failed { failure, .. } => {
+                assert_eq!(failure.blame, Blame::Pattern);
+                assert_eq!(failure.summary, crate::final_figure_ui::NEEDS_ASSIGNMENT);
+                assert!(failure.items.is_empty(), "sin sitios que marcar");
+            }
+            other => panic!("debia fallar al instante: {other:?}"),
+        }
+    }
+
+    /// GARANTIZA (#6): con un modelo ajeno a la vista (preset, candidato) la vista 3D no empieza
+    /// ningún cálculo del patrón del editor (describiría otra cosa).
+    #[test]
+    fn drive_once_does_not_start_when_a_foreign_model_is_shown() {
+        pool();
+        let mut res = FinalFigureRes::default();
+        let doc = wb3_doc();
+        let (disk, mut mv) = (TrackDiskRes::default(), MvAssignRes::default());
+        drive_once(&doc, false, &mut res, &disk, &mut mv, false);
+        assert!(matches!(res.state, FigureState::Idle), "{:?}", res.state);
+        drive_once(&doc, false, &mut res, &disk, &mut mv, true);
+        assert!(matches!(res.state, FigureState::Computing { .. }), "con el documento, si");
     }
 
     // ------------------------------------------------------------ la pista: avisos
@@ -1934,7 +2061,14 @@ mod tests {
         let doc = editor_core::import::document_from_crease_pattern(&cp, 4).expect("documento");
         let mut res = FinalFigureRes::default();
         let t0 = Instant::now();
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         let started = t0.elapsed();
         settle(&mut res);
         let total = t0.elapsed();
@@ -2036,7 +2170,14 @@ mod tests {
             res.request(1, cp.clone());
         } else {
             eprintln!("VIA: documento (camino de la app)");
-            drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+            drive_once(
+                &doc,
+                false,
+                &mut res,
+                &TrackDiskRes::default(),
+                &mut MvAssignRes::default(),
+                true,
+            );
         }
         let deadline = Instant::now() + Duration::from_secs(1200);
         while res.is_busy() && Instant::now() < deadline {

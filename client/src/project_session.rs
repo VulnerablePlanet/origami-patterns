@@ -27,6 +27,21 @@ use crate::project_store::{
 /// Cada cuánto se mira si hay algo que guardar.
 pub const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
 
+/// Cada cuánto, como mínimo, el autoguardado vuelve a regenerar la miniatura (cuesta ~150 ms en
+/// el hilo principal de la web: una vez por minuto, no cada 20 s).
+pub const THUMB_MIN_AGE_SECS: f32 = 60.0;
+
+/// La política de miniatura de un autoguardado. `age` son los segundos desde que ESTA sesión
+/// regeneró la miniatura por última vez (`None` = aún no): el primer autoguardado la regenera
+/// (si no, una pestaña cerrada sin pasar por «‹ Proyectos» deja la miniatura de «en blanco») y
+/// después, como mucho, una vez por [`THUMB_MIN_AGE_SECS`].
+pub fn autosave_thumb(age: Option<f32>) -> ThumbPolicy {
+    match age {
+        Some(a) if a < THUMB_MIN_AGE_SECS => ThumbPolicy::Skip,
+        _ => ThumbPolicy::regenerate(),
+    }
+}
+
 /// Un guardado enviado y aún sin respuesta, con LO QUE se envió: al llegar la
 /// respuesta, «lo guardado» es esto, no lo que haya en pantalla ya (el usuario
 /// pudo seguir dibujando mientras tanto).
@@ -262,6 +277,8 @@ pub struct ProjectSessionRes {
     /// El usuario pidió «Sobrescribir» desde el banner del conflicto.
     overwrite_requested: bool,
     elapsed: f32,
+    /// Segundos desde que el autoguardado de esta sesión regeneró la miniatura (`None` = aún no).
+    thumb_age: Option<f32>,
     /// Nombre del proyecto en el almacén (para nombrar el archivo al exportar).
     name: String,
     export: ExportPhase,
@@ -299,6 +316,7 @@ impl ProjectSessionRes {
             leaving: None,
             overwrite_requested: false,
             elapsed: 0.0,
+            thumb_age: None,
             name: String::new(),
             export: ExportPhase::Idle,
             export_result: None,
@@ -513,6 +531,9 @@ impl ProjectSessionRes {
             return self.overwrite(document, view);
         }
         self.elapsed += dt;
+        if let Some(age) = &mut self.thumb_age {
+            *age += dt;
+        }
         if self.elapsed < AUTOSAVE_PERIOD_SECS {
             return None;
         }
@@ -525,7 +546,11 @@ impl ProjectSessionRes {
         {
             return None;
         }
-        self.save_request(document, view, ThumbPolicy::Skip, false)
+        let thumb = autosave_thumb(self.thumb_age);
+        if thumb != ThumbPolicy::Skip {
+            self.thumb_age = Some(0.0);
+        }
+        self.save_request(document, view, thumb, false)
     }
 
     /// «Sobrescribir» tras un conflicto: guarda YA lo que hay en pantalla sin
@@ -1031,7 +1056,7 @@ pub fn paint_project_header(
         SaveIndicator::ReadOnly => egui::Color32::GRAY,
         SaveIndicator::Error => egui::Color32::from_rgb(210, 70, 60),
     };
-    let label = ui.colored_label(color, indicator.label());
+    let label = paint_indicator(ui, indicator, color);
     // El detalle (por qué falló) en un globo.
     if let Some(detail) = session.problem_text() {
         label.on_hover_text(&detail);
@@ -1044,6 +1069,42 @@ pub fn paint_project_header(
     if let Some(action) = clicked {
         session.apply(action);
     }
+}
+
+/// Todos los estados del indicador, para medir el más ancho.
+const ALL_INDICATORS: [SaveIndicator; 5] = [
+    SaveIndicator::Saved,
+    SaveIndicator::Saving,
+    SaveIndicator::Unsaved,
+    SaveIndicator::ReadOnly,
+    SaveIndicator::Error,
+];
+
+/// Ancho que reserva el indicador: el del texto MÁS LARGO de todos los estados, para que lo que
+/// va después en la barra no salte al pasar de «Guardado» a «Sin guardar» o «Guardando…».
+fn indicator_slot_width(ui: &egui::Ui) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    ALL_INDICATORS
+        .iter()
+        .map(|i| {
+            ui.painter().layout_no_wrap(i.label().to_string(), font.clone(), egui::Color32::WHITE)
+        })
+        .map(|galley| galley.size().x)
+        .fold(0.0, f32::max)
+}
+
+/// Pinta el indicador de guardado en un hueco de ancho fijo.
+fn paint_indicator(
+    ui: &mut egui::Ui,
+    indicator: SaveIndicator,
+    color: egui::Color32,
+) -> egui::Response {
+    let width = indicator_slot_width(ui);
+    let height = ui.spacing().interact_size.y;
+    ui.add_sized(
+        [width, height],
+        egui::Label::new(egui::RichText::new(indicator.label()).color(color)),
+    )
 }
 
 /// Una línea del diálogo de despedida: el texto y si es una advertencia (en rojo).
@@ -1128,7 +1189,7 @@ fn paint_leave_dialog(
     pressed
 }
 
-/// El nombre del proyecto en el encabezado: doble clic para renombrarlo. Mientras
+/// El nombre del proyecto en el encabezado: un clic para renombrarlo. Mientras
 /// se edita: Enter o perder el foco confirman, Escape cancela.
 fn paint_project_name(ui: &mut egui::Ui, session: &mut ProjectSessionRes) {
     if session.is_renaming() {
@@ -1152,8 +1213,8 @@ fn paint_project_name(ui: &mut egui::Ui, session: &mut ProjectSessionRes) {
         egui::Label::new(egui::RichText::new(session.name()).strong()).sense(egui::Sense::click()),
     );
     if session.writable() {
-        let name = name.on_hover_text("Doble clic para cambiar el nombre");
-        if name.double_clicked() {
+        let name = name.on_hover_text("Clic para cambiar el nombre");
+        if name.clicked() {
             session.begin_rename();
         }
     }
@@ -1395,6 +1456,8 @@ pub fn window_plugin() -> WindowPlugin {
     WindowPlugin {
         primary_window: Some(Window {
             title: "Origami Patterns — visor 3D".into(),
+            // En la web el lienzo sigue a su contenedor; en escritorio no hace nada.
+            fit_canvas_to_parent: true,
             ..Default::default()
         }),
         close_when_requested: false,
@@ -1528,7 +1591,11 @@ mod tests {
         assert_eq!(*document, editado);
         assert_eq!(view, None);
         assert_eq!(expected, Some(fp()));
-        assert_eq!(thumb, ThumbPolicy::Skip, "la miniatura solo se regenera al salir");
+        assert_eq!(
+            thumb,
+            ThumbPolicy::regenerate(),
+            "el primer autoguardado de la sesion regenera la miniatura"
+        );
         assert!(s.has_in_flight());
     }
 
@@ -1718,6 +1785,50 @@ mod reply_tests {
         let mut mas = editado.clone();
         crease(&mut mas, (0.2, 0.8), (0.8, 0.2));
         assert!(s.is_dirty(&mas, None));
+    }
+
+    /// GARANTIZA (#16): la política pura. Sin miniatura de esta sesión se regenera; después, no
+    /// antes de un minuto.
+    #[test]
+    fn autosave_thumb_regenerates_first_and_then_at_most_once_a_minute() {
+        assert_eq!(autosave_thumb(None), ThumbPolicy::regenerate());
+        assert_eq!(autosave_thumb(Some(0.0)), ThumbPolicy::Skip);
+        assert_eq!(autosave_thumb(Some(THUMB_MIN_AGE_SECS - 0.1)), ThumbPolicy::Skip);
+        assert_eq!(autosave_thumb(Some(THUMB_MIN_AGE_SECS)), ThumbPolicy::regenerate());
+    }
+
+    /// GARANTIZA (#16): el autoguardado regenera la miniatura en el PRIMER guardado de la
+    /// sesión (una pestaña que se cierra sin «‹ Proyectos» ya no deja la miniatura en blanco),
+    /// no en el siguiente (20 s) y sí cuando pasa el minuto.
+    #[test]
+    fn autosave_regenerates_the_thumbnail_first_then_skips_then_after_a_minute() {
+        let mut s = ProjectSessionRes::begin(
+            pid(),
+            true,
+            Fingerprint::of(b"abierto"),
+            EditorDocument::default(),
+            None,
+        );
+        let mut doc = EditorDocument::default();
+        let round = |s: &mut ProjectSessionRes,
+                     doc: &mut EditorDocument,
+                     dt: f32,
+                     n: u64,
+                     from: (f64, f64)| {
+            crease(doc, from, (0.9, 0.9));
+            let Some(StoreRequest::Save { thumb, .. }) = s.tick(dt, doc, None) else {
+                panic!("debio guardar (ronda {n})")
+            };
+            s.attach(ReqId(n));
+            assert!(s.on_reply(&envelope(n, Ok(saved(Fingerprint::of(&[n as u8]), s)))));
+            thumb
+        };
+        let first = round(&mut s, &mut doc, AUTOSAVE_PERIOD_SECS, 3, (0.1, 0.1));
+        assert_eq!(first, ThumbPolicy::regenerate(), "el primer autoguardado regenera");
+        let second = round(&mut s, &mut doc, AUTOSAVE_PERIOD_SECS, 4, (0.1, 0.2));
+        assert_eq!(second, ThumbPolicy::Skip, "20 s despues: sin miniatura");
+        let third = round(&mut s, &mut doc, 40.0, 5, (0.1, 0.3));
+        assert_eq!(third, ThumbPolicy::regenerate(), "pasado el minuto: otra vez");
     }
 
     #[test]
@@ -2590,6 +2701,94 @@ mod header_tests {
         assert_eq!(s.problem(), None);
     }
 
+    /// Pinta el nombre del proyecto en un `Context` sin ventana; con `click` pulsa en el centro
+    /// del nombre (el rectangulo se mide en un fotograma previo, igual de colocado).
+    fn paint_name(ctx: &egui::Context, s: &mut ProjectSessionRes, click: bool) -> egui::Rect {
+        fn run(
+            ctx: &egui::Context,
+            input: egui::RawInput,
+            s: &mut ProjectSessionRes,
+        ) -> egui::Rect {
+            let mut rect = egui::Rect::NOTHING;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        paint_project_name(ui, s);
+                        rect = ui.min_rect();
+                    });
+                });
+            });
+            rect
+        }
+        let rect = run(ctx, egui::RawInput::default(), s);
+        if click {
+            let at = rect.center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Un fotograma por evento: egui decide el clic con el estado del anterior.
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+                run(ctx, egui::RawInput { events: vec![event], ..Default::default() }, s);
+            }
+        }
+        rect
+    }
+
+    /// El hueco del indicador mide lo mismo en «Guardado», «Sin guardar» y «Guardando…»: lo que
+    /// viene detras en la barra no se desplaza al cambiar de estado.
+    #[test]
+    fn save_indicator_width_is_equal_in_all_states() {
+        let ctx = egui::Context::default();
+        let mut widths = Vec::new();
+        for state in [SaveIndicator::Saved, SaveIndicator::Unsaved, SaveIndicator::Saving] {
+            let mut width = 0.0;
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        width = paint_indicator(ui, state, egui::Color32::WHITE).rect.width();
+                    });
+                });
+            });
+            widths.push(width);
+        }
+        assert!(widths[0] > 0.0, "el indicador ocupa sitio");
+        assert_eq!(widths[0], widths[1], "Guardado y Sin guardar");
+        assert_eq!(widths[1], widths[2], "Sin guardar y Guardando");
+        // Y es al menos tan ancho como el texto mas largo.
+        let longest = ALL_INDICATORS.iter().map(|i| i.label().chars().count()).max().unwrap();
+        assert!(widths[0] >= longest as f32, "cabe el texto mas largo ({longest} letras)");
+    }
+
+    /// Un proyecto recien abierto muestra su nombre sin edicion pendiente.
+    #[test]
+    fn new_project_title_is_not_in_edit_mode() {
+        let ctx = egui::Context::default();
+        let mut s = session(true);
+        paint_name(&ctx, &mut s, false);
+        assert!(!s.is_renaming(), "sin clic no hay renombrado");
+    }
+
+    /// Un solo clic en el titulo empieza a renombrar (antes pedia doble clic).
+    #[test]
+    fn click_title_starts_rename() {
+        let ctx = egui::Context::default();
+        let mut s = session(true);
+        paint_name(&ctx, &mut s, true);
+        assert!(s.is_renaming(), "un clic basta para renombrar");
+    }
+
+    /// En solo lectura el clic no renombra.
+    #[test]
+    fn click_title_read_only_does_not_rename() {
+        let ctx = egui::Context::default();
+        let mut s = session(false);
+        paint_name(&ctx, &mut s, true);
+        assert!(!s.is_renaming());
+    }
+
     /// El pintado de egui no entra en panico en ningun estado.
     #[test]
     fn pintar_el_encabezado_en_cada_estado_no_entra_en_panico() {
@@ -2733,6 +2932,12 @@ mod close_tests {
         };
         assert_eq!(s.active, Some(ajeno), "el marcador de la otra ventana sigue");
     }
+    #[test]
+    fn window_plugin_fits_canvas() {
+        let window = window_plugin().primary_window.expect("ventana primaria");
+        assert!(window.fit_canvas_to_parent, "el lienzo web debe seguir a su contenedor");
+    }
+
     #[test]
     fn la_ventana_del_cliente_no_se_cierra_sola() {
         let plugin = window_plugin();

@@ -142,9 +142,17 @@ const HOVER_COLOR: Color = Color::srgb(0.55, 0.85, 0.60);
 const HANDLE_RADIUS_RENDER: f32 = 0.025;
 /// Rectángulo elástico del rubber-band.
 const RUBBER_BAND_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
-/// Crosshair del foco del diálogo de violaciones.
-const FOCUS_COLOR: Color = Color::srgb(1.0, 0.35, 0.85);
-const FOCUS_RADIUS: f32 = 0.07;
+/// Crosshair del foco del diálogo de violaciones: CIAN (el rosa de antes se perdía entre los
+/// marcadores rojos y ámbar; el cian no es de ninguna marca ni de ningún pliegue).
+const FOCUS_COLOR: Color = Color::srgb(0.10, 0.95, 1.0);
+/// Radio de la cruz como fracción de la mitad del lado visible: así mide LO MISMO EN PANTALLA con
+/// cualquier zoom (los marcadores, en unidades de papel, se encogen al alejar y la cruz no).
+const FOCUS_VIEW_RATIO: f64 = 0.08;
+
+/// El radio de la cruz del foco para una vista de `half_extent` (en unidades de papel).
+pub fn focus_radius(half_extent: f64) -> f32 {
+    (half_extent * FOCUS_VIEW_RATIO) as f32
+}
 /// Guías (6.4): cian translúcido tenue (referencia, no geometría).
 const GUIDE_COLOR: Color = Color::srgba(0.30, 0.80, 0.90, 0.7);
 /// Indicador del snap de objeto/ángulo capturado por el preview (6.1):
@@ -516,6 +524,8 @@ pub struct EditorToolPanels<'w> {
     pub tree: ResMut<'w, EditorTreeRes>,
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
+    /// «Ver marcas».
+    pub marks: ResMut<'w, crate::final_figure_ui::MarksVisibleRes>,
     pub view: ResMut<'w, EditorViewRes>,
     /// «Calcular montes y valles».
     pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
@@ -1020,15 +1030,15 @@ pub fn editor_draw_input(
                         // púrpura (ranura kirigami) que se leía como un fallo:
                         // habías pedido cortar y el papel seguía entero.
                         Err(editor_core::paper_cut::CutError::NotBorderToBorder) => {
-                            feedback.0 = BuildFeedback::Rejected(
-                                "Corte invalido: solo se corta de BORDE A BORDE. Arrastra cruzando el papel de un lado al otro."
+                            feedback.0 = BuildFeedback::EditNote(
+                                "Corte inválido: solo se corta de borde a borde. Arrastra cruzando el papel de un lado al otro."
                                     .to_string(),
                             );
                             return;
                         }
                         Err(err) => {
                             warn!("corte de papel rechazado: {err}");
-                            feedback.0 = BuildFeedback::Rejected(format!("Corte invalido: {err}"));
+                            feedback.0 = BuildFeedback::EditNote(format!("Corte inválido: {err}"));
                             return;
                         }
                     }
@@ -1051,7 +1061,7 @@ pub fn editor_draw_input(
                     // línea quedaba oculta bajo el contorno. Pasa sin buscarlo:
                     // tanto el snap de borde como la REJILLA llevan los extremos
                     // al contorno.
-                    feedback.0 = BuildFeedback::Rejected(
+                    feedback.0 = BuildFeedback::EditNote(
                         "Ese trazo cae sobre el borde del papel: el borde no es un pliegue"
                             .to_string(),
                     );
@@ -1142,6 +1152,7 @@ pub fn editor_fold_physics(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     mut build_task: ResMut<EditorBuildTaskRes>,
+    mut mv: ResMut<crate::mv_assign_ui::MvAssignRes>,
     mut out: BuildOutcome,
 ) {
     let button = actions.read().any(|m| m.0 == UiAction::FoldPhysics);
@@ -1174,16 +1185,38 @@ pub fn editor_fold_physics(
     // Lo que sí se conserva es DECIRLO: el informe se guarda entero y el
     // diálogo lo enseña como aviso localizable en el lienzo.
     out.rejection.0 = None;
+    // Sin montes y valles tampoco hay física que correr (ver `editor_build`).
+    if require_assignment(&mut out, &mut mv, &document.0) {
+        return;
+    }
     build_task.start(cp, document.0.clone(), BuildRequest::Physics);
     out.feedback.0 = BuildFeedback::Computing;
 }
 
-/// «1 vertice» / «N vertices»: la cuenta de bloqueos del aviso de 0 GDL.
+/// Pre-chequeo INSTANTÁNEO de «Simular en 3D» / «Plegar física»: si el patrón
+/// parece no traer montes y valles (el mismo criterio que el panel), avisa con
+/// `NeedsAssignment`, pide al panel que baje a «Montes y valles» y devuelve
+/// `true` (quien llama NO lanza nada). El modelo 3D no se toca.
+fn require_assignment(
+    out: &mut BuildOutcome,
+    mv: &mut crate::mv_assign_ui::MvAssignRes,
+    document: &EditorDocument,
+) -> bool {
+    if !mv.doc_looks_unassigned(document) {
+        return false;
+    }
+    out.feedback.0 = BuildFeedback::NeedsAssignment;
+    out.rejection.0 = None;
+    mv.scroll_to_section = true;
+    true
+}
+
+/// «1 vértice» / «N vértices»: la cuenta de bloqueos del aviso del papel rígido.
 fn plural_vertices(n: usize) -> String {
     if n == 1 {
-        "1 vertice".to_string()
+        "1 vértice".to_string()
     } else {
-        format!("{n} vertices")
+        format!("{n} vértices")
     }
 }
 
@@ -1202,12 +1235,12 @@ fn physics_rejection(report: &ValidationReport, reason: PhysicsReason) -> Option
         .iter()
         .map(|b| {
             let texto = if b.degree == 2 {
-                "Vertice con 2 pliegues en angulo (una V): no gira. Haz que alguno cruce \
-                 RECTO el vertice y siga hasta el otro lado del papel, o anade un cuarto \
+                "Vértice con 2 pliegues en ángulo (una V): no gira. Haz que alguno cruce \
+                 recto el vértice y siga hasta el otro lado del papel, o añade un cuarto \
                  pliegue."
             } else {
-                "Vertice con 3 pliegues en direcciones distintas: no gira. Haz que alguno \
-                 cruce RECTO el vertice, o anade un cuarto pliegue."
+                "Vértice con 3 pliegues en direcciones distintas: no gira. Haz que alguno \
+                 cruce recto el vértice, o añade un cuarto pliegue."
             };
             (texto.to_string(), Some(b.position))
         })
@@ -1215,7 +1248,7 @@ fn physics_rejection(report: &ValidationReport, reason: PhysicsReason) -> Option
     Some(RejectionInfo {
         warning: true,
         summary: format!(
-            "Papel RIGIDO (0 GDL): {} sin giro. Se simula con FISICA (aproximado).",
+            "El papel es rígido: {} sin giro. Se simula con física, de forma aproximada.",
             plural_vertices(report.rigid_blockers.len())
         ),
         items,
@@ -1234,21 +1267,23 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
             // dialogo, ver `physics_rejection`.
             Some(0) => match report.rigid_blockers.first() {
                 Some(first) => format!(
-                    "Papel RIGIDO (0 GDL): {} sin giro, el primero en ({:.2}, {:.2}). Se \
-                     simula con FISICA. Detalle: abre el editor (E).",
+                    "El papel es rígido: {} sin giro, el primero en ({:.2}, {:.2}). Se \
+                     simula con física. Detalle: abre el editor (E).",
                     plural_vertices(report.rigid_blockers.len()),
                     first.position.0,
                     first.position.1
                 ),
-                None => "Papel RIGIDO (0 GDL): un vertice no gira. Se simula con FISICA \
-                         (aproximado)."
+                None => "El papel es rígido (hay un vértice que no puede girar). Se simula con \
+                         física, de forma aproximada."
                     .to_string(),
             },
             Some(n) if n > 1 => format!(
-                "{n} GDL: no hay UNA forma plegada sino una familia. Se simula con FISICA \
-                 (aproximado)"
+                "El papel tiene {n} grados de libertad: no hay una sola forma plegada sino una \
+                 familia. Se simula con física, de forma aproximada."
             ),
-            _ => "Sin plegado rigido 1-GDL: se pliega con FISICA (aproximado)".to_string(),
+            _ => "El papel no se pliega de forma rígida: se simula con física, de forma \
+                  aproximada."
+                .to_string(),
         });
     }
     // Maekawa es un AVISO (ADR-0001), no un veto, y el texto se reescribió
@@ -1381,6 +1416,28 @@ pub fn editor_stage_input(
 /// pliegue, no contra el fondo de la escena: las líneas se pintan SOBRE la hoja.
 const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
 
+/// Cómo pinta el overlay de validación un vértice: radio y color, o `None` si no se pinta.
+///
+/// * Kawasaki es GEOMETRÍA (ángulos): se ve siempre que falle.
+/// * Maekawa / plano-plegabilidad hablan de la ASIGNACIÓN: mientras el patrón parezca no traer
+///   montes y valles (`unassigned`) no hay nada que juzgar y el ámbar sería ruido.
+/// * Con «Ver marcas» apagado (`marks_visible`) se ocultan los vértices que FALLAN; el verde
+///   discreto de «todo bien» no es una marca de fallo.
+fn vertex_marker_style(
+    marker: &editor_validation::VertexMarker,
+    unassigned: bool,
+    marks_visible: bool,
+) -> Option<(f32, Color)> {
+    if !marker.kawasaki_ok {
+        return marks_visible.then_some((MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR));
+    }
+    if !marker.maekawa_ok || !marker.flat_fold_ok {
+        return (marks_visible && !unassigned)
+            .then_some((MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR));
+    }
+    Some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
+}
+
 /// Atenúa un color mezclándolo hacia el PAPEL en vez de bajarle el alfa.
 ///
 /// Los gizmos de Bevy sobre WebGL2 no dan una mezcla alfa fiable —el resultado
@@ -1388,7 +1445,7 @@ const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
 /// bajo daría líneas que a veces se ven y a veces no. Mezclar hacia el color de
 /// la hoja es determinista y da exactamente lo que se busca: presente pero
 /// callado.
-fn dim_toward_paper(color: Color, factor: f32) -> Color {
+pub(crate) fn dim_toward_paper(color: Color, factor: f32) -> Color {
     if factor >= 1.0 {
         return color;
     }
@@ -2032,6 +2089,7 @@ pub fn editor_selection_prune(
 /// el editor activo y sin arrastre en curso. El undo/redo de plegado 3D
 /// (`app::undo_redo`) queda inactivo fuera de la vista 3D asentada por su
 /// propio gate: ambos historiales nunca compiten por la misma pulsación.
+#[allow(clippy::too_many_arguments)]
 pub fn editor_undo_redo(
     mode: Res<EditorModeRes>,
     keys: Res<ButtonInput<KeyCode>>,
@@ -2040,6 +2098,7 @@ pub fn editor_undo_redo(
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
+    mut view: ResMut<EditorViewRes>,
 ) {
     // Drenado del reader ANTES de los gates (mismo convenio que el resto).
     let (mut undo_button, mut redo_button) = (false, false);
@@ -2066,8 +2125,24 @@ pub fn editor_undo_redo(
         input_map::HistoryAction::None => None,
     };
     if let Some(snapshot) = restored {
+        view.0 = view_after_history(view.0, document.0.paper_extent(), snapshot.paper_extent());
         document.0 = snapshot;
         feedback.0 = BuildFeedback::Idle;
+    }
+}
+
+/// La vista tras deshacer/rehacer: se conserva si el papel restaurado tiene la misma
+/// extensión que el actual y, si difiere (p. ej. tras «Empezar de cero»), se SUELTA para que
+/// `editor_camera` la reencuadre al papel nuevo en vez de dejar el zoom del anterior.
+pub(crate) fn view_after_history(
+    view: Option<crate::editor_view::EditorView>,
+    current_extent: (f64, f64),
+    restored_extent: (f64, f64),
+) -> Option<crate::editor_view::EditorView> {
+    if current_extent == restored_extent {
+        view
+    } else {
+        None
     }
 }
 
@@ -2090,6 +2165,7 @@ pub fn editor_build(
     // refactor de fases quito. Ahora lo impide el compilador.
     mode: Res<EditorModeRes>,
     mut build_task: ResMut<EditorBuildTaskRes>,
+    mut mv: ResMut<crate::mv_assign_ui::MvAssignRes>,
     mut out: BuildOutcome,
 ) {
     // Drenado incondicional del reader, mismo criterio que el resto.
@@ -2133,6 +2209,12 @@ pub fn editor_build(
             "No hay nada que plegar: dibuja al menos un monte (M) o un valle (V).".to_string(),
         );
         out.rejection.0 = None;
+        return;
+    }
+    // 1c. ¿El patrón NO trae montes y valles? Sin ellos no hay plegado que
+    //     simular: se avisa AL INSTANTE con la salida («Calcular montes y
+    //     valles») en vez de lanzar una tarea que acabaría en un fallo.
+    if require_assignment(&mut out, &mut mv, &document.0) {
         return;
     }
     // 2. Validación local OBLIGATORIA (principio nº 1: NADA se muestra
@@ -2494,6 +2576,22 @@ pub fn editor_visibility(
     }
 }
 
+/// Lo que `draw_editor` pinta ENCIMA del papel y que depende del estado de la
+/// vista (foco señalado, rejilla visible). Agrupado en un `SystemParam` porque
+/// `draw_editor` rozaba el TOPE DE 16 parámetros de Bevy y los siguientes
+/// cambios (marcas, asignación) añaden más. Sin cambio de comportamiento.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct EditorOverlay<'w> {
+    pub focus: Res<'w, EditorFocusRes>,
+    pub grid_view: Res<'w, EditorGridViewRes>,
+    /// La vista: el radio de la cruz del foco sigue al zoom.
+    pub view: Res<'w, EditorViewRes>,
+    /// «Montes y valles»: de él sale si el patrón parece sin asignar.
+    pub mv: Res<'w, crate::mv_assign_ui::MvAssignRes>,
+    /// «Ver marcas».
+    pub marks: Res<'w, crate::final_figure_ui::MarksVisibleRes>,
+}
+
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
 /// del CP): contorno del papel, rejilla de snap tenue, trazos guardados con
 /// los colores montaña/valle canónicos, preview snapeado del trazo en curso
@@ -2508,6 +2606,7 @@ pub fn editor_visibility(
 // Sistema de Bevy: ver la nota de `editor_tool_switch`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_editor(
+    overlay: EditorOverlay,
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     gesture: Res<EditorGestureRes>,
@@ -2515,15 +2614,14 @@ pub fn draw_editor(
     live: Res<EditorLiveValidationRes>,
     selection: Res<EditorSelectionRes>,
     select_gesture: Res<EditorSelectGestureRes>,
-    focus: Res<EditorFocusRes>,
     tool: Res<EditorToolRes>,
     axiom: Res<EditorAxiomToolRes>,
     tree: Res<EditorTreeRes>,
-    grid_view: Res<EditorGridViewRes>,
     keys: Res<ButtonInput<KeyCode>>,
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
+    let EditorOverlay { focus, grid_view, view, mv, marks } = overlay;
     if !mode.0 {
         return;
     }
@@ -2593,13 +2691,11 @@ pub fn draw_editor(
     // El orden se mantiene (Kawasaki primero) porque un vértice con los ángulos
     // desiguales es la noticia más informativa de las dos, no porque sea "más
     // grave". La leyenda del panel lo explica en palabras.
+    // El aviso «parece sin montes y valles» lo calcula `drive_mv_assign` (una vez por cambio).
+    let unassigned = mv.looks_unassigned(document.0.validation_hash()) == Some(true);
     for marker in live.state.markers() {
-        let (radius, color) = if !marker.kawasaki_ok {
-            (MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR)
-        } else if !marker.maekawa_ok || !marker.flat_fold_ok {
-            (MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR)
-        } else {
-            (MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR)
+        let Some((radius, color)) = vertex_marker_style(marker, unassigned, marks.0) else {
+            continue;
         };
         gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
     }
@@ -2693,8 +2789,14 @@ pub fn draw_editor(
     }
     // Crosshair del foco (click en el diálogo de violaciones).
     if let Some(p) = focus.0 {
-        let c = editor::paper_point_to_render(p);
-        let r = FOCUS_RADIUS;
+        // Un poco por encima de las marcas (que se alzan `size * 0.003`).
+        let c =
+            editor::paper_point_to_render(p) + Vec3::Y * (document.0.paper_size() as f32 * 0.006);
+        let half = view.0.map_or_else(
+            || crate::editor_view::EditorView::reset(document.0.paper_extent()).half_extent,
+            |v| v.half_extent,
+        );
+        let r = focus_radius(half);
         gizmos.line(
             c + Vec3::new(-r * 1.6, 0.0, 0.0),
             c + Vec3::new(r * 1.6, 0.0, 0.0),
@@ -2705,7 +2807,10 @@ pub fn draw_editor(
             c + Vec3::new(0.0, 0.0, r * 1.6),
             FOCUS_COLOR,
         );
-        gizmos.sphere(c, r, FOCUS_COLOR);
+        // Doble anillo en el plano del papel: se lee como «aquí», no como otra marca.
+        let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        gizmos.circle(Isometry3d::new(c, flat), r, FOCUS_COLOR);
+        gizmos.circle(Isometry3d::new(c, flat), r * 0.55, FOCUS_COLOR);
     }
     // Preview del arrastre en curso, ya snapeado (lo que se guardará), con
     // indicador visual del snap capturado cuando NO es rejilla (6.1): el
@@ -2827,6 +2932,7 @@ mod reuse_tests {
         world.init_resource::<EditorFeedbackRes>();
         world.init_resource::<EditorRejectionRes>();
         world.init_resource::<EditorStageRes>();
+        world.init_resource::<crate::mv_assign_ui::MvAssignRes>();
         let mut built = Built3dRes::default();
         built.record(built_from, request, BuildFeedback::Warning("aviso de ayer".into()));
         world.insert_resource(built);
@@ -2900,6 +3006,66 @@ mod reuse_tests {
         world.run_system_once(editor_fold_physics).unwrap();
         assert!(computing(&world));
         assert!(!in_viewer(&world));
+    }
+
+    /// Un patrón de 10×10 con todos los pliegues en valle: ningún vértice
+    /// cumple Maekawa, así que «parece no traer montes y valles».
+    fn unassigned_doc() -> EditorDocument {
+        let mut d = EditorDocument::new(10.0, 10).unwrap();
+        for k in 1..10 {
+            let k = f64::from(k);
+            for j in 0..10 {
+                let (j0, j1) = (f64::from(j), f64::from(j) + 1.0);
+                d.add_crease((k, j0), (k, j1), SegmentAssignment::Valley).unwrap();
+                d.add_crease((j0, k), (j1, k), SegmentAssignment::Valley).unwrap();
+            }
+        }
+        d
+    }
+
+    /// GARANTIZA (decisión 1): Enter sobre un patrón sin asignar NO lanza ninguna
+    /// construcción, avisa «Faltan los montes y valles» y se queda en el editor.
+    #[test]
+    fn editor_build_unassigned_needs_assignment() {
+        let mut world = world(unassigned_doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(!computing(&world), "no hay tarea de fondo");
+        assert!(!in_viewer(&world), "se queda en el editor");
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::NeedsAssignment);
+    }
+
+    /// GARANTIZA: lo mismo con F6 (la física tampoco corre sin asignar).
+    #[test]
+    fn editor_fold_physics_unassigned_needs_assignment() {
+        let mut world = world(unassigned_doc(), doc(), BuildRequest::Physics);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::F6);
+        world.run_system_once(editor_fold_physics).unwrap();
+        assert!(!computing(&world));
+        assert!(!in_viewer(&world));
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::NeedsAssignment);
+    }
+
+    /// GARANTIZA: el aviso pide que el panel baje a «Montes y valles», y el panel
+    /// consume la petición (una sola vez).
+    #[test]
+    fn scroll_to_mv_section() {
+        let mut world = world(unassigned_doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<Built3dRes>().invalidate();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
+        world.run_system_once(editor_build).unwrap();
+        assert!(world.resource::<crate::mv_assign_ui::MvAssignRes>().scroll_to_section);
+        let doc = world.resource::<EditorDocumentRes>().0.clone();
+        let ctx = bevy_egui::egui::Context::default();
+        let mut mv = world.resource_mut::<crate::mv_assign_ui::MvAssignRes>();
+        let _ = ctx.run(bevy_egui::egui::RawInput::default(), |ctx| {
+            bevy_egui::egui::CentralPanel::default().show(ctx, |ui| {
+                crate::mv_assign_ui::mv_assign_panel(ui, &mut mv, &doc, &[]);
+            });
+        });
+        assert!(!mv.scroll_to_section, "el panel consume la petición");
     }
 
     /// GARANTIZA: sin nada anotado (tras un preset, un rechazo, …) se calcula.
@@ -3087,7 +3253,7 @@ mod warning_tests {
     fn the_zero_dof_warning_names_the_count_and_the_first_position() {
         let r = report(vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 3.0, 2)]);
         let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
-        assert!(text.contains("2 vertices"), "{text}");
+        assert!(text.contains("2 vértices"), "{text}");
         assert!(text.contains("(1.50, 2.25)"), "{text}");
         assert!(text.chars().count() < 140, "demasiado largo: {} chars", text.chars().count());
     }
@@ -3096,7 +3262,7 @@ mod warning_tests {
     fn a_single_blocker_is_named_in_singular() {
         let r = report(vec![blocker(7, 1.0, 1.0, 3)]);
         let text = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
-        assert!(text.contains("1 vertice "), "{text}");
+        assert!(text.contains("1 vértice "), "{text}");
     }
 
     /// Sin bloqueos localizados el aviso no inventa ningún sitio.
@@ -3118,6 +3284,31 @@ mod warning_tests {
         assert_eq!(pos, vec![Some((1.5, 2.25)), Some((3.0, 4.0))]);
         assert!(info.items[0].0.contains("2 pliegues"));
         assert!(info.items[1].0.contains("3 pliegues"));
+    }
+
+    /// E.4: los avisos que ve el usuario no llevan jerga («GDL»), ni mayusculas sin
+    /// tilde («RIGIDO», «FISICA»), ni «vertice»/«anade» sin acento.
+    #[test]
+    fn visible_physics_notices_have_no_jargon_nor_missing_accents() {
+        let mut texts = Vec::new();
+        for dof in [Some(0), Some(3), None] {
+            for blockers in [Vec::new(), vec![blocker(7, 1.5, 2.25, 2), blocker(9, 3.0, 4.0, 3)]] {
+                let mut r = report(blockers);
+                r.rigid_dof = dof;
+                texts.extend(physics_warning(&r, PhysicsReason::NotRigid));
+                if let Some(info) = physics_rejection(&r, PhysicsReason::NotRigid) {
+                    texts.push(info.summary);
+                    texts.extend(info.items.into_iter().map(|(t, _)| t));
+                }
+            }
+        }
+        assert!(texts.len() >= 6, "{texts:?}");
+        for t in &texts {
+            for bad in ["GDL", "RIGIDO", "FISICA", "RECTO", "vertice", "Vertice", "anade", "angulo"]
+            {
+                assert!(!t.contains(bad), "{bad:?} en {t:?}");
+            }
+        }
     }
 
     /// Solo el camino NotRigid con 0 GDL abre este detalle.
@@ -3209,5 +3400,128 @@ mod tool_switch_tests {
         assert!(tool_clears_selection(EditorTool::Draw));
         assert!(tool_clears_selection(EditorTool::Axiom));
         assert!(!tool_clears_selection(EditorTool::Select));
+    }
+}
+
+/// Deshacer/rehacer reencuadra la vista SOLO si cambia el papel.
+#[cfg(test)]
+mod undo_view_tests {
+    use super::*;
+    use crate::editor_view::EditorView;
+    use bevy::ecs::system::RunSystemOnce;
+
+    fn paper(side: f64) -> EditorDocument {
+        EditorDocument::new(side, 8).unwrap()
+    }
+
+    /// Editor con `before` como historial previo y `now` como documento actual; la vista
+    /// es la de `now` acercada (para distinguirla de un reencuadre).
+    fn world(before: EditorDocument, now: EditorDocument) -> (World, EditorView) {
+        let mut world = World::new();
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::ControlLeft);
+        keys.press(KeyCode::KeyZ);
+        world.insert_resource(keys);
+        world.init_resource::<Messages<UiActionMsg>>();
+        world.insert_resource(EditorModeRes(true));
+        world.init_resource::<EditorGestureRes>();
+        world.init_resource::<EditorFeedbackRes>();
+        let mut history = EditorHistoryRes(History::new(before, DEFAULT_CAPACITY));
+        history.0.push(now.clone());
+        world.insert_resource(history);
+        let mut zoomed = EditorView::reset(now.paper_extent());
+        zoomed.half_extent *= 0.25;
+        world.insert_resource(EditorViewRes(Some(zoomed)));
+        world.insert_resource(EditorDocumentRes(now));
+        (world, zoomed)
+    }
+
+    /// GARANTIZA: tras «Empezar de cero» (otro papel), deshacer deja la vista sin fijar
+    /// para que `editor_camera` la reencuadre al papel restaurado.
+    #[test]
+    fn undo_after_reset_refits_view() {
+        let (mut world, _) = world(paper(373.0), paper(2.0));
+        world.run_system_once(editor_undo_redo).unwrap();
+        assert_eq!(world.resource::<EditorDocumentRes>().0.paper_extent(), (373.0, 373.0));
+        assert_eq!(
+            world.resource::<EditorViewRes>().0,
+            None,
+            "el papel cambio: hay que reencuadrar"
+        );
+    }
+
+    /// GARANTIZA: un deshacer que no cambia el papel conserva zoom y posicion.
+    #[test]
+    fn undo_same_paper_keeps_view() {
+        let (mut world, zoomed) = world(paper(2.0), paper(2.0));
+        world.run_system_once(editor_undo_redo).unwrap();
+        assert_eq!(world.resource::<EditorViewRes>().0, Some(zoomed));
+    }
+
+    /// La decision aislada: solo una extension distinta suelta la vista.
+    #[test]
+    fn view_after_history_only_drops_it_when_the_extent_changes() {
+        let v = Some(EditorView::reset((2.0, 2.0)));
+        assert_eq!(view_after_history(v, (2.0, 2.0), (2.0, 2.0)), v);
+        assert_eq!(view_after_history(v, (2.0, 2.0), (373.0, 373.0)), None);
+        assert_eq!(view_after_history(v, (2.0, 2.0), (2.0, 3.0)), None);
+        assert_eq!(view_after_history(None, (2.0, 2.0), (3.0, 3.0)), None);
+    }
+}
+
+#[cfg(test)]
+mod focus_cross_tests {
+    use super::*;
+
+    /// GARANTIZA (#13): el radio de la cruz crece con el zoom-out y encoge con el zoom-in en la
+    /// misma proporción que lo visible, así que en PANTALLA mide siempre lo mismo.
+    #[test]
+    fn focus_radius_is_proportional_to_the_visible_extent() {
+        let near = focus_radius(0.25);
+        let far = focus_radius(2.0);
+        assert!(near > 0.0 && far > near, "{near} {far}");
+        assert!((far / near - 8.0).abs() < 1e-4, "proporcional: {}", far / near);
+    }
+
+    /// GARANTIZA (#13): con el encuadre de arranque la cruz es mayor que cualquier marcador y su
+    /// color es cian (ni rojo, ni ámbar, ni el rosa de antes).
+    #[test]
+    fn focus_cross_is_bigger_than_the_markers_and_cyan() {
+        let start = crate::editor_view::EditorView::reset((2.0, 2.0)).half_extent;
+        assert!(focus_radius(start) > MARKER_VIOLATION_RADIUS);
+        let c = FOCUS_COLOR.to_srgba();
+        assert!(c.blue > 0.9 && c.green > 0.8 && c.red < 0.4, "cian: {c:?}");
+    }
+}
+
+#[cfg(test)]
+mod marker_style_tests {
+    use super::*;
+    use crate::editor_validation::VertexMarker;
+
+    fn marker(kawasaki_ok: bool, maekawa_ok: bool, flat_fold_ok: bool) -> VertexMarker {
+        VertexMarker { position: (0.5, 0.5), kawasaki_ok, maekawa_ok, flat_fold_ok }
+    }
+
+    /// GARANTIZA (#20/#12): un patrón SIN montes y valles no enseña los vértices ámbar de Maekawa
+    /// (no hay asignación que juzgar), pero Kawasaki sigue: es geometría.
+    #[test]
+    fn maekawa_markers_are_hidden_while_the_pattern_looks_unassigned() {
+        let ambar = marker(true, false, true);
+        let rojo = marker(false, false, false);
+        let verde = marker(true, true, true);
+        assert!(vertex_marker_style(&ambar, false, true).is_some(), "asignado: se ve");
+        assert!(vertex_marker_style(&ambar, true, true).is_none(), "sin asignar: oculto");
+        assert!(vertex_marker_style(&rojo, true, true).is_some(), "Kawasaki es geometría");
+        assert!(vertex_marker_style(&verde, true, true).is_some());
+    }
+
+    /// GARANTIZA (#20): «Ver marcas» apagado oculta los vértices que fallan; el verde discreto
+    /// no es un fallo y se queda.
+    #[test]
+    fn hiding_marks_hides_the_failing_vertices_only() {
+        assert!(vertex_marker_style(&marker(false, true, true), false, false).is_none());
+        assert!(vertex_marker_style(&marker(true, false, true), false, false).is_none());
+        assert!(vertex_marker_style(&marker(true, true, true), false, false).is_some());
     }
 }

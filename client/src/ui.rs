@@ -750,6 +750,8 @@ fn status_bar(
                     ui.label("Calculando el plegado…");
                 }
                 BuildFeedback::Rejected(_)
+                | BuildFeedback::EditNote(_)
+                | BuildFeedback::NeedsAssignment
                 | BuildFeedback::Warning(_)
                 | BuildFeedback::Idle
                 | BuildFeedback::Built => {}
@@ -803,6 +805,11 @@ fn feedback_note(feedback: &BuildFeedback) -> Option<(NoteKind, String)> {
         BuildFeedback::Rejected(reason) => {
             Some((NoteKind::Rejected, format!("Construir 3D rechazado: {reason}")))
         }
+        BuildFeedback::EditNote(text) => Some((NoteKind::Rejected, text.clone())),
+        BuildFeedback::NeedsAssignment => Some((
+            NoteKind::Warning,
+            "Faltan los montes y valles: pulsa Calcular montes y valles".to_string(),
+        )),
         BuildFeedback::Warning(reason) => Some((NoteKind::Warning, format!("Aviso: {reason}"))),
         BuildFeedback::Computing | BuildFeedback::Idle | BuildFeedback::Built => None,
     }
@@ -819,9 +826,9 @@ fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
         .default_width(520.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                // Se salta la primera línea ("Atajos de teclado"): ya es el
-                // título de la ventana.
-                ui.monospace(ui_panel::help_lines()[1..].join("\n"));
+                let rows: Vec<ui_panel::HelpRow> =
+                    ui_panel::help_rows().into_iter().copied().collect();
+                ui_panel::help_grid(ui, &rows);
             });
         });
     if open != overlay.is_visible() {
@@ -867,6 +874,28 @@ mod feedback_note_tests {
         let (kind, text) = feedback_note(&BuildFeedback::Rejected("no pliega".into())).unwrap();
         assert_eq!(kind, NoteKind::Rejected);
         assert_eq!(text, "Construir 3D rechazado: no pliega");
+    }
+
+    /// Un aviso de EDICION (p. ej. un corte que no abarca el papel) no es un fallo
+    /// del 3D: ni lleva el prefijo «Construir 3D rechazado» ni tine el boton.
+    #[test]
+    fn an_edit_note_has_no_build_prefix_and_is_not_a_rejection() {
+        let nota = BuildFeedback::EditNote("Corte inválido: de borde a borde".into());
+        assert!(!nota.is_rejected(), "no debe teñir de rojo el botón del 3D");
+        let (kind, text) = feedback_note(&nota).unwrap();
+        assert_eq!(kind, NoteKind::Rejected);
+        assert_eq!(text, "Corte inválido: de borde a borde");
+        assert!(!text.contains("Construir 3D"));
+    }
+
+    /// Sin asignar: aviso ambar con la salida concreta, sin teñir el boton.
+    #[test]
+    fn needs_assignment_is_an_amber_note_that_names_the_way_out() {
+        let nota = BuildFeedback::NeedsAssignment;
+        assert!(!nota.is_rejected());
+        let (kind, text) = feedback_note(&nota).unwrap();
+        assert_eq!(kind, NoteKind::Warning);
+        assert_eq!(text, "Faltan los montes y valles: pulsa Calcular montes y valles");
     }
 
     /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.

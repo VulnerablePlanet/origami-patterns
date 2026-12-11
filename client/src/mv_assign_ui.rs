@@ -38,7 +38,8 @@ use figure_protocol::{
 
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorModeRes, EditorSelectionRes,
+    EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorHistoryRes, EditorModeRes,
+    EditorSelectionRes,
 };
 use crate::final_figure::{failure_of_crash, failure_of_planar, failure_of_verdict, FailureItem};
 use crate::final_figure_ui::{paint_marks, phase_label, Tone};
@@ -149,11 +150,17 @@ pub struct FailureContext {
     pub deep: bool,
 }
 
-/// La linea de un sitio del informe: su motivo y su posicion en el papel.
+/// La linea de un sitio del informe: su motivo. La posicion en el papel no dice nada a quien
+/// dibuja y va al tooltip ([`item_tooltip`]); el sitio se localiza pulsando la linea.
 pub fn item_line(item: &FailureItem) -> String {
+    item.text.clone()
+}
+
+/// El tooltip de un sitio: el detalle del motor y, si esta localizado, su posicion en el papel.
+pub fn item_tooltip(item: &FailureItem) -> String {
     match item.focus_point() {
-        Some((x, y)) => format!("{} ({x:.2}, {y:.2})", item.text),
-        None => item.text.clone(),
+        Some((x, y)) => format!("{} (posición en el papel: {x:.2}, {y:.2})", item.detail),
+        None => item.detail.clone(),
     }
 }
 
@@ -381,6 +388,9 @@ pub struct MvAssignRes {
     pub message: Option<(u64, MvMessage)>,
     /// `(huella, la asignacion no parece monte/valle)`: el aviso del panel, por patron.
     hint: Option<(u64, bool)>,
+    /// El editor pide que el panel baje hasta la sección «Montes y valles»
+    /// (llega con el aviso «Faltan los montes y valles»); el panel lo consume.
+    pub scroll_to_section: bool,
 }
 
 impl MvAssignRes {
@@ -614,7 +624,8 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         let f = failure_of_verdict(&figure).unwrap_or_else(|| failure_of_crash(""));
         MvMessage::Failed {
             kind,
-            summary: format!("{NO_SE_PUEDE} {lead}{}{hint}{file_hint}", lower_first(&f.summary)),
+            // El encabezado acaba en punto: la frase del motivo empieza con su mayúscula.
+            summary: format!("{NO_SE_PUEDE} {lead}{}{hint}{file_hint}", f.summary),
             items: f.items,
             deeper: false,
             ignore_file,
@@ -631,7 +642,8 @@ pub fn failure_message(verdict: &AssignVerdict, ctx: &FailureContext) -> MvMessa
         AssignVerdict::NotFlat { culprits } => located(
             FailureKind::NotFlat,
             FigureVerdict::NotFlat { culprits: culprits.clone() },
-            "ninguna asignación lo pliega plano, hay que corregir el dibujo primero. ",
+            "ninguna asignación lo pliega plano tal como está dibujado: corrige el dibujo o \
+             acepta una propuesta. ",
             "",
         ),
         // Los vertices, con el mismo pintado que los que no pliegan.
@@ -1154,10 +1166,12 @@ pub fn draw_mv_assign_marks_2d(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     mv: Res<MvAssignRes>,
+    focus: Res<EditorFocusRes>,
+    visible: Res<crate::final_figure_ui::MarksVisibleRes>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
-    if !mode.0 {
+    if !mode.0 || !visible.0 {
         return;
     }
     if let Some(items) = mv.marks(document.0.validation_hash()) {
@@ -1167,6 +1181,7 @@ pub fn draw_mv_assign_marks_2d(
             time.elapsed_secs(),
             Tone::Error,
             items,
+            focus.0,
         );
     }
 }
@@ -1194,7 +1209,11 @@ pub fn mv_assign_panel(
 ) -> Option<(f64, f64)> {
     let selected = selected_ids.len();
     let mut focus = None;
-    ui.label("Montes y valles");
+    let title = ui.label("Montes y valles");
+    if mv.scroll_to_section {
+        title.scroll_to_me(Some(egui::Align::TOP));
+        mv.scroll_to_section = false;
+    }
     let hash = document.validation_hash();
     let unassigned = mv.looks_unassigned(hash) == Some(true);
     if unassigned {
@@ -1220,10 +1239,10 @@ pub fn mv_assign_panel(
         mv.keep_current = Some(keep);
     }
     if mv.calculating() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(mv.progress_text().unwrap_or_else(|| "Calculando: preparando…".to_string()));
-        });
+        progress_row(
+            ui,
+            mv.progress_text().unwrap_or_else(|| "Calculando: preparando…".to_string()),
+        );
         if ui.button(CANCEL).on_hover_text("detiene el cálculo; el patrón no cambia").clicked() {
             mv.cancel();
             mv.message = None;
@@ -1259,7 +1278,7 @@ pub fn mv_assign_panel(
                         let line = format!("• {}", item_line(item));
                         match item.focus_point() {
                             Some(p) => {
-                                if ui.link(line).on_hover_text(&item.detail).clicked() {
+                                if ui.link(line).on_hover_text(item_tooltip(item)).clicked() {
                                     focus = Some(p);
                                 }
                             }
@@ -1359,6 +1378,15 @@ pub fn draw_roles_2d(
     }
 }
 
+/// Una fila «rueda + texto» que se PARTE en lineas en vez de ensanchar el panel.
+fn progress_row(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui::Response {
+    ui.horizontal_wrapped(|ui| {
+        ui.spinner();
+        ui.label(text);
+    })
+    .response
+}
+
 /// Las propuestas: buscandolas (con su fase y «Cancelar») o la lista, cada una con «Aceptar».
 /// Ninguna se aplica sola. Devuelve el sitio de la que se pulso para verla.
 fn proposals_section(
@@ -1367,14 +1395,11 @@ fn proposals_section(
     document: &EditorDocument,
 ) -> Option<(f64, f64)> {
     if let Some(p) = &mv.proposing {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            let what = match p.phase {
-                Some(phase) => format!("{} ({}/{})", proposal_phase_label(phase), p.done, p.total),
-                None => "preparando…".to_string(),
-            };
-            ui.label(format!("Buscando propuestas: {what}"));
-        });
+        let what = match p.phase {
+            Some(phase) => format!("{} ({}/{})", proposal_phase_label(phase), p.done, p.total),
+            None => "preparando…".to_string(),
+        };
+        progress_row(ui, format!("Buscando propuestas: {what}"));
         if ui.button(CANCEL).clicked() {
             mv.proposing = None;
         }
@@ -1466,6 +1491,23 @@ mod tests {
     use super::*;
     use editor_core::generators;
     use engine::planar::SegmentAssignment;
+
+    /// GARANTIZA (#7): la fila de progreso se PARTE en lugar de ensanchar el
+    /// panel: con un texto de 200 caracteres no pasa del ancho disponible.
+    #[test]
+    fn progress_row_wraps_inside_the_available_width() {
+        let ctx = egui::Context::default();
+        let text = "Calculando: ".to_string() + &"palabra ".repeat(30);
+        let mut width = f32::MAX;
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::SidePanel::left("t").exact_width(300.0).show(ctx, |ui| {
+                    width = progress_row(ui, &text).rect.width();
+                });
+            });
+        }
+        assert!(width <= 300.0, "la fila mide {width}, mas que el panel");
+    }
 
     fn erased(mut doc: EditorDocument) -> EditorDocument {
         let ids: Vec<ElementId> = doc.elements().iter().map(|e| e.id).collect();
@@ -1948,7 +1990,7 @@ mod tests {
         assert!(item.text.contains("impar"), "{}", item.text);
         let line = item_line(item);
         assert!(line.contains(&item.text), "el motivo: {line}");
-        assert!(line.contains(&format!("({:.2}, {:.2})", p.0, p.1)), "la posición: {line}");
+        assert!(!line.contains(&format!("({:.2}, {:.2})", p.0, p.1)), "sin coordenadas: {line}");
         let t = painted(&mut mv, &doc, &[]);
         assert!(t.iter().any(|x| x == kind.title()), "{t:?}");
         assert!(t.iter().any(|x| x.contains(&line)), "{t:?}");
@@ -2580,6 +2622,69 @@ mod tests {
             "{tras}"
         );
         assert_eq!(tras, "Roles: 2 crestas · 1 bisagra · 1 línea gris pasada a pliegue");
+    }
+
+    /// #10 — GARANTIZA: ninguna salida de `failure_message` empieza una frase en minúscula tras un
+    /// punto (el «. el patrón…» de pegar el motivo a un encabezado), y el aviso del dibujo ya no
+    /// manda «corregir primero» a quien puede aceptar una propuesta.
+    #[test]
+    fn failure_message_has_no_lowercase_after_a_period() {
+        use figure_protocol::{Culprit, CulpritCause, CulpritGeom};
+        let culprit = Culprit {
+            cause: CulpritCause::Kawasaki,
+            text: "los ángulos no cierran".to_string(),
+            geom: CulpritGeom::Point([1.0, 1.0]),
+        };
+        let verdicts = [
+            AssignVerdict::NotFlat { culprits: vec![culprit.clone()] },
+            AssignVerdict::NotFlat { culprits: vec![] },
+            AssignVerdict::LocallyUnsat { culprits: vec![culprit.clone()] },
+            AssignVerdict::Unsatisfiable { culprits: vec![culprit] },
+            AssignVerdict::TooExpensive { size: 3, explored: 4, stage: None },
+            AssignVerdict::TooExpensive { size: 3, explored: 4, stage: Some(AssignStage::Global) },
+            AssignVerdict::Failed { message: "x".to_string() },
+        ];
+        for v in &verdicts {
+            for bits in 0..16u8 {
+                let ctx = FailureContext {
+                    keep: bits & 1 != 0,
+                    selected: bits & 2 != 0,
+                    structural: bits & 4 != 0,
+                    ignore_file: bits & 8 != 0,
+                    deep: false,
+                };
+                let MvMessage::Failed { summary, items, .. } = failure_message(v, &ctx) else {
+                    panic!("{v:?}")
+                };
+                for item in &items {
+                    assert!(!item.text.contains("Kawasaki"), "jerga en «{}»", item.text);
+                }
+                let chars: Vec<char> = summary.chars().collect();
+                for w in chars.windows(3) {
+                    assert!(
+                        !(w[0] == '.' && w[1] == ' ' && w[2].is_lowercase()),
+                        "minúscula tras un punto en «{summary}»"
+                    );
+                }
+            }
+        }
+        let ctx = FailureContext::default();
+        let texto = failure_message_summary(&verdicts[0], &ctx);
+        assert!(texto.contains("corrige el dibujo o acepta una propuesta"), "{texto}");
+        assert!(!texto.contains("hay que corregir el dibujo primero"), "{texto}");
+    }
+
+    /// #10 — GARANTIZA: la línea de un sitio ya no lleva las coordenadas crudas (van al tooltip).
+    #[test]
+    fn item_line_has_no_raw_coordinates() {
+        let item = FailureItem {
+            text: "Este vértice tiene un número impar de pliegues.".to_string(),
+            detail: "detalle".to_string(),
+            geom: figure_protocol::CulpritGeom::Point([1.0, 1.25]),
+        };
+        let line = item_line(&item);
+        assert_eq!(line, item.text);
+        assert!(!line.contains("1.00") && !line.contains('('), "{line}");
     }
 
     fn failure_message_summary(v: &AssignVerdict, ctx: &FailureContext) -> String {
