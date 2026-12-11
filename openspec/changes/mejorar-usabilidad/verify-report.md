@@ -101,3 +101,10 @@ QA headless (apply-progress «Lote V» y engram obs 3106). Filas C1, C4, C5 NO s
 ## Veredicto
 
 **PASS WITH WARNINGS.** 0 CRITICAL, 5 WARNING, 4 SUGGESTION. 1 fallo de test ambiental (exes abiertos), resto verde.
+
+## Seguimiento
+
+W1, S1, S2 y S3 se atendieron en el commit `docs(openspec): alinea las specs de mejorar-usabilidad con lo implementado` (solo documentación, sin cambios de código):
+- W1/S2: el spec `project-store` describe ahora la miniatura del autoguardado con tope (design #16 (b)).
+- S1: notas del lote E en `user-feedback-messages` y `pattern-import`.
+- S3: V.4 marcada `[x]`; V.3 sigue pendiente de la prueba manual del usuario.

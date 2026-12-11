@@ -66,3 +66,41 @@ Con aviso único activo, el pie MUST omitir su texto de advertencia y conservar 
 - GIVEN el aviso descartado
 - WHEN se calcula la vista
 - THEN el pie muestra su advertencia
+
+## ADDED Requirements (lote E, hallazgos de la QA headless)
+
+### Requirement: los avisos de una importación nueva sustituyen a los de la anterior
+
+Al terminar una importación, el cliente MUST retirar los avisos de importación de la anterior (`Notice.from_import`, `clear_import_notices`). Abrir un proyecto MUST limpiar los avisos de importación. [S]
+
+#### Scenario: dos importaciones seguidas
+- GIVEN el aviso de la importación A en la lista
+- WHEN termina la importación B
+- THEN solo queda el aviso de B
+- Cubierto por: `una_importacion_nueva_reemplaza_los_avisos_de_la_anterior`
+
+#### Scenario: abrir un proyecto
+- GIVEN avisos de importación visibles
+- WHEN se abre un proyecto
+- THEN los avisos de importación desaparecen
+- Cubierto por: `abrir_un_proyecto_limpia_los_avisos_de_importacion`
+
+### Requirement: «Documento cargado» empieza con mayúscula
+
+El mensaje de estado tras cargar un documento MUST empezar por «Documento cargado» (`LOADED_PREFIX`). [P]
+
+#### Scenario: mensaje de carga
+- GIVEN un documento recién cargado
+- WHEN se compone el mensaje
+- THEN empieza con mayúscula
+- Cubierto por: `loaded_message_starts_with_a_capital`
+
+### Requirement: los avisos visibles de la física no usan jerga ni omiten tildes
+
+Los avisos visibles de `physics_warning` y `physics_rejection` MUST NOT contener «GDL» y MUST llevar sus tildes; la ayuda MUST decir «grado de libertad». [P]
+
+#### Scenario: papel rígido
+- GIVEN un patrón con papel rígido
+- WHEN se muestra el aviso de la simulación
+- THEN el texto no contiene «GDL» y lleva tildes
+- Cubierto por: `visible_physics_notices_have_no_jargon_nor_missing_accents`

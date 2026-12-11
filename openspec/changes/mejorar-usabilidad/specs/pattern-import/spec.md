@@ -15,3 +15,15 @@ El rechazo de un SVG que es una imagen vectorizada (p. ej. potrace) MUST emitir 
 - GIVEN un fichero ilegible
 - WHEN se importa
 - THEN el comportamiento (barra de estado) no cambia
+
+## ADDED Requirements (lote E)
+
+### Requirement: un solo «Abrir» a la vista
+
+Solo el aviso del ÚLTIMO proyecto importado MUST ofrecer «Abrir»; los avisos de importaciones anteriores se retiran (ver user-feedback-messages). [S]
+
+#### Scenario: dos importaciones seguidas
+- GIVEN dos importaciones consecutivas
+- WHEN se mira la lista de avisos
+- THEN solo hay un botón «Abrir» y lleva al último proyecto importado
+- Cubierto por: `el_abrir_de_los_avisos_es_solo_el_del_ultimo_proyecto_importado`
