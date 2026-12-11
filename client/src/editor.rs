@@ -156,6 +156,10 @@ pub enum BuildFeedback {
     /// Etiquetar de fallo algo que funcionó enseña al usuario a IGNORAR los
     /// avisos, que es justo lo contrario de lo que queremos.
     Warning(String),
+    /// Un aviso de EDICIÓN del dibujo (un corte que no abarca el papel, un trazo
+    /// sobre el borde): no viene de «Simular en 3D», así que no lleva el prefijo
+    /// «Construir 3D rechazado» ni tiñe de rojo el botón del 3D.
+    EditNote(String),
     /// El último intento construyó y cargó el documento 3D.
     Built,
     /// Hay un intento EN VUELO: validación y trayectoria corren en segundo

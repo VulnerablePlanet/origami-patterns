@@ -1761,8 +1761,9 @@ fn refresh_elastic_warning(
     }
     let ours =
         matches!(&*feedback, BuildFeedback::Warning(w) if Some(w) == view.elastic_shown.as_ref());
-    let free =
-        ours || (view.elastic_shown.is_none() && !matches!(&*feedback, BuildFeedback::Rejected(_)));
+    let free = ours
+        || (view.elastic_shown.is_none()
+            && !matches!(&*feedback, BuildFeedback::Rejected(_) | BuildFeedback::EditNote(_)));
     if free {
         match &texto {
             Some(t) => *feedback = BuildFeedback::Warning(t.clone()),

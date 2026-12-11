@@ -1020,15 +1020,15 @@ pub fn editor_draw_input(
                         // púrpura (ranura kirigami) que se leía como un fallo:
                         // habías pedido cortar y el papel seguía entero.
                         Err(editor_core::paper_cut::CutError::NotBorderToBorder) => {
-                            feedback.0 = BuildFeedback::Rejected(
-                                "Corte invalido: solo se corta de BORDE A BORDE. Arrastra cruzando el papel de un lado al otro."
+                            feedback.0 = BuildFeedback::EditNote(
+                                "Corte inválido: solo se corta de borde a borde. Arrastra cruzando el papel de un lado al otro."
                                     .to_string(),
                             );
                             return;
                         }
                         Err(err) => {
                             warn!("corte de papel rechazado: {err}");
-                            feedback.0 = BuildFeedback::Rejected(format!("Corte invalido: {err}"));
+                            feedback.0 = BuildFeedback::EditNote(format!("Corte inválido: {err}"));
                             return;
                         }
                     }
@@ -1051,7 +1051,7 @@ pub fn editor_draw_input(
                     // línea quedaba oculta bajo el contorno. Pasa sin buscarlo:
                     // tanto el snap de borde como la REJILLA llevan los extremos
                     // al contorno.
-                    feedback.0 = BuildFeedback::Rejected(
+                    feedback.0 = BuildFeedback::EditNote(
                         "Ese trazo cae sobre el borde del papel: el borde no es un pliegue"
                             .to_string(),
                     );
