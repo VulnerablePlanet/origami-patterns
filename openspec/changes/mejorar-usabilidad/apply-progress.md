@@ -1,6 +1,6 @@
 # Apply-progress: mejorar-usabilidad
 
-Modo: Strict TDD. Lotes A, B y C completos. Lotes D y V pendientes.
+Modo: Strict TDD. Lotes A, B, C y D completos. Lote V pendiente.
 
 ## Evidencia del ciclo TDD (lote A)
 
@@ -62,3 +62,38 @@ Desviaciones lote C:
 - C.7: en el cliente la RED no se observo por separado (se escribio junto a la implementacion); las aserciones fallan con el texto anterior por construccion.
 - C.8: `SvgTracedImage` va al FINAL de `UnsupportedKind::ALL` (el test `all_cubre_el_enum` exige el orden de `indice`).
 - Quedan fuera de C (jerga en otros avisos): «0 GDL»/«1-GDL» de `editor_ui.rs` y `ui_panel.rs`.
+
+### Evidencia por MUTACION de los tests del lote C cuya RED no se observo (hecha en el lote D)
+
+Mutaciones temporales, NO commiteadas; `git diff` limpio tras cada una.
+
+| Test | Mutacion | Comando | Fallo observado |
+|---|---|---|---|
+| `failure_message_has_no_lowercase_after_a_period` | en `failure_message::located`, `f.summary` -> `lower_first(&f.summary)` (el comportamiento viejo) | `cargo test -p client --profile ci --lib failure_message_has_no_lowercase` | FALLA: «minúscula tras un punto en «No se pueden calcular montes y valles: ninguna asignación lo pliega plano … acepta una propuesta. el patrón tiene un error…»» |
+| `item_line_has_no_raw_coordinates` | `item_line` vuelve a anadir ` (x, y)` con `focus_point()` | `cargo test -p client --profile ci --lib item_line_has_no_raw_coordinates` | FALLA: `left: "Este vértice tiene un número impar de pliegues. (1.00, 1.25)"`, `right: "Este vértice tiene un número impar de pliegues."` |
+| `un_svg_vectorizado_abre_el_dialogo` | se quita de `unsupported_from_svg` (formats) el brazo `SvgError::TracedImage` => vuelve a la ruta de la barra de estado | `cargo test -p client --profile ci --lib un_svg_vectorizado_abre_el_dialogo` | FALLA en `file_io.rs:2882`: «el diálogo se abre» |
+
+Los tres tests quedan verificados como capaces de fallar (mutantes cazados). Tras revertir con `git checkout`, `git status` y `git diff --stat` vacios.
+
+## Evidencia del ciclo TDD (lote D)
+
+| Tarea | Test(s) | RED | GREEN | Triangulacion / refactor |
+|---|---|---|---|---|
+| D.1 #11 | `group_items_counts_repeats_in_first_seen_order`, `mark_emphasis_keeps_only_the_focused_one_at_full_strength` | no compilaba (`group_items`, `mark_emphasis`) | `ItemGroup` + `group_items` (por texto, orden de primera aparicion, «529 × texto», «Ver» al primero); `mark_emphasis` (1.0 el enfocado, 0.3 el resto); `paint_marks(.., focus)` atenua con `dim_toward_paper`; `notice_ui` lista grupos y el «… y N más» cuenta fallos | 529 repetidos + 1 distinto; sin foco todo a 1.0 |
+| D.2 #13 | `focus_radius_is_proportional_to_the_visible_extent`, `focus_cross_is_bigger_than_the_markers_and_cyan` | no compilaba (`focus_radius`) | `focus_radius(half_extent)` = 0.08 · half_extent; `FOCUS_COLOR` cian; cruz + doble anillo (`gizmos.circle`) un poco por encima de las marcas; `EditorOverlay.view` | proporcion 8x entre 0.25 y 2.0; mayor que `MARKER_VIOLATION_RADIUS` con el encuadre de arranque |
+| D.3 #20 | `marks_hidden_paints_nothing`, `maekawa_markers_are_hidden_while_the_pattern_looks_unassigned`, `hiding_marks_hides_the_failing_vertices_only`, `clicking_the_checkbox_flips_the_marks` (egui, un fotograma por evento), + asserts en `entrar_en_b_no_arrastra_nada_de_a_salvo_el_portapapeles` | no compilaba (`MarksVisibleRes`, `visible_marks`, `vertex_marker_style`, `marks_toggle`) | `MarksVisibleRes` (defecto VISIBLE, recurso de sesion), `visible_marks`, `vertex_marker_style`, casilla «Ver marcas» tras la rejilla, `EditorOverlay.{mv,marks}`, `EditorToolPanels.marks`, `draw_mv_assign_marks_2d` respeta la casilla | Kawasaki se ve siempre; ambar solo con asignacion; con marcas apagadas se ocultan los vertices que fallan y el verde se queda |
+| D.4 #16 | `autosave_thumb_regenerates_first_and_then_at_most_once_a_minute`, `autosave_regenerates_the_thumbnail_first_then_skips_then_after_a_minute`; actualizados `con_cambios_escribe_a_ese_proyecto_con_la_huella_esperada`, `tras_continuar_se_guarda_con_la_huella_del_open`, `la_miniatura_se_regenera_al_crear_al_salir_y_en_el_autoguardado_con_tope` (antes «…pero_no_en_el_autoguardado») | compilacion (`autosave_thumb`); con solo la funcion pura, la secuencia FALLO en runtime: `left: Skip, right: Regenerate` («el primer autoguardado regenera») | `THUMB_MIN_AGE_SECS = 60`, `autosave_thumb(Option<f32>)`, campo `thumb_age` avanzado en `tick` | secuencia R, S, R (>= 60 s); e2e con MemVfs: `[2,2,3,3]` escrituras de `thumb.png`; `revision` intacta: ya cubierto por `saving_identical_bytes_keeps_revision_and_dates_but_applies_the_thumbnail` (project-store, verde) |
+
+Commits lote D: e42cda3 D.1 · 43609db D.2 · 03563b9 D.3 · e1950ee D.4 · cierre (ver git log).
+
+Desviaciones lote D:
+- D.1: el texto de la entrada agrupada es «N × texto» (el diseño solo decia «529 …»). Los demas marcadores se atenuan (0.3) hacia el color del papel, no desaparecen.
+- D.1: `paint_marks` gana un parametro `focus` y `draw_figure_failure_2d`/`draw_mv_assign_marks_2d` leen `EditorFocusRes`.
+- D.2: el radio es `0.08 · half_extent` de la vista (en pantalla, constante con el zoom). Los marcadores siguen en unidades de papel (como antes).
+- D.3: «Ver marcas» oculta los marcadores de fallo del lienzo: sitios de aviso (`draw_figure_failure_2d`, `draw_mv_assign_marks_2d`) y vertices rojos/ambar del overlay; el verde discreto («todo bien») se queda. La casilla vive en el panel de la rejilla (`editor_panels::marks_toggle`) y se reinicia con la sesion (`for_each_session_resource`).
+- D.3: «sin asignar» sale de `MvAssignRes::looks_unassigned(validation_hash)` (solo lectura; la calcula `drive_mv_assign` cada cambio), sin `ResMut` en el overlay.
+- D.3: Kawasaki NO se oculta con el patron sin asignar (es geometria); solo el ambar de Maekawa/plano-plegabilidad.
+- D.4: el escenario del spec «miniatura en blanco no cambia `revision`» ya lo cubre el test del store; no se duplico. «Sobrescribir» y el export siguen en `Skip` (son guardados a mitad de sesion, test existente intacto).
+- D.4: en el e2e de `app_screen` el `Time` no se reinicia entre los dos `update` de cada ronda, asi que cada ronda aporta 42 s (de ahi `[2,2,3,3]`).
+
+Cierre lote D: `cargo fmt --all -- --check` OK; `cargo clippy -p client -p formats --profile ci --all-targets -- -D warnings` OK (un `unused_mut` del test de D.4 corregido); `cargo test -p client --profile ci --tests`: lib 1793 ok/11 ignorados, `panic_log` 1 ok, `schedules` 8 ok (sin origami-patterns.exe en ejecucion). `formats` sin cambios netos (la mutacion se revirtio).

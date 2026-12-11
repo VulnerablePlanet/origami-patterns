@@ -33,11 +33,11 @@ Strict TDD: RED (test nombrado, falla) → GREEN → REFACTOR. Un commit convenc
 
 ## Lote D (client)
 
-- [ ] D.1 #11 RED `group_items` (orden, cuenta «529 …», primer foco) y `mark_emphasis` (solo el enfocado a plena opacidad); GREEN en `final_figure_ui.rs`.
-- [ ] D.2 #13 RED `focus_radius(half_extent)` proporcional y color cian; GREEN cruz con doble anillo (`editor_ui.rs`).
-- [ ] D.3 #20 RED `marks_hidden_paints_nothing`, defecto VISIBLE; GREEN `MarksVisibleRes` + casilla «Ver marcas»; Maekawa oculto si sin asignar.
-- [ ] D.4 #16 RED secuencia `tick`: Regenerate, Skip, Regenerate (≥60 s) y miniatura en blanco no cambia `revision`; GREEN `autosave_thumb(age)` (`project_session.rs`).
-- [ ] D.5 Cierre del lote (como A.7).
+- [x] D.1 #11 RED `group_items` (orden, cuenta «529 …», primer foco) y `mark_emphasis` (solo el enfocado a plena opacidad); GREEN en `final_figure_ui.rs`.
+- [x] D.2 #13 RED `focus_radius(half_extent)` proporcional y color cian; GREEN cruz con doble anillo (`editor_ui.rs`).
+- [x] D.3 #20 RED `marks_hidden_paints_nothing`, defecto VISIBLE; GREEN `MarksVisibleRes` + casilla «Ver marcas»; Maekawa oculto si sin asignar.
+- [x] D.4 #16 RED secuencia `tick`: Regenerate, Skip, Regenerate (≥60 s) y miniatura en blanco no cambia `revision`; GREEN `autosave_thumb(age)` (`project_session.rs`).
+- [x] D.5 Cierre del lote (como A.7).
 
 ## Lote V: verificación
 

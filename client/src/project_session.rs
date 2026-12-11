@@ -1810,11 +1810,11 @@ mod reply_tests {
             None,
         );
         let mut doc = EditorDocument::default();
-        let mut round = |s: &mut ProjectSessionRes,
-                         doc: &mut EditorDocument,
-                         dt: f32,
-                         n: u64,
-                         from: (f64, f64)| {
+        let round = |s: &mut ProjectSessionRes,
+                     doc: &mut EditorDocument,
+                     dt: f32,
+                     n: u64,
+                     from: (f64, f64)| {
             crease(doc, from, (0.9, 0.9));
             let Some(StoreRequest::Save { thumb, .. }) = s.tick(dt, doc, None) else {
                 panic!("debio guardar (ronda {n})")
