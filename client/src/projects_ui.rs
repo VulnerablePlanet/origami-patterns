@@ -81,6 +81,9 @@ pub struct Notice {
     pub details: Option<String>,
     /// Segundos que le quedan antes de desaparecer solo (`None`: se queda hasta cerrarlo).
     pub ttl: Option<f32>,
+    /// Lo dijo una importacion: la siguiente importacion (o abrir otro proyecto) lo retira,
+    /// para que un aviso viejo no conviva con el nuevo ni su «Abrir» lleve al proyecto anterior.
+    pub from_import: bool,
 }
 
 /// Qué es una tarjeta de la lista.
@@ -660,7 +663,19 @@ impl ProjectsScreenRes {
         // Los informativos caducan solos; los avisos y errores se quedan hasta que se
         // cierran (el usuario debe poder leerlos), pero con tope y sin repetidos.
         let ttl = (level == Level::Info).then_some(NOTICE_INFO_SECS);
-        self.add_notice(Notice { text: text.into(), level, open, details: None, ttl });
+        self.add_notice(Notice {
+            text: text.into(),
+            level,
+            open,
+            details: None,
+            ttl,
+            from_import: false,
+        });
+    }
+
+    /// Retira los avisos que dejo una importacion anterior.
+    fn clear_import_notices(&mut self) {
+        self.notices.retain(|n| !n.from_import);
     }
 
     /// Un fallo del almacén: la frase clara arriba y el error técnico plegado en
@@ -672,6 +687,7 @@ impl ProjectsScreenRes {
             open: None,
             details: Some(error.to_string()),
             ttl: None,
+            from_import: false,
         });
     }
 
@@ -806,6 +822,7 @@ impl ProjectsScreenRes {
         if self.is_busy() {
             return false;
         }
+        self.clear_import_notices();
         if let Some(p) = self.projects.iter().find(|p| p.meta.id == id) {
             if let Health::Damaged(reason) = &p.health {
                 let text = format!(
@@ -1064,8 +1081,12 @@ impl ProjectsScreenRes {
             (true, Some((id, _)), Some(text)) => self.report_after_open = Some((*id, text)),
             (_, _, report) => self.import_report = report,
         }
+        self.clear_import_notices();
         for (level, text, open) in said {
             self.push_notice(level, text, open);
+            if let Some(last) = self.notices.last_mut() {
+                last.from_import = true;
+            }
         }
     }
 
@@ -2823,6 +2844,52 @@ mod tests {
         assert!(
             resumen.contains("Se importó «bueno.cp»") && resumen.contains("malo.fold"),
             "{resumen}"
+        );
+    }
+
+    /// E.1: una importacion NUEVA reemplaza los avisos de la anterior: ni el
+    /// «papel inferido» de A ni su «Abrir» sobreviven cuando se importa B.
+    #[test]
+    fn una_importacion_nueva_reemplaza_los_avisos_de_la_anterior() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("suelto.cp", b"2 0 0 100 100\n3 0 100 100 0\n")]);
+        assert!(state.notices().iter().any(|n| n.text.contains("suelto")), "A avisa");
+        importar(&mut state, &mut c, vec![archivo("otro.fold", FOLD_CUADRADO.as_bytes())]);
+        assert!(
+            state.notices().iter().all(|n| !n.text.contains("suelto")),
+            "el aviso de A sigue: {:?}",
+            state.notices()
+        );
+        assert!(state.notices().iter().any(|n| n.text.contains("otro")), "B avisa");
+    }
+
+    /// E.2: el «Abrir» que queda a la vista es el del proyecto RECIEN importado,
+    /// nunca el de uno anterior (los dos avisos convivian y se podia pulsar el viejo).
+    #[test]
+    fn el_abrir_de_los_avisos_es_solo_el_del_ultimo_proyecto_importado() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("uno.fold", FOLD_CUADRADO.as_bytes())]);
+        importar(&mut state, &mut c, vec![archivo("dos.fold", FOLD_CUADRADO.as_bytes())]);
+        listed(&mut state, &mut c);
+        let con_abrir: Vec<_> = state.notices().iter().filter(|n| n.open.is_some()).collect();
+        assert_eq!(con_abrir.len(), 1, "{:?}", state.notices());
+        assert!(con_abrir[0].text.contains("dos"), "{}", con_abrir[0].text);
+        let id_dos = state.cards(UtcMillis(0)).iter().find(|t| t.name == "dos").unwrap().id;
+        assert_eq!(con_abrir[0].open, Some(id_dos));
+    }
+
+    /// E.1: abrir otro proyecto limpia los avisos de importacion que quedaban.
+    #[test]
+    fn abrir_un_proyecto_limpia_los_avisos_de_importacion() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("suelto.cp", b"2 0 0 100 100\n3 0 100 100 0\n")]);
+        listed(&mut state, &mut c);
+        let id = state.cards(UtcMillis(0))[0].id;
+        assert!(state.open_project(id, &mut c));
+        assert!(
+            state.notices().iter().all(|n| !n.text.contains("suelto")),
+            "{:?}",
+            state.notices()
         );
     }
 
