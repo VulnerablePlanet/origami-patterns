@@ -33,6 +33,7 @@ use figure_protocol::{
 
 use crate::appearance::LayerSupport;
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
+use crate::mv_assign_ui::MvAssignRes;
 use crate::track_stages::{approx_items, approx_summary, failure_items, failure_summary};
 use crate::track_view::TrackPose;
 
@@ -1093,15 +1094,28 @@ fn finished_track(hash: u64, track: Option<FoldTrack>, cp: Option<&CreasePattern
     TrackState::Approximate { hash, why }
 }
 
+/// El fallo de un patrón al que le faltan los montes y valles: culpa del dibujo, sin sitios que
+/// marcar (no hay asignación que juzgar) y con la salida en el texto.
+fn failure_needs_assignment() -> FigureFailure {
+    FigureFailure {
+        blame: Blame::Pattern,
+        summary: crate::final_figure_ui::NEEDS_ASSIGNMENT.to_string(),
+        items: Vec::new(),
+    }
+}
+
 /// Sistema: decide si hay que calcular y lo lanza. Solo en la vista 3D se EMPIEZA un cálculo; en
 /// el 2D solo se cancela uno cuyo patrón ya cambió. Lee el documento sin marcarlo.
 pub fn drive_final_figure(
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     disk: Res<TrackDiskRes>,
+    mut mv: ResMut<MvAssignRes>,
     mut figure: ResMut<FinalFigureRes>,
 ) {
-    drive_once(&document.0, mode.0, &mut figure, &disk);
+    // El criterio de «sin montes y valles» cachea su veredicto en `mv`, pero un fotograma que no
+    // lo cambia no debe marcar el recurso (lo miran otros sistemas).
+    drive_once(&document.0, mode.0, &mut figure, &disk, mv.bypass_change_detection());
 }
 
 /// El paso testeable de [`drive_final_figure`].
@@ -1110,6 +1124,7 @@ pub fn drive_once(
     in_editor_2d: bool,
     figure: &mut FinalFigureRes,
     disk: &TrackDiskRes,
+    mv: &mut MvAssignRes,
 ) {
     let hash = document.validation_hash();
     if figure.current_hash != Some(hash) {
@@ -1129,6 +1144,12 @@ pub fn drive_once(
                 figure.cancel();
             }
             if figure.reuse_cached(hash) {
+                return;
+            }
+            // Sin montes y valles no hay figura que calcular (minutos de trabajo para acabar en
+            // «error de asignación»): se dice la causa AL INSTANTE, sin lanzar nada.
+            if mv.doc_looks_unassigned(document) {
+                figure.fail_now(hash, failure_needs_assignment());
                 return;
             }
             match document.to_crease_pattern() {
@@ -1565,23 +1586,35 @@ mod tests {
         pool();
         let mut res = FinalFigureRes::default();
         let doc = wb3_doc();
-        drive_once(&doc, true, &mut res, &TrackDiskRes::default());
+        drive_once(&doc, true, &mut res, &TrackDiskRes::default(), &mut MvAssignRes::default());
         assert!(matches!(res.state, FigureState::Idle), "en el 2D no se calcula");
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default(), &mut MvAssignRes::default());
         let first = match res.state {
             FigureState::Computing { job, .. } => job,
             ref other => panic!("{other:?}"),
         };
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default(), &mut MvAssignRes::default());
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job == first));
         settle(&mut res);
         assert!(matches!(res.state, FigureState::Ready { .. }));
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default(), &mut MvAssignRes::default());
         assert!(matches!(res.state, FigureState::Ready { .. }), "mismo patron: sin recalcular");
-        drive_once(&miura_doc(), false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &miura_doc(),
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+        );
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job != first));
         // Editar en el 2D mientras calcula lo cancela.
-        drive_once(&wb3_doc(), true, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &wb3_doc(),
+            true,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+        );
         assert!(matches!(res.state, FigureState::Idle), "{:?}", res.state);
     }
 
@@ -1595,6 +1628,7 @@ mod tests {
         world.insert_resource(EditorDocumentRes(wb3_doc()));
         world.insert_resource(FinalFigureRes::default());
         world.insert_resource(TrackDiskRes::default());
+        world.init_resource::<MvAssignRes>();
         world.clear_trackers();
         world.run_system_once(drive_final_figure).unwrap();
         assert!(!world.resource_ref::<EditorDocumentRes>().is_changed());
@@ -1934,7 +1968,7 @@ mod tests {
         let doc = editor_core::import::document_from_crease_pattern(&cp, 4).expect("documento");
         let mut res = FinalFigureRes::default();
         let t0 = Instant::now();
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(&doc, false, &mut res, &TrackDiskRes::default(), &mut MvAssignRes::default());
         let started = t0.elapsed();
         settle(&mut res);
         let total = t0.elapsed();
@@ -2036,7 +2070,13 @@ mod tests {
             res.request(1, cp.clone());
         } else {
             eprintln!("VIA: documento (camino de la app)");
-            drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+            drive_once(
+                &doc,
+                false,
+                &mut res,
+                &TrackDiskRes::default(),
+                &mut MvAssignRes::default(),
+            );
         }
         let deadline = Instant::now() + Duration::from_secs(1200);
         while res.is_busy() && Instant::now() < deadline {

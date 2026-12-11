@@ -109,6 +109,22 @@ enum PanelAction {
     Cancel,
     /// «Calcular de nuevo» lo que se canceló.
     Restart,
+    /// «Ir al editor» desde «Faltan los montes y valles»: llega a un editor limpio.
+    GoAssign,
+}
+
+/// Prepara el editor para ASIGNAR: olvida el rechazo y el foco de un intento anterior (si no, el
+/// «Detalle del aviso» y la cruz de otro dibujo se quedan colgados) y la nota vieja de la barra.
+fn go_assign(
+    figure: &mut FinalFigureRes,
+    rejection: &mut crate::editor_ui::EditorRejectionRes,
+    focus: &mut EditorFocusRes,
+    feedback: &mut crate::editor_ui::EditorFeedbackRes,
+) {
+    figure.focus_on_enter = None;
+    rejection.0 = None;
+    focus.0 = None;
+    feedback.0 = crate::editor::BuildFeedback::Idle;
 }
 
 /// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
@@ -123,6 +139,9 @@ pub fn fold_panel(
     cache: Res<TrackCache>,
     document: Res<EditorDocumentRes>,
     mut mv: ResMut<MvAssignRes>,
+    mut rejection: ResMut<crate::editor_ui::EditorRejectionRes>,
+    mut focus: ResMut<EditorFocusRes>,
+    mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -243,6 +262,10 @@ pub fn fold_panel(
     match action {
         Some(PanelAction::ViewInPattern(point)) => {
             figure.focus_on_enter = point;
+            writer.write(UiActionMsg(UiAction::ToggleEditor));
+        }
+        Some(PanelAction::GoAssign) => {
+            go_assign(&mut figure, &mut rejection, &mut focus, &mut feedback);
             writer.write(UiActionMsg(UiAction::ToggleEditor));
         }
         Some(PanelAction::Cancel) => figure.cancel_by_user(),
@@ -521,7 +544,7 @@ fn pattern_error_ui(
     ui.button("Ir al editor")
         .on_hover_text("abre el editor: allí está «Calcular montes y valles»")
         .clicked()
-        .then_some(PanelAction::ViewInPattern(None))
+        .then_some(PanelAction::GoAssign)
 }
 
 /// Un aviso con título, resumen y los sitios del patrón. Devuelve lo que pidió el usuario.
@@ -705,6 +728,29 @@ mod tests {
         assert!(con.iter().any(|x| x.contains("217 vértices tienen mal la asignación")), "{con:?}");
         assert!(con.iter().any(|x| x.contains("no cuadran")), "{con:?}");
         assert!(!con.iter().any(|x| x == NEEDS_ASSIGNMENT_TITLE), "{con:?}");
+    }
+
+    /// GARANTIZA (decisión 1): «Ir al editor» desde el 3D sin asignar llega a un editor LIMPIO:
+    /// sin el «Detalle del aviso» de un intento anterior, sin foco, sin sitio pendiente y sin el
+    /// rechazo viejo en la barra.
+    #[test]
+    fn go_assign_clears_rejection_and_focus() {
+        use crate::editor::BuildFeedback;
+        use crate::editor_ui::{EditorFeedbackRes, EditorRejectionRes, RejectionInfo};
+        let mut figure = FinalFigureRes::default();
+        figure.focus_on_enter = Some((1.0, 2.0));
+        let mut rejection = EditorRejectionRes(Some(RejectionInfo {
+            warning: false,
+            summary: "viejo".into(),
+            items: vec![("x".into(), Some((1.0, 1.0)))],
+        }));
+        let mut focus = EditorFocusRes(Some((3.0, 3.0)));
+        let mut feedback = EditorFeedbackRes(BuildFeedback::Rejected("viejo".into()));
+        go_assign(&mut figure, &mut rejection, &mut focus, &mut feedback);
+        assert!(rejection.0.is_none());
+        assert!(focus.0.is_none());
+        assert!(figure.focus_on_enter.is_none());
+        assert_eq!(feedback.0, BuildFeedback::Idle);
     }
 
     /// GARANTIZA: cada fase del cálculo tiene un nombre llano distinto y no vacío.
