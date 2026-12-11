@@ -27,6 +27,21 @@ use crate::project_store::{
 /// Cada cuánto se mira si hay algo que guardar.
 pub const AUTOSAVE_PERIOD_SECS: f32 = 20.0;
 
+/// Cada cuánto, como mínimo, el autoguardado vuelve a regenerar la miniatura (cuesta ~150 ms en
+/// el hilo principal de la web: una vez por minuto, no cada 20 s).
+pub const THUMB_MIN_AGE_SECS: f32 = 60.0;
+
+/// La política de miniatura de un autoguardado. `age` son los segundos desde que ESTA sesión
+/// regeneró la miniatura por última vez (`None` = aún no): el primer autoguardado la regenera
+/// (si no, una pestaña cerrada sin pasar por «‹ Proyectos» deja la miniatura de «en blanco») y
+/// después, como mucho, una vez por [`THUMB_MIN_AGE_SECS`].
+pub fn autosave_thumb(age: Option<f32>) -> ThumbPolicy {
+    match age {
+        Some(a) if a < THUMB_MIN_AGE_SECS => ThumbPolicy::Skip,
+        _ => ThumbPolicy::regenerate(),
+    }
+}
+
 /// Un guardado enviado y aún sin respuesta, con LO QUE se envió: al llegar la
 /// respuesta, «lo guardado» es esto, no lo que haya en pantalla ya (el usuario
 /// pudo seguir dibujando mientras tanto).
@@ -262,6 +277,8 @@ pub struct ProjectSessionRes {
     /// El usuario pidió «Sobrescribir» desde el banner del conflicto.
     overwrite_requested: bool,
     elapsed: f32,
+    /// Segundos desde que el autoguardado de esta sesión regeneró la miniatura (`None` = aún no).
+    thumb_age: Option<f32>,
     /// Nombre del proyecto en el almacén (para nombrar el archivo al exportar).
     name: String,
     export: ExportPhase,
@@ -299,6 +316,7 @@ impl ProjectSessionRes {
             leaving: None,
             overwrite_requested: false,
             elapsed: 0.0,
+            thumb_age: None,
             name: String::new(),
             export: ExportPhase::Idle,
             export_result: None,
@@ -513,6 +531,9 @@ impl ProjectSessionRes {
             return self.overwrite(document, view);
         }
         self.elapsed += dt;
+        if let Some(age) = &mut self.thumb_age {
+            *age += dt;
+        }
         if self.elapsed < AUTOSAVE_PERIOD_SECS {
             return None;
         }
@@ -525,7 +546,11 @@ impl ProjectSessionRes {
         {
             return None;
         }
-        self.save_request(document, view, ThumbPolicy::Skip, false)
+        let thumb = autosave_thumb(self.thumb_age);
+        if thumb != ThumbPolicy::Skip {
+            self.thumb_age = Some(0.0);
+        }
+        self.save_request(document, view, thumb, false)
     }
 
     /// «Sobrescribir» tras un conflicto: guarda YA lo que hay en pantalla sin
@@ -1566,7 +1591,11 @@ mod tests {
         assert_eq!(*document, editado);
         assert_eq!(view, None);
         assert_eq!(expected, Some(fp()));
-        assert_eq!(thumb, ThumbPolicy::Skip, "la miniatura solo se regenera al salir");
+        assert_eq!(
+            thumb,
+            ThumbPolicy::regenerate(),
+            "el primer autoguardado de la sesion regenera la miniatura"
+        );
         assert!(s.has_in_flight());
     }
 
@@ -1756,6 +1785,50 @@ mod reply_tests {
         let mut mas = editado.clone();
         crease(&mut mas, (0.2, 0.8), (0.8, 0.2));
         assert!(s.is_dirty(&mas, None));
+    }
+
+    /// GARANTIZA (#16): la política pura. Sin miniatura de esta sesión se regenera; después, no
+    /// antes de un minuto.
+    #[test]
+    fn autosave_thumb_regenerates_first_and_then_at_most_once_a_minute() {
+        assert_eq!(autosave_thumb(None), ThumbPolicy::regenerate());
+        assert_eq!(autosave_thumb(Some(0.0)), ThumbPolicy::Skip);
+        assert_eq!(autosave_thumb(Some(THUMB_MIN_AGE_SECS - 0.1)), ThumbPolicy::Skip);
+        assert_eq!(autosave_thumb(Some(THUMB_MIN_AGE_SECS)), ThumbPolicy::regenerate());
+    }
+
+    /// GARANTIZA (#16): el autoguardado regenera la miniatura en el PRIMER guardado de la
+    /// sesión (una pestaña que se cierra sin «‹ Proyectos» ya no deja la miniatura en blanco),
+    /// no en el siguiente (20 s) y sí cuando pasa el minuto.
+    #[test]
+    fn autosave_regenerates_the_thumbnail_first_then_skips_then_after_a_minute() {
+        let mut s = ProjectSessionRes::begin(
+            pid(),
+            true,
+            Fingerprint::of(b"abierto"),
+            EditorDocument::default(),
+            None,
+        );
+        let mut doc = EditorDocument::default();
+        let mut round = |s: &mut ProjectSessionRes,
+                         doc: &mut EditorDocument,
+                         dt: f32,
+                         n: u64,
+                         from: (f64, f64)| {
+            crease(doc, from, (0.9, 0.9));
+            let Some(StoreRequest::Save { thumb, .. }) = s.tick(dt, doc, None) else {
+                panic!("debio guardar (ronda {n})")
+            };
+            s.attach(ReqId(n));
+            assert!(s.on_reply(&envelope(n, Ok(saved(Fingerprint::of(&[n as u8]), s)))));
+            thumb
+        };
+        let first = round(&mut s, &mut doc, AUTOSAVE_PERIOD_SECS, 3, (0.1, 0.1));
+        assert_eq!(first, ThumbPolicy::regenerate(), "el primer autoguardado regenera");
+        let second = round(&mut s, &mut doc, AUTOSAVE_PERIOD_SECS, 4, (0.1, 0.2));
+        assert_eq!(second, ThumbPolicy::Skip, "20 s despues: sin miniatura");
+        let third = round(&mut s, &mut doc, 40.0, 5, (0.1, 0.3));
+        assert_eq!(third, ThumbPolicy::regenerate(), "pasado el minuto: otra vez");
     }
 
     #[test]
