@@ -257,6 +257,7 @@ pub fn editor_panels(
         ui.add_space(6.0);
         ui.separator();
         mutated |= grid_panel(ui, &mut document.0, &mut panels.grid_view);
+        marks_toggle(ui, &mut panels.marks);
 
         // Capas.
         ui.add_space(6.0);
@@ -947,6 +948,15 @@ fn paper_panel(
     (mutated, reset)
 }
 
+/// La casilla «Ver marcas»: oculta los marcadores de fallo del lienzo (vértices que no cumplen
+/// y sitios de un aviso) sin tocar el aviso ni el documento. Es de vista.
+fn marks_toggle(ui: &mut egui::Ui, marks: &mut crate::final_figure_ui::MarksVisibleRes) {
+    ui.checkbox(&mut marks.0, "Ver marcas").on_hover_text(
+        "muestra u oculta en el lienzo los marcadores de fallo (vértices que no cumplen y los \
+         sitios de un aviso)",
+    );
+}
+
 /// Panel de REJILLA (6.4 + 7.1): divisiones con x2/÷2 (como ORIPA), familias
 /// (H/V, diagonales 45°) cuyos cruces son vértices virtuales snapeables, y
 /// mostrar/ocultar (vista). Las divisiones y familias son estado del documento
@@ -1428,5 +1438,55 @@ mod icon_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod marks_toggle_tests {
+    use super::*;
+    use crate::final_figure_ui::MarksVisibleRes;
+
+    fn frame(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        marks: &mut MarksVisibleRes,
+    ) -> egui::Rect {
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    marks_toggle(ui, marks);
+                    rect = ui.min_rect();
+                });
+            });
+        });
+        rect
+    }
+
+    /// GARANTIZA (#20): un clic en «Ver marcas» las apaga y otro las vuelve a encender.
+    #[test]
+    fn clicking_the_checkbox_flips_the_marks() {
+        let ctx = egui::Context::default();
+        let mut marks = MarksVisibleRes::default();
+        assert!(marks.0, "visibles por defecto");
+        let rect = frame(&ctx, egui::RawInput::default(), &mut marks);
+        let at = rect.left_center() + egui::vec2(6.0, 0.0);
+        for round in 0..2 {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Un fotograma por evento: egui decide el clic con el estado del anterior.
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+                frame(
+                    &ctx,
+                    egui::RawInput { events: vec![event], ..Default::default() },
+                    &mut marks,
+                );
+            }
+            assert_eq!(marks.0, round == 1, "tras el clic {}", round + 1);
+        }
     }
 }

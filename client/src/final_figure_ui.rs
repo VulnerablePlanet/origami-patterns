@@ -93,6 +93,26 @@ pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
     }
 }
 
+/// «Ver marcas»: si se pintan los marcadores de fallo del lienzo 2D. Es de VISTA (no viaja con
+/// el proyecto) y nace VISIBLE; se reinicia con la sesión.
+#[derive(Resource)]
+pub struct MarksVisibleRes(pub bool);
+
+impl Default for MarksVisibleRes {
+    fn default() -> Self {
+        MarksVisibleRes(true)
+    }
+}
+
+/// Lo que hay que PINTAR del aviso de la figura: lo de [`marks`] salvo que «Ver marcas» esté
+/// apagado.
+pub fn visible_marks(figure: &FinalFigureRes, visible: bool) -> Option<(Tone, &[FailureItem])> {
+    if !visible {
+        return None;
+    }
+    marks(figure)
+}
+
 fn tone_color(tone: Tone) -> egui::Color32 {
     match tone {
         Tone::Error => egui::Color32::from_rgb(235, 90, 80),
@@ -667,13 +687,14 @@ pub fn draw_figure_failure_2d(
     document: Res<EditorDocumentRes>,
     figure: Res<FinalFigureRes>,
     focus: Res<EditorFocusRes>,
+    visible: Res<MarksVisibleRes>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
     if !mode.0 {
         return;
     }
-    let Some((tone, items)) = marks(&figure) else {
+    let Some((tone, items)) = visible_marks(&figure, visible.0) else {
         return;
     };
     paint_marks(
@@ -1084,5 +1105,22 @@ mod tests {
         assert_eq!(mark_emphasis(&a, Some((0.25, 0.25))), 1.0);
         let dim = mark_emphasis(&b, Some((0.25, 0.25)));
         assert!(dim < 1.0 && dim > 0.0, "los demás se atenúan, no desaparecen: {dim}");
+    }
+
+    /// GARANTIZA (#20): con «Ver marcas» apagado no se pinta NINGUNA marca de fallo, y el estado
+    /// de arranque es VISIBLE.
+    #[test]
+    fn marks_hidden_paints_nothing() {
+        use crate::final_figure::{failure_of_planar, FigureState};
+        use engine::planar::PlanarError;
+        assert!(MarksVisibleRes::default().0, "nace visible");
+        let mut figure = FinalFigureRes::default();
+        figure.state = FigureState::Failed {
+            hash: 7,
+            failure: failure_of_planar(&PlanarError::DanglingCrease { x: 0.25, y: 0.5 }),
+        };
+        figure.current_hash = Some(7);
+        assert_eq!(visible_marks(&figure, true).map(|(_, items)| items.len()), Some(1));
+        assert!(visible_marks(&figure, false).is_none(), "apagadas: nada que pintar");
     }
 }

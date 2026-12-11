@@ -38,6 +38,7 @@ use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
 };
 use crate::final_figure::FinalFigureRes;
+use crate::final_figure_ui::MarksVisibleRes;
 use crate::generators_ui::EditorGeneratorRes;
 use crate::mv_assign_ui::MvAssignRes;
 use crate::project_session::ProjectSessionRes;
@@ -142,6 +143,7 @@ macro_rules! for_each_session_resource {
             EditorStageRes,
             EditorConstraintStateRes,
             EditorGridViewRes,
+            MarksVisibleRes,
             EditorGeneratorRes,
             // Gestos y menús a medias.
             EditorSelectGestureRes,
@@ -358,6 +360,7 @@ pub(crate) mod tests {
             w.resource_mut::<FileStatusRes>().0 = Some("Cargado A".into());
             w.resource_mut::<NewProjectConfirmRes>().0 = true;
             w.resource_mut::<EditorGridViewRes>().show = false;
+            w.resource_mut::<crate::final_figure_ui::MarksVisibleRes>().0 = false;
         }
 
         // Volver NO limpia: quien guarda (L13) aun necesita el documento de A.
@@ -377,6 +380,7 @@ pub(crate) mod tests {
         assert_eq!(w.resource::<FileStatusRes>().0, None, "aviso de A");
         assert!(!w.resource::<NewProjectConfirmRes>().0);
         assert!(w.resource::<EditorGridViewRes>().show, "vuelve al valor de arranque");
+        assert!(w.resource::<crate::final_figure_ui::MarksVisibleRes>().0, "las marcas vuelven");
         assert!(!w.resource::<EditorClipboardRes>().0.is_empty(), "el portapapeles se CONSERVA");
         assert_eq!(w.resource::<AppScreenRes>().screen(), AppScreen::Editor(Some(b)));
     }

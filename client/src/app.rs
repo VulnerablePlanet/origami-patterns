@@ -426,6 +426,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorStageRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
+            .init_resource::<crate::final_figure_ui::MarksVisibleRes>()
             .init_resource::<generators_ui::EditorGeneratorRes>()
             .init_resource::<editor_ui::EditorSelectionRes>()
             .init_resource::<editor_ui::EditorClipboardRes>()

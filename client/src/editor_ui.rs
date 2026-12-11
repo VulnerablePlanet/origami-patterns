@@ -524,6 +524,8 @@ pub struct EditorToolPanels<'w> {
     pub tree: ResMut<'w, EditorTreeRes>,
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
+    /// «Ver marcas».
+    pub marks: ResMut<'w, crate::final_figure_ui::MarksVisibleRes>,
     pub view: ResMut<'w, EditorViewRes>,
     /// «Calcular montes y valles».
     pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
@@ -1411,6 +1413,28 @@ pub fn editor_stage_input(
 /// Color del PAPEL en el lienzo 2D. Es contra esto contra lo que se atenúa un
 /// pliegue, no contra el fondo de la escena: las líneas se pintan SOBRE la hoja.
 const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
+
+/// Cómo pinta el overlay de validación un vértice: radio y color, o `None` si no se pinta.
+///
+/// * Kawasaki es GEOMETRÍA (ángulos): se ve siempre que falle.
+/// * Maekawa / plano-plegabilidad hablan de la ASIGNACIÓN: mientras el patrón parezca no traer
+///   montes y valles (`unassigned`) no hay nada que juzgar y el ámbar sería ruido.
+/// * Con «Ver marcas» apagado (`marks_visible`) se ocultan los vértices que FALLAN; el verde
+///   discreto de «todo bien» no es una marca de fallo.
+fn vertex_marker_style(
+    marker: &editor_validation::VertexMarker,
+    unassigned: bool,
+    marks_visible: bool,
+) -> Option<(f32, Color)> {
+    if !marker.kawasaki_ok {
+        return marks_visible.then_some((MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR));
+    }
+    if !marker.maekawa_ok || !marker.flat_fold_ok {
+        return (marks_visible && !unassigned)
+            .then_some((MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR));
+    }
+    Some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
+}
 
 /// Atenúa un color mezclándolo hacia el PAPEL en vez de bajarle el alfa.
 ///
@@ -2560,6 +2584,10 @@ pub struct EditorOverlay<'w> {
     pub grid_view: Res<'w, EditorGridViewRes>,
     /// La vista: el radio de la cruz del foco sigue al zoom.
     pub view: Res<'w, EditorViewRes>,
+    /// «Montes y valles»: de él sale si el patrón parece sin asignar.
+    pub mv: Res<'w, crate::mv_assign_ui::MvAssignRes>,
+    /// «Ver marcas».
+    pub marks: Res<'w, crate::final_figure_ui::MarksVisibleRes>,
 }
 
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
@@ -2591,7 +2619,7 @@ pub fn draw_editor(
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
-    let EditorOverlay { focus, grid_view, view } = overlay;
+    let EditorOverlay { focus, grid_view, view, mv, marks } = overlay;
     if !mode.0 {
         return;
     }
@@ -2661,13 +2689,11 @@ pub fn draw_editor(
     // El orden se mantiene (Kawasaki primero) porque un vértice con los ángulos
     // desiguales es la noticia más informativa de las dos, no porque sea "más
     // grave". La leyenda del panel lo explica en palabras.
+    // El aviso «parece sin montes y valles» lo calcula `drive_mv_assign` (una vez por cambio).
+    let unassigned = mv.looks_unassigned(document.0.validation_hash()) == Some(true);
     for marker in live.state.markers() {
-        let (radius, color) = if !marker.kawasaki_ok {
-            (MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR)
-        } else if !marker.maekawa_ok || !marker.flat_fold_ok {
-            (MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR)
-        } else {
-            (MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR)
+        let Some((radius, color)) = vertex_marker_style(marker, unassigned, marks.0) else {
+            continue;
         };
         gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
     }
@@ -3438,5 +3464,37 @@ mod focus_cross_tests {
         assert!(focus_radius(start) > MARKER_VIOLATION_RADIUS);
         let c = FOCUS_COLOR.to_srgba();
         assert!(c.blue > 0.9 && c.green > 0.8 && c.red < 0.4, "cian: {c:?}");
+    }
+}
+
+#[cfg(test)]
+mod marker_style_tests {
+    use super::*;
+    use crate::editor_validation::VertexMarker;
+
+    fn marker(kawasaki_ok: bool, maekawa_ok: bool, flat_fold_ok: bool) -> VertexMarker {
+        VertexMarker { position: (0.5, 0.5), kawasaki_ok, maekawa_ok, flat_fold_ok }
+    }
+
+    /// GARANTIZA (#20/#12): un patrón SIN montes y valles no enseña los vértices ámbar de Maekawa
+    /// (no hay asignación que juzgar), pero Kawasaki sigue: es geometría.
+    #[test]
+    fn maekawa_markers_are_hidden_while_the_pattern_looks_unassigned() {
+        let ambar = marker(true, false, true);
+        let rojo = marker(false, false, false);
+        let verde = marker(true, true, true);
+        assert!(vertex_marker_style(&ambar, false, true).is_some(), "asignado: se ve");
+        assert!(vertex_marker_style(&ambar, true, true).is_none(), "sin asignar: oculto");
+        assert!(vertex_marker_style(&rojo, true, true).is_some(), "Kawasaki es geometría");
+        assert!(vertex_marker_style(&verde, true, true).is_some());
+    }
+
+    /// GARANTIZA (#20): «Ver marcas» apagado oculta los vértices que fallan; el verde discreto
+    /// no es un fallo y se queda.
+    #[test]
+    fn hiding_marks_hides_the_failing_vertices_only() {
+        assert!(vertex_marker_style(&marker(false, true, true), false, false).is_none());
+        assert!(vertex_marker_style(&marker(true, false, true), false, false).is_none());
+        assert!(vertex_marker_style(&marker(true, true, true), false, false).is_some());
     }
 }

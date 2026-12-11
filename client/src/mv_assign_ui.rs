@@ -1167,10 +1167,11 @@ pub fn draw_mv_assign_marks_2d(
     document: Res<EditorDocumentRes>,
     mv: Res<MvAssignRes>,
     focus: Res<EditorFocusRes>,
+    visible: Res<crate::final_figure_ui::MarksVisibleRes>,
     time: Res<Time>,
     mut gizmos: Gizmos,
 ) {
-    if !mode.0 {
+    if !mode.0 || !visible.0 {
         return;
     }
     if let Some(items) = mv.marks(document.0.validation_hash()) {
