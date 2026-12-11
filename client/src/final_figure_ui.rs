@@ -113,6 +113,14 @@ enum PanelAction {
     GoAssign,
 }
 
+/// Lo que el panel dice cuando el 3D enseña un modelo que no es el patrón del editor.
+fn foreign_note(kind: crate::build_task::ForeignModel) -> String {
+    format!(
+        "Estás viendo {}, no tu patrón. Para ver el tuyo, vuelve al editor y pulsa Simular en 3D.",
+        kind.label()
+    )
+}
+
 /// Prepara el editor para ASIGNAR: olvida el rechazo y el foco de un intento anterior (si no, el
 /// «Detalle del aviso» y la cruz de otro dibujo se quedan colgados) y la nota vieja de la barra.
 fn go_assign(
@@ -139,6 +147,7 @@ pub fn fold_panel(
     cache: Res<TrackCache>,
     document: Res<EditorDocumentRes>,
     mut mv: ResMut<MvAssignRes>,
+    built: Res<crate::build_task::Built3dRes>,
     mut rejection: ResMut<crate::editor_ui::EditorRejectionRes>,
     mut focus: ResMut<EditorFocusRes>,
     mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
@@ -159,7 +168,18 @@ pub fn fold_panel(
         .default_width(280.0)
         .show(ctx, |ui| {
             ui.set_max_width(300.0);
-            if let Some(n) = notice(&figure.state, &figure.track, figure.current_hash) {
+            // Lo que se ve NO es el patrón del editor: el panel lo dice y no habla de él.
+            let foreign = built.foreign();
+            if let Some(kind) = foreign {
+                ui.label(foreign_note(kind));
+                ui.separator();
+            }
+            let current_notice = if foreign.is_some() {
+                None
+            } else {
+                notice(&figure.state, &figure.track, figure.current_hash)
+            };
+            if let Some(n) = current_notice {
                 let (title, tone) = notice_title(&n);
                 match n {
                     Notice::Computing { progress, phase, stage } => {
@@ -751,6 +771,19 @@ mod tests {
         assert!(focus.0.is_none());
         assert!(figure.focus_on_enter.is_none());
         assert_eq!(feedback.0, BuildFeedback::Idle);
+    }
+
+    /// GARANTIZA (#6): con una forma ajena a la vista el panel dice QUÉ se ve y cómo llegar a
+    /// «tu patrón», sin jerga.
+    #[test]
+    fn the_panel_names_the_foreign_model_and_the_way_to_your_pattern() {
+        use crate::build_task::ForeignModel;
+        for kind in [ForeignModel::Preset, ForeignModel::Candidate, ForeignModel::Generated] {
+            let text = foreign_note(kind);
+            assert!(text.starts_with("Estás viendo "), "{text}");
+            assert!(text.contains(kind.label()), "{text}");
+            assert!(text.contains("Simular en 3D"), "{text}");
+        }
     }
 
     /// GARANTIZA: cada fase del cálculo tiene un nombre llano distinto y no vacío.

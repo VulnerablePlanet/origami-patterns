@@ -1006,7 +1006,7 @@ fn cycle_candidates(
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
-            built.invalidate();
+            built.show_foreign(crate::build_task::ForeignModel::Candidate);
             // La sesión de física vieja pertenece al patrón anterior: si
             // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
             physics.0 = None;
@@ -1084,7 +1084,7 @@ fn select_predefined_shape(
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
-            built.invalidate();
+            built.show_foreign(crate::build_task::ForeignModel::Preset);
             // La sesión de física vieja pertenece al patrón anterior: si
             // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
             physics.0 = None;
@@ -1218,7 +1218,7 @@ fn consume_inference_response(
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
-            built.invalidate();
+            built.show_foreign(crate::build_task::ForeignModel::Generated);
             // La sesión de física vieja pertenece al patrón anterior: si
             // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
             physics.0 = None;
@@ -2537,7 +2537,7 @@ mod afinado_tests {
 #[cfg(test)]
 mod built_invalidation_tests {
     use super::*;
-    use crate::build_task::{BuildRequest, Built3dRes};
+    use crate::build_task::{BuildRequest, Built3dRes, ForeignModel};
     use crate::editor::BuildFeedback;
     use crate::fold_model::MIURA_3X3_JSON;
     use crate::presets::PredefinedShape;
@@ -2649,6 +2649,7 @@ mod built_invalidation_tests {
         press(&mut world, KeyCode::Digit1);
         world.run_system_once(select_predefined_shape).unwrap();
         assert!(!still_reusable(&world));
+        assert_eq!(world.resource::<Built3dRes>().foreign(), Some(ForeignModel::Preset));
     }
 
     /// GARANTIZA: cambiar de candidato (PageUp/PageDown) invalida la copia.
@@ -2658,6 +2659,7 @@ mod built_invalidation_tests {
         press(&mut world, KeyCode::PageDown);
         world.run_system_once(cycle_candidates).unwrap();
         assert!(!still_reusable(&world));
+        assert_eq!(world.resource::<Built3dRes>().foreign(), Some(ForeignModel::Candidate));
     }
 
     /// GARANTIZA: un candidato de IA que llega de `/infer` (tecla G) invalida la
@@ -2672,6 +2674,7 @@ mod built_invalidation_tests {
         world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
         world.run_system_once(consume_inference_response).unwrap();
         assert!(!still_reusable(&world));
+        assert_eq!(world.resource::<Built3dRes>().foreign(), Some(ForeignModel::Generated));
     }
 
     /// GARANTIZA: reiniciar la física (F5) invalida la copia: la sesión nueva

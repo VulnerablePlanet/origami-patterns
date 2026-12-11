@@ -201,7 +201,29 @@ pub struct BuiltFrom {
 /// El origen del 3D que está en memoria (ver [`BuiltFrom`]); `None` = no se
 /// sabe, así que la siguiente construcción se calcula.
 #[derive(Resource, Default, Debug)]
-pub struct Built3dRes(Option<BuiltFrom>);
+pub struct Built3dRes(Option<BuiltFrom>, Option<ForeignModel>);
+
+/// Un modelo 3D que NO sale del documento del editor y está a la vista.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignModel {
+    /// Una forma predefinida (teclas 1 y 2).
+    Preset,
+    /// Un candidato de la lista (RePág/AvPág).
+    Candidate,
+    /// Una forma que generó la IA (tecla G).
+    Generated,
+}
+
+impl ForeignModel {
+    /// Cómo se nombra al modelo en el panel «Plegado» («una forma predefinida»…).
+    pub fn label(self) -> &'static str {
+        match self {
+            ForeignModel::Preset => "una forma predefinida",
+            ForeignModel::Candidate => "un candidato de la lista",
+            ForeignModel::Generated => "una forma generada por la IA",
+        }
+    }
+}
 
 impl Built3dRes {
     /// Anota el 3D que acaba de aplicarse. Un `Rigid` que acabó en física cuenta
@@ -213,6 +235,26 @@ impl Built3dRes {
         feedback: BuildFeedback,
     ) {
         self.0 = Some(BuiltFrom { document, request, feedback });
+        self.1 = None;
+    }
+
+    /// Anota que lo que se ve es un modelo AJENO al documento: la copia se olvida
+    /// (ver [`Built3dRes::invalidate`]) y el panel «Plegado» deja de hablar del
+    /// patrón del editor. [`Built3dRes::record`] lo restablece.
+    pub fn show_foreign(&mut self, kind: ForeignModel) {
+        self.0 = None;
+        self.1 = Some(kind);
+    }
+
+    /// ¿Lo que se ve en 3D es el patrón del editor? (No se sabe → sí: un proyecto que
+    /// se abre directamente en 3D es legítimo.)
+    pub fn shows_document(&self) -> bool {
+        self.1.is_none()
+    }
+
+    /// El modelo ajeno que está a la vista, si lo hay.
+    pub fn foreign(&self) -> Option<ForeignModel> {
+        self.1
     }
 
     /// Olvida el origen: el 3D en memoria ya no describe ningún documento.
@@ -480,6 +522,34 @@ mod tests {
         built.record(doc.clone(), BuildRequest::Physics, BuildFeedback::Idle);
         built.invalidate();
         assert!(built.reusable(&doc, BuildRequest::Physics).is_none());
+    }
+
+    /// GARANTIZA (#6): un modelo AJENO (preset, candidato, VAE) deja de ser «el
+    /// documento»: no se reutiliza y el panel sabe que no describe el patrón.
+    #[test]
+    fn show_foreign_clears_shows_document() {
+        let doc = doc_with_a_crease();
+        let mut built = Built3dRes::default();
+        assert!(built.shows_document(), "sin nada anotado se asume el documento");
+        built.record(doc.clone(), BuildRequest::Rigid, BuildFeedback::Built);
+        built.show_foreign(ForeignModel::Preset);
+        assert!(!built.shows_document());
+        assert_eq!(built.foreign(), Some(ForeignModel::Preset));
+        assert!(built.reusable(&doc, BuildRequest::Rigid).is_none());
+    }
+
+    /// GARANTIZA (#6): construir el documento restablece «lo que se ve es tu patrón»; y un
+    /// rechazo (invalidar) no cambia lo que se ve.
+    #[test]
+    fn record_restores() {
+        let doc = doc_with_a_crease();
+        let mut built = Built3dRes::default();
+        built.show_foreign(ForeignModel::Candidate);
+        built.invalidate();
+        assert!(!built.shows_document(), "invalidar no cambia el modelo que se ve");
+        built.record(doc, BuildRequest::Rigid, BuildFeedback::Built);
+        assert!(built.shows_document());
+        assert_eq!(built.foreign(), None);
     }
 
     /// GARANTIZA: la tarea en vuelo recuerda qué se pidió, para anotarlo al
