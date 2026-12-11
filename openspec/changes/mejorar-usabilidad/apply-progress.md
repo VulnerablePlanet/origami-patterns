@@ -97,3 +97,22 @@ Desviaciones lote D:
 - D.4: en el e2e de `app_screen` el `Time` no se reinicia entre los dos `update` de cada ronda, asi que cada ronda aporta 42 s (de ahi `[2,2,3,3]`).
 
 Cierre lote D: `cargo fmt --all -- --check` OK; `cargo clippy -p client -p formats --profile ci --all-targets -- -D warnings` OK (un `unused_mut` del test de D.4 corregido); `cargo test -p client --profile ci --tests`: lib 1793 ok/11 ignorados, `panic_log` 1 ok, `schedules` 8 ok (sin origami-patterns.exe en ejecucion). `formats` sin cambios netos (la mutacion se revirtio).
+
+## Lote V (verificacion)
+
+V.1: `trunk build --release --locked` OK (wasm `client-24439ac0ee7b1fa5_bg.wasm`, 20:59). Escritorio: `origami-patterns.exe` (F:\cargo-target\origami\ci, 2026-12-10 20:34) ya al dia con el HEAD (cargo: Finished sin recompilar); no estaba en ejecucion.
+
+V.2 (agent-browser headless, `client/dist` servido en :8081; capturas `v2-*.png` en el scratchpad):
+
+| Check | 1024x640 | 1600x900 |
+|---|---|---|
+| #1 canvas llena el viewport (rect 0,0,W,H) | PASS | PASS |
+| #17 un solo aviso de almacenamiento | PASS | PASS |
+| #2 M/V no escriben en el titulo; clic en titulo renombra | PASS | PASS (teclas) |
+| #18 barra superior no se desplaza al pasar Guardado -> Sin guardar | PASS | PASS |
+| #7/#8 panel izquierdo ~228 px, con scroll cuando no cabe | PASS | PASS (cabe entero) |
+| #4 ayuda: tabla con acentos, menciona PDF | PASS | PASS |
+| D.3 «Ver marcas» visible en el panel de rejilla | PASS | PASS |
+| D.2 cruz cian de foco | no verificado | no verificado |
+
+Observacion: al renombrar, el campo de titulo se ensancha y desplaza el resto de la barra (es el modo edicion, no el estado de guardado).
