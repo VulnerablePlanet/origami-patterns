@@ -2512,6 +2512,16 @@ pub fn editor_visibility(
     }
 }
 
+/// Lo que `draw_editor` pinta ENCIMA del papel y que depende del estado de la
+/// vista (foco señalado, rejilla visible). Agrupado en un `SystemParam` porque
+/// `draw_editor` rozaba el TOPE DE 16 parámetros de Bevy y los siguientes
+/// cambios (marcas, asignación) añaden más. Sin cambio de comportamiento.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct EditorOverlay<'w> {
+    pub focus: Res<'w, EditorFocusRes>,
+    pub grid_view: Res<'w, EditorGridViewRes>,
+}
+
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
 /// del CP): contorno del papel, rejilla de snap tenue, trazos guardados con
 /// los colores montaña/valle canónicos, preview snapeado del trazo en curso
@@ -2526,6 +2536,7 @@ pub fn editor_visibility(
 // Sistema de Bevy: ver la nota de `editor_tool_switch`.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_editor(
+    overlay: EditorOverlay,
     mode: Res<EditorModeRes>,
     document: Res<EditorDocumentRes>,
     gesture: Res<EditorGestureRes>,
@@ -2533,15 +2544,14 @@ pub fn draw_editor(
     live: Res<EditorLiveValidationRes>,
     selection: Res<EditorSelectionRes>,
     select_gesture: Res<EditorSelectGestureRes>,
-    focus: Res<EditorFocusRes>,
     tool: Res<EditorToolRes>,
     axiom: Res<EditorAxiomToolRes>,
     tree: Res<EditorTreeRes>,
-    grid_view: Res<EditorGridViewRes>,
     keys: Res<ButtonInput<KeyCode>>,
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
+    let EditorOverlay { focus, grid_view } = overlay;
     if !mode.0 {
         return;
     }
