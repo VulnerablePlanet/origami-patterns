@@ -15,7 +15,7 @@ La prioridad son los patrones complejos de TODAS las familias, medidos sobre un 
 - **Fase 1, entrega pequeña**:
   - (a) El afinado arranca **solo si aporta**: no arranca si la pista va a gobernar (`figure.drives`), ni si su estimación supera el tope (≈1–2 min); en ese caso se muestra un aviso. Si se pausa para siempre, libera su trabajo. Se conserva la ganancia del waterbomb (12,95 % → 0,00 %).
   - (b) El trabajo 3D pesado no congela la UI y se puede cancelar, también en la web.
-  - (c) Los vértices de BORDE entran en el diagnóstico y entre los culpables (`border_assignment_foldable`).
+  - (c) Los defectos de BORDE, abanicos y tiras, entran en el diagnóstico y entre los culpables.
 - **Fase 2, banco de medición** (`#[ignore]`):
   - Corpus: dragón asignado, Hu Tao, GM16, Bookman y los checkerboards que aporte el usuario.
   - Métricas: % de la barra aproximado, estirado p99, fotogramas con traspaso y tiempo.
@@ -37,7 +37,7 @@ La prioridad son los patrones complejos de TODAS las familias, medidos sobre un 
 - `fold-sequence-stages`: umbral de etapas aproximadas y no regresión de la cobertura (26/28).
 
 ### Modificadas
-- `mv-auto-assignment`: en «informe honesto y localizable», los vértices de borde se señalan.
+- `mv-auto-assignment`: en «informe honesto y localizable», los defectos de borde (abanicos y tiras) se señalan.
 
 ## Enfoque
 
@@ -80,6 +80,6 @@ Un commit por tarea y un PR por fase:
 
 - [ ] El afinado no arranca con la pista al mando ni por encima del tope (con aviso); al pausarse para siempre libera su memoria. El waterbomb sigue en 0,00 %.
 - [ ] Con Hu Tao en la web, la UI responde y «Cancelar» funciona durante el cálculo.
-- [ ] El v3 de Hu Tao aparece entre los culpables.
+- [ ] Las 4 tiras de borde rotas de Hu Tao aparecen entre los culpables. (Corregido en design: el v3 pliega; el defecto del borde son las tiras.)
 - [ ] Hay un banco reproducible, con criterios commiteados antes de la primera medición.
 - [ ] Baja el % aproximado y el estirado p99 del corpus, sin regresión en la cobertura 26/28.
