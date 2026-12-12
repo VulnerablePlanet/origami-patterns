@@ -23,6 +23,7 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 
 ## Lote 2: gancho de cancelación y defectos de borde (commits 6-7)
 
+- [ ] 2.0 Medida (`#[ignore]`, sin cambiar comportamiento): repartir los ~236 s de `bar_hinge_solve` en Hu Tao entre proyección de la semilla (Newton: Jacobiano por diferencias, QR, SVD de reserva y número de iteraciones) y SVD del Gram. Si una sola pieza domina y admite un sustituto con el MISMO resultado (rango y núcleo), proponerlo al orquestador antes de seguir con 2.1. Descartado ya, medido con un script aparte: el atajo por `rigid_blocking_vertices` y su propagación dan 0 bloqueantes y 0 pliegues obligados en Hu Tao, GM16, Bookman y los tableros.
 - [ ] 2.1 Commit 6 ROJO `engine/src/bar_hinge.rs`: `bar_hinge_solve_with_keep_going_falso_devuelve_none` (consulta antes de cada SVD, iteración y fotograma Möller). VERDE `_with(keep_going)` en `bar_hinge.rs` y `validate.rs`; las firmas actuales delegan.
 - [ ] 2.2 Commit 7 ROJO `engine/src/border_fold.rs`: `fan_60_30_30_60_mmm_falla`, `fan_45x4_mmm_pliega`, `strip_5_1_3_vv_falla`, `strip_vm_pliega`, `strip_3_3_5_vv_no_se_acusa`. VERDE: `Fan` (grado ≤ 16, `LOCAL_ANGLE_TOLERANCE`) y `Strip`; `lib.rs`. NO conectar en `flat_fold.rs:424` ni `diagnose_flat`.
 - [ ] 2.3 ROJO `#[ignore]`: GM16 y Bookman 0 avisos; Hu Tao 4 tiras y v3 ausente.
