@@ -2911,10 +2911,29 @@ const BAND_PASSES: u32 = 300;
 /// del recorrido. Es lo que convierte el trabajo MEDIDO del recorrido en una
 /// estimación del afinado: ver [`PhysicsSession::refinement_estimate`].
 ///
-/// Arranca en 2, derivado de las tablas de arriba (1.6 en el 4×4, 2.8 en el
-/// 2×2); la calibración `#[ignore]` de `engine/tests` lo contrasta contra el
-/// coste real y se acepta un error de hasta 2×.
-pub const REFINE_STEP_RATIO: f64 = 2.0;
+/// # Calibración (waterbomb 2×2 a 6×6, `ci`, una pasada cada uno)
+///
+/// Arrancó en 2, derivado de las tablas de arriba (1.6 en el 4×4 y 2.8 en el
+/// 2×2). Medido con `editor-core/tests/refinement_calibration_test.rs`, en dos
+/// tandas (el tiempo de pared va con ruido de hasta 2× entre tandas: el
+/// recorrido del 5×5 salió en 0.29 s y en 0.56 s):
+///
+/// | patrón | pasadas | real (s)  | estimado/real con 2 | con 3 (2.ª tanda) |
+/// |--------|---------|-----------|---------------------|-------------------|
+/// | 2×2    | 299     | 17.7-18.2 | 0.19                | 0.29              |
+/// | 3×3    | 79      | 11.5      | 1.15                | 1.72              |
+/// | 4×4    | 299     | 72-74     | 0.32                | 0.47              |
+/// | 5×5    | 79      | 30.8-59.7 | 0.36-0.71           | 2.00              |
+/// | 6×6    | 79      | 44-47     | 1.23-1.30           | 2.05              |
+///
+/// El error no cabe en 2× con NINGUNA constante: el afinado para tras 79
+/// pasadas o llega a las 299, y el estimado cuenta siempre 300, así que lo
+/// medido se reparte en dos grupos. Se elige 2.5: el waterbomb más caro (6×6)
+/// queda en ~75 s, bajo el tope, y Hu Tao y GenericMan16 quedan a cientos de
+/// veces. Subestimar sale barato (el tope de trabajo REAL del cliente corta al
+/// llegar a los 120 s y adopta lo que haya); sobrestimar es lo que hace no
+/// afinar un patrón que lo merecía, por eso no se sube más.
+pub const REFINE_STEP_RATIO: f64 = 2.5;
 
 /// Cada cuántas pasadas se evalúa una candidata —reparada y comprobada— y se mira
 /// si la banda sigue mejorando; cuánto tiene que haber bajado en la ventana para
