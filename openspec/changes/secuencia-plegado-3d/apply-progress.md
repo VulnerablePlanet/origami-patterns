@@ -84,7 +84,7 @@ Pero lo que hay que decir al diseño:
 3. En Hu Tao el rígido no se resuelve (dof=0) y las 236 s se gastan para llegar a un fallo: el coste va con p y no con el resultado. Vale la pena que el diseño valore un atajo previo (p. ej. descartar por `rigid_blocking_vertices`) o, al menos, que el aviso de la cancelación (3.5) salga a los pocos segundos.
 4. El gancho de cancelación (2.1) debe consultar `keep_going` dentro del Newton y de la SVD: una sola SVD de 1432² es una porción grande de los 236 s.
 
-Apply se detiene aquí; no se ha empezado la 1.4.
+Apply se detuvo aquí; el lote siguiente (1.4-1.13) está abajo.
 
 ### Archivos
 
@@ -93,3 +93,85 @@ Apply se detiene aquí; no se ha empezado la 1.4.
 | `figure-protocol/tests/build_cost_bench_test.rs` | creado (`#[ignore]`) |
 | `openspec/changes/secuencia-plegado-3d/apply-progress.md` | creado |
 | `openspec/changes/secuencia-plegado-3d/tasks.md` | 1.1, 1.2, 1.3 marcadas |
+
+
+## Lote 1 (resto): tareas 1.4 a 1.13 — afinar solo si aporta, tope con aviso, calibración y ritmo
+
+Estado: LOTE 1 COMPLETO (1.1-1.13). Rama `feat/secuencia-plegado-3d`. No se ha empezado la 2.0.
+
+### Commits
+
+| # | Commit | Tareas |
+|---|---|---|
+| 2 | `d37fb98` feat(engine): can_refine, estimación, parada y liberación del afinado | 1.4, 1.5 |
+| 3 | `1e94a9f` feat(client): el afinado solo arranca si aporta y cabe en el tope de coste | 1.6-1.9 |
+| 4 | `db6e105` test(engine): calibra REFINE_STEP_RATIO con el waterbomb de 2x2 a 6x6 | 1.10 |
+| 5 | `a236ce9` perf(engine,client): un paso del recorrido es una integración y el ritmo se acota por tiempo | 1.11, 1.12 |
+| 6 | (cierre) fix del test de `physics_test.rs`, tareas marcadas y este informe | 1.13 |
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE | REFACTOR |
+|---|---|---|---|
+| 1.4/1.5 | los 6 tests no compilaban (`can_refine`, `refinement_estimate`, `stop_refinement`, `release_refinement`, `REFINE_STEP_RATIO` inexistentes); no se simuló ROJO por aserción | 15/15 en `physics::tests` | `begin_refinement` y `can_refine` comparten `refinement_plan` (una sola comprobación); `refinement_test.rs` 6/6 (0,00 % del waterbomb conservado); test nuevo en `editor-core/tests/refinement_test.rs` para el caso positivo de `can_refine` |
+| 1.6/1.7 | stubs que devolvían `Wait`: 3 de 4 tests fallaron por la aserción correcta (`pista completa: Wait != Never`, `sin ancla: Wait != SkipSilently`, `Hu Tao: Wait != SkipCost`) | 4/4 | Mutación: cambiar el `else Gate::Wait` final por `Allowed` hace fallar `la_puerta_sigue_la_tabla_de_d1` («reposo»); restaurado |
+| 1.8 | ROJO por compilación (`refinement_tried` ya no existía tras añadir `refine_decision`); luego un test falló por mi propio orden (el trabajo de Hu Tao se fijaba tras decidir) y se corrigió el TEST | 5/5 en `app::refinement_gate_tests` | `sync_physics_mesh` a 7 parámetros (`EditorModeRes`, `Built3dRes`) |
+| 1.9 | NO se observó ROJO por separado (test e implementación en la misma edición) | 1/1 + 14 de `final_figure_ui` | `fold_panel` a 15 parámetros |
+| 1.10 | `#[ignore]`; primera tanda con la constante 2 falló (2×2: 0,19) y dio la tabla de abajo | tercera tanda con 2,5: pasa | doc de la constante con la tabla |
+| 1.11 | `un_paso_no_completa_una_muestra` falló por la aserción correcta («tras 1 paso(s) la muestra sigue a medias», 2 != 1); `recorrido_por_step_igual_precompute_trajectory` falló en el recuento de pasos (6 != 48) pero las imágenes ya eran iguales: es red de seguridad, no ROJO | 17/17 `physics::` | `build_next_sample` → `build_next_step` |
+| 1.12 | NO se observó ROJO por aserción (el test usa `MAX_DEFERRABLE_STEPS`, inexistente: ROJO por compilación) | 11/11 `physics_pacing` | docs del módulo actualizados |
+
+### Calibración de `REFINE_STEP_RATIO` (waterbomb, `ci`, una pasada por patrón)
+
+Constante final: **2,5** (diseño: 2). El error ≤ 2× en los dos sentidos NO es alcanzable con ninguna constante: el afinado para tras 79 pasadas o llega a 299 y la estimación cuenta 300. Con la constante 2 (tanda 1): estimado/real 0,19; 1,15; 0,32; 0,36; 1,23. Tanda final (2,5):
+
+| patrón | recorrido (s) | estimado (s) | real (s) | pasadas | estimado/real |
+|---|---:|---:|---:|---:|---:|
+| 2×2 | 0,048 | 4,4 | 18,2 | 299 | 0,24 |
+| 3×3 | 0,168 | 15,5 | 11,1 | 79 | 1,39 |
+| 4×4 | 0,301 | 27,8 | 73,4 | 299 | 0,38 |
+| 5×5 | 0,547 | 50,5 | 30,3 | 79 | 1,66 |
+| 6×6 | 0,785 | 72,3 | 43,4 | 79 | 1,67 |
+
+Ninguno sobrestima más de 2×; el peor subestima 4,2× (la red de seguridad del cliente cubre ese lado). El tiempo de pared va con ruido de hasta 2× entre tandas (recorrido del 5×5: 0,29 s y 0,55 s). Con esta constante y los trabajos medidos: Hu Tao (12,7 s) estima ~1 560 s, GenericMan16 (7,8 s) ~960 s, Bookman (4,2 s) ~520 s: los tres SkipCost; el waterbomb 4×4 Start. Test del policy `hu_tao_no_arranca_y_un_recorrido_barato_si` con esas magnitudes.
+
+### Coste de UN paso (bench `build_cost_bench_test`, `ORIGAMI_BENCH_ONLY_STEPS=1`)
+
+| Patrón | creases | antes (un paso = una muestra) | ahora (un paso = una integración) | n pasos |
+|---|---:|---:|---:|---:|
+| Hu Tao | 1 481 | 111,5 ms | media 11,8; mediana 13,0; p95 14,3; máx 20,1 | 960 (120 × 8) |
+| GenericMan16 | 650 | 67,7 ms | media 6,2; mediana 5,3; p95 8,4; máx 12,8 | 960 |
+| Bookman | 482 | 37,4 ms | media 2,9; mediana 2,9; p95 3,2; máx 4,5 | 960 |
+
+960 = 120 muestras × 8 integraciones: el paso es una integración. El recorrido entero de Hu Tao baja de 12,7 a 11,3 s (mismo trabajo). **Hu Tao sigue en el umbral:** un paso de ~12-14 ms con un presupuesto de 12 ms (se da al menos uno por fotograma). No se rediseñó; decide si el recorrido va al worker.
+
+### Cierre (1.13)
+
+- `cargo fmt --all -- --check`: limpio. `cargo clippy -p engine -p client -p editor-core -p figure-protocol --profile ci --all-targets -- -D warnings`: limpio.
+- Tests (`--profile ci`, `--no-fail-fast`): engine + editor-core + figure-protocol 990 pasan, 0 fallan, 44 ignorados; client `--lib` 1 810 pasan, 11 ignorados; `--test schedules --test panic_log` 9 pasan. `cargo check --target wasm32-unknown-unknown` para `client` y `figure-worker`: bien.
+- `refinement_test.rs`: 6/6, waterbomb 2×2 y 3×3 a 0,00 % de extremo.
+
+### Desviaciones
+
+1. **Test existente cambiado** (`engine/tests/physics_test.rs::the_trajectory_finishes_itself_through_the_viewers_own_loop`): reproducía el bucle del visor con 8 pasos por frame y esperaba ≤ 20 frames; con un paso = una integración son 120 frames. Pasa a 64 pasos por frame (el nuevo tope del trabajo aplazable), mismos ~15 frames. Cambia porque la especificación cambia el ritmo.
+2. **Test existente cambiado** (`client/src/physics_pacing.rs::at_least_one_step_and_never_more_than_eight`): exigía 8 como tope también con trabajo aplazable; ahora 8 al animar y 64 aplazable (renombrado `..._the_cap`).
+3. **Error ≤ 2× no cumplido** en 1.10 (ver calibración): se exige ≤ 2× por exceso y ≤ 5× por defecto, y los waterbomb bajo el tope.
+4. `gate(figure, shows_document)` recibe `&FinalFigureRes` y `decide(gate, can_refine, estimate)` recibe cierres perezosos (con la puerta cerrada no se paga `can_refine`, que reconstruye el estado plegado). `PhysicsView` sustituye `refinement_tried` por `refine_decision` y añade `build_work`, `refine_work`, `refine_pass_seen`, `fingerprint`.
+5. Red de seguridad: se mira al CAMBIAR de pasada (`status.pass`), como pide el diseño; el tiempo de trabajo del afinado se mide por fotograma.
+6. `can_refine` devuelve `false` con el recorrido a medias, y `refinement_estimate` da `None` (el diseño no lo decía).
+7. El banco de Hu Tao admite `ORIGAMI_BENCH_ONLY_STEPS=1` (salta resolución y validación; pista `SolveFailed`).
+8. La tarea 1.5 decía `REFINE_STEP_RATIO`=2; queda en 2,5.
+
+### Archivos (este lote)
+
+| Archivo | Acción |
+|---|---|
+| `engine/src/physics.rs` | `can_refine`, `refinement_plan`, `refinement_estimate`, `stop_refinement`, `release_refinement`, `REFINE_STEP_RATIO`; `build_next_step` (paso = integración); tests |
+| `engine/tests/physics_test.rs` | un test ajustado a 64 pasos por frame |
+| `editor-core/tests/refinement_test.rs` | test de `can_refine` con waterbomb |
+| `editor-core/tests/refinement_calibration_test.rs` | creado (`#[ignore]`) |
+| `client/src/refinement_policy.rs`, `lib.rs` | creado |
+| `client/src/app.rs` | `PhysicsView`, `sync_physics_mesh` (7 parámetros), tests |
+| `client/src/final_figure_ui.rs` | aviso de coste |
+| `client/src/physics_pacing.rs` | 64 pasos aplazables |
+| `figure-protocol/tests/build_cost_bench_test.rs` | mide cada paso |
