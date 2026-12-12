@@ -2037,45 +2037,15 @@ impl PhysicsSession {
     ///    da un 27.9 %— eso no es un anclaje sino un papel roto, y anclar ahí
     ///    sería perseguir una forma imposible.
     pub fn begin_refinement(&mut self, cp: &CreasePattern) -> bool {
-        if self.refining.is_some() || self.building.is_some() {
+        if self.refining.is_some() {
             return false;
         }
-        let Some(actual) = self.fold_distortion() else {
+        let Some((plegado, baseline)) = self.refinement_plan(cp) else {
             return false;
         };
-        if actual <= DISTORTION_WARNING {
-            return false; // ya es bueno: no se toca lo que funciona
-        }
         let Some(t) = self.trajectory.as_ref() else {
             return false;
         };
-        if t.frames.len() < 3 {
-            return false; // sin imágenes intermedias no hay banda que relajar
-        }
-        // El anclaje plegado, y la comprobación de que lo es.
-        let objetivo: Vec<f64> = cp
-            .creases
-            .iter()
-            .map(|c| match c.assignment {
-                crate::cp::CreaseAssignment::Mountain => -std::f64::consts::PI,
-                crate::cp::CreaseAssignment::Valley => std::f64::consts::PI,
-                _ => 0.0,
-            })
-            .collect();
-        let plegado = crate::bar_hinge::reconstruct_positions(cp, &objetivo);
-        if plegado.len() != self.state.positions.len()
-            || max_bar_strain(&plegado, &self.state.bars) > ANCHOR_TOLERANCE
-        {
-            return false;
-        }
-        // La referencia a batir es el PICO del recorrido entero, no su extremo.
-        // `fold_distortion` mide el extremo —que es el número que ve el usuario—
-        // y sirve para decidir SI merece la pena refinar, pero compararlo contra
-        // el máximo de la banda sería comparar dos cosas distintas: la banda
-        // saldría siempre perdiendo y se descartaría siempre. (Pasó: el
-        // waterbomb 2×2 refinaba entero y se tiraba, 3.80 % -> 3.80 %.)
-        let baseline =
-            t.frames.iter().map(|p| max_bar_strain(p, &self.state.bars)).fold(0.0_f64, f64::max);
         // Banda inicial = el recorrido que ya hay, con el último cambiado por el
         // anclaje. Y el arranque importa MÁS que el método: partiendo de una
         // interpolación lineal entre plano y plegado la cuerda se queda en un
@@ -2097,6 +2067,103 @@ impl PhysicsSession {
             original: t.frames.clone(),
         });
         true
+    }
+
+    /// ¿Hay algo que ganar y un ancla válida? Es la negativa de
+    /// [`Self::begin_refinement`] SIN arrancar nada ni tocar la sesión: la
+    /// misma comprobación, para que quien decide si merece la pena pagar el
+    /// afinado no tenga que arrancarlo para enterarse.
+    ///
+    /// No mira si ya hay un afinado en marcha: eso es estado, esto es una
+    /// propiedad del recorrido. Con el recorrido a medias, `false`.
+    pub fn can_refine(&self, cp: &CreasePattern) -> bool {
+        self.refinement_plan(cp).is_some()
+    }
+
+    /// El ancla plegado y el pico a batir, si el afinado tiene sentido. Es la
+    /// parte compartida de [`Self::can_refine`] y [`Self::begin_refinement`].
+    fn refinement_plan(&self, cp: &CreasePattern) -> Option<(Vec<Point3<f64>>, f64)> {
+        if self.building.is_some() {
+            return None;
+        }
+        let actual = self.fold_distortion()?;
+        if actual <= DISTORTION_WARNING {
+            return None; // ya es bueno: no se toca lo que funciona
+        }
+        let t = self.trajectory.as_ref()?;
+        if t.frames.len() < 3 {
+            return None; // sin imágenes intermedias no hay banda que relajar
+        }
+        // El anclaje plegado, y la comprobación de que lo es.
+        let objetivo: Vec<f64> = cp
+            .creases
+            .iter()
+            .map(|c| match c.assignment {
+                crate::cp::CreaseAssignment::Mountain => -std::f64::consts::PI,
+                crate::cp::CreaseAssignment::Valley => std::f64::consts::PI,
+                _ => 0.0,
+            })
+            .collect();
+        let plegado = crate::bar_hinge::reconstruct_positions(cp, &objetivo);
+        if plegado.len() != self.state.positions.len()
+            || max_bar_strain(&plegado, &self.state.bars) > ANCHOR_TOLERANCE
+        {
+            return None;
+        }
+        // La referencia a batir es el PICO del recorrido entero, no su extremo.
+        // `fold_distortion` mide el extremo —que es el número que ve el usuario—
+        // y sirve para decidir SI merece la pena refinar, pero compararlo contra
+        // el máximo de la banda sería comparar dos cosas distintas: la banda
+        // saldría siempre perdiendo y se descartaría siempre. (Pasó: el
+        // waterbomb 2×2 refinaba entero y se tiraba, 3.80 % -> 3.80 %.)
+        let baseline =
+            t.frames.iter().map(|p| max_bar_strain(p, &self.state.bars)).fold(0.0_f64, f64::max);
+        Some((plegado, baseline))
+    }
+
+    /// Cota superior de lo que costaría afinar, a partir del TRABAJO que costó
+    /// calcular el recorrido (`build_work`, que mide quien llama: aquí no se lee
+    /// ningún reloj, y así el motor sigue compilando en wasm).
+    ///
+    /// `BAND_PASSES × (fotogramas − 2)` visitas, cada una [`REFINE_STEP_RATIO`]
+    /// veces más cara que una integración del recorrido, que cuesta
+    /// `build_work / (fotogramas × integraciones por fotograma)`. Es una COTA:
+    /// el afinado casi siempre para por estancamiento antes de las 300 pasadas.
+    /// El sesgo es a propósito: antes no afinar que prometer un final que no
+    /// llega.
+    ///
+    /// `None` si no hay recorrido entero que escalar.
+    pub fn refinement_estimate(
+        &self,
+        build_work: std::time::Duration,
+    ) -> Option<std::time::Duration> {
+        if self.building.is_some() {
+            return None;
+        }
+        let t = self.trajectory.as_ref()?;
+        let fotogramas = t.frames.len();
+        if fotogramas < 3 {
+            return None;
+        }
+        let integraciones = fotogramas as f64 * f64::from(self.relax_per_advance.max(1));
+        let visitas = f64::from(BAND_PASSES) * (fotogramas - 2) as f64;
+        Some(build_work.mul_f64(visitas * REFINE_STEP_RATIO / integraciones))
+    }
+
+    /// Para el afinado AHORA: adopta la mejor candidata limpia si la hay y suelta
+    /// el resto. Sin afinado en marcha no hace nada. Es la red de seguridad de
+    /// quien acota el coste real: lo ya calculado no se tira si ya valía.
+    pub fn stop_refinement(&mut self) {
+        if let Some(r) = self.refining.take() {
+            self.finish_refinement(r);
+        }
+    }
+
+    /// Suelta el afinado SIN adoptar nada ni dejar desenlace: soltar no es
+    /// terminar. Lo que se quiere cuando el trabajo ya no tiene consumidor (se
+    /// cambió el documento, se descartó el modelo).
+    pub fn release_refinement(&mut self) {
+        self.refining = None;
     }
 
     /// ¿Hay un refinado en marcha?
@@ -2840,6 +2907,15 @@ const BAND_SWEEPS: usize = 20;
 /// Ver [`BAND_SWEEPS`].
 const BAND_PASSES: u32 = 300;
 
+/// Cuántas veces cuesta más visitar una imagen del afinado que una integración
+/// del recorrido. Es lo que convierte el trabajo MEDIDO del recorrido en una
+/// estimación del afinado: ver [`PhysicsSession::refinement_estimate`].
+///
+/// Arranca en 2, derivado de las tablas de arriba (1.6 en el 4×4, 2.8 en el
+/// 2×2); la calibración `#[ignore]` de `engine/tests` lo contrasta contra el
+/// coste real y se acepta un error de hasta 2×.
+pub const REFINE_STEP_RATIO: f64 = 2.0;
+
 /// Cada cuántas pasadas se evalúa una candidata —reparada y comprobada— y se mira
 /// si la banda sigue mejorando; cuánto tiene que haber bajado en la ventana para
 /// que cuente; y cuántas ventanas flojas seguidas se aguantan antes de parar.
@@ -3361,6 +3437,148 @@ mod tests {
         assert_eq!(st.best, 0.08);
         assert_eq!(st.stalled_windows, 1);
         assert_eq!(st.max_stalled_windows, BAND_STALL_WINDOWS);
+    }
+
+    /// Sesión sobre `non_rigid` con el recorrido ENTERO (pocas muestras: el
+    /// afinado no depende de cuántas). Su ancla plegado no cierra (27.9 %), que
+    /// es justo lo que hace falta para probar la negativa de `can_refine`.
+    fn sesion_non_rigid(muestras: usize) -> (CreasePattern, PhysicsSession) {
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/non_rigid.json")).unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        s.precompute_trajectory(muestras);
+        (cp, s)
+    }
+
+    /// Un afinado «a mano» sobre las imágenes dadas, para probar cómo se PARA sin
+    /// pagar horas de relajación.
+    fn afinado_a_mano(band: Vec<Vec<Point3<f64>>>, la_mejor: Vec<Vec<Point3<f64>>>) -> BandRefine {
+        BandRefine {
+            original: band.clone(),
+            band,
+            bending: Vec::new(),
+            pass: 3,
+            next: 1,
+            baseline: 10.0,
+            mejor: 10.0,
+            la_mejor,
+            al_abrir_ventana: 10.0,
+            stalled: 0,
+        }
+    }
+
+    /// GARANTIZA que `can_refine` repite la negativa de ancla de
+    /// `begin_refinement` SIN tocar la sesión: con un patrón cuyo estado plegado
+    /// no cierra, dice que no y no deja nada en marcha.
+    ///
+    /// El caso es significativo porque el recorrido SÍ está deformado por encima
+    /// del aviso: lo que lo para es el ancla, no que «ya sea bueno».
+    #[test]
+    fn can_refine_false_sin_ancla() {
+        let (cp, mut s) = sesion_non_rigid(4);
+        let d = s.fold_distortion().expect("hay recorrido");
+        assert!(d > DISTORTION_WARNING, "debe haber algo que ganar: {d}");
+        assert!(!s.can_refine(&cp), "sin ancla válida no se puede afinar");
+        assert!(!s.is_refining(), "preguntar no arranca nada");
+        assert!(!s.begin_refinement(&cp), "y `begin_refinement` opina igual");
+    }
+
+    /// GARANTIZA la estimación: es LINEAL en el trabajo medido del recorrido y
+    /// sale de las constantes del afinado (`300 × (fotogramas − 2) × coste por
+    /// integración × REFINE_STEP_RATIO`), sin leer ningún reloj.
+    #[test]
+    fn refinement_estimate_escala_lineal() {
+        let (_cp, s) = sesion_non_rigid(4);
+        let un_segundo = std::time::Duration::from_secs(1);
+        let e1 = s.refinement_estimate(un_segundo).expect("hay recorrido");
+        let e2 = s.refinement_estimate(un_segundo * 2).expect("hay recorrido");
+        assert!(
+            (e2.as_secs_f64() - 2.0 * e1.as_secs_f64()).abs() < 1e-9,
+            "doble de trabajo, doble de estimación: {e1:?} vs {e2:?}"
+        );
+        // Y la cuenta es la que dice el diseño: 5 fotogramas, 8 integraciones
+        // por fotograma.
+        let fotogramas = 5.0;
+        let integraciones = fotogramas * f64::from(s.relax_per_advance.max(1));
+        let esperado =
+            f64::from(BAND_PASSES) * (fotogramas - 2.0) * REFINE_STEP_RATIO / integraciones;
+        assert!(
+            (e1.as_secs_f64() - esperado).abs() < 1e-9,
+            "estimación {e1:?}, esperada {esperado} s"
+        );
+        assert_eq!(
+            s.refinement_estimate(std::time::Duration::ZERO),
+            Some(std::time::Duration::ZERO)
+        );
+    }
+
+    /// GARANTIZA que sin recorrido —o con uno a medias— no hay nada que escalar.
+    #[test]
+    fn refinement_estimate_none_sin_recorrido() {
+        let (_cp, mut s) = sesion_non_rigid(4);
+        let t = std::time::Duration::from_secs(1);
+        assert!(s.refinement_estimate(t).is_some(), "control: con recorrido sí");
+        s.begin_trajectory(4); // vuelve a estar a medias
+        assert!(s.is_building_trajectory());
+        assert_eq!(s.refinement_estimate(t), None, "a medias no vale");
+        s.trajectory = None;
+        s.building = None;
+        assert_eq!(s.refinement_estimate(t), None, "sin recorrido tampoco");
+    }
+
+    /// GARANTIZA que parar con una candidata LIMPIA la adopta: el recorrido pasa
+    /// a ser esa banda, el desenlace lo cuenta y no queda nada en marcha.
+    #[test]
+    fn stop_refinement_adopta_candidata() {
+        let (_cp, mut s) = sesion_non_rigid(4);
+        let plano = s.trajectory.as_ref().unwrap().frames[0].clone();
+        let candidata = vec![plano.clone(); 6];
+        s.refining = Some(afinado_a_mano(s.trajectory.as_ref().unwrap().frames.clone(), candidata));
+        assert!(s.is_refining());
+        s.stop_refinement();
+        assert!(!s.is_refining(), "parar suelta el trabajo");
+        assert!(
+            matches!(s.last_refinement(), Some(RefinementOutcome::Adopted { .. })),
+            "con candidata limpia se adopta: {:?}",
+            s.last_refinement()
+        );
+        assert_eq!(s.trajectory.as_ref().unwrap().frames.len(), 6, "el recorrido es la candidata");
+    }
+
+    /// GARANTIZA que parar SIN candidata deja el recorrido exactamente como
+    /// estaba y lo dice: no se calculó nada que adoptar.
+    #[test]
+    fn stop_refinement_sin_candidata_deja_recorrido() {
+        let (_cp, mut s) = sesion_non_rigid(4);
+        let antes = s.trajectory.as_ref().unwrap().frames.clone();
+        s.refining = Some(afinado_a_mano(antes.clone(), Vec::new()));
+        s.stop_refinement();
+        assert!(!s.is_refining());
+        assert!(matches!(s.last_refinement(), Some(RefinementOutcome::NoCleanBand { .. })));
+        assert_eq!(s.trajectory.as_ref().unwrap().frames, antes, "el recorrido no se toca");
+        // Y parar sin afinado en marcha no hace nada.
+        let desenlace = s.last_refinement();
+        s.stop_refinement();
+        assert_eq!(s.last_refinement(), desenlace);
+    }
+
+    /// GARANTIZA que `release_refinement` suelta el trabajo SIN adoptar nada y
+    /// sin dejar desenlace: soltar no es terminar.
+    #[test]
+    fn release_refinement_libera() {
+        let (_cp, mut s) = sesion_non_rigid(4);
+        let antes = s.trajectory.as_ref().unwrap().frames.clone();
+        let plano = antes[0].clone();
+        s.refining = Some(afinado_a_mano(antes.clone(), vec![plano; 6]));
+        s.release_refinement();
+        assert!(!s.is_refining());
+        assert_eq!(s.last_refinement(), None, "soltar no deja desenlace");
+        assert_eq!(s.trajectory.as_ref().unwrap().frames, antes, "ni adopta la candidata");
     }
 
     /// El segundo triángulo ATRAVIESA al primero: sus vértices caen a ambos

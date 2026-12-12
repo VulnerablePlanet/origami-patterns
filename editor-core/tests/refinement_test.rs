@@ -256,3 +256,21 @@ fn el_recorrido_refinado_no_se_atraviesa() {
         }
     }
 }
+
+/// GARANTIZA que `can_refine` es la misma comprobación que `begin_refinement`
+/// pero sin arrancar nada: en un waterbomb deformado dice que sí y no deja un
+/// afinado en marcha; con un patrón cuyo ancla no cierra dice que no.
+#[test]
+fn can_refine_coincide_con_begin_refinement_sin_arrancar() {
+    let cp = cp_de(generators::waterbomb(2, 0.3));
+    let mut s = sesion(&cp);
+    assert!(s.can_refine(&cp), "el waterbomb 2×2 deformado tiene algo que ganar");
+    assert!(!s.is_refining(), "preguntar no arranca el afinado");
+    assert!(s.begin_refinement(&cp), "y arrancar confirma lo que se preguntó");
+    s.release_refinement();
+    assert!(!s.is_refining(), "soltar deja la sesión sin afinado");
+
+    let roto = engine::cp::CreasePattern::from_json_str(NON_RIGID).unwrap();
+    let s = sesion(&roto);
+    assert!(!s.can_refine(&roto), "sin ancla válida, no");
+}
