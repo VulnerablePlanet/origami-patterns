@@ -1600,6 +1600,9 @@ struct TrajectoryBuild {
     next: usize,
     /// El papel del CONSTRUCTOR, que va por delante del que se muestra.
     work: PhysicsState,
+    /// Integraciones ya dadas de la muestra `next` (de `0` a `relax_per_advance`).
+    /// Un paso es UNA integración; la muestra se cierra con la última.
+    done: u32,
 }
 
 /// El RECORRIDO del plegado: la forma del papel en cada punto del camino de
@@ -1879,7 +1882,8 @@ impl PhysicsSession {
         }
         let mut frames = Vec::with_capacity(samples + 1);
         frames.push(self.state.positions.clone());
-        self.building = Some(TrajectoryBuild { samples, next: 1, work: self.state.clone() });
+        self.building =
+            Some(TrajectoryBuild { samples, next: 1, work: self.state.clone(), done: 0 });
         self.trajectory = Some(FoldTrajectory { frames, samples });
         self.fold_rate = rate;
         self.fold_progress = progress;
@@ -1895,7 +1899,7 @@ impl PhysicsSession {
     pub fn precompute_trajectory(&mut self, samples: usize) {
         self.begin_trajectory(samples);
         while self.building.is_some() {
-            self.build_next_sample();
+            self.build_next_step();
         }
     }
 
@@ -1911,25 +1915,34 @@ impl PhysicsSession {
         self.building.is_some()
     }
 
-    /// Calcula UNA muestra más del recorrido. Sin nada pendiente, no hace nada.
+    /// Da UNA integración más del recorrido; la muestra se cierra con la última
+    /// de sus `relax_per_advance`. Sin nada pendiente, no hace nada.
+    ///
+    /// Un paso es una integración y no una muestra entera porque lo que acota el
+    /// fotograma es el paso: medido con Hu Tao, una muestra son 111 ms y una
+    /// integración la octava parte. El resultado es el MISMO: las integraciones
+    /// se dan en el mismo orden con el mismo objetivo, solo cambia dónde se
+    /// puede parar entre una y otra.
     ///
     /// El papel que se muestra no es el que el constructor está moviendo: el
     /// estado de trabajo va por dentro ([`TrajectoryBuild::work`]) y se
     /// intercambia. Sin eso, mientras se calcula el recorrido el usuario vería
     /// el papel salir corriendo por su cuenta hacia el final del plegado — que
     /// es, literalmente, el fallo que todo esto viene a arreglar.
-    fn build_next_sample(&mut self) {
+    fn build_next_step(&mut self) {
         let Some(mut b) = self.building.take() else {
             return;
         };
         let (k, n) = (b.next, b.samples);
-        b.next += 1;
         std::mem::swap(&mut self.state, &mut b.work);
-        for _ in 0..self.relax_per_advance.max(1) {
-            self.integrate_once(k as f64 / n as f64);
-        }
-        if let Some(t) = self.trajectory.as_mut() {
-            t.frames.push(self.state.positions.clone());
+        self.integrate_once(k as f64 / n as f64);
+        b.done += 1;
+        if b.done >= self.relax_per_advance.max(1) {
+            if let Some(t) = self.trajectory.as_mut() {
+                t.frames.push(self.state.positions.clone());
+            }
+            b.done = 0;
+            b.next += 1;
         }
         std::mem::swap(&mut self.state, &mut b.work);
         if b.next <= n {
@@ -1950,12 +1963,13 @@ impl PhysicsSession {
     /// abriendo y cerrando—; pararse en «plegado» deja al espectador con una
     /// foto y obliga a rebobinar a mano para volver a verlo.
     pub fn step(&mut self) -> StepOutcome {
-        // Lo primero, terminar de calcular el recorrido si falta: una muestra
-        // por paso. El visor da varios pasos por frame, así que el recorrido se
-        // completa en un puñado de frames y el mando funciona desde el primero,
-        // sobre el trozo que haya. Ver [`Self::begin_trajectory`].
+        // Lo primero, terminar de calcular el recorrido si falta: una
+        // integración por paso. El visor da todos los que caben en su
+        // presupuesto por frame, así que el recorrido se completa en unos frames
+        // y el mando funciona desde el primero, sobre el trozo que haya. Ver
+        // [`Self::begin_trajectory`].
         if self.building.is_some() {
-            self.build_next_sample();
+            self.build_next_step();
             return StepOutcome::Full;
         }
         if self.fold_rate > 0.0 {
@@ -3489,6 +3503,67 @@ mod tests {
             al_abrir_ventana: 10.0,
             stalled: 0,
         }
+    }
+
+    /// GARANTIZA que construir el recorrido paso a paso (`step`) da EXACTAMENTE
+    /// las mismas imágenes que `precompute_trajectory`: partir la muestra en
+    /// integraciones cambia el ritmo, no el resultado. Es la red de seguridad de
+    /// trocear: el recorrido certificado por los tests de física es este.
+    #[test]
+    fn recorrido_por_step_igual_precompute_trajectory() {
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/non_rigid.json")).unwrap();
+        let nueva = || {
+            PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default())
+                .unwrap()
+        };
+        let mut de_golpe = nueva();
+        de_golpe.precompute_trajectory(6);
+        let mut a_pasos = nueva();
+        a_pasos.begin_trajectory(6);
+        let mut pasos = 0;
+        while a_pasos.is_building_trajectory() {
+            a_pasos.step();
+            pasos += 1;
+            assert!(pasos < 10_000, "el recorrido no termina");
+        }
+        assert_eq!(
+            a_pasos.trajectory.as_ref().unwrap().frames,
+            de_golpe.trajectory.as_ref().unwrap().frames,
+            "las mismas imágenes, bit a bit"
+        );
+        // Y el coste en pasos es el de las integraciones: una por paso.
+        let por_muestra = a_pasos.relax_per_advance.max(1) as usize;
+        assert_eq!(pasos, 6 * por_muestra, "6 muestras × {por_muestra} integraciones");
+    }
+
+    /// GARANTIZA que UN paso es UNA integración y no una muestra entera: la
+    /// muestra se completa al octavo paso, no al primero. Con Hu Tao (111 ms por
+    /// muestra) esto es lo que acerca el paso a los 12 ms de un fotograma.
+    #[test]
+    fn un_paso_no_completa_una_muestra() {
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/non_rigid.json")).unwrap();
+        let mut s = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        s.begin_trajectory(6);
+        let por_muestra = s.relax_per_advance.max(1) as usize;
+        assert!(
+            por_muestra > 1,
+            "el test solo significa algo si la muestra son varias integraciones"
+        );
+        let imagenes = |s: &PhysicsSession| s.trajectory.as_ref().unwrap().frames.len();
+        let inicial = imagenes(&s);
+        for k in 1..por_muestra {
+            s.step();
+            assert_eq!(imagenes(&s), inicial, "tras {k} paso(s) la muestra sigue a medias");
+        }
+        s.step();
+        assert_eq!(imagenes(&s), inicial + 1, "al paso {por_muestra} se completa la muestra");
     }
 
     /// GARANTIZA que `can_refine` repite la negativa de ancla de

@@ -3,17 +3,18 @@
 //! # El problema
 //!
 //! El visor da varios pasos de física por fotograma (ver
-//! `app::PHYSICS_STEPS_PER_FRAME`), y mientras se construye el recorrido cada
-//! paso calcula una MUESTRA entera. Con los patrones de juguete eso es un
-//! milisegundo; con uno de la comunidad (el `dragon_drop` de Lang, 886 creases)
-//! está medido en 60 ms por muestra en release. Ocho por fotograma son medio
-//! segundo por fotograma, sin un solo aviso en pantalla: la vista parecía colgada.
+//! `app::PHYSICS_STEPS_PER_FRAME`). Antes, mientras se construía el recorrido cada
+//! paso calculaba una MUESTRA entera: con los patrones de juguete, un milisegundo;
+//! con uno de la comunidad (el `dragon_drop` de Lang, 886 creases) 60 ms, y Hu Tao
+//! 111 ms. Ocho por fotograma eran medio segundo (casi un segundo), sin un solo
+//! aviso en pantalla: la vista parecía colgada. Ahora un paso es UNA integración
+//! (la octava parte de una muestra), pero el presupuesto sigue siendo el que acota.
 //!
 //! # La solución
 //!
 //! - Un PRESUPUESTO de tiempo por fotograma para el trabajo aplazable (construir
 //!   y afinar el recorrido): se da al menos un paso, y se para al pasarse. Un
-//!   patrón pequeño sigue dando sus ocho; uno grande da uno y el fotograma vuelve.
+//!   patrón pequeño da hasta 64; uno grande da los que quepan en 12 ms.
 //! - El PROGRESO, para que la barra de estado lo diga.
 
 use std::time::Duration;
@@ -24,6 +25,10 @@ use engine::physics::{PhysicsSession, RefinementStatus};
 /// `app::PHYSICS_STEPS_PER_FRAME`).
 pub const MAX_STEPS_PER_FRAME: usize = crate::app::PHYSICS_STEPS_PER_FRAME;
 
+/// Tope de pasos por fotograma del trabajo APLAZABLE (construir y afinar el recorrido). Un paso es
+/// una integración, así que un patrón pequeño necesita muchos para no tardar ocho veces más.
+pub const MAX_DEFERRABLE_STEPS: usize = 64;
+
 /// Tiempo por fotograma que se deja al trabajo APLAZABLE. Por debajo de los
 /// 16 ms de un fotograma a 60 Hz, para que el resto del frame quepa.
 pub const DEFERRABLE_BUDGET: Duration = Duration::from_millis(12);
@@ -31,13 +36,18 @@ pub const DEFERRABLE_BUDGET: Duration = Duration::from_millis(12);
 /// ¿Se da otro paso de física en este fotograma?
 ///
 /// `done` pasos dados, `elapsed` desde el primero. Con trabajo `deferrable`
-/// (construir o afinar el recorrido) manda el presupuesto; si no, los ocho de
-/// siempre, porque ahí el ritmo de la animación depende de dar exactamente esos.
+/// (construir o afinar el recorrido) manda el presupuesto, con hasta 64 pasos; si
+/// no, los ocho de siempre, porque ahí el ritmo de la animación depende de dar
+/// exactamente esos.
 pub fn keep_stepping(done: usize, elapsed: Duration, deferrable: bool) -> bool {
     if done == 0 {
         return true;
     }
-    done < MAX_STEPS_PER_FRAME && (!deferrable || elapsed < DEFERRABLE_BUDGET)
+    if deferrable {
+        done < MAX_DEFERRABLE_STEPS && elapsed < DEFERRABLE_BUDGET
+    } else {
+        done < MAX_STEPS_PER_FRAME
+    }
 }
 
 /// Lo que la física está haciendo por detrás y el usuario debe ver.
@@ -138,21 +148,43 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     /// GARANTIZA: siempre se da al menos UN paso (si no, el trabajo no avanza
-    /// nunca) y nunca más de ocho.
+    /// nunca), y nunca más de ocho al animar ni de 64 con trabajo aplazable.
     #[test]
-    fn at_least_one_step_and_never_more_than_eight() {
+    fn at_least_one_step_and_never_more_than_the_cap() {
         for deferrable in [false, true] {
             assert!(keep_stepping(0, Duration::from_secs(1), deferrable), "el primero, siempre");
-            assert!(!keep_stepping(MAX_STEPS_PER_FRAME, Duration::ZERO, deferrable));
         }
+        assert!(!keep_stepping(MAX_STEPS_PER_FRAME, Duration::ZERO, false), "animando: ocho");
+        assert!(!keep_stepping(MAX_DEFERRABLE_STEPS, Duration::ZERO, true), "aplazable: 64");
     }
 
-    /// GARANTIZA: con trabajo aplazable, el presupuesto corta. Es lo que evita
-    /// los fotogramas de medio segundo con un patrón grande.
+    /// GARANTIZA: con trabajo aplazable BARATO se dan hasta 64 pasos por fotograma.
+    /// Un paso ya es una integración (la octava parte de una muestra), así que ocho
+    /// son una muestra y un patrón pequeño tardaría ocho veces más en construirse.
     #[test]
-    fn the_budget_cuts_deferrable_work() {
-        assert!(keep_stepping(1, 2 * MS, true), "patrón pequeño: sigue");
-        assert!(!keep_stepping(1, 60 * MS, true), "una muestra de 60 ms: basta por hoy");
+    fn cheap_deferrable_work_gets_sixty_four_steps() {
+        let hechos = (0..).take_while(|&done| keep_stepping(done, Duration::ZERO, true)).count();
+        assert_eq!(hechos, MAX_DEFERRABLE_STEPS);
+        assert_eq!(MAX_DEFERRABLE_STEPS, 64);
+    }
+
+    /// GARANTIZA: el presupuesto corta a los 12 ms, ni antes ni después. Es lo que
+    /// evita los fotogramas largos con un patrón grande.
+    #[test]
+    fn the_budget_cuts_deferrable_work_at_twelve_ms() {
+        assert!(keep_stepping(1, 11 * MS, true), "11 ms: cabe otro");
+        assert!(!keep_stepping(1, 12 * MS, true), "12 ms: basta por hoy");
+        assert!(!keep_stepping(1, 60 * MS, true), "un paso de 60 ms: basta por hoy");
+    }
+
+    /// GARANTIZA: al animar son ocho y ocho: el ritmo de la animación depende de
+    /// dar exactamente esos, con o sin prisa.
+    #[test]
+    fn animating_always_gets_eight() {
+        for done in 1..MAX_STEPS_PER_FRAME {
+            assert!(keep_stepping(done, 60 * MS, false), "el paso {} cabe aunque tarde", done + 1);
+        }
+        assert!(!keep_stepping(MAX_STEPS_PER_FRAME, Duration::ZERO, false));
     }
 
     /// GARANTIZA: sin trabajo aplazable NO manda el presupuesto: el ritmo de la
