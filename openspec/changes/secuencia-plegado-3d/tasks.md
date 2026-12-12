@@ -7,9 +7,9 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 
 ## Lote 1: medir, afinar solo si aporta, ritmo (commits 1-5)
 
-- [ ] 1.1 Commit 1 `test`: `engine/tests/build_cost_bench_test.rs` (`#[ignore]`) mide Hu Tao nativo: validación, SVD, Newton, montaje de sesión y una muestra.
-- [ ] 1.2 Medida web de tareas largas (`PerformanceObserver` `longtask`) con Hu Tao; anotar el reparto de los ~200 s.
-- [ ] 1.3 **PARADA:** si el build no domina el bloqueo, apply se detiene y reporta antes de tocar D3 (tareas 3.x).
+- [x] 1.1 Commit 1 `test`: `engine/tests/build_cost_bench_test.rs` (`#[ignore]`) mide Hu Tao nativo: validación, SVD, Newton, montaje de sesión y una muestra.
+- [x] 1.2 Medida web de tareas largas (`PerformanceObserver` `longtask`) con Hu Tao; anotar el reparto de los ~200 s.
+- [x] 1.3 **PARADA:** si el build no domina el bloqueo, apply se detiene y reporta antes de tocar D3 (tareas 3.x).
 - [ ] 1.4 Commit 2 ROJO en `engine/src/physics.rs`: `can_refine_false_sin_ancla`, `refinement_estimate_escala_lineal`, `refinement_estimate_none_sin_recorrido`, `stop_refinement_adopta_candidata`, `stop_refinement_sin_candidata_deja_recorrido`, `release_refinement_libera`.
 - [ ] 1.5 VERDE: `can_refine`, `refinement_estimate` (`REFINE_STEP_RATIO`=2), `stop_refinement`, `release_refinement`; REFACTOR; `refinement_test.rs` sigue en 0,00 %.
 - [ ] 1.6 Commit 3 ROJO `client/src/refinement_policy.rs`: tabla de `gate(..)` completa (Wait/Never/Allowed, con mutación Wait→Allowed) y `decide(..)`: sin ancla `SkipSilently`, 121 s `SkipCost`, 119 s `Start`.
