@@ -155,6 +155,17 @@ fn go_assign(
     feedback.0 = crate::editor::BuildFeedback::Idle;
 }
 
+/// El aviso de que el plegado se muestra sin afinar por ser demasiado caro de afinar.
+pub const REFINEMENT_COST_NOTICE: &str =
+    "Se muestra el plegado sin afinar: con este patrón, afinarlo tardaría demasiado.";
+
+/// El aviso de coste del panel, si toca: se descartó el afinado por caro (`skipped_for_cost`) y
+/// no manda la pista (`drives`). Con la pista al mando la barra recorre el plegado certificado y
+/// no hay nada «sin afinar» que decir.
+pub fn refinement_cost_notice(skipped_for_cost: bool, drives: bool) -> Option<&'static str> {
+    (skipped_for_cost && !drives).then_some(REFINEMENT_COST_NOTICE)
+}
+
 /// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
 #[allow(clippy::too_many_arguments)]
 pub fn fold_panel(
@@ -172,11 +183,16 @@ pub fn fold_panel(
     mut focus: ResMut<EditorFocusRes>,
     mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
     mut writer: MessageWriter<UiActionMsg>,
+    physics: Res<crate::app::PhysicsSessionRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     if mode.0 {
         return Ok(()); // en el editor 2D no hay plegado que enseñar
     }
+    let cost_notice = refinement_cost_notice(
+        physics.0.as_ref().is_some_and(|v| v.refinement_skipped_for_cost()),
+        figure.drives,
+    );
     let mut action = None;
     // Lo que el panel cambia en el recurso se decide con COPIAS y se escribe al final, solo si
     // cambió: así el recurso no se marca como modificado cada fotograma.
@@ -251,6 +267,10 @@ pub fn fold_panel(
                         action = notice_ui(ui, &title, tone, summary, items, !items.is_empty());
                     }
                 }
+                ui.separator();
+            }
+            if let Some(text) = cost_notice {
+                ui.weak(text);
                 ui.separator();
             }
             // El traspaso: una línea discreta (no un aviso fijo, ni color) con las etapas en las
@@ -774,6 +794,24 @@ pub fn figure_focus_on_enter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA el aviso de coste: solo cuando se descartó el afinado por caro Y no
+    /// gobierna la pista (con la pista al mando no hay plegado sin afinar que
+    /// avisar), y en español llano, sin jerga del motor.
+    #[test]
+    fn el_aviso_de_coste_solo_sale_si_se_descarto_por_caro_y_no_manda_la_pista() {
+        assert_eq!(refinement_cost_notice(true, false), Some(REFINEMENT_COST_NOTICE));
+        assert_eq!(refinement_cost_notice(true, true), None, "gobierna la pista");
+        assert_eq!(refinement_cost_notice(false, false), None, "no se descartó por coste");
+        assert_eq!(refinement_cost_notice(false, true), None);
+        assert_eq!(
+            REFINEMENT_COST_NOTICE,
+            "Se muestra el plegado sin afinar: con este patrón, afinarlo tardaría demasiado."
+        );
+        for jerga in ["NEB", "XPBD", "BVH", "CCD"] {
+            assert!(!REFINEMENT_COST_NOTICE.contains(jerga), "jerga: {jerga}");
+        }
+    }
     use bevy::ecs::system::RunSystemOnce;
     use editor_core::document::EditorDocument;
 

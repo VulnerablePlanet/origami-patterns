@@ -30,6 +30,7 @@ use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::physics_pacing;
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
+use crate::refinement_policy::{self, Decision, Gate};
 use crate::selection::SelectionState;
 use crate::ui::{self, UiActionMsg};
 use crate::ui_panel::UiAction;
@@ -170,10 +171,21 @@ pub struct PhysicsView {
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
     pub distortion_checked: bool,
-    /// ¿Ya se intentó afinar el recorrido? Se intenta UNA vez por sesión: el
-    /// propio motor se niega si no hay nada que ganar, pero preguntárselo en
-    /// cada frame le costaría reconstruir el estado plegado cada vez.
-    pub refinement_tried: bool,
+    /// Lo que se decidió sobre el afinado (ver `refinement_policy`): `None` = aún sin decidir (se
+    /// espera a saber si la pista gobierna, o se soltó porque gobierna). El resto es DEFINITIVO
+    /// para esta sesión: se decide UNA vez, porque el motor reconstruye el estado plegado cada vez
+    /// que se le pregunta.
+    pub refine_decision: Option<crate::refinement_policy::Decision>,
+    /// Tiempo de TRABAJO (no de pared: no cuenta la pestaña en segundo plano) que costó calcular
+    /// el recorrido. Es lo que el motor escala para estimar el afinado.
+    pub build_work: std::time::Duration,
+    /// Tiempo de trabajo del afinado en marcha, para la red de seguridad del tope.
+    pub refine_work: std::time::Duration,
+    /// Última pasada del afinado en la que se miró el tope.
+    pub refine_pass_seen: u32,
+    /// Huella del documento con el que nació la vista (la primera vez que se vio). Si cambia, el
+    /// afinado ya no sirve a nadie y se libera.
+    pub fingerprint: Option<u64>,
     /// Si el afinado estaba en marcha en el frame anterior. Sirve para detectar
     /// el instante en que TERMINA y rehacer el aviso.
     pub refining_last_frame: Option<bool>,
@@ -184,6 +196,11 @@ pub struct PhysicsView {
 }
 
 impl PhysicsView {
+    /// ¿Se descartó el afinado por caro? Es lo que el panel «Plegado» avisa.
+    pub fn refinement_skipped_for_cost(&self) -> bool {
+        self.refine_decision == Some(crate::refinement_policy::Decision::SkipCost)
+    }
+
     /// Una vista nueva de `session` sobre su patrón `cp`: calcula UNA vez de qué hojas de la
     /// malla de la sesión es cada pliegue (las líneas del patrón se levantan sobre ellas).
     pub fn new(session: PhysicsSession, cp: engine::cp::CreasePattern) -> Self {
@@ -193,7 +210,11 @@ impl PhysicsView {
             cp,
             pattern_lines,
             distortion_checked: false,
-            refinement_tried: false,
+            refine_decision: None,
+            build_work: std::time::Duration::ZERO,
+            refine_work: std::time::Duration::ZERO,
+            refine_pass_seen: 0,
+            fingerprint: None,
             refining_last_frame: None,
             elastic: None,
             elastic_shown: None,
@@ -1613,6 +1634,8 @@ fn sync_physics_mesh(
     mut meshes: ResMut<Assets<Mesh>>,
     mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
+    mode: Res<EditorModeRes>,
+    built: Res<crate::build_task::Built3dRes>,
 ) {
     // Con la PISTA al mando la física calla: ni integra ni escribe la malla, y con ella el
     // recorrido que estaba construyendo deja de gastar CPU. Si la pista se suelta, sigue.
@@ -1626,6 +1649,27 @@ fn sync_physics_mesh(
     let Some(view) = session.0.as_mut() else {
         return;
     };
+    let shows_document = built.shows_document();
+    // La huella del documento con el que nació la vista. Si cambia, lo que se afinaba ya no
+    // describe nada que se vea: se libera y no se vuelve a decidir. Solo cuenta cuando se ve el
+    // documento; con un modelo ajeno la sesión no es de él.
+    if shows_document {
+        match (view.fingerprint, figure.current_hash) {
+            (None, hash) => view.fingerprint = hash,
+            (Some(nacio), Some(ahora)) if nacio != ahora => {
+                view.session.release_refinement();
+                view.refine_decision = Some(Decision::SkipSilently);
+                view.fingerprint = Some(ahora);
+            }
+            _ => {}
+        }
+    }
+    // En el 2D se edita: el trabajo aplazable (recorrido y afinado) se PAUSA y se reanuda al
+    // volver. La malla no se escribe: el papel del 3D está oculto.
+    if mode.0 {
+        refresh_elastic_warning(view, &figure, &mut feedback.0);
+        return;
+    }
     let sess = &mut view.session;
     // ASENTADO = no hay nada que INTEGRAR (seguir simulando dejaría el modelo
     // temblando y quemando CPU). Pero la malla se escribe IGUAL: es el único
@@ -1653,7 +1697,9 @@ fn sync_physics_mesh(
     // recorrido—, donde un paso es una muestra entera: medido, 60 ms con un
     // patrón de 886 creases, así que ocho eran medio segundo por fotograma y la
     // vista parecía colgada. Ver `physics_pacing`.
-    let deferrable = sess.is_building_trajectory() || sess.is_refining();
+    let construyendo = sess.is_building_trajectory();
+    let afinando = sess.is_refining();
+    let deferrable = construyendo || afinando;
     let inicio = bevy::platform::time::Instant::now();
     let mut dados = 0;
     while physics_pacing::keep_stepping(dados, inicio.elapsed(), deferrable) {
@@ -1663,22 +1709,67 @@ fn sync_physics_mesh(
         sess.step();
         dados += 1;
     }
+    // El TRABAJO de lo aplazable, que es lo que el motor escala para estimar el afinado y lo que
+    // acota su coste real. No es tiempo de pared: no cuenta lo que la pestaña estuvo dormida.
+    if construyendo {
+        view.build_work += inicio.elapsed();
+    } else if afinando {
+        view.refine_work += inicio.elapsed();
+    }
     // Con el recorrido ya calculado se puede medir cuánto se aleja de isométrico
     // la forma que se va a enseñar. El texto habla del SIMULADOR y no del
     // dibujo, y la diferencia importa: un Miura 4×2 que `bar_hinge_solve` pliega
     // con 0.00 % de deformación sale de aquí con un 4.95 %. Decir «tu figura no
     // cierra» sería culpar al usuario de un límite nuestro.
-    // AFINADO EN SEGUNDO PLANO. Con el recorrido ya calculado se intenta mejorar
-    // sobre una tabla aparte; el mando sigue leyendo la buena mientras tanto y no
-    // ve nada a medias. El motor se niega solo si no hay nada que ganar.
-    if !view.refinement_tried && view.session.trajectory_is_ready() {
-        view.refinement_tried = true;
-        let cp = view.cp.clone();
-        view.session.begin_refinement(&cp);
+    // AFINADO EN SEGUNDO PLANO. Solo si aporta y cuesta poco: ver `refinement_policy`. La puerta
+    // se mira en cada fotograma (es barata), de modo que si la pista llega mientras se afina, se
+    // suelta. Lo caro —preguntar al motor— solo se paga con la puerta abierta y UNA vez.
+    let gate = refinement_policy::gate(&figure, shows_document);
+    if gate == Gate::Never && view.session.is_refining() {
+        view.session.release_refinement();
+    }
+    if view.session.trajectory_is_ready() {
+        match gate {
+            // Gobierna la pista: lo decidido (arrancar o no) deja de valer.
+            Gate::Never => view.refine_decision = None,
+            _ if view.refine_decision.is_none() => {
+                let (sess, cp, trabajo) = (&view.session, &view.cp, view.build_work);
+                let decision = refinement_policy::decide(
+                    gate,
+                    || sess.can_refine(cp),
+                    || sess.refinement_estimate(trabajo),
+                );
+                match decision {
+                    Decision::Start => {
+                        let cp = view.cp.clone();
+                        if view.session.begin_refinement(&cp) {
+                            view.refine_decision = Some(Decision::Start);
+                        } else {
+                            view.refine_decision = Some(Decision::SkipSilently);
+                        }
+                    }
+                    Decision::SkipSilently | Decision::SkipCost => {
+                        view.refine_decision = Some(decision)
+                    }
+                    Decision::Wait | Decision::Release => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    // RED DE SEGURIDAD: la estimación es una cota, no una promesa. Al cerrar cada pasada, si el
+    // trabajo REAL ya pasó el tope, se para: se adopta la mejor candidata limpia si la hay.
+    if let Some(estado) = view.session.refinement_status() {
+        if estado.pass != view.refine_pass_seen {
+            view.refine_pass_seen = estado.pass;
+            if view.refine_work > refinement_policy::COST_CAP {
+                view.session.stop_refinement();
+            }
+        }
     }
     // Al terminar de afinar, el aviso hay que rehacerlo: la figura que se enseña
     // ya no es la que se midió.
-    if view.distortion_checked && view.refinement_tried && !view.session.is_refining() {
+    if view.distortion_checked && view.refine_decision.is_some() && !view.session.is_refining() {
         if let Some(p) = view.refining_last_frame.take() {
             if p {
                 view.distortion_checked = false;
@@ -2930,5 +3021,178 @@ mod tests_inference_endpoint {
     fn la_web_sin_variable_usa_infer_mismo_origen() {
         assert_eq!(WEB_INFERENCE_ENDPOINT, "/infer");
         assert_eq!(inference_endpoint(None, false, true), Some(WEB_INFERENCE_ENDPOINT));
+    }
+}
+
+/// El afinado en el sistema que mueve la física: cuándo arranca, cuándo se suelta y qué pasa en
+/// el 2D. La política pura está en `refinement_policy`; aquí se prueba que el sistema la obedece.
+#[cfg(test)]
+mod refinement_gate_tests {
+    use super::*;
+    use crate::final_figure::{Approximation, FinalFigureRes, TrackState};
+    use crate::refinement_policy::Decision;
+    use crate::track_view::TrackPose;
+    use bevy::ecs::system::RunSystemOnce;
+    use editor_core::generators;
+    use engine::fold_track::{FoldTrack, TrackStatus};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const HASH: u64 = 7;
+
+    /// Mundo mínimo de `sync_physics_mesh`: una vista de waterbomb 2×2 (que SÍ se afina: 3,80 %
+    /// de extremo y ancla válida) sobre el documento de huella `HASH`.
+    fn world() -> World {
+        let cp = generators::waterbomb(2, 0.3).unwrap().to_crease_pattern().unwrap();
+        let session = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        let mut w = World::new();
+        w.insert_resource(PhysicsSessionRes(Some(PhysicsView::new(session, cp))));
+        w.insert_resource(PaperMesh(Handle::default()));
+        w.insert_resource(Assets::<Mesh>::default());
+        w.init_resource::<crate::editor_ui::EditorFeedbackRes>();
+        w.insert_resource(EditorModeRes(false));
+        w.init_resource::<crate::build_task::Built3dRes>();
+        let mut figure = FinalFigureRes::default();
+        figure.current_hash = Some(HASH);
+        w.insert_resource(figure);
+        w
+    }
+
+    fn view(w: &World) -> &PhysicsView {
+        w.resource::<PhysicsSessionRes>().0.as_ref().unwrap()
+    }
+
+    /// Da fotogramas hasta que el recorrido está entero.
+    fn until_trajectory(w: &mut World) {
+        for _ in 0..100_000 {
+            w.run_system_once(sync_physics_mesh).unwrap();
+            if view(w).session.trajectory_is_ready() {
+                return;
+            }
+        }
+        panic!("el recorrido no termina");
+    }
+
+    fn complete_track() -> TrackState {
+        let t = FoldTrack {
+            status: TrackStatus::Complete,
+            metrics: Default::default(),
+            diagonal: 1.0,
+            paper: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            frames: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            fold_t: vec![1.0],
+            arc: vec![1.0],
+            pen_offsets: vec![],
+            pen_tris: vec![],
+        };
+        TrackState::Complete {
+            hash: HASH,
+            pose: TrackPose::of(&t).unwrap(),
+            track: Arc::new(t),
+            approx: None,
+        }
+    }
+
+    fn approximate_track() -> TrackState {
+        TrackState::Approximate {
+            hash: HASH,
+            why: Approximation { summary: String::new(), items: Vec::new() },
+        }
+    }
+
+    /// GARANTIZA que con la pista CALCULANDO no se afina, ni siquiera con el recorrido entero y
+    /// el patrón afinable; al llegar la pista completa, tampoco; y el recorrido SÍ se construyó
+    /// (esperar no es parar).
+    #[test]
+    fn sync_physics_mesh_pista_computing_no_afina() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track =
+            TrackState::Computing { job: 1, hash: HASH, fold_t: 0.5, stage: None };
+        until_trajectory(&mut w);
+        for _ in 0..3 {
+            w.run_system_once(sync_physics_mesh).unwrap();
+        }
+        assert!(!view(&w).session.is_refining(), "calculando la pista: se espera, no se afina");
+        assert_eq!(view(&w).refine_decision, None, "y no se decide nada");
+
+        w.resource_mut::<FinalFigureRes>().track = complete_track();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "con la pista completa no se afina");
+    }
+
+    /// GARANTIZA que si la pista llega MIENTRAS se afina, el afinado se suelta.
+    #[test]
+    fn con_pista_completa_se_suelta_lo_que_se_afinaba() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track = approximate_track();
+        until_trajectory(&mut w);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(view(&w).session.is_refining(), "control: sin pista, el waterbomb se afina");
+        assert_eq!(view(&w).refine_decision, Some(Decision::Start));
+        w.resource_mut::<FinalFigureRes>().track = complete_track();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "llegó la pista: se suelta");
+        assert_eq!(view(&w).refine_decision, None, "y puede decidirse de nuevo");
+    }
+
+    /// GARANTIZA que un recorrido CARO de calcular no se afina: con las magnitudes de Hu Tao
+    /// (12,7 s de trabajo) se descarta por coste y el panel puede avisarlo; con el patrón
+    /// pequeño de antes, no.
+    #[test]
+    fn un_recorrido_caro_no_se_afina_y_lo_avisa() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track = approximate_track();
+        // El trabajo medido de Hu Tao, antes de que el recorrido acabe (la decisión se toma al
+        // terminar y es definitiva).
+        w.resource_mut::<PhysicsSessionRes>().0.as_mut().unwrap().build_work =
+            Duration::from_millis(12_736);
+        until_trajectory(&mut w);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "Hu Tao no arranca el afinado");
+        assert_eq!(view(&w).refine_decision, Some(Decision::SkipCost));
+        assert!(view(&w).refinement_skipped_for_cost());
+    }
+
+    /// GARANTIZA que en el 2D el trabajo aplazable se PAUSA (el recorrido no avanza) y que al
+    /// volver sigue donde iba.
+    #[test]
+    fn el_2d_pausa_el_recorrido() {
+        let mut w = world();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        let hecho = |w: &World| view(w).session.trajectory.as_ref().unwrap().completeness();
+        let antes = hecho(&w);
+        assert!(view(&w).session.is_building_trajectory(), "debe seguir construyéndose");
+        w.insert_resource(EditorModeRes(true));
+        for _ in 0..5 {
+            w.run_system_once(sync_physics_mesh).unwrap();
+        }
+        assert_eq!(hecho(&w), antes, "en el 2D no avanza");
+        w.insert_resource(EditorModeRes(false));
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(hecho(&w) > antes, "al volver reanuda");
+    }
+
+    /// GARANTIZA que si la huella del documento cambia, el afinado se libera y no se vuelve a
+    /// decidir sobre una figura que ya no existe.
+    #[test]
+    fn la_huella_cambiada_libera_el_afinado() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track = approximate_track();
+        until_trajectory(&mut w);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(view(&w).session.is_refining(), "control: está afinando");
+        w.resource_mut::<FinalFigureRes>().current_hash = Some(HASH + 1);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "otro documento: se libera");
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "y no se reanuda");
     }
 }
