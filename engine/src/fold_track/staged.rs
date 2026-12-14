@@ -673,7 +673,33 @@ impl StageJob {
     }
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
+    /// SPIKE: deja la marcha y lleva el papel al hito con el muelle del acercamiento.
+    fn spring(&self, u: &mut Unfold, off: f64) {
+        let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+        let Some((rot, tr)) = measure::kabsch(lo, &u.x) else { return };
+        let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
+        self.event("muelle", &format!(r#","t":{:.5},"off":{off:.5}"#, u.t));
+        u.model.anchor = Some((anchor, approach_k(0)));
+        u.model.p.iters = APPROACH_ITERS;
+        u.approached = Some(off);
+        u.approach = Some(0);
+        u.relax = None;
+        u.t = 0.0;
+        u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), 0.0), 0));
+    }
+
     fn march(&mut self, mut u: Box<Unfold>, env: &Env) -> u64 {
+        if spike::spring_at() == "inicio"
+            && u.frames.len() <= 1
+            && u.relax.is_none()
+            && u.model.pin.is_none()
+            && u.guide.is_none()
+        {
+            self.spring(&mut u, 1.0);
+            self.s = 0.0;
+            self.state = JobState::Unfold(u);
+            return 1;
+        }
         let mut cost = u.step_cost;
         match u.relax.take() {
             None => {
@@ -759,6 +785,12 @@ impl StageJob {
                         let doom = self.watch.observe(off, err);
                         if let Some(d) = doom {
                             self.event("corte", &format!(r#","why":"{d:?}","t":{:.5}"#, u.t));
+                        }
+                        if doom.is_some() && spike::spring_at() == "corte" {
+                            self.spring(&mut u, off);
+                            self.s = 0.0;
+                            self.state = JobState::Unfold(u);
+                            return cost;
                         }
                         if doom.is_some() && !spike::no_cut() {
                             let Unfold { mesh, frames, stats, .. } = *u;
@@ -951,7 +983,25 @@ impl StageJob {
             self.state = JobState::Begin;
             return 0;
         }
-        if rms.is_nan() || rms > FLAT_RMS_MAX {
+        let end_rms = measure::rms_aligned(end, lo);
+        let by_spring = approached.is_some()
+            && strain > APPROACH_STRAIN_MAX
+            && strain <= spike::spring_strain()
+            && end_rms <= FLAT_RMS_MAX
+            && disp_max <= CONTINUITY_MAX;
+        if by_spring {
+            // SPIKE: el camino físico acabó en el hito estirando más de lo que se admite a una
+            // etapa certificada: sigue siendo APROXIMADA, pero con este movimiento
+            self.event("muelle_vale", &format!(r#","strain":{strain:.5}"#));
+            self.approx = Some(FailInfo {
+                kind: StageFailKind::Blocked,
+                limit: TrackLimit::Blocked { rms_to_plane: rms, stuck_creases: op_creases.clone() },
+                op: kind,
+                creases: op_creases.clone(),
+                faces: faces.clone(),
+            });
+        }
+        if !by_spring && (rms.is_nan() || rms > FLAT_RMS_MAX) {
             let lo_asg = &env.chain.milestones[self.lo].assignment;
             let mut stuck: Vec<u32> = measure::crease_angles(&mesh, end)
                 .into_iter()

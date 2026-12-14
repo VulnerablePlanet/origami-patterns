@@ -384,3 +384,17 @@ pub(super) fn phase(fields: &str) {
     let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
     log(&format!("{{{fields},\"fase\":true,\"reloj\":{t:.2}}}"));
 }
+
+/// `SPIKE_MUELLE_EN`: cuándo empieza el muelle (`fin`, como en la base; `corte`; `inicio`).
+pub(super) fn spring_at() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| std::env::var("SPIKE_MUELLE_EN").unwrap_or_else(|_| "fin".into()))
+}
+
+/// `SPIKE_MUELLE`: estirado p99 hasta el que un tramo acabado con muelle vale como APROXIMADO.
+pub(super) fn spring_strain() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("SPIKE_MUELLE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)
+    })
+}
