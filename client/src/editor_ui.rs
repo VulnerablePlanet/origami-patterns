@@ -1261,6 +1261,15 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
         // Se pidió el camino rígido: lo que el usuario necesita saber es POR QUÉ
         // no lo hubo. El aviso NOMBRA el motivo, que no es el mismo en los dos
         // extremos del conteo de GDL; ver `ValidationReport::rigid_dof`.
+        // Demasiado grande para el solver rígido: no se midió NADA, así que no se dice «rígido»
+        // ni «no se pliega»; se dice lo que pasó. Sigue abriendo por física.
+        if report.rigid_too_large {
+            return Some(
+                "El patrón es demasiado grande para comprobar si pliega sin deformarse. Se \
+                 simula con física, de forma aproximada."
+                    .to_string(),
+            );
+        }
         return Some(match report.rigid_dof {
             // Mensaje CORTO: este texto va en la barra de estado, y uno largo se
             // salia de la ventana. La explicacion entera (que hacer) va en el
@@ -2459,6 +2468,10 @@ fn rejection_from_report(
         // contrario de tener demasiados.
         items.push((
             match report.rigid_dof {
+                _ if report.rigid_too_large => "El patron es demasiado grande para comprobar si \
+                            pliega sin deformarse: no se ha podido medir. Se plegara con \
+                            fisica, de forma aproximada."
+                    .to_string(),
                 Some(0) => "El papel no se DOBLA por aqui: hay un vertice interior donde los \
                             pliegues concurren sin dejar giro posible. Pasa con DOS pliegues \
                             en angulo (una V) y con TRES que salen en direcciones distintas. \
@@ -3238,6 +3251,7 @@ mod warning_tests {
             rigid_foldability: StageStatus::Failed,
             rigid_dof: Some(0),
             rigid_blockers: blockers,
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         }
@@ -3309,6 +3323,30 @@ mod warning_tests {
                 assert!(!t.contains(bad), "{bad:?} en {t:?}");
             }
         }
+    }
+
+    /// Un patrón DEMASIADO GRANDE para el solver rígido no se presenta como rígido ni como
+    /// «no pliega»: el aviso dice que no se pudo comprobar, y el diálogo no señala ningún vértice.
+    #[test]
+    fn a_pattern_too_large_to_check_says_so_and_never_claims_rigid() {
+        let mut r = report(Vec::new());
+        r.rigid_dof = None;
+        r.rigid_too_large = true;
+        let aviso = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(aviso.contains("demasiado grande para comprobar"), "{aviso}");
+        assert!(aviso.contains("física"), "sigue abriendo por física: {aviso}");
+        for no in ["rígido", "grados de libertad", "no se pliega"] {
+            assert!(!aviso.contains(no), "{no:?} en {aviso:?}");
+        }
+        assert!(physics_rejection(&r, PhysicsReason::NotRigid).is_none());
+        // Y el diálogo de rechazo (cuando se pide el camino rígido y se rechaza) dice lo mismo.
+        let cp = engine::cp::CreasePattern { vertices: vec![], creases: vec![], faces: vec![] };
+        let info = rejection_from_report(&cp, &r);
+        assert!(info.items.iter().any(|(t, _)| t.contains("demasiado grande para comprobar")));
+        assert!(info
+            .items
+            .iter()
+            .all(|(t, _)| !t.contains("no se DOBLA") && !t.contains("rígido")));
     }
 
     /// Solo el camino NotRigid con 0 GDL abre este detalle.

@@ -562,4 +562,78 @@ mod tests {
         res.start(miura(), doc_with_a_crease(), BuildRequest::Physics);
         assert_eq!(res.pending_request(), Some(BuildRequest::Physics));
     }
+
+    /// Miura de LIBRO de `n`×`n` celdas (las dos filas de bordes rectas, columnas en zigzag):
+    /// un mecanismo de 1 GDL que el solver rígido resolvería, salvo que sea demasiado grande.
+    fn miura_de_libro(n: usize) -> CreasePattern {
+        use engine::cp::{Crease, CreaseAssignment, Face, Vertex};
+        let objetivo = 0.99 * std::f64::consts::PI;
+        let idx = |i: usize, j: usize| i * (n + 1) + j;
+        let vertices = (0..=n)
+            .flat_map(|i| {
+                (0..=n).map(move |j| Vertex {
+                    position: nalgebra::Point2::new(
+                        j as f64 + (i % 2) as f64 * 0.35,
+                        i as f64 * 0.8,
+                    ),
+                    is_boundary: i == 0 || j == 0 || i == n || j == n,
+                })
+            })
+            .collect();
+        let arista = |v0, v1, assignment| {
+            let target_fold_angle = match assignment {
+                CreaseAssignment::Mountain => -objetivo,
+                CreaseAssignment::Valley => objetivo,
+                _ => 0.0,
+            };
+            Crease { v0, v1, assignment, target_fold_angle }
+        };
+        let mut creases = Vec::new();
+        for i in 0..=n {
+            for j in 0..n {
+                let a = if i == 0 || i == n {
+                    CreaseAssignment::Border
+                } else {
+                    CreaseAssignment::Mountain
+                };
+                creases.push(arista(idx(i, j), idx(i, j + 1), a));
+            }
+        }
+        for i in 0..n {
+            for j in 0..=n {
+                let a = match (j == 0 || j == n, i % 2) {
+                    (true, _) => CreaseAssignment::Border,
+                    (_, 0) => CreaseAssignment::Mountain,
+                    _ => CreaseAssignment::Valley,
+                };
+                creases.push(arista(idx(i, j), idx(i + 1, j), a));
+            }
+        }
+        let faces = (0..n)
+            .flat_map(|i| {
+                (0..n).map(move |j| Face {
+                    vertices: vec![idx(i, j), idx(i, j + 1), idx(i + 1, j + 1), idx(i + 1, j)],
+                })
+            })
+            .collect();
+        CreasePattern { vertices, creases, faces }
+    }
+
+    /// GARANTIZA: un patrón DEMASIADO GRANDE para el solver rígido (más de 1 500 pliegues sin
+    /// certificar) se abre por la física como cualquier otro que el rígido no puede plegar, y
+    /// su informe no afirma ni 0 GDL ni bloqueos.
+    #[test]
+    fn un_patron_demasiado_grande_se_abre_por_fisica_sin_afirmar_rigidez() {
+        let cp = miura_de_libro(30);
+        assert!(cp.creases.iter().filter(|c| c.assignment.is_fold()).count() > 1500);
+        match compute_build(cp, BuildRequest::Rigid) {
+            BuildComputation::Physics { report, reason, .. } => {
+                assert_eq!(reason, PhysicsReason::NotRigid);
+                assert!(report.rigid_too_large);
+                assert_eq!(report.rigid_dof, None);
+                assert!(report.rigid_blockers.is_empty());
+            }
+            otro => panic!("debía abrir por física: {otro:?}"),
+        }
+    }
 }

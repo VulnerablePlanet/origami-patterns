@@ -14,6 +14,9 @@ use nalgebra::{DMatrix, DVector, Matrix3, Point3, Rotation3, Unit, Vector3};
 use std::collections::VecDeque;
 use thiserror::Error;
 
+/// Valor por defecto de [`BarHingeConfig::max_dense_folds`].
+pub const DEFAULT_MAX_DENSE_FOLDS: usize = 1500;
+
 #[derive(Debug, Clone)]
 pub struct BarHingeConfig {
     /// Pasos de continuación desde plano (t=0) hasta objetivo (t=1).
@@ -21,6 +24,11 @@ pub struct BarHingeConfig {
     /// Tolerancia de convergencia de Newton-Raphson sobre el sistema aumentado.
     pub newton_tolerance: f64,
     pub max_newton_iterations: usize,
+    /// Tope de pliegues para entrar en el álgebra DENSA cuando la ruta rápida no certifica el
+    /// rango (ver [`sparse_route`]). Por encima, el solver devuelve
+    /// [`RigidFoldError::TooLargeToCheck`] sin formar ninguna matriz densa: en un tablero de
+    /// 12×12 serían horas y gigas. Hu Tao, el mayor patrón medido que termina, tiene 1 432.
+    pub max_dense_folds: usize,
 }
 
 impl Default for BarHingeConfig {
@@ -32,6 +40,7 @@ impl Default for BarHingeConfig {
             // al umbral duro de los tests (< 1e-9).
             newton_tolerance: 1e-12,
             max_newton_iterations: 50,
+            max_dense_folds: DEFAULT_MAX_DENSE_FOLDS,
         }
     }
 }
@@ -77,6 +86,18 @@ pub enum RigidFoldError {
          sin pliegues no es un mecanismo, no hay nada que plegar"
     )]
     NoFoldCreases,
+    /// El patrón es demasiado grande para COMPROBAR si pliega sin deformarse: la ruta rápida no
+    /// certificó el rango y el álgebra densa que quedaba pasa del tope
+    /// ([`BarHingeConfig::max_dense_folds`]).
+    ///
+    /// NO es un veredicto sobre el papel: no dice que sea rígido, ni que tenga 0 GDL, ni que no
+    /// pliegue. Dice que no se midió. Quien lo consuma no puede deducir de aquí ningún conteo de
+    /// grados de libertad ni ningún bloqueo.
+    #[error(
+        "demasiado grande para comprobar si pliega sin deformarse: {folds} pliegues y el \
+         álgebra rápida no certifica el rango (el álgebra densa se limita a {limit})"
+    )]
+    TooLargeToCheck { folds: usize, limit: usize },
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +533,21 @@ pub fn bar_hinge_solve_route(
     Ok(FoldTrajectory { frames, dof })
 }
 
+/// Se llama justo ANTES de formar cualquier matriz densa de `J`. Con la ruta `Auto` y más
+/// pliegues que `max_dense_folds`, el solver se niega: [`RigidFoldError::TooLargeToCheck`].
+fn ensure_dense_allowed(
+    p: usize,
+    route: SolverRoute,
+    config: &BarHingeConfig,
+) -> Result<(), RigidFoldError> {
+    if route == SolverRoute::Auto && p > config.max_dense_folds {
+        return Err(RigidFoldError::TooLargeToCheck { folds: p, limit: config.max_dense_folds });
+    }
+    #[cfg(test)]
+    sparse_route::cuenta_denso();
+    Ok(())
+}
+
 /// Lo que entrega [`project_seed_and_rank`].
 struct SeedRank {
     /// Grados de libertad: `p − rango(J)` en la semilla.
@@ -547,6 +583,7 @@ fn project_seed_and_rank(
         let delta = match fast.as_ref().and_then(|f| f.step(&seed, &g)) {
             Some(d) => DVector::from_vec(d),
             None => {
+                ensure_dense_allowed(p, route, config)?;
                 let j = constraint_jacobian(cp, interior, &seed, fold_creases);
                 least_squares_step(&j, &g)
             }
@@ -585,6 +622,7 @@ fn project_seed_and_rank(
     if let Some(dof) = certificado.filter(|&d| d != 1) {
         return Ok(SeedRank { dof, kernel: None });
     }
+    ensure_dense_allowed(p, route, config)?;
     let j_seed = constraint_jacobian(cp, interior, &seed, fold_creases);
     let gram = j_seed.transpose() * &j_seed;
     let svd = gram.clone().svd(true, true);

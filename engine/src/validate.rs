@@ -94,6 +94,11 @@ pub struct ValidationReport {
     /// [`rigid_blocking_vertices`]). Vacío en cualquier otro caso, y también si
     /// el bloqueo no es local: mejor no señalar nada que señalar un sitio falso.
     pub rigid_blockers: Vec<RigidBlocker>,
+    /// `true` si el solver rígido NO pudo comprobar el patrón porque es demasiado grande
+    /// ([`RigidFoldError::TooLargeToCheck`]). Entonces `rigid_foldability` es `Failed` (no hay
+    /// certificado) pero `rigid_dof` es `None` y `rigid_blockers` está vacío: no se midió nada, y
+    /// el informe no puede decir que el papel sea rígido ni que tenga 0 GDL.
+    pub rigid_too_large: bool,
     pub collision_free: StageStatus,
     /// true solo si todas las etapas obligatorias pasan. Un CP con
     /// `is_valid == false` NUNCA se muestra al usuario.
@@ -180,6 +185,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
             rigid_blockers: Vec::new(),
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -205,6 +211,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
             rigid_blockers: Vec::new(),
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -231,6 +238,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
             rigid_blockers: Vec::new(),
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -269,6 +277,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
                 rigid_foldability: StageStatus::Failed,
                 rigid_dof: dof,
                 rigid_blockers,
+                rigid_too_large: matches!(&resultado, Err(RigidFoldError::TooLargeToCheck { .. })),
                 collision_free: StageStatus::Skipped,
                 is_valid: false,
             };
@@ -298,6 +307,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
         rigid_foldability: StageStatus::Passed,
         rigid_dof: Some(1),
         rigid_blockers: Vec::new(),
+        rigid_too_large: false,
         collision_free,
         is_valid,
     };

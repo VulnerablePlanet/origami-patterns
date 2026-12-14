@@ -35,6 +35,23 @@ use faer::sparse::{SparseColMat, Triplet};
 #[cfg(test)]
 thread_local! {
     static USOS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static DENSOS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Cuántas veces se formó el Jacobiano DENSO de la semilla o del rango (solo pruebas).
+#[cfg(test)]
+pub(super) fn cuenta_denso() {
+    DENSOS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn densos() -> usize {
+    DENSOS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reinicia_densos() {
+    DENSOS.with(|c| c.set(0));
 }
 
 #[cfg(test)]
@@ -546,5 +563,47 @@ mod tests {
         // El núcleo es un vector unitario con signo libre.
         let dif = ((&ka - &kb).norm()).min((&ka + &kb).norm());
         assert!(dif < 1e-6, "el núcleo difiere {dif:e}");
+    }
+
+    #[test]
+    fn demasiado_grande_sin_certificar_devuelve_error_propio() {
+        // Miura de libro 14×14: 364 pliegues y UN mecanismo, o sea que J pierde rango y la
+        // ruta rápida no certifica. Con el tope de álgebra densa en 300 se niega a entrar en ella.
+        let cp = miura_de_libro(14, 14);
+        let n = pliegues(&cp).len();
+        let config = BarHingeConfig { max_dense_folds: 300, ..BarHingeConfig::default() };
+        reinicia_densos();
+        let r = bar_hinge_solve(&cp, &config);
+        assert!(
+            matches!(r, Err(RigidFoldError::TooLargeToCheck { folds, limit }) if folds == n && limit == 300),
+            "{:?}",
+            r.as_ref().map(|t| t.dof)
+        );
+        assert_eq!(densos(), 0, "ni una matriz densa se formó antes de negarse");
+        // El mensaje no dice «0 GDL» ni «rígido»: dice que no se pudo comprobar.
+        let texto = r.unwrap_err().to_string();
+        assert!(texto.contains("demasiado grande"), "{texto}");
+        assert!(!texto.contains("0 GDL") && !texto.contains("rígido"), "{texto}");
+        // Con el tope por defecto (1500) ese mismo patrón se resuelve como antes.
+        let normal = semilla_y_rango(&cp, SolverRoute::Auto);
+        assert_eq!(normal.dof, 1);
+    }
+
+    #[test]
+    fn el_informe_de_un_patron_demasiado_grande_no_afirma_ni_cero_gdl_ni_bloqueos() {
+        use crate::validate::{validate_crease_pattern, StageStatus, ValidationConfig};
+        let cp = miura_de_libro(14, 14);
+        let mut config = ValidationConfig::default();
+        config.bar_hinge.max_dense_folds = 300;
+        let informe = validate_crease_pattern(&cp, &config);
+        assert_eq!(informe.rigid_foldability, StageStatus::Failed);
+        assert!(informe.rigid_too_large, "el informe dice que no se pudo comprobar");
+        assert_eq!(informe.rigid_dof, None, "no afirma ningún conteo de GDL");
+        assert!(informe.rigid_blockers.is_empty(), "no señala bloqueos que no ha medido");
+        assert!(!informe.is_valid);
+        // Un rígido de verdad (0 GDL medido) NO es «demasiado grande».
+        let rigido = validate_crease_pattern(&miura_rigido(14, 14), &ValidationConfig::default());
+        assert!(!rigido.rigid_too_large);
+        assert_eq!(rigido.rigid_dof, Some(0));
     }
 }
