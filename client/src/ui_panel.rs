@@ -81,6 +81,9 @@ pub enum UiAction {
     /// la tiene— y que por tanto «Simular en 3D» rechaza. Aproximado por
     /// definición: relaja hacia los ángulos objetivo, no certifica nada.
     FoldPhysics,
+    /// CANCELAR el cálculo del plegado 3D en curso (botón, o `Escape` mientras calcula). Solo se
+    /// ofrece calculando; sin cálculo no hace nada. No toca el documento ni el modelo 3D.
+    CancelBuild,
     /// Traer el patrón que se está viendo en 3D al EDITOR como documento
     /// editable (`Ctrl+E`). Cierra el círculo que faltaba: hasta ahora el editor
     /// solo iba hacia el 3D, así que un preset, un candidato de la IA o un FOLD
@@ -98,7 +101,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 21] = [
+    pub const ALL: [UiAction; 22] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -116,6 +119,7 @@ impl UiAction {
         UiAction::DesignFromTree,
         UiAction::SimulatePhysics,
         UiAction::FoldPhysics,
+        UiAction::CancelBuild,
         UiAction::EditCurrentPattern,
         UiAction::Undo,
         UiAction::Redo,
@@ -194,6 +198,13 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec {
         label: "Plegar fisica (F6)",
         action: UiAction::FoldPhysics,
+        surface: Surface::Toolbar,
+    },
+    // Solo se pinta mientras se calcula (ver `ui::toolbar_entry`); en el palette siempre está y,
+    // sin cálculo, no hace nada.
+    ButtonSpec {
+        label: "Cancelar calculo (Esc)",
+        action: UiAction::CancelBuild,
         surface: Surface::Toolbar,
     },
     ButtonSpec {

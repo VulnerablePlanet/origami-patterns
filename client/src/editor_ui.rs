@@ -2233,6 +2233,30 @@ pub fn editor_build(
     out.feedback.0 = BuildFeedback::Computing;
 }
 
+/// «Cancelar» el cálculo del plegado 3D (botón, o `Escape` mientras calcula). Avisa al cálculo,
+/// libera el hueco y deja el aviso en reposo. NO toca el documento, el modelo 3D ni lo anotado de
+/// una construcción anterior: el resultado que llegue tarde se descarta en `poll`.
+///
+/// `Escape` solo cuenta mientras hay un cálculo en vuelo (fuera de eso es de las herramientas, que
+/// lo usan para deshacer un punto o quitar la selección: pueden actuar a la vez, es inocuo).
+pub fn editor_cancel_build(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+) {
+    // Drenado incondicional del reader, mismo criterio que el resto.
+    let button = actions.read().any(|m| m.0 == UiAction::CancelBuild);
+    let escape = keys.just_pressed(KeyCode::Escape) && build_task.is_computing();
+    if !(button || escape) || !build_task.cancel() {
+        return;
+    }
+    // «Calculando» ya no describe nada: el intento se abandonó.
+    if feedback.0 == BuildFeedback::Computing {
+        feedback.0 = BuildFeedback::Idle;
+    }
+}
+
 /// Recoge la construcción que lanzó [`editor_build`] cuando termina, y aplica
 /// su veredicto por el MISMO camino de documento-nuevo que candidatos (2.8) y
 /// presets (3.3): selección, feedback, resaltado, historial 3D y animación
@@ -3146,6 +3170,91 @@ mod reuse_tests {
         world.run_system_once(editor_build).unwrap();
         assert!(!computing(&world), "mismo documento: no recalcula");
         assert!(in_viewer(&world));
+    }
+
+    /// Lanza una construcción que NO acaba hasta que se la cancele (su `keep_going` es el de
+    /// «Cancelar»), para probar el botón sin carreras.
+    fn start_a_build_that_waits(world: &mut World) {
+        world.resource_mut::<EditorBuildTaskRes>().start_work(
+            doc(),
+            BuildRequest::Rigid,
+            |keep_going| {
+                while keep_going() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                None
+            },
+        );
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Computing;
+    }
+
+    fn press_cancel(world: &mut World) {
+        world.resource_mut::<Messages<UiActionMsg>>().write(UiActionMsg(UiAction::CancelBuild));
+    }
+
+    /// GARANTIZA: «Cancelar» detiene la construcción en vuelo, deja el aviso en reposo y NO toca
+    /// el documento ni lo construido antes.
+    #[test]
+    fn cancel_button_stops_the_build_and_touches_nothing_else() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        start_a_build_that_waits(&mut world);
+        assert!(computing(&world));
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(!computing(&world), "no queda tarea viva");
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        assert_eq!(world.resource::<EditorDocumentRes>().0, doc(), "el documento no cambia");
+        assert!(
+            world.resource::<Built3dRes>().reusable(&doc(), BuildRequest::Rigid).is_some(),
+            "lo construido antes sigue siendo reutilizable"
+        );
+    }
+
+    /// GARANTIZA: sin cálculo en vuelo «Cancelar» no hace nada (ni cambia un aviso que no es suyo).
+    #[test]
+    fn cancel_without_a_build_does_nothing() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Warning("aviso".into());
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Warning("aviso".into()));
+    }
+
+    /// GARANTIZA: Escape también cancela, pero SOLO mientras calcula (sin cálculo es de otros).
+    #[test]
+    fn escape_cancels_only_while_computing() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Escape);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        start_a_build_that_waits(&mut world);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(!computing(&world));
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+    }
+
+    /// GARANTIZA: un resultado que llega DESPUÉS de cancelar no cambia el modelo ni el panel.
+    #[test]
+    fn a_result_after_cancelling_changes_nothing() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        with_3d_resources(&mut world);
+        let before = world.resource::<FoldModelRes>().0.cp.vertices.len();
+        world.resource_mut::<EditorBuildTaskRes>().start_work(doc(), BuildRequest::Rigid, |_| {
+            // Tarda lo bastante como para que la cancelación llegue primero.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            Some(figure_protocol::BuildOutcome::Failed("tarde".to_string()))
+        });
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Computing;
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        world.run_system_once(editor_build_finish).unwrap();
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        assert_eq!(world.resource::<FoldModelRes>().0.cp.vertices.len(), before);
+        assert!(!computing(&world));
     }
 
     /// Pone en vuelo un veredicto ya decidido, sobre un documento con copia

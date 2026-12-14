@@ -591,7 +591,12 @@ impl Plugin for ClientPlugin {
                         )
                             .chain(),
                         // Lanzar y recoger la construcción 3D, en ese orden.
-                        (editor_ui::editor_build, editor_ui::editor_build_finish).chain(),
+                        (
+                            editor_ui::editor_cancel_build,
+                            editor_ui::editor_build,
+                            editor_ui::editor_build_finish,
+                        )
+                            .chain(),
                         editor_ui::editor_fold_physics,
                         editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).

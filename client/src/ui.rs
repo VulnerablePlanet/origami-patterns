@@ -651,19 +651,9 @@ fn toolbar(
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     let editing = editor_mode.0;
+    let computing = editor_feedback.0 == BuildFeedback::Computing;
     for spec in ui_panel::actions_in(Surface::Toolbar) {
-        let (visible, active) = match spec.action {
-            UiAction::ToggleEditor => (true, editing),
-            UiAction::BuildFromSketch => (editing, false),
-            // Plegado por física: alternativa al rígido, solo en el editor.
-            UiAction::FoldPhysics => (editing, false),
-            // Editar el patrón visible: solo tiene sentido EN 3D.
-            UiAction::EditCurrentPattern => (!editing, false),
-            UiAction::ToggleFoldPlayback => (!editing, false),
-            // Simular física: solo en 3D, como el plegado (8.7).
-            UiAction::SimulatePhysics => (!editing, false),
-            _ => (true, false),
-        };
+        let (visible, active) = toolbar_entry(spec.action, editing, computing);
         if !visible {
             continue;
         }
@@ -679,6 +669,25 @@ fn toolbar(
         if clicked {
             writer.write(UiActionMsg(spec.action));
         }
+    }
+}
+
+/// Si una acción de la barra se pinta y si está activa, según la vista (`editing`) y si hay un
+/// cálculo del plegado en curso (`computing`). Pura, para poder probarla sin egui.
+fn toolbar_entry(action: UiAction, editing: bool, computing: bool) -> (bool, bool) {
+    match action {
+        UiAction::ToggleEditor => (true, editing),
+        UiAction::BuildFromSketch => (editing, false),
+        // Plegado por física: alternativa al rígido, solo en el editor.
+        UiAction::FoldPhysics => (editing, false),
+        // «Cancelar» solo existe mientras se calcula, en cualquiera de las dos vistas.
+        UiAction::CancelBuild => (computing, false),
+        // Editar el patrón visible: solo tiene sentido EN 3D.
+        UiAction::EditCurrentPattern => (!editing, false),
+        UiAction::ToggleFoldPlayback => (!editing, false),
+        // Simular física: solo en 3D, como el plegado (8.7).
+        UiAction::SimulatePhysics => (!editing, false),
+        _ => (true, false),
     }
 }
 
@@ -896,6 +905,21 @@ mod feedback_note_tests {
         let (kind, text) = feedback_note(&nota).unwrap();
         assert_eq!(kind, NoteKind::Warning);
         assert_eq!(text, "Faltan los montes y valles: pulsa Calcular montes y valles");
+    }
+
+    /// GARANTIZA (spec fold-3d-responsiveness): «Cancelar» solo existe mientras se calcula, en
+    /// cualquiera de las dos vistas; y el resto de la barra no cambia por calcular.
+    #[test]
+    fn the_cancel_button_exists_only_while_computing() {
+        for editing in [true, false] {
+            assert!(!toolbar_entry(UiAction::CancelBuild, editing, false).0, "en reposo no se ve");
+            assert!(toolbar_entry(UiAction::CancelBuild, editing, true).0, "calculando se ve");
+        }
+        // Lo demás sigue como estaba.
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, true, true), (true, false));
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, false, false), (false, false));
+        assert_eq!(toolbar_entry(UiAction::ToggleEditor, true, false), (true, true));
+        assert_eq!(toolbar_entry(UiAction::EditCurrentPattern, false, true), (true, false));
     }
 
     /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.
