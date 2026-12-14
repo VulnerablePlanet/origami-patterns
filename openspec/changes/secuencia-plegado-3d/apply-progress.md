@@ -392,3 +392,60 @@ Los Miura de libro (1 GDL) no ganan nada: lo que cuesta es la rama, la continuac
 - Defecto hallado: F5 en una vista RÍGIDA de un patrón lento (Miura 16×16) congela el hilo principal 95,7 s (la tarea 3.6 solo cubre vistas de física). Detalle y demás advertencias en `verify-report.md`.
 - Pruebas: engine 710, editor-core 208, figure-protocol 111, formats 355, client `--lib` 1 839, schedules + panic_log 9; 0 fallos. fmt y clippy `-D warnings --all-targets` (workspace) limpios.
 - No se marca 4.3 (prueba manual del usuario). 4.4: el verify está hecho (PASS WITH WARNINGS); faltan notas de versión y el PR.
+
+## Lote 5 (L5.A a L5.F): arreglos de la verificacion del PR 1 (MERGE: lo anterior no se toca)
+
+Commits: `e516486` (A), `3b033e2` (B), `c3cc534` (C), el de F (Editar patron). D no cambia codigo.
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE | Notas |
+|---|---|---|---|
+| L5.A F5 sin sesion | `physics`: `la_trayectoria_ya_resuelta_se_adopta_sin_preguntar_al_solver` fallo (101 != 51 fotogramas: se resolvia de nuevo); `app`: `f5_sin_sesion_usa_la_trayectoria_del_modelo_rigido` fallo ("se uso la trayectoria del modelo") | verde | trayectoria ADULTERADA (x2) como prueba de que no se resuelve |
+| L5.A F5 con sesion rigida viva | `f5_con_sesion_rigida_viva_reutiliza_su_trayectoria` fallo | verde | `PhysicsView.rigid_adopted` (sesion que nace con recorrido completo) |
+| L5.A anotar SolveFailed | `una_sesion_de_fisica_anota_que_el_solver_rigido_ya_dijo_que_no` fallo (Unknown != SolveFailed), observado quitando la rama a mano | verde | el codigo se escribio junto al test; el ROJO se obtuvo desactivando la condicion |
+| L5.A equivalencia | `f5_sin_sesion_monta_la_misma_sesion_que_preguntando_al_solver` y `..._no_se_usa_si_los_objetivos_no_coinciden` pasan ANTES y DESPUES (son red de seguridad, no ROJO): fotogramas iguales bit a bit en 0, 0,37 y 1 | verde | Miura del generador |
+| L5.B Cancelar en la barra de estado | `the_status_bar_offers_cancel_only_while_computing_and_it_clicks` fallo (visible false, regla true) | verde | render egui headless con clic |
+| L5.C worker no arranca | NO se observo ROJO: el test se escribio con un stub y se corrio ya con la implementacion | verde | desviacion de proceso, declarada |
+| L5.F Editar patron | `edit_pattern_on_the_documents_own_3d_leaves_the_document_untouched` fallo (el documento cambia: rejilla 12/3/2 -> 0/0/0, ids y coordenadas) | verde | control `..._foreign_3d_still_adopts_it` |
+
+### L5.A (W1) F5 congelaba 95,7 s
+
+Causa: `physics_mode_toggle` sin sesion viva usaba `RigidHint::Unknown`, y `rigid_trajectory` repetia `bar_hinge_solve` en el hilo principal aunque el modelo rigido en pantalla ya tenia esa trayectoria. Hecho: `PhysicsSession::folded_from_pattern_with_solved(cp, .., &bar_hinge::FoldTrajectory)` y `_with_frames(.., &physics::FoldTrajectory)`; se reutilizan SOLO con `rigid_targets_match(cp)` y pasan por `better_side_up` y `rigid_trajectory_folds_it` (`adopt_solved_frames`/`adopt_positions`); si no coinciden, se pregunta al solver. `PhysicsView::with_rigid_hint` anota `SolveFailed` cuando la sesion se construye por fisica (el solver ya dijo que no), y `F5` posterior no pregunta.
+
+Medida: navegador headless, Miura de libro 16x16, vista rigida (0 % «(rigido)») y F5: ANTES una tarea de 95,7 s (verify-report); DESPUES ninguna tarea larga (>50 ms) en los 12 s siguientes ni despues; la vista pasa a fisica igual que antes (el solver la habia rechazado por `rigid_trajectory_folds_it`: mismo resultado, sin resolver).
+
+Llamadas restantes en el hilo principal que pueden repetir `bar_hinge_solve` (coste nativo `ci`):
+- `FoldModel::from_cp` en el arranque (candidato Miura 3x3, 12 pliegues): 1,2 ms; presets Domo (12): 1,2 ms, Puente (22): 5,9 ms; `load_preset` (con `validate_crease_pattern`) 1,7 y 6,4 ms; candidatos de la IA y cambio de candidato: la misma clase (gramatica pequena).
+- `presets.rs` (`bar_hinge_solve` en tests y carga de presets): igual que arriba.
+- F5 con sesion de fisica y pista `Unknown` que NO salio de un Construir 3D: pregunta UNA vez (luego se anota). Es el unico caso con riesgo en un patron grande; no se medio ninguno real (los patrones grandes salen del Construir 3D, que ya lleva la pista).
+- Doble resolucion DENTRO DEL WORKER: `run_build` con `BuildKind::Physics` valida (resuelve) y `physics()` vuelve a resolver en `rigid_trajectory` cuando el patron SI pliega rigido (hint `Unknown`). No bloquea la pagina (esta en el worker) pero duplica el tiempo de «Plegar fisica» en un patron grande rigido. Candidato: pasar `Validated.rigid` a `folded_from_pattern_with_solved`. No se hizo: fuera del alcance y sin prueba de ROJO barata.
+
+Segunda parte pedida (mandar al canal de build lo caro sin respuesta conocida): NO se hizo. Tras la primera parte los casos que quedan son (a) minusculos y medidos (<7 ms) o (b) el F5 sin pista sobre una sesion ajena al Construir 3D. Mandarlos al canal de build exige re-aplicar el resultado sobre una sesion/modelo ajeno al documento (`editor_build_finish` valida contra el documento) y es un cambio mayor sin caso real que lo pida.
+
+### L5.B (S2)
+
+`ui::status_bar` devuelve `true` si se pulso «Cancelar»; solo se pinta cuando `toolbar_entry(CancelBuild, ..)` lo permite (misma regla que la barra de herramientas) y `workspace_ui` escribe la misma `UiAction::CancelBuild`. Verificado en navegador (captura `l5-10.png`: «Calculando el plegado...» + «Cancelar» en la barra de estado).
+
+### L5.C (S1)
+
+Comprobado: SOLO la ranura `Build` tiene camino alternativo (`pending.fallback`: el pool en la pagina). La ranura `Figure` NO (`final_figure_web` no tiene fallback: `Crashed` -> `FigureState::Failed`/`Approximate`). Por eso la frase NO dice «el calculo continua en esta ventana» (seria falso para la figura): dice que el calculo del plegado completo no pudo arrancar en este navegador, que se queda la aproximacion, que no es un error del dibujo y que recargar puede arreglarlo. El error del navegador va aparte (`split_detail`, hover). La ranura Build cae a la pagina sin ningun aviso (no se anadio).
+
+### L5.D
+
+La etiqueta se queda «Cancelar calculo (Esc)»: las etiquetas de `ui_panel::BUTTONS` son ASCII a proposito («Plegar fisica», «Editar patron», «Simular en 3D») y `labels_announce_shortcut_and_are_ascii` lo exige; el texto de ayuda, en cambio, lleva acentos (`help_text_is_accented_not_ascii_stand_ins`).
+
+### L5.E (W3) tareas largas de 3-4 s al aplicar la figura/pista: CAUSA MEDIDA, sin arreglo
+
+Medida nativa (`ci`, waterbomb 3x3 por el camino de la app, temporal y no commiteada): aplicar figura y pista en el hilo principal son microsegundos: `poll` total 0,7 ms (peor 0,3 ms), `TrackPose::of` 1 us, `TrackCache::build` 0,23 ms, decodificar y ensamblar la pista (300 kB) 0,4 ms, `to_crease_pattern` 0,13 ms.
+Medida en navegador (Bookman, agent-browser `profiler start --categories devtools.timeline,v8.execute,disabled-by-default-v8.cpu_profiler`): las dos tareas largas (4 396 y 4 368 ms en esa pasada) son DOS fotogramas del bucle `requestAnimationFrame` de Bevy justo tras la rafaga de mensajes del worker de la figura; el 98 % de cada uno (6 338 de 6 471 muestras) es `WebGLRenderingContext.getProgramParameter`: el ENLACE de shaders de un pipeline nuevo (la primera vez que la pista gobierna el papel), sincrono en el hilo principal. No es codigo nuestro ni es proporcional al patron (waterbomb 3x3 y Bookman dan lo mismo).
+Candidatos: (1) precalentar los pipelines al arrancar (entidad invisible con el mismo material/malla en la pantalla de carga): coste medio, riesgo bajo, pero solo se puede probar en navegador; (2) reducir las variantes de pipeline que usa la pista (compartir material con el papel rigido): coste alto y toca el render; (3) pedir `KHR_parallel_shader_compile` a wgpu: depende de la version de Bevy. Salvedad: se midio en Chromium headless (rasterizador por software, el enlace de shaders es mucho mas lento que en una GPU real); en GPU real puede ser decenas de ms. No se arregla sin medir en una GPU real.
+
+### L5.F (S3) 2D -> 3D -> 2D dejaba «Sin guardar» y la diagonal a 0
+
+Causa: NO es ir a 3D ni volver con la tecla E (probado en navegador: «Guardado» y rejilla intacta). Es la accion «Editar patron (Ctrl+E)»: `edit_current_pattern` reimportaba SIEMPRE el CP como documento nuevo (`document_from_crease_pattern`) aunque el 3D fuera el del propio documento. Medido: rejilla V 29, H 4, 45 0 -> V 29, H 29; en el test, rejilla 12/3/2 -> 0/0/0, elementos renumerados y vertices con ruido de 1e-13. Si, PUEDE cambiar el archivo guardado: queda «Sin guardar» y el autoguardado escribe esa copia.
+Arreglo: `shows_the_documents_own_pattern(document, cp)` (el CP del documento planarizado, comparado serializado, es el que se ve) -> vuelve al editor SIN adoptar nada. Con un 3D ajeno (preset, candidato) sigue importando. Verificado en navegador con el dist nuevo (Miura 16x16: «Guardado» tras Ctrl+E).
+
+### Cierre
+
+fmt limpio; clippy `-D warnings --all-targets` limpio (engine, client, editor-core, figure-protocol, figure-worker); `cargo check` wasm32 limpio (client, figure-worker). Pruebas `--profile ci`: engine + editor-core + figure-protocol + figure-worker 1 031 pasan, 0 fallan, 55 ignoradas; client `--lib` 1 847 pasan, 11 ignoradas; `--test schedules --test panic_log` 9 pasan. `trunk build --release --locked`: OK (7 min 25 s, con CPU compartida); `client/dist` reconstruido y servido en 8081 (PID 23108, sin tocar).

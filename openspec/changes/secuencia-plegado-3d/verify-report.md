@@ -134,15 +134,15 @@ Observaciones del navegador que NO son regresión (medidas también con el dist 
 **CRITICAL**: ninguno.
 
 **WARNING**
-- **W1. F5 en una vista rígida de un patrón lento congela la pestaña.** Reproducción: importar `miura16.fold` (Miura de libro 16×16, generado con `gen_miura.py` del scratchpad), «Simular en 3D», esperar a que el build entregue (110–271 s) y pulsar F5 con la vista rígida (0 % «(rígido)») ya mostrada: una sola tarea larga de **95,7 s** en el hilo principal (hueco de latido de 95 842 ms; en una pasada anterior el cliente del navegador sustituyó la pestaña a los ~90 s). Causa probable (no depurada): la tarea 3.6 solo reutiliza la pista `SolveFailed` en vistas de FÍSICA; una vista rígida sigue entrando por `folded_from_pattern` con `RigidHint::Unknown` y repite `bar_hinge_solve` en el hilo principal. Es el mismo bloqueo que el cambio quiere eliminar por otra puerta. Tras F5 la vista pasó a «Plegado aproximado… estirado un 10 %» (física). Preexistente, pero no cubierto por ningún escenario de las specs.
+- **[RESUELTO en el Lote 5] W1. F5 en una vista rígida de un patrón lento congela la pestaña.** Reproducción: importar `miura16.fold` (Miura de libro 16×16, generado con `gen_miura.py` del scratchpad), «Simular en 3D», esperar a que el build entregue (110–271 s) y pulsar F5 con la vista rígida (0 % «(rígido)») ya mostrada: una sola tarea larga de **95,7 s** en el hilo principal (hueco de latido de 95 842 ms; en una pasada anterior el cliente del navegador sustituyó la pestaña a los ~90 s). Causa probable (no depurada): la tarea 3.6 solo reutiliza la pista `SolveFailed` en vistas de FÍSICA; una vista rígida sigue entrando por `folded_from_pattern` con `RigidHint::Unknown` y repite `bar_hinge_solve` en el hilo principal. Es el mismo bloqueo que el cambio quiere eliminar por otra puerta. Tras F5 la vista pasó a «Plegado aproximado… estirado un 10 %» (física). Preexistente, pero no cubierto por ningún escenario de las specs.
 - **W2. El build del Miura 16×16 es muy variable**: 110 s en una pasada, 271 s en otra (misma máquina; probablemente carga ajena). La UI se mantuvo viva en ambas.
-- **W3. Tareas largas de 3–4 s al aplicar la figura/pista** (Bookman, waterbomb 3×3) en el hilo principal; preexistentes (el dist anterior: 3,35 s), con ~0,7 s más en Bookman (puede ser ruido). Para Hu Tao no se alcanzaron en la ventana observada.
+- **[CAUSA MEDIDA en el Lote 5, sin arreglo: enlace de shaders WebGL, ver apply-progress] W3. Tareas largas de 3–4 s al aplicar la figura/pista** (Bookman, waterbomb 3×3) en el hilo principal; preexistentes (el dist anterior: 3,35 s), con ~0,7 s más en Bookman (puede ser ruido). Para Hu Tao no se alcanzaron en la ventana observada.
 - (W4 de proceso, desviación 2 de arriba; W5 desviación 3 y 4.)
 
 **SUGGESTION**
-- S1. Cuando el worker no arranca, el panel «Plegado aproximado» muestra el error técnico completo («Failed to execute 'importScripts' on 'WorkerGlobalScope'…»); mejor una frase llana y el detalle en el hover.
-- S2. «Cancelar» también junto a «Calculando el plegado…» (como decía el design).
-- S3. Ir 2D → 3D → 2D deja «Sin guardar» y la diagonal a 0 (preexistente).
+- [RESUELTO Lote 5] S1. Cuando el worker no arranca, el panel «Plegado aproximado» muestra el error técnico completo («Failed to execute 'importScripts' on 'WorkerGlobalScope'…»); mejor una frase llana y el detalle en el hover.
+- [RESUELTO Lote 5] S2. «Cancelar» también junto a «Calculando el plegado…» (como decía el design).
+- [RESUELTO Lote 5: era «Editar patron», no la tecla E] S3. Ir 2D → 3D → 2D deja «Sin guardar» y la diagonal a 0 (preexistente).
 - S4. `figure-worker_bg.wasm` crece 45 %: vigilar si el despliegue web lo nota.
 
 ## No verificado (para la prueba manual del usuario, 4.3)
@@ -152,3 +152,8 @@ Escritorio (UI viva y Cancelar en vivo); el afinado arrancando de verdad en un p
 ## Veredicto
 
 **PASS WITH WARNINGS.** Todo lo que el PR 1 promete se cumple y está medido: Hu Tao pasa de una tarea de 194 s a un build de 0,6 s en un worker con tareas largas ≤ 96 ms, el build se cancela por clic y por Esc sin tocar el worker de la figura, el fallback funciona y el borde señala las 4 tiras sin falsas alarmas en el corpus. Pendiente decidir W1 (F5 en vistas rígidas lentas) antes o después del PR.
+
+
+## Actualizacion tras el Lote 5
+
+W1: F5 sobre la vista rigida del Miura 16x16 ya no produce ninguna tarea larga (antes 95,7 s). S1, S2 y S3 resueltos (S3 afectaba tambien al archivo guardado por el autoguardado). W3: causa medida (enlace de shaders WebGL en 2 fotogramas, no codigo propio), pendiente de medir en GPU real; sin arreglo. Detalle y cifras en `apply-progress.md`, Lote 5.
