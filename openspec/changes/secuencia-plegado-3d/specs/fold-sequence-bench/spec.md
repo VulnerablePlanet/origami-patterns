@@ -43,6 +43,16 @@ Los criterios de aceptación (umbrales por métrica) MUST fijarse y commitearse 
 - WHEN se compara el commit de criterios con el de la primera medición
 - THEN el de criterios es anterior
 
+### Requirement: un límite superado abre una investigación
+
+Los criterios son OBJETIVOS de calidad, no un límite para el usuario. La app MUST NOT rechazar, ocultar ni bloquear un patrón por no cumplirlos. Cada criterio que un patrón incumpla MUST llevar en el informe la causa medida (o «causa sin identificar», nunca una supuesta) y las soluciones evaluadas con su coste y su riesgo. MUST NOT relajarse un umbral para dar por bueno un patrón. [M]
+
+#### Scenario: patrón que incumple
+- GIVEN un patrón cuyo estirado p99 supera el objetivo
+- WHEN se emite el informe
+- THEN su fila dice qué tramos y operaciones lo causan y qué soluciones se evaluaron
+- AND la app sigue abriendo y plegando ese patrón
+
 ### Requirement: banco ignorado por defecto y reproducible
 
 El banco MUST ser `#[ignore]` y MUST NOT ejecutarse en el CI por defecto. MUST ser reproducible: mismo corpus y mismo comando dan el mismo informe dentro de la tolerancia medida entre plataformas, no bit a bit. MUST NOT compararse con huellas exactas. [M]

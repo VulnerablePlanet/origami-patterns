@@ -217,7 +217,7 @@ El worker no lo cubre ningún test nativo. Se cierra con una prueba manual web: 
 - **Salida:** tabla Markdown por consola y JSONL en `SECUENCIA_OUT`. `SECUENCIA_SOLO` filtra.
 - **Criterios:** `figure-protocol/tests/fixtures/sequence_criteria.json`, con una función pura `evaluate(fila, criterios)` y un test NO ignorado que lo parsea. `serde_json` entra como dev-dependency solo para este archivo, nunca para el cable.
 
-Valores propuestos, que el usuario confirma antes de commitear: aproximado ≤ 25 % de la barra; estirado p99 ≤ 0,10; tiempo total ≤ 120 s la primera vez para ~500 pliegues; traspaso no mayor que la línea base; barra al 100 %; tolerancia entre repeticiones del 5 % relativo (tiempo, informativo). Ya se conocen cifras sueltas (Bookman 6/6, estirado 0,28-0,41): el JSON lo dice.
+**Valores aprobados por el usuario el 2026-12-14**, como objetivos y no como límite: ningún patrón se rechaza por incumplirlos, y cada incumplimiento exige causa medida y soluciones evaluadas. Aproximado ≤ 25 % de la barra; estirado p99 ≤ 0,10; tiempo total ≤ 120 s la primera vez para ~500 pliegues; traspaso no mayor que la línea base; barra al 100 %; tolerancia entre repeticiones del 5 % relativo (tiempo, informativo). Ya se conocen cifras sueltas (Bookman 6/6, estirado 0,28-0,41): el JSON lo dice.
 
 ## Fase 3: candidatos y puerta (sin diseñar)
 
@@ -265,5 +265,6 @@ Valores propuestos, que el usuario confirma antes de commitear: aproximado ≤ 2
 ## Preguntas abiertas
 
 - [x] **Corregir propuesta y spec** (H2): cambiar «el v3 de Hu Tao» por «las tiras de borde de Hu Tao». Bloquea la tarea 7, no las anteriores.
-- [ ] ¿Confirma el usuario los valores del JSON de criterios? Bloquea el PR 2.
+- [x] ¿Confirma el usuario los valores del JSON de criterios? Sí (2026-12-14), como objetivos.
+- [ ] 12×12 y 5×5: J tiene núcleo de verdad y la ruta rápida no certifica. El tope de D5 es provisional: hay que investigar la causa y evaluar soluciones, no dejarlo como límite.
 - [ ] ¿Puede exportar el dragón asignado y los checkerboards en `.fold`? Sin ellos no se cumple el corpus mínimo.
