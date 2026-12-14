@@ -61,6 +61,7 @@ mod math;
 mod measure;
 mod mesh;
 mod model;
+mod spike;
 mod stage;
 mod staged;
 
