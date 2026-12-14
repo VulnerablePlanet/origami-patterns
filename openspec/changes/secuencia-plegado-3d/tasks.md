@@ -67,7 +67,7 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 - [x] 5.3 Producir el dragón asignado con el pipeline existente (ajustar a rejilla, aceptar líneas grises, calcular; ver `formats/tests/dragon_rejilla_test.rs`, `dragon_interpretar_test.rs`) y guardarlo FUERA del repo en `ORIGAMI_FOLD_DIR`. Los 11 checkerboards ya existen.
 - [x] 5.4 `figure-protocol/tests/sequence_bench_test.rs` (`#[ignore]`): corpus desde `ORIGAMI_FOLD_DIR` (sin variable: «OMITIDO»); hash por archivo; nunca commitear patrones.
 - [x] 5.5 Métricas: % aproximado, estirado p99, traspaso, tiempos/`work_units`, barra y veto rígido, operaciones por tramo; tabla Markdown y JSONL (`SECUENCIA_OUT`, `SECUENCIA_SOLO`).
-- [ ] 5.6 Informe de línea base y repetición dentro del 5 %.
+- [x] 5.6 Informe de línea base y repetición dentro del 5 %.
 - [ ] 5.7 Cierre y PR 2.
 
 # PR 3 (Fase 3)
