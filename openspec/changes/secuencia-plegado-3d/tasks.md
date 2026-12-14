@@ -37,7 +37,7 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 - [x] 3.1 Commit 8 ROJO `figure-protocol/src/build.rs`: `run_build_miura_ready`, `run_build_non_rigid_physics`, `run_build_keep_going_falso_none`. VERDE `run_build` (mudar `compute_build`).
 - [x] 3.2 ROJO ida y vuelta de `BuildOutcome` (la sesión decodificada da los mismos pasos); VERDE serde en `physics.rs`, `ccd`, `fold_state`, `flat_fold`, `kawasaki`, `maekawa`, `validate`; afinado `#[serde(skip)]`.
 - [x] 3.3 ROJO `serve.rs`: petición de build → un solo `Built`; petición de figura igual. VERDE `BuildWireRequest`, `WorkerMsg::Built`, `PROTOCOL` 7→8 (una sola vez).
-- [ ] 3.4 ROJO `run.rs`: patrón con tira rota → `BorderStrip` tras locales y antes de caras; abanico → `BorderFan`. VERDE `report_verdict`; causas al final del enum.
+- [x] 3.4 ROJO `run.rs`: patrón con tira rota → `BorderStrip` tras locales y antes de caras; abanico → `BorderFan`. VERDE `report_verdict`; causas al final del enum.
 - [ ] 3.5 Commit 9 ROJO `client/src/build_task.rs`: `cancel_libera_hueco`, `built_con_job_viejo_no_cambia_modelo`; botón solo calculando. VERDE canal + `job` + `AtomicBool`/`catch_unwind`; `UiAction::CancelBuild` en `ui.rs`, `ui_panel.rs`, `editor_ui.rs`; corregir doc de `build_task.rs`.
 - [ ] 3.6 ROJO `app.rs`: `f5_con_sesion_viva_usa_solve_failed`. VERDE F5 reutiliza el `RigidHint` de `PhysicsView`.
 - [ ] 3.7 Commit 10 VERDE `client/src/worker_slot.rs` (`Slot::Figure`/`Slot::Build`, extraído de `final_figure_web.rs`); build web con `terminate()` al cancelar y al entregar.

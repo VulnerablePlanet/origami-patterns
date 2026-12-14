@@ -412,6 +412,8 @@ fn item_of(c: &Culprit) -> FailureItem {
              papel."
         }
         CulpritCause::PinchFace => "El papel se pellizca aquí: las capas se atravesarían.",
+        // Provisional (tarea 3.4): el texto propio de borde llega en la 3.8.
+        CulpritCause::BorderFan | CulpritCause::BorderStrip => "Defecto en el borde del papel.",
     };
     FailureItem { text: text.to_string(), detail: c.text.clone(), geom: c.geom.clone() }
 }

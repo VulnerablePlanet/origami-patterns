@@ -232,6 +232,9 @@ fn un_vertice_perturbado_da_culpables_dentro_de_su_vecindad_cerrada() {
                 | CulpritCause::Kawasaki
                 | CulpritCause::Maekawa
                 | CulpritCause::OddDegree
+                // El vecino de borde de `v`: mover `v` desplaza el pliegue que los une y el abanico
+                // de ese vertice de borde deja de aplanarse. Sigue dentro de N[v].
+                | CulpritCause::BorderFan
         ));
     }
     assert!(contiene_v, "el culpable v falta");

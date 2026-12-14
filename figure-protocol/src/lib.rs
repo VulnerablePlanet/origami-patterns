@@ -312,6 +312,12 @@ pub enum CulpritCause {
     /// Vertice cuyos angulos no cumplen Kawasaki: ninguna asignacion lo arregla, hay que mover,
     /// anadir o quitar un pliegue.
     Kawasaki,
+    /// Vertice del BORDE cuyos pliegues no se pueden aplanar (abanico roto). Solo se acusa cuando
+    /// no hay figura; no vota en el veredicto (ADR-0009: avisa, no veta).
+    BorderFan,
+    /// Tira rota del borde: dos pliegues perpendiculares seguidos en el mismo lado, con la misma
+    /// M/V y un tramo entre ellos mas corto que sus dos vecinos.
+    BorderStrip,
 }
 
 /// Un culpable: la causa, un texto para la persona y su geometria en el PAPEL.
