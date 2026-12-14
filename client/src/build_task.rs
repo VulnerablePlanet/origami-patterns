@@ -287,13 +287,41 @@ pub struct PendingBuild {
     job: u64,
     /// Por aquí llega el resultado (`Built`) o el pánico (`Crashed`).
     inbox: Mutex<Receiver<WorkerMsg>>,
-    /// Bandera de cancelación que lee el cálculo (`keep_going`).
-    cancel: Arc<AtomicBool>,
+    /// Cómo se avisa al cálculo de que pare.
+    canceller: Canceller,
     snapshot: EditorDocument,
     request: BuildRequest,
+    /// Con un worker remoto: el patrón y el tipo, para repetir el cálculo en el pool si el
+    /// worker no puede arrancar (el camino de siempre).
+    fallback: Option<(CreasePattern, BuildKind)>,
     /// Para que los tests cuelen mensajes en el canal de ESTE trabajo.
     #[cfg(test)]
     inject: Sender<WorkerMsg>,
+}
+
+/// Cómo se avisa a un cálculo en vuelo de que pare.
+enum Canceller {
+    /// Hilo del pool: una bandera que su `keep_going` lee.
+    Flag(Arc<AtomicBool>),
+    /// Web Worker: `terminate()` (el bucle del worker es síncrono, no atiende mensajes).
+    Remote(Arc<dyn Fn() + Send + Sync>),
+}
+
+impl Canceller {
+    /// Pide que pare: la bandera, o terminar el worker.
+    fn stop(&self) {
+        match self {
+            Canceller::Flag(flag) => flag.store(true, Ordering::Relaxed),
+            Canceller::Remote(terminate) => terminate(),
+        }
+    }
+
+    /// Entregado el resultado: un worker se TERMINA (devuelve su memoria); un hilo ya acabó solo.
+    fn release(&self) {
+        if let Canceller::Remote(terminate) = self {
+            terminate();
+        }
+    }
 }
 
 /// Construcción 3D en curso (como mucho una).
@@ -320,11 +348,28 @@ pub enum BuildPoll {
 
 impl EditorBuildTaskRes {
     /// Lanza el cálculo de `cp`, que sale de `snapshot`.
+    ///
+    /// Escritorio: una tarea del pool con cancelación cooperativa. Web: el worker de build, que se
+    /// cancela con `terminate()` (ver el módulo).
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn start(&mut self, cp: CreasePattern, snapshot: EditorDocument, request: BuildRequest) {
         let kind = BuildKind::from(request);
         self.start_work(snapshot, request, move |keep_going| {
             figure_protocol::run_build(cp, kind, keep_going)
         });
+    }
+
+    /// Lanza el cálculo de `cp` (web): en el worker de build, con el pool como respaldo.
+    #[cfg(target_arch = "wasm32")]
+    pub fn start(&mut self, cp: CreasePattern, snapshot: EditorDocument, request: BuildRequest) {
+        use crate::worker_slot::{self, Slot};
+        self.start_remote(
+            cp,
+            snapshot,
+            request,
+            |job, bytes, sender| worker_slot::start(Slot::Build, job, bytes, sender),
+            Arc::new(|| worker_slot::cancel(Slot::Build)),
+        );
     }
 
     /// Lanza `work` fuera del hilo de la ventana. `work` recibe el `keep_going` de la
@@ -365,9 +410,45 @@ impl EditorBuildTaskRes {
         self.pending = Some(PendingBuild {
             job,
             inbox: Mutex::new(inbox),
-            cancel,
+            canceller: Canceller::Flag(cancel),
             snapshot,
             request,
+            fallback: None,
+            #[cfg(test)]
+            inject: tx,
+        });
+    }
+
+    /// Lanza el cálculo de `cp` en un worker REMOTO (la web): `launch` recibe el `job`, los bytes
+    /// de la petición (`BuildWireRequest`) y el extremo del canal por el que contestará el worker;
+    /// `terminate` lo mata (al cancelar, al entregar y al caer al camino de siempre).
+    ///
+    /// Si el worker no puede arrancar (`worker_slot::is_unavailable`), `poll` repite el cálculo en
+    /// el pool —el camino de siempre—: no se puede cancelar, pero no deja el botón muerto.
+    pub fn start_remote<L>(
+        &mut self,
+        cp: CreasePattern,
+        snapshot: EditorDocument,
+        request: BuildRequest,
+        launch: L,
+        terminate: Arc<dyn Fn() + Send + Sync>,
+    ) where
+        L: FnOnce(u64, Vec<u8>, Sender<WorkerMsg>),
+    {
+        self.cancel();
+        self.last_job += 1;
+        let job = self.last_job;
+        let kind = BuildKind::from(request);
+        let (tx, inbox) = channel();
+        let wire = figure_protocol::BuildWireRequest::new(job, cp.clone(), kind);
+        launch(job, figure_protocol::encode(&wire), tx.clone());
+        self.pending = Some(PendingBuild {
+            job,
+            inbox: Mutex::new(inbox),
+            canceller: Canceller::Remote(terminate),
+            snapshot,
+            request,
+            fallback: Some((cp, kind)),
             #[cfg(test)]
             inject: tx,
         });
@@ -378,7 +459,7 @@ impl EditorBuildTaskRes {
     pub fn cancel(&mut self) -> bool {
         match self.pending.take() {
             Some(pending) => {
-                pending.cancel.store(true, Ordering::Relaxed);
+                pending.canceller.stop();
                 true
             }
             None => false,
@@ -451,32 +532,56 @@ impl EditorBuildTaskRes {
         }
         // Un candado envenenado solo puede venir de un pánico del que recibe: se sigue con lo que hay.
         let inbox = pending.inbox.lock().unwrap_or_else(|e| e.into_inner());
-        let done = loop {
+        let step = loop {
             match inbox.try_recv() {
                 // Un resultado de otro trabajo (cancelado o sustituido) no es de este.
                 Ok(WorkerMsg::Built { job, outcome }) if job == pending.job => {
-                    break computation_of(*outcome);
+                    break Step::Done(computation_of(*outcome));
                 }
                 Ok(WorkerMsg::Crashed { job, message })
                     if job.is_none() || job == Some(pending.job) =>
                 {
-                    break BuildComputation::Failed(format!(
+                    // El worker no pudo ARRANCAR: se vuelve al camino de siempre. Un pánico
+                    // dentro de su cálculo no: repetirlo aquí tumbaría la página.
+                    if crate::worker_slot::is_unavailable(&message) && pending.fallback.is_some() {
+                        break Step::Fallback;
+                    }
+                    break Step::Done(BuildComputation::Failed(format!(
                         "El cálculo del plegado se interrumpió: {message}"
-                    ));
+                    )));
                 }
                 Ok(_) => continue,
                 Err(TryRecvError::Empty) => return BuildPoll::Computing,
                 Err(TryRecvError::Disconnected) => {
-                    break BuildComputation::Failed(
+                    break Step::Done(BuildComputation::Failed(
                         "El cálculo del plegado terminó sin dar resultado.".to_string(),
-                    );
+                    ));
                 }
             }
         };
         drop(inbox);
-        self.pending = None;
-        BuildPoll::Done(done)
+        let pending = self.pending.take().expect("estaba en vuelo");
+        // Entregado o abandonado: un worker se termina (su memoria vuelve; uno que ya murió, se
+        // limpia).
+        pending.canceller.release();
+        match step {
+            Step::Done(done) => BuildPoll::Done(done),
+            Step::Fallback => {
+                let (cp, kind) = pending.fallback.expect("se comprobó que lo había");
+                self.start_work(pending.snapshot, pending.request, move |keep_going| {
+                    figure_protocol::run_build(cp, kind, keep_going)
+                });
+                BuildPoll::Computing
+            }
+        }
     }
+}
+
+/// Qué hacer con lo que llegó por el canal.
+enum Step {
+    Done(BuildComputation),
+    /// El worker no arrancó: repetir en el pool.
+    Fallback,
 }
 
 fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
@@ -809,6 +914,141 @@ mod tests {
         });
         assert!(matches!(res.poll(&EditorDocument::default(), true), BuildPoll::Stale));
         assert!(wait_until(|| acabo.load(Ordering::SeqCst)));
+    }
+
+    // ---- Camino REMOTO (el Web Worker de la web), probado en nativo con un worker de mentira ----
+
+    use figure_protocol::BuildWireRequest;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering as Ord_};
+    use std::sync::Arc as Rc_;
+
+    /// Un «worker» de mentira: cuenta los `terminate()` y apunta qué se le pidió.
+    #[derive(Default)]
+    struct FakeWorker {
+        terminated: Rc_<AtomicUsize>,
+        job: Rc_<AtomicU64>,
+        asked: Rc_<std::sync::Mutex<Option<BuildWireRequest>>>,
+    }
+
+    impl FakeWorker {
+        fn start(&self, res: &mut EditorBuildTaskRes, doc: &EditorDocument, req: BuildRequest) {
+            let (job, asked) = (Rc_::clone(&self.job), Rc_::clone(&self.asked));
+            let terminated = Rc_::clone(&self.terminated);
+            res.start_remote(
+                miura(),
+                doc.clone(),
+                req,
+                move |j, bytes, _tx| {
+                    job.store(j, Ord_::SeqCst);
+                    *asked.lock().unwrap() = figure_protocol::decode(&bytes).ok();
+                },
+                Rc_::new(move || {
+                    terminated.fetch_add(1, Ord_::SeqCst);
+                }),
+            );
+        }
+        fn terminated(&self) -> usize {
+            self.terminated.load(Ord_::SeqCst)
+        }
+        fn job(&self) -> u64 {
+            self.job.load(Ord_::SeqCst)
+        }
+    }
+
+    /// GARANTIZA: lo que se manda al worker es la petición de build del protocolo, con el `job` y
+    /// el tipo pedidos.
+    #[test]
+    fn remoto_manda_la_peticion_de_build_del_protocolo() {
+        let (worker, doc) = (FakeWorker::default(), doc_with_a_crease());
+        let mut res = EditorBuildTaskRes::default();
+        worker.start(&mut res, &doc, BuildRequest::Physics);
+        assert!(res.is_computing());
+        let asked = worker.asked.lock().unwrap().take().expect("se mandó una petición legible");
+        assert_eq!(asked.magic, figure_protocol::BUILD_MAGIC);
+        assert_eq!(asked.protocol, figure_protocol::PROTOCOL);
+        assert_eq!(asked.job, worker.job());
+        assert_eq!(asked.request, BuildKind::Physics);
+        assert_eq!(asked.cp.creases.len(), miura().creases.len());
+    }
+
+    /// GARANTIZA: «Cancelar» termina el worker (UNA vez) y libera el hueco; sin cálculo no
+    /// termina nada.
+    #[test]
+    fn remoto_cancelar_termina_el_worker_una_vez() {
+        let (worker, doc) = (FakeWorker::default(), doc_with_a_crease());
+        let mut res = EditorBuildTaskRes::default();
+        worker.start(&mut res, &doc, BuildRequest::Rigid);
+        assert!(res.cancel());
+        assert!(!res.is_computing());
+        assert_eq!(worker.terminated(), 1);
+        assert!(!res.cancel());
+        assert_eq!(worker.terminated(), 1, "sin cálculo no hay nada que terminar");
+    }
+
+    /// GARANTIZA: al ENTREGAR el resultado el worker se termina (devuelve su memoria), y un
+    /// resultado de otro `job` ni se entrega ni lo termina.
+    #[test]
+    fn remoto_entregado_termina_el_worker() {
+        let (worker, doc) = (FakeWorker::default(), doc_with_a_crease());
+        let mut res = EditorBuildTaskRes::default();
+        worker.start(&mut res, &doc, BuildRequest::Rigid);
+        res.inject(WorkerMsg::Built { job: worker.job() + 7, outcome: Box::new(failed("ajeno")) });
+        assert!(matches!(res.poll(&doc, true), BuildPoll::Computing));
+        assert_eq!(worker.terminated(), 0, "un resultado ajeno no termina nada");
+        res.inject(WorkerMsg::Built { job: worker.job(), outcome: Box::new(failed("mío")) });
+        match res.poll(&doc, true) {
+            BuildPoll::Done(BuildComputation::Failed(t)) => assert_eq!(t, "mío"),
+            otro => panic!("debía entregarse: {otro:?}"),
+        }
+        assert_eq!(worker.terminated(), 1);
+        assert!(!res.is_computing());
+    }
+
+    /// GARANTIZA: si el worker NO PUEDE ARRANCAR el cálculo cae al camino de siempre (el pool, en
+    /// el hilo de la página en la web) en vez de dejar un botón muerto, y el resultado es el
+    /// mismo que sin worker.
+    #[test]
+    fn un_worker_que_no_arranca_cae_al_camino_de_siempre() {
+        AsyncComputeTaskPool::get_or_init(TaskPool::new);
+        let (worker, doc) = (FakeWorker::default(), doc_with_a_crease());
+        let mut res = EditorBuildTaskRes::default();
+        worker.start(&mut res, &doc, BuildRequest::Rigid);
+        res.inject(crate::worker_slot::unavailable(Some(worker.job()), "no carga"));
+        assert!(
+            matches!(res.poll(&doc, true), BuildPoll::Computing),
+            "sigue calculando, ahora aquí"
+        );
+        assert!(res.is_computing());
+        assert_eq!(worker.terminated(), 1, "el worker muerto se limpia");
+        match poll_until_settled(&mut res, &doc) {
+            BuildPoll::Done(BuildComputation::Ready(model)) => {
+                let fresh = FoldModel::from_cp(miura()).unwrap();
+                assert_eq!(model.trajectory.frames.len(), fresh.trajectory.frames.len());
+            }
+            otro => panic!("el camino de siempre debía dar el Miura listo: {otro:?}"),
+        }
+        assert_eq!(worker.terminated(), 1, "no se termina dos veces");
+    }
+
+    /// GARANTIZA: un pánico DENTRO del worker NO se repite en el hilo de la página (la tumbaría
+    /// entera): es un fallo y se cuenta.
+    #[test]
+    fn un_panico_del_worker_no_cae_al_camino_de_siempre() {
+        let (worker, doc) = (FakeWorker::default(), doc_with_a_crease());
+        let mut res = EditorBuildTaskRes::default();
+        worker.start(&mut res, &doc, BuildRequest::Rigid);
+        res.inject(WorkerMsg::Crashed {
+            job: None,
+            message: "panico en el worker: index out of bounds".to_string(),
+        });
+        match res.poll(&doc, true) {
+            BuildPoll::Done(BuildComputation::Failed(t)) => {
+                assert!(t.contains("index out of bounds"), "{t}")
+            }
+            otro => panic!("un pánico del worker es un fallo: {otro:?}"),
+        }
+        assert!(!res.is_computing());
+        assert_eq!(worker.terminated(), 1);
     }
 
     /// GARANTIZA: la tarea en vuelo recuerda qué se pidió, para anotarlo al

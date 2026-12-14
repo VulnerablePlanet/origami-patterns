@@ -110,3 +110,4 @@ pub mod web_import;
 pub mod web_startup;
 pub mod web_storage;
 pub mod web_tabs;
+pub mod worker_slot;
