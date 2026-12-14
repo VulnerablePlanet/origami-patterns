@@ -668,7 +668,12 @@ fn notice_ui(
     view_button: bool,
 ) -> Option<PanelAction> {
     ui.colored_label(tone_color(tone), egui::RichText::new(title).strong());
-    ui.label(summary);
+    // La frase llana se ve; el detalle técnico (si lo hay) solo al pasar el ratón.
+    let (plain, detail) = crate::final_figure::split_detail(summary);
+    let label = ui.label(plain);
+    if let Some(detail) = detail {
+        label.on_hover_text(detail);
+    }
     let mut action = None;
     let groups = group_items(items);
     for group in groups.iter().take(MAX_LISTED) {

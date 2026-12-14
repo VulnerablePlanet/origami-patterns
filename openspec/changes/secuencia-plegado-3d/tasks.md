@@ -51,6 +51,15 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 - [ ] 4.3 Prueba manual del usuario (Hu Tao web, ver mover, cancelar, repetir).
 - [ ] 4.4 `sdd-verify`, notas de versión (pistas recalculadas una vez) y PR a staging.
 
+## Lote 5: arreglos de la verificacion del PR 1 (W1, S1, S2, S3, W3)
+
+- [x] L5.A (W1) ROJO `app.rs`: `f5_sin_sesion_usa_la_trayectoria_del_modelo_rigido`, `f5_con_sesion_rigida_viva_reutiliza_su_trayectoria`, `una_sesion_de_fisica_anota_que_el_solver_rigido_ya_dijo_que_no`; `physics.rs`: `la_trayectoria_ya_resuelta_se_adopta_sin_preguntar_al_solver`. VERDE `folded_from_pattern_with_solved` / `_with_frames` (misma comprobacion `rigid_targets_match`, `better_side_up`, `rigid_trajectory_folds_it`).
+- [x] L5.B (S2) ROJO `ui.rs::the_status_bar_offers_cancel_only_while_computing_and_it_clicks`. VERDE «Cancelar» en la barra de estado, misma accion y regla.
+- [x] L5.C (S1) frase llana con el detalle tecnico en el hover (`failure_of_crash`, `split_detail`).
+- [x] L5.D etiqueta del boton: se deja en ASCII (un test lo exige, ver apply-progress).
+- [x] L5.E (W3) investigado: ver apply-progress.
+- [x] L5.F (S3) investigado: ver apply-progress.
+
 # PR 2 (Fase 2: banco)
 
 - [ ] 5.1 `figure-protocol/tests/fixtures/sequence_criteria.json` con los valores del diseño; **confirmación del usuario antes de commitear**; commit propio ANTES de medir.

@@ -266,8 +266,44 @@ pub fn failure_of_verdict(verdict: &FigureVerdict) -> Option<FigureFailure> {
     }
 }
 
+/// Separa la frase llana del detalle técnico de un resumen (ver [`with_detail`]).
+pub fn split_detail(summary: &str) -> (&str, Option<&str>) {
+    match summary.split_once(DETAIL_MARK) {
+        Some((plain, detail)) => (plain, Some(detail)),
+        None => (summary, None),
+    }
+}
+
+/// Lo que separa, dentro de un resumen, la frase llana del detalle técnico (que el panel enseña
+/// al pasar el ratón y no como texto).
+const DETAIL_MARK: &str = "\n[detalle técnico] ";
+
+/// Une una frase llana y su detalle técnico en un resumen (ver [`split_detail`]).
+fn with_detail(plain: &str, detail: &str) -> String {
+    format!("{plain}{DETAIL_MARK}{detail}")
+}
+
 /// El cálculo murió (pánico, worker caído, protocolo viejo).
+///
+/// Si el worker NO PUDO ARRANCAR ([`crate::worker_slot::is_unavailable`]) se dice en llano; el
+/// error del navegador va aparte, como detalle. A diferencia del «Construir 3D», la figura no
+/// tiene camino alternativo en la página: se queda la aproximación.
 pub fn failure_of_crash(message: &str) -> FigureFailure {
+    if crate::worker_slot::is_unavailable(message) {
+        return FigureFailure {
+            blame: Blame::Engine,
+            summary: with_detail(
+                &format!(
+                    "{APPROXIMATE_HEAD} Esto no es un error de tu dibujo: el cálculo del plegado \
+                     completo no pudo arrancar en este navegador, así que se queda la \
+                     aproximación. Recarga la página; si sigue igual, el resto de la \
+                     aplicación funciona con normalidad."
+                ),
+                message,
+            ),
+            items: Vec::new(),
+        };
+    }
     engine_failure(&format!("el cálculo se interrumpió ({message})"))
 }
 
@@ -1312,6 +1348,33 @@ mod tests {
             assert!(f.summary.contains("no es un error de tu dibujo"), "{}", f.summary);
             assert!(f.items.is_empty(), "el motor no da ubicacion en estos casos");
         }
+    }
+
+    /// GARANTIZA (S1): si el worker NO PUEDE ARRANCAR, el aviso dice en llano que el cálculo
+    /// aparte no arrancó en este navegador (y que la figura se queda aproximada: esta ranura no
+    /// tiene camino alternativo en la página) y el error técnico del navegador va APARTE, como
+    /// detalle para el hover.
+    #[test]
+    fn an_unavailable_worker_is_explained_plainly_with_the_detail_apart() {
+        let tecnico = "Failed to execute 'importScripts' on 'WorkerGlobalScope': NetworkError";
+        let message = match crate::worker_slot::unavailable(Some(1), tecnico) {
+            WorkerMsg::Crashed { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        let f = failure_of_crash(&message);
+        let (llano, detalle) = split_detail(&f.summary);
+        assert_eq!(f.blame, Blame::Engine);
+        assert!(llano.contains(APPROXIMATE_HEAD), "{llano}");
+        assert!(llano.contains("no es un error de tu dibujo"), "{llano}");
+        assert!(llano.contains("no pudo arrancar"), "{llano}");
+        for jerga in ["importScripts", "WorkerGlobalScope", "worker", "Worker"] {
+            assert!(!llano.contains(jerga), "jerga en la frase llana: {llano}");
+        }
+        assert!(detalle.is_some_and(|d| d.contains("importScripts")), "{detalle:?}");
+        // Un fallo cualquiera de otro tipo no cambia.
+        let otro = failure_of_crash("boom");
+        assert_eq!(split_detail(&otro.summary).1, None);
+        assert!(otro.summary.contains("el cálculo se interrumpió (boom)"));
     }
 
     /// GARANTIZA: un error de planarizado culpa al dibujo y se localiza si trae coordenadas.
