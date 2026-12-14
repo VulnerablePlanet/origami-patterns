@@ -98,6 +98,8 @@ pub(crate) struct Model {
     /// ata). Así un nodo puede deslizar dentro del plano de su capa pero no salir de él (la franja
     /// de un pliegue simple generado, [`super::stage::Band`]).
     pub plane: Option<(Vec<(V3, V3)>, f64)>,
+    /// SPIKE: ventana `(t0, t1)` de cada pliegue (`None` = todos a la vez, como en la base).
+    pub sched: Option<Vec<[f64; 2]>>,
 }
 
 pub(crate) struct Eval {
@@ -125,7 +127,7 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None, pin: None, plane: None }
+        Model { mesh, p, area, anchor: None, pin: None, plane: None, sched: None }
     }
 
     /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
@@ -157,7 +159,13 @@ impl Model {
 
     pub fn target(&self, h: &Hinge, t: f64) -> f64 {
         match h.kind {
-            HKind::Crease(_) => h.theta_lo + t * (h.theta_fig - h.theta_lo),
+            HKind::Crease(c) => {
+                let t = match &self.sched {
+                    Some(w) => ((t - w[c][0]) / (w[c][1] - w[c][0])).clamp(0.0, 1.0),
+                    None => t,
+                };
+                h.theta_lo + t * (h.theta_fig - h.theta_lo)
+            }
             HKind::Flat => h.theta_lo + t.max(0.0).powf(self.p.power) * (h.theta_fig - h.theta_lo),
         }
     }

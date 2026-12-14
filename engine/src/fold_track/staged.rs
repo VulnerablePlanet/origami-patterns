@@ -542,6 +542,38 @@ impl StageJob {
         let mut model = Model::new(Arc::clone(&mesh), params);
         self.pinned = pin.is_some();
         model.pin = pin;
+        if stage_op(env.chain, i, self.lo).is_some_and(|o| o.kind == OperationKind::Collapse) {
+            let asg = &hi.assignment;
+            if spike::logging() {
+                let p = spike::precedence(&env.ctx.cp, asg);
+                let d = spike::depths(&model, asg.len());
+                let dmax = d.iter().flatten().copied().fold(0.0, f64::max);
+                let mut per = vec![0usize; p.levels];
+                p.level.iter().flatten().for_each(|&l| per[l] += 1);
+                self.event(
+                    "precedencia",
+                    &format!(
+                        r#","folded":{},"deg4":{},"deg4_seq":{},"more":{},"classes":{},"levels":{},"self_conflict":{},"cyc_classes":{},"cyc_creases":{},"prof_max":{dmax:.1},"por_nivel":{per:?}"#,
+                        p.folded,
+                        p.deg4,
+                        p.deg4_seq,
+                        p.more,
+                        p.classes,
+                        p.levels,
+                        p.self_conflict,
+                        p.cyc_classes,
+                        p.cyc_creases
+                    ),
+                );
+            }
+            model.sched = spike::calendar(&model, &env.ctx.cp, asg);
+            if let Some(w) = &model.sched {
+                // la ventana es más corta que todo el tramo: el paso de t, en proporción
+                let w = w[0][1] - w[0][0];
+                model.p.dt0 *= w;
+                model.p.dtmin *= w;
+            }
+        }
         let sky = Skyline::new(mesh.paper.len(), &model.adjacency());
         let step_cost = 1 + sky.flops() / UNIT_FLOPS;
         let cur: Vec<f64> = mesh
@@ -700,10 +732,11 @@ impl StageJob {
                             let p = Params::staged().power;
                             let e = spike::energies(&u.model, &u.x, &u.cur, u.t);
                             let (w, n) = spike::worst_creases(&u.model, &u.cur, u.t, 5);
+                            let sigue = spike::follow(&u.model, &u.cur, u.t);
                             self.event(
                                 "eq",
                                 &format!(
-                                    r#","t":{:.6},"dt":{:.6},"off":{off:.5},"err":{err:.4},"strain":{:.5},"e":[{:.3e},{:.3e},{:.3e},{:.3e}],"solves":{},"lm":{},"retries":{},"unconv":{},"jumps":{},"worst":{:?},"over":{:?}"#,
+                                    r#","t":{:.6},"dt":{:.6},"off":{off:.5},"err":{err:.4},"strain":{:.5},"e":[{:.3e},{:.3e},{:.3e},{:.3e}],"solves":{},"lm":{},"retries":{},"unconv":{},"jumps":{},"worst":{:?},"over":{:?},"sigue":{:?},"quieto":{:.3}"#,
                                     u.t,
                                     u.dt,
                                     strain_motion_p99(&u.mesh, &u.x, u.t, p, 1e-3),
@@ -717,7 +750,9 @@ impl StageJob {
                                     u.stats.unconverged,
                                     u.stats.jumps,
                                     w.iter().map(|w| [w.0 as f64, w.1]).collect::<Vec<_>>(),
-                                    n
+                                    n,
+                                    sigue.0,
+                                    sigue.1
                                 ),
                             );
                         }

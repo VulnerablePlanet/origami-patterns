@@ -100,3 +100,280 @@ pub(super) fn worst_creases(
     v.truncate(k);
     (v, n)
 }
+
+// ---------------------------------------------------------------- seguimiento de los pliegues
+
+/// Reparto de los pliegues QUE SE MUEVEN en el tramo según qué parte del giro pedido hicieron:
+/// (recorrido real)/(recorrido pedido) ponderado por el largo. Cuenta de pliegues con < 10 %,
+/// 10–50 %, 50–90 % y ≥ 90 %, y el largo (fracción del total que se mueve) de los de < 10 %.
+pub(super) fn follow(m: &Model, cur: &[f64], t: f64) -> ([usize; 4], f64) {
+    let mut by: std::collections::BTreeMap<usize, (f64, f64)> = Default::default();
+    for (h, &c) in m.mesh.hinges.iter().zip(cur) {
+        let HKind::Crease(i) = h.kind else { continue };
+        let want = h.theta_fig - m.target(h, t);
+        if (h.theta_fig - h.theta_lo).abs() < 0.1 || want.abs() < 1e-3 {
+            continue;
+        }
+        let v = by.entry(i).or_insert((0.0, 0.0));
+        v.0 += h.le * (h.theta_fig - c) / want;
+        v.1 += h.le;
+    }
+    let mut n = [0; 4];
+    let (mut stuck, mut total) = (0.0, 0.0);
+    for (s, l) in by.values() {
+        let r = s / l;
+        total += l;
+        let k = if r < 0.1 {
+            stuck += l;
+            0
+        } else if r < 0.5 {
+            1
+        } else if r < 0.9 {
+            2
+        } else {
+            3
+        };
+        n[k] += 1;
+    }
+    (n, if total > 0.0 { stuck / total } else { 0.0 })
+}
+
+// ---------------------------------------------------------------- precedencia en los vértices
+
+use crate::cp::{CreaseAssignment, CreasePattern};
+
+/// Análisis ESTÁTICO de un colapso (papel → todos los pliegues de `asg` a ±π) con caras rígidas.
+///
+/// En un vértice interior de grado 4 con un par de pliegues ALINEADOS de igual M/V, el par se
+/// dobla PRIMERO (el otro a 0) y solo con él a ±π se puede doblar el otro par (doblar por la mitad
+/// y volver a doblar): no hay configuración rígida con los dos pares a medias. En los demás
+/// vértices de grado 4 los cuatro pliegues se mueven A LA VEZ. Grado 2 alineado: a la vez.
+/// Grado ≥ 6: no se impone nada (tienen más libertad; el análisis es optimista).
+pub(super) struct Precedence {
+    pub deg4: usize,
+    pub deg4_seq: usize,
+    pub more: usize,
+    /// Clase de cada pliegue (los que se mueven a la vez) y nivel de la clase (0 = se dobla antes).
+    pub level: Vec<Option<usize>>,
+    pub levels: usize,
+    pub classes: usize,
+    /// Vértices que piden orden entre pliegues de la MISMA clase (contradicción: sin camino rígido).
+    pub self_conflict: usize,
+    /// Clases y pliegues en un ciclo de precedencias (o con contradicción propia).
+    pub cyc_classes: usize,
+    pub cyc_creases: usize,
+    pub folded: usize,
+}
+
+pub(super) fn precedence(cp: &CreasePattern, asg: &[CreaseAssignment]) -> Precedence {
+    let nc = cp.creases.len();
+    let mut uf: Vec<usize> = (0..nc).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut star: Vec<Vec<(f64, usize)>> = vec![Vec::new(); cp.vertices.len()];
+    for (c, cr) in cp.creases.iter().enumerate() {
+        if asg[c].is_fold() {
+            for (v, w) in [(cr.v0, cr.v1), (cr.v1, cr.v0)] {
+                let d = cp.vertices[w].position - cp.vertices[v].position;
+                star[v].push((d.y.atan2(d.x), c));
+            }
+        }
+    }
+    let pi = std::f64::consts::PI;
+    let straight = |a: f64, b: f64| {
+        let d = (a - b).abs();
+        (d - pi).abs() < 1e-5
+    };
+    let mut before: Vec<(usize, usize)> = Vec::new();
+    let (mut deg4, mut deg4_seq, mut more) = (0, 0, 0);
+    for (v, s) in star.iter_mut().enumerate() {
+        if cp.vertices[v].is_boundary {
+            continue;
+        }
+        s.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut tie = |a: usize, b: usize| {
+            let (a, b) = (root(&mut uf, a), root(&mut uf, b));
+            uf[a.max(b)] = a.min(b);
+        };
+        match s.len() {
+            2 if straight(s[0].0, s[1].0) => tie(s[0].1, s[1].1),
+            4 => {
+                deg4 += 1;
+                let same =
+                    |i: usize| straight(s[i].0, s[i + 2].0) && asg[s[i].1] == asg[s[i + 2].1];
+                let first = if same(0) {
+                    Some(0)
+                } else if same(1) {
+                    Some(1)
+                } else {
+                    None
+                };
+                match first {
+                    Some(i) => {
+                        deg4_seq += 1;
+                        tie(s[i].1, s[i + 2].1);
+                        tie(s[1 - i].1, s[3 - i].1);
+                        before.push((s[i].1, s[1 - i].1));
+                    }
+                    None => {
+                        for k in 1..4 {
+                            tie(s[0].1, s[k].1);
+                        }
+                    }
+                }
+            }
+            n if n > 4 => more += 1,
+            _ => {}
+        }
+    }
+    // grafo de clases
+    let class: Vec<usize> = (0..nc).map(|c| root(&mut uf, c)).collect();
+    let mut next: std::collections::BTreeMap<usize, std::collections::BTreeSet<usize>> =
+        Default::default();
+    let mut nodes: std::collections::BTreeSet<usize> = Default::default();
+    for c in (0..nc).filter(|&c| asg[c].is_fold()) {
+        nodes.insert(class[c]);
+    }
+    let mut self_conflict = 0;
+    for &(a, b) in &before {
+        let (a, b) = (class[a], class[b]);
+        if a == b {
+            self_conflict += 1;
+        }
+        next.entry(a).or_default().insert(b);
+    }
+    // alcance por clase: en un ciclo, la clase se alcanza a sí misma
+    let empty = Default::default();
+    let mut cyclic: std::collections::BTreeSet<usize> = Default::default();
+    for &n0 in &nodes {
+        let mut seen: std::collections::BTreeSet<usize> = Default::default();
+        let mut stack: Vec<usize> = next.get(&n0).unwrap_or(&empty).iter().copied().collect();
+        while let Some(x) = stack.pop() {
+            if seen.insert(x) {
+                stack.extend(next.get(&x).unwrap_or(&empty).iter().copied());
+            }
+        }
+        if seen.contains(&n0) {
+            cyclic.insert(n0);
+        }
+    }
+    // niveles: camino más largo, sin contar las aristas dentro de los ciclos
+    let mut lev: std::collections::BTreeMap<usize, usize> = nodes.iter().map(|&n| (n, 0)).collect();
+    for _ in 0..nodes.len().min(400) {
+        let mut moved = false;
+        for (a, bs) in &next {
+            for b in bs {
+                if cyclic.contains(a) && cyclic.contains(b) {
+                    continue;
+                }
+                if lev[b] < lev[a] + 1 {
+                    let l = lev[a] + 1;
+                    lev.insert(*b, l);
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let level: Vec<Option<usize>> =
+        (0..nc).map(|c| asg[c].is_fold().then(|| lev[&class[c]])).collect();
+    Precedence {
+        deg4,
+        deg4_seq,
+        more,
+        levels: lev.values().copied().max().map_or(0, |m| m + 1),
+        classes: nodes.len(),
+        self_conflict,
+        cyc_classes: cyclic.len(),
+        cyc_creases: (0..nc).filter(|&c| asg[c].is_fold() && cyclic.contains(&class[c])).count(),
+        folded: level.iter().flatten().count(),
+        level,
+    }
+}
+
+// ---------------------------------------------------------------- calendario del colapso
+
+/// Capas por encima y por debajo del punto medio de cada pliegue en la figura: la menor de las
+/// dos es su PROFUNDIDAD (0 = capa exterior).
+pub(super) fn depths(m: &Model, nc: usize) -> Vec<Option<f64>> {
+    let mesh = &*m.mesh;
+    let mut sum = vec![(0.0, 0.0); nc];
+    for h in &mesh.hinges {
+        let HKind::Crease(c) = h.kind else { continue };
+        let p = (mesh.fig[h.a] + mesh.fig[h.b]) * 0.5;
+        let (mut up, mut down) = (0usize, 0usize);
+        for t in &mesh.tris {
+            let (a, b, q) = (mesh.fig[t[0]], mesh.fig[t[1]], mesh.fig[t[2]]);
+            let cr = |u: &V3, v: &V3| (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x);
+            let (d0, d1, d2) = (cr(&a, &b), cr(&b, &q), cr(&q, &a));
+            if (d0 > 0.0 && d1 > 0.0 && d2 > 0.0) || (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) {
+                let s = d0 + d1 + d2;
+                let z = (a.z * d1 + b.z * d2 + q.z * d0) / s;
+                if z > p.z {
+                    up += 1;
+                } else {
+                    down += 1;
+                }
+            }
+        }
+        sum[c].0 += h.le * up.min(down) as f64;
+        sum[c].1 += h.le;
+    }
+    sum.into_iter().map(|(s, l)| (l > 0.0).then(|| s / l)).collect()
+}
+
+/// Calendario pedido por `SPIKE_CAL` (`prec`, `precinv`, `prof`, `profinv`, `azar`) con ventanas de
+/// ancho `SPIKE_ANCHO` (fracción de `t`, 0,3 por defecto): por pliegue, `(t0, t1)`; a `t ≤ t0` está
+/// abierto y a `t ≥ t1` cerrado. Rango 0 = se dobla antes.
+pub(super) fn calendar(
+    m: &Model,
+    cp: &CreasePattern,
+    asg: &[CreaseAssignment],
+) -> Option<Vec<[f64; 2]>> {
+    let kind = std::env::var("SPIKE_CAL").ok()?;
+    let width = std::env::var("SPIKE_ANCHO").ok().and_then(|v| v.parse().ok()).unwrap_or(0.3f64);
+    let nc = cp.creases.len();
+    let key: Vec<Option<f64>> = match kind.as_str() {
+        "prec" | "precinv" => {
+            precedence(cp, asg).level.into_iter().map(|l| l.map(|l| l as f64)).collect()
+        }
+        "prof" | "profinv" => depths(m, nc),
+        "azar" => (0..nc)
+            .map(|c| Some(((c as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as f64))
+            .collect(),
+        _ => return None,
+    };
+    // rango por valor distinto (los empates van juntos)
+    let mut vals: Vec<f64> = (0..nc).filter(|&c| asg[c].is_fold()).filter_map(|c| key[c]).collect();
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len().max(2) as f64;
+    let by_level = kind.starts_with("prec");
+    let top = vals.last().copied().unwrap_or(0.0).max(1.0);
+    let rank = |v: f64| {
+        if by_level {
+            v / top
+        } else {
+            vals.partition_point(|&x| x < v) as f64 / (n - 1.0)
+        }
+    };
+    // `prof`: la capa exterior se dobla la ÚLTIMA (se abre la primera)
+    let flip = matches!(kind.as_str(), "precinv" | "prof");
+    let width = if by_level { width.min(1.0).max(1.0 / (top + 1.0)) } else { width };
+    Some(
+        (0..nc)
+            .map(|c| {
+                let r = key[c].map_or(0.0, rank).clamp(0.0, 1.0);
+                let r = if flip { 1.0 - r } else { r };
+                let a = r * (1.0 - width);
+                [a, a + width]
+            })
+            .collect(),
+    )
+}
