@@ -38,6 +38,7 @@
 //! del documento conservan su indice y las diagonales van al final.
 
 mod assign;
+mod build;
 mod canon;
 mod run;
 mod serve;
@@ -51,6 +52,7 @@ pub use assign::{
     run_assign, AssignReport, AssignRequest, AssignRun, AssignStage, AssignStep, AssignVerdict,
     AssignedMv, StructuralInfo, ASSIGN_MAGIC,
 };
+pub use build::{run_build, BuildKind, BuildOutcome, BuildReason};
 pub use run::{
     run_job, run_job_and_track, run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK,
     TRACK_CHUNK,
