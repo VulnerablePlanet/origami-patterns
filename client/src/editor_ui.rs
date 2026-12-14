@@ -1447,6 +1447,18 @@ fn vertex_marker_style(
     Some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
 }
 
+/// Los marcadores del BORDE (franjas y abanicos que no pliegan, ver `editor_validation`): solo
+/// existen si fallan, así que con «Ver marcas» apagado no se pinta ninguno. El color es el de
+/// «no pliega plano» (el borde no tiene Kawasaki propio que lo distinga).
+fn border_marker_style(
+    marker: &editor_validation::BorderMarker,
+    marks_visible: bool,
+) -> Option<(f32, Color)> {
+    let radius =
+        if marker.is_fan() { MARKER_VIOLATION_RADIUS } else { MARKER_VIOLATION_RADIUS * 0.6 };
+    marks_visible.then_some((radius, VERTEX_NOT_FLAT_COLOR))
+}
+
 /// Atenúa un color mezclándolo hacia el PAPEL en vez de bajarle el alfa.
 ///
 /// Los gizmos de Bevy sobre WebGL2 no dan una mezcla alfa fiable —el resultado
@@ -2736,6 +2748,18 @@ pub fn draw_editor(
         };
         gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
     }
+    // El borde (franjas y abanicos rotos): una franja es un segmento con un punto en cada
+    // extremo; un abanico, un punto. Los pinta el mismo overlay, bajo el mismo interruptor.
+    for border in live.state.border_markers() {
+        let Some((radius, color)) = border_marker_style(border, marks.0) else { continue };
+        let (a, b) =
+            (editor::paper_point_to_render(border.from), editor::paper_point_to_render(border.to));
+        gizmos.sphere(a, radius, color);
+        if !border.is_fan() {
+            gizmos.sphere(b, radius, color);
+            gizmos.line(a, b, color);
+        }
+    }
     // Elementos guardados, respetando la VISIBILIDAD de capa (la visibilidad
     // es de la vista; el build usa todo — decisión nº2 de editor_core). Las
     // referencias se pintan en gris azulado: geometría de construcción, no
@@ -3661,6 +3685,22 @@ mod marker_style_tests {
         assert!(vertex_marker_style(&ambar, true, true).is_none(), "sin asignar: oculto");
         assert!(vertex_marker_style(&rojo, true, true).is_some(), "Kawasaki es geometría");
         assert!(vertex_marker_style(&verde, true, true).is_some());
+    }
+
+    /// GARANTIZA (3.8): el borde se pinta como «no pliega» y «Ver marcas» apagado lo oculta; una
+    /// franja es más fina que un abanico (lleva además su línea).
+    #[test]
+    fn border_markers_follow_the_marks_switch() {
+        use crate::editor_validation::BorderMarker;
+        let fan = BorderMarker { from: (1.0, 0.0), to: (1.0, 0.0) };
+        let strip = BorderMarker { from: (1.0, 0.0), to: (2.0, 0.0) };
+        assert!(border_marker_style(&fan, false).is_none());
+        assert!(border_marker_style(&strip, false).is_none());
+        let (fan_r, fan_c) = border_marker_style(&fan, true).unwrap();
+        let (strip_r, strip_c) = border_marker_style(&strip, true).unwrap();
+        assert_eq!(fan_c, VERTEX_NOT_FLAT_COLOR);
+        assert_eq!(strip_c, VERTEX_NOT_FLAT_COLOR);
+        assert!(strip_r < fan_r);
     }
 
     /// GARANTIZA (#20): «Ver marcas» apagado oculta los vértices que fallan; el verde discreto

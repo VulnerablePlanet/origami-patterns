@@ -328,10 +328,26 @@ fn explained_head(
             "no se pueden aplanar por la forma de sus sectores",
         ),
     ];
-    let local_count: usize = kinds.iter().map(|(cause, _, _)| count(*cause)).sum();
+    // El borde se enumera tras los vértices (la lista de culpables ya viene en ese orden). Se
+    // cuenta lo que se ENCONTRÓ en el borde; no se afirma que sea la causa del conflicto.
+    let strips = match count(CulpritCause::BorderStrip) {
+        0 => None,
+        1 => Some("1 franja del borde con los dos pliegues iguales".to_string()),
+        n => Some(format!("{n} franjas del borde con los dos pliegues iguales")),
+    };
+    let fans = match count(CulpritCause::BorderFan) {
+        0 => None,
+        1 => Some("1 punto del borde cuyos pliegues no se pueden aplanar".to_string()),
+        n => Some(format!("{n} puntos del borde cuyos pliegues no se pueden aplanar")),
+    };
+    let local_count: usize = kinds.iter().map(|(cause, _, _)| count(*cause)).sum::<usize>()
+        + count(CulpritCause::BorderStrip)
+        + count(CulpritCause::BorderFan);
     let mut phrases: Vec<String> =
         kinds.iter().filter_map(|&(cause, one, many)| vertices(count(cause), one, many)).collect();
     phrases.extend(holonomy);
+    phrases.extend(strips);
+    phrases.extend(fans);
     if phrases.is_empty() {
         return plain.to_string();
     }
@@ -412,8 +428,17 @@ fn item_of(c: &Culprit) -> FailureItem {
              papel."
         }
         CulpritCause::PinchFace => "El papel se pellizca aquí: las capas se atravesarían.",
-        // Provisional (tarea 3.4): el texto propio de borde llega en la 3.8.
-        CulpritCause::BorderFan | CulpritCause::BorderStrip => "Defecto en el borde del papel.",
+        // El borde no tiene la regla de Maekawa (no se cierra un ciclo alrededor): sus textos
+        // dicen lo que el motor midió, no «deben diferir en 2».
+        CulpritCause::BorderStrip => {
+            "En este borde hay una franja demasiado estrecha con los dos pliegues iguales: es más \
+             corta que las de al lado y el papel no puede doblarse así. Cambia uno de los dos \
+             pliegues (monte por valle) o ensancha la franja."
+        }
+        CulpritCause::BorderFan => {
+            "En este punto del borde los pliegues no se pueden aplanar por sí solos: con esos \
+             ángulos y esas montañas y valles el papel no cierra. Prueba a cambiar uno de ellos."
+        }
     };
     FailureItem { text: text.to_string(), detail: c.text.clone(), geom: c.geom.clone() }
 }
@@ -1362,6 +1387,65 @@ mod tests {
         assert!(s.contains("139 vértices tienen ángulos que no cierran"), "{s}");
         assert!(s.contains("1 sitio donde el plegado no cierra"), "{s}");
         assert!(s.contains("Marcado en el patrón: 379 sitio(s)"), "{s}");
+    }
+
+    fn border(cause: CulpritCause, geom: CulpritGeom) -> Culprit {
+        Culprit { cause, text: "detalle del motor".into(), geom }
+    }
+
+    /// GARANTIZA (3.8): los defectos del borde hablan del BORDE, en llano y con el remedio, sin
+    /// reutilizar el «deben diferir en 2» de Maekawa (que en el borde no aplica) ni dar el
+    /// texto provisional de la 3.4.
+    #[test]
+    fn the_border_defects_have_their_own_plain_texts() {
+        let strip = item_of(&border(
+            CulpritCause::BorderStrip,
+            CulpritGeom::Segment([[0.0, 1.0], [0.0, 2.0]]),
+        ));
+        assert!(
+            strip.text.contains("En este borde hay una franja demasiado estrecha"),
+            "{}",
+            strip.text
+        );
+        assert!(strip.text.contains("los dos pliegues iguales"), "{}", strip.text);
+        assert!(strip.text.contains("Cambia uno"), "dice qué hacer: {}", strip.text);
+        let fan = item_of(&border(CulpritCause::BorderFan, CulpritGeom::Point([0.0, 1.0])));
+        assert!(fan.text.contains("En este punto del borde"), "{}", fan.text);
+        assert!(fan.text.contains("no se pueden aplanar"), "{}", fan.text);
+        for t in [&strip.text, &fan.text] {
+            assert!(!t.contains("Defecto"), "texto provisional: {t}");
+            assert!(!t.contains("diferir"), "no es Maekawa: {t}");
+        }
+        assert_ne!(strip.text, fan.text);
+        assert_eq!(strip.detail, "detalle del motor", "el detalle técnico va aparte");
+    }
+
+    /// GARANTIZA (3.8): el encabezado cuenta las franjas y los abanicos del borde por separado, tras
+    /// los vértices y delante de las caras, SIN darlos como única causa del conflicto.
+    #[test]
+    fn the_head_counts_border_strips_and_fans() {
+        let mut culprits = culprits_of(CulpritCause::Maekawa, 1);
+        culprits.extend(culprits_of(CulpritCause::BorderStrip, 2));
+        culprits.extend(culprits_of(CulpritCause::BorderFan, 1));
+        culprits.extend(culprits_of(CulpritCause::UnsatisfiableFace, 3));
+        let verdict = FigureVerdict::Unsatisfiable { culprits, constraint: "c".into() };
+        let s = failure_of_verdict(&verdict).unwrap().summary;
+        assert!(s.contains("2 franjas del borde con los dos pliegues iguales"), "{s}");
+        assert!(s.contains("1 punto del borde cuyos pliegues no se pueden aplanar"), "{s}");
+        assert!(s.contains("1 vértice tiene mal la asignación monte/valle"), "{s}");
+        assert!(s.contains("además las capas se contradicen en 3 caras"), "{s}");
+        // Honestidad: se enumera lo que se encontró; no se afirma que sea LA causa.
+        assert!(!s.contains("la causa es"), "{s}");
+        assert!(!s.contains("por culpa del borde"), "{s}");
+    }
+
+    /// GARANTIZA (3.8): solo franjas, en singular, y también sin conflicto de capas (NotFlat).
+    #[test]
+    fn a_single_border_strip_is_named_in_singular() {
+        let verdict =
+            FigureVerdict::NotFlat { culprits: culprits_of(CulpritCause::BorderStrip, 1) };
+        let s = failure_of_verdict(&verdict).unwrap().summary;
+        assert!(s.contains("1 franja del borde con los dos pliegues iguales"), "{s}");
     }
 
     /// GARANTIZA: el foco de un segmento es su medio y el de un polígono su centroide.

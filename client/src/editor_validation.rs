@@ -37,6 +37,7 @@
 //! Puro: sin ECS ni ventana, testeable headless.
 
 use editor_core::document::EditorDocument;
+use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
@@ -76,13 +77,31 @@ impl VertexMarker {
     }
 }
 
+/// Un defecto de plegado plano del BORDE del papel (D4 de `secuencia-plegado-3d`): una franja
+/// con los dos pliegues iguales y el tramo de en medio demasiado corto, o un abanico de pliegues
+/// que no se aplana. Solo existe si FALLA: un borde sano no lleva marcador (la ausencia enseña).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderMarker {
+    /// Donde empieza (la franja) o donde está (el abanico).
+    pub from: (f64, f64),
+    /// Donde acaba la franja; igual a `from` en un abanico.
+    pub to: (f64, f64),
+}
+
+impl BorderMarker {
+    /// Un abanico es un punto; una franja, un segmento.
+    pub fn is_fan(&self) -> bool {
+        self.from == self.to
+    }
+}
+
 /// Estado de la validación en vivo del sketch completo.
 #[derive(Debug, Clone, PartialEq)]
 pub enum LiveValidation {
     /// El sketch planariza: un marcador por vértice INTERIOR del CP (los de
     /// borde quedan fuera porque los teoremas no aplican). Puede estar vacío
     /// (papel sin cruces interiores, p. ej. una sola diagonal).
-    Planar { markers: Vec<VertexMarker> },
+    Planar { markers: Vec<VertexMarker>, border: Vec<BorderMarker> },
     /// El sketch no planariza: el motivo es el error de `engine::planar`,
     /// explicable en términos del trazado. No hay marcadores por vértice
     /// (no existe CP del que sacarlos) y NO bloquea seguir dibujando.
@@ -93,7 +112,7 @@ impl Default for LiveValidation {
     /// El sketch vacío planariza (el papel entero es una cara, sin vértices
     /// interiores), así que el estado neutro es `Planar` sin marcadores.
     fn default() -> Self {
-        LiveValidation::Planar { markers: Vec::new() }
+        LiveValidation::Planar { markers: Vec::new(), border: Vec::new() }
     }
 }
 
@@ -104,7 +123,7 @@ impl LiveValidation {
     /// (`validate_crease_pattern` + trayectoria 1-GDL).
     pub fn local_checks_pass(&self) -> bool {
         match self {
-            LiveValidation::Planar { markers } => {
+            LiveValidation::Planar { markers, .. } => {
                 markers.iter().all(VertexMarker::passes_local_checks)
             }
             LiveValidation::NotPlanar { .. } => false,
@@ -114,7 +133,15 @@ impl LiveValidation {
     /// Marcadores por vértice, vacío si el sketch no planariza.
     pub fn markers(&self) -> &[VertexMarker] {
         match self {
-            LiveValidation::Planar { markers } => markers,
+            LiveValidation::Planar { markers, .. } => markers,
+            LiveValidation::NotPlanar { .. } => &[],
+        }
+    }
+
+    /// Los defectos del borde (vacío si el borde pliega o el sketch no planariza).
+    pub fn border_markers(&self) -> &[BorderMarker] {
+        match self {
+            LiveValidation::Planar { border, .. } => border,
             LiveValidation::NotPlanar { .. } => &[],
         }
     }
@@ -161,7 +188,15 @@ pub fn live_validation(doc: &EditorDocument) -> LiveValidation {
             flat_fold_ok: !flat_fold_bad.contains(&v),
         })
         .collect();
-    LiveValidation::Planar { markers }
+    // El borde se diagnostica aparte (ningún validador local lo ve): solo lo que FALLA.
+    let defects = border_defects(&cp);
+    let border = defects
+        .strips
+        .iter()
+        .map(|s| BorderMarker { from: s.positions[0], to: s.positions[1] })
+        .chain(defects.fans.iter().map(|f| BorderMarker { from: f.position, to: f.position }))
+        .collect();
+    LiveValidation::Planar { markers, border }
 }
 
 #[cfg(test)]
@@ -301,8 +336,65 @@ mod tests {
         let mut s = doc();
         s.add_crease((0.0, 0.0), (2.0, 2.0), SegmentAssignment::Mountain).unwrap().unwrap();
         let state = live_validation(&s);
-        assert!(matches!(&state, LiveValidation::Planar { markers } if markers.is_empty()));
+        assert!(matches!(&state, LiveValidation::Planar { markers, .. } if markers.is_empty()));
         assert!(state.local_checks_pass());
+    }
+
+    fn paper_with_two_creases(a: SegmentAssignment, b: SegmentAssignment) -> EditorDocument {
+        let mut d = EditorDocument::with_rect_paper(9.0, 4.0, 1).unwrap();
+        d.add_crease((5.0, 0.0), (5.0, 4.0), a).unwrap();
+        d.add_crease((6.0, 0.0), (6.0, 4.0), b).unwrap();
+        d
+    }
+
+    /// GARANTIZA (3.8): una franja rota del borde (dos pliegues iguales con el tramo de en medio
+    /// más corto que los de al lado) se marca, una vez por borde que la tiene (arriba y abajo),
+    /// con su segmento; y los vértices interiores siguen sin marcadores (no hay ninguno).
+    #[test]
+    fn a_broken_border_strip_is_marked_on_each_border_that_has_it() {
+        let state = live_validation(&paper_with_two_creases(
+            SegmentAssignment::Valley,
+            SegmentAssignment::Valley,
+        ));
+        let border = state.border_markers();
+        assert_eq!(border.len(), 2, "arriba y abajo: {border:?}");
+        assert!(state.markers().is_empty());
+        for m in border {
+            assert!(!m.is_fan());
+            let ((x0, y0), (x1, y1)) = (m.from, m.to);
+            let mut xs = [x0, x1];
+            xs.sort_by(f64::total_cmp);
+            assert!((xs[0] - 5.0).abs() < 1e-9 && (xs[1] - 6.0).abs() < 1e-9, "{m:?}");
+            assert!((y0 - y1).abs() < 1e-9, "en el mismo lado recto: {m:?}");
+        }
+        assert!(!state.local_checks_pass() || state.border_markers().len() == 2);
+    }
+
+    /// GARANTIZA (3.8): SOLO los que fallan. La misma franja con montaña y valle (un crimp) pliega
+    /// y no lleva marcador; un patrón sin pliegues de borde tampoco.
+    #[test]
+    fn a_strip_that_folds_gets_no_border_marker() {
+        let state = live_validation(&paper_with_two_creases(
+            SegmentAssignment::Valley,
+            SegmentAssignment::Mountain,
+        ));
+        assert!(state.border_markers().is_empty(), "{:?}", state.border_markers());
+        assert!(live_validation(&doc()).border_markers().is_empty());
+    }
+
+    /// GARANTIZA (3.8): un abanico roto del borde se marca en su vértice.
+    #[test]
+    fn a_broken_border_fan_is_marked_at_its_vertex() {
+        let mut d = EditorDocument::with_rect_paper(9.0, 4.0, 1).unwrap();
+        for grados in [60.0_f64, 90.0, 120.0] {
+            let r = grados.to_radians();
+            let x = 4.5 + 4.0 * r.cos() / r.sin();
+            d.add_crease((4.5, 0.0), (x, 4.0), SegmentAssignment::Mountain).unwrap();
+        }
+        let border = live_validation(&d).border_markers().to_vec();
+        let fans: Vec<_> = border.iter().filter(|m| m.is_fan()).collect();
+        assert_eq!(fans.len(), 1, "{border:?}");
+        assert!((fans[0].from.0 - 4.5).abs() < 1e-9 && fans[0].from.1.abs() < 1e-9);
     }
 
     /// GARANTIZA: un trazo colgante da `NotPlanar` con el motivo del engine,
