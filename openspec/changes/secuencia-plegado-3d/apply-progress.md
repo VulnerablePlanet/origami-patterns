@@ -384,3 +384,11 @@ Los Miura de libro (1 GDL) no ganan nada: lo que cuesta es la rama, la continuac
 ### 3.9 Cierre del Lote 3
 
 `cargo fmt --all -- --check` limpio; clippy `-D warnings --all-targets` limpio en engine, editor-core, figure-protocol, figure-worker y client; clippy y check `wasm32-unknown-unknown` limpios para client y figure-worker. Tests `--profile ci`: engine, editor-core, figure-protocol y figure-worker sin fallos; client `--lib` 1 839 pasan (11 ignorados), `schedules` 1, `panic_log` 8.
+
+## Lote 4 (4.1, 4.2): verificación del PR 1 (MERGE: lo anterior no se toca)
+
+- 4.1 `trunk build --release --locked` en `client/`: OK (5 min 11 s). `dist/` con `figure-worker.js`, `figure-worker_bg.wasm` y el cargador. `client_bg.wasm` +0,4 % (42 481 257 → 42 658 468); `figure-worker_bg.wasm` +44,7 % (1 182 152 → 1 710 727). Servidor `python -m http.server 8081` en `client/dist` dejado corriendo para la prueba manual (PID 23108).
+- 4.2 agent-browser headless, 1600x900, con `longtask`, latido y envoltorio de `Worker`. Hu Tao: build en worker 0,6 s (antes UNA tarea de 194 s), tarea larga máx. 96 ms, sin huecos > 250 ms, no afina y muestra «Se muestra el plegado sin afinar…», 8 marcadores y 4 textos de tira. GM16 y Bookman llegan al 3D (3 s y 1,4 s) y la barra al 100 %. Miura 16×16: «Cancelar» solo calculando, clic y Esc terminan el worker de build (no el de la figura), recalcular funciona. Fallback sin `figure-worker.js`: el 3D abre. Protocolo 8 en `Ready`; `terminate()` al entregar. Sin errores de consola. Grulla y waterbomb 3×3 sin regresión.
+- Defecto hallado: F5 en una vista RÍGIDA de un patrón lento (Miura 16×16) congela el hilo principal 95,7 s (la tarea 3.6 solo cubre vistas de física). Detalle y demás advertencias en `verify-report.md`.
+- Pruebas: engine 710, editor-core 208, figure-protocol 111, formats 355, client `--lib` 1 839, schedules + panic_log 9; 0 fallos. fmt y clippy `-D warnings --all-targets` (workspace) limpios.
+- No se marca 4.3 (prueba manual del usuario). 4.4: el verify está hecho (PASS WITH WARNINGS); faltan notas de versión y el PR.
