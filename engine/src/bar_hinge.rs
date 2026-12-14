@@ -157,6 +157,30 @@ pub fn bar_hinge_solve(
     cp: &CreasePattern,
     config: &BarHingeConfig,
 ) -> Result<FoldTrajectory, RigidFoldError> {
+    bar_hinge_solve_route(cp, config, SolverRoute::Auto)
+}
+
+/// Qué álgebra usa el solver para proyectar la semilla y medir el rango.
+///
+/// `Auto` es la de producción: con [`sparse_route::FAST_MIN_FOLDS`] pliegues o más prueba antes la
+/// ruta rápida (Cholesky dispersa) y solo si certifica rango completo la da por buena. `Dense` es
+/// el solver de SIEMPRE, sin ruta rápida: queda alcanzable para que las pruebas y los bancos
+/// comparen contra él.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolverRoute {
+    Auto,
+    Dense,
+}
+
+/// El cuerpo de [`bar_hinge_solve`], con la ruta del álgebra a elegir. Pública y oculta solo para
+/// que las pruebas y los bancos de otros crates comparen contra la ruta `Dense`.
+#[doc(hidden)]
+pub fn bar_hinge_solve_route(
+    cp: &CreasePattern,
+    config: &BarHingeConfig,
+    route: SolverRoute,
+) -> Result<FoldTrajectory, RigidFoldError> {
+    let tol = config.newton_tolerance;
     let interior: Vec<VertexId> = cp.interior_vertices().collect();
     let n_creases = cp.creases.len();
 
@@ -358,48 +382,8 @@ pub fn bar_hinge_solve(
     // pliegue simple. Se proyecta la semilla a la variedad (Newton en mínimos
     // cuadrados sobre TODAS las creases plegables) antes de medir el Jacobiano;
     // los signos de la semilla preservan la rama elegida por los targets.
-    let raw_seed = seed.clone();
-    let tol = config.newton_tolerance;
-    for _ in 0..config.max_newton_iterations.max(1) {
-        let g = constraints(cp, &interior, &seed);
-        if g.norm() < tol {
-            break;
-        }
-        let j = constraint_jacobian(cp, &interior, &seed, &fold_creases);
-        let delta = least_squares_step(&j, &g);
-        if !delta.iter().all(|x| x.is_finite()) {
-            break;
-        }
-        // Paso ACOTADO. Sin esto Newton se DISPARA, y no de forma visible: ver
-        // [`SEED_STEP_LIMIT`].
-        let norm = delta.iter().fold(0.0_f64, |m, x| m + x * x).sqrt();
-        let escala = if norm > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norm } else { 1.0 };
-        for (idx, &c) in fold_creases.iter().enumerate() {
-            seed[c] += delta[idx] * escala;
-        }
-    }
-    // La semilla proyectada tiene que seguir siendo lo que es: un estado
-    // LIGERAMENTE plegado. Si se salió de ahí —por abajo colapsando al plano o
-    // por arriba disparándose— no sirve para medir el rango, y se vuelve a la
-    // cruda: mejor un núcleo contaminado que uno medido sobre ruido.
-    let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
-    // El rango es cerrado por los dos lados a propósito, y `seed_amplitude`
-    // nunca es NaN: sale de `fold(0.0, f64::max)`, y `f64::max` devuelve el otro
-    // operando ante un NaN, así que el acumulador arranca y se queda en números.
-    if !(SEED_FOLD * 0.1..=SEED_MAX_ANGLE).contains(&seed_amplitude) {
-        seed = raw_seed;
-    }
-
-    // Detección de GDL: rango del Jacobiano de restricciones en la semilla.
-    // Se usa J^T·J (p×p) para poder recuperar TAMBIÉN el vector del núcleo
-    // (modo de mecanismo), que un SVD reducido de J (3n×p, con 3n<p) no expone.
-    let j_seed = constraint_jacobian(cp, &interior, &seed, &fold_creases);
-    let gram = j_seed.transpose() * &j_seed;
-    let svd = gram.clone().svd(true, true);
-    let sv = &svd.singular_values;
-    // Los valores singulares de J^T·J son los cuadrados de los de J.
-    let rank = sv.iter().filter(|&&s| s.sqrt() > RANK_TOL).count();
-    let dof = p.saturating_sub(rank);
+    let SeedRank { dof, kernel: kernel_row } =
+        project_seed_and_rank(cp, &interior, &fold_creases, config, route, seed)?;
     if dof == 0 {
         // Sin grados de libertad no hay mecanismo: el papel es rígido.
         return Err(RigidFoldError::NotSingleDof { detected: dof });
@@ -414,11 +398,14 @@ pub fn bar_hinge_solve(
         return Ok(FoldTrajectory { frames, dof });
     }
 
-    // Modo de mecanismo: vector singular derecho del menor valor singular.
-    let v_t = svd.v_t.as_ref().expect("SVD calculado con vectores singulares");
+    // Modo de mecanismo: vector singular derecho del menor valor singular (con 1 GDL,
+    // `project_seed_and_rank` lo devuelve siempre).
+    // Con 1 GDL el rango entrega siempre el modo; el `ok_or` es para que ni lo imposible sea un
+    // panic (en wasm un panic mata la app).
+    let kernel_row = kernel_row.ok_or(RigidFoldError::NotSingleDof { detected: dof })?;
     let mut kernel = vec![0.0; n_creases];
     for (idx, &c) in fold_creases.iter().enumerate() {
-        kernel[c] = v_t[(p - 1, idx)];
+        kernel[c] = kernel_row[idx];
     }
 
     // RAMA DE SEGUNDO ORDEN. El modo de arriba sale del núcleo medido en la
@@ -523,6 +510,93 @@ pub fn bar_hinge_solve(
     }
 
     Ok(FoldTrajectory { frames, dof })
+}
+
+/// Lo que entrega [`project_seed_and_rank`].
+struct SeedRank {
+    /// Grados de libertad: `p − rango(J)` en la semilla.
+    dof: usize,
+    /// Modo de mecanismo (fila `p−1` de `Vᵀ` del Gram), SOLO con `dof == 1`.
+    kernel: Option<Vec<f64>>,
+}
+
+/// Proyecta la semilla a la variedad (Newton acotado) y mide el rango de `J` en ella.
+///
+/// Con `route == Auto` y [`sparse_route::FAST_MIN_FOLDS`] pliegues o más, el paso de Newton y el
+/// rango se intentan primero por la ruta rápida (Cholesky dispersa, ver [`sparse_route`]), que
+/// solo actúa si certifica rango completo; si no, es el álgebra de siempre, sin cambios. Por
+/// debajo de ese tamaño el código es el de siempre bit a bit.
+fn project_seed_and_rank(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_creases: &[usize],
+    config: &BarHingeConfig,
+    route: SolverRoute,
+    mut seed: Vec<f64>,
+) -> Result<SeedRank, RigidFoldError> {
+    let p = fold_creases.len();
+    let fast = (route == SolverRoute::Auto && p >= sparse_route::FAST_MIN_FOLDS)
+        .then(|| sparse_route::FastRoute::new(cp, interior, fold_creases));
+    let raw_seed = seed.clone();
+    let tol = config.newton_tolerance;
+    for _ in 0..config.max_newton_iterations.max(1) {
+        let g = constraints(cp, interior, &seed);
+        if g.norm() < tol {
+            break;
+        }
+        let delta = match fast.as_ref().and_then(|f| f.step(&seed, &g)) {
+            Some(d) => DVector::from_vec(d),
+            None => {
+                let j = constraint_jacobian(cp, interior, &seed, fold_creases);
+                least_squares_step(&j, &g)
+            }
+        };
+        if !delta.iter().all(|x| x.is_finite()) {
+            break;
+        }
+        // Paso ACOTADO. Sin esto Newton se DISPARA, y no de forma visible: ver
+        // [`SEED_STEP_LIMIT`].
+        let norm = delta.iter().fold(0.0_f64, |m, x| m + x * x).sqrt();
+        let escala = if norm > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norm } else { 1.0 };
+        for (idx, &c) in fold_creases.iter().enumerate() {
+            seed[c] += delta[idx] * escala;
+        }
+    }
+    // La semilla proyectada tiene que seguir siendo lo que es: un estado
+    // LIGERAMENTE plegado. Si se salió de ahí —por abajo colapsando al plano o
+    // por arriba disparándose— no sirve para medir el rango, y se vuelve a la
+    // cruda: mejor un núcleo contaminado que uno medido sobre ruido.
+    let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
+    // El rango es cerrado por los dos lados a propósito, y `seed_amplitude`
+    // nunca es NaN: sale de `fold(0.0, f64::max)`, y `f64::max` devuelve el otro
+    // operando ante un NaN, así que el acumulador arranca y se queda en números.
+    if !(SEED_FOLD * 0.1..=SEED_MAX_ANGLE).contains(&seed_amplitude) {
+        seed = raw_seed;
+    }
+
+    // Detección de GDL: rango del Jacobiano de restricciones en la semilla.
+    // Se usa J^T·J (p×p) para poder recuperar TAMBIÉN el vector del núcleo
+    // (modo de mecanismo), que un SVD reducido de J (3n×p, con 3n<p) no expone.
+    //
+    // La ruta rápida da el rango sin formar ninguna matriz densa cuando CERTIFICA rango completo
+    // por bloques. Con 0 o con 2 o más GDL eso basta (no hace falta el núcleo); con 1 GDL se
+    // necesita el vector del núcleo y sale del Gram denso de siempre.
+    let certificado = fast.as_ref().and_then(|f| f.dof(&seed));
+    if let Some(dof) = certificado.filter(|&d| d != 1) {
+        return Ok(SeedRank { dof, kernel: None });
+    }
+    let j_seed = constraint_jacobian(cp, interior, &seed, fold_creases);
+    let gram = j_seed.transpose() * &j_seed;
+    let svd = gram.clone().svd(true, true);
+    let sv = &svd.singular_values;
+    // Los valores singulares de J^T·J son los cuadrados de los de J.
+    let rank = sv.iter().filter(|&&s| s.sqrt() > RANK_TOL).count();
+    let dof = p.saturating_sub(rank);
+    let kernel = (dof == 1).then(|| {
+        let v_t = svd.v_t.as_ref().expect("SVD calculado con vectores singulares");
+        (0..p).map(|idx| v_t[(p - 1, idx)]).collect()
+    });
+    Ok(SeedRank { dof, kernel })
 }
 
 /// Cuánto puede desviarse de recta un par de creases y seguir contando como
@@ -1677,6 +1751,8 @@ fn place_face(
         }
     }
 }
+
+mod sparse_route;
 
 #[cfg(test)]
 #[path = "bar_hinge_cost_bench.rs"]
