@@ -175,3 +175,103 @@ Ninguno sobrestima más de 2×; el peor subestima 4,2× (la red de seguridad del
 | `client/src/final_figure_ui.rs` | aviso de coste |
 | `client/src/physics_pacing.rs` | 64 pasos aplazables |
 | `figure-protocol/tests/build_cost_bench_test.rs` | mide cada paso |
+
+## Lote 2 (solo la tarea 2.0): reparto del coste del solver rígido y prueba de álgebra dispersa
+
+Estado: 2.0 HECHA; PARADA para que decida el orquestador. El solver de producción NO ha cambiado: todo está en `engine/src/bar_hinge_cost_bench.rs` (`#[cfg(test)]`, pruebas `#[ignore]`). Tiempos en ms, `--profile ci`, una pasada; con otros trabajos en marcha el ruido llega a 3×.
+
+### Qué se gasta (solver de hoy)
+
+| patrón | J | no nulos | iter. Newton / paro | restricciones | J (diferencias) | QR densa | SVD de reserva | Gram | SVD del Gram | GDL |
+|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| Hu Tao | 2886×1432 | 0,20 % | 50 / límite | ~190 (a) | ~590 (a) | ~240 000 | 0 | 770 | 17 000-30 000 | 0 |
+| GM16 | 1611×636 | — | 44 / tol | 50 | 173 | 21 651 | 0 | 86 | 1 301 | 0 |
+| dragón | 852×677 | — | 43 / tol | 32 | 105 | 9 468 | 0 | 54 | 1 575 | 0 |
+| Bookman | 987×454 | — | 37 / tol | 21 | 73 | 4 985 | 0 | 31 | 402 | 0 |
+| 6×6 | 624×510 | — | 50 / límite | 24 | 81 | 4 786 | 0 | 21 | 517 | 0 |
+| 5×5 | 414×322 | 1,27 % | 50 / límite | 12 | 37 | 1 175 | 7 690 | 6 | 121 | 6 |
+| Miura de libro 16×16 | 675×480 | — | 38 / tol | 17 | 59 | 3 614 | 2 165 | 22 | 501 | 1 |
+| Miura de libro 12×12 | 363×264 | — | 32 / tol | 3 | 13 | 275 | 121 | 2 | 42 | 1 |
+| 4×4 | 150×130 | 3,32 % | 50 / límite | 2 | 7 | 55 | 0 | 0 | 5 | 0 |
+| grulla | 132×102 | 3,97 % | 16 / tol | 1 | 2 | 11 | 19 | 0 | 2 | 1 |
+
+(a) Escalado desde 4 iteraciones medidas (15 y 47 ms); la QR total es el Newton medido (240,8 s).
+
+- **Hipótesis (la SVD de reserva domina) REFUTADA** en Hu Tao, GM16, Bookman, 6×6 y el dragón: J tiene rango completo por columnas (σ_min ~1e-2) y TODOS los pasos van por la QR. Lo caro es la QR densa con pivotes (2,4-7 s por iteración en Hu Tao) sobre una J con un 0,2 % de no nulos. La SVD de reserva solo manda en el 5×5 y aparece en la cola de los Miura.
+- En los patrones con «vuelve a la cruda» el Newton entero se TIRA: la semilla se aplana (Bookman en la iteración 24 de 37, GM16 31/44, dragón 30/43, Hu Tao 42/50) o pasa de π/2 (6×6), y el rango se mira en la semilla cruda.
+- Hueco espectral en `RANK_TOL`=1e-6: amplio. GDL 0: σ menor 7,5e-3 a 2,2e-2. Núcleos: ≤ 2e-8. Única excepción del corpus: el 3×3_FC tiene un σ de 7,1e-6.
+- `multi_dof` cuesta 0,1 ms en el 5×5 (lo rechaza su puerta).
+- Validaciones locales (Kawasaki, Maekawa, plano-plegabilidad): 4 ms en Hu Tao, 182 ms en el 15×15. No pesan.
+
+### Prototipos
+
+`Cholesky` = quitar columnas nulas, partir en componentes, J dispersa, Cholesky dispersa de JᵀJ con refinamiento, solo si la Cholesky de `JᵀJ − RANK_TOL²·I` certifica rango completo; si no, el paso de HOY. GDL 0 con ese mismo certificado. `QR` = igual con QR dispersa. `Núcleo` = sin certificado, mínima norma dispersa quitando el núcleo. Newton + rango, en ms:
+
+| patrón | hoy | Cholesky | QR dispersa | Núcleo | SVD densa de faer |
+|---|---:|---:|---:|---:|---:|
+| Hu Tao | 271 103 | **392** | 460 | 242 | 272 231 |
+| GM16 | 22 854 | **2 175** | 367 | 152 | 25 355 |
+| dragón | 11 439 | **1 107** | 230 | 256 | 22 234 |
+| Bookman | 5 625 | **547** | 205 | 163 | 8 241 |
+| 6×6 | 5 296 | **139** | 132 | 93 | 11 808 |
+| 5×5 | 7 798 | 7 558 (cae en la de hoy) | 9 569 | 277 (GDL 10, no 6) | 3 788 |
+| 12×12_C (5088×3730) | no acaba | cae en la de hoy: no acaba | no acaba | 5 793, GDL 6 | — |
+| 12×12_PC (5739×4353) | no acaba | cae en la de hoy: no acaba | PANIC | 7 143, GDL 4 | — |
+| 15×15_C (11592×8238) | no acaba | **3 379, GDL 2** | — | 3 261, GDL 2 | — |
+
+- Memoria que hoy pediría la J densa + el Gram: 33 + 16 MB Hu Tao, 152 + 111 MB 12×12_C, 764 + 543 MB 15×15. Con la dispersa, el pico de memoria del proceso es 9, 16 y 20 MB.
+- Extrapolación de HOY (coste ∝ m·n², desde Hu Tao para la QR y desde el 5×5 para la SVD): 12×12 ~1 min de QR y ~4 min de SVD por iteración, o sea unas 4 h; 15×15 más de 40 h. Es una estimación, no una medida.
+- **La QR dispersa de faer 0.24.4 hace PANIC** en el 12×12_PC (`sparse/linalg/qr.rs:789`, bloque con valores singulares exactamente nulos). En wasm un panic mata la app: descartada. La Cholesky devuelve `Err`.
+- `cargo check --target wasm32-unknown-unknown -p engine --profile ci`: pasa tal como está y con `sparse-linalg` en `[dependencies]` (probado y revertido); no entra `rayon` y `Cargo.lock` no cambia. Es compilación, no ejecución en el navegador.
+
+### Equivalencia con el solver de hoy
+
+Cada caso se compara con una copia de `bar_hinge_solve` que se comprueba idéntica bit a bit al solver (patrones de menos de 500 creases). IGUAL = mismo error, mismos GDL y fotogramas a menos de 1e-6. El CONTROL es el solver de hoy con la semilla y el arranque de la continuación movidos 1e-15.
+
+556 casos de hasta 250 creases (453 con trayectoria de 1 GDL; generadores a su ángulo, ±π y ±0,99π, Miura de libro, fixtures, dataset 200×2, FOLD pequeños):
+
+| método | iguales | distintos | cambia el veredicto (GDL) |
+|---|---:|---:|---|
+| CONTROL (el de hoy + 1e-15) | 545 | 11 | 2×2_IDSC 1 → 2 |
+| **Cholesky** | **554** | **2** | ninguno |
+| QR dispersa | 551 | 5 | ninguno |
+| SVD de faer | 546 | 10 | ninguno |
+| COD | 542 | 14 | 2×2_IDSC 1 → 2, Miura de libro 8×8 7 → 1 |
+| Núcleo | 542 | 14 | los mismos que COD |
+
+- Las 2 diferencias de Cholesky son el Miura de libro 4×4 (a su ángulo y a 0,99π), misma conductora y mismos GDL; nacen en la CONTINUACIÓN, donde J es singular y el paso de hoy ya es ruido (la QR y el control difieren 2,0e-3 en el mismo caso; Cholesky 1,1e-2).
+- 1 GDL por encima del corte de tamaño: Miura de libro 14×14 (364 pliegues) y 16×16 (480), 6 casos comparados solo hasta el rango: Cholesky da la semilla, los GDL y el núcleo IDÉNTICOS (diferencia 0). 12×12: igual con π; con 0,99π difiere 9,0e-3 en la continuación (control 1,5e-2).
+- Miura de libro 20×20 (3 casos): mismos 19 GDL que hoy; la semilla final difiere 2,1e-4 (control 2,9e-6).
+- Grandes con GDL 0 (Hu Tao, GM16, dragón, Bookman, 6×6) y 5×5: mismo veredicto.
+- Un mismo paso con la misma J y con certificado (hasta 700 pliegues): Cholesky difiere de la QR de hoy ≤ 1e-7 (≤ 7e-11 salvo el 3×3_FC y una estrella); la QR dispersa ≤ 1e-7.
+- Variante Núcleo DESCARTADA: en el Miura de libro 14×14 y 16×16 cambia 1 GDL por 13 y 15, y en el 5×5 6 por 10.
+
+### Hallazgos aparte (solver de hoy, no tocados)
+
+- El 2×2_IDSC está en el filo: 1e-15 en la semilla lo pasa de 1 a 2 GDL.
+- Un Miura es un mecanismo de 1 GDL, pero hoy el de libro da 7 GDL en el 8×8 y 19 en el 20×20: la semilla acaba con amplitud válida en un punto con núcleo grande.
+- En patrones con 1 GDL lo que manda no es esto, sino `second_order_branch` y la continuación (12×12: 12 s y 24 s; grulla ~0,8 s en total). La propuesta no los acelera.
+
+### Propuesta (para decidir, NO aplicada)
+
+Con 300 pliegues o más, usar en la proyección de la semilla y en el rango la ruta Cholesky; con menos, el código de hoy sin tocar (bit a bit). Sin certificado, el paso y la SVD de hoy. `second_order_branch`, el núcleo de 1 GDL y la continuación siguen con el álgebra de hoy.
+
+- Toca `engine/src/bar_hinge.rs` (bucle de la semilla y cálculo del rango) y `engine/Cargo.toml` (`sparse-linalg` de faer en producción; ninguna crate nueva).
+- Ganancia: Hu Tao ~4,5 min → ~0,4 s; GM16 ~23 s → ~2,2 s; dragón ~11 s → ~1,1 s; 15×15 → ~3,4 s.
+- NO arregla los 12×12 ni el 5×5 (J con núcleo de verdad): siguen cayendo en el paso denso. Ahí hace falta cortar por tamaño o memoria, o aceptar otro recuento de GDL (Núcleo: ~6-7 s).
+- Riesgo: si la semilla NO vuelve a la cruda y hay GDL ≥ 2, la semilla final no es bit a bit la de hoy y el número de GDL podría cambiar en un patrón no probado. El corte de 300 sale de este corpus.
+- Parar antes el Newton al aplanarse la semilla no hace falta con esta ruta y sí podría cambiar resultados: no se propone.
+- 2.1 (cancelación) sigue haciendo falta: 12×12, 5×5 y la rama/continuación.
+
+### Comprobación pendiente de la 1.9 (mutación)
+
+`refinement_cost_notice` mutada para devolver siempre `None`: `el_aviso_de_coste_solo_sale_si_se_descarto_por_caro_y_no_manda_la_pista` FALLA por la aserción correcta (`left: None`, `right: Some("Se muestra el plegado sin afinar…")`). Revertida; `client/` sin cambios. La mutación contraria (avisar siempre) no se probó.
+
+### Archivos (2.0)
+
+| Archivo | Acción |
+|---|---|
+| `engine/src/bar_hinge_cost_bench.rs` | creado (banco y prototipos, `#[ignore]`) |
+| `engine/src/bar_hinge.rs` | declara el módulo con `#[cfg(test)]`; nada más |
+| `engine/Cargo.toml` | `faer` con `sparse-linalg` solo en `[dev-dependencies]` |
+| `figure-protocol/tests/build_cost_bench_test.rs` | `vuelca_el_corpus_del_rigido` y `miura_de_libro` |

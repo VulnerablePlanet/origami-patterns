@@ -15,7 +15,8 @@
 //! - `el_mismo_paso_por_cada_algebra`: la diferencia relativa de UN paso con la misma J.
 //!
 //! `ORIGAMI_BENCH_SOLO=a,b` filtra por nombre, `ORIGAMI_BENCH_MAX=n` por número de creases y
-//! `ORIGAMI_BENCH_ITER=n` corta el reparto tras n iteraciones.
+//! `ORIGAMI_BENCH_ITER=n` corta el reparto tras n iteraciones; `ORIGAMI_BENCH_HASTA_RANGO=1` para los prototipos
+//! en la semilla, los GDL y el núcleo (1 GDL), sin rama ni continuación.
 //! Los resultados están en `openspec/changes/secuencia-plegado-3d/apply-progress.md`.
 use super::*;
 use std::path::PathBuf;
@@ -862,6 +863,11 @@ fn resuelve(cp: &CreasePattern, metodo: Metodo) -> Salida {
         return s;
     }
 
+    if std::env::var("ORIGAMI_BENCH_HASTA_RANGO").is_ok() {
+        // Solo lo que cambiaría la propuesta: semilla, GDL y núcleo (en lugar de la trayectoria).
+        s.res = Some(vec![kernel]);
+        return s;
+    }
     let t = Instant::now();
     let signo = |c: usize| branch_sign(cp.creases[c].target_fold_angle);
     let deseo: Vec<f64> = fold.iter().map(|&c| signo(c)).collect();
@@ -1010,7 +1016,7 @@ fn prototipos_frente_a_hoy() {
     for (nombre, cp) in &casos {
         let r = resuelve(cp, Metodo::Ref);
         // La copia tiene que ser EL solver, no algo parecido.
-        if cp.creases.len() < 500 {
+        if cp.creases.len() < 500 && std::env::var("ORIGAMI_BENCH_HASTA_RANGO").is_err() {
             match (bar_hinge_solve(cp, &BarHingeConfig::default()), &r.res) {
                 (Ok(t), Some(c)) => {
                     assert_eq!(t.dof, r.gdl);

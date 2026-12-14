@@ -195,7 +195,9 @@ fn vuelca_el_corpus_del_rigido() {
     for n in 3..=8 {
         add(format!("gen_estrella_{n}"), gen::tree_star(n, 0.4));
     }
-    for (c, r) in [(2, 2), (4, 2), (3, 3), (4, 4), (6, 6), (8, 8), (12, 12), (16, 16)] {
+    for (c, r) in
+        [(2, 2), (4, 2), (3, 3), (4, 4), (6, 6), (8, 8), (12, 12), (16, 16), (14, 14), (20, 20)]
+    {
         corpus.push((format!("libro_miura_{c}x{r}"), miura_de_libro(c, r)));
     }
     let files = std::env::var("ORIGAMI_BENCH_FILES").unwrap_or_default();
