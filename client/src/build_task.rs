@@ -58,7 +58,7 @@ use bevy::prelude::*;
 use bevy::tasks::AsyncComputeTaskPool;
 use editor_core::document::EditorDocument;
 use engine::cp::CreasePattern;
-use engine::physics::PhysicsSession;
+use engine::physics::{PhysicsSession, RigidHint};
 use engine::validate::ValidationReport;
 use figure_protocol::{BuildKind, BuildOutcome, BuildReason, WorkerMsg};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -101,6 +101,8 @@ pub enum BuildComputation {
         // umbral de `large_enum_variant`.
         report: Box<ValidationReport>,
         reason: PhysicsReason,
+        /// Lo que ya se sabe del solver rígido de este patrón (lo reutiliza F5).
+        rigid_hint: RigidHint,
     },
     /// No valida por otra causa (colisión, …). Lleva el CP para localizar cada
     /// violación en el lienzo.
@@ -152,8 +154,8 @@ fn computation_of(outcome: BuildOutcome) -> BuildComputation {
                 Err(err) => BuildComputation::Failed(err),
             }
         }
-        BuildOutcome::Physics { session, cp, report, reason } => {
-            BuildComputation::Physics { session, cp, report, reason: reason.into() }
+        BuildOutcome::Physics { session, cp, report, reason, rigid_hint } => {
+            BuildComputation::Physics { session, cp, report, reason: reason.into(), rigid_hint }
         }
         BuildOutcome::Invalid { cp, report } => BuildComputation::Invalid { cp, report: *report },
         BuildOutcome::Failed(err) => BuildComputation::Failed(err),
@@ -405,15 +407,18 @@ impl EditorBuildTaskRes {
             BuildComputation::Ready(model) => {
                 BuildOutcome::Ready { cp: model.cp.clone(), trajectory: model.trajectory.clone() }
             }
-            BuildComputation::Physics { session, cp, report, reason } => BuildOutcome::Physics {
-                session,
-                cp,
-                report,
-                reason: match reason {
-                    PhysicsReason::NotRigid => BuildReason::NotRigid,
-                    PhysicsReason::Requested => BuildReason::Requested,
-                },
-            },
+            BuildComputation::Physics { session, cp, report, reason, rigid_hint } => {
+                BuildOutcome::Physics {
+                    session,
+                    cp,
+                    report,
+                    rigid_hint,
+                    reason: match reason {
+                        PhysicsReason::NotRigid => BuildReason::NotRigid,
+                        PhysicsReason::Requested => BuildReason::Requested,
+                    },
+                }
+            }
             BuildComputation::Invalid { cp, report } => {
                 BuildOutcome::Invalid { cp, report: Box::new(report) }
             }

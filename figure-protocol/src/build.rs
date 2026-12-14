@@ -66,6 +66,10 @@ pub enum BuildOutcome {
         cp: CreasePattern,
         report: Box<ValidationReport>,
         reason: BuildReason,
+        /// Lo que se sabe del solver rigido de ESTE patron: `SolveFailed` si ya fallo. Quien
+        /// reinicie la sesion (F5) lo reutiliza en vez de repetir una pregunta que cuesta
+        /// segundos o minutos.
+        rigid_hint: RigidHint,
     },
     /// No valida por otra causa (colision, ...). Lleva el CP para localizar cada violacion.
     Invalid { cp: CreasePattern, report: Box<ValidationReport> },
@@ -134,6 +138,7 @@ fn physics(
             cp,
             report: Box::new(report),
             reason,
+            rigid_hint: hint,
         },
         Err(err) => BuildOutcome::Failed(format!("No se pudo plegar: {err}")),
     }
@@ -169,9 +174,11 @@ mod tests {
     fn run_build_non_rigid_physics() {
         let cp = CreasePattern::from_json_str(NON_RIGID).unwrap();
         match run_build(cp, BuildKind::Rigid, &always) {
-            Some(BuildOutcome::Physics { reason, report, .. }) => {
+            Some(BuildOutcome::Physics { reason, report, rigid_hint, .. }) => {
                 assert_eq!(reason, BuildReason::NotRigid);
                 assert!(!report.is_valid);
+                // El solver rigido YA fallo: quien monte otra sesion (F5) no lo repite.
+                assert_eq!(rigid_hint, engine::physics::RigidHint::SolveFailed);
             }
             other => panic!("debia volver con la fisica montada: {other:?}"),
         }
@@ -190,9 +197,11 @@ mod tests {
     fn run_build_fisica_pedida_adopta_la_rigida() {
         let cp = CreasePattern::from_json_str(MIURA).unwrap();
         match run_build(cp, BuildKind::Physics, &always) {
-            Some(BuildOutcome::Physics { session, reason, .. }) => {
+            Some(BuildOutcome::Physics { session, reason, rigid_hint, .. }) => {
                 assert_eq!(reason, BuildReason::Requested);
                 assert!(session.trajectory_is_ready());
+                // El rigido SI sirvio: no hay nada que ahorrar, quien pregunte de nuevo lo sabra.
+                assert_eq!(rigid_hint, engine::physics::RigidHint::Unknown);
             }
             other => panic!("debia volver con la fisica montada: {other:?}"),
         }
@@ -243,11 +252,14 @@ mod tests {
             cp: cp.clone(),
             report: Box::new(engine::validate::validate_crease_pattern(&cp, &Default::default())),
             reason: BuildReason::NotRigid,
+            rigid_hint: engine::physics::RigidHint::SolveFailed,
         });
-        let Ok(BuildOutcome::Physics { session: mut b, .. }) = decode::<BuildOutcome>(&bytes)
+        let Ok(BuildOutcome::Physics { session: mut b, rigid_hint, .. }) =
+            decode::<BuildOutcome>(&bytes)
         else {
             panic!("debia decodificar la fisica");
         };
+        assert_eq!(rigid_hint, engine::physics::RigidHint::SolveFailed, "la pista viaja");
         let bits = |s: &PhysicsSession| -> Vec<u64> {
             s.positions().iter().flat_map(|p| [p.x, p.y, p.z]).map(f64::to_bits).collect()
         };

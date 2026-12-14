@@ -2315,7 +2315,7 @@ pub fn editor_build_finish(
         //
         // Las colisiones SÍ siguen siendo veto: eso es papel atravesando papel,
         // y no hay forma honesta de enseñarlo.
-        BuildComputation::Physics { session: sesion, cp, report, reason } => {
+        BuildComputation::Physics { session: sesion, cp, report, reason, rigid_hint } => {
             // Reencuadre diferido, igual que el camino rígido: `view_toggle`
             // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
             // con la órbita CENITAL del editor, mirando el papel a plomo: se
@@ -2331,7 +2331,7 @@ pub fn editor_build_finish(
                 Some(t) => BuildFeedback::Warning(t),
                 None => BuildFeedback::Idle,
             };
-            physics.0 = Some(crate::app::PhysicsView::new(*sesion, cp));
+            physics.0 = Some(crate::app::PhysicsView::new(*sesion, cp).with_rigid_hint(rigid_hint));
             // Los vertices que bloquean (0 GDL) quedan como aviso localizable.
             out.rejection.0 = physics_rejection(&report, reason);
             // Un 3D nuevo: lo anotado antes ya no lo describe, lo de ahora sí.

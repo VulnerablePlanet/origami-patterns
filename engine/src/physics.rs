@@ -1710,7 +1710,7 @@ impl FoldTrajectory {
 /// comunidad de 886 creases, 105 s en release para concluir que el papel es
 /// rígido. El paso a 3D lo preguntaba dos veces seguidas —al validar y otra vez
 /// aquí dentro— sobre el mismo patrón.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RigidHint {
     /// No se sabe: se pregunta.
     Unknown,

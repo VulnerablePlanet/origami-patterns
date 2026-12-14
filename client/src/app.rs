@@ -193,6 +193,11 @@ pub struct PhysicsView {
     pub elastic: Option<crate::elastic_notice::ElasticNotice>,
     /// El último texto elástico entregado a la barra de estado, para reconocerlo como propio.
     pub elastic_shown: Option<String>,
+    /// Lo que ya se sabe del solver rígido de `cp`: `SolveFailed` si ya falló (lo trae el
+    /// resultado del «Construir 3D»). F5 lo reutiliza y NO repite una pregunta que cuesta segundos
+    /// o minutos en el hilo principal. `Unknown` (la sesión no lo sabe) = F5 pregunta, como
+    /// siempre: es el caso de una sesión que no salió de un «Construir 3D».
+    pub rigid_hint: engine::physics::RigidHint,
 }
 
 impl PhysicsView {
@@ -218,7 +223,14 @@ impl PhysicsView {
             refining_last_frame: None,
             elastic: None,
             elastic_shown: None,
+            rigid_hint: engine::physics::RigidHint::Unknown,
         }
+    }
+
+    /// Anota lo que se sabe del solver rígido de este patrón (ver [`PhysicsView::rigid_hint`]).
+    pub fn with_rigid_hint(mut self, hint: engine::physics::RigidHint) -> Self {
+        self.rigid_hint = hint;
+        self
     }
 }
 
@@ -1607,16 +1619,24 @@ fn physics_mode_toggle(
     // Con una sesión viva se reinicia sobre SU MISMO patrón; sin ella, sobre el
     // del modelo rígido. Así F5 nunca puede mostrar algo que no sea lo que hay
     // en pantalla.
-    let cp = match session.0.as_ref() {
-        Some(view) => view.cp.clone(),
-        None => model.0.cp.clone(),
+    //
+    // Y sobre el MISMO patrón vale lo que la sesión ya sabe del solver rígido: si falló, no se
+    // repite (en un patrón grande eso eran decenas de segundos con la ventana congelada).
+    let (cp, hint) = match session.0.as_ref() {
+        Some(view) => (view.cp.clone(), view.rigid_hint),
+        None => (model.0.cp.clone(), engine::physics::RigidHint::Unknown),
     };
-    match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
+    match PhysicsSession::folded_from_pattern_with(
+        &cp,
+        &PhysicsParams::default(),
+        Material::default(),
+        hint,
+    ) {
         Ok(s) => {
             // Una sesión nueva descarta el plegado y el afinado anteriores: lo
             // anotado ya no describe lo que hay en memoria (ver `Built3dRes`).
             built.invalidate();
-            session.0 = Some(PhysicsView::new(s, cp))
+            session.0 = Some(PhysicsView::new(s, cp).with_rigid_hint(hint))
         }
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
@@ -2783,6 +2803,53 @@ mod built_invalidation_tests {
         world.run_system_once(physics_mode_toggle).unwrap();
         assert!(world.resource::<PhysicsSessionRes>().0.is_some(), "la sesión se montó");
         assert!(!still_reusable(&world));
+    }
+
+    /// Sesión VIVA sobre un Miura del generador (sus objetivos son los ±0,99·π del editor, así que
+    /// la pista del solver SE APLICA: con los del fixture, `rigid_targets_match` la ignoraría) con
+    /// `hint` anotado en la vista.
+    fn with_live_planar_miura(world: &mut World, hint: engine::physics::RigidHint) {
+        let cp = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5)
+            .unwrap()
+            .to_crease_pattern()
+            .unwrap();
+        let session = PhysicsSession::folded_from_pattern_with(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+            engine::physics::RigidHint::Unknown,
+        )
+        .unwrap();
+        assert!(session.trajectory_is_ready(), "el Miura del generador pliega rígido");
+        world.resource_mut::<PhysicsSessionRes>().0 =
+            Some(PhysicsView::new(session, cp).with_rigid_hint(hint));
+    }
+
+    /// GARANTIZA (3.6): F5 sobre una sesión que YA sabe que el solver rígido falló no lo repite.
+    /// El Miura SÍ tiene trayectoria rígida: si F5 preguntara otra vez, la sesión nueva la
+    /// adoptaría (`trajectory_is_ready`); con la pista guardada se monta por física.
+    #[test]
+    fn f5_con_sesion_viva_usa_solve_failed() {
+        let mut world = world();
+        with_live_planar_miura(&mut world, engine::physics::RigidHint::SolveFailed);
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        let view = world.resource::<PhysicsSessionRes>().0.as_ref().unwrap();
+        assert!(!view.session.trajectory_is_ready(), "no se volvió a preguntar al solver rígido");
+        assert!(view.session.is_building_trajectory(), "se construye por física");
+        assert_eq!(view.rigid_hint, engine::physics::RigidHint::SolveFailed, "y la pista sigue");
+    }
+
+    /// CONTROL de la anterior: sin pista guardada (la sesión no sabe qué dijo el solver) F5
+    /// pregunta, como siempre, y adopta la rígida si la hay. Es el caso en que F5 no se ahorra nada.
+    #[test]
+    fn f5_con_sesion_que_no_sabe_pregunta_al_solver() {
+        let mut world = world();
+        with_live_planar_miura(&mut world, engine::physics::RigidHint::Unknown);
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        let view = world.resource::<PhysicsSessionRes>().0.as_ref().unwrap();
+        assert!(view.session.trajectory_is_ready(), "el Miura tiene rígida y se adopta");
     }
 
     /// Monta una sesión de física VIVA (la de un plegado por física anterior).
