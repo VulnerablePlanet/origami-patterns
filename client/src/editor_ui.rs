@@ -1111,6 +1111,15 @@ pub fn edit_current_pattern(
         Some(view) => &view.cp,
         None => &model.0.cp,
     };
+    // Si lo que se ve ES el patron del propio documento (el 3D salio de el), no hay nada que
+    // traer: reimportarlo lo reemplazaba por una copia con la rejilla renombrada, los elementos
+    // renumerados y los vertices con ruido de 1e-13, y lo dejaba «Sin guardar» (y el autoguardado
+    // escribia esa copia) sin que nadie hubiera tocado nada. Se vuelve al editor con el documento
+    // tal cual.
+    if shows_the_documents_own_pattern(&document.0, cp) {
+        enter_pattern_editor(&mut stage, &mut transition);
+        return;
+    }
     let divisions = document.0.grid_divisions();
     match editor_core::import::document_from_crease_pattern(cp, divisions) {
         Ok(imported) => {
@@ -1133,6 +1142,19 @@ pub fn edit_current_pattern(
             feedback.0 = BuildFeedback::Rejected(format!("No se pudo editar: {err:?}"));
         }
     }
+}
+
+/// ¿Es `cp` exactamente el patrón que sale de planarizar `document`? Entonces el 3D que se ve
+/// es el del propio documento (la planarización es determinista). Compara por su forma
+/// serializada: `CreasePattern` no es `PartialEq`.
+fn shows_the_documents_own_pattern(
+    document: &EditorDocument,
+    cp: &engine::cp::CreasePattern,
+) -> bool {
+    let Ok(own) = document.to_crease_pattern() else {
+        return false;
+    };
+    matches!((serde_json::to_string(&own), serde_json::to_string(cp)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Pliega el documento por FÍSICA (tecla `F6` o botón «Plegar fisica»).
@@ -2998,6 +3020,57 @@ mod reuse_tests {
         built.record(built_from, request, BuildFeedback::Warning("aviso de ayer".into()));
         world.insert_resource(built);
         world
+    }
+
+    /// El editor en 3D con `document` Y su propio plegado a la vista (como tras «Simular en 3D»),
+    /// listo para pulsar «Editar patron».
+    fn viewer_of_own_document(document: EditorDocument) -> World {
+        let mut world = world(document.clone(), document.clone(), BuildRequest::Rigid);
+        let cp = document.to_crease_pattern().unwrap();
+        world.insert_resource(crate::app::FoldModelRes(
+            crate::fold_model::FoldModel::from_cp(cp).unwrap(),
+        ));
+        world.init_resource::<crate::app::PhysicsSessionRes>();
+        world.insert_resource(EditorHistoryRes(History::new(document, DEFAULT_CAPACITY)));
+        world.init_resource::<EditorSelectionRes>();
+        world.init_resource::<EditorViewRes>();
+        world.insert_resource(EditorModeRes(false));
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        world
+    }
+
+    /// GARANTIZA (S3): «Editar patron» sobre el 3D que sale del PROPIO documento no lo reemplaza
+    /// por una reimportacion (que renombraba la rejilla y lo dejaba «Sin guardar» sin que nadie
+    /// lo tocara): vuelve al editor con el documento tal cual, rejilla incluida.
+    #[test]
+    fn edit_pattern_on_the_documents_own_3d_leaves_the_document_untouched() {
+        use editor_core::document::GridFamilies;
+        let mut document = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        document.set_grid_families(GridFamilies { vertical: 12, horizontal: 3, diag45: 2 });
+        let before = document.clone();
+        let mut world = viewer_of_own_document(document);
+        world.run_system_once(edit_current_pattern).unwrap();
+        assert_eq!(world.resource::<EditorDocumentRes>().0, before, "el documento no cambia");
+        assert_eq!(world.resource::<EditorHistoryRes>().0.current(), &before);
+        assert!(!world.resource::<EditorHistoryRes>().0.can_undo(), "ni se anota como edicion");
+        assert_eq!(world.resource::<EditorStageRes>().0.current(), DesignStage::Pattern);
+        assert!(!in_viewer(&world), "vuelve al editor");
+    }
+
+    /// GARANTIZA: si el 3D que se ve NO es el del documento (un preset, un candidato…), «Editar
+    /// patron» sigue trayendolo al editor: ese es su cometido.
+    #[test]
+    fn edit_pattern_on_a_foreign_3d_still_adopts_it() {
+        let mut world = viewer_of_own_document(doc());
+        let other = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        let cp = other.to_crease_pattern().unwrap();
+        world.insert_resource(crate::app::FoldModelRes(
+            crate::fold_model::FoldModel::from_cp(cp).unwrap(),
+        ));
+        world.run_system_once(edit_current_pattern).unwrap();
+        assert_ne!(world.resource::<EditorDocumentRes>().0, doc(), "se adopto el otro patron");
     }
 
     fn in_viewer(world: &World) -> bool {
