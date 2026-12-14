@@ -1,4 +1,20 @@
-//! Banco `#[ignore]`: ¿en qué se va el tiempo de `bar_hinge_solve`?
+//! Banco `#[ignore]`: ¿en qué se va el tiempo de `bar_hinge_solve`, y qué álgebra daría lo MISMO
+//! en segundos? (tarea 2.0 de `secuencia-plegado-3d`). Nada de aquí entra en producción.
+//!
+//! El corpus se vuelca antes con `vuelca_el_corpus_del_rigido`
+//! (`figure-protocol/tests/build_cost_bench_test.rs`) a una carpeta FUERA del repo. Luego:
+//!
+//! `ORIGAMI_BENCH_CORPUS=<carpeta> cargo test -p engine --lib --profile ci <prueba> -- --ignored
+//! --nocapture`, con `<prueba>`:
+//! - `reparto_del_coste`: el Newton de hoy, iteración a iteración, y el espectro de J;
+//! - `estructura_del_jacobiano`: forma, componentes, columnas nulas y menores valores singulares;
+//! - `prototipos_frente_a_hoy`: cada álgebra contra el solver, con un CONTROL (el propio solver con
+//!   la semilla movida 1e-15) que dice cuánto de la diferencia es ruido de hoy;
+//! - `solo_el_prototipo_disperso`: los patrones donde la referencia no acaba
+//!   (`ORIGAMI_BENCH_NUCLEO=1` para la variante sin núcleo).
+//!
+//! `ORIGAMI_BENCH_SOLO=a,b` filtra por nombre y `ORIGAMI_BENCH_MAX=n` por número de creases.
+//! Los resultados están en `openspec/changes/secuencia-plegado-3d/apply-progress.md`.
 use super::*;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -1025,6 +1041,12 @@ fn solo_el_prototipo_disperso() {
         None => Metodo::Cholesky,
     };
     for Patron { nombre, cp } in corpus() {
+        let t = Instant::now();
+        let tol = crate::validate::ValidationConfig::default().kawasaki_tolerance;
+        let avisos = crate::kawasaki::kawasaki_check(&cp, tol).is_err() as usize
+            + crate::maekawa::maekawa_check(&cp).is_err() as usize
+            + crate::flat_fold::local_flat_foldability_check(&cp, tol).is_err() as usize;
+        println!("SOLO {nombre}: validaciones locales {:.0} ms (avisos {avisos})", ms(t));
         let t = Instant::now();
         let s = resuelve(&cp, metodo);
         let (m, p) = (3 * cp.interior_vertices().count(), pliegues(&cp).len());
