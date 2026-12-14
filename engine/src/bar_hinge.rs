@@ -1679,6 +1679,10 @@ fn place_face(
 }
 
 #[cfg(test)]
+#[path = "bar_hinge_cost_bench.rs"]
+mod cost_bench;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

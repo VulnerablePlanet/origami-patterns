@@ -25,3 +25,5 @@ batsat = "0.6"
 [dev-dependencies]
 approx = "0.5"
 proptest = "1"
+# SOLO el banco `bar_hinge_cost_bench`: QR y Cholesky dispersas.
+faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
