@@ -281,6 +281,8 @@ struct StageJob {
     /// La etapa se resuelve como TRAMO APROXIMADO (ver [`super::approx`]) y la causa por la que
     /// el camino físico no llegó.
     approx: Option<FailInfo>,
+    /// SPIKE: la etapa ya se intenta con el muelle desde el principio (rescate).
+    sprung: bool,
     /// El tramo aproximado salió por la variante de caras rígidas.
     by_face: bool,
     /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
@@ -315,6 +317,7 @@ impl StageJob {
             solved: false,
             forced: false,
             approx: None,
+            sprung: false,
             by_face: false,
             guided: false,
             pinned: false,
@@ -689,7 +692,7 @@ impl StageJob {
     }
 
     fn march(&mut self, mut u: Box<Unfold>, env: &Env) -> u64 {
-        if spike::spring_at() == "inicio"
+        if (spike::spring_at() == "inicio" || self.sprung)
             && u.frames.len() <= 1
             && u.relax.is_none()
             && u.model.pin.is_none()
@@ -988,7 +991,17 @@ impl StageJob {
             && strain > APPROACH_STRAIN_MAX
             && strain <= spike::spring_strain()
             && end_rms <= FLAT_RMS_MAX
-            && disp_max <= CONTINUITY_MAX;
+            && disp_max <= CONTINUITY_MAX
+            && approx::generate(&mesh, env.variant).is_none_or(|a| {
+                // se queda el movimiento que menos estire de los dos
+                let n = a.frames.len();
+                let geo = a.frames[1..n - 1]
+                    .iter()
+                    .map(|f| strain_motion_p99(&mesh, &f.x, f.t, power, 1e-3))
+                    .fold(0.0f64, f64::max);
+                self.event("compara", &format!(r#","muelle":{strain:.5},"geometrico":{geo:.5}"#));
+                strain <= geo
+            });
         if by_spring {
             // SPIKE: el camino físico acabó en el hito estirando más de lo que se admite a una
             // etapa certificada: sigue siendo APROXIMADA, pero con este movimiento
@@ -1104,6 +1117,22 @@ impl StageJob {
 
     /// El tope de trabajo se agotó con la etapa a medias: se abandona el intento y la etapa se
     /// hace APROXIMADA (si ya está medida, se deja).
+    /// SPIKE: antes de darla por aproximada, la etapa entera con el muelle. `true` si se intenta.
+    fn spring_rescue(&mut self) -> bool {
+        if spike::spring_at() != "rescate" || self.sprung || self.mesh.is_none() {
+            return false;
+        }
+        self.event("rescate", "");
+        self.sprung = true;
+        self.unpinned = true;
+        self.plain = true;
+        self.solved = true;
+        self.cut = false;
+        self.attempt_start = self.units;
+        self.state = JobState::Begin;
+        true
+    }
+
     fn abandon(&mut self, info: FailInfo) {
         self.event("tope", "");
         self.approx = Some(info);
@@ -1686,11 +1715,14 @@ impl FoldTrackJob {
                 let running = !j.finished()
                     && !matches!(j.state, JobState::Measure(_))
                     && j.approx.is_none()
+                    && !j.sprung
                     && !j.forced;
                 if running && j.units > stage_cap {
                     let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
                     let info = budget_fail(env.chain, j.i, lo, j.progress() as f32);
-                    j.abandon(info);
+                    if !j.spring_rescue() {
+                        j.abandon(info);
+                    }
                 }
             }
         }
@@ -1706,7 +1738,7 @@ impl FoldTrackJob {
                 // si la etapa sola no ha gastado ya más de `FUSION_OWN_CAP`
                 let fits = jobs[k].units <= left.saturating_sub(cost);
                 let small = env.common.paper.len() <= FUSION_MAX_NODES;
-                if fits && small && jobs[k].units <= FUSION_OWN_CAP {
+                if fits && small && !jobs[k].sprung && jobs[k].units <= FUSION_OWN_CAP {
                     if let Some(lo) = jobs[k].rescue() {
                         let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
                         let lo = fused_lo(lo, f, &spans);
@@ -1718,7 +1750,7 @@ impl FoldTrackJob {
                     }
                 }
                 // sin rescate físico: el tramo sale APROXIMADO entre sus hitos
-                if jobs[k].approx.is_none() {
+                if jobs[k].approx.is_none() && !jobs[k].spring_rescue() {
                     jobs[k].make_approx();
                 }
             }
