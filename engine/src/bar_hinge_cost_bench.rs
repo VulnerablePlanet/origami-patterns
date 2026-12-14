@@ -11,9 +11,11 @@
 //! - `prototipos_frente_a_hoy`: cada álgebra contra el solver, con un CONTROL (el propio solver con
 //!   la semilla movida 1e-15) que dice cuánto de la diferencia es ruido de hoy;
 //! - `solo_el_prototipo_disperso`: los patrones donde la referencia no acaba
-//!   (`ORIGAMI_BENCH_NUCLEO=1` para la variante sin núcleo).
+//!   (`ORIGAMI_BENCH_NUCLEO=1` para la variante sin núcleo);
+//! - `el_mismo_paso_por_cada_algebra`: la diferencia relativa de UN paso con la misma J.
 //!
-//! `ORIGAMI_BENCH_SOLO=a,b` filtra por nombre y `ORIGAMI_BENCH_MAX=n` por número de creases.
+//! `ORIGAMI_BENCH_SOLO=a,b` filtra por nombre, `ORIGAMI_BENCH_MAX=n` por número de creases y
+//! `ORIGAMI_BENCH_ITER=n` corta el reparto tras n iteraciones.
 //! Los resultados están en `openspec/changes/secuencia-plegado-3d/apply-progress.md`.
 use super::*;
 use std::path::PathBuf;
@@ -114,7 +116,8 @@ fn reparto_del_coste() {
         let (mut tg, mut tj, mut tqr, mut tsvd) = (0.0, 0.0, 0.0, 0.0);
         let mut por = "límite";
         let mut iters = 0;
-        for it in 0..config.max_newton_iterations {
+        let tope = std::env::var("ORIGAMI_BENCH_ITER").ok().and_then(|s| s.parse().ok());
+        for it in 0..tope.unwrap_or(config.max_newton_iterations) {
             let t = Instant::now();
             let g = constraints(&cp, &interior, &seed);
             tg += ms(t);
@@ -1054,6 +1057,52 @@ fn solo_el_prototipo_disperso() {
             "SOLO {nombre}: J {m}x{p} (densa {:.0} MB, Gram {:.0} MB) it={} cruda={} colapso={:?} densos={} gdl={} err=[{}] newton={:.0} rango={:.0} cont={:.0} total={:.0} ms",
             (m * p * 8) as f64 / 1e6, (p * p * 8) as f64 / 1e6,
             s.iters, s.cruda, s.colapso, s.densos, s.gdl, s.error, s.t_newton, s.t_rango, s.t_cont, ms(t)
+        );
+    }
+}
+
+/// El MISMO paso (misma J, misma g) por cada álgebra, a lo largo del Newton de hoy: la mayor
+/// diferencia relativa frente a `least_squares_step`, aparte las J con garantía y las que no.
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
+fn el_mismo_paso_por_cada_algebra() {
+    for Patron { nombre, cp } in corpus() {
+        let interior: Vec<VertexId> = cp.interior_vertices().collect();
+        let fold = pliegues(&cp);
+        if fold.is_empty() || interior.is_empty() {
+            continue;
+        }
+        let topo = Topo::new(&cp, &interior);
+        let mut alg = Algebra::new(&topo, &fold);
+        let mut seed = semilla_cruda(&cp, &fold);
+        let metodos = [Metodo::Disperso, Metodo::Cholesky, Metodo::DispersoNucleo];
+        // [método][con garantía / sin ella]
+        let mut peor = [[0.0_f64; 2]; 4];
+        let mut pasos = 0;
+        for _ in 0..50 {
+            let g = constraints(&cp, &interior, &seed);
+            if g.norm() < 1e-12 {
+                break;
+            }
+            pasos += 1;
+            let j = constraint_jacobian(&cp, &interior, &seed, &fold);
+            let hoy = least_squares_step(&j, &g);
+            let rel = |d: &[f64]| (DVector::from_row_slice(d) - &hoy).norm() / hoy.norm();
+            for (i, &m) in metodos.iter().enumerate() {
+                let antes = alg.densos;
+                let d = alg.paso(m, &seed, &g);
+                let sin = (alg.densos > antes) as usize;
+                peor[i][sin] = peor[i][sin].max(rel(&d));
+            }
+            peor[3][0] = peor[3][0].max(rel(&paso_svd_faer(&j, &g)));
+            let escala = (SEED_STEP_LIMIT / hoy.norm()).min(1.0);
+            for (i, &c) in fold.iter().enumerate() {
+                seed[c] += hoy[i] * escala;
+            }
+        }
+        println!(
+            "PASO {nombre}: {pasos} pasos | QR {:.0e} sin garantía {:.0e} | Cholesky {:.0e} sin {:.0e} | núcleo {:.0e} sin {:.0e} | SVD faer {:.0e}",
+            peor[0][0], peor[0][1], peor[1][0], peor[1][1], peor[2][0], peor[2][1], peor[3][0]
         );
     }
 }
