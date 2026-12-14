@@ -449,3 +449,44 @@ Arreglo: `shows_the_documents_own_pattern(document, cp)` (el CP del documento pl
 ### Cierre
 
 fmt limpio; clippy `-D warnings --all-targets` limpio (engine, client, editor-core, figure-protocol, figure-worker); `cargo check` wasm32 limpio (client, figure-worker). Pruebas `--profile ci`: engine + editor-core + figure-protocol + figure-worker 1 031 pasan, 0 fallan, 55 ignoradas; client `--lib` 1 847 pasan, 11 ignoradas; `--test schedules --test panic_log` 9 pasan. `trunk build --release --locked`: OK (7 min 25 s, con CPU compartida); `client/dist` reconstruido y servido en 8081 (PID 23108, sin tocar).
+
+## PR 2, lote 6: tareas 5.1 a 5.5 (criterios, evaluate, dragon asignado, banco)
+
+Estado: 5.1-5.5 HECHAS; la linea base (5.6) NO se ha corrido. Rama `feat/banco-plegado-3d` (sobre `feat/secuencia-plegado-3d`, 26f5fd7). Strict TDD.
+
+### Commits
+
+| # | Commit | Tarea |
+|---|---|---|
+| 1 | `466e4dd` test(protocol): criterios de aceptacion ... fijados antes de medir | 5.1 (SOLO el JSON, antes de cualquier codigo de medida) |
+| 2 | test(protocol): evaluate(fila, criterios) puro y test del JSON | 5.2 |
+| 3 | test(protocol): exporta el dragon asignado y los checkerboards | 5.3 |
+| 4 | test(protocol): banco de la secuencia de plegado | 5.4, 5.5 |
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE | REFACTOR |
+|---|---|---|---|
+| 5.1 | n/a (datos, sin comportamiento) | el JSON parsea (test de 5.2) | n/a |
+| 5.2 | no compilaba: `Row`, `evaluate`, `time_goal_s`, `Finding`, `Goal`, `CAUSA_SIN_IDENTIFICAR` inexistentes (44 errores) | 6/6 | `Finding::judge` unico constructor |
+| 5.3 | n/a (exportadores `#[ignore]`; sin comportamiento de produccion) | dragon asignado y 11 ida y vuelta al bit | n/a |
+| 5.4/5.5 | no compilaba: `fnv1a_hex`, `approx_share_pct`, `select_fold_files`, `worst_edges`, `limit_reason` inexistentes (15 errores) | 11/11 no ignorados | un `-0.0` en la tabla (suma vacia) se vio en el smoke y se corrigio con `fold`; el test ya aceptaba 0.0 == -0.0, asi que no lo cazaba |
+
+Triangulacion omitida en `time_goal_s`: es una constante (la regla es que NO escala), probada en 4 tamanos.
+
+### Decisiones
+
+1. **Objetivo de tiempo PLANO**: 120 s para cualquier tamano. Un patron grande no recibe mas segundos (aflojaria el objetivo y premiaria el coste super-lineal del rigido, justo lo que se investiga) y uno pequeno no recibe menos (seria inventar un objetivo no aprobado). Se informa, sin juzgar, el total y por fase.
+2. Un objetivo incumplido genera un `Finding` con causa `causa sin identificar` y soluciones vacias («sin evaluar»); nunca una causa supuesta. El traspaso sin linea base queda `Pending`, no incumplido (la linea base sale de `SECUENCIA_BASE`, un JSONL anterior).
+3. Sin pista, solo se juzga la barra (fallo). El tope de tiempo es POR FASE (`SECUENCIA_LIMITE_S`, 900 por defecto): build superado = nota con motivo y la fila sigue midiendo la pista; figura+pista superada = fila `OMITIDO: limite ...`.
+4. Veto rigido = `run_build(.., BuildKind::Rigid)` devuelve `Invalid` (como la app). `SECUENCIA_SIN_BUILD=1` lo omite y lo dice.
+5. Donde se concentra el estirado (por tramo aproximado): en el fotograma interior (muestra de 48) con la arista mas alargada, las 3 peores aristas (nodos y cara), cuantas aristas pasan de 0,10 y cuantas caras distintas. El alargamiento es respecto del PAPEL, no el «estirado propio» del motor (que descuenta el escalon de grosor): sirve para localizar, no para comparar con `strain_p99`.
+6. `serde_json` entra solo como dev-dependency.
+
+### Corpus (fuera del repo, `...\scratchpad\corpus-3d`)
+
+16 `.fold`: 11 checkerboards (ida y vuelta COMPROBADA al bit: mismas coordenadas, extremos y asignacion), hutao, genericman16, bookman, crane y `dragon_asignado.fold`. Dragon: snap (421 vertices movidos) + 2 grises promovidos + calcular M/V (128 M, 137 V, 148 F, 717 pliegues; sin tramos de completar: `Completion` no se propone tras el ajuste).
+
+### Humo
+
+Grulla (114 pliegues): completa, barra 100 %, 0 etapas aproximadas de 9, traspaso 55,3 % fuera de aproximado, build 1,1 s (no rigido: fisica), total 19,9 s, 267 058 unidades; 0 objetivos incumplidos (traspaso pendiente de base). Dragon asignado (sin build): 3/3 etapas aproximadas (82,1 / 8,8 / 9,1 % de la barra), estirado p99 0,40, 23,5 s; el estirado del colapso se reparte en 1 195 aristas / 256 caras de 8 241.
